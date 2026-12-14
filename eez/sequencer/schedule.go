@@ -20,6 +20,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/l1"
 )
@@ -28,10 +29,18 @@ import (
 type Event interface{ isEvent() }
 
 // SyncSlot asks for the rest of the slot whose Sync block is at Height with
-// timestamp Time, anchored to L1 block L1Head; the slot's batch targets the
-// L1 block after it.
+// timestamp Time, anchored to L1 block L1Head; the slot's batch is built on
+// it and targets the L1 block after it.
 type SyncSlot struct {
-	Height, Time, L1Head uint64
+	Height, Time uint64
+	L1Head       L1Ref
+}
+
+// L1Ref names an L1 block by number, hash and timestamp.
+type L1Ref struct {
+	Number uint64
+	Hash   common.Hash
+	Time   uint64
 }
 
 // LiveTick asks for one Live block while the head is below the Live blocks'
@@ -67,7 +76,7 @@ func NewSchedule(t Timing, genesis uint64) *Schedule {
 // Head anchors a slot to h and returns the trigger it supersedes, if any.
 func (s *Schedule) Head(h l1.Header) (superseded *SyncSlot) {
 	ts := h.Time + uint64(s.timing.L1/time.Second)
-	slot := &SyncSlot{Height: (ts - min(ts, s.genesis)) / uint64(s.timing.L2/time.Second), Time: ts, L1Head: h.Number}
+	slot := &SyncSlot{Height: (ts - min(ts, s.genesis)) / uint64(s.timing.L2/time.Second), Time: ts, L1Head: L1Ref{Number: h.Number, Hash: h.Hash, Time: h.Time}}
 	superseded, s.pending = s.pending, slot
 	s.at = time.Unix(int64(h.Time), 0).Add(s.timing.ProofWindowOpen())
 	s.height, s.anchored = slot.Height, true
@@ -122,7 +131,7 @@ func (s *Schedule) Run(ctx context.Context, heads <-chan l1.Header, out chan<- E
 			}
 		case <-fire:
 			slot := s.Fire()
-			logger.Debug("[eez] Sync slot trigger", "event", "eez.slot.l1_anchored.trigger", "l1Head", slot.L1Head, "height", slot.Height, "time", slot.Time)
+			logger.Debug("[eez] Sync slot trigger", "event", "eez.slot.l1_anchored.trigger", "l1Head", slot.L1Head.Number, "height", slot.Height, "time", slot.Time)
 			select {
 			case out <- slot:
 			case <-ctx.Done():

@@ -74,7 +74,7 @@ func TestPoolTxns(t *testing.T) {
 	require.Equal(t, []types.Transaction{small, large, last}, got)
 	budget := p.TxnsBudget()
 	require.Equal(t, 1, budget.Limit)
-	require.Equal(t, daSize(large), budget.Size(large))
+	require.Equal(t, DASize(large), budget.Size(large))
 }
 
 // TestPoolTxnsLeaveTheHeld: a transaction the composer holds comes only
@@ -159,8 +159,8 @@ func TestDASize(t *testing.T) {
 			require.NoError(t, tx.MarshalBinary(&buf))
 			with := &da.Span{TxCounts: []uint32{1}, Beneficiaries: []common.Address{{}}, ExtraData: [][]byte{nil}, Transactions: [][]byte{buf.Bytes()}}
 			without := &da.Span{TxCounts: []uint32{0}, Beneficiaries: []common.Address{{}}, ExtraData: [][]byte{nil}}
-			require.Equal(t, len(with.Encode())-len(without.Encode()), daSize(tx), "type %d, %d bytes of data", tx.Type(), data)
-			require.Equal(t, len(with.EncodeRollupX())-len(without.EncodeRollupX()), daSize(tx), "type %d, %d bytes of data", tx.Type(), data)
+			require.Equal(t, len(with.Encode())-len(without.Encode()), DASize(tx), "type %d, %d bytes of data", tx.Type(), data)
+			require.Equal(t, len(with.EncodeRollupX())-len(without.EncodeRollupX()), DASize(tx), "type %d, %d bytes of data", tx.Type(), data)
 		}
 	}
 }

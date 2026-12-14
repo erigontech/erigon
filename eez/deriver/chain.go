@@ -81,12 +81,19 @@ type Chain interface {
 	// inserts it and makes it the head; safe and finalized must not be above
 	// parent.
 	Extend(ctx context.Context, parent *types.Header, in HeaderInputs, txs []types.Transaction, safe, finalized common.Hash) (*types.BlockWithReceipts, error)
+	// Assemble builds the block of exactly txs on the head with header
+	// inputs in, without inserting it.
+	Assemble(ctx context.Context, in HeaderInputs, txs []types.Transaction) (*types.BlockWithReceipts, error)
 	// Build builds a block on the head with header inputs in and the
 	// transactions of txs that fit, inserts it and makes it the head; safe
 	// and finalized must not be above the head.
 	Build(ctx context.Context, in HeaderInputs, txs txnprovider.TxnProvider, safe, finalized common.Hash) (*types.BlockWithReceipts, error)
 	// Insert stores blocks for a later fork choice to execute.
 	Insert(ctx context.Context, blocks []*types.Block) error
+	// Import stores block, a child of the head, and executes it without
+	// making it the head, view reading its executed state; ErrRejected
+	// reports a block execution refuses.
+	Import(ctx context.Context, block *types.Block, view execmodule.BlockStateView) error
 	// ForkChoice sets the head, safe and finalized blocks.
 	ForkChoice(ctx context.Context, head, safe, finalized common.Hash) error
 	// Finalized returns the finalized block of the last fork choice, the
@@ -102,11 +109,56 @@ type ExecChain struct {
 	reader   dbservices.FullBlockReader
 	receipts *receipts.Generator
 	config   *chain.Config
+	// refused holds the cross-chain user transactions of the blocks fork
+	// choices dropped.
+	refused *Refusals
 }
 
 // NewExecChain returns the Chain of exec, read through db and reader.
 func NewExecChain(exec *execmodule.ExecModule, db kv.TemporalRoDB, reader dbservices.FullBlockReader, receipts *receipts.Generator, config *chain.Config) *ExecChain {
-	return &ExecChain{exec: exec, db: db, reader: reader, receipts: receipts, config: config}
+	return &ExecChain{exec: exec, db: db, reader: reader, receipts: receipts, config: config, refused: NewRefusals()}
+}
+
+// Refusals returns the cross-chain user transactions of the blocks fork
+// choices dropped, which no block may carry within their windows.
+func (c *ExecChain) Refusals() *Refusals { return c.refused }
+
+// dropped returns the cross-chain user transactions of the canonical blocks
+// above head's highest canonical ancestor, which a fork choice of head
+// drops, and the highest of those blocks. A head above the current one
+// extends it.
+func (c *ExecChain) dropped(ctx context.Context, head common.Hash) ([]common.Hash, uint64, error) {
+	cur, err := c.Head(ctx)
+	if err != nil || cur.Hash() == head {
+		return nil, 0, err
+	}
+	h, err := c.HeaderByHash(ctx, head)
+	if err != nil || h == nil || h.Number.Uint64() > cur.Number.Uint64() {
+		return nil, 0, err
+	}
+	for {
+		hash, ok, err := c.CanonicalHash(ctx, h.Number.Uint64())
+		if err != nil {
+			return nil, 0, err
+		}
+		if ok && hash == h.Hash() {
+			break
+		}
+		if h, err = c.HeaderByHash(ctx, h.ParentHash); err != nil || h == nil {
+			return nil, 0, err
+		}
+	}
+	var refused []common.Hash
+	for n := h.Number.Uint64() + 1; n <= cur.Number.Uint64(); n++ {
+		b, err := c.BlockByNumber(ctx, n)
+		if err != nil {
+			return nil, 0, err
+		}
+		if b != nil {
+			refused = append(refused, CrossChainUserTxs(b.Transactions())...)
+		}
+	}
+	return refused, cur.Number.Uint64(), nil
 }
 
 func (c *ExecChain) CanonicalHash(ctx context.Context, number uint64) (hash common.Hash, ok bool, err error) {
@@ -289,8 +341,7 @@ func (c *ExecChain) Extend(ctx context.Context, parent *types.Header, in HeaderI
 			return nil, err
 		}
 	}
-	// Assembly binds a native transaction's gas limit to its position.
-	built, err := c.assemble(ctx, in.Number, c.parameters(in, &staticTxns{txs: txs}, true))
+	built, err := c.Assemble(ctx, in, txs)
 	if err != nil {
 		return nil, err
 	}
@@ -298,6 +349,28 @@ func (c *ExecChain) Extend(ctx context.Context, parent *types.Header, in HeaderI
 		return nil, err
 	}
 	return built, nil
+}
+
+// Assemble builds the block of exactly txs with header inputs in on the
+// head, with its receipts, without committing it.
+func (c *ExecChain) Assemble(ctx context.Context, in HeaderInputs, txs []types.Transaction) (*types.BlockWithReceipts, error) {
+	// Assembly binds a native transaction's gas limit to its position.
+	built, err := c.assemble(ctx, in.Number, c.parameters(in, &staticTxns{txs: txs}, true))
+	if err != nil {
+		return nil, err
+	}
+	if err := in.check(built.Block.Header()); err != nil {
+		return nil, err
+	}
+	return built, nil
+}
+
+// check refuses header unless built from inputs in.
+func (in HeaderInputs) check(header *types.Header) error {
+	if !in.Matches(header) {
+		return fmt.Errorf("%w: block %d: built header differs from its inputs", ErrRejected, in.Number)
+	}
+	return nil
 }
 
 // Budgeted is a transaction provider whose block takes its transactions
@@ -361,8 +434,8 @@ func (c *ExecChain) parameters(in HeaderInputs, txs txnprovider.TxnProvider, str
 // commit inserts block, built from inputs in, validates it and makes it the
 // head.
 func (c *ExecChain) commit(ctx context.Context, in HeaderInputs, block *types.Block, safe, finalized common.Hash) error {
-	if !in.Matches(block.Header()) {
-		return fmt.Errorf("%w: block %d: built header differs from its inputs", ErrRejected, in.Number)
+	if err := in.check(block.Header()); err != nil {
+		return err
 	}
 	status, err := retryBusy(ctx, func() (execmodule.ExecutionStatus, bool, error) {
 		s, err := c.exec.InsertBlocks(ctx, []*types.Block{block})
@@ -440,7 +513,44 @@ func (c *ExecChain) Insert(ctx context.Context, blocks []*types.Block) error {
 	return nil
 }
 
+// validateWait bounds the wait for an execution module busy with work of
+// its own before a validation reports it busy.
+const validateWait = time.Second
+
+func (c *ExecChain) Import(ctx context.Context, block *types.Block, view execmodule.BlockStateView) error {
+	if err := c.Insert(ctx, []*types.Block{block}); err != nil {
+		return err
+	}
+	type validated struct {
+		r    execmodule.ValidationResult
+		view func() error
+	}
+	v, err := retryBusy(ctx, func() (validated, bool, error) {
+		r, view, err := c.exec.ValidateChainAndView(ctx, block, validateWait, view)
+		return validated{r, view}, r.ValidationStatus == execmodule.ExecutionStatusBusy, err
+	})
+	if err != nil {
+		return fmt.Errorf("validate block %d: %w", block.NumberU64(), err)
+	}
+	switch v.r.ValidationStatus {
+	case execmodule.ExecutionStatusSuccess:
+	case execmodule.ExecutionStatusBadBlock:
+		return fmt.Errorf("%w: block %d: %s", ErrRejected, block.NumberU64(), v.r.ValidationError)
+	default:
+		return fmt.Errorf("validate block %d: %s %s", block.NumberU64(), v.r.ValidationStatus, v.r.ValidationError)
+	}
+	if v.view == nil {
+		return fmt.Errorf("validate block %d: no view of its state", block.NumberU64())
+	}
+	return v.view()
+}
+
 func (c *ExecChain) ForkChoice(ctx context.Context, head, safe, finalized common.Hash) error {
+	// Read while the blocks a successful fork choice drops are canonical.
+	dropped, last, err := c.dropped(ctx, head)
+	if err != nil {
+		return fmt.Errorf("fork choice %x: %w", head, err)
+	}
 	r, err := retryBusy(ctx, func() (execmodule.ForkChoiceResult, bool, error) {
 		r, err := c.exec.UpdateForkChoice(ctx, head, safe, finalized)
 		return r, r.Status == execmodule.ExecutionStatusBusy, err
@@ -454,6 +564,9 @@ func (c *ExecChain) ForkChoice(ctx context.Context, head, safe, finalized common
 		return fmt.Errorf("%w: %w: fork choice %x: %s", ErrForkChoiceRefused, ErrBadBlock, head, r.ValidationError)
 	default:
 		return fmt.Errorf("%w: fork choice %x: %s %s", ErrForkChoiceRefused, head, r.Status, r.ValidationError)
+	}
+	if len(dropped) > 0 {
+		c.refused.Refuse(dropped, last)
 	}
 	// The module commits after it answers; reads go to the database.
 	c.exec.WaitIdle(ctx)

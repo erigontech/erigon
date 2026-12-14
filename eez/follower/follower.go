@@ -626,8 +626,19 @@ func (f *Follower) start(ctx context.Context) (uint64, error) {
 
 // executeGenesis executes the genesis of a chain still at it, which a node
 // writes without the state that block building, derivation and witness pins
-// read.
+// read. A genesis whose gas limit is not the l2 section's fails it: every
+// block's gas limit is the genesis one.
 func (f *Follower) executeGenesis(ctx context.Context) error {
+	genesis, err := f.chain.HeaderByNumber(ctx, 0)
+	if err != nil {
+		return err
+	}
+	if genesis == nil {
+		return errors.New("no L2 genesis block")
+	}
+	if err := f.l2.CheckGenesisGasLimit(genesis.GasLimit); err != nil {
+		return err
+	}
 	head, err := f.chain.Head(ctx)
 	if err != nil {
 		return err

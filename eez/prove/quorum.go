@@ -313,7 +313,8 @@ func (e *QuorumError) lost(attested, pending int) bool {
 
 // tally counts the refusals, failures a prover sent that no retry clears,
 // reports whether a failure lies with the node, and returns the first
-// refusal and the first transient failure by proof system.
+// refusal and the first transient failure by proof system, an outage only
+// when no other transient failure is among them.
 func (e *QuorumError) tally() (refusals int, node bool, refusal, transient error) {
 	failures := slices.SortedFunc(slices.Values(e.Failures), func(x, y MemberFailure) int { return x.ProofSystem.Cmp(y.ProofSystem) })
 	for _, f := range failures {
@@ -325,7 +326,7 @@ func (e *QuorumError) tally() (refusals int, node bool, refusal, transient error
 			if refusal == nil {
 				refusal = f.Err
 			}
-		case transient == nil:
+		case transient == nil || outage(transient) && !outage(f.Err):
 			transient = f.Err
 		}
 	}
@@ -351,7 +352,8 @@ func (e *QuorumError) GRPCStatus() *status.Status {
 
 // verdict returns the failed quorum's status and whether the request's
 // composition answers for it: refusals alone keeping the threshold out of
-// reach, or a transient failure; a member failure the node met is not.
+// reach, or a transient failure; neither a member failure the node met nor
+// members all unavailable, an outage.
 func (e *QuorumError) verdict() (*status.Status, bool) {
 	if e.Refused != nil {
 		return status.New(codes.FailedPrecondition, e.Error()), true
@@ -363,5 +365,5 @@ func (e *QuorumError) verdict() (*status.Status, bool) {
 	case node || transient == nil:
 		return status.New(codes.Unknown, e.Error()), false
 	}
-	return status.New(status.Code(transient), e.Error()), true
+	return status.New(status.Code(transient), e.Error()), slices.ContainsFunc(e.Failures, func(f MemberFailure) bool { return !outage(f.Err) })
 }

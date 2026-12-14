@@ -444,7 +444,8 @@ func TestProveRefusesAForeignAttestation(t *testing.T) {
 
 // TestProveStatus: only an unavailable prover, a timeout and an abort are
 // worth the same request again; a session the prover lost is an abort.
-// Whatever a prover sends is charged, a request cancelled here is not.
+// Whatever a prover sends is charged but UNAVAILABLE, an outage; a request
+// cancelled here is not.
 func TestProveStatus(t *testing.T) {
 	f := anchor402(t)
 	retryable := map[codes.Code]bool{codes.Unavailable: true, codes.DeadlineExceeded: true, codes.Aborted: true, codes.NotFound: true}
@@ -458,7 +459,7 @@ func TestProveStatus(t *testing.T) {
 			require.Error(t, err)
 			require.Equal(t, want, status.Code(err), err)
 			require.Equal(t, retryable[code], Retryable(err))
-			require.True(t, Charged(err), "sent by the prover")
+			require.Equal(t, code != codes.Unavailable, Charged(err), "sent by the prover")
 		})
 		if code == codes.NotFound {
 			continue
@@ -471,7 +472,7 @@ func TestProveStatus(t *testing.T) {
 			require.Error(t, err)
 			require.Equal(t, code, status.Code(err), err)
 			require.Equal(t, retryable[code], Retryable(err))
-			require.True(t, Charged(err), "sent by the prover")
+			require.Equal(t, code != codes.Unavailable, Charged(err), "sent by the prover")
 		})
 	}
 	t.Run("rejected OK", func(t *testing.T) {
@@ -711,6 +712,86 @@ func TestProveRefusesABrokenWindow(t *testing.T) {
 				defer p.mu.Unlock()
 				return p.aborted == 1
 			}, 5*time.Second, time.Millisecond, "the prover saw a complete window")
+		})
+	}
+}
+
+// readyPast has w's block n read only past start.
+func readyPast(w *Window, n uint64, start time.Time) {
+	load := w.Block
+	w.Block = func(ctx context.Context, m uint64) (*types.Block, *Witness, error) {
+		if m == n {
+			time.Sleep(time.Until(start) + 50*time.Millisecond)
+		}
+		return load(ctx, m)
+	}
+}
+
+// TestProveByCutoffBehindAReply: blocks ready past the start while a
+// block's reply is awaited end the request ErrTooLate at once, uncharged.
+func TestProveByCutoffBehindAReply(t *testing.T) {
+	defer func(d time.Duration) { exchange = d }(exchange)
+	exchange = 2 * time.Second
+	f := anchor402(t)
+	p := &prover{answer: f.proves, reply: func(_ int, fr *provepb.ClientFrame, r *provepb.ServerFrame) (*provepb.ServerFrame, error) {
+		if fr.GetBlock() != nil {
+			return nil, nil
+		}
+		return r, nil
+	}}
+	w := f.long(2)
+	start := time.Now().Add(200 * time.Millisecond)
+	readyPast(w, w.To, start)
+	begin := time.Now()
+	_, err := dial(t, serve(t, p), f).ProveBy(t.Context(), w, start, 5*time.Second)
+	require.ErrorIs(t, err, ErrTooLate)
+	require.False(t, Charged(err))
+	require.Less(t, time.Since(begin), exchange)
+	require.Nil(t, p.finalized())
+}
+
+// TestProveByCutoffOnAKeptStream: a cutoff met on the stream a
+// prevalidation kept ends the request there, on no other stream.
+func TestProveByCutoffOnAKeptStream(t *testing.T) {
+	f := anchor402(t)
+	p := &prover{answer: f.proves}
+	cl := dial(t, serve(t, p), f)
+	ok, err := cl.Prevalidate(t.Context(), f.RollupID, f.anchor, f.blocks[f.From], f.wit[f.From])
+	require.NoError(t, err)
+	require.True(t, ok)
+	w := f.long(3)
+	start := time.Now().Add(200 * time.Millisecond)
+	readyPast(w, w.From+1, start)
+	_, err = cl.ProveBy(t.Context(), w, start, 5*time.Second)
+	require.ErrorIs(t, err, ErrTooLate)
+	require.False(t, Charged(err))
+	require.Equal(t, 1, p.streams)
+}
+
+// TestProveByCutoffAfterTheProversDelay: blocks ready by the start go to
+// Finalize even when the prover's replies hold the pipeline past it, one
+// request at a time or a window past depth: the delay is the prover's.
+func TestProveByCutoffAfterTheProversDelay(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		lockstep bool
+		blocks   int
+		delay    time.Duration
+	}{{"lockstep", true, 3, 300 * time.Millisecond}, {"past depth", false, 12, 60 * time.Millisecond}} {
+		t.Run(c.name, func(t *testing.T) {
+			f := anchor402(t)
+			w := f.long(c.blocks)
+			p := &prover{answer: f.proves, reply: func(_ int, fr *provepb.ClientFrame, r *provepb.ServerFrame) (*provepb.ServerFrame, error) {
+				if b := fr.GetBlock(); b != nil && (!c.lockstep || b.Data.Number == w.To) {
+					time.Sleep(c.delay)
+				}
+				return r, nil
+			}}
+			cl := dial(t, serve(t, p), f)
+			cl.lockstep = c.lockstep
+			_, err := cl.ProveBy(t.Context(), w, time.Now().Add(200*time.Millisecond), 5*time.Second)
+			require.NotErrorIs(t, err, ErrTooLate)
+			require.NotNil(t, p.finalized())
 		})
 	}
 }

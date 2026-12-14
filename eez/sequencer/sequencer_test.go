@@ -200,11 +200,13 @@ func (h *harness) prebuilt(t *testing.T, parent *types.Header, txs ...[]byte) *t
 	return built.Block
 }
 
-// composed is a Sync slot a composer was asked for.
+// composed is a Sync slot a composer was asked for: target is the L1 block
+// after its L1 parent, zero in ModeEmpty.
 type composed struct {
 	parent     common.Hash
 	ts, target uint64
 	mode       sequencer.Mode
+	l1Parent   common.Hash
 }
 
 // slotComposer records the Sync slots it is asked for and the Sync blocks
@@ -212,18 +214,18 @@ type composed struct {
 type slotComposer struct {
 	calls     []composed
 	answer    func(parent *types.Header) *types.Block
-	txs       []types.Transaction
 	empty     bool
 	committed []common.Hash
 	recover   func(ctx context.Context)
 	recovered int
 }
 
-func (c *slotComposer) ComposeSyncSlot(_ context.Context, parent *types.Header, ts, target uint64, mode sequencer.Mode) sequencer.Composed {
-	c.calls = append(c.calls, composed{parent: parent.Hash(), ts: ts, target: target, mode: mode})
-	if c.txs != nil {
-		return sequencer.Composed{Txs: c.txs}
+func (c *slotComposer) ComposeSyncSlot(_ context.Context, parent *types.Header, ts uint64, l1Parent sequencer.L1Ref, mode sequencer.Mode) sequencer.Composed {
+	target := l1Parent.Number + 1
+	if mode == sequencer.ModeEmpty {
+		target = 0
 	}
+	c.calls = append(c.calls, composed{parent: parent.Hash(), ts: ts, target: target, mode: mode, l1Parent: l1Parent.Hash})
 	if c.answer == nil {
 		return sequencer.Composed{Empty: c.empty}
 	}
@@ -271,6 +273,21 @@ func (w *witnesses) Record(_ context.Context, p interface{ Close() }, h *types.H
 // Catchup however late; the composer's block is committed with its witness
 // and ends a run of off-grid skips, a stale one is not committed, and
 // recovery runs before a Sync slot or a Live tick reads the head.
+// TestSyncSlotNamesItsL1Parent: the composer is asked for a Sync slot on
+// the L1 block that anchored it, by hash.
+func TestSyncSlotNamesItsL1Parent(t *testing.T) {
+	h := newHarness(t)
+	c := &slotComposer{}
+	s := h.sequencerOf(t, sequencer.Config{Composer: c})
+	g := h.genesis.Time
+	s.SetClock(func() time.Time { return onTime(g + 12) })
+	l1Head := sequencer.L1Ref{Number: 1, Hash: common.Hash{0x9}, Time: g}
+	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: l1Head}))
+	require.Len(t, c.calls, 1)
+	require.Equal(t, l1Head.Hash, c.calls[0].l1Parent)
+	require.Equal(t, uint64(2), c.calls[0].target)
+}
+
 func TestComposer(t *testing.T) {
 	h := newHarness(t)
 	c := &slotComposer{}
@@ -295,7 +312,7 @@ func TestComposer(t *testing.T) {
 	}
 
 	s.SetClock(func() time.Time { return onTime(g + 12) })
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: 1}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1}}))
 	require.Equal(t, uint64(6), h.head(t).Number.Uint64(), "the pool fills the Sync block the composer leaves")
 	require.Equal(t, composed{parent: hash(5), ts: g + 12, target: 2, mode: sequencer.ModeSteady}, call(0))
 	require.Equal(t, []common.Hash{hash(6)}, c.committed)
@@ -305,13 +322,13 @@ func TestComposer(t *testing.T) {
 		require.NoError(t, s.Handle(ctx, sequencer.LiveTick{SyncHeight: 12}))
 	}
 	five := moveBack(5)
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 12, Time: g + 24, L1Head: 2}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 12, Time: g + 24, L1Head: sequencer.L1Ref{Number: 2}}))
 	require.Equal(t, uint64(12), h.head(t).Number.Uint64())
 	require.Equal(t, five, h.block(t, 6).ParentHash())
 	require.Equal(t, composed{parent: hash(11), ts: g + 24, target: 3, mode: sequencer.ModeCatchup}, call(1))
 
 	// A slot off the grid is skipped; the composer's Sync block ends the run.
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 18, Time: g + 37, L1Head: 3}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 18, Time: g + 37, L1Head: sequencer.L1Ref{Number: 3}}))
 	require.Equal(t, 1, s.Status().OffGridSkips)
 	var built *types.Block
 	c.answer = func(parent *types.Header) *types.Block {
@@ -319,7 +336,7 @@ func TestComposer(t *testing.T) {
 		return built
 	}
 	s.SetClock(func() time.Time { return onTime(g + 36).Add(time.Millisecond) })
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 18, Time: g + 36, L1Head: 3}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 18, Time: g + 36, L1Head: sequencer.L1Ref{Number: 3}}))
 	require.Equal(t, composed{parent: hash(17), ts: g + 36, target: 0, mode: sequencer.ModeEmpty}, call(2))
 	require.Equal(t, built.Hash(), h.head(t).Hash())
 	require.Len(t, h.block(t, 18).Transactions(), 1)
@@ -331,14 +348,14 @@ func TestComposer(t *testing.T) {
 
 	c.answer = nil
 	s.SetClock(func() time.Time { return onTime(g + 96) })
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 48, Time: g + 96, L1Head: 8}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 48, Time: g + 96, L1Head: sequencer.L1Ref{Number: 8}}))
 	require.Equal(t, uint64(48), h.head(t).Number.Uint64())
 	require.Equal(t, composed{parent: hash(47), ts: g + 96, target: 9, mode: sequencer.ModeCatchup}, call(3))
 
 	// A block on a parent that is no longer the head is not committed.
 	c.answer = func(*types.Header) *types.Block { return built }
 	s.SetClock(func() time.Time { return onTime(g + 108) })
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 54, Time: g + 108, L1Head: 9}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 54, Time: g + 108, L1Head: sequencer.L1Ref{Number: 9}}))
 	require.Equal(t, composed{parent: hash(53), ts: g + 108, target: 10, mode: sequencer.ModeSteady}, call(4))
 	require.Equal(t, uint64(53), h.head(t).Number.Uint64())
 	require.Equal(t, 9, c.recovered)
@@ -354,7 +371,7 @@ func TestComposer(t *testing.T) {
 	// stays Catchup at its trigger's instant, long past that time.
 	c.answer = nil
 	s.SetClock(func() time.Time { return time.Unix(int64(g+786), 0) })
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 396, Time: g + 792, L1Head: 66}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 396, Time: g + 792, L1Head: sequencer.L1Ref{Number: 66}}))
 	require.Equal(t, uint64(348), h.head(t).Number.Uint64())
 	require.Equal(t, composed{parent: hash(347), ts: g + 696, target: 67, mode: sequencer.ModeCatchup}, call(5))
 
@@ -363,7 +380,7 @@ func TestComposer(t *testing.T) {
 	h.pool.hold(353)
 	c.empty = true
 	s.SetClock(func() time.Time { return onTime(g + 708) })
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 354, Time: g + 708, L1Head: 67}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 354, Time: g + 708, L1Head: sequencer.L1Ref{Number: 67}}))
 	require.Equal(t, uint64(354), h.head(t).Number.Uint64())
 	require.Equal(t, sequencer.ModeSteady, call(6).mode)
 	require.Empty(t, h.block(t, 354).Transactions(), "the pool filled an empty Sync block")
@@ -424,6 +441,27 @@ func TestBlocksLeaveTheHeld(t *testing.T) {
 	require.NotEqual(t, tx.Hash(), b.Transactions()[0].Hash())
 }
 
+// TestBlocksLeaveTheRefused: a cross-chain transaction of a dropped block
+// is left out of a block whose parent its window covers.
+func TestBlocksLeaveTheRefused(t *testing.T) {
+	h := newHarness(t)
+	free, refused := h.c.Transfer(common.HexToAddress("0xb0b"), 1), h.c.Transfer(common.HexToAddress("0xb0b"), 2)
+	tx, err := types.DecodeTransaction(refused)
+	require.NoError(t, err)
+	h.pool.add(t, free)
+	h.pool.add(t, refused)
+	var parents []uint64
+	s := h.sequencerOf(t, sequencer.Config{Refused: func(hash common.Hash, parent uint64) bool {
+		parents = append(parents, parent)
+		return hash == tx.Hash()
+	}})
+	require.NoError(t, s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 12}))
+	b := h.block(t, 1)
+	require.Len(t, b.Transactions(), 1, "the free one alone")
+	require.NotEqual(t, tx.Hash(), b.Transactions()[0].Hash())
+	require.Contains(t, parents, uint64(0), "asked for the block's parent")
+}
+
 // TestSubstitute is T-SEQ-5 for a failed bundle: at the composer's request
 // the head moves back below the failed Sync block and an empty sibling, its
 // witness recorded, takes its place; once L1 settles that height nothing is
@@ -441,7 +479,7 @@ func TestSubstitute(t *testing.T) {
 		return h.prebuilt(t, parent, h.c.Transfer(common.HexToAddress("0xb0b"), 1))
 	}
 	s.SetClock(func() time.Time { return onTime(g + 12) })
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: 1}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1}}))
 	require.Len(t, c.calls, 1)
 	require.Equal(t, sequencer.ModeSteady, c.calls[0].mode)
 	failed := h.block(t, 6)
@@ -518,7 +556,7 @@ func TestSubstituteRace(t *testing.T) {
 		return h.prebuilt(t, parent, h.c.Transfer(common.HexToAddress("0xb0b"), 1))
 	}
 	s.SetClock(func() time.Time { return onTime(g + 12) })
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: 1}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1}}))
 	c.answer = nil
 	failed := h.block(t, 6)
 	require.Len(t, failed.Transactions(), 1)
@@ -569,7 +607,7 @@ func TestSubstituteRetries(t *testing.T) {
 			return h.prebuilt(t, parent, h.c.Transfer(common.HexToAddress("0xb0b"), 1))
 		}
 		s.SetClock(func() time.Time { return onTime(g + 12) })
-		require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: 1}))
+		require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1}}))
 		c.answer = nil
 		failed := h.block(t, 6)
 		require.Len(t, failed.Transactions(), 1)
@@ -658,7 +696,7 @@ func TestSettledRival(t *testing.T) {
 	g := h.genesis.Time
 
 	h.pool.add(t, h.c.Transfer(common.HexToAddress("0xb0b"), 1))
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: 1}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1}}))
 	for range 3 {
 		require.NoError(t, s.Handle(ctx, sequencer.LiveTick{SyncHeight: 12}))
 	}
@@ -674,7 +712,7 @@ func TestSettledRival(t *testing.T) {
 	derivertest.RequireChain(t, h.chain, rival.Blocks...)
 	require.Equal(t, rival.Blocks[5].Hash(), h.head(t).Hash(), "the speculative suffix is gone")
 
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 12, Time: g + 24, L1Head: 2}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 12, Time: g + 24, L1Head: sequencer.L1Ref{Number: 2}}))
 	require.Equal(t, uint64(12), h.head(t).Number.Uint64())
 	require.Equal(t, rival.Blocks[5].Hash(), h.block(t, 7).ParentHash())
 }
@@ -690,12 +728,12 @@ func TestL1Reorg(t *testing.T) {
 	ctx := t.Context()
 	g := h.genesis.Time
 
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: 1}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1}}))
 	first := h.settle(t, 1, 6)
 	c.answer = func(parent *types.Header) *types.Block {
 		return h.prebuilt(t, parent, h.c.Transfer(common.HexToAddress("0xb0b"), 1))
 	}
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 12, Time: g + 24, L1Head: 2}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 12, Time: g + 24, L1Head: sequencer.L1Ref{Number: 2}}))
 	c.answer = nil
 	failed := h.block(t, 12)
 	require.Len(t, failed.Transactions(), 1)
@@ -715,7 +753,7 @@ func TestL1Reorg(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ok, "block 7 left the canonical chain")
 
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 18, Time: g + 36, L1Head: 3}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 18, Time: g + 36, L1Head: sequencer.L1Ref{Number: 3}}))
 	require.Equal(t, uint64(18), h.head(t).Number.Uint64())
 	require.Equal(t, g+36, h.head(t).Time)
 	require.Equal(t, seven.Hash(), h.block(t, 7).Hash(), "an empty pool rebuilds the same block")
@@ -737,7 +775,7 @@ func TestRestart(t *testing.T) {
 	ctx := t.Context()
 	g := h.genesis.Time
 
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: 1}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1}}))
 	h.pool.add(t, h.c.Transfer(common.HexToAddress("0xb0b"), 1))
 	for range 3 {
 		require.NoError(t, s.Handle(ctx, sequencer.LiveTick{SyncHeight: 12}))
@@ -777,7 +815,7 @@ func TestRestartDropsTheTail(t *testing.T) {
 	ctx := t.Context()
 	g := h.genesis.Time
 
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: 1}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1}}))
 	h.pool.add(t, h.c.Transfer(common.HexToAddress("0xb0b"), 1))
 	for range 3 {
 		require.NoError(t, s.Handle(ctx, sequencer.LiveTick{SyncHeight: 12}))
@@ -831,19 +869,24 @@ func TestRestartDropsTheTail(t *testing.T) {
 	require.Equal(t, uint64(6), f.Status().Safe)
 }
 
-// TestComposerTxs: a composer's transactions are the Sync block's, in
-// order, whatever the pool holds, and the block's witness is recorded.
-func TestComposerTxs(t *testing.T) {
+// TestComposerBlock: a composer's Sync block, assembled on the head, is
+// committed whatever the pool holds, and its witness is recorded.
+func TestComposerBlock(t *testing.T) {
 	h := newHarness(t)
 	w := &witnesses{follower: h.follower, pinned: map[common.Hash]common.Hash{}}
 	txs := h.pool.decode(t, h.c.Transfer(common.HexToAddress("0xb0b"), 1), h.c.Transfer(common.HexToAddress("0xb0b"), 2))
 	h.pool.hold(5)
 	h.pool.add(t, h.c.Transfer(common.HexToAddress("0xca1"), 3))
-	c := &slotComposer{txs: txs}
-	s := h.sequencerOf(t, sequencer.Config{Composer: c, Witnesses: w})
+	var s *sequencer.Sequencer
+	c := &slotComposer{answer: func(parent *types.Header) *types.Block {
+		b, err := h.follower.Assemble(t.Context(), s.Inputs(parent), txs)
+		require.NoError(t, err)
+		return b.Block
+	}}
+	s = h.sequencerOf(t, sequencer.Config{Composer: c, Witnesses: w})
 	g := h.genesis.Time
 	s.SetClock(func() time.Time { return onTime(g + 12) })
-	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: 1}))
+	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1}}))
 	sync := h.block(t, 6)
 	require.Equal(t, sync.Hash(), h.head(t).Hash())
 	var got []common.Hash
@@ -855,17 +898,17 @@ func TestComposerTxs(t *testing.T) {
 	require.Equal(t, h.block(t, 5).Hash(), w.pinned[sync.Hash()])
 }
 
-// TestComposerNoTxs: a composer's empty transaction list is an empty Sync
-// block, whatever the pool holds.
-func TestComposerNoTxs(t *testing.T) {
+// TestComposerEmpty: a composer's empty answer is an empty Sync block,
+// whatever the pool holds.
+func TestComposerEmpty(t *testing.T) {
 	h := newHarness(t)
 	h.pool.hold(5)
 	h.pool.add(t, h.c.Transfer(common.HexToAddress("0xca1"), 3))
-	c := &slotComposer{txs: []types.Transaction{}}
+	c := &slotComposer{empty: true}
 	s := h.sequencerOf(t, sequencer.Config{Composer: c})
 	g := h.genesis.Time
 	s.SetClock(func() time.Time { return onTime(g + 12) })
-	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: 1}))
+	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1}}))
 	require.Empty(t, h.block(t, 6).Transactions())
 	require.Equal(t, []common.Hash{h.block(t, 6).Hash()}, c.committed)
 }
@@ -903,7 +946,7 @@ func TestSequencer(t *testing.T) {
 	collector := *derivertest.Config().FeeCollector
 
 	h.pool.add(t, h.c.Transfer(common.HexToAddress("0xb0b"), 1), h.c.Transfer(common.HexToAddress("0xb0b"), 2))
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: 1}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1}}))
 	require.Equal(t, uint64(6), h.head(t).Number.Uint64())
 	require.Equal(t, g+12, h.head(t).Time)
 	st := s.Status()
@@ -925,21 +968,21 @@ func TestSequencer(t *testing.T) {
 		require.NoError(t, s.Handle(ctx, sequencer.LiveTick{SyncHeight: 12}))
 	}
 	require.Equal(t, uint64(9), h.head(t).Number.Uint64())
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 12, Time: g + 24, L1Head: 2}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 12, Time: g + 24, L1Head: sequencer.L1Ref{Number: 2}}))
 	require.Equal(t, uint64(12), h.head(t).Number.Uint64())
 	require.Equal(t, [3]uint64{6, 4, 2}, s.Status().Produced)
 
 	// Six slots behind: one Catchup to the target.
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 48, Time: g + 96, L1Head: 8}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 48, Time: g + 96, L1Head: sequencer.L1Ref{Number: 8}}))
 	require.Equal(t, uint64(48), h.head(t).Number.Uint64())
 	require.Equal(t, g+96, h.head(t).Time)
 
 	// A slot whose timestamp is not on the head's cadence: its Sync block is
 	// skipped.
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 54, Time: g + 110, L1Head: 9}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 54, Time: g + 110, L1Head: sequencer.L1Ref{Number: 9}}))
 	require.Equal(t, uint64(53), h.head(t).Number.Uint64())
 	require.Equal(t, 1, s.Status().OffGridSkips)
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 60, Time: g + 120, L1Head: 10}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 60, Time: g + 120, L1Head: sequencer.L1Ref{Number: 10}}))
 	require.Equal(t, uint64(60), h.head(t).Number.Uint64())
 	require.Zero(t, s.Status().OffGridSkips)
 }
@@ -958,7 +1001,7 @@ func TestSequencerCap(t *testing.T) {
 	h := newHarness(t)
 	s := h.sequencer(t, 4)
 	s.SetClock(func() time.Time { return time.Unix(int64(h.genesis.Time), 0) })
-	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: h.genesis.Time + 12, L1Head: 1}))
+	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: h.genesis.Time + 12, L1Head: sequencer.L1Ref{Number: 1}}))
 	require.Equal(t, uint64(4), h.head(t).Number.Uint64())
 	require.NoError(t, s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 12}))
 	require.Equal(t, uint64(4), h.head(t).Number.Uint64())
@@ -1063,7 +1106,7 @@ func TestFullCatchupSettlesPerSlot(t *testing.T) {
 	require.NoError(t, err)
 
 	const sync = 24
-	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: sync, Time: h.genesis.Time + 2*sync, L1Head: 4}))
+	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: sync, Time: h.genesis.Time + 2*sync, L1Head: sequencer.L1Ref{Number: 4}}))
 	require.Equal(t, uint64(sync), h.head(t).Number.Uint64())
 
 	k := devnet().K()
@@ -1117,7 +1160,7 @@ func TestFullCatchupKeepsTheGridEmpty(t *testing.T) {
 	s, err := sequencer.New(derivertest.Config(), sequencer.Config{Timing: devnet(), Composer: &slotComposer{empty: true}}, h.follower, newFull(t, h), log.New())
 	require.NoError(t, err)
 	const sync = 24
-	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: sync, Time: h.genesis.Time + 2*sync, L1Head: 4}))
+	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: sync, Time: h.genesis.Time + 2*sync, L1Head: sequencer.L1Ref{Number: 4}}))
 	require.Equal(t, uint64(sync), h.head(t).Number.Uint64())
 	k := devnet().K()
 	for n := uint64(1); n <= sync; n++ {
@@ -1137,8 +1180,8 @@ func TestLiveTickKeepsTheGridEmpty(t *testing.T) {
 	require.NoError(t, err)
 	ctx := t.Context()
 	g := h.genesis.Time
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 12, Time: g + 24, L1Head: 2}))
-	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 18, Time: g + 37, L1Head: 3}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 12, Time: g + 24, L1Head: sequencer.L1Ref{Number: 2}}))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 18, Time: g + 37, L1Head: sequencer.L1Ref{Number: 3}}))
 	require.Equal(t, 1, s.Status().OffGridSkips)
 	require.Equal(t, uint64(17), h.head(t).Number.Uint64())
 	require.NotEmpty(t, h.block(t, 17).Transactions())
@@ -1163,9 +1206,6 @@ func (p *chunkProver) ProveBy(_ context.Context, w *prove.Window, _ time.Time, _
 
 // chunkPoster signs postings and sends them nowhere.
 type chunkPoster struct{ key *ecdsa.PrivateKey }
-
-func (p *chunkPoster) From() common.Address { return crypto.PubkeyToAddress(p.key.PublicKey) }
-func (*chunkPoster) Tip() uint256.Int       { return uint256.Int{} }
 
 func (p *chunkPoster) Sign(_ context.Context, input []byte, gas uint64) (types.Transaction, error) {
 	to := common.Address{0xee}
@@ -1202,7 +1242,7 @@ func TestFullCatchupSettlesInChunks(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	prover := &chunkProver{}
-	c := composer.New(composer.Config{
+	c := composer.NewSettlement(composer.Config{
 		Batcher: &composer.Batcher{RollupID: cc.L2.(*config.L2Config).RollupID, ProofSystems: []common.Address{{0xab}}, Signer: types.LatestSignerForChainID(cc.ChainID)},
 		K:       k, MaxBlocks: composer.GridCap(300, k), MaxGas: composer.MaxPostBatchGas, Proof: time.Second,
 	}, h.chain, noWitnesses{}, prover, &chunkPoster{key: key},
@@ -1212,7 +1252,7 @@ func TestFullCatchupSettlesInChunks(t *testing.T) {
 	s, err := sequencer.New(cc, sequencer.Config{Timing: devnet(), Composer: c}, h.follower, newFull(t, h), log.New())
 	require.NoError(t, err)
 	const sync = 24
-	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: sync, Time: h.genesis.Time + 2*sync, L1Head: 4}))
+	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: sync, Time: h.genesis.Time + 2*sync, L1Head: sequencer.L1Ref{Number: 4}}))
 	require.Equal(t, uint64(sync), h.head(t).Number.Uint64())
 	require.Equal(t, [][2]uint64{{1, k}}, prover.windows, "the one chunk within the gas limit")
 }
@@ -1288,7 +1328,7 @@ func TestLateSyncBlockIsEmpty(t *testing.T) {
 		}
 		s.SetClock(func() time.Time { return now })
 
-		require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: sync, L1Head: 1}))
+		require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: sync, L1Head: sequencer.L1Ref{Number: 1}}))
 		require.Equal(t, uint64(6), h.head(t).Number.Uint64())
 		for n := uint64(1); n < 6; n++ {
 			require.Len(t, h.block(t, n).Transactions(), 1, "late %v, block %d", late, n)
@@ -1455,4 +1495,71 @@ func hashes(txs types.Transactions) []common.Hash {
 		out = append(out, tx.Hash())
 	}
 	return out
+}
+
+// recordingBuilder is a composers' builder that answers with build and
+// records each call.
+type recordingBuilder struct {
+	build  func(parent *types.Header) (*types.Block, error)
+	kinds  []sequencer.Kind
+	within []time.Duration
+}
+
+func (b *recordingBuilder) Build(_ context.Context, kind sequencer.Kind, parent *types.Header, _ uint64, within time.Duration) (*types.Block, error) {
+	b.kinds, b.within = append(b.kinds, kind), append(b.within, within)
+	return b.build(parent)
+}
+
+func unavailable(*types.Header) (*types.Block, error) { return nil, sequencer.ErrComposerUnavailable }
+
+// TestBlockBuilderShares: at a slot's trigger each Live and Future block
+// asks the composers within its share of the time left to the Sync block's
+// compose deadline, the Sync block counting twice; the plain Sync block is
+// asked without a bound. With no block from a composer, the sequencer builds
+// each from the pool.
+func TestBlockBuilderShares(t *testing.T) {
+	h := newHarness(t)
+	b := &recordingBuilder{build: unavailable}
+	s := h.sequencerOf(t, sequencer.Config{Builder: b})
+	g := h.genesis.Time
+	s.SetClock(func() time.Time { return time.Unix(int64(g), 0) })
+	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1, Time: g}}))
+	// 12 s less the 5.5 s of proof and slack and the 200 ms margin.
+	ms := func(v int64) time.Duration { return time.Duration(v) * time.Millisecond }
+	require.Equal(t, []sequencer.Kind{sequencer.Live, sequencer.Live, sequencer.Live, sequencer.Future, sequencer.Future, sequencer.Sync}, b.kinds)
+	require.Equal(t, []time.Duration{ms(6_300 / 7), ms(6_300 / 6), ms(6_300 / 5), ms(6_300 / 4), ms(6_300 / 3), 0}, b.within)
+	require.Equal(t, uint64(6), h.block(t, 6).NumberU64())
+}
+
+// TestBlockBuilderUnderMinTicket: a block whose share is under 100 ms is
+// built from the pool without asking the composers.
+func TestBlockBuilderUnderMinTicket(t *testing.T) {
+	h := newHarness(t)
+	b := &recordingBuilder{build: unavailable}
+	s := h.sequencerOf(t, sequencer.Config{Builder: b})
+	g := h.genesis.Time
+	// 250 ms to the compose deadline: at most 250/3 ms a block.
+	s.SetClock(func() time.Time { return onTime(g + 12).Add(-sequencer.SyncPrepareMargin - 250*time.Millisecond) })
+	require.NoError(t, s.Handle(t.Context(), sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1, Time: g}}))
+	require.Equal(t, []sequencer.Kind{sequencer.Sync}, b.kinds)
+	require.Equal(t, uint64(6), h.block(t, 6).NumberU64())
+}
+
+// TestBlockBuilderTakesTheComposersBlock: the sequencer commits the block a
+// composer gives; a failure other than no composer's block stops the tick.
+func TestBlockBuilderTakesTheComposersBlock(t *testing.T) {
+	h := newHarness(t)
+	h.pool.add(t, h.c.Transfer(common.HexToAddress("0xb0b"), 1))
+	var given *types.Block
+	b := &recordingBuilder{build: func(parent *types.Header) (*types.Block, error) {
+		given = h.prebuilt(t, parent)
+		return given, nil
+	}}
+	s := h.sequencerOf(t, sequencer.Config{Builder: b})
+	require.NoError(t, s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 12}))
+	require.Equal(t, given.Hash(), h.block(t, 1).Hash())
+	require.Empty(t, given.Transactions(), "the composer's block, not the pool's")
+
+	b.build = func(*types.Header) (*types.Block, error) { return nil, errors.New("import failed") }
+	require.ErrorContains(t, s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 12}), "import failed")
 }

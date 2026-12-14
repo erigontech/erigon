@@ -480,6 +480,12 @@ func TestInitGenesis(t *testing.T) {
 		"--eez.registry.deployblock=12", "--eez.rollupid=1", "--eez.l1.blocktime=12s", "--eez.l2.blocktime=2s"))
 	require.IsType(t, &config.L2Config{}, g.Config.L2)
 	require.Equal(t, uint64(30_000_000), g.Config.L2.(*config.L2Config).BlockGasLimit)
+
+	// A section carried with another gas limit than the genesis block's.
+	carried := plain()
+	carried.Config.L2 = networks.Devnet.Genesis.Config.L2
+	carried.GasLimit = 29_000_000
+	require.ErrorIs(t, initGenesis(t, carried, "--eez.enabled"), ErrConfig)
 }
 
 func TestApplyGenesis(t *testing.T) {
@@ -526,6 +532,48 @@ func TestApplyGenesis(t *testing.T) {
 // --eez.attesters, which the attester --eez.attester.address signs for the
 // proof system --eez.proofsystem. Each flag needs it, and it needs the
 // sequencer and an L1 node to post through, on a node of its own.
+// TestComposeListenFlags: --eez.compose.listen serves the sequencer's
+// composer processes over compose.v1, each block's ticket waiting the
+// ticket timeout, 500ms by default. It requires --eez.composer and the
+// sequencer's key, whose heads the composers follow, and leaves out the
+// fronts.
+func TestComposeListenFlags(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string) string {
+		key, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		file := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(file, []byte(hex.EncodeToString(crypto.FromECDSA(key))), 0o600))
+		return file
+	}
+	composer := []string{
+		"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.sequencer", "--eez.proof.time=5s", "--eez.composer",
+		"--eez.poster.keyfile=" + write("poster"), "--eez.attesters=http://127.0.0.1:50061",
+		"--eez.attester.address=0x70997970C51812dc3A010C7d01b50e0d17dc79C8", "--eez.proofsystem=0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512",
+	}
+	listen := append(slices.Clone(composer), "--eez.sequencer.keyfile="+write("sequencer"), "--eez.compose.listen=127.0.0.1:9550")
+	cfg, err := parse(t, listen...)
+	require.NoError(t, err)
+	require.Equal(t, "127.0.0.1:9550", cfg.Sequencer.Composer.ComposeListen)
+	require.Equal(t, 500*time.Millisecond, cfg.Sequencer.Composer.TicketTimeout)
+	cfg, err = parse(t, append(slices.Clone(listen), "--eez.compose.tickettimeout=300ms")...)
+	require.NoError(t, err)
+	require.Equal(t, 300*time.Millisecond, cfg.Sequencer.Composer.TicketTimeout)
+
+	for want, args := range map[string][]string{
+		"requires --eez.sequencer.keyfile":     append(slices.Clone(composer), "--eez.compose.listen=127.0.0.1:9550"),
+		"not --eez.composer.l1front":           append(slices.Clone(listen), "--eez.composer.l1front=127.0.0.1:8547"),
+		"tickettimeout requires --eez.compose": append(slices.Clone(composer), "--eez.compose.tickettimeout=300ms"),
+		"is under 100ms":                       append(slices.Clone(listen), "--eez.compose.tickettimeout=50ms"),
+		"is not host:port":                     append(slices.Clone(composer), "--eez.compose.listen=nohost"),
+		"listen requires --eez.composer":       {"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.sequencer", "--eez.proof.time=5s", "--eez.compose.listen=127.0.0.1:9550"},
+	} {
+		_, err := parse(t, args...)
+		require.ErrorIs(t, err, ErrConfig, want)
+		require.ErrorContains(t, err, want)
+	}
+}
+
 func TestComposerFlags(t *testing.T) {
 	dir := t.TempDir()
 	key, err := crypto.GenerateKey()

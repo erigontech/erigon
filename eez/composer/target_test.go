@@ -111,11 +111,11 @@ func newTargetFixture(t *testing.T) *targetFixture {
 }
 
 // source returns a source on reader whose proxies manager registers, its
-// posting open with no sender or gas.
+// posting open with no gas limit.
 func (f *targetFixture) source(t *testing.T, reader state.StateReader, manager common.Address) *Source {
 	t.Helper()
 	src := f.unposted(reader, manager)
-	require.NoError(t, src.PostedBy(common.Address{}, new(uint256.Int), 0))
+	src.Posting(0)
 	return src
 }
 
@@ -123,12 +123,11 @@ func (f *targetFixture) unposted(reader state.StateReader, manager common.Addres
 	return NewSource(chain.TestChainOsakaConfig, f.header, reader, func(uint64) (common.Hash, error) { return common.Hash{}, nil }, manager, protocol.MainnetRollupID)
 }
 
-// posted replaces the fixture's source with one whose posting poster,
-// funded with balance, sends with tip and gasLimit.
-func (f *targetFixture) posted(poster common.Address, balance, tip, gasLimit uint64) error {
-	f.m.fund(poster, balance)
+// posted replaces the fixture's source with one whose posting has
+// gasLimit.
+func (f *targetFixture) posted(gasLimit uint64) {
 	f.src = f.unposted(f.m, protocol.EEZL2Address)
-	return f.src.PostedBy(poster, uint256.NewInt(tip), gasLimit)
+	f.src.Posting(gasLimit)
 }
 
 func (f *targetFixture) proxyOf(t *testing.T, p common.Address) (protocol.Proxy, bool) {
@@ -346,55 +345,26 @@ func TestAtomicSharesThePosting(t *testing.T) {
 	require.ErrorIs(t, err, errPostingClosed)
 }
 
-// TestExecuteRunsInThePosting: a target sees the posting's sender as the
-// origin and its price, the block's base fee and the poster's tip, as the
-// gas price.
+// TestExecuteRunsInThePosting: a target sees the manager, its caller, as
+// the origin, and no gas price: the posting's frames are fee-free calls.
 func TestExecuteRunsInThePosting(t *testing.T) {
 	f := newTargetFixture(t)
-	poster := common.Address{0xee, 0x01}
-	require.NoError(t, f.posted(poster, 0, 2, 0))
+	f.posted(1_000_000)
 	out, err := f.execute(&Call{Target: originTarget, Source: l2Sender, SourceRollup: l2Rollup})
 	require.NoError(t, err)
-	require.Equal(t, slices.Concat(word(poster), num(3)), out)
-}
-
-// TestExecuteBuysThePostingsGas: as it opens, once, the posting moves its
-// sender's nonce on and buys its gas limit at its price from it; a sender
-// that cannot pay leaves it closed.
-func TestExecuteBuysThePostingsGas(t *testing.T) {
-	f := newTargetFixture(t)
-	poster := common.Address{0xee, 0x01}
-	// 1,000,000 gas at the base fee, 1, plus the tip, 2.
-	require.NoError(t, f.posted(poster, 1e9, 2, 1_000_000))
-	for range 2 {
-		out, err := f.execute(&Call{Target: originBalance, Source: l2Sender, SourceRollup: l2Rollup})
-		require.NoError(t, err)
-		require.Equal(t, num(1e9-3_000_000), out)
-	}
-	require.Equal(t, uint64(1), f.nonce(t, poster))
-
-	f = newTargetFixture(t)
-	err := f.posted(poster, 2_999_999, 2, 1_000_000)
-	require.ErrorContains(t, err, "does not buy the posting's gas")
-	require.Zero(t, f.nonce(t, poster), "a posting that does not open leaves its sender")
-	_, err = f.execute(&Call{Target: originBalance, Source: l2Sender, SourceRollup: l2Rollup})
-	require.ErrorIs(t, err, errPostingClosed)
+	require.Equal(t, slices.Concat(word(protocol.EEZL2Address), num(0)), out)
 }
 
 // TestRunAfterThePosting: a trigger of a bundle without outbound calls
-// still runs after its posting: the poster's nonce moved on and its gas
-// bought.
+// still runs after its posting.
 func TestRunAfterThePosting(t *testing.T) {
 	f := newTargetFixture(t)
-	poster := common.Address{0xee, 0x01}
-	require.NoError(t, f.posted(poster, 1e9, 2, 1_000_000))
+	f.posted(1_000_000)
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	f.m.fund(crypto.PubkeyToAddress(key.PublicKey), 1e18)
 	_, err = f.src.Run(t.Context(), (&sourceFixture{key: key}).tx(t, 0, probe, 0, nil), (&echo{}).dispatch, nil)
 	require.NoError(t, err)
-	require.Equal(t, uint64(1), f.nonce(t, poster))
-	require.Equal(t, uint64(1e9-3_000_000), f.balance(t, poster))
 }
 
 // TestExecuteWithinThePostingsGas: a frame gets at most what the posting's
@@ -411,7 +381,7 @@ func TestExecuteWithinThePostingsGas(t *testing.T) {
 	require.Greater(t, left(t, newTargetFixture(t)), uint64(1_000_000), "no posting: the frame's own bound")
 	posted := func(t *testing.T, gasLimit uint64) *targetFixture {
 		f := newTargetFixture(t)
-		require.NoError(t, f.posted(common.Address{0xee, 0x01}, 1e9, 0, gasLimit))
+		f.posted(gasLimit)
 		return f
 	}
 

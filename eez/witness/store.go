@@ -157,6 +157,22 @@ func (c *Capture) Record(ctx context.Context, pin interface{ Close() }, h *types
 	if err != nil {
 		return err
 	}
+	return c.keep(ctx, h, w)
+}
+
+// RecordValidated builds and keeps the witness of block h, validated and not
+// yet committed, from blockTx, a view holding its executed state, and
+// parentState, its parent's.
+func (c *Capture) RecordValidated(ctx context.Context, blockTx kv.TemporalTx, parentState kv.TemporalGetter, h *types.Header) error {
+	w, err := c.builder.Validated(ctx, blockTx, parentState, h.Hash())
+	if err != nil {
+		return err
+	}
+	return c.keep(ctx, h, w)
+}
+
+// keep stores w, the witness of block h.
+func (c *Capture) keep(ctx context.Context, h *types.Header, w *jsonrpc.ExecutionWitnessResult) error {
 	// Pruning first lets a full store take witnesses again once finality
 	// advances.
 	if err := c.store.Prune(ctx, c.finalized()); err != nil {

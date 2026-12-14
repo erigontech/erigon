@@ -223,6 +223,15 @@ var (
 		Name:  "eez.composer.l2front",
 		Usage: "host:port of the L2 front, where wallets send the chain's transactions that call L1, with --eez.composer.l2rpc; rollup0 chains only",
 	}
+	ComposeListenFlag = cli.StringFlag{
+		Name:  "eez.compose.listen",
+		Usage: "host:port where composer processes subscribe over compose.v1 and build the sequencer's blocks; requires --eez.sequencer.keyfile, whose heads they follow, and leaves out --eez.composer.l1front and --eez.composer.l2front",
+	}
+	ComposeTicketTimeoutFlag = cli.DurationFlag{
+		Name:  "eez.compose.tickettimeout",
+		Usage: "how long a Live, Future or plain Sync block waits for the composers' answers, from 100ms to below the L2 block time",
+		Value: 500 * time.Millisecond,
+	}
 	ComposerL2RPCFlag = cli.StringFlag{
 		Name:  "eez.composer.l2rpc",
 		Usage: "http(s) URL of the chain's JSON-RPC, which the L2 front reads and forwards to",
@@ -269,6 +278,7 @@ var Flags = []cli.Flag{
 	&SequencerFlag, &ProofTimeFlag, &SubmissionSlackFlag, &SequencerMaxDepthFlag, &SequencerFeeRecipientFlag, &SequencerKeyFileFlag,
 	&ComposerFlag, &PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag, &L1BuilderFlag, &L1PriorityFeeFlag,
 	&BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag,
+	&ComposeListenFlag, &ComposeTicketTimeoutFlag,
 	&L1ChainIDFlag, &RegistryFlag, &RegistryDeployBlockFlag, &RollupIDFlag, &L1BlockTimeFlag, &L2BlockTimeFlag,
 }
 
@@ -345,6 +355,10 @@ type ComposerConfig struct {
 	ExpectExternal bool
 	// MaxTxs bounds the held transactions one Sync block takes.
 	MaxTxs int
+	// ComposeListen, when set, is where composer processes subscribe over
+	// compose.v1; TicketTimeout bounds the wait for a block's answers.
+	ComposeListen string
+	TicketTimeout time.Duration
 }
 
 // Attester is a prover at URL whose attestations recover to Address, for
@@ -603,11 +617,14 @@ func sequencerConfig(cmd *cli.Command) (*SequencerConfig, error) {
 	if err != nil {
 		return nil, err
 	}
+	if composer != nil && composer.ComposeListen != "" && s.Key == nil {
+		return nil, fmt.Errorf("%w: --%s requires --%s: composers follow only the heads the sequencer signs", ErrConfig, ComposeListenFlag.Name, SequencerKeyFileFlag.Name)
+	}
 	s.Composer = composer
 	return s, nil
 }
 
-var composerFlags = []cli.Flag{&PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag, &L1BuilderFlag, &L1PriorityFeeFlag, &BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag}
+var composerFlags = []cli.Flag{&PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag, &L1BuilderFlag, &L1PriorityFeeFlag, &BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag, &ComposeListenFlag, &ComposeTicketTimeoutFlag}
 
 // composerConfig reads the composer flags, nil without --eez.composer.
 func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
@@ -637,16 +654,25 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 		L2RPC:       cmd.String(ComposerL2RPCFlag.Name),
 
 		ExpectExternal: cmd.Bool(ComposerExpectExternalFlag.Name),
+		ComposeListen:  cmd.String(ComposeListenFlag.Name),
+		TicketTimeout:  cmd.Duration(ComposeTicketTimeoutFlag.Name),
 	}
 	for _, f := range []struct {
 		flag *cli.StringFlag
 		addr string
-	}{{&ComposerL1FrontFlag, c.L1Front}, {&ComposerL2FrontFlag, c.L2Front}} {
+	}{{&ComposerL1FrontFlag, c.L1Front}, {&ComposerL2FrontFlag, c.L2Front}, {&ComposeListenFlag, c.ComposeListen}} {
 		if _, _, err := net.SplitHostPort(f.addr); f.addr != "" && err != nil {
 			return nil, fmt.Errorf("%w: --%s %q is not host:port", ErrConfig, f.flag.Name, f.addr)
 		}
 	}
 	switch {
+	case c.ComposeListen == "" && cmd.IsSet(ComposeTicketTimeoutFlag.Name):
+		return nil, fmt.Errorf("%w: --%s requires --%s", ErrConfig, ComposeTicketTimeoutFlag.Name, ComposeListenFlag.Name)
+	case c.ComposeListen != "" && (c.L1Front != "" || c.L2Front != ""):
+		// The sequencer's own composer joins its link with the direct client.
+		return nil, fmt.Errorf("%w: --%s leaves the composing to the composer processes, not --%s or --%s", ErrConfig, ComposeListenFlag.Name, ComposerL1FrontFlag.Name, ComposerL2FrontFlag.Name)
+	case c.TicketTimeout < 100*time.Millisecond:
+		return nil, fmt.Errorf("%w: --%s %s is under 100ms, the least time a ticket gets", ErrConfig, ComposeTicketTimeoutFlag.Name, c.TicketTimeout)
 	case c.L2Front != "" && c.L2RPC == "":
 		return nil, fmt.Errorf("%w: --%s reads the chain through --%s", ErrConfig, ComposerL2FrontFlag.Name, ComposerL2RPCFlag.Name)
 	case c.L2RPC != "" && c.L2Front == "":
@@ -771,8 +797,12 @@ func InitGenesis(cmd *cli.Command, genesis *types.Genesis) error {
 	if err := cfg.L2.ApplyGenesis(genesis.Config, genesis.GasLimit); err != nil {
 		return err
 	}
-	if _, ok := genesis.Config.L2.(*config.L2Config); !ok {
+	l2, ok := genesis.Config.L2.(*config.L2Config)
+	if !ok {
 		return fmt.Errorf("%w: --%s needs a genesis with an EEZ l2 section, or the flags that write one", ErrConfig, EnabledFlag.Name)
+	}
+	if err := l2.CheckGenesisGasLimit(genesis.GasLimit); err != nil {
+		return fmt.Errorf("%w: %w", ErrConfig, err)
 	}
 	return nil
 }

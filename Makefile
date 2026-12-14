@@ -629,6 +629,12 @@ grpc: protoc-all $(PROTO_PATH)
 		--go-grpc_opt=Mprove.proto=github.com/erigontech/erigon/eez/prove/provepb \
 		prove.proto
 
+	PATH="$(GOBIN):$(PATH)" protoc --proto_path=eez/compose/proto --go_out=eez/compose/composepb --go-grpc_out=eez/compose/composepb \
+		--go_opt=paths=source_relative --go-grpc_opt=paths=source_relative \
+		--go_opt=Mcompose.proto=github.com/erigontech/erigon/eez/compose/composepb \
+		--go-grpc_opt=Mcompose.proto=github.com/erigontech/erigon/eez/compose/composepb \
+		compose.proto
+
 	@cd txnprovider/shutter && $(MAKE) proto
 
 ## stringer:                          generate stringer code

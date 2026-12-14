@@ -67,7 +67,8 @@ type Observer struct {
 // Watch returns the verdict on hash, the posting of batch sent as sent,
 // whose terminal block is terminal: Settled when its receipt shows the
 // rollup reaching terminal, SettledPartial when it shows the rollup moved
-// elsewhere, Failed when it shows neither or the posting can no longer land.
+// elsewhere, Failed when it shows neither, Dropped when the posting can no
+// longer land.
 // Failed reads give no verdict; Watch ends with ctx.
 func (o *Observer) Watch(ctx context.Context, hash common.Hash, batch *protocol.ProofSystemBatch, terminal common.Hash, sent post.Sent) (Resolution, error) {
 	slow := time.Now().Add(slowVerdict)
@@ -113,7 +114,7 @@ func (o *Observer) poll(ctx context.Context, hash common.Hash, batch *protocol.P
 	if r != nil {
 		return o.verdict(ctx, r, hash, batch, terminal)
 	}
-	return Failed, true
+	return Dropped, true
 }
 
 // gone reports whether hash, a posting without a receipt, can no longer

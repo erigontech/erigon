@@ -1,0 +1,82 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package deriver
+
+import (
+	"bytes"
+	"sync"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/execution/types"
+)
+
+// RefusedBlocks is how many blocks above the last height a fork choice
+// dropped the cross-chain transactions of the dropped blocks stay refused:
+// back in the pool, they would run without their L1 calls loaded.
+const RefusedBlocks = 64
+
+// Refusals holds the cross-chain user transactions of dropped blocks, each
+// until the head passes its window.
+type Refusals struct {
+	mu    sync.Mutex
+	until map[common.Hash]uint64
+}
+
+// NewRefusals returns an empty set.
+func NewRefusals() *Refusals { return &Refusals{until: map[common.Hash]uint64{}} }
+
+// Refuse refuses hashes until the head passes last, the highest height
+// dropped, by RefusedBlocks; a later refusal never shortens a window.
+func (r *Refusals) Refuse(hashes []common.Hash, last uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, h := range hashes {
+		r.until[h] = max(r.until[h], last+RefusedBlocks)
+	}
+}
+
+// Refuses reports whether hash is refused in a block on head, dropping the
+// windows head closed.
+func (r *Refusals) Refuses(hash common.Hash, head uint64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for h, until := range r.until {
+		if until <= head {
+			delete(r.until, h)
+		}
+	}
+	_, ok := r.until[hash]
+	return ok
+}
+
+// CrossChainUserTxs returns the hashes of the user transactions of txs, a
+// block's, that run right after a table load: their L1 calls are loaded
+// for them alone.
+func CrossChainUserTxs(txs []types.Transaction) []common.Hash {
+	var out []common.Hash
+	for i := 1; i < len(txs); i++ {
+		if txs[i].Type() != protocol.SystemTxType && loads(txs[i-1]) {
+			out = append(out, txs[i].Hash())
+		}
+	}
+	return out
+}
+
+func loads(tx types.Transaction) bool {
+	return tx.Type() == protocol.SystemTxType && bytes.HasPrefix(tx.GetData(), protocol.LoadExecutionTableSelector[:])
+}
