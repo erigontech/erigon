@@ -225,6 +225,13 @@ func epochTransitionFor(chain rules.ChainHeaderReader, e *NonTransactionalEpochR
 	if transitionProof == nil {
 		panic("genesis epoch transition must already be set")
 	}
+	// An epoch a simulation stored keeps its block's hash from before the state root was set; take the block's real
+	// hash from the chain, or finality tracking would not stop at the transition.
+	if _, simulated := e.epochs[num]; simulated {
+		if h := chain.GetHeaderByNumber(num); h != nil {
+			hash = h.Hash()
+		}
+	}
 	return EpochTransition{BlockNumber: num, BlockHash: hash, ProofRlp: transitionProof}, true
 }
 

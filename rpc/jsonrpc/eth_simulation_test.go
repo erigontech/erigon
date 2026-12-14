@@ -1541,6 +1541,14 @@ func TestSimulatedChainReaderHeaderLookup(t *testing.T) {
 			requireHeader(t, tc.wantByHash, reader.GetHeaderByHash(tc.hash))
 		})
 	}
+
+	// By number, a simulated block wins over the canonical block at its number.
+	parent := &types.Header{Time: 5}
+	require.NoError(t, rawdb.WriteHeader(tx, parent))
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, parent.Hash(), 0))
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, stored.Hash(), 1))
+	requireHeader(t, simulated, reader.GetHeaderByNumber(1))
+	requireHeader(t, parent, reader.GetHeaderByNumber(0))
 }
 
 func TestSimulateV1BalancerActivationAcrossBlocks(t *testing.T) {

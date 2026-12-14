@@ -19,6 +19,7 @@ package aura
 import (
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -26,6 +27,8 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 func TestEpochReaderWithMemoryWrites(t *testing.T) {
@@ -110,4 +113,47 @@ func TestCheckEpochData(t *testing.T) {
 	require.ErrorIs(t, fromGenesis.ForSimulation().(*AuRa).checkEpochData(5), errNoEpochData)
 	require.NoError(t, fromGenesis.e.PutEpoch(common.Hash{}, 0, []byte{0}))
 	require.NoError(t, fromGenesis.ForSimulation().(*AuRa).checkEpochData(5))
+}
+
+// headerChain serves headers by number and hash, as the simulation's chain reader does.
+type headerChain struct {
+	rules.ChainHeaderReader
+	headers []*types.Header
+}
+
+func (c headerChain) GetHeaderByNumber(number uint64) *types.Header {
+	for _, header := range c.headers {
+		if header.Number.Uint64() == number {
+			return header
+		}
+	}
+	return nil
+}
+
+func (c headerChain) GetHeaderByHash(hash common.Hash) *types.Header {
+	for _, header := range c.headers {
+		if header.Hash() == hash {
+			return header
+		}
+	}
+	return nil
+}
+
+// TestEpochTransitionForSimulatedEpoch checks the hash finality tracking stops at: a stored epoch keeps its own, and an
+// epoch a simulation stored under its block's hash from before the state root was set gets the block's hash.
+func TestEpochTransitionForSimulatedEpoch(t *testing.T) {
+	stored := newEpochReader(mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
+	require.NoError(t, stored.PutEpoch(common.Hash{1}, 1, []byte{1}))
+	headers := []*types.Header{{Number: *uint256.NewInt(1)}, {Number: *uint256.NewInt(2), Extra: []byte{2}}, {Number: *uint256.NewInt(3)}}
+	chain := headerChain{headers: headers}
+
+	transition, ok := epochTransitionFor(chain, stored, headers[2].Hash())
+	require.True(t, ok)
+	require.Equal(t, EpochTransition{BlockNumber: 1, BlockHash: common.Hash{1}, ProofRlp: []byte{1}}, transition)
+
+	sim := stored.withMemoryWrites()
+	require.NoError(t, sim.PutEpoch(common.Hash{9}, 2, []byte{2}))
+	transition, ok = epochTransitionFor(chain, sim, headers[2].Hash())
+	require.True(t, ok)
+	require.Equal(t, EpochTransition{BlockNumber: 2, BlockHash: headers[1].Hash(), ProofRlp: []byte{2}}, transition)
 }

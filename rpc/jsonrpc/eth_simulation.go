@@ -1220,6 +1220,15 @@ func (s *simulatedChainReader) GetHeader(hash common.Hash, number uint64) *types
 	return s.Reader.GetHeader(hash, number)
 }
 
+func (s *simulatedChainReader) GetHeaderByNumber(number uint64) *types.Header {
+	for _, header := range s.headers {
+		if header.Number.Uint64() == number {
+			return header
+		}
+	}
+	return s.Reader.GetHeaderByNumber(number)
+}
+
 func (s *simulatedChainReader) GetHeaderByHash(hash common.Hash) *types.Header {
 	for _, header := range s.headers {
 		if header.Hash() == hash {
