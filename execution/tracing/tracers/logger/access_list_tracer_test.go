@@ -270,46 +270,28 @@ func TestAccessListTracerCreatedContractsWritable(t *testing.T) {
 	require.Contains(t, tracer.createdContracts, addr)
 }
 
-// TestAccessListTracerSeedNew pins that seeding directly from the accumulated maps
-// is observationally the same as the types.AccessList round-trip it replaces, and
-// that the two tracers share nothing.
+// TestAccessListTracerSeedNew pins that seeding copies the accumulated list,
+// storage slots of excluded addresses included, and that the two tracers share nothing.
 func TestAccessListTracerSeedNew(t *testing.T) {
 	excluded := common.BytesToAddress([]byte{0x09})
 	excl := map[common.Address]struct{}{excluded: {}}
 
 	prev := NewAccessListTracer(nil, excl, nil)
+	prev.list.addSlot(excluded, slot1)
 	prev.list.addSlot(addr, slot1)
 	prev.list.addSlot(addr, slot2)
 	prev.list.addAddress(common.BytesToAddress([]byte{0x02, 0x72}))
+	want := prev.AccessList()
 
 	seeded := prev.SeedNew(nil)
-	roundTripped := NewAccessListTracer(prev.AccessList(), excl, nil)
 
-	require.Equal(t, roundTripped.AccessList(), seeded.AccessList())
+	require.Equal(t, want, seeded.AccessList())
 	require.True(t, seeded.Equal(prev))
 
 	seeded.list.addSlot(addr, slot3)
-	seeded.list.addAddress(excluded)
+	seeded.list.addSlot(excluded, slot2)
 	require.False(t, seeded.Equal(prev), "the seeded tracer must not write through to its source")
-	require.Equal(t, roundTripped.AccessList(), prev.AccessList())
-}
-
-// TestAccessListTracerSeedNewKeepsExcludedSlots pins that a storage slot of an
-// excluded address, which the SLOAD/SSTORE path records, survives seeding.
-func TestAccessListTracerSeedNewKeepsExcludedSlots(t *testing.T) {
-	excluded := common.BytesToAddress([]byte{0x77})
-	excl := map[common.Address]struct{}{excluded: {}}
-
-	prev := NewAccessListTracer(nil, excl, nil)
-	prev.list.addSlot(excluded, slot1)
-	prev.list.addSlot(addr, slot2)
-
-	seeded := prev.SeedNew(nil)
-	require.True(t, seeded.Equal(prev))
-	require.Equal(t, types.AccessList{
-		{Address: excluded, StorageKeys: []common.Hash{slot1}},
-		{Address: addr, StorageKeys: []common.Hash{slot2}},
-	}, seeded.AccessList())
+	require.Equal(t, want, prev.AccessList())
 }
 
 // TestAccessListTracerSeedNewTracesOpcodes drives a seeded tracer through the
