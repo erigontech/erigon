@@ -98,3 +98,28 @@ func TestParseV2PreservesTheAttestation(t *testing.T) {
 	require.Len(t, m.Blocks, 1)
 	require.Equal(t, "vouched", m.Blocks[0].Attestation)
 }
+
+// What the producer validated has to reach the manifest, or a consumer can only
+// see silence where this node did check and chose not to vouch.
+func TestGenerateV2_DeclaresWhatTheInventoryRecorded(t *testing.T) {
+	t.Parallel()
+
+	inv := seedInventory(t)
+	require.True(t, inv.RecordAttestation("v1.0-accounts.0-2048.kv", snapshotinv.AttestationUnvouched))
+	require.True(t, inv.RecordAttestation("v1.0-000000-000500-headers.seg", snapshotinv.AttestationVouched))
+
+	m := GenerateV2(inv)
+
+	var block *BlockFileEntry
+	for i := range m.Blocks {
+		if m.Blocks[i].Name == "v1.0-000000-000500-headers.seg" {
+			block = &m.Blocks[i]
+		}
+	}
+	require.NotNil(t, block)
+	require.Equal(t, "vouched", block.Attestation)
+
+	require.NotNil(t, m.Domains["accounts"])
+	require.NotEmpty(t, m.Domains["accounts"].Files)
+	require.Equal(t, "unvouched", m.Domains["accounts"].Files[0].Attestation)
+}

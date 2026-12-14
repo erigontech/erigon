@@ -85,6 +85,35 @@ func TestBuildOnBatchValidation_StepCompleteAdvancesAtomically(t *testing.T) {
 	}
 }
 
+// The production path is the batch one, so a step that passes has to leave the
+// declaration on every file of the step, not just on the one that triggered it.
+func TestBuildOnBatchValidation_RecordsWhatThePassDeclares(t *testing.T) {
+	t.Parallel()
+	inv := snapshot.NewInventory()
+	primary := &snapshot.FileEntry{
+		Name: "v1.0-accounts.0-256.kv", Domain: snapshot.DomainAccounts,
+		FromStep: 0, ToStep: 256,
+		State: snapshot.LifecycleIndexed, Local: true,
+	}
+	dep := &snapshot.FileEntry{
+		Name: "v1.0-accounts.0-256.kvi", Domain: snapshot.DomainAccounts,
+		FromStep: 0, ToStep: 256,
+		State: snapshot.LifecycleIndexed, Local: true,
+	}
+	_ = inv.AddFile(primary)
+	_ = inv.AddFile(dep)
+
+	chain := validation.StepChain{&stubStepValidator{name: "presence"}}
+	require.NoError(t, BuildOnBatchValidation(chain, inv, nil)(context.Background(), primary))
+
+	for _, name := range []string{primary.Name, dep.Name} {
+		declared, ok := inv.Attestation(name)
+		require.True(t, ok)
+		require.Equal(t, snapshot.AttestationUnvouched, declared,
+			"a structural step chain passed over %q, which vouches for nothing", name)
+	}
+}
+
 func TestBuildOnBatchValidation_IncompleteStepNoOps(t *testing.T) {
 	t.Parallel()
 	inv := snapshot.NewInventory()
@@ -371,6 +400,32 @@ func TestBuildOnValidation_EmptyChainAdvancesUnconditionally(t *testing.T) {
 	state, _ := inv.LifecycleState("a.kv")
 	require.Equal(t, snapshot.LifecycleAdvertisable, state,
 		"empty chain accepts everything; entry must advance")
+}
+
+// A pass has to leave behind what it declared, or the manifest cannot tell a
+// producer that checked structure and does not vouch from one that said
+// nothing.
+func TestBuildOnValidation_RecordsWhatThePassDeclares(t *testing.T) {
+	t.Parallel()
+	inv := snapshot.NewInventory()
+	e := &snapshot.FileEntry{
+		Name: "a.kv", Domain: snapshot.DomainAccounts,
+		State: snapshot.LifecycleIndexed, Local: true,
+	}
+	_ = inv.AddFile(e)
+
+	declared, ok := inv.Attestation("a.kv")
+	require.True(t, ok)
+	require.Equal(t, snapshot.AttestationUndeclared, declared,
+		"nothing has run, so the entry declares nothing")
+
+	chain := validation.Chain{&stubValidator{name: "range-ordering"}}
+	require.NoError(t, BuildOnValidation(chain, nil, inv, nil)(context.Background(), e))
+
+	declared, ok = inv.Attestation("a.kv")
+	require.True(t, ok)
+	require.Equal(t, snapshot.AttestationUnvouched, declared,
+		"a structural chain passed, which vouches for nothing")
 }
 
 func TestBuildOnValidation_PassingChainAdvances(t *testing.T) {

@@ -64,12 +64,21 @@
     "file": "db/downloader/chaintoml_v2.go",
     "decl": "GenerateV2",
     "rules": [
+      "Lookup.AcceptPolicy",
+      "Lookup.Attestation",
+      "Lookup.ContentOffer",
       "Lookup.Windows",
       "Lookup.a_node_may_hold_past_what_it_offers",
       "Lookup.a_private_holding_is_an_advertise_horizon_of_zero",
-      "Lookup.one_window_is_a_legal_disposition"
+      "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
+      "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
+      "Lookup.isVouched",
+      "Lookup.no_policy_accepts_broken_integrity",
+      "Lookup.one_window_is_a_legal_disposition",
+      "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
+      "Lookup.usable"
     ],
-    "hash": "2c45d2586522aef8",
+    "hash": "d0b2b0111b05c5a4",
     "evidence": "exercised"
   },
   {
@@ -847,7 +856,24 @@
       "Lookup.derivedFromLayout",
       "Lookup.the_layout_is_its_own_axis"
     ],
-    "hash": "389e875bcc428134",
+    "hash": "260ab95e1e3a58a1",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/lifecycle/validation.go",
+    "decl": "advertise",
+    "rules": [
+      "Lookup.AcceptPolicy",
+      "Lookup.Attestation",
+      "Lookup.ContentOffer",
+      "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
+      "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
+      "Lookup.isVouched",
+      "Lookup.no_policy_accepts_broken_integrity",
+      "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
+      "Lookup.usable"
+    ],
+    "hash": "622bc7be62091add",
     "evidence": "exercised"
   },
   {
@@ -1196,5 +1222,59 @@
     ],
     "hash": "17bd34cf312a3f81",
     "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/validation/step.go",
+    "decl": "StepChain.Attests",
+    "rules": [
+      "Lookup.AcceptPolicy",
+      "Lookup.Attestation",
+      "Lookup.ContentOffer",
+      "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
+      "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
+      "Lookup.isVouched",
+      "Lookup.no_policy_accepts_broken_integrity",
+      "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
+      "Lookup.usable"
+    ],
+    "hash": "65506d415647ad82",
+    "evidence": "untested"
+  },
+  {
+    "file": "node/components/storage/validation/validation.go",
+    "decl": "Chain.Attests",
+    "rules": [
+      "Lookup.AcceptPolicy",
+      "Lookup.Attestation",
+      "Lookup.ContentOffer",
+      "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
+      "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
+      "Lookup.isVouched",
+      "Lookup.no_policy_accepts_broken_integrity",
+      "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
+      "Lookup.usable"
+    ],
+    "hash": "e7728310e22d396c",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/validation/validation.go",
+    "decl": "ContentCheck",
+    "rules": [
+      "Lookup.AcceptPolicy",
+      "Lookup.Attestation",
+      "Lookup.ContentOffer",
+      "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
+      "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
+      "Lookup.isVouched",
+      "Lookup.no_policy_accepts_broken_integrity",
+      "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
+      "Lookup.usable"
+    ],
+    "hash": "8c72cc9076e3dc95",
+    "evidence": "unmeasured",
+    "tags": [
+      "Lookup.Attestation"
+    ]
   }
 ]

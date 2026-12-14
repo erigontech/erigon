@@ -79,6 +79,16 @@ type StepValidator interface {
 // everything.
 type StepChain []StepValidator
 
+// Attests reports what a pass of this chain declares. See Chain.Attests.
+func (c StepChain) Attests() snapshot.Attestation {
+	for _, v := range c {
+		if _, ok := v.(ContentCheck); ok {
+			return snapshot.AttestationVouched
+		}
+	}
+	return snapshot.AttestationUnvouched
+}
+
 // Validate runs every validator in chain order. Stops on first
 // failure.
 func (c StepChain) Validate(ctx context.Context, files []*snapshot.FileEntry) error {

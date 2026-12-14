@@ -569,6 +569,16 @@ func manifestSize(f *snapshotinv.FileEntry) uint64 {
 	return uint64(f.Size)
 }
 
+// declaredAttestation is what an entry says about the content check, empty when
+// it declares nothing: absent and "undeclared" read the same, so the shorter
+// one keeps a field that says nothing out of the manifest.
+func declaredAttestation(f *snapshotinv.FileEntry) string {
+	if f.Attestation == snapshotinv.AttestationUndeclared {
+		return ""
+	}
+	return f.Attestation.String()
+}
+
 func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 	manifest := &ChainTomlV2{
 		Version: ChainTomlV2Version,
@@ -591,7 +601,8 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 			Hash:  fmt.Sprintf("%x", f.TorrentHash),
 			Trust: f.Trust.String(),
 
-			FileIdentity: FileIdentity{Root: f.ContentRoot, Size: manifestSize(f)},
+			FileIdentity:       FileIdentity{Root: f.ContentRoot, Size: manifestSize(f)},
+			ContentDeclaration: ContentDeclaration{Attestation: declaredAttestation(f)},
 		}
 		if !f.Anchors.IsZero() {
 			entry.ProofRoot = fmt.Sprintf("%x", f.Anchors.Root)
@@ -634,7 +645,8 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 			Hash:  fmt.Sprintf("%x", f.TorrentHash),
 			Trust: f.Trust.String(),
 
-			FileIdentity: FileIdentity{Root: f.ContentRoot, Size: manifestSize(f)},
+			FileIdentity:       FileIdentity{Root: f.ContentRoot, Size: manifestSize(f)},
+			ContentDeclaration: ContentDeclaration{Attestation: declaredAttestation(f)},
 		})
 	}
 
@@ -675,7 +687,8 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 				Hash:  fmt.Sprintf("%x", f.TorrentHash),
 				Trust: f.Trust.String(),
 
-				FileIdentity: FileIdentity{Root: f.ContentRoot, Size: manifestSize(f)},
+				FileIdentity:       FileIdentity{Root: f.ContentRoot, Size: manifestSize(f)},
+				ContentDeclaration: ContentDeclaration{Attestation: declaredAttestation(f)},
 			}
 			// Carry the per-file step-header anchors when the validator
 			// has populated them. Zero ProofRoot means no validator has

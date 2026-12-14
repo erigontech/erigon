@@ -32,9 +32,21 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Lookup_AcceptPolicy
+var _ = traced.Lookup_Attestation
+var _ = traced.Lookup_ContentOffer
 var _ = traced.Lookup_an_axis_read_off_the_registry_splits_one_tree
+var _ = traced.Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one
+var _ = traced.Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask
 var _ = traced.Lookup_derivedFromLayout
+var _ = traced.Lookup_isVouched
+var _ = traced.Lookup_no_policy_accepts_broken_integrity
+var _ = traced.Lookup_requiring_a_vouching_refuses_an_unvouched_offer
 var _ = traced.Lookup_the_layout_is_its_own_axis
+var _ = traced.Lookup_usable
 
 // Lookup.an_axis_read_off_the_registry_splits_one_tree, Lookup.derivedFromLayout, Lookup.the_layout_is_its_own_axis
 var _ = BuildOnBatchValidationWithHook
+
+// Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
+var _ = advertise

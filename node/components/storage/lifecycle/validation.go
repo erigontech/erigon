@@ -55,6 +55,7 @@ func BuildOnValidation(chain validation.Chain, contentFor ContentSourceFor, inv 
 		if err := chain.Validate(e, content); err != nil {
 			return err
 		}
+		inv.RecordAttestation(e.Name, chain.Attests())
 		if inv.AdvanceTo(e.Name, snapshot.LifecycleAdvertisable) && logger != nil {
 			logger.Info("[storage-lifecycle] advanced", "file", e.Name, "to", "Advertisable")
 		}
@@ -133,6 +134,7 @@ func BuildOnBatchValidationWithHook(chain validation.StepChain, inv *snapshot.In
 			return runStepGroup(ctx, e, chain, inv, logger, onAdvertised)
 		}
 		// Singleton: advance directly.
+		inv.RecordAttestation(e.Name, chain.Attests())
 		if inv.AdvanceTo(e.Name, snapshot.LifecycleAdvertisable) {
 			if logger != nil {
 				logger.Info("[storage-lifecycle] advanced", "file", e.Name, "to", "Advertisable")
@@ -143,6 +145,18 @@ func BuildOnBatchValidationWithHook(chain validation.StepChain, inv *snapshot.In
 		}
 		return nil
 	}
+}
+
+// advertise moves names to Advertisable and records what the chain that just
+// passed declared. The declaration is only true because of that pass, so the
+// two are one act. Recording covers every name, including one already
+// Advertisable: the chain ran over it too.
+func advertise(inv *snapshot.Inventory, names []string, a snapshot.Attestation) []string {
+	advanced := inv.AdvanceFiles(names, snapshot.LifecycleAdvertisable)
+	for _, name := range names {
+		inv.RecordAttestation(name, a)
+	}
+	return advanced
 }
 
 func runStepGroup(ctx context.Context, e *snapshot.FileEntry, chain validation.StepChain, inv *snapshot.Inventory, logger log.Logger, onAdvertised OnAdvertised) error {
@@ -157,7 +171,7 @@ func runStepGroup(ctx context.Context, e *snapshot.FileEntry, chain validation.S
 		if err := chain.Validate(ctx, minimum); err != nil {
 			return err
 		}
-		advanced := inv.AdvanceFiles(fileNames(minimum), snapshot.LifecycleAdvertisable)
+		advanced := advertise(inv, fileNames(minimum), chain.Attests())
 		if logger != nil && len(advanced) > 0 {
 			logger.Info("[storage-lifecycle] step minimum advanced",
 				"from", key.FromStep, "to", key.ToStep, "domain", string(key.Domain),
@@ -173,7 +187,7 @@ func runStepGroup(ctx context.Context, e *snapshot.FileEntry, chain validation.S
 		if err := chain.Validate(ctx, extras); err != nil {
 			return err
 		}
-		advanced := inv.AdvanceFiles(fileNames(extras), snapshot.LifecycleAdvertisable)
+		advanced := advertise(inv, fileNames(extras), chain.Attests())
 		if logger != nil && len(advanced) > 0 {
 			logger.Info("[storage-lifecycle] step extras advanced",
 				"from", key.FromStep, "to", key.ToStep, "domain", string(key.Domain),
@@ -216,7 +230,7 @@ func runBlockGroup(ctx context.Context, e *snapshot.FileEntry, chain validation.
 		if err := chain.Validate(ctx, minimum); err != nil {
 			return err
 		}
-		advanced := inv.AdvanceFiles(fileNames(minimum), snapshot.LifecycleAdvertisable)
+		advanced := advertise(inv, fileNames(minimum), chain.Attests())
 		if logger != nil && len(advanced) > 0 {
 			logger.Info("[storage-lifecycle] block-range minimum advanced",
 				"fromBlock", key.FromBlock, "toBlock", key.ToBlock,
@@ -232,7 +246,7 @@ func runBlockGroup(ctx context.Context, e *snapshot.FileEntry, chain validation.
 		if err := chain.Validate(ctx, extras); err != nil {
 			return err
 		}
-		advanced := inv.AdvanceFiles(fileNames(extras), snapshot.LifecycleAdvertisable)
+		advanced := advertise(inv, fileNames(extras), chain.Attests())
 		if logger != nil && len(advanced) > 0 {
 			logger.Info("[storage-lifecycle] block-range extras advanced",
 				"fromBlock", key.FromBlock, "toBlock", key.ToBlock,

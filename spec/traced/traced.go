@@ -162,28 +162,46 @@ var DownloaderContentDeclaration = Translation{
 	},
 }
 
-// DownloaderGenerateV2 is the recorded translation of 4 rules into
+// DownloaderGenerateV2 is the recorded translation of 13 rules into
 // db/downloader/chaintoml_v2.go, GenerateV2.
 //
 // Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.Windows, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_node_may_hold_past_what_it_offers, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_private_holding_is_an_advertise_horizon_of_zero, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
 //   - Lookup.one_window_is_a_legal_disposition, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
 //
 // The code is [github.com/erigontech/erigon/db/downloader.GenerateV2].
 //
-// Code hash 2c45d2586522aef8; a test runs it.
+// Code hash d0b2b0111b05c5a4; a test runs it.
 var DownloaderGenerateV2 = Translation{
 	File:     "db/downloader/chaintoml_v2.go",
 	Decl:     "GenerateV2",
-	Hash:     "2c45d2586522aef8",
+	Hash:     "d0b2b0111b05c5a4",
 	Evidence: "exercised",
 	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
 		Lookup_Windows,
 		Lookup_a_node_may_hold_past_what_it_offers,
 		Lookup_a_private_holding_is_an_advertise_horizon_of_zero,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
 		Lookup_one_window_is_a_legal_disposition,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
 	},
 }
 
@@ -1647,16 +1665,49 @@ var FlowOfferedBlockTip = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/lifecycle.BuildOnBatchValidationWithHook].
 //
-// Code hash 389e875bcc428134; a test runs it.
+// Code hash 260ab95e1e3a58a1; a test runs it.
 var LifecycleBuildOnBatchValidationWithHook = Translation{
 	File:     "node/components/storage/lifecycle/validation.go",
 	Decl:     "BuildOnBatchValidationWithHook",
-	Hash:     "389e875bcc428134",
+	Hash:     "260ab95e1e3a58a1",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_an_axis_read_off_the_registry_splits_one_tree,
 		Lookup_derivedFromLayout,
 		Lookup_the_layout_is_its_own_axis,
+	},
+}
+
+// LifecycleAdvertise is the recorded translation of 9 rules into
+// node/components/storage/lifecycle/validation.go, advertise.
+//
+// Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 622bc7be62091add; a test runs it.
+var LifecycleAdvertise = Translation{
+	File:     "node/components/storage/lifecycle/validation.go",
+	Decl:     "advertise",
+	Hash:     "622bc7be62091add",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
 	},
 }
 
@@ -2310,5 +2361,110 @@ var SnapshotIsStateTreeName = Translation{
 		Lookup_an_axis_read_off_the_registry_splits_one_tree,
 		Lookup_derivedFromLayout,
 		Lookup_the_layout_is_its_own_axis,
+	},
+}
+
+// ValidationStepChainAttests is the recorded translation of 9 rules into
+// node/components/storage/validation/step.go, StepChain.Attests.
+//
+// Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/validation.StepChain.Attests].
+//
+// Code hash 65506d415647ad82; no test runs it.
+var ValidationStepChainAttests = Translation{
+	File:     "node/components/storage/validation/step.go",
+	Decl:     "StepChain.Attests",
+	Hash:     "65506d415647ad82",
+	Evidence: "untested",
+	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
+	},
+}
+
+// ValidationChainAttests is the recorded translation of 9 rules into
+// node/components/storage/validation/validation.go, Chain.Attests.
+//
+// Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/validation.Chain.Attests].
+//
+// Code hash e7728310e22d396c; a test runs it.
+var ValidationChainAttests = Translation{
+	File:     "node/components/storage/validation/validation.go",
+	Decl:     "Chain.Attests",
+	Hash:     "e7728310e22d396c",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
+	},
+}
+
+// ValidationContentCheck is the recorded translation of 9 rules into
+// node/components/storage/validation/validation.go, ContentCheck.
+//
+// Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/validation.ContentCheck].
+//
+// Code hash 8c72cc9076e3dc95; the profile that produced this record does not describe it.
+var ValidationContentCheck = Translation{
+	File:     "node/components/storage/validation/validation.go",
+	Decl:     "ContentCheck",
+	Hash:     "8c72cc9076e3dc95",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
 	},
 }

@@ -61,6 +61,16 @@ type Validator interface {
 	Validate(file *snapshot.FileEntry, content ContentSource) error
 }
 
+// spec:Lookup.Attestation
+//
+// ContentCheck marks a validator - per-file or per-step - that checks what the
+// bytes mean rather than how they are shaped. Integrity, the bytes being the
+// ones the name binds, is established without one; whether the contents are
+// right is not.
+type ContentCheck interface {
+	ChecksContent()
+}
+
 // ContentSource yields the bytes associated with a file under
 // validation. Implementations may be on-disk (FileContent for a path
 // under snap-dir) or in-memory (BytesContent for tests). Open is
@@ -103,6 +113,18 @@ func (b BytesContent) Open() (io.ReadCloser, error) {
 // chain accepts everything (the trust-everyone shape that matches the
 // pre-validation behaviour).
 type Chain []Validator
+
+// Attests reports what a pass of this chain declares. A chain holding a
+// ContentCheck earns a vouching; one of structural checks vouches for nothing
+// and says so, which is a different claim from an offer that stays silent.
+func (c Chain) Attests() snapshot.Attestation {
+	for _, v := range c {
+		if _, ok := v.(ContentCheck); ok {
+			return snapshot.AttestationVouched
+		}
+	}
+	return snapshot.AttestationUnvouched
+}
 
 // Validate runs every validator in chain order. Stops on first
 // failure. The returned error is wrapped with the failing validator's

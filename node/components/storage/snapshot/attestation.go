@@ -97,3 +97,31 @@ func (d RoleDisposition) Accepts(o ContentOffer) bool {
 func (d RoleDisposition) VouchingSatisfied(a Attestation) bool {
 	return !d.RequireAttested || a.IsVouched()
 }
+
+// Attestation returns what the named entry declares, and false when no entry
+// has that name.
+func (inv *Inventory) Attestation(name string) (Attestation, bool) {
+	inv.mu.RLock()
+	defer inv.mu.RUnlock()
+	e := inv.findByNameLocked(name)
+	if e == nil {
+		return AttestationUndeclared, false
+	}
+	return e.Attestation, true
+}
+
+// RecordAttestation stores what a validation pass declared about the named
+// entry, and reports whether it changed.
+func (inv *Inventory) RecordAttestation(name string, a Attestation) bool {
+	inv.mu.Lock()
+	e := inv.findByNameLocked(name)
+	if e == nil || e.Attestation == a {
+		inv.mu.Unlock()
+		return false
+	}
+	e.Attestation = a
+	inv.mu.Unlock()
+
+	inv.notify(ChangeSet{Files: []string{name}})
+	return true
+}

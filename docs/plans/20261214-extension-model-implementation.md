@@ -114,11 +114,19 @@ into `CanonicalValidator`, after the vote is counted - canonicality is what the 
 name, while refusing an offer is this node's own policy. An attestation this build cannot parse is
 refused rather than defaulted.
 
-**Not landed, and why.** The producer cannot honestly declare `vouched` yet: every builtin
-validator is structural - name, range, kind, non-empty, size against the torrent - so passing the
-chain establishes integrity, not that the contents mean what the type says. Earning a vouching
-needs the chain to distinguish a content check from a structural one, which is the next cycle. The
-terminal lifecycle state's split is the one after.
+**Landed (producer half):** `ContentCheck` marks a validator that checks what the bytes mean
+rather than how they are shaped, and a chain's composition decides what a pass declares - one
+holding a content check earns a vouching, one of structural checks vouches for nothing and says
+so. Every builtin is structural, so a producer today declares `unvouched`: a true statement, and a
+different one from the silence an older producer offers, which is the distinction a producer could
+not previously express. `advertise` makes the advance and the recording one act, since the
+declaration is only true because the chain just passed. `GenerateV2` emits it, omitting the field
+when nothing is declared.
+
+A consumer does not relay its supplier's declaration: its own chain runs on download, so what it
+later offers is what it checked. An attestation is always the offering node speaking for itself.
+
+**Not landed:** the terminal lifecycle state's split into readable-here and publishable-to-peers.
 
 ### S4 — Hold horizons for the four indices
 

@@ -119,6 +119,12 @@ type FileEntry struct {
 	// Trust indicates how this file's integrity has been established.
 	Trust TrustLevel
 
+	// Attestation is what this node declares about the type-specific content
+	// check, recorded when the validation chain passes. Undeclared until then,
+	// which is also what a peer-advertised entry carries until its supplier's
+	// declaration is read.
+	Attestation Attestation
+
 	// ProducedBy is the identity of the subsystem whose work put these bytes
 	// here. Set by that subsystem, which is the only place the answer is
 	// known: by the time an entry reaches the inventory the caller is anybody.
