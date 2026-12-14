@@ -69,10 +69,10 @@ block (i.e. to current state) with comparable performance to a local RPC daemon
 (around 2x slower vs 10x slower without state cache). Since there can be multiple such RPC daemons per one Erigon node,
 it may scale well for some workloads that are heavy on the current state queries.
 
-A remote RPC daemon cannot build the commitment trie, so `eth_getProof`, `eth_simulateV1`, `eth_getWitness`,
-`eth_getTxWitness`, `debug_executionWitness`, `debug_intermediateRoots` and the post-state root of pre-Byzantium
-receipts on a node with commitment history return an error asking for `--datadir`. Serve them from the embedded RPC
-or from an RPC daemon with `--datadir` on the Erigon machine.
+A remote RPC daemon cannot build the commitment trie, so `eth_getProof`, `eth_getAccount`, `eth_simulateV1`,
+`eth_getWitness`, `eth_getTxWitness`, `debug_executionWitness`, `debug_intermediateRoots` and the post-state root of
+pre-Byzantium receipts on a node with commitment history return an error asking for `--datadir`. Serve them from the
+embedded RPC or from an RPC daemon with `--datadir` on the Erigon machine.
 
 ### Healthcheck
 
@@ -302,6 +302,7 @@ The following table shows the current implementation status of Erigon's RPC daem
 | eth_getTransactionCount                    | Yes     |                                                       |
 | eth_getStorageAt                           | Yes     |                                                       |
 | eth_getStorageValues                       | Yes     |                                                       |
+| eth_getAccountInfo                         | Yes     |                                                       |
 | eth_call                                   | Yes     |                                                       |
 | eth_callMany                               | Yes     |                                                       |
 | eth_callBundle                             | Yes     |                                                       |
@@ -327,6 +328,7 @@ The following table shows the current implementation status of Erigon's RPC daem
 | eth_fillTransaction                        | Yes     |                                                       |
 |                                            |         |                                                       |
 | eth_getProof                               | Yes     | Limited to last 100000 blocks                         |
+| eth_getAccount                             | Yes     | Same block limits as eth_getProof                     |
 |                                            |         |                                                       |
 | eth_mining                                 | Yes     | returns true if --mine flag provided                  |
 | eth_coinbase                               | Yes     |                                                       |

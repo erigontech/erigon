@@ -314,34 +314,11 @@ const zeroStorageHash = "0x00000000000000000000000000000000000000000000000000000
 
 // GetAccountInfo returns the balance (hex), nonce, and bytecode for an account at the given block.
 func (api *GraphQLAPIImpl) GetAccountInfo(ctx context.Context, address common.Address, blockNumber rpc.BlockNumber) (balance string, nonce uint64, code string, err error) {
-	tx, reader, err := api.stateReaderAt(ctx, api.db, rpc.BlockNumberOrHashWithNumber(blockNumber))
+	info, err := api.accountInfo(ctx, api.db, address, rpc.BlockNumberOrHashWithNumber(blockNumber))
 	if err != nil {
 		return "", 0, "", err
 	}
-	defer tx.Rollback()
-
-	addr := accounts.InternAddress(address)
-	acc, err := reader.ReadAccountData(addr)
-	if err != nil {
-		return "", 0, "", err
-	}
-	if acc == nil {
-		return "0x0", 0, "0x", nil
-	}
-
-	balStr := acc.Balance.Hex()
-	codeStr := "0x"
-	if !acc.IsEmptyCodeHash() {
-		codeBytes, err := reader.ReadAccountCode(addr)
-		if err != nil {
-			return "", 0, "", err
-		}
-		if codeBytes != nil {
-			codeStr = hexutil.Encode(codeBytes)
-		}
-	}
-
-	return balStr, acc.Nonce, codeStr, nil
+	return (*uint256.Int)(&info.Balance).Hex(), uint64(info.Nonce), hexutil.Encode(info.Code), nil
 }
 
 // GetAccountStorage returns the value of the given storage slot for an account at the given block.

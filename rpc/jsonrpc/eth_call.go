@@ -515,6 +515,25 @@ func (api *APIImpl) GetProof(ctx context.Context, address common.Address, storag
 	return proof, nil
 }
 
+// Account is eth_getAccount's answer.
+type Account struct {
+	Balance     *hexutil.U256  `json:"balance"`
+	Nonce       hexutil.Uint64 `json:"nonce"`
+	CodeHash    common.Hash    `json:"codeHash"`
+	StorageRoot common.Hash    `json:"storageRoot"`
+}
+
+// GetAccount implements eth_getAccount. Returns the account at a given address, or nil if it does not exist. The storage
+// root is only in the state trie, so it reads the account as eth_getProof does, with the same block limits.
+func (api *APIImpl) GetAccount(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*Account, error) {
+	proof, err := api.GetProof(ctx, address, nil, blockNrOrHashArg)
+	// The proof leaves the code hash zero for an account missing from the trie; an account in it holds the hash of its code.
+	if err != nil || proof.CodeHash == (common.Hash{}) {
+		return nil, err
+	}
+	return &Account{Balance: proof.Balance, Nonce: proof.Nonce, CodeHash: proof.CodeHash, StorageRoot: proof.StorageHash}, nil
+}
+
 func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address common.Address, storageKeys []StorageKeysInfo, blockNumber uint64, isLatest bool, logger log.Logger) (*accounts.AccProofResult, error) {
 	// get the root hash from header to validate proofs along the way
 	header, err := api._blockReader.HeaderByNumber(ctx, roTx, blockNumber)

@@ -655,10 +655,16 @@ func TestGetCodeKeepsBytesAfterLaterWrites(t *testing.T) {
 	require.NoError(t, err)
 	deployBlockCode, err := ethGetCode(api, m.Ctx, contractAddr, &deployBlock)
 	require.NoError(t, err)
+	latestInfo, err := api.GetAccountInfo(m.Ctx, contractAddr, &latest)
+	require.NoError(t, err)
+	deployBlockInfo, err := api.GetAccountInfo(m.Ctx, contractAddr, &deployBlock)
+	require.NoError(t, err)
 
 	overwriteFreedCodePages(t, m)
 	require.Equal(t, want, []byte(latestCode), "latest")
 	require.Equal(t, want, []byte(deployBlockCode), "deploy block")
+	require.Equal(t, want, []byte(latestInfo.Code), "eth_getAccountInfo latest")
+	require.Equal(t, want, []byte(deployBlockInfo.Code), "eth_getAccountInfo deploy block")
 }
 
 func TestGetCodeAtCommittedTipIgnoresNextBatch(t *testing.T) {
@@ -812,14 +818,78 @@ func TestGetCodeReturnsReadErrors(t *testing.T) {
 
 		for _, domain := range []kv.Domain{kv.AccountsDomain, kv.CodeDomain} {
 			t.Run(fmt.Sprintf("%s/%s", block, domain), func(t *testing.T) {
-				got, gotGql, err, gqlErr := code(domainReadFailingDB{TemporalRoDB: m.DB, domain: domain}, block)
+				failing := domainReadFailingDB{TemporalRoDB: m.DB, domain: domain}
+				got, gotGql, err, gqlErr := code(failing, block)
 				require.ErrorIs(t, err, errDomainRead)
 				require.Nil(t, got)
 				require.ErrorIs(t, gqlErr, errDomainRead)
 				require.Empty(t, gotGql)
+				blockNrOrHash := rpc.BlockNumberOrHashWithNumber(block)
+				info, err := newEthApiForTest(base, failing, nil, nil).GetAccountInfo(m.Ctx, contractAddr, &blockNrOrHash)
+				require.ErrorIs(t, err, errDomainRead)
+				require.Nil(t, info)
 			})
 		}
 	}
+}
+
+// TestGetAccountInfo checks eth_getAccountInfo against eth_getBalance, eth_getTransactionCount and eth_getCode for
+// accounts that are created, changed and never exist, at every block and by hash.
+func TestGetAccountInfo(t *testing.T) {
+	m, bankAddr, contractAddr, receiverAddr := chainWithDeployedContract(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	missing := common.HexToAddress("0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddead0")
+	head := m.Genesis.NumberU64() + 6
+
+	var selectors []rpc.BlockNumberOrHash
+	require.NoError(t, m.DB.View(m.Ctx, func(tx kv.Tx) error {
+		for n := range head + 1 {
+			hash, err := rawdb.ReadCanonicalHash(tx, n)
+			if err != nil {
+				return err
+			}
+			selectors = append(selectors, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(n)), rpc.BlockNumberOrHashWithHash(hash, true))
+		}
+		return nil
+	}))
+	selectors = append(selectors, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	for _, selector := range selectors {
+		for _, addr := range []common.Address{bankAddr, contractAddr, receiverAddr, missing} {
+			info, err := api.GetAccountInfo(m.Ctx, addr, &selector)
+			require.NoError(t, err)
+			balance, err := api.GetBalance(m.Ctx, addr, &selector)
+			require.NoError(t, err)
+			nonce, err := api.GetTransactionCount(m.Ctx, addr, &selector)
+			require.NoError(t, err)
+			code, err := ethGetCode(api, m.Ctx, addr, &selector)
+			require.NoError(t, err)
+			want, err := json.Marshal(AccountInfo{Balance: *balance, Nonce: *nonce, Code: code})
+			require.NoError(t, err)
+			got, err := json.Marshal(info)
+			require.NoError(t, err)
+			require.JSONEq(t, string(want), string(got), "%s at %s", addr, selector)
+		}
+	}
+
+	// The state differs between blocks: the contract has no code before its deployment.
+	before, after := rpc.BlockNumberOrHashWithNumber(0), rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	info, err := api.GetAccountInfo(m.Ctx, contractAddr, &before)
+	require.NoError(t, err)
+	require.Empty(t, info.Code)
+	info, err = api.GetAccountInfo(m.Ctx, contractAddr, &after)
+	require.NoError(t, err)
+	require.NotEmpty(t, info.Code)
+
+	// An account that does not exist reads as zero values, and an omitted block means latest.
+	info, err = api.GetAccountInfo(m.Ctx, missing, nil)
+	require.NoError(t, err)
+	encoded, err := json.Marshal(info)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"balance":"0x0","nonce":"0x0","code":"0x"}`, string(encoded))
+
+	unknown := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(head + 1))
+	_, err = api.GetAccountInfo(m.Ctx, bankAddr, &unknown)
+	require.Error(t, err)
 }
 
 // A pooled transaction is priced at its fee cap, and carries no location.

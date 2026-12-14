@@ -164,6 +164,47 @@ func (api *APIImpl) code(ctx context.Context, address common.Address, blockNrOrH
 	return nil
 }
 
+// AccountInfo is eth_getAccountInfo's answer.
+type AccountInfo struct {
+	Balance hexutil.U256   `json:"balance"`
+	Nonce   hexutil.Uint64 `json:"nonce"`
+	Code    hexutil.Bytes  `json:"code"`
+}
+
+// GetAccountInfo implements eth_getAccountInfo. Returns the balance, nonce and code of an account, which are zero for an
+// account that does not exist.
+func (api *APIImpl) GetAccountInfo(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*AccountInfo, error) {
+	info, err := api.accountInfo(ctx, api.db, address, blockOrLatest(blockNrOrHashArg))
+	return info, wrapPrunedHistory(err)
+}
+
+func (api *BaseAPI) accountInfo(ctx context.Context, db kv.TemporalRoDB, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (*AccountInfo, error) {
+	tx, reader, err := api.stateReaderAt(ctx, db, blockNrOrHash)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	addr := accounts.InternAddress(address)
+	acc, err := reader.ReadAccountData(addr)
+	if err != nil {
+		return nil, err
+	}
+	if acc == nil {
+		return &AccountInfo{}, nil
+	}
+	info := &AccountInfo{Balance: hexutil.U256(acc.Balance), Nonce: hexutil.Uint64(acc.Nonce)}
+	if !acc.IsEmptyCodeHash() {
+		code, err := reader.ReadAccountCode(addr)
+		if err != nil {
+			return nil, err
+		}
+		// The code may reference transaction-scoped mmap memory, so detach before rollback.
+		info.Code = bytes.Clone(code)
+	}
+	return info, nil
+}
+
 // GetStorageValues implements eth_getStorageValues. Returns the values of multiple
 // storage slots for multiple accounts in a single request.
 func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Address]StorageKeys, blockNrOrHashArg *rpc.BlockNumberOrHash) (StorageValues, error) {

@@ -1240,6 +1240,66 @@ func TestGetProof(t *testing.T) {
 	runCommitmentV3Tests(t, testGetProof)
 }
 
+// TestGetAccount checks eth_getAccount against eth_getProof, the account's existence and the hash of its code, for
+// accounts that are created, changed and never exist, at every block.
+func TestGetAccount(t *testing.T) {
+	runCommitmentV3Tests(t, testGetAccount)
+}
+
+func testGetAccount(t *testing.T, v3 bool) {
+	statecfg.EnableHistoricalCommitment()
+	m, bankAddr, contractAddr, receiverAddr := chainWithDeployedContract(t)
+	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, true) }))
+	requireCommitmentVariant(t, m, v3)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	missing := common.HexToAddress("0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddead0")
+
+	roots := map[common.Hash]bool{}
+	for n := range uint64(7) {
+		selector := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(n))
+		for _, addr := range []common.Address{bankAddr, contractAddr, receiverAddr, missing} {
+			account, err := api.GetAccount(m.Ctx, addr, &selector)
+			require.NoError(t, err)
+			exists, err := api.Exist(m.Ctx, addr, selector)
+			require.NoError(t, err)
+			if !exists {
+				require.Nil(t, account, "%s at %d", addr, n)
+				continue
+			}
+			proof, err := api.GetProof(m.Ctx, addr, nil, &selector)
+			require.NoError(t, err)
+			code, err := CodeBytes(api, m.Ctx, addr, &selector)
+			require.NoError(t, err)
+			require.Equal(t, Account{Balance: proof.Balance, Nonce: proof.Nonce, CodeHash: crypto.Keccak256Hash(code), StorageRoot: proof.StorageHash}, *account, "%s at %d", addr, n)
+			if addr == contractAddr {
+				roots[account.StorageRoot] = true
+			} else {
+				require.Equal(t, empty.RootHash, account.StorageRoot)
+			}
+		}
+	}
+	// The contract's storage changes after its deployment, so the blocks give it more than one root.
+	require.Greater(t, len(roots), 1)
+
+	account, err := api.GetAccount(m.Ctx, missing, nil)
+	require.NoError(t, err)
+	encoded, err := json.Marshal(account)
+	require.NoError(t, err)
+	require.Equal(t, "null", string(encoded))
+
+	pending := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
+	_, wantErr := api.GetProof(m.Ctx, bankAddr, nil, &pending)
+	_, err = api.GetAccount(m.Ctx, bankAddr, &pending)
+	require.Error(t, err)
+	require.Equal(t, wantErr, err)
+
+	// An earlier block needs the commitment history, as for eth_getProof. The API reads the setting once.
+	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, false) }))
+	earlier := rpc.BlockNumberOrHashWithNumber(1)
+	_, err = newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetAccount(m.Ctx, bankAddr, &earlier)
+	requirePrunedHistoryCode(t, err)
+}
+
 func testGetProof(t *testing.T, v3 bool) {
 	maxGetProofRewindBlockCount := 1      // Note, this is unsafe for parallel tests, but, this test is the only consumer for now
 	statecfg.EnableHistoricalCommitment() // enable commitment history to test historical proofs
