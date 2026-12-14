@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/node/components/cidstore"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
+	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
 // TrustConfigFor builds the consumer trust gate from a trust-root spec (the compiled-in default
@@ -88,7 +89,11 @@ func TrustConfigFor(chain, spec, identityLogDir, ratchetPath, documentDir string
 // CanonicalValidator filters each peer manifest to its entries the ledger holds canonical, after
 // counting it as a vote when its issuer was verified. A manifest with nothing canonical is
 // rejected whole.
-func CanonicalValidator(view *snapshotsync.CanonicalView, logger log.Logger) func(issuer []byte, adv *downloader.ChainTomlV2) *downloader.ChainTomlV2 {
+//
+// Canonicality is what the swarm says about a name, so the vote is counted before this node
+// applies its own accept policy: refusing an offer whose content check nobody declared is a
+// local decision and must not change what the ledger records others claiming.
+func CanonicalValidator(view *snapshotsync.CanonicalView, inv *snapshotinv.Inventory, logger log.Logger) func(issuer []byte, adv *downloader.ChainTomlV2) *downloader.ChainTomlV2 {
 	return func(issuer []byte, adv *downloader.ChainTomlV2) *downloader.ChainTomlV2 {
 		advItems := downloader.ChainTomlV2ToItems(adv)
 		if len(issuer) > 0 {
@@ -110,7 +115,12 @@ func CanonicalValidator(view *snapshotsync.CanonicalView, logger log.Logger) fun
 		for _, it := range validItems {
 			validSet[it.Name] = it.Hash
 		}
-		return filterManifest(adv, validSet)
+		filtered := filterManifest(adv, validSet)
+		if refused := filtered.RefuseUnattested(inv); len(refused) > 0 {
+			logger.Info("[canonical-view] peer advertisement refused unattested entries",
+				"refused", len(refused))
+		}
+		return filtered
 	}
 }
 

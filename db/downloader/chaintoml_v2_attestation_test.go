@@ -1,0 +1,100 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package downloader
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
+)
+
+func requiringAttestation(t *testing.T, roles ...string) *snapshotinv.Inventory {
+	t.Helper()
+	inv := snapshotinv.NewInventory()
+	for _, role := range roles {
+		d := snapshotinv.DefaultRoleDisposition()
+		d.RequireAttested = true
+		inv.SetRoleDisposition(role, d)
+	}
+	return inv
+}
+
+// A consumer that requires a content check refuses an entry silent about one.
+// Reading silence as assent would let an unchecked file pass as a checked one.
+func TestRefuseUnattested_AnEntrySilentAboutTheContentCheckIsRefused(t *testing.T) {
+	t.Parallel()
+
+	m := &ChainTomlV2{
+		Version: ChainTomlV2Version,
+		Domains: map[string]*DomainManifest{
+			"rcache": {Files: []DomainFileEntry{
+				{Name: "v1.0-rcache.0-2048.kv", Hash: "a1"},
+				{
+					Name: "v1.0-rcache.2048-4096.kv", Hash: "a2",
+					ContentDeclaration: ContentDeclaration{Attestation: "vouched"},
+				},
+				{
+					Name: "v1.0-rcache.4096-6144.kv", Hash: "a3",
+					ContentDeclaration: ContentDeclaration{Attestation: "unvouched"},
+				},
+			}},
+		},
+	}
+
+	refused := m.RefuseUnattested(requiringAttestation(t, "rcache"))
+
+	require.ElementsMatch(t,
+		[]string{"v1.0-rcache.0-2048.kv", "v1.0-rcache.4096-6144.kv"}, refused,
+		"both silence and an explicit refusal to vouch are refused")
+	require.Len(t, m.Domains["rcache"].Files, 1)
+	require.Equal(t, "v1.0-rcache.2048-4096.kv", m.Domains["rcache"].Files[0].Name)
+}
+
+// Requiring a vouching is per role, so a role that asks for none keeps an
+// entry that declares none.
+func TestRefuseUnattested_ARoleThatDidNotAskKeepsAnUnvouchedEntry(t *testing.T) {
+	t.Parallel()
+
+	m := &ChainTomlV2{
+		Version: ChainTomlV2Version,
+		Domains: map[string]*DomainManifest{
+			"rcache":   {Files: []DomainFileEntry{{Name: "v1.0-rcache.0-2048.kv", Hash: "a1"}}},
+			"accounts": {Files: []DomainFileEntry{{Name: "v1.0-accounts.0-2048.kv", Hash: "b1"}}},
+		},
+	}
+
+	refused := m.RefuseUnattested(requiringAttestation(t, "rcache"))
+
+	require.Equal(t, []string{"v1.0-rcache.0-2048.kv"}, refused)
+	require.Len(t, m.Domains["accounts"].Files, 1, "accounts asked for no vouching")
+}
+
+// The declaration has to survive the real parse path, or a consumer
+// downstream of it cannot act on what the producer said.
+func TestParseV2PreservesTheAttestation(t *testing.T) {
+	t.Parallel()
+
+	data := []byte("version = 2\n\n[[blocks]]\nname = \"v1.1-000000-000100-headers.seg\"\n" +
+		"hash = \"b1\"\nattestation = \"vouched\"\n")
+
+	m, err := ParseV2(data)
+	require.NoError(t, err)
+	require.Len(t, m.Blocks, 1)
+	require.Equal(t, "vouched", m.Blocks[0].Attestation)
+}

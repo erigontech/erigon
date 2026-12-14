@@ -32,10 +32,19 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Lookup_AcceptPolicy
+var _ = traced.Lookup_Attestation
+var _ = traced.Lookup_ContentOffer
 var _ = traced.Lookup_Windows
 var _ = traced.Lookup_a_node_may_hold_past_what_it_offers
 var _ = traced.Lookup_a_private_holding_is_an_advertise_horizon_of_zero
+var _ = traced.Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one
+var _ = traced.Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask
+var _ = traced.Lookup_isVouched
+var _ = traced.Lookup_no_policy_accepts_broken_integrity
 var _ = traced.Lookup_one_window_is_a_legal_disposition
+var _ = traced.Lookup_requiring_a_vouching_refuses_an_unvouched_offer
+var _ = traced.Lookup_usable
 var _ = traced.Quorum_mayAdvertise
 var _ = traced.Residency_Holding
 var _ = traced.Residency_a_lapsed_lease_stops_counting
@@ -43,6 +52,9 @@ var _ = traced.Residency_a_lease_outlasts_its_period
 var _ = traced.Residency_leaseEnd
 var _ = traced.Residency_pieceResident
 var _ = traced.Residency_same_period_same_lease
+
+// Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
+var _ = (*ChainTomlV2).RefuseUnattested
 
 // Residency.a_lapsed_lease_stops_counting, Residency.pieceResident
 var _ = (*ResidencyDoc).holds
@@ -61,3 +73,6 @@ var _ = GenerateV2
 
 // Residency.a_lease_outlasts_its_period, Residency.leaseEnd, Residency.same_period_same_lease
 var _ = residencyLeaseEnd
+
+// Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
+var _ ContentDeclaration

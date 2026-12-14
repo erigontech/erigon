@@ -1156,7 +1156,7 @@ func New(
 				}
 			})
 
-			mx.SetCanonicalValidator(manifestexchange.CanonicalValidator(canonicalView, logger))
+			mx.SetCanonicalValidator(manifestexchange.CanonicalValidator(canonicalView, inv, logger))
 			mx.SetResidencyView(residencyView)
 			mx.SetAnchorValidator(manifestexchange.AnchorValidator(backend.headerStateRoot(ctx), logger))
 			mx.SetCacheDir(filepath.Join(stack.Config().Dirs.Snap, "peer-manifests"))

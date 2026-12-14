@@ -25,6 +25,43 @@
   },
   {
     "file": "db/downloader/chaintoml_v2.go",
+    "decl": "ChainTomlV2.RefuseUnattested",
+    "rules": [
+      "Lookup.AcceptPolicy",
+      "Lookup.Attestation",
+      "Lookup.ContentOffer",
+      "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
+      "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
+      "Lookup.isVouched",
+      "Lookup.no_policy_accepts_broken_integrity",
+      "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
+      "Lookup.usable"
+    ],
+    "hash": "3bd65c7e31f7ed3f",
+    "evidence": "exercised",
+    "tags": [
+      "Lookup.AcceptPolicy"
+    ]
+  },
+  {
+    "file": "db/downloader/chaintoml_v2.go",
+    "decl": "ContentDeclaration",
+    "rules": [
+      "Lookup.AcceptPolicy",
+      "Lookup.Attestation",
+      "Lookup.ContentOffer",
+      "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
+      "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
+      "Lookup.isVouched",
+      "Lookup.no_policy_accepts_broken_integrity",
+      "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
+      "Lookup.usable"
+    ],
+    "hash": "e19e187f03274bd5",
+    "evidence": "unmeasured"
+  },
+  {
+    "file": "db/downloader/chaintoml_v2.go",
     "decl": "GenerateV2",
     "rules": [
       "Lookup.Windows",
@@ -585,9 +622,18 @@
     "file": "node/components/manifest_exchange/consumer_gate.go",
     "decl": "CanonicalValidator",
     "rules": [
+      "Lookup.AcceptPolicy",
+      "Lookup.Attestation",
+      "Lookup.ContentOffer",
+      "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
+      "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
+      "Lookup.isVouched",
+      "Lookup.no_policy_accepts_broken_integrity",
+      "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
+      "Lookup.usable",
       "Quorum.offer_does_not_confer_quorum"
     ],
-    "hash": "2b36702afaf977d0",
+    "hash": "2eb485a5c425501a",
     "evidence": "exercised",
     "tags": [
       "Quorum.offer_does_not_confer_quorum"
@@ -887,6 +933,124 @@
       "Lookup.naming_from_residency_unnames_an_absent_role"
     ],
     "hash": "74d6604235b5f0aa",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/attestation.go",
+    "decl": "Attestation",
+    "rules": [
+      "Lookup.AcceptPolicy",
+      "Lookup.Attestation",
+      "Lookup.ContentOffer",
+      "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
+      "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
+      "Lookup.isVouched",
+      "Lookup.no_policy_accepts_broken_integrity",
+      "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
+      "Lookup.usable"
+    ],
+    "hash": "413aa74b30b1a8b5",
+    "evidence": "unmeasured",
+    "tags": [
+      "Lookup.Attestation"
+    ]
+  },
+  {
+    "file": "node/components/storage/snapshot/attestation.go",
+    "decl": "Attestation.IsVouched",
+    "rules": [
+      "Lookup.AcceptPolicy",
+      "Lookup.Attestation",
+      "Lookup.ContentOffer",
+      "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
+      "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
+      "Lookup.isVouched",
+      "Lookup.no_policy_accepts_broken_integrity",
+      "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
+      "Lookup.usable"
+    ],
+    "hash": "b1a9b2e94c033df1",
+    "evidence": "exercised",
+    "tags": [
+      "Lookup.isVouched"
+    ]
+  },
+  {
+    "file": "node/components/storage/snapshot/attestation.go",
+    "decl": "ContentOffer",
+    "rules": [
+      "Lookup.AcceptPolicy",
+      "Lookup.Attestation",
+      "Lookup.ContentOffer",
+      "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
+      "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
+      "Lookup.isVouched",
+      "Lookup.no_policy_accepts_broken_integrity",
+      "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
+      "Lookup.usable"
+    ],
+    "hash": "77f6fca5048cd532",
+    "evidence": "unmeasured",
+    "tags": [
+      "Lookup.ContentOffer"
+    ]
+  },
+  {
+    "file": "node/components/storage/snapshot/attestation.go",
+    "decl": "ParseAttestation",
+    "rules": [
+      "Lookup.AcceptPolicy",
+      "Lookup.Attestation",
+      "Lookup.ContentOffer",
+      "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
+      "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
+      "Lookup.isVouched",
+      "Lookup.no_policy_accepts_broken_integrity",
+      "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
+      "Lookup.usable"
+    ],
+    "hash": "0b6e896f70bea30b",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/attestation.go",
+    "decl": "RoleDisposition.Accepts",
+    "rules": [
+      "Lookup.AcceptPolicy",
+      "Lookup.Attestation",
+      "Lookup.ContentOffer",
+      "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
+      "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
+      "Lookup.isVouched",
+      "Lookup.no_policy_accepts_broken_integrity",
+      "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
+      "Lookup.usable"
+    ],
+    "hash": "2e94cca149c4aa64",
+    "evidence": "exercised",
+    "tags": [
+      "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
+      "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
+      "Lookup.no_policy_accepts_broken_integrity",
+      "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
+      "Lookup.usable"
+    ]
+  },
+  {
+    "file": "node/components/storage/snapshot/attestation.go",
+    "decl": "RoleDisposition.VouchingSatisfied",
+    "rules": [
+      "Lookup.AcceptPolicy",
+      "Lookup.Attestation",
+      "Lookup.ContentOffer",
+      "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
+      "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
+      "Lookup.isVouched",
+      "Lookup.no_policy_accepts_broken_integrity",
+      "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
+      "Lookup.usable"
+    ],
+    "hash": "eb1884d13741e961",
     "evidence": "exercised"
   },
   {

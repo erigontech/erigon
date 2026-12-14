@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
+	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
 const (
@@ -59,7 +60,7 @@ func pinnedView(floor int) *snapshotsync.CanonicalView {
 }
 
 func TestCanonicalValidatorKeepsOnlyCanonicalEntries(t *testing.T) {
-	validate := CanonicalValidator(pinnedView(1), log.New())
+	validate := CanonicalValidator(pinnedView(1), snapshotinv.NewInventory(), log.New())
 
 	got := validate(nil, advertising(pinnedSeg, offeredSeg))
 
@@ -73,7 +74,7 @@ func TestCanonicalValidatorKeepsOnlyCanonicalEntries(t *testing.T) {
 
 func TestCanonicalValidatorCountsOnlyAVerifiedIssuer(t *testing.T) {
 	view := pinnedView(1)
-	validate := CanonicalValidator(view, log.New())
+	validate := CanonicalValidator(view, snapshotinv.NewInventory(), log.New())
 
 	validate(nil, advertising(offeredSeg))
 	require.False(t, view.IsCanonical(offeredSeg, "h-"+offeredSeg), "an unverified offer casts no vote")
@@ -86,8 +87,28 @@ func TestCanonicalValidatorCountsOnlyAVerifiedIssuer(t *testing.T) {
 }
 
 func TestCanonicalValidatorRejectsAManifestWithNothingCanonical(t *testing.T) {
-	validate := CanonicalValidator(snapshotsync.NewCanonicalView(nil, snapcfg.QuorumConfig{F: 0.5, QFloor: 2}), log.New())
+	validate := CanonicalValidator(snapshotsync.NewCanonicalView(nil, snapcfg.QuorumConfig{F: 0.5, QFloor: 2}), snapshotinv.NewInventory(), log.New())
 	require.Nil(t, validate([]byte("issuer-1"), advertising(offeredSeg)))
+}
+
+// A role that requires a content check drops a canonical entry declaring none,
+// and the vote is still counted: canonicality is what the swarm says about a
+// name, while refusing the offer is this node's own policy.
+func TestCanonicalValidatorRefusesAnUnattestedEntryWithoutDroppingTheVote(t *testing.T) {
+	inv := snapshotinv.NewInventory()
+	d := snapshotinv.DefaultRoleDisposition()
+	d.RequireAttested = true
+	inv.SetRoleDisposition("accounts", d)
+
+	view := pinnedView(1)
+	got := CanonicalValidator(view, inv, log.New())([]byte("issuer-1"), advertising(pinnedSeg))
+
+	require.NotNil(t, got)
+	require.True(t, view.IsCanonical("v1.0-accounts.0-64.kv", "a1"),
+		"the issuer's vote is counted before this node applies its own accept policy")
+	require.Empty(t, got.Domains["accounts"].Files,
+		"accounts requires a vouching and the entry declares none")
+	require.Len(t, got.Blocks, 1, "headers asked for no vouching")
 }
 
 func TestTrustConfigForRefusesNoRoot(t *testing.T) {

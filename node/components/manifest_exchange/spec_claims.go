@@ -32,12 +32,21 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Lookup_AcceptPolicy
+var _ = traced.Lookup_Attestation
+var _ = traced.Lookup_ContentOffer
 var _ = traced.Lookup_a_naming_read_off_the_name_ignores_residency
+var _ = traced.Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one
+var _ = traced.Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask
 var _ = traced.Lookup_independentOfResidency
+var _ = traced.Lookup_isVouched
 var _ = traced.Lookup_naming_from_residency_unnames_an_absent_role
+var _ = traced.Lookup_no_policy_accepts_broken_integrity
+var _ = traced.Lookup_requiring_a_vouching_refuses_an_unvouched_offer
+var _ = traced.Lookup_usable
 var _ = traced.Quorum_offer_does_not_confer_quorum
 
-// Quorum.offer_does_not_confer_quorum
+// Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable, Quorum.offer_does_not_confer_quorum
 var _ = CanonicalValidator
 
 // Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_role

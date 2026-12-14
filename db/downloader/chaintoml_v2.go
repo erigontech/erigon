@@ -175,6 +175,7 @@ type DomainFileEntry struct {
 	Trust string `toml:"trust"`
 
 	FileIdentity
+	ContentDeclaration
 
 	// ProofRoot is the hex-encoded state-trie root recorded inside this
 	// file (currently populated for commitment-domain primaries — the
@@ -225,6 +226,7 @@ type BlockFileEntry struct {
 	Hash  string    `toml:"hash"`
 	Trust string    `toml:"trust,omitempty"`
 	FileIdentity
+	ContentDeclaration
 	// ProofRoot is hex-encoded; empty for the canonical block files
 	// today. Reserved for a future history-proof commitment.
 	ProofRoot string `toml:"proof_root,omitempty"`
@@ -244,6 +246,7 @@ type CaplinFileEntry struct {
 	Hash  string `toml:"hash"`
 	Trust string `toml:"trust,omitempty"`
 	FileIdentity
+	ContentDeclaration
 }
 
 // FileIdentity is what a manifest entry says about a file's bytes, as opposed
@@ -288,6 +291,17 @@ type FileIdentity struct {
 
 	// DA states the file's erasure coding, when it has any.
 	DA *DABlock `toml:"da,omitempty"`
+}
+
+// ContentDeclaration is what a supplier says it checked about a file, as
+// opposed to what the bytes are. FileIdentity is a function of content alone,
+// so two producers record the same values without coordinating; a declaration
+// is one holder's statement and two holders may differ.
+type ContentDeclaration struct {
+	// Attestation is "vouched", "unvouched" or "undeclared" - see
+	// snapshot.ParseAttestation. Absent reads as undeclared, so a manifest
+	// predating the field declares nothing rather than a vouching.
+	Attestation string `toml:"attestation,omitempty"`
 }
 
 // DABlock states a file's erasure coding. Parity is its own file with its own
@@ -915,6 +929,7 @@ var blockEntryKeys = map[string]struct{}{
 	"trust":               {},
 	"proof_root":          {},
 	"pending_replacement": {},
+	"attestation":         {},
 	"root":                {},
 	"size":                {},
 	"piece_length":        {},
@@ -972,6 +987,9 @@ func normalizeBlocks(raw any) ([]BlockFileEntry, error) {
 			}
 			if s, ok := m["proof_root"].(string); ok {
 				entry.ProofRoot = s
+			}
+			if s, ok := m["attestation"].(string); ok {
+				entry.Attestation = s
 			}
 			if s, ok := m["root"].(string); ok {
 				entry.Root = s
@@ -1331,6 +1349,51 @@ func ChainTomlV2ToItems(m *ChainTomlV2) snapcfg.PreverifiedItems {
 // PendingReplacement bit, so they pass through unchanged.
 func ChainTomlV2ToCanonicalItems(m *ChainTomlV2) snapcfg.PreverifiedItems {
 	return chainTomlV2ToItems(m, true)
+}
+
+// spec:Lookup.AcceptPolicy
+//
+// RefuseUnattested removes every entry whose role requires a vouching and that
+// does not declare one, and reports the names it removed. A consumer runs it
+// over a peer's manifest before planning any fetch, so an offer silent about
+// the content check is refused exactly as an explicit refusal to vouch is.
+func (m *ChainTomlV2) RefuseUnattested(inv *snapshotinv.Inventory) []string {
+	if m == nil || inv == nil {
+		return nil
+	}
+	refused := make(map[string]struct{})
+	consider := func(role, name, declared string) {
+		d := inv.RoleDisposition(role)
+		if !d.RequireAttested {
+			return
+		}
+		// An attestation this build cannot read is refused rather than
+		// defaulted, so an unknown word never passes as a vouching.
+		a, err := snapshotinv.ParseAttestation(declared)
+		if err != nil || !d.VouchingSatisfied(a) {
+			refused[name] = struct{}{}
+		}
+	}
+
+	for bi := range m.Blocks {
+		b := &m.Blocks[bi]
+		consider(snapshotinv.RoleForName(b.Name), b.Name, b.Attestation)
+	}
+	for ci := range m.Caplin {
+		c := &m.Caplin[ci]
+		consider(snapshotinv.RoleForName(c.Name), c.Name, c.Attestation)
+	}
+	for domain, dm := range m.Domains {
+		if dm == nil {
+			continue
+		}
+		for fi := range dm.Files {
+			f := &dm.Files[fi]
+			consider(domain, f.Name, f.Attestation)
+		}
+	}
+
+	return m.Withhold(refused)
 }
 
 // Withhold removes every entry whose name is in names, from each section an

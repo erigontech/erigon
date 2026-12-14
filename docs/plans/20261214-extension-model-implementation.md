@@ -106,6 +106,20 @@ publish half checks the grant.
 - **Claims**: `advertiseWithinHold`, `a_private_holding_is_an_advertise_horizon_of_zero`,
   `a_private_holding_still_reads`, the attestation rules, `revocation_leaves_the_holding`.
 
+**Landed (attestation half):** `Attestation` with `undeclared` as the zero value, so a manifest
+predating the field declares nothing rather than a vouching; `RoleDisposition.Accepts` for a
+consumer holding the bytes and `VouchingSatisfied` for a planner that has not fetched them;
+`ContentDeclaration` carried by the three content sections; `ChainTomlV2.RefuseUnattested` wired
+into `CanonicalValidator`, after the vote is counted - canonicality is what the swarm says about a
+name, while refusing an offer is this node's own policy. An attestation this build cannot parse is
+refused rather than defaulted.
+
+**Not landed, and why.** The producer cannot honestly declare `vouched` yet: every builtin
+validator is structural - name, range, kind, non-empty, size against the torrent - so passing the
+chain establishes integrity, not that the contents mean what the type says. Earning a vouching
+needs the chain to distinguish a content check from a structural one, which is the next cycle. The
+terminal lifecycle state's split is the one after.
+
 ### S4 — Hold horizons for the four indices
 
 `prune.Mode` names `Receipts` but has no axis for `logaddrs`, `logtopics`, `tracesfrom` or
@@ -129,6 +143,11 @@ mapping to maintain; a parent segment is available if roles ever need grouping. 
 not shipped; afterwards it needs the breaking-format quorum `MAPPING.md` records as absent.
 
 Format-only, so it carries little soak risk — nothing writes `auxiliary` today.
+
+A new entry field currently has to be mirrored in three places: the struct, the `blockEntryKeys`
+allowlist, and `normalizeBlocks`' hand-rolled field copying. The typed-blocks path decodes into an
+untyped value, so the manifest-wide strict decode never sees it. Re-keying the carriage is the
+moment to remove that duplication rather than extend it.
 
 ### S6 — The conformance suite
 

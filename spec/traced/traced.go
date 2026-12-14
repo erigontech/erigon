@@ -92,6 +92,76 @@ var CommandsScanCommitmentKVFiles = Translation{
 	},
 }
 
+// DownloaderChainTomlV2RefuseUnattested is the recorded translation of 9
+// rules into db/downloader/chaintoml_v2.go, ChainTomlV2.RefuseUnattested.
+//
+// Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/db/downloader.ChainTomlV2.RefuseUnattested].
+//
+// Code hash 3bd65c7e31f7ed3f; a test runs it.
+var DownloaderChainTomlV2RefuseUnattested = Translation{
+	File:     "db/downloader/chaintoml_v2.go",
+	Decl:     "ChainTomlV2.RefuseUnattested",
+	Hash:     "3bd65c7e31f7ed3f",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
+	},
+}
+
+// DownloaderContentDeclaration is the recorded translation of 9 rules into
+// db/downloader/chaintoml_v2.go, ContentDeclaration.
+//
+// Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/db/downloader.ContentDeclaration].
+//
+// Code hash e19e187f03274bd5; the profile that produced this record does not describe it.
+var DownloaderContentDeclaration = Translation{
+	File:     "db/downloader/chaintoml_v2.go",
+	Decl:     "ContentDeclaration",
+	Hash:     "e19e187f03274bd5",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
+	},
+}
+
 // DownloaderGenerateV2 is the recorded translation of 4 rules into
 // db/downloader/chaintoml_v2.go, GenerateV2.
 //
@@ -1150,22 +1220,40 @@ var StagedsyncHistoryRetireCutoffs = Translation{
 	},
 }
 
-// ManifestexchangeCanonicalValidator is the recorded translation of one
-// rule into node/components/manifest_exchange/consumer_gate.go,
+// ManifestexchangeCanonicalValidator is the recorded translation of 10
+// rules into node/components/manifest_exchange/consumer_gate.go,
 // CanonicalValidator.
 //
 // Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
 //   - Quorum.offer_does_not_confer_quorum, in spec/lean/Archival/Quorum.lean
 //
 // The code is [github.com/erigontech/erigon/node/components/manifest_exchange.CanonicalValidator].
 //
-// Code hash 2b36702afaf977d0; a test runs it.
+// Code hash 2eb485a5c425501a; a test runs it.
 var ManifestexchangeCanonicalValidator = Translation{
 	File:     "node/components/manifest_exchange/consumer_gate.go",
 	Decl:     "CanonicalValidator",
-	Hash:     "2b36702afaf977d0",
+	Hash:     "2eb485a5c425501a",
 	Evidence: "exercised",
 	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
 		Quorum_offer_does_not_confer_quorum,
 	},
 }
@@ -1738,6 +1826,218 @@ var StorageOverrideActionForDomain = Translation{
 		Lookup_a_naming_read_off_the_name_ignores_residency,
 		Lookup_independentOfResidency,
 		Lookup_naming_from_residency_unnames_an_absent_role,
+	},
+}
+
+// SnapshotAttestation is the recorded translation of 9 rules into
+// node/components/storage/snapshot/attestation.go, Attestation.
+//
+// Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Attestation].
+//
+// Code hash 413aa74b30b1a8b5; the profile that produced this record does not describe it.
+var SnapshotAttestation = Translation{
+	File:     "node/components/storage/snapshot/attestation.go",
+	Decl:     "Attestation",
+	Hash:     "413aa74b30b1a8b5",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
+	},
+}
+
+// SnapshotAttestationIsVouched is the recorded translation of 9 rules into
+// node/components/storage/snapshot/attestation.go, Attestation.IsVouched.
+//
+// Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Attestation.IsVouched].
+//
+// Code hash b1a9b2e94c033df1; a test runs it.
+var SnapshotAttestationIsVouched = Translation{
+	File:     "node/components/storage/snapshot/attestation.go",
+	Decl:     "Attestation.IsVouched",
+	Hash:     "b1a9b2e94c033df1",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
+	},
+}
+
+// SnapshotContentOffer is the recorded translation of 9 rules into
+// node/components/storage/snapshot/attestation.go, ContentOffer.
+//
+// Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.ContentOffer].
+//
+// Code hash 77f6fca5048cd532; the profile that produced this record does not describe it.
+var SnapshotContentOffer = Translation{
+	File:     "node/components/storage/snapshot/attestation.go",
+	Decl:     "ContentOffer",
+	Hash:     "77f6fca5048cd532",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
+	},
+}
+
+// SnapshotParseAttestation is the recorded translation of 9 rules into
+// node/components/storage/snapshot/attestation.go, ParseAttestation.
+//
+// Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.ParseAttestation].
+//
+// Code hash 0b6e896f70bea30b; a test runs it.
+var SnapshotParseAttestation = Translation{
+	File:     "node/components/storage/snapshot/attestation.go",
+	Decl:     "ParseAttestation",
+	Hash:     "0b6e896f70bea30b",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
+	},
+}
+
+// SnapshotRoleDispositionAccepts is the recorded translation of 9 rules
+// into node/components/storage/snapshot/attestation.go,
+// RoleDisposition.Accepts.
+//
+// Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.RoleDisposition.Accepts].
+//
+// Code hash 2e94cca149c4aa64; a test runs it.
+var SnapshotRoleDispositionAccepts = Translation{
+	File:     "node/components/storage/snapshot/attestation.go",
+	Decl:     "RoleDisposition.Accepts",
+	Hash:     "2e94cca149c4aa64",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
+	},
+}
+
+// SnapshotRoleDispositionVouchingSatisfied is the recorded translation of 9
+// rules into node/components/storage/snapshot/attestation.go,
+// RoleDisposition.VouchingSatisfied.
+//
+// Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.RoleDisposition.VouchingSatisfied].
+//
+// Code hash eb1884d13741e961; a test runs it.
+var SnapshotRoleDispositionVouchingSatisfied = Translation{
+	File:     "node/components/storage/snapshot/attestation.go",
+	Decl:     "RoleDisposition.VouchingSatisfied",
+	Hash:     "eb1884d13741e961",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
 	},
 }
 
