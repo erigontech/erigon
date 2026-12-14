@@ -389,7 +389,8 @@ func (s *Settlement) takeAnswer(ctx context.Context, e *emission, rich *composep
 	return sequencer.Composed{Empty: true}
 }
 
-// stage takes rich into e, imports its block and stages its batch.
+// stage takes rich into e, imports its block by the slot's proof start and
+// stages its batch.
 func (s *Settlement) stage(ctx context.Context, e *emission, rich *composepb.RichSyncBlock, ts uint64) error {
 	re, err := s.take(*e, rich, ts)
 	if err != nil {
@@ -401,7 +402,11 @@ func (s *Settlement) stage(ctx context.Context, e *emission, rich *composepb.Ric
 	}
 	s.importing.Store(re.block)
 	defer s.importing.Store(nil)
-	if err := s.importBlock(ctx, re.block); err != nil {
+	// Imported past the proof start, the block could not be proven in time.
+	start := time.Unix(int64(ts), 0).Add(-s.cfg.Slack - s.cfg.Proof)
+	ictx, cancel := context.WithTimeout(ctx, start.Sub(s.now()))
+	defer cancel()
+	if err := s.importBlock(ictx, re.block); err != nil {
 		return err
 	}
 	return s.stageEffects(ctx, e)

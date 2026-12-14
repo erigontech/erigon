@@ -2115,6 +2115,35 @@ func TestTicketBoundsTheAssembly(t *testing.T) {
 	require.Zero(t, trigger.Attempts)
 }
 
+// TestRichSyncBlockImportBoundedByTheProofStart: a rich Sync block's import
+// ends at the slot's proof start, past which the block cannot be proven:
+// the slot answers an empty Sync block, its transactions waiting uncharged.
+func TestRichSyncBlockImportBoundedByTheProofStart(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	c, prover, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	start := time.Unix(int64(ts), 0).Add(-c.cfg.Slack - c.cfg.Proof)
+	c.now = func() time.Time { return start.Add(-time.Second) }
+	c.ImportWith(func(ctx context.Context, _ *types.Block) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	done := make(chan sequencer.Composed, 1)
+	go func() {
+		done <- c.ComposeSyncSlot(t.Context(), chain[467].Header(), ts, l1Parent, sequencer.ModeSteady)
+	}()
+	select {
+	case composed := <-done:
+		require.Equal(t, sequencer.Composed{Empty: true}, composed)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the import outlived the proof start")
+	}
+	require.Empty(t, prover.proven)
+	require.Equal(t, []*Held{trigger}, f.pool.PopN(math.MaxInt))
+	require.Zero(t, trigger.Attempts)
+}
+
 // TestComposeDrainsNothingOffTheL1Parent: a slot whose L1 parent is not the
 // L1 node's best block, another block at its height or its child, drains
 // nothing: its bundle would not land on its target. The slot posts its

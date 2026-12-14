@@ -57,6 +57,20 @@ func (f *Follower) do(ctx context.Context, fn func(ctx context.Context) error) e
 	return <-c.done
 }
 
+// doWithin runs fn as do does, its context ending at ctx's deadline too: for
+// a command that moves no head, which may stop part way.
+func (f *Follower) doWithin(ctx context.Context, fn func(ctx context.Context) error) error {
+	deadline, bounded := ctx.Deadline()
+	return f.do(ctx, func(run context.Context) error {
+		if bounded {
+			var cancel context.CancelFunc
+			run, cancel = context.WithDeadline(run, deadline)
+			defer cancel()
+		}
+		return fn(run)
+	})
+}
+
 // CommitHook runs on Run's goroutine once the head is the parent of the
 // block a command commits, before the block commits. The function it
 // returns, when set, takes the block's header once it is the head, before
@@ -99,14 +113,7 @@ func (f *Follower) Produce(ctx context.Context, in deriver.HeaderInputs, txs txn
 // it; a head other than in's parent fails it with ErrStaleParent.
 func (f *Follower) Assemble(ctx context.Context, in deriver.HeaderInputs, txs []types.Transaction) (*types.BlockWithReceipts, error) {
 	var built *types.BlockWithReceipts
-	deadline, bounded := ctx.Deadline()
-	err := f.do(ctx, func(ctx context.Context) error {
-		// An assembly commits nothing: it ends at its caller's deadline.
-		if bounded {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithDeadline(ctx, deadline)
-			defer cancel()
-		}
+	err := f.doWithin(ctx, func(ctx context.Context) error {
 		if err := f.requireHead(ctx, in.ParentHash); err != nil {
 			return err
 		}
@@ -122,7 +129,7 @@ func (f *Follower) Assemble(ctx context.Context, in deriver.HeaderInputs, txs []
 // fails it with deriver.ErrRejected; a head other than its parent with
 // ErrStaleParent.
 func (f *Follower) Import(ctx context.Context, block *types.Block, view execmodule.BlockStateView) error {
-	return f.do(ctx, func(ctx context.Context) error {
+	return f.doWithin(ctx, func(ctx context.Context) error {
 		if err := f.requireHead(ctx, block.ParentHash()); err != nil {
 			return err
 		}

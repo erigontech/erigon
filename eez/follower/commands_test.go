@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/eez/deriver/derivertest"
 	"github.com/erigontech/erigon/eez/follower"
 	"github.com/erigontech/erigon/eez/protocol/da"
+	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/txnprovider"
 )
@@ -342,6 +343,37 @@ func TestAssembleEndsAtItsCallersDeadline(t *testing.T) {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 	case <-time.After(3 * time.Second):
 		t.Fatal("the assembly outlived its caller's deadline")
+	}
+}
+
+// stuckImport imports nothing until its context ends.
+type stuckImport struct{ deriver.Chain }
+
+func (stuckImport) Import(ctx context.Context, _ *types.Block, _ execmodule.BlockStateView) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestImportEndsAtItsCallersDeadline: an import ends at its caller's
+// deadline, though the follower runs it.
+func TestImportEndsAtItsCallersDeadline(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	_, exec := derivertest.NewL2(t)
+	n := (&node{dir: t.TempDir()}).restart(t, c.L1, stuckImport{exec})
+	n.run(t)
+	genesis, err := exec.Head(t.Context())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- n.follower.Import(ctx, types.NewBlockWithHeader(&types.Header{ParentHash: genesis.Hash()}, nil), nil)
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(3 * time.Second):
+		t.Fatal("the import outlived its caller's deadline")
 	}
 }
 
