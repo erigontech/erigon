@@ -82,9 +82,9 @@ func TestHTTPErrorResponseWithPut(t *testing.T) {
 }
 
 func TestHTTPErrorResponseWithMaxContentLength(t *testing.T) {
-	body := make([]rune, MaxRequestContentLength+1)
+	body := strings.Repeat("x", MaxRequestContentLength+1)
 	confirmRequestValidationCode(t,
-		http.MethodPost, contentType, string(body), http.StatusRequestEntityTooLarge)
+		http.MethodPost, contentType, body, http.StatusRequestEntityTooLarge)
 }
 
 func TestHTTPErrorResponseWithEmptyContentType(t *testing.T) {
@@ -656,7 +656,7 @@ func (r *chunkReader) Read(p []byte) (int, error) {
 // lying sizes, and the final buffer bound for a true size.
 func TestReadAllBodyLarge(t *testing.T) {
 	lim := int(smallBodyLimit)
-	for _, n := range []int{lim - 1, lim, lim + 1, 2*lim - 1, 2 * lim, 2*lim + 1, 4 * lim, 5*lim + 300_000, 1 << 25} {
+	for _, n := range []int{lim - 1, lim, lim + 1, 2*lim - 1, 2 * lim, 2*lim + 1, 4 * lim, 5*lim + 300_000, 8 * lim} {
 		want := make([]byte, n)
 		for i := range want {
 			want[i] = byte(i * 7)

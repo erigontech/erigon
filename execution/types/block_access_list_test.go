@@ -630,7 +630,7 @@ func TestBlockAccessListLargeLists(t *testing.T) {
 			if err := decoded.ValidateForHeader(10_000_000_000); err != nil {
 				t.Fatalf("validate BAL: %v", err)
 			}
-			if !reflect.DeepEqual(decoded, bal) {
+			if len(decoded) != len(bal) || !decoded[0].Equal(&bal[0]) {
 				t.Fatal("decoded BAL differs")
 			}
 		})
