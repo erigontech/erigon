@@ -969,7 +969,7 @@ func (c *Config) L1Only(chainConfig *chain.Config) (bool, error) {
 
 // CheckChain refuses the flags cc's rule set does not run with: a chain whose
 // sequencer signs no heads has no overlay, and one other than rollup0's has
-// no L2 front.
+// no L2 front and no composer process.
 func (c *Config) CheckChain(cc *chain.Config) error {
 	l2, ok := cc.L2.(*config.L2Config)
 	if !ok {
@@ -979,6 +979,9 @@ func (c *Config) CheckChain(cc *chain.Config) error {
 }
 
 func (c *Config) checkRuleSet(ruleSet uint64) error {
+	if c.Composer != nil && ruleSet != config.Rollup0 {
+		return fmt.Errorf("%w: --%s: a composer process builds rollup0 blocks only", ErrConfig, ComposerSequencerFlag.Name)
+	}
 	if c.Sequencer != nil && c.Sequencer.Composer != nil && c.Sequencer.Composer.L2Front != "" && ruleSet != config.Rollup0 {
 		return fmt.Errorf("%w: --%s: only the rollup0 rule set has top-level calls to L1", ErrConfig, ComposerL2FrontFlag.Name)
 	}

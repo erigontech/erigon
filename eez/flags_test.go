@@ -821,3 +821,18 @@ func TestComposerProcessFlags(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckChainRefusesComposerProcess: a composer process builds rollup0
+// blocks only, as the sequencer it serves produces them; any other rule set
+// refuses it, with or without an L2 front.
+func TestCheckChainRefusesComposerProcess(t *testing.T) {
+	for _, process := range []*Config{
+		{Composer: &ComposerProcessConfig{}},
+		{Composer: &ComposerProcessConfig{L2Front: "127.0.0.1:8602"}},
+	} {
+		require.NoError(t, process.checkRuleSet(config.Rollup0))
+		for _, rs := range []uint64{config.RollupX, config.RollupXV01, config.SpecProduction} {
+			require.ErrorIs(t, process.checkRuleSet(rs), ErrConfig, "rule set %d", rs)
+		}
+	}
+}
