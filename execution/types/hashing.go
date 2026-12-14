@@ -232,8 +232,9 @@ func (e *TxnEncodings) Release() {
 	}
 }
 
-// Add takes stored, the encoding of the next transaction, which the caller has already decoded:
-// only its RLP string wrapper, if any, is removed, its fields are not checked again.
+// Add takes stored, the encoding of the next transaction, which the caller has already decoded or
+// checked with BinaryFromStoredTxn: only its RLP string wrapper, if any, is removed, its fields
+// are not checked again.
 func (e *TxnEncodings) Add(stored []byte) error {
 	binary := stored
 	if TypedTransactionMarshalledAsRlpString(stored) {
@@ -262,6 +263,18 @@ func (e *TxnEncodings) hashBatch() {
 	keccak.SumMany256(e.msgs, e.hashes[n:])
 	clear(e.msgs)
 	e.buf, e.msgs = e.buf[:0], e.msgs[:0]
+}
+
+// Hashes returns the hashes of the added encodings, in order.
+func (e *TxnEncodings) Hashes() []common.Hash {
+	if len(e.msgs) > 0 {
+		e.hashBatch()
+	}
+	hashes := make([]common.Hash, len(e.hashes))
+	for i := range e.hashes {
+		hashes[i] = e.hashes[i]
+	}
+	return hashes
 }
 
 // CacheHashes sets the cached hash of txs[i] to the hash of the i-th added encoding.

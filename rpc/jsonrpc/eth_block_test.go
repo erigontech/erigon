@@ -683,3 +683,79 @@ func TestRemoteBackendBlockWithSendersAndTxnHashes(t *testing.T) {
 		}
 	}
 }
+
+// Without full transactions a block is served from its txn hashes, which are cached apart from the
+// decoded blocks: the response does not change, and the read does not put the decoded block in
+// blocksLRU, so it does not take the room of the callers that need the txns.
+func TestGetBlockWithoutFullTxnsUsesTxnHashesCache(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	ctx := t.Context()
+	tx, err := m.DB.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	head, err := m.BlockReader.CurrentBlock(tx)
+	require.NoError(t, err)
+
+	marshal := func(b *ethapi.RPCBlock) string {
+		enc, err := json.Marshal(b)
+		require.NoError(t, err)
+		return string(enc)
+	}
+	emptyBlocks := 0
+	for num := uint64(1); num <= head.NumberU64(); num++ {
+		block, err := m.BlockReader.BlockByNumber(ctx, tx, num)
+		require.NoError(t, err)
+		want := marshal(ethapi.RPCMarshalBlock(block, true, false))
+
+		byNumber, err := api.GetBlockByNumber(ctx, rpc.BlockNumber(num), false)
+		require.NoError(t, err)
+		require.Equal(t, want, marshal(byNumber), "block %d by number", num)
+		byHash, err := api.GetBlockByHash(ctx, rpc.BlockNumberOrHashWithHash(block.Hash(), false), false)
+		require.NoError(t, err)
+		require.Equal(t, want, marshal(byHash), "block %d by hash", num)
+
+		_, inBlocks := api.blocksLRU.Get(block.Hash())
+		require.False(t, inBlocks, "block %d in blocksLRU", num)
+		// an empty block can be a non-canonical one whose txns were removed, see readBlock
+		_, inHashes := api.blockTxnHashesLRU.Get(block.Hash())
+		require.Equal(t, len(block.Transactions()) > 0, inHashes, "block %d in blockTxnHashesLRU", num)
+		if len(block.Transactions()) == 0 {
+			emptyBlocks++
+		}
+	}
+	require.NotZero(t, emptyBlocks)
+}
+
+// Without full transactions a block found in blocksLRU is served from there and fills the txn
+// hashes cache; without blocksLRU the block is read.
+func TestGetBlockWithoutFullTxnsReadsBlocksLRU(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	ctx := t.Context()
+	tx, err := m.DB.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	block1, err := m.BlockReader.BlockByNumber(ctx, tx, 1)
+	require.NoError(t, err)
+	block2, err := m.BlockReader.BlockByNumber(ctx, tx, 2)
+	require.NoError(t, err)
+	marshal := func(b *ethapi.RPCBlock) string {
+		enc, err := json.Marshal(b)
+		require.NoError(t, err)
+		return string(enc)
+	}
+
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	api.blocksLRU.Add(block1.Hash(), block2) // a block blocksLRU holds is not read again
+	got, err := api.GetBlockByHash(ctx, rpc.BlockNumberOrHashWithHash(block1.Hash(), false), false)
+	require.NoError(t, err)
+	require.Equal(t, marshal(ethapi.RPCMarshalBlock(block2, true, false)), marshal(got))
+	_, inHashes := api.blockTxnHashesLRU.Get(block1.Hash())
+	require.True(t, inHashes)
+
+	api = newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	api.blocksLRU = nil
+	got, err = api.GetBlockByNumber(ctx, 1, false)
+	require.NoError(t, err)
+	require.Equal(t, marshal(ethapi.RPCMarshalBlock(block1, true, false)), marshal(got))
+}

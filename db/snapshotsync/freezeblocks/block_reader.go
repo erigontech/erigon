@@ -334,6 +334,16 @@ func (r *RemoteBlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx
 	return r.BlockWithSenders(ctx, tx, hash, blockHeight)
 }
 
+// BlockTxnHashes takes the block from BlockWithSenders: the backend sends it as RLP.
+func (r *RemoteBlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Block, []common.Hash, uint64, error) {
+	block, _, err := r.BlockWithSenders(ctx, tx, hash, blockHeight)
+	if err != nil || block == nil {
+		return nil, nil, 0, err
+	}
+	block, txnHashes, size := types.SplitTxnHashes(block)
+	return block, txnHashes, size, nil
+}
+
 func (r *RemoteBlockReader) BlockWithSenders(ctx context.Context, _ kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, senders []common.Address, err error) {
 	reply, err := r.client.Block(ctx, &remoteproto.BlockRequest{BlockHash: gointerfaces.ConvertHashToH256(hash), BlockHeight: blockHeight})
 	if err != nil {
@@ -1057,6 +1067,40 @@ func (r *BlockReader) BlockWithSenders(ctx context.Context, tx kv.Getter, hash c
 // Hash() call.
 func (r *BlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, senders []common.Address, err error) {
 	return r.blockWithSenders(ctx, tx, hash, blockHeight, true)
+}
+
+// BlockTxnHashes reads a block without decoding its txns: the block holds its header, uncles and
+// withdrawals but no txns, txnHashes are the hashes of the stored txn encodings and size is the
+// encoded size of the whole block. The block is nil when it is not found.
+func (r *BlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, txnHashes []common.Hash, size uint64, err error) {
+	var encodings *types.TxnEncodings
+	txsLen := 0
+	body, err := readStoredTxns(ctx, r, tx, hash, blockHeight, func(txCount uint32) func(stored []byte) error {
+		encodings = types.NewTxnEncodings(int(txCount))
+		return func(stored []byte) error {
+			binary, err := types.BinaryFromStoredTxn(stored)
+			if err != nil {
+				return err
+			}
+			txsLen += types.TxnLenInBlock(stored)
+			return encodings.Add(binary)
+		}
+	})
+	if encodings != nil {
+		defer encodings.Release()
+	}
+	if err != nil || body == nil {
+		return nil, nil, 0, err
+	}
+	h, err := r.Header(ctx, tx, hash, blockHeight)
+	if err != nil || h == nil {
+		return nil, nil, 0, err
+	}
+	if h.WithdrawalsHash == nil && len(body.Withdrawals) == 0 {
+		body.Withdrawals = nil // see blockWithSenders
+	}
+	block = types.NewBlockFromStorage(h.Hash(), h, nil, body.Uncles, body.Withdrawals, nil)
+	return block, encodings.Hashes(), types.BlockSizeWithTxnsLen(h, txsLen, body.Uncles, body.Withdrawals), nil
 }
 
 func (r *BlockReader) CanonicalBodyForStorage(ctx context.Context, tx kv.Getter, blockNum uint64) (*types.BodyForStorage, error) {
