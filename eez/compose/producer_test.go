@@ -170,6 +170,11 @@ func newProducing(t *testing.T) *producing {
 	return x
 }
 
+// richBlock is the rich Sync block on x's parent.
+func (x *producing) richBlock() *types.Block {
+	return types.NewBlock(&types.Header{Number: *uint256.NewInt(8), ParentHash: x.parent.Hash()}, nil, nil, nil, nil, nil)
+}
+
 // ticket puts a ticket of kind on parent, numbered id and due in within.
 func (x *producing) ticket(id uint64, parent common.Hash, within time.Duration, sync *composepb.SyncTicket) {
 	n, ts := x.parent.Number.Uint64(), x.parent.Time+2
@@ -283,7 +288,7 @@ var notPosted = &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}}
 // reach the composer, which keeps the block, and are acknowledged.
 func TestProducerRichSync(t *testing.T) {
 	x := newProducing(t)
-	x.composer.rich = types.NewBlock(&types.Header{Number: *uint256.NewInt(8), ParentHash: x.parent.Hash()}, nil, nil, nil, nil, nil)
+	x.composer.rich = x.richBlock()
 	x.composer.awaits.Store(true)
 	x.heads.Moved(x.parent.Hash())
 	x.ticket(1, x.parent.Hash(), 5*time.Second, richSync())
@@ -301,7 +306,7 @@ func TestProducerRichSync(t *testing.T) {
 // no outcome; its block's transactions return to the pool uncharged.
 func TestProducerReleasesARefusedRichAnswer(t *testing.T) {
 	x := newProducing(t)
-	x.composer.rich = types.NewBlock(&types.Header{Number: *uint256.NewInt(8), ParentHash: x.parent.Hash()}, nil, nil, nil, nil, nil)
+	x.composer.rich = x.richBlock()
 	x.link.reply = func(*composepb.Answer) *composepb.SubmitReply {
 		return &composepb.SubmitReply{Outcome: &composepb.SubmitReply_Refused{Refused: composepb.SubmitRefusal_SUBMIT_REFUSAL_LATE}}
 	}
@@ -316,7 +321,7 @@ func TestProducerReleasesARefusedRichAnswer(t *testing.T) {
 // frame after it is applied and acknowledged as any other.
 func TestProducerRestarted(t *testing.T) {
 	x := newProducing(t)
-	x.composer.rich = types.NewBlock(&types.Header{Number: *uint256.NewInt(8), ParentHash: x.parent.Hash()}, nil, nil, nil, nil, nil)
+	x.composer.rich = x.richBlock()
 	x.heads.Moved(x.parent.Hash())
 	x.ticket(1, x.parent.Hash(), 5*time.Second, richSync())
 	receive(t, x.link.answers)
@@ -333,7 +338,7 @@ func TestProducerRestarted(t *testing.T) {
 // that block.
 func TestComposerProcessBuildsTheSequencersBlock(t *testing.T) {
 	h := signedHarness(t)
-	chain := sealedChain(common.Hash{}, 1)
+	chain := sealedChain(1)
 	parent := chain[0]
 	h.headers[parent.NumberU64()] = parent.Header()
 	h.heads.sign(parent)

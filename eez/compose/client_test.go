@@ -18,6 +18,7 @@ package compose
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -40,8 +41,9 @@ var testKey, _ = crypto.HexToECDSA("59c6995e998f97a5a0044966f0945389dc9e86dae88c
 var testSequencer = crypto.PubkeyToAddress(testKey.PublicKey)
 
 // sealedChain returns n blocks whose bodies match their headers, each the
-// parent of the next, from parent.
-func sealedChain(parent common.Hash, n int) []*types.Block {
+// parent of the next, from the zero hash.
+func sealedChain(n int) []*types.Block {
+	var parent common.Hash
 	var out []*types.Block
 	for i := range n {
 		b := types.NewBlock(&types.Header{Number: *uint256.NewInt(uint64(i + 1)), ParentHash: parent, Time: uint64(2 * (i + 1)), GasLimit: testGasLimit}, nil, nil, nil, nil, nil)
@@ -95,13 +97,13 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
-// TestClientFollowsTheSequencer: a subscribed client hands each new head,
-// verified, to the follower once, puts each ticket in place of the one not
+// TestClientFollowsTheSequencer: a subscribed client hands each head,
+// verified, to the follower, puts each ticket in place of the one not
 // taken, due by its time left from its arrival, answers through Submit and
 // reads the blocks under a head with Blocks.
 func TestClientFollowsTheSequencer(t *testing.T) {
 	h := signedHarness(t)
-	chain := sealedChain(common.Hash{}, 3)
+	chain := sealedChain(3)
 	for _, b := range chain {
 		h.blocks[b.Hash()] = b
 		h.headers[b.NumberU64()] = b.Header()
@@ -144,7 +146,7 @@ func TestClientFollowsTheSequencer(t *testing.T) {
 // producer in their order, numbered in the session's numbering.
 func TestClientPassesFramesOnInOrder(t *testing.T) {
 	h := signedHarness(t)
-	chain := sealedChain(common.Hash{}, 1)
+	chain := sealedChain(1)
 	h.heads.sign(chain[0])
 	f := follow(t, h, testConfig, testSequencer)
 	receive(t, f.heads)
@@ -173,7 +175,7 @@ func TestClientRefused(t *testing.T) {
 // did not sign is not followed.
 func TestClientRejectsHeadsOfAnotherSigner(t *testing.T) {
 	h := signedHarness(t)
-	chain := sealedChain(common.Hash{}, 3)
+	chain := sealedChain(3)
 	h.heads.sign(chain[0])
 	f := follow(t, h, testConfig, testSequencer)
 	require.Equal(t, chain[0].Hash(), receive(t, f.heads).Head.BlockHash)
@@ -219,7 +221,7 @@ func TestFramesPassedOnOnce(t *testing.T) {
 				if r.Resent {
 					kind = "resent"
 				}
-				out = append(out, kind+" "+string(rune('0'+r.Frame.Seq)))
+				out = append(out, fmt.Sprint(kind, " ", r.Frame.Seq))
 			default:
 				return out
 			}
@@ -276,7 +278,7 @@ func TestClientReconnectsWithinItsRetryBound(t *testing.T) {
 // on the next subscription; duplicates are the follower's to drop.
 func TestClientHandsOverAHeadDroppedAtAFullQueue(t *testing.T) {
 	h := signedHarness(t)
-	chain := sealedChain(common.Hash{}, 9)
+	chain := sealedChain(9)
 	h.heads.sign(chain[0])
 	f := follow(t, h, testConfig, testSequencer)
 	require.Eventually(t, func() bool { return len(f.heads) == 1 }, 5*time.Second, 5*time.Millisecond)
@@ -302,7 +304,7 @@ func TestClientHandsOverAHeadDroppedAtAFullQueue(t *testing.T) {
 // sequencer accepted is served without a request once a head names it.
 func TestClientServesTheBlocksItBuilt(t *testing.T) {
 	h := signedHarness(t)
-	chain := sealedChain(common.Hash{}, 2)
+	chain := sealedChain(2)
 	h.heads.sign(chain[0])
 	f := follow(t, h, testConfig, testSequencer)
 	receive(t, f.heads)
