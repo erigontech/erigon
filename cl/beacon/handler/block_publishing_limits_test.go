@@ -205,27 +205,18 @@ func TestPublishedBlockAdmitsContents(t *testing.T) {
 			for range blobs * proofsPerBlob {
 				block.KZGProofs.Append(&cltypes.KZGProof{})
 			}
-			body, err := json.Marshal(block)
-			require.NoError(t, err)
+			jsonSize := func(v any) int64 {
+				encoded, err := json.Marshal(v)
+				require.NoError(t, err)
+				return int64(len(encoded))
+			}
 			limit, err := h.publishedBlockBodyLimit(version, false)
 			require.NoError(t, err)
-			require.Less(t, int64(len(body)), limit)
 			blindedLimit, err := h.publishedBlockBodyLimit(version, true)
 			require.NoError(t, err)
-			blobsJSON, err := json.Marshal(block.Blobs)
-			require.NoError(t, err)
-			proofsJSON, err := json.Marshal(block.KZGProofs)
-			require.NoError(t, err)
-			require.GreaterOrEqual(t, limit-blindedLimit, int64(len(blobsJSON)+len(proofsJSON)))
-			if version >= clparams.FuluVersion {
-				// The scheduled contents need their own budget beyond the block.
-				require.Greater(t, int64(len(body)), blindedLimit)
-			}
-			for _, contentType := range []string{"application/json", "application/octet-stream"} {
-				if contentType == "application/octet-stream" {
-					body, err = block.EncodeSSZ(nil)
-					require.NoError(t, err)
-				}
+			require.GreaterOrEqual(t, limit-blindedLimit, jsonSize(block.Blobs)+jsonSize(block.KZGProofs))
+			// Each body is garbage once its request is parsed, so the two encodings never live together.
+			requireAdmitted := func(contentType string, body []byte) {
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blocks", bytes.NewReader(body))
 				req.Header.Set("Content-Type", contentType)
 				decoded, err := h.parseRequestBeaconBlock(version, req)
@@ -234,6 +225,19 @@ func TestPublishedBlockAdmitsContents(t *testing.T) {
 				require.EqualValues(t, blobs*proofsPerBlob, decoded.KZGProofs.Len())
 				require.Len(t, decoded.SignedBlock.Block.Body.ExecutionPayload.Transactions.UnderlyngReference()[0], 12<<20)
 			}
+
+			body, err := json.Marshal(block)
+			require.NoError(t, err)
+			require.Less(t, int64(len(body)), limit)
+			if version >= clparams.FuluVersion {
+				// The scheduled contents need their own budget beyond the block.
+				require.Greater(t, int64(len(body)), blindedLimit)
+			}
+			requireAdmitted("application/json", body)
+
+			body, err = block.EncodeSSZ(nil)
+			require.NoError(t, err)
+			requireAdmitted("application/octet-stream", body)
 		})
 	}
 }

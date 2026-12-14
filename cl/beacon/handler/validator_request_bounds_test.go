@@ -19,6 +19,7 @@ package handler
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -43,6 +44,17 @@ func (s *recordingCommitteeSub) AddAttestationSubscription(_ context.Context, p 
 	return nil
 }
 
+type spaceReader struct{}
+
+func (spaceReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = ' '
+	}
+	return len(p), nil
+}
+
+func spaces(n int) io.Reader { return io.LimitReader(spaceReader{}, int64(n)) }
+
 func TestValidatorObjectListEndpointsLimitBody(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	for name, endpoint := range map[string]struct {
@@ -53,16 +65,25 @@ func TestValidatorObjectListEndpointsLimitBody(t *testing.T) {
 		"prepare_beacon_proposer":        {handler.PostEthV1ValidatorPrepareBeaconProposal, 8 << 20},
 		"register_validator":             {beaconhttp.HandleEndpointFunc(handler.PostEthV1BuilderRegisterValidator), 64 << 20},
 	} {
-		pad := strings.Repeat(" ", endpoint.limit-1)
-		for i, body := range []string{pad[1:] + "[]", pad + "[]", "[]" + pad, "[]garbage"} {
+		for i, body := range []struct {
+			prefix string
+			spaces int
+			suffix string
+		}{
+			{spaces: endpoint.limit - 2, suffix: "[]"},
+			{spaces: endpoint.limit - 1, suffix: "[]"},
+			{prefix: "[]", spaces: endpoint.limit - 1},
+			{prefix: "[]garbage"},
+		} {
 			t.Run(fmt.Sprintf("%s/%d", name, i), func(t *testing.T) {
 				recorder := httptest.NewRecorder()
-				endpoint.serve(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body)))
+				reader := io.MultiReader(strings.NewReader(body.prefix), spaces(body.spaces), strings.NewReader(body.suffix))
+				endpoint.serve(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", reader))
 				switch {
-				case body == "[]garbage":
+				case body.prefix == "[]garbage":
 					require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 					require.Contains(t, recorder.Body.String(), "after top-level value")
-				case len(body) <= endpoint.limit:
+				case body.spaces+len("[]") <= endpoint.limit:
 					require.NotContains(t, recorder.Body.String(), "request body too large")
 				default:
 					require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
