@@ -1845,7 +1845,7 @@ func TestGetBadBlocks(t *testing.T) {
 	}
 	defer tx.Rollback()
 
-	putBlock := func(number uint64) common.Hash {
+	putBlock := func(number uint64, extra ...types.Transaction) common.Hash {
 		// prepare db so it works with our test
 		signer1 := types.MakeSigner(chainspec.Mainnet.Config, number, number-1)
 		body := &types.Body{
@@ -1855,6 +1855,7 @@ func TestGetBadBlocks(t *testing.T) {
 			},
 			Uncles: []*types.Header{{Extra: []byte("test header")}},
 		}
+		body.Transactions = append(body.Transactions, extra...)
 
 		header := &types.Header{Number: *uint256.NewInt(number)}
 		require.NoError(rawdb.WriteCanonicalHash(tx, header.Hash(), number))
@@ -1874,7 +1875,12 @@ func TestGetBadBlocks(t *testing.T) {
 	}
 	hash1 := putBlock(i)
 	hash2 := putBlock(i + 1)
-	hash3 := putBlock(i + 2)
+	var keys types.FrameNonceKeys
+	require.NoError(rlp.DecodeBytes([]byte{0xc2, 1, 2}, &keys))
+	hash3 := putBlock(i+2, &types.FrameTransaction{
+		NonceKeys: keys,
+		Frames:    []types.Frame{{Mode: types.FrameSender}},
+	})
 	hash4 := putBlock(i + 3)
 	require.NoError(rawdb.TruncateCanonicalHash(tx, i, true)) // trim since i
 
@@ -1895,6 +1901,10 @@ func TestGetBadBlocks(t *testing.T) {
 	require.Equal(data[1]["hash"], hash3)
 	require.Equal(data[2]["hash"], hash2)
 	require.Equal(data[3]["hash"], hash1)
+
+	encoded, err := json.Marshal(data)
+	require.NoError(err)
+	require.Contains(string(encoded), `"nonceKeys":["0x01","0x02"]`)
 }
 
 func TestGetRawTransaction(t *testing.T) {
