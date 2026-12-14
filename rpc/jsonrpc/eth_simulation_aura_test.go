@@ -1,0 +1,352 @@
+package jsonrpc
+
+import (
+	"fmt"
+	"math/big"
+	"testing"
+
+	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/empty"
+	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/builder"
+	"github.com/erigontech/erigon/execution/chain"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/protocol/rules/aura"
+	"github.com/erigontech/erigon/execution/protocol/rules/merge"
+	"github.com/erigontech/erigon/execution/rlp"
+	"github.com/erigontech/erigon/execution/state/genesiswrite"
+	"github.com/erigontech/erigon/execution/tests/blockgen"
+	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/rpc/ethapi"
+)
+
+// auraChain is a pre-merge AuRa chain whose validators are a list from genesis, then contracts. Each contract returns
+// its validators, marks a slot for each block it runs finalizeChange in, and emits InitiateChange with its validators
+// when a transaction calls it.
+type auraChain struct {
+	m        *execmoduletester.ExecModuleTester
+	genesis  *types.Genesis
+	engine   *aura.AuRa
+	engineDB kv.RwDB
+	head     *types.Header
+	nonce    uint64
+}
+
+var (
+	auraSenderKey, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	auraSender       = crypto.PubkeyToAddress(auraSenderKey.PublicKey)
+)
+
+// contractSet is a validator contract from block start on.
+type contractSet struct {
+	start      uint64
+	validators []common.Address
+}
+
+func newAuRaChain(t *testing.T, list []common.Address, contracts ...contractSet) *auraChain {
+	previousSchema := statecfg.Schema
+	statecfg.EnableHistoricalCommitment()
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
+	genesis := chainspec.GnosisGenesisBlock()
+	genesis.Config = genesis.Config.Copy()
+	auraCfg := *genesis.Config.Aura
+	sets := *auraCfg.Validators
+	sets.Multi = map[uint64]*chain.ValidatorSetJson{0: {List: list}}
+	for i, set := range contracts {
+		contract := common.Address{0xaa, byte(i)}
+		sets.Multi[set.start] = &chain.ValidatorSetJson{SafeContract: &contract}
+		// sstore(selector + NUMBER, selector == finalizeChange), then write the validators as address[].
+		code := "6000356000" + "1a" + "80607514" + "90430155" + "6020600052" + fmt.Sprintf("60%02x602052", len(set.validators))
+		for i, v := range set.validators {
+			code += "73" + v.Hex()[2:] + fmt.Sprintf("60%02x52", 0x40+0x20*i)
+		}
+		size := 0x40 + 0x20*len(set.validators)
+		// A system call jumps to return them; a transaction emits InitiateChange(blockhash(NUMBER - 1), validators).
+		code += "33" + "73" + "fffffffffffffffffffffffffffffffffffffffe" + "14" + fmt.Sprintf("61%04x57", len(code)/2+27+44)
+		code += "6001430340" + "7f" + aura.EVENT_NAME_HASH.Hex()[2:] + fmt.Sprintf("60%02x6000a200", size)
+		code += fmt.Sprintf("5b60%02x6000f3", size)
+		genesis.Alloc[contract] = types.GenesisAccount{Code: hexutil.MustDecode("0x" + code), Balance: new(big.Int)}
+	}
+	auraCfg.Validators = &sets
+	genesis.Config.Aura = &auraCfg
+	genesis.Alloc[auraSender] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
+	genesisBlock, _, err := genesiswrite.GenesisToBlock(genesis)
+	require.NoError(t, err)
+	c := &auraChain{genesis: genesis, head: genesisBlock.Header()}
+	c.engine, c.engineDB = c.newEngine(t)
+	c.m = execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithEngine(merge.New(c.engine)))
+	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	return c
+}
+
+func (c *auraChain) newEngine(t *testing.T) (*aura.AuRa, kv.RwDB) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ConsensusDB)
+	engine, err := aura.NewAuRa(c.genesis.Config.Aura, db)
+	require.NoError(t, err)
+	return engine, db
+}
+
+func (c *auraChain) simulate(t *testing.T, engine *aura.AuRa, base uint64, signers ...common.Address) (SimulationResult, error) {
+	blocks := make([]SimulatedBlock, len(signers))
+	for i := range blocks {
+		blocks[i].BlockOverrides = &ethapi.BlockOverrides{FeeRecipient: &signers[i]}
+	}
+	return c.simulateBlocks(t, engine, base, blocks)
+}
+
+func (c *auraChain) simulateBlocks(t *testing.T, engine *aura.AuRa, base uint64, blocks []SimulatedBlock) (SimulationResult, error) {
+	api := newBaseApiForTest(c.m)
+	api._engine = merge.New(engine)
+	return newEthApiForTest(api, c.m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: blocks}, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(base)))
+}
+
+// extend imports one block per signer; the import executes each block and checks its root.
+func (c *auraChain) extend(t *testing.T, signers ...common.Address) {
+	for _, signer := range signers {
+		c.importBlock(t, signer, nil)
+	}
+}
+
+// signal imports a block signed by signer with a transaction that makes contract emit InitiateChange.
+func (c *auraChain) signal(t *testing.T, signer, contract common.Address) {
+	c.importBlock(t, signer, &contract)
+}
+
+func (c *auraChain) importBlock(t *testing.T, signer common.Address, contract *common.Address) {
+	parent := c.head
+	header := builder.MakeEmptyHeader(parent, c.genesis.Config, parent.Time+5, nil)
+	header.Coinbase = signer
+	block := SimulatedBlock{BlockOverrides: &ethapi.BlockOverrides{FeeRecipient: &signer}}
+	var txs types.Transactions
+	if contract != nil {
+		gas, gasPrice, nonce := hexutil.Uint64(100_000), hexutil.U256(*uint256.NewInt(1)), hexutil.Uint64(c.nonce)
+		block.Calls = []ethapi.CallArgs{{From: &auraSender, To: contract, Gas: &gas, GasPrice: &gasPrice, Nonce: &nonce}}
+		txn, err := types.SignTx(types.NewTransaction(c.nonce, *contract, new(uint256.Int), uint64(gas), uint256.NewInt(1), nil), *types.LatestSignerForChainID(c.genesis.Config.ChainID), auraSenderKey)
+		require.NoError(t, err)
+		txs = types.Transactions{txn}
+		c.nonce++
+	}
+	result, err := c.simulateBlocks(t, c.engine, parent.Number.Uint64(), []SimulatedBlock{block})
+	require.NoError(t, err)
+	header.Root, header.ReceiptHash, header.Bloom, header.GasUsed = result[0].StateRoot, result[0].ReceiptsRoot, *result[0].LogsBloom, uint64(result[0].GasUsed)
+	header.UncleHash, header.TxHash = empty.UncleHash, types.DeriveSha(txs)
+	header.Difficulty = c.engine.CalcDifficulty(nil, header.Time, 0, parent.Difficulty, 0, parent.Hash(), parent.UncleHash, parent.AuRaStep)
+	imported := types.NewBlockFromNetwork(header, &types.Body{Transactions: txs}, nil)
+	require.NoError(t, c.m.InsertChain(&blockgen.ChainPack{Headers: []*types.Header{header}, Blocks: types.Blocks{imported}, Receipts: make([]types.Receipts, 1), TopBlock: imported}))
+	c.head = header
+}
+
+// TestSimulateV1AuRaEpochHistory checks two epoch stores the simulation must not trust: rows of the node's chain above
+// the base, and a store that holds a change's pending epoch without the epoch its finalization stores.
+func TestSimulateV1AuRaEpochHistory(t *testing.T) {
+	a, b := common.Address(chainspec.GnosisGenesisBlock().Config.Aura.Validators.Multi[0].List[0]), common.Address{0xbb}
+	c := newAuRaChain(t, []common.Address{a, b}, contractSet{2, []common.Address{a}})
+	branch := []common.Address{a, b, b, a, a}
+	before, err := c.simulate(t, c.engine, 0, branch...)
+	require.NoError(t, err)
+	require.NotEqual(t, before[3].StateRoot, before[4].StateRoot)
+	c.extend(t, a, b, a)
+
+	t.Run("divergent finality", func(t *testing.T) {
+		fresh, _ := c.newEngine(t)
+		freshResult, err := c.simulate(t, fresh, 0, branch...)
+		require.NoError(t, err)
+		after, err := c.simulate(t, c.engine, 0, branch...)
+		require.NoError(t, err)
+		for i := range branch {
+			require.Equal(t, before[i].StateRoot, freshResult[i].StateRoot, "fresh engine at block %d", i+1)
+			require.Equal(t, before[i].StateRoot, after[i].StateRoot, "after importing a different block 3, at block %d", i+1)
+		}
+	})
+
+	t.Run("incomplete epoch history after witness requests", func(t *testing.T) {
+		executed, err := c.simulate(t, c.engine, 3, a)
+		require.NoError(t, err)
+		require.NotEqual(t, c.head.Root, executed[0].StateRoot)
+		snapshot, _ := c.newEngine(t)
+		api := newBaseApiForTest(c.m)
+		api._engine = merge.New(snapshot)
+		eth := newEthApiForTest(api, c.m.DB, nil, nil)
+		for _, n := range []rpc.BlockNumber{1, 2} {
+			_, err = c.simulate(t, snapshot, 3, a)
+			require.ErrorContains(t, err, "no AuRa epoch data")
+			_, err = eth.GetWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(n))
+			require.NoError(t, err)
+		}
+		_, err = c.simulate(t, snapshot, 3, a)
+		require.ErrorContains(t, err, "no AuRa epoch data")
+	})
+}
+
+// TestSimulateV1AuRaPartialEpochStore simulates on the head of a chain with a store holding only some epoch rows of a
+// node that executed it: a pending epoch whose finalization the chain reached, without the epoch that stores, must fail.
+func TestSimulateV1AuRaPartialEpochStore(t *testing.T) {
+	a, b, c := common.Address(chainspec.GnosisGenesisBlock().Config.Aura.Validators.Multi[0].List[0]), common.Address{0xbb}, common.Address{0xcc}
+	ab := []common.Address{a, b}
+	for _, tc := range []struct {
+		name             string
+		list             []common.Address
+		contracts        []contractSet
+		signers          []common.Address
+		signal           uint64 // the block whose transaction makes the contract emit InitiateChange
+		epochs, pendings []uint64
+		forged           uint64    // the block whose change the stored rows give another validator set
+		moved, rehashed  [2]uint64 // an epoch row stored at another block, or under another block's hash
+		stale            uint64    // the block that also has an epoch of another branch: the signal's, with the set [a]
+		corrupt          uint64    // the block whose epoch row does not decode
+		duplicate        uint64    // the block whose epoch row is also stored under another hash
+		noEpoch          bool
+		refused          bool // the node that executed the chain refuses too
+	}{
+		{name: "finalized by the next block", list: ab, contracts: []contractSet{{2, ab}, {4, ab}}, signers: []common.Address{a, b, a, b, a}, epochs: []uint64{0, 3}, pendings: []uint64{2, 4}, noEpoch: true},
+		{name: "finalized by a later block", list: ab, contracts: []contractSet{{2, []common.Address{a}}}, signers: []common.Address{a, b, a}, epochs: []uint64{0}, pendings: []uint64{2}, noEpoch: true},
+		{name: "finalized by its own block", list: []common.Address{a}, contracts: []contractSet{{2, []common.Address{a}}}, signers: []common.Address{a, a}, epochs: []uint64{0}, pendings: []uint64{2}, noEpoch: true},
+		{name: "event finalized at the base", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b, a}, signal: 4, epochs: []uint64{0, 3}, pendings: []uint64{2}, noEpoch: true},
+		{name: "event not finalized, without its pending epoch", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, signal: 4, epochs: []uint64{0, 3}, pendings: []uint64{2}, noEpoch: true},
+		{name: "event not finalized, with its pending epoch", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, signal: 4, epochs: []uint64{0, 3}, pendings: []uint64{2, 4}},
+		{name: "not finalized yet", list: ab, contracts: []contractSet{{2, []common.Address{a}}}, signers: []common.Address{a, b}, epochs: []uint64{0}, pendings: []uint64{2}},
+		{name: "every transition", list: ab, contracts: []contractSet{{2, ab}, {4, ab}}, signers: []common.Address{a, b, a, b, a}, epochs: []uint64{0, 3, 5}, pendings: []uint64{2, 4}},
+		{name: "a transition missing below another", list: ab, contracts: []contractSet{{2, ab}, {4, ab}}, signers: []common.Address{a, b, a, b, a}, epochs: []uint64{0, 5}, pendings: []uint64{2, 4}, noEpoch: true},
+		{name: "event epoch", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b, a}, signal: 4, epochs: []uint64{0, 3, 5}, pendings: []uint64{2, 4}},
+		{name: "event epoch with another set", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b, a}, signal: 4, epochs: []uint64{0, 3, 5}, pendings: []uint64{2, 4}, forged: 4, noEpoch: true},
+		{name: "pending event with another set", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, signal: 4, epochs: []uint64{0, 3}, pendings: []uint64{2, 4}, forged: 4, noEpoch: true},
+		{name: "event in the first block of its set", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, signal: 2, epochs: []uint64{0, 3}, pendings: []uint64{2}},
+		{name: "epoch at an earlier block", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, epochs: []uint64{0}, pendings: []uint64{2}, moved: [2]uint64{3, 2}, noEpoch: true},
+		{name: "epoch without the genesis epoch", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, epochs: []uint64{3}, pendings: []uint64{2}, noEpoch: true},
+		{name: "epoch of another branch at the same block", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, signal: 4, epochs: []uint64{0, 3}, pendings: []uint64{2, 4}, stale: 3, noEpoch: true},
+		{name: "older epoch also of another branch", list: ab, contracts: []contractSet{{2, ab}, {4, ab}}, signers: []common.Address{a, b, a, b, a}, epochs: []uint64{0, 3, 5}, pendings: []uint64{2, 4}, duplicate: 3, noEpoch: true},
+		{name: "newest epoch that does not decode", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, epochs: []uint64{0, 3}, pendings: []uint64{2}, corrupt: 3, noEpoch: true},
+		{name: "older epoch that does not decode", list: ab, contracts: []contractSet{{2, ab}, {4, ab}}, signers: []common.Address{a, b, a, b, a}, epochs: []uint64{0, 3, 5}, pendings: []uint64{2, 4}, corrupt: 3, noEpoch: true},
+		{name: "epoch at a later block", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, epochs: []uint64{0}, pendings: []uint64{2}, moved: [2]uint64{3, 4}, noEpoch: true},
+		{name: "epoch under another hash", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, epochs: []uint64{0}, pendings: []uint64{2}, rehashed: [2]uint64{3, 4}, noEpoch: true},
+		// The engine's finality does not know a signer outside the epoch's set. It finalizes nothing while such a block
+		// is in its window, so a change that the window passes is never finalized; only a replay could tell that apart
+		// from a missing epoch, so the simulation refuses then, and answers while the change is still ahead.
+		{name: "unknown signer before an unfinalized change", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, c, a}, epochs: []uint64{0}, pendings: []uint64{2}},
+		{name: "unknown signer around a passed change", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, c, a, b}, epochs: []uint64{0}, pendings: []uint64{2}, noEpoch: true, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := newAuRaChain(t, tc.list, tc.contracts...)
+			for i, signer := range tc.signers {
+				if uint64(i+1) == tc.signal {
+					chain.signal(t, signer, common.Address{0xaa})
+				} else {
+					chain.extend(t, signer)
+				}
+			}
+			base := chain.head.Number.Uint64()
+			// Two blocks: a change the first one finalizes runs finalizeChange in the second.
+			executed, err := chain.simulate(t, chain.engine, base, a, a)
+			if tc.refused {
+				require.ErrorContains(t, err, "no AuRa epoch data")
+			} else {
+				require.NoError(t, err)
+			}
+			partial, partialDB := chain.newEngine(t)
+			canonical := func(n uint64) (hash common.Hash) {
+				require.NoError(t, chain.m.DB.View(t.Context(), func(tx kv.Tx) (err error) {
+					hash, err = rawdb.ReadCanonicalHash(tx, n)
+					return err
+				}))
+				return hash
+			}
+			// forge gives the change in an event proof the validator set [validator].
+			forge := func(proof []byte, validator common.Address) []byte {
+				var p aura.ValidatorSetProof
+				require.NoError(t, rlp.DecodeBytes(proof, &p))
+				for _, r := range p.Receipts {
+					for _, l := range r.Logs {
+						l.Data = append(append(common.LeftPadBytes([]byte{0x20}, 32), common.LeftPadBytes([]byte{1}, 32)...), common.LeftPadBytes(validator[:], 32)...)
+					}
+				}
+				forged, err := rlp.EncodeToBytes(&p)
+				require.NoError(t, err)
+				return forged
+			}
+			copyRows := func(numbers []uint64, read func(kv.Tx, uint64, common.Hash) ([]byte, error), write func(kv.RwTx, uint64, common.Hash, []byte) error) {
+				for _, n := range numbers {
+					hash := canonical(n)
+					var row []byte
+					require.NoError(t, chain.engineDB.View(t.Context(), func(tx kv.Tx) (err error) {
+						row, err = read(tx, n, hash)
+						return err
+					}))
+					require.NotNil(t, row, "no row at %d", n)
+					if tc.forged > 0 && tc.forged == n {
+						row = forge(row, b)
+					}
+					var epoch aura.EpochTransitionProof
+					if rlp.DecodeBytes(row, &epoch) == nil && epoch.SignalNumber == tc.forged && tc.forged > 0 {
+						epoch.SetProof = forge(epoch.SetProof, b)
+						row, err = rlp.EncodeToBytes(&epoch)
+						require.NoError(t, err)
+					}
+					if tc.moved[0] == n {
+						n, hash = tc.moved[1], canonical(tc.moved[1])
+					}
+					if tc.rehashed[0] == n {
+						hash = canonical(tc.rehashed[1])
+					}
+					require.NoError(t, partialDB.Update(t.Context(), func(tx kv.RwTx) error { return write(tx, n, hash, row) }))
+				}
+			}
+			epochs := tc.epochs
+			for _, n := range []uint64{tc.moved[0], tc.rehashed[0]} {
+				if n > 0 {
+					epochs = append(epochs, n)
+				}
+			}
+			copyRows(epochs, rawdb.ReadEpoch, rawdb.WriteEpoch)
+			copyRows(tc.pendings, rawdb.ReadPendingEpoch, rawdb.WritePendingEpoch)
+			if tc.duplicate > 0 {
+				var row []byte
+				require.NoError(t, chain.engineDB.View(t.Context(), func(tx kv.Tx) (err error) {
+					row, err = rawdb.ReadEpoch(tx, tc.duplicate, canonical(tc.duplicate))
+					return err
+				}))
+				require.NoError(t, partialDB.Update(t.Context(), func(tx kv.RwTx) error {
+					return rawdb.WriteEpoch(tx, tc.duplicate, common.Hash{0xff, 0xff, 0xff}, row)
+				}))
+			}
+			if tc.corrupt > 0 {
+				require.NoError(t, partialDB.Update(t.Context(), func(tx kv.RwTx) error {
+					return rawdb.WriteEpoch(tx, tc.corrupt, canonical(tc.corrupt), []byte{0x01})
+				}))
+			}
+			if tc.stale > 0 {
+				var pending []byte
+				require.NoError(t, chain.engineDB.View(t.Context(), func(tx kv.Tx) (err error) {
+					pending, err = rawdb.ReadPendingEpoch(tx, tc.signal, canonical(tc.signal))
+					return err
+				}))
+				row, err := rlp.EncodeToBytes(&aura.EpochTransitionProof{SignalNumber: tc.signal, SetProof: forge(pending, a)})
+				require.NoError(t, err)
+				require.NoError(t, partialDB.Update(t.Context(), func(tx kv.RwTx) error {
+					return rawdb.WriteEpoch(tx, tc.stale, common.Hash{0xff, 0xff, 0xff}, row)
+				}))
+			}
+			result, err := chain.simulate(t, partial, base, a, a)
+			if tc.noEpoch {
+				require.ErrorContains(t, err, "no AuRa epoch data")
+				return
+			}
+			require.NoError(t, err)
+			for i := range executed {
+				require.Equal(t, executed[i].StateRoot, result[i].StateRoot)
+			}
+		})
+	}
+}

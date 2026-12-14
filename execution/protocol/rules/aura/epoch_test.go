@@ -17,17 +17,19 @@
 package aura
 
 import (
+	"math"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
-	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -38,7 +40,8 @@ func TestEpochReaderWithMemoryWrites(t *testing.T) {
 	require.NoError(t, stored.PutPendingEpoch(common.Hash{3}, 3, []byte{3}))
 	require.NoError(t, stored.PutEpoch(common.Hash{5}, 5, []byte{5}))
 
-	mem := stored.withMemoryWrites()
+	require.NoError(t, stored.PutPendingEpoch(common.Hash{5}, 5, []byte{5}))
+	mem := stored.withMemoryWrites(4)
 	require.NoError(t, mem.PutEpoch(common.Hash{2}, 2, []byte{2}))
 	require.NoError(t, mem.PutEpoch(common.Hash{4}, 3, []byte{4}))
 	require.NoError(t, mem.PutPendingEpoch(common.Hash{2}, 2, []byte{2}))
@@ -64,55 +67,19 @@ func TestEpochReaderWithMemoryWrites(t *testing.T) {
 	requireEpoch(t, stored, common.Hash{4}, 3, nil, nil)
 	requireFind(t, stored, 4, common.Hash{3})
 
-	// The memory reader sees its own writes and the stored epochs. Its own writes are found by number, as the hash of a
-	// block being built changes once its state root is set, so at the same number its own epoch wins.
+	// The memory reader sees its own writes and the stored epochs up to its base, 4. Its own writes are found by
+	// number, as the hash of a block being built changes once its state root is set, so at the same number its own
+	// epoch wins. Stored epochs above the base belong to other chains.
 	requireEpoch(t, mem, common.Hash{2}, 2, []byte{2}, []byte{2})
 	requireEpoch(t, mem, common.Hash{9}, 2, []byte{2}, []byte{2})
 	requireEpoch(t, mem, common.Hash{3}, 3, []byte{4}, []byte{3})
-	requireEpoch(t, mem, common.Hash{5}, 5, []byte{5}, nil)
+	requireEpoch(t, mem, common.Hash{5}, 5, nil, nil)
 	requireFind(t, mem, 1, common.Hash{1})
 	requireFind(t, mem, 2, common.Hash{2})
 	requireFind(t, mem, 4, common.Hash{4})
-	requireFind(t, mem, 9, common.Hash{5})
-}
-
-// TestCheckEpochData walks a node's epoch store through the Gnosis validator sets: a list from genesis, then
-// validator contracts from blocks 1300 and 9186425.
-func TestCheckEpochData(t *testing.T) {
-	node, err := NewAuRa(chainspec.Gnosis.Config.Aura, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
-	require.NoError(t, err)
-	check := func(parent uint64) error { return node.ForSimulation().(*AuRa).checkEpochData(parent) }
-	require.ErrorIs(t, check(1), errNoEpochData)
-
-	// The genesis epoch alone, which an RPC call on block 1 also stores, covers the list but not a contract.
-	require.NoError(t, node.e.PutEpoch(common.Hash{}, 0, []byte{0}))
-	require.NoError(t, check(1299))
-	require.ErrorIs(t, check(1300), errNoEpochData)
-
-	// The first block of a contract stores a pending epoch: one at another number does not count, the copy's own and
-	// the stored one do.
-	require.NoError(t, node.e.PutPendingEpoch(common.Hash{1}, 1301, []byte{1}))
-	require.ErrorIs(t, check(1300), errNoEpochData)
-	sim := node.ForSimulation().(*AuRa)
-	require.NoError(t, sim.e.PutPendingEpoch(common.Hash{2}, 1300, []byte{2}))
-	require.NoError(t, sim.checkEpochData(1300))
-	require.NoError(t, node.e.PutPendingEpoch(common.Hash{3}, 1300, []byte{3}))
-	require.NoError(t, check(1300))
-
-	// It covers the contract until the next one starts.
-	require.NoError(t, check(9186424))
-	require.ErrorIs(t, check(9186425), errNoEpochData)
-
-	// A contract from genesis has no pending epoch, as genesis is never finalized, so the genesis epoch is enough.
-	spec := *chainspec.Gnosis.Config.Aura
-	validators := *spec.Validators
-	validators.Multi = map[uint64]*chain.ValidatorSetJson{0: spec.Validators.Multi[1300]}
-	spec.Validators = &validators
-	fromGenesis, err := NewAuRa(&spec, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
-	require.NoError(t, err)
-	require.ErrorIs(t, fromGenesis.ForSimulation().(*AuRa).checkEpochData(5), errNoEpochData)
-	require.NoError(t, fromGenesis.e.PutEpoch(common.Hash{}, 0, []byte{0}))
-	require.NoError(t, fromGenesis.ForSimulation().(*AuRa).checkEpochData(5))
+	requireFind(t, mem, 9, common.Hash{4})
+	requireEpoch(t, stored, common.Hash{5}, 5, []byte{5}, []byte{5})
+	requireFind(t, stored, 9, common.Hash{5})
 }
 
 // headerChain serves headers by number and hash, as the simulation's chain reader does.
@@ -139,6 +106,13 @@ func (c headerChain) GetHeaderByHash(hash common.Hash) *types.Header {
 	return nil
 }
 
+func (c headerChain) GetHeader(hash common.Hash, number uint64) *types.Header {
+	if header := c.GetHeaderByHash(hash); header != nil && header.Number.Uint64() == number {
+		return header
+	}
+	return nil
+}
+
 // TestEpochTransitionForSimulatedEpoch checks the hash finality tracking stops at: a stored epoch keeps its own, and an
 // epoch a simulation stored under its block's hash from before the state root was set gets the block's hash.
 func TestEpochTransitionForSimulatedEpoch(t *testing.T) {
@@ -151,9 +125,86 @@ func TestEpochTransitionForSimulatedEpoch(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, EpochTransition{BlockNumber: 1, BlockHash: common.Hash{1}, ProofRlp: []byte{1}}, transition)
 
-	sim := stored.withMemoryWrites()
+	sim := stored.withMemoryWrites(1)
 	require.NoError(t, sim.PutEpoch(common.Hash{9}, 2, []byte{2}))
 	transition, ok = epochTransitionFor(chain, sim, headers[2].Hash())
 	require.True(t, ok)
 	require.Equal(t, EpochTransition{BlockNumber: 2, BlockHash: headers[1].Hash(), ProofRlp: []byte{2}}, transition)
+}
+
+// TestChangesBetween checks the validator set changes found without the epoch rows: the first block of a contract set
+// and the change events of the contract in force, which count only with their block's parent hash as their topic. As
+// in the engine, a block is in the set that starts at the block after it at the latest.
+func TestChangesBetween(t *testing.T) {
+	node, err := NewAuRa(chainspec.Gnosis.Config.Aura, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
+	require.NoError(t, err)
+	safeContract, contract := *chainspec.Gnosis.Config.Aura.Validators.Multi[1300].SafeContract, *chainspec.Gnosis.Config.Aura.Validators.Multi[9186425].Contract
+	header := &types.Header{Number: *uint256.NewInt(1302), ParentHash: common.Hash{1}}
+	start := &types.Header{Number: *uint256.NewInt(1300), ParentHash: common.Hash{2}}
+	chain := headerChain{headers: []*types.Header{header, start}}
+	type query struct {
+		contract common.Address
+		from, to uint64
+	}
+	var queries []query
+	var logs types.Logs
+	sim := node.ForSimulation(math.MaxUint64, ChainHistory{Logs: func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
+		require.Equal(t, EVENT_NAME_HASH, topic)
+		queries = append(queries, query{contract, from, to})
+		return logs, nil
+	}}).(*AuRa)
+	changes := func(from, to uint64) []uint64 {
+		queries = nil
+		changes, _, err := sim.changesBetween(chain, from, to)
+		require.NoError(t, err)
+		return changes
+	}
+
+	// A list needs no logs. The block before a contract starts is in it, and its first block is a change.
+	require.Empty(t, changes(1, 1298))
+	require.Empty(t, queries)
+	require.Empty(t, changes(1, 1299))
+	require.Equal(t, []query{{safeContract, 1299, 1299}}, queries)
+	require.Equal(t, []uint64{1300}, changes(1, 1300))
+	require.Equal(t, []query{{safeContract, 1299, 1300}}, queries)
+
+	// Up to the block before the next contract starts, whose events that block already counts.
+	require.Empty(t, changes(1301, 9186423))
+	require.Equal(t, []query{{safeContract, 1301, 9186423}}, queries)
+	require.Equal(t, []uint64{9186425}, changes(9186420, 9186430))
+	require.Equal(t, []query{{safeContract, 9186420, 9186423}, {contract, 9186424, 9186430}}, queries)
+
+	// An event counts with its block's parent hash as its second topic only.
+	event := func(block *types.Header, topics ...common.Hash) types.Logs {
+		return types.Logs{{BlockNumber: hexutil.Uint64(block.Number.Uint64()), BlockHash: block.Hash(), Topics: append([]common.Hash{EVENT_NAME_HASH}, topics...)}}
+	}
+	logs = event(header, common.Hash{2})
+	require.Empty(t, changes(1301, 1310))
+	logs = event(header, common.Hash{1}, common.Hash{1})
+	require.Empty(t, changes(1301, 1310))
+	logs = event(header, common.Hash{1})
+	require.Equal(t, []uint64{1302}, changes(1301, 1310))
+
+	// The proof of an event block holds each transaction's events as its receipt, in order, as the engine reads them.
+	second := event(header, common.Hash{1})[0]
+	logs = types.Logs{logs[0], second, {BlockNumber: 1302, TxIndex: 1, Topics: second.Topics}}
+	second.Index = 1
+	_, events, err := sim.changesBetween(chain, 1301, 1310)
+	require.NoError(t, err)
+	var proof ValidatorSetProof
+	require.NoError(t, rlp.DecodeBytes(events[1302], &proof))
+	require.Equal(t, header.Hash(), proof.Header.Hash())
+	require.Len(t, proof.Receipts, 2)
+	require.Len(t, proof.Receipts[0].Logs, 2)
+	require.Len(t, proof.Receipts[1].Logs, 1)
+	require.Equal(t, second.Topics, proof.Receipts[1].Logs[0].Topics)
+
+	// A log of a block the chain does not have fails.
+	logs = types.Logs{{BlockNumber: 1305, Topics: second.Topics}}
+	_, _, err = sim.changesBetween(chain, 1301, 1310)
+	require.ErrorIs(t, err, errNoEpochData)
+
+	// The first block of a set signals without an event, so one there adds nothing.
+	logs = event(start, common.Hash{2})
+	require.Equal(t, []uint64{1300}, changes(1300, 1300))
 }
