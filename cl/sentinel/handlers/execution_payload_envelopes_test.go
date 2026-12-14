@@ -1748,3 +1748,138 @@ func testRetryAfterRebuildLimit(t *testing.T, c *ConsensusHandlers, cfg *clparam
 	advance(10 * time.Second)
 	require.Equal(t, []uint64{5, 6, 7, 8, 9}, readEnvelopeBuilderIndices(t, request(5, requestCount-5), cfg))
 }
+
+type errorReader struct {
+	prefix []byte
+	err    error
+}
+
+func (r *errorReader) Read(p []byte) (int, error) {
+	if len(r.prefix) > 0 {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestExecutionPayloadEnvelopesDecodeErrorsReturnInvalidRequest(t *testing.T) {
+	ctx := t.Context()
+
+	host, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	require.NoError(t, err)
+	t.Cleanup(func() { host.Close() })
+
+	host1, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	require.NoError(t, err)
+	t.Cleanup(func() { host1.Close() })
+
+	require.NoError(t, host.Connect(ctx, peer.AddrInfo{ID: host1.ID(), Addrs: host1.Addrs()}))
+
+	_, indiciesDB := setupStore(t)
+	store := tests.NewMockBlockReader()
+	ethClock, beaconCfg := getGloasEthClockAndConfig(t)
+	fcMock := mock_services.NewForkChoiceStorageMock(t)
+
+	c := NewConsensusHandlers(
+		ctx, store, indiciesDB, host, &clparams.NetworkConfig{}, nil,
+		beaconCfg, ethClock, nil, fcMock, nil, nil, nil, true, nil,
+	)
+	c.Start()
+
+	// Build a valid snappy frame containing malformed SSZ (not 16 bytes for ByRange, not multiple of 32 for ByRoot).
+	var badSSZBuf bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&badSSZBuf, rawSSZ([]byte{1, 2, 3})))
+
+	// Build a valid ByRange payload truncated before the declared snappy payload completes.
+	var validRangeBuf bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&validRangeBuf, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: 1, Count: 1}))
+	truncatedSnappy := validRangeBuf.Bytes()[:len(validRangeBuf.Bytes())-3]
+
+	// Build a payload with an invalid snappy frame header.
+	badSnappy := append(binary.AppendUvarint(nil, 16), 0xde, 0xad, 0xbe, 0xef)
+
+	// Build a payload with trailing garbage after a valid ByRange request.
+	trailingBytes := append(append([]byte{}, validRangeBuf.Bytes()...), 0x00, 0x01)
+
+	cases := []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "early_eof_empty", payload: nil},
+		{name: "early_eof_truncated_varint", payload: []byte{0x80}},
+		{name: "early_eof_truncated_snappy", payload: truncatedSnappy},
+		{name: "bad_snappy_frame", payload: badSnappy},
+		{name: "malformed_ssz", payload: badSSZBuf.Bytes()},
+		{name: "trailing_bytes", payload: trailingBytes},
+	}
+
+	protocols := []struct {
+		name  string
+		proto protocol.ID
+	}{
+		{name: "by_range", proto: protocol.ID(communication.ExecutionPayloadEnvelopesByRangeProtocolV1)},
+		{name: "by_root", proto: protocol.ID(communication.ExecutionPayloadEnvelopesByRootProtocolV1)},
+	}
+
+	for _, proto := range protocols {
+		for _, tc := range cases {
+			t.Run(proto.name+"/"+tc.name, func(t *testing.T) {
+				stream, err := host1.NewStream(ctx, host.ID(), proto.proto)
+				require.NoError(t, err)
+				if len(tc.payload) > 0 {
+					_, err = stream.Write(tc.payload)
+					require.NoError(t, err)
+				}
+				require.NoError(t, stream.CloseWrite())
+
+				resp, err := io.ReadAll(stream)
+				require.NoError(t, err)
+				require.NotEmpty(t, resp)
+				require.Equal(t, byte(InvalidRequestPrefix), resp[0])
+			})
+		}
+	}
+}
+
+func TestExecutionPayloadEnvelopesTransportAndCancelErrorsNotMappedToInvalidRequest(t *testing.T) {
+	_, indiciesDB := setupStore(t)
+	store := tests.NewMockBlockReader()
+	ethClock, beaconCfg := getGloasEthClockAndConfig(t)
+	fcMock := mock_services.NewForkChoiceStorageMock(t)
+
+	c := NewConsensusHandlers(
+		t.Context(), store, indiciesDB, nil, &clparams.NetworkConfig{}, nil,
+		beaconCfg, ethClock, nil, fcMock, nil, nil, nil, true, nil,
+	)
+
+	transportErr := errors.New("stream reset by transport")
+	errCases := []struct {
+		name   string
+		prefix []byte
+		err    error
+	}{
+		{name: "context_canceled_on_varint", err: context.Canceled},
+		{name: "deadline_exceeded_on_varint", err: os.ErrDeadlineExceeded},
+		{name: "transport_reset_on_varint", err: network.ErrReset},
+		{name: "transport_error_mid_snappy", prefix: binary.AppendUvarint(nil, 16), err: transportErr},
+		{name: "deadline_exceeded_mid_snappy", prefix: binary.AppendUvarint(nil, 16), err: os.ErrDeadlineExceeded},
+	}
+
+	for _, handler := range []struct {
+		name string
+		fn   func(network.Stream) error
+	}{
+		{name: "by_range", fn: c.executionPayloadEnvelopesByRangeHandler},
+		{name: "by_root", fn: c.executionPayloadEnvelopesByRootHandler},
+	} {
+		for _, tc := range errCases {
+			t.Run(handler.name+"/"+tc.name, func(t *testing.T) {
+				stream := &requestStream{r: &errorReader{prefix: tc.prefix, err: tc.err}}
+				err := handler.fn(stream)
+				require.ErrorIs(t, err, tc.err)
+				require.Empty(t, stream.w.Bytes(), "transport/cancellation errors must not write InvalidRequest")
+			})
+		}
+	}
+}

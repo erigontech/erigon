@@ -1610,6 +1610,9 @@ func TestInvertedIndexPrefetch(t *testing.T) {
 				defer w.close()
 				w.prefetcher = newInvertedIndexPrefetcher(prefetchDB, ii.ValuesTable, workers)
 				w.prefetchBatchSize = batchSize
+				if spill {
+					w.groupRAM = 0
+				}
 				for i, e := range entries {
 					require.NoError(t, w.Add([]byte(e.key), e.txNum))
 					if spill && i%2 == 1 {

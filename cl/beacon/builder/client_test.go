@@ -899,11 +899,12 @@ func TestSubmitSignedBeaconBlockPublicDoesNotReuseTrustedPrivateKeepalive(t *tes
 }
 
 func TestGetHeaderHasProposalDelayTolerance(t *testing.T) {
+	start := time.Now()
 	client := &builderClient{
 		httpClient: &http.Client{Transport: mockRoundTripper(func(r *http.Request) (*http.Response, error) {
 			deadline, ok := r.Context().Deadline()
 			require.True(t, ok)
-			require.LessOrEqual(t, time.Until(deadline), builderHeaderTimeout)
+			require.WithinRange(t, deadline, start.Add(builderHeaderTimeout), time.Now().Add(builderHeaderTimeout))
 			return nil, errors.New("relay unavailable")
 		})},
 		url:          mockUrl,

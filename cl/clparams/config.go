@@ -168,6 +168,17 @@ func (c CaplinConfig) BlobRetentionFloor(beaconCfg *BeaconChainConfig, currentSl
 	return serveFloor
 }
 
+// ColumnRetentionFloor returns the lowest slot whose data column sidecars are kept at currentSlot.
+func (c CaplinConfig) ColumnRetentionFloor(beaconCfg *BeaconChainConfig, currentSlot uint64) uint64 {
+	if c.ColumnKeepSlots == 0 {
+		return beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot)
+	}
+	if currentSlot <= c.ColumnKeepSlots {
+		return 0
+	}
+	return currentSlot - c.ColumnKeepSlots
+}
+
 type NetworkType int
 
 const CustomNetwork NetworkType = -1
@@ -955,13 +966,16 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 // so the two are independent inputs; Gloas and Heze changed which fields BeaconBody
 // and DataColumnSidecar carry, so a disagreement reaches a field left unset.
 func (b *BeaconChainConfig) ForkSchemaMatchesSlot(slot uint64, decodedVersion StateVersion) bool {
+	if decodedVersion > HighestStateVersion {
+		return false
+	}
 	return bodySchema(b.GetCurrentStateVersion(slot/b.SlotsPerEpoch)) == bodySchema(decodedVersion)
 }
 
 // bodySchema returns the first fork of the body layout that v uses.
 func bodySchema(v StateVersion) StateVersion {
 	switch {
-	case v >= HezeVersion:
+	case v.IsHezeLineage():
 		return HezeVersion
 	case v >= GloasVersion:
 		return GloasVersion

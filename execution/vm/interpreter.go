@@ -119,6 +119,7 @@ type CallContext struct {
 	Stack           Stack
 	addressWords    [addressWordCount]uint256.Int
 	addressWordsSet [addressWordCount]bool
+	refund          uint64 // the transaction's refund counter before the traced opcode
 }
 
 // calleeMemo is the non-delegated target of the frame's last CALL, CALLCODE, DELEGATECALL or STATICCALL, set
@@ -414,6 +415,12 @@ func (ctx *CallContext) CodeHash() accounts.CodeHash {
 	return ctx.Contract.CodeHash
 }
 
+// RefundBeforeOpcode returns the transaction's refund counter from before the current
+// opcode, which its gas function may have changed since. Only traced runs set it.
+func (ctx *CallContext) RefundBeforeOpcode() uint64 {
+	return ctx.refund
+}
+
 func (ctx *CallContext) Gas() mdgas.MdGas {
 	if ctx.frameContext != nil {
 		return mdgas.MdGas{Execution: ctx.gas, State: ctx.frameContext.StateGasLeft()}
@@ -562,17 +569,30 @@ func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly b
 	tracer := evm.config.Tracer
 	debug := tracer != nil && (tracer.HasOpcodeHook() || tracer.HasGasChangeHook() || tracer.HasFaultHook())
 	trace := dbg.TraceInstructions && evm.intraBlockState.Trace()
+	if debug && !trace && !dbg.TraceDynamicGas && keepsFastPath(tracer) {
+		return evm.runHooked(&contract, gas, input, readOnly, true, false)
+	}
 	if debug || trace || dbg.TraceDynamicGas {
 		return evm.runTraced(&contract, gas, input, readOnly, debug, trace)
 	}
 	return evm.run(&contract, gas, input, readOnly, false, false)
 }
 
+// keepsFastPath reports whether runHooked can serve tracer: it emits no gas change
+// and no fault, and no opcode hook for the ops of its fast path.
+func keepsFastPath(tracer *tracing.Hooks) bool {
+	return !tracer.HasGasChangeHook() && !tracer.HasFaultHook() && !tracer.WantsAnyOpcode(fastPathMask)
+}
+
 // anyTrace is true here; execution/vm/vmgen sets it to false in run.
 const anyTrace = true
 
+// fastPath is false here; execution/vm/vmgen sets it to true in run and runHooked.
+const fastPath = false
+
 // runTraced is Run's loop with the tracing code. execution/vm/vmgen generates
-// run in vm_run_gen.go from it, with anyTrace false and the fast-path switch.
+// run in vm_run_gen.go from it, with anyTrace false and the fast-path switch,
+// and runHooked in vm_run_hooked_gen.go, with the switch and the tracing code.
 func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, readOnly, debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
 	// Reset the previous call's return data. It's unimportant to preserve the old buffer
 	// as every returning call will return new data anyway.
@@ -660,7 +680,7 @@ run:
 	for {
 		// Past the end of the code is STOP. Exiting here, out of line, spares
 		// every op a taken jump in GetOp.
-		if !anyTrace && pc >= uint64(len(contract.Code)) {
+		if fastPath && pc >= uint64(len(contract.Code)) {
 			res, err = nil, errStopToken
 			break run
 		}
@@ -668,7 +688,7 @@ run:
 		// The hottest constant-gas opcodes run inline, without the jump table and
 		// its indirect call. A failed check falls through to the generic path,
 		// which reports the error.
-		if !anyTrace {
+		if fastPath {
 			// execution/vm/vmgen inserts the fastOps switch here.
 			callContext.gas = gasLeft
 		}
@@ -679,6 +699,7 @@ run:
 			logged = false
 			pcCopy = pc
 			oldGas = callContext.Gas()
+			callContext.refund = evm.intraBlockState.GetRefund()
 		}
 		// Get the operation from the jump table and validate the stack to ensure there are
 		// enough stack items available to perform the operation.

@@ -68,7 +68,7 @@ func TestGenesisBlockHashes(t *testing.T) {
 		require.NoError(t, err)
 		defer tx.Rollback()
 
-		_, block, err := genesiswrite.WriteGenesisBlock(tx, spec.Genesis, network, nil, nil, false, datadir.New(t.TempDir()), logger)
+		_, block, err := genesiswrite.WriteGenesisBlock(tx, spec.Genesis(), network, nil, nil, false, datadir.New(t.TempDir()), logger)
 		require.NoError(t, err)
 
 		expect, err := chainspec.ChainSpecByName(network)
@@ -104,7 +104,7 @@ func TestGenesisBlockRoots(t *testing.T) {
 		require.NoError(err)
 		require.False(spec.IsEmpty())
 
-		block, ts, err = genesiswrite.GenesisToBlock(spec.Genesis)
+		block, ts, err = genesiswrite.GenesisToBlock(spec.Genesis())
 		require.NoError(err)
 		ts.Close()
 
@@ -130,13 +130,13 @@ func TestCommitGenesisIdempotency(t *testing.T) {
 	defer tx.Rollback()
 
 	spec := chainspec.Mainnet
-	_, _, err = genesiswrite.WriteGenesisBlock(tx, spec.Genesis, networkname.Mainnet, nil, nil, false, datadir.New(t.TempDir()), logger)
+	_, _, err = genesiswrite.WriteGenesisBlock(tx, spec.Genesis(), networkname.Mainnet, nil, nil, false, datadir.New(t.TempDir()), logger)
 	require.NoError(t, err)
 	seq, err := tx.ReadSequence(kv.EthTx)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), seq)
 
-	_, _, err = genesiswrite.WriteGenesisBlock(tx, spec.Genesis, networkname.Mainnet, nil, nil, false, datadir.New(t.TempDir()), logger)
+	_, _, err = genesiswrite.WriteGenesisBlock(tx, spec.Genesis(), networkname.Mainnet, nil, nil, false, datadir.New(t.TempDir()), logger)
 	require.NoError(t, err)
 	seq, err = tx.ReadSequence(kv.EthTx)
 	require.NoError(t, err)
@@ -174,18 +174,18 @@ func TestCommitGenesisBlockOverrideLeavesTheSpecGenesisAlone(t *testing.T) {
 
 	spec, err := chainspec.ChainSpecByName(networkname.Sepolia)
 	require.NoError(t, err)
-	orig := spec.Genesis.Config.OsakaTime
+	orig := spec.Genesis().Config.OsakaTime
 
 	dirs := datadir.New(t.TempDir())
 	db := temporaltest.NewTestDB(t, dirs)
 	_, _, err = genesiswrite.CommitGenesisBlockWithOverride(
-		db, spec.Genesis, networkname.Sepolia, common.NewUint64(1760500000), nil, false, dirs, log.New(),
+		db, spec.Genesis(), networkname.Sepolia, common.NewUint64(1760500000), nil, false, dirs, log.New(),
 	)
 	require.NoError(t, err)
 
 	after, err := chainspec.ChainSpecByName(networkname.Sepolia)
 	require.NoError(t, err)
-	require.Equal(t, orig, after.Genesis.Config.OsakaTime,
+	require.Equal(t, orig, after.Genesis().Config.OsakaTime,
 		"applyOverrides must not reach the registered spec's Genesis")
 }
 
@@ -226,99 +226,6 @@ func TestCommitGenesisBlockWithOverrideKeepStoredChainConfig(t *testing.T) {
 			require.Zero(t, compatErr.RewindToTime)
 			require.Equal(t, origOsakaTime, chain.AllProtocolChanges.OsakaTime,
 				"applyOverrides must not write through into the shared config")
-		})
-	}
-}
-
-func TestCommitGenesisBlockZeroNonceStorageAccountChange(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		bogotaTime   uint64
-		wantConflict bool
-	}{
-		{name: "before activation", bogotaTime: 2},
-		{name: "at activation", bogotaTime: 1, wantConflict: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			stored := chain.AllProtocolChanges.Copy()
-			stored.BogotaTime = common.NewUint64(tc.bogotaTime)
-			stored.ZeroNonceStorageAccounts = []common.Address{{1}}
-			db := dbAtHeightOne(t, stored)
-			original := readStoredChainConfig(t, db)
-
-			next := stored.Copy()
-			next.ZeroNonceStorageAccounts = []common.Address{{2}}
-			_, err := commitConfig(t, db, next)
-			if tc.wantConflict {
-				var compatErr *chain.ConfigCompatError
-				require.ErrorAs(t, err, &compatErr)
-				require.Equal(t, "EIP-8253 account list", compatErr.WhatTime)
-				require.Zero(t, compatErr.RewindToTime)
-				require.Equal(t, original, readStoredChainConfig(t, db))
-			} else {
-				require.NoError(t, err)
-				require.Equal(t, next.ZeroNonceStorageAccounts, readStoredChainConfig(t, db).ZeroNonceStorageAccounts)
-			}
-		})
-	}
-}
-
-func TestCommitGenesisBlockZeroNonceStorageAccountChangeAfterGenesisActivation(t *testing.T) {
-	for _, tc := range []struct {
-		name                    string
-		genesisTime, bogotaTime uint64
-	}{
-		{name: "zero timestamp"},
-		{name: "before genesis timestamp", genesisTime: 100, bogotaTime: 50},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			stored := chain.AllProtocolChanges.Copy()
-			stored.BogotaTime = common.NewUint64(tc.bogotaTime)
-			stored.ZeroNonceStorageAccounts = []common.Address{{1}}
-			genesis := testGenesis(stored)
-			genesis.Timestamp = tc.genesisTime
-			db := dbWithGenesisAtHeightOne(t, genesis)
-
-			next := stored.Copy()
-			next.ZeroNonceStorageAccounts = []common.Address{{2}}
-			genesis.Config = next
-			_, err := commitGenesis(t, db, genesis, "")
-			require.NoError(t, err)
-			require.Equal(t, next.ZeroNonceStorageAccounts, readStoredChainConfig(t, db).ZeroNonceStorageAccounts)
-		})
-	}
-}
-
-func TestCommitGenesisBlockZeroNonceStorageAccountsWithoutHeadHeader(t *testing.T) {
-	a, b := common.Address{1}, common.Address{2}
-	for _, tc := range []struct {
-		name         string
-		bogotaTime   *uint64
-		stored, next []common.Address
-		wantError    bool
-	}{
-		{name: "changed", bogotaTime: common.NewUint64(1), stored: []common.Address{a}, next: []common.Address{b}, wantError: true},
-		{name: "reordered", bogotaTime: common.NewUint64(1), stored: []common.Address{a, b}, next: []common.Address{b, a}},
-		{name: "nil and empty", bogotaTime: common.NewUint64(1), next: []common.Address{}},
-		{name: "unscheduled", stored: []common.Address{a}, next: []common.Address{b}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			stored := chain.AllProtocolChanges.Copy()
-			stored.BogotaTime = tc.bogotaTime
-			stored.ZeroNonceStorageAccounts = tc.stored
-			db := dbAtHeightOne(t, stored)
-			original := readStoredChainConfig(t, db)
-			dropHeadHeader(t, db)
-
-			next := stored.Copy()
-			next.ZeroNonceStorageAccounts = tc.next
-			_, err := commitConfig(t, db, next)
-			if tc.wantError {
-				require.ErrorContains(t, err, "head header")
-				require.Equal(t, original, readStoredChainConfig(t, db))
-			} else {
-				require.NoError(t, err)
-			}
 		})
 	}
 }

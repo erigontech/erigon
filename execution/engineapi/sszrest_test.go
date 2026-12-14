@@ -763,7 +763,7 @@ func TestSSZRESTBodiesByHashOmitsAKnownBadBlock(t *testing.T) {
 		headersByHash: map[common.Hash]*types.Header{valid.Hash(): valid, invalid.Hash(): invalid},
 	}
 	srv := newBodiesTestEngineServer(t, module)
-	srv.blockDownloader.ReportBadHeader(invalid.Hash(), common.Hash{}, "invalid block")
+	srv.blockDownloader.ReportBadHeader(invalid.Hash(), nil, "invalid block")
 	body, err := encodeHashListRequest([]common.Hash{valid.Hash(), invalid.Hash(), valid.Hash()}, sszMaxBodiesRequest)
 	require.NoError(t, err)
 	rec := httptest.NewRecorder()
@@ -1435,21 +1435,34 @@ func TestSSZRESTNewPayloadRejectsExcessTransactionsBeforeDecoding(t *testing.T) 
 
 func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 	const blobLimit = 10
+	parent := makeParentHeader(1000)
+	parent.Number.SetUint64(99)
+	parentHash := parent.Hash()
+	ancestorHash := common.Hash{0x43}
+	headerCountsExtra := fmt.Sprintf("blobGasUsed by execution: %d, in header: %d", params.GasPerBlob, 2*params.GasPerBlob)
+	headerOmitsBlob := fmt.Sprintf("blobGasUsed by execution: %d, in header: 0", params.GasPerBlob)
 	for _, tc := range []struct {
-		name           string
-		blobHash       common.Hash
-		blobCounts     []int
-		frame          bool
-		wrongBlockHash bool
-		wantStatus     engine_types.EngineStatus
-		wantError      string
+		name                string
+		blobHash            common.Hash
+		blobCounts          []int
+		reportedGas         *uint64
+		validParent         bool
+		cachedAncestor      *common.Hash
+		frame               bool
+		wrongBlockHash      bool
+		wantStatus          engine_types.EngineStatus
+		wantError           string
+		wantLatestValidHash *common.Hash
 	}{
-		{name: "valid versioned hash", blobHash: common.Hash{0x01, 0x01}, wantStatus: engine_types.SyncingStatus},
-		{name: "invalid versioned hash", blobHash: common.Hash{0x02, 0x01}, wantStatus: engine_types.InvalidStatus, wantError: misc.ErrInvalidVersionedHash.Error()},
+		{name: "valid versioned hash", blobHash: common.Hash{0x01, 0x01}, validParent: true, wantStatus: engine_types.AcceptedStatus},
+		{name: "invalid versioned hash", blobHash: common.Hash{0x02, 0x01}, validParent: true, wantStatus: engine_types.InvalidStatus, wantError: misc.ErrInvalidVersionedHash.Error(), wantLatestValidHash: &parentHash},
 		{name: "frame transaction", blobHash: common.Hash{0x01, 0x01}, frame: true, wantStatus: engine_types.SyncingStatus},
 		{name: "at configured limit", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{blobLimit}, wantStatus: engine_types.SyncingStatus},
 		{name: "at configured limit across transactions", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{4, blobLimit - 4}, wantStatus: engine_types.SyncingStatus},
-		{name: "too many blobs in one transaction", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{blobLimit + 1}, wantStatus: engine_types.InvalidStatus, wantError: misc.ErrMaxBlobGasUsed.Error()},
+		{name: "header counts an extra blob", blobHash: common.Hash{0x01}, reportedGas: common.NewUint64(2 * params.GasPerBlob), wantStatus: engine_types.InvalidStatus, wantError: headerCountsExtra},
+		{name: "header omits a blob", blobHash: common.Hash{0x01}, reportedGas: new(uint64), validParent: true, wantStatus: engine_types.InvalidStatus, wantError: headerOmitsBlob, wantLatestValidHash: &parentHash},
+		{name: "blob gas mismatch with a known bad parent", blobHash: common.Hash{0x01}, reportedGas: new(uint64), cachedAncestor: &ancestorHash, wantStatus: engine_types.InvalidStatus, wantError: headerOmitsBlob, wantLatestValidHash: &ancestorHash},
+		{name: "too many blobs in one transaction", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{blobLimit + 1}, validParent: true, wantStatus: engine_types.InvalidStatus, wantError: misc.ErrMaxBlobGasUsed.Error(), wantLatestValidHash: &parentHash},
 		{name: "too many blobs across transactions", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{4, blobLimit - 3}, wantStatus: engine_types.InvalidStatus, wantError: misc.ErrMaxBlobGasUsed.Error()},
 		{name: "block hash checked before blob limit", blobHash: common.Hash{0x01, 0x01}, blobCounts: []int{blobLimit + 1}, wrongBlockHash: true, wantStatus: engine_types.InvalidStatus, wantError: "invalid block hash"},
 	} {
@@ -1487,13 +1500,11 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 				}
 			}
 			header := makeParentHeader(1001)
-			header.ParentHash = common.Hash{0x01}
-			header.UncleHash = empty.UncleHash
-			header.TxHash = types.DeriveSha(txs)
-			withdrawals := types.Withdrawals{}
-			withdrawalsHash := types.DeriveSha(withdrawals)
-			header.WithdrawalsHash = &withdrawalsHash
+			header.ParentHash = parentHash
 			header.BlobGasUsed = common.NewUint64(misc.GetBlobGasUsed(blobCount))
+			if tc.reportedGas != nil {
+				header.BlobGasUsed = tc.reportedGas
+			}
 			header.ExcessBlobGas = new(uint64)
 			header.ParentBeaconBlockRoot = &common.Hash{}
 			if tc.frame {
@@ -1502,7 +1513,7 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 				header.BlockAccessListHash = &balHash
 				header.SlotNumber = new(uint64)
 			}
-			block := types.NewBlockFromStorage(header.Hash(), header, txs, nil, withdrawals, nil)
+			block := types.NewBlock(header, txs, nil, nil, types.Withdrawals{}, nil)
 			payload, err := engine_types.ExecutionPayloadFromBlock(block)
 			require.NoError(t, err)
 			payload.SSZVersion = version
@@ -1514,10 +1525,20 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 			}
 			body, err := encodeNewPayloadEnvelope(version, payload, *header.ParentBeaconBlockRoot, nil)
 			require.NoError(t, err)
-			stub := &stubExecutionModule{}
-			downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
-			srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+			stub := &stubExecutionModule{
+				isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
+					return tc.validParent && hash == parentHash, nil
+				},
+			}
+			if tc.validParent {
+				stub.getHeaderFunc = getHeaderReturning(parentHash, parent)
+				stub.currentHeaderFunc = func(context.Context) (*types.Header, error) { return parent, nil }
+			}
+			srv := newBlobValidationTestServer(t, cfg, stub)
 			srv.test = true
+			if tc.cachedAncestor != nil {
+				srv.blockDownloader.ReportBadHeader(parentHash, tc.cachedAncestor, "invalid parent")
+			}
 			rec := httptest.NewRecorder()
 			srv.SSZRESTHandler().ServeHTTP(rec, newSSZRequest(t.Context(), http.MethodPost, "/engine/v1/payloads", fork, body))
 			require.Equal(t, http.StatusOK, rec.Code)
@@ -1529,10 +1550,8 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 			}
 			require.Equal(t, tc.wantStatus, status.Status, "validation error: %v", validationErr)
 			if tc.wantError != "" {
-				require.EqualError(t, status.ValidationError.Error(), tc.wantError)
-				if tc.wantError == misc.ErrMaxBlobGasUsed.Error() {
-					require.Equal(t, &header.ParentHash, status.LatestValidHash)
-				}
+				require.EqualError(t, validationErr, tc.wantError)
+				require.Equal(t, tc.wantLatestValidHash, status.LatestValidHash)
 				return
 			}
 			require.Nil(t, status.ValidationError)
@@ -1549,6 +1568,7 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, engine_types.InvalidStatus, response.Status)
 			require.EqualError(t, response.ValidationError.Error(), misc.ErrMismatchBlobHashes.Error())
+			require.Nil(t, response.LatestValidHash)
 		})
 	}
 }

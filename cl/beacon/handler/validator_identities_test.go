@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -24,16 +25,23 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
+	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
 )
 
 type overwriteAfterViewSyncedData struct {
@@ -180,4 +188,129 @@ func TestPostStateValidatorIdentitiesMatchPubkeysInServedState(t *testing.T) {
 	code, got := postValidatorIdentities(t, server, "head", `["`+oldKey.Hex()+`"]`)
 	require.Equal(t, http.StatusOK, code)
 	require.Empty(t, got)
+}
+
+// The validator endpoints spec lists no 503, so a validator table still replaying
+// answers 500 there; the duty handlers map the same table state to 503.
+func TestHistoricalValidatorEndpointsReplayPending(t *testing.T) {
+	db, blocks, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	slot := blocks[len(blocks)-1].Block.Slot
+	fcu.FinalizedSlotVal = slot + 1
+	table := state_accessors.NewStaticValidatorTable()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error { return state_accessors.ReadValidatorsTable(tx, table) }))
+	table.SetSlot(slot - 1)
+	h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, nil, table, preState, nil, h.syncedData)
+	for _, tc := range []struct{ method, path string }{{http.MethodGet, "validator_identities"}, {http.MethodGet, "validators/0"}, {http.MethodGet, "validators"}, {http.MethodPost, "validators"}} {
+		t.Run(tc.method+"/"+tc.path, func(t *testing.T) {
+			status, body := dutiesSpecStatusRequest(t, h, tc.method, "/eth/v1/beacon/states/"+strconv.FormatUint(slot, 10)+"/"+tc.path, `{}`)
+			require.Equal(t, http.StatusInternalServerError, status, body)
+			require.Contains(t, body, state_accessors.ErrValidatorTableBehind.Error())
+		})
+	}
+}
+
+func TestHistoricalValidatorEndpointsWithoutArchiveRetainedProgress(t *testing.T) {
+	db, blocks, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	slot := blocks[len(blocks)-1].Block.Slot
+	fcu.FinalizedSlotVal = slot + 1
+	lowest := slot + 1
+	fcu.LowestAvailableSlotVal = &lowest
+	genesisRoot := common.Hash{1}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		slotData := state_accessors.SlotDataFromBeaconState(preState)
+		var data bytes.Buffer
+		if err := slotData.Serialize(&data); err != nil {
+			return err
+		}
+		if err := tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(0), data.Bytes()); err != nil {
+			return err
+		}
+		encoder, err := zstd.NewWriter(nil)
+		if err != nil {
+			return err
+		}
+		dump := encoder.EncodeAll(make([]byte, slotData.ValidatorLength*8), nil)
+		encoder.Close()
+		if err := tx.Put(kv.EffectiveBalancesDump, base_encoding.Encode64ToBytes4(0), dump); err != nil {
+			return err
+		}
+		if err := beacon_indicies.MarkRootCanonical(tx, 0, genesisRoot); err != nil {
+			return err
+		}
+		return beacon_indicies.WriteHeaderSlot(tx, genesisRoot, 0)
+	}))
+	for _, tableSlot := range []uint64{0, slot + 1} {
+		t.Run("table at "+strconv.FormatUint(tableSlot, 10), func(t *testing.T) {
+			var table *state_accessors.StaticValidatorTable
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				var err error
+				table, err = state_accessors.LoadStaticValidatorTable(tx, false, false)
+				return err
+			}))
+			table.SetSlot(tableSlot)
+			h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, nil, table, preState, nil, h.syncedData)
+			for _, stateSlot := range []uint64{slot, 0} {
+				t.Run("state at "+strconv.FormatUint(stateSlot, 10), func(t *testing.T) {
+					status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/beacon/states/"+strconv.FormatUint(stateSlot, 10)+"/validator_identities", "")
+					// A table without archive states never has the validator
+					// identities; the node does not keep that historical state.
+					require.Equal(t, http.StatusNotFound, status, body)
+					require.Contains(t, body, state_accessors.ErrValidatorTableHistoryDisabled.Error())
+				})
+			}
+		})
+	}
+}
+
+func TestHistoricalValidatorIdentitiesRetainedTableWithoutReplay(t *testing.T) {
+	db, blocks, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	slot := blocks[len(blocks)-1].Block.Slot
+	fcu.FinalizedSlotVal = slot + 1
+	lowest := slot + 1
+	fcu.LowestAvailableSlotVal = &lowest
+	var table *state_accessors.StaticValidatorTable
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		var err error
+		table, err = state_accessors.LoadStaticValidatorTable(tx, true, antiquary.StateHistoryEnabled(true, false, h.beaconChainCfg))
+		return err
+	}))
+	h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, nil, table, preState, nil, h.syncedData)
+	status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/beacon/states/"+strconv.FormatUint(slot, 10)+"/validator_identities", "")
+	require.Equal(t, http.StatusOK, status, body)
+	var response struct {
+		Data []struct {
+			Pubkey hexutil.Bytes `json:"pubkey"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(body), &response))
+	require.NotEmpty(t, response.Data)
+	want := preState.ValidatorSet().Get(0).PublicKey()
+	require.Equal(t, want[:], []byte(response.Data[0].Pubkey))
+}
+
+func TestHistoricalValidatorRoutesWithoutArchiveAnswerNotFound(t *testing.T) {
+	db, blocks, _, preState, postState, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	slot := blocks[len(blocks)-1].Block.Slot
+	fcu.HeadSlotVal = postState.Slot()
+	fcu.FinalizedSlotVal = slot + 1
+	lowest := slot + 1
+	fcu.LowestAvailableSlotVal = &lowest
+	var table *state_accessors.StaticValidatorTable
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		var err error
+		table, err = state_accessors.LoadStaticValidatorTable(tx, false, false)
+		return err
+	}))
+	h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, nil, table, preState, nil, h.syncedData)
+	for _, tc := range []struct{ name, method, path string }{
+		{"attestation rewards", http.MethodPost, "/eth/v1/beacon/rewards/attestations/2"},
+		{"lighthouse inclusion global", http.MethodGet, "/lighthouse/validator_inclusion/3/global"},
+		{"lighthouse inclusion validator", http.MethodGet, "/lighthouse/validator_inclusion/3/0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := dutiesSpecStatusRequest(t, h, tc.method, tc.path, "")
+			require.Equal(t, http.StatusNotFound, status, body)
+			require.Contains(t, body, state_accessors.ErrValidatorTableHistoryDisabled.Error())
+		})
+	}
 }
