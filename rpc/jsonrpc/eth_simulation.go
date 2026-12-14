@@ -254,7 +254,7 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 	}
 
 	// Create a simulator instance to help with input sanitisation and execution of the simulated blocks.
-	sim := newSimulator(&req, header, chainConfig, api.dirs, api.engine(), api._txNumReader, api._blockReader, api.logger, api.GasCap, api.ReturnDataLimit, api.evmCallTimeout, commitmentHistory)
+	sim := newSimulator(&req, header, chainConfig, api.dirs, api.engine(), api._txNumReader, api._blockReader, api.logger, api.GasCap, api.ReturnDataLimit, api.simReplacedSlotsLimit, api.evmCallTimeout, commitmentHistory)
 	simulatedBlocks, err := sim.sanitizeSimulatedBlocks(req.BlockStateCalls)
 	if err != nil {
 		return nil, err
@@ -337,9 +337,10 @@ type simulator struct {
 	validation        bool
 	fullTransactions  bool
 	// Without commitment history, each block's root is replayed from the base block, so it needs the keys of all earlier simulated blocks.
-	touchedKeys   keysByAccount
-	sweptStorage  map[accounts.Address]struct{}
-	replacedSlots int
+	touchedKeys        keysByAccount
+	sweptStorage       map[accounts.Address]struct{}
+	replacedSlots      int
+	replacedSlotsLimit int
 }
 
 func newSimulator(
@@ -353,6 +354,7 @@ func newSimulator(
 	logger log.Logger,
 	gasCap uint64,
 	returnDataLimit int,
+	replacedSlotsLimit int,
 	evmCallTimeout time.Duration,
 	commitmentHistory bool,
 ) *simulator {
@@ -365,22 +367,23 @@ func newSimulator(
 	// separately via blockContext.GasLimit in sanitizeCall. This prevents DoS by bounding the
 	// total gas consumed across the entire simulation request.
 	return &simulator{
-		base:              header,
-		chainConfig:       chainConfig,
-		dirs:              dirs,
-		engine:            engine,
-		txNumReader:       txNumReader,
-		blockReader:       blockReader,
-		logger:            logger,
-		gasBudget:         gasCap,
-		returnDataLimit:   returnDataLimit,
-		evmCallTimeout:    evmCallTimeout,
-		commitmentHistory: commitmentHistory,
-		traceTransfers:    req.TraceTransfers,
-		validation:        req.Validation,
-		fullTransactions:  req.ReturnFullTransactions,
-		touchedKeys:       make(keysByAccount),
-		sweptStorage:      make(map[accounts.Address]struct{}),
+		base:               header,
+		chainConfig:        chainConfig,
+		dirs:               dirs,
+		engine:             engine,
+		txNumReader:        txNumReader,
+		blockReader:        blockReader,
+		logger:             logger,
+		gasBudget:          gasCap,
+		returnDataLimit:    returnDataLimit,
+		evmCallTimeout:     evmCallTimeout,
+		commitmentHistory:  commitmentHistory,
+		traceTransfers:     req.TraceTransfers,
+		validation:         req.Validation,
+		fullTransactions:   req.ReturnFullTransactions,
+		touchedKeys:        make(keysByAccount),
+		sweptStorage:       make(map[accounts.Address]struct{}),
+		replacedSlotsLimit: replacedSlotsLimit,
 	}
 }
 
@@ -817,7 +820,7 @@ func (s *simulator) simulateBlock(
 
 	// Override the state before block execution.
 	if bsc.StateOverrides != nil {
-		if err := s.checkStorageReplacements(ctx, bsc.StateOverrides, sharedDomains, tx, latest, firstMinTxNum, maxSimReplacedSlots); err != nil {
+		if err := s.checkStorageReplacements(ctx, bsc.StateOverrides, sharedDomains, tx, latest, firstMinTxNum, s.replacedSlotsLimit); err != nil {
 			return nil, nil, err
 		}
 		stateReader, err = commitSimOverrides(bsc.StateOverrides, stateReader, activePrecompiles, rules, stateWriter)

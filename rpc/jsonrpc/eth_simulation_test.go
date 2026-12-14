@@ -828,7 +828,7 @@ func TestNewSimulatorGasPool(t *testing.T) {
 	header := &types.Header{Number: *uint256.NewInt(1)}
 	cfg := &chain.Config{ChainID: uint256.NewInt(1)}
 
-	sim := newSimulator(req, header, cfg, datadir.Dirs{}, nil, rawdbv3.TxNumsReader{}, nil, nil, 50_000_000, 1024, 0, false)
+	sim := newSimulator(req, header, cfg, datadir.Dirs{}, nil, rawdbv3.TxNumsReader{}, nil, nil, 50_000_000, 1024, maxSimReplacedSlots, 0, false)
 	assert.Equal(t, uint64(50_000_000), sim.gasBudget)
 	assert.True(t, sim.traceTransfers)
 	assert.True(t, sim.validation)
@@ -840,7 +840,7 @@ func TestNewSimulatorZeroGasCap(t *testing.T) {
 	header := &types.Header{Number: *uint256.NewInt(1)}
 	cfg := &chain.Config{ChainID: uint256.NewInt(1)}
 
-	sim := newSimulator(req, header, cfg, datadir.Dirs{}, nil, rawdbv3.TxNumsReader{}, nil, nil, 0, 1024, 0, false)
+	sim := newSimulator(req, header, cfg, datadir.Dirs{}, nil, rawdbv3.TxNumsReader{}, nil, nil, 0, 1024, maxSimReplacedSlots, 0, false)
 	assert.Equal(t, uint64(math.MaxUint64/2), sim.gasBudget)
 }
 
@@ -2094,7 +2094,7 @@ func testSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded(t *tes
 	tx, err := m.DB.BeginTemporalRo(ctx)
 	require.NoError(t, err)
 	defer tx.Rollback()
-	sim := newSimulator(&req, cp.Blocks[0].Header(), m.ChainConfig, api.dirs, api.engine(), api._txNumReader, api._blockReader, api.logger, api.GasCap, api.ReturnDataLimit, api.evmCallTimeout, false)
+	sim := newSimulator(&req, cp.Blocks[0].Header(), m.ChainConfig, api.dirs, api.engine(), api._txNumReader, api._blockReader, api.logger, api.GasCap, api.ReturnDataLimit, api.simReplacedSlotsLimit, api.evmCallTimeout, false)
 	blocks, err := sim.sanitizeSimulatedBlocks(req.BlockStateCalls)
 	require.NoError(t, err)
 	headers, err := sim.makeHeaders(blocks)
