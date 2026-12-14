@@ -140,13 +140,16 @@ func TestForwardSyncContinuesAfterCheckpointStateReadError(t *testing.T) {
 	beaconCfg := &clparams.MainnetBeaconConfig
 	checkpointSlot := beaconCfg.FuluForkEpoch * beaconCfg.SlotsPerEpoch
 	for _, tc := range []struct {
+		name          string
 		version       clparams.StateVersion
+		shouldInsert  bool
 		wantCollected int
 	}{
-		{clparams.FuluVersion, 1},
-		{clparams.GloasVersion, 0},
+		{"fulu", clparams.FuluVersion, true, 1},
+		{"fulu without insertion", clparams.FuluVersion, false, 0},
+		{"gloas", clparams.GloasVersion, true, 0},
 	} {
-		t.Run(tc.version.String(), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			block := cltypes.NewSignedBeaconBlock(beaconCfg, tc.version)
 			block.Block.Slot = checkpointSlot
 			root, err := block.Block.HashSSZ()
@@ -163,7 +166,7 @@ func TestForwardSyncContinuesAfterCheckpointStateReadError(t *testing.T) {
 			collector := &gloasCollectorTest{}
 			cfg.blockCollector = collector
 
-			progress, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, checkpointSlot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+			progress, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, checkpointSlot-1, tc.shouldInsert, []*cltypes.SignedBeaconBlock{block}, nil)
 			require.NoError(t, err)
 			require.Equal(t, checkpointSlot, progress)
 			require.Equal(t, tc.wantCollected, collector.calls)

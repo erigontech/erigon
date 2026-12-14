@@ -1099,6 +1099,33 @@ func TestBeaconBlocksByRangeResponseSlots(t *testing.T) {
 	}
 }
 
+func TestBeaconBlocksByRootResponseAllowsAnySlotOrder(t *testing.T) {
+	client, digest := testClient(t, clparams.FuluVersion)
+	start := client.beaconConfig.FuluForkEpoch * client.beaconConfig.SlotsPerEpoch
+	slots := []uint64{start + 1, start}
+	roots := make([][32]byte, len(slots))
+	var response bytes.Buffer
+	for i, slot := range slots {
+		if i > 0 {
+			require.NoError(t, response.WriteByte(0))
+		}
+		block := cltypes.NewSignedBeaconBlock(client.beaconConfig, clparams.FuluVersion)
+		block.Block.Slot = slot
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		roots[i] = root
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
+	}
+	sentinel := &blockResponseSentinel{response: response.Bytes()}
+	client.sentinel = sentinel
+	blocks, _, err := client.SendBeaconBlocksByRootReq(t.Context(), roots)
+	require.NoError(t, err)
+	require.Len(t, blocks, len(slots))
+	require.Equal(t, slots[0], blocks[0].Block.Slot)
+	require.Equal(t, slots[1], blocks[1].Block.Slot)
+	require.Empty(t, sentinel.softBannedPeer)
+}
+
 func TestSendBeaconBlocksByRangeReqRejectsDanglingResponseCodeWithoutPartialResult(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.InitializeForkSchedule()
