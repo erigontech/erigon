@@ -315,9 +315,10 @@ func TestValidatorListEndpointsLimitBody(t *testing.T) {
 func TestValidatorListEndpointsAcceptABodyAtTheLimit(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	const size = 32 << 20
-	body := io.MultiReader(strings.NewReader("[]"), spaces(size-2))
+	body := &readRecorder{r: io.MultiReader(strings.NewReader("[]"), spaces(size-2))}
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/liveness/0", body)
 	handler.mux.ServeHTTP(recorder, request)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.LessOrEqual(t, body.largest, 1<<20, "a large body must be read in chunks")
 }

@@ -44,26 +44,19 @@ func (s *recordingCommitteeSub) AddAttestationSubscription(_ context.Context, p 
 	return nil
 }
 
-type spaceReader struct{}
-
-func (spaceReader) Read(p []byte) (int, error) {
-	for i := range p {
-		p[i] = ' '
-	}
-	return len(p), nil
-}
-
-func spaces(n int) io.Reader { return io.LimitReader(spaceReader{}, int64(n)) }
+func spaces(n int) io.Reader { return io.LimitReader(publishingPadding{}, int64(n)) }
 
 func TestValidatorObjectListEndpointsLimitBody(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	for name, endpoint := range map[string]struct {
-		serve http.HandlerFunc
-		limit int
+		serve     http.HandlerFunc
+		limit     int
+		emptyCode int
+		emptyBody string
 	}{
-		"beacon_committee_subscriptions": {handler.PostEthV1ValidatorBeaconCommitteeSubscription, 8 << 20},
-		"prepare_beacon_proposer":        {handler.PostEthV1ValidatorPrepareBeaconProposal, 8 << 20},
-		"register_validator":             {beaconhttp.HandleEndpointFunc(handler.PostEthV1BuilderRegisterValidator), 64 << 20},
+		"beacon_committee_subscriptions": {handler.PostEthV1ValidatorBeaconCommitteeSubscription, 8 << 20, http.StatusBadRequest, "empty request"},
+		"prepare_beacon_proposer":        {handler.PostEthV1ValidatorPrepareBeaconProposal, 8 << 20, http.StatusOK, ""},
+		"register_validator":             {beaconhttp.HandleEndpointFunc(handler.PostEthV1BuilderRegisterValidator), 64 << 20, http.StatusBadRequest, "empty request"},
 	} {
 		for i, body := range []struct {
 			prefix string
@@ -84,7 +77,8 @@ func TestValidatorObjectListEndpointsLimitBody(t *testing.T) {
 					require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 					require.Contains(t, recorder.Body.String(), "after top-level value")
 				case body.spaces+len("[]") <= endpoint.limit:
-					require.NotContains(t, recorder.Body.String(), "request body too large")
+					require.Equal(t, endpoint.emptyCode, recorder.Code, recorder.Body.String())
+					require.Contains(t, recorder.Body.String(), endpoint.emptyBody)
 				default:
 					require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 					require.Contains(t, recorder.Body.String(), "request body too large")
