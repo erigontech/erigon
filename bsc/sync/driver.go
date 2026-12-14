@@ -91,6 +91,10 @@ func commitHead(ctx context.Context, logger log.Logger, chain forkChoiceUpdater,
 		if err != nil {
 			return err
 		}
+		msg := ""
+		if valErr != nil {
+			msg = *valErr
+		}
 		switch status {
 		case execmodule.ExecutionStatusSuccess:
 			return nil
@@ -101,14 +105,10 @@ func commitHead(ctx context.Context, logger log.Logger, chain forkChoiceUpdater,
 			continue
 		case execmodule.ExecutionStatusBadBlock:
 			if lastValid := chain.GetHeaderByHash(ctx, latestValid); lastValid != nil {
-				return &badBlockError{lastValid: lastValid}
+				return &badBlockError{lastValid: lastValid, reason: msg}
 			}
 			fallthrough
 		default:
-			msg := ""
-			if valErr != nil {
-				msg = *valErr
-			}
 			logger.Error("[bsc] forkchoice rejected head", "block", head.Number.Uint64(), "hash", head.Hash(), "status", status, "err", msg)
 			return errors.New("forkchoice rejected head: " + status.String())
 		}

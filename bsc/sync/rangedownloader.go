@@ -52,14 +52,21 @@ type insertFunc func(ctx context.Context, blocks []*types.Block) error
 // *badBlockError when execution rejects a block.
 type commitFunc func(ctx context.Context, head *types.Header) error
 
+// maxRejectingPeers is how many peers may serve a range that execution rejects
+// before the downloader stops: when honest peers agree, the local node is at fault.
+const maxRejectingPeers = 3
+
+var errRejectedByPeers = errors.New("execution rejected the same blocks from several peers")
+
 // badBlockError reports that execution rejected an inserted block; lastValid is
 // the canonical head that execution kept.
 type badBlockError struct {
 	lastValid *types.Header
+	reason    string
 }
 
 func (e *badBlockError) Error() string {
-	return fmt.Sprintf("bad block after %d (%x)", e.lastValid.Number.Uint64(), e.lastValid.Hash())
+	return fmt.Sprintf("bad block after %d (%x): %s", e.lastValid.Number.Uint64(), e.lastValid.Hash(), e.reason)
 }
 
 type rangeService interface {
@@ -92,6 +99,7 @@ func downloadRanges(ctx context.Context, logger log.Logger, svc rangeService, fr
 	var done uint64
 	var uncommitted []rangeSource
 	lastFcu := from - 1
+	rejectedBy := map[uint64]map[p2p.PeerId]struct{}{} // range start -> peers whose copy execution rejected
 
 	// Ranges are generated lazily from a cursor rather than materialized up front:
 	// a full-chain sync (0 → ~126M at 1024/range) would otherwise pre-allocate
@@ -190,6 +198,13 @@ func downloadRanges(ctx context.Context, logger log.Logger, svc rangeService, fr
 				src, lastValid, err := findBadRange(ctx, commit, uncommitted, bad.lastValid)
 				if err != nil {
 					return err
+				}
+				if rejectedBy[src.from] == nil {
+					rejectedBy[src.from] = map[p2p.PeerId]struct{}{}
+				}
+				rejectedBy[src.from][*src.peer] = struct{}{}
+				if len(rejectedBy[src.from]) >= maxRejectingPeers {
+					return fmt.Errorf("%w: blocks %d-%d: %w", errRejectedByPeers, src.from, src.to, bad)
 				}
 				penalize(ctx, logger, svc, src.peer)
 				uncommitted = nil

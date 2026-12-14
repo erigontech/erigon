@@ -155,6 +155,25 @@ func TestDownloadRanges_PenalizesOnlyPeerAtFault(t *testing.T) {
 	}
 }
 
+func TestDownloadRanges_StopsWhenPeersAgreeOnRejectedBlock(t *testing.T) {
+	t.Parallel()
+	n := 2 * rangeSize
+	served := makeChain(nil, n, "")
+	peers := []*p2p.PeerId{p2p.PeerIdFromUint64(1), p2p.PeerIdFromUint64(2), p2p.PeerIdFromUint64(3)}
+	svc := &fakeRangeService{peers: peers, chains: map[p2p.PeerId][]*types.Block{}}
+	for _, p := range peers {
+		svc.chains[*p] = served
+	}
+	exec := newFakeExecutor(makeChain(served[:5], n, "local"))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	err := downloadRanges(ctx, log.New(), svc, 1, uint64(n), served[0].Header(), 1, exec.insert, exec.commit)
+
+	require.ErrorIs(t, err, errRejectedByPeers)
+	require.Len(t, svc.penalized, maxRejectingPeers-1)
+}
+
 // fakeForkChoice rejects every head and reports lastValid as the head it kept.
 type fakeForkChoice struct {
 	lastValid *types.Header
