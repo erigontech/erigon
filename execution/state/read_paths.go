@@ -1177,7 +1177,7 @@ type codeSegment struct {
 func readCodeSegment(s *TransactionState, addr accounts.Address, seg *codeSegment) (accounts.Code, ReadSource, Version, error) {
 	if _, own := s.writes.GetCode(addr); !own {
 		if tr, ok := s.reads.GetCode(addr); ok && warmSource(tr.Source) {
-			code, err := s.recordedCode(addr, tr)
+			code, err := s.recordedCode(addr, tr, seg == nil)
 			return code, tr.Source, tr.Version, err
 		}
 	}
@@ -1205,7 +1205,7 @@ func readCodeSegment(s *TransactionState, addr accounts.Address, seg *codeSegmen
 		return r.vwCode.Val, r.source, r.version, nil
 	case outcomeReadSetHit:
 		tr, _ := s.reads.GetCode(addr)
-		code, err := s.recordedCode(addr, tr)
+		code, err := s.recordedCode(addr, tr, seg == nil)
 		return code, r.source, r.version, err
 	case outcomeMapDone:
 		v := r.mapCodeVal
@@ -1241,17 +1241,22 @@ var (
 )
 
 // recordedCode returns a recorded read's code, re-reading bytes the record dropped.
-func (ts *TransactionState) recordedCode(addr accounts.Address, tr VersionedRead[accounts.Code]) (accounts.Code, error) {
-	if !codeBytesDropped(tr.Val) {
+func (ts *TransactionState) recordedCode(addr accounts.Address, tr VersionedRead[accounts.Code], needHash bool) (accounts.Code, error) {
+	if codeBytesDropped(tr.Val) {
+		code, err := ts.originCodeDirect(addr)
+		if err != nil {
+			return accounts.Code{}, err
+		}
+		tr.Val = code
+	} else if !tr.rehashCode || !needHash {
 		return tr.Val, nil
 	}
-	code, err := ts.originCodeDirect(addr)
-	if err != nil {
-		return accounts.Code{}, err
+	// The backing state can change between reads. Keep the original version
+	// for validation even when the fetched bytes have a different hash.
+	tr.rehashCode = !needHash
+	if needHash {
+		tr.Val = accounts.NewCode(tr.Val.Bytes)
 	}
-	// The base can change after the segment read. Pair the full bytes with
-	// their own hash and keep the original read version for validation.
-	tr.Val = accounts.NewCode(code.Bytes)
 	ts.reads.SetCode(addr, tr)
 	return tr.Val, nil
 }
