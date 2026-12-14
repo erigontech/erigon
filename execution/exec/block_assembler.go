@@ -251,6 +251,10 @@ func (ba *BlockAssembler) AddTransactions(
 	header := ba.AssembledBlock.Header
 	maxItems := header.GasLimit / types.BalItemCost
 	if ba.balReserve > maxItems {
+		logger.Debug(
+			fmt.Sprintf("[%s] Stopping transaction selection because the BAL reservation exceeds the limit", logPrefix),
+			"block", header.Number.Uint64(), "reservedItems", ba.balReserve, "maxItems", maxItems,
+		)
 		return nil, true, nil
 	}
 	gasPool := ba.remainingGasPool()
@@ -368,6 +372,11 @@ LOOP:
 			return coalescedLogs, true, err
 		}
 		if ba.balReserve != 0 && !ba.balBuilder.CanAdd(cur.Reads(), writes, maxItems-ba.balReserve) {
+			logger.Debug(
+				fmt.Sprintf("[%s] Skipping transaction that exceeds the remaining BAL budget", logPrefix),
+				"block", header.Number.Uint64(), "hash", txn.Hash(),
+				"currentItems", ba.balBuilder.ItemCount(), "reservedItems", ba.balReserve, "maxItems", maxItems,
+			)
 			cur.BlockState().Receipts().TruncateLogs(int(receipt.FirstLogIndexWithinBlock))
 			state.ReleaseExec(cur)
 			gasPool = ba.remainingGasPool()
