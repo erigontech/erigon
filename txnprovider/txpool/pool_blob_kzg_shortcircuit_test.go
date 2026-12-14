@@ -410,8 +410,9 @@ func TestPreparationResumesAfterSkippedSenderPenalty(t *testing.T) {
 	pool, penalized, highest := blobPoolWithSenderOverAccountSlots(t)
 	sender := common.Address{1}
 	first, independent := makeBlobSlot(1, false), makeBlobSlot(2, false)
+	// The dependent blob takes a new slot, so the sender's slot limit applies to it.
 	dependent := makeBlobSlot(3, false)
-	dependent.Nonce = highest.Nonce
+	dependent.Nonce = 3
 	dependent.Txn.(*types.BlobTx).Nonce = dependent.Nonce
 	penalty := newTestSenderTxnSlot(t, penalized, 2)
 	limit := max(first.GetGas(), penalty.GetGas())
@@ -478,6 +479,9 @@ func TestSkippedSenderPenaltyDoesNotMakeLaterBlobEligible(t *testing.T) {
 			ctx := t.Context()
 			pool, sender, highest := blobPoolWithSenderOverAccountSlots(t)
 			first, skipped, last := makeBlobSlot(1, true), makeBlobSlot(2, false), makeBlobSlot(3, true)
+			// The sender's blobs take new slots, so its slot limit applies to them.
+			skipped.Nonce, last.Nonce = 2, 3
+			skipped.Txn.(*types.BlobTx).Nonce, last.Txn.(*types.BlobTx).Nonce = skipped.Nonce, last.Nonce
 			if tc.deferFirstProof {
 				raiseGasLimitAtAdmission(pool, first.GetGas())
 			}
@@ -757,8 +761,9 @@ func TestRemoteBlobProofAfterSenderPenalty(t *testing.T) {
 					require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, highest))
 				}
 
+				// The blob takes a new slot, so the sender's slot limit applies to it.
 				blob := makeBlobSlot(3, true)
-				blob.Nonce = highest.Nonce
+				blob.Nonce = 3
 				blob.Txn.(*types.BlobTx).Nonce = blob.Nonce
 				require.NotContains(t, pool.byHash, string(blob.IDHash[:]))
 				// The next input shares the peer but has its own sender with a free slot.
@@ -784,12 +789,14 @@ func TestPooledBlobProofAfterSenderPenalty(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string
 		blobNonce              uint64
+		replacement            bool // a different transaction with the pooled nonce instead of a copy
 		badNextProof           bool
 		wantBlob, wantNext     txpoolcfg.DiscardReason
 		wantEntries, wantKicks int
 	}{
-		{"original evicted", 3, false, txpoolcfg.Spammer, txpoolcfg.Success, 1, 0},
-		{"original retained", 0, true, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, 2, 1},
+		{"original evicted", 3, false, false, txpoolcfg.Spammer, txpoolcfg.Success, 1, 0},
+		{"replacement, original evicted", 3, true, false, txpoolcfg.Spammer, txpoolcfg.Success, 1, 0},
+		{"original retained", 0, false, true, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, 2, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -808,10 +815,14 @@ func TestPooledBlobProofAfterSenderPenalty(t *testing.T) {
 					submitRemoteTxns(t, pool, sender, seed[:]...))
 				pool.cfg.AccountSlots = 1
 
-				// The first penalty evicts nonces 2 and 3, leaving the sender over
-				// its limit. Only a copy that is still pooled qualifies for a proof check.
+				// The first penalty evicts nonces 2 and 3, leaving the sender over its limit.
+				// Only a blob whose nonce is still pooled qualifies for a proof check.
 				replay := makeBlobSlot(1, true)
 				replay.Txn, replay.Nonce = pooled.Txn, pooled.Nonce
+				if tc.replacement {
+					replay = makeBlobSlot(3, true)
+					replay.Nonce, replay.Txn.(*types.BlobTx).Nonce = tc.blobNonce, tc.blobNonce
+				}
 				next := makeBlobSlot(2, tc.badNextProof)
 				var batch TxnSlots
 				batch.Append(newTestSenderTxnSlot(t, sender, 4), sender[:], false)
@@ -824,6 +835,74 @@ func TestPooledBlobProofAfterSenderPenalty(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Only a penalty from an earlier input of the same sender can evict a blob's pooled transaction. So
+// the first preparation checks the proof of a blob replacement without such an input, and admission
+// needs a single pass.
+func TestLoneBlobReplacementNeedsOneAdmissionPass(t *testing.T) {
+	ctx := t.Context()
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	sender, other := common.Address{2}, common.Address{1}
+	pooled := makeBlobSlot(1, false)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, &pooled))
+
+	replacement := makeBlobSlot(2, false)
+	blobTx := replacement.Txn.(*types.BlobTx)
+	blobTx.TipCap.Mul(&blobTx.TipCap, uint256.NewInt(2))
+	blobTx.FeeCap.Mul(&blobTx.FeeCap, uint256.NewInt(2))
+	blobTx.MaxFeePerBlobGas.Mul(&blobTx.MaxFeePerBlobGas, uint256.NewInt(2))
+	cache := &stateViewProbe{Cache: pool._stateCache}
+	pool._stateCache = cache
+	var batch TxnSlots
+	batch.Append(newTestSenderTxnSlot(t, other, 0), other[:], false)
+	batch.Append(&replacement, sender[:], false)
+	pool.AddRemoteTxns(ctx, batch, nil, nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	require.Equal(t, 2, cache.views, "one view for the precheck and one for admission")
+}
+
+// An unwind between preparation and admission can put a sender above its slot limit. A blob
+// replacement after an earlier input from the same sender still gets the slot check before its proof.
+func TestBlobReplacementWaitsForPenaltyAfterUnwind(t *testing.T) {
+	ctx := t.Context()
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	pool.cfg.AccountSlots = 1
+	sender, other := common.Address{2}, common.Address{3}
+	head := newBlockChangeForAccounts(common.Hash{2}, 2, sender)
+	head.ChangeBatch[0].BlockHeight = 1
+	head.BlockGasLimit, head.PendingBlobFeePerGas = 30_000_000, 100_000
+	require.NoError(t, pool.OnNewBlock(ctx, head, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pooled := makeBlobSlot(1, false)
+	pooled.Nonce, pooled.Txn.(*types.BlobTx).Nonce = 2, 2
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, &pooled))
+
+	// The sender is at its limit during preparation. The unwind restores nonces 0 and 1 before
+	// admission, so nonce 3's penalty evicts the pooled blob and leaves the sender above the limit.
+	onAdmissionView(pool, func() {
+		unwind := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
+		unwind.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
+		unwind.BlockGasLimit, unwind.PendingBlobFeePerGas = 30_000_000, 100_000
+		var restored TxnSlots
+		restored.Append(newTestSenderTxnSlot(t, sender, 0), sender[:], false)
+		restored.Append(newTestSenderTxnSlot(t, sender, 1), sender[:], false)
+		require.NoError(t, pool.OnNewBlock(ctx, unwind, restored, TxnSlots{}, TxnSlots{}))
+	})
+	replacement := makeBlobSlot(3, true)
+	replacement.Nonce, replacement.Txn.(*types.BlobTx).Nonce = 2, 2
+	next := encodeRemoteTxn(t, newTestTxnSlot(0, 0, 300_000, 300_000, 100_000))
+	var batch TxnSlots
+	batch.Append(newTestSenderTxnSlot(t, sender, 3), sender[:], false)
+	batch.Append(&replacement, sender[:], false)
+	batch.Append(next, other[:], false)
+	pool.AddRemoteTxns(ctx, batch, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Spammer, txpoolcfg.Success}, reasons)
 }
 
 func TestBlobSlotsOverflowDoesNotPunishSender(t *testing.T) {
