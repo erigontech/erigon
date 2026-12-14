@@ -192,13 +192,10 @@ Both methods need commitment history for any block above genesis, so sync the no
 --prune.include-commitment-history
 ```
 
-The genesis block is the one exception: the empty witness is returned before the
-commitment-history check, so `eth_getWitness` and `eth_getTxWitness` succeed at block `0`
-on a node without commitment history. For every other block, without it the call fails
-with an error starting with `eth_getWitness requires commitment history`; the message
-continues with a hint to sync the node with the flag above. If the requested block is
-older than the retained commitment history, the call fails with an error starting with
-`commitment history pruned`, followed by the retained range.
+`eth_getWitness requires commitment history` means the node lacks commitment history.
+In head-capture mode (`--witness.cache.head-capture`), both methods report an
+out-of-window error above genesis. `commitment history pruned` gives the start of
+commitment history and the first transaction number of the requested block.
 
 ### eth\_fillTransaction
 
