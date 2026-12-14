@@ -32,8 +32,10 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ENCLAVE="${KURTOSIS_ENCLAVE:-eez-quorum}"
 DATADIR="$OUT/erigon"
 ERIGON_RPC=http://127.0.0.1:18545
-L1_FRONT=http://127.0.0.1:18999
-L2_FRONT=http://127.0.0.1:18998
+L1_FRONT_ADDR=127.0.0.1:18999
+L2_FRONT_ADDR=127.0.0.1:18998
+L1_FRONT=http://$L1_FRONT_ADDR
+L2_FRONT=http://$L2_FRONT_ADDR
 ATTESTER=127.0.0.1:15061
 COMPOSER_SEQUENCER_SPLIT="${COMPOSER_SEQUENCER_SPLIT:-0}"
 COMPOSER_DATADIR="$OUT/composer"
@@ -90,9 +92,10 @@ COMPOSER_PORTS=(--authrpc.port 18651 --private.api.addr 127.0.0.1:19190 --port 3
 ERIGON_PID=
 ATTESTER_PID=
 COMPOSER_PID=
+NODE_PID=
 cleanup() {
 	local pid
-	for pid in $COMPOSER_PID $ERIGON_PID $ATTESTER_PID; do
+	for pid in $NODE_PID $COMPOSER_PID $ERIGON_PID $ATTESTER_PID; do
 		kill -CONT "$pid" 2> /dev/null || true
 		kill "$pid" 2> /dev/null || true
 		wait "$pid" 2> /dev/null || true
@@ -192,19 +195,22 @@ signed_erigon() { grep -c 'event=eez.proof_signer.window_signed' "$OUT/attester.
 reference_before=$(signed_reference)
 
 log "erigon init: registry $registry from L1 block $deploy_block, rollup $rollup_id"
+# init initialises the datadir of node $1, $2, logging to init-$1.log.
 init() {
-	rm -rf "$1"
-	"$ERIGON" init --eez.enabled --datadir "$1" --eez.l1.chainid="$l1_chain" \
+	rm -rf "$2"
+	"$ERIGON" init --eez.enabled --datadir "$2" --eez.l1.chainid="$l1_chain" \
 		--eez.registry="$registry" --eez.registry.deployblock="$deploy_block" --eez.rollupid="$rollup_id" \
 		--eez.l1.blocktime="${l1_ms}ms" --eez.l2.blocktime="${l2_ms}ms" \
-		"$OUT/deployments/l2-genesis.json" > "$OUT/init.log" 2>&1 || { tail -20 "$OUT/init.log"; fail "erigon init"; }
+		"$OUT/deployments/l2-genesis.json" > "$OUT/init-$1.log" 2>&1 || { tail -20 "$OUT/init-$1.log"; fail "$1 init"; }
 }
-init "$DATADIR"
+init erigon "$DATADIR"
 printf '%s' "${poster_key#0x}" > "$OUT/poster.key"
 chmod 600 "$OUT/poster.key"
-composing=(--eez.composer.l1front 127.0.0.1:18999 --eez.composer.l2front 127.0.0.1:18998 --eez.composer.l2rpc "$ERIGON_RPC")
+# fronts are the cross-chain fronts of the node serving JSON-RPC at $1.
+fronts() { echo --eez.composer.l1front "$L1_FRONT_ADDR" --eez.composer.l2front "$L2_FRONT_ADDR" --eez.composer.l2rpc "$1"; }
+read -ra composing <<< "$(fronts "$ERIGON_RPC")"
 if [ "$COMPOSER_SEQUENCER_SPLIT" = 1 ]; then
-	init "$COMPOSER_DATADIR"
+	init composer "$COMPOSER_DATADIR"
 	# Hardhat development account 4 signs the heads the composer follows.
 	sequencer_key=0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a
 	sequencer_address=$(cast wallet address --private-key "$sequencer_key")
@@ -213,37 +219,39 @@ if [ "$COMPOSER_SEQUENCER_SPLIT" = 1 ]; then
 	composing=(--eez.sequencer.keyfile "$OUT/sequencer.key" --eez.compose.listen "$COMPOSE_LISTEN")
 fi
 
-start_erigon() {
-	! rpc "$ERIGON_RPC" eth_blockNumber '[]' > /dev/null 2>&1 || fail "another node answers on $ERIGON_RPC"
-	"$ERIGON" --datadir "$DATADIR" --eez.enabled --eez.l1.rpc "$L1" --eez.l1.poll=1s --eez.sync.l1only=true \
-		"--http.api=eth,debug,eez" --http.port 18545 --nodiscover "${PORTS[@]}" \
-		--eez.sequencer --eez.proof.time="${proof_ms}ms" --eez.submission.slack="${slack_ms}ms" \
-		--eez.composer --eez.poster.keyfile "$OUT/poster.key" --eez.l1.builder "$BUILDER" \
-		--eez.attesters "$SIGNER=$att1=$ps1,http://$ATTESTER=$att2=$ps2" "${composing[@]}" \
-		--log.console.verbosity=info > "$OUT/erigon.log" 2>&1 &
-	ERIGON_PID=$!
+# start_node starts node $1, which serves JSON-RPC at $2, with erigon's
+# arguments after them, logging to $1.log, waits for its RPC and leaves its
+# PID in NODE_PID.
+start_node() {
+	local name=$1 url=$2
+	shift 2
+	! rpc "$url" eth_blockNumber '[]' > /dev/null 2>&1 || fail "another node answers on $url"
+	"$ERIGON" "$@" --eez.enabled --eez.l1.rpc "$L1" --eez.l1.poll=1s --eez.sync.l1only=true \
+		"--http.api=eth,debug,eez" --nodiscover --log.console.verbosity=info > "$OUT/$name.log" 2>&1 &
+	NODE_PID=$!
 	for _ in $(seq 120); do
-		kill -0 "$ERIGON_PID" 2> /dev/null || { tail -30 "$OUT/erigon.log"; fail "erigon exited"; }
-		rpc "$ERIGON_RPC" eth_blockNumber '[]' > /dev/null 2>&1 && return
+		kill -0 "$NODE_PID" 2> /dev/null || { tail -30 "$OUT/$name.log"; fail "$name exited"; }
+		rpc "$url" eth_blockNumber '[]' > /dev/null 2>&1 && return
 		sleep 2
 	done
-	fail "erigon did not start"
+	fail "$name did not start"
+}
+
+start_erigon() {
+	start_node erigon "$ERIGON_RPC" --datadir "$DATADIR" --http.port 18545 "${PORTS[@]}" \
+		--eez.sequencer --eez.proof.time="${proof_ms}ms" --eez.submission.slack="${slack_ms}ms" \
+		--eez.composer --eez.poster.keyfile "$OUT/poster.key" --eez.l1.builder "$BUILDER" \
+		--eez.attesters "$SIGNER=$att1=$ps1,http://$ATTESTER=$att2=$ps2" "${composing[@]}"
+	ERIGON_PID=$NODE_PID
 }
 
 start_composer() {
-	! rpc "$COMPOSER_RPC" eth_blockNumber '[]' > /dev/null 2>&1 || fail "another node answers on $COMPOSER_RPC"
-	"$ERIGON" --datadir "$COMPOSER_DATADIR" --eez.enabled --eez.l1.rpc "$L1" --eez.l1.poll=1s --eez.sync.l1only=true \
-		"--http.api=eth,debug,eez" --http.port 18645 --nodiscover "${COMPOSER_PORTS[@]}" \
+	local fronts_args
+	read -ra fronts_args <<< "$(fronts "$COMPOSER_RPC")"
+	start_node composer "$COMPOSER_RPC" --datadir "$COMPOSER_DATADIR" --http.port 18645 "${COMPOSER_PORTS[@]}" \
 		--eez.composer --eez.composer.sequencer "http://$COMPOSE_LISTEN" --eez.sequencer.address "$sequencer_address" --eez.composer.name quorum \
-		--eez.composer.l1front 127.0.0.1:18999 --eez.composer.l2front 127.0.0.1:18998 --eez.composer.l2rpc "$COMPOSER_RPC" \
-		--log.console.verbosity=info > "$OUT/composer.log" 2>&1 &
-	COMPOSER_PID=$!
-	for _ in $(seq 120); do
-		kill -0 "$COMPOSER_PID" 2> /dev/null || { tail -30 "$OUT/composer.log"; fail "composer process exited"; }
-		rpc "$COMPOSER_RPC" eth_blockNumber '[]' > /dev/null 2>&1 && return
-		sleep 2
-	done
-	fail "composer process did not start"
+		"${fronts_args[@]}"
+	COMPOSER_PID=$NODE_PID
 }
 
 # The builder discards its blocks until the relay has proposer duties, some
@@ -359,9 +367,9 @@ begun=$(sessions begun) resumed=$(sessions resumed) fallbacks=$(sessions fallbac
 log "eez attester sessions: 1 begun, $resumed resumed, no fallback"
 if [ "$COMPOSER_SEQUENCER_SPLIT" = 1 ]; then
 	built=$(grep -c 'event=eez.composer.block.built' "$OUT/composer.log" || true)
-	rich=$(grep -c 'event=eez.composer.block.built .*kind=sync' "$OUT/composer.log" || true)
+	rich=$(grep -c 'event=eez.composer.block.built .*kind=sync ' "$OUT/composer.log" || true)
 	staged=$(grep -c 'event=eez.composer.outcome.applied .*outcome=staged' "$OUT/composer.log" || true)
-	[ "$rich" -gt 0 ] && [ "$staged" -gt 0 ] || fail "composer process: $built blocks built, $rich rich Sync, $staged staged"
+	[ "$built" -gt "$rich" ] && [ "$rich" -gt 0 ] && [ "$staged" -gt 0 ] || fail "composer process: $built blocks built, $rich rich Sync, $staged staged"
 	log "composer process: $built blocks built, $rich rich Sync, $staged staged"
 fi
 failed=$(grep -cE 'event=eez.composer.bundle.observed .*verdict=(failed|dropped)' "$OUT/erigon.log" || true)

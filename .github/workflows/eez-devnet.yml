@@ -165,7 +165,7 @@ jobs:
         run: kurtosis enclave rm -f "$KURTOSIS_ENCLAVE" || true
 
   quorum:
-    name: quorum (pinned${{ matrix.composer-sequencer-split && ', composer-sequencer split' || '' }})
+    name: quorum (pinned, ${{ matrix.composing }})
     needs: images
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -177,7 +177,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        composer-sequencer-split: [false, true]
+        # split: the composing in an Erigon composer process of its own.
+        composing: [in-process, split]
     steps:
       - name: Check out Erigon
         uses: actions/checkout@v7
@@ -232,7 +233,7 @@ jobs:
           ERIGON: ${{ github.workspace }}/build/bin/erigon
           EEZ: ${{ github.workspace }}/build/bin/eez
           OUT: ${{ github.workspace }}/quorum
-          COMPOSER_SEQUENCER_SPLIT: ${{ matrix.composer-sequencer-split && '1' || '0' }}
+          COMPOSER_SEQUENCER_SPLIT: ${{ matrix.composing == 'split' && '1' || '0' }}
         run: bash eez/tools/devnet/quorum.sh
 
       # The script dumps the enclave on exit; a job timeout skips that.
@@ -245,7 +246,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: eez-quorum${{ matrix.composer-sequencer-split && '-composer-sequencer-split' || '' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: eez-quorum-${{ matrix.composing }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             quorum/*.log
             quorum/*.txt
