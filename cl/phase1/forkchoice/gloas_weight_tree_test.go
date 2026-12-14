@@ -42,6 +42,7 @@ func newGloasWeightTreeTestStore() *ForkChoiceStore {
 	f := &ForkChoiceStore{
 		beaconCfg:      &clparams.MainnetBeaconConfig,
 		latestMessages: newLatestMessagesStore(16),
+		pendingVotes:   make(map[uint64]map[uint64]LatestMessage),
 	}
 	f.justifiedCheckpoint.Store(solid.Checkpoint{})
 	f.gloasWeightTree = newGloasWeightTree(f)
@@ -50,6 +51,7 @@ func newGloasWeightTreeTestStore() *ForkChoiceStore {
 
 func TestPreGloasDoesNotDirtyGloasWeightTree(t *testing.T) {
 	f := newGloasWeightTreeTestStore()
+	f.setTimeWithSlotStartsRun(65 * f.beaconCfg.SecondsPerSlot * 1000)
 
 	att := &solid.Attestation{
 		Data: &solid.AttestationData{
@@ -98,6 +100,7 @@ func TestProcessAttestingIndiciesInvalidatesGloasHeadCacheOnlyForNewMessages(t *
 	cfg.InitializeForkSchedule()
 	f := newGloasWeightTreeTestStore()
 	f.beaconCfg = &cfg
+	f.setTimeWithSlotStartsRun(2 * cfg.SecondsPerSlot * 1000)
 	cachedHead := common.HexToHash("0xbeef")
 	f.headHash = cachedHead
 	f.headPayloadStatus = cltypes.PayloadStatusFull
@@ -124,6 +127,7 @@ func TestProcessAttestingIndiciesKeepsPreGloasHeadCache(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	f := newGloasWeightTreeTestStore()
 	f.beaconCfg = &cfg
+	f.setTimeWithSlotStartsRun(2 * cfg.SecondsPerSlot * 1000)
 	f.headHash = common.HexToHash("0xbeef")
 	f.headPayloadStatus = cltypes.PayloadStatusFull
 	attestation := &solid.Attestation{Data: &solid.AttestationData{
@@ -678,8 +682,11 @@ func TestGloasUpdatesBeforeBaselineAreDropped(t *testing.T) {
 	}
 	store, _, _ := executionHeadFixture(t)
 	f.beaconCfg = store.beaconCfg
+	f.setTimeWithSlotStartsRun(65 * f.beaconCfg.SecondsPerSlot * 1000)
 	f.updateLatestMessages(att, []uint64{1, 2, 3})
 
+	_, has := f.getLatestMessage(2)
+	require.True(t, has)
 	require.Empty(t, f.gloasWeightTree.applied)
 }
 
