@@ -76,7 +76,10 @@ jobs:
 
   notify:
     needs: reorg
-    if: ${{ always() && github.event_name == 'schedule' && (needs.reorg.result == 'failure' || needs.reorg.result == 'cancelled') }}
+    # A job can time out with result 'cancelled' while the workflow is still active.
+    if: >-
+      github.event_name == 'schedule' && !cancelled() &&
+      (needs.reorg.result == 'failure' || needs.reorg.result == 'cancelled')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
