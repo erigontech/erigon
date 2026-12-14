@@ -58,6 +58,11 @@ type pendingBlock struct {
 // silently degrading to incremental).
 var computedAheadCount atomic.Int64
 
+// computeAheadAttempts counts entries to computeBlockFromBAL — a compute-ahead that
+// ran, whether it matched the header, deferred to incremental, or failed. Only tests
+// read it, to assert a block's request was processed (not dropped by its own result).
+var computeAheadAttempts atomic.Int64
+
 // logNpPhases emits the per-block additive newPayload phase breakdown
 // (stage/exec/commit/overlap/gap/residual) for perf attribution.
 var logNpPhases = dbg.EnvBool("NEWPAYLOAD_PHASES", false)
@@ -651,7 +656,40 @@ func (cc *commitmentCalculator) maybeComputeAhead(ctx context.Context, n uint64)
 // per-tx result stream. The root is verified against the block header's stateRoot —
 // a mismatch fails the block. The touched-key set comes wholly from the BAL, never
 // from the cross-block incremental accumulator.
+// balDrivenRoot computes block pb's commitment root wholly from its BAL, with no
+// opinion on the header. It returns the root and an optional own-changeset flush, or
+// ambiguous=true when the base state cannot be resolved from the BAL alone (the caller
+// must fall back to incremental). The header cross-check and publish are the caller's.
+func (cc *commitmentCalculator) balDrivenRoot(ctx context.Context, req *blockRequest, target commitTarget) (rh []byte, flushOwn func() error, ambiguous bool, err error) {
+	vm := state.NewVersionMap(req.bal)
+	vm.SetBaseTxNum(req.firstTxNum)
+	eip161Enabled := req.blockNum != 0 && cc.chainConfig.IsEIP161Enabled(req.blockNum)
+	isAura := cc.chainConfig.Aura != nil
+	base := newMemoAccountReader(cc.asOfReader.dr.StateReaderAt(req.firstTxNum))
+	if ambiguous, err := vm.HasAmbiguousBaseAccount(eip161Enabled, isAura, base); err != nil {
+		return nil, nil, false, fmt.Errorf("BAL-driven compute-ahead block %d: base read: %w", req.blockNum, err)
+	} else if ambiguous {
+		return nil, nil, true, nil
+	}
+	if err := vm.SeedEmptyRemovals(eip161Enabled, isAura, base); err != nil {
+		return nil, nil, false, fmt.Errorf("BAL-driven compute-ahead block %d: %w", req.blockNum, err)
+	}
+	// A block straddling an unfrozen step edge must checkpoint at that edge, else
+	// the step's commitment .kv lags its account/storage .kv. The per-tx BAL lets
+	// compute-ahead do this mid-block.
+	after, err := cc.checkpointStepsFromBAL(ctx, req, vm, base)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	rh, flushOwn, err = cc.computeRootFromBAL(ctx, req, vm, base, after, math.MaxUint32, target)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("BAL-driven compute-ahead block %d: %w", req.blockNum, err)
+	}
+	return rh, flushOwn, false, nil
+}
+
 func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pendingBlock) {
+	computeAheadAttempts.Add(1)
 	req := pb.req
 	br := &blockResult{
 		BlockNum:  req.blockNum,
@@ -664,38 +702,24 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 		cc.dropPendingUpdate(req.blockNum)
 		cc.fail(ctx, br, err)
 	}
-	vm := state.NewVersionMap(req.bal)
-	vm.SetBaseTxNum(req.firstTxNum)
-	eip161Enabled := req.blockNum != 0 && cc.chainConfig.IsEIP161Enabled(req.blockNum)
-	isAura := cc.chainConfig.Aura != nil
-	base := newMemoAccountReader(cc.asOfReader.dr.StateReaderAt(req.firstTxNum))
-	if ambiguous, err := vm.HasAmbiguousBaseAccount(eip161Enabled, isAura, base); err != nil {
-		fail(fmt.Errorf("BAL-driven compute-ahead block %d: base read: %w", req.blockNum, err))
-		return
-	} else if ambiguous {
-		pb.mode = calcModeIncremental
-		return
-	}
-	if err := vm.SeedEmptyRemovals(eip161Enabled, isAura, base); err != nil {
-		fail(fmt.Errorf("BAL-driven compute-ahead block %d: %w", req.blockNum, err))
-		return
-	}
-	// A block straddling an unfrozen step edge must checkpoint at that edge, else
-	// the step's commitment .kv lags its account/storage .kv. The per-tx BAL lets
-	// compute-ahead do this mid-block.
-	after, err := cc.checkpointStepsFromBAL(ctx, req, vm, base)
+	rh, flushOwn, ambiguous, err := cc.balDrivenRoot(ctx, req, targetOf(br))
 	if err != nil {
 		fail(err)
 		return
 	}
-	rh, flushOwn, err := cc.computeRootFromBAL(ctx, req, vm, base, after, math.MaxUint32, targetOf(br))
-	if err != nil {
-		fail(fmt.Errorf("BAL-driven compute-ahead block %d: %w", req.blockNum, err))
+	if ambiguous {
+		pb.mode = calcModeIncremental
 		return
 	}
 	if !bytes.Equal(rh, req.stateRoot[:]) {
-		fail(fmt.Errorf("%w: BAL-driven block %d root %x expected %x",
-			ErrBALMismatch, req.blockNum, rh, req.stateRoot))
+		// The BAL-driven root disagrees with the header, but compute-ahead has no
+		// execution-derived root and so cannot tell a wrong BAL from a wrong header
+		// root. Discard the compute-ahead work and fall back to incremental validation,
+		// which classifies with the precedence-correct error: the incremental root
+		// check reports a wrong trie root, and bal.Process reports a block-access-list
+		// mismatch once execution's finalizing flush lands.
+		cc.doms.GetCommitmentContext().ResetPendingUpdates()
+		pb.mode = calcModeIncremental
 		return
 	}
 	if flushOwn != nil {

@@ -527,18 +527,11 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 				// Non-wrong-root calculator errors (lazy-load / ComputeCommitment)
 				// must not be treated as a wrong-root — that would mark a valid block
 				// bad and unwind valid state. Fail fast, preserving the original error.
-				// A BAL mismatch is the BAL-driven form of a wrong root and travels the
-				// same path, but keeps its own type so it classifies as an access-list
-				// mismatch, not a generic state-root error.
-				balMismatch := errors.Is(cr.err, ErrBALMismatch)
-				if !errors.Is(cr.err, ErrWrongTrieRoot) && !balMismatch {
+				if !errors.Is(cr.err, ErrWrongTrieRoot) {
 					return fmt.Errorf("[%s] commitment: %w", pe.logPrefix, cr.err)
 				}
 				pe.logWrongTrieRoot(fmt.Sprintf("[%s] Wrong trie root of block %d: %x (%v)",
 					pe.logPrefix, cr.blockNum, cr.rootHash, cr.err))
-				if balMismatch {
-					return fmt.Errorf("%w, block=%d", ErrBALMismatch, cr.blockNum)
-				}
 				return fmt.Errorf("%w, block=%d", ErrWrongTrieRoot, cr.blockNum)
 			}
 			pe.txExecutor.lastCommittedBlockNum.Store(cr.blockNum)
@@ -563,16 +556,8 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 			if err == nil {
 				return
 			}
-			// A BAL mismatch is the BAL-driven form of a wrong root (the access list does
-			// not reproduce the header), so it travels the same deferred path below rather
-			// than finalizing eagerly: a compute-ahead verdict arrives before the block is
-			// applied, and cancelling then would leave the executor mid-block. The only
-			// difference is priority: serially a block is validated before its root is
-			// computed, so this block-level verdict outranks a generic commit wrong-root and
-			// is recorded with exec weight.
-			balMismatch := errors.Is(err, ErrBALMismatch)
-			fail.consider(cr.blockNum, cr.blockHash, balMismatch, err)
-			if !errors.Is(err, ErrWrongTrieRoot) && !balMismatch {
+			fail.consider(cr.blockNum, cr.blockHash, false, err)
+			if !errors.Is(err, ErrWrongTrieRoot) {
 				// Infra fault: do NOT bare-return — that kills the apply loop while the
 				// exec loop may be blocked on a mustDeliver send, wedging shutdown.
 				// Record + cancel + keep draining; fail.err surfaces at channel close.
@@ -712,10 +697,9 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					balBuilder = nil
 					// A seed violation (execution diverged from a listed BAL value on a path the
 					// computed-BAL hash cannot see) is an authoritative exec verdict for this block.
-					// Surface it before the finalized skip so it supersedes a concurrent commit
-					// wrong-root: the committer's BAL-driven compute-ahead can fail the root and
-					// finalize the block before the apply handler runs bal.Process, which would
-					// otherwise hide the specific divergence behind a generic wrong-trie-root.
+					// bal.Process below reports it too; surfacing it here before the finalized skip
+					// covers the case where an earlier block's failure already finalized the loop,
+					// so bal.Process would be skipped and the specific divergence lost.
 					if svErr := bal.SeedViolationError(applyResult.TxIO, applyResult.BlockNum, applyResult.BlockHash, pe.logger); svErr != nil {
 						fail.consider(applyResult.BlockNum, applyResult.BlockHash, true, svErr)
 						appliedBlocks[applyResult.BlockNum] = struct{}{}

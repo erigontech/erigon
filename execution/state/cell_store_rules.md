@@ -556,11 +556,16 @@ tests only for genuine gaps. Representative existing coverage per rule:
     value (a cell written more than once within a tx), so only the complete flush marks a violation.
   - **The commitment computed ahead from the BAL** (`committer.go` `computeBlockFromBAL`) — in
     BAL-driven mode the committer builds the state root *from the access list* before execution
-    finishes. A root that does not match the header means the access list does not reproduce the
-    block, which is itself a block access list mismatch — the same verdict a divergence would reach
-    through execution, found earlier. It is reported as such (`ErrBALMismatch`), not as a generic
-    wrong trie root, and carries the priority of a block-level verdict: serially a block is validated
-    before its root is computed, so this mismatch outranks a generic commit wrong-root.
+    finishes. A root that does not match the header is ambiguous: it is either a wrong BAL or a wrong
+    header root, and compute-ahead has no execution-derived root to tell them apart. So it does not
+    classify the error itself — it declines to publish ahead and falls back to incremental
+    validation, where the authoritative checks run once execution finishes: the incremental root
+    check reports a wrong trie root, and the seed-violation notice surfaces a block access list
+    mismatch for a listed value execution did not reproduce. Which error a rejected block reports is
+    specified separately as a precedence lattice (serial order as a precedence value, independent of
+    when a check runs) in
+    [`../stagedsync/block_validation_errors.md`](../stagedsync/block_validation_errors.md); the
+    seed violation is its P2b check and takes precedence over the P3 wrong-trie-root.
 
   So the listed seed is never legitimately overwritten; keeping it immutable means a divergent tx
   does not corrupt the value downstream txs read — they keep reading the authoritative BAL value

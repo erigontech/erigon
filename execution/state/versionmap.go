@@ -1181,6 +1181,17 @@ func (vm *VersionMap) markSeedViolation(addr accounts.Address, path AccountPath,
 	}
 }
 
+// recordSeedDivergence marks a seed violation (spec:R16/P2b) when an authoritative write's value
+// diverges from the BAL seed cell it bound to. A seed-bound write reaches its authoritative state
+// by two routes: a finalize Done flushCell, or — when an estimate flush bound it to the seed and
+// dropped its value — the Done seal in markCell. Both call here so the divergence is caught on the
+// route the write actually takes, not only the one the flush happens to use.
+func recordSeedDivergence[T any](vm *VersionMap, addr accounts.Address, path AccountPath, txIdx int, cell *WriteCell[T], writeVal T, eq func(a, b T) bool) {
+	if cell != nil && cell.seeded() && !eq(cell.Value, writeVal) {
+		vm.markSeedViolation(addr, path, txIdx)
+	}
+}
+
 // SeedViolation reports whether an authoritative write diverged from a listed access-list value,
 // returning the implicated address, path and tx index.
 func (vm *VersionMap) SeedViolation() (accounts.Address, AccountPath, int, bool) {
@@ -2097,7 +2108,8 @@ func flushCell[T any](vm *VersionMap, e *AccountEntry, cells *cellStore[T], addr
 	// from TxOut (balance/nonce/storage); code/codeHash/selfDestruct resolve from this floor cell,
 	// so the hash cannot see them. An authoritative (Done) divergence is therefore recorded as a
 	// seed violation for block validation to reject; an intermediate estimate may carry a not-yet-
-	// final value, so only the complete flush marks a violation.
+	// final value, so only the complete flush marks a violation. A seed-bound write that an estimate
+	// flush dropped here reaches Done through markCell, which records the same divergence.
 	if ci, ok := cells.Get(vw.Version.TxIndex); ok && ci.seeded() && !eq(ci.Value, vw.Val) {
 		if flag == FlagDone {
 			vm.markSeedViolation(addr, path, vw.Version.TxIndex)
@@ -2334,22 +2346,22 @@ func (vm *VersionMap) markWrites(writes *WriteSet, flag statusFlag, isFeeRecipie
 	}
 	m := cellMarks{vm: vm, flag: flag, fee: isFeeRecipient}
 	for addr, vw := range writes.accountValues {
-		markCell(&m, addr, vw)
+		markCell(&m, addr, vw, eqAccountValues)
 	}
 	for addr, vw := range writes.balance {
-		markCell(&m, addr, vw)
+		markCell(&m, addr, vw, eqUint256)
 	}
 	for addr, vw := range writes.nonce {
-		markCell(&m, addr, vw)
+		markCell(&m, addr, vw, eqUint64)
 	}
 	for addr, vw := range writes.code {
-		markCell(&m, addr, vw)
+		markCell(&m, addr, vw, eqCode)
 	}
 	for addr, vw := range writes.codeHash {
-		markCell(&m, addr, vw)
+		markCell(&m, addr, vw, eqCodeHash)
 	}
 	for addr, vw := range writes.codeSize {
-		markCell(&m, addr, vw)
+		markCell(&m, addr, vw, eqInt)
 	}
 	for addr, inner := range writes.storage {
 		for _, vw := range inner {
@@ -2358,7 +2370,7 @@ func (vm *VersionMap) markWrites(writes *WriteSet, flag statusFlag, isFeeRecipie
 			if vm.HasBAL && vw.valStatus == ValueUnchanged {
 				continue
 			}
-			markCell(&m, addr, vw)
+			markCell(&m, addr, vw, eqUint256)
 		}
 	}
 	for addr := range m.locked {
@@ -2366,7 +2378,10 @@ func (vm *VersionMap) markWrites(writes *WriteSet, flag statusFlag, isFeeRecipie
 	}
 }
 
-func markCell[T any](m *cellMarks, addr accounts.Address, vw *VersionedWrite[T]) {
+func markCell[T any](m *cellMarks, addr accounts.Address, vw *VersionedWrite[T], eq func(a, b T) bool) {
+	if m.flag == FlagDone {
+		recordSeedDivergence(m.vm, addr, vw.Path, vw.Version.TxIndex, vw.cell, vw.Val, eq)
+	}
 	if m.fee != nil && m.fee(addr) {
 		return
 	}
