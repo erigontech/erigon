@@ -89,7 +89,8 @@ type Request struct {
 // framePosition is how far the client got in one sequencer process's
 // numbering of this process's frames.
 type framePosition struct {
-	sequencer *Instance
+	// sequencer is zero before the first welcome: instances are hashes.
+	sequencer Instance
 	numbering uint64
 	// through is the last sequence number taken.
 	through uint64
@@ -101,16 +102,16 @@ type framePosition struct {
 func (p *framePosition) follow(sequencer Instance, numbering uint64) string {
 	var reason string
 	switch {
-	case p.sequencer == nil:
-	case *p.sequencer != sequencer:
-		reason = fmt.Sprintf("sequencer process %s took the place of %s", sequencer, *p.sequencer)
+	case p.sequencer == Instance{}:
+	case p.sequencer != sequencer:
+		reason = fmt.Sprintf("sequencer process %s took the place of %s", sequencer, p.sequencer)
 	case p.numbering != numbering:
 		reason = fmt.Sprintf("sequencer process %s numbers this process's frames afresh in numbering %d; frames of numbering %d after %d are lost",
 			sequencer, numbering, p.numbering, p.through)
 	default:
 		return ""
 	}
-	*p = framePosition{sequencer: &sequencer, numbering: numbering}
+	*p = framePosition{sequencer: sequencer, numbering: numbering}
 	return reason
 }
 
@@ -175,13 +176,6 @@ func (c *Client) Instance() Instance { return c.instance }
 // Close closes the connection.
 func (c *Client) Close() error { return c.conn.Close() }
 
-// ended is how one subscription ended.
-type ended struct {
-	err error
-	// welcomed reports a subscription the sequencer welcomed.
-	welcomed bool
-}
-
 // Follow feeds the sequencer's verified heads to heads, its tickets to
 // newest, each in place of the one not taken, and its outcome and dispose
 // frames to requests, each once, and subscribes again after every lost
@@ -191,20 +185,20 @@ func (c *Client) Follow(ctx context.Context, heads chan<- *seqsig.VerifiedHead, 
 	var position framePosition
 	retry := reconnectMin
 	for {
-		e := c.subscribe(ctx, heads, requests, newest, &position)
-		c.welcomed.Store(false)
+		err := c.subscribe(ctx, heads, requests, newest, &position)
+		welcomed := c.welcomed.Swap(false)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if errors.Is(e.err, ErrRefused) {
-			c.logger.Error("[eez] the sequencer refused this composer", "event", "eez.composer.sequencer.refused", "target", c.target, "err", e.err)
-			return e.err
+		if errors.Is(err, ErrRefused) {
+			c.logger.Error("[eez] the sequencer refused this composer", "event", "eez.composer.sequencer.refused", "target", c.target, "err", err)
+			return err
 		}
-		if e.welcomed {
+		if welcomed {
 			retry = reconnectMin
 		}
 		c.logger.Warn("[eez] no subscription to the sequencer, retrying", "event", "eez.composer.sequencer.disconnected",
-			"target", c.target, "err", e.err, "retryIn", retry)
+			"target", c.target, "err", err, "retryIn", retry)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -217,27 +211,28 @@ func (c *Client) Follow(ctx context.Context, heads chan<- *seqsig.VerifiedHead, 
 	}
 }
 
-// subscribe runs one subscription, from the welcome until it ends.
-func (c *Client) subscribe(ctx context.Context, heads chan<- *seqsig.VerifiedHead, requests chan<- Request, newest *NewestTicket, position *framePosition) ended {
+// subscribe runs one subscription, from the welcome until it ends, and
+// returns why it ended; welcomed is set while it is past the welcome.
+func (c *Client) subscribe(ctx context.Context, heads chan<- *seqsig.VerifiedHead, requests chan<- Request, newest *NewestTicket, position *framePosition) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	r := c.config.Request(c.secret)
 	r.Name = c.name
 	stream, err := c.rpc.Subscribe(ctx, r)
 	if err != nil {
-		return ended{err: refusedErr(err)}
+		return refusedErr(err)
 	}
 	first, err := stream.Recv()
 	if err != nil {
-		return ended{err: refusedErr(err)}
+		return refusedErr(err)
 	}
 	sequencer, numbering, err := c.checkWelcome(first)
 	if err != nil {
-		return ended{err: err}
+		return err
 	}
 	if reason := position.follow(sequencer, numbering); reason != "" {
 		if !send(ctx, requests, Request{Restarted: reason}) {
-			return ended{err: ctx.Err()}
+			return ctx.Err()
 		}
 	}
 	c.welcomed.Store(true)
@@ -246,24 +241,24 @@ func (c *Client) subscribe(ctx context.Context, heads chan<- *seqsig.VerifiedHea
 	for {
 		f, err := stream.Recv()
 		if err != nil {
-			return ended{err: refusedErr(err), welcomed: true}
+			return refusedErr(err)
 		}
 		if f.GetRollupId() != c.config.RollupID {
-			return ended{err: fmt.Errorf("a frame for rollup %d", f.GetRollupId()), welcomed: true}
+			return fmt.Errorf("a frame for rollup %d", f.GetRollupId())
 		}
 		switch k := f.GetKind().(type) {
 		case *composepb.Frame_Head:
 			c.head(k.Head, heads)
 		case *composepb.Frame_Ticket:
-			c.handOver(sequencer, k.Ticket, time.Now(), newest)
+			c.handOver(sequencer, k.Ticket, newest)
 		case *composepb.Frame_Outcome, *composepb.Frame_Dispose:
 			if err := c.take(ctx, f, position, requests); err != nil {
-				return ended{err: err, welcomed: true}
+				return err
 			}
 		case *composepb.Frame_Welcome:
-			return ended{err: errors.New("a second welcome"), welcomed: true}
+			return errors.New("a second welcome")
 		default:
-			return ended{err: errors.New("a frame without a kind"), welcomed: true}
+			return errors.New("a frame without a kind")
 		}
 	}
 }
@@ -295,17 +290,11 @@ func (c *Client) checkWelcome(f *composepb.Frame) (Instance, uint64, error) {
 	}
 	copy(instance[:], w.GetInstance())
 	copy(sequencer[:], w.GetSequencer())
-	var m []Mismatch
-	for _, x := range []*Mismatch{
+	if m := mismatches(
 		mismatch("version", uint32(Version), w.GetVersion()),
 		mismatch("rollup_id", c.config.RollupID, f.GetRollupId()),
 		mismatch("sequencer", c.sequencer, sequencer),
-	} {
-		if x != nil {
-			m = append(m, *x)
-		}
-	}
-	if len(m) > 0 {
+	); len(m) > 0 {
 		return Instance{}, 0, fmt.Errorf("%w: welcomed with %s", ErrRefused, Describe(m))
 	}
 	return instance, w.GetNumbering(), nil
@@ -332,10 +321,11 @@ func (c *Client) head(enc []byte, heads chan<- *seqsig.VerifiedHead) {
 	}
 }
 
-// handOver puts t, a ticket of sequencer process sequencer received at
-// received, in newest, logging the ticket it supersedes; a malformed one is
-// dropped, logged.
-func (c *Client) handOver(sequencer Instance, t *composepb.Ticket, received time.Time, newest *NewestTicket) {
+// handOver puts t, a ticket of sequencer process sequencer received now,
+// in newest, logging the ticket it supersedes; a malformed one is dropped,
+// logged.
+func (c *Client) handOver(sequencer Instance, t *composepb.Ticket, newest *NewestTicket) {
+	received := time.Now()
 	if t.Id == nil || t.TimeLeftMs == nil || t.Timestamp == nil || len(t.GetParent().GetHash()) != length.Hash || t.GetKind() == nil {
 		c.logger.Warn("[eez] malformed ticket dropped", "event", "eez.composer.ticket.malformed", "target", c.target, "id", t.GetId())
 		return
@@ -352,10 +342,10 @@ func (c *Client) handOver(sequencer Instance, t *composepb.Ticket, received time
 // A malformed frame is skipped, logged.
 func (c *Client) take(ctx context.Context, f *composepb.Frame, position *framePosition, requests chan<- Request) error {
 	seq := f.GetSeq()
-	if f.Seq == nil || seq == 0 {
+	if seq == 0 {
 		return fmt.Errorf("an outcome or dispose frame numbered %v, not from 1", f.Seq)
 	}
-	n := FrameNumber{Sequencer: *position.sequencer, Numbering: position.numbering, Seq: seq}
+	n := FrameNumber{Sequencer: position.sequencer, Numbering: position.numbering, Seq: seq}
 	switch {
 	case seq <= position.through:
 		if seq == position.through && !send(ctx, requests, Request{Frame: n, Resent: true}) {
