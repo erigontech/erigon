@@ -217,6 +217,29 @@ var DownloaderResidencyViewHolders = Translation{
 	},
 }
 
+// KvErrDomainUnreadable is the recorded translation of 3 rules into
+// db/kv/kv_interface.go, ErrDomainUnreadable.
+//
+// Rules carried:
+//   - Lookup.a_disposition_never_answers_absent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_private_holding_still_reads, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readAnswer, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/db/kv.ErrDomainUnreadable].
+//
+// Code hash 2c8227a6f7ab752f; the profile that produced this record does not describe it.
+var KvErrDomainUnreadable = Translation{
+	File:     "db/kv/kv_interface.go",
+	Decl:     "ErrDomainUnreadable",
+	Hash:     "2c8227a6f7ab752f",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_a_disposition_never_answers_absent,
+		Lookup_a_private_holding_still_reads,
+		Lookup_readAnswer,
+	},
+}
+
 // KvStepLastTxNum is the recorded translation of 5 rules into
 // db/kv/kv_interface.go, Step.LastTxNum.
 //
@@ -818,7 +841,53 @@ var StateDomainRoTxFirstStepNotInFiles = Translation{
 	},
 }
 
-// StateDomainRoTxGetLatest is the recorded translation of 4 rules into
+// StateDomainRoTxGetAsOf is the recorded translation of 3 rules into
+// db/state/domain.go, DomainRoTx.GetAsOf.
+//
+// Rules carried:
+//   - Lookup.a_disposition_never_answers_absent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_private_holding_still_reads, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readAnswer, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/db/state.DomainRoTx.GetAsOf].
+//
+// Code hash 68c1db5973cfc5a4; a test runs it.
+var StateDomainRoTxGetAsOf = Translation{
+	File:     "db/state/domain.go",
+	Decl:     "DomainRoTx.GetAsOf",
+	Hash:     "68c1db5973cfc5a4",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_disposition_never_answers_absent,
+		Lookup_a_private_holding_still_reads,
+		Lookup_readAnswer,
+	},
+}
+
+// StateDomainRoTxGetLatestValSize is the recorded translation of 3 rules
+// into db/state/domain.go, DomainRoTx.GetLatestValSize.
+//
+// Rules carried:
+//   - Lookup.a_disposition_never_answers_absent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_private_holding_still_reads, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readAnswer, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/db/state.DomainRoTx.GetLatestValSize].
+//
+// Code hash a111edba0a85a7f4; a test runs it.
+var StateDomainRoTxGetLatestValSize = Translation{
+	File:     "db/state/domain.go",
+	Decl:     "DomainRoTx.GetLatestValSize",
+	Hash:     "a111edba0a85a7f4",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_disposition_never_answers_absent,
+		Lookup_a_private_holding_still_reads,
+		Lookup_readAnswer,
+	},
+}
+
+// StateDomainRoTxGetLatest is the recorded translation of 7 rules into
 // db/state/domain.go, DomainRoTx.getLatest.
 //
 // Rules carried:
@@ -826,18 +895,24 @@ var StateDomainRoTxFirstStepNotInFiles = Translation{
 //   - Coordinates.answeredByWritable, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.lastCovered, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.the_handover_is_total_and_disjoint, in spec/lean/Storage/Coordinates.lean
+//   - Lookup.a_disposition_never_answers_absent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_private_holding_still_reads, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readAnswer, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 6ecb222f01fd97c9; a test runs it.
+// Code hash 10ee3603a0a8cfed; a test runs it.
 var StateDomainRoTxGetLatest = Translation{
 	File:     "db/state/domain.go",
 	Decl:     "DomainRoTx.getLatest",
-	Hash:     "6ecb222f01fd97c9",
+	Hash:     "10ee3603a0a8cfed",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_answeredByFiles,
 		Coordinates_answeredByWritable,
 		Coordinates_lastCovered,
 		Coordinates_the_handover_is_total_and_disjoint,
+		Lookup_a_disposition_never_answers_absent,
+		Lookup_a_private_holding_still_reads,
+		Lookup_readAnswer,
 	},
 }
 
@@ -923,6 +998,27 @@ var StateDomainRoTxPushDBCursors = Translation{
 		Coordinates_a_mid_step_end_straddles_its_step,
 		Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
 		Coordinates_coverageOf,
+	},
+}
+
+// ExecctxSharedDomainsResolvePrevVal is the recorded translation of 3 rules
+// into db/state/execctx/domain_shared.go, SharedDomains.resolvePrevVal.
+//
+// Rules carried:
+//   - Lookup.a_disposition_never_answers_absent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_private_holding_still_reads, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readAnswer, in spec/lean/Archival/Lookup.lean
+//
+// Code hash b02035523f36db13; a test runs it.
+var ExecctxSharedDomainsResolvePrevVal = Translation{
+	File:     "db/state/execctx/domain_shared.go",
+	Decl:     "SharedDomains.resolvePrevVal",
+	Hash:     "b02035523f36db13",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_a_disposition_never_answers_absent,
+		Lookup_a_private_holding_still_reads,
+		Lookup_readAnswer,
 	},
 }
 

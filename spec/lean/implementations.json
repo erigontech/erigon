@@ -98,6 +98,21 @@
   },
   {
     "file": "db/kv/kv_interface.go",
+    "decl": "ErrDomainUnreadable",
+    "rules": [
+      "Lookup.a_disposition_never_answers_absent",
+      "Lookup.a_private_holding_still_reads",
+      "Lookup.readAnswer"
+    ],
+    "hash": "2c8227a6f7ab752f",
+    "evidence": "unmeasured",
+    "tags": [
+      "Lookup.a_disposition_never_answers_absent",
+      "Lookup.readAnswer"
+    ]
+  },
+  {
+    "file": "db/kv/kv_interface.go",
     "decl": "Step.LastTxNum",
     "rules": [
       "Coordinates.firstTxNum",
@@ -409,14 +424,39 @@
   },
   {
     "file": "db/state/domain.go",
+    "decl": "DomainRoTx.GetAsOf",
+    "rules": [
+      "Lookup.a_disposition_never_answers_absent",
+      "Lookup.a_private_holding_still_reads",
+      "Lookup.readAnswer"
+    ],
+    "hash": "68c1db5973cfc5a4",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/domain.go",
+    "decl": "DomainRoTx.GetLatestValSize",
+    "rules": [
+      "Lookup.a_disposition_never_answers_absent",
+      "Lookup.a_private_holding_still_reads",
+      "Lookup.readAnswer"
+    ],
+    "hash": "a111edba0a85a7f4",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/domain.go",
     "decl": "DomainRoTx.getLatest",
     "rules": [
       "Coordinates.answeredByFiles",
       "Coordinates.answeredByWritable",
       "Coordinates.lastCovered",
-      "Coordinates.the_handover_is_total_and_disjoint"
+      "Coordinates.the_handover_is_total_and_disjoint",
+      "Lookup.a_disposition_never_answers_absent",
+      "Lookup.a_private_holding_still_reads",
+      "Lookup.readAnswer"
     ],
-    "hash": "6ecb222f01fd97c9",
+    "hash": "10ee3603a0a8cfed",
     "evidence": "exercised"
   },
   {
@@ -461,6 +501,17 @@
       "Coordinates.coverageOf"
     ],
     "hash": "c124a36dec84d049",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/execctx/domain_shared.go",
+    "decl": "SharedDomains.resolvePrevVal",
+    "rules": [
+      "Lookup.a_disposition_never_answers_absent",
+      "Lookup.a_private_holding_still_reads",
+      "Lookup.readAnswer"
+    ],
+    "hash": "b02035523f36db13",
     "evidence": "exercised"
   },
   {

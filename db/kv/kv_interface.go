@@ -919,6 +919,15 @@ var ErrPrefetchIncomplete = errors.New("batch prefetch stopped with lookups pend
 // a miss and fall through to their backing transaction; every other reader error stays fatal.
 var ErrInMemHistoryDisabled = errors.New("GetAsOf called on TemporalMemBatch with inMemHistoryReads disabled")
 
+// spec:Lookup.readAnswer
+// spec:Lookup.a_disposition_never_answers_absent
+//
+// ErrDomainUnreadable is returned by a read of a domain this node does not
+// hold. Such a domain loads no files, so nothing here consulted the chain and
+// a not-found answer would be a claim the node is not entitled to make. A
+// write whose get-before-put hits it has nowhere to land and is dropped.
+var ErrDomainUnreadable = errors.New("domain not held on this node")
+
 type nonBlockingAcquireKey struct{}
 
 // WithNonBlockingAcquire tags ctx to request fail-fast semaphore acquisition in BeginRo.

@@ -1974,14 +1974,18 @@ func (sd *SharedDomains) domainPut(domain kv.Domain, roTx kv.TemporalTx, k, v []
 
 // resolvePrevVal runs DomainPut's shared prologue: touches ks for the
 // commitment fold, and resolves prevVal via GetLatest when the caller didn't
-// supply it.
-func (sd *SharedDomains) resolvePrevVal(domain kv.Domain, roTx kv.TemporalTx, k []byte, ks string, v, prevVal []byte) ([]byte, error) {
+// supply it. A role this node does not hold reads back unreadable, which here
+// means no previous value was recorded: such a domain keeps no history for a
+// prevVal to join, while the write itself still serves in-batch readers.
+func (sd *SharedDomains) resolvePrevVal(domain kv.Domain, roTx kv.TemporalTx, k []byte, ks string, v, prevVal []byte) (_ []byte, err error) {
 	if !sd.disableInlineTouchKey {
 		sd.sdCtx.TouchKey(domain, ks, v)
 	}
 	if prevVal == nil {
-		var err error
 		prevVal, _, err = sd.GetLatest(domain, roTx, k)
+		if errors.Is(err, kv.ErrDomainUnreadable) {
+			return nil, nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1996,16 +2000,9 @@ func (sd *SharedDomains) resolvePrevVal(domain kv.Domain, roTx kv.TemporalTx, k 
 //   - if `val == nil` it will call DomainDel
 func (sd *SharedDomains) DomainDel(domain kv.Domain, tx kv.TemporalTx, k []byte, txNum uint64, prevVal []byte) error {
 	ks := string(k)
-	if !sd.disableInlineTouchKey {
-		sd.sdCtx.TouchKey(domain, ks, nil)
-	}
-
-	if prevVal == nil {
-		var err error
-		prevVal, _, err = sd.GetLatest(domain, tx, k)
-		if err != nil {
-			return err
-		}
+	prevVal, err := sd.resolvePrevVal(domain, tx, k, ks, nil, prevVal)
+	if err != nil {
+		return err
 	}
 
 	// Deleting an account cascades to its storage and code — run before the

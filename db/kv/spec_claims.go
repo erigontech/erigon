@@ -37,6 +37,12 @@ var _ = traced.Coordinates_lastTxNum
 var _ = traced.Coordinates_lastTxNum_is_before_next_first
 var _ = traced.Coordinates_stepOf
 var _ = traced.Coordinates_step_contains_its_txNums
+var _ = traced.Lookup_a_disposition_never_answers_absent
+var _ = traced.Lookup_a_private_holding_still_reads
+var _ = traced.Lookup_readAnswer
+
+// Lookup.a_disposition_never_answers_absent, Lookup.a_private_holding_still_reads, Lookup.readAnswer
+var _ = ErrDomainUnreadable
 
 // Coordinates.firstTxNum, Coordinates.lastTxNum, Coordinates.lastTxNum_is_before_next_first, Coordinates.stepOf, Coordinates.step_contains_its_txNums
 var _ = Step.LastTxNum

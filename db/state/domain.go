@@ -1945,7 +1945,7 @@ func (dt *DomainRoTx) getLatestFromFilesValSize(k []byte, maxTxNum uint64) (size
 
 func (dt *DomainRoTx) GetLatestValSize(key []byte, roTx kv.Tx) (size int, found bool, err error) {
 	if !dt.d.Enabled {
-		return 0, false, nil
+		return 0, false, kv.ErrDomainUnreadable
 	}
 	v, _, found, err := dt.getLatestFromDb(key, roTx, kv.NoStepBound)
 	if err != nil {
@@ -1982,7 +1982,7 @@ func (dt *DomainRoTx) HistoryCoverageStart() uint64 {
 // historical value based only on static files, roTx will not be used.
 func (dt *DomainRoTx) GetAsOf(key []byte, txNum uint64, roTx kv.Tx) ([]byte, bool, error) {
 	if !dt.d.Enabled {
-		return nil, false, nil
+		return nil, false, kv.ErrDomainUnreadable
 	}
 
 	v, hOk, err := dt.ht.HistorySeek(key, txNum, roTx)
@@ -2173,7 +2173,7 @@ func (dt *DomainRoTx) GetLatest(key []byte, roTx kv.Tx) ([]byte, kv.Step, bool, 
 
 func (dt *DomainRoTx) getLatest(key []byte, roTx kv.Tx, opts kv.GetLatestOptions) ([]byte, kv.Step, bool, error) {
 	if !dt.d.Enabled {
-		return nil, 0, false, nil
+		return nil, 0, false, kv.ErrDomainUnreadable
 	}
 	metrics, start := opts.Metrics()
 	maxStep := opts.MaxStep()
