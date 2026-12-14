@@ -272,8 +272,8 @@ func (api *APIImpl) fillHeadBlock(ctx context.Context, hash common.Hash, blockNu
 		if head := api.cachedHeadBlock(fullTx, hash); head != nil {
 			return head, nil
 		}
-		tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
-		if err != nil {
+		tx, err := api.beginFillTx(ctx)
+		if tx == nil || err != nil {
 			return nil, err
 		}
 		defer tx.Rollback()

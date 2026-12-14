@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
+
+	"github.com/erigontech/erigon/db/kv"
 )
 
 // sharedFillTimeout bounds a shared fill, which no caller can cancel: a stalled fill would hold its
@@ -58,6 +60,17 @@ func sharedFill[T any](ctx context.Context, group *singleflight.Group, key strin
 	case <-ctx.Done():
 		return zero, ctx.Err()
 	}
+}
+
+// beginFillTx opens the read tx of a shared fill. The callers of a fill wait for it while each holds
+// a read tx, so the fill must not wait for a read tx slot: with none free it returns no tx, and the
+// callers read with their own.
+func (api *APIImpl) beginFillTx(ctx context.Context) (kv.TemporalTx, error) {
+	tx, err := api.filters.BeginTemporalRoWithOverlay(kv.WithNonBlockingAcquire(ctx), api.db)
+	if errors.Is(err, kv.ErrReadTxLimitExceeded) {
+		return nil, nil
+	}
+	return tx, err
 }
 
 type fillPanic struct {

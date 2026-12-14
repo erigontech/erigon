@@ -311,8 +311,8 @@ func (api *APIImpl) loadHeadLogs(ctx context.Context, blockNum uint64, hash comm
 		if prev := api.headLogs.Load(); prev != nil && prev.hash == hash {
 			return prev, nil
 		}
-		tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
-		if err != nil {
+		tx, err := api.beginFillTx(ctx)
+		if tx == nil || err != nil {
 			return nil, err
 		}
 		defer tx.Rollback()
