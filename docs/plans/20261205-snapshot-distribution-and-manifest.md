@@ -631,7 +631,8 @@ ranges that are checked against the piece layer of the same root.
 
 ## 12. Capability extensions
 
-**Release 1 scope.** This replaces § 11 item 9's two-set reading. There are not two kinds of
+**Release 1 scope — the model has to be in place for the roles we already ship, and a basic Otto
+operation has to work against it (N7).** This replaces § 11 item 9's two-set reading. There are not two kinds of
 distributed data with two trust models; there is one namespace, and core is the grant at the top
 of it.
 
@@ -970,29 +971,36 @@ job, and waits on the segment-proof scheme (N6).
 
 ### N7 — Capability extensions in the cut
 
-§ 12 is release-1 scope, but only its **format and namespace decisions** have to be in the cut;
-the consumers do not.
+The model of § 12 has to be **in place for the roles we already ship**, and a basic Otto
+operation has to work against it, before release 1. Reserving format room is not enough.
 
-Must be in release 1, because each is a migration afterwards:
+In dependency order:
 
-- `auxiliary` does not ship as a section of `ChainTomlV2`. Under strict parsing its presence
-  forces every core reader to carry the schema, and removing it later is a breaking format change
-  with no quorum to authorise it.
-- An extension's files are carried in their own manifest document, named by the capability
-  segment that grants them.
-- `/snapshot/advertise/<ext>` and `/snapshot/attest/<ext>` are reserved as narrowings, so a grant
-  written now does not have to be reissued to mean what it will mean later.
-- An extension is carried, verified and served from its name, root and hashes alone (§ 12.5), so
-  a later extension needs no entry in a compiled table and no new binary.
+1. **The read answer** (§ 12.9). A role the node does not hold must read `unreadable`, not
+   `absent`. Everything else rests on this: with `Enabled: false` the domain read path returns
+   `found=false` and a nil error, so an extension that has not arrived is indistinguishable from
+   a chain where the value never existed. Nothing below can be wired safely first.
+2. **Need as a runtime interface.** Callable by an embedded consumer while the node runs, with
+   progress a consumer can read — backfilling, caught up, cannot be satisfied past here
+   (§ 12.5, § 12.6). Not a launch flag; `kvcfg.PersistReceipts` is an example of a declaration,
+   not the shape of the mechanism.
+3. **Carriage and grants.** `auxiliary` out of `ChainTomlV2`; an extension's files in their own
+   document; `/snapshot/advertise/<ext>` and `/snapshot/attest/<ext>` reserved as narrowings.
+   These are the migration-afterwards items — free now, needing the absent breaking-format quorum
+   once v2 ships.
+4. **The two worked examples**, as extensions rather than as special cases: `rcache`, and the
+   `logaddrs` / `logtopics` / `tracesfrom` / `tracesto` group. They fail differently, which is the
+   point of using both — one is domain-shaped with an existing (hard) declaration, the other
+   index-shaped with none.
+5. **A basic Otto operation end to end** over one of them. Proposed exit: a log query answered
+   from the index extension on a node configured for it, and correctly reported as unreadable
+   rather than empty on a node that is not. That is the acceptance test for the whole chain
+   above; the format decisions alone cannot demonstrate it.
 
-Can follow the cut:
-
-- The need interface itself, and the two worked examples (`rcache`, the log/trace indices).
-- Pointing the phase-1 gate at declared need rather than at the peer's offer.
-
-Blocked on, and not by itself a format question: the read answer of § 12.9. Until a role the node
-does not hold reads `unreadable` rather than `absent`, need cannot be mutable at runtime, so the
-examples cannot be wired even though the format is settled.
+Otto consumes this rather than contributing it, so the interface has to land on the reference
+branch before Otto can exercise it. The § 12.7 window is not exercised by these two examples —
+their supplier set is the publisher population and they have no expiry — so bounded availability
+stays a model decision, tested by the first extension that actually has a window.
 
 ### Owned by other tracks
 
