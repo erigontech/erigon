@@ -3,12 +3,36 @@ package dbg
 import (
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 var Exec0Split = EnvBool("EXEC0_SPLIT", false)
+
+var exec0PruneAt = func() (r []float64) {
+	for s := range strings.SplitSeq(os.Getenv("EXEC0_PRUNE_AT"), ",") {
+		if v, err := strconv.ParseFloat(s, 64); err == nil {
+			r = append(r, v)
+		}
+	}
+	return r
+}()
+
+// Exec0SkipPrune postpones prune until the DB holds the next number of steps in EXEC0_PRUNE_AT="4,10,30".
+// After the last one every cycle prunes.
+func Exec0SkipPrune(steps float64) bool {
+	if len(exec0PruneAt) == 0 {
+		return false
+	}
+	if steps < exec0PruneAt[0] {
+		return true
+	}
+	exec0PruneAt = exec0PruneAt[1:]
+	return false
+}
 
 // Accumulated by the commitment calculator during one cycle, in ns.
 var Exec0FoldFinal, Exec0FoldEdge, Exec0FoldEdgeN, Exec0Gas, Exec0Txs atomic.Int64

@@ -182,8 +182,10 @@ func (pe *PipelineExecutor) RunLoop(ctx context.Context, sd *execctx.SharedDomai
 			return fmt.Sprintf("%.2f", rawdbhelpers.IdxStepsCountV3(tx, tx.Debug().StepSize()))
 		}
 		stepsBefore := stepsInDB()
-		if err := cfg.PruneFn(ctx, cfg.InitialCycle, tx, sd); err != nil {
-			return tx, sd, err
+		if !dbg.Exec0SkipPrune(rawdbhelpers.IdxStepsCountV3(tx, tx.Debug().StepSize())) {
+			if err := cfg.PruneFn(ctx, cfg.InitialCycle, tx, sd); err != nil {
+				return tx, sd, err
+			}
 		}
 		dbg.Exec0Log("prune", mark, "stepsBefore", stepsBefore, "stepsAfter", stepsInDB())
 		mark = dbg.Exec0Now()
