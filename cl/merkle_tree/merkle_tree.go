@@ -236,7 +236,7 @@ func (m *MerkleTree) CopyInto(other *MerkleTree) {
 	}
 
 	// Copy layers while reusing memory. Layers that do not fit get +50% extra
-	// space, carved from one allocation.
+	// space, cut from one allocation.
 	missing := 0
 	for i := range m.layers {
 		if n := len(m.layers[i]); cap(other.layers[i]) < n {

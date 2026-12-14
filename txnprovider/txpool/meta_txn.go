@@ -82,8 +82,8 @@ func effectiveTip(minFeeCap, pendingBaseFee *uint256.Int, minTip uint64) uint256
 // it first compares the subpool markers of the two meta txns, then,
 // (since they have the same subpool marker, and thus same pool)
 // depending on the pool - pending (P), basefee (B), queued (Q) -
-// it compares the effective tip (for P), nonceDistance (for both P,Q)
-// minFeeCap (for B), and cumulative balance distance (for P, Q)
+// it compares the effective tip (for P), minFeeCap (for B), nonceDistance
+// (for P, B, Q) and cumulative balance distance (for P, Q)
 func (mt *metaTxn) better(than *metaTxn, pendingBaseFee uint256.Int) bool {
 	subPool := mt.subPool
 	thanSubPool := than.subPool
@@ -123,6 +123,11 @@ func (mt *metaTxn) better(than *metaTxn, pendingBaseFee uint256.Int) bool {
 	case BaseFeeSubPool:
 		if mt.minFeeCap.Cmp(&than.minFeeCap) != 0 {
 			return mt.minFeeCap.Cmp(&than.minFeeCap) > 0
+		}
+		// A sender's later nonce has at most the earlier nonce's minFeeCap, so on a tie the earlier nonce
+		// must come first.
+		if mt.nonceDistance != than.nonceDistance {
+			return mt.nonceDistance < than.nonceDistance
 		}
 	case QueuedSubPool:
 		if mt.nonceDistance != than.nonceDistance {
