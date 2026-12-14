@@ -128,6 +128,36 @@ func TestValidPreGloasBlockVerifiesOptimisticParentPayload(t *testing.T) {
 	require.False(t, optimistic)
 }
 
+func TestValidPreGloasBlockVerifiesAncestorAcrossForwardSyncGap(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	fixture := newOverlapTestStore(t, anchor, engine, false)
+	store := fixture.store
+
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(execution_client.PayloadStatusNotValidated, nil)
+	ancestorRoot := importOverlapBlock(t, fixture, blocks[0])
+	importOverlapSetupBlock(t, fixture, blocks[1]) // Forward sync skips newPayload.
+	require.True(t, store.IsRootOptimistic(ancestorRoot))
+
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(execution_client.PayloadStatusValidated, nil)
+	importOverlapBlock(t, fixture, blocks[2])
+	status, known := store.GetRecentExecutionPayloadStatusByRoot(ancestorRoot)
+	require.True(t, known)
+	require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+	require.False(t, store.ApplyGloasHeadVerdict(blocks[2].Block.Body.ExecutionPayload.BlockHash, true, nil))
+
+	// An EMPTY head on another branch uses the ancestor's execution hash.
+	root := common.Hash{77}
+	graph := newOptimisticTestGraph(store)
+	child := &cltypes.Eth1Block{BlockHash: common.Hash{78}, ParentHash: blocks[0].Block.Body.ExecutionPayload.BlockHash}
+	graph.addBlock(root, child).Block.ParentRoot = ancestorRoot
+	head := ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}
+	require.Equal(t, child.ParentHash, store.GetHeadExecutionHash(head))
+	require.False(t, store.IsNodeOptimistic(head))
+}
+
 func TestGloasVerdictClearsPreGloasRootOptimism(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
