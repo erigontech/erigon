@@ -2668,6 +2668,9 @@ type BlockAccessListBuilder struct {
 	ac    map[accounts.Address]*accountState
 	next  int
 	slots int
+
+	reserved      map[accounts.Address][]slotRange
+	reservedItems uint64
 }
 
 func NewBlockAccessListBuilder() *BlockAccessListBuilder {
@@ -2680,7 +2683,50 @@ func (b *BlockAccessListBuilder) Next() int { return b.next }
 // ItemCount counts distinct addresses and (address, storage key) pairs under EIP-7928.
 func (b *BlockAccessListBuilder) ItemCount() uint64 { return uint64(len(b.ac) + b.slots) }
 
-// CanAdd reports whether the next transaction fits without changing the list.
+type slotRange struct {
+	first uint256.Int
+	count uint64
+}
+
+// Reserve sets aside an address and count consecutive slots starting at first.
+// A zero count reserves just the address. Only actual accesses appear in the built list.
+func (b *BlockAccessListBuilder) Reserve(addr accounts.Address, first uint256.Int, count uint64) {
+	if b.reserved == nil {
+		b.reserved = make(map[accounts.Address][]slotRange)
+	}
+	ranges, exists := b.reserved[addr]
+	if !exists {
+		b.reserved[addr] = nil
+		b.reservedItems++
+	}
+	if count == 0 {
+		return
+	}
+
+	// Keep ranges disjoint. Slot arithmetic wraps at 256 bits, as in the EVM.
+	keep := ranges[:0]
+	for _, r := range ranges {
+		var offset uint256.Int
+		switch {
+		case offset.Sub(&first, &r.first).LtUint64(r.count):
+			count = max(r.count, offset.Uint64()+count)
+			first = r.first
+		case offset.Sub(&r.first, &first).LtUint64(count):
+			count = max(count, offset.Uint64()+r.count)
+		default:
+			keep = append(keep, r)
+			continue
+		}
+		b.reservedItems -= r.count
+	}
+	b.reserved[addr] = append(keep, slotRange{first, count})
+	b.reservedItems += count
+}
+
+// ReservedItems counts the distinct addresses and slots reserved for finalization.
+func (b *BlockAccessListBuilder) ReservedItems() uint64 { return b.reservedItems }
+
+// CanAdd reports whether the next transaction and finalization fit without changing the list.
 func (b *BlockAccessListBuilder) CanAdd(rs ReadSet, writes *WriteSet, maxItems uint64) bool {
 	// Each path can add one item, plus the address for each group of storage keys.
 	items := b.ItemCount()
@@ -2688,7 +2734,7 @@ func (b *BlockAccessListBuilder) CanAdd(rs ReadSet, writes *WriteSet, maxItems u
 	if writes != nil {
 		upper += writes.Count() + len(writes.storage)
 	}
-	if items+uint64(upper) <= maxItems {
+	if items+uint64(upper)+b.reservedItems <= maxItems {
 		return true
 	}
 
@@ -2700,13 +2746,8 @@ func (b *BlockAccessListBuilder) CanAdd(rs ReadSet, writes *WriteSet, maxItems u
 		if prev == nil {
 			items += uint64(1 + account.slotCount())
 		} else {
-			for _, key := range account.storageReads {
+			for key := range account.slots {
 				if !prev.hasSlot(key) {
-					items++
-				}
-			}
-			for _, change := range account.changes.StorageChanges {
-				if !prev.hasSlot(change.Slot) {
 					items++
 				}
 			}
@@ -2715,7 +2756,28 @@ func (b *BlockAccessListBuilder) CanAdd(rs ReadSet, writes *WriteSet, maxItems u
 			return false
 		}
 	}
-	return items <= maxItems
+	items += b.reservedItems
+	if items <= maxItems {
+		return true
+	}
+
+	// Count shared entries once. Checking the slots already touched against
+	// the reserved ranges avoids enumerating every slot in a long queue.
+	for addr, ranges := range b.reserved {
+		prev, next := b.ac[addr], candidate.ac[addr]
+		if prev == nil && next == nil {
+			continue
+		}
+		items--
+		if len(ranges) != 0 {
+			items -= prev.reservedSlots(ranges, nil)
+			items -= next.reservedSlots(ranges, prev)
+		}
+		if items <= maxItems {
+			return true
+		}
+	}
+	return false
 }
 
 // AddRemaining adds every index of io from Next on.
@@ -3146,6 +3208,40 @@ func (account *accountState) slotCount() int {
 		return 0
 	}
 	return len(account.storageReads) + len(account.changes.StorageChanges)
+}
+
+func (account *accountState) slots(yield func(accounts.StorageKey) bool) {
+	if account == nil {
+		return
+	}
+	for _, key := range account.storageReads {
+		if !yield(key) {
+			return
+		}
+	}
+	for _, change := range account.changes.StorageChanges {
+		if !yield(change.Slot) {
+			return
+		}
+	}
+}
+
+func (account *accountState) reservedSlots(ranges []slotRange, prev *accountState) uint64 {
+	var count uint64
+	for key := range account.slots {
+		if prev != nil && prev.hasSlot(key) {
+			continue
+		}
+		slot := key.Value().U256()
+		for _, r := range ranges {
+			var offset uint256.Int
+			if offset.Sub(&slot, &r.first).LtUint64(r.count) {
+				count++
+				break
+			}
+		}
+	}
+	return count
 }
 
 func (account *accountState) hasSlot(key accounts.StorageKey) bool {

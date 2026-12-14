@@ -56,6 +56,39 @@ func TestBlockAccessListBuilderItemCount(t *testing.T) {
 	require.Error(t, bal.ValidateMaxItems(gasLimit-1))
 }
 
+func TestBlockAccessListBuilderReservation(t *testing.T) {
+	addr := accounts.InternAddress(common.Address{1})
+	key := func(i byte) accounts.StorageKey { return accounts.InternKey(common.Hash{31: i}) }
+	b := NewBlockAccessListBuilder()
+	b.Reserve(addr, uint256.Int{}, 0)
+	b.Reserve(addr, uint256.Int{}, 4)
+	b.Reserve(addr, uint256.Int{10}, 5)
+	b.Reserve(addr, uint256.Int{12}, 5)
+	require.Equal(t, uint64(12), b.ReservedItems()) // address, slots 0–3 and 10–16
+	require.Zero(t, b.ItemCount())
+
+	var accepted, candidate ReadSet
+	accepted.SetStorage(addr, key(0), VersionedRead[uint256.Int]{})
+	accepted.SetStorage(addr, key(10), VersionedRead[uint256.Int]{})
+	b.Add(-1, accepted, nil)
+	writes := &WriteSet{}
+	writes.SetStorage(addr, key(10), &VersionedWrite[uint256.Int]{Val: uint256.Int{1}})
+	writes.SetStorage(addr, key(16), &VersionedWrite[uint256.Int]{Val: uint256.Int{2}})
+	candidate.SetStorage(addr, key(3), VersionedRead[uint256.Int]{})
+	require.True(t, b.CanAdd(candidate, writes, 12))
+	require.False(t, b.CanAdd(candidate, writes, 11))
+	candidate.SetStorage(addr, key(9), VersionedRead[uint256.Int]{})
+	candidate.SetStorage(addr, key(17), VersionedRead[uint256.Int]{})
+	require.False(t, b.CanAdd(candidate, writes, 13))
+	require.True(t, b.CanAdd(candidate, writes, 14))
+
+	require.Equal(t, uint64(3), b.ItemCount())
+	bal := b.Build()
+	require.Len(t, bal, 1)
+	require.Equal(t, []common.Hash{key(0).Value(), key(10).Value()}, bal[0].StorageReads)
+	require.Empty(t, bal[0].StorageChanges)
+}
+
 func TestBlockAccessListBuilderRegistersValuelessWrites(t *testing.T) {
 	addr := accounts.InternAddress(common.Address{19: 0x42})
 	header := func(path AccountPath) WriteHeader { return WriteHeader{Address: addr, Path: path} }

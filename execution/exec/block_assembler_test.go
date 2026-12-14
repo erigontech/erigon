@@ -162,6 +162,11 @@ func TestBlockAssemblerMinTxGasEarlyExit(t *testing.T) {
 	}
 }
 
+func leaveBALItems(ba *BlockAssembler, items uint64) {
+	reserve := ba.Header.GasLimit/types.BalItemCost - items
+	ba.balBuilder.Reserve(ba.cfg.ChainConfig.GetWithdrawalRequestContract(), uint256.Int{}, reserve-1)
+}
+
 func TestBlockAssemblerRestoresGasAfterBALRejection(t *testing.T) {
 	cfg := chain.AllProtocolChanges.Copy()
 	cfg.BogotaTime = common.NewUint64(0)
@@ -216,7 +221,7 @@ func TestBlockAssemblerRestoresGasAfterBALRejection(t *testing.T) {
 			ba.balBuilder = state.NewBlockAccessListBuilder()
 			ba.recordPhase(ts, writes)
 			ts.FlushWritesToVersionMap(writes)
-			ba.balReserve = gasLimit/types.BalItemCost - tc.items
+			leaveBALItems(ba, tc.items)
 
 			_, _, err = ba.AddTransactions(t.Context(), nil, types.Transactions{toNewAccount, toSelf},
 				senderAcc, &vm.Config{}, ts, nil, "test", log.Root())
@@ -460,7 +465,7 @@ func TestBlockAssemblerLimitsBALRejectionsAcrossBatches(t *testing.T) {
 	ba := NewBlockAssembler(AssemblerCfg{ChainConfig: cfg, Engine: engine}, &AssembledBlock{Header: header})
 	ba.balBuilder = state.NewBlockAccessListBuilder()
 	ba.balBuilder.Add(-1, state.ReadSet{}, nil)
-	ba.balReserve = header.GasLimit/types.BalItemCost - 1
+	leaveBALItems(ba, 1)
 
 	// Only the first sender fits. Three rejections consume one block of execution gas.
 	add := func(batch types.Transactions) bool {
@@ -502,8 +507,8 @@ func checkFinalizationBALReserve(t *testing.T, genesis *types.Genesis) {
 		cfg.GetValidatorPQRegistrationContract(), cfg.GetBuilderPQRegistrationContract(),
 	} {
 		queue := genesis.Alloc[addr.Value()]
-		// Set the tail beyond every dequeue limit so each contract processes its maximum.
-		queue.Storage = map[common.Hash]common.Hash{{31: 3}: common.HexToHash("0x800")}
+		// Start at request 5 with enough queued requests to reach every dequeue limit.
+		queue.Storage = map[common.Hash]common.Hash{{31: 2}: {31: 5}, {31: 3}: common.HexToHash("0x800")}
 		genesis.Alloc[addr.Value()] = queue
 	}
 	parent, parentState, err := genesiswrite.GenesisToBlock(genesis)
@@ -514,7 +519,6 @@ func checkFinalizationBALReserve(t *testing.T, genesis *types.Genesis) {
 	ts := state.New(parentState.VersionMap().View(1, parentState.StateReader()))
 	defer ts.Close()
 
-	// Distinct recipients keep the reservation exact. Repeated addresses share one BAL item.
 	withdrawals := make([]*types.Withdrawal, 16)
 	for i := range withdrawals {
 		withdrawals[i] = &types.Withdrawal{Index: hexutil.Uint64(i), Address: common.Address{1, byte(i)}, Amount: 1}
@@ -533,10 +537,25 @@ func checkFinalizationBALReserve(t *testing.T, genesis *types.Genesis) {
 	ba := NewBlockAssembler(AssemblerCfg{ChainConfig: cfg, Engine: engine}, &AssembledBlock{Header: header, Withdrawals: withdrawals})
 	require.NoError(t, ba.Initialize(ts, tx, log.Root()))
 	before := ba.balBuilder.ItemCount()
+	reserved := ba.balBuilder.ReservedItems()
+
+	// Validator request 5 starts at slot 4 + 5*5. Slot 28 was already dequeued.
+	validator := cfg.GetValidatorPQRegistrationContract()
+	var reads state.ReadSet
+	reads.SetStorage(validator, accounts.InternKey(common.Hash{31: 29}), state.VersionedRead[uint256.Int]{})
+	require.True(t, ba.balBuilder.CanAdd(reads, nil, before+reserved))
+	reads.SetStorage(validator, accounts.InternKey(common.Hash{31: 28}), state.VersionedRead[uint256.Int]{})
+	require.False(t, ba.balBuilder.CanAdd(reads, nil, before+reserved))
+
 	_, err = ba.AssembleBlock(ts, tx, log.Root())
 	require.NoError(t, err)
 	require.Len(t, ba.Requests, 6)
-	require.Equal(t, ba.balBuilder.ItemCount()-before, ba.balReserve)
+	items := uint64(len(ba.BlockAccessList))
+	for i := range ba.BlockAccessList {
+		account := &ba.BlockAccessList[i]
+		items += uint64(len(account.StorageReads) + len(account.StorageChanges))
+	}
+	require.Equal(t, items-before, reserved)
 }
 
 func TestAvailableRlpSpaceCoversFinalizedHeader(t *testing.T) {
