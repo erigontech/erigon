@@ -293,29 +293,16 @@ func TestForkchoiceKeepsPurgedSiblingOffDisk(t *testing.T) {
 	}))
 }
 
-type headerErrorEngine struct {
-	rules.Engine
-	hash common.Hash
-	err  error
-}
-
-func (e *headerErrorEngine) VerifyHeader(chain rules.ChainHeaderReader, header *types.Header, seal bool) error {
-	if header.Hash() == e.hash {
-		return e.err
-	}
-	return e.Engine.VerifyHeader(chain, header, seal)
-}
-
 func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
-	engine := &headerErrorEngine{Engine: ethash.NewFaker()}
+	engine := &execmoduletester.RejectingHeaderEngine{Engine: ethash.NewFaker()}
 	m := execmoduletester.New(t, execmoduletester.WithEngine(engine))
 	chain, err := m.GenerateChain(2, nil)
 	require.NoError(t, err)
 	parent, head := chain.Blocks[0], chain.Blocks[1]
 	_, err = m.InsertBlocks(t.Context(), chain.Blocks)
 	require.NoError(t, err)
-	engine.hash = head.Hash()
-	engine.err = rules.ErrUnknownAncestor
+	engine.RejectedHash = head.Hash()
+	engine.Err = rules.ErrUnknownAncestor
 	_, err = m.ExecModule.UpdateForkChoice(t.Context(), head.Hash(), common.Hash{}, common.Hash{})
 	m.ExecModule.WaitIdle(t.Context())
 	require.ErrorIs(t, err, rules.ErrUnknownAncestor)
@@ -331,11 +318,11 @@ func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
 		}
 		return rawdb.WriteCanonicalHash(tx, head.Hash(), head.NumberU64())
 	}))
-	engine.err = rules.ErrInvalidBlock
+	engine.Err = rules.ErrInvalidBlock
 	result := updateForkChoice(t, m, head.Hash(), common.Hash{}, common.Hash{})
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
 	require.Equal(t, common.Hash{}, result.LatestValidHash, "the canonical parent has not been executed")
-	require.Contains(t, result.ValidationError, engine.err.Error())
+	require.Contains(t, result.ValidationError, engine.Err.Error())
 	require.Equal(t, head.Hash(), canonicalHashAt(t, m, head.NumberU64()))
 	stored, err := m.ExecModule.GetBody(t.Context(), new(head.Hash()), new(head.NumberU64()))
 	require.NoError(t, err)

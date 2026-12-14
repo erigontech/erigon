@@ -100,10 +100,12 @@ import (
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
-// RejectingHeaderEngine rejects the header with RejectedHash. Set Resume to delay the rejection.
+// RejectingHeaderEngine rejects the header with RejectedHash. The default error
+// is rules.ErrInvalidBlock. Set Resume to delay the rejection.
 type RejectingHeaderEngine struct {
 	rules.Engine
 	RejectedHash common.Hash
+	Err          error
 	Resume       <-chan struct{}
 }
 
@@ -113,6 +115,9 @@ func (e *RejectingHeaderEngine) VerifyHeader(chain rules.ChainHeaderReader, head
 	}
 	if e.Resume != nil {
 		<-e.Resume
+	}
+	if e.Err != nil {
+		return e.Err
 	}
 	return rules.ErrInvalidBlock
 }
