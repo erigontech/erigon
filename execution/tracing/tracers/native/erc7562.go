@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"sync/atomic"
@@ -100,6 +101,9 @@ const (
 
 // slotSize is what a slot key adds to the result.
 var slotSize = hexutil.QuotedLen(length.Hash) + len(":,")
+
+// countedSlotSize is what a counted slot adds to the result: its key and a count of up to 20 digits.
+var countedSlotSize = slotSize + len(strconv.FormatUint(math.MaxUint64, 10))
 
 type erc7562Tracer struct {
 	config    erc7562TracerConfig
@@ -291,11 +295,11 @@ func (t *erc7562Tracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdg
 			frame.AccessedSlots.Reads[slot] = value.Bytes32()
 		}
 	case opcode == vm.SSTORE && len(stack) > 0:
-		countKey(t, frame.AccessedSlots.Writes, tracers.StackBack(stack, 0).Bytes32(), slotSize)
+		countKey(t, frame.AccessedSlots.Writes, tracers.StackBack(stack, 0).Bytes32(), countedSlotSize)
 	case opcode == vm.TLOAD && len(stack) > 0:
-		countKey(t, frame.AccessedSlots.TransientReads, tracers.StackBack(stack, 0).Bytes32(), slotSize)
+		countKey(t, frame.AccessedSlots.TransientReads, tracers.StackBack(stack, 0).Bytes32(), countedSlotSize)
 	case opcode == vm.TSTORE && len(stack) > 0:
-		countKey(t, frame.AccessedSlots.TransientWrites, tracers.StackBack(stack, 0).Bytes32(), slotSize)
+		countKey(t, frame.AccessedSlots.TransientWrites, tracers.StackBack(stack, 0).Bytes32(), countedSlotSize)
 	case opcode == vm.KECCAK256:
 		t.storeKeccak(scope, err)
 	}
