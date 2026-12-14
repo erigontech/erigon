@@ -43,11 +43,12 @@ type Local struct {
 	staged map[common.Hash]uint64
 }
 
-// answer is a rich Sync block answered: its hash and its held transactions
-// in batch order.
+// answer is a rich Sync block answered: its hash, its held transactions in
+// batch order, and the answer that carried it.
 type answer struct {
 	block common.Hash
 	txs   []*Held
+	rich  *composepb.RichSyncBlock
 }
 
 // NewLocal returns the outcome and dispose side of a composer of pool.
@@ -58,7 +59,7 @@ func NewLocal(pool *HeldPool, logger log.Logger) *Local {
 // answer records block, a rich Sync block answered holding txs, in place of
 // one answered at its height before, whose transactions return to the pool
 // uncharged: its block was not committed, or no ticket would ask again.
-func (l *Local) answer(block *types.Block, txs []*Held) {
+func (l *Local) answer(block *types.Block, txs []*Held, rich *composepb.RichSyncBlock) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	n := block.NumberU64()
@@ -66,7 +67,7 @@ func (l *Local) answer(block *types.Block, txs []*Held) {
 		l.giveBack(old.txs)
 	}
 	l.drop(n)
-	l.answered[n] = &answer{block: block.Hash(), txs: slices.Clone(txs)}
+	l.answered[n] = &answer{block: block.Hash(), txs: slices.Clone(txs), rich: rich}
 }
 
 // giveBack returns the transactions of txs still reserved to the pool,
@@ -143,13 +144,14 @@ func (l *Local) Outcome(o *composepb.Outcome) {
 	}
 }
 
-// release gives back the transactions of the block answered with hash
-// while it awaits its outcome, and forgets the block.
-func (l *Local) release(hash common.Hash) {
+// release gives back the transactions of the block answered with rich while
+// it awaits its outcome, and forgets the block. A later answer of the same
+// block, as after a sequencer restart, is another answer and stays.
+func (l *Local) release(rich *composepb.RichSyncBlock) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for n, a := range l.answered {
-		if a.block == hash && !l.isStaged(n) {
+		if a.rich == rich && rich != nil && !l.isStaged(n) {
 			l.giveBack(a.txs)
 			l.drop(n)
 			return

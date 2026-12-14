@@ -2285,7 +2285,7 @@ func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {
 	re, err := readRich(rich, c.cfg.Batcher.RollupID)
 	require.NoError(t, err)
 	e := emission{kind: emitEffects, cursor: 462, sync: 468, target: post.Target{Block: 101, Time: ts}, block: sync.Hash(), re: re}
-	f.c.local.answer(sync, fx.held)
+	f.c.local.answer(sync, fx.held, nil)
 	c.importing.Store(sync)
 	err = c.stageEffects(t.Context(), &e)
 	c.importing.Store(nil)

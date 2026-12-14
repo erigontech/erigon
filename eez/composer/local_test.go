@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/sequencer"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -42,7 +43,7 @@ func answered(t *testing.T, txs ...*Held) (*Local, *types.Block) {
 	}
 	l := NewLocal(pool, log.New())
 	block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(8)}, nil)
-	l.answer(block, pool.PopN(math.MaxInt))
+	l.answer(block, pool.PopN(math.MaxInt), nil)
 	return l, block
 }
 
@@ -201,7 +202,7 @@ func TestLocalRequeue(t *testing.T) {
 	l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}}))
 	require.False(t, l.pending(), "staged")
 	push(t, l.pool, waiting, 0)
-	l.answer(types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(9)}, nil), l.pool.PopN(math.MaxInt))
+	l.answer(types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(9)}, nil), l.pool.PopN(math.MaxInt), nil)
 	require.True(t, l.pending())
 
 	blocks, txs, spent := l.requeue()
@@ -237,7 +238,7 @@ func TestAwaitsL1Parent(t *testing.T) {
 		require.False(t, c.AwaitsL1Parent(ctx, parent), "best block %d", best)
 	}
 	best = 9
-	c.local.answer(types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(8)}, nil), pool.PopN(math.MaxInt))
+	c.local.answer(types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(8)}, nil), pool.PopN(math.MaxInt), nil)
 	require.True(t, c.AwaitsL1Parent(ctx, parent), "a block awaiting its outcome")
 }
 
@@ -268,7 +269,7 @@ func TestLocalAnswerOverStaged(t *testing.T) {
 	push(t, l.pool, b, 0)
 	other := block.Header()
 	other.Extra = []byte{1}
-	l.answer(types.NewBlockWithHeader(other, nil), l.pool.PopN(math.MaxInt))
+	l.answer(types.NewBlockWithHeader(other, nil), l.pool.PopN(math.MaxInt), nil)
 	require.Equal(t, []*Held{a}, l.pool.PopN(math.MaxInt), "the replaced block's")
 	_, txs, _ := l.requeue()
 	require.Equal(t, 1, txs)
@@ -277,26 +278,55 @@ func TestLocalAnswerOverStaged(t *testing.T) {
 }
 
 // TestLocalRelease: a block awaiting its outcome gives its transactions back
-// uncharged, released by hash or with every other such block; a staged
-// block keeps them in flight.
+// uncharged, released by its answer or with every other such block; a
+// staged block keeps them in flight.
 func TestLocalRelease(t *testing.T) {
 	waiting, staged := held(addr(0xa), 0, Inbound, 1), held(addr(0xb), 0, Inbound, 2)
 	l, block := answered(t, staged)
 	l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}}))
 	push(t, l.pool, waiting, 0)
 	next := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(9)}, nil)
-	l.answer(next, l.pool.PopN(math.MaxInt))
+	rich := richOf(t, next)
+	l.answer(next, l.pool.PopN(math.MaxInt), rich)
 
-	l.release(block.Hash())
-	l.release(common.Hash{0xe})
+	l.release(richOf(t, block))
+	l.release(&composepb.RichSyncBlock{})
 	require.Zero(t, l.pool.Len(), "a staged block and an unknown one release nothing")
-	l.release(next.Hash())
+	l.release(rich)
 	require.Equal(t, []*Held{waiting}, l.pool.PopN(math.MaxInt))
 	require.Zero(t, waiting.Attempts)
 	require.NotContains(t, l.answered, uint64(9))
 
-	l.answer(next, []*Held{waiting})
+	l.answer(next, []*Held{waiting}, nil)
 	l.releaseUnstaged()
 	require.Equal(t, []*Held{waiting}, l.pool.PopN(math.MaxInt))
 	require.Contains(t, l.answered, uint64(8), "staged")
+}
+
+// richOf is the rich Sync answer carrying block.
+func richOf(t *testing.T, block *types.Block) *composepb.RichSyncBlock {
+	t.Helper()
+	enc, err := rlp.EncodeToBytes(block)
+	require.NoError(t, err)
+	return &composepb.RichSyncBlock{Block: enc}
+}
+
+// TestLocalReleaseBindsToItsAnswer: the refusal of an answer releases that
+// answer only, not a later answer of the same block, as after a sequencer
+// restart.
+func TestLocalReleaseBindsToItsAnswer(t *testing.T) {
+	tx := held(addr(0xa), 0, Inbound, 1)
+	pool := NewHeldPool()
+	push(t, pool, tx, 0)
+	l := NewLocal(pool, log.New())
+	block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(8)}, nil)
+	before, after := richOf(t, block), richOf(t, block)
+	l.answer(block, pool.PopN(math.MaxInt), before)
+	l.requeue()
+	l.answer(block, pool.PopN(math.MaxInt), after)
+	l.release(before)
+	require.Contains(t, l.answered, uint64(8), "the later answer of the same block is not the refused one")
+	l.release(after)
+	require.NotContains(t, l.answered, uint64(8))
+	require.Equal(t, []*Held{tx}, pool.PopN(math.MaxInt))
 }

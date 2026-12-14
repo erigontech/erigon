@@ -355,7 +355,7 @@ func (c *Composer) AwaitsL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
 // Release returns the transactions of rich, a rich Sync block whose answer
 // the sequencer refused, to the pool uncharged while it awaits its outcome:
 // a refused answer gets none.
-func (c *Composer) Release(rich *composepb.RichSyncBlock) { c.local.release(richHash(rich)) }
+func (c *Composer) Release(rich *composepb.RichSyncBlock) { c.local.release(rich) }
 
 // Requeue returns the held transactions every block answered, staged or not,
 // still reserves to the pool uncharged, and forgets those of batches L1
@@ -418,7 +418,7 @@ func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 		c.x.Pool.PushFront(fx.held)
 		return fail(err)
 	}
-	c.local.answer(built.Block, fx.held)
+	c.local.answer(built.Block, fx.held, rich)
 	a.Kind = &composepb.Answer_Rich{Rich: rich}
 	return a
 }
