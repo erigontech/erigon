@@ -1724,6 +1724,89 @@ func TestFramePoolRevalidationReleasesLock(t *testing.T) {
 	require.Equal(t, 1, pool.pending.Len())
 }
 
+func TestFramePoolHeadChangeDiscardsInFlightRevalidation(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+	var txns TxnSlots
+	txns.Append(frame, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	reservation := pool.frameReservations[sender]
+
+	headA, headB := common.Hash{1}, common.Hash{2}
+	advance := func(head common.Hash, height uint64) error {
+		change := newBlockChangeForAccounts(head, 1)
+		change.ChangeBatch[0].BlockHeight = height
+		return pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{})
+	}
+	require.NoError(t, advance(headA, 1))
+	type heldValidation struct{ entered, release chan struct{} }
+	held := map[common.Hash]heldValidation{
+		headA: {make(chan struct{}), make(chan struct{})},
+		headB: {make(chan struct{}), make(chan struct{})},
+	}
+	releaseA, releaseB := sync.OnceFunc(func() { close(held[headA].release) }), sync.OnceFunc(func() { close(held[headB].release) })
+	defer releaseB()
+	defer releaseA()
+	backend := pool.ethBackend.(*frameValidationBackend)
+	pool.ethBackend = &frameValidationFuncBackend{validate: func(ctx context.Context, req *remoteproto.FrameValidationRequest) (*remoteproto.FrameValidationReply, error) {
+		head := gointerfaces.ConvertH256ToHash(req.ExpectedBlockHash)
+		validation := held[head]
+		close(validation.entered)
+		select {
+		case <-validation.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if head == headA {
+			return &remoteproto.FrameValidationReply{}, nil
+		}
+		return backend.FrameValidation(ctx, req)
+	}}
+	wait := func(entered chan struct{}, head string) {
+		t.Helper()
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("validation at head %s did not start", head)
+		}
+	}
+	requireParked := func() {
+		t.Helper()
+		pool.lock.Lock()
+		defer pool.lock.Unlock()
+		require.Contains(t, pool.byHash, string(frame.IDHash[:]))
+		require.Zero(t, pool.byHash[string(frame.IDHash[:])].currentSubPool)
+		require.Equal(t, reservation, pool.frameReservations[sender])
+	}
+
+	pool.lock.Lock()
+	parked := pool.invalidateFrames(newBlockChangeForAccounts(headA, 1, sender))
+	generationA := pool.stateGeneration
+	pool.lock.Unlock()
+	doneA, doneB := make(chan error, 1), make(chan error, 1)
+	go func() { doneA <- pool.revalidateFrames(ctx, parked, generationA, headA) }()
+	wait(held[headA].entered, "A")
+	go func() { doneB <- advance(headB, 2) }()
+	require.True(t, pool.waitForStateChange(ctx, generationA))
+	requireParked()
+
+	releaseA()
+	require.NoError(t, <-doneA)
+	wait(held[headB].entered, "B")
+	requireParked()
+
+	releaseB()
+	require.NoError(t, <-doneB)
+	require.Equal(t, PendingSubPool, pool.byHash[string(frame.IDHash[:])].currentSubPool)
+	require.Equal(t, reservation, pool.frameReservations[sender])
+	var selected TxnsRlp
+	_, err = pool.PeekBest(ctx, 1, &selected, 2)
+	require.NoError(t, err)
+	require.Len(t, selected.Txns, 1)
+}
+
 func framePoolSlotWithBlob(t *testing.T, frame *types.FrameTransaction) *TxnSlot {
 	t.Helper()
 	wrapped, err := types.DecodeWrappedTransaction(makeWrappedBlobTxnRlpWithCellProofs(t, &frame.ChainID, 1))
