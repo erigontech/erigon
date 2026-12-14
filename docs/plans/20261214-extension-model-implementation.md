@@ -22,6 +22,21 @@ Spec-driven, so the rule comes before the fix:
 A step is not done until its claim row exists. A row that cannot be written honestly means the
 step is not finished, whatever the tests say.
 
+## The horizon unit
+
+**Transaction numbers.** It is the coordinate the aggregator already keys on, and steps derive from
+it, so a horizon in txNum covers state roles and block roles with one number.
+
+For state roles no conversion is needed: their names carry step ranges and a step is
+`txNum / stepSize`, so the comparison is arithmetic. Two edges do need `rawdbv3.TxNumsReader` -
+`prune`'s block-distance `BlockAmount`, and block-file ranges. That reader takes a `kv.Tx`, so a
+horizon comparison at those edges is not a pure predicate, and **it can fail**: `MinExact` and
+`MaxExact` return a found flag because the txnum index is itself prunable.
+
+So a horizon that cannot be converted is **not** a horizon of zero. It is unreadable, and it has to
+be reported as such rather than collapsing to "offer nothing" or "hold nothing" - the same rule as
+everywhere else, on the coordinate axis.
+
 ## Steps
 
 ### S1 — The role-level record
@@ -72,6 +87,10 @@ publish half checks the grant.
 `prune.Mode` names `Receipts` but has no axis for `logaddrs`, `logtopics`, `tracesfrom` or
 `tracesto`, so there is no horizon to declare for them. Extend it. Prune already accepts a window
 change in either direction, so the mutable-horizon behaviour comes for free on this axis.
+
+This is where the unit conversion lands, since `prune` is expressed in blocks and the record holds
+txNum. The conversion needs a `kv.Tx` and can fail, so this step also has to decide what a node
+does when its own configured horizon cannot be resolved.
 
 - **Claims**: `produceWithinHold`, `produce_and_advertise_do_not_bound_each_other`,
   `a_rising_floor_does_not_unhold`.
