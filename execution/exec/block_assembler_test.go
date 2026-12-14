@@ -436,6 +436,46 @@ func TestBlockAssemblerRemovesTouchedEmptyAccountBeforeNextTx(t *testing.T) {
 	require.Equal(t, setCodeGasUsed(false), setCodeGasUsed(true))
 }
 
+func TestBlockAssemblerLimitsBALRejectionsAcrossBatches(t *testing.T) {
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.BogotaTime = common.NewUint64(0)
+	engine := merge.NewFaker(ethash.NewFaker())
+	defer engine.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+
+	// Each self-transfer uses half its gas limit and touches a different sender.
+	signer := types.LatestSignerForChainID(cfg.ChainID)
+	txns := make(types.Transactions, 4)
+	for i := range txns {
+		key, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		sender := crypto.PubkeyToAddress(key.PublicKey)
+		txns[i], err = types.SignNewTx(key, *signer, &types.LegacyTx{
+			CommonTx: types.CommonTx{To: &sender, GasLimit: 2 * params.TxBaseEIP2780},
+		})
+		require.NoError(t, err)
+	}
+	header := &types.Header{Number: *uint256.NewInt(1), Coinbase: *txns[0].GetTo(), GasLimit: 3 * params.TxBaseEIP2780}
+	ba := NewBlockAssembler(AssemblerCfg{ChainConfig: cfg, Engine: engine}, &AssembledBlock{Header: header})
+	ba.balBuilder = state.NewBlockAccessListBuilder()
+	ba.balBuilder.Add(-1, state.ReadSet{}, nil)
+	ba.balReserve = header.GasLimit/types.BalItemCost - 1
+
+	// Only the first sender fits. Three rejections consume one block of execution gas.
+	add := func(batch types.Transactions) bool {
+		t.Helper()
+		_, done, err := ba.AddTransactions(t.Context(), nil, batch, accounts.InternAddress(header.Coinbase),
+			&vm.Config{NoBaseFee: true}, ts, nil, "test", log.Root())
+		require.NoError(t, err)
+		require.Equal(t, txns[:1], ba.Txns)
+		require.Equal(t, params.TxBaseEIP2780, ba.CumulativeGasUsed().BlockExecution)
+		return done
+	}
+	require.False(t, add(txns[:3]))
+	require.True(t, add(txns[3:]))
+}
+
 func TestBlockAssemblerFinalizationBALReserve(t *testing.T) {
 	genesis := chainspec.DeveloperGenesisBlock()
 	genesis.GasLimit = 20_000_000
