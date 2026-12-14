@@ -165,14 +165,23 @@ type RunLoopConfig struct {
 func (pe *PipelineExecutor) RunLoop(ctx context.Context, sd *execctx.SharedDomains, tx kv.TemporalRwTx, cfg RunLoopConfig) (kv.TemporalRwTx, *execctx.SharedDomains, error) {
 	for hasMore := true; hasMore; {
 		var err error
+		cyc, mark := dbg.Exec0Now(), dbg.Exec0Now()
+		from, _ := stages.GetStageProgress(tx, stages.Execution)
 		hasMore, err = pe.sync.Run(sd, tx, cfg.InitialCycle, cfg.FirstCycle)
 		if err != nil {
 			return tx, sd, err
 		}
+		to, _ := stages.GetStageProgress(tx, stages.Execution)
+		dbg.Exec0Log("run", mark, "from", from, "to", to, "stages", fmt.Sprintf("%q", fmt.Sprint(pe.sync.PrintTimings())),
+			"foldFinal", time.Duration(dbg.Exec0FoldFinal.Swap(0)).Seconds(), "foldEdge", time.Duration(dbg.Exec0FoldEdge.Swap(0)).Seconds(), "edges", dbg.Exec0FoldEdgeN.Swap(0),
+			"mgas", dbg.Exec0Gas.Swap(0)/1e6, "txs", dbg.Exec0Txs.Swap(0))
+		mark = dbg.Exec0Now()
 
 		if err := cfg.PruneFn(ctx, cfg.InitialCycle, tx, sd); err != nil {
 			return tx, sd, err
 		}
+		dbg.Exec0Log("prune", mark)
+		mark = dbg.Exec0Now()
 
 		if cfg.ShouldBreak != nil {
 			stop, err := cfg.ShouldBreak(tx)
@@ -186,6 +195,8 @@ func (pe *PipelineExecutor) RunLoop(ctx context.Context, sd *execctx.SharedDomai
 		if err != nil {
 			return tx, sd, err
 		}
+		dbg.Exec0Log("commitcycle", mark)
+		dbg.Exec0Log("cycle", cyc, "from", from, "to", to)
 		if newTx != nil {
 			tx = newTx
 		}

@@ -1311,9 +1311,11 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 	if sd.stateCache != nil {
 		opts = append(opts, stash(kv.AccountsDomain), stash(kv.StorageDomain), stash(kv.CodeDomain))
 	}
+	mark := dbg.Exec0Now()
 	if err := sd.flushMem(ctx, tx, opts...); err != nil {
 		return err
 	}
+	dbg.Exec0Log("flush", mark)
 	if err := runValidate(); err != nil {
 		return err
 	}
@@ -1353,9 +1355,13 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 		return err
 	}
 	viewID := tx.ViewID()
+	mark = dbg.Exec0Now()
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	dbg.Exec0Log("mdbxcommit", mark)
+	mark = dbg.Exec0Now()
+	defer func() { dbg.Exec0Log("cachepublish", mark) }()
 	// Reads opened before the commit still see the replaced or unwound branches and may fill them.
 	if sd.branchCache != nil {
 		if sd.cacheUnwind.pending {

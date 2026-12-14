@@ -1073,6 +1073,8 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 
 		static = &AggV3StaticFiles{}
 	)
+	mark := dbg.Exec0Now()
+	defer func() { dbg.Exec0Log("buildstep", mark, "step", step) }()
 
 	g, workerCtx := errgroup.WithContext(ctx)
 	g.SetLimit(a.workers.getCollateAndBuild())
@@ -1298,7 +1300,9 @@ func (a *Aggregator) runMergeLoop(ctx context.Context) (err error) {
 	}
 
 	for {
+		mark := dbg.Exec0Now()
 		somethingMerged, err := a.mergeLoopStep(ctx, a.EndTxNumMinimax())
+		dbg.Exec0Log("merge", mark, "did", somethingMerged)
 		if err != nil {
 			return err
 		}

@@ -652,6 +652,8 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					txResultBlocks[applyResult.blockNum] = struct{}{}
 					uncommittedGas += applyResult.blockGasUsed
 					uncommittedTransactions++
+					dbg.Exec0Gas.Add(applyResult.blockGasUsed)
+					dbg.Exec0Txs.Add(1)
 					writeCount := applyResult.writes.Count()
 					if dbg.TraceApply && dbg.TraceBlock(applyResult.blockNum) {
 						pe.rs.SetTrace(true)

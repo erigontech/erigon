@@ -920,6 +920,17 @@ func (cc *commitmentCalculator) prefetchKey(ctx context.Context, plainKey []byte
 // path; the per-call differences live in m.
 
 func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m computeMode) {
+	mark := dbg.Exec0Now()
+	defer func() {
+		d := int64(time.Since(mark.T))
+		if m.midBlock {
+			dbg.Exec0FoldEdge.Add(d)
+			dbg.Exec0FoldEdgeN.Add(1)
+		} else {
+			dbg.Exec0FoldFinal.Add(d)
+		}
+		dbg.Exec0Log("fold", mark, "block", t.blockNum, "mid", m.midBlock)
+	}()
 	if cc.computeErr != nil {
 		if m.midBlock {
 			cc.clearFoldedKeys()
