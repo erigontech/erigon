@@ -527,14 +527,16 @@ theorem bounded_is_not_caught_up (d : Nat) :
   intro h
   exact Progress.noConfusion h
 
-/-! ### Validation is a step, and where it happens is negotiated
+/-! ### Communicating the validation state
 
-    Integrity - that the bytes are the ones the name binds - is checkable
-    without understanding them, and never moves. Whether the contents *mean*
-    what the type says is a separate check, and the consumer decides whether to
-    take someone's word for it or do it itself. The answer has to be stated in
-    the offer: an attestation nobody declared cannot be told from one nobody
-    made. -/
+    This carries *state*, not meaning. What validated means for a file is
+    specific to its type and to its trust root, and is out of scope here -
+    except for core files, whose model is defined. What the mechanism owes
+    everyone is that the state is declared and travels with the offer, so a
+    consumer can act on it.
+
+    Integrity is the one check that is not type-specific: the bytes are the ones
+    the name binds. -/
 
 /-- What an offer says about the content check. `undeclared` is the state of an
     offer that is silent about it, and it is not `vouched`. -/
@@ -546,63 +548,56 @@ inductive Attestation where
 
 /-- What a supplier offers about a file. -/
 structure ContentOffer where
-  /-- The bytes match the name's binding. Always checked, by anyone. -/
+  /-- The bytes match the name's binding. Not type-specific; always checked. -/
   integrity : Bool
   /-- What the offer declares about the content check. -/
   attestation : Attestation
 
-/-- What a consumer asks of an offer. -/
+/-- What a consumer asks of an offer. Requiring a vouching is the whole of the
+    policy: what a consumer does when it does not require one is its own
+    business, not the mechanism's. -/
 structure AcceptPolicy where
-  /-- Refuse anything no one has vouched for. -/
   requireAttested : Bool
-  /-- This build can check the contents itself. -/
-  canValidateLocally : Bool
 
 /-- Only a declared vouching counts as one. -/
 def isVouched : Attestation -> Bool
   | .vouched => true
   | _ => false
 
-/-- A consumer may use an offer when its integrity holds and the content check
-    happened somewhere: upstream under a declared attestation, or here. -/
+/-- A consumer may use an offer when its integrity holds, and when a vouching
+    is declared if it asked for one. -/
 def usable (o : ContentOffer) (p : AcceptPolicy) : Bool :=
-  o.integrity && (if p.requireAttested then isVouched o.attestation else p.canValidateLocally)
+  o.integrity && (!p.requireAttested || isVouched o.attestation)
 
-/-- **A no-op validator is a legal supplier.** A holder that cannot interpret a
-    type still offers sound bytes, and a consumer that can check them itself
-    uses them - which is what makes storage nobody vouches for worth having. -/
-theorem an_unvouched_offer_serves_a_consumer_that_validates_itself :
+/-- **An unvouched offer is usable by a consumer that did not ask.** A holder
+    that cannot interpret a type still offers sound bytes, which is what makes
+    storage nobody vouches for worth having. Whether that consumer then checks
+    the contents itself is outside this. -/
+theorem an_unvouched_offer_serves_a_consumer_that_did_not_ask :
     usable { integrity := true, attestation := Attestation.unvouched }
-           { requireAttested := false, canValidateLocally := true } = true := rfl
+           { requireAttested := false } = true := rfl
 
-/-- **Requiring an attestation refuses that same offer.** The requirement is
-    the consumer's to make, and it is what it gives up in exchange for being
-    able to use unvouched storage. -/
-theorem requiring_an_attestation_refuses_an_unvouched_offer :
+/-- **Requiring a vouching refuses that same offer.** The requirement is the
+    consumer's to make, and it is what it gives up in exchange for being able to
+    use unvouched storage. -/
+theorem requiring_a_vouching_refuses_an_unvouched_offer :
     usable { integrity := true, attestation := Attestation.unvouched }
-           { requireAttested := true, canValidateLocally := true } = false := rfl
+           { requireAttested := true } = false := rfl
 
 /-- **An undeclared attestation is not a vouching.** An offer silent about the
-    content check is refused by a consumer that requires one, exactly as an
-    explicit refusal to vouch would be: reading silence as assent would let an
-    unchecked file pass as a checked one. -/
+    content check is refused exactly as an explicit refusal to vouch would be:
+    reading silence as assent would let an unchecked file pass as a checked
+    one. -/
 theorem an_undeclared_attestation_is_refused_like_an_unvouched_one :
     usable { integrity := true, attestation := Attestation.undeclared }
-           { requireAttested := true, canValidateLocally := false } =
+           { requireAttested := true } =
     usable { integrity := true, attestation := Attestation.unvouched }
-           { requireAttested := true, canValidateLocally := false } := rfl
+           { requireAttested := true } := rfl
 
 /-- **Integrity is not negotiable.** No policy accepts bytes that are not the
-    ones the name binds, however the content check is arranged. -/
+    ones the name binds, whatever the type says validating means. -/
 theorem no_policy_accepts_broken_integrity (p : AcceptPolicy) (a : Attestation) :
     usable { integrity := false, attestation := a } p = false := by
   simp [usable]
-
-/-- **A relay needs integrity only.** A consumer that cannot check contents and
-    takes a declared vouching accepts on integrity plus someone else's word,
-    which is the carrier case: sound bytes it cannot read itself. -/
-theorem a_relay_needs_integrity_and_someone_elses_word :
-    usable { integrity := true, attestation := Attestation.vouched }
-           { requireAttested := true, canValidateLocally := false } = true := rfl
 
 end Archival

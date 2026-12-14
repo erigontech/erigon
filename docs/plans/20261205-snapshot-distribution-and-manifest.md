@@ -876,12 +876,14 @@ record that the per-file machine reports into.
 readable-here and publishable-at-once, so there is no representation for a file that is readable
 and withheld. Every row above marked *state no* is this gap.
 
-**Validation of a type the node cannot interpret — resolved.** Validation is a step in the
-process that may default to a no-op, and *where* it happens is negotiated rather than fixed.
-Integrity — the bytes are the ones the name binds — is checkable by anyone without understanding
-the contents and is never negotiable. The content check is separate: a consumer may require an
-attestation, refusing anything nobody vouched for, or validate locally instead. Requiring one is
-what it gives up in order to use storage nobody vouches for.
+**Validation of a type the node cannot interpret — resolved.** The mechanism communicates
+validation *state*, not meaning. What validated means for a file is specific to its type and its
+trust root and is out of scope here, except for core files where the model is defined. Validation
+is a step that may default to a no-op, so a supplier that cannot interpret a type still offers
+sound bytes. Integrity — the bytes are the ones the name binds — is the one check that is not
+type-specific, and it is never negotiable. A consumer either requires a declared vouching or does
+not; what it does when it does not is its own business. Requiring one is what it gives up in order
+to use storage nobody vouches for.
 
 The capability namespace already separates the two: `/snapshot/advertise` offers bytes,
 `/snapshot/attest` vouches for them, and a carrier holds the first without the second. So the

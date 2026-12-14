@@ -244,18 +244,22 @@ caught up - a consumer that cannot tell those apart waits forever for a depth
 nobody holds. So the states are `idle`, `backfilling`, `caughtUp` and
 `boundedBy`, recorded for the role.
 
-## Validation is a step, and where it happens is negotiated
+## Communicating the validation state
 
-Two checks, not one. **Integrity** - that the bytes are the ones the name binds -
-is checkable by anyone, needs no understanding of the contents, and is never
-negotiable. Whether the contents *mean* what the type says is a separate check,
-and it is a step in the process that may default to doing nothing.
+This carries **state, not meaning**. What validated means for a file is specific
+to its type and its trust root, and is out of scope here - except for core files,
+whose model is defined. What the mechanism owes everyone is that the state is
+declared and travels with the offer, so that a consumer can act on it.
 
-A supplier that cannot interpret a type still offers sound bytes. A consumer
-decides where the content check happens: it may **require an attestation**, in
-which case it refuses anything nobody vouched for, or it may validate locally
-instead. That is the trade - requiring an attestation is what a consumer gives
-up in exchange for being able to use storage nobody vouches for.
+**Integrity** is the one check that is not type-specific: the bytes are the ones
+the name binds. It is checkable by anyone, needs no understanding of the
+contents, and is never negotiable. The content check is a separate step, and it
+may default to doing nothing.
+
+A consumer either **requires a declared vouching**, refusing anything nobody
+vouched for, or it does not. That is the whole of the policy: what a consumer
+does when it does not require one is its own business. The trade is requiring a
+vouching versus being able to use storage nobody vouches for.
 
 The capability namespace already separates these. `/snapshot/advertise` offers
 bytes; `/snapshot/attest` vouches that they are right. A carrier holds the first
