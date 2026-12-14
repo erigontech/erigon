@@ -238,14 +238,15 @@ func TestEngineApiEmptyBlockProduction(t *testing.T) {
 func TestEngineApiBuiltBlockEmptyRequestsHash(t *testing.T) {
 	ctx := t.Context()
 	logger := testlog.Logger(t, log.LvlDebug)
-	eat, err := engineapitester.DefaultEngineApiTester(ctx, logger, t.TempDir())
+	genesis, key, err := engineapitester.DefaultEngineApiTesterGenesis()
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		err := eat.Close()
-		require.NoError(t, err)
+	genesis.Config.BogotaTime = common.NewUint64(1)
+	eat, err := engineapitester.InitialiseEngineApiTester(ctx, engineapitester.EngineApiTesterInitArgs{
+		Logger: logger, DataDir: t.TempDir(), Genesis: genesis, CoinbaseKey: key,
 	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, eat.Close()) })
 	eat.Run(t, func(ctx context.Context, t *testing.T, eat engineapitester.EngineApiTester) {
-		// An empty block has no deposit/withdrawal/consolidation requests.
 		payload, err := eat.MockCl.BuildCanonicalBlock(ctx)
 		require.NoError(t, err)
 		require.Empty(t, payload.ExecutionPayload.Transactions)

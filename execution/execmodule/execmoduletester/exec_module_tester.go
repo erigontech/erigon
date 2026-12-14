@@ -534,7 +534,9 @@ func applyOptions(opts []Option) options {
 	}
 	if !opt.skipSystemContracts {
 		addAmsterdamBuilderContracts(opt.genesis)
-		addBogotaPQRegistrationContracts(opt.genesis)
+		if opt.genesis.Config.BogotaTime != nil {
+			AddPQRegistrationContracts(opt.genesis)
+		}
 	}
 	// engine depends on genesis
 	if opt.engine == nil {
@@ -570,10 +572,8 @@ func addAmsterdamBuilderContracts(genesis *types.Genesis) {
 	}
 }
 
-func addBogotaPQRegistrationContracts(genesis *types.Genesis) {
-	if genesis.Config.BogotaTime == nil {
-		return
-	}
+// AddPQRegistrationContracts preserves explicit genesis entries, including accounts with no code.
+func AddPQRegistrationContracts(genesis *types.Genesis) {
 	if genesis.Alloc == nil {
 		genesis.Alloc = types.GenesisAlloc{}
 	}
