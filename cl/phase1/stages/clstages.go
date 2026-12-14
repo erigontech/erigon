@@ -521,8 +521,9 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 						return ForkChoice
 					}
 					next := MetaCatchingUp(args)
-					// A gap part runs only right after ForkChoice, so the head is published before it.
-					if (next == "" || next == ChainTipSync) && chainTipGapOpen(cfg) {
+					// A gap part runs only right after ForkChoice has published the head and the safe block. It also
+					// replaces an ordinary ForwardSync, which cannot reach a fork point below its start.
+					if (next == "" || next == ChainTipSync || next == ForwardSync) && !cfg.safeUpdatePending && chainTipGapOpen(cfg) {
 						cfg.chainTipGapPartPending = true
 						return ForwardSync
 					}

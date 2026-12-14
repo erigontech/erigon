@@ -2963,13 +2963,31 @@ func TestChainTipGapPartRunsAfterForkChoice(t *testing.T) {
 
 				require.Equal(t, ForkChoice, chainTipTransition(f.cfg, args, nil), name)
 
-				f.cfg.safeUpdatePending = false
 				args.headUnpublished = false
+				if safeUpdatePending {
+					require.NotEqual(t, ForwardSync, forkChoiceTransition(f.cfg, args, nil), "%s: the safe update is retried first", name)
+					require.False(t, f.cfg.chainTipGapPartPending, name)
+					f.cfg.safeUpdatePending = false
+				}
 				require.Equal(t, ForwardSync, forkChoiceTransition(f.cfg, args, nil), name)
 				require.True(t, f.cfg.chainTipGapPartPending, name)
 			}
 		}
 	}
+}
+
+// A node an epoch behind would run an ordinary ForwardSync, which starts maxReorgRange slots below the highest seen
+// slot and cannot reach a deeper fork point, so ForkChoice selects the gap part instead.
+func TestChainTipGapPartReplacesAnEpochLagForwardSync(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip, _ := f.gapBelowTheLookupWindow()
+	f.tickTo(tip.Block.Slot)
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+	args := Args{peers: 1, hasDownloaded: true, seenEpoch: 1, targetEpoch: 3, seenSlot: 32, targetSlot: 96}
+	require.Equal(t, ForwardSync, MetaCatchingUp(args))
+
+	require.Equal(t, ForwardSync, ConsensusClStages().Stages[ForkChoice].TransitionFunc(f.cfg, args, nil))
+	require.True(t, f.cfg.chainTipGapPartPending)
 }
 
 // A gap ends once fork choice links it by other means, or once its block's slot is finalized.
@@ -3071,6 +3089,10 @@ type forwardSyncAncestorSentinel struct {
 func (s forwardSyncAncestorSentinel) SendRequest(ctx context.Context, req *sentinelproto.RequestData, opts ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
 	if !strings.Contains(req.Topic, communication.BeaconBlocksByRangeTopic) {
 		return s.chainTipAncestorSentinel.SendRequest(ctx, req, opts...)
+	}
+	// The downloader's probe timer and a part deadline can fire together, and a transport fails such a request at once.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return s.SendPeerRequest(ctx, &sentinelproto.RequestDataWithPeer{Data: req.Data, Topic: req.Topic, Pid: ancestorPeer}, opts...)
 }
@@ -3206,6 +3228,52 @@ func TestForwardSyncRecoversAChainTipGapBelowTheReorgRange(t *testing.T) {
 		require.True(t, ok, "the head root is a known block")
 		require.Equal(t, slot, status.HeadSlot, "the head slot is the slot of the head root")
 	}
+}
+
+// A block in the slot right below the walked branch that is not the missing parent is on another branch.
+func TestForwardSyncEndsAGapWhosePeerServesABlockRightBelowTheBranch(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip, _ := f.gapBelowTheLookupWindow()
+	slot := tip.Block.Slot
+	f.pinCurrentSlot(&slot)
+	f.tickTo(slot)
+	f.process(slot, make(map[common.Hash]error), tip)
+	require.True(t, gapPartSelected(t, f.cfg))
+	f.cfg.chainTipGapPartPending = true
+	other, _ := f.child(f.parent, tip.Block.Slot-1)
+	f.sentinel.serve = servingChain(0, other)
+
+	requests := len(f.sentinel.requests)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
+
+	require.Nil(t, f.cfg.chainTipGap)
+	require.Len(t, f.sentinel.requests, requests+1, "the search ends after one page")
+}
+
+// A peer can answer a range request with only its first blocks. The fork point search asks for the rest of the range
+// before it decides that the peer serves another branch.
+func TestForwardSyncFindsTheForkPointThroughPartialRangeAnswers(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	const tipSlot = 301
+	slot := uint64(tipSlot)
+	f.pinCurrentSlot(&slot)
+	f.tickTo(tipSlot)
+	branch, _ := f.gapBranch(f.parent.Block.Slot+100, tipSlot)
+	f.sentinel.serve = servingChain(0, branch...)
+	f.process(tipSlot, make(map[common.Hash]error), branch[len(branch)-1])
+	gap := f.cfg.chainTipGap
+	require.NotNil(t, gap)
+	require.True(t, gapPartSelected(t, f.cfg))
+	f.cfg.chainTipGapPartPending = true
+	f.sentinel.serve = servingChain(1, branch...)
+
+	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+
+	require.Same(t, gap, f.cfg.chainTipGap)
+	require.Equal(t, branch[0].Block.Slot, gap.forkSlot)
 }
 
 // A gap part runs while the node is at the tip, so it ends at its time limit even when a request is still waiting for
