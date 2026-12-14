@@ -162,10 +162,11 @@ var DownloaderContentDeclaration = Translation{
 	},
 }
 
-// DownloaderGenerateV2 is the recorded translation of 13 rules into
+// DownloaderGenerateV2 is the recorded translation of 14 rules into
 // db/downloader/chaintoml_v2.go, GenerateV2.
 //
 // Rules carried:
+//   - Coordinates.alignment_must_not_gate_the_offer, in spec/lean/Storage/Coordinates.lean
 //   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
 //   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
 //   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
@@ -182,13 +183,14 @@ var DownloaderContentDeclaration = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/downloader.GenerateV2].
 //
-// Code hash 918945552ba792f1; a test runs it.
+// Code hash b136ec2982c69ced; a test runs it.
 var DownloaderGenerateV2 = Translation{
 	File:     "db/downloader/chaintoml_v2.go",
 	Decl:     "GenerateV2",
-	Hash:     "918945552ba792f1",
+	Hash:     "b136ec2982c69ced",
 	Evidence: "exercised",
 	Rules: []Rule{
+		Coordinates_alignment_must_not_gate_the_offer,
 		Lookup_AcceptPolicy,
 		Lookup_Attestation,
 		Lookup_ContentOffer,
@@ -202,6 +204,23 @@ var DownloaderGenerateV2 = Translation{
 		Lookup_one_window_is_a_legal_disposition,
 		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
 		Lookup_usable,
+	},
+}
+
+// DownloaderIsCanonicalFile is the recorded translation of one rule into
+// db/downloader/chaintoml_v2.go, isCanonicalFile.
+//
+// Rules carried:
+//   - Coordinates.alignment_must_not_gate_the_offer, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash c65957eb172172cf; a test runs it.
+var DownloaderIsCanonicalFile = Translation{
+	File:     "db/downloader/chaintoml_v2.go",
+	Decl:     "isCanonicalFile",
+	Hash:     "c65957eb172172cf",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_alignment_must_not_gate_the_offer,
 	},
 }
 

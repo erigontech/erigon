@@ -200,14 +200,11 @@ type DomainFileEntry struct {
 	// files as a valid snapshot-tip state.
 	IsPartialBlock bool `toml:"is_partial_block,omitempty"`
 
-	// PendingReplacement is true when this file is at an irregular step
-	// boundary produced by a fork-from non-aligned cut: the fork's first
-	// retire writes a jagged-step file as a transitional anchor, but
-	// the next retire produces an aligned-step file that supersedes it.
-	// Canonical-view promotion must skip pending-replacement entries —
-	// they don't accumulate toward quorum so the swarm can't lock onto
-	// a transitional shape. Consumers still fetch them (the fork needs
-	// the bytes); only the canonical-promotion path filters them out.
+	// PendingReplacement is true when this file's step range is not
+	// power-of-two aligned, which any cut landing mid-step produces - a
+	// fork-from, or an unwind. A later merge supersedes it. Such an entry is
+	// offered and kept out of the canonical view: a consumer needs the bytes,
+	// and quorum must not lock onto a shape that is about to change.
 	PendingReplacement bool `toml:"pending_replacement,omitempty"`
 }
 
@@ -230,11 +227,7 @@ type BlockFileEntry struct {
 	// ProofRoot is hex-encoded; empty for the canonical block files
 	// today. Reserved for a future history-proof commitment.
 	ProofRoot string `toml:"proof_root,omitempty"`
-	// PendingReplacement is true when this block file is at an
-	// irregular boundary produced by a fork-from non-aligned cut.
-	// Mirrors the DomainFileEntry.PendingReplacement semantics: a
-	// future retire produces an aligned-boundary file that
-	// supersedes it; canonical-view promotion skips it.
+	// PendingReplacement mirrors DomainFileEntry.PendingReplacement.
 	PendingReplacement bool `toml:"pending_replacement,omitempty"`
 }
 
@@ -668,17 +661,20 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 
 		dm := &DomainManifest{}
 
-		// Only include files at canonical boundaries with a torrent hash.
 		// Coverage is computed from kv files only — that's the canonical
 		// primary defining the domain's step coverage.
 		for _, f := range files {
 			r := f.Range()
-			if !isCanonicalFile(r) {
-				continue
-			}
 			if f.TorrentHash == [20]byte{} {
 				continue // no torrent hash yet
 			}
+			// An off-boundary range is the normal product of an unwind that
+			// cut mid-step, and a later merge supersedes it. It is declared
+			// transitional rather than withheld: shape decides what the
+			// catalogue counts, never what a consumer may fetch, and a
+			// consumer needs these bytes to unwind through the steps only
+			// this file covers.
+			transitional := !isCanonicalFile(r)
 			// Always emit an explicit kind so the on-disk file is
 			// unambiguous; the parser still tolerates an empty kind
 			// from older publishers (defaults it to "kv").
@@ -706,6 +702,7 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 				entry.AtTxNum = f.Anchors.AtTxNum
 				entry.IsPartialBlock = f.Anchors.IsPartialBlock
 			}
+			entry.PendingReplacement = transitional
 			dm.Files = append(dm.Files, entry)
 		}
 
@@ -730,6 +727,9 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 		var kvFiles []DomainFileEntry
 		for fi := range dm.Files {
 			f := &dm.Files[fi]
+			if f.PendingReplacement {
+				continue
+			}
 			if f.Kind == "" || f.Kind == KindKVName {
 				kvFiles = append(kvFiles, *f)
 			}
@@ -749,7 +749,10 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 	return manifest
 }
 
-// isCanonicalFile checks if a single file is at a canonical (power-of-2 aligned) boundary.
+// spec:Coordinates.alignment_must_not_gate_the_offer
+//
+// isCanonicalFile reports whether a file sits at a power-of-two aligned step
+// boundary. It marks a transitional entry; it does not gate publication.
 func isCanonicalFile(r snapshotinv.StepRange) bool {
 	size := r.Len()
 	if size == 0 {

@@ -64,6 +64,7 @@
     "file": "db/downloader/chaintoml_v2.go",
     "decl": "GenerateV2",
     "rules": [
+      "Coordinates.alignment_must_not_gate_the_offer",
       "Lookup.AcceptPolicy",
       "Lookup.Attestation",
       "Lookup.ContentOffer",
@@ -78,8 +79,20 @@
       "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
       "Lookup.usable"
     ],
-    "hash": "918945552ba792f1",
+    "hash": "b136ec2982c69ced",
     "evidence": "exercised"
+  },
+  {
+    "file": "db/downloader/chaintoml_v2.go",
+    "decl": "isCanonicalFile",
+    "rules": [
+      "Coordinates.alignment_must_not_gate_the_offer"
+    ],
+    "hash": "c65957eb172172cf",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.alignment_must_not_gate_the_offer"
+    ]
   },
   {
     "file": "db/downloader/chaintoml_v2_servable_filter.go",

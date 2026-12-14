@@ -125,6 +125,7 @@ const (
 	Coordinates_a_mid_step_end_straddles_its_step                                            Rule = "Coordinates.a_mid_step_end_straddles_its_step"
 	Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum Rule = "Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum"
 	Coordinates_aligned                                                                      Rule = "Coordinates.aligned"
+	Coordinates_alignment_must_not_gate_the_offer                                            Rule = "Coordinates.alignment_must_not_gate_the_offer"
 	Coordinates_answeredByFiles                                                              Rule = "Coordinates.answeredByFiles"
 	Coordinates_answeredByWritable                                                           Rule = "Coordinates.answeredByWritable"
 	Coordinates_coverageAfterUnwind                                                          Rule = "Coordinates.coverageAfterUnwind"

@@ -242,4 +242,21 @@ theorem modes_c_and_d_cut_coverage_into_a_step
   rw [hcov]
   exact ⟨hstrict, a_mid_step_end_straddles_its_step h.stepSize (target + 1) hss hmid⟩
 
+/-- **Alignment must not gate the offer.** Modes C and D are the normal way a
+    coverage end stops being step-aligned, so a publisher that emits only
+    step-aligned ranges stops offering its own frontier exactly when an unwind
+    has just produced it: the bytes are held and seedable, and no consumer is
+    told. Shape may decide what the catalogue counts - `Quorum`'s
+    `offer_does_not_confer_quorum` is the converse - never what may be fetched. -/
+theorem alignment_must_not_gate_the_offer
+    (h : Hierarchy) (target : TxNum)
+    (hcd : modeFor h target = Mode.c ∨ modeFor h target = Mode.d)
+    (hmid : (target + 1) % h.stepSize ≠ 0) :
+    aligned h.stepSize (coverageAfterUnwind h target) = false := by
+  have hcov : coverageAfterUnwind h target = target + 1 := by
+    rcases hcd with hm | hm <;> simp [coverageAfterUnwind, hm]
+  rw [hcov]
+  simp [aligned, hmid]
+
+
 end Storage

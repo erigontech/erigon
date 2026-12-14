@@ -87,7 +87,8 @@ func TestGenerateV2FromInventory(t *testing.T) {
 		Local:       true,
 		Trust:       snapshotinv.TrustConsensus,
 	})
-	// Non-canonical file (size 100, not power-of-2) — should be excluded.
+	// Non-canonical file (size 100, not power-of-2) — offered, declared
+	// transitional, and kept out of the canonical view.
 	_ = inv.AddFile(&snapshotinv.FileEntry{
 		Domain:      snapshotinv.DomainAccounts,
 		FromStep:    3072,
@@ -104,14 +105,21 @@ func TestGenerateV2FromInventory(t *testing.T) {
 	require.Len(t, manifest.Blocks, 1)
 	require.Contains(t, blockNames(manifest.Blocks), "v1.0-000000-000500-headers.seg")
 
-	// Domain: only canonical files included.
+	// Domain: every held file is offered; the non-canonical one is marked.
 	acc := manifest.Domains["accounts"]
 	require.NotNil(t, acc)
-	require.Len(t, acc.Files, 2) // 0-2048 and 2048-3072 (both canonical), 3072-3172 excluded (non-pow2)
+	require.Len(t, acc.Files, 3)
 	require.Equal(t, "v1.0-accounts.0-2048.kv", acc.Files[0].Name)
 	require.Equal(t, "verified", acc.Files[0].Trust)
+	require.False(t, acc.Files[0].PendingReplacement)
 	require.Equal(t, "v1.0-accounts.2048-3072.kv", acc.Files[1].Name)
 	require.Equal(t, "consensus", acc.Files[1].Trust)
+	require.False(t, acc.Files[1].PendingReplacement)
+	require.Equal(t, "v1.0-accounts.3072-3172.kv", acc.Files[2].Name)
+	require.True(t, acc.Files[2].PendingReplacement, "size 100 is not power-of-2 aligned")
+
+	require.Equal(t, [2]uint64{0, 3072}, acc.Coverage,
+		"a transitional entry does not move the domain's canonical span")
 }
 
 // TestGenerateV2_AdvertisesAccessors verifies that accessor files

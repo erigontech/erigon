@@ -32,6 +32,7 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Coordinates_alignment_must_not_gate_the_offer
 var _ = traced.Lookup_AcceptPolicy
 var _ = traced.Lookup_Attestation
 var _ = traced.Lookup_ContentOffer
@@ -68,8 +69,11 @@ var _ = BuildResidency
 // Quorum.mayAdvertise
 var _ = FilterManifestByServable
 
-// Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.Windows, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.one_window_is_a_legal_disposition, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
+// Coordinates.alignment_must_not_gate_the_offer, Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.Windows, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.one_window_is_a_legal_disposition, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
 var _ = GenerateV2
+
+// Coordinates.alignment_must_not_gate_the_offer
+var _ = isCanonicalFile
 
 // Residency.a_lease_outlasts_its_period, Residency.leaseEnd, Residency.same_period_same_lease
 var _ = residencyLeaseEnd
