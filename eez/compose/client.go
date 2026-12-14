@@ -357,8 +357,8 @@ func (c *Client) take(ctx context.Context, f *composepb.Frame, position *framePo
 		return fmt.Errorf("frame %d arrived after %d", seq, position.through)
 	}
 	r := Request{Frame: n, Outcome: f.GetOutcome(), Dispose: f.GetDispose()}
-	if r.Outcome != nil && (r.Outcome.TicketId == nil || r.Outcome.GetBlock() == nil || r.Outcome.GetKind() == nil) {
-		c.logger.Error("[eez] malformed frame skipped", "event", "eez.composer.sequencer.frame_malformed", "seq", seq)
+	if err := wellFormed(r); err != nil {
+		c.logger.Error("[eez] malformed frame skipped", "event", "eez.composer.sequencer.frame_malformed", "seq", seq, "err", err)
 		position.through = seq
 		return nil
 	}
@@ -366,6 +366,42 @@ func (c *Client) take(ctx context.Context, f *composepb.Frame, position *framePo
 		return ctx.Err()
 	}
 	position.through = seq
+	return nil
+}
+
+// wellFormed reports why r's outcome or dispose frame is malformed: a field
+// missing, or a hash not 32 bytes, which the held pool would pad into
+// another.
+func wellFormed(r Request) error {
+	isHash := func(b []byte) bool { return len(b) == length.Hash }
+	if o := r.Outcome; o != nil {
+		switch {
+		case o.TicketId == nil || o.GetBlock() == nil || o.GetKind() == nil:
+			return errors.New("an outcome without its ticket, block or kind")
+		case !isHash(o.GetBlock().GetHash()):
+			return errors.New("an outcome's block hash is not 32 bytes")
+		}
+		switch k := o.GetKind().(type) {
+		case *composepb.Outcome_Staged:
+			if !isHash(k.Staged) {
+				return errors.New("a staged batch id is not 32 bytes")
+			}
+		case *composepb.Outcome_Rejected:
+			if c := k.Rejected.GetCulprit(); len(c) > 0 && !isHash(c) {
+				return errors.New("a culprit is not 32 bytes")
+			}
+		}
+	}
+	for _, b := range r.Dispose.GetDispositions() {
+		if !isHash(b.GetBatchId()) {
+			return errors.New("a disposed batch id is not 32 bytes")
+		}
+		for _, tx := range b.GetTxs() {
+			if !isHash(tx.GetHash()) {
+				return errors.New("a disposed transaction hash is not 32 bytes")
+			}
+		}
+	}
 	return nil
 }
 

@@ -314,3 +314,52 @@ func TestClientServesTheBlocksItBuilt(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []*types.Block{chain[1]}, blocks, "the sequencer serves neither")
 }
+
+// TestClientSkipsMalformedFrames: an outcome or dispose frame whose hashes
+// are not 32 bytes is skipped, counted as taken, never passed on: a staged
+// batch id, a block hash, a culprit, a disposed batch id or transaction.
+func TestClientSkipsMalformedFrames(t *testing.T) {
+	c := &Client{logger: log.New()}
+	id, n := uint64(3), uint64(8)
+	hash, short := make([]byte, 32), []byte{0xf}
+	outcome := func(block []byte, kind any) *composepb.Frame {
+		o := &composepb.Outcome{TicketId: &id, Block: &composepb.BlockRef{Number: &n, Hash: block}}
+		switch k := kind.(type) {
+		case *composepb.Outcome_Staged:
+			o.Kind = k
+		case *composepb.Outcome_Rejected:
+			o.Kind = k
+		}
+		return &composepb.Frame{Kind: &composepb.Frame_Outcome{Outcome: o}}
+	}
+	dispose := func(batch, tx []byte) *composepb.Frame {
+		return &composepb.Frame{Kind: &composepb.Frame_Dispose{Dispose: &composepb.Dispose{Dispositions: []*composepb.BatchDisposition{
+			{BatchId: batch, Txs: []*composepb.DisposedTx{{Hash: tx}}},
+		}}}}
+	}
+	for _, c2 := range []struct {
+		name  string
+		frame *composepb.Frame
+		ok    bool
+	}{
+		{"staged", outcome(hash, &composepb.Outcome_Staged{Staged: hash}), true},
+		{"rejected without a culprit", outcome(hash, &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{}}), true},
+		{"disposed", dispose(hash, hash), true},
+		{"a short staged batch id", outcome(hash, &composepb.Outcome_Staged{Staged: short}), false},
+		{"a short block hash", outcome(short, &composepb.Outcome_Staged{Staged: hash}), false},
+		{"a short culprit", outcome(hash, &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{Culprit: short}}), false},
+		{"a short disposed batch id", dispose(short, hash), false},
+		{"a short disposed transaction", dispose(hash, short), false},
+	} {
+		t.Run(c2.name, func(t *testing.T) {
+			requests := make(chan Request, 1)
+			var position framePosition
+			position.follow(Instance{1}, 1)
+			seq := uint64(1)
+			c2.frame.Seq = &seq
+			require.NoError(t, c.take(t.Context(), c2.frame, &position, requests))
+			require.Equal(t, uint64(1), position.through, "taken")
+			require.Len(t, requests, map[bool]int{true: 1, false: 0}[c2.ok])
+		})
+	}
+}
