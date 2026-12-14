@@ -268,9 +268,10 @@ jobs:
 
   notify:
     needs: [fuzz, reorg]
-    # Only alert on scheduled failures: manual/dispatch runs are watched by
-    # whoever triggered them. `always()` lets this run despite `fuzz` failing.
-    if: ${{ always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && github.event_name == 'schedule' }}
+    # A job can time out with result 'cancelled' while the workflow is still active.
+    if: >-
+      github.event_name == 'schedule' && !cancelled() &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -391,7 +392,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Notify Discord
-        if: always()
+        if: ${{ !cancelled() }}
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
