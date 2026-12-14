@@ -354,7 +354,7 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 	)
 
 	tracer := evm.Config().Tracer
-	gasTracing := tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
+	gasTracing := evm.callTracingEnabled()
 	// One defer, so the compiler can open-code it despite the many returns.
 	defer func() {
 		if depth == 0 {
@@ -490,7 +490,7 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 	gasRemaining = gas
 	inputTotal := gas.Total()
 	tracer := evm.Config().Tracer
-	gasTracing := tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
+	gasTracing := evm.callTracingEnabled()
 	defer func() {
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
 		if gasTracing {
@@ -559,7 +559,7 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 	gasRemaining = gas
 	inputTotal := gas.Total()
 	tracer := evm.Config().Tracer
-	gasTracing := tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
+	gasTracing := evm.callTracingEnabled()
 	defer func() {
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
 		if gasTracing {
@@ -618,7 +618,7 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	gasRemaining = gas
 	inputTotal := gas.Total()
 	tracer := evm.Config().Tracer
-	gasTracing := tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
+	gasTracing := evm.callTracingEnabled()
 	defer func() {
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
 		if gasTracing {
@@ -787,7 +787,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	}
 	inputTotal := gas.Total()
 	tracer := evm.Config().Tracer
-	gasTracing := tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
+	gasTracing := evm.callTracingEnabled()
 	var (
 		snapshot      int
 		snapshotTaken bool
@@ -1018,6 +1018,11 @@ func (evm *EVM) GetVMContext() *tracing.VMContext {
 		Rules:            &rules,
 		TxHash:           evm.TxHash,
 	}
+}
+
+func (evm *EVM) callTracingEnabled() bool {
+	tracer := evm.config.Tracer
+	return tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
 }
 
 func (evm *EVM) traceIO(typ OpCode, caller accounts.Address) bool {

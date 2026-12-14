@@ -597,22 +597,16 @@ func TestGrpcServerCachedFrameRejectionBeforeProofs(t *testing.T) {
 		t.Run(tc.reason.String(), func(t *testing.T) {
 			ctx, pool, sender := framePoolEnv(t)
 			pool.chainID.SetUint64(1)
-			frame := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
 			// The cached rejection must take precedence over the invalid proof.
-			proof := (types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.Hash{1}}).ProofFrame(make([]byte, 65), 3100)
-			frame.Frames = append([]types.Frame{proof}, frame.Frames...)
-			var encoded bytes.Buffer
-			require.NoError(t, frame.MarshalBinary(&encoded))
-			hash, err := types.TransactionHashFromEncoding(encoded.Bytes())
-			require.NoError(t, err)
-			pool.frameRejections.Add(string(hash[:]), frameRejection{generation: pool.stateGeneration, reason: tc.reason})
+			frame := framePoolSlotWithInvalidProof(t, sender)
+			pool.frameRejections.Add(string(frame.IDHash[:]), frameRejection{generation: pool.stateGeneration, reason: tc.reason})
 			server := NewGrpcServer(ctx, pool, pool.poolDB, nil, pool.chainID, pool.logger)
-			reply, err := server.Add(ctx, &txpoolproto.AddRequest{RlpTxs: [][]byte{encoded.Bytes()}})
+			reply, err := server.Add(ctx, &txpoolproto.AddRequest{RlpTxs: [][]byte{frame.Rlp}})
 			require.NoError(t, err)
 			require.Equal(t, []string{tc.reason.String()}, reply.Errors)
 			require.Equal(t, []txpoolproto.ImportResult{tc.want}, reply.Imported)
 			require.Empty(t, pool.ethBackend.(*frameValidationBackend).calls)
-			require.NotEqual(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(hash[:]))
+			require.NotEqual(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(frame.IDHash[:]))
 		})
 	}
 }
@@ -660,26 +654,21 @@ func TestGrpcServerRejectedFrameResubmission(t *testing.T) {
 func TestGrpcServerFramePrefixRejectionKnownToGossip(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	pool.chainID.SetUint64(1)
-	frame := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
-	frame.Frames[0].Limits.Execution = 150_000
-	var encoded bytes.Buffer
-	require.NoError(t, frame.MarshalBinary(&encoded))
-	hash, err := types.TransactionHashFromEncoding(encoded.Bytes())
-	require.NoError(t, err)
+	frame := framePoolSlotOverValidationLimit(t, sender)
 	server := NewGrpcServer(ctx, pool, pool.poolDB, nil, pool.chainID, pool.logger)
-	request := &txpoolproto.AddRequest{RlpTxs: [][]byte{encoded.Bytes()}}
+	request := &txpoolproto.AddRequest{RlpTxs: [][]byte{frame.Rlp}}
 	reply, err := server.Add(ctx, request)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolproto.ImportResult{txpoolproto.ImportResult_INVALID}, reply.Imported)
 	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
-		known, readErr := pool.IdHashKnown(tx, hash[:])
+		known, readErr := pool.IdHashKnown(tx, frame.IDHash[:])
 		require.True(t, known, "gossip must not fetch a prefix already rejected by RPC")
 		return readErr
 	}))
 	retry, err := server.Add(ctx, request)
 	require.NoError(t, err)
 	require.Equal(t, reply, retry)
-	require.NotEqual(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(hash[:]))
+	require.NotEqual(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(frame.IDHash[:]))
 	require.Empty(t, pool.ethBackend.(*frameValidationBackend).calls)
 }
 

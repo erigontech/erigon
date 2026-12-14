@@ -113,14 +113,19 @@ func framePoolSlot(t *testing.T, sender common.Address, tip, feePerGas uint64) *
 
 func framePoolSlotWithNonce(t *testing.T, sender common.Address, nonce, tip, feePerGas uint64) *TxnSlot {
 	t.Helper()
+	return framePoolSlotFromTransaction(t, framePoolTransaction(sender, nonce, tip, feePerGas))
+}
+
+func framePoolTransaction(sender common.Address, nonce, tip, feePerGas uint64) *types.FrameTransaction {
 	tx := &types.FrameTransaction{
-		Nonce:   nonce,
-		ChainID: *uint256.NewInt(1), SenderAddress: sender,
-		Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}}},
-		Fees:   types.FrameFees{TipCap: *uint256.NewInt(tip)},
+		ChainID:       *uint256.NewInt(1),
+		Nonce:         nonce,
+		SenderAddress: sender,
+		Frames:        []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}}},
+		Fees:          types.FrameFees{TipCap: *uint256.NewInt(tip)},
 	}
 	tx.Fees.MaxFee.Mul(uint256.NewInt(tx.GetGasLimit()), uint256.NewInt(feePerGas))
-	return framePoolSlotFromTransaction(t, tx)
+	return tx
 }
 
 func framePoolSlotFromTransaction(t *testing.T, tx *types.FrameTransaction) *TxnSlot {
@@ -128,6 +133,25 @@ func framePoolSlotFromTransaction(t *testing.T, tx *types.FrameTransaction) *Txn
 	var data bytes.Buffer
 	require.NoError(t, tx.MarshalBinary(&data))
 	return &TxnSlot{Txn: tx, Nonce: tx.Nonce, Rlp: data.Bytes(), IDHash: tx.Hash(), Size: uint32(data.Len())}
+}
+
+func framePoolSlotOverValidationLimit(t *testing.T, sender common.Address) *TxnSlot {
+	t.Helper()
+	tx := framePoolTransaction(sender, 0, 1, 2)
+	tx.Frames[0].Limits.Execution = 150_000
+	tx.Fees.MaxFee.SetUint64(2 * tx.GetGasLimit())
+	require.NoError(t, tx.Validate())
+	return framePoolSlotFromTransaction(t, tx)
+}
+
+func framePoolSlotWithInvalidProof(t *testing.T, sender common.Address) *TxnSlot {
+	t.Helper()
+	tx := framePoolTransaction(sender, 0, 1, 2)
+	require.NoError(t, tx.Validate())
+	claim := types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.Hash{1}}
+	proof := claim.ProofFrame(make([]byte, crypto.SignatureLength), 3_100)
+	tx.Frames = append([]types.Frame{proof}, tx.Frames...)
+	return framePoolSlotFromTransaction(t, tx)
 }
 
 func TestFramePoolBogotaActivation(t *testing.T) {
@@ -174,7 +198,7 @@ func TestFramePoolPrecheckBeforeProofs(t *testing.T) {
 		{"within budget", 1, mdgas.MdGas{Execution: 93_000, State: 500_000}, "verification frame 0 failed: invalid native proof"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			frame := framePoolSlot(t, common.Address{1}, 1, 2).Txn.(*types.FrameTransaction)
+			frame := framePoolTransaction(common.Address{1}, 0, 1, 2)
 			frame.Frames[0].Limits = tc.limits
 			proofs := make([]types.Frame, tc.proofs)
 			for i := range proofs {
@@ -211,20 +235,17 @@ func TestFramePoolDirectAdmissionChecksProofs(t *testing.T) {
 	for _, name := range []string{"constructed", "replaced parsed transaction"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, pool, sender := framePoolEnv(t)
-			slot := framePoolSlot(t, sender, 1, 2)
-			frame := slot.Txn.(*types.FrameTransaction)
+			slot := framePoolSlotWithInvalidProof(t, sender)
 			if name == "replaced parsed transaction" {
-				parser := NewTxnParseContext(frame.ChainID)
+				valid := framePoolSlot(t, sender, 1, 2)
+				parser := NewTxnParseContext(*valid.Txn.GetChainID())
 				var parsed TxnSlot
 				var parsedSender common.Address
-				_, err := parser.ParseTransaction(slot.Rlp, 0, &parsed, parsedSender[:], false, true, nil)
+				_, err := parser.ParseTransaction(valid.Rlp, 0, &parsed, parsedSender[:], false, true, nil)
 				require.NoError(t, err)
-				parsed.Txn = frame
+				parsed.Txn = slot.Txn
 				slot = &parsed
 			}
-			require.NoError(t, frame.Validate())
-			proof := (types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.Hash{1}}).ProofFrame(make([]byte, 65), 3100)
-			frame.Frames = append([]types.Frame{proof}, frame.Frames...)
 			var txns TxnSlots
 			txns.Append(slot, sender[:], true)
 			reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -259,7 +280,7 @@ func TestFramePoolBudgetDoesNotRestrictMinedTransactions(t *testing.T) {
 	sig, err := crypto.Sign(claim.Message[:], key)
 	require.NoError(t, err)
 	witness := append([]byte{sig[crypto.RecoveryIDOffset]}, sig[:crypto.RecoveryIDOffset]...)
-	frame := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
+	frame := framePoolTransaction(sender, 0, 1, 2)
 	proofs := make([]types.Frame, 15)
 	for i := range proofs {
 		proofs[i] = claim.ProofFrame(witness, 7000)
@@ -1354,7 +1375,7 @@ func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, pool, sender := framePoolEnv(t)
 			frameSender := common.Address{2}
-			body := framePoolSlot(t, frameSender, 1, 2).Txn.(*types.FrameTransaction)
+			body := framePoolTransaction(frameSender, 0, 1, 2)
 			frame := framePoolSlotWithBlob(t, body)
 			setCode := remoteSetCodeTxn(t, 0, 1)
 			var slots TxnSlots
@@ -1414,7 +1435,7 @@ func TestFrameSidecarRejectionAcrossPreparationRetry(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, pool, sender := framePoolEnv(t)
 				frameSender := common.Address{2}
-				body := framePoolSlot(t, frameSender, 1, 2).Txn.(*types.FrameTransaction)
+				body := framePoolTransaction(frameSender, 0, 1, 2)
 				frame := framePoolSlotWithBlob(t, body)
 				frame.BlobBundles[0].Blob[31] ^= 1 // The proof still covers the original blob.
 				pool.cfg.TotalBlobPoolLimit = tc.firstBlobLimit
@@ -1458,8 +1479,9 @@ func TestFrameSidecarRejectionAcrossPreparationRetry(t *testing.T) {
 
 func TestFramePoolStaleBatchPreservesPrecheckRejection(t *testing.T) {
 	_, pool, sender := framePoolEnv(t)
-	invalid := framePoolSlot(t, sender, 3, 2)
-	invalid.Txn.(*types.FrameTransaction).Frames[0].Mode = 4
+	invalidTx := framePoolTransaction(sender, 0, 3, 2)
+	invalidTx.Frames[0].Mode = 4
+	invalid := framePoolSlotFromTransaction(t, invalidTx)
 	rejected := framePoolSlot(t, common.Address{2}, 1, 2)
 	pending := framePoolSlot(t, common.Address{3}, 1, 2)
 	ordinary := newTestTxnSlot(0, 0, 1, 2, 21_000)
@@ -1677,7 +1699,7 @@ func framePoolSlotWithBlob(t *testing.T, frame *types.FrameTransaction) *TxnSlot
 func TestFramePoolBlobFeeFloor(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	pool.pendingBlobFee.Store(1)
-	frame := framePoolSlot(t, sender, 0, pool.cfg.MinFeeCap).Txn.(*types.FrameTransaction)
+	frame := framePoolTransaction(sender, 0, 0, pool.cfg.MinFeeCap)
 	slot := framePoolSlotWithBlob(t, frame)
 	require.True(t, frame.Fees.MaxFee.LtUint64(frame.GetBlobGas()))
 	var txns TxnSlots
@@ -1692,7 +1714,7 @@ func TestFramePoolBlobFeeFloor(t *testing.T) {
 func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	pool.ethBackend.(*frameValidationBackend).balance = common.Ether
-	frame := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
+	frame := framePoolTransaction(sender, 0, 1, 2)
 	frame.Fees.MaxFee.SetUint64(2*frame.GetGasLimit() + 2*params.GasPerBlob)
 	slot := framePoolSlotWithBlob(t, frame)
 	pool.cfg.BlobSlots = 0
@@ -1749,7 +1771,7 @@ func TestFramePoolRemoteBlobPriceLimit(t *testing.T) {
 	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 
 	// The budget covers the execution price limit exactly when blob gas costs 1 wei.
-	frame := framePoolSlot(t, sender, 1, pool.cfg.MinFeeCap).Txn.(*types.FrameTransaction)
+	frame := framePoolTransaction(sender, 0, 1, pool.cfg.MinFeeCap)
 	frame.Fees.MaxFee.AddUint64(&frame.Fees.MaxFee, params.GasPerBlob)
 	slot := framePoolSlotWithBlob(t, frame)
 	var txns TxnSlots
@@ -1776,7 +1798,7 @@ func TestFramePoolSponsoredBlobFeeFalls(t *testing.T) {
 	change := newBlockChangeForAccounts(common.Hash{1}, 0, sender, backend.payer)
 	change.PendingBlockBaseFee, change.PendingBlobFeePerGas = 10, 2
 	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	frame := framePoolSlot(t, sender, 1, 1).Txn.(*types.FrameTransaction)
+	frame := framePoolTransaction(sender, 0, 1, 1)
 	frame.Frames[0].Limits.Execution = 10_000
 	frame.Fees.MaxFee.SetUint64(frame.GetGasLimit()*10 + params.GasPerBlob)
 	slot := framePoolSlotWithBlob(t, frame)
@@ -1807,7 +1829,7 @@ func TestFramePoolUnwindPooledBlobPreservesReservation(t *testing.T) {
 	backend.balance = common.Ether
 	pool.pendingBlobFee.Store(1)
 
-	frameTx := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
+	frameTx := framePoolTransaction(sender, 0, 1, 2)
 	frameTx.Fees.MaxFee.SetUint64(2*frameTx.GetGasLimit() + 2*params.GasPerBlob)
 	frame := framePoolSlotWithBlob(t, frameTx)
 
@@ -3172,16 +3194,18 @@ func TestFramePoolReplacementIncreasesGasBudget(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 
-	replacement := framePoolSlot(t, sender, 15, 150).Txn.(*types.FrameTransaction)
+	replacement := framePoolTransaction(sender, 0, 15, 150)
 	intrinsic, _, _, err := replacement.GasLimits()
 	require.NoError(t, err)
 	replacement.Frames[0].Limits.Execution = 2*first.GetGas() - intrinsic
 	txns.Txns[0] = framePoolSlotFromTransaction(t, replacement)
 	require.Equal(t, 2*first.GetGas(), txns.Txns[0].GetGas())
+	replacementHash, err := types.TransactionHashFromEncoding(txns.Txns[0].Rlp)
+	require.NoError(t, err)
 	reasons, err = pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-	require.Contains(t, pool.byHash, string(txns.Txns[0].IDHash[:]))
+	require.Contains(t, pool.byHash, string(replacementHash[:]))
 	require.NotContains(t, pool.byHash, string(first.IDHash[:]))
 }
 
@@ -3224,7 +3248,7 @@ func TestFramePoolSenderDisablesECDSA(t *testing.T) {
 
 func TestAddedBlobsOfFrameReplacement(t *testing.T) {
 	_, pool, sender := framePoolEnv(t)
-	frame := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
+	frame := framePoolTransaction(sender, 0, 1, 2)
 	pooled := framePoolSlotWithBlob(t, frame)
 	pooled.SenderID = 7
 	ordinary := makeBlobSlot(1, false)

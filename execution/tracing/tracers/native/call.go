@@ -64,7 +64,7 @@ type callFrame struct {
 	Gas            hexutil.Uint64  `json:"gas" ethjson:"quantity"`
 	StateGas       *hexutil.Uint64 `json:"stateGasReservoir,omitempty" ethjson:"quantity"` // amsterdam: reservoir at frame entry, present on every frame.
 	GasUsed        hexutil.Uint64  `json:"gasUsed" ethjson:"quantity"`                     // root frame: receipt gas after refund and floor; child frame: gas minus the gas_left returned, so it includes the state-gas spill.
-	RegularGasUsed *hexutil.Uint64 `json:"regularGasUsed,omitempty" ethjson:"quantity"`    // amsterdam root frame: execution block contribution before refunds, with calldata floor.
+	RegularGasUsed *hexutil.Uint64 `json:"regularGasUsed,omitempty" ethjson:"quantity"`    // From Amsterdam, the root reports the transaction's execution gas after applying the floor and before refunds.
 	StateGasUsed   *hexutil.Int64  `json:"stateGasUsed,omitempty" ethjson:"quantity"`      // amsterdam root frame: nonnegative block contribution; EIP-8141 frame: the frame receipt's state gas.
 	GasRefund      *hexutil.Uint64 `json:"gasRefund,omitempty" ethjson:"quantity"`
 	To             *common.Address `json:"to,omitempty" ethjson:"data"`

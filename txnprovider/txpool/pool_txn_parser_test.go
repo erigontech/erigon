@@ -107,7 +107,7 @@ func TestFrameSerializedSizeLimit(t *testing.T) {
 		{"large wrapped body", 128 * 1024, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			frame := framePoolSlot(t, common.Address{1}, 1, 2).Txn.(*types.FrameTransaction)
+			frame := framePoolTransaction(common.Address{1}, 0, 1, 2)
 			frame.Frames[0].Data = make([]byte, tc.dataSize)
 			var encoded bytes.Buffer
 			if tc.wrapped {
@@ -1047,7 +1047,7 @@ func TestKnownWrappedBlobTxnRejectedBeforeBlobs(t *testing.T) {
 func TestFrameIDHashMatchesWarmupCopyHash(t *testing.T) {
 	for _, wrapped := range []bool{false, true} {
 		t.Run(strconv.FormatBool(wrapped), func(t *testing.T) {
-			frame := framePoolSlot(t, common.Address{1}, 1, 2).Txn.(*types.FrameTransaction)
+			frame := framePoolTransaction(common.Address{1}, 0, 1, 2)
 			frame.Frames[0].Data = []byte{1, 2, 3}
 			var encoded bytes.Buffer
 			if wrapped {

@@ -201,6 +201,27 @@ func (tx *FrameTransaction) ExpiryFrame() *Frame {
 // Validate checks structure, gas limits and native proofs without reading state.
 // Authorization, nonce consumption and payment are checked during frame execution.
 func (tx *FrameTransaction) Validate() error {
+	_, err := tx.ValidatedGasLimits()
+	return err
+}
+
+// ValidatedGasLimits performs the same checks as Validate and returns the
+// execution and state limits without scanning the frame data a second time.
+func (tx *FrameTransaction) ValidatedGasLimits() (mdgas.MdGas, error) {
+	if err := tx.validateStructure(); err != nil {
+		return mdgas.MdGas{}, err
+	}
+	_, _, limits, err := tx.GasLimits()
+	if err != nil {
+		return mdgas.MdGas{}, err
+	}
+	if limits.Execution > params.MaxTxnGasLimit {
+		return mdgas.MdGas{}, errors.New("frame transaction exceeds execution gas cap")
+	}
+	return limits, tx.validateProtocolProofs()
+}
+
+func (tx *FrameTransaction) validateStructure() error {
 	if err := tx.ValidateNonce(); err != nil {
 		return err
 	}
@@ -249,14 +270,7 @@ func (tx *FrameTransaction) Validate() error {
 			expirySeen = true
 		}
 	}
-	_, _, limits, err := tx.GasLimits()
-	if err != nil {
-		return err
-	}
-	if limits.Execution > params.MaxTxnGasLimit {
-		return errors.New("frame transaction exceeds execution gas cap")
-	}
-	return tx.validateProtocolProofs()
+	return nil
 }
 
 func (tx *FrameTransaction) Type() byte { return FrameTxType }
@@ -306,10 +320,6 @@ func (tx *FrameTransaction) GetGasLimit() uint64 {
 // limit. Each dimension has its own budget.
 func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.MdGas, err error) {
 	args := mdgas.FrameIntrinsicGasCalcArgs{FramesLen: uint64(len(tx.Frames))}
-	addData := func(data []byte) {
-		args.DataLen += uint64(len(data))
-		args.DataNonZeroLen += uint64(mdgas.CountNonZeroBytes(data))
-	}
 	var total uint64
 	for i := range tx.Frames {
 		frame := &tx.Frames[i]
@@ -326,15 +336,14 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 		if !frame.Value.IsZero() && frame.ResolvedTarget(tx.SenderAddress) != tx.SenderAddress {
 			args.ValueTransfersLen++
 		}
-		if frame.Mode == FrameProof && len(frame.Data) >= FrameProofHeaderSize {
-			addData(frame.Data[:FrameProofHeaderSize])
-			witnessLen := uint64(len(frame.Data) - FrameProofHeaderSize)
-			// All witness bytes are priced as nonzero.
-			args.DataLen += witnessLen
-			args.DataNonZeroLen += witnessLen
-		} else {
-			addData(frame.Data)
+		data := frame.Data
+		args.DataLen += uint64(len(data))
+		if header, witness, ok := frame.proofParts(); ok {
+			// Only the header gets the zero-byte discount.
+			data = header
+			args.DataNonZeroLen += uint64(len(witness))
 		}
+		args.DataNonZeroLen += uint64(mdgas.CountNonZeroBytes(data))
 	}
 	intrinsicGas := mdgas.CalcFrameIntrinsicGas(args)
 	intrinsic, floor = intrinsicGas.ExecutionGas, intrinsicGas.FloorGasCost
@@ -394,13 +403,15 @@ func (tx *FrameTransaction) AsMessage(_ Signer, baseFee *uint256.Int, rules *cha
 	if rules.ChainID != nil && !tx.ChainID.Eq(rules.ChainID) {
 		return nil, ErrInvalidChainId
 	}
-	if err := tx.Validate(); err != nil {
+	limits, err := tx.ValidatedGasLimits()
+	if err != nil {
 		return nil, err
 	}
-	feeCap := *tx.GetFeeCap()
+	gasLimit := limits.Total()
+	feeCap := *tx.Fees.ExecutionFeeCap(gasLimit, tx.GetBlobGas(), new(uint256.Int))
 	msg := &Message{
 		from: accounts.InternAddress(tx.SenderAddress), nonce: tx.Nonce,
-		gasLimit: tx.GetGasLimit(), gasPrice: feeCap, feeCap: feeCap, tipCap: tx.Fees.TipCap,
+		gasLimit: gasLimit, gasPrice: feeCap, feeCap: feeCap, tipCap: tx.Fees.TipCap,
 		blobHashes: tx.BlobVersionedHashes,
 		checkNonce: true, checkTransaction: true, checkGas: true,
 		frameTransaction: tx,
@@ -468,6 +479,9 @@ func (tx *FrameTransaction) EncodingSize() int {
 	return 1 + rlp.ListLen(payloadSize)
 }
 
+// Hash returns the transaction ID. It combines the signing hash with the
+// Keccak-256 hash of the witness digests concatenated in frame order.
+// With no proofs, the second component is Keccak-256 of the empty byte string.
 func (tx *FrameTransaction) Hash() common.Hash {
 	if hash := tx.hash.Load(); hash != nil {
 		return *hash
@@ -475,9 +489,8 @@ func (tx *FrameTransaction) Hash() common.Hash {
 	signingHash := tx.SigningHash(nil)
 	var digests []byte
 	for i := range tx.Frames {
-		frame := &tx.Frames[i]
-		if frame.Mode == FrameProof && len(frame.Data) >= FrameProofHeaderSize {
-			digest := crypto.Keccak256Hash(frame.Data[FrameProofHeaderSize:])
+		if _, witness, ok := tx.Frames[i].proofParts(); ok {
+			digest := crypto.Keccak256Hash(witness)
 			digests = append(digests, digest[:]...)
 		}
 	}
@@ -486,20 +499,71 @@ func (tx *FrameTransaction) Hash() common.Hash {
 	return hash
 }
 
+type frameTxSigHash struct {
+	ChainID             *uint256.Int
+	NonceKeys           FrameNonceKeys
+	Nonce               uint64
+	SenderAddress       *common.Address
+	Frames              []any // *Frame or *proofFrameSigHash
+	Fees                *FrameFees
+	BlobVersionedHashes []common.Hash
+}
+
+type proofFrameSigHash struct {
+	Mode   uint8
+	Flags  uint8
+	Target *common.Address `rlp:"nil"`
+	Limits *mdgas.MdGas
+	Value  *uint256.Int
+	Data   proofDataSigHash
+}
+
+type proofDataSigHash struct {
+	Header     []byte
+	WitnessLen uint64
+}
+
+// SigningHash replaces each PROOF frame's data with its claim header and
+// witness length. All other fields keep their wire encoding. This lets a
+// prover compute the signing hash before generating a witness over that hash.
 func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {
+	// Hashing can precede validation, so we cannot assume proofs form a prefix.
+	for i := range tx.Frames {
+		if tx.Frames[i].Mode == FrameProof {
+			return tx.signingHashWithProofs()
+		}
+	}
+	return prefixedRlpHash(FrameTxType, (*frameTransactionRLP)(tx))
+}
+
+func (tx *FrameTransaction) signingHashWithProofs() common.Hash {
 	frames := make([]any, len(tx.Frames))
 	for i := range tx.Frames {
 		frame := &tx.Frames[i]
-		if frame.Mode != FrameProof || len(frame.Data) < FrameProofHeaderSize {
+		header, witness, ok := frame.proofParts()
+		if !ok {
 			frames[i] = frame
 			continue
 		}
-		data := []any{frame.Data[:FrameProofHeaderSize], uint64(len(frame.Data) - FrameProofHeaderSize)}
-		var target []byte
-		if frame.Target != nil {
-			target = frame.Target[:]
+		frames[i] = &proofFrameSigHash{
+			Mode:   frame.Mode,
+			Flags:  frame.Flags,
+			Target: frame.Target,
+			Limits: &frame.Limits,
+			Value:  &frame.Value,
+			Data: proofDataSigHash{
+				Header:     header,
+				WitnessLen: uint64(len(witness)),
+			},
 		}
-		frames[i] = []any{frame.Mode, frame.Flags, target, frame.Limits, frame.Value, data}
 	}
-	return prefixedRlpHash(FrameTxType, []any{tx.ChainID, tx.NonceKeys, tx.Nonce, tx.SenderAddress, frames, tx.Fees, tx.BlobVersionedHashes})
+	return prefixedRlpHash(FrameTxType, &frameTxSigHash{
+		ChainID:             &tx.ChainID,
+		NonceKeys:           tx.NonceKeys,
+		Nonce:               tx.Nonce,
+		SenderAddress:       &tx.SenderAddress,
+		Frames:              frames,
+		Fees:                &tx.Fees,
+		BlobVersionedHashes: tx.BlobVersionedHashes,
+	})
 }

@@ -150,9 +150,12 @@ func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots) (parked []*
 	return parked
 }
 
-func (p *TxPool) hasParkedFrame(senderID uint64) bool {
+func (p *TxPool) parkedFrame(senderID uint64) *metaTxn {
 	frame := p.all.senderIDFrameTxn[senderID]
-	return frame != nil && frame.currentSubPool == 0
+	if frame == nil || frame.currentSubPool != 0 {
+		return nil
+	}
+	return frame
 }
 
 func (p *TxPool) validateFrame(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReason {
@@ -164,12 +167,9 @@ func (p *TxPool) validateFrame(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReas
 	if err := protocol.ValidateFrameTransactionPrefix(frame); err != nil {
 		return txpoolcfg.InvalidFrame
 	}
-	if err := frame.Validate(); err != nil {
-		return txpoolcfg.InvalidFrame
-	}
-	_, _, limits, err := frame.GasLimits()
+	limits, err := frame.ValidatedGasLimits()
 	if err != nil {
-		return txpoolcfg.GasLimitTooHigh
+		return txpoolcfg.InvalidFrame
 	}
 	if !isLocal {
 		// A frame pays for blobs and execution from the same signed fee budget.
