@@ -170,3 +170,26 @@ func TestTorrentHashesRejectsV2Only(t *testing.T) {
 	got, err := runTorrentHashes(t)
 	require.ErrorContains(t, err, name, "wrote %v", got)
 }
+
+func TestTorrentHashesNamesInvalidTorrent(t *testing.T) {
+	for _, v2Only := range []bool{false, true} {
+		t.Run(strconv.FormatBool(v2Only), func(t *testing.T) {
+			dir := torrentHashesDir(t)
+			info := metainfo.Info{Name: "d.seg", PieceLength: 1 << 14, Files: []metainfo.FileInfo{
+				{Path: []string{"a"}, Length: 1},
+				{Path: []string{"b"}, Length: 1},
+			}}
+			_, err := info.GenerateHybrid(func(metainfo.FileInfo) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader([]byte("x"))), nil
+			})
+			require.NoError(t, err)
+			if v2Only {
+				info.Pieces, info.Files = nil, nil
+				require.False(t, info.HasV1())
+			}
+			writeTestTorrent(t, dir, "d.seg", info)
+			_, err = runTorrentHashes(t)
+			require.ErrorContains(t, err, `"d.seg"`)
+		})
+	}
+}
