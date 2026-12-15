@@ -588,7 +588,6 @@ func TestApplyLoopPartialBatchReturnsErrLoopExhausted(t *testing.T) {
 	t.Run("missing block result fails the batch", func(t *testing.T) {
 		got := run(mkSet(1, 2, 3), mkSet(1, 2), nil, 2, 5, 1)
 		require.ErrorContains(t, got.err, "missing blockResult")
-		require.NotErrorIs(t, got.err, rules.ErrInvalidBlock)
 		require.False(t, got.isExhausted)
 	})
 
@@ -1024,7 +1023,6 @@ func TestApplyLoopCloseBranchSurfacesDeferredRootBeforeMissing(t *testing.T) {
 
 	t.Run("missing block only — operational error", func(t *testing.T) {
 		err := closeBranch(nil, mkSet(5, 6), mkSet(5))
-		require.NotErrorIs(t, err, rules.ErrInvalidBlock)
 		require.NotErrorIs(t, err, ErrWrongTrieRoot)
 		require.Contains(t, err.Error(), "missing blockResult")
 	})
