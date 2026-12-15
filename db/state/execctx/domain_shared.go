@@ -2040,6 +2040,9 @@ func (sd *SharedDomains) EnableInMemStorageWipes() error {
 	if sd.cacheUnwind.pending {
 		return errors.New("EnableInMemStorageWipes: state has a pending unwind")
 	}
+	if sd.disableInlineTouchKey {
+		return errors.New("EnableInMemStorageWipes: commitment touches are collected outside of the domains")
+	}
 	if sd.wipedStorage == nil {
 		if sd.sdCtx.GetUpdates().Size() > 0 {
 			return errors.New("EnableInMemStorageWipes: state has touched keys")
@@ -2084,6 +2087,9 @@ func (sd *SharedDomains) DomainDelPrefix(domain kv.Domain, roTx kv.TemporalTx, p
 	if sd.wipedStorage != nil {
 		if len(prefix) != length.Addr {
 			return fmt.Errorf("DomainDelPrefix: a storage wipe needs an address, got %d bytes", len(prefix))
+		}
+		if sd.disableInlineTouchKey {
+			return errors.New("DomainDelPrefix: a storage wipe needs the commitment touches collected in the domains")
 		}
 		sd.wipedStorage[string(prefix)] = txNum
 		sd.sdCtx.GetUpdates().UntouchStorage(string(prefix))

@@ -2943,6 +2943,15 @@ func TestSharedDomain_InMemStorageWipesKeepTheirContract(t *testing.T) {
 		_, err := sd.ComputeCommitment(t.Context(), rwTx, false, 2, 4, "", nil)
 		require.Error(t, err)
 	})
+	t.Run("no wipes with external commitment touches", func(t *testing.T) {
+		sd := newDomains(t)
+		sd.SetDisableInlineTouchKey(true)
+		require.Error(t, sd.EnableInMemStorageWipes())
+
+		sd = newWiping(t)
+		sd.SetDisableInlineTouchKey(true)
+		require.Error(t, sd.DomainDelPrefix(kv.StorageDomain, rwTx, wiped[:], 3))
+	})
 	t.Run("a descendant of a wiping domain cannot flush, merge or unwind", func(t *testing.T) {
 		parent, child := newWiping(t), newDomains(t)
 		child.SetParent(parent)
