@@ -339,7 +339,7 @@ type nonceTooHighTxn struct {
 }
 
 // Keep nonce-gapped transactions yielded until execution reaches their nonce.
-// Frame code can advance account nonces through CREATE even when using keyed nonces.
+// Frame code can advance account nonces through CREATE.
 func retryNonceTooHighTransactions(nonceTooHigh map[accounts.Address][]nonceTooHighTxn, yielded mapset.Set[[32]byte], readNonce func(accounts.Address) (uint64, error)) (bool, error) {
 	var retry bool
 	for sender, txns := range nonceTooHigh {
@@ -424,7 +424,6 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 	for len(transactions) > 0 && missedTxs != len(transactions) {
 		transaction := transactions[0]
 		frame, isFrame := transaction.Unwrap().(*types.FrameTransaction)
-		usesLegacyNonce := !isFrame || frame.UsesLegacyNonce()
 		transactionChainId := transaction.GetChainID()
 		if !transactionChainId.IsZero() && transactionChainId.Cmp(chainID) != 0 {
 			transactions = transactions[1:]
@@ -458,18 +457,15 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			}
 			nonces[senderAddress] = nonce
 		}
-		// Execution validates keyed nonces against nonce-manager storage.
-		if usesLegacyNonce {
-			if nonce > transaction.GetNonce() {
-				transactions = transactions[1:]
-				nonceTooLowCnt++
-				continue
-			}
-			if nonce < transaction.GetNonce() {
-				missedTxs++
-				transactions = append(transactions[1:], transaction)
-				continue
-			}
+		if nonce > transaction.GetNonce() {
+			transactions = transactions[1:]
+			nonceTooLowCnt++
+			continue
+		}
+		if nonce < transaction.GetNonce() {
+			missedTxs++
+			transactions = append(transactions[1:], transaction)
+			continue
 		}
 		missedTxs = 0
 
@@ -515,9 +511,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			}
 		}
 		if isFrame {
-			if usesLegacyNonce {
-				nonces[senderAddress] = nonce + 1
-			}
+			nonces[senderAddress] = nonce + 1
 			filtered = append(filtered, transaction)
 			transactions = transactions[1:]
 			continue

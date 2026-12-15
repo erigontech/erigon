@@ -754,6 +754,17 @@ func statelessGasDelegateCall(evm *EVM, callContext *CallContext, availableGas m
 	return mdgas.MdGasCost{Execution: gas}, false, err
 }
 
+func gasProofStaticCall(evm *EVM, call *CallContext, gas mdgas.MdGas, memorySize uint64) (mdgas.MdGasCost, error) {
+	to := evm.intraBlockState.InternAddress(call.Stack.back(1))
+	p, active := evm.precompile(to)
+	if _, stateful := p.(StatefulPrecompiledContract); !active || stateful {
+		return mdgas.MdGasCost{}, ErrProofStaticCallTarget
+	}
+	// Eligible precompiles are always warm during proof execution, so pricing
+	// STATICCALL needs no lookup or update in the transaction's access list.
+	return gasStaticCall(evm, call, gas, memorySize)
+}
+
 func gasStaticCall(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, memorySize uint64) (mdgas.MdGasCost, error) {
 	gas, _, err := statelessGasStaticCall(evm, callContext, availableGas, memorySize, true)
 	return gas, err

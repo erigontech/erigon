@@ -129,7 +129,7 @@ func TestFrameFilterAllowsSponsoredSender(t *testing.T) {
 			if deployed {
 				sim.account = &accounts.Account{CodeHash: accounts.InternCodeHash(common.Hash{1})}
 			}
-			tx := &types.FrameTransaction{NonceKeys: nil, ChainID: *uint256.NewInt(1), SenderAddress: common.Address{1}, Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}}, Fees: types.FrameFees{MaxFee: *uint256.NewInt(1)}}
+			tx := &types.FrameTransaction{ChainID: *uint256.NewInt(1), SenderAddress: common.Address{1}, Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}}, Fees: types.FrameFees{MaxFee: *uint256.NewInt(1)}}
 			got, nonceTooHigh, err := filterBadTransactions([]types.Transaction{tx}, uint256.NewInt(1), chain.AllProtocolChanges, 1, &types.Header{BaseFee: uint256.NewInt(0)}, sim, sim, sim.GetNonce, log.New(), nil)
 			require.NoError(t, err)
 			require.Len(t, got, 1)
@@ -143,59 +143,26 @@ func TestFrameFilterAllowsSponsoredSender(t *testing.T) {
 	}
 }
 
-func TestFrameFilterKeyedNonce(t *testing.T) {
-	t.Parallel()
-	const accountNonce = uint64(7)
-	for _, test := range []struct {
-		name    string
-		seq     uint64
-		wrapped bool
-	}{
-		{name: "below account nonce", seq: 0},
-		{name: "equal to account nonce", seq: accountNonce},
-		{name: "above account nonce", seq: accountNonce + 1},
-		{name: "wrapped frame", seq: 0, wrapped: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			sim := &frameFilterState{account: &accounts.Account{Nonce: accountNonce}}
-			frame := &types.FrameTransaction{
-				NonceKeys: []uint256.Int{{1}}, Nonce: test.seq, ChainID: *uint256.NewInt(1), SenderAddress: common.Address{1},
-				Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
-				Fees:   types.FrameFees{MaxFee: *uint256.NewInt(1)},
-			}
-			var tx types.Transaction = frame
-			if test.wrapped {
-				tx = &types.FrameTxWrapper{FrameTransaction: frame}
-			}
-			got, nonceTooHigh, err := filterBadTransactions([]types.Transaction{tx}, uint256.NewInt(1), chain.AllProtocolChanges, 1, &types.Header{BaseFee: uint256.NewInt(0)}, sim, sim, sim.GetNonce, log.New(), nil)
-			require.NoError(t, err)
-			require.Len(t, got, 1)
-			require.Empty(t, nonceTooHigh)
-			require.Same(t, tx, got[0])
-			require.Equal(t, accountNonce, sim.account.Nonce)
-		})
-	}
-}
-
 func TestGetNextTransactionsFrameNonceRetry(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name         string
-		keys         []uint256.Int
 		wrapped      bool
 		wantNonceGap bool
 	}{
-		{name: "legacy nonce gap", wantNonceGap: true},
-		{name: "keyed nonce with low fee", keys: []uint256.Int{{1}}},
-		{name: "zero key with low fee", keys: []uint256.Int{{}}},
-		{name: "wrapped keyed nonce with low fee", keys: []uint256.Int{{1}}, wrapped: true},
+		{name: "nonce gap", wantNonceGap: true},
+		{name: "current nonce with low fee"},
+		{name: "wrapped current nonce with low fee", wrapped: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			sim := &frameFilterState{account: &accounts.Account{}}
 			frame := &types.FrameTransaction{
-				NonceKeys: test.keys, Nonce: 1, ChainID: *uint256.NewInt(1), SenderAddress: common.Address{1},
+				Nonce: 0, ChainID: *uint256.NewInt(1), SenderAddress: common.Address{1},
 				Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
 				Fees:   types.FrameFees{MaxFee: *uint256.NewInt(1)},
+			}
+			if test.wantNonceGap {
+				frame.Nonce = 1
 			}
 			var tx types.Transaction = frame
 			if test.wrapped {
@@ -257,23 +224,20 @@ func TestGetNextTransactionsFrameReleasesNonceGap(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name      string
-		keys      []uint256.Int
 		wrapped   bool
 		postNonce uint64
 	}{
-		{name: "legacy nonce", postNonce: 1},
-		{name: "legacy nonce with create", postNonce: 2},
-		{name: "rejected legacy frame"},
-		{name: "keyed nonce", keys: []uint256.Int{{1}}},
-		{name: "keyed nonce with create", keys: []uint256.Int{{1}}, postNonce: 1},
-		{name: "wrapped keyed nonce with create", keys: []uint256.Int{{1}}, wrapped: true, postNonce: 1},
+		{name: "account nonce", postNonce: 1},
+		{name: "account nonce with create", postNonce: 2},
+		{name: "rejected frame"},
+		{name: "wrapped frame with create", wrapped: true, postNonce: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			sender := accounts.InternAddress(common.Address{1})
 			st := newFundedState(sender)
 			gapped := newTxnFrom(sender, 1, params.TxGas)
 			frame := &types.FrameTransaction{
-				NonceKeys: test.keys, ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(),
+				ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(),
 				Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
 			}
 			frame.Fees.MaxFee.SetUint64(frame.GetGasLimit())
