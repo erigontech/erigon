@@ -13,6 +13,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
@@ -43,6 +44,15 @@ func contractGenesis(t *testing.T, cfg *chain.Config, contract common.Address, a
 
 func returningByte(b byte) []byte {
 	return []byte{byte(vm.PUSH1), b, byte(vm.PUSH1), 0x00, byte(vm.MSTORE), byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN)}
+}
+
+// freshCalls copies the calls of blocks, because SimulateV1 fills in missing call fields in place.
+func freshCalls(blocks []SimulatedBlock) []SimulatedBlock {
+	blocks = slices.Clone(blocks)
+	for i := range blocks {
+		blocks[i].Calls = slices.Clone(blocks[i].Calls)
+	}
+	return blocks
 }
 
 var simulateBases = []struct {
@@ -196,13 +206,13 @@ func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 	} {
 		for _, base := range simulateBases {
 			t.Run(removal.name+"/"+base.name, func(t *testing.T) {
-				result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{
+				result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: freshCalls([]SimulatedBlock{
 					removal.block,
 					{
 						StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: &readSlot1}},
 						Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
 					},
-				}}, base.base)
+				})}, base.base)
 				if removal.limited {
 					require.ErrorContains(t, err, fmt.Sprintf("more than %d storage slots", maxSimReplacedSlots))
 					return
@@ -216,6 +226,62 @@ func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 			})
 		}
 	}
+}
+
+// With commitment v3 each kind of removal marks the storage wiped in memory instead of writing a delete per stored slot.
+func TestSimulateV1RemovalWipesStorageInMemory(t *testing.T) {
+	contract := types.CreateAddress(testAddr, 0)
+	zero := hexutil.Uint64(0)
+	empty := hexutil.Bytes{}
+	noBalance := hexutil.U256{}
+	noBalancePtr := &noBalance
+	gas := hexutil.Uint64(100_000)
+	slot := common.Hash{31: 1}
+	stored := dbutils.GenerateStoragePlainKey(contract, slot)
+	runCommitmentV3Tests(t, func(t *testing.T, v3 bool) {
+		m, bank := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: map[common.Hash]common.Hash{slot: {31: 1}}})
+		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+		for _, removal := range []struct {
+			name  string
+			block SimulatedBlock
+		}{
+			{"deleted", SimulatedBlock{
+				StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty, Balance: &noBalancePtr}},
+				Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
+			}},
+			{"created over", SimulatedBlock{
+				StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty}, accounts.InternAddress(bank): {Nonce: &zero}},
+				Calls:          []ethapi.CallArgs{{From: &bank, Gas: &gas, Input: &empty}},
+			}},
+			{"state override", SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{}}}}},
+		} {
+			t.Run(removal.name, func(t *testing.T) {
+				ctx := t.Context()
+				tx, err := m.DB.BeginTemporalRo(ctx)
+				require.NoError(t, err)
+				defer tx.Rollback()
+				head, err := m.BlockReader.CurrentBlock(tx)
+				require.NoError(t, err)
+				req := SimulationRequest{BlockStateCalls: freshCalls([]SimulatedBlock{removal.block})}
+				sim := newSimulator(&req, head.Header(), m.ChainConfig, api.dirs, api.engine(), api._txNumReader, api._blockReader, api.logger, api.GasCap, api.ReturnDataLimit, api.evmCallTimeout, false)
+				blocks, err := sim.sanitizeSimulatedBlocks(req.BlockStateCalls)
+				require.NoError(t, err)
+				headers, err := sim.makeHeaders(blocks)
+				require.NoError(t, err)
+				sharedDomains, err := newSimulationDomains(ctx, tx, api.logger)
+				require.NoError(t, err)
+				defer sharedDomains.Close()
+
+				result, _, err := sim.simulateBlock(ctx, tx, sharedDomains, &blocks[0], headers[0], sim.base, nil, false, ethapi.BlockHashOverrides{})
+				require.NoError(t, err)
+				for _, c := range result.Calls {
+					require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(c.Status), "%v", c.Error)
+				}
+				_, _, slotInMem := sharedDomains.GetMemBatch().GetLatest(kv.StorageDomain, stored)
+				require.Equal(t, !v3, slotInMem, "the removal writes a delete for a stored slot only without commitment v3")
+			})
+		}
+	})
 }
 
 // A state override of an account whose storage is already removed replaces only the slots written since.
@@ -311,14 +377,6 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 		{"base value kept, then removed", []SimulatedBlock{kept, deleted, read(1)}, 0},
 		{"base value restored, then removed", []SimulatedBlock{run(sstore(1, 5)), run(sstore(1, 1)), deleted, read(1)}, 0},
 		{"state override of an unused address", []SimulatedBlock{unusedReplaced, read(1)}, 1},
-	}
-	// SimulateV1 fills in missing call fields in place.
-	freshCalls := func(blocks []SimulatedBlock) []SimulatedBlock {
-		blocks = slices.Clone(blocks)
-		for i := range blocks {
-			blocks[i].Calls = slices.Clone(blocks[i].Calls)
-		}
-		return blocks
 	}
 	storage := map[common.Hash]common.Hash{{31: 1}: {31: 1}, {31: 2}: {31: 2}, {31: 3}: {31: 3}}
 	results := map[bool]map[string]SimulationResult{}
