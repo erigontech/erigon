@@ -2105,7 +2105,7 @@ func TestExecutionPayloadServiceRepublishesPendingEnvelopeAfterBlockArrives(t *t
 
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
 	forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 1)
-	gossipMock.EXPECT().PublishBackgroundToForkDigest(gomock.Any(), gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
+	gossipMock.EXPECT().RelayBackground(gomock.Any(), gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
 	impl.pending.processPending(t.Context())
 
 	require.Zero(t, impl.pending.count.Load())
@@ -2136,7 +2136,7 @@ func TestExecutionPayloadServiceRepublishesPendingEnvelopeOnItsSlotFork(t *testi
 
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
 	forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 1)
-	gossipMock.EXPECT().PublishBackgroundToForkDigest(envelopeDigest, gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
+	gossipMock.EXPECT().RelayBackground(envelopeDigest, gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
 	impl.pending.processPending(t.Context())
 
 	require.Zero(t, impl.pending.count.Load())
@@ -2179,7 +2179,7 @@ func TestExecutionPayloadServicePendingEnvelopePublicationUsesGossipVerdict(t *t
 
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
 		forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 1)
-		gossipMock.EXPECT().PublishBackgroundToForkDigest(gomock.Any(), gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
+		gossipMock.EXPECT().RelayBackground(gomock.Any(), gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
 		impl.pending.processPending(t.Context())
 		receiveWithTimeout(t, imported, "pending envelope was not imported")
 

@@ -709,6 +709,6 @@ func (s *executionPayloadService) publishPendingEnvelope(envelope *cltypes.Signe
 		log.Debug("Failed to compute fork digest for pending execution payload envelope", "beaconBlockRoot", envelope.Message.BeaconBlockRoot, "err", err)
 		return
 	}
-	// PublishBackgroundToForkDigest logs its own admission failures.
-	_ = s.gossipManager.PublishBackgroundToForkDigest(forkDigest, gossip.TopicNameExecutionPayload, encoded, time.Time{})
+	// RelayBackground logs its own admission failures.
+	_ = s.gossipManager.RelayBackground(forkDigest, gossip.TopicNameExecutionPayload, encoded, time.Time{})
 }
