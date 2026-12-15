@@ -595,6 +595,20 @@ func (d *peerdas) UpdateValidatorsCustody(cgc uint64) {
 	}
 }
 
+// InitEarliestAvailableSlot advertises the stored columns before the first prune, which runs
+// only once the node reaches the head; until then the zero value would claim the full history.
+func InitEarliestAvailableSlot(state *peerdasstate.PeerDasState, columnStorage blob_storage.DataColumnStorage, beaconConfig *clparams.BeaconChainConfig, caplinConfig *clparams.CaplinConfig, currentSlot uint64) {
+	stored, found, err := columnStorage.EarliestStoredSlot()
+	if err != nil {
+		log.Warn("[peerdas] failed to read the earliest stored column slot", "err", err)
+	}
+	if err != nil || !found {
+		state.SetEarliestAvailableSlot(currentSlot + 1)
+		return
+	}
+	state.SetEarliestAvailableSlot(max(caplinConfig.ColumnRetentionFloor(beaconConfig, currentSlot), stored))
+}
+
 func (d *peerdas) PruneBelow(slot uint64) error {
 	err := d.columnStorage.PruneBelow(slot)
 	if errors.Is(err, blob_storage.ErrPruneNotStarted) {
@@ -603,14 +617,22 @@ func (d *peerdas) PruneBelow(slot uint64) error {
 	d.pruneBlobRecoveriesBelow(slot)
 	// A partial failure still advances the floor: pruneBelow attempts every bucket, so it
 	// leaves stragglers rather than an untouched store, and the floor only understates them.
-	// The prune floor does not mean the columns above it are stored, so advertise the lowest
-	// stored bucket when it is higher. It drops when a backfill fills lower buckets.
-	stored, storedErr := d.columnStorage.EarliestStoredSlot()
+	// The prune floor does not mean the columns above it are stored, so advertise the earliest
+	// stored column slot when it is higher. It drops when a backfill stores earlier columns.
+	stored, found, storedErr := d.columnStorage.EarliestStoredSlot()
 	if storedErr == nil {
+		d.state.SetLocalReadFloor(max(slot, stored))
+		if !found {
+			// Nothing to serve: never move down to the floor.
+			stored = d.state.GetEarliestAvailableSlot()
+		}
 		d.state.SetEarliestAvailableSlot(max(slot, stored))
 		return err
 	}
 	log.Warn("[peerdas] failed to read the earliest stored column slot", "err", storedErr)
+	if slot == 0 || slot > d.state.GetLocalReadFloor() {
+		d.state.SetLocalReadFloor(slot)
+	}
 	if slot == 0 || slot > d.state.GetEarliestAvailableSlot() {
 		d.state.SetEarliestAvailableSlot(slot)
 	}

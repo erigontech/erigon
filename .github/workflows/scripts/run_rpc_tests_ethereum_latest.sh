@@ -24,11 +24,19 @@ fi
 
 # Disabled tests for Ethereum mainnet
 DISABLED_TEST_LIST=(
+   # Erigon reports the struct log refund before the step since #27534 (execution-apis spec).
+   # Geth does the same since ethereum/go-ethereum#36370, merged after v1.17.11 and not released yet.
+   # Re-enable once the reference system runs a version with this fix (new geth release).
+   debug_traceBlockByNumber/test_24.json
    debug_traceBlockByNumber/test_30.json # huge JSON response => slow diff
    debug_traceCallMany
    erigon_
    eth_callBundle
    eth_fillTransaction/test_13.json # Geth returns -32000 for differing data/input, Erigon -32602 (invalid params)
+   # Erigon applies the EIP-7825 gas cap in eth_simulateV1 with validation since #27444 (ethereum/execution-apis#1066).
+   # Geth does the same since ethereum/go-ethereum#36337, merged after v1.17.11 and not released yet.
+   # Re-enable once the reference system runs a version with this fix (new geth release).
+   eth_simulateV1/test_37.json
    ots_
    parity_
    trace_
