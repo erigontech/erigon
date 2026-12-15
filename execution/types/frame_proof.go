@@ -28,11 +28,15 @@ import (
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 var (
 	FrameSecp256k1Verifier   = common.HexToAddress("0x81a1")
 	FrameLeanSphincsVerifier = common.HexToAddress("0x81a3")
+
+	secp256k1Verifier   = accounts.InternAddress(FrameSecp256k1Verifier)
+	leanSphincsVerifier = accounts.InternAddress(FrameLeanSphincsVerifier)
 )
 
 // FrameProofHeaderSize covers the claim key and message that precede the witness.
@@ -77,15 +81,20 @@ func (frame *Frame) Claim(sender common.Address, signingHash func() common.Hash)
 	}
 }
 
-// frameVerifierGas returns zero for addresses that do not name a native verifier.
-func frameVerifierGas(verifier common.Address) uint64 {
-	switch verifier {
-	case FrameSecp256k1Verifier:
-		return params.Secp256k1VerifyGasEIP8141
-	case FrameLeanSphincsVerifier:
-		return params.LeanSphincsVerifyGas
+// IsProtocolVerifier reports whether addr names a native proof verifier.
+func IsProtocolVerifier(addr accounts.Address) bool {
+	_, verify := frameVerifier(addr)
+	return verify != nil
+}
+
+func frameVerifier(addr accounts.Address) (gas uint64, verify func(FrameClaim, []byte) bool) {
+	switch addr {
+	case secp256k1Verifier:
+		return params.Secp256k1VerifyGasEIP8141, FrameClaim.verifySecp256k1
+	case leanSphincsVerifier:
+		return params.LeanSphincsVerifyGas, FrameClaim.verifyLeanSphincs
 	}
-	return 0
+	return 0, nil
 }
 
 // Contract witnesses can change the transaction ID while the inputs to native verification stay the same.
@@ -113,8 +122,8 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 		if f.Mode != FrameProof {
 			break
 		}
-		cost := frameVerifierGas(f.ResolvedTarget(tx.SenderAddress))
-		if cost == 0 {
+		cost, verify := frameVerifier(accounts.InternAddress(f.ResolvedTarget(tx.SenderAddress)))
+		if verify == nil {
 			continue
 		}
 		if f.Limits.Execution < params.WarmStorageReadCostEIP2929+cost {
@@ -127,7 +136,7 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 			matched++
 			continue
 		}
-		if !claim.verify(witness) {
+		if !verify(claim, witness) {
 			return fmt.Errorf("verification frame %d failed: invalid native proof", i)
 		}
 		if updated == nil {
@@ -142,30 +151,27 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 	return nil
 }
 
-func (claim FrameClaim) verify(proof []byte) bool {
-	switch claim.Verifier {
-	case FrameSecp256k1Verifier:
-		if len(proof) != 65 {
-			return false
-		}
-		var r, s uint256.Int
-		r.SetBytes(proof[1:33])
-		s.SetBytes(proof[33:])
-		signer, err := recoverSignerFromHash(claim.Message, proof[0], r, s)
-		return err == nil && common.BytesToHash(signer[:]) == claim.Key
-	case FrameLeanSphincsVerifier:
-		if len(proof) != leansphincs.PublicKeySize+leansphincs.SignatureSize {
-			return false
-		}
-		pub := proof[:leansphincs.PublicKeySize]
-		if crypto.Keccak256Hash(pub) != claim.Key {
-			return false
-		}
-		// EIP-8141 right-pads the 32-byte claim message with four zero bytes.
-		var message [leansphincs.MessageSize]byte
-		copy(message[:], claim.Message[:])
-		return leansphincs.Verify(pub, message[:], proof[leansphincs.PublicKeySize:])
-	default:
-		panic("not a protocol verifier")
+func (claim FrameClaim) verifySecp256k1(proof []byte) bool {
+	if len(proof) != 65 {
+		return false
 	}
+	var r, s uint256.Int
+	r.SetBytes(proof[1:33])
+	s.SetBytes(proof[33:])
+	signer, err := recoverSignerFromHash(claim.Message, proof[0], r, s)
+	return err == nil && common.BytesToHash(signer[:]) == claim.Key
+}
+
+func (claim FrameClaim) verifyLeanSphincs(proof []byte) bool {
+	if len(proof) != leansphincs.PublicKeySize+leansphincs.SignatureSize {
+		return false
+	}
+	pub := proof[:leansphincs.PublicKeySize]
+	if crypto.Keccak256Hash(pub) != claim.Key {
+		return false
+	}
+	// EIP-8141 right-pads the 32-byte claim message with four zero bytes.
+	var message [leansphincs.MessageSize]byte
+	copy(message[:], claim.Message[:])
+	return leansphincs.Verify(pub, message[:], proof[leansphincs.PublicKeySize:])
 }

@@ -219,6 +219,44 @@ func TestSenderAsProofVerifierWithMutableCode(t *testing.T) {
 	require.NoError(t, result.Err)
 }
 
+func TestFrameValidationProofVerifierProxyDependency(t *testing.T) {
+	verifier := common.HexToAddress("0x2000")
+	for _, tc := range []struct {
+		name       string
+		opcode     vm.OpCode
+		alsoHelper bool
+	}{
+		{"proof only with DELEGATECALL", vm.DELEGATECALL, false},
+		{"proof only with CALLCODE", vm.CALLCODE, false},
+		{"also used as a VERIFY helper", vm.DELEGATECALL, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ts := evm.TransactionState()
+			code := []byte{byte(vm.STOP), byte(tc.opcode)}
+			require.NoError(t, ts.SetCode(accounts.InternAddress(verifier), code, tracing.CodeChangeUnspecified))
+			senderCode := program.New()
+			if tc.alsoHelper {
+				senderCode.Push(verifier).Op(vm.EXTCODESIZE, vm.POP)
+			}
+			senderCode.Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
+			require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), senderCode.Bytes(), tracing.CodeChangeUnspecified))
+			tx.Frames = []types.Frame{
+				(types.FrameClaim{Verifier: verifier, Key: common.Hash{1}}).ProofFrame(nil, 5_000),
+				{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}},
+			}
+			result, err := ValidateFrameTransaction(evm, tx)
+			require.NoError(t, err)
+			require.Contains(t, result.Dependencies, verifier)
+			if tc.alsoHelper {
+				require.Equal(t, []common.Address{verifier}, result.ProxyDependencies)
+			} else {
+				require.Empty(t, result.ProxyDependencies)
+			}
+		})
+	}
+}
+
 func TestFrameValidationSetCodeFrom(t *testing.T) {
 	helper := common.HexToAddress("0x2000")
 	for _, tc := range []struct {

@@ -40,11 +40,11 @@ import (
 // FrameValidation describes a successful pool simulation at one state snapshot.
 // The execution frames can still fail.
 //
-// Dependencies lists the accounts the pool watches for changes. A scanned target
-// counts as a proxy if its code contains DELEGATECALL or CALLCODE. Both opcodes
-// run another account's code in the current account's context. ProxyDependencies
-// lets the pool cap how many frame transactions share each proxy, since a change
-// to its code can force revalidation across many senders.
+// Dependencies lists the accounts the pool watches for changes. The pool uses
+// ProxyDependencies to limit how many transactions share each proxy, since a
+// code change can force revalidation across many senders. A scanned target
+// containing DELEGATECALL or CALLCODE counts as a proxy only when reached
+// outside a PROOF frame, which forbids both opcodes.
 //
 // MaxCost is the amount debited from the payer at payment approval using the
 // simulated fees. The pool reserves the full signed MaxFee, which can be higher.
@@ -301,7 +301,7 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 	}
 	if kind == mutableValidationCode {
 		v.fail(errors.New("mutable validation target"))
-	} else if kind == proxyValidationCode && !slices.Contains(v.ProxyDependencies, address.Value()) {
+	} else if kind == proxyValidationCode && mode != types.FrameProof && !slices.Contains(v.ProxyDependencies, address.Value()) {
 		v.ProxyDependencies = append(v.ProxyDependencies, address.Value())
 	}
 }

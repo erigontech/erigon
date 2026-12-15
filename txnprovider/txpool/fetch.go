@@ -1355,11 +1355,12 @@ func (f *Fetch) handleNewPeer(sentryClient sentryproto.SentryClient, req *sentry
 	}
 	switch req.EventId {
 	case sentryproto.PeerEvent_Connect:
-		f.pool.AddNewGoodPeer(req.PeerId)
+		f.pool.AddNewGoodPeer(sentryClient, req.PeerId)
 		f.requestedLock.Lock()
 		delete(f.disconnected, fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)})
 		f.requestedLock.Unlock()
 	case sentryproto.PeerEvent_Disconnect:
+		f.pool.PeerDisconnected(sentryClient, req.PeerId)
 		f.dropAlternate(fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)})
 	}
 	return nil
@@ -1472,10 +1473,11 @@ func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
 		if change.Direction != remoteproto.Direction_FORWARD && change.Direction != remoteproto.Direction_UNWIND {
 			continue
 		}
+		opts := txnParseOptions{mined: change.Direction == remoteproto.Direction_FORWARD}
 		for i, rlp := range change.Txs {
 			parsed := txnChange{txn: &TxnSlot{}, direction: change.Direction}
 			if err := f.threadSafeParseStateChangeTxn(func(parseContext *TxnParseContext) error {
-				_, err := parseContext.ParseTransaction(rlp, 0, parsed.txn, nil, false /* hasEnvelope */, false /* wrappedWithBlobs */, nil)
+				_, err := parseContext.parseTransaction(rlp, 0, parsed.txn, nil, opts)
 				return err
 			}); err != nil {
 				if !errors.Is(err, context.Canceled) {

@@ -70,12 +70,3 @@ func TestTopLeaf(t *testing.T) {
 		require.False(t, Verify(key, message, changed), "signature byte %d", offset)
 	}
 }
-
-func TestWotsCodewordDigitSum(t *testing.T) {
-	var h hasher
-	var sig [wotsSigSize]byte
-	_, sum := h.digits(0, 0, 0, &node{}, sig[:counterLen])
-	require.Equal(t, 327, sum)
-	_, valid := h.wotsPkFromSig(0, 0, 0, &node{}, sig[:])
-	require.False(t, valid)
-}

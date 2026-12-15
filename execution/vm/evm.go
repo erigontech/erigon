@@ -43,14 +43,9 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 	return p, ok
 }
 
-var (
-	secp256k1Verifier   = accounts.InternAddress(types.FrameSecp256k1Verifier)
-	leanSphincsVerifier = accounts.InternAddress(types.FrameLeanSphincsVerifier)
-)
-
 // IsProtocolVerifier reports whether the active fork reserves addr for native frame proofs.
 func (evm *EVM) IsProtocolVerifier(addr accounts.Address) bool {
-	return evm.chainRules.IsBogota && (addr == secp256k1Verifier || addr == leanSphincsVerifier)
+	return evm.chainRules.IsBogota && types.IsProtocolVerifier(addr)
 }
 
 // CallDelegation returns the designation used to price a call. A protocol
