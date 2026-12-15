@@ -299,6 +299,8 @@ func TestDownloadSnapshotsRefusesNonRegularSnapshotPaths(t *testing.T) {
 	otherTorrentBytes := buildTorrent(t.TempDir(), 0xce)
 	mi, err := metainfo.Load(bytes.NewReader(torrentBytes))
 	require.NoError(t, err)
+	webseed := httptest.NewServer(http.FileServer(http.Dir(src)))
+	t.Cleanup(webseed.Close)
 	fileSymlink := func(t *testing.T, domain string) {
 		require.NoError(t, os.Symlink(filepath.Join(src, name), filepath.Join(domain, file)))
 	}
@@ -307,16 +309,18 @@ func TestDownloadSnapshotsRefusesNonRegularSnapshotPaths(t *testing.T) {
 		setup    func(t *testing.T, domain string)
 		torrent  []byte
 		fromDisk bool
+		retry    bool
 	}{
-		{"file symlink", fileSymlink, torrentBytes, false},
-		{"file symlink added from disk", fileSymlink, torrentBytes, true},
-		{"file symlink added from disk with another infohash", fileSymlink, otherTorrentBytes, true},
+		{"file symlink", fileSymlink, torrentBytes, false, true},
+		{"file symlink added from disk", fileSymlink, torrentBytes, true, true},
+		{"file symlink added from disk with another infohash", fileSymlink, otherTorrentBytes, true, false},
 		{"directory at part path", func(t *testing.T, domain string) {
 			require.NoError(t, os.Mkdir(filepath.Join(domain, file+".part"), 0o755))
-		}, torrentBytes, false},
+		}, torrentBytes, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			test := newDownloaderTest(t)
+			test.cfg.WebSeedUrls = []string{webseed.URL + "/"}
 			require.NoError(t, os.WriteFile(filepath.Join(test.dirs.SnapDomain, file+".torrent"), tc.torrent, 0o644))
 			tc.setup(t, test.dirs.SnapDomain)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -331,6 +335,13 @@ func TestDownloadSnapshotsRefusesNonRegularSnapshotPaths(t *testing.T) {
 			require.ErrorContains(t, err, "not a regular file")
 			_, registered := test.downloader.torrentsByName[name]
 			require.Equal(t, tc.fromDisk, registered)
+			if tc.retry {
+				data, err := os.ReadFile(filepath.Join(src, name))
+				require.NoError(t, err)
+				require.NoError(t, dir.RemoveFile(filepath.Join(test.dirs.SnapDomain, file)))
+				require.NoError(t, os.WriteFile(filepath.Join(test.dirs.SnapDomain, file), data, 0o644))
+				require.NoError(t, test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: name, InfoHash: mi.HashInfoBytes()}}, "test"))
+			}
 		})
 	}
 }
