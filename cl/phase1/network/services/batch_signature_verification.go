@@ -45,7 +45,10 @@ type BatchSignatureVerifier struct {
 	ctx                        context.Context
 }
 
-var ErrInvalidBlsSignature = errors.New("invalid bls signature")
+var (
+	ErrInvalidBlsSignature    = errors.New("invalid bls signature")
+	errVerificationDataReused = errors.New("aggregate verification data reused")
+)
 
 type AggregateVerificationData struct {
 	barrier     chan struct{}
@@ -60,6 +63,7 @@ type AggregateVerificationData struct {
 	waiterDone  <-chan struct{}
 	claimErr    error
 	decided     atomic.Bool
+	queued      atomic.Bool
 }
 
 // VerifiedSignature returns signature i as the batch verification decompressed it, or nil when it was verified on its
@@ -123,8 +127,10 @@ func (b *BatchSignatureVerifier) VerifyPayloadAttestation(ctx context.Context, d
 
 // verifyAndWait blocks until the entry's batch is verified so libp2p forwards gossip only after signature checks.
 func (b *BatchSignatureVerifier) verifyAndWait(ctx context.Context, queue chan<- *AggregateVerificationData, data *AggregateVerificationData) error {
+	if !data.queued.CompareAndSwap(false, true) {
+		return errVerificationDataReused
+	}
 	data.result = make(chan error)
-	data.decided.Store(false)
 	waiterDone := make(chan struct{})
 	data.waiterDone = waiterDone
 	defer close(waiterDone)
@@ -161,7 +167,7 @@ func (b *BatchSignatureVerifier) ImmediateVerification(data *AggregateVerificati
 	return cmp.Or(err, data.claimErr)
 }
 
-// immediateVerificationAndStore verifies data now and runs store if the signature is valid. It
+// immediateVerificationAndStore verifies data now and runs store if the signature is valid and the claim succeeds. It
 // returns ErrIgnore when store reports that nothing was stored, so the caller does not publish it.
 func (b *BatchSignatureVerifier) immediateVerificationAndStore(data *AggregateVerificationData, store func() bool) error {
 	stored := false

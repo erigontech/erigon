@@ -1856,10 +1856,14 @@ func TestAggregateAndProofSecondAggregateOfAnAggregatorInOneBatchIsIgnored(t *te
 	version := cfg.GetCurrentStateVersion(epoch)
 	service, encoded := setupValidAggregateGossipMessage(t, &cfg, agg, s, version)
 	verifier := NewBatchSignatureVerifier(t.Context(), nil)
-	service.(*aggregateAndProofServiceImpl).batchSignatureVerifier = verifier
+	impl := service.(*aggregateAndProofServiceImpl)
+	impl.batchSignatureVerifier = verifier
+	votes := &attestingIndicesRecorder{ForkChoiceStorageMock: impl.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)}
+	impl.forkchoiceStore = votes
 	second, err := service.DecodeGossipMessage("peer", encoded, version)
 	require.NoError(t, err)
 	second.SignedAggregateAndProof.Signature[0] ^= 1
+	second.SignedAggregateAndProof.Message.Aggregate.Signature[0] ^= 1
 
 	errs := processInOneBatch(t, verifier, verifier.aggregateProofVerify,
 		func() error { return service.ProcessMessage(context.Background(), nil, agg) },
@@ -1868,4 +1872,48 @@ func TestAggregateAndProofSecondAggregateOfAnAggregatorInOneBatchIsIgnored(t *te
 	require.NoError(t, errs[0])
 	require.ErrorIs(t, errs[1], ErrIgnore, "a second aggregate of the aggregator for the epoch must not be accepted")
 	require.ErrorIs(t, errs[1], ErrAggregatorAlreadyKnown)
+	require.Len(t, votes.calls(), 1)
+	require.True(t, impl.opPool.AttestationsPool.Has(agg.SignedAggregateAndProof.Message.Aggregate.Signature))
+	require.False(t, impl.opPool.AttestationsPool.Has(second.SignedAggregateAndProof.Message.Aggregate.Signature))
+}
+
+func TestAggregateAndProofImmediateClaimLostDuringVerification(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sameRoot bool
+		want     error
+	}{
+		{"same aggregate", true, ErrAggregatorAlreadySeen},
+		{"other aggregate", false, ErrAggregatorAlreadyKnown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saveSignatureGlobals(t)
+			cfg := clparams.MainnetBeaconConfig
+			agg, s := getAggregateAndProofAndState()
+			epoch := agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot / cfg.SlotsPerEpoch
+			service, _ := setupValidAggregateGossipMessage(t, &cfg, agg, s, cfg.GetCurrentStateVersion(epoch))
+			digest, err := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg).ComputeForkDigest(epoch)
+			require.NoError(t, err)
+			agg.ImmediateProcess = true
+			agg.TopicForkDigest = &digest
+			impl := service.(*aggregateAndProofServiceImpl)
+			winner, err := agg.SignedAggregateAndProof.HashSSZ()
+			require.NoError(t, err)
+			if !tc.sameRoot {
+				winner = common.Hash{0xee}
+			}
+			key := seenAggregateIndex{
+				epoch: agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Epoch,
+				index: agg.SignedAggregateAndProof.Message.AggregatorIndex,
+			}
+			blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) {
+				impl.seenAggreatorIndexes.add(key, winner)
+				return true, nil
+			})
+
+			err = service.ProcessMessage(context.Background(), nil, agg)
+			require.ErrorIs(t, err, ErrIgnore)
+			require.ErrorIs(t, err, tc.want)
+		})
+	}
 }

@@ -933,27 +933,22 @@ func processInOneBatch(t *testing.T, verifier *BatchSignatureVerifier, queue cha
 	return errs
 }
 
-func TestBatchSignatureVerifierReusedEntryClaimsAgain(t *testing.T) {
+func TestBatchSignatureVerifierRejectsReusedEntry(t *testing.T) {
 	saveSignatureGlobals(t)
 	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
 	verifier := NewBatchSignatureVerifier(t.Context(), nil)
 	verifier.startVerifier(verifier.attVerifyAndExecute, time.Millisecond)
-	claims := 0
 	entry := newRepeatedSignatureEntry(1, 1)
 	entry.F = func() {}
-	entry.Claim = func() error {
-		claims++
-		return nil
+	entry.Claim = func() error { return nil }
+
+	require.NoError(t, verifier.VerifyAttestation(t.Context(), entry))
+	reused := make(chan error, 1)
+	go func() { reused <- verifier.VerifyAttestation(t.Context(), entry) }()
+	select {
+	case err := <-reused:
+		require.ErrorIs(t, err, errVerificationDataReused)
+	case <-time.After(5 * time.Second):
+		t.Fatal("verification of a reused entry did not return")
 	}
-	for range 2 {
-		done := make(chan error, 1)
-		go func() { done <- verifier.VerifyAttestation(t.Context(), entry) }()
-		select {
-		case err := <-done:
-			require.NoError(t, err)
-		case <-time.After(5 * time.Second):
-			t.Fatal("verification of a reused entry did not return")
-		}
-	}
-	require.Equal(t, 2, claims)
 }

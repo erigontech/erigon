@@ -719,11 +719,21 @@ func (t *attestationTestSuite) TestElectraAttestationWaiterCanceledDuringClaimTa
 		flushed <- verifier.flush(flushCtx, verifier.attVerifyAndExecute)
 	}()
 
-	<-claiming
+	select {
+	case <-claiming:
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.FailNow("the entry never reached its claim")
+	}
 	cancel()
 	close(release)
 
-	t.Require().NoError((<-result).err)
+	select {
+	case r := <-result:
+		t.Require().NoError(r.err)
+	case <-time.After(10 * time.Second):
+		t.FailNow("the waiter canceled during the claim did not return")
+	}
 	t.Require().NoError(<-flushed)
 	t.Require().Equal([]common.Hash{data.BeaconBlockRoot}, pooled())
 }
