@@ -49,13 +49,18 @@ func (h *slotHookReader) ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx
 	return h.MockBlockReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
 }
 
-func missedEpochSetup(t *testing.T, progress uint64) (*ApiHandler, kv.RwDB, *state_accessors.StaticValidatorTable, *slotHookReader) {
+func missedEpochSetup(t *testing.T, progress uint64, droppedValidators ...uint64) (*ApiHandler, kv.RwDB, *state_accessors.StaticValidatorTable, *slotHookReader) {
 	db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	fcu.FinalizedSlotVal = 159
 	mockBlocks := h.blockReader.(*tests.MockBlockReader)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		if err := state_accessors.SetStateProcessingProgress(tx, progress); err != nil {
 			return err
+		}
+		for _, index := range droppedValidators {
+			if err := tx.Delete(kv.StaticValidators, base_encoding.Encode64ToBytes4(index)); err != nil {
+				return err
+			}
 		}
 		require.NoError(t, tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(95)))
 		for slot := uint64(128); slot < 160; slot++ {
@@ -139,4 +144,26 @@ func TestHistoricalProposerDutiesMissedEpochRewindDuringStateRead(t *testing.T) 
 	status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/validator/duties/proposer/4", "")
 	require.True(t, rewound, "state read hook never ran")
 	require.Equal(t, http.StatusServiceUnavailable, status, body)
+}
+
+func TestHistoricalProposerDutiesMissedEpochTableGapRepairPending(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		droppedValidators []uint64
+		want              int
+		wantMessage       string
+	}{
+		{name: "intact table", want: http.StatusOK},
+		{name: "gap waits for repair", droppedValidators: []uint64{1}, want: http.StatusServiceUnavailable,
+			wantMessage: "static validator table is truncated at slot 127: have 1 validators, want 256: static validator table repair is pending"},
+	} {
+		for _, version := range []string{"v1", "v2"} {
+			t.Run(tc.name+"/"+version, func(t *testing.T) {
+				h, _, _, _ := missedEpochSetup(t, 160, tc.droppedValidators...)
+				status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/"+version+"/validator/duties/proposer/4", "")
+				require.Equal(t, tc.want, status, body)
+				require.Contains(t, body, tc.wantMessage)
+			})
+		}
+	}
 }

@@ -164,6 +164,7 @@ func ReadValidatorsTable(tx kv.Tx, out *StaticValidatorTable) error {
 			return fmt.Errorf("%w at index %d", ErrValidatorTableTruncated, len(out.validatorTable))
 		}
 		if base_encoding.Decode64FromBytes4(k) != uint64(len(out.validatorTable)) {
+			out.repairPending = true
 			break
 		}
 		staticValidator := &StaticValidator{}

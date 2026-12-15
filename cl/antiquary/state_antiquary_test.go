@@ -426,6 +426,7 @@ func TestRestartRepairsStaticValidatorTableGap(t *testing.T) {
 		require.Equal(t, lastBlockSlot, candidate)
 		_, err = historical_states_reader.NewHistoricalStatesReader(&cfg, reader, restored, preState, nil, synced).ReadHistoricalState(t.Context(), tx, candidate)
 		require.ErrorIs(t, err, state_accessors.ErrValidatorTableTruncated)
+		require.ErrorIs(t, err, state_accessors.ErrValidatorTableRepairPending)
 		return nil
 	}))
 
@@ -433,6 +434,10 @@ func TestRestartRepairsStaticValidatorTableGap(t *testing.T) {
 	// the table instead of answering from the truncated rows.
 	recovery := NewAntiquary(t.Context(), nil, preState, restored, &cfg, dirs, nil, db, nil, nil, reader, synced, log.New(), true, true, false, false, nil)
 	require.NoError(t, recovery.IncrementBeaconState(t.Context(), to))
+	require.Equal(t, postState.ValidatorLength(), restored.Length())
+	_, err = restored.CopyValidatorsAtSlot(restored.Slot(), uint64(restored.Length())+1, restored.Length()+1, false)
+	require.ErrorIs(t, err, state_accessors.ErrValidatorTableTruncated)
+	require.NotErrorIs(t, err, state_accessors.ErrValidatorTableRepairPending)
 
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 		repaired := state_accessors.NewStaticValidatorTable()

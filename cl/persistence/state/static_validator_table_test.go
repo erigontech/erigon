@@ -197,6 +197,55 @@ func TestLoadedValidatorTableChecks(t *testing.T) {
 	}
 }
 
+func TestLoadedValidatorTableGapRepairPending(t *testing.T) {
+	var data bytes.Buffer
+	require.NoError(t, NewStaticValidatorFromValidator(solid.NewValidator().View(), 0).Serialize(&data))
+	for _, tc := range []struct {
+		name          string
+		rows          []uint64
+		replay        bool
+		moveTable     bool
+		length        uint64
+		wantTruncated bool
+		wantPending   bool
+	}{
+		{name: "gap", rows: []uint64{0, 2}, replay: true, length: 3, wantTruncated: true, wantPending: true},
+		{name: "gap at the first index", rows: []uint64{1, 2}, replay: true, length: 1, wantTruncated: true, wantPending: true},
+		{name: "rows below the gap stay readable", rows: []uint64{0, 2}, replay: true, length: 1},
+		{name: "gap without replay", rows: []uint64{0, 2}, replay: false, length: 3, wantTruncated: true},
+		{name: "missing tail rows", rows: []uint64{0, 1}, replay: true, length: 3, wantTruncated: true},
+		{name: "no rows", replay: true, length: 1, wantTruncated: true},
+		{name: "gap after replay moves the table", rows: []uint64{0, 2}, replay: true, moveTable: true, length: 3, wantTruncated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				for _, index := range tc.rows {
+					if err := tx.Put(kv.StaticValidators, base_encoding.Encode64ToBytes4(index), data.Bytes()); err != nil {
+						return err
+					}
+				}
+				return SetStateProcessingProgress(tx, 96)
+			}))
+			var table *StaticValidatorTable
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				var err error
+				table, err = LoadStaticValidatorTable(tx, true, tc.replay)
+				return err
+			}))
+			if tc.moveTable {
+				table.SetSlot(96)
+			}
+			_, err := table.CopyValidatorsAtSlot(96, tc.length, 10, false)
+			require.Equal(t, tc.wantTruncated, errors.Is(err, ErrValidatorTableTruncated), "err: %v", err)
+			require.Equal(t, tc.wantPending, errors.Is(err, ErrValidatorTableRepairPending), "err: %v", err)
+			if !tc.wantTruncated {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestZeroValueValidatorTableRejectsGap(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	var data bytes.Buffer
