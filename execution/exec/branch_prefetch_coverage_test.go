@@ -104,19 +104,14 @@ func (s *splitLeafMemState) apply(keys [][]byte, upds []commitment.Update) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, k := range keys {
-		u := upds[i]
+		dst := s.storage
 		if len(k) == length.Addr {
-			if u.Flags == commitment.DeleteUpdate {
-				delete(s.accounts, string(k))
-			} else {
-				s.accounts[string(k)] = u
-			}
+			dst = s.accounts
+		}
+		if u := upds[i]; u.Flags == commitment.DeleteUpdate {
+			delete(dst, string(k))
 		} else {
-			if u.Flags == commitment.DeleteUpdate {
-				delete(s.storage, string(k))
-			} else {
-				s.storage[string(k)] = u
-			}
+			dst[string(k)] = u
 		}
 	}
 }
