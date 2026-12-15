@@ -391,7 +391,7 @@ func writeCaplinSegmentVersion(t *testing.T, dirs datadir.Dirs, sType snaptype.T
 	require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 1, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
 }
 
-// ReadHeader picks its segment through a pinned single-file view, so the word it decodes
+// ReadHeader picks its segment through a pinned view, so the word it decodes
 // has to be the one stored at the slot asked for - and a slot with no block, or one past
 // the last segment, has to come back empty rather than as a decode error.
 func TestReadHeaderReadsSlotFromSegment(t *testing.T) {
