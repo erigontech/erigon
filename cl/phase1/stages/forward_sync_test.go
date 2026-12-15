@@ -27,12 +27,14 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	das_mock_services "github.com/erigontech/erigon/cl/das/mock_services"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
@@ -205,4 +207,32 @@ func TestForwardSyncDoesNotCountIgnoredBlock(t *testing.T) {
 	progress, err := processDownloadedBlockBatches(t.Context(), log.Root(), f.cfg, initialProgress, false, []*cltypes.SignedBeaconBlock{ignored}, nil)
 	require.NoError(t, err)
 	require.Equal(t, initialProgress, progress)
+}
+
+func TestProcessBlockKeepsTheStoredCopyOfAKnownBlock(t *testing.T) {
+	beaconCfg := &clparams.MainnetBeaconConfig
+	slot := beaconCfg.FuluForkEpoch * beaconCfg.SlotsPerEpoch
+	stored := cltypes.NewSignedBeaconBlock(beaconCfg, clparams.FuluVersion)
+	stored.Block.Slot = slot
+	root, err := stored.Block.HashSSZ()
+	require.NoError(t, err)
+	known := func(graph fork_graph.ForkGraph) fork_graph.ForkGraph {
+		return &chainTipBatchForkGraph{ForkGraph: graph, parents: map[common.Hash]*cltypes.SignedBeaconBlock{root: stored}}
+	}
+	cfg := newLockOrderFixtureWithConfig(t, slot-1, nil, common.Hash{1}, false, known).cfg
+	cfg.indiciesDB = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, cfg.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, stored, false)
+	}))
+	repeated := cltypes.NewSignedBeaconBlock(beaconCfg, clparams.FuluVersion)
+	repeated.Block = stored.Block
+	repeated.Signature = common.Bytes96{1}
+
+	require.NoError(t, processBlock(t.Context(), cfg, cfg.indiciesDB, repeated, false, true, false))
+	require.NoError(t, cfg.indiciesDB.View(t.Context(), func(tx kv.Tx) error {
+		header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
+		require.NoError(t, err)
+		require.Equal(t, stored.Signature, header.Signature)
+		return nil
+	}))
 }

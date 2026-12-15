@@ -224,23 +224,31 @@ func catchUpAfterImport(args Args) StageName {
 }
 
 func processBlock(ctx context.Context, cfg *Cfg, db kv.RwDB, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvaiability bool) error {
+	blockRoot, err := block.Block.HashSSZ()
+	if err != nil {
+		return err
+	}
+	_, hasHeaderInFCU := cfg.forkChoice.GetHeader(blockRoot)
+	toStore := block
+	if hasHeaderInFCU {
+		// Block roots exclude signatures: store the copy that fork choice accepted.
+		toStore, _ = cfg.forkChoice.GetBlock(blockRoot)
+	}
+
 	if err := db.Update(ctx, func(tx kv.RwTx) error {
 		if err := beacon_indicies.WriteHighestFinalized(tx, cfg.forkChoice.FinalizedSlot()); err != nil {
 			return err
 		}
-		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
+		if toStore == nil {
+			return nil
+		}
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, toStore, false)
 	}); err != nil {
 		return err
 	}
 	// Deferred because OnBlock below runs after the index write.
 	defer cfg.emitter.NotifyBlockIndicesChanged()
 
-	blockRoot, err := block.Block.HashSSZ()
-	if err != nil {
-		return err
-	}
-
-	_, hasHeaderInFCU := cfg.forkChoice.GetHeader(blockRoot)
 	if !checkDataAvaiability && hasHeaderInFCU {
 		return nil
 	}
