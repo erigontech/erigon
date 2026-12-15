@@ -184,6 +184,9 @@ func parseSyncCommitteeContribution(r *http.Request) (slot, subcommitteeIndex ui
 }
 
 func (a *ApiHandler) GetEthV1ValidatorSyncCommitteeContribution(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
+	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil {
+		return nil, err
+	}
 	slot, subCommitteeIndex, beaconBlockRoot, err := parseSyncCommitteeContribution(r)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
