@@ -704,6 +704,16 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_NoTopics(
 	s.NoError(err)
 }
 
+func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopicsSkipsDisabledFork() {
+	gloas := common.Bytes4{0x12, 0x34, 0x56, 0x78}
+	s.mockClock.EXPECT().StateVersionByForkDigest(gloas).Return(clparams.GloasVersion, nil)
+	fuluOnly := WithForkFilter(clparams.FuluVersion, func(v clparams.StateVersion) bool { return v == clparams.FuluVersion })
+	subscribed, _ := RegisterGossipService[any](s.gm, &mockService{}, fuluOnly)
+	s.Require().Equal(1, subscribed)
+	s.Require().NoError(s.gm.subscribeUpcomingTopics(gloas))
+	s.Nil(s.gm.subscriptions.Get(composeTopic(gloas, "test_topic")))
+}
+
 func (s *subscribeUpcomingTopicsTestSuite) TestRegisterGossipService_PropagatesConditionsToValidator() {
 	var (
 		conditionCalled bool
