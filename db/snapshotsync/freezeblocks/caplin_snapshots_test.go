@@ -1508,3 +1508,60 @@ func TestGenesisBlockIsReadFromTheSegmentWhenFrozen(t *testing.T) {
 		return nil
 	}))
 }
+
+type snapshotChangeTx struct {
+	kv.Tx
+	table  string
+	change func() error
+}
+
+func (tx snapshotChangeTx) GetOne(table string, key []byte) ([]byte, error) {
+	if table == tx.table {
+		if err := tx.change(); err != nil {
+			return nil, err
+		}
+	}
+	return tx.Tx.GetOne(table, key)
+}
+
+func TestGenesisReadsKeepPinnedView(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	genesis := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+	genesis.Block.StateRoot = common.Hash{1}
+	root, err := genesis.Block.HashSSZ()
+	require.NoError(t, err)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, genesis, true)
+	}))
+
+	dirs := datadir.New(t.TempDir())
+	sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
+	t.Cleanup(sn.Close)
+	require.NoError(t, sn.OpenFolder())
+	writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, 0, snaptype.CaplinMergeLimit, true, func(slot uint64) []byte {
+		if slot == 0 {
+			return blockSnapshotWord(t, genesis)
+		}
+		return nil
+	})
+	require.Zero(t, sn.BlocksAvailable())
+	reader := NewBeaconSnapshotReader(sn, unavailableExecutionBlockReader{}, cfg)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		publish := snapshotChangeTx{Tx: tx, table: kv.BlockRootToSlot, change: sn.OpenFolder}
+		block, err := reader.ReadBlockByRoot(t.Context(), publish, root)
+		require.NoError(t, err)
+		require.Positive(t, sn.BlocksAvailable())
+		require.NotNil(t, block, "read genesis from DB after the first segment opens")
+
+		retire := snapshotChangeTx{Tx: tx, table: kv.CanonicalBlockRoots, change: func() error {
+			return sn.OpenList(nil, false)
+		}}
+		header, err := reader.ReadHeaderByRoot(t.Context(), retire, root)
+		require.NoError(t, err)
+		require.Zero(t, sn.BlocksAvailable())
+		require.NotNil(t, header, "read the pinned header after the segment retires")
+		require.Equal(t, genesis.Block.StateRoot, header.Header.Root)
+		return nil
+	}))
+}
