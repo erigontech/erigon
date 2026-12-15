@@ -610,16 +610,37 @@ func recoverForkParentEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.Sign
 	return nil
 }
 
-// recoverForkAnchorEnvelope recovers the anchor envelope for a fork block that is a child of the anchor. Fork choice
-// has only the anchor's header, so ensureAnchorEnvelopeOnce reads the anchor's bid from the checkpoint state.
+// recoverForkAnchorEnvelope recovers the anchor envelope for a fork block that is a child of the anchor and builds on
+// the anchor's payload. Fork choice has only the anchor's header, so the anchor's bid comes from the checkpoint state.
+// A fork block whose proposer signature cannot be checked against that state gets the short fetch budget.
 func recoverForkAnchorEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock, anchorRoot common.Hash) error {
-	if cfg.forkChoice.HasEnvelope(anchorRoot) {
+	var recoveryErr error
+	resolved := ensureAnchorEnvelopeForChild(ctx, cfg.forkChoice, func(ctx context.Context) error {
+		if !anchorChildSignatureCheckable(cfg, fork, anchorRoot) {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, uncheckedEnvelopeFetchBudget(cfg))
+			defer cancel()
+		}
+		recoveryErr = ensureAnchorEnvelopeOnce(ctx, cfg, fork)
+		return recoveryErr
+	}, fork)
+	switch {
+	case resolved:
 		return nil
+	case recoveryErr != nil:
+		return fmt.Errorf("%w: %w", errForkParentEnvelopeMissing, recoveryErr)
+	default:
+		return errForkParentEnvelopeMissing
 	}
-	if err := ensureAnchorEnvelopeOnce(ctx, cfg, fork); err != nil {
-		return fmt.Errorf("%w: %w", errForkParentEnvelopeMissing, err)
+}
+
+func anchorChildSignatureCheckable(cfg *Cfg, child *cltypes.SignedBeaconBlock, anchorRoot common.Hash) bool {
+	anchorState, err := cfg.forkChoice.GetStateAtBlockRoot(anchorRoot)
+	if err != nil || anchorState == nil {
+		return false
 	}
-	return nil
+	checked, _ := childProposerSignature(cfg.beaconCfg, anchorState, child)()
+	return checked
 }
 
 // finishChainTipGapPart runs when a ForwardSync download part for gap returns. The gap ends if the part linked it, made

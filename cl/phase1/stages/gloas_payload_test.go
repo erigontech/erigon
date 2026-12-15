@@ -1083,22 +1083,41 @@ func TestForwardSyncRecoversAnchorForPendingFullChild(t *testing.T) {
 }
 
 // The checkpoint anchor has only a header in fork choice, so a download part for a gap whose fork block is a child of the
-// anchor recovers the anchor envelope from the checkpoint state first, through the child's signature gate.
+// anchor recovers the anchor envelope from the checkpoint state first, through the child's signature gate. A child that
+// does not build on the anchor's payload needs no envelope, and one whose signature cannot be checked gets the short
+// fetch budget.
 func TestChainTipGapDownloadPartRecoversTheAnchorEnvelope(t *testing.T) {
-	for _, signed := range []bool{true, false} {
-		t.Run(fmt.Sprintf("signed=%t", signed), func(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		empty, signed, uncheckable bool
+		fetched, short, invalid    bool
+	}{
+		{name: "signed", signed: true, fetched: true},
+		{name: "unsigned", invalid: true},
+		{name: "signature not checkable", uncheckable: true, fetched: true, short: true},
+		{name: "child of an empty anchor payload", empty: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f, store, _ := newAnchorGateFixture(t)
 			f.cfg.caplinConfig.DisabledCheckpointSync = true
-			if signed {
-				signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+			fork := f.full
+			if tc.empty {
+				fork = f.empty
 			}
-			slot := f.full.Block.Slot
+			if tc.uncheckable {
+				// The anchor state's proposer lookahead does not reach the slot.
+				fork.Block.Slot += 3 * f.cfg.beaconCfg.SlotsPerEpoch
+			}
+			if tc.signed {
+				signTestBlock(t, f.graph.parentState, testProposerKey(t), fork)
+			}
+			slot := fork.Block.Slot
 			clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 			clock.EXPECT().GetCurrentSlot().Return(slot).AnyTimes()
 			f.cfg.ethClock = clock
-			gap := &chainTipGap{parent: common.Hash{1}, slot: slot + 10, fork: f.full, next: slot - 1}
+			gap := &chainTipGap{parent: common.Hash{1}, slot: slot + 10, fork: fork, next: slot - 1}
 			f.cfg.chainTipGap = gap
-			if signed {
+			if tc.fetched {
 				failed, cancel := context.WithCancel(t.Context())
 				cancel()
 				f.cfg.chainTipGapPartPending = true
@@ -1113,7 +1132,7 @@ func TestChainTipGapDownloadPartRecoversTheAnchorEnvelope(t *testing.T) {
 
 			download, partGap := chainTipGapPart(ctx, log.Root(), f.cfg)
 
-			if !signed {
+			if tc.invalid {
 				require.False(t, download)
 				require.Nil(t, f.cfg.chainTipGap)
 				require.Zero(t, f.sentinel.calls)
@@ -1121,8 +1140,17 @@ func TestChainTipGapDownloadPartRecoversTheAnchorEnvelope(t *testing.T) {
 			}
 			require.True(t, download)
 			require.Same(t, gap, partGap)
+			if !tc.fetched {
+				require.Zero(t, f.sentinel.calls)
+				return
+			}
 			require.True(t, store.HasEnvelope(f.parentRoot))
 			require.Equal(t, 1, f.sentinel.calls)
+			if tc.short {
+				requireAllDeadlinesAtMost(t, f.sentinel.deadlines, uncheckedEnvelopeFetchBudget(f.cfg))
+			} else {
+				require.Greater(t, f.sentinel.deadlines[0], uncheckedEnvelopeFetchBudget(f.cfg))
+			}
 		})
 	}
 }
