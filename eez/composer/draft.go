@@ -151,11 +151,23 @@ func (d *Draft) Bind(tx types.Transaction) (types.Transaction, error) {
 	return core.BindTxGas(d.engine, d.config.IsAmsterdam(d.header.Time), tx, d.gp)
 }
 
+// ApplyFull is Apply with the most gas a native transaction of the block
+// gets, NativeTxGasLimit of its gas limit, whatever the draft's end leaves:
+// the run a native transaction with less must reproduce. The draft is then
+// fit only for reading that run's state.
+func (d *Draft) ApplyFull(tx types.Transaction, tracer *tracing.Hooks) (*types.Receipt, error) {
+	if full := protocol.NativeTxGasLimit(d.header.GasLimit); d.gp.Gas() < full {
+		d.gp = new(core.GasPool).AddGas(full)
+	}
+	return d.Apply(tx, tracer)
+}
+
 // fullNative reports whether a native transaction at the end of the draft
 // has the full budget, the one it has at the start of an empty block. A
 // Sync block's groups precede its other transactions, so a group with less
 // follows another; it waits for the next block rather than run on less gas
-// than it was composed for.
+// than it was composed for, unless it is a later delivery of the same L1
+// transaction (Deliveries.Dispatch).
 func (d *Draft) fullNative() bool {
 	return d.gp.Gas() >= protocol.NativeTxGasLimit(d.header.GasLimit)
 }

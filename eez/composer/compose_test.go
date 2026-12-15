@@ -2503,3 +2503,61 @@ func TestComposeSiblingCalls(t *testing.T) {
 	require.Len(t, table.Entries, 2)
 	require.Equal(t, h.Hash, fx.txs[1].Hash())
 }
+
+// l2GasLog logs the gas it is given.
+var l2GasLog = common.HexToAddress("0xb000000000000000000000000000000000000005")
+
+// TestTriggerOfTwoDeliveries: an L1 transaction calling the rollup twice is
+// composed whatever the block's gas limit, its second delivery kept with
+// less than the full native budget where it runs as with the full budget.
+// One whose target logs the gas it gets runs otherwise there: alone in its
+// block, it is evicted.
+func TestTriggerOfTwoDeliveries(t *testing.T) {
+	withLimit := func(f *crossFixture, limit uint64) {
+		f.c.x.Header = func(*types.Header, rules.ChainHeaderReader) (*types.Header, error) {
+			h := types.CopyHeader(f.w.sync.Header())
+			if limit != 0 {
+				h.GasLimit = limit
+			}
+			return h, nil
+		}
+	}
+	forward := slices.Concat([]byte{0x5f, 0x5f, 0x36, 0x5f, 0x34}, push20(crossProxy), []byte{0x5a, 0xf1, 0x50})
+	twice := slices.Concat([]byte{0x36, 0x5f, 0x5f, 0x37}, forward, forward, []byte{0x00})
+	for _, limit := range []uint64{0, protocol.NativeTxGasCap + 1_000_000, protocol.NativeTxGasCap + 1, 10_000_000} {
+		t.Run(fmt.Sprintf("gas limit %d", limit), func(t *testing.T) {
+			f := newCrossFixture(t)
+			f.l1.m.deploy(f.call.Source, twice)
+			withLimit(f, limit)
+			h := f.hold(t, 0, f.call.Source, f.call.Data)
+			lines := captureLogs(&f.c.logger)
+			fx := f.compose(t)
+			require.NotNil(t, fx, lines.String())
+			require.Equal(t, []*Held{h}, fx.held)
+			require.Len(t, fx.deliveries, 2)
+			if limit != 0 && limit <= protocol.NativeTxGasCap+1 {
+				require.Less(t, fx.deliveries[1].Tx.GetGasLimit(), protocol.NativeTxGasLimit(limit), "the second delivery runs on less")
+			}
+		})
+	}
+	for name, limit := range map[string]uint64{"with the full budget": 0, "with less": protocol.NativeTxGasCap + 1} {
+		t.Run("gas-dependent target "+name, func(t *testing.T) {
+			f := newCrossFixture(t)
+			f.l2.deploy(l2GasLog, []byte{0x5a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xa0, 0x00}) // GAS PUSH0 MSTORE PUSH1 32 PUSH0 LOG0 STOP
+			proxy := f.registerL1Proxy(t, l2GasLog)
+			f.l1.m.deploy(f.call.Source, slices.Concat(callTo(proxy), callTo(proxy), []byte{0x00}))
+			withLimit(f, limit)
+			h := f.hold(t, 0, f.call.Source, nil)
+			lines := captureLogs(&f.c.logger)
+			fx := f.compose(t)
+			if limit == 0 {
+				require.NotNil(t, fx, lines.String())
+				require.Equal(t, []*Held{h}, fx.held)
+				require.Len(t, fx.deliveries, 2)
+				return
+			}
+			require.True(t, fx == nil || !slices.Contains(fx.held, h))
+			require.Zero(t, f.pool.Len(), "evicted")
+		})
+	}
+}
