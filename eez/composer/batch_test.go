@@ -172,7 +172,7 @@ func TestAnchorBatchCarriesEachBlock(t *testing.T) {
 	payload, err := da.ParsePayload(msgs)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), payload.RollupID)
-	require.Empty(t, payload.Actions)
+	require.Empty(t, payload.Brackets)
 	span, err := da.DecodeSpan(payload.Operations)
 	require.NoError(t, err)
 	var txs [][]byte
@@ -198,10 +198,11 @@ func effectsOf(t *testing.T, b *protocol.ProofSystemBatch) Effects {
 	p, err := da.ParsePayload(msgs)
 	require.NoError(t, err)
 	var fx Effects
-	for i := range p.Actions {
-		e, err := protocol.EntryFromAction(&p.Actions[i], 1)
+	for _, bracket := range p.Brackets {
+		require.Len(t, bracket, 1)
+		e, err := protocol.EntryFromAction(&bracket[0], 1)
 		require.NoError(t, err)
-		if p.Actions[i].SourceRollupID == 1 {
+		if bracket[0].SourceRollupID == 1 {
 			fx.Outbound = append(fx.Outbound, *e)
 		} else {
 			fx.Inbound = append(fx.Inbound, *e)

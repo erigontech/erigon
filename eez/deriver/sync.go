@@ -32,41 +32,52 @@ var ErrSyncBlock = errors.New("settlement does not match its DA payload")
 // SyncBlock is the content of a settlement's Sync block, the last block of
 // its range.
 type SyncBlock struct {
-	// Txs is the block's transactions: each applied outbound entry's load
+	// Txs is the block's transactions: each applied outbound group's load
 	// and user transaction, each applied delivery, then the remaining pure
 	// transactions.
 	Txs [][]byte
-	// Outbound are the applied outbound entries, whose calls the block must
-	// be seen to make.
+	// Outbound are the entries of the applied outbound groups, one call
+	// each, whose calls the block must be seen to make.
 	Outbound []protocol.ExecutionEntry
 }
 
 // BuildSyncBlock rebuilds the Sync block of settlement s from the payload,
-// its type-0x45 transactions naming parent, the L1 parent of the batch. Only
-// the entries L1 applied contribute, in the order it applied them: an
-// outbound entry is the group at its ordinal, its load followed by the
-// Sync-block user transaction at that ordinal; a delivery is the group at
-// its ordinal after every outbound entry. A resumed settlement keeps the
-// indexes of the batch it resumes. Applied entries of a batch with actions
-// need the parent only a live batch binds.
+// its type-0x45 transactions naming parent, the L1 parent of the batch. A
+// bracket of calls to L1 only is an outbound group, the sibling calls of one
+// Sync-block user transaction; any other bracket is one delivery. Only the
+// entries L1 applied contribute, in the order it applied them: an outbound
+// entry is the group at its ordinal, its load followed by the Sync-block user
+// transaction at that ordinal; a delivery is the group at its ordinal after
+// every outbound group. A resumed settlement keeps the indexes of the batch
+// it resumes. Applied entries of a batch with actions need the parent only a
+// live batch binds.
 func BuildSyncBlock(p *Payload, s *protocol.Settlement, ctx protocol.SyncTxContext, parent common.Hash) (*SyncBlock, error) {
-	var outbound, inbound []protocol.ExecutionEntry
-	for i := range p.Actions {
-		e, err := protocol.EntryFromAction(&p.Actions[i], ctx.RollupID)
-		if err != nil {
-			return nil, fmt.Errorf("%w: action %d: %w", ErrSyncBlock, i, err)
+	var outbound [][]protocol.ExecutionEntry
+	var inbound []protocol.ExecutionEntry
+	for i, bracket := range p.Brackets {
+		group := make([]protocol.ExecutionEntry, len(bracket))
+		toL1 := true
+		for j := range bracket {
+			e, err := protocol.EntryFromAction(&bracket[j], ctx.RollupID)
+			if err != nil {
+				return nil, fmt.Errorf("%w: bracket %d call %d: %w", ErrSyncBlock, i, j, err)
+			}
+			group[j], toL1 = *e, toL1 && e.ProxyEntryHash == (common.Hash{})
 		}
-		if e.ProxyEntryHash == (common.Hash{}) {
-			outbound = append(outbound, *e)
-		} else {
-			inbound = append(inbound, *e)
+		switch {
+		case toL1:
+			outbound = append(outbound, group)
+		case len(group) != 1:
+			return nil, fmt.Errorf("%w: inbound bracket %d carries %d calls; a delivery is one", ErrSyncBlock, i, len(group))
+		default:
+			inbound = append(inbound, group[0])
 		}
 	}
 	userTxs := p.BlockTxs(int(p.Blocks()) - 1)
 	if len(userTxs) < len(outbound) {
 		return nil, fmt.Errorf("%w: %d outbound entries, %d Sync-block transactions", ErrSyncBlock, len(outbound), len(userTxs))
 	}
-	if len(s.Applied) > 0 && len(p.Actions) > 0 && parent == (common.Hash{}) {
+	if len(s.Applied) > 0 && len(p.Brackets) > 0 && parent == (common.Hash{}) {
 		return nil, fmt.Errorf("%w: applied entries in a batch that binds no L1 parent", ErrSyncBlock)
 	}
 
@@ -77,13 +88,13 @@ func BuildSyncBlock(p *Payload, s *protocol.Settlement, ctx protocol.SyncTxConte
 			if a.Ordinal >= len(outbound) {
 				return nil, fmt.Errorf("%w: entry %d is outbound %d of %d", ErrSyncBlock, a.Index, a.Ordinal, len(outbound))
 			}
-			o := protocol.OutboundSettlement{Entry: &outbound[a.Ordinal], UserTx: userTxs[a.Ordinal]}
-			load, err := protocol.NativeLoad(&o, ctx, parent, uint64(a.Ordinal))
+			group, user := outbound[a.Ordinal], userTxs[a.Ordinal]
+			load, err := protocol.NativeLoad(group, user, ctx, parent, uint64(a.Ordinal))
 			if err != nil {
 				return nil, fmt.Errorf("%w: entry %d: %w", ErrSyncBlock, a.Index, err)
 			}
-			sb.Txs = append(sb.Txs, load, o.UserTx)
-			sb.Outbound = append(sb.Outbound, *o.Entry)
+			sb.Txs = append(sb.Txs, load, user)
+			sb.Outbound = append(sb.Outbound, group...)
 		case protocol.RoleInbound:
 			if a.Ordinal >= len(inbound) {
 				return nil, fmt.Errorf("%w: entry %d is inbound %d of %d", ErrSyncBlock, a.Index, a.Ordinal, len(inbound))

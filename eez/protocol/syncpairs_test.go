@@ -173,7 +173,7 @@ func TestNativeLowering(t *testing.T) {
 		return tx.Input
 	}
 
-	load, err := NativeLoad(&o, testSyncCtx, parent, 4)
+	load, err := NativeLoad([]ExecutionEntry{*o.Entry}, o.UserTx, testSyncCtx, parent, 4)
 	require.NoError(t, err)
 	tx, err := DecodeNativeTx(load)
 	require.NoError(t, err)
@@ -194,6 +194,24 @@ func TestNativeLowering(t *testing.T) {
 	require.ErrorIs(t, err, ErrEntryShape)
 	failed := outboundEntry(t, 0, nil)
 	failed.Success = false
-	_, err = NativeLoad(&OutboundSettlement{Entry: failed, UserTx: []byte{0xf0}}, testSyncCtx, parent, 0)
+	_, err = NativeLoad([]ExecutionEntry{*failed}, []byte{0xf0}, testSyncCtx, parent, 0)
 	require.ErrorIs(t, err, ErrEntryShape)
+	_, err = NativeLoad(nil, []byte{0xf0}, testSyncCtx, parent, 0)
+	require.ErrorIs(t, err, ErrEntryShape, "no call")
+	_, err = NativeLoad([]ExecutionEntry{*o.Entry}, nil, testSyncCtx, parent, 0)
+	require.ErrorIs(t, err, ErrEntryShape, "no user transaction")
+
+	// Sibling calls load in one table, a row each in order.
+	second := outboundEntry(t, 0, []byte{0xa2})
+	group, err := NativeLoad([]ExecutionEntry{*o.Entry, *second}, o.UserTx, testSyncCtx, parent, 4)
+	require.NoError(t, err)
+	tx, err = DecodeNativeTx(group)
+	require.NoError(t, err)
+	table, err := DecodeLoadExecutionTable(tx.Input)
+	require.NoError(t, err)
+	single, err := DecodeLoadExecutionTable(call(legacy[0].SystemTx))
+	require.NoError(t, err)
+	require.Len(t, table.Entries, 2)
+	require.Equal(t, single.Entries[0], table.Entries[0])
+	require.True(t, tx.Value.IsZero())
 }

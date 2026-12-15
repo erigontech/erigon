@@ -27,8 +27,8 @@ import (
 // ErrProfile reports a valid stream that the client DA profile does not admit.
 var ErrProfile = errors.New("stream outside the DA profile")
 
-// Action is one action bracket: InitiateCrossRollupTransaction, Call,
-// ReturnSuccess or ReturnFail, FinishCrossRollupTransaction.
+// Action is one Call of an action bracket and its ReturnSuccess or
+// ReturnFail.
 type Action struct {
 	// SourceRollupID is the rollup the transaction starts on, which the Call
 	// leaves.
@@ -49,43 +49,63 @@ type Payload struct {
 	RollupID uint64
 	// Operations is the rollup-defined content of the RollupOperation.
 	Operations []byte
-	// Actions are the brackets in stream order; bracket i is manifest index i.
-	Actions []Action
+	// Brackets are the action brackets in stream order, each of one Call or
+	// more, the sibling calls of one transaction; bracket i is manifest
+	// index i.
+	Brackets [][]Action
+}
+
+// SingleCalls returns actions as brackets of one call each.
+func SingleCalls(actions []Action) [][]Action {
+	out := make([][]Action, len(actions))
+	for i := range actions {
+		out[i] = actions[i : i+1 : i+1]
+	}
+	return out
 }
 
 // ParsePayload applies the client profile to a decoded stream: one
-// RollupOperation first, then action brackets of exactly one Call each.
-// tx_data is opaque to the protocol and skipped, as the reference client
-// does.
+// RollupOperation first, then action brackets of one Call or more, each with
+// its return. tx_data is opaque to the protocol and skipped.
 func ParsePayload(msgs []Message) (*Payload, error) {
 	if len(msgs) == 0 || msgs[0].Type != RollupOperation {
 		return nil, fmt.Errorf("%w: no leading RollupOperation", ErrProfile)
 	}
 	p := &Payload{RollupID: msgs[0].RollupID, Operations: msgs[0].Data}
-	shape := [...]MessageType{InitiateCrossRollupTransaction, Call, ReturnSuccess, FinishCrossRollupTransaction}
 	rest := msgs[1:]
 	for len(rest) > 0 {
-		if len(rest) < len(shape) {
-			return nil, fmt.Errorf("%w: incomplete bracket %d", ErrProfile, len(p.Actions))
+		n := len(p.Brackets)
+		if rest[0].Type != InitiateCrossRollupTransaction {
+			return nil, fmt.Errorf("%w: bracket %d opens with message type %d", ErrProfile, n, rest[0].Type)
 		}
-		for i, want := range shape {
-			if got := rest[i].Type; got != want && (want != ReturnSuccess || got != ReturnFail) {
-				return nil, fmt.Errorf("%w: bracket %d has message %d of type %d", ErrProfile, len(p.Actions), i, got)
+		rest = rest[1:]
+		var bracket []Action
+		for {
+			if len(rest) < 3 {
+				return nil, fmt.Errorf("%w: incomplete bracket %d", ErrProfile, n)
+			}
+			call, ret := &rest[0], &rest[1]
+			if call.Type != Call || (ret.Type != ReturnSuccess && ret.Type != ReturnFail) {
+				return nil, fmt.Errorf("%w: bracket %d call %d has message types %d, %d", ErrProfile, n, len(bracket), call.Type, ret.Type)
+			}
+			bracket = append(bracket, Action{
+				SourceRollupID: call.FromRollup,
+				TargetRollupID: call.RollupID,
+				SourceAddress:  call.FromAddress,
+				TargetAddress:  call.ToAddress,
+				Value:          call.Value,
+				Gas:            call.Gas,
+				Data:           call.Data,
+				Success:        ret.Type == ReturnSuccess,
+				ReturnData:     ret.Data,
+			})
+			rest = rest[2:]
+			if rest[0].Type == FinishCrossRollupTransaction {
+				rest = rest[1:]
+				break
 			}
 		}
-		call, ret := &rest[1], &rest[2]
-		p.Actions = append(p.Actions, Action{
-			SourceRollupID: call.FromRollup,
-			TargetRollupID: call.RollupID,
-			SourceAddress:  call.FromAddress,
-			TargetAddress:  call.ToAddress,
-			Value:          call.Value,
-			Gas:            call.Gas,
-			Data:           call.Data,
-			Success:        ret.Type == ReturnSuccess,
-			ReturnData:     ret.Data,
-		})
-		rest = rest[len(shape):]
+		p.Brackets = append(p.Brackets, bracket)
 	}
 	return p, nil
 }

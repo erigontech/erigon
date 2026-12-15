@@ -98,7 +98,7 @@ func deriveWindow(t *testing.T, name string) {
 		var block types.Block
 		require.NoError(t, rlp.DecodeBytes(recorded.RLP, &block))
 		encoded := p.BlockTxs(i)
-		if i == len(w.Blocks)-1 && len(p.Actions) > 0 {
+		if i == len(w.Blocks)-1 && len(p.Brackets) > 0 {
 			sb, err := BuildSyncBlock(p, appliedAll(b), protocol.SyncTxContext{ChainID: cfg.ChainID.Uint64(), RollupID: l2.RollupID, EEZL2: l2.EEZL2()}, common.Hash{})
 			require.NoError(t, err)
 			encoded, outbound = sb.Txs, sb.Outbound

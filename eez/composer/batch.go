@@ -195,7 +195,7 @@ func (b *Batcher) Batch(cursor common.Hash, blocks []*types.Block, fx Effects, c
 		ProofSystems:              slices.Clone(b.ProofSystems),
 		RollupIDsWithProofSystems: []protocol.RollupIDWithProofSystems{{RollupID: b.RollupID, ProofSystemIndexes: indexes(len(b.ProofSystems))}},
 		BlobIndices:               []*big.Int{},
-		CallData:                  da.Encode((&da.Payload{RollupID: b.RollupID, Actions: actions, Operations: span.Encode()}).Messages()...),
+		CallData:                  da.Encode((&da.Payload{RollupID: b.RollupID, Brackets: da.SingleCalls(actions), Operations: span.Encode()}).Messages()...),
 		Proofs:                    [][]byte{},
 		BlockNumber:               blockNumber,
 	}, nil

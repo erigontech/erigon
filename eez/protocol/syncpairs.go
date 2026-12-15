@@ -109,12 +109,24 @@ func BuildSyncPairs(outbound []OutboundSettlement, inbound []ExecutionEntry, ctx
 	return pairs, nil
 }
 
-// NativeLoad returns the type-0x45 load of outbound entry o, the group at
-// index of a Sync block whose L1 parent is parentHash: loadExecutionTable of
-// its EEZL2 entry, without value, at the gas cap, which its block lowers to
-// what its position leaves.
-func NativeLoad(o *OutboundSettlement, ctx SyncTxContext, parentHash common.Hash, index uint64) ([]byte, error) {
-	input, err := loadInput(o, ctx)
+// NativeLoad returns the type-0x45 load of outbound group, the sibling calls
+// of user transaction userTx, one entry each, as the group at index of a
+// Sync block whose L1 parent is parentHash: one loadExecutionTable with a row
+// per call in order, without value, at the gas cap, which its block lowers
+// to what its position leaves.
+func NativeLoad(group []ExecutionEntry, userTx []byte, ctx SyncTxContext, parentHash common.Hash, index uint64) ([]byte, error) {
+	if len(group) == 0 || len(userTx) == 0 {
+		return nil, fmt.Errorf("%w: a group needs a call and its user transaction", ErrEntryShape)
+	}
+	rows := make([]L2ExecutionEntry, len(group))
+	for i := range group {
+		row, err := outgoingRow(&group[i], ctx)
+		if err != nil {
+			return nil, fmt.Errorf("call %d: %w", i, err)
+		}
+		rows[i] = *row
+	}
+	input, err := EncodeLoadExecutionTable(&L2ExecutionTable{Entries: rows})
 	if err != nil {
 		return nil, err
 	}
@@ -152,25 +164,33 @@ func nativeTx(ctx SyncTxContext, parentHash common.Hash, index uint64, value uin
 // loadInput is the loadExecutionTable call of outbound entry o: one call,
 // and the user transaction that makes it.
 func loadInput(o *OutboundSettlement, ctx SyncTxContext) ([]byte, error) {
-	if err := CheckEntryShape(o.Entry); err != nil {
+	if len(o.UserTx) == 0 {
+		return nil, fmt.Errorf("%w: needs its user transaction", ErrEntryShape)
+	}
+	l2, err := outgoingRow(o.Entry, ctx)
+	if err != nil {
 		return nil, err
 	}
-	if len(o.Entry.L2ToL1Calls) != 1 || len(o.UserTx) == 0 {
-		return nil, fmt.Errorf("%w: needs one call and its user transaction", ErrEntryShape)
+	return EncodeLoadExecutionTable(&L2ExecutionTable{Entries: []L2ExecutionEntry{*l2}})
+}
+
+// outgoingRow is the EEZL2 execution entry of outbound entry e of one call.
+func outgoingRow(e *ExecutionEntry, ctx SyncTxContext) (*L2ExecutionEntry, error) {
+	if err := CheckEntryShape(e); err != nil {
+		return nil, err
 	}
-	c := &o.Entry.L2ToL1Calls[0]
-	l2, err := BuildOutgoingEntry(&OutgoingCall{
+	if len(e.L2ToL1Calls) != 1 {
+		return nil, fmt.Errorf("%w: %d calls, an entry carries one", ErrEntryShape, len(e.L2ToL1Calls))
+	}
+	c := &e.L2ToL1Calls[0]
+	return BuildOutgoingEntry(&OutgoingCall{
 		SourceAddress: c.SourceAddress,
 		RollupID:      ctx.RollupID,
 		TargetAddress: c.TargetAddress,
 		Value:         c.Value,
 		Data:          c.Data,
-		ReturnData:    o.Entry.ReturnData,
+		ReturnData:    e.ReturnData,
 	})
-	if err != nil {
-		return nil, err
-	}
-	return EncodeLoadExecutionTable(&L2ExecutionTable{Entries: []L2ExecutionEntry{*l2}})
 }
 
 // incomingCall validates inbound sidecar e and returns its call.

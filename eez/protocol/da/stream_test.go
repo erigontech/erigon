@@ -101,7 +101,7 @@ func TestDecodeChiadoBlob(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), p.RollupID)
 	require.Equal(t, common.FromHex("0x009601ff960196013ed3157239afddf5eed010ea18e86b6d1db9f5e8960100"), p.Operations)
-	require.Empty(t, p.Actions)
+	require.Empty(t, p.Brackets)
 
 	data, err := BlobData(blob)
 	require.NoError(t, err)
@@ -191,21 +191,32 @@ func TestParsePayload(t *testing.T) {
 	require.NoError(t, err)
 	p, err := ParsePayload(msgs)
 	require.NoError(t, err)
-	require.Equal(t, &Payload{RollupID: 1, Operations: []byte{0}, Actions: []Action{
-		{SourceRollupID: 0, TargetRollupID: 1, SourceAddress: addrA, TargetAddress: addrB, Value: value, Gas: 5, Data: []byte{1}, Success: true, ReturnData: []byte{3}},
-		{SourceRollupID: 1, TargetRollupID: 0, SourceAddress: addrB, TargetAddress: addrA, Data: []byte{2}, ReturnData: []byte{4}},
+	require.Equal(t, &Payload{RollupID: 1, Operations: []byte{0}, Brackets: [][]Action{
+		{{SourceRollupID: 0, TargetRollupID: 1, SourceAddress: addrA, TargetAddress: addrB, Value: value, Gas: 5, Data: []byte{1}, Success: true, ReturnData: []byte{3}}},
+		{{SourceRollupID: 1, TargetRollupID: 0, SourceAddress: addrB, TargetAddress: addrA, Data: []byte{2}, ReturnData: []byte{4}}},
 	}}, p)
 }
 
+// TestPayloadMessages round-trips brackets of one call and of sibling calls
+// to L1, one Initiate and Finish around them.
 func TestPayloadMessages(t *testing.T) {
 	p := &Payload{
 		RollupID:   1,
 		Operations: []byte{SpanVersionV0, 1, 0, 1},
-		Actions: []Action{
-			{SourceRollupID: 1, TargetRollupID: 0, SourceAddress: addrA, TargetAddress: addrB, Value: *uint256.NewInt(5), Data: []byte{1}, Success: true, ReturnData: []byte{2}},
-			{SourceRollupID: 0, TargetRollupID: 1, SourceAddress: addrB, TargetAddress: addrA, Gas: 9, Data: []byte{3}, ReturnData: []byte{4}},
+		Brackets: [][]Action{
+			{{SourceRollupID: 1, TargetRollupID: 0, SourceAddress: addrA, TargetAddress: addrB, Value: *uint256.NewInt(5), Data: []byte{1}, Success: true, ReturnData: []byte{2}}},
+			{{SourceRollupID: 0, TargetRollupID: 1, SourceAddress: addrB, TargetAddress: addrA, Gas: 9, Data: []byte{3}, ReturnData: []byte{4}}},
+			{
+				{SourceRollupID: 1, TargetRollupID: 0, SourceAddress: addrA, TargetAddress: addrB, Value: *uint256.NewInt(1), Data: []byte{5}, Success: true, ReturnData: []byte{6}},
+				{SourceRollupID: 1, TargetRollupID: 0, SourceAddress: addrA, TargetAddress: addrA, Data: []byte{7}, Success: true, ReturnData: []byte{8}},
+			},
 		},
 	}
+	types := make([]MessageType, 0)
+	for _, m := range p.Messages()[9:] {
+		types = append(types, m.Type)
+	}
+	require.Equal(t, []MessageType{InitiateCrossRollupTransaction, Call, ReturnSuccess, Call, ReturnSuccess, FinishCrossRollupTransaction}, types)
 	msgs, err := Decode(nil, Encode(p.Messages()...))
 	require.NoError(t, err)
 	got, err := ParsePayload(msgs)
@@ -221,20 +232,23 @@ func TestParsePayloadRejects(t *testing.T) {
 	ret, finish := Message{Type: ReturnSuccess}, Message{Type: FinishCrossRollupTransaction}
 	snapshot, revert := Message{Type: Snapshot}, Message{Type: Revert}
 	for name, msgs := range map[string][]Message{
-		"empty":                {},
-		"bracket first":        {initiate, call, ret, finish},
-		"second operation":     {op, op},
-		"operation after":      {op, initiate, call, ret, finish, op},
-		"static call":          {op, initiate, static, ret, finish},
-		"snapshot in bracket":  {op, initiate, snapshot, call, ret, revert, finish},
-		"nested call":          {op, initiate, call, call, ret, ret, finish},
-		"two calls in bracket": {op, initiate, call, ret, call, ret, finish},
+		"empty":               {},
+		"bracket first":       {initiate, call, ret, finish},
+		"second operation":    {op, op},
+		"operation after":     {op, initiate, call, ret, finish, op},
+		"static call":         {op, initiate, static, ret, finish},
+		"snapshot in bracket": {op, initiate, snapshot, call, ret, revert, finish},
+		"nested call":         {op, initiate, call, call, ret, ret, finish},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := ParsePayload(msgs)
 			require.ErrorIs(t, err, ErrProfile)
 		})
 	}
+	siblings, err := ParsePayload([]Message{op, initiate, call, ret, call, ret, finish})
+	require.NoError(t, err)
+	require.Len(t, siblings.Brackets, 1)
+	require.Len(t, siblings.Brackets[0], 2, "sibling calls share a bracket")
 }
 
 func FuzzDecodeCallDataStream(f *testing.F) {

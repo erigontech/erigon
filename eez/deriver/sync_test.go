@@ -24,6 +24,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/internal/testfixtures"
 	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/protocol/da"
 	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
@@ -205,4 +206,39 @@ func TestResumeNativeTxs(t *testing.T) {
 	require.ErrorIs(t, err, ErrResume, "the settled block is shorter than its suffix")
 	_, _, err = ResumeNativeTxs(other, s, [][]byte{user}, suffix)
 	require.ErrorIs(t, err, ErrResume)
+}
+
+// TestSyncBlockSiblingCalls: a bracket of calls to L1 is one group, one load
+// with a row per call before its user transaction; a bracket of calls into
+// the rollup is one delivery, and diverges with two.
+func TestSyncBlockSiblingCalls(t *testing.T) {
+	toL1 := func(to byte) da.Action {
+		return da.Action{SourceRollupID: 1, TargetRollupID: protocol.MainnetRollupID, SourceAddress: common.Address{0xa}, TargetAddress: common.Address{to}, Data: []byte{}, Success: true, ReturnData: []byte{}}
+	}
+	fromL1 := da.Action{SourceRollupID: protocol.MainnetRollupID, TargetRollupID: 1, SourceAddress: common.Address{0xb}, TargetAddress: common.Address{0xc}, Data: []byte{}, Success: true, ReturnData: []byte{}}
+	span := &da.Span{TxCounts: []uint32{2}, Beneficiaries: []common.Address{{}}, ExtraData: [][]byte{{}}, Transactions: [][]byte{{0xf0}, {0xf1}}}
+	p := &Payload{Span: span, Brackets: [][]da.Action{{toL1(1), toL1(2)}, {fromL1}}}
+	applied := &protocol.Settlement{Applied: []protocol.AppliedEntry{
+		{Index: 1, Role: protocol.RoleOutbound, Ordinal: 0},
+		{Index: 2, Role: protocol.RoleInbound, Ordinal: 0},
+	}}
+
+	sb, err := BuildSyncBlock(p, applied, ctx468, parent468)
+	require.NoError(t, err)
+	require.Len(t, sb.Txs, 4)
+	require.Equal(t, [][]byte{{0xf0}, {0xf1}}, [][]byte{sb.Txs[1], sb.Txs[3]})
+	load, err := protocol.DecodeNativeTx(sb.Txs[0])
+	require.NoError(t, err)
+	require.Equal(t, protocol.SourceHash(ctx468.ChainID, parent468, 0), load.SourceHash)
+	table, err := protocol.DecodeLoadExecutionTable(load.Input)
+	require.NoError(t, err)
+	require.Len(t, table.Entries, 2, "a row per sibling call")
+	delivery, err := protocol.DecodeNativeTx(sb.Txs[2])
+	require.NoError(t, err)
+	require.Equal(t, protocol.SourceHash(ctx468.ChainID, parent468, 1), delivery.SourceHash, "after the one outbound group")
+	require.Len(t, sb.Outbound, 2)
+
+	p.Brackets = [][]da.Action{{fromL1, fromL1}}
+	_, err = BuildSyncBlock(p, &protocol.Settlement{Applied: applied.Applied[1:]}, ctx468, parent468)
+	require.ErrorIs(t, err, ErrSyncBlock)
 }

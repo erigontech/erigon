@@ -42,7 +42,7 @@ func TestWindow84DAPayload(t *testing.T) {
 	p, err := da.ParsePayload(msgs)
 	require.NoError(t, err)
 	require.Equal(t, b.RollupIDsWithProofSystems[0].RollupID, p.RollupID)
-	require.Empty(t, p.Actions)
+	require.Empty(t, p.Brackets)
 	s, err := da.DecodeSpan(p.Operations)
 	require.NoError(t, err)
 

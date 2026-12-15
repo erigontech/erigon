@@ -180,12 +180,18 @@ func (c *Composer) Transfer(to common.Address, value uint64) []byte {
 	return buf.Bytes()
 }
 
-// Compose builds blocks on the composer's head, the last one the Sync block
-// of actions, and returns the batch settling them from the latest settled
-// block. Its entries are an anchor, the outbound actions and the inbound
-// ones; each commits to the Sync block holding the effects of the entries up
-// to it.
+// Compose is ComposeBrackets with one call per bracket.
 func (c *Composer) Compose(actions []da.Action, blocks ...Block) *Batch {
+	c.t.Helper()
+	return c.ComposeBrackets(da.SingleCalls(actions), blocks...)
+}
+
+// ComposeBrackets builds blocks on the composer's head, the last one the
+// Sync block of brackets, and returns the batch settling them from the
+// latest settled block. Its entries are an anchor, one per outbound bracket
+// with its calls, and one per inbound one; each commits to the Sync block
+// holding the effects of the entries up to it.
+func (c *Composer) ComposeBrackets(brackets [][]da.Action, blocks ...Block) *Batch {
 	c.t.Helper()
 	span := &da.Span{}
 	for _, b := range blocks {
@@ -194,7 +200,7 @@ func (c *Composer) Compose(actions []da.Action, blocks ...Block) *Batch {
 		span.ExtraData = append(span.ExtraData, b.Extra)
 		span.Transactions = append(span.Transactions, b.Txs...)
 	}
-	payload := &deriver.Payload{Span: span, Actions: actions}
+	payload := &deriver.Payload{Span: span, Brackets: brackets}
 
 	batch := &protocol.ProofSystemBatch{
 		ImmediateEntryCount:       big.NewInt(1),
@@ -203,20 +209,26 @@ func (c *Composer) Compose(actions []da.Action, blocks ...Block) *Batch {
 		ProofSystems:              []common.Address{},
 		BlobIndices:               []*big.Int{},
 		Proofs:                    [][]byte{},
-		CallData:                  da.Encode((&da.Payload{RollupID: c.l2.RollupID, Operations: span.Encode(), Actions: actions}).Messages()...),
+		CallData:                  da.Encode((&da.Payload{RollupID: c.l2.RollupID, Operations: span.Encode(), Brackets: brackets}).Messages()...),
 	}
 	// A batch with actions is live: its native transactions name the parent
 	// of the L1 block that includes it, the next one.
 	var l1Parent common.Hash
-	if len(actions) > 0 {
+	if len(brackets) > 0 {
 		batch.BlockNumber = protocol.LiveBlockNumber
 		l1Parent = c.l1Head().Hash
 	}
 	batch.Entries = append(batch.Entries, protocol.ExecutionEntry{RollupUpdates: []protocol.RollupUpdate{{RollupID: c.l2.RollupID}}})
 	var inbound []protocol.ExecutionEntry
-	for i := range actions {
-		e, err := protocol.EntryFromAction(&actions[i], c.l2.RollupID)
+	for _, bracket := range brackets {
+		e, err := protocol.EntryFromAction(&bracket[0], c.l2.RollupID)
 		require.NoError(c.t, err)
+		// Sibling calls settle in one entry, their results in its rolling hash.
+		for i := range bracket[1:] {
+			sibling, err := protocol.EntryFromAction(&bracket[1+i], c.l2.RollupID)
+			require.NoError(c.t, err)
+			e.L2ToL1Calls, e.ReturnData = append(e.L2ToL1Calls, sibling.L2ToL1Calls...), []byte{}
+		}
 		e.RollupUpdates = []protocol.RollupUpdate{{RollupID: c.l2.RollupID}}
 		if e.ProxyEntryHash == (common.Hash{}) {
 			batch.Entries = append(batch.Entries, *e)
@@ -302,10 +314,10 @@ func (c *Composer) Resume(rival *Batch, from int, sync Block) *Batch {
 		ExtraData:     [][]byte{sync.Extra},
 		Transactions:  sync.Txs,
 	}
-	payload := &deriver.Payload{Span: span, Actions: rival.Payload.Actions}
+	payload := &deriver.Payload{Span: span, Brackets: rival.Payload.Brackets}
 	batch := *rival.Batch
 	batch.Entries = slices.Clone(rival.Batch.Entries)
-	batch.CallData = da.Encode((&da.Payload{RollupID: c.l2.RollupID, Operations: span.Encode(), Actions: payload.Actions}).Messages()...)
+	batch.CallData = da.Encode((&da.Payload{RollupID: c.l2.RollupID, Operations: span.Encode(), Brackets: payload.Brackets}).Messages()...)
 	out := &Batch{Batch: &batch, Payload: payload, Syncs: slices.Clone(rival.Syncs[:from])}
 
 	base := rival.Syncs[from-1]

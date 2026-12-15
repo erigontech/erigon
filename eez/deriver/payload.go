@@ -30,8 +30,10 @@ var ErrBlobPayload = errors.New("DA payload in blobs")
 
 // Payload is the part of a batch's DA payload the deriver replays.
 type Payload struct {
-	Span    *da.Span
-	Actions []da.Action
+	Span *da.Span
+	// Brackets are the action brackets, each the sibling calls of one
+	// transaction.
+	Brackets [][]da.Action
 }
 
 // Blocks is the number of L2 blocks the payload carries.
@@ -82,5 +84,5 @@ func DecodePayload(b *protocol.ProofSystemBatch, rollupID uint64) (*Payload, err
 	if err != nil {
 		return nil, err
 	}
-	return &Payload{Span: span, Actions: p.Actions}, nil
+	return &Payload{Span: span, Brackets: p.Brackets}, nil
 }

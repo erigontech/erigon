@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/protocol/da"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -72,8 +73,15 @@ func (s *settlement) checkDA(cands []candidate, out []outbound, in []*protocol.I
 	if err := sameTxs(p.BlockTxs(last), t.block.Transactions(), omitted); err != nil {
 		return refuse(codes.FailedPrecondition, "terminal block %d: %w", t.block.NumberU64(), err)
 	}
-	if len(p.Actions) != len(cands) {
-		return refuse(codes.FailedPrecondition, "%d actions for %d effects", len(p.Actions), len(cands))
+	actions := make([]da.Action, len(p.Brackets))
+	for k, bracket := range p.Brackets {
+		if len(bracket) != 1 {
+			return refuse(codes.Unimplemented, "bracket %d carries %d calls", k, len(bracket))
+		}
+		actions[k] = bracket[0]
+	}
+	if len(actions) != len(cands) {
+		return refuse(codes.FailedPrecondition, "%d actions for %d effects", len(actions), len(cands))
 	}
 	var (
 		settlements []protocol.OutboundSettlement
@@ -82,7 +90,7 @@ func (s *settlement) checkDA(cands []candidate, out []outbound, in []*protocol.I
 	)
 	for k, c := range cands {
 		index := k + 1
-		got, err := protocol.EntryFromAction(&p.Actions[k], rid)
+		got, err := protocol.EntryFromAction(&actions[k], rid)
 		if err != nil {
 			return refuse(codes.FailedPrecondition, "action %d: %w", k, err)
 		}
@@ -95,9 +103,9 @@ func (s *settlement) checkDA(cands []candidate, out []outbound, in []*protocol.I
 			d++
 		} else {
 			e := s.batch.Entries[out[o].index]
-			e.RollupUpdates, e.RollingHash, e.ReturnData = []protocol.RollupUpdate{}, common.Hash{}, p.Actions[k].ReturnData
+			e.RollupUpdates, e.RollingHash, e.ReturnData = []protocol.RollupUpdate{}, common.Hash{}, actions[k].ReturnData
 			want = &e
-			if err := s.completes(index, p.Actions[k].ReturnData); err != nil {
+			if err := s.completes(index, actions[k].ReturnData); err != nil {
 				return err
 			}
 			user, err := encodeTx(t.block.Transactions()[out[o].tx])

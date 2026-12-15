@@ -195,21 +195,29 @@ func TestDeriveSyncBlock(t *testing.T) {
 	})
 }
 
-// TestDeriveOutboundGate refuses an outbound entry no L2 call made.
+// TestDeriveOutboundGate refuses an outbound entry no L2 call made, alone or
+// with a sibling call in its bracket.
 func TestDeriveOutboundGate(t *testing.T) {
-	c := derivertest.NewComposer(t)
-	b := c.Compose([]da.Action{outbound(derivertest.UserAddress(), bob)},
-		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}},
-	)
-	c.Post(derivertest.Posting{Batch: b})
-	f := newFollower(t)
-	err := f.deriver.Reconcile(t.Context(), c.Scan())
-	require.ErrorIs(t, err, deriver.ErrDiverged)
-	require.ErrorContains(t, err, deriver.ErrOutboundUnauthorized.Error())
-	var div *deriver.DivergenceError
-	require.ErrorAs(t, err, &div)
-	require.Equal(t, uint64(1), div.L2Block)
-	require.Zero(t, f.deriver.Cursor())
+	for name, bracket := range map[string][]da.Action{
+		"one call":      {outbound(derivertest.UserAddress(), bob)},
+		"sibling calls": {outbound(derivertest.UserAddress(), bob), outbound(derivertest.UserAddress(), alice)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := derivertest.NewComposer(t)
+			b := c.ComposeBrackets([][]da.Action{bracket},
+				derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}},
+			)
+			c.Post(derivertest.Posting{Batch: b})
+			f := newFollower(t)
+			err := f.deriver.Reconcile(t.Context(), c.Scan())
+			require.ErrorIs(t, err, deriver.ErrDiverged)
+			require.ErrorContains(t, err, deriver.ErrOutboundUnauthorized.Error())
+			var div *deriver.DivergenceError
+			require.ErrorAs(t, err, &div)
+			require.Equal(t, uint64(1), div.L2Block)
+			require.Zero(t, f.deriver.Cursor())
+		})
+	}
 }
 
 // TestDeriveDivergence halts on a settled block the payload does not

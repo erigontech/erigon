@@ -337,10 +337,10 @@ func (d *Deriver) reconcileBlocks(ctx context.Context, b *l1.ScannedBatch, p *Pa
 	if err != nil {
 		return common.Hash{}, err
 	}
-	if len(p.Actions) > 0 {
+	if len(p.Brackets) > 0 {
 		d.logger.Debug("[eez] Sync block built", "event", "eez.deriver.reconcile.sync_block_built", "l2Block", r.To, "txs", len(sb.Txs), "l1Parent", b.L1Parent)
-		if effects := effectsApplied(&b.Settlement); effects < len(p.Actions) {
-			d.logger.Info("[eez] L1 applied part of a batch", "event", "eez.deriver.reconcile.partial_consumption", "tx", b.TxHash.TerminalString(), "actions", len(p.Actions), "applied", effects)
+		if effects := effectsApplied(&b.Settlement); effects < len(p.Brackets) {
+			d.logger.Info("[eez] L1 applied part of a batch", "event", "eez.deriver.reconcile.partial_consumption", "tx", b.TxHash.TerminalString(), "brackets", len(p.Brackets), "applied", effects)
 		}
 	}
 	parent, err := d.header(ctx, r.From-1)
