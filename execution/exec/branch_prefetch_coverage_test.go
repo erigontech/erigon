@@ -313,32 +313,25 @@ func TestBranchPrefetchCoversFoldLeafReads(t *testing.T) {
 	processRound := func(t *testing.T, st *splitLeafMemState, par bool, blob []byte, keys [][]byte, upds []commitment.Update) ([]byte, uint64) {
 		t.Helper()
 		var trie commitment.Trie
-		var ut *commitment.Updates
+		var mode commitment.Mode
 		var rootTrie *v2.HexPatriciaHashed
 		var parTrie *v2.ParallelPatriciaHashed
 		if par {
-			tr := v2.NewParallelPatriciaHashed(func(context.Context) (commitment.PatriciaContext, func()) { return st, func() {} }, length.Addr, commitment.DefaultTrieConfig())
-			tr.SetNumWorkers(4)
-			tr.SetForkGrain(1)
-			parTrie = tr
-			tr.ResetContext(st)
-			rootTrie = tr.RootTrie()
-			if len(blob) > 0 {
-				require.NoError(t, rootTrie.SetState(blob))
-			}
-			ut = commitment.NewUpdates(commitment.ModeParallel, t.TempDir(), commitment.KeyToHexNibbleHash)
-			trie = tr
-			defer tr.Release()
+			parTrie = v2.NewParallelPatriciaHashed(func(context.Context) (commitment.PatriciaContext, func()) { return st, func() {} }, length.Addr, commitment.DefaultTrieConfig())
+			parTrie.SetNumWorkers(4)
+			parTrie.SetForkGrain(1)
+			parTrie.ResetContext(st)
+			rootTrie = parTrie.RootTrie()
+			trie, mode = parTrie, commitment.ModeParallel
 		} else {
-			tr := v2.NewHexPatriciaHashed(length.Addr, st, commitment.DefaultTrieConfig())
-			rootTrie = tr
-			if len(blob) > 0 {
-				require.NoError(t, rootTrie.SetState(blob))
-			}
-			ut = commitment.NewUpdates(commitment.ModeUpdate, t.TempDir(), commitment.KeyToHexNibbleHash)
-			trie = tr
-			defer tr.Release()
+			rootTrie = v2.NewHexPatriciaHashed(length.Addr, st, commitment.DefaultTrieConfig())
+			trie, mode = rootTrie, commitment.ModeUpdate
 		}
+		defer trie.Release()
+		if len(blob) > 0 {
+			require.NoError(t, rootTrie.SetState(blob))
+		}
+		ut := commitment.NewUpdates(mode, t.TempDir(), commitment.KeyToHexNibbleHash)
 		defer ut.Close()
 		for i, k := range keys {
 			u := upds[i]
