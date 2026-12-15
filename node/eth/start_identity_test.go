@@ -1398,8 +1398,8 @@ func TestStateResetKeepsPrivateGenesis(t *testing.T) {
 	require.Zero(t, reader.FrozenBlocks())
 	require.NoError(t, rawdbreset.ResetState(db, t.Context(), dirs, reader, log.New()))
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		canonical, err := rawdb.ReadCanonicalHash(tx, 0)
-		require.NoError(t, err)
+		canonical, readErr := rawdb.ReadCanonicalHash(tx, 0)
+		require.NoError(t, readErr)
 		require.Zero(t, canonical)
 		require.NotNil(t, rawdb.ReadBlock(tx, hash, 0))
 		return nil

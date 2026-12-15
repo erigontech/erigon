@@ -191,26 +191,6 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	if storedErr != nil {
 		return newCfg, nil, storedErr
 	}
-	if storedCfg != nil {
-		newCfg.ChainName = storedCfg.ChainName
-	}
-	if genesis != nil {
-		genesis.Config = newCfg
-		if err := rawdb.WriteGenesisIfNotExist(tx, genesis); err != nil {
-			return nil, nil, err
-		}
-	}
-	if storedCfg == nil {
-		if err := newCfg.CheckConfigForkOrder(); err != nil {
-			return newCfg, nil, err
-		}
-		logger.Warn("Found genesis block without chain config")
-		err1 := rawdb.WriteChainConfig(tx, storedHash, newCfg)
-		if err1 != nil {
-			return newCfg, nil, err1
-		}
-		return newCfg, storedGenesis, nil
-	}
 	// Special case: don't change the existing config of a private chain if no new
 	// config is supplied. This is useful, for example, to preserve DB config created by erigon init.
 	// In that case, only apply the overrides.
@@ -225,7 +205,7 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 			keepStoredChainConfig = true
 		}
 	}
-	if keepStoredChainConfig {
+	if keepStoredChainConfig && storedCfg != nil {
 		if genesis != nil && !sameUint256(newCfg.ChainID, storedCfg.ChainID) {
 			return newCfg, storedGenesis, fmt.Errorf("genesis chain ID mismatch: database has %v, supplied genesis has %v", storedCfg.ChainID, newCfg.ChainID)
 		}
@@ -234,11 +214,34 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		newCfg = storedCfg.Copy()
 		applyConfigOverrides(newCfg, overrideOsakaTime, overrideAmsterdamTime)
 	}
+	if storedCfg != nil && (storedCfg.ChainName != "" || chainName == "") {
+		spec, err := chainspec.ChainSpecByName(storedCfg.ChainName)
+		unnamedInit := genesis != nil && chainName == "" && newCfg.ChainName == ""
+		if !unnamedInit || err != nil || spec.GenesisHash == storedHash {
+			newCfg.ChainName = storedCfg.ChainName
+		}
+	} else if chainidentity.Resolve(storedHash, chainName) == chainidentity.Known {
+		newCfg.ChainName = chainName
+	}
+	if genesis != nil {
+		genesis.Config = newCfg
+		if err := rawdb.WriteGenesisIfNotExist(tx, genesis); err != nil {
+			return nil, nil, err
+		}
+	}
 	// The ordering check runs here, not on configOrDefault's result: under
 	// keepStoredChainConfig that one is discarded, so validating it rejects a schedule
 	// the node never adopts and passes the one it does.
 	if err := newCfg.CheckConfigForkOrder(); err != nil {
 		return newCfg, nil, err
+	}
+	if storedCfg == nil {
+		logger.Warn("Found genesis block without chain config")
+		err1 := rawdb.WriteChainConfig(tx, storedHash, newCfg)
+		if err1 != nil {
+			return newCfg, nil, err1
+		}
+		return newCfg, storedGenesis, nil
 	}
 	// Check config compatibility and write the config. Compatibility errors
 	// are returned to the caller unless we're already at block zero.
