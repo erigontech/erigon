@@ -19,6 +19,7 @@ package attester
 import (
 	"fmt"
 	"math/big"
+	"slices"
 
 	"google.golang.org/grpc/codes"
 
@@ -77,7 +78,7 @@ func (s *settlement) checkOutbound(cands []candidate) ([]outbound, error) {
 		switch {
 		case call.SourceRollupID != s.profile.rollupID:
 			return nil, refuse(codes.FailedPrecondition, "entry %d: a call from rollup %d", index, call.SourceRollupID)
-		case call.SourceAddress == protocol.SystemAddress:
+		case slices.Contains(systemAddresses, call.SourceAddress):
 			return nil, refuse(codes.FailedPrecondition, "entry %d: a call from the system address", index)
 		case len(e.ReturnData) != 0:
 			return nil, refuse(codes.FailedPrecondition, "entry %d: return data on an outbound entry", index)

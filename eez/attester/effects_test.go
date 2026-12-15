@@ -48,11 +48,9 @@ func TestEffectGatesBindRecordedBatches(t *testing.T) {
 	}{
 		{name: "captured-devnet-window-84"},
 		{name: "captured-devnet-anchor-402"},
-		{name: "captured-devnet-window-468", outbound: 2, inbound: 1},
-		{name: "captured-devnet-inbound-624", inbound: 1},
-		{name: "captured-devnet-outbound-630", outbound: 1},
-		{name: "captured-devnet-outbound-678", outbound: 4},
-		{name: "captured-devnet-mixed-774", outbound: 4, inbound: 4},
+		{name: "native-devnet-inbound-204", inbound: 3},
+		{name: "native-devnet-mixed-210", outbound: 2, inbound: 1},
+		{name: "native-devnet-outbound-216", outbound: 2},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			cands, err := newRequest(t, loadWindow(t, c.name)).effectGates()
@@ -72,7 +70,7 @@ func TestEffectGatesBindRecordedBatches(t *testing.T) {
 }
 
 func TestEffectGatesRefuse(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	for _, c := range []struct {
 		name     string
 		evidence func(r *request)
@@ -101,19 +99,19 @@ func TestEffectGatesRefuse(t *testing.T) {
 			hash := terminal.block.Transactions()[3].Hash()
 			require.Equal(t, hash[:], out.TransactionHash)
 		}},
-		{name: "a short candidate list", batch: func(b *protocol.ProofSystemBatch) { b.Entries = b.Entries[:len(b.Entries)-1] }, message: "7 effects for 8 candidates"},
+		{name: "a short candidate list", batch: func(b *protocol.ProofSystemBatch) { b.Entries = b.Entries[:len(b.Entries)-1] }, message: "2 effects for 3 candidates"},
 		{name: "a failed entry", batch: func(b *protocol.ProofSystemBatch) { b.Entries[3].Success = false }, message: "entry 3: not a successful"},
 		{name: "an expected call", batch: func(b *protocol.ProofSystemBatch) {
 			b.Entries[3].ExpectedL1ToL2Calls = []protocol.ExpectedCall{{}}
 		}, message: "entry 3: not a successful"},
-		{name: "another candidate root", batch: func(b *protocol.ProofSystemBatch) { b.Entries[4].RollupUpdates[0].NewRoot[0] ^= 1 }, message: "entry 4: new root"},
+		{name: "another candidate root", batch: func(b *protocol.ProofSystemBatch) { b.Entries[2].RollupUpdates[0].NewRoot[0] ^= 1 }, message: "entry 2: new root"},
 		{name: "an anchor with return data", batch: func(b *protocol.ProofSystemBatch) { b.Entries[0].ReturnData = []byte{1} }, message: "not an anchor"},
 		{name: "an anchor moving ether", batch: func(b *protocol.ProofSystemBatch) { b.Entries[0].RollupUpdates[0].EtherDelta = big.NewInt(1) }, message: "anchor ether delta"},
 		{name: "an anchor rolling hash", batch: func(b *protocol.ProofSystemBatch) { b.Entries[0].RollingHash[0] ^= 1 }, message: "anchor rolling hash"},
 		{name: "an outbound claimed inbound", batch: func(b *protocol.ProofSystemBatch) { b.Entries[1].ProxyEntryHash = common.Hash{1} }, message: "claimed inbound true"},
-		{name: "an inbound claimed outbound", batch: func(b *protocol.ProofSystemBatch) { b.Entries[5].ProxyEntryHash = common.Hash{} }, message: "claimed inbound false"},
+		{name: "an inbound claimed outbound", batch: func(b *protocol.ProofSystemBatch) { b.Entries[3].ProxyEntryHash = common.Hash{} }, message: "claimed inbound false"},
 		{name: "an inbound entry with calls", batch: func(b *protocol.ProofSystemBatch) {
-			b.Entries[5].L2ToL1Calls = b.Entries[1].L2ToL1Calls
+			b.Entries[3].L2ToL1Calls = b.Entries[1].L2ToL1Calls
 		}, message: "inbound entry with L2-to-L1 calls"},
 		{name: "an outbound call with gas", batch: func(b *protocol.ProofSystemBatch) { b.Entries[1].L2ToL1Calls[0].Gas = 1 }, message: "not one plain outbound call"},
 		{name: "a static outbound call", batch: func(b *protocol.ProofSystemBatch) { b.Entries[1].L2ToL1Calls[0].IsStatic = true }, message: "not one plain outbound call"},
@@ -159,10 +157,10 @@ func TestSystemTransactionBeforeTheTerminalBlock(t *testing.T) {
 // TestRevertedDeliveryStaysACandidate: framing leaves a reverted delivery
 // to the inbound gate, which names its entry.
 func TestRevertedDeliveryStaysACandidate(t *testing.T) {
-	r := newRequest(t, loadWindow(t, "captured-devnet-mixed-774"))
-	r.window[len(r.window)-1].receipts[8] = &types.Receipt{Status: types.ReceiptStatusFailed}
+	r := newRequest(t, loadWindow(t, "native-devnet-mixed-210"))
+	r.window[len(r.window)-1].receipts[4] = &types.Receipt{Status: types.ReceiptStatusFailed}
 	cands, err := r.effectGates()
 	require.NoError(t, err)
-	require.True(t, cands[4].inbound)
-	require.Equal(t, 8, cands[4].end)
+	require.True(t, cands[2].inbound)
+	require.Equal(t, 4, cands[2].end)
 }

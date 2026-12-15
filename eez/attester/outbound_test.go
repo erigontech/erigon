@@ -44,8 +44,7 @@ func (r *request) outboundGates() ([]outbound, error) {
 
 func TestOutboundAuthorizesRecordedCalls(t *testing.T) {
 	for name, n := range map[string]int{
-		"captured-devnet-window-468": 2, "captured-devnet-outbound-630": 1, "captured-devnet-outbound-678": 4,
-		"captured-devnet-mixed-774": 4, "captured-devnet-inbound-624": 0,
+		"native-devnet-mixed-210": 2, "native-devnet-outbound-216": 2, "native-devnet-inbound-204": 0,
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, err := newRequest(t, loadWindow(t, name)).outboundGates()
@@ -56,7 +55,7 @@ func TestOutboundAuthorizesRecordedCalls(t *testing.T) {
 }
 
 func TestOutboundRefuses(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	// Entries 1-4 are the outbound pairs, users at transactions 1, 3, 5, 7.
 	for _, c := range []struct {
 		name     string
@@ -117,12 +116,12 @@ func TestOutboundRefuses(t *testing.T) {
 }
 
 func TestOutboundAfterInbound(t *testing.T) {
-	r := newRequest(t, loadWindow(t, "captured-devnet-mixed-774"))
+	r := newRequest(t, loadWindow(t, "native-devnet-mixed-210"))
 	s, err := r.admit()
 	require.NoError(t, err)
 	cands, err := s.checkFraming()
 	require.NoError(t, err)
-	cands[0], cands[4] = cands[4], cands[0]
+	cands[0], cands[2] = cands[2], cands[0]
 	_, err = s.checkOutbound(cands)
 	require.ErrorContains(t, err, "an outbound effect after an inbound one")
 }

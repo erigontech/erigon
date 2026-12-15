@@ -45,7 +45,7 @@ func newSigner(key *ecdsa.PrivateKey, attester common.Address) (*signer, error) 
 	}
 	address := crypto.PubkeyToAddress(key.PublicKey)
 	switch {
-	case address == protocol.SystemAddress:
+	case slices.Contains(systemAddresses, address):
 		return nil, errors.New("the attester key is the system address's")
 	case address != attester:
 		return nil, fmt.Errorf("the attester key is %x's, not the attester %x's", address, attester)

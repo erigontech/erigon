@@ -220,7 +220,7 @@ func (w *window) proved(t *testing.T) *prove.Window {
 }
 
 func TestRefusesAnotherL1(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	cfg := w.config(t)
 	other, err := recording.NewMemoryChain(1, &recording.Block{})
 	require.NoError(t, err)
@@ -344,7 +344,7 @@ func TestConformance(t *testing.T) {
 // reply loses its stream, and the session it binds, at capacity, to the
 // next Begin.
 func TestUnreadRepliesEndTheStream(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	limits := DefaultLimits
 	limits.Idle, limits.Sessions = time.Second, 1
 	client := serve(t, w, limits)
@@ -375,7 +375,7 @@ func TestUnreadRepliesEndTheStream(t *testing.T) {
 // TestOperationDeadline: a block validated or a window settled late changes
 // nothing and signs nothing, and the session can retry it.
 func TestOperationDeadline(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	ss := newStream(t, w)
 	late, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -402,7 +402,7 @@ func TestOperationDeadline(t *testing.T) {
 // TestStreamOutlivesOperationDeadline: Limits.Request does not bound the
 // stream.
 func TestStreamOutlivesOperationDeadline(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	limits := DefaultLimits
 	limits.Request = 50 * time.Millisecond
 	s, err := serve(t, w, limits).ProveStream(t.Context())
@@ -421,7 +421,7 @@ func TestStreamOutlivesOperationDeadline(t *testing.T) {
 // TestIdleCountsProgressOnly: a session whose frames are all refused ends
 // within Idle and its slowest refusal, however many its client pipelines.
 func TestIdleCountsProgressOnly(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	limits := DefaultLimits
 	limits.Idle = 200 * time.Millisecond
 	s, err := serve(t, w, limits).ProveStream(t.Context())
@@ -449,7 +449,7 @@ func TestIdleCountsProgressOnly(t *testing.T) {
 // TestIdleCountsTheClientOnly: a Finalize the attester works on for longer
 // than Idle and refuses leaves the stream to its retry.
 func TestIdleCountsTheClientOnly(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	cfg := w.config(t)
 	cfg.Limits.Idle, cfg.Limits.Request = 200*time.Millisecond, 500*time.Millisecond
 	// Never released: the first call answers once its caller gives up.
@@ -470,7 +470,7 @@ func TestIdleCountsTheClientOnly(t *testing.T) {
 }
 
 func TestSessionLimits(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	limits := DefaultLimits
 	limits.Blocks = 2
 	client := serve(t, w, limits)
@@ -495,7 +495,7 @@ func TestSessionLimits(t *testing.T) {
 // TestClientRoundTrip: Erigon's composer client proves each recorded live
 // or timeless settlement against the service, and gets the mined proof.
 func TestClientRoundTrip(t *testing.T) {
-	for _, name := range []string{"captured-devnet-anchor-402", "captured-devnet-inbound-624", "captured-devnet-outbound-678", "captured-devnet-mixed-774"} {
+	for _, name := range []string{"captured-devnet-anchor-402", "native-devnet-inbound-204", "native-devnet-outbound-216", "native-devnet-mixed-210"} {
 		t.Run(name, func(t *testing.T) {
 			w := loadWindow(t, name)
 			client, err := prove.Dial("http://"+listen(t, w, DefaultLimits), common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"), w.vkey(), nil)
@@ -511,7 +511,7 @@ func TestClientRoundTrip(t *testing.T) {
 // TestFinalizeRefusalIsBound: a refused Finalize reports the session's
 // validated cursor, within the reply limit.
 func TestFinalizeRefusalIsBound(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	client := serve(t, w, DefaultLimits)
 	s, err := client.ProveStream(t.Context())
 	require.NoError(t, err)
@@ -528,7 +528,7 @@ func TestFinalizeRefusalIsBound(t *testing.T) {
 // TestFinalizeRefusesOversizedCalldata: calldata over maxCalldata is refused
 // before it is decoded.
 func TestFinalizeRefusesOversizedCalldata(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	ss := newStream(t, w)
 	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
@@ -543,7 +543,7 @@ func TestFinalizeRefusesOversizedCalldata(t *testing.T) {
 // TestFinalizeRefusesAliasedCalldata: Finalize refuses calldata whose offsets
 // alias one large proof without decoding it.
 func TestFinalizeRefusesAliasedCalldata(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	b := w.batch(t)
 	b.Proofs = [][]byte{bytes.Repeat([]byte{0xab}, 64<<10)}
 	enc, err := protocol.EncodePostAndVerifyBatch(b)
@@ -571,7 +571,7 @@ func TestFinalizeRefusesAliasedCalldata(t *testing.T) {
 // proof; one a gate refuses is refused as a
 // signing attester would.
 func TestShadow(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	cfg := w.config(t)
 	cfg.Shadow = true
 	_, err := New(t.Context(), cfg)
@@ -630,7 +630,7 @@ func newer(t *testing.T, f *provepb.ClientFrame) *provepb.ClientFrame {
 // another one superseded; a frame of no operation at all is refused with the
 // same code but counted as malformed.
 func TestFramesWithoutAnOperation(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	ss := newStream(t, w)
 	refused := rejections(codes.Unimplemented).GetValueUint64()
 	// Taken before the refusals, so reading the limiter at it adds no refill.
@@ -686,7 +686,7 @@ func TestFramesWithoutAnOperation(t *testing.T) {
 // and counted as malformed; one with a session id not of 32 bytes,
 // INVALID_ARGUMENT.
 func TestOperationsOutsideTheSession(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	ss := newStream(t, w)
 	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
@@ -725,7 +725,7 @@ func TestOperationsOutsideTheSession(t *testing.T) {
 // TestRefusalWarningsAreBounded: a client's refusals log as warnings at a
 // bounded rate, the rest at debug.
 func TestRefusalWarningsAreBounded(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	ss := newStream(t, w)
 	records := make(chan *log.Record, 256)
 	ss.svc.logger.SetHandler(log.ChannelHandler(records))
@@ -754,7 +754,7 @@ func TestRefusalWarningsAreBounded(t *testing.T) {
 // TestUnsettledParentIsNotSigned: a window every gate passes gets no proof
 // while L1 settled the rollup elsewhere.
 func TestUnsettledParentIsNotSigned(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	cfg := w.config(t)
 	cfg.L1 = w.l1(t, common.Hash{0xee}, map[common.Address]l1.Key{cfg.ProofSystem: {VKey: cfg.VKey, Signer: cfg.Attester}})
 	client, err := prove.Dial("http://"+listenConfig(t, cfg), cfg.Attester, cfg.VKey, nil)
@@ -772,7 +772,7 @@ func TestUnsettledParentIsNotSigned(t *testing.T) {
 // recorded batch under a manager requiring both, and each signature recovers
 // on the hash its proof system verifies in the batch that carries both.
 func TestQuorumRoundTrip(t *testing.T) {
-	for _, name := range []string{"captured-devnet-anchor-402", "captured-devnet-mixed-774"} {
+	for _, name := range []string{"captured-devnet-anchor-402", "native-devnet-mixed-210"} {
 		t.Run(name, func(t *testing.T) {
 			w := loadWindow(t, name)
 			q := &prove.Quorum{Grace: prove.DefaultGrace, Logger: log.New()}

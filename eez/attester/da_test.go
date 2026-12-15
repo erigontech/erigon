@@ -75,14 +75,14 @@ func TestDAMatchesRecordedWindows(t *testing.T) {
 // TestDARewriteIsIdentity guards the tamper helper: an untouched payload
 // re-encodes to the recorded bytes.
 func TestDARewriteIsIdentity(t *testing.T) {
-	b := loadWindow(t, "captured-devnet-mixed-774").batch(t)
+	b := loadWindow(t, "native-devnet-mixed-210").batch(t)
 	orig := append([]byte{}, b.CallData...)
 	rewriteDA(t, b, func(*da.Payload, *da.Span) {})
 	require.Equal(t, orig, b.CallData)
 }
 
 func TestDARefuses(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	for _, c := range []struct {
 		name    string
 		batch   func(t *testing.T, b *protocol.ProofSystemBatch)
@@ -98,24 +98,24 @@ func TestDARefuses(t *testing.T) {
 		}, code: codes.FailedPrecondition, message: "5 blocks for a window of 6"},
 		{name: "another beneficiary", batch: func(t *testing.T, b *protocol.ProofSystemBatch) {
 			rewriteDA(t, b, func(_ *da.Payload, s *da.Span) { s.Beneficiaries[2][0] ^= 1 })
-		}, code: codes.FailedPrecondition, message: "block 771: beneficiary or extra data"},
+		}, code: codes.FailedPrecondition, message: "block 207: beneficiary or extra data"},
 		{name: "other extra data", batch: func(t *testing.T, b *protocol.ProofSystemBatch) {
 			rewriteDA(t, b, func(_ *da.Payload, s *da.Span) { s.ExtraData[5] = []byte{1} })
-		}, code: codes.FailedPrecondition, message: "block 774: beneficiary or extra data"},
+		}, code: codes.FailedPrecondition, message: "block 210: beneficiary or extra data"},
 		{name: "a terminal transaction more", batch: func(t *testing.T, b *protocol.ProofSystemBatch) {
 			rewriteDA(t, b, func(_ *da.Payload, s *da.Span) {
 				s.Transactions = append(s.Transactions, s.Transactions[len(s.Transactions)-1])
 				s.TxCounts[len(s.TxCounts)-1]++
 			})
-		}, code: codes.FailedPrecondition, message: "terminal block 774"},
+		}, code: codes.FailedPrecondition, message: "terminal block 210"},
 		{name: "another terminal transaction", batch: func(t *testing.T, b *protocol.ProofSystemBatch) {
 			rewriteDA(t, b, func(_ *da.Payload, s *da.Span) {
 				s.Transactions[len(s.Transactions)-1] = append([]byte{}, s.Transactions[0]...)
 			})
-		}, code: codes.FailedPrecondition, message: "terminal block 774"},
+		}, code: codes.FailedPrecondition, message: "terminal block 210"},
 		{name: "an action fewer", batch: func(t *testing.T, b *protocol.ProofSystemBatch) {
 			rewriteDA(t, b, func(p *da.Payload, _ *da.Span) { p.Brackets = p.Brackets[:len(p.Brackets)-1] })
-		}, code: codes.FailedPrecondition, message: "7 actions for 8 effects"},
+		}, code: codes.FailedPrecondition, message: "2 actions for 3 effects"},
 		{name: "another outbound return", batch: func(t *testing.T, b *protocol.ProofSystemBatch) {
 			rewriteDA(t, b, func(p *da.Payload, _ *da.Span) { p.Brackets[0][0].ReturnData = []byte{1} })
 		}, code: codes.FailedPrecondition, message: "entry 1: rolling hash"},
@@ -123,11 +123,11 @@ func TestDARefuses(t *testing.T) {
 			rewriteDA(t, b, func(p *da.Payload, _ *da.Span) { p.Brackets[1][0].Data = []byte{1} })
 		}, code: codes.FailedPrecondition, message: "action 1: the action is not"},
 		{name: "another inbound return", batch: func(t *testing.T, b *protocol.ProofSystemBatch) {
-			rewriteDA(t, b, func(p *da.Payload, _ *da.Span) { p.Brackets[5][0].ReturnData = []byte{1} })
-		}, code: codes.FailedPrecondition, message: "action 5: the action is not"},
-		{name: "swapped deliveries", batch: func(t *testing.T, b *protocol.ProofSystemBatch) {
-			rewriteDA(t, b, func(p *da.Payload, _ *da.Span) { p.Brackets[4], p.Brackets[5] = p.Brackets[5], p.Brackets[4] })
-		}, code: codes.FailedPrecondition, message: "action 4: the action is not"},
+			rewriteDA(t, b, func(p *da.Payload, _ *da.Span) { p.Brackets[2][0].ReturnData = []byte{1} })
+		}, code: codes.FailedPrecondition, message: "action 2: the action is not"},
+		{name: "swapped outbound calls", batch: func(t *testing.T, b *protocol.ProofSystemBatch) {
+			rewriteDA(t, b, func(p *da.Payload, _ *da.Span) { p.Brackets[0], p.Brackets[1] = p.Brackets[1], p.Brackets[0] })
+		}, code: codes.FailedPrecondition, message: "entry 1: rolling hash"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			b := w.batch(t)

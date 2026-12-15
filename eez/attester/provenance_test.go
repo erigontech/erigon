@@ -36,7 +36,7 @@ import (
 // manager keys the proof system with the attester's. An L1 node behind the
 // composer's is waited for.
 func TestProvenance(t *testing.T) {
-	const live, timeless = "captured-devnet-mixed-774", "captured-devnet-anchor-402"
+	const live, timeless = "native-devnet-mixed-210", "captured-devnet-anchor-402"
 	sg := devnetSigner(t)
 	attester := sg.address
 	other := common.Hash{0xee}

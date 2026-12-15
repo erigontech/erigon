@@ -122,23 +122,40 @@ func (s *settlement) checkDA(cands []candidate, out []outbound, in []*protocol.I
 	if len(cands) == 0 {
 		return nil
 	}
-	first := -1
-	for i, sys := range t.system {
-		if sys {
-			first = i
-			break
+	ctx := protocol.SyncTxContext{ChainID: s.profile.chainID, RollupID: rid, EEZL2: protocol.EEZL2Address}
+	var rebuilt [][]byte
+	for k, o := range settlements {
+		load, err := protocol.NativeLoad([]protocol.ExecutionEntry{*o.Entry}, o.UserTx, ctx, s.parent, uint64(k))
+		if err != nil {
+			return refuse(codes.FailedPrecondition, "Sync block: outbound entry %d: %w", k, err)
+		}
+		rebuilt = append(rebuilt, load, o.UserTx)
+	}
+	for j := range sidecars {
+		delivery, err := protocol.NativeDelivery(&sidecars[j], ctx, s.parent, uint64(len(settlements)+j))
+		if err != nil {
+			return refuse(codes.FailedPrecondition, "Sync block: inbound entry %d: %w", j, err)
+		}
+		if delivery != nil {
+			rebuilt = append(rebuilt, delivery)
 		}
 	}
-	ctx := protocol.SyncTxContext{ChainID: s.profile.chainID, RollupID: rid, EEZL2: protocol.EEZL2Address}
-	pairs, err := protocol.BuildSyncPairs(settlements, sidecars, ctx, t.block.Transactions()[first].GetNonce())
-	if err != nil {
-		return refuse(codes.FailedPrecondition, "Sync block: %w", err)
-	}
-	var rebuilt [][]byte
-	for _, pair := range pairs {
-		rebuilt = append(rebuilt, pair.SystemTx)
-		if pair.UserTx != nil {
-			rebuilt = append(rebuilt, pair.UserTx)
+	// A native transaction has the gas its block left at its position.
+	for i, enc := range rebuilt {
+		if enc[0] != protocol.NativeTxType || i > len(t.receipts) {
+			continue
+		}
+		var cumulative uint64
+		if i > 0 {
+			cumulative = t.receipts[i-1].CumulativeGasUsed
+		}
+		tx, err := protocol.DecodeNativeTx(enc)
+		if err != nil {
+			return refuse(codes.Internal, "Sync block: %w", err)
+		}
+		tx.GasLimit = protocol.NativeTxGasLimit(t.block.GasLimit() - min(cumulative, t.block.GasLimit()))
+		if rebuilt[i], err = tx.MarshalBinary(); err != nil {
+			return refuse(codes.Internal, "Sync block: %w", err)
 		}
 	}
 	if err := sameTxs(rebuilt, t.block.Transactions(), nil); err != nil {
