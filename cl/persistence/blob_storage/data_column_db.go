@@ -352,7 +352,9 @@ func (s *dataColumnStorageImpl) RemoveColumnSidecars(ctx context.Context, slot u
 	deleted := false
 	defer func() {
 		if deleted {
-			s.earliest.removed(slot, slot)
+			// Any slot of the bucket names the same files, so the stored slot may differ from slot.
+			start := slot / subdivisionSlot * subdivisionSlot
+			s.earliest.removed(start, start+subdivisionSlot-1)
 		}
 	}()
 	key := s.columnKey(slot, blockRoot)

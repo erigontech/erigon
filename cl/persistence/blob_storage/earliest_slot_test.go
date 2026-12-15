@@ -115,8 +115,8 @@ func TestEarliestStoredSlotDoesNotRescanWithoutChanges(t *testing.T) {
 
 	fs.reset()
 	requireEarliest(t, s, 38_000)
-	writeLoose(t, s, common.Hash{2}, 39_000)
-	require.NoError(t, s.RemoveColumnSidecars(t.Context(), 39_000, common.Hash{2}, 0))
+	writeLoose(t, s, common.Hash{2}, 49_000)
+	require.NoError(t, s.RemoveColumnSidecars(t.Context(), 49_000, common.Hash{2}, 0))
 	require.NoError(t, s.PruneBelow(5_000))
 	fs.reset()
 	requireEarliest(t, s, 38_000)
@@ -914,4 +914,27 @@ func TestEarliestStoredSlotKeepsTheColumnsFoundBeforeABucketListingFails(t *test
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, uint64(35_000), slot)
+}
+
+func TestEarliestStoredSlotFollowsARemovalThroughAnotherSlotOfTheBucket(t *testing.T) {
+	s := newBatchHarness(t, afero.NewMemMapFs()).storage
+	writeLoose(t, s, common.Hash{1}, 35_123)
+	writeLoose(t, s, common.Hash{2}, 38_000)
+	requireEarliest(t, s, 35_123)
+
+	require.NoError(t, s.RemoveColumnSidecars(t.Context(), 35_000, common.Hash{1}, 0))
+	requireEarliest(t, s, 38_000)
+}
+
+func TestEarliestStoredSlotIgnoresPackedColumnsShadowedByUndecodableLooseFiles(t *testing.T) {
+	mem := afero.NewMemMapFs()
+	s := newBatchHarness(t, mem).storage
+	root := common.Hash{1}
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(35_123, 0, 1)))
+	writeLoose(t, s, common.Hash{2}, 38_000)
+	for _, idx := range []string{"_0", "_1"} {
+		require.NoError(t, afero.WriteFile(mem, "3/"+root.String()+idx, []byte("x"), 0o644))
+	}
+
+	requireEarliest(t, newBatchHarness(t, mem).storage, 38_000)
 }

@@ -439,9 +439,14 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		}
 	}
 	peeked := map[string]struct{}{}
+	loose := map[string]struct{}{}
 	err = s.eachEntry(bucket, func(f os.FileInfo) {
+		if !isStoredSidecar(f) {
+			return
+		}
+		loose[f.Name()] = struct{}{}
 		root, _, _ := strings.Cut(f.Name(), "_")
-		if _, done := peeked[root]; done || !isStoredSidecar(f) {
+		if _, done := peeked[root]; done {
 			return
 		}
 		fh, err := s.fs.Open(bucket + "/" + f.Name())
@@ -476,8 +481,12 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 			return
 		}
 		defer pk.Close()
-		for _, fr := range pk.frames {
-			if fr.n != 0 && peek(io.NewSectionReader(pk, int64(fr.off), int64(fr.n))) {
+		for idx, fr := range pk.frames {
+			// A loose file of the same column is read instead of its frame.
+			if _, shadowed := loose[root.String()+"_"+strconv.Itoa(idx)]; shadowed || fr.n == 0 {
+				continue
+			}
+			if peek(io.NewSectionReader(pk, int64(fr.off), int64(fr.n))) {
 				break
 			}
 		}
