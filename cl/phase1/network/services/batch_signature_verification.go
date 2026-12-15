@@ -51,10 +51,12 @@ type AggregateVerificationData struct {
 	SignRoots   [][]byte
 	Pks         [][]byte
 	F           func()
+	Claim       func() error
 	SendingPeer *sentinelproto.Peer
 	verified    []bls.Signature
 	result      chan error
 	waiterDone  <-chan struct{}
+	claimErr    error
 }
 
 // VerifiedSignature returns signature i as the batch verification decompressed it, or nil when it was verified on its
@@ -145,7 +147,10 @@ func (b *BatchSignatureVerifier) ImmediateVerification(data *AggregateVerificati
 	for _, callback := range callbacks {
 		callback()
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return data.claimErr
 }
 
 // immediateVerificationAndStore verifies data now and runs store if the signature is valid. It
@@ -269,18 +274,16 @@ func (b *BatchSignatureVerifier) runCallbacks(callbacks <-chan func()) {
 }
 
 func (b *BatchSignatureVerifier) processSignatureVerification(aggregateVerificationData []*AggregateVerificationData) ([]func(), error) {
-	signatures, signRoots, pks, fns :=
+	signatures, signRoots, pks :=
 		make([][]byte, 0, reservedSize),
 		make([][]byte, 0, reservedSize),
-		make([][]byte, 0, reservedSize),
-		make([]func(), 0, reservedSize)
+		make([][]byte, 0, reservedSize)
 
 	for _, v := range aggregateVerificationData {
-		signatures, signRoots, pks, fns =
+		signatures, signRoots, pks =
 			append(signatures, v.Signatures...),
 			append(signRoots, v.SignRoots...),
-			append(pks, v.Pks...),
-			append(fns, v.F)
+			append(pks, v.Pks...)
 	}
 	verified, err := b.runBatchVerification(signatures, signRoots, pks)
 	if err != nil {
@@ -292,8 +295,11 @@ func (b *BatchSignatureVerifier) processSignatureVerification(aggregateVerificat
 		}
 	}
 
+	fns := make([]func(), 0, len(aggregateVerificationData))
 	for _, v := range aggregateVerificationData {
-		v.report(nil)
+		if v.accept() {
+			fns = append(fns, v.F)
+		}
 	}
 	return fns, nil
 }
@@ -337,8 +343,9 @@ func (b *BatchSignatureVerifier) handleIncorrectSignatures(aggregateVerification
 			continue
 		}
 
-		v.report(nil)
-		callbacks = append(callbacks, v.F)
+		if v.accept() {
+			callbacks = append(callbacks, v.F)
+		}
 	}
 	b.banPeer(peerToBan)
 	return callbacks
@@ -359,6 +366,14 @@ func (b *BatchSignatureVerifier) banPeer(peerToBan *sentinelproto.Peer) {
 	default:
 		log.Debug("[BatchVerifier] peer ban queue full, dropping ban", "peer", peerToBan.Pid)
 	}
+}
+
+func (v *AggregateVerificationData) accept() bool {
+	if v.Claim != nil {
+		v.claimErr = v.Claim()
+	}
+	v.report(v.claimErr)
+	return v.claimErr == nil
 }
 
 func (v *AggregateVerificationData) report(err error) bool {
