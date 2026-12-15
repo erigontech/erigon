@@ -255,3 +255,21 @@ func TestSyncContributionPoolCleanupDropsRunningSignature(t *testing.T) {
 	require.Equal(t, 1, utils.BitsOnCount(contribution.AggregationBits))
 	require.Equal(t, msgs[1].Signature, contribution.Signature)
 }
+
+func TestPhase0SyncContributionPool(t *testing.T) {
+	pool := NewSyncContributionPool(&clparams.MainnetBeaconConfig)
+	t.Run("add", func(t *testing.T) {
+		require.Error(t, pool.AddSyncContribution(&cltypes.Contribution{BeaconBlockRoot: testHash}))
+	})
+	t.Run("message", func(t *testing.T) {
+		_, msgs, s := getTestCommitteesMessages(1)
+		require.Error(t, pool.AddSyncCommitteeMessage(s, 0, &msgs[0]))
+	})
+	t.Run("read", func(t *testing.T) {
+		require.Nil(t, pool.GetSyncContribution(0, 0, testHash))
+	})
+	t.Run("aggregate", func(t *testing.T) {
+		_, err := pool.GetSyncAggregate(0, testHash)
+		require.Error(t, err)
+	})
+}

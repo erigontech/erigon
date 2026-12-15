@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/cl/validator/sync_contribution_pool"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -48,6 +49,7 @@ func TestGetSyncDutiesHistoricalPeriod(t *testing.T) {
 		validator       string
 	}{
 		{name: "first epoch of a period", altairForkEpoch: 1, epoch: cfg.EpochsPerSyncCommitteePeriod, code: http.StatusOK, validator: "2"},
+		{name: "epoch before Altair in the same period", altairForkEpoch: 1, epoch: 0, code: http.StatusBadRequest},
 		{name: "epoch 0 with altair at genesis", altairForkEpoch: 0, epoch: 0, code: http.StatusOK, validator: "1"},
 		{name: "epoch whose period start key aliases a stored period", altairForkEpoch: 1, epoch: (1<<32 + periodSlots) / cfg.SlotsPerEpoch, code: http.StatusBadRequest},
 	} {
@@ -110,4 +112,76 @@ func TestGetSyncDutiesNextPeriodBoundary(t *testing.T) {
 			require.Equal(t, tc.code, rec.Code, rec.Body.String())
 		})
 	}
+}
+
+func TestPhase0SyncEndpoints(t *testing.T) {
+	_, blocks, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	cfg := h.beaconChainCfg
+	cfg.AltairForkEpoch = cfg.FarFutureEpoch
+	slot := blocks[0].Block.Slot
+	id := strconv.FormatUint(slot, 10)
+	fcu.GetSyncCommitteesVal[0] = [2]*solid.SyncCommittee{post.CurrentSyncCommittee(), post.NextSyncCommittee()}
+	h.syncMessagePool = sync_contribution_pool.NewSyncContributionPool(cfg)
+	for _, tc := range []struct{ path, body string }{
+		{"/validator/duties/sync/0", `["0"]`},
+		{"/validator/sync_committee_subscriptions", `[{"validator_index":"0","sync_committee_indices":["0"],"until_epoch":"1000000"}]`},
+		{"/validator/sync_committee_contribution?slot=0&subcommittee_index=0&beacon_block_root=" + (common.Hash{1}).Hex(), ""},
+		{"/validator/contribution_and_proofs", "[]"},
+		{"/beacon/pool/sync_committees", "[]"},
+		{"/beacon/rewards/sync_committee/" + id, "[]"},
+		{"/beacon/light_client/bootstrap/" + id, ""},
+		{"/beacon/light_client/optimistic_update", ""},
+		{"/beacon/light_client/finality_update", ""},
+		{"/beacon/light_client/updates?start_period=0&count=1", ""},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			method := http.MethodGet
+			if tc.body != "" {
+				method = http.MethodPost
+			}
+			req := httptest.NewRequestWithContext(t.Context(), method, "/eth/v1"+tc.path, strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+			h.mux.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		})
+	}
+}
+
+func TestPhase0StateSharesAltairPeriod(t *testing.T) {
+	_, blocks, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	cfg := h.beaconChainCfg
+	slot := blocks[0].Block.Slot
+	epoch := slot / cfg.SlotsPerEpoch
+	cfg.AltairForkEpoch = epoch + 1
+	period := cfg.SyncCommitteePeriod(slot)
+	require.Equal(t, period, cfg.SyncCommitteePeriod(cfg.AltairForkEpoch*cfg.SlotsPerEpoch))
+	pk, err := post.ValidatorPublicKey(1)
+	require.NoError(t, err)
+	committee := solid.NewSyncCommitteeFromParameters(slices.Repeat([]common.Bytes48{pk}, int(cfg.SyncCommitteeSize)), pk)
+	fcu.GetSyncCommitteesVal[period] = [2]*solid.SyncCommittee{committee, committee}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/beacon/states/"+strconv.FormatUint(slot, 10)+"/sync_committees", nil)
+	rec := httptest.NewRecorder()
+	h.mux.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+}
+
+func TestUnknownSyncCommitteeKey(t *testing.T) {
+	_, _, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	committee := solid.NewSyncCommittee()
+	fcu.GetSyncCommitteesVal[0] = [2]*solid.SyncCommittee{committee, committee}
+	t.Run("duties", func(t *testing.T) {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/duties/sync/1", strings.NewReader(`["0"]`))
+		rec := httptest.NewRecorder()
+		h.mux.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var out struct {
+			Data []syncDutyResponse `json:"data"`
+		}
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&out))
+		require.Empty(t, out.Data)
+	})
+	t.Run("state", func(t *testing.T) {
+		_, err := h.listSyncCommittee(committee.GetCommittee())
+		require.Error(t, err)
+	})
 }

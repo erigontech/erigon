@@ -64,3 +64,9 @@ func TestSyncCommitteeForMessageSlot(t *testing.T) {
 		})
 	}
 }
+
+func TestPhase0SyncCommitteeForMessageSlot(t *testing.T) {
+	s := state.New(&clparams.MainnetBeaconConfig)
+	_, err := state.SyncCommitteeForMessageSlot(s, 0)
+	require.ErrorIs(t, err, state.ErrSyncCommitteeNotInState)
+}
