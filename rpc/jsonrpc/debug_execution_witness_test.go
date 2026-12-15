@@ -1127,6 +1127,7 @@ func eip8253ReplayWitness(t *testing.T, parentTime, beforeNonce, afterNonce uint
 	for _, address := range []accounts.Address{
 		config.GetWithdrawalRequestContract(), config.GetConsolidationRequestContract(),
 		config.GetBuilderDepositContract(), config.GetBuilderExitContract(),
+		config.GetValidatorPQRegistrationContract(), config.GetBuilderPQRegistrationContract(),
 	} {
 		value := address.Value()
 		prestate.UpdateAccount(crypto.Keccak256(value[:]), &requestContract)
