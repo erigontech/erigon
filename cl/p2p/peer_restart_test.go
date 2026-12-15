@@ -33,6 +33,92 @@ func newTCPHost(t *testing.T, key crypto.PrivKey) host.Host {
 	return h
 }
 
+type traceEvents struct {
+	mu     sync.Mutex
+	events []*pb.TraceEvent
+}
+
+func (e *traceEvents) Trace(evt *pb.TraceEvent) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.events = append(e.events, evt)
+}
+
+func (e *traceEvents) len() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.events)
+}
+
+func (e *traceEvents) count(from int, match func(*pb.TraceEvent) bool) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for _, evt := range e.events[from:] {
+		if match(evt) {
+			n++
+		}
+	}
+	return n
+}
+
+func (e *traceEvents) first(match func(*pb.TraceEvent) bool) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.IndexFunc(e.events, match)
+}
+
+// topics counts the distinct topics that match returns for the events since index from.
+func (e *traceEvents) topics(from int, match func(*pb.TraceEvent) []string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	seen := map[string]struct{}{}
+	for _, evt := range e.events[from:] {
+		for _, topic := range match(evt) {
+			seen[topic] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+// meshed returns the topic of a GRAFT event, the tracer's record that p was added to the mesh.
+func meshed(p peer.ID) func(*pb.TraceEvent) []string {
+	return func(evt *pb.TraceEvent) []string {
+		if evt.GetType() == pb.TraceEvent_GRAFT && peer.ID(evt.GetGraft().GetPeerID()) == p {
+			return []string{evt.GetGraft().GetTopic()}
+		}
+		return nil
+	}
+}
+
+// graftedBy returns the topics that p GRAFTed in a received RPC.
+func graftedBy(p peer.ID) func(*pb.TraceEvent) []string {
+	return func(evt *pb.TraceEvent) []string {
+		if evt.GetType() != pb.TraceEvent_RECV_RPC || peer.ID(evt.GetRecvRPC().GetReceivedFrom()) != p {
+			return nil
+		}
+		var topics []string
+		for _, graft := range evt.GetRecvRPC().GetMeta().GetControl().GetGraft() {
+			topics = append(topics, graft.GetTopic())
+		}
+		return topics
+	}
+}
+
+// prunedBy returns the topics that p PRUNEd in a received RPC.
+func prunedBy(p peer.ID) func(*pb.TraceEvent) []string {
+	return func(evt *pb.TraceEvent) []string {
+		if evt.GetType() != pb.TraceEvent_RECV_RPC || peer.ID(evt.GetRecvRPC().GetReceivedFrom()) != p {
+			return nil
+		}
+		var topics []string
+		for _, prune := range evt.GetRecvRPC().GetMeta().GetControl().GetPrune() {
+			topics = append(topics, prune.GetTopic())
+		}
+		return topics
+	}
+}
+
 // A peer that restarts with the same identity reconnects before Caplin has noticed that the old connection is dead.
 // When the old connection then closes, Caplin must still know the topics the restarted peer subscribed to on the new
 // connection, because the peer does not announce them again.
@@ -52,7 +138,8 @@ func TestPubsubKeepsSubscriptionsOfPeerThatReconnectsBeforeOldConnectionCloses(t
 	caplin := newTCPHost(t, caplinKey)
 	psOpts, err := manager.pubsubOptions(beaconConfig)
 	require.NoError(t, err)
-	caplinPS, err := pubsub.NewGossipSub(ctx, caplin, psOpts...)
+	events := &traceEvents{}
+	caplinPS, err := pubsub.NewGossipSub(ctx, caplin, append(psOpts, pubsub.WithEventTracer(events))...)
 	require.NoError(t, err)
 	caplinTopic, err := caplinPS.Join(topic)
 	require.NoError(t, err)
@@ -65,6 +152,12 @@ func TestPubsubKeepsSubscriptionsOfPeerThatReconnectsBeforeOldConnectionCloses(t
 	require.NoError(t, err)
 	remoteID, err := peer.IDFromPrivateKey(remoteKey)
 	require.NoError(t, err)
+	subscriptionRPCs := func() int {
+		return events.count(0, func(evt *pb.TraceEvent) bool {
+			return evt.GetType() == pb.TraceEvent_RECV_RPC && peer.ID(evt.GetRecvRPC().GetReceivedFrom()) == remoteID &&
+				len(evt.GetRecvRPC().GetMeta().GetSubscription()) > 0
+		})
+	}
 	oldRemote := newTCPHost(t, remoteKey)
 	oldRemote.SetStreamHandler(pubsub.GossipSubID_v12, func(s network.Stream) { _, _ = io.Copy(io.Discard, s) })
 	require.NoError(t, oldRemote.Connect(ctx, peer.AddrInfo{ID: caplin.ID(), Addrs: caplin.Addrs()}))
@@ -86,15 +179,18 @@ func TestPubsubKeepsSubscriptionsOfPeerThatReconnectsBeforeOldConnectionCloses(t
 	sub, err := newRemoteTopic.Subscribe()
 	require.NoError(t, err)
 	require.NoError(t, newRemote.Connect(ctx, peer.AddrInfo{ID: caplin.ID(), Addrs: caplin.Addrs()}))
-	require.Eventually(t, func() bool { return len(caplin.Network().ConnsToPeer(remoteID)) == 2 }, 5*time.Second, 10*time.Millisecond)
-	time.Sleep(time.Second) // the new remote's hello is processed by Caplin
+	require.Eventually(t, func() bool { return subscriptionRPCs() == 2 }, 5*time.Second, 10*time.Millisecond, "Caplin did not process the new remote's hello")
 
-	// Caplin notices that the old connection is dead.
+	// Caplin's outbound stream to the remote runs on the old connection, so it dies with it.
 	require.NoError(t, oldRemote.Close())
-	require.Eventually(t, func() bool { return len(caplin.Network().ConnsToPeer(remoteID)) == 1 }, 5*time.Second, 10*time.Millisecond)
-	time.Sleep(3 * time.Second) // a few heartbeats
+	outboundClosed := func(evt *pb.TraceEvent) bool {
+		return evt.GetType() == pb.TraceEvent_ON_CLOSED_OUTBOUND_STREAM && peer.ID(evt.GetOnClosedOutboundStream().GetPeerID()) == remoteID
+	}
+	require.Eventually(t, func() bool { return events.first(outboundClosed) >= 0 }, 5*time.Second, 10*time.Millisecond, "Caplin did not notice that its outbound stream died")
 
 	require.Contains(t, caplinTopic.ListPeers(), remoteID, "Caplin forgot the subscription the restarted peer sent on its new connection")
+	// Closing the outbound stream removed the peer from the mesh.
+	require.Eventually(t, func() bool { return events.topics(events.first(outboundClosed), meshed(remoteID)) == 1 }, 5*time.Second, 10*time.Millisecond, "Caplin did not add the restarted peer to its mesh again")
 	require.NoError(t, caplinTopic.Publish(ctx, []byte("block")))
 	recvCtx, recvCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer recvCancel()
@@ -124,6 +220,8 @@ func TestPubsubGossipsToPeerThatRestartsWithinItsPruneBackoff(t *testing.T) {
 	caplin := newTCPHost(t, caplinKey)
 	psOpts, err := manager.pubsubOptions(beaconConfig)
 	require.NoError(t, err)
+	events := &traceEvents{}
+	psOpts = append(psOpts, pubsub.WithEventTracer(events))
 	var scoreMu sync.Mutex
 	var remoteScore *pubsub.PeerScoreSnapshot
 	psOpts = append(psOpts, pubsub.WithPeerScoreInspect(pubsub.ExtendedPeerScoreInspectFn(func(scores map[peer.ID]*pubsub.PeerScoreSnapshot) {
@@ -149,10 +247,13 @@ func TestPubsubGossipsToPeerThatRestartsWithinItsPruneBackoff(t *testing.T) {
 	require.NoError(t, err)
 	remoteID, err := peer.IDFromPrivateKey(remoteKey)
 	require.NoError(t, err)
-	startRemote := func() (host.Host, []*pubsub.Topic, []*pubsub.Subscription) {
+	startRemote := func() (host.Host, *traceEvents, []*pubsub.Subscription) {
 		h := newTCPHost(t, remoteKey)
+		remoteEvents := &traceEvents{}
 		ps, err := pubsub.NewGossipSub(ctx, h, pubsub.WithMessageSignaturePolicy(pubsub.StrictNoSign),
-			pubsub.WithNoAuthor(), pubsub.WithMessageIdFn(manager.msgId))
+			pubsub.WithNoAuthor(), pubsub.WithMessageIdFn(manager.msgId), pubsub.WithEventTracer(remoteEvents),
+			// Leaving every topic sends a burst of RPCs that overflows the default queue.
+			pubsub.WithPeerOutboundQueueSize(4*len(topics)))
 		require.NoError(t, err)
 		joined := make([]*pubsub.Topic, len(topics))
 		subs := make([]*pubsub.Subscription, len(topics))
@@ -163,24 +264,23 @@ func TestPubsubGossipsToPeerThatRestartsWithinItsPruneBackoff(t *testing.T) {
 			require.NoError(t, err)
 		}
 		require.NoError(t, h.Connect(ctx, peer.AddrInfo{ID: caplin.ID(), Addrs: caplin.Addrs()}))
-		return h, joined, subs
+		return h, remoteEvents, subs
 	}
 
-	oldRemote, _, oldSubs := startRemote()
-	require.Eventually(t, func() bool { return slices.Contains(caplinTopics[0].ListPeers(), remoteID) }, 5*time.Second, 10*time.Millisecond)
-	time.Sleep(3 * time.Second) // both sides GRAFT each other
+	oldRemote, oldRemoteEvents, oldSubs := startRemote()
+	require.Eventually(t, func() bool { return oldRemoteEvents.topics(0, meshed(caplin.ID())) == len(topics) }, 10*time.Second, 10*time.Millisecond, "the remote did not add Caplin to its mesh on every topic")
 
 	// Shutdown: leave every topic (PRUNE with a backoff), then close.
 	for _, sub := range oldSubs {
 		sub.Cancel()
 	}
-	time.Sleep(time.Second)
+	require.Eventually(t, func() bool { return events.topics(0, prunedBy(remoteID)) == len(topics) }, 10*time.Second, 10*time.Millisecond, "Caplin did not receive the remote's PRUNE on every topic")
 	require.NoError(t, oldRemote.Close())
 	require.Eventually(t, func() bool { return len(caplin.Network().ConnsToPeer(remoteID)) == 0 }, 5*time.Second, 10*time.Millisecond)
 
+	restart := events.len()
 	_, _, newSubs := startRemote()
-	require.Eventually(t, func() bool { return slices.Contains(caplinTopics[0].ListPeers(), remoteID) }, 5*time.Second, 10*time.Millisecond)
-	time.Sleep(3 * time.Second) // the restarted remote GRAFTs Caplin on every topic
+	require.Eventually(t, func() bool { return events.topics(restart, graftedBy(remoteID)) == len(topics) }, 10*time.Second, 10*time.Millisecond, "the restarted remote did not GRAFT Caplin on every topic")
 
 	require.NoError(t, caplinTopics[0].Publish(ctx, []byte("attestation")))
 	recvCtx, recvCancel := context.WithTimeout(ctx, 5*time.Second)
