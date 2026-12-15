@@ -98,6 +98,7 @@ const (
 	forkPrague
 	forkOsaka
 	forkBogota
+	forkIstanbulBSC
 	forkTierCount
 )
 
@@ -109,6 +110,9 @@ type mergedPrecompileSet struct {
 var forkSets [forkTierCount]mergedPrecompileSet
 
 func forkTierFor(chainRules *chain.Rules) forkTier {
+	if chainRules.IsParlia && chainRules.IsIstanbul {
+		return forkIstanbulBSC
+	}
 	switch {
 	case chainRules.IsBogota:
 		return forkBogota
@@ -238,6 +242,15 @@ var PrecompiledContractsOsaka = PrecompiledContracts{
 	accounts.InternAddress(common.BytesToAddress([]byte{0x01, 0x00})): &p256Verify{eip7951: true},
 }
 
+// PrecompiledContractsIstanbulForBSC is the Istanbul set plus BSC's cross-chain
+// light-client precompiles.
+var PrecompiledContractsIstanbulForBSC = func() PrecompiledContracts {
+	m := maps.Clone(PrecompiledContractsIstanbul)
+	m[accounts.InternAddress(common.BytesToAddress([]byte{0x64}))] = &tmHeaderValidate{}
+	m[accounts.InternAddress(common.BytesToAddress([]byte{0x65}))] = &iavlMerkleProofValidate{}
+	return m
+}()
+
 var PrecompiledContractsBogota = func() PrecompiledContracts {
 	contracts := maps.Clone(PrecompiledContractsOsaka)
 	contracts[accounts.InternAddress(common.BytesToAddress([]byte{0x01}))] = &ecrecoverAccountCode{}
@@ -259,14 +272,15 @@ func init() {
 		contracts PrecompiledContracts
 		addresses *[]accounts.Address
 	}{
-		forkHomestead: {PrecompiledContractsHomestead, &PrecompiledAddressesHomestead},
-		forkByzantium: {PrecompiledContractsByzantium, &PrecompiledAddressesByzantium},
-		forkIstanbul:  {PrecompiledContractsIstanbul, &PrecompiledAddressesIstanbul},
-		forkBerlin:    {PrecompiledContractsBerlin, &PrecompiledAddressesBerlin},
-		forkCancun:    {PrecompiledContractsCancun, &PrecompiledAddressesCancun},
-		forkPrague:    {PrecompiledContractsPrague, &PrecompiledAddressesPrague},
-		forkOsaka:     {PrecompiledContractsOsaka, &PrecompiledAddressesOsaka},
-		forkBogota:    {PrecompiledContractsBogota, nil},
+		forkHomestead:   {PrecompiledContractsHomestead, &PrecompiledAddressesHomestead},
+		forkByzantium:   {PrecompiledContractsByzantium, &PrecompiledAddressesByzantium},
+		forkIstanbul:    {PrecompiledContractsIstanbul, &PrecompiledAddressesIstanbul},
+		forkBerlin:      {PrecompiledContractsBerlin, &PrecompiledAddressesBerlin},
+		forkCancun:      {PrecompiledContractsCancun, &PrecompiledAddressesCancun},
+		forkPrague:      {PrecompiledContractsPrague, &PrecompiledAddressesPrague},
+		forkOsaka:       {PrecompiledContractsOsaka, &PrecompiledAddressesOsaka},
+		forkBogota:      {PrecompiledContractsBogota, nil},
+		forkIstanbulBSC: {PrecompiledContractsIstanbulForBSC, nil},
 	} {
 		for address, p := range tierSet.contracts {
 			tierSet.contracts[address] = cachePrecompile(p, forkTier(tier), address.Value())

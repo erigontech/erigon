@@ -28,6 +28,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/bsc/parlia"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -40,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/state"
@@ -686,5 +688,73 @@ func TestTasksOfOneBlockReadRulesConcurrently(t *testing.T) {
 	wg.Wait()
 	for _, r := range rules {
 		require.True(t, r.IsBerlin)
+	}
+}
+
+// A system tx is funded by the engine before its call, and runs as a free call:
+// no intrinsic gas and no block gas limit check.
+func TestExecuteSystemTx(t *testing.T) {
+	const (
+		reward        = 5
+		blockGas      = 50_000
+		txGas         = 100_000
+		logCallGas    = 3 + 3 + 375 // PUSH1, PUSH1, LOG0
+		systemTxNonce = 7
+	)
+	config := chain.TestChainBerlinConfig
+	coinbase := common.HexToAddress("0xcc")
+	sender := accounts.InternAddress(coinbase)
+	contract := common.HexToAddress("0x0000000000000000000000000000000000001000")
+
+	for _, tc := range []struct {
+		name    string
+		code    []byte
+		wantErr error
+	}{
+		{"call", []byte{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.LOG0), byte(vm.STOP)}, nil},
+		{"revert", []byte{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.REVERT)}, vm.ErrExecutionReverted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			versionMap := state.NewVersionMap(nil)
+			ts := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, versionMap, state.NewNoopReader()), versionMap)
+			defer ts.Close()
+			ts.WithTxContext(1, 0)
+			require.NoError(t, ts.SetCode(accounts.InternAddress(contract), tc.code, tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.AddBalance(params.SystemAddress, *uint256.NewInt(reward), tracing.BalanceChangeUnspecified))
+			require.NoError(t, ts.SetNonce(sender, systemTxNonce, tracing.NonceChangeUnspecified))
+
+			engine := parlia.New(config, log.New())
+			header := &types.Header{Number: *uint256.NewInt(1), GasLimit: blockGas, Coinbase: coinbase}
+			getHash := func(uint64) (common.Hash, error) { return common.Hash{}, nil }
+			blockContext := protocol.NewEVMBlockContext(header, getHash, engine, sender, config)
+			evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, config, vm.Config{})
+
+			txn := &types.LegacyTx{CommonTx: types.CommonTx{Nonce: systemTxNonce, To: &contract, Value: *uint256.NewInt(reward), GasLimit: txGas}}
+			txn.SetSender(sender)
+			task := &TxTask{BlockContext: &BlockContext{Header: header, Config: config, Txs: types.Transactions{txn}, EvmBlockContext: blockContext, BlockState: state.NewBlockState(nil)}, TxNum: 1, TxIndex: 0}
+			task.SetSystemTx(true)
+			result := task.Execute(evm, engine, nil, ts, config, nil, datadir.Dirs{})
+
+			if tc.wantErr != nil {
+				require.ErrorIs(t, result.Err, tc.wantErr)
+				return
+			}
+			require.NoError(t, result.Err)
+
+			nonce, err := ts.GetNonce(sender)
+			require.NoError(t, err)
+			require.Equal(t, uint64(systemTxNonce+1), nonce)
+
+			systemBalance, err := ts.GetBalance(params.SystemAddress)
+			require.NoError(t, err)
+			require.True(t, systemBalance.IsZero())
+			contractBalance, err := ts.GetBalance(accounts.InternAddress(contract))
+			require.NoError(t, err)
+			require.Equal(t, uint64(reward), contractBalance.Uint64())
+
+			require.Equal(t, uint64(logCallGas), result.ExecutionResult.ReceiptGasUsed)
+			require.Equal(t, uint64(logCallGas), result.ExecutionResult.BlockExecutionGasUsed)
+			require.Len(t, result.Logs, 1)
+		})
 	}
 }
