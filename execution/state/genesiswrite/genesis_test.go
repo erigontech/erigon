@@ -415,12 +415,12 @@ func commitConfig(t *testing.T, db kv.RwDB, cfg *chain.Config) (logs string, err
 
 // requireConfigAccepted also checks that the replacement warns once and a restart with the
 // same config does not warn again.
-func requireConfigAccepted(t *testing.T, db kv.RwDB, cfg *chain.Config) (logs string) {
+func requireConfigAccepted(t *testing.T, db kv.RwDB, cfg, want *chain.Config) (logs string) {
 	t.Helper()
 	logs, err := commitConfig(t, db, cfg)
 	require.NoError(t, err)
 	require.Contains(t, logs, "toleratedForkChanges=")
-	require.Equal(t, cfg, readStoredChainConfig(t, db))
+	require.Equal(t, want, readStoredChainConfig(t, db))
 
 	restartLogs, err := commitConfig(t, db, cfg)
 	require.NoError(t, err)
@@ -445,7 +445,7 @@ func TestCommitGenesisBlockAcceptsDroppedPoWForkOnPoSFromGenesisChain(t *testing
 
 	next := stored.Copy()
 	next.DAOForkBlock = nil
-	requireConfigAccepted(t, db, next)
+	requireConfigAccepted(t, db, next, next)
 }
 
 func TestCommitGenesisBlockAcceptsAddedPoWForkOnPoSFromGenesisChain(t *testing.T) {
@@ -454,7 +454,7 @@ func TestCommitGenesisBlockAcceptsAddedPoWForkOnPoSFromGenesisChain(t *testing.T
 
 	next := stored.Copy()
 	next.MuirGlacierBlock = common.NewUint64(0)
-	requireConfigAccepted(t, db, next)
+	requireConfigAccepted(t, db, next, next)
 }
 
 // ethClientsShaped drops the fields that the eth-clients genesis files omit.
@@ -480,13 +480,15 @@ func TestCommitGenesisBlockAcceptsHoodiShadowForkConfig(t *testing.T) {
 	const shadowAmsterdam = `Glamsterdam: 2096-10-02 07:06:40 \+0000 UTC`
 
 	t.Run("init over a bundled datadir", func(t *testing.T) {
-		logs := requireConfigAccepted(t, dbAtHeightOne(t, bundled), shadowFork)
+		logs := requireConfigAccepted(t, dbAtHeightOne(t, bundled), shadowFork, shadowFork)
 		require.Contains(t, logs, `toleratedForkChanges="daoForkBlock 0->nil, arrowGlacierBlock 0->nil, grayGlacierBlock 0->nil, mergeNetsplitBlock nil->0, muirGlacierBlock 0->nil"`)
 		require.Regexp(t, `newConfig="[^"]*`+shadowAmsterdam, logs)
 		require.NotRegexp(t, `storedConfig="[^"]*`+shadowAmsterdam, logs)
 	})
 	t.Run("bundled over an init datadir", func(t *testing.T) {
-		requireConfigAccepted(t, dbAtHeightOne(t, shadowFork), bundled)
+		want := bundled.Copy()
+		want.ChainName = ""
+		requireConfigAccepted(t, dbAtHeightOne(t, shadowFork), bundled, want)
 	})
 	t.Run("named chain over an init datadir", func(t *testing.T) {
 		genesis := *chainspec.HoodiGenesisBlock()
@@ -509,10 +511,12 @@ func TestCommitGenesisBlockAcceptsSepoliaShadowForkConfig(t *testing.T) {
 	require.Zero(t, *bundled.LondonBlock)
 
 	t.Run("init over a bundled datadir", func(t *testing.T) {
-		requireConfigAccepted(t, dbAtHeightOne(t, bundled), shadowFork)
+		requireConfigAccepted(t, dbAtHeightOne(t, bundled), shadowFork, shadowFork)
 	})
 	t.Run("bundled over an init datadir", func(t *testing.T) {
-		requireConfigAccepted(t, dbAtHeightOne(t, shadowFork), bundled)
+		want := bundled.Copy()
+		want.ChainName = ""
+		requireConfigAccepted(t, dbAtHeightOne(t, shadowFork), bundled, want)
 	})
 	t.Run("named chain over an init datadir", func(t *testing.T) {
 		genesis := *chainspec.SepoliaGenesisBlock()
