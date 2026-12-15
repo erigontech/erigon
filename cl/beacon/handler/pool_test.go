@@ -622,6 +622,7 @@ func TestPostPoolBodyLimits(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxCommitteesPerSlot = 2
 	cfg.MaxValidatorsPerCommittee = 3
+	committeeSeats := cfg.MaxCommitteesPerSlot * cfg.MaxValidatorsPerCommittee
 	ctrl := gomock.NewController(t)
 	exitService := services_mock.NewMockVoluntaryExitService(ctrl)
 	exitService.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(services.ErrIgnore).AnyTimes()
@@ -651,11 +652,11 @@ func TestPostPoolBodyLimits(t *testing.T) {
 	}{
 		{
 			name: "v1 attestations", post: handler.PostEthV1BeaconPoolAttestations, body: emptyList,
-			limit: poolBodyLimit(t, maxAttestationsPerSlot(&cfg), attestationJSONBytes+hexBitlistJSONBytes(cfg.MaxValidatorsPerCommittee)),
+			limit: poolBodyLimit(t, committeeSeats, attestationJSONBytes+hexBitlistJSONBytes(cfg.MaxValidatorsPerCommittee)),
 		},
 		{
 			name: "v2 attestations", post: handler.PostEthV2BeaconPoolAttestations, version: "electra", body: emptyList,
-			limit: poolBodyLimit(t, maxAttestationsPerSlot(&cfg), singleAttestationJSONBytes),
+			limit: poolBodyLimit(t, committeeSeats, singleAttestationJSONBytes),
 		},
 		{
 			name: "voluntary exit", post: handler.PostEthV1BeaconPoolVoluntaryExits, body: exit,
@@ -667,11 +668,11 @@ func TestPostPoolBodyLimits(t *testing.T) {
 		},
 		{
 			name: "bls to execution changes", post: handler.PostEthV1BeaconPoolBlsToExecutionChanges, body: emptyList,
-			limit: int64(poolJSONOverhead + maxBLSToExecutionChangesJSONBytes),
+			limit: poolBodyLimit(t, maxBLSToExecutionChangesPerRequest, blsToExecutionChangeJSONBytes),
 		},
 		{
 			name: "aggregates and proofs", post: handler.PostEthV1ValidatorAggregatesAndProof, body: emptyList,
-			limit: poolBodyLimit(t, cfg.MaxCommitteesPerSlot*cfg.TargetAggregatorsPerCommittee, aggregateAndProofJSONBytes+hexBitlistJSONBytes(maxAttestationsPerSlot(&cfg))),
+			limit: poolBodyLimit(t, cfg.MaxCommitteesPerSlot*cfg.TargetAggregatorsPerCommittee, aggregateAndProofJSONBytes+hexBitlistJSONBytes(committeeSeats)),
 		},
 		{
 			name: "sync committee messages", post: handler.PostEthV1BeaconPoolSyncCommittees, body: emptyList,
@@ -729,6 +730,164 @@ func TestPostPoolAttestationsRejectsUnsupportedLimit(t *testing.T) {
 
 	require.Equal(t, http.StatusInternalServerError, resp.Code)
 	require.Contains(t, resp.Body.String(), "request body limit exceeds supported range")
+}
+
+func TestAggregatesOfSmallCommittees(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&cfg)
+	const committeeSize = 31
+	data := &solid.AttestationData{
+		Slot:   cfg.ElectraForkEpoch * cfg.SlotsPerEpoch,
+		Target: solid.Checkpoint{Epoch: cfg.ElectraForkEpoch},
+	}
+	var batch []*cltypes.SignedAggregateAndProof
+	for index := range cfg.MaxCommitteesPerSlot * committeeSize {
+		proof := common.Bytes96{byte(index)}
+		require.True(t, state.IsAggregator(&cfg, committeeSize, proof))
+		single := solid.SingleAttestation{CommitteeIndex: index / committeeSize, AttesterIndex: index, Data: data}
+		aggregate, err := single.ToAttestation(int(index%committeeSize), committeeSize, int(cfg.MaxCommitteesPerSlot), &cfg)
+		require.NoError(t, err)
+		batch = append(batch, &cltypes.SignedAggregateAndProof{
+			Message: &cltypes.AggregateAndProof{AggregatorIndex: index, Aggregate: aggregate, SelectionProof: proof},
+		})
+	}
+
+	body, err := json.Marshal(batch)
+	require.NoError(t, err)
+	handler := &ApiHandler{beaconChainCfg: &cfg}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
+	items, err := handler.decodeSignedAggregatesAndProofs(httptest.NewRecorder(), req)
+	require.NoError(t, err)
+	require.Len(t, items, 124)
+}
+
+func TestAggregateJSONListCount(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxCommitteesPerSlot = 2
+	cfg.TargetAggregatorsPerCommittee = 3
+	handler := &ApiHandler{beaconChainCfg: &cfg}
+	const item = `{"message":{"aggregator_index":"1"}}`
+	const maxItems = 12
+	atLimit := "[" + strings.Repeat(item+",", maxItems-1) + item
+
+	for _, tc := range []struct {
+		name, suffix, wantError string
+	}{
+		{"at limit", "]", ""},
+		{"one more", "," + item + "]", "at most 12"},
+		{"count checked before decoding next item", `,{"signature":"invalid"}]`, "at most 12"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(atLimit+tc.suffix))
+			items, err := handler.decodeSignedAggregatesAndProofs(httptest.NewRecorder(), req)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.Nil(t, items)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, items, maxItems)
+		})
+	}
+}
+
+func TestPostPoolBatchItemLimits(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxCommitteesPerSlot = 2
+	cfg.MaxValidatorsPerCommittee = 3
+	cfg.SyncCommitteeSize = 32
+	handler := &ApiHandler{beaconChainCfg: &cfg}
+
+	attestation := &solid.Attestation{
+		AggregationBits: solid.BitlistFromBytes([]byte{0x03}, int(cfg.MaxValidatorsPerCommittee)),
+		Data:            &solid.AttestationData{},
+	}
+	single := &solid.SingleAttestation{Data: &solid.AttestationData{}}
+	change := &cltypes.SignedBLSToExecutionChange{Message: &cltypes.BLSToExecutionChange{}}
+	contribution := &cltypes.SignedContributionAndProof{Message: &cltypes.ContributionAndProof{
+		Contribution: &cltypes.Contribution{AggregationBits: make([]byte, cfg.SyncCommitteeAggregationBitsSize())},
+	}}
+
+	for _, tc := range []struct {
+		name, version string
+		item          any
+		maxItems      int
+		post          http.HandlerFunc
+	}{
+		{"v1 attestations", "", attestation, 6, handler.PostEthV1BeaconPoolAttestations},
+		{"v2 attestations", "electra", single, 6, handler.PostEthV2BeaconPoolAttestations},
+		{"bls to execution changes", "", change, maxBLSToExecutionChangesPerRequest, handler.PostEthV1BeaconPoolBlsToExecutionChanges},
+		{"sync committee messages", "", &cltypes.SyncCommitteeMessage{}, 32, handler.PostEthV1BeaconPoolSyncCommittees},
+		{"contributions and proofs", "", contribution, 32, handler.PostEthV1ValidatorContributionsAndProofs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item, err := json.Marshal(tc.item)
+			require.NoError(t, err)
+			// The decoder must check the count before parsing the malformed extra item.
+			body := "[" + strings.Repeat(string(item)+",", tc.maxItems) + "{]"
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+			req.Header.Set("Eth-Consensus-Version", tc.version)
+			resp := httptest.NewRecorder()
+			tc.post(resp, req)
+			require.Equal(t, http.StatusBadRequest, resp.Code)
+			require.Contains(t, resp.Body.String(), fmt.Sprintf("request allows at most %d items", tc.maxItems))
+		})
+	}
+}
+
+func TestDecodeJSONListFraming(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       bool
+	}{
+		{"null list", "null", true},
+		{"empty list", "[]", true},
+		{"trailing whitespace", "[1]\t\r\n ", true},
+		{"missing end", "[1", false},
+		{"wrong end", "[1}", false},
+		{"trailing comma at item cap", "[1,2, ]", false},
+		{"missing comma at item cap", "[1,2 3]", false},
+		{"second value", "[]{}", false},
+		{"incomplete trailing value", `[]"`, false},
+		{"non-JSON whitespace", "[]\u00a0", false},
+		{"top-level scalar", "1", false},
+		{"top-level object", "{}", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(tc.body))
+			items, err := decodeJSONList[int](httptest.NewRecorder(), req, 16, 2)
+			if !tc.want {
+				require.Error(t, err)
+				require.NotContains(t, err.Error(), "request allows at most")
+				require.Nil(t, items)
+				return
+			}
+			require.NoError(t, err)
+			encoded, err := json.Marshal(items)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.body, string(encoded))
+		})
+	}
+}
+
+func TestDecodeJSONListErrors(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"empty body", "", "unexpected end of JSON input"},
+		{"whitespace only", " \t\r\n", "unexpected end of JSON input"},
+		{"byte limit before first token", strings.Repeat(" ", 17), "request body too large"},
+		{"byte limit at item cap", "[1,2" + strings.Repeat(" ", 16) + "]", "request body too large"},
+		{"byte limit after separator", "[1,2," + strings.Repeat(" ", 16) + "3]", "request body too large"},
+		{"extra item", `[1,2,"`, "request allows at most 2 items"},
+		{"truncated at item cap", "[1,2", "unexpected end of JSON input"},
+		{"null item", "[1,null]", "element at index 1 is null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(tc.body))
+			items, err := decodeJSONList[int](httptest.NewRecorder(), req, 16, 2)
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, items)
+		})
+	}
 }
 
 func TestPostValidatorAggregatesAndProofsRejectsOverflowingLimit(t *testing.T) {
@@ -812,9 +971,8 @@ func TestPoolJSONElementBudgets(t *testing.T) {
 	}
 }
 
-// TestPoolBodyLimitElementCounts pins the element counts behind the pool body limits on the mainnet
-// configuration: TestPostPoolBodyLimits uses a single-validator config and derives its expectations from the
-// same helpers as production, so a wrong count factor would not fail it.
+// Mainnet batches of attestations or BLS-to-execution changes must fit at their item caps in compact JSON.
+// Use independent item counts so a missing factor in the handler cannot also lower the expected size.
 func TestPoolBodyLimitElementCounts(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	perSlot := cfg.MaxCommitteesPerSlot * cfg.MaxValidatorsPerCommittee
@@ -852,9 +1010,9 @@ func TestPoolBodyLimitElementCounts(t *testing.T) {
 
 	change, err := json.Marshal(&cltypes.SignedBLSToExecutionChange{Message: &cltypes.BLSToExecutionChange{ValidatorIndex: math.MaxUint64}})
 	require.NoError(t, err)
-	require.Equal(t, uint64(16384*blsToExecutionChangeJSONBytes), uint64(maxBLSToExecutionChangesJSONBytes),
+	require.Equal(t, 16384, maxBLSToExecutionChangesPerRequest,
 		"the BLS-to-execution-change limit is chosen, not derived from a protocol maximum")
-	require.GreaterOrEqual(t, int64(maxBLSToExecutionChangesJSONBytes), int64(16384)*int64(len(change)),
+	require.GreaterOrEqual(t, poolBodyLimit(t, maxBLSToExecutionChangesPerRequest, blsToExecutionChangeJSONBytes), int64(16384)*int64(len(change)),
 		"16384 changes must fit at their compact JSON size")
 }
 

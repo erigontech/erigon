@@ -726,6 +726,13 @@ run:
 						pc++
 						continue run
 					}
+				case SLOTNUM:
+					if jt[SLOTNUM].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
+						gasLeft -= GasQuickStep
+						callContext.Stack.pushRef().SetUint64(evm.Context.SlotNumber)
+						pc++
+						continue run
+					}
 				case PC:
 					if sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
@@ -1033,6 +1040,7 @@ var isColdOp = [256]bool{
 	CHAINID:        true,
 	BASEFEE:        true,
 	BLOBBASEFEE:    true,
+	SLOTNUM:        true,
 	PC:             true,
 	MSIZE:          true,
 	MSTORE8:        true,

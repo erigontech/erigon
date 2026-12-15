@@ -25,7 +25,8 @@ The first start on 3.10 converts the existing `chaindata/` to a new layout. The 
 * **Other tools**: the standalone `downloader` and `erigon seg` refuse `chaindata/` until the first start converts it. Do not run an older `integration` or `erigon seg` on a converted datadir: they do not check its version.
 * **Downgrade**: older Erigon versions refuse the converted datadir. To go back, remove `chaindata/`; Erigon then [rebuilds it from the snapshots](../../fundamentals/database).
 * **Transaction pool**: the default `--txpool.globalqueue` is 10000 instead of 30000, and queued transactions above it are discarded. Set `--txpool.globalqueue=30000` to keep the old limit.
-* **Beacon API**: request bodies of the Caplin `POST` endpoints for validators and pool operations now have size limits. A larger body gets a `400` response, so split large batches.
+* **Beacon API**: request bodies of the Caplin `POST` endpoints for validators and pool operations now have size limits, and pool batches have item limits. A larger body or batch gets a `400` response, so split large batches.
+* **Block tracing RPC**: in `debug_traceBlock`, `debug_traceBlockByNumber` and `debug_traceBlockByHash`, the `error` of a transaction that could not be traced is now the error message string, not a `{code, message}` object. Clients that read `error.message` must read `error`.
 
 ## Upgrading from 3.6 to 3.7
 
