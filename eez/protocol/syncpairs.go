@@ -54,20 +54,18 @@ type SyncTxContext struct {
 
 var errNonceOverflow = errors.New("system nonce overflow")
 
-// BuildSyncPairs lowers a batch's cross-chain entries to Sync-block pairs:
-// each outbound entry as loadExecutionTable of its EEZL2 entry followed by its
-// user transaction, then each inbound sidecar for ctx.RollupID as
-// executeIncomingCrossChainCall carrying the call's value. System nonces count
-// up from nonce in that order. Every load resets the execution table, so one
-// load per user transaction keeps a failing withdrawal from desynchronizing
-// the next. Inbound sidecars of other rollups are validated and skipped.
+// BuildSyncPairs lowers a batch's cross-chain entries to type-0x76
+// Sync-block pairs: each outbound entry as loadExecutionTable of its EEZL2
+// entry followed by its user transaction, then each inbound sidecar for
+// ctx.RollupID as executeIncomingCrossChainCall carrying the call's value.
+// System nonces count up from nonce in that order. Every load resets the
+// execution table, so one load per user transaction keeps a failing
+// withdrawal from desynchronizing the next. Inbound sidecars of other
+// rollups are validated and skipped.
 func BuildSyncPairs(outbound []OutboundSettlement, inbound []ExecutionEntry, ctx SyncTxContext, nonce uint64) ([]SyncPair, error) {
 	calls := make([]*IncomingCall, len(inbound))
 	for i := range inbound {
-		if err := CheckEntryShape(&inbound[i]); err != nil {
-			return nil, fmt.Errorf("inbound entry %d: %w", i, err)
-		}
-		c, err := IncomingCallFromSidecar(&inbound[i])
+		c, err := incomingCall(&inbound[i])
 		if err != nil {
 			return nil, fmt.Errorf("inbound entry %d: %w", i, err)
 		}
@@ -88,30 +86,11 @@ func BuildSyncPairs(outbound []OutboundSettlement, inbound []ExecutionEntry, ctx
 		return nil
 	}
 	for i := range outbound {
-		o := &outbound[i]
-		if err := CheckEntryShape(o.Entry); err != nil {
-			return nil, fmt.Errorf("outbound entry %d: %w", i, err)
-		}
-		if len(o.Entry.L2ToL1Calls) != 1 || len(o.UserTx) == 0 {
-			return nil, fmt.Errorf("outbound entry %d: %w: needs one call and its user transaction", i, ErrEntryShape)
-		}
-		c := &o.Entry.L2ToL1Calls[0]
-		l2, err := BuildOutgoingEntry(&OutgoingCall{
-			SourceAddress: c.SourceAddress,
-			RollupID:      ctx.RollupID,
-			TargetAddress: c.TargetAddress,
-			Value:         c.Value,
-			Data:          c.Data,
-			ReturnData:    o.Entry.ReturnData,
-		})
+		input, err := loadInput(&outbound[i], ctx)
 		if err != nil {
 			return nil, fmt.Errorf("outbound entry %d: %w", i, err)
 		}
-		input, err := EncodeLoadExecutionTable(&L2ExecutionTable{Entries: []L2ExecutionEntry{*l2}})
-		if err != nil {
-			return nil, fmt.Errorf("outbound entry %d: %w", i, err)
-		}
-		if err := emit(uint256.Int{}, input, o.UserTx); err != nil {
+		if err := emit(uint256.Int{}, input, outbound[i].UserTx); err != nil {
 			return nil, fmt.Errorf("outbound entry %d: %w", i, err)
 		}
 	}
@@ -119,15 +98,7 @@ func BuildSyncPairs(outbound []OutboundSettlement, inbound []ExecutionEntry, ctx
 		if c.RollupID != ctx.RollupID {
 			continue
 		}
-		l2, err := BuildIncomingEntry(c)
-		if err != nil {
-			return nil, fmt.Errorf("inbound entry %d: %w", i, err)
-		}
-		input, err := EncodeExecuteIncomingCrossChainCall(&L2ExecutionTable{Entries: []L2ExecutionEntry{*l2}})
-		if err != nil {
-			return nil, fmt.Errorf("inbound entry %d: %w", i, err)
-		}
-		value, err := toUint256(c.Value)
+		value, input, err := deliveryInput(c)
 		if err != nil {
 			return nil, fmt.Errorf("inbound entry %d: %w", i, err)
 		}
@@ -136,6 +107,93 @@ func BuildSyncPairs(outbound []OutboundSettlement, inbound []ExecutionEntry, ctx
 		}
 	}
 	return pairs, nil
+}
+
+// NativeLoad returns the type-0x45 load of outbound entry o, the group at
+// index of a Sync block whose L1 parent is parentHash: loadExecutionTable of
+// its EEZL2 entry, without value, at the gas cap, which its block lowers to
+// what its position leaves.
+func NativeLoad(o *OutboundSettlement, ctx SyncTxContext, parentHash common.Hash, index uint64) ([]byte, error) {
+	input, err := loadInput(o, ctx)
+	if err != nil {
+		return nil, err
+	}
+	return nativeTx(ctx, parentHash, index, uint256.Int{}, input)
+}
+
+// NativeDelivery returns the type-0x45 delivery of inbound sidecar e, the
+// group at index of a Sync block whose L1 parent is parentHash:
+// executeIncomingCrossChainCall carrying the call's value, at the gas cap.
+// A sidecar of another rollup is validated and has none.
+func NativeDelivery(e *ExecutionEntry, ctx SyncTxContext, parentHash common.Hash, index uint64) ([]byte, error) {
+	c, err := incomingCall(e)
+	if err != nil || c.RollupID != ctx.RollupID {
+		return nil, err
+	}
+	value, input, err := deliveryInput(c)
+	if err != nil {
+		return nil, err
+	}
+	return nativeTx(ctx, parentHash, index, value, input)
+}
+
+func nativeTx(ctx SyncTxContext, parentHash common.Hash, index uint64, value uint256.Int, input []byte) ([]byte, error) {
+	tx := NativeTx{
+		ChainID:    ctx.ChainID,
+		SourceHash: SourceHash(ctx.ChainID, parentHash, index),
+		GasLimit:   NativeTxGasCap,
+		To:         ctx.EEZL2,
+		Value:      value,
+		Input:      input,
+	}
+	return tx.MarshalBinary()
+}
+
+// loadInput is the loadExecutionTable call of outbound entry o: one call,
+// and the user transaction that makes it.
+func loadInput(o *OutboundSettlement, ctx SyncTxContext) ([]byte, error) {
+	if err := CheckEntryShape(o.Entry); err != nil {
+		return nil, err
+	}
+	if len(o.Entry.L2ToL1Calls) != 1 || len(o.UserTx) == 0 {
+		return nil, fmt.Errorf("%w: needs one call and its user transaction", ErrEntryShape)
+	}
+	c := &o.Entry.L2ToL1Calls[0]
+	l2, err := BuildOutgoingEntry(&OutgoingCall{
+		SourceAddress: c.SourceAddress,
+		RollupID:      ctx.RollupID,
+		TargetAddress: c.TargetAddress,
+		Value:         c.Value,
+		Data:          c.Data,
+		ReturnData:    o.Entry.ReturnData,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return EncodeLoadExecutionTable(&L2ExecutionTable{Entries: []L2ExecutionEntry{*l2}})
+}
+
+// incomingCall validates inbound sidecar e and returns its call.
+func incomingCall(e *ExecutionEntry) (*IncomingCall, error) {
+	if err := CheckEntryShape(e); err != nil {
+		return nil, err
+	}
+	return IncomingCallFromSidecar(e)
+}
+
+// deliveryInput is the executeIncomingCrossChainCall of c and the value it
+// carries.
+func deliveryInput(c *IncomingCall) (uint256.Int, []byte, error) {
+	l2, err := BuildIncomingEntry(c)
+	if err != nil {
+		return uint256.Int{}, nil, err
+	}
+	input, err := EncodeExecuteIncomingCrossChainCall(&L2ExecutionTable{Entries: []L2ExecutionEntry{*l2}})
+	if err != nil {
+		return uint256.Int{}, nil, err
+	}
+	value, err := toUint256(c.Value)
+	return value, input, err
 }
 
 // SyncBlockTxs returns the transactions of pairs in block order: each system

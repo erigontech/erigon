@@ -16,6 +16,7 @@
 package protocol
 
 import (
+	"bytes"
 	"math"
 	"math/big"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/eez/protocol/da"
 )
 
@@ -134,4 +136,64 @@ func TestSyncPairsRejects(t *testing.T) {
 
 	_, err = BuildSyncPairs(nil, []ExecutionEntry{inboundSidecar(t, 1, 0)}, testSyncCtx, math.MaxUint64)
 	require.ErrorIs(t, err, errNonceOverflow)
+}
+
+// TestRollup0NativeVectors checks the reference client's Rollup0 vectors:
+// the SOURCE_ENTRY_V1 hash of (1, 0x99…99, 7), and the envelope of a
+// type-0x45 call to EEZL2 and its hash.
+func TestRollup0NativeVectors(t *testing.T) {
+	require.Equal(t, common.HexToHash("0x67fb5da1784078579c726c542563b4577c50fb90652c54566d49b9f170784d37"),
+		SourceHash(1, common.BytesToHash(bytes.Repeat([]byte{0x99}, 32)), 7))
+	tx := NativeTx{ChainID: 1, SourceHash: common.BytesToHash(bytes.Repeat([]byte{0x11}, 32)), GasLimit: NativeTxGasCap, To: EEZL2Address, Input: []byte{1, 2, 3, 4}}
+	enc, err := tx.MarshalBinary()
+	require.NoError(t, err)
+	want := common.FromHex("45f84201a011111111111111111111111111111111111111111111111111111111111111118401000000944200000000000000000000000000000000000007808401020304")
+	require.Equal(t, want, enc)
+	hash, err := tx.Hash()
+	require.NoError(t, err)
+	require.Equal(t, crypto.Keccak256Hash(want), hash)
+	enc[45] ^= 1
+	_, err = DecodeNativeTx(enc)
+	require.ErrorIs(t, err, ErrNativeTx, "another target")
+}
+
+// TestNativeLowering: a load and a delivery make the calls of their type-0x76
+// lowering, under the source hash of their group and the gas cap; a load
+// carries no value. Another rollup's delivery is validated and has no
+// transaction.
+func TestNativeLowering(t *testing.T) {
+	parent := common.Hash{0x99}
+	o := OutboundSettlement{Entry: outboundEntry(t, 5, []byte{0xa1}), UserTx: []byte{0xf1}}
+	in := inboundSidecar(t, 1, 9)
+	legacy, err := BuildSyncPairs([]OutboundSettlement{o}, []ExecutionEntry{in}, testSyncCtx, 0)
+	require.NoError(t, err)
+	call := func(enc []byte) []byte {
+		tx, err := DecodeSystemTx(enc)
+		require.NoError(t, err)
+		return tx.Input
+	}
+
+	load, err := NativeLoad(&o, testSyncCtx, parent, 4)
+	require.NoError(t, err)
+	tx, err := DecodeNativeTx(load)
+	require.NoError(t, err)
+	require.Equal(t, NativeTx{ChainID: 1, SourceHash: SourceHash(1, parent, 4), GasLimit: NativeTxGasCap, To: EEZL2Address, Input: call(legacy[0].SystemTx)}, *tx)
+
+	delivery, err := NativeDelivery(&in, testSyncCtx, parent, 6)
+	require.NoError(t, err)
+	tx, err = DecodeNativeTx(delivery)
+	require.NoError(t, err)
+	require.Equal(t, NativeTx{ChainID: 1, SourceHash: SourceHash(1, parent, 6), GasLimit: NativeTxGasCap, To: EEZL2Address, Value: *uint256.NewInt(9), Input: call(legacy[1].SystemTx)}, *tx)
+
+	foreign := inboundSidecar(t, 2, 3)
+	none, err := NativeDelivery(&foreign, testSyncCtx, parent, 7)
+	require.NoError(t, err)
+	require.Nil(t, none)
+	foreign.RollingHash[0] ^= 1
+	_, err = NativeDelivery(&foreign, testSyncCtx, parent, 7)
+	require.ErrorIs(t, err, ErrEntryShape)
+	failed := outboundEntry(t, 0, nil)
+	failed.Success = false
+	_, err = NativeLoad(&OutboundSettlement{Entry: failed, UserTx: []byte{0xf0}}, testSyncCtx, parent, 0)
+	require.ErrorIs(t, err, ErrEntryShape)
 }
