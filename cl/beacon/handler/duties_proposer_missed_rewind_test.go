@@ -154,8 +154,10 @@ func TestHistoricalProposerDutiesMissedEpochTableGapRepairPending(t *testing.T) 
 		wantMessage       string
 	}{
 		{name: "intact table", want: http.StatusOK},
-		{name: "gap waits for repair", droppedValidators: []uint64{1}, want: http.StatusServiceUnavailable,
-			wantMessage: "static validator table is truncated at slot 127: have 1 validators, want 256: static validator table repair is pending"},
+		{
+			name: "gap waits for repair", droppedValidators: []uint64{1}, want: http.StatusServiceUnavailable,
+			wantMessage: "static validator table is truncated at slot 127: have 1 validators, want 256: static validator table repair is pending",
+		},
 	} {
 		for _, version := range []string{"v1", "v2"} {
 			t.Run(tc.name+"/"+version, func(t *testing.T) {
