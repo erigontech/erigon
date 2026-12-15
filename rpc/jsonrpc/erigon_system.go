@@ -56,12 +56,6 @@ func (api *ErigonImpl) Forks(ctx context.Context) (Forks, error) {
 // Post the merge eth_blockNumber will return latest forkChoiceHead block number
 // erigon_blockNumber will return latest executed block number or any block number requested
 func (api *ErigonImpl) BlockNumber(ctx context.Context, rpcBlockNumPtr *rpc.BlockNumber) (hexutil.Uint64, error) {
-	tx, err := api.filters.BeginRoWithOverlay(ctx, api.db)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-
 	var rpcBlockNum rpc.BlockNumber
 	if rpcBlockNumPtr == nil {
 		rpcBlockNum = rpc.LatestExecutedBlockNumber
@@ -69,15 +63,25 @@ func (api *ErigonImpl) BlockNumber(ctx context.Context, rpcBlockNumPtr *rpc.Bloc
 		rpcBlockNum = *rpcBlockNumPtr
 	}
 
+	// Resolved before the plain tx is opened, so that the request holds one read slot.
+	if rpcBlockNum == rpc.EarliestBlockNumber {
+		blockNum, err := api.earliestBlockNumber(ctx)
+		if err != nil {
+			return 0, err
+		}
+		return hexutil.Uint64(blockNum), nil
+	}
+
+	tx, err := api.filters.BeginRoWithOverlay(ctx, api.db)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
 	var blockNum uint64
 	switch rpcBlockNum {
 	case rpc.LatestBlockNumber:
 		blockNum, err = rpchelper.GetLatestBlockNumber(tx)
-		if err != nil {
-			return 0, err
-		}
-	case rpc.EarliestBlockNumber:
-		blockNum, err = api.earliestBlockNumber(ctx)
 		if err != nil {
 			return 0, err
 		}

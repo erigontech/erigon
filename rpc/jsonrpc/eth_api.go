@@ -374,6 +374,12 @@ func (r canonicalViewReader) HeaderNumber(ctx context.Context, tx kv.Getter, has
 	return r.FullBlockReader.HeaderNumber(ctx, tx, hash)
 }
 
+// EarliestBlock forwards the "earliest" resolution of the wrapped reader, which the
+// embedded interface would otherwise hide.
+func (r canonicalViewReader) EarliestBlock(ctx context.Context, tx kv.Tx) (uint64, error) {
+	return rpchelper.ResolveEarliestBlock(ctx, tx, r.FullBlockReader)
+}
+
 func (r canonicalViewReader) CanonicalHash(ctx context.Context, tx kv.Getter, number uint64) (common.Hash, bool, error) {
 	dbtx, ok := tx.(kv.Tx)
 	if !ok {

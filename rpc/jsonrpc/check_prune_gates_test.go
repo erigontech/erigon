@@ -1419,6 +1419,15 @@ func TestEarliestFollowsTheBlockRetention(t *testing.T) {
 	fees, err := apis.eth.FeeHistory(ctx, 1, rpc.EarliestBlockNumber, nil)
 	require.NoError(t, err)
 	require.Equal(t, oldest, fees.OldestBlock.ToInt().Uint64())
+
+	// debug_traceCall resolves its block through canonicalViewReader, which must not
+	// hide the retention-aware resolution behind the physical floor.
+	tx, err := apis.debug.db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	resolved, _, _, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithNumber(rpc.EarliestBlockNumber), tx, canonicalViewReader{apis.debug._blockReader})
+	require.NoError(t, err)
+	require.Equal(t, oldest, resolved, "earliest through canonicalViewReader is the oldest block eth_capabilities reports")
 }
 
 func TestGasPriceOracleBackendBlockAvailability(t *testing.T) {
