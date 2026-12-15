@@ -88,6 +88,9 @@ type Chain interface {
 	// transactions of txs that fit, inserts it and makes it the head; safe
 	// and finalized must not be above the head.
 	Build(ctx context.Context, in HeaderInputs, txs txnprovider.TxnProvider, safe, finalized common.Hash) (*types.BlockWithReceipts, error)
+	// Propose builds a block on the head with header inputs in and the
+	// transactions of txs that fit, without inserting it.
+	Propose(ctx context.Context, in HeaderInputs, txs txnprovider.TxnProvider) (*types.BlockWithReceipts, error)
 	// Insert stores blocks for a later fork choice to execute.
 	Insert(ctx context.Context, blocks []*types.Block) error
 	// Import stores block, a child of the head, and executes it without
@@ -380,6 +383,17 @@ type Budgeted interface {
 }
 
 func (c *ExecChain) Build(ctx context.Context, in HeaderInputs, txs txnprovider.TxnProvider, safe, finalized common.Hash) (*types.BlockWithReceipts, error) {
+	built, err := c.Propose(ctx, in, txs)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.commit(ctx, in, built.Block, safe, finalized); err != nil {
+		return nil, err
+	}
+	return built, nil
+}
+
+func (c *ExecChain) Propose(ctx context.Context, in HeaderInputs, txs txnprovider.TxnProvider) (*types.BlockWithReceipts, error) {
 	head, err := c.Head(ctx)
 	if err != nil {
 		return nil, err
@@ -398,7 +412,7 @@ func (c *ExecChain) Build(ctx context.Context, in HeaderInputs, txs txnprovider.
 	if err != nil {
 		return nil, err
 	}
-	if err := c.commit(ctx, in, built.Block, safe, finalized); err != nil {
+	if err := in.check(built.Block.Header()); err != nil {
 		return nil, err
 	}
 	return built, nil
@@ -431,12 +445,9 @@ func (c *ExecChain) parameters(in HeaderInputs, txs txnprovider.TxnProvider, str
 	return params
 }
 
-// commit inserts block, built from inputs in, validates it and makes it the
-// head.
+// commit inserts block, built from inputs in and checked against them,
+// validates it and makes it the head.
 func (c *ExecChain) commit(ctx context.Context, in HeaderInputs, block *types.Block, safe, finalized common.Hash) error {
-	if err := in.check(block.Header()); err != nil {
-		return err
-	}
 	status, err := retryBusy(ctx, func() (execmodule.ExecutionStatus, bool, error) {
 		s, err := c.exec.InsertBlocks(ctx, []*types.Block{block})
 		return s, s == execmodule.ExecutionStatusBusy, err

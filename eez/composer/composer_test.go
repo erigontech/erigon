@@ -2147,7 +2147,7 @@ func TestComposerEvents(t *testing.T) {
 			require.NoError(t, pool.Push(held(addr(0xa), n, Inbound, byte(n+1)), 0))
 		}
 		inBatch := pool.PopN(2)
-		h.local.answer(h.chain.blocks[8], inBatch)
+		h.local.answer(h.chain.blocks[8], inBatch, nil)
 		h.local.Outcome(refusedFor(h.chain.header(8), inBatch[0]))
 		out := lines.String()
 		require.Regexp(t, `EROR.*event=eez.composer.prover.poison_ejected .*nonce=0`, out)

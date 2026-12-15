@@ -17,6 +17,7 @@
 package composer
 
 import (
+	"context"
 	"math"
 	"testing"
 
@@ -26,6 +27,9 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/compose/composepb"
+	"github.com/erigontech/erigon/eez/l1"
+	"github.com/erigontech/erigon/eez/sequencer"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -39,7 +43,7 @@ func answered(t *testing.T, txs ...*Held) (*Local, *types.Block) {
 	}
 	l := NewLocal(pool, log.New())
 	block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(8)}, nil)
-	l.answer(block, pool.PopN(math.MaxInt))
+	l.answer(block, pool.PopN(math.MaxInt), nil)
 	return l, block
 }
 
@@ -186,4 +190,143 @@ func TestLocalDispose(t *testing.T) {
 		require.Zero(t, l.pool.Len())
 		require.Contains(t, l.answered, uint64(8))
 	})
+}
+
+// TestLocalRequeue: every block answered, staged or awaiting its outcome,
+// returns its transactions to the pool uncharged, oldest first; nothing is
+// left in flight.
+func TestLocalRequeue(t *testing.T) {
+	staged, waiting := held(addr(0xa), 0, Outbound, 1), held(addr(0xb), 0, Inbound, 2)
+	l, block := answered(t, staged)
+	require.True(t, l.pending())
+	l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}}))
+	require.False(t, l.pending(), "staged")
+	push(t, l.pool, waiting, 0)
+	l.answer(types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(9)}, nil), l.pool.PopN(math.MaxInt), nil)
+	require.True(t, l.pending())
+
+	blocks, txs, spent := l.requeue()
+	require.Equal(t, 2, blocks)
+	require.Equal(t, 2, txs)
+	require.Zero(t, spent)
+	require.Empty(t, l.answered)
+	require.Empty(t, l.staged)
+	require.False(t, l.pending())
+	got := l.pool.PopN(math.MaxInt)
+	require.Equal(t, []*Held{staged, waiting}, got)
+	for _, tx := range got {
+		require.Zero(t, tx.Attempts)
+	}
+}
+
+// TestAwaitsL1Parent: a rich Sync ticket waits for the L1 parent only while
+// the composer holds something to compose, queued or awaiting an outcome,
+// and its L1 node is below the parent; at it or past it, waiting gains
+// nothing.
+func TestAwaitsL1Parent(t *testing.T) {
+	ctx := t.Context()
+	pool := NewHeldPool()
+	var best uint64 = 9
+	c := NewComposer(&Batcher{}, nil, func() uint64 { return 0 }, &CrossChain{Pool: pool, L1Head: func(context.Context) (*l1.Header, error) {
+		return &l1.Header{Number: best}, nil
+	}}, log.New())
+	parent := sequencer.L1Ref{Number: 10}
+	require.False(t, c.AwaitsL1Parent(ctx, parent), "nothing to compose")
+	push(t, pool, held(addr(0xa), 0, Outbound, 1), 0)
+	require.True(t, c.AwaitsL1Parent(ctx, parent))
+	for _, best = range []uint64{10, 11} {
+		require.False(t, c.AwaitsL1Parent(ctx, parent), "best block %d", best)
+	}
+	best = 9
+	c.local.answer(types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(8)}, nil), pool.PopN(math.MaxInt), nil)
+	require.True(t, c.AwaitsL1Parent(ctx, parent), "a block awaiting its outcome")
+}
+
+// TestLocalRequeueSkipsReleased: a batch L1 confirmed (released, bodies
+// kept) holds no reservation; a sequencer restart does not requeue its
+// transactions but counts them spent.
+func TestLocalRequeueSkipsReleased(t *testing.T) {
+	out, in := held(addr(0xa), 0, Outbound, 1), held(addr(0xb), 0, Inbound, 2)
+	l, block := answered(t, out, in)
+	post := []byte{0xf}
+	l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: post}}))
+	keep, release := true, composepb.TxDisposition_TX_DISPOSITION_RELEASE
+	l.Dispose(disposed(&composepb.BatchDisposition{BatchId: post, KeepReleased: &keep}, map[*Held]composepb.TxDisposition{out: release, in: release}, out, in))
+	blocks, txs, spent := l.requeue()
+	require.Equal(t, 1, blocks)
+	require.Zero(t, txs)
+	require.Equal(t, 2, spent)
+	require.Empty(t, l.pool.PopN(math.MaxInt), "confirmed transactions queued again")
+}
+
+// TestLocalAnswerOverStaged: answering a height again returns the
+// transactions of the block answered there before, staged or not,
+// uncharged.
+func TestLocalAnswerOverStaged(t *testing.T) {
+	a, b := held(addr(0xa), 0, Inbound, 1), held(addr(0xb), 0, Inbound, 2)
+	l, block := answered(t, a)
+	l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}}))
+	push(t, l.pool, b, 0)
+	other := block.Header()
+	other.Extra = []byte{1}
+	l.answer(types.NewBlockWithHeader(other, nil), l.pool.PopN(math.MaxInt), nil)
+	require.Equal(t, []*Held{a}, l.pool.PopN(math.MaxInt), "the replaced block's")
+	_, txs, _ := l.requeue()
+	require.Equal(t, 1, txs)
+	require.Equal(t, []*Held{b}, l.pool.PopN(math.MaxInt))
+	require.Zero(t, a.Attempts)
+}
+
+// TestLocalRelease: a block awaiting its outcome gives its transactions back
+// uncharged, released by its answer or with every other such block; a
+// staged block keeps them in flight.
+func TestLocalRelease(t *testing.T) {
+	waiting, staged := held(addr(0xa), 0, Inbound, 1), held(addr(0xb), 0, Inbound, 2)
+	l, block := answered(t, staged)
+	l.Outcome(outcome(block, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}}))
+	push(t, l.pool, waiting, 0)
+	next := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(9)}, nil)
+	rich := richOf(t, next)
+	l.answer(next, l.pool.PopN(math.MaxInt), rich)
+
+	l.release(richOf(t, block))
+	l.release(&composepb.RichSyncBlock{})
+	require.Zero(t, l.pool.Len(), "a staged block and an unknown one release nothing")
+	l.release(rich)
+	require.Equal(t, []*Held{waiting}, l.pool.PopN(math.MaxInt))
+	require.Zero(t, waiting.Attempts)
+	require.NotContains(t, l.answered, uint64(9))
+
+	l.answer(next, []*Held{waiting}, nil)
+	l.releaseUnstaged()
+	require.Equal(t, []*Held{waiting}, l.pool.PopN(math.MaxInt))
+	require.Contains(t, l.answered, uint64(8), "staged")
+}
+
+// richOf is the rich Sync answer carrying block.
+func richOf(t *testing.T, block *types.Block) *composepb.RichSyncBlock {
+	t.Helper()
+	enc, err := rlp.EncodeToBytes(block)
+	require.NoError(t, err)
+	return &composepb.RichSyncBlock{Block: enc}
+}
+
+// TestLocalReleaseBindsToItsAnswer: the refusal of an answer releases that
+// answer only, not a later answer of the same block, as after a sequencer
+// restart.
+func TestLocalReleaseBindsToItsAnswer(t *testing.T) {
+	tx := held(addr(0xa), 0, Inbound, 1)
+	pool := NewHeldPool()
+	push(t, pool, tx, 0)
+	l := NewLocal(pool, log.New())
+	block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(8)}, nil)
+	before, after := richOf(t, block), richOf(t, block)
+	l.answer(block, pool.PopN(math.MaxInt), before)
+	l.requeue()
+	l.answer(block, pool.PopN(math.MaxInt), after)
+	l.release(before)
+	require.Contains(t, l.answered, uint64(8), "the later answer of the same block is not the refused one")
+	l.release(after)
+	require.NotContains(t, l.answered, uint64(8))
+	require.Equal(t, []*Held{tx}, pool.PopN(math.MaxInt))
 }

@@ -215,8 +215,7 @@ func (c Config) Mismatches(composer Config) []Mismatch {
 		}
 		return a.String()
 	}
-	var out []Mismatch
-	for _, m := range []*Mismatch{
+	return mismatches(
 		mismatch("rollup_id", composer.RollupID, c.RollupID),
 		mismatch("l2_chain_id", composer.L2ChainID, c.L2ChainID),
 		mismatch("genesis_hash", composer.GenesisHash, c.GenesisHash),
@@ -227,7 +226,13 @@ func (c Config) Mismatches(composer Config) []Mismatch {
 		mismatch("chain_spec_digest", composer.ChainSpecDigest, c.ChainSpecDigest),
 		mismatch("block_rules_version", composer.BlockRulesVersion, c.BlockRulesVersion),
 		mismatch("fee_collector", orNone(composer.FeeCollector), orNone(c.FeeCollector)),
-	} {
+	)
+}
+
+// mismatches returns the fields of ms that differ.
+func mismatches(ms ...*Mismatch) []Mismatch {
+	var out []Mismatch
+	for _, m := range ms {
 		if m != nil {
 			out = append(out, *m)
 		}

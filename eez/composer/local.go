@@ -43,11 +43,12 @@ type Local struct {
 	staged map[common.Hash]uint64
 }
 
-// answer is a rich Sync block answered: its hash and its held transactions
-// in batch order.
+// answer is a rich Sync block answered: its hash, its held transactions in
+// batch order, and the answer that carried it.
 type answer struct {
 	block common.Hash
 	txs   []*Held
+	rich  *composepb.RichSyncBlock
 }
 
 // NewLocal returns the outcome and dispose side of a composer of pool.
@@ -55,14 +56,39 @@ func NewLocal(pool *HeldPool, logger log.Logger) *Local {
 	return &Local{pool: pool, logger: logger, answered: map[uint64]*answer{}, staged: map[common.Hash]uint64{}}
 }
 
-// answer records block, a rich Sync block answered holding txs, replacing
-// one answered at its height before.
-func (l *Local) answer(block *types.Block, txs []*Held) {
+// answer records block, a rich Sync block answered holding txs, in place of
+// one answered at its height before, whose transactions return to the pool
+// uncharged: its block was not committed, or no ticket would ask again.
+func (l *Local) answer(block *types.Block, txs []*Held, rich *composepb.RichSyncBlock) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	n := block.NumberU64()
+	if old := l.answered[n]; old != nil {
+		l.giveBack(old.txs)
+	}
 	l.drop(n)
-	l.answered[n] = &answer{block: block.Hash(), txs: slices.Clone(txs)}
+	l.answered[n] = &answer{block: block.Hash(), txs: slices.Clone(txs), rich: rich}
+}
+
+// giveBack returns the transactions of txs still reserved to the pool,
+// uncharged, and forgets the others, whose batch L1 settled: their nonces are
+// spent. It returns how many of each.
+func (l *Local) giveBack(txs []*Held) (requeued, spent int) {
+	var back, gone []*Held
+	for _, tx := range txs {
+		if l.pool.Reserved(tx) {
+			back = append(back, tx)
+		} else {
+			gone = append(gone, tx)
+		}
+	}
+	if len(back) > 0 {
+		l.pool.PushFront(back)
+	}
+	if len(gone) > 0 {
+		l.pool.Forget(gone)
+	}
+	return len(back), len(gone)
 }
 
 // drop forgets the block answered at height n.
@@ -81,8 +107,12 @@ func (l *Local) Outcome(o *composepb.Outcome) {
 	n := o.GetBlock().GetNumber()
 	a := l.answered[n]
 	if a == nil || a.block != common.BytesToHash(o.GetBlock().GetHash()) {
+		l.logger.Error("[eez] outcome for a rich Sync block this composer does not hold, not applied", "event", "eez.composer.outcome.refused",
+			"ticket", o.GetTicketId(), "number", n, "hash", common.BytesToHash(o.GetBlock().GetHash()))
 		return
 	}
+	l.logger.Info("[eez] sequencer's outcome for the rich Sync block applied", "event", "eez.composer.outcome.applied",
+		"ticket", o.GetTicketId(), "number", n, "hash", a.block, "outcome", outcomeName(o))
 	txs := a.txs
 	switch k := o.GetKind().(type) {
 	case *composepb.Outcome_Staged:
@@ -112,6 +142,85 @@ func (l *Local) Outcome(o *composepb.Outcome) {
 	if len(txs) > 0 {
 		l.pool.PushFront(txs)
 	}
+}
+
+// release gives back the transactions of the block answered with rich while
+// it awaits its outcome, and forgets the block. A later answer of the same
+// block, as after a sequencer restart, is another answer and stays.
+func (l *Local) release(rich *composepb.RichSyncBlock) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for n, a := range l.answered {
+		if a.rich == rich && rich != nil && !l.isStaged(n) {
+			l.giveBack(a.txs)
+			l.drop(n)
+			return
+		}
+	}
+}
+
+// releaseUnstaged gives back the transactions of every block answered and
+// awaiting its outcome, and forgets those blocks.
+func (l *Local) releaseUnstaged() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, n := range slices.Sorted(maps.Keys(l.answered)) {
+		if !l.isStaged(n) {
+			l.giveBack(l.answered[n].txs)
+			l.drop(n)
+		}
+	}
+}
+
+// isStaged reports whether the block answered at height n is staged.
+func (l *Local) isStaged(n uint64) bool {
+	for _, h := range l.staged {
+		if h == n {
+			return true
+		}
+	}
+	return false
+}
+
+// pending reports whether a block answered awaits its outcome.
+func (l *Local) pending() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.answered) > len(l.staged)
+}
+
+// requeue returns the held transactions every block answered, staged or
+// not, still reserves to the pool uncharged, oldest first, forgets those of
+// batches L1 settled, and forgets the blocks.
+func (l *Local) requeue() (blocks, txs, spent int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var all []*Held
+	for _, n := range slices.Sorted(maps.Keys(l.answered)) {
+		all = append(all, l.answered[n].txs...)
+	}
+	blocks = len(l.answered)
+	clear(l.answered)
+	clear(l.staged)
+	txs, spent = l.giveBack(all)
+	return blocks, txs, spent
+}
+
+// outcomeName names o's kind in logs.
+func outcomeName(o *composepb.Outcome) string {
+	switch o.GetKind().(type) {
+	case *composepb.Outcome_Staged:
+		return "staged"
+	case *composepb.Outcome_NotPosted:
+		return "not_posted"
+	case *composepb.Outcome_ProverFailed:
+		return "prover_failed"
+	case *composepb.Outcome_Rejected:
+		return "rejected"
+	case *composepb.Outcome_BlockRefused:
+		return "block_refused"
+	}
+	return "unknown"
 }
 
 // Dispose applies the settlement's dispositions of the transactions of

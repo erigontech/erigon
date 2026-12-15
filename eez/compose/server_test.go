@@ -19,6 +19,7 @@ package compose
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"fmt"
 	"net"
 	"sync"
@@ -42,11 +43,14 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
-// testHeads is a head store the test signs into.
+// testHeads is a head store the test signs into: with key, as the
+// sequencer signs; without, with a signature no one checks.
 type testHeads struct {
-	mu     sync.Mutex
-	latest *seqsig.Envelope
-	signed chan struct{}
+	mu      sync.Mutex
+	latest  *seqsig.Envelope
+	signed  chan struct{}
+	key     *ecdsa.PrivateKey
+	counter uint64
 }
 
 func newTestHeads() *testHeads { return &testHeads{signed: make(chan struct{})} }
@@ -60,11 +64,30 @@ func (h *testHeads) Watch() (seqsig.Envelope, bool, <-chan struct{}) {
 	return *h.latest, true, h.signed
 }
 
+// signWith has key sign the heads from now on.
+func (h *testHeads) signWith(key *ecdsa.PrivateKey) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.key = key
+}
+
 // sign makes b the latest head.
 func (h *testHeads) sign(b *types.Block) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.latest = &seqsig.Envelope{Head: seqsig.Head{RollupID: 1, Number: b.NumberU64(), BlockHash: b.Hash(), ParentHash: b.ParentHash()}, Signature: []byte{1}}
+	h.counter++
+	head := seqsig.Head{RollupID: 1, Number: b.NumberU64(), BlockHash: b.Hash(), ParentHash: b.ParentHash(), EpochMs: testEpochMs, Counter: h.counter}
+	e := seqsig.Envelope{Head: head, Signature: []byte{1}}
+	if h.key != nil {
+		var err error
+		if e.Signature, err = seqsig.Sign(head, testDomain, h.key); err != nil {
+			panic(err)
+		}
+		if e.Block, err = rlp.EncodeToBytes(b); err != nil {
+			panic(err)
+		}
+	}
+	h.latest = &e
 	close(h.signed)
 	h.signed = make(chan struct{})
 }
@@ -87,12 +110,19 @@ func testChain(n int) []*types.Block {
 	return out
 }
 
+// testEpochMs is the epoch the test sequencer signs its heads in.
+var testEpochMs = uint64(time.Now().UnixMilli())
+
+// testDomain is the domain the test sequencer signs its heads under.
+var testDomain = seqsig.Domain{ChainID: 2, Registry: common.Address{4}, RollupID: 1}
+
 var testConfig = Config{
 	RollupID: 1, L2ChainID: 2, GenesisHash: common.Hash{3}, Registry: common.Address{4}, EEZL2: common.Address{5},
 	L1BlockTimeMs: 12_000, L2BlockTimeMs: 2_000, ChainSpecDigest: common.Hash{8}, BlockRulesVersion: BlockRulesVersion,
 }
 
 type harness struct {
+	addr   string
 	server *Server
 	remote *Remote
 	heads  *testHeads
@@ -124,6 +154,12 @@ func inputs(parent *types.Header) deriver.HeaderInputs {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
+	return newHarnessOf(t, common.Address{0x5e})
+}
+
+// newHarnessOf returns a harness whose sequencer signs as signer.
+func newHarnessOf(t *testing.T, signer common.Address) *harness {
+	t.Helper()
 	h := &harness{heads: newTestHeads(), blocks: testBlocks{}, rejected: map[common.Hash]bool{}, refused: map[common.Hash]bool{}, headers: map[uint64]*types.Header{}}
 	h.remote = NewRemote(RemoteConfig{
 		RollupID: testConfig.RollupID, Timeout: 2 * time.Second, Inputs: inputs, L1ChainID: testL1ChainID, L2ChainID: testL2ChainID,
@@ -151,9 +187,10 @@ func newHarness(t *testing.T) *harness {
 			return nil
 		},
 	}, log.New())
-	h.server = NewServer(testConfig, common.Address{0x5e}, h.heads, h.blocks, h.remote, log.New())
+	h.server = NewServer(testConfig, signer, h.heads, h.blocks, h.remote, log.New())
 	lis, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+	h.addr = lis.Addr().String()
 	g := h.server.GRPC()
 	go func() { _ = g.Serve(lis) }()
 	t.Cleanup(g.Stop)

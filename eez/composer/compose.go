@@ -297,11 +297,38 @@ func blockRef(n uint64, hash common.Hash) *composepb.BlockRef {
 	return &composepb.BlockRef{Number: &n, Hash: hash[:]}
 }
 
+// l1Position is where the L1 node's best block stands to a ticket's L1
+// parent.
+type l1Position uint8
+
+const (
+	l1AtParent l1Position = iota
+	// l1Behind is below the parent: the node may yet reach it.
+	l1Behind
+	// l1Elsewhere is past the parent or beside it, or unread.
+	l1Elsewhere
+)
+
+// l1Relative returns where the L1 node's best block stands to p, and that
+// block.
+func (c *Composer) l1Relative(ctx context.Context, p sequencer.L1Ref) (l1Position, *l1.Header, error) {
+	head, err := c.x.L1Head(ctx)
+	switch {
+	case err != nil:
+		return l1Elsewhere, nil, err
+	case head.Number < p.Number:
+		return l1Behind, head, nil
+	case head.Number == p.Number && head.Hash == p.Hash:
+		return l1AtParent, head, nil
+	}
+	return l1Elsewhere, head, nil
+}
+
 // onL1Parent reports whether the L1 node's best block is p: composed on
 // another, the bundle would not land on its target.
 func (c *Composer) onL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
-	head, err := c.x.L1Head(ctx)
-	if err == nil && head.Number == p.Number && head.Hash == p.Hash {
+	at, head, err := c.l1Relative(ctx, p)
+	if at == l1AtParent {
 		return true
 	}
 	args := []any{"event", "eez.composer.l1_parent.unavailable", "number", p.Number, "hash", p.Hash}
@@ -313,6 +340,28 @@ func (c *Composer) onL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
 	c.logger.Warn("[eez] L1 parent is not the L1 node's best block, nothing drained", args...)
 	return false
 }
+
+// AwaitsL1Parent reports whether a rich Sync ticket on p should wait for
+// the L1 node: the composer holds transactions to compose, queued or in a
+// block awaiting its outcome, and the node's best block is below p.
+func (c *Composer) AwaitsL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
+	if c.x.Pool.Len() == 0 && !c.local.pending() {
+		return false
+	}
+	at, _, _ := c.l1Relative(ctx, p)
+	return at == l1Behind
+}
+
+// Release returns the transactions of rich, a rich Sync block whose answer
+// the sequencer refused, to the pool uncharged while it awaits its outcome:
+// a refused answer gets none.
+func (c *Composer) Release(rich *composepb.RichSyncBlock) { c.local.release(rich) }
+
+// Requeue returns the held transactions every block answered, staged or not,
+// still reserves to the pool uncharged, and forgets those of batches L1
+// settled: a sequencer that restarted, or numbers this composer's frames
+// afresh, says nothing more of them.
+func (c *Composer) Requeue() (blocks, txs, spent int) { return c.local.requeue() }
 
 // Ticket answers t, a rich Sync ticket, within its time left: the Sync block
 // of the held transactions that compose, sealed and answered rich; nothing
@@ -341,6 +390,9 @@ func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 	if want := common.BytesToHash(t.GetParent().GetHash()); parent.Hash() != want {
 		return fail(fmt.Errorf("block %d is %x, not the parent %x", parent.Number.Uint64(), parent.Hash(), want))
 	}
+	// A block answered before and awaiting its outcome got none: an
+	// outcome comes before the next slot's ticket.
+	c.local.releaseUnstaged()
 	l1 := s.GetL1Parent()
 	l1Parent := sequencer.L1Ref{Number: l1.GetNumber(), Hash: common.BytesToHash(l1.GetHash()), Time: l1.GetTimestamp()}
 	// The ticket's time bounds the assembly too: past it the sequencer would
@@ -366,7 +418,7 @@ func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 		c.x.Pool.PushFront(fx.held)
 		return fail(err)
 	}
-	c.local.answer(built.Block, fx.held)
+	c.local.answer(built.Block, fx.held, rich)
 	a.Kind = &composepb.Answer_Rich{Rich: rich}
 	return a
 }

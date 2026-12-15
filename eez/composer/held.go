@@ -479,6 +479,15 @@ func (p *HeldPool) unreserve(tx *Held) {
 	}
 }
 
+// Reserved reports whether tx holds its reservation: a batch L1 settled or a
+// failed one spent no longer does.
+func (p *HeldPool) Reserved(tx *Held) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	r, ok := p.inFlight[tx.Hash]
+	return ok && r.owner == tx
+}
+
 // unsettle lets go of tx as settled; a copy sent again keeps its hold.
 func (p *HeldPool) unsettle(tx *Held) {
 	if s := p.settled[tx.Hash]; s == tx {
