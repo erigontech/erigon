@@ -185,3 +185,32 @@ func TestUnknownSyncCommitteeKey(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+func TestPhase0FutureSyncContribution(t *testing.T) {
+	_, _, _, _, _, h, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	cfg := h.beaconChainCfg
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentEpoch().Return(cfg.AltairForkEpoch - 1).AnyTimes()
+	h.ethClock = clock
+	h.syncMessagePool = sync_contribution_pool.NewSyncContributionPool(cfg)
+	slot := strconv.FormatUint(cfg.AltairForkEpoch*cfg.SlotsPerEpoch, 10)
+	path := "/eth/v1/validator/sync_committee_contribution?slot=" + slot + "&subcommittee_index=0&beacon_block_root=" + (common.Hash{1}).Hex()
+	rec := httptest.NewRecorder()
+	h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+}
+
+func TestUnknownSyncCommitteeRewardKey(t *testing.T) {
+	db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	slot := blocks[len(blocks)-1].Block.Slot
+	fcu.FinalizedSlotVal = slot + 1
+	key := base_encoding.Encode64ToBytes4(h.beaconChainCfg.RoundSlotToSyncCommitteePeriod(slot))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.CurrentSyncCommittee, key, solid.NewSyncCommittee().Bytes())
+	}))
+	path := "/eth/v1/beacon/rewards/sync_committee/" + strconv.FormatUint(slot, 10)
+	rec := httptest.NewRecorder()
+	h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["0"]`)))
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "unknown sync committee public key")
+}
