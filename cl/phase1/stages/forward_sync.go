@@ -96,7 +96,12 @@ func processDownloadedBlockBatches(
 		}
 
 		if block.Version() >= clparams.GloasVersion {
-			if env, ok := envelopes[blockRoot]; ok && !anchorEnvelopeAwaitsVerdict(cfg.forkChoice, blockRoot) {
+			env, ok := envelopes[blockRoot]
+			if ok && anchorEnvelopeAwaitsVerdict(cfg.forkChoice, blockRoot) {
+				if !anchorEnvelopeMatches(cfg.gloasHeldAnchorEnvelope, blockRoot) && anchorEnvelopeMatches(env, blockRoot) {
+					cfg.gloasHeldAnchorEnvelope = env
+				}
+			} else if ok {
 				if err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, block.Block, blockRoot, env, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), false); err != nil {
 					return initialProgress, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, err)
 				}
@@ -381,7 +386,7 @@ func anchorEnvelopeMatches(env *cltypes.SignedExecutionPayloadEnvelope, anchorRo
 // anchorEnvelopeAwaitsVerdict reports whether root is the anchor whose envelope is neither
 // stored nor judged by the EL yet.
 func anchorEnvelopeAwaitsVerdict(store *forkchoice.ForkChoiceStore, root common.Hash) bool {
-	if root != store.AnchorRoot() || store.HasEnvelope(root) || store.IsEnvelopeRejected(root) {
+	if root != store.AnchorRoot() || store.HasEnvelope(root) {
 		return false
 	}
 	_, judged := store.GetRecentExecutionPayloadStatusByRoot(root)
@@ -451,6 +456,14 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg, child *cltypes.Sign
 		cfg.gloasHeldAnchorEnvelope = nil
 	} else if anchorEnvelopeMatches(cfg.gloasHeldAnchorEnvelope, anchorRoot) {
 		env = cfg.gloasHeldAnchorEnvelope
+		if err := validate(env); err != nil {
+			cfg.gloasHeldAnchorEnvelope = nil
+			if ctx.Err() != nil {
+				return fmt.Errorf("invalid anchor envelope: %w", err)
+			}
+			log.Debug("[Caplin] Held anchor envelope is invalid, fetching from network", "anchorRoot", anchorRoot, "err", err)
+			env = nil
+		}
 	}
 	if env == nil {
 		log.Info("[Caplin] Proactively fetching anchor envelope for GLOAS checkpoint sync",
@@ -500,6 +513,7 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg, child *cltypes.Sign
 	if err := cfg.forkChoice.StoreAnchorEnvelope(anchorRoot, env); err != nil {
 		return fmt.Errorf("failed to store anchor envelope: %w", err)
 	}
+	cfg.gloasHeldAnchorEnvelope = nil
 	if err := validateAnchorPayloadWithExecutionClient(ctx, cfg, anchorRoot, bid, env); err != nil {
 		return err
 	}
@@ -528,14 +542,19 @@ func storeAnchorEnvelopeAfterEngineVerdict(ctx context.Context, cfg *Cfg, anchor
 		cfg.gloasHeldAnchorEnvelope = env
 		return fmt.Errorf("anchor envelope: %w", errors.Join(forkchoice.ErrNewPayloadNoStatus, err))
 	}
+	var storeErr error
 	if status != execution_client.PayloadStatusInvalidated {
-		if err := cfg.forkChoice.StoreAnchorEnvelope(anchorRoot, env); err != nil {
-			cfg.gloasHeldAnchorEnvelope = env
-			return fmt.Errorf("failed to store anchor envelope: %w", err)
+		if storeErr = cfg.forkChoice.StoreAnchorEnvelope(anchorRoot, env); storeErr != nil {
+			storeErr = fmt.Errorf("failed to store anchor envelope: %w", storeErr)
+			// With only the indices pending, the envelope is stored and needs the verdict.
+			if !errors.Is(storeErr, forkchoice.ErrExecutionPayloadEnvelopeIndicesPending) {
+				cfg.gloasHeldAnchorEnvelope = env
+				return storeErr
+			}
 		}
 	}
 	cfg.gloasHeldAnchorEnvelope = nil
-	return recordAnchorPayloadResult(cfg, anchorRoot, env, status, err)
+	return errors.Join(storeErr, recordAnchorPayloadResult(cfg, anchorRoot, env, status, err))
 }
 
 func recordAnchorPayloadResult(cfg *Cfg, anchorRoot common.Hash, env *cltypes.SignedExecutionPayloadEnvelope, status execution_client.PayloadStatus, err error) error {

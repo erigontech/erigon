@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
 )
 
 func signTestBlock(t *testing.T, s *state.CachingBeaconState, key *bls.PrivateKey, block *cltypes.SignedBeaconBlock) {
@@ -501,6 +502,11 @@ func TestChainTipBatchUncheckedRootNotStarvedByMissingCheckedRoot(t *testing.T) 
 
 func newAnchorGateFixture(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkChoiceStore, *testExecutionEngine) {
 	t.Helper()
+	return newAnchorGateFixtureWithDB(t, nil)
+}
+
+func newAnchorGateFixtureWithDB(t *testing.T, db kv.RwDB) (*envelopeGateFixture, *forkchoice.ForkChoiceStore, *testExecutionEngine) {
+	t.Helper()
 	cfg, graph, anchorRoot, child, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
 	graph.insertOnAdd = true
 	anchor := graph.parentState
@@ -513,7 +519,7 @@ func newAnchorGateFixture(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkC
 	require.NoError(t, err)
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg.beaconCfg)
 	store, err := forkchoice.NewForkChoiceStore(clock, anchor, engine, pool.NewOperationsPool(cfg.beaconCfg), graph, beaconevents.NewEventEmitter(), nil, nil,
-		public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil)
+		public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, db)
 	require.NoError(t, err)
 	require.Equal(t, anchorRoot, store.AnchorRoot())
 	store.OnTick((child.Block.Slot + 1) * cfg.beaconCfg.SecondsPerSlot * 1000)

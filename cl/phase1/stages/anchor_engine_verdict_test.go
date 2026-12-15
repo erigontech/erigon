@@ -19,6 +19,7 @@ package stages
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	network2 "github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
 )
 
 func answerWith(status execution_client.PayloadStatus, err error) func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
@@ -286,4 +288,107 @@ func TestForwardSyncBatchWithRejectedAnchorEnvelopeIsUnattributable(t *testing.T
 			require.ErrorIs(t, err, network2.ErrUnattributableProcess)
 		})
 	}
+}
+
+func TestForwardSyncUsesAnchorEnvelopeFromBatch(t *testing.T) {
+	for _, supportInsertion := range []bool{false, true} {
+		t.Run(fmt.Sprintf("supportInsertion=%t", supportInsertion), func(t *testing.T) {
+			f, store, engine := newAnchorGateFixture(t)
+			f.cfg.caplinConfig.DisabledCheckpointSync = true
+			f.sentinel.onRequest = func(context.Context) error { return errors.New("no peer serves the envelope") }
+			engine.supportInsertion = supportInsertion
+			engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
+			anchorRoot := store.AnchorRoot()
+			signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+			batch := []*cltypes.SignedBeaconBlock{f.parent, f.full}
+			envelopes := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{anchorRoot: f.envelope}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+
+			_, err := processDownloadedBlockBatches(ctx, log.Root(), f.cfg, f.parent.Block.Slot, false, batch, envelopes)
+
+			require.NoError(t, err)
+			require.True(t, store.IsPayloadVerified(anchorRoot))
+			require.Zero(t, f.sentinel.calls)
+			require.Nil(t, f.cfg.gloasHeldAnchorEnvelope)
+		})
+	}
+}
+
+func TestForwardSyncFetchesWhenBatchAnchorEnvelopeIsInvalid(t *testing.T) {
+	f, store, engine := newAnchorGateFixture(t)
+	f.cfg.caplinConfig.DisabledCheckpointSync = true
+	engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
+	anchorRoot := store.AnchorRoot()
+	signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+	batch := []*cltypes.SignedBeaconBlock{f.parent, f.full}
+	forged := *f.envelope
+	forged.Signature[0] ^= 1
+	envelopes := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{anchorRoot: &forged}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+
+	_, err := processDownloadedBlockBatches(ctx, log.Root(), f.cfg, f.parent.Block.Slot, false, batch, envelopes)
+
+	require.NoError(t, err)
+	require.Equal(t, 1, f.sentinel.calls)
+	require.True(t, store.IsPayloadVerified(anchorRoot))
+	stored, err := store.ReadEnvelopeFromDisk(anchorRoot)
+	require.NoError(t, err)
+	require.Equal(t, f.envelope.Signature, stored.Signature)
+}
+
+func TestForwardSyncKeepsHeldAnchorEnvelopeOverBatch(t *testing.T) {
+	f, store, engine := newAnchorGateFixture(t)
+	f.cfg.caplinConfig.DisabledCheckpointSync = true
+	anchorRoot := store.AnchorRoot()
+	engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, errors.New("engine unreachable"))
+	require.Error(t, ensureAnchorEnvelopeOnce(t.Context(), f.cfg, nil))
+	held := f.cfg.gloasHeldAnchorEnvelope
+	require.NotNil(t, held)
+	forged := *f.envelope
+	forged.Signature[0] ^= 1
+	envelopes := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{anchorRoot: &forged}
+
+	_, err := processDownloadedBlockBatches(t.Context(), log.Root(), f.cfg, f.parent.Block.Slot, false, []*cltypes.SignedBeaconBlock{f.parent}, envelopes)
+
+	require.NoError(t, err)
+	require.Same(t, held, f.cfg.gloasHeldAnchorEnvelope)
+}
+
+type failingIndexDB struct{ kv.RwDB }
+
+var errIndexWrite = errors.New("index write failed")
+
+func (failingIndexDB) Update(context.Context, func(kv.RwTx) error) error { return errIndexWrite }
+func (failingIndexDB) View(context.Context, func(kv.Tx) error) error     { return errIndexWrite }
+
+func TestEnsureAnchorEnvelopeRecordsVerdictWhenIndicesArePending(t *testing.T) {
+	newFixture := func(t *testing.T, status execution_client.PayloadStatus) (*envelopeGateFixture, *forkchoice.ForkChoiceStore, *testExecutionEngine) {
+		f, store, engine := newAnchorGateFixtureWithDB(t, failingIndexDB{})
+		f.cfg.caplinConfig.DisabledCheckpointSync = true
+		engine.newPayloadFn = answerWith(status, nil)
+		err := ensureAnchorEnvelopeOnce(t.Context(), f.cfg, nil)
+		require.ErrorIs(t, err, forkchoice.ErrExecutionPayloadEnvelopeIndicesPending)
+		require.ErrorIs(t, err, errIndexWrite)
+		require.True(t, store.HasEnvelope(store.AnchorRoot()))
+		require.Nil(t, f.cfg.gloasHeldAnchorEnvelope)
+		return f, store, engine
+	}
+	t.Run("valid", func(t *testing.T) {
+		_, store, _ := newFixture(t, execution_client.PayloadStatusValidated)
+		require.True(t, store.IsPayloadVerified(store.AnchorRoot()))
+	})
+	t.Run("accepted, then invalid", func(t *testing.T) {
+		f, store, engine := newFixture(t, execution_client.PayloadStatusNotValidated)
+		anchorRoot := store.AnchorRoot()
+		engine.newPayloadFn = answerWith(execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope)
+
+		retryUnverifiedAnchorPayload(t.Context(), f.cfg)
+
+		require.False(t, store.IsEnvelopeRejected(anchorRoot))
+		status, found := store.GetRecentExecutionPayloadStatusByRoot(anchorRoot)
+		require.True(t, found)
+		require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
+	})
 }
