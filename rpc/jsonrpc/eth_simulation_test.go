@@ -18,7 +18,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/db/datadir"
@@ -1897,8 +1896,7 @@ func testSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded(t *tes
 	require.NoError(t, err)
 	defer sharedDomains.Close()
 
-	storedSlot := make([]byte, length.Addr+length.Hash) // slot 0
-	copy(storedSlot, cleared[:])
+	storedSlot := dbutils.GenerateStoragePlainKey(cleared, common.Hash{})
 	parent := sim.base
 	blockHashOverrides := ethapi.BlockHashOverrides{}
 	for i := range blocks {
