@@ -554,15 +554,17 @@ func (t *attestationTestSuite) queueVote(ctx context.Context, attester uint64, d
 	}()
 }
 
-func (t *attestationTestSuite) startQueuedVotes(queued int) {
+func (t *attestationTestSuite) processQueuedVotes(queued int) {
 	verifier := t.attService.(*attestationService).batchSignatureVerifier
 	t.Require().Eventually(func() bool { return len(verifier.attVerifyAndExecute) == queued }, 5*time.Second, time.Millisecond)
-	verifier.startVerifier(verifier.attVerifyAndExecute, 50*time.Millisecond)
-}
-
-func (t *attestationTestSuite) requirePooled(want []common.Hash, pooled func() []common.Hash) {
-	t.Require().Eventually(func() bool { return len(pooled()) >= len(want) }, 5*time.Second, time.Millisecond)
-	t.Require().Equal(want, pooled())
+	batch := make([]*AggregateVerificationData, queued)
+	for i := range batch {
+		batch[i] = <-verifier.attVerifyAndExecute
+	}
+	callbacks, _ := verifier.processSignatureVerification(batch)
+	for _, callback := range callbacks {
+		callback()
+	}
 }
 
 func (t *attestationTestSuite) TestElectraAttestationSameEpochVotesInOneBatchAcceptOnlyOne() {
@@ -575,7 +577,12 @@ func (t *attestationTestSuite) TestElectraAttestationSameEpochVotesInOneBatchAcc
 		t.Run(tc.name, func() {
 			attester, first := t.setupElectraVote()
 			second := t.secondVote(first)
+			var sizesMu sync.Mutex
+			var verifiedSizes []int
 			blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, _, _ [][]byte) (bool, error) {
+				sizesMu.Lock()
+				defer sizesMu.Unlock()
+				verifiedSizes = append(verifiedSizes, len(signatures))
 				return !tc.batchFails || len(signatures) == 1, nil
 			})
 			pooled := t.recordPooledRoots()
@@ -583,7 +590,7 @@ func (t *attestationTestSuite) TestElectraAttestationSameEpochVotesInOneBatchAcc
 			results := make(chan voteResult, 2)
 			t.queueVote(context.Background(), attester, first, results)
 			t.queueVote(context.Background(), attester, second, results)
-			t.startQueuedVotes(2)
+			t.processQueuedVotes(2)
 
 			var accepted []common.Hash
 			ignored := 0
@@ -600,7 +607,8 @@ func (t *attestationTestSuite) TestElectraAttestationSameEpochVotesInOneBatchAcc
 			}
 			t.Require().Len(accepted, 1, "a second vote of the validator for the target epoch must not be accepted")
 			t.Require().Equal(1, ignored)
-			t.requirePooled(accepted, pooled)
+			t.Require().Equal(accepted, pooled())
+			t.Require().Contains(verifiedSizes, 2, "both votes must be verified in one batch")
 		})
 	}
 }
@@ -620,10 +628,45 @@ func (t *attestationTestSuite) TestElectraAttestationCanceledWaiterDoesNotTakeTh
 	t.Require().Eventually(func() bool { return len(verifier.attVerifyAndExecute) == 2 }, 5*time.Second, time.Millisecond)
 	cancel()
 	t.Require().ErrorIs((<-canceledResult).err, context.Canceled)
-	t.startQueuedVotes(2)
+	t.processQueuedVotes(2)
 
 	t.Require().NoError((<-liveResult).err)
-	t.requirePooled([]common.Hash{second.BeaconBlockRoot}, pooled)
+	t.Require().Equal([]common.Hash{second.BeaconBlockRoot}, pooled())
+}
+
+func (t *attestationTestSuite) TestElectraAttestationWaiterCanceledDuringClaimTakesTheResult() {
+	attester, data := t.setupElectraVote()
+	pooled := t.recordPooledRoots()
+	verifier := t.attService.(*attestationService).batchSignatureVerifier
+
+	result := make(chan voteResult, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	t.queueVote(ctx, attester, data, result)
+	t.Require().Eventually(func() bool { return len(verifier.attVerifyAndExecute) == 1 }, 5*time.Second, time.Millisecond)
+	entry := <-verifier.attVerifyAndExecute
+	claim := entry.Claim
+	claiming, release := make(chan struct{}), make(chan struct{})
+	entry.Claim = func() error {
+		close(claiming)
+		<-release
+		return claim()
+	}
+	processed := make(chan []func(), 1)
+	go func() {
+		callbacks, _ := verifier.processSignatureVerification([]*AggregateVerificationData{entry})
+		processed <- callbacks
+	}()
+
+	<-claiming
+	cancel()
+	close(release)
+
+	t.Require().NoError((<-result).err)
+	for _, callback := range <-processed {
+		callback()
+	}
+	t.Require().Equal([]common.Hash{data.BeaconBlockRoot}, pooled())
 }
 
 func (t *attestationTestSuite) TestElectraImmediateAttestationThatLosesTheClaimIsIgnored() {
