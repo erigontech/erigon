@@ -170,6 +170,8 @@ type Follower struct {
 	resumed                      bool
 	// floor is the L1 block a sync from peers seeded derivation at.
 	floor uint64
+	// rootRead is the last L1 finalized block whose root finalize read.
+	rootRead uint64
 	// progress is the state at the last progress line.
 	progress progress
 
@@ -803,12 +805,36 @@ func (f *Follower) sync(ctx context.Context) error {
 		if err := f.readFinalized(ctx); err != nil {
 			return err
 		}
-		if err := f.deriver.OnFinalized(ctx, f.l1Finalized); err != nil {
+		if err := f.finalize(ctx); err != nil {
 			return err
 		}
 		f.publish()
 	}
-	return f.deriver.OnFinalized(ctx, f.l1Finalized)
+	return f.finalize(ctx)
+}
+
+// finalize applies L1's finalized block. Past a restart, the rebuilt index
+// holds no settlement at or below it until L1 finalizes the resume point;
+// meanwhile the root L1's finalized block holds names the finalized block,
+// read once per L1 finalized block.
+func (f *Follower) finalize(ctx context.Context) error {
+	if err := f.deriver.OnFinalized(ctx, f.l1Finalized); err != nil {
+		return err
+	}
+	if f.l2.RollupX != nil || f.l1Finalized == f.rootRead || f.deriver.Settles(f.l1Finalized) {
+		return nil
+	}
+	f.rootRead = f.l1Finalized
+	c, err := l1.FinalizedCommitment(ctx, f.reader, f.l2.Registry, f.l2.RollupID)
+	if err != nil || c.Outcome != l1.CommitmentAnchor {
+		f.logger.Debug("[eez] L1's finalized root names no block; finalized waits for a settlement", "l1Finalized", f.l1Finalized, "cause", c.Cause, "err", err)
+		return ctx.Err()
+	}
+	number, ok, err := f.chain.CanonicalNumber(ctx, c.Root)
+	if err != nil || !ok {
+		return err
+	}
+	return f.deriver.RaiseFinalized(ctx, number)
 }
 
 // readFinalized reads the latest finalized L1 block; there is none until L1

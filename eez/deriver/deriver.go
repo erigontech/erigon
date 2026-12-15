@@ -225,6 +225,13 @@ func (d *Deriver) OnFinalized(ctx context.Context, l1Finalized uint64) error {
 	return d.forkChoice(ctx)
 }
 
+// Settles reports whether the index holds a settlement in the L1 blocks up
+// to l1Block.
+func (d *Deriver) Settles(l1Block uint64) bool {
+	_, ok := d.index.SettledAt(l1Block)
+	return ok
+}
+
 // RaiseFinalized finalizes L2 block n, which L1's finalized state names,
 // bounded by the safe block; it never lowers the finalized block. A restart
 // seeded above L1's finalized block needs it: the index holds no settlement
