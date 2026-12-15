@@ -465,7 +465,7 @@ func (sd *SharedDomains) Merge(ctx context.Context, sdTxNum uint64, other *Share
 		return fmt.Errorf("can't merge backwards: txnum: %d > %d", sdTxNum, otherTxNum)
 	}
 
-	if sd.wipedStorage != nil || other.wipedStorage != nil {
+	if sd.wipesStorage() || other.wipesStorage() {
 		return errWipedStorage
 	}
 	if err := sd.mem.Merge(other.mem); err != nil {
@@ -1169,7 +1169,7 @@ func (sd *SharedDomains) Flush(ctx context.Context, tx kv.RwTx) error {
 }
 
 func (sd *SharedDomains) flushMem(ctx context.Context, tx kv.RwTx, opts ...kv.FlushOption) error {
-	if sd.wipedStorage != nil {
+	if sd.wipesStorage() {
 		return errWipedStorage
 	}
 	defer sd.visibleEnds.reset()
@@ -1951,8 +1951,8 @@ func (sd *SharedDomains) domainPut(domain kv.Domain, roTx kv.TemporalTx, k, v []
 		return err
 	}
 	// A later in-memory wipe removes only the slots it finds in memory, so there an equal storage value is kept too.
-	wipable := sd.wipedStorage != nil && domain == kv.StorageDomain
-	if domain != kv.RCacheDomain && !wipable && bytes.Equal(prevVal, v) {
+	keepEqual := sd.wipedStorage != nil && domain == kv.StorageDomain
+	if domain != kv.RCacheDomain && !keepEqual && bytes.Equal(prevVal, v) {
 		return nil
 	}
 
@@ -2029,7 +2029,7 @@ func (sd *SharedDomains) domainDel(domain kv.Domain, tx kv.TemporalTx, k []byte,
 // EnableInMemStorageWipes makes a storage removal cost the slots written in memory, not all stored slots: latest reads of
 // the account then see only the slots written in memory since, and commitment drops its storage subtree. As-of reads do
 // not check the wipe. Such SharedDomains cannot be flushed, merged or unwound, so this is only for state that is thrown
-// away, and it needs commitment that collects updates.
+// away, and it needs commitment that collects updates and no touched keys.
 func (sd *SharedDomains) EnableInMemStorageWipes() error {
 	if sd.sdCtx.GetUpdates().Mode() != commitment.ModeCollect {
 		return errors.New("EnableInMemStorageWipes: commitment does not drop storage subtrees")
@@ -2038,6 +2038,9 @@ func (sd *SharedDomains) EnableInMemStorageWipes() error {
 		return errors.New("EnableInMemStorageWipes: state has a pending unwind")
 	}
 	if sd.wipedStorage == nil {
+		if sd.sdCtx.GetUpdates().Size() > 0 {
+			return errors.New("EnableInMemStorageWipes: state has touched keys")
+		}
 		sd.wipedStorage = map[string]uint64{}
 	}
 	return nil
@@ -2054,6 +2057,11 @@ func (sd *SharedDomains) StorageWiped(k []byte) bool {
 }
 
 var errWipedStorage = errors.New("SharedDomains: storage wiped in memory cannot be persisted")
+
+// wipesStorage reports whether sd or its parent wipes storage in memory, so the state of sd must not be persisted.
+func (sd *SharedDomains) wipesStorage() bool {
+	return sd.wipedStorage != nil || sd.parent != nil && sd.parent.wipedStorage != nil
+}
 
 // DeleteStorageSubtree makes the next commitment drop the storage subtree of address. Only commitment that collects
 // updates (commitment.ModeCollect) does this; in other modes the storage subtree stays.
