@@ -349,7 +349,7 @@ func (k *composition) outbound(h *Held, tx types.Transaction) error {
 		k.escrow.Sub(k.escrow, &value)
 	}
 	k.draft = fork
-	k.fx.outbound = append(k.fx.outbound, *e)
+	k.fx.outbound = append(k.fx.outbound, []protocol.ExecutionEntry{*e})
 	return nil
 }
 

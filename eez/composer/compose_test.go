@@ -1152,7 +1152,7 @@ func TestComposedSyncBlockRefusedEvictsItsCulprit(t *testing.T) {
 // transaction its delivery was made for, however many deliveries each made.
 func TestEffectsCulprit(t *testing.T) {
 	first, second := held(addr(0xb), 0, Inbound, 2), held(addr(0xc), 0, Inbound, 3)
-	re := &richEffects{fx: Effects{Outbound: make([]protocol.ExecutionEntry, 1)}, inboundOf: []common.Hash{first.Hash, first.Hash, second.Hash}}
+	re := &richEffects{fx: Effects{Outbound: make([][]protocol.ExecutionEntry, 1)}, inboundOf: []common.Hash{first.Hash, first.Hash, second.Hash}}
 	batch := &protocol.ProofSystemBatch{}
 	for i := range 5 {
 		batch.Entries = append(batch.Entries, protocol.ExecutionEntry{
@@ -1214,7 +1214,9 @@ func TestComposedEntriesNameTheirTrigger(t *testing.T) {
 	require.Len(t, fx.deliveries, len(owners), lines.String())
 	require.Equal(t, owners, fx.owners)
 	batch := &protocol.ProofSystemBatch{Entries: []protocol.ExecutionEntry{{ReturnData: []byte{}}}}
-	batch.Entries = append(batch.Entries, fx.outbound...)
+	for _, group := range fx.outbound {
+		batch.Entries = append(batch.Entries, group...)
+	}
 	for _, d := range fx.deliveries {
 		batch.Entries = append(batch.Entries, inboundEntry(d.Sidecar))
 	}
@@ -1261,9 +1263,10 @@ func TestComposeTheWindow(t *testing.T) {
 		require.Equal(t, want[i].Hash(), fx.txs[i].Hash(), "transaction %d", i)
 	}
 	require.Len(t, fx.outbound, 2)
-	for i, e := range fx.outbound {
+	for i, group := range fx.outbound {
+		require.Len(t, group, 1)
 		mined := f.w.batch.Entries[1+i].L2ToL1Calls[0]
-		got := e.L2ToL1Calls[0]
+		got := group[0].L2ToL1Calls[0]
 		require.Equal(t, mined.SourceAddress, got.SourceAddress)
 		require.Equal(t, mined.SourceRollupID, got.SourceRollupID)
 		require.Equal(t, mined.TargetAddress, got.TargetAddress)
@@ -1275,8 +1278,8 @@ func TestComposeTheWindow(t *testing.T) {
 	// The window's anchor-only batch, every entry, its calldata, and the
 	// outbound calls' gas on L1.
 	base := f.windowGas(t) + 3*postBatchEntryGas
-	for i, e := range fx.outbound {
-		enc, err := protocol.EncodeExecutionEntry(&e)
+	for i, group := range fx.outbound {
+		enc, err := protocol.EncodeExecutionEntry(&group[0])
 		require.NoError(t, err)
 		base += 2*calldataGas(enc) + calldataGas(fx.held[i].Raw)
 	}
@@ -1431,7 +1434,7 @@ func TestComposeOutboundValue(t *testing.T) {
 		require.NotNil(t, fx)
 		require.Equal(t, []*Held{first}, fx.held)
 		require.Len(t, fx.outbound, 1)
-		require.Equal(t, uint64(7), fx.outbound[0].L2ToL1Calls[0].Value.Uint64())
+		require.Equal(t, uint64(7), fx.outbound[0][0].L2ToL1Calls[0].Value.Uint64())
 		require.Equal(t, uint64(10), f.escrow.Uint64(), "the escrow read is not spent")
 		require.Equal(t, l1Parent.Hash, f.escrowAt, "read at the anchor")
 		require.Equal(t, []*Held{second}, f.pool.PopN(math.MaxInt))
@@ -1488,7 +1491,7 @@ func TestComposeKeepsEachReturn(t *testing.T) {
 	require.Len(t, fx.outbound, 2)
 	for i, b := range []byte{0xaa, 0xbb} {
 		want := bytes.Repeat([]byte{b}, 32)
-		require.Equal(t, want, fx.outbound[i].ReturnData, "entry %d", i)
+		require.Equal(t, want, fx.outbound[i][0].ReturnData, "entry %d", i)
 		var buf bytes.Buffer
 		require.NoError(t, fx.txs[2*i].MarshalBinary(&buf))
 		load, err := protocol.DecodeNativeTx(buf.Bytes())
@@ -1511,9 +1514,9 @@ func TestComposeOutboundSharesThePosting(t *testing.T) {
 	require.NotNil(t, fx)
 	require.Len(t, fx.outbound, 3)
 	for i := range 2 {
-		require.Equal(t, num(uint64(i)), fx.outbound[i].ReturnData, "count %d", i)
+		require.Equal(t, num(uint64(i)), fx.outbound[i][0].ReturnData, "count %d", i)
 	}
-	require.Equal(t, slices.Concat(word(protocol.EEZL2Address), num(0)), fx.outbound[2].ReturnData)
+	require.Equal(t, slices.Concat(word(protocol.EEZL2Address), num(0)), fx.outbound[2][0].ReturnData)
 }
 
 // TestComposeUndoesARefusedTransactionOnL1: what a refused outbound
@@ -1526,7 +1529,7 @@ func TestComposeUndoesARefusedTransactionOnL1(t *testing.T) {
 	require.NotNil(t, fx)
 	require.Equal(t, []*Held{h}, fx.held)
 	one := common.BigToHash(big.NewInt(1))
-	require.Equal(t, one[:], fx.outbound[0].ReturnData, "the first count")
+	require.Equal(t, one[:], fx.outbound[0][0].ReturnData, "the first count")
 }
 
 // TestComposeEvictsAnUndecodableTransaction: a held transaction that does

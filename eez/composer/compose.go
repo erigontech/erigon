@@ -116,8 +116,10 @@ func (c *Composer) Dispose(d *composepb.Dispose) { c.local.Dispose(d) }
 // effects is a Sync block's composition: the held transactions it settles,
 // their deliveries and its transactions.
 type effects struct {
-	held       []*Held
-	outbound   []protocol.ExecutionEntry
+	held []*Held
+	// outbound are the outbound groups, one per user transaction, an entry
+	// per sibling call.
+	outbound   [][]protocol.ExecutionEntry
 	deliveries []*Delivery
 	// owners are the held transactions the deliveries are made for, one
 	// per delivery.

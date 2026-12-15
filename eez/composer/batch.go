@@ -44,10 +44,10 @@ type Batcher struct {
 }
 
 // Effects are the cross-chain effects a Sync block carries, in the block's
-// order: outbound entries, each with its call's return data, then inbound
-// sidecars.
+// order: outbound groups, the sibling calls of one user transaction, an
+// entry each with its call's return data, then inbound sidecars.
 type Effects struct {
-	Outbound []protocol.ExecutionEntry
+	Outbound [][]protocol.ExecutionEntry
 	Inbound  []protocol.ExecutionEntry
 }
 
@@ -122,29 +122,41 @@ func (b *Batcher) Batch(cursor common.Hash, blocks []*types.Block, fx Effects, c
 	}
 
 	entries := make([]protocol.ExecutionEntry, 0, 1+effects)
-	actions := make([]da.Action, 0, effects)
-	entries = append(entries, protocol.ExecutionEntry{ReturnData: []byte{}})
-	for i := range fx.Outbound {
-		e := fx.Outbound[i]
-		if len(e.L2ToL1Calls) != 1 || e.ProxyEntryHash != (common.Hash{}) {
-			return nil, fmt.Errorf("outbound effect %d: %w", i, protocol.ErrEntryShape)
+	brackets := make([][]da.Action, 0, effects)
+	// results are each entry's calls' return data, which its rolling hash
+	// folds: an outbound entry settles its group's calls in one.
+	results := make([][][]byte, 0, 1+effects)
+	entries, results = append(entries, protocol.ExecutionEntry{ReturnData: []byte{}}), append(results, nil)
+	for i, group := range fx.Outbound {
+		if len(group) == 0 {
+			return nil, fmt.Errorf("outbound effect %d: %w: no call", i, protocol.ErrEntryShape)
 		}
-		entries = append(entries, e)
+		var e protocol.ExecutionEntry
+		var rs [][]byte
+		var bracket []da.Action
+		for j := range group {
+			sibling := &group[j]
+			if len(sibling.L2ToL1Calls) != 1 || sibling.ProxyEntryHash != (common.Hash{}) {
+				return nil, fmt.Errorf("outbound effect %d call %d: %w", i, j, protocol.ErrEntryShape)
+			}
+			a, err := protocol.ActionFromEntry(sibling, b.RollupID)
+			if err != nil {
+				return nil, fmt.Errorf("outbound effect %d call %d: %w", i, j, err)
+			}
+			e.L2ToL1Calls, rs, bracket = append(e.L2ToL1Calls, sibling.L2ToL1Calls[0]), append(rs, sibling.ReturnData), append(bracket, *a)
+		}
+		entries, results, brackets = append(entries, e), append(results, rs), append(brackets, bracket)
 	}
 	for i := range fx.Inbound {
 		sc := &fx.Inbound[i]
 		if len(sc.L2ToL1Calls) != 1 {
 			return nil, fmt.Errorf("inbound effect %d: %w", i, protocol.ErrEntryShape)
 		}
-		entries = append(entries, inboundEntry(sc))
-	}
-	published := append(slices.Clone(fx.Outbound), fx.Inbound...)
-	for i := range published {
-		a, err := protocol.ActionFromEntry(&published[i], b.RollupID)
+		a, err := protocol.ActionFromEntry(sc, b.RollupID)
 		if err != nil {
-			return nil, fmt.Errorf("effect %d: %w", i, err)
+			return nil, fmt.Errorf("inbound effect %d: %w", i, err)
 		}
-		actions = append(actions, *a)
+		entries, results, brackets = append(entries, inboundEntry(sc)), append(results, nil), append(brackets, []da.Action{*a})
 	}
 	current := cursor
 	for k := range entries {
@@ -153,7 +165,9 @@ func (b *Batcher) Batch(cursor common.Hash, blocks []*types.Block, fx Effects, c
 		switch {
 		case k == 0:
 		case k <= len(fx.Outbound):
-			delta.Neg(e.L2ToL1Calls[0].Value)
+			for _, c := range e.L2ToL1Calls {
+				delta.Sub(delta, c.Value)
+			}
 		default:
 			delta.Set(fx.Inbound[k-1-len(fx.Outbound)].L2ToL1Calls[0].Value)
 		}
@@ -165,8 +179,8 @@ func (b *Batcher) Batch(cursor common.Hash, blocks []*types.Block, fx Effects, c
 		}
 		e.ExpectedL1ToL2Calls = []protocol.ExpectedCall{}
 		rolling := protocol.L1EntrySeed(e.RollupUpdates, e.ProxyEntryHash)
-		if len(e.L2ToL1Calls) == 1 {
-			c := &e.L2ToL1Calls[0]
+		for j := range e.L2ToL1Calls {
+			c := &e.L2ToL1Calls[j]
 			h, err := protocol.CrossChainCallHash(&protocol.CallHashInput{
 				SourceAddress: c.SourceAddress, SourceRollupID: c.SourceRollupID, TargetAddress: c.TargetAddress,
 				TargetRollupID: protocol.MainnetRollupID, Value: c.Value, Data: c.Data,
@@ -175,7 +189,7 @@ func (b *Batcher) Batch(cursor common.Hash, blocks []*types.Block, fx Effects, c
 				return nil, fmt.Errorf("entry %d: %w", k, err)
 			}
 			rolling.CallBegin(h)
-			rolling.CallEnd(true, e.ReturnData)
+			rolling.CallEnd(true, results[k][j])
 		}
 		e.RollingHash = rolling.Sum()
 		// An outbound entry's result lives in its rolling hash alone.
@@ -196,7 +210,7 @@ func (b *Batcher) Batch(cursor common.Hash, blocks []*types.Block, fx Effects, c
 		ProofSystems:              slices.Clone(b.ProofSystems),
 		RollupIDsWithProofSystems: []protocol.RollupIDWithProofSystems{{RollupID: b.RollupID, ProofSystemIndexes: indexes(len(b.ProofSystems))}},
 		BlobIndices:               []*big.Int{},
-		CallData:                  da.Encode((&da.Payload{RollupID: b.RollupID, Brackets: da.SingleCalls(actions), Operations: span.Encode()}).Messages()...),
+		CallData:                  da.Encode((&da.Payload{RollupID: b.RollupID, Brackets: brackets, Operations: span.Encode()}).Messages()...),
 		Proofs:                    [][]byte{},
 		BlockNumber:               blockNumber,
 	}, nil

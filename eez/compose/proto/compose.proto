@@ -225,7 +225,8 @@ message RichSyncBlock {
   repeated bytes per_effect = 3;
   // Each inbound tx's composition, in drain order.
   repeated Composition compositions = 4;
-  // Outbound settlement entries, each an ABI-encoded ExecutionEntry.
+  // Outbound settlement entry groups, one per outbound tx, each an
+  // ABI-encoded ExecutionEntry[] of that tx's sibling calls.
   repeated bytes outbound_entries = 5;
   // The block's outbound user txs, in block order, EIP-2718 encoded.
   repeated bytes outbound_user_txs = 6;
