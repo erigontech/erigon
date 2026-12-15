@@ -672,7 +672,7 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 	for _, t := range torrents {
 		key, err := snapshotTorrentKey(t.InfoBytes)
 		if err != nil {
-			return fmt.Errorf("torrent %s: %w", t.InfoHash, err)
+			return fmt.Errorf("torrent %q (%s): %w", t.DisplayName, t.InfoHash, err)
 		}
 		if t.InfoHash.IsZero() {
 			return fmt.Errorf("torrent %q has no v1 info hash", key)
