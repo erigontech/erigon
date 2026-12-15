@@ -54,7 +54,11 @@ func putZstdWriter(v *zstd.Encoder) {
 
 var zstdReaderPool = sync.Pool{
 	New: func() any {
-		decompressor, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(maxDecodedValueSize))
+		decompressor, err := zstd.NewReader(nil,
+			zstd.WithDecoderMaxMemory(maxDecodedValueSize),
+			// By default Reset decodes a small bytes.Buffer as a whole, before the caller can bound it.
+			zstd.WithDecodeBuffersBelow(0),
+		)
 		if err != nil {
 			panic(err)
 		}
@@ -67,12 +71,27 @@ var zstdReaderPool = sync.Pool{
 // GetZstdReader can stream past it, so its caller must bound what it reads.
 const maxDecodedValueSize = 1 << 30
 
-// DecompressZstd decodes a whole zstd value. It returns zstd.ErrDecoderSizeExceeded
-// when the decoded size would pass maxDecodedValueSize.
+// DecompressZstd decodes a whole zstd value. It returns an error when the decoded size
+// would pass maxDecodedValueSize.
 func DecompressZstd(compressed []byte) ([]byte, error) {
-	decompressor := zstdReaderPool.Get().(*zstd.Decoder)
-	defer zstdReaderPool.Put(decompressor)
-	return decompressor.DecodeAll(compressed, nil)
+	return decompressZstd(compressed, maxDecodedValueSize)
+}
+
+func decompressZstd(compressed []byte, limit int64) ([]byte, error) {
+	decompressor, err := GetZstdReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	defer PutZstdReader(decompressor)
+	// DecodeAll checks the total only after each frame, so it can pass the limit by a whole frame.
+	decoded, err := io.ReadAll(io.LimitReader(decompressor, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(decoded)) > limit {
+		return nil, zstd.ErrDecoderSizeExceeded
+	}
+	return decoded, nil
 }
 
 // GetZstdReader returns a pooled decoder reading r. Release with PutZstdReader, not
