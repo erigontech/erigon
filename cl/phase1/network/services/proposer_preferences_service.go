@@ -171,7 +171,10 @@ func (s *proposerPreferencesService) ProcessMessage(ctx context.Context, _ *uint
 	}, msg)
 	s.storeMu.Unlock()
 	if s.emitters != nil {
-		s.emitters.Operation().SendProposerPreferences(&beaconevents.VersionedSignedProposerPreferences{Version: clparams.GloasVersion.String(), Data: msg})
+		s.emitters.Operation().SendProposerPreferences(&beaconevents.VersionedSignedProposerPreferences{
+			Version: s.beaconCfg.GetCurrentStateVersion(proposalSlot / s.beaconCfg.SlotsPerEpoch).String(),
+			Data:    msg,
+		})
 	}
 
 	log.Trace("Processed proposer preferences via gossip",

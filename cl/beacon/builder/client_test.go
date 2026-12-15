@@ -459,6 +459,48 @@ func TestSubmitBuilderPreferences(t *testing.T) {
 	require.NoError(t, client.SubmitBuilderPreferences(context.Background(), "https://builder.example", proposer, request))
 }
 
+func TestBuilderRequestsUseForkOfProposalSlot(t *testing.T) {
+	const hezeSlot = 64
+	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 32, GloasForkEpoch: 0, HezeForkEpoch: 2}
+	for _, test := range []struct {
+		slot         uint64
+		version      string
+		wrongVersion string
+	}{
+		{hezeSlot - 1, "gloas", "heze"},
+		{hezeSlot, "heze", "gloas"},
+	} {
+		auth := validBuilderRequestAuth()
+		auth.Message.Slot = test.slot
+		request := func(headerVersion, bodyVersion string) error {
+			client := publicBuilderTestClient(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, test.version, r.Header.Get("Eth-Consensus-Version"))
+				return builderTestResponse(r, http.StatusOK, `{"version":"`+bodyVersion+`","data":{"message":{"blob_kzg_commitments":[]}}}`, http.Header{"Eth-Consensus-Version": {headerVersion}}), nil
+			}))
+			client.beaconConfig = cfg
+			_, err := client.RequestExecutionPayloadBid(t.Context(), "https://builder.example", test.slot, common.Hash{}, common.Hash{}, common.Bytes48{}, auth, time.Second)
+			return err
+		}
+		require.NoError(t, request(test.version, test.version))
+		require.Error(t, request(test.wrongVersion, test.version))
+		require.Error(t, request(test.version, test.wrongVersion))
+
+		client := publicBuilderTestClient(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+			require.Equal(t, test.version, r.Header.Get("Eth-Consensus-Version"))
+			return builderTestResponse(r, http.StatusAccepted, "", nil), nil
+		}))
+		client.beaconConfig = cfg
+		require.NoError(t, client.SubmitBuilderPreferences(t.Context(), "https://builder.example", common.Bytes48{}, &cltypes.BuilderPreferencesRequest{Preferences: &cltypes.BuilderPreferences{}, Auth: auth}))
+	}
+}
+
+func TestSubmitBuilderPreferencesRejectsMissingAuth(t *testing.T) {
+	for _, auth := range []*cltypes.SignedBuilderRequestAuth{nil, {}} {
+		request := &cltypes.BuilderPreferencesRequest{Preferences: &cltypes.BuilderPreferences{}, Auth: auth}
+		require.Error(t, publicBuilderTestClient(nil).SubmitBuilderPreferences(t.Context(), "https://builder.example", common.Bytes48{}, request))
+	}
+}
+
 func TestSubmitBuilderPreferencesHasBoundedTimeoutAndError(t *testing.T) {
 	request := &cltypes.BuilderPreferencesRequest{Preferences: &cltypes.BuilderPreferences{}, Auth: validBuilderRequestAuth()}
 	t.Run("timeout", func(t *testing.T) {
@@ -940,7 +982,7 @@ func publicBuilderTestClient(transport http.RoundTripper) *builderClient {
 		lookupIP: func(context.Context, string) ([]net.IPAddr, error) {
 			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
 		},
-		beaconConfig: mockBeaconConfig,
+		beaconConfig: &clparams.BeaconChainConfig{SlotsPerEpoch: 32, HezeForkEpoch: math.MaxUint64},
 	}
 }
 
