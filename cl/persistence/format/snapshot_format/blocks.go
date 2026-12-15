@@ -119,13 +119,7 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 	if err != nil {
 		return nil, err
 	}
-	// Read the length
-	length := make([]byte, 8)
-	if _, err := io.ReadFull(r, length); err != nil {
-		return nil, err
-	}
-	// Read the block bytes
-	if _, err := io.CopyN(buffer, r, int64(binary.BigEndian.Uint64(length))); err != nil {
+	if err := readLengthPrefixed(r, buffer); err != nil {
 		return nil, err
 	}
 
@@ -202,13 +196,7 @@ func readBlockHeaderFromSnapshot(r io.Reader, frame []byte, cfg *clparams.Beacon
 	if expectedVersion != nil && v != *expectedVersion {
 		return nil, 0, common.Hash{}, common.Hash{}, fmt.Errorf("slot %d: expected version %d, got %d", slot, *expectedVersion, v)
 	}
-	// Read the length
-	length := make([]byte, 8)
-	if _, err := io.ReadFull(r, length); err != nil {
-		return nil, 0, common.Hash{}, common.Hash{}, err
-	}
-	// Read the block bytes
-	if _, err := io.CopyN(buffer, r, int64(binary.BigEndian.Uint64(length))); err != nil {
+	if err := readLengthPrefixed(r, buffer); err != nil {
 		return nil, 0, common.Hash{}, common.Hash{}, err
 	}
 	if expectedVersion != nil {
@@ -383,17 +371,26 @@ func ReadBlindedBlockFromSnapshot(r io.Reader, cfg *clparams.BeaconChainConfig) 
 	return block, nil
 }
 
+func readLengthPrefixed(r io.Reader, buffer *bytes.Buffer) error {
+	var length [8]byte
+	if _, err := io.ReadFull(r, length[:]); err != nil {
+		return err
+	}
+	n := binary.BigEndian.Uint64(length[:])
+	if n > clparams.MaxChunkSize {
+		return fmt.Errorf("stored block length %d exceeds the maximum of %d", n, clparams.MaxChunkSize)
+	}
+	_, err := io.CopyN(buffer, r, int64(n))
+	return err
+}
+
 func readStoredBlock(r io.Reader, buffer *bytes.Buffer) (v clparams.StateVersion, bodyRoot common.Hash, err error) {
 	metadataSlab := make([]byte, 33)
 	v, bodyRoot, err = readMetadataForBlock(r, metadataSlab)
 	if err != nil {
 		return 0, common.Hash{}, err
 	}
-	length := make([]byte, 8)
-	if _, err := io.ReadFull(r, length); err != nil {
-		return 0, common.Hash{}, err
-	}
-	if _, err := io.CopyN(buffer, r, int64(binary.BigEndian.Uint64(length))); err != nil {
+	if err := readLengthPrefixed(r, buffer); err != nil {
 		return 0, common.Hash{}, err
 	}
 	return v, bodyRoot, nil
