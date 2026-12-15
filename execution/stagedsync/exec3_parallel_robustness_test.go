@@ -115,17 +115,17 @@ func TestChangesetWindowStart(t *testing.T) {
 	}
 }
 
+func blockNumberSet(ns ...uint64) map[uint64]struct{} {
+	s := make(map[uint64]struct{}, len(ns))
+	for _, n := range ns {
+		s[n] = struct{}{}
+	}
+	return s
+}
+
 // TestApplyLoopMissingBlocks covers the pure completeness-check helper.
 // Every entry asserts a single invariant — see the comment on each case.
 func TestApplyLoopMissingBlocks(t *testing.T) {
-	mkSet := func(ns ...uint64) map[uint64]struct{} {
-		s := make(map[uint64]struct{}, len(ns))
-		for _, n := range ns {
-			s[n] = struct{}{}
-		}
-		return s
-	}
-
 	tests := []struct {
 		name           string
 		txResultBlocks map[uint64]struct{}
@@ -136,8 +136,8 @@ func TestApplyLoopMissingBlocks(t *testing.T) {
 			// Happy path: every block whose tx-results arrived also had a
 			// blockResult.
 			name:           "all applied",
-			txResultBlocks: mkSet(0, 1),
-			appliedBlocks:  mkSet(0, 1),
+			txResultBlocks: blockNumberSet(0, 1),
+			appliedBlocks:  blockNumberSet(0, 1),
 			wantMissing:    nil,
 		},
 		{
@@ -145,8 +145,8 @@ func TestApplyLoopMissingBlocks(t *testing.T) {
 			// arrive but the trailing blockResult was dropped by the
 			// rootResults-close race. Validator never fired — must flag.
 			name:           "tx-results without blockResult — the rootResults race",
-			txResultBlocks: mkSet(0, 1),
-			appliedBlocks:  mkSet(0),
+			txResultBlocks: blockNumberSet(0, 1),
+			appliedBlocks:  blockNumberSet(0),
 			wantMissing:    []uint64{1},
 		},
 		{
@@ -156,31 +156,29 @@ func TestApplyLoopMissingBlocks(t *testing.T) {
 			// because exec returned before scheduling N+1. The follow-up
 			// stage-loop iteration picks up at N+1 — must NOT flag here.
 			name:           "partial batch — size-limit hit, no spurious flag for unreached blocks",
-			txResultBlocks: mkSet(0, 1, 2),
-			appliedBlocks:  mkSet(0, 1, 2),
+			txResultBlocks: blockNumberSet(0, 1, 2),
+			appliedBlocks:  blockNumberSet(0, 1, 2),
 			wantMissing:    nil,
 		},
 		{
 			// Multiple genuine silent failures — all should be reported.
 			name:           "multiple missing blocks",
-			txResultBlocks: mkSet(0, 1, 2, 3),
-			appliedBlocks:  mkSet(0, 2),
+			txResultBlocks: blockNumberSet(0, 1, 2, 3),
+			appliedBlocks:  blockNumberSet(0, 2),
 			wantMissing:    []uint64{1, 3},
 		},
 		{
 			// Empty inputs — degenerate but legal.
 			name:           "empty",
-			txResultBlocks: mkSet(),
-			appliedBlocks:  mkSet(),
+			txResultBlocks: blockNumberSet(),
+			appliedBlocks:  blockNumberSet(),
 			wantMissing:    nil,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			got := applyLoopMissingBlocks(tc.txResultBlocks, tc.appliedBlocks)
-			if !sameSet(got, tc.wantMissing) {
-				t.Fatalf("applyLoopMissingBlocks() = %v, want (set-equal) %v", got, tc.wantMissing)
-			}
+			require.ElementsMatch(t, tc.wantMissing, got)
 		})
 	}
 }
@@ -560,16 +558,8 @@ func TestApplyLoopPartialBatchReturnsErrLoopExhausted(t *testing.T) {
 		}
 	}
 
-	mkSet := func(ns ...uint64) map[uint64]struct{} {
-		s := make(map[uint64]struct{}, len(ns))
-		for _, n := range ns {
-			s[n] = struct{}{}
-		}
-		return s
-	}
-
 	t.Run("partial batch, size-limit hit — exhausted (the regression case)", func(t *testing.T) {
-		got := run(mkSet(1, 2, 3, 4, 5), mkSet(1, 2, 3, 4, 5), &stopCause{kind: stopMoreWork}, 5, 200, 1)
+		got := run(blockNumberSet(1, 2, 3, 4, 5), blockNumberSet(1, 2, 3, 4, 5), &stopCause{kind: stopMoreWork}, 5, 200, 1)
 		if !got.isExhausted {
 			t.Fatalf("expected ErrLoopExhausted, got: %+v", got)
 		}
@@ -579,20 +569,20 @@ func TestApplyLoopPartialBatchReturnsErrLoopExhausted(t *testing.T) {
 	})
 
 	t.Run("full batch, max reached — clean nil", func(t *testing.T) {
-		got := run(mkSet(1, 2, 3), mkSet(1, 2, 3), &stopCause{kind: stopReachedMax}, 3, 3, 1)
+		got := run(blockNumberSet(1, 2, 3), blockNumberSet(1, 2, 3), &stopCause{kind: stopReachedMax}, 3, 3, 1)
 		if !got.isOK {
 			t.Fatalf("expected clean nil, got: %+v", got)
 		}
 	})
 
 	t.Run("missing block result fails the batch", func(t *testing.T) {
-		got := run(mkSet(1, 2, 3), mkSet(1, 2), nil, 2, 5, 1)
+		got := run(blockNumberSet(1, 2, 3), blockNumberSet(1, 2), nil, 2, 5, 1)
 		require.ErrorContains(t, got.err, "missing blockResult")
 		require.False(t, got.isExhausted)
 	})
 
 	t.Run("partial batch with single block — exhausted", func(t *testing.T) {
-		got := run(mkSet(1), mkSet(1), &stopCause{kind: stopMoreWork}, 1, 200, 1)
+		got := run(blockNumberSet(1), blockNumberSet(1), &stopCause{kind: stopMoreWork}, 1, 200, 1)
 		if !got.isExhausted {
 			t.Fatalf("expected ErrLoopExhausted, got: %+v", got)
 		}
@@ -908,30 +898,6 @@ func TestShouldMarkExhaustedAtBlock(t *testing.T) {
 	}
 }
 
-// sameSet compares two slices ignoring order. Used because
-// applyLoopMissingBlocks iterates a map; order is non-deterministic.
-func sameSet(a, b []uint64) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	seen := make(map[uint64]int, len(a))
-	for _, v := range a {
-		seen[v]++
-	}
-	for _, v := range b {
-		seen[v]--
-		if seen[v] < 0 {
-			return false
-		}
-	}
-	for _, c := range seen {
-		if c != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 // TestApplyLoopFlush_InvalidTxWritesAreEstimate pins the versionMap invariant
 // that an invalidated tx's writes flush as Estimate, not Done.
 //
@@ -1006,35 +972,27 @@ func TestApplyLoopCloseBranchSurfacesDeferredRootBeforeMissing(t *testing.T) {
 		return nil
 	}
 
-	mkSet := func(ns ...uint64) map[uint64]struct{} {
-		s := make(map[uint64]struct{}, len(ns))
-		for _, n := range ns {
-			s[n] = struct{}{}
-		}
-		return s
-	}
-
 	t.Run("deferred root + missing block — root error wins", func(t *testing.T) {
 		rootErr := fmt.Errorf("%w, block=5", ErrWrongTrieRoot)
-		err := closeBranch(rootErr, mkSet(5, 6), mkSet(5))
+		err := closeBranch(rootErr, blockNumberSet(5, 6), blockNumberSet(5))
 		require.ErrorIs(t, err, ErrWrongTrieRoot, "deferred root error must surface ahead of missing-block noise")
 		require.Equal(t, rootErr.Error(), err.Error(), "exact rootErr message must be returned — not the missing-block wrapper")
 	})
 
 	t.Run("missing block only — operational error", func(t *testing.T) {
-		err := closeBranch(nil, mkSet(5, 6), mkSet(5))
+		err := closeBranch(nil, blockNumberSet(5, 6), blockNumberSet(5))
 		require.NotErrorIs(t, err, ErrWrongTrieRoot)
 		require.Contains(t, err.Error(), "missing blockResult")
 	})
 
 	t.Run("deferred root + no missing block — root error surfaces", func(t *testing.T) {
 		rootErr := fmt.Errorf("%w, block=5", ErrWrongTrieRoot)
-		err := closeBranch(rootErr, mkSet(5), mkSet(5))
+		err := closeBranch(rootErr, blockNumberSet(5), blockNumberSet(5))
 		require.ErrorIs(t, err, ErrWrongTrieRoot)
 	})
 
 	t.Run("clean exit — nil", func(t *testing.T) {
-		require.NoError(t, closeBranch(nil, mkSet(5), mkSet(5)))
+		require.NoError(t, closeBranch(nil, blockNumberSet(5), blockNumberSet(5)))
 	})
 }
 

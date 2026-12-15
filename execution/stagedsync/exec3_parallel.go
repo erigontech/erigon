@@ -1548,9 +1548,6 @@ func (pe *parallelExecutor) closeApplyChannels() (closedOrder []string) {
 // missing, fork choice must be able to retry the same head.
 func (pe *parallelExecutor) execLoopExitCheck(ctx context.Context, reason string) error {
 	// A deliberate stop or cancellation explains any pending work.
-	if _, ok := stopCauseOf(ctx); ok {
-		return nil
-	}
 	if ctx.Err() != nil {
 		return nil
 	}
