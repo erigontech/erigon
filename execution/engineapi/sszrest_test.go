@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -23,6 +24,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -1389,13 +1391,36 @@ func TestSSZRESTPayloadWitnessOmittedWhenNotValid(t *testing.T) {
 }
 
 // A payload with more transactions than its gas limit allows is rejected without decoding its transactions, and
-// reports its parent as the latest valid ancestor when the parent is valid.
+// reports its parent as the latest valid ancestor when the parent is valid. An invalid entry still gets a null
+// latestValidHash.
 func TestSSZRESTNewPayloadRejectsExcessTransactionsBeforeDecoding(t *testing.T) {
 	const txCount = 10_000
 	to := common.Address{0x1}
-	txs := make(types.Transactions, txCount)
-	for i := range txs {
-		txs[i] = &types.LegacyTx{CommonTx: types.CommonTx{Nonce: uint64(i), To: &to, GasLimit: 21_000}}
+	blobHash := common.Hash{0x01}
+	legacy := func(i int) types.Transaction {
+		return &types.LegacyTx{CommonTx: types.CommonTx{Nonce: uint64(i), To: &to, GasLimit: 21_000}}
+	}
+	kinds := []struct {
+		name        string
+		txn         func(i int) types.Transaction
+		invalidLast bool
+	}{
+		{name: "legacy", txn: legacy},
+		{name: "blob", txn: func(i int) types.Transaction {
+			return &types.BlobTx{
+				DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{Nonce: uint64(i), To: &to, GasLimit: 21_000}},
+				BlobVersionedHashes:   []common.Hash{blobHash},
+			}
+		}},
+		{name: "frame", txn: func(i int) types.Transaction {
+			return &types.FrameTransaction{
+				Nonce:               uint64(i),
+				SenderAddress:       to,
+				Frames:              []types.Frame{{Mode: types.FrameSender, Limits: mdgas.MdGas{Execution: 21_000}}},
+				BlobVersionedHashes: []common.Hash{blobHash},
+			}
+		}},
+		{name: "invalid last", txn: legacy, invalidLast: true},
 	}
 	parent := makeParentHeader(100)
 	parentHash := parent.Hash()
@@ -1410,65 +1435,142 @@ func TestSSZRESTNewPayloadRejectsExcessTransactionsBeforeDecoding(t *testing.T) 
 		{"osaka", clparams.FuluVersion, 400},
 		{"amsterdam", clparams.GloasVersion, 500},
 	} {
-		for _, parentKnown := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/parent known %t", tc.fork, parentKnown), func(t *testing.T) {
-				header := makeParentHeader(tc.timestamp)
-				header.ParentHash = parentHash
-				header.UncleHash = empty.UncleHash
-				header.GasLimit = 21_000
-				header.BlobGasUsed = new(uint64)
-				header.ExcessBlobGas = new(uint64)
-				header.ParentBeaconBlockRoot = &common.Hash{}
-				if tc.version >= clparams.ElectraVersion {
-					header.RequestsHash = (types.FlatRequests{}).Hash()
-				}
-				if tc.version >= clparams.GloasVersion {
-					balHash := empty.BlockAccessListHash
-					header.BlockAccessListHash = &balHash
-					header.SlotNumber = new(uint64)
-				}
-				block := types.NewBlock(header, txs, nil, nil, types.Withdrawals{}, nil)
-				payload, err := engine_types.ExecutionPayloadFromBlock(block)
-				require.NoError(t, err)
-				payload.SSZVersion = tc.version
-				if tc.version >= clparams.GloasVersion {
-					payload.BlockAccessList = &hexutil.Bytes{0xc0}
-				}
-				body, err := encodeNewPayloadEnvelope(tc.version, payload, common.Hash{}, nil)
-				require.NoError(t, err)
-				stub := &stubExecutionModule{
-					isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
-						return parentKnown && hash == parentHash, nil
-					},
-				}
-				if parentKnown {
-					stub.getHeaderFunc = getHeaderReturning(parentHash, parent)
-				}
-				srv := newBlobValidationTestServer(t, allForksConfig(), stub)
-				handler := srv.SSZRESTHandler()
-				var rec *httptest.ResponseRecorder
-				allocs := testing.AllocsPerRun(1, func() {
-					rec = httptest.NewRecorder()
-					handler.ServeHTTP(rec, newSSZRequest(t.Context(), http.MethodPost, "/engine/v1/payloads", tc.fork, body))
+		for _, kind := range kinds {
+			txs := make(types.Transactions, txCount)
+			for i := range txs {
+				txs[i] = kind.txn(i)
+			}
+			for _, parentKnown := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/parent known %t", tc.fork, kind.name, parentKnown), func(t *testing.T) {
+					header := makeParentHeader(tc.timestamp)
+					header.ParentHash = parentHash
+					header.UncleHash = empty.UncleHash
+					header.GasLimit = 21_000
+					header.BlobGasUsed = new(uint64)
+					header.ExcessBlobGas = new(uint64)
+					header.ParentBeaconBlockRoot = &common.Hash{}
+					if tc.version >= clparams.ElectraVersion {
+						header.RequestsHash = (types.FlatRequests{}).Hash()
+					}
+					if tc.version >= clparams.GloasVersion {
+						balHash := empty.BlockAccessListHash
+						header.BlockAccessListHash = &balHash
+						header.SlotNumber = new(uint64)
+					}
+					block := types.NewBlock(header, txs, nil, nil, types.Withdrawals{}, nil)
+					payload, err := engine_types.ExecutionPayloadFromBlock(block)
+					require.NoError(t, err)
+					if kind.invalidLast {
+						payload.Transactions[txCount-1] = hexutil.Bytes{types.DynamicFeeTxType, 0xc0}
+						binary := make([][]byte, txCount)
+						for i, txn := range payload.Transactions {
+							binary[i] = txn
+						}
+						h := block.Header()
+						h.TxHash = types.DeriveSha(types.BinaryTransactions(binary))
+						payload.BlockHash = types.RlpHash(h)
+					}
+					payload.SSZVersion = tc.version
+					if tc.version >= clparams.GloasVersion {
+						payload.BlockAccessList = &hexutil.Bytes{0xc0}
+					}
+					body, err := encodeNewPayloadEnvelope(tc.version, payload, common.Hash{}, nil)
+					require.NoError(t, err)
+					stub := &stubExecutionModule{
+						isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
+							return parentKnown && hash == parentHash, nil
+						},
+					}
+					if parentKnown {
+						stub.getHeaderFunc = getHeaderReturning(parentHash, parent)
+					}
+					srv := newBlobValidationTestServer(t, allForksConfig(), stub)
+					handler := srv.SSZRESTHandler()
+					var rec *httptest.ResponseRecorder
+					allocs := testing.AllocsPerRun(1, func() {
+						rec = httptest.NewRecorder()
+						handler.ServeHTTP(rec, newSSZRequest(t.Context(), http.MethodPost, "/engine/v1/payloads", tc.fork, body))
+					})
+					t.Logf("allocations: %.0f", allocs)
+					require.Equal(t, http.StatusOK, rec.Code)
+					var status engine_types.PayloadStatus
+					require.NoError(t, status.DecodeSSZ(rec.Body.Bytes(), 0))
+					require.Equal(t, engine_types.InvalidStatus, status.Status)
+					switch {
+					case kind.invalidLast:
+						require.ErrorContains(t, status.ValidationError.Error(), "rlp: end of list")
+						require.Nil(t, status.LatestValidHash)
+					case parentKnown:
+						require.ErrorContains(t, status.ValidationError.Error(), "gas limit reached: 10000 transactions")
+						require.Equal(t, &parentHash, status.LatestValidHash)
+					default:
+						require.ErrorContains(t, status.ValidationError.Error(), "gas limit reached: 10000 transactions")
+						require.Nil(t, status.LatestValidHash)
+					}
+					require.Less(t, allocs, float64(txCount/10), "rejected payload must not allocate transaction objects")
 				})
-				require.Equal(t, http.StatusOK, rec.Code)
-				var status engine_types.PayloadStatus
-				require.NoError(t, status.DecodeSSZ(rec.Body.Bytes(), 0))
-				require.Equal(t, engine_types.InvalidStatus, status.Status)
-				require.ErrorContains(t, status.ValidationError.Error(), "gas limit reached: 10000 transactions")
-				if parentKnown {
-					require.Equal(t, &parentHash, status.LatestValidHash)
-				} else {
-					require.Nil(t, status.LatestValidHash)
-				}
-				require.Less(t, allocs, float64(txCount/10), "rejected payload must not allocate transaction objects")
-			})
+			}
 		}
 	}
 }
 
-// An Amsterdam payload with too many transactions still has its block access list validated against the
-// transaction count before the parent is reported.
+// Decoding a frame transaction allocates far more than its encoding for its signatures, so a payload with more
+// transactions than its gas limit allows must not decode them.
+func TestSSZRESTNewPayloadExcessTransactionsBoundsFrameSignatureMemory(t *testing.T) {
+	const signatures = 200_000
+	to := common.Address{0x1}
+	parent := makeParentHeader(100)
+	parentHash := parent.Hash()
+	txs := types.Transactions{
+		&types.LegacyTx{CommonTx: types.CommonTx{To: &to, GasLimit: 21_000}},
+		&types.LegacyTx{CommonTx: types.CommonTx{Nonce: 1, To: &to, GasLimit: 21_000}},
+		&types.FrameTransaction{
+			SenderAddress: to,
+			Frames:        []types.Frame{{Mode: types.FrameSender, Limits: mdgas.MdGas{Execution: 21_000}}},
+			Signatures:    make([]types.FrameSignature, signatures),
+		},
+	}
+	header := makeParentHeader(200)
+	header.ParentHash = parentHash
+	header.UncleHash = empty.UncleHash
+	header.GasLimit = 21_000
+	header.BlobGasUsed = new(uint64)
+	header.ExcessBlobGas = new(uint64)
+	header.ParentBeaconBlockRoot = &common.Hash{}
+	block := types.NewBlock(header, txs, nil, nil, types.Withdrawals{}, nil)
+	payload, err := engine_types.ExecutionPayloadFromBlock(block)
+	require.NoError(t, err)
+	payload.SSZVersion = clparams.DenebVersion
+	body, err := encodeNewPayloadEnvelope(clparams.DenebVersion, payload, common.Hash{}, nil)
+	require.NoError(t, err)
+	stub := &stubExecutionModule{
+		getHeaderFunc: getHeaderReturning(parentHash, parent),
+		isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
+			return hash == parentHash, nil
+		},
+	}
+	handler := newBlobValidationTestServer(t, allForksConfig(), stub).SSZRESTHandler()
+
+	rec := httptest.NewRecorder()
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	handler.ServeHTTP(rec, newSSZRequest(t.Context(), http.MethodPost, "/engine/v1/payloads", "cancun", body))
+	runtime.ReadMemStats(&after)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	t.Logf("request body %d bytes, allocated %d bytes", len(body), allocated)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var status engine_types.PayloadStatus
+	require.NoError(t, status.DecodeSSZ(rec.Body.Bytes(), 0))
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, &parentHash, status.LatestValidHash)
+	// Reading and decoding the request copies it a few times; decoding the signatures takes over 50 times its size.
+	require.Less(t, allocated, uint64(8*len(body)), "rejected payload must not decode its frame signatures")
+}
+
+// An Amsterdam payload with too many transactions reports its parent only when its block access list is valid, or
+// fails only the item limit of its gas limit.
 func TestSSZRESTNewPayloadExcessTransactionsValidatesBlockAccessList(t *testing.T) {
 	const txCount = 3
 	to := common.Address{0x1}
@@ -1478,53 +1580,96 @@ func TestSSZRESTNewPayloadExcessTransactionsValidatesBlockAccessList(t *testing.
 	}
 	parent := makeParentHeader(100)
 	parentHash := parent.Hash()
-	// A slot both read and changed decodes but fails ValidateForBlock.
-	sidecar := types.NewBlockAccessListSidecar(types.BlockAccessList{{
-		Address: common.Address{0x2},
-		StorageChanges: []types.SlotChanges{{
-			Slot:    accounts.InternKey(common.Hash{0x1}),
-			Changes: []*types.StorageChange{{Index: 1}},
-		}},
-		StorageReads: []common.Hash{{0x1}},
-	}})
-	balBytes, err := sidecar.Bytes()
-	require.NoError(t, err)
-	balHash, err := sidecar.Hash()
-	require.NoError(t, err)
-
-	header := makeParentHeader(500)
-	header.ParentHash = parentHash
-	header.UncleHash = empty.UncleHash
-	header.GasLimit = 21_000
-	header.BlobGasUsed = new(uint64)
-	header.ExcessBlobGas = new(uint64)
-	header.ParentBeaconBlockRoot = &common.Hash{}
-	header.RequestsHash = (types.FlatRequests{}).Hash()
-	header.BlockAccessListHash = &balHash
-	header.SlotNumber = new(uint64)
-	block := types.NewBlock(header, txs, nil, nil, types.Withdrawals{}, nil)
-	payload, err := engine_types.ExecutionPayloadFromBlock(block)
-	require.NoError(t, err)
-	payload.SSZVersion = clparams.GloasVersion
-	bal := hexutil.Bytes(balBytes)
-	payload.BlockAccessList = &bal
-	body, err := encodeNewPayloadEnvelope(clparams.GloasVersion, payload, common.Hash{}, nil)
-	require.NoError(t, err)
-	stub := &stubExecutionModule{
-		getHeaderFunc: getHeaderReturning(parentHash, parent),
-		isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
-			return hash == parentHash, nil
-		},
+	twoTransactions := 2 * mdgas.MinTxBlockGas(true, true, true) // the third transaction exceeds the gas limit
+	encode := func(t *testing.T, bal types.BlockAccessList) hexutil.Bytes {
+		raw, err := types.EncodeBlockAccessListBytes(bal)
+		require.NoError(t, err)
+		return raw
 	}
-	srv := newBlobValidationTestServer(t, allForksConfig(), stub)
-	rec := httptest.NewRecorder()
-	srv.SSZRESTHandler().ServeHTTP(rec, newSSZRequest(t.Context(), http.MethodPost, "/engine/v1/payloads", "amsterdam", body))
-	require.Equal(t, http.StatusOK, rec.Code)
-	var status engine_types.PayloadStatus
-	require.NoError(t, status.DecodeSSZ(rec.Body.Bytes(), 0))
-	require.Equal(t, engine_types.InvalidStatus, status.Status)
-	require.ErrorContains(t, status.ValidationError.Error(), types.ErrInvalidBlockAccessList.Error())
-	require.Nil(t, status.LatestValidHash)
+	balance := func(address byte, index uint32) types.AccountChanges {
+		return types.AccountChanges{Address: common.Address{address}, BalanceChanges: []*types.BalanceChange{{Index: index, Value: *uint256.NewInt(1)}}}
+	}
+
+	for _, test := range []struct {
+		name            string
+		gasLimit        uint64
+		bal             types.BlockAccessList
+		wantErr         string
+		wantLatestValid bool
+	}{
+		{
+			// A slot both read and changed decodes but fails ValidateForBlock.
+			name:     "slot read and changed",
+			gasLimit: twoTransactions,
+			bal: types.BlockAccessList{{
+				Address: common.Address{0x2},
+				StorageChanges: []types.SlotChanges{{
+					Slot:    accounts.InternKey(common.Hash{0x1}),
+					Changes: []*types.StorageChange{{Index: 1}},
+				}},
+				StorageReads: []common.Hash{{0x1}},
+			}},
+			wantErr: types.ErrInvalidBlockAccessList.Error(),
+		},
+		{name: "change at the last transaction index", gasLimit: twoTransactions, bal: types.BlockAccessList{balance(0x2, txCount-1)}, wantErr: "gas limit reached", wantLatestValid: true},
+		{name: "over the item limit only", gasLimit: 1, bal: types.BlockAccessList{balance(0x2, txCount-1), balance(0x3, txCount+1)}, wantErr: "gas limit reached", wantLatestValid: true},
+		{name: "over the item limit and unordered", gasLimit: 1, bal: types.BlockAccessList{balance(0x3, 1), balance(0x2, 1)}, wantErr: "account addresses must be strictly increasing"},
+		{name: "over the item limit and past the post-execution index", gasLimit: 1, bal: types.BlockAccessList{balance(0x2, txCount+2)}, wantErr: "exceeds len(transactions)+1"},
+		{
+			name:     "over the item limit with a slot read and changed",
+			gasLimit: 1,
+			bal: types.BlockAccessList{{
+				Address: common.Address{0x2},
+				StorageChanges: []types.SlotChanges{{
+					Slot:    accounts.InternKey(common.Hash{0x1}),
+					Changes: []*types.StorageChange{{Index: 1}},
+				}},
+				StorageReads: []common.Hash{{0x1}},
+			}},
+			wantErr: "in both changes and reads",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			balBytes := encode(t, test.bal)
+			balHash := crypto.Keccak256Hash(balBytes)
+			header := makeParentHeader(500)
+			header.ParentHash = parentHash
+			header.UncleHash = empty.UncleHash
+			header.GasLimit = test.gasLimit
+			header.BlobGasUsed = new(uint64)
+			header.ExcessBlobGas = new(uint64)
+			header.ParentBeaconBlockRoot = &common.Hash{}
+			header.RequestsHash = (types.FlatRequests{}).Hash()
+			header.BlockAccessListHash = &balHash
+			header.SlotNumber = new(uint64)
+			block := types.NewBlock(header, txs, nil, nil, types.Withdrawals{}, nil)
+			payload, err := engine_types.ExecutionPayloadFromBlock(block)
+			require.NoError(t, err)
+			payload.SSZVersion = clparams.GloasVersion
+			payload.BlockAccessList = &balBytes
+			body, err := encodeNewPayloadEnvelope(clparams.GloasVersion, payload, common.Hash{}, nil)
+			require.NoError(t, err)
+			stub := &stubExecutionModule{
+				getHeaderFunc: getHeaderReturning(parentHash, parent),
+				isCanonicalHashFunc: func(_ context.Context, hash common.Hash) (bool, error) {
+					return hash == parentHash, nil
+				},
+			}
+			srv := newBlobValidationTestServer(t, allForksConfig(), stub)
+			rec := httptest.NewRecorder()
+			srv.SSZRESTHandler().ServeHTTP(rec, newSSZRequest(t.Context(), http.MethodPost, "/engine/v1/payloads", "amsterdam", body))
+			require.Equal(t, http.StatusOK, rec.Code)
+			var status engine_types.PayloadStatus
+			require.NoError(t, status.DecodeSSZ(rec.Body.Bytes(), 0))
+			require.Equal(t, engine_types.InvalidStatus, status.Status)
+			require.ErrorContains(t, status.ValidationError.Error(), test.wantErr)
+			if test.wantLatestValid {
+				require.Equal(t, &parentHash, status.LatestValidHash)
+			} else {
+				require.Nil(t, status.LatestValidHash)
+			}
+		})
+	}
 }
 
 func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
