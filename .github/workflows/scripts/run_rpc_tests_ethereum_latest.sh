@@ -39,10 +39,11 @@ DISABLED_TEST_LIST=(
    erigon_
    eth_callBundle
    eth_fillTransaction/test_13.json # Geth returns -32000 for differing data/input, Erigon -32602 (invalid params)
-   # Erigon applies the EIP-7825 gas cap in eth_simulateV1 with validation since #27444 (ethereum/execution-apis#1066).
-   # Geth does the same since ethereum/go-ethereum#36337, merged after v1.17.11 and not released yet.
-   # Re-enable once the reference system runs a version with this fix (new geth release).
-   eth_simulateV1/test_37.json
+   # A call without gas gets a different gas than in geth v1.17.11, so the transaction and block hashes differ:
+   # with validation, the EIP-7825 gas cap since #27444 (ethereum/go-ethereum#36337); without validation,
+   # the 200M --rpc.gascap since #27707 (ethereum/go-ethereum#36372). Both geth changes are merged after v1.17.11.
+   # Re-enable once the reference system runs a version with these changes (new geth release).
+   eth_simulateV1
    ots_
    parity_
    trace_
