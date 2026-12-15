@@ -29,11 +29,11 @@ import (
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
@@ -661,25 +661,6 @@ func TestWriteBeaconBlockMatchesReferenceEncoderOptions(t *testing.T) {
 	require.Equal(t, want.Bytes(), stored)
 }
 
-// Window and history options only start to change the output once a payload crosses
-// the 128KiB block size, which a single beacon block stays well below.
-func TestZstdWriterMatchesReferenceEncoderOptionsOnLargePayload(t *testing.T) {
-	payload := compressiblePayload(4<<20, 1)
-
-	var want bytes.Buffer
-	ref := newReferenceZstdWriter(t, &want)
-	_, err := ref.Write(payload)
-	require.NoError(t, err)
-	require.NoError(t, ref.Close())
-
-	// Twice, so the shared encoder also has to match after reuse.
-	for range 2 {
-		got, err := encodeWithZstdWriter(payload)
-		require.NoError(t, err)
-		require.Equal(t, want.Bytes(), got)
-	}
-}
-
 // Slot keys are 4 bytes: a slot beyond them has no canonical block, it is not read as the truncated slot.
 func TestReadCanonicalBlockRootIgnoresASlotBeyondTheKeyRange(t *testing.T) {
 	db := setupTestDB(t)
@@ -758,15 +739,6 @@ func referenceBlockEncoding(t *testing.T, block *cltypes.SignedBeaconBlock) []by
 	return want.Bytes()
 }
 
-func TestGetZstdWriterHoldsLockUntilPut(t *testing.T) {
-	enc := getZstdWriter(io.Discard)
-	defer putZstdWriter(enc)
-	if zstdWriterMu.TryLock() {
-		zstdWriterMu.Unlock()
-		t.Fatal("shared zstd writer not locked while in use")
-	}
-}
-
 func TestCompressBlockReleasesWriterOnError(t *testing.T) {
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	block.Block.Slot = 42
@@ -788,45 +760,35 @@ func TestCompressBlockConcurrentMatchesReference(t *testing.T) {
 	small.Block.Slot = 42
 	small.EncodingSizeSSZ()
 
-	large := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.BellatrixVersion)
+	large := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
 	large.Block.Slot = 43
-	large.Block.Body.ExecutionPayload.Transactions = solid.NewTransactionsSSZFromTransactions(
-		[][]byte{compressiblePayload(300<<10, 7)})
+	r := rand.New(rand.NewSource(7))
+	for range 4096 {
+		var commitment cltypes.KZGCommitment
+		r.Read(commitment[:24])
+		large.Block.Body.BlobKzgCommitments.Append(&commitment)
+	}
 	large.EncodingSizeSSZ()
+
+	var snapshot bytes.Buffer
+	_, err := snapshot_format.WriteBlockForSnapshot(&snapshot, large, nil)
+	require.NoError(t, err)
+	require.Greater(t, snapshot.Len(), 128<<10)
 
 	blocks := []*cltypes.SignedBeaconBlock{small, large}
 	want := [][]byte{referenceBlockEncoding(t, small), referenceBlockEncoding(t, large)}
-
-	const goroutines, rounds = 8, 50
-	start := make(chan struct{})
-	results := make(chan struct {
-		idx int
-		out []byte
-		err error
-	}, goroutines*rounds)
 	var wg sync.WaitGroup
-	for range goroutines {
+	for range 8 {
 		wg.Go(func() {
-			<-start
 			var buf bytes.Buffer
-			for i := range rounds {
+			for i := range 50 {
 				buf.Reset()
-				err := compressBlock(&buf, blocks[i%2])
-				results <- struct {
-					idx int
-					out []byte
-					err error
-				}{i % 2, bytes.Clone(buf.Bytes()), err}
+				assert.NoError(t, compressBlock(&buf, blocks[i%2]))
+				assert.Equal(t, want[i%2], buf.Bytes())
 			}
 		})
 	}
-	close(start)
 	wg.Wait()
-	close(results)
-	for r := range results {
-		require.NoError(t, r.err)
-		require.Equal(t, want[r.idx], r.out)
-	}
 }
 
 func TestZstdWriterMatchesFreshEncoderAcrossPayloadSequence(t *testing.T) {

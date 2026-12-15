@@ -39,26 +39,17 @@ import (
 // Encoder options must not change the output: these bytes are copied verbatim into
 // the caplin .seg files.
 var (
-	zstdWriterMu sync.Mutex
-	zstdWriter   = sync.OnceValue(newZstdWriter)
-)
-
-func newZstdWriter() *zstd.Encoder {
-	encoder, err := zstd.NewWriter(nil,
+	zstdWriterMu  sync.Mutex
+	zstdWriter, _ = zstd.NewWriter(nil,
 		zstd.WithEncoderLevel(zstd.SpeedBetterCompression),
 		zstd.WithLowerEncoderMem(true))
-	if err != nil {
-		panic(err)
-	}
-	return encoder
-}
+)
 
 // getZstdWriter returns the shared encoder writing to w. Release with putZstdWriter.
 func getZstdWriter(w io.Writer) *zstd.Encoder {
-	encoder := zstdWriter()
 	zstdWriterMu.Lock()
-	encoder.Reset(w)
-	return encoder
+	zstdWriter.Reset(w)
+	return zstdWriter
 }
 
 func putZstdWriter(v *zstd.Encoder) {
