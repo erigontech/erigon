@@ -146,8 +146,7 @@ registry=$(env_value "$deployments" EEZ_REGISTRY_ADDRESS)
 deploy_block=$(env_value "$deployments" EEZ_REGISTRY_DEPLOY_BLOCK)
 rollup_id=$(env_value "$deployments" EEZ_ROLLUP_ID)
 manager=$(env_value "$deployments" EEZ_ROLLUP_MANAGER_ADDRESS)
-bridge=$(env_value "$deployments" EEZ_L1_BRIDGE_SENDER)
-receiver=$(env_value "$deployments" EEZ_L2_BRIDGE_RECEIVER)
+bridge=$(env_value "$deployments" EEZ_L1_BRIDGE_ADDRESS)
 eezl2=$(env_value "$deployments" EEZL2_ADDRESS)
 ps1=$(env_value "$deployments" EEZ_PROOF_SYSTEM)
 att1=$(env_value "$deployments" EEZ_ATTESTER_ADDRESS)
@@ -307,13 +306,14 @@ log "settled past $target: $(block "$ERIGON_RPC" safe)"
 
 log "inbound: bridge deposit through the L1 front"
 deposit=10000000000000000
-before=$(balance "$ERIGON_RPC" "$receiver")
-raw=$(cast mktx --rpc-url "$L1" --private-key "$user_key" --gas-limit 600000 --value "$deposit" "$bridge" 'bridge()')
+receiver=0x$(openssl rand -hex 20)
+raw=$(cast mktx --rpc-url "$L1" --private-key "$user_key" --gas-limit 600000 --value "$deposit" \
+	"$bridge" 'bridgeEther(uint64,address)' "$rollup_id" "$receiver")
 in_hash=$(rpc "$L1_FRONT" eth_sendRawTransaction "[\"$raw\"]" | jq -r '.result // empty') || in_hash=
 [ -n "$in_hash" ] || fail "L1 front refused the deposit"
 until_true 300 receipt_ok "$L1" "$in_hash" || fail "deposit $in_hash not executed on L1"
 after=$(balance "$ERIGON_RPC" "$receiver")
-[ "$after" = "$((before + deposit))" ] || fail "receiver balance $after, expected $((before + deposit))"
+[ "$after" = "$deposit" ] || fail "receiver balance $after, expected $deposit"
 
 log "outbound: withdrawal through the L2 front"
 recipient=0x$(openssl rand -hex 20)

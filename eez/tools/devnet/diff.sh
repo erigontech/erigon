@@ -84,7 +84,7 @@ stop_erigon() {
 }
 trap stop_erigon EXIT
 
-# A wave that fails leaves fewer effects to compare; the 0x76 count below
+# A wave that fails leaves fewer effects to compare; the 0x45 count below
 # catches a run without any.
 wave() {
 	log "wave $1"
@@ -185,11 +185,11 @@ grep -qx "no difference" "$OUT/diff.txt" || { cat "$OUT/diff.txt"; fail "blocks 
 
 system_txs=0
 for n in $(seq 0 "$safe"); do
-	k=$(rpc "$ERIGON_RPC" eth_getBlockByNumber "[\"$(hex "$n")\",true]" | jq '[.result.transactions[] | select(.type == "0x76")] | length')
+	k=$(rpc "$ERIGON_RPC" eth_getBlockByNumber "[\"$(hex "$n")\",true]" | jq '[.result.transactions[] | select(.type == "0x45")] | length')
 	system_txs=$((system_txs + k))
 done
-[ "$system_txs" -gt 0 ] || fail "no 0x76 transaction up to safe"
-log "pass: blocks 0..$safe identical, $system_txs 0x76 transactions"
+[ "$system_txs" -gt 0 ] || fail "no 0x45 transaction up to safe"
+log "pass: blocks 0..$safe identical, $system_txs 0x45 transactions"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-	echo "Erigon equals eez-rollup0 over L2 blocks 0..$safe ($system_txs type-0x76 transactions)." >> "$GITHUB_STEP_SUMMARY"
+	echo "Erigon equals eez-rollup0 over L2 blocks 0..$safe ($system_txs type-0x45 transactions)." >> "$GITHUB_STEP_SUMMARY"
 fi
