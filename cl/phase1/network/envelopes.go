@@ -38,39 +38,6 @@ var (
 
 type EnvelopeValidator func(*cltypes.SignedExecutionPayloadEnvelope) error
 
-// RequestEnvelopesFrantically requests execution payload envelopes from the network for the given beacon block roots.
-// It first tries by-root, then falls back to by-range using the slot range of fullBlocks.
-// Envelopes that fail validation are dropped and requested again within the batch deadline.
-// With banPeer, a peer is banned for a complete invalid response (rpc.ErrInvalidResponse, not incomplete), or for an envelope
-// that fails the validator with cltypes.ErrEnvelopeBidMismatch or eth2.ErrInvalidEnvelopeSignature. A payload hash mismatch does not ban.
-// EMPTY blocks will not have envelopes on the network, so timeout is non-fatal.
-// Returns a map of beacon block root -> envelope for all received envelopes.
-func RequestEnvelopesFrantically(
-	ctx context.Context,
-	r *rpc.BeaconRpcP2P,
-	roots [][32]byte,
-	validate EnvelopeValidator,
-	banPeer func(context.Context, string),
-	fullBlocks ...*cltypes.SignedBeaconBlock,
-) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
-	return requestEnvelopesFrantically(ctx, r, roots, validate, banPeer, nil, fullBlocks)
-}
-
-// RequestEnvelopesFranticallyAttributed is RequestEnvelopesFrantically that also returns, per root,
-// the peer whose accepted envelope it is. Envelopes that were not accepted from a peer have no entry.
-func RequestEnvelopesFranticallyAttributed(
-	ctx context.Context,
-	r *rpc.BeaconRpcP2P,
-	roots [][32]byte,
-	validate EnvelopeValidator,
-	banPeer func(context.Context, string),
-	fullBlocks ...*cltypes.SignedBeaconBlock,
-) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, map[common.Hash]string, error) {
-	servedBy := make(map[common.Hash]string, len(roots))
-	envelopes, err := requestEnvelopesFrantically(ctx, r, roots, validate, banPeer, servedBy, fullBlocks)
-	return envelopes, servedBy, err
-}
-
 // BanOnce returns ban limited to one call per peer. It is not safe for concurrent use.
 func BanOnce(ban func(context.Context, string)) func(context.Context, string) {
 	var banned map[string]struct{}
@@ -86,15 +53,22 @@ func BanOnce(ban func(context.Context, string)) func(context.Context, string) {
 	}
 }
 
-func requestEnvelopesFrantically(
+// RequestEnvelopesFrantically requests execution payload envelopes from the network for the given beacon block roots.
+// It first tries by-root, then falls back to by-range using the slot range of fullBlocks.
+// Envelopes that fail validation are dropped and requested again within the batch deadline.
+// With banPeer, a peer is banned for a complete invalid response (rpc.ErrInvalidResponse, not incomplete), or for an envelope
+// that fails the validator with cltypes.ErrEnvelopeBidMismatch or eth2.ErrInvalidEnvelopeSignature. A payload hash mismatch does not ban.
+// EMPTY blocks will not have envelopes on the network, so timeout is non-fatal.
+// Returns a map of beacon block root -> envelope for all received envelopes, and a map of root -> first peer whose accepted envelope it is.
+func RequestEnvelopesFrantically(
 	ctx context.Context,
 	r *rpc.BeaconRpcP2P,
 	roots [][32]byte,
 	validate EnvelopeValidator,
 	banPeer func(context.Context, string),
-	servedBy map[common.Hash]string,
-	fullBlocks []*cltypes.SignedBeaconBlock,
-) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
+	fullBlocks ...*cltypes.SignedBeaconBlock,
+) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, map[common.Hash]string, error) {
+	servedBy := make(map[common.Hash]string, len(roots))
 	requestCtx, cancelRequests := context.WithTimeout(ctx, requestEnvelopeBatchExpiration)
 	defer cancelRequests()
 
@@ -117,15 +91,15 @@ func requestEnvelopesFrantically(
 	byRangeAttempted := false
 	for len(needed) > 0 {
 		if err := ctx.Err(); err != nil {
-			return received, err
+			return received, servedBy, err
 		}
 		select {
 		case <-requestCtx.Done():
 			if err := ctx.Err(); err != nil {
-				return received, err
+				return received, servedBy, err
 			}
 			log.Debug("RequestEnvelopesFrantically: timeout, some envelopes not received", "missing", len(needed))
-			return received, nil
+			return received, servedBy, nil
 		default:
 		}
 
@@ -169,7 +143,7 @@ func requestEnvelopesFrantically(
 			waitForEnvelopeRetry(requestCtx)
 		}
 	}
-	return received, nil
+	return received, servedBy, nil
 }
 
 // FetchEnvelopeByRoot requests one envelope by block root. Bans follow RequestEnvelopesFrantically: the block validator checks
@@ -184,7 +158,7 @@ func FetchEnvelopeByRoot(
 	validate EnvelopeValidator,
 ) (*cltypes.SignedExecutionPayloadEnvelope, error) {
 	validateBlock := NewEnvelopeBlockValidator(beaconCfg, blockByRoot)
-	envelopes, err := RequestEnvelopesFrantically(ctx, r, [][32]byte{root}, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+	envelopes, _, err := RequestEnvelopesFrantically(ctx, r, [][32]byte{root}, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
 		if err := validateBlock(envelope); err != nil {
 			return err
 		}
@@ -254,9 +228,7 @@ func acceptEnvelopeResponsesWithValidator(
 		}
 		if _, ok := received[env.Message.BeaconBlockRoot]; !ok {
 			received[env.Message.BeaconBlockRoot] = env
-			if servedBy != nil {
-				servedBy[env.Message.BeaconBlockRoot] = pid
-			}
+			servedBy[env.Message.BeaconBlockRoot] = pid
 		}
 	}
 	if rejected && banPeer != nil && pid != "" {

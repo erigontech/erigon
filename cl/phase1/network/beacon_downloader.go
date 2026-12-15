@@ -782,7 +782,7 @@ func (f *ForwardBeaconDownloader) fetchGloasEnvelopes(
 	// P2P failed for blocks that came from the beacon API, so skip its long envelope timeout.
 	if pid != "http-fallback" || f.httpFallbackURL == "" {
 		var envErr error
-		envelopes, servedBy, envErr = RequestEnvelopesFranticallyAttributed(
+		envelopes, servedBy, envErr = RequestEnvelopesFrantically(
 			p2pCtx,
 			f.rpc,
 			fullRoots,

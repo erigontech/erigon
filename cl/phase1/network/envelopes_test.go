@@ -124,7 +124,7 @@ func TestRequestEnvelopesFranticallyCancelsBlockedRequestWhenBatchExpires(t *tes
 
 		done := make(chan error, 1)
 		go func() {
-			_, err := RequestEnvelopesFrantically(ctx, rpcClient, [][32]byte{{1}}, NewEnvelopeBlockValidator(cfg, blockLookup(nil)), nil)
+			_, _, err := RequestEnvelopesFrantically(ctx, rpcClient, [][32]byte{{1}}, NewEnvelopeBlockValidator(cfg, blockLookup(nil)), nil)
 			done <- err
 		}()
 
@@ -154,7 +154,7 @@ func TestRequestEnvelopesFranticallyReturnsCallerCancellation(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := RequestEnvelopesFrantically(ctx, rpcClient, [][32]byte{{1}}, NewEnvelopeBlockValidator(cfg, blockLookup(nil)), nil)
+		_, _, err := RequestEnvelopesFrantically(ctx, rpcClient, [][32]byte{{1}}, NewEnvelopeBlockValidator(cfg, blockLookup(nil)), nil)
 		done <- err
 	}()
 
@@ -197,7 +197,7 @@ func TestRequestEnvelopesFranticallyInterruptsRetryDelay(t *testing.T) {
 				var bans atomic.Int32
 				done := make(chan error, 1)
 				go func() {
-					_, err := RequestEnvelopesFrantically(ctx, rpcClient, [][32]byte{{1}}, NewEnvelopeBlockValidator(cfg, blockLookup(nil)), func(context.Context, string) { bans.Add(1) })
+					_, _, err := RequestEnvelopesFrantically(ctx, rpcClient, [][32]byte{{1}}, NewEnvelopeBlockValidator(cfg, blockLookup(nil)), func(context.Context, string) { bans.Add(1) })
 					done <- err
 				}()
 				select {
@@ -233,7 +233,7 @@ func TestRequestEnvelopesFranticallyReservesTimeForRangeFallback(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			_, err := RequestEnvelopesFrantically(ctx, rpcClient, [][32]byte{root}, NewEnvelopeBlockValidator(cfg, blockLookup([]*cltypes.SignedBeaconBlock{block})), nil, block)
+			_, _, err := RequestEnvelopesFrantically(ctx, rpcClient, [][32]byte{root}, NewEnvelopeBlockValidator(cfg, blockLookup([]*cltypes.SignedBeaconBlock{block})), nil, block)
 			done <- err
 		}()
 
@@ -274,7 +274,7 @@ func TestRequestEnvelopesFranticallyBoundsRangeFallbackAttempt(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			_, err := RequestEnvelopesFrantically(ctx, rpcClient, [][32]byte{root}, NewEnvelopeBlockValidator(cfg, blockLookup([]*cltypes.SignedBeaconBlock{block})), nil, block)
+			_, _, err := RequestEnvelopesFrantically(ctx, rpcClient, [][32]byte{root}, NewEnvelopeBlockValidator(cfg, blockLookup([]*cltypes.SignedBeaconBlock{block})), nil, block)
 			done <- err
 		}()
 
@@ -393,7 +393,7 @@ func TestRequestEnvelopesFranticallyRetriesMalformedResponseWithoutBan(t *testin
 				}
 				client := rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock)
 				roots := [][32]byte{envelope.Message.BeaconBlockRoot}
-				received, err := RequestEnvelopesFrantically(t.Context(), client, roots, NewEnvelopeBlockValidator(cfg, blockLookup([]*cltypes.SignedBeaconBlock{block})), client.BanPeerForInvalidData, block)
+				received, _, err := RequestEnvelopesFrantically(t.Context(), client, roots, NewEnvelopeBlockValidator(cfg, blockLookup([]*cltypes.SignedBeaconBlock{block})), client.BanPeerForInvalidData, block)
 				require.NoError(t, err)
 				require.True(t, sentinel.sentMalformed)
 				require.Equal(t, 1, sentinel.validRequests)
@@ -686,7 +686,7 @@ func TestAcceptEnvelopeResponsesKeepsOnlyRequestedRoots(t *testing.T) {
 		nil,
 		{},
 		{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: unsolicitedRoot}},
-	}, nil, requestedRoots, received, nil, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+	}, nil, requestedRoots, received, map[common.Hash]string{}, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
 		require.Same(t, requestedEnvelope, envelope)
 		return nil
 	}, "peer", func(pid string) { t.Errorf("unexpected ban of %s", pid) })
@@ -708,7 +708,7 @@ func TestAcceptEnvelopeResponsesKeepsFirstValidEnvelope(t *testing.T) {
 		nil,
 		map[common.Hash]struct{}{root: {}},
 		received,
-		nil,
+		map[common.Hash]string{},
 		func(*cltypes.SignedExecutionPayloadEnvelope) error { return nil },
 		"",
 		nil,
@@ -731,7 +731,7 @@ func TestAcceptEnvelopeResponsesBansInvalidDuplicate(t *testing.T) {
 		nil,
 		map[common.Hash]struct{}{root: {}},
 		received,
-		nil,
+		map[common.Hash]string{},
 		func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
 			if envelope.Signature != valid.Signature {
 				return fmt.Errorf("%w: duplicate", eth2.ErrInvalidEnvelopeSignature)
@@ -773,7 +773,7 @@ func TestAcceptEnvelopeResponsesBansOnlyPeerInvalid(t *testing.T) {
 				nil,
 				map[common.Hash]struct{}{root: {}},
 				received,
-				nil,
+				map[common.Hash]string{},
 				tc.validate,
 				"peer",
 				func(pid string) { banned = append(banned, pid) },
@@ -810,7 +810,7 @@ func TestAcceptEnvelopeResponsesBansOnlyCompleteInvalidResponse(t *testing.T) {
 				tc.err,
 				map[common.Hash]struct{}{root: {}},
 				received,
-				nil,
+				map[common.Hash]string{},
 				failWith(nil),
 				"peer",
 				func(pid string) { banned = append(banned, pid) },
@@ -853,7 +853,7 @@ func TestRequestEnvelopesByRootRequestsChunksAfterInvalidEnvelope(t *testing.T) 
 		[][32]byte{invalidRoot, validRoot},
 		map[common.Hash]struct{}{invalidRoot: {}, validRoot: {}},
 		received,
-		nil,
+		map[common.Hash]string{},
 		func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
 			if envelope.Message.BeaconBlockRoot == invalidRoot {
 				return errors.New("invalid envelope")
@@ -879,7 +879,7 @@ func TestRequestEnvelopesByRangeRetainsValidatedPrefixOnError(t *testing.T) {
 		[]*cltypes.SignedBeaconBlock{block},
 		map[common.Hash]struct{}{requestedRoot: {}},
 		received,
-		nil,
+		map[common.Hash]string{},
 		NewEnvelopeBlockValidator(cfg, blockLookup([]*cltypes.SignedBeaconBlock{block})),
 		func(pid string) { banned = append(banned, pid) },
 	)
@@ -895,7 +895,7 @@ func TestRequestEnvelopesByRootRetainsValidatedPrefixOnError(t *testing.T) {
 	received := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{}
 	var banned []string
 	validate := NewEnvelopeBlockValidator(cfg, blockLookup([]*cltypes.SignedBeaconBlock{block}))
-	err := requestEnvelopesByRoot(context.Background(), client, [][32]byte{requestedRoot, {2}}, map[common.Hash]struct{}{requestedRoot: {}}, received, nil, validate, func(pid string) { banned = append(banned, pid) })
+	err := requestEnvelopesByRoot(context.Background(), client, [][32]byte{requestedRoot, {2}}, map[common.Hash]struct{}{requestedRoot: {}}, received, map[common.Hash]string{}, validate, func(pid string) { banned = append(banned, pid) })
 
 	require.Error(t, err)
 	require.Equal(t, []string{"mixed-response-peer"}, banned)
@@ -935,10 +935,10 @@ func TestEnvelopeRequestsBanBidMismatchBeforeTruncatedChunk(t *testing.T) {
 		request func(*rpc.BeaconRpcP2P, func(string)) error
 	}{
 		{"by root", func(c *rpc.BeaconRpcP2P, ban func(string)) error {
-			return requestEnvelopesByRoot(t.Context(), c, [][32]byte{root, nextRoot}, requested, map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{}, validate, ban)
+			return requestEnvelopesByRoot(t.Context(), c, [][32]byte{root, nextRoot}, requested, map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{}, map[common.Hash]string{}, validate, ban)
 		}},
 		{"by range", func(c *rpc.BeaconRpcP2P, ban func(string)) error {
-			requestEnvelopesByRangeWithValidator(t.Context(), c, blocks, requested, map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{}, validate, ban)
+			requestEnvelopesByRangeWithValidator(t.Context(), c, blocks, requested, map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{}, map[common.Hash]string{}, validate, ban)
 			return nil
 		}},
 	} {
@@ -973,16 +973,16 @@ func TestAcceptEnvelopeResponsesRejectsInvalidCandidateBeforeProgress(t *testing
 	var banned []string
 	banPeer := func(pid string) { banned = append(banned, pid) }
 
-	acceptEnvelopeResponsesWithValidator([]*cltypes.SignedExecutionPayloadEnvelope{invalid}, nil, requested, received, nil, validate, "invalid-peer", banPeer)
+	acceptEnvelopeResponsesWithValidator([]*cltypes.SignedExecutionPayloadEnvelope{invalid}, nil, requested, received, map[common.Hash]string{}, validate, "invalid-peer", banPeer)
 	require.Equal(t, [][32]byte{root}, filterReceived([][32]byte{root}, received))
 	require.Equal(t, []string{"invalid-peer"}, banned)
 
-	acceptEnvelopeResponsesWithValidator([]*cltypes.SignedExecutionPayloadEnvelope{valid}, nil, requested, received, nil, validate, "valid-peer", banPeer)
+	acceptEnvelopeResponsesWithValidator([]*cltypes.SignedExecutionPayloadEnvelope{valid}, nil, requested, received, map[common.Hash]string{}, validate, "valid-peer", banPeer)
 	require.Same(t, valid, received[root])
 	require.Equal(t, []string{"invalid-peer"}, banned)
 
 	delete(received, root)
-	acceptEnvelopeResponsesWithValidator([]*cltypes.SignedExecutionPayloadEnvelope{valid, invalid, invalid}, rpc.ErrInvalidResponse, requested, received, nil, validate, "mixed-peer", banPeer)
+	acceptEnvelopeResponsesWithValidator([]*cltypes.SignedExecutionPayloadEnvelope{valid, invalid, invalid}, rpc.ErrInvalidResponse, requested, received, map[common.Hash]string{}, validate, "mixed-peer", banPeer)
 	require.Same(t, valid, received[root])
 	require.Equal(t, []string{"invalid-peer", "mixed-peer"}, banned)
 }
@@ -997,7 +997,7 @@ func TestRequestEnvelopesByRangeDropsInvalidCandidate(t *testing.T) {
 		[]*cltypes.SignedBeaconBlock{block},
 		map[common.Hash]struct{}{requestedRoot: {}},
 		received,
-		nil,
+		map[common.Hash]string{},
 		func(*cltypes.SignedExecutionPayloadEnvelope) error { return errors.New("invalid candidate") },
 		nil,
 	)
@@ -1026,7 +1026,7 @@ func TestRequestEnvelopesByRangeBoundsCallsForSparseRequestedSlots(t *testing.T)
 		[]*cltypes.SignedBeaconBlock{low, high},
 		map[common.Hash]struct{}{lowRoot: {}, highRoot: {}},
 		map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{},
-		nil,
+		map[common.Hash]string{},
 		NewEnvelopeBlockValidator(cfg, blockLookup([]*cltypes.SignedBeaconBlock{low, high})),
 		nil,
 	)
@@ -1038,7 +1038,7 @@ func TestRequestEnvelopesFranticallyPreservesParentCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for range 100 {
-		_, err := RequestEnvelopesFrantically(ctx, nil, [][32]byte{{1}}, NewEnvelopeBlockValidator(&clparams.MainnetBeaconConfig, blockLookup(nil)), nil)
+		_, _, err := RequestEnvelopesFrantically(ctx, nil, [][32]byte{{1}}, NewEnvelopeBlockValidator(&clparams.MainnetBeaconConfig, blockLookup(nil)), nil)
 		require.ErrorIs(t, err, context.Canceled)
 	}
 }
@@ -1068,7 +1068,7 @@ func TestRequestEnvelopesFranticallyRetriesPastBogusEnvelope(t *testing.T) {
 	requestEnvelopeRetryInterval = 2 * time.Millisecond
 	t.Cleanup(func() { requestEnvelopeRetryInterval = previousRetryInterval })
 
-	envelopes, err := RequestEnvelopesFrantically(
+	envelopes, _, err := RequestEnvelopesFrantically(
 		t.Context(), client, [][32]byte{root}, NewEnvelopeBlockValidator(cfg, blockLookup([]*cltypes.SignedBeaconBlock{block})), nil, block,
 	)
 
@@ -1220,11 +1220,6 @@ func TestRequestEnvelopesFranticallyAttributesFirstAcceptedPeer(t *testing.T) {
 		require.Equal(t, map[common.Hash]string{root: "peer-1"}, servedBy)
 		require.Same(t, second, received[root])
 	})
-	t.Run("nil servedBy", func(t *testing.T) {
-		received := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{}
-		accept(received, nil, validateAll, "peer-1", first)
-		require.Same(t, first, received[root])
-	})
 	t.Run("by-range", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			previousExpiration := requestEnvelopeBatchExpiration
@@ -1247,7 +1242,7 @@ func TestRequestEnvelopesFranticallyAttributesFirstAcceptedPeer(t *testing.T) {
 			client := rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock)
 			blockRoot := envelope.Message.BeaconBlockRoot
 
-			received, servedBy, err := RequestEnvelopesFranticallyAttributed(t.Context(), client, [][32]byte{blockRoot},
+			received, servedBy, err := RequestEnvelopesFrantically(t.Context(), client, [][32]byte{blockRoot},
 				NewEnvelopeBlockValidator(cfg, blockLookup([]*cltypes.SignedBeaconBlock{block})), nil, block)
 
 			require.NoError(t, err)

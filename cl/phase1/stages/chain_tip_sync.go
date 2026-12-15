@@ -673,7 +673,7 @@ func (s *importedSlots) requestCustodyBackfill(cfg *Cfg) {
 // fetchAndApplyEnvelopes fetches missing execution payload envelopes from peers and applies them.
 func fetchAndApplyEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte) {
 	ban := network.BanOnce(cfg.rpc.BanPeerForInvalidData)
-	envelopes, servedBy, err := network.RequestEnvelopesFranticallyAttributed(ctx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), ban)
+	envelopes, servedBy, err := network.RequestEnvelopesFrantically(ctx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), ban)
 	if err != nil {
 		log.Debug("[chainTipSync] failed to request GLOAS envelopes", "err", err)
 		return
@@ -777,7 +777,7 @@ func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, envel
 		if ctx.Err() != nil {
 			return
 		}
-		result, resultServedBy, err := network.RequestEnvelopesFranticallyAttributed(ctx, cfg.rpc, remaining, validate, ban)
+		result, resultServedBy, err := network.RequestEnvelopesFrantically(ctx, cfg.rpc, remaining, validate, ban)
 		mergeFetchedEnvelopes(envelopes, servedBy, result, resultServedBy)
 		if err != nil {
 			log.Debug("[chainTipSync] envelope fetch attempt failed", "err", err, "attempt", attempt+1, "remaining", len(remaining))
@@ -801,9 +801,7 @@ func mergeFetchedEnvelopes(
 			continue
 		}
 		envelopes[root] = envelope
-		if peer := resultServedBy[root]; peer != "" {
-			servedBy[root] = peer
-		}
+		servedBy[root] = resultServedBy[root]
 	}
 }
 
@@ -1876,7 +1874,7 @@ func chainTipSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) e
 			if headRoot != (common.Hash{}) && blockSupportsExecutionPayloadEnvelope(headBlock) && !cfg.forkChoice.HasEnvelope(headRoot) {
 				ban := network.BanOnce(cfg.rpc.BanPeerForInvalidData)
 				waitForClaimedSelectedHeadEnvelope(ctx, cfg, cfg.forkChoice, func(requestCtx context.Context, roots [][32]byte) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, map[common.Hash]string, error) {
-					return network.RequestEnvelopesFranticallyAttributed(requestCtx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), ban)
+					return network.RequestEnvelopesFrantically(requestCtx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), ban)
 				}, ban, headRoot, 2*time.Second, canValidateGloasPayloads(cfg))
 			}
 			if canValidateGloasPayloads(cfg) {
