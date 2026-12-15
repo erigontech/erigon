@@ -1,0 +1,172 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package execmodule
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/execution/stagedsync"
+	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/shards"
+)
+
+// gatedWriterDB holds back the second write transaction, which prunes before the second startup batch commits.
+type gatedWriterDB struct {
+	kv.TemporalRwDB
+	gate   chan error
+	writes int
+}
+
+func (db *gatedWriterDB) BeginTemporalRw(ctx context.Context) (kv.TemporalRwTx, error) {
+	db.writes++
+	if db.writes == 2 {
+		select {
+		case err := <-db.gate:
+			if err != nil {
+				return nil, err
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return db.TemporalRwDB.BeginTemporalRw(ctx)
+}
+
+type overlapTest struct {
+	pe            *PipelineExecutor
+	db            *gatedWriterDB
+	notifications *shards.Notifications
+	run           func() error
+}
+
+// newOverlapTest runs batches of one block each. A batch checks the state that the previous batch wrote, and calls
+// onBatch before it ends.
+func newOverlapTest(t *testing.T, lastBatch uint64, onBatch func(o *overlapTest, batch uint64) error) *overlapTest {
+	t.Helper()
+	o := &overlapTest{}
+	key := make([]byte, 20)
+	key[0] = 0xcc
+	pe, hook, notifications := newPinTestExecutor(t, func(_ bool, _ *stagedsync.StageState, _ stagedsync.Unwinder, sd *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
+		if sd == nil {
+			return nil
+		}
+		batch, err := stages.GetStageProgress(tx, stages.Finish)
+		if err != nil {
+			return err
+		}
+		batch++
+		prev, _, err := sd.GetLatest(kv.AccountsDomain, tx, key)
+		if err != nil {
+			return err
+		}
+		if batch == 1 {
+			require.Empty(t, prev)
+		} else {
+			require.Equal(t, []byte{byte(batch - 1)}, prev, "batch %d must see the previous batch", batch)
+		}
+		sd.SetDisableInlineTouchKey(true)
+		if err := sd.DomainPut(kv.AccountsDomain, tx, key, []byte{byte(batch)}, batch, prev); err != nil {
+			return err
+		}
+		o.notifications.Accumulator.StartChange(&types.Header{Number: *uint256.NewInt(batch)}, nil, false)
+		if err := stages.SaveStageProgress(tx, stages.Finish, batch); err != nil {
+			return err
+		}
+		if err := onBatch(o, batch); err != nil {
+			return err
+		}
+		if batch < lastBatch {
+			return &stagedsync.ErrLoopExhausted{From: batch, To: batch}
+		}
+		return nil
+	})
+	pe.blockReader = startupBlockReader{BlockReader: freezeblocks.NewBlockReader(nil), frozen: lastBatch}
+	o.db = &gatedWriterDB{TemporalRwDB: pe.db, gate: make(chan error, 1)}
+	pe.db = o.db
+	o.pe, o.notifications = pe, notifications
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	t.Cleanup(cancel)
+	o.run = func() error { return pe.ProcessFrozenBlocks(ctx, hook, false) }
+	return o
+}
+
+func (o *overlapTest) committedBatch(t *testing.T) (batch uint64) {
+	t.Helper()
+	require.NoError(t, o.db.View(t.Context(), func(tx kv.Tx) (err error) {
+		batch, err = stages.GetStageProgress(tx, stages.Finish)
+		return err
+	}))
+	return batch
+}
+
+func (o *overlapTest) pendingChanges() (blocks []uint64) {
+	for _, c := range o.notifications.Accumulator.Changes() {
+		blocks = append(blocks, c.BlockHeight)
+	}
+	return blocks
+}
+
+func TestStartupBatchExecutesWhilePruneWaits(t *testing.T) {
+	const last = 5
+	o := newOverlapTest(t, last, func(o *overlapTest, batch uint64) error {
+		if batch == 2 {
+			o.db.gate <- nil
+		}
+		return nil
+	})
+	require.NoError(t, o.run())
+	require.Equal(t, uint64(last), o.committedBatch(t))
+	require.Equal(t, last, o.db.writes, "one write transaction per batch")
+}
+
+func TestStartupKeepsCommittedBatchesWhenABatchFails(t *testing.T) {
+	stageErr := errors.New("batch failed")
+	o := newOverlapTest(t, 5, func(o *overlapTest, batch uint64) error {
+		if batch == 2 {
+			o.db.gate <- nil
+			return stageErr
+		}
+		return nil
+	})
+	require.ErrorIs(t, o.run(), stageErr)
+	require.Equal(t, uint64(1), o.committedBatch(t))
+	require.Equal(t, []uint64{1}, o.pendingChanges())
+}
+
+func TestStartupDropsTheBatchWhenPruneFails(t *testing.T) {
+	pruneErr := errors.New("prune failed")
+	o := newOverlapTest(t, 5, func(o *overlapTest, batch uint64) error {
+		if batch == 2 {
+			o.db.gate <- pruneErr
+		}
+		return nil
+	})
+	require.ErrorIs(t, o.run(), pruneErr)
+	require.Equal(t, uint64(1), o.committedBatch(t))
+	require.Equal(t, []uint64{1}, o.pendingChanges())
+}
