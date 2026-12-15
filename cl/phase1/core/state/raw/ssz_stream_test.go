@@ -258,6 +258,34 @@ func TestBeaconStateStreamMatchesSSZ(t *testing.T) {
 	}
 }
 
+func TestPhase0RootAfterAltairReuse(t *testing.T) {
+	source := newTestState(clparams.Phase0Version)
+	want, err := source.HashSSZ()
+	require.NoError(t, err)
+	encoded, err := source.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	for name, reuse := range map[string]func(*BeaconState) error{
+		"CopyInto": source.CopyInto,
+		"DecodeSSZ": func(dst *BeaconState) error {
+			return dst.DecodeSSZ(encoded, int(clparams.Phase0Version))
+		},
+		"DecodeCanonicalSSZFrom": func(dst *BeaconState) error {
+			return dst.DecodeCanonicalSSZFrom(bytes.NewReader(encoded), len(encoded), int(clparams.Phase0Version))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dst := newTestState(clparams.AltairVersion)
+			_, err := dst.HashSSZ()
+			require.NoError(t, err)
+			require.NoError(t, reuse(dst))
+			got, err := dst.HashSSZ()
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
 // spliceDynamicField encodes state, replaces the bytes of the dynamic field target and moves the later offsets.
 func spliceDynamicField(t *testing.T, state *BeaconState, target any, content func(old []byte) []byte) []byte {
 	t.Helper()
