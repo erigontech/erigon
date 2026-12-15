@@ -176,6 +176,9 @@ func (s *syncContributionService) checkContribution(signedContribution *SignedCo
 	aggregationBits := contributionAndProof.Contribution.AggregationBits
 
 	err := s.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+		if !headState.Version().HasSyncCommittee() {
+			return ErrIgnore
+		}
 		// [IGNORE] The contribution's slot is for the current slot (with a MAXIMUM_GOSSIP_CLOCK_DISPARITY allowance), i.e. contribution.slot == current_slot.
 		if !s.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(contributionAndProof.Contribution.Slot) {
 			return ErrIgnore

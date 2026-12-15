@@ -35,6 +35,7 @@ func (c ConditionFunc) apply(s *GossipService) {
 
 type versionBound struct {
 	begin, end clparams.StateVersion
+	filter     func(clparams.StateVersion) bool
 }
 
 func (b versionBound) apply(s *GossipService) {
@@ -44,6 +45,13 @@ func (b versionBound) apply(s *GossipService) {
 	if b.end != 0 {
 		s.endVersion = b.end
 	}
+	if b.filter != nil {
+		s.forkFilter = b.filter
+	}
+}
+
+func WithForkFilter(begin clparams.StateVersion, filter func(clparams.StateVersion) bool) ServiceOption {
+	return versionBound{begin: begin, filter: filter}
 }
 
 // WithBeginVersion limits the service to the fork digests from begin on.
@@ -61,6 +69,7 @@ type GossipService struct {
 	conditions []ConditionFunc
 	names      []string
 	validator  pubsub.ValidatorEx
+	forkFilter func(clparams.StateVersion) bool
 	// beginVersion only limits which fork digests are joined: a message on a joined digest that arrives just
 	// before its fork must reach the service, which applies the clock disparity allowance.
 	beginVersion clparams.StateVersion
@@ -69,11 +78,12 @@ type GossipService struct {
 }
 
 func (s *GossipService) inVersionRange(version clparams.StateVersion) bool {
-	return version >= s.beginVersion && (s.endVersion == 0 || version < s.endVersion)
+	return version >= s.beginVersion && (s.endVersion == 0 || version < s.endVersion) &&
+		(s.forkFilter == nil || s.forkFilter(version))
 }
 
 func (s *GossipService) SatisfiesConditions(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
-	if s.endVersion != 0 && curVersion >= s.endVersion {
+	if curVersion >= s.beginVersion && !s.inVersionRange(curVersion) {
 		return false
 	}
 	for _, condition := range s.conditions {

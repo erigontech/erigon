@@ -132,7 +132,7 @@ func gossipTopicNames(networkConfig *clparams.NetworkConfig, beaconConfig *clpar
 }
 
 // scheduledForkDigests returns the digest of every fork and blob parameter change in the schedule.
-func (p *p2pManager) scheduledForkDigests(beaconConfig *clparams.BeaconChainConfig) ([]string, error) {
+func (p *p2pManager) scheduledForkDigests(beaconConfig *clparams.BeaconChainConfig) (map[string]clparams.StateVersion, error) {
 	epochs := make([]uint64, 0, len(beaconConfig.ForkVersionSchedule)+len(beaconConfig.BlobSchedule))
 	for _, fork := range beaconConfig.ForkVersionSchedule {
 		if fork.Epoch != beaconConfig.FarFutureEpoch {
@@ -142,22 +142,28 @@ func (p *p2pManager) scheduledForkDigests(beaconConfig *clparams.BeaconChainConf
 	for _, blobParameters := range beaconConfig.BlobSchedule {
 		epochs = append(epochs, blobParameters.Epoch)
 	}
-	digests := make([]string, 0, len(epochs))
+	digests := make(map[string]clparams.StateVersion, len(epochs))
 	for _, epoch := range epochs {
 		digest, err := p.ethClock.ComputeForkDigest(epoch)
 		if err != nil {
 			return nil, err
 		}
-		digests = append(digests, hex.EncodeToString(digest[:]))
+		digests[hex.EncodeToString(digest[:])] = beaconConfig.GetCurrentStateVersion(epoch)
 	}
 	return digests, nil
 }
 
 // gossipSubscriptionFilter accepts only gossip topics of the scheduled forks and refuses oversized batches.
-func gossipSubscriptionFilter(forkDigests, topicNames []string) pubsub.SubscriptionFilter {
+func gossipSubscriptionFilter(forkDigests map[string]clparams.StateVersion, topicNames []string) pubsub.SubscriptionFilter {
 	topics := make([]string, 0, len(forkDigests)*len(topicNames))
-	for _, digest := range forkDigests {
+	for digest, version := range forkDigests {
 		for _, name := range topicNames {
+			if !version.HasSyncCommittee() && (gossip.IsTopicSyncCommittee(name) || name == gossip.TopicNameSyncCommitteeContributionAndProof) {
+				continue
+			}
+			if !version.HasLightClient() && (name == gossip.TopicNameLightClientFinalityUpdate || name == gossip.TopicNameLightClientOptimisticUpdate) {
+				continue
+			}
 			topics = append(topics, "/eth2/"+digest+"/"+name+"/"+gossip.SSZSnappyCodec)
 		}
 	}

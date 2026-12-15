@@ -185,7 +185,8 @@ func (s *syncCommitteeMessagesService) storeVerifiedMessage(subnet uint64, msg *
 	stale := false
 	if err := s.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		// The head may have moved past the message while it waited for the pool.
-		if stale = isStaleSyncCommitteeMessageSlot(msg.Slot, headState.Slot()); stale {
+		stale = !headState.Version().HasSyncCommittee() || isStaleSyncCommitteeMessageSlot(msg.Slot, headState.Slot())
+		if stale {
 			return nil
 		}
 		return s.syncContributionPool.AddSyncCommitteeMessage(headState, subnet, msg)
@@ -208,6 +209,9 @@ func (s *syncCommitteeMessagesService) storeVerifiedMessage(subnet uint64, msg *
 func (s *syncCommitteeMessagesService) checkMessage(subnet *uint64, msg *SyncCommitteeMessageForGossip) (*AggregateVerificationData, error) {
 	var aggregateVerificationData *AggregateVerificationData
 	err := s.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+		if !headState.Version().HasSyncCommittee() {
+			return ErrIgnore
+		}
 		// [IGNORE] The message's slot is for the current slot (with a MAXIMUM_GOSSIP_CLOCK_DISPARITY allowance), i.e. sync_committee_message.slot == current_slot.
 		if !s.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(msg.SyncCommitteeMessage.Slot) {
 			return ErrIgnore

@@ -155,7 +155,7 @@ func TestGossipSubscriptionFilter(t *testing.T) {
 	t.Parallel()
 	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName("mainnet")
 	require.NoError(t, err)
-	filter := gossipSubscriptionFilter([]string{"4a26c58b"}, gossipTopicNames(networkConfig, beaconConfig))
+	filter := gossipSubscriptionFilter(map[string]clparams.StateVersion{"4a26c58b": clparams.FuluVersion}, gossipTopicNames(networkConfig, beaconConfig))
 	require.True(t, filter.CanSubscribe("/eth2/4a26c58b/beacon_block/ssz_snappy"))
 	require.True(t, filter.CanSubscribe("/eth2/4a26c58b/data_column_sidecar_127/ssz_snappy"))
 	require.True(t, filter.CanSubscribe("/eth2/4a26c58b/beacon_attestation_63/ssz_snappy"))
@@ -270,10 +270,11 @@ func TestPubsubOptionsSendAttestationAheadOfQueuedColumns(t *testing.T) {
 	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName("mainnet")
 	require.NoError(t, err)
 	manager := &p2pManager{cfg: &P2PConfig{NetworkConfig: networkConfig, BeaconConfig: beaconConfig}, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig)}
-	digests, err := manager.scheduledForkDigests(beaconConfig)
+	digest, err := manager.ethClock.ComputeForkDigest(beaconConfig.FuluForkEpoch)
 	require.NoError(t, err)
-	columnTopic := "/eth2/" + digests[0] + "/" + gossip.TopicNameDataColumnSidecar(0) + "/" + gossip.SSZSnappyCodec
-	attestationTopic := "/eth2/" + digests[0] + "/" + gossip.TopicNameBeaconAttestation(0) + "/" + gossip.SSZSnappyCodec
+	prefix := "/eth2/" + hex.EncodeToString(digest[:]) + "/"
+	columnTopic := prefix + gossip.TopicNameDataColumnSidecar(0) + "/" + gossip.SSZSnappyCodec
+	attestationTopic := prefix + gossip.TopicNameBeaconAttestation(0) + "/" + gossip.SSZSnappyCodec
 	attestationQueued := make(chan struct{}, 1)
 	psOpts, err := manager.pubsubOptions(beaconConfig)
 	require.NoError(t, err)
