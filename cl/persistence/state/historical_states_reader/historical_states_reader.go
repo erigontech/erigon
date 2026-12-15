@@ -412,7 +412,8 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 }
 
 // ReadPQRegistrations loads the PQ registration lists at the slot: the last full row at or before the slot, searching
-// back to its dump slot, with the diff rows after it applied in slot order.
+// back to its dump slot, with the diff rows after it applied in slot order. At a slot without a block the lists are the
+// ones after the last block before it, without the epoch processing of the slots in between.
 func ReadPQRegistrations(kvGetter state_accessors.GetValFn, slot uint64, out *solid.PQRegistrations) error {
 	dumpSlot := slot - slot%clparams.SlotsPerDump
 	var diffs [][]byte

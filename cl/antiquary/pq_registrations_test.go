@@ -518,7 +518,9 @@ func TestAntiquaryWritesPQRegistrationsDiffAfterFreshRestart(t *testing.T) {
 	fixture.PreState, fixture.PostState = genesis, live
 	env := newGloasAntiquaryEnv(t, fixture)
 	require.NoError(t, env.newAntiquary(nil).IncrementBeaconState(context.Background(), changeSlot))
+	const marker = uint64(1)
 	require.NoError(t, env.db.Update(context.Background(), func(tx kv.RwTx) error {
+		require.NoError(t, tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(marker)))
 		return state_accessors.SetStateProcessingProgress(tx, restartSlot+10*clparams.SlotsPerDump)
 	}))
 
@@ -527,6 +529,7 @@ func TestAntiquaryWritesPQRegistrationsDiffAfterFreshRestart(t *testing.T) {
 		return state_accessors.ReadValidatorsTable(tx, restarted.validatorsTable)
 	}))
 	require.NoError(t, restarted.IncrementBeaconState(context.Background(), changeSlot+1))
+	require.NotContains(t, tableSlots(t, env.db, kv.SlotData), marker, "the antiquary replayed from genesis instead of resuming")
 
 	require.NoError(t, env.db.View(context.Background(), func(tx kv.Tx) error {
 		row, err := tx.GetOne(kv.PQRegistrations, base_encoding.Encode64ToBytes4(changeSlot))

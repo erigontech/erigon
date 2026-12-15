@@ -31,10 +31,14 @@ import (
 	"github.com/erigontech/erigon/db/compress"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 const pqDump = clparams.SlotsPerDump
+
+// File names hold slots in thousands, so the dumped range must be a multiple of 1000.
+const pqRange = 3_000
 
 var pqFullRow = validPQFullRow()
 
@@ -76,33 +80,33 @@ func dumpPQRegistrationsTestRange(t *testing.T, cfg *clparams.BeaconChainConfig,
 }
 
 func TestDumpPQRegistrationsSkipsMissingPostForkDumpRow(t *testing.T) {
-	files := dumpPQRegistrationsTestRange(t, hezeAtSlot4Config(), map[uint64][]byte{4: pqFullRow}, 2*pqDump)
+	files := dumpPQRegistrationsTestRange(t, hezeAtSlot4Config(), map[uint64][]byte{4: pqFullRow}, pqRange)
 	require.Empty(t, files)
 }
 
 func TestDumpPQRegistrationsSkipsMissingRowAtDumpAlignedForkSlot(t *testing.T) {
 	cfg := hezeAtSlot4Config()
 	cfg.HezeForkEpoch = pqDump / cfg.SlotsPerEpoch
-	require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, nil, 2*pqDump))
+	require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, nil, pqRange))
 	rows := map[uint64][]byte{pqDump: pqFullRow}
-	require.Len(t, dumpPQRegistrationsTestRange(t, cfg, rows, 2*pqDump), 1)
+	require.Len(t, dumpPQRegistrationsTestRange(t, cfg, rows, pqRange), 1)
 }
 
 func TestDumpPQRegistrationsRequiresRowAtNonDumpAlignedForkSlot(t *testing.T) {
 	cfg := hezeAtSlot4Config()
 	forkSlot := cfg.HezeForkEpoch * cfg.SlotsPerEpoch
 	dumpRow := pqFullRow
-	require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{pqDump: dumpRow}, 2*pqDump))
-	require.Len(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{forkSlot: dumpRow, pqDump: dumpRow}, 2*pqDump), 1)
+	require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{pqDump: dumpRow}, pqRange))
+	require.Len(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{forkSlot: dumpRow, pqDump: dumpRow}, pqRange), 1)
 }
 
 func TestDumpPQRegistrationsRequiresFullRowAtRequiredSlots(t *testing.T) {
 	cfg := hezeAtSlot4Config()
 	full := pqFullRow
 	diff := pqValidDiffRow
-	require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{4: full, pqDump: diff}, 2*pqDump), "diff row at a dump slot")
-	require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{4: diff, pqDump: full}, 2*pqDump), "diff row at the fork slot")
-	require.Len(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{4: full, pqDump: full, 10: diff}, 2*pqDump), 1)
+	require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{4: full, pqDump: diff}, pqRange), "diff row at a dump slot")
+	require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{4: diff, pqDump: full}, pqRange), "diff row at the fork slot")
+	require.Len(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{4: full, pqDump: full, 10: diff}, pqRange), 1)
 }
 
 func TestDumpPQRegistrationsRejectsUnreadableFullRows(t *testing.T) {
@@ -112,8 +116,8 @@ func TestDumpPQRegistrationsRejectsUnreadableFullRows(t *testing.T) {
 		"marker garbage": {solid.PQRegistrationsRowFull, 1, 2, 3},
 	} {
 		t.Run(name, func(t *testing.T) {
-			require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{4: bad, pqDump: pqFullRow}, 2*pqDump), "fork slot")
-			require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{4: pqFullRow, pqDump: bad}, 2*pqDump), "dump slot")
+			require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{4: bad, pqDump: pqFullRow}, pqRange), "fork slot")
+			require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{4: pqFullRow, pqDump: bad}, pqRange), "dump slot")
 		})
 	}
 }
@@ -133,21 +137,25 @@ func TestDumpPQRegistrationsRejectsCorruptRowAtNonRequiredSlot(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rows := map[uint64][]byte{pqDump + 7: bad}
 			maps.Copy(rows, base)
-			require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, rows, 2*pqDump))
+			require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, rows, pqRange))
 		})
 	}
 	rows := map[uint64][]byte{pqDump + 7: pqValidDiffRow}
 	maps.Copy(rows, base)
-	require.Len(t, dumpPQRegistrationsTestRange(t, cfg, rows, 2*pqDump), 1)
+	require.Len(t, dumpPQRegistrationsTestRange(t, cfg, rows, pqRange), 1)
 }
 
 func TestDumpPQRegistrationsWritesExactSparseWords(t *testing.T) {
 	want := pqFullRow
 	rows := map[uint64][]byte{4: pqFullRow, pqDump: want, pqDump + 7: pqValidDiffRow}
-	files := dumpPQRegistrationsTestRange(t, hezeAtSlot4Config(), rows, 2*pqDump)
+	files := dumpPQRegistrationsTestRange(t, hezeAtSlot4Config(), rows, pqRange)
 	require.Len(t, files, 1)
+	info, _, ok := snaptype.ParseFileName("", filepath.Base(files[0]))
+	require.True(t, ok)
+	require.Equal(t, uint64(0), info.From)
+	require.Equal(t, uint64(pqRange), info.To)
 	words := readSegmentWords(t, files[0])
-	require.Len(t, words, 2*pqDump)
+	require.Len(t, words, pqRange)
 	for slot, word := range words {
 		require.Equal(t, rows[uint64(slot)], append([]byte(nil), word...), "slot %d", slot)
 	}
@@ -156,7 +164,7 @@ func TestDumpPQRegistrationsWritesExactSparseWords(t *testing.T) {
 func TestDumpPQRegistrationsAllowsEmptyPreForkRange(t *testing.T) {
 	cfg := hezeAtSlot4Config()
 	cfg.HezeForkEpoch = 2 * pqDump
-	files := dumpPQRegistrationsTestRange(t, cfg, nil, pqDump)
+	files := dumpPQRegistrationsTestRange(t, cfg, nil, pqRange)
 	require.Len(t, files, 1)
 }
 

@@ -464,8 +464,10 @@ func TestPrunePQRegistrationsReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 					expected[target] = post
 				}
 			}
-			row := append([]byte{solid.PQRegistrationsRowFull}, compressor.EncodeAll(post, nil)...)
-			if slot != 0 && slot != dump {
+			var row []byte
+			if slot == 0 || slot == dump {
+				row = append([]byte{solid.PQRegistrationsRowFull}, compressor.EncodeAll(post, nil)...)
+			} else {
 				diff, err := state_accessors.EncodePQRegistrationsDiff(prev, cur)
 				require.NoError(t, err)
 				row = append([]byte{solid.PQRegistrationsRowDiff}, compressor.EncodeAll(diff, nil)...)
