@@ -177,11 +177,16 @@ func (in *Deliveries) deliverReduced(c *Call, call *protocol.IncomingCall, d *De
 // writes, whether or not a revert undoes them.
 type writes struct {
 	accounts map[accounts.Address]struct{}
-	slots    map[accounts.Address]map[accounts.StorageKey]struct{}
+	slots    map[slotKey]struct{}
+}
+
+type slotKey struct {
+	addr accounts.Address
+	slot accounts.StorageKey
 }
 
 func newWrites() *writes {
-	return &writes{accounts: map[accounts.Address]struct{}{}, slots: map[accounts.Address]map[accounts.StorageKey]struct{}{}}
+	return &writes{accounts: map[accounts.Address]struct{}{}, slots: map[slotKey]struct{}{}}
 }
 
 func (w *writes) hooks() *tracing.Hooks {
@@ -191,10 +196,7 @@ func (w *writes) hooks() *tracing.Hooks {
 		OnNonceChange:   func(a accounts.Address, _, _ uint64) { account(a) },
 		OnCodeChange:    func(a accounts.Address, _ accounts.CodeHash, _ []byte, _ accounts.CodeHash, _ []byte) { account(a) },
 		OnStorageChange: func(a accounts.Address, slot accounts.StorageKey, _, _ uint256.Int) {
-			if w.slots[a] == nil {
-				w.slots[a] = map[accounts.StorageKey]struct{}{}
-			}
-			w.slots[a][slot] = struct{}{}
+			w.slots[slotKey{a, slot}] = struct{}{}
 		},
 	}
 }
@@ -217,19 +219,17 @@ func sameRun(a, b *Draft, ra, rb *types.Receipt, w *writes) (bool, error) {
 			return false, err
 		}
 	}
-	for addr, slots := range w.slots {
-		for slot := range slots {
-			x, err := a.ibs.GetState(addr, slot)
-			if err != nil {
-				return false, errors.Join(ErrStateRead, err)
-			}
-			y, err := b.ibs.GetState(addr, slot)
-			if err != nil {
-				return false, errors.Join(ErrStateRead, err)
-			}
-			if x != y {
-				return false, nil
-			}
+	for k := range w.slots {
+		x, err := a.ibs.GetState(k.addr, k.slot)
+		if err != nil {
+			return false, errors.Join(ErrStateRead, err)
+		}
+		y, err := b.ibs.GetState(k.addr, k.slot)
+		if err != nil {
+			return false, errors.Join(ErrStateRead, err)
+		}
+		if x != y {
+			return false, nil
 		}
 	}
 	return true, nil
