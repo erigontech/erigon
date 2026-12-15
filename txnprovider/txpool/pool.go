@@ -188,7 +188,7 @@ type TxPool struct {
 	ethBackend              remoteproto.ETHBACKENDClient
 	builderNotifyNewTxns    func()
 	logger                  log.Logger
-	auths                   map[AuthAndNonce]*metaTxn // Pooled authorizations; authorizationReserves tells which of them hold their nonce
+	auths                   map[AuthAndNonce]map[*metaTxn]struct{} // Pooled transactions by authorization; authorizationReserves tells which authorizations hold their nonce
 	blobs                   *blobStore
 	frameValidationGate     chan struct{}
 	remoteFrames            remoteFrameQueue
@@ -281,7 +281,7 @@ func New(
 		builderNotifyNewTxns:    builderNotifyNewTxns,
 		newSlotsStreams:         newSlotsStreams,
 		logger:                  logger,
-		auths:                   make(map[AuthAndNonce]*metaTxn),
+		auths:                   make(map[AuthAndNonce]map[*metaTxn]struct{}),
 		blobs:                   newBlobStore(),
 		frameValidationGate:     make(chan struct{}, 1),
 		remoteFrames:            remoteFrames,
@@ -2613,14 +2613,14 @@ func (p *TxPool) updateInSubPool(mt *metaTxn) {
 	}
 }
 
-// authorizationReserves reports whether a pooled authorization, other than one of
-// the transaction being replaced, blocks new transactions that use its authority
-// and nonce. Execution skips an authorization whose nonce the authority has passed,
+// authorizationReserves reports whether a pooled authorization blocks new
+// transactions that use its authority and nonce. A replacement may keep an
+// authorization of the transaction it replaces. Execution skips an authorization whose nonce the authority has passed,
 // or whose authority has code other than an EIP-7702 delegation, so it reserves
-// nothing. Reading the current state here keeps the answer right after the
-// authority's account changes in a new block or a reorg.
+// nothing.
 func (p *TxPool) authorizationReserves(view kvcache.CacheView, a AuthAndNonce, replaced *metaTxn) (bool, error) {
-	if owner, ok := p.auths[a]; !ok || owner == replaced {
+	holders := p.auths[a]
+	if _, replacing := holders[replaced]; len(holders) == 0 || replacing {
 		return false, nil
 	}
 	nonce, _, codeHash, err := accountInfo(view, a.authority)
@@ -2698,7 +2698,10 @@ func (p *TxPool) addLocked(view kvcache.CacheView, mt *metaTxn, announcements *A
 	}
 	if mt.TxnSlot.TxType() == SetCodeTxnType {
 		for _, a := range mt.TxnSlot.AuthAndNonces {
-			p.auths[AuthAndNonce{a.authority, a.nonce}] = mt
+			if p.auths[a] == nil {
+				p.auths[a] = map[*metaTxn]struct{}{}
+			}
+			p.auths[a][mt] = struct{}{}
 		}
 	}
 
@@ -2768,7 +2771,8 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	}
 	if mt.TxnSlot.TxType() == SetCodeTxnType {
 		for _, a := range mt.TxnSlot.AuthAndNonces {
-			if p.auths[a] == mt {
+			delete(p.auths[a], mt)
+			if len(p.auths[a]) == 0 {
 				delete(p.auths, a)
 			}
 		}
