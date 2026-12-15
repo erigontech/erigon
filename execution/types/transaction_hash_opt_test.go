@@ -133,7 +133,7 @@ func TestFrameHashWithoutWitnesses(t *testing.T) {
 	t.Parallel()
 	tr := NewTRand()
 	for range 100 {
-		tx := tr.RandTransaction(FrameTxType).(*FrameTransaction)
+		tx := tr.RandFrameTransaction(false)
 		var buf bytes.Buffer
 		if err := tx.MarshalBinary(&buf); err != nil {
 			t.Fatalf("MarshalBinary: %v", err)
