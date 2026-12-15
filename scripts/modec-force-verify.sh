@@ -28,6 +28,7 @@ LOG="${LOG:-/tmp/erigon-hoodi-modec-verify-preverified.log}"
 INTEGRATION_BIN="${INTEGRATION_BIN:-./build/bin/integration}"
 CHAIN="${CHAIN:-hoodi}"
 SETHEAD_TIMEOUT_SEC="${SETHEAD_TIMEOUT_SEC:-1800}"
+SETHEAD_LEASE_SEC="${SETHEAD_LEASE_SEC:-300}"
 
 echo "===== modec-force-verify $(date -Is) ====="
 echo "  DATADIR=$DATADIR RPC=$RPC"
@@ -82,15 +83,28 @@ fi
 log_offset=$(stat -c%s "$LOG" 2>/dev/null || echo 0)
 echo "  log offset before setHead: $log_offset"
 
-# 4. Fire debug_setHead. Provider.Unwind runs synchronously within
-#    this RPC — success/failure is signalled by the response.
+# 4. Fire debug_setHead. The node owns the unwind under the op id, and the
+#    lease keeps it owned: each ask renews it, -32002 means it is still going,
+#    and an empty body means the reply was lost. Without an id the node has
+#    nothing to read interest from but the socket, so a timed-out curl would
+#    drop the unwind.
 target_hex=$(printf '0x%x' "$target")
-echo "==> firing debug_setHead($target_hex)"
+op_id="modec-force-verify-${target}"
+lease_hex=$(printf '0x%x' "$SETHEAD_LEASE_SEC")
+echo "==> firing debug_setHead($target_hex) as $op_id"
 start_ts=$(date +%s)
-resp=$(curl -sS --max-time "$SETHEAD_TIMEOUT_SEC" -X POST -H 'Content-Type: application/json' \
-    -d "{\"jsonrpc\":\"2.0\",\"method\":\"debug_setHead\",\"params\":[\"$target_hex\"],\"id\":1}" \
-    "$RPC" 2>&1)
-rpc_rc=$?
+sethead_deadline=$(( start_ts + SETHEAD_TIMEOUT_SEC ))
+while :; do
+    remaining=$(( sethead_deadline - $(date +%s) ))
+    (( remaining <= 0 )) && break
+    resp=$(curl -sS --max-time "$remaining" -X POST -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"method\":\"debug_setHead\",\"params\":[\"$target_hex\",\"$op_id\",\"$lease_hex\"],\"id\":1}" \
+        "$RPC" 2>&1)
+    rpc_rc=$?
+    echo "$resp" | grep -q '"code":-32002' && continue
+    [[ -z "$resp" ]] && { sleep 5; continue; }
+    break
+done
 elapsed=$(( $(date +%s) - start_ts ))
 echo "  setHead returned in ${elapsed}s (curl rc=$rpc_rc)"
 echo "  response: $resp"

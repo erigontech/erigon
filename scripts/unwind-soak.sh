@@ -11,7 +11,8 @@
 # Per-iteration:
 #   1. record pre_head = eth_blockNumber
 #   2. target = pre_head - depth[i]
-#   3. call debug_setHead(target) with retry-on-busy (2s × up to 600s)
+#   3. call debug_setHead(target, op_id, lease), re-asking under the same id
+#      until it answers, which also renews the lease
 #   4. poll eth_blockNumber every 30s until > target + 1000 OR 30 min elapses
 #   5. grep log since iteration start for forbidden patterns
 #   6. append CSV row; abort on error/timeout
@@ -39,8 +40,12 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/sync-liveness.sh"
 RECOVERY_TIMEOUT_SEC="${RECOVERY_TIMEOUT_SEC:-1800}"   # default 30 min; scenario 3 (mode_b/c/d) scales by depth via recovery_timeout_for_depth
 DL_CREDIT_MAX_SEC="${DL_CREDIT_MAX_SEC:-3600}"         # ceiling on CL-backfill credit, so the hard ceiling always eventually fires
 SOFT_WEDGE_POLL_LIMIT="${SOFT_WEDGE_POLL_LIMIT:-3}"    # consecutive polls of forbidden lines AND no gap-refetch progress before declaring a spin
-SETHEAD_BUSY_TIMEOUT_SEC="${SETHEAD_BUSY_TIMEOUT_SEC:-1800}" # 30 min upper bound on retries-while-busy
-SETHEAD_CALL_TIMEOUT_SEC="${SETHEAD_CALL_TIMEOUT_SEC:-1800}" # 30 min per curl call (synchronous setHead)
+SETHEAD_CALL_TIMEOUT_SEC="${SETHEAD_CALL_TIMEOUT_SEC:-1800}" # 30 min floor on the whole setHead attach loop
+# How long the node holds the unwind without this script asking about it again.
+# It has to outlast the longest gap between asks — the node answers an attach
+# with -32002 after about 2 min and we re-issue at once — or the node drops the
+# unwind between telling us to ask again and us asking.
+SETHEAD_LEASE_SEC="${SETHEAD_LEASE_SEC:-300}"
 
 # Log lines that abort an iteration. The first group is a wedged or
 # halted node; "append with gap" is the txnum index refusing a head that
@@ -132,7 +137,6 @@ sethead_timeout_for_depth() {
         echo "$scaled"
     fi
 }
-SETHEAD_RETRY_INTERVAL_SEC=2
 POLL_INTERVAL_SEC=30
 INTER_ITER_SLEEP_SEC=60
 
@@ -230,51 +234,6 @@ hex_to_dec() {
 
 dec_to_hex() {
     printf '0x%x\n' "$1"
-}
-
-set_head_retry() {
-    # set_head_retry TARGET_HEX  → "ok" | "rejected: ..."
-    #
-    # debug_setHead is synchronous and blocks until Provider.Unwind
-    # completes (seconds for shallow, minutes for deep). Use a long
-    # curl timeout per attempt so we don't disconnect mid-unwind —
-    # disconnecting cancels the engine's ctx and the unwind aborts
-    # without making progress. The "is busy" fast-reject path returns
-    # in ~5s when the engine semaphore is contended; the
-    # accepted-and-processing path blocks for the unwind's duration.
-    # SETHEAD_CALL_TIMEOUT_SEC covers both cases.
-    local target_hex="$1"
-    local start_ts now elapsed resp
-    start_ts=$(date +%s)
-    while true; do
-        resp=$(curl -s --max-time "$SETHEAD_CALL_TIMEOUT_SEC" -X POST -H "Content-Type: application/json" \
-            --data "{\"jsonrpc\":\"2.0\",\"method\":\"debug_setHead\",\"params\":[\"$target_hex\"],\"id\":1}" \
-            "$RPC")
-        if echo "$resp" | grep -q '"result":'; then
-            echo "ok"
-            return 0
-        fi
-        if echo "$resp" | grep -q '"error":' && ! echo "$resp" | grep -q "is busy"; then
-            echo "rejected: $resp"
-            return 1
-        fi
-        # Empty response = curl hit --max-time. Treat as fatal (the
-        # engine likely accepted the call but hadn't finished within
-        # our timeout, or the connection dropped). Earlier "retry on
-        # empty" behaviour caused 600s busy-loops where every
-        # iteration's curl timed out before the engine could finish.
-        if [[ -z "$resp" ]]; then
-            echo "timeout: empty response after ${SETHEAD_CALL_TIMEOUT_SEC}s"
-            return 1
-        fi
-        now=$(date +%s)
-        elapsed=$((now - start_ts))
-        if [[ $elapsed -gt $SETHEAD_BUSY_TIMEOUT_SEC ]]; then
-            echo "timeout: still busy after ${SETHEAD_BUSY_TIMEOUT_SEC}s"
-            return 1
-        fi
-        sleep "$SETHEAD_RETRY_INTERVAL_SEC"
-    done
 }
 
 # Three unwind scenarios per iter (per user direction 2026-06-12):
@@ -524,20 +483,22 @@ scenario_test() {
     read -r pre_missing pre_extras <<< "$(inventory_drift)"
     inventory_drift_names "iter=$iter $phase pre"
     echo "iter $iter $phase: $(date +%T) pre_head=$pre_head depth=$depth target=$target ($target_hex)"
-    # debug_setHead takes an optional operation id. With one, the node owns the
-    # unwind instead of this connection: re-issuing the same call with the same
-    # id attaches to the unwind already running rather than starting a second
-    # one, so a lost reply costs a round trip and not the run. -32002 means
-    # "still going, ask again"; an empty body means the reply was lost. Both
-    # re-attach.
+    # debug_setHead takes an optional operation id and a lease. With an id, the
+    # node owns the unwind instead of this connection: re-issuing the same call
+    # with the same id attaches to the unwind already running rather than
+    # starting a second one, so a lost reply costs a round trip and not the run.
+    # -32002 means "still going, ask again"; an empty body means the reply was
+    # lost. Both re-attach, and each ask renews the lease. Stopping drops it.
     local op_id="soak-${iter}-${phase}-${target}" deadline=$(( start_ts + sethead_timeout )) remaining
+    local lease_hex
+    lease_hex=$(dec_to_hex "$SETHEAD_LEASE_SEC")
     while :; do
         remaining=$(( deadline - $(date +%s) ))
         if [[ $remaining -le 0 ]]; then
             break
         fi
         resp=$(curl -s --max-time "$remaining" -X POST -H "Content-Type: application/json" \
-            --data "{\"jsonrpc\":\"2.0\",\"method\":\"debug_setHead\",\"params\":[\"$target_hex\",\"$op_id\"],\"id\":1}" \
+            --data "{\"jsonrpc\":\"2.0\",\"method\":\"debug_setHead\",\"params\":[\"$target_hex\",\"$op_id\",\"$lease_hex\"],\"id\":1}" \
             "$RPC")
         if echo "$resp" | grep -q '"code":-32002'; then
             continue

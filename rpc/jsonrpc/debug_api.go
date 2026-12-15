@@ -73,8 +73,8 @@ type PrivateDebugAPI interface {
 	GetRawTransaction(ctx context.Context, hash common.Hash) (hexutil.Bytes, error)
 	ExecutionWitness(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, mode *string) (*ExecutionWitnessResult, error)
 	ExecutionWitnesses(ctx context.Context, opts *WitnessSubscriptionOpts) (*rpc.Subscription, error)
-	SetHead(ctx context.Context, number hexutil.Uint64, operationID *string) error
-	SetFork(ctx context.Context, chainName string, authorityUCAN string, operationID *string) (*rpchelper.SetForkResult, error)
+	SetHead(ctx context.Context, number hexutil.Uint64, operationID *string, leaseSeconds *hexutil.Uint64) error
+	SetFork(ctx context.Context, chainName string, authorityUCAN string, operationID *string, leaseSeconds *hexutil.Uint64) (*rpchelper.SetForkResult, error)
 	FreeOSMemory()
 	SetGCPercent(v int) int
 	SetMemoryLimit(limit int64) int64
@@ -142,6 +142,27 @@ func (api *DebugAPIImpl) GetRawBlockAccessList(ctx context.Context, numberOrHash
 // before telling the caller to ask again. The operation is unaffected either way.
 const longOpAttachWait = 2 * time.Minute
 
+// spec:LongOperation.a_lease_without_a_name_is_refused
+// spec:LongOperation.a_lease_with_a_name_is_admitted
+//
+// leaseAttachment turns the caller's declared lease into the terms the
+// operation is held under. A lease is what the caller promises to renew, so it
+// needs an id to renew it with; without one the caller's connection is the only
+// sign of interest there is and nothing can be held past it.
+func leaseAttachment(attachWait time.Duration, operationID *string, leaseSeconds *hexutil.Uint64) (longop.Attachment, error) {
+	if operationID == nil {
+		if leaseSeconds != nil {
+			return longop.Attachment{}, errors.New("a lease needs an operation id to renew it with")
+		}
+		return longop.Attachment{}, nil
+	}
+	at := longop.Attachment{Wait: attachWait}
+	if leaseSeconds != nil {
+		at.Lease = time.Duration(leaseSeconds.Uint64()) * time.Second
+	}
+	return at, nil
+}
+
 // SetHead implements debug_setHead. Rewinds the local chain to the specified block number.
 //
 // The unwind can take far longer than the caller's connection survives, so it
@@ -149,8 +170,17 @@ const longOpAttachWait = 2 * time.Minute
 // loses its reply, never the unwind. Passing operationID makes the call
 // resumable — repeat it with the same id to wait for the same unwind again, and
 // see ErrCodeOperationInProgress while it is still going.
-func (api *DebugAPIImpl) SetHead(ctx context.Context, number hexutil.Uint64, operationID *string) error {
+//
+// leaseSeconds is how long the node holds the unwind without hearing from the
+// caller again. Each repeat renews it; a caller that stops asking has the
+// unwind dropped rather than run on for nobody.
+func (api *DebugAPIImpl) SetHead(ctx context.Context, number hexutil.Uint64, operationID *string, leaseSeconds *hexutil.Uint64) error {
 	blockNum := number.Uint64()
+
+	attachment, err := leaseAttachment(api.attachWait, operationID, leaseSeconds)
+	if err != nil {
+		return err
+	}
 
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
@@ -180,9 +210,9 @@ func (api *DebugAPIImpl) SetHead(ctx context.Context, number hexutil.Uint64, ope
 		return err
 	}
 	if operationID == nil {
-		return api.longOps.Await(ctx, "", fmt.Sprintf("setHead to %d", blockNum), 0, unwind)
+		return api.longOps.Await(ctx, "", fmt.Sprintf("setHead to %d", blockNum), attachment, unwind)
 	}
-	return api.longOps.Await(ctx, *operationID, fmt.Sprintf("setHead to %d", blockNum), api.attachWait, unwind)
+	return api.longOps.Await(ctx, *operationID, fmt.Sprintf("setHead to %d", blockNum), attachment, unwind)
 }
 
 // SetFork implements debug_setFork. Transitions this node onto a
@@ -194,7 +224,12 @@ func (api *DebugAPIImpl) SetHead(ctx context.Context, number hexutil.Uint64, ope
 // authorityUCAN is the caller's proof of authority — a base64-encoded
 // CBOR UCAN carrying fork:transition:<chainName>. See
 // rpchelper.ForkController.
-func (api *DebugAPIImpl) SetFork(ctx context.Context, chainName string, authorityUCAN string, operationID *string) (*rpchelper.SetForkResult, error) {
+func (api *DebugAPIImpl) SetFork(ctx context.Context, chainName string, authorityUCAN string, operationID *string, leaseSeconds *hexutil.Uint64) (*rpchelper.SetForkResult, error) {
+	attachment, err := leaseAttachment(api.attachWait, operationID, leaseSeconds)
+	if err != nil {
+		return nil, err
+	}
+
 	fc := api.forkController
 	if fc == nil {
 		backendFC, ok := api.ethBackend.(rpchelper.ForkController)
@@ -209,9 +244,9 @@ func (api *DebugAPIImpl) SetFork(ctx context.Context, chainName string, authorit
 	}
 	op := fmt.Sprintf("setFork to %s", chainName)
 	if operationID == nil {
-		return longop.AwaitValue(api.longOps, ctx, "", op, 0, transition)
+		return longop.AwaitValue(api.longOps, ctx, "", op, attachment, transition)
 	}
-	return longop.AwaitValue(api.longOps, ctx, *operationID, op, api.attachWait, transition)
+	return longop.AwaitValue(api.longOps, ctx, *operationID, op, attachment, transition)
 }
 
 // StorageRangeAt implements debug_storageRangeAt. Returns information about a range of storage locations (if any) for the given address.

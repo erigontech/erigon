@@ -907,3 +907,28 @@ file uses — implemented, no production caller. That is not a gap to close by
 wiring the command in. What it says is that the taxonomy the soak legs are built
 from has no counterpart the node itself can be asked about, so a check on which
 region a target landed in has nowhere to live yet.
+
+## Rpc.LongOperation
+
+The first rules for anything under `rpc/`, and the first outside the archival
+and storage domains. They were written from a protocol that already existed in
+code: `debug_setHead` and `debug_setFork` have been resumable by operation id
+for some time, and the lease is what closes the half that was missing — the node
+had no way to tell a caller that stopped caring from one that was still waiting,
+so it held every operation to completion.
+
+| Rule | Design | Go | Production entry | Level |
+|---|---|---|---|---|
+| `LongOperation.Attachment`, `LongOperation.declaredOr`, `LongOperation.clearOfWait`, `LongOperation.honouredLease`, `LongOperation.a_lease_outlasts_the_wait_it_answers`, `LongOperation.a_declared_lease_is_honoured`, `LongOperation.no_declared_lease_falls_back` | `OPERATIONS.md` § The two bounds are not independent | `rpc/longop/registry.go` `Attachment.lease` | `Registry.attach` ← `Await` ← `DebugAPIImpl.SetHead` | **full** |
+| `LongOperation.Liveness`, `LongOperation.livenessOf`, `LongOperation.only_a_named_operation_outlives_its_caller` | `OPERATIONS.md` § A name is what makes an operation askable | `rpc/longop/registry.go` `Registry.start`, `Registry.startBoundToCaller` | `Registry.attach` ← `Await` ← `DebugAPIImpl.SetHead` | **full** |
+| `LongOperation.admissible`, `LongOperation.a_lease_without_a_name_is_refused`, `LongOperation.a_lease_with_a_name_is_admitted`, `LongOperation.an_unnamed_operation_without_a_lease_is_admitted` | `OPERATIONS.md` § A name is what makes an operation askable | `rpc/jsonrpc/debug_api.go` `leaseAttachment` | `DebugAPIImpl.SetHead`, `DebugAPIImpl.SetFork` ← `debug_setHead`, `debug_setFork` | **full** |
+| `LongOperation.Disposition`, `LongOperation.disposition`, `LongOperation.renew`, `LongOperation.a_renewal_outruns_the_asking`, `LongOperation.a_standing_lease_keeps_the_operation`, `LongOperation.a_lapsed_lease_drops_the_operation`, `LongOperation.a_finished_operation_keeps_its_answer`, `LongOperation.a_lease_does_not_expire_an_answer` | `OPERATIONS.md` § Three dispositions, and an answer is not a lease | `rpc/longop/registry.go` `Registry.sweepLocked` | `Registry.sweep` ← `ensureSweeperLocked` ← `attach` ← `DebugAPIImpl.SetHead` | **full** |
+| `LongOperation.AttachResult`, `LongOperation.attach`, `LongOperation.asking_again_is_not_a_second_operation`, `LongOperation.a_name_in_use_by_other_work_is_rejected`, `LongOperation.a_free_name_starts_one_operation` | `OPERATIONS.md` § A name is one operation | `rpc/longop/registry.go` `Registry.attach` | `Await` ← `DebugAPIImpl.SetHead`, `DebugAPIImpl.SetFork` | **full** |
+
+**The lease is only sound because the work is abandonable.** `Provider.Unwind`
+stages every irreversible filesystem change and applies it in `FinalizeUnwind`
+after the transaction commits, and a failed commit calls `AbortUnwind` to drop
+the staged operations. An operation whose cancellation could leave the datadir
+unrecoverable must not be given a lease, and nothing in these rules enforces
+that — it is a condition on which operations are registered, not on the
+registry.

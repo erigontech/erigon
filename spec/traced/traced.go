@@ -2722,3 +2722,153 @@ var ValidationContentCheck = Translation{
 		Lookup_usable,
 	},
 }
+
+// JsonrpcLeaseAttachment is the recorded translation of 4 rules into
+// rpc/jsonrpc/debug_api.go, leaseAttachment.
+//
+// Rules carried:
+//   - LongOperation.a_lease_with_a_name_is_admitted, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.a_lease_without_a_name_is_refused, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.admissible, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.an_unnamed_operation_without_a_lease_is_admitted, in spec/lean/Rpc/LongOperation.lean
+//
+// Code hash 07ebd79f19eef987; a test runs it.
+var JsonrpcLeaseAttachment = Translation{
+	File:     "rpc/jsonrpc/debug_api.go",
+	Decl:     "leaseAttachment",
+	Hash:     "07ebd79f19eef987",
+	Evidence: "exercised",
+	Rules: []Rule{
+		LongOperation_a_lease_with_a_name_is_admitted,
+		LongOperation_a_lease_without_a_name_is_refused,
+		LongOperation_admissible,
+		LongOperation_an_unnamed_operation_without_a_lease_is_admitted,
+	},
+}
+
+// LongopAttachmentLease is the recorded translation of 7 rules into
+// rpc/longop/registry.go, Attachment.lease.
+//
+// Rules carried:
+//   - LongOperation.Attachment, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.a_declared_lease_is_honoured, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.a_lease_outlasts_the_wait_it_answers, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.clearOfWait, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.declaredOr, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.honouredLease, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.no_declared_lease_falls_back, in spec/lean/Rpc/LongOperation.lean
+//
+// Code hash b51e5451e72e0bfc; a test runs it.
+var LongopAttachmentLease = Translation{
+	File:     "rpc/longop/registry.go",
+	Decl:     "Attachment.lease",
+	Hash:     "b51e5451e72e0bfc",
+	Evidence: "exercised",
+	Rules: []Rule{
+		LongOperation_Attachment,
+		LongOperation_a_declared_lease_is_honoured,
+		LongOperation_a_lease_outlasts_the_wait_it_answers,
+		LongOperation_clearOfWait,
+		LongOperation_declaredOr,
+		LongOperation_honouredLease,
+		LongOperation_no_declared_lease_falls_back,
+	},
+}
+
+// LongopRegistryAttach is the recorded translation of 5 rules into
+// rpc/longop/registry.go, Registry.attach.
+//
+// Rules carried:
+//   - LongOperation.AttachResult, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.a_free_name_starts_one_operation, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.a_name_in_use_by_other_work_is_rejected, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.asking_again_is_not_a_second_operation, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.attach, in spec/lean/Rpc/LongOperation.lean
+//
+// Code hash 2cc8c5a1b2371847; a test runs it.
+var LongopRegistryAttach = Translation{
+	File:     "rpc/longop/registry.go",
+	Decl:     "Registry.attach",
+	Hash:     "2cc8c5a1b2371847",
+	Evidence: "exercised",
+	Rules: []Rule{
+		LongOperation_AttachResult,
+		LongOperation_a_free_name_starts_one_operation,
+		LongOperation_a_name_in_use_by_other_work_is_rejected,
+		LongOperation_asking_again_is_not_a_second_operation,
+		LongOperation_attach,
+	},
+}
+
+// LongopRegistryStart is the recorded translation of 3 rules into
+// rpc/longop/registry.go, Registry.start.
+//
+// Rules carried:
+//   - LongOperation.Liveness, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.livenessOf, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.only_a_named_operation_outlives_its_caller, in spec/lean/Rpc/LongOperation.lean
+//
+// Code hash 7ee11f1f87575966; a test runs it.
+var LongopRegistryStart = Translation{
+	File:     "rpc/longop/registry.go",
+	Decl:     "Registry.start",
+	Hash:     "7ee11f1f87575966",
+	Evidence: "exercised",
+	Rules: []Rule{
+		LongOperation_Liveness,
+		LongOperation_livenessOf,
+		LongOperation_only_a_named_operation_outlives_its_caller,
+	},
+}
+
+// LongopRegistryStartBoundToCaller is the recorded translation of 3 rules
+// into rpc/longop/registry.go, Registry.startBoundToCaller.
+//
+// Rules carried:
+//   - LongOperation.Liveness, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.livenessOf, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.only_a_named_operation_outlives_its_caller, in spec/lean/Rpc/LongOperation.lean
+//
+// Code hash eb195dba2fdfcd3d; a test runs it.
+var LongopRegistryStartBoundToCaller = Translation{
+	File:     "rpc/longop/registry.go",
+	Decl:     "Registry.startBoundToCaller",
+	Hash:     "eb195dba2fdfcd3d",
+	Evidence: "exercised",
+	Rules: []Rule{
+		LongOperation_Liveness,
+		LongOperation_livenessOf,
+		LongOperation_only_a_named_operation_outlives_its_caller,
+	},
+}
+
+// LongopRegistrySweepLocked is the recorded translation of 8 rules into
+// rpc/longop/registry.go, Registry.sweepLocked.
+//
+// Rules carried:
+//   - LongOperation.Disposition, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.a_finished_operation_keeps_its_answer, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.a_lapsed_lease_drops_the_operation, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.a_lease_does_not_expire_an_answer, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.a_renewal_outruns_the_asking, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.a_standing_lease_keeps_the_operation, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.disposition, in spec/lean/Rpc/LongOperation.lean
+//   - LongOperation.renew, in spec/lean/Rpc/LongOperation.lean
+//
+// Code hash cb2047710f3929bf; a test runs it.
+var LongopRegistrySweepLocked = Translation{
+	File:     "rpc/longop/registry.go",
+	Decl:     "Registry.sweepLocked",
+	Hash:     "cb2047710f3929bf",
+	Evidence: "exercised",
+	Rules: []Rule{
+		LongOperation_Disposition,
+		LongOperation_a_finished_operation_keeps_its_answer,
+		LongOperation_a_lapsed_lease_drops_the_operation,
+		LongOperation_a_lease_does_not_expire_an_answer,
+		LongOperation_a_renewal_outruns_the_asking,
+		LongOperation_a_standing_lease_keeps_the_operation,
+		LongOperation_disposition,
+		LongOperation_renew,
+	},
+}

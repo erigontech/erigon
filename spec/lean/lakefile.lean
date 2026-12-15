@@ -8,3 +8,6 @@ lean_lib Storage
 
 @[default_target]
 lean_lib Archival
+
+@[default_target]
+lean_lib Rpc

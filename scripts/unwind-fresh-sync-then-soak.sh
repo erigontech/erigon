@@ -50,6 +50,7 @@ INTEGRATION_BIN="${INTEGRATION_BIN:-./build/bin/integration}"
 # force_perstep_commitment_rebuild). The unwind is a handful of steps,
 # far shallower than any soak iteration, so these are safety nets.
 REBUILD_SETHEAD_TIMEOUT_SEC="${REBUILD_SETHEAD_TIMEOUT_SEC:-3600}"
+REBUILD_SETHEAD_LEASE_SEC="${REBUILD_SETHEAD_LEASE_SEC:-300}"
 REBUILD_RECOVERY_TIMEOUT_SEC="${REBUILD_RECOVERY_TIMEOUT_SEC:-7200}"
 SYNC_TIMEOUT_SEC="${SYNC_TIMEOUT_SEC:-1800}"
 # Aggregator step size in txnums. Phase 5's disk-clean assertion needs
@@ -135,8 +136,10 @@ force_perstep_commitment_rebuild() {
         # The op id makes the node own the unwind: re-issuing the same
         # call re-attaches instead of starting a second one, so a reply
         # lost to the write deadline costs a round trip, not the run.
+        # The lease must outlast the gap between asks, which is the node's
+        # own attach wait of about two minutes.
         resp=$(curl -s --max-time "$remaining" -X POST -H "Content-Type: application/json" \
-            --data "{\"jsonrpc\":\"2.0\",\"method\":\"debug_setHead\",\"params\":[\"$target_hex\",\"$op_id\"],\"id\":1}" \
+            --data "{\"jsonrpc\":\"2.0\",\"method\":\"debug_setHead\",\"params\":[\"$target_hex\",\"$op_id\",\"$(printf '0x%x' "$REBUILD_SETHEAD_LEASE_SEC")\"],\"id\":1}" \
             "$RPC")
         echo "$resp" | grep -q '"code":-32002' && continue
         [[ -z "$resp" ]] && { sleep 5; continue; }

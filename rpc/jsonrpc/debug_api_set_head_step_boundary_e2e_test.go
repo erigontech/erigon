@@ -266,7 +266,7 @@ func (f *stepBoundaryFixture) unwindAndReExecute(t *testing.T, target midStepTar
 	require.NotEqual(t, common.Hash{}, targetHash)
 	roTx.Rollback()
 
-	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(target.block), nil),
+	require.NoError(t, api.SetHead(ctx, hexutil.Uint64(target.block), nil, nil),
 		"SetHead to a mid-step target must succeed")
 
 	roTx, err = m.DB.BeginRo(ctx)

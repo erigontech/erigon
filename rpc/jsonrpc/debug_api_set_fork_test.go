@@ -19,12 +19,14 @@ package jsonrpc
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/rpc/longop"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
@@ -55,7 +57,7 @@ func TestDebugSetFork_UnavailableWhenBackendLacksForkController(t *testing.T) {
 	t.Parallel()
 
 	api := &DebugAPIImpl{ethBackend: bareBackend{}}
-	result, err := api.SetFork(context.Background(), "target-chain", "any-ucan", nil)
+	result, err := api.SetFork(context.Background(), "target-chain", "any-ucan", nil, nil)
 	require.Nil(t, result)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "not available in this deployment")
@@ -78,7 +80,7 @@ func TestDebugSetFork_DelegatesToForkController(t *testing.T) {
 		},
 	}
 	api := &DebugAPIImpl{ethBackend: fc, longOps: longop.NewRegistry(t.Context())}
-	result, err := api.SetFork(context.Background(), "hoodi-fork-42", "b64-ucan-blob", nil)
+	result, err := api.SetFork(context.Background(), "hoodi-fork-42", "b64-ucan-blob", nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Equal(t, "hoodi-fork-42", fc.got, "RPC must forward chainName")
@@ -98,7 +100,7 @@ func TestDebugSetFork_PropagatesControllerError(t *testing.T) {
 
 	fc := &forkControllerBackend{err: errors.New("target chain has no parent relationship with current")}
 	api := &DebugAPIImpl{ethBackend: fc, longOps: longop.NewRegistry(t.Context())}
-	result, err := api.SetFork(context.Background(), "some-fork", "b64-ucan-blob", nil)
+	result, err := api.SetFork(context.Background(), "some-fork", "b64-ucan-blob", nil, nil)
 	require.Nil(t, result)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no parent relationship")
@@ -136,7 +138,7 @@ func TestSetForkWithAnIdIsResumable(t *testing.T) {
 	}
 	id := "fork-transition-1"
 
-	result, err := api.SetFork(t.Context(), "hoodi-fork-42", "b64-ucan-blob", &id)
+	result, err := api.SetFork(t.Context(), "hoodi-fork-42", "b64-ucan-blob", &id, nil)
 	require.Nil(t, result)
 	require.ErrorIs(t, err, longop.ErrInProgress)
 	var inProgress *longop.InProgressError
@@ -144,9 +146,54 @@ func TestSetForkWithAnIdIsResumable(t *testing.T) {
 	require.Equal(t, longop.ErrCodeOperationInProgress, inProgress.ErrorCode())
 
 	close(fc.release)
-	result, err = api.SetFork(t.Context(), "hoodi-fork-42", "b64-ucan-blob", &id)
+	result, err = api.SetFork(t.Context(), "hoodi-fork-42", "b64-ucan-blob", &id, nil)
 	require.NoError(t, err)
 	require.Equal(t, "hoodi-fork-42", result.ToChain)
 	require.True(t, result.RestartRequired)
 	require.Equal(t, int32(1), fc.calls.Load(), "the fork transition ran twice")
+}
+
+// leaseWatchForkController reports when the node dropped its transition.
+type leaseWatchForkController struct {
+	rpchelper.ApiBackend
+	enter   sync.Once
+	drop    sync.Once
+	entered chan struct{}
+	dropped chan struct{}
+}
+
+func (c *leaseWatchForkController) SetFork(ctx context.Context, _, _ string) (*rpchelper.SetForkResult, error) {
+	c.enter.Do(func() { close(c.entered) })
+	<-ctx.Done()
+	c.drop.Do(func() { close(c.dropped) })
+	return nil, ctx.Err()
+}
+
+// A fork transition is held on the same terms as any other long operation: the
+// caller names a lease and keeps it alive by asking again.
+func TestSetForkDropsATransitionWhoseLeaseLapses(t *testing.T) {
+	t.Parallel()
+
+	fc := &leaseWatchForkController{entered: make(chan struct{}), dropped: make(chan struct{})}
+	api := &DebugAPIImpl{
+		ethBackend: fc,
+		longOps:    longop.NewRegistry(t.Context()),
+		attachWait: 20 * time.Millisecond,
+	}
+	id := "fork-transition-2"
+	lease := hexutil.Uint64(1)
+
+	_, err := api.SetFork(t.Context(), "hoodi-fork-42", "b64-ucan-blob", &id, &lease)
+	require.ErrorIs(t, err, longop.ErrInProgress)
+
+	select {
+	case <-fc.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("transition never started")
+	}
+	select {
+	case <-fc.dropped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("nobody asked again within the lease, so the transition should have been dropped")
+	}
 }

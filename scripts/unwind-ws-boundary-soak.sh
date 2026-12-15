@@ -47,6 +47,7 @@ WS_SLOTS="${WS_SLOTS_OVERRIDE:-$WS_SLOTS_DEFAULT}"
 
 RECOVERY_TIMEOUT_SEC="${RECOVERY_TIMEOUT_SEC:-21600}"    # 6 hours
 SETHEAD_CALL_TIMEOUT_SEC="${SETHEAD_CALL_TIMEOUT_SEC:-21600}"
+SETHEAD_LEASE_SEC="${SETHEAD_LEASE_SEC:-300}"
 RECOVERY_WINDOW_BLOCKS="${RECOVERY_WINDOW_BLOCKS:-1000}"
 POLL_INTERVAL_SEC="${POLL_INTERVAL_SEC:-30}"
 
@@ -122,10 +123,24 @@ echo "  target=$target ($target_hex)"
 log_marker=$(date -Iseconds -u)
 start_ts=$SECONDS
 echo "$(date -u +%FT%TZ) calling debug_setHead($target_hex)..."
-resp=$(curl -s --max-time "$SETHEAD_CALL_TIMEOUT_SEC" \
-    -X POST -H "Content-Type: application/json" \
-    --data "{\"jsonrpc\":\"2.0\",\"method\":\"debug_setHead\",\"params\":[\"$target_hex\"],\"id\":1}" \
-    "$RPC")
+# The op id makes the node own the unwind rather than this connection, and the
+# lease is what keeps it owned: each ask renews it, and -32002 means the unwind
+# is still going. Without an id the node has nothing to read interest from but
+# the socket, so a timed-out curl would drop the unwind.
+op_id="ws-boundary-${target}"
+lease_hex=$(printf '0x%x' "$SETHEAD_LEASE_SEC")
+sethead_deadline=$(( SECONDS + SETHEAD_CALL_TIMEOUT_SEC ))
+while :; do
+    remaining=$(( sethead_deadline - SECONDS ))
+    (( remaining <= 0 )) && break
+    resp=$(curl -s --max-time "$remaining" \
+        -X POST -H "Content-Type: application/json" \
+        --data "{\"jsonrpc\":\"2.0\",\"method\":\"debug_setHead\",\"params\":[\"$target_hex\",\"$op_id\",\"$lease_hex\"],\"id\":1}" \
+        "$RPC")
+    echo "$resp" | grep -q '"code":-32002' && continue
+    [[ -z "$resp" ]] && { sleep 5; continue; }
+    break
+done
 sethead_dur=$(( SECONDS - start_ts ))
 sethead_err=$(echo "$resp" | jq -r '.error.message // empty' 2>/dev/null || echo "")
 if [[ -n "$sethead_err" ]]; then

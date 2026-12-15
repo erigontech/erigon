@@ -1415,5 +1415,106 @@
     "tags": [
       "Lookup.Attestation"
     ]
+  },
+  {
+    "file": "rpc/jsonrpc/debug_api.go",
+    "decl": "leaseAttachment",
+    "rules": [
+      "LongOperation.a_lease_with_a_name_is_admitted",
+      "LongOperation.a_lease_without_a_name_is_refused",
+      "LongOperation.admissible",
+      "LongOperation.an_unnamed_operation_without_a_lease_is_admitted"
+    ],
+    "hash": "07ebd79f19eef987",
+    "evidence": "exercised",
+    "tags": [
+      "LongOperation.a_lease_with_a_name_is_admitted",
+      "LongOperation.a_lease_without_a_name_is_refused"
+    ]
+  },
+  {
+    "file": "rpc/longop/registry.go",
+    "decl": "Attachment.lease",
+    "rules": [
+      "LongOperation.Attachment",
+      "LongOperation.a_declared_lease_is_honoured",
+      "LongOperation.a_lease_outlasts_the_wait_it_answers",
+      "LongOperation.clearOfWait",
+      "LongOperation.declaredOr",
+      "LongOperation.honouredLease",
+      "LongOperation.no_declared_lease_falls_back"
+    ],
+    "hash": "b51e5451e72e0bfc",
+    "evidence": "exercised",
+    "tags": [
+      "LongOperation.a_declared_lease_is_honoured",
+      "LongOperation.a_lease_outlasts_the_wait_it_answers",
+      "LongOperation.no_declared_lease_falls_back"
+    ]
+  },
+  {
+    "file": "rpc/longop/registry.go",
+    "decl": "Registry.attach",
+    "rules": [
+      "LongOperation.AttachResult",
+      "LongOperation.a_free_name_starts_one_operation",
+      "LongOperation.a_name_in_use_by_other_work_is_rejected",
+      "LongOperation.asking_again_is_not_a_second_operation",
+      "LongOperation.attach"
+    ],
+    "hash": "2cc8c5a1b2371847",
+    "evidence": "exercised",
+    "tags": [
+      "LongOperation.a_free_name_starts_one_operation",
+      "LongOperation.a_name_in_use_by_other_work_is_rejected",
+      "LongOperation.asking_again_is_not_a_second_operation"
+    ]
+  },
+  {
+    "file": "rpc/longop/registry.go",
+    "decl": "Registry.start",
+    "rules": [
+      "LongOperation.Liveness",
+      "LongOperation.livenessOf",
+      "LongOperation.only_a_named_operation_outlives_its_caller"
+    ],
+    "hash": "7ee11f1f87575966",
+    "evidence": "exercised",
+    "tags": [
+      "LongOperation.only_a_named_operation_outlives_its_caller"
+    ]
+  },
+  {
+    "file": "rpc/longop/registry.go",
+    "decl": "Registry.startBoundToCaller",
+    "rules": [
+      "LongOperation.Liveness",
+      "LongOperation.livenessOf",
+      "LongOperation.only_a_named_operation_outlives_its_caller"
+    ],
+    "hash": "eb195dba2fdfcd3d",
+    "evidence": "exercised"
+  },
+  {
+    "file": "rpc/longop/registry.go",
+    "decl": "Registry.sweepLocked",
+    "rules": [
+      "LongOperation.Disposition",
+      "LongOperation.a_finished_operation_keeps_its_answer",
+      "LongOperation.a_lapsed_lease_drops_the_operation",
+      "LongOperation.a_lease_does_not_expire_an_answer",
+      "LongOperation.a_renewal_outruns_the_asking",
+      "LongOperation.a_standing_lease_keeps_the_operation",
+      "LongOperation.disposition",
+      "LongOperation.renew"
+    ],
+    "hash": "cb2047710f3929bf",
+    "evidence": "exercised",
+    "tags": [
+      "LongOperation.a_finished_operation_keeps_its_answer",
+      "LongOperation.a_lapsed_lease_drops_the_operation",
+      "LongOperation.a_lease_does_not_expire_an_answer",
+      "LongOperation.a_standing_lease_keeps_the_operation"
+    ]
   }
 ]
