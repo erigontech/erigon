@@ -17,6 +17,8 @@
 package forkchoice
 
 import (
+	"bytes"
+
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -69,7 +71,7 @@ func preparePostState(postState *state.CachingBeaconState, block *cltypes.Beacon
 	}
 	postState.ProposerLookahead().CopyTo(prepared.proposerLookahead)
 	if postState.Slot()%cfg.SlotsPerEpoch == 0 {
-		prepared.randaoMixes = copyRandaoMixes(postState.RandaoMixes())
+		prepared.randaoMixes = bytes.Clone(postState.RandaoMixes().Bytes())
 	} else {
 		prepared.randaoDelta = randaoDelta{
 			epoch: state.Epoch(postState),

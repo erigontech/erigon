@@ -17,9 +17,7 @@
 package handler
 
 import (
-	"io"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"testing"
 
@@ -32,27 +30,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
-func randaoVector(cfg *clparams.BeaconChainConfig, mixes map[uint64]common.Hash) []byte {
-	vec := make([]byte, cfg.EpochsPerHistoricalVector*32)
-	for index, mix := range mixes {
-		copy(vec[index*32:], mix[:])
-	}
-	return vec
-}
-
-func getRandaoBody(t *testing.T, handler *ApiHandler, path string) (int, string) {
-	server := httptest.NewServer(handler.mux)
-	defer server.Close()
-	req, err := http.NewRequestWithContext(t.Context(), "GET", server.URL+path, nil)
-	require.NoError(t, err)
-	resp, err := server.Client().Do(req)
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	out, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	return resp.StatusCode, string(out)
-}
-
 func TestGetRandaoFromForkchoice(t *testing.T) {
 	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
 	postRoot, err := postState.HashSSZ()
@@ -62,18 +39,18 @@ func TestGetRandaoFromForkchoice(t *testing.T) {
 
 	cfg := handler.beaconChainCfg
 	stateEpoch := postState.Slot() / cfg.SlotsPerEpoch
-	fcu.RandaoMixesVal = map[common.Hash][]byte{
-		lastRoot: randaoVector(cfg, map[uint64]common.Hash{
-			stateEpoch % cfg.EpochsPerHistoricalVector:       {0x11, 0x22},
-			(stateEpoch - 1) % cfg.EpochsPerHistoricalVector: {0x33, 0x44},
-		}),
+	fcu.RandaoMixesVal = map[common.Hash]map[uint64]common.Hash{
+		lastRoot: {
+			stateEpoch:     {0x11, 0x22},
+			stateEpoch - 1: {0x33, 0x44},
+		},
 	}
 
-	code, body := getRandaoBody(t, handler, "/eth/v1/beacon/states/0x"+common.Bytes2Hex(postRoot[:])+"/randao")
+	code, body := getProposerDutiesStatus(t, handler, "/eth/v1/beacon/states/0x"+common.Bytes2Hex(postRoot[:])+"/randao")
 	require.Equal(t, http.StatusOK, code)
 	require.Equal(t, `{"data":{"randao":"0x1122000000000000000000000000000000000000000000000000000000000000"},"execution_optimistic":false,"finalized":false}`+"\n", body)
 
-	code, body = getRandaoBody(t, handler, "/eth/v1/beacon/states/0x"+common.Bytes2Hex(postRoot[:])+"/randao?epoch="+strconv.FormatUint(stateEpoch-1, 10))
+	code, body = getProposerDutiesStatus(t, handler, "/eth/v1/beacon/states/0x"+common.Bytes2Hex(postRoot[:])+"/randao?epoch="+strconv.FormatUint(stateEpoch-1, 10))
 	require.Equal(t, http.StatusOK, code)
 	require.Equal(t, `{"data":{"randao":"0x3344000000000000000000000000000000000000000000000000000000000000"},"execution_optimistic":false,"finalized":false}`+"\n", body)
 }
@@ -95,16 +72,14 @@ func TestGetRandaoNonCanonicalForkchoice(t *testing.T) {
 
 	cfg := handler.beaconChainCfg
 	stateEpoch := nonCanonicalBlock.Block.Slot / cfg.SlotsPerEpoch
-	fcu.RandaoMixesVal = map[common.Hash][]byte{
-		root: randaoVector(cfg, map[uint64]common.Hash{stateEpoch % cfg.EpochsPerHistoricalVector: {0x55, 0x66}}),
-	}
+	fcu.RandaoMixesVal = map[common.Hash]map[uint64]common.Hash{root: {stateEpoch: {0x55, 0x66}}}
 	path := "/eth/v1/beacon/states/0x" + common.Bytes2Hex(nonCanonicalBlock.Block.StateRoot[:]) + "/randao"
 
-	code, body := getRandaoBody(t, handler, path)
+	code, body := getProposerDutiesStatus(t, handler, path)
 	require.Equal(t, http.StatusOK, code)
 	require.Equal(t, `{"data":{"randao":"0x5566000000000000000000000000000000000000000000000000000000000000"},"execution_optimistic":false,"finalized":false}`+"\n", body)
 
 	delete(fcu.RandaoMixesVal, root)
-	code, _ = getRandaoBody(t, handler, path)
+	code, _ = getProposerDutiesStatus(t, handler, path)
 	require.Equal(t, http.StatusNotFound, code)
 }

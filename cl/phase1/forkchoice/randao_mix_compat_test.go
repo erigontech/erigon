@@ -36,14 +36,6 @@ func newRandaoStore(cfg *clparams.BeaconChainConfig, graph *getFinalizedExecutio
 	return &ForkChoiceStore{beaconCfg: cfg, forkGraph: graph, randaoMixesLists: mixes, randaoDeltas: deltas}
 }
 
-func putVector(store *ForkChoiceStore, root common.Hash, vec []byte) {
-	store.randaoMixesLists.Add(root, vec)
-}
-
-func mixAt(store *ForkChoiceStore, root common.Hash, epoch uint64) (common.Hash, bool) {
-	return store.RandaoMix(root, epoch)
-}
-
 func cachedMix(store *ForkChoiceStore, root common.Hash, i int) common.Hash {
 	v, ok := store.randaoMixesLists.Peek(root)
 	if !ok {

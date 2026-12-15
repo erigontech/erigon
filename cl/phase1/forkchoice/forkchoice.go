@@ -17,6 +17,7 @@
 package forkchoice
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
 	"slices"
@@ -472,7 +473,7 @@ func NewForkChoiceStore(
 		}
 	}
 	totalActiveBalances.Add(anchorRoot, anchorTotalActiveBalance)
-	randaoMixesLists.Add(anchorRoot, copyRandaoMixes(anchorState.RandaoMixes()))
+	randaoMixesLists.Add(anchorRoot, bytes.Clone(anchorState.RandaoMixes().Bytes()))
 	// Seed the eth2Root→eth1Hash mapping for the anchor block so that
 	// fork choice can resolve the EL genesis hash at startup.
 	var anchorExecutionHash common.Hash
@@ -1079,14 +1080,7 @@ func (f *ForkChoiceStore) LowestAvailableSlot() uint64 {
 	return f.forkGraph.LowestAvailableSlot()
 }
 
-func copyRandaoMixes(mixes solid.HashVectorSSZ) []byte {
-	out := make([]byte, len(mixes.Bytes()))
-	copy(out, mixes.Bytes())
-	return out
-}
-
 func (f *ForkChoiceStore) RandaoMix(blockRoot common.Hash, epoch uint64) (common.Hash, bool) {
-	index := epoch % f.beaconCfg.EpochsPerHistoricalVector
 	var candidate common.Hash
 	found := false
 	for root := blockRoot; ; {
@@ -1094,13 +1088,11 @@ func (f *ForkChoiceStore) RandaoMix(blockRoot common.Hash, epoch uint64) (common
 		if !ok {
 			return common.Hash{}, false
 		}
+		headerEpoch := h.Slot / f.beaconCfg.SlotsPerEpoch
 		// Deltas are valid only on top of a cached vector, so a walk that misses one returns false.
-		if f.randaoMixesLists.Contains(root) {
-			mixes, ok := f.randaoMixesLists.Get(root)
-			if !ok {
-				return common.Hash{}, false
-			}
+		if mixes, ok := f.randaoMixesLists.Get(root); ok {
 			if !found {
+				index := min(epoch, headerEpoch) % f.beaconCfg.EpochsPerHistoricalVector
 				copy(candidate[:], mixes[index*length.Hash:(index+1)*length.Hash])
 			}
 			return candidate, true
@@ -1109,7 +1101,7 @@ func (f *ForkChoiceStore) RandaoMix(blockRoot common.Hash, epoch uint64) (common
 		if !ok {
 			return common.Hash{}, false
 		}
-		if !found && (h.Slot/f.beaconCfg.SlotsPerEpoch)%f.beaconCfg.EpochsPerHistoricalVector == index {
+		if !found && delta.epoch <= epoch {
 			candidate, found = delta.delta, true
 		}
 		root = h.ParentRoot

@@ -36,7 +36,8 @@ func TestRandaoMixNearestDeltaWinsAcrossVectorWrap(t *testing.T) {
 	r9 := c.addDelta(9, r0, 0)
 	r521 := c.addDelta(521, r9, 0)
 
-	requireMix(t, c, r521, 1, deltaMix(521, 0))
+	requireMix(t, c, r521, 2, deltaMix(9, 0))
+	requireMix(t, c, r521, 64, deltaMix(9, 0))
 	requireMix(t, c, r521, 65, deltaMix(521, 0))
 	requireMix(t, c, r9, 1, deltaMix(9, 0))
 }

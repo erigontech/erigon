@@ -66,7 +66,7 @@ func (c *randaoChain) baseVector() []byte {
 func (c *randaoChain) addVector(slot uint64, parent common.Hash) common.Hash {
 	root := randaoRoot(slot, 0)
 	c.graph.headers[root] = &cltypes.BeaconBlockHeader{Slot: slot, ParentRoot: parent}
-	putVector(c.store, root, c.baseVector())
+	c.store.randaoMixesLists.Add(root, c.baseVector())
 	return root
 }
 
@@ -88,7 +88,7 @@ func (c *randaoChain) case1() map[uint64]common.Hash {
 
 func (c *randaoChain) pressureVectors(n int, tag byte) {
 	for i := range n {
-		putVector(c.store, common.Hash{0xe0, tag, byte(i >> 8), byte(i)}, c.baseVector())
+		c.store.randaoMixesLists.Add(common.Hash{0xe0, tag, byte(i >> 8), byte(i)}, c.baseVector())
 	}
 }
 
@@ -100,14 +100,14 @@ func (c *randaoChain) pressureDeltas(n int, tag byte) {
 
 func requireMix(t *testing.T, c *randaoChain, root common.Hash, epoch uint64, want common.Hash) {
 	t.Helper()
-	got, ok := mixAt(c.store, root, epoch)
+	got, ok := c.store.RandaoMix(root, epoch)
 	require.True(t, ok)
 	require.Equal(t, want, got)
 }
 
 func requireNoMix(t *testing.T, c *randaoChain, root common.Hash, epoch uint64) {
 	t.Helper()
-	got, ok := mixAt(c.store, root, epoch)
+	got, ok := c.store.RandaoMix(root, epoch)
 	require.False(t, ok)
 	require.Equal(t, common.Hash{}, got)
 }
@@ -202,6 +202,36 @@ func TestRandaoMixAvailabilityAtCacheBoundaries(t *testing.T) {
 		require.False(t, c.store.randaoDeltas.Contains(x))
 		require.True(t, c.store.randaoDeltas.Contains(r[81]))
 		requireMix(t, c, r[87], 10, deltaMix(87, 0))
+	})
+}
+
+func TestRandaoMixEmptyEpochKeepsPreviousMix(t *testing.T) {
+	t.Run("one_empty_epoch", func(t *testing.T) {
+		c := newRandaoChain(t)
+		r := c.case1()
+		tip := c.addDelta(97, r[87], 0)
+		requireMix(t, c, tip, 11, deltaMix(87, 0))
+	})
+	t.Run("two_empty_epochs", func(t *testing.T) {
+		c := newRandaoChain(t)
+		r := c.case1()
+		tip := c.addDelta(105, r[87], 0)
+		requireMix(t, c, tip, 11, deltaMix(87, 0))
+		requireMix(t, c, tip, 12, deltaMix(87, 0))
+		requireMix(t, c, tip, 13, deltaMix(105, 0))
+	})
+	t.Run("epoch_equals_first_block_epoch", func(t *testing.T) {
+		c := newRandaoChain(t)
+		r := c.case1()
+		tip := c.addDelta(97, r[87], 0)
+		requireMix(t, c, tip, 12, deltaMix(97, 0))
+		requireMix(t, c, tip, 10, deltaMix(87, 0))
+	})
+	t.Run("empty_epoch_after_vector_block", func(t *testing.T) {
+		c := newRandaoChain(t)
+		v := c.addVector(80, common.Hash{})
+		tip := c.addDelta(97, v, 0)
+		requireMix(t, c, tip, 11, baseMix(10))
 	})
 }
 
