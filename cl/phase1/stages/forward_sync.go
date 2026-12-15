@@ -68,14 +68,20 @@ func processDownloadedBlockBatches(
 				logger.Debug("[Caplin] forward sync missing segment, will retry", "blockSlot", block.Block.Slot)
 				return initialProgress, nil
 			}
-			if errors.Is(err, forkchoice.ErrParentEnvelopePending) {
-				// Keep progress from earlier blocks while this child waits for its parent's envelope.
+			anchorChild := block.Block.ParentRoot == cfg.forkChoice.AnchorRoot()
+			parentPending := errors.Is(err, forkchoice.ErrParentEnvelopePending)
+			if parentPending && anchorChild {
 				// The sync anchor's envelope is recovered separately from block batches.
-				if block.Block.ParentRoot == cfg.forkChoice.AnchorRoot() {
-					if recoveryErr := ensureAnchorEnvelopeOnce(ctx, cfg, block); recoveryErr != nil {
-						logger.Debug("[Caplin] forward sync: anchor envelope recovery failed", "err", recoveryErr)
-					}
+				if recoveryErr := ensureAnchorEnvelopeOnce(ctx, cfg, block); recoveryErr != nil {
+					logger.Debug("[Caplin] forward sync: anchor envelope recovery failed", "err", recoveryErr)
 				}
+			}
+			if anchorChild && payloadInvalid(cfg.forkChoice, block.Block.ParentRoot) {
+				// The trusted anchor is at fault, not the peer that served its child.
+				return progress, fmt.Errorf("%w: anchor payload is invalid: %w", network2.ErrUnattributableProcess, err)
+			}
+			if parentPending {
+				// Keep progress from earlier blocks while this child waits for its parent's envelope.
 				logger.Debug("[Caplin] forward sync: parent envelope pending, will retry", "blockSlot", block.Block.Slot)
 				return progress, nil
 			}
@@ -101,7 +107,19 @@ func processDownloadedBlockBatches(
 				if !anchorEnvelopeMatches(cfg.gloasHeldAnchor.envelope, blockRoot) && anchorEnvelopeMatches(env, blockRoot) {
 					cfg.gloasHeldAnchor = heldAnchorEnvelope{envelope: env}
 				}
-			} else if ok {
+				// An embedded EL collects the payload from the batch, and no later batch has to hold the anchor again.
+				if shouldInsert && checkHeldAnchorEnvelope(cfg, blockRoot) {
+					if err := ensureAnchorEnvelopeOnce(ctx, cfg, nil); err != nil {
+						logger.Debug("[Caplin] forward sync: anchor envelope recovery failed", "err", err)
+					}
+				}
+				env = nil
+				if cfg.forkChoice.HasEnvelope(blockRoot) {
+					env = localAnchorEnvelope(cfg, blockRoot)
+				}
+				ok = env != nil
+			}
+			if ok {
 				if err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, block.Block, blockRoot, env, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), false); err != nil {
 					return initialProgress, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, err)
 				}
@@ -412,6 +430,24 @@ func localAnchorEnvelope(cfg *Cfg, root common.Hash) *cltypes.SignedExecutionPay
 	return nil
 }
 
+// checkHeldAnchorEnvelope reports whether the held envelope is valid for the anchor, and drops an invalid one.
+func checkHeldAnchorEnvelope(cfg *Cfg, anchorRoot common.Hash) bool {
+	anchorState, err := cfg.forkChoice.GetStateAtBlockRoot(anchorRoot)
+	if err != nil || anchorState == nil {
+		return false
+	}
+	bid := anchorState.GetLatestExecutionPayloadBid()
+	if bid == nil {
+		return false
+	}
+	if _, err := validateAndRecordAnchorEnvelope(cfg, anchorState, anchorRoot, bid, cfg.gloasHeldAnchor.envelope); err != nil {
+		log.Debug("[Caplin] Held anchor envelope is invalid", "anchorRoot", anchorRoot, "err", err)
+		cfg.gloasHeldAnchor = heldAnchorEnvelope{}
+		return false
+	}
+	return true
+}
+
 // checkAnchorChild rejects a child of the anchor whose proposer signature is known to be wrong.
 func checkAnchorChild(cfg *Cfg, anchorRoot common.Hash, child *cltypes.SignedBeaconBlock) error {
 	if child == nil {
@@ -424,10 +460,8 @@ func checkAnchorChild(cfg *Cfg, anchorRoot common.Hash, child *cltypes.SignedBea
 	}); err != nil {
 		return err
 	}
-	if ok, err := check(); ok {
-		return err
-	}
-	return nil
+	_, err := check()
+	return err
 }
 
 // ensureAnchorEnvelopeOnce recovers and validates the checkpoint anchor's envelope.
@@ -498,9 +532,12 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg, child *cltypes.Sign
 	fromDisk := env != nil
 	if fromDisk {
 		cfg.gloasHeldAnchor = heldAnchorEnvelope{}
-	} else if err := checkAnchorChild(cfg, anchorRoot, child); err != nil {
-		return err
-	} else if anchorEnvelopeMatches(cfg.gloasHeldAnchor.envelope, anchorRoot) {
+	} else if child != nil {
+		if _, err := childProposerSignature(cfg.beaconCfg, anchorState, child)(); err != nil {
+			return err
+		}
+	}
+	if !fromDisk && anchorEnvelopeMatches(cfg.gloasHeldAnchor.envelope, anchorRoot) {
 		env = cfg.gloasHeldAnchor.envelope
 		if err := validate(env); err != nil {
 			cfg.gloasHeldAnchor = heldAnchorEnvelope{}

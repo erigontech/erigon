@@ -521,6 +521,11 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 		return block, block != nil
 	})
 	envelopes, storedEnvelopeRoots := storedParentEnvelopes(envelopeRoots, cfg.forkChoice.HasEnvelope, cfg.forkChoice.ReadEnvelopeFromDisk)
+	for _, root := range missingEnvelopeRoots(envelopeRoots, envelopes) {
+		if held := localAnchorEnvelope(cfg, root); held != nil {
+			envelopes[root] = held
+		}
+	}
 	var invalid map[*cltypes.SignedBeaconBlock]error
 	if remaining := missingEnvelopeRoots(envelopeRoots, envelopes); len(remaining) > 0 {
 		var checked, unchecked [][32]byte
@@ -1046,7 +1051,11 @@ type envelopeStatusReader interface {
 // envelopeResolved reports whether fetching or waiting for an envelope can stop.
 // This includes terminal failures and stored envelopes that still need execution validation.
 func envelopeResolved(store envelopeStatusReader, root common.Hash) bool {
-	if store.HasEnvelope(root) || store.IsEnvelopeRejected(root) || store.IsBlockInvalid(root) {
+	return store.HasEnvelope(root) || payloadInvalid(store, root)
+}
+
+func payloadInvalid(store envelopeStatusReader, root common.Hash) bool {
+	if store.IsEnvelopeRejected(root) || store.IsBlockInvalid(root) {
 		return true
 	}
 	status, _ := store.GetRecentExecutionPayloadStatusByRoot(root)
