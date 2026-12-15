@@ -2231,6 +2231,19 @@ func (result *execResult) calcFees(
 		addrAcc := emitResolvedBalance(addWrites, vm, result.Coinbase, taskVersion, txIndex,
 			newCoinbaseBalance, coinbaseAcc, coinbaseNonce, coinbaseCodeHash,
 			coinbaseNetDestructed, coinbaseSelfdestructed, coinbaseWasContract, skipAddress, chainRules.IsAmsterdam)
+		if coinbaseCreatedContract {
+			// The credit resolved the record from the floor (pre-recreate) account, so it
+			// carries incarnation 0. The worker recreated the coinbase this tx: re-stamp the
+			// record with its incarnation and create flag so the merge keeps them.
+			if wv, ok := result.TxOut.GetAccountValues(result.Coinbase); ok {
+				addrAcc.Incarnation = wv.Val.Incarnation()
+			}
+			addWrites.SetAccountValues(result.Coinbase, state.NewAccountValuesWrite(result.Coinbase, taskVersion, addrAcc))
+			addWrites.SetCreateContract(result.Coinbase, &state.VersionedWrite[bool]{
+				WriteHeader: state.WriteHeader{Address: result.Coinbase, Path: state.CreateContractPath, Version: taskVersion},
+				Val:         true,
+			})
+		}
 		// When the fee credit revives a coinbase absent from the committed domain, a
 		// CodeHashPath read resolves from its own cell, not the ValuesPath account — so
 		// without this sibling it reads back NilCodeHash instead of the revived account's
@@ -3462,7 +3475,11 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			ts := state.NewWithVersionMap(reader, be.blockState.VersionMap).WithTxContext(finalVersion.BlockNum, finalVersion.TxIndex)
 			defer ts.Close()
 			ts.SetVersion(finalVersion.Incarnation)
-			ts.StartAccessRecording(pe.cfg.chainConfig.IsAmsterdam(header.Time))
+			// This fresh finalize state carries no tracer hooks, so pass the BAL-tracer
+			// request explicitly: a pre-Amsterdam tracer still needs finalization's
+			// access-only addresses recorded.
+			balTracer := pe.cfg.vmConfig != nil && pe.cfg.vmConfig.Tracer != nil && pe.cfg.vmConfig.Tracer.OnBlockAccessList != nil
+			ts.StartAccessRecording(pe.cfg.chainConfig.IsAmsterdam(header.Time) || balTracer)
 
 			if tt := finalTask; tt != nil {
 				// Syscalls share the main ts so their writes land in

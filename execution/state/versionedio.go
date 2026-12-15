@@ -71,11 +71,12 @@ const (
 // that produced the value and the tier it came from.  Shared by every
 // per-path read via embedding in VersionedRead.
 type ReadHeader struct {
-	Source    ReadSource
-	Version   Version
-	internal  bool // conflict-detection only; excluded from the block access list
-	wiped     bool // a balance read of the zero a destruct left, at the destruct's version
-	accSource AccountSource
+	Source       ReadSource
+	Version      Version
+	internal     bool // conflict-detection only; excluded from the block access list
+	wiped        bool // a balance read of the zero a destruct left, at the destruct's version
+	recordServed bool // a balance/nonce/code-hash field composed from the ValuesPath record, with no field cell of its own
+	accSource    AccountSource
 }
 
 // VersionedRead is a single versioned read.  The per-path map it lives in fixes

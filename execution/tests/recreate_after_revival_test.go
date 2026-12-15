@@ -237,6 +237,9 @@ func TestCoinbaseRecreatedWithCodeAfterFeeRevival(t *testing.T) {
 				code, err := st.GetCode(accounts.InternAddress(coinbase))
 				require.NoError(t, err)
 				require.Equal(t, runtime, code)
+				inc, err := st.GetIncarnation(accounts.InternAddress(coinbase))
+				require.NoError(t, err)
+				require.Equal(t, uint64(1), inc, "the fee credit must preserve the recreated coinbase's incarnation")
 			})
 		})
 	}

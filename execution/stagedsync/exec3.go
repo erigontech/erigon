@@ -745,7 +745,11 @@ func handleIncorrectRootHashError(blockNumber uint64, blockHash common.Hash, app
 	}
 	logger.Warn("Unwinding due to incorrect root hash", "to", allowedUnwindTo)
 	if u != nil {
-		if err := u.UnwindTo(allowedUnwindTo, BadBlock(blockHash, ErrInvalidStateRootHash), applyTx); err != nil {
+		// Carry the rejected block's identity in the unwind reason: sync surfaces
+		// reason.ErrBadBlock, and fork choice matches a *RejectedBlockError to find and
+		// discard the rejected canonical tail. A bare error would leave it unidentified.
+		rejected := &RejectedBlockError{Number: blockNumber, Hash: blockHash, Err: ErrInvalidStateRootHash}
+		if err := u.UnwindTo(allowedUnwindTo, BadBlock(blockHash, rejected), applyTx); err != nil {
 			return err
 		}
 	}

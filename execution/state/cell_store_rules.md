@@ -1,18 +1,20 @@
 # Cell-store rules (draft contract)
 
-> **Status note (fromRecord removed).** The `fromRecord` boolean discriminator this
-> document was written around **has been removed**. A cell-less balance/nonce/code-hash
-> read is now served from the `ValuesPath` account record (`accountValues`) and validated
+> **Status note (carrier discriminator required).** A cell-less balance/nonce/code-hash
+> read is served from the `ValuesPath` account record (`accountValues`) and validated
 > against that record **at its recorded version** via the `recordOverride` dispatch
 > (`versionmap.go:recordOverride` + the `source == MapRead && recordOverride(path)` case in
-> `validateReadImpl`). The one-value-per-version invariant (R8) makes the field value a
-> function of the recorded version regardless of which carrier served it, so no
-> record-vs-cell flag is needed. The sections below that discuss *removing* `fromRecord`
-> therefore describe **completed** work; the single current authority is `recordOverride`
-> (the "replace the flag with a first-class recorded source" option, realised as
-> version-dispatch against the record). The R9 relative-balance / `resolveRelativeBalance`
-> / deferred-credit material remains **forward-looking** — it lands in the balance-delta
-> stack (`mh/balance-delta-pr2-build`), not this PR.
+> `validateReadImpl`). **The carrier that served the read must be recorded (R5) and
+> validation must dispatch on it (R7).** R8 binds a value to a version *per carrier*; it
+> does **not** make the field value a function of version *across* carriers: the R12
+> incarnation frontier can drop a dedicated field cell while the `ValuesPath` record
+> persists at the same version, so a field read **served by a cell** must not fall through
+> to the record — the record may hold a different value at that version. The `fromRecord`
+> boolean was removed prematurely on the mistaken premise that R8 made the carrier
+> irrelevant; the discriminator is reinstated as `ReadHeader.recordServed` (a read the
+> record itself served), consistent with R5/R7. The R9 relative-balance /
+> `resolveRelativeBalance` / deferred-credit material remains **forward-looking** — it
+> lands in the balance-delta stack (`mh/balance-delta-pr2-build`), not this PR.
 
 The version map is a cell-based store. The rules below define what an entry *is*,
 how a read resolves, what it depends on, and how it validates. Today these rules
@@ -59,12 +61,12 @@ by a write-side test.
   to a field *cell* read at the same version. So the premise "a cell-less field read
   served by an in-block record is the baseline-absent zero" is false in production,
   and R6 does not by itself let a record-served read and a field-cell read be told
-  apart by version. The record-vs-cell discriminator was consolidated behind the store
-  rather than eliminated: there is no longer a `fromRecord` bool — a cell-less
-  balance/nonce/code-hash read is served from the `ValuesPath` record and validated against
-  that record at its recorded version (`recordOverride` dispatch). R8 (one value per version)
-  makes the field value a function of that version regardless of which carrier served it, so
-  the record-vs-cell distinction no longer needs a flag — see "Extraction status" below.
+  apart by version. The record-vs-cell discriminator is therefore **required** (R5/R7): a
+  cell-less balance/nonce/code-hash read is served from the `ValuesPath` record and validated
+  against that record at its recorded version (`recordOverride` dispatch) **only when the
+  record served it** — carried by `ReadHeader.recordServed`. R8 ties a value to a version
+  *per carrier*, not across carriers, so a read served by a field *cell* the frontier later
+  drops must invalidate rather than match the surviving record — see "Extraction status" below.
 
 ## Validation
 
@@ -209,10 +211,10 @@ in `validateReadImpl` (`versionmap.go:2897`) re-validates the field against the 
 record at the read's recorded version. The discriminator moved from a flag to the recorded
 source, exactly as R5 specified.
 
-## Extraction status (DONE — `fromRecord` removed, `recordOverride` is the single dispatch)
+## Extraction status (`recordOverride` dispatches; the carrier is recorded on the read)
 
-The characterization pass found that `fromRecord` was load-bearing for **two** write-side
-shapes, not one:
+The characterization pass found that the carrier discriminator was load-bearing for **two**
+write-side shapes, not one:
 
 1. **Created account** (fresh, empty record at the creation tx) — the R6 target.
    A cell-less field read here is value-identical to origin-absent (zero).
@@ -220,14 +222,15 @@ shapes, not one:
    companion field cell) — NOT a fresh create. Its cell-less field read resolves a real,
    non-zero value and legitimately shares an in-block version with a field cell.
 
-Both shapes are now handled the same way, without a flag: the cell-less read is served from the
-`ValuesPath` record and validated against that record at its recorded version (`recordOverride`
-dispatch). R8 (one value per version) makes the resolved field value a function of the recorded
-version regardless of which carrier (record or field cell) served it, so the record-vs-cell
-distinction needs no discriminator. This is option (c) below — consolidate **and** replace the
-flag with the recorded source — with no write-side change and no BAL risk. The write-side
-removal of the materialized record itself is the separate R9 relative-balance work (forward,
-`mh/balance-delta-pr2-build`); it is not required for the `fromRecord` removal, which has landed.
+Both record-served shapes resolve the field from the `ValuesPath` record and validate against
+that record at its recorded version (`recordOverride` dispatch), gated on `ReadHeader.recordServed`
+so only a record-served read takes the fall-through. R8 ties a value to a version **per carrier**:
+it does not make the field value a function of version across carriers, so a read served by a
+field *cell* the frontier later drops must invalidate — it cannot borrow the surviving record's
+value at the same version. The `fromRecord` bool was removed on the mistaken premise that R8 made
+the carrier irrelevant; the discriminator is reinstated as `ReadHeader.recordServed` (R5/R7). The
+write-side removal of the materialized record itself is the separate R9 relative-balance work
+(forward, `mh/balance-delta-pr2-build`).
 
 ### Scoping the coinbase materialization (why the record-as-source stays, but the flag goes)
 

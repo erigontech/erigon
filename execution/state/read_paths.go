@@ -657,6 +657,11 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 			if readAccount != nil {
 				hdr.Source = accSource
 				hdr.Version = accVersion
+				// The field has no cell of its own and is composed from the record, so
+				// validation may fall through to the record (R5/R7). A read served by a
+				// field cell is not marked, so a later frontier that drops that cell
+				// invalidates it instead of matching the unchanged record.
+				hdr.recordServed = true
 				// readAccountInternal returns non-nil only for a live account, so the
 				// wrapper reads the field directly with no stateObject alloc or deleted check.
 				r.account = readAccount

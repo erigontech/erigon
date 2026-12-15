@@ -466,6 +466,23 @@ func TestTransientStorageManySlots(t *testing.T) {
 	check(transientScanLimit / 2)
 }
 
+// A tracer that requests the block access list needs access-only addresses — like an
+// EIP-3651 warmed coinbase with a zero tip — recorded even before Amsterdam, where the
+// consensus BAL is not built.
+func TestPrepareRecordsWarmedCoinbaseForBALTracerPreAmsterdam(t *testing.T) {
+	t.Parallel()
+	ts := New(NewNoopReader())
+	defer ts.Close()
+	ts.SetHooks(&tracing.Hooks{OnBlockAccessList: func(uint64, types.BlockAccessList) {}})
+	ts.WithTxContext(1, 0)
+	sender := accounts.InternAddress([20]byte{0x01})
+	coinbase := accounts.InternAddress([20]byte{0xc0})
+	// Pre-Amsterdam rules: Shanghai warms the coinbase (EIP-3651) but no EIP-7928 BAL.
+	ts.Prepare(&chain.Rules{IsBerlin: true, IsShanghai: true}, sender, coinbase, sender, nil, nil)
+	require.True(t, ts.AccessedAddr(coinbase),
+		"the warmed coinbase must be recorded for a BAL-requesting tracer even before Amsterdam")
+}
+
 func TestTransientStorageRevertAcrossClear(t *testing.T) {
 	t.Parallel()
 	for _, clearLast := range []bool{false, true} {

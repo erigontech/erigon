@@ -2507,7 +2507,7 @@ func (ts *TransactionState) Prepare(rules *chain.Rules, sender, coinbase account
 	}
 	ts.ClearTransientStorage()
 	ts.reads.access = nil
-	ts.recordAccess = rules.IsAmsterdam
+	ts.recordAccess = rules.IsAmsterdam || ts.balRequested()
 
 	// EIP-7928 records the EIP-3651 coinbase access even without a priority fee.
 	// The coinbase is the block's fee recipient, a real (non-revertable) access,
@@ -2582,7 +2582,14 @@ func (ts *TransactionState) MarkAddressAccess(addr accounts.Address, revertable 
 // recipient — still reaches the BAL as an access-only entry: its reads are validation-only and
 // FinalizedWrites withholds its created-empty writes.
 func (ts *TransactionState) StartAccessRecording(buildsBAL bool) {
-	ts.recordAccess = buildsBAL
+	ts.recordAccess = buildsBAL || ts.balRequested()
+}
+
+// balRequested reports whether an attached tracer asked for the block access list. Such a
+// tracer needs access-only addresses (e.g. an EIP-3651 warmed coinbase with a zero tip)
+// recorded even before Amsterdam, where the consensus BAL would not be built.
+func (ts *TransactionState) balRequested() bool {
+	return ts.tracingHooks != nil && ts.tracingHooks.OnBlockAccessList != nil
 }
 
 // StopAccessRecording disables versioned access tracking and drops the recorded
