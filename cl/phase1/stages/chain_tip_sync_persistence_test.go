@@ -312,8 +312,9 @@ func TestChainTipSyncRetainsForwardSyncInsertionAfterCollectorFailure(t *testing
 	cfg, _, block, _ := newForwardSyncPersistenceFixture(t)
 	db := &blockWriteErrorDB{RwDB: cfg.indiciesDB, err: errors.New("database write failed"), failures: 1}
 	cfg.indiciesDB = db
-	_, _, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+	_, imported, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
 	require.ErrorIs(t, err, db.err)
+	require.Equal(t, block.Block.Slot, imported, "fork choice accepted the block before its write failed")
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

@@ -102,7 +102,7 @@ type Cfg struct {
 	chainTipRejections           *chainTipRejections
 	ancestorLookupFailedSlot     uint64
 	chainTipGap                  *chainTipGap
-	chainTipGapPartPending       bool // the next ForwardSync run is a part of chainTipGap
+	chainTipGapPartPending       bool // ForkChoice selected the next ForwardSync run as a part of chainTipGap
 	chainTipGapRetrySlot         uint64
 	// chainTipResumeSlot is the slot after a capped window, so a run of skipped slots longer than one request is crossed.
 	chainTipResumeSlot atomic.Uint64
@@ -517,10 +517,10 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 						return ForkChoice
 					}
 					next := MetaCatchingUp(args)
-					// A gap part is bounded in time, unlike an ordinary ForwardSync. Otherwise it waits for a ForkChoice
-					// pass that published the head and the safe block.
+					// A gap part waits for a ForkChoice pass that published the head and the safe block. An epoch lag
+					// goes to ForwardSync, which runs as a gap part while a gap is open.
 					published := err == nil && !cfg.safeUpdatePending
-					if (next == ForwardSync || (published && (next == "" || next == ChainTipSync))) && chainTipGapOpen(cfg) {
+					if published && (next == "" || next == ChainTipSync) && chainTipGapOpen(cfg) {
 						cfg.chainTipGapPartPending = true
 						return ForwardSync
 					}

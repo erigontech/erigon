@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -212,45 +213,59 @@ func TestChildProposerSignatureChecksExpectedProposer(t *testing.T) {
 	})
 }
 
-// Each download part of a chain-tip gap recovers the envelope of the fork block's parent until it is stored. A fork
-// block whose signature cannot be checked against a current state gets the short fetch budget.
+// Each download part of a chain-tip gap first recovers the envelope of the fork block's parent. While the envelope is
+// missing, the part does not download and keeps the gap, so the next part retries. A fork block whose signature cannot
+// be checked gets the short fetch budget, and one with an invalid signature ends the gap.
 func TestChainTipGapDownloadPartRecoversTheForkParentEnvelope(t *testing.T) {
 	for _, tc := range []struct {
-		name                 string
-		signed, currentState bool
-		fetched, short       bool
+		name                         string
+		signed, currentState, stored bool
+		fetched, short, invalid      bool
 	}{
 		{name: "signed", signed: true, currentState: true, fetched: true},
-		{name: "unsigned", currentState: true},
 		{name: "signature not checkable", signed: true, fetched: true, short: true},
+		{name: "unsigned", currentState: true, invalid: true},
+		{name: "stored without a verdict", signed: true, currentState: true, stored: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newEnvelopeGateFixture(t, tc.currentState)
 			if tc.signed {
 				f.sign(t, f.full)
 			}
-			slot := f.full.Block.Slot
-			f.cfg.chainTipGap = &chainTipGap{parent: common.Hash{1}, slot: slot + 10, fork: f.full, next: slot - 1}
-			part := func(ctx context.Context) {
-				f.cfg.chainTipGapPartPending = true
-				download, gap := chainTipGapPart(ctx, log.Root(), f.cfg)
-				require.True(t, download)
-				require.Same(t, f.cfg.chainTipGap, gap)
+			if tc.stored {
+				f.graph.envelopes[f.parentRoot] = f.envelope
 			}
-			failed, cancel := context.WithCancel(t.Context())
-			cancel()
-			part(failed)
-			require.False(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
+			slot := f.full.Block.Slot
+			clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+			clock.EXPECT().GetCurrentSlot().Return(slot).AnyTimes()
+			f.cfg.ethClock = clock
+			gap := &chainTipGap{parent: common.Hash{1}, slot: slot + 10, fork: f.full, next: slot - 1}
+			f.cfg.chainTipGap = gap
+			if tc.fetched {
+				failed, cancel := context.WithCancel(t.Context())
+				cancel()
+				require.NoError(t, forwardSync(failed, log.Root(), f.cfg, Args{}))
+				require.Same(t, gap, f.cfg.chainTipGap, "a part whose fetch failed keeps the gap")
+				require.False(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
+			}
 
-			part(t.Context())
-			part(t.Context())
+			f.cfg.chainTipGapPartPending = true
+			download, partGap := chainTipGapPart(t.Context(), log.Root(), f.cfg)
 
+			if tc.invalid {
+				require.False(t, download)
+				require.Nil(t, f.cfg.chainTipGap)
+				require.Zero(t, f.sentinel.calls)
+				return
+			}
+			require.True(t, download)
+			require.Same(t, gap, partGap)
+			require.True(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
 			if !tc.fetched {
 				require.Zero(t, f.sentinel.calls)
 				return
 			}
 			require.Equal(t, 1, f.sentinel.calls)
-			require.True(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
 			if tc.short {
 				requireAllDeadlinesAtMost(t, f.sentinel.deadlines, uncheckedEnvelopeFetchBudget(f.cfg))
 			} else {

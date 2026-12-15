@@ -127,7 +127,6 @@ func TestForwardSyncEndsAChainTipGapWithoutProgress(t *testing.T) {
 	fork := cltypes.NewSignedBeaconBlock(cfg.beaconCfg, clparams.GloasVersion)
 	fork.Block.Slot = anchorSlot + 1
 	cfg.chainTipGap = &chainTipGap{parent: common.Hash{1}, slot: anchorSlot + 10, fork: fork, next: anchorSlot}
-	cfg.chainTipGapPartPending = true
 
 	require.NoError(t, forwardSync(t.Context(), log.Root(), cfg, Args{}))
 

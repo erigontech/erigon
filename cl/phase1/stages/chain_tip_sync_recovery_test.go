@@ -2987,22 +2987,24 @@ func TestChainTipGapPartRunsAfterForkChoice(t *testing.T) {
 }
 
 // A node an epoch behind would run an ordinary ForwardSync, which starts maxReorgRange slots below the highest seen
-// slot and cannot reach a deeper fork point, so ForkChoice selects the gap part instead.
+// slot and cannot reach a deeper fork point, so the run is a gap part, whichever stage goes to ForwardSync.
 func TestChainTipGapPartReplacesAnEpochLagForwardSync(t *testing.T) {
-	f := newAncestorLookupFixture(t)
-	tip, _ := f.gapBelowTheLookupWindow()
-	f.tickTo(tip.Block.Slot)
-	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
 	args := Args{peers: 1, hasDownloaded: true, seenEpoch: 1, targetEpoch: 3, seenSlot: 32, targetSlot: 96}
-	require.Equal(t, ForwardSync, MetaCatchingUp(args))
+	for _, stage := range []StageName{ForkChoice, CleanupAndPruning} {
+		f := newAncestorLookupFixture(t)
+		tip, ancestors := f.gapBelowTheLookupWindow()
+		slot := tip.Block.Slot
+		f.pinCurrentSlot(&slot)
+		f.tickTo(slot)
+		f.process(slot, make(map[common.Hash]error), tip)
+		f.cfg.safeUpdatePending = true
+		require.Equal(t, ForwardSync, ConsensusClStages().Stages[stage].TransitionFunc(f.cfg, args, nil), stage)
+		f.sentinel.serve = servingChain(0, ancestors[0])
 
-	require.Equal(t, ForwardSync, ConsensusClStages().Stages[ForkChoice].TransitionFunc(f.cfg, args, nil))
-	require.True(t, f.cfg.chainTipGapPartPending)
+		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, args))
 
-	f.cfg.chainTipGapPartPending = false
-	f.cfg.safeUpdatePending = true
-	require.Equal(t, ForwardSync, ConsensusClStages().Stages[ForkChoice].TransitionFunc(f.cfg, args, errors.New("busy")))
-	require.True(t, f.cfg.chainTipGapPartPending, "a part replaces the ordinary ForwardSync also with a safe update pending")
+		require.Nil(t, f.cfg.chainTipGap, "%s: the part's fork point search ends the gap of another branch", stage)
+	}
 }
 
 func TestChainTipGapPartWaitsAfterAFailedForkChoice(t *testing.T) {
@@ -3033,7 +3035,6 @@ func TestForwardSyncEndsAGapLinkedDuringAForkPointRequest(t *testing.T) {
 	f.sentinel.serve = servingChain(0, other)
 	f.sentinel.onRequest = func(context.Context) { gap.parent = parentRoot }
 	require.True(t, gapPartSelected(t, f.cfg))
-	f.cfg.chainTipGapPartPending = true
 
 	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
 
@@ -3064,7 +3065,6 @@ func TestForwardSyncKeepsAGapWhoseSearchFailsAfterProgress(t *testing.T) {
 		}
 	}
 	require.True(t, gapPartSelected(t, f.cfg))
-	f.cfg.chainTipGapPartPending = true
 
 	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
 
@@ -3084,6 +3084,7 @@ func TestChainTipGapEndsWhenLinkedOrFinalized(t *testing.T) {
 		f.process(tip.Block.Slot, make(map[common.Hash]error), ancestors...)
 		require.False(t, chainTipGapOpen(f.cfg))
 		require.Nil(t, f.cfg.chainTipGap)
+		require.Equal(t, f.cfg.ethClock.GetCurrentSlot()+f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
 	})
 	t.Run("slot finalized", func(t *testing.T) {
 		f := newAncestorLookupFixture(t)
@@ -3095,6 +3096,7 @@ func TestChainTipGapEndsWhenLinkedOrFinalized(t *testing.T) {
 		f.cfg.chainTipGap.slot = f.cfg.forkChoice.FinalizedCheckpoint().Epoch * f.cfg.beaconCfg.SlotsPerEpoch
 		require.False(t, chainTipGapOpen(f.cfg))
 		require.Nil(t, f.cfg.chainTipGap)
+		require.Equal(t, f.cfg.ethClock.GetCurrentSlot()+chainTipGapUnlinkedBackoffEpochs*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
 	})
 }
 
@@ -3130,7 +3132,7 @@ func TestChainTipGapEndsWhenAPartPassesItsBlock(t *testing.T) {
 	gap := f.cfg.chainTipGap
 	require.NotNil(t, gap)
 
-	finishChainTipGapPart(f.cfg, gap, f.parent.Block.Slot, gap.slot)
+	finishChainTipGapPart(f.cfg, gap, f.parent.Block.Slot, gap.slot, true)
 
 	require.Nil(t, f.cfg.chainTipGap)
 	require.Equal(t, slot+chainTipGapUnlinkedBackoffEpochs*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
@@ -3146,7 +3148,6 @@ func TestForwardSyncEndsAGapWhosePeerServesAnotherBranch(t *testing.T) {
 	f.tickTo(slot)
 	f.process(slot, make(map[common.Hash]error), tip)
 	require.True(t, gapPartSelected(t, f.cfg))
-	f.cfg.chainTipGapPartPending = true
 	f.sentinel.serve = servingChain(0, ancestors[0])
 
 	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
@@ -3323,7 +3324,6 @@ func TestForwardSyncContinuesAForkPointSearchThroughSlowPartialAnswers(t *testin
 			}
 		}
 		require.True(t, gapPartSelected(t, f.cfg))
-		f.cfg.chainTipGapPartPending = true
 
 		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
 
@@ -3332,7 +3332,6 @@ func TestForwardSyncContinuesAForkPointSearchThroughSlowPartialAnswers(t *testin
 		requests := len(f.sentinel.requests)
 		f.sentinel.onRequest = nil
 		require.True(t, gapPartSelected(t, f.cfg))
-		f.cfg.chainTipGapPartPending = true
 
 		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
 
@@ -3362,7 +3361,6 @@ func TestForwardSyncFindsTheForkPointOfADenseBranchInLinearRequests(t *testing.T
 	require.NotNil(t, gap)
 	f.sentinel.serve = servingChain(1, branch...)
 	require.True(t, gapPartSelected(t, f.cfg))
-	f.cfg.chainTipGapPartPending = true
 
 	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
 
@@ -3380,7 +3378,6 @@ func TestForwardSyncEndsAGapWhosePeerServesABlockRightBelowTheBranch(t *testing.
 	f.tickTo(slot)
 	f.process(slot, make(map[common.Hash]error), tip)
 	require.True(t, gapPartSelected(t, f.cfg))
-	f.cfg.chainTipGapPartPending = true
 	other, _ := f.child(f.parent, tip.Block.Slot-1)
 	f.sentinel.serve = servingChain(0, other)
 
@@ -3408,7 +3405,6 @@ func TestForwardSyncFindsTheForkPointThroughPartialRangeAnswers(t *testing.T) {
 	gap := f.cfg.chainTipGap
 	require.NotNil(t, gap)
 	require.True(t, gapPartSelected(t, f.cfg))
-	f.cfg.chainTipGapPartPending = true
 	f.sentinel.serve = servingChain(1, branch...)
 
 	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
@@ -3417,8 +3413,7 @@ func TestForwardSyncFindsTheForkPointThroughPartialRangeAnswers(t *testing.T) {
 	require.Equal(t, rootOf(t, branch[0]), rootOf(t, gap.fork))
 }
 
-// gapDownloadPart sets up a gap whose fork point is known and whose next part downloads from a peer that answers its
-// first request with answer and then waits for the part's deadline.
+// gapDownloadPart is a gap whose fork point is known, so its next part downloads the branch.
 type gapDownloadPart struct {
 	*ancestorLookupFixture
 	branch    []*cltypes.SignedBeaconBlock
@@ -3444,7 +3439,6 @@ func newGapDownloadPart(t *testing.T) *gapDownloadPart {
 	gap := f.cfg.chainTipGap
 	require.NotNil(t, gap)
 	require.True(t, gapPartSelected(t, f.cfg))
-	f.cfg.chainTipGapPartPending = true
 	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
 	require.Equal(t, rootOf(t, branch[0]), rootOf(t, gap.fork))
 	return &gapDownloadPart{ancestorLookupFixture: f, branch: branch, gap: gap, collector: collector}
@@ -3463,14 +3457,13 @@ func (p *gapDownloadPart) run(t *testing.T, answer ...*cltypes.SignedBeaconBlock
 		}
 	}
 	require.True(t, gapPartSelected(t, p.cfg))
-	p.cfg.chainTipGapPartPending = true
 	started := time.Now()
 	require.NoError(t, forwardSync(t.Context(), log.Root(), p.cfg, Args{}))
 	return time.Since(started)
 }
 
-// A gap part ends at its time limit even when a request is still waiting for an answer. It writes the blocks it imported
-// to the execution client before it returns, and the next part continues from them.
+// A gap part ends at its time limit even when a request is still waiting for an answer. It flushes the block collector
+// after the import, before it returns, and the next part continues from the imported blocks.
 func TestForwardSyncGapPartEndsAtItsTimeLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := newGapDownloadPart(t)
@@ -3498,7 +3491,7 @@ func TestForwardSyncGapPartEndsAtItsTimeLimit(t *testing.T) {
 }
 
 // The execution client has not received the payloads of a part whose flush failed, so the next part downloads the same
-// slots again.
+// slots again. A part without progress still ends the gap.
 func TestForwardSyncGapPartRepeatsAfterAFailedFlush(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := newGapDownloadPart(t)
@@ -3510,11 +3503,15 @@ func TestForwardSyncGapPartRepeatsAfterAFailedFlush(t *testing.T) {
 		require.Equal(t, 1, p.collector.flushCalls)
 		require.Same(t, p.gap, p.cfg.chainTipGap)
 		require.Equal(t, next, p.gap.next)
+
+		p.run(t)
+
+		require.Nil(t, p.cfg.chainTipGap, "a part without progress ends the gap also when its flush fails")
 	})
 }
 
-// A batch that fails or is retried after it imported a block does not move the part's progress, but the custody backfill
-// still covers the imported block.
+// A batch that fails or is retried after it imported a block does not move the download cursor, so the part made no
+// progress, but the custody backfill still covers the imported block.
 func TestForwardSyncGapPartBackfillsABlockImportedBeforeAFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -3536,9 +3533,26 @@ func TestForwardSyncGapPartBackfillsABlockImportedBeforeAFailure(t *testing.T) {
 
 				_, imported := p.cfg.forkChoice.GetHeader(rootOf(t, fork))
 				require.True(t, imported)
+				require.Nil(t, p.cfg.chainTipGap, "the download cursor stays at the part's start, so the part made no progress")
 			})
 		})
 	}
+}
+
+// A block that fork choice accepted counts as imported when its envelope then fails, while the retry cursor stays.
+func TestProcessDownloadedBlockBatchesCountsABlockWhoseEnvelopeFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newGapDownloadPart(t)
+		fork := p.branch[0]
+		start := p.gap.next
+
+		progress, imported, err := processDownloadedBlockBatches(t.Context(), log.Root(), p.cfg, start, false,
+			[]*cltypes.SignedBeaconBlock{fork}, map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{rootOf(t, fork): nil})
+
+		require.ErrorIs(t, err, network2.ErrUnattributableProcess)
+		require.Equal(t, start, progress)
+		require.Equal(t, fork.Block.Slot, imported)
+	})
 }
 
 // A fork point search that gets no answer before its time limit made no progress, so the gap ends. The peer did not
@@ -3552,7 +3566,6 @@ func TestForwardSyncEndsAGapWhoseForkPointSearchStalls(t *testing.T) {
 		f.tickTo(slot)
 		f.process(slot, make(map[common.Hash]error), tip)
 		require.True(t, gapPartSelected(t, f.cfg))
-		f.cfg.chainTipGapPartPending = true
 		f.sentinel.onRequest = func(ctx context.Context) { <-ctx.Done() }
 
 		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))

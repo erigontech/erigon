@@ -61,6 +61,9 @@ func processDownloadedBlockBatches(
 				if collectExecution && cfg.pendingBlockWrite != previousWrite {
 					cfg.pendingBlockWrite.collectExecution = true
 				}
+				if _, accepted := cfg.forkChoice.GetHeader(blockRoot); accepted {
+					imported = max(imported, block.Block.Slot)
+				}
 				return progress, imported, fmt.Errorf("%w: persist accepted block: %w", network2.ErrUnattributableProcess, err)
 			}
 			if errors.Is(err, forkchoice.ErrMissingSegment) {
@@ -204,7 +207,8 @@ func forwardSyncStartSlot(highestSeen, finalizedSlot, anchorSlot uint64, gap *ch
 }
 
 // chainTipGapPart takes a part selected for an open chain-tip gap. A part first finds the fork point; once it is known,
-// parts recover the envelope of the fork block's parent while it is missing, and download the branch. It reports whether the run downloads, and the gap it downloads for, if any.
+// parts download the branch. A part does not download while the envelope of the fork block's parent is missing, so the
+// next part retries its fetch. It reports whether the run downloads, and the gap it downloads for, if any.
 func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) (download bool, gap *chainTipGap) {
 	if !cfg.chainTipGapPartPending {
 		return true, nil
@@ -215,8 +219,16 @@ func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) (download
 	}
 	gap = cfg.chainTipGap
 	if gap.fork != nil {
-		recoverForkParentEnvelope(ctx, cfg, gap.fork)
-		return true, gap
+		switch err := recoverForkParentEnvelope(ctx, cfg, gap.fork); {
+		case err == nil:
+			return true, gap
+		case errors.Is(err, errUnexpectedProposerSignature):
+			logger.Info("[Caplin] Forward sync: the fork block of a chain-tip gap has an invalid proposer signature", "orphanSlot", gap.slot)
+			endChainTipGap(cfg, true)
+		default:
+			logger.Debug("[Caplin] Forward sync: a chain-tip gap waits for the envelope of the fork block's parent", "orphanSlot", gap.slot, "err", err)
+		}
+		return false, nil
 	}
 	low, rest := gap.low, gap.rest
 	err := findChainTipGapForkPoint(ctx, cfg, gap)
@@ -238,6 +250,11 @@ func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) (download
 
 // forwardSync (MAIN ROUTINE FOR ForwardSync) performs the forward synchronization of beacon blocks.
 func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
+	// While a gap is open, every run is a part of it: an ordinary run starts maxReorgRange below the highest seen slot
+	// and has no time limit.
+	if chainTipGapOpen(cfg) {
+		cfg.chainTipGapPartPending = true
+	}
 	partCtx := ctx
 	if cfg.chainTipGapPartPending {
 		var cancel context.CancelFunc
@@ -260,10 +277,7 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 	var flushErr error
 	if gap != nil {
 		defer func() {
-			// The execution client did not receive the part's payloads, so the next part downloads them again.
-			if flushErr == nil {
-				finishChainTipGapPart(cfg, gap, startSlot, downloader.GetHighestProcessedSlot())
-			}
+			finishChainTipGapPart(cfg, gap, startSlot, downloader.GetHighestProcessedSlot(), flushErr == nil)
 		}()
 	}
 

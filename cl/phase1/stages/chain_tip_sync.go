@@ -457,8 +457,9 @@ type chainTipGap struct {
 	next   uint64                                     // the first slot of the next download part
 }
 
-// chainTipGapUnlinkedBackoffEpochs is how long the node waits for a new gap after one ended without linking its block,
-// because ForwardSync could not link it and a peer can repeat it.
+// chainTipGapUnlinkedBackoffEpochs is how long the node waits for a new gap after a gap ended because its branch did not
+// link, as the peer can serve the same branch again. A gap that linked, or whose fork point search got no answer, waits
+// one epoch.
 const chainTipGapUnlinkedBackoffEpochs = 4
 
 // recordChainTipGap records a gap that a later ForwardSync part handles. An open gap is kept, and a new one is recorded
@@ -496,8 +497,8 @@ func chainTipGapOpen(cfg *Cfg) bool {
 	return true
 }
 
-// endChainTipGap drops the gap and sets the first slot at which a new one can be recorded. unlinked marks a gap whose
-// branch ForwardSync did not link.
+// endChainTipGap drops the gap and sets the first slot at which a new one can be recorded: after
+// chainTipGapUnlinkedBackoffEpochs if unlinked, otherwise after one epoch.
 func endChainTipGap(cfg *Cfg, unlinked bool) {
 	backoff := uint64(1)
 	if unlinked {
@@ -560,31 +561,47 @@ func findChainTipGapForkPoint(ctx context.Context, cfg *Cfg, gap *chainTipGap) e
 	return errChainTipGapNotLinked
 }
 
-// recoverForkParentEnvelope fetches the envelope of the fork block's parent when the fork block builds on the parent's
-// payload and the envelope is not stored: the download can start above the parent, so no batch brings that envelope.
-// A fork block whose proposer signature cannot be checked gets the short fetch budget, and an invalid one no fetch.
-func recoverForkParentEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock) {
-	blocks := []*cltypes.SignedBeaconBlock{fork}
-	roots, _ := determineParentEnvelopeRoots(cfg, blocks)
-	if len(roots) == 0 {
-		return
+var errForkParentEnvelopeMissing = errors.New("the envelope of the fork block's parent is missing")
+
+// forkParentEnvelopeMissing reports whether the fork block builds on its parent's payload and the parent's envelope is
+// not stored. The download can start above the parent, so no batch brings that envelope.
+func forkParentEnvelopeMissing(cfg *Cfg, fork *cltypes.SignedBeaconBlock) bool {
+	if cfg.forkChoice.HasEnvelope(common.Hash(fork.Block.ParentRoot)) {
+		return false
 	}
-	checked, unchecked, _ := admitParentEnvelopeFetches(cfg, blocks, roots, nil)
+	roots, _ := determineParentEnvelopeRoots(cfg, []*cltypes.SignedBeaconBlock{fork})
+	return len(roots) > 0
+}
+
+// recoverForkParentEnvelope fetches the envelope of the fork block's parent while it is missing. A fork block whose
+// proposer signature cannot be checked gets the short fetch budget. It returns errUnexpectedProposerSignature for an
+// invalid signature, and errForkParentEnvelopeMissing if the envelope is still missing.
+func recoverForkParentEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock) error {
+	if !forkParentEnvelopeMissing(cfg, fork) {
+		return nil
+	}
+	blocks, roots := []*cltypes.SignedBeaconBlock{fork}, [][32]byte{fork.Block.ParentRoot}
+	checked, _, invalid := admitParentEnvelopeFetches(cfg, blocks, roots, nil)
+	if err := invalid[fork]; err != nil {
+		return err
+	}
 	fetchCtx := ctx
 	if len(checked) == 0 {
-		if len(unchecked) == 0 {
-			return
-		}
 		var cancel context.CancelFunc
 		fetchCtx, cancel = context.WithTimeout(ctx, uncheckedEnvelopeFetchBudget(cfg))
 		defer cancel()
 	}
 	fetchAndApplyEnvelopes(fetchCtx, ctx, cfg, roots)
+	if forkParentEnvelopeMissing(cfg, fork) {
+		return errForkParentEnvelopeMissing
+	}
+	return nil
 }
 
 // finishChainTipGapPart runs when a ForwardSync download part for gap returns. The gap ends if the part linked it, made
-// no progress, or passed the block's slot; otherwise the next part starts where this one stopped.
-func finishChainTipGapPart(cfg *Cfg, gap *chainTipGap, start, reached uint64) {
+// no progress, or passed the block's slot. Otherwise the next part starts where this one stopped, or again at this
+// part's start if the part's payloads were not flushed to the execution client.
+func finishChainTipGapPart(cfg *Cfg, gap *chainTipGap, start, reached uint64, flushed bool) {
 	if !chainTipGapOpen(cfg) {
 		return
 	}
@@ -592,7 +609,9 @@ func finishChainTipGapPart(cfg *Cfg, gap *chainTipGap, start, reached uint64) {
 		endChainTipGap(cfg, true)
 		return
 	}
-	gap.next = reached
+	if flushed {
+		gap.next = reached
+	}
 }
 
 // fetchLinkedAncestors requests slots from start through the slot before the orphan.
