@@ -19,30 +19,60 @@ package txpool
 import (
 	"sync"
 
+	"github.com/erigontech/erigon/node/gointerfaces"
+	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 )
 
 type PeerID *typesproto.H512
 
-// recentlyConnectedPeers does buffer IDs of recently connected good peers
-// then sync of pooled Transaction can happen to all of then at once
-// DoS protection and performance saving
-// it doesn't track if peer disconnected, it's fine
+// recentlyConnectedPeers buffers newly connected peers, so the new-peer sync reaches them all at once. A peer is listed
+// per sentry and leaves the list on its disconnect event from that sentry.
 type recentlyConnectedPeers struct {
-	peers []PeerID
+	peers map[fetchPeer]struct{}
 	lock  sync.Mutex
 }
 
-func (l *recentlyConnectedPeers) AddPeer(p PeerID) {
+// AddPeer lists a peer once per sentry, so a reconnect while the peer waits does not list it again.
+func (l *recentlyConnectedPeers) AddPeer(sentry sentryproto.SentryClient, p PeerID) {
 	l.lock.Lock()
 	defer l.lock.Unlock()
-	l.peers = append(l.peers, p)
+	if l.peers == nil {
+		l.peers = make(map[fetchPeer]struct{})
+	}
+	l.peers[fetchPeer{sentry, gointerfaces.ConvertH512ToHash(p)}] = struct{}{}
 }
 
-func (l *recentlyConnectedPeers) GetAndClean() []PeerID {
+func (l *recentlyConnectedPeers) RemovePeer(sentry sentryproto.SentryClient, p PeerID) {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	delete(l.peers, fetchPeer{sentry, gointerfaces.ConvertH512ToHash(p)})
+}
+
+func (l *recentlyConnectedPeers) Len() int {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	return len(l.peers)
+}
+
+// Take returns the listed peers and empties the list.
+func (l *recentlyConnectedPeers) Take() map[fetchPeer]struct{} {
 	l.lock.Lock()
 	defer l.lock.Unlock()
 	peers := l.peers
 	l.peers = nil
+	return peers
+}
+
+// distinctPeerIDs returns each peer ID once, also for a peer listed through several sentries.
+func distinctPeerIDs(listed map[fetchPeer]struct{}) []PeerID {
+	ids := make(map[[64]byte]struct{}, len(listed))
+	for peer := range listed {
+		ids[peer.peerID] = struct{}{}
+	}
+	peers := make([]PeerID, 0, len(ids))
+	for id := range ids {
+		peers = append(peers, gointerfaces.ConvertHashToH512(id))
+	}
 	return peers
 }
