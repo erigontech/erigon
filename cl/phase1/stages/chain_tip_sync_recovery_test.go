@@ -3328,7 +3328,7 @@ func TestForwardSyncContinuesAForkPointSearchThroughSlowPartialAnswers(t *testin
 		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
 
 		require.Same(t, gap, f.cfg.chainTipGap, "a search that advances within a page is not stalled")
-		require.Zero(t, gap.forkSlot)
+		require.Nil(t, gap.fork)
 		requests := len(f.sentinel.requests)
 		f.sentinel.onRequest = nil
 		require.True(t, gapPartSelected(t, f.cfg))
@@ -3337,7 +3337,7 @@ func TestForwardSyncContinuesAForkPointSearchThroughSlowPartialAnswers(t *testin
 		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
 
 		require.Greater(t, f.sentinel.requests[requests].start, f.sentinel.requests[0].start, "the next part asks for the rest of the page")
-		require.Equal(t, branch[0].Block.Slot, gap.forkSlot)
+		require.Equal(t, rootOf(t, branch[0]), rootOf(t, gap.fork))
 	})
 }
 
@@ -3366,7 +3366,7 @@ func TestForwardSyncFindsTheForkPointOfADenseBranchInLinearRequests(t *testing.T
 
 	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
 
-	require.Equal(t, branch[0].Block.Slot, gap.forkSlot)
+	require.Equal(t, rootOf(t, branch[0]), rootOf(t, gap.fork))
 	pages := (tipSlot-int(f.parent.Block.Slot))/maxChainTipRequestCount + 1
 	require.LessOrEqual(t, len(f.sentinel.requests), len(branch)+pages)
 }
@@ -3414,7 +3414,7 @@ func TestForwardSyncFindsTheForkPointThroughPartialRangeAnswers(t *testing.T) {
 	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
 
 	require.Same(t, gap, f.cfg.chainTipGap)
-	require.Equal(t, branch[0].Block.Slot, gap.forkSlot)
+	require.Equal(t, rootOf(t, branch[0]), rootOf(t, gap.fork))
 }
 
 // gapDownloadPart sets up a gap whose fork point is known and whose next part downloads from a peer that answers its
@@ -3446,7 +3446,7 @@ func newGapDownloadPart(t *testing.T) *gapDownloadPart {
 	require.True(t, gapPartSelected(t, f.cfg))
 	f.cfg.chainTipGapPartPending = true
 	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
-	require.Equal(t, branch[0].Block.Slot, gap.forkSlot)
+	require.Equal(t, rootOf(t, branch[0]), rootOf(t, gap.fork))
 	return &gapDownloadPart{ancestorLookupFixture: f, branch: branch, gap: gap, collector: collector}
 }
 
@@ -3513,22 +3513,32 @@ func TestForwardSyncGapPartRepeatsAfterAFailedFlush(t *testing.T) {
 	})
 }
 
-// A batch that fails after it imported a block does not move the part's progress, but the custody backfill still covers
-// the imported block.
+// A batch that fails or is retried after it imported a block does not move the part's progress, but the custody backfill
+// still covers the imported block.
 func TestForwardSyncGapPartBackfillsABlockImportedBeforeAFailure(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		p := newGapDownloadPart(t)
-		fork, bad := p.branch[0], p.branch[1]
-		p.graph.addErr = map[common.Hash]error{rootOf(t, bad): errors.New("invalid block")}
-		peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
-		peerDas.EXPECT().BackfillCustodyColumns(p.gap.next, fork.Block.Slot).Times(1)
-		p.cfg.peerDas = peerDas
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "invalid block", err: errors.New("invalid block")},
+		{name: "missing segment", err: forkchoice.ErrMissingSegment},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := newGapDownloadPart(t)
+				fork, bad := p.branch[0], p.branch[1]
+				p.graph.addErr = map[common.Hash]error{rootOf(t, bad): tc.err}
+				peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
+				peerDas.EXPECT().BackfillCustodyColumns(p.gap.next, fork.Block.Slot).Times(1)
+				p.cfg.peerDas = peerDas
 
-		p.run(t, fork, bad, p.branch[2])
+				p.run(t, fork, bad, p.branch[2])
 
-		_, imported := p.cfg.forkChoice.GetHeader(rootOf(t, fork))
-		require.True(t, imported)
-	})
+				_, imported := p.cfg.forkChoice.GetHeader(rootOf(t, fork))
+				require.True(t, imported)
+			})
+		})
+	}
 }
 
 // A fork point search that gets no answer before its time limit made no progress, so the gap ends. The peer did not

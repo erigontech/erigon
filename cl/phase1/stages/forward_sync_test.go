@@ -24,6 +24,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	das_mock_services "github.com/erigontech/erigon/cl/das/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -122,7 +124,9 @@ func TestForwardSyncEndsAChainTipGapWithoutProgress(t *testing.T) {
 	clock.EXPECT().GetCurrentEpoch().Return(anchorSlot / cfg.beaconCfg.SlotsPerEpoch).AnyTimes()
 	clock.EXPECT().GetCurrentSlot().Return(anchorSlot).AnyTimes()
 	cfg.ethClock = clock
-	cfg.chainTipGap = &chainTipGap{parent: common.Hash{1}, slot: anchorSlot + 10, forkSlot: anchorSlot + 1, next: anchorSlot}
+	fork := cltypes.NewSignedBeaconBlock(cfg.beaconCfg, clparams.GloasVersion)
+	fork.Block.Slot = anchorSlot + 1
+	cfg.chainTipGap = &chainTipGap{parent: common.Hash{1}, slot: anchorSlot + 10, fork: fork, next: anchorSlot}
 	cfg.chainTipGapPartPending = true
 
 	require.NoError(t, forwardSync(t.Context(), log.Root(), cfg, Args{}))

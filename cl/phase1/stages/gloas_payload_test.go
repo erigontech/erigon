@@ -925,7 +925,7 @@ func TestProcessDownloadedBlockBatchesRetainsFrontierForEnvelopeLocalFailure(t *
 		blockCollector: collector,
 	}
 
-	frontier, err := processDownloadedBlockBatches(
+	frontier, _, err := processDownloadedBlockBatches(
 		t.Context(),
 		log.Root(),
 		stageCfg,
@@ -1066,7 +1066,7 @@ func TestForwardSyncRecoversAnchorForPendingFullChild(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 
-	frontier, err := processDownloadedBlockBatches(ctx, log.Root(), cfg, anchor.Slot(), false, []*cltypes.SignedBeaconBlock{child}, nil)
+	frontier, _, err := processDownloadedBlockBatches(ctx, log.Root(), cfg, anchor.Slot(), false, []*cltypes.SignedBeaconBlock{child}, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, anchor.Slot(), frontier)
@@ -1074,7 +1074,7 @@ func TestForwardSyncRecoversAnchorForPendingFullChild(t *testing.T) {
 	require.Equal(t, 1, sentinel.calls)
 	require.Equal(t, 1, engine.newPayloadCalls)
 
-	frontier, err = processDownloadedBlockBatches(ctx, log.Root(), cfg, frontier, false, []*cltypes.SignedBeaconBlock{child}, nil)
+	frontier, _, err = processDownloadedBlockBatches(ctx, log.Root(), cfg, frontier, false, []*cltypes.SignedBeaconBlock{child}, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, child.Block.Slot, frontier)

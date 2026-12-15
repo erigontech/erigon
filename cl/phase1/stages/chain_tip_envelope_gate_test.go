@@ -212,30 +212,51 @@ func TestChildProposerSignatureChecksExpectedProposer(t *testing.T) {
 	})
 }
 
-func TestChainTipGapForkPointRecoversItsParentEnvelope(t *testing.T) {
+// Each download part of a chain-tip gap recovers the envelope of the fork block's parent until it is stored. A fork
+// block whose signature cannot be checked against a current state gets the short fetch budget.
+func TestChainTipGapDownloadPartRecoversTheForkParentEnvelope(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string
 		signed, currentState bool
-		fetched              bool
+		fetched, short       bool
 	}{
 		{name: "signed", signed: true, currentState: true, fetched: true},
 		{name: "unsigned", currentState: true},
-		{name: "signature not checkable", signed: true},
+		{name: "signature not checkable", signed: true, fetched: true, short: true},
 	} {
-		f := newEnvelopeGateFixture(t, tc.currentState)
-		if tc.signed {
-			f.sign(t, f.full)
-		}
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		recoverForkParentEnvelope(ctx, f.cfg, f.full)
-		cancel()
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEnvelopeGateFixture(t, tc.currentState)
+			if tc.signed {
+				f.sign(t, f.full)
+			}
+			slot := f.full.Block.Slot
+			f.cfg.chainTipGap = &chainTipGap{parent: common.Hash{1}, slot: slot + 10, fork: f.full, next: slot - 1}
+			part := func(ctx context.Context) {
+				f.cfg.chainTipGapPartPending = true
+				download, gap := chainTipGapPart(ctx, log.Root(), f.cfg)
+				require.True(t, download)
+				require.Same(t, f.cfg.chainTipGap, gap)
+			}
+			failed, cancel := context.WithCancel(t.Context())
+			cancel()
+			part(failed)
+			require.False(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
 
-		if !tc.fetched {
-			require.Zero(t, f.sentinel.calls, tc.name)
-			continue
-		}
-		require.Equal(t, 1, f.sentinel.calls, tc.name)
-		require.True(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot), tc.name)
+			part(t.Context())
+			part(t.Context())
+
+			if !tc.fetched {
+				require.Zero(t, f.sentinel.calls)
+				return
+			}
+			require.Equal(t, 1, f.sentinel.calls)
+			require.True(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
+			if tc.short {
+				requireAllDeadlinesAtMost(t, f.sentinel.deadlines, uncheckedEnvelopeFetchBudget(f.cfg))
+			} else {
+				require.Greater(t, f.sentinel.deadlines[0], uncheckedEnvelopeFetchBudget(f.cfg))
+			}
+		})
 	}
 }
 
@@ -604,7 +625,7 @@ func TestForwardSyncDoesNotFetchOrBanForUnsignedChildOfAnchor(t *testing.T) {
 	defer cancel()
 	anchorSlot := store.AnchorSlot()
 
-	frontier, err := processDownloadedBlockBatches(ctx, log.Root(), f.cfg, anchorSlot, false, []*cltypes.SignedBeaconBlock{f.full}, nil)
+	frontier, _, err := processDownloadedBlockBatches(ctx, log.Root(), f.cfg, anchorSlot, false, []*cltypes.SignedBeaconBlock{f.full}, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, anchorSlot, frontier)

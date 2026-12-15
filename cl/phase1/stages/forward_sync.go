@@ -27,18 +27,19 @@ import (
 // The stage transition function should skip ForwardSync and go directly to ChainTipSync.
 var ErrForwardSyncStale = errors.New("forward sync stale")
 
-// processDownloadedBlockBatches imports blocks and returns the updated download cursor.
-// The caller supplies blocks in ascending slot order. Overlapping requests can include older slots.
-// A retry can return initialProgress even after fork choice has accepted part of the batch.
+// processDownloadedBlockBatches imports blocks and returns the updated download cursor, and the highest slot of a block
+// that fork choice accepted, or zero. The caller supplies blocks in ascending slot order. Overlapping requests can
+// include older slots. A retry can return initialProgress even after fork choice has accepted part of the batch.
 func processDownloadedBlockBatches(
 	ctx context.Context, logger log.Logger, cfg *Cfg, initialProgress uint64, shouldInsert bool,
 	blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope,
-) (uint64, error) {
+) (uint64, uint64, error) {
 	progress := initialProgress
+	var imported uint64
 	for _, block := range blocks {
 		blockRoot, err := block.Block.HashSSZ()
 		if err != nil {
-			return progress, fmt.Errorf("failed to hash block: %w", err)
+			return progress, imported, fmt.Errorf("failed to hash block: %w", err)
 		}
 
 		var wasCanonicalBeforeImport bool
@@ -46,7 +47,7 @@ func processDownloadedBlockBatches(
 			_, wasCanonicalBeforeImport, err = beacon_indicies.ReadSignedHeaderByBlockRoot(tx, blockRoot)
 			return err
 		}); err != nil {
-			return progress, fmt.Errorf("failed to read signed header: %w", err)
+			return progress, imported, fmt.Errorf("failed to read signed header: %w", err)
 		}
 
 		// From Bellatrix until Gloas, the collector reads execution payloads from block bodies.
@@ -60,13 +61,13 @@ func processDownloadedBlockBatches(
 				if collectExecution && cfg.pendingBlockWrite != previousWrite {
 					cfg.pendingBlockWrite.collectExecution = true
 				}
-				return progress, fmt.Errorf("%w: persist accepted block: %w", network2.ErrUnattributableProcess, err)
+				return progress, imported, fmt.Errorf("%w: persist accepted block: %w", network2.ErrUnattributableProcess, err)
 			}
 			if errors.Is(err, forkchoice.ErrMissingSegment) {
 				// Retry from the original cursor when the parent state is missing, even if earlier
 				// blocks were accepted. ChainTipSync takes over if retries make no progress.
 				logger.Debug("[Caplin] forward sync missing segment, will retry", "blockSlot", block.Block.Slot)
-				return initialProgress, nil
+				return initialProgress, imported, nil
 			}
 			if errors.Is(err, forkchoice.ErrParentEnvelopePending) {
 				// Keep progress from earlier blocks while this child waits for its parent's envelope.
@@ -77,7 +78,7 @@ func processDownloadedBlockBatches(
 					}
 				}
 				logger.Debug("[Caplin] forward sync: parent envelope pending, will retry", "blockSlot", block.Block.Slot)
-				return progress, nil
+				return progress, imported, nil
 			}
 			if errors.Is(err, forkchoice.ErrNotFinalizedDescendant) {
 				// The parent may be missing or on another fork. Skip this block without advancing
@@ -85,7 +86,7 @@ func processDownloadedBlockBatches(
 				logger.Debug("[Caplin] forward sync: block not on finalized chain, skipping", "blockSlot", block.Block.Slot)
 				continue
 			}
-			return progress, fmt.Errorf("bad blocks segment received: %w", err)
+			return progress, imported, fmt.Errorf("bad blocks segment received: %w", err)
 		}
 
 		// Fork choice can ignore a block at or below the finalized checkpoint or sync anchor
@@ -93,12 +94,13 @@ func processDownloadedBlockBatches(
 		_, accepted := cfg.forkChoice.GetHeader(blockRoot)
 		if accepted {
 			progress = max(progress, block.Block.Slot)
+			imported = max(imported, block.Block.Slot)
 		}
 
 		if block.Version() >= clparams.GloasVersion {
 			if env, ok := envelopes[blockRoot]; ok {
 				if err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, block.Block, blockRoot, env, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), false); err != nil {
-					return initialProgress, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, err)
+					return initialProgress, imported, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, err)
 				}
 			}
 		}
@@ -110,10 +112,10 @@ func processDownloadedBlockBatches(
 				logger.Warn("[Caplin] Skipping restart checkpoint after state read error", "slot", block.Block.Slot, "root", common.Hash(blockRoot), "err", err)
 			} else if st != nil {
 				if err := cfg.forkChoice.DumpBeaconStateOnDisk(st); err != nil {
-					return progress, fmt.Errorf("failed to dump state: %w", err)
+					return progress, imported, fmt.Errorf("failed to dump state: %w", err)
 				}
 				if err := saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, st.Slot(), &cfg.savedFinalizedRoot); err != nil {
-					return progress, fmt.Errorf("failed to save finalized state: %w", err)
+					return progress, imported, fmt.Errorf("failed to save finalized state: %w", err)
 				}
 			}
 		}
@@ -122,10 +124,10 @@ func processDownloadedBlockBatches(
 			continue
 		}
 		if err = cfg.blockCollector.AddBlock(block.Block); err != nil {
-			return progress, fmt.Errorf("failed to add block to collector: %w", err)
+			return progress, imported, fmt.Errorf("failed to add block to collector: %w", err)
 		}
 	}
-	return progress, nil
+	return progress, imported, nil
 }
 
 type gloasBlockCollector interface {
@@ -202,7 +204,7 @@ func forwardSyncStartSlot(highestSeen, finalizedSlot, anchorSlot uint64, gap *ch
 }
 
 // chainTipGapPart takes a part selected for an open chain-tip gap. A part first finds the fork point; once it is known,
-// parts download the branch. It reports whether the run downloads, and the gap it downloads for, if any.
+// parts recover the envelope of the fork block's parent while it is missing, and download the branch. It reports whether the run downloads, and the gap it downloads for, if any.
 func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) (download bool, gap *chainTipGap) {
 	if !cfg.chainTipGapPartPending {
 		return true, nil
@@ -212,7 +214,8 @@ func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) (download
 		return false, nil
 	}
 	gap = cfg.chainTipGap
-	if gap.forkSlot != 0 {
+	if gap.fork != nil {
+		recoverForkParentEnvelope(ctx, cfg, gap.fork)
 		return true, gap
 	}
 	low, rest := gap.low, gap.rest
@@ -222,8 +225,8 @@ func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) (download
 	case errors.Is(err, errChainTipGapNotLinked):
 		logger.Info("[Caplin] Forward sync: the chain-tip gap does not link", "orphanSlot", gap.slot, "err", err)
 		endChainTipGap(cfg, true)
-	case gap.forkSlot != 0:
-		logger.Info("[Caplin] Forward sync: found the fork point of a chain-tip gap", "forkSlot", gap.forkSlot, "orphanSlot", gap.slot)
+	case gap.fork != nil:
+		logger.Info("[Caplin] Forward sync: found the fork point of a chain-tip gap", "forkSlot", gap.fork.Block.Slot, "orphanSlot", gap.slot)
 	case gap.low == low && gap.rest == rest:
 		logger.Info("[Caplin] Forward sync: the fork point search of a chain-tip gap made no progress", "orphanSlot", gap.slot, "err", err)
 		endChainTipGap(cfg, false)
@@ -286,9 +289,9 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 	downloader.SetCurrentSlotSampler(cfg.ethClock.GetCurrentSlot)
 
 	downloader.SetProcessFunction(func(initialProgress uint64, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
-		progress, err := processDownloadedBlockBatches(ctx, logger, cfg, initialProgress, shouldInsert, blocks, envelopes)
-		// A failing batch can have imported blocks before the failure.
-		currentSlot.Store(max(currentSlot.Load(), progress))
+		progress, imported, err := processDownloadedBlockBatches(ctx, logger, cfg, initialProgress, shouldInsert, blocks, envelopes)
+		// A failing or retried batch can have imported blocks before the downloader's cursor.
+		currentSlot.Store(max(currentSlot.Load(), progress, imported))
 		if err != nil {
 			logger.Warn("[Caplin] Failed to process block batch", "err", err)
 			return progress, err
