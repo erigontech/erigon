@@ -578,7 +578,7 @@ func TestResetReturnsUnreadableCause(t *testing.T) {
 func TestResetUsesStoredSpecWithoutCanonicalGenesis(t *testing.T) {
 	resetCase(t, "sepolia", func(t *testing.T, dirs datadir.Dirs) {
 		writeResetDB(t, dirs, func(tx kv.RwTx) error {
-			return rawdb.WriteGenesisIfNotExist(tx, chainspec.Sepolia.Genesis())
+			return rawdb.WriteGenesis(tx, chainspec.Sepolia.Genesis())
 		})
 		requireResetByChain(t, dirs, "", chainspec.Sepolia.Name)
 	})

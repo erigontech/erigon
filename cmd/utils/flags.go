@@ -1339,38 +1339,8 @@ func setNodeUserIdentCobra(f *pflag.FlagSet, cfg *nodecfg.Config) {
 	}
 }
 
-func setBootstrapNodes(ctx *cli.Command, cfg *p2p.Config) {
-	// If already set, don't apply defaults.
-	if cfg.BootstrapNodes != nil {
-		return
-	}
-
-	nodes, err := getBootnodesFromContext(ctx)
-	if err != nil {
-		Fatalf("Option %s: %v", BootnodesFlag.Name, err)
-	}
-
-	cfg.BootstrapNodes = nodes
-}
-
-func setBootstrapNodesV5(ctx *cli.Command, cfg *p2p.Config) {
-	// If already set, don't apply defaults.
-	if cfg.BootstrapNodesV5 != nil {
-		return
-	}
-
-	nodes, err := getBootnodesFromContext(ctx)
-	if err != nil {
-		Fatalf("Option %s: %v", BootnodesFlag.Name, err)
-	}
-
-	cfg.BootstrapNodesV5 = nodes
-}
-
 // resolveChainName returns the effective chain name from --chain and --networkid.
-// It is used for bootnodes, DNS discovery URLs, static peers, and the
-// chain-derived configuration in SetEthConfig (snapshot chain name,
-// chain-specific branches, etc.).
+// SetEthConfig uses it to select the genesis and snapshot chain name.
 //
 // It mirrors go-ethereum's behavior: when --networkid is explicitly set to a
 // non-mainnet value and --chain is not, the "mainnet" default on --chain
@@ -1392,60 +1362,16 @@ func resolveChainName(ctx *cli.Command) string {
 	return ""
 }
 
-// getBootnodesFromContext resolves bootstrap nodes from the CLI context. An explicitly
-// set --bootnodes flag (even if empty) overrides chain defaults, matching go-ethereum's
-// behavior and allowing callers to run discovery with no bootstrap peers.
-func getBootnodesFromContext(ctx *cli.Command) ([]*enode.Node, error) {
-	if ctx.IsSet(BootnodesFlag.Name) {
-		return enode.ParseNodesFromURLs(common.CliString2Array(ctx.String(BootnodesFlag.Name)))
+// nodesFromFlag returns nil for an unset flag. An explicit empty list overrides chain defaults.
+func nodesFromFlag(ctx *cli.Command, name string) []*enode.Node {
+	if !ctx.IsSet(name) {
+		return nil
 	}
-	return GetBootnodesFromFlags("", resolveChainName(ctx))
-}
-
-// GetBootnodesFromFlags makes a list of bootnodes from command line flags.
-// If urlsStr is given, it is used and parsed as a comma-separated list of enode:// urls,
-// otherwise a list of preconfigured bootnodes of the specified chain is returned.
-func GetBootnodesFromFlags(urlsStr, chain string) ([]*enode.Node, error) {
-	var urls []string
-	if urlsStr != "" {
-		urls = common.CliString2Array(urlsStr)
-	} else {
-		spec, _ := chainspec.ChainSpecByName(chain)
-		if !spec.IsEmpty() {
-			urls = spec.Bootnodes
-		}
-	}
-	return enode.ParseNodesFromURLs(urls)
-}
-
-func setStaticPeers(ctx *cli.Command, cfg *p2p.Config) {
-	var urls []string
-	if ctx.IsSet(StaticPeersFlag.Name) {
-		urls = common.CliString2Array(ctx.String(StaticPeersFlag.Name))
-	} else {
-		urls = chainspec.StaticPeerURLsOfChain(resolveChainName(ctx))
-	}
-
-	nodes, err := enode.ParseNodesFromURLs(urls)
+	nodes, err := enode.ParseNodesFromURLs(common.CliString2Array(ctx.String(name)))
 	if err != nil {
-		Fatalf("Option %s: %v", StaticPeersFlag.Name, err)
+		Fatalf("Option %s: %v", name, err)
 	}
-
-	cfg.StaticNodes = nodes
-}
-
-func setTrustedPeers(ctx *cli.Command, cfg *p2p.Config) {
-	if !ctx.IsSet(TrustedPeersFlag.Name) {
-		return
-	}
-
-	urls := common.CliString2Array(ctx.String(TrustedPeersFlag.Name))
-	trustedNodes, err := enode.ParseNodesFromURLs(urls)
-	if err != nil {
-		Fatalf("Option %s: %v", TrustedPeersFlag.Name, err)
-	}
-
-	cfg.TrustedNodes = append(cfg.TrustedNodes, trustedNodes...)
+	return nodes
 }
 
 // NewP2PConfig
@@ -1582,13 +1508,14 @@ func SetP2PConfig(ctx *cli.Command, cfg *p2p.Config, nodeName, datadir string, l
 	setNodeKey(ctx, cfg, datadir)
 	setNAT(ctx, cfg)
 	setListenAddress(ctx, cfg)
-	cfg.ImplicitBootnodes = !ctx.IsSet(BootnodesFlag.Name) && cfg.BootstrapNodes == nil
-	cfg.ImplicitBootnodesV5 = !ctx.IsSet(BootnodesFlag.Name) && cfg.BootstrapNodesV5 == nil
-	cfg.ImplicitStaticPeers = !ctx.IsSet(StaticPeersFlag.Name)
-	setBootstrapNodes(ctx, cfg)
-	setBootstrapNodesV5(ctx, cfg)
-	setStaticPeers(ctx, cfg)
-	setTrustedPeers(ctx, cfg)
+	if cfg.BootstrapNodes == nil {
+		cfg.BootstrapNodes = nodesFromFlag(ctx, BootnodesFlag.Name)
+	}
+	if cfg.BootstrapNodesV5 == nil {
+		cfg.BootstrapNodesV5 = nodesFromFlag(ctx, BootnodesFlag.Name)
+	}
+	cfg.StaticNodes = nodesFromFlag(ctx, StaticPeersFlag.Name)
+	cfg.TrustedNodes = append(cfg.TrustedNodes, nodesFromFlag(ctx, TrustedPeersFlag.Name)...)
 
 	if ctx.IsSet(MaxPeersFlag.Name) {
 		cfg.MaxPeers = ctx.Int(MaxPeersFlag.Name)
@@ -2284,7 +2211,6 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	if ctx.IsSet(RPCGlobalTxFeeCapFlag.Name) {
 		cfg.RPCTxFeeCap = ctx.Float64(RPCGlobalTxFeeCapFlag.Name)
 	}
-	cfg.ImplicitDNSDiscovery = !ctx.IsSet(DNSDiscoveryFlag.Name) && !ctx.Bool(NoDiscoverFlag.Name) && cfg.EthDiscoveryURLs == nil
 	if ctx.Bool(NoDiscoverFlag.Name) {
 		cfg.EthDiscoveryURLs = []string{}
 	} else if ctx.IsSet(DNSDiscoveryFlag.Name) {
@@ -2297,21 +2223,15 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	}
 
 	// Override any default configs for hard coded networks.
-	switch chain {
-	default:
+	if chain == networkname.Dev {
+		setDevnetEthConfig(ctx, cfg, logger)
+	} else if chain != "" {
 		spec, err := chainspec.ChainSpecByName(chain)
 		if err != nil {
 			Fatalf("ChainDB name is not recognized: %s %s", chain, err)
 			return
 		}
 		cfg.Genesis = spec.Genesis()
-		SetDNSDiscoveryDefaults(cfg, spec)
-	case "":
-		if cfg.NetworkID == 1 {
-			SetDNSDiscoveryDefaults(cfg, chainspec.Mainnet)
-		}
-	case networkname.Dev:
-		setDevnetEthConfig(ctx, cfg, logger)
 	}
 
 	if err := setOverrideGenesis(ctx, cfg); err != nil {
@@ -2592,17 +2512,6 @@ func setOverrideGenesis(ctx *cli.Command, cfg *ethconfig.Config) error {
 		cfg.EthDiscoveryURLs = nil
 	}
 	return nil
-}
-
-// SetDNSDiscoveryDefaults configures DNS discovery with the given URL if
-// no URLs are set.
-func SetDNSDiscoveryDefaults(cfg *ethconfig.Config, spec chainspec.Spec) {
-	if cfg.EthDiscoveryURLs != nil {
-		return // already set through flags/config
-	}
-	if url := spec.DNSNetwork; url != "" {
-		cfg.EthDiscoveryURLs = []string{url}
-	}
 }
 
 func SplitTagsFlag(tagsFlag string) map[string]string {

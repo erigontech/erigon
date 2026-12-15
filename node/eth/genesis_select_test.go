@@ -71,7 +71,7 @@ func TestGenesisSpecWithoutBlockZero(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	saved := testGenesis(1337, 30_000_000)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return rawdb.WriteGenesisIfNotExist(tx, saved)
+		return rawdb.WriteGenesis(tx, saved)
 	}))
 	candidate := testGenesis(1338, 31_000_000)
 	cfg, first, err := startGenesis(t, db, &ethconfig.Config{Genesis: candidate})

@@ -46,7 +46,6 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/snapcfg"
-	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/state"
@@ -672,37 +671,33 @@ func checkNoManifest(t *testing.T, dirs datadir.Dirs) {
 func TestSnapshotStageRequestsAndSavesPublicManifest(t *testing.T) {
 	withSnapshotRegistry(t, func(t *testing.T) {
 		require.Equal(t, chainspec.Mainnet.GenesisHash, chainspec.Bloatnet.GenesisHash)
-		manifests := map[string]stageManifest{
-			networkname.Mainnet:  blockManifest(500, 100),
-			networkname.Bloatnet: blockManifest(100, 200),
-			networkname.Sepolia:  blockManifest(10, 300),
-		}
-		for name, files := range manifests {
-			require.NoError(t, snapcfg.SetToml(name, files.toml(), false))
-		}
-		override := chainspec.Sepolia.Config.Copy()
-		override.ChainName = "private-override"
-		unnamed := chainspec.Sepolia.Config.Copy()
-		unnamed.ChainName = ""
-		for _, tc := range []struct {
-			public string
-			config *chain.Config
-		}{
-			{networkname.Mainnet, chainspec.Mainnet.Config},
-			{networkname.Mainnet, chainspec.Bloatnet.Config},
-			{networkname.Bloatnet, chainspec.Mainnet.Config},
-			{networkname.Sepolia, override},
-			{networkname.Sepolia, unnamed},
-		} {
-			t.Run(tc.public+"/"+tc.config.ChainName, func(t *testing.T) {
+		check := func(public string, config *chain.Config, files stageManifest) {
+			t.Run(public+"/"+config.ChainName, func(t *testing.T) {
 				d := &manifestDownloader{}
 				dirs := datadir.New(t.TempDir())
-				cc := tc.config.Copy()
-				runManifestStage(t, newManifestStage(t, dirs, ethconfig.BlocksFreezing{ChainName: tc.public}, cc, d))
-				assert.Equal(t, tc.config.ChainName, cc.ChainName)
-				d.checkRequests(t, manifests[tc.public])
-				checkSavedManifest(t, dirs, manifests[tc.public])
+				cc := config.Copy()
+				runManifestStage(t, newManifestStage(t, dirs, ethconfig.BlocksFreezing{ChainName: public}, cc, d))
+				assert.Equal(t, config.ChainName, cc.ChainName)
+				d.checkRequests(t, files)
+				checkSavedManifest(t, dirs, files)
 			})
+		}
+		sepolia := blockManifest(10, 300)
+		require.NoError(t, snapcfg.SetToml(networkname.Sepolia, sepolia.toml(), false))
+		for _, pair := range []struct{ mainnet, bloatnet stageManifest }{
+			{blockManifest(500, 100), blockManifest(100, 200)},
+			{blockManifest(100, 1000), blockManifest(100, 1100)},
+		} {
+			require.NoError(t, snapcfg.SetToml(networkname.Mainnet, pair.mainnet.toml(), false))
+			require.NoError(t, snapcfg.SetToml(networkname.Bloatnet, pair.bloatnet.toml(), false))
+			check(networkname.Mainnet, chainspec.Mainnet.Config, pair.mainnet)
+			check(networkname.Mainnet, chainspec.Bloatnet.Config, pair.mainnet)
+			check(networkname.Bloatnet, chainspec.Mainnet.Config, pair.bloatnet)
+		}
+		for _, name := range []string{"private-override", ""} {
+			cc := chainspec.Sepolia.Config.Copy()
+			cc.ChainName = name
+			check(networkname.Sepolia, cc, sepolia)
 		}
 	})
 }
@@ -721,7 +716,7 @@ func TestCustomSnapshotStageRequestsAndSavesNoPublicManifest(t *testing.T) {
 				checkSavedManifest(t, dirs, files)
 			})
 		}
-		for _, cc := range []*chain.Config{chainspec.Mainnet.Config, chainspec.Sepolia.Config, {ChainName: "private"}, {}} {
+		check := func(cc *chain.Config) {
 			t.Run("custom/config="+cc.ChainName, func(t *testing.T) {
 				d := &manifestDownloader{}
 				dirs := datadir.New(t.TempDir())
@@ -731,6 +726,13 @@ func TestCustomSnapshotStageRequestsAndSavesNoPublicManifest(t *testing.T) {
 				checkNoManifest(t, dirs)
 			})
 		}
+		for _, cc := range []*chain.Config{chainspec.Mainnet.Config, chainspec.Sepolia.Config, {ChainName: "private"}, {}} {
+			check(cc)
+		}
+		require.NoError(t, snapcfg.SetToml(networkname.Mainnet, blockManifest(100, 1000).toml(), false))
+		require.NoError(t, snapcfg.SetToml(networkname.Bloatnet, blockManifest(100, 1100).toml(), false))
+		check(chainspec.Mainnet.Config)
+		check(chainspec.Bloatnet.Config)
 	})
 }
 
@@ -954,46 +956,5 @@ func TestSnapshotStageDoesNotPinEmptyTOML(t *testing.T) {
 		cfg, known := snapcfg.KnownCfg(spec.Name)
 		require.True(t, known)
 		require.Equal(t, uint64(99_999), cfg.ExpectBlocks, "restart with local=%t", cfg.Local)
-	})
-}
-
-func TestSnapshotStageReaderSelectsManifestInSyncSnapshots(t *testing.T) {
-	withSnapshotRegistry(t, func(t *testing.T) {
-		mainnet := blockManifest(100, 1000)
-		bloatnet := blockManifest(100, 1100)
-		require.NoError(t, snapcfg.SetToml(networkname.Mainnet, mainnet.toml(), false))
-		require.NoError(t, snapcfg.SetToml(networkname.Bloatnet, bloatnet.toml(), false))
-		for _, tc := range []struct {
-			public string
-			config *chain.Config
-			want   stageManifest
-		}{
-			{networkname.Mainnet, chainspec.Mainnet.Config, mainnet},
-			{networkname.Mainnet, chainspec.Bloatnet.Config, mainnet},
-			{networkname.Bloatnet, chainspec.Mainnet.Config, bloatnet},
-			{"", chainspec.Mainnet.Config, nil},
-			{"", chainspec.Bloatnet.Config, nil},
-		} {
-			t.Run(tc.config.ChainName+"/public="+tc.public, func(t *testing.T) {
-				d := &manifestDownloader{}
-				cfg := newManifestStage(t, datadir.New(t.TempDir()), ethconfig.BlocksFreezing{ChainName: tc.public}, tc.config.Copy(), d)
-				require.NoError(t, cfg.db.Update(t.Context(), func(tx kv.RwTx) error {
-					for _, phase := range []string{"header-chain", "snapshots"} {
-						err := snapshotsync.SyncSnapshots(t.Context(), "test", phase, phase == "header-chain",
-							false, false, snapshotsync.BlobRetention{}, cfg.prune, snapshotsync.NoCaplin, tx,
-							cfg.blockReader, tc.config.Copy(), d, cfg.syncConfig, config3.DefaultStepSize, cfg.dirs)
-						if err != nil {
-							return err
-						}
-					}
-					return nil
-				}))
-				if tc.want == nil {
-					assert.Empty(t, d.requests, "custom reader requested public items")
-				} else {
-					d.checkRequests(t, tc.want)
-				}
-			})
-		}
 	})
 }

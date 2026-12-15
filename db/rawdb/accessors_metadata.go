@@ -91,17 +91,6 @@ func WriteChainConfig(db kv.Putter, hash common.Hash, cfg *chain.Config) error {
 	return nil
 }
 
-func WriteGenesisIfNotExist(db kv.RwTx, g *types.Genesis) error {
-	has, err := db.Has(kv.ConfigTable, kv.GenesisKey)
-	if err != nil {
-		return err
-	}
-	if has {
-		return nil
-	}
-	return WriteGenesis(db, g)
-}
-
 func WriteGenesis(db kv.Putter, g *types.Genesis) error {
 	// Difficulty is required on read, and genesiswrite defaults it into the
 	// header only, so a spec without one would write a record it cannot read.

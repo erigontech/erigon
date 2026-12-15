@@ -99,7 +99,7 @@ The stage tests in `execution/stagedsync/stage_snapshots_test.go` check the requ
 
 ### Task 2c: EL discovery and network ID follow the identity
 
-- [x] `utils.SetP2PConfig` and `utils.SetEthConfig` record which bootnode lists, static peers and DNS URLs are implicit and whether `--networkid` is explicit. Startup clears implicit discovery for a custom chain. A known chain uses its own defaults unless an explicit `--networkid` without `--chain` maps to no spec. That combination selects no implicit discovery.
+- [x] `utils.SetP2PConfig` and `utils.SetEthConfig` parse explicit discovery flags and leave chain defaults to startup. `utils.SetEthConfig` records whether `--networkid` is explicit. After identity resolution, a custom chain gets no discovery defaults. A known chain uses its own defaults unless an explicit `--networkid` without `--chain` maps to no spec.
 
 Explicit bootnodes and static peers take precedence, including empty lists. An explicit nonempty DNS list takes precedence when discovery is enabled. With discovery enabled and an empty list, the sentry can use the selected spec's DNS network. The V4 and V5 bootnode lists keep their separate overrides.
 

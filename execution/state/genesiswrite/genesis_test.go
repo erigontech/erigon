@@ -297,6 +297,17 @@ func readStoredChainConfig(t *testing.T, db kv.RoDB) *chain.Config {
 	return cfg
 }
 
+func readStoredGenesis(t *testing.T, db kv.RoDB) *types.Genesis {
+	t.Helper()
+	var g *types.Genesis
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) (err error) {
+		g, err = rawdb.ReadGenesis(tx)
+		return err
+	}))
+	require.NotNil(t, g)
+	return g
+}
+
 // A snapshot-synced datadir carries the head's kv.HeaderNumber marker and HeadHeaderKey
 // without the header itself: FillDBFromSnapshots writes the markers and never kv.Headers.
 // Defaulting the head time to 0 there reads every post-genesis fork as inactive.
@@ -1296,15 +1307,9 @@ func TestStoredGenesisReproducesOverriddenBlock(t *testing.T) {
 	_, block, err := genesiswrite.CommitGenesisBlockWithOverride(db, g, g.Config.ChainName, nil, common.NewUint64(0), false, dirs, log.New())
 	require.NoError(t, err)
 	require.NotNil(t, block.Header().SlotNumber)
-	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		stored, err := rawdb.ReadGenesis(tx)
-		require.NoError(t, err)
-		require.NotNil(t, stored)
-		hash, err := genesiswrite.GenesisHashWithOverrides(stored, nil, nil)
-		require.NoError(t, err)
-		require.Equal(t, block.Hash(), hash)
-		return nil
-	}))
+	hash, err := genesiswrite.GenesisHashWithOverrides(readStoredGenesis(t, db), nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, block.Hash(), hash)
 }
 
 func TestCommitGenesisBlockRestoresSpecWithStoredName(t *testing.T) {
@@ -1321,13 +1326,7 @@ func TestCommitGenesisBlockRestoresSpecWithStoredName(t *testing.T) {
 	replacement := chainspec.DeveloperGenesisBlock()
 	_, _, err = genesiswrite.CommitGenesisBlock(db, replacement, "", dirs, log.New())
 	require.NoError(t, err)
-	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		stored, err := rawdb.ReadGenesis(tx)
-		require.NoError(t, err)
-		require.NotNil(t, stored)
-		require.Equal(t, g.Config.ChainName, stored.Config.ChainName)
-		return nil
-	}))
+	require.Equal(t, g.Config.ChainName, readStoredGenesis(t, db).Config.ChainName)
 }
 
 func TestWrongPublicNameCannotFillUnnamedGenesis(t *testing.T) {
@@ -1381,16 +1380,11 @@ func TestStoredGenesisKeepsAcceptedConfig(t *testing.T) {
 		t.Helper()
 		cfg := readStoredChainConfig(t, db)
 		require.Equal(t, common.NewUint64(want), cfg.AmsterdamTime)
-		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-			saved, err := rawdb.ReadGenesis(tx)
-			require.NoError(t, err)
-			require.NotNil(t, saved)
-			require.Equal(t, cfg, saved.Config)
-			hash, err := genesiswrite.GenesisHashWithOverrides(saved, nil, nil)
-			require.NoError(t, err)
-			require.Equal(t, block.Hash(), hash)
-			return nil
-		}))
+		saved := readStoredGenesis(t, db)
+		require.Equal(t, cfg, saved.Config)
+		hash, err := genesiswrite.GenesisHashWithOverrides(saved, nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, block.Hash(), hash)
 	}
 	t.Run("supplied", func(t *testing.T) {
 		g.Config.AmsterdamTime = common.NewUint64(900)

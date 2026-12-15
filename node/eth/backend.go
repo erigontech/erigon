@@ -307,7 +307,7 @@ func New(
 	rawChainDB, err := node.OpenDatabase(ctx, stack.Config(), dbcfg.ChainDB, "", false, logger)
 	if err != nil {
 		if errors.Is(err, mdbx.Invalid) || errors.Is(err, mdbx.Corrupted) {
-			return nil, fmt.Errorf("cannot open chaindata; remove the chaindata directory and run again with --chain: %w", err)
+			return nil, unreadableChaindata(err)
 		}
 		return nil, err
 	}
@@ -488,20 +488,11 @@ func New(
 		discoveryChain = ""
 	}
 	p2pConfig := stack.Config().P2P
-	if p2pConfig.ImplicitBootnodes {
-		p2pConfig.BootstrapNodes = nil
-	}
-	if p2pConfig.ImplicitBootnodesV5 {
-		p2pConfig.BootstrapNodesV5 = nil
-	}
-	if p2pConfig.ImplicitStaticPeers || p2pConfig.StaticNodes == nil {
+	if p2pConfig.StaticNodes == nil {
 		p2pConfig.StaticNodes, err = enode.ParseNodesFromURLs(chainspec.StaticPeerURLsOfChain(discoveryChain))
 		if err != nil {
 			return nil, fmt.Errorf("parse static peers: %w", err)
 		}
-	}
-	if config.ImplicitDNSDiscovery {
-		config.EthDiscoveryURLs = nil
 	}
 
 	// Sentry component: owns the P2P stack (servers, direct sentry clients, or

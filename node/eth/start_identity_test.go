@@ -197,10 +197,10 @@ func parseStartArgs(t *testing.T, cfg *ethconfig.Config, args ...string) *downlo
 	return dl
 }
 
-func startStored(t *testing.T, dirs datadir.Dirs, g *types.Genesis, effective string, explicit bool, cutoff uint64) (engineapitester.EngineApiTester, error) {
+func startStored(t *testing.T, dirs datadir.Dirs, effective string, explicit bool, cutoff uint64) (engineapitester.EngineApiTester, error) {
 	t.Helper()
 	return engineapitester.InitialiseEngineApiTester(t.Context(), engineapitester.EngineApiTesterInitArgs{
-		DataDir: dirs.DataDir, Logger: log.New(), Genesis: g, NoGenesisCommit: true, NoEmptyBlock1: true, DisableTxPool: true,
+		DataDir: dirs.DataDir, Logger: log.New(), NoGenesisCommit: true, NoEmptyBlock1: true, DisableTxPool: true,
 		EthConfigTweaker: func(c *ethconfig.Config) {
 			snapshot, caplin, pool := c.Snapshot, c.CaplinConfig, c.TxPool
 			parseStartFlags(t, c, effective, explicit, "--downloader.api.addr=127.0.0.1:1")
@@ -220,7 +220,7 @@ func knownStart(t *testing.T, spec chainspec.Spec, effective string, explicit bo
 	g := spec.Genesis()
 	require.Equal(t, spec.GenesisHash, seedIdentity(t, dirs, g, before))
 	require.Equal(t, before, storedCutoff(t, dirs))
-	tester, err := startStored(t, dirs, g, effective, explicit, after)
+	tester, err := startStored(t, dirs, effective, explicit, after)
 	if err == nil {
 		require.NoError(t, tester.Close())
 	}
@@ -307,7 +307,7 @@ func TestExplicitPublicChainRejectsCustomGenesis(t *testing.T) {
 			g := privateGenesis(s.Name, uint64(73+i))
 			hash := seedIdentity(t, dirs, g, 0)
 			require.Empty(t, chainspec.ChainSpecsByGenesisHash(hash))
-			tester, err := startStored(t, dirs, g, s.Name, true, 0)
+			tester, err := startStored(t, dirs, s.Name, true, 0)
 			if err == nil {
 				require.NoError(t, tester.Close())
 			}
@@ -330,7 +330,7 @@ func TestExplicitDevRestartsStoredDevGenesis(t *testing.T) {
 			hash := seedIdentity(t, dirs, g, 0)
 			require.Empty(t, g.Config.ChainName)
 			for range 2 {
-				tester, err := startStored(t, dirs, g, "dev", true, 0)
+				tester, err := startStored(t, dirs, "dev", true, 0)
 				require.NoError(t, err)
 				checkGenesis(t, tester.ChainDB, hash, g)
 				require.NoError(t, tester.Close())
@@ -384,7 +384,7 @@ func startWithHarnessOptions(t *testing.T, cfg *ethconfig.Config, dl *downloader
 	t.Helper()
 	var live *ethconfig.Config
 	args := engineapitester.EngineApiTesterInitArgs{
-		DataDir: cfg.Dirs.DataDir, Logger: log.New(), Genesis: chainspec.DeveloperGenesisBlock(),
+		DataDir: cfg.Dirs.DataDir, Logger: log.New(), NoGenesisCommit: true, DownloaderCfg: dl,
 		NoEmptyBlock1: true, DisableTxPool: true,
 		EthConfigTweaker: func(c *ethconfig.Config) {
 			pool := c.TxPool
@@ -393,8 +393,6 @@ func startWithHarnessOptions(t *testing.T, cfg *ethconfig.Config, dl *downloader
 			live = c
 		},
 	}
-	args.NoGenesisCommit = true
-	args.DownloaderCfg = dl
 	tester, err := engineapitester.InitialiseEngineApiTester(t.Context(), args)
 	if err != nil {
 		return nil, err
@@ -1449,7 +1447,7 @@ func TestStartUsesStoredSpecWithoutCanonicalGenesis(t *testing.T) {
 		dirs := datadir.New(t.TempDir())
 		db := identityDB(t, dirs)
 		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-			return rawdb.WriteGenesisIfNotExist(tx, chainspec.Sepolia.Genesis())
+			return rawdb.WriteGenesis(tx, chainspec.Sepolia.Genesis())
 		}))
 		db.Close()
 
@@ -1990,7 +1988,7 @@ func TestStoredSpecChecksDefaultOnEveryStart(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	db := identityDB(t, dirs)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return rawdb.WriteGenesisIfNotExist(tx, chainspec.Sepolia.Genesis())
+		return rawdb.WriteGenesis(tx, chainspec.Sepolia.Genesis())
 	}))
 	db.Close()
 
