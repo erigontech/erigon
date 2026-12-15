@@ -667,25 +667,34 @@ func TestScheduledRetryLogsInvalidBlockAsWarning(t *testing.T) {
 	require.Contains(t, output.String(), "Gossip block retry failed import")
 }
 
-type panicOnceOnWriteDB struct {
+type panicOnWriteDB struct {
 	kv.RwDB
-	panicked atomic.Bool
+	panicsLeft atomic.Int32
+	onPanic    func()
 }
 
-func (db *panicOnceOnWriteDB) Update(ctx context.Context, f func(kv.RwTx) error) error {
-	if db.panicked.CompareAndSwap(false, true) {
+func (db *panicOnWriteDB) Update(ctx context.Context, f func(kv.RwTx) error) error {
+	if db.panicsLeft.Add(-1) >= 0 {
+		if db.onPanic != nil {
+			db.onPanic()
+		}
 		panic("write panicked")
 	}
 	return db.RwDB.Update(ctx, f)
 }
 
 func TestPanicAfterForkChoiceAcceptsBlockKeepsTheWrite(t *testing.T) {
-	for _, scheduled := range []bool{false, true} {
-		t.Run(fmt.Sprintf("scheduled=%v", scheduled), func(t *testing.T) {
+	for _, tc := range []struct{ scheduled, pruned bool }{{}, {pruned: true}, {scheduled: true}, {scheduled: true, pruned: true}} {
+		t.Run(fmt.Sprintf("scheduled=%v/pruned=%v", tc.scheduled, tc.pruned), func(t *testing.T) {
 			service, block, store, root := newAcceptFixture(t)
 			store.unblock()
-			service.db = &panicOnceOnWriteDB{RwDB: service.db}
-			if scheduled {
+			db := &panicOnWriteDB{RwDB: service.db}
+			db.panicsLeft.Store(1)
+			if tc.pruned {
+				db.onPanic = func() { store.headers.Delete(root) }
+			}
+			service.db = db
+			if tc.scheduled {
 				job, _ := service.scheduleBlockForLaterProcessing(block, nil, true, false)
 				service.processScheduledBlock(t.Context(), root, job, time.Now())
 			} else {
@@ -695,6 +704,7 @@ func TestPanicAfterForkChoiceAcceptsBlockKeepsTheWrite(t *testing.T) {
 			require.False(t, blockPersisted(t, service, root))
 			value, queued := service.blocksScheduledForLaterExecution.Load([32]byte(root))
 			require.True(t, queued)
+			require.NotNil(t, value.(*blockJob).pendingBlockWrite)
 
 			service.processScheduledBlock(t.Context(), root, value.(*blockJob), time.Now().Add(2*blockRetryMaxDelay))
 
@@ -703,6 +713,33 @@ func TestPanicAfterForkChoiceAcceptsBlockKeepsTheWrite(t *testing.T) {
 			require.False(t, queued)
 		})
 	}
+}
+
+func TestRepeatedWritePanicWithPublicationAttachedIsRecovered(t *testing.T) {
+	service, block, store, root := newAcceptFixture(t)
+	store.unblock()
+	db := &panicOnWriteDB{RwDB: service.db}
+	db.panicsLeft.Store(2)
+	service.db = db
+	job, _ := service.scheduleBlockForLaterProcessing(block, nil, true, false)
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	published := false
+	handle := service.SchedulePublishedBlockForLaterProcessing(block, func(context.Context) error {
+		published = true
+		return nil
+	})
+
+	require.NotPanics(t, func() {
+		service.processScheduledBlock(t.Context(), root, job, time.Now().Add(2*blockRetryMaxDelay))
+	})
+	require.False(t, blockPersisted(t, service, root))
+	service.processScheduledBlock(t.Context(), root, job, time.Now().Add(4*blockRetryMaxDelay))
+
+	ctx, cancel := context.WithTimeout(t.Context(), acceptTestTimeout)
+	defer cancel()
+	require.NoError(t, handle.Wait(ctx))
+	require.True(t, published)
+	require.True(t, blockPersisted(t, service, root))
 }
 
 func TestProcessMessageRetriesBlockAfterPanicInBackgroundImport(t *testing.T) {

@@ -1560,14 +1560,25 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 		}
 		go b.importBlockOperations(block)
 	}
+	return true, b.writeAcceptedBlock(ctx, block, persisted)
+}
+
+// writeAcceptedBlock returns a panic as a storage error, so every caller keeps the write for a retry.
+func (b *blockService) writeAcceptedBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, persisted bool) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("Panic while writing an accepted beacon block", "slot", block.Block.Slot, "proposer", block.Block.ProposerIndex, "panic", r, "stack", string(debug.Stack()))
+			err = fmt.Errorf("%w: write block panicked: %v", errBlockStorage, r)
+		}
+	}()
 	if !persisted {
 		if err := b.db.Update(ctx, func(tx kv.RwTx) error {
 			return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
 		}); err != nil {
 			if isCallerCancellation(ctx, err) {
-				return true, err
+				return err
 			}
-			return true, fmt.Errorf("%w: write block: %w", errBlockStorage, err)
+			return fmt.Errorf("%w: write block: %w", errBlockStorage, err)
 		}
 		b.emitter.NotifyBlockIndicesChanged()
 	}
@@ -1578,7 +1589,7 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 		// Import has succeeded; failure to update this local index is not a peer fault.
 		log.Warn("Failed to update highest finalized after block import", "slot", block.Block.Slot, "err", err)
 	}
-	return true, nil
+	return nil
 }
 
 // importBlockOperations imports block operations in parallel
