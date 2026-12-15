@@ -20,15 +20,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	network2 "github.com/erigontech/erigon/cl/phase1/network"
+	"github.com/erigontech/erigon/cl/rpc"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -50,31 +54,28 @@ func requireNoAnchorVerdict(t *testing.T, store *forkchoice.ForkChoiceStore, roo
 
 func TestEnsureAnchorEnvelopeWaitsForEngineVerdict(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		answer func(ctx context.Context, cancel context.CancelFunc) func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error)
+		name        string
+		status      execution_client.PayloadStatus
+		err         error
+		interrupted bool
 	}{
-		{name: "transport error", answer: func(context.Context, context.CancelFunc) func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
-			return answerWith(execution_client.PayloadStatusNone, errors.New("engine unreachable"))
-		}},
-		{name: "no status and no error", answer: func(context.Context, context.CancelFunc) func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
-			return answerWith(execution_client.PayloadStatusNone, nil)
-		}},
-		{name: "error with a status", answer: func(context.Context, context.CancelFunc) func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
-			return answerWith(execution_client.PayloadStatusNotValidated, errors.New("engine failed"))
-		}},
-		{name: "interrupted", answer: func(ctx context.Context, cancel context.CancelFunc) func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
-			return func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
-				cancel()
-				return execution_client.PayloadStatusNone, ctx.Err()
-			}
-		}},
+		{name: "transport error", err: errors.New("engine unreachable")},
+		{name: "no status and no error"},
+		{name: "not validated with an error", status: execution_client.PayloadStatusNotValidated, err: errors.New("engine failed")},
+		{name: "valid with an error", status: execution_client.PayloadStatusValidated, err: errors.New("engine failed")},
+		{name: "interrupted", err: context.Canceled, interrupted: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, store, engine := newAnchorGateFixture(t)
 			f.cfg.caplinConfig.DisabledCheckpointSync = true
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
-			engine.newPayloadFn = tc.answer(ctx, cancel)
+			engine.newPayloadFn = func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+				if tc.interrupted {
+					cancel()
+				}
+				return tc.status, tc.err
+			}
 			anchorRoot := store.AnchorRoot()
 
 			require.Error(t, ensureAnchorEnvelopeOnce(ctx, f.cfg, nil))
@@ -83,6 +84,7 @@ func TestEnsureAnchorEnvelopeWaitsForEngineVerdict(t *testing.T) {
 			requireNoAnchorVerdict(t, store, anchorRoot)
 			require.False(t, store.IsPayloadVerified(anchorRoot))
 			require.Equal(t, 1, f.sentinel.calls)
+			require.NotNil(t, f.cfg.gloasHeldAnchor.envelope)
 		})
 	}
 }
@@ -310,7 +312,7 @@ func TestForwardSyncUsesAnchorEnvelopeFromBatch(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, store.IsPayloadVerified(anchorRoot))
 			require.Zero(t, f.sentinel.calls)
-			require.Nil(t, f.cfg.gloasHeldAnchorEnvelope)
+			require.Nil(t, f.cfg.gloasHeldAnchor.envelope)
 		})
 	}
 }
@@ -344,8 +346,8 @@ func TestForwardSyncKeepsHeldAnchorEnvelopeOverBatch(t *testing.T) {
 	anchorRoot := store.AnchorRoot()
 	engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, errors.New("engine unreachable"))
 	require.Error(t, ensureAnchorEnvelopeOnce(t.Context(), f.cfg, nil))
-	held := f.cfg.gloasHeldAnchorEnvelope
-	require.NotNil(t, held)
+	held := f.cfg.gloasHeldAnchor
+	require.NotNil(t, held.envelope)
 	forged := *f.envelope
 	forged.Signature[0] ^= 1
 	envelopes := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{anchorRoot: &forged}
@@ -353,7 +355,7 @@ func TestForwardSyncKeepsHeldAnchorEnvelopeOverBatch(t *testing.T) {
 	_, err := processDownloadedBlockBatches(t.Context(), log.Root(), f.cfg, f.parent.Block.Slot, false, []*cltypes.SignedBeaconBlock{f.parent}, envelopes)
 
 	require.NoError(t, err)
-	require.Same(t, held, f.cfg.gloasHeldAnchorEnvelope)
+	require.Equal(t, held, f.cfg.gloasHeldAnchor)
 }
 
 type failingIndexDB struct{ kv.RwDB }
@@ -372,7 +374,7 @@ func TestEnsureAnchorEnvelopeRecordsVerdictWhenIndicesArePending(t *testing.T) {
 		require.ErrorIs(t, err, forkchoice.ErrExecutionPayloadEnvelopeIndicesPending)
 		require.ErrorIs(t, err, errIndexWrite)
 		require.True(t, store.HasEnvelope(store.AnchorRoot()))
-		require.Nil(t, f.cfg.gloasHeldAnchorEnvelope)
+		require.Nil(t, f.cfg.gloasHeldAnchor.envelope)
 		return f, store, engine
 	}
 	t.Run("valid", func(t *testing.T) {
@@ -391,4 +393,122 @@ func TestEnsureAnchorEnvelopeRecordsVerdictWhenIndicesArePending(t *testing.T) {
 		require.True(t, found)
 		require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
 	})
+}
+
+func holdAnchorEnvelope(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkChoiceStore, *testExecutionEngine) {
+	t.Helper()
+	f, store, engine := newAnchorGateFixture(t)
+	f.cfg.caplinConfig.DisabledCheckpointSync = true
+	engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, errors.New("engine unreachable"))
+	require.Error(t, ensureAnchorEnvelopeOnce(t.Context(), f.cfg, nil))
+	require.NotNil(t, f.cfg.gloasHeldAnchor.envelope)
+	return f, store, engine
+}
+
+func TestEnsureAnchorEnvelopeKeepsHeldEnvelopeWhenCancelled(t *testing.T) {
+	f, store, engine := holdAnchorEnvelope(t)
+	held := f.cfg.gloasHeldAnchor.envelope
+	ctx, cancel := context.WithCancel(t.Context())
+	engine.newPayloadFn = func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+		cancel()
+		return execution_client.PayloadStatusNone, context.Canceled
+	}
+
+	require.Error(t, ensureAnchorEnvelopeOnce(ctx, f.cfg, nil))
+
+	requireNoAnchorVerdict(t, store, store.AnchorRoot())
+	require.Same(t, held, f.cfg.gloasHeldAnchor.envelope)
+	require.Equal(t, 1, f.sentinel.calls)
+}
+
+func TestHeldAnchorEnvelopeRetryChecksChildProposer(t *testing.T) {
+	f, store, engine := holdAnchorEnvelope(t)
+	engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
+	calls := engine.newPayloadCalls
+
+	_, rejected := f.run(t, 2*time.Second, f.full)
+
+	require.ErrorIs(t, rejected[rootOf(t, f.full)], errUnexpectedProposerSignature)
+	require.Equal(t, calls, engine.newPayloadCalls)
+	requireNoAnchorVerdict(t, store, store.AnchorRoot())
+
+	signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+	f.run(t, 2*time.Second, f.full)
+	require.Equal(t, calls+1, engine.newPayloadCalls)
+	require.True(t, store.IsPayloadVerified(store.AnchorRoot()))
+}
+
+func TestBatchAnchorEnvelopeWaitsForSignedChild(t *testing.T) {
+	f, store, engine := newAnchorGateFixture(t)
+	f.cfg.caplinConfig.DisabledCheckpointSync = true
+	batch := []*cltypes.SignedBeaconBlock{f.parent, f.full}
+	envelopes := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{store.AnchorRoot(): f.envelope}
+
+	_, err := processDownloadedBlockBatches(t.Context(), log.Root(), f.cfg, f.parent.Block.Slot, false, batch, envelopes)
+
+	require.NoError(t, err)
+	require.Zero(t, engine.newPayloadCalls)
+	require.Zero(t, f.sentinel.calls)
+}
+
+func TestHeldAnchorEnvelopeRetryDoesNotCopyState(t *testing.T) {
+	f, _, engine := holdAnchorEnvelope(t)
+	signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+	f.graph.onState = func() {
+		require.NotContains(t, string(debug.Stack()), ".copyCurrentState")
+	}
+	calls := engine.newPayloadCalls
+
+	f.run(t, 2*time.Second, f.full)
+	retryUnverifiedAnchorPayload(t.Context(), f.cfg)
+
+	require.Equal(t, calls+2, engine.newPayloadCalls)
+}
+
+func TestForwardSyncAnchorEnvelopeSource(t *testing.T) {
+	f, store, engine := holdAnchorEnvelope(t)
+	anchorRoot := store.AnchorRoot()
+	require.Same(t, f.cfg.gloasHeldAnchor.envelope, localAnchorEnvelope(f.cfg, anchorRoot))
+	require.Nil(t, localAnchorEnvelope(f.cfg, rootOf(t, f.full)))
+
+	engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
+	require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), f.cfg, nil))
+
+	require.Nil(t, f.cfg.gloasHeldAnchor.envelope)
+	require.NotNil(t, localAnchorEnvelope(f.cfg, anchorRoot))
+}
+
+func TestForwardSyncPassesAnchorWhenPeersStopServingItsEnvelope(t *testing.T) {
+	f, store, engine := holdAnchorEnvelope(t)
+	signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+	lookahead := f.childOf(f.full, f.full.Block.Slot+1, false)
+	lookahead.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = f.full.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash
+	clock := &steppedClock{EthereumClock: eth_clock.NewEthereumClock(0, common.Hash{}, f.cfg.beaconCfg), slotsPerEpoch: f.cfg.beaconCfg.SlotsPerEpoch}
+	clock.slot.Store(lookahead.Block.Slot)
+	f.cfg.ethClock = clock
+	digest, err := clock.ComputeForkDigest(f.parent.Block.Slot / f.cfg.beaconCfg.SlotsPerEpoch)
+	require.NoError(t, err)
+	encoder := &forwardSyncTipFixture{digest: digest}
+	blocks := encoder.encode(t, f.parent)
+	for _, block := range []*cltypes.SignedBeaconBlock{f.full, lookahead} {
+		blocks = append(append(blocks, 0), encoder.encode(t, block)...)
+	}
+	f.cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), &forwardSyncTipSentinel{firstBlocks: blocks, laterBlocks: blocks}, f.cfg.beaconCfg, clock)
+	f.cfg.syncedData = synced_data.NewSyncedDataManager(f.cfg.beaconCfg, true)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	answers := 0
+	engine.newPayloadFn = func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+		if answers++; answers == 1 {
+			return execution_client.PayloadStatusNone, errors.New("engine unreachable")
+		}
+		return execution_client.PayloadStatusValidated, nil
+	}
+
+	require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
+
+	_, imported := store.GetHeader(rootOf(t, f.full))
+	require.True(t, imported)
+	require.Equal(t, 2, answers)
+	require.Equal(t, 1, f.sentinel.calls)
 }

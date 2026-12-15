@@ -1061,7 +1061,7 @@ type selectedHeadEnvelopeStore interface {
 type anchorEnvelopeStore interface {
 	envelopeStatusReader
 	AnchorRoot() common.Hash
-	GetStateAtBlockRoot(common.Hash) (*state.CachingBeaconState, error)
+	ViewStateAtBlockRoot(common.Hash, func(*state.CachingBeaconState) error) error
 }
 
 type anchorEnvelopeRecoverer func(context.Context) error
@@ -1087,11 +1087,15 @@ func ensureAnchorEnvelopeForChild(
 	if envelopeResolved(store, anchorRoot) {
 		return true
 	}
-	anchorState, err := store.GetStateAtBlockRoot(anchorRoot)
-	if err != nil || anchorState == nil {
+	var anchorBid *cltypes.ExecutionPayloadBid
+	if err := store.ViewStateAtBlockRoot(anchorRoot, func(s *state.CachingBeaconState) error {
+		if bid := s.GetLatestExecutionPayloadBid(); bid != nil {
+			anchorBid = bid.Copy()
+		}
+		return nil
+	}); err != nil {
 		return false
 	}
-	anchorBid := anchorState.GetLatestExecutionPayloadBid()
 	childBid := child.Block.Body.GetSignedExecutionPayloadBid()
 	if anchorBid == nil || childBid == nil || childBid.Message == nil {
 		return false
@@ -1730,7 +1734,7 @@ func retryUnverifiedAnchorPayload(ctx context.Context, cfg *Cfg) {
 		return
 	}
 	if !cfg.forkChoice.HasEnvelope(anchorRoot) {
-		if anchorEnvelopeMatches(cfg.gloasHeldAnchorEnvelope, anchorRoot) {
+		if anchorEnvelopeMatches(cfg.gloasHeldAnchor.envelope, anchorRoot) {
 			if err := ensureAnchorEnvelopeOnce(ctx, cfg, nil); err != nil {
 				log.Warn("[chainTipSync] held anchor envelope not resolved", "anchorRoot", anchorRoot, "err", err)
 			}
