@@ -242,6 +242,10 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	if poolOnRun != nil {
 		poolOnRun(tv.TxIndex, int(tv.Incarnation)+1)
 	}
+	be.cntExec.Add(1)
+	if tv.Incarnation == 0 {
+		be.cntKept.Add(1)
+	}
 	result := wk.w.RunTxTask(pt.tv)
 	// Occupancy accounting sums every incarnation's exec CPU (including aborts);
 	// per-tx stats keep the last successful run.

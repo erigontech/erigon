@@ -365,6 +365,7 @@ type txExecutor struct {
 
 	execRequests chan *execRequest
 	execCount    atomic.Int64
+	keptCount    atomic.Int64
 	abortCount   atomic.Int64
 	invalidCount atomic.Int64
 	readCount    atomic.Int64

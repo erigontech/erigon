@@ -1154,7 +1154,8 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 
 			if ok {
 				pe.lastExecutedBlockNum.Store(int64(blockResult.BlockNum))
-				pe.execCount.Add(int64(blockExecutor.cntExec))
+				pe.execCount.Add(blockExecutor.cntExec.Load())
+				pe.keptCount.Add(blockExecutor.cntKept.Load())
 				pe.invalidCount.Add(int64(blockExecutor.cntValidationFail))
 				pe.abortCount.Add(blockExecutor.cntAbort.Load())
 				ioReads, ioWrites := blockExecutor.ioCounts()
@@ -1172,11 +1173,11 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 					pe.logger.Info("[np-phase] execloop", "blk", blockResult.BlockNum,
 						"wait", npWait, "process", npProc,
 						"busy", busy, "workers", pe.workerCount, "occ", fmt.Sprintf("%.2f", occ),
-						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec,
+						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec.Load(),
 						"spec", blockExecutor.cntSpecExec,
 						"valFail", blockExecutor.cntValidationFail,
 						"finReval", blockExecutor.cntFinalizeReval,
-						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3))
+						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec.Load()))/1e3))
 					npWait, npProc = 0, 0
 				}
 				// Covers an empty block that created no accumulator via a tx-result; the
@@ -2563,12 +2564,17 @@ type blockExecutor struct {
 	profile bool
 
 	// Stats for debugging purposes
-	cntExec, cntSpecExec, cntValidationFail int
+	cntSpecExec, cntValidationFail int
 	// cntFinalizeReval counts stale committed readers caught by the unconditional
 	// finalize re-validation (R12a) — the ones dirty-tracking would have missed.
 	cntFinalizeReval int
-	// cntAbort counts runs voided by reading an in-flight write; incremented by the
+	// cntExec counts every worker execution attempt, including in-pool reruns that
+	// reuse the task with no new scheduler dispatch; cntKept counts the first run of
+	// each tx (incarnation 0), so cntExec-cntKept is the exact re-run count; cntAbort
+	// counts runs voided by reading an in-flight write. All are incremented by the
 	// concurrent pool workers, so atomic unlike the apply-loop-only counters above.
+	cntExec  atomic.Int64
+	cntKept  atomic.Int64
 	cntAbort atomic.Int64
 
 	// blockExecutionGasUsed and blockStateGasUsed are tracked separately so
@@ -3613,7 +3619,6 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 			// Re-execution reuses the existing pool task, so the scheduler must not
 			// create another task for the same transaction.
 			if be.selfLoopDispatched[nextTx] {
-				be.cntExec++
 				dispatched++
 				continue
 			}
@@ -3626,7 +3631,6 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 			if !isNextValidated {
 				be.cntSpecExec++
 			}
-			be.cntExec++
 			dispatched++
 		}
 		return dispatched

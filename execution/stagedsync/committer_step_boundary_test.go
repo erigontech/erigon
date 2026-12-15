@@ -1211,6 +1211,87 @@ func TestComputeAhead_WindowBlockUnsafeModes(t *testing.T) {
 	}
 }
 
+// TestComputeAhead_DeferredInteriorBatchBlockWrongRootReported pins that a BAL-driven
+// block whose root disagrees with its header is reported even as an interior block of a
+// batch. Compute-ahead defers such a block to incremental (it cannot tell a wrong BAL
+// from a wrong header root); its own root must still be checked rather than folded into a
+// later block's passing boundary check, which would silently accept an invalid block.
+func TestComputeAhead_DeferredInteriorBatchBlockWrongRootReported(t *testing.T) {
+	setAheadFlags(t, true)
+	defer func(p bool) { dbg.BatchCommitments = p }(dbg.BatchCommitments)
+
+	ctx := context.Background()
+	hashes := [2]common.Hash{{0x91}, {0x92}}
+	addrs := [2]accounts.Address{accounts.InternAddress([20]byte{0x93}), accounts.InternAddress([20]byte{0x94})}
+	values := [2]uint256.Int{*uint256.NewInt(21), *uint256.NewInt(22)}
+	bals := [2]types.BlockAccessList{}
+	for i := range bals {
+		bals[i] = types.BlockAccessList{{
+			Address:        addrs[i].Value(),
+			BalanceChanges: []*types.BalanceChange{{Index: 0, Value: values[i]}},
+			NonceChanges:   []*types.NonceChange{{Index: 0, Value: uint64(i + 1)}},
+		}}
+	}
+	seed := func(tx kv.TemporalRwTx, doms *execctx.SharedDomains) {
+		for i := range addrs {
+			acc := accounts.Account{Nonce: uint64(i), Balance: *uint256.NewInt(3), CodeHash: accounts.EmptyCodeHash}
+			av := addrs[i].Value()
+			require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, av[:], accounts.SerialiseV3(&acc), uint64(i+1), nil))
+		}
+	}
+
+	// Reference: block 1's own root and the cumulative root after both blocks, read from
+	// an always-mismatching per-block incremental run (empty target root, so each
+	// per-block compute publishes its computed root).
+	roots := func() [2][]byte {
+		prevBatch, prevBAL := dbg.BatchCommitments, dbg.BALDrivenCommitment
+		dbg.BatchCommitments, dbg.BALDrivenCommitment = false, false
+		defer func() { dbg.BatchCommitments, dbg.BALDrivenCommitment = prevBatch, prevBAL }()
+		db, tx, doms := setupStepTest(t)
+		cc, out := newAheadCalculator(t, doms, db, 1<<62)
+		seed(tx, doms)
+		var rs [2][]byte
+		for i := range addrs {
+			cc.handleMessage(ctx, recordTx(newRawViewVM(uint64(i+1)), uint64(i+1), hashes[i], uint64(i+1), &chain.Rules{}, nonceBalanceWrites(addrs[i], uint64(i+1), values[i])))
+			cc.handleMessage(ctx, &blockResult{BlockNum: uint64(i + 1), BlockHash: hashes[i], StateRoot: common.Hash{}, lastTxNum: uint64(i + 1)})
+			res := <-out
+			require.ErrorIs(t, res.err, ErrWrongTrieRoot)
+			rs[i] = res.rootHash
+		}
+		return rs
+	}()
+
+	// Batch run: perBlockFrom=3 keeps blocks 1 and 2 pre-window, with block 2 the batch
+	// boundary. Block 1's header root is corrupted; block 2 carries its correct cumulative
+	// root so the boundary check passes and would, without the fix, hide block 1.
+	dbg.BatchCommitments = true
+	db, tx, doms := setupStepTest(t)
+	cc, out := newAheadCalculator(t, doms, db, 3)
+	seed(tx, doms)
+	wrong := common.Hash{0xba, 0xd0, 0x01}
+
+	cc.handleBlockRequest(ctx, &blockRequest{blockNum: 1, blockHash: hashes[0], firstTxNum: 1, lastTxNum: 1, stateRoot: wrong, bal: bals[0]})
+	require.True(t, cc.pending[1].rootMismatch, "compute-ahead must flag the deferred block's root mismatch")
+	cc.handleMessage(ctx, recordTx(newRawViewVM(1), 1, hashes[0], 1, &chain.Rules{}, nonceBalanceWrites(addrs[0], 1, values[0])))
+	cc.handleMessage(ctx, &blockResult{BlockNum: 1, BlockHash: hashes[0], StateRoot: wrong, lastTxNum: 1})
+
+	cc.handleBlockRequest(ctx, &blockRequest{blockNum: 2, blockHash: hashes[1], firstTxNum: 2, lastTxNum: 2, stateRoot: common.BytesToHash(roots[1]), bal: bals[1]})
+	cc.handleMessage(ctx, recordTx(newRawViewVM(2), 2, hashes[1], 2, &chain.Rules{}, nonceBalanceWrites(addrs[1], 2, values[1])))
+	cc.handleMessage(ctx, &blockResult{BlockNum: 2, BlockHash: hashes[1], StateRoot: common.BytesToHash(roots[1]), lastTxNum: 2})
+
+	var reported []commitmentResult
+	for len(out) > 0 {
+		reported = append(reported, <-out)
+	}
+	found := false
+	for _, r := range reported {
+		if r.blockNum == 1 && errors.Is(r.err, ErrWrongTrieRoot) {
+			found = true
+		}
+	}
+	require.True(t, found, "block 1's wrong root must be reported, not folded into block 2's passing boundary check")
+}
+
 func TestComputeAhead_WindowWrongRootPublishedOnce(t *testing.T) {
 	setAheadFlags(t, true)
 

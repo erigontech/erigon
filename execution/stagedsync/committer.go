@@ -51,6 +51,11 @@ type pendingBlock struct {
 	// txSeen: the exec loop saves this execution's changeset before the block's
 	// first txResult, replacing one an earlier execution left under the same hash.
 	txSeen bool
+	// rootMismatch: compute-ahead found this block's BAL-driven root disagrees with its
+	// header and deferred to incremental, unable to tell a wrong BAL from a wrong header
+	// root. Its own root must still be checked rather than folded into a later batch
+	// boundary, else a passing boundary block hides the mismatch.
+	rootMismatch bool
 }
 
 // computedAheadCount counts BAL compute-ahead computations across all calculators;
@@ -506,6 +511,7 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 		cc.txsSinceCheckpoint = 0
 
 		commitStart := time.Now()
+		pb := cc.pending[r.BlockNum]
 		switch {
 		case cc.computedAhead[r.BlockNum]:
 			// Already computed ahead from its BAL. In shadow mode, recompute
@@ -517,7 +523,12 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 			} else {
 				cc.clearTouched()
 			}
-		case cc.perBlockCompute(r.BlockNum):
+		case cc.perBlockCompute(r.BlockNum) || (pb != nil && pb.rootMismatch):
+			// A per-block block, or a batch-interior block whose BAL-driven root
+			// compute-ahead deferred on a mismatch: either way its own root must be
+			// checked here rather than folded into a later boundary block, where a
+			// passing check would hide the mismatch. A seed violation recorded at the
+			// seal (P2b) still outranks the wrong root this surfaces.
 			if cc.lastComputedBlock == 0 && r.isPartial {
 				// First block resumed mid-block: compute (as serial does) to save
 				// trie state without checking the root.
@@ -717,9 +728,12 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 		// root. Discard the compute-ahead work and fall back to incremental validation,
 		// which classifies with the precedence-correct error: the incremental root
 		// check reports a wrong trie root, and bal.Process reports a block-access-list
-		// mismatch once execution's finalizing flush lands.
+		// mismatch once execution's finalizing flush lands. Flag the mismatch so the
+		// block's own root is still checked even as a folded interior batch block,
+		// rather than hidden by a later boundary block's passing check.
 		cc.doms.GetCommitmentContext().ResetPendingUpdates()
 		pb.mode = calcModeIncremental
+		pb.rootMismatch = true
 		return
 	}
 	if flushOwn != nil {

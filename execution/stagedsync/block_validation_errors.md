@@ -86,7 +86,12 @@ precedence, never invent its own).
 ## Code obligations (what must follow this spec)
 
 - The committer's compute-ahead must not classify a root mismatch (E2): it defers to incremental
-  validation rather than emitting a BAL-mismatch or a wrong-trie-root verdict.
+  validation rather than emitting a BAL-mismatch or a wrong-trie-root verdict. A deferral is not a
+  dismissal: the deferred block's own root must still be checked. In batch mode a later block's
+  passing boundary check must never absorb an earlier deferred block whose root was wrong — each
+  block is an independent verifiable transition, so any block that fails fails the batch. The
+  deferred block is therefore checked individually at its own result rather than folded into the
+  boundary.
 - The apply path must evaluate the seed violation (P2b) and give it precedence over a P3 wrong-root
   for the same block (E1) — the seed violation's *block access list mismatch* supersedes the
   committer's *wrong trie root*, independent of which arrives first.
