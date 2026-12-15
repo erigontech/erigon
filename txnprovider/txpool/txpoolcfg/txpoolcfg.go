@@ -136,6 +136,7 @@ const (
 	BlobSlotsOverflow
 	BlobReplacementTypeMismatch
 	SkippedAfterKZGFailure // an earlier remote blob proof failed in this batch
+	Refused                // the node refuses it (TxPool.SetRefuses)
 )
 
 func (r DiscardReason) String() string {
@@ -196,6 +197,8 @@ func (r DiscardReason) String() string {
 		return "type-3 blob transactions and blob-carrying frame transactions cannot replace each other"
 	case SkippedAfterKZGFailure:
 		return "skipped after an earlier blob proof failed"
+	case Refused:
+		return "refused by the node"
 	case BlobPoolOverflow:
 		return "blobs limit in txpool is full"
 	case BlobSlotsOverflow:

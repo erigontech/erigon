@@ -252,6 +252,37 @@ func TestReadPooledTransactionAcrossFlush(t *testing.T) {
 	})
 }
 
+// TestRefusedTransactions: the pool turns away a transaction SetRefuses's
+// function reports, and DiscardTxns removes one it has come to refuse; a
+// refusal is temporary, so a peer's copy may be fetched again.
+func TestRefusedTransactions(t *testing.T) {
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	refused := map[common.Hash]bool{}
+	pool.SetRefuses(func(hash common.Hash) bool { return refused[hash] })
+
+	add := func(nonce uint64, id byte) txpoolcfg.DiscardReason {
+		txn := newTestTxnSlot(nonce, 0, 1, 2, 21_000)
+		txn.IDHash = common.Hash{id}
+		var txns TxnSlots
+		txns.Append(txn, sender[:], true)
+		reasons, err := pool.AddLocalTxns(ctx, txns)
+		require.NoError(t, err)
+		require.Len(t, reasons, 1)
+		return reasons[0]
+	}
+	refused[common.Hash{1}] = true
+	require.Equal(t, txpoolcfg.Refused, add(0, 1))
+	require.Equal(t, txpoolcfg.Success, add(0, 2))
+	pending, baseFee, queued := pool.CountContent()
+	require.Equal(t, 1, pending+baseFee+queued)
+
+	refused[common.Hash{2}] = true
+	pool.DiscardTxns([]common.Hash{{2}, {3}})
+	pending, baseFee, queued = pool.CountContent()
+	require.Zero(t, pending+baseFee+queued)
+	require.True(t, refetchableDiscard(txpoolcfg.Refused))
+}
+
 func TestIdHashKnownDiscardReasons(t *testing.T) {
 	ctx, pool, poolDB, _, _ := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	hash := common.Hash{1}

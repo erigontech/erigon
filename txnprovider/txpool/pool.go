@@ -169,6 +169,7 @@ type TxPool struct {
 	pendingBlobFee          atomic.Uint64 // For gas accounting for blobs, which has its own dimension
 	blockGasLimit           atomic.Uint64
 	maxTxnSize              atomic.Uint64
+	refuses                 atomic.Pointer[func(common.Hash) bool]
 	totalBlobsInPool        atomic.Uint64
 	shanghaiTime            *uint64
 	isPostShanghai          atomic.Bool
@@ -881,13 +882,13 @@ func (p *TxPool) FilterKnownIdHashes(tx kv.Tx, hashes Hashes) (unknownHashes Has
 	return unknownHashes, err
 }
 
-// refetchableDiscard reports a discard another body can undo: a retryable failure (a nonce gap, frame validation) can
-// clear before the discarded pool row is removed, and a blob txn's hash does not cover its sidecar, so one peer's bad
-// sidecar says nothing about the txn.
+// refetchableDiscard reports a discard another body can undo: a retryable failure (a nonce gap, frame validation, a
+// node's refusal) can clear before the discarded pool row is removed, and a blob txn's hash does not cover its sidecar,
+// so one peer's bad sidecar says nothing about the txn.
 func refetchableDiscard(reason txpoolcfg.DiscardReason) bool {
 	switch reason {
 	case txpoolcfg.NonceTooDistant, txpoolcfg.BlobNonceGap, txpoolcfg.FrameValidationUnavailable, txpoolcfg.FrameStateChanged,
-		txpoolcfg.UnequalBlobTxExt, txpoolcfg.BlobHashCheckFail, txpoolcfg.UnmatchedBlobTxExt:
+		txpoolcfg.UnequalBlobTxExt, txpoolcfg.BlobHashCheckFail, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.Refused:
 		return true
 	}
 	return false
@@ -969,6 +970,12 @@ func (p *TxPool) Started() bool {
 // the transactions it reloads too, and to those an unwind restores.
 func (p *TxPool) SetMaxTxnSize(size uint64) {
 	p.maxTxnSize.Store(size)
+}
+
+// SetRefuses has the pool turn away each transaction refuses reports,
+// whether it comes from RPC, a peer or an unwound block.
+func (p *TxPool) SetRefuses(refuses func(hash common.Hash) bool) {
+	p.refuses.Store(&refuses)
 }
 
 // oversized reports a transaction over the limit of SetMaxTxnSize.
@@ -2026,6 +2033,10 @@ func (p *TxPool) validateTxns(batch *admissionBatch, view kvcache.CacheView) err
 
 // A candidate that passes validation keeps NotSet until insertion decides its result.
 func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, cells blobCells, unwinding bool) error {
+	if refuses := p.refuses.Load(); refuses != nil && (*refuses)(a.txn.IDHash) {
+		a.reason = txpoolcfg.Refused
+		return nil
+	}
 	if a.txn.TxType() == FrameTxnType {
 		if a.frame.validation == nil {
 			a.reason = txpoolcfg.InvalidFrame
@@ -2049,6 +2060,20 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, cell
 		a.reason = reason
 	}
 	return nil
+}
+
+// DiscardTxns removes the pooled transactions of hashes, which the node has
+// come to refuse (SetRefuses), so the pool neither provides nor announces
+// them.
+func (p *TxPool) DiscardTxns(hashes []common.Hash) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	for _, hash := range hashes {
+		if mt := p.byHash[string(hash[:])]; mt != nil {
+			p.removeFromSubPool(mt, "refused")
+			p.discardLocked(mt, txpoolcfg.Refused)
+		}
+	}
 }
 
 // punishSpammer drops high-nonce transactions without breaking local nonce chains.
