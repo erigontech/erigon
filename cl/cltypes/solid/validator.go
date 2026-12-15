@@ -161,9 +161,6 @@ func newValidatorWithLayout(
 	exitEpoch uint64,
 	withdrawableEpoch uint64,
 ) Validator {
-	if len(publicKey) != layout.PubKeySize {
-		panic(fmt.Sprintf("validator public key size %d does not match layout %d", len(publicKey), layout.PubKeySize))
-	}
 	v := make(Validator, layout.RecordSize())
 	v.SetPublicKeyBytes(publicKey)
 	v.SetWithdrawalCredentials(withdrawalCredentials)
@@ -186,8 +183,13 @@ func (v Validator) Layout() (ValidatorLayout, error) {
 	return layout, nil
 }
 
+// CopyTo copies v into dst. Both records must use the same layout: copying
+// across layouts would keep the destination's fields at the wrong offsets.
 func (v Validator) CopyTo(dst Validator) {
-	copy(dst[:], v[:])
+	if len(dst) != len(v) {
+		panic(fmt.Sprintf("validator copy: record size %d, want %d", len(dst), len(v)))
+	}
+	copy(dst, v)
 }
 
 func (v Validator) HashSSZ() ([32]byte, error) {
@@ -315,17 +317,14 @@ func (v Validator) CopyHashBufferTo(o []byte) error {
 		}
 		pos, dst = 48, 32
 	} else {
-		clear(o[:32])
 		copy(o[:32], v[:layout.PubKeySize])
 		pos, dst = layout.PubKeySize, 32
 	}
 	if layout.HasVrfRoot {
-		clear(o[dst : dst+32])
 		copy(o[dst:dst+32], v[pos:pos+32])
 		pos, dst = pos+32, dst+32
 	}
 
-	clear(o[dst : dst+32])
 	copy(o[dst:dst+32], v[pos:pos+32])
 	pos, dst = pos+32, dst+32
 

@@ -1,6 +1,9 @@
 package solid
 
 import (
+	"bytes"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"math"
 	"testing"
@@ -111,18 +114,51 @@ func TestValidatorDecodeRejectsBadSizes(t *testing.T) {
 	}
 }
 
-func TestValidatorHashPQMatchesReference(t *testing.T) {
-	v := pqValidatorFixture()
-	root, err := v.HashSSZ()
-	require.NoError(t, err)
+// pqHashReference builds the PQ Validator container root from the spec field
+// order, without the validator getters.
+func pqHashReference(t *testing.T, vrfRoot []byte) [32]byte {
+	t.Helper()
+	leaves := make([]byte, 9*32)
+	credentials := goldenHash(0x42)
+	copy(leaves[0:32], pqKey(0x41))
+	copy(leaves[32:64], vrfRoot)
+	copy(leaves[64:96], credentials[:])
+	binary.LittleEndian.PutUint64(leaves[96:104], 31_000_000_000)
+	leaves[4*32] = 1
+	for i, epoch := range []uint64{2, 3, 4, 5} {
+		binary.LittleEndian.PutUint64(leaves[(5+i)*32:(6+i)*32], epoch)
+	}
+	var root [32]byte
+	require.NoError(t, merkle_tree.MerkleRootFromFlatLeavesWithLimit(leaves, root[:], 16))
+	return root
+}
 
-	layout, err := v.Layout()
-	require.NoError(t, err)
-	flat := make([]byte, layout.HashLeafCount()*32)
-	require.NoError(t, v.CopyHashBufferTo(flat))
-	var want [32]byte
-	require.NoError(t, merkle_tree.MerkleRootFromFlatLeavesWithLimit(flat, want[:], 16))
-	require.Equal(t, want, root)
+func TestValidatorHashPQMatchesReference(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		vrf  byte
+		want string
+	}{
+		{"zero vrf root", 0x00, "79fc727bb3344ff085b82446853c5ef34278f8b9f0af0b895bda474bfe02a53c"},
+		{"nonzero vrf root", 0x33, "fd34e95a6665259ced10695a937f6f1e9345c561dbe85a1e479d20058ab0fb4d"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := pqValidatorFixture()
+			vrf := bytes.Repeat([]byte{tc.vrf}, 32)
+			copy(v[pqValidatorLayout.PubKeySize:], vrf)
+
+			want := pqHashReference(t, vrf)
+			require.Equal(t, tc.want, hex.EncodeToString(want[:]))
+
+			root, err := v.HashSSZ()
+			require.NoError(t, err)
+			require.Equal(t, want, root)
+
+			var leaf [32]byte
+			validatorLeaf(v, leaf[:])
+			require.Equal(t, want, leaf)
+		})
+	}
 }
 
 func TestCopyHashBufferClearsPrefill(t *testing.T) {
@@ -148,6 +184,8 @@ func TestCopyHashBufferClearsPrefill(t *testing.T) {
 
 func TestValidatorSetPQRoundTrip(t *testing.T) {
 	v0 := pqValidatorFixture()
+	vrf := goldenHash(0x33)
+	copy(v0[pqValidatorLayout.PubKeySize:], vrf[:])
 	v1 := NewValidatorWithKey(pqKey(0x51), goldenHash(0x52), 30_000_000_000, false, 6, 7, math.MaxUint64, math.MaxUint64)
 
 	set := NewValidatorSetWithSize(int(clparams.MainnetBeaconConfig.ValidatorRegistryLimit), MaxValidatorSize)
@@ -159,15 +197,33 @@ func TestValidatorSetPQRoundTrip(t *testing.T) {
 	encoded, err := set.EncodeSSZ(nil)
 	require.NoError(t, err)
 	require.Len(t, encoded, 2*MaxValidatorSize)
+	require.Equal(t, []byte(v0), encoded[:MaxValidatorSize])
 
 	decoded := NewValidatorSet(int(clparams.MainnetBeaconConfig.ValidatorRegistryLimit))
 	require.NoError(t, decoded.decodeWithLayout(encoded, pqValidatorLayout))
-
-	for _, set := range []*ValidatorSet{set, decoded} {
-		require.NotPanics(t, func() {
-			_, _ = set.HashSSZ()
-		})
+	require.Equal(t, 2, decoded.Length())
+	require.Equal(t, set.EncodingSizeSSZ(), decoded.EncodingSizeSSZ())
+	for i := range 2 {
+		require.Equal(t, set.Get(i).Clone(), decoded.Get(i).Clone())
 	}
+	reencoded, err := decoded.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, encoded, reencoded)
+
+	flatRoot, err := set.HashSSZ()
+	require.NoError(t, err)
+	decodedFlatRoot, err := decoded.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, flatRoot, decodedFlatRoot)
+
+	set.SetProgressiveHashing(true)
+	decoded.SetProgressiveHashing(true)
+	progressiveRoot, err := set.HashSSZProgressive()
+	require.NoError(t, err)
+	decodedProgressiveRoot, err := decoded.HashSSZProgressive()
+	require.NoError(t, err)
+	require.Equal(t, progressiveRoot, decodedProgressiveRoot)
+	require.NotEqual(t, flatRoot, progressiveRoot)
 }
 
 func TestValidatorSetRejectsMixedRecordSize(t *testing.T) {
@@ -212,14 +268,42 @@ func TestValidatorSetLengthCollision(t *testing.T) {
 	require.Error(t, pqSet.decodeWithLayout(make([]byte, ValidatorSize), pqValidatorLayout))
 }
 
-func TestValidatorSetShareChunksRequiresSameSize(t *testing.T) {
+func TestValidatorSetShareChunksSharesFullChunks(t *testing.T) {
+	v := goldenValidator(0x11, 0x22, 32_000_000_000, false, 0, 0, math.MaxUint64, math.MaxUint64)
+	set := NewValidatorSet(16)
+	ref := NewValidatorSet(16)
+	for range 16 {
+		set.Append(v)
+		ref.Append(v)
+	}
+
+	require.Equal(t, 1, set.ShareChunks(ref))
+	require.Equal(t, 1, set.ShareChunks(ref.SharingSnapshot()))
+	require.True(t, set.SamePubkeys(ref, 16))
+}
+
+func TestValidatorSetSamePubkeysRejectsMixedWidths(t *testing.T) {
+	// The BLS key is the PQ key followed by sixteen zero bytes, and the PQ
+	// vrf root is zero, so a 48-byte comparison would match the two records.
+	var key [48]byte
+	for i := range 32 {
+		key[i] = 0x41
+	}
+	bls := NewValidator()
+	bls.SetPublicKey(key)
+	pq := NewValidatorWithKey(key[:32], goldenHash(0x42), 31_000_000_000, true, 2, 3, 4, 5)
+
 	blsSet := NewValidatorSet(16)
-	blsSet.Append(NewValidator())
 	pqSet := NewValidatorSetWithSize(16, MaxValidatorSize)
-	pqSet.Append(pqValidatorFixture())
+	for range 16 {
+		blsSet.Append(bls)
+		pqSet.Append(pq)
+	}
 
 	require.Zero(t, pqSet.ShareChunks(blsSet))
-	require.False(t, pqSet.SamePubkeys(blsSet, 1))
+	require.Zero(t, blsSet.ShareChunks(pqSet))
+	require.False(t, pqSet.SamePubkeys(blsSet, 16))
+	require.False(t, blsSet.SamePubkeys(pqSet, 16))
 }
 
 func TestValidatorLeafMatchesHashSSZ(t *testing.T) {
@@ -352,6 +436,39 @@ func TestValidatorSetJSONPQRoundTrip(t *testing.T) {
 	require.NoError(t, decoded.UnmarshalJSON(data))
 	require.Equal(t, 1, decoded.Length())
 	require.Equal(t, v, decoded.Get(0).Clone())
+}
+
+func TestValidatorSetDecodeRejectsNonBooleanSlashed(t *testing.T) {
+	for _, layout := range []ValidatorLayout{blsValidatorLayout, pqValidatorLayout} {
+		size := layout.RecordSize()
+		set := NewValidatorSet(16)
+		require.NoError(t, set.decodeWithLayout(make([]byte, size), layout))
+		require.Equal(t, 1, set.Length())
+
+		bad := make([]byte, size)
+		bad[size-33] = 2
+		require.ErrorContains(t, set.decodeWithLayout(bad, layout), "not an SSZ boolean")
+		require.Equal(t, 1, set.Length())
+	}
+}
+
+func TestValidatorCopyRejectsMixedWidths(t *testing.T) {
+	require.PanicsWithValue(t, "validator copy: record size 121, want 137", func() {
+		pqValidatorFixture().CopyTo(NewValidator())
+	})
+	require.PanicsWithValue(t, "validator copy: record size 137, want 121", func() {
+		NewValidator().CopyTo(pqValidatorFixture())
+	})
+}
+
+func TestValidatorSetJSONRejectsExcessValidators(t *testing.T) {
+	v := goldenValidator(0x11, 0x22, 32_000_000_000, false, 0, 0, math.MaxUint64, math.MaxUint64)
+	encoded, err := json.Marshal(v)
+	require.NoError(t, err)
+
+	set := NewValidatorSet(1)
+	require.ErrorContains(t, set.UnmarshalJSON([]byte("["+string(encoded)+","+string(encoded)+"]")), "exceed limit")
+	require.Zero(t, set.Length())
 }
 
 func TestValidatorSetJSONRejectsWidthMismatch(t *testing.T) {

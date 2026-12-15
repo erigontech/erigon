@@ -211,8 +211,7 @@ func (s *StaticValidator) PublicKey(slot uint64) common.Bytes48 {
 }
 
 func (s *StaticValidator) ToValidator(v solid.Validator, slot uint64) {
-	pk := s.PublicKey(slot)
-	v.SetPublicKeyBytes(pk[:])
+	v.SetPublicKey(s.PublicKey(slot))
 	v.SetWithdrawalCredentials(s.WithdrawalCredentials(slot))
 	v.SetSlashed(s.Slashed(slot))
 	v.SetActivationEligibilityEpoch(s.ActivationEligibilityEpoch(slot))

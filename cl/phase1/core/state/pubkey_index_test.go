@@ -44,6 +44,32 @@ func TestNewStateSetValidatorsBuildsPubkeyIndex(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestPubkeyIndexDistinguishesKeyLengths(t *testing.T) {
+	var key [48]byte
+	for i := range 32 {
+		key[i] = 0x41
+	}
+
+	pq := solid.NewValidatorWithKey(key[:32], common.Hash{}, 0, false, 0, 0, 0, 0)
+	pqValidators := solid.NewValidatorSetWithSize(16, solid.MaxValidatorSize)
+	pqValidators.Append(pq)
+	pqIndex := newPubkeyIndex(pqValidators)
+
+	got, ok := pqIndex.get(key[:32])
+	require.True(t, ok)
+	require.Zero(t, got)
+	_, ok = pqIndex.get(key[:])
+	require.False(t, ok, "a 48-byte key must not match a 32-byte key with the same prefix")
+
+	bls := solid.NewValidator()
+	bls.SetPublicKey(key)
+	blsValidators := solid.NewValidatorSet(16)
+	blsValidators.Append(bls)
+	blsIndex := newPubkeyIndex(blsValidators)
+	_, ok = blsIndex.get(key[:32])
+	require.False(t, ok, "a 32-byte key must not match a 48-byte key with the same prefix")
+}
+
 func TestPubkeyIndexFromBaseWithShorterRegistryHasNoDelta(t *testing.T) {
 	src := newPubkeyIndex(validatorSet(1, 2, 3))
 

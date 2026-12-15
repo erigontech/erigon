@@ -162,9 +162,24 @@ func (v *ValidatorSet) decodeWithLayout(buf []byte, layout ValidatorLayout) erro
 	if err := v.checkEncodedLen(len(buf), size); err != nil {
 		return err
 	}
+	if err := checkSlashedBooleans(buf, size, 0); err != nil {
+		return err
+	}
 	v.list.size = size
 	v.list.decode(buf)
 	v.resetDerived()
+	return nil
+}
+
+// checkSlashedBooleans rejects record buffers whose slashed flag is not 0 or 1.
+// from is the index of the first record in buf.
+func checkSlashedBooleans(buf []byte, size, from int) error {
+	offset := size - 33
+	for i := offset; i < len(buf); i += size {
+		if buf[i] > 1 {
+			return fmt.Errorf("validator %d: slashed byte %d is not an SSZ boolean", from+i/size, buf[i])
+		}
+	}
 	return nil
 }
 
@@ -180,7 +195,6 @@ func (v *ValidatorSet) DecodeSSZFrom(r io.Reader, n int, version int) error {
 	}
 	previous := v.list.size
 	v.list.size = size
-	slashedOffset := size - 33
 	var readErr error
 	chunks := v.list.build(v.list.layout, n/size, func(dst []byte, from int) {
 		if readErr != nil {
@@ -189,11 +203,8 @@ func (v *ValidatorSet) DecodeSSZFrom(r io.Reader, n int, version int) error {
 		if _, readErr = io.ReadFull(r, dst); readErr != nil {
 			return
 		}
-		for i := slashedOffset; i < len(dst); i += size {
-			if dst[i] > 1 {
-				readErr = fmt.Errorf("validator %d: slashed byte %d is not an SSZ boolean", from+i/size, dst[i])
-				return
-			}
+		if readErr = checkSlashedBooleans(dst, size, from); readErr != nil {
+			return
 		}
 	})
 	if readErr != nil {
@@ -506,6 +517,9 @@ func (v *ValidatorSet) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	size := v.list.elemSize()
+	if len(validators) > v.list.limit() {
+		return fmt.Errorf("validator set json: %d validators exceed limit %d", len(validators), v.list.limit())
+	}
 	for i, val := range validators {
 		if len(val) != size {
 			return fmt.Errorf("validator set json: validator %d: record size %d, want %d", i, len(val), size)

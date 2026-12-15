@@ -89,7 +89,12 @@ func validatorRoot(validator Validator, out []byte, chunks *[16][32]byte) {
 	if !ok {
 		panic(fmt.Sprintf("validator leaf: %v: %d bytes", errUnknownValidatorLen, len(validator)))
 	}
-	clear(chunks[:])
+	count := layout.HashLeafCount()
+	padded := 1
+	for padded < count {
+		padded <<= 1
+	}
+	clear(chunks[:padded])
 	var pos, leaf int
 	if layout.PubKeySize == 48 {
 		copy(chunks[0][:], validator[:32])
@@ -117,11 +122,6 @@ func validatorRoot(validator Validator, out []byte, chunks *[16][32]byte) {
 		pos, leaf = pos+8, leaf+1
 	}
 
-	count := layout.HashLeafCount()
-	padded := 1
-	for padded < count {
-		padded <<= 1
-	}
 	half := padded / 2
 	if err := gohashtree.Hash(chunks[:half], chunks[:padded]); err != nil {
 		panic(err)

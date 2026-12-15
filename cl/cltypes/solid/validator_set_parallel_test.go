@@ -441,6 +441,9 @@ func testValidatorSet(count int) *ValidatorSet {
 	for i := range encoded {
 		encoded[i] = byte(i*31 + i/ValidatorSize)
 	}
+	for i := ValidatorSize - 33; i < len(encoded); i += ValidatorSize {
+		encoded[i] &= 1
+	}
 	validators := NewValidatorSet(1_000_000)
 	if err := validators.DecodeSSZ(encoded, 0); err != nil {
 		panic(err)
@@ -453,6 +456,9 @@ func randomValidatorSet(count int) *ValidatorSet {
 	rng := rand.New(rand.NewSource(int64(count) + 1))
 	if _, err := rng.Read(encoded); err != nil {
 		panic(err)
+	}
+	for i := ValidatorSize - 33; i < len(encoded); i += ValidatorSize {
+		encoded[i] &= 1
 	}
 	validators := NewValidatorSet(1_000_000)
 	if err := validators.DecodeSSZ(encoded, 0); err != nil {

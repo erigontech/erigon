@@ -110,6 +110,7 @@ func randomValidatorBytes(rng *rand.Rand) Validator {
 	if _, err := rng.Read(v); err != nil {
 		panic(err)
 	}
+	v[ValidatorSize-33] &= 1
 	return v
 }
 
