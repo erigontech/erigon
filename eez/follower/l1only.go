@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/l1"
 )
 
@@ -62,6 +64,55 @@ func (f *Follower) finalizedRoot(ctx context.Context) (*l1.Commitment, error) {
 	return &c, nil
 }
 
+// checkKnown stops an L1-only boot over local history when L1 knows the
+// rollup neither at its finalized block, as c names it, nor at its head. An
+// L1 whose head is below the checkpoint's L1 block may be restarting with the
+// node: boot retries. A registry L1 cannot read at its head checks nothing.
+func (f *Follower) checkKnown(ctx context.Context, c *l1.Commitment) error {
+	sr, ok := f.reader.(l1.StateReader)
+	if !ok || c != nil && c.Outcome == l1.CommitmentAnchor {
+		return nil
+	}
+	local, err := f.chain.Head(ctx)
+	if err != nil || local.Number.IsZero() {
+		return err
+	}
+	head, err := f.reader.Head(ctx)
+	if err != nil {
+		return err
+	}
+	switch known, err := registered(ctx, sr, f.l2.Registry, f.l2.RollupID, head.Hash); {
+	case errors.Is(err, l1.ErrNotRollups):
+		return err
+	case err != nil:
+		f.logger.Warn("[eez] the registry is unreadable at L1's head; boot does not check that L1 knows the rollup",
+			"event", "eez.node.sync.rollup_check_skipped", "l1Head", head.Number, "err", err)
+		return nil
+	case known:
+		return nil
+	}
+	if f.cfg.Dir != "" {
+		if cp, _ := deriver.LoadCheckpoint(f.cfg.Dir); cp != nil && head.Number < cp.L1Block {
+			return retryable{fmt.Errorf("L1 head %d is below the checkpoint's L1 block %d", head.Number, cp.L1Block)}
+		}
+	}
+	return fmt.Errorf("%w: rollup %d of registry %v at L1 block %d", ErrUnknownRollup, f.l2.RollupID, f.l2.Registry, head.Number)
+}
+
+// registered reports whether registry holds a record of rollupID at L1 block
+// blockHash.
+func registered(ctx context.Context, sr l1.StateReader, registry common.Address, rollupID uint64, blockHash common.Hash) (bool, error) {
+	code, err := sr.CodeAt(ctx, registry, blockHash)
+	if err != nil || len(code) == 0 {
+		return false, err
+	}
+	record, err := l1.ReadRecord(ctx, sr, registry, rollupID, blockHash)
+	if err != nil {
+		return false, err
+	}
+	return record.RollupContract != (common.Address{}), nil
+}
+
 // historyIncomplete turns err into ErrL1HistoryIncomplete in L1-only mode
 // when it names a block L1 no longer serves, more than historyMissingDepth
 // below its head; L1 has nowhere else to read that history from.
@@ -79,7 +130,8 @@ func (f *Follower) historyIncomplete(ctx context.Context, err error) error {
 	return fmt.Errorf("%w: L1 no longer serves block %d, %d blocks below its head: %w", ErrL1HistoryIncomplete, u.Block, head.Number-u.Block, err)
 }
 
-// checkRoot checks that the local chain holds the root before names.
+// checkRoot checks that the local chain holds the root before names, and
+// finalizes it.
 func (f *Follower) checkRoot(ctx context.Context, before *l1.Commitment) error {
 	if before == nil || before.Outcome != l1.CommitmentAnchor {
 		return nil
@@ -90,6 +142,10 @@ func (f *Follower) checkRoot(ctx context.Context, before *l1.Commitment) error {
 	}
 	if ok {
 		f.anchorReached(number)
+		if err := f.deriver.RaiseFinalized(ctx, number); err != nil {
+			return err
+		}
+		f.publish()
 		return nil
 	}
 	return fmt.Errorf("%w: L1-only derivation passed L1 block %d but the local chain lacks its finalized root %x", ErrL1HistoryIncomplete, before.Finalized.Number, before.Root)

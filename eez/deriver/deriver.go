@@ -225,6 +225,19 @@ func (d *Deriver) OnFinalized(ctx context.Context, l1Finalized uint64) error {
 	return d.forkChoice(ctx)
 }
 
+// RaiseFinalized finalizes L2 block n, which L1's finalized state names,
+// bounded by the safe block; it never lowers the finalized block. A restart
+// seeded above L1's finalized block needs it: the index holds no settlement
+// at or below that block for OnFinalized to find.
+func (d *Deriver) RaiseFinalized(ctx context.Context, n uint64) error {
+	if n = min(n, d.safe); n <= d.finalized {
+		return nil
+	}
+	d.finalized = n
+	d.logger.Info("[eez] finalized raised to L1's finalized root", "event", "eez.deriver.finalized.restored", "l2Finalized", n)
+	return d.forkChoice(ctx)
+}
+
 // OnReorg drops the settlements of L1 blocks above ancestor and moves the
 // head and safe block back to the block the remaining ones settled. It
 // returns ErrResumeReorged, with no settlement left, when the reorg drops

@@ -52,6 +52,11 @@ var (
 	// ErrL1HistoryIncomplete reports L1-only derivation that needs history
 	// L1 no longer serves, or did not end holding the root L1 finalized.
 	ErrL1HistoryIncomplete = errors.New("L1 history incomplete")
+	// ErrUnknownRollup reports an L1 that knows the rollup neither at its
+	// finalized block nor at its head while the local chain has history:
+	// the rollup id or registry is wrong, or the datadir belongs to another
+	// deployment or a reset L1.
+	ErrUnknownRollup = errors.New("L1 does not know the rollup of the local chain")
 )
 
 // Config tunes a Follower.
@@ -587,6 +592,9 @@ func (f *Follower) boot(ctx context.Context) error {
 		if before, err = f.finalizedRoot(ctx); err != nil {
 			return err
 		}
+		if err := f.checkKnown(ctx, before); err != nil {
+			return err
+		}
 	}
 	if !f.resumed {
 		from, err := f.start(ctx)
@@ -931,5 +939,5 @@ func halts(err error) bool {
 		errors.Is(err, l1.ErrUndecodable) || errors.Is(err, l1.ErrUnsupported) || errors.Is(err, ErrL1ChainID) || errors.Is(err, ErrL1Reference) ||
 		errors.Is(err, ErrSeedReorged) || errors.Is(err, ErrNotOnL1Chain) || errors.Is(err, ErrL1HistoryIncomplete) ||
 		errors.Is(err, l1.ErrNoStateReads) || errors.Is(err, l1.ErrZeroRoot) || errors.Is(err, l1.ErrNotRollups) ||
-		errors.Is(err, ErrPeerHistoryRefused)
+		errors.Is(err, ErrPeerHistoryRefused) || errors.Is(err, ErrUnknownRollup)
 }
