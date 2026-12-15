@@ -692,6 +692,42 @@ func (t *attestationTestSuite) TestElectraAttestationCanceledWaiterDoesNotTakeTh
 	t.Require().Equal([]common.Hash{second.BeaconBlockRoot}, pooled())
 }
 
+func (t *attestationTestSuite) TestElectraAttestationWaiterCanceledDuringClaimTakesTheResult() {
+	attester, data := t.setupElectraVote()
+	pooled := t.recordPooledRoots()
+	verifier := t.attService.(*attestationService).batchSignatureVerifier
+
+	result := make(chan voteResult, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	t.queueVote(ctx, attester, data, result)
+	t.Require().Eventually(func() bool { return len(verifier.attVerifyAndExecute) == 1 }, 5*time.Second, time.Millisecond)
+	entry := <-verifier.attVerifyAndExecute
+	claim := entry.Claim
+	claiming, release := make(chan struct{}), make(chan struct{})
+	entry.Claim = func() error {
+		close(claiming)
+		<-release
+		return claim()
+	}
+	verifier.attVerifyAndExecute <- entry
+	verifier.startVerifier(verifier.attVerifyAndExecute, time.Hour)
+	flushed := make(chan error, 1)
+	go func() {
+		flushCtx, flushCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer flushCancel()
+		flushed <- verifier.flush(flushCtx, verifier.attVerifyAndExecute)
+	}()
+
+	<-claiming
+	cancel()
+	close(release)
+
+	t.Require().NoError((<-result).err)
+	t.Require().NoError(<-flushed)
+	t.Require().Equal([]common.Hash{data.BeaconBlockRoot}, pooled())
+}
+
 func (t *attestationTestSuite) TestElectraImmediateAttestationThatLosesTheClaimIsIgnored() {
 	attester, data := t.setupElectraVote()
 	pooled := t.recordPooledRoots()
