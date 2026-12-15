@@ -208,7 +208,11 @@ func (frame *Frame) IsExpiryVerifier() bool {
 }
 
 func (sig *FrameSignature) VerificationGas() uint64 {
-	switch sig.Scheme {
+	return frameSignatureVerificationGas(sig.Scheme)
+}
+
+func frameSignatureVerificationGas(scheme uint8) uint64 {
+	switch scheme {
 	case FrameSignatureArbitrary:
 		return params.FrameSignatureArbitraryGas
 	case FrameSignatureSecp256k1:
@@ -432,84 +436,109 @@ func (tx *FrameTransaction) GetGasLimit() uint64 {
 // limits separately. The calldata floor raises only the execution limit; neither
 // dimension can borrow capacity from the other.
 func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.MdGas, err error) {
-	args := mdgas.FrameIntrinsicGasCalcArgs{FramesLen: uint64(len(tx.Frames))}
-	if !tx.UsesLegacyNonce() {
-		args.KeyedNoncesLen = uint64(len(tx.NonceKeys))
+	var g frameGasLimits
+	for i := range tx.NonceKeys {
+		g.addNonceKey(&tx.NonceKeys[i])
 	}
-	// EIP-8250 charges the RLP-encoded nonce key list, including its prefix, as
-	// calldata. Only a single-use keyed nonce (MaxUint64) omits the nonce value
-	// from that charge.
-	args.DataLen, args.DataNonZeroLen = tx.nonceDataCounts()
-	addData := func(data []byte) {
-		args.DataLen += uint64(len(data))
-		args.DataNonZeroLen += uint64(mdgas.CountNonZeroBytes(data))
-	}
-	var total uint64
+	g.addNonce(tx.Nonce, len(tx.NonceKeys))
 	for i := range tx.Frames {
 		frame := &tx.Frames[i]
-		var overflow bool
-		if total, overflow = libmath.SafeAdd(total, frame.Limits.Execution); overflow {
-			return 0, 0, limits, errors.New("frame gas limit overflow")
-		}
-		if total, overflow = libmath.SafeAdd(total, frame.Limits.State); overflow {
-			return 0, 0, limits, errors.New("frame gas limit overflow")
-		}
-		limits.Execution += frame.Limits.Execution
-		limits.State += frame.Limits.State
-		if !frame.Value.IsZero() && frame.ResolvedTarget(tx.SenderAddress) != tx.SenderAddress {
-			args.ValueTransfersLen++
-		}
-		addData(frame.Data)
+		g.addFrame(frame.Limits, !frame.Value.IsZero() && frame.ResolvedTarget(tx.SenderAddress) != tx.SenderAddress, frame.Data)
 	}
 	for i := range tx.Signatures {
 		sig := &tx.Signatures[i]
-		args.SignatureGas += sig.VerificationGas()
-		addData(sig.Signer)
-		addData(sig.Message)
-		if len(sig.Message) == 0 {
-			// SigningHash commits only to this signature's length. Charging all
-			// its bytes as nonzero gives a fixed calldata cost for that length.
-			args.DataLen += uint64(len(sig.Signature))
-			args.DataNonZeroLen += uint64(len(sig.Signature))
-		} else {
-			addData(sig.Signature)
-		}
+		g.addSignature(sig.Scheme, sig.Signer, sig.Message, sig.Signature)
 	}
-	intrinsicGas := mdgas.CalcFrameIntrinsicGas(args)
-	intrinsic, floor = intrinsicGas.ExecutionGas, intrinsicGas.FloorGasCost
+	return g.result()
+}
+
+var errFrameGasLimitOverflow = errors.New("frame gas limit overflow")
+
+// frameGasLimits computes GasLimits from the fields of a frame transaction in encoding order, so that an encoded
+// transaction can be checked without decoding it.
+type frameGasLimits struct {
+	args         mdgas.FrameIntrinsicGasCalcArgs
+	nonceKeysLen int
+	total        uint64
+	limits       mdgas.MdGas
+	overflow     bool
+}
+
+func (g *frameGasLimits) addNonceKey(key *uint256.Int) {
+	keyLen := rlp.Uint256Len(*key)
+	g.nonceKeysLen += keyLen
+	// Single-byte integers (including zero as 0x80) and integer prefixes
+	// each contribute one nonzero byte.
+	g.args.DataNonZeroLen++
+	if keyLen > 1 {
+		keyBytes := key.Bytes32()
+		g.args.DataNonZeroLen += uint64(mdgas.CountNonZeroBytes(keyBytes[:]))
+	}
+}
+
+// addNonce follows the nonce keys. EIP-8250 charges the RLP-encoded nonce key list, including its prefix, as
+// calldata. Only a single-use keyed nonce (MaxUint64) omits the nonce value from that charge.
+func (g *frameGasLimits) addNonce(nonce uint64, nonceKeys int) {
+	g.args.KeyedNoncesLen = uint64(nonceKeys)
+	var buf [9]byte
+	prefixLen := rlp.EncodeListPrefixToBuf(g.nonceKeysLen, buf[:])
+	g.args.DataNonZeroLen += uint64(mdgas.CountNonZeroBytes(buf[:prefixLen]))
+	var nonceLen int
+	if nonceKeys == 0 || nonce != math.MaxUint64 {
+		nonceLen = rlp.EncodeU64ToBuf(nonce, buf[:])
+	}
+	g.args.DataNonZeroLen += uint64(mdgas.CountNonZeroBytes(buf[:nonceLen]))
+	g.args.DataLen += uint64(g.nonceKeysLen + prefixLen + nonceLen)
+}
+
+func (g *frameGasLimits) addFrame(limits mdgas.MdGas, valueTransfer bool, data []byte) {
+	var executionOverflow, stateOverflow bool
+	g.total, executionOverflow = libmath.SafeAdd(g.total, limits.Execution)
+	g.total, stateOverflow = libmath.SafeAdd(g.total, limits.State)
+	g.overflow = g.overflow || executionOverflow || stateOverflow
+	g.limits.Execution += limits.Execution
+	g.limits.State += limits.State
+	g.args.FramesLen++
+	if valueTransfer {
+		g.args.ValueTransfersLen++
+	}
+	g.addData(data)
+}
+
+func (g *frameGasLimits) addSignature(scheme uint8, signer, message, signature []byte) {
+	g.args.SignatureGas += frameSignatureVerificationGas(scheme)
+	g.addData(signer)
+	g.addData(message)
+	if len(message) == 0 {
+		// SigningHash commits only to this signature's length. Charging all
+		// its bytes as nonzero gives a fixed calldata cost for that length.
+		g.args.DataLen += uint64(len(signature))
+		g.args.DataNonZeroLen += uint64(len(signature))
+	} else {
+		g.addData(signature)
+	}
+}
+
+func (g *frameGasLimits) addData(data []byte) {
+	g.args.DataLen += uint64(len(data))
+	g.args.DataNonZeroLen += uint64(mdgas.CountNonZeroBytes(data))
+}
+
+func (g *frameGasLimits) result() (intrinsic, floor uint64, limits mdgas.MdGas, err error) {
+	if g.overflow {
+		return 0, 0, mdgas.MdGas{}, errFrameGasLimitOverflow
+	}
+	intrinsicGas := mdgas.CalcFrameIntrinsicGas(g.args)
+	intrinsic, floor, limits = intrinsicGas.ExecutionGas, intrinsicGas.FloorGasCost, g.limits
 	var overflow bool
 	if limits.Execution, overflow = libmath.SafeAdd(limits.Execution, intrinsic); overflow {
-		return 0, 0, limits, errors.New("frame gas limit overflow")
+		return 0, 0, mdgas.MdGas{}, errFrameGasLimitOverflow
 	}
 	limits.Execution = max(limits.Execution, floor)
 	if _, overflow = libmath.SafeAdd(limits.Execution, limits.State); overflow {
-		return 0, 0, limits, errors.New("frame gas limit overflow")
+		return 0, 0, mdgas.MdGas{}, errFrameGasLimitOverflow
 	}
 	return intrinsic, floor, limits, nil
-}
-
-func (tx *FrameTransaction) nonceDataCounts() (size, nonZero uint64) {
-	payloadLen := 0
-	for _, key := range tx.NonceKeys {
-		keyLen := rlp.Uint256Len(key)
-		payloadLen += keyLen
-		// Single-byte integers (including zero as 0x80) and integer prefixes
-		// each contribute one nonzero byte.
-		nonZero++
-		if keyLen > 1 {
-			keyBytes := key.Bytes32()
-			nonZero += uint64(mdgas.CountNonZeroBytes(keyBytes[:]))
-		}
-	}
-	var buf [9]byte
-	prefixLen := rlp.EncodeListPrefixToBuf(payloadLen, buf[:])
-	nonZero += uint64(mdgas.CountNonZeroBytes(buf[:prefixLen]))
-	var nonceLen int
-	if !tx.UsesSingleUseNonce() {
-		nonceLen = rlp.EncodeU64ToBuf(tx.Nonce, buf[:])
-	}
-	nonZero += uint64(mdgas.CountNonZeroBytes(buf[:nonceLen]))
-	return uint64(payloadLen + prefixLen + nonceLen), nonZero
 }
 
 func (tx *FrameTransaction) GetValue() *uint256.Int { return new(uint256.Int) }
