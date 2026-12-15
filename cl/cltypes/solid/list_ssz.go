@@ -533,7 +533,7 @@ func (l *ListSSZ[T]) ShallowCopyTo(cpy *ListSSZ[T]) {
 		static:            source.static,
 		bytesPerElement:   source.bytesPerElement,
 		progressive:       source.progressive,
-		root:              common.Hash(bytes.Clone(source.root[:])),
+		root:              source.root,
 		cacheElementRoots: source.cacheElementRoots,
 	}
 	cpy.progressiveRoot = &progressiveRootCache[T]{owner: cpy}
