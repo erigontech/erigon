@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
 	"github.com/erigontech/erigon/execution/chain"
+	chainidentity "github.com/erigontech/erigon/execution/chain/identity"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/commitment"
 	v2 "github.com/erigontech/erigon/execution/commitment/v2"
@@ -142,21 +143,14 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		// registered Genesis, and assigning the copied config back writes into it.
 		g := *genesis
 		g.Config = g.Config.Copy()
-		g.Config.ChainName = chainName
+		applyConfigOverrides(g.Config, overrideOsakaTime, overrideAmsterdamTime)
 		genesis = &g
 	}
 	if (storedHash == common.Hash{}) {
+		genesis.Config.ChainName = chainName
 		if err := rawdb.WriteGenesis(tx, genesis); err != nil {
 			return nil, nil, err
 		}
-	} else if err := rawdb.WriteGenesisIfNotExist(tx, genesis); err != nil {
-		return nil, nil, err
-	}
-	if genesis != nil {
-		applyConfigOverrides(genesis.Config, overrideOsakaTime, overrideAmsterdamTime)
-	}
-
-	if (storedHash == common.Hash{}) {
 		block, err1 := write(tx, genesis)
 		if err1 != nil {
 			return genesis.Config, nil, err1
@@ -192,11 +186,19 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	// singleton -- chain.AllProtocolChanges, or a chainspec's own *chain.Config -- so the
 	// overrides go onto a copy or they rewrite the schedule for every later reader.
 	newCfg := configOrDefault(genesis, chainName, storedHash).Copy()
-	newCfg.ChainName = chainName
 	applyConfigOverrides(newCfg, overrideOsakaTime, overrideAmsterdamTime)
 	storedCfg, storedErr := rawdb.ReadChainConfig(tx, storedHash)
 	if storedErr != nil {
 		return newCfg, nil, storedErr
+	}
+	if storedCfg != nil {
+		newCfg.ChainName = storedCfg.ChainName
+	}
+	if genesis != nil {
+		genesis.Config = newCfg
+		if err := rawdb.WriteGenesisIfNotExist(tx, genesis); err != nil {
+			return nil, nil, err
+		}
 	}
 	if storedCfg == nil {
 		if err := newCfg.CheckConfigForkOrder(); err != nil {
@@ -264,6 +266,22 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		return newCfg, nil, err
 	}
 	return newCfg, storedGenesis, nil
+}
+
+func ReadGenesisIdentity(tx kv.Getter, overrideOsakaTime, overrideAmsterdamTime *uint64) (chainidentity.Identity, *types.Genesis, error) {
+	hash, name, err := rawdb.ReadGenesisIdentity(tx)
+	if err != nil || hash != (common.Hash{}) {
+		return chainidentity.New(hash, name), nil, err
+	}
+	genesis, err := rawdb.ReadGenesis(tx)
+	if err != nil || genesis == nil {
+		return chainidentity.Identity{}, nil, err
+	}
+	if genesis.Config == nil {
+		return chainidentity.Identity{}, nil, types.ErrGenesisNoConfig
+	}
+	hash, err = GenesisHashWithOverrides(genesis, overrideOsakaTime, overrideAmsterdamTime)
+	return chainidentity.New(hash, genesis.Config.ChainName), genesis, err
 }
 
 func GenesisHashWithOverrides(genesis *types.Genesis, overrideOsakaTime, overrideAmsterdamTime *uint64) (common.Hash, error) {

@@ -17,9 +17,9 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
-	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapcfg"
 	chainidentity "github.com/erigontech/erigon/execution/chain/identity"
+	"github.com/erigontech/erigon/execution/state/genesiswrite"
 )
 
 var (
@@ -231,13 +231,9 @@ func getChainNameFromChainData(ctx context.Context, logger log.Logger, chainData
 	defer db.Close()
 	// See tool.ChainConfigFromDB for another example, but that panics on errors.
 	var result chainidentity.Identity
-	err = db.View(ctx, func(tx kv.Tx) error {
-		hash, name, err := rawdb.ReadGenesisIdentity(tx)
-		if err != nil {
-			return err
-		}
-		result = chainidentity.New(hash, name)
-		return nil
+	err = db.View(ctx, func(tx kv.Tx) (err error) {
+		result, _, err = genesiswrite.ReadGenesisIdentity(tx, nil, nil)
+		return err
 	})
 	if err != nil {
 		return unreadable, fmt.Errorf("reading chaindata db: %w", err)

@@ -395,11 +395,13 @@ func New(
 	if err != nil {
 		return nil, err
 	}
+	config.Snapshot.ChainName = identity.PublicName()
 	if downloaderCfg != nil {
-		downloaderCfg.ChainName = identity.PublicName()
+		local := *downloaderCfg
+		local.ChainName = config.Snapshot.ChainName
+		downloaderCfg = &local
 	}
 	if identity.Kind == chainidentity.Custom {
-		config.Snapshot.ChainName = ""
 		if !config.CaplinConfig.IsDevnet() {
 			config.CaplinConfig.NetworkId = clparams.CustomNetwork
 		}
@@ -1206,12 +1208,18 @@ func (s *Ethereum) ChainKV() kv.RwDB            { return s.chainDB }
 func (s *Ethereum) NetVersion() (uint64, error) { return s.networkID, nil }
 
 func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Identity, error) {
-	storedHash, storedName, err := rawdb.ReadGenesisIdentity(tx)
+	osaka, amsterdam := config.OverrideOsakaTime, config.OverrideAmsterdamTime
+	if config.GenesisFromFile {
+		osaka, amsterdam = nil, nil
+	}
+	identity, saved, err := genesiswrite.ReadGenesisIdentity(tx, osaka, amsterdam)
 	if err != nil {
 		return chainidentity.Identity{Kind: chainidentity.Unreadable}, fmt.Errorf("cannot read chaindata; remove the chaindata directory and run again with --chain: %w", err)
 	}
-	effective := config.Snapshot.ChainName
-	if storedHash == (common.Hash{}) || config.GenesisFromFile {
+	if saved != nil && !config.GenesisFromFile {
+		config.Genesis = saved
+	}
+	if identity.Kind == chainidentity.Empty || config.GenesisFromFile {
 		if config.Genesis == nil && !config.GenesisFromFile {
 			config.Genesis = chainspec.Mainnet.Genesis()
 		}
@@ -1223,26 +1231,25 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 		if err != nil {
 			return chainidentity.Identity{}, err
 		}
-		if storedHash == (common.Hash{}) {
-			name := genesis.Config.ChainName
-			if !config.GenesisFromFile && effective != "" && effective != networkname.Dev {
-				name = effective
-			}
-			return chainidentity.New(hash, name), nil
+		if identity.Kind == chainidentity.Empty {
+			return chainidentity.New(hash, genesis.Config.ChainName), nil
 		}
-		if hash != storedHash {
-			return chainidentity.Identity{}, &genesiswrite.GenesisMismatchError{Stored: storedHash, New: hash}
+		if hash != identity.Hash {
+			return chainidentity.Identity{}, &genesiswrite.GenesisMismatchError{Stored: identity.Hash, New: hash}
 		}
 	}
-	identity := chainidentity.New(storedHash, storedName)
+	effective := config.Snapshot.ChainName
+	if !config.ExplicitChain && (saved != nil || config.GenesisFromFile || effective == "") {
+		return identity, nil
+	}
 	switch identity.Kind {
 	case chainidentity.Known:
-		if storedName != effective && (config.ExplicitChain || !config.GenesisFromFile && effective != "") {
-			return identity, fmt.Errorf("stored chain %q does not match effective chain %q", storedName, effective)
+		if identity.Name != effective {
+			return identity, fmt.Errorf("stored chain %q does not match effective chain %q", identity.Name, effective)
 		}
 	case chainidentity.Custom:
 		if config.ExplicitChain && effective != networkname.Dev {
-			return identity, fmt.Errorf("explicit chain %q does not match custom genesis %x", effective, storedHash)
+			return identity, fmt.Errorf("explicit chain %q does not match custom genesis %x", effective, identity.Hash)
 		}
 	}
 	return identity, nil

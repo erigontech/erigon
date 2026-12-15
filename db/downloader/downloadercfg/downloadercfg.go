@@ -381,8 +381,12 @@ func LoadSnapshotsHashes(ctx context.Context, dirs datadir.Dirs, chainName strin
 // from the network. Should only occur when full preverified snapshot is complete. Probably doesn't
 // belong in this package, and neither does LoadSnapshotHashes.
 func SaveSnapshotHashes(dirs datadir.Dirs, chainName string) (err error) {
+	manifest := snapcfg.GetToml(chainName)
+	if len(manifest) == 0 {
+		return nil
+	}
 	// TODO: Should the file data be checked to match?
-	err = dir.WriteExclusiveFileWithFsync(dirs.PreverifiedPath(), snapcfg.GetToml(chainName), 0o444)
+	err = dir.WriteExclusiveFileWithFsync(dirs.PreverifiedPath(), manifest, 0o444)
 	if errors.Is(err, os.ErrExist) {
 		err = nil
 	}

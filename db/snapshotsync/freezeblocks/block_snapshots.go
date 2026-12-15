@@ -106,8 +106,6 @@ type BlockRetire struct {
 	chainConfig *chain.Config
 	config      *ethconfig.Config
 
-	snCfg *snapcfg.Cfg
-
 	// Close cancels the in-flight retire (ctx/stopFn) and waits for it (background).
 	background concurrent.ClosingWaitGroup
 	ctx        context.Context
@@ -132,11 +130,6 @@ func NewBlockRetire(
 	snBuildAllowed *semaphore.Weighted,
 	logger log.Logger,
 ) *BlockRetire {
-	var chainName string
-	if chainConfig != nil {
-		chainName = chainConfig.ChainName
-	}
-	snCfg := snapcfg.KnownCfgOrDevnet(chainName)
 	r := &BlockRetire{
 		tmpDir:         dirs.Tmp,
 		dirs:           dirs,
@@ -146,7 +139,6 @@ func NewBlockRetire(
 		snBuildAllowed: snBuildAllowed,
 		chainConfig:    chainConfig,
 		config:         config,
-		snCfg:          snCfg,
 		notifier:       notifier,
 		logger:         logger,
 	}
@@ -166,11 +158,19 @@ func (br *BlockRetire) snapshots() *blocksnapshots.RoSnapshots {
 	return br.blockReader.Snapshots().(*blocksnapshots.RoSnapshots)
 }
 
+func (br *BlockRetire) snapshotConfig() *snapcfg.Cfg {
+	var name string
+	if br.blockReader != nil {
+		name = br.blockReader.FreezingCfg().ChainName
+	}
+	return snapcfg.KnownCfgOrDevnet(name)
+}
+
 // canRetire computes the block range to retire, up to and including retireToBlock.
 func (br *BlockRetire) canRetire(blocksInSnapshots, retireToBlock uint64, snapType snaptype.Enum) (blockFrom, blockTo uint64, can bool) {
 	blockTo = retireToBlock + 1
 	blockFrom = blocksInSnapshots + 1
-	blockFrom, blockTo, can = snapshotsync.CanRetire(blockFrom, blockTo, snapType, br.snCfg, br.config.Snapshot.E2RetireStep)
+	blockFrom, blockTo, can = snapshotsync.CanRetire(blockFrom, blockTo, snapType, br.snapshotConfig(), br.config.Snapshot.E2RetireStep)
 	return blockFrom, blockTo, can
 }
 
@@ -247,7 +247,7 @@ func (br *BlockRetire) buildFiles(
 		logger.Log(lvl, "[snapshots] Retire Blocks", "range",
 			fmt.Sprintf("%s-%s", common.PrettyExact(blockFrom), common.PrettyExact(blockTo)))
 		// in future we will do it in background
-		if err := DumpBlocks(ctx, blockFrom, blockTo, br.chainConfig, tmpDir, snapshots.Dir(), db, int(workers), lvl, logger, blockReader, br.snCfg, &snapshots.BaseRoSnapshots); err != nil {
+		if err := DumpBlocks(ctx, blockFrom, blockTo, br.chainConfig, tmpDir, snapshots.Dir(), db, int(workers), lvl, logger, blockReader, br.snapshotConfig(), &snapshots.BaseRoSnapshots); err != nil {
 			return ok, fmt.Errorf("DumpBlocks: %w", err)
 		}
 
@@ -272,7 +272,7 @@ func (br *BlockRetire) MergeBlocks(
 	notifier, logger, _, tmpDir, db, workers := br.notifier, br.logger, br.blockReader, br.tmpDir, br.db, br.workers.Load()
 	snapshots := br.snapshots()
 
-	merger := snapshotsync.NewMerger(tmpDir, int(workers), lvl, db, br.chainConfig, logger)
+	merger := snapshotsync.NewMergerWithSnapshotConfig(tmpDir, int(workers), lvl, db, br.chainConfig, br.snapshotConfig(), logger)
 	rangesToMerge := merger.FindMergeRanges(snapshots.Ranges(true), snaptype.Unknown)
 	if len(rangesToMerge) == 0 {
 		//TODO: enable, but optimize to reduce chain-tip impact

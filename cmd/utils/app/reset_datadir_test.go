@@ -581,3 +581,12 @@ func TestResetReturnsUnreadableCause(t *testing.T) {
 		require.Contains(t, strings.ReplaceAll(err.Error(), dirs.Chaindata, "chaindata"), "invalid chain config JSON")
 	})
 }
+
+func TestResetUsesStoredSpecWithoutCanonicalGenesis(t *testing.T) {
+	resetCase(t, "sepolia", func(t *testing.T, dirs datadir.Dirs) {
+		writeResetDB(t, dirs, func(tx kv.RwTx) error {
+			return rawdb.WriteGenesisIfNotExist(tx, chainspec.Sepolia.Genesis())
+		})
+		requireResetByChain(t, dirs, "", chainspec.Sepolia.Name)
+	})
+}

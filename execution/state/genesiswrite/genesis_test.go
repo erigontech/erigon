@@ -917,6 +917,22 @@ func TestDecodeBalance0(t *testing.T) {
 	_ = genesisData
 }
 
+func TestCommitGenesisBlockMissingConfigKeepsUnnamedGenesis(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	_, block, err := genesiswrite.CommitGenesisBlock(db, chainspec.DeveloperGenesisBlock(), networkname.Mainnet, dirs, log.New())
+	require.NoError(t, err)
+	hash := block.Hash()
+	require.Empty(t, readStoredChainConfig(t, db).ChainName)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.ConfigTable, hash[:])
+	}))
+
+	_, _, err = genesiswrite.CommitGenesisBlock(db, nil, networkname.Mainnet, dirs, log.New())
+	require.NoError(t, err)
+	require.Empty(t, readStoredChainConfig(t, db).ChainName, "default name on a custom genesis")
+}
+
 func TestSetupGenesis(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
@@ -1232,4 +1248,62 @@ func TestGenesisSelfDestructsFinalizeWithoutEIP8246(t *testing.T) {
 			require.Equal(t, common.HexToHash(tc.root), block.Root())
 		})
 	}
+}
+
+func TestCommitGenesisBlockKeepsPrivateNameOnSharedHash(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	g := chainspec.MainnetGenesisBlock()
+	g.Config = g.Config.Copy()
+	g.Config.ChainName = "private-shadow"
+	_, block, err := genesiswrite.CommitGenesisBlock(db, g, g.Config.ChainName, dirs, log.New())
+	require.NoError(t, err)
+	require.Equal(t, chainspec.Mainnet.GenesisHash, block.Hash())
+	require.Equal(t, g.Config.ChainName, readStoredChainConfig(t, db).ChainName)
+
+	cfg, _, err := genesiswrite.CommitGenesisBlock(db, nil, networkname.Mainnet, dirs, log.New())
+	require.NoError(t, err)
+	require.Equal(t, g.Config.ChainName, readStoredChainConfig(t, db).ChainName)
+	require.Equal(t, g.Config.ChainName, cfg.ChainName)
+}
+
+func TestStoredGenesisReproducesOverriddenBlock(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	g := chainspec.DeveloperGenesisBlock()
+	_, block, err := genesiswrite.CommitGenesisBlockWithOverride(db, g, g.Config.ChainName, nil, common.NewUint64(0), false, dirs, log.New())
+	require.NoError(t, err)
+	require.NotNil(t, block.Header().SlotNumber)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		stored, err := rawdb.ReadGenesis(tx)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		hash, err := genesiswrite.GenesisHashWithOverrides(stored, nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, block.Hash(), hash)
+		return nil
+	}))
+}
+
+func TestCommitGenesisBlockRestoresSpecWithStoredName(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	g := chainspec.DeveloperGenesisBlock()
+	g.Config.ChainName = "private"
+	_, _, err := genesiswrite.CommitGenesisBlock(db, g, g.Config.ChainName, dirs, log.New())
+	require.NoError(t, err)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.ConfigTable, kv.GenesisKey)
+	}))
+
+	replacement := chainspec.DeveloperGenesisBlock()
+	_, _, err = genesiswrite.CommitGenesisBlock(db, replacement, "", dirs, log.New())
+	require.NoError(t, err)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		stored, err := rawdb.ReadGenesis(tx)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		require.Equal(t, g.Config.ChainName, stored.Config.ChainName)
+		return nil
+	}))
 }

@@ -32,7 +32,10 @@ type Merger struct {
 }
 
 func NewMerger(tmpDir string, compressWorkers int, lvl log.Lvl, chainDB kv.RoDB, chainConfig *chain.Config, logger log.Logger) *Merger {
-	snCfg := snapcfg.KnownCfgOrDevnet(chainConfig.ChainName)
+	return NewMergerWithSnapshotConfig(tmpDir, compressWorkers, lvl, chainDB, chainConfig, snapcfg.KnownCfgOrDevnet(chainConfig.ChainName), logger)
+}
+
+func NewMergerWithSnapshotConfig(tmpDir string, compressWorkers int, lvl log.Lvl, chainDB kv.RoDB, chainConfig *chain.Config, snCfg *snapcfg.Cfg, logger log.Logger) *Merger {
 	return &Merger{tmpDir: tmpDir, compressWorkers: compressWorkers, lvl: lvl, chainDB: chainDB, chainConfig: chainConfig, logger: logger, snCfg: snCfg}
 }
 func (m *Merger) DisableFsync() { m.noFsync = true }

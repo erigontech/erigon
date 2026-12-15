@@ -748,10 +748,11 @@ func SyncSnapshots(
 	stepSize uint64,
 	dirs datadir.Dirs,
 ) error {
-	if blockReader.FreezingCfg().NoDownloader || snapshotDownloader == nil {
+	freezing := blockReader.FreezingCfg()
+	if freezing.NoDownloader || snapshotDownloader == nil || freezing.ChainName == "" {
 		return nil
 	}
-	snapCfg := snapcfg.KnownCfgOrDevnet(cc.ChainName)
+	snapCfg := snapcfg.KnownCfgOrDevnet(freezing.ChainName)
 	// Skip getMinimumBlocksToDownload if we can because it's slow.
 	if snapCfg.Local {
 		// This belongs higher up the call chain.

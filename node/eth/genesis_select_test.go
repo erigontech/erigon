@@ -227,3 +227,21 @@ func TestOverrideGenesisRestartWithForkOverride(t *testing.T) {
 	require.Nil(t, genesis.Config.AmsterdamTime)
 	require.Equal(t, cfg, tracedConfig, "tracer must receive the overridden configuration on restart")
 }
+
+func TestStoredSpecIdentityUsesForkOverride(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	g := &types.Genesis{Config: chain.TestChainOsakaConfig.Copy(), GasLimit: 30_000_000, Difficulty: uint256.NewInt(0)}
+	cfg := &ethconfig.Config{OverrideAmsterdamTime: common.NewUint64(0)}
+	var hash common.Hash
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, rawdb.WriteGenesis(tx, g))
+		id, err := resolveChainIdentity(tx, cfg)
+		require.NoError(t, err)
+		hash = id.Hash
+		return nil
+	}))
+	_, block, err := startGenesis(t, db, cfg)
+	require.NoError(t, err)
+	require.NotNil(t, block.Header().SlotNumber)
+	require.Equal(t, block.Hash(), hash)
+}

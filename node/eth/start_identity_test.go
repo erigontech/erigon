@@ -60,6 +60,7 @@ import (
 	chainidentity "github.com/erigontech/erigon/execution/chain/identity"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/engineapi/engineapitester"
+	"github.com/erigontech/erigon/execution/stagedsync/rawdbreset"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node"
@@ -1345,6 +1346,75 @@ func TestRejectedGenesisKeepsStoredIdentity(t *testing.T) {
 	}
 }
 
+func TestNilGenesisKeepsMainnetName(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	tester, err := engineapitester.InitialiseEngineApiTester(t.Context(), engineapitester.EngineApiTesterInitArgs{
+		DataDir: dirs.DataDir, Logger: log.New(), NoGenesisCommit: true, NoEmptyBlock1: true, DisableTxPool: true, DisableSentry: true,
+		EthConfigTweaker: func(cfg *ethconfig.Config) {
+			cfg.Snapshot.ChainName = chainspec.Sepolia.Name
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, tester.Close())
+	db := identityDB(t, dirs)
+	defer db.Close()
+	checkGenesis(t, db, chainspec.Mainnet.GenesisHash, chainspec.Mainnet.Genesis())
+}
+
+func TestGenesisFileDoesNotReuseWebseedsAcrossChains(t *testing.T) {
+	isolatedStart(t, "sepolia_then_mainnet", func(t *testing.T) {
+		sources := recordStartSources(t)
+		mainnet := diskConfig(datadir.New(t.TempDir()))
+		require.NoError(t, os.MkdirAll(mainnet.Dirs.Log, 0o700))
+		dl := parseStartFlags(t, mainnet, "mainnet", false)
+		localStartNetworking(t, mainnet, dl)
+		mainnet.InternalCL = false
+		mainnet.Snapshot.ChainTomlURL = sources.url + "/manifest.toml"
+
+		sepolia := diskConfig(datadir.New(t.TempDir()))
+		parseStartFlags(t, sepolia, "mainnet", false, genesisFileFlag(t, sepolia.Dirs, chainspec.Sepolia.Genesis()), "--downloader.api.addr=127.0.0.1:1")
+		sepolia.InternalCL = false
+		sepolia.Snapshot.NoDownloader = true
+		sepolia.Snapshot.DownloaderAddr = ""
+		_, err := startFromDisk(t, sepolia, dl)
+		require.NoError(t, err)
+		db, err := startFromDisk(t, mainnet, dl)
+		require.NoError(t, err)
+		checkGenesis(t, db, chainspec.Mainnet.GenesisHash, chainspec.Mainnet.Genesis())
+		var lookups []string
+		for len(sources.webseedNames) > 0 {
+			lookups = append(lookups, <-sources.webseedNames)
+		}
+		require.Contains(t, lookups, "mainnet.toml", "webseed lists fetched across both starts")
+	})
+}
+
+func TestStateResetKeepsPrivateGenesis(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	g := namedGenesis(chainspec.Mainnet, "private-shadow")
+	hash := seedIdentity(t, dirs, g, 0)
+	reader, _, snaps, db, err := eth.SetUpBlockReader(t.Context(), identityDB(t, dirs), dirs, diskConfig(dirs), log.New(), nil)
+	require.NoError(t, err)
+	require.Zero(t, reader.FrozenBlocks())
+	require.NoError(t, rawdbreset.ResetState(db, t.Context(), dirs, reader, log.New()))
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		canonical, err := rawdb.ReadCanonicalHash(tx, 0)
+		require.NoError(t, err)
+		require.Zero(t, canonical)
+		require.NotNil(t, rawdb.ReadBlock(tx, hash, 0))
+		return nil
+	}))
+	db.Close()
+	snaps.Close()
+
+	cfg := diskConfig(dirs)
+	cfg.Genesis = chainspec.Mainnet.Genesis()
+	cfg.KeepStoredChainConfig = false
+	restarted, err := startFromDisk(t, cfg, nil)
+	require.NoError(t, err)
+	checkGenesis(t, restarted, hash, g)
+}
+
 func TestPrivateSnapshotRestartCreatesMissingSalts(t *testing.T) {
 	isolatedStart(t, "implicit_mainnet", func(t *testing.T) {
 		dirs := datadir.New(t.TempDir())
@@ -1410,5 +1480,23 @@ func TestPrivateDevRestartCreatesSaltsForPublicName(t *testing.T) {
 				require.NoError(t, err)
 			}
 		}
+	})
+}
+
+func TestStartUsesStoredSpecWithoutCanonicalGenesis(t *testing.T) {
+	isolatedStart(t, "sepolia", func(t *testing.T) {
+		dirs := datadir.New(t.TempDir())
+		db := identityDB(t, dirs)
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return rawdb.WriteGenesisIfNotExist(tx, chainspec.Sepolia.Genesis())
+		}))
+		db.Close()
+
+		cfg := diskConfig(dirs)
+		cfg.Genesis = chainspec.Mainnet.Genesis()
+		restarted, err := startFromDisk(t, cfg, nil)
+		require.NoError(t, err)
+		checkGenesis(t, restarted, chainspec.Sepolia.GenesisHash, chainspec.Sepolia.Genesis())
+		require.Equal(t, chainspec.Sepolia.Name, cfg.Snapshot.ChainName)
 	})
 }

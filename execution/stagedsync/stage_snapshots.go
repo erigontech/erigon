@@ -163,6 +163,14 @@ func SpawnStageSnapshots(s *StageState, ctx context.Context, tx kv.RwTx, cfg Sna
 // Overridden by tests to avoid waiting whole intervals for a publish.
 var snapshotDownloadProgressInterval = 2 * time.Second
 
+func (me *SnapshotsCfg) fullDownloadChain() string {
+	freezing := me.blockReader.FreezingCfg()
+	if me.snapshotDownloader == nil || freezing.NoDownloader || freezing.DisableDownloadE3 {
+		return ""
+	}
+	return freezing.ChainName
+}
+
 // startSnapshotDownloadProgressReporter periodically republishes sync state so
 // eth_syncing reports progress during the (long) snapshot download. The reply
 // switches to download-based progress only once the first sample arrives, so a
@@ -184,11 +192,12 @@ func startSnapshotDownloadProgressReporter(ctx context.Context, cfg SnapshotsCfg
 	// No state files means no commitment block: execution restarts from genesis,
 	// so a byte ratio mapped onto the headers tip would climb to ~tip and then
 	// reset to 0. Keep the stage-list reply instead.
-	if cfg.blockReader.FreezingCfg().DisableDownloadE3 {
+	chainName := cfg.fullDownloadChain()
+	if chainName == "" {
 		return noop
 	}
 	var target uint64
-	if c, known := snapcfg.KnownCfg(cfg.chainConfig.ChainName); known {
+	if c, known := snapcfg.KnownCfg(chainName); known {
 		toBlock := cfg.syncConfig.SnapshotDownloadToBlock
 		// Not ExpectBlocks: it also counts slot-numbered CL segments, which can
 		// exceed the EL tip. The headers files bound the blocks this download
@@ -289,7 +298,7 @@ func startSnapshotDownloadProgressReporter(ctx context.Context, cfg SnapshotsCfg
 // an unbounded window, so no blob segment is skipped.
 func snapshotBlobRetention(cfg SnapshotsCfg) snapshotsync.BlobRetention {
 	r := snapshotsync.BlobRetention{SnapshotDir: cfg.dirs.Snap, FromSlot: cfg.blobsFromSlot, ServeWindowSlots: math.MaxUint64}
-	if _, beaconCfg, _, err := clparams.GetConfigsByNetworkName(cfg.chainConfig.ChainName); err == nil {
+	if _, beaconCfg, _, err := clparams.GetConfigsByNetworkName(cfg.blockReader.FreezingCfg().ChainName); err == nil {
 		r.ServeWindowSlots = beaconCfg.MinSlotsForBlobsSidecarsRequest() + beaconCfg.SlotsPerEpoch
 	}
 	return r
@@ -434,10 +443,10 @@ func DownloadAndIndexSnapshotsIfNeed(s *StageState, ctx context.Context, tx kv.R
 
 	// All snapshots are downloaded. Now commit the preverified.toml file so we load the same set of
 	// hashes next time.
-	err = downloadercfg.SaveSnapshotHashes(cfg.dirs, cfg.chainConfig.ChainName)
-	if err != nil {
-		err = fmt.Errorf("saving snapshot hashes: %w", err)
-		return err
+	if chainName := cfg.fullDownloadChain(); chainName != "" {
+		if err := downloadercfg.SaveSnapshotHashes(cfg.dirs, chainName); err != nil {
+			return fmt.Errorf("saving snapshot hashes: %w", err)
+		}
 	}
 
 	if cfg.notifier.Events != nil {
