@@ -1408,6 +1408,22 @@ func TestEnvelopeInvalidVerdictInvalidatesRetainedInlineBlocks(t *testing.T) {
 	}
 }
 
+func TestInvalidAncestorInvalidatesInlineBlockWhenTrackedRootIsPruned(t *testing.T) {
+	prunedRoot, retainedRoot := common.Hash{1}, common.Hash{2}
+	ancestorHash, hash := common.Hash{11}, common.Hash{12}
+	f := newGloasPayloadTestStore(t)
+	g := newOptimisticTestGraph(f)
+	g.invalidatedRoots = make(map[common.Hash]bool)
+	block := cltypes.NewSignedBeaconBlock(f.beaconCfg, clparams.FuluVersion)
+	block.Block.Body.ExecutionPayload.BlockHash = hash
+	g.blocks[retainedRoot] = block
+	f.trackOptimisticPayloadLocked(prunedRoot, &cltypes.Eth1Block{BlockHash: hash, ParentHash: ancestorHash}, payloadInEnvelope)
+
+	f.invalidateOptimisticPayloadsLocked([]common.Hash{ancestorHash})
+
+	require.True(t, f.IsBlockInvalid(retainedRoot))
+}
+
 func TestInvalidInlinePayloadVerdictOnRootRemap(t *testing.T) {
 	verdictRoot, carrierRoot := common.Hash{1}, common.Hash{2}
 	hash, replacementHash := common.Hash{11}, common.Hash{12}

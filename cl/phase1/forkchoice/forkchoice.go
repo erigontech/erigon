@@ -1506,43 +1506,13 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	}
 	if effective == execution_client.PayloadStatusInvalidated {
 		_, alreadyInvalid := f.invalidatedExecutionPayloads.LoadOrStore(executionBlockHash, nil)
-		invalidateRoot := func(root common.Hash, location payloadSource) {
-			invalidate := func() {
-				if f.verifiedExecutionPayload != nil {
-					f.verifiedExecutionPayload.Remove(root)
-				}
-				if f.payloadStatusByRoot != nil {
-					f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
-				}
-				if f.forkGraph != nil {
-					f.invalidatePayloadRoot(root, location)
-				}
-			}
-			if isRetained != nil {
-				if isRetained(root) {
-					invalidate()
-				}
-			} else if guard, ok := f.forkGraph.(retainedBlockGuard); ok {
-				guard.WithRetainedBlock(root, func(func(common.Hash) bool) { invalidate() })
-			} else {
-				invalidate()
-			}
-		}
 		for root := range f.executionPayloadRoots[executionBlockHash] {
 			if root != blockRoot {
-				invalidateRoot(root, location)
+				f.invalidateRootLocked(root, isRetained, location)
 			}
 		}
-		if !alreadyInvalid && f.forkGraph != nil {
-			var inlineRoots []common.Hash
-			f.forkGraph.RangeRetainedBlocks(func(root common.Hash, block *cltypes.BeaconBlock) {
-				if payload := block.Body.ExecutionPayload; payload != nil && payload.BlockHash == executionBlockHash && root != blockRoot {
-					inlineRoots = append(inlineRoots, root)
-				}
-			})
-			for _, root := range inlineRoots {
-				invalidateRoot(root, payloadInBeaconBlock)
-			}
+		if !alreadyInvalid {
+			f.invalidateInlineBlocksLocked(map[common.Hash]struct{}{executionBlockHash: {}}, isRetained)
 		}
 	}
 	if f.verifiedExecutionPayload != nil {
@@ -1585,6 +1555,67 @@ func (f *ForkChoiceStore) markPayloadStatus(
 		f.selectedHead.Store(nil)
 	}
 	return effective
+}
+
+// invalidateRootLocked applies an INVALID verdict to a block that shares the invalid payload.
+// isRetained is nil unless the caller already holds the retained block guard.
+func (f *ForkChoiceStore) invalidateRootLocked(root common.Hash, isRetained func(common.Hash) bool, location payloadSource) {
+	invalidate := func() {
+		if f.verifiedExecutionPayload != nil {
+			f.verifiedExecutionPayload.Remove(root)
+		}
+		if f.payloadStatusByRoot != nil {
+			f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
+		}
+		if f.forkGraph != nil {
+			f.invalidatePayloadRoot(root, location)
+		}
+	}
+	if isRetained != nil {
+		if isRetained(root) {
+			invalidate()
+		}
+	} else if guard, ok := f.forkGraph.(retainedBlockGuard); ok {
+		guard.WithRetainedBlock(root, func(func(common.Hash) bool) { invalidate() })
+	} else {
+		invalidate()
+	}
+}
+
+// invalidateInlineBlocksLocked invalidates every retained block that carries one of the payloads in its body.
+// The caches can miss such a block. It scans all retained blocks, so callers pass all hashes of one verdict together.
+func (f *ForkChoiceStore) invalidateInlineBlocksLocked(hashes map[common.Hash]struct{}, isRetained func(common.Hash) bool) {
+	if f.forkGraph == nil || len(hashes) == 0 {
+		return
+	}
+	var roots []common.Hash
+	f.forkGraph.RangeRetainedBlocks(func(root common.Hash, block *cltypes.BeaconBlock) {
+		if payload := block.Body.ExecutionPayload; payload != nil {
+			if _, invalid := hashes[payload.BlockHash]; invalid {
+				roots = append(roots, root)
+			}
+		}
+	})
+	for _, root := range roots {
+		f.invalidateRootLocked(root, isRetained, payloadInBeaconBlock)
+	}
+	if len(roots) != 0 {
+		f.invalidateCachedHead()
+		f.selectedHead.Store(nil)
+	}
+}
+
+// recordInvalidHashesLocked records the INVALID verdict for a whole payload chain before its roots are resolved
+// one by one, so the retained blocks are scanned once and not once per payload.
+func (f *ForkChoiceStore) recordInvalidHashesLocked(hashes []common.Hash) {
+	recorded := make(map[common.Hash]struct{})
+	for _, hash := range hashes {
+		link, _ := f.optimisticPayloads.Load(hash)
+		if _, known := f.invalidatedExecutionPayloads.LoadOrStore(hash, link); !known {
+			recorded[hash] = struct{}{}
+		}
+	}
+	f.invalidateInlineBlocksLocked(recorded, nil)
 }
 
 func (f *ForkChoiceStore) invalidatePayloadRoot(root common.Hash, location payloadSource) {

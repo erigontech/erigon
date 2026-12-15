@@ -35,6 +35,12 @@ type invalidTrackingGraph struct {
 	*getFinalizedExecutionHashForkGraph
 	invalid  map[common.Hash]bool
 	accepted map[common.Hash]bool
+	scans    int
+}
+
+func (g *invalidTrackingGraph) RangeRetainedBlocks(visit func(common.Hash, *cltypes.BeaconBlock)) {
+	g.scans++
+	g.getFinalizedExecutionHashForkGraph.RangeRetainedBlocks(visit)
 }
 
 func (g *invalidTrackingGraph) MarkHeaderAsInvalid(root common.Hash) { g.invalid[root] = true }
@@ -99,6 +105,67 @@ func TestInvalidPayloadInvalidatesOptimisticAncestorsAfterLatestValidHash(t *tes
 	require.False(t, graph.invalid[common.Hash{1}])
 	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{2}))
 	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{3}))
+}
+
+func TestInvalidPayloadChainScansRetainedBlocksOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		invalidate func(*testing.T, *ForkChoiceStore)
+	}{
+		{"ancestors", func(t *testing.T, store *ForkChoiceStore) {
+			verdict := &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{0xe, 1}}
+			require.NoError(t, store.invalidatePreGloasPayloadLocked(verdict, invalidChildOf3(store)))
+		}},
+		{"descendants", func(_ *testing.T, store *ForkChoiceStore) {
+			store.invalidateOptimisticPayloadsLocked([]common.Hash{{0xe, 2}})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, graph := invalidAncestorsFixture(t)
+			for n := byte(2); n <= 3; n++ {
+				block := graph.blocks[common.Hash{n}]
+				store.trackOptimisticPayloadLocked(common.Hash{n}, block.Block.Body.ExecutionPayload, payloadInBeaconBlock)
+				addInvalidAncestorsBlock(graph, common.Hash{0x10, n}, block)
+			}
+
+			tc.invalidate(t, store)
+
+			for n := byte(2); n <= 3; n++ {
+				require.True(t, graph.invalid[common.Hash{n}])
+				require.True(t, graph.invalid[common.Hash{0x10, n}], "another block with the same payload")
+			}
+			require.False(t, graph.invalid[common.Hash{1}])
+			require.Equal(t, 1, graph.scans)
+		})
+	}
+}
+
+func TestLaterVerdictOnAncestorsClearsCachedHead(t *testing.T) {
+	store, graph := invalidAncestorsFixture(t)
+	var err error
+	store.payloadStatusByRoot, err = lru.New[common.Hash, execution_client.PayloadStatus](64)
+	require.NoError(t, err)
+	for n := byte(2); n <= 3; n++ {
+		store.trackOptimisticPayloadLocked(common.Hash{n}, graph.blocks[common.Hash{n}].Block.Body.ExecutionPayload, payloadInBeaconBlock)
+	}
+	root, parentRoot := common.Hash{5}, common.Hash{3}
+	payload := &cltypes.Eth1Block{SlotNumber: 5, BlockHash: common.Hash{0xe, 5}, ParentHash: common.Hash{0xe, 3}}
+	block := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.GloasVersion)
+	block.Block.Slot, block.Block.ParentRoot = payload.SlotNumber, parentRoot
+	bid := block.Block.Body.SignedExecutionPayloadBid.Message
+	bid.BlockHash, bid.ParentBlockHash = payload.BlockHash, payload.ParentHash
+	addInvalidAncestorsBlock(graph, root, block)
+	store.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusNotValidated, nil)
+	store.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusInvalidated, &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{0x99}})
+	require.False(t, graph.invalid[parentRoot], "an unknown latestValidHash keeps the ancestors")
+	store.headHash = parentRoot
+	store.selectedHead.Store(&publishedHead{})
+
+	store.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusInvalidated, &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{0xe, 1}})
+
+	require.True(t, graph.invalid[parentRoot])
+	require.Zero(t, store.headHash)
+	require.Nil(t, store.selectedHead.Load())
 }
 
 func TestPreGloasInvalidationReachesGloasDescendant(t *testing.T) {
