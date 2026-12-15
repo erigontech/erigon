@@ -116,13 +116,13 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	defer ts.Close()
 
 	current.PayloadId = cfg.payloadId
-	gaps := make(nonceGaps)
+	retries := make(nonceRetries)
 	ba := exec.NewBlockAssembler(exec.AssemblerCfg{
 		ChainConfig:            cfg.chainConfig,
 		Engine:                 cfg.engine,
 		BlockReader:            cfg.blockReader,
 		RequireAllTransactions: cfg.requireAllTransactions,
-		OnNonceTooHigh:         gaps.add,
+		OnNonceTooHigh:         retries.add,
 	}, current)
 
 	execCfg = execCfg.WithAuthor(accounts.InternAddress(cfg.builderState.BuilderConfig.Etherbase))
@@ -150,7 +150,7 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	const amount = 50
 	filtration := &filtrationStats{}
 	for {
-		txns, provided, err := getNextTransactions(ctx, cfg, chainID, current.Header, ba.CumulativeGasUsed(), amount, executionAt, yielded, gaps, acceptedState(), logger, filtration)
+		txns, provided, err := getNextTransactions(ctx, cfg, chainID, current.Header, ba.CumulativeGasUsed(), amount, executionAt, yielded, retries, acceptedState(), logger, filtration)
 		if err != nil {
 			return err
 		}
@@ -165,7 +165,7 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 			if stop {
 				break
 			}
-			retry, err := gaps.retry(yielded, acceptedState())
+			retry, err := retries.releaseReady(yielded, acceptedState())
 			if err != nil {
 				return err
 			}
@@ -248,7 +248,7 @@ func getNextTransactions(
 	amount int,
 	executionAt uint64,
 	alreadyYielded mapset.Set[[32]byte],
-	gaps nonceGaps,
+	retries nonceRetries,
 	reader state.StateReader,
 	logger log.Logger,
 	stats *filtrationStats,
@@ -294,35 +294,35 @@ func getNextTransactions(
 	}
 
 	blockNum := executionAt + 1
-	txns, nonceTooHighTxns, err := filterBadTransactions(allTxns, chainID, cfg.chainConfig, blockNum, header, reader, logger, stats)
+	txns, deferred, err := filterBadTransactions(allTxns, chainID, cfg.chainConfig, blockNum, header, reader, logger, stats)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	for _, txn := range nonceTooHighTxns {
-		gaps.add(txn)
+	for _, txn := range deferred {
+		retries.add(txn)
 	}
 
 	return txns, len(allTxns), nil
 }
 
-type nonceTooHighTxn struct {
+type deferredTxn struct {
 	hash  [32]byte
 	nonce uint64
 }
 
-type nonceGaps map[accounts.Address][]nonceTooHighTxn
+type nonceRetries map[accounts.Address][]deferredTxn
 
-func (gaps nonceGaps) add(txn types.Transaction) {
+func (retries nonceRetries) add(txn types.Transaction) {
 	sender, _ := txn.GetSender()
-	gaps[sender] = append(gaps[sender], nonceTooHighTxn{hash: txn.Hash(), nonce: txn.GetNonce()})
+	retries[sender] = append(retries[sender], deferredTxn{hash: txn.Hash(), nonce: txn.GetNonce()})
 }
 
-// Keep nonce-gapped transactions yielded until execution reaches their nonce.
-// Frame code can advance account nonces through CREATE.
-func (gaps nonceGaps) retry(yielded mapset.Set[[32]byte], reader state.StateReader) (bool, error) {
+// A rejection can leave the nonce available for an alternative. A frame
+// that calls CREATE can advance the nonce past a waiting transaction.
+func (retries nonceRetries) releaseReady(yielded mapset.Set[[32]byte], reader state.StateReader) (bool, error) {
 	var retry bool
-	for sender, txns := range gaps {
+	for sender, txns := range retries {
 		account, err := reader.ReadAccountData(sender)
 		if err != nil {
 			return false, err
@@ -333,18 +333,18 @@ func (gaps nonceGaps) retry(yielded mapset.Set[[32]byte], reader state.StateRead
 		}
 		pending := txns[:0]
 		for _, txn := range txns {
-			if txn.nonce <= nonce {
+			if txn.nonce == nonce {
 				yielded.Remove(txn.hash)
 				retry = true
-			} else {
+			} else if txn.nonce > nonce {
 				pending = append(pending, txn)
 			}
 		}
 		clear(txns[len(pending):])
 		if len(pending) == 0 {
-			delete(gaps, sender)
+			delete(retries, sender)
 		} else {
-			gaps[sender] = pending
+			retries[sender] = pending
 		}
 	}
 	return retry, nil
@@ -390,7 +390,7 @@ func (s *filtrationStats) logArgs() []any {
 
 func filterBadTransactions(transactions []types.Transaction, chainID *uint256.Int, config *chain.Config, blockNumber uint64, header *types.Header, reader state.StateReader, logger log.Logger, stats *filtrationStats) ([]types.Transaction, []types.Transaction, error) {
 	initialCnt := len(transactions)
-	var filtered []types.Transaction
+	var filtered, alternatives []types.Transaction
 	// Selection can overestimate costs or include transactions the assembler
 	// later rejects. Keep predicted balances and nonces local to this batch.
 	senders := make(map[accounts.Address]accounts.Account)
@@ -418,8 +418,8 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			noSenderCnt++
 			continue
 		}
-		account, known := senders[senderAddress]
-		if !known {
+		account, predicted := senders[senderAddress]
+		if !predicted {
 			current, err := reader.ReadAccountData(senderAddress)
 			if err != nil {
 				return nil, nil, err
@@ -433,7 +433,13 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			}
 		}
 		if account.Nonce > transaction.GetNonce() {
-			nonceTooLowCnt++
+			// A nonce below the prediction may still be usable if the
+			// assembler rejects an earlier transaction from this sender.
+			if predicted {
+				alternatives = append(alternatives, transaction)
+			} else {
+				nonceTooLowCnt++
+			}
 			continue
 		}
 		if account.Nonce < transaction.GetNonce() {
@@ -517,7 +523,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 		stats.overflow += overflowCnt
 		stats.balanceTooLow += balanceTooLowCnt
 	}
-	return filtered, transactions, nil
+	return filtered, append(transactions, alternatives...), nil
 }
 
 func NotifyPendingLogs(logPrefix string, notifier stagedsync.ChainEventNotifier, logs types.Logs, logger log.Logger) {

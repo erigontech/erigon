@@ -132,8 +132,7 @@ func TestPQRegistrationBacklogBAL(t *testing.T) {
 }
 
 func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
-	// Full queues leave 752 BAL items. The first transaction reads 800 slots
-	// and takes the only blob slot in the provider's first batch.
+	// Full queues leave 752 BAL items. The first transaction reads 800 slots.
 	reader := program.New()
 	for i := range 800 {
 		reader.Push(i).Op(vm.SLOAD, vm.POP)
@@ -147,9 +146,6 @@ func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
 		{1}:    {Code: reader.Bytes()},
 		sender: {Balance: big.NewInt(7_000_000_000_000_000)},
 	})
-	genesis.Config.BlobSchedule = map[string]*params.BlobConfig{
-		"gloas": {Target: 1, Max: 1, BaseFeeUpdateFraction: params.DefaultPragueBlobConfig.BaseFeeUpdateFraction},
-	}
 	signer := types.LatestSignerForChainID(genesis.Config.ChainID)
 	blobTx := func(id byte) types.Transaction {
 		t.Helper()
@@ -179,14 +175,22 @@ func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
 
 	var interrupted atomic.Bool
 	interrupted.Store(true)
+	// With one blob slot the provider holds the replacement for the next
+	// batch. With two slots it returns both nonce-zero transactions at once.
 	for _, tc := range []struct {
 		name      string
+		maxBlobs  uint64
 		interrupt *atomic.Bool
 	}{
-		{"no interrupt", nil},
-		{"interrupted", &interrupted},
+		{"next batch", 1, nil},
+		{"next batch interrupted", 1, &interrupted},
+		{"same batch", 2, nil},
+		{"same batch interrupted", 2, &interrupted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			genesis.Config.BlobSchedule = map[string]*params.BlobConfig{
+				"gloas": {Target: 1, Max: tc.maxBlobs, BaseFeeUpdateFraction: params.DefaultPragueBlobConfig.BaseFeeUpdateFraction},
+			}
 			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 			built, err := m.BlockBuilder.Build(t.Context(), pqBlockParams(m, txns), tc.interrupt)
 			require.NoError(t, err)
