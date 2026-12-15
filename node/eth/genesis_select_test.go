@@ -44,6 +44,19 @@ func testGenesis(chainID uint64, gasLimit uint64) *types.Genesis {
 	}
 }
 
+func setupGenesis(db kv.RwDB, config *ethconfig.Config, dirs datadir.Dirs, logger log.Logger, tracer *tracers.Tracer) (*chain.Config, *types.Block, error) {
+	var chainConfig *chain.Config
+	var genesisBlock *types.Block
+	if err := db.Update(context.Background(), func(tx kv.RwTx) (err error) {
+		chainConfig, genesisBlock, err = setupGenesisTx(tx, config, config.Snapshot.ChainName, dirs, logger)
+		return err
+	}); err != nil {
+		return nil, nil, err
+	}
+	notifyBlockchainInit(tracer, chainConfig)
+	return chainConfig, genesisBlock, nil
+}
+
 // startGenesis runs this start's genesis selection and write on the DB, as New does.
 func startGenesis(t *testing.T, db kv.RwDB, config *ethconfig.Config) (*chain.Config, *types.Block, error) {
 	t.Helper()

@@ -17,19 +17,35 @@ Base: `origin/main`. Facts: code reads at `08469e5aa43` (research log F14–F16,
 
 ## Identity (tasks 1 to 3)
 
-v5 (2026-12-15) replaces v4's rule "effective chain: `cfg.Snapshot.ChainName`, the mainnet default included". That rule made a flag default a claim about the datadir, and four copies of the chain name were reconciled at five sites in `eth.New`, each at its own time. Review round 01 confirmed three defects of that class (R1–R3 in tasks 2a and 2b); a gpt-6.3-astra xhigh read found six more (S-A to S-F; S-F predates the branch and is out of this plan).
+`eth.New` and `snapshots reset` each resolve one `Identity{Hash, Name, Kind}` before selecting public sources. The name matters because mainnet and bloatnet share a genesis hash.
 
-- One identity per start, `Identity{Hash, Name, Kind}`, resolved once before any consumer reads a chain name: in `eth.New`, and in `snapshots reset`. Kinds as before: `empty` (neither canonical block 0 nor a stored genesis spec), `known` (`ChainSpecByName(Name)` gives a spec whose non-zero `GenesisHash` equals `Hash`; mainnet and bloatnet share a hash, `execution/chain/spec/config.go:163`, `:217`, and differ by name), `custom` (any other non-zero hash or name), `unreadable` (an open or read error).
-- Inputs. An implicit default never names an initialized datadir. If the stored name is empty, an explicit `--chain` names the chain only when the spec's genesis hash matches block 0.
-  - Initialized datadir: the stored block 0 hash and the stored config name. Task 2's check stays: a known stored name that differs from the effective chain fails (the implicit mainnet default on a sepolia or bloatnet datadir included), unless the effective name is empty (`--networkid` alone with an ID no spec has) or a genesis file is supplied; then the stored name is used. An explicit `--chain` that differs always fails. A genesis file must have the stored hash (`GenesisMismatchError`, as today) and never changes the name.
-  - If canonical block 0 is missing but the stored genesis spec remains, use its hash and config name. Apply the same name check before restoring block 0.
-  - Empty datadir with a genesis file (`--override.genesis`): the file's block 0 hash and the file's `config.chainName`. `known` only when that name's spec hash equals the file hash; an absent name, an unknown name, or a known name on another hash is `custom`. `--chain` and `--override.genesis` stay mutually exclusive (`cmd/utils/flags.go:2576`).
-  - Empty datadir without a genesis file: the genesis the node writes from the effective chain, and that spec's name. `--networkid` alone keeps today's mapping (`resolveChainName`, `cmd/utils/flags.go`): a spec's network ID selects that spec, any other ID writes the mainnet genesis.
-- The genesis writer stores the identity name in the stored config on every write; a supplied config never replaces it (`execution/state/genesiswrite/genesis_write.go:259`). A second start with the same flags resolves the same identity as the first.
-- Public name: the identity name for `known`, empty for `custom`. Every public-source consumer reads that one value: downloader config and webseeds, manifest load and saved manifest, P2P manifest discovery, block reader, salts, the snapshot stage (`execution/stagedsync/stage_snapshots.go`), `SyncSnapshots` (`db/snapshotsync/snapshotsync.go`), block retirement and merger, EL bootnodes, static peers and DNS defaults, the implicit EL network ID, and the embedded Caplin network. Values given by flags (`--bootnodes`, `--staticpeers`, `--discovery.dns`, `--networkid`, `--webseed`) are kept as given.
-- Implicit EL network ID (no `--networkid`): the spec network ID of a `known` identity (bloatnet 12159 also with its genesis file); the chain ID of the stored or supplied config for a `custom` one.
-- `--keep.stored.chain.config` does not allow a different chain. `--chain=dev` on a custom datadir starts as today. Forced `KeepStoredChainConfig` is not used: a supplied fork time on a custom chain is still stored (`node/eth/start_identity_test.go`, Amsterdam case).
-- The embedded Caplin network comes from the identity name through `clparams.GetConfigsByNetworkName` (`cl/clparams/config.go:1841`), as the standalone Caplin does (`cmd/caplin/main.go:104`), not from `--networkid`. A private `--networkid` on a known datadir starts Caplin on that datadir's network; the PR body says so.
+- `empty` means that both canonical block 0 and the stored genesis spec are absent.
+- `known` means that the registered spec for the name has a nonzero `GenesisHash` equal to the block 0 hash.
+- `custom` means that the hash is nonzero and the name is empty, unregistered or registered for a different hash.
+- `unreadable` means that the identity cannot be read. A read error stops startup or reset.
+
+**Inputs**
+
+- With canonical block 0, use its hash and the stored chain config's name. A missing config gives an empty name.
+- If canonical block 0 is missing, including after a state reset, use the remaining genesis spec's hash and config name. Startup applies the same name check before it restores block 0.
+- On an initialized datadir, an implicit default never fills an empty name. An explicit `--chain` can fill it at startup only if the requested spec's genesis hash matches. Otherwise a custom chain starts privately without `--chain` or with `--chain=dev`. It rejects other explicit chain selections.
+- A known identity must match the effective chain name, including the implicit mainnet default. Without an explicit `--chain`, a supplied genesis file or an empty effective name selects the stored identity. A supplied file must reproduce the stored hash after fork overrides or startup returns `GenesisMismatchError`. The file cannot rename the chain.
+- On an empty datadir, use the hash and config name of the genesis that the node writes. A nil genesis selects mainnet. With `--override.genesis`, the file supplies both inputs. An unnamed file stays private even on a public hash. The CLI rejects `--chain` together with `--override.genesis`.
+- Without a genesis file or `--chain`, `resolveChainName` maps a registered `--networkid` to its chain. An unmapped ID gives an empty effective name and a fresh datadir gets the mainnet genesis.
+- `snapshots reset` reads the stored identity under the datadir lock. It rejects custom chains, requires a matching explicit name when supplied for a known chain, and requires `--chain` for an empty datadir. The selected chain must have a published snapshot source.
+
+**Stored name**
+
+- On a fresh write, `WriteGenesisBlock` stores the resolved name. For a fresh `erigon init`, the genesis file supplies that name.
+- Over canonical block 0, the writer keeps a nonempty stored name with one exception. If the name is registered for a different hash, a supplied genesis with both an empty name argument and an unnamed replacement config clears it.
+- With an empty or missing stored name, the writer accepts the name argument only if the registered genesis hash matches block 0. Otherwise the name stays empty, regardless of the supplied or fallback config's name. `erigon init` passes a chain argument only for an explicit `--chain`.
+- `--keep.stored.chain.config` retains the stored config and rejects a supplied genesis with a different chain ID. Without that flag a compatible supplied fork schedule can update the stored config, including the Amsterdam time.
+
+**Public sources and network IDs**
+
+- `Identity.PublicName()` returns the name for a known chain and an empty string for a custom chain. The node uses this value for the downloader, webseed defaults, manifest loading and peer discovery, the block reader, salts and execution-layer (EL) discovery defaults.
+- An explicit `--networkid` sets the EL network ID. Otherwise a known chain uses its spec's network ID, or the spec's chain ID when the network ID is unset. A custom chain uses the selected config's chain ID if it is nonzero and fits in 64 bits. Otherwise the node keeps the value from `utils.SetEthConfig`. For a genesis file, `setOverrideGenesis` rejects a zero or oversized chain ID unless `--networkid` is explicit.
+- Embedded Caplin uses the resolved chain name through `clparams.GetConfigsByNetworkName`. A private EL network ID on a known datadir leaves Caplin on the stored network. A custom chain needs a supplied beacon config for embedded Caplin and receives no public bootnodes by default.
 
 ## Tasks
 
@@ -58,40 +74,34 @@ v5 (2026-12-15) replaces v4's rule "effective chain: `cfg.Snapshot.ChainName`, t
   - `--chain=dev` restart on a dev datadir: starts; an empty datadir with the default chain: starts and writes the mainnet genesis.
   - The existing `node/eth/genesis_select_test.go` override cases stay green.
 
-### Task 2a: one resolved identity, the same on every start (estimate 80–160 lines)
+### Task 2a: one resolved identity, the same on every start
 
-Closes R1 (a same-hash `--override.genesis` stores the file's name, and the next plain start is refused), R2 (an empty datadir with the official sepolia file starts private, a restart starts public), S-C (`--networkid=87654321` alone gives private on the first start and mainnet on the second), S-D (a private chain on the mainnet hash, started with the mainnet file, becomes public on the next start).
+- [x] `eth.New` and `snapshots reset` use `genesiswrite.ReadGenesisIdentity` and `execution/chain/identity`. Node startup resolves the identity, checks the genesis and selects the EL network ID in its first `rawChainDB.Update`, before writing startup settings. A refusal rolls back the transaction and closes chaindata.
+- [x] `genesiswrite.WriteGenesisBlock` writes the stored name by the Identity rules. The same flags give the same identity on restart, including when only the stored genesis spec remains.
+- [x] `eth.New` passes the public name to the block reader and a local copy of the downloader config. It derives default webseeds only for a nonempty public name with no supplied webseed list. Reusing the caller's downloader config does not carry defaults from one chain to another.
 
-- [x] `execution/chain/identity` returns the identity value; `eth.New` (`node/eth/backend.go`, `checkStoredChainIdentity` at `:1216` and the decision at `:400`) and `snapshots reset` (`cmd/utils/app/reset-datadir.go`) each resolve it once, by the rules of the Identity section.
-- [x] The genesis writer stores the identity name (`genesiswrite.WriteGenesisBlock`, called at `backend.go:1272`).
-- [x] Deleted: the name adoption at `backend.go:1242–1248`, the second private decision at `:400–402`, the downloader name repair at `:362–363`. The private-chain clears at `:404–412` give way to consumers that read the public name (tasks 2b and 2c may keep a clear until they land).
-- Entry points: `eth.New` through `engineapitester.InitialiseEngineApiTester` (`EngineApiTesterInitArgs.NoGenesisCommit`, `DownloaderCfg`) and the helpers of `node/eth/start_identity_test.go`; `snapshots reset` through `cmd/utils/app/reset_datadir_test.go`. The datadir is kept between two starts in one test.
-- Rows (first start, then a second start with the same flags, then reset without `--chain`; each must give the expected identity in the stored config and in the public name):
-  - mainnet datadir + bloatnet file: mainnet; bloatnet datadir + mainnet file: bloatnet; bloatnet datadir + bloatnet file: bloatnet; each with `--keep.stored.chain.config` on and off;
-  - empty datadir + sepolia file with `chainName: sepolia`: sepolia on both starts; the same file without a name: custom on both starts;
-  - empty datadir + bloatnet file with `chainName: bloatnet`: bloatnet; with no name: custom;
-  - empty datadir, `--networkid=87654321` alone: mainnet on both starts, EL network ID 87654321; `--networkid=11155111` alone: sepolia;
-  - datadir on the mainnet hash with stored name `private-shadow` + mainnet file: custom on both starts;
-  - controls: a file with another hash on an initialized datadir fails with `GenesisMismatchError`; an explicit `--chain` that differs from the stored name fails; a sepolia datadir with `--chain=sepolia --networkid=1` starts as sepolia.
+The startup and reset tests in `node/eth/start_identity_test.go` and `cmd/utils/app/reset_datadir_test.go` cover these cases.
 
-### Task 2b: every snapshot consumer reads the public name (estimate 30–90 lines)
+- A mainnet or bloatnet datadir keeps its stored name with either file on the shared hash, with and without `--keep.stored.chain.config`. A stored `private-shadow` on that hash stays private with the mainnet file.
+- A fresh named sepolia or bloatnet file selects that network. An unnamed file stays private. For an unnamed initialized sepolia datadir, explicit `--chain=sepolia` fills the stored name and enables public sources on both starts.
+- A sepolia spec without canonical block 0 rejects the implicit mainnet default on both attempts. A matching explicit chain restores sepolia.
+- A different genesis hash or a chain ID mismatch with `--keep.stored.chain.config` leaves the blob cutoff unchanged. The same process can reopen chaindata after the refusal.
+- On an empty datadir, `--networkid=87654321` alone selects mainnet and keeps EL network ID 87654321. `--networkid=11155111` alone selects sepolia. On sepolia, `--chain=sepolia --networkid=1` keeps Caplin on sepolia.
 
-Closes R3 (the snapshot stage, `SyncSnapshots` and `SaveSnapshotHashes` select by `chainConfig.ChainName` while the downloader and block reader use another copy) and S-E (a skipped download still writes an empty `preverified.toml`, and the next start uses it and fetches nothing).
+### Task 2b: every snapshot consumer reads the public name
 
-- [x] The snapshot stage (`stage_snapshots.go:191`, `:292`, `:437`), `SyncSnapshots` (`snapshotsync.go:754`), block retirement and merger (`db/snapshotsync/freezeblocks/block_snapshots.go`, `db/snapshotsync/merger.go`) read the public name (the block reader already carries it: `FreezingCfg().ChainName`).
-- [x] A skipped or incomplete download, an empty public name or a manifest with no entries leaves `preverified.toml` untouched.
-- Entry points: `eth.New` and its first stage-loop cycle with a recording downloader (`EngineApiTesterInitArgs.DownloaderCfg`), or `stagedsync.SpawnStageSnapshots` with the config built by `stagedsync.StageSnapshotsCfg`.
-- Rows: a `known` identity whose stored config carries another name selects the identity's manifest in the stage, in the download request and in the saved file; a `custom` identity saves no manifest and requests no public item; a skipped download leaves no `preverified.toml`.
+- [x] The snapshot stage and `snapshotsync.SyncSnapshots` select the manifest from the block reader's `FreezingCfg().ChainName`. Block retirement uses the same name and passes its snapshot config to the merger.
+- [x] The stage saves `preverified.toml` after the full download and accessor rebuild only when the public name is nonempty and the manifest has at least one parsed entry. A missing downloader, a disabled full download, a missing or empty manifest, or a failure before the save leaves the file untouched. An existing file is never overwritten.
 
-### Task 2c: EL discovery and network ID follow the identity (estimate 30–90 lines)
+The stage tests in `execution/stagedsync/stage_snapshots_test.go` check the requested and saved manifest, the progress target and the blob window. A custom chain requests no public items. A skipped download or a TOML file with zero entries cannot pin an empty manifest on restart.
 
-Closes S-A (a custom chain keeps the mainnet EL bootnodes and DNS set by `SetP2PConfig` before the datadir is read, `cmd/utils/flags.go:1393–1412`) and S-B (a bloatnet datadir started with its own file advertises EL network ID 1 while Caplin uses 12159).
+### Task 2c: EL discovery and network ID follow the identity
 
-- [x] `utils.SetEthConfig`/`SetP2PConfig` record which of bootnodes, static peers, DNS discovery and network ID came from flags. After the identity is resolved, a `custom` identity clears the implicit bootnodes, static peers and DNS URLs. A `known` identity uses its spec's defaults unless an explicit `--networkid` without `--chain` maps to no spec. The implicit network ID follows the Identity section.
-- Entry points: `eth.New` (the sentry's P2P config and `NetVersion`), with the CLI flags built by the real `utils.SetEthConfig` and `utils.SetP2PConfig`.
-- Rows: a custom chain named `mainnet` without discovery flags: no bootnodes, static peers or DNS URLs; the same with `--bootnodes=<x>`: exactly `<x>`; a bloatnet datadir with its file: EL network ID 12159; with `--networkid=5`: 5; a custom chain restart: the stored chain ID; mainnet: unchanged (1, mainnet bootnodes).
+- [x] `utils.SetP2PConfig` and `utils.SetEthConfig` record which bootnode lists, static peers and DNS URLs are implicit and whether `--networkid` is explicit. Startup clears implicit discovery for a custom chain. A known chain uses its own defaults unless an explicit `--networkid` without `--chain` maps to no spec. That combination selects no implicit discovery.
 
-Out of this plan: S-F, Caplin sets `NetworkId = CustomNetwork` after a checkpoint sync (`cmd/caplin/caplin1/run.go`), which predates the branch.
+Explicit bootnodes and static peers take precedence, including empty lists. An explicit nonempty DNS list takes precedence when discovery is enabled. With discovery enabled and an empty list, the sentry can use the selected spec's DNS network. The V4 and V5 bootnode lists keep their separate overrides.
+
+The tests in `node/eth/start_identity_test.go` check the local sentry, `NetVersion` and the ETH/69 status message. A custom chain named `mainnet` gets no implicit public peers. Bloatnet with its genesis file uses network ID 12159, or 5 with `--networkid=5`. A custom restart with chain ID 0 or 2^64 and the default CLI settings keeps network ID 1. A retry with `--networkid=7` can reopen the same datadir.
 
 ### Task 3: Caplin refuses a beacon network mismatch (estimate 40–135 lines)
 

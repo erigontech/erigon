@@ -312,11 +312,28 @@ func New(
 	}
 	latestBlockBuiltStore := builder.NewLatestBlockBuiltStore()
 	var identity chainidentity.Identity
+	var chainConfig *chain.Config
+	var genesis *types.Block
 
 	if err := rawChainDB.Update(context.Background(), func(tx kv.RwTx) (err error) {
 		identity, err = resolveChainIdentity(tx, config)
 		if err != nil {
 			return err
+		}
+		chainConfig, genesis, err = setupGenesisTx(tx, config, identity.Name, dirs, logger)
+		if err != nil {
+			return err
+		}
+		if !config.ExplicitNetworkID {
+			if identity.Kind == chainidentity.Known {
+				spec, err := chainspec.ChainSpecByName(identity.Name)
+				if err != nil {
+					return err
+				}
+				config.NetworkID = spec.NetworkIDOrChainID()
+			} else if id := chainConfig.ChainID; id != nil && id.IsUint64() && !id.IsZero() {
+				config.NetworkID = id.Uint64()
+			}
 		}
 
 		var notChanged bool
@@ -354,11 +371,14 @@ func New(
 			return err
 		}
 
-		return nil
+		// Seed erigondb.toml with the first-start commitment regime (--commitment.plainValues) before SetUpBlockReader reads it.
+		_, err = state.ResolveErigonDBSettingsWithRefsDefault(dirs, logger, config.Snapshot.NoDownloader, config.CommitmentRefsFirstStart())
+		return err
 	}); err != nil {
 		rawChainDB.Close()
 		return nil, err
 	}
+	notifyBlockchainInit(tracer, chainConfig)
 
 	ctx, ctxCancel := context.WithCancel(context.Background())
 
@@ -367,6 +387,7 @@ func New(
 		sentryCtx:                 ctx,
 		sentryCancel:              ctxCancel,
 		config:                    config,
+		networkID:                 config.NetworkID,
 		etherbase:                 config.Builder.Etherbase,
 		blockBuilderNotifyNewTxns: make(chan struct{}, 1),
 		sealCancel:                make(chan struct{}),
@@ -380,36 +401,7 @@ func New(
 		},
 	}
 
-	// Seed erigondb.toml with the first-start commitment regime (--commitment.plainValues)
-	// before genesis-root computation. On a legacy datadir GenesisToBlock resolves erigondb
-	// settings against the real dir and would create erigondb.toml with the default regime,
-	// which the later flag-aware resolve in SetUpBlockReader then reads as pre-existing and
-	// drops the flag. Seeding here first makes --commitment.plainValues stick.
-	if _, err := state.ResolveErigonDBSettingsWithRefsDefault(dirs, logger, config.Snapshot.NoDownloader, config.CommitmentRefsFirstStart()); err != nil {
-		return nil, err
-	}
-
-	config.Snapshot.ChainName = identity.Name
-	chainConfig, genesis, err := setupGenesis(rawChainDB, config, dirs, logger, tracer)
-	if err != nil {
-		return nil, err
-	}
 	config.Snapshot.ChainName = identity.PublicName()
-	if !config.ExplicitNetworkID {
-		if identity.Kind == chainidentity.Known {
-			spec, err := chainspec.ChainSpecByName(identity.Name)
-			if err != nil {
-				return nil, err
-			}
-			config.NetworkID = spec.NetworkIDOrChainID()
-		} else {
-			if chainConfig.ChainID == nil || !chainConfig.ChainID.IsUint64() || chainConfig.ChainID.IsZero() {
-				return nil, fmt.Errorf("chain ID %v cannot be used as a network ID, set --networkid", chainConfig.ChainID)
-			}
-			config.NetworkID = chainConfig.ChainID.Uint64()
-		}
-	}
-	backend.networkID = config.NetworkID
 	if downloaderCfg != nil {
 		local := *downloaderCfg
 		local.ChainName = config.Snapshot.ChainName
@@ -1295,29 +1287,24 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 	return identity, nil
 }
 
-func setupGenesis(db kv.RwDB, config *ethconfig.Config, dirs datadir.Dirs, logger log.Logger, tracer *tracers.Tracer) (*chain.Config, *types.Block, error) {
-	var chainConfig *chain.Config
-	var genesisBlock *types.Block
-	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
-		genesisSpec, err := selectGenesis(tx, config)
-		if err != nil {
-			return err
-		}
-
-		chainConfig, genesisBlock, err = genesiswrite.WriteGenesisBlock(tx, genesisSpec, config.Snapshot.ChainName, config.OverrideOsakaTime, config.OverrideAmsterdamTime, config.KeepStoredChainConfig, dirs, logger)
-		return err
-	}); err != nil {
-		if _, ok := errors.AsType[*chain.ConfigCompatError](err); ok {
-			// The rejected config is not written, so starting would run this process on a schedule
-			// the database contradicts, with no path back to agreement short of a rewind.
-			return nil, nil, fmt.Errorf("incompatible chain config: %w", err)
-		}
+func setupGenesisTx(tx kv.RwTx, config *ethconfig.Config, chainName string, dirs datadir.Dirs, logger log.Logger) (*chain.Config, *types.Block, error) {
+	genesisSpec, err := selectGenesis(tx, config)
+	if err != nil {
 		return nil, nil, err
 	}
+	chainConfig, genesisBlock, err := genesiswrite.WriteGenesisBlock(tx, genesisSpec, chainName, config.OverrideOsakaTime, config.OverrideAmsterdamTime, config.KeepStoredChainConfig, dirs, logger)
+	if _, ok := errors.AsType[*chain.ConfigCompatError](err); ok {
+		// The rejected config is not written, so starting would run this process on a schedule
+		// the database contradicts, with no path back to agreement short of a rewind.
+		return nil, nil, fmt.Errorf("incompatible chain config: %w", err)
+	}
+	return chainConfig, genesisBlock, err
+}
+
+func notifyBlockchainInit(tracer *tracers.Tracer, chainConfig *chain.Config) {
 	if tracer != nil && tracer.Hooks != nil && tracer.Hooks.OnBlockchainInit != nil {
 		tracer.Hooks.OnBlockchainInit(chainConfig)
 	}
-	return chainConfig, genesisBlock, nil
 }
 
 // selectGenesis returns an explicit genesis for the writer to validate.

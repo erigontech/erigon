@@ -1956,3 +1956,76 @@ func TestStoredSpecChecksDefaultOnEveryStart(t *testing.T) {
 		})
 	}
 }
+
+func TestCustomRestartWithUnrepresentableNetworkID(t *testing.T) {
+	t.Setenv("ERIGON_MDBX_DURABLE", "true")
+	for _, id := range []*uint256.Int{uint256.NewInt(0), new(uint256.Int).Lsh(uint256.NewInt(1), 64)} {
+		t.Run(id.String(), func(t *testing.T) {
+			path := isolatedStart(t, "restart", func(t *testing.T) {
+				dirs := datadir.New(os.Getenv("ERIGON_START_IDENTITY_DIR"))
+				g := privateGenesis("lab", 513)
+				g.Config.ChainID = id
+				hash := seedIdentity(t, dirs, g, 17)
+				require.Empty(t, chainspec.ChainSpecsByGenesisHash(hash))
+				cfg := diskConfig(dirs)
+				parseStartFlags(t, cfg, "mainnet", false, "--downloader.api.addr=127.0.0.1:1", "--caplin.blobs-archive-from-slot=83")
+				require.EqualValues(t, 83, cfg.CaplinConfig.BlobsArchiveFromSlot)
+				cfg.InternalCL = false
+				cfg.TxPool.Disable = true
+				cfg.Snapshot.NoDownloader = true
+				backend, err := startBackend(t, cfg, nil)
+				require.NoError(t, err, "restart with stored chain ID %s and no --networkid", id)
+				checkGenesis(t, backend.ChainDB(), hash, g)
+				network, err := backend.NetVersion()
+				require.NoError(t, err)
+				require.Equal(t, uint64(1), network)
+			})
+			if path != "" && t.Failed() {
+				if slot := storedCutoff(t, datadir.Open(path)); slot != 17 {
+					t.Errorf("blob cutoff after refused restart = %d, want 17", slot)
+				}
+			}
+		})
+	}
+}
+
+func TestCustomNetworkIDRefusalReleasesChaindata(t *testing.T) {
+	isolatedStart(t, "retry", func(t *testing.T) {
+		dirs := datadir.New(t.TempDir())
+		g := privateGenesis("lab", 514)
+		g.Config.ChainID = uint256.NewInt(0)
+		hash := seedIdentity(t, dirs, g, 0)
+		t.Run("implicit", func(t *testing.T) {
+			_, err := startBackend(t, diskConfig(dirs), nil)
+			if err != nil {
+				require.ErrorContains(t, err, "cannot be used as a network ID")
+			}
+		})
+		cfg := diskConfig(dirs)
+		parseStartArgs(t, cfg, "--nodiscover", "--downloader.api.addr=127.0.0.1:1", "--networkid=7")
+		cfg.Snapshot.NoDownloader = true
+		cfg.TxPool.Disable = true
+		backend, err := startBackend(t, cfg, nil)
+		require.NoError(t, err, "retry with --networkid=7")
+		checkGenesis(t, backend.ChainDB(), hash, g)
+	})
+}
+
+func TestRejectedGenesisChainIDPreservesBlobCutoff(t *testing.T) {
+	t.Setenv("ERIGON_MDBX_DURABLE", "true")
+	path := isolatedStart(t, "keep stored config", func(t *testing.T) {
+		dirs := datadir.New(os.Getenv("ERIGON_START_IDENTITY_DIR"))
+		g := privateGenesis("lab", 515)
+		seedIdentity(t, dirs, g, 17)
+		g.Config.ChainID = uint256.NewInt(2)
+		cfg := diskConfig(dirs)
+		parseStartArgs(t, cfg, genesisFileFlag(t, dirs, g), "--keep.stored.chain.config", "--downloader.api.addr=127.0.0.1:1")
+		cfg.CaplinConfig.BlobsArchiveFromSlot = 83
+		_, err := startBackend(t, cfg, nil)
+		require.ErrorContains(t, err, "genesis chain ID mismatch")
+		require.EqualValues(t, 17, storedCutoff(t, dirs))
+	})
+	if path != "" {
+		require.EqualValues(t, 17, storedCutoff(t, datadir.Open(path)))
+	}
+}
