@@ -55,8 +55,9 @@ func TestExtensionDocumentRoundTrips(t *testing.T) {
 	t.Parallel()
 
 	in := &ExtensionToml{
-		Version:   ExtensionTomlVersion,
-		Namespace: "rcache",
+		Version:     ExtensionTomlVersion,
+		Namespace:   "rcache",
+		DerivedFrom: "blocks",
 		Files: []ExtensionFileEntry{{
 			Name: "domain/v2.0-rcache.0-64.kv",
 			Hash: "a1",
@@ -92,7 +93,7 @@ func TestExtensionDocumentNeedsAVersionAndANamespace(t *testing.T) {
 	_, err := ParseExtensionToml([]byte("version = 1\n"))
 	require.ErrorContains(t, err, "names no namespace")
 
-	_, err = ParseExtensionToml([]byte("version = 99\nnamespace = \"rcache\"\n"))
+	_, err = ParseExtensionToml([]byte("version = 99\nnamespace = \"rcache\"\nderived_from = \"blocks\"\n"))
 	require.ErrorContains(t, err, "is not 1")
 
 	_, err = ParseExtensionToml([]byte("version = 1\nnamespace = \"rcache\"\nnot_a_field = 3\n"))
@@ -146,4 +147,18 @@ func TestADocumentNameRefusesANamespaceItCannotReadBack(t *testing.T) {
 		_, err := ChainExtensionFileName(typ, "a1b2c3d4e5f60718", "00000000000000ff")
 		require.Error(t, err, "namespace %q should be refused", typ)
 	}
+}
+
+// An extension is an optimization: derived by re-processing another namespace's
+// data. A document that does not say what it reads leaves a consumer unable to
+// tell what else it needs, and leaves a holder unable to tell whether it could
+// rebuild what it holds.
+func TestAnExtensionDocumentSaysWhatItReads(t *testing.T) {
+	t.Parallel()
+	doc, err := ParseExtensionToml([]byte("version = 1\nnamespace = \"logs\"\nderived_from = \"blocks\"\n"))
+	require.NoError(t, err)
+	require.Equal(t, "blocks", doc.DerivedFrom)
+
+	_, err = ParseExtensionToml([]byte("version = 1\nnamespace = \"logs\"\n"))
+	require.ErrorContains(t, err, "says nothing about what it reads")
 }

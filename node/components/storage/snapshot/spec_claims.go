@@ -39,12 +39,18 @@ var _ = traced.Lookup_Document
 var _ = traced.Lookup_Qualified
 var _ = traced.Lookup_Readable
 var _ = traced.Lookup_Section
+var _ = traced.Lookup_Source
 var _ = traced.Lookup_Windows
 var _ = traced.Lookup_a_core_document_reads_without_the_extension
+var _ = traced.Lookup_a_cycle_of_two_never_reaches_a_source
+var _ = traced.Lookup_a_derived_namespace_cannot_be_produced_past_its_source
+var _ = traced.Lookup_a_namespace_that_reads_itself_never_reaches_a_source
 var _ = traced.Lookup_a_naming_read_off_the_name_ignores_residency
 var _ = traced.Lookup_a_node_may_hold_past_what_it_offers
 var _ = traced.Lookup_a_private_holding_is_an_advertise_horizon_of_zero
 var _ = traced.Lookup_a_shared_feature_cannot_decide_the_tree
+var _ = traced.Lookup_a_source_is_reached_in_one_step
+var _ = traced.Lookup_a_source_namespace_is_always_producible
 var _ = traced.Lookup_a_total_layout_makes_the_identity_determine_the_location
 var _ = traced.Lookup_accounts
 var _ = traced.Lookup_an_axis_read_off_the_registry_splits_one_tree
@@ -61,7 +67,11 @@ var _ = traced.Lookup_naming_from_residency_unnames_an_absent_type
 var _ = traced.Lookup_no_policy_accepts_broken_integrity
 var _ = traced.Lookup_one_window_is_a_legal_disposition
 var _ = traced.Lookup_placing_at_the_boundary_makes_the_checks_agree
+var _ = traced.Lookup_producible
+var _ = traced.Lookup_reachesSource
 var _ = traced.Lookup_readWith
+var _ = traced.Lookup_releasing_a_source_strands_what_reads_it
+var _ = traced.Lookup_reproducible
 var _ = traced.Lookup_requiring_a_vouching_refuses_an_unvouched_offer
 var _ = traced.Lookup_the_layout_is_its_own_axis
 var _ = traced.Lookup_the_namespace_names_the_document
@@ -69,7 +79,7 @@ var _ = traced.Lookup_two_namespaces_do_not_share_a_document
 var _ = traced.Lookup_types_of_one_namespace_share_a_document
 var _ = traced.Lookup_usable
 
-// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.Windows, Lookup.a_core_document_reads_without_the_extension, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.one_window_is_a_legal_disposition, Lookup.readWith, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
+// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.Source, Lookup.Windows, Lookup.a_core_document_reads_without_the_extension, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_derived_namespace_cannot_be_produced_past_its_source, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_namespace_is_always_producible, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.one_window_is_a_legal_disposition, Lookup.producible, Lookup.reachesSource, Lookup.readWith, Lookup.releasing_a_source_strands_what_reads_it, Lookup.reproducible, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
 var _ = (*Inventory).Advertises
 
 // Lookup.Windows, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.one_window_is_a_legal_disposition
@@ -90,7 +100,7 @@ var _ = Disposition.VouchingSatisfied
 // Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_type
 var _ = DomainForName
 
-// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.a_core_document_reads_without_the_extension, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.readWith, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
+// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.Source, Lookup.a_core_document_reads_without_the_extension, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_derived_namespace_cannot_be_produced_past_its_source, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_namespace_is_always_producible, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.producible, Lookup.reachesSource, Lookup.readWith, Lookup.releasing_a_source_strands_what_reads_it, Lookup.reproducible, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
 var _ = NamespaceForName
 
 // Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
@@ -99,11 +109,20 @@ var _ = ParseAttestation
 // Lookup.an_axis_read_off_the_registry_splits_one_tree, Lookup.derivedFromLayout, Lookup.the_layout_is_its_own_axis
 var _ = PopulateFromName
 
-// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.a_core_document_reads_without_the_extension, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.readWith, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
+// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.Source, Lookup.a_core_document_reads_without_the_extension, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_derived_namespace_cannot_be_produced_past_its_source, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_namespace_is_always_producible, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.producible, Lookup.reachesSource, Lookup.readWith, Lookup.releasing_a_source_strands_what_reads_it, Lookup.reproducible, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
+var _ = Producible
+
+// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.Source, Lookup.a_core_document_reads_without_the_extension, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_derived_namespace_cannot_be_produced_past_its_source, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_namespace_is_always_producible, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.producible, Lookup.reachesSource, Lookup.readWith, Lookup.releasing_a_source_strands_what_reads_it, Lookup.reproducible, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
 var _ = QualifyType
+
+// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.Source, Lookup.a_core_document_reads_without_the_extension, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_derived_namespace_cannot_be_produced_past_its_source, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_namespace_is_always_producible, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.producible, Lookup.reachesSource, Lookup.readWith, Lookup.releasing_a_source_strands_what_reads_it, Lookup.reproducible, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
+var _ = SourceOf
 
 // Lookup.a_shared_feature_cannot_decide_the_tree, Lookup.a_total_layout_makes_the_identity_determine_the_location, Lookup.accounts, Lookup.an_unplaced_name_does_not_determine_its_location
 var _ = SubdirForName
+
+// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.Source, Lookup.a_core_document_reads_without_the_extension, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_derived_namespace_cannot_be_produced_past_its_source, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_namespace_is_always_producible, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.producible, Lookup.reachesSource, Lookup.readWith, Lookup.releasing_a_source_strands_what_reads_it, Lookup.reproducible, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
+var _ = availableFrom
 
 // Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_type
 var _ = domainFromTypeString
@@ -120,6 +139,9 @@ var _ = isStateTreeName
 // Lookup.placing_at_the_boundary_makes_the_checks_agree
 var _ = replaceOrAppend
 
+// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.Source, Lookup.a_core_document_reads_without_the_extension, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_derived_namespace_cannot_be_produced_past_its_source, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_namespace_is_always_producible, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.producible, Lookup.reachesSource, Lookup.readWith, Lookup.releasing_a_source_strands_what_reads_it, Lookup.reproducible, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
+var _ = validatedSources
+
 // Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
 var _ Attestation
 
@@ -129,5 +151,5 @@ var _ ContentOffer
 // Lookup.Windows, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.one_window_is_a_legal_disposition
 var _ Disposition
 
-// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.a_core_document_reads_without_the_extension, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.readWith, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
+// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.Source, Lookup.a_core_document_reads_without_the_extension, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_derived_namespace_cannot_be_produced_past_its_source, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_namespace_is_always_producible, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.producible, Lookup.reachesSource, Lookup.readWith, Lookup.releasing_a_source_strands_what_reads_it, Lookup.reproducible, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
 var _ Qualified

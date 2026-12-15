@@ -110,3 +110,63 @@ func QualifyType(typ string) Qualified {
 func NamespaceForName(name string) string {
 	return QualifyType(TypeForName(name)).Namespace
 }
+
+// namespaceSources is where a namespace says what it reads. A namespace absent
+// from it is a source: it reaches through to nothing, so nothing bounds how far
+// it may be produced. A derived namespace must declare, because an undeclared
+// dependency cannot be honoured.
+var namespaceSources = validatedSources(map[string]string{
+	NamespaceDomains: NamespaceBlocks,
+	"logs":           NamespaceBlocks,
+	"traces":         NamespaceBlocks,
+	rcache:           NamespaceBlocks,
+})
+
+// spec:Lookup.reachesSource
+// spec:Lookup.a_namespace_that_reads_itself_never_reaches_a_source
+// spec:Lookup.a_cycle_of_two_never_reaches_a_source
+//
+// validatedSources refuses a declaration whose chains do not end. A cycle makes
+// producibility a question with no answer and a walk that does not return, so
+// it is refused here, where it is written, rather than guarded at every use.
+func validatedSources(src map[string]string) map[string]string {
+	for ns := range src {
+		seen := map[string]struct{}{ns: {}}
+		for at := src[ns]; at != ""; at = src[at] {
+			if _, loop := seen[at]; loop {
+				panic("namespace sources form a cycle through " + at)
+			}
+			seen[at] = struct{}{}
+		}
+	}
+	return src
+}
+
+// spec:Lookup.Source
+//
+// SourceOf is the namespace a derived namespace reads its data from, empty for
+// a source.
+func SourceOf(ns string) string { return namespaceSources[ns] }
+
+// spec:Lookup.producible
+// spec:Lookup.a_derived_namespace_cannot_be_produced_past_its_source
+// spec:Lookup.a_source_namespace_is_always_producible
+//
+// Producible reports whether this node could build a namespace's files, which
+// it can only do where what that namespace reads is available to it. A source
+// namespace is not produced at all - it is obtained - so nothing bounds it.
+func Producible(ns string, holds func(string) bool) bool {
+	src := SourceOf(ns)
+	return src == "" || availableFrom(src, holds)
+}
+
+// availableFrom reports whether a namespace is there to read, either because it
+// is held or because it could be rebuilt from something that is. Terminates
+// because validatedSources refuses a cycle.
+func availableFrom(ns string, holds func(string) bool) bool {
+	if holds(ns) {
+		return true
+	}
+	src := SourceOf(ns)
+	return src != "" && availableFrom(src, holds)
+}

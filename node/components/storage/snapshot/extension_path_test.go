@@ -102,3 +102,63 @@ func TestWithholdingANamespaceWithholdsEveryTypeInIt(t *testing.T) {
 	require.True(t, inv.Advertises("v1.0-tracesfrom.0-1024.ef"),
 		"withholding one namespace must not withhold another")
 }
+
+// A derived namespace says where it reads its data from, because that is what
+// bounds how far it can be produced and what makes a holding of it rebuildable.
+// Core state is derived too: re-executing blocks is how it is rebuilt.
+func TestADerivedNamespaceDeclaresWhatItReadsFrom(t *testing.T) {
+	t.Parallel()
+	for ns, want := range map[string]string{
+		"logs":             NamespaceBlocks,
+		"traces":           NamespaceBlocks,
+		rcache:             NamespaceBlocks,
+		NamespaceDomains:   NamespaceBlocks,
+		NamespaceBlocks:    "",
+		NamespaceConsensus: "",
+	} {
+		require.Equal(t, want, SourceOf(ns), "source of %q", ns)
+	}
+}
+
+// Producing a derived namespace needs its source held at the coordinate, so a
+// produce depth beyond what is held of the source is not a policy to honour.
+func TestADerivedNamespaceIsNotProducibleWithoutItsSource(t *testing.T) {
+	t.Parallel()
+	holdsBlocks := func(ns string) bool { return ns == NamespaceBlocks }
+	holdsNothing := func(string) bool { return false }
+
+	require.True(t, Producible("logs", holdsBlocks))
+	require.False(t, Producible("logs", holdsNothing),
+		"an index cannot be built from blocks the node does not hold")
+	require.True(t, Producible(NamespaceBlocks, holdsNothing),
+		"a source namespace reaches through to nothing")
+}
+
+// A cycle makes producibility a question with no answer, so it is refused where
+// it is declared rather than discovered by a walk that does not return.
+func TestASourceCycleIsRefused(t *testing.T) {
+	t.Parallel()
+	require.Panics(t, func() {
+		validatedSources(map[string]string{"a": "b", "b": "a"})
+	}, "two namespaces reading each other")
+	require.Panics(t, func() {
+		validatedSources(map[string]string{"a": "a"})
+	}, "a namespace reading itself")
+	require.NotPanics(t, func() {
+		validatedSources(map[string]string{"a": "b", "c": "b"})
+	}, "two namespaces sharing one source is not a cycle")
+}
+
+// Holding something other than what a namespace reads does not make it
+// producible: the chain is followed, not guessed at.
+func TestProducibilityFollowsTheChain(t *testing.T) {
+	t.Parallel()
+	holdsOnly := func(want string) func(string) bool {
+		return func(ns string) bool { return ns == want }
+	}
+	require.False(t, Producible("logs", holdsOnly(NamespaceDomains)),
+		"holding state does not let a node build log indices")
+	require.True(t, Producible(NamespaceDomains, holdsOnly(NamespaceBlocks)),
+		"state is rebuilt by re-executing blocks")
+	require.False(t, Producible(NamespaceDomains, holdsOnly(NamespaceConsensus)))
+}

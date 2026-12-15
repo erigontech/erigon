@@ -838,6 +838,98 @@ theorem two_namespaces_do_not_share_a_document
     (a b ta tb : Section) (h : a ≠ b) :
     documentFor ⟨a, ta⟩ ≠ documentFor ⟨b, tb⟩ := h
 
+/-! ### A derived namespace reads from another
+
+    A namespace is either a source or derived from one: `domains` is rebuilt by
+    re-executing `blocks`, and so are the log and trace indices. The dependency
+    is per namespace, not per type, because the namespace is what is produced
+    and held as a unit. It bounds what can be produced and it is what makes a
+    derived holding reproducible, so dropping a source is not a local decision
+    about the source alone. -/
+
+/-- Where a namespace reads its data from. `none` is a source. -/
+abbrev Source := Section -> Option Section
+
+/-- Coverage of one namespace, as a predicate on coordinates. -/
+abbrev Covers := Section -> Nat -> Bool
+
+/-- Producing a derived namespace at a coordinate needs its source held there.
+    A source namespace needs nothing beyond itself. -/
+def producible (src : Source) (held : Covers) (ns : Section) (c : Nat) : Bool :=
+  match src ns with
+  | none => true
+  | some from_ => held from_ c
+
+/-- **A derived namespace cannot be produced past its source.** The produce
+    horizon of a derived namespace is bounded by what is held of the namespace it
+    reads, so a produce depth asked for beyond it is not a policy to honour but
+    an instruction that cannot be carried out. -/
+theorem a_derived_namespace_cannot_be_produced_past_its_source
+    (src : Source) (held : Covers) (ns from_ : Section) (c : Nat)
+    (hsrc : src ns = some from_) (hgone : held from_ c = false) :
+    producible src held ns c = false := by
+  simp [producible, hsrc, hgone]
+
+/-- **A source is produced wherever it is asked for.** Nothing reaches through
+    to another namespace, which is what makes the dependency a bound on the
+    derived side only. -/
+theorem a_source_namespace_is_always_producible
+    (src : Source) (held : Covers) (ns : Section) (c : Nat)
+    (hsrc : src ns = none) : producible src held ns c = true := by
+  simp [producible, hsrc]
+
+/-- Whether a derived holding could be rebuilt from what is still held. -/
+def reproducible (src : Source) (held : Covers) (ns : Section) (c : Nat) : Bool :=
+  producible src held ns c
+
+/-- **Releasing a source strands the derived data that reads it.** A node that
+    holds a derived namespace at a coordinate and releases its source there
+    keeps files it can no longer rebuild. The release is therefore a decision
+    about both namespaces, and the derived holding has to be withdrawn first or
+    the node is holding something it cannot restore. -/
+theorem releasing_a_source_strands_what_reads_it
+    (src : Source) (held : Covers) (ns from_ : Section) (c : Nat)
+    (hsrc : src ns = some from_) (hheld : held ns c = true)
+    (hreleased : held from_ c = false) :
+    held ns c = true ∧ reproducible src held ns c = false :=
+  ⟨hheld, by simp [reproducible, producible, hsrc, hreleased]⟩
+
+/-- Whether following sources from `ns` reaches a source within `k` steps. -/
+def reachesSource (src : Source) : Nat -> Section -> Bool
+  | 0, _ => false
+  | k + 1, ns => match src ns with
+    | none => true
+    | some from_ => reachesSource src k from_
+
+/-- **A namespace that reads itself never reaches a source.** Nothing bounds it
+    and nothing can build it, at any depth of search: the chain is not long, it
+    does not end. This is why the dependency graph has to be acyclic for
+    producibility to be a question with an answer. -/
+theorem a_namespace_that_reads_itself_never_reaches_a_source
+    (src : Source) (ns : Section) (hself : src ns = some ns) :
+    ∀ k, reachesSource src k ns = false := by
+  intro k
+  induction k with
+  | zero => rfl
+  | succ _ ih => simp [reachesSource, hself, ih]
+
+/-- **Two namespaces that read each other never reach a source either.** The
+    self-loop is not the only shape, so the rule is acyclicity and not
+    irreflexivity. -/
+theorem a_cycle_of_two_never_reaches_a_source
+    (src : Source) (a b : Section) (hab : src a = some b) (hba : src b = some a) :
+    ∀ k, reachesSource src k a = false ∧ reachesSource src k b = false := by
+  intro k
+  induction k with
+  | zero => exact ⟨rfl, rfl⟩
+  | succ _ ih => exact ⟨by simp [reachesSource, hab, ih.2], by simp [reachesSource, hba, ih.1]⟩
+
+/-- **A source is reached at once.** The base of every terminating chain. -/
+theorem a_source_is_reached_in_one_step
+    (src : Source) (ns : Section) (hsrc : src ns = none) :
+    reachesSource src 1 ns = true := by
+  simp [reachesSource, hsrc]
+
 /-! ### The grant narrows to the extension, and never back
 
     An extension is a narrowing of the one grant, not a second namespace with a

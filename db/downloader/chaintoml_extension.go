@@ -59,6 +59,12 @@ type ExtensionToml struct {
 	// document, and over every type in it.
 	Namespace string `toml:"namespace"`
 
+	// DerivedFrom is the namespace this one reads its data from. An extension
+	// is an optimization, so it always reads something: a consumer needs it to
+	// tell what else the files are worth having, and a holder needs it to tell
+	// whether it could rebuild them.
+	DerivedFrom string `toml:"derived_from"`
+
 	Files []ExtensionFileEntry `toml:"files,omitempty"`
 }
 
@@ -102,6 +108,9 @@ func ParseExtensionToml(data []byte) (*ExtensionToml, error) {
 	}
 	if doc.Namespace == "" {
 		return nil, fmt.Errorf("extension document names no namespace")
+	}
+	if doc.DerivedFrom == "" {
+		return nil, fmt.Errorf("extension document %q says nothing about what it reads", doc.Namespace)
 	}
 	return &doc, nil
 }
