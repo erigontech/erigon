@@ -373,15 +373,7 @@ var errNonceOverflow = errors.New("system nonce overflow")
 // what their positions leave.
 func (r *RollupXReconstruction) NativeSuffix(ctx SyncTxContext, out, in []int, parentHash common.Hash) ([][]byte, error) {
 	return r.suffix(out, in, func(group int, value uint256.Int, input []byte) ([]byte, error) {
-		tx := NativeTx{
-			ChainID:    ctx.ChainID,
-			SourceHash: SourceHash(ctx.ChainID, parentHash, uint64(group)),
-			GasLimit:   NativeTxGasCap,
-			To:         ctx.EEZL2,
-			Value:      value,
-			Input:      input,
-		}
-		return tx.MarshalBinary()
+		return nativeTx(ctx, parentHash, uint64(group), value, input)
 	})
 }
 

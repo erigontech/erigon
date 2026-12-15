@@ -64,17 +64,30 @@ func NativeLoad(group []ExecutionEntry, userTx []byte, ctx SyncTxContext, parent
 // executeIncomingCrossChainCall carrying the call's value, at the gas cap.
 // A sidecar of another rollup is validated and has none.
 func NativeDelivery(e *ExecutionEntry, ctx SyncTxContext, parentHash common.Hash, index uint64) ([]byte, error) {
-	c, err := incomingCall(e)
+	if err := CheckEntryShape(e); err != nil {
+		return nil, err
+	}
+	c, err := IncomingCallFromSidecar(e)
 	if err != nil || c.RollupID != ctx.RollupID {
 		return nil, err
 	}
-	value, input, err := deliveryInput(c)
+	l2, err := BuildIncomingEntry(c)
+	if err != nil {
+		return nil, err
+	}
+	input, err := EncodeExecuteIncomingCrossChainCall(&L2ExecutionTable{Entries: []L2ExecutionEntry{*l2}})
+	if err != nil {
+		return nil, err
+	}
+	value, err := toUint256(c.Value)
 	if err != nil {
 		return nil, err
 	}
 	return nativeTx(ctx, parentHash, index, value, input)
 }
 
+// nativeTx is the type-0x45 transaction of the group at index of a Sync
+// block whose L1 parent is parentHash, at the gas cap.
 func nativeTx(ctx SyncTxContext, parentHash common.Hash, index uint64, value uint256.Int, input []byte) ([]byte, error) {
 	tx := NativeTx{
 		ChainID:    ctx.ChainID,
@@ -104,27 +117,4 @@ func outgoingRow(e *ExecutionEntry, ctx SyncTxContext) (*L2ExecutionEntry, error
 		Data:          c.Data,
 		ReturnData:    e.ReturnData,
 	})
-}
-
-// incomingCall validates inbound sidecar e and returns its call.
-func incomingCall(e *ExecutionEntry) (*IncomingCall, error) {
-	if err := CheckEntryShape(e); err != nil {
-		return nil, err
-	}
-	return IncomingCallFromSidecar(e)
-}
-
-// deliveryInput is the executeIncomingCrossChainCall of c and the value it
-// carries.
-func deliveryInput(c *IncomingCall) (uint256.Int, []byte, error) {
-	l2, err := BuildIncomingEntry(c)
-	if err != nil {
-		return uint256.Int{}, nil, err
-	}
-	input, err := EncodeExecuteIncomingCrossChainCall(&L2ExecutionTable{Entries: []L2ExecutionEntry{*l2}})
-	if err != nil {
-		return uint256.Int{}, nil, err
-	}
-	value, err := toUint256(c.Value)
-	return value, input, err
 }
