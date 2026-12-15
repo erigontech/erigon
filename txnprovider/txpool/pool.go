@@ -796,9 +796,9 @@ func readTxnRlp(tx kv.Tx, hash []byte, slot *TxnSlot, raw []byte) ([]byte, error
 
 // announcementsForNewPeers returns up to cfg.NewPeerAnnouncementsLimit hashes of admitted pending txns, then base-fee
 // txns, each best first, so pool junk is offered last. Queued and not yet validated txns are skipped. promote announces
-// a txn only the first time it enters pending, so a peer that connects while a txn is not selected here does not get
-// its hash from this node later. It returns false while the state view is stale, because a failed block update can
-// leave the sub-pools out of order.
+// a txn only the first time it enters pending, so a peer that connects after that, while the txn is not selected here,
+// does not get its hash from this node later. It returns false while the state view is stale, because a failed block
+// update can leave the sub-pools out of order.
 func (p *TxPool) announcementsForNewPeers() (types []byte, sizes []uint32, hashes []byte, ok bool) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
@@ -3372,20 +3372,20 @@ func (p *TxPool) syncNewPeers() {
 	if len(newPeers) == 0 {
 		return
 	}
-	go p.p2pSender.PropagatePooledTxnsToPeersList(newPeers, types, sizes, hashes)
+	go p.p2pSender.PropagatePooledTxnsToPeersList(distinctPeerIDs(newPeers), types, sizes, hashes)
 	propagateToNewPeerTimer.ObserveDuration(t)
 }
 
 // takeNewPeers takes the waiting peers and their announcements under the pool lock that marks the state view stale,
 // so the peers taken get a usable state view and a peer listed after the state view turns stale keeps waiting.
-func (p *TxPool) takeNewPeers() (peers []PeerID, types []byte, sizes []uint32, hashes []byte) {
+func (p *TxPool) takeNewPeers() (peers map[fetchPeer]struct{}, types []byte, sizes []uint32, hashes []byte) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 	types, sizes, hashes, ok := p.announcementsForNewPeersLocked()
 	if !ok {
 		return nil, nil, nil, nil
 	}
-	return p.recentlyConnectedPeers.GetAndClean(), types, sizes, hashes
+	return p.recentlyConnectedPeers.Take(), types, sizes, hashes
 }
 
 func (p *TxPool) flushNoFsync(ctx context.Context) (written uint64, err error) {

@@ -463,16 +463,14 @@ func TestRecentlyConnectedPeersListsAPeerOnce(t *testing.T) {
 	l.AddPeer(a, gointerfaces.ConvertHashToH512(id))
 	l.AddPeer(b, gointerfaces.ConvertHashToH512(id))
 	l.AddPeer(a, gointerfaces.ConvertHashToH512(id))
-	peers := l.GetAndClean()
+	peers := distinctPeerIDs(l.Take())
 	require.Len(t, peers, 1, "a peer connected through two sentries is taken once")
 	require.Equal(t, id, gointerfaces.ConvertH512ToHash(peers[0]))
 	require.Zero(t, l.Len())
 }
 
 func TestPeersDoNotWaitWithoutGossip(t *testing.T) {
-	cfg := txpoolcfg.DefaultConfig
-	cfg.NoGossip = true
-	_, pool, _ := newAnnouncementTestPool(t, cfg)
+	pool := &TxPool{cfg: txpoolcfg.Config{NoGossip: true}, recentlyConnectedPeers: &recentlyConnectedPeers{}}
 	pool.AddNewGoodPeer(nil, gointerfaces.ConvertHashToH512([64]byte{1}))
 	require.Zero(t, waitingPeers(pool))
 }
