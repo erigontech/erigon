@@ -137,14 +137,13 @@ func (cfg *Cfg) CloseTorrentLogFile() error {
 	return nil
 }
 
-func (cfg *Cfg) SetWebseeds(webseeds []string) (err error) {
+func (cfg *Cfg) SetWebseeds(webseeds []string) error {
 	if webseeds == nil {
 		return nil
 	}
 	cfg.WebSeedUrls = make([]string, 0, len(webseeds))
 	for _, webseed := range webseeds {
-		var after string
-		after, err = snapcfg.WebseedToUrl(webseed)
+		after, err := snapcfg.WebseedToUrl(webseed)
 		if err != nil {
 			return err
 		}

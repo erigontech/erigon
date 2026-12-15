@@ -87,6 +87,7 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
 	execp2p "github.com/erigontech/erigon/execution/p2p"
+	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/stagedsync"
@@ -401,34 +402,25 @@ func New(
 		},
 	}
 
-	config.Snapshot.ChainName = identity.PublicName()
+	publicName := identity.PublicName()
+	config.Snapshot.ChainName = publicName
 	if downloaderCfg != nil {
 		local := *downloaderCfg
-		local.ChainName = config.Snapshot.ChainName
+		local.ChainName = publicName
 		downloaderCfg = &local
 	}
-	if identity.Kind == chainidentity.Custom {
-		if !config.CaplinConfig.IsDevnet() {
-			config.CaplinConfig.NetworkId = clparams.CustomNetwork
-		}
-	} else {
-		_, _, networkID, err := clparams.GetConfigsByNetworkName(identity.Name)
-		if err == nil {
-			config.CaplinConfig.NetworkId = networkID
-		} else {
-			config.CaplinConfig.NetworkId = clparams.CustomNetwork
+	if _, _, networkID, err := clparams.GetConfigsByNetworkName(publicName); err == nil {
+		config.CaplinConfig.NetworkId = networkID
+	} else if identity.Kind != chainidentity.Custom || !config.CaplinConfig.IsDevnet() {
+		config.CaplinConfig.NetworkId = clparams.CustomNetwork
+	}
+	config.InternalCL = config.InternalCL && (clparams.EmbeddedSupported(uint64(config.CaplinConfig.NetworkId)) || config.CaplinConfig.IsDevnet())
+	if downloaderCfg != nil && publicName != "" && downloaderCfg.WebSeedUrls == nil {
+		webseeds, _ := snapcfg.Webseeds(ctx, publicName)
+		if err := downloaderCfg.SetWebseeds(webseeds); err != nil {
+			return nil, fmt.Errorf("parse webseed for chain %q: %w", publicName, err)
 		}
 	}
-	if downloaderCfg != nil && downloaderCfg.ChainName != "" && downloaderCfg.WebSeedUrls == nil {
-		webseeds, ok := snapcfg.Webseeds(ctx, downloaderCfg.ChainName)
-		if ok {
-			if err := downloaderCfg.SetWebseeds(webseeds); err != nil {
-				return nil, fmt.Errorf("parse webseed for chain %q: %w", downloaderCfg.ChainName, err)
-			}
-		}
-	}
-	embeddedCaplin := config.InternalCL && (clparams.EmbeddedSupported(uint64(config.CaplinConfig.NetworkId)) || config.CaplinConfig.IsDevnet())
-	config.InternalCL = embeddedCaplin
 	backend.chainConfig = chainConfig
 	backend.genesisBlock = genesis
 	backend.genesisHash = genesis.Hash()
@@ -491,7 +483,7 @@ func New(
 		return nil, err
 	}
 
-	discoveryChain := identity.PublicName()
+	discoveryChain := publicName
 	if _, known := chainspec.NetworkNameByID[config.NetworkID]; config.ExplicitNetworkID && !config.ExplicitChain && !known {
 		discoveryChain = ""
 	}
@@ -983,8 +975,8 @@ func New(
 			config.Sync,
 			bbd,
 		),
-		embeddedCaplin && !config.CaplinConfig.EnableEngineAPI, // If the chain supports the engine API, then we should not make the server fail.
-		embeddedCaplin, // Suppress "no CL" warning when any embedded CL is active.
+		config.InternalCL && !config.CaplinConfig.EnableEngineAPI, // If the chain supports the engine API, then we should not make the server fail.
+		config.InternalCL, // Suppress "no CL" warning when any embedded CL is active.
 		config.Builder.EnabledPOS,
 		true, /* consuming */
 		backend.txPoolRpcClient,
@@ -994,7 +986,7 @@ func New(
 	)
 	backend.engineBackendRPC = engineBackendRPC
 	// If we choose not to run a consensus layer, run our embedded.
-	if embeddedCaplin {
+	if config.InternalCL {
 		config.CaplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
 		if config.CaplinConfig.EnableEngineAPI {
 			executionEngine, err = executionclient.NewExecutionClientEngineLocal(
@@ -1232,6 +1224,10 @@ func (s *Ethereum) shutterBlockState(ctx context.Context) (shutter.BlockState, e
 func (s *Ethereum) ChainKV() kv.RwDB            { return s.chainDB }
 func (s *Ethereum) NetVersion() (uint64, error) { return s.networkID, nil }
 
+func unreadableChaindata(err error) error {
+	return fmt.Errorf("cannot read chaindata; remove the chaindata directory and run again with --chain: %w", err)
+}
+
 func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Identity, error) {
 	osaka, amsterdam := config.OverrideOsakaTime, config.OverrideAmsterdamTime
 	if config.GenesisFromFile {
@@ -1239,7 +1235,7 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 	}
 	identity, saved, err := genesiswrite.ReadGenesisIdentity(tx, osaka, amsterdam)
 	if err != nil {
-		return chainidentity.Identity{Kind: chainidentity.Unreadable}, fmt.Errorf("cannot read chaindata; remove the chaindata directory and run again with --chain: %w", err)
+		return chainidentity.Identity{Kind: chainidentity.Unreadable}, unreadableChaindata(err)
 	}
 	if saved != nil && !config.GenesisFromFile {
 		config.Genesis = saved
@@ -1293,6 +1289,9 @@ func setupGenesisTx(tx kv.RwTx, config *ethconfig.Config, chainName string, dirs
 		return nil, nil, err
 	}
 	chainConfig, genesisBlock, err := genesiswrite.WriteGenesisBlock(tx, genesisSpec, chainName, config.OverrideOsakaTime, config.OverrideAmsterdamTime, config.KeepStoredChainConfig, dirs, logger)
+	if errors.Is(err, protocol.ErrNoGenesis) {
+		return nil, nil, unreadableChaindata(err)
+	}
 	if _, ok := errors.AsType[*chain.ConfigCompatError](err); ok {
 		// The rejected config is not written, so starting would run this process on a schedule
 		// the database contradicts, with no path back to agreement short of a rewind.

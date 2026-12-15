@@ -26,7 +26,7 @@ Base: `origin/main`. Facts: code reads at `08469e5aa43` (research log F14–F16,
 
 **Inputs**
 
-- With canonical block 0, use its hash and the stored chain config's name. A missing config gives an empty name.
+- With a canonical block 0 hash, use that hash and the stored chain config's name. A missing config gives an empty name. If the block itself is missing, startup reports unreadable chaindata before it writes settings.
 - If canonical block 0 is missing, including after a state reset, use the remaining genesis spec's hash and config name. Startup applies the same name check before it restores block 0.
 - On an initialized datadir, an implicit default never fills an empty name. An explicit `--chain` can fill it at startup only if the requested spec's genesis hash matches. Otherwise a custom chain starts privately without `--chain` or with `--chain=dev`. It rejects other explicit chain selections.
 - A known identity must match the effective chain name, including the implicit mainnet default. Without an explicit `--chain`, a supplied genesis file or an empty effective name selects the stored identity. A supplied file must reproduce the stored hash after fork overrides or startup returns `GenesisMismatchError`. The file cannot rename the chain.
@@ -39,13 +39,14 @@ Base: `origin/main`. Facts: code reads at `08469e5aa43` (research log F14–F16,
 - On a fresh write, `WriteGenesisBlock` stores the resolved name. For a fresh `erigon init`, the genesis file supplies that name.
 - Over canonical block 0, the writer keeps a nonempty stored name with one exception. If the name is registered for a different hash, a supplied genesis with both an empty name argument and an unnamed replacement config clears it.
 - With an empty or missing stored name, the writer accepts the name argument only if the registered genesis hash matches block 0. Otherwise the name stays empty, regardless of the supplied or fallback config's name. `erigon init` passes a chain argument only for an explicit `--chain`.
-- `--keep.stored.chain.config` retains the stored config and rejects a supplied genesis with a different chain ID. Without that flag a compatible supplied fork schedule can update the stored config, including the Amsterdam time.
+- With canonical block 0 and a stored config, `--keep.stored.chain.config` retains that config and rejects a supplied genesis with a different chain ID. Without that flag a compatible supplied fork schedule can update the stored config, including the Amsterdam time.
+- When the writer changes the name or config over canonical block 0, it updates the saved genesis spec and the config keyed by block hash in the same transaction. A state reset preserves the adopted name.
 
 **Public sources and network IDs**
 
 - `Identity.PublicName()` returns the name for a known chain and an empty string for a custom chain. The node uses this value for the downloader, webseed defaults, manifest loading and peer discovery, the block reader, salts and execution-layer (EL) discovery defaults.
 - An explicit `--networkid` sets the EL network ID. Otherwise a known chain uses its spec's network ID, or the spec's chain ID when the network ID is unset. A custom chain uses the selected config's chain ID if it is nonzero and fits in 64 bits. Otherwise the node keeps the value from `utils.SetEthConfig`. For a genesis file, `setOverrideGenesis` rejects a zero or oversized chain ID unless `--networkid` is explicit.
-- Embedded Caplin uses the resolved chain name through `clparams.GetConfigsByNetworkName`. A private EL network ID on a known datadir leaves Caplin on the stored network. A custom chain needs a supplied beacon config for embedded Caplin and receives no public bootnodes by default.
+- `eth.New` selects the embedded Caplin network from `Identity.PublicName()` and respects `--externalcl`. An EL network ID from another chain does not disable Caplin on a supported network. A custom chain needs a supplied beacon config for embedded Caplin and receives no public bootnodes by default.
 
 ## Tasks
 

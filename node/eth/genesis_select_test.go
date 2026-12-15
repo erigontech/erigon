@@ -258,3 +258,17 @@ func TestStoredSpecIdentityUsesForkOverride(t *testing.T) {
 	require.NotNil(t, block.Header().SlotNumber)
 	require.Equal(t, block.Hash(), hash)
 }
+
+func TestGenesisSetupRejectsMissingBlockBody(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	_, first, err := startGenesis(t, db, &ethconfig.Config{Genesis: testGenesis(1337, 30_000_000)})
+	require.NoError(t, err)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		rawdb.DeleteBody(tx, first.Hash(), 0)
+		return nil
+	}))
+	_, block, err := startGenesis(t, db, &ethconfig.Config{})
+	if err == nil {
+		t.Errorf("genesis setup succeeded with missing block 0 body, block = %v", block)
+	}
+}

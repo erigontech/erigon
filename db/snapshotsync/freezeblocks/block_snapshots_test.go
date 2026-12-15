@@ -362,13 +362,16 @@ func withRetirementManifests(t *testing.T, check func(*testing.T, *BlockRetire, 
 	}
 }
 
+func requireRetirementLimit(t *testing.T, br *BlockRetire, limit uint64) {
+	t.Helper()
+	from, to, ok := br.canRetire(0, 499_999, snaptype2.Enums.Headers)
+	require.True(t, ok)
+	require.Zero(t, from)
+	require.Equal(t, limit, to, "retirement end for public name %q = %d", br.blockReader.FreezingCfg().ChainName, to)
+}
+
 func TestBlockRetireUsesPublicSegmentLimit(t *testing.T) {
-	withRetirementManifests(t, func(t *testing.T, br *BlockRetire, limit uint64) {
-		from, to, ok := br.canRetire(0, 499_999, snaptype2.Enums.Headers)
-		require.True(t, ok)
-		require.Zero(t, from)
-		require.Equal(t, limit, to, "retirement end for public name %q = %d", br.blockReader.FreezingCfg().ChainName, to)
-	})
+	withRetirementManifests(t, requireRetirementLimit)
 }
 
 func TestMergeBlocksUsesPublicSegmentLimit(t *testing.T) {
@@ -392,15 +395,11 @@ func TestMergeBlocksUsesPublicSegmentLimit(t *testing.T) {
 func TestBlockRetireUsesManifestLoadedAfterStartup(t *testing.T) {
 	withRetirementManifests(t, func(t *testing.T, br *BlockRetire, limit uint64) {
 		name := br.blockReader.FreezingCfg().ChainName
-		_, to, ok := br.canRetire(0, 499_999, snaptype2.Enums.Headers)
-		require.True(t, ok)
-		require.Equal(t, limit, to)
+		requireRetirementLimit(t, br, limit)
 
 		original := snapcfg.GetToml(name)
 		t.Cleanup(func() { require.NoError(t, snapcfg.SetToml(name, original, false)) })
 		require.NoError(t, snapcfg.SetToml(name, snapcfg.GetToml(networkname.Bloatnet), false))
-		_, to, ok = br.canRetire(0, 499_999, snaptype2.Enums.Headers)
-		require.True(t, ok)
-		require.Equal(t, uint64(100_000), to)
+		requireRetirementLimit(t, br, 100_000)
 	})
 }

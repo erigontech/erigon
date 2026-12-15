@@ -1350,3 +1350,39 @@ func TestCommitGenesisBlockNamesStoredGenesisByArgument(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, spec.Name, readStoredChainConfig(t, db).ChainName)
 }
+
+func TestStoredGenesisKeepsAcceptedConfig(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	g := chainspec.DeveloperGenesisBlock()
+	g.Config.ChainName = "private"
+	_, block, err := genesiswrite.CommitGenesisBlock(db, g, "", dirs, log.New())
+	require.NoError(t, err)
+
+	check := func(t *testing.T, want uint64) {
+		t.Helper()
+		cfg := readStoredChainConfig(t, db)
+		require.Equal(t, common.NewUint64(want), cfg.AmsterdamTime)
+		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+			saved, err := rawdb.ReadGenesis(tx)
+			require.NoError(t, err)
+			require.NotNil(t, saved)
+			require.Equal(t, cfg, saved.Config)
+			hash, err := genesiswrite.GenesisHashWithOverrides(saved, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, block.Hash(), hash)
+			return nil
+		}))
+	}
+	t.Run("supplied", func(t *testing.T) {
+		g.Config.AmsterdamTime = common.NewUint64(900)
+		_, _, err := genesiswrite.CommitGenesisBlock(db, g, "", dirs, log.New())
+		require.NoError(t, err)
+		check(t, 900)
+	})
+	t.Run("override", func(t *testing.T) {
+		_, _, err := genesiswrite.CommitGenesisBlockWithOverride(db, nil, "", nil, common.NewUint64(1800), true, dirs, log.New())
+		require.NoError(t, err)
+		check(t, 1800)
+	})
+}

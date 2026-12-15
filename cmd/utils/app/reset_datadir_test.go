@@ -540,10 +540,6 @@ func TestResetRejectsMalformedBlockZeroHash(t *testing.T) {
 				return rawdb.WriteChainConfig(tx, chainspec.Sepolia.GenesisHash, chainspec.Sepolia.Config)
 			})
 			err := runSnapshotsReset(t, dirs, "sepolia")
-			_, statErr := os.Stat(filepath.Join(dirs.Chaindata, "reset-sentinel"))
-			if os.IsNotExist(statErr) {
-				t.Fatalf("reset deleted chaindata with a %d-byte block 0 hash (error %v)", len(tc.value), err)
-			}
 			require.Error(t, err)
 			requireNoReset(t, dirs, true)
 		})

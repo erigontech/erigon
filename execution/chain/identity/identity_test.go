@@ -40,7 +40,7 @@ func TestResolve(t *testing.T) {
 		{name: "empty name", hash: chainspec.Sepolia.GenesisHash, wantKind: Custom},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := Resolve(tc.hash, tc.storedName)
+			got := New(tc.hash, tc.storedName).Kind
 			require.Equal(t, tc.wantKind, got)
 		})
 	}

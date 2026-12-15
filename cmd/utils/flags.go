@@ -2327,13 +2327,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		cfg.OverrideAmsterdamTime = &v
 	}
 	cfg.KeepStoredChainConfig = ctx.Bool(KeepStoredChainConfigFlag.Name)
-
-	if _, _, networkID, err := clparams.GetConfigsByNetworkName(chain); err == nil {
-		cfg.CaplinConfig.NetworkId = networkID
-		cfg.InternalCL = !ctx.Bool(ExternalConsensusFlag.Name)
-	} else if cfg.CaplinConfig.IsDevnet() || chain == "" {
-		cfg.InternalCL = !ctx.Bool(ExternalConsensusFlag.Name)
-	}
+	cfg.InternalCL = !ctx.Bool(ExternalConsensusFlag.Name)
 
 	if ctx.IsSet(TrustedSetupFile.Name) {
 		libkzg.SetTrustedSetupFilePath(ctx.String(TrustedSetupFile.Name))
@@ -2445,7 +2439,6 @@ func setDevnetEthConfig(ctx *cli.Command, cfg *ethconfig.Config, logger log.Logg
 	}
 
 	// Configure embedded Caplin + dev validator.
-	cfg.InternalCL = true
 	cfg.CaplinConfig.DevValidatorSeed = seed
 	cfg.CaplinConfig.DevValidatorCount = validatorCount
 	// Enable Beacon API for dev mode — the embedded dev validator

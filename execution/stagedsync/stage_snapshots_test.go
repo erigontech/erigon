@@ -17,7 +17,6 @@
 package stagedsync
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -622,26 +621,9 @@ func (d *manifestDownloader) Download(_ context.Context, req *downloaderproto.Do
 
 func (d *manifestDownloader) checkRequests(t *testing.T, want stageManifest) {
 	t.Helper()
-	if len(d.requests) != 2 {
-		t.Errorf("got %d download phases with items, want 2", len(d.requests))
-	}
-	byPath := func(a, b dbservices.DownloadRequest) int { return strings.Compare(a.Path, b.Path) }
-	for phase, expected := range map[string]stageManifest{"header-chain": want[:2], "snapshots": want} {
-		got := d.requests[phase]
-		if len(got) != len(expected) {
-			t.Errorf("%s request got %d items, want %d", phase, len(got), len(expected))
-			continue
-		}
-		expected = slices.Clone(expected)
-		slices.SortFunc(expected, byPath)
-		slices.SortFunc(got, byPath)
-		for i, item := range expected {
-			if got[i] != item {
-				t.Errorf("%s request got %v, want %v", phase, got[i], item)
-				break
-			}
-		}
-	}
+	assert.Len(t, d.requests, 2)
+	assert.ElementsMatch(t, want[:2], d.requests["header-chain"], "header-chain")
+	assert.ElementsMatch(t, want, d.requests["snapshots"], "snapshots")
 }
 
 func newManifestStage(t *testing.T, dirs datadir.Dirs, freezing ethconfig.BlocksFreezing, cc *chain.Config, downloader dbservices.DownloaderClient) SnapshotsCfg {
@@ -674,21 +656,11 @@ func runManifestStage(t *testing.T, cfg SnapshotsCfg) {
 	require.True(t, cfg.blockReader.Snapshots().DownloadReady())
 }
 
-func checkManifestBytes(t *testing.T, source string, got []byte, want stageManifest) {
-	t.Helper()
-	expected := want.toml()
-	if !bytes.Equal(got, expected) {
-		first, _, _ := strings.Cut(string(got), "\n")
-		wantFirst, _, _ := strings.Cut(string(expected), "\n")
-		t.Errorf("%s got %d bytes starting with %q, want %d bytes starting with %q", source, len(got), first, len(expected), wantFirst)
-	}
-}
-
 func checkSavedManifest(t *testing.T, dirs datadir.Dirs, want stageManifest) {
 	t.Helper()
 	got, err := os.ReadFile(dirs.PreverifiedPath())
 	require.NoError(t, err)
-	checkManifestBytes(t, "saved preverified.toml", got, want)
+	assert.Equal(t, want.toml(), got, "saved preverified.toml")
 }
 
 func checkNoManifest(t *testing.T, dirs datadir.Dirs) {
@@ -799,7 +771,7 @@ func downloadPublishedManifest(t *testing.T, dirs datadir.Dirs, spec chainspec.S
 	require.NoError(t, os.WriteFile(source, files.toml(), 0o600))
 	t.Setenv(snapcfg.RemotePreverifiedEnvKey, source)
 	require.NoError(t, downloadercfg.LoadSnapshotsHashes(t.Context(), dirs, spec.Name, ""))
-	checkManifestBytes(t, "loaded manifest", snapcfg.GetToml(spec.Name), files)
+	assert.Equal(t, files.toml(), snapcfg.GetToml(spec.Name), "loaded manifest")
 	d := &manifestDownloader{}
 	runManifestStage(t, newManifestStage(t, dirs, ethconfig.BlocksFreezing{ChainName: spec.Name}, spec.Config.Copy(), d))
 	d.checkRequests(t, files)

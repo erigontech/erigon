@@ -37,7 +37,15 @@ type Identity struct {
 }
 
 func New(hash common.Hash, name string) Identity {
-	return Identity{Hash: hash, Name: name, Kind: Resolve(hash, name)}
+	id := Identity{Hash: hash, Name: name}
+	if hash == (common.Hash{}) {
+		return id
+	}
+	id.Kind = Custom
+	if spec, err := chainspec.ChainSpecByName(name); err == nil && spec.GenesisHash == hash {
+		id.Kind = Known
+	}
+	return id
 }
 
 func (id Identity) PublicName() string {
@@ -45,16 +53,4 @@ func (id Identity) PublicName() string {
 		return id.Name
 	}
 	return ""
-}
-
-func Resolve(storedHash common.Hash, storedName string) Kind {
-	if storedHash == (common.Hash{}) {
-		return Empty
-	}
-
-	storedSpec, err := chainspec.ChainSpecByName(storedName)
-	if err != nil || storedSpec.GenesisHash == (common.Hash{}) || storedSpec.GenesisHash != storedHash {
-		return Custom
-	}
-	return Known
 }

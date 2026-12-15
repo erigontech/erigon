@@ -24,6 +24,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -179,14 +180,12 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 			return genesis.Config, block, &GenesisMismatchError{Stored: storedHash, New: hash}
 		}
 	}
-	var storedGenesis *types.Block
-	number := rawdb.ReadHeaderNumber(tx, storedHash)
-	if number != nil {
-		var err error
-		storedGenesis, _, err = rawdb.ReadBlockWithSenders(tx, storedHash, *number, false)
-		if err != nil {
-			return genesis.Config, nil, err
-		}
+	storedGenesis, _, err := rawdb.ReadBlockWithSenders(tx, storedHash, 0, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	if storedGenesis == nil {
+		return nil, nil, protocol.ErrNoGenesis
 	}
 	// Get the existing chain configuration. configOrDefault can return a package-level
 	// singleton -- chain.AllProtocolChanges, or a chainspec's own *chain.Config -- so the
@@ -229,35 +228,22 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	} else {
 		newCfg.ChainName = chainidentity.New(storedHash, chainName).PublicName()
 	}
-	if genesis != nil {
-		genesis.Config = newCfg
-		if err := rawdb.WriteGenesisIfNotExist(tx, genesis); err != nil {
-			return nil, nil, err
-		}
-	}
 	// The ordering check runs here, not on configOrDefault's result: under
 	// keepStoredChainConfig that one is discarded, so validating it rejects a schedule
 	// the node never adopts and passes the one it does.
 	if err := newCfg.CheckConfigForkOrder(); err != nil {
 		return newCfg, nil, err
 	}
-	if storedCfg == nil {
-		logger.Warn("Found genesis block without chain config")
-		err1 := rawdb.WriteChainConfig(tx, storedHash, newCfg)
-		if err1 != nil {
-			return newCfg, nil, err1
-		}
-		return newCfg, storedGenesis, nil
-	}
 	// Check config compatibility and write the config. Compatibility errors
 	// are returned to the caller unless we're already at block zero.
 	headHash := rawdb.ReadHeadHeaderHash(tx)
-	if height := rawdb.ReadHeaderNumber(tx, headHash); height != nil && *height != 0 {
+	if storedCfg == nil {
+		logger.Warn("Found genesis block without chain config")
+	} else if height := rawdb.ReadHeaderNumber(tx, headHash); height != nil && *height != 0 {
 		// Changes to timestamp-based rules require the head's time, not its number.
 		// An unreadable head header does not prevent startup when those rules are unchanged.
 		var headTime uint64
 		if !storedCfg.SameTimestampForks(newCfg) {
-			var err error
 			if headTime, err = headTimestamp(tx, headHash, *height, chainName, dirs, logger); err != nil {
 				return newCfg, storedGenesis, err
 			}
@@ -273,6 +259,18 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	}
 	if err := rawdb.WriteChainConfig(tx, storedHash, newCfg); err != nil {
 		return newCfg, nil, err
+	}
+	if genesis == nil && !reflect.DeepEqual(storedCfg, newCfg) {
+		genesis, err = rawdb.ReadGenesis(tx)
+		if err != nil {
+			return newCfg, nil, err
+		}
+	}
+	if genesis != nil {
+		genesis.Config = newCfg
+		if err := rawdb.WriteGenesis(tx, genesis); err != nil {
+			return newCfg, nil, err
+		}
 	}
 	return newCfg, storedGenesis, nil
 }
