@@ -144,7 +144,7 @@ func ResumeNativeTxs(localHash common.Hash, s *protocol.Settlement, existing, ne
 			return nil, false, fmt.Errorf("%w: settled suffix of %d transactions in a block of %d", ErrResume, len(newContent), len(existing))
 		}
 		for i, tx := range newContent {
-			same, err := sameUpToGas(existing[start+i], tx)
+			same, err := protocol.SameUpToNativeGas(existing[start+i], tx)
 			if err != nil {
 				return nil, false, err
 			}
@@ -158,27 +158,4 @@ func ResumeNativeTxs(localHash common.Hash, s *protocol.Settlement, existing, ne
 		return nil, false, fmt.Errorf("%w: local %x, entry %x, settled %x", ErrResume, localHash, s.EntryState, s.FinalState)
 	}
 	return append(slices.Clone(existing), newContent...), true, nil
-}
-
-// sameUpToGas reports whether a and b encode the same transaction, the gas
-// limits of native transactions aside.
-func sameUpToGas(a, b []byte) (bool, error) {
-	if bytes.Equal(a, b) {
-		return true, nil
-	}
-	if len(a) == 0 || len(b) == 0 || a[0] != protocol.NativeTxType || b[0] != protocol.NativeTxType {
-		return false, nil
-	}
-	x, err := protocol.DecodeNativeTx(a)
-	if err != nil {
-		return false, err
-	}
-	y, err := protocol.DecodeNativeTx(b)
-	if err != nil {
-		return false, err
-	}
-	x.GasLimit, y.GasLimit = 0, 0
-	ex, _ := x.MarshalBinary()
-	ey, _ := y.MarshalBinary()
-	return bytes.Equal(ex, ey), nil
 }

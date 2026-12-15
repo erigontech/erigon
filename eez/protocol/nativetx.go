@@ -17,6 +17,7 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -251,4 +252,34 @@ func (tx *HistoryTx) Calldata() []byte {
 		copy(out[o+32:o+64], b.Hash[:])
 	}
 	return out
+}
+
+// SameUpToNativeGas reports whether a and b encode the same transaction, the
+// gas limits of native transactions aside: the gas their position in a
+// block binds them to.
+func SameUpToNativeGas(a, b []byte) (bool, error) {
+	if bytes.Equal(a, b) {
+		return true, nil
+	}
+	if len(a) == 0 || len(b) == 0 || a[0] != NativeTxType || b[0] != NativeTxType {
+		return false, nil
+	}
+	x, err := DecodeNativeTx(a)
+	if err != nil {
+		return false, err
+	}
+	y, err := DecodeNativeTx(b)
+	if err != nil {
+		return false, err
+	}
+	x.GasLimit, y.GasLimit = 0, 0
+	ex, err := x.MarshalBinary()
+	if err != nil {
+		return false, err
+	}
+	ey, err := y.MarshalBinary()
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(ex, ey), nil
 }

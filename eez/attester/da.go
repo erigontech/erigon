@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/protocol/da"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -75,15 +76,14 @@ func (s *settlement) checkDA(cands []candidate, out []outbound, in []*protocol.I
 	if len(p.Brackets) != len(cands) {
 		return refuse(codes.FailedPrecondition, "%d actions for %d effects", len(p.Brackets), len(cands))
 	}
-	type group struct {
-		entries []protocol.ExecutionEntry
-		user    []byte
+	if len(cands) == 0 {
+		return nil
 	}
-	var (
-		groups   []group
-		sidecars []protocol.ExecutionEntry
-		o, d     int
-	)
+	// The outbound groups precede the deliveries (checkOutbound), each
+	// group's index its position among them.
+	ctx := protocol.SyncTxContext{ChainID: s.profile.chainID, RollupID: rid, EEZL2: protocol.EEZL2Address}
+	var rebuilt [][]byte
+	var o, d int
 	for k, c := range cands {
 		index, bracket := k+1, p.Brackets[k]
 		if c.inbound {
@@ -101,7 +101,13 @@ func (s *settlement) checkDA(cands []candidate, out []outbound, in []*protocol.I
 			if err := sameEntry(got, want); err != nil {
 				return refuse(codes.FailedPrecondition, "action %d: %w", k, err)
 			}
-			sidecars = append(sidecars, *want)
+			delivery, err := protocol.NativeDelivery(want, ctx, s.parent, uint64(len(out)+d))
+			if err != nil {
+				return refuse(codes.FailedPrecondition, "Sync block: inbound entry %d: %w", d, err)
+			}
+			if delivery != nil {
+				rebuilt = append(rebuilt, delivery)
+			}
 			d++
 			continue
 		}
@@ -110,8 +116,7 @@ func (s *settlement) checkDA(cands []candidate, out []outbound, in []*protocol.I
 		if len(bracket) != len(e.L2ToL1Calls) {
 			return refuse(codes.FailedPrecondition, "action %d: %d calls for an entry of %d", k, len(bracket), len(e.L2ToL1Calls))
 		}
-		g := group{entries: make([]protocol.ExecutionEntry, len(bracket))}
-		results := make([][]byte, len(bracket))
+		entries := make([]protocol.ExecutionEntry, len(bracket))
 		for j := range bracket {
 			got, err := protocol.EntryFromAction(&bracket[j], rid)
 			if err != nil {
@@ -123,58 +128,23 @@ func (s *settlement) checkDA(cands []candidate, out []outbound, in []*protocol.I
 			if err := sameEntry(got, &want); err != nil {
 				return refuse(codes.FailedPrecondition, "action %d call %d: %w", k, j, err)
 			}
-			g.entries[j], results[j] = want, bracket[j].ReturnData
+			entries[j] = want
 		}
-		if err := s.completes(index, results); err != nil {
+		if err := s.completes(index, bracket); err != nil {
 			return err
 		}
 		user, err := encodeTx(t.block.Transactions()[out[o].tx])
 		if err != nil {
 			return refuse(codes.Internal, "entry %d: %w", index, err)
 		}
-		g.user = user
-		groups = append(groups, g)
+		load, err := protocol.NativeLoad(entries, user, ctx, s.parent, uint64(o))
+		if err != nil {
+			return refuse(codes.FailedPrecondition, "Sync block: outbound entry %d: %w", o, err)
+		}
+		rebuilt = append(rebuilt, load, user)
 		o++
 	}
-	if len(cands) == 0 {
-		return nil
-	}
-	ctx := protocol.SyncTxContext{ChainID: s.profile.chainID, RollupID: rid, EEZL2: protocol.EEZL2Address}
-	var rebuilt [][]byte
-	for k, g := range groups {
-		load, err := protocol.NativeLoad(g.entries, g.user, ctx, s.parent, uint64(k))
-		if err != nil {
-			return refuse(codes.FailedPrecondition, "Sync block: outbound entry %d: %w", k, err)
-		}
-		rebuilt = append(rebuilt, load, g.user)
-	}
-	for j := range sidecars {
-		delivery, err := protocol.NativeDelivery(&sidecars[j], ctx, s.parent, uint64(len(groups)+j))
-		if err != nil {
-			return refuse(codes.FailedPrecondition, "Sync block: inbound entry %d: %w", j, err)
-		}
-		if delivery != nil {
-			rebuilt = append(rebuilt, delivery)
-		}
-	}
-	// A native transaction has the gas its block left at its position.
-	for i, enc := range rebuilt {
-		if enc[0] != protocol.NativeTxType || i > len(t.receipts) {
-			continue
-		}
-		var cumulative uint64
-		if i > 0 {
-			cumulative = t.receipts[i-1].CumulativeGasUsed
-		}
-		tx, err := protocol.DecodeNativeTx(enc)
-		if err != nil {
-			return refuse(codes.Internal, "Sync block: %w", err)
-		}
-		tx.GasLimit = protocol.NativeTxGasLimit(t.block.GasLimit() - min(cumulative, t.block.GasLimit()))
-		if rebuilt[i], err = tx.MarshalBinary(); err != nil {
-			return refuse(codes.Internal, "Sync block: %w", err)
-		}
-	}
+	// The replay checked each native transaction's gas at its position.
 	if err := sameTxs(rebuilt, t.block.Transactions(), nil); err != nil {
 		return refuse(codes.FailedPrecondition, "terminal block %d is not the Sync block its effects rebuild: %w", t.block.NumberU64(), err)
 	}
@@ -183,8 +153,8 @@ func (s *settlement) checkDA(cands []candidate, out []outbound, in []*protocol.I
 
 // completes requires entry index's rolling hash to be the L1 seed over its
 // update, then each of its L2-to-L1 calls, which succeeded returning its
-// result.
-func (s *settlement) completes(index int, results [][]byte) error {
+// result in bracket.
+func (s *settlement) completes(index int, bracket []da.Action) error {
 	e := &s.batch.Entries[index]
 	r := protocol.L1EntrySeed(e.RollupUpdates, common.Hash{})
 	for j, call := range e.L2ToL1Calls {
@@ -200,7 +170,7 @@ func (s *settlement) completes(index int, results [][]byte) error {
 			return refuse(codes.FailedPrecondition, "entry %d: %w", index, err)
 		}
 		r.CallBegin(hash)
-		r.CallEnd(true, results[j])
+		r.CallEnd(true, bracket[j].ReturnData)
 	}
 	if r.Sum() != e.RollingHash {
 		return refuse(codes.FailedPrecondition, "entry %d: rolling hash %x, not %x", index, e.RollingHash, r.Sum())
@@ -209,7 +179,7 @@ func (s *settlement) completes(index int, results [][]byte) error {
 }
 
 // sameTxs requires enc to be the EIP-2718 encodings of txs, less those
-// omitted, in order.
+// omitted, in order, the gas limits of native transactions aside.
 func sameTxs(enc [][]byte, txs types.Transactions, omitted map[int]bool) error {
 	j := 0
 	for i, tx := range txs {
@@ -223,7 +193,11 @@ func sameTxs(enc [][]byte, txs types.Transactions, omitted map[int]bool) error {
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(enc[j], want) {
+		same, err := protocol.SameUpToNativeGas(enc[j], want)
+		if err != nil {
+			return err
+		}
+		if !same {
 			return fmt.Errorf("transaction %d differs", i)
 		}
 		j++

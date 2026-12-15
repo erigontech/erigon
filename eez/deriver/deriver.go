@@ -455,7 +455,7 @@ func (d *Deriver) localBlock(ctx context.Context, in HeaderInputs, txs [][]byte)
 		return nil, err
 	}
 	for i := range local {
-		if same, err := sameUpToGas(local[i], txs[i]); err != nil || !same {
+		if same, err := protocol.SameUpToNativeGas(local[i], txs[i]); err != nil || !same {
 			return nil, err
 		}
 	}

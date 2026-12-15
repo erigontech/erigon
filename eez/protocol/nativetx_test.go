@@ -213,3 +213,32 @@ func TestHistoryTxRejects(t *testing.T) {
 	_, err := DecodeHistoryTx(enc)
 	require.ErrorIs(t, err, ErrHistoryTx)
 }
+
+// TestSameUpToNativeGas: native transactions compare without their gas
+// limits; any other difference, or another type, is a difference.
+func TestSameUpToNativeGas(t *testing.T) {
+	enc := func(tx NativeTx) []byte {
+		b, err := tx.MarshalBinary()
+		require.NoError(t, err)
+		return b
+	}
+	a := NativeTx{ChainID: 1, SourceHash: common.Hash{1}, GasLimit: NativeTxGasCap, To: EEZL2Address, Input: []byte{1}}
+	b := a
+	b.GasLimit = 21_000
+	c := a
+	c.SourceHash = common.Hash{2}
+	for _, tc := range []struct {
+		x, y []byte
+		same bool
+	}{
+		{enc(a), enc(b), true},
+		{enc(a), enc(c), false},
+		{[]byte{2, 1}, []byte{2, 1}, true},
+		{[]byte{2, 1}, []byte{2, 2}, false},
+		{enc(a), []byte{2, 1}, false},
+	} {
+		same, err := SameUpToNativeGas(tc.x, tc.y)
+		require.NoError(t, err)
+		require.Equal(t, tc.same, same)
+	}
+}
