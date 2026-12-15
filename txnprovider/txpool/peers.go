@@ -33,7 +33,7 @@ type recentlyConnectedPeers struct {
 	lock  sync.Mutex
 }
 
-// AddPeer lists a peer once per sentry, so a peer that reconnects while it waits gets one sync.
+// AddPeer lists a peer once per sentry, so a reconnect while the peer waits does not list it again.
 func (l *recentlyConnectedPeers) AddPeer(sentry sentryproto.SentryClient, p PeerID) {
 	l.lock.Lock()
 	defer l.lock.Unlock()
@@ -55,15 +55,21 @@ func (l *recentlyConnectedPeers) Len() int {
 	return len(l.peers)
 }
 
-// GetAndClean returns each listed peer ID once; the sender tries every sentry for each ID.
-func (l *recentlyConnectedPeers) GetAndClean() []PeerID {
+// Take returns the listed peers and empties the list.
+func (l *recentlyConnectedPeers) Take() map[fetchPeer]struct{} {
 	l.lock.Lock()
 	defer l.lock.Unlock()
-	ids := make(map[[64]byte]struct{}, len(l.peers))
-	for peer := range l.peers {
+	peers := l.peers
+	l.peers = nil
+	return peers
+}
+
+// distinctPeerIDs returns each peer ID once, also for a peer listed through several sentries.
+func distinctPeerIDs(listed map[fetchPeer]struct{}) []PeerID {
+	ids := make(map[[64]byte]struct{}, len(listed))
+	for peer := range listed {
 		ids[peer.peerID] = struct{}{}
 	}
-	l.peers = nil
 	peers := make([]PeerID, 0, len(ids))
 	for id := range ids {
 		peers = append(peers, gointerfaces.ConvertHashToH512(id))
