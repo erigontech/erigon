@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/l1"
 )
@@ -81,14 +80,14 @@ func (f *Follower) checkKnown(ctx context.Context, c *l1.Commitment) error {
 	if err != nil {
 		return err
 	}
-	switch known, err := registered(ctx, sr, f.l2.Registry, f.l2.RollupID, head.Hash); {
+	switch record, err := l1.RegisteredRecord(ctx, sr, f.l2.Registry, f.l2.RollupID, head.Hash); {
 	case errors.Is(err, l1.ErrNotRollups):
 		return err
 	case err != nil:
 		f.logger.Warn("[eez] the registry is unreadable at L1's head; boot does not check that L1 knows the rollup",
 			"event", "eez.node.sync.rollup_check_skipped", "l1Head", head.Number, "err", err)
 		return nil
-	case known:
+	case record != nil:
 		return nil
 	}
 	if f.cfg.Dir != "" {
@@ -97,20 +96,6 @@ func (f *Follower) checkKnown(ctx context.Context, c *l1.Commitment) error {
 		}
 	}
 	return fmt.Errorf("%w: rollup %d of registry %v at L1 block %d", ErrUnknownRollup, f.l2.RollupID, f.l2.Registry, head.Number)
-}
-
-// registered reports whether registry holds a record of rollupID at L1 block
-// blockHash.
-func registered(ctx context.Context, sr l1.StateReader, registry common.Address, rollupID uint64, blockHash common.Hash) (bool, error) {
-	code, err := sr.CodeAt(ctx, registry, blockHash)
-	if err != nil || len(code) == 0 {
-		return false, err
-	}
-	record, err := l1.ReadRecord(ctx, sr, registry, rollupID, blockHash)
-	if err != nil {
-		return false, err
-	}
-	return record.RollupContract != (common.Address{}), nil
 }
 
 // historyIncomplete turns err into ErrL1HistoryIncomplete in L1-only mode

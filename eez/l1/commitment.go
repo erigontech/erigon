@@ -84,21 +84,13 @@ func FinalizedCommitment(ctx context.Context, r ChainReader, registry common.Add
 	if err != nil {
 		return wait(fmt.Errorf("L1 finalized block: %w", err))
 	}
-	code, err := sr.CodeAt(ctx, registry, f.Hash)
-	if err != nil {
-		return wait(fmt.Errorf("registry code at L1 block %d: %w", f.Number, err))
-	}
-	if len(code) == 0 {
-		return Commitment{Outcome: CommitmentSeedGenesis, Finalized: *f}, nil
-	}
-	record, err := ReadRecord(ctx, sr, registry, rollupID, f.Hash)
+	record, err := RegisteredRecord(ctx, sr, registry, rollupID, f.Hash)
 	switch {
 	case errors.Is(err, ErrNotRollups):
 		return Commitment{}, err
 	case err != nil:
-		return wait(err)
-	}
-	if record.RollupContract == (common.Address{}) {
+		return wait(fmt.Errorf("L1 block %d: %w", f.Number, err))
+	case record == nil:
 		return Commitment{Outcome: CommitmentSeedGenesis, Finalized: *f}, nil
 	}
 	if record.Root == (common.Hash{}) {
