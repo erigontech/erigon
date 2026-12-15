@@ -170,7 +170,8 @@ type ForkChoiceStore struct {
 	// [New in Gloas:EIP7732] Track execution payload gas_limit by execution block hash.
 	// Used by block production to request builder bids.
 	executionPayloadGasLimit *lru.Cache[common.Hash, uint64]
-	// Gas limits of payloads whose envelope passed gossip validation, by execution block hash.
+	// Gas limits of payloads that bid gossip accepts as a parent, by execution block hash: pre-Gloas payloads
+	// from their block, Gloas payloads whose envelope passed gossip validation.
 	gossipExecutionPayloadGasLimit *lru.Cache[common.Hash, uint64]
 	// childrens
 	childrens sync.Map

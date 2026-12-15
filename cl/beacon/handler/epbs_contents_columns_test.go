@@ -669,6 +669,32 @@ func TestPostEnvelopeContentsColumnPublishFailureAllowsRepairingRePost(t *testin
 	}
 }
 
+func TestPostEnvelopeContentsRecordsPayloadOnlyAfterEnvelopePublish(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		failEnvelope error
+		status       int
+		recorded     bool
+	}{
+		{name: "published", status: http.StatusOK, recorded: true},
+		{name: "publish failure", failEnvelope: errors.New("injected publish failure"), status: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEnvelopeContentsFixture(t, 0, 2)
+			f.failEnvelope = tc.failEnvelope
+
+			recorder := f.postAllBlobs(false, "")
+
+			require.Equal(t, tc.status, recorder.Code, recorder.Body.String())
+			if tc.recorded {
+				require.Contains(t, f.forkchoice.GossipExecutionPayloadGasLimitMap, f.signedEnvelope.Message.Payload.BlockHash)
+			} else {
+				require.Empty(t, f.forkchoice.GossipExecutionPayloadGasLimitMap)
+			}
+		})
+	}
+}
+
 func TestPostEnvelopeContentsColumnPublishFailureWinsOverWriteFailure(t *testing.T) {
 	f := newEnvelopeContentsFixture(t, 0, 2)
 	f.failWrite = func(uint64) error { return errors.New("injected write failure") }

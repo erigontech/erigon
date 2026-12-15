@@ -162,8 +162,8 @@ type ForkChoiceStorageReader interface {
 	// GetExecutionPayloadGasLimit looks up a cached gas limit by execution hash. Used by
 	// block production; bid gossip uses GetGossipExecutionPayloadGasLimit.
 	GetExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool)
-	// GetGossipExecutionPayloadGasLimit returns the gas limit of an execution payload whose
-	// envelope passed gossip validation, as recorded by RecordGossipExecutionPayload.
+	// GetGossipExecutionPayloadGasLimit returns the gas limit of a pre-Gloas payload imported with its
+	// block, or of a Gloas payload recorded by RecordGossipExecutionPayload after envelope gossip validation.
 	GetGossipExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool)
 }
 

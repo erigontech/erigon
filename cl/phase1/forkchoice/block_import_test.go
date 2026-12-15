@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -650,4 +651,23 @@ func TestGloasBlockWithoutBidKeepsParentExecutionHash(t *testing.T) {
 			require.Equal(t, parentPayloadHash, store.GetEth1Hash(childRoot))
 		})
 	}
+}
+
+func TestOnBlockRecordsPreGloasPayloadGasLimitForGossip(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	block := blocks[0]
+	store := newBlockTestStore(t, anchor)
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().
+		NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(execution_client.PayloadStatusValidated, nil)
+	store.engine = engine
+	store.OnTick(slotStartTimeMs(store, block.Block.Slot))
+
+	require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+
+	payload := block.Block.Body.ExecutionPayload
+	gasLimit, ok := store.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
+	require.True(t, ok)
+	require.Equal(t, payload.GasLimit, gasLimit)
 }
