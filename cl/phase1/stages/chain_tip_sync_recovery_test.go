@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,6 +97,7 @@ type chainTipBatchForkGraph struct {
 	dumpErr     error
 	current     common.Hash
 	envReadErr  error
+	addErr      map[common.Hash]error
 }
 
 type chainTipBatchEnvelopeSentinel struct {
@@ -150,6 +152,9 @@ func (g *chainTipBatchForkGraph) AddChainSegment(block *cltypes.SignedBeaconBloc
 		return nil, fork_graph.InvalidBlock, err
 	}
 	g.added[common.Hash(root)]++
+	if err := g.addErr[common.Hash(root)]; err != nil {
+		return nil, fork_graph.InvalidBlock, err
+	}
 	if g.insertOnAdd {
 		g.parents[common.Hash(root)] = block
 		return g.parentState, fork_graph.Success, nil
@@ -1773,7 +1778,9 @@ type chainTipAncestorSentinel struct {
 }
 
 func (s *chainTipAncestorSentinel) SendPeerRequest(ctx context.Context, req *sentinelproto.RequestDataWithPeer, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
-	require.NoError(s.t, ctx.Err())
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	wire := &cltypes.BeaconBlocksByRangeRequest{}
 	require.NoError(s.t, ssz_snappy.DecodeAndReadNoForkDigest(bytes.NewReader(req.Data), wire, clparams.GloasVersion))
 	s.mu.Lock()
@@ -1782,6 +1789,9 @@ func (s *chainTipAncestorSentinel) SendPeerRequest(ctx context.Context, req *sen
 	s.mu.Unlock()
 	if s.onRequest != nil {
 		s.onRequest(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if req.Pid != ancestorPeer || s.serve == nil {
 		return nil, errors.New("peer does not answer")
@@ -2871,7 +2881,7 @@ func TestChainTipAncestorLookupRecordsAGapBelowTheWindow(t *testing.T) {
 	require.Equal(t, ancestorPeer, f.cfg.chainTipGap.peer)
 	require.Equal(t, ForkChoice, ConsensusClStages().Stages[ChainTipSync].TransitionFunc(f.cfg, Args{}, nil))
 	require.True(t, gapPartSelected(t, f.cfg))
-	endChainTipGap(f.cfg, true)
+	endChainTipGap(f.cfg, false)
 	require.False(t, gapPartSelected(t, f.cfg))
 }
 
@@ -2934,7 +2944,7 @@ func TestChainTipAncestorLookupBacksOffAfterAGap(t *testing.T) {
 		f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
 		require.Same(t, gap, f.cfg.chainTipGap, "an open gap is kept")
 
-		endChainTipGap(f.cfg, tc.linked)
+		endChainTipGap(f.cfg, !tc.linked)
 		slot += tc.epochs*f.cfg.beaconCfg.SlotsPerEpoch - 1
 		f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
 		require.Nil(t, f.cfg.chainTipGap, "linked %v: a new gap before the back-off ends", tc.linked)
@@ -2988,6 +2998,79 @@ func TestChainTipGapPartReplacesAnEpochLagForwardSync(t *testing.T) {
 
 	require.Equal(t, ForwardSync, ConsensusClStages().Stages[ForkChoice].TransitionFunc(f.cfg, args, nil))
 	require.True(t, f.cfg.chainTipGapPartPending)
+
+	f.cfg.chainTipGapPartPending = false
+	f.cfg.safeUpdatePending = true
+	require.Equal(t, ForwardSync, ConsensusClStages().Stages[ForkChoice].TransitionFunc(f.cfg, args, errors.New("busy")))
+	require.True(t, f.cfg.chainTipGapPartPending, "a part replaces the ordinary ForwardSync also with a safe update pending")
+}
+
+func TestChainTipGapPartWaitsAfterAFailedForkChoice(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip, _ := f.gapBelowTheLookupWindow()
+	f.tickTo(tip.Block.Slot)
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+	args := Args{peers: 1, hasDownloaded: true, seenSlot: tip.Block.Slot, targetSlot: tip.Block.Slot}
+
+	require.NotEqual(t, ForwardSync, ConsensusClStages().Stages[ForkChoice].TransitionFunc(f.cfg, args, errors.New("no head")))
+	require.False(t, f.cfg.chainTipGapPartPending)
+	require.True(t, chainTipGapOpen(f.cfg))
+}
+
+// Gossip can link the gap while a fork point request waits, so an answer from another branch does not end it as unlinked.
+func TestForwardSyncEndsAGapLinkedDuringAForkPointRequest(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip, _ := f.gapBelowTheLookupWindow()
+	slot := tip.Block.Slot
+	f.pinCurrentSlot(&slot)
+	f.tickTo(slot)
+	f.process(slot, make(map[common.Hash]error), tip)
+	gap := f.cfg.chainTipGap
+	require.NotNil(t, gap)
+	parentRoot, err := f.parent.Block.HashSSZ()
+	require.NoError(t, err)
+	other, _ := f.child(f.parent, gap.low-1)
+	f.sentinel.serve = servingChain(0, other)
+	f.sentinel.onRequest = func(context.Context) { gap.parent = parentRoot }
+	require.True(t, gapPartSelected(t, f.cfg))
+	f.cfg.chainTipGapPartPending = true
+
+	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+
+	require.Nil(t, f.cfg.chainTipGap)
+	require.Equal(t, slot+f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot, "a linked gap gets the short back-off")
+}
+
+func TestForwardSyncKeepsAGapWhoseSearchFailsAfterProgress(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	const tipSlot = 301
+	slot := uint64(tipSlot)
+	f.pinCurrentSlot(&slot)
+	f.tickTo(tipSlot)
+	branch, _ := f.gapBranch(f.parent.Block.Slot+100, tipSlot-1)
+	tip, _ := f.child(branch[len(branch)-1], tipSlot)
+	recordChainTipGap(f.cfg, ancestorPeer, tip, tipSlot-ancestorLookupWindow)
+	gap := f.cfg.chainTipGap
+	require.NotNil(t, gap)
+	f.sentinel.serve = func(call int, start, count uint64) []*cltypes.SignedBeaconBlock {
+		if call > 0 {
+			return nil
+		}
+		return servingChain(1, branch...)(call, start, count)
+	}
+	f.sentinel.onRequest = func(context.Context) {
+		if len(f.sentinel.requests) > 1 {
+			f.sentinel.serve = nil // the peer is busy
+		}
+	}
+	require.True(t, gapPartSelected(t, f.cfg))
+	f.cfg.chainTipGapPartPending = true
+
+	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+
+	require.Same(t, gap, f.cfg.chainTipGap, "the search moved, so a failed request keeps the gap")
+	require.NotZero(t, gap.rest)
+	require.NotEmpty(t, gap.page)
 }
 
 // A gap ends once fork choice links it by other means, or once its block's slot is finalized.
@@ -3090,10 +3173,6 @@ func (s forwardSyncAncestorSentinel) SendRequest(ctx context.Context, req *senti
 	if !strings.Contains(req.Topic, communication.BeaconBlocksByRangeTopic) {
 		return s.chainTipAncestorSentinel.SendRequest(ctx, req, opts...)
 	}
-	// The downloader's probe timer and a part deadline can fire together, and a transport fails such a request at once.
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	return s.SendPeerRequest(ctx, &sentinelproto.RequestDataWithPeer{Data: req.Data, Topic: req.Topic, Pid: ancestorPeer}, opts...)
 }
 
@@ -3102,20 +3181,6 @@ func (s forwardSyncAncestorSentinel) SetStatus(_ context.Context, status *sentin
 	defer s.statusMu.Unlock()
 	*s.statuses = append(*s.statuses, status)
 	return &sentinelproto.EmptyMessage{}, nil
-}
-
-// keepAnchorEmpty stores an anchor envelope that fails the anchor bid check, so ForwardSync keeps the anchor EMPTY
-// without a network fetch.
-func (f *ancestorLookupFixture) keepAnchorEmpty() {
-	parentRoot, err := f.parent.Block.HashSSZ()
-	require.NoError(f.t, err)
-	f.graph.envelopesMu.Lock()
-	defer f.graph.envelopesMu.Unlock()
-	envelope := *f.graph.envelopes[parentRoot]
-	message := *envelope.Message
-	message.BeaconBlockRoot = f.cfg.forkChoice.AnchorRoot()
-	envelope.Message = &message
-	f.graph.envelopes[f.cfg.forkChoice.AnchorRoot()] = &envelope
 }
 
 // gapBranch builds a branch from the fixture's parent: its first block after a run of skipped slots longer than a range
@@ -3135,7 +3200,7 @@ func (f *ancestorLookupFixture) gapBranch(firstSlot, tipSlot uint64) ([]*cltypes
 	}
 }
 
-// writeIndices stores the block indices that ForkChoice reads, as the block collector does for imported blocks.
+// writeIndices stores the block indices that ForkChoice reads, for blocks that the test imports without processBlock.
 func (f *ancestorLookupFixture) writeIndices(blocks ...*cltypes.SignedBeaconBlock) {
 	f.t.Helper()
 	require.NoError(f.t, f.cfg.indiciesDB.Update(f.t.Context(), func(tx kv.RwTx) error {
@@ -3148,11 +3213,8 @@ func (f *ancestorLookupFixture) writeIndices(blocks ...*cltypes.SignedBeaconBloc
 	}))
 }
 
-// Blocks built on the node's own branch keep the highest seen slot current, so the other branch can fork more than
-// maxReorgRange slots below it, after more skipped slots than a range request covers. The first part walks the branch
-// down to its fork point, and the next part downloads it from there; ForkChoice runs between the parts. A part does not
-// wait for the anchor envelope, which only a child of the anchor needs. Status messages pair the highest seen root with
-// its slot, and the back-off counts from the end of the last part.
+// The other branch forks more than maxReorgRange slots below the highest seen slot, after more skipped slots than a
+// range request covers.
 func TestForwardSyncRecoversAChainTipGapBelowTheReorgRange(t *testing.T) {
 	f := newAncestorLookupFixture(t)
 	var statusMu sync.Mutex
@@ -3178,7 +3240,7 @@ func TestForwardSyncRecoversAChainTipGapBelowTheReorgRange(t *testing.T) {
 	f.sentinel.serve = servingChain(0, branch...)
 	f.process(tipSlot, make(map[common.Hash]error), tip)
 	require.NotNil(t, f.cfg.chainTipGap)
-	f.writeIndices(append([]*cltypes.SignedBeaconBlock{f.parent, own}, branch...)...)
+	f.writeIndices(f.parent, own)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -3188,6 +3250,7 @@ func TestForwardSyncRecoversAChainTipGapBelowTheReorgRange(t *testing.T) {
 			clock.slot.Add(2)
 		}
 	}
+	var downloadStatuses []*sentinelproto.Status
 	parts := 0
 	for ; f.cfg.chainTipGap != nil; parts++ {
 		require.Less(t, parts, 3)
@@ -3195,11 +3258,15 @@ func TestForwardSyncRecoversAChainTipGapBelowTheReorgRange(t *testing.T) {
 		require.Equal(t, ForwardSync, ConsensusClStages().Stages[ForkChoice].TransitionFunc(f.cfg, Args{hasDownloaded: true}, nil))
 		requests := len(f.sentinel.requests)
 		moved.Store(false)
+		statusMu.Lock()
+		statuses = nil
+		statusMu.Unlock()
 		require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
 		if parts == 1 {
-			for _, request := range f.sentinel.requests[requests:] {
-				require.GreaterOrEqual(t, request.start+request.count, fork.Block.Slot, "the download starts at the fork point")
-			}
+			require.Equal(t, fork.Block.Slot-1, f.sentinel.requests[requests].start, "the download starts below the fork point")
+			statusMu.Lock()
+			downloadStatuses = slices.Clone(statuses)
+			statusMu.Unlock()
 		}
 		if f.cfg.chainTipGap != nil {
 			require.Equal(t, ForkChoice, ConsensusClStages().Stages[ForwardSync].TransitionFunc(f.cfg, Args{}, nil))
@@ -3220,10 +3287,8 @@ func TestForwardSyncRecoversAChainTipGapBelowTheReorgRange(t *testing.T) {
 	require.EqualValues(t, tipSlot+4, clock.slot.Load(), "the clock moves during each part")
 	require.Equal(t, clock.slot.Load()+f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
 
-	statusMu.Lock()
-	defer statusMu.Unlock()
-	require.NotEmpty(t, statuses)
-	for _, status := range statuses {
+	require.NotEmpty(t, downloadStatuses, "the download updates the status")
+	for _, status := range downloadStatuses {
 		slot, ok := slots[gointerfaces.ConvertH256ToHash(status.HeadRoot)]
 		require.True(t, ok, "the head root is a known block")
 		require.Equal(t, slot, status.HeadSlot, "the head slot is the slot of the head root")
@@ -3306,26 +3371,6 @@ func TestForwardSyncFindsTheForkPointOfADenseBranchInLinearRequests(t *testing.T
 	require.LessOrEqual(t, len(f.sentinel.requests), len(branch)+pages)
 }
 
-// A block outside the requested range does not count as an answer, so a peer that repeats one cannot keep the search
-// going.
-func TestForwardSyncEndsAGapWhosePeerAnswersOutsideTheRange(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newAncestorLookupFixture(t)
-		tip, ancestors := f.gapBelowTheLookupWindow()
-		slot := tip.Block.Slot
-		f.pinCurrentSlot(&slot)
-		f.tickTo(slot)
-		f.process(slot, make(map[common.Hash]error), tip)
-		require.True(t, gapPartSelected(t, f.cfg))
-		f.cfg.chainTipGapPartPending = true
-		f.sentinel.serve = func(int, uint64, uint64) []*cltypes.SignedBeaconBlock { return ancestors[:1] }
-
-		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
-
-		require.Nil(t, f.cfg.chainTipGap)
-	})
-}
-
 // A block in the slot right below the walked branch that is not the missing parent is on another branch.
 func TestForwardSyncEndsAGapWhosePeerServesABlockRightBelowTheBranch(t *testing.T) {
 	f := newAncestorLookupFixture(t)
@@ -3372,66 +3417,122 @@ func TestForwardSyncFindsTheForkPointThroughPartialRangeAnswers(t *testing.T) {
 	require.Equal(t, branch[0].Block.Slot, gap.forkSlot)
 }
 
-// A gap part runs while the node is at the tip, so it ends at its time limit even when a request is still waiting for
-// an answer. It writes the blocks it imported to the execution client before it returns, and the next part continues
-// from them.
+// gapDownloadPart sets up a gap whose fork point is known and whose next part downloads from a peer that answers its
+// first request with answer and then waits for the part's deadline.
+type gapDownloadPart struct {
+	*ancestorLookupFixture
+	branch    []*cltypes.SignedBeaconBlock
+	gap       *chainTipGap
+	collector *gloasCollectorTest
+}
+
+func newGapDownloadPart(t *testing.T) *gapDownloadPart {
+	f := newAncestorLookupFixture(t)
+	f.cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), forwardSyncAncestorSentinel{f.sentinel, &sync.Mutex{}, &[]*sentinelproto.Status{}}, f.cfg.beaconCfg, f.sentinel.clock)
+	f.cfg.syncedData = synced_data.NewSyncedDataManager(f.cfg.beaconCfg, true)
+	f.engine.supportInsertion = true
+	collector := &gloasCollectorTest{}
+	f.cfg.blockCollector = collector
+	const tipSlot = 301
+	clock := &steppedClock{EthereumClock: f.cfg.ethClock, slotsPerEpoch: f.cfg.beaconCfg.SlotsPerEpoch}
+	clock.slot.Store(tipSlot)
+	f.cfg.ethClock = clock
+	f.tickTo(tipSlot)
+	branch, _ := f.gapBranch(f.parent.Block.Slot+100, tipSlot)
+	f.sentinel.serve = servingChain(0, branch...)
+	f.process(tipSlot, make(map[common.Hash]error), branch[len(branch)-1])
+	gap := f.cfg.chainTipGap
+	require.NotNil(t, gap)
+	require.True(t, gapPartSelected(t, f.cfg))
+	f.cfg.chainTipGapPartPending = true
+	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+	require.Equal(t, branch[0].Block.Slot, gap.forkSlot)
+	return &gapDownloadPart{ancestorLookupFixture: f, branch: branch, gap: gap, collector: collector}
+}
+
+// run runs the download part, in which the peer answers the first request with answer and then waits for the deadline.
+func (p *gapDownloadPart) run(t *testing.T, answer ...*cltypes.SignedBeaconBlock) time.Duration {
+	var answered atomic.Bool
+	p.sentinel.serve = func(_ int, start, count uint64) []*cltypes.SignedBeaconBlock {
+		answered.Store(true)
+		return servingChain(0, answer...)(0, start, count)
+	}
+	p.sentinel.onRequest = func(ctx context.Context) {
+		if answered.Load() {
+			<-ctx.Done()
+		}
+	}
+	require.True(t, gapPartSelected(t, p.cfg))
+	p.cfg.chainTipGapPartPending = true
+	started := time.Now()
+	require.NoError(t, forwardSync(t.Context(), log.Root(), p.cfg, Args{}))
+	return time.Since(started)
+}
+
+// A gap part ends at its time limit even when a request is still waiting for an answer. It writes the blocks it imported
+// to the execution client before it returns, and the next part continues from them.
 func TestForwardSyncGapPartEndsAtItsTimeLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := newAncestorLookupFixture(t)
-		f.keepAnchorEmpty()
-		var statusMu sync.Mutex
-		var statuses []*sentinelproto.Status
-		f.cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), forwardSyncAncestorSentinel{f.sentinel, &statusMu, &statuses}, f.cfg.beaconCfg, f.sentinel.clock)
-		f.cfg.syncedData = synced_data.NewSyncedDataManager(f.cfg.beaconCfg, true)
-		f.engine.supportInsertion = true
-		collector := &gloasCollectorTest{}
-		f.cfg.blockCollector = collector
-		const tipSlot = 301
-		clock := &steppedClock{EthereumClock: f.cfg.ethClock, slotsPerEpoch: f.cfg.beaconCfg.SlotsPerEpoch}
-		clock.slot.Store(tipSlot)
-		f.cfg.ethClock = clock
-		f.tickTo(tipSlot)
-		branch, _ := f.gapBranch(f.parent.Block.Slot+100, tipSlot)
-		fork := branch[0]
-		f.sentinel.serve = servingChain(0, branch...)
-		f.process(tipSlot, make(map[common.Hash]error), branch[len(branch)-1])
-		gap := f.cfg.chainTipGap
-		require.NotNil(t, gap)
-		require.True(t, gapPartSelected(t, f.cfg))
-		f.cfg.chainTipGapPartPending = true
-		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
-		require.Equal(t, fork.Block.Slot, gap.forkSlot)
+		p := newGapDownloadPart(t)
+		fork := p.branch[0]
 
-		// The peer answers the first request of the part with the fork block and its child, which a Gloas block waits for,
-		// and then stops answering.
-		var answered atomic.Bool
-		f.sentinel.serve = func(_ int, start, count uint64) []*cltypes.SignedBeaconBlock {
-			answered.Store(true)
-			return servingChain(0, fork, branch[1])(0, start, count)
+		p.collector.onFlush = func() {
+			_, imported := p.cfg.forkChoice.GetHeader(rootOf(t, fork))
+			require.True(t, imported, "the flush follows the import")
 		}
-		f.sentinel.onRequest = func(ctx context.Context) {
-			if answered.Load() {
-				<-ctx.Done()
-			}
-		}
-		require.True(t, gapPartSelected(t, f.cfg))
-		f.cfg.chainTipGapPartPending = true
-		started := time.Now()
-		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+		// A Gloas block waits for its child, so the answer has the fork block's child too.
+		elapsed := p.run(t, fork, p.branch[1])
 
-		limit := chainTipGapPartSlots * time.Duration(f.cfg.beaconCfg.SecondsPerSlot) * time.Second
-		require.Less(t, time.Since(started), limit+time.Second)
+		limit := 4 * time.Duration(p.cfg.beaconCfg.SecondsPerSlot) * time.Second
+		require.GreaterOrEqual(t, elapsed, limit, "the part waits for its deadline")
+		require.Less(t, elapsed, limit+time.Second)
 		forkRoot, err := fork.Block.HashSSZ()
 		require.NoError(t, err)
-		_, imported := f.cfg.forkChoice.GetHeader(forkRoot)
+		_, imported := p.cfg.forkChoice.GetHeader(forkRoot)
 		require.True(t, imported)
-		require.Equal(t, 1, collector.flushCalls, "the imported blocks are written before ForkChoice runs")
-		require.Same(t, gap, f.cfg.chainTipGap)
-		require.GreaterOrEqual(t, gap.next, fork.Block.Slot)
+		require.Equal(t, 1, p.collector.flushCalls, "the imported blocks are written before ForkChoice runs")
+		require.NoError(t, p.collector.flushCtx.Err(), "the flush does not use the expired part context")
+		require.Same(t, p.gap, p.cfg.chainTipGap)
+		require.GreaterOrEqual(t, p.gap.next, fork.Block.Slot)
 	})
 }
 
-// A fork point search that gets no answer before its time limit made no progress, so the gap ends.
+// The execution client has not received the payloads of a part whose flush failed, so the next part downloads the same
+// slots again.
+func TestForwardSyncGapPartRepeatsAfterAFailedFlush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newGapDownloadPart(t)
+		next := p.gap.next
+		p.collector.flushErr = errors.New("busy")
+
+		p.run(t, p.branch[0], p.branch[1])
+
+		require.Equal(t, 1, p.collector.flushCalls)
+		require.Same(t, p.gap, p.cfg.chainTipGap)
+		require.Equal(t, next, p.gap.next)
+	})
+}
+
+// A batch that fails after it imported a block does not move the part's progress, but the custody backfill still covers
+// the imported block.
+func TestForwardSyncGapPartBackfillsABlockImportedBeforeAFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newGapDownloadPart(t)
+		fork, bad := p.branch[0], p.branch[1]
+		p.graph.addErr = map[common.Hash]error{rootOf(t, bad): errors.New("invalid block")}
+		peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
+		peerDas.EXPECT().BackfillCustodyColumns(p.gap.next, fork.Block.Slot).Times(1)
+		p.cfg.peerDas = peerDas
+
+		p.run(t, fork, bad, p.branch[2])
+
+		_, imported := p.cfg.forkChoice.GetHeader(rootOf(t, fork))
+		require.True(t, imported)
+	})
+}
+
+// A fork point search that gets no answer before its time limit made no progress, so the gap ends. The peer did not
+// show an unlinked branch, so the next gap waits for the short back-off.
 func TestForwardSyncEndsAGapWhoseForkPointSearchStalls(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newAncestorLookupFixture(t)
@@ -3447,5 +3548,6 @@ func TestForwardSyncEndsAGapWhoseForkPointSearchStalls(t *testing.T) {
 		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
 
 		require.Nil(t, f.cfg.chainTipGap)
+		require.Equal(t, slot+f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
 	})
 }

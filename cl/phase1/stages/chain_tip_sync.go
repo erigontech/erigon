@@ -446,15 +446,15 @@ func withMissingAncestors(ctx context.Context, cfg *Cfg, batch *peers.PeeredObje
 // chainTipGap is a chain-tip block that the ancestor lookup window does not link to fork choice. The first ForwardSync
 // part looks for its fork point; the later parts download the block's branch from there.
 type chainTipGap struct {
-	parent   common.Hash                          // the block's missing parent
-	slot     uint64                               // the block's slot
-	peer     string                               // the peer that served the block
-	need     common.Hash                          // the lowest unknown root on the block's branch while the fork point is searched
-	low      uint64                               // the searched branch has no unknown block below need from this slot up
-	rest     uint64                               // the first slot of the unanswered rest of the page below low; zero for a new page
-	page     map[common.Hash]*cltypes.BeaconBlock // the blocks answered so far for the page below low
-	forkSlot uint64                               // the slot of the lowest unknown block on the branch; zero until it is found
-	next     uint64                               // the first slot of the next download part
+	parent   common.Hash                                // the block's missing parent
+	slot     uint64                                     // the block's slot
+	peer     string                                     // the peer that served the block
+	need     common.Hash                                // the lowest unknown root on the block's branch while the fork point is searched
+	low      uint64                                     // the searched branch has no unknown block below need from this slot up
+	rest     uint64                                     // the first slot of the unanswered rest of the page below low; zero for a new page
+	page     map[common.Hash]*cltypes.SignedBeaconBlock // the blocks answered so far for the page below low
+	forkSlot uint64                                     // the slot of the lowest unknown block on the branch; zero until it is found
+	next     uint64                                     // the first slot of the next download part
 }
 
 // chainTipGapUnlinkedBackoffEpochs is how long the node waits for a new gap after one ended without linking its block,
@@ -486,20 +486,21 @@ func chainTipGapOpen(cfg *Cfg) bool {
 		return false
 	}
 	if _, linked := cfg.forkChoice.GetHeader(gap.parent); linked {
-		endChainTipGap(cfg, true)
+		endChainTipGap(cfg, false)
 		return false
 	}
 	if gap.slot <= cfg.forkChoice.FinalizedCheckpoint().Epoch*cfg.beaconCfg.SlotsPerEpoch {
-		endChainTipGap(cfg, false)
+		endChainTipGap(cfg, true)
 		return false
 	}
 	return true
 }
 
-// endChainTipGap drops the gap and sets the first slot at which a new one can be recorded.
-func endChainTipGap(cfg *Cfg, linked bool) {
+// endChainTipGap drops the gap and sets the first slot at which a new one can be recorded. unlinked marks a gap whose
+// branch ForwardSync did not link.
+func endChainTipGap(cfg *Cfg, unlinked bool) {
 	backoff := uint64(1)
-	if !linked {
+	if unlinked {
 		backoff = chainTipGapUnlinkedBackoffEpochs
 	}
 	cfg.chainTipGap = nil
@@ -512,56 +513,66 @@ var errChainTipGapNotLinked = errors.New("the branch of the chain-tip gap does n
 // is known to fork choice. A peer can answer with only the first blocks of a page, so the blocks of a page are kept and
 // the rest of the page is asked for, until the page holds gap.need, an answer is empty, or an answer reaches the top
 // of the page. Then the page is walked by parent roots. On a consistent chain every block of the page below the branch
-// is then on the walked part, so a block left over means the peer is on another branch. It returns nil without a fork
-// point when ctx ends, so the next part continues.
+// is then on the walked part, so a block left over means the peer is on another branch. The search state stays in gap
+// when a request fails.
 func findChainTipGapForkPoint(ctx context.Context, cfg *Cfg, gap *chainTipGap) error {
 	floor := max(cfg.forkChoice.FinalizedCheckpoint().Epoch*cfg.beaconCfg.SlotsPerEpoch, cfg.forkChoice.AnchorSlot())
 	for gap.low > floor {
 		pageStart := max(gap.low-min(gap.low, maxChainTipRequestCount), floor)
 		start := max(pageStart, gap.rest)
 		blocks, err := cfg.rpc.SendBeaconBlocksByRangeReqToPeer(ctx, gap.peer, start, gap.low-start)
-		if ctx.Err() != nil {
-			return nil
-		}
 		if err != nil {
 			return err
 		}
 		if gap.page == nil {
-			gap.page = make(map[common.Hash]*cltypes.BeaconBlock)
+			gap.page = make(map[common.Hash]*cltypes.SignedBeaconBlock)
 		}
 		answered := start
 		for _, signed := range blocks {
-			if signed.Block.Slot < start || signed.Block.Slot >= gap.low {
-				continue
-			}
 			root, err := signed.Block.HashSSZ()
 			if err != nil {
 				return err
 			}
-			gap.page[root] = signed.Block
+			gap.page[root] = signed
 			answered = max(answered, signed.Block.Slot+1)
 		}
 		if _, hasNeed := gap.page[gap.need]; !hasNeed && answered > start && answered < gap.low {
 			gap.rest = answered
 			continue
 		}
-		for block, ok := gap.page[gap.need]; ok; block, ok = gap.page[gap.need] {
+		for signed, ok := gap.page[gap.need]; ok; signed, ok = gap.page[gap.need] {
+			block := signed.Block
 			delete(gap.page, gap.need)
 			gap.low = block.Slot
 			if _, known := cfg.forkChoice.GetHeader(block.ParentRoot); known {
 				gap.forkSlot = block.Slot
 				gap.next = block.Slot - 1
 				gap.page = nil
+				recoverForkParentEnvelope(ctx, cfg, signed)
 				return nil
 			}
 			gap.need = block.ParentRoot
 		}
-		for _, block := range gap.page {
-			return fmt.Errorf("%w: the block at slot %d is on another branch", errChainTipGapNotLinked, block.Slot)
+		for _, signed := range gap.page {
+			return fmt.Errorf("%w: the block at slot %d is on another branch", errChainTipGapNotLinked, signed.Block.Slot)
 		}
 		gap.low, gap.rest = pageStart, 0
 	}
 	return errChainTipGapNotLinked
+}
+
+// recoverForkParentEnvelope fetches the envelope of the fork block's parent when the fork block builds on the parent's
+// payload: the download starts above the parent, so no batch brings that envelope. Only a fork block with a valid
+// proposer signature starts a fetch.
+func recoverForkParentEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock) {
+	blocks := []*cltypes.SignedBeaconBlock{fork}
+	roots, _ := determineParentEnvelopeRoots(cfg, blocks)
+	if len(roots) == 0 {
+		return
+	}
+	if checked, _, _ := admitParentEnvelopeFetches(cfg, blocks, roots, nil); len(checked) > 0 {
+		fetchAndApplyEnvelopes(ctx, cfg, checked)
+	}
 }
 
 // finishChainTipGapPart runs when a ForwardSync download part for gap returns. The gap ends if the part linked it, made
@@ -571,7 +582,7 @@ func finishChainTipGapPart(cfg *Cfg, gap *chainTipGap, start, reached uint64) {
 		return
 	}
 	if reached <= start || reached >= gap.slot {
-		endChainTipGap(cfg, false)
+		endChainTipGap(cfg, true)
 		return
 	}
 	gap.next = reached

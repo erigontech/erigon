@@ -814,6 +814,7 @@ type gloasCollectorTest struct {
 	flushCtx   context.Context
 	err        error
 	flushErr   error
+	onFlush    func()
 }
 
 func (c *gloasCollectorTest) AddGloasBlock(*cltypes.BeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) error {
@@ -829,6 +830,9 @@ func (c *gloasCollectorTest) AddBlock(*cltypes.BeaconBlock) error {
 func (c *gloasCollectorTest) Flush(ctx context.Context) error {
 	c.flushCalls++
 	c.flushCtx = ctx
+	if c.onFlush != nil {
+		c.onFlush()
+	}
 	return c.flushErr
 }
 

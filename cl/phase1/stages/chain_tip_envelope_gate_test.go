@@ -212,6 +212,33 @@ func TestChildProposerSignatureChecksExpectedProposer(t *testing.T) {
 	})
 }
 
+func TestChainTipGapForkPointRecoversItsParentEnvelope(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		signed, currentState bool
+		fetched              bool
+	}{
+		{name: "signed", signed: true, currentState: true, fetched: true},
+		{name: "unsigned", currentState: true},
+		{name: "signature not checkable", signed: true},
+	} {
+		f := newEnvelopeGateFixture(t, tc.currentState)
+		if tc.signed {
+			f.sign(t, f.full)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		recoverForkParentEnvelope(ctx, f.cfg, f.full)
+		cancel()
+
+		if !tc.fetched {
+			require.Zero(t, f.sentinel.calls, tc.name)
+			continue
+		}
+		require.Equal(t, 1, f.sentinel.calls, tc.name)
+		require.True(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot), tc.name)
+	}
+}
+
 func TestChainTipBatchRejectsUnsignedFullChildBeforeFetchingParentEnvelope(t *testing.T) {
 	f := newEnvelopeGateFixture(t, true)
 	child := f.full

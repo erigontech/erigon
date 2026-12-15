@@ -184,8 +184,8 @@ func forwardSyncProgress(chainTipSlot, currentSlot, prevProgress uint64, secsPer
 // maxReorgRange is how far below the highest seen slot ForwardSync starts, to cover reorgs.
 const maxReorgRange = 300
 
-// chainTipGapPartSlots is the time limit of a ForwardSync part for a chain-tip gap, in slots. Parts run between
-// ForkChoice passes, so the limit bounds how long the published head and the forkchoice update can wait.
+// chainTipGapPartSlots is the time limit for the requests of a ForwardSync part for a chain-tip gap, in slots. The batch
+// that is being imported and the final flush still complete after it.
 const chainTipGapPartSlots = 4
 
 // forwardSyncStartSlot starts maxReorgRange slots below the highest seen slot, but not below the finalized slot or the
@@ -217,14 +217,18 @@ func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) (download
 	}
 	low, rest := gap.low, gap.rest
 	err := findChainTipGapForkPoint(ctx, cfg, gap)
-	if err == nil && gap.forkSlot == 0 && gap.low == low && gap.rest == rest {
-		err = errors.New("no progress")
-	}
-	if err != nil {
+	switch {
+	case !chainTipGapOpen(cfg):
+	case errors.Is(err, errChainTipGapNotLinked):
 		logger.Info("[Caplin] Forward sync: the chain-tip gap does not link", "orphanSlot", gap.slot, "err", err)
-		endChainTipGap(cfg, false)
-	} else if gap.forkSlot != 0 {
+		endChainTipGap(cfg, true)
+	case gap.forkSlot != 0:
 		logger.Info("[Caplin] Forward sync: found the fork point of a chain-tip gap", "forkSlot", gap.forkSlot, "orphanSlot", gap.slot)
+	case gap.low == low && gap.rest == rest:
+		logger.Info("[Caplin] Forward sync: the fork point search of a chain-tip gap made no progress", "orphanSlot", gap.slot, "err", err)
+		endChainTipGap(cfg, false)
+	default:
+		logger.Debug("[Caplin] Forward sync: the fork point search of a chain-tip gap continues in the next part", "orphanSlot", gap.slot, "err", err)
 	}
 	return false, nil
 }
@@ -250,8 +254,14 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 		finalizedSlot = cfg.forkChoice.FinalizedCheckpoint().Epoch * cfg.beaconCfg.SlotsPerEpoch
 	)
 	startSlot := forwardSyncStartSlot(cfg.forkChoice.HighestSeen(), finalizedSlot, cfg.forkChoice.AnchorSlot(), gap)
+	var flushErr error
 	if gap != nil {
-		defer func() { finishChainTipGapPart(cfg, gap, startSlot, downloader.GetHighestProcessedSlot()) }()
+		defer func() {
+			// The execution client did not receive the part's payloads, so the next part downloads them again.
+			if flushErr == nil {
+				finishChainTipGapPart(cfg, gap, startSlot, downloader.GetHighestProcessedSlot())
+			}
+		}()
 	}
 
 	// [New in Gloas:EIP7732] Before starting forward sync, ensure the anchor's envelope
@@ -277,11 +287,12 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 
 	downloader.SetProcessFunction(func(initialProgress uint64, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
 		progress, err := processDownloadedBlockBatches(ctx, logger, cfg, initialProgress, shouldInsert, blocks, envelopes)
+		// A failing batch can have imported blocks before the failure.
+		currentSlot.Store(max(currentSlot.Load(), progress))
 		if err != nil {
 			logger.Warn("[Caplin] Failed to process block batch", "err", err)
 			return progress, err
 		}
-		currentSlot.Store(progress)
 		// Keep peers up to date as we catch up. During a replay, the highest seen block can be later than this batch.
 		if progress > initialProgress {
 			fc := cfg.forkChoice.FinalizedCheckpoint()
@@ -360,7 +371,7 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 				"stale", time.Since(lastProgressTime).Round(time.Second))
 			// Set the head state, so that gossip beacon_block messages are not ignored (Syncing() becomes false).
 			setHeadStateFromForkChoice(cfg, logger)
-			// A failing batch does not advance currentSlot, but its earlier blocks were imported.
+			// Fork choice can hold blocks above the run's progress, for example from gossip.
 			requestCustodyBackfill(cfg, startSlot, max(currentSlot.Load(), cfg.forkChoice.HighestSeen()))
 			return ErrForwardSyncStale
 		}
@@ -387,8 +398,8 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 	}
 
 	if shouldInsert && ctx.Err() == nil {
-		if err := cfg.blockCollector.Flush(ctx); err != nil {
-			logger.Warn("[Caplin] Forward sync: failed to flush the block collector", "err", err)
+		if flushErr = cfg.blockCollector.Flush(ctx); flushErr != nil {
+			logger.Warn("[Caplin] Forward sync: failed to flush the block collector", "err", flushErr)
 		}
 	}
 	if endedAtTip {

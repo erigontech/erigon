@@ -101,12 +101,9 @@ type Cfg struct {
 	forkChoiceIndicesChanged     <-chan struct{}
 	chainTipRejections           *chainTipRejections
 	ancestorLookupFailedSlot     uint64
-	// chainTipGap is set while ForwardSync parts handle a chain-tip block that the ancestor lookup window does not link.
-	chainTipGap *chainTipGap
-	// chainTipGapPartPending marks a ForwardSync run that ForkChoice selected for the gap; only such a run is a gap part.
-	chainTipGapPartPending bool
-	// chainTipGapRetrySlot is the first slot at which a new chain-tip gap can be recorded.
-	chainTipGapRetrySlot uint64
+	chainTipGap                  *chainTipGap
+	chainTipGapPartPending       bool // the next ForwardSync run is a part of chainTipGap
+	chainTipGapRetrySlot         uint64
 	// chainTipResumeSlot is the slot after a capped window, so a run of skipped slots longer than one request is crossed.
 	chainTipResumeSlot atomic.Uint64
 	pendingTipFetch    *chainTipFetch
@@ -472,7 +469,6 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					if cfg.pendingBlockWrite != nil {
 						return ChainTipSync
 					}
-					// ForkChoice runs between the parts of a chain-tip gap.
 					if cfg.chainTipGap != nil {
 						return ForkChoice
 					}
@@ -521,9 +517,10 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 						return ForkChoice
 					}
 					next := MetaCatchingUp(args)
-					// A gap part runs only right after ForkChoice has published the head and the safe block. It also
-					// replaces an ordinary ForwardSync, which cannot reach a fork point below its start.
-					if (next == "" || next == ChainTipSync || next == ForwardSync) && !cfg.safeUpdatePending && chainTipGapOpen(cfg) {
+					// A gap part is bounded in time, unlike an ordinary ForwardSync. Otherwise it waits for a ForkChoice
+					// pass that published the head and the safe block.
+					published := err == nil && !cfg.safeUpdatePending
+					if (next == ForwardSync || (published && (next == "" || next == ChainTipSync))) && chainTipGapOpen(cfg) {
 						cfg.chainTipGapPartPending = true
 						return ForwardSync
 					}
