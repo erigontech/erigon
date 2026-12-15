@@ -29,7 +29,6 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/protocol/rules"
-	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -176,7 +175,7 @@ func TestChangesBetween(t *testing.T) {
 
 	// An event counts with its block's parent hash as its second topic only.
 	event := func(block *types.Header, topics ...common.Hash) types.Logs {
-		return types.Logs{{BlockNumber: hexutil.Uint64(block.Number.Uint64()), BlockHash: block.Hash(), Topics: append([]common.Hash{EVENT_NAME_HASH}, topics...)}}
+		return types.Logs{{Address: safeContract, BlockNumber: hexutil.Uint64(block.Number.Uint64()), BlockHash: block.Hash(), Topics: append([]common.Hash{EVENT_NAME_HASH}, topics...)}}
 	}
 	logs = event(header, common.Hash{2})
 	require.Empty(t, changes(1301, 1310))
@@ -185,26 +184,35 @@ func TestChangesBetween(t *testing.T) {
 	logs = event(header, common.Hash{1})
 	require.Equal(t, []uint64{1302}, changes(1301, 1310))
 
-	// The proof of an event block holds each transaction's events as its receipt, in order, as the engine reads them.
+	// The event of an event block is the first one of the last transaction with one, as the engine reads it.
 	second := event(header, common.Hash{1})[0]
-	logs = types.Logs{logs[0], second, {BlockNumber: 1302, TxIndex: 1, Topics: second.Topics}}
+	logs = types.Logs{logs[0], second, {Address: safeContract, BlockNumber: 1302, TxIndex: 1, Topics: second.Topics}}
 	second.Index = 1
 	_, events, err := sim.changesBetween(chain, 1301, 1310)
 	require.NoError(t, err)
-	var proof ValidatorSetProof
-	require.NoError(t, rlp.DecodeBytes(events[1302], &proof))
-	require.Equal(t, header.Hash(), proof.Header.Hash())
-	require.Len(t, proof.Receipts, 2)
-	require.Len(t, proof.Receipts[0].Logs, 2)
-	require.Len(t, proof.Receipts[1].Logs, 1)
-	require.Equal(t, second.Topics, proof.Receipts[1].Logs[0].Topics)
+	require.Same(t, logs[2], events[1302])
 
 	// A log of a block the chain does not have fails.
-	logs = types.Logs{{BlockNumber: 1305, Topics: second.Topics}}
+	logs = types.Logs{{Address: safeContract, BlockNumber: 1305, Topics: second.Topics}}
 	_, _, err = sim.changesBetween(chain, 1301, 1310)
 	require.ErrorIs(t, err, errNoEpochData)
 
 	// The first block of a set signals without an event, so one there adds nothing.
 	logs = event(start, common.Hash{2})
 	require.Equal(t, []uint64{1300}, changes(1300, 1300))
+}
+
+// TestChangeEvent checks that the event read from a block's receipts is the one extractFromEvent takes: the first change
+// event of the contract with the block's parent hash as its topic, in the last receipt that has one.
+func TestChangeEvent(t *testing.T) {
+	contract, parent := common.Address{0xaa}, common.Hash{1}
+	header := &types.Header{Number: *uint256.NewInt(5), ParentHash: parent}
+	event := func(address common.Address, topic common.Hash, data byte) *types.Log {
+		return &types.Log{Address: address, Topics: []common.Hash{EVENT_NAME_HASH, topic}, Data: []byte{data}}
+	}
+	other, stale := event(common.Address{0xbb}, parent, 9), event(contract, common.Hash{2}, 8)
+	want := event(contract, parent, 2)
+	receipts := types.Receipts{{Logs: types.Logs{event(contract, parent, 1)}}, {Logs: types.Logs{other, stale, want, event(contract, parent, 3)}}, {}}
+	require.Same(t, want, changeEvent(header, receipts, contract))
+	require.Nil(t, changeEvent(header, types.Receipts{{Logs: types.Logs{other, stale}}}, contract))
 }

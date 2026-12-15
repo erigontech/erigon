@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 )
@@ -55,9 +56,6 @@ type contractSet struct {
 }
 
 func newAuRaChain(t *testing.T, list []common.Address, contracts ...contractSet) *auraChain {
-	previousSchema := statecfg.Schema
-	statecfg.EnableHistoricalCommitment()
-	t.Cleanup(func() { statecfg.Schema = previousSchema })
 	genesis := chainspec.GnosisGenesisBlock()
 	genesis.Config = genesis.Config.Copy()
 	auraCfg := *genesis.Config.Aura
@@ -80,6 +78,14 @@ func newAuRaChain(t *testing.T, list []common.Address, contracts ...contractSet)
 	}
 	auraCfg.Validators = &sets
 	genesis.Config.Aura = &auraCfg
+	return newAuRaChainFromGenesis(t, genesis)
+}
+
+// newAuRaChainFromGenesis starts a chain from an AuRa genesis, with historical commitment for the state roots.
+func newAuRaChainFromGenesis(t *testing.T, genesis *types.Genesis) *auraChain {
+	previousSchema := statecfg.Schema
+	statecfg.EnableHistoricalCommitment()
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
 	genesis.Alloc[auraSender] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
 	genesisBlock, _, err := genesiswrite.GenesisToBlock(genesis)
 	require.NoError(t, err)
@@ -191,6 +197,102 @@ func TestSimulateV1AuRaEpochHistory(t *testing.T) {
 	})
 }
 
+// TestSimulateV1AuRaHistoryIgnoresOverrides checks that the epoch history check reads the validator set from the
+// chain's history: a state override of the validator contract must not decide whether a store is complete.
+func TestSimulateV1AuRaHistoryIgnoresOverrides(t *testing.T) {
+	a, b := common.Address{0x11}, common.Address{0x22}
+	contract := common.Address{0xaa}
+	ab := []common.Address{a, b}
+	c := newAuRaChain(t, ab, contractSet{2, ab})
+	c.extend(t, a, b, a)
+	c.signal(t, b, contract)
+	simulate := func(t *testing.T, engine *aura.AuRa, base uint64, validator common.Address) (SimulationResult, error) {
+		// Only finalizeChange writes a nonzero slot. getValidators returns the supplied set.
+		code := hexutil.Bytes(hexutil.MustDecode("0x60003560001a80607514904301556020600052600160205273" + validator.Hex()[2:] + "60405260606000f3"))
+		return c.simulateBlocks(t, engine, base, []SimulatedBlock{{
+			BlockOverrides: &ethapi.BlockOverrides{FeeRecipient: &a},
+			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: &code}},
+		}})
+	}
+	t.Run("valid full history", func(t *testing.T) {
+		_, err := c.simulate(t, c.engine, 4, a)
+		require.NoError(t, err)
+		_, err = simulate(t, c.engine, 4, b)
+		require.NoError(t, err)
+	})
+	c.extend(t, a)
+	t.Run("partial witness history", func(t *testing.T) {
+		partial, _ := c.newEngine(t)
+		api := newBaseApiForTest(c.m)
+		api._engine = merge.New(partial)
+		eth := newEthApiForTest(api, c.m.DB, nil, nil)
+		for n := 1; n <= 4; n++ {
+			_, err := eth.GetWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(n)))
+			require.NoError(t, err)
+		}
+		_, err := c.simulate(t, partial, 5, a)
+		require.ErrorContains(t, err, "no AuRa epoch data")
+		// The same incomplete store with a validator that never signs, which delays finality under the override.
+		_, err = simulate(t, c.engine, 5, common.Address{0xcc})
+		require.NoError(t, err)
+		_, err = simulate(t, partial, 5, common.Address{0xcc})
+		require.ErrorContains(t, err, "no AuRa epoch data")
+	})
+}
+
+// TestSimulateV1AuRaHistoryIsReadOnly checks that the epoch history check does not run calls in the simulated block:
+// one block alone must give the root the same block gets in a longer request, which import verifies.
+func TestSimulateV1AuRaHistoryIsReadOnly(t *testing.T) {
+	a, b := common.Address{0x11}, common.Address{0x22}
+	contract := common.Address{0xaa}
+	genesis := chainspec.GnosisGenesisBlock()
+	genesis.Config = genesis.Config.Copy()
+	cfg := *genesis.Config.Aura
+	cfg.Validators = &chain.ValidatorSetJson{Multi: map[uint64]*chain.ValidatorSetJson{
+		0: {List: []common.Address{a, b}},
+		2: {SafeContract: &contract},
+	}}
+	genesis.Config.Aura = &cfg
+	// getValidators counts calls in slot zero and returns [a, b].
+	code := hexutil.MustDecode("0x60003560001a60b71460005401600055" +
+		"6020600052600260205273" + a.Hex()[2:] + "60405273" + b.Hex()[2:] + "60605260806000f3")
+	genesis.Alloc[contract] = types.GenesisAccount{Code: code, Balance: new(big.Int)}
+	c := newAuRaChainFromGenesis(t, genesis)
+	all, err := c.simulate(t, c.engine, 0, a, b, a, b)
+	require.NoError(t, err)
+	// extend builds each block from a simulation of it alone and the import checks its root.
+	c.extend(t, a, b, a, b)
+	require.Equal(t, all[3].StateRoot, c.head.Root)
+}
+
+// TestSimulateV1AuRaEpochSetAfterEpoch checks that the history check reads the newest epoch's validator set at the
+// block after the epoch, as the engine does, not at the base: a transaction after the epoch shrinks the list the
+// contract returns, which would finalize the next contract's start early and refuse a node that executed the chain.
+func TestSimulateV1AuRaEpochSetAfterEpoch(t *testing.T) {
+	a, b := common.Address{0x11}, common.Address{0x22}
+	first, second := common.Address{0xaa}, common.Address{0xab}
+	genesis := chainspec.GnosisGenesisBlock()
+	genesis.Config = genesis.Config.Copy()
+	cfg := *genesis.Config.Aura
+	cfg.Validators = &chain.ValidatorSetJson{Multi: map[uint64]*chain.ValidatorSetJson{
+		0: {List: []common.Address{a, b}},
+		2: {SafeContract: &first},
+		6: {SafeContract: &second},
+	}}
+	genesis.Config.Aura = &cfg
+	// A system call gets [a, b] while slot 1 is zero and [a] after it, and any transaction sets slot 1.
+	code := hexutil.MustDecode("0x3373fffffffffffffffffffffffffffffffffffffffe14602057600160015500" +
+		"5b6020600052600154600203806020527" + "3" + a.Hex()[2:] + "6040527" + "3" + b.Hex()[2:] + "606052602002604001" + "6000f3")
+	genesis.Alloc[first] = types.GenesisAccount{Code: code, Balance: new(big.Int)}
+	genesis.Alloc[second] = types.GenesisAccount{Code: code, Balance: new(big.Int)}
+	c := newAuRaChainFromGenesis(t, genesis)
+	c.extend(t, a, b, a, b)
+	c.signal(t, a, first)
+	c.extend(t, a, a)
+	_, err := c.simulate(t, c.engine, 7, a)
+	require.NoError(t, err)
+}
+
 // TestSimulateV1AuRaPartialEpochStore simulates on the head of a chain with a store holding only some epoch rows of a
 // node that executed it: a pending epoch whose finalization the chain reached, without the epoch that stores, must fail.
 func TestSimulateV1AuRaPartialEpochStore(t *testing.T) {
@@ -207,6 +309,8 @@ func TestSimulateV1AuRaPartialEpochStore(t *testing.T) {
 		moved, rehashed  [2]uint64 // an epoch row stored at another block, or under another block's hash
 		stale            uint64    // the block that also has an epoch of another branch: the signal's, with the set [a]
 		corrupt          uint64    // the block whose epoch row does not decode
+		unreadable       []uint64  // the blocks whose epochs hold a validator set proof the engine cannot read
+		unreadablePend   uint64    // the block whose pending epoch the engine cannot read
 		duplicate        uint64    // the block whose epoch row is also stored under another hash
 		noEpoch          bool
 		refused          bool // the node that executed the chain refuses too
@@ -230,6 +334,11 @@ func TestSimulateV1AuRaPartialEpochStore(t *testing.T) {
 		{name: "older epoch also of another branch", list: ab, contracts: []contractSet{{2, ab}, {4, ab}}, signers: []common.Address{a, b, a, b, a}, epochs: []uint64{0, 3, 5}, pendings: []uint64{2, 4}, duplicate: 3, noEpoch: true},
 		{name: "newest epoch that does not decode", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, epochs: []uint64{0, 3}, pendings: []uint64{2}, corrupt: 3, noEpoch: true},
 		{name: "older epoch that does not decode", list: ab, contracts: []contractSet{{2, ab}, {4, ab}}, signers: []common.Address{a, b, a, b, a}, epochs: []uint64{0, 3, 5}, pendings: []uint64{2, 4}, corrupt: 3, noEpoch: true},
+		{name: "first epoch of a contract with an unreadable set proof", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, epochs: []uint64{0, 3}, pendings: []uint64{2}, unreadable: []uint64{3}, noEpoch: true},
+		{name: "event epoch with an unreadable set proof", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b, a}, signal: 4, epochs: []uint64{0, 3, 5}, pendings: []uint64{2, 4}, unreadable: []uint64{5}, noEpoch: true},
+		{name: "genesis epoch of a contract with an unreadable set proof", list: ab, contracts: []contractSet{{0, ab}}, signers: []common.Address{a, b, a}, epochs: []uint64{0}, unreadable: []uint64{0}, noEpoch: true},
+		{name: "pending first epoch of a contract that the engine cannot read", list: ab, contracts: []contractSet{{2, []common.Address{a}}}, signers: []common.Address{a, b}, epochs: []uint64{0}, pendings: []uint64{2}, unreadablePend: 2, noEpoch: true},
+		{name: "pending event that the engine cannot read", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, signal: 4, epochs: []uint64{0, 3}, pendings: []uint64{2, 4}, unreadablePend: 4, noEpoch: true},
 		{name: "epoch at a later block", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, epochs: []uint64{0}, pendings: []uint64{2}, moved: [2]uint64{3, 4}, noEpoch: true},
 		{name: "epoch under another hash", list: ab, contracts: []contractSet{{2, ab}}, signers: []common.Address{a, b, a, b}, epochs: []uint64{0}, pendings: []uint64{2}, rehashed: [2]uint64{3, 4}, noEpoch: true},
 		// The engine's finality does not know a signer outside the epoch's set. It finalizes nothing while such a block
@@ -324,6 +433,29 @@ func TestSimulateV1AuRaPartialEpochStore(t *testing.T) {
 			if tc.corrupt > 0 {
 				require.NoError(t, partialDB.Update(t.Context(), func(tx kv.RwTx) error {
 					return rawdb.WriteEpoch(tx, tc.corrupt, canonical(tc.corrupt), []byte{0x01})
+				}))
+			}
+			if n := tc.unreadablePend; n > 0 {
+				unreadable, err := rlp.EncodeToBytes(&aura.ValidatorSetProof{Header: chain.head})
+				require.NoError(t, err)
+				require.NoError(t, partialDB.Update(t.Context(), func(tx kv.RwTx) error {
+					return rawdb.WritePendingEpoch(tx, n, canonical(n), unreadable)
+				}))
+			}
+			for _, n := range tc.unreadable {
+				// A receipt-less proof decodes as no proof epochSet can read: neither a first set's nor one with an event.
+				unreadable, err := rlp.EncodeToBytes(&aura.ValidatorSetProof{Header: chain.head})
+				require.NoError(t, err)
+				require.NoError(t, partialDB.Update(t.Context(), func(tx kv.RwTx) error {
+					row, err := rawdb.ReadEpoch(tx, n, canonical(n))
+					require.NoError(t, err)
+					var epoch aura.EpochTransitionProof
+					require.NoError(t, rlp.DecodeBytes(row, &epoch))
+					epoch.SetProof = unreadable
+					if row, err = rlp.EncodeToBytes(&epoch); err != nil {
+						return err
+					}
+					return rawdb.WriteEpoch(tx, n, canonical(n), row)
 				}))
 			}
 			if tc.stale > 0 {
