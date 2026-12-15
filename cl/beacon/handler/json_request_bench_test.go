@@ -14,32 +14,29 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-package state
+package handler
 
 import (
-	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
-
-	"github.com/holiman/uint256"
-
-	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/execution/types"
 )
 
-func BenchmarkTransactionTraceEvents(b *testing.B) {
-	for _, count := range []int{0, 1, 100} {
-		b.Run(fmt.Sprintf("logs=%d", count), func(b *testing.B) {
-			ts := New(NewNoopReader())
-			b.Cleanup(ts.Close)
-			ctx := ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{Mode: types.FrameAssert}}}, uint256.Int{})
-			log := &types.Log{Topics: make([]common.Hash, 4), Data: make([]byte, 1024)}
-			for range count {
-				ts.AddLog(log)
-			}
+func BenchmarkDecodeJSONListTrailingWhitespace(b *testing.B) {
+	for _, tc := range []struct{ name, body string }{
+		{"newline", "[1]\n"},
+		{"16KiB", "[1]" + strings.Repeat(" ", 16<<10)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			reader := strings.NewReader(tc.body)
+			req := httptest.NewRequestWithContext(b.Context(), http.MethodPost, "/", reader)
+			w := httptest.NewRecorder()
 			b.ReportAllocs()
+			b.SetBytes(int64(len(tc.body)))
 			for b.Loop() {
-				ctx.trace = nil
-				if _, err := ctx.TransactionTrace(ts); err != nil {
+				reader.Reset(tc.body)
+				if _, err := decodeJSONList[int](w, req, req.ContentLength, 1); err != nil {
 					b.Fatal(err)
 				}
 			}

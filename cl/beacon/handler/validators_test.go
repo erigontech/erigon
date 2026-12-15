@@ -290,7 +290,6 @@ func TestResponseValidatorsStopsAtFirstWriteError(t *testing.T) {
 
 func TestValidatorListEndpointsLimitBody(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	padding := strings.Repeat(" ", maxValidatorListRequestSize)
 	for path, value := range map[string]string{
 		"/eth/v1/beacon/rewards/attestations/1":          "[]",
 		"/eth/v1/beacon/rewards/sync_committee/head":     "[]",
@@ -303,7 +302,7 @@ func TestValidatorListEndpointsLimitBody(t *testing.T) {
 	} {
 		t.Run(path, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
-			body := io.MultiReader(strings.NewReader(value), strings.NewReader(padding))
+			body := io.MultiReader(strings.NewReader(value), spaces(maxValidatorListRequestSize))
 			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, body)
 			handler.mux.ServeHTTP(recorder, request)
 			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
@@ -316,9 +315,10 @@ func TestValidatorListEndpointsLimitBody(t *testing.T) {
 func TestValidatorListEndpointsAcceptABodyAtTheLimit(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	const size = 32 << 20
-	body := io.MultiReader(strings.NewReader("[]"), strings.NewReader(strings.Repeat(" ", size-2)))
+	body := &readRecorder{r: io.MultiReader(strings.NewReader("[]"), spaces(size-2))}
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/liveness/0", body)
 	handler.mux.ServeHTTP(recorder, request)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.LessOrEqual(t, body.largest, 1<<20, "a large body must be read in chunks")
 }

@@ -312,7 +312,7 @@ type nonceTooHighTxn struct {
 }
 
 // Keep nonce-gapped transactions yielded until execution reaches their nonce.
-// Frame code can advance account nonces through CREATE even when using keyed nonces.
+// Frame code can advance account nonces through CREATE.
 func retryNonceTooHighTransactions(nonceTooHigh map[accounts.Address][]nonceTooHighTxn, yielded mapset.Set[[32]byte], reader state.StateReader) (bool, error) {
 	var retry bool
 	for sender, txns := range nonceTooHigh {
@@ -401,7 +401,6 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 		transaction := transactions[0]
 		transactions = transactions[1:]
 		frame, isFrame := transaction.Unwrap().(*types.FrameTransaction)
-		usesLegacyNonce := !isFrame || frame.UsesLegacyNonce()
 		transactionChainId := transaction.GetChainID()
 		if !transactionChainId.IsZero() && transactionChainId.Cmp(chainID) != 0 {
 			badChainId++
@@ -426,17 +425,14 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 				account = *current
 			}
 		}
-		// Execution validates keyed nonces against nonce-manager storage.
-		if usesLegacyNonce {
-			if account.Nonce > transaction.GetNonce() {
-				nonceTooLowCnt++
-				continue
-			}
-			if account.Nonce < transaction.GetNonce() {
-				missedTxs++
-				transactions = append(transactions, transaction)
-				continue
-			}
+		if account.Nonce > transaction.GetNonce() {
+			nonceTooLowCnt++
+			continue
+		}
+		if account.Nonce < transaction.GetNonce() {
+			missedTxs++
+			transactions = append(transactions, transaction)
+			continue
 		}
 		missedTxs = 0
 
@@ -498,10 +494,8 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			}
 			account.Balance.Sub(&account.Balance, want)
 		}
-		if usesLegacyNonce {
-			account.Nonce++
-			senders[senderAddress] = account
-		}
+		account.Nonce++
+		senders[senderAddress] = account
 		filtered = append(filtered, transaction)
 	}
 	logger.Debug("Filtration", "initial", initialCnt, "noSender", noSenderCnt, "noAccount", noAccountCnt, "nonceTooLow", nonceTooLowCnt, "nonceTooHigh", missedTxs, "senderNotEOA", notEOACnt, "feeTooLow", feeTooLowCnt, "overflow", overflowCnt, "balanceTooLow", balanceTooLowCnt, "badChainID", badChainId, "filtered", len(filtered))
