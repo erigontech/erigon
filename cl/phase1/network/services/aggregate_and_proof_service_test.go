@@ -410,6 +410,44 @@ func TestAggregateAndProofSeenAggregatorIsIgnoredBeforeTargetEpochCheck(t *testi
 	require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
 }
 
+func TestAggregateAndProofUnseenAggregatorWithExpiredTargetIsRejected(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	cfg := clparams.MainnetBeaconConfig
+	agg, s := getAggregateAndProofAndState()
+	epoch := agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot / cfg.SlotsPerEpoch
+	service, _ := setupValidAggregateGossipMessage(t, &cfg, agg, s, cfg.GetCurrentStateVersion(epoch))
+	impl := service.(*aggregateAndProofServiceImpl)
+	message := agg.SignedAggregateAndProof.Message
+	impl.seenAggreatorIndexes.add(seenAggregateIndex{epoch: epoch, index: message.AggregatorIndex + 1}, common.Hash{0x81})
+	message.Aggregate.Data.Target.Epoch = epoch - 5
+	agg.ImmediateProcess = true
+
+	err := service.ProcessMessage(context.Background(), nil, agg)
+	require.EqualError(t, err, "invalid target epoch in aggregate and proof")
+}
+
+func TestAggregateAndProofImmediateRetryAfterThePropagationWindowIsIgnored(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	cfg := clparams.MainnetBeaconConfig
+	agg, s := getAggregateAndProofAndState()
+	epoch := agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot / cfg.SlotsPerEpoch
+	service, _ := setupValidAggregateGossipMessage(t, &cfg, agg, s, cfg.GetCurrentStateVersion(epoch))
+	syncedData := service.(*aggregateAndProofServiceImpl).syncedDataManager
+	agg.ImmediateProcess = true
+	require.NoError(t, service.ProcessMessage(context.Background(), nil, agg))
+
+	later, err := s.Copy()
+	require.NoError(t, err)
+	require.NoError(t, later.SetSlot(s.Slot()+2*cfg.SlotsPerEpoch))
+	require.NoError(t, syncedData.OnHeadState(later))
+
+	err = service.ProcessMessage(context.Background(), nil, agg)
+	require.ErrorIs(t, err, ErrIgnore)
+	require.NotErrorIs(t, err, ErrAggregatorAlreadySeen, "an exact retry after the window must not be allowed to publish again")
+}
+
 func TestAggregateAndProofSuccess(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -928,10 +966,10 @@ func TestSeenAggregatorsKeepEveryEpochTheValidationRangeAdmits(t *testing.T) {
 
 	seen.add(seenAggregateIndex{epoch: 15, index: 1}, common.Hash{4})
 	require.Len(t, seen.byEpoch, 2)
-	root, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 8})
-	require.True(t, ok)
-	require.Zero(t, root)
-	seen.add(seenAggregateIndex{epoch: 9, index: 8}, common.Hash{5})
+	_, added := seen.add(seenAggregateIndex{epoch: 9, index: 8}, common.Hash{5})
+	require.False(t, added)
+	_, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 8})
+	require.False(t, ok)
 	require.Len(t, seen.byEpoch, 2)
 }
 
@@ -944,9 +982,10 @@ func TestSeenAggregatorsKeepThreeEpochsOnMainnet(t *testing.T) {
 	require.Zero(t, root)
 	seen.add(seenAggregateIndex{epoch: 12, index: 1}, common.Hash{3})
 	require.Len(t, seen.byEpoch, 2)
-	root, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 7})
-	require.True(t, ok)
-	require.Zero(t, root)
+	_, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 7})
+	require.False(t, ok)
+	_, added := seen.add(seenAggregateIndex{epoch: 9, index: 8}, common.Hash{4})
+	require.False(t, added)
 }
 
 func setValidAggregateSelectionProof(t *testing.T, cfg *clparams.BeaconChainConfig, agg *SignedAggregateAndProofForGossip, s *state.CachingBeaconState) {

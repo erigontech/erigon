@@ -81,14 +81,10 @@ func (s *seenAggregators) expired(epoch uint64) bool {
 	return s.maxEpoch >= s.epochs && epoch <= s.maxEpoch-s.epochs
 }
 
-// peek returns the root recorded for the aggregator and epoch. An epoch older than the kept ones reports as seen with
-// no root.
+// peek returns the root recorded for the aggregator and epoch.
 func (s *seenAggregators) peek(key seenAggregateIndex) (common.Hash, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.expired(key.epoch) {
-		return common.Hash{}, true
-	}
 	root, ok := s.byEpoch[key.epoch][key.index]
 	return root, ok
 }
@@ -305,15 +301,15 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		}
 		committeeIndex = uint64(indices[0])
 	}
-	// [IGNORE] The aggregate is the first valid aggregate received for the aggregator with index aggregate_and_proof.aggregator_index for the epoch aggregate.data.target.epoch
-	seenIndex, aggregateRoot, err := a.checkSeenAggregator(aggregateAndProof)
-	if err != nil {
-		return err
-	}
 	// Checked after the stateless REJECTs above, which come first in the spec's order, and before the epoch range and
 	// the committee.
 	if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot) {
 		return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
+	}
+	// [IGNORE] The aggregate is the first valid aggregate received for the aggregator with index aggregate_and_proof.aggregator_index for the epoch aggregate.data.target.epoch
+	seenIndex, aggregateRoot, err := a.checkSeenAggregator(aggregateAndProof)
+	if err != nil {
+		return err
 	}
 
 	var attestingIndices []uint64
