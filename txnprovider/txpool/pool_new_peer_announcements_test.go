@@ -463,10 +463,14 @@ func TestRecentlyConnectedPeersListsAPeerOnce(t *testing.T) {
 	l.AddPeer(a, gointerfaces.ConvertHashToH512(id))
 	l.AddPeer(b, gointerfaces.ConvertHashToH512(id))
 	l.AddPeer(a, gointerfaces.ConvertHashToH512(id))
-	peers := distinctPeerIDs(l.Take())
+	taken := l.Take()
+	require.Zero(t, l.Len())
+	l.AddPeer(a, gointerfaces.ConvertHashToH512([64]byte{2}))
+	require.Len(t, taken, 2, "a peer listed after Take waits for the next one")
+	require.Equal(t, 1, l.Len())
+	peers := distinctPeerIDs(taken)
 	require.Len(t, peers, 1, "a peer connected through two sentries is taken once")
 	require.Equal(t, id, gointerfaces.ConvertH512ToHash(peers[0]))
-	require.Zero(t, l.Len())
 }
 
 func TestPeersDoNotWaitWithoutGossip(t *testing.T) {
