@@ -255,6 +255,8 @@ func (sdc *SharedDomainsCommitmentContext) SetFeed(feed *commitment.Feed) {
 	sdc.feed = feed
 }
 
+func (sdc *SharedDomainsCommitmentContext) HasFeed() bool { return sdc.feed != nil }
+
 func NewSharedDomainsCommitmentContext(sd sd, mode commitment.Mode, tmpDir string, cfg commitment.TrieConfig) *SharedDomainsCommitmentContext {
 	variant := cfg.Variant
 	if variant == "" {
