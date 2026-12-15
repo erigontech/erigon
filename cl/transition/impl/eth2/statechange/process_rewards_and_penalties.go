@@ -136,12 +136,7 @@ func processRewardsAndPenaltiesPostAltair(s abstract.BeaconState, eligibleValida
 		return err
 	}
 
-	for i, index := range eligibleValidators {
-		if err := s.SetValidatorBalance(int(index), balances[i]); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.SetValidatorBalances(eligibleValidators, balances)
 }
 
 // processRewardsAndPenaltiesPhase0 process rewards and penalties for phase0 state.
