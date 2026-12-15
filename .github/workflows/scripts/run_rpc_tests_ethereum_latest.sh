@@ -29,6 +29,12 @@ DISABLED_TEST_LIST=(
    # Re-enable once the reference system runs a version with this fix (new geth release).
    debug_traceBlockByNumber/test_24.json
    debug_traceBlockByNumber/test_30.json # huge JSON response => slow diff
+   # Erigon's default --rpc.gascap is 200M since #27707, so calls without gas start from 200M.
+   # Geth does the same since ethereum/go-ethereum#36372, merged after v1.17.11 and not released yet.
+   # Re-enable once the reference system runs a version with this change (new geth release).
+   debug_traceCall/test_41.json
+   debug_traceCall/test_42.json
+   debug_traceCall/test_43.json
    debug_traceCallMany
    erigon_
    eth_callBundle
