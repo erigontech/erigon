@@ -159,7 +159,7 @@ func TestSimulateV1EmptyFullStateOverrideClearsStorage(t *testing.T) {
 }
 
 // With commitment v3 a removal drops the storage subtree at once, so it is not bounded by the storage size. A state
-// override still is: the wipe holds every storage branch record, and the override costs the caller no gas.
+// override still is: checking it collects every stored slot key, and the override costs the caller no gas.
 func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long-running test")
@@ -283,6 +283,7 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 		Calls:          []ethapi.CallArgs{{From: &testAddr, Gas: &gas, Input: &empty}},
 	}
 	replaced := SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{}}}}
+	replacedWithSlot2 := SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{{31: 2}: {31: 7}}}}}
 	zeroed := SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{{31: 1}: {}, {31: 2}: {31: 9}}}}}
 	kept := SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {StateDiff: &map[common.Hash]common.Hash{{31: 1}: {31: 1}}}}}
 	scenarios := []struct {
@@ -302,6 +303,8 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 		{"changed, deleted, then written", []SimulatedBlock{run(sstore(1, 5)), deleted, run(sstore(2, 7)), read(2)}, 7},
 		{"written after a deletion", []SimulatedBlock{deleted, run(sstore(6, 5)), read(6)}, 5},
 		{"deleted, written, created over", []SimulatedBlock{deleted, run(sstore(8, 4)), createdOver, read(8)}, 0},
+		{"written in two blocks after a deletion", []SimulatedBlock{deleted, run(sstore(2, 7)), run(sstore(3, 9)), read(2)}, 7},
+		{"replaced with a value, then written", []SimulatedBlock{replacedWithSlot2, run(sstore(3, 9)), read(2)}, 7},
 	}
 	storage := map[common.Hash]common.Hash{{31: 1}: {31: 1}, {31: 2}: {31: 2}, {31: 3}: {31: 3}, {31: 6}: {31: 6}, {31: 8}: {31: 8}}
 	results := map[bool]map[string]SimulationResult{}
@@ -430,6 +433,9 @@ func TestSimulateV1RemovalOnAHistoricalBaseWithoutHeadStorage(t *testing.T) {
 				for i := range legacy {
 					require.NotEqual(t, common.Hash{}, legacy[i].StateRoot, "block %d", i)
 					require.Equal(t, legacy[i].StateRoot, v3[i].StateRoot, "block %d", i)
+					for j, c := range v3[i].Calls {
+						require.Equal(t, legacy[i].Calls[j].ReturnData, c.ReturnData, "block %d", i)
+					}
 				}
 				require.Equal(t, common.Hash{31: sc.want}.Hex(), v3[len(v3)-1].Calls[0].ReturnData)
 			})

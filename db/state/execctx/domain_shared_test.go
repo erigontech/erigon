@@ -2854,7 +2854,7 @@ func wipeTestDomains(t *testing.T) (kv.TemporalRwTx, func() *execctx.SharedDomai
 	rwTx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
 	t.Cleanup(rwTx.Rollback)
-	for bn := uint64(0); bn <= 4; bn++ {
+	for bn := uint64(0); bn <= 5; bn++ {
 		require.NoError(t, rawdbv3.TxNums.Append(rwTx, bn, bn))
 	}
 	return rwTx, func() *execctx.SharedDomains {
@@ -2944,4 +2944,10 @@ func TestSharedDomain_InMemStorageWipeOfAPartlyStoredTrie(t *testing.T) {
 	root, err = domains.ComputeCommitment(t.Context(), rwTx, false, 4, 4, "", nil)
 	require.NoError(t, err)
 	require.Equal(t, storageRoot(t, addr, acc, map[common.Hash][]byte{two: {7}}), root, "a write after the wipe")
+
+	three := slot(3)
+	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, composite(addr[:], three[:]), []byte{9}, 5, nil))
+	root, err = domains.ComputeCommitment(t.Context(), rwTx, false, 5, 5, "", nil)
+	require.NoError(t, err)
+	require.Equal(t, storageRoot(t, addr, acc, map[common.Hash][]byte{two: {7}, three: {9}}), root, "a second write after the wipe")
 }
