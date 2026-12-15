@@ -304,7 +304,7 @@ func TestOnNewBlock(t *testing.T) {
 		EXPECT().
 		StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, request *remoteproto.StateChangeRequest, _ ...grpc.CallOption) (remoteproto.KV_StateChangesClient, error) {
-			assert.True(t, request.WithStorage, "frame nonce revalidation needs changed storage slots")
+			assert.True(t, request.WithStorage, "frame validation may read the sender's storage")
 			return stream, nil
 		})
 
@@ -474,7 +474,7 @@ func TestFetchCollectStateChangeTxnsDropsInvalidMissSender(t *testing.T) {
 }
 
 func TestFetchDisconnectParksFrames(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	head := newBlockChangeForAccounts(common.Hash{1}, 0)
 	require.NoError(t, pool.OnNewBlock(ctx, head, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 	frame := framePoolSlot(t, sender, 1, 1)
@@ -635,7 +635,7 @@ func TestFetchRefreshesSupersededSnapshot(t *testing.T) {
 }
 
 func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	initial := newBlockChangeForAccounts(common.Hash{1}, 0)
 	initial.ChangeBatch[0].BlockHeight = 12
 	require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
@@ -997,7 +997,7 @@ func TestFetchStateChangesUseLastTransactionDirection(t *testing.T) {
 			rlps := [][]byte{decodeHex(TxnParseMainnetTests[1].PayloadStr), decodeHex(TxnParseMainnetTests[2].PayloadStr)}
 			if kind != "ordinary" {
 				for i := range rlps {
-					frame := framePoolSlotWithNonce(t, common.Address{1}, uint64(i), 1, 2).Txn.(*types.FrameTransaction)
+					frame := framePoolTransaction(common.Address{1}, uint64(i), 1, 2)
 					if kind == "blob frame" {
 						frame.BlobVersionedHashes = []common.Hash{{1}}
 					}
@@ -1115,13 +1115,9 @@ func (ms *MockSentry) PeerEvents(_ *sentryproto.PeerEventsRequest, stream sentry
 }
 
 func TestFramePolicyRejectionKeepsOrdinaryTransactions(t *testing.T) {
-	frame := framePoolSlot(t, [20]byte{1}, 1, 2).Txn.(*types.FrameTransaction)
-	frame.Frames[0].Limits.Execution = 150_000
-	require.NoError(t, frame.Validate())
-	var encoded bytes.Buffer
-	require.NoError(t, frame.MarshalBinary(&encoded))
+	frame := framePoolSlotOverValidationLimit(t, common.Address{1})
 	ordinary := tpEncodeTests[1].txns
-	txns := [][]byte{ordinary[0], encoded.Bytes(), ordinary[1]}
+	txns := [][]byte{ordinary[0], frame.Rlp, ordinary[1]}
 
 	for _, id := range []sentryproto.MessageId{sentryproto.MessageId_TRANSACTIONS_66, sentryproto.MessageId_POOLED_TRANSACTIONS_66} {
 		t.Run(id.String(), func(t *testing.T) {
@@ -1132,7 +1128,7 @@ func TestFramePolicyRejectionKeepsOrdinaryTransactions(t *testing.T) {
 			pool := NewMockPool(ctrl)
 			pool.EXPECT().Started().Return(true)
 			pool.EXPECT().IdHashKnown(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
-			pool.EXPECT().RejectFramePrefix(crypto.Keccak256Hash(encoded.Bytes()))
+			pool.EXPECT().RejectFramePrefix(common.Hash(frame.IDHash))
 			pool.EXPECT().AddRemoteTxns(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 				Do(func(_ context.Context, slots TxnSlots, _ PeerID, _ sentryproto.SentryClient) {
 					require.Len(t, slots.Txns, len(ordinary))
@@ -1160,12 +1156,7 @@ func TestFramePolicyRejectionKeepsOrdinaryTransactions(t *testing.T) {
 func TestFramePolicyRejectionDeduplicatesGossip(t *testing.T) {
 	ctx, pool, poolDB, _ := newTestPool(t)
 	pool.started.Store(true)
-	frame := framePoolSlot(t, [20]byte{1}, 1, 2).Txn.(*types.FrameTransaction)
-	frame.Frames[0].Limits.Execution = 150_000
-	require.NoError(t, frame.Validate())
-	var encoded bytes.Buffer
-	require.NoError(t, frame.MarshalBinary(&encoded))
-	hash := crypto.Keccak256Hash(encoded.Bytes())
+	frame := framePoolSlotOverValidationLimit(t, common.Address{1})
 	ctrl := gomock.NewController(t)
 	sentry := sentryproto.NewMockSentryServer(ctrl)
 	sentry.EXPECT().PenalizePeer(gomock.Any(), gomock.Any()).Times(0)
@@ -1185,17 +1176,17 @@ func TestFramePolicyRejectionDeduplicatesGossip(t *testing.T) {
 	announce := func() {
 		t.Helper()
 		require.NoError(t, fetch.handleInboundMessageWithTx(ctx, tx, &sentryproto.InboundMessage{
-			Id: sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_66, Data: EncodeHashes(hash[:], nil), PeerId: peerID,
+			Id: sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_66, Data: EncodeHashes(frame.IDHash[:], nil), PeerId: peerID,
 		}, client))
 	}
 	announce()
 	require.Equal(t, 1, requests)
 	require.NoError(t, fetch.handleInboundMessageWithTx(ctx, tx, &sentryproto.InboundMessage{
-		Id: sentryproto.MessageId_POOLED_TRANSACTIONS_66, Data: EncodePooledTransactions66([][]byte{encoded.Bytes()}, 1, nil), PeerId: peerID,
+		Id: sentryproto.MessageId_POOLED_TRANSACTIONS_66, Data: EncodePooledTransactions66([][]byte{frame.Rlp}, 1, nil), PeerId: peerID,
 	}, client))
 	announce()
 	buf := make([]byte, 128)
-	n := encodeAnnouncements([]byte{FrameTxnType}, []uint32{uint32(encoded.Len())}, hash[:], buf)
+	n := encodeAnnouncements([]byte{FrameTxnType}, []uint32{frame.Size}, frame.IDHash[:], buf)
 	require.NoError(t, fetch.handleInboundMessageWithTx(ctx, tx, &sentryproto.InboundMessage{
 		Id: sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68, Data: buf[:n], PeerId: peerID,
 	}, client))
@@ -1204,7 +1195,7 @@ func TestFramePolicyRejectionDeduplicatesGossip(t *testing.T) {
 }
 
 func TestFrameSignerLimitRejectionCache(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	pool.chainID.SetUint64(1)
 	backend := pool.ethBackend.(*frameValidationBackend)
 	backend.balance = 100_000_000
@@ -1313,10 +1304,7 @@ func TestPenalizePeerForMalformedMessages(t *testing.T) {
 	for i := range oversizedTxns {
 		oversizedTxns[i] = txn
 	}
-	frame := framePoolSlot(t, [20]byte{1}, 1, 2).Txn.(*types.FrameTransaction)
-	frame.Signatures = []types.FrameSignature{{Scheme: types.FrameSignatureSecp256k1, Signature: make([]byte, 65)}}
-	var invalidFrame bytes.Buffer
-	require.NoError(t, frame.MarshalBinary(&invalidFrame))
+	invalidFrame := framePoolSlotWithInvalidProof(t, common.Address{1})
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	emptyBlobHashes, err := types.SignTx(&types.BlobTx{
@@ -1344,14 +1332,14 @@ func TestPenalizePeerForMalformedMessages(t *testing.T) {
 			data: []byte{0xff, 0xfe},
 		},
 		{
-			name: "invalid frame signature Transactions66",
+			name: "invalid frame proof Transactions66",
 			id:   sentryproto.MessageId_TRANSACTIONS_66,
-			data: EncodeTransactions([][]byte{invalidFrame.Bytes()}, nil),
+			data: EncodeTransactions([][]byte{invalidFrame.Rlp}, nil),
 		},
 		{
-			name: "invalid frame signature PooledTransactions66",
+			name: "invalid frame proof PooledTransactions66",
 			id:   sentryproto.MessageId_POOLED_TRANSACTIONS_66,
-			data: EncodePooledTransactions66([][]byte{invalidFrame.Bytes()}, 1, nil),
+			data: EncodePooledTransactions66([][]byte{invalidFrame.Rlp}, 1, nil),
 		},
 		{
 			name: "empty blob hashes PooledTransactions66",
@@ -2206,7 +2194,7 @@ func TestFetchSerializesBatchFlushes(t *testing.T) {
 }
 
 func makeWrappedFrameBlobTxnRlp(t *testing.T) []byte {
-	frame := framePoolSlot(t, common.Address{1}, 1, 2).Txn.(*types.FrameTransaction)
+	frame := framePoolTransaction(common.Address{1}, 0, 1, 2)
 	frame.BlobVersionedHashes = []common.Hash{{1}}
 	wrapped := &types.FrameTxWrapper{FrameTransaction: frame, WrapperVersion: 1, Blobs: types.Blobs{{}}, Commitments: types.BlobKzgs{{}}, Proofs: make(types.KZGProofs, 128)}
 	var encoded bytes.Buffer
@@ -2215,7 +2203,7 @@ func makeWrappedFrameBlobTxnRlp(t *testing.T) []byte {
 }
 
 func makeBareFrameBlobTxnRlp(t *testing.T) []byte {
-	frame := framePoolSlot(t, common.Address{1}, 1, 2).Txn.(*types.FrameTransaction)
+	frame := framePoolTransaction(common.Address{1}, 0, 1, 2)
 	frame.BlobVersionedHashes = []common.Hash{{1}}
 	var encoded bytes.Buffer
 	require.NoError(t, frame.MarshalBinary(&encoded))
@@ -2223,23 +2211,20 @@ func makeBareFrameBlobTxnRlp(t *testing.T) []byte {
 }
 
 func TestHasBlobTxnBareFrame(t *testing.T) {
-	frame := framePoolSlot(t, common.Address{1}, 1, 2).Txn.(*types.FrameTransaction)
-	frame.BlobVersionedHashes = nil
-	var plain bytes.Buffer
-	require.NoError(t, frame.MarshalBinary(&plain))
-	require.False(t, hasBlobTxn(EncodeTransactions([][]byte{plain.Bytes()}, nil)))
+	plain := framePoolSlot(t, common.Address{1}, 1, 2)
+	require.False(t, hasBlobTxn(EncodeTransactions([][]byte{plain.Rlp}, nil)))
 	require.True(t, hasBlobTxn(EncodeTransactions([][]byte{makeBareFrameBlobTxnRlp(t)}, nil)))
 }
 
 func TestHasBlobTxnBareFrameFieldLimit(t *testing.T) {
 	// A type-6 body of many empty strings followed by a nonempty list is not a
 	// valid frame body; the scan must give up instead of walking every field.
-	body := bytes.Repeat([]byte{0x80}, frameTxnBodyFields)
+	body := bytes.Repeat([]byte{0x80}, types.FrameTxPayloadFields)
 	body = append(body, 0xc1, 0x01)
 	rlpList := func(b []byte) []byte { return append([]byte{0xc0 + byte(len(b))}, b...) }
 	require.False(t, isBlobEnvelope(append([]byte{FrameTxnType}, rlpList(body)...)))
-	// Exactly frameTxnBodyFields fields with a nonempty last list is a blob frame.
-	body = append(bytes.Repeat([]byte{0x80}, frameTxnBodyFields-1), 0xc1, 0x01)
+	// A full frame body with a nonempty final list carries blobs.
+	body = append(bytes.Repeat([]byte{0x80}, types.FrameTxPayloadFields-1), 0xc1, 0x01)
 	require.True(t, isBlobEnvelope(append([]byte{FrameTxnType}, rlpList(body)...)))
 }
 

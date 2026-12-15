@@ -1062,16 +1062,14 @@ func (r *BlockReader) BlockWithSenders(ctx context.Context, tx kv.Getter, hash c
 	return r.blockWithSenders(ctx, tx, hash, blockHeight, false)
 }
 
-// BlockWithSendersAndTxnHashes is BlockWithSenders for callers that read every txn hash: the
-// hashes come from the stored encodings (see types.TxnEncodings) instead of a re-encode per
-// Hash() call.
+// BlockWithSendersAndTxnHashes is BlockWithSenders with the transaction IDs already cached.
 func (r *BlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, senders []common.Address, err error) {
 	return r.blockWithSenders(ctx, tx, hash, blockHeight, true)
 }
 
-// BlockTxnHashes reads a block without decoding its txns: the block holds its header, uncles and
-// withdrawals but no txns, txnHashes are the hashes of the stored txn encodings and size is the
-// encoded size of the whole block. The block is nil when it is not found.
+// BlockTxnHashes returns the block without transactions, their IDs in block order
+// and the encoded size of the whole block. Only frame transactions need decoding
+// to compute their IDs. The block is nil when it is not found.
 func (r *BlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, txnHashes []common.Hash, size uint64, err error) {
 	var encodings *types.TxnEncodings
 	txsLen := 0
@@ -1083,7 +1081,7 @@ func (r *BlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, hash com
 				return err
 			}
 			txsLen += types.TxnLenInBlock(stored)
-			return encodings.Add(binary)
+			return encodings.Add(binary, nil)
 		}
 	})
 	if encodings != nil {
@@ -1398,7 +1396,7 @@ func (r *BlockReader) txsFromSnapshot(baseTxnID uint64, txCount uint32, txsSeg *
 		}
 		txs[i].SetSender(accounts.InternAddress(senders[i]))
 		if txnHashes {
-			return encodings.Add(txRlp)
+			return encodings.Add(txRlp, txs[i])
 		}
 		return nil
 	})
@@ -1539,7 +1537,7 @@ var txnRlpBufPool = sync.Pool{New: func() any { b := make([]byte, 0, 16*1024); r
 // maxPooledTxnRlp bounds what one pooled buffer keeps alive after an outlier transaction.
 const maxPooledTxnRlp = 256 * 1024
 
-// TxnHashByIdxInBlock is TxnByIdxInBlock that hashes the stored encoding instead of decoding it.
+// TxnHashByIdxInBlock returns the ID of the i-th transaction from its stored encoding.
 // txNum must be the txNum of the i-th transaction: for a block in files it alone selects the transaction.
 func (r *BlockReader) TxnHashByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum, txNum uint64, txIdxInBlock int) (common.Hash, bool, error) {
 	var txnRlp []byte
