@@ -392,8 +392,8 @@ func (t *voluntaryExitTestSuite) TestImmediateVerificationIgnoresExitRejectedByR
 	st.ValidatorSet().Set(int(validatorIndex), validator)
 	t.Require().NoError(t.syncedData.OnHeadState(st))
 	t.beaconCfg.FarFutureEpoch = validator.ExitEpoch()
-	// The pool drops the exit while its key stays in recentlySeen, and the service cache no longer
-	// holds it: the Insert is rejected, so the verified exit was not stored.
+	// The pool drops the exit while its key stays in recentlySeen: the Insert is rejected, so the
+	// verified exit was not stored.
 	t.Require().True(t.operationsPool.VoluntaryExitsPool.Insert(validatorIndex, msg.SignedVoluntaryExit))
 	_, loaded := t.operationsPool.VoluntaryExitsPool.Get(validatorIndex)
 	t.Require().True(loaded)
@@ -796,8 +796,18 @@ func (t *voluntaryExitTestSuite) TestExitOfASeenValidatorIsIgnoredAfterManyOther
 	for i := range uint64(16_384) {
 		t.Require().NoError(service.claimExit(validatorIndex + 1 + i))
 	}
-	t.operationsPool.VoluntaryExitsPool.DeleteIfExist(validatorIndex)
+	t.Require().Eventually(func() bool { return t.operationsPool.VoluntaryExitsPool.Has(validatorIndex) }, 5*time.Second, time.Millisecond)
+	t.Require().True(t.operationsPool.VoluntaryExitsPool.DeleteIfExist(validatorIndex))
 
 	t.Require().ErrorIs(service.ProcessMessage(context.Background(), nil, exitAt(2)), ErrIgnore,
 		"a second exit of the validator must be ignored however many other validators exited")
+}
+
+func (t *voluntaryExitTestSuite) TestGossipExitOfAnUnknownValidatorLeavesTheSeenSetEmpty() {
+	service, msg := t.exitAtEpochs(100, 100, 0, 0, math.MaxUint64)
+	msg.ImmediateVerification = false
+	msg.SignedVoluntaryExit.VoluntaryExit.ValidatorIndex = 1 << 20
+
+	t.Require().Error(service.ProcessMessage(context.Background(), nil, msg))
+	t.Require().Empty(service.seen.bits)
 }

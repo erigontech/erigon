@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -416,8 +417,22 @@ func TestBlsToExecutionChangeOfASeenValidatorIsIgnoredAfterManyOtherChanges(t *t
 	for i := range uint64(16_384) {
 		require.NoError(t, service.claimChange(validatorIndex+1+i))
 	}
-	testCtx.operationsPool.BLSToExecutionChangesPool.DeleteIfExist(first.SignedBLSToExecutionChange.Signature)
+	require.Eventually(t, func() bool {
+		return testCtx.operationsPool.BLSToExecutionChangesPool.Has(first.SignedBLSToExecutionChange.Signature)
+	}, 5*time.Second, time.Millisecond)
+	require.True(t, testCtx.operationsPool.BLSToExecutionChangesPool.DeleteIfExist(first.SignedBLSToExecutionChange.Signature))
 
 	require.ErrorIs(t, service.ProcessMessage(context.Background(), nil, second), ErrIgnore,
 		"a second change of the validator must be ignored however many other validators changed")
+}
+
+func TestBlsToExecutionChangeGossipOfAnUnknownValidatorLeavesTheSeenSetEmpty(t *testing.T) {
+	testCtx, st := setupBLSToExecutionChangeTest(t)
+	service := testCtx.service.(*blsToExecutionChangeService)
+	msg := newSignedBLSToExecutionChangeForGossip(1 << 20)
+	msg.ImmediateVerification = false
+	syncHeadState(t, testCtx.syncedData, st)
+
+	require.Error(t, service.ProcessMessage(context.Background(), nil, msg))
+	require.Empty(t, service.seen.bits)
 }
