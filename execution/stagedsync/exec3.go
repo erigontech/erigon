@@ -128,13 +128,10 @@ type execRange struct {
 	maxBlockNum              uint64
 }
 
-// execV3Outcome carries what the stage wrapper needs after the parallel executor
-// returns. applyTx is the live post-exec tx (parallel exec may have rolled the
-// stageloop tx via Flush/CommitAndBegin, leaving the caller's rwTx stale). verdict
-// carries the invalid-block verdict of a healthy run, exhausted its resumable batch
-// boundary; at most one of {error, verdict, exhausted} is set, and the error return
-// carries an operational failure or cancellation, never a verdict. renderExecOutcome
-// converts these back to the stage's error contracts.
+// execV3Outcome carries the parallel executor's result to the stage. applyTx
+// is the live transaction because Flush/CommitAndBegin may have replaced the
+// caller's rwTx. renderExecOutcome checks the error returned by ExecV3 first,
+// then the apply loop's invalid-block verdict, then the resumable batch boundary.
 type execV3Outcome struct {
 	applyTx               kv.TemporalRwTx
 	lastCommittedBlockNum uint64

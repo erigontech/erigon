@@ -889,10 +889,9 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	// Commitment is computed per-block by the calculator. Stage progress
 	// is updated in handleCommitResult when results are consumed.
 
-	// execErr now carries only an operational failure or cancellation — a block
-	// verdict and a resumable boundary ride pe.verdict / pe.exhausted as data. A
-	// concurrent operational failure (incl. a worker drain error joined above)
-	// therefore outranks a recorded verdict at the stage boundary.
+	// Sender recovery can fail before the apply loop receives a block result.
+	// In that case pe.wait() returns an error wrapping rules.ErrInvalidBlock
+	// even when pe.verdict is nil.
 	if execErr != nil {
 		if !errors.Is(execErr, context.Canceled) {
 			if lastHeader != nil {
