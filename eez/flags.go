@@ -146,6 +146,10 @@ var (
 		Usage: "How early a slot's batch must reach L1 before the next L1 block",
 		Value: 100 * time.Millisecond,
 	}
+	ComposeTimeFlag = cli.DurationFlag{
+		Name:  "eez.compose.time",
+		Usage: "Least time from a slot's Sync trigger to its proof start, for composing the Sync block; it adds blocks produced ahead of their timestamps",
+	}
 	SequencerMaxDepthFlag = cli.Uint64Flag{
 		Name:  "eez.sequencer.maxdepth",
 		Usage: "Blocks past the latest settlement at which a steady slot pauses, 0 for no cap; the catch-up that follows ignores it",
@@ -287,7 +291,7 @@ var Flags = []cli.Flag{
 	&EnabledFlag, &L1RPCFlag, &L1KVFlag, &L1BeaconFlag, &L1BlobsFlag, &L1PollFlag, &L1LogChunkFlag, &L1ReorgDepthFlag, &SequencerRPCFlag, &SyncL1OnlyFlag,
 	&P2PListenFlag, &P2PPeersFlag, &SequencerAddressFlag,
 	&ChainFlag, &HTTPPortFlag, &HTTPAPIFlag, &PortFlag, &BootnodesFlag, &StaticPeersFlag, &TrustedPeersFlag,
-	&SequencerFlag, &ProofTimeFlag, &SubmissionSlackFlag, &SequencerMaxDepthFlag, &SequencerFeeRecipientFlag, &SequencerKeyFileFlag,
+	&SequencerFlag, &ProofTimeFlag, &SubmissionSlackFlag, &ComposeTimeFlag, &SequencerMaxDepthFlag, &SequencerFeeRecipientFlag, &SequencerKeyFileFlag,
 	&ComposerFlag, &PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag, &L1BuilderFlag, &L1PriorityFeeFlag,
 	&BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag,
 	&ComposeListenFlag, &ComposeTicketTimeoutFlag, &ComposerSequencerFlag, &ComposerNameFlag, &ComposerFeeRecipientFlag,
@@ -334,8 +338,8 @@ type Config struct {
 
 // SequencerConfig is the configuration of a node's sequencer.
 type SequencerConfig struct {
-	ProofTime, SubmissionSlack time.Duration
-	MaxDepth                   uint64
+	ProofTime, SubmissionSlack, ComposeTime time.Duration
+	MaxDepth                                uint64
 	// FeeRecipient is the produced blocks' beneficiary; zero selects the
 	// chain's fee collector.
 	FeeRecipient common.Address
@@ -642,7 +646,7 @@ func addressFlag(cmd *cli.Command, f *cli.StringFlag) (common.Address, error) {
 // sequencerConfig reads the sequencer flags, nil without --eez.sequencer.
 func sequencerConfig(cmd *cli.Command) (*SequencerConfig, error) {
 	if !cmd.Bool(SequencerFlag.Name) {
-		refused := []cli.Flag{&ProofTimeFlag, &SubmissionSlackFlag, &SequencerMaxDepthFlag, &SequencerFeeRecipientFlag, &SequencerKeyFileFlag}
+		refused := []cli.Flag{&ProofTimeFlag, &SubmissionSlackFlag, &ComposeTimeFlag, &SequencerMaxDepthFlag, &SequencerFeeRecipientFlag, &SequencerKeyFileFlag}
 		if !cmd.IsSet(ComposerSequencerFlag.Name) {
 			refused = append(append(refused, &ComposerFlag), composerFlags...)
 		}
@@ -656,6 +660,7 @@ func sequencerConfig(cmd *cli.Command) (*SequencerConfig, error) {
 	s := &SequencerConfig{
 		ProofTime:       cmd.Duration(ProofTimeFlag.Name),
 		SubmissionSlack: cmd.Duration(SubmissionSlackFlag.Name),
+		ComposeTime:     cmd.Duration(ComposeTimeFlag.Name),
 		MaxDepth:        cmd.Uint64(SequencerMaxDepthFlag.Name),
 	}
 	if s.ProofTime <= 0 {

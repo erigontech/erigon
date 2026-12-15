@@ -170,13 +170,14 @@ func TestConfigFromCLI(t *testing.T) {
 	require.Equal(t, &SequencerConfig{ProofTime: 5 * time.Second, SubmissionSlack: 100 * time.Millisecond, MaxDepth: 64}, cfg.Sequencer)
 	require.NoError(t, cfg.CheckNode())
 	cfg, err = parse(t, "--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.sequencer", "--eez.proof.time=4s",
-		"--eez.submission.slack=1500ms", "--eez.sequencer.maxdepth=0", "--eez.sequencer.feerecipient=0x5fbdb2315678afecb367f032d93f642f64180aa3")
+		"--eez.submission.slack=1500ms", "--eez.compose.time=300ms", "--eez.sequencer.maxdepth=0", "--eez.sequencer.feerecipient=0x5fbdb2315678afecb367f032d93f642f64180aa3")
 	require.NoError(t, err)
-	require.Equal(t, &SequencerConfig{ProofTime: 4 * time.Second, SubmissionSlack: 1500 * time.Millisecond, FeeRecipient: registry}, cfg.Sequencer)
+	require.Equal(t, &SequencerConfig{ProofTime: 4 * time.Second, SubmissionSlack: 1500 * time.Millisecond, ComposeTime: 300 * time.Millisecond, FeeRecipient: registry}, cfg.Sequencer)
 	for _, args := range [][]string{
 		{"--eez.enabled", "--eez.sequencer"},
 		{"--eez.enabled", "--eez.proof.time=5s"},
 		{"--eez.enabled", "--eez.sequencer.maxdepth=8"},
+		{"--eez.enabled", "--eez.compose.time=300ms"},
 		{"--eez.enabled", "--eez.sequencer", "--eez.proof.time=5s", "--eez.sequencer.feerecipient=0x12"},
 	} {
 		_, err := parse(t, args...)

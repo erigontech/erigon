@@ -322,10 +322,11 @@ func daBudget(cfg *eez.SequencerConfig, k uint64) int {
 
 func sequencerTiming(l2 *config.L2Config, cfg *eez.SequencerConfig) sequencer.Timing {
 	return sequencer.Timing{
-		L1:    time.Duration(l2.L1BlockTime) * time.Second,
-		L2:    time.Duration(l2.BlockInterval) * time.Second,
-		Proof: cfg.ProofTime,
-		Slack: cfg.SubmissionSlack,
+		L1:          time.Duration(l2.L1BlockTime) * time.Second,
+		L2:          time.Duration(l2.BlockInterval) * time.Second,
+		Proof:       cfg.ProofTime,
+		Slack:       cfg.SubmissionSlack,
+		ComposeTime: cfg.ComposeTime,
 	}
 }
 
@@ -343,7 +344,7 @@ func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.
 	if composesEffects(c) {
 		// With too little time, no rich Sync ticket is issued at any slot.
 		if err := timing.CheckSyncComposeTime(); err != nil {
-			return nil, nil, fmt.Errorf("%w: --%s and --%s: %w", eez.ErrConfig, eez.ProofTimeFlag.Name, eez.SubmissionSlackFlag.Name, err)
+			return nil, nil, fmt.Errorf("%w: --%s, --%s and --%s: %w", eez.ErrConfig, eez.ProofTimeFlag.Name, eez.SubmissionSlackFlag.Name, eez.ComposeTimeFlag.Name, err)
 		}
 	}
 	node, err := l1.DialRPC(ctx, c.L1, logger)
@@ -978,7 +979,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 	if seq != nil {
 		n.RegisterLifecycle(seq)
 		logger.Info("[eez] sequencer mode", "feeRecipient", cfg.Sequencer.FeeRecipient, "proofTime", cfg.Sequencer.ProofTime,
-			"submissionSlack", cfg.Sequencer.SubmissionSlack, "maxDepth", cfg.Sequencer.MaxDepth)
+			"submissionSlack", cfg.Sequencer.SubmissionSlack, "composeTime", cfg.Sequencer.ComposeTime, "maxDepth", cfg.Sequencer.MaxDepth)
 	}
 	logger.Info("[eez] follower mode", "chaindata", dirs.Chaindata, "l1", l1Source(cfg), "l1Only", l1Only)
 	switch {
