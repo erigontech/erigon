@@ -341,6 +341,7 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 						require.NotEqual(t, common.Hash{}, legacy[i].StateRoot, "block %d", i)
 						require.Equal(t, legacy[i].StateRoot, v3[i].StateRoot, "block %d", i)
 						for j, c := range v3[i].Calls {
+							require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(legacy[i].Calls[j].Status), "block %d: %v", i, legacy[i].Calls[j].Error)
 							require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(c.Status), "block %d: %v", i, c.Error)
 							require.Equal(t, legacy[i].Calls[j].ReturnData, c.ReturnData, "block %d", i)
 						}
@@ -371,21 +372,28 @@ func TestSimulateV1RemovalOnAHistoricalBaseWithoutHeadStorage(t *testing.T) {
 			Calls: []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
 		}
 	}
-	deleted := SimulatedBlock{
-		StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty, Balance: &noBalancePtr}},
-		Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
+	deleted := func() SimulatedBlock {
+		return SimulatedBlock{
+			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty, Balance: &noBalancePtr}},
+			Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
+		}
 	}
-	written := SimulatedBlock{
-		StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: code(byte(vm.PUSH1), 7, byte(vm.PUSH1), 2, byte(vm.SSTORE), byte(vm.STOP))}},
-		Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
+	written := func() SimulatedBlock {
+		return SimulatedBlock{
+			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: code(byte(vm.PUSH1), 7, byte(vm.PUSH1), 2, byte(vm.SSTORE), byte(vm.STOP))}},
+			Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
+		}
 	}
-	scenarios := []struct {
+	type scenario struct {
 		name   string
 		blocks []SimulatedBlock
 		want   byte
-	}{
-		{"deleted", []SimulatedBlock{deleted, read(1)}, 0},
-		{"written after a deletion", []SimulatedBlock{deleted, written, read(2)}, 7},
+	}
+	scenarios := func() []scenario {
+		return []scenario{
+			{"deleted", []SimulatedBlock{deleted(), read(1)}, 0},
+			{"written after a deletion", []SimulatedBlock{deleted(), written(), read(2)}, 7},
+		}
 	}
 	clearSlots := []byte{byte(vm.PUSH1), 0, byte(vm.PUSH1), 1, byte(vm.SSTORE), byte(vm.PUSH1), 0, byte(vm.PUSH1), 2, byte(vm.SSTORE), byte(vm.STOP)}
 	results := map[bool]map[string]SimulationResult{}
@@ -415,7 +423,7 @@ func TestSimulateV1RemovalOnAHistoricalBaseWithoutHeadStorage(t *testing.T) {
 				head, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{read(1)}}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
 				require.NoError(t, err)
 				require.Equal(t, common.Hash{}.Hex(), head[0].Calls[0].ReturnData, "the head block clears the storage")
-				for _, sc := range scenarios {
+				for _, sc := range scenarios() {
 					name := fmt.Sprintf("%s/commitment_history_%t", sc.name, history)
 					result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: sc.blocks}, rpc.BlockNumberOrHashWithNumber(0))
 					require.NoError(t, err, "%s v3=%v", name, v3)
@@ -424,7 +432,7 @@ func TestSimulateV1RemovalOnAHistoricalBaseWithoutHeadStorage(t *testing.T) {
 			}()
 		}
 	}
-	for _, sc := range scenarios {
+	for _, sc := range scenarios() {
 		for _, history := range []bool{false, true} {
 			name := fmt.Sprintf("%s/commitment_history_%t", sc.name, history)
 			t.Run(name, func(t *testing.T) {
