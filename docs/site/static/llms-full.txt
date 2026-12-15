@@ -5689,7 +5689,7 @@ An object mapping each requested address to an array of 32-byte values, in the s
 
 Both methods return an account in one call. Each takes an address and an optional block number, block hash or tag, which defaults to `"latest"`.
 
-`eth_getAccountInfo` returns the `balance`, `nonce` and `code` of the account, the same values as `eth_getBalance`, `eth_getTransactionCount` and `eth_getCode`. An account that does not exist returns `{"balance":"0x0","nonce":"0x0","code":"0x"}`. It serves every block whose state history the node keeps, like those methods.
+`eth_getAccountInfo` returns the `balance`, `nonce` and `code` of the account, the same values as `eth_getBalance`, `eth_getTransactionCount` and `eth_getCode`. For `pending` it returns the latest state, as `eth_getBalance` does, so its nonce does not count transactions in the txpool, unlike `eth_getTransactionCount`. An account that does not exist returns `{"balance":"0x0","nonce":"0x0","code":"0x"}`. It serves every block whose state history the node keeps, like those methods.
 
 `eth_getAccount` returns the `balance`, `nonce`, `codeHash` and `storageRoot` of the account, or `null` if the account does not exist. The storage root is kept only in the commitment trie, so `eth_getAccount` reads the account as `eth_getProof` does and has the same limits: without commitment history it serves only the latest executed block and returns `4444` for older blocks, it does not support `pending`, and a remote RPC daemon needs `--datadir`.
 
