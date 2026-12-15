@@ -351,3 +351,30 @@ func TestUncertifiedClientsShareWarnings(t *testing.T) {
 		}
 	}
 }
+
+// TestUnboundFramesAfterARefusedOpener: frames sent unbound after a Begin,
+// Resume or Rewind the attester refused are refused as such, and do not
+// count toward the client's malformed requests.
+func TestUnboundFramesAfterARefusedOpener(t *testing.T) {
+	w := loadWindow(t, "native-devnet-mixed-210")
+	admission := DefaultAdmission
+	admission.Malformed = 2
+	client := dialProver(t, listenUnder(t, newService(t, w, DefaultLimits), admission))
+	s, err := client.ProveStream(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, s.Send(w.begin(t)))
+	ready, err := s.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, ready.GetReady())
+	rewind := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: ready.Epoch, RequestId: 2, Kind: &provepb.ClientFrame_Rewind{Rewind: &provepb.Rewind{AncestorHash: make([]byte, 32)}}}
+	require.NoError(t, s.Send(rewind))
+	f, err := s.Recv()
+	require.NoError(t, err)
+	require.Equal(t, int32(codes.FailedPrecondition), f.GetRejected().GetCode())
+	for i := range 3 {
+		require.NoError(t, s.Send(&provepb.ClientFrame{RequestId: uint64(3 + i), Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(0)}}}))
+		f, err := s.Recv()
+		require.NoError(t, err, "frame %d", i)
+		require.Equal(t, int32(codes.InvalidArgument), f.GetRejected().GetCode(), "frame %d", i)
+	}
+}

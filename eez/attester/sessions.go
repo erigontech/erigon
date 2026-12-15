@@ -357,18 +357,26 @@ func (a *attachment) hold(sess *session) bool {
 	return true
 }
 
-// take binds the stream to session id if its client owns it and target
-// holds, fencing the stream bound before, and returns the session's tip: a
-// checkpoint, the anchor or a validated block, which drops the blocks after
-// it; an expected tip, which must be the tip (control-RPC SPEC §4).
-// resumeTarget is the target of a Resume: none, a checkpoint or an
-// expected tip, at number and hash.
+// resumeTarget is the target of a Resume at number and hash: none, its zero
+// kind, a checkpoint or an expected tip (control-RPC SPEC §4).
 type resumeTarget struct {
-	checkpoint, expectedTip bool
-	number                  uint64
-	hash                    common.Hash
+	kind   targetKind
+	number uint64
+	hash   common.Hash
 }
 
+type targetKind uint8
+
+const (
+	// toCheckpoint resumes at the anchor or a validated block, dropping the
+	// blocks after it.
+	toCheckpoint targetKind = iota + 1
+	// atExpectedTip resumes only at that tip.
+	atExpectedTip
+)
+
+// take binds the stream to session id if its client owns it and target
+// holds, fencing the stream bound before, and returns the session's tip.
 func (a *attachment) take(id common.Hash, target resumeTarget) (tip uint64, hash common.Hash, err error) {
 	s := a.svc
 	s.mu.Lock()
@@ -379,18 +387,18 @@ func (a *attachment) take(id common.Hash, target resumeTarget) (tip uint64, hash
 	}
 	// A target that does not hold leaves the stream bound before attached.
 	tip, hash, _ = sess.tip()
-	switch {
-	case target.checkpoint:
+	switch target.kind {
+	case toCheckpoint:
 		if n, ok := sess.find(target.hash); !ok || n != target.number {
 			return 0, common.Hash{}, expect(codes.FailedPrecondition, "checkpoint %d (%x) is not retained", target.number, target.hash)
 		}
-	case target.expectedTip:
+	case atExpectedTip:
 		if tip != target.number || hash != target.hash {
 			return 0, common.Hash{}, expect(codes.FailedPrecondition, "the tip is %d (%x), not %d (%x)", tip, hash, target.number, target.hash)
 		}
 	}
 	sess.attach(a)
-	if target.checkpoint {
+	if target.kind == toCheckpoint {
 		sess.drop(target.number)
 	}
 	tip, hash, _ = sess.tip()

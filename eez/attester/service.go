@@ -304,13 +304,36 @@ type attachment struct {
 	client *admitted
 	sess   *session
 	epoch  uint64
-	// early admits Block and Finalize frames without the binding, sent
-	// before the client read the Ready of the Begin, targeted Resume or
-	// Rewind that bound the stream, until its first bound frame or control
-	// (control-RPC SPEC §4). opened tells a stream that sent Begin or Resume.
-	early, opened bool
+	// opener is the outcome of the stream's last Begin, Resume or Rewind,
+	// until a frame carries the binding: Block and Finalize frames the
+	// client sent before reading its Ready come unbound (control-RPC SPEC
+	// §4).
+	opener opening
 	// progress counts the stream's bindings and newly validated blocks.
 	progress int
+}
+
+// opening is the outcome of a stream's last Begin, Resume or Rewind.
+type opening uint8
+
+const (
+	// noOpening: none, or a frame has carried the binding since.
+	noOpening opening = iota
+	// opened binds the unbound frames that follow: after Begin, a targeted
+	// Resume or Rewind.
+	opened
+	// refusedOpening refuses them, as the client's misfortune, not its
+	// fault.
+	refusedOpening
+)
+
+// openingOf is the opening a Begin, targeted Resume or Rewind answered by
+// reply leaves.
+func openingOf(reply *provepb.ServerFrame) opening {
+	if reply.GetReady() != nil {
+		return opened
+	}
+	return refusedOpening
 }
 
 // unbound reports whether f is a Block or Finalize sent before the client
@@ -337,25 +360,29 @@ func (a *attachment) handle(ctx context.Context, f *provepb.ClientFrame) (*prove
 	if a.sess == nil {
 		switch f.GetKind().(type) {
 		case *provepb.ClientFrame_Begin:
-			a.opened = true
-			return a.begin(f, f.GetBegin()), false
+			reply := a.begin(f, f.GetBegin())
+			a.opener = openingOf(reply)
+			return reply, false
 		case *provepb.ClientFrame_Resume:
-			a.opened = true
-			return a.resume(f), false
+			reply := a.resume(f)
+			a.opener = openingOf(reply)
+			if f.GetResume().GetTarget() == nil && a.opener == opened {
+				// Its client waits for Ready to learn the tip.
+				a.opener = noOpening
+			}
+			return reply, false
 		}
-		if a.opened && unbound(f) {
-			// Sent ahead of an opener that failed.
-			return a.reject(f, false, refuse(codes.InvalidArgument, "no session to bind the frame to")), false
-		}
-		return a.reject(f, false, foreign(f, "the first frame must be Begin or Resume")), false
-	}
-	if f.GetBegin() != nil || f.GetResume() != nil {
+	} else if f.GetBegin() != nil || f.GetResume() != nil {
 		return a.reject(f, false, malformed("the stream already has a session")), false
 	}
 	switch {
-	case a.owns(f):
-		a.early = false
-	case !a.early || !unbound(f):
+	case a.sess != nil && a.owns(f):
+		a.opener = noOpening
+	case unbound(f) && a.opener == refusedOpening:
+		return a.reject(f, false, refuse(codes.InvalidArgument, "no binding: the frame's Begin, Resume or Rewind was refused")), false
+	case a.sess == nil:
+		return a.reject(f, false, foreign(f, "the first frame must be Begin or Resume")), false
+	case !unbound(f) || a.opener != opened:
 		return a.reject(f, false, foreign(f, "not this stream's session")), false
 	}
 	if err := a.current(); err != nil {
@@ -368,7 +395,7 @@ func (a *attachment) handle(ctx context.Context, f *provepb.ClientFrame) (*prove
 		return a.finalize(ctx, f, k.Finalize)
 	case *provepb.ClientFrame_Rewind:
 		reply := a.rewind(f, k.Rewind)
-		a.early = reply.GetReady() != nil
+		a.opener = openingOf(reply)
 		return reply, false
 	case *provepb.ClientFrame_Cancel:
 		return a.cancel(f)
@@ -411,7 +438,6 @@ func (a *attachment) begin(f *provepb.ClientFrame, b *provepb.Begin) *provepb.Se
 		return a.reject(f, false, expect(codes.ResourceExhausted, "%d sessions, each bound to a stream", s.limits.Sessions))
 	}
 	a.progress++
-	a.early = true
 	s.logger.Debug("[eez] session begun", "event", "eez.proof_signer.session_begun", "client", a.client.name(), "session", sess.id, "anchor", b.GetAnchorNumber())
 	return a.reply(f, &provepb.ServerFrame_Ready{Ready: &provepb.Ready{ValidatedThrough: b.GetAnchorNumber(), ValidatedHash: b.GetAnchorHash()}})
 }
@@ -423,13 +449,13 @@ func (a *attachment) resume(f *provepb.ClientFrame) *provepb.ServerFrame {
 	if len(f.GetSessionId()) != length.Hash || f.GetEpoch() != 0 {
 		return a.reject(f, false, malformed("Resume names a session, at epoch zero"))
 	}
-	r := f.GetResume()
 	var target resumeTarget
-	at := r.GetCheckpoint()
-	if at != nil {
-		target.checkpoint = true
-	} else if at = r.GetExpectedTip(); at != nil {
-		target.expectedTip = true
+	var at *provepb.Ready
+	switch t := f.GetResume().GetTarget().(type) {
+	case *provepb.Resume_Checkpoint:
+		target.kind, at = toCheckpoint, t.Checkpoint
+	case *provepb.Resume_ExpectedTip:
+		target.kind, at = atExpectedTip, t.ExpectedTip
 	}
 	if at != nil {
 		if len(at.GetValidatedHash()) != length.Hash {
@@ -441,7 +467,6 @@ func (a *attachment) resume(f *provepb.ClientFrame) *provepb.ServerFrame {
 	if err != nil {
 		return a.reject(f, false, err)
 	}
-	a.early = at != nil
 	a.progress++
 	a.svc.logger.Debug("[eez] session resumed", "event", "eez.proof_signer.session_resumed", "client", a.client.name(), "session", a.sess.id, "epoch", a.epoch, "tip", tip)
 	return a.reply(f, &provepb.ServerFrame_Ready{Ready: &provepb.Ready{ValidatedThrough: tip, ValidatedHash: hash[:]}})
