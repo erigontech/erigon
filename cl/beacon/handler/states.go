@@ -506,8 +506,7 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read block slot: %x", blockRoot))
 	}
 
-	next, err := a.nextSyncCommitteeRequested(r, *slot)
-	if err != nil {
+	if err := a.requireSyncCommittee(*slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
 		return nil, err
 	}
 
@@ -534,6 +533,10 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 		}
 	}
 	// Now fetch the data we need
+	next, err := a.nextSyncCommitteeRequested(r, *slot)
+	if err != nil {
+		return nil, err
+	}
 	committee := currentSyncCommittee
 	if next {
 		committee = nextSyncCommittee
@@ -553,6 +556,9 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 }
 
 func (a *ApiHandler) syncCommitteesAtEmptySlot(ctx context.Context, tx kv.Tx, r *http.Request, empty *emptySlot) (*beaconhttp.BeaconResponse, error) {
+	if err := a.requireSyncCommittee(empty.slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
+		return nil, err
+	}
 	next, err := a.nextSyncCommitteeRequested(r, empty.slot)
 	if err != nil {
 		return nil, err
@@ -575,9 +581,6 @@ func (a *ApiHandler) syncCommitteesAtEmptySlot(ctx context.Context, tx kv.Tx, r 
 // nextSyncCommitteeRequested reports whether the epoch of the request is in the
 // sync committee period after the one of a state at stateSlot.
 func (a *ApiHandler) nextSyncCommitteeRequested(r *http.Request, stateSlot uint64) (bool, error) {
-	if err := a.requireSyncCommittee(stateSlot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
-		return false, err
-	}
 	queryEpoch, err := beaconhttp.Uint64FromQueryParams(r, "epoch")
 	if err != nil || queryEpoch == nil {
 		return false, err
