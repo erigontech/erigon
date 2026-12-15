@@ -1054,6 +1054,78 @@ func TestSendBeaconBlocksByRangeReqRejectsForkSchemaSlotMismatch(t *testing.T) {
 	require.Equal(t, []uint64{communication.MaxWireResponseBytes(int(clparams.MaxPayloadSize), 1)}, sentinel.maxResponseBytes)
 }
 
+func TestBeaconBlocksByRangeResponseSlots(t *testing.T) {
+	client, digest := testClient(t, clparams.FuluVersion)
+	start := client.beaconConfig.FuluForkEpoch*client.beaconConfig.SlotsPerEpoch + 1
+	const count = 3
+	for _, tc := range []struct {
+		name    string
+		start   uint64
+		slots   []uint64
+		wantErr string
+	}{
+		{name: "before start", start: start, slots: []uint64{start - 1}, wantErr: "outside requested range"},
+		{name: "at exclusive end", start: start, slots: []uint64{start, start + count}, wantErr: "outside requested range"},
+		{name: "duplicate slot", start: start, slots: []uint64{start, start + 1, start + 1}, wantErr: "slots not strictly increasing"},
+		{name: "descending slots", start: start, slots: []uint64{start, start + 2, start + 1}, wantErr: "slots not strictly increasing"},
+		{name: "skipped slot", start: start, slots: []uint64{start, start + count - 1}},
+		{name: "last representable slot", start: math.MaxUint64 - 2, slots: []uint64{math.MaxUint64}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var response bytes.Buffer
+			for i, slot := range tc.slots {
+				if i > 0 {
+					require.NoError(t, response.WriteByte(0))
+				}
+				block := cltypes.NewSignedBeaconBlock(client.beaconConfig, clparams.FuluVersion)
+				block.Block.Slot = slot
+				require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
+			}
+			sentinel := &blockResponseSentinel{response: response.Bytes()}
+			client.sentinel = sentinel
+			blocks, peer, err := client.SendBeaconBlocksByRangeReq(t.Context(), tc.start, count)
+			require.Equal(t, "malicious-peer", peer)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.Len(t, blocks, len(tc.slots))
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidResponse)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Nil(t, blocks)
+			require.Equal(t, peer, sentinel.softBannedPeer)
+			require.Empty(t, sentinel.bannedPeer)
+		})
+	}
+}
+
+func TestBeaconBlocksByRootResponseAllowsAnySlotOrder(t *testing.T) {
+	client, digest := testClient(t, clparams.FuluVersion)
+	start := client.beaconConfig.FuluForkEpoch * client.beaconConfig.SlotsPerEpoch
+	slots := []uint64{start + 1, start}
+	roots := make([][32]byte, len(slots))
+	var response bytes.Buffer
+	for i, slot := range slots {
+		if i > 0 {
+			require.NoError(t, response.WriteByte(0))
+		}
+		block := cltypes.NewSignedBeaconBlock(client.beaconConfig, clparams.FuluVersion)
+		block.Block.Slot = slot
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		roots[i] = root
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
+	}
+	sentinel := &blockResponseSentinel{response: response.Bytes()}
+	client.sentinel = sentinel
+	blocks, _, err := client.SendBeaconBlocksByRootReq(t.Context(), roots)
+	require.NoError(t, err)
+	require.Len(t, blocks, len(slots))
+	require.Equal(t, slots[0], blocks[0].Block.Slot)
+	require.Equal(t, slots[1], blocks[1].Block.Slot)
+	require.Empty(t, sentinel.softBannedPeer)
+}
+
 func TestSendBeaconBlocksByRangeReqRejectsDanglingResponseCodeWithoutPartialResult(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.InitializeForkSchedule()
@@ -1158,6 +1230,19 @@ func TestSendBeaconBlocksByRangeReqToPeerUsesThatPeer(t *testing.T) {
 		require.ErrorIs(t, err, errBlockForkSchemaSlotMismatch)
 		require.Nil(t, blocks)
 		require.Equal(t, "directed-peer", sentinel.softBannedPeer)
+	})
+
+	t.Run("uses the peer-count grace for an out-of-range block", func(t *testing.T) {
+		var response bytes.Buffer
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, fuluBlock, fuluDigest[:]...))
+		client, sentinel := newClient(response.Bytes())
+
+		blocks, err := client.SendBeaconBlocksByRangeReqToPeer(t.Context(), "directed-peer", slot+1, 1)
+
+		require.ErrorIs(t, err, ErrInvalidResponse)
+		require.Nil(t, blocks)
+		require.Equal(t, "directed-peer", sentinel.softBannedPeer)
+		require.Empty(t, sentinel.bannedPeer)
 	})
 
 	t.Run("rejects more chunks than requested", func(t *testing.T) {
