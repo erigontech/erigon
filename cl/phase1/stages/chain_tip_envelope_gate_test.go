@@ -18,6 +18,7 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	das_mock_services "github.com/erigontech/erigon/cl/das/mock_services"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -68,7 +69,12 @@ type envelopeGateFixture struct {
 
 func newEnvelopeGateFixture(t *testing.T, currentState bool) *envelopeGateFixture {
 	t.Helper()
-	cfg, graph, parentRoot, full, empty, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+	return newEnvelopeGateFixtureWithBlob(t, currentState, false)
+}
+
+func newEnvelopeGateFixtureWithBlob(t *testing.T, currentState, withBlob bool) *envelopeGateFixture {
+	t.Helper()
+	cfg, graph, parentRoot, full, empty, _ := newChainTipBatchFixtureWithBlob(t, execution_client.PayloadStatusValidated, false, withBlob)
 	f := &envelopeGateFixture{
 		cfg: cfg, graph: graph, parentRoot: parentRoot, parent: graph.parents[parentRoot],
 		full: full, empty: empty, envelope: graph.envelopes[parentRoot], key: testProposerKey(t),
@@ -218,17 +224,18 @@ func TestChildProposerSignatureChecksExpectedProposer(t *testing.T) {
 // be checked gets the short fetch budget, and one with an invalid signature ends the gap.
 func TestChainTipGapDownloadPartRecoversTheForkParentEnvelope(t *testing.T) {
 	for _, tc := range []struct {
-		name                         string
-		signed, currentState, stored bool
-		fetched, short, invalid      bool
+		name                                   string
+		signed, currentState, stored, withBlob bool
+		fetched, short, invalid                bool
 	}{
 		{name: "signed", signed: true, currentState: true, fetched: true},
+		{name: "column data not available", signed: true, currentState: true, withBlob: true, fetched: true},
 		{name: "signature not checkable", signed: true, fetched: true, short: true},
 		{name: "unsigned", currentState: true, invalid: true},
 		{name: "stored without a verdict", signed: true, currentState: true, stored: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newEnvelopeGateFixture(t, tc.currentState)
+			f := newEnvelopeGateFixtureWithBlob(t, tc.currentState, tc.withBlob)
 			if tc.signed {
 				f.sign(t, f.full)
 			}
@@ -241,6 +248,12 @@ func TestChainTipGapDownloadPartRecoversTheForkParentEnvelope(t *testing.T) {
 			f.cfg.ethClock = clock
 			gap := &chainTipGap{parent: common.Hash{1}, slot: slot + 10, fork: f.full, next: slot - 1}
 			f.cfg.chainTipGap = gap
+			if tc.fetched {
+				// The envelope is applied without its columns, so they are backfilled.
+				peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
+				peerDas.EXPECT().BackfillCustodyColumns(f.parent.Block.Slot, f.parent.Block.Slot).Times(1)
+				f.cfg.peerDas = peerDas
+			}
 			if tc.fetched {
 				failed, cancel := context.WithCancel(t.Context())
 				cancel()

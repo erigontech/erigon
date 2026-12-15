@@ -578,8 +578,9 @@ func forkParentEnvelopeMissing(cfg *Cfg, fork *cltypes.SignedBeaconBlock) bool {
 	return len(roots) > 0
 }
 
-// recoverForkParentEnvelope fetches the envelope of the fork block's parent while it is missing. A fork block whose
-// proposer signature cannot be checked gets the short fetch budget. It returns errUnexpectedProposerSignature for an
+// recoverForkParentEnvelope fetches the envelope of the fork block's parent while it is missing. Like the other parent
+// envelopes of a batch, it is applied without the blob data check, and the parent's custody columns are backfilled. A
+// fork block whose proposer signature cannot be checked gets the short fetch budget. It returns errUnexpectedProposerSignature for an
 // invalid signature, and errForkParentEnvelopeMissing if the envelope is still missing.
 func recoverForkParentEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock) error {
 	if !forkParentEnvelopeMissing(cfg, fork) {
@@ -596,9 +597,12 @@ func recoverForkParentEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.Sign
 		fetchCtx, cancel = context.WithTimeout(ctx, uncheckedEnvelopeFetchBudget(cfg))
 		defer cancel()
 	}
-	fetchAndApplyEnvelopes(fetchCtx, ctx, cfg, roots)
+	fetchAndApplyEnvelopes(fetchCtx, ctx, cfg, roots, false)
 	if forkParentEnvelopeMissing(cfg, fork) {
 		return errForkParentEnvelopeMissing
+	}
+	if parent, ok := cfg.forkChoice.GetBlock(common.Hash(fork.Block.ParentRoot)); ok && cfg.peerDas != nil {
+		cfg.peerDas.BackfillCustodyColumns(parent.Block.Slot, parent.Block.Slot)
 	}
 	return nil
 }
@@ -851,14 +855,14 @@ func (s *importedSlots) requestCustodyBackfill(cfg *Cfg) {
 }
 
 // fetchAndApplyEnvelopes fetches missing execution payload envelopes from peers within fetchCtx and applies them.
-func fetchAndApplyEnvelopes(fetchCtx, ctx context.Context, cfg *Cfg, roots [][32]byte) {
+func fetchAndApplyEnvelopes(fetchCtx, ctx context.Context, cfg *Cfg, roots [][32]byte, checkBlobData bool) {
 	envelopes, err := network.RequestEnvelopesFrantically(fetchCtx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), nil)
 	if err != nil {
 		log.Debug("[chainTipSync] failed to request GLOAS envelopes", "err", err)
 		return
 	}
 	for _, env := range envelopes {
-		if err := cfg.forkChoice.OnExecutionPayload(ctx, env, true, canValidateGloasPayloads(cfg)); err != nil {
+		if err := cfg.forkChoice.OnExecutionPayload(ctx, env, checkBlobData, canValidateGloasPayloads(cfg)); err != nil {
 			log.Debug("[chainTipSync] failed to apply recovered GLOAS envelope", "beaconBlockRoot", env.Message.BeaconBlockRoot, "err", err)
 		}
 	}
@@ -1108,7 +1112,7 @@ func recoverMissingEnvelopes(ctx context.Context, cfg *Cfg) {
 	missingRoots := nextGloasEnvelopeRecoveryBatch(cfg)
 	if len(missingRoots) > 0 {
 		log.Info("[chainTipSync] envelope recovery: fetching missing envelopes", "count", len(missingRoots))
-		fetchAndApplyEnvelopes(ctx, ctx, cfg, missingRoots)
+		fetchAndApplyEnvelopes(ctx, ctx, cfg, missingRoots, true)
 		finishGloasEnvelopeRecoveryBatch(cfg, missingRoots, isResolved)
 	}
 	advanceGloasEnvelopeRecoveryCursor(cfg, scanRoot, completedScan)
