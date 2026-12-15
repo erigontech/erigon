@@ -123,16 +123,12 @@ func (b *Batcher) Batch(cursor common.Hash, blocks []*types.Block, fx Effects, c
 
 	entries := make([]protocol.ExecutionEntry, 0, 1+effects)
 	brackets := make([][]da.Action, 0, effects)
-	// results are each entry's calls' return data, which its rolling hash
-	// folds: an outbound entry settles its group's calls in one.
-	results := make([][][]byte, 0, 1+effects)
-	entries, results = append(entries, protocol.ExecutionEntry{ReturnData: []byte{}}), append(results, nil)
+	entries = append(entries, protocol.ExecutionEntry{ReturnData: []byte{}})
 	for i, group := range fx.Outbound {
 		if len(group) == 0 {
 			return nil, fmt.Errorf("outbound effect %d: %w: no call", i, protocol.ErrEntryShape)
 		}
 		var e protocol.ExecutionEntry
-		var rs [][]byte
 		var bracket []da.Action
 		for j := range group {
 			sibling := &group[j]
@@ -143,9 +139,9 @@ func (b *Batcher) Batch(cursor common.Hash, blocks []*types.Block, fx Effects, c
 			if err != nil {
 				return nil, fmt.Errorf("outbound effect %d call %d: %w", i, j, err)
 			}
-			e.L2ToL1Calls, rs, bracket = append(e.L2ToL1Calls, sibling.L2ToL1Calls[0]), append(rs, sibling.ReturnData), append(bracket, *a)
+			e.L2ToL1Calls, bracket = append(e.L2ToL1Calls, sibling.L2ToL1Calls[0]), append(bracket, *a)
 		}
-		entries, results, brackets = append(entries, e), append(results, rs), append(brackets, bracket)
+		entries, brackets = append(entries, e), append(brackets, bracket)
 	}
 	for i := range fx.Inbound {
 		sc := &fx.Inbound[i]
@@ -156,7 +152,7 @@ func (b *Batcher) Batch(cursor common.Hash, blocks []*types.Block, fx Effects, c
 		if err != nil {
 			return nil, fmt.Errorf("inbound effect %d: %w", i, err)
 		}
-		entries, results, brackets = append(entries, inboundEntry(sc)), append(results, nil), append(brackets, []da.Action{*a})
+		entries, brackets = append(entries, inboundEntry(sc)), append(brackets, []da.Action{*a})
 	}
 	current := cursor
 	for k := range entries {
@@ -178,6 +174,8 @@ func (b *Batcher) Batch(cursor common.Hash, blocks []*types.Block, fx Effects, c
 			e.L2ToL1Calls = []protocol.CrossChainCall{}
 		}
 		e.ExpectedL1ToL2Calls = []protocol.ExpectedCall{}
+		// An outbound entry settles its group's calls, their results folded
+		// in its rolling hash; the anchor and inbound entries make none.
 		rolling := protocol.L1EntrySeed(e.RollupUpdates, e.ProxyEntryHash)
 		for j := range e.L2ToL1Calls {
 			c := &e.L2ToL1Calls[j]
@@ -189,7 +187,7 @@ func (b *Batcher) Batch(cursor common.Hash, blocks []*types.Block, fx Effects, c
 				return nil, fmt.Errorf("entry %d: %w", k, err)
 			}
 			rolling.CallBegin(h)
-			rolling.CallEnd(true, results[k][j])
+			rolling.CallEnd(true, fx.Outbound[k-1][j].ReturnData)
 		}
 		e.RollingHash = rolling.Sum()
 		// An outbound entry's result lives in its rolling hash alone.
