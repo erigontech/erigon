@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/exec"
@@ -355,7 +356,8 @@ func (c *ExecChain) Extend(ctx context.Context, parent *types.Header, in HeaderI
 }
 
 // Assemble builds the block of exactly txs with header inputs in on the
-// head, with its receipts, without committing it.
+// head, with its receipts, without committing it. A native transaction at
+// the gas cap takes its position's gas; one with other gas must have it.
 func (c *ExecChain) Assemble(ctx context.Context, in HeaderInputs, txs []types.Transaction) (*types.BlockWithReceipts, error) {
 	// Assembly binds a native transaction's gas limit to its position.
 	built, err := c.assemble(ctx, in.Number, c.parameters(in, &staticTxns{txs: txs}, true))
@@ -364,6 +366,11 @@ func (c *ExecChain) Assemble(ctx context.Context, in HeaderInputs, txs []types.T
 	}
 	if err := in.check(built.Block.Header()); err != nil {
 		return nil, err
+	}
+	for i, tx := range built.Block.Transactions() {
+		if i < len(txs) && txs[i].Type() == protocol.NativeTxType && txs[i].GetGasLimit() != protocol.NativeTxGasCap && tx.GetGasLimit() != txs[i].GetGasLimit() {
+			return nil, fmt.Errorf("%w: block %d: native transaction %d has gas %d, its position %d", ErrRejected, in.Number, i, txs[i].GetGasLimit(), tx.GetGasLimit())
+		}
 	}
 	return built, nil
 }

@@ -610,3 +610,30 @@ func TestSafeAndFinalized(t *testing.T) {
 	// A reorg that drops a finalized settlement is refused.
 	require.ErrorIs(t, f.deriver.OnReorg(ctx, l1First-1), deriver.ErrFinalizedReorged)
 }
+
+// TestSpanNativeKeepsItsGas: a type-0x45 transaction the DA carries with
+// gas other than its position's is not rebound to it: the batch diverges
+// and the block is not built.
+func TestSpanNativeKeepsItsGas(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	b := c.Compose(nil,
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}},
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{}},
+	)
+	raw, err := (&protocol.NativeTx{
+		ChainID: c.L2.ChainConfig.ChainID.Uint64(), SourceHash: common.Hash{0x99}, GasLimit: 100_000,
+		To: protocol.EEZL2Address, Input: protocol.ExecuteIncomingCrossChainCallSelector[:],
+	}).MarshalBinary()
+	require.NoError(t, err)
+	span := b.Payload.Span
+	span.Transactions[0] = raw
+	b.Batch.CallData = da.Encode((&da.Payload{RollupID: b.Batch.RollupIDsWithProofSystems[0].RollupID, Operations: span.Encode()}).Messages()...)
+	c.Post(derivertest.Posting{Batch: b})
+	f := newFollower(t)
+	err = f.deriver.Reconcile(t.Context(), c.Scan())
+	require.ErrorIs(t, err, deriver.ErrDiverged)
+	require.ErrorContains(t, err, "native transaction 0 has gas 100000")
+	block, err := f.chain.BlockByNumber(t.Context(), 1)
+	require.NoError(t, err)
+	require.Nil(t, block)
+}
