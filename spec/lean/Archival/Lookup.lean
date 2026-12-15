@@ -930,6 +930,55 @@ theorem a_source_is_reached_in_one_step
     reachesSource src 1 ns = true := by
   simp [reachesSource, hsrc]
 
+/-! ### A window bounds an offer, not the chain
+
+    An auxiliary holding is a bounded availability guarantee: the same coverage
+    offered for a month is a different offer from the same coverage offered
+    indefinitely, and a consumer planning around it needs to know which. The
+    window belongs to the document, so it is per namespace - the unit that
+    travels - and never per file. -/
+
+/-- A deadline after which a holding is no longer offered. `none` is an offer
+    with no end. -/
+abbrev Window := Option Nat
+
+/-- Whether an offer still stands. -/
+def offerStands (w : Window) (now : Nat) : Bool :=
+  match w with
+  | none => true
+  | some deadline => now ≤ deadline
+
+/-- **An offer with no window never lapses.** The absence of a window is the
+    unbounded offer, which is what every holding was before one could be
+    expressed. -/
+theorem an_offer_without_a_window_never_lapses (now : Nat) :
+    offerStands none now = true := rfl
+
+/-- **A window stands up to its deadline and not past it.** Both directions, so
+    the boundary is pinned rather than implied. -/
+theorem a_window_stands_exactly_until_its_deadline (deadline now : Nat) :
+    offerStands (some deadline) now = decide (now ≤ deadline) := rfl
+
+/-- **A lapsed window withdraws the offer, it does not retract the catalogue.**
+    Stated against its mistake: withdrawing the supplier leaves a coordinate the
+    catalogue still names, which answers `unreadable`; letting the lapse reach
+    the catalogue answers `absent`, turning this publisher's scheduling decision
+    into a claim about the chain. -/
+theorem a_lapsed_window_withdraws_the_supplier_not_the_catalogue
+    (cat : Catalogue) (ss : Suppliers) (c : Boundary)
+    (hgone : holds (offered ss) c = false) (hcat : holds cat c = true) :
+    acquisition cat ss c = Answer.unreadable := by
+  simp [acquisition, hgone, hcat]
+
+/-- **A lapse let through to the catalogue answers `absent`.** The same
+    withdrawal, differing only in whether it reached the catalogue, reports that
+    the coordinate does not exist. -/
+theorem a_lapse_that_reaches_the_catalogue_answers_absent
+    (cat : Catalogue) (ss : Suppliers) (c : Boundary)
+    (hgone : holds (offered ss) c = false) (hdropped : holds cat c = false) :
+    acquisition cat ss c = Answer.absent := by
+  simp [acquisition, hgone, hdropped]
+
 /-! ### The grant narrows to the extension, and never back
 
     An extension is a narrowing of the one grant, not a second namespace with a

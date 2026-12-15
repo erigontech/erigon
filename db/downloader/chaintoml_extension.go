@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"fmt"
 	"regexp"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -65,7 +66,23 @@ type ExtensionToml struct {
 	// whether it could rebuild them.
 	DerivedFrom string `toml:"derived_from"`
 
+	// AvailableUntil is when this offer ends. Absent is the offer with no end,
+	// which is what every holding was before a window could be expressed.
+	AvailableUntil *time.Time `toml:"available_until,omitempty"`
+
 	Files []ExtensionFileEntry `toml:"files,omitempty"`
+}
+
+// spec:Lookup.Window
+// spec:Lookup.offerStands
+// spec:Lookup.an_offer_without_a_window_never_lapses
+// spec:Lookup.a_window_stands_exactly_until_its_deadline
+//
+// OfferStands reports whether this document's offer still stands. A lapsed
+// window withdraws the offer and says nothing about whether the coordinates
+// exist, so a read past it answers unreadable rather than absent.
+func (d *ExtensionToml) OfferStands(now time.Time) bool {
+	return d.AvailableUntil == nil || !now.After(*d.AvailableUntil)
 }
 
 // ChainExtensionFileName formats an extension document's filename:

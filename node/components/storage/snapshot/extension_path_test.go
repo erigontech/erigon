@@ -162,3 +162,22 @@ func TestProducibilityFollowsTheChain(t *testing.T) {
 		"state is rebuilt by re-executing blocks")
 	require.False(t, Producible(NamespaceDomains, holdsOnly(NamespaceConsensus)))
 }
+
+// A namespace absent from the source declaration is taken for a source, which
+// would leave an extension unbounded. An extension is an optimization, so it
+// reads something: the obligation is enforced where it can be, not documented.
+func TestAnExtensionNamespaceMustDeclareASource(t *testing.T) {
+	t.Parallel()
+	require.Panics(t, func() {
+		requireEveryExtensionDeclaresASource(
+			map[string]Qualified{"newidx": {Namespace: "newidx", Type: "newidx"}},
+			map[string]string{},
+		)
+	}, "an extension with no source must be refused")
+	require.NotPanics(t, func() {
+		requireEveryExtensionDeclaresASource(
+			map[string]Qualified{"newidx": {Namespace: "newidx", Type: "newidx"}},
+			map[string]string{"newidx": NamespaceBlocks},
+		)
+	})
+}

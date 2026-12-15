@@ -18,6 +18,7 @@ package downloader
 
 import (
 	"testing"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/stretchr/testify/require"
@@ -161,4 +162,34 @@ func TestAnExtensionDocumentSaysWhatItReads(t *testing.T) {
 
 	_, err = ParseExtensionToml([]byte("version = 1\nnamespace = \"logs\"\n"))
 	require.ErrorContains(t, err, "says nothing about what it reads")
+}
+
+// An auxiliary holding is a bounded availability guarantee: the same coverage
+// offered for a month is a different offer from the same coverage offered
+// indefinitely. The window is the document's, so it covers the namespace.
+func TestAWindowBoundsTheOffer(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	unbounded := &ExtensionToml{Version: 1, Namespace: "logs", DerivedFrom: "blocks"}
+	require.True(t, unbounded.OfferStands(now), "no window is the offer with no end")
+
+	deadline := now.Add(time.Hour)
+	standing := &ExtensionToml{Version: 1, Namespace: "logs", DerivedFrom: "blocks", AvailableUntil: &deadline}
+	require.True(t, standing.OfferStands(now))
+	require.True(t, standing.OfferStands(deadline), "the deadline is included")
+	require.False(t, standing.OfferStands(deadline.Add(time.Nanosecond)),
+		"past the deadline the offer is withdrawn")
+}
+
+// The window round-trips through the document, since a consumer planning around
+// it has only what the document says.
+func TestTheWindowRoundTripsThroughTheDocument(t *testing.T) {
+	t.Parallel()
+	doc, err := ParseExtensionToml([]byte(
+		"version = 1\nnamespace = \"logs\"\nderived_from = \"blocks\"\n" +
+			"available_until = 2027-01-15T00:00:00Z\n"))
+	require.NoError(t, err)
+	require.NotNil(t, doc.AvailableUntil)
+	require.Equal(t, 2027, doc.AvailableUntil.Year())
 }

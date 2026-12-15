@@ -143,7 +143,22 @@ func validatedSources(src map[string]string) map[string]string {
 }
 
 // spec:Lookup.Source
-//
+func init() {
+	requireEveryExtensionDeclaresASource(extensionNamespaces, namespaceSources)
+}
+
+// requireEveryExtensionDeclaresASource refuses an extension that says nothing
+// about what it reads. A namespace absent from namespaceSources is taken for a
+// source, so forgetting to declare would leave an extension unbounded rather
+// than failing.
+func requireEveryExtensionDeclaresASource(extensions map[string]Qualified, sources map[string]string) {
+	for _, q := range extensions {
+		if sources[q.Namespace] == "" {
+			panic("extension namespace " + q.Namespace + " declares no source")
+		}
+	}
+}
+
 // SourceOf is the namespace a derived namespace reads its data from, empty for
 // a source.
 func SourceOf(ns string) string { return namespaceSources[ns] }
