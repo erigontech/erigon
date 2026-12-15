@@ -83,6 +83,7 @@ func TestBlockSnapshotEncoding(t *testing.T) {
 		blk2, err := snapshot_format.ReadBlockFromSnapshot(&b, &br, &clparams.MainnetBeaconConfig)
 		require.NoError(t, err)
 
+		require.Equal(t, blk.Version().HasSyncCommittee(), blk2.Block.Body.SyncAggregate != nil)
 		hash1, err := blk.HashSSZ()
 		require.NoError(t, err)
 		hash2, err := blk2.HashSSZ()

@@ -717,6 +717,10 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 // PostEthV1BeaconPoolSyncCommittees is a handler for POST /eth/v1/beacon/pool/sync_committees.
 // it receives a list of sync committee messages and adds them to the sync committee pool.
 func (a *ApiHandler) PostEthV1BeaconPoolSyncCommittees(w http.ResponseWriter, r *http.Request) {
+	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil {
+		err.WriteTo(w)
+		return
+	}
 	msgs, err := decodePoolJSONList[cltypes.SyncCommitteeMessage](w, r, a.beaconChainCfg.SyncCommitteeSize, syncCommitteeMessageJSONBytes)
 	if err != nil {
 		beaconhttp.WrapEndpointError(err).WriteTo(w)
@@ -730,7 +734,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolSyncCommittees(w http.ResponseWriter, r 
 		var publishingSubnets []uint64
 		if err := a.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
 			// A phase0 head has zero-filled sync committees, so no validator would be found in them.
-			if headState.Version() < clparams.AltairVersion {
+			if !headState.Version().HasSyncCommittee() {
 				return errors.New("head state is before Altair and has no sync committee")
 			}
 			publishingSubnets, err = subnets.ComputeSubnetsForSyncCommittee(headState, v.Slot, v.ValidatorIndex)
@@ -819,6 +823,10 @@ func (a *ApiHandler) PostEthV1BeaconPoolSyncCommittees(w http.ResponseWriter, r 
 // PostEthV1ValidatorContributionsAndProofs is a handler for POST /eth/v1/validator/contributions_and_proofs.
 // it receives a list of signed contributions and proofs and adds them to the sync committee pool.
 func (a *ApiHandler) PostEthV1ValidatorContributionsAndProofs(w http.ResponseWriter, r *http.Request) {
+	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil {
+		err.WriteTo(w)
+		return
+	}
 	contributionBytes := contributionAndProofJSONBytes + 2*uint64(a.beaconChainCfg.SyncCommitteeAggregationBitsSize())
 	msgs, err := decodePoolJSONList[cltypes.SignedContributionAndProof](w, r, a.beaconChainCfg.SyncCommitteeSize, contributionBytes)
 	if err != nil {

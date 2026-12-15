@@ -824,3 +824,26 @@ func TestBlindedWithHeaderDoesNotReadTheBodyPayload(t *testing.T) {
 	_, err = NewBeaconBody(cfg, clparams.GloasVersion).BlindedWithHeader(header)
 	require.ErrorIs(t, err, ErrGloasCannotBlind)
 }
+
+func TestBeaconBodySyncAggregateJSON(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			cfg := &clparams.MainnetBeaconConfig
+			body := NewBeaconBody(cfg, version)
+			blinded := NewBlindedBeaconBody(cfg, version)
+			_, err := body.HashSSZ()
+			require.NoError(t, err)
+			_, err = blinded.HashSSZ()
+			require.NoError(t, err)
+			assert.Equal(t, version == clparams.AltairVersion, body.SyncAggregate != nil)
+			assert.Equal(t, version == clparams.AltairVersion, blinded.SyncAggregate != nil)
+			body.SyncAggregate = NewSyncAggregate()
+			blinded.SyncAggregate = NewSyncAggregate()
+			for _, b := range []any{body, blinded} {
+				data, err := json.Marshal(b)
+				require.NoError(t, err)
+				assert.Equal(t, version == clparams.AltairVersion, strings.Contains(string(data), `"sync_aggregate"`), "%T", b)
+			}
+		})
+	}
+}
