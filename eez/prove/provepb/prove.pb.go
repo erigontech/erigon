@@ -27,13 +27,13 @@ const (
 
 type ClientFrame struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Empty only on Begin. The server issues this opaque ID; it is never a block
-	// or proof identity and is not shared between Composers.
+	// Empty on Begin and on early Block/Finalize frames. The server issues this
+	// opaque ID per session. Composers do not share it.
 	SessionId []byte `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	// Chosen by the client, unique among outstanding operations, and echoed on
 	// every response to this operation. Superseded work need not receive a reply.
 	RequestId uint64 `protobuf:"varint,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	// Zero on Begin and Resume; otherwise echo Ready. Baseline servers may use
+	// Zero on Begin, Resume and early frames. Otherwise echo Ready. Baseline servers may use
 	// the constant 1. Only Resume/Rewind require changing epochs and fencing.
 	Epoch uint64 `protobuf:"varint,3,opt,name=epoch,proto3" json:"epoch,omitempty"`
 	// Types that are valid to be assigned to Kind:
@@ -201,6 +201,7 @@ func (*ClientFrame_Finalize) isClientFrame_Kind() {}
 
 func (*ClientFrame_Cancel) isClientFrame_Kind() {}
 
+// Clients may immediately stream Block/Finalize frames after Begin.
 type Begin struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	RollupId uint64                 `protobuf:"varint,1,opt,name=rollup_id,json=rollupId,proto3" json:"rollup_id,omitempty"`
@@ -276,7 +277,15 @@ func (x *Begin) GetAnchorStateRoot() []byte {
 // Optional: first frame on a new stream, with a new epoch on Ready.
 // Unsupported Resume returns UNIMPLEMENTED; the client can Begin and backfill.
 type Resume struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Omit the target to discover the current tip and wait for Ready. With a
+	// target, the same Block/Finalize stream as Begin may follow immediately.
+	//
+	// Types that are valid to be assigned to Target:
+	//
+	//	*Resume_Checkpoint
+	//	*Resume_ExpectedTip
+	Target        isResume_Target `protobuf_oneof:"target"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -310,6 +319,49 @@ func (x *Resume) ProtoReflect() protoreflect.Message {
 func (*Resume) Descriptor() ([]byte, []int) {
 	return file_prove_proto_rawDescGZIP(), []int{2}
 }
+
+func (x *Resume) GetTarget() isResume_Target {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *Resume) GetCheckpoint() *Ready {
+	if x != nil {
+		if x, ok := x.Target.(*Resume_Checkpoint); ok {
+			return x.Checkpoint
+		}
+	}
+	return nil
+}
+
+func (x *Resume) GetExpectedTip() *Ready {
+	if x != nil {
+		if x, ok := x.Target.(*Resume_ExpectedTip); ok {
+			return x.ExpectedTip
+		}
+	}
+	return nil
+}
+
+type isResume_Target interface {
+	isResume_Target()
+}
+
+type Resume_Checkpoint struct {
+	// Select a retained ancestor and fence the previous attachment atomically.
+	Checkpoint *Ready `protobuf:"bytes,1,opt,name=checkpoint,proto3,oneof"`
+}
+
+type Resume_ExpectedTip struct {
+	// Background capture may append only if this is still the exact tip.
+	ExpectedTip *Ready `protobuf:"bytes,2,opt,name=expected_tip,json=expectedTip,proto3,oneof"`
+}
+
+func (*Resume_Checkpoint) isResume_Target() {}
+
+func (*Resume_ExpectedTip) isResume_Target() {}
 
 type Rewind struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1482,8 +1534,13 @@ const file_prove_proto_rawDesc = "" +
 	"\ranchor_number\x18\x02 \x01(\x04R\fanchorNumber\x12\x1f\n" +
 	"\vanchor_hash\x18\x03 \x01(\fR\n" +
 	"anchorHash\x12*\n" +
-	"\x11anchor_state_root\x18\x04 \x01(\fR\x0fanchorStateRoot\"\b\n" +
-	"\x06Resume\"-\n" +
+	"\x11anchor_state_root\x18\x04 \x01(\fR\x0fanchorStateRoot\"{\n" +
+	"\x06Resume\x121\n" +
+	"\n" +
+	"checkpoint\x18\x01 \x01(\v2\x0f.prove.v1.ReadyH\x00R\n" +
+	"checkpoint\x124\n" +
+	"\fexpected_tip\x18\x02 \x01(\v2\x0f.prove.v1.ReadyH\x00R\vexpectedTipB\b\n" +
+	"\x06target\"-\n" +
 	"\x06Rewind\x12#\n" +
 	"\rancestor_hash\x18\x01 \x01(\fR\fancestorHash\"3\n" +
 	"\x05Block\x12*\n" +
@@ -1606,24 +1663,26 @@ var file_prove_proto_depIdxs = []int32{
 	4,  // 3: prove.v1.ClientFrame.block:type_name -> prove.v1.Block
 	5,  // 4: prove.v1.ClientFrame.finalize:type_name -> prove.v1.Finalize
 	8,  // 5: prove.v1.ClientFrame.cancel:type_name -> prove.v1.Cancel
-	15, // 6: prove.v1.Block.data:type_name -> prove.v1.BlockWitness
-	6,  // 7: prove.v1.Finalize.settlement:type_name -> prove.v1.SettlementInput
-	7,  // 8: prove.v1.SettlementInput.posting_context:type_name -> prove.v1.L1PostingContext
-	10, // 9: prove.v1.ServerFrame.ready:type_name -> prove.v1.Ready
-	11, // 10: prove.v1.ServerFrame.validated:type_name -> prove.v1.Validated
-	12, // 11: prove.v1.ServerFrame.proof:type_name -> prove.v1.Proof
-	13, // 12: prove.v1.ServerFrame.cancelled:type_name -> prove.v1.Cancelled
-	14, // 13: prove.v1.ServerFrame.rejected:type_name -> prove.v1.Rejected
-	16, // 14: prove.v1.BlockWitness.witness:type_name -> prove.v1.ExecutionWitness
-	18, // 15: prove.v1.ProveFailure.outbound:type_name -> prove.v1.OutboundFailure
-	19, // 16: prove.v1.ProveFailure.inbound:type_name -> prove.v1.InboundFailure
-	0,  // 17: prove.v1.Prover.ProveStream:input_type -> prove.v1.ClientFrame
-	9,  // 18: prove.v1.Prover.ProveStream:output_type -> prove.v1.ServerFrame
-	18, // [18:19] is the sub-list for method output_type
-	17, // [17:18] is the sub-list for method input_type
-	17, // [17:17] is the sub-list for extension type_name
-	17, // [17:17] is the sub-list for extension extendee
-	0,  // [0:17] is the sub-list for field type_name
+	10, // 6: prove.v1.Resume.checkpoint:type_name -> prove.v1.Ready
+	10, // 7: prove.v1.Resume.expected_tip:type_name -> prove.v1.Ready
+	15, // 8: prove.v1.Block.data:type_name -> prove.v1.BlockWitness
+	6,  // 9: prove.v1.Finalize.settlement:type_name -> prove.v1.SettlementInput
+	7,  // 10: prove.v1.SettlementInput.posting_context:type_name -> prove.v1.L1PostingContext
+	10, // 11: prove.v1.ServerFrame.ready:type_name -> prove.v1.Ready
+	11, // 12: prove.v1.ServerFrame.validated:type_name -> prove.v1.Validated
+	12, // 13: prove.v1.ServerFrame.proof:type_name -> prove.v1.Proof
+	13, // 14: prove.v1.ServerFrame.cancelled:type_name -> prove.v1.Cancelled
+	14, // 15: prove.v1.ServerFrame.rejected:type_name -> prove.v1.Rejected
+	16, // 16: prove.v1.BlockWitness.witness:type_name -> prove.v1.ExecutionWitness
+	18, // 17: prove.v1.ProveFailure.outbound:type_name -> prove.v1.OutboundFailure
+	19, // 18: prove.v1.ProveFailure.inbound:type_name -> prove.v1.InboundFailure
+	0,  // 19: prove.v1.Prover.ProveStream:input_type -> prove.v1.ClientFrame
+	9,  // 20: prove.v1.Prover.ProveStream:output_type -> prove.v1.ServerFrame
+	20, // [20:21] is the sub-list for method output_type
+	19, // [19:20] is the sub-list for method input_type
+	19, // [19:19] is the sub-list for extension type_name
+	19, // [19:19] is the sub-list for extension extendee
+	0,  // [0:19] is the sub-list for field type_name
 }
 
 func init() { file_prove_proto_init() }
@@ -1638,6 +1697,10 @@ func file_prove_proto_init() {
 		(*ClientFrame_Block)(nil),
 		(*ClientFrame_Finalize)(nil),
 		(*ClientFrame_Cancel)(nil),
+	}
+	file_prove_proto_msgTypes[2].OneofWrappers = []any{
+		(*Resume_Checkpoint)(nil),
+		(*Resume_ExpectedTip)(nil),
 	}
 	file_prove_proto_msgTypes[9].OneofWrappers = []any{
 		(*ServerFrame_Ready)(nil),
