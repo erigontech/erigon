@@ -368,6 +368,33 @@ func TestScanLiveContext(t *testing.T) {
 	}
 }
 
+// TestScanTimelessBesideLive: a timeless post in an L1 block that holds a
+// live post listing the rollup takes that block's parent, as the live one
+// does; alone it takes none.
+func TestScanTimelessBesideLive(t *testing.T) {
+	live, liveIn := window84(t, func(b *protocol.ProofSystemBatch) { b.BlockNumber = protocol.LiveBlockNumber })
+	_, timeless := window84(t, func(*protocol.ProofSystemBatch) {})
+	for name, beside := range map[string]bool{"beside a live post": true, "alone": false} {
+		t.Run(name, func(t *testing.T) {
+			sc := newScanChain(t)
+			block := block11()
+			if beside {
+				sc.postTx(t, block, unsigned(11, testRegistry, liveIn), liveInput(t, live, [][]byte{block11Context(t)}, common.Address{}), []uint64{1}, false)
+			}
+			sc.postTx(t, block, unsigned(12, testRegistry, timeless), common.Hash{}, []uint64{1}, true)
+			require.NoError(t, sc.Append(block))
+			batches, _ := scanAll(t, l1.NewScanner(sc, testRegistry, 1), 11, 11)
+			require.Len(t, batches, 1)
+			require.NotEqual(t, uint64(protocol.LiveBlockNumber), batches[0].Batch.BlockNumber)
+			var want common.Hash
+			if beside {
+				want = block.Header.ParentHash
+			}
+			require.Equal(t, want, batches[0].L1Parent)
+		})
+	}
+}
+
 // twoRollups lists rollups 1 and 2, each verified by proof system 0.
 var twoRollups = []protocol.RollupIDWithProofSystems{{RollupID: 1, ProofSystemIndexes: []uint64{0}}, {RollupID: 2, ProofSystemIndexes: []uint64{0}}}
 
