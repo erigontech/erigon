@@ -23,7 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/cl/merkle_tree"
+	"github.com/erigontech/erigon/common"
 )
 
 func filled(n int, seed byte) []byte {
@@ -54,27 +54,27 @@ func TestPQRegistrationContainerSizes(t *testing.T) {
 		size   int
 		value  EncodableHashableSSZ
 		fresh  EncodableHashableSSZ
-		root   [32]byte
+		root   common.Hash
 		encode []byte
 	}{
 		{
 			"ValidatorPQRegistrationRequest", 140, validatorRequest, &ValidatorPQRegistrationRequest{},
-			mustRoot(t, validatorRequest.SourceAddress[:], validatorRequest.ValidatorPubkey[:], validatorRequest.PQData[:]),
+			common.HexToHash("64202aa4c9355f8a8bb131683d701423746f498ffcdb7073a9c7e53626e4da29"),
 			slices.Concat(validatorRequest.SourceAddress[:], validatorRequest.ValidatorPubkey[:], validatorRequest.PQData[:]),
 		},
 		{
 			"BuilderPQRegistrationRequest", 104, builderRequest, &BuilderPQRegistrationRequest{},
-			mustRoot(t, builderRequest.SourceAddress[:], builderRequest.BuilderPubkey[:], builderRequest.PQData[:]),
+			common.HexToHash("a17e3871a7e556a9d9ec926d6b70a72e38fb14fcc91251a6121880613ad7f51a"),
 			slices.Concat(builderRequest.SourceAddress[:], builderRequest.BuilderPubkey[:], builderRequest.PQData[:]),
 		},
 		{
 			"ValidatorPQRegistration", 80, validatorRegistration, &ValidatorPQRegistration{},
-			mustRoot(t, &validatorRegistration.ValidatorIndex, validatorRegistration.PQData[:]),
+			common.HexToHash("1fd080e950536d53c51bfb60f776eacd1b253b8f31a8c8afca11a18b4162b1a0"),
 			slices.Concat([]byte{8, 7, 6, 5, 4, 3, 2, 1}, validatorRegistration.PQData[:]),
 		},
 		{
 			"BuilderPQRegistration", 84, builderRegistration, &BuilderPQRegistration{},
-			mustRoot(t, builderRegistration.BuilderPubkey[:], builderRegistration.PQData[:]),
+			common.HexToHash("fa74aee37259771ab221011783dfc58eef67621e33330d0f4ad1ff20d446b418"),
 			slices.Concat(builderRegistration.BuilderPubkey[:], builderRegistration.PQData[:]),
 		},
 	}
@@ -88,16 +88,9 @@ func TestPQRegistrationContainerSizes(t *testing.T) {
 			require.Equal(t, tt.value, tt.fresh)
 			root, err := tt.value.HashSSZ()
 			require.NoError(t, err)
-			require.Equal(t, tt.root, root)
+			require.Equal(t, tt.root, common.Hash(root))
 		})
 	}
-}
-
-func mustRoot(t *testing.T, leaves ...any) [32]byte {
-	t.Helper()
-	root, err := merkle_tree.HashTreeRoot(leaves...)
-	require.NoError(t, err)
-	return root
 }
 
 func TestPQRegistrationJSON(t *testing.T) {

@@ -665,22 +665,22 @@ func TestCustomConfigChecksPQRegistrationRequestTypes(t *testing.T) {
 	heze := forksThroughFulu + "GLOAS_FORK_EPOCH: 1\nHEZE_FORK_EPOCH: 2\n"
 	for name, tc := range map[string]struct {
 		yaml    string
-		wantErr bool
+		wantErr string
 	}{
-		"Mainnet values":             {yaml: heze},
-		"Equal":                      {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x05\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x05\n", wantErr: true},
-		"Swapped":                    {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x06\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x05\n", wantErr: true},
-		"Validator type is old":      {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x04\n", wantErr: true},
-		"Builder type is old":        {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x01\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x04\n", wantErr: true},
-		"Unscheduled Heze, bad":      {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 1\nVALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x06\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x05\n"},
-		"Other ascending valid pair": {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x07\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x08\n"},
+		"Mainnet values":                  {yaml: heze},
+		"Equal":                           {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x05\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x05\n", wantErr: "BUILDER_PQ_REGISTRATION_REQUEST_TYPE"},
+		"Swapped":                         {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x06\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x05\n", wantErr: "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE"},
+		"Validator type is old":           {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x04\n", wantErr: "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE"},
+		"Builder type is old":             {yaml: heze + "BUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x04\n", wantErr: "BUILDER_PQ_REGISTRATION_REQUEST_TYPE"},
+		"Unscheduled Heze, bad":           {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 1\nVALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x06\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x05\n"},
+		"Ascending pair, not execution's": {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x07\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x08\n", wantErr: "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			configPath := filepath.Join(t.TempDir(), "config.yaml")
 			require.NoError(t, os.WriteFile(configPath, []byte(tc.yaml), 0o644))
 			_, _, err := CustomConfig(configPath)
-			if tc.wantErr {
-				require.ErrorContains(t, err, "PQ_REGISTRATION_REQUEST_TYPE")
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
 				return
 			}
 			require.NoError(t, err)

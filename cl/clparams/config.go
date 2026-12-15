@@ -911,6 +911,8 @@ func (b *BeaconChainConfig) ValidateExecutionRequestTypeConstants() error {
 		{name: "CONSOLIDATION_REQUEST_TYPE", got: b.ConsolidationRequestType, want: executiontypes.ConsolidationRequestType, fork: b.ElectraForkEpoch},
 		{name: "BUILDER_DEPOSIT_REQUEST_TYPE", got: b.BuilderDepositRequestType, want: executiontypes.BuilderDepositRequestType, fork: b.GloasForkEpoch},
 		{name: "BUILDER_EXIT_REQUEST_TYPE", got: b.BuilderExitRequestType, want: executiontypes.BuilderExitRequestType, fork: b.GloasForkEpoch},
+		{name: "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE", got: b.ValidatorPQRegistrationRequestType, want: executiontypes.ValidatorPQRegistrationRequestType, fork: b.HezeForkEpoch},
+		{name: "BUILDER_PQ_REGISTRATION_REQUEST_TYPE", got: b.BuilderPQRegistrationRequestType, want: executiontypes.BuilderPQRegistrationRequestType, fork: b.HezeForkEpoch},
 	}
 	for _, item := range expected {
 		active := item.fork != b.FarFutureEpoch
@@ -922,14 +924,6 @@ func (b *BeaconChainConfig) ValidateExecutionRequestTypeConstants() error {
 		}
 		if byte(item.got) != item.want {
 			return fmt.Errorf("%s mismatch: beacon config has %#x, execution layer uses %#x", item.name, byte(item.got), item.want)
-		}
-	}
-	if b.HezeForkEpoch != b.FarFutureEpoch {
-		if b.ValidatorPQRegistrationRequestType <= b.BuilderExitRequestType {
-			return fmt.Errorf("VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE %#x must be greater than BUILDER_EXIT_REQUEST_TYPE %#x", byte(b.ValidatorPQRegistrationRequestType), byte(b.BuilderExitRequestType))
-		}
-		if b.BuilderPQRegistrationRequestType <= b.ValidatorPQRegistrationRequestType {
-			return fmt.Errorf("BUILDER_PQ_REGISTRATION_REQUEST_TYPE %#x must be greater than VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE %#x", byte(b.BuilderPQRegistrationRequestType), byte(b.ValidatorPQRegistrationRequestType))
 		}
 	}
 	return nil
