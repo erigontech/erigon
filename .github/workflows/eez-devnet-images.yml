@@ -39,21 +39,12 @@ jobs:
     permissions:
       contents: read
       packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        pin: ${{ fromJSON(inputs.rollup0-ref && '["input"]' || '["ROLLUP0_REF"]') }}
     steps:
       - name: Select the eez-rollup0 commit
         id: ref
         env:
-          INPUT_REF: ${{ inputs.rollup0-ref }}
-          PIN: ${{ matrix.pin }}
+          ref: ${{ inputs.rollup0-ref || env.ROLLUP0_REF }}
         run: |
-          case $PIN in
-            input) ref="$INPUT_REF" ;;
-            *) ref="${!PIN}" ;;
-          esac
           [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo "rollup0-ref must be a full commit hash" >&2; exit 1; }
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
