@@ -41,7 +41,10 @@ type Faults struct {
 	TaskPanic         error
 	ExecLoopPanic     error
 	ApplyLoopPanic    error
-	DropBlockResult   func(blockNum uint64) bool
+
+	// Only the last result in a batch can be dropped. The apply loop needs
+	// each earlier result to release the block's state before the next block.
+	DropLastBlockResult func(blockNum uint64) bool
 }
 
 type faultsContextKey struct{}

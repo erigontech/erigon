@@ -676,9 +676,6 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					blockApplyCount += writeCount
 					pe.rs.SetTrace(false)
 				case *blockResult:
-					if drop := pe.chaosFaults.DropBlockResult; pe.enableChaosMonkey && drop != nil && drop(applyResult.BlockNum) {
-						continue
-					}
 					built := balBuilder
 					balBuilder = nil
 					if finalized {
@@ -1005,9 +1002,9 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			pe.logger.Warn("["+pe.logPrefix+"] exec loop error", "err", err)
 		}
 		// The errgroup cancels the context only after the result channels close.
-		// Publish the error first so the apply loop gives it priority over missing
+		// Publish operational errors first so they take priority over missing
 		// results or a trie root mismatch caused by the interrupted batch.
-		if err != nil {
+		if err != nil && !errors.Is(err, rules.ErrInvalidBlock) {
 			pe.cancelOperational(0, err)
 		}
 	}()
@@ -1177,6 +1174,9 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 							kind = stopReachedMax
 						}
 						pe.cancelExecLoop(&stopCause{block: blockResult.BlockNum, kind: kind})
+						if drop := pe.chaosFaults.DropLastBlockResult; pe.enableChaosMonkey && drop != nil && drop(blockResult.BlockNum) {
+							return nil
+						}
 					}
 				}
 

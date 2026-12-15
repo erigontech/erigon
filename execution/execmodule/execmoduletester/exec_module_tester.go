@@ -476,6 +476,12 @@ func WithExecutionPathReporter(report func(ethconfig.BlockExecutionPath)) Option
 	}
 }
 
+func WithExecutionFaults(faults chaos_monkey.Faults) Option {
+	return func(opts *options) {
+		opts.executionFaults = &faults
+	}
+}
+
 // WithDefaultStateCacheBudget keeps the node's state-cache budget instead of the small test one.
 func WithDefaultStateCacheBudget() Option {
 	return func(opts *options) {
