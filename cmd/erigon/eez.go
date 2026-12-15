@@ -69,6 +69,7 @@ import (
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 	"github.com/erigontech/erigon/rpc/jsonrpc/receipts"
 	"github.com/erigontech/erigon/rpc/rpccfg"
+	"github.com/erigontech/erigon/txnprovider/txpool"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
@@ -112,7 +113,8 @@ func configureFollowerNode(cfg *nodecfg.Config) error {
 // configureFollowerEth turns off every other driver and source of the
 // chain: consensus layer, engine API, head moves on request, txpool and
 // snapshot downloader. A node that builds blocks, a sequencer or a composer
-// process, keeps the txpool, without gossip or blob transactions.
+// process, keeps the txpool, without blob transactions; it gossips pure-L2
+// transactions with its peers unless --txpool.nogossip.
 func configureFollowerEth(cfg *ethconfig.Config, builds bool) {
 	cfg.InternalCL = false
 	cfg.NoEngineAPI = true
@@ -120,7 +122,6 @@ func configureFollowerEth(cfg *ethconfig.Config, builds bool) {
 	cfg.TxPool.Disable = !builds
 	cfg.Snapshot.NoDownloader = true
 	if builds {
-		cfg.TxPool.NoGossip = true
 		cfg.Builder.MaxBlobsPerBlock = new(uint64(0))
 		// The pool would never yield a blob transaction to a block without
 		// blob gas, yet yield its sender's later ones, which wait on it.
@@ -296,9 +297,10 @@ func newSequencer(ctx context.Context, backend *eth.Ethereum, chain *deriver.Exe
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", eez.ErrConfig, err)
 	}
-	// The node has yet to start the pool, so the limit applies to the
-	// transactions it reloads too.
+	// The node has yet to start the pool, so the limit and the refusals
+	// apply to the transactions it reloads too.
 	pool.SetMaxTxnSize(sequencer.MaxTxnSize(budget))
+	refuseInPool(pool, held, chain.Refusals())
 	genesis, err := chain.HeaderByNumber(ctx, 0)
 	if err != nil {
 		return nil, err
@@ -328,6 +330,15 @@ func sequencerTiming(l2 *config.L2Config, cfg *eez.SequencerConfig) sequencer.Ti
 		Slack:       cfg.SubmissionSlack,
 		ComposeTime: cfg.ComposeTime,
 	}
+}
+
+// refuseInPool has pool turn away, from its RPC and its peers alike, what
+// the node refuses in its blocks: the cross-chain transactions held, which
+// only a composition includes, and those of the Sync blocks it dropped, which
+// the pool also drops once refused. held may be nil.
+func refuseInPool(pool *txpool.TxPool, held func(common.Hash) bool, refusals *deriver.Refusals) {
+	pool.SetRefuses(func(hash common.Hash) bool { return held != nil && held(hash) || refusals.Refused(hash) })
+	refusals.OnRefuse(pool.DiscardTxns)
 }
 
 // registrationTimeout bounds the read of the manager's registration a

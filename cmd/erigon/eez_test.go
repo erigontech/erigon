@@ -183,8 +183,8 @@ func TestAllInOneConfigs(t *testing.T) {
 	require.Empty(t, e.EthDiscoveryURLs)
 
 	// A sequencer keeps a pool of its own, a standalone one with none of the
-	// L1's --txpool.*, under the EEZ chain's directory, without gossip or
-	// blobs (configureFollowerEth).
+	// L1's --txpool.*, under the EEZ chain's directory, gossiping on the EEZ
+	// chain's network, without blobs (configureFollowerEth).
 	seq := *cfg
 	seq.Sequencer = &eez.SequencerConfig{ProofTime: time.Second}
 	l1Node, l1Eth = l1Configs(t, l2.L1ChainID)
@@ -196,7 +196,7 @@ func TestAllInOneConfigs(t *testing.T) {
 	require.Equal(t, l1NodeBefore, *l1Node)
 	require.Equal(t, l1EthBefore, *l1Eth)
 	require.False(t, e.TxPool.Disable)
-	require.True(t, e.TxPool.NoGossip)
+	require.False(t, e.TxPool.NoGossip)
 	require.Zero(t, e.TxPool.TotalBlobPoolLimit)
 	require.Equal(t, txpoolcfg.DefaultConfig.AccountSlots, e.TxPool.AccountSlots)
 	require.Equal(t, n.Dirs.TxPool, e.TxPool.DBDir)
@@ -220,12 +220,13 @@ func TestAllInOneConfigs(t *testing.T) {
 }
 
 // TestConfigureFollower: a follower turns off the chain's other drivers and
-// sources, and refuses head moves on request; a sequencer keeps a txpool
-// without gossip, whose blocks carry no blobs and which admits no blob
-// transaction.
+// sources, and refuses head moves on request; a sequencer keeps a txpool,
+// gossiping unless the operator turned it off, whose blocks carry no blobs
+// and which admits no blob transaction.
 func TestConfigureFollower(t *testing.T) {
 	for _, sequencer := range []bool{false, true} {
 		n, e := l1Configs(t, 1)
+		e.TxPool.NoGossip = sequencer
 		require.NoError(t, configureFollowerNode(n))
 		configureFollowerEth(e, sequencer)
 		require.False(t, e.InternalCL)
@@ -236,7 +237,7 @@ func TestConfigureFollower(t *testing.T) {
 		if !sequencer {
 			continue
 		}
-		require.True(t, e.TxPool.NoGossip)
+		require.True(t, e.TxPool.NoGossip, "the operator's --txpool.nogossip")
 		require.Equal(t, uint64(0), *e.Builder.MaxBlobsPerBlock)
 		require.Zero(t, e.TxPool.TotalBlobPoolLimit, "a blob transaction no block yields would hold back its sender's later ones")
 	}

@@ -74,9 +74,10 @@ func buildProcess(ctx context.Context, p *compose.Process, chainConfig *chain.Co
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", eez.ErrConfig, err)
 	}
-	// The node has yet to start the pool, so the limit applies to the
-	// transactions it reloads too.
+	// The node has yet to start the pool, so the limit and the refusals
+	// apply to the transactions it reloads too.
 	pool.SetMaxTxnSize(sequencer.MaxTxnSize(budget))
+	refuseInPool(pool, held.Holds, chain.Refusals())
 	comp, fronts, closeL1, err := newComposer(ctx, chainConfig, engine, c.Fronts, proposer.Inputs, f, chain, held, logger)
 	if err != nil {
 		return nil, nil, err

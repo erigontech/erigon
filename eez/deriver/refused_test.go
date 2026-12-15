@@ -67,3 +67,18 @@ func TestRefusals(t *testing.T) {
 	r.Refuse([]common.Hash{a}, 20)
 	require.True(t, r.Refuses(a, 20))
 }
+
+// TestRefusalsForThePool: Refused answers on the head of the latest Refuses,
+// and OnRefuse is told each refusal's hashes.
+func TestRefusalsForThePool(t *testing.T) {
+	r := NewRefusals()
+	var told [][]common.Hash
+	r.OnRefuse(func(hashes []common.Hash) { told = append(told, hashes) })
+	a := common.Hash{0xa}
+	r.Refuse([]common.Hash{a}, 10)
+	require.Equal(t, [][]common.Hash{{a}}, told)
+	require.True(t, r.Refused(a))
+	require.False(t, r.Refused(common.Hash{0xb}))
+	r.Refuses(common.Hash{0xb}, 10+RefusedBlocks)
+	require.False(t, r.Refused(a), "the head of the latest Refuses closed its window")
+}
