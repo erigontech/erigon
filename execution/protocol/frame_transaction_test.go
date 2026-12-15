@@ -128,7 +128,8 @@ func TestDefaultPayerVerification(t *testing.T) {
 				Mode: types.FrameVerify, Flags: types.FrameApprovePayment, Target: &payer, Data: tc.data,
 				Limits: mdgas.MdGas{Execution: 5000, State: params.StateGasNewAccount},
 			}}
-			ctx := evm.TransactionState().NewFrameContext(tx, uint256.Int{})
+			ts := evm.TransactionState()
+			ctx := ts.NewFrameContext(tx, uint256.Int{})
 			evm.FrameContext = ctx
 			ctx.SenderApproved = true
 			if tc.claimFor != (common.Address{}) {
@@ -138,6 +139,12 @@ func TestDefaultPayerVerification(t *testing.T) {
 			if tc.accept {
 				require.NoError(t, err)
 				require.Equal(t, accounts.InternAddress(payer), ctx.Payer)
+				senderNonce, err := ts.GetNonce(accounts.InternAddress(sender))
+				require.NoError(t, err)
+				require.Equal(t, uint64(1), senderNonce)
+				payerNonce, err := ts.GetNonce(ctx.Payer)
+				require.NoError(t, err)
+				require.Zero(t, payerNonce)
 			} else {
 				require.ErrorIs(t, err, vm.ErrExecutionReverted)
 			}
