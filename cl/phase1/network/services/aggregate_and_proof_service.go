@@ -94,11 +94,11 @@ func (s *seenAggregators) peek(key seenAggregateIndex) (common.Hash, bool) {
 }
 
 // add records the root unless the aggregator already has one for the epoch.
-func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash) {
+func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash) (common.Hash, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.expired(key.epoch) {
-		return
+		return common.Hash{}, false
 	}
 	if key.epoch > s.maxEpoch {
 		s.maxEpoch = key.epoch
@@ -113,9 +113,11 @@ func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash) {
 		roots = make(map[uint64]common.Hash)
 		s.byEpoch[key.epoch] = roots
 	}
-	if _, ok := roots[key.index]; !ok {
-		roots[key.index] = root
+	if seen, ok := roots[key.index]; ok {
+		return seen, false
 	}
+	roots[key.index] = root
+	return root, true
 }
 
 type aggregateAndProofServiceImpl struct {
@@ -202,13 +204,17 @@ func (a *aggregateAndProofServiceImpl) checkSeenAggregator(aggregateAndProof *Si
 		aggregateRoot = root
 	}
 	if seenRoot, ok := a.seenAggreatorIndexes.peek(seenIndex); ok {
-		if aggregateAndProof.ImmediateProcess && seenRoot == aggregateRoot {
-			// ErrAggregatorAlreadySeen means this exact signed aggregate was validated before.
-			return seenIndex, aggregateRoot, fmt.Errorf("%w: %w", ErrIgnore, ErrAggregatorAlreadySeen)
-		}
-		return seenIndex, aggregateRoot, fmt.Errorf("%w: %w", ErrIgnore, ErrAggregatorAlreadyKnown)
+		return seenIndex, aggregateRoot, seenAggregatorError(aggregateAndProof.ImmediateProcess, seenRoot, aggregateRoot)
 	}
 	return seenIndex, aggregateRoot, nil
+}
+
+func seenAggregatorError(immediate bool, seenRoot, root common.Hash) error {
+	if immediate && seenRoot == root {
+		// ErrAggregatorAlreadySeen means this exact signed aggregate was validated before.
+		return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregatorAlreadySeen)
+	}
+	return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregatorAlreadyKnown)
 }
 
 func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndProof *SignedAggregateAndProofForGossip) error {
@@ -442,8 +448,12 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 				attestingIndices,
 			)
 		}
-		// Keep the root of the first aggregate validated for this aggregator and epoch.
-		a.seenAggreatorIndexes.add(seenIndex, aggregateRoot)
+	}
+	aggregateVerificationData.Claim = func() error {
+		if seenRoot, added := a.seenAggreatorIndexes.add(seenIndex, aggregateRoot); !added {
+			return seenAggregatorError(aggregateAndProof.ImmediateProcess, seenRoot, aggregateRoot)
+		}
+		return nil
 	}
 	// for this specific request, collect data for potential peer banning or gossip publishing
 	aggregateVerificationData.SendingPeer = aggregateAndProof.Receiver

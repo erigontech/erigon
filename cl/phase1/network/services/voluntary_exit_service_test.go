@@ -720,3 +720,50 @@ func TestVoluntaryExit(t *testing.T) {
 	//t.Skip("issue #14997")
 	suite.Run(t, new(voluntaryExitTestSuite))
 }
+
+func (t *voluntaryExitTestSuite) TestSecondExitOfAValidatorInOneBatchIsIgnored() {
+	const validatorIndex = uint64(10)
+	service := t.voluntaryExitService.(*voluntaryExitService)
+	verifier := NewBatchSignatureVerifier(t.T().Context(), nil)
+	service.batchSignatureVerifier = verifier
+	cfg := clparams.MainnetBeaconConfig
+	cfg.ShardCommitteePeriod = 0
+	service.beaconCfg = &cfg
+	clock := eth_clock.NewEthereumClock(1000, common.Hash{}, &cfg)
+	service.ethClock = clock
+	service.now = func() time.Time {
+		return clock.GetSlotTime(100 * cfg.SlotsPerEpoch)
+	}
+	_, st, _ := tests.GetBellatrixRandom()
+	t.Require().NoError(st.SetSlot(100 * cfg.SlotsPerEpoch))
+	st.ValidatorSet().Set(int(validatorIndex), solid.NewValidatorFromParameters(
+		common.Bytes48{},
+		common.Hash{},
+		0,
+		false,
+		0,
+		0,
+		cfg.FarFutureEpoch,
+		cfg.FarFutureEpoch,
+	))
+	t.Require().NoError(t.syncedData.OnHeadState(st))
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	exitAt := func(epoch uint64) *SignedVoluntaryExitForGossip {
+		return &SignedVoluntaryExitForGossip{
+			SignedVoluntaryExit: &cltypes.SignedVoluntaryExit{
+				VoluntaryExit: &cltypes.VoluntaryExit{Epoch: epoch, ValidatorIndex: validatorIndex},
+			},
+		}
+	}
+	first, second := exitAt(1), exitAt(2)
+
+	errs := processInOneBatch(t.T(), verifier, verifier.voluntaryExitVerify,
+		func() error { return service.ProcessMessage(context.Background(), nil, first) },
+		func() error { return service.ProcessMessage(context.Background(), nil, second) },
+	)
+	t.Require().NoError(errs[0])
+	t.Require().ErrorIs(errs[1], ErrIgnore, "a second exit of the validator must not be accepted")
+	exit, ok := t.operationsPool.VoluntaryExitsPool.Get(validatorIndex)
+	t.Require().True(ok)
+	t.Require().Equal(first.SignedVoluntaryExit, exit)
+}

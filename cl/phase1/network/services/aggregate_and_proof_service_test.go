@@ -1846,3 +1846,26 @@ func TestAggregateAndProofIgnoresAggregateOutsideGossipSlotWindow(t *testing.T) 
 		})
 	}
 }
+
+func TestAggregateAndProofSecondAggregateOfAnAggregatorInOneBatchIsIgnored(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	cfg := clparams.MainnetBeaconConfig
+	agg, s := getAggregateAndProofAndState()
+	epoch := agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot / cfg.SlotsPerEpoch
+	version := cfg.GetCurrentStateVersion(epoch)
+	service, encoded := setupValidAggregateGossipMessage(t, &cfg, agg, s, version)
+	verifier := NewBatchSignatureVerifier(t.Context(), nil)
+	service.(*aggregateAndProofServiceImpl).batchSignatureVerifier = verifier
+	second, err := service.DecodeGossipMessage("peer", encoded, version)
+	require.NoError(t, err)
+	second.SignedAggregateAndProof.Signature[0] ^= 1
+
+	errs := processInOneBatch(t, verifier, verifier.aggregateProofVerify,
+		func() error { return service.ProcessMessage(context.Background(), nil, agg) },
+		func() error { return service.ProcessMessage(context.Background(), nil, second) },
+	)
+	require.NoError(t, errs[0])
+	require.ErrorIs(t, errs[1], ErrIgnore, "a second aggregate of the aggregator for the epoch must not be accepted")
+	require.ErrorIs(t, errs[1], ErrAggregatorAlreadyKnown)
+}

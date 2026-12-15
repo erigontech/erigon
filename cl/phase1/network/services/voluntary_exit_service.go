@@ -206,6 +206,9 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 		SignRoots:   [][]byte{signingRoot[:]},
 		Pks:         [][]byte{pk[:]},
 		SendingPeer: msg.Receiver,
+		Claim: func() error {
+			return s.claimExit(voluntaryExit.ValidatorIndex)
+		},
 		F: func() {
 			stored = s.storeVerifiedExit(msg.SignedVoluntaryExit)
 		},
@@ -224,15 +227,18 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 	return nil
 }
 
-func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit) bool {
-	index := exit.VoluntaryExit.ValidatorIndex
+func (s *voluntaryExitService) claimExit(index uint64) error {
 	if s.operationsPool.VoluntaryExitsPool.Has(index) {
-		return false
+		return ErrIgnore
 	}
 	if seen, _ := s.seen.ContainsOrAdd(index, struct{}{}); seen {
-		return false
+		return ErrIgnore
 	}
-	if !s.operationsPool.VoluntaryExitsPool.Insert(index, exit) {
+	return nil
+}
+
+func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit) bool {
+	if !s.operationsPool.VoluntaryExitsPool.Insert(exit.VoluntaryExit.ValidatorIndex, exit) {
 		return false
 	}
 	s.emitters.Operation().SendVoluntaryExit(exit)
