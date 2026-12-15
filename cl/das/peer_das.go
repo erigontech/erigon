@@ -616,8 +616,8 @@ func (d *peerdas) PruneBelow(slot uint64) error {
 	d.pruneBlobRecoveriesBelow(slot)
 	// A partial failure still advances the floor: pruneBelow attempts every bucket, so it
 	// leaves stragglers rather than an untouched store, and the floor only understates them.
-	// The prune floor does not mean the columns above it are stored, so advertise the lowest
-	// stored bucket when it is higher. It drops when a backfill fills lower buckets.
+	// The prune floor does not mean the columns above it are stored, so advertise the earliest
+	// stored column slot when it is higher. It drops when a backfill stores earlier columns.
 	stored, found, storedErr := d.columnStorage.EarliestStoredSlot()
 	if storedErr == nil {
 		d.state.SetLocalReadFloor(max(slot, stored))

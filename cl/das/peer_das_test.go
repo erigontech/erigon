@@ -563,7 +563,7 @@ func TestPeerDasPruneBelowDoesNotAdvertiseColumnsPrunedUnderAShorterWindow(t *te
 	d := &peerdas{state: state, columnStorage: blob_storage.NewDataColumnStore(fs, &cfg, beaconevents.NewEventEmitter())}
 	require.NoError(t, d.PruneBelow(5_000))
 
-	require.Equal(t, uint64(30_000), state.GetEarliestAvailableSlot())
+	require.Equal(t, uint64(35_000), state.GetEarliestAvailableSlot())
 }
 
 func TestPeerDasPruneBelowFollowsBackfilledColumnsDown(t *testing.T) {
@@ -580,12 +580,12 @@ func TestPeerDasPruneBelowFollowsBackfilledColumnsDown(t *testing.T) {
 
 	write(35_000)
 	require.NoError(t, d.PruneBelow(5_000))
-	require.Equal(t, uint64(30_000), state.GetEarliestAvailableSlot())
+	require.Equal(t, uint64(35_000), state.GetEarliestAvailableSlot())
 
 	write(25_000)
 	write(15_000)
 	require.NoError(t, d.PruneBelow(5_000))
-	require.Equal(t, uint64(10_000), state.GetEarliestAvailableSlot())
+	require.Equal(t, uint64(15_000), state.GetEarliestAvailableSlot())
 }
 
 func TestPeerDasPruneBelowUpdatesRecoveryOwnership(t *testing.T) {
