@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/protocol/da"
 	"github.com/erigontech/erigon/eez/prove"
+	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -98,7 +99,7 @@ func (b *Batcher) Batch(cursor common.Hash, blocks []*types.Block, fx Effects, c
 		system := 0
 		for j, tx := range block.Transactions() {
 			if err := b.ordinary(tx); err != nil {
-				if i == len(blocks)-1 && tx.Type() == protocol.SystemTxType {
+				if i == len(blocks)-1 && systemtx.IsSystem(tx) {
 					system++
 					continue
 				}
@@ -201,7 +202,7 @@ func (b *Batcher) Batch(cursor common.Hash, blocks []*types.Block, fx Effects, c
 	}, nil
 }
 
-var systemAddress = accounts.InternAddress(protocol.SystemAddress)
+var systemAddresses = []accounts.Address{accounts.InternAddress(protocol.SystemAddress), accounts.InternAddress(protocol.NativeSystemAddress)}
 
 // ordinary fails for a system transaction, by type or by sender.
 func (b *Batcher) ordinary(tx types.Transaction) error {
@@ -213,7 +214,7 @@ func (b *Batcher) ordinary(tx types.Transaction) error {
 	if err != nil {
 		return err
 	}
-	if sender == systemAddress {
+	if slices.Contains(systemAddresses, sender) {
 		return errors.New("system transaction by its sender")
 	}
 	return nil

@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -55,7 +56,7 @@ func (fx *effects) richBlock(block *types.Block, rollupID uint64) (*composepb.Ri
 		r.OutboundEntries = append(r.OutboundEntries, e)
 	}
 	for _, tx := range block.Transactions() {
-		if tx.Type() == protocol.SystemTxType {
+		if systemtx.IsSystem(tx) {
 			continue
 		}
 		var b bytes.Buffer

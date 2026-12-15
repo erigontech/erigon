@@ -23,6 +23,7 @@ import (
 
 	"github.com/holiman/uint256"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/protocol"
 	core "github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -50,18 +51,22 @@ type Delivery struct {
 type Deliveries struct {
 	ctx  protocol.SyncTxContext
 	fork *Draft
+	// parent is the Sync block's L1 parent; index, the group of the first
+	// delivery.
+	parent common.Hash
+	index  uint64
 	// Delivered are the deliveries made on fork, in order.
 	Delivered []*Delivery
 }
 
 // NewDeliveries returns the deliveries of calls into ctx.RollupID on a fork of
-// draft.
-func NewDeliveries(ctx protocol.SyncTxContext, draft *Draft) (*Deliveries, error) {
+// draft, the first the group at index of a Sync block on L1 parent parent.
+func NewDeliveries(ctx protocol.SyncTxContext, parent common.Hash, index uint64, draft *Draft) (*Deliveries, error) {
 	fork, err := draft.Fork()
 	if err != nil {
 		return nil, err
 	}
-	return &Deliveries{ctx: ctx, fork: fork}, nil
+	return &Deliveries{ctx: ctx, fork: fork, parent: parent, index: index}, nil
 }
 
 // Dispatch delivers c, returning the target's output. A failed state read
@@ -72,6 +77,8 @@ func (in *Deliveries) Dispatch(c *Call) ([]byte, error) {
 		return nil, Poison(fmt.Errorf("call to rollup %d, not %d", c.RollupID, in.ctx.RollupID))
 	case c.Target == in.ctx.EEZL2:
 		return nil, Poison(errors.New("a call to EEZL2 is not deliverable"))
+	case !in.fork.fullNative():
+		return nil, ErrFull
 	}
 	// refuse marks err final unless a state read failed or the run was cut.
 	refuse := func(err error) error {
@@ -117,15 +124,18 @@ func (in *Deliveries) Dispatch(c *Call) ([]byte, error) {
 	return call.ReturnData, nil
 }
 
-// delivery builds the system transaction delivering call at the fork's
-// next system nonce.
+// delivery builds the native transaction delivering call, the next group,
+// with the gas the end of the fork leaves it.
 func (in *Deliveries) delivery(call *protocol.IncomingCall) (*Delivery, error) {
 	sidecar, err := protocol.NewInboundSidecar(call)
 	if err != nil {
 		return nil, err
 	}
-	tx, err := in.fork.syncTx(in.ctx, nil, []protocol.ExecutionEntry{*sidecar})
+	tx, err := native(protocol.NativeDelivery(sidecar, in.ctx, in.parent, in.index+uint64(len(in.Delivered))))
 	if err != nil {
+		return nil, err
+	}
+	if tx, err = in.fork.Bind(tx); err != nil {
 		return nil, err
 	}
 	return &Delivery{Call: call, Sidecar: sidecar, Tx: tx}, nil

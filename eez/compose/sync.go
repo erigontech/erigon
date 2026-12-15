@@ -29,8 +29,8 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/eez/compose/composepb"
-	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/sequencer"
+	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -402,10 +402,10 @@ func (r *Remote) checkTxs(rich *composepb.RichSyncBlock, b *types.Block) error {
 		return hash, nil
 	}
 	for i, tx := range txs {
-		if tx.Type() == protocol.SystemTxType {
+		if systemtx.IsSystem(tx) {
 			continue
 		}
-		if i == 0 || txs[i-1].Type() != protocol.SystemTxType {
+		if i == 0 || !systemtx.Loads(txs[i-1]) {
 			return fmt.Errorf("user transaction %x at position %d follows no table load", tx.Hash(), i)
 		}
 		var enc bytes.Buffer

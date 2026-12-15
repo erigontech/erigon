@@ -75,7 +75,7 @@ var (
 const l2Rollup = 2
 
 // targetFixture is an L1 whose manager runs EEZL2's code at EEZL2's
-// address, so it creates a proxy where EEZL2 did on window 468's rollup.
+// address, so it creates a proxy where EEZL2 did on window 210's rollup.
 type targetFixture struct {
 	m      *memState
 	header *types.Header

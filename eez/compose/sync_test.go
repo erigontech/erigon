@@ -43,7 +43,13 @@ var testL1Parent = common.Hash{0x1a}
 func richOf(t *testing.T, parent *types.Block, gasUsed uint64, b byte) *composepb.RichSyncBlock {
 	t.Helper()
 	systemtx.Register()
-	load, err := systemtx.New(protocol.SystemTx{ChainID: testL2ChainID, To: protocol.EEZL2Address})
+	load, err := systemtx.NewNative(protocol.NativeTx{
+		ChainID:    testL2ChainID,
+		SourceHash: protocol.SourceHash(testL2ChainID, testL1Parent, 0),
+		GasLimit:   protocol.NativeTxGasCap,
+		To:         protocol.EEZL2Address,
+		Input:      protocol.LoadExecutionTableSelector[:],
+	})
 	require.NoError(t, err)
 	l2Key, err := crypto.GenerateKey()
 	require.NoError(t, err)

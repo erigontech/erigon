@@ -215,7 +215,7 @@ func (noTxns) ProvideTxns(context.Context, ...txnprovider.ProvideOption) ([]type
 
 var errPoolNotStarted = errors.New("txpool not started")
 
-var systemAddress = accounts.InternAddress(protocol.SystemAddress)
+var systemAddresses = []accounts.Address{accounts.InternAddress(protocol.SystemAddress), accounts.InternAddress(protocol.NativeSystemAddress)}
 
 // refused returns why EEZ refuses tx from a block, empty when it does not:
 // blob transactions, which no batch carries, and the EEZ system types and
@@ -227,7 +227,7 @@ func refused(tx types.Transaction) string {
 	case protocol.SystemTxType, protocol.NativeTxType, protocol.HistoryTxType:
 		return "system transaction type"
 	}
-	if sender, ok := tx.GetSender(); ok && sender == systemAddress {
+	if sender, ok := tx.GetSender(); ok && slices.Contains(systemAddresses, sender) {
 		return "system sender"
 	}
 	return ""

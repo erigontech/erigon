@@ -234,7 +234,7 @@ func (k *composition) drop(h *Held) {
 
 // inbound delivers the calls tx, h's L1 transaction, makes into the rollup.
 func (k *composition) inbound(h *Held, tx types.Transaction) error {
-	ds, err := NewDeliveries(k.c.x.Sync, k.draft)
+	ds, err := NewDeliveries(k.c.x.Sync, k.fx.anchor, uint64(len(k.fx.outbound)+len(k.fx.deliveries)), k.draft)
 	if err != nil {
 		return err
 	}
@@ -314,7 +314,10 @@ func (k *composition) outbound(h *Held, tx types.Transaction) error {
 		if err := k.room(h, cost); err != nil {
 			return err
 		}
-		load, err := k.draft.syncTx(x.Sync, []protocol.OutboundSettlement{{Entry: e, UserTx: h.Raw}}, nil)
+		if !fork.fullNative() {
+			return ErrFull
+		}
+		load, err := native(protocol.NativeLoad([]protocol.ExecutionEntry{*e}, h.Raw, x.Sync, k.fx.anchor, uint64(len(k.fx.outbound))))
 		if err != nil {
 			return err
 		}

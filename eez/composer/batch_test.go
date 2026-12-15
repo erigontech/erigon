@@ -219,15 +219,15 @@ func settled(b *protocol.ProofSystemBatch) []common.Hash {
 	return out
 }
 
-// TestBatchOfWindow468 is T-CMP-4 for a batch with effects: from window
-// 468's blocks, the effects its DA publishes and the blocks its entries
-// settle, the batch is the mined one, less its proof.
-func TestBatchOfWindow468(t *testing.T) {
-	blocks, mined, input := window(t, "captured-devnet-window-468")
+// TestBatchOfNativeWindow is T-CMP-4 for a batch with effects: from window
+// 210's blocks, the effects its DA publishes and the blocks its entries
+// settle, the live batch is the one the reference mined, less its proof.
+func TestBatchOfNativeWindow(t *testing.T) {
+	blocks, mined, input := window(t, "native-devnet-mixed-210")
 	fx := effectsOf(t, mined)
 	require.Len(t, fx.Outbound, 2)
 	require.Len(t, fx.Inbound, 1)
-	b, err := devnetBatcher(mined.ProofSystems[0]).Batch(blocks[0].ParentHash(), blocks, fx, settled(mined), false)
+	b, err := devnetBatcher(mined.ProofSystems[0]).Batch(blocks[0].ParentHash(), blocks, fx, settled(mined), true)
 	require.NoError(t, err)
 	require.Empty(t, b.Proofs)
 	b.Proofs = mined.Proofs
@@ -235,15 +235,15 @@ func TestBatchOfWindow468(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, input, enc)
 
-	live, err := devnetBatcher(mined.ProofSystems[0]).Batch(blocks[0].ParentHash(), blocks, fx, settled(mined), true)
+	timeless, err := devnetBatcher(mined.ProofSystems[0]).Batch(blocks[0].ParentHash(), blocks, fx, settled(mined), false)
 	require.NoError(t, err)
-	require.Equal(t, uint64(protocol.LiveBlockNumber), live.BlockNumber)
+	require.Zero(t, timeless.BlockNumber)
 }
 
 // TestBatchMovesEther: an outbound effect takes its call's value out of
 // the rollup, an inbound one brings it in.
 func TestBatchMovesEther(t *testing.T) {
-	blocks, mined, _ := window(t, "captured-devnet-window-468")
+	blocks, mined, _ := window(t, "native-devnet-mixed-210")
 	fx := effectsOf(t, mined)
 	fx.Outbound[0].L2ToL1Calls[0].Value = big.NewInt(3)
 	fx.Inbound[0].L2ToL1Calls[0].Value = big.NewInt(5)
@@ -274,7 +274,7 @@ func noCall(e protocol.ExecutionEntry) protocol.ExecutionEntry {
 }
 
 func TestBatchRefuses(t *testing.T) {
-	blocks, mined, _ := window(t, "captured-devnet-window-468")
+	blocks, mined, _ := window(t, "native-devnet-mixed-210")
 	bt := devnetBatcher(mined.ProofSystems[0])
 	cursor := blocks[0].ParentHash()
 	fx := effectsOf(t, mined)

@@ -23,14 +23,15 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/internal/stateless"
+	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/types"
 )
 
-// TestCandidatesOfWindow468: the blocks the entries of window 468's batch
+// TestCandidatesOfNativeWindow: the blocks the entries of window 210's batch
 // settle are the siblings of its Sync block carrying its prefixes.
-func TestCandidatesOfWindow468(t *testing.T) {
+func TestCandidatesOfNativeWindow(t *testing.T) {
 	w := loadSyncWindow(t)
-	ends := PairEnds(w.sync.Transactions())
+	ends := systemtx.GroupEnds(w.sync.Transactions())
 	require.Equal(t, []int{2, 4, 5}, ends)
 	got, err := Candidates(w.config, w.engine, w.sync, w.witness, ends)
 	require.NoError(t, err)

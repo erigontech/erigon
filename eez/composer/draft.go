@@ -112,6 +112,10 @@ func endTx(ibs *state.IntraBlockState, rules *chain.Rules) error {
 // the draft's context with the context's error; either leaves the draft
 // unusable.
 func (d *Draft) Apply(tx types.Transaction, tracer *tracing.Hooks) (*types.Receipt, error) {
+	tx, err := d.Bind(tx)
+	if err != nil {
+		return nil, err
+	}
 	i := len(d.txs)
 	evm := core.CreateEVM(d.config, d.blockHash, d.engine, accounts.InternAddress(d.header.Coinbase), d.ibs, d.header, vm.Config{Tracer: tracer})
 	if d.ctx != nil {
@@ -139,6 +143,21 @@ func (d *Draft) Apply(tx types.Transaction, tracer *tracing.Hooks) (*types.Recei
 	}
 	d.txs, d.receipts = txs, append(d.receipts, receipt)
 	return receipt, nil
+}
+
+// Bind returns tx with the gas the engine binds it to at the end of the
+// draft: a native transaction's, what its position leaves.
+func (d *Draft) Bind(tx types.Transaction) (types.Transaction, error) {
+	return core.BindTxGas(d.engine, d.config.IsAmsterdam(d.header.Time), tx, d.gp)
+}
+
+// fullNative reports whether a native transaction at the end of the draft
+// has the full budget, the one it has at the start of an empty block. A
+// Sync block's groups precede its other transactions, so a group with less
+// follows another; it waits for the next block rather than run on less gas
+// than it was composed for.
+func (d *Draft) fullNative() bool {
+	return d.gp.Gas() >= protocol.NativeTxGasLimit(d.header.GasLimit)
 }
 
 // Fork returns a draft with the same transactions, on a fresh state, ended
@@ -177,22 +196,16 @@ func (d *Draft) Nonce(addr common.Address) (uint64, error) {
 	return n, err
 }
 
-// syncTx builds the system transaction of the one Sync pair settling
-// outbound or delivering inbound, at the draft's next system nonce. An entry
-// that cannot lower is poison.
-func (d *Draft) syncTx(ctx protocol.SyncTxContext, outbound []protocol.OutboundSettlement, inbound []protocol.ExecutionEntry) (types.Transaction, error) {
-	nonce, err := d.Nonce(protocol.SystemAddress)
-	if err != nil {
-		return nil, err
-	}
-	pairs, err := protocol.BuildSyncPairs(outbound, inbound, ctx, nonce)
+// native decodes enc, a type-0x45 transaction protocol lowered with err. An
+// entry that cannot lower is poison.
+func native(enc []byte, err error) (types.Transaction, error) {
 	switch {
 	case err != nil:
 		return nil, Poison(err)
-	case len(pairs) != 1:
-		return nil, fmt.Errorf("lowered to %d Sync pairs, not one", len(pairs))
+	case enc == nil:
+		return nil, errors.New("another rollup's sidecar lowers to no transaction")
 	}
-	return types.DecodeTransaction(pairs[0].SystemTx)
+	return types.DecodeTransaction(enc)
 }
 
 // Txs returns the draft's transactions.

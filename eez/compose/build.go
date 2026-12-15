@@ -25,8 +25,8 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/deriver"
-	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/sequencer"
+	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -188,7 +188,7 @@ func (r *Remote) checkBlock(enc []byte, in arrived) (*types.Block, *composepb.Su
 	var hashes []common.Hash
 	da := 0
 	for i, tx := range b.Transactions() {
-		if tx.Type() == protocol.SystemTxType {
+		if systemtx.IsSystem(tx) {
 			return nil, refusal(composepb.SubmitRefusal_SUBMIT_REFUSAL_INVALID, fmt.Sprintf("transaction %d is a system transaction", i))
 		}
 		if budget := r.cfg.DABudget; budget > 0 {
