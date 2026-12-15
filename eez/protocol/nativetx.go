@@ -28,8 +28,9 @@ import (
 	"github.com/erigontech/erigon/execution/rlp"
 )
 
-// EIP-2718 types of the unsigned transactions of eez-rollupX v0.1: a native
-// cross-chain call to EEZL2, and an L1 history update.
+// EIP-2718 types of the unsigned transactions: a native cross-chain call to
+// EEZL2, of eez-rollup0 and eez-rollupX v0.1, and an L1 history update, of
+// eez-rollupX v0.1.
 const (
 	NativeTxType  byte = 0x45
 	HistoryTxType byte = 0x46
@@ -80,10 +81,11 @@ type NativeTx struct {
 	Input      []byte
 }
 
-// Validate rejects a target other than EEZL2 and a gas limit above the cap.
+// Validate rejects a target other than a rule set's EEZL2 and a gas limit
+// above the cap. Execution binds the target to the chain's EEZL2.
 func (tx *NativeTx) Validate() error {
 	switch {
-	case tx.To != RollupXEEZL2Address:
+	case !IsEEZL2(tx.To):
 		return fmt.Errorf("%w: target %v is not EEZL2", ErrNativeTx, tx.To)
 	case tx.GasLimit > NativeTxGasCap:
 		return fmt.Errorf("%w: gas limit %d above %d", ErrNativeTx, tx.GasLimit, NativeTxGasCap)

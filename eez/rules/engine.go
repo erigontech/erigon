@@ -213,11 +213,11 @@ func (e *Engine) PostProcessTx(_ *chain.Config, ibs *state.IntraBlockState, txs 
 	return e.burnProtocolBalances(ibs)
 }
 
-// BindTxGas gives a rollupX v0.1 native transaction the gas its block admits,
-// at most protocol.NativeTxGasCap.
+// BindTxGas gives a native transaction the gas its block admits, at most
+// protocol.NativeTxGasCap.
 func (e *Engine) BindTxGas(txn types.Transaction, gasLeft uint64) (types.Transaction, error) {
 	native, ok := txn.(*systemtx.NativeTransaction)
-	if !ok || e.l2.RuleSet() != config.RollupXV01 {
+	if !ok || !config.HasNativeTxs(e.l2.RuleSet()) {
 		return txn, nil
 	}
 	gas := protocol.NativeTxGasLimit(gasLeft)
@@ -287,8 +287,8 @@ func (e *Engine) IsServiceTransaction(sender accounts.Address, _ rules.SystemCal
 }
 
 // ValidateBlockPostExecution applies the default checks and rejects blob
-// transactions, which EEZ chains do not support, and under rollupX v0.1 the
-// misplaced system transactions.
+// transactions, which EEZ chains do not support, and under the rule sets of
+// type 0x45 the misplaced system transactions.
 func (e *Engine) ValidateBlockPostExecution(chainConfig *chain.Config, header *types.Header, gasUsed, blobGasUsed uint64,
 	checkReceipts, checkBloom bool, receipts types.Receipts, txns types.Transactions, logger log.Logger,
 ) error {
@@ -297,25 +297,29 @@ func (e *Engine) ValidateBlockPostExecution(chainConfig *chain.Config, header *t
 			return fmt.Errorf("%w: block %d: blob transaction %d", rules.ErrInvalidBlock, header.Number.Uint64(), i)
 		}
 	}
-	if e.l2.RuleSet() == config.RollupXV01 {
-		if err := e.validateV01(header, receipts, txns); err != nil {
+	if config.HasNativeTxs(e.l2.RuleSet()) {
+		if err := e.validateSystemTxs(header, receipts, txns); err != nil {
 			return fmt.Errorf("%w: block %d: %w", rules.ErrInvalidBlock, header.Number.Uint64(), err)
 		}
 	}
 	return e.Merge.ValidateBlockPostExecution(chainConfig, header, gasUsed, blobGasUsed, checkReceipts, checkBloom, receipts, txns, logger)
 }
 
-// validateV01 checks the positions of the rollupX v0.1 system transactions:
-// a history update only first and in an update block, succeeding without
-// logs; a native transaction calling loadExecutionTable or
-// executeIncomingCrossChainCall; and every load followed by an ordinary
-// transaction. Execution checks a native transaction's gas (BindTxGas).
-func (e *Engine) validateV01(header *types.Header, receipts types.Receipts, txns types.Transactions) error {
+// validateSystemTxs checks the positions of the system transactions: a
+// native transaction calling loadExecutionTable or
+// executeIncomingCrossChainCall, and every load followed by an ordinary
+// transaction; under rollupX v0.1 a history update only first and in an
+// update block, succeeding without logs, and no type 0x76. Execution checks
+// a native transaction's gas (BindTxGas).
+func (e *Engine) validateSystemTxs(header *types.Header, receipts types.Receipts, txns types.Transactions) error {
+	v01 := e.l2.RuleSet() == config.RollupXV01
 	withReceipts := len(receipts) == len(txns)
 	for i, txn := range txns {
 		switch txn.Type() {
 		case protocol.HistoryTxType:
 			switch {
+			case !v01:
+				return fmt.Errorf("history update %d outside rollupX v0.1", i)
 			case i > 0:
 				return fmt.Errorf("history update at %d", i)
 			case !e.l2.RollupX.HistoryUpdate(header.Number.Uint64()):
@@ -331,7 +335,9 @@ func (e *Engine) validateV01(header *types.Header, receipts types.Receipts, txns
 				return fmt.Errorf("load %d without its user transaction", i)
 			}
 		case protocol.SystemTxType:
-			return fmt.Errorf("type 0x76 transaction %d", i)
+			if v01 {
+				return fmt.Errorf("type 0x76 transaction %d", i)
+			}
 		}
 	}
 	return nil

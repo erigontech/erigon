@@ -169,13 +169,14 @@ func TestNativeTxRejects(t *testing.T) {
 	require.NoError(t, err)
 
 	for name, tx := range map[string]NativeTx{
-		"rollup0 EEZL2":  {ChainID: 1, To: EEZL2Address},
 		"gas above cap":  {ChainID: 1, GasLimit: NativeTxGasCap + 1, To: RollupXEEZL2Address},
 		"other contract": {ChainID: 1, To: HistoryAddress},
 	} {
 		_, err := tx.MarshalBinary()
 		require.ErrorIs(t, err, ErrNativeTx, name)
 	}
+	_, err = (&NativeTx{ChainID: 1, To: EEZL2Address}).MarshalBinary()
+	require.NoError(t, err, "rollup0's EEZL2")
 	for name, b := range map[string][]byte{
 		"empty":          nil,
 		"type 0x76":      append([]byte{SystemTxType}, enc[1:]...),

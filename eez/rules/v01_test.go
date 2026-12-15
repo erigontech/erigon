@@ -194,7 +194,7 @@ func TestV01Validate(t *testing.T) {
 		{"other selector", 5, types.Transactions{native(t, [4]byte{1, 2, 3, 4}, gas)}, ok(1), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := e.validateV01(header(tc.number), tc.receipts, tc.txs)
+			err := e.validateSystemTxs(header(tc.number), tc.receipts, tc.txs)
 			if tc.valid {
 				require.NoError(t, err)
 			} else {
