@@ -836,6 +836,40 @@ func TestReplacementFeesDecidePeerSkip(t *testing.T) {
 	}
 }
 
+func TestUnrelatedSenderPenaltyKeepsPeerSkipAfterReplacement(t *testing.T) {
+	ctx := t.Context()
+	pool, overLimit, _ := blobPoolWithSenderOverAccountSlots(t)
+	pool.pragueTime = common.NewUint64(0)
+	sender, other := common.Address{1}, common.Address{3}
+	badCopy := badCopyOfPooledBlob(t, pool, sender, 11)
+	replacement := makeBlobSlot(12, false)
+	replacement.GetTipCap().SetUint64(300_000)
+	replacement.GetFeeCap().SetUint64(500_000)
+	replacement.GetBlobFeeCap().SetUint64(500_000)
+
+	var first, second TxnSlots
+	first.Append(newTestSenderTxnSlot(t, overLimit, 2), overLimit[:], false)
+	first.Append(&replacement, sender[:], false)
+	pool.AddRemoteTxns(ctx, first, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+
+	// The copy qualifies on its own even after replacement. Its bad proof
+	// must stop both signer recovery and further proof checks for this peer.
+	setCode := remoteSetCodeTxn(t, 0, 1)
+	next := makeBlobSlot(13, true)
+	second.Append(badCopy, sender[:], false)
+	second.Append(setCode, other[:], false)
+	second.Append(&next, other[:], false)
+	pool.AddRemoteTxns(ctx, second, gointerfaces.ConvertHashToH512([64]byte{2}), nil)
+
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []txpoolcfg.DiscardReason{
+		txpoolcfg.Spammer, txpoolcfg.Success, txpoolcfg.UnmatchedBlobTxExt,
+		txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.SkippedAfterKZGFailure,
+	}, reasons)
+	assert.Nil(t, setCode.AuthAndNonces)
+}
+
 func TestPooledProofKeepsCompletedSidecarRejection(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -885,6 +919,23 @@ func blobReplacementBatch(t *testing.T, pool *TxPool, sender common.Address) (su
 	tx.FeeCap.SetUint64(500_000)
 	tx.MaxFeePerBlobGas.SetUint64(500_000)
 	return successor, &slot, badCopy
+}
+
+func TestRejectedReplacementCannotUseItsOwnPenalty(t *testing.T) {
+	pool := seedBlobKZGTestPool(t, t.Context())
+	require.NoError(t, pool.start(t.Context()))
+	sender := common.Address{1}
+	successor, replacement, badCopy := blobReplacementBatch(t, pool, sender)
+	pool.cfg.AccountSlots = 1
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, successor))
+
+	// The replacement's penalty evicts the successor. It cannot make the
+	// replacement itself eligible, so the original stays pooled.
+	next := makeBlobSlot(13, true)
+	next.Txn.(*types.BlobTx).GasLimit = 100_000
+	next.Nonce, next.Txn.(*types.BlobTx).Nonce = 1, 1
+	got := submitRemoteTxns(t, pool, sender, replacement, badCopy, &next)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, got)
 }
 
 func TestSenderPenaltyCanLowerReplacementTipBeforePeerSkip(t *testing.T) {
