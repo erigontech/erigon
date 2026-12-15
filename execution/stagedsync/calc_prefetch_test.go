@@ -101,27 +101,10 @@ func TestComputeAhead_FirstBlockSkipsBranchPrefetch(t *testing.T) {
 	require.False(t, started)
 }
 
-type leafRead struct {
-	domain kv.Domain
-	key    string
-}
-
 type leafReadCountingDB struct {
 	kv.TemporalRoDB
 	mu    sync.Mutex
-	reads map[leafRead]struct{}
-}
-
-func (db *leafReadCountingDB) readKeys(domain kv.Domain) []string {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	var keys []string
-	for r := range db.reads {
-		if r.domain == domain {
-			keys = append(keys, r.key)
-		}
-	}
-	return keys
+	reads map[kv.Domain]map[string]struct{}
 }
 
 func (db *leafReadCountingDB) BeginRo(ctx context.Context) (kv.Tx, error) {
@@ -138,9 +121,9 @@ type leafReadCountingTx struct {
 }
 
 func (tx *leafReadCountingTx) GetLatest(domain kv.Domain, k []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
-	if domain == kv.AccountsDomain || domain == kv.StorageDomain {
+	if keys := tx.db.reads[domain]; keys != nil {
 		tx.db.mu.Lock()
-		tx.db.reads[leafRead{domain: domain, key: string(k)}] = struct{}{}
+		keys[string(k)] = struct{}{}
 		tx.db.mu.Unlock()
 	}
 	return tx.TemporalTx.GetLatest(domain, k, opts)
@@ -154,7 +137,7 @@ func TestCalculatorRootUnchangedByBranchPrefetch(t *testing.T) {
 		newAddrs[i] = common.Address{0: 0xfe, 1: byte(i * 53), 19: byte(i + 1)}
 	}
 
-	root := func(prefetch, amsterdam bool) ([]byte, []string, []string) {
+	root := func(prefetch, amsterdam bool) ([]byte, map[string]struct{}, map[string]struct{}) {
 		defer func(readAhead bool, workers int) {
 			dbg.ReadAhead, dbg.TrieBALWarmupers = readAhead, workers
 		}(dbg.ReadAhead, dbg.TrieBALWarmupers)
@@ -171,7 +154,10 @@ func TestCalculatorRootUnchangedByBranchPrefetch(t *testing.T) {
 		defer doms.Close()
 		doms.SetDisableInlineTouchKey(true)
 
-		countingDB := &leafReadCountingDB{TemporalRoDB: db, reads: map[leafRead]struct{}{}}
+		countingDB := &leafReadCountingDB{TemporalRoDB: db, reads: map[kv.Domain]map[string]struct{}{
+			kv.AccountsDomain: {},
+			kv.StorageDomain:  {},
+		}}
 		in := make(chan applyResult, 128)
 		out := make(chan commitmentResult, 128)
 		cc, err := newCommitmentCalculator(ctx, ctx, doms, countingDB, &chain.Config{}, "test", logger, true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
@@ -198,7 +184,7 @@ func TestCalculatorRootUnchangedByBranchPrefetch(t *testing.T) {
 		cc.Stop()
 		require.Equal(t, prefetch && !amsterdam, started, "the first touched key starts the prefetch, except on BAL blocks the read-ahead covers")
 		require.Equal(t, started, running, "the pool keeps running through the fold")
-		return (<-out).rootHash, countingDB.readKeys(kv.AccountsDomain), countingDB.readKeys(kv.StorageDomain)
+		return (<-out).rootHash, countingDB.reads[kv.AccountsDomain], countingDB.reads[kv.StorageDomain]
 	}
 
 	seed := make(map[string]struct{}, len(addrs))
@@ -218,7 +204,7 @@ func TestCalculatorRootUnchangedByBranchPrefetch(t *testing.T) {
 		touched[string(a[:])] = struct{}{}
 	}
 	displaced := 0
-	for _, k := range onReads {
+	for k := range onReads {
 		require.Contains(t, seed, k, "the prefetch reads only leaves that existed before the block, %x is not one", k)
 		if _, ok := touched[k]; !ok {
 			displaced++
