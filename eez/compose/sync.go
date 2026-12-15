@@ -132,12 +132,13 @@ func (r *Remote) unavailable(t *composepb.Ticket, reason string) {
 }
 
 // Outcome sends o, what became of the held rich Sync block, to its composer.
-// Staged records it as the batch's builder; it, NotPosted, the settlement's
-// own failure, or the provers' failure ends the slot, the other answers
-// released. A refused block or a rejection strikes its
-// composer, and the next answer, unless judged alike, takes its place before
-// the ticket's deadline: a rejection turns down an identical answer, a
-// refused block every answer carrying it.
+// Staged records it as the batch's builder; it, NotPosted, or the provers'
+// failure ends the slot, the other answers released. NotPosted strikes the
+// composer: were it not the block's fault, every block would fail alike and
+// the strike only ranks its composer's blocks last for a while. A refused
+// block or a rejection strikes its composer, and the next answer, unless
+// judged alike, takes its place before the ticket's deadline: a rejection
+// turns down an identical answer, a refused block every answer carrying it.
 func (r *Remote) Outcome(o *composepb.Outcome) *composepb.RichSyncBlock {
 	r.mu.Lock()
 	a := r.syncAnswers
@@ -154,7 +155,9 @@ func (r *Remote) Outcome(o *composepb.Outcome) *composepb.RichSyncBlock {
 		r.batchBuilders[common.BytesToHash(k.Staged)] = &batchBuilder{composer: held.composer, numbering: held.numbering, name: held.name, ticket: a.ticket.GetId(), block: blockRefOf(held.answer.block)}
 		r.mu.Unlock()
 		r.sendOutcome(a.ticket, held, o)
-	case *composepb.Outcome_NotPosted, *composepb.Outcome_ProverFailed:
+	case *composepb.Outcome_NotPosted:
+		r.judge(a.ticket, held, o, "the settlement could not post its batch")
+	case *composepb.Outcome_ProverFailed:
 		r.sendOutcome(a.ticket, held, o)
 	case *composepb.Outcome_BlockRefused, *composepb.Outcome_Rejected:
 		r.judge(a.ticket, held, o, "the settlement could not stage it")
