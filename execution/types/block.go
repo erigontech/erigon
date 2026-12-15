@@ -1612,10 +1612,10 @@ func (b *Block) Size() common.StorageSize {
 	if size := b.size.Load(); size > 0 {
 		return common.StorageSize(size)
 	}
-	c := writeCounter(0)
-	_ = rlp.Encode(&c, b)
-	b.size.Store(uint64(c))
-	return common.StorageSize(c)
+	payloadSize, _, _, _ := b.payloadSize()
+	size := uint64(rlp.ListPrefixLen(payloadSize) + payloadSize)
+	b.size.Store(size)
+	return common.StorageSize(size)
 }
 
 // SanityCheck can be used to prevent that unbounded fields are
@@ -1644,13 +1644,6 @@ func (b *Block) HashCheck(fullCheck bool) error {
 	}
 
 	return nil
-}
-
-type writeCounter common.StorageSize
-
-func (c *writeCounter) Write(b []byte) (int, error) {
-	*c += writeCounter(len(b))
-	return len(b), nil
 }
 
 func CalcUncleHash(uncles []*Header) common.Hash {
