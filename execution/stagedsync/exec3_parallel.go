@@ -1168,7 +1168,8 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 							kind = stopReachedMax
 						}
 						pe.cancelExecLoop(&stopCause{block: blockResult.BlockNum, kind: kind})
-						if drop := pe.chaosFaults.DropLastBlockResult; pe.enableChaosMonkey && drop != nil && drop(blockResult.BlockNum) {
+						drop := pe.chaosFaults.DropLastBlockResult
+						if pe.enableChaosMonkey && drop != nil && drop(blockResult.BlockNum) {
 							return nil
 						}
 					}

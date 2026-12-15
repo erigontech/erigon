@@ -208,19 +208,21 @@ func testRejectedCatchupRetry(t *testing.T, accepted int, finalizedOnly bool) {
 
 func TestForkchoiceRetriesAfterIncompleteExecution(t *testing.T) {
 	// Use a catch-up batch so the executor enables deterministic fault injection.
-	const count = 20
-	var dropped atomic.Uint64
+	const blockCount = 20
+	var droppedBlockNum atomic.Uint64
 	m := New(t, WithExecutionFaults(chaos_monkey.Faults{
-		DropLastBlockResult: func(n uint64) bool { return dropped.CompareAndSwap(0, n) },
+		DropLastBlockResult: func(blockNum uint64) bool {
+			return droppedBlockNum.CompareAndSwap(0, blockNum)
+		},
 	}))
-	chain, err := m.GenerateChain(count, nil)
+	chain, err := m.GenerateChain(blockCount, nil)
 	require.NoError(t, err)
 	requireBlocksInserted(t, m, chain.Blocks...)
 	head := chain.TopBlock.Header()
 
 	result, err := m.UpdateForkChoice(t.Context(), head)
 	require.ErrorContains(t, err, "without a blockResult", "unexpected forkchoice result %+v", result)
-	require.EqualValues(t, count, dropped.Load())
+	require.EqualValues(t, blockCount, droppedBlockNum.Load())
 	require.NotErrorIs(t, err, rules.ErrInvalidBlock)
 
 	result, err = m.UpdateForkChoice(t.Context(), head)

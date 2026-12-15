@@ -527,65 +527,49 @@ func TestExecLoopExitCheckConcurrentReads(t *testing.T) {
 
 // A size-limited batch can resume only if every started block has a result.
 func TestApplyLoopPartialBatchReturnsErrLoopExhausted(t *testing.T) {
-	type result struct {
-		err         error
-		isExhausted bool
-		isOK        bool
-	}
-
-	run := func(txResultBlocks, appliedBlocks map[uint64]struct{}, sc *stopCause, lastBlockResult, maxBlockNum, startBlockNum uint64) result {
-		// The decision tree (mirroring exec3_parallel.go's applyResults-close
-		// branch in execErr's anonymous func — keep these branches in sync with
-		// the production sequence): missing check → stopCause kind → maxBlock
-		// fallback → ErrLoopExhausted.
+	// run models how the apply loop ends a batch when the result channel closes.
+	// Keep the order of these checks in sync with the apply loop.
+	run := func(txResultBlocks, appliedBlocks map[uint64]struct{}, stop *stopCause, lastBlockNum, maxBlockNum uint64) error {
 		if missing := applyLoopMissingBlocks(txResultBlocks, appliedBlocks); len(missing) > 0 {
-			return result{err: fmt.Errorf("missing blockResult for %v", missing)}
+			return fmt.Errorf("missing blockResult for %v", missing)
 		}
-		if sc != nil {
-			switch sc.kind {
+		exhausted := &ErrLoopExhausted{From: 1, To: lastBlockNum, Reason: "block batch is full"}
+		if stop != nil {
+			switch stop.kind {
 			case stopReachedMax:
-				return result{isOK: true}
+				return nil
 			case stopMoreWork:
-				return result{err: &ErrLoopExhausted{From: startBlockNum, To: lastBlockResult, Reason: "block batch is full"}, isExhausted: true}
+				return exhausted
 			}
 		}
-		if lastBlockResult >= maxBlockNum {
-			return result{isOK: true}
+		if lastBlockNum >= maxBlockNum {
+			return nil
 		}
-		return result{
-			err:         &ErrLoopExhausted{From: startBlockNum, To: lastBlockResult, Reason: "block batch is full"},
-			isExhausted: true,
-		}
+		return exhausted
 	}
 
 	t.Run("partial batch, size-limit hit — exhausted (the regression case)", func(t *testing.T) {
-		got := run(blockNumberSet(1, 2, 3, 4, 5), blockNumberSet(1, 2, 3, 4, 5), &stopCause{kind: stopMoreWork}, 5, 200, 1)
-		if !got.isExhausted {
-			t.Fatalf("expected ErrLoopExhausted, got: %+v", got)
-		}
-		if !errors.Is(got.err, &ErrLoopExhausted{}) {
-			t.Errorf("err must wrap *ErrLoopExhausted, got: %v", got.err)
-		}
+		blocks := blockNumberSet(1, 2, 3, 4, 5)
+		err := run(blocks, blocks, &stopCause{kind: stopMoreWork}, 5, 200)
+		require.ErrorIs(t, err, &ErrLoopExhausted{})
 	})
 
 	t.Run("full batch, max reached — clean nil", func(t *testing.T) {
-		got := run(blockNumberSet(1, 2, 3), blockNumberSet(1, 2, 3), &stopCause{kind: stopReachedMax}, 3, 3, 1)
-		if !got.isOK {
-			t.Fatalf("expected clean nil, got: %+v", got)
-		}
+		blocks := blockNumberSet(1, 2, 3)
+		err := run(blocks, blocks, &stopCause{kind: stopReachedMax}, 3, 3)
+		require.NoError(t, err)
 	})
 
 	t.Run("missing block result fails the batch", func(t *testing.T) {
-		got := run(blockNumberSet(1, 2, 3), blockNumberSet(1, 2), nil, 2, 5, 1)
-		require.ErrorContains(t, got.err, "missing blockResult")
-		require.False(t, got.isExhausted)
+		err := run(blockNumberSet(1, 2, 3), blockNumberSet(1, 2), nil, 2, 5)
+		require.ErrorContains(t, err, "missing blockResult")
+		require.NotErrorIs(t, err, &ErrLoopExhausted{})
 	})
 
 	t.Run("partial batch with single block — exhausted", func(t *testing.T) {
-		got := run(blockNumberSet(1), blockNumberSet(1), &stopCause{kind: stopMoreWork}, 1, 200, 1)
-		if !got.isExhausted {
-			t.Fatalf("expected ErrLoopExhausted, got: %+v", got)
-		}
+		blocks := blockNumberSet(1)
+		err := run(blocks, blocks, &stopCause{kind: stopMoreWork}, 1, 200)
+		require.ErrorIs(t, err, &ErrLoopExhausted{})
 	})
 }
 
