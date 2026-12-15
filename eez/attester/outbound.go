@@ -67,7 +67,9 @@ func (s *settlement) checkOutbound(cands []candidate) ([]outbound, error) {
 		switch {
 		case len(obs) == 0:
 			return nil, s.poison(c.end, "entry %d: transaction %d emits no outbound event", index, c.end)
-		case len(obs) != len(e.L2ToL1Calls):
+		case len(obs) < len(e.L2ToL1Calls):
+			return nil, s.poison(c.end, "entry %d: transaction %d emits %d outbound events for %d calls", index, c.end, len(obs), len(e.L2ToL1Calls))
+		case len(obs) > len(e.L2ToL1Calls):
 			return nil, refuse(codes.FailedPrecondition, "entry %d: transaction %d emits %d outbound events for %d calls", index, c.end, len(obs), len(e.L2ToL1Calls))
 		case len(e.ReturnData) != 0:
 			return nil, refuse(codes.FailedPrecondition, "entry %d: return data on an outbound entry", index)

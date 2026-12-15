@@ -141,6 +141,25 @@ func TestEffectGatesRefuse(t *testing.T) {
 	}
 }
 
+// TestRevertedSiblingLoadNamesItsUser: a reverted load of a transaction's
+// sibling calls names its user transaction, as a load of one call does.
+func TestRevertedSiblingLoadNamesItsUser(t *testing.T) {
+	r := newRequest(t, loadWindow(t, "native-devnet-siblings-1128"))
+	terminal := r.window[len(r.window)-1]
+	txs := terminal.block.Transactions()
+	table, err := protocol.DecodeCanonicalLoadExecutionTable(txs[0].GetData())
+	require.NoError(t, err)
+	require.Len(t, table.Entries, 2, "a load of two calls")
+	terminal.receipts[0] = &types.Receipt{Status: types.ReceiptStatusFailed}
+	_, err = r.effectGates()
+	rf := (*refusal)(nil)
+	require.ErrorAs(t, err, &rf)
+	require.NotNil(t, rf.detail, "%v", err)
+	require.Equal(t, uint32(1), rf.detail.GetOutbound().GetTransactionIndex())
+	hash := txs[1].Hash()
+	require.Equal(t, hash[:], rf.detail.GetOutbound().GetTransactionHash())
+}
+
 // TestSystemTransactionBeforeTheTerminalBlock: block 1059 carries one
 // transaction; recovered from the system address it is refused.
 func TestSystemTransactionBeforeTheTerminalBlock(t *testing.T) {

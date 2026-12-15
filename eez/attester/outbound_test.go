@@ -88,7 +88,7 @@ func TestOutboundRefuses(t *testing.T) {
 		{name: "another call", batch: func(b *protocol.ProofSystemBatch) { b.Entries[2].L2ToL1Calls[0].Data = []byte{1} }, message: "entry 2: call hash", poisoned: -1},
 		{name: "a call no event claims", batch: func(b *protocol.ProofSystemBatch) {
 			b.Entries[1].L2ToL1Calls = append(b.Entries[1].L2ToL1Calls, b.Entries[1].L2ToL1Calls[0])
-		}, message: "transaction 1 emits 1 outbound events for 2 calls", poisoned: -1},
+		}, message: "transaction 1 emits 1 outbound events for 2 calls", poisoned: 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := newRequest(t, w)

@@ -94,8 +94,8 @@ func (s *settlement) checkFraming() ([]candidate, error) {
 }
 
 // pairedUser returns the user transaction a reverted load at index frames:
-// a canonical loadExecutionTable of one entry, carrying no value, followed
-// by a transaction not from the system address.
+// a canonical loadExecutionTable of at least one entry and no static entry,
+// carrying no value, followed by a transaction not from the system address.
 func pairedUser(t *checked, load int) (int, common.Hash, bool) {
 	txs := t.block.Transactions()
 	user := load + 1
@@ -104,7 +104,7 @@ func pairedUser(t *checked, load int) (int, common.Hash, bool) {
 	}
 	tx := txs[load]
 	table, err := protocol.DecodeCanonicalLoadExecutionTable(tx.GetData())
-	if err != nil || len(table.Entries) != 1 || len(table.StaticEntries) != 0 || !tx.GetValue().IsZero() {
+	if err != nil || len(table.Entries) == 0 || len(table.StaticEntries) != 0 || !tx.GetValue().IsZero() {
 		return 0, common.Hash{}, false
 	}
 	return user, txs[user].Hash(), true
