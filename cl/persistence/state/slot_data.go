@@ -115,7 +115,11 @@ func (m *SlotData) Deserialize(r io.Reader) error {
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return err
 	}
-	m.Version = clparams.StateVersion(header[0])
+	version := clparams.StateVersion(header[0])
+	if err := validateSlotDataVersion(version); err != nil {
+		return err
+	}
+	m.Version = version
 	buf := make([]byte, binary.BigEndian.Uint64(header[1:]))
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return err
