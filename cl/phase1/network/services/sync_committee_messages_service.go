@@ -213,12 +213,16 @@ func (s *syncCommitteeMessagesService) checkMessage(subnet *uint64, msg *SyncCom
 			return ErrIgnore
 		}
 		// [IGNORE] The message's slot is for the current slot (with a MAXIMUM_GOSSIP_CLOCK_DISPARITY allowance), i.e. sync_committee_message.slot == current_slot.
-		if !s.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(msg.SyncCommitteeMessage.Slot) {
+		slot := msg.SyncCommitteeMessage.Slot
+		if !s.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(slot) {
+			return ErrIgnore
+		}
+		if !s.beaconChainCfg.GetCurrentStateVersion(slot / s.beaconChainCfg.SlotsPerEpoch).HasSyncCommittee() {
 			return ErrIgnore
 		}
 		// [REJECT] The subnet_id is valid for the given validator, i.e. subnet_id in compute_subnets_for_sync_committee(state, sync_committee_message.validator_index).
 		// The committee is the one that signs for the message slot, which is the next committee at the last slot of a period.
-		subnets, err := subnets.ComputeSubnetsForSyncCommittee(headState, msg.SyncCommitteeMessage.Slot, msg.SyncCommitteeMessage.ValidatorIndex)
+		subnets, err := subnets.ComputeSubnetsForSyncCommittee(headState, slot, msg.SyncCommitteeMessage.ValidatorIndex)
 		if errors.Is(err, state.ErrSyncCommitteeNotInState) {
 			return fmt.Errorf("%w: %w", ErrIgnore, err)
 		}
@@ -227,7 +231,7 @@ func (s *syncCommitteeMessagesService) checkMessage(subnet *uint64, msg *SyncCom
 		}
 		seenSyncCommitteeMessageIdentifier := seenSyncCommitteeMessage{
 			subnet:         *subnet,
-			slot:           msg.SyncCommitteeMessage.Slot,
+			slot:           slot,
 			validatorIndex: msg.SyncCommitteeMessage.ValidatorIndex,
 		}
 
