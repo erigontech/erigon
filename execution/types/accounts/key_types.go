@@ -35,24 +35,24 @@ var (
 
 // Direct-mapped caches in front of the canon tables: a hit skips the canon lookup, a miss overwrites the slot.
 var (
-	addressTable [addressTableSize]atomic.Value // Address
-	keyTable     [keyTableSize]atomic.Value     // StorageKey
+	addressTable [addressTableSize]atomic.Pointer[common.Address] // Address
+	keyTable     [keyTableSize]atomic.Pointer[common.Hash]        // StorageKey
 	_            = [1]struct{}{}[addressTableSize&(addressTableSize-1)]
 	_            = [1]struct{}{}[keyTableSize&(keyTableSize-1)]
 )
 
-func addressSlot(a common.Address) *atomic.Value {
+func addressSlot(a common.Address) *atomic.Pointer[common.Address] {
 	return &addressTable[binary.BigEndian.Uint32(a[16:])&(addressTableSize-1)]
 }
 
 func InternAddress(a common.Address) Address {
 	slot := addressSlot(a)
-	if h, ok := slot.Load().(Address); ok && h.Value() == a {
-		return h
+	p := slot.Load()
+	if p == nil || *p != a {
+		p = addrCanon.intern(a)
+		slot.Store(p)
 	}
-	h := Address{addrCanon.intern(a)}
-	slot.Store(h)
-	return h
+	return Address{p}
 }
 
 var addrCanon = newCanonTable[common.Address](1 << 18)
@@ -139,7 +139,7 @@ var (
 )
 
 // keySlot mixes both ends of the key: keccak-derived slots differ everywhere, small scalar slots only at the end.
-func keySlot(k common.Hash) *atomic.Value {
+func keySlot(k common.Hash) *atomic.Pointer[common.Hash] {
 	return &keyTable[(binary.BigEndian.Uint32(k[:4])^binary.BigEndian.Uint32(k[28:]))&(keyTableSize-1)]
 }
 
@@ -147,12 +147,12 @@ var keyCanon = newCanonTable[common.Hash](1 << 20)
 
 func InternKey(k common.Hash) StorageKey {
 	slot := keySlot(k)
-	if h, ok := slot.Load().(StorageKey); ok && h.Value() == k {
-		return h
+	p := slot.Load()
+	if p == nil || *p != k {
+		p = keyCanon.intern(k)
+		slot.Store(p)
 	}
-	h := StorageKey{keyCanon.intern(k)}
-	slot.Store(h)
-	return h
+	return StorageKey{p}
 }
 
 func (k StorageKey) IsNil() bool {
