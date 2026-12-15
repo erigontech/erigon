@@ -819,16 +819,19 @@ func rejectNullBodyFields(body string, fields ...requiredBodyField) error {
 	return nil
 }
 
-// MarshalJSON omits the eth1_data and deposits fields removed in Heze.
+// MarshalJSON omits fields unavailable before Bellatrix or removed in Heze.
 func (b *BeaconBody) MarshalJSON() ([]byte, error) {
-	type plain BeaconBody
 	if b.Version < clparams.BellatrixVersion {
-		body := plain(*b)
+		body := *b
+		if !body.Version.HasSyncCommittee() {
+			body.SyncAggregate = nil
+		}
 		body.ExecutionPayload = nil
 		body.ExecutionChanges = nil
 		body.BlobKzgCommitments = nil
-		return json.Marshal(&body)
+		b = &body
 	}
+	type plain BeaconBody
 	if !b.Version.IsHezeLineage() {
 		return json.Marshal((*plain)(b))
 	}

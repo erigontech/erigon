@@ -282,6 +282,23 @@ func NewBlindedBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparam
 	}
 }
 
+func (b *BlindedBeaconBody) MarshalJSON() ([]byte, error) {
+	type bodyJSON BlindedBeaconBody
+	if b.Version >= clparams.BellatrixVersion {
+		return json.Marshal((*bodyJSON)(b))
+	}
+	body := *b
+	if !body.Version.HasSyncCommittee() {
+		body.SyncAggregate = nil
+	}
+	body.ExecutionPayload = nil
+	return json.Marshal(struct {
+		*bodyJSON
+		ExecutionChanges   *solid.ListSSZ[*SignedBLSToExecutionChange] `json:"bls_to_execution_changes,omitempty"`
+		BlobKzgCommitments *solid.ListSSZ[*KZGCommitment]              `json:"blob_kzg_commitments,omitempty"`
+	}{bodyJSON: (*bodyJSON)(&body)})
+}
+
 func (b *BlindedBeaconBody) UnmarshalJSON(buf []byte) error {
 	type bodyJSON BlindedBeaconBody
 	if err := json.Unmarshal(buf, (*bodyJSON)(b)); err != nil {
