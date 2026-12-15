@@ -330,6 +330,8 @@ func (g dataAvailabilityForkGraph) ReplayState(common.Hash) (*state2.CachingBeac
 
 func (dataAvailabilityForkGraph) IsBlockInvalid(common.Hash) bool { return false }
 
+func (dataAvailabilityForkGraph) RangeRetainedBlocks(func(common.Hash, *cltypes.BeaconBlock)) {}
+
 func (g dataAvailabilityForkGraph) GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool) {
 	return g.block, g.block != nil
 }

@@ -1343,7 +1343,7 @@ func (f *ForkChoiceStore) untrackExecutionPayloadRootLocked(blockRoot, execution
 	}
 	if f.forkGraph != nil {
 		retained := false
-		f.forkGraph.RangeRetainedBlocks(func(block *cltypes.BeaconBlock) {
+		f.forkGraph.RangeRetainedBlocks(func(_ common.Hash, block *cltypes.BeaconBlock) {
 			if payload := block.Body.ExecutionPayload; payload != nil && payload.BlockHash == executionBlockHash {
 				retained = true
 			}
@@ -1505,11 +1505,8 @@ func (f *ForkChoiceStore) markPayloadStatus(
 		}
 	}
 	if effective == execution_client.PayloadStatusInvalidated {
-		f.invalidatedExecutionPayloads.LoadOrStore(executionBlockHash, nil)
-		for root := range f.executionPayloadRoots[executionBlockHash] {
-			if root == blockRoot {
-				continue
-			}
+		_, alreadyInvalid := f.invalidatedExecutionPayloads.LoadOrStore(executionBlockHash, nil)
+		invalidateRoot := func(root common.Hash, location payloadSource) {
 			invalidate := func() {
 				if f.verifiedExecutionPayload != nil {
 					f.verifiedExecutionPayload.Remove(root)
@@ -1529,6 +1526,22 @@ func (f *ForkChoiceStore) markPayloadStatus(
 				guard.WithRetainedBlock(root, func(func(common.Hash) bool) { invalidate() })
 			} else {
 				invalidate()
+			}
+		}
+		for root := range f.executionPayloadRoots[executionBlockHash] {
+			if root != blockRoot {
+				invalidateRoot(root, location)
+			}
+		}
+		if !alreadyInvalid && f.forkGraph != nil {
+			var inlineRoots []common.Hash
+			f.forkGraph.RangeRetainedBlocks(func(root common.Hash, block *cltypes.BeaconBlock) {
+				if payload := block.Body.ExecutionPayload; payload != nil && payload.BlockHash == executionBlockHash && root != blockRoot {
+					inlineRoots = append(inlineRoots, root)
+				}
+			})
+			for _, root := range inlineRoots {
+				invalidateRoot(root, payloadInBeaconBlock)
 			}
 		}
 	}

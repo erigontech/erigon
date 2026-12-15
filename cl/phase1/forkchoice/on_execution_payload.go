@@ -900,7 +900,7 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 		keepChain(bid.ParentBlockHash)
 	}
 	// An EMPTY node can still build on a payload whose beacon block was pruned.
-	f.forkGraph.RangeRetainedBlocks(func(block *cltypes.BeaconBlock) {
+	f.forkGraph.RangeRetainedBlocks(func(_ common.Hash, block *cltypes.BeaconBlock) {
 		if bid := block.Body.SignedExecutionPayloadBid; bid != nil && bid.Message != nil {
 			keepChain(bid.Message.BlockHash)
 			keepChain(bid.Message.ParentBlockHash)

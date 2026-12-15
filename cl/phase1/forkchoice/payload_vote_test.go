@@ -70,6 +70,7 @@ type payloadVoteForkGraph struct {
 	hasEnvelope        bool
 	dumpedEnvelope     *common.Hash
 	invalidatedHeader  *common.Hash
+	invalidatedRoots   map[common.Hash]bool
 	unavailablePayload *common.Hash
 	acceptedPayloads   map[common.Hash]bool
 	rejectedEnvelopes  map[common.Hash]bool
@@ -94,6 +95,8 @@ func (g payloadVoteForkGraph) WithRetainedBlock(_ common.Hash, fn func(func(comm
 	fn(g.IsBlockRetained)
 	return true
 }
+
+func (payloadVoteForkGraph) RangeRetainedBlocks(func(common.Hash, *cltypes.BeaconBlock)) {}
 
 func (g payloadVoteForkGraph) HasEnvelope(root common.Hash) bool {
 	return g.hasEnvelope && !g.IsEnvelopeRejected(root)
@@ -125,13 +128,16 @@ func (g payloadVoteForkGraph) DumpEnvelopeOnDisk(blockRoot common.Hash, _ *cltyp
 }
 
 func (g payloadVoteForkGraph) MarkHeaderAsInvalid(blockRoot common.Hash) {
+	if g.invalidatedRoots != nil {
+		g.invalidatedRoots[blockRoot] = true
+	}
 	if g.invalidatedHeader != nil {
 		*g.invalidatedHeader = blockRoot
 	}
 }
 
 func (g payloadVoteForkGraph) IsBlockInvalid(blockRoot common.Hash) bool {
-	return g.invalidatedHeader != nil && *g.invalidatedHeader == blockRoot
+	return g.invalidatedRoots[blockRoot] || (g.invalidatedHeader != nil && *g.invalidatedHeader == blockRoot)
 }
 
 func (g payloadVoteForkGraph) MarkPayloadUnavailable(blockRoot common.Hash) {
@@ -1263,9 +1269,9 @@ func (g optimisticTestGraph) Prune(slot uint64) error {
 	return nil
 }
 
-func (g optimisticTestGraph) RangeRetainedBlocks(visit func(*cltypes.BeaconBlock)) {
-	for _, block := range g.blocks {
-		visit(block.Block)
+func (g optimisticTestGraph) RangeRetainedBlocks(visit func(common.Hash, *cltypes.BeaconBlock)) {
+	for root, block := range g.blocks {
+		visit(root, block.Block)
 	}
 }
 
@@ -1319,6 +1325,85 @@ func TestInvalidInlinePayloadVerdictSurvivesCacheEviction(t *testing.T) {
 			f.queuePrune(3)
 			f.drainQueuedWork()
 			require.False(t, f.executionHashMarkedInvalid(hash), "only the child's parent hash still refers to the payload")
+		})
+	}
+}
+
+func TestInvalidInlinePayloadVerdictReachesRetainedBlocksOutsideCaches(t *testing.T) {
+	rootA, rootB, rootC := common.Hash{1}, common.Hash{2}, common.Hash{3}
+	hash, otherHash := common.Hash{11}, common.Hash{12}
+	for _, tc := range []struct {
+		name        string
+		priorStatus execution_client.PayloadStatus
+		wantInvalid bool
+		checkedRoot common.Hash
+	}{
+		{"never imported through the engine", execution_client.PayloadStatusNone, true, rootB},
+		{"not validated before the verdict", execution_client.PayloadStatusNotValidated, true, rootB},
+		{"validated before the verdict", execution_client.PayloadStatusValidated, true, rootB},
+		{"retained block with another hash", execution_client.PayloadStatusNone, false, rootC},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGloasPayloadTestStore(t)
+			g := newOptimisticTestGraph(f)
+			g.invalidatedRoots = make(map[common.Hash]bool)
+			f.verifiedExecutionPayloadHashes.Resize(1)
+			f.eth2Roots.Resize(1)
+			for i, b := range []struct {
+				root, hash common.Hash
+			}{{rootA, hash}, {rootB, hash}, {rootC, otherHash}} {
+				block := cltypes.NewSignedBeaconBlock(f.beaconCfg, clparams.FuluVersion)
+				block.Block.Slot = uint64(i + 1)
+				block.Block.Body.ExecutionPayload.BlockHash = b.hash
+				g.blocks[b.root] = block
+			}
+			if tc.priorStatus != execution_client.PayloadStatusNone {
+				f.MarkPayloadStatus(rootB, hash, tc.priorStatus)
+			}
+			f.MarkPayloadStatus(rootC, otherHash, execution_client.PayloadStatusNotValidated)
+			require.False(t, f.verifiedExecutionPayloadHashes.Contains(rootB))
+			require.False(t, f.eth2Roots.Contains(rootB))
+
+			f.MarkPayloadInvalid(rootA, hash)
+
+			status, _ := f.GetRecentExecutionPayloadStatusByRoot(tc.checkedRoot)
+			require.Equal(t, tc.wantInvalid, status == execution_client.PayloadStatusInvalidated)
+			require.Equal(t, tc.wantInvalid, f.IsBlockInvalid(tc.checkedRoot))
+			require.True(t, f.IsBlockInvalid(rootA))
+		})
+	}
+}
+
+func TestEnvelopeInvalidVerdictInvalidatesRetainedInlineBlocks(t *testing.T) {
+	gloasRoot, fuluRoot := common.Hash{1}, common.Hash{2}
+	hash := common.Hash{11}
+	for _, tc := range []struct {
+		name     string
+		inCaches bool
+	}{
+		{"inline block outside the caches", false},
+		{"inline block in the caches", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGloasPayloadTestStore(t)
+			g := newOptimisticTestGraph(f)
+			g.invalidatedRoots = make(map[common.Hash]bool)
+			payload := &cltypes.Eth1Block{BlockHash: hash}
+			g.addBlock(gloasRoot, payload)
+			fulu := cltypes.NewSignedBeaconBlock(f.beaconCfg, clparams.FuluVersion)
+			fulu.Block.Body.ExecutionPayload.BlockHash = hash
+			g.blocks[fuluRoot] = fulu
+			if tc.inCaches {
+				f.MarkPayloadStatus(fuluRoot, hash, execution_client.PayloadStatusNotValidated)
+				require.True(t, f.eth2Roots.Contains(fuluRoot))
+			} else {
+				require.False(t, f.eth2Roots.Contains(fuluRoot))
+			}
+
+			f.RecordGloasPayloadResult(gloasRoot, payload, execution_client.PayloadStatusInvalidated, nil)
+
+			require.True(t, f.IsBlockInvalid(fuluRoot))
+			require.False(t, f.IsBlockInvalid(gloasRoot))
 		})
 	}
 }
