@@ -479,7 +479,6 @@ func TestFastConfirmationGloasPendingVotes(t *testing.T) {
 	store.justifiedCheckpoint.Store(cp)
 	store.unrealizedJustifiedCheckpoint.Store(cp)
 	store.latestMessages = newLatestMessagesStore(1)
-	store.pendingVotes = make(map[uint64]map[uint64]LatestMessage)
 	store.EnableFastConfirmation(cp)
 	vote := func(slot, payload uint64) {
 		store.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{

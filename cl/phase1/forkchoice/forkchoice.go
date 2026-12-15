@@ -202,7 +202,9 @@ type ForkChoiceStore struct {
 	latestMessages *latestMessagesStore
 	// pendingVotes holds, per slot and validator, the votes whose slot has not passed. The start of the next slot
 	// applies them. Guarded by mu.
-	pendingVotes      map[uint64]map[uint64]LatestMessage
+	pendingVotes map[uint64]map[uint64]LatestMessage
+	// drainedVotes is the cleared map of the last applied slot, reused for the next queued slot. Guarded by mu.
+	drainedVotes      map[uint64]LatestMessage
 	voteTally         voteTally
 	syncedDataManager *synced_data.SyncedDataManager
 	// We keep track of them so that we can forkchoice with EL.
@@ -499,7 +501,6 @@ func NewForkChoiceStore(
 		forkGraph:                      forkGraph,
 		equivocatingIndicies:           make([]byte, anchorState.ValidatorLength(), anchorState.ValidatorLength()*2),
 		latestMessages:                 newLatestMessagesStore(anchorState.ValidatorLength()),
-		pendingVotes:                   make(map[uint64]map[uint64]LatestMessage),
 		eth2Roots:                      eth2Roots,
 		engine:                         engine,
 		operationsPool:                 operationsPool,

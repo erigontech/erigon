@@ -42,7 +42,6 @@ func newGloasWeightTreeTestStore() *ForkChoiceStore {
 	f := &ForkChoiceStore{
 		beaconCfg:      &clparams.MainnetBeaconConfig,
 		latestMessages: newLatestMessagesStore(16),
-		pendingVotes:   make(map[uint64]map[uint64]LatestMessage),
 	}
 	f.justifiedCheckpoint.Store(solid.Checkpoint{})
 	f.gloasWeightTree = newGloasWeightTree(f)

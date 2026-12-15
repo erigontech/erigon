@@ -121,3 +121,18 @@ func TestPendingVotesAcrossTheGloasFork(t *testing.T) {
 	message, _ := f.getLatestMessage(0)
 	require.Equal(t, LatestMessage{Slot: last, Root: common.Hash{2}}, message)
 }
+
+// The votes of a slot start from an empty queue, whatever an earlier slot queued.
+func TestPendingVotesOfALaterSlot(t *testing.T) {
+	f := newPendingVotesTestStore(true)
+	vote := func(slot uint64, root common.Hash) {
+		f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{Slot: slot, BeaconBlockRoot: root}}, []uint64{0})
+	}
+	f.tickToSlot(1)
+	vote(1, common.Hash{1})
+	f.tickToSlot(2)
+	vote(2, common.Hash{2})
+	f.tickToSlot(3)
+	message, _ := f.getLatestMessage(0)
+	require.Equal(t, common.Hash{2}, message.Root)
+}

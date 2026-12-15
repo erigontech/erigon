@@ -1271,6 +1271,10 @@ func queueVoteForSlotStart(t *testing.T, f *ForkChoiceStore, voteSlot uint64) fu
 	f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{
 		Slot: voteSlot, BeaconBlockRoot: vote.Root, Target: solid.Checkpoint{Epoch: vote.Epoch},
 	}}, []uint64{voter})
+	f.mu.Lock()
+	pending, _ := f.getLatestMessage(voter)
+	f.mu.Unlock()
+	require.NotEqual(t, vote, pending)
 	return func(slot uint64) {
 		t.Helper()
 		f.mu.Lock()

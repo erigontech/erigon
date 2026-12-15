@@ -356,9 +356,15 @@ func (f *ForkChoiceStore) updateLatestMessages(attestation *solid.Attestation, i
 }
 
 func (f *ForkChoiceStore) queueVotes(message LatestMessage, indices []uint64) {
+	if f.pendingVotes == nil {
+		f.pendingVotes = make(map[uint64]map[uint64]LatestMessage)
+	}
 	pending := f.pendingVotes[message.Slot]
 	if pending == nil {
-		pending = make(map[uint64]LatestMessage)
+		pending, f.drainedVotes = f.drainedVotes, nil
+		if pending == nil {
+			pending = make(map[uint64]LatestMessage)
+		}
 		f.pendingVotes[message.Slot] = pending
 	}
 	for _, index := range indices {
@@ -379,6 +385,8 @@ func (f *ForkChoiceStore) applyPendingVotes(currentSlot uint64) {
 		f.applyLatestMessage(index, message, gloas)
 	}
 	delete(f.pendingVotes, slot)
+	clear(pending)
+	f.drainedVotes = pending
 }
 
 func (f *ForkChoiceStore) prepareVoteUpdate(slot uint64) bool {
