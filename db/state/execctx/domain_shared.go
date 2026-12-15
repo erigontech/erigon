@@ -241,6 +241,8 @@ type SharedDomains struct {
 	// wipedStorage maps an address whose storage DomainDelPrefix wiped in memory to the txNum of its last wipe;
 	// nil unless EnableInMemStorageWipes was called.
 	wipedStorage map[string]uint64
+	// hasChild is set once another SharedDomains reads through sd; such sd cannot wipe storage in memory.
+	hasChild atomic.Bool
 	// discardCommitment mirrors ExecuteBlockCfg.discardCommitment (exec-only mode):
 	// the single source of truth is the cfg, threaded here via SetDiscardCommitment
 	// at exec start, so IsUnfrozenStepEdge does not read dbg.DiscardCommitment()
@@ -459,7 +461,7 @@ func (sd *SharedDomains) Merge(ctx context.Context, sdTxNum uint64, other *Share
 		return fmt.Errorf("can't merge backwards: txnum: %d > %d", sdTxNum, otherTxNum)
 	}
 
-	if sd.wipesStorage() || other.wipesStorage() {
+	if sd.wipedStorage != nil || other.wipedStorage != nil {
 		return errWipedStorage
 	}
 	if err := sd.mem.Merge(other.mem); err != nil {
@@ -857,7 +859,7 @@ func (sd *SharedDomains) DiffsetHashes(tx kv.Tx, blockNumber uint64) ([]common.H
 
 // Unwind drops [txNumUnwindTo, ∞)
 func (sd *SharedDomains) Unwind(txNumUnwindTo uint64, changeset *[kv.DomainLen][]kv.DomainEntryDiff) {
-	if sd.wipesStorage() {
+	if sd.wipedStorage != nil {
 		panic("assert: SharedDomains.Unwind with in-memory storage wipes enabled")
 	}
 	sd.mem.Unwind(txNumUnwindTo, changeset)
@@ -936,7 +938,17 @@ func (sd *SharedDomains) GetLatestFromMemory(domain kv.Domain, key []byte) (v []
 // SetParent sets a parent SD for read-through domain chaining. Domain reads
 // that miss in the local mem batch will check the parent's mem batch before
 // falling through to the underlying tx/aggregator.
-func (sd *SharedDomains) SetParent(parent *SharedDomains) { sd.parent = parent }
+// SetParent chains the reads of sd to parent. A SharedDomains that wipes storage in memory is neither a parent nor a
+// child: reads through a wipe would see the stored state.
+func (sd *SharedDomains) SetParent(parent *SharedDomains) {
+	if sd.wipedStorage != nil || (parent != nil && parent.wipedStorage != nil) {
+		panic("assert: SharedDomains.SetParent with in-memory storage wipes enabled")
+	}
+	sd.parent = parent
+	if parent != nil {
+		parent.hasChild.Store(true)
+	}
+}
 
 // BlockOverlay returns the in-memory overlay for block-level metadata (headers, bodies,
 // canonical hashes, TD, stage progress, forkchoice markers). Callers can use this
@@ -1101,14 +1113,11 @@ func (sd *SharedDomains) SetDiscardCommitment(v bool) {
 }
 
 func (sd *SharedDomains) IteratePrefix(domain kv.Domain, prefix []byte, roTx kv.Tx, it func(k []byte, v []byte) (cont bool, err error)) error {
-	for s := sd; domain == kv.StorageDomain && s != nil; s = s.parent {
-		if len(s.wipedStorage) == 0 {
-			continue
-		}
+	if domain == kv.StorageDomain && len(sd.wipedStorage) > 0 {
 		if len(prefix) < length.Addr {
 			return errors.New("IteratePrefix: a prefix shorter than an address can cover storage wiped in memory")
 		}
-		if s.StorageWiped(prefix) {
+		if sd.StorageWiped(prefix) {
 			roTx = nil
 		}
 	}
@@ -1162,7 +1171,7 @@ func (sd *SharedDomains) Flush(ctx context.Context, tx kv.RwTx) error {
 }
 
 func (sd *SharedDomains) flushMem(ctx context.Context, tx kv.RwTx, opts ...kv.FlushOption) error {
-	if sd.wipesStorage() {
+	if sd.wipedStorage != nil {
 		return errWipedStorage
 	}
 	defer sd.visibleEnds.reset()
@@ -1398,29 +1407,23 @@ func servableUnderBound(cStep, maxStep kv.Step) bool {
 	return cStep <= maxStep
 }
 
-// latestFromOwnMem reads the memory of sd only, not of its parent. A slot wiped in memory is a hit without a value.
-func (sd *SharedDomains) latestFromOwnMem(domain kv.Domain, key []byte) (v []byte, step kv.Step, ok bool) {
-	v, step, ok = sd.mem.GetLatest(domain, key)
-	if !ok && domain == kv.StorageDomain && sd.StorageWiped(key) {
-		return nil, kv.Step(sd.wipedStorage[common.ToStringZeroCopy(key[:length.Addr])] / sd.StepSize()), true
-	}
-	return v, step, ok
-}
-
 // latestFromMem carries a child's staged-unwind bound into its parent lookup.
 // A parent value above that bound belongs to the discarded fork and is skipped.
 func (sd *SharedDomains) latestFromMem(domain kv.Domain, key []byte) (v []byte, step, maxStep kv.Step, ok bool) {
 	maxStep = kv.NoStepBound
-	v, step, ok = sd.latestFromOwnMem(domain, key)
+	v, step, ok = sd.mem.GetLatest(domain, key)
 	if ok {
 		return v, step, maxStep, true
+	}
+	if domain == kv.StorageDomain && sd.StorageWiped(key) {
+		return nil, kv.Step(sd.wipedStorage[common.ToStringZeroCopy(key[:length.Addr])] / sd.StepSize()), maxStep, true
 	}
 	maxStep = min(maxStep, step)
 
 	if sd.parent == nil {
 		return nil, 0, maxStep, false
 	}
-	v, step, ok = sd.parent.latestFromOwnMem(domain, key)
+	v, step, ok = sd.parent.mem.GetLatest(domain, key)
 	if ok {
 		if servableUnderBound(step, maxStep) {
 			return v, step, maxStep, true
@@ -1954,7 +1957,7 @@ func (sd *SharedDomains) domainPut(domain kv.Domain, roTx kv.TemporalTx, k, v []
 		return err
 	}
 	// A later in-memory wipe removes only the slots it finds in memory, so there an equal storage value is kept too.
-	keepEqual := domain == kv.StorageDomain && sd.wipesStorage()
+	keepEqual := sd.wipedStorage != nil && domain == kv.StorageDomain
 	if domain != kv.RCacheDomain && !keepEqual && bytes.Equal(prevVal, v) {
 		return nil
 	}
@@ -2043,6 +2046,9 @@ func (sd *SharedDomains) EnableInMemStorageWipes() error {
 	if sd.disableInlineTouchKey {
 		return errors.New("EnableInMemStorageWipes: commitment touches are collected outside of the domains")
 	}
+	if sd.parent != nil || sd.hasChild.Load() {
+		return errors.New("EnableInMemStorageWipes: state is chained to other SharedDomains")
+	}
 	if sd.wipedStorage == nil {
 		if sd.sdCtx.GetUpdates().Size() > 0 {
 			return errors.New("EnableInMemStorageWipes: state has touched keys")
@@ -2063,16 +2069,6 @@ func (sd *SharedDomains) StorageWiped(k []byte) bool {
 }
 
 var errWipedStorage = errors.New("SharedDomains: storage wiped in memory cannot be persisted")
-
-// wipesStorage reports whether sd or an ancestor wipes storage in memory, so the state of sd must not be persisted.
-func (sd *SharedDomains) wipesStorage() bool {
-	for s := sd; s != nil; s = s.parent {
-		if s.wipedStorage != nil {
-			return true
-		}
-	}
-	return false
-}
 
 // DeleteStorageSubtree makes the next commitment drop the storage subtree of address. Only the modes that keep key
 // updates (commitment.ModeCollect and commitment.ModeUpdate) carry this mark; other modes lose it.
@@ -2160,7 +2156,7 @@ func (sd *SharedDomains) ComputeCommitment(ctx context.Context, tx kv.TemporalTx
 	if err := sd.FlushPendingUpdates(tx); err != nil {
 		return nil, err
 	}
-	if sd.sdCtx.HasFeed() && sd.wipesStorage() {
+	if sd.sdCtx.HasFeed() && sd.wipedStorage != nil {
 		return nil, errors.New("ComputeCommitment: a commitment feed does not carry in-memory storage wipes")
 	}
 	if len(sd.wipedStorage) > 0 {

@@ -2908,27 +2908,6 @@ func TestSharedDomain_InMemStorageWipesKeepTheirContract(t *testing.T) {
 		require.NotEqual(t, want, root(t, func(*execctx.SharedDomains) {}))
 		require.Equal(t, want, root(t, func(sd *execctx.SharedDomains) { putEmpty(sd); wipe(sd, unused) }))
 	})
-	t.Run("a child reads the wipe of its parent", func(t *testing.T) {
-		parent, child := newWiping(t), newDomains(t)
-		child.SetParent(parent)
-		wipe(parent, wiped)
-		v, _, err := child.GetLatest(kv.StorageDomain, rwTx, stored)
-		require.NoError(t, err)
-		require.Empty(t, v)
-		require.NoError(t, child.IteratePrefix(kv.StorageDomain, wiped[:], rwTx, func(k, _ []byte) (bool, error) {
-			t.Errorf("wiped slot %x", k)
-			return true, nil
-		}))
-	})
-	t.Run("a child keeps its equal value put before the parent wipe", func(t *testing.T) {
-		parent, child := newWiping(t), newDomains(t)
-		child.SetParent(parent)
-		require.NoError(t, child.DomainPut(kv.StorageDomain, rwTx, stored, []byte{1}, 2, nil))
-		wipe(parent, wiped)
-		v, _, err := child.GetLatest(kv.StorageDomain, rwTx, stored)
-		require.NoError(t, err)
-		require.Equal(t, []byte{1}, v)
-	})
 	t.Run("a wipe drops the pending touches of its storage", func(t *testing.T) {
 		want := root(t, func(sd *execctx.SharedDomains) { wipe(sd, wiped) })
 		got := root(t, func(sd *execctx.SharedDomains) {
@@ -2966,18 +2945,14 @@ func TestSharedDomain_InMemStorageWipesKeepTheirContract(t *testing.T) {
 		sd.SetDisableInlineTouchKey(true)
 		require.Error(t, sd.DomainDelPrefix(kv.StorageDomain, rwTx, wiped[:], 3))
 	})
-	t.Run("a descendant of a wiping domain cannot flush, merge or unwind", func(t *testing.T) {
-		parent, child := newWiping(t), newDomains(t)
-		child.SetParent(parent)
-		require.Error(t, child.Flush(t.Context(), rwTx))
-		require.Error(t, newDomains(t).Merge(t.Context(), 0, child, 4))
-		require.Error(t, child.Merge(t.Context(), 0, newDomains(t), 4))
-		require.Panics(t, func() { child.Unwind(2, nil) })
+	t.Run("a wiping domain is neither a parent nor a child", func(t *testing.T) {
+		require.Panics(t, func() { newDomains(t).SetParent(newWiping(t)) })
+		require.Panics(t, func() { newWiping(t).SetParent(newDomains(t)) })
 
-		grandchild := newDomains(t)
-		grandchild.SetParent(child)
-		require.Error(t, grandchild.Flush(t.Context(), rwTx))
-		require.Error(t, newDomains(t).Merge(t.Context(), 0, grandchild, 4))
+		parent, child := newDomains(t), newDomains(t)
+		child.SetParent(parent)
+		require.Error(t, parent.EnableInMemStorageWipes())
+		require.Error(t, child.EnableInMemStorageWipes())
 	})
 	t.Run("no wipes after an equal storage put", func(t *testing.T) {
 		sd := newDomains(t)
