@@ -816,7 +816,8 @@ func (f *Follower) sync(ctx context.Context) error {
 // finalize applies L1's finalized block. Past a restart, the rebuilt index
 // holds no settlement at or below it until L1 finalizes the resume point;
 // meanwhile the root L1's finalized block holds names the finalized block,
-// read once per L1 finalized block.
+// read once per L1 finalized block, again at the next step after a failed
+// read.
 func (f *Follower) finalize(ctx context.Context) error {
 	if err := f.deriver.OnFinalized(ctx, f.l1Finalized); err != nil {
 		return err
@@ -824,15 +825,23 @@ func (f *Follower) finalize(ctx context.Context) error {
 	if f.l2.RollupX != nil || f.l1Finalized == f.rootRead || f.deriver.Settles(f.l1Finalized) {
 		return nil
 	}
-	f.rootRead = f.l1Finalized
 	c, err := l1.FinalizedCommitment(ctx, f.reader, f.l2.Registry, f.l2.RollupID)
-	if err != nil || c.Outcome != l1.CommitmentAnchor {
-		f.logger.Debug("[eez] L1's finalized root names no block; finalized waits for a settlement", "l1Finalized", f.l1Finalized, "cause", c.Cause, "err", err)
+	switch {
+	case err == nil && c.Outcome == l1.CommitmentWait:
+		f.logger.Debug("[eez] L1's finalized root is unreadable; read again at the next step", "l1Finalized", f.l1Finalized, "cause", c.Cause)
+		return ctx.Err()
+	case err != nil || c.Outcome != l1.CommitmentAnchor:
+		f.rootRead = f.l1Finalized
+		f.logger.Debug("[eez] L1's finalized root names no block; finalized waits for a settlement", "l1Finalized", f.l1Finalized, "err", err)
 		return ctx.Err()
 	}
 	number, ok, err := f.chain.CanonicalNumber(ctx, c.Root)
-	if err != nil || !ok {
+	if err != nil {
 		return err
+	}
+	f.rootRead = f.l1Finalized
+	if !ok {
+		return nil
 	}
 	return f.deriver.RaiseFinalized(ctx, number)
 }

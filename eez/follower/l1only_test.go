@@ -18,6 +18,7 @@ package follower_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -259,4 +260,46 @@ func TestRestartRaisesFinalized(t *testing.T) {
 	h, err := n.chain.HeaderByNumber(t.Context(), 4)
 	require.NoError(t, err)
 	require.Equal(t, h.Hash(), finalized, "the execution module's finalized block")
+}
+
+// flakyRegistry is an L1 whose registry reads fail while failing is set.
+type flakyRegistry struct {
+	*recording.MemoryChain
+	failing atomic.Bool
+}
+
+func (r *flakyRegistry) CallAt(ctx context.Context, call l1.Call, blockHash common.Hash) ([]byte, error) {
+	if r.failing.Load() {
+		return nil, errors.New("registry unreadable")
+	}
+	return r.MemoryChain.CallAt(ctx, call, blockHash)
+}
+
+// TestRestartRetriesTheFinalizedRoot: a read of L1's finalized root that
+// fails past a restart is retried at the next step, at the same L1
+// finalized block.
+func TestRestartRetriesTheFinalizedRoot(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	composeBatches(t, c, 1, 2)
+	finalizeHead(t, c)
+	composeBatches(t, c, 1, 2)
+	second, err := c.L1.Head(t.Context())
+	require.NoError(t, err)
+	composeBatches(t, c, 1, 2)
+	src := &flakyRegistry{MemoryChain: c.L1}
+	n := newNode(t, src)
+	require.NoError(t, n.follower.Boot(t.Context()))
+
+	again := n.restart(t, src, n.chain.Chain)
+	require.NoError(t, again.follower.Boot(t.Context()))
+	require.Equal(t, uint64(2), again.follower.Status().Finalized)
+	src.failing.Store(true)
+	require.NoError(t, c.L1.Finalize(second.Number))
+	require.NoError(t, again.follower.Handle(t.Context(), l1.Finalized{Head: *second}))
+	require.Equal(t, uint64(2), again.follower.Status().Finalized)
+	src.failing.Store(false)
+	head, err := c.L1.Head(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, again.follower.Handle(t.Context(), l1.NewHead{Head: *head}))
+	require.Equal(t, uint64(4), again.follower.Status().Finalized)
 }
