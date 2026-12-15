@@ -343,18 +343,17 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 		return err
 	})
 
-	chainDB, err := node.OpenDatabase(ctx, ethNode.Config(), dbcfg.ChainDB, "", false, logger)
-	if err != nil {
-		return EngineApiTester{}, fmt.Errorf("open chain db: %w", err)
-	}
-	addCleanup(func() error { chainDB.Close(); return nil })
 	if !args.NoGenesisCommit {
+		chainDB, err := node.OpenDatabase(ctx, ethNode.Config(), dbcfg.ChainDB, "", false, logger)
+		if err != nil {
+			return EngineApiTester{}, fmt.Errorf("open chain db: %w", err)
+		}
 		_, _, err = genesiswrite.CommitGenesisBlock(chainDB, genesis, networkname.Mainnet, ethNode.Config().Dirs, logger)
+		chainDB.Close()
 		if err != nil {
 			return EngineApiTester{}, fmt.Errorf("commit genesis block: %w", err)
 		}
 	}
-	chainDB.Close()
 
 	// note we need to create jwt secret before calling ethBackend.Init to avoid race conditions
 	jwtSecret, err := cli.ObtainJWTSecret(&httpConfig, logger)

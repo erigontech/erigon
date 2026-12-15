@@ -22,7 +22,8 @@ Base: `origin/main`. Facts: code reads at `08469e5aa43` (research log F14–F16,
 - `empty` means that both canonical block 0 and the stored genesis spec are absent.
 - `known` means that the registered spec for the name has a nonzero `GenesisHash` equal to the block 0 hash.
 - `custom` means that the hash is nonzero and the name is empty, unregistered or registered for a different hash.
-- `unreadable` means that the identity cannot be read. A read error stops startup or reset.
+
+An identity read error stops startup or reset.
 
 **Inputs**
 
@@ -40,7 +41,7 @@ Base: `origin/main`. Facts: code reads at `08469e5aa43` (research log F14–F16,
 - Over canonical block 0, the writer keeps a nonempty stored name with one exception. If the name is registered for a different hash, a supplied genesis with both an empty name argument and an unnamed replacement config clears it.
 - With an empty or missing stored name, the writer accepts the name argument only if the registered genesis hash matches block 0. Otherwise the name stays empty, regardless of the supplied or fallback config's name. `erigon init` passes a chain argument only for an explicit `--chain`.
 - With canonical block 0 and a stored config, `--keep.stored.chain.config` retains that config and rejects a supplied genesis with a different chain ID. Without that flag a compatible supplied fork schedule can update the stored config, including the Amsterdam time.
-- When the writer changes the name or config over canonical block 0, it updates the saved genesis spec and the config keyed by block hash in the same transaction. A state reset preserves the adopted name.
+- The writer stores the accepted config under the block 0 hash. In the same transaction it updates the saved genesis spec with that config only if the spec still produces the same hash. Otherwise it updates only the name in the spec. A state reset preserves the adopted name and block 0 hash.
 
 **Public sources and network IDs**
 
@@ -92,7 +93,7 @@ The startup and reset tests in `node/eth/start_identity_test.go` and `cmd/utils/
 ### Task 2b: every snapshot consumer reads the public name
 
 - [x] The snapshot stage and `snapshotsync.SyncSnapshots` select the manifest from the block reader's `FreezingCfg().ChainName`. Block retirement uses the same name and passes its snapshot config to the merger.
-- [x] The stage saves `preverified.toml` after the full download and accessor rebuild only when the public name is nonempty and the manifest has at least one parsed entry. A missing downloader, a disabled full download, a missing or empty manifest, or a failure before the save leaves the file untouched. An existing file is never overwritten.
+- [x] The stage saves `preverified.toml` after the block download and accessor rebuild when the public name is nonempty and the manifest has at least one parsed entry. With no downloader or with `NoDownloader`, the stage skips the download and leaves the file untouched. `DisableDownloadE3` (`--snap.skip-state-snapshot-download`) skips only state files. The stage still saves the manifest and does not report state download progress. An existing file is never overwritten.
 
 The stage tests in `execution/stagedsync/stage_snapshots_test.go` check the requested and saved manifest, the progress target and the blob window. A custom chain requests no public items. A skipped download or a TOML file with zero entries cannot pin an empty manifest on restart.
 

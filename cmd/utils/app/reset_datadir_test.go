@@ -556,10 +556,7 @@ func TestResetRejectsDanglingDatabaseLink(t *testing.T) {
 			}
 			require.NoError(t, os.Symlink(filepath.Join(dirs.DataDir, "offline-volume"), link))
 			err := runSnapshotsReset(t, dirs, "mainnet")
-			_, statErr := os.Stat(filepath.Join(dirs.Snap, localHeaders))
-			if os.IsNotExist(statErr) {
-				t.Fatalf("reset deleted local headers with a dangling %s link", entry)
-			}
+			require.FileExists(t, filepath.Join(dirs.Snap, localHeaders))
 			require.Error(t, err)
 			require.Empty(t, os.Getenv(snapcfg.RemotePreverifiedEnvKey))
 			_, err = os.Lstat(link)

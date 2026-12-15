@@ -665,10 +665,8 @@ func checkSavedManifest(t *testing.T, dirs datadir.Dirs, want stageManifest) {
 
 func checkNoManifest(t *testing.T, dirs datadir.Dirs) {
 	t.Helper()
-	got, err := os.ReadFile(dirs.PreverifiedPath())
-	if !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("unexpected preverified.toml (%d bytes), read error %v", len(got), err)
-	}
+	_, err := os.Stat(dirs.PreverifiedPath())
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestSnapshotStageRequestsAndSavesPublicManifest(t *testing.T) {
@@ -742,14 +740,19 @@ type skippedDownload struct {
 	freezing ethconfig.BlocksFreezing
 }
 
-func (tc skippedDownload) run(t *testing.T, dirs datadir.Dirs) {
+func (tc skippedDownload) run(t *testing.T, dirs datadir.Dirs, files stageManifest) {
 	t.Helper()
+	d := &manifestDownloader{}
 	var downloader dbservices.DownloaderClient
 	if tc.freezing.NoDownloader || tc.freezing.DisableDownloadE3 {
-		downloader = &manifestDownloader{}
+		downloader = d
 	}
 	tc.freezing.ChainName = tc.spec.Name
 	runManifestStage(t, newManifestStage(t, dirs, tc.freezing, tc.spec.Config.Copy(), downloader))
+	if tc.freezing.DisableDownloadE3 && len(files) > 0 {
+		d.checkRequests(t, files[:3])
+		assert.Zero(t, d.resetCount())
+	}
 }
 
 func forSkippedDownloads(t *testing.T, check func(*testing.T, skippedDownload)) {
@@ -767,15 +770,21 @@ func forSkippedDownloads(t *testing.T, check func(*testing.T, skippedDownload)) 
 
 func downloadPublishedManifest(t *testing.T, dirs datadir.Dirs, spec chainspec.Spec, files stageManifest) {
 	t.Helper()
+	d := downloadWithManifest(t, dirs, spec, files, files)
+	d.checkRequests(t, files)
+}
+
+func downloadWithManifest(t *testing.T, dirs datadir.Dirs, spec chainspec.Spec, published, want stageManifest) *manifestDownloader {
+	t.Helper()
 	source := filepath.Join(t.TempDir(), spec.Name+".toml")
-	require.NoError(t, os.WriteFile(source, files.toml(), 0o600))
+	require.NoError(t, os.WriteFile(source, published.toml(), 0o600))
 	t.Setenv(snapcfg.RemotePreverifiedEnvKey, source)
 	require.NoError(t, downloadercfg.LoadSnapshotsHashes(t.Context(), dirs, spec.Name, ""))
-	assert.Equal(t, files.toml(), snapcfg.GetToml(spec.Name), "loaded manifest")
+	assert.Equal(t, want.toml(), snapcfg.GetToml(spec.Name), "loaded manifest")
 	d := &manifestDownloader{}
 	runManifestStage(t, newManifestStage(t, dirs, ethconfig.BlocksFreezing{ChainName: spec.Name}, spec.Config.Copy(), d))
-	d.checkRequests(t, files)
-	checkSavedManifest(t, dirs, files)
+	checkSavedManifest(t, dirs, want)
+	return d
 }
 
 func TestSkippedSnapshotDownloadDoesNotPinManifestOnRestart(t *testing.T) {
@@ -785,17 +794,29 @@ func TestSkippedSnapshotDownloadDoesNotPinManifestOnRestart(t *testing.T) {
 		for _, loaded := range []bool{false, true} {
 			t.Run(fmt.Sprintf("loaded=%t", loaded), func(t *testing.T) {
 				dirs := datadir.New(t.TempDir())
+				var files stageManifest
 				if loaded {
-					require.NoError(t, snapcfg.SetToml(spec.Name, blockManifest(100, 500).toml(), false))
+					files = blockManifest(100, 500)
+					require.NoError(t, snapcfg.SetToml(spec.Name, files.toml(), false))
 				} else {
 					require.Empty(t, snapcfg.GetToml(spec.Name))
 				}
+				saved := loaded && tc.freezing.DisableDownloadE3
 				t.Run("skip", func(t *testing.T) {
-					tc.run(t, dirs)
-					checkNoManifest(t, dirs)
+					tc.run(t, dirs, files)
+					if saved {
+						checkSavedManifest(t, dirs, files)
+					} else {
+						checkNoManifest(t, dirs)
+					}
 				})
 				t.Run("restart", func(t *testing.T) {
-					downloadPublishedManifest(t, dirs, spec, next)
+					if saved {
+						d := downloadWithManifest(t, dirs, spec, next, files)
+						assert.Empty(t, d.requests)
+					} else {
+						downloadPublishedManifest(t, dirs, spec, next)
+					}
 				})
 			})
 		}
@@ -813,8 +834,9 @@ func TestSkippedSnapshotDownloadPreservesExistingManifest(t *testing.T) {
 		t.Run("download", func(t *testing.T) {
 			downloadPublishedManifest(t, dirs, spec, original)
 		})
-		require.NoError(t, snapcfg.SetToml(spec.Name, blockManifest(500, 900).toml(), false))
-		tc.run(t, dirs)
+		next := blockManifest(500, 900)
+		require.NoError(t, snapcfg.SetToml(spec.Name, next.toml(), false))
+		tc.run(t, dirs, next)
 		checkSavedManifest(t, dirs, original)
 	})
 }

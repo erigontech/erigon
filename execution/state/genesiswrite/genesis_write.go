@@ -267,7 +267,19 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		}
 	}
 	if genesis != nil {
+		original := genesis.Config
 		genesis.Config = newCfg
+		hash, err := GenesisHashWithOverrides(genesis, nil, nil)
+		if err != nil {
+			return newCfg, nil, err
+		}
+		if hash != storedHash {
+			if original == nil {
+				return newCfg, nil, types.ErrGenesisNoConfig
+			}
+			genesis.Config = original
+			genesis.Config.ChainName = newCfg.ChainName
+		}
 		if err := rawdb.WriteGenesis(tx, genesis); err != nil {
 			return newCfg, nil, err
 		}
@@ -276,9 +288,20 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 }
 
 func ReadGenesisIdentity(tx kv.Getter, overrideOsakaTime, overrideAmsterdamTime *uint64) (chainidentity.Identity, *types.Genesis, error) {
-	hash, name, err := rawdb.ReadGenesisIdentity(tx)
-	if err != nil || hash != (common.Hash{}) {
-		return chainidentity.New(hash, name), nil, err
+	hash, err := rawdb.ReadCanonicalHash(tx, 0)
+	if err != nil {
+		return chainidentity.Identity{}, nil, err
+	}
+	if hash != (common.Hash{}) {
+		config, err := rawdb.ReadChainConfig(tx, hash)
+		if err != nil {
+			return chainidentity.Identity{}, nil, err
+		}
+		var name string
+		if config != nil {
+			name = config.ChainName
+		}
+		return chainidentity.New(hash, name), nil, nil
 	}
 	genesis, err := rawdb.ReadGenesis(tx)
 	if err != nil || genesis == nil {
@@ -288,7 +311,10 @@ func ReadGenesisIdentity(tx kv.Getter, overrideOsakaTime, overrideAmsterdamTime 
 		return chainidentity.Identity{}, nil, types.ErrGenesisNoConfig
 	}
 	hash, err = GenesisHashWithOverrides(genesis, overrideOsakaTime, overrideAmsterdamTime)
-	return chainidentity.New(hash, genesis.Config.ChainName), genesis, err
+	if err != nil {
+		return chainidentity.Identity{}, nil, err
+	}
+	return chainidentity.New(hash, genesis.Config.ChainName), genesis, nil
 }
 
 func GenesisHashWithOverrides(genesis *types.Genesis, overrideOsakaTime, overrideAmsterdamTime *uint64) (common.Hash, error) {

@@ -188,45 +188,43 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 }
 
 func getChainNameFromChainData(ctx context.Context, logger log.Logger, chainDataDir string) (chainidentity.Identity, error) {
-	unreadable := chainidentity.Identity{Kind: chainidentity.Unreadable}
 	chainDataInfo, err := os.Lstat(chainDataDir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return chainidentity.Identity{}, fmt.Errorf("%w: %s", errChainDataMissing, chainDataDir)
 		}
-		return unreadable, err
+		return chainidentity.Identity{}, err
 	}
 	if chainDataInfo.Mode()&os.ModeSymlink != 0 {
 		chainDataInfo, err = os.Stat(chainDataDir)
 		if err != nil {
-			return unreadable, fmt.Errorf("stat chaindata target: %w", err)
+			return chainidentity.Identity{}, fmt.Errorf("stat chaindata target: %w", err)
 		}
 	}
 	if !chainDataInfo.IsDir() {
-		return unreadable, fmt.Errorf("chaindata path is not a directory: %s", chainDataDir)
+		return chainidentity.Identity{}, fmt.Errorf("chaindata path is not a directory: %s", chainDataDir)
 	}
 	databasePath := filepath.Join(chainDataDir, "mdbx.dat")
 	databaseInfo, err := os.Lstat(databasePath)
 	if os.IsNotExist(err) {
 		return chainidentity.Identity{}, nil
 	} else if err != nil {
-		return unreadable, fmt.Errorf("stat chaindata database: %w", err)
+		return chainidentity.Identity{}, fmt.Errorf("stat chaindata database: %w", err)
 	}
 	if databaseInfo.Mode()&os.ModeSymlink != 0 {
 		if _, err = os.Stat(databasePath); err != nil {
-			return unreadable, fmt.Errorf("stat chaindata database target: %w", err)
+			return chainidentity.Identity{}, fmt.Errorf("stat chaindata database target: %w", err)
 		}
 	}
-	var db kv.RoDB
 	// Open with only the tables we actually need. Using the full ChaindataTablesCfg
 	// would fail in Accede+Readonly mode if the database was created by an older version
 	// that is missing tables added since then (e.g. GLOAS/ePBS tables added in v3.5.0).
-	db, err = mdbx.New(dbcfg.ChainDB, logger).Path(chainDataDir).
+	db, err := mdbx.New(dbcfg.ChainDB, logger).Path(chainDataDir).
 		Accede(true).
 		WithTableCfg(ChaindataSchemaForGenesis).
 		Open(ctx)
 	if err != nil {
-		return unreadable, fmt.Errorf("opening chaindata database: %w", err)
+		return chainidentity.Identity{}, fmt.Errorf("opening chaindata database: %w", err)
 	}
 	defer db.Close()
 	// See tool.ChainConfigFromDB for another example, but that panics on errors.
@@ -236,7 +234,7 @@ func getChainNameFromChainData(ctx context.Context, logger log.Logger, chainData
 		return err
 	})
 	if err != nil {
-		return unreadable, fmt.Errorf("reading chaindata db: %w", err)
+		return chainidentity.Identity{}, fmt.Errorf("reading chaindata db: %w", err)
 	}
 	return result, nil
 }

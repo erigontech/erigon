@@ -163,9 +163,9 @@ func SpawnStageSnapshots(s *StageState, ctx context.Context, tx kv.RwTx, cfg Sna
 // Overridden by tests to avoid waiting whole intervals for a publish.
 var snapshotDownloadProgressInterval = 2 * time.Second
 
-func (me *SnapshotsCfg) fullDownloadChain() string {
+func (me *SnapshotsCfg) downloadChain() string {
 	freezing := me.blockReader.FreezingCfg()
-	if me.snapshotDownloader == nil || freezing.NoDownloader || freezing.DisableDownloadE3 {
+	if me.snapshotDownloader == nil || freezing.NoDownloader {
 		return ""
 	}
 	return freezing.ChainName
@@ -192,8 +192,8 @@ func startSnapshotDownloadProgressReporter(ctx context.Context, cfg SnapshotsCfg
 	// No state files means no commitment block: execution restarts from genesis,
 	// so a byte ratio mapped onto the headers tip would climb to ~tip and then
 	// reset to 0. Keep the stage-list reply instead.
-	chainName := cfg.fullDownloadChain()
-	if chainName == "" {
+	chainName := cfg.downloadChain()
+	if chainName == "" || cfg.blockReader.FreezingCfg().DisableDownloadE3 {
 		return noop
 	}
 	var target uint64
@@ -441,9 +441,9 @@ func DownloadAndIndexSnapshotsIfNeed(s *StageState, ctx context.Context, tx kv.R
 		return err
 	}
 
-	// All snapshots are downloaded. Now commit the preverified.toml file so we load the same set of
+	// The requested snapshots are downloaded. Now commit the preverified.toml file so we load the same set of
 	// hashes next time.
-	if chainName := cfg.fullDownloadChain(); chainName != "" {
+	if chainName := cfg.downloadChain(); chainName != "" {
 		if err := downloadercfg.SaveSnapshotHashes(cfg.dirs, chainName); err != nil {
 			return fmt.Errorf("saving snapshot hashes: %w", err)
 		}

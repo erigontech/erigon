@@ -1235,7 +1235,7 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 	}
 	identity, saved, err := genesiswrite.ReadGenesisIdentity(tx, osaka, amsterdam)
 	if err != nil {
-		return chainidentity.Identity{Kind: chainidentity.Unreadable}, unreadableChaindata(err)
+		return chainidentity.Identity{}, unreadableChaindata(err)
 	}
 	if saved != nil && !config.GenesisFromFile {
 		config.Genesis = saved

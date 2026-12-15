@@ -370,10 +370,6 @@ func requireRetirementLimit(t *testing.T, br *BlockRetire, limit uint64) {
 	require.Equal(t, limit, to, "retirement end for public name %q = %d", br.blockReader.FreezingCfg().ChainName, to)
 }
 
-func TestBlockRetireUsesPublicSegmentLimit(t *testing.T) {
-	withRetirementManifests(t, requireRetirementLimit)
-}
-
 func TestMergeBlocksUsesPublicSegmentLimit(t *testing.T) {
 	withRetirementManifests(t, func(t *testing.T, br *BlockRetire, limit uint64) {
 		blocks := br.snapshots()

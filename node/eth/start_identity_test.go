@@ -183,7 +183,7 @@ func parseStartArgs(t *testing.T, cfg *ethconfig.Config, args ...string) *downlo
 	t.Helper()
 	chainFlag := utils.ChainFlag
 	flags := []cli.Flag{
-		&chainFlag, &utils.DownloaderAddrFlag, &utils.NetworkIdFlag, &utils.SnapChainTomlURLFlag,
+		&chainFlag, &utils.DownloaderAddrFlag, &utils.NetworkIdFlag, &utils.SnapChainTomlURLFlag, &utils.WebSeedsFlag,
 		&utils.CaplinArchiveBlocksFlag, &utils.CaplinArchiveStatesFlag, &utils.CaplinArchiveBlobsFlag, &utils.CaplinArchiveBlobsFromSlotFlag, &utils.CaplinEnableSnapshotGeneration,
 		&utils.DevSlotTimeFlag, &utils.DevValidatorSeedFlag, &utils.DevValidatorCountFlag, &utils.OverrideGenesisFlag, &utils.NoDiscoverFlag, &utils.KeepStoredChainConfigFlag,
 	}
@@ -456,19 +456,17 @@ func TestGenesisFileRestartUsesHashBeforeEffectiveChainName(t *testing.T) {
 				dirs := datadir.New(t.TempDir())
 				stored := s.Genesis()
 				hash := seedIdentity(t, dirs, stored, 0)
-				supplied := *stored
-				supplied.Config = stored.Config.Copy()
-				supplied.Config.ChainName = "renamed-" + s.Name
+				supplied := namedGenesis(s, "renamed-"+s.Name)
 				if changeHash {
 					supplied.GasLimit = stored.GasLimit + uint64(i+1)
 				}
-				block, ts, err := genesiswrite.GenesisToBlock(&supplied)
+				block, ts, err := genesiswrite.GenesisToBlock(supplied)
 				require.NoError(t, err)
 				newHash := block.Hash()
 				ts.Close()
 				require.Equal(t, changeHash, newHash != hash, "stored %s, supplied %s", hash, newHash)
 				cfg := diskConfig(dirs)
-				parseStartFlags(t, cfg, "mainnet", false, genesisFileFlag(t, dirs, &supplied), "--downloader.api.addr=127.0.0.1:1")
+				parseStartFlags(t, cfg, "mainnet", false, genesisFileFlag(t, dirs, supplied), "--downloader.api.addr=127.0.0.1:1")
 				cfg.InternalCL = false
 				cfg.TxPool.Disable = true
 				cfg.Snapshot.NoDownloader = true
@@ -633,10 +631,7 @@ func recordStartSources(t *testing.T) *startSources {
 	return s
 }
 
-var (
-	nodeStarter  = diskStarter{"node", startFromDisk}
-	diskStarters = []diskStarter{nodeStarter, {"harness", startWithHarnessOptions}}
-)
+var diskStarters = []diskStarter{{"node", startFromDisk}, {"harness", startWithHarnessOptions}}
 
 func localStartNetworking(t *testing.T, cfg *ethconfig.Config, dl *downloadercfg.Cfg) {
 	t.Helper()
@@ -797,15 +792,15 @@ func (seq identitySequence) start(t *testing.T, dirs datadir.Dirs) {
 	require.NoErrorf(t, startErr, "start with %v", args)
 	require.Equal(t, seq.hash, backend.GenesisBlock().Hash(), "running block 0")
 	require.NoError(t, backend.ChainDB().View(t.Context(), func(tx kv.Tx) error {
-		hash, name, err := rawdb.ReadGenesisIdentity(tx)
+		hash, err := rawdb.ReadCanonicalHash(tx, 0)
 		require.NoError(t, err)
 		require.Equal(t, seq.hash, hash, "stored block 0")
-		if name != seq.stored {
-			t.Errorf("stored block 0 name = %q, want %q", name, seq.stored)
-		}
 		stored, err := rawdb.ReadChainConfig(tx, hash)
 		require.NoError(t, err)
 		require.NotNil(t, stored)
+		if stored.ChainName != seq.stored {
+			t.Errorf("stored block 0 name = %q, want %q", stored.ChainName, seq.stored)
+		}
 		if seq.seed != nil && seq.file != nil {
 			want := seq.file.Config
 			if seq.keep {
@@ -1024,10 +1019,7 @@ func TestSuppliedBeaconConfigUsesOnlyExplicitBootnodes(t *testing.T) {
 		t.Run(preset, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "config.yaml")
 			require.NoError(t, os.WriteFile(file, []byte("PRESET_BASE: "+preset+"\n"), 0o600))
-			key, err := crypto.GenerateKey()
-			require.NoError(t, err)
-			loopback := enode.NewV4(&key.PublicKey, net.IPv4(127, 0, 0, 1), 9000, 9000).URLv4()
-			for _, explicit := range [][]string{nil, {loopback}} {
+			for _, explicit := range [][]string{nil, loopbackBootnodes(t)} {
 				_, network, err := clparams.CustomConfig(file)
 				require.NoError(t, err)
 				config := clparams.CaplinConfig{CustomConfigPath: file, BootstrapNodes: explicit}
@@ -1161,13 +1153,8 @@ func TestExplicitEmptyWebseedDisablesDefaultList(t *testing.T) {
 		seedIdentity(t, dirs, chainspec.Mainnet.Genesis(), 0)
 		cfg := diskConfig(dirs)
 		sources := recordStartSources(t)
-		var dl *downloadercfg.Cfg
-		cmd := cli.Command{Flags: []cli.Flag{&utils.ChainFlag, &utils.WebSeedsFlag}, Action: func(ctx context.Context, cmd *cli.Command) error {
-			require.True(t, cmd.IsSet(utils.WebSeedsFlag.Name))
-			dl = utils.SetEthConfig(ctx, cmd, &nodecfg.Config{Dirs: dirs}, cfg, log.New())
-			return nil
-		}}
-		require.NoError(t, cmd.Run(t.Context(), []string{"erigon", "--webseed="}))
+		dl := parseStartArgs(t, cfg, "--webseed=")
+		require.True(t, utils.WebSeedsFlag.IsSet())
 		cfg.InternalCL = false
 		cfg.Snapshot.NoDownloader = true
 		_, err := startFromDisk(t, cfg, dl)
@@ -1377,19 +1364,7 @@ func TestStateResetKeepsPrivateGenesis(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	g := namedGenesis(chainspec.Mainnet, "private-shadow")
 	hash := seedIdentity(t, dirs, g, 0)
-	reader, _, snaps, db, err := eth.SetUpBlockReader(t.Context(), identityDB(t, dirs), dirs, diskConfig(dirs), log.New(), nil)
-	require.NoError(t, err)
-	require.Zero(t, reader.FrozenBlocks())
-	require.NoError(t, rawdbreset.ResetState(db, t.Context(), dirs, reader, log.New()))
-	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		canonical, readErr := rawdb.ReadCanonicalHash(tx, 0)
-		require.NoError(t, readErr)
-		require.Zero(t, canonical)
-		require.NotNil(t, rawdb.ReadBlock(tx, hash, 0))
-		return nil
-	}))
-	db.Close()
-	snaps.Close()
+	resetStartupState(t, dirs, hash)
 
 	cfg := diskConfig(dirs)
 	cfg.Genesis = chainspec.Mainnet.Genesis()
@@ -1439,11 +1414,7 @@ func TestPrivateSnapshotRestartCreatesMissingSalts(t *testing.T) {
 			require.NoError(t, err)
 			checkGenesis(t, db, hash, g)
 			for _, salt := range salts {
-				if _, err := os.Stat(filepath.Join(dirs.Snap, salt)); errors.Is(err, os.ErrNotExist) {
-					t.Errorf("private restart for %q with effective name %q left %s absent", tc.stored, cfg.Snapshot.ChainName, salt)
-				} else {
-					require.NoError(t, err)
-				}
+				assert.FileExists(t, filepath.Join(dirs.Snap, salt))
 			}
 		})
 	}
@@ -1986,22 +1957,54 @@ func TestRejectedGenesisChainIDPreservesBlobCutoff(t *testing.T) {
 	}
 }
 
-func resetStartupState(t *testing.T, dirs datadir.Dirs) {
+func resetStartupState(t *testing.T, dirs datadir.Dirs, hash common.Hash) {
 	t.Helper()
 	reader, _, snaps, db, err := eth.SetUpBlockReader(t.Context(), identityDB(t, dirs), dirs, diskConfig(dirs), log.New(), nil)
 	require.NoError(t, err)
 	defer snaps.Close()
 	defer db.Close()
+	require.Zero(t, reader.FrozenBlocks())
 	require.NoError(t, rawdbreset.ResetState(db, t.Context(), dirs, reader, log.New()))
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 		canonical, err := rawdb.ReadCanonicalHash(tx, 0)
 		require.NoError(t, err)
 		require.Zero(t, canonical)
+		require.NotNil(t, rawdb.ReadBlock(tx, hash, 0))
 		saved, err := rawdb.ReadGenesis(tx)
 		require.NoError(t, err)
 		require.NotNil(t, saved)
 		return nil
 	}))
+}
+
+func TestStateResetKeepsGenesisHashAfterForkOverride(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	g := privateGenesis("private", 1)
+	g.Timestamp = 100
+	hash := seedIdentity(t, dirs, g, 0)
+	t.Run("override", func(t *testing.T) {
+		cfg := diskConfig(dirs)
+		cfg.OverrideOsakaTime = common.NewUint64(g.Timestamp - 1)
+		cfg.OverrideAmsterdamTime = common.NewUint64(g.Timestamp)
+		db, err := startFromDisk(t, cfg, nil)
+		require.NoError(t, err)
+		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+			stored, err := rawdb.ReadChainConfig(tx, hash)
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			require.Equal(t, cfg.OverrideOsakaTime, stored.OsakaTime)
+			require.Equal(t, cfg.OverrideAmsterdamTime, stored.AmsterdamTime)
+			saved, err := rawdb.ReadGenesis(tx)
+			require.NoError(t, err)
+			require.NotNil(t, saved)
+			require.Equal(t, g.Config, saved.Config)
+			return nil
+		}))
+	})
+	resetStartupState(t, dirs, hash)
+	db, err := startFromDisk(t, diskConfig(dirs), nil)
+	require.NoError(t, err)
+	checkGenesis(t, db, hash, g)
 }
 
 func TestAdoptedNameSurvivesStateReset(t *testing.T) {
@@ -2027,7 +2030,7 @@ func TestAdoptedNameSurvivesStateReset(t *testing.T) {
 		}
 		t.Run("adopt", func(t *testing.T) { start(t, "--chain=sepolia") })
 		t.Run("before", func(t *testing.T) { start(t, "--networkid=11155111") })
-		resetStartupState(t, dirs)
+		resetStartupState(t, dirs, spec.GenesisHash)
 		t.Run("after", func(t *testing.T) { start(t, "--networkid=11155111") })
 	})
 }

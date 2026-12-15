@@ -27,7 +27,6 @@ const (
 	Empty Kind = iota
 	Known
 	Custom
-	Unreadable
 )
 
 type Identity struct {

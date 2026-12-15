@@ -61,18 +61,6 @@ func ReadCanonicalHash(db kv.Getter, number uint64) (common.Hash, error) {
 	return common.BytesToHash(data), nil
 }
 
-func ReadGenesisIdentity(db kv.Getter) (common.Hash, string, error) {
-	genesis, err := ReadCanonicalHash(db, 0)
-	if err != nil || genesis == (common.Hash{}) {
-		return genesis, "", err
-	}
-	config, err := ReadChainConfig(db, genesis)
-	if err != nil || config == nil {
-		return genesis, "", err
-	}
-	return genesis, config.ChainName, nil
-}
-
 // WriteCanonicalHash stores the hash assigned to a canonical block number.
 func WriteCanonicalHash(db kv.Putter, hash common.Hash, number uint64) error {
 	if err := db.Put(kv.HeaderCanonical, hexutil.EncodeTs(number), hash[:]); err != nil {
