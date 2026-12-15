@@ -186,6 +186,19 @@ func TestUnknownSyncCommitteeKey(t *testing.T) {
 	})
 }
 
+func TestPhase0FutureSyncDuties(t *testing.T) {
+	_, _, _, _, _, h, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	h.beaconChainCfg.AltairForkEpoch = 50
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(49))
+	h.ethClock = clock
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/duties/sync/50", strings.NewReader("[]"))
+	rec := httptest.NewRecorder()
+	h.mux.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+}
+
 func TestPhase0FutureSyncContribution(t *testing.T) {
 	_, _, _, _, _, h, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
 	cfg := h.beaconChainCfg
