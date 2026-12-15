@@ -331,7 +331,7 @@ func (e *Engine) validateSystemTxs(header *types.Header, receipts types.Receipts
 			switch call := nativeCall(txn); {
 			case call != protocol.LoadExecutionTableSelector && call != protocol.ExecuteIncomingCrossChainCallSelector:
 				return fmt.Errorf("native transaction %d calls %x", i, call)
-			case call == protocol.LoadExecutionTableSelector && (i+1 == len(txns) || systemType(txns[i+1].Type())):
+			case call == protocol.LoadExecutionTableSelector && (i+1 == len(txns) || systemtx.IsSystem(txns[i+1])):
 				return fmt.Errorf("load %d without its user transaction", i)
 			}
 		case protocol.SystemTxType:
@@ -339,10 +339,6 @@ func (e *Engine) validateSystemTxs(header *types.Header, receipts types.Receipts
 		}
 	}
 	return nil
-}
-
-func systemType(t byte) bool {
-	return t == protocol.NativeTxType || t == protocol.HistoryTxType || t == protocol.SystemTxType
 }
 
 // Prepare sets the proof-of-stake difficulty.

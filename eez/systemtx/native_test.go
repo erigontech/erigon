@@ -312,3 +312,11 @@ func TestLiveBlocks(t *testing.T) {
 		require.NotZero(t, counts[types.DynamicFeeTxType], chainID)
 	}
 }
+
+// TestIsSystemSender: both system addresses send system transactions, and
+// no other address does.
+func TestIsSystemSender(t *testing.T) {
+	require.True(t, systemtx.IsSystemSender(accounts.InternAddress(protocol.SystemAddress)))
+	require.True(t, systemtx.IsSystemSender(accounts.InternAddress(protocol.NativeSystemAddress)))
+	require.False(t, systemtx.IsSystemSender(accounts.InternAddress(protocol.EEZL2Address)))
+}

@@ -113,7 +113,7 @@ func (r *replayer) check(w *provepb.BlockWitness, parent, parentRoot common.Hash
 		if err != nil {
 			return nil, refuse(codes.FailedPrecondition, "block %d: transaction %d: %w", block.NumberU64(), i, err)
 		}
-		c.system[i] = slices.Contains(systemAddresses, from.Value())
+		c.system[i] = systemtx.IsSystemSender(from)
 		for _, l := range res.Receipts[i].Logs {
 			if l.Address != protocol.EEZL2Address {
 				continue
@@ -144,10 +144,6 @@ func parentStateRoot(w *stateless.Witness, parent, parentRoot common.Hash) error
 	}
 	return nil
 }
-
-// systemAddresses are the senders of system transactions, which no user
-// shares.
-var systemAddresses = []common.Address{protocol.SystemAddress, protocol.NativeSystemAddress}
 
 // isSystemCall reports a system transaction to EEZL2.
 func isSystemCall(tx types.Transaction) bool {

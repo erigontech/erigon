@@ -21,6 +21,7 @@ import (
 
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 // IsSystem reports whether tx is of an EEZ system type: 0x76, 0x45 or 0x46.
@@ -30,6 +31,13 @@ func IsSystem(tx types.Transaction) bool {
 		return true
 	}
 	return false
+}
+
+// IsSystemSender reports whether addr sends EEZ system transactions: the
+// system address of type 0x76, or the native one of types 0x45 and 0x46.
+// No user shares either.
+func IsSystemSender(addr accounts.Address) bool {
+	return addr == systemAddress || addr == nativeSystemAddress
 }
 
 // Loads reports whether tx is a system transaction loading an execution

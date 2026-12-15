@@ -27,10 +27,9 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/types"
-	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/txnprovider"
 	"github.com/erigontech/erigon/txnprovider/txpool"
 )
@@ -215,19 +214,17 @@ func (noTxns) ProvideTxns(context.Context, ...txnprovider.ProvideOption) ([]type
 
 var errPoolNotStarted = errors.New("txpool not started")
 
-var systemAddresses = []accounts.Address{accounts.InternAddress(protocol.SystemAddress), accounts.InternAddress(protocol.NativeSystemAddress)}
-
 // refused returns why EEZ refuses tx from a block, empty when it does not:
 // blob transactions, which no batch carries, and the EEZ system types and
 // sender, which only derivation places.
 func refused(tx types.Transaction) string {
-	switch tx.Type() {
-	case types.BlobTxType:
+	switch {
+	case tx.Type() == types.BlobTxType:
 		return "blob transaction"
-	case protocol.SystemTxType, protocol.NativeTxType, protocol.HistoryTxType:
+	case systemtx.IsSystem(tx):
 		return "system transaction type"
 	}
-	if sender, ok := tx.GetSender(); ok && slices.Contains(systemAddresses, sender) {
+	if sender, ok := tx.GetSender(); ok && systemtx.IsSystemSender(sender) {
 		return "system sender"
 	}
 	return ""

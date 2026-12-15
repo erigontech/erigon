@@ -30,7 +30,6 @@ import (
 	"github.com/erigontech/erigon/eez/prove"
 	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/types"
-	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 // Batcher encodes the batches of a rollup.
@@ -214,19 +213,16 @@ func (b *Batcher) Batch(cursor common.Hash, blocks []*types.Block, fx Effects, c
 	}, nil
 }
 
-var systemAddresses = []accounts.Address{accounts.InternAddress(protocol.SystemAddress), accounts.InternAddress(protocol.NativeSystemAddress)}
-
 // ordinary fails for a system transaction, by type or by sender.
 func (b *Batcher) ordinary(tx types.Transaction) error {
-	switch tx.Type() {
-	case protocol.SystemTxType, protocol.NativeTxType, protocol.HistoryTxType:
+	if systemtx.IsSystem(tx) {
 		return fmt.Errorf("system transaction of type %#x", tx.Type())
 	}
 	sender, err := tx.Sender(*b.Signer)
 	if err != nil {
 		return err
 	}
-	if slices.Contains(systemAddresses, sender) {
+	if systemtx.IsSystemSender(sender) {
 		return errors.New("system transaction by its sender")
 	}
 	return nil

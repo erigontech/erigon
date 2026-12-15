@@ -28,6 +28,8 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/systemtx"
+	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 // signer signs public-inputs hashes for one attester address.
@@ -45,7 +47,7 @@ func newSigner(key *ecdsa.PrivateKey, attester common.Address) (*signer, error) 
 	}
 	address := crypto.PubkeyToAddress(key.PublicKey)
 	switch {
-	case slices.Contains(systemAddresses, address):
+	case systemtx.IsSystemSender(accounts.InternAddress(address)):
 		return nil, errors.New("the attester key is the system address's")
 	case address != attester:
 		return nil, fmt.Errorf("the attester key is %x's, not the attester %x's", address, attester)

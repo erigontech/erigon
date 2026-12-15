@@ -19,12 +19,13 @@ package attester
 import (
 	"fmt"
 	"math/big"
-	"slices"
 
 	"google.golang.org/grpc/codes"
 
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove/provepb"
+	"github.com/erigontech/erigon/eez/systemtx"
+	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 // outbound is an authorized outbound effect: entry index of the batch,
@@ -84,7 +85,7 @@ func (s *settlement) checkOutbound(cands []candidate) ([]outbound, error) {
 				return nil, s.poison(c.end, "entry %d: transaction %d's outbound call has call gas %d", index, c.end, ev.CallGas)
 			case call.SourceRollupID != s.profile.rollupID:
 				return nil, refuse(codes.FailedPrecondition, "entry %d: a call from rollup %d", index, call.SourceRollupID)
-			case slices.Contains(systemAddresses, call.SourceAddress):
+			case systemtx.IsSystemSender(accounts.InternAddress(call.SourceAddress)):
 				return nil, refuse(codes.FailedPrecondition, "entry %d: a call from the system address", index)
 			case call.Value.Sign() < 0 || call.Value.Cmp(int192Max) > 0:
 				return nil, refuse(codes.FailedPrecondition, "entry %d: value %v exceeds an ether delta", index, call.Value)
