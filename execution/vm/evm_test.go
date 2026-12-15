@@ -178,6 +178,64 @@ func TestEVMFitsItsSizeClass(t *testing.T) {
 	}
 }
 
+func TestPrecompileGasCapFailsAboveItAndConsumesTheGas(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	addr := accounts.InternAddress(common.BytesToAddress([]byte{9}))
+	gas := mdgas.MdGas{Execution: 600_000}
+	for _, call := range []struct {
+		name string
+		run  func(*EVM) (mdgas.MdGas, error)
+	}{
+		{"CALL", func(evm *EVM) (mdgas.MdGas, error) {
+			_, left, _, err := evm.Call(accounts.ZeroAddress, addr, nil, gas, uint256.Int{}, false)
+			return left, err
+		}},
+		{"STATICCALL", func(evm *EVM) (mdgas.MdGas, error) {
+			_, left, _, err := evm.StaticCall(accounts.ZeroAddress, addr, nil, gas)
+			return left, err
+		}},
+	} {
+		t.Run(call.name, func(t *testing.T) {
+			p := &countingPrecompile{}
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+			evm.SetPrecompiles(PrecompiledContracts{addr: p})
+			evm.SetPrecompileGasCap(500_000)
+			for _, tc := range []struct {
+				gas  uint64
+				err  error
+				left uint64
+			}{{500_000, nil, 100_000}, {500_001, ErrOutOfGas, 0}} {
+				p.gas = tc.gas
+				left, err := call.run(evm)
+				require.ErrorIs(t, err, tc.err, "required gas %d", tc.gas)
+				require.Equal(t, tc.left, left.Execution, "required gas %d", tc.gas)
+				require.Equal(t, 1, p.calls, "only the call within the cap runs, required gas %d", tc.gas)
+			}
+		})
+	}
+}
+
+func TestIdentityReusesOutputBufferUnderPrecompileGasCap(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	const calls = 100
+	code := []byte{byte(PUSH1), 1, byte(PUSH2), 0x04, 0x00, byte(MSTORE8)}
+	for range calls {
+		code = append(code, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH2), 0x04, 0x00, byte(PUSH1), 0, byte(PUSH1), 0x04, byte(GAS), byte(STATICCALL), byte(POP))
+	}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	evm.SetPrecompileGasCap(500_000)
+
+	allocs := testing.AllocsPerRun(3, func() {
+		_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 10_000_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+	})
+	require.Less(t, allocs, float64(calls))
+}
+
 func TestNestedCallsReuseOneFrameContext(t *testing.T) {
 	t.Parallel()
 

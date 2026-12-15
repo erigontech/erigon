@@ -100,6 +100,28 @@ import (
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
+// RejectingHeaderEngine rejects the header with RejectedHash. The default error
+// is rules.ErrInvalidBlock. Set Resume to delay the rejection.
+type RejectingHeaderEngine struct {
+	rules.Engine
+	RejectedHash common.Hash
+	Err          error
+	Resume       <-chan struct{}
+}
+
+func (e *RejectingHeaderEngine) VerifyHeader(chain rules.ChainHeaderReader, header *types.Header, seal bool) error {
+	if header.Hash() != e.RejectedHash {
+		return e.Engine.VerifyHeader(chain, header, seal)
+	}
+	if e.Resume != nil {
+		<-e.Resume
+	}
+	if e.Err != nil {
+		return e.Err
+	}
+	return rules.ErrInvalidBlock
+}
+
 type StateChangesClient interface {
 	StateChanges(ctx context.Context, in *remoteproto.StateChangeRequest, opts ...grpc.CallOption) (remoteproto.KV_StateChangesClient, error)
 }
@@ -163,11 +185,17 @@ func (emt *ExecModuleTester) Close() {
 	if emt.blockRetire != nil {
 		emt.blockRetire.Close()
 	}
+	if emt.ExecModule != nil {
+		emt.ExecModule.Drain()
+	}
 	if emt.Engine != nil {
 		emt.Engine.Close()
 	}
 	if emt.BlockSnapshots != nil {
 		emt.BlockSnapshots.Close()
+	}
+	if emt.ForkValidator != nil {
+		emt.ForkValidator.ClearWithUnwind()
 	}
 	if emt.DB != nil {
 		emt.DB.Close()
@@ -312,12 +340,6 @@ func WithE2RetireStep(e2RetireStep uint64) Option {
 	}
 }
 
-func WithExperimentalBAL() Option {
-	return func(opts *options) {
-		opts.experimentalBAL = true
-	}
-}
-
 func WithGenesisSpec(gspec *types.Genesis) Option {
 	return func(opts *options) {
 		opts.genesis = gspec
@@ -453,11 +475,18 @@ func WithExecutionPathReporter(report func(ethconfig.BlockExecutionPath)) Option
 	}
 }
 
+// WithDefaultStateCacheBudget keeps the node's state-cache budget instead of the small test one.
+func WithDefaultStateCacheBudget() Option {
+	return func(opts *options) {
+		opts.defaultStateCacheBudget = true
+	}
+}
+
 type options struct {
+	defaultStateCacheBudget  bool
 	executionPathReporter    func(ethconfig.BlockExecutionPath)
 	stepSize                 *uint64
 	e2RetireStep             *uint64
-	experimentalBAL          bool
 	genesis                  *types.Genesis
 	chainConfig              *chain.Config
 	key                      *ecdsa.PrivateKey
@@ -485,11 +514,10 @@ func applyOptions(opts []Option) options {
 	defaultKey, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	defaultPruneMode := prune.MockMode
 	opt := options{
-		key:             defaultKey,
-		pruneMode:       &defaultPruneMode,
-		chainConfig:     chain.TestChainBerlinConfig,
-		experimentalBAL: false,
-		sentryProtocol:  direct.ETH68,
+		key:            defaultKey,
+		pruneMode:      &defaultPruneMode,
+		chainConfig:    chain.TestChainBerlinConfig,
+		sentryProtocol: direct.ETH68,
 	}
 	for _, o := range opts {
 		o(&opt)
@@ -506,6 +534,9 @@ func applyOptions(opts []Option) options {
 	}
 	if !opt.skipSystemContracts {
 		addAmsterdamBuilderContracts(opt.genesis)
+		if opt.genesis.Config.BogotaTime != nil {
+			AddPQRegistrationContracts(opt.genesis)
+		}
 	}
 	// engine depends on genesis
 	if opt.engine == nil {
@@ -541,6 +572,28 @@ func addAmsterdamBuilderContracts(genesis *types.Genesis) {
 	}
 }
 
+// AddPQRegistrationContracts preserves explicit genesis entries, including accounts with no code.
+func AddPQRegistrationContracts(genesis *types.Genesis) {
+	if genesis.Alloc == nil {
+		genesis.Alloc = types.GenesisAlloc{}
+	}
+	// The constructor stores EXCESS_PRE_FORK, which selects the fixed fee until the first system call.
+	excessPreFork := common.HexToHash("0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe")
+	addIfMissing := func(addr common.Address, code []byte) {
+		if _, ok := genesis.Alloc[addr]; ok {
+			return
+		}
+		genesis.Alloc[addr] = types.GenesisAccount{
+			Balance: new(big.Int),
+			Code:    code,
+			Nonce:   1,
+			Storage: map[common.Hash]common.Hash{{}: excessPreFork},
+		}
+	}
+	addIfMissing(genesis.Config.GetBuilderPQRegistrationContract().Value(), misc.BuilderPQRegistrationRequestCode)
+	addIfMissing(genesis.Config.GetValidatorPQRegistrationContract().Value(), misc.ValidatorPQRegistrationRequestCode)
+}
+
 // New creates an ExecModuleTester. When called with no options, it uses
 // sensible defaults (TestChainBerlinConfig, 1 Ether alloc, ethash.NewFaker, etc.).
 // Use With* options to customise.
@@ -571,7 +624,9 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	cfg.BatchSize = 5 * datasize.MB
 	// One module per test, many at once: the production budget would let each
 	// claim the whole shared envelope.
-	cfg.StateCacheBudget = 1 * datasize.MB
+	if !opt.defaultStateCacheBudget {
+		cfg.StateCacheBudget = 1 * datasize.MB
+	}
 	cfg.Sync.ParallelStateFlushing = opt.parallelStateFlushing
 	cfg.TxPool.Disable = !withTxPool
 	cfg.Dirs = dirs
@@ -606,7 +661,6 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	}
 	cfg.Genesis = gspec
 	cfg.Prune = pruneMode
-	cfg.ExperimentalBAL = opt.experimentalBAL
 	cfg.FcuBackgroundPrune = opt.fcuBackgroundPrune
 
 	logLvl := log.LvlError
@@ -806,7 +860,6 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 			mock.BlockReader,
 			gspec,
 			cfg.Sync,
-			false, /*experimentalBAL*/
 			readAheader,
 		),
 		nil, /*notifier*/
@@ -843,7 +896,6 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 				mock.BlockReader,
 				gspec,
 				cfg.Sync,
-				false, /*experimentalBAL*/
 				readAheader,
 			),
 			stagedsync.StageTxLookupCfg(pruneMode, dirs.Tmp, mock.BlockReader),
@@ -952,17 +1004,12 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 }
 
 func (emt *ExecModuleTester) waitForTxPoolStartup(timeout time.Duration) {
-	ctx, cancel := context.WithTimeout(emt.Ctx, timeout)
-	defer cancel()
-	for !emt.TxPool.Started() {
-		if err := common.Sleep(ctx, time.Millisecond); err != nil {
-			err = fmt.Errorf("transaction pool did not finish startup: %w", err)
-			if emt.tb == nil {
-				emt.Close()
-				panic(err)
-			}
-			emt.tb.Fatal(err)
+	if err := txpoolwait.WaitForStartup(emt.Ctx, emt.TxPool, timeout); err != nil {
+		if emt.tb == nil {
+			emt.Close()
+			panic(err)
 		}
+		emt.tb.Fatal(err)
 	}
 }
 

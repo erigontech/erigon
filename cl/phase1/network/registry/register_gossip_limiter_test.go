@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	clgossip "github.com/erigontech/erigon/cl/gossip"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
@@ -130,10 +131,9 @@ func TestMessageAfterIgnoredMessagesFromThePeerIsProcessed(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.topic, func(t *testing.T) {
-			gm, m := newGossipManagerWithOneService(t, tc.topic)
+			gm, m := newGossipManagerWithOneService(t, tc.topic, forkchoice_mock.NewForkChoiceStorageMock(t), anyPublishedHead, 0)
 			processed := 0
 			tc.expect(m, &processed)
-			registerMockServices(t, gm, m)
 
 			for i := range ignoredBeforeRealMessage {
 				require.EqualError(t, gm.Publish(t.Context(), tc.topic, fmt.Appendf(nil, "ignored-%d", i)), pubsub.RejectValidationIgnored)
@@ -146,7 +146,7 @@ func TestMessageAfterIgnoredMessagesFromThePeerIsProcessed(t *testing.T) {
 
 // newGossipManagerWithOneService returns a gossip manager whose local publishes run the validator, on a config with
 // every fork at epoch 0, and service mocks of which only the one for topic serves a topic.
-func newGossipManagerWithOneService(t *testing.T, topic string) (*gossip.GossipManager, *registryServiceMocks) {
+func newGossipManagerWithOneService(t *testing.T, topic string, forkChoice forkchoice.ForkChoiceStorageReader, publishedHeadMatches func() bool, currentSlot uint64) (*gossip.GossipManager, *registryServiceMocks) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	digest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
@@ -184,47 +184,41 @@ func newGossipManagerWithOneService(t *testing.T, topic string) (*gossip.GossipM
 	}
 	m.block.EXPECT().Names().Return(names(clgossip.TopicNameBeaconBlock))
 	m.syncContribution.EXPECT().Names().Return(names(clgossip.TopicNameSyncCommitteeContributionAndProof))
-	m.aggregateAndProof.EXPECT().Names().Return(nil)
+	m.aggregateAndProof.EXPECT().Names().Return(names(clgossip.TopicNameBeaconAggregateAndProof))
 	m.syncCommitteeMessage.EXPECT().Names().Return(nil)
 	m.attesterSlashing.EXPECT().Names().Return(names(clgossip.TopicNameAttesterSlashing))
 	m.voluntaryExit.EXPECT().Names().Return(names(clgossip.TopicNameVoluntaryExit))
 	m.blsToExecutionChange.EXPECT().Names().Return(names(clgossip.TopicNameBlsToExecutionChange))
 	m.proposerSlashing.EXPECT().Names().Return(names(clgossip.TopicNameProposerSlashing))
-	m.attestation.EXPECT().Names().Return(nil)
+	m.attestation.EXPECT().Names().Return(names(clgossip.TopicNameBeaconAttestation(0)))
 	m.blob.EXPECT().Names().Return(nil)
 	m.dataColumnSidecar.EXPECT().Names().Return(names(clgossip.TopicNameDataColumnSidecar(0)))
 	m.executionPayload.EXPECT().Names().Return(nil)
 	m.payloadAttestation.EXPECT().Names().Return(nil)
 	m.proposerPreferences.EXPECT().Names().Return(nil)
 	m.executionPayloadBid.EXPECT().Names().Return(names(clgossip.TopicNameExecutionPayloadBid))
-	return gm, m
-}
-
-func registerMockServices(t *testing.T, gm *gossip.GossipManager, m *registryServiceMocks) {
-	t.Helper()
-	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	clock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()
-	beaconConfig := clparams.BeaconConfigs[chainspec.MainnetChainID]
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().GetCurrentSlot().Return(currentSlot).AnyTimes()
 	RegisterGossipServices(
-		gm, forkchoice_mock.NewForkChoiceStorageMock(t), clock, &beaconConfig, func() uint64 { return 0 }, m.block,
+		gm, forkChoice, publishedHeadMatches, clock, &beaconConfig, func() uint64 { return 0 }, m.block,
 		m.attesterSlashing, m.blob, m.dataColumnSidecar, m.syncCommitteeMessage, m.syncContribution,
 		m.aggregateAndProof, m.attestation, m.voluntaryExit, m.blsToExecutionChange, m.proposerSlashing,
 		m.executionPayload, m.payloadAttestation, m.proposerPreferences, m.executionPayloadBid,
 	)
+	return gm, m
 }
 
 // Attester slashing signatures are verified under the fork-choice write lock, so one peer must not get an unbounded
 // number of slashings into that path.
 func TestAttesterSlashingsFromOnePeerAreLimited(t *testing.T) {
-	gm, m := newGossipManagerWithOneService(t, clgossip.TopicNameAttesterSlashing)
+	freezePeerLimiterClock(t)
+	gm, m := newGossipManagerWithOneService(t, clgossip.TopicNameAttesterSlashing, forkchoice_mock.NewForkChoiceStorageMock(t), anyPublishedHead, 0)
 	processed := 0
 	m.attesterSlashing.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(decodeNew[cltypes.AttesterSlashing]).AnyTimes()
 	m.attesterSlashing.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, *uint64, *cltypes.AttesterSlashing) error {
 		processed++
 		return nil
 	}).AnyTimes()
-	freezePeerLimiterClock(t)
-	registerMockServices(t, gm, m)
 
 	const burst = 8
 	for i := range burst {

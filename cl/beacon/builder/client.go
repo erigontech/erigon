@@ -212,7 +212,7 @@ func (b *builderClient) SubmitBlindedBlocks(ctx context.Context, block *cltypes.
 	case "bellatrix", "capella":
 		eth1Block = &cltypes.Eth1Block{}
 		if err := json.Unmarshal(resp.Data, block); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, boundedDecodeError(err)
 		}
 	case "deneb":
 		denebResp := &struct {
@@ -223,7 +223,7 @@ func (b *builderClient) SubmitBlindedBlocks(ctx context.Context, block *cltypes.
 			BlobsBundle:      &engine_types.BlobsBundle{},
 		}
 		if err := json.Unmarshal(resp.Data, denebResp); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, boundedDecodeError(err)
 		}
 		eth1Block = denebResp.ExecutionPayload
 		blobsBundle = denebResp.BlobsBundle
@@ -239,7 +239,7 @@ func (b *builderClient) SubmitBlindedBlocks(ctx context.Context, block *cltypes.
 			ExecutionRequests: cltypes.NewExecutionRequestsWithVersion(b.beaconConfig, version),
 		}
 		if err := json.Unmarshal(resp.Data, denebResp); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, boundedDecodeError(err)
 		}
 		eth1Block = denebResp.ExecutionPayload
 		blobsBundle = denebResp.BlobsBundle
@@ -257,6 +257,10 @@ func (b *builderClient) GetStatus(ctx context.Context) error {
 		return nil
 	}
 	return err
+}
+
+func (b *builderClient) versionAtSlot(slot uint64) string {
+	return b.beaconConfig.GetCurrentStateVersion(slot / b.beaconConfig.SlotsPerEpoch).String()
 }
 
 func (b *builderClient) SubmitBuilderPreferences(ctx context.Context, builderURL string, proposerPubkey common.Bytes48, request *cltypes.BuilderPreferencesRequest) error {
@@ -284,7 +288,7 @@ func (b *builderClient) SubmitBuilderPreferences(ctx context.Context, builderURL
 		return err
 	}
 	response, err := b.builderCall(requestContext, http.MethodPost, target, map[string]string{
-		"Eth-Consensus-Version": clparams.GloasVersion.String(),
+		"Eth-Consensus-Version": b.versionAtSlot(request.Auth.Message.Slot),
 	}, bytes.NewReader(payload))
 	if err != nil {
 		return err
@@ -317,8 +321,9 @@ func (b *builderClient) RequestExecutionPayloadBid(ctx context.Context, builderU
 	if err != nil {
 		return nil, err
 	}
+	version := b.versionAtSlot(slot)
 	response, err := b.builderCall(requestContext, http.MethodPost, target, map[string]string{
-		"Eth-Consensus-Version": clparams.GloasVersion.String(),
+		"Eth-Consensus-Version": version,
 		"Date-Milliseconds":     strconv.FormatInt(time.Now().UnixMilli(), 10),
 		"X-Timeout-Ms":          strconv.FormatInt(timeoutMilliseconds, 10),
 	}, bytes.NewReader(payload))
@@ -331,18 +336,18 @@ func (b *builderClient) RequestExecutionPayloadBid(ctx context.Context, builderU
 	if response.status != http.StatusOK {
 		return nil, fmt.Errorf("execution payload bid: unexpected status code %d", response.status)
 	}
-	if response.header.Get("Eth-Consensus-Version") != clparams.GloasVersion.String() {
-		return nil, errors.New("execution payload bid response is missing the Gloas consensus version")
+	if response.header.Get("Eth-Consensus-Version") != version {
+		return nil, fmt.Errorf("execution payload bid response does not have the %s consensus version", version)
 	}
 	var responseBody struct {
 		Version string                             `json:"version"`
 		Data    *cltypes.SignedExecutionPayloadBid `json:"data"`
 	}
 	if err := json.Unmarshal(response.body, &responseBody); err != nil {
-		return nil, fmt.Errorf("decode execution payload bid: %w", err)
+		return nil, fmt.Errorf("decode execution payload bid: %w", boundedDecodeError(err))
 	}
-	if responseBody.Version != clparams.GloasVersion.String() || responseBody.Data == nil || responseBody.Data.Message == nil {
-		return nil, errors.New("execution payload bid response is missing Gloas data")
+	if responseBody.Version != version || responseBody.Data == nil || responseBody.Data.Message == nil {
+		return nil, fmt.Errorf("execution payload bid response is missing %s data", version)
 	}
 	return responseBody.Data, nil
 }
@@ -669,8 +674,14 @@ func httpCall[T any](ctx context.Context, client *http.Client, method, rawURL st
 		return &body, nil
 	}
 	if err := json.Unmarshal(bodyBytes, &body); err != nil {
+		err = boundedDecodeError(err)
 		log.Warn("[mev builder] json.Unmarshal error", "err", err, "content", string(bodyBytes[:min(len(bodyBytes), maxBuilderErrorBodySize)]))
 		return nil, err
 	}
 	return &body, nil
+}
+
+func boundedDecodeError(err error) error {
+	msg := err.Error()
+	return errors.New(strings.Clone(msg[:min(len(msg), maxBuilderErrorBodySize)]))
 }

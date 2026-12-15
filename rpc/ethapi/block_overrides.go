@@ -67,8 +67,8 @@ func (overrides *BlockOverrides) Override(context *evmtypes.BlockContext) error 
 	if overrides.BlockHash != nil {
 		return &rpc.InvalidParamsError{Message: `block override "blockHash" is not supported for this RPC method`}
 	}
-	if overrides.Number != nil && !(*uint256.Int)(overrides.Number).IsUint64() {
-		return &rpc.InvalidParamsError{Message: fmt.Sprintf(`block override "number" does not fit in 64 bits: %s`, (*uint256.Int)(overrides.Number).Dec())}
+	if err := overrides.CheckNumber(); err != nil {
+		return err
 	}
 	if overrides.Number != nil {
 		context.BlockNumber = overrides.Number.Uint64()
@@ -147,9 +147,12 @@ func (overrides *BlockOverrides) OverrideHeader(header *types.Header) *types.Hea
 // simulation (eth_simulateV1, eth_callMany). Unlike Override, it does not
 // reject BeaconRoot or Withdrawals — those are handled at the block-assembly
 // level by the caller.
-func (overrides *BlockOverrides) OverrideBlockContext(blockCtx *evmtypes.BlockContext, blockHashOverrides BlockHashOverrides) {
+func (overrides *BlockOverrides) OverrideBlockContext(blockCtx *evmtypes.BlockContext, blockHashOverrides BlockHashOverrides) error {
 	if overrides == nil {
-		return
+		return nil
+	}
+	if err := overrides.CheckNumber(); err != nil {
+		return err
 	}
 	if overrides.Number != nil {
 		blockCtx.BlockNumber = overrides.Number.Uint64()
@@ -178,4 +181,12 @@ func (overrides *BlockOverrides) OverrideBlockContext(blockCtx *evmtypes.BlockCo
 	if overrides.BlockHash != nil {
 		maps.Copy(blockHashOverrides, *overrides.BlockHash)
 	}
+	return nil
+}
+
+func (overrides *BlockOverrides) CheckNumber() error {
+	if overrides.Number != nil && !(*uint256.Int)(overrides.Number).IsUint64() {
+		return &rpc.InvalidParamsError{Message: fmt.Sprintf(`block override "number" does not fit in 64 bits: %s`, (*uint256.Int)(overrides.Number).Dec())}
+	}
+	return nil
 }

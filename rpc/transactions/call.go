@@ -40,6 +40,7 @@ import (
 	ethapi2 "github.com/erigontech/erigon/rpc/ethapi"
 )
 
+// DoCall runs a call. result.ReturnData lives in pooled state: read it before calling release.
 func DoCall(
 	ctx context.Context,
 	engine rules.EngineReader,
@@ -54,7 +55,7 @@ func DoCall(
 	stateReader state.StateReader,
 	headerReader dbservices.HeaderReader,
 	callTimeout time.Duration,
-) (*evmtypes.ExecutionResult, error) {
+) (result *evmtypes.ExecutionResult, release func(), err error) {
 	// todo: Pending state is only known by the miner
 	/*
 		if blockNrOrHash.BlockNumber != nil && *blockNrOrHash.BlockNumber == rpc.PendingBlockNumber {
@@ -67,13 +68,17 @@ func DoCall(
 	if stateOverrides != nil {
 		overrideReader, err := ethapi2.NewOverrideReader(stateReader, stateOverrides)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		reader = overrideReader
 	}
 
 	ts := state.NewPooled(reader)
-	defer state.ReleasePooled(ts)
+	defer func() {
+		if err != nil {
+			state.ReleasePooled(ts)
+		}
+	}()
 	VersionedCallState(ts)
 
 	// Setup context so it may be cancelled the call has completed
@@ -94,13 +99,13 @@ func DoCall(
 	// Get a new instance of the EVM.
 	msg, err := args.ToMessage(gasCap, effectiveHeader.BaseFee)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	msg.SetSkipExecutionGasCap(true)
 	blockCtx := NewEVMBlockContext(engine, effectiveHeader, blockNrOrHash.RequireCanonical, tx, headerReader, chainConfig)
 	if blockOverrides != nil {
 		if err := blockOverrides.Override(&blockCtx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	args.ZeroUnpricedBlobBaseFee(&blockCtx)
@@ -121,21 +126,21 @@ func DoCall(
 	if stateOverrides != nil {
 		precompiles, err := stateOverrides.ActivePrecompiles(blockCtx.Rules(chainConfig))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		evm.SetPrecompiles(precompiles)
 	}
 
-	result, err := ApplyCallMessage(evm, msg, engine)
+	result, err = ApplyCallMessage(evm, msg, engine)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// If the timer caused an abort, return an appropriate error message
 	if timedOut.Load() {
-		return nil, fmt.Errorf("execution aborted (timeout = %v)", callTimeout)
+		return nil, nil, fmt.Errorf("execution aborted (timeout = %v)", callTimeout)
 	}
-	return result, nil
+	return result, func() { state.ReleasePooled(ts) }, nil
 }
 
 // ApplyCallMessage runs msg with refunds as a message whose writes are never finalized. It calls SetNoOrigins, so it must
@@ -148,13 +153,11 @@ func ApplyCallMessage(evm *vm.EVM, msg protocol.Message, engine rules.EngineRead
 
 func NewEVMBlockContextWithOverrides(ctx context.Context, engine rules.EngineReader, header *types.Header, tx kv.Getter,
 	reader dbservices.CanonicalReader, config *chain.Config, blockOverrides *ethapi2.BlockOverrides, blockHashOverrides ethapi2.BlockHashOverrides,
-) evmtypes.BlockContext {
+) (evmtypes.BlockContext, error) {
 	blockHashFunc := MakeBlockHashProvider(ctx, tx, reader, blockHashOverrides)
 	blockContext := protocol.NewEVMBlockContext(header, blockHashFunc, engine, accounts.NilAddress /* author */, config)
-	if blockOverrides != nil {
-		blockOverrides.OverrideBlockContext(&blockContext, blockHashOverrides)
-	}
-	return blockContext
+	err := blockOverrides.OverrideBlockContext(&blockContext, blockHashOverrides)
+	return blockContext, err
 }
 
 func NewEVMBlockContext(engine rules.EngineReader, header *types.Header, requireCanonical bool, tx kv.Getter,

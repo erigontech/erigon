@@ -301,7 +301,7 @@ func TestUnsetHeadStateSerializesWithPublish(t *testing.T) {
 	requireWaiting(t, unsetDone, "UnsetHeadState completed while a publish was copying its state")
 
 	require.NoError(t, releasePublish())
-	require.NoError(t, <-unsetDone)
+	<-unsetDone
 	require.True(t, manager.Syncing(), "a publish that was in flight must not bring the head state back after UnsetHeadState")
 }
 

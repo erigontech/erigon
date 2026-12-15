@@ -133,7 +133,7 @@ func (l *liveSet) hash() ([32]byte, error) {
 	return l.set.HashSSZ()
 }
 
-func requireSlotsCacheChunkData(t testing.TB, l *cowList, label string) {
+func requireSlotsCacheChunkData(t testing.TB, l *cowList[validatorRecord], label string) {
 	t.Helper()
 	slots := l.chunks[:cap(l.chunks)]
 	for i := range slots {

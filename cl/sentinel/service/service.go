@@ -122,6 +122,7 @@ type peerRequestBackend interface {
 	MarkPeerUseful(pid peer.ID)
 	ConsumeDuplicateLoss(pid peer.ID) bool
 	BanPeer(pid peer.ID)
+	DropPeer(pid peer.ID)
 	Config() *sentinel.SentinelConfig
 	ReqRespHandler() http.Handler
 }
@@ -144,7 +145,7 @@ func NewSentinelServer(ctx context.Context, sentinel *sentinel.Sentinel, logger 
 // dropPeer disconnects pid and forgets it, so the same failing peer is not
 // picked again for the next request.
 func (s *SentinelServer) dropPeer(pid peer.ID) {
-	s.sentinel.DropPeer(pid)
+	s.peerRequestBackend.DropPeer(pid)
 }
 
 func (s *SentinelServer) BanPeer(ctx context.Context, p *sentinelproto.Peer) (*sentinelproto.EmptyMessage, error) {

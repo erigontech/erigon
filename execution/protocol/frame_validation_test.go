@@ -17,6 +17,7 @@
 package protocol
 
 import (
+	"encoding/binary"
 	"math"
 	"testing"
 
@@ -55,27 +56,89 @@ func TestFrameValidationStopsAfterPayment(t *testing.T) {
 	require.Zero(t, nonce, "validation must not commit approval")
 }
 
-func TestFrameValidationKeyedNonceDependency(t *testing.T) {
+func TestFrameValidationRejectsVerifyAfterPayment(t *testing.T) {
+	tx := &types.FrameTransaction{
+		SenderAddress: common.Address{1},
+		Frames: []types.Frame{
+			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth},
+			{Mode: types.FrameVerify},
+		},
+	}
+	require.ErrorIs(t, ValidateFrameTransactionPrefix(tx), errFrameValidationPrefix)
+}
+
+func TestFrameValidationExpiryPrefix(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		mutate  func(expiry *types.Frame)
+		wantErr bool
+	}{
+		{"well-formed", func(*types.Frame) {}, false},
+		{"seven-byte deadline", func(expiry *types.Frame) { expiry.Data = expiry.Data[:7] }, true},
+		{"nine-byte deadline", func(expiry *types.Frame) { expiry.Data = append(expiry.Data, 0) }, true},
+		{"nonzero flags", func(expiry *types.Frame) { expiry.Flags = types.FrameApproveExecution }, true},
+		{"nonzero state gas", func(expiry *types.Frame) { expiry.Limits.State = 1 }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tx := &types.FrameTransaction{
+				SenderAddress: common.Address{1},
+				Frames: []types.Frame{
+					{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Data: binary.BigEndian.AppendUint64(nil, 1)},
+					{Mode: types.FrameVerify, Flags: types.FrameApproveBoth},
+				},
+			}
+			tc.mutate(&tx.Frames[0])
+			err := ValidateFrameTransactionPrefix(tx)
+			if tc.wantErr {
+				require.ErrorIs(t, err, errFrameValidationPrefix)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestFrameValidationSharedExecutionBudget(t *testing.T) {
+	payer := common.Address{2}
+	tx := &types.FrameTransaction{
+		SenderAddress: common.Address{1},
+		Frames: []types.Frame{
+			{Mode: types.FrameDefault, Limits: mdgas.MdGas{Execution: 1_000}},
+			{Mode: types.FrameVerify, Flags: types.FrameApproveExecution, Limits: mdgas.MdGas{Execution: maxFrameValidationExecutionGas - 2_000}},
+			{Mode: types.FrameVerify, Target: &payer, Flags: types.FrameApprovePayment, Limits: mdgas.MdGas{Execution: 1_000}},
+		},
+	}
+	require.NoError(t, ValidateFrameTransactionPrefix(tx))
+	tx.Frames[2].Limits.Execution++
+	require.ErrorContains(t, ValidateFrameTransactionPrefix(tx), "exceeds gas limit")
+}
+
+func TestRecentRootPrefixBlockExecutionAndPoolAdmission(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	ts := evm.TransactionState()
-	manager := accounts.InternAddress(types.FrameNonceManager)
-	require.NoError(t, ts.SetNonce(manager, 1, tracing.NonceChangeUnspecified))
-	require.NoError(t, ts.SetCode(manager, common.FromHex("60006000fd"), tracing.CodeChangeUnspecified))
-	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-	tx.NonceKeys = []uint256.Int{{1}}
-	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000, State: 97_920}}}
-	result, err := ValidateFrameTransaction(evm, tx)
+	verifier := common.HexToAddress("0x8272D9679689Ea2f307140CdF9002D27dC00Ffff")
+	state := evm.TransactionState()
+	readSlot := program.New().Op(vm.SLOTNUM, vm.POP).Push0().Op(vm.SLOAD, vm.POP).Bytes()
+	approve := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes()
+	require.NoError(t, state.SetCode(accounts.InternAddress(verifier), readSlot, tracing.CodeChangeUnspecified))
+	require.NoError(t, state.SetCode(accounts.InternAddress(tx.SenderAddress), approve, tracing.CodeChangeUnspecified))
+	oneRootReference := make([]byte, 72)
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Target: &verifier, Data: oneRootReference, Limits: mdgas.MdGas{Execution: 20_000}},
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
+	}
+	result, err := applyFrameTest(t, evm, tx)
 	require.NoError(t, err)
-	require.Contains(t, result.Dependencies, types.FrameNonceManager)
-	sequence, err := ts.GetState(accounts.InternAddress(types.FrameNonceManager), accounts.InternKey(types.FrameNonceSlot(tx.SenderAddress, tx.NonceKeys[0])))
-	require.NoError(t, err)
-	require.True(t, sequence.IsZero(), "validation must not consume the key")
+	require.NoError(t, result.Err)
+	require.ErrorIs(t, ValidateFrameTransactionPrefix(tx), errFrameValidationPrefix)
 }
 
 func TestFrameValidationPolicy(t *testing.T) {
 	t.Parallel()
 	for name, code := range map[string][]byte{
 		"timestamp":       program.New().Op(vm.TIMESTAMP, vm.POP).Bytes(),
+		"slot number":     program.New().Op(vm.SLOTNUM, vm.POP).Bytes(),
 		"gas observation": program.New().Op(vm.GAS, vm.POP).Bytes(),
 		"empty helper":    program.New().DelegateCall(uint256.NewInt(1_000), common.HexToAddress("0x2000"), 0, 0, 0, 0).Op(vm.POP).Bytes(),
 	} {
@@ -135,6 +198,61 @@ func TestFrameValidationCodeAccess(t *testing.T) {
 			tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}}}
 			_, err := ValidateFrameTransaction(evm, tx)
 			require.NoError(t, err)
+		})
+	}
+}
+
+func TestSenderAsProofVerifierWithMutableCode(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	// Empty calldata enters VERIFY at JUMPDEST. The proof's nonempty calldata stops before it.
+	code := program.New().Op(vm.CALLDATASIZE, vm.ISZERO).Push(6).Op(vm.JUMPI, vm.STOP, vm.JUMPDEST).
+		Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE, vm.STOP, vm.SETCODEFROM).Bytes()
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
+	tx.Frames = []types.Frame{
+		(types.FrameClaim{Verifier: tx.SenderAddress, Key: common.Hash{1}}).ProofFrame(nil, 5_000),
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 5_000}},
+	}
+	_, err := ValidateFrameTransaction(evm, tx)
+	require.ErrorContains(t, err, "mutable validation target")
+	result, err := applyFrameTest(t, evm, tx)
+	require.NoError(t, err)
+	require.NoError(t, result.Err)
+}
+
+func TestFrameValidationProofVerifierProxyDependency(t *testing.T) {
+	verifier := common.HexToAddress("0x2000")
+	for _, tc := range []struct {
+		name       string
+		opcode     vm.OpCode
+		alsoHelper bool
+	}{
+		{"proof only with DELEGATECALL", vm.DELEGATECALL, false},
+		{"proof only with CALLCODE", vm.CALLCODE, false},
+		{"also used as a VERIFY helper", vm.DELEGATECALL, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ts := evm.TransactionState()
+			code := []byte{byte(vm.STOP), byte(tc.opcode)}
+			require.NoError(t, ts.SetCode(accounts.InternAddress(verifier), code, tracing.CodeChangeUnspecified))
+			senderCode := program.New()
+			if tc.alsoHelper {
+				senderCode.Push(verifier).Op(vm.EXTCODESIZE, vm.POP)
+			}
+			senderCode.Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
+			require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), senderCode.Bytes(), tracing.CodeChangeUnspecified))
+			tx.Frames = []types.Frame{
+				(types.FrameClaim{Verifier: verifier, Key: common.Hash{1}}).ProofFrame(nil, 5_000),
+				{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}},
+			}
+			result, err := ValidateFrameTransaction(evm, tx)
+			require.NoError(t, err)
+			require.Contains(t, result.Dependencies, verifier)
+			if tc.alsoHelper {
+				require.Equal(t, []common.Address{verifier}, result.ProxyDependencies)
+			} else {
+				require.Empty(t, result.ProxyDependencies)
+			}
 		})
 	}
 }
@@ -329,8 +447,24 @@ func TestFrameValidationZeroDeadline(t *testing.T) {
 	require.NoError(t, ts.SetCode(sender, []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
 	require.NoError(t, ts.SetCode(accounts.InternAddress(types.FrameExpiryVerifier), []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Data: make([]byte, 8), Limits: mdgas.MdGas{Execution: 5_000}}, {Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
+	proof := (types.FrameClaim{Verifier: common.Address{1}, Key: common.Hash{1}}).ProofFrame(nil, 5000)
+	tx.Frames = append([]types.Frame{proof}, tx.Frames...)
 	_, err := ValidateFrameTransaction(evm, tx)
 	require.ErrorContains(t, err, "expired")
+}
+
+func TestFrameValidationExpiryBeforeDeployment(t *testing.T) {
+	evm, tx, _ := frameFactoryTestEnv(t, vm.CREATE, 0)
+	deadline := evm.Context.Time + 1
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(types.FrameExpiryVerifier), frameExpiryCode, tracing.CodeChangeUnspecified))
+	expiry := types.Frame{
+		Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier,
+		Data: binary.BigEndian.AppendUint64(nil, deadline), Limits: mdgas.MdGas{Execution: 5_000},
+	}
+	tx.Frames = append([]types.Frame{expiry}, tx.Frames...)
+	result, err := ValidateFrameTransaction(evm, tx)
+	require.NoError(t, err)
+	require.Equal(t, deadline, result.Deadline)
 }
 
 func TestFrameValidationExpiryHelper(t *testing.T) {

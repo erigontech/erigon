@@ -19,7 +19,6 @@ package forkchoice
 import (
 	"context"
 	"errors"
-	"slices"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -85,11 +84,12 @@ func newBlockTestStore(t *testing.T, anchor *state.CachingBeaconState) *ForkChoi
 }
 
 func countLatestMessages(store *ForkChoiceStore) int {
-	store.latestMessages.mu.RLock()
-	defer store.latestMessages.mu.RUnlock()
+	l := store.latestMessages
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	count := 0
-	for _, message := range store.latestMessages.latestMessages {
-		if message != (LatestMessage{}) {
+	for i := range l.lenRLocked() {
+		if _, ok := l.getRLocked(i); ok {
 			count++
 		}
 	}
@@ -116,33 +116,42 @@ func TestOnBlockAppliesBodyAttestations(t *testing.T) {
 		}},
 	}
 	for _, fixture := range blockAttestationFixtures {
-		for _, imp := range imports {
-			t.Run(fixture.name+"/"+imp.name, func(t *testing.T) {
-				blocks, anchor, _ := fixture.load()
-				got := newBlockAttestationStore(t, blocks, anchor, imp.synced)
-				blocks, anchor, _ = fixture.load()
-				want := newBlockAttestationStore(t, blocks, anchor, true)
-				for _, block := range blocks {
-					require.NoError(t, imp.run(got, t.Context(), block))
-					applied := slices.Clone(want.latestMessages.latestMessages)
-					require.NoError(t, want.OnBlock(t.Context(), block, false, true, false))
-					want.latestMessages.latestMessages = applied
-					blockRoot, err := block.Block.HashSSZ()
-					require.NoError(t, err)
-					headState, err := want.GetStateAtBlockRoot(blockRoot)
-					require.NoError(t, err)
-					require.NoError(t, want.syncedDataManager.OnHeadState(headState))
-					block.Block.Body.Attestations.Range(func(_ int, attestation *solid.Attestation, _ int) bool {
-						_ = want.OnAttestation(attestation, true, false)
-						return true
-					})
-				}
-				require.NotZero(t, countLatestMessages(want))
-				require.Equal(t, countLatestMessages(want), countLatestMessages(got))
-				require.Equal(t, want.latestMessages.latestMessages, got.latestMessages.latestMessages)
-			})
-		}
+		t.Run(fixture.name, func(t *testing.T) {
+			want := gossipedBodyAttestations(t, fixture.load)
+			for _, imp := range imports {
+				t.Run(imp.name, func(t *testing.T) {
+					blocks, anchor, _ := fixture.load()
+					got := newBlockAttestationStore(t, blocks, anchor, imp.synced)
+					for _, block := range blocks {
+						require.NoError(t, imp.run(got, t.Context(), block))
+					}
+					require.Equal(t, want, snapshotLatestMessages(got.latestMessages))
+				})
+			}
+		})
 	}
+}
+
+func gossipedBodyAttestations(t *testing.T, load func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState, *state.CachingBeaconState)) []LatestMessage {
+	t.Helper()
+	blocks, anchor, _ := load()
+	want := newBlockAttestationStore(t, blocks, anchor, true)
+	for _, block := range blocks {
+		applied := snapshotLatestMessages(want.latestMessages)
+		require.NoError(t, want.OnBlock(t.Context(), block, false, true, false))
+		want.latestMessages = restoreLatestMessages(applied)
+		blockRoot, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		headState, err := want.GetStateAtBlockRoot(blockRoot)
+		require.NoError(t, err)
+		require.NoError(t, want.syncedDataManager.OnHeadState(headState))
+		block.Block.Body.Attestations.Range(func(_ int, attestation *solid.Attestation, _ int) bool {
+			_ = want.OnAttestation(attestation, true, false)
+			return true
+		})
+	}
+	require.NotZero(t, countLatestMessages(want))
+	return snapshotLatestMessages(want.latestMessages)
 }
 
 func TestOnBlockReadsBodyAttestationCommitteesFromBlockState(t *testing.T) {

@@ -1,0 +1,83 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package forkchoice
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/antiquary/tests"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+)
+
+func newCheckpointStateFixture() func() *checkpointState {
+	_, _, beaconState := tests.GetBellatrixRandom()
+	beaconConfig := beaconState.BeaconConfig()
+	publicKeysRegistry := public_keys_registry.NewInMemoryPublicKeysRegistry()
+	validators := beaconState.ValidatorSet()
+	randaoMixes := beaconState.RandaoMixes()
+	genesisValidatorsRoot := beaconState.GenesisValidatorsRoot()
+	fork := beaconState.Fork()
+	unslashedActiveBalance := beaconState.GetTotalActiveBalance()
+	epoch := state.Epoch(beaconState.BeaconState)
+
+	return func() *checkpointState {
+		return newCheckpointState(
+			beaconConfig,
+			publicKeysRegistry,
+			validators,
+			randaoMixes,
+			genesisValidatorsRoot,
+			fork,
+			unslashedActiveBalance,
+			epoch,
+			solid.Checkpoint{},
+		)
+	}
+}
+
+func TestNewCheckpointStateShuffledSet(t *testing.T) {
+	checkpointState := newCheckpointStateFixture()()
+
+	require.Equal(t, []uint32{
+		141, 27, 43, 235, 253, 34, 194, 214, 90, 74, 75, 0, 159, 185, 140, 29,
+		249, 242, 9, 243, 233, 110, 38, 62, 146, 22, 202, 11, 241, 61, 95, 12,
+		206, 17, 46, 21, 92, 33, 229, 224, 197, 100, 226, 77, 193, 151, 105, 68,
+		153, 63, 112, 44, 162, 200, 103, 1, 139, 69, 135, 232, 195, 158, 8, 123,
+		198, 250, 220, 155, 93, 25, 15, 163, 113, 217, 57, 116, 166, 120, 212, 94,
+		164, 204, 169, 178, 127, 142, 228, 2, 251, 78, 23, 216, 188, 10, 205, 36,
+		13, 39, 85, 215, 177, 101, 147, 189, 65, 234, 130, 58, 248, 138, 114, 255,
+		252, 184, 160, 207, 76, 55, 199, 19, 70, 143, 237, 122, 31, 16, 14, 208,
+		148, 3, 42, 225, 91, 179, 5, 87, 131, 47, 119, 28, 80, 99, 4, 107,
+		137, 136, 45, 124, 50, 168, 121, 82, 246, 72, 40, 186, 108, 88, 60, 6,
+		71, 221, 48, 238, 81, 183, 118, 154, 201, 181, 24, 84, 97, 37, 157, 56,
+		51, 236, 30, 59, 172, 128, 171, 67, 174, 196, 190, 245, 106, 145, 219, 175,
+		187, 102, 244, 165, 210, 134, 211, 180, 209, 54, 79, 111, 149, 125, 222, 7,
+		230, 173, 203, 191, 213, 109, 89, 218, 176, 152, 150, 227, 182, 66, 117, 144,
+		167, 133, 83, 64, 20, 73, 53, 223, 98, 115, 170, 41, 129, 254, 239, 156,
+		52, 161, 247, 132, 240, 49, 96, 35, 192, 26, 104, 126, 231, 18, 86, 32,
+	}, checkpointState.shuffledSet)
+}
+
+func TestNewCheckpointStateAllocations(t *testing.T) {
+	result := testing.Benchmark(BenchmarkNewCheckpointState)
+	require.Less(t, result.AllocedBytesPerOp(), int64(64*1024),
+		"checkpoint construction must not copy the RANDAO vector")
+}

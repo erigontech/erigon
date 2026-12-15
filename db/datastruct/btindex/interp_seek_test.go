@@ -46,18 +46,13 @@ func seekWith(t *testing.T, bt *BtIndex, g *seg.Reader, interp bool, budget uint
 
 func requireSeekEquiv(t *testing.T, bt *BtIndex, g *seg.Reader, budgets []uint64, probes [][]byte, what string) {
 	t.Helper()
-	for _, budget := range budgets {
-		for i, k := range probes {
-			want := seekWith(t, bt, g, false, 0, k)
+	for i, k := range probes {
+		want := seekWith(t, bt, g, false, 0, k)
+		for _, budget := range budgets {
 			got := seekWith(t, bt, g, true, budget, k)
-			require.Equalf(t, want.errS, got.errS, "%s %d budget %d: error", what, i, budget)
-			require.Equalf(t, want.found, got.found, "%s %d budget %d: cursor presence", what, i, budget)
-			require.Equalf(t, want.key, got.key, "%s %d budget %d: key", what, i, budget)
-			require.Equalf(t, want.value, got.value, "%s %d budget %d: value", what, i, budget)
-			require.Equalf(t, want.di, got.di, "%s %d budget %d: di", what, i, budget)
-			require.Equalf(t, want.tail, got.tail, "%s %d budget %d: forward iteration", what, i, budget)
-			if got.found {
-				require.GreaterOrEqualf(t, bytes.Compare(got.key, k), 0, "%s %d budget %d: Seek landed before the probe", what, i, budget)
+			require.Equalf(t, want, got, "%s %d budget %d", what, i, budget)
+			if got.found && bytes.Compare(got.key, k) < 0 {
+				t.Fatalf("%s %d budget %d: Seek landed before the probe", what, i, budget)
 			}
 		}
 	}

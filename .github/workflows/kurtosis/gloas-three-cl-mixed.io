@@ -4,7 +4,6 @@ participants:
     el_type: erigon
     el_image: test/erigon:current
     el_log_level: "debug"
-    el_extra_params: ["--experimental.bal"]
     supernode: true
     count: 1
   - cl_type: prysm
@@ -12,7 +11,6 @@ participants:
     el_type: erigon
     el_image: test/erigon:current
     el_log_level: "debug"
-    el_extra_params: ["--experimental.bal"]
     use_separate_vc: true
     vc_type: prysm
     vc_image: ethpandaops/prysm-validator:develop-minimal-6272efe
@@ -24,7 +22,6 @@ participants:
     el_type: erigon
     el_image: test/erigon:current
     el_log_level: "debug"
-    el_extra_params: ["--experimental.bal"]
     use_separate_vc: true
     vc_type: lighthouse
     vc_image: ethpandaops/lighthouse:unstable-da4b294
