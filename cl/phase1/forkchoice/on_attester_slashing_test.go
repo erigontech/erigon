@@ -18,18 +18,23 @@ package forkchoice
 
 import (
 	"errors"
+	"fmt"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -274,4 +279,146 @@ func TestAttesterSlashingTestPathTakesWriteLock(t *testing.T) {
 	require.LessOrEqual(t, accepted, 1, "at most one call may process the slashing")
 	require.True(t, store.isUnequivocating(1))
 	require.Len(t, store.operationsPool.AttesterSlashingsPool.Raw(), 1)
+}
+
+type blockSlashingFixture struct {
+	name string
+	load func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState, *state.CachingBeaconState)
+	// The electra fixture blocks carry transactions the payload checks cannot decode, so they are imported without
+	// them and without full validation.
+	fullValidation bool
+}
+
+var blockSlashingFixtures = []blockSlashingFixture{
+	{name: "phase0", load: tests.GetPhase0Random, fullValidation: true},
+	{name: "capella", load: tests.GetCapellaRandom, fullValidation: true},
+	{name: "electra", load: tests.GetElectraRandom},
+}
+
+func newBlockSlashingStore(t *testing.T, fixture blockSlashingFixture, serial bool) (*overlapTestStore, *cltypes.SignedBeaconBlock, []uint64) {
+	t.Helper()
+	blocks, anchor, _ := fixture.load()
+	block := blocks[0]
+	if !fixture.fullValidation {
+		block.Block.Body.ExecutionPayload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
+		block.Block.Body.ExecutionPayload.BlobGasUsed = 0
+		block.Block.Body.BlobKzgCommitments = solid.NewStaticListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48)
+	}
+	require.Positive(t, block.Block.Body.AttesterSlashings.Len())
+	intersection, err := attesterSlashingIntersection(block.Block.Body.AttesterSlashings.Get(0))
+	require.NoError(t, err)
+	test := newOverlapTestStore(t, anchor, newReturningEngine(t, execution_client.PayloadStatusValidated, nil), serial)
+	return test, block, intersection
+}
+
+func requireEquivocating(t *testing.T, store *ForkChoiceStore, indices []uint64, want bool) {
+	t.Helper()
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	for _, index := range indices {
+		require.Equal(t, want, store.isUnequivocating(index), "validator %d", index)
+	}
+}
+
+// Staged sync and the block publishing API import blocks through OnBlock only, so OnBlock must apply the attester
+// slashings of the block.
+func TestOnBlockMarksAttesterSlashingIndicesEquivocating(t *testing.T) {
+	for _, fixture := range blockSlashingFixtures {
+		for _, fullValidation := range slices.Compact([]bool{false, fixture.fullValidation}) {
+			for _, serial := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/fullValidation=%t/serial=%t", fixture.name, fullValidation, serial), func(t *testing.T) {
+					test, block, intersection := newBlockSlashingStore(t, fixture, serial)
+					requireEquivocating(t, test.store, intersection, false)
+
+					importOverlapBlockWithValidation(t, test, block, fullValidation)
+
+					requireEquivocating(t, test.store, intersection, true)
+					slashing := block.Block.Body.AttesterSlashings.Get(0)
+					require.ErrorIs(t, test.store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
+					require.Error(t, test.store.OnAttesterSlashing(slashing, false, true))
+					require.Empty(t, test.store.operationsPool.AttesterSlashingsPool.Raw())
+				})
+			}
+		}
+	}
+}
+
+func TestOnBlockMarksAttesterSlashingIndicesNotYetEquivocating(t *testing.T) {
+	test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], false)
+	test.store.mu.Lock()
+	test.store.setUnequivocating(intersection[0])
+	test.store.mu.Unlock()
+
+	importOverlapBlock(t, test, block)
+
+	requireEquivocating(t, test.store, intersection, true)
+}
+
+func TestRejectedBlockLeavesAttesterSlashingIndicesUnmarked(t *testing.T) {
+	for _, fixture := range blockSlashingFixtures {
+		t.Run(fixture.name, func(t *testing.T) {
+			test, block, intersection := newBlockSlashingStore(t, fixture, false)
+			slashing := block.Block.Body.AttesterSlashings.Get(0)
+			slashing.Attestation_2.Data = slashing.Attestation_1.Data
+
+			tickOverlapStore(test, block)
+			require.Error(t, test.store.OnBlock(t.Context(), block, true, false, false))
+
+			requireEquivocating(t, test.store, intersection, false)
+		})
+	}
+}
+
+// The justified state still holds the validators of a recent slashing as unslashed, so only the equivocating set keeps
+// their votes out of the weights.
+func TestOnBlockAttesterSlashingRemovesVoteWeight(t *testing.T) {
+	for _, fixture := range blockSlashingFixtures {
+		t.Run(fixture.name, func(t *testing.T) {
+			test, block, intersection := newBlockSlashingStore(t, fixture, false)
+			root := importOverlapBlockWithValidation(t, test, block, fixture.fullValidation)
+			store := test.store
+			justified := store.justifiedCheckpoint.Load().(solid.Checkpoint)
+			cs, err := store.getCheckpointState(justified)
+			require.NoError(t, err)
+			honest := -1
+			for index := 0; index < cs.validatorSetSize && honest < 0; index++ {
+				if readFromBitset(cs.actives, index) && !readFromBitset(cs.slasheds, index) && !slices.Contains(intersection, uint64(index)) {
+					honest = index
+				}
+			}
+			require.GreaterOrEqual(t, honest, 0)
+			for _, index := range intersection {
+				require.True(t, readFromBitset(cs.actives, int(index)), "validator %d", index)
+				require.False(t, readFromBitset(cs.slasheds, int(index)), "validator %d", index)
+			}
+
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			vote := LatestMessage{Epoch: state.GetEpochAtSlot(store.beaconCfg, block.Block.Slot), Root: root}
+			for _, index := range append(slices.Clone(intersection), uint64(honest)) {
+				store.setLatestMessage(index, vote)
+			}
+			node := ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusPending}
+			require.Equal(t, cs.balances[honest], newWeightStoreFromCheckpointState(store, cs).GetAttestationScore(node))
+		})
+	}
+}
+
+func TestBlockAndGossipAttesterSlashingsConcurrently(t *testing.T) {
+	test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], false)
+	slashing := block.Block.Body.AttesterSlashings.Get(0)
+	tickOverlapStore(test, block)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 20 {
+				_ = test.store.OnAttesterSlashing(slashing, false, false)
+				_, _, _ = test.store.GetHead(nil)
+			}
+		})
+	}
+	require.NoError(t, test.store.OnBlock(t.Context(), block, true, true, false))
+	wg.Wait()
+
+	requireEquivocating(t, test.store, intersection, true)
 }

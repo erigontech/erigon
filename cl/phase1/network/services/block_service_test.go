@@ -106,11 +106,6 @@ func TestBlockServiceGossipDecodeRejectsNonCanonicalExecutionPayloadBid(t *testi
 	require.Error(t, err)
 }
 
-type attesterSlashingErrorStore struct {
-	forkchoice.ForkChoiceStorage
-	err error
-}
-
 type onBlockErrorStore struct {
 	forkchoice.ForkChoiceStorage
 	err     error
@@ -128,10 +123,6 @@ type doneObservedContext struct {
 func (c *doneObservedContext) Done() <-chan struct{} {
 	c.once.Do(func() { close(c.doneObserved) })
 	return c.Context.Done()
-}
-
-func (s attesterSlashingErrorStore) OnAttesterSlashing(*cltypes.AttesterSlashing, bool, bool) error {
-	return s.err
 }
 
 func (s *onBlockErrorStore) OnBlock(_ context.Context, block *cltypes.SignedBeaconBlock, _, _, _ bool) error {
@@ -2422,53 +2413,6 @@ func newGloasGossipValidationFixtureWithBlobs(t *testing.T, childParentHash func
 	fcu.StateAtBlockRootVal[parentRoot] = parentState
 	service := newBlockService(db, fcu, syncedDataManager, ethClock, &cfg, nil)
 	return service, child, fcu, parentRoot, parentBlockHash
-}
-
-func TestImportBlockOperationsAttesterSlashingLogging(t *testing.T) {
-	tests := []struct {
-		name       string
-		err        error
-		wantLogged bool
-	}{
-		{name: "ignored", err: forkchoice.ErrIgnore},
-		{name: "rejected", err: errors.New("invalid attester slashing"), wantLogged: true},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			output := captureServiceLogs(t)
-
-			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
-			block.Block.Body.AttesterSlashings.Append(&cltypes.AttesterSlashing{})
-			service := blockService{forkchoiceStore: attesterSlashingErrorStore{err: tc.err}}
-
-			service.importBlockOperations(block)
-
-			require.Equal(t, tc.wantLogged, bytes.Contains(output.Bytes(), []byte("bad attester slashing received")))
-		})
-	}
-}
-
-type attestationCountingStore struct {
-	forkchoice.ForkChoiceStorage
-	attestations int
-}
-
-func (s *attestationCountingStore) OnAttestation(*solid.Attestation, bool, bool) error {
-	s.attestations++
-	return nil
-}
-
-// OnBlock already applies body attestations, so the gossip path must not apply them again.
-func TestImportBlockOperationsLeavesAttestationsToOnBlock(t *testing.T) {
-	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
-	block.Block.Body.Attestations.Append(&solid.Attestation{})
-	store := &attestationCountingStore{}
-	service := blockService{forkchoiceStore: store}
-
-	service.importBlockOperations(block)
-
-	require.Zero(t, store.attestations)
 }
 
 func TestValidateGloasBlockBodyLimitsRejectsOversizedOperationAndRequests(t *testing.T) {

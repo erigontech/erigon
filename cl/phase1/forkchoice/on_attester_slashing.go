@@ -267,6 +267,21 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState,
 	return nil
 }
 
+// onBlockAttesterSlashingLocked applies on_attester_slashing for a slashing of an imported block. The state
+// transition has already validated it, and a slashing included in a block is neither pooled nor announced.
+func (f *ForkChoiceStore) onBlockAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing) {
+	intersection, err := attesterSlashingIntersection(attesterSlashing)
+	if err != nil {
+		log.Debug("[OnBlock] block attester slashing not applied", "err", err)
+		return
+	}
+	for _, index := range intersection {
+		if !f.isUnequivocating(index) {
+			f.setUnequivocating(index)
+		}
+	}
+}
+
 func attesterSlashingIntersection(attesterSlashing *cltypes.AttesterSlashing) ([]uint64, error) {
 	indices1, indices2 := attesterSlashing.Attestation_1.AttestingIndices, attesterSlashing.Attestation_2.AttestingIndices
 	if indices1.Length() > indices1.Cap() || indices2.Length() > indices2.Cap() {

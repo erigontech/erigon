@@ -1375,7 +1375,6 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 		if !accepted {
 			return false, nil
 		}
-		go b.importBlockOperations(block)
 	}
 	if !persisted {
 		if err := b.db.Update(ctx, func(tx kv.RwTx) error {
@@ -1396,24 +1395,6 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 		log.Warn("Failed to update highest finalized after block import", "slot", block.Block.Slot, "err", err)
 	}
 	return true, nil
-}
-
-// importBlockOperations imports block operations in parallel
-func (b *blockService) importBlockOperations(block *cltypes.SignedBeaconBlock) {
-	defer func() { // Would prefer this not to crash but rather log the error
-		r := recover()
-		if r != nil {
-			log.Warn("recovered from panic", "err", r)
-		}
-	}()
-	start := time.Now()
-	block.Block.Body.AttesterSlashings.Range(func(idx int, a *cltypes.AttesterSlashing, total int) bool {
-		if err := b.forkchoiceStore.OnAttesterSlashing(a, false, false); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
-			log.Debug("bad attester slashing received", "err", err)
-		}
-		return true
-	})
-	log.Trace("import operations", "time", time.Since(start))
 }
 
 func drainBlockRoots(queued <-chan common.Hash, first common.Hash) map[[32]byte]struct{} {
