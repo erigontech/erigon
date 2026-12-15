@@ -314,17 +314,11 @@ func TestFrameValidationEcrecoverDependency(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	owner := crypto.PubkeyToAddress(key.PublicKey)
-	hash := crypto.Keccak256Hash([]byte("frame validation"))
-	signature, err := crypto.Sign(hash[:], key)
-	require.NoError(t, err)
-	input := make([]byte, 128)
-	copy(input, hash[:])
-	input[63] = signature[64] + 27
-	copy(input[64:], signature[:64])
+	input := signedEcrecoverInput(t, key, crypto.Keccak256Hash([]byte("frame validation")))
 	precompile := common.HexToAddress("0x01")
 	target := accounts.InternAddress(common.HexToAddress("0x2000"))
 	code := program.New().Mstore(input, 0).
-		StaticCall(uint256.NewInt(6_100), precompile, 0, 128, 0, 32).Op(vm.POP).
+		StaticCall(uint256.NewInt(6_100), precompile, 0, len(input), 0, 32).Op(vm.POP).
 		Push0().Op(vm.MLOAD).Push(owner).Op(vm.EQ).Push(types.FrameApproveBoth).Op(vm.MUL).
 		Push0().Push0().Op(vm.APPROVE).Bytes()
 	for name, ownerCode := range map[string][]byte{
@@ -407,12 +401,7 @@ func TestFrameValidationSignerShares(t *testing.T) {
 			if tc.canonical {
 				digest = tx.SigningHash(nil)
 			}
-			signature, err := crypto.Sign(digest[:], key)
-			require.NoError(t, err)
-			input := make([]byte, 128)
-			copy(input, digest[:])
-			input[63] = signature[64] + 27
-			copy(input[64:], signature[:64])
+			input := signedEcrecoverInput(t, key, digest)
 			if tc.invalid {
 				input[63] = 0
 			}
@@ -421,7 +410,7 @@ func TestFrameValidationSignerShares(t *testing.T) {
 			}
 			code := program.New().Mstore(input, 0)
 			for range 2 {
-				code.StaticCall(uint256.NewInt(tc.gas), common.HexToAddress("0x01"), 0, 128, 128, 32).Op(vm.POP)
+				code.StaticCall(uint256.NewInt(tc.gas), common.HexToAddress("0x01"), 0, len(input), len(input), 32).Op(vm.POP)
 			}
 			switch {
 			case tc.deploy:

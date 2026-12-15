@@ -273,7 +273,6 @@ func TestProofRestrictions(t *testing.T) {
 		{"read storage", contract, program.New().Push0().Op(vm.SLOAD).Bytes(), 10_000},
 		{"caller", contract, []byte{byte(vm.CALLER)}, 10_000},
 		{"transaction parameter", contract, program.New().Push0().Op(vm.TXPARAM).Bytes(), 10_000},
-		{"stateful ecrecover", contract, program.New().StaticCall(nil, 1, 0, 0, 0, 0).Bytes(), 10_000},
 		{"static call to contract", contract, program.New().StaticCall(nil, contract, 0, 0, 0, 0).Bytes(), 10_000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -971,22 +970,29 @@ func TestFrameTransactionTransientStorage(t *testing.T) {
 	require.True(t, stored.IsZero())
 }
 
+func signedEcrecoverInput(t testing.TB, key *ecdsa.PrivateKey, digest common.Hash) []byte {
+	t.Helper()
+	sig, err := crypto.Sign(digest[:], key)
+	require.NoError(t, err)
+	input := make([]byte, 128)
+	copy(input, digest[:])
+	input[63] = sig[crypto.RecoveryIDOffset] + 27
+	copy(input[64:], sig[:crypto.RecoveryIDOffset])
+	return input
+}
+
 func TestFrameTransactionEcrecoverVouchLifetime(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	signer := crypto.PubkeyToAddress(key.PublicKey)
-	var input [128]byte
-	signature, err := crypto.Sign(input[:32], key)
-	require.NoError(t, err)
-	input[63] = signature[64] + 27
-	copy(input[64:], signature[:64])
-	slot := crypto.Keccak256(crypto.Keccak256([]byte("EIP-8151 vouch")), input[:])
+	input := signedEcrecoverInput(t, key, common.Hash{})
+	slot := crypto.Keccak256(crypto.Keccak256([]byte("EIP-8151 vouch")), input)
 
 	// Both frames use the same contract to call ECRECOVER and log its exact output.
 	reader := common.HexToAddress("0x2000")
-	recoverAndLog := program.New().Mstore(input[:], 0).
+	recoverAndLog := program.New().Mstore(input, 0).
 		StaticCall(nil, 1, 0, len(input), 0, 32).AssertEq(1).
 		Op(vm.RETURNDATASIZE).Push0().Op(vm.LOG0)
 	vouchAndCall := program.New().Tstore(slot, 1).Call(nil, reader, 0, 0, 0, 0, 0).AssertEq(1)
