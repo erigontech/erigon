@@ -234,23 +234,18 @@ const seenKeySetCap = 1 << 16
 
 type branchPrefetchContext struct {
 	*balCommitmentContext
-	seen  *lru.Cache[string, struct{}]
-	touch byte
+	seen *lru.Cache[string, struct{}]
 }
 
 func (c *branchPrefetchContext) PrefetchLeaf(hashedKey, accountAddr, storageAddr []byte) {
 	if len(accountAddr) == length.Addr && !bytes.Equal(commitment.KeyToHexNibbleHash(accountAddr), hashedKey) {
 		if dup, _ := c.seen.ContainsOrAdd(string(accountAddr), struct{}{}); !dup {
-			if v, _, err := c.tx.GetLatest(kv.AccountsDomain, accountAddr, kv.GetLatestOptions{}); err == nil && len(v) > 0 {
-				c.touch ^= v[len(v)-1]
-			}
+			_, _, _ = c.tx.GetLatest(kv.AccountsDomain, accountAddr, kv.GetLatestOptions{})
 		}
 	}
 	if len(storageAddr) == length.Addr+length.Hash && !bytes.Equal(commitment.KeyToHexNibbleHash(storageAddr), hashedKey) {
 		if dup, _ := c.seen.ContainsOrAdd(string(storageAddr), struct{}{}); !dup {
-			if v, _, err := c.tx.GetLatest(kv.StorageDomain, storageAddr, kv.GetLatestOptions{}); err == nil && len(v) > 0 {
-				c.touch ^= v[len(v)-1]
-			}
+			_, _, _ = c.tx.GetLatest(kv.StorageDomain, storageAddr, kv.GetLatestOptions{})
 		}
 	}
 }
