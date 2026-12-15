@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 
@@ -93,41 +94,27 @@ func newSeenAggregators(epochs uint64) *seenAggregators {
 	}
 }
 
-func coversBits(seen, bits []byte) bool {
-	if len(seen) != len(bits) || solid.BitlistFromBytes(seen, 0).Bits() != solid.BitlistFromBytes(bits, 0).Bits() {
-		return false
-	}
-	for i := range bits {
-		if bits[i]&^seen[i] != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 func (s *seenAggregators) coveredLocked(epoch uint64, aggregate aggregateBits) bool {
-	return slices.ContainsFunc(s.bitsByEpoch[epoch][aggregate.data], func(seen []byte) bool { return coversBits(seen, aggregate.bits) })
-}
-
-func (s *seenAggregators) covered(epoch uint64, aggregate aggregateBits) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.coveredLocked(epoch, aggregate)
+	return slices.ContainsFunc(s.bitsByEpoch[epoch][aggregate.data], func(seen []byte) bool {
+		return utils.IsNonStrictSupersetBitlist(seen, aggregate.bits)
+	})
 }
 
 func (s *seenAggregators) expired(epoch uint64) bool {
 	return s.maxEpoch >= s.epochs && epoch <= s.maxEpoch-s.epochs
 }
 
-// peek returns the root recorded for the aggregator and epoch.
-func (s *seenAggregators) peek(key seenAggregateIndex) (common.Hash, bool) {
+// lookup returns the root recorded for the aggregator and epoch, or else whether recorded bits cover the aggregate.
+func (s *seenAggregators) lookup(key seenAggregateIndex, aggregate aggregateBits) (common.Hash, bool, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	root, ok := s.byEpoch[key.epoch][key.index]
-	return root, ok
+	if root, ok := s.byEpoch[key.epoch][key.index]; ok {
+		return root, true, false
+	}
+	return common.Hash{}, false, s.coveredLocked(key.epoch, aggregate)
 }
 
-// add records the root and bits unless the aggregator already has one for the epoch or recorded bits cover them.
+// add records the root and bits unless the epoch expired, the aggregator already has one for it or recorded bits cover them.
 func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash, aggregate aggregateBits) (common.Hash, bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -137,7 +124,7 @@ func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash, aggregat
 	if seen, ok := s.byEpoch[key.epoch][key.index]; ok {
 		return seen, false, false
 	}
-	if aggregate.bits != nil && s.coveredLocked(key.epoch, aggregate) {
+	if s.coveredLocked(key.epoch, aggregate) {
 		return common.Hash{}, true, false
 	}
 	if key.epoch > s.maxEpoch {
@@ -159,14 +146,12 @@ func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash, aggregat
 		s.byEpoch[key.epoch] = roots
 	}
 	roots[key.index] = root
-	if aggregate.bits != nil {
-		byData, ok := s.bitsByEpoch[key.epoch]
-		if !ok {
-			byData = make(map[seenAggregateData][][]byte)
-			s.bitsByEpoch[key.epoch] = byData
-		}
-		byData[aggregate.data] = append(byData[aggregate.data], aggregate.bits)
+	byData, ok := s.bitsByEpoch[key.epoch]
+	if !ok {
+		byData = make(map[seenAggregateData][][]byte)
+		s.bitsByEpoch[key.epoch] = byData
 	}
+	byData[aggregate.data] = append(byData[aggregate.data], aggregate.bits)
 	return root, false, true
 }
 
@@ -239,7 +224,7 @@ func (a *aggregateAndProofServiceImpl) DecodeGossipMessage(pid peer.ID, data []b
 	return obj, nil
 }
 
-func (a *aggregateAndProofServiceImpl) checkSeenAggregator(aggregateAndProof *SignedAggregateAndProofForGossip) (seenAggregateIndex, common.Hash, error) {
+func (a *aggregateAndProofServiceImpl) checkSeenAggregator(aggregateAndProof *SignedAggregateAndProofForGossip, bits aggregateBits) (seenAggregateIndex, common.Hash, error) {
 	signedAggregate := aggregateAndProof.SignedAggregateAndProof
 	seenIndex := seenAggregateIndex{
 		epoch: signedAggregate.Message.Aggregate.Data.Target.Epoch,
@@ -253,8 +238,12 @@ func (a *aggregateAndProofServiceImpl) checkSeenAggregator(aggregateAndProof *Si
 		}
 		aggregateRoot = root
 	}
-	if seenRoot, ok := a.seenAggreatorIndexes.peek(seenIndex); ok {
+	seenRoot, seen, covered := a.seenAggreatorIndexes.lookup(seenIndex, bits)
+	if seen {
 		return seenIndex, aggregateRoot, seenAggregatorError(aggregateAndProof.ImmediateProcess, seenRoot, aggregateRoot)
+	}
+	if covered {
+		return seenIndex, aggregateRoot, fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateAlreadyCovered)
 	}
 	return seenIndex, aggregateRoot, nil
 }
@@ -267,8 +256,8 @@ func seenAggregatorError(immediate bool, seenRoot, root common.Hash) error {
 	return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregatorAlreadyKnown)
 }
 
-func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndProof *SignedAggregateAndProofForGossip) error {
-	if _, _, err := a.checkSeenAggregator(aggregateAndProof); err != nil {
+func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndProof *SignedAggregateAndProofForGossip, bits aggregateBits) error {
+	if _, _, err := a.checkSeenAggregator(aggregateAndProof, bits); err != nil {
 		return err
 	}
 	signedAggregate := aggregateAndProof.SignedAggregateAndProof
@@ -369,12 +358,9 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		bits: bytes.Clone(aggregate.AggregationBits.Bytes()),
 	}
 	// [IGNORE] The aggregate is the first valid aggregate received for the aggregator with index aggregate_and_proof.aggregator_index for the epoch aggregate.data.target.epoch
-	seenIndex, aggregateRoot, err := a.checkSeenAggregator(aggregateAndProof)
+	seenIndex, aggregateRoot, err := a.checkSeenAggregator(aggregateAndProof, bits)
 	if err != nil {
 		return err
-	}
-	if a.seenAggreatorIndexes.covered(aggregate.Data.Target.Epoch, bits) {
-		return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateAlreadyCovered)
 	}
 
 	var attestingIndices []uint64
@@ -409,7 +395,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	}
 	committee, committeesPerSlot, err := beaconCommittee(
 		a.forkchoiceStore, a.syncedDataManager, target, aggregateData.BeaconBlockRoot, slot, committeeIndex,
-		a.beaconCfg.SlotsPerEpoch, func() error { return a.verifyAggregateBeforeBuild(aggregateAndProof) },
+		a.beaconCfg.SlotsPerEpoch, func() error { return a.verifyAggregateBeforeBuild(aggregateAndProof, bits) },
 		claimTargetStateBuild(a.targetStateBuildClaims, aggregateAndProof.SignedAggregateAndProof.Message.AggregatorIndex, target.Epoch),
 	)
 	if err != nil {
