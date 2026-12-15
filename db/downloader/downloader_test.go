@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -152,6 +154,134 @@ func TestAddNewSeedableFileCaplinStateType(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(test.dirs.Snap, "caplin"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, name), nil, 0o644))
 	require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), name))
+}
+
+func symlinkSnapDomain(t *testing.T, dirs datadir.Dirs) (outside string) {
+	outside = t.TempDir()
+	require.NoError(t, dir.RemoveAll(dirs.SnapDomain))
+	require.NoError(t, os.Symlink(outside, dirs.SnapDomain))
+	return
+}
+
+func TestAddNewSeedableFileThroughSymlinkedDir(t *testing.T) {
+	test := newDownloaderTest(t)
+	data := bytes.Repeat([]byte{0xab}, 3*downloadercfg.DefaultPieceSize+1)
+	outside := symlinkSnapDomain(t, test.dirs)
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "v1.1-accounts.0-32.kv"), data, 0o644))
+
+	name := "domain/v1.1-accounts.0-32.kv"
+	require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), name))
+	tt, ok := test.downloader.torrentsByName[name]
+	require.True(t, ok)
+	require.Eventually(t, func() bool { return tt.Complete().Bool() }, 10*time.Second, 10*time.Millisecond)
+	require.Equal(t, int64(len(data)), tt.BytesCompleted())
+}
+
+func TestAddNewSeedableFileRefusesNonRegularSnapshotPaths(t *testing.T) {
+	const file = "v1.1-accounts.0-32.kv"
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, domain string)
+	}{
+		{"file symlink", func(t *testing.T, domain string) {
+			target := filepath.Join(t.TempDir(), file)
+			require.NoError(t, os.WriteFile(target, []byte("data"), 0o644))
+			require.NoError(t, os.Symlink(target, filepath.Join(domain, file)))
+		}},
+		{"directory at part path", func(t *testing.T, domain string) {
+			require.NoError(t, os.WriteFile(filepath.Join(domain, file), []byte("data"), 0o644))
+			require.NoError(t, os.Mkdir(filepath.Join(domain, file+".part"), 0o755))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newDownloaderTest(t)
+			tc.setup(t, test.dirs.SnapDomain)
+			err := test.downloader.AddNewSeedableFile(t.Context(), "domain/"+file)
+			require.ErrorContains(t, err, "not a regular file")
+		})
+	}
+}
+
+func TestSnapshotStorageChecksTheStoragePath(t *testing.T) {
+	const file = "v1.1-accounts.0-32.kv"
+	inDomain := metainfo.FileInfo{Length: 1, Path: []string{"domain", file}}
+	regularSnapshot := func(t *testing.T, dirs datadir.Dirs) {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, file), []byte("x"), 0o644))
+	}
+	for _, tc := range []struct {
+		name    string
+		info    metainfo.Info
+		setup   func(t *testing.T, dirs datadir.Dirs)
+		wantErr bool
+	}{
+		{"regular file at parent", metainfo.Info{Name: "domain/" + file, Length: 1}, func(t *testing.T, dirs datadir.Dirs) {
+			require.NoError(t, dir.RemoveAll(dirs.SnapDomain))
+			require.NoError(t, os.WriteFile(dirs.SnapDomain, []byte("data"), 0o644))
+		}, true},
+		{"no name", metainfo.Info{Name: metainfo.NoName, Files: []metainfo.FileInfo{inDomain}}, func(t *testing.T, dirs datadir.Dirs) {
+			require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "x"), filepath.Join(dirs.SnapDomain, file)))
+		}, true},
+		{"dangling dir symlink", metainfo.Info{Name: "domain/" + file, Length: 1}, func(t *testing.T, dirs datadir.Dirs) {
+			require.NoError(t, dir.RemoveAll(dirs.SnapDomain))
+			require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "unmounted"), dirs.SnapDomain))
+		}, true},
+		{"regular snapshot", metainfo.Info{Name: "domain/" + file, Length: 1}, regularSnapshot, false},
+		{"dot name", metainfo.Info{Name: ".", Files: []metainfo.FileInfo{inDomain}}, regularSnapshot, false},
+		{"rooted name", metainfo.Info{Name: "/../domain/" + file, Length: 1}, func(t *testing.T, dirs datadir.Dirs) {
+			regularSnapshot(t, dirs)
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.DataDir, "domain"), []byte("data"), 0o644))
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newDownloaderTest(t)
+			tc.setup(t, test.dirs)
+			info := tc.info
+			info.PieceLength = downloadercfg.DefaultPieceSize
+			info.Pieces = make([]byte, metainfo.HashSize)
+			impl, err := test.downloader.torrentStorage.OpenTorrent(t.Context(), &info, metainfo.Hash{1})
+			if err == nil && impl.Close != nil {
+				require.NoError(t, impl.Close())
+			}
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestCheckSnapshotFilePathRefusesRegularFileRoot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "snapshots")
+	require.NoError(t, os.WriteFile(root, []byte("data"), 0o644))
+	require.Error(t, checkSnapshotFilePath(root, filepath.Join(root, "v1.1-000000-000500-headers.seg")))
+}
+
+func TestDownloadSnapshotsResumesThroughSymlinkedDir(t *testing.T) {
+	const name = "domain/v1.1-accounts.0-32.kv"
+	data := bytes.Repeat([]byte{0xcd}, 3*downloadercfg.DefaultPieceSize+1)
+	src := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "domain"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(src, name), data, 0o644))
+	_, err := BuildTorrentIfNeed(t.Context(), name, src, NewAtomicTorrentFS(src))
+	require.NoError(t, err)
+	mi, err := metainfo.LoadFromFile(filepath.Join(src, name+".torrent"))
+	require.NoError(t, err)
+	webseed := httptest.NewServer(http.FileServer(http.Dir(src)))
+	t.Cleanup(webseed.Close)
+
+	test := newDownloaderTest(t)
+	test.cfg.WebSeedUrls = []string{webseed.URL + "/"}
+	outside := symlinkSnapDomain(t, test.dirs)
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "v1.1-accounts.0-32.kv.part"), data[:len(data)/2], 0o644))
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	require.NoError(t, test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: name, InfoHash: mi.HashInfoBytes()}}, "test"))
+	got, err := os.ReadFile(filepath.Join(outside, "v1.1-accounts.0-32.kv"))
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(data, got))
+	require.NoFileExists(t, filepath.Join(outside, "v1.1-accounts.0-32.kv.part"))
 }
 
 func TestChangeInfoHashOfSameFile(t *testing.T) {
