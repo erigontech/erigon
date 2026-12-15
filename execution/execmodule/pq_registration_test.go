@@ -260,7 +260,7 @@ func TestPQRegistrationProofs(t *testing.T) {
 	cfg := chain.AllProtocolChanges.Copy()
 	cfg.ChainID = uint256.NewInt(uint64(vectors.ChainID))
 	cfg.BogotaTime = common.NewUint64(1)
-	// Use literal contract addresses so the test catches a change to either default.
+	// Keep the expected addresses and request types independent of the production constants.
 	for _, tc := range []struct {
 		name           string
 		address        common.Address
@@ -270,12 +270,12 @@ func TestPQRegistrationProofs(t *testing.T) {
 	}{
 		{
 			name: "validator", address: common.HexToAddress("0x0000A087e18201ADFAb5f03b33Cb571F7E158344"),
-			requestType: types.ValidatorPQRegistrationRequestType, proof: vectors.Validator,
+			requestType: 0x05, proof: vectors.Validator,
 			unsignedPQData: []byte("validator PQ data, the unsigned part"),
 		},
 		{
 			name: "builder", address: common.HexToAddress("0x00001d225e8c1148b8f9C412a514727f9808ee20"),
-			requestType: types.BuilderPQRegistrationRequestType, proof: vectors.Builder,
+			requestType: 0x06, proof: vectors.Builder,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
