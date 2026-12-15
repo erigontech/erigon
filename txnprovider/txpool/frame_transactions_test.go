@@ -271,6 +271,28 @@ func TestFramePoolPrecheckPanicReleasesLock(t *testing.T) {
 	require.True(t, unlocked, "panic recovery must be able to acquire the pool lock")
 }
 
+func TestFramePoolStateChangeProofValidation(t *testing.T) {
+	ctx, pool, sender := framePoolEnv(t)
+	// An invalid proof exposes whether the parser repeats verification.
+	slot := framePoolSlotWithInvalidProof(t, sender)
+	fetch := NewFetch(ctx, nil, pool, nil, nil, *slot.Txn.GetChainID(), log.New())
+	var parsed TxnSlot
+	_, err := fetch.stateChangesParseCtx.ParseTransaction(slot.Rlp, 0, &parsed, nil, false, false, nil)
+	require.ErrorContains(t, err, "invalid native proof")
+
+	change := &remoteproto.StateChange{Direction: remoteproto.Direction_FORWARD, Txs: [][]byte{slot.Rlp}}
+	batch := &remoteproto.StateChangeBatch{ChangeBatch: []*remoteproto.StateChange{change}}
+	fetch.collectStateChangeTxns(batch)
+	require.Len(t, fetch.pendingTxnChanges, 1)
+	require.Equal(t, slot.IDHash, fetch.pendingTxnChanges[0].txn.IDHash)
+	require.Equal(t, sender, common.Address(fetch.pendingTxnChanges[0].sender))
+
+	fetch.pendingTxnChanges = nil
+	change.Direction = remoteproto.Direction_UNWIND
+	fetch.collectStateChangeTxns(batch)
+	require.Empty(t, fetch.pendingTxnChanges)
+}
+
 func TestFramePoolBudgetDoesNotRestrictMinedTransactions(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	key, err := crypto.GenerateKey()

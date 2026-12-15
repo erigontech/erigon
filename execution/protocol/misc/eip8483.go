@@ -35,5 +35,5 @@ var BuilderPQRegistrationRequestCode = common.FromHex("0x3373fffffffffffffffffff
 //
 // https://eips.ethereum.org/EIPS/eip-8483
 func DequeuePQRegistrationRequests(syscall rules.SystemCall, state *state.TransactionState, addr accounts.Address, requestType byte) (*types.FlatRequest, error) {
-	return dequeueRequests(syscall, state, addr, requestType, 8483, "")
+	return dequeueRequests(syscall, state, addr, requestType, 8483)
 }

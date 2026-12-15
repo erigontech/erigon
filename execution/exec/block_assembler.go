@@ -117,12 +117,15 @@ type BlockAssembler struct {
 	cfg            AssemblerCfg
 	balBuilder     *state.BlockAccessListBuilder
 	balRejectedGas uint64
+	interruptedAt  time.Time
 	writeSets      []*state.WriteSet // per-phase writes, applied by the builder in order
 	blockRules     *chain.Rules
 	gasUsed        protocol.GasUsed // EIP-8037: cumulative per-dimension gas across AddTransactions calls
 }
 
 func (ba *BlockAssembler) CumulativeGasUsed() protocol.GasUsed { return ba.gasUsed }
+
+func (ba *BlockAssembler) BALRejectedGas() uint64 { return ba.balRejectedGas }
 
 func NewBlockAssembler(cfg AssemblerCfg, block *AssembledBlock) *BlockAssembler {
 	ba := &BlockAssembler{AssembledBlock: block, cfg: cfg}
@@ -147,6 +150,9 @@ func (ba *BlockAssembler) recordPhase(ts *state.TransactionState, writes *state.
 	if ba.balBuilder != nil {
 		ba.balBuilder.Add(ts.TxnIndex(), ts.Reads(), writes)
 	}
+	// Keep the version map current even when finalization updates an account
+	// that an earlier transaction already wrote.
+	ts.FlushWritesToVersionMap(writes)
 }
 
 // The reservation assumes the standard queue layouts and dequeue limits even
@@ -162,12 +168,12 @@ func (ba *BlockAssembler) reserveFinalizationBAL(reader state.StateReader) error
 		address                      accounts.Address
 		maxRequests, slotsPerRequest uint64
 	}{
-		{cfg.GetWithdrawalRequestContract(), 16, 3},
-		{cfg.GetConsolidationRequestContract(), 2, 4},
-		{cfg.GetBuilderDepositContract(), 64, 6},
-		{cfg.GetBuilderExitContract(), 16, 3},
-		{cfg.GetValidatorPQRegistrationContract(), 1024, 5},
-		{cfg.GetBuilderPQRegistrationContract(), 1024, 4},
+		{address: cfg.GetWithdrawalRequestContract(), maxRequests: 16, slotsPerRequest: 3},
+		{address: cfg.GetConsolidationRequestContract(), maxRequests: 2, slotsPerRequest: 4},
+		{address: cfg.GetBuilderDepositContract(), maxRequests: 64, slotsPerRequest: 6},
+		{address: cfg.GetBuilderExitContract(), maxRequests: 16, slotsPerRequest: 3},
+		{address: cfg.GetValidatorPQRegistrationContract(), maxRequests: 1024, slotsPerRequest: 5},
+		{address: cfg.GetBuilderPQRegistrationContract(), maxRequests: 1024, slotsPerRequest: 4},
 	}
 	// The first four slots hold excess, count, head and tail. Queue records
 	// follow in order, starting at slot 4 for request index zero.
@@ -187,15 +193,16 @@ func (ba *BlockAssembler) reserveFinalizationBAL(reader state.StateReader) error
 		if err != nil {
 			return err
 		}
-		pending := tail.Sub(&tail, &head)
-		count := q.maxRequests
-		if pending.LtUint64(count) {
-			count = pending.Uint64()
+		var pending uint256.Int
+		pending.Sub(&tail, &head)
+		dequeueCount := q.maxRequests
+		if pending.LtUint64(dequeueCount) {
+			dequeueCount = pending.Uint64()
 		}
-		var first uint256.Int
-		first.Mul(&head, uint256.NewInt(q.slotsPerRequest))
-		first.AddUint64(&first, dataStart)
-		ba.balBuilder.Reserve(q.address, first, count*q.slotsPerRequest)
+		var firstSlot uint256.Int
+		firstSlot.Mul(&head, uint256.NewInt(q.slotsPerRequest))
+		firstSlot.AddUint64(&firstSlot, dataStart)
+		ba.balBuilder.Reserve(q.address, firstSlot, dequeueCount*q.slotsPerRequest)
 	}
 	return nil
 }
@@ -221,13 +228,12 @@ func (ba *BlockAssembler) Initialize(ts *state.TransactionState, tx kv.TemporalT
 		}
 	}
 	ba.recordPhase(cur, writes)
-	// Publish block-init writes (EIP-4788, etc.) to the versionMap so the first tx observes them.
-	cur.FlushWritesToVersionMap(writes)
 	return nil
 }
 
-// Only accepted transactions contribute to the cumulative gas counters. Use
-// them to restore all three gas budgets after a failed or rejected transaction.
+// A rejected transaction may have already drawn gas from the pool. Rebuild
+// the execution, state and blob gas budgets independently from the cumulative
+// counters. These count only included transactions, even if they revert.
 func (ba *BlockAssembler) remainingGasPool() *protocol.GasPool {
 	header := ba.Header
 	var blobBudget uint64
@@ -241,6 +247,10 @@ func (ba *BlockAssembler) remainingGasPool() *protocol.GasPool {
 	)
 }
 
+func (ba *BlockAssembler) interruptGraceExpired() bool {
+	return !ba.interruptedAt.IsZero() && time.Since(ba.interruptedAt) >= 500*time.Millisecond
+}
+
 func (ba *BlockAssembler) AddTransactions(
 	ctx context.Context,
 	getHeader func(hash common.Hash, number uint64) (*types.Header, error),
@@ -252,12 +262,8 @@ func (ba *BlockAssembler) AddTransactions(
 	logPrefix string,
 	logger log.Logger,
 ) (types.Logs, bool, error) {
-	// Number transactions by their included-count position so the BAL access index
-	// is gap-free (a rejected tx advances nothing), matching the validator's parallel
-	// executor, which assigns txIndex from position in the block's transaction list.
-	txnIdx := len(ba.Txns)
 	inclusionError := func(txn types.Transaction, err error) error {
-		return fmt.Errorf("transaction %d (%s): %w", txnIdx, txn.Hash(), err)
+		return fmt.Errorf("transaction %d (%s): %w", len(ba.Txns), txn.Hash(), err)
 	}
 	header := ba.AssembledBlock.Header
 	maxItems := header.GasLimit / types.BalItemCost
@@ -276,40 +282,20 @@ func (ba *BlockAssembler) AddTransactions(
 	signer := types.MakeSigner(ba.cfg.ChainConfig, header.Number.Uint64(), header.Time)
 
 	var coalescedLogs types.Logs
-
-	var stopped *time.Ticker
-	defer func() {
-		if stopped != nil {
-			stopped.Stop()
-		}
-	}()
-
 	minTxGas := mdgas.MinTxGas(ba.cfg.ChainConfig.IsAmsterdam(header.Time))
-
-	done := false
-
-LOOP:
 	for _, txn := range txns {
-		// see if we need to stop now
-		if stopped != nil {
-			select {
-			case <-stopped.C:
-				done = true
-				break LOOP
-			default:
-			}
-		}
-
 		if err := common.Stopped(ctx.Done()); err != nil {
 			return nil, true, err
 		}
 
-		// Explicit lists must finish before a result can be returned. Their build
-		// context still handles cancellation and the build timeout.
-		if !ba.cfg.RequireAllTransactions && interrupt != nil && interrupt.Load() && stopped == nil {
+		// All batches share one grace period after getPayload. Explicit lists
+		// must finish unless the build context is cancelled.
+		if ba.interruptGraceExpired() {
+			return coalescedLogs, true, nil
+		}
+		if !ba.cfg.RequireAllTransactions && interrupt != nil && interrupt.Load() && ba.interruptedAt.IsZero() {
 			logger.Debug("Transaction adding was requested to stop", "payload", ba.PayloadId)
-			// ensure we run for at least 500ms after the request to stop comes in from GetPayload
-			stopped = time.NewTicker(500 * time.Millisecond)
+			ba.interruptedAt = time.Now()
 		}
 		// Transactions can have a zero state gas limit, so only the execution
 		// pool bounds this early exit.
@@ -318,8 +304,7 @@ LOOP:
 				return coalescedLogs, true, inclusionError(txn, protocol.ErrGasLimitReached)
 			}
 			logger.Debug(fmt.Sprintf("[%s] Not enough gas for further transactions", logPrefix), "have", gasPool, "want", minTxGas)
-			done = true
-			break
+			return coalescedLogs, true, nil
 		}
 
 		rlpSpacePostTxn := ba.AvailableRlpSpace(ba.cfg.ChainConfig, txn)
@@ -337,7 +322,6 @@ LOOP:
 			continue
 		}
 
-		// We use the eip155 signer regardless of the env hf.
 		from, err := txn.Sender(*signer)
 		if err != nil {
 			if ba.cfg.RequireAllTransactions {
@@ -347,8 +331,6 @@ LOOP:
 			continue
 		}
 
-		// Check whether the txn is replay protected. If we're not in the EIP155 (Spurious Dragon) hf
-		// phase, start ignoring the sender until we do.
 		if txn.Protected() && !ba.cfg.ChainConfig.IsSpuriousDragon(header.Number.Uint64()) {
 			if ba.cfg.RequireAllTransactions {
 				return coalescedLogs, true, inclusionError(txn, errors.New("replay protection is not active"))
@@ -357,11 +339,12 @@ LOOP:
 			continue
 		}
 
-		// Keep writes and cumulative gas local until the candidate fits.
-		cur := state.AcquireExec(ts.StateReader(), ts.BlockState(), header.Number.Uint64(), txnIdx)
-		gasUsed := ba.gasUsed
+		// Only included transactions advance the BAL index. Keep writes and
+		// cumulative gas local until the candidate fits.
+		cur := state.AcquireExec(ts.StateReader(), ts.BlockState(), header.Number.Uint64(), len(ba.Txns))
+		gasAfterTxn := ba.gasUsed
 		receipt, err := protocol.ApplyTransaction(ba.cfg.ChainConfig, protocol.GetHashFn(header, getHeader),
-			ba.cfg.Engine, coinbase, gasPool, cur, header, txn, &gasUsed, *vmConfig)
+			ba.cfg.Engine, coinbase, gasPool, cur, header, txn, &gasAfterTxn, *vmConfig)
 		if err != nil {
 			state.ReleaseExec(cur)
 			if ba.cfg.RequireAllTransactions {
@@ -388,35 +371,35 @@ LOOP:
 		}
 		if reservedItems != 0 && !ba.balBuilder.CanAdd(cur.Reads(), writes, maxItems) {
 			// Bound the work spent on BAL rejections across batches without charging the block.
-			ba.balRejectedGas += gasUsed.BlockExecution - ba.gasUsed.BlockExecution
+			ba.balRejectedGas += gasAfterTxn.BlockExecution - ba.gasUsed.BlockExecution
 			logger.Debug(
 				fmt.Sprintf("[%s] Skipping transaction that exceeds the remaining BAL budget", logPrefix),
 				"block", header.Number.Uint64(), "hash", txn.Hash(),
 				"currentItems", ba.balBuilder.ItemCount(), "reservedItems", reservedItems, "maxItems", maxItems,
 				"rejectedExecutionGas", ba.balRejectedGas,
 			)
+			// EndTransaction already copied the logs into the shared block state.
+			// Releasing the candidate's state leaves those copies behind, so remove
+			// them explicitly to preserve the next transaction's log indices.
 			cur.BlockState().Receipts().TruncateLogs(int(receipt.FirstLogIndexWithinBlock))
 			state.ReleaseExec(cur)
 			if ba.balRejectedGas >= header.GasLimit {
-				done = true
-				break
+				return coalescedLogs, true, nil
 			}
 			gasPool = ba.remainingGasPool()
 			continue
 		}
 		ba.recordPhase(cur, writes)
-		cur.FlushWritesToVersionMap(writes)
 		state.ReleaseExec(cur)
-		ba.gasUsed = gasUsed
+		ba.gasUsed = gasAfterTxn
 		protocol.SetGasUsed(header, &ba.gasUsed)
 		ba.AddTxn(txn)
 		ba.Receipts = append(ba.Receipts, receipt)
 		logger.Trace(fmt.Sprintf("[%s] Added transaction", logPrefix), "hash", txn.Hash(), "sender", from, "nonce", txn.GetNonce(), "payload", ba.PayloadId)
 		coalescedLogs = append(coalescedLogs, receipt.Logs...)
-		txnIdx++
 	}
 
-	return coalescedLogs, done, nil
+	return coalescedLogs, ba.interruptGraceExpired(), nil
 }
 
 func (ba *BlockAssembler) AssembleBlock(ts *state.TransactionState, tx kv.TemporalTx, logger log.Logger) (block *types.Block, err error) {
@@ -444,14 +427,7 @@ func (ba *BlockAssembler) AssembleBlock(ts *state.TransactionState, tx kv.Tempor
 	if err != nil {
 		return nil, err
 	}
-	// Record finalize system call I/O (EIP-7002, EIP-7251, etc.)
 	ba.recordPhase(cur, writes)
-	// Publish finalize-phase writes to the versionMap, mirroring the init and
-	// per-tx phases: the versioned commit loop normalizes each phase against the
-	// map and prefers the map value, so a finalize update to an address already
-	// written earlier in the block (fee recipient, withdrawal target) must be
-	// visible there or the commit reuses the stale pre-finalize value.
-	cur.FlushWritesToVersionMap(writes)
 	if ba.balBuilder != nil {
 		ba.BlockAccessList = ba.balBuilder.Build()
 		if ba.cfg.ChainConfig.IsEIPEnabled(7928, header.Time) {

@@ -99,7 +99,8 @@ type Pool interface {
 	Started() bool
 	GetRlp(tx kv.Tx, hash []byte) ([]byte, error)
 	GetBlobs(blobhashes []common.Hash) []PoolBlobBundle
-	AddNewGoodPeer(peerID PeerID)
+	AddNewGoodPeer(sentry sentryproto.SentryClient, peerID PeerID)
+	PeerDisconnected(sentry sentryproto.SentryClient, peerID PeerID)
 }
 
 var (
@@ -756,14 +757,18 @@ func readTxnRlp(tx kv.Tx, hash []byte, slot *TxnSlot, raw []byte) ([]byte, error
 	return buf.Bytes(), nil
 }
 
-// announcementsForNewPeers returns up to cfg.NewPeerAnnouncementsLimit hashes of admitted pending txns, then base-fee
-// txns, each best first, so pool junk is offered last. Queued and not yet validated txns are skipped. promote announces
-// a txn only the first time it enters pending, so a peer that connects while a txn is not selected here does not get
-// its hash from this node later. It returns false while the state view is stale, because a failed block update can
-// leave the sub-pools out of order.
+// announcementsForNewPeers returns the hashes of admitted pending txns, then base-fee txns, each best first, so pool junk
+// is offered last. A non-zero cfg.NewPeerAnnouncementsLimit caps their number. Queued and not yet validated txns are
+// skipped. A peer that connects after a txn was announced, and is not sent its hash here, may not get it from this node
+// at all. It returns false while the state view is stale, because a failed block update can leave the sub-pools out of
+// order.
 func (p *TxPool) announcementsForNewPeers() (types []byte, sizes []uint32, hashes []byte, ok bool) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
+	return p.announcementsForNewPeersLocked()
+}
+
+func (p *TxPool) announcementsForNewPeersLocked() (types []byte, sizes []uint32, hashes []byte, ok bool) {
 	if p.stateViewStale {
 		return nil, nil, nil, false
 	}
@@ -1006,8 +1011,15 @@ func (p *TxPool) IsLocal(idHash []byte) bool {
 	return p.isLocalLRU.Contains(hashS)
 }
 
-func (p *TxPool) AddNewGoodPeer(peerID PeerID) {
-	p.recentlyConnectedPeers.AddPeer(peerID)
+func (p *TxPool) AddNewGoodPeer(sentry sentryproto.SentryClient, peerID PeerID) {
+	if p.cfg.NoGossip {
+		return
+	}
+	p.recentlyConnectedPeers.AddPeer(sentry, peerID)
+}
+
+func (p *TxPool) PeerDisconnected(sentry sentryproto.SentryClient, peerID PeerID) {
+	p.recentlyConnectedPeers.RemovePeer(sentry, peerID)
 }
 
 func (p *TxPool) Started() bool {
@@ -3528,25 +3540,28 @@ func (p *TxPool) Run(ctx context.Context) error {
 // syncNewPeers announces pooled txns to the peers connected since the last call. While the state view is stale,
 // it keeps the peers for the next call.
 func (p *TxPool) syncNewPeers() {
-	newPeers := p.recentlyConnectedPeers.GetAndClean()
-	if len(newPeers) == 0 {
-		return
-	}
-	if p.cfg.NoGossip {
-		// avoid transaction gossiping for new peers
-		p.logger.Debug("[txpool] txn gossip disabled", "state", "sync new peers")
+	if p.recentlyConnectedPeers.Len() == 0 {
 		return
 	}
 	t := time.Now()
-	types, sizes, hashes, ok := p.announcementsForNewPeers()
-	if !ok {
-		for _, peer := range newPeers {
-			p.recentlyConnectedPeers.AddPeer(peer)
-		}
+	newPeers, types, sizes, hashes := p.takeNewPeers()
+	if len(newPeers) == 0 {
 		return
 	}
-	go p.p2pSender.PropagatePooledTxnsToPeersList(newPeers, types, sizes, hashes)
+	go p.p2pSender.PropagatePooledTxnsToPeersList(distinctPeerIDs(newPeers), types, sizes, hashes)
 	propagateToNewPeerTimer.ObserveDuration(t)
+}
+
+// takeNewPeers takes the waiting peers and their announcements under the pool lock that marks the state view stale,
+// so the peers taken get a usable state view and a peer listed after the state view turns stale keeps waiting.
+func (p *TxPool) takeNewPeers() (peers map[fetchPeer]struct{}, types []byte, sizes []uint32, hashes []byte) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	types, sizes, hashes, ok := p.announcementsForNewPeersLocked()
+	if !ok {
+		return nil, nil, nil, nil
+	}
+	return p.recentlyConnectedPeers.Take(), types, sizes, hashes
 }
 
 func (p *TxPool) flushNoFsync(ctx context.Context) (written uint64, err error) {

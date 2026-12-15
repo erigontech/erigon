@@ -7,6 +7,7 @@ import (
 	"maps"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -584,7 +585,7 @@ func TestBlockAccessListLargeLists(t *testing.T) {
 			if err := decoded.ValidateForHeader(10_000_000_000); err != nil {
 				t.Fatalf("validate BAL: %v", err)
 			}
-			if !reflect.DeepEqual(decoded, bal) {
+			if !slices.EqualFunc(decoded, bal, func(a, b AccountChanges) bool { return a.Equal(&b) }) {
 				t.Fatal("decoded BAL differs")
 			}
 		})

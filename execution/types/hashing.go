@@ -63,7 +63,7 @@ func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 	return crypto.Keccak256Hash(binary), nil
 }
 
-// TxnEncodings caches the IDs of a block's decoded transactions. For ordinary transactions,
+// TxnEncodings collects the IDs of a block's transactions. For ordinary transactions,
 // it hashes the stored binary encodings in batches when a four-lane Keccak kernel is available.
 // With a single lane it hashes each encoding as it is added, without copying it.
 type TxnEncodings struct {
@@ -116,22 +116,30 @@ func (e *TxnEncodings) Release() {
 	}
 }
 
-// Add takes the stored bytes and the transaction decoded from them.
+// Add takes the stored bytes and the transaction decoded from them. Callers
+// that only need IDs can pass the result of BinaryFromStoredTxn and a nil txn.
 func (e *TxnEncodings) Add(stored []byte, txn Transaction) error {
-	if txn.Type() == FrameTxType {
-		// CacheHashes assigns IDs by position. Finish earlier transactions before appending this frame's ID.
-		if len(e.msgs) > 0 {
-			e.hashBatch()
-		}
-		e.hashes = append(e.hashes, txn.Hash())
-		return nil
-	}
 	binary := stored
 	if TypedTransactionMarshalledAsRlpString(stored) {
 		var err error
 		if binary, _, err = rlp.SplitString(stored); err != nil {
 			return err
 		}
+	}
+	if len(binary) > 0 && binary[0] == FrameTxType {
+		if txn == nil {
+			var err error
+			txn, err = DecodeTransaction(binary)
+			if err != nil {
+				return err
+			}
+		}
+		// Keep IDs in block order even when earlier transactions are still queued.
+		if len(e.msgs) > 0 {
+			e.hashBatch()
+		}
+		e.hashes = append(e.hashes, txn.Hash())
+		return nil
 	}
 	if !e.batch {
 		e.hashes = append(e.hashes, keccak.Sum256(binary))
@@ -153,6 +161,18 @@ func (e *TxnEncodings) hashBatch() {
 	keccak.SumMany256(e.msgs, e.hashes[n:])
 	clear(e.msgs)
 	e.buf, e.msgs = e.buf[:0], e.msgs[:0]
+}
+
+// Hashes returns the transaction IDs in the order they were added.
+func (e *TxnEncodings) Hashes() []common.Hash {
+	if len(e.msgs) > 0 {
+		e.hashBatch()
+	}
+	hashes := make([]common.Hash, len(e.hashes))
+	for i := range e.hashes {
+		hashes[i] = e.hashes[i]
+	}
+	return hashes
 }
 
 // CacheHashes sets the cached hash of txs[i] to the ID of the i-th transaction passed to Add.

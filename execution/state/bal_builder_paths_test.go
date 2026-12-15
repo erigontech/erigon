@@ -60,11 +60,17 @@ func TestBlockAccessListBuilderReservation(t *testing.T) {
 	addr := accounts.InternAddress(common.Address{1})
 	key := func(i byte) accounts.StorageKey { return accounts.InternKey(common.Hash{31: i}) }
 	b := NewBlockAccessListBuilder()
-	b.Reserve(addr, uint256.Int{}, 0)
-	b.Reserve(addr, uint256.Int{}, 4)
-	b.Reserve(addr, uint256.Int{10}, 5)
-	b.Reserve(addr, uint256.Int{12}, 5)
-	require.Equal(t, uint64(12), b.ReservedItems()) // address, slots 0–3 and 10–16
+	reserve := func(first, count, want uint64) {
+		t.Helper()
+		b.Reserve(addr, uint256.Int{first}, count)
+		require.Equal(t, want, b.ReservedItems())
+	}
+	reserve(0, 0, 1)
+	reserve(0, 4, 5)
+	reserve(11, 2, 7)
+	reserve(10, 4, 9) // [10, 14) contains [11, 13).
+	reserve(15, 2, 11)
+	reserve(12, 4, 12) // [12, 16) bridges [10, 14) and [15, 17).
 	require.Zero(t, b.ItemCount())
 
 	var accepted, candidate ReadSet

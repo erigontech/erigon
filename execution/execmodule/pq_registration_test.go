@@ -19,6 +19,7 @@ package execmodule_test
 import (
 	"math/big"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -31,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -52,6 +54,17 @@ func pqRegistrationGenesis(head, tail int64, alloc types.GenesisAlloc) *types.Ge
 	alloc[cfg.GetValidatorPQRegistrationContract().Value()] = queue(misc.ValidatorPQRegistrationRequestCode)
 	alloc[cfg.GetBuilderPQRegistrationContract().Value()] = queue(misc.BuilderPQRegistrationRequestCode)
 	return &types.Genesis{Config: cfg, GasLimit: 20_000_000, Alloc: alloc}
+}
+
+func pqBlockParams(m *execmoduletester.ExecModuleTester, txns []types.Transaction) *builder.Parameters {
+	return &builder.Parameters{
+		ParentHash:            m.Genesis.Hash(),
+		Timestamp:             *m.ChainConfig.BogotaTime,
+		Withdrawals:           []*types.Withdrawal{},
+		ParentBeaconBlockRoot: &common.Hash{},
+		SlotNumber:            syntheticSlotNumber(m.Genesis),
+		CustomTxnProvider:     &orderedTxnProvider{ordered: txns},
+	}
 }
 
 func TestPQRegistrationBacklogBAL(t *testing.T) {
@@ -99,14 +112,7 @@ func TestPQRegistrationBacklogBAL(t *testing.T) {
 			require.NoError(t, err)
 			last.SetSender(accounts.InternAddress(other))
 			txns = append(txns, last)
-			params := &builder.Parameters{
-				ParentHash:            m.Genesis.Hash(),
-				Timestamp:             *genesis.Config.BogotaTime,
-				Withdrawals:           []*types.Withdrawal{},
-				ParentBeaconBlockRoot: &common.Hash{},
-				SlotNumber:            syntheticSlotNumber(m.Genesis),
-				CustomTxnProvider:     &orderedTxnProvider{ordered: txns},
-			}
+			params := pqBlockParams(m, txns)
 			built, err := m.BlockBuilder.Build(t.Context(), params, nil)
 			require.NoError(t, err)
 			require.Len(t, built.Block.Transactions(), tc.wantTxns)
@@ -120,6 +126,63 @@ func TestPQRegistrationBacklogBAL(t *testing.T) {
 				_, err = m.BlockBuilder.Build(t.Context(), params, nil)
 				require.ErrorContains(t, err, "block access list too large")
 			}
+			require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), []*types.Block{built.Block}))
+		})
+	}
+}
+
+func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
+	// Full queues leave 752 BAL items. The first transaction reads 800 slots
+	// and takes the only blob slot in the provider's first batch.
+	reader := program.New()
+	for i := range 800 {
+		reader.Push(i).Op(vm.SLOAD, vm.POP)
+	}
+	// The sender can afford either transaction at nonce zero, but not both.
+	// Rejecting the first must free its balance as well as its blob slot.
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	genesis := pqRegistrationGenesis(0, 1024, types.GenesisAlloc{
+		{1}:    {Code: reader.Bytes()},
+		sender: {Balance: big.NewInt(7_000_000_000_000_000)},
+	})
+	genesis.Config.BlobSchedule = map[string]*params.BlobConfig{
+		"gloas": {Target: 1, Max: 1, BaseFeeUpdateFraction: params.DefaultPragueBlobConfig.BaseFeeUpdateFraction},
+	}
+	signer := types.LatestSignerForChainID(genesis.Config.ChainID)
+	var txns []types.Transaction
+	for i, to := range []common.Address{{1}, {2}} {
+		tx, err := types.SignNewTx(key, *signer, &types.BlobTx{
+			DynamicFeeTransaction: types.DynamicFeeTransaction{
+				CommonTx: types.CommonTx{To: &to, GasLimit: 3_000_000},
+				ChainID:  *genesis.Config.ChainID,
+				TipCap:   *uint256.NewInt(1),
+				FeeCap:   *uint256.NewInt(2_000_000_000),
+			},
+			MaxFeePerBlobGas:    *uint256.NewInt(1),
+			BlobVersionedHashes: []common.Hash{{1, byte(i)}},
+		})
+		require.NoError(t, err)
+		tx.SetSender(accounts.InternAddress(sender))
+		txns = append(txns, tx)
+	}
+
+	var interrupted atomic.Bool
+	interrupted.Store(true)
+	for _, tc := range []struct {
+		name      string
+		interrupt *atomic.Bool
+	}{
+		{"no interrupt", nil},
+		{"interrupted", &interrupted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+			built, err := m.BlockBuilder.Build(t.Context(), pqBlockParams(m, txns), tc.interrupt)
+			require.NoError(t, err)
+			require.Len(t, built.Block.Transactions(), 1)
+			require.Equal(t, txns[1].Hash(), built.Block.Transactions()[0].Hash())
 			require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), []*types.Block{built.Block}))
 		})
 	}
@@ -165,18 +228,12 @@ func TestPQRegistrationBALOverlap(t *testing.T) {
 				signed.SetSender(accounts.InternAddress(sender))
 				txns[nonce] = signed
 			}
-			withdrawals := make([]*types.Withdrawal, len(tc.recipients))
+			params := pqBlockParams(m, txns)
+			params.Withdrawals = make([]*types.Withdrawal, len(tc.recipients))
 			for i, addr := range tc.recipients {
-				withdrawals[i] = &types.Withdrawal{Index: hexutil.Uint64(i), Validator: hexutil.Uint64(i), Address: addr, Amount: 1}
+				params.Withdrawals[i] = &types.Withdrawal{Index: hexutil.Uint64(i), Validator: hexutil.Uint64(i), Address: addr, Amount: 1}
 			}
-			built, err := m.BlockBuilder.Build(t.Context(), &builder.Parameters{
-				ParentHash:            m.Genesis.Hash(),
-				Timestamp:             *genesis.Config.BogotaTime,
-				Withdrawals:           withdrawals,
-				ParentBeaconBlockRoot: &common.Hash{},
-				SlotNumber:            syntheticSlotNumber(m.Genesis),
-				CustomTxnProvider:     &orderedTxnProvider{ordered: txns},
-			}, nil)
+			built, err := m.BlockBuilder.Build(t.Context(), params, nil)
 			require.NoError(t, err)
 			require.Len(t, built.Block.Transactions(), tc.wantTxns)
 			for _, receipt := range built.Receipts {
@@ -189,9 +246,9 @@ func TestPQRegistrationBALOverlap(t *testing.T) {
 
 func TestPQRegistrationProofs(t *testing.T) {
 	type proof struct {
-		BLSPubkey  hexutil.Bytes `json:"blsPubkey"`
-		XMSSPubkey hexutil.Bytes `json:"xmssPubkey"`
-		Signature  hexutil.Bytes `json:"signature"`
+		BLSPubkey hexutil.Bytes `json:"blsPubkey"`
+		PQPubkey  hexutil.Bytes `json:"xmssPubkey"`
+		Signature hexutil.Bytes `json:"signature"`
 	}
 	var vectors struct {
 		ChainID   hexutil.Uint64 `json:"chainId"`
@@ -203,7 +260,7 @@ func TestPQRegistrationProofs(t *testing.T) {
 	cfg := chain.AllProtocolChanges.Copy()
 	cfg.ChainID = uint256.NewInt(uint64(vectors.ChainID))
 	cfg.BogotaTime = common.NewUint64(1)
-	// Use literal contract addresses so the test catches a change to either default.
+	// Keep the expected addresses and request types independent of the production constants.
 	for _, tc := range []struct {
 		name           string
 		address        common.Address
@@ -213,17 +270,17 @@ func TestPQRegistrationProofs(t *testing.T) {
 	}{
 		{
 			name: "validator", address: common.HexToAddress("0x0000A087e18201ADFAb5f03b33Cb571F7E158344"),
-			requestType: types.ValidatorPQRegistrationRequestType, proof: vectors.Validator,
+			requestType: 0x05, proof: vectors.Validator,
 			unsignedPQData: []byte("validator PQ data, the unsigned part"),
 		},
 		{
 			name: "builder", address: common.HexToAddress("0x00001d225e8c1148b8f9C412a514727f9808ee20"),
-			requestType: types.BuilderPQRegistrationRequestType, proof: vectors.Builder,
+			requestType: 0x06, proof: vectors.Builder,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := execmoduletester.New(t, execmoduletester.WithChainConfig(cfg))
-			registration := slices.Concat(tc.proof.BLSPubkey, tc.proof.XMSSPubkey, tc.unsignedPQData)
+			registration := slices.Concat(tc.proof.BLSPubkey, tc.proof.PQPubkey, tc.unsignedPQData)
 			valid := slices.Concat(registration, tc.proof.Signature)
 			invalid := slices.Clone(valid)
 			invalid[len(invalid)-1] ^= 1
@@ -238,14 +295,7 @@ func TestPQRegistrationProofs(t *testing.T) {
 				signed.SetSender(accounts.InternAddress(m.Address))
 				txns = append(txns, signed)
 			}
-			built, err := m.BlockBuilder.Build(t.Context(), &builder.Parameters{
-				ParentHash:            m.Genesis.Hash(),
-				Timestamp:             *cfg.BogotaTime,
-				Withdrawals:           []*types.Withdrawal{},
-				ParentBeaconBlockRoot: &common.Hash{},
-				SlotNumber:            syntheticSlotNumber(m.Genesis),
-				CustomTxnProvider:     &orderedTxnProvider{ordered: txns},
-			}, nil)
+			built, err := m.BlockBuilder.Build(t.Context(), pqBlockParams(m, txns), nil)
 			require.NoError(t, err)
 			require.Len(t, built.Receipts, 2)
 			require.Equal(t, types.ReceiptStatusFailed, built.Receipts[0].Status, "corrupted proof")

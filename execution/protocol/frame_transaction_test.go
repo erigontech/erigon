@@ -128,7 +128,8 @@ func TestDefaultPayerVerification(t *testing.T) {
 				Mode: types.FrameVerify, Flags: types.FrameApprovePayment, Target: &payer, Data: tc.data,
 				Limits: mdgas.MdGas{Execution: 5000, State: params.StateGasNewAccount},
 			}}
-			ctx := evm.TransactionState().NewFrameContext(tx, uint256.Int{})
+			ts := evm.TransactionState()
+			ctx := ts.NewFrameContext(tx, uint256.Int{})
 			evm.FrameContext = ctx
 			ctx.SenderApproved = true
 			if tc.claimFor != (common.Address{}) {
@@ -138,6 +139,12 @@ func TestDefaultPayerVerification(t *testing.T) {
 			if tc.accept {
 				require.NoError(t, err)
 				require.Equal(t, accounts.InternAddress(payer), ctx.Payer)
+				senderNonce, err := ts.GetNonce(accounts.InternAddress(sender))
+				require.NoError(t, err)
+				require.Equal(t, uint64(1), senderNonce)
+				payerNonce, err := ts.GetNonce(ctx.Payer)
+				require.NoError(t, err)
+				require.Zero(t, payerNonce)
 			} else {
 				require.ErrorIs(t, err, vm.ErrExecutionReverted)
 			}
@@ -396,6 +403,13 @@ func TestLeanSphincsProof(t *testing.T) {
 		require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
 		proof[i] ^= 1
 	}
+	// A cached proof must not authorize a shorter or longer witness.
+	for _, changed := range [][]byte{witness[:len(witness)-1], append(witness, 0)} {
+		tx.Frames[0] = claim.ProofFrame(changed, 21_300)
+		require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof", "witness length %d", len(changed))
+	}
+	tx.Frames[0] = claim.ProofFrame(witness, 21_300)
+	require.NoError(t, tx.Validate())
 }
 
 func TestProofRestrictions(t *testing.T) {
