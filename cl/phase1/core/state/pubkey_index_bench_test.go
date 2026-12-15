@@ -41,9 +41,9 @@ func BenchmarkPubkeyIndex2420k(b *testing.B) {
 			newPubkeyIndex(validators)
 		}
 		b.StopTimer()
-		b.ReportMetric(retainedMiB(func() *CachingBeaconState {
+		b.ReportMetric(retainedMB(func() *CachingBeaconState {
 			return &CachingBeaconState{publicKeyIndices: newPubkeyIndex(validators)}
-		}), "retained-MiB")
+		}), "retained-MB")
 	})
 
 	const lookups = 512

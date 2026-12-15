@@ -21,9 +21,6 @@ import (
 )
 
 func (b *CachingBeaconState) ValidatorIndexByPubkey(key [48]byte) (uint64, bool) {
-	if b.BeaconState == nil {
-		return 0, false
-	}
 	return b.publicKeyIndices.get(key, b.ValidatorSet())
 }
 

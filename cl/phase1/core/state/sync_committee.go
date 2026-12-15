@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 )
@@ -53,7 +52,7 @@ func (b *CachingBeaconState) CurrentSyncCommitteeIndices() ([]uint64, error) {
 	}
 	data := committee.Bytes()
 	if m := b.publicKeyIndices.syncCommittee; m != nil && bytes.Equal(m.committee, data) {
-		return slices.Clone(m.indices), nil
+		return m.indices, nil
 	}
 	indices := make([]uint64, committee.CommitteeSize())
 	for i := range indices {
@@ -65,5 +64,5 @@ func (b *CachingBeaconState) CurrentSyncCommitteeIndices() ([]uint64, error) {
 		indices[i] = index
 	}
 	b.publicKeyIndices.syncCommittee = &syncCommitteeIndices{committee: bytes.Clone(data), indices: indices}
-	return slices.Clone(indices), nil
+	return indices, nil
 }

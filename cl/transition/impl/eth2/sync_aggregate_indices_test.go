@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -73,9 +74,7 @@ func randomSyncCommittee(rng *rand.Rand, registrySize int) *solid.SyncCommittee 
 
 func reversedSyncCommittee(c *solid.SyncCommittee) *solid.SyncCommittee {
 	members := c.GetCommittee()
-	for i, j := 0, len(members)-1; i < j; i, j = i+1, j-1 {
-		members[i], members[j] = members[j], members[i]
-	}
+	slices.Reverse(members)
 	return solid.NewSyncCommitteeFromParameters(members, c.AggregatePublicKey())
 }
 

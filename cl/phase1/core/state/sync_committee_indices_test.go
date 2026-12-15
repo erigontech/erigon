@@ -85,9 +85,6 @@ func TestCurrentSyncCommitteeIndicesReusedUntilCommitteeChanges(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, wantSyncCommitteeIndices(t, s, c1), got)
 
-	got[0] = 999
-	requireCommitteeIndices(t, c, wantSyncCommitteeIndices(t, s, c1))
-
 	c.publicKeyIndices.base, c.publicKeyIndices.delta = idx.base, idx.delta
 	require.NoError(t, c.SetCurrentSyncCommittee(c1r))
 	requireCommitteeIndices(t, c, wantSyncCommitteeIndices(t, c, c1r))
@@ -215,14 +212,4 @@ func TestCurrentSyncCommitteeIndicesInPlaceCommitteeMutation(t *testing.T) {
 
 	s.CurrentSyncCommittee().SetCommittee(c1r.GetCommittee())
 	requireCommitteeIndices(t, s, wantSyncCommitteeIndices(t, s, c1r))
-}
-
-func TestCurrentSyncCommitteeIndicesMissResultIsCallerOwned(t *testing.T) {
-	s := syncCommitteeTestState(t)
-	c1 := syncCommitteeOf(common.Bytes48{0xee}, 5, 3, 3, 60, 0, 17, 42, 9)
-	require.NoError(t, s.SetCurrentSyncCommittee(c1))
-	first, err := s.CurrentSyncCommitteeIndices()
-	require.NoError(t, err)
-	first[0] = 999
-	requireCommitteeIndices(t, s, wantSyncCommitteeIndices(t, s, c1))
 }

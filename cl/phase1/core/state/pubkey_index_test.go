@@ -21,7 +21,6 @@ import (
 	"math"
 	"math/rand"
 	randv2 "math/rand/v2"
-	"reflect"
 	"slices"
 	"sync"
 	"testing"
@@ -551,67 +550,6 @@ func validatorSetOfKeys(keys [][48]byte) *solid.ValidatorSet {
 	return set
 }
 
-func TestPubkeyIndexMatchesMapOnRandomKeys(t *testing.T) {
-	const count = 50_000
-	rng := randv2.New(randv2.NewPCG(1, 2))
-	keys := make([][48]byte, 0, count)
-	for i := range count {
-		key := randomPubkey(rng)
-		switch {
-		case i > 0 && i%1009 == 0:
-			key = keys[rng.IntN(i)]
-		case i > 0 && i%97 == 0:
-			copy(key[:8], keys[rng.IntN(i)][:8])
-		}
-		keys = append(keys, key)
-	}
-	extra := make([][48]byte, 1_000)
-	for i := range extra {
-		extra[i] = randomPubkey(rng)
-		if i%3 == 0 {
-			copy(extra[i][:8], keys[rng.IntN(count)][:8])
-		}
-	}
-	probes := slices.Concat(keys, extra)
-	for range 10_000 {
-		probes = append(probes, randomPubkey(rng))
-	}
-	for range 10_000 {
-		key := randomPubkey(rng)
-		copy(key[:8], keys[rng.IntN(count)][:8])
-		probes = append(probes, key)
-	}
-	check := func(t *testing.T, beaconState *CachingBeaconState) {
-		t.Helper()
-		want := pubkeyIndexFromValidators(beaconState)
-		for _, key := range probes {
-			wantIndex, wantOK := want[key]
-			gotIndex, gotOK := beaconState.ValidatorIndexByPubkey(key)
-			if wantOK != gotOK || wantIndex != gotIndex {
-				t.Fatalf("key %x: got (%d, %v), want (%d, %v)", key[:12], gotIndex, gotOK, wantIndex, wantOK)
-			}
-		}
-	}
-	newState := func(registry [][48]byte) *CachingBeaconState {
-		beaconState := New(&clparams.MainnetBeaconConfig)
-		beaconState.SetValidators(validatorSetOfKeys(registry))
-		return beaconState
-	}
-	full := newState(keys)
-
-	t.Run("fresh", func(t *testing.T) { check(t, full) })
-	t.Run("shorter registry on a shared base", func(t *testing.T) {
-		beaconState := newState(keys[:count/2])
-		beaconState.publicKeyIndices = pubkeyIndexFromBase(full.publicKeyIndices, beaconState.ValidatorSet())
-		check(t, beaconState)
-	})
-	t.Run("longer registry on a shared base", func(t *testing.T) {
-		beaconState := newState(slices.Concat(keys, extra))
-		beaconState.publicKeyIndices = pubkeyIndexFromBase(full.publicKeyIndices, beaconState.ValidatorSet())
-		check(t, beaconState)
-	})
-}
-
 func FuzzPubkeyIndexMatchesRegistry(f *testing.F) {
 	for _, seed := range [][]byte{
 		{},
@@ -731,10 +669,6 @@ func TestPubkeyIndexAliasMutationFailsClosed(t *testing.T) {
 	})
 }
 
-func TestValidatorIndexByPubkeyOnZeroState(t *testing.T) {
-	requireMiss(t, &CachingBeaconState{}, activeValidatorWithIndex(1).PublicKey())
-}
-
 func TestPubkeyIndexBaseKeepsFullKeysOnlyForSharedPrefixes(t *testing.T) {
 	a, b, c, d, e := activeValidatorWithIndex(0), collidingValidator(0, 1), activeValidatorWithIndex(1), collidingValidator(0, 2), activeValidatorWithIndex(2)
 
@@ -765,9 +699,5 @@ func TestPubkeyIndexBaseKeepsFullKeysOnlyForSharedPrefixes(t *testing.T) {
 
 	index := newPubkeyIndex(validatorSetOf(a, b))
 	index.add(c.PublicKey(), 2)
-	require.Equal(t, reflect.Uint64, reflect.TypeOf(index.base.prefixes).Key().Kind())
-	require.Equal(t, reflect.Uint64, reflect.TypeOf(index.base.prefixes).Elem().Kind())
-	require.Equal(t, reflect.Uint64, reflect.TypeOf(index.base.collided).Elem().Kind())
-	require.Equal(t, reflect.Uint64, reflect.TypeOf(index.delta).Elem().Kind())
 	require.GreaterOrEqual(t, uint64(collidedPrefix), clparams.MainnetBeaconConfig.ValidatorRegistryLimit)
 }

@@ -17,15 +17,12 @@
 package eth2
 
 import (
-	"encoding/binary"
-	"math"
 	"math/rand/v2"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -33,34 +30,12 @@ func BenchmarkProcessSyncAggregate2420k(b *testing.B) {
 	const count = 2_420_000
 	cfg := &clparams.MainnetBeaconConfig
 	rng := rand.New(rand.NewPCG(1, 2))
-	s := state.New(cfg)
-	s.SetVersion(clparams.AltairVersion)
-	validators := solid.NewValidatorSet(int(cfg.ValidatorRegistryLimit))
-	balances := make([]uint64, count)
-	keys := make([]common.Bytes48, count)
-	for i := range count {
-		var key [48]byte
-		for j := 0; j < 48; j += 8 {
-			binary.LittleEndian.PutUint64(key[j:], rng.Uint64())
-		}
-		keys[i] = key
-		validator := solid.NewValidator()
-		validator.SetPublicKey(key)
-		validator.SetEffectiveBalance(cfg.MaxEffectiveBalance)
-		validator.SetActivationEpoch(0)
-		validator.SetExitEpoch(math.MaxUint64)
-		validator.SetWithdrawableEpoch(math.MaxUint64)
-		validators.Append(validator)
-		balances[i] = cfg.MaxEffectiveBalance
-	}
-	s.SetValidators(validators)
-	s.SetBalances(solid.NewUint64ListSSZFromSlice(int(cfg.ValidatorRegistryLimit), balances))
-
+	s := syncAggregateTestState(b, count)
 	committee := make([]common.Bytes48, cfg.SyncCommitteeSize)
 	for i, position := range rng.Perm(count)[:len(committee)] {
-		committee[i] = keys[position]
+		committee[i] = syncAggregateTestKey(position)
 	}
-	if err := s.SetCurrentSyncCommittee(solid.NewSyncCommitteeFromParameters(committee, keys[0])); err != nil {
+	if err := s.SetCurrentSyncCommittee(solid.NewSyncCommitteeFromParameters(committee, syncAggregateTestKey(0))); err != nil {
 		b.Fatal(err)
 	}
 

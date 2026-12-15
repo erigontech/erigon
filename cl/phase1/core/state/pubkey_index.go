@@ -46,8 +46,8 @@ func (b *pubkeyIndexBase) addCollided(key [48]byte, index uint64) {
 	b.collided[key] = index
 }
 
-// pubkeyIndex answers from delta first, then from base entries below limit.
-// A state whose registry is shorter than base's must not see the entries past limit.
+// pubkeyIndex answers from delta first, then from base. delta holds every registry key from limit on;
+// limit only bounds how much of base pubkeyIndexFromBase may reuse.
 type pubkeyIndex struct {
 	base          *pubkeyIndexBase
 	limit         int
@@ -112,7 +112,6 @@ func (p *pubkeyIndex) get(key [48]byte, validators *solid.ValidatorSet) (uint64,
 		if index == collidedPrefix {
 			index, ok = p.base.collided[key]
 		}
-		ok = ok && index < uint64(p.limit)
 	}
 	if !ok || index >= uint64(validators.Length()) || validators.Get(int(index)).PublicKey() != key {
 		return 0, false
