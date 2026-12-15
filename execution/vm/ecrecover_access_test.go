@@ -163,8 +163,8 @@ func TestRunPrecompiledEcrecoverOutOfGas(t *testing.T) {
 }
 
 func TestEcrecoverVouchedSignature(t *testing.T) {
-	// The four input words are hash=1, v=27, r=1, s=256. The final zero byte
-	// lets the same signature exercise both right-padding and truncation.
+	// The four input words are hash=1, v=27, r=1, s=256. Since the last byte
+	// is zero, right-padding the 127-byte input restores the original signature.
 	var input [128]byte
 	input[31], input[63], input[95], input[126] = 1, 27, 1, 1
 	expected := common.HexToHash("0x8a13d55f8375c74c150994d2f5528592cbe03673")
@@ -195,6 +195,7 @@ func TestEcrecoverVouchedSignature(t *testing.T) {
 	check(append(slices.Clone(input[:]), 0xff), expected[:])
 
 	// Flipping the recovery parity and replacing s with n-s recovers the same signer.
+	// The altered signature changes the vouch key, so it needs its own vouch.
 	other := input
 	other[63] = 28
 	s := uint256.MustFromBig(crypto.S256().Params().N)

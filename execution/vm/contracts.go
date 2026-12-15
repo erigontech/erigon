@@ -72,7 +72,8 @@ type PrecompiledContract interface {
 
 // StatefulPrecompiledContract adds a state-dependent step after a successful Run.
 // RunState receives the original input, Run's output and the remaining gas.
-// It runs even on cache hits because the state can change between calls.
+// Only Run's result may be cached. RunState must run even on cache hits
+// because the state can change between calls.
 type StatefulPrecompiledContract interface {
 	RunState(ts *state.TransactionState, input, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
 }
@@ -384,7 +385,8 @@ func hasEcrecoverVouch(ts *state.TransactionState, signer accounts.Address, inpu
 		return false
 	}
 
-	// Recovery reads four words, right-padding short input and ignoring trailing bytes.
+	// A vouch covers the 128 bytes ECRECOVER reads. Inputs share a vouch if they
+	// match after right-padding with zeros or truncation to that length.
 	var preimage [len(ecrecoverVouchPrefix) + ecRecoverInputLength]byte
 	copy(preimage[:], ecrecoverVouchPrefix[:])
 	copy(preimage[len(ecrecoverVouchPrefix):], input)
