@@ -69,11 +69,15 @@ type seenAggregateIndex struct {
 // newest epochs that the gossip slot window can admit; an aggregate for an older epoch is never the first one. Keys are
 // added only for aggregates whose signatures verified, so an epoch holds at most one key per validator.
 type seenAggregators struct {
-	mu          sync.RWMutex
-	byEpoch     map[uint64]map[uint64]common.Hash // target epoch -> aggregator index -> aggregate root
-	bitsByEpoch map[uint64]map[seenAggregateData][][]byte
-	maxEpoch    uint64
-	epochs      uint64
+	mu       sync.RWMutex
+	byEpoch  map[uint64]seenAggregatorEpoch
+	maxEpoch uint64
+	epochs   uint64
+}
+
+type seenAggregatorEpoch struct {
+	roots map[uint64]common.Hash // aggregator index -> aggregate root
+	bits  map[seenAggregateData][][]byte
 }
 
 type seenAggregateData struct {
@@ -87,15 +91,11 @@ type aggregateBits struct {
 }
 
 func newSeenAggregators(epochs uint64) *seenAggregators {
-	return &seenAggregators{
-		byEpoch:     make(map[uint64]map[uint64]common.Hash),
-		bitsByEpoch: make(map[uint64]map[seenAggregateData][][]byte),
-		epochs:      epochs,
-	}
+	return &seenAggregators{byEpoch: make(map[uint64]seenAggregatorEpoch), epochs: epochs}
 }
 
 func (s *seenAggregators) coveredLocked(epoch uint64, aggregate aggregateBits) bool {
-	return slices.ContainsFunc(s.bitsByEpoch[epoch][aggregate.data], func(seen []byte) bool {
+	return slices.ContainsFunc(s.byEpoch[epoch].bits[aggregate.data], func(seen []byte) bool {
 		return utils.IsNonStrictSupersetBitlist(seen, aggregate.bits)
 	})
 }
@@ -108,7 +108,7 @@ func (s *seenAggregators) expired(epoch uint64) bool {
 func (s *seenAggregators) lookup(key seenAggregateIndex, aggregate aggregateBits) (common.Hash, bool, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if root, ok := s.byEpoch[key.epoch][key.index]; ok {
+	if root, ok := s.byEpoch[key.epoch].roots[key.index]; ok {
 		return root, true, false
 	}
 	return common.Hash{}, false, s.coveredLocked(key.epoch, aggregate)
@@ -121,7 +121,7 @@ func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash, aggregat
 	if s.expired(key.epoch) {
 		return common.Hash{}, false, false
 	}
-	if seen, ok := s.byEpoch[key.epoch][key.index]; ok {
+	if seen, ok := s.byEpoch[key.epoch].roots[key.index]; ok {
 		return seen, false, false
 	}
 	if s.coveredLocked(key.epoch, aggregate) {
@@ -134,24 +134,14 @@ func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash, aggregat
 				delete(s.byEpoch, epoch)
 			}
 		}
-		for epoch := range s.bitsByEpoch {
-			if s.expired(epoch) {
-				delete(s.bitsByEpoch, epoch)
-			}
-		}
 	}
-	roots, ok := s.byEpoch[key.epoch]
+	entry, ok := s.byEpoch[key.epoch]
 	if !ok {
-		roots = make(map[uint64]common.Hash)
-		s.byEpoch[key.epoch] = roots
+		entry = seenAggregatorEpoch{roots: make(map[uint64]common.Hash), bits: make(map[seenAggregateData][][]byte)}
+		s.byEpoch[key.epoch] = entry
 	}
-	roots[key.index] = root
-	byData, ok := s.bitsByEpoch[key.epoch]
-	if !ok {
-		byData = make(map[seenAggregateData][][]byte)
-		s.bitsByEpoch[key.epoch] = byData
-	}
-	byData[aggregate.data] = append(byData[aggregate.data], aggregate.bits)
+	entry.roots[key.index] = root
+	entry.bits[aggregate.data] = append(entry.bits[aggregate.data], aggregate.bits)
 	return root, false, true
 }
 

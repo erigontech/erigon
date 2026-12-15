@@ -423,28 +423,40 @@ func TestAggregateAndProofUnseenAggregatorWithExpiredTargetIsRejected(t *testing
 	require.EqualError(t, err, "invalid target epoch in aggregate and proof")
 }
 
-func TestAggregateAndProofAggregateCoveredByAnotherAggregatorIsIgnored(t *testing.T) {
-	saveSignatureGlobals(t)
-	var verifications atomic.Int32
-	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return verifications.Add(1) == 1, nil })
+func coveringAggregatePair(t *testing.T, firstBits, secondBits []byte) (AggregateAndProofService, *SignedAggregateAndProofForGossip, *SignedAggregateAndProofForGossip) {
+	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
-	agg, s := getAggregateAndProofAndState()
-	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	first, s := getAggregateAndProofAndState()
+	if firstBits != nil {
+		first.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes(firstBits, 2048)
+	}
+	data := first.SignedAggregateAndProof.Message.Aggregate.Data
 	version := cfg.GetCurrentStateVersion(data.Slot / cfg.SlotsPerEpoch)
-	service, encoded := setupValidAggregateGossipMessage(t, &cfg, agg, s, version)
+	service, encoded := setupValidAggregateGossipMessage(t, &cfg, first, s, version)
 	committee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
 	require.NoError(t, err)
 	other := slices.IndexFunc(committee, func(index uint32) bool {
-		return uint64(index) != agg.SignedAggregateAndProof.Message.AggregatorIndex
+		return uint64(index) != first.SignedAggregateAndProof.Message.AggregatorIndex
 	})
 	require.GreaterOrEqual(t, other, 0)
 	second, err := service.DecodeGossipMessage("peer", encoded, version)
 	require.NoError(t, err)
 	second.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committee[other])
+	if secondBits != nil {
+		second.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes(secondBits, 2048)
+	}
 	second.SignedAggregateAndProof.Signature[0] ^= 1
+	return service, first, second
+}
 
-	require.NoError(t, service.ProcessMessage(context.Background(), nil, agg))
-	err = service.ProcessMessage(context.Background(), nil, second)
+func TestAggregateAndProofAggregateCoveredByAnotherAggregatorIsIgnored(t *testing.T) {
+	saveSignatureGlobals(t)
+	var verifications atomic.Int32
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return verifications.Add(1) == 1, nil })
+	service, first, second := coveringAggregatePair(t, nil, nil)
+
+	require.NoError(t, service.ProcessMessage(context.Background(), nil, first))
+	err := service.ProcessMessage(context.Background(), nil, second)
 	require.ErrorIs(t, err, ErrIgnore, "an aggregate whose bits a seen aggregate already covers must be ignored")
 	require.ErrorIs(t, err, ErrAggregateAlreadyCovered)
 }
@@ -452,26 +464,12 @@ func TestAggregateAndProofAggregateCoveredByAnotherAggregatorIsIgnored(t *testin
 func TestAggregateAndProofCoveredAggregateInOneBatchIsIgnored(t *testing.T) {
 	saveSignatureGlobals(t)
 	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
-	cfg := clparams.MainnetBeaconConfig
-	agg, s := getAggregateAndProofAndState()
-	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
-	version := cfg.GetCurrentStateVersion(data.Slot / cfg.SlotsPerEpoch)
-	service, encoded := setupValidAggregateGossipMessage(t, &cfg, agg, s, version)
+	service, first, second := coveringAggregatePair(t, nil, nil)
 	verifier := NewBatchSignatureVerifier(t.Context(), nil)
 	service.(*aggregateAndProofServiceImpl).batchSignatureVerifier = verifier
-	committee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
-	require.NoError(t, err)
-	other := slices.IndexFunc(committee, func(index uint32) bool {
-		return uint64(index) != agg.SignedAggregateAndProof.Message.AggregatorIndex
-	})
-	require.GreaterOrEqual(t, other, 0)
-	second, err := service.DecodeGossipMessage("peer", encoded, version)
-	require.NoError(t, err)
-	second.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committee[other])
-	second.SignedAggregateAndProof.Signature[0] ^= 1
 
 	errs := processInOneBatch(t, verifier, verifier.aggregateProofVerify,
-		func() error { return service.ProcessMessage(context.Background(), nil, agg) },
+		func() error { return service.ProcessMessage(context.Background(), nil, first) },
 		func() error { return service.ProcessMessage(context.Background(), nil, second) },
 	)
 	require.NoError(t, errs[0])
@@ -491,26 +489,10 @@ func TestAggregateAndProofCoverageIsDirectional(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			saveSignatureGlobals(t)
 			blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
-			cfg := clparams.MainnetBeaconConfig
-			agg, s := getAggregateAndProofAndState()
-			agg.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes(tc.first, 2048)
-			data := agg.SignedAggregateAndProof.Message.Aggregate.Data
-			version := cfg.GetCurrentStateVersion(data.Slot / cfg.SlotsPerEpoch)
-			service, encoded := setupValidAggregateGossipMessage(t, &cfg, agg, s, version)
-			committee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
-			require.NoError(t, err)
-			other := slices.IndexFunc(committee, func(index uint32) bool {
-				return uint64(index) != agg.SignedAggregateAndProof.Message.AggregatorIndex
-			})
-			require.GreaterOrEqual(t, other, 0)
-			second, err := service.DecodeGossipMessage("peer", encoded, version)
-			require.NoError(t, err)
-			second.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committee[other])
-			second.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes(tc.second, 2048)
-			second.SignedAggregateAndProof.Signature[0] ^= 1
+			service, first, second := coveringAggregatePair(t, tc.first, tc.second)
 
-			require.NoError(t, service.ProcessMessage(context.Background(), nil, agg))
-			err = service.ProcessMessage(context.Background(), nil, second)
+			require.NoError(t, service.ProcessMessage(context.Background(), nil, first))
+			err := service.ProcessMessage(context.Background(), nil, second)
 			if tc.want == nil {
 				require.NoError(t, err)
 				return
@@ -1051,7 +1033,6 @@ func TestSeenAggregatorsKeepEveryEpochTheValidationRangeAdmits(t *testing.T) {
 
 	seen.add(seenAggregateIndex{epoch: 15, index: 1}, common.Hash{4}, distinctAggregateBits())
 	require.Len(t, seen.byEpoch, 2)
-	require.Len(t, seen.bitsByEpoch, 2)
 	_, _, added := seen.add(seenAggregateIndex{epoch: 9, index: 8}, common.Hash{5}, distinctAggregateBits())
 	require.False(t, added)
 	_, ok, _ = seen.lookup(seenAggregateIndex{epoch: 9, index: 8}, distinctAggregateBits())
@@ -1071,7 +1052,6 @@ func TestSeenAggregatorsKeepThreeEpochsOnMainnet(t *testing.T) {
 	require.True(t, covered)
 	seen.add(seenAggregateIndex{epoch: 12, index: 1}, common.Hash{3}, distinctAggregateBits())
 	require.Len(t, seen.byEpoch, 2)
-	require.Len(t, seen.bitsByEpoch, 2)
 	_, ok, covered = seen.lookup(seenAggregateIndex{epoch: 9, index: 7}, covering)
 	require.False(t, ok)
 	require.False(t, covered)
