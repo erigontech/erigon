@@ -69,7 +69,7 @@ func startFixture(t *testing.T, validators func(http.ResponseWriter, *ValidatorK
 		client:    NewBeaconClient(server.URL),
 		keys:      keys,
 		keysByPub: PubKeyToKey(keys),
-		cfg:       &clparams.BeaconChainConfig{SecondsPerSlot: 1, SlotsPerEpoch: 8},
+		cfg:       &clparams.BeaconChainConfig{SecondsPerSlot: 1, SlotsPerEpoch: 8, EpochsPerSyncCommitteePeriod: 256},
 		logger:    log.New(),
 	}, slotLoopStarted
 }
@@ -192,6 +192,7 @@ func TestSyncCommitteeDutyEpoch(t *testing.T) {
 	}{
 		{0, ""},
 		{cfg.SlotsPerEpoch - 1, ""},
+		{2*cfg.SlotsPerEpoch - 1, "/eth/v1/validator/duties/sync/1"},
 		{period - 2, "/eth/v1/validator/duties/sync/255"},
 		{period - 1, "/eth/v1/validator/duties/sync/256"},
 	} {
