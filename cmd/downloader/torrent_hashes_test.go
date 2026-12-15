@@ -14,6 +14,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 )
@@ -84,8 +85,16 @@ func TestSnapshotTorrentKeyRejectsInvalidPiecesRoot(t *testing.T) {
 	}
 }
 
+func includeAllTorrentPaths(t *testing.T) {
+	t.Helper()
+	prev := dbg.DownloaderOnlyBlocks
+	dbg.DownloaderOnlyBlocks = false
+	t.Cleanup(func() { dbg.DownloaderOnlyBlocks = prev })
+}
+
 func torrentHashesDir(t *testing.T) string {
 	t.Helper()
+	includeAllTorrentPaths(t)
 	oldDir, oldTarget := cobraFlagValues.datadir, targetFile
 	t.Cleanup(func() { cobraFlagValues.datadir, targetFile = oldDir, oldTarget })
 	cobraFlagValues.datadir = t.TempDir()
