@@ -354,7 +354,7 @@ func (t *voluntaryExitTestSuite) TestImmediateVerificationIgnoresVerifiedDuplica
 	t.Require().True(t.gomockCtrl.Satisfied())
 }
 
-func (t *voluntaryExitTestSuite) TestImmediateVerificationIgnoresPooledExitAfterSeenEviction() {
+func (t *voluntaryExitTestSuite) TestImmediateVerificationIgnoresPooledExitOfAnUnseenValidator() {
 	const validatorIndex = uint64(10)
 	curEpoch := uint64(100)
 	msg := &SignedVoluntaryExitForGossip{
@@ -369,10 +369,8 @@ func (t *voluntaryExitTestSuite) TestImmediateVerificationIgnoresPooledExitAfter
 	st.ValidatorSet().Set(int(validatorIndex), validator)
 	t.Require().NoError(t.syncedData.OnHeadState(st))
 	t.beaconCfg.FarFutureEpoch = validator.ExitEpoch()
-	t.gomockCtrl.RecordCall(t.mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(2)
-
-	t.Require().NoError(t.voluntaryExitService.ProcessMessage(context.Background(), nil, msg))
-	t.Require().True(t.voluntaryExitService.(*voluntaryExitService).seen.Remove(validatorIndex))
+	t.gomockCtrl.RecordCall(t.mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(1)
+	t.Require().True(t.operationsPool.VoluntaryExitsPool.Insert(validatorIndex, msg.SignedVoluntaryExit))
 
 	t.Require().ErrorIs(t.voluntaryExitService.ProcessMessage(context.Background(), nil, msg), ErrIgnore)
 	t.Require().True(t.operationsPool.VoluntaryExitsPool.Has(validatorIndex))
@@ -499,7 +497,7 @@ func (t *voluntaryExitTestSuite) TestFutureExitIgnoredBeforeHeadLookup() {
 	for _, epoch := range []uint64{101, math.MaxUint64} {
 		msg := &SignedVoluntaryExitForGossip{SignedVoluntaryExit: &cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{Epoch: epoch, ValidatorIndex: 10}}}
 		t.Require().ErrorIs(service.ProcessMessage(context.Background(), nil, msg), ErrIgnore)
-		t.Require().False(service.seen.Contains(10))
+		t.Require().False(service.seen.contains(10))
 		t.Require().False(t.operationsPool.VoluntaryExitsPool.Has(10))
 	}
 }
@@ -515,7 +513,7 @@ func (t *voluntaryExitTestSuite) TestImmediateFutureExitReturnsValidationErrorBe
 	t.syncedData.UnsetHeadState()
 	msg := &SignedVoluntaryExitForGossip{SignedVoluntaryExit: &cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{Epoch: 101, ValidatorIndex: 10}}, ImmediateVerification: true}
 	t.Require().EqualError(service.ProcessMessage(context.Background(), nil, msg), "exits must specify an epoch when they become valid; they are not valid before then")
-	t.Require().False(service.seen.Contains(10))
+	t.Require().False(service.seen.contains(10))
 	t.Require().False(t.operationsPool.VoluntaryExitsPool.Has(10))
 }
 
@@ -535,7 +533,7 @@ func (t *voluntaryExitTestSuite) TestExitAcceptedAtClockDisparityWithLaggingHead
 	t.gomockCtrl.RecordCall(t.mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
 	msg := &SignedVoluntaryExitForGossip{SignedVoluntaryExit: &cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{Epoch: 101, ValidatorIndex: 10}}, ImmediateVerification: true}
 	t.Require().NoError(service.ProcessMessage(context.Background(), nil, msg))
-	t.Require().True(service.seen.Contains(10))
+	t.Require().True(service.seen.contains(10))
 	t.Require().True(t.operationsPool.VoluntaryExitsPool.Has(10))
 }
 
@@ -559,7 +557,7 @@ func (t *voluntaryExitTestSuite) TestExitActivityUsesHeadEpoch() {
 	service, msg := t.exitAtEpochs(99, 100, 100, 0, math.MaxUint64)
 	msg.ImmediateVerification = false
 	t.Require().ErrorIs(service.ProcessMessage(context.Background(), nil, msg), ErrIgnore)
-	t.Require().False(service.seen.Contains(10))
+	t.Require().False(service.seen.contains(10))
 	t.Require().False(t.operationsPool.VoluntaryExitsPool.Has(10))
 }
 
@@ -567,7 +565,7 @@ func (t *voluntaryExitTestSuite) TestExitTenureUsesHeadEpoch() {
 	service, msg := t.exitAtEpochs(99, 100, 0, 100, math.MaxUint64)
 	msg.ImmediateVerification = false
 	t.Require().ErrorIs(service.ProcessMessage(context.Background(), nil, msg), ErrIgnore)
-	t.Require().False(service.seen.Contains(10))
+	t.Require().False(service.seen.contains(10))
 	t.Require().False(t.operationsPool.VoluntaryExitsPool.Has(10))
 }
 
@@ -595,14 +593,14 @@ func (t *voluntaryExitTestSuite) TestInitiatedExitIgnoredBeforeActivity() {
 	service, msg := t.exitAtEpochs(100, 100, 0, 0, 99)
 	msg.ImmediateVerification = false
 	t.Require().ErrorIs(service.ProcessMessage(context.Background(), nil, msg), ErrIgnore)
-	t.Require().False(service.seen.Contains(10))
+	t.Require().False(service.seen.contains(10))
 	t.Require().False(t.operationsPool.VoluntaryExitsPool.Has(10))
 }
 
 func (t *voluntaryExitTestSuite) TestImmediateInitiatedExitReturnsValidationError() {
 	service, msg := t.exitAtEpochs(100, 100, 0, 0, 99)
 	t.Require().EqualError(service.ProcessMessage(context.Background(), nil, msg), "verify exit has not been initiated. exitEpoch: 99, farFutureEpoch: 18446744073709551615")
-	t.Require().False(service.seen.Contains(10))
+	t.Require().False(service.seen.contains(10))
 	t.Require().False(t.operationsPool.VoluntaryExitsPool.Has(10))
 }
 
@@ -619,11 +617,11 @@ func (t *voluntaryExitTestSuite) TestCachedExitPendingWithdrawals() {
 			}))
 			head.SetVersion(clparams.ElectraVersion)
 			t.Require().NoError(t.syncedData.OnHeadStateWithBlockRoot(head, common.Hash{}))
-			t.Require().NoError(service.ProcessMessage(t.T().Context(), nil, msg))
 			if cache == "seen" {
+				t.Require().NoError(service.ProcessMessage(t.T().Context(), nil, msg))
 				t.Require().True(t.operationsPool.VoluntaryExitsPool.DeleteIfExist(10))
 			} else {
-				t.Require().True(service.seen.Remove(10))
+				t.Require().True(t.operationsPool.VoluntaryExitsPool.Insert(10, msg.SignedVoluntaryExit))
 			}
 
 			head.AppendPendingPartialWithdrawal(&solid.PendingPartialWithdrawal{
@@ -706,10 +704,10 @@ func TestVoluntaryExitPendingWithdrawals(t *testing.T) {
 			require.Equal(t, !tc.blocked, verified)
 			if !tc.blocked && !tc.immediate {
 				require.Eventually(t, func() bool {
-					return service.seen.Contains(0) && operations.VoluntaryExitsPool.Has(0)
+					return service.seen.contains(0) && operations.VoluntaryExitsPool.Has(0)
 				}, time.Second, time.Millisecond)
 			} else {
-				require.Equal(t, !tc.blocked, service.seen.Contains(0))
+				require.Equal(t, !tc.blocked, service.seen.contains(0))
 				require.Equal(t, !tc.blocked, operations.VoluntaryExitsPool.Has(0))
 			}
 		})
@@ -766,4 +764,40 @@ func (t *voluntaryExitTestSuite) TestSecondExitOfAValidatorInOneBatchIsIgnored()
 	exit, ok := t.operationsPool.VoluntaryExitsPool.Get(validatorIndex)
 	t.Require().True(ok)
 	t.Require().Equal(first.SignedVoluntaryExit, exit)
+}
+
+func (t *voluntaryExitTestSuite) TestExitOfASeenValidatorIsIgnoredAfterManyOtherExits() {
+	const validatorIndex = uint64(10)
+	service := t.voluntaryExitService.(*voluntaryExitService)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.ShardCommitteePeriod = 0
+	service.beaconCfg = &cfg
+	clock := eth_clock.NewEthereumClock(1000, common.Hash{}, &cfg)
+	service.ethClock = clock
+	service.now = func() time.Time {
+		return clock.GetSlotTime(100 * cfg.SlotsPerEpoch)
+	}
+	_, st, _ := tests.GetBellatrixRandom()
+	t.Require().NoError(st.SetSlot(100 * cfg.SlotsPerEpoch))
+	st.ValidatorSet().Set(int(validatorIndex), solid.NewValidatorFromParameters(
+		common.Bytes48{}, common.Hash{}, 0, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch,
+	))
+	t.Require().NoError(t.syncedData.OnHeadState(st))
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	exitAt := func(epoch uint64) *SignedVoluntaryExitForGossip {
+		return &SignedVoluntaryExitForGossip{
+			SignedVoluntaryExit: &cltypes.SignedVoluntaryExit{
+				VoluntaryExit: &cltypes.VoluntaryExit{Epoch: epoch, ValidatorIndex: validatorIndex},
+			},
+		}
+	}
+
+	t.Require().NoError(service.ProcessMessage(context.Background(), nil, exitAt(1)))
+	for i := range uint64(16_384) {
+		t.Require().NoError(service.claimExit(validatorIndex + 1 + i))
+	}
+	t.operationsPool.VoluntaryExitsPool.DeleteIfExist(validatorIndex)
+
+	t.Require().ErrorIs(service.ProcessMessage(context.Background(), nil, exitAt(2)), ErrIgnore,
+		"a second exit of the validator must be ignored however many other validators exited")
 }

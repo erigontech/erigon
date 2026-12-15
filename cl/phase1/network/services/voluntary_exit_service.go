@@ -29,7 +29,6 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
@@ -46,7 +45,7 @@ type voluntaryExitService struct {
 	beaconCfg              *clparams.BeaconChainConfig
 	ethClock               eth_clock.EthereumClock
 	batchSignatureVerifier *BatchSignatureVerifier
-	seen                   *lru.Cache[uint64, struct{}]
+	seen                   *seenValidators
 	now                    func() time.Time
 }
 
@@ -65,10 +64,6 @@ func NewVoluntaryExitService(
 	ethClock eth_clock.EthereumClock,
 	batchSignatureVerifier *BatchSignatureVerifier,
 ) VoluntaryExitService {
-	seen, err := lru.New[uint64, struct{}]("voluntary_exit_seen", operationSeenCacheSize)
-	if err != nil {
-		panic(err)
-	}
 	return &voluntaryExitService{
 		operationsPool:         operationsPool,
 		emitters:               emitters,
@@ -76,7 +71,7 @@ func NewVoluntaryExitService(
 		beaconCfg:              beaconCfg,
 		ethClock:               ethClock,
 		batchSignatureVerifier: batchSignatureVerifier,
-		seen:                   seen,
+		seen:                   &seenValidators{},
 		now:                    time.Now,
 	}
 }
@@ -109,7 +104,7 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 
 	// [IGNORE] The voluntary exit is the first valid voluntary exit received for the validator with index signed_voluntary_exit.message.validator_index.
 	if !msg.ImmediateVerification {
-		if _, seen := s.seen.Get(voluntaryExit.ValidatorIndex); seen || s.operationsPool.VoluntaryExitsPool.Has(voluntaryExit.ValidatorIndex) {
+		if s.seen.contains(voluntaryExit.ValidatorIndex) || s.operationsPool.VoluntaryExitsPool.Has(voluntaryExit.ValidatorIndex) {
 			return ErrIgnore
 		}
 	}
@@ -231,7 +226,7 @@ func (s *voluntaryExitService) claimExit(index uint64) error {
 	if s.operationsPool.VoluntaryExitsPool.Has(index) {
 		return ErrIgnore
 	}
-	if seen, _ := s.seen.ContainsOrAdd(index, struct{}{}); seen {
+	if !s.seen.claim(index) {
 		return ErrIgnore
 	}
 	return nil

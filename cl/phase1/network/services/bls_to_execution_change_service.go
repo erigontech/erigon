@@ -31,7 +31,6 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -54,7 +53,7 @@ type blsToExecutionChangeService struct {
 	beaconCfg              *clparams.BeaconChainConfig
 	ethClock               eth_clock.EthereumClock
 	batchSignatureVerifier *BatchSignatureVerifier
-	seen                   *lru.Cache[uint64, struct{}]
+	seen                   *seenValidators
 }
 
 func NewBLSToExecutionChangeService(
@@ -65,10 +64,6 @@ func NewBLSToExecutionChangeService(
 	ethClock eth_clock.EthereumClock,
 	batchSignatureVerifier *BatchSignatureVerifier,
 ) BLSToExecutionChangeService {
-	seen, err := lru.New[uint64, struct{}]("bls_to_execution_change_seen", operationSeenCacheSize)
-	if err != nil {
-		panic(err)
-	}
 	return &blsToExecutionChangeService{
 		operationsPool:         operationsPool,
 		emitters:               emitters,
@@ -76,7 +71,7 @@ func NewBLSToExecutionChangeService(
 		beaconCfg:              beaconCfg,
 		ethClock:               ethClock,
 		batchSignatureVerifier: batchSignatureVerifier,
-		seen:                   seen,
+		seen:                   &seenValidators{},
 	}
 }
 
@@ -113,7 +108,7 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 	// for the validator with index signed_bls_to_execution_change.message.validator_index.
 	change := msg.SignedBLSToExecutionChange.Message
 	if !msg.ImmediateVerification {
-		if _, seen := s.seen.Get(change.ValidatorIndex); seen || s.operationsPool.BLSToExecutionChangesPool.Has(msg.SignedBLSToExecutionChange.Signature) {
+		if s.seen.contains(change.ValidatorIndex) || s.operationsPool.BLSToExecutionChangesPool.Has(msg.SignedBLSToExecutionChange.Signature) {
 			return ErrIgnore
 		}
 	}
@@ -178,7 +173,7 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 }
 
 func (s *blsToExecutionChangeService) claimChange(index uint64) error {
-	if seen, _ := s.seen.ContainsOrAdd(index, struct{}{}); seen {
+	if !s.seen.claim(index) {
 		return ErrIgnore
 	}
 	return nil

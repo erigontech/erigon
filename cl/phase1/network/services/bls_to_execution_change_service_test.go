@@ -207,7 +207,7 @@ func TestBlsToExecutionChangeProcessMessage(t *testing.T) {
 		{
 			name: "immediate verification ignores a verified change for a seen validator",
 			prepare: func(t *testing.T, testCtx *blsToExecutionChangeTestContext, st *state.CachingBeaconState, msg *SignedBLSToExecutionChangeForGossip) {
-				testCtx.service.(*blsToExecutionChangeService).seen.Add(validatorIndex, struct{}{})
+				testCtx.service.(*blsToExecutionChangeService).seen.claim(validatorIndex)
 				st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(int(validatorIndex), matchingWithdrawalCredentials(testCtx.beaconCfg, msg.SignedBLSToExecutionChange.Message.From))
 				syncHeadState(t, testCtx.syncedData, st)
 				testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "ComputeSigningRoot", msg.SignedBLSToExecutionChange.Message, gomock.Any()).Return([32]byte{}, nil).Times(1)
@@ -283,13 +283,12 @@ func TestBlsToExecutionChangeIgnoresVerifiedChangeThePoolSkips(t *testing.T) {
 	msg := newSignedBLSToExecutionChangeForGossip(validatorIndex)
 	st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(int(validatorIndex), matchingWithdrawalCredentials(testCtx.beaconCfg, msg.SignedBLSToExecutionChange.Message.From))
 	syncHeadState(t, testCtx.syncedData, st)
-	testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "ComputeSigningRoot", msg.SignedBLSToExecutionChange.Message, gomock.Any()).Return([32]byte{}, nil).Times(2)
-	testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(2)
-	require.NoError(t, testCtx.service.ProcessMessage(context.Background(), nil, msg))
+	testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "ComputeSigningRoot", msg.SignedBLSToExecutionChange.Message, gomock.Any()).Return([32]byte{}, nil).Times(1)
+	testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(1)
 
-	// The pool entry and the validator cache entry expire, but the pool still remembers the signature.
+	// The pool dropped the change but still remembers its signature.
+	require.True(t, testCtx.operationsPool.BLSToExecutionChangesPool.Insert(msg.SignedBLSToExecutionChange.Signature, msg.SignedBLSToExecutionChange))
 	require.True(t, testCtx.operationsPool.BLSToExecutionChangesPool.DeleteIfExist(msg.SignedBLSToExecutionChange.Signature))
-	testCtx.service.(*blsToExecutionChangeService).seen.Remove(validatorIndex)
 
 	require.ErrorIs(t, testCtx.service.ProcessMessage(context.Background(), nil, msg), ErrIgnore)
 	require.False(t, testCtx.operationsPool.BLSToExecutionChangesPool.Has(msg.SignedBLSToExecutionChange.Signature))
@@ -393,4 +392,32 @@ func TestBlsToExecutionChangeSecondChangeOfAValidatorInOneBatchIsIgnored(t *test
 	require.NoError(t, errs[0])
 	require.ErrorIs(t, errs[1], ErrIgnore, "a second change of the validator must not be accepted")
 	require.Equal(t, []*cltypes.SignedBLSToExecutionChange{first.SignedBLSToExecutionChange}, testCtx.operationsPool.BLSToExecutionChangesPool.Raw())
+}
+
+func TestBlsToExecutionChangeOfASeenValidatorIsIgnoredAfterManyOtherChanges(t *testing.T) {
+	const validatorIndex = uint64(1)
+	testCtx, st := setupBLSToExecutionChangeTest(t)
+	service := testCtx.service.(*blsToExecutionChangeService)
+	computeSigningRoot = func(ssz.HashableSSZ, []byte) ([32]byte, error) { return [32]byte{}, nil }
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	first := newSignedBLSToExecutionChangeForGossip(validatorIndex)
+	first.ImmediateVerification = false
+	second := newSignedBLSToExecutionChangeForGossip(validatorIndex)
+	second.ImmediateVerification = false
+	second.SignedBLSToExecutionChange.Message.To = common.Address{9}
+	second.SignedBLSToExecutionChange.Signature[0] = 9
+	st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(
+		int(validatorIndex),
+		matchingWithdrawalCredentials(testCtx.beaconCfg, first.SignedBLSToExecutionChange.Message.From),
+	)
+	syncHeadState(t, testCtx.syncedData, st)
+
+	require.NoError(t, service.ProcessMessage(context.Background(), nil, first))
+	for i := range uint64(16_384) {
+		require.NoError(t, service.claimChange(validatorIndex+1+i))
+	}
+	testCtx.operationsPool.BLSToExecutionChangesPool.DeleteIfExist(first.SignedBLSToExecutionChange.Signature)
+
+	require.ErrorIs(t, service.ProcessMessage(context.Background(), nil, second), ErrIgnore,
+		"a second change of the validator must be ignored however many other validators changed")
 }
