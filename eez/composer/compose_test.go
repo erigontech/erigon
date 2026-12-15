@@ -1346,10 +1346,9 @@ func TestComposeOutboundRefuses(t *testing.T) {
 		to   common.Address
 		err  string
 	}{
-		{"several L1 calls", l2Twice, ErrMultiCall.Error() + ": it makes a second"},
 		{"a call to another rollup", otherProxy, "call to rollup 2"},
 		{"a failing L1 call", revertProxy, ErrCallFailed.Error()},
-		{"a transaction failing with its call loaded", outboundProxies[1], "the transaction fails with its L1 call loaded"},
+		{"a transaction failing with its call loaded", outboundProxies[1], "the transaction fails with its L1 calls loaded"},
 		{"a transaction not consuming its call", l2Stingy, "outbound entry without a matching L2 call"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -1366,11 +1365,7 @@ func TestComposeOutboundRefuses(t *testing.T) {
 			f.c.logger.SetHandler(log.StreamHandler(&buf, log.TerminalFormatNoColor()))
 			require.Nil(t, f.compose(t))
 			require.Contains(t, buf.String(), c.err)
-			event := "event=eez.composer.cc_compose.poison_eviction_completed"
-			if strings.HasPrefix(c.err, ErrMultiCall.Error()) {
-				event = "event=eez.composer.cc_compose.outbound_multicall_unsupported"
-			}
-			require.Equal(t, 1, strings.Count(buf.String(), event), "evicted once, with its chain")
+			require.Equal(t, 1, strings.Count(buf.String(), "event=eez.composer.cc_compose.poison_eviction_completed"), "evicted once, with its chain")
 			require.Zero(t, f.pool.Len())
 			f.pool.mu.Lock()
 			defer f.pool.mu.Unlock()
@@ -1523,7 +1518,9 @@ func TestComposeOutboundSharesThePosting(t *testing.T) {
 // transaction's calls did on L1 is undone before the next composes.
 func TestComposeUndoesARefusedTransactionOnL1(t *testing.T) {
 	f := newCrossFixture(t)
-	f.holdOut(t, 0, l2CounterTwice, 0, nil)
+	// Its calls run on L1 in the simulation; with them loaded it runs out
+	// of gas.
+	f.holdOutGas(t, 0, l2CounterTwice, 0, nil, 40_000)
 	h := f.holdOutOf(t, f.l2Key2, 0, counterProxy, 0, nil, 600_000)
 	fx := f.compose(t)
 	require.NotNil(t, fx)
@@ -2481,4 +2478,28 @@ func TestTicketReleasesAnAnswerAwaitingItsOutcome(t *testing.T) {
 	require.Len(t, again.GetTxs(), 1)
 	require.Equal(t, trigger.Hash[:], again.GetTxs()[0].GetHash())
 	require.Zero(t, trigger.Attempts)
+}
+
+// TestComposeSiblingCalls: an outbound transaction's two calls to L1 compose
+// as one group, an entry each, loaded in one table of two rows ahead of it.
+func TestComposeSiblingCalls(t *testing.T) {
+	f := newCrossFixture(t)
+	h := f.holdOut(t, 0, l2Twice, 0, nil)
+	fx := f.compose(t)
+	require.NotNil(t, fx)
+	require.Equal(t, []*Held{h}, fx.held)
+	require.Len(t, fx.outbound, 1)
+	require.Len(t, fx.outbound[0], 2)
+	for _, e := range fx.outbound[0] {
+		require.Equal(t, outboundTargets[1], e.L2ToL1Calls[0].TargetAddress)
+	}
+	require.Len(t, fx.txs, 2)
+	var buf bytes.Buffer
+	require.NoError(t, fx.txs[0].MarshalBinary(&buf))
+	load, err := protocol.DecodeNativeTx(buf.Bytes())
+	require.NoError(t, err)
+	table, err := protocol.DecodeLoadExecutionTable(load.Input)
+	require.NoError(t, err)
+	require.Len(t, table.Entries, 2)
+	require.Equal(t, h.Hash, fx.txs[1].Hash())
 }

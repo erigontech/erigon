@@ -32,10 +32,6 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
-// ErrMultiCall refuses an outbound transaction making other than one call
-// to L1: an entry settles one.
-var ErrMultiCall = errors.New("an outbound transaction makes one L1 call")
-
 // composition is a Sync block being composed: its draft, the L1 state its
 // held transactions run on, the posting's gas, and the held transactions
 // popped for it.
@@ -215,11 +211,7 @@ func (k *composition) room(h *Held, cost l1Cost) error {
 
 // evict evicts h with the rest of its nonce chain, err why.
 func (k *composition) evict(h *Held, err error) {
-	event := "eez.composer.cc_compose.poison_eviction_completed"
-	if errors.Is(err, ErrMultiCall) {
-		event = "eez.composer.cc_compose.outbound_multicall_unsupported"
-	}
-	k.c.logger.Warn("[eez] held transaction evicted: it cannot compose", "event", event,
+	k.c.logger.Warn("[eez] held transaction evicted: it cannot compose", "event", "eez.composer.cc_compose.poison_eviction_completed",
 		"hash", h.Hash, "sender", h.Sender, "direction", h.Direction, "nonce", h.Nonce, "err", err)
 	k.c.x.Pool.Evict(h.Sender, h.Direction, h.Nonce)
 	k.drop(h)
@@ -257,13 +249,13 @@ func (k *composition) inbound(h *Held, tx types.Transaction) error {
 }
 
 // outbound composes h, tx, a rollup transaction calling L1: simulated on a
-// fork of the draft, its one call runs on L1 as the manager delivers it;
-// the call's entry, loaded ahead of tx on the fork, must be what tx
-// consumes.
+// fork of the draft, its calls run on L1 in order as the manager delivers
+// them; their entries, one group loaded ahead of tx on the fork, must be
+// what tx consumes.
 func (k *composition) outbound(h *Held, tx types.Transaction) error {
 	x := k.c.x
 	var (
-		e     *protocol.ExecutionEntry
+		group []protocol.ExecutionEntry
 		value uint256.Int
 		cost  l1Cost
 		fork  *Draft
@@ -275,16 +267,10 @@ func (k *composition) outbound(h *Held, tx types.Transaction) error {
 		}
 		// The simulation runs without the load, and leaves the fork as it was.
 		var calls []*Call
-		dispatched := false
 		_, err = fork.simulation(x.Sync.EEZL2, x.Sync.RollupID).Run(k.ctx, tx, func(c *Call) ([]byte, error) {
-			switch {
-			case c.RollupID != protocol.MainnetRollupID:
+			if c.RollupID != protocol.MainnetRollupID {
 				return nil, Poison(fmt.Errorf("call to rollup %d: only calls to L1 leave the rollup", c.RollupID))
-			case dispatched:
-				// Refused before its target runs on L1.
-				return nil, Poison(fmt.Errorf("%w: it makes a second", ErrMultiCall))
 			}
-			dispatched = true
 			return k.src.Execute(c)
 		}, func(cs []*Call) error {
 			calls = cs
@@ -293,12 +279,20 @@ func (k *composition) outbound(h *Held, tx types.Transaction) error {
 		if !errors.Is(err, errSimulated) {
 			return err
 		}
-		// Run refuses a transaction without calls; the dispatch, one with more.
-		call := calls[0]
-		if e, err = outboundEntry(call, x.Sync.RollupID); err != nil {
-			return Poison(err)
+		// Run refuses a transaction without calls.
+		var target uint64
+		value.Clear()
+		for _, call := range calls {
+			e, err := outboundEntry(call, x.Sync.RollupID)
+			if err != nil {
+				return Poison(err)
+			}
+			group = append(group, *e)
+			if _, overflow := value.AddOverflow(&value, &call.Value); overflow {
+				return Poison(errors.New("the calls' value overflows"))
+			}
+			target += call.Gas
 		}
-		value = call.Value
 		if !value.IsZero() {
 			escrow, err := k.escrowLeft()
 			if err != nil {
@@ -308,7 +302,7 @@ func (k *composition) outbound(h *Held, tx types.Transaction) error {
 				return fmt.Errorf("%w: escrow %s under %s", ErrFunding, escrow, &value)
 			}
 		}
-		if cost, err = outboundCost(e, h.Raw, call.Gas); err != nil {
+		if cost, err = outboundCost(group, h.Raw, target); err != nil {
 			return err
 		}
 		if err := k.room(h, cost); err != nil {
@@ -317,7 +311,7 @@ func (k *composition) outbound(h *Held, tx types.Transaction) error {
 		if !fork.fullNative() {
 			return ErrFull
 		}
-		load, err := native(protocol.NativeLoad([]protocol.ExecutionEntry{*e}, h.Raw, x.Sync, k.fx.anchor, uint64(len(k.fx.outbound))))
+		load, err := native(protocol.NativeLoad(group, h.Raw, x.Sync, k.fx.anchor, uint64(len(k.fx.outbound))))
 		if err != nil {
 			return err
 		}
@@ -328,15 +322,15 @@ func (k *composition) outbound(h *Held, tx types.Transaction) error {
 			case errors.Is(err, core.ErrGasLimitReached):
 				return ErrFull
 			case err != nil:
-				return Poison(fmt.Errorf("with its L1 call loaded: %w", err))
+				return Poison(fmt.Errorf("with its L1 calls loaded: %w", err))
 			case r.Status != types.ReceiptStatusSuccessful:
-				return Poison(errors.New("the transaction fails with its L1 call loaded"))
+				return Poison(errors.New("the transaction fails with its L1 calls loaded"))
 			}
 			logs = append(logs, r.Logs...)
 		}
 		// The simulation ran without the load: the transaction must consume
-		// the entry it made.
-		if err := deriver.VerifyOutbound([]protocol.ExecutionEntry{*e}, logs, x.Sync.RollupID, x.Sync.EEZL2); err != nil {
+		// the entries it made.
+		if err := deriver.VerifyOutbound(group, logs, x.Sync.RollupID, x.Sync.EEZL2); err != nil {
 			return Poison(err)
 		}
 		return nil
@@ -349,7 +343,7 @@ func (k *composition) outbound(h *Held, tx types.Transaction) error {
 		k.escrow.Sub(k.escrow, &value)
 	}
 	k.draft = fork
-	k.fx.outbound = append(k.fx.outbound, []protocol.ExecutionEntry{*e})
+	k.fx.outbound = append(k.fx.outbound, group)
 	return nil
 }
 
