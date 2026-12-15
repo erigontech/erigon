@@ -53,7 +53,7 @@ func AggregateVerify(claims []Claim, proof []byte) error {
 
 	xmssClaims := make([]leanpq.Claim, len(claims))
 	for i, claim := range claims {
-		xmssClaims[i] = leanpq.Claim{PublicKey: claim.PublicKey, Message: claim.Message}
+		xmssClaims[i] = leanpq.Claim(claim)
 	}
 	aggregate, err := leanpq.AggregateFromBytes(proof, xmssClaims, nil)
 	if err != nil {

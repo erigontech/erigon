@@ -20,6 +20,7 @@ package pq
 
 import (
 	"encoding/hex"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -30,9 +31,9 @@ func TestProtocolVersion(t *testing.T) {
 	require.Equal(t, uint32(1), leanpq.ProtocolVersion())
 }
 
-func signXMSS(t *testing.T, message [32]byte, leaf uint32) ([32]byte, leanpq.XmssSignature) {
+func signXMSS(t *testing.T, seed byte, message [32]byte, leaf uint32) ([32]byte, leanpq.XmssSignature) {
 	t.Helper()
-	key, err := leanpq.XmssSecretKeyFromSeed([32]byte{1})
+	key, err := leanpq.XmssSecretKeyFromSeed([32]byte{seed})
 	require.NoError(t, err)
 	defer key.Close()
 	publicKey, err := key.PublicKey()
@@ -45,14 +46,14 @@ func signXMSS(t *testing.T, message [32]byte, leaf uint32) ([32]byte, leanpq.Xms
 func TestXMSSVerify(t *testing.T) {
 	const leaf = 0x01020304
 	message := [32]byte{42}
-	publicKey, sig := signXMSS(t, message, leaf)
+	publicKey, sig := signXMSS(t, 1, message, leaf)
 	require.NoError(t, XMSSVerify(publicKey, leaf, message, sig[:]))
 }
 
 func TestXMSSRejects(t *testing.T) {
 	const leaf = 7
 	message := [32]byte{42}
-	publicKey, sig := signXMSS(t, message, leaf)
+	publicKey, sig := signXMSS(t, 1, message, leaf)
 	otherKey := publicKey
 	otherKey[0] ^= 1
 
@@ -90,7 +91,7 @@ func TestVRFVerify(t *testing.T) {
 	require.Error(t, VRFVerify(root, 2, proof[:len(proof)-1]))
 	require.Error(t, VRFVerify(root, 2, append(proof[:], 0)))
 
-	tampered := append([]byte(nil), proof[:]...)
+	tampered := slices.Clone(proof[:])
 	tampered[len(tampered)-1] ^= 1
 	require.Error(t, VRFVerify(root, 2, tampered))
 }
@@ -112,14 +113,7 @@ func TestAggregateVerify(t *testing.T) {
 	signed := make([]leanpq.XmssSignedMessage, len(messages))
 	claims := make([]Claim, len(messages))
 	for i, message := range messages {
-		key, err := leanpq.XmssSecretKeyFromSeed([32]byte{byte(i + 1)})
-		require.NoError(t, err)
-		t.Cleanup(key.Close)
-
-		publicKey, err := key.PublicKey()
-		require.NoError(t, err)
-		signature, err := key.Sign(message, 0)
-		require.NoError(t, err)
+		publicKey, signature := signXMSS(t, byte(i+1), message, 0)
 		signed[i] = leanpq.XmssSignedMessage{PublicKey: publicKey, Message: message, Signature: signature}
 		claims[i] = Claim{PublicKey: publicKey, Message: message}
 	}
@@ -136,29 +130,27 @@ func TestAggregateVerify(t *testing.T) {
 		require.Error(t, AggregateVerify(claims, append(proof, 0)))
 	})
 
-	tampered := append([]byte(nil), proof...)
+	tampered := slices.Clone(proof)
 	tampered[len(tampered)/2] ^= 1
 	require.Error(t, AggregateVerify(claims, tampered))
 
-	differentClaims := append([]Claim(nil), claims...)
+	differentClaims := slices.Clone(claims)
 	differentClaims[0].Message[0]++
 	require.Error(t, AggregateVerify(differentClaims, proof))
 
 	t.Run("repeated claim counts once", func(t *testing.T) {
-		repeatedClaims := append(append([]Claim(nil), claims...), claims[0])
+		repeatedClaims := slices.Concat(claims, claims[:1])
 		require.NoError(t, AggregateVerify(repeatedClaims, proof))
 	})
 	t.Run("missing claim", func(t *testing.T) {
 		require.Error(t, AggregateVerify(claims[:len(claims)-1], proof))
 	})
-	t.Run("extra unsigned claim", func(t *testing.T) {
-		key, err := leanpq.XmssSecretKeyFromSeed([32]byte{byte(len(messages) + 1)})
-		require.NoError(t, err)
-		t.Cleanup(key.Close)
-		publicKey, err := key.PublicKey()
-		require.NoError(t, err)
-		extra := Claim{PublicKey: publicKey, Message: [32]byte{byte(len(messages) + 1)}}
-		require.Error(t, AggregateVerify(append(append([]Claim(nil), claims...), extra), proof))
+	t.Run("extra claim", func(t *testing.T) {
+		seed := byte(len(messages) + 1)
+		message := [32]byte{seed}
+		publicKey, _ := signXMSS(t, seed, message, 0)
+		extra := Claim{PublicKey: publicKey, Message: message}
+		require.Error(t, AggregateVerify(slices.Concat(claims, []Claim{extra}), proof))
 	})
 
 	overSize := make([]byte, 1048576+1)
