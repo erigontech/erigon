@@ -40,15 +40,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          run_all() {
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "docs_site=true" >> "$GITHUB_OUTPUT"
             echo "pq=true" >> "$GITHUB_OUTPUT"
             exit 0
+          }
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            run_all
           fi
-          files=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
-            --paginate --jq '.[] | .filename, (.previous_filename // empty)') \
+          records=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
+            --paginate --jq '.[] | [.filename, (.previous_filename // empty)] | @json') \
             || { echo "Failed to fetch PR files from GitHub API"; exit 1; }
+          if [ "$(wc -l <<< "$records")" -ge 3000 ]; then
+            run_all
+          fi
+          files=$(jq -r '.[]' <<< "$records")
           # "code" = any file outside: docs/*, root-level llms*.txt, root-level *.md
           # (nested *.md like execution/README.md still counts as a code change)
           if echo "$files" | grep -qvE '^(docs/|llms[^/]*\.txt$|[^/]*\.md$)'; then
