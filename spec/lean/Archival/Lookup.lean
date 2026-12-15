@@ -261,7 +261,7 @@ abbrev Feature := Nat → Nat
 /-- **A feature both trees share cannot decide between them.** Reading the
     location off the extension is this case: files in different trees agree on
     it, so no layout built from it alone places both. Making the layout total
-    needs a feature that differs across the trees, and the role token is one. -/
+    needs a feature that differs across the trees, and the type token is one. -/
 theorem a_shared_feature_cannot_decide_the_tree
     (F : Feature) (L : Layout) (p q : Placement)
     (hF : F p.ident = F q.ident) (hne : p.tree ≠ q.tree)
@@ -318,9 +318,9 @@ def derivedFromLayout (L : Layout) (A : Nat → Option Nat) : Prop :=
 theorem the_layout_is_its_own_axis (L : Layout) : derivedFromLayout L L :=
   fun _ _ h => h
 
-/-- **An axis read off the registry splits one tree.** A registry of the roles
+/-- **An axis read off the registry splits one tree.** A registry of the types
     this build names is coarser than the layout: files the layout puts in one
-    tree disagree on it, because a role another build produces is placed and
+    tree disagree on it, because a type another build produces is placed and
     unnamed at once. An axis taken from it therefore reads two names in one tree
     two ways, and the unnamed one acquires the other tree's coordinate. -/
 theorem an_axis_read_off_the_registry_splits_one_tree :
@@ -352,30 +352,30 @@ theorem a_settled_holding_still_covers
     coveredNow held stale n = true := by
   simp [coveredNow, hh, hs]
 
-/-- Whether a node holds a role's files. A node's configuration decides this
+/-- Whether a node holds a type's files. A node's configuration decides this
     one, and it differs between two nodes reading the same tree. -/
 abbrev Residency := Nat → Bool
 
-/-- How a build decides whether it names a role. The residency is a parameter
+/-- How a build decides whether it names a type. The residency is a parameter
     so that a naming which consults it can be told from one which does not. -/
 abbrev Naming := Residency → Nat → Bool
 
-/-- A naming answers a question about the role, not about this node. -/
+/-- A naming answers a question about the type, not about this node. -/
 def independentOfResidency (N : Naming) : Prop := ∀ r s n, N r n = N s n
 
-/-- **A naming read off the name ignores residency.** Deciding what a role is
+/-- **A naming read off the name ignores residency.** Deciding what a type is
     called from the name alone answers the same way on every node, so two nodes
     reading one tree agree about what is in it however much of it either
     holds. -/
 theorem a_naming_read_off_the_name_ignores_residency (f : Nat → Bool) :
     independentOfResidency (fun _ n => f n) := fun _ _ _ => rfl
 
-/-- **A naming taken from residency unnames an optional role.** A role whose
+/-- **A naming taken from residency unnames an optional type.** A type whose
     files a node may be configured not to archive is then unnamed on exactly
-    the nodes that omit it. Since an unnamed role is refused rather than
+    the nodes that omit it. Since an unnamed type is refused rather than
     skipped, the refusal falls on the configuration the optionality exists to
     permit. -/
-theorem naming_from_residency_unnames_an_absent_role :
+theorem naming_from_residency_unnames_an_absent_type :
     ∃ N : Naming, ¬ independentOfResidency N := by
   refine ⟨fun r n => r n, ?_⟩
   intro h
@@ -384,10 +384,10 @@ theorem naming_from_residency_unnames_an_absent_role :
 
 /-! ## Extension disposition
 
-    What a node decides about one role, per node. Four independent questions
+    What a node decides about one type, per node. Four independent questions
     that one boolean has been answering at once. -/
 
-/-- A node's disposition toward one role. -/
+/-- A node's disposition toward one type. -/
 structure Disposition where
   /-- Build the files during execution. -/
   produce : Bool
@@ -397,7 +397,7 @@ structure Disposition where
   advertise : Bool
   deriving DecidableEq
 
-/-- Granted authority to offer a role, from the capability path. -/
+/-- Granted authority to offer a type, from the capability path. -/
 abbrev Granted := Bool
 
 /-- **Advertising is a claim about holding.** A node that offers what it does
@@ -412,8 +412,8 @@ def advertiseImpliesHold (d : Disposition) : Prop :=
 def produceImpliesHold (d : Disposition) : Prop :=
   d.produce = true -> d.hold = true
 
-/-- **An offer needs the grant.** Authority to advertise a role comes from the
-    capability path, so a node may hold a role it is not entitled to offer. -/
+/-- **An offer needs the grant.** Authority to advertise a type comes from the
+    capability path, so a node may hold a type it is not entitled to offer. -/
 def advertiseNeedsGrant (g : Granted) (d : Disposition) : Prop :=
   d.advertise = true -> g = true
 
@@ -422,13 +422,13 @@ def wellFormed (g : Granted) (d : Disposition) : Prop :=
   advertiseImpliesHold d /\ produceImpliesHold d /\ advertiseNeedsGrant g d
 
 /-- **Holding does not require producing.** The fetched case: a node holds and
-    serves a role it never built, which is what carries an extension whose
+    serves a type it never built, which is what carries an extension whose
     contents it cannot interpret. -/
 theorem holding_need_not_produce :
     wellFormed true { produce := false, hold := true, advertise := true } := by
   refine ⟨?_, ?_, ?_⟩ <;> intro _ <;> rfl
 
-/-- **Producing does not require advertising.** A node may build a role for its
+/-- **Producing does not require advertising.** A node may build a type for its
     own use and offer nothing, which is the ungranted and the private case
     alike. -/
 theorem producing_need_not_advertise :
@@ -444,14 +444,14 @@ theorem no_single_flag_decides_a_disposition :
   refine ⟨{ produce := false, hold := true, advertise := true },
           { produce := true, hold := true, advertise := false }, rfl, by simp⟩
 
-/-- **A role not held answers `unreadable`.** The disposition decides what a
-    read of an unheld role may say: never that the value is absent, because
+/-- **A type not held answers `unreadable`.** The disposition decides what a
+    read of an unheld type may say: never that the value is absent, because
     this node's configuration is not evidence about the chain. -/
 def readAnswer (d : Disposition) : Answer :=
   if d.hold then Answer.value else Answer.unreadable
 
 /-- **A disposition never answers `absent`.** Whatever a node decides about a
-    role, its own decision cannot establish that a coordinate holds no
+    type, its own decision cannot establish that a coordinate holds no
     value. -/
 theorem a_disposition_never_answers_absent (d : Disposition) :
     readAnswer d ≠ Answer.absent := by
@@ -512,7 +512,7 @@ theorem an_offer_past_the_holding_has_an_unsatisfiable_depth (w : Windows)
   · simpa [within] using h
   · simp [within]
 
-/-- **A private holding is an advertise horizon of zero.** Keeping a role for
+/-- **A private holding is an advertise horizon of zero.** Keeping a type for
     this node's own reads while offering none of it needs no state of its own:
     it is the least value the offer window can take, and it is within any
     holding. -/
@@ -525,7 +525,7 @@ theorem a_private_holding_is_an_advertise_horizon_of_zero (h : Nat) :
 
 /-- **Private still reads here.** A holding offered to nobody is still a
     holding, so the read answer is unchanged by the offer window - which is
-    what distinguishes `advertise := 0` from not holding the role at all. -/
+    what distinguishes `advertise := 0` from not holding the type at all. -/
 theorem a_private_holding_still_reads :
     readAnswer { produce := true, hold := true, advertise := false } =
       Answer.value := rfl
@@ -540,15 +540,15 @@ theorem produce_and_advertise_do_not_bound_each_other :
   · exact ⟨{ hold := 2, advertise := 2, produce := 0 }, Nat.le_refl 2, Nat.zero_le 2, by decide⟩
   · exact ⟨{ hold := 2, advertise := 0, produce := 2 }, Nat.zero_le 2, Nat.le_refl 2, by decide⟩
 
-/-! ### Progress is about a role, not a file
+/-! ### Progress is about a type, not a file
 
-    A per-file state says where one file is in its import. How far a role has
+    A per-file state says where one file is in its import. How far a type has
     got toward its horizon is a different question, and the file states cannot
     answer it. -/
 
-/-- How far a role has got toward the depth asked of it. -/
+/-- How far a type has got toward the depth asked of it. -/
 inductive Progress where
-  /-- Nothing is wanted of this role. -/
+  /-- Nothing is wanted of this type. -/
   | idle
   /-- Wanted, and the depth is still being filled. -/
   | backfilling
@@ -566,15 +566,15 @@ def rollup : Progress -> Nat
   | .boundedBy _ => 1
 
 /-- **A count of files cannot tell idle from backfilling.** Both hold nothing,
-    so a consumer asking whether a role is usable yet gets the same answer from
-    a role nobody wants and a role whose fill has not delivered a file - which
-    is why progress has to be recorded for the role rather than derived from
+    so a consumer asking whether a type is usable yet gets the same answer from
+    a type nobody wants and a type whose fill has not delivered a file - which
+    is why progress has to be recorded for the type rather than derived from
     its files. -/
 theorem a_file_count_cannot_tell_idle_from_backfilling :
     rollup Progress.idle = rollup Progress.backfilling ∧
     Progress.idle ≠ Progress.backfilling := ⟨rfl, by decide⟩
 
-/-- **`boundedBy` is not `caughtUp`.** A role filled as far as anyone offers has
+/-- **`boundedBy` is not `caughtUp`.** A type filled as far as anyone offers has
     stopped making progress without having reached the depth asked, so a
     consumer that cannot tell the two apart waits forever for a depth no
     supplier holds. -/
@@ -805,20 +805,60 @@ theorem an_extension_in_the_core_document_breaks_the_core_reader
     (List.mem_cons_self ..) hunknown
 
 /-- An extension's document is named by the capability segment that grants it,
-    which is the role token the file names already carry. -/
-def documentFor (role : Section) : Section := role
+    which is the type token the file names already carry. -/
+def documentFor (typ : Section) : Section := typ
 
 /-- **The grant names the document.** There is no extension vocabulary to
     define and no mapping to keep: the segment a grant narrows to is the name
     the document travels under, so a node that can state what it is entitled to
     offer can already say where to look for it. -/
-theorem the_grant_segment_names_the_document (role : Section) :
-    documentFor role = role := rfl
+theorem the_grant_segment_names_the_document (typ : Section) :
+    documentFor typ = typ := rfl
 
 /-- **One document per extension, and the core document carries core only.**
     Two extensions never share a document, so a reader that knows one of them
     is not made to understand the other. -/
 theorem two_extensions_do_not_share_a_document (a b : Section) (h : a ≠ b) :
     documentFor a ≠ documentFor b := h
+
+/-! ### The grant narrows to the extension, and never back
+
+    An extension is a narrowing of the one grant, not a second namespace with a
+    trust model of its own. Authority already narrows along a capability path,
+    so this needs no machinery beside it - but it does need saying which way the
+    narrowing runs, because getting it backwards would let a grant over one
+    app's dataset speak for the chain. -/
+
+/-- A capability path: its segments, outermost first. -/
+abbrev Command := List Section
+
+/-- Holding `held` is enough to do `wanted` when `held` is a prefix of it,
+    by segment. Segment-wise, not textual: holding one path must not confer a
+    longer name that merely starts with the same letters. -/
+def commandCovers (held wanted : Command) : Bool := held.isPrefixOf wanted
+
+/-- **The unnarrowed grant confers every extension.** Core is not a sibling of
+    the extensions but the whole of which each is a part, which is what makes
+    one grant enough for a publisher that serves everything. -/
+theorem the_unnarrowed_grant_confers_every_extension (advertise typ : Section) :
+    commandCovers [advertise] [advertise, typ] = true := by
+  simp [commandCovers]
+
+/-- **An extension grant does not confer the core.** The narrowing runs one
+    way. A party entitled to advertise one type must not thereby speak for
+    chain data, which is the whole reason the extension sits under the path
+    rather than beside it. -/
+theorem an_extension_grant_does_not_confer_the_core (advertise typ : Section) :
+    commandCovers [advertise, typ] [advertise] = false := by
+  simp [commandCovers]
+
+/-- **One extension's grant says nothing about another's.** Two types are
+    siblings, so neither covers the other and a limited supplier set stays
+    limited to what it was granted. -/
+theorem a_grant_of_one_extension_does_not_confer_another
+    (advertise a b : Section) (h : a ≠ b) :
+    commandCovers [advertise, a] [advertise, b] = false := by
+  have hne : (a == b) = false := beq_eq_false_iff_ne.mpr h
+  simp [commandCovers, List.isPrefixOf, hne]
 
 end Archival

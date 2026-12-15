@@ -9,7 +9,7 @@
       "Coordinates.modes_a_and_b_leave_coverage_alone"
     ],
     "hash": "284f57a11f5b49cc",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "cmd/integration/commands/regime_depths.go",
@@ -21,7 +21,7 @@
       "Coordinates.modes_a_and_b_leave_coverage_alone"
     ],
     "hash": "7c596910e950c8f1",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/downloader/chaintoml_extension.go",
@@ -38,8 +38,8 @@
       "Lookup.the_grant_segment_names_the_document",
       "Lookup.two_extensions_do_not_share_a_document"
     ],
-    "hash": "9bcd6e76af0ef99c",
-    "evidence": "exercised"
+    "hash": "ef20976e0024284a",
+    "evidence": "unmeasured"
   },
   {
     "file": "db/downloader/chaintoml_extension.go",
@@ -56,7 +56,7 @@
       "Lookup.the_grant_segment_names_the_document",
       "Lookup.two_extensions_do_not_share_a_document"
     ],
-    "hash": "18eb6e3266a02c56",
+    "hash": "ab6c4fa3698f4a47",
     "evidence": "unmeasured",
     "tags": [
       "Lookup.the_grant_segment_names_the_document",
@@ -78,8 +78,8 @@
       "Lookup.the_grant_segment_names_the_document",
       "Lookup.two_extensions_do_not_share_a_document"
     ],
-    "hash": "c4df48ef1f43385c",
-    "evidence": "exercised"
+    "hash": "f5362b038f7972b2",
+    "evidence": "unmeasured"
   },
   {
     "file": "db/downloader/chaintoml_v2.go",
@@ -95,8 +95,8 @@
       "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
       "Lookup.usable"
     ],
-    "hash": "3bd65c7e31f7ed3f",
-    "evidence": "exercised",
+    "hash": "5083bff3fa772b13",
+    "evidence": "unmeasured",
     "tags": [
       "Lookup.AcceptPolicy"
     ]
@@ -137,8 +137,8 @@
       "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
       "Lookup.usable"
     ],
-    "hash": "b136ec2982c69ced",
-    "evidence": "exercised"
+    "hash": "3733c2167816f79f",
+    "evidence": "unmeasured"
   },
   {
     "file": "db/downloader/chaintoml_v2.go",
@@ -147,7 +147,7 @@
       "Coordinates.alignment_must_not_gate_the_offer"
     ],
     "hash": "c65957eb172172cf",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Coordinates.alignment_must_not_gate_the_offer"
     ]
@@ -159,7 +159,7 @@
       "Quorum.mayAdvertise"
     ],
     "hash": "997bfa92e427c6e2",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.mayAdvertise"
     ]
@@ -172,7 +172,7 @@
       "Residency.pieceResident"
     ],
     "hash": "63cf0f6af491d444",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/downloader/residency_build.go",
@@ -181,7 +181,7 @@
       "Residency.Holding"
     ],
     "hash": "faaaffdbbfa178ea",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Residency.Holding"
     ]
@@ -195,7 +195,7 @@
       "Residency.same_period_same_lease"
     ],
     "hash": "d3a25f64ae468b5b",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Residency.leaseEnd"
     ]
@@ -208,7 +208,7 @@
       "Residency.pieceResident"
     ],
     "hash": "a3364d66b2e8cc80",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Residency.pieceResident"
     ]
@@ -263,7 +263,7 @@
       "Lookup.the_offer_does_not_depend_on_the_spelling"
     ],
     "hash": "b5c8c20801c8779d",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/snapshotsync/canonical_view.go",
@@ -272,7 +272,7 @@
       "Quorum.demote"
     ],
     "hash": "93177acdfc8b43b6",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.demote"
     ]
@@ -287,7 +287,7 @@
       "Quorum.hasQuorum"
     ],
     "hash": "0a5dd3d6926791ff",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.hasQuorum"
     ]
@@ -302,7 +302,7 @@
       "Quorum.learn"
     ],
     "hash": "adbb9757d244a019",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.learn"
     ]
@@ -314,7 +314,7 @@
       "Quorum.floorFor"
     ],
     "hash": "9997002279263c2a",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.floorFor"
     ]
@@ -328,7 +328,7 @@
       "Lookup.the_offer_does_not_depend_on_the_spelling"
     ],
     "hash": "c7e0a83a21519798",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/snapshotsync/preverified_filter.go",
@@ -340,7 +340,7 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "8c0aa230aa983650",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/snapshotsync/preverified_filter.go",
@@ -364,7 +364,7 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "edeafe680153d014",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/snapshotsync/snapshotsync.go",
@@ -376,7 +376,7 @@
       "Retention.refusing_one_member_of_a_run_holes_it"
     ],
     "hash": "3a7ee9bb3dc0f5fb",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/snapshotsync/snapshotsync.go",
@@ -388,7 +388,7 @@
       "Retention.refusing_one_member_of_a_run_holes_it"
     ],
     "hash": "082452a635fcadf8",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/snapshotsync/snapshotsync.go",
@@ -400,7 +400,7 @@
       "Retention.refusing_one_member_of_a_run_holes_it"
     ],
     "hash": "27eb4c5e3f00dcbc",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/snapshotsync/validate_advertisement.go",
@@ -411,7 +411,7 @@
       "Lookup.the_offer_does_not_depend_on_the_spelling"
     ],
     "hash": "e6c15ab9890e174d",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/aggregator.go",
@@ -427,7 +427,7 @@
       "Availability.remnants"
     ],
     "hash": "78e8dee495a70b2d",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/aggregator.go",
@@ -443,7 +443,7 @@
       "Retention.the_record_does_not_follow_the_answer_down"
     ],
     "hash": "1731aadb1c234208",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/aggregator.go",
@@ -456,7 +456,7 @@
       "Retention.the_record_does_not_follow_the_answer_down"
     ],
     "hash": "bc0ce582fe0c3d7e",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/aggregator.go",
@@ -473,7 +473,7 @@
       "Availability.the_cause_is_the_level_that_lowers_the_starting_cap"
     ],
     "hash": "e85ea83742dd9ad0",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/aggregator.go",
@@ -486,7 +486,7 @@
       "Coordinates.step_contains_its_txNums"
     ],
     "hash": "2cacf452fa93773a",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/aggregator.go",
@@ -495,7 +495,7 @@
       "Coordinates.lastFullyCovered"
     ],
     "hash": "0ad4c3436291939d",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/dirty_files.go",
@@ -505,7 +505,7 @@
       "Coordinates.aligned"
     ],
     "hash": "1716d4e69c4bbbc5",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/dirty_files.go",
@@ -516,7 +516,7 @@
       "Availability.gapAfter"
     ],
     "hash": "67706335ff080ef0",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/dirty_files.go",
@@ -527,7 +527,7 @@
       "Availability.gapAfter"
     ],
     "hash": "1d969ea5d891314b",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain.go",
@@ -537,7 +537,7 @@
       "Coordinates.straddler_sits_above_the_last_fully_covered_step"
     ],
     "hash": "68cedcd548f8d855",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain.go",
@@ -548,7 +548,7 @@
       "Lookup.readAnswer"
     ],
     "hash": "68c1db5973cfc5a4",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain.go",
@@ -559,7 +559,7 @@
       "Lookup.readAnswer"
     ],
     "hash": "a111edba0a85a7f4",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain.go",
@@ -574,7 +574,7 @@
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
     "hash": "40cd4696609f970f",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain.go",
@@ -589,7 +589,7 @@
       "Lookup.readAnswer"
     ],
     "hash": "10ee3603a0a8cfed",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain_stream.go",
@@ -600,7 +600,7 @@
       "Coordinates.coverageOf"
     ],
     "hash": "c7cc0c109a2f08be",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain_stream.go",
@@ -611,7 +611,7 @@
       "Coordinates.coverageOf"
     ],
     "hash": "0677142029d5270c",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain_stream.go",
@@ -622,7 +622,7 @@
       "Coordinates.coverageOf"
     ],
     "hash": "f899ca46f196c533",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain_stream.go",
@@ -633,7 +633,7 @@
       "Coordinates.coverageOf"
     ],
     "hash": "c124a36dec84d049",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/execctx/domain_shared.go",
@@ -644,7 +644,7 @@
       "Lookup.readAnswer"
     ],
     "hash": "b02035523f36db13",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/history.go",
@@ -659,7 +659,7 @@
       "Availability.remnants"
     ],
     "hash": "7faa6dd76af8386d",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/inverted_index.go",
@@ -670,7 +670,7 @@
       "Retention.mayAdmit"
     ],
     "hash": "9b6adcaa49918a62",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/inverted_index.go",
@@ -680,7 +680,7 @@
       "Availability.readable"
     ],
     "hash": "267a938b4b0ea9b5",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/merge.go",
@@ -690,7 +690,7 @@
       "Coordinates.modes_c_and_d_cut_coverage_into_a_step"
     ],
     "hash": "ccbbd728ca39350c",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "execution/stagedsync/stage_custom_trace.go",
@@ -700,7 +700,7 @@
       "Coordinates.straddler_sits_above_the_last_fully_covered_step"
     ],
     "hash": "9f62c09c7ab597af",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "execution/stagedsync/stage_execute.go",
@@ -711,7 +711,7 @@
       "Retention.frontierOf"
     ],
     "hash": "47ece914500a8cdf",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/manifest_exchange/consumer_gate.go",
@@ -740,7 +740,7 @@
       "Quorum.votedFor"
     ],
     "hash": "faf3e0b69544db2c",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.offer_does_not_confer_quorum"
     ]
@@ -762,7 +762,7 @@
       "Quorum.votedFor"
     ],
     "hash": "6096c6ef4f582ac9",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.the_catalogue_must_not_narrow_the_offer"
     ]
@@ -773,10 +773,10 @@
     "rules": [
       "Lookup.a_naming_read_off_the_name_ignores_residency",
       "Lookup.independentOfResidency",
-      "Lookup.naming_from_residency_unnames_an_absent_role"
+      "Lookup.naming_from_residency_unnames_an_absent_type"
     ],
     "hash": "a570d5205574be25",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/snapshotauth/admission.go",
@@ -789,7 +789,7 @@
       "Admission.no_override_is_the_identity_default"
     ],
     "hash": "e3221ab442c836da",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Admission.KeyRef"
     ]
@@ -805,7 +805,7 @@
       "Admission.no_override_is_the_identity_default"
     ],
     "hash": "db71cec3ba193bab",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Admission.exercises"
     ]
@@ -821,7 +821,7 @@
       "Admission.no_override_is_the_identity_default"
     ],
     "hash": "88756d7eba159258",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Admission.exercises"
     ]
@@ -837,7 +837,37 @@
       "Admission.no_override_is_the_identity_default"
     ],
     "hash": "61d125b1710d1819",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
+  },
+  {
+    "file": "node/components/snapshotauth/authority.go",
+    "decl": "CommandAdvertiseType",
+    "rules": [
+      "Lookup.Command",
+      "Lookup.a_grant_of_one_extension_does_not_confer_another",
+      "Lookup.an_extension_grant_does_not_confer_the_core",
+      "Lookup.commandCovers",
+      "Lookup.the_unnarrowed_grant_confers_every_extension"
+    ],
+    "hash": "cbd3c1c9785a3def",
+    "evidence": "unmeasured",
+    "tags": [
+      "Lookup.an_extension_grant_does_not_confer_the_core",
+      "Lookup.the_unnarrowed_grant_confers_every_extension"
+    ]
+  },
+  {
+    "file": "node/components/snapshotauth/authority.go",
+    "decl": "CommandAttestType",
+    "rules": [
+      "Lookup.Command",
+      "Lookup.a_grant_of_one_extension_does_not_confer_another",
+      "Lookup.an_extension_grant_does_not_confer_the_core",
+      "Lookup.commandCovers",
+      "Lookup.the_unnarrowed_grant_confers_every_extension"
+    ],
+    "hash": "acc3d4e8a89eaf17",
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/snapshotauth/capabilities.go",
@@ -886,6 +916,19 @@
     "evidence": "exercised"
   },
   {
+    "file": "node/components/snapshotauth/ucan/command.go",
+    "decl": "CommandCovers",
+    "rules": [
+      "Lookup.Command",
+      "Lookup.a_grant_of_one_extension_does_not_confer_another",
+      "Lookup.an_extension_grant_does_not_confer_the_core",
+      "Lookup.commandCovers",
+      "Lookup.the_unnarrowed_grant_confers_every_extension"
+    ],
+    "hash": "2b51d5807d90648f",
+    "evidence": "exercised"
+  },
+  {
     "file": "node/components/storage/consumer_retention.go",
     "decl": "consumerRetention",
     "rules": [
@@ -895,7 +938,7 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "6566c2d077181e00",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/flow/atomic_set.go",
@@ -906,7 +949,7 @@
       "Lookup.coveredNow"
     ],
     "hash": "e9a41fc4004eaa80",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
@@ -918,7 +961,7 @@
       "Lookup.unreachability_never_answers_absent"
     ],
     "hash": "091b2e740a3ea18c",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
@@ -930,7 +973,7 @@
       "Lookup.unreachability_never_answers_absent"
     ],
     "hash": "c8ea3891ae8d8f4e",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
@@ -942,7 +985,7 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "a74af4237c74e76d",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
@@ -953,7 +996,7 @@
       "Lookup.coveredNow"
     ],
     "hash": "20c0debecb90319a",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
@@ -965,7 +1008,7 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "5a2a18732dc642a2",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/lifecycle/validation.go",
@@ -976,7 +1019,7 @@
       "Lookup.the_layout_is_its_own_axis"
     ],
     "hash": "260ab95e1e3a58a1",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/lifecycle/validation.go",
@@ -993,7 +1036,7 @@
       "Lookup.usable"
     ],
     "hash": "622bc7be62091add",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1005,7 +1048,7 @@
       "Lookup.unreachability_never_answers_absent"
     ],
     "hash": "129f4c536eed2eca",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1016,7 +1059,7 @@
       "Lookup.one_set_lets_the_fill_satisfy_the_gate"
     ],
     "hash": "71a077f1b78b1e07",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1027,7 +1070,7 @@
       "Lookup.one_set_lets_the_fill_satisfy_the_gate"
     ],
     "hash": "6e2ff91790140791",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1054,7 +1097,7 @@
       "Availability.supplyAnswer"
     ],
     "hash": "e4b2a4797a091e97",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Availability.an_unread_catalogue_is_not_an_empty_one"
     ]
@@ -1077,7 +1120,7 @@
       "Lookup.the_union_covers_what_no_single_supplier_does"
     ],
     "hash": "676e039c27e4f077",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1097,7 +1140,7 @@
       "Lookup.the_union_covers_what_no_single_supplier_does"
     ],
     "hash": "cb93be74ea09739c",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1112,7 +1155,7 @@
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
     "hash": "7c83197e12d9d613",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Lookup.the_first_record_is_not_the_coverage_start"
     ]
@@ -1130,7 +1173,7 @@
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
     "hash": "7e1cdd8f6c539840",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1153,10 +1196,10 @@
     "rules": [
       "Lookup.a_naming_read_off_the_name_ignores_residency",
       "Lookup.independentOfResidency",
-      "Lookup.naming_from_residency_unnames_an_absent_role"
+      "Lookup.naming_from_residency_unnames_an_absent_type"
     ],
     "hash": "74d6604235b5f0aa",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/snapshot/attestation.go",
@@ -1193,7 +1236,7 @@
       "Lookup.usable"
     ],
     "hash": "b1a9b2e94c033df1",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Lookup.isVouched"
     ]
@@ -1233,11 +1276,11 @@
       "Lookup.usable"
     ],
     "hash": "0b6e896f70bea30b",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/snapshot/attestation.go",
-    "decl": "RoleDisposition.Accepts",
+    "decl": "TypeDisposition.Accepts",
     "rules": [
       "Lookup.AcceptPolicy",
       "Lookup.Attestation",
@@ -1249,8 +1292,8 @@
       "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
       "Lookup.usable"
     ],
-    "hash": "2e94cca149c4aa64",
-    "evidence": "exercised",
+    "hash": "abc8c74d12904b57",
+    "evidence": "unmeasured",
     "tags": [
       "Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one",
       "Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask",
@@ -1261,7 +1304,7 @@
   },
   {
     "file": "node/components/storage/snapshot/attestation.go",
-    "decl": "RoleDisposition.VouchingSatisfied",
+    "decl": "TypeDisposition.VouchingSatisfied",
     "rules": [
       "Lookup.AcceptPolicy",
       "Lookup.Attestation",
@@ -1273,20 +1316,20 @@
       "Lookup.requiring_a_vouching_refuses_an_unvouched_offer",
       "Lookup.usable"
     ],
-    "hash": "eb1884d13741e961",
-    "evidence": "exercised"
+    "hash": "1be5c836c340e673",
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/snapshot/disposition.go",
-    "decl": "DefaultRoleDisposition",
+    "decl": "DefaultTypeDisposition",
     "rules": [
       "Lookup.Windows",
       "Lookup.a_node_may_hold_past_what_it_offers",
       "Lookup.a_private_holding_is_an_advertise_horizon_of_zero",
       "Lookup.one_window_is_a_legal_disposition"
     ],
-    "hash": "37afade294341c0b",
-    "evidence": "untested",
+    "hash": "aba575502fb0ba00",
+    "evidence": "unmeasured",
     "tags": [
       "Lookup.one_window_is_a_legal_disposition"
     ]
@@ -1300,34 +1343,34 @@
       "Lookup.a_private_holding_is_an_advertise_horizon_of_zero",
       "Lookup.one_window_is_a_legal_disposition"
     ],
-    "hash": "5e6c9836f5182b4e",
-    "evidence": "untested"
+    "hash": "cdca8c6cc100b888",
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/snapshot/disposition.go",
-    "decl": "Inventory.AdvertisesRole",
+    "decl": "Inventory.AdvertisesType",
     "rules": [
       "Lookup.Windows",
       "Lookup.a_node_may_hold_past_what_it_offers",
       "Lookup.a_private_holding_is_an_advertise_horizon_of_zero",
       "Lookup.one_window_is_a_legal_disposition"
     ],
-    "hash": "ff37c36641decaa6",
-    "evidence": "untested",
+    "hash": "808ac0af3cdb08b8",
+    "evidence": "unmeasured",
     "tags": [
       "Lookup.a_private_holding_is_an_advertise_horizon_of_zero"
     ]
   },
   {
     "file": "node/components/storage/snapshot/disposition.go",
-    "decl": "RoleDisposition",
+    "decl": "TypeDisposition",
     "rules": [
       "Lookup.Windows",
       "Lookup.a_node_may_hold_past_what_it_offers",
       "Lookup.a_private_holding_is_an_advertise_horizon_of_zero",
       "Lookup.one_window_is_a_legal_disposition"
     ],
-    "hash": "f2c160db8312feb1",
+    "hash": "2caa030ca69749d7",
     "evidence": "unmeasured",
     "tags": [
       "Lookup.Windows",
@@ -1341,7 +1384,7 @@
       "Lookup.placing_at_the_boundary_makes_the_checks_agree"
     ],
     "hash": "53ec72e36a416498",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/snapshot/inventory.go",
@@ -1350,7 +1393,7 @@
       "Lookup.placing_at_the_boundary_makes_the_checks_agree"
     ],
     "hash": "09399182adde08c3",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/snapshot/metadata.go",
@@ -1358,10 +1401,10 @@
     "rules": [
       "Lookup.a_naming_read_off_the_name_ignores_residency",
       "Lookup.independentOfResidency",
-      "Lookup.naming_from_residency_unnames_an_absent_role"
+      "Lookup.naming_from_residency_unnames_an_absent_type"
     ],
     "hash": "06475070b37a8c15",
-    "evidence": "untested"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/snapshot/metadata.go",
@@ -1372,7 +1415,7 @@
       "Lookup.the_layout_is_its_own_axis"
     ],
     "hash": "cbdac94afcae7db5",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/snapshot/metadata.go",
@@ -1384,7 +1427,7 @@
       "Lookup.an_unplaced_name_does_not_determine_its_location"
     ],
     "hash": "9bdcf6291f3578a9",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/snapshot/metadata.go",
@@ -1392,10 +1435,10 @@
     "rules": [
       "Lookup.a_naming_read_off_the_name_ignores_residency",
       "Lookup.independentOfResidency",
-      "Lookup.naming_from_residency_unnames_an_absent_role"
+      "Lookup.naming_from_residency_unnames_an_absent_type"
     ],
     "hash": "4aef9673f632d49d",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/snapshot/metadata.go",
@@ -1407,7 +1450,7 @@
       "Lookup.an_unplaced_name_does_not_determine_its_location"
     ],
     "hash": "77242c37c84b9373",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/snapshot/metadata.go",
@@ -1418,7 +1461,7 @@
       "Lookup.the_layout_is_its_own_axis"
     ],
     "hash": "17bd34cf312a3f81",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/validation/step.go",
@@ -1435,7 +1478,7 @@
       "Lookup.usable"
     ],
     "hash": "65506d415647ad82",
-    "evidence": "untested"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/validation/validation.go",
@@ -1452,7 +1495,7 @@
       "Lookup.usable"
     ],
     "hash": "e7728310e22d396c",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/validation/validation.go",
@@ -1484,7 +1527,7 @@
       "LongOperation.an_unnamed_operation_without_a_lease_is_admitted"
     ],
     "hash": "07ebd79f19eef987",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "LongOperation.a_lease_with_a_name_is_admitted",
       "LongOperation.a_lease_without_a_name_is_refused"

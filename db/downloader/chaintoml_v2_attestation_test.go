@@ -24,13 +24,13 @@ import (
 	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
-func requiringAttestation(t *testing.T, roles ...string) *snapshotinv.Inventory {
+func requiringAttestation(t *testing.T, types ...string) *snapshotinv.Inventory {
 	t.Helper()
 	inv := snapshotinv.NewInventory()
-	for _, role := range roles {
-		d := snapshotinv.DefaultRoleDisposition()
+	for _, typ := range types {
+		d := snapshotinv.DefaultTypeDisposition()
 		d.RequireAttested = true
-		inv.SetRoleDisposition(role, d)
+		inv.SetTypeDisposition(typ, d)
 	}
 	return inv
 }
@@ -66,7 +66,7 @@ func TestRefuseUnattested_AnEntrySilentAboutTheContentCheckIsRefused(t *testing.
 	require.Equal(t, "v1.0-rcache.2048-4096.kv", m.Domains["rcache"].Files[0].Name)
 }
 
-// Requiring a vouching is per role, so a role that asks for none keeps an
+// Requiring a vouching is per type, so a type that asks for none keeps an
 // entry that declares none.
 func TestRefuseUnattested_ARoleThatDidNotAskKeepsAnUnvouchedEntry(t *testing.T) {
 	t.Parallel()

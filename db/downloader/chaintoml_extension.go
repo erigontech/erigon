@@ -29,10 +29,19 @@ import (
 // to follow the chain.
 const ChainExtensionBaseName = "chain.ext"
 
-// chainExtensionNameRE matches chain.ext.<role>.<enr-fp>.<genID>.toml. The
-// role is the token a file name already carries, so an extension needs no
-// vocabulary of its own.
-var chainExtensionNameRE = regexp.MustCompile(`^chain\.ext\.([a-z0-9]+)\.([0-9a-f]{16})\.([0-9a-f]{16})\.toml$`)
+// extensionTypePattern is the type token's shape. The token is
+// snaptype.ParseFileName's TypeString - the one a file name already carries,
+// so an extension needs no vocabulary of its own - and those contain hyphens
+// (`transactions-to-block`). A dot is excluded because it separates the
+// segments of the name the token sits in.
+const extensionTypePattern = `[a-z0-9]+(?:-[a-z0-9]+)*`
+
+// chainExtensionNameRE matches chain.ext.<type>.<enr-fp>.<genID>.toml.
+var chainExtensionNameRE = regexp.MustCompile(
+	`^chain\.ext\.(` + extensionTypePattern + `)\.([0-9a-f]{16})\.([0-9a-f]{16})\.toml$`)
+
+// extensionTypeRE matches a type token on its own.
+var extensionTypeRE = regexp.MustCompile(`^` + extensionTypePattern + `$`)
 
 // ExtensionTomlVersion is the only version this build writes or accepts.
 const ExtensionTomlVersion = 1
@@ -46,24 +55,34 @@ const ExtensionTomlVersion = 1
 type ExtensionToml struct {
 	Version int `toml:"version"`
 
-	// Role is the capability segment this document travels under, and the same
-	// token the file names carry. A grant of /snapshot/advertise/<role> is
+	// Type is the capability segment this document travels under: the type
+	// token a snapshot file name already carries, which is what
+	// snaptype.ParseFileName returns as TypeString - `rcache`, `logaddrs`,
+	// `transactions-to-block`. A grant of /snapshot/advertise/<type> is
 	// authority over exactly this document.
-	Role string `toml:"role"`
+	Type string `toml:"type"`
 
 	Files []ExtensionFileEntry `toml:"files,omitempty"`
 }
 
 // ChainExtensionFileName formats an extension document's filename:
-// chain.ext.<role>.<enr-fp>.<genID>.toml.
-func ChainExtensionFileName(role, enrFP, genID string) string {
-	return fmt.Sprintf("%s.%s.%s.%s.toml", ChainExtensionBaseName, role, enrFP, genID)
+// chain.ext.<type>.<enr-fp>.<genID>.toml. It refuses a type token it could not
+// read back, so the builder cannot emit a name its own parser rejects.
+func ChainExtensionFileName(typ, enrFP, genID string) (string, error) {
+	if !extensionTypeRE.MatchString(typ) {
+		return "", fmt.Errorf("%q is not a snapshot type token", typ)
+	}
+	name := fmt.Sprintf("%s.%s.%s.%s.toml", ChainExtensionBaseName, typ, enrFP, genID)
+	if _, _, _, ok := ParseChainExtensionFileName(name); !ok {
+		return "", fmt.Errorf("type %q, fingerprint %q or generation %q does not name a document", typ, enrFP, genID)
+	}
+	return name, nil
 }
 
-// ParseChainExtensionFileName extracts the role, ENR fingerprint and
+// ParseChainExtensionFileName extracts the type token, ENR fingerprint and
 // generation ID from an extension document's filename. ok=false for any other
 // shape, including a core manifest.
-func ParseChainExtensionFileName(name string) (role, enrFP, genID string, ok bool) {
+func ParseChainExtensionFileName(name string) (typ, enrFP, genID string, ok bool) {
 	m := chainExtensionNameRE.FindStringSubmatch(name)
 	if m == nil {
 		return "", "", "", false
@@ -84,8 +103,8 @@ func ParseExtensionToml(data []byte) (*ExtensionToml, error) {
 	if doc.Version != ExtensionTomlVersion {
 		return nil, fmt.Errorf("extension document version %d is not %d", doc.Version, ExtensionTomlVersion)
 	}
-	if doc.Role == "" {
-		return nil, fmt.Errorf("extension document names no role")
+	if doc.Type == "" {
+		return nil, fmt.Errorf("extension document names no snapshot type")
 	}
 	return &doc, nil
 }

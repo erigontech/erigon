@@ -49,6 +49,26 @@ const (
 	CommandActivateTrack = "/activate/track"
 )
 
+// spec:Lookup.the_unnarrowed_grant_confers_every_extension
+// spec:Lookup.an_extension_grant_does_not_confer_the_core
+//
+// CommandAdvertiseType narrows the advertise grant to one extension. An
+// extension is a narrowing of the one grant and not a namespace beside it, so
+// the unnarrowed grant confers every extension while a grant over one type
+// confers nothing wider — which is what keeps authority over an app's dataset
+// from speaking for chain data. The segment is the type token the file names
+// already carry.
+func CommandAdvertiseType(typ string) string {
+	return CommandAdvertise + "/" + typ
+}
+
+// CommandAttestType narrows the attest grant the same way: offering an
+// extension's bytes and vouching for them stay separate rights at every depth
+// of the path.
+func CommandAttestType(typ string) string {
+	return CommandAttest + "/" + typ
+}
+
 // MintSelfAuthority mints the credential a node with no operator behind it
 // publishes under: it vouches for itself.
 //

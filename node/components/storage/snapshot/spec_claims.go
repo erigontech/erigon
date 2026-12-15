@@ -49,7 +49,7 @@ var _ = traced.Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask
 var _ = traced.Lookup_derivedFromLayout
 var _ = traced.Lookup_independentOfResidency
 var _ = traced.Lookup_isVouched
-var _ = traced.Lookup_naming_from_residency_unnames_an_absent_role
+var _ = traced.Lookup_naming_from_residency_unnames_an_absent_type
 var _ = traced.Lookup_no_policy_accepts_broken_integrity
 var _ = traced.Lookup_one_window_is_a_legal_disposition
 var _ = traced.Lookup_placing_at_the_boundary_makes_the_checks_agree
@@ -61,15 +61,15 @@ var _ = traced.Lookup_usable
 var _ = (*Inventory).Advertises
 
 // Lookup.Windows, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.one_window_is_a_legal_disposition
-var _ = (*Inventory).AdvertisesRole
+var _ = (*Inventory).AdvertisesType
 
 // Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
 var _ = Attestation.IsVouched
 
 // Lookup.Windows, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.one_window_is_a_legal_disposition
-var _ = DefaultRoleDisposition
+var _ = DefaultTypeDisposition
 
-// Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_role
+// Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_type
 var _ = DomainForName
 
 // Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
@@ -78,16 +78,16 @@ var _ = ParseAttestation
 // Lookup.an_axis_read_off_the_registry_splits_one_tree, Lookup.derivedFromLayout, Lookup.the_layout_is_its_own_axis
 var _ = PopulateFromName
 
-// Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
-var _ = RoleDisposition.Accepts
-
-// Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
-var _ = RoleDisposition.VouchingSatisfied
-
 // Lookup.a_shared_feature_cannot_decide_the_tree, Lookup.a_total_layout_makes_the_identity_determine_the_location, Lookup.accounts, Lookup.an_unplaced_name_does_not_determine_its_location
 var _ = SubdirForName
 
-// Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_role
+// Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
+var _ = TypeDisposition.Accepts
+
+// Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
+var _ = TypeDisposition.VouchingSatisfied
+
+// Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_type
 var _ = domainFromTypeString
 
 // Lookup.placing_at_the_boundary_makes_the_checks_agree
@@ -109,4 +109,4 @@ var _ Attestation
 var _ ContentOffer
 
 // Lookup.Windows, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.one_window_is_a_legal_disposition
-var _ RoleDisposition
+var _ TypeDisposition

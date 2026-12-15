@@ -35,10 +35,10 @@ const (
 // spec:Lookup.Windows
 // spec:Lookup.a_node_may_hold_past_what_it_offers
 //
-// RoleDisposition is what this node decides about one role. Produce, Hold and
+// TypeDisposition is what this node decides about one snapshot type. Produce, Hold and
 // Advertise are separate depths: a node may keep what it does not offer, offer
 // what it fetched rather than built, and build what it offers to nobody.
-type RoleDisposition struct {
+type TypeDisposition struct {
 	Produce   Horizon
 	Hold      Horizon
 	Advertise Horizon
@@ -54,51 +54,51 @@ type RoleDisposition struct {
 
 // spec:Lookup.one_window_is_a_legal_disposition
 //
-// DefaultRoleDisposition produces, holds and offers everything, which is what
-// every role did before a disposition could be expressed.
-func DefaultRoleDisposition() RoleDisposition {
-	return RoleDisposition{Produce: FullHorizon, Hold: FullHorizon, Advertise: FullHorizon}
+// DefaultTypeDisposition produces, holds and offers everything, which is what
+// every type did before a disposition could be expressed.
+func DefaultTypeDisposition() TypeDisposition {
+	return TypeDisposition{Produce: FullHorizon, Hold: FullHorizon, Advertise: FullHorizon}
 }
 
-// RoleForName returns the role token a snapshot file's name carries, which is
+// TypeForName returns the type token a snapshot file's name carries, which is
 // what a disposition is keyed by: domains, standalone indices and block types
 // all name one.
-func RoleForName(name string) string {
+func TypeForName(name string) string {
 	info, _, _ := snaptype.ParseFileName("", name)
 	return info.TypeString
 }
 
-// RoleDisposition returns the disposition for a role token, defaulting for one
+// TypeDisposition returns the disposition for a type token, defaulting for one
 // never set.
-func (inv *Inventory) RoleDisposition(role string) RoleDisposition {
+func (inv *Inventory) TypeDisposition(typ string) TypeDisposition {
 	inv.mu.RLock()
 	defer inv.mu.RUnlock()
-	if d, ok := inv.dispositions[role]; ok {
+	if d, ok := inv.dispositions[typ]; ok {
 		return d
 	}
-	return DefaultRoleDisposition()
+	return DefaultTypeDisposition()
 }
 
-// SetRoleDisposition replaces the disposition for a role token.
-func (inv *Inventory) SetRoleDisposition(role string, d RoleDisposition) {
+// SetTypeDisposition replaces the disposition for a type token.
+func (inv *Inventory) SetTypeDisposition(typ string, d TypeDisposition) {
 	inv.mu.Lock()
 	defer inv.mu.Unlock()
 	if inv.dispositions == nil {
-		inv.dispositions = make(map[string]RoleDisposition, 1)
+		inv.dispositions = make(map[string]TypeDisposition, 1)
 	}
-	inv.dispositions[role] = d
+	inv.dispositions[typ] = d
 }
 
 // spec:Lookup.a_private_holding_is_an_advertise_horizon_of_zero
 //
-// AdvertisesRole reports whether a role is offered to peers at all.
-// Publication consults it so that a held role with an advertise horizon of
+// AdvertisesType reports whether a type is offered to peers at all.
+// Publication consults it so that a held type with an advertise horizon of
 // zero stays private.
-func (inv *Inventory) AdvertisesRole(role string) bool {
-	return inv.RoleDisposition(role).Advertise != NoHorizon
+func (inv *Inventory) AdvertisesType(typ string) bool {
+	return inv.TypeDisposition(typ).Advertise != NoHorizon
 }
 
-// Advertises answers AdvertisesRole for the role a file's name carries.
+// Advertises answers AdvertisesType for the type a file's name carries.
 func (inv *Inventory) Advertises(name string) bool {
-	return inv.AdvertisesRole(RoleForName(name))
+	return inv.AdvertisesType(TypeForName(name))
 }

@@ -24,7 +24,7 @@ import (
 	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
-// Holding a role and offering it are separate decisions, so the published
+// Holding a type and offering it are separate decisions, so the published
 // manifest follows the advertise horizon rather than the presence of a torrent
 // hash. An advertise horizon of zero is the private case: held, readable here,
 // offered to nobody — and raising it again is configuration, not code.
@@ -43,18 +43,18 @@ func TestGenerateV2_APrivateRoleIsNotPublished(t *testing.T) {
 	require.Contains(t, GenerateV2(inv).Domains, "rcache",
 		"the default disposition advertises what is held, so core behaviour is unchanged")
 
-	d := inv.RoleDisposition("rcache")
+	d := inv.TypeDisposition("rcache")
 	d.Advertise = snapshotinv.NoHorizon
-	inv.SetRoleDisposition("rcache", d)
+	inv.SetTypeDisposition("rcache", d)
 
 	require.NotContains(t, GenerateV2(inv).Domains, "rcache",
-		"a role held with an advertise horizon of zero must not be published")
+		"a type held with an advertise horizon of zero must not be published")
 	require.Contains(t, GenerateV2(inv).Domains, "accounts",
-		"withholding one role must not withhold another")
+		"withholding one type must not withhold another")
 }
 
 // A standalone inverted index names no domain, so the disposition is keyed by
-// the role token the file name carries — one key for domains, indices and
+// the type token the file name carries — one key for domains, indices and
 // block types alike.
 func TestGenerateV2_APrivateStandaloneIndexIsNotPublished(t *testing.T) {
 	inv := seedInventory(t)
@@ -77,9 +77,9 @@ func TestGenerateV2_APrivateStandaloneIndexIsNotPublished(t *testing.T) {
 	}
 	require.True(t, published(), "a held index is advertised by default")
 
-	d := inv.RoleDisposition("logaddrs")
+	d := inv.TypeDisposition("logaddrs")
 	d.Advertise = snapshotinv.NoHorizon
-	inv.SetRoleDisposition("logaddrs", d)
+	inv.SetTypeDisposition("logaddrs", d)
 
 	require.False(t, published(), "a private index must not be published")
 }
@@ -88,9 +88,9 @@ func TestGenerateV2_APrivateStandaloneIndexIsNotPublished(t *testing.T) {
 // full, and offer what is held.
 func TestRoleDisposition_DefaultsToAdvertisingWhatIsHeld(t *testing.T) {
 	inv := snapshotinv.NewInventory()
-	d := inv.RoleDisposition("accounts")
+	d := inv.TypeDisposition("accounts")
 
-	require.Equal(t, snapshotinv.FullHorizon, d.Hold, "a role is held in full by default")
+	require.Equal(t, snapshotinv.FullHorizon, d.Hold, "a type is held in full by default")
 	require.Equal(t, snapshotinv.FullHorizon, d.Advertise, "and offered as far as it is held")
 	require.Equal(t, snapshotinv.FullHorizon, d.Produce, "and produced in full")
 	require.False(t, d.Accumulates, "accumulation is declared per type, not assumed")

@@ -51,7 +51,7 @@ var _ = traced.Lookup_descending_past_a_covering_level_loses_its_answer
 var _ = traced.Lookup_gatePasses
 var _ = traced.Lookup_holds
 var _ = traced.Lookup_independentOfResidency
-var _ = traced.Lookup_naming_from_residency_unnames_an_absent_role
+var _ = traced.Lookup_naming_from_residency_unnames_an_absent_type
 var _ = traced.Lookup_nearCovers
 var _ = traced.Lookup_nearCoversByRecord
 var _ = traced.Lookup_offerOf
@@ -91,7 +91,7 @@ var _ = isHistoryOrIdxOrAccessor
 // Lookup.coveredByOffer, Lookup.coveredBySpelling, Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer, Lookup.holds, Lookup.offerOf, Lookup.offered, Lookup.placed, Lookup.placing_is_idempotent, Lookup.placing_preserves_the_offer, Lookup.reaching_a_supplier_that_offers_it_answers_value, Lookup.the_offer_does_not_depend_on_the_spelling, Lookup.the_union_covers_what_no_single_supplier_does
 var _ = itemsForHoles
 
-// Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_role
+// Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_type
 var _ = overrideActionForDomain
 
 // Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start

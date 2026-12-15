@@ -46,7 +46,7 @@ var AllDomains = []Domain{
 	DomainRCache,
 }
 
-// FileKind identifies what role a file plays in the snapshot archive. Empty
+// FileKind identifies what part a file plays in the snapshot archive. Empty
 // kind means a domain primary (.kv) when Domain is set, or a block primary
 // (.seg) when Domain is empty — preserves back-compat with callers that
 // don't set Kind.
@@ -68,7 +68,7 @@ type FileEntry struct {
 	// Domain this file belongs to. Empty for block, caplin, meta, salt files.
 	Domain Domain
 
-	// Kind tags the file's role. See FileKind for the categorisation. The
+	// Kind tags the file's part. See FileKind for the categorisation. The
 	// zero value (empty string) means a primary file — .kv when Domain is
 	// set, .seg when Domain is empty.
 	Kind FileKind
@@ -280,10 +280,10 @@ type Inventory struct {
 	nextHold uint64
 	actorSeq uint64
 
-	// dispositions is what this node decides about each role - the produce,
-	// hold and advertise depths - keyed by the role token a file name
-	// carries. A role absent from it takes the default. See disposition.go.
-	dispositions map[string]RoleDisposition
+	// dispositions is what this node decides about each snapshot type - the
+	// produce, hold and advertise depths - keyed by the type token a file
+	// name carries. A type absent from it takes the default. See disposition.go.
+	dispositions map[string]TypeDisposition
 
 	// nowFn lets tests inject deterministic timestamps. Production
 	// leaves this nil and time.Now() is used. Set via WithClock.

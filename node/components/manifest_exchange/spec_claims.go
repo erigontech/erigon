@@ -40,7 +40,7 @@ var _ = traced.Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one
 var _ = traced.Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask
 var _ = traced.Lookup_independentOfResidency
 var _ = traced.Lookup_isVouched
-var _ = traced.Lookup_naming_from_residency_unnames_an_absent_role
+var _ = traced.Lookup_naming_from_residency_unnames_an_absent_type
 var _ = traced.Lookup_no_policy_accepts_broken_integrity
 var _ = traced.Lookup_requiring_a_vouching_refuses_an_unvouched_offer
 var _ = traced.Lookup_usable
@@ -63,5 +63,5 @@ var _ = CanonicalValidator
 // Quorum.OfferEntry, Quorum.a_canonical_entry_survives_either_filter, Quorum.a_transitional_entry_is_not_voted_for, Quorum.a_transitional_entry_needs_a_verified_issuer, Quorum.fetchable_still_refuses_an_unvouched_entry, Quorum.hasQuorumB, Quorum.keepCanonical, Quorum.offerFetchable, Quorum.offerFetchableFrom, Quorum.the_catalogue_must_not_narrow_the_offer, Quorum.votedFor
 var _ = transitionalOffer
 
-// Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_role
+// Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_type
 var _ = v2ToPeerManifest

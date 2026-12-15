@@ -38,13 +38,16 @@ const (
 	// to the verifier (i.e. be picked as a download source).
 	CapServe Capability = "snapshot:serve"
 
-	// CapAuxServe authorises the audience to serve **auxiliary** (derived)
-	// data - analytics extracts, app datasets - rather than chain bytes.
-	// Reserved and granted to nobody: derived data is trusted through its
-	// provenance rather than through quorum, so serving it is a different
+	// CapAuxServe authorises the audience to serve derived data rather than
+	// chain bytes. Reserved and granted to nobody: serving it is a different
 	// right from CapServe and must not be implied by it. Registered here
 	// because an unrecognised capability is rejected at parse time, which
 	// would otherwise make the name undelegatable later.
+	//
+	// It predates extensions being modelled as narrowings of one grant
+	// (CommandAdvertiseType), which is where this right belongs. It cannot
+	// move until serving has a command path to narrow, since it lives in this
+	// vocabulary and the narrowings live in the other.
 	CapAuxServe Capability = "aux:serve"
 
 	// spec:Admission.Grant

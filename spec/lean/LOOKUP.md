@@ -146,9 +146,9 @@ What the layout reads matters. **A feature both trees share cannot decide
 between them:** `.seg` and `.idx` occur in the execution tree and in the
 consensus state tree alike, so a layout built from the extension places one of
 them wrongly, and the location has to be carried alongside the name instead.
-The role token does differ across the trees — the five execution and consensus
-block roles are lowercase and top level, the thirty-three consensus state roles
-are enumerated by the type registry — so reading the role makes the layout
+The type token does differ across the trees — the five execution and consensus
+block types are lowercase and top level, the thirty-three consensus state types
+are enumerated by the type registry — so reading the type makes the layout
 total, with nothing moved and no name rewritten.
 
 Two consequences, and both have cost a defect:
@@ -163,15 +163,15 @@ Two consequences, and both have cost a defect:
   unreachable however much a peer offers.
 - **The axis comes off the same table as the location.** A name's numbers are
   a step range in the state tree and a block range outside it, and the layout
-  already knows which tree it is. Read that from a registry of the roles this
-  build names instead and the readings disagree inside one tree: the roles a
+  already knows which tree it is. Read that from a registry of the types this
+  build names instead and the readings disagree inside one tree: the types a
   build does not name are placed and unnamed at once — an optional domain, the
   standalone inverted indices, another build's domain — so each of their files
   acquires the other tree's coordinate.
-- **Naming a role is not holding its files.** Whether a node archives an
-  optional domain is its own configuration; whether a build names the role is
+- **Naming a type is not holding its files.** Whether a node archives an
+  optional domain is its own configuration; whether a build names the type is
   a property of the name. A build that enumerates only the domains it expects
-  to find leaves an optional one unnamed, and an unnamed role is refused
+  to find leaves an optional one unnamed, and an unnamed type is refused
   rather than skipped — so the refusal lands on the configuration the
   optionality exists to permit. A sender's enumeration can also be narrower
   than the receiver's, so a receiver handed a file already sorted into a
@@ -199,7 +199,7 @@ records as absent.
 
 ## Extension disposition: four questions, not one flag
 
-What a node decides about one role is four independent questions, and a single
+What a node decides about one type is four independent questions, and a single
 boolean has been answering all of them at once.
 
 | Question | What it decides |
@@ -207,19 +207,19 @@ boolean has been answering all of them at once.
 | **produce** | build the files here rather than fetch them |
 | **hold** | keep them, whether built here or fetched |
 | **advertise** | offer them to peers |
-| **read answer** | what a query gets when the role is not held |
+| **read answer** | what a query gets when the type is not held |
 
 The combinations that matter are the ones a single flag cannot express.
-**Holding does not require producing** — a node fetches and serves a role it
+**Holding does not require producing** — a node fetches and serves a type it
 never built, which is what lets it carry an extension whose contents it cannot
-interpret. **Producing does not require advertising** — a node may build a role
+interpret. **Producing does not require advertising** — a node may build a type
 for its own use and offer nothing, which covers both the private case and the
 case where no grant authorises the offer.
 
 Two constraints tie them together. **Advertising is a claim about holding**: an
 offer of what the node does not hold is a signed statement no read can satisfy,
 so the offer follows the holding and not the wish. And **an offer needs the
-grant**, which comes from the capability path, so a node may hold a role it is
+grant**, which comes from the capability path, so a node may hold a type it is
 not entitled to advertise.
 
 **Hold and advertise are separate horizons**, not one window read twice. A node
@@ -239,7 +239,7 @@ encoding matters — read the other way, a horizon of zero would publish the tip
 
 **Deciding to publish later is then a configuration change, not a code change.**
 Raising the offer window is the same online operation as raising the holding
-one, and nothing about a role being private is compiled in. Raising it past the
+one, and nothing about a type being private is compiled in. Raising it past the
 holding is a request to hold that depth, not an error: under the archive model
 a coordinate the node does not have is fetched.
 
@@ -250,15 +250,15 @@ inside `hold`; but `produce` and `advertise` do not bound each other in either
 direction - a node may offer depth it fetched rather than built, which is the
 carrier, and build depth it offers to nobody, which is the private initializer.
 
-**Progress belongs to the role, not the file.** A per-file state says where one
-file is in its import; how far a role has got toward the depth asked of it is a
-different question, and counting files cannot answer it. A role nobody wants and
-a role whose fill has delivered nothing yet both hold zero files, so a consumer
-asking "is this usable yet" gets the same answer from both. And a role filled as
+**Progress belongs to the type, not the file.** A per-file state says where one
+file is in its import; how far a type has got toward the depth asked of it is a
+different question, and counting files cannot answer it. A type nobody wants and
+a type whose fill has delivered nothing yet both hold zero files, so a consumer
+asking "is this usable yet" gets the same answer from both. And a type filled as
 far as any supplier offers has stopped short of the depth asked without being
 caught up - a consumer that cannot tell those apart waits forever for a depth
 nobody holds. So the states are `idle`, `backfilling`, `caughtUp` and
-`boundedBy`, recorded for the role.
+`boundedBy`, recorded for the type.
 
 ## Communicating the validation state
 
@@ -321,12 +321,12 @@ the type, not something inferred from the window, and it is what says whether a
 produce horizon can be honoured at all.
 
 The containment `produce` inside `hold` is about the type's own **output** - the
-files it holds. Its inputs are other roles' files, under their own horizons, so
+files it holds. Its inputs are other types' files, under their own horizons, so
 an accumulating type's need reaches through to its inputs at full depth.
 
 > **A node's own disposition is never evidence about the chain.**
 
-Whatever a node decides, a read of a role it does not hold answers `unreadable`.
+Whatever a node decides, a read of a type it does not hold answers `unreadable`.
 Deciding not to hold something is a statement about this node; answering
 `absent` turns it into a statement about the chain, which is the conversion the
 contract forbids. This is the same rule as § Coverage, reached from the

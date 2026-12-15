@@ -84,17 +84,17 @@ type ContentOffer struct {
 // spec:Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one
 // spec:Lookup.no_policy_accepts_broken_integrity
 //
-// Accepts reports whether this node may use an offer for the role. Requiring a
+// Accepts reports whether this node may use an offer for the type. Requiring a
 // vouching is the whole of the policy: what a consumer does when it does not
 // require one is its own business.
-func (d RoleDisposition) Accepts(o ContentOffer) bool {
+func (d TypeDisposition) Accepts(o ContentOffer) bool {
 	return o.Integrity && d.VouchingSatisfied(o.Attestation)
 }
 
-// VouchingSatisfied reports whether a declaration meets the role's
+// VouchingSatisfied reports whether a declaration meets the type's
 // requirement. Integrity is the consumer's own finding rather than anything the
 // offer says, so a planner deciding whether to fetch at all asks only this.
-func (d RoleDisposition) VouchingSatisfied(a Attestation) bool {
+func (d TypeDisposition) VouchingSatisfied(a Attestation) bool {
 	return !d.RequireAttested || a.IsVouched()
 }
 

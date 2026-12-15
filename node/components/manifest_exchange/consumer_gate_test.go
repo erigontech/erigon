@@ -93,14 +93,14 @@ func TestCanonicalValidatorRejectsAManifestWithNothingCanonical(t *testing.T) {
 	require.Nil(t, validate([]byte("issuer-1"), advertising(offeredSeg)))
 }
 
-// A role that requires a content check drops a canonical entry declaring none,
+// A type that requires a content check drops a canonical entry declaring none,
 // and the vote is still counted: canonicality is what the swarm says about a
 // name, while refusing the offer is this node's own policy.
 func TestCanonicalValidatorRefusesAnUnattestedEntryWithoutDroppingTheVote(t *testing.T) {
 	inv := snapshotinv.NewInventory()
-	d := snapshotinv.DefaultRoleDisposition()
+	d := snapshotinv.DefaultTypeDisposition()
 	d.RequireAttested = true
-	inv.SetRoleDisposition("accounts", d)
+	inv.SetTypeDisposition("accounts", d)
 
 	view := pinnedView(1)
 	got := CanonicalValidator(view, inv, log.New())([]byte("issuer-1"), advertising(pinnedSeg))

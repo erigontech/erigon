@@ -39,6 +39,11 @@ var _ = traced.Admission_an_override_never_widens
 var _ = traced.Admission_exercises
 var _ = traced.Admission_mayExercise
 var _ = traced.Admission_no_override_is_the_identity_default
+var _ = traced.Lookup_Command
+var _ = traced.Lookup_a_grant_of_one_extension_does_not_confer_another
+var _ = traced.Lookup_an_extension_grant_does_not_confer_the_core
+var _ = traced.Lookup_commandCovers
+var _ = traced.Lookup_the_unnarrowed_grant_confers_every_extension
 
 // Admission.a_reference_the_grant_does_not_name_is_refused, Admission.an_override_never_widens, Admission.exercises, Admission.mayExercise, Admission.no_override_is_the_identity_default
 var _ = AdmitArgs
@@ -51,6 +56,12 @@ var _ = AdmitPermitsKey
 
 // Admission.Grant, Admission.admits
 var _ = CapAdmit
+
+// Lookup.Command, Lookup.a_grant_of_one_extension_does_not_confer_another, Lookup.an_extension_grant_does_not_confer_the_core, Lookup.commandCovers, Lookup.the_unnarrowed_grant_confers_every_extension
+var _ = CommandAdvertiseType
+
+// Lookup.Command, Lookup.a_grant_of_one_extension_does_not_confer_another, Lookup.an_extension_grant_does_not_confer_the_core, Lookup.commandCovers, Lookup.the_unnarrowed_grant_confers_every_extension
+var _ = CommandAttestType
 
 // Admission.a_reference_the_grant_does_not_name_is_refused, Admission.an_override_never_widens, Admission.exercises, Admission.mayExercise, Admission.no_override_is_the_identity_default
 var _ = EvaluatePolicy

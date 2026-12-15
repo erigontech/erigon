@@ -640,7 +640,7 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 		if len(files) == 0 {
 			continue
 		}
-		if !inv.AdvertisesRole(string(domain)) {
+		if !inv.AdvertisesType(string(domain)) {
 			continue
 		}
 
@@ -1358,7 +1358,7 @@ func ChainTomlV2ToCanonicalItems(m *ChainTomlV2) snapcfg.PreverifiedItems {
 
 // spec:Lookup.AcceptPolicy
 //
-// RefuseUnattested removes every entry whose role requires a vouching and that
+// RefuseUnattested removes every entry whose type requires a vouching and that
 // does not declare one, and reports the names it removed. A consumer runs it
 // over a peer's manifest before planning any fetch, so an offer silent about
 // the content check is refused exactly as an explicit refusal to vouch is.
@@ -1367,8 +1367,8 @@ func (m *ChainTomlV2) RefuseUnattested(inv *snapshotinv.Inventory) []string {
 		return nil
 	}
 	refused := make(map[string]struct{})
-	consider := func(role, name, declared string) {
-		d := inv.RoleDisposition(role)
+	consider := func(typ, name, declared string) {
+		d := inv.TypeDisposition(typ)
 		if !d.RequireAttested {
 			return
 		}
@@ -1382,11 +1382,11 @@ func (m *ChainTomlV2) RefuseUnattested(inv *snapshotinv.Inventory) []string {
 
 	for bi := range m.Blocks {
 		b := &m.Blocks[bi]
-		consider(snapshotinv.RoleForName(b.Name), b.Name, b.Attestation)
+		consider(snapshotinv.TypeForName(b.Name), b.Name, b.Attestation)
 	}
 	for ci := range m.Caplin {
 		c := &m.Caplin[ci]
-		consider(snapshotinv.RoleForName(c.Name), c.Name, c.Attestation)
+		consider(snapshotinv.TypeForName(c.Name), c.Name, c.Attestation)
 	}
 	for domain, dm := range m.Domains {
 		if dm == nil {

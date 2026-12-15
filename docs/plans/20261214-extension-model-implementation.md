@@ -25,9 +25,9 @@ step is not finished, whatever the tests say.
 ## The horizon unit
 
 **Transaction numbers.** It is the coordinate the aggregator already keys on, and steps derive from
-it, so a horizon in txNum covers state roles and block roles with one number.
+it, so a horizon in txNum covers state types and block types with one number.
 
-For state roles no conversion is needed: their names carry step ranges and a step is
+For state types no conversion is needed: their names carry step ranges and a step is
 `txNum / stepSize`, so the comparison is arithmetic. Two edges do need `rawdbv3.TxNumsReader` -
 `prune`'s block-distance `BlockAmount`, and block-file ranges. That reader takes a `kv.Tx`, so a
 horizon comparison at those edges is not a pure predicate, and **it can fail**: `MinExact` and
@@ -54,17 +54,17 @@ never clears, so any new pause has to be checked against what it is waiting for.
 
 ## Steps
 
-### S1 — The role-level record
+### S1 — The type-level record
 
-The state widening of § 12.9. A per-role record holding the three horizons, the accumulation
+The state widening of § 12.9. A per-type record holding the three horizons, the accumulation
 property, whether a declared vouching is required, and progress (`idle`, `backfilling`,
-`caughtUp`, `boundedBy`). Keyed by the **role token** the file name carries, so it covers domains,
+`caughtUp`, `boundedBy`). Keyed by the **type token** the file name carries, so it covers domains,
 standalone indices and block types with one key — the four indices name no domain.
 
-Defaults reproduce today's behaviour exactly: core roles produce in full, hold at `prune`, and
+Defaults reproduce today's behaviour exactly: core types produce in full, hold at `prune`, and
 advertise what they hold.
 
-- **Red**: a role the node holds and does not advertise is absent from the published manifest.
+- **Red**: a type the node holds and does not advertise is absent from the published manifest.
 - **Exit**: core behaviour unchanged across the existing suites.
 - **Claims**: the disposition rules, `one_window_is_a_legal_disposition`,
   `a_file_count_cannot_tell_idle_from_backfilling`, `bounded_is_not_caught_up`.
@@ -77,7 +77,7 @@ unclaimed. `hold` waits on S4, which is where `prune` becomes the horizon's sour
 
 ### S2 — The read answer
 
-A read of a role the node does not hold must not return "no value" with a nil error. A sentinel
+A read of a type the node does not hold must not return "no value" with a nil error. A sentinel
 error rather than a third return value: the signature already carries an error, and 202 call sites
 do not need to change to learn one more fact. Callers that ignore it get a loud failure instead of
 a silently wrong answer.
@@ -92,12 +92,12 @@ relies on the quiet behaviour; check it rather than assume.
 
 **Landed** as `f8a49249ec`. The conversion view was not the caller that mattered: the write
 prologue was. `Enabled=false` discards a domain at flush rather than at the memory batch, so a
-write to an unheld role still serves in-batch readers, and the get-before-put had to resolve the
+write to an unheld type still serves in-batch readers, and the get-before-put had to resolve the
 sentinel as "no previous value" instead of refusing. See TODO 1.
 
 ### S3 — The advertise gate and the declared attestation
 
-`GenerateV2` consults the role record instead of emitting whatever carries a torrent hash, and the
+`GenerateV2` consults the type record instead of emitting whatever carries a torrent hash, and the
 terminal lifecycle state's two meanings separate into readable-here and publishable-to-peers,
 collapsing for core. Entries carry the attestation state, with `undeclared` a distinct value. The
 publish half checks the grant.
@@ -107,7 +107,7 @@ publish half checks the grant.
   `a_private_holding_still_reads`, the attestation rules, `revocation_leaves_the_holding`.
 
 **Landed (attestation half):** `Attestation` with `undeclared` as the zero value, so a manifest
-predating the field declares nothing rather than a vouching; `RoleDisposition.Accepts` for a
+predating the field declares nothing rather than a vouching; `TypeDisposition.Accepts` for a
 consumer holding the bytes and `VouchingSatisfied` for a planner that has not fetched them;
 `ContentDeclaration` carried by the three content sections; `ChainTomlV2.RefuseUnattested` wired
 into `CanonicalValidator`, after the vote is counted - canonicality is what the swarm says about a
@@ -143,7 +143,7 @@ quarantined. Tightening the publish filter while that is open hardens a path tha
 exit.
 
 The terminal state does not want splitting. A lifecycle state is a forward ratchet per file -
-`AdvanceTo` refuses to go backward - while an advertise horizon is reversible policy per role,
+`AdvanceTo` refuses to go backward - while an advertise horizon is reversible policy per type,
 raised and lowered by configuration or by a grant being revoked. Modelling reversible policy as a
 monotone state would be wrong. The two meanings separate as a composition instead: the state says
 the file is good, the horizon says whether it is offered. What remains is the name, which still
@@ -166,9 +166,9 @@ is the range a node configuring a block-expressed horizon has by construction.
 
 The migration-afterwards set, and the reason any of this is in release 1: `auxiliary` out of
 `ChainTomlV2`, an extension's files in their own document named by the capability segment, and
-`/snapshot/advertise/<role>` and `/snapshot/attest/<role>` reserved as narrowings. The segment is
-the role token the file name already carries, so there is no extension vocabulary to define and no
-mapping to maintain; a parent segment is available if roles ever need grouping. Free while v2 has
+`/snapshot/advertise/<type>` and `/snapshot/attest/<type>` reserved as narrowings. The segment is
+the type token the file name already carries, so there is no extension vocabulary to define and no
+mapping to maintain; a parent segment is available if types ever need grouping. Free while v2 has
 not shipped; afterwards it needs the breaking-format quorum `MAPPING.md` records as absent.
 
 Format-only, so it carries little soak risk — nothing writes `auxiliary` today.
@@ -179,7 +179,7 @@ untyped value, so the manifest-wide strict decode never sees it. Re-keying the c
 moment to remove that duplication rather than extend it.
 
 **Landed (carriage split):** `auxiliary` is out of `ChainTomlV2`, and an extension's files travel in
-`chain.ext.<role>.<enr-fp>.<genID>.toml` — `ExtensionToml`, carrying the role token the file names
+`chain.ext.<type>.<enr-fp>.<genID>.toml` — `ExtensionToml`, carrying the type token the file names
 already use, so there is still no extension vocabulary and no mapping. The premise was checked by
 experiment rather than taken from the comment: `ParseV2` on an unknown section returns
 `unknown field(s)` and a nil manifest, so a section genuinely cannot be an extension point, and
@@ -190,6 +190,20 @@ already made: extension says who processes the data, auxiliary says how long it 
 Deliberately **unwired** — nothing produces or reads an extension document yet, and the producer
 arrives with the worked examples in S7.
 
+**Landed (grant narrowings):** `CommandAdvertiseType` and `CommandAttestType` narrow the two grants
+to one type, in the idiom `/snapshot/attest` already uses for a content hash. `CommandCovers` needed
+no change, which is what the model predicted: the unnarrowed grant confers every extension, an
+extension grant confers nothing wider, and two types are siblings — all three now pinned as rules
+and tested against the real matcher.
+
+**Noted, not fixed — `snapshotauth.CapAuxServe`.** It is the replaced reading, a second capability
+namespace for auxiliary data, and the right it pins is that serving an extension's bytes differs
+from serving chain bytes. Retiring it needs that right expressed as a narrowing, and there is no
+`/snapshot/serve` command to narrow: serving lives in the colon-namespaced capability vocabulary
+while the narrowings live in the path vocabulary. **The rule to hand on is how those two
+vocabularies relate** — until it is settled, removing `CapAuxServe` would leave the property
+unexpressed rather than better expressed.
+
 **Not landed:** the window. A document declaring a complete coverage list with a 30-day horizon is a
 different offer from the same list with no expiry, and `ExtensionToml` cannot yet say which it is.
 Also not landed: the grant narrowings reserved as capability segments, and the three-place field
@@ -198,10 +212,10 @@ remove rather than extend.
 
 ### S6 — The conformance suite
 
-The automation: one table-driven suite parameterised by a role descriptor, so registering a type
-earns its tests rather than having them written. Per role it asserts the lifecycle reaches a
+The automation: one table-driven suite parameterised by a type descriptor, so registering a type
+earns its tests rather than having them written. Per type it asserts the lifecycle reaches a
 terminal state, the carriage round-trips, the advertise gate withholds, the horizons contain one
-another, the read answer is `unreadable` when not held, and the role survives an unwind.
+another, the read answer is `unreadable` when not held, and the type survives an unwind.
 
 This comes before the worked examples, so that they are tested by it rather than beside it.
 
@@ -219,7 +233,7 @@ operation. The four indices are absent from `AllDomains` and explicitly excluded
 today, and false the moment S9 queries them. So their lifecycle is unwritten rather than wrong, and
 this is where it gets written.
 
-- **Exit**: both roles survive the soak's unwind modes, deep cases included.
+- **Exit**: both types survive the soak's unwind modes, deep cases included.
 
 ### S9 — One Otto operation end to end
 
@@ -238,16 +252,16 @@ holds as a statement of intended behaviour whether or not any code satisfies it 
 here is a **requirement the other track can be pointed at**, not just a deferral. The spec reaching
 the code late is a property of the process, not a gap in it.
 
-1. **A write to an unheld role still lands in the memory batch, and the write prologue reads an
+1. **A write to an unheld type still lands in the memory batch, and the write prologue reads an
    unreadable answer as "no previous value".** `SharedDomains.resolvePrevVal` handles
    `kv.ErrDomainUnreadable` locally instead of refusing the write.
    - **Rule not met**: `Lookup.readAnswer` — a disposition that does not hold answers
-     `unreadable`, and nothing downstream of that answer may proceed as though the role were held.
-   - **Why**: the decision "is this role held" sits on the storage side while the write originates
+     `unreadable`, and nothing downstream of that answer may proceed as though the type were held.
+   - **Why**: the decision "is this type held" sits on the storage side while the write originates
      on the execution side, and no predicate crosses that boundary.
    - **Where it belongs**: the internal node composition review, which is refining exactly that
      boundary. The rule is its scope input: a held/unheld predicate the write side can ask, or a
-     write path that does not reach an unheld role at all.
+     write path that does not reach an unheld type at all.
    - **Cost of leaving it**: none past the batch — the write is discarded at flush either way.
 
 ## Scope boundaries
@@ -256,7 +270,7 @@ the code late is a property of the process, not a gap in it.
   for core files. The mechanism communicates the state; it does not define the check.
 - **Managing need** is Otto's product area. This provides the interface and the two examples.
 - **Core files are not made pluggable.** Produce is implicit there and the horizons coincide. The
-  auxiliary roles are the in-tree instance of the pluggable path, which is why they matter.
+  auxiliary types are the in-tree instance of the pluggable path, which is why they matter.
 - **The bounded-availability window is not exercised.** Neither worked example has an expiry, so
   § 12.8 ships tested only by the first extension that actually has one.
 
