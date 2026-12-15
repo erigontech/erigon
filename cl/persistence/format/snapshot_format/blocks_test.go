@@ -20,6 +20,7 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/binary"
+	"encoding/json"
 	"testing"
 	"testing/iotest"
 
@@ -119,6 +120,30 @@ func TestBlockSnapshotEncoding(t *testing.T) {
 			require.Equal(t, bHash, blk.Block.Body.ExecutionPayload.BlockHash)
 		}
 		require.Equal(t, hash3, hash2)
+	}
+}
+
+func TestSnapshotBlockJSONBeforeBellatrix(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			var buf bytes.Buffer
+			_, err := snapshot_format.WriteBlockForSnapshot(&buf, cltypes.NewSignedBeaconBlock(cfg, version), nil)
+			require.NoError(t, err)
+			block, err := snapshot_format.ReadBlockFromSnapshot(&buf, nil, cfg)
+			require.NoError(t, err)
+
+			data, err := json.Marshal(block.Block.Body)
+			require.NoError(t, err)
+			var body map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(data, &body))
+			require.Contains(t, body, "eth1_data")
+			for _, field := range []string{"execution_payload", "bls_to_execution_changes", "blob_kzg_commitments"} {
+				if _, ok := body[field]; ok {
+					t.Errorf("unexpected field %s", field)
+				}
+			}
+		})
 	}
 }
 
