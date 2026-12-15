@@ -552,7 +552,43 @@ func (sd *TemporalMemBatch) IteratePrefix(domain kv.Domain, prefix []byte, roTx 
 		sd.rlockDomain(domain)
 		defer sd.runlockDomain(domain)
 	}
+	return sd.iteratePrefix(domain, prefix, roTx, ramIter, it)
+}
 
+// IteratePrefixOver is IteratePrefix over storage, with the uncommitted writes of parent between this batch and roTx.
+func (sd *TemporalMemBatch) IteratePrefixOver(parent kv.TemporalMemBatch, prefix []byte, roTx kv.Tx, it func(k []byte, v []byte) (cont bool, err error)) error {
+	p, ok := parent.(*TemporalMemBatch)
+	if !ok {
+		return fmt.Errorf("IteratePrefixOver: unsupported parent batch %T", parent)
+	}
+	layers := &btree2.Map[string, []dataWithTxNum]{}
+	p.rlockDomain(kv.StorageDomain)
+	p.copyStoragePrefix(prefix, layers)
+	p.runlockDomain(kv.StorageDomain)
+
+	sd.rlockDomain(kv.StorageDomain)
+	defer sd.runlockDomain(kv.StorageDomain)
+	sd.copyStoragePrefix(prefix, layers)
+	return sd.iteratePrefix(kv.StorageDomain, prefix, roTx, layers.Iter(), it)
+}
+
+// copyStoragePrefix requires the storage domain's read locks to be held.
+func (sd *TemporalMemBatch) copyStoragePrefix(prefix []byte, to *btree2.Map[string, []dataWithTxNum]) {
+	shards := sd.storage[:]
+	if len(prefix) >= length.Addr {
+		i := shardIndex(kv.StorageDomain, common.ToStringZeroCopy(prefix))
+		shards = shards[i : i+1]
+	}
+	for i := range shards {
+		iter := shards[i].Iter()
+		for ok := iter.Seek(string(prefix)); ok && strings.HasPrefix(iter.Key(), string(prefix)); ok = iter.Next() {
+			to.Set(iter.Key(), iter.Value())
+		}
+	}
+}
+
+// iteratePrefix requires the domain's read locks to be held for the shards that prefix can reach.
+func (sd *TemporalMemBatch) iteratePrefix(domain kv.Domain, prefix []byte, roTx kv.Tx, ramIter btree2.MapIter[string, []dataWithTxNum], it func(k []byte, v []byte) (cont bool, err error)) error {
 	// Wrap the callback to respect sd.unwindChangeset: when iterating the
 	// underlying tx + ramIter, the chain DB may still hold values written by
 	// blocks that were unwound in-memory but committed earlier. Without this

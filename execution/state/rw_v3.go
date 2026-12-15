@@ -760,7 +760,7 @@ func assertNoCommittedStorage(domains *execctx.SharedDomains, roTx kv.TemporalTx
 	if !dbg.AssertEnabled {
 		return nil
 	}
-	// IteratePrefix does not resolve through sd.parent (the account probe does),
+	// IteratePrefix and the account probe can resolve parent state differently,
 	// so re-read each hit the way the probe reads or a parent-deleted address
 	// trips the assert. The re-reads must follow the walk: IteratePrefix holds the
 	// domain RLock across its callback and GetLatest retakes it, deadlocking

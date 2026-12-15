@@ -868,8 +868,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 				return nil, nil, fmt.Errorf("updateForkChoice: begin rw after hasMore: %w", err)
 			}
 			defer commitRwTx.Rollback() // idempotent after a successful Commit
-			// The committed sd is spent; RunLoop closes it and continues on the
-			// fresh SD built below (no reuse).
+			// The committed sd is spent; RunLoop continues on the fresh SD built below (no reuse).
 			if err := sd.Commit(ctx, commitRwTx, func(kv.RwTx) error {
 				e.observeStateTransition(ctx, StateTransitionFCUCatchupCommitReady)
 				return nil
@@ -910,6 +909,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 					return nil, nil, fmt.Errorf("updateForkChoice: re-flush overlay after hasMore: %w", err)
 				}
 			}
+			sd.Close()
 			return newTx, freshSD, nil
 		},
 	})

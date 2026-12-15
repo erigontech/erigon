@@ -170,3 +170,47 @@ func TestStartupDropsTheBatchWhenPruneFails(t *testing.T) {
 	require.Equal(t, uint64(1), o.committedBatch(t))
 	require.Equal(t, []uint64{1}, o.pendingChanges())
 }
+
+func TestStartupBatchExecutesWhileThePreviousOneCommits(t *testing.T) {
+	const last = 5
+	o := newOverlapTest(t, last, func(o *overlapTest, batch uint64) error {
+		if batch == 3 {
+			require.Equal(t, uint64(1), o.committedBatch(t), "batch 2 must still be uncommitted")
+			o.db.gate <- nil
+		}
+		return nil
+	})
+	require.NoError(t, o.run())
+	require.Equal(t, uint64(last), o.committedBatch(t))
+	require.Equal(t, last, o.db.writes, "one write transaction per batch")
+}
+
+func TestStartupKeepsTheBatchInCommitWhenTheNextOneFails(t *testing.T) {
+	stageErr := errors.New("batch failed")
+	o := newOverlapTest(t, 5, func(o *overlapTest, batch uint64) error {
+		if batch == 3 {
+			o.db.gate <- nil
+			return stageErr
+		}
+		return nil
+	})
+	require.ErrorIs(t, o.run(), stageErr)
+	require.Equal(t, uint64(2), o.committedBatch(t))
+	require.Equal(t, []uint64{1, 2}, o.pendingChanges())
+}
+
+func TestStartupDropsTheNextBatchWhenACommitFails(t *testing.T) {
+	commitErr := errors.New("commit failed")
+	for _, nextBatchErr := range []error{nil, errors.New("batch failed")} {
+		o := newOverlapTest(t, 5, func(o *overlapTest, batch uint64) error {
+			if batch == 3 {
+				o.db.gate <- commitErr
+				return nextBatchErr
+			}
+			return nil
+		})
+		require.ErrorIs(t, o.run(), commitErr)
+		require.Equal(t, uint64(1), o.committedBatch(t))
+		require.Equal(t, []uint64{1}, o.pendingChanges())
+	}
+}

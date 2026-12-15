@@ -27,6 +27,7 @@ type sharedDomainOptions struct {
 	localCacheUnwind     bool
 	mem                  kv.TemporalMemBatch
 	paraTrieDB           kv.TemporalRoDB
+	parent               *SharedDomains
 }
 
 // SharedDomainOption configures NewSharedDomains.
@@ -76,6 +77,12 @@ func WithSequentialCommitment() SharedDomainOption {
 			o.trieCfg.Variant = commitment.VariantHexPatriciaTrie
 		}
 	}
+}
+
+// WithParent continues from parent, a finished batch that is not committed yet. The parent must commit before this
+// batch does, must stay open until this batch is done, and may commit while this batch runs.
+func WithParent(parent *SharedDomains) SharedDomainOption {
+	return func(o *sharedDomainOptions) { o.parent = parent }
 }
 
 // WithLocalCacheUnwind defers shared-cache invalidation until adoption or commit.
