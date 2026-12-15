@@ -3049,6 +3049,44 @@ func TestSharedDomain_InMemStorageWipeReadsNoStoredBranches(t *testing.T) {
 	require.Equal(t, storageRoot(t, addr, acc, nil), root)
 }
 
+func TestSharedDomain_InMemStorageWipeAfterADeferredCommitment(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	addr := common.HexToAddress("0x0000000000000000000000000000000000000005")
+	acc := accounts.SerialiseV3(&accounts.Account{Nonce: 1, Balance: *uint256.NewInt(100)})
+
+	rwTx, newDomains := wipeTestDomains(t)
+	base := newDomains()
+	require.NoError(t, base.DomainPut(kv.AccountsDomain, rwTx, addr[:], acc, 1, nil))
+	for i := range 1000 {
+		slot := common.Hash{30: byte(i >> 8), 31: byte(i)}
+		require.NoError(t, base.DomainPut(kv.StorageDomain, rwTx, composite(addr[:], slot[:]), []byte{1}, 1, nil))
+	}
+	_, err := base.ComputeCommitment(t.Context(), rwTx, true, 1, 1, "", nil)
+	require.NoError(t, err)
+	require.NoError(t, base.Flush(t.Context(), rwTx))
+	base.Close()
+
+	domains := newDomains()
+	require.NoError(t, domains.EnableInMemStorageWipes())
+	domains.SetDeferCommitmentUpdates(true)
+	changed := common.Hash{31: 7}
+	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, composite(addr[:], changed[:]), []byte{2}, 2, nil))
+	_, err = domains.ComputeCommitment(t.Context(), rwTx, false, 2, 2, "", nil)
+	require.NoError(t, err)
+
+	reads := 0
+	domains.GetCommitmentContext().SetStateReader(storageBranchReads{
+		StateReader: commitmentdb.NewLatestStateReader(rwTx, domains, commitmentdb.LatestStateReaderOptions{}),
+		prefix:      v3.StorageNodeKey(crypto.Keccak256Hash(addr[:]), nil, nil)[:1+length.Hash],
+		reads:       &reads,
+	})
+	require.NoError(t, domains.DomainDelPrefix(kv.StorageDomain, rwTx, addr[:], 3))
+	root, err := domains.ComputeCommitment(t.Context(), rwTx, false, 3, 3, "", nil)
+	require.NoError(t, err)
+	require.LessOrEqual(t, reads, 1, "storage branch records read for a wiped account")
+	require.Equal(t, storageRoot(t, addr, acc, nil), root)
+}
+
 func TestSharedDomain_InMemStorageWipeOfAPartlyStoredTrie(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(true))
 	addr := common.HexToAddress("0x0000000000000000000000000000000000000005")
