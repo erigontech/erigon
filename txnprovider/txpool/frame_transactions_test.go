@@ -804,14 +804,14 @@ func TestFramePoolAccountNonceConflictsWithAuthorization(t *testing.T) {
 	reasons, err := pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-	reservation := pool.auths[AuthAndNonce{frameSender, 0}]
+	reservation := authHolder(t, pool, AuthAndNonce{frameSender, 0})
 	require.NotNil(t, reservation)
 	txns = TxnSlots{}
 	txns.Append(framePoolSlot(t, frameSender, 1, 2), frameSender[:], true)
 	reasons, err = pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrAuthorityReserved}, reasons)
-	require.Same(t, reservation, pool.auths[AuthAndNonce{frameSender, 0}])
+	require.Same(t, reservation, authHolder(t, pool, AuthAndNonce{frameSender, 0}))
 }
 
 func TestFramePoolValidationErrorIsolated(t *testing.T) {
@@ -1374,7 +1374,7 @@ func TestAdmissionPreparesDeferredBlobAndSetCodeAfterStateChange(t *testing.T) {
 	reasons, err := pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
-	owner := pool.auths[AuthAndNonce{crypto.PubkeyToAddress(key.PublicKey), auth.Nonce}]
+	owner := authHolder(t, pool, AuthAndNonce{crypto.PubkeyToAddress(key.PublicKey), auth.Nonce})
 	require.NotNil(t, owner, "the recovered signer and nonce must be reserved")
 	require.Same(t, setCode, owner.TxnSlot)
 	for _, hash := range blob.GetBlobHashes() {

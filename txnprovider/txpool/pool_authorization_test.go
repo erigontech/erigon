@@ -277,7 +277,7 @@ func TestRejectedUnwindKeepsAuthorityReservation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 	reservation := AuthAndNonce{authority, 0}
-	owner := pool.auths[reservation]
+	owner := authHolder(t, pool, reservation)
 	require.NotNil(t, owner)
 
 	rejected := newTestSetCodeTxnSlot(1, 0, 1, 2, 100_000)
@@ -294,7 +294,7 @@ func TestRejectedUnwindKeepsAuthorityReservation(t *testing.T) {
 		}},
 	}
 	require.NoError(t, pool.OnNewBlock(ctx, change, unwind, TxnSlots{}, TxnSlots{}))
-	require.Same(t, owner, pool.auths[reservation])
+	require.Same(t, owner, authHolder(t, pool, reservation))
 	require.Equal(t, pooled.AuthAndNonces, rejected.AuthAndNonces)
 	dbTx, err := db.BeginRo(ctx)
 	require.NoError(t, err)
@@ -410,7 +410,7 @@ func TestSetCodeAuthorizationChainIDs(t *testing.T) {
 	require.Equal(t, expected, txn.AuthAndNonces)
 	require.Len(t, pool.auths, len(expected))
 	for _, a := range expected {
-		require.Same(t, pool.byHash[string(txn.IDHash[:])], pool.auths[a])
+		require.Same(t, pool.byHash[string(txn.IDHash[:])], authHolder(t, pool, a))
 	}
 }
 
@@ -502,7 +502,7 @@ func TestRemoteAuthorizationRecoveryKeepsQueueOnError(t *testing.T) {
 
 	require.NoError(t, pool.processRemoteTxns(ctx))
 	require.Contains(t, pool.byHash, string(txn.IDHash[:]))
-	require.Same(t, pool.byHash[string(txn.IDHash[:])], pool.auths[txn.AuthAndNonces[0]])
+	require.Same(t, pool.byHash[string(txn.IDHash[:])], authHolder(t, pool, txn.AuthAndNonces[0]))
 	require.Empty(t, pool.unprocessedRemoteTxns.Txns)
 	require.Empty(t, pool.unprocessedRemoteTxns.Senders)
 	require.Empty(t, pool.unprocessedRemoteTxns.IsLocal)
@@ -560,6 +560,15 @@ func TestAuthorizationRecoveryIsCached(t *testing.T) {
 			require.Equal(t, 1, probe.reads, "authorization recovery must not repeat for the same transaction")
 		})
 	}
+}
+
+func authHolder(t *testing.T, pool *TxPool, a AuthAndNonce) *metaTxn {
+	t.Helper()
+	require.LessOrEqual(t, len(pool.auths[a]), 1)
+	for mt := range pool.auths[a] {
+		return mt
+	}
+	return nil
 }
 
 var testRetiredKeyCode = types.AddressToDisabledDelegation(accounts.InternAddress(common.Address{19: 0x42}))
@@ -669,6 +678,36 @@ func TestAuthorityReservationFollowsReorgOfKeyRetirement(t *testing.T) {
 }
 
 func TestDiscardKeepsAuthorizationOfAnotherTransaction(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		replaceNewer   bool
+		replacementTip uint64
+	}{
+		{name: "older holder leaves", replacementTip: 2},
+		{name: "newer holder leaves", replaceNewer: true, replacementTip: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, pool, sender := framePoolEnv(t)
+			other := common.Address{3}
+			announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, other, 0, nil)
+			auth, authority := newTestAuthorization(t, pool, 0)
+			announceAccountState(t, pool, 2, remoteproto.Direction_FORWARD, authority, 0, testRetiredKeyCode)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 1, auth))
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, other, 2, auth))
+
+			leaving := sender
+			if tc.replaceNewer {
+				leaving = other
+			}
+			replacementAuth, _ := newTestAuthorization(t, pool, 0)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, leaving, tc.replacementTip, replacementAuth))
+			announceAccountState(t, pool, 1, remoteproto.Direction_UNWIND, authority, 0, nil)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrAuthorityReserved}, submitFrame(t, pool, authority, 1))
+		})
+	}
+}
+
+func TestReplacementKeepsAuthorizationSharedWithAnotherTransaction(t *testing.T) {
 	_, pool, sender := framePoolEnv(t)
 	other := common.Address{3}
 	announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, other, 0, nil)
@@ -677,8 +716,7 @@ func TestDiscardKeepsAuthorizationOfAnotherTransaction(t *testing.T) {
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 1, auth))
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, other, 2, auth))
 
-	replacementAuth, _ := newTestAuthorization(t, pool, 0)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 2, replacementAuth))
 	announceAccountState(t, pool, 1, remoteproto.Direction_UNWIND, authority, 0, nil)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrAuthorityReserved}, submitFrame(t, pool, authority, 1))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 3, auth),
+		"a replacement may keep an authorization of the transaction it replaces")
 }
