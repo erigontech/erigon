@@ -730,13 +730,13 @@ func (t *Updates) Untouch(plainKey string) bool {
 	return ok
 }
 
-// UntouchStorage removes the pending storage keys of address and keeps its account key.
-func (t *Updates) UntouchStorage(address string) {
+// UntouchStorage removes the pending storage keys for which drop returns true.
+func (t *Updates) UntouchStorage(drop func(plainKey string) bool) {
 	if t.mode != ModeCollect {
 		return
 	}
 	for k := range t.treeIdx {
-		if len(k) > len(address) && strings.HasPrefix(k, address) {
+		if len(k) == length.Addr+length.Hash && drop(k) {
 			delete(t.treeIdx, k)
 		}
 	}
