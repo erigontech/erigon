@@ -1198,6 +1198,9 @@ func (d *Downloader) addTorrentForPreverifiedSnapshot(
 		keptLocal = err == nil
 		return
 	}
+	if err = checkSnapshotFilePath(d.snapDir(), d.filePathForName(name)); err != nil {
+		return
+	}
 	t, isNew, err := d.addTorrent(name, preverifiedInfoHash)
 	if err != nil {
 		return

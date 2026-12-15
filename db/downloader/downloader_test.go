@@ -284,6 +284,42 @@ func TestDownloadSnapshotsResumesThroughSymlinkedDir(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(outside, "v1.1-accounts.0-32.kv.part"))
 }
 
+func TestDownloadSnapshotsRefusesNonRegularSnapshotPaths(t *testing.T) {
+	const file = "v1.1-accounts.0-32.kv"
+	const name = "domain/" + file
+	data := bytes.Repeat([]byte{0xcd}, 3*downloadercfg.DefaultPieceSize+1)
+	src := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "domain"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(src, name), data, 0o644))
+	_, err := BuildTorrentIfNeed(t.Context(), name, src, NewAtomicTorrentFS(src))
+	require.NoError(t, err)
+	torrentBytes, err := os.ReadFile(filepath.Join(src, name+".torrent"))
+	require.NoError(t, err)
+	mi, err := metainfo.Load(bytes.NewReader(torrentBytes))
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, domain string)
+	}{
+		{"file symlink", func(t *testing.T, domain string) {
+			require.NoError(t, os.Symlink(filepath.Join(src, name), filepath.Join(domain, file)))
+		}},
+		{"directory at part path", func(t *testing.T, domain string) {
+			require.NoError(t, os.Mkdir(filepath.Join(domain, file+".part"), 0o755))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newDownloaderTest(t)
+			require.NoError(t, os.WriteFile(filepath.Join(test.dirs.SnapDomain, file+".torrent"), torrentBytes, 0o644))
+			tc.setup(t, test.dirs.SnapDomain)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			err := test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: name, InfoHash: mi.HashInfoBytes()}}, "test")
+			require.ErrorContains(t, err, "not a regular file")
+		})
+	}
+}
+
 func TestChangeInfoHashOfSameFile(t *testing.T) {
 	ctx := t.Context()
 	require := require.New(t)
