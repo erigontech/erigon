@@ -229,6 +229,9 @@ func (w *Warmuper) warmupKey(trieCtx PatriciaContext, hashedKey []byte, startDep
 		pos++
 
 		fields := branch.CellFields(fieldBits)
+		if fields&^knownCellFields != 0 {
+			return
+		}
 		extLen := 0
 		if fields&branch.FieldExtension != 0 {
 			if l, n := binary.Uvarint(branchData[pos:]); n > 0 {

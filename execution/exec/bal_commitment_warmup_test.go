@@ -901,6 +901,18 @@ func TestBranchPrefetchReadsSplitLeafValues(t *testing.T) {
 		require.Equal(t, 0, db.totalLeafReads())
 	})
 
+	t.Run("selected cell with an unknown field bit stops the walk", func(t *testing.T) {
+		root := encodeTestBranch(map[int]branch.BranchCell{0x5: {Hash: fullStateHash}})
+		root[4] |= 0x20
+		db := &leafPrefetchRecordingDB{branches: map[string][]byte{rootPrefix: root, childPrefix: childBranch}, reads: map[leafValueReadKey]int{}}
+		prefetch := StartBranchPrefetch(t.Context(), db, 1)
+		prefetch.WarmKey(keyAt(0x5, 0x9, 0x1), 0, 0)
+		require.NoError(t, prefetch.WaitBufferFree(0))
+		prefetch.CloseAndWait()
+
+		require.Equal(t, 0, db.totalLeafReads())
+	})
+
 	t.Run("cell with a truncated trailing field reads nothing", func(t *testing.T) {
 		full := encodeTestBranch(map[int]branch.BranchCell{0x0: {AccountAddr: otherAcc[:], StateHash: fullStateHash}})
 		truncated := full[:len(full)-3]
