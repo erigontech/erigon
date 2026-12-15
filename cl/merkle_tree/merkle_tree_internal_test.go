@@ -20,8 +20,7 @@ func testLeaf(idx int, out []byte) {
 }
 
 func atLimitBytes(limit uint64, i int) int {
-	width := uint64(1) << (i + 1)
-	return int((limit+width-1)/width) * length.Hash
+	return ceil(int(limit), 2<<i) * length.Hash
 }
 
 func referenceRoot(t *testing.T, count int, limit uint64) common.Hash {
@@ -178,21 +177,17 @@ func TestMerkleTreeCopyIntoFreshIsExact(t *testing.T) {
 	}
 }
 
-func dirtyTrackingBytes(m *MerkleTree) int {
-	return cap(m.dirtyLeaves) * 8
-}
-
 func TestMerkleTreeDirtyTrackingUsesOneBitPerLeaf(t *testing.T) {
 	limit := uint64(1 << 20)
 	for _, n := range []int{1, 63, 64, 65, 200, 256, 8192} {
-		require.Equal(t, (n+63)/64*8, dirtyTrackingBytes(newTestTree(n, 12, &limit)), "n %d", n)
+		require.Equal(t, (n+63)/64, cap(newTestTree(n, 12, &limit).dirtyLeaves), "n %d", n)
 	}
 
 	tree := newTestTree(64, 12, &limit)
 	tree.AppendLeaf()
-	require.Equal(t, 16, dirtyTrackingBytes(tree))
+	require.Equal(t, 2, cap(tree.dirtyLeaves))
 
 	var dst MerkleTree
 	newTestTree(200, 12, &limit).CopyInto(&dst)
-	require.Equal(t, 32, dirtyTrackingBytes(&dst))
+	require.Equal(t, 4, cap(dst.dirtyLeaves))
 }

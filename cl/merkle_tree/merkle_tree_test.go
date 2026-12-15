@@ -370,22 +370,21 @@ func TestMerkleTreeGrowthAndCopyMatchFlatRoot(t *testing.T) {
 								dst.ComputeRoot()
 							}
 							srcLeaves := src.clone()
-							srcTree := tree
-							srcTree.SetComputeLeafFn(srcLeaves.compute)
-							srcTree.CopyInto(dst)
+							tree.SetComputeLeafFn(srcLeaves.compute)
+							tree.CopyInto(dst)
 
 							dstLeaves := srcLeaves.clone()
 							dst.SetComputeLeafFn(dstLeaves.compute)
 							srcLeaves.chunks[0][2] ^= 1
-							srcTree.MarkLeafAsDirty(0)
+							tree.MarkLeafAsDirty(0)
 							dstLeaves.chunks[len(dstLeaves.chunks)-1][3] ^= 1
 							dst.MarkLeafAsDirty(len(dstLeaves.chunks) - 1)
-							require.Equal(t, srcLeaves.root(t, limit, base), srcTree.ComputeRoot(), name)
+							require.Equal(t, srcLeaves.root(t, limit, base), tree.ComputeRoot(), name)
 							require.Equal(t, dstLeaves.root(t, limit, base), dst.ComputeRoot(), name)
 
 							srcLeaves.chunks[0][2] ^= 1
-							srcTree.MarkLeafAsDirty(0)
-							require.Equal(t, src.root(t, limit, base), srcTree.ComputeRoot(), name)
+							tree.MarkLeafAsDirty(0)
+							require.Equal(t, src.root(t, limit, base), tree.ComputeRoot(), name)
 						}
 					})
 				}
@@ -441,7 +440,7 @@ func TestMerkleTreeCopyIntoKeepsPendingDirtyLeaves(t *testing.T) {
 	require.Equal(t, dstLeaves.root(t, limit, 0), dst.ComputeRoot())
 }
 
-func TestMerkleTreeCopyIntoReusedDestinationFromUncomputedSource(t *testing.T) {
+func TestMerkleTreeCopyIntoReusedDestinationBeforeFirstRoot(t *testing.T) {
 	const count, limit = 256, 256
 	for _, markBeforeCopy := range []bool{true, false} {
 		t.Run(fmt.Sprintf("markBeforeCopy=%v", markBeforeCopy), func(t *testing.T) {
@@ -561,7 +560,7 @@ func TestMerkleTreeMarkBeforeFirstRoot(t *testing.T) {
 		{"limit256_1", 256, new(uint64(256)), 1},
 		{"limit256_128", 256, new(uint64(256)), 128},
 		{"limit2pow20_199", 200, new(uint64(1 << 20)), 199},
-		{"nolimit_255", 256, nil, 255},
+		{"without_limit_255", 256, nil, 255},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &testLeaves{chunks: progressiveTestChunks(tc.count)}
@@ -569,6 +568,10 @@ func TestMerkleTreeMarkBeforeFirstRoot(t *testing.T) {
 			tree.Initialize(tc.count, 8, src.compute, tc.limit)
 			src.chunks[tc.marked][1] ^= 0x5A
 			tree.MarkLeafAsDirty(tc.marked)
+			if tc.limit == nil || uint64(tc.count) < *tc.limit {
+				src.chunks = append(src.chunks, [32]byte{0xA5, byte(tc.count)})
+				tree.AppendLeaf()
+			}
 
 			var want common.Hash
 			if tc.limit == nil {

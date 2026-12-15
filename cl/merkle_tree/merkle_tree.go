@@ -58,11 +58,7 @@ func (m *MerkleTree) layerCapacity(layerIdx, size int) int {
 	if m.limit == nil {
 		return grown
 	}
-	shift := uint(layerIdx + 1)
-	nodes := *m.limit >> shift
-	if *m.limit&(1<<shift-1) != 0 {
-		nodes++
-	}
+	nodes := (*m.limit-1)>>(layerIdx+1) + 1
 	if nodes <= uint64(grown/length.Hash) {
 		grown = int(nodes) * length.Hash
 	}
@@ -101,8 +97,7 @@ func (m *MerkleTree) markLeafAsDirty(idx int) {
 			break
 		}
 		if m.layers[i] == nil {
-			size := layerSize * length.Hash
-			m.layers[i] = make([]byte, size, m.layerCapacity(i, size))
+			continue
 		}
 		copy(m.layers[i][(idx/currDivisor)*length.Hash:], ZeroHashes[0][:])
 		if layerSize == 1 {
