@@ -69,8 +69,17 @@ func setupSyncCommitteesServiceTest(t *testing.T, ctrl *gomock.Controller) (Sync
 	return s, syncedDataManager, ethClock
 }
 
+func syncCommitteeTestHead() *state.CachingBeaconState {
+	_, _, head := tests.GetBellatrixRandom()
+	cfg := head.BeaconConfig()
+	if err := head.SetSlot(cfg.BellatrixForkEpoch*cfg.SlotsPerEpoch + head.Slot()); err != nil {
+		panic(err)
+	}
+	return head
+}
+
 func getObjectsForSyncCommitteesServiceTest() (*state.CachingBeaconState, *SyncCommitteeMessageForGossip) {
-	_, _, state := tests.GetBellatrixRandom()
+	state := syncCommitteeTestHead()
 	br, _ := state.BlockRoot()
 	msg := &SyncCommitteeMessageForGossip{
 		SyncCommitteeMessage: &cltypes.SyncCommitteeMessage{
@@ -120,6 +129,39 @@ func TestSyncCommitteesIgnorePhase0(t *testing.T) {
 	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(uint64(0)).Return(true).AnyTimes()
 	msg := &SyncCommitteeMessageForGossip{SyncCommitteeMessage: &cltypes.SyncCommitteeMessage{}}
 	require.ErrorIs(t, s.ProcessMessage(t.Context(), new(uint64), msg), ErrIgnore)
+}
+
+func altairSyncCommitteeTestHead(t *testing.T) (*state.CachingBeaconState, eth_clock.EthereumClock) {
+	t.Helper()
+	_, _, head := tests.GetBellatrixRandom()
+	cfg := head.BeaconConfig()
+	altair := cfg.AltairForkEpoch * cfg.SlotsPerEpoch
+	head.SetVersion(clparams.AltairVersion)
+	require.NoError(t, head.SetSlot(altair))
+	clock := clockAtSlot(cfg, altair, time.Millisecond)
+	require.True(t, clock.IsSlotCurrentSlotWithMaximumClockDisparity(altair-1))
+	return head, clock
+}
+
+func TestSyncCommitteesIgnorePhase0SlotAtAltair(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	for _, mode := range []string{"batched", "immediate"} {
+		t.Run(mode, func(t *testing.T) {
+			head, clock := altairSyncCommitteeTestHead(t)
+			altair := head.Slot()
+			msg := &SyncCommitteeMessageForGossip{SyncCommitteeMessage: &cltypes.SyncCommitteeMessage{}}
+			pool := syncpoolmock.NewMockSyncContributionPool(gomock.NewController(t))
+			pool.EXPECT().AddSyncCommitteeMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+			s, synced := newSyncCommitteesServiceWithPool(t, clock, pool)
+			require.NoError(t, synced.OnOwnedHeadStateWithBlockRoot(head, common.Hash{}))
+			msg.ImmediateVerification = mode == "immediate"
+			msg.SyncCommitteeMessage.Slot = altair - 1
+			require.ErrorIs(t, s.ProcessMessage(t.Context(), new(uint64), msg), ErrIgnore)
+			msg.SyncCommitteeMessage.Slot = altair
+			require.NoError(t, s.ProcessMessage(t.Context(), new(uint64), msg))
+		})
+	}
 }
 
 func TestSyncCommitteesIgnoreVerifiedMessageWithoutCommittee(t *testing.T) {
