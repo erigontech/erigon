@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/prune"
@@ -722,4 +723,44 @@ func (c *renewingBoundsCursor) Close() {
 	c.tx.trigger("close")
 	c.Cursor.Close()
 	c.tx.boundsClosed = true
+}
+
+func TestRemoteDBMethodsNeedingDomainsReturnError(t *testing.T) {
+	// Before Byzantium, receipts carry the post-state root, which the commitment trie computes.
+	config := chain.TestChainBerlinConfig.Copy()
+	config.ByzantiumBlock, config.ConstantinopleBlock, config.PetersburgBlock, config.IstanbulBlock, config.MuirGlacierBlock, config.BerlinBlock = nil, nil, nil, nil, nil, nil
+	m, blocks := intermediateRootsTransferChain(t, config)
+	db, _ := remoteHistoryDB(t, m.DB)
+	base := NewBaseApi(nil, m.StateCache, rpcdaemonBlockReader(t, m, true), m.Engine, &rpccfg.BaseApiConfig{})
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	require.NoError(t, server.RegisterName("eth", EthAPI(newEthApiForTest(base, db, nil, nil))))
+	require.NoError(t, server.RegisterName("debug", PrivateDebugAPI(NewPrivateDebugAPI(base, db, nil, &rpccfg.DebugApiConfig{}))))
+	client := rpc.DialInProc(server, log.New())
+	t.Cleanup(func() { client.Close(); server.Stop() })
+
+	simulate := map[string]any{"blockStateCalls": []any{map[string]any{"calls": []any{map[string]any{"from": testAddr, "to": common.Address{0xaa}, "value": "0x1"}}}}}
+	for _, tc := range []struct {
+		method string
+		params []any
+	}{
+		{"eth_getProof", []any{testAddr, []string{}, "latest"}},
+		{"eth_getProof", []any{testAddr, []string{}, "0x1"}},
+		{"eth_simulateV1", []any{simulate, "latest"}},
+		{"eth_simulateV1", []any{simulate, "0x1"}},
+		{"eth_getWitness", []any{"0x2"}},
+		{"eth_getTxWitness", []any{"0x2", "0x0"}},
+		{"eth_getBlockReceipts", []any{"0x2"}},
+		{"eth_getTransactionReceipt", []any{blocks.Blocks[1].Transactions()[0].Hash()}},
+		{"debug_intermediateRoots", []any{blocks.Blocks[1].Hash()}},
+		{"debug_executionWitness", []any{"0x2"}},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			var result any
+			err := client.CallContext(t.Context(), &result, tc.method, tc.params...)
+			coded, ok := errors.AsType[rpc.Error](err)
+			require.True(t, ok, "error carries no RPC code: %v", err)
+			require.Equal(t, rpc.ErrCodeDefault, coded.ErrorCode())
+			require.Equal(t, execctx.ErrRemoteDB.Error(), coded.Error())
+		})
+	}
 }
