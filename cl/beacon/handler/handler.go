@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/das"
+	"github.com/erigontech/erigon/cl/p2p"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
@@ -212,7 +213,7 @@ type ApiHandler struct {
 
 	blockReader          freezeblocks.BeaconSnapshotReader
 	envelopeRebuilder    envelopeRebuilder
-	peerHeads            peerHeads
+	peerHeads            *p2p.PeerHeads
 	indiciesDB           kv.RwDB
 	netConfig            *clparams.NetworkConfig
 	ethClock             eth_clock.EthereumClock
@@ -306,10 +307,6 @@ type envelopeRebuilder interface {
 	Rebuild(context.Context, *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error)
 }
 
-type peerHeads interface {
-	MostPeersAheadOf(slot uint64) bool
-}
-
 func NewApiHandler(
 	logger log.Logger,
 	netConfig *clparams.NetworkConfig,
@@ -352,7 +349,7 @@ func NewApiHandler(
 	payloadAttestationService services.PayloadAttestationService,
 	proposerPreferencesService services.ProposerPreferencesService,
 	rebuilder envelopeRebuilder,
-	peerHeads peerHeads,
+	peerHeads *p2p.PeerHeads,
 ) *ApiHandler {
 	blobBundles, err := lru.New[common.Bytes48, BlobBundle]("blobs", blobBundleCacheSize(beaconChainConfig))
 	if err != nil {

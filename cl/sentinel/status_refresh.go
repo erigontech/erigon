@@ -60,7 +60,7 @@ func (s *Sentinel) refreshPeerStatuses() {
 			if s.ctx.Err() != nil {
 				return nil
 			}
-			ctx, cancel := context.WithTimeout(s.ctx, statusRefreshTimeout)
+			ctx, cancel := context.WithTimeout(network.WithNoDial(s.ctx, "status refresh"), statusRefreshTimeout)
 			defer cancel()
 			_, _ = s.handshaker.ValidatePeer(ctx, pid)
 			return nil

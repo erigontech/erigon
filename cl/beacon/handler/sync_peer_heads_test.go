@@ -22,7 +22,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	libp2ppeer "github.com/libp2p/go-libp2p/core/peer"
@@ -33,12 +32,23 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
+type outboundConn struct{ network.Conn }
+
+func (outboundConn) IsClosed() bool { return false }
+func (outboundConn) Stat() network.ConnStats {
+	return network.ConnStats{Stats: network.Stats{Direction: network.DirOutbound}}
+}
+
 type connectedPeers struct {
 	network.Network
 	peers []libp2ppeer.ID
 }
 
 func (n connectedPeers) Peers() []libp2ppeer.ID { return n.peers }
+
+func (n connectedPeers) ConnsToPeer(libp2ppeer.ID) []network.Conn {
+	return []network.Conn{outboundConn{}}
+}
 
 func (n connectedPeers) Connectedness(libp2ppeer.ID) network.Connectedness {
 	return network.Connected
@@ -52,7 +62,7 @@ func peerHeadsAt(headSlots ...uint64) *p2p.PeerHeads {
 	}
 	heads := p2p.NewPeerHeads(connectedPeers{peers: pids})
 	for i, slot := range headSlots {
-		heads.Observe(pids[i], time.Unix(1, 0), slot, true)
+		heads.Observe(pids[i], slot, true)
 	}
 	return heads
 }

@@ -17,86 +17,71 @@
 package p2p
 
 import (
+	"slices"
 	"sync"
-	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
-	ma "github.com/multiformats/go-multiaddr"
 )
 
-type peerHead struct {
-	headSlot uint64
-	sampled  bool
-	// appliedAt is the start time of the newest request whose result was applied.
-	appliedAt time.Time
-}
-
 // PeerHeads keeps the latest valid head slot each connected peer reported in a status reply.
-// A peer has an entry only while it has an open connection.
 type PeerHeads struct {
-	net   network.Network
-	mu    sync.Mutex
-	peers map[peer.ID]*peerHead
+	network.NoopNotifiee
+	net       network.Network
+	mu        sync.Mutex
+	headSlots map[peer.ID]uint64
 }
 
 func NewPeerHeads(net network.Network) *PeerHeads {
-	return &PeerHeads{net: net, peers: make(map[peer.ID]*peerHead)}
+	return &PeerHeads{net: net, headSlots: make(map[peer.ID]uint64)}
 }
 
-// Observe applies the result of a status request that started at startedAt: a valid head replaces
-// the sample, a failure deletes it. A result for a peer that is not connected, or older than the
-// last applied one, is ignored.
-func (h *PeerHeads) Observe(pid peer.ID, startedAt time.Time, headSlot uint64, ok bool) {
+// Observe applies the result of a status request: a valid head replaces the sample, a failure
+// deletes it. A result for a peer that is not connected is ignored.
+func (h *PeerHeads) Observe(pid peer.ID, headSlot uint64, ok bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.net.Connectedness(pid) != network.Connected {
+	if !ok {
+		delete(h.headSlots, pid)
 		return
 	}
-	p, found := h.peers[pid]
-	if !found {
-		p = &peerHead{}
-		h.peers[pid] = p
+	if h.net.Connectedness(pid) == network.Connected {
+		h.headSlots[pid] = headSlot
 	}
-	if startedAt.Before(p.appliedAt) {
-		return
-	}
-	p.appliedAt = startedAt
-	p.headSlot, p.sampled = headSlot, ok
 }
 
 // MostPeersAheadOf reports whether more than half of the sampled peers have a head above slot,
-// given that at least half of the connected peers are sampled.
+// given that at least half of the connected peers are sampled. Only peers we dialed count: inbound
+// peers choose us, so they could form a majority on their own.
 func (h *PeerHeads) MostPeersAheadOf(slot uint64) bool {
-	connected := 0
-	for _, pid := range h.net.Peers() {
-		if h.net.Connectedness(pid) == network.Connected {
-			connected++
-		}
-	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	sampled, ahead := 0, 0
-	for pid, p := range h.peers {
-		if !p.sampled || h.net.Connectedness(pid) != network.Connected {
+	connected, sampled, ahead := 0, 0, 0
+	for _, pid := range h.net.Peers() {
+		if !slices.ContainsFunc(h.net.ConnsToPeer(pid), isOpenOutbound) {
+			continue
+		}
+		connected++
+		headSlot, ok := h.headSlots[pid]
+		if !ok {
 			continue
 		}
 		sampled++
-		if p.headSlot > slot {
+		if headSlot > slot {
 			ahead++
 		}
 	}
 	return 2*ahead > sampled && 2*sampled >= connected
 }
 
+func isOpenOutbound(c network.Conn) bool {
+	return !c.IsClosed() && c.Stat().Direction == network.DirOutbound
+}
+
 func (h *PeerHeads) Disconnected(n network.Network, c network.Conn) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if n.Connectedness(c.RemotePeer()) != network.Connected {
-		delete(h.peers, c.RemotePeer())
+		delete(h.headSlots, c.RemotePeer())
 	}
 }
-
-func (h *PeerHeads) Connected(network.Network, network.Conn)   {}
-func (h *PeerHeads) Listen(network.Network, ma.Multiaddr)      {}
-func (h *PeerHeads) ListenClose(network.Network, ma.Multiaddr) {}

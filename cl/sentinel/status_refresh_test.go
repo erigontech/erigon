@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/cl/sentinel/handshake"
+	"github.com/erigontech/erigon/cl/sentinel/httpreqresp"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -51,6 +52,7 @@ var refreshDigest = common.Bytes4{1, 2, 3, 4}
 type refreshEnv struct {
 	s      *Sentinel
 	heads  *p2p.PeerHeads
+	clock  eth_clock.EthereumClock
 	cancel context.CancelFunc
 	peers  []peer.ID
 
@@ -89,6 +91,7 @@ func newRefreshEnv(t *testing.T, peerCount int, headSlot uint64) *refreshEnv {
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	env.cancel = cancel
+	env.clock = clock
 	env.s = &Sentinel{
 		ctx:        ctx,
 		p2p:        stubP2P{host: local, heads: heads},
@@ -237,6 +240,44 @@ func TestStatusRefreshRunsOnePassPerTickWithoutOverlap(t *testing.T) {
 
 	close(gate)
 	require.Eventually(t, func() bool { return env.calls.Load() == 48 }, 5*time.Second, time.Millisecond, "the pending tick runs one more pass")
+}
+
+func TestStatusRefreshDoesNotDialAPeerThatLeft(t *testing.T) {
+	env := newRefreshEnv(t, 0, 0)
+	local := env.s.p2p.Host()
+	env.s.handshaker = handshake.New(env.s.ctx, env.clock, &clparams.MainnetBeaconConfig, httpreqresp.NewRequestHandler(local), nil, env.heads)
+
+	gate := make(chan struct{})
+	asked := make(chan peer.ID, statusRefreshWorkers+1)
+	waiting := map[peer.ID]bool{}
+	for range statusRefreshWorkers + 1 {
+		remote, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = remote.Close() })
+		remote.SetStreamHandler(protocol.ID(communication.StatusProtocolV1), func(stream network.Stream) {
+			defer stream.Close()
+			asked <- remote.ID()
+			<-gate
+		})
+		require.NoError(t, local.Connect(t.Context(), peer.AddrInfo{ID: remote.ID(), Addrs: remote.Addrs()}))
+		waiting[remote.ID()] = true
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.s.refreshPeerStatuses()
+	}()
+	for range statusRefreshWorkers {
+		delete(waiting, <-asked)
+	}
+	require.Len(t, waiting, 1)
+	for left := range waiting {
+		require.NoError(t, local.Network().ClosePeer(left))
+		close(gate)
+		<-done
+		require.Equal(t, network.NotConnected, local.Network().Connectedness(left))
+	}
 }
 
 func TestStartRefreshesPeersConnectedBeforeIt(t *testing.T) {

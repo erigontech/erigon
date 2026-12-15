@@ -32,9 +32,9 @@ var errHeadBehindForkChoice = errors.New("served head is behind fork choice")
 // errHeadBehindPeers tells a head that most peers have moved past from a node without a head state.
 var errHeadBehindPeers = errors.New("served head is behind most peers")
 
-// syncToleranceEpochs is how far blocks imported on top of the head may reach past it before the
-// node treats itself as syncing. Only descendants of the head count, so neither a chain-wide gap
-// nor a lighter fork trips it. The head state is republished only after the stage processes a
+// syncToleranceEpochs is how far blocks imported on top of the head, or the heads most peers
+// report, may reach past it before the node treats itself as syncing. Neither is measured against
+// the clock, so a chain-wide gap does not trip it. The head state is republished only after the stage processes a
 // block, and a child of a FULL parent attaches only once that payload is applied, so a healthy head
 // can trail its descendants by a few slots; an epoch absorbs that without hiding a stuck head.
 const syncToleranceEpochs = 1

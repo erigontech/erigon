@@ -44,6 +44,13 @@ const (
 
 var headTestDigest = common.Bytes4{1, 2, 3, 4}
 
+type outboundConn struct{ network.Conn }
+
+func (outboundConn) IsClosed() bool { return false }
+func (outboundConn) Stat() network.ConnStats {
+	return network.ConnStats{Stats: network.Stats{Direction: network.DirOutbound}}
+}
+
 type connectedNetwork struct {
 	network.Network
 	connected []peer.ID
@@ -52,6 +59,10 @@ type connectedNetwork struct {
 func fakeNetwork(pids ...peer.ID) connectedNetwork { return connectedNetwork{connected: pids} }
 
 func (n connectedNetwork) Peers() []peer.ID { return n.connected }
+
+func (n connectedNetwork) ConnsToPeer(peer.ID) []network.Conn {
+	return []network.Conn{outboundConn{}}
+}
 
 func (n connectedNetwork) Connectedness(pid peer.ID) network.Connectedness {
 	if slices.Contains(n.connected, pid) {

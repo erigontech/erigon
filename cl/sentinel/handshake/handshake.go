@@ -25,7 +25,6 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
-	"time"
 
 	communication2 "github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -132,15 +131,14 @@ func (h *HandShaker) IsSet() bool {
 
 // ValidatePeer sends our status to the peer and checks its reply. The reply updates the peer's head sample.
 func (h *HandShaker) ValidatePeer(ctx context.Context, id peer.ID) (bool, error) {
-	startedAt := time.Now()
 	valid, headSlot, err := h.requestStatus(ctx, id)
-	h.peerHeads.Observe(id, startedAt, headSlot, valid && h.plausibleHead(headSlot))
+	h.peerHeads.Observe(id, headSlot, valid && h.plausibleHead(headSlot))
 	return valid, err
 }
 
 func (h *HandShaker) plausibleHead(headSlot uint64) bool {
 	currentSlot := h.ethClock.GetCurrentSlot()
-	return headSlot <= currentSlot || headSlot == currentSlot+1 && h.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(headSlot)
+	return headSlot <= currentSlot || h.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(headSlot)
 }
 
 func (h *HandShaker) requestStatus(ctx context.Context, id peer.ID) (valid bool, headSlot uint64, err error) {

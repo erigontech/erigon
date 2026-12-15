@@ -20,11 +20,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
 )
-
-var headsEpoch = time.Unix(1000, 0)
 
 func connectedHeads(pids ...peer.ID) (*PeerHeads, peersNetwork) {
 	net := peersNetwork{connected: map[peer.ID]bool{}}
@@ -38,78 +38,36 @@ func TestPeerHeadsStoreReplaceAndDelete(t *testing.T) {
 	const slot = 100
 	h, _ := connectedHeads("a")
 
-	h.Observe("a", headsEpoch, 500, true)
+	h.Observe("a", 500, true)
 	require.True(t, h.MostPeersAheadOf(slot))
 
-	h.Observe("a", headsEpoch.Add(time.Second), 50, true)
+	h.Observe("a", 50, true)
 	require.False(t, h.MostPeersAheadOf(slot), "a lower slot replaces a higher one")
 
-	h.Observe("a", headsEpoch.Add(2*time.Second), 500, true)
+	h.Observe("a", 500, true)
 	require.True(t, h.MostPeersAheadOf(slot))
-	h.Observe("a", headsEpoch.Add(3*time.Second), 0, false)
+	h.Observe("a", 0, false)
 	require.False(t, h.MostPeersAheadOf(slot), "a failed observation deletes the sample")
-}
-
-func TestPeerHeadsIgnoresAnOlderResult(t *testing.T) {
-	const slot = 100
-	t.Run("old success after new success", func(t *testing.T) {
-		h, _ := connectedHeads("a")
-		h.Observe("a", headsEpoch.Add(time.Second), 500, true)
-		h.Observe("a", headsEpoch, 50, true)
-		require.True(t, h.MostPeersAheadOf(slot))
-	})
-	t.Run("old success after new failure", func(t *testing.T) {
-		h, _ := connectedHeads("a")
-		h.Observe("a", headsEpoch.Add(time.Second), 0, false)
-		h.Observe("a", headsEpoch, 500, true)
-		require.False(t, h.MostPeersAheadOf(slot))
-	})
-	t.Run("old failure after new success", func(t *testing.T) {
-		h, _ := connectedHeads("a")
-		h.Observe("a", headsEpoch.Add(time.Second), 500, true)
-		h.Observe("a", headsEpoch, 0, false)
-		require.True(t, h.MostPeersAheadOf(slot))
-	})
-	t.Run("a result with the same start time applies", func(t *testing.T) {
-		h, _ := connectedHeads("a")
-		h.Observe("a", headsEpoch.Add(time.Second), 0, false)
-		h.Observe("a", headsEpoch, 0, false)
-		h.Observe("a", headsEpoch.Add(time.Second), 500, true)
-		require.True(t, h.MostPeersAheadOf(slot), "a result as new as the last one still applies")
-	})
-}
-
-func TestPeerHeadsAcceptsAResultBeforeAnyConnectedNotification(t *testing.T) {
-	h, _ := connectedHeads("a")
-	h.Observe("a", headsEpoch, 500, true)
-	require.True(t, h.MostPeersAheadOf(100))
-}
-
-func TestPeerHeadsDropsAResultForAPeerThatIsNotConnected(t *testing.T) {
-	h, _ := connectedHeads("a")
-	h.Observe("b", headsEpoch, 500, true)
-	require.False(t, h.MostPeersAheadOf(100))
 }
 
 func TestPeerHeadsForgetsAPeerOnlyWhenItsLastConnectionCloses(t *testing.T) {
 	const slot = 100
 	h, net := connectedHeads("a")
 	c := remoteConn{remote: "a"}
-	h.Observe("a", headsEpoch.Add(time.Second), 500, true)
+	h.Observe("a", 500, true)
 
 	h.Disconnected(net, c)
 	require.True(t, h.MostPeersAheadOf(slot))
 
 	net.connected["a"] = false
 	h.Disconnected(net, c)
-	require.False(t, h.MostPeersAheadOf(slot))
-
-	h.Observe("a", headsEpoch.Add(2*time.Second), 500, true)
-	require.False(t, h.MostPeersAheadOf(slot), "a result for a disconnected peer is dropped")
-
 	net.connected["a"] = true
-	h.Observe("a", headsEpoch, 500, true)
-	require.True(t, h.MostPeersAheadOf(slot), "the ordering state of the old connection is gone")
+	require.False(t, h.MostPeersAheadOf(slot), "the sample does not outlive the last connection")
+
+	net.connected["a"] = false
+	h.Observe("a", 500, true)
+	net.connected["a"] = true
+	require.False(t, h.MostPeersAheadOf(slot), "a result for a disconnected peer is dropped")
 }
 
 func TestPeerHeadsMajorityRule(t *testing.T) {
@@ -117,41 +75,71 @@ func TestPeerHeadsMajorityRule(t *testing.T) {
 	h, _ := connectedHeads("a", "b", "c", "d", "e", "f")
 	require.False(t, h.MostPeersAheadOf(slot), "no samples")
 
-	h.Observe("a", headsEpoch, 200, true)
-	h.Observe("b", headsEpoch, 200, true)
-	h.Observe("c", headsEpoch, 100, true)
-	h.Observe("d", headsEpoch, 100, true)
+	h.Observe("a", 200, true)
+	h.Observe("b", 200, true)
+	h.Observe("c", 100, true)
+	h.Observe("d", 100, true)
 	require.False(t, h.MostPeersAheadOf(slot), "2 of 4 is not a majority")
 
-	h.Observe("c", headsEpoch.Add(2*time.Second), 200, true)
+	h.Observe("c", 200, true)
 	require.True(t, h.MostPeersAheadOf(slot), "3 of 4")
 
-	h.Observe("e", headsEpoch, 0, true)
+	h.Observe("e", 0, true)
 	require.True(t, h.MostPeersAheadOf(slot), "3 of 5")
-	h.Observe("f", headsEpoch, 0, true)
+	h.Observe("f", 0, true)
 	require.False(t, h.MostPeersAheadOf(slot), "3 of 6 is not a majority")
 }
 
 func TestPeerHeadsNeedsSamplesFromHalfOfTheConnectedPeers(t *testing.T) {
 	const slot = 100
 	h, _ := connectedHeads("a", "b", "c")
-	h.Observe("a", headsEpoch, 200, true)
+	h.Observe("a", 200, true)
 	require.False(t, h.MostPeersAheadOf(slot), "1 sample among 3 connected peers")
 
 	h, _ = connectedHeads("a", "b", "c", "d")
-	h.Observe("a", headsEpoch, 200, true)
-	h.Observe("b", headsEpoch, 200, true)
+	h.Observe("a", 200, true)
+	h.Observe("b", 200, true)
 	require.True(t, h.MostPeersAheadOf(slot), "2 samples among 4 connected peers")
 }
 
 func TestPeerHeadsIgnoresSamplesOfPeersThatAreNoLongerConnected(t *testing.T) {
 	const slot = 100
 	h, net := connectedHeads("a", "b", "c")
-	h.Observe("a", headsEpoch, 200, true)
-	h.Observe("b", headsEpoch, 200, true)
-	h.Observe("c", headsEpoch, 100, true)
+	h.Observe("a", 200, true)
+	h.Observe("b", 200, true)
+	h.Observe("c", 100, true)
 
 	net.connected["a"] = false
 	net.connected["b"] = false
 	require.False(t, h.MostPeersAheadOf(slot), "the disconnect notifications have not run yet")
+}
+
+func TestPeerHeadsCountsOnlyDialedPeers(t *testing.T) {
+	newHost := func() host.Host {
+		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = h.Close() })
+		return h
+	}
+	local := newHost()
+	heads := NewPeerHeads(local.Network())
+	for range 2 {
+		dialed := newHost()
+		require.NoError(t, local.Connect(t.Context(), peer.AddrInfo{ID: dialed.ID(), Addrs: dialed.Addrs()}))
+		heads.Observe(dialed.ID(), 1000, true)
+	}
+	inboundPeers := make([]peer.ID, 3)
+	for i := range inboundPeers {
+		inbound := newHost()
+		inboundPeers[i] = inbound.ID()
+		require.NoError(t, inbound.Connect(t.Context(), peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()}))
+		require.Eventually(t, func() bool { return len(local.Network().ConnsToPeer(inbound.ID())) > 0 }, 5*time.Second, time.Millisecond)
+		heads.Observe(inbound.ID(), 2000, true)
+	}
+	require.False(t, heads.MostPeersAheadOf(1032), "inbound peers have no vote")
+
+	for _, pid := range inboundPeers {
+		heads.Observe(pid, 0, false)
+	}
+	require.True(t, heads.MostPeersAheadOf(999), "unsampled inbound peers do not count against the quorum")
 }
