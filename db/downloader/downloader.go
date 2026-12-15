@@ -834,6 +834,9 @@ func (d *Downloader) VerifyData(
 // have .torrent no .seg => get .seg file from .torrent
 // have .seg no .torrent => get .torrent from .seg
 func (d *Downloader) AddNewSeedableFile(ctx context.Context, name string) error {
+	if err := checkSnapshotFilePath(d.snapDir(), d.filePathForName(name)); err != nil {
+		return err
+	}
 	// if we don't have the torrent file we build it if we have the .seg file
 	_, err := BuildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS)
 	if err != nil {
@@ -1114,6 +1117,9 @@ func (d *Downloader) invalidateData(name snapshotName, preverifiedInfoHash metai
 	// the correct size as being complete.
 	from := d.filePathForName(name)
 	to := d.filePathForName(name + ".part")
+	if err = checkSnapshotFilePath(d.snapDir(), from); err != nil {
+		return
+	}
 	err = os.Rename(from, to)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
