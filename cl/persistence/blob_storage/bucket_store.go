@@ -42,8 +42,10 @@ import (
 const (
 	subdivisionSlot = 10_000
 	listBatch       = 64
-	rwLocksCount    = 64
-	tmpSuffix       = ".tmp"
+	// earliestRescanCalls is how many EarliestStoredSlot calls share one scan that could not read every entry.
+	earliestRescanCalls = 32
+	rwLocksCount        = 64
+	tmpSuffix           = ".tmp"
 	// maxParallelSyncs bounds the temp files of one batch that encode and fsync at once.
 	maxParallelSyncs = 16
 )
@@ -210,11 +212,18 @@ func (b *bucketStore) exists(slot uint64, root common.Hash, idx uint64) (bool, e
 }
 
 func (b *bucketStore) remove(slot uint64, root common.Hash, idx uint64) error {
+	_, err := b.removeFile(slot, root, idx)
+	return err
+}
+
+// removeFile reports whether it deleted the file; a file that is already gone is not an error.
+func (b *bucketStore) removeFile(slot uint64, root common.Hash, idx uint64) (bool, error) {
 	_, file := b.path(slot, root, idx)
-	if err := b.fs.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	err := b.fs.Remove(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	return nil
+	return err == nil, err
 }
 
 func (b *bucketStore) stream(w io.Writer, slot uint64, root common.Hash, idx uint64) error {
@@ -228,12 +237,12 @@ func (b *bucketStore) stream(w io.Writer, slot uint64, root common.Hash, idx uin
 	return err
 }
 
-// earliestStoredSlot returns where the lowest bucket for which holds reports a stored sidecar starts, which
-// can be below the first sidecar actually stored in it; found is false when nothing is stored. A bucket that
+// earliestStoredSlot returns the slot that lowest reports for the lowest bucket where it finds a stored
+// sidecar; found is false when nothing is stored. A bucket that
 // cannot be read is skipped, since its sidecars cannot be served either, but when no readable
 // bucket holds a sidecar the first read error is returned, so an unreadable store is not
 // mistaken for an empty one.
-func (b *bucketStore) earliestStoredSlot(holds func(dir string) (bool, error)) (slot uint64, found bool, err error) {
+func (b *bucketStore) earliestStoredSlot(lowest func(dir string) (slot uint64, found bool, err error)) (slot uint64, found bool, err error) {
 	entries, err := afero.ReadDir(b.fs, ".")
 	if err != nil {
 		return 0, false, err
@@ -253,7 +262,7 @@ func (b *bucketStore) earliestStoredSlot(holds func(dir string) (bool, error)) (
 	slices.Sort(buckets)
 	var firstErr error
 	for _, bucket := range buckets {
-		stored, err := holds(strconv.FormatUint(bucket, 10))
+		slot, stored, err := lowest(strconv.FormatUint(bucket, 10))
 		if err != nil {
 			log.Warn("[blob_storage] skipping unreadable column bucket", "bucket", bucket, "err", err)
 			if firstErr == nil {
@@ -262,32 +271,10 @@ func (b *bucketStore) earliestStoredSlot(holds func(dir string) (bool, error)) (
 			continue
 		}
 		if stored {
-			return bucket * subdivisionSlot, true, nil
+			return slot, true, nil
 		}
 	}
 	return 0, false, firstErr
-}
-
-// holdsSidecar reads the bucket in small batches and stops at the first entry that is a
-// stored sidecar, since a bucket holds one file per root and column.
-func (b *bucketStore) holdsSidecar(dir string) (bool, error) {
-	f, err := b.fs.Open(dir)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	for {
-		files, err := f.Readdir(listBatch)
-		if slices.ContainsFunc(files, isStoredSidecar) {
-			return true, nil
-		}
-		if errors.Is(err, io.EOF) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-	}
 }
 
 func isStoredSidecar(f os.FileInfo) bool {

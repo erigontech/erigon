@@ -40,6 +40,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	builder_mock "github.com/erigontech/erigon/cl/beacon/builder/mock_services"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	sync_mock_services "github.com/erigontech/erigon/cl/beacon/synced_data/mock_services"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -76,7 +77,8 @@ import (
 
 func TestGetPayloadAttestationDataAcceptsCanonicalSlotQuery(t *testing.T) {
 	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	handler.beaconChainCfg.GloasForkEpoch = 2
+	cfg := handler.beaconChainCfg
+	cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = 2, 2, 2, 2, 2
 	fcu.HeadSlotVal = 64
 	fcu.HeadVal = common.HexToHash("0x1234")
 
@@ -87,6 +89,112 @@ func TestGetPayloadAttestationDataAcceptsCanonicalSlotQuery(t *testing.T) {
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	require.Equal(t, "gloas", recorder.Header().Get("Eth-Consensus-Version"))
 	require.Contains(t, recorder.Body.String(), `"slot":"64"`)
+}
+
+func TestPayloadAttestationResponsesUseForkOfSlot(t *testing.T) {
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := *handler.beaconChainCfg
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0, 0, 0, 0
+	cfg.GloasForkEpoch = 1
+	cfg.HezeForkEpoch = 2
+	handler.beaconChainCfg = &cfg
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now()).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(2)).AnyTimes()
+	handler.ethClock = clock
+
+	get := func(path string) string {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody))
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		var body struct {
+			Version string `json:"version"`
+		}
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+		require.Equal(t, recorder.Header().Get("Eth-Consensus-Version"), body.Version)
+		return body.Version
+	}
+	for slot, want := range map[uint64]string{cfg.SlotsPerEpoch*2 - 1: "gloas", cfg.SlotsPerEpoch * 2: "heze"} {
+		fcu.HeadSlotVal = slot
+		require.Equal(t, want, get(fmt.Sprintf("/eth/v1/validator/payload_attestation_data?slot=%d", slot)))
+	}
+
+	const poolPath = "/eth/v1/beacon/pool/payload_attestations"
+	for _, epbsPool := range []*pool.EpbsPool{nil, pool.NewEpbsPool()} {
+		handler.epbsPool = epbsPool
+		require.Equal(t, "heze", get(poolPath))
+		require.Equal(t, "gloas", get(fmt.Sprintf("%s?slot=%d", poolPath, cfg.SlotsPerEpoch*2-1)))
+		require.Equal(t, "gloas", get(poolPath+"?slot=0"))
+	}
+}
+
+func TestPayloadAttestationPoolResponseUsesHezeForkOfAggregatedSlot(t *testing.T) {
+	_, _, _, _, postState, handler, _, syncedData, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	previousPostStateForkEpoch := postState.BeaconConfig().GloasForkEpoch
+	t.Cleanup(func() { postState.BeaconConfig().GloasForkEpoch = previousPostStateForkEpoch })
+	postState.BeaconConfig().GloasForkEpoch = 0
+	postState.SetVersion(clparams.GloasVersion)
+	slotsPerEpoch := handler.beaconChainCfg.SlotsPerEpoch
+	ptcWindow := solid.NewUint64VectorOfVectors(
+		int((2+handler.beaconChainCfg.MinSeedLookahead)*slotsPerEpoch),
+		int(handler.beaconChainCfg.PtcSize),
+	)
+	ptcWindow.Get(int(slotsPerEpoch)).Set(0, 3)
+	postState.SetPtcWindow(ptcWindow)
+	manager, ok := syncedData.(*synced_data.SyncedDataManager)
+	require.True(t, ok)
+	require.NoError(t, manager.OnHeadStateWithBlockRoot(postState, common.Hash{0x42}))
+
+	epoch := state.Epoch(postState)
+	cfg := *handler.beaconChainCfg
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0, 0, 0, 0
+	cfg.GloasForkEpoch = 0
+	cfg.HezeForkEpoch = epoch
+	handler.beaconChainCfg = &cfg
+	handler.epbsPool = pool.NewEpbsPool()
+	slot := epoch * slotsPerEpoch
+	vote := newTestPayloadAttestationMessage(t, 3, common.Hash{0x01})
+	vote.Data.Slot = slot
+	handler.epbsPool.PayloadAttestations.Add(pool.PayloadAttestationKey{Slot: slot, ValidatorIndex: 3}, vote)
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		fmt.Sprintf("/eth/v1/beacon/pool/payload_attestations?slot=%d", slot), http.NoBody))
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var body struct {
+		Version string            `json:"version"`
+		Data    []json.RawMessage `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+	require.Equal(t, "heze", body.Version)
+	require.Len(t, body.Data, 1)
+}
+
+func TestPostGloasRequestsAcceptLaterConsensusVersion(t *testing.T) {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	handler.epbsPool = pool.NewEpbsPool()
+	handler.builderClient = builder_mock.NewMockBuilderClient(gomock.NewController(t))
+	preferences := fmt.Sprintf(`[{"message":{"proposal_slot":"%d"}}]`, handler.ethClock.GetCurrentSlot()+4)
+	for path, body := range map[string]string{
+		"/eth/v1/beacon/pool/payload_attestations": `[]`,
+		"/eth/v1/validator/proposer_preferences":   preferences,
+		"/eth/v1/validator/builder_preferences":    `[]`,
+	} {
+		for version, want := range map[string]int{
+			"": http.StatusBadRequest, "fulu": http.StatusBadRequest, "unknown": http.StatusBadRequest,
+			"gloas": http.StatusOK, "heze": http.StatusOK,
+		} {
+			t.Run(path+"/"+version, func(t *testing.T) {
+				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body))
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("Eth-Consensus-Version", version)
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, request)
+				require.Equal(t, want, recorder.Code, recorder.Body.String())
+			})
+		}
+	}
 }
 
 func TestPostPtcDutiesDeduplicatesRepeatedCommitteeSeats(t *testing.T) {
@@ -564,7 +672,8 @@ func TestGetPayloadAttestationDataUsesEnvelopeReceiptDeadline(t *testing.T) {
 
 func TestGetPayloadAttestationDataSupportsSSZ(t *testing.T) {
 	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	handler.beaconChainCfg.GloasForkEpoch = 2
+	cfg := handler.beaconChainCfg
+	cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = 2, 2, 2, 2, 2
 	fcu.HeadSlotVal = 64
 	fcu.HeadVal = common.HexToHash("0x1234")
 
@@ -717,18 +826,6 @@ func TestPostPayloadAttestationsReportsMissingData(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 	require.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
 	require.Contains(t, recorder.Body.String(), "missing payload attestation message data")
-}
-
-func TestPostPayloadAttestationsRequiresGloasVersion(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	for _, version := range []string{"", "fulu"} {
-		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/payload_attestations", strings.NewReader(`[]`))
-		request.Header.Set("Content-Type", "application/json")
-		request.Header.Set("Eth-Consensus-Version", version)
-		recorder := httptest.NewRecorder()
-		handler.ServeHTTP(recorder, request)
-		require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
-	}
 }
 
 func TestPostPayloadAttestationsRejectsOversizedSSZ(t *testing.T) {

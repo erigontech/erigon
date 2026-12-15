@@ -238,8 +238,8 @@ func TestTxnHashByIdxInBlockReusesGrownBuffer(t *testing.T) {
 	}
 }
 
-// Looking up a transaction in the block files only hashes its stored encoding: the cost does not
-// depend on what decoding the transaction would allocate.
+// Snapshot lookups hash ordinary transactions without decoding fields such as
+// authorization lists. Frame transactions require decoding to compute their ID.
 func TestTxnLookupInFilesDoesNotDecodeTheTxn(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	db := temporaltest.NewTestDB(t, dirs)
@@ -449,8 +449,12 @@ func signTxns(t *testing.T, n int) []types.Transaction {
 	return txns
 }
 
-// Txns read from the files for a caller that reads every txn hash get the hashes of their stored
-// encodings, which must be the hashes of the txns.
+func frameTxnWithProof() *types.FrameTransaction {
+	claim := types.FrameClaim{Verifier: common.Address{1}, Key: common.Hash{1}}
+	return &types.FrameTransaction{Frames: []types.Frame{claim.ProofFrame([]byte{1, 2}, 5_000)}}
+}
+
+// IDs cached during a snapshot read must match those computed by the transactions themselves.
 func TestTxsFromSnapshotWithTxnHashes(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	db := temporaltest.NewTestDB(t, dirs)
@@ -484,6 +488,7 @@ func TestTxsFromSnapshotWithTxnHashes(t *testing.T) {
 		require.NoError(t, signErr)
 		txns = append(txns, signed)
 	}
+	txns = append(txns, frameTxnWithProof())
 	createTestSegmentFile(t, 1, 1000, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
 	createTestSegmentFile(t, 1, 1000, snaptype2.Enums.Bodies, dirs.Snap, ver, logger)
 	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, 0, txns, logger)
@@ -522,8 +527,9 @@ func TestBlockTxnHashesFromFiles(t *testing.T) {
 		FeeCap:   *uint256.NewInt(2),
 	}, *types.LatestSignerForChainID(uint256.NewInt(1)), key)
 	require.NoError(t, err)
-	txns := signTxns(t, 6) // per block: system txn, txns, system txn
-	txns = append(txns[:2], append([]types.Transaction{dynFee}, txns[2:]...)...)
+	txns := signTxns(t, 7) // per block: system txn, txns, system txn
+	txns[2] = dynFee
+	txns[5] = frameTxnWithProof()
 	withdrawalsHash := common.Hash{0x0e}
 	createTestHeaderSegmentWithHeader(t, 1, 1000, dirs.Snap, ver, func(blockNum uint64) *types.Header {
 		h := &types.Header{Number: *uint256.NewInt(blockNum), Extra: []byte("header")}
@@ -614,6 +620,7 @@ func TestBlockTxnHashesFromDB(t *testing.T) {
 	to := common.HexToAddress("0x1234")
 	txs := []types.Transaction{
 		types.NewTransaction(0, to, uint256.NewInt(100), 21000, uint256.NewInt(1000000000), []byte("legacy")),
+		frameTxnWithProof(),
 		&types.DynamicFeeTransaction{
 			CommonTx: types.CommonTx{Nonce: 1, To: &to, GasLimit: 21000, Data: []byte("dynamic fee")},
 			ChainID:  *uint256.NewInt(1),
@@ -644,7 +651,7 @@ func TestBlockTxnHashesFromDB(t *testing.T) {
 	require.NotNil(t, read)
 	require.Equal(t, block.Hash(), read.Hash())
 	require.Empty(t, read.Transactions())
-	require.Equal(t, []common.Hash{txs[0].Hash(), txs[1].Hash()}, txnHashes)
+	require.Equal(t, []common.Hash{txs[0].Hash(), txs[1].Hash(), txs[2].Hash()}, txnHashes)
 	require.Equal(t, uint64(block.Size()), size)
 	require.Equal(t, block.Uncles()[0].Hash(), read.Uncles()[0].Hash())
 	require.Equal(t, block.Withdrawals(), read.Withdrawals())
