@@ -408,7 +408,7 @@ func (b *BeaconBody) ensureNilFields() {
 	if b.Eth1Data == nil {
 		b.Eth1Data = &Eth1Data{}
 	}
-	if b.SyncAggregate == nil {
+	if b.Version.HasSyncCommittee() && b.SyncAggregate == nil {
 		b.SyncAggregate = newSyncAggregateForConfig(b.beaconCfg)
 	}
 	if b.ProposerSlashings == nil {
@@ -717,7 +717,7 @@ func (b *BeaconBody) getSchema(storage bool) []any {
 	} else {
 		s = []any{b.RandaoReveal[:], b.Eth1Data, b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.Deposits, b.VoluntaryExits}
 	}
-	if b.Version >= clparams.AltairVersion {
+	if b.Version.HasSyncCommittee() {
 		s = append(s, b.SyncAggregate)
 	}
 	// [Modified in Gloas:EIP7732] ExecutionPayload removed in GLOAS
@@ -822,6 +822,11 @@ func rejectNullBodyFields(body string, fields ...requiredBodyField) error {
 // MarshalJSON omits the eth1_data and deposits fields removed in Heze.
 func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 	type plain BeaconBody
+	if !b.Version.HasSyncCommittee() && b.SyncAggregate != nil {
+		body := *b
+		body.SyncAggregate = nil
+		b = &body
+	}
 	if !b.Version.IsHezeLineage() {
 		return json.Marshal((*plain)(b))
 	}
@@ -859,7 +864,7 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 		ParentExecutionRequests   *ExecutionRequests                  `json:"parent_execution_requests,omitempty"`
 	}
 	tmp.Eth1Data = &Eth1Data{}
-	if b.Version >= clparams.AltairVersion {
+	if b.Version.HasSyncCommittee() {
 		tmp.SyncAggregate = newSyncAggregateForConfig(b.beaconCfg)
 	}
 	tmp.ProposerSlashings = solid.NewStaticListSSZ[*ProposerSlashing](limits.proposerSlashings, 416)
@@ -916,7 +921,7 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 		requiredBodyField{"attestations", tmp.Attestations == nil},
 		requiredBodyField{"deposits", !isHeze && tmp.Deposits == nil},
 		requiredBodyField{"voluntary exits", tmp.VoluntaryExits == nil},
-		requiredBodyField{"sync aggregate", b.Version >= clparams.AltairVersion && tmp.SyncAggregate == nil},
+		requiredBodyField{"sync aggregate", b.Version.HasSyncCommittee() && tmp.SyncAggregate == nil},
 		requiredBodyField{"execution payload", b.Version >= clparams.BellatrixVersion && b.Version < clparams.GloasVersion && tmp.ExecutionPayload == nil},
 		requiredBodyField{"bls to execution changes", b.Version >= clparams.CapellaVersion && tmp.ExecutionChanges == nil},
 		requiredBodyField{"blob kzg commitments", b.Version >= clparams.DenebVersion && b.Version < clparams.GloasVersion && tmp.BlobKzgCommitments == nil},

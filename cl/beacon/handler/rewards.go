@@ -25,7 +25,6 @@ import (
 	"slices"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
@@ -148,9 +147,8 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not found"))
 	}
 	slot := blk.Block.Slot
-	version := a.beaconChainCfg.GetCurrentStateVersion(blk.Block.Slot / a.beaconChainCfg.SlotsPerEpoch)
-	if version < clparams.AltairVersion {
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("sync committee rewards not available before Altair fork"))
+	if err := a.requireSyncCommittee(slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
+		return nil, err
 	}
 	// retrieve the state we need -----------------------------------------------
 	// We need:

@@ -22,11 +22,14 @@ func buildSyncCommitteeMessage(slot uint64, blockRoot common.Hash, validatorInde
 }
 
 // maybeSyncCommittee submits sync committee messages and contributions for any
-// of our validators that are members of the current sync committee. The
+// of our validators that are members of the signing committee. The
 // messages alone are not enough to appear in a block's SyncAggregate — block
 // production reads aggregated contributions — so we submit both.
 func (s *Service) maybeSyncCommittee(ctx context.Context, slot uint64) {
-	epoch := slot / s.cfg.SlotsPerEpoch
+	epoch := (slot + 1) / s.cfg.SlotsPerEpoch
+	if !s.cfg.GetCurrentStateVersion(slot/s.cfg.SlotsPerEpoch).HasSyncCommittee() || !s.cfg.GetCurrentStateVersion(epoch).HasSyncCommittee() {
+		return
+	}
 
 	type syncDuty struct {
 		Pubkey                         string   `json:"pubkey"`

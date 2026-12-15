@@ -42,6 +42,10 @@ type ValidatorSyncCommitteeSubscriptionsRequest struct {
 }
 
 func (a *ApiHandler) PostEthV1ValidatorSyncCommitteeSubscriptions(w http.ResponseWriter, r *http.Request) {
+	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil {
+		err.WriteTo(w)
+		return
+	}
 	var req []ValidatorSyncCommitteeSubscriptionsRequest
 	if err := readJSONBody(w, r, maxValidatorListRequestSize, &req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
@@ -184,5 +188,9 @@ func (a *ApiHandler) GetEthV1ValidatorSyncCommitteeContribution(w http.ResponseW
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
-	return newBeaconResponse(a.syncMessagePool.GetSyncContribution(slot, subCommitteeIndex, beaconBlockRoot)), nil
+	contribution, err := a.syncMessagePool.GetSyncContribution(slot, subCommitteeIndex, beaconBlockRoot)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	return newBeaconResponse(contribution), nil
 }
