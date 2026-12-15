@@ -749,6 +749,10 @@ func (tc skippedDownload) run(t *testing.T, dirs datadir.Dirs, files stageManife
 	}
 	tc.freezing.ChainName = tc.spec.Name
 	runManifestStage(t, newManifestStage(t, dirs, tc.freezing, tc.spec.Config.Copy(), downloader))
+	if tc.freezing.NoDownloader {
+		assert.Empty(t, d.requests)
+		assert.Zero(t, d.resetCount())
+	}
 	if tc.freezing.DisableDownloadE3 && len(files) > 0 {
 		d.checkRequests(t, files[:3])
 		assert.Zero(t, d.resetCount())

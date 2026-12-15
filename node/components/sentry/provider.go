@@ -118,9 +118,7 @@ type Config struct {
 	// any chain-specific bootnodes. Not used in external-sentry mode.
 	EthDiscoveryURLs []string
 
-	// ChainName (e.g. "mainnet", "hoodi") selects the chainspec used
-	// to look up bootnodes and DNS network. Sourced from
-	// config.Snapshot.ChainName. Not used in external-sentry mode.
+	// ChainName is the public name for discovery, empty for custom chains or an unmapped --networkid without --chain.
 	ChainName string
 
 	// NodesDir is the node database directory; the Provider appends a

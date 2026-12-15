@@ -111,17 +111,18 @@ func CommitGenesisBlockWithOverride(db kv.RwDB, genesis *types.Genesis, chainNam
 	return c, b, nil
 }
 
-func configOrDefault(g *types.Genesis, chainName string, genesisHash common.Hash) *chain.Config {
-	if g != nil {
-		return g.Config
+func verifiedGenesisConfig(saved *types.Genesis, storedHash common.Hash) (*chain.Config, error) {
+	if saved == nil || saved.Config == nil {
+		return nil, protocol.ErrNoGenesis
 	}
-	if chainName != "" {
-		spec, err := chainspec.ChainSpecByName(chainName)
-		if err == nil && spec.GenesisHash == genesisHash {
-			return spec.Config
-		}
+	hash, err := GenesisHashWithOverrides(saved, nil, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid saved genesis: %w", protocol.ErrNoGenesis, err)
 	}
-	return chain.AllProtocolChanges
+	if hash != storedHash {
+		return nil, fmt.Errorf("%w: saved genesis hash %s differs from block 0 hash %s", protocol.ErrNoGenesis, hash, storedHash)
+	}
+	return saved.Config, nil
 }
 
 func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, overrideOsakaTime, overrideAmsterdamTime *uint64, keepStoredChainConfig bool, dirs datadir.Dirs, logger log.Logger) (*chain.Config, *types.Block, error) {
@@ -187,38 +188,45 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	if storedGenesis == nil {
 		return nil, nil, protocol.ErrNoGenesis
 	}
-	// Get the existing chain configuration. configOrDefault can return a package-level
-	// singleton -- chain.AllProtocolChanges, or a chainspec's own *chain.Config -- so the
-	// overrides go onto a copy or they rewrite the schedule for every later reader.
-	newCfg := configOrDefault(genesis, chainName, storedHash).Copy()
-	applyConfigOverrides(newCfg, overrideOsakaTime, overrideAmsterdamTime)
-	storedCfg, storedErr := rawdb.ReadChainConfig(tx, storedHash)
-	if storedErr != nil {
-		return newCfg, nil, storedErr
+	storedCfg, err := rawdb.ReadChainConfig(tx, storedHash)
+	if err != nil {
+		return nil, nil, err
 	}
+	saved := genesis
+	if genesis == nil {
+		saved, err = rawdb.ReadGenesis(tx)
+		if err != nil {
+			return nil, nil, err
+		}
+		if storedCfg == nil {
+			storedCfg, err = verifiedGenesisConfig(saved, storedHash)
+			if err != nil {
+				return nil, nil, err
+			}
+			keepStoredChainConfig = true
+		}
+	}
+
 	// Special case: don't change the existing config of a private chain if no new
 	// config is supplied. This is useful, for example, to preserve DB config created by erigon init.
 	// In that case, only apply the overrides.
-	if genesis == nil && !keepStoredChainConfig {
+	newCfg := storedCfg
+	if genesis != nil {
+		if !keepStoredChainConfig || storedCfg == nil {
+			newCfg = genesis.Config
+		} else if !sameUint256(genesis.Config.ChainID, storedCfg.ChainID) {
+			return genesis.Config, storedGenesis, fmt.Errorf("genesis chain ID mismatch: database has %v, supplied genesis has %v", storedCfg.ChainID, genesis.Config.ChainID)
+		}
+	} else if !keepStoredChainConfig {
 		spec, err := chainspec.ChainSpecByName(chainName)
-		if err != nil {
-			// Unknown chain name — always keep stored config
-			keepStoredChainConfig = true
-		} else if spec.GenesisHash != (common.Hash{}) && spec.GenesisHash != storedHash {
-			// Known chain name but genesis hash doesn't match (e.g. custom
-			// genesis with chainId 1 in Hive tests) — keep stored config
-			keepStoredChainConfig = true
+		if err == nil && spec.GenesisHash == storedHash {
+			newCfg = spec.Config
 		}
 	}
-	if keepStoredChainConfig && storedCfg != nil {
-		if genesis != nil && !sameUint256(newCfg.ChainID, storedCfg.ChainID) {
-			return newCfg, storedGenesis, fmt.Errorf("genesis chain ID mismatch: database has %v, supplied genesis has %v", storedCfg.ChainID, newCfg.ChainID)
-		}
-		// storedCfg is the receiver of CheckCompatible below, so overriding it in
-		// place would compare it against itself and find no conflict.
-		newCfg = storedCfg.Copy()
-		applyConfigOverrides(newCfg, overrideOsakaTime, overrideAmsterdamTime)
-	}
+	// The selected config can be a chainspec singleton or the receiver of CheckCompatible
+	// below, so applying overrides in place would change later reads or hide a conflict.
+	newCfg = newCfg.Copy()
+	applyConfigOverrides(newCfg, overrideOsakaTime, overrideAmsterdamTime)
 	if storedCfg != nil && storedCfg.ChainName != "" {
 		spec, err := chainspec.ChainSpecByName(storedCfg.ChainName)
 		unnamedInit := genesis != nil && chainName == "" && newCfg.ChainName == ""
@@ -228,9 +236,8 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	} else {
 		newCfg.ChainName = chainidentity.New(storedHash, chainName).PublicName()
 	}
-	// The ordering check runs here, not on configOrDefault's result: under
-	// keepStoredChainConfig that one is discarded, so validating it rejects a schedule
-	// the node never adopts and passes the one it does.
+	// Check the selected schedule after applying overrides. With keepStoredChainConfig
+	// the supplied schedule is discarded.
 	if err := newCfg.CheckConfigForkOrder(); err != nil {
 		return newCfg, nil, err
 	}
@@ -260,16 +267,10 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	if err := rawdb.WriteChainConfig(tx, storedHash, newCfg); err != nil {
 		return newCfg, nil, err
 	}
-	if genesis == nil && !reflect.DeepEqual(storedCfg, newCfg) {
-		genesis, err = rawdb.ReadGenesis(tx)
-		if err != nil {
-			return newCfg, nil, err
-		}
-	}
-	if genesis != nil {
-		original := genesis.Config
-		genesis.Config = newCfg
-		hash, err := GenesisHashWithOverrides(genesis, nil, nil)
+	if saved != nil && (genesis != nil || !reflect.DeepEqual(saved.Config, newCfg)) {
+		original := saved.Config
+		saved.Config = newCfg
+		hash, err := GenesisHashWithOverrides(saved, nil, nil)
 		if err != nil {
 			return newCfg, nil, err
 		}
@@ -277,17 +278,17 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 			if original == nil {
 				return newCfg, nil, types.ErrGenesisNoConfig
 			}
-			genesis.Config = original
-			genesis.Config.ChainName = newCfg.ChainName
+			saved.Config = original
+			saved.Config.ChainName = newCfg.ChainName
 		}
-		if err := rawdb.WriteGenesis(tx, genesis); err != nil {
+		if err := rawdb.WriteGenesis(tx, saved); err != nil {
 			return newCfg, nil, err
 		}
 	}
 	return newCfg, storedGenesis, nil
 }
 
-func ReadGenesisIdentity(tx kv.Getter, overrideOsakaTime, overrideAmsterdamTime *uint64) (chainidentity.Identity, *types.Genesis, error) {
+func ReadGenesisIdentity(tx kv.Getter, overrideOsakaTime, overrideAmsterdamTime *uint64, recoverMissingConfig bool) (chainidentity.Identity, *types.Genesis, error) {
 	hash, err := rawdb.ReadCanonicalHash(tx, 0)
 	if err != nil {
 		return chainidentity.Identity{}, nil, err
@@ -296,6 +297,16 @@ func ReadGenesisIdentity(tx kv.Getter, overrideOsakaTime, overrideAmsterdamTime 
 		config, err := rawdb.ReadChainConfig(tx, hash)
 		if err != nil {
 			return chainidentity.Identity{}, nil, err
+		}
+		if config == nil && recoverMissingConfig {
+			saved, err := rawdb.ReadGenesis(tx)
+			if err != nil {
+				return chainidentity.Identity{}, nil, err
+			}
+			config, err = verifiedGenesisConfig(saved, hash)
+			if err != nil {
+				return chainidentity.Identity{}, nil, err
+			}
 		}
 		var name string
 		if config != nil {

@@ -230,7 +230,7 @@ func getChainNameFromChainData(ctx context.Context, logger log.Logger, chainData
 	// See tool.ChainConfigFromDB for another example, but that panics on errors.
 	var result chainidentity.Identity
 	err = db.View(ctx, func(tx kv.Tx) (err error) {
-		result, _, err = genesiswrite.ReadGenesisIdentity(tx, nil, nil)
+		result, _, err = genesiswrite.ReadGenesisIdentity(tx, nil, nil, false)
 		return err
 	})
 	if err != nil {

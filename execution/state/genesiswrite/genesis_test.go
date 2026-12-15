@@ -921,6 +921,24 @@ func TestDecodeBalance0(t *testing.T) {
 	_ = genesisData
 }
 
+func TestCommitGenesisBlockRestoresSavedSchedule(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	g := *chainspec.Mainnet.Genesis()
+	g.Config = g.Config.Copy()
+	g.Config.AmsterdamTime = common.NewUint64(4_000_000_000)
+	_, block, err := genesiswrite.CommitGenesisBlock(db, &g, g.Config.ChainName, dirs, log.New())
+	require.NoError(t, err)
+	hash := block.Hash()
+	require.Equal(t, chainspec.Mainnet.GenesisHash, hash)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.ConfigTable, hash[:])
+	}))
+	_, _, err = genesiswrite.CommitGenesisBlock(db, nil, g.Config.ChainName, dirs, log.New())
+	require.NoError(t, err)
+	require.Equal(t, g.Config, readStoredChainConfig(t, db))
+}
+
 func TestCommitGenesisBlockMissingConfigKeepsUnnamedGenesis(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	db := temporaltest.NewTestDB(t, dirs)

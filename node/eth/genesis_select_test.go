@@ -48,7 +48,11 @@ func setupGenesis(db kv.RwDB, config *ethconfig.Config, dirs datadir.Dirs, logge
 	var chainConfig *chain.Config
 	var genesisBlock *types.Block
 	if err := db.Update(context.Background(), func(tx kv.RwTx) (err error) {
-		chainConfig, genesisBlock, err = setupGenesisTx(tx, config, config.Snapshot.ChainName, dirs, logger)
+		identity, err := resolveChainIdentity(tx, config)
+		if err != nil {
+			return err
+		}
+		chainConfig, genesisBlock, err = setupGenesisTx(tx, config, identity.Name, dirs, logger)
 		return err
 	}); err != nil {
 		return nil, nil, err
@@ -65,21 +69,22 @@ func startGenesis(t *testing.T, db kv.RwDB, config *ethconfig.Config) (*chain.Co
 
 func TestGenesisSpecWithoutBlockZero(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
-	stale := testGenesis(1337, 30_000_000)
+	saved := testGenesis(1337, 30_000_000)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return rawdb.WriteGenesisIfNotExist(tx, stale)
+		return rawdb.WriteGenesisIfNotExist(tx, saved)
 	}))
-	selected := testGenesis(1338, 31_000_000)
-	_, first, err := startGenesis(t, db, &ethconfig.Config{Genesis: selected})
+	candidate := testGenesis(1338, 31_000_000)
+	cfg, first, err := startGenesis(t, db, &ethconfig.Config{Genesis: candidate})
 	require.NoError(t, err)
-	require.Equal(t, selected.GasLimit, first.GasLimit())
+	require.Equal(t, saved.Config.ChainID, cfg.ChainID)
+	require.Equal(t, saved.GasLimit, first.GasLimit())
 
 	restart := &ethconfig.Config{}
 	_, second, err := startGenesis(t, db, restart)
 	require.NoError(t, err)
 	require.Equal(t, first.Hash(), second.Hash())
 	require.NotNil(t, restart.Genesis)
-	require.Equal(t, selected.GasLimit, restart.Genesis.GasLimit)
+	require.Equal(t, saved.GasLimit, restart.Genesis.GasLimit)
 }
 
 // A restart with --override.genesis on a datadir initialised with another genesis

@@ -1233,16 +1233,18 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 	if config.GenesisFromFile {
 		osaka, amsterdam = nil, nil
 	}
-	identity, saved, err := genesiswrite.ReadGenesisIdentity(tx, osaka, amsterdam)
+	identity, saved, err := genesiswrite.ReadGenesisIdentity(tx, osaka, amsterdam, !config.GenesisFromFile)
 	if err != nil {
 		return chainidentity.Identity{}, unreadableChaindata(err)
 	}
 	if saved != nil && !config.GenesisFromFile {
 		config.Genesis = saved
 	}
+	effective := config.Snapshot.ChainName
 	if identity.Kind == chainidentity.Empty || config.GenesisFromFile {
 		if config.Genesis == nil && !config.GenesisFromFile {
 			config.Genesis = chainspec.Mainnet.Genesis()
+			effective = chainspec.Mainnet.Name
 		}
 		genesis := config.Genesis
 		if genesis == nil || genesis.Config == nil {
@@ -1253,13 +1255,17 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 			return chainidentity.Identity{}, err
 		}
 		if identity.Kind == chainidentity.Empty {
+			if !config.GenesisFromFile {
+				if named := chainidentity.New(hash, effective); named.Kind == chainidentity.Known {
+					return named, nil
+				}
+			}
 			return chainidentity.New(hash, genesis.Config.ChainName), nil
 		}
 		if hash != identity.Hash {
 			return chainidentity.Identity{}, &genesiswrite.GenesisMismatchError{Stored: identity.Hash, New: hash}
 		}
 	}
-	effective := config.Snapshot.ChainName
 	if !config.ExplicitChain && (config.GenesisFromFile || effective == "") {
 		return identity, nil
 	}

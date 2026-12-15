@@ -711,6 +711,7 @@ func startWithSources(t *testing.T, runner diskStarter, g *types.Genesis, stored
 	}
 	require.EqualValues(t, 1, sources.manifests.Load(), "known manifest GETs")
 	require.Positive(t, sources.webseedLists.Load(), "known webseed list GETs")
+	require.Eventually(t, func() bool { return sources.webseedFiles.Load() > 0 }, 5*time.Second, 10*time.Millisecond, "known webseed file GETs")
 	require.Equal(t, downloader.TorrentClientStatusPath, pattern)
 	require.FileExists(t, filepath.Join(dirs.Downloader, "mdbx.dat"))
 }
@@ -730,10 +731,16 @@ func (seq identitySequence) run(t *testing.T, name string) {
 	t.Run(name, func(t *testing.T) {
 		path := isolatedStart(t, "first", func(t *testing.T) {
 			dirs := datadir.New(os.Getenv("ERIGON_START_IDENTITY_DIR"))
-			if seq.seed != nil {
-				require.Equal(t, seq.hash, seedIdentity(t, dirs, seq.seed, 0))
-			} else {
+			switch {
+			case seq.seed == nil:
 				require.NoFileExists(t, filepath.Join(dirs.Chaindata, "mdbx.dat"))
+			case seq.seed.Config.ChainName == "":
+				initUnnamedGenesis(t, dirs, seq.seed, "")
+				db := identityDB(t, dirs)
+				checkGenesis(t, db, seq.hash, seq.seed)
+				db.Close()
+			default:
+				require.Equal(t, seq.hash, seedIdentity(t, dirs, seq.seed, 0))
 			}
 			if seq.file != nil {
 				flag := genesisFileFlag(t, dirs, seq.file)
@@ -1186,6 +1193,23 @@ func TestRegisteredELChainWithoutEmbeddedCL(t *testing.T) {
 	})
 }
 
+func TestFreshRegisteredChainKeepsNameOnRestart(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	spec := chainspec.Test
+	for _, start := range []string{"first", "restart"} {
+		t.Run(start, func(t *testing.T) {
+			cfg := diskConfig(dirs)
+			parseStartFlags(t, cfg, spec.Name, true, "--downloader.api.addr=127.0.0.1:1")
+			cfg.Snapshot.NoDownloader = true
+			backend, err := startBackend(t, cfg, nil)
+			require.NoError(t, err)
+			reader, _ := backend.BlockIO()
+			assert.Equal(t, spec.Name, reader.FreezingCfg().ChainName)
+			checkGenesis(t, backend.ChainDB(), spec.GenesisHash, namedGenesis(spec, spec.Name))
+		})
+	}
+}
+
 func TestOverrideWithSharedHashUsesStoredNameForPublicSources(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -1438,6 +1462,72 @@ func TestStartUsesStoredSpecWithoutCanonicalGenesis(t *testing.T) {
 		checkGenesis(t, restarted, chainspec.Sepolia.GenesisHash, chainspec.Sepolia.Genesis())
 		require.Equal(t, chainspec.Sepolia.Name, cfg.Snapshot.ChainName)
 	})
+}
+
+func TestMissingConfigRestoresSavedMainnet(t *testing.T) {
+	t.Setenv("ERIGON_MDBX_DURABLE", "true")
+	spec := chainspec.Mainnet
+	path := isolatedStart(t, "mainnet", func(t *testing.T) {
+		dirs := datadir.New(os.Getenv("ERIGON_START_IDENTITY_DIR"))
+		hash := seedIdentity(t, dirs, spec.Genesis(), 0)
+		db := identityDB(t, dirs)
+		err := db.Update(t.Context(), func(tx kv.RwTx) error {
+			return tx.Delete(kv.ConfigTable, hash[:])
+		})
+		db.Close()
+		require.NoError(t, err)
+
+		cfg := diskConfig(dirs)
+		parseStartFlags(t, cfg, spec.Name, false, "--downloader.api.addr=127.0.0.1:1")
+		require.False(t, cfg.ExplicitChain)
+		cfg.Snapshot.NoDownloader = true
+		cfg.InternalCL = false
+		backend, err := startBackend(t, cfg, nil)
+		require.NoError(t, err)
+		assert.Equal(t, spec.Name, cfg.Snapshot.ChainName)
+		require.Equal(t, spec.Config, backend.ChainConfig())
+	})
+	if path != "" {
+		db := identityDB(t, datadir.Open(path))
+		defer db.Close()
+		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+			stored, err := rawdb.ReadChainConfig(tx, spec.GenesisHash)
+			require.NoError(t, err)
+			require.Equal(t, spec.Config, stored)
+			return nil
+		}))
+	}
+}
+
+func TestMissingConfigRequiresMatchingGenesisSpec(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		spec *types.Genesis
+	}{
+		{"missing", nil},
+		{"different", chainspec.Sepolia.Genesis()},
+		{"no_config", &types.Genesis{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			hash := seedIdentity(t, dirs, privateGenesis("private", 41), 17)
+			db := identityDB(t, dirs)
+			err := db.Update(t.Context(), func(tx kv.RwTx) error {
+				require.NoError(t, tx.Delete(kv.ConfigTable, hash[:]))
+				if tc.spec == nil {
+					return tx.Delete(kv.ConfigTable, kv.GenesisKey)
+				}
+				return rawdb.WriteGenesis(tx, tc.spec)
+			})
+			db.Close()
+			require.NoError(t, err)
+			cfg := diskConfig(dirs)
+			cfg.CaplinConfig.BlobsArchiveFromSlot = 83
+			_, err = startBackend(t, cfg, nil)
+			require.ErrorContains(t, err, "remove the chaindata directory and run again with --chain")
+			require.EqualValues(t, 17, storedCutoff(t, dirs))
+		})
+	}
 }
 
 func TestMissingConfigKeepsGenesisOverridePrivate(t *testing.T) {
@@ -1855,6 +1945,38 @@ func TestELKnownDiscoveryFollowsStoredIdentityWithFile(t *testing.T) {
 	}
 }
 
+func initUnnamedGenesis(t *testing.T, dirs datadir.Dirs, g *types.Genesis, chain string) {
+	t.Helper()
+	file := strings.TrimPrefix(genesisFileFlag(t, dirs, g), "--override.genesis=")
+	omitGenesisName(t, file)
+	args := []string{"erigon", "--log.dir.disable", "init", "--datadir", dirs.DataDir}
+	if chain != "" {
+		args = append(args, "--chain="+chain)
+	}
+	cmd := app.MakeApp("erigon", nil, erigoncli.DefaultFlags)
+	cmd.ExitErrHandler = func(context.Context, *cli.Command, error) {}
+	require.NoError(t, cmd.Run(t.Context(), append(args, file)))
+}
+
+func TestRepeatedUnnamedMainnetInit(t *testing.T) {
+	spec := chainspec.Mainnet
+	for _, chain := range []string{"", spec.Name} {
+		t.Run(fmt.Sprintf("explicit=%t", chain != ""), func(t *testing.T) {
+			path := isolatedStart(t, "first", func(t *testing.T) {
+				dirs := datadir.New(os.Getenv("ERIGON_START_IDENTITY_DIR"))
+				initUnnamedGenesis(t, dirs, spec.Genesis(), "")
+			})
+			isolatedStartIn(t, "second", path, func(t *testing.T) {
+				dirs := datadir.Open(os.Getenv("ERIGON_START_IDENTITY_DIR"))
+				initUnnamedGenesis(t, dirs, spec.Genesis(), chain)
+				db := identityDB(t, dirs)
+				defer db.Close()
+				checkGenesis(t, db, spec.GenesisHash, namedGenesis(spec, chain))
+			})
+		})
+	}
+}
+
 func TestUnnamedInitUsesOnlyMatchingExplicitChain(t *testing.T) {
 	spec := chainspec.Sepolia
 	seed := namedGenesis(spec, "")
@@ -1922,11 +2044,13 @@ func TestCustomNetworkIDRefusalReleasesChaindata(t *testing.T) {
 		g := privateGenesis("lab", 514)
 		g.Config.ChainID = uint256.NewInt(0)
 		hash := seedIdentity(t, dirs, g, 0)
-		t.Run("implicit", func(t *testing.T) {
-			_, err := startBackend(t, diskConfig(dirs), nil)
-			if err != nil {
-				require.ErrorContains(t, err, "cannot be used as a network ID")
-			}
+		t.Run("refused", func(t *testing.T) {
+			wrong := diskConfig(dirs)
+			parseStartFlags(t, wrong, "mainnet", true, "--downloader.api.addr=127.0.0.1:1")
+			wrong.Snapshot.NoDownloader = true
+			_, err := startBackend(t, wrong, nil)
+			require.ErrorContains(t, err, `explicit chain "mainnet" does not match custom genesis`)
+			require.Zero(t, storedCutoff(t, dirs))
 		})
 		cfg := diskConfig(dirs)
 		parseStartArgs(t, cfg, "--nodiscover", "--downloader.api.addr=127.0.0.1:1", "--networkid=7")
@@ -1935,6 +2059,9 @@ func TestCustomNetworkIDRefusalReleasesChaindata(t *testing.T) {
 		backend, err := startBackend(t, cfg, nil)
 		require.NoError(t, err, "retry with --networkid=7")
 		checkGenesis(t, backend.ChainDB(), hash, g)
+		id, err := backend.NetVersion()
+		require.NoError(t, err)
+		require.EqualValues(t, 7, id)
 	})
 }
 
@@ -1975,6 +2102,28 @@ func resetStartupState(t *testing.T, dirs datadir.Dirs, hash common.Hash) {
 		require.NotNil(t, saved)
 		return nil
 	}))
+}
+
+func TestRestartRepairsStaleGenesisBeforeStateReset(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	spec := chainspec.Sepolia
+	private := namedGenesis(spec, "private-shadow")
+	hash := seedIdentity(t, dirs, private, 0)
+	db := identityDB(t, dirs)
+	writeErr := db.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteGenesis(tx, spec.Genesis())
+	})
+	db.Close()
+	require.NoError(t, writeErr)
+	t.Run("repair", func(t *testing.T) {
+		restarted, err := startFromDisk(t, diskConfig(dirs), nil)
+		require.NoError(t, err)
+		checkGenesis(t, restarted, hash, private)
+	})
+	resetStartupState(t, dirs, hash)
+	restarted, err := startFromDisk(t, diskConfig(dirs), nil)
+	require.NoError(t, err)
+	checkGenesis(t, restarted, hash, private)
 }
 
 func TestStateResetKeepsGenesisHashAfterForkOverride(t *testing.T) {
