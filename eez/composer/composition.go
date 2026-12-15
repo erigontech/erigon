@@ -226,6 +226,10 @@ func (k *composition) drop(h *Held) {
 
 // inbound delivers the calls tx, h's L1 transaction, makes into the rollup.
 func (k *composition) inbound(h *Held, tx types.Transaction) error {
+	// The first delivery needs the full native budget.
+	if !k.draft.fullNative() {
+		return ErrFull
+	}
 	ds, err := NewDeliveries(k.c.x.Sync, k.fx.anchor, uint64(len(k.fx.outbound)+len(k.fx.deliveries)), k.draft)
 	if err != nil {
 		return err
@@ -253,6 +257,11 @@ func (k *composition) inbound(h *Held, tx types.Transaction) error {
 // them; their entries, one group loaded ahead of tx on the fork, must be
 // what tx consumes.
 func (k *composition) outbound(h *Held, tx types.Transaction) error {
+	// The group's load needs the full native budget, which the draft's
+	// forks share.
+	if !k.draft.fullNative() {
+		return ErrFull
+	}
 	x := k.c.x
 	var (
 		group []protocol.ExecutionEntry
@@ -307,9 +316,6 @@ func (k *composition) outbound(h *Held, tx types.Transaction) error {
 		}
 		if err := k.room(h, cost); err != nil {
 			return err
-		}
-		if !fork.fullNative() {
-			return ErrFull
 		}
 		load, err := native(protocol.NativeLoad(group, h.Raw, x.Sync, k.fx.anchor, uint64(len(k.fx.outbound))))
 		if err != nil {
