@@ -3296,7 +3296,7 @@ func TestMixedBlobReplacement(t *testing.T) {
 		{"frame to blob", frame, blob(22, 1_000)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			decision := pool.checkReplacement(newMetaTxn(tc.replacement, true, 0), newMetaTxn(tc.previous, true, 0), false)
+			decision := pool.checkReplacement(newMetaTxn(tc.replacement, true, 0), newMetaTxn(tc.previous, true, 0))
 			require.Equal(t, txpoolcfg.BlobReplacementTypeMismatch, decision.reason)
 			require.Equal(t, txpoolproto.ImportResult_INVALID, mapDiscardReasonToProto(decision.reason))
 		})
@@ -3373,11 +3373,11 @@ func TestAddedBlobsOfFrameReplacement(t *testing.T) {
 	pooled.SenderID = 7
 	ordinary := makeBlobSlot(1, false)
 	ordinary.SenderID, ordinary.Nonce = pooled.SenderID, pooled.Nonce
-	require.EqualValues(t, 1, pool.all.addedBlobs(pooled, senderPenalty{}))
+	require.EqualValues(t, 1, pool.addedBlobs(pooled, senderPenalty{}))
 
 	entry := newMetaTxn(pooled, false, 0)
 	pool.all.replaceOrInsert(entry, pool.logger)
-	require.Zero(t, pool.all.addedBlobs(pooled, senderPenalty{}), "replaces the pooled frame")
-	require.EqualValues(t, 1, pool.all.addedBlobs(&ordinary, senderPenalty{}), "only the additional blob counts for a replacement")
-	require.EqualValues(t, 1, pool.all.addedBlobs(pooled, senderPenalty{lowest: entry}), "the penalty already removed the frame from the admission view")
+	require.Zero(t, pool.addedBlobs(pooled, senderPenalty{}), "replaces the pooled frame")
+	require.EqualValues(t, 1, pool.addedBlobs(&ordinary, senderPenalty{}), "only the additional blob counts for a replacement")
+	require.EqualValues(t, 1, pool.addedBlobs(pooled, senderPenalty{lowest: entry}), "the penalty already removed the frame from the admission view")
 }

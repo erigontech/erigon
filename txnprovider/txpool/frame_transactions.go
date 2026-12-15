@@ -151,8 +151,8 @@ func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots) (parked []*
 	return parked
 }
 
-func (b *BySenderAndNonce) parkedFrame(senderID uint64) *metaTxn {
-	frame := b.senderIDFrameTxn[senderID]
+func (p *TxPool) parkedFrame(senderID uint64) *metaTxn {
+	frame := p.all.senderIDFrameTxn[senderID]
 	if frame == nil || frame.currentSubPool != 0 {
 		return nil
 	}
@@ -272,6 +272,12 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 			continue
 		}
 		txn := a.txn
+		// Simulation checks only the body. A remote frame arrives alone, so
+		// we can check a pooled copy's sidecar before applying the result.
+		if !a.local && txn.HasBlobs() && !a.canReuseSidecarCheck && p.byHash[string(txn.IDHash[:])] != nil {
+			a.needsPreparation = true
+			return errPreparationRequired
+		}
 		result := a.frame
 		if stale {
 			if ctx.Err() == nil {

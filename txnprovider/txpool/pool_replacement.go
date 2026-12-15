@@ -30,7 +30,7 @@ type replacementDecision struct {
 }
 
 // checkReplacement requires the pool lock and leaves pool state unchanged.
-func (p *TxPool) checkReplacement(replacement, previous *metaTxn, senderCountMayDrop bool) replacementDecision {
+func (p *TxPool) checkReplacement(replacement, previous *metaTxn) replacementDecision {
 	newTxn, oldTxn := replacement.TxnSlot, previous.TxnSlot
 	if newTxn.TxType() == FrameTxnType || oldTxn.TxType() == FrameTxnType {
 		if reason := validateFrameReplacement(oldTxn, newTxn, p.cfg.PriceBump, p.cfg.BlobPriceBump); reason != txpoolcfg.Success {
@@ -69,10 +69,8 @@ func (p *TxPool) checkReplacement(replacement, previous *metaTxn, senderCountMay
 	feecapThreshold.Mul(oldTxn.GetFeeCap(), uint256.NewInt(100+priceBump))
 	feecapThreshold.Div(feecapThreshold, &u256.N100)
 
-	// Scale the tip for a higher transfer value to guard against latent overdrafts.
-	// If a planned eviction can lower the count, check the minimum bump now.
-	// Insertion uses the actual count, which includes the original transaction.
-	if !senderCountMayDrop && newTxn.GetValue().Cmp(oldTxn.GetValue()) > 0 {
+	if newTxn.GetValue().Cmp(oldTxn.GetValue()) > 0 {
+		// Potential latent overdraft attack
 		tipThreshold.Mul(tipThreshold, uint256.NewInt(uint64(p.all.count(newTxn.SenderID))))
 	}
 	if newTxn.GetTipCap().Cmp(tipThreshold) < 0 || newTxn.GetFeeCap().Cmp(feecapThreshold) < 0 {
