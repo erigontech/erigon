@@ -232,15 +232,14 @@ func processBlock(ctx context.Context, cfg *Cfg, db kv.RwDB, block *cltypes.Sign
 	toStore := block
 	if hasHeaderInFCU {
 		// Block roots exclude signatures: store the copy that fork choice accepted.
-		toStore, _ = cfg.forkChoice.GetBlock(blockRoot)
+		if accepted, ok := cfg.forkChoice.GetBlock(blockRoot); ok && accepted != nil {
+			toStore = accepted
+		}
 	}
 
 	if err := db.Update(ctx, func(tx kv.RwTx) error {
 		if err := beacon_indicies.WriteHighestFinalized(tx, cfg.forkChoice.FinalizedSlot()); err != nil {
 			return err
-		}
-		if toStore == nil {
-			return nil
 		}
 		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, toStore, false)
 	}); err != nil {

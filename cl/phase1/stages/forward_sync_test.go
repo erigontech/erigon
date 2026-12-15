@@ -209,30 +209,52 @@ func TestForwardSyncDoesNotCountIgnoredBlock(t *testing.T) {
 	require.Equal(t, initialProgress, progress)
 }
 
-func TestProcessBlockKeepsTheStoredCopyOfAKnownBlock(t *testing.T) {
+type headerOnlyForkGraph struct {
+	*chainTipBatchForkGraph
+}
+
+func (headerOnlyForkGraph) GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	return nil, false
+}
+
+func TestProcessBlockStoresTheAcceptedCopyOfAKnownBlock(t *testing.T) {
 	beaconCfg := &clparams.MainnetBeaconConfig
 	slot := beaconCfg.FuluForkEpoch * beaconCfg.SlotsPerEpoch
-	stored := cltypes.NewSignedBeaconBlock(beaconCfg, clparams.FuluVersion)
-	stored.Block.Slot = slot
-	root, err := stored.Block.HashSSZ()
+	accepted := cltypes.NewSignedBeaconBlock(beaconCfg, clparams.FuluVersion)
+	accepted.Block.Slot = slot
+	root, err := accepted.Block.HashSSZ()
 	require.NoError(t, err)
-	known := func(graph fork_graph.ForkGraph) fork_graph.ForkGraph {
-		return &chainTipBatchForkGraph{ForkGraph: graph, parents: map[common.Hash]*cltypes.SignedBeaconBlock{root: stored}}
-	}
-	cfg := newLockOrderFixtureWithConfig(t, slot-1, nil, common.Hash{1}, false, known).cfg
-	cfg.indiciesDB = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	require.NoError(t, cfg.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, stored, false)
-	}))
-	repeated := cltypes.NewSignedBeaconBlock(beaconCfg, clparams.FuluVersion)
-	repeated.Block = stored.Block
-	repeated.Signature = common.Bytes96{1}
+	received := cltypes.NewSignedBeaconBlock(beaconCfg, clparams.FuluVersion)
+	received.Block = accepted.Block
+	received.Signature = common.Bytes96{1}
 
-	require.NoError(t, processBlock(t.Context(), cfg, cfg.indiciesDB, repeated, false, true, false))
-	require.NoError(t, cfg.indiciesDB.View(t.Context(), func(tx kv.Tx) error {
-		header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
-		require.NoError(t, err)
-		require.Equal(t, stored.Signature, header.Signature)
-		return nil
-	}))
+	for _, tc := range []struct {
+		name      string
+		bodyKnown bool
+		want      common.Bytes96
+	}{
+		{"block in fork choice", true, accepted.Signature},
+		{"only the header in fork choice", false, received.Signature},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			known := func(graph fork_graph.ForkGraph) fork_graph.ForkGraph {
+				g := &chainTipBatchForkGraph{ForkGraph: graph, parents: map[common.Hash]*cltypes.SignedBeaconBlock{root: accepted}}
+				if tc.bodyKnown {
+					return g
+				}
+				return headerOnlyForkGraph{g}
+			}
+			cfg := newLockOrderFixtureWithConfig(t, slot-1, nil, common.Hash{1}, false, known).cfg
+			cfg.indiciesDB = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+
+			require.NoError(t, processBlock(t.Context(), cfg, cfg.indiciesDB, received, false, true, false))
+			require.NoError(t, cfg.indiciesDB.View(t.Context(), func(tx kv.Tx) error {
+				header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
+				require.NoError(t, err)
+				require.NotNil(t, header)
+				require.Equal(t, tc.want, header.Signature)
+				return nil
+			}))
+		})
+	}
 }
