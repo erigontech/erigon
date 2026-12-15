@@ -2634,9 +2634,9 @@ func (p *TxPool) updateInSubPool(mt *metaTxn) {
 
 // authorizationReserves reports whether a pooled authorization blocks new
 // transactions that use its authority and nonce. A replacement may keep an
-// authorization of the transaction it replaces. Execution skips an authorization whose nonce the authority has passed,
-// or whose authority has code other than an EIP-7702 delegation, so it reserves
-// nothing.
+// authorization of the transaction it replaces. Execution skips an
+// authorization whose nonce the authority has passed, or whose authority has
+// code other than an EIP-7702 delegation, so it reserves nothing.
 func (p *TxPool) authorizationReserves(view kvcache.CacheView, a AuthAndNonce, replaced *metaTxn) (bool, error) {
 	holders := p.auths[a]
 	if _, replacing := holders[replaced]; len(holders) == 0 || replacing {
