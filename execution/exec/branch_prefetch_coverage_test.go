@@ -120,16 +120,6 @@ func (s *splitLeafMemState) apply(keys [][]byte, upds []commitment.Update) {
 	}
 }
 
-func (s *splitLeafMemState) snapshotBranches() map[string][]byte {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make(map[string][]byte, len(s.branches))
-	for k, v := range s.branches {
-		out[k] = bytes.Clone(v)
-	}
-	return out
-}
-
 type splitLeafBuilder struct {
 	keys [][]byte
 	upds []commitment.Update
@@ -390,7 +380,7 @@ func TestBranchPrefetchCoversFoldLeafReads(t *testing.T) {
 				for i, k := range b2.keys {
 					hashed[i] = commitment.KeyToHexNibbleHash(k)
 				}
-				recDB := run(t, st.snapshotBranches(), 4, hashed...)
+				recDB := run(t, st.branches, 4, hashed...)
 
 				st.apply(b2.keys, b2.upds)
 				st.recording = true
