@@ -208,7 +208,7 @@ func forwardSyncStartSlot(highestSeen, finalizedSlot, anchorSlot uint64, gap *ch
 
 // chainTipGapPart takes a part selected for an open chain-tip gap. A part first finds the fork point; once it is known,
 // parts download the branch. A part does not download while the envelope of the fork block's parent is missing, so the
-// next part retries its fetch. It reports whether the run downloads, and the gap it downloads for, if any.
+// next part retries its fetch, up to chainTipGapEnvelopeFails failed parts. It reports whether the run downloads, and the gap it downloads for, if any.
 func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) (download bool, gap *chainTipGap) {
 	if !cfg.chainTipGapPartPending {
 		return true, nil
@@ -226,7 +226,13 @@ func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) (download
 			logger.Info("[Caplin] Forward sync: the fork block of a chain-tip gap has an invalid proposer signature", "orphanSlot", gap.slot)
 			endChainTipGap(cfg, true)
 		default:
-			logger.Debug("[Caplin] Forward sync: a chain-tip gap waits for the envelope of the fork block's parent", "orphanSlot", gap.slot, "err", err)
+			gap.envelopeFails++
+			if gap.envelopeFails < chainTipGapEnvelopeFails {
+				logger.Debug("[Caplin] Forward sync: a chain-tip gap waits for the envelope of the fork block's parent", "orphanSlot", gap.slot, "err", err)
+				break
+			}
+			logger.Info("[Caplin] Forward sync: the envelope of the fork block's parent of a chain-tip gap stays missing", "orphanSlot", gap.slot, "err", err)
+			endChainTipGap(cfg, true)
 		}
 		return false, nil
 	}

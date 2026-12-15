@@ -275,6 +275,30 @@ func TestChainTipGapDownloadPartRecoversTheForkParentEnvelope(t *testing.T) {
 	}
 }
 
+// A fork block can claim a parent envelope that peers never serve, so the gap ends with the long back-off after
+// chainTipGapEnvelopeFails parts whose fetch failed.
+func TestChainTipGapEndsAfterRepeatedForkParentEnvelopeFailures(t *testing.T) {
+	f := newEnvelopeGateFixture(t, false)
+	f.sign(t, f.full)
+	slot := f.full.Block.Slot
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentSlot().Return(slot).AnyTimes()
+	f.cfg.ethClock = clock
+	gap := &chainTipGap{parent: common.Hash{1}, slot: slot + 10, fork: f.full, next: slot - 1}
+	f.cfg.chainTipGap = gap
+	failed, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	for range chainTipGapEnvelopeFails - 1 {
+		require.NoError(t, forwardSync(failed, log.Root(), f.cfg, Args{}))
+		require.Same(t, gap, f.cfg.chainTipGap)
+	}
+	require.NoError(t, forwardSync(failed, log.Root(), f.cfg, Args{}))
+
+	require.Nil(t, f.cfg.chainTipGap)
+	require.Equal(t, slot+chainTipGapUnlinkedBackoffEpochs*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
+}
+
 func TestChainTipBatchRejectsUnsignedFullChildBeforeFetchingParentEnvelope(t *testing.T) {
 	f := newEnvelopeGateFixture(t, true)
 	child := f.full

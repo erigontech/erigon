@@ -446,16 +446,21 @@ func withMissingAncestors(ctx context.Context, cfg *Cfg, batch *peers.PeeredObje
 // chainTipGap is a chain-tip block that the ancestor lookup window does not link to fork choice. The first ForwardSync
 // part looks for its fork point; the later parts download the block's branch from there.
 type chainTipGap struct {
-	parent common.Hash                                // the block's missing parent
-	slot   uint64                                     // the block's slot
-	peer   string                                     // the peer that served the block
-	need   common.Hash                                // the lowest unknown root on the block's branch while the fork point is searched
-	low    uint64                                     // the searched branch has no unknown block below need from this slot up
-	rest   uint64                                     // the first slot of the unanswered rest of the page below low; zero for a new page
-	page   map[common.Hash]*cltypes.SignedBeaconBlock // the blocks answered so far for the page below low
-	fork   *cltypes.SignedBeaconBlock                 // the lowest unknown block on the branch; nil until it is found
-	next   uint64                                     // the first slot of the next download part
+	parent        common.Hash                                // the block's missing parent
+	slot          uint64                                     // the block's slot
+	peer          string                                     // the peer that served the block
+	need          common.Hash                                // the lowest unknown root on the block's branch while the fork point is searched
+	low           uint64                                     // the searched branch has no unknown block below need from this slot up
+	rest          uint64                                     // the first slot of the unanswered rest of the page below low; zero for a new page
+	page          map[common.Hash]*cltypes.SignedBeaconBlock // the blocks answered so far for the page below low
+	fork          *cltypes.SignedBeaconBlock                 // the lowest unknown block on the branch; nil until it is found
+	next          uint64                                     // the first slot of the next download part
+	envelopeFails int                                        // the parts whose fetch of the fork parent's envelope failed
 }
+
+// chainTipGapEnvelopeFails is the number of parts whose fetch of the fork parent's envelope failed, after which a gap
+// ends as unlinked.
+const chainTipGapEnvelopeFails = 3
 
 // chainTipGapUnlinkedBackoffEpochs is how long the node waits for a new gap after a gap ended because its branch did not
 // link, as the peer can serve the same branch again. A gap that linked, or whose fork point search got no answer, waits
