@@ -384,7 +384,7 @@ func TestAggregateAndProofAlreadySeenBeforeTargetAncestor(t *testing.T) {
 	aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
 		epoch: message.Aggregate.Data.Target.Epoch,
 		index: message.AggregatorIndex,
-	}, common.Hash{0x81})
+	}, common.Hash{0x81}, aggregateBits{})
 
 	err := aggService.ProcessMessage(context.Background(), nil, agg)
 	require.ErrorIs(t, err, ErrIgnore)
@@ -400,7 +400,7 @@ func TestAggregateAndProofSeenAggregatorIsIgnoredBeforeTargetEpochCheck(t *testi
 	aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
 		epoch: message.Aggregate.Data.Target.Epoch,
 		index: message.AggregatorIndex,
-	}, common.Hash{0x81})
+	}, common.Hash{0x81}, aggregateBits{})
 
 	err := aggService.ProcessMessage(context.Background(), nil, agg)
 	require.ErrorIs(t, err, ErrIgnore, "a seen aggregator is ignored before the target epoch is checked")
@@ -413,12 +413,67 @@ func TestAggregateAndProofUnseenAggregatorWithExpiredTargetIsRejected(t *testing
 	require.NoError(t, sd.OnHeadState(s))
 	message := agg.SignedAggregateAndProof.Message
 	epoch := message.Aggregate.Data.Target.Epoch
-	service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{epoch: epoch, index: message.AggregatorIndex + 1}, common.Hash{0x81})
+	service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{epoch: epoch, index: message.AggregatorIndex + 1}, common.Hash{0x81}, aggregateBits{})
 	message.Aggregate.Data.Target.Epoch = epoch - 5
 	agg.ImmediateProcess = true
 
 	err := service.ProcessMessage(context.Background(), nil, agg)
 	require.EqualError(t, err, "invalid target epoch in aggregate and proof")
+}
+
+func TestAggregateAndProofAggregateCoveredByAnotherAggregatorIsIgnored(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	cfg := clparams.MainnetBeaconConfig
+	agg, s := getAggregateAndProofAndState()
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	version := cfg.GetCurrentStateVersion(data.Slot / cfg.SlotsPerEpoch)
+	service, encoded := setupValidAggregateGossipMessage(t, &cfg, agg, s, version)
+	committee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
+	require.NoError(t, err)
+	other := slices.IndexFunc(committee, func(index uint32) bool {
+		return uint64(index) != agg.SignedAggregateAndProof.Message.AggregatorIndex
+	})
+	require.GreaterOrEqual(t, other, 0)
+	second, err := service.DecodeGossipMessage("peer", encoded, version)
+	require.NoError(t, err)
+	second.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committee[other])
+	second.SignedAggregateAndProof.Signature[0] ^= 1
+
+	require.NoError(t, service.ProcessMessage(context.Background(), nil, agg))
+	err = service.ProcessMessage(context.Background(), nil, second)
+	require.ErrorIs(t, err, ErrIgnore, "an aggregate whose bits a seen aggregate already covers must be ignored")
+	require.ErrorIs(t, err, ErrAggregateAlreadyCovered)
+}
+
+func TestAggregateAndProofCoveredAggregateInOneBatchIsIgnored(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	cfg := clparams.MainnetBeaconConfig
+	agg, s := getAggregateAndProofAndState()
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	version := cfg.GetCurrentStateVersion(data.Slot / cfg.SlotsPerEpoch)
+	service, encoded := setupValidAggregateGossipMessage(t, &cfg, agg, s, version)
+	verifier := NewBatchSignatureVerifier(t.Context(), nil)
+	service.(*aggregateAndProofServiceImpl).batchSignatureVerifier = verifier
+	committee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
+	require.NoError(t, err)
+	other := slices.IndexFunc(committee, func(index uint32) bool {
+		return uint64(index) != agg.SignedAggregateAndProof.Message.AggregatorIndex
+	})
+	require.GreaterOrEqual(t, other, 0)
+	second, err := service.DecodeGossipMessage("peer", encoded, version)
+	require.NoError(t, err)
+	second.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committee[other])
+	second.SignedAggregateAndProof.Signature[0] ^= 1
+
+	errs := processInOneBatch(t, verifier, verifier.aggregateProofVerify,
+		func() error { return service.ProcessMessage(context.Background(), nil, agg) },
+		func() error { return service.ProcessMessage(context.Background(), nil, second) },
+	)
+	require.NoError(t, errs[0])
+	require.ErrorIs(t, errs[1], ErrIgnore)
+	require.ErrorIs(t, errs[1], ErrAggregateAlreadyCovered)
 }
 
 func TestAggregateAndProofSuccess(t *testing.T) {
@@ -617,7 +672,7 @@ func TestAggregateAndProofAlreadySeenBeforeTargetShuffling(t *testing.T) {
 	service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
 		epoch: data.Target.Epoch,
 		index: aggregatorIndex,
-	}, aggregateRoot)
+	}, aggregateRoot, aggregateBits{})
 
 	err = service.ProcessMessage(context.Background(), nil, aggregate)
 	require.ErrorIs(t, err, ErrIgnore)
@@ -915,7 +970,7 @@ func TestAggregateAndProofAggregatorStaysSeenForTheWholeEpoch(t *testing.T) {
 	seen := service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes
 	aggregators := (cfg.SlotsPerEpoch - 1) * cfg.MaxCommitteesPerSlot * cfg.TargetAggregatorsPerCommittee
 	for index := range aggregators {
-		seen.add(seenAggregateIndex{epoch: epoch, index: 1_000_000 + index}, common.Hash{})
+		seen.add(seenAggregateIndex{epoch: epoch, index: 1_000_000 + index}, common.Hash{}, aggregateBits{})
 	}
 
 	differentSignedAggregate := *agg.SignedAggregateAndProof
@@ -930,9 +985,9 @@ func TestSeenAggregatorsKeepEveryEpochTheValidationRangeAdmits(t *testing.T) {
 	minimal := clparams.MainnetBeaconConfig
 	minimal.SlotsPerEpoch = 8
 	seen := newSeenAggregators(validatorVoteEpochs(&minimal, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}))
-	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1})
-	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{2})
-	seen.add(seenAggregateIndex{epoch: 14, index: 1}, common.Hash{3})
+	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1}, aggregateBits{})
+	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{2}, aggregateBits{})
+	seen.add(seenAggregateIndex{epoch: 14, index: 1}, common.Hash{3}, aggregateBits{})
 
 	_, ok := seen.peek(seenAggregateIndex{epoch: 9, index: 8})
 	require.False(t, ok)
@@ -941,9 +996,9 @@ func TestSeenAggregatorsKeepEveryEpochTheValidationRangeAdmits(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, common.Hash{1}, root)
 
-	seen.add(seenAggregateIndex{epoch: 15, index: 1}, common.Hash{4})
+	seen.add(seenAggregateIndex{epoch: 15, index: 1}, common.Hash{4}, aggregateBits{})
 	require.Len(t, seen.byEpoch, 2)
-	_, added := seen.add(seenAggregateIndex{epoch: 9, index: 8}, common.Hash{5})
+	_, _, added := seen.add(seenAggregateIndex{epoch: 9, index: 8}, common.Hash{5}, aggregateBits{})
 	require.False(t, added)
 	_, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 8})
 	require.False(t, ok)
@@ -952,16 +1007,16 @@ func TestSeenAggregatorsKeepEveryEpochTheValidationRangeAdmits(t *testing.T) {
 
 func TestSeenAggregatorsKeepThreeEpochsOnMainnet(t *testing.T) {
 	seen := newSeenAggregators(validatorVoteEpochs(&clparams.MainnetBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}))
-	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1})
-	seen.add(seenAggregateIndex{epoch: 11, index: 1}, common.Hash{2})
+	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1}, aggregateBits{})
+	seen.add(seenAggregateIndex{epoch: 11, index: 1}, common.Hash{2}, aggregateBits{})
 	root, ok := seen.peek(seenAggregateIndex{epoch: 9, index: 8})
 	require.False(t, ok)
 	require.Zero(t, root)
-	seen.add(seenAggregateIndex{epoch: 12, index: 1}, common.Hash{3})
+	seen.add(seenAggregateIndex{epoch: 12, index: 1}, common.Hash{3}, aggregateBits{})
 	require.Len(t, seen.byEpoch, 2)
 	_, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 7})
 	require.False(t, ok)
-	_, added := seen.add(seenAggregateIndex{epoch: 9, index: 8}, common.Hash{4})
+	_, _, added := seen.add(seenAggregateIndex{epoch: 9, index: 8}, common.Hash{4}, aggregateBits{})
 	require.False(t, added)
 }
 
@@ -1942,7 +1997,7 @@ func TestAggregateAndProofImmediateClaimLostDuringVerification(t *testing.T) {
 				index: agg.SignedAggregateAndProof.Message.AggregatorIndex,
 			}
 			blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) {
-				impl.seenAggreatorIndexes.add(key, winner)
+				impl.seenAggreatorIndexes.add(key, winner, aggregateBits{})
 				return true, nil
 			})
 
