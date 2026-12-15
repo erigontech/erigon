@@ -36,15 +36,25 @@ var _ = traced.Coordinates_alignment_must_not_gate_the_offer
 var _ = traced.Lookup_AcceptPolicy
 var _ = traced.Lookup_Attestation
 var _ = traced.Lookup_ContentOffer
+var _ = traced.Lookup_Document
+var _ = traced.Lookup_Readable
+var _ = traced.Lookup_Section
 var _ = traced.Lookup_Windows
+var _ = traced.Lookup_a_core_document_reads_without_the_extension
 var _ = traced.Lookup_a_node_may_hold_past_what_it_offers
 var _ = traced.Lookup_a_private_holding_is_an_advertise_horizon_of_zero
+var _ = traced.Lookup_an_extension_in_the_core_document_breaks_the_core_reader
 var _ = traced.Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one
+var _ = traced.Lookup_an_unknown_section_rejects_the_whole_document
 var _ = traced.Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask
+var _ = traced.Lookup_documentFor
 var _ = traced.Lookup_isVouched
 var _ = traced.Lookup_no_policy_accepts_broken_integrity
 var _ = traced.Lookup_one_window_is_a_legal_disposition
+var _ = traced.Lookup_readWith
 var _ = traced.Lookup_requiring_a_vouching_refuses_an_unvouched_offer
+var _ = traced.Lookup_the_grant_segment_names_the_document
+var _ = traced.Lookup_two_extensions_do_not_share_a_document
 var _ = traced.Lookup_usable
 var _ = traced.Quorum_mayAdvertise
 var _ = traced.Residency_Holding
@@ -66,11 +76,17 @@ var _ = (*ResidencyView).Holders
 // Residency.Holding
 var _ = BuildResidency
 
+// Lookup.Document, Lookup.Readable, Lookup.Section, Lookup.a_core_document_reads_without_the_extension, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.readWith, Lookup.the_grant_segment_names_the_document, Lookup.two_extensions_do_not_share_a_document
+var _ = ChainExtensionFileName
+
 // Quorum.mayAdvertise
 var _ = FilterManifestByServable
 
 // Coordinates.alignment_must_not_gate_the_offer, Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.Windows, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.one_window_is_a_legal_disposition, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
 var _ = GenerateV2
+
+// Lookup.Document, Lookup.Readable, Lookup.Section, Lookup.a_core_document_reads_without_the_extension, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.readWith, Lookup.the_grant_segment_names_the_document, Lookup.two_extensions_do_not_share_a_document
+var _ = ParseExtensionToml
 
 // Coordinates.alignment_must_not_gate_the_offer
 var _ = isCanonicalFile
@@ -80,3 +96,6 @@ var _ = residencyLeaseEnd
 
 // Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
 var _ ContentDeclaration
+
+// Lookup.Document, Lookup.Readable, Lookup.Section, Lookup.a_core_document_reads_without_the_extension, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.readWith, Lookup.the_grant_segment_names_the_document, Lookup.two_extensions_do_not_share_a_document
+var _ ExtensionToml

@@ -131,21 +131,6 @@ type ChainTomlV2 struct {
 
 	// Caplin beacon archive files (caplin/v*.seg).
 	Caplin []CaplinFileEntry `toml:"caplin,omitempty"`
-
-	// Auxiliary is **reserved and unimplemented**: derived data from outside
-	// the standard set - analytics extracts, app datasets. Nothing writes it
-	// and no consumer reads it yet.
-	//
-	// It is a section rather than a flag on an existing entry so that a reader
-	// which predates it skips the whole thing; a reader ignoring an unknown
-	// *field* would still parse the entry and treat it as chain data.
-	//
-	// These entries reach neither items view because their root of trust is
-	// per-file, named by Provenance, rather than the chain's. Serving RPC
-	// rather than consensus does not put a file here: a standard-set file is
-	// trusted like a domain whatever it is for, and whether a node wants one
-	// is its own config.
-	Auxiliary []AuxiliaryFileEntry `toml:"auxiliary,omitempty"`
 }
 
 // DomainManifest describes the available files for a single state domain.
@@ -808,7 +793,6 @@ func ParseV2(data []byte) (*ChainTomlV2, error) {
 		Salt              []PlainFileEntry           `toml:"salt,omitempty"`
 		Domains           map[string]*DomainManifest `toml:"domains,omitempty"`
 		Caplin            []CaplinFileEntry          `toml:"caplin,omitempty"`
-		Auxiliary         []AuxiliaryFileEntry       `toml:"auxiliary,omitempty"`
 	}
 	// The version is read leniently first, so a manifest of another version is
 	// diagnosed as such instead of as a pile of unknown fields.
@@ -846,7 +830,6 @@ func ParseV2(data []byte) (*ChainTomlV2, error) {
 		Salt:              raw.Salt,
 		Domains:           raw.Domains,
 		Caplin:            raw.Caplin,
-		Auxiliary:         raw.Auxiliary,
 	}
 	for _, dm := range manifest.Domains {
 		if dm == nil {
@@ -1472,9 +1455,10 @@ func (m *ChainTomlV2) Withhold(names map[string]struct{}) []string {
 	return removed
 }
 
-// AuxiliaryFileEntry claims derived data: produced from canonical inputs
-// rather than being chain data itself. Reserved; see ChainTomlV2.Auxiliary.
-type AuxiliaryFileEntry struct {
+// ExtensionFileEntry names one file of an extension: data a node holds only
+// because something other than chain-following will read it. Carried in the
+// extension's own document, never in the core manifest.
+type ExtensionFileEntry struct {
 	Name string `toml:"name"`
 	Hash string `toml:"hash"`
 	// Root is the content root of the derived bytes (§4), when one is

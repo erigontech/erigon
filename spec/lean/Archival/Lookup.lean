@@ -739,4 +739,86 @@ theorem output_depth_does_not_determine_input_depth (output full : Nat)
   simp only [inputDepth]
   exact Nat.ne_of_lt h
 
+/-! ### Carriage: an extension travels in its own document
+
+    Where an extension's files are named, as distinct from what a node decides
+    about them. The decisions above are per node; this is per document, and it
+    is forced by how a reader that has never heard of an extension behaves.
+
+    A manifest reader validates strictly: a section it does not know is not
+    skipped but rejects the document it arrived in. That is the right default
+    for chain data, where an unrecognised section means the reader is too old to
+    be trusted with the rest. It also means a section cannot be an extension
+    point. Carrying an extension in the core document would make every reader
+    lacking that extension's schema refuse the core data as well - the one thing
+    carriage must never do. -/
+
+/-- A section name in a document. -/
+abbrev Section := Nat
+
+/-- A document: which sections it carries. -/
+abbrev Document := List Section
+
+/-- What a reader does with a document. -/
+inductive Readable where
+  | accepted
+  | rejected
+  deriving DecidableEq, Repr
+
+/-- A reader knows a set of section names and refuses any document carrying one
+    it does not. Strictness is the chain-data default, not a choice carriage
+    gets to make. -/
+def readWith (known : Section -> Bool) (d : Document) : Readable :=
+  if d.all known then Readable.accepted else Readable.rejected
+
+/-- **An unknown section rejects the whole document.** Not the section: the
+    document. This is why a reader cannot opt out of an extension by ignoring
+    it. -/
+theorem an_unknown_section_rejects_the_whole_document
+    (known : Section -> Bool) (d : Document) (sec : Section)
+    (hmember : sec ∈ d) (hunknown : known sec = false) :
+    readWith known d = Readable.rejected := by
+  have : d.all known = false := by
+    rw [List.all_eq_false]
+    exact ⟨sec, hmember, by simp [hunknown]⟩
+  simp [readWith, this]
+
+/-- **A core reader needs no extension schema.** A document carrying only
+    sections the reader knows is accepted however many extensions exist
+    elsewhere, because they are not in it. This is the whole of why carriage is
+    split. -/
+theorem a_core_document_reads_without_the_extension
+    (known : Section -> Bool) (core : Document) (h : core.all known = true) :
+    readWith known core = Readable.accepted := by
+  simp [readWith, h]
+
+/-- **Adding an extension to the core document breaks the core reader.** Stated
+    as the mistake rather than the rule. It needs no assumption about the
+    document it is added to, which is the point: a core document that read
+    perfectly well is covered, because what decides the outcome is the appended
+    section alone. -/
+theorem an_extension_in_the_core_document_breaks_the_core_reader
+    (known : Section -> Bool) (core : Document) (ext : Section)
+    (hunknown : known ext = false) :
+    readWith known (ext :: core) = Readable.rejected :=
+  an_unknown_section_rejects_the_whole_document known (ext :: core) ext
+    (List.mem_cons_self ..) hunknown
+
+/-- An extension's document is named by the capability segment that grants it,
+    which is the role token the file names already carry. -/
+def documentFor (role : Section) : Section := role
+
+/-- **The grant names the document.** There is no extension vocabulary to
+    define and no mapping to keep: the segment a grant narrows to is the name
+    the document travels under, so a node that can state what it is entitled to
+    offer can already say where to look for it. -/
+theorem the_grant_segment_names_the_document (role : Section) :
+    documentFor role = role := rfl
+
+/-- **One document per extension, and the core document carries core only.**
+    Two extensions never share a document, so a reader that knows one of them
+    is not made to understand the other. -/
+theorem two_extensions_do_not_share_a_document (a b : Section) (h : a ≠ b) :
+    documentFor a ≠ documentFor b := h
+
 end Archival

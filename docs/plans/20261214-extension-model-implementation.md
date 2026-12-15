@@ -178,6 +178,24 @@ allowlist, and `normalizeBlocks`' hand-rolled field copying. The typed-blocks pa
 untyped value, so the manifest-wide strict decode never sees it. Re-keying the carriage is the
 moment to remove that duplication rather than extend it.
 
+**Landed (carriage split):** `auxiliary` is out of `ChainTomlV2`, and an extension's files travel in
+`chain.ext.<role>.<enr-fp>.<genID>.toml` — `ExtensionToml`, carrying the role token the file names
+already use, so there is still no extension vocabulary and no mapping. The premise was checked by
+experiment rather than taken from the comment: `ParseV2` on an unknown section returns
+`unknown field(s)` and a nil manifest, so a section genuinely cannot be an extension point, and
+carrying one in the core document would make every reader lacking its schema refuse the core data
+too. That is now a rule — `Lookup`'s § Carriage — rather than a sentence in a struct comment.
+`AuxiliaryFileEntry` became `ExtensionFileEntry`, which is the vocabulary correction the model
+already made: extension says who processes the data, auxiliary says how long it is available.
+Deliberately **unwired** — nothing produces or reads an extension document yet, and the producer
+arrives with the worked examples in S7.
+
+**Not landed:** the window. A document declaring a complete coverage list with a 30-day horizon is a
+different offer from the same list with no expiry, and `ExtensionToml` cannot yet say which it is.
+Also not landed: the grant narrowings reserved as capability segments, and the three-place field
+mirroring (the struct, the `blockEntryKeys` allowlist, `normalizeBlocks`) this step was meant to
+remove rather than extend.
+
 ### S6 — The conformance suite
 
 The automation: one table-driven suite parameterised by a role descriptor, so registering a type

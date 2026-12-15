@@ -24,6 +24,64 @@
     "evidence": "exercised"
   },
   {
+    "file": "db/downloader/chaintoml_extension.go",
+    "decl": "ChainExtensionFileName",
+    "rules": [
+      "Lookup.Document",
+      "Lookup.Readable",
+      "Lookup.Section",
+      "Lookup.a_core_document_reads_without_the_extension",
+      "Lookup.an_extension_in_the_core_document_breaks_the_core_reader",
+      "Lookup.an_unknown_section_rejects_the_whole_document",
+      "Lookup.documentFor",
+      "Lookup.readWith",
+      "Lookup.the_grant_segment_names_the_document",
+      "Lookup.two_extensions_do_not_share_a_document"
+    ],
+    "hash": "9bcd6e76af0ef99c",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/downloader/chaintoml_extension.go",
+    "decl": "ExtensionToml",
+    "rules": [
+      "Lookup.Document",
+      "Lookup.Readable",
+      "Lookup.Section",
+      "Lookup.a_core_document_reads_without_the_extension",
+      "Lookup.an_extension_in_the_core_document_breaks_the_core_reader",
+      "Lookup.an_unknown_section_rejects_the_whole_document",
+      "Lookup.documentFor",
+      "Lookup.readWith",
+      "Lookup.the_grant_segment_names_the_document",
+      "Lookup.two_extensions_do_not_share_a_document"
+    ],
+    "hash": "18eb6e3266a02c56",
+    "evidence": "unmeasured",
+    "tags": [
+      "Lookup.the_grant_segment_names_the_document",
+      "Lookup.two_extensions_do_not_share_a_document"
+    ]
+  },
+  {
+    "file": "db/downloader/chaintoml_extension.go",
+    "decl": "ParseExtensionToml",
+    "rules": [
+      "Lookup.Document",
+      "Lookup.Readable",
+      "Lookup.Section",
+      "Lookup.a_core_document_reads_without_the_extension",
+      "Lookup.an_extension_in_the_core_document_breaks_the_core_reader",
+      "Lookup.an_unknown_section_rejects_the_whole_document",
+      "Lookup.documentFor",
+      "Lookup.readWith",
+      "Lookup.the_grant_segment_names_the_document",
+      "Lookup.two_extensions_do_not_share_a_document"
+    ],
+    "hash": "c4df48ef1f43385c",
+    "evidence": "exercised"
+  },
+  {
     "file": "db/downloader/chaintoml_v2.go",
     "decl": "ChainTomlV2.RefuseUnattested",
     "rules": [

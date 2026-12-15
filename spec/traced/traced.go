@@ -92,6 +92,117 @@ var CommandsScanCommitmentKVFiles = Translation{
 	},
 }
 
+// DownloaderChainExtensionFileName is the recorded translation of 10 rules
+// into db/downloader/chaintoml_extension.go, ChainExtensionFileName.
+//
+// Rules carried:
+//   - Lookup.Document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Readable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Section, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_core_document_reads_without_the_extension, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_extension_in_the_core_document_breaks_the_core_reader, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unknown_section_rejects_the_whole_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.documentFor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readWith, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_grant_segment_names_the_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_extensions_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/db/downloader.ChainExtensionFileName].
+//
+// Code hash 9bcd6e76af0ef99c; a test runs it.
+var DownloaderChainExtensionFileName = Translation{
+	File:     "db/downloader/chaintoml_extension.go",
+	Decl:     "ChainExtensionFileName",
+	Hash:     "9bcd6e76af0ef99c",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Document,
+		Lookup_Readable,
+		Lookup_Section,
+		Lookup_a_core_document_reads_without_the_extension,
+		Lookup_an_extension_in_the_core_document_breaks_the_core_reader,
+		Lookup_an_unknown_section_rejects_the_whole_document,
+		Lookup_documentFor,
+		Lookup_readWith,
+		Lookup_the_grant_segment_names_the_document,
+		Lookup_two_extensions_do_not_share_a_document,
+	},
+}
+
+// DownloaderExtensionToml is the recorded translation of 10 rules into
+// db/downloader/chaintoml_extension.go, ExtensionToml.
+//
+// Rules carried:
+//   - Lookup.Document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Readable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Section, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_core_document_reads_without_the_extension, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_extension_in_the_core_document_breaks_the_core_reader, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unknown_section_rejects_the_whole_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.documentFor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readWith, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_grant_segment_names_the_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_extensions_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/db/downloader.ExtensionToml].
+//
+// Code hash 18eb6e3266a02c56; the profile that produced this record does not describe it.
+var DownloaderExtensionToml = Translation{
+	File:     "db/downloader/chaintoml_extension.go",
+	Decl:     "ExtensionToml",
+	Hash:     "18eb6e3266a02c56",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_Document,
+		Lookup_Readable,
+		Lookup_Section,
+		Lookup_a_core_document_reads_without_the_extension,
+		Lookup_an_extension_in_the_core_document_breaks_the_core_reader,
+		Lookup_an_unknown_section_rejects_the_whole_document,
+		Lookup_documentFor,
+		Lookup_readWith,
+		Lookup_the_grant_segment_names_the_document,
+		Lookup_two_extensions_do_not_share_a_document,
+	},
+}
+
+// DownloaderParseExtensionToml is the recorded translation of 10 rules into
+// db/downloader/chaintoml_extension.go, ParseExtensionToml.
+//
+// Rules carried:
+//   - Lookup.Document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Readable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Section, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_core_document_reads_without_the_extension, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_extension_in_the_core_document_breaks_the_core_reader, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unknown_section_rejects_the_whole_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.documentFor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readWith, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_grant_segment_names_the_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_extensions_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/db/downloader.ParseExtensionToml].
+//
+// Code hash c4df48ef1f43385c; a test runs it.
+var DownloaderParseExtensionToml = Translation{
+	File:     "db/downloader/chaintoml_extension.go",
+	Decl:     "ParseExtensionToml",
+	Hash:     "c4df48ef1f43385c",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Document,
+		Lookup_Readable,
+		Lookup_Section,
+		Lookup_a_core_document_reads_without_the_extension,
+		Lookup_an_extension_in_the_core_document_breaks_the_core_reader,
+		Lookup_an_unknown_section_rejects_the_whole_document,
+		Lookup_documentFor,
+		Lookup_readWith,
+		Lookup_the_grant_segment_names_the_document,
+		Lookup_two_extensions_do_not_share_a_document,
+	},
+}
+
 // DownloaderChainTomlV2RefuseUnattested is the recorded translation of 9
 // rules into db/downloader/chaintoml_v2.go, ChainTomlV2.RefuseUnattested.
 //

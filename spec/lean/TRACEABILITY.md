@@ -319,7 +319,9 @@ Unmapped means nobody has checked, not that it is absent.
 ## The distribution format has no Lean home
 
 Implemented, tested and on the production path, with no rule to check it
-against — so the gap is in the model, not the code. Spec completeness is the
+against — so the gap is in the model, not the code. Carriage is the first part
+of it to get rules: `Lookup`'s § Carriage says why an extension travels in its
+own document, and the row above records it. Spec completeness is the
 bar, so these are listed as omissions. "No rule" is not one of MAPPING.md's
 levels because it is a statement about the spec side; the level column says how
 the code stands.
@@ -387,6 +389,7 @@ every read until the build finishes.
 | `Availability.gapAfter`, `Availability.a_gap_is_named_by_the_absent_range`, `Availability.a_contiguous_listing_names_no_gap` | `AVAILABILITY.md` § A consequence is not a cause | `db/state/dirty_files.go` `gapReport`, `visibilityRefusal` | `calcVisibleFiles` ← every file-change notification | **full** |
 | `Availability.an_unreadable_level_faults_rather_than_rejects` | `AVAILABILITY.md` § A level answers three things | `db/state/aggregator.go` `Aggregator.CheckExecutable` | `SpawnExecuteBlocksStage` ← staged sync | **full** |
 | `Availability.Supply`, `Availability.supplyAnswer`, `Availability.an_unread_catalogue_is_not_an_empty_one`, `Availability.an_unread_catalogue_faults_rather_than_rejects` | `AVAILABILITY.md` § A level answers three things | `node/components/storage/provider_unwind_history_ensure.go` `historyGapError` | `ensureHistoryForUnwindWalk` ← `Provider.Unwind` ← `SetHead` | **full** |
+| `Lookup.Section`, `Lookup.Document`, `Lookup.Readable`, `Lookup.readWith`, `Lookup.an_unknown_section_rejects_the_whole_document`, `Lookup.a_core_document_reads_without_the_extension`, `Lookup.an_extension_in_the_core_document_breaks_the_core_reader`, `Lookup.documentFor`, `Lookup.the_grant_segment_names_the_document`, `Lookup.two_extensions_do_not_share_a_document` | `LOOKUP.md` § Extension disposition | `db/downloader/chaintoml_extension.go` `ExtensionToml`, `ParseExtensionToml`, `ChainExtensionFileName` | *none — nothing produces or reads an extension document yet* | **unwired** |
 | `Availability.readable`, `Availability.a_member_below_the_frontier_is_refused` | `AVAILABILITY.md` § A level answers three things | `db/state/inverted_index.go` `admittedAbove` | every file-change notification | **full** |
 | `Availability.coverageFrom`, `Availability.remnants`, `Availability.a_gap_below_the_frontier_does_not_stop_the_reader`, `Availability.a_listing_entirely_below_the_frontier_reaches_it`, `Availability.a_gap_spanning_the_frontier_is_a_hole`, `Availability.a_listing_that_never_reached_the_frontier_is_behind`, `Availability.a_gap_above_the_frontier_still_holes` | `AVAILABILITY.md` § A level answers three things | `db/state/history.go` `coverageEndFrom`, `db/state/aggregator.go` `Aggregator.recalcVisibleFiles`, `Aggregator.CheckExecutable` | every file-change notification, `HistoryRoTx.checkFilesDBGap` ← startup, `SpawnExecuteBlocksStage` ← stage loop | **full** |
 
