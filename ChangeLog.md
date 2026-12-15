@@ -21,6 +21,7 @@
 
 ### Changed
 
+- rpc: raise the default `--rpc.gascap` from 50M to 200M, the go-ethereum default. A call without `gas` and with a nonzero gas price now needs the sender to cover 200M gas.
 - execution: remove EIP-4758 for Hegotá devnet-0. `SELFDESTRUCT` again clears code, storage and nonce for contracts created in the same transaction, while preserving any remaining balance under EIP-8246 (#27547).
 - execution: remove EIP-8253 for Hegotá devnet-0. Bogota activation no longer changes the nonce of accounts listed in `zeroNonceStorageAccounts`. Existing genesis files with this field still load (#27646).
 - rpc: `rpcdaemon` without `--datadir` returns `not available without a local datadir: start rpcdaemon with --datadir` instead of `method handler crashed` for `eth_getProof`, `eth_simulateV1` and, with commitment history, `eth_getWitness`, `eth_getTxWitness`, `debug_executionWitness`, `debug_intermediateRoots` and pre-Byzantium receipts (#27780).
