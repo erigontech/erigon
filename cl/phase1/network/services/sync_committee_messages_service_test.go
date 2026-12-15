@@ -114,6 +114,14 @@ func TestSyncCommitteesServiceUnsynced(t *testing.T) {
 	require.Error(t, s.ProcessMessage(context.TODO(), nil, nil))
 }
 
+func TestSyncCommitteesIgnorePhase0(t *testing.T) {
+	s, synced, clock := setupSyncCommitteesServiceTest(t, gomock.NewController(t))
+	require.NoError(t, synced.OnOwnedHeadStateWithBlockRoot(state.New(&clparams.MainnetBeaconConfig), common.Hash{}))
+	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(uint64(0)).Return(true).AnyTimes()
+	msg := &SyncCommitteeMessageForGossip{SyncCommitteeMessage: &cltypes.SyncCommitteeMessage{}}
+	require.ErrorIs(t, s.ProcessMessage(t.Context(), new(uint64), msg), ErrIgnore)
+}
+
 func TestSyncCommitteesBadTiming(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

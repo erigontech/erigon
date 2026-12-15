@@ -64,16 +64,30 @@ func TestSetupENRAttestationSubnets(t *testing.T) {
 	tests := []struct {
 		name         string
 		subscribeAll bool
+		phase0       bool
 		wantAttnets  uint64
 		wantSyncnets byte
 	}{
 		{name: "persistent subnets are set later", wantAttnets: 0, wantSyncnets: 0x00},
 		{name: "subscribe all", subscribeAll: true, wantAttnets: 64, wantSyncnets: 0x0f},
+		{name: "phase0 subscribe all", subscribeAll: true, phase0: true, wantAttnets: 64},
+		{name: "phase0 persistent subnets", phase0: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p, listener := newENRTestP2P(t, tt.subscribeAll)
+			if tt.phase0 {
+				cfg := p.cfg.BeaconConfig
+				far := cfg.FarFutureEpoch
+				cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = far, far, far
+				cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = far, far, far
+				cfg.GloasForkEpoch, cfg.HezeForkEpoch = far, far
+				cfg.BlobSchedule = nil
+				cfg.GasLimitSchedule = nil
+				cfg.InitializeForkSchedule()
+				p.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+			}
 			require.NoError(t, p.setupENR())
 
 			var attnets bitfield.Bitvector64
@@ -82,6 +96,13 @@ func TestSetupENRAttestationSubnets(t *testing.T) {
 			var syncnets bitfield.Bitvector4
 			require.NoError(t, listener.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, &syncnets)))
 			require.Equal(t, []byte{tt.wantSyncnets}, syncnets.Bytes())
+			p.UpdateENRSyncNets(1, true)
+			require.NoError(t, listener.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, &syncnets)))
+			if tt.phase0 {
+				require.Equal(t, []byte{0}, syncnets.Bytes())
+			} else {
+				require.Equal(t, []byte{tt.wantSyncnets | 0x02}, syncnets.Bytes())
+			}
 		})
 	}
 }

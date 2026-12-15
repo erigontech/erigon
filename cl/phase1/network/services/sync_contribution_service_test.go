@@ -91,6 +91,19 @@ func TestSyncContributionServiceUnsynced(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestSyncContributionIgnorePhase0(t *testing.T) {
+	s, synced, clock := setupSyncContributionServiceTest(t, gomock.NewController(t))
+	cfg := &clparams.MainnetBeaconConfig
+	require.NoError(t, synced.OnOwnedHeadStateWithBlockRoot(state.New(cfg), common.Hash{}))
+	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(uint64(0)).Return(true).AnyTimes()
+	bits := make([]byte, cfg.SyncCommitteeAggregationBitsSize())
+	bits[0] = 1
+	msg := &SignedContributionAndProofForGossip{SignedContributionAndProof: &cltypes.SignedContributionAndProof{
+		Message: &cltypes.ContributionAndProof{Contribution: &cltypes.Contribution{AggregationBits: bits}},
+	}}
+	require.ErrorIs(t, s.ProcessMessage(t.Context(), nil, msg), ErrIgnore)
+}
+
 func TestSyncContributionServiceBadTiming(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

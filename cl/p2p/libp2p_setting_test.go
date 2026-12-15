@@ -198,6 +198,31 @@ func TestPubsubOptionsRefuseNonGossipTopics(t *testing.T) {
 	require.ErrorContains(t, err, "subscription filter")
 }
 
+func TestPubsubSyncAndLightClientTopics(t *testing.T) {
+	ps := newTestGossipSub(t, "mainnet")
+	_, cfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+	for _, epoch := range []uint64{0, cfg.AltairForkEpoch} {
+		digest, err := clock.ComputeForkDigest(epoch)
+		require.NoError(t, err)
+		for _, name := range []string{
+			gossip.TopicNameSyncCommittee(0),
+			gossip.TopicNameSyncCommitteeContributionAndProof,
+			gossip.TopicNameLightClientFinalityUpdate,
+			gossip.TopicNameLightClientOptimisticUpdate,
+		} {
+			t.Run(cfg.GetCurrentStateVersion(epoch).String()+"/"+name, func(t *testing.T) {
+				_, err := ps.Join("/eth2/" + hex.EncodeToString(digest[:]) + "/" + name + "/" + gossip.SSZSnappyCodec)
+				if epoch == 0 {
+					require.ErrorContains(t, err, "subscription filter")
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
+}
+
 func TestGossipMessageHasPriority(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -370,12 +395,12 @@ func TestPubsubHelloSubscriptionsFitPeerLimits(t *testing.T) {
 	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName("mainnet")
 	require.NoError(t, err)
 	manager := &p2pManager{cfg: &P2PConfig{NetworkConfig: networkConfig, BeaconConfig: beaconConfig}, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig)}
-	digests, err := manager.scheduledForkDigests(beaconConfig)
-	require.NoError(t, err)
 	var topics []string
-	for _, digest := range digests[:2] {
+	for _, epoch := range []uint64{beaconConfig.ElectraForkEpoch, beaconConfig.FuluForkEpoch} {
+		digest, err := manager.ethClock.ComputeForkDigest(epoch)
+		require.NoError(t, err)
 		for _, name := range gossipTopicNames(networkConfig, beaconConfig) {
-			topics = append(topics, "/eth2/"+digest+"/"+name+"/"+gossip.SSZSnappyCodec)
+			topics = append(topics, "/eth2/"+hex.EncodeToString(digest[:])+"/"+name+"/"+gossip.SSZSnappyCodec)
 		}
 	}
 	require.Len(t, topics, 436)
