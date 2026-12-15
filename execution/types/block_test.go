@@ -697,8 +697,18 @@ func TestCopyTxs(t *testing.T) {
 		}
 	}
 
+	frame := NewTRand().RandFrameTransaction(true)
+	frame.NonceKeys.raw = &rlp.RawValue{0xc2, 1, 2}
+	frame.BlobVersionedHashes = []common.Hash{{1}}
+	txs = append(txs, frame)
+
 	copies := CopyTxs(txs)
-	assert.Equal(t, txs, copies)
+	require.Equal(t, txs, copies)
+	copied := copies[len(copies)-1].(*FrameTransaction)
+	copied.Frames[0].Data[FrameProofHeaderSize] ^= 1
+	(*copied.NonceKeys.raw)[1]++
+	assert.NotEqual(t, frame.Frames, copied.Frames)
+	assert.NotEqual(t, frame.NonceKeys, copied.NonceKeys)
 }
 
 func TestCopyHeader(t *testing.T) {
