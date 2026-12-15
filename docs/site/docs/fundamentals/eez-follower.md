@@ -105,7 +105,7 @@ In peers mode the follower takes the history below the root that L1's finalized 
   --nodiscover --trustedpeers=enode://<node-a>@<host>:30303
 ```
 
-An L1-only boot on a rollup0 network checks the same root: it stops with "L1 history incomplete" when L1 no longer serves a block more than 64 below its head that the scan needs, or when the scan ends without the root L1 had finalized before it.
+An L1-only boot on a rollup0 network checks the same root: it stops with "L1 history incomplete" when L1 no longer serves a block more than 64 below its head that the scan needs, or when the scan ends without the root L1 had finalized before it, and otherwise finalizes the block of that root. A boot over local history stops with "L1 does not know the rollup of the local chain" when L1 knows the rollup neither at its finalized block nor at its head; while L1's head is below the L1 block of the reconcile checkpoint it waits instead, as an L1 restarting with the node would be.
 
 ### Signed heads
 
@@ -183,7 +183,7 @@ The sequencer keeps the txpool, without gossip, and serves its blocks to its [L2
 
 | Flag | Default | Description |
 |---|---|---|
-| `--eez.enabled` | | Run an EEZ chain, derived from L1 by the follower: the EEZ networks for `--chain`, the `l2` config section, transaction type `0x76` and the EEZ rules. Every other `--eez.*` flag requires it. |
+| `--eez.enabled` | | Run an EEZ chain, derived from L1 by the follower: the EEZ networks for `--chain`, the `l2` config section, the EEZ transaction types and the EEZ rules. Every other `--eez.*` flag requires it. |
 | `--eez.l1.rpc` | | JSON-RPC endpoint of the L1 node. A running node needs this, `--eez.l1.kv` or `--eez.chain`. |
 | `--eez.l1.kv` | | Private API address of an Erigon L1 node. |
 | `--eez.l1.beacon` | | Beacon API of the L1, which serves the blobs of rollupX batches. |
@@ -214,7 +214,7 @@ The sequencer keeps the txpool, without gossip, and serves its blocks to its [L2
 
 ## Restarts and L1 reorgs
 
-The follower records its latest settlement in `<datadir>/eez/eez-reconcile-checkpoint`. On restart it resumes there when L1 and the local chain still hold that settlement; otherwise it resumes at the newest settlement whose block the local chain holds, and failing that from the registry's deploy block. The finalized block stays finalized across the restart, up to the settlement it resumes at.
+The follower records its latest settlement in `<datadir>/eez/eez-reconcile-checkpoint`. On restart it resumes there when L1 and the local chain still hold that settlement; otherwise it resumes at the newest settlement whose block the local chain holds, and failing that from the registry's deploy block. The finalized block stays finalized across the restart, up to the settlement it resumes at, and an L1-only boot raises it to the block of the root L1 finalized ([History at L1 finality](#history-at-l1-finality)).
 
 An L1 reorg that drops settlements moves the head and the safe block back to what the remaining settlements settled, and the replacement branch is derived. One that drops the settlement the follower resumed at makes it look for a resume point again, as on restart. A reorg deeper than `--eez.l1.reorgdepth`, or one that drops a finalized settlement, stops the node.
 
@@ -233,9 +233,7 @@ The `eez` namespace, enabled with `--http.api=...,eez`:
 - `eez_getUnsafeBlockAnnouncement(blockNumber)`: under the spec's production rules, the RLP-encoded App. D.6 announcement of a canonical block that a sequencer with `--eez.sequencer.keyfile` produced or a follower with `--eez.sequencer.rpc` took; otherwise `null`.
 - `eez_sequencerStatus()`: on a sequencer, the Live, Future and Sync blocks produced since start, the latest produced block, the Sync block of the latest slot and the consecutive Sync blocks skipped off the grid.
 
-EEZ system transactions (type `0x76`) render with the gas limit of their rule set, a zero gas price and zero signature values, from the system address. The gas limit is `2000000` on rollup0 networks. On rollupX v0.0.1 networks it is the cap of `16777216`: a rollupX system transaction runs with the gas its block has left, up to that cap.
-
-On rollupX v0.1 networks, native transactions (type `0x45`) and L1 history updates (type `0x46`) render the same way, from `0xfffffffffffffffffffffffffffffffffffffffe`, with `yParity` and, for type `0x45`, an empty access list. Their `sourceHash`, `version` and `blocks` fields are not rendered.
+EEZ system transactions render with their gas limit, a zero gas price and zero signature values, from their system address. On rollup0 and rollupX v0.1 networks, native transactions (type `0x45`), and on rollupX v0.1 networks L1 history updates (type `0x46`), come from `0xfffffffffffffffffffffffffffffffffffffffe`, with `yParity` and, for type `0x45`, an empty access list; their `sourceHash`, `version` and `blocks` fields are not rendered. A native transaction's gas limit is what its position in the block leaves, up to `16777216`. Type `0x76` runs on rollupX v0.0.1 networks only, from the system address, with the gas its block has left, up to the same cap.
 
 ## Metrics and logs
 
