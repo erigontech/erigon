@@ -27,6 +27,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	commonerrors "github.com/erigontech/erigon/common/errors"
@@ -199,7 +201,7 @@ func warmBALCommitment(ctx context.Context, db kv.RoDB, keys [][]byte, workers i
 	return err
 }
 
-func balCommitmentContextFactory(db kv.RoDB, cacheStats *balCommitmentCacheStats, onErr func(error), seen *seenKeySet) commitment.TrieContextFactory {
+func balCommitmentContextFactory(db kv.RoDB, cacheStats *balCommitmentCacheStats, onErr func(error), seen *lru.Cache[string, struct{}]) commitment.TrieContextFactory {
 	return func(workerCtx context.Context) (commitment.PatriciaContext, func()) {
 		tx, err := db.BeginRo(kv.WithNonBlockingAcquire(workerCtx)) //nolint:gocritic // The returned cleanup owns Rollback.
 		if err != nil {
@@ -230,46 +232,34 @@ func balCommitmentContextFactory(db kv.RoDB, cacheStats *balCommitmentCacheStats
 
 const seenKeySetCap = 1 << 16
 
-type seenKeySet struct {
-	mu sync.Mutex
-	m  map[string]struct{}
-}
-
-func (s *seenKeySet) add(k []byte) bool {
-	s.mu.Lock()
-	if _, ok := s.m[string(k)]; ok {
-		s.mu.Unlock()
-		return false
-	}
-	if len(s.m) >= seenKeySetCap {
-		clear(s.m)
-	}
-	s.m[string(k)] = struct{}{}
-	s.mu.Unlock()
-	return true
-}
-
 type branchPrefetchContext struct {
 	*balCommitmentContext
-	seen  *seenKeySet
+	seen  *lru.Cache[string, struct{}]
 	touch byte
 }
 
 func (c *branchPrefetchContext) PrefetchLeaf(hashedKey, accountAddr, storageAddr []byte) {
-	if len(accountAddr) == length.Addr && !bytes.Equal(commitment.KeyToHexNibbleHash(accountAddr), hashedKey) && c.seen.add(accountAddr) {
-		if v, _, err := c.tx.GetLatest(kv.AccountsDomain, accountAddr, kv.GetLatestOptions{}); err == nil && len(v) > 0 {
-			c.touch ^= v[len(v)-1]
+	if len(accountAddr) == length.Addr && !bytes.Equal(commitment.KeyToHexNibbleHash(accountAddr), hashedKey) {
+		if dup, _ := c.seen.ContainsOrAdd(string(accountAddr), struct{}{}); !dup {
+			if v, _, err := c.tx.GetLatest(kv.AccountsDomain, accountAddr, kv.GetLatestOptions{}); err == nil && len(v) > 0 {
+				c.touch ^= v[len(v)-1]
+			}
 		}
 	}
-	if len(storageAddr) == length.Addr+length.Hash && !bytes.Equal(commitment.KeyToHexNibbleHash(storageAddr), hashedKey) && c.seen.add(storageAddr) {
-		if v, _, err := c.tx.GetLatest(kv.StorageDomain, storageAddr, kv.GetLatestOptions{}); err == nil && len(v) > 0 {
-			c.touch ^= v[len(v)-1]
+	if len(storageAddr) == length.Addr+length.Hash && !bytes.Equal(commitment.KeyToHexNibbleHash(storageAddr), hashedKey) {
+		if dup, _ := c.seen.ContainsOrAdd(string(storageAddr), struct{}{}); !dup {
+			if v, _, err := c.tx.GetLatest(kv.StorageDomain, storageAddr, kv.GetLatestOptions{}); err == nil && len(v) > 0 {
+				c.touch ^= v[len(v)-1]
+			}
 		}
 	}
 }
 
 func StartBranchPrefetch(ctx context.Context, db kv.RoDB, workers int) *commitment.Warmuper {
-	seen := &seenKeySet{m: make(map[string]struct{})}
+	seen, err := lru.New[string, struct{}](seenKeySetCap)
+	if err != nil {
+		panic(err)
+	}
 	prefetch := commitment.NewWarmuper(ctx, commitment.WarmupConfig{
 		Enabled:    true,
 		CtxFactory: balCommitmentContextFactory(db, new(balCommitmentCacheStats), func(error) {}, seen),

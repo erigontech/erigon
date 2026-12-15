@@ -875,14 +875,3 @@ func TestBranchPrefetchReadsSplitLeafValues(t *testing.T) {
 		require.Equal(t, 0, db.totalLeafReads())
 	})
 }
-
-func TestSeenKeySetStaysBounded(t *testing.T) {
-	s := seenKeySet{m: make(map[string]struct{})}
-	var k [8]byte
-	for i := range seenKeySetCap + 10 {
-		binary.BigEndian.PutUint64(k[:], uint64(i))
-		require.True(t, s.add(k[:]))
-		require.LessOrEqual(t, len(s.m), seenKeySetCap)
-	}
-	require.False(t, s.add(k[:]))
-}
