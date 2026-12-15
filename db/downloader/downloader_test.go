@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -149,6 +151,233 @@ func TestAddNewSeedableFileCaplinStateType(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(test.dirs.Snap, "caplin"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, name), nil, 0o644))
 	require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), name))
+}
+
+func symlinkSnapDomain(t *testing.T, dirs datadir.Dirs) (outside string) {
+	outside = t.TempDir()
+	require.NoError(t, dir.RemoveAll(dirs.SnapDomain))
+	require.NoError(t, os.Symlink(outside, dirs.SnapDomain))
+	return
+}
+
+func TestAddNewSeedableFileThroughSymlinkedDir(t *testing.T) {
+	test := newDownloaderTest(t)
+	data := bytes.Repeat([]byte{0xab}, 3*downloadercfg.DefaultPieceSize+1)
+	outside := symlinkSnapDomain(t, test.dirs)
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "v1.1-accounts.0-32.kv"), data, 0o644))
+
+	name := "domain/v1.1-accounts.0-32.kv"
+	require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), name))
+	tt, ok := test.downloader.torrentsByName[name]
+	require.True(t, ok)
+	require.True(t, tt.Complete().Bool())
+	require.Equal(t, int64(len(data)), tt.BytesCompleted())
+}
+
+func TestAddNewSeedableFileRefusesNonRegularSnapshotPaths(t *testing.T) {
+	const file = "v1.1-accounts.0-32.kv"
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, domain string)
+	}{
+		{"file symlink", func(t *testing.T, domain string) {
+			target := filepath.Join(t.TempDir(), file)
+			require.NoError(t, os.WriteFile(target, []byte("data"), 0o644))
+			require.NoError(t, os.Symlink(target, filepath.Join(domain, file)))
+		}},
+		{"directory at part path", func(t *testing.T, domain string) {
+			require.NoError(t, os.WriteFile(filepath.Join(domain, file), []byte("data"), 0o644))
+			require.NoError(t, os.Mkdir(filepath.Join(domain, file+".part"), 0o755))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newDownloaderTest(t)
+			tc.setup(t, test.dirs.SnapDomain)
+			err := test.downloader.AddNewSeedableFile(t.Context(), "domain/"+file)
+			require.ErrorContains(t, err, "not a regular file")
+			require.NoFileExists(t, filepath.Join(test.dirs.SnapDomain, file+".torrent"))
+			_, registered := test.downloader.torrentsByName["domain/"+file]
+			require.False(t, registered)
+		})
+	}
+}
+
+func TestSnapshotStorageChecksTheStoragePath(t *testing.T) {
+	const file = "v1.1-accounts.0-32.kv"
+	inDomain := metainfo.FileInfo{Length: 1, Path: []string{"domain", file}}
+	regularSnapshot := func(t *testing.T, dirs datadir.Dirs) {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, file), []byte("x"), 0o644))
+	}
+	for _, tc := range []struct {
+		name    string
+		info    metainfo.Info
+		setup   func(t *testing.T, dirs datadir.Dirs)
+		wantErr bool
+	}{
+		{"regular file at parent", metainfo.Info{Name: "domain/" + file, Length: 1}, func(t *testing.T, dirs datadir.Dirs) {
+			require.NoError(t, dir.RemoveAll(dirs.SnapDomain))
+			require.NoError(t, os.WriteFile(dirs.SnapDomain, []byte("data"), 0o644))
+		}, true},
+		{"no name", metainfo.Info{Name: metainfo.NoName, Files: []metainfo.FileInfo{inDomain}}, func(t *testing.T, dirs datadir.Dirs) {
+			require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "x"), filepath.Join(dirs.SnapDomain, file)))
+		}, true},
+		{"dangling dir symlink", metainfo.Info{Name: "domain/" + file, Length: 1}, func(t *testing.T, dirs datadir.Dirs) {
+			require.NoError(t, dir.RemoveAll(dirs.SnapDomain))
+			require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "unmounted"), dirs.SnapDomain))
+		}, true},
+		{"regular snapshot", metainfo.Info{Name: "domain/" + file, Length: 1}, regularSnapshot, false},
+		{"dot name", metainfo.Info{Name: ".", Files: []metainfo.FileInfo{inDomain}}, regularSnapshot, false},
+		{"rooted name", metainfo.Info{Name: "/../domain/" + file, Length: 1}, func(t *testing.T, dirs datadir.Dirs) {
+			regularSnapshot(t, dirs)
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.DataDir, "domain"), []byte("data"), 0o644))
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newDownloaderTest(t)
+			tc.setup(t, test.dirs)
+			info := tc.info
+			info.PieceLength = downloadercfg.DefaultPieceSize
+			info.Pieces = make([]byte, metainfo.HashSize)
+			impl, err := test.downloader.torrentStorage.OpenTorrent(t.Context(), &info, metainfo.Hash{1})
+			if err == nil && impl.Close != nil {
+				require.NoError(t, impl.Close())
+			}
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestCheckSnapshotFilePathRefusesRegularFileRoot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "snapshots")
+	require.NoError(t, os.WriteFile(root, []byte("data"), 0o644))
+	require.Error(t, checkSnapshotFilePath(root, filepath.Join(root, "v1.1-000000-000500-headers.seg")))
+}
+
+func TestDownloadSnapshotsResumesThroughSymlinkedDir(t *testing.T) {
+	const name = "domain/v1.1-accounts.0-32.kv"
+	data := bytes.Repeat([]byte{0xcd}, 3*downloadercfg.DefaultPieceSize+1)
+	src := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "domain"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(src, name), data, 0o644))
+	_, err := BuildTorrentIfNeed(t.Context(), name, src, NewAtomicTorrentFS(src))
+	require.NoError(t, err)
+	mi, err := metainfo.LoadFromFile(filepath.Join(src, name+".torrent"))
+	require.NoError(t, err)
+	webseed := httptest.NewServer(http.FileServer(http.Dir(src)))
+	t.Cleanup(webseed.Close)
+
+	test := newDownloaderTest(t)
+	test.cfg.WebSeedUrls = []string{webseed.URL + "/"}
+	outside := symlinkSnapDomain(t, test.dirs)
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "v1.1-accounts.0-32.kv.part"), data[:len(data)/2], 0o644))
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	require.NoError(t, test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: name, InfoHash: mi.HashInfoBytes()}}, "test"))
+	got, err := os.ReadFile(filepath.Join(outside, "v1.1-accounts.0-32.kv"))
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(data, got))
+	require.NoFileExists(t, filepath.Join(outside, "v1.1-accounts.0-32.kv.part"))
+}
+
+func TestDownloadSnapshotsRefusesNonRegularSnapshotPaths(t *testing.T) {
+	const file = "v1.1-accounts.0-32.kv"
+	const name = "domain/" + file
+	const size = 3*downloadercfg.DefaultPieceSize + 1
+	buildTorrent := func(dir string, fill byte) []byte {
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "domain"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), bytes.Repeat([]byte{fill}, size), 0o644))
+		_, err := BuildTorrentIfNeed(t.Context(), name, dir, NewAtomicTorrentFS(dir))
+		require.NoError(t, err)
+		b, err := os.ReadFile(filepath.Join(dir, name+".torrent"))
+		require.NoError(t, err)
+		return b
+	}
+	src := t.TempDir()
+	torrentBytes := buildTorrent(src, 0xcd)
+	otherTorrentBytes := buildTorrent(t.TempDir(), 0xce)
+	mi, err := metainfo.Load(bytes.NewReader(torrentBytes))
+	require.NoError(t, err)
+	webseed := httptest.NewServer(http.FileServer(http.Dir(src)))
+	t.Cleanup(webseed.Close)
+	fileSymlink := func(t *testing.T, domain string) {
+		require.NoError(t, os.Symlink(filepath.Join(src, name), filepath.Join(domain, file)))
+	}
+	for _, tc := range []struct {
+		name     string
+		setup    func(t *testing.T, domain string)
+		torrent  []byte
+		fromDisk bool
+		retry    bool
+	}{
+		{"file symlink", fileSymlink, torrentBytes, false, true},
+		{"file symlink added from disk", fileSymlink, torrentBytes, true, true},
+		{"file symlink added from disk with another infohash", fileSymlink, otherTorrentBytes, true, false},
+		{"directory at part path", func(t *testing.T, domain string) {
+			require.NoError(t, os.Mkdir(filepath.Join(domain, file+".part"), 0o755))
+		}, torrentBytes, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newDownloaderTest(t)
+			test.cfg.WebSeedUrls = []string{webseed.URL + "/"}
+			require.NoError(t, os.WriteFile(filepath.Join(test.dirs.SnapDomain, file+".torrent"), tc.torrent, 0o644))
+			tc.setup(t, test.dirs.SnapDomain)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if tc.fromDisk {
+				_, err := test.downloader.AddTorrentsFromDisk(ctx)
+				require.NoError(t, err)
+				_, registered := test.downloader.torrentsByName[name]
+				require.True(t, registered)
+			}
+			err := test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: name, InfoHash: mi.HashInfoBytes()}}, "test")
+			require.ErrorContains(t, err, "not a regular file")
+			_, registered := test.downloader.torrentsByName[name]
+			require.Equal(t, tc.fromDisk, registered)
+			if tc.retry {
+				data, err := os.ReadFile(filepath.Join(src, name))
+				require.NoError(t, err)
+				require.NoError(t, dir.RemoveFile(filepath.Join(test.dirs.SnapDomain, file)))
+				require.NoError(t, os.WriteFile(filepath.Join(test.dirs.SnapDomain, file), data, 0o644))
+				require.NoError(t, test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: name, InfoHash: mi.HashInfoBytes()}}, "test"))
+			}
+		})
+	}
+}
+
+func TestDownloadSnapshotsRefusesBeforeInvalidatingData(t *testing.T) {
+	const file = "v1.1-accounts.0-32.kv"
+	const name = "domain/" + file
+	target := filepath.Join(t.TempDir(), file)
+	require.NoError(t, os.WriteFile(target, []byte("linked"), 0o644))
+	for _, tc := range []struct {
+		name         string
+		link, linked string
+	}{
+		{"file symlink over partial data", file, file + ".part"},
+		{"part symlink", file + ".part", file},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newDownloaderTest(t)
+			regular := filepath.Join(test.dirs.SnapDomain, tc.linked)
+			require.NoError(t, os.WriteFile(regular, []byte("partial"), 0o644))
+			require.NoError(t, os.Symlink(target, filepath.Join(test.dirs.SnapDomain, tc.link)))
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			err := test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: name, InfoHash: snaptype.Hex2InfoHash("aa")}}, "test")
+			require.ErrorContains(t, err, "not a regular file")
+			fi, err := os.Lstat(regular)
+			require.NoError(t, err)
+			require.True(t, fi.Mode().IsRegular())
+			got, err := os.ReadFile(regular)
+			require.NoError(t, err)
+			require.Equal(t, "partial", string(got))
+		})
+	}
 }
 
 func TestChangeInfoHashOfSameFile(t *testing.T) {
