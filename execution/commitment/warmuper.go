@@ -149,9 +149,6 @@ type leafPrefetcher interface {
 }
 
 func cellPlainKeys(data []byte, pos int, fields branch.CellFields) (accountAddr, storageAddr []byte) {
-	if fields&^knownCellFields != 0 {
-		return nil, nil
-	}
 	for _, f := range [...]branch.CellFields{branch.FieldExtension, branch.FieldAccountAddr, branch.FieldStorageAddr, branch.FieldHash, branch.FieldStateHash} {
 		if fields&f == 0 {
 			continue
