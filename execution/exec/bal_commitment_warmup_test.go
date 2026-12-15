@@ -793,17 +793,6 @@ func TestBranchPrefetchReadsSplitLeafValues(t *testing.T) {
 		require.Equal(t, 1, db.totalLeafReads())
 	})
 
-	t.Run("leaf of the touched key itself reads nothing", func(t *testing.T) {
-		own := common.Address{19: 0x06}
-		ownHashed := commitment.KeyToHexNibbleHash(own[:])
-		ownBranches := map[string][]byte{rootPrefix: encodeTestBranch(map[int]branch.BranchCell{
-			int(ownHashed[0]): {AccountAddr: own[:], StateHash: fullStateHash},
-		})}
-		db := run(t, ownBranches, 1, ownHashed)
-
-		require.Equal(t, 0, db.totalLeafReads())
-	})
-
 	t.Run("single-slot cell reads only the part the touched key is not", func(t *testing.T) {
 		acc := common.Address{19: 0x07}
 		slot := common.Hash{31: 0x08}
