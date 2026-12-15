@@ -42,16 +42,14 @@ type splitLeafMemState struct {
 	branches map[string][]byte
 
 	recordMu  sync.Mutex
-	recording bool
-	foldReads map[leafValueReadKey]int
+	foldReads map[leafValueReadKey]struct{}
 }
 
 func newSplitLeafMemState() *splitLeafMemState {
 	return &splitLeafMemState{
-		accounts:  make(map[string]commitment.Update),
-		storage:   make(map[string]commitment.Update),
-		branches:  make(map[string][]byte),
-		foldReads: make(map[leafValueReadKey]int),
+		accounts: make(map[string]commitment.Update),
+		storage:  make(map[string]commitment.Update),
+		branches: make(map[string][]byte),
 	}
 }
 
@@ -94,8 +92,8 @@ func (s *splitLeafMemState) Storage(plainKey []byte) (*commitment.Update, error)
 
 func (s *splitLeafMemState) recordFoldRead(domain kv.Domain, key []byte) {
 	s.recordMu.Lock()
-	if s.recording {
-		s.foldReads[leafValueReadKey{domain: domain, key: string(key)}]++
+	if s.foldReads != nil {
+		s.foldReads[leafValueReadKey{domain: domain, key: string(key)}] = struct{}{}
 	}
 	s.recordMu.Unlock()
 }
@@ -362,21 +360,17 @@ func TestBranchPrefetchCoversFoldLeafReads(t *testing.T) {
 				recDB := run(t, st.branches, 4, hashed...)
 
 				st.apply(b2.keys, b2.upds)
-				st.recording = true
+				st.foldReads = make(map[leafValueReadKey]struct{})
 				_, forks := processRound(t, st, par, blob, b2.keys, b2.upds)
-				st.recording = false
 
-				var totalReads, prefetched, missed int
 				var missedDesc []string
 				for rk := range st.foldReads {
-					totalReads++
-					if recDB.count(rk.domain, []byte(rk.key)) > 0 {
-						prefetched++
-					} else {
-						missed++
+					if recDB.count(rk.domain, []byte(rk.key)) == 0 {
 						missedDesc = append(missedDesc, fmt.Sprintf("%s:%s", rk.domain, hex.EncodeToString([]byte(rk.key))))
 					}
 				}
+				totalReads, missed := len(st.foldReads), len(missedDesc)
+				prefetched := totalReads - missed
 				t.Logf("fold_reads=%d prefetched=%d missed=%d prefetch_reads=%d missed_keys=%v", totalReads, prefetched, missed, recDB.totalLeafReads(), missedDesc)
 				require.Equal(t, sc.foldReads, totalReads, "fold leaf reads")
 				require.Equal(t, sc.missed, missed, "fold leaf reads the prefetch did not cover: %v", missedDesc)
