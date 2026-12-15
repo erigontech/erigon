@@ -28,7 +28,7 @@ import (
 func TestAccepts_AnUndeclaredAttestationIsRefusedLikeAnUnvouchedOne(t *testing.T) {
 	t.Parallel()
 
-	requiring := TypeDisposition{RequireAttested: true}
+	requiring := Disposition{RequireAttested: true}
 
 	silent := ContentOffer{Integrity: true, Attestation: AttestationUndeclared}
 	explicit := ContentOffer{Integrity: true, Attestation: AttestationUnvouched}
@@ -45,7 +45,7 @@ func TestAccepts_AnUndeclaredAttestationIsRefusedLikeAnUnvouchedOne(t *testing.T
 func TestAccepts_AnUnvouchedOfferServesAConsumerThatDidNotAsk(t *testing.T) {
 	t.Parallel()
 
-	asking := TypeDisposition{RequireAttested: false}
+	asking := Disposition{RequireAttested: false}
 
 	require.True(t, asking.Accepts(ContentOffer{Integrity: true, Attestation: AttestationUnvouched}))
 	require.True(t, asking.Accepts(ContentOffer{Integrity: true, Attestation: AttestationUndeclared}))
@@ -57,7 +57,7 @@ func TestAccepts_NoPolicyAcceptsBrokenIntegrity(t *testing.T) {
 	t.Parallel()
 
 	for _, requireAttested := range []bool{false, true} {
-		d := TypeDisposition{RequireAttested: requireAttested}
+		d := Disposition{RequireAttested: requireAttested}
 		for _, a := range []Attestation{AttestationUndeclared, AttestationUnvouched, AttestationVouched} {
 			require.False(t, d.Accepts(ContentOffer{Integrity: false, Attestation: a}),
 				"require_attested=%v attestation=%s", requireAttested, a)

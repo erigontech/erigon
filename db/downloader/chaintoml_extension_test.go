@@ -55,8 +55,8 @@ func TestExtensionDocumentRoundTrips(t *testing.T) {
 	t.Parallel()
 
 	in := &ExtensionToml{
-		Version: ExtensionTomlVersion,
-		Type:    "rcache",
+		Version:   ExtensionTomlVersion,
+		Namespace: "rcache",
 		Files: []ExtensionFileEntry{{
 			Name: "domain/v2.0-rcache.0-64.kv",
 			Hash: "a1",
@@ -74,7 +74,7 @@ func TestExtensionDocumentRoundTrips(t *testing.T) {
 
 	out, err := ParseExtensionToml(enc)
 	require.NoError(t, err)
-	require.Equal(t, "rcache", out.Type)
+	require.Equal(t, "rcache", out.Namespace)
 	require.Len(t, out.Files, 1)
 	require.Equal(t, in.Files[0].Name, out.Files[0].Name)
 	require.Equal(t, uint64(42), out.Files[0].Size)
@@ -86,21 +86,21 @@ func TestExtensionDocumentRoundTrips(t *testing.T) {
 // A document that names no type cannot be matched to a grant, and one of an
 // unknown version cannot be read safely — both are refusals rather than
 // defaults.
-func TestExtensionDocumentNeedsAVersionAndAType(t *testing.T) {
+func TestExtensionDocumentNeedsAVersionAndANamespace(t *testing.T) {
 	t.Parallel()
 
 	_, err := ParseExtensionToml([]byte("version = 1\n"))
-	require.ErrorContains(t, err, "names no snapshot type")
+	require.ErrorContains(t, err, "names no namespace")
 
-	_, err = ParseExtensionToml([]byte("version = 99\ntype = \"rcache\"\n"))
+	_, err = ParseExtensionToml([]byte("version = 99\nnamespace = \"rcache\"\n"))
 	require.ErrorContains(t, err, "is not 1")
 
-	_, err = ParseExtensionToml([]byte("version = 1\ntype = \"rcache\"\nnot_a_field = 3\n"))
+	_, err = ParseExtensionToml([]byte("version = 1\nnamespace = \"rcache\"\nnot_a_field = 3\n"))
 	require.Error(t, err, "an extension document is decoded as strictly as the core manifest")
 }
 
 // spec:Lookup.two_extensions_do_not_share_a_document
-func TestExtensionFileNameCarriesTheType(t *testing.T) {
+func TestExtensionFileNameCarriesTheNamespace(t *testing.T) {
 	t.Parallel()
 
 	name, err := ChainExtensionFileName("rcache", "a1b2c3d4e5f60718", "00000000000000ff")
@@ -125,12 +125,12 @@ func TestExtensionFileNameCarriesTheType(t *testing.T) {
 // The token is snaptype's TypeString, the token the file names already carry,
 // and those contain hyphens. A builder that can emit a name its own parser
 // rejects is a name that does not determine what reads it.
-func TestEveryTypeTokenRoundTripsThroughTheDocumentName(t *testing.T) {
+func TestEveryNamespaceRoundTripsThroughTheDocumentName(t *testing.T) {
 	t.Parallel()
 
 	for _, typ := range []string{"rcache", "logaddrs", "tracesfrom", "txnum", "transactions-to-block"} {
 		name, err := ChainExtensionFileName(typ, "a1b2c3d4e5f60718", "00000000000000ff")
-		require.NoError(t, err, "type %q", typ)
+		require.NoError(t, err, "namespace %q", typ)
 		got, _, _, ok := ParseChainExtensionFileName(name)
 		require.True(t, ok, "emitted %q but cannot parse it back", name)
 		require.Equal(t, typ, got)
@@ -139,11 +139,11 @@ func TestEveryTypeTokenRoundTripsThroughTheDocumentName(t *testing.T) {
 
 // A type token the parser could not read back is refused at the point of naming
 // rather than emitted and discovered later.
-func TestADocumentNameRefusesATypeItCannotReadBack(t *testing.T) {
+func TestADocumentNameRefusesANamespaceItCannotReadBack(t *testing.T) {
 	t.Parallel()
 
 	for _, typ := range []string{"", "RCache", "has.dot", "trailing-", "-leading", "under_score"} {
 		_, err := ChainExtensionFileName(typ, "a1b2c3d4e5f60718", "00000000000000ff")
-		require.Error(t, err, "type %q should be refused", typ)
+		require.Error(t, err, "namespace %q should be refused", typ)
 	}
 }

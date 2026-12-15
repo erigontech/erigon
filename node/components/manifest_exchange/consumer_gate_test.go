@@ -93,14 +93,14 @@ func TestCanonicalValidatorRejectsAManifestWithNothingCanonical(t *testing.T) {
 	require.Nil(t, validate([]byte("issuer-1"), advertising(offeredSeg)))
 }
 
-// A type that requires a content check drops a canonical entry declaring none,
-// and the vote is still counted: canonicality is what the swarm says about a
-// name, while refusing the offer is this node's own policy.
+// A namespace that requires a content check drops a canonical entry declaring
+// none, and the vote is still counted: canonicality is what the swarm says about
+// a name, while refusing the offer is this node's own policy.
 func TestCanonicalValidatorRefusesAnUnattestedEntryWithoutDroppingTheVote(t *testing.T) {
 	inv := snapshotinv.NewInventory()
-	d := snapshotinv.DefaultTypeDisposition()
+	d := snapshotinv.DefaultDisposition()
 	d.RequireAttested = true
-	inv.SetTypeDisposition("accounts", d)
+	inv.SetDisposition(snapshotinv.NamespaceDomains, d)
 
 	view := pinnedView(1)
 	got := CanonicalValidator(view, inv, log.New())([]byte("issuer-1"), advertising(pinnedSeg))
@@ -109,8 +109,8 @@ func TestCanonicalValidatorRefusesAnUnattestedEntryWithoutDroppingTheVote(t *tes
 	require.True(t, view.IsCanonical("v1.0-accounts.0-64.kv", "a1"),
 		"the issuer's vote is counted before this node applies its own accept policy")
 	require.Empty(t, got.Domains["accounts"].Files,
-		"accounts requires a vouching and the entry declares none")
-	require.Len(t, got.Blocks, 1, "headers asked for no vouching")
+		"the domains namespace requires a vouching and the entry declares none")
+	require.Len(t, got.Blocks, 1, "the blocks namespace asked for no vouching")
 }
 
 // A transitional entry is held out of the count on purpose, so the filter that

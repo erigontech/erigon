@@ -35,7 +35,12 @@ import (
 var _ = traced.Lookup_AcceptPolicy
 var _ = traced.Lookup_Attestation
 var _ = traced.Lookup_ContentOffer
+var _ = traced.Lookup_Document
+var _ = traced.Lookup_Qualified
+var _ = traced.Lookup_Readable
+var _ = traced.Lookup_Section
 var _ = traced.Lookup_Windows
+var _ = traced.Lookup_a_core_document_reads_without_the_extension
 var _ = traced.Lookup_a_naming_read_off_the_name_ignores_residency
 var _ = traced.Lookup_a_node_may_hold_past_what_it_offers
 var _ = traced.Lookup_a_private_holding_is_an_advertise_horizon_of_zero
@@ -43,34 +48,50 @@ var _ = traced.Lookup_a_shared_feature_cannot_decide_the_tree
 var _ = traced.Lookup_a_total_layout_makes_the_identity_determine_the_location
 var _ = traced.Lookup_accounts
 var _ = traced.Lookup_an_axis_read_off_the_registry_splits_one_tree
+var _ = traced.Lookup_an_extension_in_the_core_document_breaks_the_core_reader
 var _ = traced.Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one
+var _ = traced.Lookup_an_unknown_section_rejects_the_whole_document
 var _ = traced.Lookup_an_unplaced_name_does_not_determine_its_location
 var _ = traced.Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask
 var _ = traced.Lookup_derivedFromLayout
+var _ = traced.Lookup_documentFor
 var _ = traced.Lookup_independentOfResidency
 var _ = traced.Lookup_isVouched
 var _ = traced.Lookup_naming_from_residency_unnames_an_absent_type
 var _ = traced.Lookup_no_policy_accepts_broken_integrity
 var _ = traced.Lookup_one_window_is_a_legal_disposition
 var _ = traced.Lookup_placing_at_the_boundary_makes_the_checks_agree
+var _ = traced.Lookup_readWith
 var _ = traced.Lookup_requiring_a_vouching_refuses_an_unvouched_offer
 var _ = traced.Lookup_the_layout_is_its_own_axis
+var _ = traced.Lookup_the_namespace_names_the_document
+var _ = traced.Lookup_two_namespaces_do_not_share_a_document
+var _ = traced.Lookup_types_of_one_namespace_share_a_document
 var _ = traced.Lookup_usable
 
-// Lookup.Windows, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.one_window_is_a_legal_disposition
+// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.Windows, Lookup.a_core_document_reads_without_the_extension, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.one_window_is_a_legal_disposition, Lookup.readWith, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
 var _ = (*Inventory).Advertises
 
 // Lookup.Windows, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.one_window_is_a_legal_disposition
-var _ = (*Inventory).AdvertisesType
+var _ = (*Inventory).AdvertisesNamespace
 
 // Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
 var _ = Attestation.IsVouched
 
 // Lookup.Windows, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.one_window_is_a_legal_disposition
-var _ = DefaultTypeDisposition
+var _ = DefaultDisposition
+
+// Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
+var _ = Disposition.Accepts
+
+// Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
+var _ = Disposition.VouchingSatisfied
 
 // Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_type
 var _ = DomainForName
+
+// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.a_core_document_reads_without_the_extension, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.readWith, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
+var _ = NamespaceForName
 
 // Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
 var _ = ParseAttestation
@@ -78,14 +99,11 @@ var _ = ParseAttestation
 // Lookup.an_axis_read_off_the_registry_splits_one_tree, Lookup.derivedFromLayout, Lookup.the_layout_is_its_own_axis
 var _ = PopulateFromName
 
+// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.a_core_document_reads_without_the_extension, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.readWith, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
+var _ = QualifyType
+
 // Lookup.a_shared_feature_cannot_decide_the_tree, Lookup.a_total_layout_makes_the_identity_determine_the_location, Lookup.accounts, Lookup.an_unplaced_name_does_not_determine_its_location
 var _ = SubdirForName
-
-// Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
-var _ = TypeDisposition.Accepts
-
-// Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
-var _ = TypeDisposition.VouchingSatisfied
 
 // Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_type
 var _ = domainFromTypeString
@@ -109,4 +127,7 @@ var _ Attestation
 var _ ContentOffer
 
 // Lookup.Windows, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.one_window_is_a_legal_disposition
-var _ TypeDisposition
+var _ Disposition
+
+// Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Section, Lookup.a_core_document_reads_without_the_extension, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.readWith, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
+var _ Qualified

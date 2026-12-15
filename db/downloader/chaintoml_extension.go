@@ -29,60 +29,57 @@ import (
 // to follow the chain.
 const ChainExtensionBaseName = "chain.ext"
 
-// extensionTypePattern is the type token's shape. The token is
-// snaptype.ParseFileName's TypeString - the one a file name already carries,
-// so an extension needs no vocabulary of its own - and those contain hyphens
-// (`transactions-to-block`). A dot is excluded because it separates the
-// segments of the name the token sits in.
-const extensionTypePattern = `[a-z0-9]+(?:-[a-z0-9]+)*`
+// namespacePattern is a namespace's shape. For a type that groups with
+// nothing the namespace is the file-name token itself, and those contain
+// hyphens (`transactions-to-block`). A dot is excluded because it separates
+// the segments of the name the namespace sits in.
+const namespacePattern = `[a-z0-9]+(?:-[a-z0-9]+)*`
 
-// chainExtensionNameRE matches chain.ext.<type>.<enr-fp>.<genID>.toml.
+// chainExtensionNameRE matches chain.ext.<namespace>.<enr-fp>.<genID>.toml.
 var chainExtensionNameRE = regexp.MustCompile(
-	`^chain\.ext\.(` + extensionTypePattern + `)\.([0-9a-f]{16})\.([0-9a-f]{16})\.toml$`)
+	`^chain\.ext\.(` + namespacePattern + `)\.([0-9a-f]{16})\.([0-9a-f]{16})\.toml$`)
 
-// extensionTypeRE matches a type token on its own.
-var extensionTypeRE = regexp.MustCompile(`^` + extensionTypePattern + `$`)
+// namespaceRE matches a namespace on its own.
+var namespaceRE = regexp.MustCompile(`^` + namespacePattern + `$`)
 
 // ExtensionTomlVersion is the only version this build writes or accepts.
 const ExtensionTomlVersion = 1
 
-// spec:Lookup.the_grant_segment_names_the_document
-// spec:Lookup.two_extensions_do_not_share_a_document
+// spec:Lookup.the_namespace_names_the_document
+// spec:Lookup.two_namespaces_do_not_share_a_document
 //
-// ExtensionToml is one extension's carriage. One document per extension: a
-// reader that knows one extension is never handed another's schema to
+// ExtensionToml is one namespace's carriage. One document per namespace: a
+// reader that knows one namespace is never handed another's schema to
 // understand, and a reader that knows none still reads the core manifest.
 type ExtensionToml struct {
 	Version int `toml:"version"`
 
-	// Type is the capability segment this document travels under: the type
-	// token a snapshot file name already carries, which is what
-	// snaptype.ParseFileName returns as TypeString - `rcache`, `logaddrs`,
-	// `transactions-to-block`. A grant of /snapshot/advertise/<type> is
-	// authority over exactly this document.
-	Type string `toml:"type"`
+	// Namespace is the capability segment this document travels under. A grant
+	// of /snapshot/advertise/<namespace> is authority over exactly this
+	// document, and over every type in it.
+	Namespace string `toml:"namespace"`
 
 	Files []ExtensionFileEntry `toml:"files,omitempty"`
 }
 
 // ChainExtensionFileName formats an extension document's filename:
-// chain.ext.<type>.<enr-fp>.<genID>.toml. It refuses a type token it could not
-// read back, so the builder cannot emit a name its own parser rejects.
-func ChainExtensionFileName(typ, enrFP, genID string) (string, error) {
-	if !extensionTypeRE.MatchString(typ) {
-		return "", fmt.Errorf("%q is not a snapshot type token", typ)
+// chain.ext.<namespace>.<enr-fp>.<genID>.toml. It refuses a namespace it could
+// not read back, so the builder cannot emit a name its own parser rejects.
+func ChainExtensionFileName(ns, enrFP, genID string) (string, error) {
+	if !namespaceRE.MatchString(ns) {
+		return "", fmt.Errorf("%q is not a namespace", ns)
 	}
-	name := fmt.Sprintf("%s.%s.%s.%s.toml", ChainExtensionBaseName, typ, enrFP, genID)
+	name := fmt.Sprintf("%s.%s.%s.%s.toml", ChainExtensionBaseName, ns, enrFP, genID)
 	if _, _, _, ok := ParseChainExtensionFileName(name); !ok {
-		return "", fmt.Errorf("type %q, fingerprint %q or generation %q does not name a document", typ, enrFP, genID)
+		return "", fmt.Errorf("namespace %q, fingerprint %q or generation %q does not name a document", ns, enrFP, genID)
 	}
 	return name, nil
 }
 
-// ParseChainExtensionFileName extracts the type token, ENR fingerprint and
+// ParseChainExtensionFileName extracts the namespace, ENR fingerprint and
 // generation ID from an extension document's filename. ok=false for any other
 // shape, including a core manifest.
-func ParseChainExtensionFileName(name string) (typ, enrFP, genID string, ok bool) {
+func ParseChainExtensionFileName(name string) (ns, enrFP, genID string, ok bool) {
 	m := chainExtensionNameRE.FindStringSubmatch(name)
 	if m == nil {
 		return "", "", "", false
@@ -103,8 +100,8 @@ func ParseExtensionToml(data []byte) (*ExtensionToml, error) {
 	if doc.Version != ExtensionTomlVersion {
 		return nil, fmt.Errorf("extension document version %d is not %d", doc.Version, ExtensionTomlVersion)
 	}
-	if doc.Type == "" {
-		return nil, fmt.Errorf("extension document names no snapshot type")
+	if doc.Namespace == "" {
+		return nil, fmt.Errorf("extension document names no namespace")
 	}
 	return &doc, nil
 }

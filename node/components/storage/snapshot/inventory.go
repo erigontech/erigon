@@ -283,7 +283,7 @@ type Inventory struct {
 	// dispositions is what this node decides about each snapshot type - the
 	// produce, hold and advertise depths - keyed by the type token a file
 	// name carries. A type absent from it takes the default. See disposition.go.
-	dispositions map[string]TypeDisposition
+	dispositions map[string]Disposition
 
 	// nowFn lets tests inject deterministic timestamps. Production
 	// leaves this nil and time.Now() is used. Set via WithClock.

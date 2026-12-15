@@ -34,18 +34,18 @@ import (
 func TestAnExtensionGrantNarrowsAndNeverWidens(t *testing.T) {
 	t.Parallel()
 
-	rcache := CommandAdvertiseType("rcache")
+	rcache := CommandAdvertiseNamespace("rcache")
 	require.Equal(t, "/snapshot/advertise/rcache", rcache)
-	require.Equal(t, "/snapshot/attest/rcache", CommandAttestType("rcache"))
+	require.Equal(t, "/snapshot/attest/rcache", CommandAttestNamespace("rcache"))
 
 	require.True(t, ucan.CommandCovers(CommandAdvertise, rcache),
 		"the unnarrowed grant confers every extension")
 	require.False(t, ucan.CommandCovers(rcache, CommandAdvertise),
 		"an extension grant must not confer the core")
-	require.False(t, ucan.CommandCovers(rcache, CommandAdvertiseType("logaddrs")),
+	require.False(t, ucan.CommandCovers(rcache, CommandAdvertiseNamespace("logaddrs")),
 		"one extension's grant says nothing about another's")
 
 	// Segment-wise, not textual: a longer type token sharing a prefix is a
 	// different type.
-	require.False(t, ucan.CommandCovers(rcache, CommandAdvertiseType("rcacheextra")))
+	require.False(t, ucan.CommandCovers(rcache, CommandAdvertiseNamespace("rcacheextra")))
 }

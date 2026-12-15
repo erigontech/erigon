@@ -640,7 +640,7 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 		if len(files) == 0 {
 			continue
 		}
-		if !inv.AdvertisesType(string(domain)) {
+		if !inv.AdvertisesNamespace(snapshotinv.QualifyType(string(domain)).Namespace) {
 			continue
 		}
 
@@ -1367,8 +1367,8 @@ func (m *ChainTomlV2) RefuseUnattested(inv *snapshotinv.Inventory) []string {
 		return nil
 	}
 	refused := make(map[string]struct{})
-	consider := func(typ, name, declared string) {
-		d := inv.TypeDisposition(typ)
+	consider := func(ns, name, declared string) {
+		d := inv.Disposition(ns)
 		if !d.RequireAttested {
 			return
 		}
@@ -1382,19 +1382,19 @@ func (m *ChainTomlV2) RefuseUnattested(inv *snapshotinv.Inventory) []string {
 
 	for bi := range m.Blocks {
 		b := &m.Blocks[bi]
-		consider(snapshotinv.TypeForName(b.Name), b.Name, b.Attestation)
+		consider(snapshotinv.NamespaceForName(b.Name), b.Name, b.Attestation)
 	}
 	for ci := range m.Caplin {
 		c := &m.Caplin[ci]
-		consider(snapshotinv.TypeForName(c.Name), c.Name, c.Attestation)
+		consider(snapshotinv.NamespaceForName(c.Name), c.Name, c.Attestation)
 	}
-	for domain, dm := range m.Domains {
+	for _, dm := range m.Domains {
 		if dm == nil {
 			continue
 		}
 		for fi := range dm.Files {
 			f := &dm.Files[fi]
-			consider(domain, f.Name, f.Attestation)
+			consider(snapshotinv.NamespaceForName(f.Name), f.Name, f.Attestation)
 		}
 	}
 

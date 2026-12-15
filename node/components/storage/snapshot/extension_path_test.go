@@ -1,0 +1,104 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package snapshot
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/state/statecfg"
+)
+
+// The four log and trace indices are two namespaces: one map-reduce pass over
+// traces builds each namespace's types together and a log query needs two of
+// them at once. The namespace is where that grouping is said.
+func TestTheNamespaceGroupsTheLogAndTraceIndices(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		token, ns, typ string
+	}{
+		{kv.FileLogAddressIdx, "logs", "addrs"},
+		{kv.FileLogTopicsIdx, "logs", "topics"},
+		{kv.FileTracesFromIdx, "traces", "from"},
+		{kv.FileTracesToIdx, "traces", "to"},
+	} {
+		q := QualifyType(c.token)
+		require.Equal(t, c.ns, q.Namespace, "namespace of %q", c.token)
+		require.Equal(t, c.typ, q.Type, "type of %q", c.token)
+	}
+}
+
+// Core is three namespaces, which the v2 manifest already writes down as its
+// three sections. Membership of one is what makes a type non-optional, so the
+// core/extension boundary needs no flag beside it.
+func TestCoreIsThreeNamespaces(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ token, ns string }{
+		{"accounts", NamespaceDomains},
+		{"storage", NamespaceDomains},
+		{"commitment", NamespaceDomains},
+		{"accountsHistory", NamespaceDomains},
+		{"headers", NamespaceBlocks},
+		{"bodies", NamespaceBlocks},
+		{"transactions", NamespaceBlocks},
+		{statecfg.TransactionsToBlockIdx, NamespaceBlocks},
+		{"beaconblocks", NamespaceConsensus},
+	} {
+		require.Equal(t, c.ns, QualifyType(c.token).Namespace, "namespace of %q", c.token)
+		require.Equal(t, c.token, QualifyType(c.token).Type, "type of %q", c.token)
+	}
+}
+
+// An optimization is derived from blocks and is not needed to follow the chain,
+// so it is not part of the block structure and does not travel in core. Each is
+// its own namespace, which is what makes it separately holdable.
+func TestAnOptimizationIsItsOwnNamespaceAndNotPartOfBlocks(t *testing.T) {
+	t.Parallel()
+	for _, token := range []string{kv.FileLogAddressIdx, kv.FileTracesToIdx, "rcache"} {
+		ns := QualifyType(token).Namespace
+		require.NotEqual(t, NamespaceBlocks, ns, "%q must not travel in blocks", token)
+		require.NotEqual(t, NamespaceDomains, ns, "%q must not travel in domains", token)
+		require.NotEqual(t, NamespaceConsensus, ns, "%q must not travel in consensus", token)
+	}
+}
+
+// A type this build does not recognise names a namespace of its own rather than
+// joining a core one, so a new type is never silently admitted to core.
+func TestAnUnrecognisedTypeIsItsOwnNamespace(t *testing.T) {
+	t.Parallel()
+	q := QualifyType("somethingnobodyregistered")
+	require.Equal(t, "somethingnobodyregistered", q.Namespace)
+	require.Equal(t, "somethingnobodyregistered", q.Type)
+}
+
+// The grouping has to hold at the decision too: withholding a namespace
+// withholds every type in it, or the grouping is undone one file at a time.
+func TestWithholdingANamespaceWithholdsEveryTypeInIt(t *testing.T) {
+	t.Parallel()
+	inv := NewInventory()
+	d := DefaultDisposition()
+	d.Advertise = NoHorizon
+	inv.SetDisposition("logs", d)
+
+	require.False(t, inv.Advertises("v1.0-logaddrs.0-1024.ef"))
+	require.False(t, inv.Advertises("v1.0-logtopics.0-1024.ef"),
+		"a type not named in the disposition is withheld with its namespace")
+	require.True(t, inv.Advertises("v1.0-tracesfrom.0-1024.ef"),
+		"withholding one namespace must not withhold another")
+}

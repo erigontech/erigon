@@ -804,22 +804,39 @@ theorem an_extension_in_the_core_document_breaks_the_core_reader
   an_unknown_section_rejects_the_whole_document known (ext :: core) ext
     (List.mem_cons_self ..) hunknown
 
-/-- An extension's document is named by the capability segment that grants it,
-    which is the type token the file names already carry. -/
-def documentFor (typ : Section) : Section := typ
+/-- A type token read as the two names it carries. `ns` is the namespace and
+    `typ` the type within it; a token that groups with nothing names a namespace
+    of one, so both are always present and there is no second case. -/
+structure Qualified where
+  /-- The namespace. One document, one grant, one horizon. -/
+  ns : Section
+  /-- The type within it. -/
+  typ : Section
+  deriving DecidableEq
 
-/-- **The grant names the document.** There is no extension vocabulary to
-    define and no mapping to keep: the segment a grant narrows to is the name
-    the document travels under, so a node that can state what it is entitled to
-    offer can already say where to look for it. -/
-theorem the_grant_segment_names_the_document (typ : Section) :
-    documentFor typ = typ := rfl
+/-- An extension's document is named by its namespace, which is also the
+    capability segment that grants it. A type names a part inside the document
+    and so cannot name a document of its own. -/
+def documentFor (q : Qualified) : Section := q.ns
 
-/-- **One document per extension, and the core document carries core only.**
-    Two extensions never share a document, so a reader that knows one of them
-    is not made to understand the other. -/
-theorem two_extensions_do_not_share_a_document (a b : Section) (h : a ≠ b) :
-    documentFor a ≠ documentFor b := h
+/-- **The namespace names the document.** The segment a grant narrows to is the
+    name the document travels under, so a node that can state what it is
+    entitled to offer can already say where to look for it. -/
+theorem the_namespace_names_the_document (q : Qualified) :
+    documentFor q = q.ns := rfl
+
+/-- **The namespace does the grouping.** Two types in one namespace share one
+    document, which is what makes a namespace the unit that travels, is granted
+    and is held. A producer that builds the namespace in one pass cannot publish
+    half of it, because half of it is not a document. -/
+theorem types_of_one_namespace_share_a_document (n a b : Section) :
+    documentFor ⟨n, a⟩ = documentFor ⟨n, b⟩ := rfl
+
+/-- **Two namespaces never share a document.** A reader that knows one is not
+    made to understand another, whatever either carries. -/
+theorem two_namespaces_do_not_share_a_document
+    (a b ta tb : Section) (h : a ≠ b) :
+    documentFor ⟨a, ta⟩ ≠ documentFor ⟨b, tb⟩ := h
 
 /-! ### The grant narrows to the extension, and never back
 
@@ -860,5 +877,27 @@ theorem a_grant_of_one_extension_does_not_confer_another
     commandCovers [advertise, a] [advertise, b] = false := by
   have hne : (a == b) = false := beq_eq_false_iff_ne.mpr h
   simp [commandCovers, List.isPrefixOf, hne]
+
+/-- The capability path an extension is offered under. Built from the namespace
+    alone: a type within it is deliberately not a segment. -/
+def commandFor (advertise : Section) (q : Qualified) : Command :=
+  [advertise, documentFor q]
+
+/-- **A type is not a capability segment.** Two types in one namespace get the
+    same command, so no grant can be written that distinguishes them. This is
+    what closes the half-an-extension hazard at the source rather than policing
+    it: a grant that serves part of a namespace is not expressible. -/
+theorem a_grant_cannot_name_one_type_of_a_namespace
+    (advertise n a b : Section) :
+    commandFor advertise ⟨n, a⟩ = commandFor advertise ⟨n, b⟩ := rfl
+
+/-- **A grant over a namespace confers every type in it.** The consequence for a
+    holder: entitlement is to the namespace, so a publisher authorised for one
+    type is authorised for the whole document it arrives in. -/
+theorem a_namespace_grant_confers_its_types
+    (advertise n a b : Section) :
+    commandCovers (commandFor advertise ⟨n, a⟩)
+      (commandFor advertise ⟨n, b⟩) = true := by
+  simp [commandFor, documentFor, commandCovers, List.isPrefixOf]
 
 end Archival

@@ -28,7 +28,7 @@ import (
 // manifest follows the advertise horizon rather than the presence of a torrent
 // hash. An advertise horizon of zero is the private case: held, readable here,
 // offered to nobody — and raising it again is configuration, not code.
-func TestGenerateV2_APrivateRoleIsNotPublished(t *testing.T) {
+func TestGenerateV2_APrivateNamespaceIsNotPublished(t *testing.T) {
 	inv := seedInventory(t)
 	require.NoError(t, inv.AddFile(&snapshotinv.FileEntry{
 		Domain:      snapshotinv.DomainRCache,
@@ -43,9 +43,9 @@ func TestGenerateV2_APrivateRoleIsNotPublished(t *testing.T) {
 	require.Contains(t, GenerateV2(inv).Domains, "rcache",
 		"the default disposition advertises what is held, so core behaviour is unchanged")
 
-	d := inv.TypeDisposition("rcache")
+	d := inv.Disposition("rcache")
 	d.Advertise = snapshotinv.NoHorizon
-	inv.SetTypeDisposition("rcache", d)
+	inv.SetDisposition("rcache", d)
 
 	require.NotContains(t, GenerateV2(inv).Domains, "rcache",
 		"a type held with an advertise horizon of zero must not be published")
@@ -54,8 +54,8 @@ func TestGenerateV2_APrivateRoleIsNotPublished(t *testing.T) {
 }
 
 // A standalone inverted index names no domain, so the disposition is keyed by
-// the type token the file name carries — one key for domains, indices and
-// block types alike.
+// the namespace the file's type belongs to — `logaddrs` is the `addrs` type of
+// the `logs` namespace, and withholding the namespace withholds the file.
 func TestGenerateV2_APrivateStandaloneIndexIsNotPublished(t *testing.T) {
 	inv := seedInventory(t)
 	require.NoError(t, inv.AddFile(&snapshotinv.FileEntry{
@@ -77,18 +77,18 @@ func TestGenerateV2_APrivateStandaloneIndexIsNotPublished(t *testing.T) {
 	}
 	require.True(t, published(), "a held index is advertised by default")
 
-	d := inv.TypeDisposition("logaddrs")
+	d := inv.Disposition("logs")
 	d.Advertise = snapshotinv.NoHorizon
-	inv.SetTypeDisposition("logaddrs", d)
+	inv.SetDisposition("logs", d)
 
 	require.False(t, published(), "a private index must not be published")
 }
 
 // The default has to reproduce today's behaviour exactly: produce and hold in
 // full, and offer what is held.
-func TestRoleDisposition_DefaultsToAdvertisingWhatIsHeld(t *testing.T) {
+func TestDisposition_DefaultsToAdvertisingWhatIsHeld(t *testing.T) {
 	inv := snapshotinv.NewInventory()
-	d := inv.TypeDisposition("accounts")
+	d := inv.Disposition("accounts")
 
 	require.Equal(t, snapshotinv.FullHorizon, d.Hold, "a type is held in full by default")
 	require.Equal(t, snapshotinv.FullHorizon, d.Advertise, "and offered as far as it is held")

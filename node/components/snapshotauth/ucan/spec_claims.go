@@ -33,10 +33,13 @@ import (
 
 // The rules claimed here, as the spec declares them.
 var _ = traced.Lookup_Command
+var _ = traced.Lookup_a_grant_cannot_name_one_type_of_a_namespace
 var _ = traced.Lookup_a_grant_of_one_extension_does_not_confer_another
+var _ = traced.Lookup_a_namespace_grant_confers_its_types
 var _ = traced.Lookup_an_extension_grant_does_not_confer_the_core
 var _ = traced.Lookup_commandCovers
+var _ = traced.Lookup_commandFor
 var _ = traced.Lookup_the_unnarrowed_grant_confers_every_extension
 
-// Lookup.Command, Lookup.a_grant_of_one_extension_does_not_confer_another, Lookup.an_extension_grant_does_not_confer_the_core, Lookup.commandCovers, Lookup.the_unnarrowed_grant_confers_every_extension
+// Lookup.Command, Lookup.a_grant_cannot_name_one_type_of_a_namespace, Lookup.a_grant_of_one_extension_does_not_confer_another, Lookup.a_namespace_grant_confers_its_types, Lookup.an_extension_grant_does_not_confer_the_core, Lookup.commandCovers, Lookup.commandFor, Lookup.the_unnarrowed_grant_confers_every_extension
 var _ = CommandCovers

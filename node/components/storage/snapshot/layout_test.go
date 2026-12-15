@@ -25,10 +25,10 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 )
 
-// TestSubdirForName_EveryConsensusStateRoleIsPlaced: .seg and .idx occur in
+// TestSubdirForName_EveryConsensusStateTypeIsPlaced: .seg and .idx occur in
 // both the top-level tree and caplin/, so the extension cannot say which.
 // The role token can, and the registry enumerates it.
-func TestSubdirForName_EveryConsensusStateRoleIsPlaced(t *testing.T) {
+func TestSubdirForName_EveryConsensusStateTypeIsPlaced(t *testing.T) {
 	t.Parallel()
 	for _, typ := range snaptype.CaplinStateSnapshotTypes {
 		for _, ext := range []string{"seg", "idx"} {
@@ -38,10 +38,10 @@ func TestSubdirForName_EveryConsensusStateRoleIsPlaced(t *testing.T) {
 	}
 }
 
-// TestSubdirForName_ExecutionRolesStayAtTheTopLevel pins the measured layout:
+// TestSubdirForName_ExecutionTypesStayAtTheTopLevel pins the measured layout:
 // the execution roles and the consensus *block* roles share the top level,
 // and only the consensus state tree is split off.
-func TestSubdirForName_ExecutionRolesStayAtTheTopLevel(t *testing.T) {
+func TestSubdirForName_ExecutionTypesStayAtTheTopLevel(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{
 		"v1.1-000000-000100-headers.seg",

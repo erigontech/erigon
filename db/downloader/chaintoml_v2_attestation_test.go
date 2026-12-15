@@ -24,13 +24,13 @@ import (
 	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
-func requiringAttestation(t *testing.T, types ...string) *snapshotinv.Inventory {
+func requiringAttestation(t *testing.T, namespaces ...string) *snapshotinv.Inventory {
 	t.Helper()
 	inv := snapshotinv.NewInventory()
-	for _, typ := range types {
-		d := snapshotinv.DefaultTypeDisposition()
+	for _, ns := range namespaces {
+		d := snapshotinv.DefaultDisposition()
 		d.RequireAttested = true
-		inv.SetTypeDisposition(typ, d)
+		inv.SetDisposition(ns, d)
 	}
 	return inv
 }
@@ -66,9 +66,9 @@ func TestRefuseUnattested_AnEntrySilentAboutTheContentCheckIsRefused(t *testing.
 	require.Equal(t, "v1.0-rcache.2048-4096.kv", m.Domains["rcache"].Files[0].Name)
 }
 
-// Requiring a vouching is per type, so a type that asks for none keeps an
+// Requiring a vouching is per namespace, so a namespace that asks for none keeps an
 // entry that declares none.
-func TestRefuseUnattested_ARoleThatDidNotAskKeepsAnUnvouchedEntry(t *testing.T) {
+func TestRefuseUnattested_ANamespaceThatDidNotAskKeepsAnUnvouchedEntry(t *testing.T) {
 	t.Parallel()
 
 	m := &ChainTomlV2{

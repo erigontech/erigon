@@ -35,10 +35,10 @@ const (
 // spec:Lookup.Windows
 // spec:Lookup.a_node_may_hold_past_what_it_offers
 //
-// TypeDisposition is what this node decides about one snapshot type. Produce, Hold and
-// Advertise are separate depths: a node may keep what it does not offer, offer
+// Disposition is what this node decides about one namespace. Produce, Hold
+// and Advertise are separate depths: a node may keep what it does not offer, offer
 // what it fetched rather than built, and build what it offers to nobody.
-type TypeDisposition struct {
+type Disposition struct {
 	Produce   Horizon
 	Hold      Horizon
 	Advertise Horizon
@@ -54,51 +54,54 @@ type TypeDisposition struct {
 
 // spec:Lookup.one_window_is_a_legal_disposition
 //
-// DefaultTypeDisposition produces, holds and offers everything, which is what
-// every type did before a disposition could be expressed.
-func DefaultTypeDisposition() TypeDisposition {
-	return TypeDisposition{Produce: FullHorizon, Hold: FullHorizon, Advertise: FullHorizon}
+// DefaultDisposition produces, holds and offers everything, which is what
+// every namespace did before a disposition could be expressed.
+func DefaultDisposition() Disposition {
+	return Disposition{Produce: FullHorizon, Hold: FullHorizon, Advertise: FullHorizon}
 }
 
-// TypeForName returns the type token a snapshot file's name carries, which is
-// what a disposition is keyed by: domains, standalone indices and block types
-// all name one.
+// TypeForName returns the type token a snapshot file's name carries: domains,
+// standalone indices and block types all name one. QualifyType reads it as the
+// namespace a disposition is keyed by and the type within it.
 func TypeForName(name string) string {
 	info, _, _ := snaptype.ParseFileName("", name)
 	return info.TypeString
 }
 
-// TypeDisposition returns the disposition for a type token, defaulting for one
+// Disposition returns the disposition for a namespace, defaulting for one
 // never set.
-func (inv *Inventory) TypeDisposition(typ string) TypeDisposition {
+func (inv *Inventory) Disposition(ns string) Disposition {
 	inv.mu.RLock()
 	defer inv.mu.RUnlock()
-	if d, ok := inv.dispositions[typ]; ok {
+	if d, ok := inv.dispositions[ns]; ok {
 		return d
 	}
-	return DefaultTypeDisposition()
+	return DefaultDisposition()
 }
 
-// SetTypeDisposition replaces the disposition for a type token.
-func (inv *Inventory) SetTypeDisposition(typ string, d TypeDisposition) {
+// SetDisposition replaces the disposition for a namespace.
+func (inv *Inventory) SetDisposition(ns string, d Disposition) {
 	inv.mu.Lock()
 	defer inv.mu.Unlock()
 	if inv.dispositions == nil {
-		inv.dispositions = make(map[string]TypeDisposition, 1)
+		inv.dispositions = make(map[string]Disposition, 1)
 	}
-	inv.dispositions[typ] = d
+	inv.dispositions[ns] = d
 }
 
 // spec:Lookup.a_private_holding_is_an_advertise_horizon_of_zero
 //
-// AdvertisesType reports whether a type is offered to peers at all.
-// Publication consults it so that a held type with an advertise horizon of
+// AdvertisesNamespace reports whether a namespace is offered to peers at all.
+// Publication consults it so that a held namespace with an advertise horizon of
 // zero stays private.
-func (inv *Inventory) AdvertisesType(typ string) bool {
-	return inv.TypeDisposition(typ).Advertise != NoHorizon
+func (inv *Inventory) AdvertisesNamespace(ns string) bool {
+	return inv.Disposition(ns).Advertise != NoHorizon
 }
 
-// Advertises answers AdvertisesType for the type a file's name carries.
+// spec:Lookup.types_of_one_namespace_share_a_document
+//
+// Advertises answers AdvertisesNamespace for the namespace a file's name
+// belongs to, so withholding a namespace withholds every type in it.
 func (inv *Inventory) Advertises(name string) bool {
-	return inv.AdvertisesType(TypeForName(name))
+	return inv.AdvertisesNamespace(NamespaceForName(name))
 }

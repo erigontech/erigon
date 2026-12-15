@@ -55,12 +55,12 @@ type Translation struct {
 //   - Coordinates.modeFor, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.modes_a_and_b_leave_coverage_alone, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 284f57a11f5b49cc; the profile that produced this record does not describe it.
+// Code hash 284f57a11f5b49cc; a test runs it.
 var CommandsRebuildTargetStep = Translation{
 	File:     "cmd/integration/commands/regime_depths.go",
 	Decl:     "rebuildTargetStep",
 	Hash:     "284f57a11f5b49cc",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_Hierarchy,
 		Coordinates_Mode,
@@ -78,12 +78,12 @@ var CommandsRebuildTargetStep = Translation{
 //   - Coordinates.modeFor, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.modes_a_and_b_leave_coverage_alone, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 7c596910e950c8f1; the profile that produced this record does not describe it.
+// Code hash 7c596910e950c8f1; a test runs it.
 var CommandsScanCommitmentKVFiles = Translation{
 	File:     "cmd/integration/commands/regime_depths.go",
 	Decl:     "scanCommitmentKVFiles",
 	Hash:     "7c596910e950c8f1",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_Hierarchy,
 		Coordinates_Mode,
@@ -92,11 +92,12 @@ var CommandsScanCommitmentKVFiles = Translation{
 	},
 }
 
-// DownloaderChainExtensionFileName is the recorded translation of 10 rules
+// DownloaderChainExtensionFileName is the recorded translation of 12 rules
 // into db/downloader/chaintoml_extension.go, ChainExtensionFileName.
 //
 // Rules carried:
 //   - Lookup.Document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Qualified, in spec/lean/Archival/Lookup.lean
 //   - Lookup.Readable, in spec/lean/Archival/Lookup.lean
 //   - Lookup.Section, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_core_document_reads_without_the_extension, in spec/lean/Archival/Lookup.lean
@@ -104,19 +105,21 @@ var CommandsScanCommitmentKVFiles = Translation{
 //   - Lookup.an_unknown_section_rejects_the_whole_document, in spec/lean/Archival/Lookup.lean
 //   - Lookup.documentFor, in spec/lean/Archival/Lookup.lean
 //   - Lookup.readWith, in spec/lean/Archival/Lookup.lean
-//   - Lookup.the_grant_segment_names_the_document, in spec/lean/Archival/Lookup.lean
-//   - Lookup.two_extensions_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_namespace_names_the_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_namespaces_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.types_of_one_namespace_share_a_document, in spec/lean/Archival/Lookup.lean
 //
 // The code is [github.com/erigontech/erigon/db/downloader.ChainExtensionFileName].
 //
-// Code hash ef20976e0024284a; the profile that produced this record does not describe it.
+// Code hash 20a60cf4adbffda7; a test runs it.
 var DownloaderChainExtensionFileName = Translation{
 	File:     "db/downloader/chaintoml_extension.go",
 	Decl:     "ChainExtensionFileName",
-	Hash:     "ef20976e0024284a",
-	Evidence: "unmeasured",
+	Hash:     "20a60cf4adbffda7",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Document,
+		Lookup_Qualified,
 		Lookup_Readable,
 		Lookup_Section,
 		Lookup_a_core_document_reads_without_the_extension,
@@ -124,16 +127,18 @@ var DownloaderChainExtensionFileName = Translation{
 		Lookup_an_unknown_section_rejects_the_whole_document,
 		Lookup_documentFor,
 		Lookup_readWith,
-		Lookup_the_grant_segment_names_the_document,
-		Lookup_two_extensions_do_not_share_a_document,
+		Lookup_the_namespace_names_the_document,
+		Lookup_two_namespaces_do_not_share_a_document,
+		Lookup_types_of_one_namespace_share_a_document,
 	},
 }
 
-// DownloaderExtensionToml is the recorded translation of 10 rules into
+// DownloaderExtensionToml is the recorded translation of 12 rules into
 // db/downloader/chaintoml_extension.go, ExtensionToml.
 //
 // Rules carried:
 //   - Lookup.Document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Qualified, in spec/lean/Archival/Lookup.lean
 //   - Lookup.Readable, in spec/lean/Archival/Lookup.lean
 //   - Lookup.Section, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_core_document_reads_without_the_extension, in spec/lean/Archival/Lookup.lean
@@ -141,19 +146,21 @@ var DownloaderChainExtensionFileName = Translation{
 //   - Lookup.an_unknown_section_rejects_the_whole_document, in spec/lean/Archival/Lookup.lean
 //   - Lookup.documentFor, in spec/lean/Archival/Lookup.lean
 //   - Lookup.readWith, in spec/lean/Archival/Lookup.lean
-//   - Lookup.the_grant_segment_names_the_document, in spec/lean/Archival/Lookup.lean
-//   - Lookup.two_extensions_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_namespace_names_the_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_namespaces_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.types_of_one_namespace_share_a_document, in spec/lean/Archival/Lookup.lean
 //
 // The code is [github.com/erigontech/erigon/db/downloader.ExtensionToml].
 //
-// Code hash ab6c4fa3698f4a47; the profile that produced this record does not describe it.
+// Code hash 24e8331886c4fbf7; the profile that produced this record does not describe it.
 var DownloaderExtensionToml = Translation{
 	File:     "db/downloader/chaintoml_extension.go",
 	Decl:     "ExtensionToml",
-	Hash:     "ab6c4fa3698f4a47",
+	Hash:     "24e8331886c4fbf7",
 	Evidence: "unmeasured",
 	Rules: []Rule{
 		Lookup_Document,
+		Lookup_Qualified,
 		Lookup_Readable,
 		Lookup_Section,
 		Lookup_a_core_document_reads_without_the_extension,
@@ -161,16 +168,18 @@ var DownloaderExtensionToml = Translation{
 		Lookup_an_unknown_section_rejects_the_whole_document,
 		Lookup_documentFor,
 		Lookup_readWith,
-		Lookup_the_grant_segment_names_the_document,
-		Lookup_two_extensions_do_not_share_a_document,
+		Lookup_the_namespace_names_the_document,
+		Lookup_two_namespaces_do_not_share_a_document,
+		Lookup_types_of_one_namespace_share_a_document,
 	},
 }
 
-// DownloaderParseExtensionToml is the recorded translation of 10 rules into
+// DownloaderParseExtensionToml is the recorded translation of 12 rules into
 // db/downloader/chaintoml_extension.go, ParseExtensionToml.
 //
 // Rules carried:
 //   - Lookup.Document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Qualified, in spec/lean/Archival/Lookup.lean
 //   - Lookup.Readable, in spec/lean/Archival/Lookup.lean
 //   - Lookup.Section, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_core_document_reads_without_the_extension, in spec/lean/Archival/Lookup.lean
@@ -178,19 +187,21 @@ var DownloaderExtensionToml = Translation{
 //   - Lookup.an_unknown_section_rejects_the_whole_document, in spec/lean/Archival/Lookup.lean
 //   - Lookup.documentFor, in spec/lean/Archival/Lookup.lean
 //   - Lookup.readWith, in spec/lean/Archival/Lookup.lean
-//   - Lookup.the_grant_segment_names_the_document, in spec/lean/Archival/Lookup.lean
-//   - Lookup.two_extensions_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_namespace_names_the_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_namespaces_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.types_of_one_namespace_share_a_document, in spec/lean/Archival/Lookup.lean
 //
 // The code is [github.com/erigontech/erigon/db/downloader.ParseExtensionToml].
 //
-// Code hash f5362b038f7972b2; the profile that produced this record does not describe it.
+// Code hash 2a2139ce05be1184; a test runs it.
 var DownloaderParseExtensionToml = Translation{
 	File:     "db/downloader/chaintoml_extension.go",
 	Decl:     "ParseExtensionToml",
-	Hash:     "f5362b038f7972b2",
-	Evidence: "unmeasured",
+	Hash:     "2a2139ce05be1184",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Document,
+		Lookup_Qualified,
 		Lookup_Readable,
 		Lookup_Section,
 		Lookup_a_core_document_reads_without_the_extension,
@@ -198,8 +209,9 @@ var DownloaderParseExtensionToml = Translation{
 		Lookup_an_unknown_section_rejects_the_whole_document,
 		Lookup_documentFor,
 		Lookup_readWith,
-		Lookup_the_grant_segment_names_the_document,
-		Lookup_two_extensions_do_not_share_a_document,
+		Lookup_the_namespace_names_the_document,
+		Lookup_two_namespaces_do_not_share_a_document,
+		Lookup_types_of_one_namespace_share_a_document,
 	},
 }
 
@@ -219,12 +231,12 @@ var DownloaderParseExtensionToml = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/downloader.ChainTomlV2.RefuseUnattested].
 //
-// Code hash 5083bff3fa772b13; the profile that produced this record does not describe it.
+// Code hash 0014624490e0de9e; a test runs it.
 var DownloaderChainTomlV2RefuseUnattested = Translation{
 	File:     "db/downloader/chaintoml_v2.go",
 	Decl:     "ChainTomlV2.RefuseUnattested",
-	Hash:     "5083bff3fa772b13",
-	Evidence: "unmeasured",
+	Hash:     "0014624490e0de9e",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_AcceptPolicy,
 		Lookup_Attestation,
@@ -294,12 +306,12 @@ var DownloaderContentDeclaration = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/downloader.GenerateV2].
 //
-// Code hash 3733c2167816f79f; the profile that produced this record does not describe it.
+// Code hash 22d7d5c4e952620f; a test runs it.
 var DownloaderGenerateV2 = Translation{
 	File:     "db/downloader/chaintoml_v2.go",
 	Decl:     "GenerateV2",
-	Hash:     "3733c2167816f79f",
-	Evidence: "unmeasured",
+	Hash:     "22d7d5c4e952620f",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_alignment_must_not_gate_the_offer,
 		Lookup_AcceptPolicy,
@@ -324,12 +336,12 @@ var DownloaderGenerateV2 = Translation{
 // Rules carried:
 //   - Coordinates.alignment_must_not_gate_the_offer, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash c65957eb172172cf; the profile that produced this record does not describe it.
+// Code hash c65957eb172172cf; a test runs it.
 var DownloaderIsCanonicalFile = Translation{
 	File:     "db/downloader/chaintoml_v2.go",
 	Decl:     "isCanonicalFile",
 	Hash:     "c65957eb172172cf",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_alignment_must_not_gate_the_offer,
 	},
@@ -344,12 +356,12 @@ var DownloaderIsCanonicalFile = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/downloader.FilterManifestByServable].
 //
-// Code hash 997bfa92e427c6e2; the profile that produced this record does not describe it.
+// Code hash 997bfa92e427c6e2; a test runs it.
 var DownloaderFilterManifestByServable = Translation{
 	File:     "db/downloader/chaintoml_v2_servable_filter.go",
 	Decl:     "FilterManifestByServable",
 	Hash:     "997bfa92e427c6e2",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Quorum_mayAdvertise,
 	},
@@ -362,12 +374,12 @@ var DownloaderFilterManifestByServable = Translation{
 //   - Residency.a_lapsed_lease_stops_counting, in spec/lean/Archival/Residency.lean
 //   - Residency.pieceResident, in spec/lean/Archival/Residency.lean
 //
-// Code hash 63cf0f6af491d444; the profile that produced this record does not describe it.
+// Code hash 63cf0f6af491d444; a test runs it.
 var DownloaderResidencyDocHolds = Translation{
 	File:     "db/downloader/residency.go",
 	Decl:     "ResidencyDoc.holds",
 	Hash:     "63cf0f6af491d444",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Residency_a_lapsed_lease_stops_counting,
 		Residency_pieceResident,
@@ -382,12 +394,12 @@ var DownloaderResidencyDocHolds = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/downloader.BuildResidency].
 //
-// Code hash faaaffdbbfa178ea; the profile that produced this record does not describe it.
+// Code hash faaaffdbbfa178ea; a test runs it.
 var DownloaderBuildResidency = Translation{
 	File:     "db/downloader/residency_build.go",
 	Decl:     "BuildResidency",
 	Hash:     "faaaffdbbfa178ea",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Residency_Holding,
 	},
@@ -401,12 +413,12 @@ var DownloaderBuildResidency = Translation{
 //   - Residency.leaseEnd, in spec/lean/Archival/Residency.lean
 //   - Residency.same_period_same_lease, in spec/lean/Archival/Residency.lean
 //
-// Code hash d3a25f64ae468b5b; the profile that produced this record does not describe it.
+// Code hash d3a25f64ae468b5b; a test runs it.
 var DownloaderResidencyLeaseEnd = Translation{
 	File:     "db/downloader/residency_publish.go",
 	Decl:     "residencyLeaseEnd",
 	Hash:     "d3a25f64ae468b5b",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Residency_a_lease_outlasts_its_period,
 		Residency_leaseEnd,
@@ -423,12 +435,12 @@ var DownloaderResidencyLeaseEnd = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/downloader.ResidencyView.Holders].
 //
-// Code hash a3364d66b2e8cc80; the profile that produced this record does not describe it.
+// Code hash a3364d66b2e8cc80; a test runs it.
 var DownloaderResidencyViewHolders = Translation{
 	File:     "db/downloader/residency_view.go",
 	Decl:     "ResidencyView.Holders",
 	Hash:     "a3364d66b2e8cc80",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Residency_a_lapsed_lease_stops_counting,
 		Residency_pieceResident,
@@ -522,12 +534,12 @@ var KvStepToTxNum = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.CanonicalSlot].
 //
-// Code hash b5c8c20801c8779d; the profile that produced this record does not describe it.
+// Code hash b5c8c20801c8779d; a test runs it.
 var SnapshotsyncCanonicalSlot = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalSlot",
 	Hash:     "b5c8c20801c8779d",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_placed,
 		Lookup_placing_is_idempotent,
@@ -543,12 +555,12 @@ var SnapshotsyncCanonicalSlot = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.CanonicalView.Demote].
 //
-// Code hash 93177acdfc8b43b6; the profile that produced this record does not describe it.
+// Code hash 93177acdfc8b43b6; a test runs it.
 var SnapshotsyncCanonicalViewDemote = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalView.Demote",
 	Hash:     "93177acdfc8b43b6",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Quorum_demote,
 	},
@@ -565,12 +577,12 @@ var SnapshotsyncCanonicalViewDemote = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.CanonicalView.IsCanonical].
 //
-// Code hash 0a5dd3d6926791ff; the profile that produced this record does not describe it.
+// Code hash 0a5dd3d6926791ff; a test runs it.
 var SnapshotsyncCanonicalViewIsCanonical = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalView.IsCanonical",
 	Hash:     "0a5dd3d6926791ff",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_placed,
 		Lookup_placing_is_idempotent,
@@ -590,12 +602,12 @@ var SnapshotsyncCanonicalViewIsCanonical = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.CanonicalView.Observe].
 //
-// Code hash adbb9757d244a019; the profile that produced this record does not describe it.
+// Code hash adbb9757d244a019; a test runs it.
 var SnapshotsyncCanonicalViewObserve = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalView.Observe",
 	Hash:     "adbb9757d244a019",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_placed,
 		Lookup_placing_is_idempotent,
@@ -610,12 +622,12 @@ var SnapshotsyncCanonicalViewObserve = Translation{
 // Rules carried:
 //   - Quorum.floorFor, in spec/lean/Archival/Quorum.lean
 //
-// Code hash 9997002279263c2a; the profile that produced this record does not describe it.
+// Code hash 9997002279263c2a; a test runs it.
 var SnapshotsyncCanonicalViewQuorum = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalView.quorum",
 	Hash:     "9997002279263c2a",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Quorum_floorFor,
 	},
@@ -629,12 +641,12 @@ var SnapshotsyncCanonicalViewQuorum = Translation{
 //   - Lookup.placing_is_idempotent, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_offer_does_not_depend_on_the_spelling, in spec/lean/Archival/Lookup.lean
 //
-// Code hash c7e0a83a21519798; the profile that produced this record does not describe it.
+// Code hash c7e0a83a21519798; a test runs it.
 var SnapshotsyncCanonicalName = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "canonicalName",
 	Hash:     "c7e0a83a21519798",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_placed,
 		Lookup_placing_is_idempotent,
@@ -653,12 +665,12 @@ var SnapshotsyncCanonicalName = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.NewPruneKeeper].
 //
-// Code hash 8c0aa230aa983650; the profile that produced this record does not describe it.
+// Code hash 8c0aa230aa983650; a test runs it.
 var SnapshotsyncNewPruneKeeper = Translation{
 	File:     "db/snapshotsync/preverified_filter.go",
 	Decl:     "NewPruneKeeper",
 	Hash:     "8c0aa230aa983650",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_consumer_fetches_nothing_below_its_frontier,
 		Retention_an_offer_does_not_widen_read_retention,
@@ -703,12 +715,12 @@ var SnapshotsyncPruneKeeper = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.PruneKeeper.Keeps].
 //
-// Code hash edeafe680153d014; the profile that produced this record does not describe it.
+// Code hash edeafe680153d014; a test runs it.
 var SnapshotsyncPruneKeeperKeeps = Translation{
 	File:     "db/snapshotsync/preverified_filter.go",
 	Decl:     "PruneKeeper.Keeps",
 	Hash:     "edeafe680153d014",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_consumer_fetches_nothing_below_its_frontier,
 		Retention_an_offer_does_not_widen_read_retention,
@@ -726,12 +738,12 @@ var SnapshotsyncPruneKeeperKeeps = Translation{
 //   - Retention.decidesByMember, in spec/lean/Archival/Retention.lean
 //   - Retention.refusing_one_member_of_a_run_holes_it, in spec/lean/Archival/Retention.lean
 //
-// Code hash 3a7ee9bb3dc0f5fb; the profile that produced this record does not describe it.
+// Code hash 3a7ee9bb3dc0f5fb; a test runs it.
 var SnapshotsyncIsStateHistory = Translation{
 	File:     "db/snapshotsync/snapshotsync.go",
 	Decl:     "isStateHistory",
 	Hash:     "3a7ee9bb3dc0f5fb",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_Spelling,
 		Retention_a_decision_that_reads_the_spelling_is_not_about_the_member,
@@ -749,12 +761,12 @@ var SnapshotsyncIsStateHistory = Translation{
 //   - Retention.decidesByMember, in spec/lean/Archival/Retention.lean
 //   - Retention.refusing_one_member_of_a_run_holes_it, in spec/lean/Archival/Retention.lean
 //
-// Code hash 082452a635fcadf8; the profile that produced this record does not describe it.
+// Code hash 082452a635fcadf8; a test runs it.
 var SnapshotsyncIsStateHistoryRel = Translation{
 	File:     "db/snapshotsync/snapshotsync.go",
 	Decl:     "isStateHistoryRel",
 	Hash:     "082452a635fcadf8",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_Spelling,
 		Retention_a_decision_that_reads_the_spelling_is_not_about_the_member,
@@ -772,12 +784,12 @@ var SnapshotsyncIsStateHistoryRel = Translation{
 //   - Retention.decidesByMember, in spec/lean/Archival/Retention.lean
 //   - Retention.refusing_one_member_of_a_run_holes_it, in spec/lean/Archival/Retention.lean
 //
-// Code hash 27eb4c5e3f00dcbc; the profile that produced this record does not describe it.
+// Code hash 27eb4c5e3f00dcbc; a test runs it.
 var SnapshotsyncIsStateSnapshot = Translation{
 	File:     "db/snapshotsync/snapshotsync.go",
 	Decl:     "isStateSnapshot",
 	Hash:     "27eb4c5e3f00dcbc",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_Spelling,
 		Retention_a_decision_that_reads_the_spelling_is_not_about_the_member,
@@ -796,12 +808,12 @@ var SnapshotsyncIsStateSnapshot = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.ValidateAdvertisement].
 //
-// Code hash e6c15ab9890e174d; the profile that produced this record does not describe it.
+// Code hash e6c15ab9890e174d; a test runs it.
 var SnapshotsyncValidateAdvertisement = Translation{
 	File:     "db/snapshotsync/validate_advertisement.go",
 	Decl:     "ValidateAdvertisement",
 	Hash:     "e6c15ab9890e174d",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_placed,
 		Lookup_placing_is_idempotent,
@@ -824,12 +836,12 @@ var SnapshotsyncValidateAdvertisement = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/state.Aggregator.CheckExecutable].
 //
-// Code hash 78e8dee495a70b2d; the profile that produced this record does not describe it.
+// Code hash 78e8dee495a70b2d; a test runs it.
 var StateAggregatorCheckExecutable = Translation{
 	File:     "db/state/aggregator.go",
 	Decl:     "Aggregator.CheckExecutable",
 	Hash:     "78e8dee495a70b2d",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Availability_a_gap_above_the_frontier_still_holes,
 		Availability_a_gap_below_the_frontier_does_not_stop_the_reader,
@@ -857,12 +869,12 @@ var StateAggregatorCheckExecutable = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/state.Aggregator.SetReadFrontier].
 //
-// Code hash 1731aadb1c234208; the profile that produced this record does not describe it.
+// Code hash 1731aadb1c234208; a test runs it.
 var StateAggregatorSetReadFrontier = Translation{
 	File:     "db/state/aggregator.go",
 	Decl:     "Aggregator.SetReadFrontier",
 	Hash:     "1731aadb1c234208",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_rewind_lowers_the_answer,
 		Retention_a_served_span_is_not_in_the_read_listing,
@@ -885,12 +897,12 @@ var StateAggregatorSetReadFrontier = Translation{
 //   - Retention.applyFrontier, in spec/lean/Archival/Retention.lean
 //   - Retention.the_record_does_not_follow_the_answer_down, in spec/lean/Archival/Retention.lean
 //
-// Code hash bc0ce582fe0c3d7e; the profile that produced this record does not describe it.
+// Code hash bc0ce582fe0c3d7e; a test runs it.
 var StateAggregatorLoadReadFrontiers = Translation{
 	File:     "db/state/aggregator.go",
 	Decl:     "Aggregator.loadReadFrontiers",
 	Hash:     "bc0ce582fe0c3d7e",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_rewind_lowers_the_answer,
 		Retention_a_wider_window_lowers_the_answer,
@@ -914,12 +926,12 @@ var StateAggregatorLoadReadFrontiers = Translation{
 //   - Availability.remnants, in spec/lean/Archival/Availability.lean
 //   - Availability.the_cause_is_the_level_that_lowers_the_starting_cap, in spec/lean/Archival/Availability.lean
 //
-// Code hash e85ea83742dd9ad0; the profile that produced this record does not describe it.
+// Code hash e85ea83742dd9ad0; a test runs it.
 var StateAggregatorRecalcVisibleFiles = Translation{
 	File:     "db/state/aggregator.go",
 	Decl:     "Aggregator.recalcVisibleFiles",
 	Hash:     "e85ea83742dd9ad0",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Availability_a_gap_above_the_frontier_still_holes,
 		Availability_a_gap_below_the_frontier_does_not_stop_the_reader,
@@ -943,12 +955,12 @@ var StateAggregatorRecalcVisibleFiles = Translation{
 //   - Coordinates.stepOf, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.step_contains_its_txNums, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 2cacf452fa93773a; the profile that produced this record does not describe it.
+// Code hash 2cacf452fa93773a; a test runs it.
 var StateFirstTxNumOfStep = Translation{
 	File:     "db/state/aggregator.go",
 	Decl:     "firstTxNumOfStep",
 	Hash:     "2cacf452fa93773a",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_firstTxNum,
 		Coordinates_lastTxNum,
@@ -964,12 +976,12 @@ var StateFirstTxNumOfStep = Translation{
 // Rules carried:
 //   - Coordinates.lastFullyCovered, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 0ad4c3436291939d; the profile that produced this record does not describe it.
+// Code hash 0ad4c3436291939d; a test runs it.
 var StateLastFullyCoveredStep = Translation{
 	File:     "db/state/aggregator.go",
 	Decl:     "lastFullyCoveredStep",
 	Hash:     "0ad4c3436291939d",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_lastFullyCovered,
 	},
@@ -984,12 +996,12 @@ var StateLastFullyCoveredStep = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/state.FilesItem.IsRawTxN].
 //
-// Code hash 1716d4e69c4bbbc5; the profile that produced this record does not describe it.
+// Code hash 1716d4e69c4bbbc5; a test runs it.
 var StateFilesItemIsRawTxN = Translation{
 	File:     "db/state/dirty_files.go",
 	Decl:     "FilesItem.IsRawTxN",
 	Hash:     "1716d4e69c4bbbc5",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_mid_step_end_is_strictly_inside_its_step,
 		Coordinates_aligned,
@@ -1004,12 +1016,12 @@ var StateFilesItemIsRawTxN = Translation{
 //   - Availability.a_gap_is_named_by_the_absent_range, in spec/lean/Archival/Availability.lean
 //   - Availability.gapAfter, in spec/lean/Archival/Availability.lean
 //
-// Code hash 67706335ff080ef0; the profile that produced this record does not describe it.
+// Code hash 67706335ff080ef0; a test runs it.
 var StateGapReport = Translation{
 	File:     "db/state/dirty_files.go",
 	Decl:     "gapReport",
 	Hash:     "67706335ff080ef0",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Availability_a_contiguous_listing_names_no_gap,
 		Availability_a_gap_is_named_by_the_absent_range,
@@ -1025,12 +1037,12 @@ var StateGapReport = Translation{
 //   - Availability.a_gap_is_named_by_the_absent_range, in spec/lean/Archival/Availability.lean
 //   - Availability.gapAfter, in spec/lean/Archival/Availability.lean
 //
-// Code hash 1d969ea5d891314b; the profile that produced this record does not describe it.
+// Code hash 1d969ea5d891314b; a test runs it.
 var StateVisibilityRefusal = Translation{
 	File:     "db/state/dirty_files.go",
 	Decl:     "visibilityRefusal",
 	Hash:     "1d969ea5d891314b",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Availability_a_contiguous_listing_names_no_gap,
 		Availability_a_gap_is_named_by_the_absent_range,
@@ -1047,12 +1059,12 @@ var StateVisibilityRefusal = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/state.DomainRoTx.FirstStepNotInFiles].
 //
-// Code hash 68cedcd548f8d855; the profile that produced this record does not describe it.
+// Code hash 68cedcd548f8d855; a test runs it.
 var StateDomainRoTxFirstStepNotInFiles = Translation{
 	File:     "db/state/domain.go",
 	Decl:     "DomainRoTx.FirstStepNotInFiles",
 	Hash:     "68cedcd548f8d855",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_firstStepNotInFiles,
 		Coordinates_straddler_sits_above_the_last_fully_covered_step,
@@ -1069,12 +1081,12 @@ var StateDomainRoTxFirstStepNotInFiles = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/state.DomainRoTx.GetAsOf].
 //
-// Code hash 68c1db5973cfc5a4; the profile that produced this record does not describe it.
+// Code hash 68c1db5973cfc5a4; a test runs it.
 var StateDomainRoTxGetAsOf = Translation{
 	File:     "db/state/domain.go",
 	Decl:     "DomainRoTx.GetAsOf",
 	Hash:     "68c1db5973cfc5a4",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_disposition_never_answers_absent,
 		Lookup_a_private_holding_still_reads,
@@ -1092,12 +1104,12 @@ var StateDomainRoTxGetAsOf = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/state.DomainRoTx.GetLatestValSize].
 //
-// Code hash a111edba0a85a7f4; the profile that produced this record does not describe it.
+// Code hash a111edba0a85a7f4; a test runs it.
 var StateDomainRoTxGetLatestValSize = Translation{
 	File:     "db/state/domain.go",
 	Decl:     "DomainRoTx.GetLatestValSize",
 	Hash:     "a111edba0a85a7f4",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_disposition_never_answers_absent,
 		Lookup_a_private_holding_still_reads,
@@ -1119,12 +1131,12 @@ var StateDomainRoTxGetLatestValSize = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/state.DomainRoTx.HistoryCoverageStart].
 //
-// Code hash 40cd4696609f970f; the profile that produced this record does not describe it.
+// Code hash 40cd4696609f970f; a test runs it.
 var StateDomainRoTxHistoryCoverageStart = Translation{
 	File:     "db/state/domain.go",
 	Decl:     "DomainRoTx.HistoryCoverageStart",
 	Hash:     "40cd4696609f970f",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Near,
 		Lookup_a_record_at_the_start_makes_the_checks_agree,
@@ -1148,12 +1160,12 @@ var StateDomainRoTxHistoryCoverageStart = Translation{
 //   - Lookup.a_private_holding_still_reads, in spec/lean/Archival/Lookup.lean
 //   - Lookup.readAnswer, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 10ee3603a0a8cfed; the profile that produced this record does not describe it.
+// Code hash 10ee3603a0a8cfed; a test runs it.
 var StateDomainRoTxGetLatest = Translation{
 	File:     "db/state/domain.go",
 	Decl:     "DomainRoTx.getLatest",
 	Hash:     "10ee3603a0a8cfed",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_answeredByFiles,
 		Coordinates_answeredByWritable,
@@ -1173,12 +1185,12 @@ var StateDomainRoTxGetLatest = Translation{
 //   - Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.coverageOf, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash c7cc0c109a2f08be; the profile that produced this record does not describe it.
+// Code hash c7cc0c109a2f08be; a test runs it.
 var StateCursorItemAdvanceDB = Translation{
 	File:     "db/state/domain_stream.go",
 	Decl:     "CursorItem.advanceDB",
 	Hash:     "c7cc0c109a2f08be",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_mid_step_end_straddles_its_step,
 		Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
@@ -1194,12 +1206,12 @@ var StateCursorItemAdvanceDB = Translation{
 //   - Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.coverageOf, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 0677142029d5270c; the profile that produced this record does not describe it.
+// Code hash 0677142029d5270c; a test runs it.
 var StateCursorItemSetDBRow = Translation{
 	File:     "db/state/domain_stream.go",
 	Decl:     "CursorItem.setDBRow",
 	Hash:     "0677142029d5270c",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_mid_step_end_straddles_its_step,
 		Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
@@ -1216,12 +1228,12 @@ var StateCursorItemSetDBRow = Translation{
 //   - Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.coverageOf, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash f899ca46f196c533; the profile that produced this record does not describe it.
+// Code hash f899ca46f196c533; a test runs it.
 var StateDomainRoTxDebugIteratePrefixLatest = Translation{
 	File:     "db/state/domain_stream.go",
 	Decl:     "DomainRoTx.debugIteratePrefixLatest",
 	Hash:     "f899ca46f196c533",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_mid_step_end_straddles_its_step,
 		Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
@@ -1237,12 +1249,12 @@ var StateDomainRoTxDebugIteratePrefixLatest = Translation{
 //   - Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.coverageOf, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash c124a36dec84d049; the profile that produced this record does not describe it.
+// Code hash c124a36dec84d049; a test runs it.
 var StateDomainRoTxPushDBCursors = Translation{
 	File:     "db/state/domain_stream.go",
 	Decl:     "DomainRoTx.pushDBCursors",
 	Hash:     "c124a36dec84d049",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_mid_step_end_straddles_its_step,
 		Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
@@ -1258,12 +1270,12 @@ var StateDomainRoTxPushDBCursors = Translation{
 //   - Lookup.a_private_holding_still_reads, in spec/lean/Archival/Lookup.lean
 //   - Lookup.readAnswer, in spec/lean/Archival/Lookup.lean
 //
-// Code hash b02035523f36db13; the profile that produced this record does not describe it.
+// Code hash b02035523f36db13; a test runs it.
 var ExecctxSharedDomainsResolvePrevVal = Translation{
 	File:     "db/state/execctx/domain_shared.go",
 	Decl:     "SharedDomains.resolvePrevVal",
 	Hash:     "b02035523f36db13",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_disposition_never_answers_absent,
 		Lookup_a_private_holding_still_reads,
@@ -1283,12 +1295,12 @@ var ExecctxSharedDomainsResolvePrevVal = Translation{
 //   - Availability.coverageFrom, in spec/lean/Archival/Availability.lean
 //   - Availability.remnants, in spec/lean/Archival/Availability.lean
 //
-// Code hash 7faa6dd76af8386d; the profile that produced this record does not describe it.
+// Code hash 7faa6dd76af8386d; a test runs it.
 var StateCoverageEndFrom = Translation{
 	File:     "db/state/history.go",
 	Decl:     "coverageEndFrom",
 	Hash:     "7faa6dd76af8386d",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Availability_a_gap_above_the_frontier_still_holes,
 		Availability_a_gap_below_the_frontier_does_not_stop_the_reader,
@@ -1308,12 +1320,12 @@ var StateCoverageEndFrom = Translation{
 //   - Retention.holding_is_not_reading, in spec/lean/Archival/Retention.lean
 //   - Retention.mayAdmit, in spec/lean/Archival/Retention.lean
 //
-// Code hash 9b6adcaa49918a62; the profile that produced this record does not describe it.
+// Code hash 9b6adcaa49918a62; a test runs it.
 var StateInvertedIndexSetReadFrontier = Translation{
 	File:     "db/state/inverted_index.go",
 	Decl:     "InvertedIndex.setReadFrontier",
 	Hash:     "9b6adcaa49918a62",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_served_span_is_not_in_the_read_listing,
 		Retention_holding_is_not_reading,
@@ -1328,12 +1340,12 @@ var StateInvertedIndexSetReadFrontier = Translation{
 //   - Availability.a_member_below_the_frontier_is_refused, in spec/lean/Archival/Availability.lean
 //   - Availability.readable, in spec/lean/Archival/Availability.lean
 //
-// Code hash 267a938b4b0ea9b5; the profile that produced this record does not describe it.
+// Code hash 267a938b4b0ea9b5; a test runs it.
 var StateAdmittedAbove = Translation{
 	File:     "db/state/inverted_index.go",
 	Decl:     "admittedAbove",
 	Hash:     "267a938b4b0ea9b5",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Availability_a_member_below_the_frontier_is_refused,
 		Availability_readable,
@@ -1347,12 +1359,12 @@ var StateAdmittedAbove = Translation{
 //   - Coordinates.coverageAfterUnwind, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.modes_c_and_d_cut_coverage_into_a_step, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash ccbbd728ca39350c; the profile that produced this record does not describe it.
+// Code hash ccbbd728ca39350c; a test runs it.
 var StateDomainDirtyFilesEndTxNumMinimax = Translation{
 	File:     "db/state/merge.go",
 	Decl:     "Domain.dirtyFilesEndTxNumMinimax",
 	Hash:     "ccbbd728ca39350c",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_coverageAfterUnwind,
 		Coordinates_modes_c_and_d_cut_coverage_into_a_step,
@@ -1366,12 +1378,12 @@ var StateDomainDirtyFilesEndTxNumMinimax = Translation{
 //   - Coordinates.firstStepNotInFiles, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.straddler_sits_above_the_last_fully_covered_step, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 9f62c09c7ab597af; the profile that produced this record does not describe it.
+// Code hash 9f62c09c7ab597af; a test runs it.
 var StagedsyncFirstStepNotInFiles = Translation{
 	File:     "execution/stagedsync/stage_custom_trace.go",
 	Decl:     "firstStepNotInFiles",
 	Hash:     "9f62c09c7ab597af",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_firstStepNotInFiles,
 		Coordinates_straddler_sits_above_the_last_fully_covered_step,
@@ -1386,12 +1398,12 @@ var StagedsyncFirstStepNotInFiles = Translation{
 //   - Retention.an_archive_keeps_everything, in spec/lean/Archival/Retention.lean
 //   - Retention.frontierOf, in spec/lean/Archival/Retention.lean
 //
-// Code hash 47ece914500a8cdf; the profile that produced this record does not describe it.
+// Code hash 47ece914500a8cdf; a test runs it.
 var StagedsyncHistoryRetireCutoffs = Translation{
 	File:     "execution/stagedsync/stage_execute.go",
 	Decl:     "historyRetireCutoffs",
 	Hash:     "47ece914500a8cdf",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_bounded_class_keeps_only_its_window,
 		Retention_an_archive_keeps_everything,
@@ -1428,12 +1440,12 @@ var StagedsyncHistoryRetireCutoffs = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/manifest_exchange.CanonicalValidator].
 //
-// Code hash faf3e0b69544db2c; the profile that produced this record does not describe it.
+// Code hash faf3e0b69544db2c; a test runs it.
 var ManifestexchangeCanonicalValidator = Translation{
 	File:     "node/components/manifest_exchange/consumer_gate.go",
 	Decl:     "CanonicalValidator",
 	Hash:     "faf3e0b69544db2c",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_AcceptPolicy,
 		Lookup_Attestation,
@@ -1476,12 +1488,12 @@ var ManifestexchangeCanonicalValidator = Translation{
 //   - Quorum.the_catalogue_must_not_narrow_the_offer, in spec/lean/Archival/Quorum.lean
 //   - Quorum.votedFor, in spec/lean/Archival/Quorum.lean
 //
-// Code hash 6096c6ef4f582ac9; the profile that produced this record does not describe it.
+// Code hash 6096c6ef4f582ac9; a test runs it.
 var ManifestexchangeTransitionalOffer = Translation{
 	File:     "node/components/manifest_exchange/consumer_gate.go",
 	Decl:     "transitionalOffer",
 	Hash:     "6096c6ef4f582ac9",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Quorum_OfferEntry,
 		Quorum_a_canonical_entry_survives_either_filter,
@@ -1505,12 +1517,12 @@ var ManifestexchangeTransitionalOffer = Translation{
 //   - Lookup.independentOfResidency, in spec/lean/Archival/Lookup.lean
 //   - Lookup.naming_from_residency_unnames_an_absent_type, in spec/lean/Archival/Lookup.lean
 //
-// Code hash a570d5205574be25; the profile that produced this record does not describe it.
+// Code hash a570d5205574be25; a test runs it.
 var ManifestexchangeV2ToPeerManifest = Translation{
 	File:     "node/components/manifest_exchange/convert.go",
 	Decl:     "v2ToPeerManifest",
 	Hash:     "a570d5205574be25",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_naming_read_off_the_name_ignores_residency,
 		Lookup_independentOfResidency,
@@ -1530,12 +1542,12 @@ var ManifestexchangeV2ToPeerManifest = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth.AdmitArgs].
 //
-// Code hash e3221ab442c836da; the profile that produced this record does not describe it.
+// Code hash e3221ab442c836da; a test runs it.
 var SnapshotauthAdmitArgs = Translation{
 	File:     "node/components/snapshotauth/admission.go",
 	Decl:     "AdmitArgs",
 	Hash:     "e3221ab442c836da",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Admission_a_reference_the_grant_does_not_name_is_refused,
 		Admission_an_override_never_widens,
@@ -1557,12 +1569,12 @@ var SnapshotauthAdmitArgs = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth.AdmitKeyPolicy].
 //
-// Code hash db71cec3ba193bab; the profile that produced this record does not describe it.
+// Code hash db71cec3ba193bab; a test runs it.
 var SnapshotauthAdmitKeyPolicy = Translation{
 	File:     "node/components/snapshotauth/admission.go",
 	Decl:     "AdmitKeyPolicy",
 	Hash:     "db71cec3ba193bab",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Admission_a_reference_the_grant_does_not_name_is_refused,
 		Admission_an_override_never_widens,
@@ -1584,12 +1596,12 @@ var SnapshotauthAdmitKeyPolicy = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth.AdmitPermitsKey].
 //
-// Code hash 88756d7eba159258; the profile that produced this record does not describe it.
+// Code hash 88756d7eba159258; a test runs it.
 var SnapshotauthAdmitPermitsKey = Translation{
 	File:     "node/components/snapshotauth/admission.go",
 	Decl:     "AdmitPermitsKey",
 	Hash:     "88756d7eba159258",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Admission_a_reference_the_grant_does_not_name_is_refused,
 		Admission_an_override_never_widens,
@@ -1611,12 +1623,12 @@ var SnapshotauthAdmitPermitsKey = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth.EvaluatePolicy].
 //
-// Code hash 61d125b1710d1819; the profile that produced this record does not describe it.
+// Code hash 61d125b1710d1819; a test runs it.
 var SnapshotauthEvaluatePolicy = Translation{
 	File:     "node/components/snapshotauth/admission.go",
 	Decl:     "EvaluatePolicy",
 	Hash:     "61d125b1710d1819",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Admission_a_reference_the_grant_does_not_name_is_refused,
 		Admission_an_override_never_widens,
@@ -1626,56 +1638,69 @@ var SnapshotauthEvaluatePolicy = Translation{
 	},
 }
 
-// SnapshotauthCommandAdvertiseType is the recorded translation of 5 rules
-// into node/components/snapshotauth/authority.go, CommandAdvertiseType.
+// SnapshotauthCommandAdvertiseNamespace is the recorded translation of 8
+// rules into node/components/snapshotauth/authority.go,
+// CommandAdvertiseNamespace.
 //
 // Rules carried:
 //   - Lookup.Command, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_grant_cannot_name_one_type_of_a_namespace, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_grant_of_one_extension_does_not_confer_another, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_namespace_grant_confers_its_types, in spec/lean/Archival/Lookup.lean
 //   - Lookup.an_extension_grant_does_not_confer_the_core, in spec/lean/Archival/Lookup.lean
 //   - Lookup.commandCovers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.commandFor, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_unnarrowed_grant_confers_every_extension, in spec/lean/Archival/Lookup.lean
 //
-// The code is [github.com/erigontech/erigon/node/components/snapshotauth.CommandAdvertiseType].
+// The code is [github.com/erigontech/erigon/node/components/snapshotauth.CommandAdvertiseNamespace].
 //
-// Code hash cbd3c1c9785a3def; the profile that produced this record does not describe it.
-var SnapshotauthCommandAdvertiseType = Translation{
+// Code hash 27423b9df560181c; a test runs it.
+var SnapshotauthCommandAdvertiseNamespace = Translation{
 	File:     "node/components/snapshotauth/authority.go",
-	Decl:     "CommandAdvertiseType",
-	Hash:     "cbd3c1c9785a3def",
-	Evidence: "unmeasured",
+	Decl:     "CommandAdvertiseNamespace",
+	Hash:     "27423b9df560181c",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Command,
+		Lookup_a_grant_cannot_name_one_type_of_a_namespace,
 		Lookup_a_grant_of_one_extension_does_not_confer_another,
+		Lookup_a_namespace_grant_confers_its_types,
 		Lookup_an_extension_grant_does_not_confer_the_core,
 		Lookup_commandCovers,
+		Lookup_commandFor,
 		Lookup_the_unnarrowed_grant_confers_every_extension,
 	},
 }
 
-// SnapshotauthCommandAttestType is the recorded translation of 5 rules into
-// node/components/snapshotauth/authority.go, CommandAttestType.
+// SnapshotauthCommandAttestNamespace is the recorded translation of 8 rules
+// into node/components/snapshotauth/authority.go, CommandAttestNamespace.
 //
 // Rules carried:
 //   - Lookup.Command, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_grant_cannot_name_one_type_of_a_namespace, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_grant_of_one_extension_does_not_confer_another, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_namespace_grant_confers_its_types, in spec/lean/Archival/Lookup.lean
 //   - Lookup.an_extension_grant_does_not_confer_the_core, in spec/lean/Archival/Lookup.lean
 //   - Lookup.commandCovers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.commandFor, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_unnarrowed_grant_confers_every_extension, in spec/lean/Archival/Lookup.lean
 //
-// The code is [github.com/erigontech/erigon/node/components/snapshotauth.CommandAttestType].
+// The code is [github.com/erigontech/erigon/node/components/snapshotauth.CommandAttestNamespace].
 //
-// Code hash acc3d4e8a89eaf17; the profile that produced this record does not describe it.
-var SnapshotauthCommandAttestType = Translation{
+// Code hash 230b54787981be80; a test runs it.
+var SnapshotauthCommandAttestNamespace = Translation{
 	File:     "node/components/snapshotauth/authority.go",
-	Decl:     "CommandAttestType",
-	Hash:     "acc3d4e8a89eaf17",
-	Evidence: "unmeasured",
+	Decl:     "CommandAttestNamespace",
+	Hash:     "230b54787981be80",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Command,
+		Lookup_a_grant_cannot_name_one_type_of_a_namespace,
 		Lookup_a_grant_of_one_extension_does_not_confer_another,
+		Lookup_a_namespace_grant_confers_its_types,
 		Lookup_an_extension_grant_does_not_confer_the_core,
 		Lookup_commandCovers,
+		Lookup_commandFor,
 		Lookup_the_unnarrowed_grant_confers_every_extension,
 	},
 }
@@ -1764,14 +1789,17 @@ var ScidValidKeyID = Translation{
 	},
 }
 
-// UcanCommandCovers is the recorded translation of 5 rules into
+// UcanCommandCovers is the recorded translation of 8 rules into
 // node/components/snapshotauth/ucan/command.go, CommandCovers.
 //
 // Rules carried:
 //   - Lookup.Command, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_grant_cannot_name_one_type_of_a_namespace, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_grant_of_one_extension_does_not_confer_another, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_namespace_grant_confers_its_types, in spec/lean/Archival/Lookup.lean
 //   - Lookup.an_extension_grant_does_not_confer_the_core, in spec/lean/Archival/Lookup.lean
 //   - Lookup.commandCovers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.commandFor, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_unnarrowed_grant_confers_every_extension, in spec/lean/Archival/Lookup.lean
 //
 // The code is [github.com/erigontech/erigon/node/components/snapshotauth/ucan.CommandCovers].
@@ -1784,9 +1812,12 @@ var UcanCommandCovers = Translation{
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Command,
+		Lookup_a_grant_cannot_name_one_type_of_a_namespace,
 		Lookup_a_grant_of_one_extension_does_not_confer_another,
+		Lookup_a_namespace_grant_confers_its_types,
 		Lookup_an_extension_grant_does_not_confer_the_core,
 		Lookup_commandCovers,
+		Lookup_commandFor,
 		Lookup_the_unnarrowed_grant_confers_every_extension,
 	},
 }
@@ -1800,12 +1831,12 @@ var UcanCommandCovers = Translation{
 //   - Retention.fetchable, in spec/lean/Archival/Retention.lean
 //   - Retention.narrowing_the_fetch_keeps_every_readable_member, in spec/lean/Archival/Retention.lean
 //
-// Code hash 6566c2d077181e00; the profile that produced this record does not describe it.
+// Code hash 6566c2d077181e00; a test runs it.
 var StorageConsumerRetention = Translation{
 	File:     "node/components/storage/consumer_retention.go",
 	Decl:     "consumerRetention",
 	Hash:     "6566c2d077181e00",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_consumer_fetches_nothing_below_its_frontier,
 		Retention_an_offer_does_not_widen_read_retention,
@@ -1822,12 +1853,12 @@ var StorageConsumerRetention = Translation{
 //   - Lookup.a_stale_holding_does_not_cover_itself, in spec/lean/Archival/Lookup.lean
 //   - Lookup.coveredNow, in spec/lean/Archival/Lookup.lean
 //
-// Code hash e9a41fc4004eaa80; the profile that produced this record does not describe it.
+// Code hash e9a41fc4004eaa80; a test runs it.
 var FlowStaleCoordinates = Translation{
 	File:     "node/components/storage/flow/atomic_set.go",
 	Decl:     "staleCoordinates",
 	Hash:     "e9a41fc4004eaa80",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_settled_holding_still_covers,
 		Lookup_a_stale_holding_does_not_cover_itself,
@@ -1847,12 +1878,12 @@ var FlowStaleCoordinates = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/flow.Orchestrator.CatalogueEntries].
 //
-// Code hash 091b2e740a3ea18c; the profile that produced this record does not describe it.
+// Code hash 091b2e740a3ea18c; a test runs it.
 var FlowOrchestratorCatalogueEntries = Translation{
 	File:     "node/components/storage/flow/orchestrator.go",
 	Decl:     "Orchestrator.CatalogueEntries",
 	Hash:     "091b2e740a3ea18c",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_coordinate_no_reachable_supplier_offers_is_unreadable,
 		Lookup_absent_means_the_catalogue_does_not_name_it,
@@ -1872,12 +1903,12 @@ var FlowOrchestratorCatalogueEntries = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/flow.Orchestrator.SetCatalogue].
 //
-// Code hash c8ea3891ae8d8f4e; the profile that produced this record does not describe it.
+// Code hash c8ea3891ae8d8f4e; a test runs it.
 var FlowOrchestratorSetCatalogue = Translation{
 	File:     "node/components/storage/flow/orchestrator.go",
 	Decl:     "Orchestrator.SetCatalogue",
 	Hash:     "c8ea3891ae8d8f4e",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_coordinate_no_reachable_supplier_offers_is_unreadable,
 		Lookup_absent_means_the_catalogue_does_not_name_it,
@@ -1897,12 +1928,12 @@ var FlowOrchestratorSetCatalogue = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/flow.Orchestrator.Wants].
 //
-// Code hash a74af4237c74e76d; the profile that produced this record does not describe it.
+// Code hash a74af4237c74e76d; a test runs it.
 var FlowOrchestratorWants = Translation{
 	File:     "node/components/storage/flow/orchestrator.go",
 	Decl:     "Orchestrator.Wants",
 	Hash:     "a74af4237c74e76d",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_consumer_fetches_nothing_below_its_frontier,
 		Retention_an_offer_does_not_widen_read_retention,
@@ -1920,12 +1951,12 @@ var FlowOrchestratorWants = Translation{
 //   - Lookup.a_stale_holding_does_not_cover_itself, in spec/lean/Archival/Lookup.lean
 //   - Lookup.coveredNow, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 20c0debecb90319a; the profile that produced this record does not describe it.
+// Code hash 20c0debecb90319a; a test runs it.
 var FlowOrchestratorRequestGapsFor = Translation{
 	File:     "node/components/storage/flow/orchestrator.go",
 	Decl:     "Orchestrator.requestGapsFor",
 	Hash:     "20c0debecb90319a",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_settled_holding_still_covers,
 		Lookup_a_stale_holding_does_not_cover_itself,
@@ -1942,12 +1973,12 @@ var FlowOrchestratorRequestGapsFor = Translation{
 //   - Retention.fetchable, in spec/lean/Archival/Retention.lean
 //   - Retention.narrowing_the_fetch_keeps_every_readable_member, in spec/lean/Archival/Retention.lean
 //
-// Code hash 5a2a18732dc642a2; the profile that produced this record does not describe it.
+// Code hash 5a2a18732dc642a2; a test runs it.
 var FlowOfferedBlockTip = Translation{
 	File:     "node/components/storage/flow/orchestrator.go",
 	Decl:     "offeredBlockTip",
 	Hash:     "5a2a18732dc642a2",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_consumer_fetches_nothing_below_its_frontier,
 		Retention_an_offer_does_not_widen_read_retention,
@@ -1967,12 +1998,12 @@ var FlowOfferedBlockTip = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/lifecycle.BuildOnBatchValidationWithHook].
 //
-// Code hash 260ab95e1e3a58a1; the profile that produced this record does not describe it.
+// Code hash 260ab95e1e3a58a1; a test runs it.
 var LifecycleBuildOnBatchValidationWithHook = Translation{
 	File:     "node/components/storage/lifecycle/validation.go",
 	Decl:     "BuildOnBatchValidationWithHook",
 	Hash:     "260ab95e1e3a58a1",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_an_axis_read_off_the_registry_splits_one_tree,
 		Lookup_derivedFromLayout,
@@ -1994,12 +2025,12 @@ var LifecycleBuildOnBatchValidationWithHook = Translation{
 //   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.usable, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 622bc7be62091add; the profile that produced this record does not describe it.
+// Code hash 622bc7be62091add; a test runs it.
 var LifecycleAdvertise = Translation{
 	File:     "node/components/storage/lifecycle/validation.go",
 	Decl:     "advertise",
 	Hash:     "622bc7be62091add",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_AcceptPolicy,
 		Lookup_Attestation,
@@ -2023,12 +2054,12 @@ var LifecycleAdvertise = Translation{
 //   - Lookup.acquisition, in spec/lean/Archival/Lookup.lean
 //   - Lookup.unreachability_never_answers_absent, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 129f4c536eed2eca; the profile that produced this record does not describe it.
+// Code hash 129f4c536eed2eca; a test runs it.
 var StorageProviderAvailableFiles = Translation{
 	File:     "node/components/storage/provider_unwind_history_ensure.go",
 	Decl:     "Provider.availableFiles",
 	Hash:     "129f4c536eed2eca",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_coordinate_no_reachable_supplier_offers_is_unreadable,
 		Lookup_absent_means_the_catalogue_does_not_name_it,
@@ -2046,12 +2077,12 @@ var StorageProviderAvailableFiles = Translation{
 //   - Lookup.gatePasses, in spec/lean/Archival/Lookup.lean
 //   - Lookup.one_set_lets_the_fill_satisfy_the_gate, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 71a077f1b78b1e07; the profile that produced this record does not describe it.
+// Code hash 71a077f1b78b1e07; a test runs it.
 var StorageFindContiguityHoles = Translation{
 	File:     "node/components/storage/provider_unwind_history_ensure.go",
 	Decl:     "findContiguityHoles",
 	Hash:     "71a077f1b78b1e07",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_gate_wider_than_its_fill_refuses_what_it_alone_names,
 		Lookup_gatePasses,
@@ -2068,12 +2099,12 @@ var StorageFindContiguityHoles = Translation{
 //   - Lookup.gatePasses, in spec/lean/Archival/Lookup.lean
 //   - Lookup.one_set_lets_the_fill_satisfy_the_gate, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 6e2ff91790140791; the profile that produced this record does not describe it.
+// Code hash 6e2ff91790140791; a test runs it.
 var StorageFindStarvedCoverage = Translation{
 	File:     "node/components/storage/provider_unwind_history_ensure.go",
 	Decl:     "findStarvedCoverage",
 	Hash:     "6e2ff91790140791",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_gate_wider_than_its_fill_refuses_what_it_alone_names,
 		Lookup_gatePasses,
@@ -2121,12 +2152,12 @@ var StorageHistoryCoverage = Translation{
 //   - Availability.an_unread_catalogue_is_not_an_empty_one, in spec/lean/Archival/Availability.lean
 //   - Availability.supplyAnswer, in spec/lean/Archival/Availability.lean
 //
-// Code hash e4b2a4797a091e97; the profile that produced this record does not describe it.
+// Code hash e4b2a4797a091e97; a test runs it.
 var StorageHistoryGapError = Translation{
 	File:     "node/components/storage/provider_unwind_history_ensure.go",
 	Decl:     "historyGapError",
 	Hash:     "e4b2a4797a091e97",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Availability_Supply,
 		Availability_an_unread_catalogue_faults_rather_than_rejects,
@@ -2153,12 +2184,12 @@ var StorageHistoryGapError = Translation{
 //   - Lookup.the_offer_does_not_depend_on_the_spelling, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_union_covers_what_no_single_supplier_does, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 676e039c27e4f077; the profile that produced this record does not describe it.
+// Code hash 676e039c27e4f077; a test runs it.
 var StorageIsHistoryOrIdxOrAccessor = Translation{
 	File:     "node/components/storage/provider_unwind_history_ensure.go",
 	Decl:     "isHistoryOrIdxOrAccessor",
 	Hash:     "676e039c27e4f077",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_coveredByOffer,
 		Lookup_coveredBySpelling,
@@ -2192,12 +2223,12 @@ var StorageIsHistoryOrIdxOrAccessor = Translation{
 //   - Lookup.the_offer_does_not_depend_on_the_spelling, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_union_covers_what_no_single_supplier_does, in spec/lean/Archival/Lookup.lean
 //
-// Code hash cb93be74ea09739c; the profile that produced this record does not describe it.
+// Code hash cb93be74ea09739c; a test runs it.
 var StorageItemsForHoles = Translation{
 	File:     "node/components/storage/provider_unwind_history_ensure.go",
 	Decl:     "itemsForHoles",
 	Hash:     "cb93be74ea09739c",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_coveredByOffer,
 		Lookup_coveredBySpelling,
@@ -2227,12 +2258,12 @@ var StorageItemsForHoles = Translation{
 //   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 7c83197e12d9d613; the profile that produced this record does not describe it.
+// Code hash 7c83197e12d9d613; a test runs it.
 var StorageWalkDomainHistoryStart = Translation{
 	File:     "node/components/storage/provider_unwind_history_ensure.go",
 	Decl:     "walkDomainHistoryStart",
 	Hash:     "7c83197e12d9d613",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Near,
 		Lookup_a_record_at_the_start_makes_the_checks_agree,
@@ -2257,12 +2288,12 @@ var StorageWalkDomainHistoryStart = Translation{
 //   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 7e1cdd8f6c539840; the profile that produced this record does not describe it.
+// Code hash 7e1cdd8f6c539840; a test runs it.
 var StorageWalkNeedsHistoryFiles = Translation{
 	File:     "node/components/storage/provider_unwind_history_ensure.go",
 	Decl:     "walkNeedsHistoryFiles",
 	Hash:     "7e1cdd8f6c539840",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Near,
 		Lookup_a_record_at_the_start_makes_the_checks_agree,
@@ -2313,12 +2344,12 @@ var StorageWalkStateDomains = Translation{
 //   - Lookup.independentOfResidency, in spec/lean/Archival/Lookup.lean
 //   - Lookup.naming_from_residency_unnames_an_absent_type, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 74d6604235b5f0aa; the profile that produced this record does not describe it.
+// Code hash 74d6604235b5f0aa; a test runs it.
 var StorageOverrideActionForDomain = Translation{
 	File:     "node/components/storage/provider_unwind_state_plan.go",
 	Decl:     "overrideActionForDomain",
 	Hash:     "74d6604235b5f0aa",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_naming_read_off_the_name_ignores_residency,
 		Lookup_independentOfResidency,
@@ -2377,12 +2408,12 @@ var SnapshotAttestation = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Attestation.IsVouched].
 //
-// Code hash b1a9b2e94c033df1; the profile that produced this record does not describe it.
+// Code hash b1a9b2e94c033df1; a test runs it.
 var SnapshotAttestationIsVouched = Translation{
 	File:     "node/components/storage/snapshot/attestation.go",
 	Decl:     "Attestation.IsVouched",
 	Hash:     "b1a9b2e94c033df1",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_AcceptPolicy,
 		Lookup_Attestation,
@@ -2431,6 +2462,77 @@ var SnapshotContentOffer = Translation{
 	},
 }
 
+// SnapshotDispositionAccepts is the recorded translation of 9 rules into
+// node/components/storage/snapshot/attestation.go, Disposition.Accepts.
+//
+// Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Disposition.Accepts].
+//
+// Code hash 1c9ef31d5d72e5ba; a test runs it.
+var SnapshotDispositionAccepts = Translation{
+	File:     "node/components/storage/snapshot/attestation.go",
+	Decl:     "Disposition.Accepts",
+	Hash:     "1c9ef31d5d72e5ba",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
+	},
+}
+
+// SnapshotDispositionVouchingSatisfied is the recorded translation of 9
+// rules into node/components/storage/snapshot/attestation.go,
+// Disposition.VouchingSatisfied.
+//
+// Rules carried:
+//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
+//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
+//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Disposition.VouchingSatisfied].
+//
+// Code hash 6bbf787d4f6ccaf3; a test runs it.
+var SnapshotDispositionVouchingSatisfied = Translation{
+	File:     "node/components/storage/snapshot/attestation.go",
+	Decl:     "Disposition.VouchingSatisfied",
+	Hash:     "6bbf787d4f6ccaf3",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_AcceptPolicy,
+		Lookup_Attestation,
+		Lookup_ContentOffer,
+		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
+		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
+		Lookup_isVouched,
+		Lookup_no_policy_accepts_broken_integrity,
+		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
+		Lookup_usable,
+	},
+}
+
 // SnapshotParseAttestation is the recorded translation of 9 rules into
 // node/components/storage/snapshot/attestation.go, ParseAttestation.
 //
@@ -2447,12 +2549,12 @@ var SnapshotContentOffer = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/snapshot.ParseAttestation].
 //
-// Code hash 0b6e896f70bea30b; the profile that produced this record does not describe it.
+// Code hash 0b6e896f70bea30b; a test runs it.
 var SnapshotParseAttestation = Translation{
 	File:     "node/components/storage/snapshot/attestation.go",
 	Decl:     "ParseAttestation",
 	Hash:     "0b6e896f70bea30b",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_AcceptPolicy,
 		Lookup_Attestation,
@@ -2466,81 +2568,8 @@ var SnapshotParseAttestation = Translation{
 	},
 }
 
-// SnapshotTypeDispositionAccepts is the recorded translation of 9 rules
-// into node/components/storage/snapshot/attestation.go,
-// TypeDisposition.Accepts.
-//
-// Rules carried:
-//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
-//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
-//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
-//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
-//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
-//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
-//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
-//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
-//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
-//
-// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.TypeDisposition.Accepts].
-//
-// Code hash abc8c74d12904b57; the profile that produced this record does not describe it.
-var SnapshotTypeDispositionAccepts = Translation{
-	File:     "node/components/storage/snapshot/attestation.go",
-	Decl:     "TypeDisposition.Accepts",
-	Hash:     "abc8c74d12904b57",
-	Evidence: "unmeasured",
-	Rules: []Rule{
-		Lookup_AcceptPolicy,
-		Lookup_Attestation,
-		Lookup_ContentOffer,
-		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
-		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
-		Lookup_isVouched,
-		Lookup_no_policy_accepts_broken_integrity,
-		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
-		Lookup_usable,
-	},
-}
-
-// SnapshotTypeDispositionVouchingSatisfied is the recorded translation of 9
-// rules into node/components/storage/snapshot/attestation.go,
-// TypeDisposition.VouchingSatisfied.
-//
-// Rules carried:
-//   - Lookup.AcceptPolicy, in spec/lean/Archival/Lookup.lean
-//   - Lookup.Attestation, in spec/lean/Archival/Lookup.lean
-//   - Lookup.ContentOffer, in spec/lean/Archival/Lookup.lean
-//   - Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, in spec/lean/Archival/Lookup.lean
-//   - Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, in spec/lean/Archival/Lookup.lean
-//   - Lookup.isVouched, in spec/lean/Archival/Lookup.lean
-//   - Lookup.no_policy_accepts_broken_integrity, in spec/lean/Archival/Lookup.lean
-//   - Lookup.requiring_a_vouching_refuses_an_unvouched_offer, in spec/lean/Archival/Lookup.lean
-//   - Lookup.usable, in spec/lean/Archival/Lookup.lean
-//
-// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.TypeDisposition.VouchingSatisfied].
-//
-// Code hash 1be5c836c340e673; the profile that produced this record does not describe it.
-var SnapshotTypeDispositionVouchingSatisfied = Translation{
-	File:     "node/components/storage/snapshot/attestation.go",
-	Decl:     "TypeDisposition.VouchingSatisfied",
-	Hash:     "1be5c836c340e673",
-	Evidence: "unmeasured",
-	Rules: []Rule{
-		Lookup_AcceptPolicy,
-		Lookup_Attestation,
-		Lookup_ContentOffer,
-		Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one,
-		Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask,
-		Lookup_isVouched,
-		Lookup_no_policy_accepts_broken_integrity,
-		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
-		Lookup_usable,
-	},
-}
-
-// SnapshotDefaultTypeDisposition is the recorded translation of 4 rules
-// into node/components/storage/snapshot/disposition.go,
-// DefaultTypeDisposition.
+// SnapshotDefaultDisposition is the recorded translation of 4 rules into
+// node/components/storage/snapshot/disposition.go, DefaultDisposition.
 //
 // Rules carried:
 //   - Lookup.Windows, in spec/lean/Archival/Lookup.lean
@@ -2548,13 +2577,38 @@ var SnapshotTypeDispositionVouchingSatisfied = Translation{
 //   - Lookup.a_private_holding_is_an_advertise_horizon_of_zero, in spec/lean/Archival/Lookup.lean
 //   - Lookup.one_window_is_a_legal_disposition, in spec/lean/Archival/Lookup.lean
 //
-// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.DefaultTypeDisposition].
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.DefaultDisposition].
 //
-// Code hash aba575502fb0ba00; the profile that produced this record does not describe it.
-var SnapshotDefaultTypeDisposition = Translation{
+// Code hash 21d4f78fc7ebf454; a test runs it.
+var SnapshotDefaultDisposition = Translation{
 	File:     "node/components/storage/snapshot/disposition.go",
-	Decl:     "DefaultTypeDisposition",
-	Hash:     "aba575502fb0ba00",
+	Decl:     "DefaultDisposition",
+	Hash:     "21d4f78fc7ebf454",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Windows,
+		Lookup_a_node_may_hold_past_what_it_offers,
+		Lookup_a_private_holding_is_an_advertise_horizon_of_zero,
+		Lookup_one_window_is_a_legal_disposition,
+	},
+}
+
+// SnapshotDisposition is the recorded translation of 4 rules into
+// node/components/storage/snapshot/disposition.go, Disposition.
+//
+// Rules carried:
+//   - Lookup.Windows, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_node_may_hold_past_what_it_offers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_private_holding_is_an_advertise_horizon_of_zero, in spec/lean/Archival/Lookup.lean
+//   - Lookup.one_window_is_a_legal_disposition, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Disposition].
+//
+// Code hash 7b7bd2c54c681d09; the profile that produced this record does not describe it.
+var SnapshotDisposition = Translation{
+	File:     "node/components/storage/snapshot/disposition.go",
+	Decl:     "Disposition",
+	Hash:     "7b7bd2c54c681d09",
 	Evidence: "unmeasured",
 	Rules: []Rule{
 		Lookup_Windows,
@@ -2564,23 +2618,73 @@ var SnapshotDefaultTypeDisposition = Translation{
 	},
 }
 
-// SnapshotInventoryAdvertises is the recorded translation of 4 rules into
+// SnapshotInventoryAdvertises is the recorded translation of 16 rules into
 // node/components/storage/snapshot/disposition.go, Inventory.Advertises.
 //
 // Rules carried:
+//   - Lookup.Document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Qualified, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Readable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Section, in spec/lean/Archival/Lookup.lean
 //   - Lookup.Windows, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_core_document_reads_without_the_extension, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_node_may_hold_past_what_it_offers, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_private_holding_is_an_advertise_horizon_of_zero, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_extension_in_the_core_document_breaks_the_core_reader, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unknown_section_rejects_the_whole_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.documentFor, in spec/lean/Archival/Lookup.lean
 //   - Lookup.one_window_is_a_legal_disposition, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readWith, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_namespace_names_the_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_namespaces_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.types_of_one_namespace_share_a_document, in spec/lean/Archival/Lookup.lean
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Inventory.Advertises].
 //
-// Code hash cdca8c6cc100b888; the profile that produced this record does not describe it.
+// Code hash bc08756f32c2830b; a test runs it.
 var SnapshotInventoryAdvertises = Translation{
 	File:     "node/components/storage/snapshot/disposition.go",
 	Decl:     "Inventory.Advertises",
-	Hash:     "cdca8c6cc100b888",
-	Evidence: "unmeasured",
+	Hash:     "bc08756f32c2830b",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Document,
+		Lookup_Qualified,
+		Lookup_Readable,
+		Lookup_Section,
+		Lookup_Windows,
+		Lookup_a_core_document_reads_without_the_extension,
+		Lookup_a_node_may_hold_past_what_it_offers,
+		Lookup_a_private_holding_is_an_advertise_horizon_of_zero,
+		Lookup_an_extension_in_the_core_document_breaks_the_core_reader,
+		Lookup_an_unknown_section_rejects_the_whole_document,
+		Lookup_documentFor,
+		Lookup_one_window_is_a_legal_disposition,
+		Lookup_readWith,
+		Lookup_the_namespace_names_the_document,
+		Lookup_two_namespaces_do_not_share_a_document,
+		Lookup_types_of_one_namespace_share_a_document,
+	},
+}
+
+// SnapshotInventoryAdvertisesNamespace is the recorded translation of 4
+// rules into node/components/storage/snapshot/disposition.go,
+// Inventory.AdvertisesNamespace.
+//
+// Rules carried:
+//   - Lookup.Windows, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_node_may_hold_past_what_it_offers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_private_holding_is_an_advertise_horizon_of_zero, in spec/lean/Archival/Lookup.lean
+//   - Lookup.one_window_is_a_legal_disposition, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Inventory.AdvertisesNamespace].
+//
+// Code hash 31a1f8630039675b; a test runs it.
+var SnapshotInventoryAdvertisesNamespace = Translation{
+	File:     "node/components/storage/snapshot/disposition.go",
+	Decl:     "Inventory.AdvertisesNamespace",
+	Hash:     "31a1f8630039675b",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Windows,
 		Lookup_a_node_may_hold_past_what_it_offers,
@@ -2589,54 +2693,126 @@ var SnapshotInventoryAdvertises = Translation{
 	},
 }
 
-// SnapshotInventoryAdvertisesType is the recorded translation of 4 rules
-// into node/components/storage/snapshot/disposition.go,
-// Inventory.AdvertisesType.
+// SnapshotNamespaceForName is the recorded translation of 12 rules into
+// node/components/storage/snapshot/extension_path.go, NamespaceForName.
 //
 // Rules carried:
-//   - Lookup.Windows, in spec/lean/Archival/Lookup.lean
-//   - Lookup.a_node_may_hold_past_what_it_offers, in spec/lean/Archival/Lookup.lean
-//   - Lookup.a_private_holding_is_an_advertise_horizon_of_zero, in spec/lean/Archival/Lookup.lean
-//   - Lookup.one_window_is_a_legal_disposition, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Qualified, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Readable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Section, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_core_document_reads_without_the_extension, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_extension_in_the_core_document_breaks_the_core_reader, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unknown_section_rejects_the_whole_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.documentFor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readWith, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_namespace_names_the_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_namespaces_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.types_of_one_namespace_share_a_document, in spec/lean/Archival/Lookup.lean
 //
-// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Inventory.AdvertisesType].
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.NamespaceForName].
 //
-// Code hash 808ac0af3cdb08b8; the profile that produced this record does not describe it.
-var SnapshotInventoryAdvertisesType = Translation{
-	File:     "node/components/storage/snapshot/disposition.go",
-	Decl:     "Inventory.AdvertisesType",
-	Hash:     "808ac0af3cdb08b8",
-	Evidence: "unmeasured",
+// Code hash 42ce4b923789f8ad; a test runs it.
+var SnapshotNamespaceForName = Translation{
+	File:     "node/components/storage/snapshot/extension_path.go",
+	Decl:     "NamespaceForName",
+	Hash:     "42ce4b923789f8ad",
+	Evidence: "exercised",
 	Rules: []Rule{
-		Lookup_Windows,
-		Lookup_a_node_may_hold_past_what_it_offers,
-		Lookup_a_private_holding_is_an_advertise_horizon_of_zero,
-		Lookup_one_window_is_a_legal_disposition,
+		Lookup_Document,
+		Lookup_Qualified,
+		Lookup_Readable,
+		Lookup_Section,
+		Lookup_a_core_document_reads_without_the_extension,
+		Lookup_an_extension_in_the_core_document_breaks_the_core_reader,
+		Lookup_an_unknown_section_rejects_the_whole_document,
+		Lookup_documentFor,
+		Lookup_readWith,
+		Lookup_the_namespace_names_the_document,
+		Lookup_two_namespaces_do_not_share_a_document,
+		Lookup_types_of_one_namespace_share_a_document,
 	},
 }
 
-// SnapshotTypeDisposition is the recorded translation of 4 rules into
-// node/components/storage/snapshot/disposition.go, TypeDisposition.
+// SnapshotQualified is the recorded translation of 12 rules into
+// node/components/storage/snapshot/extension_path.go, Qualified.
 //
 // Rules carried:
-//   - Lookup.Windows, in spec/lean/Archival/Lookup.lean
-//   - Lookup.a_node_may_hold_past_what_it_offers, in spec/lean/Archival/Lookup.lean
-//   - Lookup.a_private_holding_is_an_advertise_horizon_of_zero, in spec/lean/Archival/Lookup.lean
-//   - Lookup.one_window_is_a_legal_disposition, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Qualified, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Readable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Section, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_core_document_reads_without_the_extension, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_extension_in_the_core_document_breaks_the_core_reader, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unknown_section_rejects_the_whole_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.documentFor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readWith, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_namespace_names_the_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_namespaces_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.types_of_one_namespace_share_a_document, in spec/lean/Archival/Lookup.lean
 //
-// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.TypeDisposition].
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Qualified].
 //
-// Code hash 2caa030ca69749d7; the profile that produced this record does not describe it.
-var SnapshotTypeDisposition = Translation{
-	File:     "node/components/storage/snapshot/disposition.go",
-	Decl:     "TypeDisposition",
-	Hash:     "2caa030ca69749d7",
+// Code hash f38cd536f5103af0; the profile that produced this record does not describe it.
+var SnapshotQualified = Translation{
+	File:     "node/components/storage/snapshot/extension_path.go",
+	Decl:     "Qualified",
+	Hash:     "f38cd536f5103af0",
 	Evidence: "unmeasured",
 	Rules: []Rule{
-		Lookup_Windows,
-		Lookup_a_node_may_hold_past_what_it_offers,
-		Lookup_a_private_holding_is_an_advertise_horizon_of_zero,
-		Lookup_one_window_is_a_legal_disposition,
+		Lookup_Document,
+		Lookup_Qualified,
+		Lookup_Readable,
+		Lookup_Section,
+		Lookup_a_core_document_reads_without_the_extension,
+		Lookup_an_extension_in_the_core_document_breaks_the_core_reader,
+		Lookup_an_unknown_section_rejects_the_whole_document,
+		Lookup_documentFor,
+		Lookup_readWith,
+		Lookup_the_namespace_names_the_document,
+		Lookup_two_namespaces_do_not_share_a_document,
+		Lookup_types_of_one_namespace_share_a_document,
+	},
+}
+
+// SnapshotQualifyType is the recorded translation of 12 rules into
+// node/components/storage/snapshot/extension_path.go, QualifyType.
+//
+// Rules carried:
+//   - Lookup.Document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Qualified, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Readable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Section, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_core_document_reads_without_the_extension, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_extension_in_the_core_document_breaks_the_core_reader, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unknown_section_rejects_the_whole_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.documentFor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readWith, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_namespace_names_the_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_namespaces_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.types_of_one_namespace_share_a_document, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.QualifyType].
+//
+// Code hash 62d5390976502c13; a test runs it.
+var SnapshotQualifyType = Translation{
+	File:     "node/components/storage/snapshot/extension_path.go",
+	Decl:     "QualifyType",
+	Hash:     "62d5390976502c13",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Document,
+		Lookup_Qualified,
+		Lookup_Readable,
+		Lookup_Section,
+		Lookup_a_core_document_reads_without_the_extension,
+		Lookup_an_extension_in_the_core_document_breaks_the_core_reader,
+		Lookup_an_unknown_section_rejects_the_whole_document,
+		Lookup_documentFor,
+		Lookup_readWith,
+		Lookup_the_namespace_names_the_document,
+		Lookup_two_namespaces_do_not_share_a_document,
+		Lookup_types_of_one_namespace_share_a_document,
 	},
 }
 
@@ -2646,12 +2822,12 @@ var SnapshotTypeDisposition = Translation{
 // Rules carried:
 //   - Lookup.placing_at_the_boundary_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 53ec72e36a416498; the profile that produced this record does not describe it.
+// Code hash 53ec72e36a416498; a test runs it.
 var SnapshotFileKey = Translation{
 	File:     "node/components/storage/snapshot/inventory.go",
 	Decl:     "fileKey",
 	Hash:     "53ec72e36a416498",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_placing_at_the_boundary_makes_the_checks_agree,
 	},
@@ -2663,12 +2839,12 @@ var SnapshotFileKey = Translation{
 // Rules carried:
 //   - Lookup.placing_at_the_boundary_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 09399182adde08c3; the profile that produced this record does not describe it.
+// Code hash 09399182adde08c3; a test runs it.
 var SnapshotReplaceOrAppend = Translation{
 	File:     "node/components/storage/snapshot/inventory.go",
 	Decl:     "replaceOrAppend",
 	Hash:     "09399182adde08c3",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_placing_at_the_boundary_makes_the_checks_agree,
 	},
@@ -2684,12 +2860,12 @@ var SnapshotReplaceOrAppend = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/snapshot.DomainForName].
 //
-// Code hash 06475070b37a8c15; the profile that produced this record does not describe it.
+// Code hash 06475070b37a8c15; no test runs it.
 var SnapshotDomainForName = Translation{
 	File:     "node/components/storage/snapshot/metadata.go",
 	Decl:     "DomainForName",
 	Hash:     "06475070b37a8c15",
-	Evidence: "unmeasured",
+	Evidence: "untested",
 	Rules: []Rule{
 		Lookup_a_naming_read_off_the_name_ignores_residency,
 		Lookup_independentOfResidency,
@@ -2707,12 +2883,12 @@ var SnapshotDomainForName = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/snapshot.PopulateFromName].
 //
-// Code hash cbdac94afcae7db5; the profile that produced this record does not describe it.
+// Code hash cbdac94afcae7db5; a test runs it.
 var SnapshotPopulateFromName = Translation{
 	File:     "node/components/storage/snapshot/metadata.go",
 	Decl:     "PopulateFromName",
 	Hash:     "cbdac94afcae7db5",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_an_axis_read_off_the_registry_splits_one_tree,
 		Lookup_derivedFromLayout,
@@ -2731,12 +2907,12 @@ var SnapshotPopulateFromName = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/snapshot.SubdirForName].
 //
-// Code hash 9bdcf6291f3578a9; the profile that produced this record does not describe it.
+// Code hash 9bdcf6291f3578a9; a test runs it.
 var SnapshotSubdirForName = Translation{
 	File:     "node/components/storage/snapshot/metadata.go",
 	Decl:     "SubdirForName",
 	Hash:     "9bdcf6291f3578a9",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_shared_feature_cannot_decide_the_tree,
 		Lookup_a_total_layout_makes_the_identity_determine_the_location,
@@ -2753,12 +2929,12 @@ var SnapshotSubdirForName = Translation{
 //   - Lookup.independentOfResidency, in spec/lean/Archival/Lookup.lean
 //   - Lookup.naming_from_residency_unnames_an_absent_type, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 4aef9673f632d49d; the profile that produced this record does not describe it.
+// Code hash 4aef9673f632d49d; a test runs it.
 var SnapshotDomainFromTypeString = Translation{
 	File:     "node/components/storage/snapshot/metadata.go",
 	Decl:     "domainFromTypeString",
 	Hash:     "4aef9673f632d49d",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_naming_read_off_the_name_ignores_residency,
 		Lookup_independentOfResidency,
@@ -2775,12 +2951,12 @@ var SnapshotDomainFromTypeString = Translation{
 //   - Lookup.accounts, in spec/lean/Archival/Lookup.lean
 //   - Lookup.an_unplaced_name_does_not_determine_its_location, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 77242c37c84b9373; the profile that produced this record does not describe it.
+// Code hash 77242c37c84b9373; a test runs it.
 var SnapshotIsConsensusStateName = Translation{
 	File:     "node/components/storage/snapshot/metadata.go",
 	Decl:     "isConsensusStateName",
 	Hash:     "77242c37c84b9373",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_shared_feature_cannot_decide_the_tree,
 		Lookup_a_total_layout_makes_the_identity_determine_the_location,
@@ -2797,12 +2973,12 @@ var SnapshotIsConsensusStateName = Translation{
 //   - Lookup.derivedFromLayout, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_layout_is_its_own_axis, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 17bd34cf312a3f81; the profile that produced this record does not describe it.
+// Code hash 17bd34cf312a3f81; a test runs it.
 var SnapshotIsStateTreeName = Translation{
 	File:     "node/components/storage/snapshot/metadata.go",
 	Decl:     "isStateTreeName",
 	Hash:     "17bd34cf312a3f81",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_an_axis_read_off_the_registry_splits_one_tree,
 		Lookup_derivedFromLayout,
@@ -2826,12 +3002,12 @@ var SnapshotIsStateTreeName = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/validation.StepChain.Attests].
 //
-// Code hash 65506d415647ad82; the profile that produced this record does not describe it.
+// Code hash 65506d415647ad82; no test runs it.
 var ValidationStepChainAttests = Translation{
 	File:     "node/components/storage/validation/step.go",
 	Decl:     "StepChain.Attests",
 	Hash:     "65506d415647ad82",
-	Evidence: "unmeasured",
+	Evidence: "untested",
 	Rules: []Rule{
 		Lookup_AcceptPolicy,
 		Lookup_Attestation,
@@ -2861,12 +3037,12 @@ var ValidationStepChainAttests = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/validation.Chain.Attests].
 //
-// Code hash e7728310e22d396c; the profile that produced this record does not describe it.
+// Code hash e7728310e22d396c; a test runs it.
 var ValidationChainAttests = Translation{
 	File:     "node/components/storage/validation/validation.go",
 	Decl:     "Chain.Attests",
 	Hash:     "e7728310e22d396c",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_AcceptPolicy,
 		Lookup_Attestation,
@@ -2924,12 +3100,12 @@ var ValidationContentCheck = Translation{
 //   - LongOperation.admissible, in spec/lean/Rpc/LongOperation.lean
 //   - LongOperation.an_unnamed_operation_without_a_lease_is_admitted, in spec/lean/Rpc/LongOperation.lean
 //
-// Code hash 07ebd79f19eef987; the profile that produced this record does not describe it.
+// Code hash 07ebd79f19eef987; a test runs it.
 var JsonrpcLeaseAttachment = Translation{
 	File:     "rpc/jsonrpc/debug_api.go",
 	Decl:     "leaseAttachment",
 	Hash:     "07ebd79f19eef987",
-	Evidence: "unmeasured",
+	Evidence: "exercised",
 	Rules: []Rule{
 		LongOperation_a_lease_with_a_name_is_admitted,
 		LongOperation_a_lease_without_a_name_is_refused,
