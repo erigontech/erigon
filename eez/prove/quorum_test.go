@@ -292,8 +292,9 @@ func TestQuorumFailure(t *testing.T) {
 	a, b := down(0xa), down(0xb)
 	_, err := (&Quorum{Members: members(a, b), Register: registered(2, a, b)}).
 		ProveBy(t.Context(), quorumWindow(t, a.ps, b.ps), time.Now().Add(300*time.Millisecond), 0)
-	// A member's last attempt may meet the deadline instead of the outage.
-	require.True(t, Retryable(err), "%v", err)
+	// A member's last attempt may meet the deadline instead of the outage, or
+	// reach its Finalize past it.
+	require.True(t, Retryable(err) || errors.Is(err, ErrTooLate), "%v", err)
 
 	refusing := newAttester(t, 0xc, 0, status.Error(codes.InvalidArgument, "window refused"))
 	_, err = (&Quorum{Members: members(a, refusing), Register: registered(2, a, refusing)}).
