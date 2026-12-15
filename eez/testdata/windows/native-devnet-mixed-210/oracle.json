@@ -1,0 +1,21 @@
+{
+ "network": "kurtosis-devnet",
+ "l2_chain_id": "6290",
+ "rollup_id": "1",
+ "from_block": "205",
+ "to_block": "210",
+ "l1_transaction_hash": "0x045f9c4218609e6fddf5506d63859aabf91341b02bd37ac0b193453b58c71ae8",
+ "l1_block_number": "0x24",
+ "l1_block_hash": "0xc102e40a14c2b0ffd15a96ec608ac505561c4e746ea7c04801932eb864b8ce87",
+ "l1_parent_hash": "0x3d24ba809c7c76fcc64fea3ac8c3082519b106bc866e58304b3077a7bbe2e56a",
+ "l1_timestamp": "0x6b211207",
+ "eez_address": "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+ "l2_system_address": "0xfffffffffffffffffffffffffffffffffffffffe",
+ "shared_public_input": "0x7c7b3ed5e8208fce20e15c8fd00df8031962a17e8af7ff1e650915238f40d193",
+ "window_pre_block_hash": "0xb8842c0025804c60822ff2a5190a90c8fcc46db17e8bf0f77fd39577dd728c21",
+ "window_post_block_hash": "0x8e6eb9cc691fd4f785fe4f8d1975bf1cdc298bbc7464aaa7c6e35cddb80da75b",
+ "source_commit": "eez-rollup0 d15778bff8eb65608f0d45385d96c3bd05487c1c (node, signer, deployment)",
+ "protocol_commit": "143d87e62cade98bfc122d612638dcaaf1c85633",
+ "recorded_at": "2026-12-15",
+ "public_inputs_hash": "0xca721364d66f9503ae470ae45d26fb39b94686077bd201798b762b875fc3a1ac"
+}

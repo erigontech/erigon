@@ -58,6 +58,16 @@ License: `LGPL-3.0-only` (nethermind).
 | `captured-devnet-outbound-678` | 6290 | blocks 673 to 678; block 678 carries four outbound pairs; its posting creates the L1 proxies they call through |
 | `captured-devnet-mixed-774` | 6290 | blocks 769 to 774; block 774 carries four outbound pairs, then four inbound deliveries |
 
+`native-devnet-inbound-204`, `native-devnet-mixed-210` and `native-devnet-outbound-216` were recorded on 2026-12-15 from a Kurtosis devnet of eez-rollup0 `d15778bff8eb65608f0d45385d96c3bd05487c1c` (node, `eez-proof-signer` and deployment images built locally, explorers off) with core protocol `143d87e62cade98bfc122d612638dcaaf1c85633`, its single-process `eez-node` composing, under two `cross-chain-wave.sh` waves in mixed mode. Blocks come from reth's `debug_getRawBlock`, witnesses from its `debug_executionWitness`, `postbatch.hex` is the mined L1 transaction's input, `shared_public_input` its `BatchPosted` event, `l1_parent_hash` and `l1_timestamp` its inclusion block, `public_inputs_hash` the `recomputed_public_inputs_hash` of the reference signer's `window_signed` record, and `chain-config.json` the `config` of the deployed L2 genesis. Each batch is live.
+
+| Window | L2 chain id | Content |
+|---|---|---|
+| `native-devnet-inbound-204` | 6290 | blocks 199 to 204; block 204 carries three type-0x45 `executeIncomingCrossChainCall` deliveries |
+| `native-devnet-mixed-210` | 6290 | blocks 205 to 210; block 210 carries two type-0x45 loads, each before its user transaction, then a delivery |
+| `native-devnet-outbound-216` | 6290 | blocks 211 to 216; block 216 carries two type-0x45 loads, each before its user transaction |
+
+License: `MIT OR Apache-2.0` (eez-rollup0).
+
 ## chiado/
 
 `anchor-23507949.json` is a settlement mined on the eez.dev Chiado testnet (L1 Gnosis Chiado, chain id 10200; L2 chain id 699069), read from `https://eez.dev/rpc/l1` on 2026-10-14. The file is curated, not a raw RPC dump:
