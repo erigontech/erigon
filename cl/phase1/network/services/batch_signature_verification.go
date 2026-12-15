@@ -1,6 +1,7 @@
 package services
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -23,12 +24,6 @@ const (
 	batchCheckInterval                   = 50 * time.Millisecond
 	payloadAttestationBatchCheckInterval = 20 * time.Millisecond
 	peerBanQueueSize                     = 256
-)
-
-const (
-	entryAwaited int32 = iota
-	entryAccepting
-	entryAbandoned
 )
 
 var blsVerifyMultipleSignatures = bls.VerifyMultipleSignaturesDecompressed
@@ -64,7 +59,7 @@ type AggregateVerificationData struct {
 	result      chan error
 	waiterDone  <-chan struct{}
 	claimErr    error
-	state       atomic.Int32
+	decided     atomic.Bool
 }
 
 // VerifiedSignature returns signature i as the batch verification decompressed it, or nil when it was verified on its
@@ -151,7 +146,7 @@ func (b *BatchSignatureVerifier) verifyAndWait(ctx context.Context, queue chan<-
 }
 
 func (v *AggregateVerificationData) abandon(err error) error {
-	if v.state.CompareAndSwap(entryAwaited, entryAbandoned) {
+	if v.decided.CompareAndSwap(false, true) {
 		return err
 	}
 	return <-v.result
@@ -162,10 +157,7 @@ func (b *BatchSignatureVerifier) ImmediateVerification(data *AggregateVerificati
 	for _, callback := range callbacks {
 		callback()
 	}
-	if err != nil {
-		return err
-	}
-	return data.claimErr
+	return cmp.Or(err, data.claimErr)
 }
 
 // immediateVerificationAndStore verifies data now and runs store if the signature is valid. It
@@ -385,7 +377,7 @@ func (b *BatchSignatureVerifier) banPeer(peerToBan *sentinelproto.Peer) {
 
 func (v *AggregateVerificationData) accept() bool {
 	if v.Claim != nil {
-		if v.result != nil && !v.state.CompareAndSwap(entryAwaited, entryAccepting) {
+		if v.result != nil && !v.decided.CompareAndSwap(false, true) {
 			return false
 		}
 		v.claimErr = v.Claim()

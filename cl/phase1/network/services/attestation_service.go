@@ -542,7 +542,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		if applyVote {
 			s.forkchoiceStore.ProcessAttestingIndicies(attestation, []uint64{vIndex})
 		}
-		s.onVerifiedAttestation(vIndex, targetEpoch, attestation, att, aggregateVerificationData.VerifiedSignature(0))
+		s.onVerifiedAttestation(attestation, att, aggregateVerificationData.VerifiedSignature(0))
 	}
 
 	if att.ImmediateProcess {
@@ -561,7 +561,7 @@ func contains[T uint32 | uint64](target uint64, slices []T) int {
 	return -1
 }
 
-func (s *attestationService) onVerifiedAttestation(vIndex, targetEpoch uint64, attestation *solid.Attestation, att *AttestationForGossip, sig *bls.Signature) {
+func (s *attestationService) onVerifiedAttestation(attestation *solid.Attestation, att *AttestationForGossip, sig *bls.Signature) {
 	start := time.Now()
 	defer monitor.ObserveAggregateAttestation(start)
 	if err := s.aggregationPool.AddVerifiedAttestation(attestation, sig); errors.Is(err, aggregation.ErrPoolLimit) || errors.Is(err, aggregation.ErrVoterAlreadyCounted) {

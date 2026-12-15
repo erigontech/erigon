@@ -589,14 +589,11 @@ func (t *attestationTestSuite) setupElectraVote() (uint64, *solid.AttestationDat
 	t.currentSlotCall.AnyTimes()
 	headCommittee, err := headState.GetBeaconCommitee(slot, 0)
 	t.Require().NoError(err)
-	attester := validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee)
-	committeeCount := headState.CommitteeCount(epoch)
-	t.mockForkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
-		return []uint32{uint32(attester)}, committeeCount, nil
-	}
+	t.Require().NotEmpty(headCommittee)
+	t.mockForkChoice.HeadLacksTargetShuffling = false
 	data := t.targetShufflingAttestationData(slot, epoch)
 	t.addTargetShufflingAncestors(data)
-	return attester, data
+	return uint64(headCommittee[0]), data
 }
 
 func (t *attestationTestSuite) secondVote(data *solid.AttestationData) *solid.AttestationData {
@@ -702,9 +699,7 @@ func (t *attestationTestSuite) TestElectraImmediateAttestationThatLosesTheClaimI
 	verifications := 0
 	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
 		verifications++
-		if verifications == 2 {
-			t.Require().True(service.validatorVotes.claim(attester, data.Target.Epoch))
-		}
+		t.Require().True(service.validatorVotes.claim(attester, data.Target.Epoch))
 		return true, nil
 	})
 
@@ -714,7 +709,7 @@ func (t *attestationTestSuite) TestElectraImmediateAttestationThatLosesTheClaimI
 	})
 	t.Require().ErrorIs(err, ErrIgnore)
 	t.Require().ErrorIs(err, ErrAttestationAlreadySeen)
-	t.Require().Equal(2, verifications)
+	t.Require().Equal(1, verifications)
 	t.Require().Empty(pooled())
 }
 
@@ -1439,14 +1434,13 @@ func (t *attestationTestSuite) TestAttestationSeenOnlyAfterSignatureVerification
 func (t *attestationTestSuite) TestVerifiedAttestationIsClaimedOnce() {
 	const callers = 8
 	attester, data := t.setupElectraVote()
-	var atLookup sync.WaitGroup
-	atLookup.Add(callers)
-	lookup := t.mockForkChoice.TargetBeaconCommitteeFn
-	t.mockForkChoice.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error) {
-		atLookup.Done()
-		atLookup.Wait()
-		return lookup(target, slot, committeeIndex, claimBuild)
-	}
+	var atVerification sync.WaitGroup
+	atVerification.Add(callers)
+	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
+		atVerification.Done()
+		atVerification.Wait()
+		return true, nil
+	})
 	pooled := t.recordPooledRoots()
 	events := make(chan *beaconevents.EventStream, 16)
 	sub := t.emitters.Operation().Subscribe(events)
@@ -1483,7 +1477,7 @@ func (t *attestationTestSuite) TestAttestationEventEmittedWhenPoolRejectsVote() 
 	sub := t.emitters.Operation().Subscribe(events)
 	defer sub.Unsubscribe()
 
-	service.onVerifiedAttestation(7, mockEpoch, att, &AttestationForGossip{Attestation: att}, nil)
+	service.onVerifiedAttestation(att, &AttestationForGossip{Attestation: att}, nil)
 
 	t.Len(events, 1)
 }
@@ -1501,7 +1495,7 @@ func (t *attestationTestSuite) TestAttestationOfACountedMemberIsNotAWarning() {
 	erigonlog.Root().SetHandler(erigonlog.LvlFilterHandler(erigonlog.LvlWarn, erigonlog.StreamHandler(&output, erigonlog.LogfmtFormat())))
 	defer erigonlog.Root().SetHandler(previous)
 
-	service.onVerifiedAttestation(7, mockEpoch, att, &AttestationForGossip{Attestation: att}, nil)
+	service.onVerifiedAttestation(att, &AttestationForGossip{Attestation: att}, nil)
 
 	t.Len(events, 1)
 	t.Empty(output.String())
@@ -2343,7 +2337,6 @@ func TestFastConfirmationAttestationFlushWithLaggingSubscriber(t *testing.T) {
 		enableFastConfirmation: true,
 		aggregationPool:        aggregationPool,
 		emitters:               beaconevents.NewEventEmitter(),
-		validatorVotes:         newValidatorVotes(2),
 	}
 	lagging := service.emitters.Operation().Subscribe(make(chan *beaconevents.EventStream))
 	defer lagging.Unsubscribe()
@@ -2352,7 +2345,7 @@ func TestFastConfirmationAttestationFlushWithLaggingSubscriber(t *testing.T) {
 	defer subscriber.Unsubscribe()
 	entry := newRepeatedSignatureEntry(1, 1)
 	entry.F = func() {
-		service.onVerifiedAttestation(7, mockEpoch, att, &AttestationForGossip{Attestation: att}, nil)
+		service.onVerifiedAttestation(att, &AttestationForGossip{Attestation: att}, nil)
 	}
 	verifier.attVerifyAndExecute <- entry
 	verifier.Start()
