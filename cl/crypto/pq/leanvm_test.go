@@ -132,6 +132,10 @@ func TestAggregateVerify(t *testing.T) {
 
 	require.NoError(t, AggregateVerify(claims, proof))
 
+	t.Run("trailing byte", func(t *testing.T) {
+		require.Error(t, AggregateVerify(claims, append(proof, 0)))
+	})
+
 	tampered := append([]byte(nil), proof...)
 	tampered[len(tampered)/2] ^= 1
 	require.Error(t, AggregateVerify(claims, tampered))
@@ -157,7 +161,7 @@ func TestAggregateVerify(t *testing.T) {
 		require.Error(t, AggregateVerify(append(append([]Claim(nil), claims...), extra), proof))
 	})
 
-	overSize := make([]byte, MaxSTARKProofSize+1)
+	overSize := make([]byte, 1048576+1)
 	err = AggregateVerify(claims, overSize)
 	require.ErrorContains(t, err, "aggregate proof length")
 
