@@ -47,6 +47,7 @@ var settledWindows = []string{
 	"native-devnet-inbound-204",
 	"native-devnet-mixed-210",
 	"native-devnet-outbound-216",
+	"native-devnet-pure-1062",
 }
 
 type window struct {

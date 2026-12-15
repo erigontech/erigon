@@ -58,7 +58,7 @@ func TestDeriveWindows(t *testing.T) {
 	systemtx.Register()
 	for _, name := range []string{
 		"captured-devnet-window-84", "captured-devnet-anchor-402",
-		"native-devnet-inbound-204", "native-devnet-mixed-210", "native-devnet-outbound-216",
+		"native-devnet-inbound-204", "native-devnet-mixed-210", "native-devnet-outbound-216", "native-devnet-pure-1062",
 	} {
 		t.Run(name, func(t *testing.T) { deriveWindow(t, name) })
 	}

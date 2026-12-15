@@ -65,6 +65,7 @@ License: `LGPL-3.0-only` (nethermind).
 | `native-devnet-inbound-204` | 6290 | blocks 199 to 204; block 204 carries three type-0x45 `executeIncomingCrossChainCall` deliveries |
 | `native-devnet-mixed-210` | 6290 | blocks 205 to 210; block 210 carries two type-0x45 loads, each before its user transaction, then a delivery |
 | `native-devnet-outbound-216` | 6290 | blocks 211 to 216; block 216 carries two type-0x45 loads, each before its user transaction |
+| `native-devnet-pure-1062` | 6290 | blocks 1057 to 1062, after a `mixed-pure` wave; block 1059 carries an ordinary transaction, block 1062 three type-0x45 deliveries |
 
 License: `MIT OR Apache-2.0` (eez-rollup0).
 

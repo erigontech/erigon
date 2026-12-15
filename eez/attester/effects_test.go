@@ -144,14 +144,14 @@ func TestEffectGatesRefuse(t *testing.T) {
 	}
 }
 
-// TestSystemTransactionBeforeTheTerminalBlock: block 625 carries one
+// TestSystemTransactionBeforeTheTerminalBlock: block 1059 carries one
 // transaction; recovered from the system address it is refused.
 func TestSystemTransactionBeforeTheTerminalBlock(t *testing.T) {
-	r := newRequest(t, loadWindow(t, "captured-devnet-outbound-630"))
-	require.Len(t, r.window[0].block.Transactions(), 1)
-	r.window[0].system = []bool{true}
+	r := newRequest(t, loadWindow(t, "native-devnet-pure-1062"))
+	require.Len(t, r.window[2].block.Transactions(), 1)
+	r.window[2].system = []bool{true}
 	_, err := r.effectGates()
-	require.ErrorContains(t, err, "block 625 transaction 0: a system or reserved transaction before the terminal block")
+	require.ErrorContains(t, err, "block 1059 transaction 0: a system or reserved transaction before the terminal block")
 }
 
 // TestRevertedDeliveryStaysACandidate: framing leaves a reverted delivery
