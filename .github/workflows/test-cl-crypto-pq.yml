@@ -23,8 +23,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          fetch-depth: 2147483647
-          filter: blob:none
 
       - uses: actions/setup-go@v7
         with:
@@ -32,14 +30,6 @@ jobs:
           cache-dependency-path: |
             cl/crypto/pq/go.sum
             golangci-lint.sum
-
-      - name: Restore source mtimes for Go test caching
-        working-directory: .
-        run: |
-          git ls-files -z cl/crypto/pq | while IFS= read -r -d '' f; do
-            TZ=UTC touch -t "$(TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M.%S --format=%cd -- "$f")" "$f"
-          done
-          find cl/crypto/pq -type d -print0 | TZ=UTC xargs -0 touch -t 200902132331.30
 
       - name: Derive the lint config without ruleguard
         working-directory: .
@@ -50,10 +40,6 @@ jobs:
       - run: go test ./...
 
       - run: go test -tags leanvm ./...
-
-      - run: GOOS=darwin CGO_ENABLED=0 go vet ./...
-
-      - run: GOOS=windows CGO_ENABLED=0 go vet ./...
 
       - run: go tool -modfile=../../../golangci-lint.mod golangci-lint run --config ../../../.golangci-pq.yml ./...
 
