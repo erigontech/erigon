@@ -240,6 +240,13 @@ func TestLeanSphincsProof(t *testing.T) {
 		require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
 		proof[i] ^= 1
 	}
+	// A cached proof must not authorize a shorter or longer witness.
+	for _, changed := range [][]byte{witness[:len(witness)-1], append(witness, 0)} {
+		tx.Frames[0] = claim.ProofFrame(changed, 21_300)
+		require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof", "witness length %d", len(changed))
+	}
+	tx.Frames[0] = claim.ProofFrame(witness, 21_300)
+	require.NoError(t, tx.Validate())
 }
 
 func TestProofRestrictions(t *testing.T) {
