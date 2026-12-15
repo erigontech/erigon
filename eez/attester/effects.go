@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/big"
+	"slices"
 
 	"google.golang.org/grpc/codes"
 
@@ -144,11 +145,19 @@ func (s *settlement) checkBinding(cands []candidate) error {
 			return refuse(codes.FailedPrecondition, "entry %d: claimed inbound %t, candidate inbound %t", k+1, e.ProxyEntryHash != common.Hash{}, c.inbound)
 		case c.inbound && len(e.L2ToL1Calls) != 0:
 			return refuse(codes.FailedPrecondition, "entry %d: an inbound entry with L2-to-L1 calls", k+1)
-		case !c.inbound && (len(e.L2ToL1Calls) != 1 || e.L2ToL1Calls[0].RevertNextNCalls != 0 || e.L2ToL1Calls[0].IsStatic || e.L2ToL1Calls[0].Gas != 0):
-			return refuse(codes.FailedPrecondition, "entry %d: not one plain outbound call", k+1)
+		case !c.inbound && !plainCalls(e.L2ToL1Calls):
+			return refuse(codes.FailedPrecondition, "entry %d: not plain outbound calls", k+1)
 		}
 	}
 	return nil
+}
+
+// plainCalls reports whether calls are one or more calls of an outbound
+// transaction, each neither reverting, static nor gas-bound.
+func plainCalls(calls []protocol.CrossChainCall) bool {
+	return len(calls) > 0 && !slices.ContainsFunc(calls, func(c protocol.CrossChainCall) bool {
+		return c.RevertNextNCalls != 0 || c.IsStatic || c.Gas != 0
+	})
 }
 
 // int192Max bounds the magnitude of an entry's ether delta.

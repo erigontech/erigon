@@ -121,13 +121,13 @@ func TestDARefuses(t *testing.T) {
 		}, code: codes.FailedPrecondition, message: "entry 1: rolling hash"},
 		{name: "another outbound call", batch: func(t *testing.T, b *protocol.ProofSystemBatch) {
 			rewriteDA(t, b, func(p *da.Payload, _ *da.Span) { p.Brackets[1][0].Data = []byte{1} })
-		}, code: codes.FailedPrecondition, message: "action 1: the action is not"},
+		}, code: codes.FailedPrecondition, message: "action 1 call 0: the action is not"},
 		{name: "another inbound return", batch: func(t *testing.T, b *protocol.ProofSystemBatch) {
 			rewriteDA(t, b, func(p *da.Payload, _ *da.Span) { p.Brackets[2][0].ReturnData = []byte{1} })
 		}, code: codes.FailedPrecondition, message: "action 2: the action is not"},
 		{name: "swapped outbound calls", batch: func(t *testing.T, b *protocol.ProofSystemBatch) {
 			rewriteDA(t, b, func(p *da.Payload, _ *da.Span) { p.Brackets[0], p.Brackets[1] = p.Brackets[1], p.Brackets[0] })
-		}, code: codes.FailedPrecondition, message: "entry 1: rolling hash"},
+		}, code: codes.FailedPrecondition, message: "action 0 call 0: the action is not"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			b := w.batch(t)

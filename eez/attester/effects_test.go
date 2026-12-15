@@ -113,11 +113,8 @@ func TestEffectGatesRefuse(t *testing.T) {
 		{name: "an inbound entry with calls", batch: func(b *protocol.ProofSystemBatch) {
 			b.Entries[3].L2ToL1Calls = b.Entries[1].L2ToL1Calls
 		}, message: "inbound entry with L2-to-L1 calls"},
-		{name: "an outbound call with gas", batch: func(b *protocol.ProofSystemBatch) { b.Entries[1].L2ToL1Calls[0].Gas = 1 }, message: "not one plain outbound call"},
-		{name: "a static outbound call", batch: func(b *protocol.ProofSystemBatch) { b.Entries[1].L2ToL1Calls[0].IsStatic = true }, message: "not one plain outbound call"},
-		{name: "two outbound calls", batch: func(b *protocol.ProofSystemBatch) {
-			b.Entries[1].L2ToL1Calls = append(b.Entries[1].L2ToL1Calls, b.Entries[1].L2ToL1Calls[0])
-		}, message: "not one plain outbound call"},
+		{name: "an outbound call with gas", batch: func(b *protocol.ProofSystemBatch) { b.Entries[1].L2ToL1Calls[0].Gas = 1 }, message: "not plain outbound calls"},
+		{name: "a static outbound call", batch: func(b *protocol.ProofSystemBatch) { b.Entries[1].L2ToL1Calls[0].IsStatic = true }, message: "not plain outbound calls"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := newRequest(t, w)

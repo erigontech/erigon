@@ -58,9 +58,7 @@ func TestReplayRecordedWindows(t *testing.T) {
 			var outbound int
 			for i, e := range b.Entries {
 				roots[i] = e.RollupUpdates[0].NewRoot
-				if len(e.L2ToL1Calls) > 0 {
-					outbound++
-				}
+				outbound += len(e.L2ToL1Calls)
 			}
 			require.Equal(t, roots, terminal.sealed)
 			require.Len(t, terminal.outbound, outbound)

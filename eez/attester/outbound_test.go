@@ -56,7 +56,7 @@ func TestOutboundAuthorizesRecordedCalls(t *testing.T) {
 
 func TestOutboundRefuses(t *testing.T) {
 	w := loadWindow(t, "native-devnet-mixed-210")
-	// Entries 1-4 are the outbound pairs, users at transactions 1, 3, 5, 7.
+	// Entries 1 and 2 are the outbound pairs, users at transactions 1 and 3.
 	for _, c := range []struct {
 		name     string
 		evidence func(r *request)
@@ -86,6 +86,9 @@ func TestOutboundRefuses(t *testing.T) {
 		{name: "return data", batch: func(b *protocol.ProofSystemBatch) { b.Entries[2].ReturnData = []byte{1} }, message: "entry 2: return data", poisoned: -1},
 		{name: "another ether delta", batch: func(b *protocol.ProofSystemBatch) { b.Entries[2].RollupUpdates[0].EtherDelta = big.NewInt(1) }, message: "entry 2: ether delta", poisoned: -1},
 		{name: "another call", batch: func(b *protocol.ProofSystemBatch) { b.Entries[2].L2ToL1Calls[0].Data = []byte{1} }, message: "entry 2: call hash", poisoned: -1},
+		{name: "a call no event claims", batch: func(b *protocol.ProofSystemBatch) {
+			b.Entries[1].L2ToL1Calls = append(b.Entries[1].L2ToL1Calls, b.Entries[1].L2ToL1Calls[0])
+		}, message: "transaction 1 emits 1 outbound events for 2 calls", poisoned: -1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := newRequest(t, w)

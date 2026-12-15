@@ -25,7 +25,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/protocol"
-	"github.com/erigontech/erigon/eez/protocol/da"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -73,66 +72,84 @@ func (s *settlement) checkDA(cands []candidate, out []outbound, in []*protocol.I
 	if err := sameTxs(p.BlockTxs(last), t.block.Transactions(), omitted); err != nil {
 		return refuse(codes.FailedPrecondition, "terminal block %d: %w", t.block.NumberU64(), err)
 	}
-	actions := make([]da.Action, len(p.Brackets))
-	for k, bracket := range p.Brackets {
-		if len(bracket) != 1 {
-			return refuse(codes.Unimplemented, "bracket %d carries %d calls", k, len(bracket))
-		}
-		actions[k] = bracket[0]
+	if len(p.Brackets) != len(cands) {
+		return refuse(codes.FailedPrecondition, "%d actions for %d effects", len(p.Brackets), len(cands))
 	}
-	if len(actions) != len(cands) {
-		return refuse(codes.FailedPrecondition, "%d actions for %d effects", len(actions), len(cands))
+	type group struct {
+		entries []protocol.ExecutionEntry
+		user    []byte
 	}
 	var (
-		settlements []protocol.OutboundSettlement
-		sidecars    []protocol.ExecutionEntry
-		o, d        int
+		groups   []group
+		sidecars []protocol.ExecutionEntry
+		o, d     int
 	)
 	for k, c := range cands {
-		index := k + 1
-		got, err := protocol.EntryFromAction(&actions[k], rid)
-		if err != nil {
-			return refuse(codes.FailedPrecondition, "action %d: %w", k, err)
-		}
-		var want *protocol.ExecutionEntry
+		index, bracket := k+1, p.Brackets[k]
 		if c.inbound {
-			if want, err = protocol.NewInboundSidecar(in[d]); err != nil {
-				return refuse(codes.Internal, "entry %d: %w", index, err)
+			if len(bracket) != 1 {
+				return refuse(codes.FailedPrecondition, "action %d: a delivery of %d calls", k, len(bracket))
 			}
-			sidecars = append(sidecars, *want)
-			d++
-		} else {
-			e := s.batch.Entries[out[o].index]
-			e.RollupUpdates, e.RollingHash, e.ReturnData = []protocol.RollupUpdate{}, common.Hash{}, actions[k].ReturnData
-			want = &e
-			if err := s.completes(index, actions[k].ReturnData); err != nil {
-				return err
+			got, err := protocol.EntryFromAction(&bracket[0], rid)
+			if err != nil {
+				return refuse(codes.FailedPrecondition, "action %d: %w", k, err)
 			}
-			user, err := encodeTx(t.block.Transactions()[out[o].tx])
+			want, err := protocol.NewInboundSidecar(in[d])
 			if err != nil {
 				return refuse(codes.Internal, "entry %d: %w", index, err)
 			}
-			settlements = append(settlements, protocol.OutboundSettlement{Entry: want, UserTx: user})
-			o++
+			if err := sameEntry(got, want); err != nil {
+				return refuse(codes.FailedPrecondition, "action %d: %w", k, err)
+			}
+			sidecars = append(sidecars, *want)
+			d++
+			continue
 		}
-		if err := sameEntry(got, want); err != nil {
-			return refuse(codes.FailedPrecondition, "action %d: %w", k, err)
+		// The entry settles the bracket's calls, each with its own result.
+		e := s.batch.Entries[out[o].index]
+		if len(bracket) != len(e.L2ToL1Calls) {
+			return refuse(codes.FailedPrecondition, "action %d: %d calls for an entry of %d", k, len(bracket), len(e.L2ToL1Calls))
 		}
+		g := group{entries: make([]protocol.ExecutionEntry, len(bracket))}
+		results := make([][]byte, len(bracket))
+		for j := range bracket {
+			got, err := protocol.EntryFromAction(&bracket[j], rid)
+			if err != nil {
+				return refuse(codes.FailedPrecondition, "action %d call %d: %w", k, j, err)
+			}
+			want := e
+			want.L2ToL1Calls = e.L2ToL1Calls[j : j+1 : j+1]
+			want.RollupUpdates, want.RollingHash, want.ReturnData = []protocol.RollupUpdate{}, common.Hash{}, bracket[j].ReturnData
+			if err := sameEntry(got, &want); err != nil {
+				return refuse(codes.FailedPrecondition, "action %d call %d: %w", k, j, err)
+			}
+			g.entries[j], results[j] = want, bracket[j].ReturnData
+		}
+		if err := s.completes(index, results); err != nil {
+			return err
+		}
+		user, err := encodeTx(t.block.Transactions()[out[o].tx])
+		if err != nil {
+			return refuse(codes.Internal, "entry %d: %w", index, err)
+		}
+		g.user = user
+		groups = append(groups, g)
+		o++
 	}
 	if len(cands) == 0 {
 		return nil
 	}
 	ctx := protocol.SyncTxContext{ChainID: s.profile.chainID, RollupID: rid, EEZL2: protocol.EEZL2Address}
 	var rebuilt [][]byte
-	for k, o := range settlements {
-		load, err := protocol.NativeLoad([]protocol.ExecutionEntry{*o.Entry}, o.UserTx, ctx, s.parent, uint64(k))
+	for k, g := range groups {
+		load, err := protocol.NativeLoad(g.entries, g.user, ctx, s.parent, uint64(k))
 		if err != nil {
 			return refuse(codes.FailedPrecondition, "Sync block: outbound entry %d: %w", k, err)
 		}
-		rebuilt = append(rebuilt, load, o.UserTx)
+		rebuilt = append(rebuilt, load, g.user)
 	}
 	for j := range sidecars {
-		delivery, err := protocol.NativeDelivery(&sidecars[j], ctx, s.parent, uint64(len(settlements)+j))
+		delivery, err := protocol.NativeDelivery(&sidecars[j], ctx, s.parent, uint64(len(groups)+j))
 		if err != nil {
 			return refuse(codes.FailedPrecondition, "Sync block: inbound entry %d: %w", j, err)
 		}
@@ -165,25 +182,26 @@ func (s *settlement) checkDA(cands []candidate, out []outbound, in []*protocol.I
 }
 
 // completes requires entry index's rolling hash to be the L1 seed over its
-// update, then the call of its one L2-to-L1 call, which succeeded returning
-// ret.
-func (s *settlement) completes(index int, ret []byte) error {
+// update, then each of its L2-to-L1 calls, which succeeded returning its
+// result.
+func (s *settlement) completes(index int, results [][]byte) error {
 	e := &s.batch.Entries[index]
-	call := e.L2ToL1Calls[0]
-	hash, err := protocol.CrossChainCallHash(&protocol.CallHashInput{
-		SourceAddress:  call.SourceAddress,
-		SourceRollupID: call.SourceRollupID,
-		TargetAddress:  call.TargetAddress,
-		TargetRollupID: protocol.MainnetRollupID,
-		Value:          call.Value,
-		Data:           call.Data,
-	})
-	if err != nil {
-		return refuse(codes.FailedPrecondition, "entry %d: %w", index, err)
-	}
 	r := protocol.L1EntrySeed(e.RollupUpdates, common.Hash{})
-	r.CallBegin(hash)
-	r.CallEnd(true, ret)
+	for j, call := range e.L2ToL1Calls {
+		hash, err := protocol.CrossChainCallHash(&protocol.CallHashInput{
+			SourceAddress:  call.SourceAddress,
+			SourceRollupID: call.SourceRollupID,
+			TargetAddress:  call.TargetAddress,
+			TargetRollupID: protocol.MainnetRollupID,
+			Value:          call.Value,
+			Data:           call.Data,
+		})
+		if err != nil {
+			return refuse(codes.FailedPrecondition, "entry %d: %w", index, err)
+		}
+		r.CallBegin(hash)
+		r.CallEnd(true, results[j])
+	}
 	if r.Sum() != e.RollingHash {
 		return refuse(codes.FailedPrecondition, "entry %d: rolling hash %x, not %x", index, e.RollingHash, r.Sum())
 	}
