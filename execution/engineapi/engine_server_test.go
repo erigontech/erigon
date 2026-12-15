@@ -23,10 +23,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -520,10 +522,18 @@ func TestNewPayloadRejectsMoreTransactionsThanGasLimitAllows(t *testing.T) {
 	}
 }
 
+// testRegisteredTxType decodes like a blob transaction, so a test can tell whether its blob hashes are counted.
+const testRegisteredTxType = 0x7d
+
+var registerTestTxType = sync.OnceFunc(func() {
+	types.RegisterTxType(testRegisteredTxType, types.TxTypeSpec{New: func() types.Transaction { return &types.BlobTx{} }})
+})
+
 // A payload with more transactions than its gas limit allows is INVALID. Once its block hash and blob hashes are
 // checked, it reports its latest valid ancestor like a blob block error, and caches the rejection.
 func TestNewPayloadGasLimitRejectionReportsLatestValidAncestor(t *testing.T) {
 	t.Parallel()
+	registerTestTxType()
 
 	const gasLimit = 21_000                                         // one transaction fits, two do not
 	gasLimitErr := "gas limit reached: 2 transactions use at least" // 16800 gas before Prague, 21000 after
@@ -584,6 +594,24 @@ func TestNewPayloadGasLimitRejectionReportsLatestValidAncestor(t *testing.T) {
 			isValidatedFunc: func(hash common.Hash) bool { return hash == parentHash },
 		}
 	}
+	marshal := func(txn types.Transaction) hexutil.Bytes {
+		var buf bytes.Buffer
+		require.NoError(t, txn.MarshalBinary(&buf))
+		return buf.Bytes()
+	}
+	legacy := func(nonce, gas uint64) hexutil.Bytes {
+		return marshal(&types.LegacyTx{CommonTx: types.CommonTx{Nonce: nonce, To: &to, GasLimit: gas}})
+	}
+	overflowingFrame := marshal(&types.FrameTransaction{Nonce: 1, SenderAddress: to, Frames: []types.Frame{
+		{Mode: types.FrameSender, Limits: mdgas.MdGas{Execution: math.MaxUint64}},
+		{Mode: types.FrameSender, Limits: mdgas.MdGas{Execution: 1}},
+	}})
+	registeredBlob := marshal(&types.BlobTx{
+		DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{Nonce: 1, To: &to, GasLimit: 21_000}},
+		BlobVersionedHashes:   []common.Hash{blobHash},
+	})
+	registeredBlob[0] = testRegisteredTxType
+	nonceList := hexutil.Bytes{0xc9, 0xc0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80}
 
 	for _, test := range []struct {
 		name            string
@@ -607,8 +635,15 @@ func TestNewPayloadGasLimitRejectionReportsLatestValidAncestor(t *testing.T) {
 		{name: "blob hashes on Prague", prague: true, blobHashes: []common.Hash{blobHash}, module: validParent, wantErr: gasLimitErr, wantLatestValid: &parentHash, wantCached: true},
 		{name: "wrong blob hash on Prague", prague: true, blobHashes: []common.Hash{{kzg.BlobCommitmentVersionKZG, 0x2}}, module: validParent, wantErr: misc.ErrMismatchBlobHashes.Error(), wantCached: true},
 		{name: "missing blob hash on Prague", prague: true, blobHashes: []common.Hash{}, module: validParent, wantErr: misc.ErrMismatchBlobHashes.Error(), wantCached: true},
+		{name: "transaction over the block gas limit", raw: []hexutil.Bytes{legacy(0, 1_000_000), legacy(1, 1_000_000)}, module: validParent, wantErr: gasLimitErr, wantLatestValid: &parentHash, wantCached: true},
+		{name: "registered transaction type on Prague", prague: true, blobHashes: []common.Hash{blobHash}, raw: []hexutil.Bytes{legacy(0, 21_000), registeredBlob}, module: validParent, wantErr: gasLimitErr, wantLatestValid: &parentHash, wantCached: true},
+		{name: "registered transaction blob hash on Prague", prague: true, blobHashes: []common.Hash{}, raw: []hexutil.Bytes{legacy(0, 21_000), registeredBlob}, module: validParent, wantErr: misc.ErrMismatchBlobHashes.Error(), wantCached: true},
 		{name: "empty transaction", raw: []hexutil.Bytes{{}, {}}, module: validParent, wantErr: "empty transaction"},
-		{name: "empty legacy list", raw: []hexutil.Bytes{{0xc0}, {0xc0}}, module: validParent, wantErr: "invalid legacy transaction: 0 fields"},
+		{name: "empty legacy list", raw: []hexutil.Bytes{{0xc0}, {0xc0}}, module: validParent, wantErr: "short input"},
+		{name: "empty dynamic fee transaction", raw: []hexutil.Bytes{{types.DynamicFeeTxType, 0xc0}, {types.DynamicFeeTxType, 0xc0}}, module: validParent, wantErr: rlp.EOL.Error()},
+		{name: "empty access list transaction", raw: []hexutil.Bytes{{types.AccessListTxType, 0xc0}, {types.AccessListTxType, 0xc0}}, module: validParent, wantErr: rlp.EOL.Error()},
+		{name: "legacy nonce as a list", raw: []hexutil.Bytes{nonceList, nonceList}, module: validParent, wantErr: rlp.ErrExpectedString.Error()},
+		{name: "frame gas limits overflow", raw: []hexutil.Bytes{legacy(0, 21_000), overflowingFrame}, module: validParent, wantErr: "frame gas limit overflow"},
 		{name: "typed transaction as RLP string", raw: []hexutil.Bytes{{0x81, 0x02}, {0x81, 0x02}}, module: validParent, wantErr: "typed txn marshalled as RLP string"},
 		{name: "unknown transaction type", raw: []hexutil.Bytes{{0x7e, 0xc0}, {0x7e, 0xc0}}, module: validParent, wantErr: "transaction type not supported"},
 		{name: "malformed blob transaction on Prague", prague: true, blobHashes: []common.Hash{blobHash}, raw: []hexutil.Bytes{{0xc9, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80}, {types.BlobTxType, 0xc0}}, module: validParent, wantErr: "rlp"},
@@ -624,8 +659,15 @@ func TestNewPayloadGasLimitRejectionReportsLatestValidAncestor(t *testing.T) {
 			if test.wrongBlockHash {
 				p.BlockHash = common.Hash{0x2}
 			}
-			srv := newBlobValidationTestServer(t, cfg, test.module())
+			stub := test.module()
+			srv := newBlobValidationTestServer(t, cfg, stub)
 			srv.test = true
+			var purged []common.Hash
+			stub.scheduleBadBlockPurge = func(hash common.Hash, _ uint64) {
+				_, bad := srv.blockDownloader.BadHeader(hash)
+				require.True(t, bad, "purge scheduled before the rejection was cached")
+				purged = append(purged, hash)
+			}
 			if test.badParent != nil {
 				srv.blockDownloader.ReportBadHeader(parentHash, test.badParent, "invalid parent")
 			}
@@ -638,6 +680,9 @@ func TestNewPayloadGasLimitRejectionReportsLatestValidAncestor(t *testing.T) {
 			require.Equal(t, test.wantCached, bad)
 			if test.wantCached {
 				require.Contains(t, entry.ValidationErr, gasLimitErr)
+				require.Equal(t, []common.Hash{p.BlockHash}, purged)
+			} else {
+				require.Empty(t, purged)
 			}
 		})
 	}
