@@ -289,7 +289,10 @@ if [ "$COMPOSER_SEQUENCER_SPLIT" = 1 ]; then
 	COMPOSER_PID=$NODE_PID
 	start_composer composer2 "$COMPOSER2_DATADIR" "$COMPOSER2_RPC" 18745 "$L1_FRONT2_ADDR" "$L2_FRONT2_ADDR" "${COMPOSER2_PORTS[@]}"
 	COMPOSER2_PID=$NODE_PID
-	joined() { [ "$(grep -c 'event=eez.sequencer.composer.connected' "$OUT/erigon.log")" -ge 2 ]; }
+	joined() {
+		grep -qE 'event=eez.sequencer.composer.connected .*name=composer( |$)' "$OUT/erigon.log" &&
+			grep -qE 'event=eez.sequencer.composer.connected .*name=composer2( |$)' "$OUT/erigon.log"
+	}
 	until_true 120 joined || fail "the composer processes did not both subscribe"
 	log "two composer processes subscribed"
 fi

@@ -7,8 +7,8 @@ name: EEZ devnet
 # against eez-rollup0 main with the images built in the job; it reports and
 # never gates. T-CMP-6 composes the chain with Erigon against a manager
 # requiring a reference attester and eez attester (eez/tools/devnet/quorum.sh);
-# T-CMP-10 runs the same with the composing in an Erigon composer process of
-# its own, over compose.v1 (COMPOSER_SEQUENCER_SPLIT=1).
+# T-CMP-10 runs the same with the composing in two Erigon composer processes
+# of their own, over compose.v1 (COMPOSER_SEQUENCER_SPLIT=1).
 #
 # eez-ci-gate.yml calls it: on pushes to <prefix>/eez and on request on any
 # branch. main carries no copy, so it takes no trigger of its own.
@@ -174,7 +174,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # split: the composing in an Erigon composer process of its own.
+        # split: the composing in two Erigon composer processes of their own.
         composing: [in-process, split]
     steps:
       - name: Check out Erigon
