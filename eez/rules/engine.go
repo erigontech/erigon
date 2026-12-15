@@ -207,7 +207,7 @@ func (e *Engine) burnProtocolBalances(ibs *state.IntraBlockState) error {
 // txs[i] completes a cross-chain group: a delivery on its own, or the user
 // transaction after a load.
 func (e *Engine) PostProcessTx(_ *chain.Config, ibs *state.IntraBlockState, txs types.Transactions, i int) error {
-	if e.l2.RuleSet() != config.RollupXV01 || !completesGroup(txs, i) {
+	if e.l2.RuleSet() != config.RollupXV01 || !systemtx.EndsGroup(txs, i) {
 		return nil
 	}
 	return e.burnProtocolBalances(ibs)
@@ -227,16 +227,6 @@ func (e *Engine) BindTxGas(txn types.Transaction, gasLeft uint64) (types.Transac
 	body := native.Body()
 	body.GasLimit = gas
 	return systemtx.NewNative(body)
-}
-
-func completesGroup(txs types.Transactions, i int) bool {
-	switch txs[i].Type() {
-	case protocol.NativeTxType:
-		return nativeCall(txs[i]) == protocol.ExecuteIncomingCrossChainCallSelector
-	case protocol.HistoryTxType, protocol.SystemTxType:
-		return false
-	}
-	return i > 0 && txs[i-1].Type() == protocol.NativeTxType && nativeCall(txs[i-1]) == protocol.LoadExecutionTableSelector
 }
 
 // nativeCall returns the selector of a native transaction's call to EEZL2.

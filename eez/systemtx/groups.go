@@ -52,13 +52,18 @@ func Delivers(tx types.Transaction) bool {
 	return IsSystem(tx) && bytes.HasPrefix(tx.GetData(), protocol.ExecuteIncomingCrossChainCallSelector[:])
 }
 
+// EndsGroup reports whether txs[i] ends a cross-chain group: a delivery, or
+// the user transaction after a load. Other ordinary transactions end none.
+func EndsGroup(txs types.Transactions, i int) bool {
+	return Delivers(txs[i]) || !IsSystem(txs[i]) && i > 0 && Loads(txs[i-1])
+}
+
 // GroupEnds returns the lengths of the prefixes of txs, a Sync block's, that
-// end a cross-chain group: a delivery, or the user transaction after a load.
-// Other ordinary transactions end none.
+// end a cross-chain group (EndsGroup).
 func GroupEnds(txs types.Transactions) []int {
 	var ends []int
-	for i, tx := range txs {
-		if Delivers(tx) || !IsSystem(tx) && i > 0 && Loads(txs[i-1]) {
+	for i := range txs {
+		if EndsGroup(txs, i) {
 			ends = append(ends, i+1)
 		}
 	}
