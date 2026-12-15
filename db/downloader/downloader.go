@@ -1159,6 +1159,10 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 		}
 		panicif.False(isNew)
 		t = addedTorrent.Value
+	} else if t.Info() == nil {
+		if err = checkSnapshotFilePath(d.snapDir(), d.filePathForName(name)); err != nil {
+			return
+		}
 	}
 	g.MakeMapIfNil(&d.downloads)
 	firstDownloader = !g.MapInsert(d.downloads, t, struct{}{}).Ok

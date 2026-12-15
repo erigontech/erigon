@@ -294,16 +294,19 @@ func TestDownloadSnapshotsRefusesNonRegularSnapshotPaths(t *testing.T) {
 	require.NoError(t, err)
 	mi, err := metainfo.Load(bytes.NewReader(torrentBytes))
 	require.NoError(t, err)
+	fileSymlink := func(t *testing.T, domain string) {
+		require.NoError(t, os.Symlink(filepath.Join(src, name), filepath.Join(domain, file)))
+	}
 	for _, tc := range []struct {
-		name  string
-		setup func(t *testing.T, domain string)
+		name     string
+		setup    func(t *testing.T, domain string)
+		fromDisk bool
 	}{
-		{"file symlink", func(t *testing.T, domain string) {
-			require.NoError(t, os.Symlink(filepath.Join(src, name), filepath.Join(domain, file)))
-		}},
+		{"file symlink", fileSymlink, false},
+		{"file symlink added from disk", fileSymlink, true},
 		{"directory at part path", func(t *testing.T, domain string) {
 			require.NoError(t, os.Mkdir(filepath.Join(domain, file+".part"), 0o755))
-		}},
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			test := newDownloaderTest(t)
@@ -311,6 +314,12 @@ func TestDownloadSnapshotsRefusesNonRegularSnapshotPaths(t *testing.T) {
 			tc.setup(t, test.dirs.SnapDomain)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
+			if tc.fromDisk {
+				_, err := test.downloader.AddTorrentsFromDisk(ctx)
+				require.NoError(t, err)
+				_, registered := test.downloader.torrentsByName[name]
+				require.True(t, registered)
+			}
 			err := test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: name, InfoHash: mi.HashInfoBytes()}}, "test")
 			require.ErrorContains(t, err, "not a regular file")
 		})
