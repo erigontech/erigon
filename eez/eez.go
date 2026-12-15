@@ -36,7 +36,7 @@ import (
 // network.
 var EnabledFlag = cli.BoolFlag{
 	Name:  "eez.enabled",
-	Usage: "Run an EEZ chain, kept under <datadir>/eez and <datadir>/snapshots/eez: EEZ networks for --chain, the l2 config section, transaction type 0x76 and the EEZ rules engine",
+	Usage: "Run an EEZ chain, kept under <datadir>/eez and <datadir>/snapshots/eez: EEZ networks for --chain, the l2 config section, the EEZ transaction types and the EEZ rules engine",
 }
 
 // Dir is where a node keeps its EEZ chain's database and stores.
@@ -69,8 +69,8 @@ func AllInOneDirs(dirs datadir.Dirs) datadir.Dirs {
 	return l2
 }
 
-// Register adds the EEZ networks, the eez l2 config section, transaction
-// type 0x76 with its RPC rendering and the EEZ rules engine to the
+// Register adds the EEZ networks, the eez l2 config section, the EEZ
+// transaction types with their RPC rendering and the EEZ rules engine to the
 // process-wide registries. It is idempotent.
 func Register() {
 	config.Register()

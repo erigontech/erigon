@@ -24,7 +24,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/protocol"
-	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/chain"
 	execprotocol "github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/misc"
@@ -37,9 +36,10 @@ import (
 )
 
 var (
-	sysAddr   = accounts.InternAddress(protocol.SystemAddress)
-	eezl2Addr = accounts.InternAddress(protocol.EEZL2Address)
-	coinbase  = accounts.InternAddress(common.HexToAddress("0xc0ffee"))
+	sysAddr    = accounts.InternAddress(protocol.SystemAddress)
+	nativeAddr = accounts.InternAddress(protocol.NativeSystemAddress)
+	eezl2Addr  = accounts.InternAddress(protocol.EEZL2Address)
+	coinbase   = accounts.InternAddress(common.HexToAddress("0xc0ffee"))
 )
 
 // EEZL2 stand-ins.
@@ -69,17 +69,17 @@ type execEnv struct {
 	evm *vm.EVM
 }
 
-func newExecEnv(t *testing.T, eezl2Code []byte, systemBalance uint64) *execEnv {
+func newExecEnv(t *testing.T, eezl2Code []byte) *execEnv {
 	t.Helper()
-	return newExecEnvFor(t, eezChainConfig(), eezl2Addr, eezl2Code, systemBalance)
+	return newExecEnvFor(t, eezChainConfig(), eezl2Addr, eezl2Code, nativeAddr, 0)
 }
 
-func newExecEnvFor(t *testing.T, cfg *chain.Config, eezl2 accounts.Address, eezl2Code []byte, systemBalance uint64) *execEnv {
+func newExecEnvFor(t *testing.T, cfg *chain.Config, eezl2 accounts.Address, eezl2Code []byte, sender accounts.Address, senderBalance uint64) *execEnv {
 	t.Helper()
 	ibs := state.New(state.NewNoopReader())
 	t.Cleanup(ibs.Close)
 	require.NoError(t, ibs.SetCode(eezl2, eezl2Code, tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.AddBalance(sysAddr, *uint256.NewInt(systemBalance), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ibs.AddBalance(sender, *uint256.NewInt(senderBalance), tracing.BalanceChangeUnspecified))
 	blockCtx := evmtypes.BlockContext{
 		CanTransfer: execprotocol.CanTransfer,
 		Transfer:    misc.Transfer,
@@ -116,66 +116,90 @@ func (e *execEnv) nonce(t *testing.T, addr accounts.Address) uint64 {
 	return n
 }
 
-func systemTx(t *testing.T, cfg *chain.Config, nonce, value uint64) *systemtx.Transaction {
-	return mustNew(t, protocol.SystemTx{ChainID: cfg.ChainID.Uint64(), Nonce: nonce, To: protocol.EEZL2Address, Value: *uint256.NewInt(value)})
+// minter is a transaction type that mints its value: 0x45 under rollup0 and
+// 0x76 under rollupX v0.0.1.
+type minter struct {
+	name   string
+	cfg    func() *chain.Config
+	eezl2  accounts.Address
+	sender accounts.Address
+	nonce  uint64 // the sender's nonce after one transaction
+	gas    uint64 // the gas of a transaction that halts
+	tx     func(t *testing.T, chainID uint64, value *uint256.Int) types.Transaction
+}
+
+var minters = []minter{
+	{
+		name: "rollup0 type 0x45", cfg: eezChainConfig, eezl2: eezl2Addr, sender: nativeAddr, gas: 1_000_000,
+		tx: func(t *testing.T, chainID uint64, value *uint256.Int) types.Transaction {
+			return nativeTx(t, protocol.NativeTx{ChainID: chainID, GasLimit: 1_000_000, To: protocol.EEZL2Address, Value: *value})
+		},
+	},
+	{
+		name: "rollupX v0.0.1 type 0x76", cfg: rollupXChainConfig, eezl2: rollupXEEZL2, sender: sysAddr, nonce: 1, gas: protocol.RollupXSystemTxGasCap,
+		tx: func(t *testing.T, chainID uint64, value *uint256.Int) types.Transaction {
+			return mustNew(t, protocol.SystemTx{ChainID: chainID, To: protocol.RollupXEEZL2Address, Value: *value})
+		},
+	},
+}
+
+func (m minter) env(t *testing.T, code []byte, senderBalance uint64) *execEnv {
+	t.Helper()
+	return newExecEnvFor(t, m.cfg(), m.eezl2, code, m.sender, senderBalance)
 }
 
 // TestMint is the T-EVM-1 mint and rollback set.
 func TestMint(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		code          []byte
-		systemBalance uint64
-		value         uint64
-		failed        bool
-		gasUsed       uint64
-	}{
-		{name: "transfer", code: codeStop, value: 5, gasUsed: 21_000},
-		{name: "transfer keeps system funds", code: codeStop, systemBalance: 10, value: 5, gasUsed: 21_000},
-		{name: "zero value", code: codeStop, systemBalance: 10, gasUsed: 21_000},
-		{name: "revert", code: codeRevert, value: 5, failed: true, gasUsed: 21_006},
-		{name: "revert keeps system funds", code: codeRevert, systemBalance: 10, value: 5, failed: true, gasUsed: 21_006},
-		{name: "halt", code: codeHalt, value: 5, failed: true, gasUsed: protocol.SystemTxGasLimit},
-		{name: "out of gas", code: codeLoop, systemBalance: 10, value: 5, failed: true, gasUsed: protocol.SystemTxGasLimit},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			env := newExecEnv(t, tc.code, tc.systemBalance)
-			res, err := env.apply(t, systemTx(t, env.cfg, 0, tc.value), 30_000_000)
-			require.NoError(t, err)
-			require.Equal(t, tc.failed, res.Failed())
-			require.Equal(t, tc.gasUsed, res.ReceiptGasUsed)
-			require.Equal(t, uint64(1), env.nonce(t, sysAddr))
+	for _, m := range minters {
+		for _, tc := range []struct {
+			name          string
+			code          []byte
+			senderBalance uint64
+			value         uint64
+			failed        bool
+			gasUsed       uint64
+		}{
+			{name: "transfer", code: codeStop, value: 5, gasUsed: 21_000},
+			{name: "transfer keeps sender funds", code: codeStop, senderBalance: 10, value: 5, gasUsed: 21_000},
+			{name: "zero value", code: codeStop, senderBalance: 10, gasUsed: 21_000},
+			{name: "revert", code: codeRevert, value: 5, failed: true, gasUsed: 21_006},
+			{name: "revert keeps sender funds", code: codeRevert, senderBalance: 10, value: 5, failed: true, gasUsed: 21_006},
+			{name: "halt", code: codeHalt, value: 5, failed: true, gasUsed: m.gas},
+			{name: "out of gas", code: codeLoop, senderBalance: 10, value: 5, failed: true, gasUsed: m.gas},
+		} {
+			t.Run(m.name+"/"+tc.name, func(t *testing.T) {
+				env := m.env(t, tc.code, tc.senderBalance)
+				res, err := env.apply(t, m.tx(t, env.cfg.ChainID.Uint64(), uint256.NewInt(tc.value)), 30_000_000)
+				require.NoError(t, err)
+				require.Equal(t, tc.failed, res.Failed())
+				require.Equal(t, tc.gasUsed, res.ReceiptGasUsed)
+				require.Equal(t, m.nonce, env.nonce(t, m.sender))
 
-			transferred := tc.value
-			if tc.failed {
-				transferred = 0
-			}
-			require.Equal(t, tc.systemBalance, env.balance(t, sysAddr), "the mint leaves no trace on the system balance")
-			require.Equal(t, transferred, env.balance(t, eezl2Addr))
-			require.Zero(t, env.balance(t, coinbase))
-		})
+				transferred := tc.value
+				if tc.failed {
+					transferred = 0
+				}
+				require.Equal(t, tc.senderBalance, env.balance(t, m.sender), "the mint leaves no trace on the sender's balance")
+				require.Equal(t, transferred, env.balance(t, m.eezl2))
+				require.Zero(t, env.balance(t, coinbase))
+			})
+		}
 	}
 }
 
 func TestMintRejects(t *testing.T) {
-	env := newExecEnv(t, codeStop, 0)
-	_, err := env.apply(t, systemTx(t, env.cfg, 1, 5), 30_000_000)
+	for _, m := range minters {
+		t.Run(m.name, func(t *testing.T) {
+			env := m.env(t, codeStop, 1)
+			_, err := env.apply(t, m.tx(t, env.cfg.ChainID.Uint64(), new(uint256.Int).SetAllOne()), 30_000_000)
+			require.ErrorIs(t, err, execprotocol.ErrMintOverflow)
+			require.Equal(t, uint64(1), env.balance(t, m.sender))
+		})
+	}
+
+	env := minters[1].env(t, codeStop, 0)
+	tx := mustNew(t, protocol.SystemTx{ChainID: env.cfg.ChainID.Uint64(), Nonce: 1, To: protocol.RollupXEEZL2Address, Value: *uint256.NewInt(5)})
+	_, err := env.apply(t, tx, 30_000_000)
 	require.ErrorIs(t, err, execprotocol.ErrNonceTooHigh)
 	require.Zero(t, env.balance(t, sysAddr))
-
-	// The whole budget must fit the block before execution.
-	env = newExecEnv(t, codeStop, 0)
-	_, err = env.apply(t, systemTx(t, env.cfg, 0, 5), protocol.SystemTxGasLimit-1)
-	require.ErrorIs(t, err, execprotocol.ErrGasLimitReached)
-	require.Zero(t, env.balance(t, sysAddr))
-	_, err = env.apply(t, systemTx(t, env.cfg, 0, 0), protocol.SystemTxGasLimit)
-	require.NoError(t, err)
-	require.Zero(t, env.balance(t, sysAddr))
-	require.Zero(t, env.balance(t, eezl2Addr))
-
-	env = newExecEnv(t, codeStop, 1)
-	tx := mustNew(t, protocol.SystemTx{ChainID: env.cfg.ChainID.Uint64(), To: protocol.EEZL2Address, Value: *new(uint256.Int).SetAllOne()})
-	_, err = env.apply(t, tx, 30_000_000)
-	require.ErrorIs(t, err, execprotocol.ErrMintOverflow)
-	require.Equal(t, uint64(1), env.balance(t, sysAddr))
 }

@@ -29,10 +29,10 @@ import (
 // SystemTxType is the EIP-2718 type of EEZ's unsigned system transactions.
 const SystemTxType byte = 0x76
 
-// The envelope carries no gas fields. Under rollup0 a system transaction
-// reserves SystemTxGasLimit like any transaction; under rollupX it executes
+// The envelope carries no gas fields. Only rollupX v0.0.1 executes the type,
 // with the gas its block has left, at most RollupXSystemTxGasCap, the Osaka
-// value of the EIP-7825 cap whatever a later fork makes of that cap.
+// value of the EIP-7825 cap whatever a later fork makes of that cap. An
+// envelope to rollup0's EEZL2 reports SystemTxGasLimit.
 const (
 	SystemTxGasLimit      uint64 = 2_000_000
 	RollupXSystemTxGasCap uint64 = 16_777_216
@@ -42,7 +42,7 @@ var (
 	// SystemAddress is the implicit sender of system transactions.
 	SystemAddress = common.HexToAddress("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee0076")
 	// EEZL2Address is the EEZL2 predeploy of rollup0, the only target of its
-	// system transactions.
+	// native transactions.
 	EEZL2Address = common.HexToAddress("0x4200000000000000000000000000000000000007")
 	// RollupXEEZL2Address is the EEZL2 proxy of rollupX, the only target of
 	// its system transactions.
@@ -55,7 +55,7 @@ func IsEEZL2(addr common.Address) bool {
 }
 
 // GasLimit returns the gas limit of the transaction, which its EEZL2 implies:
-// SystemTxGasLimit under rollup0, RollupXSystemTxGasCap under rollupX.
+// RollupXSystemTxGasCap to rollupX's, SystemTxGasLimit to rollup0's.
 func (tx *SystemTx) GasLimit() uint64 {
 	if tx.To == RollupXEEZL2Address {
 		return RollupXSystemTxGasCap

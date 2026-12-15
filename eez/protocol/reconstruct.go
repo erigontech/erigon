@@ -364,6 +364,8 @@ func (r *RollupXReconstruction) SyncSuffix(ctx SyncTxContext, out, in []int, non
 	})
 }
 
+var errNonceOverflow = errors.New("system nonce overflow")
+
 // NativeSuffix is SyncSuffix under rollupX v0.1: type-0x45 transactions,
 // each identified by its group's index among the batch's outbound
 // transactions then deliveries, under the L1 parent parentHash of the

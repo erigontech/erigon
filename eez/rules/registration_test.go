@@ -23,13 +23,13 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/eez/protocol"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -69,11 +69,21 @@ func TestEngineSelectedForDevnet(t *testing.T) {
 	require.Equal(t, config.Name, stored.L2.Name())
 }
 
+// TestIsServiceTransaction checks that only rollupX v0.0.1 runs type 0x76.
 func TestIsServiceTransaction(t *testing.T) {
-	e, err := New(networks.Devnet.Config)
-	require.NoError(t, err)
-	require.True(t, e.IsServiceTransaction(accounts.InternAddress(protocol.SystemAddress), nil))
-	require.False(t, e.IsServiceTransaction(accounts.InternAddress(common.HexToAddress("0xfffffffffffffffffffffffffffffffffffffffe")), nil))
+	for _, tc := range []struct {
+		network chainspec.Spec
+		service bool
+	}{
+		{networks.Devnet, false},
+		{networks.Chiado699069, true},
+		{networks.Chiado699169, false},
+	} {
+		e, err := New(tc.network.Config)
+		require.NoError(t, err)
+		require.Equal(t, tc.service, e.IsServiceTransaction(accounts.InternAddress(protocol.SystemAddress), nil), tc.network.Name)
+		require.False(t, e.IsServiceTransaction(accounts.InternAddress(protocol.NativeSystemAddress), nil), tc.network.Name)
+	}
 }
 
 func TestValidateBlockPostExecution(t *testing.T) {

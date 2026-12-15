@@ -280,10 +280,10 @@ func (e *Engine) finalize(ibs *state.IntraBlockState, withdrawals []*types.Withd
 }
 
 // IsServiceTransaction reports whether sender is the system address of type
-// 0x76, whose transactions execute fee-free. Types 0x45 and 0x46 are
-// fee-free by their messages.
+// 0x76, whose transactions execute fee-free under rollupX v0.0.1. Types 0x45
+// and 0x46 are fee-free by their messages.
 func (e *Engine) IsServiceTransaction(sender accounts.Address, _ rules.SystemCall) bool {
-	return e.l2.RuleSet() != config.RollupXV01 && sender == systemAddress
+	return e.l2.RuleSet() == config.RollupX && sender == systemAddress
 }
 
 // ValidateBlockPostExecution applies the default checks and rejects blob
@@ -307,10 +307,10 @@ func (e *Engine) ValidateBlockPostExecution(chainConfig *chain.Config, header *t
 
 // validateSystemTxs checks the positions of the system transactions: a
 // native transaction calling loadExecutionTable or
-// executeIncomingCrossChainCall, and every load followed by an ordinary
-// transaction; under rollupX v0.1 a history update only first and in an
-// update block, succeeding without logs, and no type 0x76. Execution checks
-// a native transaction's gas (BindTxGas).
+// executeIncomingCrossChainCall, every load followed by an ordinary
+// transaction, and no type 0x76; under rollupX v0.1 a history update only
+// first and in an update block, succeeding without logs. Execution checks a
+// native transaction's gas (BindTxGas).
 func (e *Engine) validateSystemTxs(header *types.Header, receipts types.Receipts, txns types.Transactions) error {
 	v01 := e.l2.RuleSet() == config.RollupXV01
 	withReceipts := len(receipts) == len(txns)
@@ -335,9 +335,7 @@ func (e *Engine) validateSystemTxs(header *types.Header, receipts types.Receipts
 				return fmt.Errorf("load %d without its user transaction", i)
 			}
 		case protocol.SystemTxType:
-			if v01 {
-				return fmt.Errorf("type 0x76 transaction %d", i)
-			}
+			return fmt.Errorf("type 0x76 transaction %d", i)
 		}
 	}
 	return nil

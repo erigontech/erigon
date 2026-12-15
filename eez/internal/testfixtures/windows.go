@@ -45,6 +45,22 @@ var WindowNames = []string{
 	"captured-devnet-outbound-630",
 	"captured-devnet-outbound-678",
 	"captured-devnet-mixed-774",
+	"native-devnet-inbound-204",
+	"native-devnet-mixed-210",
+	"native-devnet-outbound-216",
+	"native-devnet-pure-1062",
+	"native-devnet-siblings-1128",
+}
+
+// WindowTiming returns the block interval and L1 block time, in seconds, of
+// the deployment a window was recorded on: 1 s Chiado ones, or Kurtosis
+// devnets.
+func WindowTiming(name string) (blockInterval, l1BlockTime uint64) {
+	switch name {
+	case "stateless-block-13", "stateless-checkpoint-2175", "nonzero-outbound-630":
+		return 1, 5
+	}
+	return 2, 12
 }
 
 // Window is a run of consecutive recorded L2 blocks with their execution

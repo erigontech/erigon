@@ -43,21 +43,6 @@ import (
 	"github.com/erigontech/erigon/execution/vm"
 )
 
-// windowTiming is the block interval and L1 block time of the deployment
-// each window was recorded on.
-var windowTiming = map[string][2]uint64{
-	"stateless-block-13":           {1, 5},
-	"stateless-checkpoint-2175":    {1, 5},
-	"nonzero-outbound-630":         {1, 5},
-	"captured-devnet-window-84":    {2, 12},
-	"captured-devnet-window-468":   {2, 12},
-	"captured-devnet-anchor-402":   {2, 12},
-	"captured-devnet-inbound-624":  {2, 12},
-	"captured-devnet-outbound-630": {2, 12},
-	"captured-devnet-outbound-678": {2, 12},
-	"captured-devnet-mixed-774":    {2, 12},
-}
-
 type window struct {
 	*testfixtures.Window
 	config *chain.Config
@@ -67,7 +52,7 @@ type window struct {
 
 func loadWindow(t *testing.T, name string) *window {
 	t.Helper()
-	systemtx.Register() // window 468 carries type-0x76 transactions
+	systemtx.Register() // the windows carry EEZ transaction types
 	fw, err := testfixtures.LoadWindow(name)
 	require.NoError(t, err)
 	w := &window{Window: fw, config: new(chain.Config)}
@@ -77,12 +62,13 @@ func loadWindow(t *testing.T, name string) *window {
 		require.NoError(t, rlp.DecodeBytes(b.RLP, block))
 		w.blocks = append(w.blocks, block)
 	}
+	interval, l1Time := testfixtures.WindowTiming(name)
 	w.config.L2 = &config.L2Config{
 		RollupID:      1,
 		L1ChainID:     7331,
 		Registry:      common.HexToAddress("0x01"),
-		BlockInterval: windowTiming[name][0],
-		L1BlockTime:   windowTiming[name][1],
+		BlockInterval: interval,
+		L1BlockTime:   l1Time,
 		BlockGasLimit: w.blocks[0].GasLimit(),
 	}
 	w.engine, err = eezrules.New(w.config)
@@ -230,7 +216,7 @@ func commitBlock(t *testing.T, win *window, header *types.Header, txn types.Tran
 // serve: the EVM reports it as a frame error, which a failed transaction or a
 // caller frame absorbs.
 func TestMissingBlockhashAncestor(t *testing.T) {
-	win := loadWindow(t, "captured-devnet-window-468")
+	win := loadWindow(t, "native-devnet-mixed-210")
 	var grandparent types.Header
 	require.NoError(t, rlp.DecodeBytes(win.Blocks[0].Witness.Headers[len(win.Blocks[0].Witness.Headers)-1], &grandparent))
 	// PUSH8 <grandparent> BLOCKHASH POP STOP
@@ -261,7 +247,8 @@ func TestMissingBlockhashAncestor(t *testing.T) {
 			require.NoError(t, err)
 			header := types.CopyHeader(win.blocks[1].Header())
 			header.ParentHash = parent.Hash()
-			txn, err := systemtx.New(eezprotocol.SystemTx{ChainID: win.config.ChainID.Uint64(), To: eezprotocol.EEZL2Address})
+			txn, err := systemtx.NewNative(eezprotocol.NativeTx{ChainID: win.config.ChainID.Uint64(), GasLimit: eezprotocol.NativeTxGasLimit(header.GasLimit),
+				To: eezprotocol.EEZL2Address, Input: eezprotocol.ExecuteIncomingCrossChainCallSelector[:]})
 			require.NoError(t, err)
 
 			full := &Witness{State: nodes, Codes: codes, Headers: [][]byte{encGrandparent, encParent}}

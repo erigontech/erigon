@@ -62,15 +62,12 @@ func TestRollupXAsMessage(t *testing.T) {
 	require.Equal(t, protocol.RollupXSystemTxGasCap, msg.Gas())
 	require.True(t, msg.GasFromBlock())
 
-	msg, err = mustNew(t, protocol.SystemTx{ChainID: 1, To: protocol.EEZL2Address}).AsMessage(signer, nil, eezRules)
-	require.NoError(t, err)
-	require.False(t, msg.GasFromBlock())
-
-	// Each rule set takes only its own EEZL2.
 	_, err = mustNew(t, protocol.SystemTx{ChainID: 1, To: protocol.EEZL2Address}).AsMessage(signer, nil, rules)
-	require.ErrorIs(t, err, protocol.ErrSystemTx)
-	_, err = rollupXSystemTx(t, 1).AsMessage(signer, nil, eezRules)
-	require.ErrorIs(t, err, protocol.ErrSystemTx)
+	require.ErrorIs(t, err, protocol.ErrSystemTx, "rollup0's EEZL2")
+	for _, other := range []*chain.Rules{eezRules, v01Rules} {
+		_, err = rollupXSystemTx(t, 1).AsMessage(signer, nil, other)
+		require.ErrorIs(t, err, types.ErrTxTypeNotSupported)
+	}
 }
 
 // TestRollupXGas checks that a rollupX system transaction executes with what
@@ -87,7 +84,7 @@ func TestRollupXGas(t *testing.T) {
 		{name: "below intrinsic gas", blockLeft: 20_000, err: execprotocol.ErrIntrinsicGas},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			env := newExecEnvFor(t, rollupXChainConfig(), rollupXEEZL2, codeLoop, 0)
+			env := minters[1].env(t, codeLoop, 0)
 			res, err := env.apply(t, rollupXSystemTx(t, env.cfg.ChainID.Uint64()), tc.blockLeft)
 			if tc.err != nil {
 				require.ErrorIs(t, err, tc.err)

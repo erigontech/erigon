@@ -24,18 +24,15 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/types"
 )
 
 // TestSiblingsSettledRoots seals the siblings of each recorded terminal block
 // that carry the prefixes its batch's entries end at: the empty block, then
-// each user transaction and each system transaction not followed by its user
-// transaction. They must be the newRoot of each entry, in order.
+// each cross-chain group. They must be the newRoot of each entry, in order.
 func TestSiblingsSettledRoots(t *testing.T) {
-	for _, name := range []string{
-		"captured-devnet-window-84", "captured-devnet-window-468", "captured-devnet-anchor-402",
-		"captured-devnet-inbound-624", "captured-devnet-outbound-630", "captured-devnet-outbound-678", "captured-devnet-mixed-774",
-	} {
+	for _, name := range devnetWindows {
 		t.Run(name, func(t *testing.T) {
 			w := loadWindow(t, name)
 			b, err := protocol.DecodePostAndVerifyBatch(w.PostBatch)
@@ -43,12 +40,7 @@ func TestSiblingsSettledRoots(t *testing.T) {
 			last := len(w.blocks) - 1
 			terminal := w.blocks[last]
 			txs := terminal.Transactions()
-			prefixes := []int{0}
-			for i, tx := range txs {
-				if tx.Type() != protocol.SystemTxType || i+1 == len(txs) || txs[i+1].Type() == protocol.SystemTxType {
-					prefixes = append(prefixes, i+1)
-				}
-			}
+			prefixes := append([]int{0}, systemtx.GroupEnds(txs)...)
 			full, hashes, err := Siblings(w.config, w.engine, terminal, w.witness(last), prefixes)
 			require.NoError(t, err)
 			require.Equal(t, terminal.Root(), full.StateRoot)
@@ -64,30 +56,22 @@ func TestSiblingsSettledRoots(t *testing.T) {
 }
 
 func TestSiblingsRefusesALongerPrefix(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	last := len(w.blocks) - 1
 	_, _, err := Siblings(w.config, w.engine, w.blocks[last], w.witness(last), []int{0, len(w.blocks[last].Transactions()) + 1})
-	require.ErrorContains(t, err, "prefix of 3 of 2 transactions")
+	require.ErrorContains(t, err, "prefix of 5 of 4 transactions")
 }
 
 // TestSiblingsAsExecutedPrefixes: the siblings one execution seals are those
 // of each prefix executed as a block of its own, on every recorded window.
 func TestSiblingsAsExecutedPrefixes(t *testing.T) {
-	for _, name := range []string{
-		"captured-devnet-window-84", "captured-devnet-window-468", "captured-devnet-anchor-402",
-		"captured-devnet-inbound-624", "captured-devnet-outbound-630", "captured-devnet-outbound-678", "captured-devnet-mixed-774",
-	} {
+	for _, name := range devnetWindows {
 		t.Run(name, func(t *testing.T) {
 			w := loadWindow(t, name)
 			last := len(w.blocks) - 1
 			block := w.blocks[last]
 			txs := block.Transactions()
-			prefixes := []int{0}
-			for i, tx := range txs {
-				if tx.Type() != protocol.SystemTxType || i+1 == len(txs) || txs[i+1].Type() == protocol.SystemTxType {
-					prefixes = append(prefixes, i+1)
-				}
-			}
+			prefixes := append([]int{0}, systemtx.GroupEnds(txs)...)
 			full, hashes, err := Siblings(w.config, w.engine, block, w.witness(last), prefixes)
 			require.NoError(t, err)
 			for i, n := range prefixes {
@@ -112,7 +96,7 @@ func TestSiblingsAsExecutedPrefixes(t *testing.T) {
 // TestSiblingsRefuseAStatefulFinalization: where finalization changes the
 // state, the roots before it are not the prefixes' as blocks.
 func TestSiblingsRefuseAStatefulFinalization(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	last := len(w.blocks) - 1
 	block := w.blocks[last]
 	prefixes := []int{0, len(block.Transactions())}

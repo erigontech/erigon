@@ -97,12 +97,17 @@ func TestOutbound630(t *testing.T) {
 	require.NotZero(t, seen)
 }
 
+// devnetWindows are the recordings of eez-rollup0 devnets: two without
+// cross-chain groups, then the windows of type-0x45 transactions.
+var devnetWindows = []string{
+	"captured-devnet-window-84", "captured-devnet-anchor-402",
+	"native-devnet-inbound-204", "native-devnet-mixed-210", "native-devnet-outbound-216",
+	"native-devnet-pure-1062", "native-devnet-siblings-1128",
+}
+
 // TestDevnetWindows executes each devnet recording on its witnesses.
 func TestDevnetWindows(t *testing.T) {
-	for _, name := range []string{
-		"captured-devnet-window-84", "captured-devnet-window-468", "captured-devnet-anchor-402",
-		"captured-devnet-inbound-624", "captured-devnet-outbound-630", "captured-devnet-outbound-678", "captured-devnet-mixed-774",
-	} {
+	for _, name := range devnetWindows {
 		t.Run(name, func(t *testing.T) {
 			w := loadWindow(t, name)
 			verifyWindow(t, w)
@@ -112,22 +117,22 @@ func TestDevnetWindows(t *testing.T) {
 	}
 }
 
-// TestSystemTransactions468 checks the settling block of window 468: three
-// type-0x76 transactions succeed fee-free under a fee collector.
-func TestSystemTransactions468(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-window-468")
+// TestNativeTransactions210 checks the Sync block of window 210: its type-0x45
+// transactions succeed under a fee collector.
+func TestNativeTransactions210(t *testing.T) {
+	w := loadWindow(t, "native-devnet-mixed-210")
 	require.NotNil(t, w.config.FeeCollector)
 	results := verifyWindow(t, w)
 
 	block, res := w.blocks[len(w.blocks)-1], results[len(results)-1]
-	var system int
+	var native int
 	for i, txn := range block.Transactions() {
 		receipt := res.Receipts[i]
 		require.Equal(t, txn.Type(), receipt.Type)
 		require.Equal(t, types.ReceiptStatusSuccessful, receipt.Status, "transaction %d", i)
-		if txn.Type() == protocol.SystemTxType {
-			system++
+		if txn.Type() == protocol.NativeTxType {
+			native++
 		}
 	}
-	require.Equal(t, 3, system)
+	require.Equal(t, 3, native)
 }

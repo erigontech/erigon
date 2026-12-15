@@ -37,8 +37,8 @@ func rollup0Native(t *testing.T, selector [4]byte, gas uint64) types.Transaction
 
 // TestRollup0NativeRules checks the rules of type 0x45 under rollup0: gas
 // bound by the block, a load followed by its user transaction, deliveries
-// and loads only, no history update, and no protocol-balance burn after a
-// group or at the end of the block.
+// and loads only, no history update, no type 0x76, and no protocol-balance
+// burn after a group or at the end of the block.
 func TestRollup0NativeRules(t *testing.T) {
 	cfg, ibs, header := block1(t, networks.Devnet)
 	e, err := New(cfg)
@@ -63,7 +63,7 @@ func TestRollup0NativeRules(t *testing.T) {
 		{"load then delivery", types.Transactions{rollup0Native(t, load, gas), rollup0Native(t, delivery, gas)}, false},
 		{"other selector", types.Transactions{rollup0Native(t, [4]byte{1, 2, 3, 4}, gas)}, false},
 		{"history update", types.Transactions{historyUpdate(t)}, false},
-		{"type 0x76", types.Transactions{legacy}, true},
+		{"type 0x76", types.Transactions{legacy}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := e.validateSystemTxs(header, nil, tc.txs)
