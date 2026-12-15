@@ -17,6 +17,7 @@
 
 ### Added
 
+- execution: include validator (`0x05`) and builder (`0x06`) post-quantum registration requests in Bogota blocks for Hegotá devnet-0 (EIP-8483, #27619).
 - rpc: add the native `erc7562Tracer`, which ERC-4337 bundlers use to check user operations against the ERC-7562 validation rules (#27784).
 - txpool: apply EIP-8151 public-mempool policy at the Bogota devnet-3 spec level. Revalidate frame transactions when a recovered signer's code class changes, and reserve separate limits for canonical transaction signatures, other digests, and paymaster recoveries (#27286).
 - execution, txpool: implement EIP-8298 at the Bogota devnet-2 spec level. `SETCODEFROM` lets an account adopt another account's deployed code. Block access lists record the adopted code hash (#26570).
@@ -26,6 +27,8 @@
 - rpc: raise the default `--rpc.gascap` from 50M to 200M, the go-ethereum default. A call without `gas` and with a nonzero gas price now needs the sender to cover 200M gas.
 - execution: remove EIP-4758 for Hegotá devnet-0. `SELFDESTRUCT` again clears code, storage and nonce for contracts created in the same transaction, while preserving any remaining balance under EIP-8246 (#27547).
 - execution: remove EIP-8253 for Hegotá devnet-0. Bogota activation no longer changes the nonce of accounts listed in `zeroNonceStorageAccounts`. Existing genesis files with this field still load (#27646).
+- On all forks, the block builder filters each batch of pool transactions using the balances, nonces and code left by transactions already included in the block. Overestimating costs in one batch no longer causes the builder to skip affordable transactions in later batches (#27619).
+- Once the block builder observes an `engine_getPayload` interrupt, all remaining batches of pool transactions share one 500 ms grace period (#27619).
 - rpc: `rpcdaemon` without `--datadir` returns `not available without a local datadir: start rpcdaemon with --datadir` instead of `method handler crashed` for `eth_getProof`, `eth_simulateV1` and, with commitment history, `eth_getWitness`, `eth_getTxWitness`, `debug_executionWitness`, `debug_intermediateRoots` and pre-Byzantium receipts (#27780).
 - cl: discard the entire block-range reply if any slot falls outside the requested range or the slots are not strictly increasing. Sentinel bans the sender for 30 minutes if at least 32 peers are active. Peers running Caplin v3.0.0 through v3.7.1 can return blocks past the end of the range when a requested slot is empty. If all reachable peers run those versions and no HTTP fallback is available, repeated out-of-range replies can stall catch-up (#27510).
 - rpc: `eth_simulateV1` sets the time of a block without a `time` override to the previous block's time plus the block time of the chain, 5 seconds on AuRa chains such as Gnosis and Chiado, instead of always 12 seconds (#27787).

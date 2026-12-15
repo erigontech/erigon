@@ -138,6 +138,7 @@ func buildResumeFixture(t *testing.T, config *chain.Config, alloc types.GenesisA
 	for _, contract := range []accounts.Address{
 		config.GetWithdrawalRequestContract(), config.GetConsolidationRequestContract(),
 		config.GetBuilderDepositContract(), config.GetBuilderExitContract(),
+		config.GetValidatorPQRegistrationContract(), config.GetBuilderPQRegistrationContract(),
 	} {
 		alloc[contract.Value()] = types.GenesisAccount{Balance: new(big.Int), Nonce: 1, Code: []byte{byte(vm.STOP)}}
 	}
