@@ -574,19 +574,21 @@ func TestComposeListenFlags(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, cfg.Sequencer.Composer.ComposeTLS)
 
-	for want, args := range map[string][]string{
-		"--eez.compose.tls.key not set":                              append(slices.Clone(listen), tlsFlags[:2]...),
-		"--eez.compose.tls.cacert and --eez.compose.tls.key not set": append(slices.Clone(listen), tlsFlags[1]),
-		"--eez.compose.tls.cert requires --eez.compose.listen":       append(slices.Clone(composer), tlsFlags...),
-		"--eez.compose.tls":                                          append(slices.Clone(listen), tlsFlags[0], tlsFlags[1], "--eez.compose.tls.key="+file("ca.key")),
-		"--eez.compose.tls.cacert requires --eez.sequencer":          append([]string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545"}, tlsFlags[0]),
-		"requires --eez.sequencer.keyfile":                           append(slices.Clone(composer), "--eez.compose.listen=127.0.0.1:9550"),
-		"not --eez.composer.l1front":                                 append(slices.Clone(listen), "--eez.composer.l1front=127.0.0.1:8547"),
-		"tickettimeout requires --eez.compose":                       append(slices.Clone(composer), "--eez.compose.tickettimeout=300ms"),
-		"is under 100ms":                                             append(slices.Clone(listen), "--eez.compose.tickettimeout=50ms"),
-		"is not host:port":                                           append(slices.Clone(composer), "--eez.compose.listen=nohost"),
-		"listen requires --eez.composer":                             {"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.sequencer", "--eez.proof.time=5s", "--eez.compose.listen=127.0.0.1:9550"},
-	} {
+	refused := map[string][]string{
+		"requires --eez.sequencer.keyfile":     append(slices.Clone(composer), "--eez.compose.listen=127.0.0.1:9550"),
+		"not --eez.composer.l1front":           append(slices.Clone(listen), "--eez.composer.l1front=127.0.0.1:8547"),
+		"tickettimeout requires --eez.compose": append(slices.Clone(composer), "--eez.compose.tickettimeout=300ms"),
+		"is under 100ms":                       append(slices.Clone(listen), "--eez.compose.tickettimeout=50ms"),
+		"is not host:port":                     append(slices.Clone(composer), "--eez.compose.listen=nohost"),
+		"listen requires --eez.composer":       {"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.sequencer", "--eez.proof.time=5s", "--eez.compose.listen=127.0.0.1:9550"},
+	}
+	// The TLS files go together, with the listener, on the sequencer.
+	refused["--eez.compose.tls.key not set"] = append(slices.Clone(listen), tlsFlags[:2]...)
+	refused["--eez.compose.tls.cacert and --eez.compose.tls.key not set"] = append(slices.Clone(listen), tlsFlags[1])
+	refused["--eez.compose.tls.cert requires --eez.compose.listen"] = append(slices.Clone(composer), tlsFlags...)
+	refused["--eez.compose.tls"] = append(slices.Clone(listen), tlsFlags[0], tlsFlags[1], "--eez.compose.tls.key="+file("ca.key"))
+	refused["--eez.compose.tls.cacert requires --eez.sequencer"] = append([]string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545"}, tlsFlags[0])
+	for want, args := range refused {
 		_, err := parse(t, args...)
 		require.ErrorIs(t, err, ErrConfig, want)
 		require.ErrorContains(t, err, want)

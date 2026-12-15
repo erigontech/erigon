@@ -247,8 +247,10 @@ func TestMissingBlockhashAncestor(t *testing.T) {
 			require.NoError(t, err)
 			header := types.CopyHeader(win.blocks[1].Header())
 			header.ParentHash = parent.Hash()
-			txn, err := systemtx.NewNative(eezprotocol.NativeTx{ChainID: win.config.ChainID.Uint64(), GasLimit: eezprotocol.NativeTxGasLimit(header.GasLimit),
-				To: eezprotocol.EEZL2Address, Input: eezprotocol.ExecuteIncomingCrossChainCallSelector[:]})
+			txn, err := systemtx.NewNative(eezprotocol.NativeTx{
+				ChainID: win.config.ChainID.Uint64(), GasLimit: eezprotocol.NativeTxGasLimit(header.GasLimit),
+				To: eezprotocol.EEZL2Address, Input: eezprotocol.ExecuteIncomingCrossChainCallSelector[:],
+			})
 			require.NoError(t, err)
 
 			full := &Witness{State: nodes, Codes: codes, Headers: [][]byte{encGrandparent, encParent}}

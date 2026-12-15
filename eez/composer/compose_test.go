@@ -186,8 +186,8 @@ func newCrossFixture(t *testing.T) *crossFixture {
 	f.registerL1Proxy(t, l2Twice)
 	// The window's outbound calls leave from the contracts their user
 	// transactions call.
-	for _, e := range w.batch.Entries {
-		for _, c := range e.L2ToL1Calls {
+	for i := range w.batch.Entries {
+		for _, c := range w.batch.Entries[i].L2ToL1Calls {
 			f.registerL1Proxy(t, c.SourceAddress)
 		}
 	}
