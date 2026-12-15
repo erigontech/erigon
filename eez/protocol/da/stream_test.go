@@ -182,7 +182,7 @@ func TestParsePayload(t *testing.T) {
 	out := Message{Type: Call, RollupID: 0, FromRollup: 1, FromAddress: addrB, ToAddress: addrA, Data: []byte{2}}
 	stream := Encode(
 		Message{Type: RollupOperation, RollupID: 1, Data: []byte{0}},
-		Message{Type: InitiateCrossRollupTransaction, RollupID: 0, Data: []byte{0xff}},
+		Message{Type: InitiateCrossRollupTransaction, RollupID: 0},
 		in, Message{Type: ReturnSuccess, Data: []byte{3}}, Message{Type: FinishCrossRollupTransaction},
 		Message{Type: InitiateCrossRollupTransaction, RollupID: 1},
 		out, Message{Type: ReturnFail, Data: []byte{4}}, Message{Type: FinishCrossRollupTransaction},
@@ -239,6 +239,7 @@ func TestParsePayloadRejects(t *testing.T) {
 		"static call":         {op, initiate, static, ret, finish},
 		"snapshot in bracket": {op, initiate, snapshot, call, ret, revert, finish},
 		"nested call":         {op, initiate, call, call, ret, ret, finish},
+		"transaction data":    {op, {Type: InitiateCrossRollupTransaction, Data: []byte{0xaa}}, call, ret, finish},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := ParsePayload(msgs)

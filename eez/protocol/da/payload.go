@@ -66,7 +66,7 @@ func SingleCalls(actions []Action) [][]Action {
 
 // ParsePayload applies the client profile to a decoded stream: one
 // RollupOperation first, then action brackets of one Call or more, each with
-// its return. tx_data is opaque to the protocol and skipped.
+// its return, whose Initiate carries no tx_data.
 func ParsePayload(msgs []Message) (*Payload, error) {
 	if len(msgs) == 0 || msgs[0].Type != RollupOperation {
 		return nil, fmt.Errorf("%w: no leading RollupOperation", ErrProfile)
@@ -75,8 +75,11 @@ func ParsePayload(msgs []Message) (*Payload, error) {
 	rest := msgs[1:]
 	for len(rest) > 0 {
 		n := len(p.Brackets)
-		if rest[0].Type != InitiateCrossRollupTransaction {
+		switch {
+		case rest[0].Type != InitiateCrossRollupTransaction:
 			return nil, fmt.Errorf("%w: bracket %d opens with message type %d", ErrProfile, n, rest[0].Type)
+		case len(rest[0].Data) != 0:
+			return nil, fmt.Errorf("%w: bracket %d carries tx_data", ErrProfile, n)
 		}
 		rest = rest[1:]
 		var bracket []Action
