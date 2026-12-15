@@ -77,7 +77,8 @@ func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterS
 }
 
 // OnBlockAttesterSlashing processes a slashing from an imported block. The state transition has validated it, so it counts
-// as seen even if the head state has already slashed its validators: gossip must not reject a later copy.
+// as seen even if the head state has already slashed its validators: gossip must not reject a later copy. It is also
+// pooled, because a seen slashing is no longer accepted from gossip and must stay available to a branch that can include it.
 func (f *ForkChoiceStore) OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error {
 	err := f.OnAttesterSlashing(attesterSlashing, false, false)
 	if !errors.Is(err, errNoSlashableValidators) {
@@ -88,6 +89,7 @@ func (f *ForkChoiceStore) OnBlockAttesterSlashing(attesterSlashing *cltypes.Atte
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.markAttesterSlashingIndicesSeen(intersection)
+	f.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(attesterSlashing), attesterSlashing)
 	return nil
 }
 

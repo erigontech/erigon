@@ -324,6 +324,18 @@ func TestBlockAttesterSlashingIsSeenWhenHeadAlreadySlashed(t *testing.T) {
 	require.NoError(t, store.OnBlockAttesterSlashing(slashing))
 	require.True(t, store.isUnequivocating(1))
 	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
+
+	require.NoError(t, s.SetValidatorSlashed(1, false))
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{2}))
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, true), ErrIgnore)
+	require.True(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+}
+
+func TestMarkAttesterSlashingIndicesSeenGrowsSet(t *testing.T) {
+	store := &ForkChoiceStore{}
+	store.markAttesterSlashingIndicesSeen([]uint64{1, 1000})
+	require.True(t, store.allAttesterSlashingIndicesSeen([]uint64{1, 1000}))
+	require.False(t, store.allAttesterSlashingIndicesSeen([]uint64{999}))
 }
 
 func TestBlockAttesterSlashingIsSeenWhileSyncing(t *testing.T) {
