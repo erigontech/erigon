@@ -198,6 +198,9 @@ func TestAddNewSeedableFileRefusesNonRegularSnapshotPaths(t *testing.T) {
 			tc.setup(t, test.dirs.SnapDomain)
 			err := test.downloader.AddNewSeedableFile(t.Context(), "domain/"+file)
 			require.ErrorContains(t, err, "not a regular file")
+			require.NoFileExists(t, filepath.Join(test.dirs.SnapDomain, file+".torrent"))
+			_, registered := test.downloader.torrentsByName["domain/"+file]
+			require.False(t, registered)
 		})
 	}
 }
@@ -345,6 +348,37 @@ func TestDownloadSnapshotsRefusesNonRegularSnapshotPaths(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(test.dirs.SnapDomain, file), data, 0o644))
 				require.NoError(t, test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: name, InfoHash: mi.HashInfoBytes()}}, "test"))
 			}
+		})
+	}
+}
+
+func TestDownloadSnapshotsRefusesBeforeInvalidatingData(t *testing.T) {
+	const file = "v1.1-accounts.0-32.kv"
+	const name = "domain/" + file
+	target := filepath.Join(t.TempDir(), file)
+	require.NoError(t, os.WriteFile(target, []byte("linked"), 0o644))
+	for _, tc := range []struct {
+		name         string
+		link, linked string
+	}{
+		{"file symlink over partial data", file, file + ".part"},
+		{"part symlink", file + ".part", file},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newDownloaderTest(t)
+			regular := filepath.Join(test.dirs.SnapDomain, tc.linked)
+			require.NoError(t, os.WriteFile(regular, []byte("partial"), 0o644))
+			require.NoError(t, os.Symlink(target, filepath.Join(test.dirs.SnapDomain, tc.link)))
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			err := test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: name, InfoHash: snaptype.Hex2InfoHash("aa")}}, "test")
+			require.ErrorContains(t, err, "not a regular file")
+			fi, err := os.Lstat(regular)
+			require.NoError(t, err)
+			require.True(t, fi.Mode().IsRegular())
+			got, err := os.ReadFile(regular)
+			require.NoError(t, err)
+			require.Equal(t, "partial", string(got))
 		})
 	}
 }
