@@ -104,7 +104,7 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 
 	// [IGNORE] The voluntary exit is the first valid voluntary exit received for the validator with index signed_voluntary_exit.message.validator_index.
 	if !msg.ImmediateVerification {
-		if s.seen.contains(voluntaryExit.ValidatorIndex) || s.operationsPool.VoluntaryExitsPool.Has(voluntaryExit.ValidatorIndex) {
+		if s.seen.contains(voluntaryExit.ValidatorIndex) {
 			return ErrIgnore
 		}
 	}
@@ -223,9 +223,6 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 }
 
 func (s *voluntaryExitService) claimExit(index uint64) error {
-	if s.operationsPool.VoluntaryExitsPool.Has(index) {
-		return ErrIgnore
-	}
 	if !s.seen.claim(index) {
 		return ErrIgnore
 	}

@@ -354,29 +354,6 @@ func (t *voluntaryExitTestSuite) TestImmediateVerificationIgnoresVerifiedDuplica
 	t.Require().True(t.gomockCtrl.Satisfied())
 }
 
-func (t *voluntaryExitTestSuite) TestImmediateVerificationIgnoresPooledExitOfAnUnseenValidator() {
-	const validatorIndex = uint64(10)
-	curEpoch := uint64(100)
-	msg := &SignedVoluntaryExitForGossip{
-		SignedVoluntaryExit: &cltypes.SignedVoluntaryExit{
-			VoluntaryExit: &cltypes.VoluntaryExit{Epoch: 1, ValidatorIndex: validatorIndex},
-		},
-		ImmediateVerification: true,
-	}
-	_, st, _ := tests.GetBellatrixRandom()
-	t.Require().NoError(st.SetSlot(100 * clparams.MainnetBeaconConfig.SlotsPerEpoch))
-	validator := solid.NewValidatorFromParameters(common.Bytes48{}, common.Hash{}, 0, false, 0, 0, curEpoch+1, 0)
-	st.ValidatorSet().Set(int(validatorIndex), validator)
-	t.Require().NoError(t.syncedData.OnHeadState(st))
-	t.beaconCfg.FarFutureEpoch = validator.ExitEpoch()
-	t.gomockCtrl.RecordCall(t.mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(1)
-	t.Require().True(t.operationsPool.VoluntaryExitsPool.Insert(validatorIndex, msg.SignedVoluntaryExit))
-
-	t.Require().ErrorIs(t.voluntaryExitService.ProcessMessage(context.Background(), nil, msg), ErrIgnore)
-	t.Require().True(t.operationsPool.VoluntaryExitsPool.Has(validatorIndex))
-	t.Require().True(t.gomockCtrl.Satisfied())
-}
-
 func (t *voluntaryExitTestSuite) TestImmediateVerificationIgnoresExitRejectedByRecentlySeen() {
 	const validatorIndex = uint64(10)
 	curEpoch := uint64(100)
@@ -605,37 +582,28 @@ func (t *voluntaryExitTestSuite) TestImmediateInitiatedExitReturnsValidationErro
 }
 
 func (t *voluntaryExitTestSuite) TestCachedExitPendingWithdrawals() {
-	for _, cache := range []string{"seen", "pool"} {
-		t.Run(cache, func() {
-			t.SetupTest()
-			service, msg := t.exitAtEpochs(256, 256, 0, 256, math.MaxUint64)
-			var head *state.CachingBeaconState
-			t.Require().NoError(t.syncedData.ViewHeadState(func(st *state.CachingBeaconState) error {
-				var err error
-				head, err = st.Copy()
-				return err
-			}))
-			head.SetVersion(clparams.ElectraVersion)
-			t.Require().NoError(t.syncedData.OnHeadStateWithBlockRoot(head, common.Hash{}))
-			if cache == "seen" {
-				t.Require().NoError(service.ProcessMessage(t.T().Context(), nil, msg))
-				t.Require().True(t.operationsPool.VoluntaryExitsPool.DeleteIfExist(10))
-			} else {
-				t.Require().True(t.operationsPool.VoluntaryExitsPool.Insert(10, msg.SignedVoluntaryExit))
-			}
+	service, msg := t.exitAtEpochs(256, 256, 0, 256, math.MaxUint64)
+	var head *state.CachingBeaconState
+	t.Require().NoError(t.syncedData.ViewHeadState(func(st *state.CachingBeaconState) error {
+		var err error
+		head, err = st.Copy()
+		return err
+	}))
+	head.SetVersion(clparams.ElectraVersion)
+	t.Require().NoError(t.syncedData.OnHeadStateWithBlockRoot(head, common.Hash{}))
+	t.Require().NoError(service.ProcessMessage(t.T().Context(), nil, msg))
+	t.Require().True(t.operationsPool.VoluntaryExitsPool.DeleteIfExist(10))
 
-			head.AppendPendingPartialWithdrawal(&solid.PendingPartialWithdrawal{
-				ValidatorIndex: 10, Amount: 1, WithdrawableEpoch: math.MaxUint64,
-			})
-			t.Require().NoError(head.SetSlot(head.Slot() + 1))
-			t.Require().NoError(t.syncedData.OnHeadStateWithBlockRoot(head, common.Hash{}))
-			t.Require().EqualError(service.ProcessMessage(t.T().Context(), nil, msg), "validator has pending withdrawals in the queue")
+	head.AppendPendingPartialWithdrawal(&solid.PendingPartialWithdrawal{
+		ValidatorIndex: 10, Amount: 1, WithdrawableEpoch: math.MaxUint64,
+	})
+	t.Require().NoError(head.SetSlot(head.Slot() + 1))
+	t.Require().NoError(t.syncedData.OnHeadStateWithBlockRoot(head, common.Hash{}))
+	t.Require().EqualError(service.ProcessMessage(t.T().Context(), nil, msg), "validator has pending withdrawals in the queue")
 
-			msg.ImmediateVerification = false
-			t.syncedData.UnsetHeadState()
-			t.Require().ErrorIs(service.ProcessMessage(t.T().Context(), nil, msg), ErrIgnore)
-		})
-	}
+	msg.ImmediateVerification = false
+	t.syncedData.UnsetHeadState()
+	t.Require().ErrorIs(service.ProcessMessage(t.T().Context(), nil, msg), ErrIgnore)
 }
 
 func TestVoluntaryExitPendingWithdrawals(t *testing.T) {
