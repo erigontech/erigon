@@ -1658,7 +1658,7 @@ func TestProposerGloasLookaheadWithoutActiveValidators(t *testing.T) {
 		transition string
 	}{
 		{"on Gloas", false, "ComputeProposerIndices"},
-		{"upgrade to Gloas", true, "InitializePtcWindow"},
+		{"upgrade to Gloas", true, "indices must not be empty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, _, _, postState, handler, _, manager, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
