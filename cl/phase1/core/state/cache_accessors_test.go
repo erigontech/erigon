@@ -60,7 +60,7 @@ func TestComputeNextSyncCommittee_ZeroActiveValidators(t *testing.T) {
 }
 
 // TestGetBeaconProposerIndex_ZeroActiveValidators verifies that an empty active
-// set fails every proposer lookup instead of caching validator 0 after the first error.
+// set fails every proposer lookup instead of returning validator 0.
 func TestGetBeaconProposerIndex_ZeroActiveValidators(t *testing.T) {
 	s := state.New(&clparams.MainnetBeaconConfig)
 	for i := range 4 {
