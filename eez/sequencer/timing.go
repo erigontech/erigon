@@ -169,14 +169,37 @@ func (t Timing) CheckSyncComposeTime() error {
 	if left >= MinTicket {
 		return nil
 	}
-	with := t
-	with.ComposeTime = SyncPrepareMargin + MinTicket
-	fix := fmt.Sprintf("set the compose time to at least %s, or change the proof time or the slack", with.ComposeTime)
-	if with.Validate() != nil {
-		fix = "no compose time fits: lower the proof time or the slack"
-	}
 	return fmt.Errorf("%w: proof time %s, submission slack %s and compose time %s on %s L2 blocks fire the Sync trigger %s before the proof start, which leaves %s to the Sync block's compose deadline, %s before the proof start, under the %s a rich Sync ticket needs; %s",
-		ErrTiming, t.Proof, t.Slack, t.ComposeTime, t.L2, t.ComposeWindow(), left, SyncPrepareMargin, MinTicket, fix)
+		ErrTiming, t.Proof, t.Slack, t.ComposeTime, t.L2, t.ComposeWindow(), left, SyncPrepareMargin, MinTicket, t.composeTimeFix(SyncPrepareMargin+MinTicket, ""))
+}
+
+// CheckTicketTimeout reports a ticket timeout over the Sync block's compose
+// time less MinTicket: a block ticket that takes its whole timeout just
+// before the trigger leaves no time for a rich Sync ticket.
+func (t Timing) CheckTicketTimeout(timeout time.Duration) error {
+	left := t.SyncComposeTime()
+	if left >= timeout+MinTicket {
+		return nil
+	}
+	return fmt.Errorf("%w: the Sync trigger leaves %s to the Sync block's compose deadline, under the ticket timeout %s plus the %s a rich Sync ticket needs, so a block ticket that takes its whole timeout just before the trigger leaves no time for a rich Sync ticket; %s",
+		ErrTiming, left, timeout, MinTicket, t.composeTimeFix(SyncPrepareMargin+MinTicket+timeout, "the ticket timeout"))
+}
+
+// composeTimeFix tells how to give the trigger need before the proof start:
+// lower first, when named, else a compose time of need where the timing
+// takes one, else less proof time or slack.
+func (t Timing) composeTimeFix(need time.Duration, first string) string {
+	with := t
+	with.ComposeTime = need
+	switch fits := with.Validate() == nil; {
+	case !fits && first != "":
+		return "no compose time fits: lower " + first + ", the proof time or the slack"
+	case !fits:
+		return "no compose time fits: lower the proof time or the slack"
+	case first != "":
+		return fmt.Sprintf("lower %s, or set the compose time to at least %s, or change the proof time or the slack", first, need)
+	}
+	return fmt.Sprintf("set the compose time to at least %s, or change the proof time or the slack", need)
 }
 
 // Shape is the kind of a trigger's Composition.

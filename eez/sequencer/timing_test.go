@@ -129,6 +129,24 @@ func TestTimingSyncComposeTime(t *testing.T) {
 	require.Equal(t, 1800*time.Millisecond, tm.SyncComposeTime())
 }
 
+// TestTimingTicketTimeout: a ticket timeout over the Sync block's compose
+// time less 100 ms is reported with the compose time that clears it, or
+// none when no compose time fits.
+func TestTimingTicketTimeout(t *testing.T) {
+	require.NoError(t, mainnet().CheckTicketTimeout(200*time.Millisecond))
+	err := mainnet().CheckTicketTimeout(500 * time.Millisecond)
+	require.ErrorIs(t, err, sequencer.ErrTiming)
+	require.ErrorContains(t, err, "lower the ticket timeout, or set the compose time to at least 800ms")
+	cleared := mainnet()
+	cleared.ComposeTime = 800 * time.Millisecond
+	require.NoError(t, cleared.CheckTicketTimeout(500*time.Millisecond))
+
+	tight := timing(5_000, 1_000, 2_500, 900)
+	require.Equal(t, 400*time.Millisecond, tight.SyncComposeTime())
+	require.NoError(t, tight.CheckTicketTimeout(300*time.Millisecond))
+	require.ErrorContains(t, tight.CheckTicketTimeout(500*time.Millisecond), "no compose time fits: lower the ticket timeout, the proof time or the slack")
+}
+
 // TestTimingComposeTime: a compose time counts with the proof and the slack
 // in the layout, and each timing's window runs from its trigger to the proof
 // start. A sum with no room for a Future block is refused; a trigger at the

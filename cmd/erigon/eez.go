@@ -449,9 +449,14 @@ func newRemoteComposers(ctx context.Context, chainConfig *chain.Config, cfg *eez
 		return nil, nil, fmt.Errorf("%w: --%s serves the heads the sequencer signs, which this rule set's sequencer does not sign", eez.ErrConfig, eez.ComposeListenFlag.Name)
 	}
 	l2 := chainConfig.L2.(*config.L2Config)
-	if t := sequencerTiming(l2, cfg); c.TicketTimeout >= t.L2 {
+	timing := sequencerTiming(l2, cfg)
+	if c.TicketTimeout >= timing.L2 {
 		// A composer that never answers costs every block that long.
-		return nil, nil, fmt.Errorf("%w: --%s %s must be below the L2 block time, %s", eez.ErrConfig, eez.ComposeTicketTimeoutFlag.Name, c.TicketTimeout, t.L2)
+		return nil, nil, fmt.Errorf("%w: --%s %s must be below the L2 block time, %s", eez.ErrConfig, eez.ComposeTicketTimeoutFlag.Name, c.TicketTimeout, timing.L2)
+	}
+	if err := timing.CheckTicketTimeout(c.TicketTimeout); err != nil {
+		logger.Warn("[eez] the ticket timeout can leave a rich Sync ticket no time", "event", "eez.sequencer.timing.ticket_timeout_over_compose_time",
+			"flags", "--"+eez.ComposeTicketTimeoutFlag.Name+", --"+eez.ComposeTimeFlag.Name, "err", err)
 	}
 	link, err := composeConfig(ctx, chainConfig, chain)
 	if err != nil {
