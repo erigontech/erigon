@@ -53,6 +53,7 @@ func TestComputeNextSyncCommittee_ZeroActiveValidators(t *testing.T) {
 
 			_, err := s.ComputeNextSyncCommittee()
 			require.ErrorIs(t, err, state.ErrNoActiveValidators)
+			require.ErrorIs(t, err, shuffling.ErrNoValidatorsToSelect)
 			require.ErrorContains(t, err, "cannot compute next sync committee")
 		})
 	}
