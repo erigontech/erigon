@@ -27,7 +27,25 @@ const (
 	Empty Kind = iota
 	Known
 	Custom
+	Unreadable
 )
+
+type Identity struct {
+	Hash common.Hash
+	Name string
+	Kind Kind
+}
+
+func New(hash common.Hash, name string) Identity {
+	return Identity{Hash: hash, Name: name, Kind: Resolve(hash, name)}
+}
+
+func (id Identity) PublicName() string {
+	if id.Kind == Known {
+		return id.Name
+	}
+	return ""
+}
 
 func Resolve(storedHash common.Hash, storedName string) Kind {
 	if storedHash == (common.Hash{}) {

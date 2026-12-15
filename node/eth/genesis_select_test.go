@@ -50,6 +50,25 @@ func startGenesis(t *testing.T, db kv.RwDB, config *ethconfig.Config) (*chain.Co
 	return setupGenesis(db, config, datadir.New(t.TempDir()), log.New(), nil)
 }
 
+func TestGenesisSpecWithoutBlockZero(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	stale := testGenesis(1337, 30_000_000)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteGenesisIfNotExist(tx, stale)
+	}))
+	selected := testGenesis(1338, 31_000_000)
+	_, first, err := startGenesis(t, db, &ethconfig.Config{Genesis: selected})
+	require.NoError(t, err)
+	require.Equal(t, selected.GasLimit, first.GasLimit())
+
+	restart := &ethconfig.Config{}
+	_, second, err := startGenesis(t, db, restart)
+	require.NoError(t, err)
+	require.Equal(t, first.Hash(), second.Hash())
+	require.NotNil(t, restart.Genesis)
+	require.Equal(t, selected.GasLimit, restart.Genesis.GasLimit)
+}
+
 // A restart with --override.genesis on a datadir initialised with another genesis
 // must fail, not run the stored chain under the new file's network id.
 func TestOverrideGenesisRestart(t *testing.T) {

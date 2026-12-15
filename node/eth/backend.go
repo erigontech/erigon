@@ -311,10 +311,10 @@ func New(
 		return nil, err
 	}
 	latestBlockBuiltStore := builder.NewLatestBlockBuiltStore()
-	var storedIdentity storedChainIdentity
+	var identity chainidentity.Identity
 
 	if err := rawChainDB.Update(context.Background(), func(tx kv.RwTx) (err error) {
-		storedIdentity, err = checkChainIdentity(tx, config)
+		identity, err = resolveChainIdentity(tx, config)
 		if err != nil {
 			return err
 		}
@@ -359,9 +359,6 @@ func New(
 		rawChainDB.Close()
 		return nil, err
 	}
-	if storedIdentity.Kind == chainidentity.Known && !config.ExplicitChain && downloaderCfg != nil {
-		downloaderCfg.ChainName = config.Snapshot.ChainName
-	}
 
 	ctx, ctxCancel := context.WithCancel(context.Background())
 
@@ -393,27 +390,21 @@ func New(
 		return nil, err
 	}
 
+	config.Snapshot.ChainName = identity.Name
 	chainConfig, genesis, err := setupGenesis(rawChainDB, config, dirs, logger, tracer)
 	if err != nil {
 		return nil, err
 	}
-	privateChain := storedIdentity.Kind != chainidentity.Known || storedIdentity.Name != config.Snapshot.ChainName
-	if storedIdentity.Kind == chainidentity.Empty {
-		privateChain = chainidentity.Resolve(genesis.Hash(), chainConfig.ChainName) != chainidentity.Known || chainConfig.ChainName != config.Snapshot.ChainName
+	if downloaderCfg != nil {
+		downloaderCfg.ChainName = identity.PublicName()
 	}
-	if privateChain {
+	if identity.Kind == chainidentity.Custom {
 		config.Snapshot.ChainName = ""
-		if downloaderCfg != nil {
-			privateDownloaderCfg := *downloaderCfg
-			privateDownloaderCfg.ChainName = ""
-			privateDownloaderCfg.WebSeedUrls = nil
-			downloaderCfg = &privateDownloaderCfg
-		}
 		if !config.CaplinConfig.IsDevnet() {
 			config.CaplinConfig.NetworkId = clparams.CustomNetwork
 		}
 	} else {
-		_, _, networkID, err := clparams.GetConfigsByNetworkName(config.Snapshot.ChainName)
+		_, _, networkID, err := clparams.GetConfigsByNetworkName(identity.Name)
 		if err == nil {
 			config.CaplinConfig.NetworkId = networkID
 		} else {
@@ -1214,47 +1205,44 @@ func (s *Ethereum) shutterBlockState(ctx context.Context) (shutter.BlockState, e
 func (s *Ethereum) ChainKV() kv.RwDB            { return s.chainDB }
 func (s *Ethereum) NetVersion() (uint64, error) { return s.networkID, nil }
 
-type storedChainIdentity struct {
-	Kind chainidentity.Kind
-	Name string
-}
-
-func checkChainIdentity(tx kv.Tx, config *ethconfig.Config) (storedChainIdentity, error) {
+func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Identity, error) {
 	storedHash, storedName, err := rawdb.ReadGenesisIdentity(tx)
 	if err != nil {
-		return storedChainIdentity{}, fmt.Errorf("cannot read chaindata; remove the chaindata directory and run again with --chain: %w", err)
+		return chainidentity.Identity{Kind: chainidentity.Unreadable}, fmt.Errorf("cannot read chaindata; remove the chaindata directory and run again with --chain: %w", err)
 	}
-	if storedHash == (common.Hash{}) {
-		return storedChainIdentity{Kind: chainidentity.Empty}, nil
-	}
-	identity := storedChainIdentity{Kind: chainidentity.Resolve(storedHash, storedName), Name: storedName}
-	if identity.Kind == chainidentity.Custom && !config.GenesisFromFile {
-		config.KeepStoredChainConfig = true
-	}
-	if config.GenesisFromFile {
-		suppliedHash, err := genesiswrite.GenesisHashWithOverrides(config.Genesis, config.OverrideOsakaTime, config.OverrideAmsterdamTime)
+	effective := config.Snapshot.ChainName
+	if storedHash == (common.Hash{}) || config.GenesisFromFile {
+		if config.Genesis == nil && !config.GenesisFromFile {
+			config.Genesis = chainspec.Mainnet.Genesis()
+		}
+		genesis := config.Genesis
+		if genesis == nil || genesis.Config == nil {
+			return chainidentity.Identity{}, types.ErrGenesisNoConfig
+		}
+		hash, err := genesiswrite.GenesisHashWithOverrides(genesis, config.OverrideOsakaTime, config.OverrideAmsterdamTime)
 		if err != nil {
-			return identity, err
+			return chainidentity.Identity{}, err
 		}
-		if suppliedHash != storedHash {
-			return identity, &genesiswrite.GenesisMismatchError{Stored: storedHash, New: suppliedHash}
+		if storedHash == (common.Hash{}) {
+			name := genesis.Config.ChainName
+			if !config.GenesisFromFile && effective != "" && effective != networkname.Dev {
+				name = effective
+			}
+			return chainidentity.New(hash, name), nil
 		}
-		if identity.Kind == chainidentity.Known && !config.ExplicitChain {
-			config.Snapshot.ChainName = storedName
+		if hash != storedHash {
+			return chainidentity.Identity{}, &genesiswrite.GenesisMismatchError{Stored: storedHash, New: hash}
 		}
-		return identity, nil
 	}
-	if identity.Kind == chainidentity.Known && !config.ExplicitChain && config.Snapshot.ChainName == "" {
-		config.Snapshot.ChainName = storedName
-	}
+	identity := chainidentity.New(storedHash, storedName)
 	switch identity.Kind {
 	case chainidentity.Known:
-		if storedName != config.Snapshot.ChainName {
-			return identity, fmt.Errorf("stored chain %q does not match effective chain %q", storedName, config.Snapshot.ChainName)
+		if storedName != effective && (config.ExplicitChain || !config.GenesisFromFile && effective != "") {
+			return identity, fmt.Errorf("stored chain %q does not match effective chain %q", storedName, effective)
 		}
 	case chainidentity.Custom:
-		if config.ExplicitChain && config.Snapshot.ChainName != networkname.Dev {
-			return identity, fmt.Errorf("explicit chain %q does not match custom genesis %x", config.Snapshot.ChainName, storedHash)
+		if config.ExplicitChain && effective != networkname.Dev {
+			return identity, fmt.Errorf("explicit chain %q does not match custom genesis %x", effective, storedHash)
 		}
 	}
 	return identity, nil
@@ -1286,27 +1274,27 @@ func setupGenesis(db kv.RwDB, config *ethconfig.Config, dirs datadir.Dirs, logge
 }
 
 // selectGenesis returns an explicit genesis for the writer to validate.
-// Otherwise, any stored genesis replaces config.Genesis. If block 0 exists,
-// this path returns nil so the writer uses the stored block.
+// Otherwise, a stored genesis replaces config.Genesis only if block 0 exists.
+// This path returns nil so the writer uses the stored block.
 func selectGenesis(tx kv.Tx, config *ethconfig.Config) (*types.Genesis, error) {
 	if config.GenesisFromFile {
 		return config.Genesis, nil
 	}
-	storedGenesis, err := rawdb.ReadGenesis(tx)
+	storedHash, err := rawdb.ReadCanonicalHash(tx, 0)
+	if err != nil {
+		return nil, err
+	}
+	if storedHash == (common.Hash{}) {
+		return config.Genesis, nil
+	}
+	storedGenesis, err := rawdb.ReadGenesis(tx) // fallback to db content
 	if err != nil {
 		return nil, err
 	}
 	if storedGenesis != nil {
 		config.Genesis = storedGenesis
 	}
-	storedHash, err := rawdb.ReadCanonicalHash(tx, 0)
-	if err != nil {
-		return nil, err
-	}
-	if storedHash != (common.Hash{}) { // fallback to db content
-		return nil, nil
-	}
-	return config.Genesis, nil
+	return nil, nil
 }
 
 func (s *Ethereum) NetPeerCount() (uint64, error) {

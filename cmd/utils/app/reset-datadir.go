@@ -10,7 +10,6 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/cmd/utils"
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -100,7 +99,7 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 	}
 	defer unlock()
 
-	storedIdentity, chainNameErr := getChainNameFromChainData(ctx, logger, dirs.Chaindata)
+	identity, chainNameErr := getChainNameFromChainData(ctx, logger, dirs.Chaindata)
 	if chainNameErr != nil {
 		logger.Warn("error getting chain name from chaindata", "err", chainNameErr)
 		if !errors.Is(chainNameErr, errChainDataMissing) {
@@ -108,28 +107,25 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 		}
 	}
 
-	chainName := cliCtx.String(utils.ChainFlag.Name)
-	chainFlagSet := isSetLineage(cliCtx, utils.ChainFlag.Name)
-	storedHash := storedIdentity.Hash
-	storedChainName := storedIdentity.Name
-	resolution := chainidentity.Resolve(storedHash, storedChainName)
-	if resolution == chainidentity.Custom {
-		return fmt.Errorf("chaindata contains a custom or unrecognized genesis %s for stored chain %q", storedHash, storedChainName)
+	if identity.Kind == chainidentity.Custom {
+		return fmt.Errorf("chaindata contains a custom or unrecognized genesis %s for stored chain %q", identity.Hash, identity.Name)
 	}
+	chainName := identity.PublicName()
 	// Check the lineage, we don't want to use the mainnet default, but due to how urfave/cli@v2
 	// works we shouldn't randomly re-add the chain flag in the current command context.
-	if chainFlagSet {
-		if resolution == chainidentity.Known && storedChainName != chainName {
-			return fmt.Errorf("chain name flag %q does not match stored chain %q", chainName, storedChainName)
+	if isSetLineage(cliCtx, utils.ChainFlag.Name) {
+		requested := cliCtx.String(utils.ChainFlag.Name)
+		if identity.Kind == chainidentity.Known && chainName != requested {
+			return fmt.Errorf("chain name flag %q does not match stored chain %q", requested, chainName)
 		}
+		chainName = requested
 		logger.Info("using chain name from flag", "chain", chainName)
 	} else {
-		if resolution == chainidentity.Empty {
+		if identity.Kind == chainidentity.Empty {
 			return errors.New(
 				"chain flag not set and chain name not found in chaindata. datadir is ready for sync, invalid, or requires chain flag to reset",
 			)
 		}
-		chainName = storedChainName
 		logger.Info("read chain name from config", "chain", chainName)
 	}
 
@@ -191,38 +187,34 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 	return
 }
 
-type chainDataIdentity struct {
-	Hash common.Hash
-	Name string
-}
-
-func getChainNameFromChainData(ctx context.Context, logger log.Logger, chainDataDir string) (chainDataIdentity, error) {
+func getChainNameFromChainData(ctx context.Context, logger log.Logger, chainDataDir string) (chainidentity.Identity, error) {
+	unreadable := chainidentity.Identity{Kind: chainidentity.Unreadable}
 	chainDataInfo, err := os.Lstat(chainDataDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return chainDataIdentity{}, fmt.Errorf("%w: %s", errChainDataMissing, chainDataDir)
+			return chainidentity.Identity{}, fmt.Errorf("%w: %s", errChainDataMissing, chainDataDir)
 		}
-		return chainDataIdentity{}, err
+		return unreadable, err
 	}
 	if chainDataInfo.Mode()&os.ModeSymlink != 0 {
 		chainDataInfo, err = os.Stat(chainDataDir)
 		if err != nil {
-			return chainDataIdentity{}, fmt.Errorf("stat chaindata target: %w", err)
+			return unreadable, fmt.Errorf("stat chaindata target: %w", err)
 		}
 	}
 	if !chainDataInfo.IsDir() {
-		return chainDataIdentity{}, fmt.Errorf("chaindata path is not a directory: %s", chainDataDir)
+		return unreadable, fmt.Errorf("chaindata path is not a directory: %s", chainDataDir)
 	}
 	databasePath := filepath.Join(chainDataDir, "mdbx.dat")
 	databaseInfo, err := os.Lstat(databasePath)
 	if os.IsNotExist(err) {
-		return chainDataIdentity{}, nil
+		return chainidentity.Identity{}, nil
 	} else if err != nil {
-		return chainDataIdentity{}, fmt.Errorf("stat chaindata database: %w", err)
+		return unreadable, fmt.Errorf("stat chaindata database: %w", err)
 	}
 	if databaseInfo.Mode()&os.ModeSymlink != 0 {
 		if _, err = os.Stat(databasePath); err != nil {
-			return chainDataIdentity{}, fmt.Errorf("stat chaindata database target: %w", err)
+			return unreadable, fmt.Errorf("stat chaindata database target: %w", err)
 		}
 	}
 	var db kv.RoDB
@@ -234,19 +226,21 @@ func getChainNameFromChainData(ctx context.Context, logger log.Logger, chainData
 		WithTableCfg(ChaindataSchemaForGenesis).
 		Open(ctx)
 	if err != nil {
-		err = fmt.Errorf("opening chaindata database: %w", err)
-		return chainDataIdentity{}, err
+		return unreadable, fmt.Errorf("opening chaindata database: %w", err)
 	}
 	defer db.Close()
 	// See tool.ChainConfigFromDB for another example, but that panics on errors.
-	var result chainDataIdentity
+	var result chainidentity.Identity
 	err = db.View(ctx, func(tx kv.Tx) error {
-		result.Hash, result.Name, err = rawdb.ReadGenesisIdentity(tx)
-		return err
+		hash, name, err := rawdb.ReadGenesisIdentity(tx)
+		if err != nil {
+			return err
+		}
+		result = chainidentity.New(hash, name)
+		return nil
 	})
 	if err != nil {
-		err = fmt.Errorf("reading chaindata db: %w", err)
-		return chainDataIdentity{}, err
+		return unreadable, fmt.Errorf("reading chaindata db: %w", err)
 	}
 	return result, nil
 }

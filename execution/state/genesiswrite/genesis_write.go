@@ -89,6 +89,9 @@ func CommitGenesisBlockWithOverride(db kv.RwDB, genesis *types.Genesis, chainNam
 		return nil, nil, err
 	}
 	defer tx.Rollback()
+	if genesis != nil && genesis.Config != nil {
+		chainName = genesis.Config.ChainName
+	}
 	c, b, err := WriteGenesisBlock(tx, genesis, chainName, overrideOsakaTime, overrideAmsterdamTime, keepStoredChainConfig, dirs, logger)
 	if err != nil {
 		return c, b, err
@@ -114,10 +117,6 @@ func configOrDefault(g *types.Genesis, chainName string, genesisHash common.Hash
 }
 
 func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, overrideOsakaTime, overrideAmsterdamTime *uint64, keepStoredChainConfig bool, dirs datadir.Dirs, logger log.Logger) (*chain.Config, *types.Block, error) {
-	if err := rawdb.WriteGenesisIfNotExist(tx, genesis); err != nil {
-		return nil, nil, err
-	}
-
 	if genesis != nil && genesis.Config == nil {
 		return chain.AllProtocolChanges, nil, types.ErrGenesisNoConfig
 	}
@@ -136,13 +135,24 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	if genesis == nil && (storedHash == common.Hash{}) {
 		logger.Info("Writing main-net genesis block")
 		genesis = chainspec.MainnetGenesisBlock()
+		chainName = chainspec.Mainnet.Name
 	}
 	if genesis != nil {
 		// Copy the struct, not just the config it points at: a named chain hands over the
 		// registered Genesis, and assigning the copied config back writes into it.
 		g := *genesis
 		g.Config = g.Config.Copy()
+		g.Config.ChainName = chainName
 		genesis = &g
+	}
+	if (storedHash == common.Hash{}) {
+		if err := rawdb.WriteGenesis(tx, genesis); err != nil {
+			return nil, nil, err
+		}
+	} else if err := rawdb.WriteGenesisIfNotExist(tx, genesis); err != nil {
+		return nil, nil, err
+	}
+	if genesis != nil {
 		applyConfigOverrides(genesis.Config, overrideOsakaTime, overrideAmsterdamTime)
 	}
 
@@ -182,6 +192,7 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	// singleton -- chain.AllProtocolChanges, or a chainspec's own *chain.Config -- so the
 	// overrides go onto a copy or they rewrite the schedule for every later reader.
 	newCfg := configOrDefault(genesis, chainName, storedHash).Copy()
+	newCfg.ChainName = chainName
 	applyConfigOverrides(newCfg, overrideOsakaTime, overrideAmsterdamTime)
 	storedCfg, storedErr := rawdb.ReadChainConfig(tx, storedHash)
 	if storedErr != nil {

@@ -99,7 +99,10 @@ func WriteGenesisIfNotExist(db kv.RwTx, g *types.Genesis) error {
 	if has {
 		return nil
 	}
+	return WriteGenesis(db, g)
+}
 
+func WriteGenesis(db kv.Putter, g *types.Genesis) error {
 	// Difficulty is required on read, and genesiswrite defaults it into the
 	// header only, so a spec without one would write a record it cannot read.
 	if g != nil && g.Difficulty == nil {

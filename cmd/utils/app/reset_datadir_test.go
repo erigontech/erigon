@@ -388,6 +388,37 @@ func TestResetUsesStoredChain(t *testing.T) {
 	}
 }
 
+func TestResetWithoutChainUsesStoredNameOnSharedGenesis(t *testing.T) {
+	require.Equal(t, chainspec.Mainnet.GenesisHash, chainspec.Bloatnet.GenesisHash)
+	for _, tc := range []struct {
+		name   string
+		public bool
+	}{
+		{"mainnet", true},
+		{"bloatnet", true},
+		{"private-shadow", false},
+		{"sepolia", false},
+		{"", false},
+	} {
+		resetCase(t, "stored_"+tc.name, func(t *testing.T, dirs datadir.Dirs) {
+			writeResetIdentity(t, dirs, tc.name, chainspec.Mainnet.GenesisHash)
+			if tc.public {
+				requireResetByChain(t, dirs, "", tc.name)
+			} else {
+				err := runSnapshotsReset(t, dirs, "")
+				require.Errorf(t, err, "reset accepted custom name %q", tc.name)
+				require.Regexp(t, "(?i)custom|genesis|unrecogni[sz]ed chain", strings.ReplaceAll(err.Error(), dirs.DataDir, ""))
+				requireNoReset(t, dirs, true)
+			}
+			for _, name := range []string{"mainnet", "bloatnet", "sepolia"} {
+				if !tc.public || name != tc.name {
+					require.Empty(t, snapcfg.GetToml(name), "unexpected reset manifest for %s", name)
+				}
+			}
+		})
+	}
+}
+
 func TestResetAcceptsMatchingChain(t *testing.T) {
 	for _, spec := range []chainspec.Spec{chainspec.Sepolia, chainspec.Mainnet, chainspec.Bloatnet} {
 		resetCase(t, spec.Name, func(t *testing.T, dirs datadir.Dirs) {

@@ -61,9 +61,9 @@ v5 (2026-12-15) replaces v4's rule "effective chain: `cfg.Snapshot.ChainName`, t
 
 Closes R1 (a same-hash `--override.genesis` stores the file's name, and the next plain start is refused), R2 (an empty datadir with the official sepolia file starts private, a restart starts public), S-C (`--networkid=87654321` alone gives private on the first start and mainnet on the second), S-D (a private chain on the mainnet hash, started with the mainnet file, becomes public on the next start).
 
-- [ ] `execution/chain/identity` returns the identity value; `eth.New` (`node/eth/backend.go`, `checkStoredChainIdentity` at `:1216` and the decision at `:400`) and `snapshots reset` (`cmd/utils/app/reset-datadir.go`) each resolve it once, by the rules of the Identity section.
-- [ ] The genesis writer stores the identity name (`genesiswrite.WriteGenesisBlock`, called at `backend.go:1272`).
-- [ ] Deleted: the name adoption at `backend.go:1242–1248`, the second private decision at `:400–402`, the downloader name repair at `:362–363`. The private-chain clears at `:404–412` give way to consumers that read the public name (tasks 2b and 2c may keep a clear until they land).
+- [x] `execution/chain/identity` returns the identity value; `eth.New` (`node/eth/backend.go`, `checkStoredChainIdentity` at `:1216` and the decision at `:400`) and `snapshots reset` (`cmd/utils/app/reset-datadir.go`) each resolve it once, by the rules of the Identity section.
+- [x] The genesis writer stores the identity name (`genesiswrite.WriteGenesisBlock`, called at `backend.go:1272`).
+- [x] Deleted: the name adoption at `backend.go:1242–1248`, the second private decision at `:400–402`, the downloader name repair at `:362–363`. The private-chain clears at `:404–412` give way to consumers that read the public name (tasks 2b and 2c may keep a clear until they land).
 - Entry points: `eth.New` through `engineapitester.InitialiseEngineApiTester` (`EngineApiTesterInitArgs.NoGenesisCommit`, `DownloaderCfg`) and the helpers of `node/eth/start_identity_test.go`; `snapshots reset` through `cmd/utils/app/reset_datadir_test.go`. The datadir is kept between two starts in one test.
 - Rows (first start, then a second start with the same flags, then reset without `--chain`; each must give the expected identity in the stored config and in the public name):
   - mainnet datadir + bloatnet file: mainnet; bloatnet datadir + mainnet file: bloatnet; bloatnet datadir + bloatnet file: bloatnet; each with `--keep.stored.chain.config` on and off;
