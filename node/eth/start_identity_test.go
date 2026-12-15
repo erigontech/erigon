@@ -30,6 +30,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -37,6 +38,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
+	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
@@ -71,6 +73,7 @@ import (
 	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/p2p"
 	"github.com/erigontech/erigon/p2p/enode"
+	ethproto "github.com/erigontech/erigon/p2p/protocols/eth"
 )
 
 func isolatedStart(t *testing.T, name string, run func(*testing.T)) string {
@@ -1493,10 +1496,463 @@ func TestStartUsesStoredSpecWithoutCanonicalGenesis(t *testing.T) {
 		db.Close()
 
 		cfg := diskConfig(dirs)
+		cfg.Snapshot.ChainName = chainspec.Sepolia.Name
+		cfg.ExplicitChain = true
 		cfg.Genesis = chainspec.Mainnet.Genesis()
 		restarted, err := startFromDisk(t, cfg, nil)
 		require.NoError(t, err)
 		checkGenesis(t, restarted, chainspec.Sepolia.GenesisHash, chainspec.Sepolia.Genesis())
 		require.Equal(t, chainspec.Sepolia.Name, cfg.Snapshot.ChainName)
 	})
+}
+
+func TestMissingConfigKeepsGenesisOverridePrivate(t *testing.T) {
+	for _, keep := range []bool{false, true} {
+		t.Run(fmt.Sprintf("keep=%t", keep), func(t *testing.T) {
+			seq := identitySequence{file: chainspec.Hoodi.Genesis(), hash: chainspec.Hoodi.GenesisHash, keep: keep}
+			path := isolatedStart(t, "first", func(t *testing.T) {
+				dirs := datadir.New(os.Getenv("ERIGON_START_IDENTITY_DIR"))
+				hash := seedIdentity(t, dirs, namedGenesis(chainspec.Hoodi, ""), 0)
+				require.Equal(t, seq.hash, hash)
+				db := identityDB(t, dirs)
+				err := db.Update(t.Context(), func(tx kv.RwTx) error {
+					return tx.Delete(kv.ConfigTable, hash[:])
+				})
+				db.Close()
+				require.NoError(t, err)
+				genesisFileFlag(t, dirs, seq.file)
+				seq.start(t, dirs)
+			})
+			isolatedStartIn(t, "restart", path, func(t *testing.T) {
+				seq.start(t, datadir.Open(os.Getenv("ERIGON_START_IDENTITY_DIR")))
+			})
+		})
+	}
+}
+
+func offlineELTree(t *testing.T, label string) string {
+	t.Helper()
+	key, _, ok := strings.Cut(chainspec.Mainnet.DNSNetwork, "@")
+	require.True(t, ok)
+	domain := label + "..localhost."
+	_, err := new(dns.Msg).SetQuestion(domain, dns.TypeTXT).Pack()
+	require.Error(t, err, "the discovery TXT query must not be transmissible")
+	return key + "@" + domain
+}
+
+func localELDefaults(t *testing.T, withDNS bool) {
+	t.Helper()
+	for _, name := range []string{"mainnet", "sepolia", "bloatnet"} {
+		spec, err := chainspec.ChainSpecByName(name)
+		require.NoError(t, err)
+		spec.Bootnodes = make([]string, len(spec.Bootnodes))
+		for i := range spec.Bootnodes {
+			spec.Bootnodes[i] = loopbackBootnodes(t)[0]
+		}
+		if withDNS && spec.DNSNetwork != "" {
+			spec.DNSNetwork = offlineELTree(t, spec.Name)
+		} else {
+			spec.DNSNetwork = ""
+		}
+		chainspec.RegisterChainSpec(spec.Name, spec)
+	}
+	static := chainspec.StaticPeerURLsOfChain("sepolia")
+	require.NotEmpty(t, static)
+	for i := range static {
+		static[i] = loopbackBootnodes(t)[0]
+	}
+}
+
+func startEL(t *testing.T, seed, file *types.Genesis, args ...string) (*eth.Ethereum, *p2p.Server) {
+	t.Helper()
+	dirs := datadir.New(t.TempDir())
+	var hash common.Hash
+	if seed != nil {
+		hash = seedIdentity(t, dirs, seed, 0)
+	}
+	if file != nil {
+		args = append(args, genesisFileFlag(t, dirs, file))
+		if seed == nil {
+			var err error
+			hash, err = genesiswrite.GenesisHashWithOverrides(file, nil, nil)
+			require.NoError(t, err)
+		}
+	}
+	nc := &nodecfg.Config{
+		Dirs: dirs, MdbxDBSizeLimit: datasize.GB,
+		P2P: p2p.Config{ListenAddr: "127.0.0.1:0", MaxPeers: 12, MaxPendingPeers: 12, DiscoveryV5: true, ProtocolVersion: []uint{direct.ETH69}},
+	}
+	nc.Http.JWTSecretPath = filepath.Join(dirs.DataDir, "jwt.hex")
+	nc.Http.AuthRpcHTTPListenAddress = "127.0.0.1"
+	cfg := diskConfig(dirs)
+	var dl *downloadercfg.Cfg
+	cmd := cli.Command{
+		Flags: []cli.Flag{
+			&utils.ChainFlag, &utils.NetworkIdFlag, &utils.OverrideGenesisFlag, &utils.KeepStoredChainConfigFlag,
+			&utils.BootnodesFlag, &utils.StaticPeersFlag, &utils.DNSDiscoveryFlag, &utils.NetrestrictFlag,
+			&utils.ExternalConsensusFlag, &utils.TxPoolDisableFlag, &utils.NoDownloaderFlag, &utils.DownloaderAddrFlag,
+		},
+		Action: func(ctx context.Context, c *cli.Command) error {
+			utils.SetP2PConfig(c, &nc.P2P, nc.NodeName(), dirs.DataDir, log.New())
+			dl = utils.SetEthConfig(ctx, c, nc, cfg, log.New())
+			return nil
+		},
+	}
+	argv := []string{"erigon", "--netrestrict=127.0.0.0/8", "--externalcl", "--txpool.disable", "--no-downloader", "--downloader.api.addr=127.0.0.1:1"}
+	require.NoError(t, cmd.Run(t.Context(), append(argv, args...)))
+	stack, err := node.New(t.Context(), nc, log.New())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, stack.Close()) })
+	backend, err := eth.New(t.Context(), stack, cfg, dl, log.New(), nil)
+	require.NoError(t, err)
+	require.NoError(t, backend.Init(stack, cfg))
+	require.NoError(t, stack.Start())
+	if hash != (common.Hash{}) {
+		require.Equal(t, hash, backend.GenesisBlock().Hash())
+	}
+	info, err := backend.NodesInfo(1)
+	require.NoError(t, err)
+	require.Len(t, info.NodesInfo, 1)
+	srv := backend.LocalP2PServerForTest()
+	require.NotNil(t, srv)
+	require.Equal(t, info.NodesInfo[0].Enode, srv.Self().URLv4())
+	require.False(t, srv.NoDial)
+	require.Positive(t, srv.MaxPeers)
+	require.NotNil(t, srv.DiscV5())
+	require.Positive(t, srv.Self().TCP())
+	require.Positive(t, srv.Self().UDP())
+	require.NotEmpty(t, srv.Protocols)
+	return backend, srv
+}
+
+func checkELNetworkID(t *testing.T, backend *eth.Ethereum, want uint64) {
+	t.Helper()
+	id, err := backend.NetVersion()
+	require.NoError(t, err)
+	proto := backend.LocalP2PServerForTest().Protocols[0]
+	require.EqualValues(t, direct.ETH69, proto.Version)
+	local, remote := p2p.MsgPipe()
+	done := make(chan *p2p.PeerError, 1)
+	go func() {
+		defer local.Close()
+		done <- proto.Run(p2p.NewPeer(enode.ID{1}, [64]byte{1}, "probe", nil, false), local)
+	}()
+	msg, err := remote.ReadMsg()
+	require.NoError(t, remote.Close())
+	peerErr := <-done
+	require.NoErrorf(t, err, "sentry ended the handshake before Status: %v", peerErr)
+	defer msg.Release()
+	require.EqualValues(t, ethproto.StatusMsg, msg.Code)
+	var status ethproto.StatusPacket69
+	require.NoError(t, msg.Decode(&status))
+	require.Equal(t, backend.GenesisBlock().Hash(), status.Genesis)
+	if id != want || status.NetworkID != want {
+		t.Errorf("NetVersion=%d, sentry ETH/69 Status.NetworkID=%d, want both %d", id, status.NetworkID, want)
+	}
+}
+
+func TestELKnownChainDialsItsBootnode(t *testing.T) {
+	for _, spec := range []chainspec.Spec{chainspec.Mainnet, chainspec.Sepolia} {
+		isolatedStart(t, spec.Name, func(t *testing.T) {
+			localELDefaults(t, false)
+			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			defer listener.Close()
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			addr := listener.Addr().(*net.TCPAddr)
+			spec.Bootnodes = []string{enode.NewV4(&key.PublicKey, addr.IP, addr.Port, 1).URLv4()}
+			spec.DNSNetwork = ""
+			chainspec.RegisterChainSpec(spec.Name, spec)
+			var seed *types.Genesis
+			var args []string
+			if spec.Name == "sepolia" {
+				seed = spec.Genesis()
+				args = []string{"--chain=sepolia", "--networkid=1"}
+			}
+			backend, srv := startEL(t, seed, nil, args...)
+			require.Equal(t, spec.GenesisHash, backend.GenesisBlock().Hash())
+			require.NoError(t, listener.SetDeadline(time.Now().Add(10*time.Second)))
+			conn, err := listener.AcceptTCP()
+			require.NoError(t, err, "no TCP dial to %s bootnode %s", spec.Name, addr)
+			require.NoError(t, conn.Close())
+			checkELDiscovery(t, srv, spec.Bootnodes, chainspec.StaticPeerURLsOfChain(spec.Name), nil)
+			checkELNetworkID(t, backend, 1)
+		})
+	}
+}
+
+var elCustomIDs = []struct {
+	name string
+	id   uint64
+}{
+	{"mainnet", 1337},
+	{"lab", 1<<32 + 19},
+}
+
+func TestELCustomRestartUsesStoredChainID(t *testing.T) {
+	for _, tc := range elCustomIDs {
+		isolatedStart(t, fmt.Sprint(tc.id), func(t *testing.T) {
+			localELDefaults(t, false)
+			g := privateGenesis(tc.name, tc.id)
+			g.Config.ChainID = uint256.NewInt(tc.id)
+			backend, _ := startEL(t, g, nil)
+			require.Equal(t, g.Config.ChainID, backend.ChainConfig().ChainID)
+			checkELNetworkID(t, backend, tc.id)
+		})
+	}
+}
+
+func TestELCustomGenesisFileUsesChainID(t *testing.T) {
+	for _, tc := range elCustomIDs {
+		isolatedStart(t, fmt.Sprint(tc.id), func(t *testing.T) {
+			localELDefaults(t, false)
+			g := privateGenesis(tc.name, tc.id)
+			g.Config.ChainID = uint256.NewInt(tc.id)
+			backend, _ := startEL(t, nil, g)
+			require.Equal(t, g.Config.ChainID, backend.ChainConfig().ChainID)
+			checkELNetworkID(t, backend, tc.id)
+		})
+	}
+}
+
+func TestELKnownGenesisFileUsesSpecNetworkID(t *testing.T) {
+	for _, tc := range []struct {
+		stored, file *chainspec.Spec
+		want         uint64
+	}{
+		{&chainspec.Bloatnet, &chainspec.Bloatnet, 12159},
+		{nil, &chainspec.Bloatnet, 12159},
+		{&chainspec.Bloatnet, &chainspec.Mainnet, 12159},
+		{&chainspec.Mainnet, &chainspec.Bloatnet, 1},
+		{&chainspec.Sepolia, &chainspec.Sepolia, 987654321},
+	} {
+		name := "fresh"
+		var seed *types.Genesis
+		if tc.stored != nil {
+			name, seed = tc.stored.Name, tc.stored.Genesis()
+		}
+		isolatedStart(t, name+"_with_"+tc.file.Name, func(t *testing.T) {
+			localELDefaults(t, false)
+			if name == "sepolia" {
+				spec, err := chainspec.ChainSpecByName(name)
+				require.NoError(t, err)
+				spec.NetworkID = tc.want
+				chainspec.RegisterChainSpec(spec.Name, spec)
+			}
+			backend, _ := startEL(t, seed, tc.file.Genesis())
+			checkELNetworkID(t, backend, tc.want)
+		})
+	}
+}
+
+func TestELExplicitNetworkIDWins(t *testing.T) {
+	g := privateGenesis("mainnet", 9821)
+	g.Config.ChainID = uint256.NewInt(702)
+	bloatnet := chainspec.Bloatnet.Genesis()
+	for _, tc := range []struct {
+		name       string
+		seed, file *types.Genesis
+		id         uint64
+	}{
+		{"bloatnet", bloatnet, bloatnet, 5},
+		{"bloatnet_default_value", bloatnet, bloatnet, 1},
+		{"custom_restart", g, nil, 1},
+		{"custom_file", nil, g, 1<<32 + 23},
+	} {
+		isolatedStart(t, tc.name, func(t *testing.T) {
+			localELDefaults(t, false)
+			backend, _ := startEL(t, tc.seed, tc.file, fmt.Sprintf("--networkid=%d", tc.id))
+			checkELNetworkID(t, backend, tc.id)
+		})
+	}
+}
+
+func checkELDiscovery(t *testing.T, srv *p2p.Server, boot, static, trees []string) {
+	t.Helper()
+	for _, set := range []struct {
+		name  string
+		nodes []*enode.Node
+		want  []string
+	}{
+		{"bootnodes v4", srv.BootstrapNodes, boot},
+		{"bootnodes v5", srv.BootstrapNodesV5, boot},
+		{"static peers", srv.StaticNodes, static},
+	} {
+		if len(set.nodes) != len(set.want) {
+			t.Errorf("sentry %s count=%d, want %d", set.name, len(set.nodes), len(set.want))
+			continue
+		}
+		for i, n := range set.nodes {
+			assert.Equalf(t, set.want[i], n.URLv4(), "sentry %s[%d]", set.name, i)
+		}
+	}
+	if len(boot) == 0 {
+		if nodes := srv.DiscV5().AllNodes(); len(nodes) != 0 {
+			t.Errorf("discv5 routing table has %d nodes, want 0", len(nodes))
+		}
+	}
+	if !slices.Equal(srv.DiscoveryDNS, trees) {
+		t.Errorf("sentry DNS=%q, want %q", srv.DiscoveryDNS, trees)
+	}
+	for _, proto := range srv.Protocols {
+		if active := proto.DialCandidates != nil; active != (len(trees) != 0) {
+			t.Errorf("%s/%d DNS iterator active=%t, want %t", proto.Name, proto.Version, active, !active)
+		}
+	}
+}
+
+func TestELCustomDropsImplicitDiscovery(t *testing.T) {
+	g := privateGenesis("mainnet", 942)
+	lab := privateGenesis("lab", 527)
+	lab.Config.ChainID = uint256.NewInt(7321)
+	for _, tc := range []struct {
+		name       string
+		seed, file *types.Genesis
+		args       []string
+	}{
+		{"restart", g, nil, nil},
+		{"file", nil, g, nil},
+		{"private_name_public_hash", namedGenesis(chainspec.Mainnet, "shadow"), nil, nil},
+		{"unregistered", lab, nil, nil},
+		{"unnamed_file", nil, privateGenesis("", 378), nil},
+		{"sepolia_defaults", g, nil, []string{"--networkid=11155111"}},
+		{"sepolia_defaults_file", nil, g, []string{"--networkid=11155111"}},
+	} {
+		isolatedStart(t, tc.name, func(t *testing.T) {
+			localELDefaults(t, true)
+			backend, srv := startEL(t, tc.seed, tc.file, tc.args...)
+			if tc.seed == g || tc.file == g {
+				require.NotEqual(t, chainspec.Mainnet.GenesisHash, backend.GenesisBlock().Hash())
+				require.Equal(t, "mainnet", backend.ChainConfig().ChainName)
+				require.Equal(t, uint256.NewInt(1), backend.ChainConfig().ChainID)
+			}
+			checkELDiscovery(t, srv, nil, nil, nil)
+		})
+	}
+}
+
+func TestELCustomKeepsOnlyExplicitDiscovery(t *testing.T) {
+	for _, flag := range []string{"bootnodes", "staticpeers", "discovery.dns"} {
+		for _, mode := range []string{"restart", "file", "same_as_default"} {
+			isolatedStart(t, flag+"_"+mode, func(t *testing.T) {
+				localELDefaults(t, true)
+				seed := privateGenesis("mainnet", 942)
+				var file *types.Genesis
+				var args []string
+				values := map[string][]string{
+					"bootnodes":     loopbackBootnodes(t),
+					"staticpeers":   loopbackBootnodes(t),
+					"discovery.dns": {offlineELTree(t, "first")},
+				}
+				switch mode {
+				case "file":
+					seed, file = nil, seed
+					values["bootnodes"] = append(values["bootnodes"], loopbackBootnodes(t)...)
+					values["staticpeers"] = append(values["staticpeers"], loopbackBootnodes(t)...)
+					values["discovery.dns"] = append(values["discovery.dns"], offlineELTree(t, "second"))
+				case "same_as_default":
+					args = append(args, "--networkid=11155111")
+					spec, err := chainspec.ChainSpecByName("sepolia")
+					require.NoError(t, err)
+					values["bootnodes"] = spec.Bootnodes
+					values["staticpeers"] = chainspec.StaticPeerURLsOfChain(spec.Name)
+					values["discovery.dns"] = []string{spec.DNSNetwork}
+				}
+				want := map[string][]string{flag: slices.Clone(values[flag])}
+				args = append(args, "--"+flag+"="+strings.Join(want[flag], ","))
+				_, srv := startEL(t, seed, file, args...)
+				checkELDiscovery(t, srv, want["bootnodes"], want["staticpeers"], want["discovery.dns"])
+			})
+		}
+	}
+}
+
+func TestELCombinedDiscoveryFlagsOverrideDefaults(t *testing.T) {
+	for _, name := range []string{"custom", "sepolia"} {
+		isolatedStart(t, name, func(t *testing.T) {
+			localELDefaults(t, true)
+			g := privateGenesis("mainnet", 942)
+			if name == "sepolia" {
+				g = chainspec.Sepolia.Genesis()
+			}
+			boot, static := loopbackBootnodes(t), loopbackBootnodes(t)
+			trees := []string{offlineELTree(t, name+"-one"), offlineELTree(t, name+"-two")}
+			_, srv := startEL(t, g, g, "--networkid=11155111", "--bootnodes="+boot[0],
+				"--staticpeers="+static[0], "--discovery.dns="+strings.Join(trees, ","))
+			checkELDiscovery(t, srv, boot, static, trees)
+		})
+	}
+}
+
+func TestELKnownKeepsDiscoveryDefaults(t *testing.T) {
+	for _, name := range []string{"mainnet", "sepolia"} {
+		isolatedStart(t, name, func(t *testing.T) {
+			localELDefaults(t, true)
+			spec, err := chainspec.ChainSpecByName(name)
+			require.NoError(t, err)
+			var args []string
+			if name == "sepolia" {
+				args = []string{"--chain=sepolia"}
+			}
+			backend, srv := startEL(t, nil, nil, args...)
+			require.Equal(t, spec.GenesisHash, backend.GenesisBlock().Hash())
+			checkELDiscovery(t, srv, spec.Bootnodes, chainspec.StaticPeerURLsOfChain(name), []string{spec.DNSNetwork})
+			checkELNetworkID(t, backend, spec.Config.ChainID.Uint64())
+		})
+	}
+}
+
+func TestELKnownDiscoveryFollowsStoredIdentityWithFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"bloatnet", nil},
+		{"sepolia", nil},
+		{"sepolia", []string{"--networkid=1"}},
+	} {
+		isolatedStart(t, tc.name+strings.Join(tc.args, ""), func(t *testing.T) {
+			localELDefaults(t, true)
+			spec, err := chainspec.ChainSpecByName(tc.name)
+			require.NoError(t, err)
+			boot := slices.Clone(spec.Bootnodes)
+			static := slices.Clone(chainspec.StaticPeerURLsOfChain(tc.name))
+			var trees []string
+			if spec.DNSNetwork != "" {
+				trees = []string{spec.DNSNetwork}
+			}
+			_, srv := startEL(t, spec.Genesis(), spec.Genesis(), tc.args...)
+			checkELDiscovery(t, srv, boot, static, trees)
+		})
+	}
+}
+
+func TestUnnamedInitUsesOnlyMatchingExplicitChain(t *testing.T) {
+	spec := chainspec.Sepolia
+	seed := namedGenesis(spec, "")
+	identitySequence{seed: seed, hash: spec.GenesisHash}.run(t, "implicit")
+	identitySequence{
+		seed: seed, hash: spec.GenesisHash, chain: spec.Name, stored: spec.Name, public: spec.Name,
+	}.run(t, "explicit")
+}
+
+func TestStoredSpecChecksDefaultOnEveryStart(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := identityDB(t, dirs)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteGenesisIfNotExist(tx, chainspec.Sepolia.Genesis())
+	}))
+	db.Close()
+
+	for _, attempt := range []string{"first", "restart"} {
+		t.Run(attempt, func(t *testing.T) {
+			cfg := diskConfig(dirs)
+			cfg.Genesis = chainspec.Mainnet.Genesis()
+			_, err := startFromDisk(t, cfg, nil)
+			require.ErrorContains(t, err, "stored chain")
+			require.ErrorContains(t, err, chainspec.Sepolia.Name)
+			require.ErrorContains(t, err, chainspec.Mainnet.Name)
+		})
+	}
 }

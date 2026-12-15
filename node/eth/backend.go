@@ -367,7 +367,6 @@ func New(
 		sentryCtx:                 ctx,
 		sentryCancel:              ctxCancel,
 		config:                    config,
-		networkID:                 config.NetworkID,
 		etherbase:                 config.Builder.Etherbase,
 		blockBuilderNotifyNewTxns: make(chan struct{}, 1),
 		sealCancel:                make(chan struct{}),
@@ -396,6 +395,21 @@ func New(
 		return nil, err
 	}
 	config.Snapshot.ChainName = identity.PublicName()
+	if !config.ExplicitNetworkID {
+		if identity.Kind == chainidentity.Known {
+			spec, err := chainspec.ChainSpecByName(identity.Name)
+			if err != nil {
+				return nil, err
+			}
+			config.NetworkID = spec.NetworkIDOrChainID()
+		} else {
+			if chainConfig.ChainID == nil || !chainConfig.ChainID.IsUint64() || chainConfig.ChainID.IsZero() {
+				return nil, fmt.Errorf("chain ID %v cannot be used as a network ID, set --networkid", chainConfig.ChainID)
+			}
+			config.NetworkID = chainConfig.ChainID.Uint64()
+		}
+	}
+	backend.networkID = config.NetworkID
 	if downloaderCfg != nil {
 		local := *downloaderCfg
 		local.ChainName = config.Snapshot.ChainName
@@ -485,7 +499,26 @@ func New(
 		return nil, err
 	}
 
+	discoveryChain := identity.PublicName()
+	if _, known := chainspec.NetworkNameByID[config.NetworkID]; config.ExplicitNetworkID && !config.ExplicitChain && !known {
+		discoveryChain = ""
+	}
 	p2pConfig := stack.Config().P2P
+	if p2pConfig.ImplicitBootnodes {
+		p2pConfig.BootstrapNodes = nil
+	}
+	if p2pConfig.ImplicitBootnodesV5 {
+		p2pConfig.BootstrapNodesV5 = nil
+	}
+	if p2pConfig.ImplicitStaticPeers || p2pConfig.StaticNodes == nil {
+		p2pConfig.StaticNodes, err = enode.ParseNodesFromURLs(chainspec.StaticPeerURLsOfChain(discoveryChain))
+		if err != nil {
+			return nil, fmt.Errorf("parse static peers: %w", err)
+		}
+	}
+	if config.ImplicitDNSDiscovery {
+		config.EthDiscoveryURLs = nil
+	}
 
 	// Sentry component: owns the P2P stack (servers, direct sentry clients, or
 	// external gRPC connections per --sentry.api.addr). The Provider's Configure +
@@ -502,7 +535,7 @@ func New(
 		Genesis:          genesis,
 		BlockReader:      blockReader,
 		EthDiscoveryURLs: backend.config.EthDiscoveryURLs,
-		ChainName:        config.Snapshot.ChainName,
+		ChainName:        discoveryChain,
 		NodesDir:         stack.Config().Dirs.Nodes,
 		Events:           backend.notifications.Events,
 		Logger:           logger,
@@ -1239,7 +1272,7 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 		}
 	}
 	effective := config.Snapshot.ChainName
-	if !config.ExplicitChain && (saved != nil || config.GenesisFromFile || effective == "") {
+	if !config.ExplicitChain && (config.GenesisFromFile || effective == "") {
 		return identity, nil
 	}
 	switch identity.Kind {
@@ -1248,9 +1281,16 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 			return identity, fmt.Errorf("stored chain %q does not match effective chain %q", identity.Name, effective)
 		}
 	case chainidentity.Custom:
-		if config.ExplicitChain && effective != networkname.Dev {
-			return identity, fmt.Errorf("explicit chain %q does not match custom genesis %x", effective, identity.Hash)
+		if !config.ExplicitChain || effective == networkname.Dev {
+			return identity, nil
 		}
+		if identity.Name == "" {
+			named := chainidentity.New(identity.Hash, effective)
+			if named.Kind == chainidentity.Known {
+				return named, nil
+			}
+		}
+		return identity, fmt.Errorf("explicit chain %q does not match custom genesis %x", effective, identity.Hash)
 	}
 	return identity, nil
 }

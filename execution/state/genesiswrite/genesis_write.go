@@ -90,8 +90,14 @@ func CommitGenesisBlockWithOverride(db kv.RwDB, genesis *types.Genesis, chainNam
 		return nil, nil, err
 	}
 	defer tx.Rollback()
-	if genesis != nil && genesis.Config != nil {
-		chainName = genesis.Config.ChainName
+	if genesis != nil && genesis.Config != nil && genesis.Config.ChainName != chainName {
+		hash, err := rawdb.ReadCanonicalHash(tx, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		if hash == (common.Hash{}) {
+			chainName = genesis.Config.ChainName
+		}
 	}
 	c, b, err := WriteGenesisBlock(tx, genesis, chainName, overrideOsakaTime, overrideAmsterdamTime, keepStoredChainConfig, dirs, logger)
 	if err != nil {
@@ -214,14 +220,14 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		newCfg = storedCfg.Copy()
 		applyConfigOverrides(newCfg, overrideOsakaTime, overrideAmsterdamTime)
 	}
-	if storedCfg != nil && (storedCfg.ChainName != "" || chainName == "") {
+	if storedCfg != nil && storedCfg.ChainName != "" {
 		spec, err := chainspec.ChainSpecByName(storedCfg.ChainName)
 		unnamedInit := genesis != nil && chainName == "" && newCfg.ChainName == ""
 		if !unnamedInit || err != nil || spec.GenesisHash == storedHash {
 			newCfg.ChainName = storedCfg.ChainName
 		}
-	} else if chainidentity.Resolve(storedHash, chainName) == chainidentity.Known {
-		newCfg.ChainName = chainName
+	} else {
+		newCfg.ChainName = chainidentity.New(storedHash, chainName).PublicName()
 	}
 	if genesis != nil {
 		genesis.Config = newCfg

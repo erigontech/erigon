@@ -1307,3 +1307,42 @@ func TestCommitGenesisBlockRestoresSpecWithStoredName(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestWrongPublicNameCannotFillUnnamedGenesis(t *testing.T) {
+	for _, keep := range []bool{true, false} {
+		dirs := datadir.New(t.TempDir())
+		db := temporaltest.NewTestDB(t, dirs)
+		g := *chainspec.Hoodi.Genesis()
+		g.Config = g.Config.Copy()
+		g.Config.ChainName = ""
+		_, block, err := genesiswrite.CommitGenesisBlock(db, &g, "", dirs, log.New())
+		require.NoError(t, err)
+		require.Equal(t, chainspec.Hoodi.GenesisHash, block.Hash())
+		require.NotEqual(t, chainspec.Sepolia.GenesisHash, block.Hash())
+		require.Empty(t, readStoredChainConfig(t, db).ChainName)
+
+		g.Config.ChainName = networkname.Sepolia
+		_, _, err = genesiswrite.CommitGenesisBlockWithOverride(db, &g, networkname.Sepolia, nil, nil, keep, dirs, log.New())
+		require.NoError(t, err)
+		require.Empty(t, readStoredChainConfig(t, db).ChainName, "Hoodi block 0, keep=%t", keep)
+	}
+}
+
+func TestCommitGenesisBlockNamesStoredGenesisByArgument(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	spec := chainspec.Sepolia
+	g := *spec.Genesis()
+	g.Config = g.Config.Copy()
+	g.Config.ChainName = ""
+	_, _, err := genesiswrite.CommitGenesisBlock(db, &g, "", dirs, log.New())
+	require.NoError(t, err)
+
+	_, _, err = genesiswrite.CommitGenesisBlock(db, spec.Genesis(), "", dirs, log.New())
+	require.NoError(t, err)
+	require.Empty(t, readStoredChainConfig(t, db).ChainName)
+
+	_, _, err = genesiswrite.CommitGenesisBlock(db, &g, spec.Name, dirs, log.New())
+	require.NoError(t, err)
+	require.Equal(t, spec.Name, readStoredChainConfig(t, db).ChainName)
+}

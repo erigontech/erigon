@@ -43,6 +43,13 @@ import (
 	"github.com/erigontech/erigon/txnprovider/shutter"
 )
 
+func (s *Ethereum) LocalP2PServerForTest() *p2p.Server {
+	if s.sentryProvider == nil || len(s.sentryProvider.Servers) == 0 {
+		return nil
+	}
+	return s.sentryProvider.Servers[0].GetP2PServer()
+}
+
 func TestShutterBlockStateUsesExecutionProgress(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {

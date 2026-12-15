@@ -776,6 +776,9 @@ func SetToml(networkName string, toml []byte, local bool) error {
 func GetToml(networkName string) []byte {
 	registry.mu.RLock()
 	defer registry.mu.RUnlock()
+	if len(registry.data[networkName].Items) == 0 {
+		return nil
+	}
 	return registry.raw[networkName]
 }
 

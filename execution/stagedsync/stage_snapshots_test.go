@@ -938,6 +938,27 @@ func TestSnapshotStageWithoutLoadedManifestDoesNotSaveHashes(t *testing.T) {
 	})
 }
 
+func TestSnapshotStageDoesNotPinEmptyTOML(t *testing.T) {
+	withSnapshotRegistry(t, func(t *testing.T) {
+		spec := chainspec.Hoodi
+		dirs := datadir.New(t.TempDir())
+		source := filepath.Join(t.TempDir(), "hoodi.toml")
+		t.Setenv(snapcfg.RemotePreverifiedEnvKey, source)
+		require.NoError(t, os.WriteFile(source, []byte("\n"), 0o600))
+		require.NoError(t, downloadercfg.LoadSnapshotsHashes(t.Context(), dirs, spec.Name, ""))
+		d := &manifestDownloader{}
+		runManifestStage(t, newManifestStage(t, dirs, ethconfig.BlocksFreezing{ChainName: spec.Name}, spec.Config.Copy(), d))
+		require.Empty(t, d.requests)
+		checkNoManifest(t, dirs)
+
+		require.NoError(t, os.WriteFile(source, blockManifest(100, 42).toml(), 0o600))
+		require.NoError(t, downloadercfg.LoadSnapshotsHashes(t.Context(), dirs, spec.Name, ""))
+		cfg, known := snapcfg.KnownCfg(spec.Name)
+		require.True(t, known)
+		require.Equal(t, uint64(99_999), cfg.ExpectBlocks, "restart with local=%t", cfg.Local)
+	})
+}
+
 func TestSnapshotStageReaderSelectsManifestInSyncSnapshots(t *testing.T) {
 	withSnapshotRegistry(t, func(t *testing.T) {
 		mainnet := blockManifest(100, 1000)

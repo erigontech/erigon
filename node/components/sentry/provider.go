@@ -311,16 +311,19 @@ func (p *Provider) startSharedP2PServer(cfg *p2p.Config, chainBootnodes []string
 		return errors.New("sentry provider: no GrpcServers to back with a shared p2p.Server")
 	}
 
-	// Chain-specific bootnodes — only seeded when the caller hasn't supplied
-	// any (matches the legacy makeP2PServer behaviour). An explicit empty
-	// slice from --bootnodes= is preserved.
-	if cfg.BootstrapNodes == nil && len(chainBootnodes) > 0 {
+	// Seed each missing bootnode list from the chain spec. Preserve an
+	// explicit empty slice from --bootnodes=.
+	if (cfg.BootstrapNodes == nil || cfg.BootstrapNodesV5 == nil) && len(chainBootnodes) > 0 {
 		bootstrapNodes, err := enode.ParseNodesFromURLs(chainBootnodes)
 		if err != nil {
 			return fmt.Errorf("sentry provider: parse chain bootnodes: %w", err)
 		}
-		cfg.BootstrapNodes = bootstrapNodes
-		cfg.BootstrapNodesV5 = bootstrapNodes
+		if cfg.BootstrapNodes == nil {
+			cfg.BootstrapNodes = bootstrapNodes
+		}
+		if cfg.BootstrapNodesV5 == nil {
+			cfg.BootstrapNodesV5 = bootstrapNodes
+		}
 	}
 
 	// Apply DNS discovery to each Protocol's DialCandidates, then merge.

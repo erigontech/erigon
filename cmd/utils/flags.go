@@ -1582,6 +1582,9 @@ func SetP2PConfig(ctx *cli.Command, cfg *p2p.Config, nodeName, datadir string, l
 	setNodeKey(ctx, cfg, datadir)
 	setNAT(ctx, cfg)
 	setListenAddress(ctx, cfg)
+	cfg.ImplicitBootnodes = !ctx.IsSet(BootnodesFlag.Name) && cfg.BootstrapNodes == nil
+	cfg.ImplicitBootnodesV5 = !ctx.IsSet(BootnodesFlag.Name) && cfg.BootstrapNodesV5 == nil
+	cfg.ImplicitStaticPeers = !ctx.IsSet(StaticPeersFlag.Name)
 	setBootstrapNodes(ctx, cfg)
 	setBootstrapNodesV5(ctx, cfg)
 	setStaticPeers(ctx, cfg)
@@ -2166,7 +2169,8 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	}
 
 	chain := resolveChainName(ctx)
-	if ctx.IsSet(NetworkIdFlag.Name) {
+	cfg.ExplicitNetworkID = ctx.IsSet(NetworkIdFlag.Name)
+	if cfg.ExplicitNetworkID {
 		cfg.NetworkID = ctx.Uint64(NetworkIdFlag.Name)
 	} else if chain != networkname.Dev {
 		spec, err := chainspec.ChainSpecByName(chain)
@@ -2175,11 +2179,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 			return
 		}
 		// Use custom NetworkID from spec if set, otherwise use ChainID
-		if spec.NetworkID != 0 {
-			cfg.NetworkID = spec.NetworkID
-		} else {
-			cfg.NetworkID = spec.Config.ChainID.Uint64()
-		}
+		cfg.NetworkID = spec.NetworkIDOrChainID()
 	}
 
 	cfg.Dirs = nodeConfig.Dirs
@@ -2284,6 +2284,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	if ctx.IsSet(RPCGlobalTxFeeCapFlag.Name) {
 		cfg.RPCTxFeeCap = ctx.Float64(RPCGlobalTxFeeCapFlag.Name)
 	}
+	cfg.ImplicitDNSDiscovery = !ctx.IsSet(DNSDiscoveryFlag.Name) && !ctx.Bool(NoDiscoverFlag.Name) && cfg.EthDiscoveryURLs == nil
 	if ctx.Bool(NoDiscoverFlag.Name) {
 		cfg.EthDiscoveryURLs = []string{}
 	} else if ctx.IsSet(DNSDiscoveryFlag.Name) {
