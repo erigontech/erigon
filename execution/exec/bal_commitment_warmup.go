@@ -143,7 +143,7 @@ func warmBALCommitment(ctx context.Context, db kv.RoDB, keys [][]byte, workers i
 	factoryErrs := make(chan error, workers)
 	warmuper := commitment.NewWarmuper(ctx, commitment.WarmupConfig{
 		Enabled:    true,
-		CtxFactory: balCommitmentContextFactory(db, cacheStats, func(err error) { factoryErrs <- err }),
+		CtxFactory: balCommitmentContextFactory(db, cacheStats, func(err error) { factoryErrs <- err }, nil),
 		NumWorkers: workers,
 		MaxDepth:   commitment.WarmupMaxDepth,
 		LogPrefix:  "BAL",
@@ -199,7 +199,7 @@ func warmBALCommitment(ctx context.Context, db kv.RoDB, keys [][]byte, workers i
 	return err
 }
 
-func balCommitmentContextFactory(db kv.RoDB, cacheStats *balCommitmentCacheStats, onErr func(error)) commitment.TrieContextFactory {
+func balCommitmentContextFactory(db kv.RoDB, cacheStats *balCommitmentCacheStats, onErr func(error), seen *seenKeySet) commitment.TrieContextFactory {
 	return func(workerCtx context.Context) (commitment.PatriciaContext, func()) {
 		tx, err := db.BeginRo(kv.WithNonBlockingAcquire(workerCtx)) //nolint:gocritic // The returned cleanup owns Rollback.
 		if err != nil {
@@ -216,11 +216,15 @@ func balCommitmentContextFactory(db kv.RoDB, cacheStats *balCommitmentCacheStats
 		if provider, ok := txTemporal.AggTx().(branchcache.BranchCacheProvider); ok {
 			cache = provider.BranchCache()
 		}
-		return &balCommitmentContext{
+		c := &balCommitmentContext{
 			tx:         txTemporal,
 			cache:      cache,
 			cacheStats: cacheStats,
-		}, tx.Rollback
+		}
+		if seen != nil {
+			return &branchPrefetchContext{balCommitmentContext: c, seen: seen}, tx.Rollback
+		}
+		return c, tx.Rollback
 	}
 }
 
@@ -265,20 +269,10 @@ func (c *branchPrefetchContext) PrefetchLeaf(hashedKey, accountAddr, storageAddr
 }
 
 func StartBranchPrefetch(ctx context.Context, db kv.RoDB, workers int) *commitment.Warmuper {
-	baseFactory := balCommitmentContextFactory(db, new(balCommitmentCacheStats), func(error) {})
 	seen := &seenKeySet{m: make(map[string]struct{})}
 	prefetch := commitment.NewWarmuper(ctx, commitment.WarmupConfig{
-		Enabled: true,
-		CtxFactory: func(workerCtx context.Context) (commitment.PatriciaContext, func()) {
-			trieCtx, cleanup := baseFactory(workerCtx)
-			if trieCtx == nil {
-				return nil, cleanup
-			}
-			return &branchPrefetchContext{
-				balCommitmentContext: trieCtx.(*balCommitmentContext),
-				seen:                 seen,
-			}, cleanup
-		},
+		Enabled:    true,
+		CtxFactory: balCommitmentContextFactory(db, new(balCommitmentCacheStats), func(error) {}, seen),
 		NumWorkers: workers,
 		MaxDepth:   commitment.WarmupMaxDepth,
 		LogPrefix:  "prefetch",
