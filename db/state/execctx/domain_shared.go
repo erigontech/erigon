@@ -2092,7 +2092,6 @@ func (sd *SharedDomains) DomainDelPrefix(domain kv.Domain, roTx kv.TemporalTx, p
 			return errors.New("DomainDelPrefix: a storage wipe needs the commitment touches collected in the domains")
 		}
 		sd.wipedStorage[string(prefix)] = txNum
-		sd.sdCtx.GetUpdates().UntouchStorage(string(prefix))
 		sd.DeleteStorageSubtree(prefix)
 	}
 
@@ -2163,6 +2162,13 @@ func (sd *SharedDomains) ComputeCommitment(ctx context.Context, tx kv.TemporalTx
 	}
 	if sd.sdCtx.HasFeed() && sd.wipesStorage() {
 		return nil, errors.New("ComputeCommitment: a commitment feed does not carry in-memory storage wipes")
+	}
+	if len(sd.wipedStorage) > 0 {
+		// A wiped slot that is not in memory was touched outside of a write; its stored value must not return to the root.
+		sd.sdCtx.GetUpdates().UntouchStorage(func(k string) bool {
+			_, _, inMem := sd.mem.GetLatest(kv.StorageDomain, common.ToBytesZeroCopy(k))
+			return !inMem && sd.StorageWiped(common.ToBytesZeroCopy(k))
+		})
 	}
 	return sd.sdCtx.ComputeCommitment(ctx, tx, saveStateAfter, blockNum, txNum, logPrefix, onProgress)
 }
