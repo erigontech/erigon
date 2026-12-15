@@ -1142,11 +1142,6 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 	// invalidation, and identify the first downloader.
 	d.lock.Lock()
 	defer d.lock.Unlock()
-	defer func() {
-		if err == nil && snapshotTorrent.Ok && snapshotTorrent.Value.Info() == nil {
-			err = checkSnapshotFilePath(d.snapDir(), d.filePathForName(name))
-		}
-	}()
 	t, ok, err := d.getExistingSnapshotTorrent(name, preverifiedInfoHash)
 	if err != nil {
 		// If a torrent for this name is already loaded with a different infohash, keep the
@@ -1163,8 +1158,9 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 				"name", name,
 				"existing_infohash", existingT.InfoHash().HexString(),
 				"preverified_infohash", preverifiedInfoHash.HexString())
-			snapshotTorrent.Set(existingT)
-			err = nil
+			if err = d.checkUnopenedSnapshotPath(existingT, name); err == nil {
+				snapshotTorrent.Set(existingT)
+			}
 			return
 		}
 		return
@@ -1179,11 +1175,20 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 		}
 		panicif.False(isNew)
 		t = addedTorrent.Value
+	} else if err = d.checkUnopenedSnapshotPath(t, name); err != nil {
+		return
 	}
 	g.MakeMapIfNil(&d.downloads)
 	firstDownloader = !g.MapInsert(d.downloads, t, struct{}{}).Ok
 	snapshotTorrent.Set(t)
 	return
+}
+
+func (d *Downloader) checkUnopenedSnapshotPath(t *torrent.Torrent, name string) error {
+	if t.Info() != nil {
+		return nil
+	}
+	return checkSnapshotFilePath(d.snapDir(), d.filePathForName(name))
 }
 
 func (d *Downloader) addTorrentForPreverifiedSnapshot(
