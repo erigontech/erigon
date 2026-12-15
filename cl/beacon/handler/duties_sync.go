@@ -53,13 +53,17 @@ func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*bea
 
 	// compute the sync committee period
 	period := epoch / a.beaconChainCfg.EpochsPerSyncCommitteePeriod
-	if period > a.ethClock.GetCurrentEpoch()/a.beaconChainCfg.EpochsPerSyncCommitteePeriod+1 {
+	currentEpoch := a.ethClock.GetCurrentEpoch()
+	if period > currentEpoch/a.beaconChainCfg.EpochsPerSyncCommitteePeriod+1 {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("sync duties: epoch %d is too far in the future", epoch))
 	}
 
 	var idxsStr []string
 	if err := readJSONBody(w, r, maxValidatorListRequestSize, &idxsStr); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("could not decode request body: %w. request body is required", err))
+	}
+	if err := a.requireSyncCommittee(currentEpoch); err != nil {
+		return nil, err
 	}
 	if err := a.requireSyncCommittee(epoch); err != nil {
 		return nil, err
