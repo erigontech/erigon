@@ -19,7 +19,7 @@ on:
         description: "true when the PR touches docs/site/**"
         value: ${{ jobs.check.outputs.docs_site }}
       pq:
-        description: "true when the PR touches cl/crypto/pq/**, its workflow or the lint config"
+        description: "true when the PR touches cl/crypto/pq/**, its workflow, Makefile, root go.mod or lint config"
         value: ${{ jobs.check.outputs.pq }}
 
 permissions:
@@ -61,7 +61,7 @@ jobs:
           else
             echo "docs_site=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "$files" | grep -qE '^(cl/crypto/pq/|\.github/workflows/test-cl-crypto-pq\.yml$|\.golangci\.yml$|golangci-lint\.(mod|sum)$)'; then
+          if echo "$files" | grep -qE '^(cl/crypto/pq/|\.github/workflows/test-cl-crypto-pq\.yml$|Makefile$|go\.mod$|\.golangci\.yml$|golangci-lint\.(mod|sum)$)'; then
             echo "pq=true" >> "$GITHUB_OUTPUT"
           else
             echo "pq=false" >> "$GITHUB_OUTPUT"

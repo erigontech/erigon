@@ -3,11 +3,6 @@ on:
   workflow_dispatch:
   workflow_call:
 
-defaults:
-  run:
-    shell: bash
-    working-directory: cl/crypto/pq
-
 permissions:
   contents: read
 
@@ -15,9 +10,6 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      GOEXPERIMENT: jsonv2
-      CGO_ENABLED: '1'
 
     steps:
       - uses: actions/checkout@v7
@@ -26,21 +18,9 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version-file: cl/crypto/pq/go.mod
+          go-version-file: go.mod
           cache-dependency-path: |
             cl/crypto/pq/go.sum
             golangci-lint.sum
 
-      - name: Derive the lint config without ruleguard
-        working-directory: .
-        run: yq '.linters.settings.gocritic.enabled-checks -= ["ruleguard"] | del(.linters.settings.gocritic.settings.ruleguard)' .golangci.yml > .golangci-pq.yml
-
-      - run: go mod tidy -diff
-
-      - run: go test ./...
-
-      - run: go test -tags leanvm ./...
-
-      - run: go tool -modfile=../../../golangci-lint.mod golangci-lint run --config ../../../.golangci-pq.yml ./...
-
-      - run: go tool -modfile=../../../golangci-lint.mod golangci-lint run --config ../../../.golangci-pq.yml --build-tags leanvm ./...
+      - run: make test-cl-crypto-pq
