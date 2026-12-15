@@ -928,17 +928,24 @@ func TestPublishedBlockWakeOverflowFallsBackToTicker(t *testing.T) {
 	})
 }
 
-func TestGossipBlocksWaitingForParentAreBounded(t *testing.T) {
-	const proposers = 2 * maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+type signOrphanFunc func(slot, proposer uint64, parent byte) *cltypes.SignedBeaconBlock
+
+// newGossipOrphanFixture adds validators 1..proposers, each with its own key. signOrphan signs a block of slot for
+// proposer whose parent is unknown. expect makes proposer the expected proposer of slot in the head state's lookahead;
+// the fixture's own validator 0 is the expected proposer of every other slot.
+func newGossipOrphanFixture(t *testing.T, proposers int) (service *blockService, template *cltypes.SignedBeaconBlock, signOrphan signOrphanFunc, expect func(slot, proposer uint64)) {
+	t.Helper()
 	api, template, fcu, _, _ := newGloasGossipValidationFixture(t, nil)
-	service := api.(*blockService)
+	service = api.(*blockService)
 	cfg := service.beaconCfg
-	privateKey, err := bls.GenerateKey()
-	require.NoError(t, err)
-	var publicKey [48]byte
-	copy(publicKey[:], bls.CompressPublicKey(privateKey.PublicKey()))
 	headState := fcu.StateAtBlockRootVal[template.Block.ParentRoot]
-	for range proposers {
+	keys := make([]*bls.PrivateKey, proposers+1)
+	for i := 1; i <= proposers; i++ {
+		privateKey, err := bls.GenerateKey()
+		require.NoError(t, err)
+		keys[i] = privateKey
+		var publicKey [48]byte
+		copy(publicKey[:], bls.CompressPublicKey(privateKey.PublicKey()))
 		validator := solid.NewValidator()
 		validator.SetPublicKey(publicKey)
 		validator.SetExitEpoch(cfg.FarFutureEpoch)
@@ -948,26 +955,67 @@ func TestGossipBlocksWaitingForParentAreBounded(t *testing.T) {
 	require.NoError(t, service.syncedData.OnHeadState(headState))
 	domain, err := headState.GetDomain(cfg.DomainBeaconProposer, template.Block.Slot/cfg.SlotsPerEpoch)
 	require.NoError(t, err)
+	signOrphan = func(slot, proposer uint64, parent byte) *cltypes.SignedBeaconBlock {
+		block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+		block.Block.Slot = slot
+		block.Block.ProposerIndex = proposer
+		block.Block.ParentRoot = common.Hash{0xff, byte(proposer), parent}
+		signingRoot, err := fork.ComputeSigningRoot(block.Block, domain)
+		require.NoError(t, err)
+		copy(block.Signature[:], keys[proposer].Sign(signingRoot[:]).Bytes())
+		return block
+	}
+	expect = func(slot, proposer uint64) {
+		headState.GetProposerLookahead().Set(int(slot-headState.Slot()), proposer)
+		require.NoError(t, service.syncedData.OnHeadState(headState))
+	}
+	return service, template, signOrphan, expect
+}
 
-	// Validator 0 belongs to the fixture.
+func requireOrphanIgnored(t *testing.T, err error) {
+	t.Helper()
+	require.ErrorIs(t, err, ErrIgnore)
+	require.ErrorContains(t, err, "parent header not found")
+}
+
+func isScheduled(t *testing.T, service *blockService, block *cltypes.SignedBeaconBlock) bool {
+	t.Helper()
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	_, ok := service.blocksScheduledForLaterExecution.Load(root)
+	return ok
+}
+
+// fillGossipQueue queues maxQueuedGossipBlocks orphans of slot from proposers 1.., oldest first.
+func fillGossipQueue(t *testing.T, service *blockService, slot uint64, signOrphan signOrphanFunc) []*cltypes.SignedBeaconBlock {
+	t.Helper()
+	var queued []*cltypes.SignedBeaconBlock
+	for proposer := uint64(1); proposer <= maxQueuedGossipBlocks/maxQueuedGossipBlocksPerProposer; proposer++ {
+		for parent := range maxQueuedGossipBlocksPerProposer {
+			block := signOrphan(slot, proposer, byte(parent))
+			requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, block))
+			queued = append(queued, block)
+		}
+	}
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+	return queued
+}
+
+func TestGossipBlocksWaitingForParentAreBounded(t *testing.T) {
+	const proposers = 2 * maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	service, template, signOrphan, _ := newGossipOrphanFixture(t, proposers)
+
 	sendOrphans := func(firstProposer, lastProposer int) {
 		const perProposer = 2 * maxQueuedGossipBlocksPerProposer
 		errs := make([]error, (lastProposer-firstProposer+1)*perProposer)
 		var wg sync.WaitGroup
 		for i := range errs {
-			block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
-			block.Block.Slot = template.Block.Slot
-			block.Block.ProposerIndex = uint64(firstProposer + i/perProposer)
-			block.Block.ParentRoot = common.Hash{0xff, byte(i)}
-			signingRoot, err := fork.ComputeSigningRoot(block.Block, domain)
-			require.NoError(t, err)
-			copy(block.Signature[:], privateKey.Sign(signingRoot[:]).Bytes())
+			block := signOrphan(template.Block.Slot, uint64(firstProposer+i/perProposer), byte(i))
 			wg.Go(func() { errs[i] = service.ProcessMessage(t.Context(), nil, block) })
 		}
 		wg.Wait()
 		for _, err := range errs {
-			require.ErrorIs(t, err, ErrIgnore)
-			require.ErrorContains(t, err, "parent header not found")
+			requireOrphanIgnored(t, err)
 		}
 	}
 
@@ -987,4 +1035,103 @@ func TestGossipBlocksWaitingForParentAreBounded(t *testing.T) {
 	require.Zero(t, scheduledBlockCount(t, service))
 	sendOrphans(1, 1)
 	require.Equal(t, maxQueuedGossipBlocksPerProposer, scheduledBlockCount(t, service), "expired blocks must free their place")
+}
+
+func TestGossipQueueAdmissionIsSerialized(t *testing.T) {
+	service, template, _, _ := newGossipOrphanFixture(t, 0)
+	cfg := service.beaconCfg
+	const rounds = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	for round := range uint64(rounds) {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range 128 {
+			block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+			block.Block.Slot = template.Block.Slot
+			block.Block.ProposerIndex = 1000 + round
+			block.Block.ParentRoot = common.Hash{0xfe, byte(round), byte(i)}
+			wg.Go(func() {
+				<-start
+				service.queueGossipBlock(block, false)
+			})
+		}
+		close(start)
+		wg.Wait()
+		require.Equal(t, int(round+1)*maxQueuedGossipBlocksPerProposer, scheduledBlockCount(t, service))
+	}
+}
+
+func TestFullGossipQueueGivesPlaceToLookaheadProposer(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	service, template, signOrphan, expect := newGossipOrphanFixture(t, proposers+2)
+	slot := template.Block.Slot
+	expect(slot+1, proposers+1)
+	queued := fillGossipQueue(t, service, slot, signOrphan)
+
+	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, queued[len(queued)-1]))
+	unexpected := signOrphan(slot, proposers+2, 0)
+	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, unexpected))
+	require.False(t, isScheduled(t, service, unexpected), "a full queue must not take a block of a proposer that is not expected")
+	for _, block := range queued {
+		require.True(t, isScheduled(t, service, block), "a repeated or unexpected block must not evict another one")
+	}
+
+	expected := signOrphan(slot+1, proposers+1, 0)
+	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, expected))
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+	require.True(t, isScheduled(t, service, expected), "a full queue must take a block of the proposer in the head state's lookahead")
+	require.False(t, isScheduled(t, service, queued[0]), "the oldest block without priority must give its place")
+
+	for i := range 200 {
+		requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, signOrphan(slot, uint64(1+i%proposers), byte(2+i))))
+	}
+	require.True(t, isScheduled(t, service, expected), "blocks without priority must not evict a block with priority")
+}
+
+func TestFullGossipQueueGivesPlaceToExpectedProposerOfUnverifiedParentPayload(t *testing.T) {
+	service, child, signOrphan, _ := newGossipOrphanFixture(t, maxQueuedGossipBlocks/maxQueuedGossipBlocksPerProposer)
+	queued := fillGossipQueue(t, service, child.Block.Slot, signOrphan)
+
+	require.ErrorContains(t, service.ProcessMessage(t.Context(), nil, child), "parent payload is not verified")
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+	require.True(t, isScheduled(t, service, child), "a full queue must take a block of the expected proposer")
+	require.False(t, isScheduled(t, service, queued[0]))
+}
+
+func TestFullGossipQueueWithoutBlockToEvictDropsExpectedProposer(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks/maxQueuedGossipBlocksPerProposer + 1
+	service, template, signOrphan, expect := newGossipOrphanFixture(t, proposers)
+	for proposer := uint64(1); proposer <= proposers; proposer++ {
+		expect(template.Block.Slot+proposer, proposer)
+	}
+	for proposer := uint64(1); proposer < proposers; proposer++ {
+		for parent := range maxQueuedGossipBlocksPerProposer {
+			requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, signOrphan(template.Block.Slot+proposer, proposer, byte(parent))))
+		}
+	}
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+
+	last := signOrphan(template.Block.Slot+proposers, proposers, 0)
+	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, last))
+	require.False(t, isScheduled(t, service, last))
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+}
+
+func TestGossipQueueLimitCountsOnlyGossipBlocks(t *testing.T) {
+	service, template, signOrphan, _ := newGossipOrphanFixture(t, 1)
+	for i := range maxQueuedGossipBlocks {
+		service.ScheduleBlockForLaterProcessing(signOrphan(template.Block.Slot, 1, byte(i+1)))
+	}
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+
+	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, signOrphan(template.Block.Slot, 1, 0)))
+	require.Equal(t, maxQueuedGossipBlocks+1, scheduledBlockCount(t, service))
+}
+
+func TestGossipBlockOfUnexpectedProposerIsNotQueuedForParentPayload(t *testing.T) {
+	api, child, fcu, parentRoot, _ := newGloasGossipValidationFixture(t, nil)
+	service := api.(*blockService)
+	fcu.StateAtBlockRootVal[parentRoot].GetProposerLookahead().Set(1, 7)
+
+	require.ErrorContains(t, service.ProcessMessage(t.Context(), nil, child), "parent payload is not verified")
+	require.Zero(t, scheduledBlockCount(t, service))
 }

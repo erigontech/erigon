@@ -1906,7 +1906,7 @@ func TestBlockServiceRevalidatesP2PAfterReservationRelease(t *testing.T) {
 	resultCh := make(chan result, 1)
 	go func() {
 		scheduled := false
-		err := service.(*blockService).validateFirstGossip(t.Context(), child, func() { scheduled = true }, true)
+		err := service.(*blockService).validateFirstGossip(t.Context(), child, func(bool) { scheduled = true }, true)
 		resultCh <- result{err: err, scheduled: scheduled}
 	}()
 	select {
@@ -1992,7 +1992,7 @@ func TestBlockServiceGossipIgnoresInvalidatedFullParentPayload(t *testing.T) {
 	service, child, fcu, parentRoot, _ := newGloasGossipValidationFixture(t, nil)
 	fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusInvalidated
 	scheduled := false
-	err := service.(*blockService).validateFirstGossip(t.Context(), child, func() { scheduled = true }, false)
+	err := service.(*blockService).validateFirstGossip(t.Context(), child, func(bool) { scheduled = true }, false)
 	require.ErrorIs(t, err, ErrIgnore)
 	require.True(t, scheduled)
 }
@@ -2005,7 +2005,7 @@ func TestBlockServiceGossipIgnoresUnavailableParentState(t *testing.T) {
 	}
 	scheduled := false
 
-	err := service.(*blockService).validateFirstGossip(t.Context(), child, func() { scheduled = true }, false)
+	err := service.(*blockService).validateFirstGossip(t.Context(), child, func(bool) { scheduled = true }, false)
 	require.ErrorIs(t, err, ErrIgnore)
 	require.True(t, scheduled)
 }

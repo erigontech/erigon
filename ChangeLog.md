@@ -28,7 +28,7 @@
 
 ### Security
 
-- caplin: limit the gossip blocks that wait for a missing parent to 32, and to 4 per proposer. Before, one validator key could fill memory with such blocks, each kept for up to 30 seconds (#27093).
+- caplin: limit the gossip blocks that wait for a missing parent or parent payload to 32, and to 2 per proposer. When the limit is reached, a block of the expected proposer replaces the oldest other one. Before, one validator key could fill memory with such blocks, each kept for up to 30 seconds (#27840).
 
 # Erigon v3.9.0 — TBD
 
