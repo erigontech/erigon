@@ -475,15 +475,23 @@ func TestResumedBatch(t *testing.T) {
 
 // TestResumedRoundTrip: a batch posted again with two entries appended that
 // move the root away and back has its stale entries skipped and settles the
-// appended ones alone, resumed at the Sync block it leaves as it is. Derived
-// one L1 block at a time, whether or not L1 finalized the first post before
-// the second is read, it rebuilds nothing, and the next batch follows it.
+// appended ones alone, resumed at the Sync block it leaves as it is, whether
+// that block carries a transaction or none. Derived one L1 block at a time,
+// whether or not L1 finalized the first post before the second is read, it
+// rebuilds nothing, and the next batch follows it.
 func TestResumedRoundTrip(t *testing.T) {
+	t.Run("sync block with a transaction", func(t *testing.T) { testResumedRoundTrip(t, true) })
+	t.Run("empty sync block", func(t *testing.T) { testResumedRoundTrip(t, false) })
+}
+
+func testResumedRoundTrip(t *testing.T, syncTx bool) {
 	c := derivertest.NewComposer(t)
-	b := c.Compose(nil,
-		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}},
-		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 2)}},
-	)
+	first := derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}}
+	syncBlock := derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{}}
+	if syncTx {
+		syncBlock.Txs = [][]byte{c.Transfer(bob, 2)}
+	}
+	b := c.Compose(nil, first, syncBlock)
 	c.Post(derivertest.Posting{Batch: b})
 	hop := func(from, to common.Hash) protocol.ExecutionEntry {
 		return protocol.ExecutionEntry{RollupUpdates: []protocol.RollupUpdate{{RollupID: 1, EtherDelta: new(big.Int), CurrentRoot: from, NewRoot: to}}}

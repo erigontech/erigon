@@ -133,12 +133,12 @@ func ResumeTxs(localHash, settled common.Hash, existing, newContent [][]byte) ([
 var ErrResume = errors.New("resumed Sync block matches neither the entry nor the settled state")
 
 // ResumeNativeTxs is ResumeTxs under the rule sets of type 0x45, where the
-// gas limit of a native transaction depends on its position. The local block is the
-// settled one when it ends with newContent, gas limits aside; otherwise it
-// must be the block the settlement starts from, and newContent is appended
-// to it.
+// gas limit of a native transaction depends on its position. The local block
+// is the settled one when its hash is the settled state, and then ends with
+// newContent, gas limits aside; otherwise it must be the block the
+// settlement starts from, and newContent is appended to it.
 func ResumeNativeTxs(localHash common.Hash, s *protocol.Settlement, existing, newContent [][]byte) ([][]byte, bool, error) {
-	if len(newContent) > 0 && localHash == s.FinalState {
+	if localHash == s.FinalState {
 		start := len(existing) - len(newContent)
 		if start < 0 {
 			return nil, false, fmt.Errorf("%w: settled suffix of %d transactions in a block of %d", ErrResume, len(newContent), len(existing))
