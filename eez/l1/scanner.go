@@ -114,8 +114,12 @@ type ScannedBatch struct {
 	// L1Time and L1MixDigest are the timestamp and mixHash of the L1 block.
 	L1Time      uint64
 	L1MixDigest common.Hash
-	TxHash      common.Hash
-	TxIndex     uint64
+	// L1Parent is the parent of the L1 block for a live rollup0 batch, the
+	// parent its proof binds and its native transactions name; zero for a
+	// timeless one.
+	L1Parent common.Hash
+	TxHash   common.Hash
+	TxIndex  uint64
 	// Input is the posting transaction's input.
 	Input []byte
 	// BlobHashes are the versioned hashes of the posting transaction's
@@ -310,11 +314,16 @@ func (s *Scanner) scanBlock(ctx context.Context, k blockKey, logs []*types.Log) 
 		if err != nil {
 			return nil, err
 		}
+		var parent common.Hash
+		if !s.rollupX && p.Batch.BlockNumber == protocol.LiveBlockNumber {
+			parent = h.ParentHash
+		}
 		out = append(out, ScannedBatch{
 			L1Block:     k.number,
 			L1BlockHash: k.hash,
 			L1Time:      h.Time,
 			L1MixDigest: h.MixDigest,
+			L1Parent:    parent,
 			TxHash:      txHashes[i],
 			TxIndex:     p.TxIndex,
 			Input:       inputs[i],
