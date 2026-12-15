@@ -1645,9 +1645,8 @@ func snapshotFilePath(opts storage.FilePathMakerOpts) string {
 }
 
 func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Info, infoHash metainfo.Hash) (storage.TorrentImpl, error) {
-	files := info.UpvertedFiles()
-	for i := range files {
-		p := filepath.Join(s.dir, snapshotFilePath(storage.FilePathMakerOpts{Info: info, File: &files[i]}))
+	for f := range info.UpvertedFilesIter() {
+		p := filepath.Join(s.dir, snapshotFilePath(storage.FilePathMakerOpts{Info: info, File: &f}))
 		if filepath.Clean(p) == filepath.Clean(s.dir) && !info.IsDir() {
 			p = filepath.Join(s.dir, infoHash.HexString())
 		}
