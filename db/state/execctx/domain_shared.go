@@ -857,7 +857,7 @@ func (sd *SharedDomains) DiffsetHashes(tx kv.Tx, blockNumber uint64) ([]common.H
 
 // Unwind drops [txNumUnwindTo, ∞)
 func (sd *SharedDomains) Unwind(txNumUnwindTo uint64, changeset *[kv.DomainLen][]kv.DomainEntryDiff) {
-	if sd.wipedStorage != nil {
+	if sd.wipesStorage() {
 		panic("assert: SharedDomains.Unwind with in-memory storage wipes enabled")
 	}
 	sd.mem.Unwind(txNumUnwindTo, changeset)
@@ -2058,9 +2058,14 @@ func (sd *SharedDomains) StorageWiped(k []byte) bool {
 
 var errWipedStorage = errors.New("SharedDomains: storage wiped in memory cannot be persisted")
 
-// wipesStorage reports whether sd or its parent wipes storage in memory, so the state of sd must not be persisted.
+// wipesStorage reports whether sd or an ancestor wipes storage in memory, so the state of sd must not be persisted.
 func (sd *SharedDomains) wipesStorage() bool {
-	return sd.wipedStorage != nil || sd.parent != nil && sd.parent.wipedStorage != nil
+	for s := sd; s != nil; s = s.parent {
+		if s.wipedStorage != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // DeleteStorageSubtree makes the next commitment drop the storage subtree of address. Only commitment that collects
