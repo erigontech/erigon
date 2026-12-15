@@ -1851,6 +1851,52 @@ func TestHandShakeBsc70(t *testing.T) {
 	assert.Equal(uint64(100), reply2.TD.Uint64())
 }
 
+func TestHandShakeBscEth68UpgradeStatus(t *testing.T) {
+	t.Parallel()
+	const chapelNetworkID = 97
+	ourStatus := createDummyStatusData(chapelNetworkID, common.HexToHash("0x111"), big.NewInt(100), common.HexToHash("0xabc"), 1, 100)
+	peerStatus := createDummyStatusData(chapelNetworkID, common.HexToHash("0x222"), big.NewInt(100), common.HexToHash("0xabc"), 1, 100)
+	statusData, err := rlp.EncodeToBytes(encodeStatusPacket(peerStatus, direct.ETH68))
+	require.NoError(t, err)
+	extension, err := (&eth.UpgradeStatusExtension{}).Encode()
+	require.NoError(t, err)
+	upgradeData, err := rlp.EncodeToBytes(&eth.UpgradeStatusPacket{Extension: extension})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name      string
+		afterPeer []p2p.Msg
+		wantErr   *p2p.PeerErrorCode
+	}{
+		{name: "upgrade status reply", afterPeer: []p2p.Msg{{Code: eth.UpgradeStatusMsg, Data: upgradeData}}},
+		{name: "wrong message code", afterPeer: []p2p.Msg{{Code: eth.NewBlockHashesMsg, Data: []byte{0xc0}}}, wantErr: new(p2p.PeerErrorStatusReceive)},
+		{name: "no upgrade status reply", wantErr: new(p2p.PeerErrorStatusHandshakeTimeout)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			rw := NewRLPReadWriter()
+			rw.readCh <- p2p.Msg{Code: eth.StatusMsg, Data: statusData}
+			for _, msg := range tt.afterPeer {
+				rw.readCh <- msg
+			}
+
+			reply, peerErr := handShake[eth.StatusPacket](t.Context(), ourStatus, rw, direct.ETH68, direct.ETH68, encodeStatusPacket, compatStatusPacket, 500*time.Millisecond)
+
+			if tt.wantErr != nil {
+				require.NotNil(t, peerErr)
+				require.Equal(t, *tt.wantErr, peerErr.Code, peerErr.Error())
+				return
+			}
+			require.Nil(t, peerErr)
+			require.NotNil(t, reply)
+			require.Equal(t, peerStatus.BestHash, gointerfaces.ConvertHashToH256(reply.Head))
+			sent := []uint64{(<-rw.writeCh).Code, (<-rw.writeCh).Code}
+			require.ElementsMatch(t, []uint64{eth.StatusMsg, eth.UpgradeStatusMsg}, sent)
+		})
+	}
+}
+
 func TestIsBscNetwork(t *testing.T) {
 	t.Parallel()
 	for _, id := range []uint64{56, 97, 714} {
