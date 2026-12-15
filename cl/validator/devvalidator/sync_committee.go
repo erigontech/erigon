@@ -26,9 +26,13 @@ func buildSyncCommitteeMessage(slot uint64, blockRoot common.Hash, validatorInde
 // messages alone are not enough to appear in a block's SyncAggregate — block
 // production reads aggregated contributions — so we submit both.
 func (s *Service) maybeSyncCommittee(ctx context.Context, slot uint64) {
-	epoch := (slot + 1) / s.cfg.SlotsPerEpoch
-	if !s.cfg.GetCurrentStateVersion(slot/s.cfg.SlotsPerEpoch).HasSyncCommittee() || !s.cfg.GetCurrentStateVersion(epoch).HasSyncCommittee() {
+	epoch := slot / s.cfg.SlotsPerEpoch
+	nextEpoch := (slot + 1) / s.cfg.SlotsPerEpoch
+	if !s.cfg.GetCurrentStateVersion(epoch).HasSyncCommittee() || !s.cfg.GetCurrentStateVersion(nextEpoch).HasSyncCommittee() {
 		return
+	}
+	if s.cfg.SyncCommitteePeriod(slot) != s.cfg.SyncCommitteePeriod(slot+1) {
+		epoch = nextEpoch
 	}
 
 	type syncDuty struct {
