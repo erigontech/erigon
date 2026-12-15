@@ -23,6 +23,10 @@ License: `MIT` (eez-rollupX).
 
 License: `MIT OR Apache-2.0` (eez-rollup0).
 
+`evm-golden/execution.json` is `stateless-ecdsa/testing/evm-golden/execution.json` of `eez-association/provers` at `b8a44fc934bfc654db0a21feb8ebc595cf0a8b17`, the `provers` submodule of `eez-association/eez-rollup0` at `d15778bf`; its SHA-256 is `8fcc4cb855f002a3f66401d9ef476baabbfc16a0b04494470c003b8ab858a7aa`. Per its README, `cargo test -p eez-prover-evm --test golden -- --ignored regenerate` recorded it on that workspace's revm EVM, and eez-rollup0's node EVM replays it unchanged. Nine scenarios, each a genesis, blocks in consensus RLP and per block either `invalid` or the post-state root, receipts root, logs bloom and gas used; the blocks' own headers carry placeholder roots and share one parent hash.
+
+License: `MIT` (provers).
+
 ## windows/
 
 Recorded L2 block windows with their execution witnesses, from `eez-association/eez-rollup0` at `a270a06a92131d1987d49903a4174eef04ce959c`, `crates/eez-prover-stateless/tests/fixtures/<name>/`. Each directory keeps the upstream `README.md` describing its recording. Blocks are consensus RLP (`debug_getRawBlock`), witnesses are reth `debug_executionWitness` results, `oracle.json` and `blocks.json` hold values read back from the chain or the reference signer.
