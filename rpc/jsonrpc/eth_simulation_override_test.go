@@ -434,6 +434,8 @@ func TestSimulateV1RemovalOnAHistoricalBaseWithoutHeadStorage(t *testing.T) {
 					require.NotEqual(t, common.Hash{}, legacy[i].StateRoot, "block %d", i)
 					require.Equal(t, legacy[i].StateRoot, v3[i].StateRoot, "block %d", i)
 					for j, c := range v3[i].Calls {
+						require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(legacy[i].Calls[j].Status), "block %d: %v", i, legacy[i].Calls[j].Error)
+						require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(c.Status), "block %d: %v", i, c.Error)
 						require.Equal(t, legacy[i].Calls[j].ReturnData, c.ReturnData, "block %d", i)
 					}
 				}
