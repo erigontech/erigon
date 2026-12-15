@@ -133,14 +133,25 @@ func TestSnapshotBlockJSONBeforeBellatrix(t *testing.T) {
 			block, err := snapshot_format.ReadBlockFromSnapshot(&buf, nil, cfg)
 			require.NoError(t, err)
 
-			data, err := json.Marshal(block.Block.Body)
+			if version == clparams.Phase0Version {
+				block.Block.Body.SyncAggregate = cltypes.NewSyncAggregate()
+			}
+			blinded, err := block.Blinded()
 			require.NoError(t, err)
-			var body map[string]json.RawMessage
-			require.NoError(t, json.Unmarshal(data, &body))
-			require.Contains(t, body, "eth1_data")
-			for _, field := range []string{"execution_payload", "bls_to_execution_changes", "blob_kzg_commitments"} {
-				if _, ok := body[field]; ok {
-					t.Errorf("unexpected field %s", field)
+			for _, value := range []any{block.Block.Body, blinded.Block.Body} {
+				data, err := json.Marshal(value)
+				require.NoError(t, err)
+				var body map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(data, &body))
+				require.Contains(t, body, "eth1_data")
+				_, hasAggregate := body["sync_aggregate"]
+				if hasAggregate != (version == clparams.AltairVersion) {
+					t.Errorf("%T: sync_aggregate present = %t", value, hasAggregate)
+				}
+				for _, field := range []string{"execution_payload", "execution_payload_header", "bls_to_execution_changes", "blob_kzg_commitments"} {
+					if _, ok := body[field]; ok {
+						t.Errorf("%T: unexpected field %s", value, field)
+					}
 				}
 			}
 		})
