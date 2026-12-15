@@ -1082,6 +1082,51 @@ func TestForwardSyncRecoversAnchorForPendingFullChild(t *testing.T) {
 	require.Equal(t, 1, engine.newPayloadCalls)
 }
 
+// The checkpoint anchor has only a header in fork choice, so a download part for a gap whose fork block is a child of the
+// anchor recovers the anchor envelope from the checkpoint state first, through the child's signature gate.
+func TestChainTipGapDownloadPartRecoversTheAnchorEnvelope(t *testing.T) {
+	for _, signed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("signed=%t", signed), func(t *testing.T) {
+			f, store, _ := newAnchorGateFixture(t)
+			f.cfg.caplinConfig.DisabledCheckpointSync = true
+			if signed {
+				signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+			}
+			slot := f.full.Block.Slot
+			clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+			clock.EXPECT().GetCurrentSlot().Return(slot).AnyTimes()
+			f.cfg.ethClock = clock
+			gap := &chainTipGap{parent: common.Hash{1}, slot: slot + 10, fork: f.full, next: slot - 1}
+			f.cfg.chainTipGap = gap
+			if signed {
+				failed, cancel := context.WithCancel(t.Context())
+				cancel()
+				f.cfg.chainTipGapPartPending = true
+				download, _ := chainTipGapPart(failed, log.Root(), f.cfg)
+				require.False(t, download)
+				require.Same(t, gap, f.cfg.chainTipGap, "a failed fetch counts towards chainTipGapEnvelopeFails")
+				require.Equal(t, 1, gap.envelopeFails)
+			}
+			f.cfg.chainTipGapPartPending = true
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			download, partGap := chainTipGapPart(ctx, log.Root(), f.cfg)
+
+			if !signed {
+				require.False(t, download)
+				require.Nil(t, f.cfg.chainTipGap)
+				require.Zero(t, f.sentinel.calls)
+				return
+			}
+			require.True(t, download)
+			require.Same(t, gap, partGap)
+			require.True(t, store.HasEnvelope(f.parentRoot))
+			require.Equal(t, 1, f.sentinel.calls)
+		})
+	}
+}
+
 func TestEnsureAnchorEnvelopeReadsDiskAfterRestart(t *testing.T) {
 	for _, corrupt := range []bool{false, true} {
 		t.Run(fmt.Sprintf("corrupt=%t", corrupt), func(t *testing.T) {

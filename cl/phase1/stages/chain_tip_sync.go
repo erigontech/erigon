@@ -583,6 +583,9 @@ func forkParentEnvelopeMissing(cfg *Cfg, fork *cltypes.SignedBeaconBlock) bool {
 // fork block whose proposer signature cannot be checked gets the short fetch budget. It returns errUnexpectedProposerSignature for an
 // invalid signature, and errForkParentEnvelopeMissing if the envelope is still missing.
 func recoverForkParentEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock) error {
+	if anchorRoot := cfg.forkChoice.AnchorRoot(); common.Hash(fork.Block.ParentRoot) == anchorRoot {
+		return recoverForkAnchorEnvelope(ctx, cfg, fork, anchorRoot)
+	}
 	if !forkParentEnvelopeMissing(cfg, fork) {
 		return nil
 	}
@@ -603,6 +606,18 @@ func recoverForkParentEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.Sign
 	}
 	if parent, ok := cfg.forkChoice.GetBlock(common.Hash(fork.Block.ParentRoot)); ok && cfg.peerDas != nil {
 		cfg.peerDas.BackfillCustodyColumns(parent.Block.Slot, parent.Block.Slot)
+	}
+	return nil
+}
+
+// recoverForkAnchorEnvelope recovers the anchor envelope for a fork block that is a child of the anchor. Fork choice
+// has only the anchor's header, so ensureAnchorEnvelopeOnce reads the anchor's bid from the checkpoint state.
+func recoverForkAnchorEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock, anchorRoot common.Hash) error {
+	if cfg.forkChoice.HasEnvelope(anchorRoot) {
+		return nil
+	}
+	if err := ensureAnchorEnvelopeOnce(ctx, cfg, fork); err != nil {
+		return fmt.Errorf("%w: %w", errForkParentEnvelopeMissing, err)
 	}
 	return nil
 }
