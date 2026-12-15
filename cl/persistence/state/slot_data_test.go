@@ -19,6 +19,7 @@ package state_accessors
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -367,9 +368,12 @@ func TestValidateSlotDataWordRejectsMalformedFrames(t *testing.T) {
 	}
 
 	t.Run("unsupported version", func(t *testing.T) {
-		raw := encode(t, clparams.ElectraVersion)
+		raw := encode(t, clparams.GloasVersion)
 		raw[0] = byte(clparams.HighestStateVersion + 1)
-		require.Error(t, ValidateSlotDataWord(raw))
+		want := fmt.Sprintf("unsupported state version %d", raw[0])
+		require.EqualError(t, ValidateSlotDataWord(raw), want)
+		_, err := ReadSlotData(func(string, []byte) ([]byte, error) { return raw, nil }, 0)
+		require.EqualError(t, err, want)
 	})
 	t.Run("declared length", func(t *testing.T) {
 		raw := encode(t, clparams.ElectraVersion)
@@ -399,6 +403,7 @@ func TestSlotDataDeserializeAcceptsVersionedRows(t *testing.T) {
 		clparams.ElectraVersion,
 		clparams.FuluVersion,
 		clparams.GloasVersion,
+		clparams.HezeVersion,
 	} {
 		t.Run(version.String(), func(t *testing.T) {
 			want := &SlotData{

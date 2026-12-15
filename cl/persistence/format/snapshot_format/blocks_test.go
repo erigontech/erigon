@@ -20,6 +20,7 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/binary"
+	"encoding/json"
 	"testing"
 	"testing/iotest"
 
@@ -120,6 +121,41 @@ func TestBlockSnapshotEncoding(t *testing.T) {
 			require.Equal(t, bHash, blk.Block.Body.ExecutionPayload.BlockHash)
 		}
 		require.Equal(t, hash3, hash2)
+	}
+}
+
+func TestSnapshotBlockJSONBeforeBellatrix(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			var buf bytes.Buffer
+			_, err := snapshot_format.WriteBlockForSnapshot(&buf, cltypes.NewSignedBeaconBlock(cfg, version), nil)
+			require.NoError(t, err)
+			block, err := snapshot_format.ReadBlockFromSnapshot(&buf, nil, cfg)
+			require.NoError(t, err)
+
+			if version == clparams.Phase0Version {
+				block.Block.Body.SyncAggregate = cltypes.NewSyncAggregate()
+			}
+			blinded, err := block.Blinded()
+			require.NoError(t, err)
+			for _, value := range []any{block.Block.Body, blinded.Block.Body} {
+				data, err := json.Marshal(value)
+				require.NoError(t, err)
+				var body map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(data, &body))
+				require.Contains(t, body, "eth1_data")
+				_, hasAggregate := body["sync_aggregate"]
+				if hasAggregate != (version == clparams.AltairVersion) {
+					t.Errorf("%T: sync_aggregate present = %t", value, hasAggregate)
+				}
+				for _, field := range []string{"execution_payload", "execution_payload_header", "bls_to_execution_changes", "blob_kzg_commitments"} {
+					if _, ok := body[field]; ok {
+						t.Errorf("%T: unexpected field %s", value, field)
+					}
+				}
+			}
+		})
 	}
 }
 
