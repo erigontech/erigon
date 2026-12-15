@@ -2888,12 +2888,18 @@ func TestSharedDomain_InMemStorageWipesKeepTheirContract(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, v)
 	})
-	t.Run("a child of a wiping parent cannot flush or merge", func(t *testing.T) {
+	t.Run("a descendant of a wiping domain cannot flush, merge or unwind", func(t *testing.T) {
 		parent, child := newWiping(t), newDomains(t)
 		child.SetParent(parent)
 		require.Error(t, child.Flush(t.Context(), rwTx))
 		require.Error(t, newDomains(t).Merge(t.Context(), 0, child, 4))
 		require.Error(t, child.Merge(t.Context(), 0, newDomains(t), 4))
+		require.Panics(t, func() { child.Unwind(2, nil) })
+
+		grandchild := newDomains(t)
+		grandchild.SetParent(child)
+		require.Error(t, grandchild.Flush(t.Context(), rwTx))
+		require.Error(t, newDomains(t).Merge(t.Context(), 0, grandchild, 4))
 	})
 	t.Run("no wipes after an equal storage put", func(t *testing.T) {
 		sd := newDomains(t)
