@@ -153,12 +153,24 @@ func TestFastPathMatchesJumpTables(t *testing.T) {
 	}
 }
 
+// An op that leaves the fast path gives the same result from the jump table, only slower.
+func TestQuickPushOpsAreOnTheFastPath(t *testing.T) {
+	t.Parallel()
+	for i := range bogotaInstructionSet {
+		op := &bogotaInstructionSet[i]
+		if op.constantGas == GasQuickStep && op.numPop == 0 && op.numPush == 1 {
+			_, ok := fastPathOps[OpCode(i)]
+			require.True(t, ok, "%s", OpCode(i))
+		}
+	}
+}
+
 var forkInstructionSets = []*JumpTable{
 	&frontierInstructionSet, &homesteadInstructionSet, &tangerineWhistleInstructionSet,
 	&spuriousDragonInstructionSet, &byzantiumInstructionSet, &constantinopleInstructionSet,
 	&istanbulInstructionSet, &berlinInstructionSet, &londonInstructionSet,
 	&shanghaiInstructionSet, &cancunInstructionSet, &pragueInstructionSet,
-	&osakaInstructionSet, &amsterdamInstructionSet,
+	&osakaInstructionSet, &amsterdamInstructionSet, &bogotaInstructionSet,
 }
 
 func undefined(op *operation) bool {

@@ -241,6 +241,7 @@ var allowedTracers = map[string]struct{}{
 	"prestateTracer":          {},
 	"flatCallTracer":          {},
 	"4byteTracer":             {},
+	"erc7562Tracer":           {},
 	"keccak256PreimageTracer": {},
 	"muxTracer":               {},
 	"noopTracer":              {},

@@ -136,9 +136,7 @@ func TestFrameTraceBlockAfterTracerError(t *testing.T) {
 	})
 	require.NoError(t, stream.Flush())
 	var traces []struct {
-		Error *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		Error  *string `json:"error"`
 		Result struct {
 			GasUsed      uint64 `json:"gasUsed"`
 			StateGasUsed uint64 `json:"stateGasUsed"`
@@ -147,7 +145,7 @@ func TestFrameTraceBlockAfterTracerError(t *testing.T) {
 	require.NoError(t, json.Unmarshal(out.Bytes(), &traces))
 	require.Len(t, traces, 2)
 	require.NotNil(t, traces[0].Error)
-	require.Contains(t, traces[0].Error.Message, "trace result failed")
+	require.Contains(t, *traces[0].Error, "trace result failed")
 	require.Nil(t, traces[1].Error)
 	require.Equal(t, pack.Receipts[0][1].GasUsed, traces[1].Result.GasUsed)
 	require.Zero(t, traces[1].Result.StateGasUsed)

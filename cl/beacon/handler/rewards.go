@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 
@@ -118,13 +117,11 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 	}
 	defer tx.Rollback()
 	// Retrieve all the request data -------------------------------------------
-	req := []string{}
-	// read the entire body
-	jsonBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxValidatorListRequestSize))
+	jsonBytes, err := readChunked(limitedRequestBody(w, r, maxValidatorListRequestSize))
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
-	// parse json body request
+	req := []string{}
 	if len(jsonBytes) > 0 {
 		if err := json.Unmarshal(jsonBytes, &req); err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
