@@ -371,6 +371,10 @@ func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, input, output 
 		return nil, remaining, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
 	if !types.EcrecoverCodeAllowed(code) {
+		// Deriving the vouch key costs two Keccak permutations even on a recovery cache hit.
+		if !ts.HasTransientSlots(signer) {
+			return nil, remaining, nil
+		}
 		vouch := ts.GetTransientState(signer, ecrecoverVouchKey(input))
 		if vouch.IsZero() {
 			return nil, remaining, nil
