@@ -40,6 +40,7 @@ func TestComputeProposerIndexEmptyIndices(t *testing.T) {
 		s.SetVersion(v)
 		_, err := shuffling.ComputeProposerIndex(s, []uint64{}, [32]byte{1})
 		require.ErrorIs(t, err, shuffling.ErrEmptyProposerIndices)
+		require.ErrorIs(t, err, shuffling.ErrNoValidatorsToSelect)
 	}
 }
 
