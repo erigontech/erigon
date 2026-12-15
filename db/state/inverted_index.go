@@ -33,6 +33,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/c2h5oh/datasize"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
@@ -348,6 +349,9 @@ type InvertedIndexBufferedWriter struct {
 	stepSize   uint64
 	txNumBytes [8]byte
 	name       kv.InvertedIdx
+
+	group    *iiGroup
+	groupRAM datasize.ByteSize
 }
 
 // loadFunc - is analog of etl.Identity, but it signaling to etl - use .Put instead of .AppendDup - to allow duplicates
@@ -358,27 +362,36 @@ func loadFunc(k, v []byte, table etl.CurrentTableReader, next etl.LoadNextFunc) 
 
 // Add - !NotThreadSafe. Must use WalRLock/BatchHistoryWriteEnd
 func (w *InvertedIndexBufferedWriter) Add(key []byte, txNum uint64) error {
-	return w.add(key, key, txNum)
-}
-
-func (w *InvertedIndexBufferedWriter) add(key, indexKey []byte, txNum uint64) error {
 	if w.discard {
 		return nil
 	}
-	binary.BigEndian.PutUint64(w.txNumBytes[:], txNum)
-
-	if err := w.keysCollector().Collect(w.txNumBytes[:], key); err != nil {
-		return err
+	if w.index != nil {
+		binary.BigEndian.PutUint64(w.txNumBytes[:], txNum)
+		if err := w.keysCollector().Collect(w.txNumBytes[:], key); err != nil {
+			return err
+		}
+		return w.index.Collect(key, w.txNumBytes[:])
 	}
-	if w.index == nil {
-		w.index = newWriterCollector(w.filenameBase+".ii.vals", w.tmpdir, w.logger)
+	if len(key) > etl.MaxKeyLen { // the etl path rejects it at Add too
+		return fmt.Errorf("%s: key of %d bytes exceeds %d", w.filenameBase+".ii.vals", len(key), etl.MaxKeyLen)
 	}
-	return w.index.Collect(indexKey, w.txNumBytes[:])
+	if w.group == nil {
+		w.group = &iiGroup{ids: map[string]int32{}}
+	}
+	if w.group.add(key, txNum) <= w.groupRAM.Bytes() {
+		return nil
+	}
+	return w.spillGroup()
 }
 
 func (w *InvertedIndexBufferedWriter) Flush(ctx context.Context, tx kv.RwTx) error {
 	if w.discard {
 		return nil
+	}
+	if w.group != nil {
+		if err := w.flushGroup(ctx, tx); err != nil {
+			return err
+		}
 	}
 	if w.index != nil {
 		if err := w.flushIndex(ctx, tx); err != nil {
@@ -469,6 +482,7 @@ func (w *InvertedIndexBufferedWriter) close() {
 	if w.indexKeys != nil {
 		w.indexKeys.Close()
 	}
+	w.index, w.indexKeys, w.group = nil, nil, nil
 }
 
 func (iit *InvertedIndexRoTx) newWriter(db kv.RoDB, tmpdir string, discard bool) *InvertedIndexBufferedWriter {
@@ -491,6 +505,7 @@ func (iit *InvertedIndexRoTx) newWriter(db kv.RoDB, tmpdir string, discard bool)
 		stepSize:          iit.stepSize,
 		indexKeysTable:    iit.ii.KeysTable,
 		indexTable:        iit.ii.ValuesTable,
+		groupRAM:          iiGroupRAM,
 	}
 	return w
 }
@@ -865,7 +880,7 @@ func (is *InvertedIndexPruneStat) String() string {
 		vstr = fmt.Sprintf("values: %s, dups: %s,", common.PrettyCounter(is.PruneCountValues),
 			common.PrettyCounter(is.DupsDeleted))
 	}
-	return fmt.Sprintf("%s txns: %d from %s-%s",
+	return fmt.Sprintf("%s keys: %d from %s-%s",
 		vstr, is.PruneCountTx, common.PrettyCounter(is.MinTxNum), common.PrettyCounter(is.MaxTxNum))
 }
 
@@ -958,11 +973,6 @@ func (iit *InvertedIndexRoTx) tableScanningPrune(ctx context.Context, rwTx kv.Rw
 	mxPruneInProgress.Inc()
 	defer mxPruneInProgress.Dec()
 	defer func(t time.Time) { mxPruneTookIndex.ObserveDuration(t) }(time.Now())
-	keysCursor, err := rwTx.RwCursorDupSort(iit.ii.KeysTable)
-	if err != nil {
-		return stat, fmt.Errorf("create %s keys cursor: %w", iit.ii.FilenameBase, err)
-	}
-	defer keysCursor.Close()
 	var chunksCursor kv.RwCursorDupSort // values of a standalone index: pruned here, not by the prune package
 	if valDelCursor == nil {
 		if chunksCursor, err = rwTx.RwCursorDupSort(iit.ii.ValuesTable); err != nil {
@@ -1002,13 +1012,13 @@ func (iit *InvertedIndexRoTx) tableScanningPrune(ctx context.Context, rwTx kv.Rw
 		prs.ValueProgress = prune.First
 		prs.LastPrunedValue = nil
 		prs.KeyProgress = prune.First
-		prs.LastPrunedKey = nil
 	}
 	prs.TxFrom = txFrom
 	prs.TxTo = txTo
 
+	pruneKeys := func() (uint64, bool, error) { return iit.pruneKeys(ctx, rwTx, txFrom, txTo) }
 	pruneStat, err := prune.TableScanningPrune(ctx, name, iit.ii.FilenameBase, txFrom, txTo, iit.stepSize,
-		logEvery, iit.ii.logger, keysCursor, valDelCursor, prs, mode)
+		logEvery, iit.ii.logger, pruneKeys, valDelCursor, prs, mode)
 	if err == nil && chunksCursor != nil && pruneStat.KeyProgress == prune.Done {
 		err = iit.pruneChunks(ctx, chunksCursor, txFrom, txTo, logEvery, pruneStat)
 	}
@@ -1036,6 +1046,45 @@ func (iit *InvertedIndexRoTx) tableScanningPrune(ctx context.Context, rwTx kv.Rw
 		DupsDeleted:      pruneStat.DupsDeleted,
 		Progress:         min(pruneStat.ValueProgress, pruneStat.KeyProgress),
 	}, nil
+}
+
+// pruneKeysChunk is the number of txNums deleted between two ctx checks.
+const pruneKeysChunk = 4096
+
+// pruneKeys deletes the keys table rows of txNums [txFrom, txTo). done is false when ctx stopped it.
+func (iit *InvertedIndexRoTx) pruneKeys(ctx context.Context, rwTx kv.RwTx, txFrom, txTo uint64) (rows uint64, done bool, err error) {
+	dr, ok := rwTx.(kv.HasDeleteRange)
+	if !ok {
+		return 0, false, fmt.Errorf("DeleteRange not supported by %T", rwTx)
+	}
+	keysCursor, err := rwTx.CursorDupSort(iit.ii.KeysTable)
+	if err != nil {
+		return 0, false, err
+	}
+	defer keysCursor.Close()
+
+	var from, to [8]byte
+	for {
+		binary.BigEndian.PutUint64(from[:], txFrom)
+		k, _, err := keysCursor.Seek(from[:])
+		if err != nil {
+			return rows, false, err
+		}
+		if k == nil || binary.BigEndian.Uint64(k) >= txTo {
+			return rows, true, nil
+		}
+		if ctx.Err() != nil {
+			return rows, false, nil
+		}
+		txFrom = binary.BigEndian.Uint64(k)
+		txFrom += min(txTo-txFrom, pruneKeysChunk)
+		binary.BigEndian.PutUint64(to[:], txFrom)
+		n, err := dr.DeleteRange(iit.ii.KeysTable, from[:], to[:], 0)
+		if err != nil {
+			return rows, false, err
+		}
+		rows += n
+	}
 }
 
 // collate [stepFrom, stepTo)

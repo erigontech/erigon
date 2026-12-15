@@ -13,6 +13,16 @@ type PrevBlockList struct {
 	mu   sync.RWMutex
 	head *prevBlockNode // newest finished block
 	tail *prevBlockNode // oldest not-yet-committed block
+	n    int
+}
+
+func (l *PrevBlockList) Len() int {
+	if l == nil {
+		return 0
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.n
 }
 
 type prevBlockNode struct {
@@ -49,6 +59,7 @@ func (l *PrevBlockList) PushHead(blockNum, endTxNum uint64, vm *VersionMap) {
 		l.tail = node
 	}
 	l.head = node
+	l.n++
 }
 
 // RemoveTail drops the oldest block once its writes are committed to the shared
@@ -60,6 +71,7 @@ func (l *PrevBlockList) RemoveTail() {
 	if l.tail == nil {
 		return
 	}
+	l.n--
 	l.tail = l.tail.newer
 	if l.tail != nil {
 		l.tail.older = nil

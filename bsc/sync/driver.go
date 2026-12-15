@@ -141,8 +141,10 @@ func (r chainHeaderReader) GetHeader(hash common.Hash, number uint64) *types.Hea
 // follows the chain while the download runs.
 func catchUp(ctx context.Context, logger log.Logger, cfg Config, announced func() (uint64, bool)) (*types.Header, error) {
 	waitLogged := false
+	var announcedHead uint64
 	for {
-		if _, ok := announced(); ok {
+		var ok bool
+		if announcedHead, ok = announced(); ok {
 			break
 		}
 		if !waitLogged {
@@ -153,14 +155,21 @@ func catchUp(ctx context.Context, logger log.Logger, cfg Config, announced func(
 			return nil, err
 		}
 	}
-	target := func() uint64 {
-		head, _ := announced()
+	// Without announcing peers the target holds: dropping it to zero would end the
+	// catch-up far behind the tip.
+	targetOf := func(head uint64) uint64 {
 		if head < tipHandoverDistance {
 			return 0
 		}
 		return head - tipHandoverDistance
 	}
-	announcedHead, _ := announced()
+	last := targetOf(announcedHead)
+	target := func() uint64 {
+		if head, ok := announced(); ok {
+			last = targetOf(head)
+		}
+		return last
+	}
 	logger.Info("[bsc] catching up to the announced head", "announced", announcedHead, "handoverDistance", tipHandoverDistance)
 	return downloadTo(ctx, logger, cfg, target)
 }

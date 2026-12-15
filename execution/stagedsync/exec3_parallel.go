@@ -106,7 +106,8 @@ type parallelExecutor struct {
 	// worker executing block M reads blocks < M from this list in front of its raw
 	// sd read, so it sees earlier blocks' writes that apply has not yet committed
 	// to the shared domain. Dropped from the tail on commit; nil when the gate is off.
-	prevBlocks *state.PrevBlockList
+	prevBlocks   *state.PrevBlockList
+	prevDepthMax atomic.Int64
 	// cancelExecLoop publishes the stop cause on execLoopCtx. Normal stops finish
 	// work up to the coalesce block; failures can abort speculative work in progress.
 	cancelExecLoop context.CancelCauseFunc
@@ -567,9 +568,14 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		// add ctx.Done / executorContext.Done cases — the exec loop owns shutdown
 		// sequencing, and exiting early leaves sd.mem inconsistent with the commitment
 		// boundary.
+		var applyWait time.Duration
+		var applyN int
+		applyStatsStart := time.Now()
 		for {
+			waitStart := time.Now()
 			select {
 			case applyResult, ok := <-applyResults:
+				applyWait += time.Since(waitStart)
 				if !ok {
 					// Exec loop closed the channel — batch complete. Drain calculator
 					// results, then exit. Skip the drain if rootResults already closed
@@ -730,6 +736,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						panic(fmt.Sprintf("prevBlocks tail block %d != committed block %d", tb, applyResult.BlockNum))
 					}
 					pe.prevBlocks.RemoveTail()
+					applyN++
 					var blockValidatorWaiter *blockValidator
 					if applyResult.BlockNum > 0 && !applyResult.isPartial { // Disable check for genesis. Maybe need somehow improve it in future - to satisfy TestExecutionSpec
 						checkBloom := !pe.cfg.vmConfig.StatelessExec && !pe.cfg.vmConfig.NoReceipts
@@ -854,6 +861,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 				}
 
 			case cr, ok := <-rootResults:
+				applyWait += time.Since(waitStart)
 				if !ok {
 					// rootResults closed by the calculator on Stop. Do NOT return: the
 					// apply loop must keep draining applyResults until the exec loop
@@ -867,10 +875,17 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 				}
 				processCommit(cr)
 			case <-logEvery.C:
+				applyWait += time.Since(waitStart)
 				if time.Since(lastExecutedLog) > logInterval-(logInterval/90) {
 					hasLoggedExecution = true
 					lastExecutedLog = time.Now()
 					pe.LogExecution()
+					elapsed := time.Since(applyStatsStart)
+					busy := elapsed - applyWait
+					pe.logger.Info(fmt.Sprintf("[%s] apply loop", pe.logPrefix), "prevDepth", pe.prevBlocks.Len(), "prevDepthMax", pe.prevDepthMax.Swap(0),
+						"applied", applyN, "busy%", fmt.Sprintf("%.1f", 100*busy.Seconds()/max(elapsed.Seconds(), 1e-9)),
+						"busyPerBlock", time.Duration(int64(busy)/int64(max(applyN, 1))))
+					applyWait, applyN, applyStatsStart = 0, 0, time.Now()
 					agg := pe.cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
 					if agg.HasBackgroundFilesBuild() {
 						pe.logger.Info(fmt.Sprintf("[%s] Background files build", pe.logPrefix), "progress", agg.BackgroundProgress())
@@ -3566,6 +3581,8 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 		// Publish it as an overlay so the next block reads its writes before apply
 		// drains them to sd.mem; dropped on commit.
 		pe.prevBlocks.PushHead(be.blockNum, txTask.Version().TxNum, be.versionMap)
+		for d, m := int64(pe.prevBlocks.Len()), pe.prevDepthMax.Load(); d > m && !pe.prevDepthMax.CompareAndSwap(m, d); m = pe.prevDepthMax.Load() {
+		}
 
 		be.result = &blockResult{
 			BlockNum:         be.blockNum,
