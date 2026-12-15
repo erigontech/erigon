@@ -124,6 +124,7 @@ func (b *BatchSignatureVerifier) VerifyPayloadAttestation(ctx context.Context, d
 // verifyAndWait blocks until the entry's batch is verified so libp2p forwards gossip only after signature checks.
 func (b *BatchSignatureVerifier) verifyAndWait(ctx context.Context, queue chan<- *AggregateVerificationData, data *AggregateVerificationData) error {
 	data.result = make(chan error)
+	data.decided.Store(false)
 	waiterDone := make(chan struct{})
 	data.waiterDone = waiterDone
 	defer close(waiterDone)

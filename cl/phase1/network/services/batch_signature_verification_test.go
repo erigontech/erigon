@@ -913,3 +913,47 @@ func TestBatchSignatureVerifierQueuesPeerAgainAfterItsBan(t *testing.T) {
 		}
 	}, time.Second, time.Millisecond)
 }
+
+func processInOneBatch(t *testing.T, verifier *BatchSignatureVerifier, queue chan *AggregateVerificationData, calls ...func() error) []error {
+	t.Helper()
+	results := make([]chan error, len(calls))
+	for i, call := range calls {
+		results[i] = make(chan error, 1)
+		go func() { results[i] <- call() }()
+		require.Eventually(t, func() bool { return len(queue) == i+1 }, 5*time.Second, time.Millisecond)
+	}
+	verifier.startVerifier(queue, time.Hour)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, verifier.flush(ctx, queue))
+	errs := make([]error, len(calls))
+	for i := range results {
+		errs[i] = <-results[i]
+	}
+	return errs
+}
+
+func TestBatchSignatureVerifierReusedEntryClaimsAgain(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	verifier := NewBatchSignatureVerifier(t.Context(), nil)
+	verifier.startVerifier(verifier.attVerifyAndExecute, time.Millisecond)
+	claims := 0
+	entry := newRepeatedSignatureEntry(1, 1)
+	entry.F = func() {}
+	entry.Claim = func() error {
+		claims++
+		return nil
+	}
+	for range 2 {
+		done := make(chan error, 1)
+		go func() { done <- verifier.VerifyAttestation(t.Context(), entry) }()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("verification of a reused entry did not return")
+		}
+	}
+	require.Equal(t, 2, claims)
+}
