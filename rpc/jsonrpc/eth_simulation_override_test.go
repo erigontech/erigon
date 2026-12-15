@@ -168,6 +168,31 @@ func TestSimulateV1EmptyFullStateOverrideClearsStorage(t *testing.T) {
 	}
 }
 
+type storageRemoval struct {
+	name  string
+	block SimulatedBlock
+}
+
+// storageRemovals returns a block for each kind of storage removal of contract: a deletion, a creation over it and a
+// state override.
+func storageRemovals(contract, bank common.Address) []storageRemoval {
+	zero := hexutil.Uint64(0)
+	empty := hexutil.Bytes{}
+	noBalance := &hexutil.U256{}
+	gas := hexutil.Uint64(100_000)
+	return []storageRemoval{
+		{"deleted", SimulatedBlock{
+			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty, Balance: &noBalance}},
+			Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
+		}},
+		{"created over", SimulatedBlock{
+			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty}, accounts.InternAddress(bank): {Nonce: &zero}},
+			Calls:          []ethapi.CallArgs{{From: &bank, Gas: &gas, Input: &empty}},
+		}},
+		{"state override", SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{}}}}},
+	}
+}
+
 // With commitment v3 a removal drops the storage subtree at once, so it is not bounded by the storage size. A state
 // override still is: the wipe holds every storage branch record, and the override costs the caller no gas.
 func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
@@ -175,10 +200,6 @@ func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 		t.Skip("long-running test")
 	}
 	contract := types.CreateAddress(testAddr, 0)
-	zero := hexutil.Uint64(0)
-	empty := hexutil.Bytes{}
-	noBalance := hexutil.U256{}
-	noBalancePtr := &noBalance
 	// PUSH1 1 SLOAD PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
 	readSlot1 := hexutil.Bytes{byte(vm.PUSH1), 0x01, byte(vm.SLOAD), byte(vm.PUSH1), 0x00, byte(vm.MSTORE), byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN)}
 	gas := hexutil.Uint64(100_000)
@@ -189,21 +210,7 @@ func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(true))
 	m, bank := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-	for _, removal := range []struct {
-		name    string
-		block   SimulatedBlock
-		limited bool
-	}{
-		{"deleted", SimulatedBlock{
-			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty, Balance: &noBalancePtr}},
-			Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
-		}, false},
-		{"created over", SimulatedBlock{
-			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty}, accounts.InternAddress(bank): {Nonce: &zero}},
-			Calls:          []ethapi.CallArgs{{From: &bank, Gas: &gas, Input: &empty}},
-		}, false},
-		{"state override", SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{}}}}, true},
-	} {
+	for _, removal := range storageRemovals(contract, bank) {
 		for _, base := range simulateBases {
 			t.Run(removal.name+"/"+base.name, func(t *testing.T) {
 				result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: freshCalls([]SimulatedBlock{
@@ -213,7 +220,7 @@ func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 						Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
 					},
 				})}, base.base)
-				if removal.limited {
+				if removal.name == "state override" {
 					require.ErrorContains(t, err, fmt.Sprintf("more than %d storage slots", maxSimReplacedSlots))
 					return
 				}
@@ -231,30 +238,12 @@ func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 // With commitment v3 each kind of removal marks the storage wiped in memory instead of writing a delete per stored slot.
 func TestSimulateV1RemovalWipesStorageInMemory(t *testing.T) {
 	contract := types.CreateAddress(testAddr, 0)
-	zero := hexutil.Uint64(0)
-	empty := hexutil.Bytes{}
-	noBalance := hexutil.U256{}
-	noBalancePtr := &noBalance
-	gas := hexutil.Uint64(100_000)
 	slot := common.Hash{31: 1}
 	stored := dbutils.GenerateStoragePlainKey(contract, slot)
 	runCommitmentV3Tests(t, func(t *testing.T, v3 bool) {
 		m, bank := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: map[common.Hash]common.Hash{slot: {31: 1}}})
 		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-		for _, removal := range []struct {
-			name  string
-			block SimulatedBlock
-		}{
-			{"deleted", SimulatedBlock{
-				StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty, Balance: &noBalancePtr}},
-				Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
-			}},
-			{"created over", SimulatedBlock{
-				StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty}, accounts.InternAddress(bank): {Nonce: &zero}},
-				Calls:          []ethapi.CallArgs{{From: &bank, Gas: &gas, Input: &empty}},
-			}},
-			{"state override", SimulatedBlock{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &map[common.Hash]common.Hash{}}}}},
-		} {
+		for _, removal := range storageRemovals(contract, bank) {
 			t.Run(removal.name, func(t *testing.T) {
 				ctx := t.Context()
 				tx, err := m.DB.BeginTemporalRo(ctx)
