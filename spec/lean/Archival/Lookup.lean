@@ -979,6 +979,70 @@ theorem a_lapse_that_reaches_the_catalogue_answers_absent
     acquisition cat ss c = Answer.absent := by
   simp [acquisition, hgone, hdropped]
 
+/-! ### After an unwind, a range is refetched or rebuilt by which side it is on
+
+    An unwind that cannot regenerate a derived file deletes it, because the
+    content is wrong past the boundary and the history it would be rebuilt from
+    is gone. That is the right move and it is not the whole move: the part of
+    the deleted range below the boundary is still wanted and is now held by
+    nobody, and re-execution will never reach it. Which side of the boundary a
+    range sits on is what decides where it comes back from. -/
+
+/-- Where a wanted range comes back from after an unwind. -/
+inductive Reacquisition where
+  /-- From the network: below the boundary, so nothing re-executes it. -/
+  | refetch
+  /-- Locally: inside the span the unwind replays. -/
+  | rebuild
+  /-- Not wanted, so neither. -/
+  | withdrawn
+  deriving DecidableEq
+
+/-- How a coordinate is reacquired. -/
+def reacquire (wanted : Nat -> Bool) (boundary c : Nat) : Reacquisition :=
+  if wanted c then
+    if c < boundary then Reacquisition.refetch else Reacquisition.rebuild
+  else Reacquisition.withdrawn
+
+/-- **A wanted range below the unwind is refetched.** Re-execution starts at the
+    boundary and runs forward, so nothing it does reaches a coordinate below it:
+    deleting such a range and leaving it to the rebuild leaves it gone. -/
+theorem a_wanted_range_below_the_unwind_is_refetched
+    (wanted : Nat -> Bool) (boundary c : Nat)
+    (hwanted : wanted c = true) (hbelow : c < boundary) :
+    reacquire wanted boundary c = Reacquisition.refetch := by
+  simp [reacquire, hwanted, hbelow]
+
+/-- **A wanted range at or above the unwind is rebuilt.** It is inside the span
+    the unwind replays, so asking the network for it would fetch what this node
+    is about to produce. -/
+theorem a_wanted_range_above_the_unwind_is_rebuilt
+    (wanted : Nat -> Bool) (boundary c : Nat)
+    (hwanted : wanted c = true) (habove : boundary ≤ c) :
+    reacquire wanted boundary c = Reacquisition.rebuild := by
+  simp [reacquire, hwanted, Nat.not_lt.mpr habove]
+
+/-- **A range nobody wants is withdrawn, not left missing.** The third outcome
+    is a decision too: a node that no longer wants a range stops claiming it,
+    which is what keeps a gap from reading as data that went astray. -/
+theorem an_unwanted_range_is_withdrawn
+    (wanted : Nat -> Bool) (boundary c : Nat) (hwanted : wanted c = false) :
+    reacquire wanted boundary c = Reacquisition.withdrawn := by
+  simp [reacquire, hwanted]
+
+/-- Retention measured from the tip. -/
+def retentionFloor (tip depth : Nat) : Nat := tip - depth
+
+/-- **Retention follows the unwind.** The floor is measured from the tip, and an
+    unwind lowers the tip, so a range the node had let go can be wanted again
+    afterwards. Keeping the pre-unwind floor would leave the node declining to
+    reacquire exactly what the unwind has just brought back inside the
+    window. -/
+theorem an_unwind_lowers_the_retention_floor
+    (tip tip' depth : Nat) (h : tip' ≤ tip) :
+    retentionFloor tip' depth ≤ retentionFloor tip depth :=
+  Nat.sub_le_sub_right h depth
+
 /-! ### The grant narrows to the extension, and never back
 
     An extension is a narrowing of the one grant, not a second namespace with a

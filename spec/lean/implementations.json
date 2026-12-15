@@ -1297,6 +1297,28 @@
     "evidence": "unmeasured"
   },
   {
+    "file": "node/components/storage/provider_unwind_reacquire.go",
+    "decl": "reacquisitionFor",
+    "rules": [
+      "Lookup.Reacquisition",
+      "Lookup.a_wanted_range_above_the_unwind_is_rebuilt",
+      "Lookup.a_wanted_range_below_the_unwind_is_refetched",
+      "Lookup.an_unwanted_range_is_withdrawn",
+      "Lookup.an_unwind_lowers_the_retention_floor",
+      "Lookup.reacquire",
+      "Lookup.retentionFloor"
+    ],
+    "hash": "192c4257a7b27711",
+    "evidence": "exercised",
+    "tags": [
+      "Lookup.Reacquisition",
+      "Lookup.a_wanted_range_above_the_unwind_is_rebuilt",
+      "Lookup.a_wanted_range_below_the_unwind_is_refetched",
+      "Lookup.an_unwanted_range_is_withdrawn",
+      "Lookup.reacquire"
+    ]
+  },
+  {
     "file": "node/components/storage/provider_unwind_state_plan.go",
     "decl": "overrideActionForDomain",
     "rules": [

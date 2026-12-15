@@ -2505,6 +2505,35 @@ var StorageWalkStateDomains = Translation{
 	},
 }
 
+// StorageReacquisitionFor is the recorded translation of 7 rules into
+// node/components/storage/provider_unwind_reacquire.go, reacquisitionFor.
+//
+// Rules carried:
+//   - Lookup.Reacquisition, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_wanted_range_above_the_unwind_is_rebuilt, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_wanted_range_below_the_unwind_is_refetched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unwanted_range_is_withdrawn, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unwind_lowers_the_retention_floor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reacquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.retentionFloor, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 192c4257a7b27711; a test runs it.
+var StorageReacquisitionFor = Translation{
+	File:     "node/components/storage/provider_unwind_reacquire.go",
+	Decl:     "reacquisitionFor",
+	Hash:     "192c4257a7b27711",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Reacquisition,
+		Lookup_a_wanted_range_above_the_unwind_is_rebuilt,
+		Lookup_a_wanted_range_below_the_unwind_is_refetched,
+		Lookup_an_unwanted_range_is_withdrawn,
+		Lookup_an_unwind_lowers_the_retention_floor,
+		Lookup_reacquire,
+		Lookup_retentionFloor,
+	},
+}
+
 // StorageOverrideActionForDomain is the recorded translation of 3 rules
 // into node/components/storage/provider_unwind_state_plan.go,
 // overrideActionForDomain.
