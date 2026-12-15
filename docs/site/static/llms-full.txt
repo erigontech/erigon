@@ -5683,7 +5683,7 @@ An object mapping each requested address to an array of 32-byte values, in the s
 
 - A single call may request at most 1024 slots in total, counting all addresses together. Larger requests are rejected with `-38026`.
 - A request without any slot, such as an empty `requests` object or one whose addresses all have empty lists, returns error code `-32602` with the message `empty request`.
-- When `blockNumber` is a block hash, the block must be canonical. This holds for every method that reads state, including `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_getTransactionCount` and `eth_getProof`.
+- When `blockNumber` is a block hash, the block must be canonical. This holds for every method that reads state, including `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_getTransactionCount`, `eth_getProof`, `eth_getAccountInfo` and `eth_getAccount`.
 
 ### eth_getAccountInfo and eth_getAccount
 

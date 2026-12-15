@@ -1270,7 +1270,7 @@ func testGetAccount(t *testing.T, v3 bool) {
 			require.NoError(t, err)
 			code, err := CodeBytes(api, m.Ctx, addr, &selector)
 			require.NoError(t, err)
-			require.Equal(t, Account{Balance: proof.Balance, Nonce: proof.Nonce, CodeHash: crypto.Keccak256Hash(code), StorageRoot: proof.StorageHash}, *account, "%s at %d", addr, n)
+			require.Equal(t, Account{Balance: *proof.Balance, Nonce: proof.Nonce, CodeHash: crypto.Keccak256Hash(code), StorageRoot: proof.StorageHash}, *account, "%s at %d", addr, n)
 			if addr == contractAddr {
 				roots[account.StorageRoot] = true
 			} else {
@@ -1296,8 +1296,65 @@ func testGetAccount(t *testing.T, v3 bool) {
 	// An earlier block needs the commitment history, as for eth_getProof. The API reads the setting once.
 	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, false) }))
 	earlier := rpc.BlockNumberOrHashWithNumber(1)
-	_, err = newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetAccount(m.Ctx, bankAddr, &earlier)
+	noHistory := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	_, err = noHistory.GetAccount(m.Ctx, bankAddr, &earlier)
 	requirePrunedHistoryCode(t, err)
+	const wantMsg = "Pruned history unavailable: old data not available due to pruning: an earlier block requires commitment history, which this node does not keep: sync the node with --prune.include-commitment-history"
+	require.EqualError(t, err, wantMsg)
+	_, err = noHistory.GetProof(m.Ctx, bankAddr, nil, &earlier)
+	require.EqualError(t, err, wantMsg)
+}
+
+// TestAccountMethodsOverJSONRPC checks eth_getAccount and eth_getAccountInfo as a client sees them, against the sibling
+// methods: the field names and values, null for a missing account, an omitted block as latest, and pending.
+func TestAccountMethodsOverJSONRPC(t *testing.T) {
+	m, bankAddr, contractAddr, _ := chainWithDeployedContract(t)
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	require.NoError(t, server.RegisterName("eth", EthAPI(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil))))
+	client := rpc.DialInProc(server, log.New())
+	t.Cleanup(func() {
+		client.Close()
+		server.Stop()
+	})
+	call := func(method string, params ...any) (string, error) {
+		var res json.RawMessage
+		err := client.CallContext(m.Ctx, &res, method, params...)
+		return string(res), err
+	}
+	value := func(method string, params ...any) string {
+		res, err := call(method, params...)
+		require.NoError(t, err, method)
+		return res
+	}
+	missing := common.HexToAddress("0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddead0")
+
+	for _, addr := range []common.Address{bankAddr, contractAddr, missing} {
+		account, info := value("eth_getAccount", addr, "latest"), value("eth_getAccountInfo", addr, "latest")
+		require.Equal(t, account, value("eth_getAccount", addr), "omitted block is latest")
+		require.Equal(t, info, value("eth_getAccountInfo", addr), "omitted block is latest")
+
+		balance, nonce, code := value("eth_getBalance", addr, "latest"), value("eth_getTransactionCount", addr, "latest"), value("eth_getCode", addr, "latest")
+		require.JSONEq(t, fmt.Sprintf(`{"balance":%s,"nonce":%s,"code":%s}`, balance, nonce, code), info, "%s", addr)
+		if addr == missing {
+			require.Equal(t, "null", account)
+			require.JSONEq(t, `{"balance":"0x0","nonce":"0x0","code":"0x"}`, info)
+			continue
+		}
+		var proof accounts.AccProofResult
+		require.NoError(t, json.Unmarshal([]byte(value("eth_getProof", addr, []string{}, "latest")), &proof))
+		var codeBytes hexutil.Bytes
+		require.NoError(t, json.Unmarshal([]byte(code), &codeBytes))
+		require.JSONEq(t, fmt.Sprintf(`{"balance":%s,"nonce":%s,"codeHash":%q,"storageRoot":%q}`, balance, nonce, crypto.Keccak256Hash(codeBytes).Hex(), proof.StorageHash.Hex()), account, "%s", addr)
+	}
+
+	// pending: eth_getAccount rejects it as eth_getProof does, eth_getAccountInfo answers as eth_getBalance does.
+	_, wantErr := call("eth_getProof", bankAddr, []string{}, "pending")
+	_, err := call("eth_getAccount", bankAddr, "pending")
+	require.Error(t, wantErr)
+	require.Equal(t, wantErr, err)
+	var info AccountInfo
+	require.NoError(t, json.Unmarshal([]byte(value("eth_getAccountInfo", bankAddr, "pending")), &info))
+	require.JSONEq(t, value("eth_getBalance", bankAddr, "pending"), fmt.Sprintf("%q", info.Balance.String()))
 }
 
 func testGetProof(t *testing.T, v3 bool) {
@@ -1551,7 +1608,7 @@ func testGetProofPinsReadSnapshot(t *testing.T, v3 bool) {
 	base.stateCache = stateCache
 	api := newEthApiForTest(base, m.DB, nil, nil)
 
-	proof, err := api.getProof(
+	proof, _, err := api.getProof(
 		m.Ctx,
 		roTx,
 		contractAddress,
@@ -1600,7 +1657,7 @@ func testGetProofIgnoresNewerSharedBranchCache(t *testing.T, v3 bool) {
 
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 	storageKey := common.Hash{}
-	proof, err := api.getProof(
+	proof, _, err := api.getProof(
 		m.Ctx,
 		roTx,
 		contractAddress,

@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
@@ -180,7 +181,12 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	}},
 	{"eth_getAccountInfo", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
-		return apis.eth.GetAccountInfo(ctx, testAddr, &bnh)
+		info, err := apis.eth.GetAccountInfo(ctx, testAddr, &bnh)
+		// It reads the same state as eth_getBalance, so it must fail with the same error.
+		if _, balanceErr := apis.eth.GetBalance(ctx, testAddr, &bnh); fmt.Sprint(err) != fmt.Sprint(balanceErr) {
+			return nil, fmt.Errorf("eth_getAccountInfo error %q, eth_getBalance error %q", fmt.Sprint(err), fmt.Sprint(balanceErr))
+		}
+		return info, err
 	}},
 	{"eth_exist", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.eth.Exist(ctx, testAddr, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
@@ -614,7 +620,7 @@ func TestPruneModeEndpointGating(t *testing.T) {
 							require.ErrorIs(t, err, state.ErrPruned)
 							// The witness entry calls the resolution step, not the endpoint that
 							// sets the code; TestExecutionWitnessReportsPrunedHistoryCode covers it.
-							if strings.HasPrefix(ep.name, "trace_") || (strings.HasPrefix(ep.name, "debug_") && ep.name != "debug_executionWitness") || ep.name == "eth_getAccountInfo" {
+							if strings.HasPrefix(ep.name, "trace_") || (strings.HasPrefix(ep.name, "debug_") && ep.name != "debug_executionWitness") {
 								requirePrunedHistoryCode(t, err)
 							}
 						} else {

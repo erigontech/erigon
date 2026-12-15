@@ -887,9 +887,23 @@ func TestGetAccountInfo(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, `{"balance":"0x0","nonce":"0x0","code":"0x"}`, string(encoded))
 
-	unknown := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(head + 1))
-	_, err = api.GetAccountInfo(m.Ctx, bankAddr, &unknown)
+	// A block after the head is an error and pending is served, both as for eth_getBalance.
+	future := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(head + 1))
+	_, err = api.GetBalance(m.Ctx, bankAddr, &future)
 	require.Error(t, err)
+	pending := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
+	_, err = api.GetBalance(m.Ctx, bankAddr, &pending)
+	require.NoError(t, err)
+	for _, selector := range []rpc.BlockNumberOrHash{future, pending} {
+		info, err := api.GetAccountInfo(m.Ctx, bankAddr, &selector)
+		balance, wantErr := api.GetBalance(m.Ctx, bankAddr, &selector)
+		if wantErr != nil {
+			require.EqualError(t, err, wantErr.Error(), "%s", selector)
+			continue
+		}
+		require.NoError(t, err, "%s", selector)
+		require.Equal(t, *balance, info.Balance, "%s", selector)
+	}
 }
 
 // A pooled transaction is priced at its fee cap, and carries no location.

@@ -174,12 +174,7 @@ type AccountInfo struct {
 // GetAccountInfo implements eth_getAccountInfo. Returns the balance, nonce and code of an account, which are zero for an
 // account that does not exist.
 func (api *APIImpl) GetAccountInfo(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*AccountInfo, error) {
-	info, err := api.accountInfo(ctx, api.db, address, blockOrLatest(blockNrOrHashArg))
-	return info, wrapPrunedHistory(err)
-}
-
-func (api *BaseAPI) accountInfo(ctx context.Context, db kv.TemporalRoDB, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (*AccountInfo, error) {
-	tx, reader, err := api.stateReaderAt(ctx, db, blockNrOrHash)
+	tx, reader, err := api.stateReaderAt(ctx, api.db, blockOrLatest(blockNrOrHashArg))
 	if err != nil {
 		return nil, err
 	}

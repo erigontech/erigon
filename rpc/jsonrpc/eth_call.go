@@ -476,31 +476,37 @@ func (k *StorageKeys) UnmarshalJSON(input []byte) error {
 
 // GetProof implements eth_getProof; historical blocks are supported as far back as the commitment history allows.
 func (api *APIImpl) GetProof(ctx context.Context, address common.Address, storageKeys StorageKeys, blockNrOrHashArg *rpc.BlockNumberOrHash) (*accounts.AccProofResult, error) {
+	proof, _, err := api.proofAt(ctx, address, storageKeys, blockNrOrHashArg)
+	return proof, err
+}
+
+// proofAt builds the proof of eth_getProof and reports whether the account is in the state trie.
+func (api *APIImpl) proofAt(ctx context.Context, address common.Address, storageKeys StorageKeys, blockNrOrHashArg *rpc.BlockNumberOrHash) (*accounts.AccProofResult, bool, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	if len(storageKeys) > maxGetProofKeys {
-		return nil, &rpc.CustomError{
+		return nil, false, &rpc.CustomError{
 			Message: fmt.Sprintf("too many storage keys requested (max %d, got %d)", maxGetProofKeys, len(storageKeys)),
 			Code:    rpc.ErrCodeInvalidParams,
 		}
 	}
 	if err := rejectPendingState(blockNrOrHash); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	roTx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer roTx.Rollback()
 
 	blockNumber, _, isLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, roTx, api._blockReader)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	err = api.BaseAPI.checkPruneState(ctx, roTx, blockNumber)
 	if err != nil {
-		return nil, wrapPrunedHistory(err)
+		return nil, false, wrapPrunedHistory(err)
 	}
 
 	storageKeysConverted := make([]StorageKeysInfo, len(storageKeys))
@@ -508,16 +514,16 @@ func (api *APIImpl) GetProof(ctx context.Context, address common.Address, storag
 		storageKeysConverted[i].Hash.SetBytes(s)
 		storageKeysConverted[i].KeyLength = len(s)
 	}
-	proof, err := api.getProof(ctx, roTx, address, storageKeysConverted, blockNumber, isLatest, api.logger)
+	proof, exists, err := api.getProof(ctx, roTx, address, storageKeysConverted, blockNumber, isLatest, api.logger)
 	if err != nil {
-		return nil, wrapPrunedHistory(err)
+		return nil, false, wrapPrunedHistory(err)
 	}
-	return proof, nil
+	return proof, exists, nil
 }
 
 // Account is eth_getAccount's answer.
 type Account struct {
-	Balance     *hexutil.U256  `json:"balance"`
+	Balance     hexutil.U256   `json:"balance"`
 	Nonce       hexutil.Uint64 `json:"nonce"`
 	CodeHash    common.Hash    `json:"codeHash"`
 	StorageRoot common.Hash    `json:"storageRoot"`
@@ -526,27 +532,26 @@ type Account struct {
 // GetAccount implements eth_getAccount. Returns the account at a given address, or nil if it does not exist. The storage
 // root is only in the state trie, so it reads the account as eth_getProof does, with the same block limits.
 func (api *APIImpl) GetAccount(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*Account, error) {
-	proof, err := api.GetProof(ctx, address, nil, blockNrOrHashArg)
-	// The proof leaves the code hash zero for an account missing from the trie; an account in it holds the hash of its code.
-	if err != nil || proof.CodeHash == (common.Hash{}) {
+	proof, exists, err := api.proofAt(ctx, address, nil, blockNrOrHashArg)
+	if err != nil || !exists {
 		return nil, err
 	}
-	return &Account{Balance: proof.Balance, Nonce: proof.Nonce, CodeHash: proof.CodeHash, StorageRoot: proof.StorageHash}, nil
+	return &Account{Balance: *proof.Balance, Nonce: proof.Nonce, CodeHash: proof.CodeHash, StorageRoot: proof.StorageHash}, nil
 }
 
-func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address common.Address, storageKeys []StorageKeysInfo, blockNumber uint64, isLatest bool, logger log.Logger) (*accounts.AccProofResult, error) {
+func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address common.Address, storageKeys []StorageKeysInfo, blockNumber uint64, isLatest bool, logger log.Logger) (*accounts.AccProofResult, bool, error) {
 	// get the root hash from header to validate proofs along the way
 	header, err := api._blockReader.HeaderByNumber(ctx, roTx, blockNumber)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if header == nil {
-		return nil, fmt.Errorf("header not found for block %d", blockNumber)
+		return nil, false, fmt.Errorf("header not found for block %d", blockNumber)
 	}
 
 	domains, err := newSnapshotCommitmentDomains(ctx, roTx, logger)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer domains.Close()
 	sdCtx := domains.GetCommitmentContext()
@@ -554,31 +559,31 @@ func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address co
 	if !isLatest {
 		commitmentHistory, err := api.commitmentHistoryEnabled(roTx)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !commitmentHistory {
-			return nil, fmt.Errorf("%w: eth_getProof for an earlier block requires commitment history, which this node does not keep: sync the node with --prune.include-commitment-history", state.ErrPruned)
+			return nil, false, fmt.Errorf("%w: an earlier block requires commitment history, which this node does not keep: sync the node with --prune.include-commitment-history", state.ErrPruned)
 		}
 		// Get first txnum of blockNumber+1 to ensure that correct state root will be restored as of blockNumber has been executed
 		lastTxnInBlock, err := api._txNumReader.Min(ctx, roTx, blockNumber+1)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		commitmentStartingTxNum, err := roTx.Debug().HistoryStartFrom(kv.CommitmentDomain)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if lastTxnInBlock < commitmentStartingTxNum {
-			return nil, fmt.Errorf("%w: commitment start: %d, last tx: %d", state.ErrPruned, commitmentStartingTxNum, lastTxnInBlock)
+			return nil, false, fmt.Errorf("%w: commitment start: %d, last tx: %d", state.ErrPruned, commitmentStartingTxNum, lastTxnInBlock)
 		}
 
 		sdCtx.SetHistoryStateReader(roTx, lastTxnInBlock)
 		_, seekBlockNum, err := domains.SeekCommitment(context.Background(), roTx)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if seekBlockNum != blockNumber {
-			return nil, fmt.Errorf("%w: commitment trie for block %d is at block %d", state.ErrPruned, blockNumber, seekBlockNum)
+			return nil, false, fmt.Errorf("%w: commitment trie for block %d is at block %d", state.ErrPruned, blockNumber, seekBlockNum)
 		}
 	}
 
@@ -589,10 +594,10 @@ func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address co
 
 	nodes, root, err := sdCtx.WitnessNodesByHash(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !bytes.Equal(root, header.Root[:]) {
-		return nil, fmt.Errorf("witness root %x does not match header root %x", root, header.Root[:])
+		return nil, false, fmt.Errorf("witness root %x does not match header root %x", root, header.Root[:])
 	}
 	// set initial response fields
 	proof := &accounts.AccProofResult{
@@ -606,13 +611,13 @@ func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address co
 
 	accountProof, accountRLP, err := witnesstypes.ProofFromNodes(nodes, root, crypto.Keccak256(address[:]))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	proof.AccountProof = toHexBytes(accountProof)
 	var acc accounts.Account
 	if accountRLP != nil {
 		if err := acc.DecodeForHashing(accountRLP); err != nil {
-			return nil, fmt.Errorf("decode account %x from its proof: %w", address, err)
+			return nil, false, fmt.Errorf("decode account %x from its proof: %w", address, err)
 		}
 		proof.Balance = (*hexutil.U256)(new(uint256.Int).Set(&acc.Balance))
 		proof.Nonce = hexutil.Uint64(acc.Nonce)
@@ -627,25 +632,25 @@ func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address co
 				Proof: []hexutil.Bytes{},
 			}
 		}
-		return proof, assertProofVerifies(header.Root, proof)
+		return proof, accountRLP != nil, assertProofVerifies(header.Root, proof)
 	}
 
 	// get storage key proofs
 	for i, storageKey := range storageKeys {
 		// Stop early if the RPC request was canceled while proofs are being built.
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		proof.StorageProof[i].Key = storageKey.EncodeKey()
 		storageProof, leaf, err := witnesstypes.ProofFromNodes(nodes, acc.Root[:], crypto.Keccak256(storageKey.Hash[:]))
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		value := new(uint256.Int)
 		if leaf != nil {
 			b, _, err := rlp.SplitString(leaf)
 			if err != nil {
-				return nil, fmt.Errorf("decode storage %x of %x from its proof: %w", storageKey.Hash, address, err)
+				return nil, false, fmt.Errorf("decode storage %x of %x from its proof: %w", storageKey.Hash, address, err)
 			}
 			value.SetBytes(b)
 		}
@@ -657,7 +662,7 @@ func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address co
 			proof.StorageProof[i].Proof = toHexBytes(storageProof)
 		}
 	}
-	return proof, assertProofVerifies(header.Root, proof)
+	return proof, true, assertProofVerifies(header.Root, proof)
 }
 
 // assertProofVerifies runs only under ERIGON_ASSERT: a serving node relies on the root check.

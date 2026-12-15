@@ -328,7 +328,7 @@ The following table shows the current implementation status of Erigon's RPC daem
 | eth_fillTransaction                        | Yes     |                                                       |
 |                                            |         |                                                       |
 | eth_getProof                               | Yes     | Limited to last 100000 blocks                         |
-| eth_getAccount                             | Yes     | Same block limits as eth_getProof                     |
+| eth_getAccount                             | Yes     | Same cost and block limits as eth_getProof            |
 |                                            |         |                                                       |
 | eth_mining                                 | Yes     | returns true if --mine flag provided                  |
 | eth_coinbase                               | Yes     |                                                       |
