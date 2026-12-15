@@ -386,16 +386,11 @@ func TestBranchPrefetchCoversFoldLeafReads(t *testing.T) {
 				var b2 splitLeafBuilder
 				sc.build(&b2)
 
-				recDB := &leafPrefetchRecordingDB{
-					branches: st.snapshotBranches(),
-					reads:    make(map[leafValueReadKey]int),
+				hashed := make([][]byte, len(b2.keys))
+				for i, k := range b2.keys {
+					hashed[i] = commitment.KeyToHexNibbleHash(k)
 				}
-				prefetch := StartBranchPrefetch(t.Context(), recDB, 4)
-				for _, k := range b2.keys {
-					prefetch.WarmKey(commitment.KeyToHexNibbleHash(k), 0, 0)
-				}
-				require.NoError(t, prefetch.WaitBufferFree(0))
-				prefetch.CloseAndWait()
+				recDB := run(t, st.snapshotBranches(), 4, hashed...)
 
 				st.apply(b2.keys, b2.upds)
 				st.recording = true
