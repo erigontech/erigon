@@ -15,7 +15,7 @@
 
 ### Added
 
-- rpc: add `eth_getAccountInfo`, which returns the balance, nonce and code of an account, and `eth_getAccount`, which returns its balance, nonce, code hash and storage root, or `null` if it does not exist. `eth_getAccount` has the block limits of `eth_getProof`.
+- rpc: add `eth_getAccountInfo`, which returns the balance, nonce and code of an account, and `eth_getAccount`, which returns its balance, nonce, code hash and storage root, or `null` if it does not exist. `eth_getAccount` has the block limits of `eth_getProof` (#27877).
 - rpc: add the native `erc7562Tracer`, which ERC-4337 bundlers use to check user operations against the ERC-7562 validation rules (#27784).
 - txpool: apply EIP-8151 public-mempool policy at the Bogota devnet-3 spec level. Revalidate frame transactions when a recovered signer's code class changes, and reserve separate limits for canonical transaction signatures, other digests, and paymaster recoveries (#27286).
 - execution, txpool: implement EIP-8298 at the Bogota devnet-2 spec level. `SETCODEFROM` lets an account adopt another account's deployed code. Block access lists record the adopted code hash (#26570).
