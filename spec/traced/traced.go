@@ -1919,6 +1919,30 @@ var StorageHistoryCoverage = Translation{
 	},
 }
 
+// StorageHistoryGapError is the recorded translation of 4 rules into
+// node/components/storage/provider_unwind_history_ensure.go,
+// historyGapError.
+//
+// Rules carried:
+//   - Availability.Supply, in spec/lean/Archival/Availability.lean
+//   - Availability.an_unread_catalogue_faults_rather_than_rejects, in spec/lean/Archival/Availability.lean
+//   - Availability.an_unread_catalogue_is_not_an_empty_one, in spec/lean/Archival/Availability.lean
+//   - Availability.supplyAnswer, in spec/lean/Archival/Availability.lean
+//
+// Code hash e4b2a4797a091e97; a test runs it.
+var StorageHistoryGapError = Translation{
+	File:     "node/components/storage/provider_unwind_history_ensure.go",
+	Decl:     "historyGapError",
+	Hash:     "e4b2a4797a091e97",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Availability_Supply,
+		Availability_an_unread_catalogue_faults_rather_than_rejects,
+		Availability_an_unread_catalogue_is_not_an_empty_one,
+		Availability_supplyAnswer,
+	},
+}
+
 // StorageIsHistoryOrIdxOrAccessor is the recorded translation of 12 rules
 // into node/components/storage/provider_unwind_history_ensure.go,
 // isHistoryOrIdxOrAccessor.

@@ -32,6 +32,10 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Availability_Supply
+var _ = traced.Availability_an_unread_catalogue_faults_rather_than_rejects
+var _ = traced.Availability_an_unread_catalogue_is_not_an_empty_one
+var _ = traced.Availability_supplyAnswer
 var _ = traced.Lookup_Near
 var _ = traced.Lookup_a_coordinate_no_reachable_supplier_offers_is_unreadable
 var _ = traced.Lookup_a_gate_wider_than_its_fill_refuses_what_it_alone_names
@@ -77,6 +81,9 @@ var _ = findContiguityHoles
 
 // Lookup.a_gate_wider_than_its_fill_refuses_what_it_alone_names, Lookup.gatePasses, Lookup.one_set_lets_the_fill_satisfy_the_gate
 var _ = findStarvedCoverage
+
+// Availability.Supply, Availability.an_unread_catalogue_faults_rather_than_rejects, Availability.an_unread_catalogue_is_not_an_empty_one, Availability.supplyAnswer
+var _ = historyGapError
 
 // Lookup.coveredByOffer, Lookup.coveredBySpelling, Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer, Lookup.holds, Lookup.offerOf, Lookup.offered, Lookup.placed, Lookup.placing_is_idempotent, Lookup.placing_preserves_the_offer, Lookup.reaching_a_supplier_that_offers_it_answers_value, Lookup.the_offer_does_not_depend_on_the_spelling, Lookup.the_union_covers_what_no_single_supplier_does
 var _ = isHistoryOrIdxOrAccessor

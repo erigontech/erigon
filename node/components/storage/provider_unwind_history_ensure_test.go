@@ -759,3 +759,21 @@ func TestFindContiguityHoles_RaisesEveryDomainTheGateDemands(t *testing.T) {
 	require.ElementsMatch(t, gate, domains,
 		"a domain the gate demands and the fill never looks for is refused unconditionally")
 }
+
+// Nothing read and nothing to find are the same emptiness from the inside, so a
+// node that has consulted no catalogue must say that rather than report on
+// supply it never asked about.
+func TestHistoryGapErrorSeparatesAnUnreadCatalogueFromAnEmptyOne(t *testing.T) {
+	t.Parallel()
+	holes := []historyHole{{domain: "accounts", step: 397}}
+
+	unread := historyGapError(384, 399, holes, false)
+	require.ErrorContains(t, unread, "no catalogue has been read yet",
+		"an unread catalogue is unreadable, not absent supply")
+	require.NotContains(t, unread.Error(), "no supplier offers these steps",
+		"the node has not asked, so it cannot report on what suppliers offer")
+
+	read := historyGapError(384, 399, holes, true)
+	require.ErrorContains(t, read, "no supplier offers these steps",
+		"a catalogue that was read and names nothing is a real absence")
+}

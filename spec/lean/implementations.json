@@ -988,6 +988,21 @@
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
+    "decl": "historyGapError",
+    "rules": [
+      "Availability.Supply",
+      "Availability.an_unread_catalogue_faults_rather_than_rejects",
+      "Availability.an_unread_catalogue_is_not_an_empty_one",
+      "Availability.supplyAnswer"
+    ],
+    "hash": "e4b2a4797a091e97",
+    "evidence": "exercised",
+    "tags": [
+      "Availability.an_unread_catalogue_is_not_an_empty_one"
+    ]
+  },
+  {
+    "file": "node/components/storage/provider_unwind_history_ensure.go",
     "decl": "isHistoryOrIdxOrAccessor",
     "rules": [
       "Lookup.coveredByOffer",

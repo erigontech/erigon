@@ -189,11 +189,10 @@ func (p *Provider) ensureHistoryForUnwindWalk(ctx context.Context, opts UnwindOp
 	// the alternative is a recomputed root that is wrong rather than
 	// missing.
 	if holes := findContiguityHoles(needed, p.snapDir, baselineStep, coverEndStep, stepSize); len(holes) > 0 {
-		needed = append(needed, itemsForHoles(p.availableFiles(), holes, stepSize)...)
+		available := p.availableFiles()
+		needed = append(needed, itemsForHoles(available, holes, stepSize)...)
 		if remaining := findContiguityHoles(needed, p.snapDir, baselineStep, coverEndStep, stepSize); len(remaining) > 0 {
-			return noop, fmt.Errorf(
-				"history contiguity gap in [%d, %d): %s — no supplier offers these steps and neither the registry nor the ledger names them",
-				baselineStep, coverEndStep, formatHoles(remaining))
+			return noop, historyGapError(baselineStep, coverEndStep, remaining, len(available) > 0)
 		}
 		if p.logger != nil {
 			p.logger.Info("[storage] Provider.Unwind: filled history contiguity gap from peers",
@@ -664,6 +663,23 @@ func (p *Provider) availableFiles() map[string]*snapshot.FileEntry {
 		}
 	}
 	return out
+}
+
+// spec:Availability.an_unread_catalogue_is_not_an_empty_one
+//
+// historyGapError says what a gap the fetch could not fill means. An empty
+// supply view is ambiguous: a catalogue nobody has read yet and one that names
+// nothing are the same emptiness from here, and only the second is evidence
+// about what suppliers hold.
+func historyGapError(baselineStep, coverEndStep uint64, remaining []historyHole, supplyRead bool) error {
+	if !supplyRead {
+		return fmt.Errorf(
+			"history contiguity gap in [%d, %d): %s — no catalogue has been read yet, so whether a supplier offers these steps is unknown",
+			baselineStep, coverEndStep, formatHoles(remaining))
+	}
+	return fmt.Errorf(
+		"history contiguity gap in [%d, %d): %s — no supplier offers these steps and neither the registry nor the ledger names them",
+		baselineStep, coverEndStep, formatHoles(remaining))
 }
 
 func findContiguityHoles(needed []snapcfg.PreverifiedItem, snapDir string, baselineStep, coverEndStep, stepSize uint64) []historyHole {

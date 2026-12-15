@@ -306,6 +306,37 @@ theorem an_unreadable_level_faults_rather_than_rejects (st : Staged)
     outcome (verdict st) = Outcome.faulted ∧ outcome (verdict st) ≠ Outcome.rejected := by
   simp [h, outcome]
 
+/-- What a node has to go on about supply: whether it has read a catalogue at
+    all, and what that catalogue names. The two are separate because an empty
+    listing is ambiguous on its own -- nothing read and nothing to find are the
+    same emptiness from the inside. -/
+structure Supply where
+  read  : Bool
+  names : Listing
+
+/-- What a coordinate the node cannot cover locally means, given what it has
+    read about supply. -/
+def supplyAnswer (s : Supply) (c : Boundary) : Answer :=
+  if !s.read then Answer.unreadable
+  else if s.names.any (fun m => covers m c) then Answer.value
+  else Answer.absent
+
+/-- **An unread catalogue answers unreadable, never absent.** Both are the empty
+    listing, so a node reading absence off one it never read reports on supply it
+    has not consulted -- and names the steps as unoffered when what it knows is
+    only that it has not asked. -/
+theorem an_unread_catalogue_is_not_an_empty_one (c : Boundary) :
+    supplyAnswer ⟨false, []⟩ c = Answer.unreadable ∧
+    supplyAnswer ⟨true, []⟩ c = Answer.absent := by
+  constructor <;> simp [supplyAnswer]
+
+/-- **So it faults rather than rejects.** The refusal belongs to the archive
+    that has not been read, not to the caller that asked. -/
+theorem an_unread_catalogue_faults_rather_than_rejects (c : Boundary) :
+    outcome (supplyAnswer ⟨false, []⟩ c) = Outcome.faulted ∧
+    outcome (supplyAnswer ⟨false, []⟩ c) ≠ Outcome.rejected := by
+  constructor <;> simp [supplyAnswer, outcome]
+
 /-- The cap every level shares, and what one level does to it. -/
 abbrev Cap := Boundary
 
