@@ -321,8 +321,32 @@ func TestBlockAttesterSlashingIsSeenWhenHeadAlreadySlashed(t *testing.T) {
 	require.NoError(t, s.SetValidatorSlashed(1, true))
 	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
 
-	require.EqualError(t, store.OnBlockAttesterSlashing(slashing), "no slashable validators in intersection")
+	require.NoError(t, store.OnBlockAttesterSlashing(slashing))
 	require.True(t, store.isUnequivocating(1))
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
+}
+
+func TestBlockAttesterSlashingIsSeenWhileSyncing(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	require.NoError(t, s.SetValidatorSlashed(1, true))
+	require.True(t, store.syncedDataManager.Syncing())
+
+	require.NoError(t, store.OnBlockAttesterSlashing(slashing))
+	require.True(t, store.isUnequivocating(1))
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
+}
+
+func TestBlockAndGossipAttesterSlashingConcurrently(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	require.NoError(t, s.SetValidatorSlashed(1, true))
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+
+	gossip := make(chan error, 1)
+	go func() { gossip <- store.OnAttesterSlashing(slashing, false, false) }()
+	require.NoError(t, store.OnBlockAttesterSlashing(slashing))
+	if err := <-gossip; !errors.Is(err, ErrIgnore) {
+		require.EqualError(t, err, "no slashable validators in intersection")
+	}
 	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
 }
 

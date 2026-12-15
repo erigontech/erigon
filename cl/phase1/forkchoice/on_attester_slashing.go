@@ -83,14 +83,12 @@ func (f *ForkChoiceStore) OnBlockAttesterSlashing(attesterSlashing *cltypes.Atte
 	if !errors.Is(err, errNoSlashableValidators) {
 		return err
 	}
-	intersection, intersectionErr := attesterSlashingIntersection(attesterSlashing)
-	if intersectionErr != nil {
-		return intersectionErr
-	}
+	// OnAttesterSlashing returns errNoSlashableValidators only after the intersection succeeded.
+	intersection, _ := attesterSlashingIntersection(attesterSlashing)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.markAttesterSlashingIndicesSeen(intersection)
-	return err
+	return nil
 }
 
 // prepareAttesterSlashing either processes the slashing under the lock and returns done,
@@ -321,7 +319,7 @@ func intersectAttestingIndices(left, right solid.IterableSSZ[uint64]) []uint64 {
 
 func (f *ForkChoiceStore) allAttesterSlashingIndicesSeen(indices []uint64) bool {
 	for _, index := range indices {
-		if !isEquivocating(f.seenAttesterSlashingIndices, index) {
+		if !isBitSet(f.seenAttesterSlashingIndices, index) {
 			return false
 		}
 	}
@@ -333,7 +331,7 @@ func (f *ForkChoiceStore) markAttesterSlashingIndicesSeen(indices []uint64) {
 		if missing := int(index/8) + 1 - len(f.seenAttesterSlashingIndices); missing > 0 {
 			f.seenAttesterSlashingIndices = append(f.seenAttesterSlashingIndices, make([]byte, missing)...)
 		}
-		f.seenAttesterSlashingIndices[index/8] |= 1 << (index % 8)
+		writeToBitset(f.seenAttesterSlashingIndices, int(index), true)
 	}
 }
 
