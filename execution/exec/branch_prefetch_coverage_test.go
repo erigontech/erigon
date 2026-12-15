@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/execution/commitment"
 	v2 "github.com/erigontech/erigon/execution/commitment/v2"
 )
@@ -137,23 +138,17 @@ func (b *splitLeafBuilder) account(addr common.Address, bal, nonce uint64, codeH
 }
 
 func (b *splitLeafBuilder) storage(addr common.Address, slot common.Hash, val byte) {
-	var k [length.Addr + length.Hash]byte
-	copy(k[:length.Addr], addr[:])
-	copy(k[length.Addr:], slot[:])
 	u := commitment.Update{
 		Flags:      commitment.StorageUpdate,
 		StorageLen: 1,
 	}
 	u.Storage[0] = val
-	b.keys = append(b.keys, k[:])
+	b.keys = append(b.keys, dbutils.GenerateStoragePlainKey(addr, slot))
 	b.upds = append(b.upds, u)
 }
 
 func (b *splitLeafBuilder) deleteStorage(addr common.Address, slot common.Hash) {
-	var k [length.Addr + length.Hash]byte
-	copy(k[:length.Addr], addr[:])
-	copy(k[length.Addr:], slot[:])
-	b.keys = append(b.keys, k[:])
+	b.keys = append(b.keys, dbutils.GenerateStoragePlainKey(addr, slot))
 	b.upds = append(b.upds, commitment.Update{Flags: commitment.DeleteUpdate})
 }
 
@@ -172,11 +167,7 @@ func splitLeafSlot(i int) common.Hash {
 }
 
 func splitLeafCodeHash() common.Hash {
-	var h common.Hash
-	for i := range h {
-		h[i] = 0x01
-	}
-	return h
+	return common.BytesToHash(bytes.Repeat([]byte{0x01}, length.Hash))
 }
 
 func splitLeafBase(b *splitLeafBuilder) {
