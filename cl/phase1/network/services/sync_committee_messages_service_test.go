@@ -122,6 +122,15 @@ func TestSyncCommitteesIgnorePhase0(t *testing.T) {
 	require.ErrorIs(t, s.ProcessMessage(t.Context(), new(uint64), msg), ErrIgnore)
 }
 
+func TestSyncCommitteesIgnoreVerifiedMessageWithoutCommittee(t *testing.T) {
+	s, synced, _ := setupSyncCommitteesServiceTest(t, gomock.NewController(t))
+	head := state.New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, head.SetSlot(1))
+	require.NoError(t, synced.OnOwnedHeadStateWithBlockRoot(head, common.Hash{}))
+	err := s.(*syncCommitteeMessagesService).storeVerifiedMessage(0, &cltypes.SyncCommitteeMessage{Slot: 0})
+	require.ErrorIs(t, err, ErrIgnore)
+}
+
 func TestSyncCommitteesBadTiming(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
