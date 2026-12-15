@@ -1111,11 +1111,14 @@ func (sd *SharedDomains) SetDiscardCommitment(v bool) {
 }
 
 func (sd *SharedDomains) IteratePrefix(domain kv.Domain, prefix []byte, roTx kv.Tx, it func(k []byte, v []byte) (cont bool, err error)) error {
-	if domain == kv.StorageDomain && len(sd.wipedStorage) > 0 {
+	for s := sd; domain == kv.StorageDomain && s != nil; s = s.parent {
+		if len(s.wipedStorage) == 0 {
+			continue
+		}
 		if len(prefix) < length.Addr {
 			return errors.New("IteratePrefix: a prefix shorter than an address can cover storage wiped in memory")
 		}
-		if sd.StorageWiped(prefix) {
+		if s.StorageWiped(prefix) {
 			roTx = nil
 		}
 	}
@@ -1951,7 +1954,7 @@ func (sd *SharedDomains) domainPut(domain kv.Domain, roTx kv.TemporalTx, k, v []
 		return err
 	}
 	// A later in-memory wipe removes only the slots it finds in memory, so there an equal storage value is kept too.
-	keepEqual := sd.wipedStorage != nil && domain == kv.StorageDomain
+	keepEqual := domain == kv.StorageDomain && sd.wipesStorage()
 	if domain != kv.RCacheDomain && !keepEqual && bytes.Equal(prevVal, v) {
 		return nil
 	}
@@ -2068,8 +2071,8 @@ func (sd *SharedDomains) wipesStorage() bool {
 	return false
 }
 
-// DeleteStorageSubtree makes the next commitment drop the storage subtree of address. Only commitment that collects
-// updates (commitment.ModeCollect) does this; in other modes the storage subtree stays.
+// DeleteStorageSubtree makes the next commitment drop the storage subtree of address. Only the modes that keep key
+// updates (commitment.ModeCollect and commitment.ModeUpdate) carry this mark; other modes lose it.
 func (sd *SharedDomains) DeleteStorageSubtree(address []byte) {
 	sd.sdCtx.GetUpdates().TouchPlainKey(string(address), nil, func(c *commitment.KeyUpdate, _ []byte) { c.Update.DeleteStorageSubtree = true })
 }
@@ -2083,6 +2086,7 @@ func (sd *SharedDomains) DomainDelPrefix(domain kv.Domain, roTx kv.TemporalTx, p
 			return fmt.Errorf("DomainDelPrefix: a storage wipe needs an address, got %d bytes", len(prefix))
 		}
 		sd.wipedStorage[string(prefix)] = txNum
+		sd.sdCtx.GetUpdates().UntouchStorage(string(prefix))
 		sd.DeleteStorageSubtree(prefix)
 	}
 
@@ -2150,6 +2154,9 @@ func (sd *SharedDomains) ComputeCommitment(ctx context.Context, tx kv.TemporalTx
 	// the original block's diffset so they can be properly reverted on unwind.
 	if err := sd.FlushPendingUpdates(tx); err != nil {
 		return nil, err
+	}
+	if sd.sdCtx.HasFeed() && sd.wipesStorage() {
+		return nil, errors.New("ComputeCommitment: a commitment feed does not carry in-memory storage wipes")
 	}
 	return sd.sdCtx.ComputeCommitment(ctx, tx, saveStateAfter, blockNum, txNum, logPrefix, onProgress)
 }

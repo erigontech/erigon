@@ -2887,6 +2887,33 @@ func TestSharedDomain_InMemStorageWipesKeepTheirContract(t *testing.T) {
 		v, _, err := child.GetLatest(kv.StorageDomain, rwTx, stored)
 		require.NoError(t, err)
 		require.Empty(t, v)
+		require.NoError(t, child.IteratePrefix(kv.StorageDomain, wiped[:], rwTx, func(k, _ []byte) (bool, error) {
+			t.Errorf("wiped slot %x", k)
+			return true, nil
+		}))
+	})
+	t.Run("a child keeps its equal value put before the parent wipe", func(t *testing.T) {
+		parent, child := newWiping(t), newDomains(t)
+		child.SetParent(parent)
+		require.NoError(t, child.DomainPut(kv.StorageDomain, rwTx, stored, []byte{1}, 2, nil))
+		wipe(parent, wiped)
+		v, _, err := child.GetLatest(kv.StorageDomain, rwTx, stored)
+		require.NoError(t, err)
+		require.Equal(t, []byte{1}, v)
+	})
+	t.Run("a wipe drops the pending touches of its storage", func(t *testing.T) {
+		want := root(t, func(sd *execctx.SharedDomains) { wipe(sd, wiped) })
+		got := root(t, func(sd *execctx.SharedDomains) {
+			require.NoError(t, sd.GetCommitmentCtx().TouchKeyFromState(rwTx, stored))
+			wipe(sd, wiped)
+		})
+		require.Equal(t, want, got)
+	})
+	t.Run("no commitment from a feed with wipes", func(t *testing.T) {
+		sd := newWiping(t)
+		sd.GetCommitmentCtx().SetFeed(&commitment.Feed{})
+		_, err := sd.ComputeCommitment(t.Context(), rwTx, false, 2, 4, "", nil)
+		require.Error(t, err)
 	})
 	t.Run("a descendant of a wiping domain cannot flush, merge or unwind", func(t *testing.T) {
 		parent, child := newWiping(t), newDomains(t)
