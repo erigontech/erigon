@@ -393,11 +393,8 @@ func TestAggregateAndProofAlreadySeenBeforeTargetAncestor(t *testing.T) {
 
 func TestAggregateAndProofSeenAggregatorIsIgnoredBeforeTargetEpochCheck(t *testing.T) {
 	agg, s := getAggregateAndProofAndState()
-	aggService, sd, fcu := setupAggregateAndProofTest(t)
+	aggService, sd, _ := setupAggregateAndProofTest(t)
 	require.NoError(t, sd.OnHeadState(s))
-	fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
-	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
-	fcu.Headers[agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
 	message := agg.SignedAggregateAndProof.Message
 	message.Aggregate.Data.Target.Epoch--
 	aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
@@ -411,41 +408,17 @@ func TestAggregateAndProofSeenAggregatorIsIgnoredBeforeTargetEpochCheck(t *testi
 }
 
 func TestAggregateAndProofUnseenAggregatorWithExpiredTargetIsRejected(t *testing.T) {
-	saveSignatureGlobals(t)
-	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
-	cfg := clparams.MainnetBeaconConfig
 	agg, s := getAggregateAndProofAndState()
-	epoch := agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot / cfg.SlotsPerEpoch
-	service, _ := setupValidAggregateGossipMessage(t, &cfg, agg, s, cfg.GetCurrentStateVersion(epoch))
-	impl := service.(*aggregateAndProofServiceImpl)
+	service, sd, _ := setupAggregateAndProofGossipTestWithConfig(t, &clparams.MainnetBeaconConfig)
+	require.NoError(t, sd.OnHeadState(s))
 	message := agg.SignedAggregateAndProof.Message
-	impl.seenAggreatorIndexes.add(seenAggregateIndex{epoch: epoch, index: message.AggregatorIndex + 1}, common.Hash{0x81})
+	epoch := message.Aggregate.Data.Target.Epoch
+	service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{epoch: epoch, index: message.AggregatorIndex + 1}, common.Hash{0x81})
 	message.Aggregate.Data.Target.Epoch = epoch - 5
 	agg.ImmediateProcess = true
 
 	err := service.ProcessMessage(context.Background(), nil, agg)
 	require.EqualError(t, err, "invalid target epoch in aggregate and proof")
-}
-
-func TestAggregateAndProofImmediateRetryAfterThePropagationWindowIsIgnored(t *testing.T) {
-	saveSignatureGlobals(t)
-	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
-	cfg := clparams.MainnetBeaconConfig
-	agg, s := getAggregateAndProofAndState()
-	epoch := agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot / cfg.SlotsPerEpoch
-	service, _ := setupValidAggregateGossipMessage(t, &cfg, agg, s, cfg.GetCurrentStateVersion(epoch))
-	syncedData := service.(*aggregateAndProofServiceImpl).syncedDataManager
-	agg.ImmediateProcess = true
-	require.NoError(t, service.ProcessMessage(context.Background(), nil, agg))
-
-	later, err := s.Copy()
-	require.NoError(t, err)
-	require.NoError(t, later.SetSlot(s.Slot()+2*cfg.SlotsPerEpoch))
-	require.NoError(t, syncedData.OnHeadState(later))
-
-	err = service.ProcessMessage(context.Background(), nil, agg)
-	require.ErrorIs(t, err, ErrIgnore)
-	require.NotErrorIs(t, err, ErrAggregatorAlreadySeen, "an exact retry after the window must not be allowed to publish again")
 }
 
 func TestAggregateAndProofSuccess(t *testing.T) {
@@ -918,6 +891,10 @@ func TestAggregateAndProofImmediateRetryReturnsAlreadySeenOnlyForSameAggregate(t
 	require.ErrorIs(t, err, ErrIgnore)
 	require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
 	require.NotErrorIs(t, err, ErrAggregatorAlreadySeen)
+	service.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(&cfg, s.Slot()+2*cfg.SlotsPerEpoch, 0)
+	err = service.ProcessMessage(context.Background(), nil, agg)
+	require.ErrorIs(t, err, ErrIgnore)
+	require.NotErrorIs(t, err, ErrAggregatorAlreadySeen, "an exact retry after the window must not be allowed to publish again")
 }
 
 // Mainnet can have MAX_COMMITTEES_PER_SLOT * TARGET_AGGREGATORS_PER_COMMITTEE aggregators per slot. An aggregator seen
