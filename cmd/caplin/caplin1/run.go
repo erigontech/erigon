@@ -184,6 +184,12 @@ func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVer
 			if err := s.UpgradeToGloas(); err != nil {
 				return err
 			}
+		case clparams.HezeVersion:
+			if err := s.UpgradeToHeze(); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("no genesis state upgrade to version %d", v)
 		}
 	}
 	return nil
