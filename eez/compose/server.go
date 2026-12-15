@@ -23,6 +23,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
@@ -93,14 +94,18 @@ func NewServer(config Config, sequencer common.Address, heads Heads, blocks Bloc
 }
 
 // GRPC returns a gRPC server serving s, with compose.v1's message cap and
-// keepalive.
-func (s *Server) GRPC() *grpc.Server {
-	g := grpc.NewServer(
+// keepalive, under creds when set, else in plaintext.
+func (s *Server) GRPC(creds credentials.TransportCredentials) *grpc.Server {
+	opts := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(MaxMessageBytes), grpc.MaxSendMsgSize(MaxMessageBytes),
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: keepaliveInterval, Timeout: keepaliveTimeout}),
 		// Composers ping every keepaliveInterval, with or without a stream.
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: keepaliveInterval / 2, PermitWithoutStream: true}),
-	)
+	}
+	if creds != nil {
+		opts = append(opts, grpc.Creds(creds))
+	}
+	g := grpc.NewServer(opts...)
 	composepb.RegisterComposeServer(g, s)
 	return g
 }

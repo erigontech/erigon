@@ -50,7 +50,7 @@ func dialSequencer(ctx context.Context, chainConfig *chain.Config, chain *derive
 	if err != nil {
 		return nil, err
 	}
-	client, err := compose.NewClient(c.Sequencer, link, signer, domain, c.Name, logger)
+	client, err := compose.NewClient(c.Sequencer, c.SequencerTLS, link, signer, domain, c.Name, logger)
 	if err != nil {
 		return nil, fmt.Errorf("%w: --%s: %w", eez.ErrConfig, eez.ComposerSequencerFlag.Name, err)
 	}
@@ -82,7 +82,7 @@ func buildProcess(ctx context.Context, p *compose.Process, chainConfig *chain.Co
 		return nil, nil, err
 	}
 	p.Produce(compose.ProducerConfig{Header: chain.HeaderByHash, Propose: proposer.Propose, Composer: comp, Refuse: chain.Refusals().Refuse})
-	logger.Info("[eez] composer process mode", "sequencer", c.Sequencer, "instance", p.Client().Instance(), "name", c.Name,
+	logger.Info("[eez] composer process mode", "sequencer", c.Sequencer, "mutualTLS", c.SequencerTLS != nil, "instance", p.Client().Instance(), "name", c.Name,
 		"feeRecipient", c.FeeRecipient, "maxGas", c.MaxGas, "l1Front", c.L1Front, "l2Front", c.L2Front)
 	return fronts, closeL1, nil
 }

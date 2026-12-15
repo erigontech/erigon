@@ -191,7 +191,7 @@ func newHarnessOf(t *testing.T, signer common.Address) *harness {
 	lis, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	h.addr = lis.Addr().String()
-	g := h.server.GRPC()
+	g := h.server.GRPC(nil)
 	go func() { _ = g.Serve(lis) }()
 	t.Cleanup(g.Stop)
 	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))

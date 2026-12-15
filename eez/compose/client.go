@@ -19,6 +19,7 @@ package compose
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"slices"
@@ -29,6 +30,7 @@ import (
 	"google.golang.org/grpc"
 	grpcbackoff "google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
@@ -140,19 +142,23 @@ type Client struct {
 	built []*types.Block
 }
 
-// NewClient returns a client of the sequencer at url, http://host:port,
-// whose heads sequencer signs under domain, subscribing as config with
-// name, empty for the sequencer to name it after its instance. It connects
-// on first use.
-func NewClient(url string, config Config, sequencer common.Address, domain seqsig.Domain, name string, logger log.Logger) (*Client, error) {
+// NewClient returns a client of the sequencer at url, http://host:port, or
+// https://host:port reached under tlsConfig, whose heads sequencer signs
+// under domain, subscribing as config with name, empty for the sequencer to
+// name it after its instance. It connects on first use.
+func NewClient(url string, tlsConfig *tls.Config, config Config, sequencer common.Address, domain seqsig.Domain, name string, logger log.Logger) (*Client, error) {
 	target, secure, err := prove.Target(url)
 	if err != nil {
 		return nil, err
 	}
-	if secure {
-		return nil, fmt.Errorf("sequencer %s: compose.v1 runs in plaintext; an https sequencer needs mutual TLS, not yet supported", target)
+	creds := insecure.NewCredentials()
+	switch {
+	case secure != (tlsConfig != nil):
+		return nil, fmt.Errorf("sequencer %s: an https sequencer takes mutual TLS, an http one plaintext", target)
+	case secure:
+		creds = credentials.NewTLS(tlsConfig)
 	}
-	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()),
+	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(creds),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(MaxMessageBytes), grpc.MaxCallRecvMsgSize(MaxMessageBytes)),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: keepaliveInterval, Timeout: keepaliveTimeout, PermitWithoutStream: true}),
 		grpc.WithConnectParams(grpc.ConnectParams{Backoff: grpcbackoff.Config{BaseDelay: reconnectMin, Multiplier: 2, Jitter: 0.2, MaxDelay: reconnectMax}}))

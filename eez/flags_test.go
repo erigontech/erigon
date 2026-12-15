@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/config"
+	"github.com/erigontech/erigon/eez/internal/testfixtures"
 	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/types"
@@ -562,13 +563,29 @@ func TestComposeListenFlags(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 300*time.Millisecond, cfg.Sequencer.Composer.TicketTimeout)
 
+	require.Nil(t, cfg.Sequencer.Composer.ComposeTLS)
+
+	// Mutual TLS takes the composers' CA, the certificate and its key.
+	ca := testfixtures.PEMCert(t, dir, "ca", nil)
+	testfixtures.PEMCert(t, dir, "server", ca)
+	file := func(name string) string { return filepath.Join(dir, name) }
+	tlsFlags := []string{"--eez.compose.tls.cacert=" + file("ca.pem"), "--eez.compose.tls.cert=" + file("server.pem"), "--eez.compose.tls.key=" + file("server.key")}
+	cfg, err = parse(t, append(slices.Clone(listen), tlsFlags...)...)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Sequencer.Composer.ComposeTLS)
+
 	for want, args := range map[string][]string{
-		"requires --eez.sequencer.keyfile":     append(slices.Clone(composer), "--eez.compose.listen=127.0.0.1:9550"),
-		"not --eez.composer.l1front":           append(slices.Clone(listen), "--eez.composer.l1front=127.0.0.1:8547"),
-		"tickettimeout requires --eez.compose": append(slices.Clone(composer), "--eez.compose.tickettimeout=300ms"),
-		"is under 100ms":                       append(slices.Clone(listen), "--eez.compose.tickettimeout=50ms"),
-		"is not host:port":                     append(slices.Clone(composer), "--eez.compose.listen=nohost"),
-		"listen requires --eez.composer":       {"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.sequencer", "--eez.proof.time=5s", "--eez.compose.listen=127.0.0.1:9550"},
+		"--eez.compose.tls.key not set":                              append(slices.Clone(listen), tlsFlags[:2]...),
+		"--eez.compose.tls.cacert and --eez.compose.tls.key not set": append(slices.Clone(listen), tlsFlags[1]),
+		"--eez.compose.tls.cert requires --eez.compose.listen":       append(slices.Clone(composer), tlsFlags...),
+		"--eez.compose.tls":                                          append(slices.Clone(listen), tlsFlags[0], tlsFlags[1], "--eez.compose.tls.key="+file("ca.key")),
+		"--eez.compose.tls.cacert requires --eez.sequencer":          append([]string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545"}, tlsFlags[0]),
+		"requires --eez.sequencer.keyfile":                           append(slices.Clone(composer), "--eez.compose.listen=127.0.0.1:9550"),
+		"not --eez.composer.l1front":                                 append(slices.Clone(listen), "--eez.composer.l1front=127.0.0.1:8547"),
+		"tickettimeout requires --eez.compose":                       append(slices.Clone(composer), "--eez.compose.tickettimeout=300ms"),
+		"is under 100ms":                                             append(slices.Clone(listen), "--eez.compose.tickettimeout=50ms"),
+		"is not host:port":                                           append(slices.Clone(composer), "--eez.compose.listen=nohost"),
+		"listen requires --eez.composer":                             {"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.sequencer", "--eez.proof.time=5s", "--eez.compose.listen=127.0.0.1:9550"},
 	} {
 		_, err := parse(t, args...)
 		require.ErrorIs(t, err, ErrConfig, want)
@@ -796,6 +813,19 @@ func TestComposerProcessFlags(t *testing.T) {
 	without := func(flag string) []string {
 		return slices.DeleteFunc(slices.Clone(process), func(a string) bool { return strings.HasPrefix(a, flag) })
 	}
+
+	// An https sequencer is reached over mutual TLS.
+	dir := t.TempDir()
+	ca := testfixtures.PEMCert(t, dir, "ca", nil)
+	testfixtures.PEMCert(t, dir, "client", ca)
+	file := func(name string) string { return filepath.Join(dir, name) }
+	tlsFlags := []string{"--eez.composer.sequencer.tls.cacert=" + file("ca.pem"), "--eez.composer.sequencer.tls.cert=" + file("client.pem"), "--eez.composer.sequencer.tls.key=" + file("client.key")}
+	cfg, err = parse(t, append(append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=https://127.0.0.1:9550"), tlsFlags...)...)
+	require.NoError(t, err)
+	require.Equal(t, "https://127.0.0.1:9550", cfg.Composer.Sequencer)
+	require.NotNil(t, cfg.Composer.SequencerTLS)
+	require.Len(t, cfg.Composer.SequencerTLS.Certificates, 1)
+	require.NotNil(t, cfg.Composer.SequencerTLS.RootCAs)
 	for _, c := range []struct {
 		name string
 		args []string
@@ -807,10 +837,17 @@ func TestComposerProcessFlags(t *testing.T) {
 		{"a settlement flag", append(slices.Clone(process), "--eez.poster.keyfile=/k")},
 		{"the sequencer's drain bound", append(slices.Clone(process), "--eez.batch.maxtxs=7")},
 		{"the link's listener", append(slices.Clone(process), "--eez.compose.listen=127.0.0.1:9551")},
+		{"the listener's certificate", append(slices.Clone(process), "--eez.compose.tls.cert=/c")},
+		{"the listener's key", append(slices.Clone(process), "--eez.compose.tls.key=/k")},
+		{"the sequencer's key", append(slices.Clone(process), "--eez.sequencer.keyfile=/k")},
 		{"the overlay", append(slices.Clone(process), "--eez.p2p.listen=/ip4/0.0.0.0/tcp/9100")},
 		{"another head source", append(slices.Clone(process), "--eez.sequencer.rpc=http://seq:8545")},
 		{"beside its L1", append(slices.Clone(process), "--eez.chain=chiado-699169")},
-		{"over TLS", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=https://127.0.0.1:9550")},
+		{"https without TLS", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=https://127.0.0.1:9550")},
+		{"http with TLS", append(slices.Clone(process), tlsFlags...)},
+		{"part of TLS", append(append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=https://127.0.0.1:9550"), tlsFlags[1:]...)},
+		{"a key not the certificate's", append(append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=https://127.0.0.1:9550"), tlsFlags[0], tlsFlags[1], "--eez.composer.sequencer.tls.key="+file("ca.key"))},
+		{"TLS without a sequencer", []string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", tlsFlags[0]}},
 		{"no port", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=http://127.0.0.1")},
 		{"a path", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=http://127.0.0.1:9550/x")},
 		{"credentials", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=http://user:secret@127.0.0.1:9550")},

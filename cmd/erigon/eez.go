@@ -473,14 +473,14 @@ func newRemoteComposers(ctx context.Context, chainConfig *chain.Config, cfg *eez
 		},
 		L1ChainID: l2.L1ChainID, L2ChainID: link.L2ChainID,
 	}, logger)
-	if host, _, err := net.SplitHostPort(c.ComposeListen); err == nil {
+	if host, _, err := net.SplitHostPort(c.ComposeListen); err == nil && c.ComposeTLS == nil {
 		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-			logger.Warn("[eez] compose.v1 listens beyond loopback: a composer process proves nothing but its secret", "event", "eez.sequencer.compose.not_loopback",
+			logger.Warn("[eez] compose.v1 listens beyond loopback in plaintext: a composer process proves nothing but its secret", "event", "eez.sequencer.compose.not_loopback",
 				"addr", c.ComposeListen)
 		}
 	}
 	server := compose.NewServer(link, signer.Address(), signer, chain, remote, logger)
-	return remote, &composeServer{addr: c.ComposeListen, grpc: server.GRPC(), logger: logger}, nil
+	return remote, &composeServer{addr: c.ComposeListen, grpc: server.GRPC(c.ComposeTLS), mutualTLS: c.ComposeTLS != nil, logger: logger}, nil
 }
 
 // composeConfig returns the compose.v1 configuration of the chain of
@@ -504,9 +504,10 @@ func composeConfig(ctx context.Context, chainConfig *chain.Config, chain *derive
 
 // composeServer serves compose.v1 at addr.
 type composeServer struct {
-	addr   string
-	grpc   *grpc.Server
-	logger log.Logger
+	addr      string
+	grpc      *grpc.Server
+	mutualTLS bool
+	logger    log.Logger
 }
 
 func (s *composeServer) Start() error {
@@ -519,7 +520,7 @@ func (s *composeServer) Start() error {
 			s.logger.Error("[eez] compose.v1 server stopped", "err", err)
 		}
 	}()
-	s.logger.Info("[eez] compose.v1 listening for composers", "event", "eez.sequencer.compose.listening", "addr", ln.Addr())
+	s.logger.Info("[eez] compose.v1 listening for composers", "event", "eez.sequencer.compose.listening", "addr", ln.Addr(), "mutualTLS", s.mutualTLS)
 	return nil
 }
 

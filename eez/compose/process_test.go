@@ -30,7 +30,7 @@ func TestProcessHaltsOnRefusal(t *testing.T) {
 	h := signedHarness(t)
 	other := testConfig
 	other.L2BlockTimeMs++
-	client, err := NewClient("http://"+h.addr, other, testSequencer, testDomain, "test", log.New())
+	client, err := NewClient("http://"+h.addr, nil, other, testSequencer, testDomain, "test", log.New())
 	require.NoError(t, err)
 	halted := make(chan error, 1)
 	p := NewProcess(client, 8, func(err error) { halted <- err }, log.New())
