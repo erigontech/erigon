@@ -1277,10 +1277,12 @@ func TestAddChainSegmentDoesNotExcludeLifecycleReaders(t *testing.T) {
 	statePublished := make(chan struct{})
 	go func() {
 		for {
-			_, _, published := f.GetSyncCommittees(f.beaconCfg.SyncCommitteePeriod(block.Block.Slot))
-			if published {
-				close(statePublished)
-				return
+			if _, ok := f.GetBlockRewards(common.Hash(blockRoot)); ok {
+				if !f.lifecycleMu.TryRLock() {
+					close(statePublished)
+					return
+				}
+				f.lifecycleMu.RUnlock()
 			}
 			runtime.Gosched()
 		}
