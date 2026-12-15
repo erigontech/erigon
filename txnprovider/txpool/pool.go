@@ -2202,6 +2202,10 @@ func (a *txnAdmission) mayQualifyAfterSkippedPenalty() bool {
 	return false
 }
 
+// New submissions are either all local or all remote. Only remote inputs
+// can trigger sender penalties, so skipping a penalty cannot make a local
+// input eligible in the same batch.
+//
 // Each hash occurs once in a gossip batch, so earlier inputs can remove a
 // pooled original but cannot add another copy. Check the sidecar even for a
 // rejected copy if the original may still be pooled at insertion.
@@ -2531,7 +2535,10 @@ func (v *admissionView) planSenderPenalty(p *TxPool, senderID uint64) []*metaTxn
 
 const localAdmissionTimeout = 30 * time.Second
 
-// AddLocalTxns returns one result per input in order when the error is nil.
+// AddLocalTxns expects callers to set every IsLocal flag to true.
+// Submit remote transactions separately through AddRemoteTxns.
+//
+// When the error is nil, AddLocalTxns returns one result per input in order.
 // Success means the entry added by that input was still pooled after promotion.
 // For a local input, DuplicateHash means it passed validation and its hash
 // was already pooled at insertion.
