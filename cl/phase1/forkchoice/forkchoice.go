@@ -1276,6 +1276,14 @@ func (f *ForkChoiceStore) IsPayloadProcessed(blockRoot common.Hash) bool {
 	if status, seen := f.GetRecentExecutionPayloadStatusByRoot(blockRoot); seen && status == execution_client.PayloadStatusInvalidated {
 		return true
 	}
+	f.mu.RLock()
+	for root := range f.executionPayloadRoots[executionBlockHash] {
+		if f.verifiedExecutionPayload.Contains(root) {
+			f.mu.RUnlock()
+			return true
+		}
+	}
+	f.mu.RUnlock()
 	return f.forkGraph.IsPayloadProcessed(blockRoot)
 }
 
@@ -1301,7 +1309,7 @@ func (f *ForkChoiceStore) payloadExecutionHashInvalidated(blockRoot common.Hash)
 	var executionBlockHash common.Hash
 	var ok bool
 	if f.verifiedExecutionPayloadHashes != nil {
-		executionBlockHash, ok = f.verifiedExecutionPayloadHashes.Get(blockRoot)
+		executionBlockHash, ok = f.verifiedExecutionPayloadHashes.Peek(blockRoot)
 	}
 	if !ok && f.forkGraph != nil {
 		if bid := f.executionPayloadBid(blockRoot); bid != nil {
@@ -1309,7 +1317,7 @@ func (f *ForkChoiceStore) payloadExecutionHashInvalidated(blockRoot common.Hash)
 		}
 	}
 	if !ok && f.eth2Roots != nil {
-		executionBlockHash, ok = f.eth2Roots.Get(blockRoot)
+		executionBlockHash, ok = f.eth2Roots.Peek(blockRoot)
 	}
 	if !ok {
 		return false
@@ -1320,7 +1328,7 @@ func (f *ForkChoiceStore) payloadExecutionHashInvalidated(blockRoot common.Hash)
 	if f.executionPayloadStatus == nil {
 		return false
 	}
-	status, ok := f.executionPayloadStatus.Get(executionBlockHash)
+	status, ok := f.executionPayloadStatus.Peek(executionBlockHash)
 	return ok && status == execution_client.PayloadStatusInvalidated
 }
 
@@ -1662,7 +1670,7 @@ func (f *ForkChoiceStore) payloadStatusAuthorityWithRetention(blockRoot common.H
 		}
 	}
 	if f.payloadStatusByRoot != nil {
-		return f.payloadStatusByRoot.Get(blockRoot)
+		return f.payloadStatusByRoot.Peek(blockRoot)
 	}
 	return execution_client.PayloadStatusNone, false
 }

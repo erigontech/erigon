@@ -17,7 +17,10 @@
 package services
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -29,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 )
 
@@ -327,21 +331,13 @@ func TestLoopAdmitsReadyBlockWhileMoreThanRetrySlotsWait(t *testing.T) {
 	service, block, store, _ := newAcceptFixture(t)
 	encoded, err := block.EncodeSSZ(nil)
 	require.NoError(t, err)
-	stateRoots := make(map[[32]byte]common.Hash)
 	for i := range maxConcurrentGossipBlockImports + 1 {
 		copied := cltypes.NewSignedBeaconBlock(service.beaconCfg, block.Version())
 		require.NoError(t, copied.DecodeSSZ(encoded, int(block.Version())))
 		copied.Block.StateRoot = common.Hash{byte(i + 1)}
-		root, err := copied.Block.HashSSZ()
-		require.NoError(t, err)
-		stateRoots[root] = copied.Block.StateRoot
 		service.scheduleBlockForLaterProcessing(copied, nil, true, false)
 	}
-	waiting := &waitingOnBlockStore{onBlockErrorStore: store.onBlockErrorStore}
-	service.blocksScheduledForLaterExecution.Range(func(key, _ any) bool {
-		waiting.ready = stateRoots[key.([32]byte)]
-		return true
-	})
+	waiting := &waitingOnBlockStore{onBlockErrorStore: store.onBlockErrorStore, ready: common.Hash{maxConcurrentGossipBlockImports + 1}}
 	service.forkchoiceStore = waiting
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -447,6 +443,48 @@ func (s *heldRetriesStore) OnBlock(ctx context.Context, block *cltypes.SignedBea
 	return forkchoice.ErrEIP7594ColumnDataNotAvailable
 }
 
+func TestLoopExpiresQueuedBlockThatGetsNoRetrySlot(t *testing.T) {
+	service, block, store, _ := newAcceptFixture(t)
+	encoded, err := block.EncodeSSZ(nil)
+	require.NoError(t, err)
+	schedule := func(id byte) (*cltypes.SignedBeaconBlock, *blockJob) {
+		copied := cltypes.NewSignedBeaconBlock(service.beaconCfg, block.Version())
+		require.NoError(t, copied.DecodeSSZ(encoded, int(block.Version())))
+		copied.Block.StateRoot = common.Hash{id}
+		job, _ := service.scheduleBlockForLaterProcessing(copied, nil, true, false)
+		return copied, job
+	}
+	const queuedID = maxConcurrentGossipBlockImports + 1
+	stalling := &heldRetriesStore{
+		onBlockErrorStore: store.onBlockErrorStore,
+		waiting:           common.Hash{queuedID},
+		stalled:           make(chan struct{}, 2*maxConcurrentGossipBlockImports),
+		finish:            make(chan struct{}),
+	}
+	service.forkchoiceStore = stalling
+	t.Cleanup(func() { close(stalling.finish) })
+	for i := range maxConcurrentGossipBlockImports {
+		schedule(byte(i + 1))
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go service.loop(ctx)
+	for range maxConcurrentGossipBlockImports {
+		receiveWithin(t, stalling.stalled)
+	}
+	queued, job := schedule(queuedID)
+	root, err := queued.Block.HashSSZ()
+	require.NoError(t, err)
+	job.mu.Lock()
+	job.creationTime = time.Now().Add(-blockJobExpiry - time.Second)
+	job.mu.Unlock()
+
+	require.Eventually(t, func() bool {
+		_, found := service.blocksScheduledForLaterExecution.Load(root)
+		return !found
+	}, 2*time.Second, time.Millisecond, "a queued block without a retry slot must still expire")
+}
+
 func TestLoopAdmitsQueuedBlockBeforeStalledRetriesRunAgain(t *testing.T) {
 	service, block, store, _ := newAcceptFixture(t)
 	encoded, err := block.EncodeSSZ(nil)
@@ -517,4 +555,166 @@ func TestScheduledRetryOfLocalFailureBacksOffPayloadPreparationCancels(t *testin
 	require.Equal(t, 1, interrupted, "a failed retry must back off before it cancels payload preparation again")
 	_, queued := service.blocksScheduledForLaterExecution.Load([32]byte(root))
 	require.True(t, queued, "a local failure may be transient, so the block stays queued")
+}
+
+type panickingRetryStore struct {
+	*onBlockErrorStore
+	failuresBeforePanic int32
+	attempts            atomic.Int32
+	entered             chan struct{}
+	release             chan struct{}
+}
+
+func (s *panickingRetryStore) OnBlock(context.Context, *cltypes.SignedBeaconBlock, bool, bool, bool) error {
+	if s.attempts.Add(1) <= s.failuresBeforePanic {
+		return errors.New("local failure")
+	}
+	s.entered <- struct{}{}
+	<-s.release
+	panic("boom")
+}
+
+func newPanickingRetryFixture(t *testing.T, failuresBeforePanic int32) (*blockService, *cltypes.SignedBeaconBlock, *panickingRetryStore, [32]byte) {
+	service, block, store, root := newAcceptFixture(t)
+	panicking := &panickingRetryStore{
+		onBlockErrorStore:   store.onBlockErrorStore,
+		failuresBeforePanic: failuresBeforePanic,
+		entered:             make(chan struct{}, 1),
+		release:             make(chan struct{}),
+	}
+	service.forkchoiceStore = panicking
+	return service, block, panicking, [32]byte(root)
+}
+
+func runRetryAttempt(service *blockService, root [32]byte, job *blockJob) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		service.processScheduledBlock(context.Background(), root, job, time.Now().Add(2*blockRetryMaxDelay))
+	}()
+	return done
+}
+
+func TestScheduledRetryRecoversFromPanicAndEndsTheJob(t *testing.T) {
+	service, block, store, root := newPanickingRetryFixture(t, 1)
+	job, _ := service.scheduleBlockForLaterProcessing(block, nil, true, false)
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	job.mu.Lock()
+	job.retryAfter = time.Time{}
+	job.mu.Unlock()
+	close(store.release)
+
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+
+	_, queued := service.blocksScheduledForLaterExecution.Load(root)
+	require.False(t, queued)
+	require.False(t, service.forkchoiceStore.PayloadImportInProgress(block.Block.Slot))
+}
+
+func TestScheduledRetryPanicRunsPublicationAttachedDuringRetry(t *testing.T) {
+	service, block, store, root := newPanickingRetryFixture(t, 0)
+	job, _ := service.scheduleBlockForLaterProcessing(block, nil, true, false)
+	retry := runRetryAttempt(service, root, job)
+	receiveWithin(t, store.entered)
+	published := false
+	handle := service.SchedulePublishedBlockForLaterProcessing(block, func(context.Context) error {
+		published = true
+		return nil
+	})
+	close(store.release)
+	receiveWithin(t, retry)
+
+	service.processScheduledBlock(t.Context(), root, job, time.Now().Add(2*blockRetryMaxDelay))
+
+	ctx, cancel := context.WithTimeout(t.Context(), acceptTestTimeout)
+	defer cancel()
+	require.NoError(t, handle.Wait(ctx))
+	require.True(t, published)
+}
+
+func TestScheduledRetryPanicKeepsWriteAttachedDuringRetry(t *testing.T) {
+	service, block, store, root := newPanickingRetryFixture(t, 0)
+	job, _ := service.scheduleBlockForLaterProcessing(block, nil, true, false)
+	retry := runRetryAttempt(service, root, job)
+	receiveWithin(t, store.entered)
+	service.scheduleBlockForLaterProcessing(block, nil, false, true)
+	close(store.release)
+	receiveWithin(t, retry)
+	require.False(t, blockPersisted(t, service, common.Hash(root)))
+	job.mu.Lock()
+	require.False(t, job.retryAfter.IsZero(), "a panicked retry with a pending write must back off")
+	job.mu.Unlock()
+
+	service.processScheduledBlock(t.Context(), root, job, time.Now().Add(2*blockRetryMaxDelay))
+
+	require.True(t, blockPersisted(t, service, common.Hash(root)))
+	_, queued := service.blocksScheduledForLaterExecution.Load(root)
+	require.False(t, queued)
+}
+
+func TestScheduledRetryLogsInvalidBlockAsWarning(t *testing.T) {
+	service, block, store, root := newAcceptFixture(t)
+	store.onBlockErrorStore.err = fmt.Errorf("%w: bad block", forkchoice.ErrBlockInvalid)
+	store.unblock()
+	job, _ := service.scheduleBlockForLaterProcessing(block, nil, true, false)
+	var output bytes.Buffer
+	previous := log.Root().GetHandler()
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlWarn, log.StreamHandler(&output, log.LogfmtFormat())))
+	defer log.Root().SetHandler(previous)
+
+	service.processScheduledBlock(t.Context(), [32]byte(root), job, time.Now())
+
+	require.Contains(t, output.String(), "Gossip block retry failed import")
+}
+
+type panicOnceOnWriteDB struct {
+	kv.RwDB
+	panicked atomic.Bool
+}
+
+func (db *panicOnceOnWriteDB) Update(ctx context.Context, f func(kv.RwTx) error) error {
+	if db.panicked.CompareAndSwap(false, true) {
+		panic("write panicked")
+	}
+	return db.RwDB.Update(ctx, f)
+}
+
+func TestPanicAfterForkChoiceAcceptsBlockKeepsTheWrite(t *testing.T) {
+	for _, scheduled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("scheduled=%v", scheduled), func(t *testing.T) {
+			service, block, store, root := newAcceptFixture(t)
+			store.unblock()
+			service.db = &panicOnceOnWriteDB{RwDB: service.db}
+			if scheduled {
+				job, _ := service.scheduleBlockForLaterProcessing(block, nil, true, false)
+				service.processScheduledBlock(t.Context(), root, job, time.Now())
+			} else {
+				require.NoError(t, service.ProcessMessage(t.Context(), nil, block))
+				waitForGossipImports(t, service)
+			}
+			require.False(t, blockPersisted(t, service, root))
+			value, queued := service.blocksScheduledForLaterExecution.Load([32]byte(root))
+			require.True(t, queued)
+
+			service.processScheduledBlock(t.Context(), root, value.(*blockJob), time.Now().Add(2*blockRetryMaxDelay))
+
+			require.True(t, blockPersisted(t, service, root))
+			_, queued = service.blocksScheduledForLaterExecution.Load([32]byte(root))
+			require.False(t, queued)
+		})
+	}
+}
+
+func TestProcessMessageRetriesBlockAfterPanicInBackgroundImport(t *testing.T) {
+	service, block, store, root := newPanickingRetryFixture(t, 0)
+	close(store.release)
+	require.NoError(t, service.ProcessMessage(t.Context(), nil, block))
+	receiveWithin(t, store.entered)
+	waitForGossipImports(t, service)
+
+	value, queued := service.blocksScheduledForLaterExecution.Load(root)
+	require.True(t, queued)
+	service.processScheduledBlock(t.Context(), root, value.(*blockJob), time.Now())
+	_, queued = service.blocksScheduledForLaterExecution.Load(root)
+	require.False(t, queued, "a block that panics again is dropped")
 }

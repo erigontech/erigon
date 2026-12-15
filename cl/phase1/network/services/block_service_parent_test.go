@@ -69,7 +69,7 @@ func TestBlockServiceGossipAncestorWalkStopsOnlyAtValidPayload(t *testing.T) {
 		wantInvalidated bool
 	}{
 		"unseen status is walked through": {wantInvalidated: true},
-		"validated parent ends the walk":  {parentStatus: ptr[execution_client.PayloadStatus](execution_client.PayloadStatusValidated)},
+		"validated parent ends the walk":  {parentStatus: new(execution_client.PayloadStatus(execution_client.PayloadStatusValidated))},
 	} {
 		t.Run(name, func(t *testing.T) {
 			service, block, processing, _ := newFuluColumnGossipFixture(t)
@@ -116,8 +116,6 @@ func TestBlockServiceGossipParentThatFailedValidation(t *testing.T) {
 	}
 }
 
-func ptr[T any](v T) *T { return &v }
-
 func TestBlockServiceGossipInvalidatedParentPayload(t *testing.T) {
 	for name, tc := range map[string]struct {
 		version    clparams.StateVersion
@@ -159,8 +157,14 @@ func newPreMergeGossipFixture(t *testing.T, version clparams.StateVersion, mutat
 	require.NoError(t, err)
 	require.NoError(t, transition.TransitionState(source, blocks[0], nil, false))
 	cfg := *source.BeaconConfig()
-	cfg.AltairForkEpoch = 0
-	cfg.BellatrixForkEpoch = 0
+	cfg.AltairForkEpoch = cfg.FarFutureEpoch
+	cfg.BellatrixForkEpoch = cfg.FarFutureEpoch
+	if version >= clparams.AltairVersion {
+		cfg.AltairForkEpoch = 0
+	}
+	if version >= clparams.BellatrixVersion {
+		cfg.BellatrixForkEpoch = 0
+	}
 	cfg.CapellaForkEpoch = cfg.FarFutureEpoch
 	cfg.DenebForkEpoch = cfg.FarFutureEpoch
 	cfg.ElectraForkEpoch = cfg.FarFutureEpoch
@@ -282,6 +286,23 @@ func TestBlockServiceGossipBellatrixParentThatFailedValidation(t *testing.T) {
 			err := service.validateGossip(t.Context(), block, nil)
 			require.Error(t, err)
 			require.Equal(t, tc.wantIgnore, errors.Is(err, ErrIgnore))
+		})
+	}
+}
+
+func TestBlockServiceGossipPreBellatrixParentThatFailedValidationIsRejected(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			service, block := newPreMergeGossipFixture(t, version, func(*cltypes.SignedBeaconBlock) {})
+			store := service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)
+			parentRoot := block.Block.ParentRoot
+			delete(store.Headers, parentRoot)
+			store.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
+			store.ProcessedPayloads = map[common.Hash]struct{}{parentRoot: {}}
+
+			err := service.validateGossip(t.Context(), block, nil)
+			require.ErrorContains(t, err, "failed validation")
+			require.NotErrorIs(t, err, ErrIgnore)
 		})
 	}
 }

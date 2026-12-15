@@ -56,6 +56,7 @@ var (
 	ErrPublishedBlockJobExpired = errors.New("published block integration expired")
 	ErrPublishedBlockJobStopped = errors.New("block service stopped")
 	errBlockStorage             = errors.New("local block storage failed")
+	errGossipImportPanicked     = errors.New("gossip block import panicked")
 )
 
 var publishedBlockJobSequence atomic.Uint64
@@ -487,6 +488,10 @@ func (b *blockService) runAcceptedImport(msg *cltypes.SignedBeaconBlock, finishP
 		if r := recover(); r != nil {
 			gossipBlockImportAfterAcceptCounter.WithLabelValues(string(gossipImportPanic)).Inc()
 			log.Error("Panic while importing an accepted gossip block", "slot", msg.Block.Slot, "proposer", msg.Block.ProposerIndex, "panic", r, "stack", string(debug.Stack()))
+			if root, err := msg.Block.HashSSZ(); err == nil {
+				_, accepted := b.forkchoiceStore.GetHeader(root)
+				b.scheduleBlockForLaterProcessing(msg, nil, false, accepted)
+			}
 		}
 	}()
 	ctx, cancel := context.WithTimeout(b.ctx, b.gossipImportTimeout)
@@ -1003,7 +1008,7 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 					return fmt.Errorf("parent %v failed validation and execution is not enabled", msg.Block.ParentRoot)
 				}
 			}
-			if b.forkchoiceStore.IsPayloadProcessed(msg.Block.ParentRoot) {
+			if blockVersion >= clparams.BellatrixVersion && b.forkchoiceStore.IsPayloadProcessed(msg.Block.ParentRoot) {
 				return fmt.Errorf("%w: parent %v failed validation", ErrIgnore, msg.Block.ParentRoot)
 			}
 			return fmt.Errorf("parent %v failed validation and its payload was not processed", msg.Block.ParentRoot)
@@ -1620,7 +1625,7 @@ func (b *blockService) loop(ctx context.Context) {
 		if attempt == nil {
 			return
 		}
-		if errors.Is(attempt.err, errBlockStorage) {
+		if errors.Is(attempt.err, errBlockStorage) && !time.Now().Before(storageRetryAfter) {
 			storageRetryDelay = min(max(2*storageRetryDelay, blockRetryInitialDelay), blockRetryMaxDelay)
 			storageRetryAfter = time.Now().Add(storageRetryDelay)
 		}
@@ -1813,7 +1818,18 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, b.gossipImportTimeout)
 		defer cancel()
-		store = func(ctx context.Context) error {
+		store = func(ctx context.Context) (err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Error("Panic while retrying a gossip block import", "slot", job.block.Block.Slot, "root", common.Hash(key), "panic", r, "stack", string(debug.Stack()))
+					err = fmt.Errorf("%w: %v", errGossipImportPanicked, r)
+					blockErr = err
+					if !accepted {
+						// The panic may come after fork choice added the block, whose write must not be lost.
+						_, accepted = b.forkchoiceStore.GetHeader(key)
+					}
+				}
+			}()
 			if !hasPendingBlockWrite && needsImportClaim {
 				block := job.block.Block
 				parentHeader, ok := b.forkchoiceStore.GetHeader(block.ParentRoot)
@@ -1883,7 +1899,7 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 		}
 		job.retryAfter = time.Now().Add(job.retryDelay)
 	}
-	terminal := latest && job.pendingBlockWrite == nil && (err == nil || errors.Is(err, forkchoice.ErrBlockInvalid))
+	terminal := latest && job.pendingBlockWrite == nil && (err == nil || errors.Is(err, forkchoice.ErrBlockInvalid) || errors.Is(err, errGossipImportPanicked))
 	if !terminal && authenticated && shouldRetainBlockImportClaim(err) && job.finishPayloadImport == nil {
 		current, ok := b.blocksScheduledForLaterExecution.Load(key)
 		if ok && current == job {
@@ -1900,7 +1916,9 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 		b.removeScheduledBlock(key, job)
 	}
 	job.mu.Unlock()
-	if err != nil {
+	if gossipImport && errors.Is(blockErr, forkchoice.ErrBlockInvalid) && !shouldBackOffBlockRetry(blockErr) && !isCallerCancellation(ctx, blockErr) {
+		log.Warn("Gossip block retry failed import", "slot", job.block.Block.Slot, "root", common.Hash(key), "proposer", job.block.Block.ProposerIndex, "err", blockErr)
+	} else if err != nil {
 		log.Trace("Failed to process and store block", "block", job.block, "error", err)
 	}
 	return attempt

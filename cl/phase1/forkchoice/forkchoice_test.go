@@ -3119,3 +3119,36 @@ func TestIsPayloadProcessedByRootInvalidatedHash(t *testing.T) {
 
 	require.True(t, store.IsPayloadProcessed(root))
 }
+
+func TestSharedValidVerdictSurvivesStatusEviction(t *testing.T) {
+	store := newPreGloasStore(t)
+	parent, sibling, hash := common.Hash{0xc1}, common.Hash{0xc2}, common.Hash{0xc3}
+	store.MarkPayloadStatus(parent, hash, execution_client.PayloadStatusNotValidated)
+	store.MarkPayloadStatus(sibling, hash, execution_client.PayloadStatusValidated)
+	for i := range checkpointsPerCache {
+		store.MarkPayloadStatus(common.Hash{0xd0, byte(i), byte(i >> 8)}, common.Hash{0xe0, byte(i), byte(i >> 8)}, execution_client.PayloadStatusNotValidated)
+	}
+	_, statusKept := store.executionPayloadStatus.Peek(hash)
+	require.False(t, statusKept)
+
+	require.True(t, store.IsPayloadProcessed(parent))
+}
+
+func TestStatusLookupsKeepHeadExecutionHash(t *testing.T) {
+	store := newPreGloasStore(t)
+	root := func(i int) common.Hash { return common.Hash{0xa0, byte(i), byte(i >> 8)} }
+	hash := func(i int) common.Hash { return common.Hash{0xb0, byte(i), byte(i >> 8)} }
+	// Forward sync records only the execution hash of a block.
+	for i := 1; i <= checkpointsPerCache; i++ {
+		store.eth2Roots.Add(root(i), hash(i))
+	}
+	head := checkpointsPerCache
+	// The gossip check of the head's child asks for the payload status of each ancestor.
+	for i := head; i >= 1; i-- {
+		_, seen := store.GetRecentExecutionPayloadStatusByRoot(root(i))
+		require.False(t, seen)
+	}
+	store.MarkPayloadStatus(root(head+1), hash(head+1), execution_client.PayloadStatusValidated)
+
+	require.Equal(t, hash(head), store.GetEth1Hash(root(head)))
+}

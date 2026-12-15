@@ -925,3 +925,46 @@ func TestPublishedBlockWakeOverflowFallsBackToTicker(t *testing.T) {
 		}
 	})
 }
+
+type readOutageDB struct {
+	kv.RwDB
+	failing  atomic.Bool
+	attempts atomic.Int32
+}
+
+func (db *readOutageDB) View(ctx context.Context, f func(kv.Tx) error) error {
+	db.attempts.Add(1)
+	if db.failing.Load() {
+		return errors.New("database unavailable")
+	}
+	return db.RwDB.View(ctx, f)
+}
+
+func TestStorageBackoffGrowsOncePerOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db := &readOutageDB{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB)}
+		db.failing.Store(true)
+		service := &blockService{db: db, forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
+		for slot := uint64(1); slot <= maxConcurrentGossipBlockImports; slot++ {
+			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+			block.Block.Slot = slot
+			service.scheduleBlockForLaterProcessing(block, nil, true, false)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go service.loop(ctx)
+		synctest.Wait()
+		time.Sleep(blockJobsIntervalTick)
+		synctest.Wait()
+		first := db.attempts.Load()
+		start := time.Now()
+		db.failing.Store(false)
+		for db.attempts.Load() == first && time.Since(start) < 10*time.Second {
+			time.Sleep(10 * time.Millisecond)
+			synctest.Wait()
+		}
+		elapsed := time.Since(start)
+		require.GreaterOrEqual(t, elapsed, blockRetryInitialDelay)
+		require.LessOrEqual(t, elapsed, blockRetryInitialDelay+blockJobsIntervalTick)
+	})
+}
