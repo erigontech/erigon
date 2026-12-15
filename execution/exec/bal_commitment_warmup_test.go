@@ -685,47 +685,26 @@ func encodeTestBranch(cells map[int]branch.BranchCell) []byte {
 	var out []byte
 	out = binary.BigEndian.AppendUint16(out, bitmap)
 	out = binary.BigEndian.AppendUint16(out, bitmap)
-	appendField := func(v []byte) {
-		out = binary.AppendUvarint(out, uint64(len(v)))
-		out = append(out, v...)
-	}
 	for n := range 16 {
 		c, ok := cells[n]
 		if !ok {
 			continue
 		}
-		var fields branch.CellFields
-		if len(c.Extension) > 0 {
-			fields |= branch.FieldExtension
+		idx := len(out)
+		out = append(out, 0)
+		add := func(flag branch.CellFields, v []byte) {
+			if len(v) == 0 {
+				return
+			}
+			out[idx] |= byte(flag)
+			out = binary.AppendUvarint(out, uint64(len(v)))
+			out = append(out, v...)
 		}
-		if len(c.AccountAddr) > 0 {
-			fields |= branch.FieldAccountAddr
-		}
-		if len(c.StorageAddr) > 0 {
-			fields |= branch.FieldStorageAddr
-		}
-		if len(c.Hash) > 0 {
-			fields |= branch.FieldHash
-		}
-		if len(c.StateHash) > 0 {
-			fields |= branch.FieldStateHash
-		}
-		out = append(out, byte(fields))
-		if len(c.Extension) > 0 {
-			appendField(c.Extension)
-		}
-		if len(c.AccountAddr) > 0 {
-			appendField(c.AccountAddr)
-		}
-		if len(c.StorageAddr) > 0 {
-			appendField(c.StorageAddr)
-		}
-		if len(c.Hash) > 0 {
-			appendField(c.Hash)
-		}
-		if len(c.StateHash) > 0 {
-			appendField(c.StateHash)
-		}
+		add(branch.FieldExtension, c.Extension)
+		add(branch.FieldAccountAddr, c.AccountAddr)
+		add(branch.FieldStorageAddr, c.StorageAddr)
+		add(branch.FieldHash, c.Hash)
+		add(branch.FieldStateHash, c.StateHash)
 	}
 	return out
 }
