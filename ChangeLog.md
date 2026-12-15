@@ -30,6 +30,7 @@
 - cl: discard the entire block-range reply if any slot falls outside the requested range or the slots are not strictly increasing. Sentinel bans the sender for 30 minutes if at least 32 peers are active. Peers running Caplin v3.0.0 through v3.7.1 can return blocks past the end of the range when a requested slot is empty. If all reachable peers run those versions and no HTTP fallback is available, repeated out-of-range replies can stall catch-up (#27510).
 - rpc: `eth_simulateV1` sets the time of a block without a `time` override to the previous block's time plus the block time of the chain, 5 seconds on AuRa chains such as Gnosis and Chiado, instead of always 12 seconds (#27787).
 - rpc: `eth_accounts` returns an empty list instead of a `-32000` "the method has been deprecated" error. Erigon holds no keys, so the list is always empty (#27785).
+- execution, rpc: on AuRa chains such as Gnosis and Chiado, a call to the block reward or validator set contract that fails or returns data that does not decode, or reward lists of different lengths, now gives an error naming the contract instead of a panic, and a block that needs it is rejected. A failing block gas limit contract leaves the gas limit unchanged, as in OpenEthereum and Nethermind. `eth_simulateV1` with a state override of such a contract no longer returns `method handler crashed`.
 
 # Erigon v3.9.0 — TBD
 
