@@ -608,6 +608,26 @@ func TestGetStateSyncCommitteesHistorical(t *testing.T) {
 	}
 }
 
+func TestMissingSyncCommitteesBeforeInvalidEpoch(t *testing.T) {
+	db, blocks, _, _, _, h, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := h.beaconChainCfg
+	slot := blocks[0].Block.Slot
+	key := base_encoding.Encode64ToBytes4(cfg.RoundSlotToSyncCommitteePeriod(slot))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.Delete(kv.CurrentSyncCommittee, key); err != nil {
+			return err
+		}
+		return tx.Delete(kv.NextSyncCommittee, key)
+	}))
+
+	epoch := slot/cfg.SlotsPerEpoch + 2*cfg.EpochsPerSyncCommitteePeriod
+	path := fmt.Sprintf("/eth/v1/beacon/states/%d/sync_committees?epoch=%d", slot, epoch)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody))
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "could not read sync committees")
+}
+
 func TestGetStateSyncCommitteesEpochOutsideStatePeriod(t *testing.T) {
 	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	var err error
