@@ -66,6 +66,7 @@ License: `LGPL-3.0-only` (nethermind).
 | `native-devnet-mixed-210` | 6290 | blocks 205 to 210; block 210 carries two type-0x45 loads, each before its user transaction, then a delivery |
 | `native-devnet-outbound-216` | 6290 | blocks 211 to 216; block 216 carries two type-0x45 loads, each before its user transaction |
 | `native-devnet-pure-1062` | 6290 | blocks 1057 to 1062, after a `mixed-pure` wave; block 1059 carries an ordinary transaction, block 1062 three type-0x45 deliveries |
+| `native-devnet-siblings-1128` | 6290 | blocks 1123 to 1128; block 1128 carries one type-0x45 load of two rows before its user transaction, `setSameValueTwice(79)` on the wave's L2 `SetterWrapper`, two L2-to-L1 calls settled in one entry and one DA bracket |
 
 License: `MIT OR Apache-2.0` (eez-rollup0).
 
