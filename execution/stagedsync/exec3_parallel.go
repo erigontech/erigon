@@ -1894,7 +1894,7 @@ type execResult struct {
 }
 
 // isFeeRecipient returns a predicate that reports whether calcFees credits an address after the
-// tx of result is validated: the coinbase, or the burnt-fee recipient.
+// tx of result is validated: the coinbase, the tip recipient, or the burnt-fee recipient.
 func (be *blockExecutor) isFeeRecipient(result *execResult) func(accounts.Address) bool {
 	burnt := result.ExecutionResult.BurntContractAddress
 	recipient := result.tipRecipient()
