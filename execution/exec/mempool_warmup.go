@@ -20,7 +20,9 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"math"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -29,6 +31,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -65,10 +68,47 @@ var errMempoolWarmupHeadChanged = errors.New("mempool warmup head changed")
 
 type MempoolTransactions func(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error)
 
+type mempoolNonce struct {
+	sender accounts.Address
+	nonce  uint64
+}
+
 type mempoolWarmupStats struct {
+	senders                        map[accounts.Address]struct{}
+	prior                          map[mempoolNonce]struct{}
+	ran                            []mempoolNonce
+	chains, chainedTxs, orphanSucc int
 	accounts, slots                int
 	branchPaths                    map[string]struct{}
 	branchPathsWalked, branchReads uint64
+}
+
+func hasKeyedNonce(txn types.Transaction) bool {
+	frame, ok := txn.Unwrap().(*types.FrameTransaction)
+	return ok && !frame.UsesLegacyNonce()
+}
+
+func (s *mempoolWarmupStats) record(sender accounts.Address, txn types.Transaction, count int, prior map[mempoolNonce]struct{}) {
+	if s.senders == nil {
+		s.senders = make(map[accounts.Address]struct{})
+	}
+	s.senders[sender] = struct{}{}
+	if hasKeyedNonce(txn) {
+		return
+	}
+	key := mempoolNonce{sender, txn.GetNonce()}
+	s.ran = append(s.ran, key)
+	if key.nonce > 0 {
+		if _, ok := prior[mempoolNonce{key.sender, key.nonce - 1}]; ok {
+			s.orphanSucc++
+		}
+	}
+	if count == 2 {
+		s.chains++
+		s.chainedTxs += 2
+	} else if count > 2 {
+		s.chainedTxs++
+	}
 }
 
 type mempoolV3Paths struct {
@@ -78,9 +118,10 @@ type mempoolV3Paths struct {
 
 type mempoolWarmupGetter struct {
 	execctxapi.StateGetter
-	ctx     context.Context
-	stats   *mempoolWarmupStats
-	v3Paths *mempoolV3Paths
+	ctx           context.Context
+	stats         *mempoolWarmupStats
+	v3Paths       *mempoolV3Paths
+	branchWorkers int
 }
 
 func (g *mempoolWarmupGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
@@ -96,7 +137,7 @@ func (g *mempoolWarmupGetter) GetLatest(domain kv.Domain, key []byte, opts kv.Ge
 		return g.StateGetter.GetLatest(domain, key, opts)
 	}
 	value, step, err := g.StateGetter.GetLatest(domain, key, opts)
-	if err == nil && g.v3Paths != nil && g.v3Paths.walked.Cardinality()+mempoolWarmupWorkers*(len(g.stats.branchPaths)+1) <= mempoolWarmupMaxBranchPaths {
+	if err == nil && g.v3Paths != nil && g.v3Paths.walked.Cardinality()+g.branchWorkers*(len(g.stats.branchPaths)+1) <= mempoolWarmupMaxBranchPaths {
 		plainKey := string(key)
 		if !g.v3Paths.walked.Contains(plainKey) {
 			g.stats.branchPaths[plainKey] = struct{}{}
@@ -141,6 +182,7 @@ func (bra *BlockReadAheader) WarmMempool(
 		}
 	}
 	logger.Debug("[mempool warmup] pass", "head", headHash, "rounds", rounds, "txs", seen.Cardinality(),
+		"senders", len(stats.senders), "chains", stats.chains, "chainedTxs", stats.chainedTxs, "orphanSucc", stats.orphanSucc,
 		"accounts", stats.accounts, "slots", stats.slots, "branchPathsWalked", stats.branchPathsWalked, "branchReads", stats.branchReads,
 		"elapsed", time.Since(start), "cancelled", ctx.Err() != nil, "err", lastErr)
 }
@@ -163,19 +205,68 @@ func checkMempoolWarmupHead(tx kv.TemporalTx, hash common.Hash, height uint64) e
 	return nil
 }
 
+func groupMempoolTxns(ctx context.Context, txns types.Transactions, signer *types.Signer) ([]types.Transactions, error) {
+	if !dbg.MempoolWarmupSenderChains {
+		return slices.Collect(slices.Chunk(txns, 1)), nil
+	}
+	groups := make([]types.Transactions, 0, len(txns))
+	bySender := make(map[accounts.Address]int)
+	for i, txn := range txns {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		sender, err := txn.Sender(*signer)
+		if err != nil || hasKeyedNonce(txn) {
+			groups = append(groups, txns[i:i+1:i+1])
+			continue
+		}
+		if idx, ok := bySender[sender]; ok {
+			groups[idx] = append(groups[idx], txn)
+			continue
+		}
+		bySender[sender] = len(groups)
+		groups = append(groups, txns[i:i+1:i+1])
+	}
+	return groups, nil
+}
+
+func advanceMempoolState(ts *state.TransactionState, rules *chain.Rules, accepted bool) error {
+	if accepted {
+		writes, err := ts.FinalizedWrites(rules)
+		if err != nil {
+			return err
+		}
+		ts.FlushWritesToVersionMap(writes)
+	} else {
+		ts.PublishOrigins()
+	}
+	ts.ResetLogs()
+	ts.EndTransaction()
+	ts.ResetCallIO()
+	return nil
+}
+
 func (bra *BlockReadAheader) warmMempoolTxns(
 	ctx context.Context, db kv.TemporalRoDB, reader dbservices.CanonicalReader,
 	config *chain.Config, engine rules.EngineReader, child *types.Header, headHash common.Hash, txns types.Transactions, seen mapset.Set[[32]byte], v3Paths *mempoolV3Paths, total *mempoolWarmupStats,
 ) error {
 	var next atomic.Int64
 	var stats [mempoolWarmupWorkers]mempoolWarmupStats
-	group, workerCtx := errgroup.WithContext(kv.WithNonBlockingAcquire(ctx))
 	signer := types.MakeSigner(config, child.Number.Uint64(), child.Time)
-	workers := len(txns)
+	groups, err := groupMempoolTxns(ctx, txns, signer)
+	if err != nil {
+		return err
+	}
+	group, workerCtx := errgroup.WithContext(kv.WithNonBlockingAcquire(ctx))
+	workers := min(mempoolWarmupWorkers, len(groups))
 	if v3Paths != nil && v3Paths.retry.Cardinality() != 0 {
 		workers = max(workers, 1)
 	}
-	for worker := range min(mempoolWarmupWorkers, workers) {
+	branchWorkers := mempoolWarmupWorkers
+	if dbg.MempoolWarmupSenderChains {
+		branchWorkers = workers
+	}
+	for worker := range workers {
 		group.Go(func() (err error) {
 			// running is the claim of the txn that has not finished; an error releases only it for the next round.
 			var running common.Hash
@@ -204,13 +295,13 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 			}
 			getter := &mempoolWarmupGetter{
 				StateGetter: readAheadGetter(tx, bra.stateCache, true), ctx: workerCtx, stats: &stats[worker], v3Paths: v3Paths,
+				branchWorkers: branchWorkers,
 			}
 			if v3Paths != nil {
 				stats[worker].branchPaths = make(map[string]struct{})
 			}
 			ts := state.New(state.NewReaderV3(getter))
 			defer ts.Close()
-			ts.WithTxContext(child.Number.Uint64(), 0)
 			blockHash := func(number uint64) (common.Hash, error) {
 				hash, _, err := reader.CanonicalHash(workerCtx, tx, number)
 				return hash, err
@@ -220,50 +311,81 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 			evm.SetPrecompileGasCap(mempoolWarmupPrecompileGas)
 			gp := protocol.NewGasPool(0, 0)
 
-			for i := int(next.Add(1) - 1); i < len(txns); i = int(next.Add(1) - 1) {
-				running = common.Hash{}
-				if err := workerCtx.Err(); err != nil {
-					return err
+			for i := int(next.Add(1) - 1); i < len(groups); i = int(next.Add(1) - 1) {
+				batch := groups[i]
+				if len(batch) > 1 {
+					slices.SortStableFunc(batch, func(a, b types.Transaction) int {
+						return cmp.Compare(a.GetNonce(), b.GetNonce())
+					})
 				}
-				txn := txns[i]
-				hash := txn.Hash()
-				if !seen.Add(hash) {
-					continue
-				}
-				running = hash
-				msg, err := txn.AsMessage(*signer, child.BaseFee, evm.ChainRules())
-				if err != nil {
-					continue
-				}
-				msg.SetCheckNonce(false)
-				ts.Reset()
-				ts.SetNoConflictDetection()
-				if txn.IsContractDeploy() {
-					if err := ts.SetNonce(msg.From(), txn.GetNonce(), tracing.NonceChangeUnspecified); err != nil {
+				executed := 0
+				for idx, txn := range batch {
+					running = common.Hash{}
+					if err := workerCtx.Err(); err != nil {
 						return err
 					}
-				}
-				gp.Reset(child.GasLimit, txn.GetBlobGas())
-				evm.Reset(protocol.NewEVMTxContext(msg), ts)
-				stop := context.AfterFunc(workerCtx, evm.Cancel)
-				// No engine: its service-transaction check runs a system call that evm.Cancel cannot stop.
-				_, applyErr := protocol.ApplyMessage(evm, msg, gp, true, false, nil)
-				if !stop() {
-					return workerCtx.Err()
-				}
-				if errors.Is(applyErr, protocol.ErrExecPanic) {
-					return applyErr
-				}
-				if err := ts.StateReadError(); err != nil {
-					return err
+					hash := txn.Hash()
+					if !seen.Add(hash) {
+						continue
+					}
+					running = hash
+					msg, err := txn.AsMessage(*signer, child.BaseFee, evm.ChainRules())
+					if err != nil {
+						continue
+					}
+					msg.SetCheckNonce(false)
+					if executed == 0 {
+						ts.Reset()
+						if len(batch) == 1 {
+							ts.SetNoConflictDetection()
+						}
+					}
+					ts.WithTxContext(child.Number.Uint64(), executed)
+					if txn.IsContractDeploy() {
+						if err := ts.SetNonce(msg.From(), txn.GetNonce(), tracing.NonceChangeUnspecified); err != nil {
+							return err
+						}
+					}
+					gp.Reset(child.GasLimit, txn.GetBlobGas())
+					evm.Reset(protocol.NewEVMTxContext(msg), ts)
+					stop := context.AfterFunc(workerCtx, evm.Cancel)
+					// No engine: its service-transaction check runs a system call that evm.Cancel cannot stop.
+					_, applyErr := protocol.ApplyMessage(evm, msg, gp, true, false, nil)
+					if !stop() {
+						return workerCtx.Err()
+					}
+					if errors.Is(applyErr, protocol.ErrExecPanic) {
+						return applyErr
+					}
+					if err := ts.StateReadError(); err != nil {
+						return err
+					}
+					executed++
+					if idx+1 < len(batch) {
+						if err := advanceMempoolState(ts, evm.ChainRules(), applyErr == nil); err != nil {
+							return err
+						}
+					}
+					stats[worker].record(msg.From(), txn, executed, total.prior)
 				}
 			}
 			running = common.Hash{}
 			return walkMempoolV3Branches(workerCtx, tx, &stats[worker], v3Paths)
 		})
 	}
-	err := group.Wait()
+	err = group.Wait()
+	if total.prior == nil {
+		total.prior = make(map[mempoolNonce]struct{})
+		total.senders = make(map[accounts.Address]struct{})
+	}
 	for _, worker := range stats {
+		maps.Copy(total.senders, worker.senders)
+		for _, key := range worker.ran {
+			total.prior[key] = struct{}{}
+		}
+		total.chains += worker.chains
+		total.chainedTxs += worker.chainedTxs
+		total.orphanSucc += worker.orphanSucc
 		total.accounts += worker.accounts
 		total.slots += worker.slots
 		total.branchPathsWalked += worker.branchPathsWalked

@@ -143,6 +143,7 @@ var (
 	AssertStateCache              = EnvBool("ASSERT_STATE_CACHE", false)
 	ReadAhead                     = EnvBool("READ_AHEAD", true)
 	MempoolWarmup                 = EnvBool("MEMPOOL_WARMUP", true)
+	MempoolWarmupSenderChains     = EnvBool("MEMPOOL_WARMUP_SENDER_CHAINS", true)
 	ReadAheadWorkers              = EnvInt("READ_AHEAD_WORKERS", estimate.AllCPUs())
 	ReadAheadWait                 = EnvBool("READ_AHEAD_WAIT", false)
 	ReadAheadBALCode              = EnvBool("READ_AHEAD_BAL_CODE", false)
