@@ -514,10 +514,13 @@ func validateAnchorPayloadWithExecutionClient(ctx context.Context, cfg *Cfg, anc
 }
 
 func validateAndRecordAnchorEnvelope(cfg *Cfg, anchorState *state.CachingBeaconState, anchorRoot common.Hash, bid *cltypes.ExecutionPayloadBid, env *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
-	if err := cltypes.ValidateGloasEnvelopeAgainstBid(cfg.beaconCfg, anchorRoot, bid, env); err != nil {
+	if err := cltypes.ValidateGloasEnvelopeBidCommitment(cfg.beaconCfg, anchorRoot, bid, env); err != nil {
 		return false, err
 	}
 	if err := verifyAnchorEnvelopeSignature(cfg.beaconCfg, anchorState, env, bid.Slot); err != nil {
+		return false, err
+	}
+	if err := cltypes.ValidateGloasEnvelopePayloadHash(cfg.beaconCfg, env); err != nil {
 		return false, err
 	}
 	if err := forkchoice.ValidatePayloadBlobHashes(env.Message.Payload, bid.VersionedHashes()); err != nil {

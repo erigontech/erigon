@@ -1222,6 +1222,24 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 				signAnchorEnvelope(t, anchor, wrongKey, e, bid.Slot)
 			},
 		},
+		{
+			name:    "derived payload mismatch",
+			fromP2P: true,
+			wantBan: true,
+			corrupt: func(_ *testing.T, _ *clparams.BeaconChainConfig, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+				e.Message.Payload.GasUsed++
+			},
+		},
+		{
+			name:    "validly signed derived payload mismatch",
+			fromP2P: true,
+			corrupt: func(t *testing.T, _ *clparams.BeaconChainConfig, anchor *state2.CachingBeaconState, bid *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+				key, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
+				require.NoError(t, err)
+				e.Message.Payload.GasUsed++
+				signAnchorEnvelope(t, anchor, key, e, bid.Slot)
+			},
+		},
 		{name: "blob hash mismatch", blob: true, fromP2P: true, wantErr: misc.ErrMismatchBlobHashes},
 		{
 			name:     "http served invalid envelope",
@@ -1494,6 +1512,18 @@ func TestValidateAndRecordAnchorEnvelope(t *testing.T) {
 		require.False(t, terminal)
 	})
 
+	t.Run("validly signed derived payload mismatch", func(t *testing.T) {
+		cfg, st, bid, env, anchorRoot := validAnchorEnvelopeFixture(t, 1)
+		env.Message.Payload.GasUsed++
+		privKey, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
+		require.NoError(t, err)
+		signAnchorEnvelope(t, st, privKey, env, bid.Slot)
+
+		terminal, err := validateAndRecordAnchorEnvelope(&Cfg{beaconCfg: cfg}, st, anchorRoot, bid, env)
+		require.ErrorContains(t, err, "payload header: cannot derive rlp header: mismatching hash")
+		require.False(t, terminal)
+	})
+
 	tests := []struct {
 		name    string
 		mutate  func(*cltypes.ExecutionPayloadBid, *cltypes.SignedExecutionPayloadEnvelope)
@@ -1546,7 +1576,7 @@ func TestValidateAndRecordAnchorEnvelope(t *testing.T) {
 			mutate: func(_ *cltypes.ExecutionPayloadBid, env *cltypes.SignedExecutionPayloadEnvelope) {
 				env.Message.Payload.FeeRecipient = common.HexToAddress("0x0000000000000000000000000000000000000094")
 			},
-			wantErr: "payload header: cannot derive rlp header: mismatching hash",
+			wantErr: "invalid builder signature",
 		},
 		{
 			name: "gas limit mismatch",

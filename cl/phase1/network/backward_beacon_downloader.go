@@ -188,6 +188,13 @@ func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoo
 }
 
 func ValidateDownloadedGloasEnvelope(beaconCfg *clparams.BeaconChainConfig, block *cltypes.SignedBeaconBlock, env *cltypes.SignedExecutionPayloadEnvelope) error {
+	if err := validateDownloadedGloasEnvelopeBid(beaconCfg, block, env); err != nil {
+		return err
+	}
+	return cltypes.ValidateGloasEnvelopePayloadHash(beaconCfg, env)
+}
+
+func validateDownloadedGloasEnvelopeBid(beaconCfg *clparams.BeaconChainConfig, block *cltypes.SignedBeaconBlock, env *cltypes.SignedExecutionPayloadEnvelope) error {
 	if block == nil || block.Block == nil || block.Block.Body == nil {
 		return errors.New("nil Gloas beacon block")
 	}
@@ -199,7 +206,7 @@ func ValidateDownloadedGloasEnvelope(beaconCfg *clparams.BeaconChainConfig, bloc
 	if err != nil {
 		return fmt.Errorf("beacon block root: %w", err)
 	}
-	return cltypes.ValidateGloasEnvelopeAgainstBid(beaconCfg, blockRoot, signedBid.Message, env)
+	return cltypes.ValidateGloasEnvelopeBidCommitment(beaconCfg, blockRoot, signedBid.Message, env)
 }
 
 func backfilledGloasEnvelopeSigningKey(anchorState *state.CachingBeaconState, block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope) (common.Bytes48, bool, error) {
@@ -295,10 +302,13 @@ func (b *BackwardBeaconDownloader) SetGloasSuccessorValidator(validate func(*clt
 func (b *BackwardBeaconDownloader) SetGloasEnvelopeSignatureValidator(anchorState *state.CachingBeaconState) {
 	b.gloasSignatureState = anchorState
 	b.validateGloasEnvelope = func(block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope) error {
-		if err := ValidateDownloadedGloasEnvelope(b.beaconCfg, block, envelope); err != nil {
+		if err := validateDownloadedGloasEnvelopeBid(b.beaconCfg, block, envelope); err != nil {
 			return err
 		}
-		return validateBackfilledGloasEnvelopeSignature(b.gloasSignatureState, block, envelope)
+		if err := validateBackfilledGloasEnvelopeSignature(b.gloasSignatureState, block, envelope); err != nil {
+			return err
+		}
+		return cltypes.ValidateGloasEnvelopePayloadHash(b.beaconCfg, envelope)
 	}
 }
 

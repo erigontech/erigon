@@ -932,6 +932,14 @@ func (s *SignedExecutionPayloadEnvelope) Clone() clonable.Clonable {
 var ErrEnvelopeBidMismatch = errors.New("envelope does not match the committed bid")
 
 func ValidateGloasEnvelopeAgainstBid(beaconCfg *clparams.BeaconChainConfig, blockRoot common.Hash, bid *ExecutionPayloadBid, env *SignedExecutionPayloadEnvelope) error {
+	if err := ValidateGloasEnvelopeBidCommitment(beaconCfg, blockRoot, bid, env); err != nil {
+		return err
+	}
+	return ValidateGloasEnvelopePayloadHash(beaconCfg, env)
+}
+
+// ValidateGloasEnvelopeBidCommitment checks the envelope against the committed bid, without the derived payload hash.
+func ValidateGloasEnvelopeBidCommitment(beaconCfg *clparams.BeaconChainConfig, blockRoot common.Hash, bid *ExecutionPayloadBid, env *SignedExecutionPayloadEnvelope) error {
 	if beaconCfg == nil {
 		return errors.New("nil beacon chain config")
 	}
@@ -943,6 +951,16 @@ func ValidateGloasEnvelopeAgainstBid(beaconCfg *clparams.BeaconChainConfig, bloc
 	}
 	if err := checkEnvelopeAgainstBid(beaconCfg, blockRoot, bid, env.Message); err != nil {
 		return fmt.Errorf("%w: %w", ErrEnvelopeBidMismatch, err)
+	}
+	return nil
+}
+
+func ValidateGloasEnvelopePayloadHash(beaconCfg *clparams.BeaconChainConfig, env *SignedExecutionPayloadEnvelope) error {
+	if beaconCfg == nil {
+		return errors.New("nil beacon chain config")
+	}
+	if env == nil || env.Message == nil || env.Message.Payload == nil {
+		return errors.New("nil execution payload envelope")
 	}
 	requestsHash := ComputeExecutionRequestHash(GetExecutionRequestsList(beaconCfg, env.Message.ExecutionRequests))
 	if _, err := env.Message.Payload.RlpHeader(&env.Message.ParentBeaconBlockRoot, requestsHash, nil); err != nil {

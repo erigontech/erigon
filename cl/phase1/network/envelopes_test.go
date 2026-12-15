@@ -428,10 +428,6 @@ func (s *backfillEnvelopeSentinel) SendRequest(ctx context.Context, req *sentine
 	return response, nil
 }
 
-func (s *backfillEnvelopeSentinel) BanPeer(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
-	return &sentinelproto.EmptyMessage{}, nil
-}
-
 type blockedEnvelopeBanSentinel struct {
 	backfillEnvelopeSentinel
 	banStarted chan struct{}
@@ -556,6 +552,8 @@ func TestBackwardBeaconDownloaderBansInvalidEnvelopePeerAndRecovers(t *testing.T
 		{name: "by-range commitment", protocol: communication.ExecutionPayloadEnvelopesByRangeProtocolV1},
 		{name: "by-root signature", protocol: communication.ExecutionPayloadEnvelopesByRootProtocolV1, invalidKind: "signature"},
 		{name: "by-range signature", protocol: communication.ExecutionPayloadEnvelopesByRangeProtocolV1, invalidKind: "signature"},
+		{name: "by-root derived payload", protocol: communication.ExecutionPayloadEnvelopesByRootProtocolV1, invalidKind: "payload"},
+		{name: "by-range derived payload", protocol: communication.ExecutionPayloadEnvelopesByRangeProtocolV1, invalidKind: "payload"},
 		{name: "by-root config", protocol: communication.ExecutionPayloadEnvelopesByRootProtocolV1, invalidKind: "config"},
 		{name: "by-range config", protocol: communication.ExecutionPayloadEnvelopesByRangeProtocolV1, invalidKind: "config"},
 		{name: "by-root SSZ", protocol: communication.ExecutionPayloadEnvelopesByRootProtocolV1, invalidKind: "ssz"},
@@ -586,6 +584,10 @@ func TestBackwardBeaconDownloaderBansInvalidEnvelopePeerAndRecovers(t *testing.T
 				case "signature":
 					signBackfilledGloasEnvelope(t, cfg, anchorState, invalid, backfillOtherKey)
 					require.NoError(t, ValidateDownloadedGloasEnvelope(cfg, block, invalid))
+					require.ErrorContains(t, validateBackfilledGloasEnvelopeSignature(anchorState, block, invalid), "invalid signature")
+				case "payload":
+					invalid.Message.Payload.GasUsed++
+					require.ErrorContains(t, ValidateDownloadedGloasEnvelope(cfg, block, invalid), "payload header")
 					require.ErrorContains(t, validateBackfilledGloasEnvelopeSignature(anchorState, block, invalid), "invalid signature")
 				case "config":
 					invalid.Message.ExecutionRequests.BuilderDeposits.Append(&solid.BuilderDepositRequest{})
@@ -656,7 +658,11 @@ func TestBackwardBeaconDownloaderBansInvalidEnvelopePeerAndRecovers(t *testing.T
 				}
 				// An excess chunk is also banned by the request itself; a ban is idempotent.
 				require.Equal(t, []string{"invalid-envelope-peer"}, slices.Compact(sentinel.banned))
-				require.Empty(t, sentinel.plainBanned)
+				if tc.invalidKind == "excess" {
+					require.Equal(t, []string{"invalid-envelope-peer"}, slices.Compact(sentinel.plainBanned))
+				} else {
+					require.Empty(t, sentinel.plainBanned)
+				}
 				require.Equal(t, 1, validations)
 				require.Zero(t, downloader.consecutiveEnvelopeFailures)
 			})

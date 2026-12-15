@@ -144,39 +144,33 @@ func TestProcessExecutionPayloadEnvelopeValidatingMachineRejectsInvalidSignature
 }
 
 func TestEnvelopeSignatureErrorsAreClassified(t *testing.T) {
+	var allOnes common.Bytes96
+	for i := range allOnes {
+		allOnes[i] = 0xff
+	}
 	for _, tc := range []struct {
-		name    string
-		sign    func(*testing.T, *state.CachingBeaconState, *cltypes.SignedExecutionPayloadEnvelope)
-		wantBLS error
+		name      string
+		signature common.Bytes96
+		wantBLS   error
 	}{
 		{
-			name: "not decompressible",
-			sign: func(_ *testing.T, _ *state.CachingBeaconState, e *cltypes.SignedExecutionPayloadEnvelope) {
-				for i := range e.Signature {
-					e.Signature[i] = 0xff
-				}
-			},
-			wantBLS: bls.ErrDeserializeSignature,
+			name:      "not decompressible",
+			signature: allOnes,
+			wantBLS:   bls.ErrDeserializeSignature,
 		},
 		{
-			name: "not in G2 subgroup",
-			sign: func(_ *testing.T, _ *state.CachingBeaconState, e *cltypes.SignedExecutionPayloadEnvelope) {
-				e.Signature = common.Bytes96{}
-				e.Signature[0] = 0x80
-				e.Signature[95] = 2
-			},
-			wantBLS: bls.ErrNotGroupSignature,
+			name:      "not in G2 subgroup",
+			signature: common.Bytes96{0: 0x80, 95: 2},
+			wantBLS:   bls.ErrNotGroupSignature,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, envelope := validProcessExecutionPayloadEnvelopeFixture(t)
-			tc.sign(t, s, envelope)
-			if tc.wantBLS != nil {
-				_, err := bls.NewSignatureFromBytes(envelope.Signature[:])
-				require.ErrorIs(t, err, tc.wantBLS)
-			}
+			envelope.Signature = tc.signature
+			_, err := bls.NewSignatureFromBytes(envelope.Signature[:])
+			require.ErrorIs(t, err, tc.wantBLS)
 
-			err := transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
+			err = transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
 
 			require.ErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
 		})

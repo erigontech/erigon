@@ -551,7 +551,6 @@ func (b *BeaconRpcP2P) parseResponseData(ctx context.Context, message *sentinelp
 
 		// Read bytes using snappy into a new raw buffer of side encodedLn.
 		raw := make([]byte, encodedLn)
-		tracker.hitEOF = false
 		sr.Reset(io.LimitReader(tracker, int64(snappy.MaxEncodedLen(int(encodedLn)))))
 		bytesRead := 0
 		for bytesRead < int(encodedLn) {
