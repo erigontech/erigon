@@ -1122,6 +1122,7 @@ func balancerReplayWitness(t *testing.T, parentTime uint64, wantRewrite bool) (*
 	for _, address := range []accounts.Address{
 		config.GetWithdrawalRequestContract(), config.GetConsolidationRequestContract(),
 		config.GetBuilderDepositContract(), config.GetBuilderExitContract(),
+		config.GetValidatorPQRegistrationContract(), config.GetBuilderPQRegistrationContract(),
 	} {
 		value := address.Value()
 		stateTrie.UpdateAccount(crypto.Keccak256(value[:]), &requestContract)

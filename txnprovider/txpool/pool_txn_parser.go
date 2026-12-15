@@ -210,12 +210,23 @@ func PeekTransactionType(serialized []byte) (byte, error) {
 // this offset on ErrRejected so it can continue with the next transaction.
 // The txpool RPC reports INVALID if the rejection also wraps ErrParseTxn.
 func (ctx *TxnParseContext) ParseTransaction(payload []byte, pos int, slot *TxnSlot, sender []byte, hasEnvelope, wrappedWithBlobs bool, validateHash func([]byte) error) (p int, err error) {
-	return ctx.parseTransaction(payload, pos, slot, sender, hasEnvelope, wrappedWithBlobs, validateHash, nil)
+	return ctx.parseTransaction(payload, pos, slot, sender, txnParseOptions{
+		hasEnvelope:      hasEnvelope,
+		wrappedWithBlobs: wrappedWithBlobs,
+		validateHash:     validateHash,
+	})
+}
+
+type txnParseOptions struct {
+	hasEnvelope             bool
+	wrappedWithBlobs        bool
+	mined                   bool
+	validateHash            func([]byte) error
+	remainingAuthorizations *int
 }
 
 func (ctx *TxnParseContext) parseTransaction(
-	payload []byte, pos int, slot *TxnSlot, sender []byte, hasEnvelope, wrappedWithBlobs bool,
-	validateHash func([]byte) error, remainingAuthorizations *int,
+	payload []byte, pos int, slot *TxnSlot, sender []byte, opts txnParseOptions,
 ) (p int, err error) {
 	if len(payload) == 0 {
 		return 0, fmt.Errorf("%w: empty rlp", ErrParseTxn)
@@ -234,7 +245,7 @@ func (ctx *TxnParseContext) parseTransaction(
 		return 0, fmt.Errorf("%w: transaction must be either 1 list or 1 string", ErrParseTxn)
 	}
 	if dataLen == 1 && !legacy {
-		if hasEnvelope {
+		if opts.hasEnvelope {
 			return 0, fmt.Errorf("%w: expected envelope in the payload, got %x", ErrParseTxn, payload[dataPos:dataPos+dataLen])
 		}
 	}
@@ -270,12 +281,12 @@ func (ctx *TxnParseContext) parseTransaction(
 			return 0, err
 		}
 	}
-	if remainingAuthorizations != nil && txBytes[0] == SetCodeTxnType {
+	if opts.remainingAuthorizations != nil && txBytes[0] == SetCodeTxnType {
 		count := types.SetCodeAuthorizationCount(txBytes)
-		if count > *remainingAuthorizations {
+		if count > *opts.remainingAuthorizations {
 			return p, ErrRejected
 		}
-		*remainingAuthorizations -= count
+		*opts.remainingAuthorizations -= count
 	}
 
 	// Step 3: Decode the transaction using standard types.
@@ -283,8 +294,8 @@ func (ctx *TxnParseContext) parseTransaction(
 	// goes through the standard decoder.
 	var txn types.Transaction
 	var innerTxBytes []byte // only set for wrapped blob txns
-	wrapped := !legacy && txBytes[0] == BlobTxnType && wrappedWithBlobs
-	if !legacy && txBytes[0] == FrameTxnType && wrappedWithBlobs {
+	wrapped := !legacy && txBytes[0] == BlobTxnType && opts.wrappedWithBlobs
+	if !legacy && txBytes[0] == FrameTxnType && opts.wrappedWithBlobs {
 		var bodyPos, bodyLen int
 		bodyPos, bodyLen, err = rlp.ParseList(txBytes, 1)
 		if err != nil || bodyLen == 0 {
@@ -326,8 +337,8 @@ func (ctx *TxnParseContext) parseTransaction(
 		}
 		// The hash covers only the inner tx, so a known txn is rejected before its blobs are copied.
 		slot.IDHash = parsedTransactionHash(txn, innerTxBytes)
-		if validateHash != nil {
-			err = validateHash(slot.IDHash[:])
+		if opts.validateHash != nil {
+			err = opts.validateHash(slot.IDHash[:])
 			if err != nil {
 				return p, err
 			}
@@ -464,8 +475,8 @@ func (ctx *TxnParseContext) parseTransaction(
 	slot.AuthAndNonces = nil
 	if innerTxBytes == nil {
 		slot.IDHash = parsedTransactionHash(txn, txBytes)
-		if validateHash != nil {
-			err = validateHash(slot.IDHash[:])
+		if opts.validateHash != nil {
+			err = opts.validateHash(slot.IDHash[:])
 			if err != nil {
 				return p, err
 			}
@@ -481,10 +492,14 @@ func (ctx *TxnParseContext) parseTransaction(
 				return p, fmt.Errorf("%w: %w: %w", ErrRejected, ErrParseTxn, err)
 			}
 		}
-		if err := frame.Validate(); err != nil {
-			return 0, fmt.Errorf("%w: %w", ErrParseTxn, err)
+		// Execution already verified mined frames. Verify unwound frames here
+		// so restoration can reuse the result while holding the pool lock.
+		if !opts.mined {
+			if err := frame.Validate(); err != nil {
+				return 0, fmt.Errorf("%w: %w", ErrParseTxn, err)
+			}
 		}
-		if wrappedWithBlobs && frame.GetBlobGas() > 0 && !wrapped {
+		if opts.wrappedWithBlobs && frame.GetBlobGas() > 0 && !wrapped {
 			return 0, fmt.Errorf("%w: missing frame blob sidecar", ErrParseTxn)
 		}
 	}
