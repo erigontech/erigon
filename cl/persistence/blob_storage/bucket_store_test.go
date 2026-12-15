@@ -18,11 +18,13 @@ package blob_storage
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -870,11 +872,41 @@ func TestBucketStoreWriteSurfacesAShortWriteFromTheFinalFlush(t *testing.T) {
 	require.False(t, exists)
 }
 
+// holdsSidecar reads like a binary that predates packs: it sees only the files directly in the bucket.
+func (b *bucketStore) holdsSidecar(dir string) (bool, error) {
+	f, err := b.fs.Open(dir)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	for {
+		files, err := f.Readdir(listBatch)
+		if slices.ContainsFunc(files, isStoredSidecar) {
+			return true, nil
+		}
+		if errors.Is(err, io.EOF) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+}
+
+func (b *bucketStore) bucketStartIfHolds(dir string) (uint64, bool, error) {
+	bucket, err := strconv.ParseUint(dir, 10, 64)
+	if err != nil {
+		return 0, false, err
+	}
+	held, err := b.holdsSidecar(dir)
+	return bucket * subdivisionSlot, held, err
+}
+
 func TestBucketStoreLowestStoredSlotSkipsEmptyBuckets(t *testing.T) {
 	fs := afero.NewMemMapFs()
 	b := newBucketStore(t, fs)
 
-	_, found, err := b.earliestStoredSlot(b.holdsSidecar)
+	_, found, err := b.earliestStoredSlot(b.bucketStartIfHolds)
 	require.NoError(t, err)
 	require.False(t, found)
 
@@ -885,7 +917,7 @@ func TestBucketStoreLowestStoredSlotSkipsEmptyBuckets(t *testing.T) {
 	require.NoError(t, afero.WriteFile(fs, "07/root_0", []byte{1}, 0o644))
 	require.NoError(t, afero.WriteFile(fs, "4", []byte{1}, 0o644))
 
-	slot, found, err := b.earliestStoredSlot(b.holdsSidecar)
+	slot, found, err := b.earliestStoredSlot(b.bucketStartIfHolds)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, uint64(3*subdivisionSlot), slot)
@@ -899,12 +931,12 @@ func TestBucketStoreEarliestStoredSlotFindsSidecarBehindManyTempFiles(t *testing
 	for i := range 3 * listBatch {
 		require.NoError(t, afero.WriteFile(fs, fmt.Sprintf("4/a_%03d%s", i, tmpSuffix), []byte{1}, 0o644))
 	}
-	_, found, err := b.earliestStoredSlot(b.holdsSidecar)
+	_, found, err := b.earliestStoredSlot(b.bucketStartIfHolds)
 	require.NoError(t, err)
 	require.False(t, found)
 
 	require.NoError(t, afero.WriteFile(fs, "4/z_0", []byte{1}, 0o644))
-	slot, found, err := b.earliestStoredSlot(b.holdsSidecar)
+	slot, found, err := b.earliestStoredSlot(b.bucketStartIfHolds)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, uint64(4*subdivisionSlot), slot)
@@ -929,7 +961,7 @@ func TestBucketStoreEarliestStoredSlotSkipsAnUnreadableBucket(t *testing.T) {
 	require.NoError(t, afero.WriteFile(mem, "3/root_0", []byte{1}, 0o644))
 	b := newBucketStore(t, openFailingFs{Fs: mem, name: "2"})
 
-	slot, found, err := b.earliestStoredSlot(b.holdsSidecar)
+	slot, found, err := b.earliestStoredSlot(b.bucketStartIfHolds)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, uint64(3*subdivisionSlot), slot)
@@ -941,6 +973,6 @@ func TestBucketStoreEarliestStoredSlotErrorsWhenTheOnlyBucketIsUnreadable(t *tes
 	require.NoError(t, afero.WriteFile(mem, "3/root_0", []byte{1}, 0o644))
 	b := newBucketStore(t, openFailingFs{Fs: mem, name: "3"})
 
-	_, _, err := b.earliestStoredSlot(b.holdsSidecar)
+	_, _, err := b.earliestStoredSlot(b.bucketStartIfHolds)
 	require.ErrorIs(t, err, os.ErrPermission)
 }

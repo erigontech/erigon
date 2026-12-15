@@ -274,8 +274,8 @@ func TestValidatorPQRegistrationBatchDuplicateCheckCoversFirst36Bytes(t *testing
 		pqIndex int
 		want    int
 	}{
-		{"differs after byte 36", 40, 1},
-		{"differs inside bytes 32 to 35", 34, 2},
+		{"differs after byte 36", 36, 1},
+		{"differs inside bytes 32 to 35", 35, 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

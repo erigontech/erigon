@@ -70,6 +70,14 @@ func maxPayloadAttestationMessagesSSZSize(cfg *clparams.BeaconChainConfig) int64
 	return int64(cfg.PtcSize) * int64(msgSize)
 }
 
+func gloasOrLaterVersionHeader(r *http.Request) (clparams.StateVersion, error) {
+	version, err := clparams.StringToClVersion(r.Header.Get("Eth-Consensus-Version"))
+	if err != nil || version < clparams.GloasVersion {
+		return 0, errors.New("an Eth-Consensus-Version header of Gloas or later is required")
+	}
+	return version, nil
+}
+
 func requestContentType(r *http.Request) (string, error) {
 	contentTypeHeader := r.Header.Get("Content-Type")
 	if contentTypeHeader == "" {
@@ -311,7 +319,7 @@ func (a *ApiHandler) GetEthV1ValidatorPayloadAttestationData(w http.ResponseWrit
 		Slot:              slot,
 		PayloadPresent:    payloadPresent,
 		BlobDataAvailable: blobDataAvailable,
-	}).WithVersion(clparams.GloasVersion), nil
+	}).WithVersion(a.beaconChainCfg.GetCurrentStateVersion(epoch)), nil
 }
 
 // ---- Payload Attestation Pool ----
@@ -325,13 +333,19 @@ func (a *ApiHandler) GetEthV1BeaconPoolPayloadAttestations(w http.ResponseWriter
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
+	epoch := a.ethClock.GetCurrentEpoch()
+	if slot != nil {
+		epoch = *slot / a.beaconChainCfg.SlotsPerEpoch
+	}
+	version := max(clparams.GloasVersion, a.beaconChainCfg.GetCurrentStateVersion(epoch))
+
 	results := solid.NewStaticListSSZ[*cltypes.PayloadAttestation](
 		int(a.beaconChainCfg.MaxPayloadAttestations),
 		cltypes.PayloadAttestationSSZSizeWithPtcSize(a.beaconChainCfg.PtcSize),
 	)
 
 	if a.epbsPool == nil {
-		return newBeaconResponse(results).WithVersion(clparams.GloasVersion), nil
+		return newBeaconResponse(results).WithVersion(version), nil
 	}
 
 	var messages []*cltypes.PayloadAttestationMessage
@@ -346,25 +360,25 @@ func (a *ApiHandler) GetEthV1BeaconPoolPayloadAttestations(w http.ResponseWriter
 		messages = append(messages, msg)
 	}
 	if len(messages) == 0 {
-		return newBeaconResponse(results).WithVersion(clparams.GloasVersion), nil
+		return newBeaconResponse(results).WithVersion(version), nil
 	}
 
 	ptcProvider := payloadAttestationPTCMap{}
-	if err := a.syncedData.ViewHeadState(func(s *state.CachingBeaconState) error {
+	err = a.syncedData.ViewHeadState(func(s *state.CachingBeaconState) error {
 		ptcProvider = snapshotPayloadAttestationPTCs(s, messages)
 		return nil
-	}); err != nil {
-		a.logger.Debug("[Beacon REST] failed to aggregate payload attestations", "err", err)
-		return newBeaconResponse(results).WithVersion(clparams.GloasVersion), nil
+	})
+	if err == nil {
+		var aggregated *solid.ListSSZ[*cltypes.PayloadAttestation]
+		if aggregated, err = aggregatePayloadAttestationMessages(a.beaconChainCfg, ptcProvider, messages); err == nil {
+			results = aggregated
+		}
 	}
-	aggregated, err := aggregatePayloadAttestationMessages(a.beaconChainCfg, ptcProvider, messages)
 	if err != nil {
 		a.logger.Debug("[Beacon REST] failed to aggregate payload attestations", "err", err)
-		return newBeaconResponse(results).WithVersion(clparams.GloasVersion), nil
 	}
-	results = aggregated
 
-	return newBeaconResponse(results).WithVersion(clparams.GloasVersion), nil
+	return newBeaconResponse(results).WithVersion(version), nil
 }
 
 func snapshotPayloadAttestationPTCs(
@@ -548,8 +562,8 @@ func payloadAttestationPTCPositions(ptc []uint64) map[uint64][]int {
 // Accepts application/json or application/octet-stream (SSZ).
 // [New in Gloas:EIP7732]
 func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Eth-Consensus-Version") != clparams.GloasVersion.String() {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Gloas Eth-Consensus-Version header is required")).WriteTo(w)
+	if _, err := gloasOrLaterVersionHeader(r); err != nil {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
 	var req []*cltypes.PayloadAttestationMessage
@@ -709,8 +723,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolProposerPreferences(w http.ResponseWrite
 // POST /eth/v1/validator/proposer_preferences
 // [New in Gloas:EIP7732]
 func (a *ApiHandler) PostEthV1ValidatorProposerPreferences(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Eth-Consensus-Version") != clparams.GloasVersion.String() {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Gloas Eth-Consensus-Version header is required")).WriteTo(w)
+	if _, err := gloasOrLaterVersionHeader(r); err != nil {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
 	reqs, ok := decodeProposerPreferencesRequest(w, r, true)
@@ -1772,9 +1786,9 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r
 	version := clparams.GloasVersion
 	if header != "" || canonical {
 		var err error
-		version, err = clparams.StringToClVersion(header)
-		if err != nil || version < clparams.GloasVersion {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("an Eth-Consensus-Version header of Gloas or later is required")).WriteTo(w)
+		version, err = gloasOrLaterVersionHeader(r)
+		if err != nil {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
 	}

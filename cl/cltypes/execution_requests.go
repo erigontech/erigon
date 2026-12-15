@@ -101,19 +101,19 @@ func (e *ExecutionRequests) ensureLists() {
 		return
 	}
 	if e.ValidatorPQRegistrations == nil {
-		e.ValidatorPQRegistrations = newValidatorPQRegistrationRequests()
+		e.ValidatorPQRegistrations = newValidatorPQRegistrationRequests(e.cfg)
 	}
 	if e.BuilderPQRegistrations == nil {
-		e.BuilderPQRegistrations = newBuilderPQRegistrationRequests()
+		e.BuilderPQRegistrations = newBuilderPQRegistrationRequests(e.cfg)
 	}
 }
 
-func newValidatorPQRegistrationRequests() *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest] {
-	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.ValidatorPQRegistrationRequest](progressiveRequestDecodeLimit(solid.SizeValidatorPQRegistrationRequest), solid.SizeValidatorPQRegistrationRequest)
+func newValidatorPQRegistrationRequests(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest] {
+	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.ValidatorPQRegistrationRequest](int(cfg.MaxValidatorPQRegistrationRequestsPerPayload), solid.SizeValidatorPQRegistrationRequest)
 }
 
-func newBuilderPQRegistrationRequests() *solid.ListSSZ[*solid.BuilderPQRegistrationRequest] {
-	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderPQRegistrationRequest](progressiveRequestDecodeLimit(solid.SizeBuilderPQRegistrationRequest), solid.SizeBuilderPQRegistrationRequest)
+func newBuilderPQRegistrationRequests(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.BuilderPQRegistrationRequest] {
+	return solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderPQRegistrationRequest](int(cfg.MaxBuilderPQRegistrationRequestsPerPayload), solid.SizeBuilderPQRegistrationRequest)
 }
 
 func progressiveRequestDecodeLimit(bytesPerElement int) int {
@@ -416,7 +416,7 @@ func (e *ExecutionRequests) validateListElements() error {
 	return solid.RangeErr(e.BuilderPQRegistrations, rejectNilRequest("builder pq registration", func(request *solid.BuilderPQRegistrationRequest) bool { return request == nil }))
 }
 
-func (e *ExecutionRequests) validateForPersistence(_ *clparams.BeaconChainConfig) error {
+func (e *ExecutionRequests) validateForPersistence(cfg *clparams.BeaconChainConfig) error {
 	if err := e.validateListsPresent(); err != nil {
 		return err
 	}
@@ -436,10 +436,10 @@ func (e *ExecutionRequests) validateForPersistence(_ *clparams.BeaconChainConfig
 		return fmt.Errorf("builder exits exceed decoder resource limit: %w", err)
 	}
 	if e.isHeze() {
-		if err := e.ValidatorPQRegistrations.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeValidatorPQRegistrationRequest)); err != nil {
+		if err := e.ValidatorPQRegistrations.ValidateBounds(int(cfg.MaxValidatorPQRegistrationRequestsPerPayload)); err != nil {
 			return fmt.Errorf("validator pq registrations exceed decoder resource limit: %w", err)
 		}
-		if err := e.BuilderPQRegistrations.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeBuilderPQRegistrationRequest)); err != nil {
+		if err := e.BuilderPQRegistrations.ValidateBounds(int(cfg.MaxBuilderPQRegistrationRequestsPerPayload)); err != nil {
 			return fmt.Errorf("builder pq registrations exceed decoder resource limit: %w", err)
 		}
 	}
@@ -462,8 +462,8 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	newConsolidations := solid.NewStaticListSSZ[*solid.ConsolidationRequest](int(e.cfg.MaxConsolidationRequestsPerPayload), solid.SizeConsolidationRequest)
 	newBuilderDeposits := solid.NewStaticListSSZ[*solid.BuilderDepositRequest](int(e.cfg.MaxBuilderDepositRequestsPerPayload), solid.SizeBuilderDepositRequest)
 	newBuilderExits := solid.NewStaticListSSZ[*solid.BuilderExitRequest](int(e.cfg.MaxBuilderExitRequestsPerPayload), solid.SizeBuilderExitRequest)
-	newValidatorPQRegistrations := newValidatorPQRegistrationRequests()
-	newBuilderPQRegistrations := newBuilderPQRegistrationRequests()
+	newValidatorPQRegistrations := newValidatorPQRegistrationRequests(e.cfg)
+	newBuilderPQRegistrations := newBuilderPQRegistrationRequests(e.cfg)
 	if e.effectiveVersion() >= clparams.GloasVersion {
 		newDeposits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.DepositRequest](progressiveRequestDecodeLimit(solid.SizeDepositRequest), solid.SizeDepositRequest)
 		newWithdrawals = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.WithdrawalRequest](progressiveRequestDecodeLimit(solid.SizeWithdrawalRequest), solid.SizeWithdrawalRequest)

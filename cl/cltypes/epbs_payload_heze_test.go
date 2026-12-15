@@ -17,6 +17,8 @@
 package cltypes
 
 import (
+	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -99,4 +101,96 @@ func TestValidateExecutionPayloadEnvelopeCommitmentsRejectsOtherLayout(t *testin
 
 	err = ValidateExecutionPayloadEnvelopeBidCommitments(cfg, block, envelope)
 	require.ErrorContains(t, err, "execution requests version")
+}
+
+func TestPQRegistrationListsDecodeUpToTheConfigLimit(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	version := clparams.HezeVersion
+	for _, kind := range []struct {
+		name  string
+		limit int
+		fill  func(r *ExecutionRequests, n int)
+		count func(r *ExecutionRequests) int
+	}{
+		{"validator", int(cfg.MaxValidatorPQRegistrationRequestsPerPayload), func(r *ExecutionRequests, n int) {
+			for range n {
+				r.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{})
+			}
+		}, func(r *ExecutionRequests) int { return r.ValidatorPQRegistrations.Len() }},
+		{"builder", int(cfg.MaxBuilderPQRegistrationRequestsPerPayload), func(r *ExecutionRequests, n int) {
+			for range n {
+				r.BuilderPQRegistrations.Append(&solid.BuilderPQRegistrationRequest{})
+			}
+		}, func(r *ExecutionRequests) int { return r.BuilderPQRegistrations.Len() }},
+	} {
+		for _, n := range []int{kind.limit, kind.limit + 1} {
+			requests := NewExecutionRequestsWithVersion(cfg, version)
+			kind.fill(requests, n)
+			requestsSSZ, err := requests.EncodeSSZ(nil)
+			require.NoError(t, err)
+			requestsJSON, err := json.Marshal(requests)
+			require.NoError(t, err)
+
+			block := NewSignedBeaconBlock(cfg, version)
+			kind.fill(block.Block.Body.ParentExecutionRequests, n)
+			blockSSZ, err := block.EncodeSSZ(nil)
+			require.NoError(t, err)
+
+			envelope := newVersionedEnvelope(version)
+			kind.fill(envelope.Message.ExecutionRequests, n-kind.count(envelope.Message.ExecutionRequests))
+			envelopeSSZ, err := envelope.EncodeSSZ(nil)
+			require.NoError(t, err)
+
+			paths := map[string]func() (*ExecutionRequests, error){
+				"engine list": func() (*ExecutionRequests, error) {
+					return DecodeExecutionRequestsList(cfg, GetExecutionRequestsList(cfg, requests), version)
+				},
+				"requests DecodeSSZ": func() (*ExecutionRequests, error) {
+					out := NewExecutionRequestsWithVersion(cfg, version)
+					err := out.DecodeSSZ(requestsSSZ, int(version))
+					return out, err
+				},
+				"requests DecodeSSZStrict": func() (*ExecutionRequests, error) {
+					out := NewExecutionRequestsWithVersion(cfg, version)
+					err := out.DecodeSSZStrict(requestsSSZ, int(version))
+					return out, err
+				},
+				"block": func() (*ExecutionRequests, error) {
+					out := NewSignedBeaconBlock(cfg, version)
+					err := out.DecodeSSZ(blockSSZ, int(version))
+					return out.Block.Body.ParentExecutionRequests, err
+				},
+				"envelope": func() (*ExecutionRequests, error) {
+					out := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelopeWithVersion(cfg, version), beaconCfg: cfg}
+					out.Message.beaconCfg = cfg
+					err := out.DecodeSSZ(envelopeSSZ, int(version))
+					return out.Message.ExecutionRequests, err
+				},
+				"JSON": func() (*ExecutionRequests, error) {
+					out := NewExecutionRequestsWithVersion(cfg, version)
+					return out, json.Unmarshal(requestsJSON, out)
+				},
+			}
+			for path, decode := range paths {
+				t.Run(fmt.Sprintf("%s/%d/%s", kind.name, n, path), func(t *testing.T) {
+					decoded, err := decode()
+					if n > kind.limit {
+						require.Error(t, err)
+						return
+					}
+					require.NoError(t, err)
+					require.Equal(t, n, kind.count(decoded))
+				})
+			}
+
+			t.Run(fmt.Sprintf("%s/%d/persistence", kind.name, n), func(t *testing.T) {
+				err := envelope.ValidateForPersistence(cfg)
+				if n > kind.limit {
+					require.ErrorContains(t, err, kind.name+" pq registrations exceed")
+					return
+				}
+				require.NoError(t, err)
+			})
+		}
+	}
 }

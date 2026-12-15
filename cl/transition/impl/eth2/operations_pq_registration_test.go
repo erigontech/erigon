@@ -458,9 +458,9 @@ func TestProcessParentExecutionPayloadChecksTheCommittedType(t *testing.T) {
 		committed    func(*testing.T, *cltypes.ExecutionRequests) common.Hash
 		wantErrorMsg string
 	}{
-		{"pre-fork parent committed to the Gloas type", 10, false, func(t *testing.T, r *cltypes.ExecutionRequests) common.Hash { return root(t, r.ToGloas()) }, ""},
-		{"pre-fork parent committed to the Heze type", 10, false, root, "does not match"},
-		{"pre-fork parent with PQ requests", 10, true, func(t *testing.T, r *cltypes.ExecutionRequests) common.Hash { return root(t, r.ToGloas()) }, "PQ registration"},
+		{"pre-fork parent committed to the Gloas type", 2, false, func(t *testing.T, r *cltypes.ExecutionRequests) common.Hash { return root(t, r.ToGloas()) }, ""},
+		{"pre-fork parent committed to the Heze type", 2, false, root, "does not match"},
+		{"pre-fork parent with PQ requests", 2, true, func(t *testing.T, r *cltypes.ExecutionRequests) common.Hash { return root(t, r.ToGloas()) }, "PQ registration"},
 		{"post-fork parent committed to the Heze type", 1, false, root, ""},
 		{"post-fork parent committed to the Heze type with PQ requests", 1, true, root, ""},
 		{"post-fork parent committed to the Gloas type", 1, false, func(t *testing.T, r *cltypes.ExecutionRequests) common.Hash { return root(t, r.ToGloas()) }, "does not match"},
