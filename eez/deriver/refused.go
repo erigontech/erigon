@@ -70,13 +70,18 @@ func (r *Refusals) Refuses(hash common.Hash, head uint64) bool {
 func CrossChainUserTxs(txs []types.Transaction) []common.Hash {
 	var out []common.Hash
 	for i := 1; i < len(txs); i++ {
-		if txs[i].Type() != protocol.SystemTxType && loads(txs[i-1]) {
+		if !system(txs[i]) && loads(txs[i-1]) {
 			out = append(out, txs[i].Hash())
 		}
 	}
 	return out
 }
 
+func system(tx types.Transaction) bool {
+	t := tx.Type()
+	return t == protocol.SystemTxType || t == protocol.NativeTxType || t == protocol.HistoryTxType
+}
+
 func loads(tx types.Transaction) bool {
-	return tx.Type() == protocol.SystemTxType && bytes.HasPrefix(tx.GetData(), protocol.LoadExecutionTableSelector[:])
+	return system(tx) && bytes.HasPrefix(tx.GetData(), protocol.LoadExecutionTableSelector[:])
 }

@@ -205,6 +205,13 @@ func (c *Composer) Compose(actions []da.Action, blocks ...Block) *Batch {
 		Proofs:                    [][]byte{},
 		CallData:                  da.Encode((&da.Payload{RollupID: c.l2.RollupID, Operations: span.Encode(), Actions: actions}).Messages()...),
 	}
+	// A batch with actions is live: its native transactions name the parent
+	// of the L1 block that includes it, the next one.
+	var l1Parent common.Hash
+	if len(actions) > 0 {
+		batch.BlockNumber = protocol.LiveBlockNumber
+		l1Parent = c.l1Head().Hash
+	}
 	batch.Entries = append(batch.Entries, protocol.ExecutionEntry{RollupUpdates: []protocol.RollupUpdate{{RollupID: c.l2.RollupID}}})
 	var inbound []protocol.ExecutionEntry
 	for i := range actions {
@@ -228,12 +235,10 @@ func (c *Composer) Compose(actions []da.Action, blocks ...Block) *Batch {
 	}
 	// The root after entry k is the Sync block of entries 0..k: L1 can
 	// apply a prefix of the batch.
-	nonce, err := c.Chain.Nonce(context.Background(), c.head.Number.Uint64(), protocol.SystemAddress)
-	require.NoError(c.t, err)
 	all := AppliedAll(batch)
 	parent, prev := c.head, c.settled.Hash()
 	for k := range batch.Entries {
-		sb, err := deriver.BuildSyncBlock(payload, &protocol.Settlement{Applied: all.Applied[:k+1]}, c.syncTxContext(), nonce)
+		sb, err := deriver.BuildSyncBlock(payload, &protocol.Settlement{Applied: all.Applied[:k+1]}, c.syncTxContext(), l1Parent)
 		require.NoError(c.t, err)
 		sync := c.extend(parent, span, last, sb.Txs)
 		out.Syncs = append(out.Syncs, sync)
@@ -306,8 +311,8 @@ func (c *Composer) Resume(rival *Batch, from int, sync Block) *Batch {
 	base := rival.Syncs[from-1]
 	parent, err := c.Chain.HeaderByNumber(ctx, base.NumberU64()-1)
 	require.NoError(c.t, err)
-	nonce, err := c.Chain.Nonce(ctx, parent.Number.Uint64(), protocol.SystemAddress)
-	require.NoError(c.t, err)
+	// The resuming batch is live under the next L1 block.
+	l1Parent := c.l1Head().Hash
 	existing := make([][]byte, len(base.Transactions()))
 	for i, tx := range base.Transactions() {
 		var buf bytes.Buffer
@@ -317,7 +322,7 @@ func (c *Composer) Resume(rival *Batch, from int, sync Block) *Batch {
 	all := AppliedAll(&batch).Applied
 	prev := base.Hash()
 	for k := from; k < len(batch.Entries); k++ {
-		sb, err := deriver.BuildSyncBlock(payload, &protocol.Settlement{Applied: all[from : k+1]}, c.syncTxContext(), nonce)
+		sb, err := deriver.BuildSyncBlock(payload, &protocol.Settlement{Applied: all[from : k+1]}, c.syncTxContext(), l1Parent)
 		require.NoError(c.t, err)
 		block := c.extend(parent, span, 0, append(slices.Clone(existing), sb.Txs...))
 		out.Syncs = append(out.Syncs, block)
@@ -382,7 +387,7 @@ func (c *Composer) Post(postings ...Posting) *recording.Block {
 			require.NoError(c.t, err)
 			after = append(after, c.at(consumed, index), c.at(root, index))
 		}
-		posted, err := protocol.BatchPostedLog(c.l2.Registry, common.Hash{}, []uint64{c.l2.RollupID})
+		posted, err := protocol.BatchPostedLog(c.l2.Registry, c.sharedPublicInput(p.Batch.Batch, b.Header), []uint64{c.l2.RollupID})
 		require.NoError(c.t, err)
 		b.Logs = append(b.Logs, c.at(posted, index))
 		b.Logs = append(b.Logs, after...)
@@ -390,6 +395,28 @@ func (c *Composer) Post(postings ...Posting) *recording.Block {
 	c.settled = c.settledBy(postings[len(postings)-1])
 	require.NoError(c.t, c.L1.Append(c.withState(b)))
 	return b
+}
+
+// sharedPublicInput is what BatchPosted reports of batch in the L1 block
+// of header: the commitment to its inclusion context when it is live.
+func (c *Composer) sharedPublicInput(batch *protocol.ProofSystemBatch, header l1.Header) common.Hash {
+	c.t.Helper()
+	if batch.BlockNumber != protocol.LiveBlockNumber {
+		return common.Hash{}
+	}
+	data, err := protocol.SettlementCustomData(batch.BlockNumber, header.Time, header.ParentHash)
+	require.NoError(c.t, err)
+	n := len(batch.RollupIDsWithProofSystems)
+	inputs, err := protocol.NewPublicInputs(batch, nil, slices.Repeat([][]byte{data}, n), make([][]common.Hash, n), common.Address{})
+	require.NoError(c.t, err)
+	return inputs.SharedHash()
+}
+
+func (c *Composer) l1Head() *l1.Header {
+	c.t.Helper()
+	head, err := c.L1.Head(context.Background())
+	require.NoError(c.t, err)
+	return head
 }
 
 // Advance appends n L1 blocks without postings.

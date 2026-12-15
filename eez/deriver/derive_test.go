@@ -163,7 +163,7 @@ func TestDeriveSyncBlock(t *testing.T) {
 		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 2)}},
 	)
 	sync := b.Blocks[1]
-	require.Equal(t, protocol.SystemTxType, sync.Transactions()[0].Type())
+	require.Equal(t, protocol.NativeTxType, sync.Transactions()[0].Type())
 	require.Len(t, sync.Transactions(), 3)
 
 	t.Run("full", func(t *testing.T) {
@@ -177,9 +177,9 @@ func TestDeriveSyncBlock(t *testing.T) {
 		for i, r := range receipts {
 			require.Equal(t, types.ReceiptStatusSuccessful, r.Status, "transaction %d", i)
 		}
-		nonce, err := f.chain.Nonce(t.Context(), 2, protocol.SystemAddress)
+		nonce, err := f.chain.Nonce(t.Context(), 2, protocol.NativeSystemAddress)
 		require.NoError(t, err)
-		require.Equal(t, uint64(2), nonce)
+		require.Zero(t, nonce, "native transactions leave the system address's nonce")
 	})
 	t.Run("partial", func(t *testing.T) {
 		c := derivertest.NewComposer(t)
@@ -438,7 +438,7 @@ func TestResumedBatch(t *testing.T) {
 	for i, tx := range rival.Syncs[1].Transactions() {
 		require.Equal(t, tx.Hash(), sync[i].Hash(), "the rival's block content stays in place")
 	}
-	require.Equal(t, protocol.SystemTxType, sync[2].Type())
+	require.Equal(t, protocol.NativeTxType, sync[2].Type())
 
 	perBatch := newFollower(t)
 	require.NoError(t, perBatch.deriver.Reconcile(t.Context(), batches[:1]))

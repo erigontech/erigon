@@ -47,7 +47,7 @@ func TestServeBlocks(t *testing.T) {
 	sync := b.Blocks[len(b.Blocks)-1]
 	var system bool
 	for _, tx := range sync.Transactions() {
-		system = system || tx.Type() == protocol.SystemTxType
+		system = system || tx.Type() == protocol.NativeTxType
 	}
 	require.True(t, system, "the Sync block holds a system transaction")
 

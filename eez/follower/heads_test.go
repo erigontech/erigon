@@ -821,7 +821,7 @@ func dropSystemTxs(t *testing.T, data []byte) []byte {
 	var p eth.BlockBodiesPacket66
 	require.NoError(t, rlp.DecodeBytes(data, &p))
 	for _, b := range p.BlockBodiesPacket {
-		if n := len(b.Transactions); n > 0 && b.Transactions[n-1].Type() == protocol.SystemTxType {
+		if n := len(b.Transactions); n > 0 && b.Transactions[n-1].Type() == protocol.NativeTxType {
 			b.Transactions = b.Transactions[:n-1]
 		}
 	}
