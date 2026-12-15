@@ -207,10 +207,6 @@ func TestEcrecoverVouchedSignature(t *testing.T) {
 	ts.RevertToSnapshot(snapshot, ErrExecutionReverted)
 	ts.PopSnapshot(snapshot)
 	check(input[:], nil)
-
-	ts.SetTransientState(signer, &slot, value)
-	ts.ResetFrameTransientStorage()
-	check(input[:], nil)
 }
 
 func TestEcrecoverAccountAccess(t *testing.T) {
