@@ -170,7 +170,7 @@ func TestAddNewSeedableFileThroughSymlinkedDir(t *testing.T) {
 	require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), name))
 	tt, ok := test.downloader.torrentsByName[name]
 	require.True(t, ok)
-	require.Eventually(t, func() bool { return tt.Complete().Bool() }, 10*time.Second, 10*time.Millisecond)
+	require.True(t, tt.Complete().Bool())
 	require.Equal(t, int64(len(data)), tt.BytesCompleted())
 }
 
