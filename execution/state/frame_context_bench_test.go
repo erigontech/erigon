@@ -31,9 +31,7 @@ func BenchmarkNewFrameContext(b *testing.B) {
 			ts := New(NewNoopReader())
 			b.Cleanup(ts.Close)
 			tx := &types.FrameTransaction{
-				NonceKeys:  []uint256.Int{{1}, {2}},
-				Frames:     []types.Frame{{Data: make([]byte, dataSize)}},
-				Signatures: []types.FrameSignature{{Signature: make([]byte, 65)}},
+				Frames: []types.Frame{{Data: make([]byte, dataSize)}},
 			}
 			b.ReportAllocs()
 			for b.Loop() {

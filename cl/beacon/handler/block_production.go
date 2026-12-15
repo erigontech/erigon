@@ -3070,7 +3070,7 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 	if r.ContentLength > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	body, err := readChunked(http.MaxBytesReader(nil, r.Body, limit))
+	body, err := readChunked(limitedRequestBody(nil, r, limit))
 	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
