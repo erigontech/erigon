@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/chain"
 	core "github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -158,6 +159,15 @@ func (d *Draft) Bind(tx types.Transaction) (types.Transaction, error) {
 func (d *Draft) ApplyFull(tx types.Transaction, tracer *tracing.Hooks) (*types.Receipt, error) {
 	if full := protocol.NativeTxGasLimit(d.header.GasLimit); d.gp.Gas() < full {
 		d.gp = new(core.GasPool).AddGas(full)
+	}
+	// At the cap, the binding gives it the full budget.
+	if native, ok := tx.(*systemtx.NativeTransaction); ok {
+		body := native.Body()
+		body.GasLimit = protocol.NativeTxGasCap
+		var err error
+		if tx, err = systemtx.NewNative(body); err != nil {
+			return nil, err
+		}
 	}
 	return d.Apply(tx, tracer)
 }

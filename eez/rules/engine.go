@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/chain"
+	core "github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -213,20 +214,24 @@ func (e *Engine) PostProcessTx(_ *chain.Config, ibs *state.IntraBlockState, txs 
 	return e.burnProtocolBalances(ibs)
 }
 
-// BindTxGas gives a native transaction the gas its block admits, at most
-// protocol.NativeTxGasCap.
+// BindTxGas gives a native transaction built at protocol.NativeTxGasCap the
+// gas its block admits, at most the cap; one built with other gas must
+// already have it.
 func (e *Engine) BindTxGas(txn types.Transaction, gasLeft uint64) (types.Transaction, error) {
 	native, ok := txn.(*systemtx.NativeTransaction)
 	if !ok || !config.HasNativeTxs(e.l2.RuleSet()) {
 		return txn, nil
 	}
-	gas := protocol.NativeTxGasLimit(gasLeft)
-	if gas == native.GetGasLimit() {
+	switch gas := protocol.NativeTxGasLimit(gasLeft); native.GetGasLimit() {
+	case gas:
 		return txn, nil
+	case protocol.NativeTxGasCap:
+		body := native.Body()
+		body.GasLimit = gas
+		return systemtx.NewNative(body)
+	default:
+		return nil, fmt.Errorf("%w: %d, want %d", core.ErrGasLimitPosition, native.GetGasLimit(), gas)
 	}
-	body := native.Body()
-	body.GasLimit = gas
-	return systemtx.NewNative(body)
 }
 
 // nativeCall returns the selector of a native transaction's call to EEZL2.

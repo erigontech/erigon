@@ -632,7 +632,7 @@ func TestSpanNativeKeepsItsGas(t *testing.T) {
 	f := newFollower(t)
 	err = f.deriver.Reconcile(t.Context(), c.Scan())
 	require.ErrorIs(t, err, deriver.ErrDiverged)
-	require.ErrorContains(t, err, "native transaction 0 has gas 100000")
+	require.ErrorContains(t, err, "gas limit differs from its position: 100000")
 	block, err := f.chain.BlockByNumber(t.Context(), 1)
 	require.NoError(t, err)
 	require.Nil(t, block)
