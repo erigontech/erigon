@@ -391,6 +391,25 @@ func TestAggregateAndProofAlreadySeenBeforeTargetAncestor(t *testing.T) {
 	require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
 }
 
+func TestAggregateAndProofSeenAggregatorIsIgnoredBeforeTargetEpochCheck(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	aggService, sd, fcu := setupAggregateAndProofTest(t)
+	require.NoError(t, sd.OnHeadState(s))
+	fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
+	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
+	fcu.Headers[agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+	message := agg.SignedAggregateAndProof.Message
+	message.Aggregate.Data.Target.Epoch--
+	aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
+		epoch: message.Aggregate.Data.Target.Epoch,
+		index: message.AggregatorIndex,
+	}, common.Hash{0x81})
+
+	err := aggService.ProcessMessage(context.Background(), nil, agg)
+	require.ErrorIs(t, err, ErrIgnore, "a seen aggregator is ignored before the target epoch is checked")
+	require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
+}
+
 func TestAggregateAndProofSuccess(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

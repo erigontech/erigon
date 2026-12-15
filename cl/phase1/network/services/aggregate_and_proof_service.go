@@ -305,17 +305,18 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		}
 		committeeIndex = uint64(indices[0])
 	}
+	// [IGNORE] The aggregate is the first valid aggregate received for the aggregator with index aggregate_and_proof.aggregator_index for the epoch aggregate.data.target.epoch
+	seenIndex, aggregateRoot, err := a.checkSeenAggregator(aggregateAndProof)
+	if err != nil {
+		return err
+	}
 	// Checked after the stateless REJECTs above, which come first in the spec's order, and before the epoch range and
 	// the committee.
 	if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot) {
 		return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
 	}
 
-	var (
-		aggregateRoot    common.Hash
-		attestingIndices []uint64
-		seenIndex        seenAggregateIndex
-	)
+	var attestingIndices []uint64
 	currentSlot := a.ethClock.GetCurrentSlot()
 	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		// If our head state is too far from the aggregate's epoch, committee
@@ -380,12 +381,6 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 				return unverifiedGloasPayloadError(a.forkchoiceStore, aggregateData.BeaconBlockRoot)
 			}
 		}
-	}
-
-	// [IGNORE] The aggregate is the first valid aggregate received for the aggregator with index aggregate_and_proof.aggregator_index for the epoch aggregate.data.target.epoch
-	seenIndex, aggregateRoot, err = a.checkSeenAggregator(aggregateAndProof)
-	if err != nil {
-		return err
 	}
 
 	// [REJECT] The number of aggregation bits matches the committee size -- i.e. len(aggregation_bits) == len(get_beacon_committee(state, aggregate.data.slot, index)).
