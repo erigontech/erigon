@@ -42,8 +42,10 @@ type Faults struct {
 	ExecLoopPanic     error
 	ApplyLoopPanic    error
 
-	// Only the last result in a batch can be dropped. The apply loop needs
-	// each earlier result to release the block's state before the next block.
+	// Returning true drops the final block result of a batch. The apply loop
+	// removes pending block state in order. Dropping an earlier result would
+	// leave that block's state at the tail of the queue, so the next result
+	// would fail the block order check.
 	DropLastBlockResult func(blockNum uint64) bool
 }
 

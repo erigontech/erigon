@@ -577,16 +577,10 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						pe.txExecutor.lastCommittedBlockNum.Store(lastBlockResult.BlockNum)
 						pe.txExecutor.lastCommittedTxNum.Store(lastBlockResult.lastTxNum)
 					}
-					// Completeness check: every block whose tx-results arrived must also
-					// have produced a blockResult, else the per-block validator never
-					// fired for it and an invalid block could become canonical.
-					// txResultBlocks minus appliedBlocks is that silent-failure set.
-					//
-					// Surface the earliest recorded failure ahead of the missing-blocks
-					// check: a deliberate cancel manufactures a missing-block condition
-					// that would otherwise mask it. A deferred commit wrong-root does its
-					// unwind here (not inline) so a !initialCycle reorg marks the bad
-					// block with the implicated block's OWN hash.
+					// Stopping after a failure can leave later blocks without a final
+					// result. Report the earliest recorded failure before checking for
+					// missing results. For a trie root mismatch, keep the block's hash
+					// so the stage can identify the rejected block if it schedules an unwind.
 					opStop, _ := stopCauseOf(executorContext)
 					if fail.set {
 						// A generic commit wrong-root can be a symptom of a concurrent
@@ -611,8 +605,9 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					if opStop != nil && opStop.kind == stopOperational {
 						return opStop.err
 					}
-					// Cancellation can leave a partial block. Preserve the cause before
-					// checking completeness. The executor's own stops are handled below.
+					// External cancellation can interrupt a block, so return its cause
+					// before checking completeness. A normal batch stop still requires
+					// a final result for every block that produced transaction results.
 					if _, isStop := stopCauseOf(executorContext); !isStop && executorContext.Err() != nil {
 						return context.Cause(executorContext)
 					}
@@ -634,10 +629,8 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 							return nil
 						}
 					}
-					// Fallback for exit paths that publish no cause (single-block
-					// fork-validation, or shutdown via context.Canceled). A fully-applied
-					// range — or an empty loop that executed nothing because the range was
-					// already applied — is a clean end; otherwise there is more work.
+					// Without a stop cause, the range is complete if the loop applied
+					// the last block or the range was already applied before it started.
 					if applyLoopCloseIsClean(lastBlockResult.BlockNum, pe.maxBlockNum, len(txResultBlocks)) {
 						return nil
 					}
@@ -886,8 +879,9 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		pe.LogExecution()
 	}
 
-	// Commitment is computed per-block by the calculator. Stage progress
-	// is updated in handleCommitResult when results are consumed.
+	// handleCommitResult updates the executor's in-memory counters. The stage
+	// saves progress only for a successful batch, including one that stops
+	// at a batch limit.
 
 	// Sender recovery can fail before the apply loop receives a block result.
 	// In that case pe.wait() returns an error wrapping rules.ErrInvalidBlock
@@ -1000,9 +994,10 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		} else if err != nil && !errors.Is(err, context.Canceled) {
 			pe.logger.Warn("["+pe.logPrefix+"] exec loop error", "err", err)
 		}
-		// The errgroup cancels the context only after the result channels close.
-		// Publish operational errors first so they take priority over missing
-		// results or a trie root mismatch caused by the interrupted batch.
+		// The errgroup receives this loop's error only after the deferred calls
+		// close the result channels. Publish operational errors first so the
+		// apply loop can report the original cause even if the interruption
+		// leaves missing results or causes a trie root mismatch.
 		if err != nil && !errors.Is(err, rules.ErrInvalidBlock) {
 			pe.cancelOperational(0, err)
 		}

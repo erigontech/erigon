@@ -959,8 +959,9 @@ func TestApplyLoopFlush_InvalidTxWritesAreEstimate(t *testing.T) {
 			"OCC must still see it as a dependency")
 }
 
-// A deliberate stop after a root mismatch can leave missing block results.
-// The root mismatch must take precedence.
+// A trie root mismatch can stop execution before all block results arrive.
+// The mismatch takes precedence over any missing results caused by that stop.
+// closeBranch models this ordering. Keep it in sync with the apply loop.
 func TestApplyLoopCloseBranchSurfacesDeferredRootBeforeMissing(t *testing.T) {
 	closeBranch := func(deferredRootErr error, txResultBlocks, appliedBlocks map[uint64]struct{}) error {
 		if deferredRootErr != nil {
