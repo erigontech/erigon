@@ -1219,6 +1219,12 @@ func TestHistoricalProposerTableGapRepairPending(t *testing.T) {
 			require.Equal(t, http.StatusServiceUnavailable, status, body)
 			require.Contains(t, body, "static validator table is truncated at slot 96: have 1 validators, want 256: static validator table repair is pending")
 		})
+		t.Run(version+"/lost last row waits for repair", func(t *testing.T) {
+			h, _ := setup(t, 255)
+			status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, path, "")
+			require.Equal(t, http.StatusServiceUnavailable, status, body)
+			require.Contains(t, body, "static validator table is truncated at slot 96: have 255 validators, want 256: static validator table repair is pending")
+		})
 		// Once the antiquary moves the table, a table still short of the validator set is lost data.
 		t.Run(version+"/gap left after replay moves the table", func(t *testing.T) {
 			h, table := setup(t, 1)

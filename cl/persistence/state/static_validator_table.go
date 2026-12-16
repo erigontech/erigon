@@ -278,7 +278,8 @@ type StaticValidatorTable struct {
 	replayDisabled        bool
 	archiveStatesDisabled bool
 	sync                  sync.RWMutex // Mutex for safe concurrent access.
-	// repairPending is set when the startup load stops at a gap, and cleared once the replay moves the table.
+	// repairPending is set by the startup load, whose slot comes from the persisted progress rather than
+	// from a replay, and cleared once the replay moves the table.
 	repairPending bool
 }
 
@@ -401,7 +402,7 @@ var (
 	// set for a slot it claims to cover.
 	ErrValidatorTableTruncated = errors.New("static validator table is truncated")
 	// ErrValidatorTableRepairPending accompanies ErrValidatorTableTruncated while the replay
-	// has not yet repaired a gap that the startup load found.
+	// has not yet moved the table set by the startup load.
 	ErrValidatorTableRepairPending = errors.New("static validator table repair is pending")
 )
 

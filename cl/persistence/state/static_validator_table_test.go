@@ -213,8 +213,9 @@ func TestLoadedValidatorTableGapRepairPending(t *testing.T) {
 		{name: "gap at the first index", rows: []uint64{1, 2}, replay: true, length: 1, wantTruncated: true, wantPending: true},
 		{name: "rows below the gap stay readable", rows: []uint64{0, 2}, replay: true, length: 1},
 		{name: "gap without replay", rows: []uint64{0, 2}, replay: false, length: 3, wantTruncated: true},
-		{name: "missing tail rows", rows: []uint64{0, 1}, replay: true, length: 3, wantTruncated: true},
-		{name: "no rows", replay: true, length: 1, wantTruncated: true},
+		{name: "missing tail rows", rows: []uint64{0, 1}, replay: true, length: 3, wantTruncated: true, wantPending: true},
+		{name: "no rows", replay: true, length: 1, wantTruncated: true, wantPending: true},
+		{name: "missing tail rows without replay", rows: []uint64{0, 1}, replay: false, length: 3, wantTruncated: true},
 		{name: "gap after replay moves the table", rows: []uint64{0, 2}, replay: true, moveTable: true, length: 3, wantTruncated: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
