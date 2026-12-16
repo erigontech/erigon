@@ -116,7 +116,7 @@ type prestateTracer struct {
 	pre       state
 	post      state
 	config    prestateTracerConfig
-	frameTx   *types.FrameTransaction
+	txType    byte
 	interrupt atomic.Bool           // Atomic flag to signal execution interruption
 	reason    atomic.Pointer[error] // Reason for the interruption, populated by Stop
 }
@@ -180,10 +180,12 @@ func (t *prestateTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasU
 	}
 }
 
-// Each EIP-8141 frame enters directly from the protocol. An earlier frame can
-// change which delegate supplies the code for the next frame.
+// EIP-7702 authorizations and earlier EIP-8141 frames can change the delegate
+// between transaction start and call entry.
 func (t *prestateTracer) OnEnterV2(depth int, typ byte, _ accounts.Address, to accounts.Address, precompile bool, _ []byte, _ mdgas.MdGas, _ uint256.Int, _ []byte) {
-	if t.frameTx == nil || depth != 1 || precompile || t.interrupt.Load() {
+	setCodeCall := t.txType == types.SetCodeTxType && depth == 0
+	frameCall := t.txType == types.FrameTxType && depth == 1
+	if (!setCodeCall && !frameCall) || precompile || t.interrupt.Load() {
 		return
 	}
 	if vm.OpCode(typ) == vm.CALL || vm.OpCode(typ) == vm.STATICCALL {
@@ -246,10 +248,10 @@ func (t *prestateTracer) OnAccountRead(addr accounts.Address) {
 
 func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from accounts.Address) {
 	t.env = env
-	t.frameTx, _ = tx.Unwrap().(*types.FrameTransaction)
+	t.txType = tx.Type()
 	t.lookupAccount(from)
 	t.lookupAccount(env.Coinbase)
-	if frameTx := t.frameTx; frameTx != nil {
+	if frameTx, ok := tx.Unwrap().(*types.FrameTransaction); ok {
 		// Capture the original state of all frame targets before execution can change them.
 		for _, frame := range frameTx.Frames {
 			target := accounts.InternAddress(frame.ResolvedTarget(frameTx.SenderAddress))
@@ -279,7 +281,7 @@ func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction,
 
 func (t *prestateTracer) OnSystemCallStartV2(env *tracing.VMContext) {
 	t.env = env
-	t.frameTx = nil
+	t.txType = 0
 	t.lookupAccount(env.Coinbase)
 }
 

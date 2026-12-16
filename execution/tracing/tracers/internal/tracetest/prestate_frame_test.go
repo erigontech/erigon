@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
@@ -60,6 +61,39 @@ func traceDelegatedTransaction(t *testing.T, ts *state.TransactionState, tx type
 	var pre prestateTrace
 	require.NoError(t, json.Unmarshal(out, &pre))
 	return pre
+}
+
+func TestPrestateTracerListsDelegateInstalledByAuthorization(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	sender := accounts.InternAddress(common.HexToAddress("0x1000"))
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	authority := crypto.PubkeyToAddress(key.PublicKey)
+	wallet := accounts.InternAddress(common.HexToAddress("0x3000"))
+	next := accounts.InternAddress(common.HexToAddress("0x4000"))
+	walletCode := program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE).Bytes()
+	require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetCode(wallet, walletCode, tracing.CodeChangeUnspecified))
+
+	chainID := *chain.AllProtocolChanges.ChainID
+	auth, err := types.SignAuthorization(key, chainID, wallet.Value(), 0)
+	require.NoError(t, err)
+	tx := &types.SetCodeTransaction{
+		DynamicFeeTransaction: types.DynamicFeeTransaction{
+			CommonTx: types.CommonTx{GasLimit: 1_000_000, To: &authority},
+			ChainID:  chainID,
+			FeeCap:   *uint256.NewInt(2),
+		},
+		Authorizations: []types.Authorization{auth},
+	}
+	tx.SetSender(sender)
+	pre := traceDelegatedTransaction(t, ts, tx, sender)
+	code, err := ts.GetCode(accounts.InternAddress(authority))
+	require.NoError(t, err)
+	require.Equal(t, types.AddressToECDSADisabledDelegation(next), code, "the authorized wallet ran and changed the delegate")
+	require.Contains(t, pre, wallet)
+	require.Equal(t, walletCode, common.FromHex(pre[wallet].Code))
 }
 
 func TestPrestateTracerListsDelegateChosenByEarlierFrame(t *testing.T) {
