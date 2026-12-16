@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -679,9 +680,9 @@ func newReferenceZstdWriter(t *testing.T, w io.Writer) *zstd.Encoder {
 	return enc
 }
 
-func compressiblePayload(size int, seed int64) []byte {
+func compressiblePayload(size int) []byte {
 	payload := make([]byte, size)
-	r := rand.New(rand.NewSource(seed))
+	r := rand.New(rand.NewSource(int64(size)))
 	for i := range payload {
 		if i%23 == 0 {
 			payload[i] = byte(r.Intn(256))
@@ -711,14 +712,34 @@ func TestCompressBlockReleasesWriterOnError(t *testing.T) {
 	block.EncodingSizeSSZ()
 
 	require.Error(t, compressBlock(errWriter{}, block))
-	if !zstdWriterMu.TryLock() {
-		t.Fatal("shared zstd writer still locked after an encode error")
-	}
+	require.True(t, zstdWriterMu.TryLock(), "shared zstd writer still locked after an encode error")
 	zstdWriterMu.Unlock()
 
 	var got bytes.Buffer
 	require.NoError(t, compressBlock(&got, block))
 	require.Equal(t, referenceBlockEncoding(t, block), got.Bytes())
+}
+
+func TestCompressBlockReusesEncoder(t *testing.T) {
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+	block.Block.Slot = 42
+	block.EncodingSizeSSZ()
+
+	const writes = 50
+	var buf bytes.Buffer
+	require.NoError(t, compressBlock(&buf, block))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range writes {
+		buf.Reset()
+		require.NoError(t, compressBlock(&buf, block))
+		runtime.GC()
+		runtime.GC()
+	}
+	runtime.ReadMemStats(&after)
+
+	perWrite := (after.TotalAlloc - before.TotalAlloc) / writes
+	require.Less(t, perWrite, uint64(256<<10), "compressBlock allocates an encoder per write")
 }
 
 func TestCompressBlockConcurrentMatchesReference(t *testing.T) {
@@ -763,7 +784,7 @@ func TestZstdWriterMatchesFreshEncoderAcrossPayloadSequence(t *testing.T) {
 	slices.Reverse(descending)
 	sequence := slices.Concat(sizes, descending)
 	for _, size := range sequence {
-		payload := compressiblePayload(size, int64(size))
+		payload := compressiblePayload(size)
 		var want bytes.Buffer
 		ref := newReferenceZstdWriter(t, &want)
 		_, err := ref.Write(payload)
