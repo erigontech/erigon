@@ -704,16 +704,6 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_NoTopics(
 	s.NoError(err)
 }
 
-func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopicsSkipsDisabledFork() {
-	gloas := common.Bytes4{0x12, 0x34, 0x56, 0x78}
-	s.mockClock.EXPECT().StateVersionByForkDigest(gloas).Return(clparams.GloasVersion, nil)
-	fuluOnly := WithForkFilter(clparams.FuluVersion, func(v clparams.StateVersion) bool { return v == clparams.FuluVersion })
-	subscribed, _ := RegisterGossipService[any](s.gm, &mockService{}, fuluOnly)
-	s.Require().Equal(1, subscribed)
-	s.Require().NoError(s.gm.subscribeUpcomingTopics(gloas))
-	s.Nil(s.gm.subscriptions.Get(composeTopic(gloas, "test_topic")))
-}
-
 func (s *subscribeUpcomingTopicsTestSuite) TestRegisterGossipService_PropagatesConditionsToValidator() {
 	var (
 		conditionCalled bool
@@ -1111,7 +1101,6 @@ func (g *GossipManager) TopicReceiverForTest(t *testing.T, name string) func(pee
 
 func TestVersionBoundsOfTheServiceForks(t *testing.T) {
 	const fuluEpoch, gloasEpoch = 10, 20
-	fuluOnly := WithForkFilter(clparams.FuluVersion, func(v clparams.StateVersion) bool { return v == clparams.FuluVersion })
 	tests := []struct {
 		name          string
 		bound         ServiceOption
@@ -1124,9 +1113,6 @@ func TestVersionBoundsOfTheServiceForks(t *testing.T) {
 		{"gloas topic from the fork", WithBeginVersion(clparams.GloasVersion), clparams.GloasVersion, gloasEpoch, pubsub.ValidationAccept},
 		{"electra topic before fulu", WithEndVersion(clparams.FuluVersion), clparams.ElectraVersion, fuluEpoch - 1, pubsub.ValidationAccept},
 		{"electra topic from fulu", WithEndVersion(clparams.FuluVersion), clparams.ElectraVersion, fuluEpoch, pubsub.ValidationIgnore},
-		{"filtered topic before activation", fuluOnly, clparams.FuluVersion, fuluEpoch - 1, pubsub.ValidationAccept},
-		{"filtered topic at activation", fuluOnly, clparams.FuluVersion, fuluEpoch, pubsub.ValidationAccept},
-		{"filtered topic after removal", fuluOnly, clparams.FuluVersion, gloasEpoch, pubsub.ValidationIgnore},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

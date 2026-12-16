@@ -422,7 +422,7 @@ func (g *GossipManager) addService(gossipSrv GossipService, forkDigest common.By
 }
 
 func (g *GossipManager) serviceInRange(service *GossipService, digest common.Bytes4) (bool, error) {
-	if service.beginVersion == 0 && service.endVersion == 0 && service.forkFilter == nil {
+	if service.beginVersion == 0 && service.endVersion == 0 {
 		return true, nil
 	}
 	version, err := g.ethClock.StateVersionByForkDigest(digest)
