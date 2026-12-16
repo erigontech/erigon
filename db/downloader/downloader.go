@@ -1546,9 +1546,12 @@ func (d *Downloader) addTorrentIfComplete(
 		err = nil
 		return
 	}
-	name, err = ensureCantLeaveDir(info.Name, d.snapDir())
-	if err != nil {
-		return
+	if infoName, err := ensureCantLeaveDir(info.Name, d.snapDir()); err == nil {
+		walked, walkedErr := os.Stat(d.metainfoFilePathForName(name))
+		named, namedErr := os.Stat(d.metainfoFilePathForName(infoName))
+		if walkedErr == nil && namedErr == nil && os.SameFile(walked, named) {
+			name = infoName
+		}
 	}
 	t, new, err = d.addCompleteTorrentFromMetainfo(name, mi)
 	complete = err == nil

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anacrolix/torrent/metainfo"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/dir"
@@ -132,4 +133,22 @@ func TestAddTorrentsFromDiskReportsDanglingLinkedDir(t *testing.T) {
 			require.ErrorContains(t, err, `snapshot path "domain"`)
 		})
 	}
+}
+
+func TestAddTorrentsFromDiskKeepsBackupSidecarOffTheLiveName(t *testing.T) {
+	const size = 3*downloadercfg.DefaultPieceSize + 1
+	const backupName = "backup/domains/" + accountsFile
+	test := newDownloaderTest(t)
+	stale := bytes.Repeat([]byte{0xce}, size)
+	staleTorrent := buildAccountsTorrent(t, t.TempDir(), stale)
+	liveMi, err := metainfo.Load(bytes.NewReader(buildAccountsTorrent(t, test.dirs.Snap, bytes.Repeat([]byte{0xcd}, size))))
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(test.dirs.Snap, "backup", "domains"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, backupName), stale, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, backupName+".torrent"), staleTorrent, 0o644))
+	_, err = test.downloader.AddTorrentsFromDisk(t.Context())
+	require.NoError(t, err)
+	require.ElementsMatch(t, []snapshotName{accountsName, backupName}, slices.Collect(maps.Keys(test.downloader.torrentsByName)))
+	require.Equal(t, liveMi.HashInfoBytes(), test.downloader.torrentsByName[accountsName].InfoHash())
+	require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), accountsName))
 }
