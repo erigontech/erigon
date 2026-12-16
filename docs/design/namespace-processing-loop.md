@@ -160,6 +160,26 @@ configuration says what this node **holds** of it: horizon, and whether it is
 enabled. These stay separate objects. Collapsing them makes a retention change
 read as a schema change.
 
+### The atomic set is the type, and holds no dependencies
+
+A type at a coordinate is an **atomic set**: for `accounts.397-398` that is the
+primary, its accessors, its history and that history's index and accessors —
+seven files established, published and retired as one unit, and seeded as one
+unit today.
+
+Producing a set produces all of it. **Within a set there are no dependencies.**
+Rebuilding the primary from the set's own history is internal to the producer,
+not an edge in the graph — reading it as an edge invents a cycle, because a
+namespace would be reading itself, and refusing that cycle would refuse the
+commonest producer there is.
+
+Dependencies hold **between sets of different types**. That is what the graph is
+over, what acyclicity constrains, and what releasing a source strands.
+
+It follows that a range is invalidated and refilled a set at a time. Removing
+one member and leaving the rest is not a smaller operation, it is a broken set:
+the remaining members name a coordinate the type no longer holds.
+
 ## 3. Producibility
 
 A **type** is producible over a range when some registered producer of it has
@@ -264,8 +284,8 @@ from a connection.
 
 ## 5. Invalidation
 
-Invalidation is **uniform**. A range is invalidated the same way for every
-namespace; only refilling differs. An unwind therefore invalidates a range and
+Invalidation is **uniform**, and its unit is the atomic set. A range is
+invalidated the same way for every namespace; only refilling differs. An unwind therefore invalidates a range and
 stops; refilling it is the ordinary loop being asked for a range the node does
 not hold. There is no unwind-specific recovery path.
 

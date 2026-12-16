@@ -74,6 +74,15 @@ hold for the new namespace without modification.
 
 ### A3 — producers
 
+A producer declares the **external** namespaces it reads. It declares nothing
+about its own type's other members: those are in the same atomic set, so
+rebuilding a primary from its own history is internal to the producer and not an
+edge. Acyclicity constrains external reads only.
+
+This is what makes `ixCoversTarget` a producer precondition rather than a
+planner special case: "my history reaches the target" is a question about one
+producer's ability to run, asked where the producer is declared.
+
 Add producers to the registration: sources, outputs, map version, requirements,
 cost, coverage.
 
@@ -135,7 +144,13 @@ already present are left untouched, including their mtimes.
 
 ## C — invalidation, and the defect
 
-### C1 — the planner asks the registry
+### C1 — the planner asks the registry, a set at a time
+
+`actionRemove` deletes a straddler's primary and leaves its other members, so
+the unwind operates on files rather than sets. The remaining members name a
+coordinate the type no longer holds, which is what the gap check reports.
+Invalidation and refill are per atomic set; `Inventory`'s eleven verbs exist for
+this and have no production caller.
 
 `overrideActionForDomain` decides refill with a `switch domain` whose premise —
 "forward-exec restores every value" — is true only above the boundary. Both
