@@ -113,8 +113,9 @@ func TestCheckpointShuffleAfterSkippedEpoch(t *testing.T) {
 			} else {
 				cacheRoot, err := head.GetBlockRootAtSlot(cfg.SlotsPerEpoch - 1)
 				require.NoError(t, err)
-				otherFork := slices.Clone(eager)
+				otherFork := slices.Clone(head.GetActiveValidatorsIndices(2))
 				slices.Reverse(otherFork)
+				require.Len(t, otherFork, 64)
 				require.NotEqual(t, eager, otherFork[:len(eager)])
 				caches.ShuffledIndiciesCacheGlobal.Put(2, cacheRoot, otherFork)
 				cached, hit = caches.ShuffledIndiciesCacheGlobal.Get(2, cacheRoot)
