@@ -215,16 +215,12 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 			return nil
 		},
 	}
-
-	if !msg.ImmediateVerification {
-		aggregateVerificationData.F = func() {
-			s.storeVerifiedExit(msg.SignedVoluntaryExit)
-		}
-		return s.batchSignatureVerifier.VerifyVoluntaryExit(ctx, aggregateVerificationData)
+	store := func() bool { return s.storeVerifiedExit(msg.SignedVoluntaryExit) }
+	if msg.ImmediateVerification {
+		return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, store)
 	}
-	return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, func() bool {
-		return s.storeVerifiedExit(msg.SignedVoluntaryExit)
-	})
+	aggregateVerificationData.F = func() { store() }
+	return s.batchSignatureVerifier.VerifyVoluntaryExit(ctx, aggregateVerificationData)
 }
 
 func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit) bool {
