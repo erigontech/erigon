@@ -307,7 +307,8 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 		}
 		blockHashOverrides[current.NumberU64()] = current.Hash()
 		simulatedBlockResults = append(simulatedBlockResults, blockResult)
-		headers[index] = current.Header()
+		// The sealed copy caches its hash for the engine's lookups by hash in the later blocks.
+		headers[index] = current.WithSeal(current.HeaderNoCopy()).HeaderNoCopy()
 		parent = current.Header()
 	}
 

@@ -193,3 +193,9 @@ func TestChangesBetweenNestedMulti(t *testing.T) {
 	_, err = sim.changesBetween(1, 30)
 	require.ErrorIs(t, err, errNestedMulti)
 }
+
+// TestAllHeadersUntilSelf checks that a block that finalizes itself gets no headers, without reading the chain.
+func TestAllHeadersUntilSelf(t *testing.T) {
+	header := &types.Header{Number: *uint256.NewInt(5)}
+	require.Empty(t, allHeadersUntil(nil, header, header.Hash()))
+}
