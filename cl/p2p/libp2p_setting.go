@@ -3,6 +3,7 @@ package p2p
 import (
 	"encoding/hex"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -158,7 +159,7 @@ func gossipSubscriptionFilter(forkDigests map[string]clparams.StateVersion, topi
 	topics := make([]string, 0, len(forkDigests)*len(topicNames))
 	for digest, version := range forkDigests {
 		for _, name := range topicNames {
-			if !version.HasSyncCommittee() && (gossip.IsTopicSyncCommittee(name) || name == gossip.TopicNameSyncCommitteeContributionAndProof) {
+			if !version.HasSyncCommittee() && strings.HasPrefix(name, "sync_committee_") {
 				continue
 			}
 			if !version.HasLightClient() && (name == gossip.TopicNameLightClientFinalityUpdate || name == gossip.TopicNameLightClientOptimisticUpdate) {
