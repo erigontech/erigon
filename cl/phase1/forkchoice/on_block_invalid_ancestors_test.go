@@ -201,6 +201,39 @@ func TestInvalidPayloadChainScansRetainedBlocksOnce(t *testing.T) {
 	}
 }
 
+func TestInvalidPayloadChainWithFullHashCacheScansRetainedBlocksOnce(t *testing.T) {
+	const lastRoot = 6
+	store, graph := invalidAncestorsFixture(t)
+	for n := byte(4); n <= lastRoot; n++ {
+		block := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.BellatrixVersion)
+		block.Block.Slot = uint64(n)
+		block.Block.ParentRoot = common.Hash{n - 1}
+		block.Block.Body.ExecutionPayload.ParentHash = common.Hash{0xe, n - 1}
+		block.Block.Body.ExecutionPayload.BlockHash = common.Hash{0xe, n}
+		addInvalidAncestorsBlock(graph, common.Hash{n}, block)
+	}
+	var err error
+	store.verifiedExecutionPayload, err = lru.New[common.Hash, struct{}](lastRoot)
+	require.NoError(t, err)
+	store.verifiedExecutionPayloadHashes, err = store.newVerifiedExecutionPayloadHashes(lastRoot - 2)
+	require.NoError(t, err)
+	for n := byte(2); n <= lastRoot; n++ {
+		store.trackOptimisticPayloadLocked(common.Hash{n}, graph.blocks[common.Hash{n}].Block.Body.ExecutionPayload, payloadInBeaconBlock)
+	}
+	// The cache holds the roots of the descendants only, so resolving the first payload evicts the second root.
+	for n := byte(3); n <= lastRoot; n++ {
+		store.trackExecutionPayloadRootLocked(common.Hash{n}, common.Hash{0xe, n})
+	}
+	graph.scans = 0
+
+	store.invalidateOptimisticPayloadsLocked([]common.Hash{{0xe, 2}})
+
+	for n := byte(2); n <= lastRoot; n++ {
+		require.True(t, graph.invalid[common.Hash{n}])
+	}
+	require.Equal(t, 1, graph.scans)
+}
+
 func TestLaterVerdictOnAncestorsClearsCachedHead(t *testing.T) {
 	store, graph := invalidAncestorsFixture(t)
 	var err error

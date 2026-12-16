@@ -537,10 +537,7 @@ func NewForkChoiceStore(
 		db:                             db,
 	}
 	// Cache operations that can evict a root require f.mu because the callback updates executionPayloadRoots.
-	f.verifiedExecutionPayloadHashes, err = lru.NewWithEvict(65536, func(blockRoot, executionBlockHash common.Hash) {
-		f.verifiedExecutionPayload.Remove(blockRoot)
-		f.untrackExecutionPayloadRootLocked(blockRoot, executionBlockHash)
-	})
+	f.verifiedExecutionPayloadHashes, err = f.newVerifiedExecutionPayloadHashes(65536)
 	if err != nil {
 		return nil, err
 	}
@@ -1331,6 +1328,13 @@ func (f *ForkChoiceStore) trackExecutionPayloadRootLocked(blockRoot, executionBl
 	}
 }
 
+func (f *ForkChoiceStore) newVerifiedExecutionPayloadHashes(size int) (*lru.Cache[common.Hash, common.Hash], error) {
+	return lru.NewWithEvict(size, func(blockRoot, executionBlockHash common.Hash) {
+		f.verifiedExecutionPayload.Remove(blockRoot)
+		f.untrackExecutionPayloadRootLocked(blockRoot, executionBlockHash)
+	})
+}
+
 func (f *ForkChoiceStore) untrackExecutionPayloadRootLocked(blockRoot, executionBlockHash common.Hash) {
 	roots := f.executionPayloadRoots[executionBlockHash]
 	delete(roots, blockRoot)
@@ -1616,7 +1620,9 @@ func (f *ForkChoiceStore) invalidateInlineBlocksLocked(hashes map[common.Hash]st
 func (f *ForkChoiceStore) recordInvalidHashesLocked(hashes []common.Hash) {
 	recorded := make(map[common.Hash]struct{})
 	for _, hash := range hashes {
-		if _, known := f.invalidatedExecutionPayloads.LoadOrStore(hash, nil); !known {
+		// Keep the link: with a nil link, evicting the last root of the hash walks all retained blocks again.
+		link, _ := f.optimisticPayloads.Load(hash)
+		if _, known := f.invalidatedExecutionPayloads.LoadOrStore(hash, link); !known {
 			recorded[hash] = struct{}{}
 		}
 	}
