@@ -414,10 +414,15 @@ func hashMapSaltErr(idx *recsplit.Index, salt uint32) error {
 	return fmt.Errorf("%s: salt %d, salt-state.txt has %d", idx.FileName(), idx.Salt(), salt)
 }
 
-func (dt *DomainRoTx) existenceSaltErr(item *FilesItem) error {
+func (dt *DomainRoTx) existenceSaltErr(item *FilesItem) (err error) {
 	if item.existence == nil || item.decompressor == nil {
 		return nil
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%s: reading the keys to probe %s: %v", item.decompressor.FileName(), item.existence.FileName, r)
+		}
+	}()
 	r := dt.dataReader(item.decompressor)
 	var key []byte
 	for i := 0; i < accessorSaltSampleKeys && r.HasNext(); i++ {
