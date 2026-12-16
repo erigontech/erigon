@@ -794,9 +794,6 @@ func (b *BeaconState) RemoveValidatorPQRegistration(validatorIndex uint64) {
 }
 
 func (b *BeaconState) removeValidatorPQRegistrationByScan(validatorIndex uint64) {
-	if validatorIndex >= uint64(b.ValidatorLength()) {
-		return
-	}
 	registrations := b.validatorPQRegistrations
 	for i := range registrations.Len() {
 		if registrations.Get(i).ValidatorIndex == validatorIndex {
