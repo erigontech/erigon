@@ -419,10 +419,12 @@ func TestAggregateAndProofSeenAggregatorUnknownBlockIsIgnoredWithoutQueue(t *tes
 	require.NoError(t, sd.OnHeadState(s))
 	impl := service.(*aggregateAndProofServiceImpl)
 	message := agg.SignedAggregateAndProof.Message
-	impl.seenAggreatorIndexes.add(seenAggregateIndex{
+	data, bits := distinctAggregateBits()
+	_, addErr := impl.seenAggreatorIndexes.add(seenAggregateIndex{
 		epoch: message.Aggregate.Data.Target.Epoch,
 		index: message.AggregatorIndex,
-	}, common.Hash{0x81})
+	}, common.Hash{0x81}, data, bits, false)
+	require.NoError(t, addErr)
 
 	err := service.ProcessMessage(context.Background(), nil, agg)
 	require.ErrorIs(t, err, ErrIgnore)
@@ -526,16 +528,80 @@ func TestAggregateAndProofCoverageIsDirectional(t *testing.T) {
 	}
 }
 
-func TestAggregateAndProofEmptyAggregateIsRejectedAfterCoverage(t *testing.T) {
+func TestAggregateAndProofEmptyAggregateIsIgnoredAfterCoverage(t *testing.T) {
 	saveSignatureGlobals(t)
 	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
 	service, first, second := coveringAggregatePair(t, []byte{0x03, 0x01}, []byte{0x00, 0x01})
 
 	require.NoError(t, service.ProcessMessage(context.Background(), nil, first))
 	err := service.ProcessMessage(context.Background(), nil, second)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrIgnore)
+	require.ErrorIs(t, err, ErrAggregateAlreadyCovered)
+
+	service, _, second = coveringAggregatePair(t, []byte{0x03, 0x01}, []byte{0x00, 0x01})
+	err = service.ProcessMessage(context.Background(), nil, second)
 	require.NotErrorIs(t, err, ErrIgnore)
 	require.EqualError(t, err, "no attesting indicies")
+}
+
+func TestAggregateAndProofElectraCoverageUsesCommitteeBits(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = cfg.FarFutureEpoch
+	cfg.GloasForkEpoch = cfg.FarFutureEpoch
+	cfg.TargetCommitteeSize = 1
+	first, fixtureState := getAggregateAndProofAndStateForVersion(t, clparams.ElectraVersion)
+	encodedState, err := fixtureState.EncodeSSZ(nil)
+	require.NoError(t, err)
+	s := state.New(&cfg)
+	require.NoError(t, s.DecodeSSZ(encodedState, int(clparams.BellatrixVersion)))
+	data := first.SignedAggregateAndProof.Message.Aggregate.Data
+	first.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b11}, 2048)
+	committeeA, err := s.GetBeaconCommitee(data.Slot, 0)
+	require.NoError(t, err)
+	committeeB, err := s.GetBeaconCommitee(data.Slot, 1)
+	require.NoError(t, err)
+	require.NotEmpty(t, committeeA)
+	require.NotEmpty(t, committeeB)
+	first.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committeeA[0])
+	service, encoded := setupValidAggregateGossipMessage(t, &cfg, first, s, clparams.ElectraVersion)
+	second, err := service.DecodeGossipMessage("peer", encoded, clparams.ElectraVersion)
+	require.NoError(t, err)
+	firstDataRoot, err := data.HashSSZ()
+	require.NoError(t, err)
+	secondDataRoot, err := second.SignedAggregateAndProof.Message.Aggregate.Data.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, firstDataRoot, secondDataRoot)
+	second.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committeeB[0])
+	require.NotEqual(t,
+		first.SignedAggregateAndProof.Message.AggregatorIndex,
+		second.SignedAggregateAndProof.Message.AggregatorIndex,
+	)
+	committeeBits := solid.NewBitVector(int(cfg.MaxCommitteesPerSlot))
+	require.NoError(t, committeeBits.SetBitAt(1, true))
+	second.SignedAggregateAndProof.Message.Aggregate.CommitteeBits = committeeBits
+	foundSelectionProof := false
+	for i := range 256 {
+		second.SignedAggregateAndProof.Message.SelectionProof[0] = byte(i)
+		if state.IsAggregator(&cfg, uint64(len(committeeB)), second.SignedAggregateAndProof.Message.SelectionProof) {
+			foundSelectionProof = true
+			break
+		}
+	}
+	require.True(t, foundSelectionProof)
+	require.Equal(t,
+		first.SignedAggregateAndProof.Message.Aggregate.AggregationBits.Bytes(),
+		second.SignedAggregateAndProof.Message.Aggregate.AggregationBits.Bytes(),
+	)
+
+	require.NoError(t, service.ProcessMessage(context.Background(), nil, first))
+	require.NoError(t, service.ProcessMessage(context.Background(), nil, second))
 }
 
 var aggregateBitsSeq atomic.Uint64
@@ -738,10 +804,12 @@ func TestAggregateAndProofAlreadySeenBeforeTargetShuffling(t *testing.T) {
 	aggregate.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
 	aggregateRoot, err := aggregate.SignedAggregateAndProof.HashSSZ()
 	require.NoError(t, err)
-	service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
+	seenData, bits := distinctAggregateBits()
+	_, addErr := service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
 		epoch: data.Target.Epoch,
 		index: aggregatorIndex,
-	}, aggregateRoot)
+	}, aggregateRoot, seenData, bits, false)
+	require.NoError(t, addErr)
 
 	err = service.ProcessMessage(context.Background(), nil, aggregate)
 	require.ErrorIs(t, err, ErrIgnore)
@@ -1439,10 +1507,12 @@ func TestAggregateAndProofGloasRejectIndexGte2(t *testing.T) {
 	aggService, sd, _ := setupAggregateAndProofTestWithConfig(t, &cfg)
 	require.NoError(t, sd.OnHeadState(s))
 	message := agg.SignedAggregateAndProof.Message
-	aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
+	data, bits := distinctAggregateBits()
+	_, addErr := aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
 		epoch: message.Aggregate.Data.Target.Epoch,
 		index: message.AggregatorIndex,
-	}, common.Hash{0x81})
+	}, common.Hash{0x81}, data, bits, false)
+	require.NoError(t, addErr)
 
 	err := aggService.ProcessMessage(context.Background(), nil, agg)
 	require.Error(t, err)
@@ -1790,10 +1860,12 @@ func TestAggregateAndProofElectraRejectIndexNot0(t *testing.T) {
 		aggService, sd, _ := setupAggregateAndProofTestWithConfig(t, &cfg)
 		require.NoError(t, sd.OnHeadState(s))
 		message := agg.SignedAggregateAndProof.Message
-		aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
+		data, bits := distinctAggregateBits()
+		_, addErr := aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
 			epoch: message.Aggregate.Data.Target.Epoch,
 			index: message.AggregatorIndex,
-		}, common.Hash{0x81})
+		}, common.Hash{0x81}, data, bits, false)
+		require.NoError(t, addErr)
 		impl := aggService.(*aggregateAndProofServiceImpl)
 		require.Equal(t, slotDelta == 0, inGossipSlotWindow(&cfg, impl.netCfg, impl.ethClock, s.Slot()+slotDelta))
 

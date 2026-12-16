@@ -65,9 +65,10 @@ type seenAggregateIndex struct {
 	index uint64
 }
 
-// seenAggregators records, per target epoch, the root of the first valid aggregate of each aggregator. It keeps the
-// newest epochs that the gossip slot window can admit; an aggregate for an older epoch is never the first one. Keys are
-// added only for aggregates whose signatures verified, so an epoch holds at most one key per validator.
+// seenAggregators keeps roots indexed by target epoch and aggregator, and accepted aggregation bits indexed by target
+// epoch, data root, and committee. It keeps the newest epochs that the gossip slot window can admit; an aggregate for
+// an older epoch is never the first one. Keys are added only for aggregates whose signatures verified, so an epoch
+// holds at most one key per validator.
 type seenAggregators struct {
 	mu       sync.RWMutex
 	byEpoch  map[uint64]seenAggregatorEpoch
@@ -90,9 +91,6 @@ func newSeenAggregators(epochs uint64) *seenAggregators {
 }
 
 func (s *seenAggregators) coveredLocked(epoch uint64, data seenAggregateData, bits []byte) bool {
-	if utils.BitsOnCount(bits) <= 1 {
-		return false
-	}
 	return slices.ContainsFunc(s.byEpoch[epoch].bits[data], func(seen []byte) bool {
 		return utils.IsNonStrictSupersetBitlist(seen, bits)
 	})
