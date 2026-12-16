@@ -446,7 +446,8 @@ func TestManualVerificationReportsRefusedSnapshotPaths(t *testing.T) {
 	} {
 		for _, failFast := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s failFast=%v", tc.name, failFast), func(t *testing.T) {
-				test := newDownloaderTest(t, func(cfg *downloadercfg.Cfg) { cfg.ManualDataVerification = true })
+				test := newDownloaderTest(t)
+				test.downloader.cfg.ManualDataVerification = true
 				require.NoError(t, os.WriteFile(filepath.Join(test.dirs.SnapDomain, accountsFile+".torrent"), torrentBytes, 0o644))
 				tc.setup(t, test)
 				incomplete, err := test.downloader.AddTorrentsFromDisk(t.Context())
