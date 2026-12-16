@@ -202,6 +202,32 @@ func TestAddNewSeedableFileRefusesNonRegularSnapshotPaths(t *testing.T) {
 	}
 }
 
+func TestAddNewSeedableFileSeedsFileRefusedFromDisk(t *testing.T) {
+	const file = "v1.1-accounts.0-32.kv"
+	const name = "domain/" + file
+	data := bytes.Repeat([]byte{0xcd}, 3*downloadercfg.DefaultPieceSize+1)
+	src := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "domain"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(src, name), data, 0o644))
+	_, err := BuildTorrentIfNeed(t.Context(), name, src, NewAtomicTorrentFS(src))
+	require.NoError(t, err)
+	mi, err := os.ReadFile(filepath.Join(src, name+".torrent"))
+	require.NoError(t, err)
+
+	test := newDownloaderTest(t)
+	local := filepath.Join(test.dirs.SnapDomain, file)
+	require.NoError(t, os.WriteFile(local+".torrent", mi, 0o644))
+	require.NoError(t, os.Symlink(filepath.Join(src, name), local))
+	_, err = test.downloader.AddTorrentsFromDisk(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, dir.RemoveFile(local))
+	require.NoError(t, os.WriteFile(local, data, 0o644))
+	require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), name))
+	tor := test.downloader.torrentsByName[name]
+	require.True(t, tor.Complete().Bool())
+	require.NotEmpty(t, tor.Metainfo().AnnounceList)
+}
+
 func TestSnapshotStorageChecksTheStoragePath(t *testing.T) {
 	const file = "v1.1-accounts.0-32.kv"
 	inDomain := metainfo.FileInfo{Length: 1, Path: []string{"domain", file}}
@@ -332,12 +358,12 @@ func TestDownloadSnapshotsRefusesNonRegularSnapshotPaths(t *testing.T) {
 				_, err := test.downloader.AddTorrentsFromDisk(ctx)
 				require.NoError(t, err)
 				_, registered := test.downloader.torrentsByName[name]
-				require.True(t, registered)
+				require.False(t, registered)
 			}
 			err := test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: name, InfoHash: mi.HashInfoBytes()}}, "test")
 			require.ErrorContains(t, err, "not a regular file")
 			_, registered := test.downloader.torrentsByName[name]
-			require.Equal(t, tc.fromDisk, registered)
+			require.False(t, registered)
 			if tc.retry {
 				data, err := os.ReadFile(filepath.Join(src, name))
 				require.NoError(t, err)
@@ -345,6 +371,30 @@ func TestDownloadSnapshotsRefusesNonRegularSnapshotPaths(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(test.dirs.SnapDomain, file), data, 0o644))
 				require.NoError(t, test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: name, InfoHash: mi.HashInfoBytes()}}, "test"))
 			}
+		})
+	}
+}
+
+func TestAddPreverifiedSnapshotRefusesRegisteredTorrentWithoutInfo(t *testing.T) {
+	const file = "v1.1-accounts.0-32.kv"
+	const name = "domain/" + file
+	for _, tc := range []struct {
+		name     string
+		infoHash metainfo.Hash
+	}{
+		{"same infohash", snaptype.Hex2InfoHash("aa")},
+		{"another infohash", snaptype.Hex2InfoHash("bb")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newDownloaderTest(t)
+			_, _, _, _, err := test.downloader.addPreverifiedSnapshotForDownload(snaptype.Hex2InfoHash("aa"), name)
+			require.NoError(t, err)
+			target := filepath.Join(t.TempDir(), file)
+			require.NoError(t, os.WriteFile(target, []byte("linked"), 0o644))
+			require.NoError(t, os.Symlink(target, filepath.Join(test.dirs.SnapDomain, file)))
+			snapshotTorrent, _, _, _, err := test.downloader.addPreverifiedSnapshotForDownload(tc.infoHash, name)
+			require.ErrorContains(t, err, "not a regular file")
+			require.False(t, snapshotTorrent.Ok)
 		})
 	}
 }
