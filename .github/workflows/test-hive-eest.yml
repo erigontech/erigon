@@ -136,8 +136,8 @@ jobs:
               fixtures-tarball: eest_devnet
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              max-failures: 14197 # Missing EIP-8483 registration calls and unmapped nonce key errors (#27619, #25241).
-              wirex-max-failures: 28366 # Both BAL delivery modes, including frame gas and fee overflows (#26421, #25241).
+              max-failures: 924 # 921 EIP-7851 cases and 3 unmapped nonce key errors (#27615, #25241).
+              wirex-max-failures: 1850 # 921 EIP-7851 cases and 4 gas or fee overflows in each BAL mode (#27615, #26421, #25241).
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(?!(amsterdam|prague|osaka|bogota)/).*fork_(Bogota|AmsterdamToBogota)"
@@ -145,8 +145,8 @@ jobs:
               fixtures-tarball: eest_devnet
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
-              max-failures: 21694 # Valid Hegotá blocks require EIP-8483 registration calls (#27619, #25241).
-              wirex-max-failures: 43356 # WireX runs each eligible fixture with the BAL served and withheld (#26719, #25241).
+              max-failures: 2 # Two opcode tests require SETSELFDELEGATE (#27615, #25241).
+              wirex-max-failures: 4 # The same two opcode tests with the BAL served and withheld (#27615, #25241).
         shell: bash
         run: |
           skip_devnet=$(yq '.env.SKIP_DEVNET_SHARDS' .github/workflows/test-eest-spec.yml)
@@ -324,7 +324,7 @@ jobs:
               "$sim_dir/Dockerfile.git" > "$sim_dir/Dockerfile.erigon"
             if [[ "$SHARD" == wirex-bogota-devnet-* ]]; then
               # After peer sync rejects a block, WireX gets the verdict at the next forkchoice announcement.
-              # The three-second default adds hours while Erigon lacks the Hegotá registration calls.
+              # A shorter interval reduces the wait for each rejected block in both BAL delivery modes.
               # Hive saves each failure's traceback. Printing them all again can time out a completed suite.
               echo 'ENV PYTEST_ADDOPTS="--wirex-announce-interval=0.25 --no-summary"' >> "$sim_dir/Dockerfile.erigon"
             fi
