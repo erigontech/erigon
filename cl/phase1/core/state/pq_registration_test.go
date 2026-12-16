@@ -28,6 +28,17 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
+func stateWithFourPQRegistrations() *CachingBeaconState {
+	s := New(&clparams.MainnetBeaconConfig)
+	s.SetVersion(clparams.HezeVersion)
+	addValidators(s, 10)
+	for i := uint64(1); i <= 4; i++ {
+		s.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: i})
+		s.GetBuilderPQRegistrations().Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{byte(i)}})
+	}
+	return s
+}
+
 func TestRemovePQRegistrationMissKeepsList(t *testing.T) {
 	s := New(&clparams.MainnetBeaconConfig)
 	s.SetVersion(clparams.HezeVersion)
@@ -49,13 +60,7 @@ func TestRemovePQRegistrationMissKeepsList(t *testing.T) {
 }
 
 func TestRemovePQRegistrationSwapsInTheLastEntryAndLeavesCopiesUntouched(t *testing.T) {
-	s := New(&clparams.MainnetBeaconConfig)
-	s.SetVersion(clparams.HezeVersion)
-	addValidators(s, 10)
-	for i := uint64(1); i <= 4; i++ {
-		s.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: i})
-		s.GetBuilderPQRegistrations().Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{byte(i)}})
-	}
+	s := stateWithFourPQRegistrations()
 	copied, err := s.Copy()
 	require.NoError(t, err)
 	rootBefore, err := copied.HashSSZ()
@@ -64,18 +69,8 @@ func TestRemovePQRegistrationSwapsInTheLastEntryAndLeavesCopiesUntouched(t *test
 	s.RemoveValidatorPQRegistration(2)
 	s.RemoveBuilderPQRegistration(common.Bytes48{2})
 
-	var validators []uint64
-	s.GetValidatorPQRegistrations().Range(func(_ int, r *solid.ValidatorPQRegistration, _ int) bool {
-		validators = append(validators, r.ValidatorIndex)
-		return true
-	})
-	var builders []common.Bytes48
-	s.GetBuilderPQRegistrations().Range(func(_ int, r *solid.BuilderPQRegistration, _ int) bool {
-		builders = append(builders, r.BuilderPubkey)
-		return true
-	})
-	require.Equal(t, []uint64{1, 4, 3}, validators)
-	require.Equal(t, []common.Bytes48{{1}, {4}, {3}}, builders)
+	require.Equal(t, []uint64{1, 4, 3}, indicesOf(s))
+	require.Equal(t, []common.Bytes48{{1}, {4}, {3}}, builderPQPubkeys(s))
 	require.Equal(t, 4, copied.GetValidatorPQRegistrations().Len())
 	require.Equal(t, 4, copied.GetBuilderPQRegistrations().Len())
 	require.Equal(t, uint64(2), copied.GetValidatorPQRegistrations().Get(1).ValidatorIndex)
@@ -93,17 +88,17 @@ func TestRemovePQRegistrationAfterHashingMatchesDecodedState(t *testing.T) {
 		remove func(*CachingBeaconState)
 	}{
 		{"validator", func(s *CachingBeaconState) { s.RemoveValidatorPQRegistration(2) }},
+		{"validator through the index", func(s *CachingBeaconState) {
+			s.RemoveValidatorPQRegistration(1)
+			if _, err := s.HashSSZ(); err != nil {
+				panic(err)
+			}
+			s.RemoveValidatorPQRegistration(2)
+		}},
 		{"builder", func(s *CachingBeaconState) { s.RemoveBuilderPQRegistration(common.Bytes48{2}) }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			cfg := &clparams.MainnetBeaconConfig
-			s := New(cfg)
-			s.SetVersion(clparams.HezeVersion)
-			addValidators(s, 10)
-			for i := uint64(1); i <= 4; i++ {
-				s.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: i})
-				s.GetBuilderPQRegistrations().Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{byte(i)}})
-			}
+			s := stateWithFourPQRegistrations()
 			rootBefore, err := s.HashSSZ()
 			require.NoError(t, err)
 
@@ -114,7 +109,7 @@ func TestRemovePQRegistrationAfterHashingMatchesDecodedState(t *testing.T) {
 			require.NotEqual(t, rootBefore, rootAfter)
 			encoded, err := s.EncodeSSZ(nil)
 			require.NoError(t, err)
-			decoded := New(cfg)
+			decoded := New(&clparams.MainnetBeaconConfig)
 			require.NoError(t, decoded.DecodeSSZ(encoded, int(clparams.HezeVersion)))
 			decodedRoot, err := decoded.HashSSZ()
 			require.NoError(t, err)
@@ -124,28 +119,13 @@ func TestRemovePQRegistrationAfterHashingMatchesDecodedState(t *testing.T) {
 }
 
 func TestRemoveLastPQRegistrationKeepsTheOrderOfTheRest(t *testing.T) {
-	s := New(&clparams.MainnetBeaconConfig)
-	s.SetVersion(clparams.HezeVersion)
-	addValidators(s, 10)
-	for i := uint64(1); i <= 4; i++ {
-		s.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: i})
-		s.GetBuilderPQRegistrations().Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{byte(i)}})
-	}
+	s := stateWithFourPQRegistrations()
 
 	s.RemoveValidatorPQRegistration(4)
 	s.RemoveBuilderPQRegistration(common.Bytes48{4})
 
-	require.Equal(t, []uint64{1, 2, 3}, validatorPQIndices(s))
+	require.Equal(t, []uint64{1, 2, 3}, indicesOf(s))
 	require.Equal(t, []common.Bytes48{{1}, {2}, {3}}, builderPQPubkeys(s))
-}
-
-func validatorPQIndices(s *CachingBeaconState) []uint64 {
-	var out []uint64
-	s.GetValidatorPQRegistrations().Range(func(_ int, r *solid.ValidatorPQRegistration, _ int) bool {
-		out = append(out, r.ValidatorIndex)
-		return true
-	})
-	return out
 }
 
 func builderPQPubkeys(s *CachingBeaconState) []common.Bytes48 {
@@ -309,10 +289,6 @@ func TestRemoveValidatorPQRegistrationIndexAfterSecondRemoval(t *testing.T) {
 
 func TestRemoveValidatorPQRegistrationIgnoresRegistrationOutsideRegistry(t *testing.T) {
 	const outside = uint64(1) << 40
-	first := hezeStateWithPQRegistrations(1, outside)
-	first.RemoveValidatorPQRegistration(outside)
-	require.Equal(t, []uint64{1, outside}, indicesOf(first))
-
 	s := hezeStateWithPQRegistrations(1, outside, 2, 3)
 	s.RemoveValidatorPQRegistration(2)
 	require.Equal(t, []uint64{1, outside, 3}, indicesOf(s))

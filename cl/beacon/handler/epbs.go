@@ -1022,7 +1022,7 @@ func (a *ApiHandler) executionPayloadEnvelopeForRoot(ctx context.Context, blockR
 }
 
 // PostEthV1BeaconExecutionPayloadEnvelope publishes a SignedExecutionPayloadEnvelope.
-// POST /eth/v1/beacon/execution_payload_envelope
+// POST /eth/v1/beacon/execution_payload_envelopes
 // Accepts application/json or application/octet-stream (SSZ).
 // The envelope is processed through forkchoice and broadcast on gossip.
 // [New in Gloas:EIP7732]

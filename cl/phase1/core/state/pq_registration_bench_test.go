@@ -25,27 +25,17 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 )
 
-func BenchmarkRemoveValidatorPQRegistrationMassExit(b *testing.B) {
-	const (
-		registered = 1_000_000
-		exits      = 131_072
-	)
+func benchBaseState(validators, registered int) *CachingBeaconState {
 	base := New(&clparams.MainnetBeaconConfig)
 	base.SetVersion(clparams.HezeVersion)
-	addValidators(base, registered)
+	addValidators(base, validators)
 	for i := range registered {
 		base.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: uint64(i)})
 	}
-	rng := rand.New(rand.NewSource(1))
-	exiting := make([]uint64, 0, exits)
-	for _, i := range rng.Perm(registered)[:exits/2] {
-		exiting = append(exiting, uint64(i))
-	}
-	for i := range exits / 2 {
-		exiting = append(exiting, uint64(registered+i))
-	}
-	rng.Shuffle(len(exiting), func(i, j int) { exiting[i], exiting[j] = exiting[j], exiting[i] })
+	return base
+}
 
+func benchCopyAndRemove(b *testing.B, base *CachingBeaconState, exiting []uint64) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
@@ -61,28 +51,39 @@ func BenchmarkRemoveValidatorPQRegistrationMassExit(b *testing.B) {
 	}
 }
 
+func exitingFrom(first uint64, n int) []uint64 {
+	exiting := make([]uint64, n)
+	for i := range exiting {
+		exiting[i] = first + uint64(i)
+	}
+	return exiting
+}
+
+func BenchmarkRemoveValidatorPQRegistrationMassExit(b *testing.B) {
+	const (
+		registered = 1_000_000
+		exits      = 131_072
+	)
+	base := benchBaseState(registered, registered)
+	rng := rand.New(rand.NewSource(1))
+	exiting := make([]uint64, 0, exits)
+	for _, i := range rng.Perm(registered)[:exits/2] {
+		exiting = append(exiting, uint64(i))
+	}
+	for i := range exits / 2 {
+		exiting = append(exiting, uint64(registered+i))
+	}
+	rng.Shuffle(len(exiting), func(i, j int) { exiting[i], exiting[j] = exiting[j], exiting[i] })
+
+	benchCopyAndRemove(b, base, exiting)
+}
+
 func BenchmarkRemoveValidatorPQRegistrationFewExits(b *testing.B) {
 	const registered = 1_000_000
-	base := New(&clparams.MainnetBeaconConfig)
-	base.SetVersion(clparams.HezeVersion)
-	addValidators(base, registered)
-	for i := range registered {
-		base.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: uint64(i)})
-	}
+	base := benchBaseState(registered, registered)
 	for _, exits := range []int{1, 2} {
 		b.Run(fmt.Sprintf("exits=%d", exits), func(b *testing.B) {
-			b.ReportAllocs()
-			for b.Loop() {
-				b.StopTimer()
-				s, err := base.Copy()
-				if err != nil {
-					b.Fatal(err)
-				}
-				b.StartTimer()
-				for i := range exits {
-					s.RemoveValidatorPQRegistration(uint64(registered/2 + i))
-				}
-			}
+			benchCopyAndRemove(b, base, exitingFrom(registered/2, exits))
 		})
 	}
 }
@@ -90,26 +91,10 @@ func BenchmarkRemoveValidatorPQRegistrationFewExits(b *testing.B) {
 func BenchmarkRemoveValidatorPQRegistrationFewRegistrations(b *testing.B) {
 	const validators = 1_000_000
 	for _, registered := range []int{0, 1000} {
-		base := New(&clparams.MainnetBeaconConfig)
-		base.SetVersion(clparams.HezeVersion)
-		addValidators(base, validators)
-		for i := range registered {
-			base.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: uint64(i)})
-		}
+		base := benchBaseState(validators, registered)
 		for _, exits := range []int{1, 2, 16} {
 			b.Run(fmt.Sprintf("registered=%d/exits=%d", registered, exits), func(b *testing.B) {
-				b.ReportAllocs()
-				for b.Loop() {
-					b.StopTimer()
-					s, err := base.Copy()
-					if err != nil {
-						b.Fatal(err)
-					}
-					b.StartTimer()
-					for i := range exits {
-						s.RemoveValidatorPQRegistration(uint64(validators/2 + i))
-					}
-				}
+				benchCopyAndRemove(b, base, exitingFrom(validators/2, exits))
 			})
 		}
 	}

@@ -1927,25 +1927,21 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 		return err
 	}
 	builders := s.GetBuilders()
-	builderIndex := make(map[common.Bytes48]int, len(requested))
+	requestedBuilders := make(map[common.Bytes48]*cltypes.Builder, len(requested))
 	if builders != nil {
-		builders.Range(func(i int, builder *cltypes.Builder, _ int) bool {
+		builders.Range(func(_ int, builder *cltypes.Builder, _ int) bool {
 			if builder == nil {
 				return true
 			}
 			if _, ok := requested[builder.Pubkey]; ok {
-				builderIndex[builder.Pubkey] = i
+				requestedBuilders[builder.Pubkey] = builder
 			}
-			return len(builderIndex) < len(requested)
+			return len(requestedBuilders) < len(requested)
 		})
 	}
 	eligible := func(req *solid.BuilderPQRegistrationRequest) bool {
-		index, ok := builderIndex[req.BuilderPubkey]
-		if !ok {
-			return false
-		}
-		builder := builders.Get(index)
-		return builder.WithdrawableEpoch == s.BeaconConfig().FarFutureEpoch && builder.ExecutionAddress == req.SourceAddress
+		builder, ok := requestedBuilders[req.BuilderPubkey]
+		return ok && builder.WithdrawableEpoch == s.BeaconConfig().FarFutureEpoch && builder.ExecutionAddress == req.SourceAddress
 	}
 	namedPubkeys := make(map[common.Bytes48]struct{}, requests.Len())
 	namedData := make(map[common.Bytes36]struct{}, requests.Len())
@@ -1972,12 +1968,12 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 		return true
 	})
 
-	err := solid.RangeErr[*solid.BuilderPQRegistrationRequest](requests, func(_ int, req *solid.BuilderPQRegistrationRequest, _ int) error {
+	requests.Range(func(_ int, req *solid.BuilderPQRegistrationRequest, _ int) bool {
 		if !eligible(req) {
-			return nil
+			return true
 		}
 		if _, duplicate := registeredData[req.PQData]; duplicate {
-			return nil
+			return true
 		}
 		registration := &solid.BuilderPQRegistration{BuilderPubkey: req.BuilderPubkey, PQData: req.PQData}
 		if overwrite, ok := position[req.BuilderPubkey]; ok {
@@ -1988,10 +1984,10 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 			registrations.Append(registration)
 		}
 		registeredData[req.PQData] = struct{}{}
-		return nil
+		return true
 	})
 	s.SetBuilderPQRegistrations(registrations)
-	return err
+	return nil
 }
 
 func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidationRequest *solid.ConsolidationRequest) error {
