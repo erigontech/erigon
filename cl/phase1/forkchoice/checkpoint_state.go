@@ -80,13 +80,9 @@ func newCheckpointState(beaconConfig *clparams.BeaconChainConfig, publicKeysRegi
 	bitsetSize := (validators.Length() + 7) / 8
 	actives := make([]byte, bitsetSize)
 	slasheds := make([]byte, bitsetSize)
-	activeCount := 0
 	for i, validator := range validators.All(0, validators.Length()) {
 		balances[i] = validator.EffectiveBalance()
-		if validator.Active(epoch) {
-			writeToBitset(actives, i, true)
-			activeCount++
-		}
+		writeToBitset(actives, i, validator.Active(epoch))
 		writeToBitset(slasheds, i, validator.Slashed())
 	}
 
@@ -104,7 +100,7 @@ func newCheckpointState(beaconConfig *clparams.BeaconChainConfig, publicKeysRegi
 		epoch:                  epoch,
 		publicKeysRegistry:     publicKeysRegistry,
 	}
-	if shuffledSet == nil || len(shuffledSet) != activeCount {
+	if shuffledSet == nil || len(shuffledSet) != utils.BitsOnCount(actives) {
 		mixPosition := (epoch + beaconConfig.EpochsPerHistoricalVector - beaconConfig.MinSeedLookahead - 1) %
 			beaconConfig.EpochsPerHistoricalVector
 		mix := randaoMixes.Get(int(mixPosition))

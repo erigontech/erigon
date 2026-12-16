@@ -102,17 +102,22 @@ func TestCheckpointShuffleAfterSkippedEpoch(t *testing.T) {
 			head, status, err := graph.AddChainSegment(signedBlockAt(cfg.SlotsPerEpoch), true)
 			require.NoError(t, err)
 			require.Equal(t, fork_graph.Success, status)
-			input, ok := shuffleInputForEpoch(log.Root(), &cfg, head, 2)
-			require.True(t, ok)
-			preCacheShuffledSet(input)
-			cached, hit := caches.ShuffledIndiciesCacheGlobal.Get(2, input.blockRoot)
-			require.True(t, hit)
-			if !tc.hit {
-				otherFork := slices.Clone(cached)
+			var cached []uint32
+			var hit bool
+			if tc.hit {
+				input, ok := shuffleInputForEpoch(log.Root(), &cfg, head, 2)
+				require.True(t, ok)
+				preCacheShuffledSet(input)
+				cached, hit = caches.ShuffledIndiciesCacheGlobal.Get(2, input.blockRoot)
+				require.True(t, hit)
+			} else {
+				cacheRoot, err := head.GetBlockRootAtSlot(cfg.SlotsPerEpoch - 1)
+				require.NoError(t, err)
+				otherFork := slices.Clone(eager)
 				slices.Reverse(otherFork)
 				require.NotEqual(t, eager, otherFork[:len(eager)])
-				caches.ShuffledIndiciesCacheGlobal.Put(2, input.blockRoot, otherFork)
-				cached, hit = caches.ShuffledIndiciesCacheGlobal.Get(2, input.blockRoot)
+				caches.ShuffledIndiciesCacheGlobal.Put(2, cacheRoot, otherFork)
+				cached, hit = caches.ShuffledIndiciesCacheGlobal.Get(2, cacheRoot)
 				require.True(t, hit)
 				require.Equal(t, otherFork, cached)
 			}
