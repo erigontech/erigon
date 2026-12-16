@@ -66,13 +66,17 @@ testable rather than declared: remove the namespace and ask whether the node can
 still execute. Everything else is optional, whatever its layout — a domain by
 storage shape can still be optional, and an index can still be core.
 
-Required *for execution* is narrower than required *to operate a node*, and the
-two are easy to conflate. `kv.ReceiptDomain` is annotated "Required for
-node-operations" in the base code, which is true and does not make it core: no
-reader on the execution path touches it — the readers are the RPC receipts
-generator, the unwind planner, and the stage that builds it. A namespace needed
-only to answer queries is optional under this definition, however badly a node
-without it serves its users.
+`kv.ReceiptDomain` is annotated "Required for node-operations" in the base code.
+That annotation is overstated. No execution-path reader touches it — the readers
+are the RPC receipts generator, the unwind planner, and the stage that builds
+it — and the generator does not require it either: when the lookup yields
+nothing it re-executes the block and derives the receipts. Receipt is a cache
+for RPC, in the same category as rcache and differing only in what it stores.
+
+The fallback is not free: deriving at read time needs an execution environment,
+so it needs state history over the same range. An optional namespace can
+therefore be absent and still answerable, provided what its fallback reads is
+present.
 
 The definition is applied at namespace granularity, because the namespace is the
 unit. A namespace is core if execution needs it, and every type in it is then
