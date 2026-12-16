@@ -213,3 +213,22 @@ func TestProducibleTypesTakesWhatItCanMake(t *testing.T) {
 		stagedsync.ProducibleTypes([]string{"receipt", "accounts", "rcache", "commitment"}))
 	require.Empty(t, stagedsync.ProducibleTypes([]string{"accounts"}))
 }
+
+// Where the files end is not where a refill starts: a hole below that end has
+// no file and the end is above it, so building from the end alone leaves the
+// run's output in the DB and never on disk.
+func TestTheBuildCoversTheHoleAndNotTheFilesAboveIt(t *testing.T) {
+	t.Parallel()
+	const stepSize = 100
+
+	// A refill of steps 20-30 while files reach step 40.
+	require.Equal(t, kv.Step(20),
+		stagedsync.BuildFromStep(kv.Step(40), 20*stepSize, stepSize),
+		"the build starts at the hole")
+
+	// The stage resumes above where files end, which is where it has always
+	// started: the step holding data no file covers yet.
+	require.Equal(t, kv.Step(40),
+		stagedsync.BuildFromStep(kv.Step(40), 55*stepSize, stepSize),
+		"and otherwise at the first step not in files")
+}

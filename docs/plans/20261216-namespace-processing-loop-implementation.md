@@ -200,6 +200,14 @@ name-with-different-bytes defect the withholding fix already had to work around.
 Verify: regenerating a gap produces the same file names, at the same widths, that
 an uninterrupted run would have produced over that span.
 
+Checked, and it found one: `BuildFiles2` builds a file per step and the merge
+ladder combines them by the ordinary route, so the grid comes for free — but the
+build's **start** came from `FirstStepNotInFiles`, which is `files.EndTxNum() /
+stepSize`, the step *after* the last covered one. A hole below that end is not
+"not in files" by that measure, so the run's output would have stayed in the DB
+and never reached disk. The build now starts at the earlier of that step and the
+step the run was asked to start at.
+
 Red first: a straddler of a type with no history and a block-sourced producer is
 regenerated, not removed. That test fails today with the gap the soak hit —
 `rcache` cut from `256-384` to a hole below `379`.

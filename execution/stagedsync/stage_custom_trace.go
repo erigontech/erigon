@@ -315,7 +315,11 @@ func customTraceBatchProduce(ctx context.Context, produce Produce, cfg *exec.Exe
 		if err != nil {
 			return err
 		}
-		fromStep = firstStepNotInFiles(tx, produce)
+		fromTxNum, err := cfg.BlockReader.TxnumReader().Min(ctx, tx, fromBlock)
+		if err != nil {
+			return err
+		}
+		fromStep = BuildFromStep(firstStepNotInFiles(tx, produce), fromTxNum, stepSize)
 		// toStep must reflect what this batch actually re-derived, not the commitment
 		// frontier: when rebuilding a subset of domains, commitment can be ahead, which
 		// would build empty files past the domain's data and desync pruning.
@@ -486,6 +490,14 @@ func progressOfDomains(tx kv.TemporalTx, produce Produce) uint64 {
 		txNum = min(txNum, dbg.IIProgress(kv.TracesToIdx))
 	}
 	return txNum
+}
+
+// BuildFromStep is the step a run's file build starts at. Where the files end
+// is not where a refill starts: a hole below that end has no file and the end is
+// above it, so building from the end alone would leave the run's output in the
+// DB and never on disk.
+func BuildFromStep(firstNotInFiles kv.Step, fromTxNum, stepSize uint64) kv.Step {
+	return min(firstNotInFiles, kv.Step(fromTxNum/stepSize))
 }
 
 func firstStepNotInFiles(tx kv.TemporalTx, produce Produce) kv.Step {
