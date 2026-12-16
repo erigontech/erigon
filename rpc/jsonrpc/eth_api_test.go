@@ -112,6 +112,20 @@ func TestNewBaseApiEvmCallTimeout(t *testing.T) {
 	})
 }
 
+func TestAccountsIsEmptyList(t *testing.T) {
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	require.NoError(t, server.RegisterName("eth", EthAPI(&APIImpl{})))
+	client := rpc.DialInProc(server, log.New())
+	t.Cleanup(func() {
+		client.Close()
+		server.Stop()
+	})
+
+	var got json.RawMessage
+	require.NoError(t, client.CallContext(t.Context(), &got, "eth_accounts"))
+	require.Equal(t, "[]", string(got))
+}
+
 func TestGetBalanceChangesInBlock(t *testing.T) {
 	assert := assert.New(t)
 	myBlockNum := rpc.BlockNumberOrHashWithNumber(0)

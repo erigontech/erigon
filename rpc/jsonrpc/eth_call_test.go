@@ -1128,6 +1128,33 @@ func TestCreateAccessListConvergesOnCleanState(t *testing.T) {
 	require.Equal(t, single.GasUsed, converged.GasUsed)
 }
 
+// TestCreateAccessListConvergesOnExcludedAddressSlot pins that the slot of an
+// excluded address seeds the next run. The sender delegates to code that reads
+// its own slot only with enough gas left, and the slot's intrinsic cost takes
+// that gas away, so a run seeded without the slot never matches the one before.
+func TestCreateAccessListConvergesOnExcludedAddressSlot(t *testing.T) {
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.AmsterdamTime = nil // the gas threshold below assumes pre-Amsterdam access list costs
+	m, _, bankAddr := fundedBankGenesis(t, cfg)
+	base := newBaseApiForTest(m)
+	base.evmCallTimeout = 10 * time.Second
+	api := newEthApiForTest(base, m.DB, nil, nil)
+
+	target := common.HexToAddress("0x000000000000000000000000000000000000c0de")
+	readSlotIfGasAbove76800 := hexutil.Bytes(hexutil.MustDecode("0x5a62012c0010600a57005b6000545000"))
+	delegation := hexutil.Bytes(types.AddressToDelegation(accounts.InternAddress(target)))
+	gas := hexutil.Uint64(100_000)
+
+	res, err := api.CreateAccessList(context.Background(), ethapi.CallArgs{From: &bankAddr, To: &bankAddr, Gas: &gas}, nil, &ethapi.StateOverrides{
+		accounts.InternAddress(target):   {Code: &readSlotIfGasAbove76800},
+		accounts.InternAddress(bankAddr): {Code: &delegation},
+	}, nil)
+	require.NoError(t, err)
+	require.Empty(t, res.Error)
+	require.Equal(t, types.AccessList{{Address: bankAddr, StorageKeys: []common.Hash{{}}}}, *res.Accesslist)
+	require.Equal(t, hexutil.Uint64(0x62e9), res.GasUsed)
+}
+
 func TestEthCallNonCanonical(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	stateCache := kvcache.NewSnapshotBatchCache()

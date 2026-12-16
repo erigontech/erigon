@@ -234,6 +234,14 @@ func (c ChainReaderWriterEth1) IsKnownValid(ctx context.Context, hash common.Has
 	return canonical || c.IsValidated(hash), nil
 }
 
+func (c ChainReaderWriterEth1) KnownValidHash(ctx context.Context, hash common.Hash) (*common.Hash, error) {
+	valid, err := c.IsKnownValid(ctx, hash)
+	if err != nil || !valid {
+		return nil, err
+	}
+	return c.LatestValidHash(ctx, hash)
+}
+
 // LatestValidHash encodes a confirmed valid ancestor for the Engine API.
 // It returns nil (Engine API null) for a zero input hash or a missing header. For proof of work,
 // it returns a non-nil pointer to the zero hash. For proof of stake, it returns the ancestor's hash.
@@ -263,7 +271,14 @@ func (c ChainReaderWriterEth1) FrozenBlocks(ctx context.Context) (uint64, bool) 
 }
 
 func (c ChainReaderWriterEth1) InsertBlocks(ctx context.Context, blocks []*types.Block) error {
-	status, err := c.executionModule.InsertBlocks(ctx, blocks)
+	return checkInsertionResult(c.executionModule.InsertBlocks(ctx, blocks))
+}
+
+func (c ChainReaderWriterEth1) InsertBlockWithCheck(ctx context.Context, block *types.Block, check func() error) error {
+	return checkInsertionResult(c.executionModule.InsertBlockWithCheck(ctx, block, check))
+}
+
+func checkInsertionResult(status execmodule.ExecutionStatus, err error) error {
 	if err != nil {
 		return err
 	}
@@ -284,6 +299,10 @@ func (c ChainReaderWriterEth1) InsertBlock(ctx context.Context, block *types.Blo
 	return c.InsertBlocks(ctx, []*types.Block{block})
 }
 
+func (c ChainReaderWriterEth1) ScheduleBadBlockPurge(hash common.Hash, number uint64) {
+	c.executionModule.ScheduleBadBlockPurge(hash, number)
+}
+
 func (c ChainReaderWriterEth1) ValidateChain(ctx context.Context, block *types.Block) (execmodule.ExecutionStatus, *string, common.Hash, error) {
 	result, err := c.executionModule.ValidateChain(ctx, block)
 	if err != nil {
@@ -296,8 +315,8 @@ func (c ChainReaderWriterEth1) ValidateChain(ctx context.Context, block *types.B
 	return result.ValidationStatus, validationError, result.LatestValidHash, nil
 }
 
-func (c ChainReaderWriterEth1) UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizeHash common.Hash, timeoutOverride ...uint64) (execmodule.ExecutionStatus, *string, common.Hash, error) {
-	result, err := c.UpdateForkChoiceResult(ctx, headHash, safeHash, finalizeHash, timeoutOverride...)
+func (c ChainReaderWriterEth1) UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizeHash common.Hash) (execmodule.ExecutionStatus, *string, common.Hash, error) {
+	result, err := c.UpdateForkChoiceResult(ctx, headHash, safeHash, finalizeHash)
 	if err != nil {
 		return 0, nil, common.Hash{}, err
 	}
@@ -308,19 +327,14 @@ func (c ChainReaderWriterEth1) UpdateForkChoice(ctx context.Context, headHash, s
 	return result.Status, validationError, result.LatestValidHash, nil
 }
 
-func (c ChainReaderWriterEth1) UpdateForkChoiceResult(ctx context.Context, headHash, safeHash, finalizeHash common.Hash, timeoutOverride ...uint64) (execmodule.ForkChoiceResult, error) {
-	// Apply timeout via context so the native UpdateForkChoice returns Busy on deadline exceeded.
-	timeout := c.fcuTimeout
-	if len(timeoutOverride) > 0 {
-		timeout = time.Duration(timeoutOverride[0]) * time.Millisecond
-	}
+func (c ChainReaderWriterEth1) UpdateForkChoiceResult(ctx context.Context, headHash, safeHash, finalizeHash common.Hash, reportRejected ...func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
 	callCtx := ctx
-	if timeout > 0 {
+	if c.fcuTimeout > 0 {
 		var cancel context.CancelFunc
-		callCtx, cancel = context.WithTimeout(ctx, timeout)
+		callCtx, cancel = context.WithTimeout(ctx, c.fcuTimeout)
 		defer cancel()
 	}
-	return c.executionModule.UpdateForkChoice(callCtx, headHash, safeHash, finalizeHash)
+	return c.executionModule.UpdateForkChoice(callCtx, headHash, safeHash, finalizeHash, reportRejected...)
 }
 
 func (c ChainReaderWriterEth1) GetForkChoice(ctx context.Context) (headHash, finalizedHash, safeHash common.Hash, err error) {

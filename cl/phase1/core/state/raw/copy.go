@@ -29,6 +29,7 @@ func (b *BeaconState) CopyInto(dst *BeaconState) error {
 	defer b.mu.RUnlock()
 
 	dst.version = b.version
+	dst.targetBalances = b.targetBalances
 	dst.genesisTime = b.genesisTime
 	dst.genesisValidatorsRoot = b.genesisValidatorsRoot
 	dst.slot = b.slot

@@ -411,6 +411,10 @@ func (g *failFirstSidecarGossip) Publish(_ context.Context, topic string, _ []by
 	return nil
 }
 
+func (g *failFirstSidecarGossip) PublishToForkDigest(ctx context.Context, _ common.Bytes4, topic string, data []byte) error {
+	return g.Publish(ctx, topic, data)
+}
+
 type acceptingExecutionPayloadBidService struct{}
 
 func (acceptingExecutionPayloadBidService) Names() []string { return nil }
@@ -2984,11 +2988,13 @@ func TestBroadcastBlockSchedulesFullRecoveryAfterBlobStorageFailure(t *testing.T
 	}).Times(1)
 	handler.blobStoage = blobStorage
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	blockDigest, err := handler.ethClock.ComputeForkDigest(block.Block.Slot / handler.beaconChainCfg.SlotsPerEpoch)
+	require.NoError(t, err)
 	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(nil)
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBlobSidecar(uint64(0)), gomock.Any()).Return(errors.New("sidecar unavailable"))
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), blockDigest, gossip.TopicNameBlobSidecar(uint64(0)), gomock.Any()).Return(errors.New("sidecar unavailable"))
 	handler.gossipManager = gossipManager
 
-	err := handler.broadcastBlock(t.Context(), block, BlockPublishingValidationGossip)
+	err = handler.broadcastBlock(t.Context(), block, BlockPublishingValidationGossip)
 	require.ErrorContains(t, err, "sidecar unavailable")
 	select {
 	case store := <-scheduledStore:
@@ -3023,8 +3029,10 @@ func TestBroadcastBlockSchedulesRecoveryAfterSidecarsAndForkchoiceSucceed(t *tes
 	})
 	handler.blockService = blockService
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	blockDigest, err := handler.ethClock.ComputeForkDigest(block.Block.Slot / handler.beaconChainCfg.SlotsPerEpoch)
+	require.NoError(t, err)
 	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(nil)
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBlobSidecar(uint64(0)), gomock.Any()).Return(nil)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), blockDigest, gossip.TopicNameBlobSidecar(uint64(0)), gomock.Any()).Return(nil)
 	handler.gossipManager = gossipManager
 
 	require.NoError(t, handler.broadcastBlock(t.Context(), block, BlockPublishingValidationGossip))
@@ -3604,6 +3612,7 @@ func TestBroadcastBlockExactReplayCompletesMissingDataSidecars(t *testing.T) {
 			gossipManager := &failFirstSidecarGossip{MockGossip: gossip_mock.NewMockGossip(ctrl)}
 			handler := &ApiHandler{
 				beaconChainCfg: &cfg,
+				ethClock:       eth_clock.NewEthereumClock(0, common.Hash{}, &cfg),
 				blockService:   blockService,
 				blobBundles:    blobBundles,
 				gossipManager:  gossipManager,

@@ -74,7 +74,6 @@ func execute(tb testing.TB, c commitmenttest.Case, spec RunSpec, open openFunc) 
 	tb.Helper()
 	got := observation{Name: spec.Name, Rounds: make([]roundResult, 0, len(c.Rounds))}
 	state := make(commitmenttest.State)
-	dir := tb.TempDir()
 	var engine commitment.Trie
 	defer func() {
 		if engine != nil {
@@ -98,7 +97,7 @@ func execute(tb testing.TB, c commitmenttest.Case, spec RunSpec, open openFunc) 
 		}
 		spec.Memory.Apply(ops)
 		if round.Err == nil {
-			round.Root, round.Err = process(engine, spec.Mode, dir, ops)
+			round.Root, round.Err = process(engine, spec.Mode, ops)
 			round.Root = bytes.Clone(round.Root)
 			if round.Err == nil && spec.Mode == commitment.ModeCollect {
 				root, err := engine.RootHash()
@@ -117,12 +116,12 @@ func execute(tb testing.TB, c commitmenttest.Case, spec RunSpec, open openFunc) 
 			engine, round.Err = open(context.Background(), spec)
 			require.NoError(tb, round.Err, label)
 			spec.Memory.Apply(state.Ops())
-			round.Root, round.Err = process(engine, spec.Mode, dir, state.Ops())
+			round.Root, round.Err = process(engine, spec.Mode, state.Ops())
 			require.NoError(tb, round.Err, label)
 			require.Equal(tb, spec.expected[i].Root, round.Root, "%s: rebuilt HPH disagrees", label)
 		}
 		if round.Err == nil && spec.Reload {
-			engine = reload(tb, engine, spec, open, &round, uint64(i+1))
+			engine = reload(engine, spec, open, &round, uint64(i+1))
 		}
 		round.Counts, round.Records = spec.Memory.Counts(), spec.Memory.Records()
 		got.Rounds = append(got.Rounds, round)
@@ -134,8 +133,7 @@ func execute(tb testing.TB, c commitmenttest.Case, spec RunSpec, open openFunc) 
 	return got
 }
 
-func reload(tb testing.TB, engine commitment.Trie, spec RunSpec, open openFunc, round *roundResult, number uint64) commitment.Trie {
-	tb.Helper()
+func reload(engine commitment.Trie, spec RunSpec, open openFunc, round *roundResult, number uint64) commitment.Trie {
 	codec, ok := engine.(commitment.TrieStateCodec)
 	if !ok {
 		round.Err = fmt.Errorf("engine %s has no state codec", spec.Name)
@@ -157,7 +155,7 @@ func reload(tb testing.TB, engine commitment.Trie, spec RunSpec, open openFunc, 
 		round.Err = err
 		return engine
 	}
-	root, err := process(engine, spec.Mode, tb.TempDir(), nil)
+	root, err := process(engine, spec.Mode, nil)
 	round.Err = err
 	if err == nil && (!bytes.Equal(root, round.Root) || blockNum != number || txNum != number) {
 		round.Err = fmt.Errorf("restored root or metadata differs")
@@ -204,8 +202,8 @@ func Compare(tb testing.TB, c commitmenttest.Case, runs []RunSpec, open openFunc
 	return observations
 }
 
-func process(engine commitment.Trie, mode commitment.Mode, dir string, ops []commitmenttest.Op) ([]byte, error) {
-	updates := commitment.NewUpdates(mode, dir, commitment.KeyToHexNibbleHash)
+func process(engine commitment.Trie, mode commitment.Mode, ops []commitmenttest.Op) ([]byte, error) {
+	updates := commitment.NewUpdates(mode, "", commitment.KeyToHexNibbleHash)
 	defer updates.Close()
 	for _, op := range ops {
 		if op.Read {
