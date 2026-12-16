@@ -3132,7 +3132,7 @@ func TestChainTipGapEndsWhenAPartPassesItsBlock(t *testing.T) {
 	gap := f.cfg.chainTipGap
 	require.NotNil(t, gap)
 
-	finishChainTipGapPart(f.cfg, gap, f.parent.Block.Slot, gap.slot, true)
+	finishChainTipGapPart(f.cfg, gap, f.parent.Block.Slot, gap.slot, true, false)
 
 	require.Nil(t, f.cfg.chainTipGap)
 	require.Equal(t, slot+chainTipGapUnlinkedBackoffEpochs*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
@@ -3264,7 +3264,7 @@ func TestForwardSyncRecoversAChainTipGapBelowTheReorgRange(t *testing.T) {
 		statusMu.Unlock()
 		require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
 		if parts == 1 {
-			require.Equal(t, fork.Block.Slot-1, f.sentinel.requests[requests].start, "the download starts below the fork point")
+			require.Equal(t, fork.Block.Slot, f.sentinel.requests[requests].start, "the first range starts at the fork block")
 			statusMu.Lock()
 			downloadStatuses = slices.Clone(statuses)
 			statusMu.Unlock()
@@ -3413,6 +3413,94 @@ func TestForwardSyncFindsTheForkPointThroughPartialRangeAnswers(t *testing.T) {
 	require.Equal(t, rootOf(t, branch[0]), rootOf(t, gap.fork))
 }
 
+// The first range holds a child and its successor. Later probes wait for the part deadline.
+func (f *envelopeGateFixture) serveGapDownload(t *testing.T, fork *cltypes.SignedBeaconBlock) *chainTipAncestorSentinel {
+	t.Helper()
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, f.cfg.beaconCfg)
+	s := &chainTipAncestorSentinel{t: t, clock: clock, cfg: f.cfg.beaconCfg}
+	s.response = f.sentinel.response
+	f.cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), forwardSyncAncestorSentinel{s, &sync.Mutex{}, &[]*sentinelproto.Status{}}, f.cfg.beaconCfg, clock)
+	f.cfg.caplinConfig.DisabledCheckpointSync = true
+	f.graph.insertOnAdd = true
+	f.cfg.ethClock = clock
+	f.openGap(fork)
+	slot := f.full.Block.Slot
+	f.cfg.ethClock.(*steppedClock).slot.Store(slot + 3)
+	f.cfg.forkChoice.OnTick((slot + 3) * f.cfg.beaconCfg.SecondsPerSlot * 1000)
+	child, _ := newChildOnEmptyParent(t, f.cfg.beaconCfg, f.full, slot+1)
+	blocks := []*cltypes.SignedBeaconBlock{f.full, child}
+	if f.parent != nil {
+		blocks = append([]*cltypes.SignedBeaconBlock{f.parent}, blocks...)
+	}
+	s.serve = servingChain(0, blocks...)
+	var answered atomic.Bool
+	s.onRequest = func(ctx context.Context) {
+		if answered.Swap(true) {
+			<-ctx.Done()
+		}
+	}
+	return s
+}
+
+func TestForwardSyncGapPartSkipsStoredParent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newEnvelopeGateFixture(t, true)
+		f.sign(t, f.full)
+		f.graph.envelopes[f.parentRoot] = f.envelope
+		s := f.serveGapDownload(t, f.full)
+		s.chainTipBatchEnvelopeSentinel.onRequest = func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+		require.Zero(t, s.calls)
+		_, imported := f.cfg.forkChoice.GetHeader(rootOf(t, f.full))
+		require.True(t, imported)
+	})
+}
+
+func TestForwardSyncGapPartResumesAfterLateAnchorRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, store, _ := newAnchorGateFixture(t)
+		f.sign(t, f.full)
+		s := f.serveGapDownload(t, f.full)
+		gap := f.cfg.chainTipGap
+		deadline := time.Now().Add(4 * time.Duration(f.cfg.beaconCfg.SecondsPerSlot) * time.Second)
+		s.chainTipBatchEnvelopeSentinel.onRequest = func(ctx context.Context) error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Until(deadline) - time.Millisecond):
+				return nil
+			}
+		}
+		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+		require.True(t, store.HasEnvelope(f.parentRoot))
+		require.Empty(t, s.requests)
+		require.Same(t, gap, f.cfg.chainTipGap)
+		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+		_, imported := store.GetHeader(rootOf(t, f.full))
+		require.True(t, imported)
+	})
+}
+
+func TestForwardSyncGapPartBoundsSiblingFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, _, _ := newAnchorGateFixture(t)
+		f.sign(t, f.full)
+		s := f.serveGapDownload(t, f.empty)
+		s.chainTipBatchEnvelopeSentinel.onRequest = func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		start := time.Now()
+		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+		require.Positive(t, s.calls)
+		limit := 4 * time.Duration(f.cfg.beaconCfg.SecondsPerSlot) * time.Second
+		require.Less(t, time.Since(start), limit+time.Second)
+	})
+}
+
 // gapDownloadPart is a gap whose fork point is known, so its next part downloads the branch.
 type gapDownloadPart struct {
 	*ancestorLookupFixture
@@ -3510,6 +3598,42 @@ func TestForwardSyncGapPartRepeatsAfterAFailedFlush(t *testing.T) {
 	})
 }
 
+func TestForwardSyncGapPartBoundsFlushRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newGapDownloadPart(t)
+		start := p.gap.next
+		p.collector.flushErr = errors.New("busy")
+		for range 2 {
+			p.run(t, p.branch[:2]...)
+			require.Same(t, p.gap, p.cfg.chainTipGap)
+			require.Equal(t, start, p.gap.next)
+		}
+		p.run(t, p.branch[:2]...)
+		require.Equal(t, 3, p.collector.flushCalls)
+		require.Nil(t, p.cfg.chainTipGap)
+		require.Equal(t, p.cfg.ethClock.GetCurrentSlot()+4*p.cfg.beaconCfg.SlotsPerEpoch, p.cfg.chainTipGapRetrySlot)
+	})
+}
+
+func TestForwardSyncGapPartResetsFlushRetriesAfterSuccess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newGapDownloadPart(t)
+		p.collector.flushErr = errors.New("busy")
+		for range 2 {
+			p.run(t, p.branch[:2]...)
+		}
+		p.collector.flushErr = nil
+		p.run(t, p.branch[:2]...)
+		require.Equal(t, p.branch[0].Block.Slot, p.gap.next)
+		p.collector.flushErr = errors.New("busy")
+		second, _ := p.child(p.branch[0], p.branch[0].Block.Slot+1)
+		third, _ := p.child(second, second.Block.Slot+1)
+		p.run(t, second, third)
+		require.Same(t, p.gap, p.cfg.chainTipGap)
+		require.Equal(t, p.branch[0].Block.Slot, p.gap.next)
+	})
+}
+
 // A batch that fails or is retried after it imported a block does not move the download cursor, so the part made no
 // progress, but the custody backfill still covers the imported block.
 func TestForwardSyncGapPartBackfillsABlockImportedBeforeAFailure(t *testing.T) {
@@ -3546,7 +3670,7 @@ func TestProcessDownloadedBlockBatchesCountsABlockWhoseEnvelopeFails(t *testing.
 		fork := p.branch[0]
 		start := p.gap.next
 
-		progress, imported, err := processDownloadedBlockBatches(t.Context(), log.Root(), p.cfg, start, false,
+		progress, imported, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), p.cfg, start, false,
 			[]*cltypes.SignedBeaconBlock{fork}, map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{rootOf(t, fork): nil})
 
 		require.ErrorIs(t, err, network2.ErrUnattributableProcess)

@@ -455,12 +455,17 @@ type chainTipGap struct {
 	page          map[common.Hash]*cltypes.SignedBeaconBlock // the blocks answered so far for the page below low
 	fork          *cltypes.SignedBeaconBlock                 // the lowest unknown block on the branch; nil until it is found
 	next          uint64                                     // the first slot of the next download part
+	flushFails    int                                        // consecutive parts that could not flush their payloads
 	envelopeFails int                                        // the parts whose fetch of the fork parent's envelope failed
 }
 
 // chainTipGapEnvelopeFails is the number of parts whose fetch of the fork parent's envelope failed, after which a gap
 // ends as unlinked.
 const chainTipGapEnvelopeFails = 3
+
+// A failed flush leaves the cursor in place. Replaying a known prefix can
+// otherwise keep the gap open indefinitely.
+const chainTipGapFlushFails = 3
 
 // chainTipGapUnlinkedBackoffEpochs is how long the node waits for a new gap after a gap ended because its branch did not
 // link, as the peer can serve the same branch again. A gap that linked, or whose fork point search got no answer, waits
@@ -578,13 +583,11 @@ func forkParentEnvelopeMissing(cfg *Cfg, fork *cltypes.SignedBeaconBlock) bool {
 	return len(roots) > 0
 }
 
-// recoverForkParentEnvelope fetches the envelope of the fork block's parent while it is missing. Like the other parent
-// envelopes of a batch, it is applied without the blob data check, and the parent's custody columns are backfilled. A
-// fork block whose proposer signature cannot be checked gets the short fetch budget. It returns errUnexpectedProposerSignature for an
-// invalid signature, and errForkParentEnvelopeMissing if the envelope is still missing.
+// A download can start above a FULL parent. Recover its envelope before
+// importing the child. Only a non-anchor parent has a block for custody backfill.
 func recoverForkParentEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock) error {
-	if anchorRoot := cfg.forkChoice.AnchorRoot(); common.Hash(fork.Block.ParentRoot) == anchorRoot {
-		return recoverForkAnchorEnvelope(ctx, cfg, fork, anchorRoot)
+	if fork.Block.ParentRoot == cfg.forkChoice.AnchorRoot() {
+		return recoverForkAnchorEnvelope(ctx, cfg, fork)
 	}
 	if !forkParentEnvelopeMissing(cfg, fork) {
 		return nil
@@ -610,18 +613,10 @@ func recoverForkParentEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.Sign
 	return nil
 }
 
-// recoverForkAnchorEnvelope recovers the anchor envelope for a fork block that is a child of the anchor and builds on
-// the anchor's payload. Fork choice has only the anchor's header, so the anchor's bid comes from the checkpoint state.
-// A fork block whose proposer signature cannot be checked against that state gets the short fetch budget.
-func recoverForkAnchorEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock, anchorRoot common.Hash) error {
+func recoverForkAnchorEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock) error {
 	var recoveryErr error
-	resolved := ensureAnchorEnvelopeForChild(ctx, cfg.forkChoice, func(ctx context.Context) error {
-		if !anchorChildSignatureCheckable(cfg, fork, anchorRoot) {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, uncheckedEnvelopeFetchBudget(cfg))
-			defer cancel()
-		}
-		recoveryErr = ensureAnchorEnvelopeOnce(ctx, cfg, fork)
+	resolved := ensureAnchorEnvelopeForChild(cfg.forkChoice, func(anchor *state.CachingBeaconState) error {
+		recoveryErr = recoverAnchorEnvelope(ctx, ctx, cfg, anchor, fork)
 		return recoveryErr
 	}, fork)
 	switch {
@@ -634,20 +629,13 @@ func recoverForkAnchorEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.Sign
 	}
 }
 
-func anchorChildSignatureCheckable(cfg *Cfg, child *cltypes.SignedBeaconBlock, anchorRoot common.Hash) bool {
-	anchorState, err := cfg.forkChoice.GetStateAtBlockRoot(anchorRoot)
-	if err != nil || anchorState == nil {
-		return false
-	}
-	checked, _ := childProposerSignature(cfg.beaconCfg, anchorState, child)()
-	return checked
-}
-
-// finishChainTipGapPart runs when a ForwardSync download part for gap returns. The gap ends if the part linked it, made
-// no progress, or passed the block's slot. Otherwise the next part starts where this one stopped, or again at this
-// part's start if the part's payloads were not flushed to the execution client.
-func finishChainTipGapPart(cfg *Cfg, gap *chainTipGap, start, reached uint64, flushed bool) {
+// Keep the replay cursor until the execution client receives the payloads.
+func finishChainTipGapPart(cfg *Cfg, gap *chainTipGap, start, reached uint64, flushed, hadParentEnvelope bool) {
 	if !chainTipGapOpen(cfg) {
+		return
+	}
+	// A newly stored envelope is progress even when the first range request ran out of time.
+	if reached == start && !hadParentEnvelope && cfg.forkChoice.HasEnvelope(gap.fork.Block.ParentRoot) {
 		return
 	}
 	if reached <= start || reached >= gap.slot {
@@ -656,6 +644,12 @@ func finishChainTipGapPart(cfg *Cfg, gap *chainTipGap, start, reached uint64, fl
 	}
 	if flushed {
 		gap.next = reached
+		gap.flushFails = 0
+		return
+	}
+	gap.flushFails++
+	if gap.flushFails >= chainTipGapFlushFails {
+		endChainTipGap(cfg, true)
 	}
 }
 
@@ -784,8 +778,8 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 	for _, block := range blocks {
 		blockRoot, _ := block.Block.HashSSZ() // Ignoring error as block would not process if HashSSZ failed
 		var anchorErr error
-		if !ensureAnchorEnvelopeForChild(fetchCtx, cfg.forkChoice, func(recoveryCtx context.Context) error {
-			anchorErr = ensureAnchorEnvelopeOnce(recoveryCtx, cfg, block)
+		if !ensureAnchorEnvelopeForChild(cfg.forkChoice, func(anchor *state.CachingBeaconState) error {
+			anchorErr = recoverAnchorEnvelope(fetchCtx, importCtx, cfg, anchor, block)
 			return anchorErr
 		}, block) {
 			cause := errAnchorEnvelopeUnavailable
@@ -1288,12 +1282,11 @@ type anchorEnvelopeStore interface {
 	GetStateAtBlockRoot(common.Hash) (*state.CachingBeaconState, error)
 }
 
-type anchorEnvelopeRecoverer func(context.Context) error
+type anchorEnvelopeRecoverer func(*state.CachingBeaconState) error
 
 // ensureAnchorEnvelopeForChild reports whether the child can proceed to block validation.
 // Only children that build on the anchor's FULL payload require envelope recovery.
 func ensureAnchorEnvelopeForChild(
-	ctx context.Context,
 	store anchorEnvelopeStore,
 	recoverAnchor anchorEnvelopeRecoverer,
 	child *cltypes.SignedBeaconBlock,
@@ -1326,7 +1319,7 @@ func ensureAnchorEnvelopeForChild(
 	if recoverAnchor == nil {
 		return false
 	}
-	if err := recoverAnchor(ctx); err != nil {
+	if err := recoverAnchor(anchorState); err != nil {
 		log.Debug("[chainTipSync] failed to recover anchor envelope", "anchorRoot", anchorRoot, "err", err)
 	}
 	return envelopeResolved(store, anchorRoot)

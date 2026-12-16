@@ -171,7 +171,7 @@ func TestChainTipSyncRetriesWriteFromForwardSync(t *testing.T) {
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 
-	progress, _, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+	progress, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
 	require.ErrorIs(t, err, db.err)
 	require.ErrorIs(t, err, network2.ErrUnattributableProcess, "a local write failure must not ban the serving peer")
 	require.Equal(t, block.Block.Slot-1, progress)
@@ -209,7 +209,7 @@ func TestForwardSyncRetainsAcceptedCopyForExecutionInsertion(t *testing.T) {
 	received := *block
 	received.Signature[0] ^= 1
 
-	_, _, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{&received}, nil)
+	_, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{&received}, nil)
 	require.ErrorIs(t, err, db.err)
 	require.NoError(t, retryPendingBlockWrite(t.Context(), cfg))
 	require.Equal(t, 1, collector.calls)
@@ -233,7 +233,7 @@ func TestForwardSyncDoesNotCountOrCollectIgnoredBlock(t *testing.T) {
 	block.Block.Slot = cfg.forkChoice.AnchorSlot()
 	initialProgress := block.Block.Slot - 1
 
-	progress, _, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, initialProgress, true, []*cltypes.SignedBeaconBlock{block}, nil)
+	progress, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, initialProgress, true, []*cltypes.SignedBeaconBlock{block}, nil)
 	require.NoError(t, err)
 	require.Zero(t, collector.calls)
 	require.Equal(t, initialProgress, progress)
@@ -266,7 +266,7 @@ func TestForwardSyncContinuesAfterCheckpointStateReadError(t *testing.T) {
 			collector := &gloasCollectorTest{}
 			cfg.blockCollector = collector
 
-			progress, _, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, checkpointSlot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+			progress, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, checkpointSlot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
 			require.NoError(t, err)
 			require.Equal(t, checkpointSlot, progress)
 			require.Equal(t, tc.wantCollected, collector.calls)
@@ -285,7 +285,7 @@ func TestForwardSyncProgressWithMissingParent(t *testing.T) {
 
 	process := func(from uint64, blocks ...*cltypes.SignedBeaconBlock) uint64 {
 		t.Helper()
-		progress, _, err := processDownloadedBlockBatches(t.Context(), log.Root(), f.cfg, from, false, blocks, nil)
+		progress, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), f.cfg, from, false, blocks, nil)
 		require.NoError(t, err)
 		return progress
 	}
@@ -312,7 +312,7 @@ func TestChainTipSyncRetainsForwardSyncInsertionAfterCollectorFailure(t *testing
 	cfg, _, block, _ := newForwardSyncPersistenceFixture(t)
 	db := &blockWriteErrorDB{RwDB: cfg.indiciesDB, err: errors.New("database write failed"), failures: 1}
 	cfg.indiciesDB = db
-	_, imported, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+	_, imported, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
 	require.ErrorIs(t, err, db.err)
 	require.Equal(t, block.Block.Slot, imported, "fork choice accepted the block before its write failed")
 
