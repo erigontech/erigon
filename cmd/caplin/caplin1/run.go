@@ -442,6 +442,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		logger.Error("Could not create forkchoice", "err", err)
 		return err
 	}
+	if config.EnableFastConfirmation {
+		forkChoice.EnableFastConfirmation(state.CurrentJustifiedCheckpoint())
+	}
 	go forkChoice.RunNextEpochPrecompute(ctx)
 	bls.SetEnabledCaching(true)
 
@@ -567,9 +570,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	peerDas.SetColumnPublisher(dataColumnSidecarService.PublishColumns)
 	blockService := services.NewBlockService(ctx, indexDB, forkChoice, engine, dataColumnSidecarService, syncedDataManager, ethClock, beaconConfig, emitters)
 	syncCommitteeMessagesService := services.NewSyncCommitteeMessagesService(beaconConfig, ethClock, syncedDataManager, syncContributionPool, batchSignatureVerifier, false)
-	attestationService := services.NewAttestationService(ctx, forkChoice, aggregationPool, ethClock, syncedDataManager, beaconConfig, networkConfig, emitters, batchSignatureVerifier)
+	attestationService := services.NewAttestationService(ctx, forkChoice, aggregationPool, ethClock, syncedDataManager, beaconConfig, networkConfig, emitters, batchSignatureVerifier, config.EnableFastConfirmation)
 	syncContributionService := services.NewSyncContributionService(syncedDataManager, beaconConfig, syncContributionPool, ethClock, emitters, batchSignatureVerifier, validatorParameters, false)
-	aggregateAndProofService, aggregateAndProofStop := services.NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, ethClock, beaconConfig, pool, false, batchSignatureVerifier)
+	aggregateAndProofService, aggregateAndProofStop := services.NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, ethClock, beaconConfig, pool, false, batchSignatureVerifier, config.EnableFastConfirmation)
 	caplinGroup.OnStop("gossip-aggregate-and-proof", aggregateAndProofStop)
 	voluntaryExitService := services.NewVoluntaryExitService(pool, emitters, syncedDataManager, beaconConfig, ethClock, batchSignatureVerifier)
 	blsToExecutionChangeService := services.NewBLSToExecutionChangeService(pool, emitters, syncedDataManager, beaconConfig, batchSignatureVerifier)
@@ -611,18 +614,18 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	inlineBundle.Start(ctx)
 	caplinGroup.OnStop("caplin-inline-loops", inlineBundle.Stop)
 
-	// forkChoice tick (holds ForkChoiceStore + fork graph + validator set)
-	inlineBundle.Go(func(ctx context.Context) {
-		tickInterval := time.NewTicker(2 * time.Millisecond)
-		defer tickInterval.Stop()
-		for {
-			select {
-			case <-tickInterval.C:
-				forkChoice.OnTick(uint64(time.Now().Unix()))
-			case <-ctx.Done():
-				return
+	var onFastConfirmation func(uint64)
+	if config.EnableFastConfirmation {
+		onFastConfirmation = func(nowMs uint64) {
+			if err := forkChoice.OnFastConfirmation(ctx, nowMs, batchSignatureVerifier.FlushAttestations); err != nil {
+				logger.Debug("Fast confirmation unavailable", "err", err)
 			}
 		}
+	}
+
+	// forkChoice clock (holds ForkChoiceStore + fork graph + validator set)
+	inlineBundle.Go(func(ctx context.Context) {
+		runForkChoiceClock(ctx, forkChoice.OnTick, onFastConfirmation)
 	})
 
 	logger.Info("Started Ethereum 2.0 Gossip Service")

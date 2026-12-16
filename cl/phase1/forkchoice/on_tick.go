@@ -157,11 +157,20 @@ func (f *ForkChoiceStore) runSlotStartsLocked(from, through uint64) {
 }
 
 func (f *ForkChoiceStore) slotStartWorkLocked(currentSlot uint64) {
+	if f.fastConfirmation != nil {
+		f.applyPendingVotes(currentSlot)
+	}
 	f.headHash = common.Hash{}
 	f.headPayloadStatus = cltypes.PayloadStatusPending
 	f.resetProposerBoost(currentSlot)
-	if f.computeSlotsSinceEpochStart(currentSlot) == 0 {
+	epochStart := f.computeSlotsSinceEpochStart(currentSlot) == 0
+	if epochStart {
 		f.promoteUnrealizedCheckpoints(f.computeEpochAtSlot(currentSlot))
+	}
+	if tracker := f.fastConfirmation; tracker != nil {
+		if result := tracker.result.Load(); result != nil && (epochStart || currentSlot == result.reconfirmBySlot+1) {
+			tracker.notifyChanged()
+		}
 	}
 }
 

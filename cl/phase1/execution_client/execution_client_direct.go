@@ -53,9 +53,10 @@ type gapDownloader interface {
 }
 
 type ExecutionClientDirect struct {
-	chainRW       chainreader.ChainReaderWriterEth1
-	txpool        txpoolproto.TxpoolClient
-	blockDownload gapDownloader
+	EnableFastConfirmation bool
+	chainRW                chainreader.ChainReaderWriterEth1
+	txpool                 txpoolproto.TxpoolClient
+	blockDownload          gapDownloader
 }
 
 func NewExecutionClientDirect(chainRW chainreader.ChainReaderWriterEth1, txpool txpoolproto.TxpoolClient, blockDownload gapDownloader) (*ExecutionClientDirect, error) {
@@ -198,10 +199,23 @@ func (cc *ExecutionClientDirect) ForkChoiceUpdateHead(ctx context.Context, final
 	if err != nil {
 		return false, err
 	}
+	if result.Status == execmodule.ExecutionStatusSuccess {
+		return true, nil
+	}
 	if result.Status == execmodule.ExecutionStatusBusy && !result.UpdateInProgress {
 		return false, ErrForkChoiceUpdateBusy
 	}
-	return result.Status == execmodule.ExecutionStatusSuccess, nil
+	if !cc.EnableFastConfirmation {
+		return false, nil
+	}
+	switch result.Status {
+	case execmodule.ExecutionStatusBusy:
+		return false, ErrForkChoiceUpdateTimeout
+	case execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:
+		return false, ErrForkChoiceUpdateSyncing
+	default:
+		return false, fmt.Errorf("forkchoice update failed: %s", result.Status)
+	}
 }
 
 func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized, safe, head common.Hash) (execmodule.ForkChoiceResult, error) {
