@@ -273,7 +273,6 @@ func TestProofRestrictions(t *testing.T) {
 		{"read storage", contract, program.New().Push0().Op(vm.SLOAD).Bytes(), 10_000},
 		{"caller", contract, []byte{byte(vm.CALLER)}, 10_000},
 		{"transaction parameter", contract, program.New().Push0().Op(vm.TXPARAM).Bytes(), 10_000},
-		{"stateful ecrecover", contract, program.New().StaticCall(nil, 1, 0, 0, 0, 0).Bytes(), 10_000},
 		{"static call to contract", contract, program.New().StaticCall(nil, contract, 0, 0, 0, 0).Bytes(), 10_000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -286,6 +285,26 @@ func TestProofRestrictions(t *testing.T) {
 			require.ErrorContains(t, err, "verification frame 0 failed")
 		})
 	}
+}
+
+func TestProofRejectsEcrecover(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	verifier := common.HexToAddress("0x4545")
+	// Ignoring the call result distinguishes an opcode halt from a failed precompile call.
+	code := program.New().StaticCall(uint256.NewInt(50_000), 1, 0, 0, 0, 0).Op(vm.POP, vm.STOP).Bytes()
+	approve := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes()
+	ts := evm.TransactionState()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(verifier), code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), approve, tracing.CodeChangeUnspecified))
+	tx.Frames = []types.Frame{
+		(types.FrameClaim{Verifier: verifier, Key: common.Hash{1}}).ProofFrame(nil, 60_000),
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
+	}
+
+	_, err := ValidateFrameTransaction(evm, tx)
+	require.ErrorIs(t, err, vm.ErrProofStaticCallTarget)
+	_, err = applyFrameTest(t, evm, tx)
+	require.ErrorIs(t, err, vm.ErrProofStaticCallTarget)
 }
 
 func TestProofContextInstructions(t *testing.T) {
@@ -949,6 +968,53 @@ func TestFrameTransactionTransientStorage(t *testing.T) {
 	stored, err := ts.GetState(addr, accounts.InternKey(common.Hash{}))
 	require.NoError(t, err)
 	require.True(t, stored.IsZero())
+}
+
+func signedEcrecoverInput(t testing.TB, key *ecdsa.PrivateKey, digest common.Hash) []byte {
+	t.Helper()
+	sig, err := crypto.Sign(digest[:], key)
+	require.NoError(t, err)
+	input := make([]byte, 128)
+	copy(input, digest[:])
+	input[63] = sig[crypto.RecoveryIDOffset] + 27
+	copy(input[64:], sig[:crypto.RecoveryIDOffset])
+	return input
+}
+
+func TestFrameTransactionEcrecoverVouchLifetime(t *testing.T) {
+	t.Parallel()
+	evm, tx := frameTestEnv(t)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := crypto.PubkeyToAddress(key.PublicKey)
+	input := signedEcrecoverInput(t, key, common.Hash{})
+	slot := crypto.Keccak256(crypto.Keccak256([]byte("EIP-8151 vouch")), input)
+
+	// Both frames use the same contract to call ECRECOVER and log its exact output.
+	reader := common.HexToAddress("0x2000")
+	recoverAndLog := program.New().Mstore(input, 0).
+		StaticCall(nil, 1, 0, len(input), 0, 32).AssertEq(1).
+		Op(vm.RETURNDATASIZE).Push0().Op(vm.LOG0)
+	vouchAndCall := program.New().Tstore(slot, 1).Call(nil, reader, 0, 0, 0, 0, 0).AssertEq(1)
+	approve := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
+	ts := evm.TransactionState()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(reader), recoverAndLog.Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(signer), vouchAndCall.Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), approve.Bytes(), tracing.CodeChangeUnspecified))
+
+	budget := mdgas.MdGas{Execution: 50_000}
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
+		{Mode: types.FrameSender, Target: &signer, Limits: budget},
+		{Mode: types.FrameSender, Target: &reader, Limits: budget},
+	}
+	result, err := applyFrameTest(t, evm, tx)
+	require.NoError(t, err)
+	require.NoError(t, result.Err)
+	require.Len(t, result.FrameReceipts[1].Logs, 1)
+	require.EqualValues(t, common.LeftPadBytes(signer[:], 32), result.FrameReceipts[1].Logs[0].Data, "the vouch must apply in the frame that wrote it")
+	require.Len(t, result.FrameReceipts[2].Logs, 1)
+	require.Empty(t, result.FrameReceipts[2].Logs[0].Data, "the same input must return empty output in the next frame")
 }
 
 func TestFrameTransactionCodeDepositBudget(t *testing.T) {
