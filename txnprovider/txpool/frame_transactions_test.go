@@ -1768,6 +1768,20 @@ func TestFramePoolUnwindRestoresNonceChain(t *testing.T) {
 	}
 }
 
+// TestFramePoolUnwindRefused: an unwound frame the node refuses is not
+// restored.
+func TestFramePoolUnwindRefused(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	frame := framePoolSlot(t, sender, 1, 2)
+	pool.SetRefuses(func(hash common.Hash) bool { return hash == frame.IDHash })
+	var unwind TxnSlots
+	unwind.Append(frame, sender[:], false)
+	change := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
+	change.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
+	require.NoError(t, pool.OnNewBlock(ctx, change, unwind, TxnSlots{}, TxnSlots{}))
+	require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
+}
+
 func TestFramePoolUnwindDoesNotReplaceBeforeValidation(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	ordinary := newTestTxnSlot(0, 0, 1, 2, 21_000)

@@ -548,7 +548,7 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 			minedTxns.Append(txn, consumed.Senders.At(i), false)
 		}
 	}
-	ordinary, unwindFrames := p.splitRestoredTxns(unwindTxns)
+	ordinary, unwindFrames := p.splitRestoredTxns(p.withoutRefused(unwindTxns))
 	unwindTxns = TxnSlots{}
 	for i, txn := range ordinary.Txns {
 		a := txnAdmission{txn: txn, local: ordinary.IsLocal[i]}
@@ -988,6 +988,24 @@ func (p *TxPool) SetRefuses(refuses func(hash common.Hash) bool) {
 func (p *TxPool) refused(hash []byte) bool {
 	refuses := p.refuses.Load()
 	return refuses != nil && (*refuses)(common.BytesToHash(hash))
+}
+
+// withoutRefused returns the unwound txns less those the node refuses, each
+// recorded as a retryable discard: a mined one would otherwise stay known as
+// mined once the refusal ends.
+func (p *TxPool) withoutRefused(txns TxnSlots) TxnSlots {
+	if p.refuses.Load() == nil {
+		return txns
+	}
+	var kept TxnSlots
+	for i, txn := range txns.Txns {
+		if !p.refused(txn.IDHash[:]) {
+			kept.Append(txn, txns.Senders.At(i), txns.IsLocal[i])
+		} else if hash := string(txn.IDHash[:]); p.byHash[hash] == nil {
+			p.discardReasonsLRU.Add(hash, txpoolcfg.Refused)
+		}
+	}
+	return kept
 }
 
 // oversized reports a transaction over the limit of SetMaxTxnSize.
