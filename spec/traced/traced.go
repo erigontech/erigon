@@ -4184,6 +4184,66 @@ var SnapshotReplaceOrAppend = Translation{
 	},
 }
 
+// SnapshotMembers is the recorded translation of 7 rules into
+// node/components/storage/snapshot/membership.go, Members.
+//
+// Rules carried:
+//   - Lookup.Constituent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Constituents, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Present, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_present_constituent_does_not_make_the_set_held, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_set_missing_one_constituent_is_not_complete, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_constituent_is_not_missing, in spec/lean/Archival/Lookup.lean
+//   - Lookup.complete, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Members].
+//
+// Code hash d9123ec6629bbe9c; a test runs it.
+var SnapshotMembers = Translation{
+	File:     "node/components/storage/snapshot/membership.go",
+	Decl:     "Members",
+	Hash:     "d9123ec6629bbe9c",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Constituent,
+		Lookup_Constituents,
+		Lookup_Present,
+		Lookup_a_present_constituent_does_not_make_the_set_held,
+		Lookup_a_set_missing_one_constituent_is_not_complete,
+		Lookup_an_undeclared_constituent_is_not_missing,
+		Lookup_complete,
+	},
+}
+
+// SnapshotDeclaredAccessors is the recorded translation of 7 rules into
+// node/components/storage/snapshot/membership.go, declaredAccessors.
+//
+// Rules carried:
+//   - Lookup.Constituent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Constituents, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Present, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_present_constituent_does_not_make_the_set_held, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_set_missing_one_constituent_is_not_complete, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_undeclared_constituent_is_not_missing, in spec/lean/Archival/Lookup.lean
+//   - Lookup.complete, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 48d3675ff56ffe48; a test runs it.
+var SnapshotDeclaredAccessors = Translation{
+	File:     "node/components/storage/snapshot/membership.go",
+	Decl:     "declaredAccessors",
+	Hash:     "48d3675ff56ffe48",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Constituent,
+		Lookup_Constituents,
+		Lookup_Present,
+		Lookup_a_present_constituent_does_not_make_the_set_held,
+		Lookup_a_set_missing_one_constituent_is_not_complete,
+		Lookup_an_undeclared_constituent_is_not_missing,
+		Lookup_complete,
+	},
+}
+
 // SnapshotDomainForName is the recorded translation of 3 rules into
 // node/components/storage/snapshot/metadata.go, DomainForName.
 //

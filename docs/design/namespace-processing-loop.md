@@ -162,10 +162,20 @@ read as a schema change.
 
 ### The atomic set is the type, and holds no dependencies
 
-A type at a coordinate is an **atomic set**: for `accounts.397-398` that is the
-primary, its accessors, its history and that history's index and accessors —
-seven files established, published and retired as one unit, and seeded as one
+A type at a coordinate is an **atomic set** of **constituents**, each with a role
+in the set: a primary, the accessors built from its bytes, and the metainfo that
+hashes them. For `accounts.397-398` that is seven files — primary, its two
+accessors, its history, that history's accessor, its index and the index's
+accessor — established, published and retired as one unit, and seeded as one
 unit today.
+
+What the constituents are is **declared by the type**, not universal: accounts
+carries a `.bt` and a `.kvei` where rcache carries a `.kvi`, and a type
+configured without history declares none of the history constituents. So
+completeness is measured against what the type says it is made of, never against
+a fixed list and never against what is on disk — an absent constituent is one
+the set is still waiting for, not one the set does not have. **All of them must
+be present for the type to be complete.**
 
 Producing a set produces all of it. **Within a set there are no dependencies.**
 Rebuilding the primary from the set's own history is internal to the producer,
@@ -177,8 +187,15 @@ Dependencies hold **between sets of different types**. That is what the graph is
 over, what acyclicity constrains, and what releasing a source strands.
 
 It follows that a range is invalidated and refilled a set at a time. Removing
-one member and leaving the rest is not a smaller operation, it is a broken set:
-the remaining members name a coordinate the type no longer holds.
+one constituent and leaving the rest is not a smaller operation, it is a broken
+set: the constituents left behind name a coordinate the type no longer holds.
+
+The unwind classifies **one file at a time**, so it takes a whole set only when
+every constituent shares the set's range. Where widths differ — history merged
+to one span while the primary sits at another — the constituents of one set
+classify differently and the set can be broken rather than removed. That is a
+latent fault and not what produced the measured gap, where the set went whole
+and nothing refilled it.
 
 ### A step range is covered by many files, of widths the ladder chooses
 

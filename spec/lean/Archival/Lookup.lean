@@ -962,6 +962,71 @@ theorem a_source_reached_by_two_paths_still_reaches
     (hd : src d = []) : reachesSource src 3 a = true := by
   simp [reachesSource, habc, hbd, hcd, hd]
 
+/-! ### A type declares its constituents
+
+    A type at a coordinate is an atomic set, and what that set is made of is
+    declared by the type rather than being universal: a primary carries different
+    accessors from type to type, and a type configured without history has none
+    of the history members. So completeness is measured against what the type
+    says it is made of, never against a fixed list or against what is on disk. -/
+
+/-- A kind of file a type's set is made of. -/
+inductive Constituent where
+  | primary
+  | primaryAccessor
+  | existence
+  | history
+  | historyAccessor
+  | historyIndex
+  | historyIndexAccessor
+  deriving DecidableEq, Repr
+
+/-- What a type is made of. -/
+abbrev Constituents := Section -> List Constituent
+
+/-- Which constituents of one set are present. -/
+abbrev Present := Constituent -> Bool
+
+/-- A set is complete when every constituent its type declares is present. -/
+def complete (cs : Constituents) (ns : Section) (present : Present) : Bool :=
+  (cs ns).all present
+
+/-- **A set missing one constituent is not complete.** The unit is the set, so a
+    member removed on its own does not make a smaller holding - it makes a broken
+    one, and the members left behind name a coordinate the type no longer
+    holds. -/
+theorem a_set_missing_one_constituent_is_not_complete
+    (cs : Constituents) (ns : Section) (present : Present) (c : Constituent)
+    (hmem : c ∈ cs ns) (hgone : present c = false) :
+    complete cs ns present = false := by
+  cases hp : complete cs ns present
+  case false => rfl
+  case true =>
+    simp only [complete, List.all_eq_true] at hp
+    have := hp c hmem
+    simp [hgone] at this
+
+/-- **A constituent a type does not declare is not missing.** A type configured
+    without history is whole without it, so absence by declaration must not read
+    as an incomplete set. -/
+theorem an_undeclared_constituent_is_not_missing
+    (cs : Constituents) (ns : Section) (c : Constituent) (hnot : c ∉ cs ns) :
+    complete cs ns (fun d => !(d == c)) = true := by
+  simp only [complete, List.all_eq_true]
+  intro d hd
+  have hne : d ≠ c := fun h => hnot (h ▸ hd)
+  simp [hne]
+
+/-- **Coverage is not read off one constituent.** A present primary beside an
+    absent member says the set is broken, not that the type covers the
+    coordinate: concluding coverage from a subset is how a broken set is
+    reported as a holding. -/
+theorem a_present_constituent_does_not_make_the_set_held
+    (cs : Constituents) (ns : Section) (present : Present) (c d : Constituent)
+    (hc : present c = true) (hdmem : d ∈ cs ns) (hd : present d = false) :
+    present c = true ∧ complete cs ns present = false :=
+  ⟨hc, a_set_missing_one_constituent_is_not_complete cs ns present d hdmem hd⟩
+
 /-! ### Core is what execution needs, and only the rest may be dropped
 
     A namespace is core when execution cannot succeed without it, which is a

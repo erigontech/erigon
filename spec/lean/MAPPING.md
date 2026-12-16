@@ -23,6 +23,7 @@ that has not been confirmed by grep, and should be treated as a question.
 
 | Spec concept | In the code | Level | Note |
 | --- | --- | --- | --- |
+| a type's constituents | `snapshot.Members`, `SetMember`, `SetRole` | **partial** | declared from the schema that produces the set, per entity - accounts carries a `.bt` and a `.kvei`, commitment a `.kvi`. The spec says **constituent** where the code says `SetMember`, and **constituent role** where it says `SetRole` |
 | file set as the unit | `snapshot.Inventory`, `set.go` | **unwired** | all eleven verbs exist; **no production caller**. Actors are issued in `flow/orchestrator.go` and `ops/merge.go` and used only as a `ProducedBy` tag and a log key |
 | Establish / Add / Publish | `Inventory.Establish`, `.AddMember`, `.PublishSet` | **unwired** | 0 callers each |
 | Retire / Invalidate / Finish | `Inventory.Retire`, `.Invalidate`, `.FinishSet` | **unwired** | 0 callers each |

@@ -146,11 +146,13 @@ already present are left untouched, including their mtimes.
 
 ### C1 — the planner asks the registry, a set at a time
 
-`actionRemove` deletes a straddler's primary and leaves its other members, so
-the unwind operates on files rather than sets. The remaining members name a
-coordinate the type no longer holds, which is what the gap check reports.
-Invalidation and refill are per atomic set; `Inventory`'s eleven verbs exist for
-this and have no production caller.
+The unwind classifies one file at a time, so it removes a whole set only while
+every constituent shares the set's range. The measured failure is not a broken
+set — the soak reported `orphans=0`, and the orphan count exists to catch
+constituents left without a primary — it is a set removed whole and never
+refilled. Breaking a set is a latent fault for the case where constituent widths
+differ, and invalidation should be per atomic set regardless; `Inventory`'s
+eleven verbs exist for this and have no production caller.
 
 `overrideActionForDomain` decides refill with a `switch domain` whose premise —
 "forward-exec restores every value" — is true only above the boundary. Both

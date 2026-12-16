@@ -2192,6 +2192,43 @@
     "evidence": "exercised"
   },
   {
+    "file": "node/components/storage/snapshot/membership.go",
+    "decl": "Members",
+    "rules": [
+      "Lookup.Constituent",
+      "Lookup.Constituents",
+      "Lookup.Present",
+      "Lookup.a_present_constituent_does_not_make_the_set_held",
+      "Lookup.a_set_missing_one_constituent_is_not_complete",
+      "Lookup.an_undeclared_constituent_is_not_missing",
+      "Lookup.complete"
+    ],
+    "hash": "d9123ec6629bbe9c",
+    "evidence": "exercised",
+    "tags": [
+      "Lookup.Constituents",
+      "Lookup.a_present_constituent_does_not_make_the_set_held",
+      "Lookup.a_set_missing_one_constituent_is_not_complete",
+      "Lookup.an_undeclared_constituent_is_not_missing",
+      "Lookup.complete"
+    ]
+  },
+  {
+    "file": "node/components/storage/snapshot/membership.go",
+    "decl": "declaredAccessors",
+    "rules": [
+      "Lookup.Constituent",
+      "Lookup.Constituents",
+      "Lookup.Present",
+      "Lookup.a_present_constituent_does_not_make_the_set_held",
+      "Lookup.a_set_missing_one_constituent_is_not_complete",
+      "Lookup.an_undeclared_constituent_is_not_missing",
+      "Lookup.complete"
+    ],
+    "hash": "48d3675ff56ffe48",
+    "evidence": "exercised"
+  },
+  {
     "file": "node/components/storage/snapshot/metadata.go",
     "decl": "DomainForName",
     "rules": [
