@@ -2055,7 +2055,7 @@ func (vm *VersionMap) destructKeptBalance(addr accounts.Address, destructTxIndex
 	return ok && (!res.resolved() || res.ValStatus() != ValueDeleted && !bal.IsZero())
 }
 
-// netAbsentDestruct reports whether a lower tx left addr net-absent via create+self-destruct with no revival above it, so a base read of it is not stale (see IsNetAbsent).
+// netAbsentDestruct reports whether a lower tx left addr net-absent via self-destruct with no revival above it (see IsNetAbsent).
 func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool {
 	destructed, sdRR, ok := vm.ReadSelfDestruct(addr, txIndex)
 	if !ok || !destructed || (!sdRR.resolved() && sdRR.Status() != MVReadResultDependency) {
@@ -2071,7 +2071,7 @@ func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool
 			return false
 		}
 	}
-	// EIP-8246: a self-destruct may preserve a non-zero balance/nonce, keeping the account
+	// EIP-8246: a self-destruct may preserve a non-zero balance, keeping the account
 	// alive as balance-only. That preserve is written in the destruct tx itself, so the
 	// strictly-above revival checks miss it — the account is not net-absent.
 	if bal, _, ok := vm.ReadBalance(addr, txIndex); ok && !bal.IsZero() {

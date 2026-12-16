@@ -978,9 +978,9 @@ func rmNonce(r *readPathResult) uint64   { return r.mapNonceVal }
 func acNonce(a *accounts.Account) uint64 { return a.Nonce }
 
 // readNonce returns the nonce using the version-aware read pipeline.
-func readNonce(s *TransactionState, addr accounts.Address, committed bool) (uint64, ReadSource, Version, error) {
+func readNonce(s *TransactionState, addr accounts.Address) (uint64, ReadSource, Version, error) {
 	_, ownNonce := s.writes.GetNonce(addr)
-	return readFieldCore(s, addr, NoncePath, &s.reads.nonce, committed, false, committed || !ownNonce,
+	return readFieldCore(s, addr, NoncePath, &s.reads.nonce, false, false, !ownNonce,
 		wsNonce, rmNonce, acNonce, 0, 0)
 }
 

@@ -109,6 +109,9 @@ func (r *ReceiptState) StampReceipt(receipt *types.Receipt) {
 // aggregate; a caller that holds them past the next reset must copy.
 func (r *ReceiptState) Logs() types.Logs { return r.logs.entries }
 
+// TruncateLogs discards the logs of a transaction rejected after execution.
+func (r *ReceiptState) TruncateLogs(n int) { r.logs.truncate(n) }
+
 // LogsRlpHash is the RLP hash of the block's aggregated logs.
 func (r *ReceiptState) LogsRlpHash() common.Hash { return types.RlpHashLogs(r.logs.entries) }
 

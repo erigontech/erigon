@@ -334,6 +334,16 @@ func (r *RemoteBlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx
 	return r.BlockWithSenders(ctx, tx, hash, blockHeight)
 }
 
+// BlockTxnHashes takes the block from BlockWithSenders: the backend sends it as RLP.
+func (r *RemoteBlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Block, []common.Hash, uint64, error) {
+	block, _, err := r.BlockWithSenders(ctx, tx, hash, blockHeight)
+	if err != nil || block == nil {
+		return nil, nil, 0, err
+	}
+	block, txnHashes, size := types.SplitTxnHashes(block)
+	return block, txnHashes, size, nil
+}
+
 func (r *RemoteBlockReader) BlockWithSenders(ctx context.Context, _ kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, senders []common.Address, err error) {
 	reply, err := r.client.Block(ctx, &remoteproto.BlockRequest{BlockHash: gointerfaces.ConvertHashToH256(hash), BlockHeight: blockHeight})
 	if err != nil {
@@ -1052,11 +1062,43 @@ func (r *BlockReader) BlockWithSenders(ctx context.Context, tx kv.Getter, hash c
 	return r.blockWithSenders(ctx, tx, hash, blockHeight, false)
 }
 
-// BlockWithSendersAndTxnHashes is BlockWithSenders for callers that read every txn hash: the
-// hashes come from the stored encodings (see types.TxnEncodings) instead of a re-encode per
-// Hash() call.
+// BlockWithSendersAndTxnHashes is BlockWithSenders with the transaction IDs already cached.
 func (r *BlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, senders []common.Address, err error) {
 	return r.blockWithSenders(ctx, tx, hash, blockHeight, true)
+}
+
+// BlockTxnHashes returns the block without transactions, their IDs in block order
+// and the encoded size of the whole block. Only frame transactions need decoding
+// to compute their IDs. The block is nil when it is not found.
+func (r *BlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, txnHashes []common.Hash, size uint64, err error) {
+	var encodings *types.TxnEncodings
+	txsLen := 0
+	body, err := readStoredTxns(ctx, r, tx, hash, blockHeight, func(txCount uint32) func(stored []byte) error {
+		encodings = types.NewTxnEncodings(int(txCount))
+		return func(stored []byte) error {
+			binary, err := types.BinaryFromStoredTxn(stored)
+			if err != nil {
+				return err
+			}
+			txsLen += types.TxnLenInBlock(stored)
+			return encodings.Add(binary, nil)
+		}
+	})
+	if encodings != nil {
+		defer encodings.Release()
+	}
+	if err != nil || body == nil {
+		return nil, nil, 0, err
+	}
+	h, err := r.Header(ctx, tx, hash, blockHeight)
+	if err != nil || h == nil {
+		return nil, nil, 0, err
+	}
+	if h.WithdrawalsHash == nil && len(body.Withdrawals) == 0 {
+		body.Withdrawals = nil // see blockWithSenders
+	}
+	block = types.NewBlockFromStorage(h.Hash(), h, nil, body.Uncles, body.Withdrawals, nil)
+	return block, encodings.Hashes(), types.BlockSizeWithTxnsLen(h, txsLen, body.Uncles, body.Withdrawals), nil
 }
 
 func (r *BlockReader) CanonicalBodyForStorage(ctx context.Context, tx kv.Getter, blockNum uint64) (*types.BodyForStorage, error) {
@@ -1354,7 +1396,7 @@ func (r *BlockReader) txsFromSnapshot(baseTxnID uint64, txCount uint32, txsSeg *
 		}
 		txs[i].SetSender(accounts.InternAddress(senders[i]))
 		if txnHashes {
-			return encodings.Add(txRlp)
+			return encodings.Add(txRlp, txs[i])
 		}
 		return nil
 	})
@@ -1495,7 +1537,7 @@ var txnRlpBufPool = sync.Pool{New: func() any { b := make([]byte, 0, 16*1024); r
 // maxPooledTxnRlp bounds what one pooled buffer keeps alive after an outlier transaction.
 const maxPooledTxnRlp = 256 * 1024
 
-// TxnHashByIdxInBlock is TxnByIdxInBlock that hashes the stored encoding instead of decoding it.
+// TxnHashByIdxInBlock returns the ID of the i-th transaction from its stored encoding.
 // txNum must be the txNum of the i-th transaction: for a block in files it alone selects the transaction.
 func (r *BlockReader) TxnHashByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum, txNum uint64, txIdxInBlock int) (common.Hash, bool, error) {
 	var txnRlp []byte
