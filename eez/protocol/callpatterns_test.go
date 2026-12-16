@@ -920,7 +920,8 @@ func TestTerminalRetriesKeepBaselineSlots(t *testing.T) {
 	require.NoError(t, err)
 	rec, err := NewRollupXReconstruction([]da.SemanticTx{tx}, 1, 1)
 	require.NoError(t, err)
-	require.NoError(t, rec.BindSettlement(batch))
+	_, err = rec.BindSettlement(batch)
+	require.NoError(t, err)
 
 	frozen := loadBaselineBatch(t, "baseline_terminal_source.hex")
 	require.Len(t, source.entries, len(frozen.Entries))
@@ -954,8 +955,10 @@ func TestRepeatedStaticReplay(t *testing.T) {
 	require.NoError(t, err)
 	rec, err := NewRollupXReconstruction([]da.SemanticTx{tx}, 1, 1)
 	require.NoError(t, err)
-	require.NoError(t, rec.BindSettlement(batch))
-	require.NoError(t, rec.BindSettlement(loadBaselineBatch(t, "baseline_static_batch.hex")))
+	_, err = rec.BindSettlement(batch)
+	require.NoError(t, err)
+	_, err = rec.BindSettlement(loadBaselineBatch(t, "baseline_static_batch.hex"))
+	require.NoError(t, err)
 }
 
 func staticCallback(level byte) CrossChainCall {

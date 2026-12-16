@@ -251,23 +251,30 @@ func (r *RollupXReconstruction) delivery(e *ExecutionEntry) (RollupXDelivery, er
 }
 
 // BindSettlement checks that b carries exactly the L1 tables of the
-// reconstruction: a root-only anchor, the outbound transactions' hosts
-// before the immediate count, the inbound transactions' entries after it
-// and their static reads in the static pool. Each entry takes its one update
-// of the rollup from b; its rolling hash then follows and it must encode
-// identically.
-func (r *RollupXReconstruction) BindSettlement(b *ProofSystemBatch) error {
-	if b.ImmediateStaticEntryCount != nil && b.ImmediateStaticEntryCount.Sign() != 0 {
-		return fmt.Errorf("%w: immediate static entries", ErrBinding)
+// reconstruction: a root-only anchor, the outbound transactions' hosts, the
+// inbound transactions' entries and their static reads in the static pool.
+// Each entry takes its one update of the rollup from b; its rolling hash
+// then follows and it must encode identically. The hosts end where the
+// outbound transactions do, which b's immediate counts may dispatch past;
+// BindSettlement returns the index of the first inbound entry.
+func (r *RollupXReconstruction) BindSettlement(b *ProofSystemBatch) (int, error) {
+	boundary := 1 + len(r.Outbound)
+	immediateStatic := uint64(0)
+	if b.ImmediateStaticEntryCount != nil {
+		if !b.ImmediateStaticEntryCount.IsUint64() {
+			return 0, fmt.Errorf("%w: immediate static entry count %v", ErrBinding, b.ImmediateStaticEntryCount)
+		}
+		immediateStatic = b.ImmediateStaticEntryCount.Uint64()
 	}
-	if !b.ImmediateEntryCount.IsUint64() || b.ImmediateEntryCount.Uint64() == 0 || b.ImmediateEntryCount.Uint64() > uint64(len(b.Entries)) {
-		return fmt.Errorf("%w: immediate entry count %v of %d entries", ErrBinding, b.ImmediateEntryCount, len(b.Entries))
+	switch {
+	case !b.ImmediateEntryCount.IsUint64() || b.ImmediateEntryCount.Uint64() < uint64(boundary) || b.ImmediateEntryCount.Uint64() > uint64(len(b.Entries)):
+		return 0, fmt.Errorf("%w: immediate entry count %v of %d entries, %d outbound", ErrBinding, b.ImmediateEntryCount, len(b.Entries), boundary-1)
+	case immediateStatic > uint64(len(b.StaticEntries)) || (immediateStatic != 0 && b.ImmediateEntryCount.Uint64() == uint64(boundary)):
+		return 0, fmt.Errorf("%w: immediate static entry count %d", ErrBinding, immediateStatic)
+	case !IsRootOnly(&b.Entries[0], r.rollupID):
+		return 0, fmt.Errorf("%w: entry 0 is no anchor", ErrBinding)
 	}
-	if !IsRootOnly(&b.Entries[0], r.rollupID) {
-		return fmt.Errorf("%w: entry 0 is no anchor", ErrBinding)
-	}
-	immediate := int(b.ImmediateEntryCount.Uint64())
-	out, in, statics := b.Entries[1:immediate], b.Entries[immediate:], b.StaticEntries
+	out, in, statics := b.Entries[1:boundary], b.Entries[boundary:], b.StaticEntries
 	for i := range r.tables {
 		t := &r.tables[i]
 		queue := &in
@@ -275,28 +282,28 @@ func (r *RollupXReconstruction) BindSettlement(b *ProofSystemBatch) error {
 			queue = &out
 		}
 		if err := r.bindEntries(t, queue); err != nil {
-			return fmt.Errorf("%w: transaction %d: %w", ErrBinding, i, err)
+			return 0, fmt.Errorf("%w: transaction %d: %w", ErrBinding, i, err)
 		}
 		for j := range t.statics {
 			if len(statics) == 0 {
-				return fmt.Errorf("%w: transaction %d: static entry %d missing", ErrBinding, i, j)
+				return 0, fmt.Errorf("%w: transaction %d: static entry %d missing", ErrBinding, i, j)
 			}
 			supplied := &statics[0]
 			statics = statics[1:]
 			if len(supplied.ExpectedRoots) != 1 || supplied.ExpectedRoots[0].RollupID != r.rollupID {
-				return fmt.Errorf("%w: transaction %d: static entry %d does not pin rollup %d alone", ErrBinding, i, j, r.rollupID)
+				return 0, fmt.Errorf("%w: transaction %d: static entry %d does not pin rollup %d alone", ErrBinding, i, j, r.rollupID)
 			}
 			want := t.statics[j]
 			want.ExpectedRoots = supplied.ExpectedRoots
 			if !equalStatic(&want, supplied) {
-				return fmt.Errorf("%w: transaction %d: static entry %d differs", ErrBinding, i, j)
+				return 0, fmt.Errorf("%w: transaction %d: static entry %d differs", ErrBinding, i, j)
 			}
 		}
 	}
 	if len(out)+len(in)+len(statics) > 0 {
-		return fmt.Errorf("%w: %d outbound, %d inbound and %d static entries left over", ErrBinding, len(out), len(in), len(statics))
+		return 0, fmt.Errorf("%w: %d outbound, %d inbound and %d static entries left over", ErrBinding, len(out), len(in), len(statics))
 	}
-	return nil
+	return boundary, nil
 }
 
 func (r *RollupXReconstruction) bindEntries(t *l1Tables, queue *[]ExecutionEntry) error {
