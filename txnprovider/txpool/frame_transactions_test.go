@@ -968,13 +968,13 @@ func TestFramePoolRemoteBlobCopyCannotInvalidateParkedFrame(t *testing.T) {
 	backend := pool.ethBackend.(*frameValidationBackend)
 	backend.balance = common.Ether
 	pool.pendingBlobFee.Store(1)
-	tx := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
+	tx := framePoolTransaction(sender, 0, 1, 2)
 	tx.Fees.MaxFee.AddUint64(&tx.Fees.MaxFee, params.GasPerBlob)
 	frame := framePoolSlotWithBlob(t, tx)
 
 	// The remote copy reaches the worker after the local submission has been admitted and parked.
-	remoteCopy := *frame
-	submitRemoteTxns(t, pool, sender, &remoteCopy)
+	remoteCopy := parseWrappedTestSlot(t, tx.ChainID, frame.Rlp)
+	submitRemoteTxns(t, pool, sender, remoteCopy)
 	require.Len(t, pool.remoteFrames.ready, 1)
 	requireLocalTxnResult(t, ctx, pool, sender, frame, txpoolcfg.Success)
 

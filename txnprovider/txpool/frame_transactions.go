@@ -286,7 +286,7 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 			if ctx.Err() == nil {
 				return errFrameStateChanged
 			}
-			result = p.precheckFrame(txn, a.local, txn.SenderID)
+			result = frameValidationResult{reason: p.validateFrame(txn, a.local)}
 			if result.reason == txpoolcfg.Success {
 				result.reason = txpoolcfg.FrameValidationUnavailable
 			}
@@ -303,11 +303,10 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 				p.cacheFrameAdmissionRejection(string(txn.IDHash[:]), p.stateGeneration, result.reason)
 			} else if conflict := p.checkFrameSender(txn, txn.SenderID); conflict != txpoolcfg.Success {
 				result.reason = conflict
-			} else if result.senderConflict {
+			} else if result.senderConflict && ctx.Err() == nil {
 				// A sender conflict can clear without a head change. Retry the skipped simulation.
-				if ctx.Err() == nil {
-					return errFrameStateChanged
-				}
+				return errFrameStateChanged
+			} else {
 				result.reason = txpoolcfg.FrameValidationUnavailable
 			}
 		}
