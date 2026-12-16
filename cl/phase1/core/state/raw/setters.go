@@ -759,6 +759,7 @@ func (b *BeaconState) SetPayloadExpectedWithdrawals(withdrawals *solid.ListSSZ[*
 func (b *BeaconState) SetValidatorPQRegistrations(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration]) {
 	b.validatorPQRegistrations = registrations
 	b.validatorPQPositions = nil
+	b.validatorPQRemoved = false
 	b.markLeaf(ValidatorPQRegistrationsLeafIndex)
 }
 
@@ -770,6 +771,11 @@ func (b *BeaconState) RemoveValidatorPQRegistration(validatorIndex uint64) {
 		return
 	}
 	if b.validatorPQPositions == nil {
+		if !b.validatorPQRemoved {
+			b.validatorPQRemoved = true
+			b.removeValidatorPQRegistrationByScan(validatorIndex)
+			return
+		}
 		b.buildValidatorPQPositions()
 	}
 	if validatorIndex >= uint64(len(b.validatorPQPositions)) || b.validatorPQPositions[validatorIndex] < 0 {
@@ -784,6 +790,22 @@ func (b *BeaconState) RemoveValidatorPQRegistration(validatorIndex uint64) {
 	b.markLeaf(ValidatorPQRegistrationsLeafIndex)
 	if moved.ValidatorIndex < uint64(len(b.validatorPQPositions)) && b.validatorPQPositions[moved.ValidatorIndex] == int32(last) {
 		b.validatorPQPositions[moved.ValidatorIndex] = int32(i)
+	}
+}
+
+func (b *BeaconState) removeValidatorPQRegistrationByScan(validatorIndex uint64) {
+	if validatorIndex >= uint64(b.ValidatorLength()) {
+		return
+	}
+	registrations := b.validatorPQRegistrations
+	for i := range registrations.Len() {
+		if registrations.Get(i).ValidatorIndex == validatorIndex {
+			last := registrations.Len() - 1
+			registrations.Set(i, registrations.Get(last))
+			registrations.Truncate(last)
+			b.markLeaf(ValidatorPQRegistrationsLeafIndex)
+			return
+		}
 	}
 }
 
@@ -806,6 +828,24 @@ func (b *BeaconState) buildValidatorPQPositions() {
 func (b *BeaconState) SetBuilderPQRegistrations(registrations *solid.ListSSZ[*solid.BuilderPQRegistration]) {
 	b.builderPQRegistrations = registrations
 	b.markLeaf(BuilderPQRegistrationsLeafIndex)
+}
+
+// RemoveBuilderPQRegistration drops the PQ registration of the builder, if any, by moving the
+// last entry into its place.
+func (b *BeaconState) RemoveBuilderPQRegistration(builderPubkey common.Bytes48) {
+	if !b.version.IsHezeLineage() {
+		return
+	}
+	registrations := b.builderPQRegistrations
+	for i := range registrations.Len() {
+		if registrations.Get(i).BuilderPubkey == builderPubkey {
+			last := registrations.Len() - 1
+			registrations.Set(i, registrations.Get(last))
+			registrations.Truncate(last)
+			b.SetBuilderPQRegistrations(registrations)
+			return
+		}
+	}
 }
 
 func (b *BeaconState) SetPtcWindow(ptcWindow *solid.VectorSSZ[solid.Uint64VectorSSZ]) {

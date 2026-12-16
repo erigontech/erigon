@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1039,12 +1040,13 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, err).WriteTo(w)
 		return
 	}
-	if canonical && r.Header.Get("Eth-Consensus-Version") == "" {
+	header := r.Header.Get("Eth-Consensus-Version")
+	if canonical && header == "" {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Eth-Consensus-Version header is required")).WriteTo(w)
 		return
 	}
 	var version clparams.StateVersion
-	if header := r.Header.Get("Eth-Consensus-Version"); header != "" {
+	if header != "" {
 		if version, err = cltypes.ParseExecutionPayloadEnvelopeVersion(header); err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid Eth-Consensus-Version: %w", err)).WriteTo(w)
 			return
@@ -1272,15 +1274,12 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			return
 		}
 	}
-	// The block epoch's digest, not the wall clock's, so that a POST after an epoch boundary still reaches
-	// the block's topics.
-	var forkDigest common.Bytes4
-	if columnWork != nil && (envelopeFirst || a.sentinel != nil) {
-		forkDigest, err = a.ethClock.ComputeForkDigest(columnWork.slot / a.beaconChainCfg.SlotsPerEpoch)
-		if err != nil {
-			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-			return
-		}
+	// The envelope slot's digest, not the wall clock's, so that a POST after an epoch boundary still reaches
+	// the topics of its slot.
+	forkDigest, err := a.ethClock.ComputeForkDigest(signedEnvelope.Message.Payload.SlotNumber / a.beaconChainCfg.SlotsPerEpoch)
+	if err != nil {
+		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+		return
 	}
 	if envelopeFirst {
 		encodedSSZ, err := signedEnvelope.EncodeSSZ(nil)
@@ -1447,7 +1446,11 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		}
 		// The client may give up while the EL validates; the envelope is still published, within a slot.
 		publishCtx, cancelPublish := context.WithTimeout(context.WithoutCancel(r.Context()), time.Duration(a.beaconChainCfg.SecondsPerSlot)*time.Second)
-		err = a.publishGossipAtSlot(publishCtx, signedEnvelope.Message.Payload.SlotNumber, gossip.TopicNameExecutionPayload, encodedSSZ)
+		if a.gossipManager == nil {
+			err = errors.New("gossip publisher unavailable")
+		} else {
+			err = a.gossipManager.PublishToForkDigest(publishCtx, forkDigest, gossip.TopicNameExecutionPayload, encodedSSZ)
+		}
 		cancelPublish()
 		if err != nil {
 			if envelopeRoot, hashErr := signedEnvelope.HashSSZ(); hashErr == nil {
@@ -1534,45 +1537,46 @@ func (a *ApiHandler) emitFullHeadV2(block *cltypes.SignedBeaconBlock, blockRoot 
 	})
 }
 
-// unversionedEnvelopeVersion returns the fork of the block that an envelope request without an
-// Eth-Consensus-Version header refers to, or the current fork if the block is unknown.
+// unversionedEnvelopeVersion returns the fork of the payload slot of an envelope request without an
+// Eth-Consensus-Version header, or of the current slot if the request does not contain it.
 func (a *ApiHandler) unversionedEnvelopeVersion(contentType string, body []byte) clparams.StateVersion {
-	slot, ok := a.envelopeBlockSlot(contentType, body)
+	slot, ok := envelopePayloadSlot(contentType, body)
 	if !ok {
 		slot = a.ethClock.GetCurrentSlot()
 	}
 	return max(clparams.GloasVersion, a.beaconChainCfg.GetCurrentStateVersion(slot/a.beaconChainCfg.SlotsPerEpoch))
 }
 
-// envelopeBlockSlot returns the slot of the block an unversioned envelope request refers to.
-func (a *ApiHandler) envelopeBlockSlot(contentType string, body []byte) (uint64, bool) {
-	if a.forkchoiceStore == nil {
-		return 0, false
-	}
-	var root common.Hash
-	if contentType == "application/octet-stream" {
-		// signed envelope: message offset and signature, then the message's two offsets and builder_index
-		const rootOffset = 4 + 96 + 4 + 4 + 8
-		if len(body) < rootOffset+len(root) {
-			return 0, false
-		}
-		copy(root[:], body[rootOffset:])
-	} else {
+// envelopePayloadSlot reads message.payload.slot_number of a signed envelope without decoding it,
+// because the decoder needs the fork to be known first.
+func envelopePayloadSlot(contentType string, body []byte) (uint64, bool) {
+	if contentType != "application/octet-stream" {
 		var envelope struct {
 			Message struct {
-				BeaconBlockRoot common.Hash `json:"beacon_block_root"`
+				Payload struct {
+					SlotNumber *uint64 `json:"slot_number,string"`
+				} `json:"payload"`
 			} `json:"message"`
 		}
-		if json.Unmarshal(body, &envelope) != nil {
+		if json.Unmarshal(body, &envelope) != nil || envelope.Message.Payload.SlotNumber == nil {
 			return 0, false
 		}
-		root = envelope.Message.BeaconBlockRoot
+		return *envelope.Message.Payload.SlotNumber, true
 	}
-	block, ok := a.forkchoiceStore.GetBlock(root)
-	if !ok || block == nil || block.Block == nil {
+	// slot_number is the last fixed field of the Gloas payload, after the block access list offset
+	const slotOffsetInPayload = 532
+	if len(body) < 4 {
 		return 0, false
 	}
-	return block.Block.Slot, true
+	message := uint64(binary.LittleEndian.Uint32(body))
+	if message+4 > uint64(len(body)) {
+		return 0, false
+	}
+	slotAt := message + uint64(binary.LittleEndian.Uint32(body[message:])) + slotOffsetInPayload
+	if slotAt+8 > uint64(len(body)) {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint64(body[slotAt:]), true
 }
 
 func (a *ApiHandler) decodeExecutionPayloadEnvelopeRequest(contentType string, body []byte, blobDataIncluded bool, version clparams.StateVersion) (*cltypes.SignedExecutionPayloadEnvelope, *cltypes.SignedExecutionPayloadEnvelopeContents, error) {
