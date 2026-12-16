@@ -222,18 +222,14 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 			return nil
 		},
 	}
-
-	if !msg.ImmediateVerification {
-		aggregateVerificationData.F = func() {
-			s.storeVerifiedExit(msg.SignedVoluntaryExit, false)
-		}
-		return s.batchSignatureVerifier.VerifyVoluntaryExit(ctx, aggregateVerificationData)
+	store := func() bool { return s.storeVerifiedExit(msg.SignedVoluntaryExit, restore) }
+	if msg.ImmediateVerification {
+		s.immediateMu.Lock()
+		defer s.immediateMu.Unlock()
+		return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, store)
 	}
-	s.immediateMu.Lock()
-	defer s.immediateMu.Unlock()
-	return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, func() bool {
-		return s.storeVerifiedExit(msg.SignedVoluntaryExit, restore)
-	})
+	aggregateVerificationData.F = func() { store() }
+	return s.batchSignatureVerifier.VerifyVoluntaryExit(ctx, aggregateVerificationData)
 }
 
 func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit, restore bool) bool {

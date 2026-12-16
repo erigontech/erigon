@@ -617,15 +617,6 @@ func (t *attestationTestSuite) queueVote(ctx context.Context, attester uint64, d
 	}()
 }
 
-func (t *attestationTestSuite) flushQueuedVotes(queued int) {
-	verifier := t.attService.(*attestationService).batchSignatureVerifier
-	t.Require().Eventually(func() bool { return len(verifier.attVerifyAndExecute) == queued }, 5*time.Second, time.Millisecond)
-	verifier.startVerifier(verifier.attVerifyAndExecute, time.Hour)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	t.Require().NoError(verifier.flush(ctx, verifier.attVerifyAndExecute))
-}
-
 func (t *attestationTestSuite) TestElectraAttestationSameEpochVotesInOneBatchAcceptOnlyOne() {
 	for _, tc := range []struct {
 		name       string
@@ -648,7 +639,7 @@ func (t *attestationTestSuite) TestElectraAttestationSameEpochVotesInOneBatchAcc
 			results := make(chan voteResult, 2)
 			t.queueVote(context.Background(), attester, first, results)
 			t.queueVote(context.Background(), attester, second, results)
-			t.flushQueuedVotes(2)
+			requireFlushVerifier(t.T(), service.batchSignatureVerifier, service.batchSignatureVerifier.attVerifyAndExecute, 2)
 
 			var accepted []common.Hash
 			ignored := 0
@@ -686,7 +677,7 @@ func (t *attestationTestSuite) TestElectraAttestationCanceledWaiterDoesNotTakeTh
 	t.Require().Eventually(func() bool { return len(verifier.attVerifyAndExecute) == 2 }, 5*time.Second, time.Millisecond)
 	cancel()
 	t.Require().ErrorIs((<-canceledResult).err, context.Canceled)
-	t.flushQueuedVotes(2)
+	requireFlushVerifier(t.T(), verifier, verifier.attVerifyAndExecute, 2)
 
 	t.Require().NoError((<-liveResult).err)
 	t.Require().Equal([]common.Hash{second.BeaconBlockRoot}, pooled())
@@ -711,12 +702,9 @@ func (t *attestationTestSuite) TestElectraAttestationWaiterCanceledDuringClaimTa
 		return claim()
 	}
 	verifier.attVerifyAndExecute <- entry
-	verifier.startVerifier(verifier.attVerifyAndExecute, time.Hour)
 	flushed := make(chan error, 1)
 	go func() {
-		flushCtx, flushCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer flushCancel()
-		flushed <- verifier.flush(flushCtx, verifier.attVerifyAndExecute)
+		flushed <- flushVerifier(verifier, verifier.attVerifyAndExecute)
 	}()
 
 	select {
