@@ -982,7 +982,7 @@ func TestReadHistoricalState_HezePQRegistrations(t *testing.T) {
 	require.NoError(t, tx.Put(kv.Builders, base_encoding.Encode64ToBytes4(slot), encodeBuildersRow(t, fixture.expectedBuilders, fixture.expectedBuilders)))
 	require.NoError(t, tx.Put(kv.BuilderPendingWithdrawalsDump, genesisKey, compressRawSSZ(t, bpwSSZ)))
 	require.NoError(t, tx.Put(kv.PayloadExpectedWithdrawalsDump, genesisKey, compressRawSSZ(t, nil)))
-	require.NoError(t, tx.Put(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slot-1), pqRow(t, solid.PQRegistrationsRowFull, expected)))
+	require.NoError(t, tx.Put(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slot-1), pqRow(t, base_encoding.PQRegistrationsRowFull, expected)))
 	require.NoError(t, tx.Commit())
 
 	roTx, err := fixture.db.BeginRo(context.Background())
@@ -1015,7 +1015,7 @@ func TestReadPQRegistrationsRejectsNonCanonicalOffsets(t *testing.T) {
 	binary.LittleEndian.PutUint32(raw[0:], uint32(len(raw)))
 	binary.LittleEndian.PutUint32(raw[4:], uint32(len(raw)))
 	getter := mockGetValFn(map[string]map[string][]byte{
-		kv.PQRegistrations: {string(base_encoding.Encode64ToBytes4(0)): pqRawRow(t, solid.PQRegistrationsRowFull, raw)},
+		kv.PQRegistrations: {string(base_encoding.Encode64ToBytes4(0)): pqRawRow(t, base_encoding.PQRegistrationsRowFull, raw)},
 	})
 	out := solid.NewPQRegistrations(clparams.MainnetBeaconConfig.ValidatorRegistryLimit, clparams.MainnetBeaconConfig.BuilderRegistryLimit)
 	require.Error(t, ReadPQRegistrations(getter, 0, out))
@@ -1037,14 +1037,14 @@ func pqDiffRow(t *testing.T, pre, post *solid.PQRegistrations) []byte {
 	t.Helper()
 	payload, err := state_accessors.EncodePQRegistrationsDiff(pre, post)
 	require.NoError(t, err)
-	return pqRawRow(t, solid.PQRegistrationsRowDiff, payload)
+	return pqRawRow(t, base_encoding.PQRegistrationsRowDiff, payload)
 }
 
 func copyPQLists(t *testing.T, p *solid.PQRegistrations) *solid.PQRegistrations {
 	t.Helper()
 	raw, err := p.EncodeSSZ(nil)
 	require.NoError(t, err)
-	cpy := solid.NewPQRegistrations(uint64(p.Validators.Limit()), uint64(p.Builders.Limit()))
+	cpy := solid.NewPQRegistrations(uint64(p.Validators.Cap()), uint64(p.Builders.Cap()))
 	require.NoError(t, cpy.DecodeSSZ(raw, 0))
 	return cpy
 }
@@ -1081,7 +1081,7 @@ func TestReadPQRegistrationsAppliesDiffsOnFullRow(t *testing.T) {
 		7: func(l *solid.PQRegistrations) { l.Builders.Append(builder(4)) },
 		8: func(l *solid.PQRegistrations) { l.Validators.Set(0, validator(1, 3)) },
 	}
-	rows := map[string][]byte{string(base_encoding.Encode64ToBytes4(0)): pqRow(t, solid.PQRegistrationsRowFull, cur)}
+	rows := map[string][]byte{string(base_encoding.Encode64ToBytes4(0)): pqRow(t, base_encoding.PQRegistrationsRowFull, cur)}
 	for slot := uint64(1); slot <= 9; slot++ {
 		if edit := edits[slot]; edit != nil {
 			prev := copyPQLists(t, cur)
@@ -1115,30 +1115,30 @@ func TestReadPQRegistrationsDiffWithoutFullRow(t *testing.T) {
 	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
 }
 
-func TestReadPQRegistrationsRejectsCorruptDiff(t *testing.T) {
+func TestReadPQRegistrationsNamesTheSlotOfACorruptDiff(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
-	full := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
-	getter := mockGetValFn(map[string]map[string][]byte{
-		kv.PQRegistrations: {
-			string(base_encoding.Encode64ToBytes4(0)): pqRow(t, solid.PQRegistrationsRowFull, full),
-			string(base_encoding.Encode64ToBytes4(1)): pqRawRow(t, solid.PQRegistrationsRowDiff, []byte{1, 2, 3}),
-		},
-	})
-	err := ReadPQRegistrations(getter, 1, solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit))
-	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
-}
-
-func TestReadPQRegistrationsRejectsInvalidCompressedDiff(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
-	full := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
-	getter := mockGetValFn(map[string]map[string][]byte{
-		kv.PQRegistrations: {
-			string(base_encoding.Encode64ToBytes4(0)): pqRow(t, solid.PQRegistrationsRowFull, full),
-			string(base_encoding.Encode64ToBytes4(1)): {solid.PQRegistrationsRowDiff, 1, 2, 3},
-		},
-	})
-	err := ReadPQRegistrations(getter, 1, solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit))
-	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+	empty := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
+	one := copyPQLists(t, empty)
+	one.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1})
+	validDiff := pqDiffRow(t, empty, one)
+	corrupt := map[string][]byte{
+		"invalid diff layout": pqRawRow(t, base_encoding.PQRegistrationsRowDiff, []byte{1, 2, 3}),
+		"invalid compression": {base_encoding.PQRegistrationsRowDiff, 1, 2, 3},
+	}
+	for name, row := range corrupt {
+		t.Run(name, func(t *testing.T) {
+			getter := mockGetValFn(map[string]map[string][]byte{
+				kv.PQRegistrations: {
+					string(base_encoding.Encode64ToBytes4(0)): pqRow(t, base_encoding.PQRegistrationsRowFull, empty),
+					string(base_encoding.Encode64ToBytes4(1)): validDiff,
+					string(base_encoding.Encode64ToBytes4(2)): row,
+				},
+			})
+			err := ReadPQRegistrations(getter, 2, solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit))
+			require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+			require.ErrorContains(t, err, "diff row at slot 2")
+		})
+	}
 }
 
 func TestReadPQRegistrationsRejectsUnknownRowKind(t *testing.T) {
@@ -1160,8 +1160,8 @@ func TestReadPQRegistrationsClassifiesCorruptFullRows(t *testing.T) {
 	diff := pqDiffRow(t, empty, post)
 
 	fullRows := map[string][]byte{
-		"invalid compression": {solid.PQRegistrationsRowFull, 1, 2, 3},
-		"invalid SSZ":         pqRawRow(t, solid.PQRegistrationsRowFull, []byte{1, 2, 3}),
+		"invalid compression": {base_encoding.PQRegistrationsRowFull, 1, 2, 3},
+		"invalid SSZ":         pqRawRow(t, base_encoding.PQRegistrationsRowFull, []byte{1, 2, 3}),
 	}
 	for name, full := range fullRows {
 		for _, withDiff := range []bool{false, true} {

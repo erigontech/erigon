@@ -19,8 +19,10 @@ package state_accessors
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 )
 
 // EncodePQRegistrationsDiff encodes the changes from pre to post. Per list, validators then builders, it holds the
@@ -61,43 +63,54 @@ func encodePQListDiff[E comparable, T interface {
 	return append(out, writes...), nil
 }
 
+// PQRegistrationsDiff is a decompressed diff row. The slot only names the row in errors.
+type PQRegistrationsDiff struct {
+	Slot    uint64
+	Payload []byte
+}
+
 // ApplyPQRegistrationsDiffs applies the diffs, in order, to the SSZ of solid.PQRegistrations and decodes the result
 // into out. The entries stay encoded until the end, so the lists are decoded once, not once per diff. out is
 // unchanged on a diff error.
-func ApplyPQRegistrationsDiffs(full []byte, diffs [][]byte, out *solid.PQRegistrations) error {
-	if len(diffs) == 0 {
-		if err := out.DecodeSSZ(full, 0); err != nil {
-			return rebuildRequired("invalid full PQ registrations: %v", err)
-		}
-		return nil
-	}
-	validators, builders, err := solid.SplitPQRegistrations(full, uint64(out.Validators.Limit()), uint64(out.Builders.Limit()))
+func ApplyPQRegistrationsDiffs(full []byte, diffs []PQRegistrationsDiff, out *solid.PQRegistrations) error {
+	validators, builders, err := base_encoding.SplitPQRegistrations(full, uint64(out.Validators.Cap()), uint64(out.Builders.Cap()))
 	if err != nil {
 		return rebuildRequired("invalid full PQ registrations: %v", err)
 	}
-	validators, builders = bytes.Clone(validators), bytes.Clone(builders)
-	for _, row := range diffs {
-		if validators, row, err = applyPQListDiff(validators, row, solid.SizeValidatorPQRegistration, out.Validators.Limit()); err != nil {
-			return err
-		}
-		if builders, row, err = applyPQListDiff(builders, row, solid.SizeBuilderPQRegistration, out.Builders.Limit()); err != nil {
-			return err
-		}
-		if len(row) != 0 {
-			return rebuildRequired("PQ registrations diff has %d trailing bytes", len(row))
+	if len(diffs) > 0 {
+		validators, builders = bytes.Clone(validators), bytes.Clone(builders)
+	}
+	for _, diff := range diffs {
+		if validators, builders, err = applyPQDiffPayload(validators, builders, diff.Payload, out); err != nil {
+			return fmt.Errorf("PQ registrations diff row at slot %d: %w", diff.Slot, err)
 		}
 	}
-	buf := make([]byte, 0, 8+len(validators)+len(builders))
-	buf = binary.LittleEndian.AppendUint32(buf, 8)
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(8+len(validators)))
-	buf = append(append(buf, validators...), builders...)
-	return out.DecodeSSZ(buf, 0)
+	if err := out.Validators.DecodeSSZStrict(validators, 0); err != nil {
+		return rebuildRequired("invalid PQ validator registrations: %v", err)
+	}
+	if err := out.Builders.DecodeSSZStrict(builders, 0); err != nil {
+		return rebuildRequired("invalid PQ builder registrations: %v", err)
+	}
+	return nil
+}
+
+func applyPQDiffPayload(validators, builders, row []byte, out *solid.PQRegistrations) (_, _ []byte, err error) {
+	if validators, row, err = applyPQListDiff(validators, row, solid.SizeValidatorPQRegistration, out.Validators.Cap()); err != nil {
+		return nil, nil, err
+	}
+	if builders, row, err = applyPQListDiff(builders, row, solid.SizeBuilderPQRegistration, out.Builders.Cap()); err != nil {
+		return nil, nil, err
+	}
+	if len(row) != 0 {
+		return nil, nil, rebuildRequired("PQ registrations diff has %d trailing bytes", len(row))
+	}
+	return validators, builders, nil
 }
 
 // applyPQListDiff applies the list part at the start of row to the encoded entries and returns the new entries and the
 // rest of row.
 func applyPQListDiff(entries, row []byte, size, limit int) ([]byte, []byte, error) {
-	newLen, writes, rest, err := solid.ParsePQListDiff(row, size, limit)
+	newLen, writes, rest, err := base_encoding.ParsePQListDiff(row, size, limit)
 	if err != nil {
 		return nil, nil, rebuildRequired("%v", err)
 	}

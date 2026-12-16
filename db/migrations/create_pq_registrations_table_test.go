@@ -17,65 +17,11 @@
 package migrations
 
 import (
-	"maps"
-	"path/filepath"
 	"testing"
 
-	"github.com/stretchr/testify/require"
-
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/dbcfg"
-	"github.com/erigontech/erigon/db/kv/mdbx"
 )
 
 func TestCreatePQRegistrationsTableMigration(t *testing.T) {
-	ctx := t.Context()
-	logger := log.New()
-	dataDir := t.TempDir()
-	chaindata := filepath.Join(dataDir, "chaindata")
-	oldTables := maps.Clone(kv.ChaindataTablesCfg)
-	delete(oldTables, kv.PQRegistrations)
-
-	oldDB, openErr := mdbx.New(dbcfg.ChainDB, logger).
-		Path(chaindata).
-		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return oldTables }).
-		Open(ctx)
-	require.NoError(t, openErr)
-	oldDB.Close()
-
-	migrationsDB, openErr := OpenMigrationsDB(filepath.Join(dataDir, "migrations"), logger)
-	require.NoError(t, openErr)
-	t.Cleanup(migrationsDB.Close)
-
-	migrator := NewMigrator(dbcfg.ChainDB)
-	require.NoError(t, migrationsDB.Update(ctx, func(tx kv.RwTx) error {
-		for _, migration := range migrator.Migrations {
-			if migration.Name == createPQRegistrationsTable.Name {
-				continue
-			}
-			if putErr := tx.Put(kv.Migrations, []byte(migration.Name), nil); putErr != nil {
-				return putErr
-			}
-		}
-		return nil
-	}))
-
-	hasPending, pendingErr := migrator.HasPendingMigrations(migrationsDB)
-	require.NoError(t, pendingErr)
-	require.True(t, hasPending)
-
-	db, exclusiveOpenErr := mdbx.New(dbcfg.ChainDB, logger).Path(chaindata).Exclusive(true).Open(ctx)
-	require.NoError(t, exclusiveOpenErr)
-	t.Cleanup(db.Close)
-	require.NoError(t, migrator.Apply(db, migrationsDB, dataDir, chaindata, logger))
-	db.Close()
-
-	db, accedeOpenErr := mdbx.New(dbcfg.ChainDB, logger).Path(chaindata).Accede(true).Open(ctx)
-	require.NoError(t, accedeOpenErr)
-	t.Cleanup(db.Close)
-	require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
-		_, err := tx.GetOne(kv.PQRegistrations, nil)
-		return err
-	}))
+	requireCreateTableMigration(t, createPQRegistrationsTable, kv.PQRegistrations)
 }

@@ -507,10 +507,10 @@ func (i *beaconStatesCollector) collectPQRegistrations(slot uint64, st *state.Ca
 	var payload []byte
 	var err error
 	if dump || last == nil {
-		kind = solid.PQRegistrationsRowFull
+		kind = base_encoding.PQRegistrationsRowFull
 		payload, err = post.EncodeSSZ(nil)
 	} else {
-		kind = solid.PQRegistrationsRowDiff
+		kind = base_encoding.PQRegistrationsRowDiff
 		payload, err = state_accessors.EncodePQRegistrationsDiff(last, post)
 	}
 	if err != nil {

@@ -353,8 +353,8 @@ func (l *ListSSZ[T]) Len() int {
 	return len(l.list)
 }
 
-// Limit returns the maximum number of elements the list may hold.
-func (l *ListSSZ[T]) Limit() int {
+// Cap returns the maximum number of elements the list may hold.
+func (l *ListSSZ[T]) Cap() int {
 	return l.limit
 }
 

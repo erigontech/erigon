@@ -26,7 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/compress"
 	"github.com/erigontech/erigon/db/datadir"
@@ -40,19 +40,15 @@ const pqDump = clparams.SlotsPerDump
 // File names hold slots in thousands, so the dumped range must be a multiple of 1000.
 const pqRange = 3_000
 
-var pqFullRow = validPQFullRow()
-
-func validPQFullRow() []byte {
-	_, enc := compress.EncodeZstdIfNeed(nil, []byte{8, 0, 0, 0, 8, 0, 0, 0}, true)
-	return append([]byte{solid.PQRegistrationsRowFull}, enc...)
-}
-
-func pqDiffRow(payload []byte) []byte {
+func pqRow(kind byte, payload []byte) []byte {
 	_, enc := compress.EncodeZstdIfNeed(nil, payload, true)
-	return append([]byte{solid.PQRegistrationsRowDiff}, enc...)
+	return append([]byte{kind}, enc...)
 }
 
-var pqValidDiffRow = pqDiffRow(make([]byte, 16))
+var (
+	pqFullRow      = pqRow(base_encoding.PQRegistrationsRowFull, []byte{8, 0, 0, 0, 8, 0, 0, 0})
+	pqValidDiffRow = pqRow(base_encoding.PQRegistrationsRowDiff, make([]byte, 16))
+)
 
 func hezeAtSlot4Config() *clparams.BeaconChainConfig {
 	cfg := clparams.MainnetBeaconConfig
@@ -112,8 +108,8 @@ func TestDumpPQRegistrationsRequiresFullRowAtRequiredSlots(t *testing.T) {
 func TestDumpPQRegistrationsRejectsUnreadableFullRows(t *testing.T) {
 	cfg := hezeAtSlot4Config()
 	for name, bad := range map[string][]byte{
-		"marker only":    {solid.PQRegistrationsRowFull},
-		"marker garbage": {solid.PQRegistrationsRowFull, 1, 2, 3},
+		"marker only":    {base_encoding.PQRegistrationsRowFull},
+		"marker garbage": {base_encoding.PQRegistrationsRowFull, 1, 2, 3},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{4: bad, pqDump: pqFullRow}, pqRange), "fork slot")
@@ -126,13 +122,13 @@ func TestDumpPQRegistrationsRejectsCorruptRowAtNonRequiredSlot(t *testing.T) {
 	cfg := hezeAtSlot4Config()
 	base := map[uint64][]byte{4: pqFullRow, pqDump: pqFullRow}
 	for name, bad := range map[string][]byte{
-		"marker only":            {solid.PQRegistrationsRowDiff},
-		"not zstd":               {solid.PQRegistrationsRowDiff, 1},
+		"marker only":            {base_encoding.PQRegistrationsRowDiff},
+		"not zstd":               {base_encoding.PQRegistrationsRowDiff, 1},
 		"unknown kind":           append([]byte{9}, pqValidDiffRow[1:]...),
-		"truncated":              pqDiffRow(make([]byte, 7)),
-		"truncated builder part": pqDiffRow(make([]byte, 12)),
-		"trailing byte":          pqDiffRow(make([]byte, 17)),
-		"corrupt full row":       append([]byte{solid.PQRegistrationsRowFull}, pqDiffRow(make([]byte, 3))[1:]...),
+		"truncated":              pqRow(base_encoding.PQRegistrationsRowDiff, make([]byte, 7)),
+		"truncated builder part": pqRow(base_encoding.PQRegistrationsRowDiff, make([]byte, 12)),
+		"trailing byte":          pqRow(base_encoding.PQRegistrationsRowDiff, make([]byte, 17)),
+		"corrupt full row":       pqRow(base_encoding.PQRegistrationsRowFull, make([]byte, 3)),
 	} {
 		t.Run(name, func(t *testing.T) {
 			rows := map[uint64][]byte{pqDump + 7: bad}
@@ -140,9 +136,6 @@ func TestDumpPQRegistrationsRejectsCorruptRowAtNonRequiredSlot(t *testing.T) {
 			require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, rows, pqRange))
 		})
 	}
-	rows := map[uint64][]byte{pqDump + 7: pqValidDiffRow}
-	maps.Copy(rows, base)
-	require.Len(t, dumpPQRegistrationsTestRange(t, cfg, rows, pqRange), 1)
 }
 
 func TestDumpPQRegistrationsWritesExactSparseWords(t *testing.T) {

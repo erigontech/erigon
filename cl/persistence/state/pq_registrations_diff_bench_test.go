@@ -32,7 +32,7 @@ func BenchmarkApplyPQRegistrationsDiffs(b *testing.B) {
 	}
 	full, err := cur.EncodeSSZ(nil)
 	require.NoError(b, err)
-	diffs := make([][]byte, diffCount)
+	diffs := make([]PQRegistrationsDiff, diffCount)
 	noBuilders := pqListPart(0, nil, nil)
 	for i := range diffs {
 		var v *solid.ValidatorPQRegistration
@@ -46,7 +46,7 @@ func BenchmarkApplyPQRegistrationsDiffs(b *testing.B) {
 		}
 		entry, err := v.EncodeSSZ(nil)
 		require.NoError(b, err)
-		diffs[i] = append(pqListPart(uint32(cur.Validators.Len()), []uint32{uint32(pos)}, entry), noBuilders...)
+		diffs[i].Payload = append(pqListPart(uint32(cur.Validators.Len()), []uint32{uint32(pos)}, entry), noBuilders...)
 	}
 	want, err := cur.EncodeSSZ(nil)
 	require.NoError(b, err)

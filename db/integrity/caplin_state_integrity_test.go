@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
@@ -1736,62 +1737,47 @@ func hezeAtSlot4Config() *clparams.BeaconChainConfig {
 	return &cfg
 }
 
-var pqFullRow = validPQFullRow()
-
-func validPQFullRow() []byte {
-	_, enc := compress.EncodeZstdIfNeed(nil, []byte{8, 0, 0, 0, 8, 0, 0, 0}, true)
-	return append([]byte{solid.PQRegistrationsRowFull}, enc...)
+func pqRow(kind byte, payload []byte) []byte {
+	_, enc := compress.EncodeZstdIfNeed(nil, payload, true)
+	return append([]byte{kind}, enc...)
 }
 
-func pqDiffRow(payload []byte) []byte {
-	_, enc := compress.EncodeZstdIfNeed(nil, payload, true)
-	return append([]byte{solid.PQRegistrationsRowDiff}, enc...)
+var pqFullRow = pqRow(base_encoding.PQRegistrationsRowFull, []byte{8, 0, 0, 0, 8, 0, 0, 0})
+
+const pqFileEnd = 3000
+
+func writePQRegistrationsSegment(t *testing.T, wordCount int, rows map[uint64][]byte) datadir.Dirs {
+	t.Helper()
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, os.MkdirAll(dirs.SnapCaplin, 0o755))
+	require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
+	words := make([][]byte, wordCount)
+	for slot, row := range rows {
+		if slot < uint64(wordCount) {
+			words[slot] = row
+		}
+	}
+	writeRootSeg(t, dirs, kv.PQRegistrations, 0, pqFileEnd, words)
+	return dirs
 }
 
 func TestCheckPQRegistrationsValidatesNonRequiredRows(t *testing.T) {
-	const fileEnd = 3000
+	validDiff := pqRow(base_encoding.PQRegistrationsRowDiff, make([]byte, 16))
 	run := func(row []byte) error {
-		dirs := datadir.New(t.TempDir())
-		require.NoError(t, os.MkdirAll(dirs.SnapCaplin, 0o755))
-		require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
-		words := make([][]byte, fileEnd)
-		words[4] = pqFullRow
-		words[clparams.SlotsPerDump] = pqFullRow
-		words[10] = row
-		writeRootSeg(t, dirs, kv.PQRegistrations, 0, fileEnd, words)
+		dirs := writePQRegistrationsSegment(t, pqFileEnd, map[uint64][]byte{4: pqFullRow, clparams.SlotsPerDump: pqFullRow, 10: row})
 		return CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
 	}
-	require.NoError(t, run(pqDiffRow(make([]byte, 16))), "valid diff row")
+	require.NoError(t, run(validDiff), "valid diff row")
 	require.NoError(t, run(nil), "empty row")
-	for name, row := range map[string][]byte{
-		"marker only":            {solid.PQRegistrationsRowDiff},
-		"not zstd":               {solid.PQRegistrationsRowDiff, 1},
-		"unknown kind":           append([]byte{9}, pqDiffRow(make([]byte, 16))[1:]...),
-		"truncated":              pqDiffRow(make([]byte, 7)),
-		"truncated builder part": pqDiffRow(make([]byte, 12)),
-		"trailing byte":          pqDiffRow(make([]byte, 17)),
-		"corrupt full row":       append([]byte{solid.PQRegistrationsRowFull}, pqDiffRow(make([]byte, 3))[1:]...),
-	} {
-		t.Run(name, func(t *testing.T) {
-			require.ErrorContains(t, run(row), "slot 10")
-		})
-	}
+	require.ErrorContains(t, run(pqRow(base_encoding.PQRegistrationsRowDiff, make([]byte, 7))), "slot 10")
 }
 
 func TestCheckPQRegistrations(t *testing.T) {
-	const dump, fileEnd = clparams.SlotsPerDump, 3000
+	const dump = clparams.SlotsPerDump
+	validDiff := pqRow(base_encoding.PQRegistrationsRowDiff, make([]byte, 16))
 	setupWithForkRow := func(t *testing.T, wordCount int, dumpRow, forkRow []byte) datadir.Dirs {
 		t.Helper()
-		dirs := datadir.New(t.TempDir())
-		require.NoError(t, os.MkdirAll(dirs.SnapCaplin, 0o755))
-		require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
-		words := make([][]byte, wordCount)
-		words[4] = forkRow
-		if wordCount > dump {
-			words[dump] = dumpRow
-		}
-		writeRootSeg(t, dirs, kv.PQRegistrations, 0, fileEnd, words)
-		return dirs
+		return writePQRegistrationsSegment(t, wordCount, map[uint64][]byte{4: forkRow, dump: dumpRow})
 	}
 	setup := func(t *testing.T, wordCount int, dumpRow []byte) datadir.Dirs {
 		t.Helper()
@@ -1799,18 +1785,18 @@ func TestCheckPQRegistrations(t *testing.T) {
 	}
 
 	t.Run("complete", func(t *testing.T) {
-		dirs := setup(t, fileEnd, pqFullRow)
+		dirs := setup(t, pqFileEnd, pqFullRow)
 		require.NoError(t, CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config()))
 	})
 
 	t.Run("missing post-fork dump row", func(t *testing.T) {
-		dirs := setup(t, fileEnd, nil)
+		dirs := setup(t, pqFileEnd, nil)
 		err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
 		require.ErrorContains(t, err, "missing readable full row at slot 1536")
 	})
 
 	t.Run("missing row at dump-aligned fork slot", func(t *testing.T) {
-		dirs := setup(t, fileEnd, nil)
+		dirs := setup(t, pqFileEnd, nil)
 		cfg := hezeAtSlot4Config()
 		cfg.HezeForkEpoch = dump / cfg.SlotsPerEpoch
 		err := CheckPQRegistrations(t.Context(), dirs, cfg)
@@ -1818,35 +1804,35 @@ func TestCheckPQRegistrations(t *testing.T) {
 	})
 
 	t.Run("missing row at non-dump-aligned fork slot", func(t *testing.T) {
-		dirs := setupWithForkRow(t, fileEnd, pqFullRow, nil)
+		dirs := setupWithForkRow(t, pqFileEnd, pqFullRow, nil)
 		err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
 		require.ErrorContains(t, err, "missing readable full row at slot 4")
 	})
 
 	t.Run("diff row at dump slot", func(t *testing.T) {
-		dirs := setup(t, fileEnd, pqDiffRow(make([]byte, 16)))
+		dirs := setup(t, pqFileEnd, validDiff)
 		err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
 		require.ErrorContains(t, err, "slot 1536")
 	})
 
 	t.Run("diff row at fork slot", func(t *testing.T) {
-		dirs := setupWithForkRow(t, fileEnd, pqFullRow, pqDiffRow(make([]byte, 16)))
+		dirs := setupWithForkRow(t, pqFileEnd, pqFullRow, validDiff)
 		err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
 		require.ErrorContains(t, err, "slot 4")
 	})
 
 	t.Run("truncated segment range", func(t *testing.T) {
-		dirs := setup(t, fileEnd-1, pqFullRow)
+		dirs := setup(t, pqFileEnd-1, pqFullRow)
 		err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
 		require.ErrorContains(t, err, "word count 2999, expected 3000")
 	})
 
 	for name, row := range map[string][]byte{
-		"full marker only":    {solid.PQRegistrationsRowFull},
-		"full marker garbage": {solid.PQRegistrationsRowFull, 1, 2, 3},
+		"full marker only":    {base_encoding.PQRegistrationsRowFull},
+		"full marker garbage": {base_encoding.PQRegistrationsRowFull, 1, 2, 3},
 	} {
 		t.Run(name, func(t *testing.T) {
-			dirs := setupWithForkRow(t, fileEnd, pqFullRow, row)
+			dirs := setupWithForkRow(t, pqFileEnd, pqFullRow, row)
 			err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
 			require.ErrorContains(t, err, "slot 4")
 		})

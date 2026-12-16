@@ -437,26 +437,32 @@ func TestPrunePQRegistrationsReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 		require.NoError(t, err)
 		return encoded
 	}
-	edits := map[uint64]func(l *solid.PQRegistrations){
-		1_000: func(l *solid.PQRegistrations) {
+	steps := []struct {
+		slot uint64
+		edit func(l *solid.PQRegistrations)
+	}{
+		{slot: 0},
+		{1_000, func(l *solid.PQRegistrations) {
 			l.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 7, PQData: common.Bytes72{1}})
-		},
-		1_700: func(l *solid.PQRegistrations) {
+		}},
+		{slot: dump},
+		{1_700, func(l *solid.PQRegistrations) {
 			l.Validators.Set(0, &solid.ValidatorPQRegistration{ValidatorIndex: 1, PQData: common.Bytes72{2}})
 			l.Builders.Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{3}})
-		},
-		2_050: func(l *solid.PQRegistrations) {
+		}},
+		{2_050, func(l *solid.PQRegistrations) {
 			l.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 9, PQData: common.Bytes72{4}})
-		},
+		}},
 	}
 	expected := make(map[uint64][]byte, len(targets))
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 		cur := newLists()
 		cur.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1, PQData: common.Bytes72{1}})
-		for _, slot := range []uint64{0, 1_000, dump, 1_700, 2_050} {
+		for _, step := range steps {
+			slot := step.slot
 			prev := &solid.PQRegistrations{Validators: cur.Validators.ShallowCopy(), Builders: cur.Builders.ShallowCopy()}
-			if edit := edits[slot]; edit != nil {
-				edit(cur)
+			if step.edit != nil {
+				step.edit(cur)
 			}
 			post := encode(cur)
 			for _, target := range targets {
@@ -466,11 +472,11 @@ func TestPrunePQRegistrationsReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 			}
 			var row []byte
 			if slot == 0 || slot == dump {
-				row = append([]byte{solid.PQRegistrationsRowFull}, compressor.EncodeAll(post, nil)...)
+				row = append([]byte{base_encoding.PQRegistrationsRowFull}, compressor.EncodeAll(post, nil)...)
 			} else {
 				diff, err := state_accessors.EncodePQRegistrationsDiff(prev, cur)
 				require.NoError(t, err)
-				row = append([]byte{solid.PQRegistrationsRowDiff}, compressor.EncodeAll(diff, nil)...)
+				row = append([]byte{base_encoding.PQRegistrationsRowDiff}, compressor.EncodeAll(diff, nil)...)
 			}
 			if err := tx.Put(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slot), row); err != nil {
 				return err

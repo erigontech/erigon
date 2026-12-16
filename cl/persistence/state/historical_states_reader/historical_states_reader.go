@@ -416,7 +416,7 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 // ones after the last block before it, without the epoch processing of the slots in between.
 func ReadPQRegistrations(kvGetter state_accessors.GetValFn, slot uint64, out *solid.PQRegistrations) error {
 	dumpSlot := slot - slot%clparams.SlotsPerDump
-	var diffs [][]byte
+	var diffs []state_accessors.PQRegistrationsDiff
 	for currSlot := slot; ; currSlot-- {
 		row, err := kvGetter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(currSlot))
 		if err != nil {
@@ -424,22 +424,20 @@ func ReadPQRegistrations(kvGetter state_accessors.GetValFn, slot uint64, out *so
 		}
 		if len(row) != 0 {
 			switch row[0] {
-			case solid.PQRegistrationsRowDiff:
-				diffs = append(diffs, row)
-			case solid.PQRegistrationsRowFull:
-				sszEnc, err := solid.DecompressPQRegistrationsRow(row)
+			case base_encoding.PQRegistrationsRowDiff:
+				diffs = append(diffs, state_accessors.PQRegistrationsDiff{Slot: currSlot, Payload: row})
+			case base_encoding.PQRegistrationsRowFull:
+				sszEnc, err := base_encoding.DecompressPQRegistrationsRow(row)
 				if err != nil {
 					return fmt.Errorf("%w: full PQ registrations row at slot %d: %w", state_accessors.ErrHistoryRebuildRequired, currSlot, err)
 				}
-				payloads := make([][]byte, 0, len(diffs))
-				for _, diff := range slices.Backward(diffs) {
-					payload, err := solid.DecompressPQRegistrationsRow(diff)
-					if err != nil {
-						return fmt.Errorf("%w: PQ registrations diff: %w", state_accessors.ErrHistoryRebuildRequired, err)
+				slices.Reverse(diffs)
+				for i := range diffs {
+					if diffs[i].Payload, err = base_encoding.DecompressPQRegistrationsRow(diffs[i].Payload); err != nil {
+						return fmt.Errorf("%w: PQ registrations diff row at slot %d: %w", state_accessors.ErrHistoryRebuildRequired, diffs[i].Slot, err)
 					}
-					payloads = append(payloads, payload)
 				}
-				if err := state_accessors.ApplyPQRegistrationsDiffs(sszEnc, payloads, out); err != nil {
+				if err := state_accessors.ApplyPQRegistrationsDiffs(sszEnc, diffs, out); err != nil {
 					return fmt.Errorf("PQ registrations from the full row at slot %d: %w", currSlot, err)
 				}
 				return nil

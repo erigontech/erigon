@@ -57,7 +57,7 @@ func applyPQDiff(row []byte, lists *solid.PQRegistrations) error {
 	if err != nil {
 		return err
 	}
-	return ApplyPQRegistrationsDiffs(full, [][]byte{row}, lists)
+	return ApplyPQRegistrationsDiffs(full, []PQRegistrationsDiff{{Payload: row}}, lists)
 }
 
 func requirePQListsEqual(t *testing.T, want, got *solid.PQRegistrations) {
@@ -120,11 +120,8 @@ func TestPQRegistrationsDiffSwapAndPopIsOneEntry(t *testing.T) {
 	diff, err := EncodePQRegistrationsDiff(pre, post)
 	require.NoError(t, err)
 	require.Equal(t, 4+4+4+solid.SizeValidatorPQRegistration+8, len(diff))
-	got := solid.NewPQRegistrations(n, 1024)
-	full, err := pre.EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.NoError(t, ApplyPQRegistrationsDiffs(full, [][]byte{diff}, got))
-	requirePQListsEqual(t, post, got)
+	require.NoError(t, applyPQDiff(diff, pre))
+	requirePQListsEqual(t, post, pre)
 }
 
 func pqListPart(newLen uint32, positions []uint32, entry []byte) []byte {
@@ -186,7 +183,7 @@ func TestPQRegistrationsDiffRejectsHugeGrowthWithoutAllocating(t *testing.T) {
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	err = ApplyPQRegistrationsDiffs(full, [][]byte{row}, got)
+	err = ApplyPQRegistrationsDiffs(full, []PQRegistrationsDiff{{Payload: row}}, got)
 	runtime.ReadMemStats(&after)
 
 	require.ErrorIs(t, err, ErrHistoryRebuildRequired)
@@ -202,7 +199,7 @@ func TestPQRegistrationsDiffRandomChain(t *testing.T) {
 			first, err := cur.EncodeSSZ(nil)
 			require.NoError(t, err)
 			prev := &solid.PQRegistrations{Validators: cur.Validators.ShallowCopy(), Builders: cur.Builders.ShallowCopy()}
-			var diffs [][]byte
+			var diffs []PQRegistrationsDiff
 			next := uint64(0)
 			for range 200 {
 				for range rng.Intn(5) {
@@ -232,7 +229,7 @@ func TestPQRegistrationsDiffRandomChain(t *testing.T) {
 				}
 				diff, err := EncodePQRegistrationsDiff(prev, cur)
 				require.NoError(t, err)
-				diffs = append(diffs, diff)
+				diffs = append(diffs, PQRegistrationsDiff{Payload: diff})
 				prev = &solid.PQRegistrations{Validators: cur.Validators.ShallowCopy(), Builders: cur.Builders.ShallowCopy()}
 			}
 			got := pqLists(nil, nil)
@@ -280,11 +277,11 @@ func TestApplyPQRegistrationsDiffsSequence(t *testing.T) {
 		pqLists([]*solid.ValidatorPQRegistration{pqValidator(4, 1)}, nil),
 		pqLists([]*solid.ValidatorPQRegistration{pqValidator(4, 1), pqValidator(3, 2)}, nil),
 	}
-	var diffs [][]byte
+	var diffs []PQRegistrationsDiff
 	for i := 1; i < len(steps); i++ {
 		diff, err := EncodePQRegistrationsDiff(steps[i-1], steps[i])
 		require.NoError(t, err)
-		diffs = append(diffs, diff)
+		diffs = append(diffs, PQRegistrationsDiff{Payload: diff})
 	}
 	full, err := steps[0].EncodeSSZ(nil)
 	require.NoError(t, err)
@@ -305,6 +302,6 @@ func TestApplyPQRegistrationsDiffsRejectsOversizedFullRow(t *testing.T) {
 	out.Validators.Append(pqValidator(9, 9))
 	want := solid.NewPQRegistrations(1, 1)
 	want.Validators.Append(pqValidator(9, 9))
-	require.ErrorIs(t, ApplyPQRegistrationsDiffs(full, [][]byte{row}, out), ErrHistoryRebuildRequired)
+	require.ErrorIs(t, ApplyPQRegistrationsDiffs(full, []PQRegistrationsDiff{{Payload: row}}, out), ErrHistoryRebuildRequired)
 	requirePQListsEqual(t, want, out)
 }

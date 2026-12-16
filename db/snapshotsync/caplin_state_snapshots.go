@@ -34,7 +34,6 @@ import (
 	"github.com/tidwall/btree"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
@@ -99,9 +98,6 @@ func getKvGetterForStateTable(db kv.RoDB, tableName string) KeyValueGetter {
 // PQRegistrationsRowRequired reports whether the PQRegistrations table must have a row at the slot: the Heze fork slot
 // and every dump slot from it, each as a full row. The fork row is the baseline for reads between the fork and the next dump slot.
 func PQRegistrationsRowRequired(cfg *clparams.BeaconChainConfig, slot uint64) bool {
-	if cfg == nil {
-		return false
-	}
 	hezeForkSlot := forkSlot(cfg, cfg.HezeForkEpoch)
 	return slot == hezeForkSlot || slot%clparams.SlotsPerDump == 0 && slot >= hezeForkSlot
 }
@@ -133,12 +129,12 @@ func CheckPQRegistrationsRow(cfg *clparams.BeaconChainConfig, slot uint64, row [
 		return nil
 	}
 	if PQRegistrationsRowRequired(cfg, slot) {
-		if err := solid.CheckFullPQRegistrationsRow(row, cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit); err != nil {
+		if err := base_encoding.CheckFullPQRegistrationsRow(row, cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit); err != nil {
 			return fmt.Errorf("missing readable full row at slot %d: %w", slot, err)
 		}
 		return nil
 	}
-	if err := solid.CheckPQRegistrationsRow(row, cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit); err != nil {
+	if err := base_encoding.CheckPQRegistrationsRow(row, cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit); err != nil {
 		return fmt.Errorf("unreadable row at slot %d: %w", slot, err)
 	}
 	return nil
@@ -509,9 +505,9 @@ func CaplinStateWordRule(table string, syncCommitteeSize uint64) (fixedLength in
 	}
 }
 
-// errIncompleteStateRange signals that a mandatory-dense state table (block/state
-// roots) has a missing entry in the range being dumped, so the range must not be
-// frozen yet.
+// errIncompleteStateRange signals that a state table has a missing or unreadable
+// row in the range being dumped: a missing dense entry (block/state roots, required
+// sparse rows) or a malformed PQ registrations row. The range must not be frozen yet.
 var errIncompleteStateRange = errors.New("state range not fully reconstructed")
 
 func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot uint64, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool) error {
