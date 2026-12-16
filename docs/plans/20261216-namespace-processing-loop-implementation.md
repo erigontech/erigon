@@ -1,0 +1,210 @@
+# Implementing the namespace processing loop
+
+Specification: [namespace-processing-loop.md](../design/namespace-processing-loop.md).
+
+Supersedes the reacquisition work in `810a3eb83b` and revises the single-source
+dependency model in `50e96bc7aa`.
+
+Each phase builds, tests and lints on its own. Phases A–C are ordered by
+dependency, not by size. The soak unblocks at the end of C.
+
+## Divergence budget
+
+The model is a structural move and will take time to merge back. Until it does,
+every phase is reconciled against main, so the diff must stay narrow where main
+is busy.
+
+Rules for every phase below:
+
+- **Declare new facts in our own packages.** Namespace, sources, producers,
+  coverage and core live beside the code that reads them, not inside
+  `db/snaptype` or `db/state/statecfg`.
+- **Derive from the base registries, do not substitute them.**
+  `snaptype.registeredTypes` and `statecfg.Schema` stay the source of truth for
+  what they already own; the new registry reads them and adds what they do not
+  carry.
+- **Additive over renaming in base code.** Where a base change is unavoidable,
+  add a field or method; never rename or re-signature something main also
+  touches. A rename is the expensive conflict, and the ratchet reads it as a
+  retraction besides.
+- **Top up from main little and often**, not once per phase.
+
+This costs a layer of indirection the end state does not need. That is the price
+of merging back in one piece rather than reconciling a fork.
+
+## A — the declaration
+
+No behaviour change in this phase. Everything added is read by nothing until B.
+
+### A1 — one registry keyed by type
+
+`extension_path.go` currently holds three tables consulted in sequence:
+`extensionNamespaces`, `coreNamespaces` built from the snaptype lists, and a
+`domainFromTypeString` fallthrough. Replace them with a single registration per
+type declaring its namespace and the namespaces it reads.
+
+The source becomes a **set**, not one entry: `namespaceSources map[string]string`
+cannot express a producer reading several sources. Acyclicity is still enforced
+at declaration, now over a branching graph.
+
+Lean: `abbrev Source := Section -> Option Section` becomes a relation over sets.
+`a_namespace_that_reads_itself_never_reaches_a_source` and
+`a_cycle_of_two_never_reaches_a_source` are restated over the branching graph —
+they do not extend as written. Re-record claims; the rename must be applied to
+`implementations.json` in the same change or the ratchet reads it as a
+retraction.
+
+Verify: the existing namespace tests keep passing unchanged, since grouping
+behaviour does not move. New tests cover a producer with two sources and a cycle
+through a branch.
+
+### A2 — core, and receipt leaving `domains`
+
+Add `core` to the registration, defined as *required for execution to succeed*.
+
+`receipt` is not core: execution produces receipts and never reads a historical
+one. Move it out of `domains` into one optional namespace with `rcache`, which
+is what the unwind planner already assumes by naming `ReceiptDomain` and
+`RCacheDomain` as a single case.
+
+Verify: a test that asserts the core set is exactly `domains`, `blocks`,
+`consensus`, and that `receipt` and `rcache` share a namespace. The existing
+withholding test — withholding a namespace withholds every type in it — must
+hold for the new namespace without modification.
+
+### A3 — producers
+
+Add producers to the registration: sources, outputs, map version, requirements,
+cost, coverage.
+
+Block side: populate from what `snaptype.RegisterType` already carries —
+`RangeExtractor` for the data, `IndexBuilder` for the indexes.
+
+Domain side: create the registration that does not exist. Three producers are
+already implemented and need naming, not writing:
+
+| producer | sources | outputs | coverage |
+| --- | --- | --- | --- |
+| per-key lookup against history | the domain's own history | that domain | whole |
+| commitment captured branches | the compute's branches plus an encoded anchor | `commitment` | whole |
+| execution over a range | `blocks` | `domains`, `receipt`, `rcache`, `logs`, `traces` | whole |
+
+The third row's outputs are the model's claim and **must be read off the
+production path before the loop may coalesce on them** (spec §9). Confirm which
+outputs each path actually emits; a wrong entry here makes the loop skip
+regenerating something it believes it just produced.
+
+Carry the map version as data from the start, constant for now.
+
+Verify: every registration declares at least one producer or declares itself a
+source; a registration naming an output no producer emits fails at declaration.
+
+## B — the loop
+
+### B1 — resolution
+
+Resolve `(type, range)` to a plan: a conjunction over a producer's sources and a
+disjunction over a type's producers, recursing up the graph. Returns the ordered
+steps, not a boolean — `Producible` returning yes or no is the wrong shape once
+verbs differ per level.
+
+A namespace resolves only when every type in it resolves.
+
+Verify: a chain two deep resolves bottom-up; a missing source at the bottom
+makes the top unresolvable; a type with two producers falls back to the second
+when the first's source is absent; a partial producer is refused for a range
+that will be published.
+
+### B2 — coalescing
+
+Several types needing one producer over one range are satisfied by a single run.
+The run is shared; the **write is not** — an output whose range is already held
+and valid is not rewritten, both because the work is wasted and because nothing
+may rewrite bytes another party holds open.
+
+Verify: one execution run requested for a range that three types need; outputs
+already present are left untouched, including their mtimes.
+
+## C — invalidation, and the defect
+
+### C1 — the planner asks the registry
+
+`overrideActionForDomain` decides refill with a `switch domain` whose premise —
+"forward-exec restores every value" — is true only above the boundary. Both
+regen actions apply to files with content below it, so the premise is false
+exactly where it is used. Delete the switch; the planner asks which producer can
+refill the range.
+
+The straddler is cut at the **file boundary at or below** the unwind point.
+Snapping forward retains keys re-execution will rewrite.
+
+Red first: a straddler of a type with no history and a block-sourced producer is
+regenerated, not removed. That test fails today with the gap the soak hit —
+`rcache` cut from `256-384` to a hole below `379`.
+
+### C2 — wipe and disable
+
+When an optional namespace cannot be produced or obtained over the invalidated
+range: wipe to the boundary at or below, turn the namespace off, persist that it
+is off, and withdraw the offer before deleting the files. A core namespace in
+the same position fails instead of narrowing.
+
+Verify: a restart does not re-enable the namespace; the resulting on-disk shape
+is contiguous-then-nothing, so the existing gap check passes with **no new
+tolerance** — a tolerance for gaps is a tolerance for the defect it catches.
+
+**The soak unblocks here.** Restart the campaign at cycle 1 leg P, never at the
+leg that failed.
+
+## D — the manifest
+
+### D1 — documents per namespace
+
+Move `logs`, `traces`, `receipt` and `rcache` out of the core document's
+sections into their own namespace documents.
+
+### D2 — initialization from `preverified.toml`
+
+`preverified.toml` is the ground truth before any manifest exists: written once
+per datadir, read-only, fsynced, a flat sorted list of names with hashes, its
+existence already the completion marker for the initial download.
+
+Derive the documents by partitioning that list — name to type, type to
+namespace. Total and deterministic; an unrecognised name becomes its own
+namespace, so nothing joins core by omission. No network access, no file
+renamed, no file reclassified by location.
+
+Migration is the same operation: an existing datadir is brought forward by
+re-deriving its documents from the list.
+
+Verify: partitioning a real chain list reproduces the current core document's
+membership minus exactly the types that moved.
+
+### D3 — already-published documents
+
+A published core document naming a type that now belongs elsewhere is right
+about the bytes and wrong about the grouping. Whether it stays valid, is
+re-derived, or is refused is a decision to make, not to default. **Blocked on
+that decision**; do not infer one.
+
+## E — produce and publish
+
+Split the two call sites so that producing does not entitle advertising. Cheap
+now, and unpickable later if they start fused.
+
+## TODO — rules named but not claimed here
+
+- **Nameability of a produced file.** Whether a regenerated or remapped file may
+  be advertised and attested under the name it reconstructs. Evolving
+  requirement; the structure carries the map version and keeps produce and
+  publish apart so either answer lands without a rename.
+- **Whether `map` grants production on request** or only the right to have
+  produced. Only the first supports a remap request, so remap stays unbuilt
+  until it is settled.
+- **Remap transport.** §4 of the spec specifies the request; nothing here
+  implements it. Local regeneration covers every case the unwind needs.
+
+## Not in scope
+
+- Commitment v3 update pass — axis unspecified, ask first.
+- Caplin barrier and the main merge — sequenced after a stable soak.
