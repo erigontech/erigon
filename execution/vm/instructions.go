@@ -32,7 +32,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/misc"
@@ -170,22 +169,44 @@ func opExp(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 		}
 	case base[0]&1 != 0 && !exponent.IsUint64():
 		expOdd(exponent, base, exponent)
-	default:
-		if base.IsUint64() && exponent.LtUint64(64) && uint64(base.BitLen())*exponent.Uint64() <= 64 {
-			result, factor, power := uint64(1), base.Uint64(), exponent.Uint64()
-			for power != 0 {
-				if power&1 != 0 {
-					result *= factor
-				}
-				factor *= factor
-				power >>= 1
+	case base.IsUint64() && exponent.LtUint64(64) && uint64(base.BitLen())*exponent.Uint64() <= 64:
+		result, factor, power := uint64(1), base.Uint64(), exponent.Uint64()
+		for power != 0 {
+			if power&1 != 0 {
+				result *= factor
 			}
-			exponent.SetUint64(result)
-		} else {
-			exponent.Exp(base, exponent)
+			factor *= factor
+			power >>= 1
 		}
+		exponent.SetUint64(result)
+	case base[0]&1 == 0 && expEven(exponent, base, exponent):
+	default:
+		exponent.Exp(base, exponent)
 	}
 	return pc, nil, nil
+}
+
+// expEven sets z = b**e mod 2**256 for even b = 2**k * m with odd m, and e >= 2, when the result is zero
+// (k*e >= 256) or a shift (m = 1), and reports whether it did.
+func expEven(z, b, e *uint256.Int) bool {
+	if !e.LtUint64(256) {
+		z.Clear()
+		return true
+	}
+	i := 0
+	for b[i] == 0 {
+		i++
+	}
+	k := uint64(i*64 + bits.TrailingZeros64(b[i]))
+	switch n := k * e.Uint64(); {
+	case n >= 256:
+		z.Clear()
+	case b.BitLen() == int(k)+1:
+		z.SetOne().Lsh(z, uint(n))
+	default:
+		return false
+	}
+	return true
 }
 
 // expOdd sets z = b**e mod 2**256 for odd b. Then p = b**(2**62) = 1 + u with u = 0 mod 2**64,
@@ -1158,9 +1179,12 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 	var addr accounts.Address
 	if suberr == nil {
 		res, addr, returnGas, childGasUsed, suberr = evm.createPrepared(scope.Contract.Address(), codeAndHash, gas, value, address, typ, preparation)
-	} else if tracer := evm.Config().Tracer; forwarded && (tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO) {
-		evm.captureBegin(evm.depth, typ, scope.Contract.Address(), address, false, codeAndHash.code, gas, value, nil)
-		evm.captureEnd(evm.depth, typ, scope.Contract.Address(), address, returnGas, childGasUsed, nil, suberr)
+	} else if forwarded {
+		traced := evm.callTracingEnabled()
+		evm.enterFrame(traced, evm.depth, typ, scope.Contract.Address(), address, false, codeAndHash.code, gas, value, nil)
+		if traced {
+			evm.captureEnd(evm.depth, typ, scope.Contract.Address(), address, returnGas, childGasUsed, nil, suberr)
+		}
 	}
 	scope.Contract.selfBalanceCached = false
 	if forwarded {
@@ -1233,7 +1257,7 @@ func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	}
 
 	scope.forwardStateGas(evm.config.Tracer)
-	ret, returnGas, childGasUsage, err := evm.Call(scope.Contract.Address(), toAddr, args, gas, *value, false /* bailout */)
+	ret, returnGas, childGasUsage, err := evm.call(scope.Contract.Address(), toAddr, args, gas, *value, false /* bailout */, &scope.callee)
 	res := stack.pushRef()
 	if err != nil {
 		res.Clear()
@@ -1477,6 +1501,7 @@ func opSelfdestruct(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, er
 	if _, err := ts.Selfdestruct(self, false); err != nil {
 		return pc, nil, err
 	}
+	evm.TraceFrame(scope.Contract.Address(), beneficiaryAddr)
 	tracer := evm.Config().Tracer
 	depth := evm.callTraceDepth(evm.depth)
 	tracer.EmitEnter(depth, byte(SELFDESTRUCT), scope.Contract.Address(), beneficiaryAddr, false, []byte{}, mdgas.MdGas{}, balance, nil)
@@ -1497,15 +1522,7 @@ func opSelfdestruct6780(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte
 		return pc, nil, err
 	}
 	rules := evm.ChainRules()
-	var clearContract bool
-	// Bogota's SENDALL preserves code, storage, and nonce even for a contract
-	// created in the current transaction.
-	if !rules.IsBogota {
-		clearContract, err = ts.IsNewContract(self)
-		if err != nil {
-			return pc, nil, err
-		}
-	}
+	clearContract := ts.ContractCreatedInTx(self)
 	toOtherAccount := self != beneficiaryAddr
 	// Before Amsterdam, a contract created in this transaction burns its balance
 	// when it names itself as the beneficiary.
@@ -1529,6 +1546,7 @@ func opSelfdestruct6780(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte
 	if rules.IsEIPEnabled(7708) && !balance.IsZero() && toOtherAccount { // EIP-7708
 		ts.AddLog(misc.EthTransferLog(self.Value(), beneficiaryAddr.Value(), balance))
 	}
+	evm.TraceFrame(scope.Contract.Address(), beneficiaryAddr)
 	tracer := evm.Config().Tracer
 	depth := evm.callTraceDepth(evm.depth)
 	tracer.EmitEnter(depth, byte(SELFDESTRUCT), scope.Contract.Address(), beneficiaryAddr, false, []byte{}, mdgas.MdGas{}, balance, nil)

@@ -40,7 +40,6 @@ import (
 
 type readerMock struct {
 	config *chain.Config
-	parent *types.Header
 }
 
 func (r readerMock) Config() *chain.Config {
@@ -59,10 +58,7 @@ func (r readerMock) CurrentSafeHeader() *types.Header {
 	return nil
 }
 
-func (r readerMock) GetHeader(hash common.Hash, number uint64) *types.Header {
-	if r.parent != nil && r.parent.Number.Uint64() == number && r.parent.Hash() == hash {
-		return r.parent
-	}
+func (r readerMock) GetHeader(common.Hash, uint64) *types.Header {
 	return nil
 }
 
@@ -160,6 +156,53 @@ func TestVerifyHeaderRequiresSlotNumberAfterAmsterdam(t *testing.T) {
 
 	err := VerifyHeaderWithParent(config, header, parent)
 	require.ErrorIs(t, err, rules.ErrMissingSlotNumber)
+}
+
+func TestVerifyHeaderBlobGasFields(t *testing.T) {
+	config := &chain.Config{
+		LondonBlock:  new(uint64),
+		ShanghaiTime: new(uint64),
+		CancunTime:   new(uint64),
+		PragueTime:   common.NewUint64(1),
+	}
+	// At a fork boundary, excess blob gas uses the child's target.
+	parent := &types.Header{
+		BaseFee:       uint256.NewInt(1),
+		GasLimit:      30_000_000,
+		GasUsed:       15_000_000,
+		BlobGasUsed:   common.NewUint64(6 * params.GasPerBlob),
+		ExcessBlobGas: common.NewUint64(params.GasPerBlob),
+	}
+	header := &types.Header{
+		Number:                *uint256.NewInt(1),
+		Time:                  *config.PragueTime,
+		GasLimit:              parent.GasLimit,
+		BaseFee:               parent.BaseFee,
+		UncleHash:             empty.UncleHash,
+		WithdrawalsHash:       new(common.Hash),
+		ParentBeaconBlockRoot: new(common.Hash),
+		ExcessBlobGas:         common.NewUint64(params.GasPerBlob),
+		RequestsHash:          new(common.Hash),
+	}
+	limit := config.GetMaxBlobGasPerBlock(header.Time)
+	header.BlobGasUsed = &limit
+	require.NoError(t, VerifyHeaderWithParent(config, header, parent))
+
+	header.BlobGasUsed = common.NewUint64(limit + params.GasPerBlob)
+	err := VerifyHeaderWithParent(config, header, parent)
+	require.ErrorContains(t, err, "blobGasUsed")
+	assert.ErrorIs(t, err, rules.ErrInvalidBlock)
+
+	header.BlobGasUsed = common.NewUint64(limit - 1)
+	err = VerifyHeaderWithParent(config, header, parent)
+	require.ErrorContains(t, err, "multiple")
+	assert.ErrorIs(t, err, rules.ErrInvalidBlock)
+
+	header.BlobGasUsed = &limit
+	header.ExcessBlobGas = new(uint64)
+	err = VerifyHeaderWithParent(config, header, parent)
+	require.EqualError(t, err, "invalid excessBlobGas: have 0, want 131072")
+	assert.ErrorIs(t, err, rules.ErrInvalidBlock)
 }
 
 func TestNullParentBeaconBlockRootDoesNotPanic(t *testing.T) {

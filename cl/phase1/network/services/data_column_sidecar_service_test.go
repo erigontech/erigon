@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -98,6 +99,7 @@ func (t *dataColumnSidecarTestSuite) SetupTest() {
 		ElectraForkEpoch:        0,
 		FuluForkEpoch:           0,
 		GloasForkEpoch:          100000,
+		HezeForkEpoch:           math.MaxUint64,
 		MaxBlobsPerBlockElectra: 9,
 		SecondsPerSlot:          12,
 	}
@@ -1949,4 +1951,28 @@ func (t *dataColumnSidecarTestSuite) assertGloasArchiveStoresSidecar(peerDas *da
 	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockGloasDataColumnSidecar(testSlot, index, testBlockRoot))
 
 	t.NoError(err)
+}
+
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenValidFuluSidecar_StartsTheELColumnsImport() {
+	t.expectFuluCustodySidecarPasses()
+	t.mockColumnSidecarStorage.EXPECT().WriteColumnSidecarsWithoutEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	recovered := t.expectRecoverScheduled()
+	var started []*cltypes.DataColumnSidecar
+	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
+	service.startELColumnsImport = func(_ context.Context, column *cltypes.DataColumnSidecar) { started = append(started, column) }
+	sidecar := createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion)
+
+	t.Require().NoError(t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, sidecar))
+
+	t.Equal([]*cltypes.DataColumnSidecar{sidecar}, started)
+	t.waitFor(recovered)
+}
+
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenFuluSidecarIsInvalid_DoesNotStartTheELColumnsImport() {
+	t.expectFuluCustodySidecarPasses()
+	verifyDataColumnSidecarKZGProofs = func(*cltypes.DataColumnSidecar) bool { return false }
+	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
+	service.startELColumnsImport = func(context.Context, *cltypes.DataColumnSidecar) { t.Fail("started the EL import") }
+
+	t.Error(t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion)))
 }

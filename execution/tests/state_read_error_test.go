@@ -120,7 +120,7 @@ func executeStoredBlocks(t *testing.T, m *execmoduletester.ExecModuleTester, eng
 	syncCfg := m.Cfg().Sync
 	syncCfg.ChaosMonkey = false
 	cfg := stagedsync.StageExecuteBlocksCfg(m.DB, m.Cfg().Prune, m.Cfg().BatchSize, m.ChainConfig, engine, &vm.Config{},
-		m.Notifications, m.Cfg().StateStream, false, m.Dirs, m.BlockReader, m.Cfg().Genesis, syncCfg, false, exec.NewBlockReadAheader())
+		m.Notifications, m.Cfg().StateStream, false, m.Dirs, m.BlockReader, m.Cfg().Genesis, syncCfg, exec.NewBlockReadAheader())
 	require.NoError(t, stages.SaveStageProgress(tx, stages.Senders, toBlock))
 	doms, err := execctx.NewSharedDomains(ctx, tx, m.Log)
 	require.NoError(t, err)

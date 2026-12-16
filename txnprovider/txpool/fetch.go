@@ -192,6 +192,7 @@ func NewFetch(
 	if pool != nil {
 		f.pooledTxnsParseCtx.RejectPrefix(pool.RejectFramePrefix)
 	}
+	f.stateChangesParseCtx.WithSender(false)
 	f.stateChangesParseCtx.ValidateRLP(ValidateSerializedTxn)
 
 	return f
@@ -1217,11 +1218,6 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 	return nil
 }
 
-// frameTxnBodyFields is the number of fields in a bare frame transaction body:
-// chain id, nonce keys, nonce, sender, frames, signatures, fees and blob
-// versioned hashes.
-const frameTxnBodyFields = 8
-
 // hasBlobTxn reports whether a Transactions payload contains a blob transaction
 // or a frame transaction that carries blobs, wrapped or bare. Malformed payloads, and payloads
 // over maxTransactionsPerPacket, report false and are left to the regular parser.
@@ -1266,9 +1262,8 @@ func isBlobEnvelope(txBytes []byte) bool {
 		var lastIsList bool
 		fields := 0
 		for pos, end := bodyPos, bodyPos+bodyLen; pos < end; fields++ {
-			// A bare frame body has exactly frameTxnBodyFields fields; leave
-			// anything longer to the regular parser.
-			if fields == frameTxnBodyFields {
+			// Leave oversized lists to the regular parser.
+			if fields == types.FrameTxPayloadFields {
 				return false
 			}
 			dataPos, dataLen, isList, err := rlp.Prefix(txBytes, pos)
@@ -1278,7 +1273,7 @@ func isBlobEnvelope(txBytes []byte) bool {
 			lastLen, lastIsList = dataLen, isList
 			pos = dataPos + dataLen
 		}
-		return lastIsList && lastLen > 0
+		return fields == types.FrameTxPayloadFields && lastIsList && lastLen > 0
 	}
 	return false
 }
@@ -1360,11 +1355,12 @@ func (f *Fetch) handleNewPeer(sentryClient sentryproto.SentryClient, req *sentry
 	}
 	switch req.EventId {
 	case sentryproto.PeerEvent_Connect:
-		f.pool.AddNewGoodPeer(req.PeerId)
+		f.pool.AddNewGoodPeer(sentryClient, req.PeerId)
 		f.requestedLock.Lock()
 		delete(f.disconnected, fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)})
 		f.requestedLock.Unlock()
 	case sentryproto.PeerEvent_Disconnect:
+		f.pool.PeerDisconnected(sentryClient, req.PeerId)
 		f.dropAlternate(fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)})
 	}
 	return nil
@@ -1415,11 +1411,11 @@ func (f *Fetch) handleStateChanges(ctx context.Context, client StateChangesClien
 		batch, err := stream.Recv()
 		if refreshTimer != nil {
 			if !refreshTimer.Stop() {
-				// The callback may still cancel the stream after Recv returns.
-				// Keep transaction and activation observations, but recover state through a fresh subscription.
+				// The timer callback may still cancel the stream after Recv returns.
+				// Keep the received batch's mined and unwound transactions until the
+				// pool successfully applies a state update after reconnecting.
 				if batch != nil {
 					f.collectStateChangeTxns(batch)
-					f.pool.RetainBogotaActivation(batch)
 				}
 				return errRefreshStateSnapshot
 			}
@@ -1471,20 +1467,17 @@ func (f *Fetch) handleStateChangesRequest(ctx context.Context, req *remoteproto.
 
 func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
 	changes := f.pendingTxnChanges
-	// A transaction can be mined and unwound within one batch. Pool membership
-	// follows its last direction, while state deltas must retain their full order.
-	lastChange := make(map[[32]byte]int, len(changes))
-	for i, change := range changes {
-		lastChange[change.txn.IDHash] = i
-	}
+	start := len(changes)
+	var hashes Hashes
 	for _, change := range req.ChangeBatch {
 		if change.Direction != remoteproto.Direction_FORWARD && change.Direction != remoteproto.Direction_UNWIND {
 			continue
 		}
+		opts := txnParseOptions{mined: change.Direction == remoteproto.Direction_FORWARD}
 		for i, rlp := range change.Txs {
 			parsed := txnChange{txn: &TxnSlot{}, direction: change.Direction}
 			if err := f.threadSafeParseStateChangeTxn(func(parseContext *TxnParseContext) error {
-				_, err := parseContext.ParseTransaction(rlp, 0, parsed.txn, parsed.sender[:], false /* hasEnvelope */, false /* wrappedWithBlobs */, nil)
+				_, err := parseContext.parseTransaction(rlp, 0, parsed.txn, nil, opts)
 				return err
 			}); err != nil {
 				if !errors.Is(err, context.Canceled) {
@@ -1493,9 +1486,35 @@ func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
 				}
 				continue // 1 txn handling error must not stop batch processing
 			}
-			lastChange[parsed.txn.IDHash] = len(changes)
 			changes = append(changes, parsed)
+			hashes = append(hashes, parsed.txn.IDHash[:]...)
 		}
+	}
+
+	if len(changes) > start {
+		kept := changes[:start]
+		for i, addr := range f.pool.PooledSenders(hashes) {
+			change := &changes[start+i]
+			if !addr.IsNil() {
+				change.sender = addr.Value()
+				change.txn.Txn.SetSender(addr)
+			} else if err := f.threadSafeParseStateChangeTxn(func(parseContext *TxnParseContext) error {
+				return parseContext.recoverSender(change.txn.Txn, change.sender[:])
+			}); err != nil {
+				f.logger.Debug("[txpool.fetch] stream.Recv", "dir", change.direction, "txnType", change.txn.Txn.Type(), "hash", common.Hash(change.txn.IDHash), "err", err)
+				continue
+			}
+			kept = append(kept, changes[start+i])
+		}
+		clear(changes[len(kept):])
+		changes = kept
+	}
+
+	// A transaction can be mined and unwound within one batch. Pool membership
+	// follows its last direction, while state deltas must retain their full order.
+	lastChange := make(map[[32]byte]int, len(changes))
+	for i, change := range changes {
+		lastChange[change.txn.IDHash] = i
 	}
 
 	pending := changes[:0]

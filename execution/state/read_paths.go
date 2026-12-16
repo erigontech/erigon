@@ -242,6 +242,16 @@ func wipedFieldOutcome(s *TransactionState, addr accounts.Address) readPathOutco
 	return outcomeReturnZero
 }
 
+// ReusesCallee reports whether a frame may reuse the lookups of its earlier CALL to addr: nothing tracks or
+// traces code access, and this tx has no create, self-destruct, account or code write of addr.
+func (ts *TransactionState) ReusesCallee(addr accounts.Address) bool {
+	if ts.codeAccess != nil || dbg.TraceTransactionIO {
+		return false
+	}
+	_, codeWritten := ts.writes.GetCode(addr)
+	return !codeWritten && !ts.wroteAccountLifecycle(addr)
+}
+
 // readCore drives the type-independent part of a versionMap-aware read
 // (writeSet/versionMap/readSet tier probes plus destruct/revival logic); typed
 // wrappers consume the result. skipStorage suppresses the storage-read fallback on a
@@ -964,14 +974,14 @@ func refreshBalance(s *TransactionState, addr accounts.Address, currentBalance u
 }
 
 // readNonce returns the nonce using the version-aware read pipeline.
-func readNonce(s *TransactionState, addr accounts.Address, committed bool) (uint64, ReadSource, Version, error) {
-	if _, own := s.writes.GetNonce(addr); committed || !own {
+func readNonce(s *TransactionState, addr accounts.Address) (uint64, ReadSource, Version, error) {
+	if _, own := s.writes.GetNonce(addr); !own {
 		if tr, ok := s.reads.GetNonce(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
 	}
 	var r readPathResult
-	readCore(s, addr, NoncePath, accounts.NilKey, committed, false, &r)
+	readCore(s, addr, NoncePath, accounts.NilKey, false, false, &r)
 	if r.err != nil {
 		s.RecordStateReadError(r.err)
 		return 0, r.source, r.version, r.err
