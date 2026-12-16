@@ -259,7 +259,8 @@ func (p *branchPrefetcher) walkChunk(it prefetchItem, read func(key []byte) []by
 func (it *prefetchItem) touch(read func(key []byte) []byte) {
 	start := time.Now()
 	var reads uint64
-	counted := func(key []byte) []byte { reads++; return read(key) }
+	orig := read
+	counted := func(key []byte) []byte { reads++; return orig(key) }
 	defer func() {
 		if it.walked {
 			WalkProbeWalkedNs.Add(int64(time.Since(start)))
