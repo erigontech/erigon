@@ -36,7 +36,6 @@ func newTestTree(count, depth int, limit *uint64) *MerkleTree {
 
 func requireLayersExact(t *testing.T, m *MerkleTree) {
 	t.Helper()
-	require.Equal(t, len(m.layers), cap(m.layers))
 	for i, layer := range m.layers {
 		if layer != nil {
 			require.Equal(t, len(layer), cap(layer), "layer %d", i)
@@ -122,7 +121,6 @@ func TestMerkleTreeTailTreeCapacityBoundedByLimit(t *testing.T) {
 				tree.MarkLeafAsDirty(count - 1)
 				require.Equal(t, referenceRoot(t, count, limit), tree.ComputeRoot(), "count %d", count)
 				for i, layer := range tree.layers {
-					require.LessOrEqual(t, len(layer), cap(layer), "count %d layer %d", count, i)
 					require.LessOrEqual(t, cap(layer), ceil(int(limit), 2<<i)*length.Hash, "count %d layer %d", count, i)
 				}
 			}

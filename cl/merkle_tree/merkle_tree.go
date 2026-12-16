@@ -52,7 +52,7 @@ func (m *MerkleTree) Initialize(leavesCount, maxTreeCacheDepth int, computeLeaf 
 	m.dirtyLeaves = make([]atomic.Uint64, (leavesCount+63)/64)
 }
 
-// layerCapacity returns the capacity for a layer of size bytes: 1.5x for growth, never more than the layer needs at the limit.
+// layerCapacity returns the capacity for a layer of size bytes: 1.5x for growth, capped at what the layer needs at the limit but never below size.
 func (m *MerkleTree) layerCapacity(layerIdx, size int) int {
 	grown := size / 2 * 3
 	if m.limit == nil {

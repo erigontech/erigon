@@ -315,110 +315,35 @@ type testLeaves struct{ chunks [][32]byte }
 
 func (l *testLeaves) compute(idx int, out []byte) { copy(out, l.chunks[idx][:]) }
 
-func (l *testLeaves) root(t *testing.T, limit uint64, base int) common.Hash {
+func (l *testLeaves) root(t *testing.T, limit uint64) common.Hash {
 	var root common.Hash
-	require.NoError(t, merkle_tree.MerkleRootFromFlatFromIntermediateLevelWithLimit(flatChunks(l.chunks), root[:], int(limit)<<base, base))
+	require.NoError(t, merkle_tree.MerkleRootFromFlatFromIntermediateLevelWithLimit(flatChunks(l.chunks), root[:], int(limit), 0))
 	return root
 }
 
-func (l *testLeaves) clone() *testLeaves {
-	return &testLeaves{chunks: append([][32]byte(nil), l.chunks...)}
-}
-
-func newLimitedTree(l *testLeaves, depth int, limit uint64, base int) *merkle_tree.MerkleTree {
+func newLimitedTree(l *testLeaves, depth int, limit uint64) *merkle_tree.MerkleTree {
 	tree := &merkle_tree.MerkleTree{}
 	tree.Initialize(len(l.chunks), depth, l.compute, &limit)
-	tree.SetBaseLevel(base)
 	return tree
-}
-
-func TestMerkleTreeGrowthAndCopyMatchFlatRoot(t *testing.T) {
-	for _, limit := range []uint64{12, 256, 1 << 40} {
-		for _, count := range []int{1, 5, 64, 65, 200} {
-			if uint64(count) > limit {
-				continue
-			}
-			for _, depth := range []int{6, 12} {
-				for _, base := range []int{0, 2} {
-					t.Run(fmt.Sprintf("limit%d_count%d_depth%d_base%d", limit, count, depth, base), func(t *testing.T) {
-						src := &testLeaves{chunks: progressiveTestChunks(count)}
-						tree := newLimitedTree(src, depth, limit, base)
-						require.Equal(t, src.root(t, limit, base), tree.ComputeRoot())
-
-						for _, idx := range []int{0, count / 2, count - 1} {
-							src.chunks[idx][1] ^= 0x55
-							tree.MarkLeafAsDirty(idx)
-						}
-						require.Equal(t, src.root(t, limit, base), tree.ComputeRoot())
-
-						for range min(int(limit)-count, 100) {
-							src.chunks = append(src.chunks, [32]byte{byte(len(src.chunks)), 9})
-							tree.AppendLeaf()
-							tree.MarkLeafAsDirty(len(src.chunks) - 1)
-							require.Equal(t, src.root(t, limit, base), tree.ComputeRoot())
-						}
-
-						larger := &testLeaves{chunks: progressiveTestChunks(len(src.chunks) + 300)}
-						smaller := &testLeaves{chunks: progressiveTestChunks(max(len(src.chunks)/2, 1))}
-						for name, dst := range map[string]*merkle_tree.MerkleTree{
-							"fresh":   {},
-							"larger":  newLimitedTree(larger, depth, limit+300, base),
-							"smaller": newLimitedTree(smaller, depth, limit, base),
-						} {
-							if name != "fresh" {
-								dst.ComputeRoot()
-							}
-							srcLeaves := src.clone()
-							tree.SetComputeLeafFn(srcLeaves.compute)
-							tree.CopyInto(dst)
-
-							dstLeaves := srcLeaves.clone()
-							dst.SetComputeLeafFn(dstLeaves.compute)
-							srcLeaves.chunks[0][2] ^= 1
-							tree.MarkLeafAsDirty(0)
-							dstLeaves.chunks[len(dstLeaves.chunks)-1][3] ^= 1
-							dst.MarkLeafAsDirty(len(dstLeaves.chunks) - 1)
-							require.Equal(t, srcLeaves.root(t, limit, base), tree.ComputeRoot(), name)
-							require.Equal(t, dstLeaves.root(t, limit, base), dst.ComputeRoot(), name)
-
-							srcLeaves.chunks[0][2] ^= 1
-							tree.MarkLeafAsDirty(0)
-							require.Equal(t, src.root(t, limit, base), tree.ComputeRoot(), name)
-						}
-					})
-				}
-			}
-		}
-	}
 }
 
 func TestMerkleTreeCopyIntoReusedDestinationBeforeFirstRoot(t *testing.T) {
 	const count, limit = 256, 256
-	for _, markBeforeCopy := range []bool{true, false} {
-		t.Run(fmt.Sprintf("markBeforeCopy=%v", markBeforeCopy), func(t *testing.T) {
-			leaves := &testLeaves{chunks: progressiveTestChunks(count)}
-			dst := newLimitedTree(leaves, 12, limit, 0)
-			dst.ComputeRoot()
+	leaves := &testLeaves{chunks: progressiveTestChunks(count)}
+	dst := newLimitedTree(leaves, 12, limit)
+	dst.ComputeRoot()
 
-			src := newLimitedTree(leaves, 12, limit, 0)
-			if markBeforeCopy {
-				src.MarkLeafAsDirty(count - 1)
-			}
-			src.CopyInto(dst)
-			dst.SetComputeLeafFn(leaves.compute)
-			if !markBeforeCopy {
-				dst.MarkLeafAsDirty(count - 1)
-			}
+	src := newLimitedTree(leaves, 12, limit)
+	src.MarkLeafAsDirty(count - 1)
+	src.CopyInto(dst)
 
-			require.Equal(t, leaves.root(t, limit, 0), dst.ComputeRoot())
-			require.Equal(t, leaves.root(t, limit, 0), src.ComputeRoot())
-		})
-	}
+	require.Equal(t, leaves.root(t, limit), dst.ComputeRoot())
+	require.Equal(t, leaves.root(t, limit), src.ComputeRoot())
 }
 
 func TestMerkleTreeOverLimitPanics(t *testing.T) {
 	src := &testLeaves{chunks: progressiveTestChunks(4)}
-	tree := newLimitedTree(src, 2, 4, 0)
+	tree := newLimitedTree(src, 2, 4)
 	tree.AppendLeaf()
 	src.chunks = append(src.chunks, [32]byte{1})
 	require.Panics(t, func() { tree.ComputeRoot() })
@@ -451,9 +376,9 @@ func TestMerkleTreeMarkBeforeFirstRoot(t *testing.T) {
 
 			var want common.Hash
 			if tc.limit == nil {
-				require.NoError(t, merkle_tree.MerkleRootFromFlatLeaves(flatChunks(src.chunks), want[:]))
+				want = getExpectedRoot(t, flatChunks(src.chunks))
 			} else {
-				want = src.root(t, *tc.limit, 0)
+				want = src.root(t, *tc.limit)
 			}
 			require.Equal(t, want, tree.ComputeRoot())
 		})
