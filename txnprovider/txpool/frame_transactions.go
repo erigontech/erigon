@@ -270,9 +270,12 @@ func (p *TxPool) waitForStateChange(ctx context.Context, generation uint64) bool
 
 // applyFrameValidation requires the pool lock. A fixed sidecar rejection survives
 // a head change. Other frames retry on a stale generation or a cleared sender
-// conflict while time remains. After the deadline, keep a current simulation result
-// or a specific precheck rejection. A frame that still needs simulation receives
-// the retryable FrameValidationUnavailable reason.
+// conflict while time remains.
+//
+// After the deadline, keep current simulation results and repeat the policy
+// checks for stale ones. If simulation is unavailable, check the sender's nonce
+// and any conflict with a pooled frame before falling back to the retryable
+// FrameValidationUnavailable reason.
 func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, generation uint64, stateCache kvcache.CacheView) error {
 	stale := generation != p.stateGeneration
 	for i := range txns {
@@ -767,8 +770,10 @@ func (p *TxPool) revalidateFrames(ctx context.Context, parked []*metaTxn, genera
 			frame := mt.TxnSlot.Txn.(*types.FrameTransaction)
 			p.frameAccountsToRefresh[frame.SenderAddress] = struct{}{}
 		} else {
-			// A simulation rejection applies to this generation. A reservation failure
-			// can clear at the same head when another transaction leaves the pool.
+			// Cache simulation rejections for this generation. checkFrameReservation
+			// caches signer-limit rejections separately. When a transaction leaves
+			// the pool, it can free payer funds, a paymaster slot or a proxy slot
+			// without a head change.
 			if validation == nil {
 				p.frameRejections.Add(string(mt.TxnSlot.IDHash[:]), frameRejection{generation: generation, reason: result.reason})
 			}

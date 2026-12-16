@@ -184,7 +184,8 @@ func (p *TxPool) processRemoteFrame(ctx context.Context, frame remoteFrameTxn) {
 	}()
 	for {
 		// Local admission or state recovery can add this frame while the worker waits.
-		// A matching hash says nothing about the peer's blob sidecar.
+		// The frame hash commits to the versioned blob hashes, but the peer
+		// can still send an invalid sidecar for the same frame.
 		if !frame.txn.HasBlobs() && p.KnownTxnReason(frame.txn.IDHash[:]) == txpoolcfg.AlreadyKnown {
 			return
 		}
