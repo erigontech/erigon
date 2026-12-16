@@ -127,16 +127,14 @@ func NewExecChain(exec *execmodule.ExecModule, db kv.TemporalRoDB, reader dbserv
 func (c *ExecChain) Refusals() *Refusals { return c.refused }
 
 // dropped returns the cross-chain user transactions of the canonical blocks
-// above head's highest canonical ancestor, which a fork choice of head
-// drops, and the highest of those blocks. A head above the current one
-// extends it.
-func (c *ExecChain) dropped(ctx context.Context, head common.Hash) ([]common.Hash, uint64, error) {
-	cur, err := c.Head(ctx)
-	if err != nil || cur.Hash() == head {
-		return nil, 0, err
+// above h's highest canonical ancestor, which a fork choice of h drops, and
+// the highest of those blocks. A head above the current one extends it.
+func (c *ExecChain) dropped(ctx context.Context, h *types.Header) ([]common.Hash, uint64, error) {
+	if h == nil {
+		return nil, 0, nil
 	}
-	h, err := c.HeaderByHash(ctx, head)
-	if err != nil || h == nil || h.Number.Uint64() > cur.Number.Uint64() {
+	cur, err := c.Head(ctx)
+	if err != nil || cur.Hash() == h.Hash() || h.Number.Uint64() > cur.Number.Uint64() {
 		return nil, 0, err
 	}
 	for {
@@ -558,8 +556,12 @@ func (c *ExecChain) Import(ctx context.Context, block *types.Block, view execmod
 }
 
 func (c *ExecChain) ForkChoice(ctx context.Context, head, safe, finalized common.Hash) error {
+	h, err := c.HeaderByHash(ctx, head)
+	if err != nil {
+		return fmt.Errorf("fork choice %x: %w", head, err)
+	}
 	// Read while the blocks a successful fork choice drops are canonical.
-	dropped, last, err := c.dropped(ctx, head)
+	dropped, last, err := c.dropped(ctx, h)
 	if err != nil {
 		return fmt.Errorf("fork choice %x: %w", head, err)
 	}
@@ -579,6 +581,9 @@ func (c *ExecChain) ForkChoice(ctx context.Context, head, safe, finalized common
 	}
 	if len(dropped) > 0 {
 		c.refused.Refuse(dropped, last)
+	}
+	if h != nil {
+		c.refused.Advance(h.Number.Uint64())
 	}
 	// The module commits after it answers; reads go to the database.
 	c.exec.WaitIdle(ctx)

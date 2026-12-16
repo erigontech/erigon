@@ -34,35 +34,28 @@ const RefusedBlocks = 64
 type Refusals struct {
 	mu    sync.Mutex
 	until map[common.Hash]uint64
-	// head is the head of the latest Refuses.
+	// head is the chain's, set by each fork choice.
 	head uint64
-	// refused, when set, is told each refusal's hashes.
-	refused func([]common.Hash)
 }
 
 // NewRefusals returns an empty set.
 func NewRefusals() *Refusals { return &Refusals{until: map[common.Hash]uint64{}} }
 
-// OnRefuse has f told, outside the lock, the hashes of each later refusal:
-// a pool drops them.
-func (r *Refusals) OnRefuse(f func([]common.Hash)) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.refused = f
-}
-
 // Refuse refuses hashes until the head passes last, the highest height
 // dropped, by RefusedBlocks; a later refusal never shortens a window.
 func (r *Refusals) Refuse(hashes []common.Hash, last uint64) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	for _, h := range hashes {
 		r.until[h] = max(r.until[h], last+RefusedBlocks)
 	}
-	refused := r.refused
-	r.mu.Unlock()
-	if refused != nil {
-		refused(hashes)
-	}
+}
+
+// Advance moves the head Refused answers on.
+func (r *Refusals) Advance(head uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.head = head
 }
 
 // Refuses reports whether hash is refused in a block on head, dropping the
@@ -70,7 +63,6 @@ func (r *Refusals) Refuse(hashes []common.Hash, last uint64) {
 func (r *Refusals) Refuses(hash common.Hash, head uint64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.head = head
 	for h, until := range r.until {
 		if until <= head {
 			delete(r.until, h)
@@ -80,8 +72,7 @@ func (r *Refusals) Refuses(hash common.Hash, head uint64) bool {
 	return ok
 }
 
-// Refused reports whether hash is refused on the head of the latest
-// Refuses, which the node's block building advances.
+// Refused reports whether hash is refused in a block on the chain's head.
 func (r *Refusals) Refused(hash common.Hash) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
