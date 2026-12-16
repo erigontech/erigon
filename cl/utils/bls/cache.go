@@ -13,18 +13,3 @@ var (
 func SetEnabledCaching(caching bool) {
 	enabledCache = caching
 }
-
-func loadAffineIntoCache(key []byte, affine *blst.P1Affine) {
-	if !enabledCache {
-		return
-	}
-	pkCache.Store([publicKeyLength]byte(key), affine)
-}
-
-func getAffineFromCache(key []byte) *blst.P1Affine {
-	if !enabledCache {
-		return nil
-	}
-	v, _ := pkCache.Load([publicKeyLength]byte(key))
-	return v
-}
