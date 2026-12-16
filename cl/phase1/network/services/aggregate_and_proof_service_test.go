@@ -641,6 +641,38 @@ func TestAggregateAndProofAlreadySeenBeforeTargetShuffling(t *testing.T) {
 	require.Zero(t, targetCalls)
 }
 
+func TestAggregateAndProofImmediateRetryBeforeTargetShuffling(t *testing.T) {
+	aggregate, s := getAggregateAndProofAndState()
+	service, syncedDataManager, fc := setupAggregateAndProofTest(t)
+	require.NoError(t, syncedDataManager.OnHeadState(s))
+	data := aggregate.SignedAggregateAndProof.Message.Aggregate.Data
+	headCommittee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
+	require.NoError(t, err)
+	targetCommittee := targetCommitteeOutsideHead(t, s, headCommittee, 2)
+	prepareTargetShufflingAggregate(t, s, fc, aggregate, targetCommittee, true)
+	targetCalls := 0
+	targetCommitteeFn := fc.TargetBeaconCommitteeFn
+	fc.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error) {
+		targetCalls++
+		return targetCommitteeFn(target, slot, committeeIndex, claimBuild)
+	}
+	aggregatorIndex := uint64(targetCommittee[0])
+	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = aggregatorIndex
+	aggregate.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
+	aggregate.ImmediateProcess = true
+	aggregateRoot, err := aggregate.SignedAggregateAndProof.HashSSZ()
+	require.NoError(t, err)
+	service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
+		epoch: data.Target.Epoch,
+		index: aggregatorIndex,
+	}, aggregateRoot)
+
+	err = service.ProcessMessage(context.Background(), nil, aggregate)
+	require.ErrorIs(t, err, ErrIgnore)
+	require.ErrorIs(t, err, ErrAggregatorAlreadySeen)
+	require.Zero(t, targetCalls)
+}
+
 func TestAggregateAndProofImmediateRetryChecksGloasPayload(t *testing.T) {
 	saveSignatureGlobals(t)
 	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
