@@ -165,18 +165,16 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 		SendingPeer: msg.Receiver,
 		Claim: func() error {
 			if msg.ImmediateVerification {
-				s.immediateMu.Lock()
-			}
-			if msg.ImmediateVerification {
 				if s.seen.claim(change.ValidatorIndex) {
 					return nil
 				}
-				if !s.seen.isPending(change.ValidatorIndex) && !s.hasPooledChange(change.ValidatorIndex) {
-					restore = true
-					return nil
+				if s.seen.isPending(change.ValidatorIndex) ||
+					s.operationsPool.BLSToExecutionChangesPool.Has(msg.SignedBLSToExecutionChange.Signature) ||
+					!s.seen.signatureMatches(change.ValidatorIndex, msg.SignedBLSToExecutionChange.Signature) {
+					return ErrIgnore
 				}
-				s.immediateMu.Unlock()
-				return ErrIgnore
+				restore = true
+				return nil
 			}
 			if !s.seen.claimPending(change.ValidatorIndex) {
 				return ErrIgnore
@@ -185,35 +183,30 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 		},
 	}
 	if msg.ImmediateVerification {
+		s.immediateMu.Lock()
+		defer s.immediateMu.Unlock()
 		return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, func() bool {
-			defer s.immediateMu.Unlock()
 			return s.storeVerifiedChange(msg.SignedBLSToExecutionChange, restore)
 		})
 	}
 	aggregateVerificationData.F = func() {
-		defer s.seen.releasePending(change.ValidatorIndex)
 		s.storeVerifiedChange(msg.SignedBLSToExecutionChange, false)
 	}
 	return s.batchSignatureVerifier.VerifyBlsToExecutionChange(ctx, aggregateVerificationData)
 }
 
-func (s *blsToExecutionChangeService) hasPooledChange(validatorIndex uint64) bool {
-	for _, change := range s.operationsPool.BLSToExecutionChangesPool.Raw() {
-		if change != nil && change.Message != nil && change.Message.ValidatorIndex == validatorIndex {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *blsToExecutionChangeService) storeVerifiedChange(change *cltypes.SignedBLSToExecutionChange, restore bool) bool {
+	var stored bool
 	if restore {
-		if !s.operationsPool.BLSToExecutionChangesPool.InsertAfterEviction(change.Signature, change) {
-			return false
-		}
-	} else if !s.operationsPool.BLSToExecutionChangesPool.Insert(change.Signature, change) {
+		stored = s.operationsPool.BLSToExecutionChangesPool.InsertAfterEviction(change.Signature, change)
+	} else {
+		stored = s.operationsPool.BLSToExecutionChangesPool.Insert(change.Signature, change)
+	}
+	if !stored {
+		s.seen.releasePending(change.Message.ValidatorIndex)
 		return false
 	}
+	s.seen.remember(change.Message.ValidatorIndex, change.Signature)
 	s.emitters.Operation().SendBlsToExecution(change)
 	return true
 }

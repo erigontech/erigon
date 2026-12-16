@@ -205,18 +205,16 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 		SendingPeer: msg.Receiver,
 		Claim: func() error {
 			if msg.ImmediateVerification {
-				s.immediateMu.Lock()
-			}
-			if msg.ImmediateVerification {
 				if s.seen.claim(voluntaryExit.ValidatorIndex) {
 					return nil
 				}
-				if !s.seen.isPending(voluntaryExit.ValidatorIndex) && !s.operationsPool.VoluntaryExitsPool.Has(voluntaryExit.ValidatorIndex) {
-					restore = true
-					return nil
+				if s.seen.isPending(voluntaryExit.ValidatorIndex) ||
+					s.operationsPool.VoluntaryExitsPool.Has(voluntaryExit.ValidatorIndex) ||
+					!s.seen.signatureMatches(voluntaryExit.ValidatorIndex, msg.SignedVoluntaryExit.Signature) {
+					return ErrIgnore
 				}
-				s.immediateMu.Unlock()
-				return ErrIgnore
+				restore = true
+				return nil
 			}
 			if !s.seen.claimPending(voluntaryExit.ValidatorIndex) {
 				return ErrIgnore
@@ -227,25 +225,29 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 
 	if !msg.ImmediateVerification {
 		aggregateVerificationData.F = func() {
-			defer s.seen.releasePending(voluntaryExit.ValidatorIndex)
 			s.storeVerifiedExit(msg.SignedVoluntaryExit, false)
 		}
 		return s.batchSignatureVerifier.VerifyVoluntaryExit(ctx, aggregateVerificationData)
 	}
+	s.immediateMu.Lock()
+	defer s.immediateMu.Unlock()
 	return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, func() bool {
-		defer s.immediateMu.Unlock()
 		return s.storeVerifiedExit(msg.SignedVoluntaryExit, restore)
 	})
 }
 
 func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit, restore bool) bool {
+	var stored bool
 	if restore {
-		if !s.operationsPool.VoluntaryExitsPool.InsertAfterEviction(exit.VoluntaryExit.ValidatorIndex, exit) {
-			return false
-		}
-	} else if !s.operationsPool.VoluntaryExitsPool.Insert(exit.VoluntaryExit.ValidatorIndex, exit) {
+		stored = s.operationsPool.VoluntaryExitsPool.InsertAfterEviction(exit.VoluntaryExit.ValidatorIndex, exit)
+	} else {
+		stored = s.operationsPool.VoluntaryExitsPool.Insert(exit.VoluntaryExit.ValidatorIndex, exit)
+	}
+	if !stored {
+		s.seen.releasePending(exit.VoluntaryExit.ValidatorIndex)
 		return false
 	}
+	s.seen.remember(exit.VoluntaryExit.ValidatorIndex, exit.Signature)
 	s.emitters.Operation().SendVoluntaryExit(exit)
 	return true
 }

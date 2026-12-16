@@ -81,14 +81,7 @@ func (o *OperationPool[K, T]) InsertAfterEviction(k K, operation T) bool {
 	if o.pool.Contains(k) {
 		return false
 	}
-	_, removed := o.recentlySeen.LoadAndDelete(k)
-	if !removed {
-		return o.insert(k, operation)
-	}
-	if o.pool.Contains(k) {
-		o.recentlySeen.Store(k, time.Now())
-		return false
-	}
+	o.recentlySeen.Delete(k)
 	return o.insert(k, operation)
 }
 

@@ -16,12 +16,18 @@
 
 package services
 
-import "sync"
+import (
+	"sync"
+
+	"github.com/erigontech/erigon/common"
+)
 
 type seenValidators struct {
-	mu      sync.RWMutex
-	bits    bitset
-	pending map[uint64]struct{}
+	mu            sync.RWMutex
+	bits          bitset
+	signatures    []common.Bytes96
+	signatureBits bitset
+	pending       map[uint64]struct{}
 }
 
 func (s *seenValidators) contains(index uint64) bool {
@@ -62,9 +68,19 @@ func (s *seenValidators) releasePending(index uint64) {
 	delete(s.pending, index)
 }
 
-func (s *seenValidators) claimOrErrIgnore(index uint64) error {
-	if !s.claim(index) {
-		return ErrIgnore
+func (s *seenValidators) remember(index uint64, signature common.Bytes96) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if index >= uint64(len(s.signatures)) {
+		s.signatures = append(s.signatures, make([]common.Bytes96, index+1-uint64(len(s.signatures)))...)
 	}
-	return nil
+	s.signatures[index] = signature
+	s.signatureBits.claim(index)
+	delete(s.pending, index)
+}
+
+func (s *seenValidators) signatureMatches(index uint64, signature common.Bytes96) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.signatureBits.contains(index) && s.signatures[index] == signature
 }

@@ -209,7 +209,7 @@ func TestBlsToExecutionChangeProcessMessage(t *testing.T) {
 			wantInPool: true,
 		},
 		{
-			name: "immediate verification restores a verified change for a seen validator",
+			name: "immediate verification ignores a change for a seen validator without a stored identity",
 			prepare: func(t *testing.T, testCtx *blsToExecutionChangeTestContext, st *state.CachingBeaconState, msg *SignedBLSToExecutionChangeForGossip) {
 				testCtx.service.(*blsToExecutionChangeService).seen.claim(validatorIndex)
 				st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(int(validatorIndex), matchingWithdrawalCredentials(testCtx.beaconCfg, msg.SignedBLSToExecutionChange.Message.From))
@@ -217,7 +217,7 @@ func TestBlsToExecutionChangeProcessMessage(t *testing.T) {
 				testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "ComputeSigningRoot", msg.SignedBLSToExecutionChange.Message, gomock.Any()).Return([32]byte{}, nil).Times(1)
 				testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(1)
 			},
-			wantInPool: true,
+			wantErr: ErrIgnore,
 		},
 	}
 
@@ -286,6 +286,9 @@ func TestBlsToExecutionChangeStoresSeenValidatorAfterPoolEviction(t *testing.T) 
 	testCtx, st := setupBLSToExecutionChangeTest(t)
 	service := testCtx.service.(*blsToExecutionChangeService)
 	msg := newSignedBLSToExecutionChangeForGossip(validatorIndex)
+	different := newSignedBLSToExecutionChangeForGossip(validatorIndex)
+	different.SignedBLSToExecutionChange.Message.To = common.Address{9}
+	different.SignedBLSToExecutionChange.Signature[0] = 9
 	st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(
 		int(validatorIndex),
 		matchingWithdrawalCredentials(testCtx.beaconCfg, msg.SignedBLSToExecutionChange.Message.From),
@@ -298,6 +301,12 @@ func TestBlsToExecutionChangeStoresSeenValidatorAfterPoolEviction(t *testing.T) 
 		msg.SignedBLSToExecutionChange.Message,
 		gomock.Any(),
 	).Return([32]byte{}, nil).Times(2)
+	testCtx.gomockCtrl.RecordCall(
+		testCtx.mockFuncs,
+		"ComputeSigningRoot",
+		different.SignedBLSToExecutionChange.Message,
+		gomock.Any(),
+	).Return([32]byte{}, nil).Times(1)
 
 	require.NoError(t, service.ProcessMessage(context.Background(), nil, msg))
 	for i := range uint64(10) {
@@ -305,6 +314,9 @@ func TestBlsToExecutionChangeStoresSeenValidatorAfterPoolEviction(t *testing.T) 
 		testCtx.operationsPool.BLSToExecutionChangesPool.Insert(key, &cltypes.SignedBLSToExecutionChange{Signature: key})
 	}
 	require.False(t, testCtx.operationsPool.BLSToExecutionChangesPool.Has(msg.SignedBLSToExecutionChange.Signature))
+
+	require.ErrorIs(t, service.ProcessMessage(context.Background(), nil, different), ErrIgnore)
+	require.False(t, testCtx.operationsPool.BLSToExecutionChangesPool.Has(different.SignedBLSToExecutionChange.Signature))
 
 	require.NoError(t, service.ProcessMessage(context.Background(), nil, msg))
 	require.True(t, testCtx.operationsPool.BLSToExecutionChangesPool.Has(msg.SignedBLSToExecutionChange.Signature))
@@ -494,7 +506,7 @@ func TestBlsToExecutionChangeOfASeenValidatorIsIgnoredAfterManyOtherChanges(t *t
 
 	require.NoError(t, service.ProcessMessage(context.Background(), nil, first))
 	for i := range uint64(16_384) {
-		require.NoError(t, service.seen.claimOrErrIgnore(validatorIndex+1+i))
+		require.True(t, service.seen.claim(validatorIndex+1+i))
 	}
 	require.Eventually(t, func() bool {
 		return testCtx.operationsPool.BLSToExecutionChangesPool.Has(first.SignedBLSToExecutionChange.Signature)

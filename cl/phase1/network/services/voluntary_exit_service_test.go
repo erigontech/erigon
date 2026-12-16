@@ -329,7 +329,7 @@ func (t *voluntaryExitTestSuite) TestSeenValidatorIsIgnoredAfterPoolPrune() {
 	t.Require().True(t.gomockCtrl.Satisfied())
 }
 
-func (t *voluntaryExitTestSuite) TestImmediateVerificationStoresVerifiedDuplicateAfterPoolEviction() {
+func (t *voluntaryExitTestSuite) TestImmediateVerificationRestoresOnlyAcceptedExitAfterPoolEviction() {
 	const validatorIndex = uint64(10)
 	curEpoch := uint64(100)
 	msg := &SignedVoluntaryExitForGossip{
@@ -344,12 +344,22 @@ func (t *voluntaryExitTestSuite) TestImmediateVerificationStoresVerifiedDuplicat
 	st.ValidatorSet().Set(int(validatorIndex), validator)
 	t.Require().NoError(t.syncedData.OnHeadState(st))
 	t.beaconCfg.FarFutureEpoch = validator.ExitEpoch()
-	t.gomockCtrl.RecordCall(t.mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(2)
+	t.gomockCtrl.RecordCall(t.mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(3)
+	different := &SignedVoluntaryExitForGossip{
+		SignedVoluntaryExit: &cltypes.SignedVoluntaryExit{
+			VoluntaryExit: &cltypes.VoluntaryExit{Epoch: 2, ValidatorIndex: validatorIndex},
+			Signature:     common.Bytes96{1},
+		},
+		ImmediateVerification: true,
+	}
 
 	t.Require().NoError(t.voluntaryExitService.ProcessMessage(context.Background(), nil, msg))
 	for i := range uint64(10) {
 		t.Require().True(t.operationsPool.VoluntaryExitsPool.Insert(validatorIndex+1+i, msg.SignedVoluntaryExit))
 	}
+	t.Require().False(t.operationsPool.VoluntaryExitsPool.Has(validatorIndex))
+
+	t.Require().ErrorIs(t.voluntaryExitService.ProcessMessage(context.Background(), nil, different), ErrIgnore)
 	t.Require().False(t.operationsPool.VoluntaryExitsPool.Has(validatorIndex))
 
 	t.Require().NoError(t.voluntaryExitService.ProcessMessage(context.Background(), nil, msg))
@@ -812,7 +822,7 @@ func (t *voluntaryExitTestSuite) TestExitOfASeenValidatorIsIgnoredAfterManyOther
 
 	t.Require().NoError(service.ProcessMessage(context.Background(), nil, exitAt(1)))
 	for i := range uint64(16_384) {
-		t.Require().NoError(service.seen.claimOrErrIgnore(validatorIndex + 1 + i))
+		t.Require().True(service.seen.claim(validatorIndex + 1 + i))
 	}
 	t.Require().Eventually(func() bool { return t.operationsPool.VoluntaryExitsPool.Has(validatorIndex) }, 5*time.Second, time.Millisecond)
 	t.Require().True(t.operationsPool.VoluntaryExitsPool.DeleteIfExist(validatorIndex))
