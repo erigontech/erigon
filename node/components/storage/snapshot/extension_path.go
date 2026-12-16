@@ -43,9 +43,16 @@ type Qualified struct {
 	Type string
 }
 
-// rcache is the receipt cache: a domain by layout, an optimization by what it
-// is for, so it travels as its own namespace rather than in core.
-var rcache = kv.RCacheDomain.String()
+// rcache and receipt are both receipt caches for RPC: domains by layout, and by
+// what they are for optimizations, so each travels as its own namespace rather
+// than in core. Execution writes them and never reads one back, and a node
+// holding neither answers by re-deriving. They are configured independently, so
+// they do not share a namespace; what relates them is one producer emitting
+// both.
+var (
+	rcache  = kv.RCacheDomain.String()
+	receipt = kv.ReceiptDomain.String()
+)
 
 // extensionNamespaces is where an extension's grouping is said. A token is a
 // flat literal - nothing in it marks where "logaddrs" divides - so the division
@@ -62,6 +69,27 @@ var extensionNamespaces = map[string]Qualified{
 	kv.FileTracesFromIdx: {Namespace: "traces", Type: "from"},
 	kv.FileTracesToIdx:   {Namespace: "traces", Type: "to"},
 	rcache:               {Namespace: rcache, Type: rcache},
+	receipt:              {Namespace: receipt, Type: receipt},
+}
+
+// coreNamespaces is what execution cannot succeed without. Core is not a layout:
+// a domain can be a cache and an index can be an execution input, so membership
+// is this set and not the shape of the file.
+var coreNamespaces = map[string]struct{}{
+	NamespaceDomains:   {},
+	NamespaceBlocks:    {},
+	NamespaceConsensus: {},
+}
+
+// spec:Lookup.Core
+// spec:Lookup.a_core_namespace_fails_rather_than_narrowing
+// spec:Lookup.only_an_optional_namespace_may_be_disabled
+//
+// Core reports whether execution needs this namespace. Everything else is
+// optional, however badly a node without it answers queries.
+func Core(ns string) bool {
+	_, ok := coreNamespaces[ns]
+	return ok
 }
 
 // Registration is what one type declares about itself. Type is set only where
@@ -160,6 +188,7 @@ var namespaceSources = validatedSources(map[string][]string{
 	"logs":           {NamespaceBlocks},
 	"traces":         {NamespaceBlocks},
 	rcache:           {NamespaceBlocks},
+	receipt:          {NamespaceBlocks},
 })
 
 // spec:Lookup.reachesSource

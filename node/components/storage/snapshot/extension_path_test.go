@@ -224,3 +224,33 @@ func TestACycleThroughABranchIsRefused(t *testing.T) {
 		validatedSources(map[string][]string{"a": {"b"}, "b": {"c"}, "c": {"b"}})
 	}, "a cycle below the namespace that reaches it")
 }
+
+// Execution produces receipts and never reads one back, and a node without them
+// answers by re-deriving, so they are a cache for RPC rather than core. They are
+// not rcache either: the two are configured independently, so one namespace
+// holding both would make half of it unexpressible. What relates them is the
+// producer that emits both, which groups by type and not by namespace.
+func TestReceiptAndRcacheAreSeparateOptionalNamespaces(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "receipt", QualifyType("receipt").Namespace)
+	require.Equal(t, rcache, QualifyType(rcache).Namespace)
+	require.NotEqual(t, NamespaceDomains, QualifyType("receipt").Namespace,
+		"a domain by layout is not core by layout")
+	require.Equal(t, "receipt", QualifyType("receiptHistory").Namespace,
+		"a history token follows the type it belongs to")
+}
+
+// Core is what execution cannot succeed without, which is testable rather than
+// declared. A namespace needed only to answer queries is optional however badly
+// a node without it serves them.
+func TestCoreIsWhatExecutionNeeds(t *testing.T) {
+	t.Parallel()
+	for _, ns := range []string{NamespaceDomains, NamespaceBlocks, NamespaceConsensus} {
+		require.True(t, Core(ns), "%q is required for execution", ns)
+	}
+	for _, ns := range []string{"receipt", rcache, "logs", "traces"} {
+		require.False(t, Core(ns), "%q is a cache or an index, not an execution input", ns)
+	}
+	require.False(t, Core("somethingnobodyregistered"),
+		"an unrecognised namespace is not core")
+}

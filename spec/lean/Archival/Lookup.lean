@@ -962,6 +962,46 @@ theorem a_source_reached_by_two_paths_still_reaches
     (hd : src d = []) : reachesSource src 3 a = true := by
   simp [reachesSource, habc, hbd, hcd, hd]
 
+/-! ### Core is what execution needs, and only the rest may be dropped
+
+    A namespace is core when execution cannot succeed without it, which is a
+    question about the node and not about the shape of the file: a domain by
+    layout can be a cache, and an index can be an execution input. The
+    distinction earns its keep at the point a range cannot be reproduced, where
+    one answer is open to an optional namespace and refused to a core one. -/
+
+/-- Whether execution needs this namespace. -/
+abbrev Core := Section -> Bool
+
+/-- What a node may do with a range it cannot reproduce. -/
+inductive Recourse where
+  /-- Stop: the node cannot execute without it. -/
+  | fail
+  /-- Drop the range and stop offering the namespace above the floor. -/
+  | disable
+  deriving DecidableEq, Repr
+
+/-- A namespace that cannot be reproduced over a range: core fails, optional
+    narrows. -/
+def recourse (core : Core) (ns : Section) : Recourse :=
+  if core ns then .fail else .disable
+
+/-- **A core namespace fails rather than narrowing.** Dropping what execution
+    needs would leave a node that cannot execute still claiming to be one, so
+    the bounded-availability exit is not open to it. -/
+theorem a_core_namespace_fails_rather_than_narrowing
+    (core : Core) (ns : Section) (hcore : core ns = true) :
+    recourse core ns = .fail := by
+  simp [recourse, hcore]
+
+/-- **Only an optional namespace may be disabled.** Turning a namespace off is a
+    statement that the node still works without it, which is exactly what being
+    optional means. -/
+theorem only_an_optional_namespace_may_be_disabled
+    (core : Core) (ns : Section) (hopt : core ns = false) :
+    recourse core ns = .disable := by
+  simp [recourse, hopt]
+
 /-! ### A window bounds an offer, not the chain
 
     An auxiliary holding is a bounded availability guarantee: the same coverage
