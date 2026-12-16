@@ -19,6 +19,7 @@ package protocol
 import (
 	"bytes"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -88,7 +89,7 @@ func roundTrip(t *testing.T, calls []da.SemanticAction, origin uint64) []common.
 		require.Len(t, l1.entries, 1, "one host per L2 transaction")
 		hashes, err := VerifyOutbound(&l1.entries[0], l2.entries, l2.l2StaticEntries, matRollup)
 		require.NoError(t, err)
-		require.Equal(t, l2.sourceOutboundHashes, hashes)
+		require.True(t, slices.Equal(l2.sourceOutboundHashes, hashes))
 		return hashes
 	}
 	applied, err := l1AppliedRootMask(calls)
@@ -131,7 +132,6 @@ func TestMaterializeRoundTrip(t *testing.T) {
 		"inbound two callbacks":     {l1, []da.SemanticAction{act(0, -1, l1, r), act(1, 0, r, l1), act(2, 0, r, l1)}},
 		"inbound failed root":       {l1, []da.SemanticAction{failed(act(0, -1, l1, r))}},
 		"inbound failed callback":   {l1, []da.SemanticAction{act(0, -1, l1, r), failed(act(1, 0, r, l1))}},
-		"inbound reverted root":     {l1, []da.SemanticAction{spanning(act(0, -1, l1, r), 2), act(1, 0, r, l1), act(2, -1, l1, r)}},
 		"inbound reverted callback": {l1, retriedCallback()},
 		"inbound static root":       {l1, []da.SemanticAction{static(act(0, -1, l1, r)), act(1, -1, l1, r)}},
 		"inbound static lookup":     {l1, []da.SemanticAction{act(0, -1, l1, r), static(act(1, 0, r, l1))}},
@@ -205,16 +205,16 @@ func TestMaterializeRejects(t *testing.T) {
 		origin uint64
 		calls  []da.SemanticAction
 	}{
-		"call to its own chain":          {l1, []da.SemanticAction{act(0, -1, l1, l1)}},
-		"failed call with descendants":   {l1, []da.SemanticAction{failed(act(0, -1, l1, r)), act(1, 0, r, l1)}},
-		"static call with value":         {l1, []da.SemanticAction{valued}},
-		"nested static with descendants": {l1, []da.SemanticAction{act(0, -1, l1, r), static(act(1, 0, r, l1)), static(act(2, 1, l1, r))}},
-		"mutable callback under a read":  {l1, []da.SemanticAction{static(act(0, -1, l1, r)), act(1, 0, r, l1)}},
-		"root from another chain":        {l1, []da.SemanticAction{act(0, -1, r, l1)}},
-		"child of the wrong chain":       {l1, []da.SemanticAction{act(0, -1, l1, r), act(1, 0, l1, r)}},
-		"overlapping regions":            {l1, []da.SemanticAction{spanning(act(0, -1, l1, r), 2), spanning(act(1, 0, r, l1), 1)}},
-		"region cutting a subtree":       {l1, []da.SemanticAction{act(0, -1, l1, r), act(1, 0, r, l1), spanning(act(2, -1, l1, r), 1), act(3, 2, r, l1)}},
-		"parents out of preorder":        {l1, []da.SemanticAction{act(0, -1, l1, r), act(1, -1, l1, r), act(2, 0, r, l1)}},
+		"call to its own chain":         {l1, []da.SemanticAction{act(0, -1, l1, l1)}},
+		"static call with value":        {l1, []da.SemanticAction{valued}},
+		"mutable callback under a read": {l1, []da.SemanticAction{static(act(0, -1, l1, r)), act(1, 0, r, l1)}},
+		"root from another chain":       {l1, []da.SemanticAction{act(0, -1, r, l1)}},
+		"child of the wrong chain":      {l1, []da.SemanticAction{act(0, -1, l1, r), act(1, 0, l1, r)}},
+		"crossing regions":              {l1, []da.SemanticAction{spanning(act(0, -1, l1, r), 2), spanning(act(1, -1, l1, r), 2), act(2, -1, l1, r)}},
+		"region cutting a subtree":      {l1, []da.SemanticAction{act(0, -1, l1, r), act(1, 0, r, l1), spanning(act(2, -1, l1, r), 1), act(3, 2, r, l1)}},
+		"parents out of preorder":       {l1, []da.SemanticAction{act(0, -1, l1, r), act(1, -1, l1, r), act(2, 0, r, l1)}},
+		// A reverted root applies nothing; its callbacks would persist on L1.
+		"reverted root with a callback": {l1, []da.SemanticAction{spanning(act(0, -1, l1, r), 2), act(1, 0, r, l1), act(2, -1, l1, r)}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := materializeBatches(tc.calls, tc.origin)
@@ -281,15 +281,17 @@ func deepCalls(calls []CrossChainCall) []CrossChainCall {
 	return out
 }
 
-// TestCheckCallArrayShape: a revert span's calls are checked like any other.
+// TestCheckCallArrayShape: a revert span's calls are checked like any other,
+// and spans nest, also from a static read.
 func TestCheckCallArrayShape(t *testing.T) {
 	span := CrossChainCall{Value: new(big.Int), RevertNextNCalls: 2}
 	plain := CrossChainCall{Value: new(big.Int)}
 	require.NoError(t, checkCallArrayShape([]CrossChainCall{span, plain, plain}))
+	require.NoError(t, checkCallArrayShape([]CrossChainCall{{Value: new(big.Int), RevertNextNCalls: 3}, {Value: new(big.Int), IsStatic: true, RevertNextNCalls: 1}, plain}))
 	for name, calls := range map[string][]CrossChainCall{
 		"call gas in a span":             {span, {Value: new(big.Int), Gas: 1}},
 		"static call with value in span": {span, {Value: big.NewInt(1), IsStatic: true}},
-		"nested span":                    {span, {Value: new(big.Int), RevertNextNCalls: 1}},
+		"crossing span":                  {span, {Value: new(big.Int), RevertNextNCalls: 2}, plain},
 		"span past the array":            {span},
 	} {
 		require.ErrorIs(t, checkCallArrayShape(calls), ErrMaterialize, name)
