@@ -703,9 +703,10 @@ func (api *BaseAPI) buildAccessedState(
 		ibs.SetTxContext(blockNum, txIndex)
 
 		_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
-		// A user tx that accesses the system address via an opcode keeps it in the
-		// witness; the per-tx access set captures this even on state-cache hits.
-		if ibs.AccessedAddr(params.SystemAddress) {
+		// A tx sent by the system address, or one that accesses it via an opcode,
+		// keeps it in the witness; the per-tx access set captures the latter even
+		// on state-cache hits.
+		if msg.From() == params.SystemAddress || ibs.AccessedAddr(params.SystemAddress) {
 			recordingState.MarkSystemAddrAccessed()
 		}
 		if err != nil {

@@ -17,11 +17,10 @@
 package deriver
 
 import (
-	"bytes"
 	"sync"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -70,13 +69,9 @@ func (r *Refusals) Refuses(hash common.Hash, head uint64) bool {
 func CrossChainUserTxs(txs []types.Transaction) []common.Hash {
 	var out []common.Hash
 	for i := 1; i < len(txs); i++ {
-		if txs[i].Type() != protocol.SystemTxType && loads(txs[i-1]) {
+		if !systemtx.IsSystem(txs[i]) && systemtx.Loads(txs[i-1]) {
 			out = append(out, txs[i].Hash())
 		}
 	}
 	return out
-}
-
-func loads(tx types.Transaction) bool {
-	return tx.Type() == protocol.SystemTxType && bytes.HasPrefix(tx.GetData(), protocol.LoadExecutionTableSelector[:])
 }

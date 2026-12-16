@@ -83,6 +83,7 @@ func TestTimingRejected(t *testing.T) {
 		"zero L2":                 {timing(12_000, 0, 4_000, 100), "positive"},
 		"zero proof":              {timing(12_000, 2_000, 0, 100), "positive"},
 		"K past MaxCatchup":       {timing(600_000, 1_000, 1_000, 100), "K = 600"},
+		"negative compose time":   {sequencer.Timing{L1: 12 * time.Second, L2: 2 * time.Second, Proof: time.Second, ComposeTime: -1}, "negative"},
 	} {
 		err := tc.t.Validate()
 		require.ErrorIs(t, err, sequencer.ErrTiming, name)
@@ -93,8 +94,10 @@ func TestTimingRejected(t *testing.T) {
 // TestTimingSyncComposeTime: on 5 s L1 and 1 s L2 blocks with a 2.5 s
 // proof, the slack decides the time from the Sync trigger to the compose
 // deadline: 1300 ms leaves none, 1201 ms leaves 99 ms, under the 100 ms a
-// rich Sync ticket needs; 1200 ms leaves 100 ms and 900 ms 400 ms. Ported
-// from eez-rollup0 crates/eez-compose-rpc/src/sync_tests.rs at 4e99732.
+// rich Sync ticket needs, and no compose time fits; 1200 ms leaves 100 ms
+// and 900 ms 400 ms. A compose time turns a refused timing into an accepted
+// one. Ported from eez-rollup0 crates/eez-compose-rpc/src/sync_tests.rs at
+// d15778b.
 func TestTimingSyncComposeTime(t *testing.T) {
 	for _, tc := range []struct {
 		slack int
@@ -115,9 +118,62 @@ func TestTimingSyncComposeTime(t *testing.T) {
 			continue
 		}
 		require.ErrorIs(t, err, sequencer.ErrTiming, "slack %d", tc.slack)
-		require.ErrorContains(t, err, "such as 3.7s", "slack %d", tc.slack)
+		require.ErrorContains(t, err, "no compose time fits", "slack %d", tc.slack)
 	}
 	require.Equal(t, 300*time.Millisecond, mainnet().SyncComposeTime())
+
+	tm := timing(12_000, 2_000, 3_900, 100)
+	require.ErrorContains(t, tm.CheckSyncComposeTime(), "set the compose time to at least 300ms")
+	tm.ComposeTime = 300 * time.Millisecond
+	require.NoError(t, tm.CheckSyncComposeTime())
+	require.Equal(t, 1800*time.Millisecond, tm.SyncComposeTime())
+}
+
+// TestTimingTicketTimeout: a ticket timeout over the Sync block's compose
+// time less 100 ms is reported with the compose time that clears it, or
+// none when no compose time fits.
+func TestTimingTicketTimeout(t *testing.T) {
+	require.NoError(t, mainnet().CheckTicketTimeout(200*time.Millisecond))
+	err := mainnet().CheckTicketTimeout(500 * time.Millisecond)
+	require.ErrorIs(t, err, sequencer.ErrTiming)
+	require.ErrorContains(t, err, "lower the ticket timeout, or set the compose time to at least 800ms")
+	cleared := mainnet()
+	cleared.ComposeTime = 800 * time.Millisecond
+	require.NoError(t, cleared.CheckTicketTimeout(500*time.Millisecond))
+
+	tight := timing(5_000, 1_000, 2_500, 900)
+	require.Equal(t, 400*time.Millisecond, tight.SyncComposeTime())
+	require.NoError(t, tight.CheckTicketTimeout(300*time.Millisecond))
+	require.ErrorContains(t, tight.CheckTicketTimeout(500*time.Millisecond), "no compose time fits: lower the ticket timeout, the proof time or the slack")
+}
+
+// TestTimingComposeTime: a compose time counts with the proof and the slack
+// in the layout, and each timing's window runs from its trigger to the proof
+// start. A sum with no room for a Future block is refused; a trigger at the
+// proof start is not. Ported from eez-rollup0 crates/eez-timing/src/timing.rs
+// at d15778b.
+func TestTimingComposeTime(t *testing.T) {
+	far := timing(12_000, 2_000, 1_500, 500)
+	far.ComposeTime = 5 * time.Second
+	require.NoError(t, far.Validate())
+	require.Equal(t, []any{uint64(3), uint64(2), 4 * time.Second}, []any{far.Future(), far.Live(), far.ProofWindowOpen()})
+	for _, tc := range []struct {
+		t      sequencer.Timing
+		window time.Duration
+	}{
+		{mainnet(), 500 * time.Millisecond},
+		{chiadoFast(), 100 * time.Millisecond},
+		{chiadoSlow(), 400 * time.Millisecond},
+		{far, 6 * time.Second},
+	} {
+		require.Equal(t, tc.window, tc.t.ComposeWindow(), "%+v", tc.t)
+	}
+	tooLong := mainnet()
+	tooLong.ComposeTime = 5 * time.Second
+	require.ErrorContains(t, tooLong.Validate(), "compose time 5s")
+	atTheProofStart := timing(12_000, 2_000, 1_900, 100)
+	require.NoError(t, atTheProofStart.Validate())
+	require.Zero(t, atTheProofStart.ComposeWindow())
 }
 
 // TestTimingShare: three blocks and the Sync block's two shares split the

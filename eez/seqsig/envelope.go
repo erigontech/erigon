@@ -166,7 +166,7 @@ func blockTx(tx types.Transaction) bool {
 	switch tx.Type() {
 	case types.LegacyTxType, types.AccessListTxType, types.DynamicFeeTxType, types.BlobTxType, types.SetCodeTxType:
 		return true
-	case protocol.SystemTxType:
+	case protocol.NativeTxType:
 		to := tx.GetTo()
 		return to != nil && *to == protocol.EEZL2Address
 	}

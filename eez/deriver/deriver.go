@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -226,6 +225,26 @@ func (d *Deriver) OnFinalized(ctx context.Context, l1Finalized uint64) error {
 	return d.forkChoice(ctx)
 }
 
+// Settles reports whether the index holds a settlement in the L1 blocks up
+// to l1Block.
+func (d *Deriver) Settles(l1Block uint64) bool {
+	_, ok := d.index.SettledAt(l1Block)
+	return ok
+}
+
+// RaiseFinalized finalizes L2 block n, which L1's finalized state names,
+// bounded by the safe block; it never lowers the finalized block. A restart
+// seeded above L1's finalized block needs it: the index holds no settlement
+// at or below that block for OnFinalized to find.
+func (d *Deriver) RaiseFinalized(ctx context.Context, n uint64) error {
+	if n = min(n, d.safe); n <= d.finalized {
+		return nil
+	}
+	d.finalized = n
+	d.logger.Info("[eez] finalized raised to L1's finalized root", "event", "eez.deriver.finalized.restored", "l2Finalized", n)
+	return d.forkChoice(ctx)
+}
+
 // OnReorg drops the settlements of L1 blocks above ancestor and moves the
 // head and safe block back to the block the remaining ones settled. It
 // returns ErrResumeReorged, with no settlement left, when the reorg drops
@@ -331,23 +350,17 @@ func (d *Deriver) reconcileBatch(ctx context.Context, b *l1.ScannedBatch, p *Pay
 // reconcileBlocks rebuilds the range r from the payload and returns the
 // hash of the Sync block it built, zero when it built none.
 func (d *Deriver) reconcileBlocks(ctx context.Context, b *l1.ScannedBatch, p *Payload, r Range) (common.Hash, error) {
-	// User transactions cannot come from the system address, so its nonce
-	// before the range is its nonce before the Sync block.
-	nonce, err := d.chain.Nonce(ctx, r.From-1, protocol.SystemAddress)
-	if err != nil {
-		return common.Hash{}, err
-	}
-	sb, err := BuildSyncBlock(p, &b.Settlement, d.sync, nonce)
+	sb, err := BuildSyncBlock(p, &b.Settlement, d.sync, b.L1Parent)
 	if errors.Is(err, ErrSyncBlock) {
 		return common.Hash{}, d.diverged(b, r.To, "%w", err)
 	}
 	if err != nil {
 		return common.Hash{}, err
 	}
-	if len(p.Actions) > 0 {
-		d.logger.Debug("[eez] Sync block built", "event", "eez.deriver.reconcile.sync_block_built", "l2Block", r.To, "txs", len(sb.Txs), "nonce", nonce)
-		if effects := effectsApplied(&b.Settlement); effects < len(p.Actions) {
-			d.logger.Info("[eez] L1 applied part of a batch", "event", "eez.deriver.reconcile.partial_consumption", "tx", b.TxHash.TerminalString(), "actions", len(p.Actions), "applied", effects)
+	if len(p.Brackets) > 0 {
+		d.logger.Debug("[eez] Sync block built", "event", "eez.deriver.reconcile.sync_block_built", "l2Block", r.To, "txs", len(sb.Txs), "l1Parent", b.L1Parent)
+		if effects := effectsApplied(&b.Settlement); effects < len(p.Brackets) {
+			d.logger.Info("[eez] L1 applied part of a batch", "event", "eez.deriver.reconcile.partial_consumption", "tx", b.TxHash.TerminalString(), "brackets", len(p.Brackets), "applied", effects)
 		}
 	}
 	parent, err := d.header(ctx, r.From-1)
@@ -368,7 +381,10 @@ func (d *Deriver) reconcileBlocks(ctx context.Context, b *l1.ScannedBatch, p *Pa
 		if err != nil {
 			return common.Hash{}, err
 		}
-		txs, replay := ResumeTxs(existing.Hash(), b.Settlement.FinalState, existingTxs, sb.Txs)
+		txs, replay, err := ResumeNativeTxs(existing.Hash(), &b.Settlement, existingTxs, sb.Txs)
+		if err != nil {
+			return common.Hash{}, d.diverged(b, r.From, "resumed batch: %w", err)
+		}
 		d.logger.Info("[eez] resumed batch appends to a Sync block", "event", "eez.deriver.resumed.placement", "l2Block", r.From, "tx", b.TxHash.TerminalString(), "replay", replay)
 		if replay {
 			d.logger.Info("[eez] rebuilding a Sync block", "event", "eez.deriver.resumed.appended", "l2Block", r.From, "txs", len(txs), "appended", len(sb.Txs))
@@ -433,7 +449,9 @@ func (d *Deriver) rangeDerived(ctx context.Context, r Range, parent *types.Heade
 }
 
 // localBlock returns the header of the local block at in.Number when it is
-// the block of inputs in and transactions txs.
+// the block of inputs in and transactions txs. Native transactions match up
+// to their gas limits: txs carry the cap, the local block what execution
+// bound them to.
 func (d *Deriver) localBlock(ctx context.Context, in HeaderInputs, txs [][]byte) (*types.Header, error) {
 	b, err := d.chain.BlockByNumber(ctx, in.Number)
 	if err != nil || b == nil || !in.Matches(b.Header()) || len(b.Transactions()) != len(txs) {
@@ -443,8 +461,10 @@ func (d *Deriver) localBlock(ctx context.Context, in HeaderInputs, txs [][]byte)
 	if err != nil {
 		return nil, err
 	}
-	if !slices.EqualFunc(local, txs, bytes.Equal) {
-		return nil, nil
+	for i := range local {
+		if same, err := protocol.SameUpToNativeGas(local[i], txs[i]); err != nil || !same {
+			return nil, err
+		}
 	}
 	return b.Header(), nil
 }

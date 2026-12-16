@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove"
 	"github.com/erigontech/erigon/eez/sequencer"
+	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -115,8 +116,10 @@ func (c *Composer) Dispose(d *composepb.Dispose) { c.local.Dispose(d) }
 // effects is a Sync block's composition: the held transactions it settles,
 // their deliveries and its transactions.
 type effects struct {
-	held       []*Held
-	outbound   []protocol.ExecutionEntry
+	held []*Held
+	// outbound are the outbound groups, one per user transaction, an entry
+	// per sibling call.
+	outbound   [][]protocol.ExecutionEntry
 	deliveries []*Delivery
 	// owners are the held transactions the deliveries are made for, one
 	// per delivery.
@@ -577,7 +580,7 @@ func (s *Settlement) stageEffects(ctx context.Context, e *emission) error {
 	if block.Hash() != re.block.Hash() {
 		return fmt.Errorf("block %d is not the imported one", e.sync)
 	}
-	candidates, err := Candidates(s.cfg.L2Config, s.cfg.Engine, block, &stateless.Witness{State: w.State, Codes: w.Codes, Headers: w.Headers}, PairEnds(block.Transactions()))
+	candidates, err := Candidates(s.cfg.L2Config, s.cfg.Engine, block, &stateless.Witness{State: w.State, Codes: w.Codes, Headers: w.Headers}, systemtx.GroupEnds(block.Transactions()))
 	if errors.Is(err, ErrFailedEffect) {
 		return &unbuildable{err}
 	}

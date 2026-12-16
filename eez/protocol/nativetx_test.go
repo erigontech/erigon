@@ -169,13 +169,14 @@ func TestNativeTxRejects(t *testing.T) {
 	require.NoError(t, err)
 
 	for name, tx := range map[string]NativeTx{
-		"rollup0 EEZL2":  {ChainID: 1, To: EEZL2Address},
 		"gas above cap":  {ChainID: 1, GasLimit: NativeTxGasCap + 1, To: RollupXEEZL2Address},
 		"other contract": {ChainID: 1, To: HistoryAddress},
 	} {
 		_, err := tx.MarshalBinary()
 		require.ErrorIs(t, err, ErrNativeTx, name)
 	}
+	_, err = (&NativeTx{ChainID: 1, To: EEZL2Address}).MarshalBinary()
+	require.NoError(t, err, "rollup0's EEZL2")
 	for name, b := range map[string][]byte{
 		"empty":          nil,
 		"type 0x76":      append([]byte{SystemTxType}, enc[1:]...),
@@ -211,4 +212,33 @@ func TestHistoryTxRejects(t *testing.T) {
 	enc := append([]byte{HistoryTxType}, mustRLP(t, &historyTxRLP{Version: 2, ChainID: 1, Blocks: []HistoryBlock{block(1)}})...)
 	_, err := DecodeHistoryTx(enc)
 	require.ErrorIs(t, err, ErrHistoryTx)
+}
+
+// TestSameUpToNativeGas: native transactions compare without their gas
+// limits; any other difference, or another type, is a difference.
+func TestSameUpToNativeGas(t *testing.T) {
+	enc := func(tx NativeTx) []byte {
+		b, err := tx.MarshalBinary()
+		require.NoError(t, err)
+		return b
+	}
+	a := NativeTx{ChainID: 1, SourceHash: common.Hash{1}, GasLimit: NativeTxGasCap, To: EEZL2Address, Input: []byte{1}}
+	b := a
+	b.GasLimit = 21_000
+	c := a
+	c.SourceHash = common.Hash{2}
+	for _, tc := range []struct {
+		x, y []byte
+		same bool
+	}{
+		{enc(a), enc(b), true},
+		{enc(a), enc(c), false},
+		{[]byte{2, 1}, []byte{2, 1}, true},
+		{[]byte{2, 1}, []byte{2, 2}, false},
+		{enc(a), []byte{2, 1}, false},
+	} {
+		same, err := SameUpToNativeGas(tc.x, tc.y)
+		require.NoError(t, err)
+		require.Equal(t, tc.same, same)
+	}
 }

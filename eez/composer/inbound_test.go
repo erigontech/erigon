@@ -28,7 +28,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/internal/stateless"
 	"github.com/erigontech/erigon/eez/internal/testfixtures"
@@ -38,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/rlp"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -55,36 +55,47 @@ type syncWindow struct {
 	batch   *protocol.ProofSystemBatch
 }
 
+// lastBlock returns recorded window name, its chain config, and its last
+// block with that block's witness.
+func lastBlock(t *testing.T, name string) (*testfixtures.Window, *chain.Config, *types.Block, *stateless.Witness) {
+	t.Helper()
+	fw, err := testfixtures.LoadWindow(name)
+	require.NoError(t, err)
+	cfg := new(chain.Config)
+	require.NoError(t, json.Unmarshal(fw.ChainConfig, cfg))
+	last := fw.Blocks[len(fw.Blocks)-1]
+	block := new(types.Block)
+	require.NoError(t, rlp.DecodeBytes(last.RLP, block))
+	return fw, cfg, block, &stateless.Witness{State: plain(last.Witness.State), Codes: plain(last.Witness.Codes), Headers: plain(last.Witness.Headers)}
+}
+
 func loadSyncWindow(t *testing.T) *syncWindow {
 	t.Helper()
 	systemtx.Register()
-	fw, err := testfixtures.LoadWindow("captured-devnet-window-468")
-	require.NoError(t, err)
-	w := &syncWindow{config: new(chain.Config)}
-	require.NoError(t, json.Unmarshal(fw.ChainConfig, w.config))
-	last := fw.Blocks[len(fw.Blocks)-1]
-	w.sync = new(types.Block)
-	require.NoError(t, rlp.DecodeBytes(last.RLP, w.sync))
+	fw, cfg, sync, witness := lastBlock(t, "native-devnet-mixed-210")
+	w := &syncWindow{config: cfg, sync: sync, witness: witness}
 	w.config.L2 = &config.L2Config{RollupID: 1, L1ChainID: 7331, Registry: common.HexToAddress("0x01"), BlockInterval: 2, L1BlockTime: 12, BlockGasLimit: w.sync.GasLimit()}
+	var err error
 	w.engine, err = eezrules.New(w.config)
 	require.NoError(t, err)
-	plain := func(in []hexutil.Bytes) [][]byte {
-		out := make([][]byte, len(in))
-		for i, b := range in {
-			out[i] = b
-		}
-		return out
-	}
-	witness := &stateless.Witness{State: plain(last.Witness.State), Codes: plain(last.Witness.Codes), Headers: plain(last.Witness.Headers)}
 	reader, headers, blockHash, err := stateless.PreState(w.config, w.sync, witness)
 	require.NoError(t, err)
 	w.pre = PreState{Reader: reader, Headers: headers, BlockHash: blockHash}
 	w.exec, err = stateless.Execute(w.config, w.engine, w.sync, witness)
 	require.NoError(t, err)
-	w.witness = witness
 	w.batch, err = protocol.DecodePostAndVerifyBatch(fw.PostBatch)
 	require.NoError(t, err)
 	return w
+}
+
+// preStateOf returns the pre-state of the last block of recorded window
+// name, without executing it.
+func preStateOf(t *testing.T, name string) state.StateReader {
+	t.Helper()
+	_, cfg, block, witness := lastBlock(t, name)
+	reader, _, _, err := stateless.PreState(cfg, block, witness)
+	require.NoError(t, err)
+	return reader
 }
 
 func (w *syncWindow) ctx() protocol.SyncTxContext {
@@ -137,9 +148,9 @@ func recordedDelivery(t *testing.T, w *syncWindow) ([]byte, *Call, []byte) {
 	txs := w.sync.Transactions()
 	var buf bytes.Buffer
 	require.NoError(t, txs[4].MarshalBinary(&buf))
-	sys, err := protocol.DecodeSystemTx(buf.Bytes())
+	native, err := protocol.DecodeNativeTx(buf.Bytes())
 	require.NoError(t, err)
-	table, err := protocol.DecodeExecuteIncomingCrossChainCall(sys.Input)
+	table, err := protocol.DecodeExecuteIncomingCrossChainCall(native.Input)
 	require.NoError(t, err)
 	require.Len(t, table.Entries, 1)
 	e := table.Entries[0]
@@ -162,7 +173,8 @@ func TestDeliveriesProbeTheTarget(t *testing.T) {
 		_, err := d.Apply(tx, nil)
 		require.NoError(t, err)
 	}
-	ds, err := NewDeliveries(w.ctx(), d)
+	// The delivery is the third group, after the window's two outbound ones.
+	ds, err := NewDeliveries(w.ctx(), l1Parent.Hash, 2, d)
 	require.NoError(t, err)
 	out, err := ds.Dispatch(call)
 	require.NoError(t, err)
@@ -193,7 +205,7 @@ func TestDeliveriesRefuse(t *testing.T) {
 		{"a reverting target", func(c *Call) { c.Data = []byte{0xde, 0xad, 0xbe, 0xef}; c.Value = uint256.Int{} }, "reverted"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			ds, err := NewDeliveries(w.ctx(), d)
+			ds, err := NewDeliveries(w.ctx(), common.Hash{}, 0, d)
 			require.NoError(t, err)
 			bad := *call
 			c.shape(&bad)
@@ -264,7 +276,7 @@ func TestDeliveriesTakeAFailedReadForTransient(t *testing.T) {
 		_, err := d.Apply(tx, nil)
 		require.NoError(t, err)
 	}
-	ds, err := NewDeliveries(w.ctx(), d)
+	ds, err := NewDeliveries(w.ctx(), common.Hash{}, 0, d)
 	require.NoError(t, err)
 	r.armed = true
 	_, err = ds.Dispatch(call)
@@ -291,7 +303,7 @@ func TestDeliveriesRefuseATargetAnsweringOtherwise(t *testing.T) {
 		_, err := d.Apply(tx, nil)
 		require.NoError(t, err)
 	}
-	ds, err := NewDeliveries(w.ctx(), d)
+	ds, err := NewDeliveries(w.ctx(), common.Hash{}, 0, d)
 	require.NoError(t, err)
 	c := *call
 	c.Target = gasEcho
@@ -347,7 +359,7 @@ func TestDeliveriesStopOnCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	d.ctx = ctx
-	ds, err := NewDeliveries(w.ctx(), d)
+	ds, err := NewDeliveries(w.ctx(), common.Hash{}, 0, d)
 	require.NoError(t, err)
 	_, err = ds.Dispatch(call)
 	require.ErrorIs(t, err, context.Canceled)

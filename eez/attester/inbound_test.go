@@ -46,7 +46,7 @@ func (r *request) inboundGates() ([]*protocol.IncomingCall, error) {
 }
 
 func TestInboundAuthorizesRecordedDeliveries(t *testing.T) {
-	for name, n := range map[string]int{"captured-devnet-window-468": 1, "captured-devnet-inbound-624": 1, "captured-devnet-mixed-774": 4, "captured-devnet-outbound-678": 0} {
+	for name, n := range map[string]int{"native-devnet-inbound-204": 3, "native-devnet-mixed-210": 1, "native-devnet-outbound-216": 0} {
 		t.Run(name, func(t *testing.T) {
 			w := loadWindow(t, name)
 			calls, err := newRequest(t, w).inboundGates()
@@ -65,19 +65,19 @@ func TestInboundAuthorizesRecordedDeliveries(t *testing.T) {
 }
 
 func TestInboundRefuses(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	// Entry 5 is the first delivery, transaction 8 of the terminal block.
 	for _, c := range []struct {
 		name    string
 		batch   func(b *protocol.ProofSystemBatch)
 		message string
 	}{
-		{name: "another proxy hash", batch: func(b *protocol.ProofSystemBatch) { b.Entries[5].ProxyEntryHash[0] ^= 1 }, message: "entry 5: proxy entry hash"},
-		{name: "other return data", batch: func(b *protocol.ProofSystemBatch) { b.Entries[5].ReturnData = []byte{1} }, message: "entry 5: return data"},
+		{name: "another proxy hash", batch: func(b *protocol.ProofSystemBatch) { b.Entries[3].ProxyEntryHash[0] ^= 1 }, message: "entry 3: proxy entry hash"},
+		{name: "other return data", batch: func(b *protocol.ProofSystemBatch) { b.Entries[3].ReturnData = []byte{1} }, message: "entry 3: return data"},
 		{name: "another ether delta", batch: func(b *protocol.ProofSystemBatch) {
-			b.Entries[5].RollupUpdates[0].EtherDelta = new(big.Int).Add(b.Entries[5].RollupUpdates[0].EtherDelta, big.NewInt(1))
-		}, message: "entry 5: ether delta"},
-		{name: "another rolling hash", batch: func(b *protocol.ProofSystemBatch) { b.Entries[5].RollingHash[0] ^= 1 }, message: "entry 5: rolling hash"},
+			b.Entries[3].RollupUpdates[0].EtherDelta = new(big.Int).Add(b.Entries[3].RollupUpdates[0].EtherDelta, big.NewInt(1))
+		}, message: "entry 3: ether delta"},
+		{name: "another rolling hash", batch: func(b *protocol.ProofSystemBatch) { b.Entries[3].RollingHash[0] ^= 1 }, message: "entry 3: rolling hash"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			b := w.batch(t)
@@ -95,31 +95,31 @@ func TestInboundRefuses(t *testing.T) {
 // TestRevertedDeliveryNamesItsEntry: a delivery that reverted is refused
 // with its entry's index and hash, for the composer to evict.
 func TestRevertedDeliveryNamesItsEntry(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	r := newRequest(t, w)
-	r.window[len(r.window)-1].receipts[9] = &types.Receipt{Status: types.ReceiptStatusFailed}
+	r.window[len(r.window)-1].receipts[4] = &types.Receipt{Status: types.ReceiptStatusFailed}
 	_, err := r.inboundGates()
-	require.ErrorContains(t, err, "entry 6: its delivery reverted")
+	require.ErrorContains(t, err, "entry 3: its delivery reverted")
 	rf := (*refusal)(nil)
 	require.ErrorAs(t, err, &rf)
 	in := rf.detail.GetInbound()
 	require.NotNil(t, in)
-	require.Equal(t, uint32(6), in.EntryIndex)
-	hash, err := protocol.ExecutionEntryHash(&w.batch(t).Entries[6])
+	require.Equal(t, uint32(3), in.EntryIndex)
+	hash, err := protocol.ExecutionEntryHash(&w.batch(t).Entries[3])
 	require.NoError(t, err)
 	require.Equal(t, hash[:], in.EntryHash)
 }
 
 func TestDeliveredRefuses(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	r := newRequest(t, w)
 	s, err := r.admit()
 	require.NoError(t, err)
-	orig := s.terminal().block.Transactions()[8].(*systemtx.Transaction)
+	orig := s.terminal().block.Transactions()[4].(*systemtx.NativeTransaction)
 	_, err = s.delivered(orig)
 	require.NoError(t, err)
-	table := func(mutate func(tb *protocol.L2ExecutionTable)) func(body *protocol.SystemTx) {
-		return func(body *protocol.SystemTx) {
+	table := func(mutate func(tb *protocol.L2ExecutionTable)) func(body *protocol.NativeTx) {
+		return func(body *protocol.NativeTx) {
 			tb, err := protocol.DecodeExecuteIncomingCrossChainCall(body.Input)
 			require.NoError(t, err)
 			mutate(tb)
@@ -129,11 +129,11 @@ func TestDeliveredRefuses(t *testing.T) {
 	}
 	for _, c := range []struct {
 		name    string
-		mutate  func(body *protocol.SystemTx)
+		mutate  func(body *protocol.NativeTx)
 		message string
 	}{
-		{name: "trailing calldata", mutate: func(body *protocol.SystemTx) { body.Input = append(append([]byte{}, body.Input...), 0) }, message: "not canonical"},
-		{name: "another value", mutate: func(body *protocol.SystemTx) { body.Value = *new(uint256.Int).AddUint64(&body.Value, 1) }, message: "transaction value"},
+		{name: "trailing calldata", mutate: func(body *protocol.NativeTx) { body.Input = append(append([]byte{}, body.Input...), 0) }, message: "not canonical"},
+		{name: "another value", mutate: func(body *protocol.NativeTx) { body.Value = *new(uint256.Int).AddUint64(&body.Value, 1) }, message: "transaction value"},
 		{name: "two entries", mutate: table(func(tb *protocol.L2ExecutionTable) { tb.Entries = append(tb.Entries, tb.Entries[0]) }), message: "not one entry"},
 		{name: "two calls", mutate: table(func(tb *protocol.L2ExecutionTable) {
 			tb.Entries[0].IncomingCalls = append(tb.Entries[0].IncomingCalls, tb.Entries[0].IncomingCalls[0])
@@ -151,7 +151,7 @@ func TestDeliveredRefuses(t *testing.T) {
 			body := orig.Body()
 			body.Input = append([]byte{}, body.Input...)
 			c.mutate(&body)
-			tx, err := systemtx.New(body)
+			tx, err := systemtx.NewNative(body)
 			require.NoError(t, err)
 			_, err = s.delivered(tx)
 			require.ErrorContains(t, err, c.message)

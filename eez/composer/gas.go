@@ -34,6 +34,11 @@ const (
 	// 10% over.
 	postBatchBaseGas  = 160_000
 	postBatchEntryGas = 370_000
+	// Each call past an outbound entry's first costs its hashing and the
+	// inline call, postBatchCallGas; each distinct source past its first may
+	// deploy its proxy, postBatchProxyGas. The reference's pins.
+	postBatchCallGas  = 17_000
+	postBatchProxyGas = 317_000
 	// drainMargin leaves room for the framing a drain of held transactions
 	// cannot price.
 	drainMargin = 600_000
@@ -86,7 +91,25 @@ func postBatchGas(b *protocol.ProofSystemBatch) (standard, tokens uint64, err er
 	if err != nil {
 		return 0, 0, err
 	}
-	return txGas + postBatchBaseGas + postBatchEntryGas*uint64(len(b.Entries)) + proofSystemGas*uint64(max(len(b.ProofSystems), 1)-1) + calldataGas(input), floorTokens(input), nil
+	return txGas + postBatchBaseGas + postBatchEntryGas*uint64(len(b.Entries)) + extraCallGas(b.Entries) + proofSystemGas*uint64(max(len(b.ProofSystems), 1)-1) + calldataGas(input), floorTokens(input), nil
+}
+
+// extraCallGas is what the calls of outbound entries add past each entry's
+// first, which postBatchEntryGas covers with its source's proxy.
+func extraCallGas(entries []protocol.ExecutionEntry) uint64 {
+	var gas uint64
+	for i := range entries {
+		e := &entries[i]
+		if e.ProxyEntryHash != (common.Hash{}) || len(e.L2ToL1Calls) < 2 {
+			continue
+		}
+		sources := map[common.Address]bool{}
+		for _, c := range e.L2ToL1Calls {
+			sources[c.SourceAddress] = true
+		}
+		gas += postBatchCallGas*uint64(len(e.L2ToL1Calls)-1) + postBatchProxyGas*uint64(len(sources)-1)
+	}
+	return gas
 }
 
 // FloorGas is the EIP-7623 floor of a transaction with input.
@@ -121,7 +144,7 @@ func PostBatchGasCeiling(requested uint64) (uint64, bool) {
 // calldata at the standard rate and in EIP-7623 tokens, and the gas of the
 // L1 calls the posting makes for it; and to its bundle, trigger, its gas
 // limit as a trigger.
-type l1Cost struct{ entries, calldata, tokens, target, trigger uint64 }
+type l1Cost struct{ entries, calls, calldata, tokens, target, trigger uint64 }
 
 // budget projects the gas of a batch's posting as held transactions join
 // it, from the anchor entry every batch leads with, at the standard rate
@@ -160,7 +183,7 @@ func windowBudget(batcher *Batcher, attesters int, maxGas, blockGas uint64, bloc
 }
 
 func (b *budget) after(c l1Cost) uint64 {
-	return b.projected + postBatchEntryGas*c.entries + c.calldata + c.target
+	return b.projected + postBatchEntryGas*c.entries + c.calls + c.calldata + c.target
 }
 
 // floor is the EIP-7623 floor of the calldata priced so far.
@@ -196,12 +219,26 @@ func inboundCost(ds []*Delivery) (l1Cost, error) {
 	return c, nil
 }
 
-// outboundCost is what an outbound entry adds: itself in the batch and in
-// its DA, its transaction in the DA, and its target call's gas.
-func outboundCost(e *protocol.ExecutionEntry, raw []byte, target uint64) (l1Cost, error) {
-	enc, err := protocol.EncodeExecutionEntry(e)
+// outboundCost is what an outbound group adds: its merged entry in the
+// batch, its calls and its transaction in the DA, its extra calls' gas, and
+// its target calls' gas.
+func outboundCost(group []protocol.ExecutionEntry, raw []byte, target uint64) (l1Cost, error) {
+	merged := group[0]
+	merged.L2ToL1Calls = nil
+	c := l1Cost{entries: 1, target: target, calldata: calldataGas(raw), tokens: floorTokens(raw)}
+	for i := range group {
+		enc, err := protocol.EncodeExecutionEntry(&group[i])
+		if err != nil {
+			return l1Cost{}, err
+		}
+		c.calldata, c.tokens = c.calldata+calldataGas(enc), c.tokens+floorTokens(enc)
+		merged.L2ToL1Calls = append(merged.L2ToL1Calls, group[i].L2ToL1Calls...)
+	}
+	enc, err := protocol.EncodeExecutionEntry(&merged)
 	if err != nil {
 		return l1Cost{}, err
 	}
-	return l1Cost{entries: 1, calldata: 2*calldataGas(enc) + calldataGas(raw), tokens: 2*floorTokens(enc) + floorTokens(raw), target: target}, nil
+	c.calldata, c.tokens = c.calldata+calldataGas(enc), c.tokens+floorTokens(enc)
+	c.calls = extraCallGas([]protocol.ExecutionEntry{merged})
+	return c, nil
 }

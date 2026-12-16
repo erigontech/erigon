@@ -58,11 +58,12 @@ type RollupUpdate struct {
 	NewRoot     common.Hash    `json:"newRoot"`
 }
 
-// Payload is a DA payload: the span of L2 blocks and the action brackets.
+// Payload is a DA payload: the span of L2 blocks and the action brackets,
+// each the sibling calls of one transaction.
 type Payload struct {
 	RollupID hexutil.Uint64 `json:"rollupId"`
 	Blocks   []Block        `json:"blocks"`
-	Actions  []Action       `json:"actions"`
+	Brackets [][]Action     `json:"brackets"`
 }
 
 // Block is a block of a span; Transactions are the hashes of its pure-L2
@@ -144,7 +145,7 @@ func decodePayload(callData []byte) (*Payload, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := &Payload{RollupID: hexutil.Uint64(p.RollupID), Blocks: make([]Block, len(span.TxCounts)), Actions: make([]Action, len(p.Actions))}
+	out := &Payload{RollupID: hexutil.Uint64(p.RollupID), Blocks: make([]Block, len(span.TxCounts)), Brackets: make([][]Action, len(p.Brackets))}
 	txs := span.Transactions
 	for i, n := range span.TxCounts {
 		blk := Block{Beneficiary: span.Beneficiaries[i], ExtraData: span.ExtraData[i], Transactions: make([]common.Hash, n)}
@@ -155,18 +156,21 @@ func decodePayload(callData []byte) (*Payload, error) {
 		txs = txs[n:]
 		out.Blocks[i] = blk
 	}
-	for i := range p.Actions {
-		a := &p.Actions[i]
-		out.Actions[i] = Action{
-			SourceRollupID: hexutil.Uint64(a.SourceRollupID),
-			TargetRollupID: hexutil.Uint64(a.TargetRollupID),
-			SourceAddress:  a.SourceAddress,
-			TargetAddress:  a.TargetAddress,
-			Value:          (*hexutil.Big)(new(big.Int).SetBytes(a.Value.Bytes())),
-			Gas:            hexutil.Uint64(a.Gas),
-			Data:           a.Data,
-			Success:        a.Success,
-			ReturnData:     a.ReturnData,
+	for i, bracket := range p.Brackets {
+		out.Brackets[i] = make([]Action, len(bracket))
+		for j := range bracket {
+			a := &bracket[j]
+			out.Brackets[i][j] = Action{
+				SourceRollupID: hexutil.Uint64(a.SourceRollupID),
+				TargetRollupID: hexutil.Uint64(a.TargetRollupID),
+				SourceAddress:  a.SourceAddress,
+				TargetAddress:  a.TargetAddress,
+				Value:          (*hexutil.Big)(new(big.Int).SetBytes(a.Value.Bytes())),
+				Gas:            hexutil.Uint64(a.Gas),
+				Data:           a.Data,
+				Success:        a.Success,
+				ReturnData:     a.ReturnData,
+			}
 		}
 	}
 	return out, nil

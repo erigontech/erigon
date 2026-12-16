@@ -111,6 +111,9 @@ const (
 // IsRollupX reports whether ruleSet is a rule set of eez-rollupX.
 func IsRollupX(ruleSet uint64) bool { return ruleSet == RollupX || ruleSet == RollupXV01 }
 
+// HasNativeTxs reports whether ruleSet runs type-0x45 native transactions.
+func HasNativeTxs(ruleSet uint64) bool { return ruleSet == Rollup0 || ruleSet == RollupXV01 }
+
 // Announces reports whether producers under ruleSet sign App. D.6
 // unsafe-block announcements and followers check them.
 func Announces(ruleSet uint64) bool { return ruleSet == SpecProduction }
@@ -231,12 +234,17 @@ func (x *RollupXConfig) HistoryUpdate(number uint64) bool {
 }
 
 // ValidateChain rejects chain configuration fields the rule set fixes
-// otherwise. RollupX runs Osaka from genesis and has the 2/50 EIP-1559 rule;
-// v0.0.1 burns the base fee, v0.1 sends it to the rollupX fee collector.
+// otherwise. Rollup0 schedules no fork from Amsterdam on: its native
+// transactions' gas has no rule there. RollupX runs Osaka from genesis and
+// has the 2/50 EIP-1559 rule; v0.0.1 burns the base fee, v0.1 sends it to the
+// rollupX fee collector.
 func (c *L2Config) ValidateChain(cc *chain.Config) error {
 	if c.RollupX == nil {
-		if cc.BaseFeeChangeDenominator != nil {
+		switch {
+		case cc.BaseFeeChangeDenominator != nil:
 			return fmt.Errorf("%w: baseFeeChangeDenominator outside rollupX", ErrInvalid)
+		case cc.AmsterdamTime != nil || cc.BogotaTime != nil:
+			return fmt.Errorf("%w: rollup0 schedules no fork from Amsterdam on", ErrInvalid)
 		}
 		return nil
 	}

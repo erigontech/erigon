@@ -163,7 +163,7 @@ func TestDeriveSyncBlock(t *testing.T) {
 		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 2)}},
 	)
 	sync := b.Blocks[1]
-	require.Equal(t, protocol.SystemTxType, sync.Transactions()[0].Type())
+	require.Equal(t, protocol.NativeTxType, sync.Transactions()[0].Type())
 	require.Len(t, sync.Transactions(), 3)
 
 	t.Run("full", func(t *testing.T) {
@@ -177,9 +177,9 @@ func TestDeriveSyncBlock(t *testing.T) {
 		for i, r := range receipts {
 			require.Equal(t, types.ReceiptStatusSuccessful, r.Status, "transaction %d", i)
 		}
-		nonce, err := f.chain.Nonce(t.Context(), 2, protocol.SystemAddress)
+		nonce, err := f.chain.Nonce(t.Context(), 2, protocol.NativeSystemAddress)
 		require.NoError(t, err)
-		require.Equal(t, uint64(2), nonce)
+		require.Zero(t, nonce, "native transactions leave the system address's nonce")
 	})
 	t.Run("partial", func(t *testing.T) {
 		c := derivertest.NewComposer(t)
@@ -195,21 +195,29 @@ func TestDeriveSyncBlock(t *testing.T) {
 	})
 }
 
-// TestDeriveOutboundGate refuses an outbound entry no L2 call made.
+// TestDeriveOutboundGate refuses an outbound entry no L2 call made, alone or
+// with a sibling call in its bracket.
 func TestDeriveOutboundGate(t *testing.T) {
-	c := derivertest.NewComposer(t)
-	b := c.Compose([]da.Action{outbound(derivertest.UserAddress(), bob)},
-		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}},
-	)
-	c.Post(derivertest.Posting{Batch: b})
-	f := newFollower(t)
-	err := f.deriver.Reconcile(t.Context(), c.Scan())
-	require.ErrorIs(t, err, deriver.ErrDiverged)
-	require.ErrorContains(t, err, deriver.ErrOutboundUnauthorized.Error())
-	var div *deriver.DivergenceError
-	require.ErrorAs(t, err, &div)
-	require.Equal(t, uint64(1), div.L2Block)
-	require.Zero(t, f.deriver.Cursor())
+	for name, bracket := range map[string][]da.Action{
+		"one call":      {outbound(derivertest.UserAddress(), bob)},
+		"sibling calls": {outbound(derivertest.UserAddress(), bob), outbound(derivertest.UserAddress(), alice)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := derivertest.NewComposer(t)
+			b := c.ComposeBrackets([][]da.Action{bracket},
+				derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}},
+			)
+			c.Post(derivertest.Posting{Batch: b})
+			f := newFollower(t)
+			err := f.deriver.Reconcile(t.Context(), c.Scan())
+			require.ErrorIs(t, err, deriver.ErrDiverged)
+			require.ErrorContains(t, err, deriver.ErrOutboundUnauthorized.Error())
+			var div *deriver.DivergenceError
+			require.ErrorAs(t, err, &div)
+			require.Equal(t, uint64(1), div.L2Block)
+			require.Zero(t, f.deriver.Cursor())
+		})
+	}
 }
 
 // TestDeriveDivergence halts on a settled block the payload does not
@@ -438,7 +446,7 @@ func TestResumedBatch(t *testing.T) {
 	for i, tx := range rival.Syncs[1].Transactions() {
 		require.Equal(t, tx.Hash(), sync[i].Hash(), "the rival's block content stays in place")
 	}
-	require.Equal(t, protocol.SystemTxType, sync[2].Type())
+	require.Equal(t, protocol.NativeTxType, sync[2].Type())
 
 	perBatch := newFollower(t)
 	require.NoError(t, perBatch.deriver.Reconcile(t.Context(), batches[:1]))
@@ -467,15 +475,23 @@ func TestResumedBatch(t *testing.T) {
 
 // TestResumedRoundTrip: a batch posted again with two entries appended that
 // move the root away and back has its stale entries skipped and settles the
-// appended ones alone, resumed at the Sync block it leaves as it is. Derived
-// one L1 block at a time, whether or not L1 finalized the first post before
-// the second is read, it rebuilds nothing, and the next batch follows it.
+// appended ones alone, resumed at the Sync block it leaves as it is, whether
+// that block carries a transaction or none. Derived one L1 block at a time,
+// whether or not L1 finalized the first post before the second is read, it
+// rebuilds nothing, and the next batch follows it.
 func TestResumedRoundTrip(t *testing.T) {
+	t.Run("sync block with a transaction", func(t *testing.T) { testResumedRoundTrip(t, true) })
+	t.Run("empty sync block", func(t *testing.T) { testResumedRoundTrip(t, false) })
+}
+
+func testResumedRoundTrip(t *testing.T, syncTx bool) {
 	c := derivertest.NewComposer(t)
-	b := c.Compose(nil,
-		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}},
-		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 2)}},
-	)
+	first := derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}}
+	syncBlock := derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{}}
+	if syncTx {
+		syncBlock.Txs = [][]byte{c.Transfer(bob, 2)}
+	}
+	b := c.Compose(nil, first, syncBlock)
 	c.Post(derivertest.Posting{Batch: b})
 	hop := func(from, to common.Hash) protocol.ExecutionEntry {
 		return protocol.ExecutionEntry{RollupUpdates: []protocol.RollupUpdate{{RollupID: 1, EtherDelta: new(big.Int), CurrentRoot: from, NewRoot: to}}}
@@ -593,4 +609,31 @@ func TestSafeAndFinalized(t *testing.T) {
 
 	// A reorg that drops a finalized settlement is refused.
 	require.ErrorIs(t, f.deriver.OnReorg(ctx, l1First-1), deriver.ErrFinalizedReorged)
+}
+
+// TestSpanNativeKeepsItsGas: a type-0x45 transaction the DA carries with
+// gas other than its position's is not rebound to it: the batch diverges
+// and the block is not built.
+func TestSpanNativeKeepsItsGas(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	b := c.Compose(nil,
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}},
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{}},
+	)
+	raw, err := (&protocol.NativeTx{
+		ChainID: c.L2.ChainConfig.ChainID.Uint64(), SourceHash: common.Hash{0x99}, GasLimit: 100_000,
+		To: protocol.EEZL2Address, Input: protocol.ExecuteIncomingCrossChainCallSelector[:],
+	}).MarshalBinary()
+	require.NoError(t, err)
+	span := b.Payload.Span
+	span.Transactions[0] = raw
+	b.Batch.CallData = da.Encode((&da.Payload{RollupID: b.Batch.RollupIDsWithProofSystems[0].RollupID, Operations: span.Encode()}).Messages()...)
+	c.Post(derivertest.Posting{Batch: b})
+	f := newFollower(t)
+	err = f.deriver.Reconcile(t.Context(), c.Scan())
+	require.ErrorIs(t, err, deriver.ErrDiverged)
+	require.ErrorContains(t, err, "gas limit differs from its position: 100000")
+	block, err := f.chain.BlockByNumber(t.Context(), 1)
+	require.NoError(t, err)
+	require.Nil(t, block)
 }

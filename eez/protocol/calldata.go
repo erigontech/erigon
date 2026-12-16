@@ -165,6 +165,26 @@ func DecodeCanonicalExecutionEntry(enc []byte) (*ExecutionEntry, error) {
 	return &e, nil
 }
 
+// DecodeCanonicalExecutionEntries decodes abi.encode(es), a non-empty
+// ExecutionEntry[], that is exactly the canonical encoding of es.
+func DecodeCanonicalExecutionEntries(enc []byte) ([]ExecutionEntry, error) {
+	var es []ExecutionEntry
+	err := decodeArgs("execution entries", executionEntriesArgs, enc, &es, len(enc))
+	if errors.Is(err, errSizeLimit) {
+		return nil, fmt.Errorf("%w: %w", ErrNotCanonical, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(es) == 0 {
+		return nil, errors.New("execution entries: none")
+	}
+	if re, err := EncodeExecutionEntries(es); err != nil || !bytes.Equal(re, enc) {
+		return nil, fmt.Errorf("execution entries: %w", ErrNotCanonical)
+	}
+	return es, nil
+}
+
 func tableOf(m abi.Method) func([]byte, int) (*L2ExecutionTable, error) {
 	return func(input []byte, limit int) (*L2ExecutionTable, error) { return decodeTable(m, input, limit) }
 }

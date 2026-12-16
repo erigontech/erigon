@@ -128,8 +128,10 @@ func TestNativeDecodeRejects(t *testing.T) {
 		_, err := types.UnmarshalTransactionFromBinary(enc[:n], false)
 		require.Error(t, err, n)
 	}
-	other := bytes.Replace(enc, protocol.RollupXEEZL2Address[:], protocol.EEZL2Address[:], 1)
-	_, err := types.UnmarshalTransactionFromBinary(other, false)
+	// Either rule set's EEZL2 decodes; execution binds the chain's.
+	_, err := types.UnmarshalTransactionFromBinary(bytes.Replace(enc, protocol.RollupXEEZL2Address[:], protocol.EEZL2Address[:], 1), false)
+	require.NoError(t, err)
+	_, err = types.UnmarshalTransactionFromBinary(bytes.Replace(enc, protocol.RollupXEEZL2Address[:], protocol.HistoryAddress[:], 1), false)
 	require.ErrorIs(t, err, protocol.ErrNativeTx)
 }
 
@@ -158,12 +160,25 @@ func TestNativeAsMessage(t *testing.T) {
 	require.True(t, msg.FeeCap().IsZero())
 	require.Equal(t, protocol.NativeTxType, msg.TxType())
 
-	for _, rules := range []*chain.Rules{nil, eezRules, {ChainID: uint256.NewInt(699169), L2Version: config.RollupX}} {
+	for _, rules := range []*chain.Rules{nil, {ChainID: uint256.NewInt(699169), L2Version: config.RollupX}} {
 		_, err := tx.AsMessage(signer, nil, rules)
 		require.ErrorIs(t, err, types.ErrTxTypeNotSupported)
 	}
+	_, err = tx.AsMessage(signer, nil, eezRules)
+	require.ErrorIs(t, err, protocol.ErrNativeTx, "rollupX's EEZL2 on a rollup0 chain")
 	_, err = tx.AsMessage(*types.LatestSignerForChainID(uint256.NewInt(1)), nil, v01Rules)
 	require.ErrorIs(t, err, types.ErrInvalidChainId)
+
+	r0 := nativeTx(t, protocol.NativeTx{ChainID: 699169, GasLimit: 1_000_000, To: protocol.EEZL2Address, Value: *uint256.NewInt(7)})
+	msg, err = r0.AsMessage(signer, nil, eezRules)
+	require.NoError(t, err)
+	require.Equal(t, accounts.InternAddress(protocol.NativeSystemAddress), msg.From())
+	require.Equal(t, accounts.InternAddress(protocol.EEZL2Address), msg.To())
+	require.True(t, msg.GasFromBlock())
+	require.True(t, msg.IsFree())
+	require.False(t, msg.CheckNonce())
+	_, err = r0.AsMessage(signer, nil, v01Rules)
+	require.ErrorIs(t, err, protocol.ErrNativeTx, "rollup0's EEZL2 on a rollupX chain")
 }
 
 func TestHistoryAsMessage(t *testing.T) {
@@ -296,4 +311,12 @@ func TestLiveBlocks(t *testing.T) {
 		require.NotZero(t, counts[protocol.NativeTxType], chainID)
 		require.NotZero(t, counts[types.DynamicFeeTxType], chainID)
 	}
+}
+
+// TestIsSystemSender: both system addresses send system transactions, and
+// no other address does.
+func TestIsSystemSender(t *testing.T) {
+	require.True(t, systemtx.IsSystemSender(accounts.InternAddress(protocol.SystemAddress)))
+	require.True(t, systemtx.IsSystemSender(accounts.InternAddress(protocol.NativeSystemAddress)))
+	require.False(t, systemtx.IsSystemSender(accounts.InternAddress(protocol.EEZL2Address)))
 }

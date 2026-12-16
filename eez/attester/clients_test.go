@@ -122,7 +122,7 @@ func TestAdmissionWithoutCertificate(t *testing.T) {
 // TestPanicIsInternal: a panic under a request ends its stream INTERNAL,
 // without its stack, and frees the session.
 func TestPanicIsInternal(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	cfg := w.config(t)
 	cfg.L1 = panicking{cfg.L1}
 	client := dialProver(t, listenConfig(t, cfg))
@@ -193,7 +193,7 @@ func (p pipeClient) Recv() (*provepb.ServerFrame, error) {
 // TestBanTakesTheReplyBack: a client banned while its window is checked is
 // sent no answer to its Finalize.
 func TestBanTakesTheReplyBack(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	cfg := w.config(t)
 	b := &banning{L1: cfg.L1}
 	cfg.L1 = b
@@ -238,7 +238,7 @@ func TestAdmissionValidate(t *testing.T) {
 // loses its stream, the last one unanswered; refused candidates and a block
 // contradicting a validated one ban nobody.
 func TestMalformedRequestsEndTheStream(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	admission := DefaultAdmission
 	admission.Malformed = 2
 	client := dialProver(t, listenUnder(t, newService(t, w, DefaultLimits), admission))
@@ -295,7 +295,7 @@ func TestEndpointTransport(t *testing.T) {
 
 // TestEndpointStops: a stream left open does not hold a stopping endpoint.
 func TestEndpointStops(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	svc := newService(t, w, DefaultLimits)
 	e, err := NewEndpoint(EndpointConfig{Listen: "127.0.0.1:0", Admission: DefaultAdmission})
 	require.NoError(t, err)
@@ -349,5 +349,32 @@ func TestUncertifiedClientsShareWarnings(t *testing.T) {
 		} else {
 			require.Equal(t, log.LvlDebug, r.Lvl)
 		}
+	}
+}
+
+// TestUnboundFramesAfterARefusedOpener: frames sent unbound after a Begin,
+// Resume or Rewind the attester refused are refused as such, and do not
+// count toward the client's malformed requests.
+func TestUnboundFramesAfterARefusedOpener(t *testing.T) {
+	w := loadWindow(t, "native-devnet-mixed-210")
+	admission := DefaultAdmission
+	admission.Malformed = 2
+	client := dialProver(t, listenUnder(t, newService(t, w, DefaultLimits), admission))
+	s, err := client.ProveStream(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, s.Send(w.begin(t)))
+	ready, err := s.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, ready.GetReady())
+	rewind := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: ready.Epoch, RequestId: 2, Kind: &provepb.ClientFrame_Rewind{Rewind: &provepb.Rewind{AncestorHash: make([]byte, 32)}}}
+	require.NoError(t, s.Send(rewind))
+	f, err := s.Recv()
+	require.NoError(t, err)
+	require.Equal(t, int32(codes.FailedPrecondition), f.GetRejected().GetCode())
+	for i := range 3 {
+		require.NoError(t, s.Send(&provepb.ClientFrame{RequestId: uint64(3 + i), Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(0)}}}))
+		f, err := s.Recv()
+		require.NoError(t, err, "frame %d", i)
+		require.Equal(t, int32(codes.InvalidArgument), f.GetRejected().GetCode(), "frame %d", i)
 	}
 }

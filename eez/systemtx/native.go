@@ -36,9 +36,9 @@ import (
 
 var nativeSystemAddress = accounts.InternAddress(protocol.NativeSystemAddress)
 
-// unsigned holds what the rollupX v0.1 transaction types share: no
-// signature, no nonce, zero fees, the native system address as sender and
-// the EIP-2718 encoding computed once.
+// unsigned holds what types 0x45 and 0x46 share: no signature, no nonce,
+// zero fees, the native system address as sender and the EIP-2718 encoding
+// computed once.
 type unsigned struct {
 	types.TransactionMisc
 
@@ -105,12 +105,13 @@ func (u *unsigned) EncodeRLP(w io.Writer) error {
 	return err
 }
 
-// message returns a fee-free message from protocol.NativeSystemAddress of a
-// rollupX v0.1 chain. The nonce is neither checked nor, as the type
-// registration declares, incremented.
+// message returns a fee-free message from protocol.NativeSystemAddress: type
+// 0x45 on a rollup0 or rollupX v0.1 chain, type 0x46 on a rollupX v0.1 chain.
+// The nonce is neither checked nor, as the type registration declares,
+// incremented.
 func (u *unsigned) message(txType byte, s types.Signer, rules *chain.Rules, to common.Address, value *uint256.Int, gas uint64, data []byte) (*types.Message, error) {
-	if rules == nil || rules.L2Version != config.RollupXV01 {
-		return nil, fmt.Errorf("%w: 0x%x outside a rollupX v0.1 chain", types.ErrTxTypeNotSupported, txType)
+	if rules == nil || !config.HasNativeTxs(rules.L2Version) || txType == protocol.HistoryTxType && rules.L2Version != config.RollupXV01 {
+		return nil, fmt.Errorf("%w: 0x%x outside a chain of its rule sets", types.ErrTxTypeNotSupported, txType)
 	}
 	from, err := u.Sender(s)
 	if err != nil {
@@ -133,7 +134,7 @@ func zero(values ...hexutil.U256) bool {
 }
 
 // NativeTransaction is a type-0x45 transaction: a cross-chain call to EEZL2
-// under the rollupX v0.1 rule set. Its value is minted.
+// under the rollup0 and rollupX v0.1 rule sets. Its value is minted.
 type NativeTransaction struct {
 	unsigned
 	body protocol.NativeTx
@@ -175,6 +176,9 @@ func (tx *NativeTransaction) AsMessage(s types.Signer, _ *uint256.Int, rules *ch
 	msg, err := tx.message(protocol.NativeTxType, s, rules, tx.body.To, &tx.body.Value, tx.body.GasLimit, tx.body.Input)
 	if err != nil {
 		return nil, err
+	}
+	if eezl2 := config.EEZL2(rules.L2Version); tx.body.To != eezl2 {
+		return nil, fmt.Errorf("%w: target %v is not the chain's EEZL2 %v", protocol.ErrNativeTx, tx.body.To, eezl2)
 	}
 	msg.SetGasFromBlock(true)
 	return msg, nil

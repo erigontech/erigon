@@ -172,7 +172,7 @@ func TestAnchorBatchCarriesEachBlock(t *testing.T) {
 	payload, err := da.ParsePayload(msgs)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), payload.RollupID)
-	require.Empty(t, payload.Actions)
+	require.Empty(t, payload.Brackets)
 	span, err := da.DecodeSpan(payload.Operations)
 	require.NoError(t, err)
 	var txs [][]byte
@@ -198,13 +198,18 @@ func effectsOf(t *testing.T, b *protocol.ProofSystemBatch) Effects {
 	p, err := da.ParsePayload(msgs)
 	require.NoError(t, err)
 	var fx Effects
-	for i := range p.Actions {
-		e, err := protocol.EntryFromAction(&p.Actions[i], 1)
-		require.NoError(t, err)
-		if p.Actions[i].SourceRollupID == 1 {
-			fx.Outbound = append(fx.Outbound, *e)
+	for _, bracket := range p.Brackets {
+		group := make([]protocol.ExecutionEntry, len(bracket))
+		for i := range bracket {
+			e, err := protocol.EntryFromAction(&bracket[i], 1)
+			require.NoError(t, err)
+			group[i] = *e
+		}
+		if bracket[0].SourceRollupID == 1 {
+			fx.Outbound = append(fx.Outbound, group)
 		} else {
-			fx.Inbound = append(fx.Inbound, *e)
+			require.Len(t, group, 1)
+			fx.Inbound = append(fx.Inbound, group[0])
 		}
 	}
 	return fx
@@ -218,33 +223,50 @@ func settled(b *protocol.ProofSystemBatch) []common.Hash {
 	return out
 }
 
-// TestBatchOfWindow468 is T-CMP-4 for a batch with effects: from window
-// 468's blocks, the effects its DA publishes and the blocks its entries
-// settle, the batch is the mined one, less its proof.
-func TestBatchOfWindow468(t *testing.T) {
-	blocks, mined, input := window(t, "captured-devnet-window-468")
-	fx := effectsOf(t, mined)
-	require.Len(t, fx.Outbound, 2)
-	require.Len(t, fx.Inbound, 1)
-	b, err := devnetBatcher(mined.ProofSystems[0]).Batch(blocks[0].ParentHash(), blocks, fx, settled(mined), false)
-	require.NoError(t, err)
-	require.Empty(t, b.Proofs)
-	b.Proofs = mined.Proofs
-	enc, err := protocol.EncodePostAndVerifyBatch(b)
-	require.NoError(t, err)
-	require.Equal(t, input, enc)
+// TestBatchOfNativeWindow is T-CMP-4 for batches with effects: from a
+// native window's blocks, the effects its DA publishes and the blocks its
+// entries settle, the live batch is the one the reference mined, less its
+// proof. Window 1128's outbound transaction makes two calls, settled in one
+// entry.
+func TestBatchOfNativeWindow(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		calls   []int
+		inbound int
+	}{
+		{"native-devnet-mixed-210", []int{1, 1}, 1},
+		{"native-devnet-siblings-1128", []int{2}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			blocks, mined, input := window(t, c.name)
+			fx := effectsOf(t, mined)
+			calls := make([]int, len(fx.Outbound))
+			for i, group := range fx.Outbound {
+				calls[i] = len(group)
+			}
+			require.Equal(t, c.calls, calls)
+			require.Len(t, fx.Inbound, c.inbound)
+			b, err := devnetBatcher(mined.ProofSystems[0]).Batch(blocks[0].ParentHash(), blocks, fx, settled(mined), true)
+			require.NoError(t, err)
+			require.Empty(t, b.Proofs)
+			b.Proofs = mined.Proofs
+			enc, err := protocol.EncodePostAndVerifyBatch(b)
+			require.NoError(t, err)
+			require.Equal(t, input, enc)
 
-	live, err := devnetBatcher(mined.ProofSystems[0]).Batch(blocks[0].ParentHash(), blocks, fx, settled(mined), true)
-	require.NoError(t, err)
-	require.Equal(t, uint64(protocol.LiveBlockNumber), live.BlockNumber)
+			timeless, err := devnetBatcher(mined.ProofSystems[0]).Batch(blocks[0].ParentHash(), blocks, fx, settled(mined), false)
+			require.NoError(t, err)
+			require.Zero(t, timeless.BlockNumber)
+		})
+	}
 }
 
 // TestBatchMovesEther: an outbound effect takes its call's value out of
 // the rollup, an inbound one brings it in.
 func TestBatchMovesEther(t *testing.T) {
-	blocks, mined, _ := window(t, "captured-devnet-window-468")
+	blocks, mined, _ := window(t, "native-devnet-mixed-210")
 	fx := effectsOf(t, mined)
-	fx.Outbound[0].L2ToL1Calls[0].Value = big.NewInt(3)
+	fx.Outbound[0][0].L2ToL1Calls[0].Value = big.NewInt(3)
 	fx.Inbound[0].L2ToL1Calls[0].Value = big.NewInt(5)
 	b, err := devnetBatcher(mined.ProofSystems[0]).Batch(blocks[0].ParentHash(), blocks, fx, settled(mined), false)
 	require.NoError(t, err)
@@ -273,7 +295,7 @@ func noCall(e protocol.ExecutionEntry) protocol.ExecutionEntry {
 }
 
 func TestBatchRefuses(t *testing.T) {
-	blocks, mined, _ := window(t, "captured-devnet-window-468")
+	blocks, mined, _ := window(t, "native-devnet-mixed-210")
 	bt := devnetBatcher(mined.ProofSystems[0])
 	cursor := blocks[0].ParentHash()
 	fx := effectsOf(t, mined)
@@ -288,8 +310,8 @@ func TestBatchRefuses(t *testing.T) {
 		{"another terminal", fx, append(slices.Clone(candidates[:3]), common.Hash{1}), "terminal"},
 		{"an outbound effect missing", Effects{Outbound: fx.Outbound[:1], Inbound: fx.Inbound}, append(slices.Clone(candidates[:2]), candidates[3]), "user transactions"},
 		{"no effects", Effects{}, candidates[3:], "user transactions"},
-		{"an outbound effect with a proxy entry", Effects{Outbound: []protocol.ExecutionEntry{proxied(fx.Outbound[0]), fx.Outbound[1]}, Inbound: fx.Inbound}, candidates, "outbound effect 0"},
-		{"an outbound effect of two calls", Effects{Outbound: []protocol.ExecutionEntry{twoCalls(fx.Outbound[0]), fx.Outbound[1]}, Inbound: fx.Inbound}, candidates, "outbound effect 0"},
+		{"an outbound effect with a proxy entry", Effects{Outbound: [][]protocol.ExecutionEntry{{proxied(fx.Outbound[0][0])}, fx.Outbound[1]}, Inbound: fx.Inbound}, candidates, "outbound effect 0"},
+		{"an outbound effect of two calls", Effects{Outbound: [][]protocol.ExecutionEntry{{twoCalls(fx.Outbound[0][0])}, fx.Outbound[1]}, Inbound: fx.Inbound}, candidates, "outbound effect 0"},
 		{"an inbound effect of no call", Effects{Outbound: fx.Outbound, Inbound: []protocol.ExecutionEntry{noCall(fx.Inbound[0])}}, candidates, "inbound effect 0"},
 	} {
 		t.Run(c.name, func(t *testing.T) {

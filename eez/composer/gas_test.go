@@ -260,7 +260,7 @@ func TestBudgetCutsTheDrain(t *testing.T) {
 		DestinationRollupID: 1, Success: true, ReturnData: []byte{},
 	}
 	raw := bytes.Repeat([]byte{0x77}, 180)
-	cost, err := outboundCost(e, raw, 47_763)
+	cost, err := outboundCost([]protocol.ExecutionEntry{*e}, raw, 47_763)
 	require.NoError(t, err)
 	enc, err := protocol.EncodeExecutionEntry(e)
 	require.NoError(t, err)
@@ -319,4 +319,30 @@ func TestWindowBudgetCountsProofSystems(t *testing.T) {
 	require.Equal(t, budget(2, common.Address{0xaa, 0xbb, 0xcc}, common.Address{0xdd, 0xee}, common.Address{0xff}), sparse)
 	require.Equal(t, budget(2, proofSystemPlaceholder, proofSystemPlaceholder), sparse)
 	require.Less(t, sparse.projected, budget(3, common.Address{19: 0x0a}).projected)
+}
+
+// TestSiblingCallsCost: each call past a group's first adds postBatchCallGas,
+// each distinct source past its first postBatchProxyGas.
+func TestSiblingCallsCost(t *testing.T) {
+	call := func(source byte) protocol.ExecutionEntry {
+		return protocol.ExecutionEntry{
+			L2ToL1Calls: []protocol.CrossChainCall{{
+				SourceAddress: common.Address{source}, SourceRollupID: 1, TargetAddress: common.Address{0x22}, Value: new(big.Int), Data: []byte{},
+			}},
+			DestinationRollupID: 1, Success: true, ReturnData: []byte{},
+		}
+	}
+	for _, c := range []struct {
+		name  string
+		group []protocol.ExecutionEntry
+		calls uint64
+	}{
+		{"one call", []protocol.ExecutionEntry{call(1)}, 0},
+		{"two calls of one source", []protocol.ExecutionEntry{call(1), call(1)}, postBatchCallGas},
+		{"two calls of two sources", []protocol.ExecutionEntry{call(1), call(2)}, postBatchCallGas + postBatchProxyGas},
+	} {
+		cost, err := outboundCost(c.group, []byte{1}, 0)
+		require.NoError(t, err, c.name)
+		require.Equal(t, c.calls, cost.calls, c.name)
+	}
 }

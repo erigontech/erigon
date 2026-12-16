@@ -32,84 +32,83 @@ var ErrSyncBlock = errors.New("settlement does not match its DA payload")
 // SyncBlock is the content of a settlement's Sync block, the last block of
 // its range.
 type SyncBlock struct {
-	// Txs is the block's transactions: each applied outbound entry's load
+	// Txs is the block's transactions: each applied outbound group's load
 	// and user transaction, each applied delivery, then the remaining pure
 	// transactions.
 	Txs [][]byte
-	// Outbound are the applied outbound entries, whose calls the block must
-	// be seen to make.
+	// Outbound are the entries of the applied outbound groups, one call
+	// each, whose calls the block must be seen to make.
 	Outbound []protocol.ExecutionEntry
 }
 
 // BuildSyncBlock rebuilds the Sync block of settlement s from the payload,
-// with system nonces counting from the system address nonce at the parent.
-// Only the entries L1 applied contribute; each outbound entry pairs with the
-// Sync-block user transaction at its own ordinal. A resumed settlement
-// appends after its predecessor's system transactions, so the skipped
-// prefix counts towards the nonces.
-func BuildSyncBlock(p *Payload, s *protocol.Settlement, ctx protocol.SyncTxContext, nonce uint64) (*SyncBlock, error) {
-	var outbound, inbound []protocol.ExecutionEntry
-	for i := range p.Actions {
-		e, err := protocol.EntryFromAction(&p.Actions[i], ctx.RollupID)
-		if err != nil {
-			return nil, fmt.Errorf("%w: action %d: %w", ErrSyncBlock, i, err)
+// its type-0x45 transactions naming parent, the L1 parent of the batch. A
+// bracket of calls to L1 only is an outbound group, the sibling calls of one
+// Sync-block user transaction; any other bracket is one delivery. Only the
+// entries L1 applied contribute, in the order it applied them: an outbound
+// entry is the group at its ordinal, its load followed by the Sync-block user
+// transaction at that ordinal; a delivery is the group at its ordinal after
+// every outbound group. A resumed settlement keeps the indexes of the batch
+// it resumes. Applied entries of a batch with actions need the parent only a
+// live batch binds.
+func BuildSyncBlock(p *Payload, s *protocol.Settlement, ctx protocol.SyncTxContext, parent common.Hash) (*SyncBlock, error) {
+	var outbound [][]protocol.ExecutionEntry
+	var inbound []protocol.ExecutionEntry
+	for i, bracket := range p.Brackets {
+		group := make([]protocol.ExecutionEntry, len(bracket))
+		toL1 := true
+		for j := range bracket {
+			e, err := protocol.EntryFromAction(&bracket[j], ctx.RollupID)
+			if err != nil {
+				return nil, fmt.Errorf("%w: bracket %d call %d: %w", ErrSyncBlock, i, j, err)
+			}
+			group[j], toL1 = *e, toL1 && e.ProxyEntryHash == (common.Hash{})
 		}
-		if e.ProxyEntryHash == (common.Hash{}) {
-			outbound = append(outbound, *e)
-		} else {
-			inbound = append(inbound, *e)
+		switch {
+		case toL1:
+			outbound = append(outbound, group)
+		case len(group) != 1:
+			return nil, fmt.Errorf("%w: inbound bracket %d carries %d calls; a delivery is one", ErrSyncBlock, i, len(group))
+		default:
+			inbound = append(inbound, group[0])
 		}
 	}
 	userTxs := p.BlockTxs(int(p.Blocks()) - 1)
 	if len(userTxs) < len(outbound) {
 		return nil, fmt.Errorf("%w: %d outbound entries, %d Sync-block transactions", ErrSyncBlock, len(outbound), len(userTxs))
 	}
+	if len(s.Applied) > 0 && len(p.Brackets) > 0 && parent == (common.Hash{}) {
+		return nil, fmt.Errorf("%w: applied entries in a batch that binds no L1 parent", ErrSyncBlock)
+	}
 
-	var applied []protocol.OutboundSettlement
-	var deliveries []protocol.ExecutionEntry
+	sb := new(SyncBlock)
 	for _, a := range s.Applied {
 		switch a.Role {
 		case protocol.RoleOutbound:
 			if a.Ordinal >= len(outbound) {
 				return nil, fmt.Errorf("%w: entry %d is outbound %d of %d", ErrSyncBlock, a.Index, a.Ordinal, len(outbound))
 			}
-			applied = append(applied, protocol.OutboundSettlement{Entry: &outbound[a.Ordinal], UserTx: userTxs[a.Ordinal]})
+			group, user := outbound[a.Ordinal], userTxs[a.Ordinal]
+			load, err := protocol.NativeLoad(group, user, ctx, parent, uint64(a.Ordinal))
+			if err != nil {
+				return nil, fmt.Errorf("%w: entry %d: %w", ErrSyncBlock, a.Index, err)
+			}
+			sb.Txs = append(sb.Txs, load, user)
+			sb.Outbound = append(sb.Outbound, group...)
 		case protocol.RoleInbound:
 			if a.Ordinal >= len(inbound) {
 				return nil, fmt.Errorf("%w: entry %d is inbound %d of %d", ErrSyncBlock, a.Index, a.Ordinal, len(inbound))
 			}
-			deliveries = append(deliveries, inbound[a.Ordinal])
+			delivery, err := protocol.NativeDelivery(&inbound[a.Ordinal], ctx, parent, uint64(len(outbound)+a.Ordinal))
+			if err != nil {
+				return nil, fmt.Errorf("%w: entry %d: %w", ErrSyncBlock, a.Index, err)
+			}
+			if delivery != nil {
+				sb.Txs = append(sb.Txs, delivery)
+			}
 		}
 	}
-
-	var skipOut, skipIn int
-	if len(s.Applied) > 0 {
-		switch first := s.Applied[0]; first.Role {
-		case protocol.RoleOutbound:
-			skipOut = first.Ordinal
-		case protocol.RoleInbound:
-			skipOut, skipIn = len(outbound), first.Ordinal
-		}
-	}
-	if skipOut > 0 || skipIn > 0 {
-		prefix := make([]protocol.OutboundSettlement, skipOut)
-		for i := range prefix {
-			prefix[i] = protocol.OutboundSettlement{Entry: &outbound[i], UserTx: userTxs[i]}
-		}
-		pairs, err := protocol.BuildSyncPairs(prefix, inbound[:skipIn], ctx, nonce)
-		if err != nil {
-			return nil, fmt.Errorf("%w: skipped prefix: %w", ErrSyncBlock, err)
-		}
-		nonce += uint64(len(pairs))
-	}
-	pairs, err := protocol.BuildSyncPairs(applied, deliveries, ctx, nonce)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrSyncBlock, err)
-	}
-	sb := &SyncBlock{Txs: append(protocol.SyncBlockTxs(pairs), userTxs[len(outbound):]...)}
-	for _, o := range applied {
-		sb.Outbound = append(sb.Outbound, *o.Entry)
-	}
+	sb.Txs = append(sb.Txs, userTxs[len(outbound):]...)
 	return sb, nil
 }
 
@@ -133,19 +132,19 @@ func ResumeTxs(localHash, settled common.Hash, existing, newContent [][]byte) ([
 // one it starts from nor the one it settles.
 var ErrResume = errors.New("resumed Sync block matches neither the entry nor the settled state")
 
-// ResumeNativeTxs is ResumeTxs under rollupX v0.1, where the gas limit of a
-// native transaction depends on its position. The local block is the
-// settled one when it ends with newContent, gas limits aside; otherwise it
-// must be the block the settlement starts from, and newContent is appended
-// to it.
+// ResumeNativeTxs is ResumeTxs under the rule sets of type 0x45, where the
+// gas limit of a native transaction depends on its position. The local block
+// is the settled one when its hash is the settled state, and then ends with
+// newContent, gas limits aside; otherwise it must be the block the
+// settlement starts from, and newContent is appended to it.
 func ResumeNativeTxs(localHash common.Hash, s *protocol.Settlement, existing, newContent [][]byte) ([][]byte, bool, error) {
-	if len(newContent) > 0 && localHash == s.FinalState {
+	if localHash == s.FinalState {
 		start := len(existing) - len(newContent)
 		if start < 0 {
 			return nil, false, fmt.Errorf("%w: settled suffix of %d transactions in a block of %d", ErrResume, len(newContent), len(existing))
 		}
 		for i, tx := range newContent {
-			same, err := sameUpToGas(existing[start+i], tx)
+			same, err := protocol.SameUpToNativeGas(existing[start+i], tx)
 			if err != nil {
 				return nil, false, err
 			}
@@ -159,27 +158,4 @@ func ResumeNativeTxs(localHash common.Hash, s *protocol.Settlement, existing, ne
 		return nil, false, fmt.Errorf("%w: local %x, entry %x, settled %x", ErrResume, localHash, s.EntryState, s.FinalState)
 	}
 	return append(slices.Clone(existing), newContent...), true, nil
-}
-
-// sameUpToGas reports whether a and b encode the same transaction, the gas
-// limits of native transactions aside.
-func sameUpToGas(a, b []byte) (bool, error) {
-	if bytes.Equal(a, b) {
-		return true, nil
-	}
-	if len(a) == 0 || len(b) == 0 || a[0] != protocol.NativeTxType || b[0] != protocol.NativeTxType {
-		return false, nil
-	}
-	x, err := protocol.DecodeNativeTx(a)
-	if err != nil {
-		return false, err
-	}
-	y, err := protocol.DecodeNativeTx(b)
-	if err != nil {
-		return false, err
-	}
-	x.GasLimit, y.GasLimit = 0, 0
-	ex, _ := x.MarshalBinary()
-	ey, _ := y.MarshalBinary()
-	return bytes.Equal(ex, ey), nil
 }

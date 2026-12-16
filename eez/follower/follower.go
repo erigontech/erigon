@@ -52,6 +52,11 @@ var (
 	// ErrL1HistoryIncomplete reports L1-only derivation that needs history
 	// L1 no longer serves, or did not end holding the root L1 finalized.
 	ErrL1HistoryIncomplete = errors.New("L1 history incomplete")
+	// ErrUnknownRollup reports an L1 that knows the rollup neither at its
+	// finalized block nor at its head while the local chain has history:
+	// the rollup id or registry is wrong, or the datadir belongs to another
+	// deployment or a reset L1.
+	ErrUnknownRollup = errors.New("L1 does not know the rollup of the local chain")
 )
 
 // Config tunes a Follower.
@@ -165,6 +170,8 @@ type Follower struct {
 	resumed                      bool
 	// floor is the L1 block a sync from peers seeded derivation at.
 	floor uint64
+	// rootRead is the last L1 finalized block whose root finalize read.
+	rootRead uint64
 	// progress is the state at the last progress line.
 	progress progress
 
@@ -587,6 +594,9 @@ func (f *Follower) boot(ctx context.Context) error {
 		if before, err = f.finalizedRoot(ctx); err != nil {
 			return err
 		}
+		if err := f.checkKnown(ctx, before); err != nil {
+			return err
+		}
 	}
 	if !f.resumed {
 		from, err := f.start(ctx)
@@ -795,12 +805,45 @@ func (f *Follower) sync(ctx context.Context) error {
 		if err := f.readFinalized(ctx); err != nil {
 			return err
 		}
-		if err := f.deriver.OnFinalized(ctx, f.l1Finalized); err != nil {
+		if err := f.finalize(ctx); err != nil {
 			return err
 		}
 		f.publish()
 	}
-	return f.deriver.OnFinalized(ctx, f.l1Finalized)
+	return f.finalize(ctx)
+}
+
+// finalize applies L1's finalized block. Past a restart, the rebuilt index
+// holds no settlement at or below it until L1 finalizes the resume point;
+// meanwhile the root L1's finalized block holds names the finalized block,
+// read once per L1 finalized block, again at the next step after a failed
+// read.
+func (f *Follower) finalize(ctx context.Context) error {
+	if err := f.deriver.OnFinalized(ctx, f.l1Finalized); err != nil {
+		return err
+	}
+	if f.l2.RollupX != nil || f.l1Finalized == f.rootRead || f.deriver.Settles(f.l1Finalized) {
+		return nil
+	}
+	c, err := l1.FinalizedCommitment(ctx, f.reader, f.l2.Registry, f.l2.RollupID)
+	switch {
+	case err == nil && c.Outcome == l1.CommitmentWait:
+		f.logger.Debug("[eez] L1's finalized root is unreadable; read again at the next step", "l1Finalized", f.l1Finalized, "cause", c.Cause)
+		return ctx.Err()
+	case err != nil || c.Outcome != l1.CommitmentAnchor:
+		f.rootRead = f.l1Finalized
+		f.logger.Debug("[eez] L1's finalized root names no block; finalized waits for a settlement", "l1Finalized", f.l1Finalized, "err", err)
+		return ctx.Err()
+	}
+	number, ok, err := f.chain.CanonicalNumber(ctx, c.Root)
+	if err != nil {
+		return err
+	}
+	f.rootRead = f.l1Finalized
+	if !ok {
+		return nil
+	}
+	return f.deriver.RaiseFinalized(ctx, number)
 }
 
 // readFinalized reads the latest finalized L1 block; there is none until L1
@@ -931,5 +974,5 @@ func halts(err error) bool {
 		errors.Is(err, l1.ErrUndecodable) || errors.Is(err, l1.ErrUnsupported) || errors.Is(err, ErrL1ChainID) || errors.Is(err, ErrL1Reference) ||
 		errors.Is(err, ErrSeedReorged) || errors.Is(err, ErrNotOnL1Chain) || errors.Is(err, ErrL1HistoryIncomplete) ||
 		errors.Is(err, l1.ErrNoStateReads) || errors.Is(err, l1.ErrZeroRoot) || errors.Is(err, l1.ErrNotRollups) ||
-		errors.Is(err, ErrPeerHistoryRefused)
+		errors.Is(err, ErrPeerHistoryRefused) || errors.Is(err, ErrUnknownRollup)
 }

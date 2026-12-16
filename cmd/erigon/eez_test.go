@@ -313,8 +313,9 @@ func TestDABudgetFollowsTheComposer(t *testing.T) {
 }
 
 // TestSettlementRefusesNoComposeTime: a composing settlement whose timing
-// leaves a rich Sync ticket under 100 ms refuses to start, naming the flags,
-// before it dials L1; one without fronts issues no ticket and starts.
+// leaves a rich Sync ticket under 100 ms refuses to start, naming the flags
+// and the compose time that clears it, before it dials L1; one without
+// fronts issues no ticket and starts, as one with that compose time does.
 func TestSettlementRefusesNoComposeTime(t *testing.T) {
 	eez.Register()
 	cfg := &eez.SequencerConfig{
@@ -325,10 +326,15 @@ func TestSettlementRefusesNoComposeTime(t *testing.T) {
 	require.ErrorIs(t, err, eez.ErrConfig)
 	require.ErrorIs(t, err, sequencer.ErrTiming)
 	require.ErrorContains(t, err, eez.SubmissionSlackFlag.Name)
+	require.ErrorContains(t, err, eez.ComposeTimeFlag.Name)
+	require.ErrorContains(t, err, "set the compose time to at least 300ms")
 	cfg.Composer.L1Front, cfg.Composer.ComposeListen = "", "127.0.0.1:0"
 	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, log.New())
 	require.ErrorIs(t, err, sequencer.ErrTiming, "the composer processes it serves would get no ticket either")
-	cfg.Composer.ComposeListen = ""
+	cfg.ComposeTime = 300 * time.Millisecond
+	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, log.New())
+	require.NotErrorIs(t, err, sequencer.ErrTiming)
+	cfg.ComposeTime, cfg.Composer.ComposeListen = 0, ""
 	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, log.New())
 	require.NotErrorIs(t, err, sequencer.ErrTiming)
 }

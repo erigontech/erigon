@@ -90,8 +90,8 @@ func TestConformanceFrames(t *testing.T) {
 		}
 	}
 	// The counts the conformance guide states.
-	require.Equal(t, 339, requests)
-	require.Equal(t, 338, replies)
+	require.Equal(t, 353, requests)
+	require.Equal(t, 352, replies)
 }
 
 // binding clears a frame's session binding and request ID, and a

@@ -357,7 +357,8 @@ func (c *ExecChain) Extend(ctx context.Context, parent *types.Header, in HeaderI
 // Assemble builds the block of exactly txs with header inputs in on the
 // head, with its receipts, without committing it.
 func (c *ExecChain) Assemble(ctx context.Context, in HeaderInputs, txs []types.Transaction) (*types.BlockWithReceipts, error) {
-	// Assembly binds a native transaction's gas limit to its position.
+	// Assembly binds the gas limit of a native transaction built at the cap
+	// to its position, and refuses one built with another (BindTxGas).
 	built, err := c.assemble(ctx, in.Number, c.parameters(in, &staticTxns{txs: txs}, true))
 	if err != nil {
 		return nil, err

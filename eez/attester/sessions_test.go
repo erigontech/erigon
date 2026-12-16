@@ -82,7 +82,7 @@ func (w *window) validate(t *testing.T, a *attachment, id []byte, epoch uint64) 
 // while every session is bound to a stream, and evicts the one retained
 // longest once one is.
 func TestSessionsAtCapacity(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	limits := DefaultLimits
 	limits.Sessions = 2
 	client := serve(t, w, limits)
@@ -107,7 +107,7 @@ func TestSessionsAtCapacity(t *testing.T) {
 // tip it reached and a fresh epoch, for Limits.Retain, then is evicted. A
 // retention timer that runs after a Resume stopped it evicts nothing.
 func TestRetainedSessionsExpire(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	synctest.Test(t, func(t *testing.T) {
 		svc := newService(t, w, DefaultLimits)
 		a := streamOf(t, svc, "")
@@ -148,7 +148,7 @@ func TestRetainedSessionsExpire(t *testing.T) {
 // TestOnlyTheOwnerResumes: a session resumes for the client that began it;
 // for any other it does not exist.
 func TestOnlyTheOwnerResumes(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	svc := newService(t, w, DefaultLimits)
 	a := streamOf(t, svc, "a")
 	ready, _ := a.handle(t.Context(), w.begin(t))
@@ -198,7 +198,7 @@ func TestFencedFinalizeSignsNothing(t *testing.T) {
 		err  error
 	}{{"check passes", nil}, {"check fails", l1.ErrReverted}} {
 		t.Run(c.name, func(t *testing.T) {
-			w := loadWindow(t, "captured-devnet-mixed-774")
+			w := loadWindow(t, "native-devnet-mixed-210")
 			cfg := w.config(t)
 			chain := &gated{MemoryChain: cfg.L1.(*recording.MemoryChain), entered: make(chan struct{}), release: make(chan struct{}), err: c.err}
 			cfg.L1 = chain
@@ -253,7 +253,7 @@ func rejectionCause(t *testing.T, records chan *log.Record) error {
 // TestComposerResumes: Erigon's composer proves its next window on the
 // session it began, resumed on a new stream, without a refusal.
 func TestComposerResumes(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	cfg := w.config(t)
 	cfg.Logger = log.New()
 	records := make(chan *log.Record, 256)
@@ -281,7 +281,7 @@ func TestComposerResumes(t *testing.T) {
 // supersedes while it waits for a worker is neither executed nor added to
 // the session.
 func TestFencedBlockIsDropped(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	synctest.Test(t, func(t *testing.T) {
 		limits := DefaultLimits
 		limits.Workers = 1
@@ -334,7 +334,7 @@ func samples(t *testing.T, s metrics.Summary) uint64 {
 // TestPanickedBlockFreesItsWorker: a block whose execution panics frees its
 // worker slot for the next one.
 func TestPanickedBlockFreesItsWorker(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	limits := DefaultLimits
 	limits.Workers = 1
 	svc := newService(t, w, limits)
@@ -379,7 +379,7 @@ func TestFencedBlockOnARetiredSession(t *testing.T) {
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			w := loadWindow(t, "captured-devnet-outbound-630")
+			w := loadWindow(t, "native-devnet-outbound-216")
 			limits := DefaultLimits
 			limits.Sessions = 1
 			svc := newService(t, w, limits)
@@ -408,7 +408,7 @@ func TestFencedBlockOnARetiredSession(t *testing.T) {
 // another stream resumed the session, is refused ABORTED; the resuming
 // stream's duplicate is validated.
 func TestFencedDuplicateIsAborted(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	svc := newService(t, w, DefaultLimits)
 	a := streamOf(t, svc, "")
 	ready, _ := a.handle(t.Context(), w.begin(t))
@@ -431,7 +431,7 @@ func TestFencedDuplicateIsAborted(t *testing.T) {
 // composer can drop loses its ProveFailure when answered ABORTED: the
 // superseded operation must not change the composer's candidate.
 func TestSupersededRejectionHasNoDetails(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	svc := newService(t, w, DefaultLimits)
 	s := anchored(10, 1)
 	s.id = common.Hash{1}
@@ -492,7 +492,7 @@ func TestFinalizedRangeFitsAWindow(t *testing.T) {
 // TestPanicLeavesTheServiceUp: a stream whose operation panics ends, its
 // session retired, and leaves the attester to the other streams.
 func TestPanicLeavesTheServiceUp(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	svc := newService(t, w, DefaultLimits)
 	client := dialProver(t, listenUnder(t, svc, DefaultAdmission))
 	s := openStream(t, client)
@@ -519,7 +519,7 @@ func TestLastBlockHasNoChild(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, window, 1)
 	require.Equal(t, s.anchorHash, pre)
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	svc := newService(t, w, DefaultLimits)
 	a := streamOf(t, svc, "")
 	s.id = common.Hash{1}
@@ -538,7 +538,7 @@ func TestLastBlockHasNoChild(t *testing.T) {
 // retained sessions holding blocks, the one retained longest first, until it
 // fits. An invalid block evicts none.
 func TestSessionsSize(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	size := func(i int) uint64 { return uint64(proto.Size(w.frame(i))) }
 	limits := DefaultLimits
 	limits.SessionsSize = 2*size(0) + size(1) - 1
@@ -574,7 +574,7 @@ func TestSessionsSize(t *testing.T) {
 // blocks, the one retained longest first, no more than they must, and evict
 // none when evicting every retained one would not make it.
 func TestReclaim(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	limits := DefaultLimits
 	limits.SessionsSize = 10
 	svc := newService(t, w, limits)
@@ -613,7 +613,7 @@ func TestReclaim(t *testing.T) {
 // TestSessionsSizeBoundsConcurrentBlocks: of two blocks the sessions have
 // room for one at a time, both executing at once, one is added.
 func TestSessionsSizeBoundsConcurrentBlocks(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
+	w := loadWindow(t, "native-devnet-outbound-216")
 	synctest.Test(t, func(t *testing.T) {
 		limits := DefaultLimits
 		limits.Workers = 2

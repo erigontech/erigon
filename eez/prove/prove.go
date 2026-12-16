@@ -18,7 +18,7 @@
 // prove.v1.Prover/ProveStream, on a session it keeps across proofs.
 //
 // proto/prove.proto is copied unchanged from eez-association/eez-rollup0 at
-// 4e80655 (crates/eez-control-rpc/proto/prove.proto), MIT licensed; provepb
+// d15778b (crates/eez-control-rpc/proto/prove.proto), MIT licensed; provepb
 // is generated from it by the root Makefile's grpc target. The session
 // follows that revision's crates/eez-control-rpc/SPEC.md.
 package prove

@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/chain"
+	core "github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -207,36 +208,30 @@ func (e *Engine) burnProtocolBalances(ibs *state.IntraBlockState) error {
 // txs[i] completes a cross-chain group: a delivery on its own, or the user
 // transaction after a load.
 func (e *Engine) PostProcessTx(_ *chain.Config, ibs *state.IntraBlockState, txs types.Transactions, i int) error {
-	if e.l2.RuleSet() != config.RollupXV01 || !completesGroup(txs, i) {
+	if e.l2.RuleSet() != config.RollupXV01 || !systemtx.EndsGroup(txs, i) {
 		return nil
 	}
 	return e.burnProtocolBalances(ibs)
 }
 
-// BindTxGas gives a rollupX v0.1 native transaction the gas its block admits,
-// at most protocol.NativeTxGasCap.
+// BindTxGas gives a native transaction built at protocol.NativeTxGasCap the
+// gas its block admits, at most the cap; one built with other gas must
+// already have it.
 func (e *Engine) BindTxGas(txn types.Transaction, gasLeft uint64) (types.Transaction, error) {
 	native, ok := txn.(*systemtx.NativeTransaction)
-	if !ok || e.l2.RuleSet() != config.RollupXV01 {
+	if !ok || !config.HasNativeTxs(e.l2.RuleSet()) {
 		return txn, nil
 	}
-	gas := protocol.NativeTxGasLimit(gasLeft)
-	if gas == native.GetGasLimit() {
+	switch gas := protocol.NativeTxGasLimit(gasLeft); native.GetGasLimit() {
+	case gas:
 		return txn, nil
+	case protocol.NativeTxGasCap:
+		body := native.Body()
+		body.GasLimit = gas
+		return systemtx.NewNative(body)
+	default:
+		return nil, fmt.Errorf("%w: %d, want %d", core.ErrGasLimitPosition, native.GetGasLimit(), gas)
 	}
-	body := native.Body()
-	body.GasLimit = gas
-	return systemtx.NewNative(body)
-}
-
-func completesGroup(txs types.Transactions, i int) bool {
-	switch txs[i].Type() {
-	case protocol.NativeTxType:
-		return nativeCall(txs[i]) == protocol.ExecuteIncomingCrossChainCallSelector
-	case protocol.HistoryTxType, protocol.SystemTxType:
-		return false
-	}
-	return i > 0 && txs[i-1].Type() == protocol.NativeTxType && nativeCall(txs[i-1]) == protocol.LoadExecutionTableSelector
 }
 
 // nativeCall returns the selector of a native transaction's call to EEZL2.
@@ -280,15 +275,15 @@ func (e *Engine) finalize(ibs *state.IntraBlockState, withdrawals []*types.Withd
 }
 
 // IsServiceTransaction reports whether sender is the system address of type
-// 0x76, whose transactions execute fee-free. Types 0x45 and 0x46 are
-// fee-free by their messages.
+// 0x76, whose transactions execute fee-free under rollupX v0.0.1. Types 0x45
+// and 0x46 are fee-free by their messages.
 func (e *Engine) IsServiceTransaction(sender accounts.Address, _ rules.SystemCall) bool {
-	return e.l2.RuleSet() != config.RollupXV01 && sender == systemAddress
+	return e.l2.RuleSet() == config.RollupX && sender == systemAddress
 }
 
 // ValidateBlockPostExecution applies the default checks and rejects blob
-// transactions, which EEZ chains do not support, and under rollupX v0.1 the
-// misplaced system transactions.
+// transactions, which EEZ chains do not support, and under the rule sets of
+// type 0x45 the misplaced system transactions.
 func (e *Engine) ValidateBlockPostExecution(chainConfig *chain.Config, header *types.Header, gasUsed, blobGasUsed uint64,
 	checkReceipts, checkBloom bool, receipts types.Receipts, txns types.Transactions, logger log.Logger,
 ) error {
@@ -297,25 +292,29 @@ func (e *Engine) ValidateBlockPostExecution(chainConfig *chain.Config, header *t
 			return fmt.Errorf("%w: block %d: blob transaction %d", rules.ErrInvalidBlock, header.Number.Uint64(), i)
 		}
 	}
-	if e.l2.RuleSet() == config.RollupXV01 {
-		if err := e.validateV01(header, receipts, txns); err != nil {
+	if config.HasNativeTxs(e.l2.RuleSet()) {
+		if err := e.validateSystemTxs(header, receipts, txns); err != nil {
 			return fmt.Errorf("%w: block %d: %w", rules.ErrInvalidBlock, header.Number.Uint64(), err)
 		}
 	}
 	return e.Merge.ValidateBlockPostExecution(chainConfig, header, gasUsed, blobGasUsed, checkReceipts, checkBloom, receipts, txns, logger)
 }
 
-// validateV01 checks the positions of the rollupX v0.1 system transactions:
-// a history update only first and in an update block, succeeding without
-// logs; a native transaction calling loadExecutionTable or
-// executeIncomingCrossChainCall; and every load followed by an ordinary
-// transaction. Execution checks a native transaction's gas (BindTxGas).
-func (e *Engine) validateV01(header *types.Header, receipts types.Receipts, txns types.Transactions) error {
+// validateSystemTxs checks the positions of the system transactions: a
+// native transaction calling loadExecutionTable or
+// executeIncomingCrossChainCall, every load followed by an ordinary
+// transaction, and no type 0x76; under rollupX v0.1 a history update only
+// first and in an update block, succeeding without logs. Execution checks a
+// native transaction's gas (BindTxGas).
+func (e *Engine) validateSystemTxs(header *types.Header, receipts types.Receipts, txns types.Transactions) error {
+	v01 := e.l2.RuleSet() == config.RollupXV01
 	withReceipts := len(receipts) == len(txns)
 	for i, txn := range txns {
 		switch txn.Type() {
 		case protocol.HistoryTxType:
 			switch {
+			case !v01:
+				return fmt.Errorf("history update %d outside rollupX v0.1", i)
 			case i > 0:
 				return fmt.Errorf("history update at %d", i)
 			case !e.l2.RollupX.HistoryUpdate(header.Number.Uint64()):
@@ -327,7 +326,7 @@ func (e *Engine) validateV01(header *types.Header, receipts types.Receipts, txns
 			switch call := nativeCall(txn); {
 			case call != protocol.LoadExecutionTableSelector && call != protocol.ExecuteIncomingCrossChainCallSelector:
 				return fmt.Errorf("native transaction %d calls %x", i, call)
-			case call == protocol.LoadExecutionTableSelector && (i+1 == len(txns) || systemType(txns[i+1].Type())):
+			case call == protocol.LoadExecutionTableSelector && (i+1 == len(txns) || systemtx.IsSystem(txns[i+1])):
 				return fmt.Errorf("load %d without its user transaction", i)
 			}
 		case protocol.SystemTxType:
@@ -335,10 +334,6 @@ func (e *Engine) validateV01(header *types.Header, receipts types.Receipts, txns
 		}
 	}
 	return nil
-}
-
-func systemType(t byte) bool {
-	return t == protocol.NativeTxType || t == protocol.HistoryTxType || t == protocol.SystemTxType
 }
 
 // Prepare sets the proof-of-stake difficulty.

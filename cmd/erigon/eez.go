@@ -322,10 +322,11 @@ func daBudget(cfg *eez.SequencerConfig, k uint64) int {
 
 func sequencerTiming(l2 *config.L2Config, cfg *eez.SequencerConfig) sequencer.Timing {
 	return sequencer.Timing{
-		L1:    time.Duration(l2.L1BlockTime) * time.Second,
-		L2:    time.Duration(l2.BlockInterval) * time.Second,
-		Proof: cfg.ProofTime,
-		Slack: cfg.SubmissionSlack,
+		L1:          time.Duration(l2.L1BlockTime) * time.Second,
+		L2:          time.Duration(l2.BlockInterval) * time.Second,
+		Proof:       cfg.ProofTime,
+		Slack:       cfg.SubmissionSlack,
+		ComposeTime: cfg.ComposeTime,
 	}
 }
 
@@ -343,7 +344,7 @@ func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.
 	if composesEffects(c) {
 		// With too little time, no rich Sync ticket is issued at any slot.
 		if err := timing.CheckSyncComposeTime(); err != nil {
-			return nil, nil, fmt.Errorf("%w: --%s and --%s: %w", eez.ErrConfig, eez.ProofTimeFlag.Name, eez.SubmissionSlackFlag.Name, err)
+			return nil, nil, fmt.Errorf("%w: --%s, --%s and --%s: %w", eez.ErrConfig, eez.ProofTimeFlag.Name, eez.SubmissionSlackFlag.Name, eez.ComposeTimeFlag.Name, err)
 		}
 	}
 	node, err := l1.DialRPC(ctx, c.L1, logger)
@@ -448,9 +449,14 @@ func newRemoteComposers(ctx context.Context, chainConfig *chain.Config, cfg *eez
 		return nil, nil, fmt.Errorf("%w: --%s serves the heads the sequencer signs, which this rule set's sequencer does not sign", eez.ErrConfig, eez.ComposeListenFlag.Name)
 	}
 	l2 := chainConfig.L2.(*config.L2Config)
-	if t := sequencerTiming(l2, cfg); c.TicketTimeout >= t.L2 {
+	timing := sequencerTiming(l2, cfg)
+	if c.TicketTimeout >= timing.L2 {
 		// A composer that never answers costs every block that long.
-		return nil, nil, fmt.Errorf("%w: --%s %s must be below the L2 block time, %s", eez.ErrConfig, eez.ComposeTicketTimeoutFlag.Name, c.TicketTimeout, t.L2)
+		return nil, nil, fmt.Errorf("%w: --%s %s must be below the L2 block time, %s", eez.ErrConfig, eez.ComposeTicketTimeoutFlag.Name, c.TicketTimeout, timing.L2)
+	}
+	if err := timing.CheckTicketTimeout(c.TicketTimeout); err != nil {
+		logger.Warn("[eez] the ticket timeout can leave a rich Sync ticket no time", "event", "eez.sequencer.timing.ticket_timeout_over_compose_time",
+			"flags", "--"+eez.ComposeTicketTimeoutFlag.Name+", --"+eez.ComposeTimeFlag.Name, "err", err)
 	}
 	link, err := composeConfig(ctx, chainConfig, chain)
 	if err != nil {
@@ -472,14 +478,14 @@ func newRemoteComposers(ctx context.Context, chainConfig *chain.Config, cfg *eez
 		},
 		L1ChainID: l2.L1ChainID, L2ChainID: link.L2ChainID,
 	}, logger)
-	if host, _, err := net.SplitHostPort(c.ComposeListen); err == nil {
+	if host, _, err := net.SplitHostPort(c.ComposeListen); err == nil && c.ComposeTLS == nil {
 		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-			logger.Warn("[eez] compose.v1 listens beyond loopback: a composer process proves nothing but its secret", "event", "eez.sequencer.compose.not_loopback",
+			logger.Warn("[eez] compose.v1 listens beyond loopback in plaintext: a composer process proves nothing but its secret", "event", "eez.sequencer.compose.not_loopback",
 				"addr", c.ComposeListen)
 		}
 	}
 	server := compose.NewServer(link, signer.Address(), signer, chain, remote, logger)
-	return remote, &composeServer{addr: c.ComposeListen, grpc: server.GRPC(), logger: logger}, nil
+	return remote, &composeServer{addr: c.ComposeListen, grpc: server.GRPC(c.ComposeTLS), mutualTLS: c.ComposeTLS != nil, logger: logger}, nil
 }
 
 // composeConfig returns the compose.v1 configuration of the chain of
@@ -503,9 +509,10 @@ func composeConfig(ctx context.Context, chainConfig *chain.Config, chain *derive
 
 // composeServer serves compose.v1 at addr.
 type composeServer struct {
-	addr   string
-	grpc   *grpc.Server
-	logger log.Logger
+	addr      string
+	grpc      *grpc.Server
+	mutualTLS bool
+	logger    log.Logger
 }
 
 func (s *composeServer) Start() error {
@@ -518,7 +525,7 @@ func (s *composeServer) Start() error {
 			s.logger.Error("[eez] compose.v1 server stopped", "err", err)
 		}
 	}()
-	s.logger.Info("[eez] compose.v1 listening for composers", "event", "eez.sequencer.compose.listening", "addr", ln.Addr())
+	s.logger.Info("[eez] compose.v1 listening for composers", "event", "eez.sequencer.compose.listening", "addr", ln.Addr(), "mutualTLS", s.mutualTLS)
 	return nil
 }
 
@@ -978,7 +985,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 	if seq != nil {
 		n.RegisterLifecycle(seq)
 		logger.Info("[eez] sequencer mode", "feeRecipient", cfg.Sequencer.FeeRecipient, "proofTime", cfg.Sequencer.ProofTime,
-			"submissionSlack", cfg.Sequencer.SubmissionSlack, "maxDepth", cfg.Sequencer.MaxDepth)
+			"submissionSlack", cfg.Sequencer.SubmissionSlack, "composeTime", cfg.Sequencer.ComposeTime, "maxDepth", cfg.Sequencer.MaxDepth)
 	}
 	logger.Info("[eez] follower mode", "chaindata", dirs.Chaindata, "l1", l1Source(cfg), "l1Only", l1Only)
 	switch {

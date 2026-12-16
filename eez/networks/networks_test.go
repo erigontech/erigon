@@ -33,18 +33,18 @@ import (
 )
 
 // T-GEN-1: the state root and EEZL2 code hash are those of
-// testing/kurtosis/l2-genesis-profile.json; the genesis hash was recomputed
-// outside Erigon from the header fields reth derives for this genesis.
+// testing/kurtosis/l2-genesis-profile.json at d15778bf; the genesis hash is
+// what the reference's genesis_block_hash computes for this genesis.
 func TestDevnetGenesis(t *testing.T) {
 	block, ibs, err := genesiswrite.GenesisToBlock(Devnet.Genesis)
 	require.NoError(t, err)
-	require.Equal(t, common.HexToHash("0xb015fd4359695a92c09e587870e1c04920dcf308d4e6649259de5596c77de75e"), block.Root())
+	require.Equal(t, common.HexToHash("0x7d55b3e3b358507b006d2ab73e347e939985d126be7eb865f29e0c49d4988517"), block.Root())
 	require.Equal(t, Devnet.GenesisStateRoot, block.Root())
 	require.Equal(t, Devnet.GenesisHash, block.Hash())
 
 	codeHash, err := ibs.GetCodeHash(accounts.InternAddress(protocol.EEZL2Address))
 	require.NoError(t, err)
-	require.Equal(t, common.HexToHash("0x958bcd64899023e3ab7cea07a73c4f8e65731f3df69d640a5d91737377d976ed"), codeHash.Value())
+	require.Equal(t, common.HexToHash("0xab051a3551ca4e94b31ca2569617305294bb85085e787088eff1f4c95a97c625"), codeHash.Value())
 }
 
 // TestMain checks, before any test registers them, that the networks are not

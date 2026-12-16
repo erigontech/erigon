@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/protocol/da"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -72,67 +73,78 @@ func (s *settlement) checkDA(cands []candidate, out []outbound, in []*protocol.I
 	if err := sameTxs(p.BlockTxs(last), t.block.Transactions(), omitted); err != nil {
 		return refuse(codes.FailedPrecondition, "terminal block %d: %w", t.block.NumberU64(), err)
 	}
-	if len(p.Actions) != len(cands) {
-		return refuse(codes.FailedPrecondition, "%d actions for %d effects", len(p.Actions), len(cands))
-	}
-	var (
-		settlements []protocol.OutboundSettlement
-		sidecars    []protocol.ExecutionEntry
-		o, d        int
-	)
-	for k, c := range cands {
-		index := k + 1
-		got, err := protocol.EntryFromAction(&p.Actions[k], rid)
-		if err != nil {
-			return refuse(codes.FailedPrecondition, "action %d: %w", k, err)
-		}
-		var want *protocol.ExecutionEntry
-		if c.inbound {
-			if want, err = protocol.NewInboundSidecar(in[d]); err != nil {
-				return refuse(codes.Internal, "entry %d: %w", index, err)
-			}
-			sidecars = append(sidecars, *want)
-			d++
-		} else {
-			e := s.batch.Entries[out[o].index]
-			e.RollupUpdates, e.RollingHash, e.ReturnData = []protocol.RollupUpdate{}, common.Hash{}, p.Actions[k].ReturnData
-			want = &e
-			if err := s.completes(index, p.Actions[k].ReturnData); err != nil {
-				return err
-			}
-			user, err := encodeTx(t.block.Transactions()[out[o].tx])
-			if err != nil {
-				return refuse(codes.Internal, "entry %d: %w", index, err)
-			}
-			settlements = append(settlements, protocol.OutboundSettlement{Entry: want, UserTx: user})
-			o++
-		}
-		if err := sameEntry(got, want); err != nil {
-			return refuse(codes.FailedPrecondition, "action %d: %w", k, err)
-		}
+	if len(p.Brackets) != len(cands) {
+		return refuse(codes.FailedPrecondition, "%d actions for %d effects", len(p.Brackets), len(cands))
 	}
 	if len(cands) == 0 {
 		return nil
 	}
-	first := -1
-	for i, sys := range t.system {
-		if sys {
-			first = i
-			break
-		}
-	}
+	// The outbound groups precede the deliveries (checkOutbound), each
+	// group's index its position among them.
 	ctx := protocol.SyncTxContext{ChainID: s.profile.chainID, RollupID: rid, EEZL2: protocol.EEZL2Address}
-	pairs, err := protocol.BuildSyncPairs(settlements, sidecars, ctx, t.block.Transactions()[first].GetNonce())
-	if err != nil {
-		return refuse(codes.FailedPrecondition, "Sync block: %w", err)
-	}
 	var rebuilt [][]byte
-	for _, pair := range pairs {
-		rebuilt = append(rebuilt, pair.SystemTx)
-		if pair.UserTx != nil {
-			rebuilt = append(rebuilt, pair.UserTx)
+	var o, d int
+	for k, c := range cands {
+		index, bracket := k+1, p.Brackets[k]
+		if c.inbound {
+			if len(bracket) != 1 {
+				return refuse(codes.FailedPrecondition, "action %d: a delivery of %d calls", k, len(bracket))
+			}
+			got, err := protocol.EntryFromAction(&bracket[0], rid)
+			if err != nil {
+				return refuse(codes.FailedPrecondition, "action %d: %w", k, err)
+			}
+			want, err := protocol.NewInboundSidecar(in[d])
+			if err != nil {
+				return refuse(codes.Internal, "entry %d: %w", index, err)
+			}
+			if err := sameEntry(got, want); err != nil {
+				return refuse(codes.FailedPrecondition, "action %d: %w", k, err)
+			}
+			delivery, err := protocol.NativeDelivery(want, ctx, s.parent, uint64(len(out)+d))
+			if err != nil {
+				return refuse(codes.FailedPrecondition, "Sync block: inbound entry %d: %w", d, err)
+			}
+			if delivery != nil {
+				rebuilt = append(rebuilt, delivery)
+			}
+			d++
+			continue
 		}
+		// The entry settles the bracket's calls, each with its own result.
+		e := s.batch.Entries[out[o].index]
+		if len(bracket) != len(e.L2ToL1Calls) {
+			return refuse(codes.FailedPrecondition, "action %d: %d calls for an entry of %d", k, len(bracket), len(e.L2ToL1Calls))
+		}
+		entries := make([]protocol.ExecutionEntry, len(bracket))
+		for j := range bracket {
+			got, err := protocol.EntryFromAction(&bracket[j], rid)
+			if err != nil {
+				return refuse(codes.FailedPrecondition, "action %d call %d: %w", k, j, err)
+			}
+			want := e
+			want.L2ToL1Calls = e.L2ToL1Calls[j : j+1 : j+1]
+			want.RollupUpdates, want.RollingHash, want.ReturnData = []protocol.RollupUpdate{}, common.Hash{}, bracket[j].ReturnData
+			if err := sameEntry(got, &want); err != nil {
+				return refuse(codes.FailedPrecondition, "action %d call %d: %w", k, j, err)
+			}
+			entries[j] = want
+		}
+		if err := s.completes(index, bracket); err != nil {
+			return err
+		}
+		user, err := encodeTx(t.block.Transactions()[out[o].tx])
+		if err != nil {
+			return refuse(codes.Internal, "entry %d: %w", index, err)
+		}
+		load, err := protocol.NativeLoad(entries, user, ctx, s.parent, uint64(o))
+		if err != nil {
+			return refuse(codes.FailedPrecondition, "Sync block: outbound entry %d: %w", o, err)
+		}
+		rebuilt = append(rebuilt, load, user)
+		o++
 	}
+	// The replay checked each native transaction's gas at its position.
 	if err := sameTxs(rebuilt, t.block.Transactions(), nil); err != nil {
 		return refuse(codes.FailedPrecondition, "terminal block %d is not the Sync block its effects rebuild: %w", t.block.NumberU64(), err)
 	}
@@ -140,25 +152,26 @@ func (s *settlement) checkDA(cands []candidate, out []outbound, in []*protocol.I
 }
 
 // completes requires entry index's rolling hash to be the L1 seed over its
-// update, then the call of its one L2-to-L1 call, which succeeded returning
-// ret.
-func (s *settlement) completes(index int, ret []byte) error {
+// update, then each of its L2-to-L1 calls, which succeeded returning its
+// result in bracket.
+func (s *settlement) completes(index int, bracket []da.Action) error {
 	e := &s.batch.Entries[index]
-	call := e.L2ToL1Calls[0]
-	hash, err := protocol.CrossChainCallHash(&protocol.CallHashInput{
-		SourceAddress:  call.SourceAddress,
-		SourceRollupID: call.SourceRollupID,
-		TargetAddress:  call.TargetAddress,
-		TargetRollupID: protocol.MainnetRollupID,
-		Value:          call.Value,
-		Data:           call.Data,
-	})
-	if err != nil {
-		return refuse(codes.FailedPrecondition, "entry %d: %w", index, err)
-	}
 	r := protocol.L1EntrySeed(e.RollupUpdates, common.Hash{})
-	r.CallBegin(hash)
-	r.CallEnd(true, ret)
+	for j, call := range e.L2ToL1Calls {
+		hash, err := protocol.CrossChainCallHash(&protocol.CallHashInput{
+			SourceAddress:  call.SourceAddress,
+			SourceRollupID: call.SourceRollupID,
+			TargetAddress:  call.TargetAddress,
+			TargetRollupID: protocol.MainnetRollupID,
+			Value:          call.Value,
+			Data:           call.Data,
+		})
+		if err != nil {
+			return refuse(codes.FailedPrecondition, "entry %d: %w", index, err)
+		}
+		r.CallBegin(hash)
+		r.CallEnd(true, bracket[j].ReturnData)
+	}
 	if r.Sum() != e.RollingHash {
 		return refuse(codes.FailedPrecondition, "entry %d: rolling hash %x, not %x", index, e.RollingHash, r.Sum())
 	}
@@ -166,7 +179,7 @@ func (s *settlement) completes(index int, ret []byte) error {
 }
 
 // sameTxs requires enc to be the EIP-2718 encodings of txs, less those
-// omitted, in order.
+// omitted, in order, the gas limits of native transactions aside.
 func sameTxs(enc [][]byte, txs types.Transactions, omitted map[int]bool) error {
 	j := 0
 	for i, tx := range txs {
@@ -180,7 +193,11 @@ func sameTxs(enc [][]byte, txs types.Transactions, omitted map[int]bool) error {
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(enc[j], want) {
+		same, err := protocol.SameUpToNativeGas(enc[j], want)
+		if err != nil {
+			return err
+		}
+		if !same {
 			return fmt.Errorf("transaction %d differs", i)
 		}
 		j++

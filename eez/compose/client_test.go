@@ -18,6 +18,7 @@ package compose
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"testing"
@@ -66,7 +67,14 @@ type following struct {
 // follow has a client of h subscribe with c, expecting signer's heads.
 func follow(t *testing.T, h *harness, c Config, signer common.Address) *following {
 	t.Helper()
-	client, err := NewClient("http://"+h.addr, c, signer, testDomain, "test", log.New())
+	return followAt(t, h, "http://"+h.addr, nil, c, signer)
+}
+
+// followAt is follow through the listener of h at url, reached under
+// tlsConfig.
+func followAt(t *testing.T, h *harness, url string, tlsConfig *tls.Config, c Config, signer common.Address) *following {
+	t.Helper()
+	client, err := NewClient(url, tlsConfig, c, signer, testDomain, "test", log.New())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close() })
 	f := &following{harness: h, client: client, heads: make(chan *seqsig.VerifiedHead, 8), requests: make(chan Request, 8), newest: NewNewestTicket(), done: make(chan error, 1)}
@@ -254,7 +262,7 @@ func TestClientReconnectsWithinItsRetryBound(t *testing.T) {
 	addr := lis.Addr().String()
 	require.NoError(t, lis.Close())
 	h := signedHarness(t)
-	client, err := NewClient("http://"+addr, testConfig, testSequencer, testDomain, "test", log.New())
+	client, err := NewClient("http://"+addr, nil, testConfig, testSequencer, testDomain, "test", log.New())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close() })
 	ctx, cancel := context.WithCancel(t.Context())
@@ -265,7 +273,7 @@ func TestClientReconnectsWithinItsRetryBound(t *testing.T) {
 	time.Sleep(30 * time.Second)
 	back, err := new(net.ListenConfig).Listen(t.Context(), "tcp", addr)
 	require.NoError(t, err)
-	g := h.server.GRPC()
+	g := h.server.GRPC(nil)
 	go func() { _ = g.Serve(back) }()
 	t.Cleanup(g.Stop)
 	start := time.Now()

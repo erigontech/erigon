@@ -288,6 +288,14 @@ func TestValidateChain(t *testing.T) {
 	require.NoError(t, rollupX.ValidateChain(valid()))
 	require.NoError(t, rollup0.ValidateChain(chain.TestChainOsakaConfig))
 	require.ErrorIs(t, rollup0.ValidateChain(valid()), ErrInvalid)
+	for name, mod := range map[string]func(*chain.Config){
+		"Amsterdam": func(c *chain.Config) { c.AmsterdamTime = common.NewUint64(100) },
+		"Bogota":    func(c *chain.Config) { c.BogotaTime = common.NewUint64(100) },
+	} {
+		cfg := chain.TestChainOsakaConfig.Copy()
+		mod(cfg)
+		require.ErrorIs(t, rollup0.ValidateChain(cfg), ErrInvalid, "rollup0 with %s", name)
+	}
 	for _, tc := range []struct {
 		name string
 		mod  func(*chain.Config)

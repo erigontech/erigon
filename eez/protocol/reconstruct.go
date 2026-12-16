@@ -364,6 +364,8 @@ func (r *RollupXReconstruction) SyncSuffix(ctx SyncTxContext, out, in []int, non
 	})
 }
 
+var errNonceOverflow = errors.New("system nonce overflow")
+
 // NativeSuffix is SyncSuffix under rollupX v0.1: type-0x45 transactions,
 // each identified by its group's index among the batch's outbound
 // transactions then deliveries, under the L1 parent parentHash of the
@@ -371,15 +373,7 @@ func (r *RollupXReconstruction) SyncSuffix(ctx SyncTxContext, out, in []int, non
 // what their positions leave.
 func (r *RollupXReconstruction) NativeSuffix(ctx SyncTxContext, out, in []int, parentHash common.Hash) ([][]byte, error) {
 	return r.suffix(out, in, func(group int, value uint256.Int, input []byte) ([]byte, error) {
-		tx := NativeTx{
-			ChainID:    ctx.ChainID,
-			SourceHash: SourceHash(ctx.ChainID, parentHash, uint64(group)),
-			GasLimit:   NativeTxGasCap,
-			To:         ctx.EEZL2,
-			Value:      value,
-			Input:      input,
-		}
-		return tx.MarshalBinary()
+		return nativeTx(ctx, parentHash, uint64(group), value, input)
 	})
 }
 

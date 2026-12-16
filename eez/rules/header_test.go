@@ -48,26 +48,11 @@ func (r headerReader) GetHeader(hash common.Hash, number uint64) *types.Header {
 	return nil
 }
 
-// windowTiming is the block interval and L1 block time of the deployment
-// each window was recorded on: the Kurtosis devnet, or 1 s Chiado ones.
-var windowTiming = map[string][2]uint64{
-	"stateless-block-13":           {1, 5},
-	"stateless-checkpoint-2175":    {1, 5},
-	"nonzero-outbound-630":         {1, 5},
-	"captured-devnet-window-84":    {2, 12},
-	"captured-devnet-window-468":   {2, 12},
-	"captured-devnet-anchor-402":   {2, 12},
-	"captured-devnet-inbound-624":  {2, 12},
-	"captured-devnet-outbound-630": {2, 12},
-	"captured-devnet-outbound-678": {2, 12},
-	"captured-devnet-mixed-774":    {2, 12},
-}
-
 // windowHeaders returns the headers of a recorded window, preceded by the
 // parent of its first block from that block's witness.
 func windowHeaders(t *testing.T, name string) (*chain.Config, []*types.Header) {
 	t.Helper()
-	systemtx.Register() // window 468 carries type-0x76 transactions
+	systemtx.Register() // the windows carry EEZ transaction types
 	w, err := testfixtures.LoadWindow(name)
 	require.NoError(t, err)
 	var cfg chain.Config
@@ -81,12 +66,13 @@ func windowHeaders(t *testing.T, name string) (*chain.Config, []*types.Header) {
 		require.NoError(t, rlp.DecodeBytes(b.RLP, &block))
 		headers = append(headers, block.Header())
 	}
+	interval, l1Time := testfixtures.WindowTiming(name)
 	cfg.L2 = &config.L2Config{
 		RollupID:      1,
 		L1ChainID:     7331,
 		Registry:      common.HexToAddress("0x01"),
-		BlockInterval: windowTiming[name][0],
-		L1BlockTime:   windowTiming[name][1],
+		BlockInterval: interval,
+		L1BlockTime:   l1Time,
 		BlockGasLimit: headers[1].GasLimit,
 	}
 	return &cfg, headers

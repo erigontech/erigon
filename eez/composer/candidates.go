@@ -22,7 +22,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/internal/stateless"
-	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/types"
@@ -30,20 +29,6 @@ import (
 
 // ErrFailedEffect refuses a Sync block one of whose effects failed.
 var ErrFailedEffect = errors.New("a Sync block effect failed")
-
-// PairEnds returns the lengths of the prefixes of txs that end a
-// cross-chain effect: after each user transaction, and after each system
-// transaction that consumes its own entry, being followed by another or by
-// the end of the block.
-func PairEnds(txs types.Transactions) []int {
-	var ends []int
-	for i, tx := range txs {
-		if tx.Type() != protocol.SystemTxType || i+1 == len(txs) || txs[i+1].Type() == protocol.SystemTxType {
-			ends = append(ends, i+1)
-		}
-	}
-	return ends
-}
 
 // Candidates returns the hashes of the siblings of sync, a Sync block, that
 // carry its first n transactions for n 0 and each of ends: the blocks a

@@ -321,7 +321,7 @@ func countSystemTxs(blocks []*types.Block) int {
 	var n int
 	for _, b := range blocks {
 		for _, tx := range b.Transactions() {
-			if tx.Type() == protocol.SystemTxType {
+			if tx.Type() == protocol.NativeTxType {
 				n++
 			}
 		}
@@ -433,7 +433,7 @@ func TestFetch(t *testing.T) {
 			var p eth.BlockBodiesPacket66
 			require.NoError(t, rlp.DecodeBytes(data, &p))
 			for _, b := range p.BlockBodiesPacket {
-				if n := len(b.Transactions); n > 0 && b.Transactions[n-1].Type() == protocol.SystemTxType {
+				if n := len(b.Transactions); n > 0 && b.Transactions[n-1].Type() == protocol.NativeTxType {
 					b.Transactions = b.Transactions[:n-1]
 					tampered = true
 				}

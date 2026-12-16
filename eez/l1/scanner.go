@@ -114,8 +114,12 @@ type ScannedBatch struct {
 	// L1Time and L1MixDigest are the timestamp and mixHash of the L1 block.
 	L1Time      uint64
 	L1MixDigest common.Hash
-	TxHash      common.Hash
-	TxIndex     uint64
+	// L1Parent is the parent of the L1 block for a rollup0 batch in an L1
+	// block with a live post of the rollup, the parent that post's proof binds
+	// and the native transactions name; zero for a timeless batch otherwise.
+	L1Parent common.Hash
+	TxHash   common.Hash
+	TxIndex  uint64
 	// Input is the posting transaction's input.
 	Input []byte
 	// BlobHashes are the versioned hashes of the posting transaction's
@@ -301,6 +305,9 @@ func (s *Scanner) scanBlock(ctx context.Context, k blockKey, logs []*types.Log) 
 	if err != nil {
 		return nil, fmt.Errorf("block %d (%x): %w", k.number, k.hash, err)
 	}
+	// A live post binds its L1 block's parent, which every post of the rollup
+	// in that block then derives under.
+	live := !s.rollupX && slices.ContainsFunc(posted, func(p protocol.PostedBatch) bool { return p.Batch.BlockNumber == protocol.LiveBlockNumber })
 	var out []ScannedBatch
 	for i, p := range posted {
 		if len(settlements[i].Applied) == 0 {
@@ -310,11 +317,16 @@ func (s *Scanner) scanBlock(ctx context.Context, k blockKey, logs []*types.Log) 
 		if err != nil {
 			return nil, err
 		}
+		var parent common.Hash
+		if live {
+			parent = h.ParentHash
+		}
 		out = append(out, ScannedBatch{
 			L1Block:     k.number,
 			L1BlockHash: k.hash,
 			L1Time:      h.Time,
 			L1MixDigest: h.MixDigest,
+			L1Parent:    parent,
 			TxHash:      txHashes[i],
 			TxIndex:     p.TxIndex,
 			Input:       inputs[i],

@@ -43,7 +43,13 @@ var testL1Parent = common.Hash{0x1a}
 func richOf(t *testing.T, parent *types.Block, gasUsed uint64, b byte) *composepb.RichSyncBlock {
 	t.Helper()
 	systemtx.Register()
-	load, err := systemtx.New(protocol.SystemTx{ChainID: testL2ChainID, To: protocol.EEZL2Address})
+	load, err := systemtx.NewNative(protocol.NativeTx{
+		ChainID:    testL2ChainID,
+		SourceHash: protocol.SourceHash(testL2ChainID, testL1Parent, 0),
+		GasLimit:   protocol.NativeTxGasCap,
+		To:         protocol.EEZL2Address,
+		Input:      protocol.LoadExecutionTableSelector[:],
+	})
 	require.NoError(t, err)
 	l2Key, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -181,22 +187,26 @@ func TestRichOutcomeOffersTheNext(t *testing.T) {
 	require.NotNil(t, b.outcome(t).GetProverFailed())
 }
 
-// TestRichNotPostedStrikesNoOne: NotPosted reports the settlement's own
-// failure, a missed proof start, a missing witness or an import that failed
-// otherwise than by a refusal: the composer hears it, unstruck.
-func TestRichNotPostedStrikesNoOne(t *testing.T) {
+// TestRichNotPostedStrikes: NotPosted, the held block's batch not posted,
+// strikes its composer, so a block that fails alone does not win every
+// slot; the other answer is released unstruck.
+func TestRichNotPostedStrikes(t *testing.T) {
 	h := newHarness(t)
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
-	c := h.composer(t, 1)
+	a, b := h.composer(t, 1), h.composer(t, 2)
 	out := h.asked(t, parent)
-	rich(c, t, c.ticket(t), richOf(t, parent, 1, 1))
+	rich(a, t, a.ticket(t), richOf(t, parent, 900, 1))
+	rich(b, t, b.ticket(t), richOf(t, parent, 100, 2))
 	answered(t, out)
 	require.Nil(t, h.remote.Outcome(&composepb.Outcome{Kind: &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}}}))
-	require.NotNil(t, c.outcome(t).GetNotPosted())
+	require.NotNil(t, a.outcome(t).GetNotPosted())
+	require.NotNil(t, b.outcome(t).GetNotPosted())
 	h.remote.mu.Lock()
 	defer h.remote.mu.Unlock()
-	require.NotEqual(t, Struck, h.remote.sessions.standing(InstanceOf(c.secret), h.remote.lastTicket+1))
+	next := h.remote.lastTicket + 1
+	require.Equal(t, Struck, h.remote.sessions.standing(InstanceOf(a.secret), next))
+	require.NotEqual(t, Struck, h.remote.sessions.standing(InstanceOf(b.secret), next))
 }
 
 // TestRichTicketWithoutABlock: "nothing to compose" answers nothing; with

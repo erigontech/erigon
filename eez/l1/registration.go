@@ -66,6 +66,23 @@ func ReadRecord(ctx context.Context, sr StateReader, registry common.Address, ro
 	return record, nil
 }
 
+// RegisteredRecord reads the registry's record of rollupID after blockHash,
+// nil when the block holds no registry code or no record of the rollup.
+func RegisteredRecord(ctx context.Context, sr StateReader, registry common.Address, rollupID uint64, blockHash common.Hash) (*protocol.RollupConfig, error) {
+	code, err := sr.CodeAt(ctx, registry, blockHash)
+	if err != nil {
+		return nil, fmt.Errorf("registry code: %w", err)
+	}
+	if len(code) == 0 {
+		return nil, nil
+	}
+	record, err := ReadRecord(ctx, sr, registry, rollupID, blockHash)
+	if err != nil || record.RollupContract == (common.Address{}) {
+		return nil, err
+	}
+	return record, nil
+}
+
 // ReadKey reads, after blockHash, manager's verificationKey of proofSystem
 // and, when nonzero, the proof system's signer().
 func ReadKey(ctx context.Context, sr StateReader, manager, proofSystem common.Address, blockHash common.Hash) (Key, error) {

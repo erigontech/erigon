@@ -142,12 +142,16 @@ func (s *session) find(hash common.Hash) (uint64, bool) {
 	return 0, false
 }
 
-// rewind drops the blocks after n, the anchor or a validated block, at a
-// fresh epoch, which it returns; their replacements are unproved
-// (control-RPC SPEC §4, §5).
-func (s *session) rewind(n uint64) uint64 {
+// drop drops the blocks after n, the anchor or a validated block; their
+// replacements are unproved (control-RPC SPEC §4, §5).
+func (s *session) drop(n uint64) {
 	s.blocks = slices.Delete(s.blocks, int(n-s.anchorNumber), len(s.blocks))
 	s.proved = min(s.proved, n)
+}
+
+// rewind drops the blocks after n at a fresh epoch, which it returns.
+func (s *session) rewind(n uint64) uint64 {
+	s.drop(n)
 	s.epoch++
 	return s.epoch
 }
@@ -353,19 +357,52 @@ func (a *attachment) hold(sess *session) bool {
 	return true
 }
 
-// take binds the stream to session id if its client owns it, and returns the
-// session's tip; ok is false otherwise.
-func (a *attachment) take(id common.Hash) (tip uint64, hash common.Hash, ok bool) {
+// resumeTarget is the target of a Resume at number and hash: none, its zero
+// kind, a checkpoint or an expected tip (control-RPC SPEC §4).
+type resumeTarget struct {
+	kind   targetKind
+	number uint64
+	hash   common.Hash
+}
+
+type targetKind uint8
+
+const (
+	// toCheckpoint resumes at the anchor or a validated block, dropping the
+	// blocks after it.
+	toCheckpoint targetKind = iota + 1
+	// atExpectedTip resumes only at that tip.
+	atExpectedTip
+)
+
+// take binds the stream to session id if its client owns it and target
+// holds, fencing the stream bound before, and returns the session's tip.
+func (a *attachment) take(id common.Hash, target resumeTarget) (tip uint64, hash common.Hash, err error) {
 	s := a.svc
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sess := s.sessions[id]
 	if sess == nil || sess.owner != a.client.owner() {
-		return 0, common.Hash{}, false
+		return 0, common.Hash{}, expect(codes.NotFound, "no session %x", id)
+	}
+	// A target that does not hold leaves the stream bound before attached.
+	tip, hash, _ = sess.tip()
+	switch target.kind {
+	case toCheckpoint:
+		if n, ok := sess.find(target.hash); !ok || n != target.number {
+			return 0, common.Hash{}, expect(codes.FailedPrecondition, "checkpoint %d (%x) is not retained", target.number, target.hash)
+		}
+	case atExpectedTip:
+		if tip != target.number || hash != target.hash {
+			return 0, common.Hash{}, expect(codes.FailedPrecondition, "the tip is %d (%x), not %d (%x)", tip, hash, target.number, target.hash)
+		}
 	}
 	sess.attach(a)
+	if target.kind == toCheckpoint {
+		sess.drop(target.number)
+	}
 	tip, hash, _ = sess.tip()
-	return tip, hash, true
+	return tip, hash, nil
 }
 
 // parent is the validated block n, if any, else the hash and state root of

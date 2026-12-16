@@ -63,31 +63,30 @@ func appendMessage(out []byte, m *Message) []byte {
 }
 
 // Messages returns the stream ParsePayload reads p from: the
-// RollupOperation, then one bracket per action with empty tx_data.
+// RollupOperation, then each bracket with empty tx_data, initiated from its
+// first call's source rollup.
 func (p *Payload) Messages() []Message {
-	msgs := make([]Message, 0, 1+4*len(p.Actions))
-	msgs = append(msgs, Message{Type: RollupOperation, RollupID: p.RollupID, Data: p.Operations})
-	for i := range p.Actions {
-		a := &p.Actions[i]
-		ret := Message{Type: ReturnSuccess, Data: a.ReturnData}
-		if !a.Success {
-			ret.Type = ReturnFail
+	msgs := []Message{{Type: RollupOperation, RollupID: p.RollupID, Data: p.Operations}}
+	for _, bracket := range p.Brackets {
+		msgs = append(msgs, Message{Type: InitiateCrossRollupTransaction, RollupID: bracket[0].SourceRollupID, Data: []byte{}})
+		for i := range bracket {
+			a := &bracket[i]
+			ret := Message{Type: ReturnSuccess, Data: a.ReturnData}
+			if !a.Success {
+				ret.Type = ReturnFail
+			}
+			msgs = append(msgs, Message{
+				Type:        Call,
+				RollupID:    a.TargetRollupID,
+				FromRollup:  a.SourceRollupID,
+				FromAddress: a.SourceAddress,
+				ToAddress:   a.TargetAddress,
+				Value:       a.Value,
+				Gas:         a.Gas,
+				Data:        a.Data,
+			}, ret)
 		}
-		call := Message{
-			Type:        Call,
-			RollupID:    a.TargetRollupID,
-			FromRollup:  a.SourceRollupID,
-			FromAddress: a.SourceAddress,
-			ToAddress:   a.TargetAddress,
-			Value:       a.Value,
-			Gas:         a.Gas,
-			Data:        a.Data,
-		}
-		msgs = append(msgs,
-			Message{Type: InitiateCrossRollupTransaction, RollupID: a.SourceRollupID, Data: []byte{}},
-			call, ret,
-			Message{Type: FinishCrossRollupTransaction},
-		)
+		msgs = append(msgs, Message{Type: FinishCrossRollupTransaction})
 	}
 	return msgs
 }

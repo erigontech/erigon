@@ -18,6 +18,7 @@ package follower_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -179,4 +180,126 @@ func TestL1OnlyRootCheck(t *testing.T) {
 	require.ErrorIs(t, n.follower.Boot(t.Context()), follower.ErrL1HistoryIncomplete)
 	require.False(t, n.logged("boot catch-up failed"), "boot stops without retrying")
 	require.NoError(t, newNode(t, struct{ l1.ChainReader }{c.L1}).follower.Boot(t.Context()))
+}
+
+// TestL1OnlyBootRaisesFinalized: an L1-only restart from a checkpoint above
+// L1's finalized block finalizes the root that block holds, which L1
+// finalized while the node was down.
+func TestL1OnlyBootRaisesFinalized(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	composeBatches(t, c, 1, 2)
+	finalizeHead(t, c)
+	composeBatches(t, c, 1, 2)
+	second, err := c.L1.Head(t.Context())
+	require.NoError(t, err)
+	composeBatches(t, c, 1, 2)
+	n := newNode(t, c.L1)
+	require.NoError(t, n.follower.Boot(t.Context()))
+	require.Equal(t, uint64(2), n.follower.Status().Finalized)
+
+	require.NoError(t, c.L1.Finalize(second.Number))
+	again := n.restart(t, c.L1, n.chain.Chain)
+	require.NoError(t, again.follower.Boot(t.Context()))
+	require.Zero(t, again.chain.Built(), "resumed from the checkpoint")
+	require.Equal(t, uint64(4), again.follower.Status().Finalized)
+	finalized, err := n.chain.Finalized(t.Context())
+	require.NoError(t, err)
+	h, err := n.chain.HeaderByNumber(t.Context(), 4)
+	require.NoError(t, err)
+	require.Equal(t, h.Hash(), finalized, "the execution module's finalized block")
+}
+
+// unregistered is an L1 whose registry holds no record of the rollup.
+type unregistered struct{ *recording.MemoryChain }
+
+func (unregistered) CallAt(context.Context, l1.Call, common.Hash) ([]byte, error) {
+	return make([]byte, 96), nil
+}
+
+// TestL1OnlyBootRefusesUnknownRollup: an L1-only boot over local history
+// stops when L1 knows the rollup neither at its finalized block nor at its
+// head: the rollup id or registry is wrong, or the datadir belongs to another
+// deployment. A fresh datadir has none to protect.
+func TestL1OnlyBootRefusesUnknownRollup(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	composeBatches(t, c, 1, 2)
+	finalizeHead(t, c)
+	n := newNode(t, c.L1)
+	require.NoError(t, n.follower.Boot(t.Context()))
+
+	again := n.restart(t, unregistered{c.L1}, n.chain.Chain)
+	require.ErrorIs(t, again.follower.Boot(t.Context()), follower.ErrUnknownRollup)
+	require.False(t, again.logged("boot catch-up failed"), "boot stops without retrying")
+
+	require.NoError(t, newNode(t, unregistered{c.L1}).follower.Boot(t.Context()))
+}
+
+// TestRestartRaisesFinalized: past a restart from a checkpoint above L1's
+// finalized block, L1 finalizing a block below the checkpoint finalizes the
+// root that block holds, which the rebuilt index cannot name.
+func TestRestartRaisesFinalized(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	composeBatches(t, c, 1, 2)
+	finalizeHead(t, c)
+	composeBatches(t, c, 1, 2)
+	second, err := c.L1.Head(t.Context())
+	require.NoError(t, err)
+	composeBatches(t, c, 1, 2)
+	n := newNode(t, c.L1)
+	require.NoError(t, n.follower.Boot(t.Context()))
+	require.Equal(t, uint64(2), n.follower.Status().Finalized)
+
+	again := n.restart(t, c.L1, n.chain.Chain)
+	require.NoError(t, again.follower.Boot(t.Context()))
+	require.Equal(t, uint64(2), again.follower.Status().Finalized)
+	require.NoError(t, c.L1.Finalize(second.Number))
+	require.NoError(t, again.follower.Handle(t.Context(), l1.Finalized{Head: *second}))
+	require.Equal(t, uint64(4), again.follower.Status().Finalized)
+	finalized, err := n.chain.Finalized(t.Context())
+	require.NoError(t, err)
+	h, err := n.chain.HeaderByNumber(t.Context(), 4)
+	require.NoError(t, err)
+	require.Equal(t, h.Hash(), finalized, "the execution module's finalized block")
+}
+
+// flakyRegistry is an L1 whose registry reads fail while failing is set.
+type flakyRegistry struct {
+	*recording.MemoryChain
+	failing atomic.Bool
+}
+
+func (r *flakyRegistry) CallAt(ctx context.Context, call l1.Call, blockHash common.Hash) ([]byte, error) {
+	if r.failing.Load() {
+		return nil, errors.New("registry unreadable")
+	}
+	return r.MemoryChain.CallAt(ctx, call, blockHash)
+}
+
+// TestRestartRetriesTheFinalizedRoot: a read of L1's finalized root that
+// fails past a restart is retried at the next step, at the same L1
+// finalized block.
+func TestRestartRetriesTheFinalizedRoot(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	composeBatches(t, c, 1, 2)
+	finalizeHead(t, c)
+	composeBatches(t, c, 1, 2)
+	second, err := c.L1.Head(t.Context())
+	require.NoError(t, err)
+	composeBatches(t, c, 1, 2)
+	src := &flakyRegistry{MemoryChain: c.L1}
+	n := newNode(t, src)
+	require.NoError(t, n.follower.Boot(t.Context()))
+
+	again := n.restart(t, src, n.chain.Chain)
+	require.NoError(t, again.follower.Boot(t.Context()))
+	require.Equal(t, uint64(2), again.follower.Status().Finalized)
+	src.failing.Store(true)
+	require.NoError(t, c.L1.Finalize(second.Number))
+	require.NoError(t, again.follower.Handle(t.Context(), l1.Finalized{Head: *second}))
+	require.Equal(t, uint64(2), again.follower.Status().Finalized)
+	src.failing.Store(false)
+	head, err := c.L1.Head(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, again.follower.Handle(t.Context(), l1.NewHead{Head: *head}))
+	require.Equal(t, uint64(4), again.follower.Status().Finalized)
 }

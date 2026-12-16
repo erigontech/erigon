@@ -37,6 +37,8 @@ import (
 	"github.com/erigontech/erigon/eez/follower"
 	"github.com/erigontech/erigon/eez/internal/stateless"
 	"github.com/erigontech/erigon/eez/networks"
+	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/protocol/da"
 	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/eez/witness"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
@@ -140,6 +142,45 @@ func TestRecordValidated(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, got)
 	require.Equal(t, want, got)
+}
+
+// TestRecordZeroValueDelivery: the witness of a Sync block whose native
+// transaction moves no ether holds its sender, which stateless execution
+// reads, whether that account exists or not.
+func TestRecordZeroValueDelivery(t *testing.T) {
+	for name, funded := range map[string]bool{"absent": false, "funded": true} {
+		t.Run(name, func(t *testing.T) {
+			c := derivertest.NewComposer(t)
+			first := derivertest.Block{Extra: []byte{}, Txs: [][]byte{}}
+			if funded {
+				first.Txs = [][]byte{c.Transfer(protocol.NativeSystemAddress, 1)}
+			}
+			b := c.Compose([]da.Action{{
+				SourceRollupID: protocol.MainnetRollupID, TargetRollupID: 1,
+				SourceAddress: common.HexToAddress("0x11"), TargetAddress: common.HexToAddress("0xa11ce"),
+				Data: []byte{}, Success: true, ReturnData: []byte{},
+			}}, first, derivertest.Block{Extra: []byte{}, Txs: [][]byte{}})
+			sync := b.Blocks[1]
+			require.Equal(t, protocol.NativeTxType, sync.Transactions()[0].Type())
+
+			m, chain := derivertest.NewL2(t)
+			f, err := follower.New(c.L1, chain, derivertest.Config(), follower.DefaultConfig, log.New())
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			go func() { _ = f.Run(ctx) }()
+			st, err := witness.Open(t.Context(), t.TempDir(), log.New())
+			require.NoError(t, err)
+			defer st.Close()
+			capture := witness.NewCapture(jsonrpc.NewHeadWitnesses(m.DB, m.BlockReader, m.Engine), st, func() uint64 { return 0 })
+
+			require.NoError(t, f.Insert(ctx, b.Blocks[:1], nil))
+			require.NoError(t, f.Import(ctx, sync, func(blockTx kv.TemporalTx, parentState kv.TemporalGetter) error {
+				return capture.RecordValidated(ctx, blockTx, parentState, sync.Header())
+			}))
+			replay(t, st, m.Engine, sync)
+		})
+	}
 }
 
 // finality covers.

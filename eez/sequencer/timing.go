@@ -44,11 +44,15 @@ type Timing struct {
 	// Slack is how early the proven batch must reach L1 before the next L1
 	// block.
 	Slack time.Duration
+	// ComposeTime is the least time from the Sync trigger to the proof start,
+	// for the blocks the trigger makes and the Sync block's composition.
+	ComposeTime time.Duration
 }
 
 // Validate reports a timing without a layout: L2 not whole seconds, K not an
-// integer from 2 to MaxCatchup, or no room for the proof and the slack before
-// the next L1 block and within the K-1 blocks before the Sync block.
+// integer from 2 to MaxCatchup, or no room for the proof, the slack and the
+// compose time before the next L1 block and within the K-1 blocks before the
+// Sync block.
 func (t Timing) Validate() error {
 	invalid := func(format string, args ...any) error {
 		return fmt.Errorf("%w: %s", ErrTiming, fmt.Sprintf(format, args...))
@@ -56,8 +60,8 @@ func (t Timing) Validate() error {
 	switch {
 	case t.L1 <= 0 || t.L2 <= 0 || t.Proof <= 0:
 		return invalid("L1 block time %s, L2 block time %s and proof time %s must be positive", t.L1, t.L2, t.Proof)
-	case t.Slack < 0:
-		return invalid("negative submission slack %s", t.Slack)
+	case t.Slack < 0 || t.ComposeTime < 0:
+		return invalid("negative submission slack %s or compose time %s", t.Slack, t.ComposeTime)
 	case t.L2%time.Second != 0:
 		// Block heights are whole-second timestamps divided by L2.
 		return invalid("L2 block time %s is not a whole number of seconds", t.L2)
@@ -69,10 +73,10 @@ func (t Timing) Validate() error {
 		// A catch-up steps back from its target by whole slots; with more than
 		// MaxCatchup blocks in one it cannot reach a Sync block.
 		return invalid("K = %d; a catch-up of at most %d blocks cannot reach a Sync block", t.K(), MaxCatchup)
-	case t.Proof+t.Slack >= t.L1:
-		return invalid("proof time %s plus slack %s must be below L1 block time %s", t.Proof, t.Slack, t.L1)
-	case t.Proof+t.Slack > time.Duration(t.K()-1)*t.L2:
-		return invalid("proof time %s plus slack %s exceed the %d L2 blocks before the Sync block", t.Proof, t.Slack, t.K()-1)
+	case t.budget() >= t.L1:
+		return invalid("proof time %s, slack %s and compose time %s must sum below L1 block time %s", t.Proof, t.Slack, t.ComposeTime, t.L1)
+	case t.budget() > time.Duration(t.K()-1)*t.L2:
+		return invalid("proof time %s, slack %s and compose time %s exceed the %d L2 blocks before the Sync block", t.Proof, t.Slack, t.ComposeTime, t.K()-1)
 	}
 	return nil
 }
@@ -91,11 +95,15 @@ func (t Timing) CheckGenesis(genesis, l1 uint64) error {
 // K is the number of L2 blocks per L1 block.
 func (t Timing) K() uint64 { return uint64(t.L1 / t.L2) }
 
+// budget is the time a slot keeps after its trigger.
+func (t Timing) budget() time.Duration { return t.Proof + t.Slack + t.ComposeTime }
+
 // Future is the number of blocks per slot produced ahead of their timestamps:
-// ceil((Proof+Slack)/L2) - 1, so the proven batch reaches L1 Slack before
-// the next L1 block.
+// ceil((Proof+Slack+ComposeTime)/L2) - 1, so the trigger leaves at least
+// ComposeTime before the proof start and the proven batch reaches L1 Slack
+// before the next L1 block.
 func (t Timing) Future() uint64 {
-	blocks := uint64((t.Proof + t.Slack + t.L2 - 1) / t.L2)
+	blocks := uint64((t.budget() + t.L2 - 1) / t.L2)
 	return blocks - min(blocks, 1)
 }
 
@@ -139,23 +147,59 @@ func (t Timing) Share(now time.Time, ts, blocks uint64) (time.Duration, bool) {
 	return time.Duration(left/int64(blocks+syncBlockShares)) * time.Millisecond, true
 }
 
+// ComposeWindow is the time from a slot's trigger to its proof start,
+// (Future+1)·L2 - Proof - Slack: at least ComposeTime, and less than one L2
+// block more.
+func (t Timing) ComposeWindow() time.Duration {
+	return time.Duration(t.Future()+1)*t.L2 - t.Proof - t.Slack
+}
+
 // SyncComposeTime is the time from a slot's trigger to its Sync block's
 // compose deadline, SyncPrepareMargin before the proof start: the most a
 // rich Sync ticket gets. Zero when the margin takes all of it.
 func (t Timing) SyncComposeTime() time.Duration {
-	return max(t.L1-t.ProofWindowOpen()-t.Proof-t.Slack-SyncPrepareMargin, 0)
+	return max(t.ComposeWindow()-SyncPrepareMargin, 0)
 }
 
 // CheckSyncComposeTime reports a timing whose trigger leaves a rich Sync
 // ticket under MinTicket: no composer could compose a cross-chain block.
+// The error names the compose time that clears it, when one fits.
 func (t Timing) CheckSyncComposeTime() error {
 	left := t.SyncComposeTime()
 	if left >= MinTicket {
 		return nil
 	}
-	need := SyncPrepareMargin + MinTicket
-	return fmt.Errorf("%w: proof time %s and submission slack %s on %s L2 blocks leave %s from the Sync trigger to the Sync block's compose deadline, %s before the proof start, under the %s a rich Sync ticket needs; their sum must be at least %s below a whole multiple of the L2 block time, such as %s",
-		ErrTiming, t.Proof, t.Slack, t.L2, left, SyncPrepareMargin, MinTicket, need, t.L1-t.ProofWindowOpen()-need)
+	return fmt.Errorf("%w: proof time %s, submission slack %s and compose time %s on %s L2 blocks fire the Sync trigger %s before the proof start, which leaves %s to the Sync block's compose deadline, %s before the proof start, under the %s a rich Sync ticket needs; %s",
+		ErrTiming, t.Proof, t.Slack, t.ComposeTime, t.L2, t.ComposeWindow(), left, SyncPrepareMargin, MinTicket, t.composeTimeFix(SyncPrepareMargin+MinTicket, ""))
+}
+
+// CheckTicketTimeout reports a ticket timeout over the Sync block's compose
+// time less MinTicket: a block ticket that takes its whole timeout just
+// before the trigger leaves no time for a rich Sync ticket.
+func (t Timing) CheckTicketTimeout(timeout time.Duration) error {
+	left := t.SyncComposeTime()
+	if left >= timeout+MinTicket {
+		return nil
+	}
+	return fmt.Errorf("%w: the Sync trigger leaves %s to the Sync block's compose deadline, under the ticket timeout %s plus the %s a rich Sync ticket needs, so a block ticket that takes its whole timeout just before the trigger leaves no time for a rich Sync ticket; %s",
+		ErrTiming, left, timeout, MinTicket, t.composeTimeFix(SyncPrepareMargin+MinTicket+timeout, "the ticket timeout"))
+}
+
+// composeTimeFix tells how to give the trigger need before the proof start:
+// lower first, when named, else a compose time of need where the timing
+// takes one, else less proof time or slack.
+func (t Timing) composeTimeFix(need time.Duration, first string) string {
+	with := t
+	with.ComposeTime = need
+	switch fits := with.Validate() == nil; {
+	case !fits && first != "":
+		return "no compose time fits: lower " + first + ", the proof time or the slack"
+	case !fits:
+		return "no compose time fits: lower the proof time or the slack"
+	case first != "":
+		return fmt.Sprintf("lower %s, or set the compose time to at least %s, or change the proof time or the slack", first, need)
+	}
+	return fmt.Sprintf("set the compose time to at least %s, or change the proof time or the slack", need)
 }
 
 // Shape is the kind of a trigger's Composition.

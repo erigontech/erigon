@@ -32,6 +32,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 	"github.com/urfave/cli/v3"
+	"google.golang.org/grpc/credentials"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -44,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 	"github.com/erigontech/erigon/p2p/enode"
 )
 
@@ -146,6 +148,10 @@ var (
 		Usage: "How early a slot's batch must reach L1 before the next L1 block",
 		Value: 100 * time.Millisecond,
 	}
+	ComposeTimeFlag = cli.DurationFlag{
+		Name:  "eez.compose.time",
+		Usage: "Least time from a slot's Sync trigger to its proof start, for composing the Sync block; it adds blocks produced ahead of their timestamps",
+	}
 	SequencerMaxDepthFlag = cli.Uint64Flag{
 		Name:  "eez.sequencer.maxdepth",
 		Usage: "Blocks past the latest settlement at which a steady slot pauses, 0 for no cap; the catch-up that follows ignores it",
@@ -232,9 +238,33 @@ var (
 		Usage: "how long a Live, Future or plain Sync block waits for the composers' answers, from 100ms to below the L2 block time",
 		Value: 500 * time.Millisecond,
 	}
+	ComposeTLSCACertFlag = cli.StringFlag{
+		Name:  "eez.compose.tls.cacert",
+		Usage: "PEM file of the authorities signing the composer processes' certificates; with --eez.compose.tls.cert and --eez.compose.tls.key, compose.v1 runs over mutual TLS and serves only the holders of such a certificate",
+	}
+	ComposeTLSCertFlag = cli.StringFlag{
+		Name:  "eez.compose.tls.cert",
+		Usage: "PEM certificate chain the compose.v1 listener serves",
+	}
+	ComposeTLSKeyFlag = cli.StringFlag{
+		Name:  "eez.compose.tls.key",
+		Usage: "PEM private key of --eez.compose.tls.cert",
+	}
 	ComposerSequencerFlag = cli.StringFlag{
 		Name:  "eez.composer.sequencer",
-		Usage: "http://host:port of a sequencer's compose.v1 listener (its --eez.compose.listen): the node is a composer process of that sequencer, building its blocks and following the heads --eez.sequencer.address signs",
+		Usage: "http://host:port, or https://host:port with the --eez.composer.sequencer.tls flags, of a sequencer's compose.v1 listener (its --eez.compose.listen): the node is a composer process of that sequencer, building its blocks and following the heads --eez.sequencer.address signs",
+	}
+	ComposerSequencerTLSCACertFlag = cli.StringFlag{
+		Name:  "eez.composer.sequencer.tls.cacert",
+		Usage: "PEM file of the authorities signing the https sequencer's certificate",
+	}
+	ComposerSequencerTLSCertFlag = cli.StringFlag{
+		Name:  "eez.composer.sequencer.tls.cert",
+		Usage: "PEM certificate chain the composer process presents to the https sequencer",
+	}
+	ComposerSequencerTLSKeyFlag = cli.StringFlag{
+		Name:  "eez.composer.sequencer.tls.key",
+		Usage: "PEM private key of --eez.composer.sequencer.tls.cert",
 	}
 	ComposerNameFlag = cli.StringFlag{
 		Name:  "eez.composer.name",
@@ -287,10 +317,11 @@ var Flags = []cli.Flag{
 	&EnabledFlag, &L1RPCFlag, &L1KVFlag, &L1BeaconFlag, &L1BlobsFlag, &L1PollFlag, &L1LogChunkFlag, &L1ReorgDepthFlag, &SequencerRPCFlag, &SyncL1OnlyFlag,
 	&P2PListenFlag, &P2PPeersFlag, &SequencerAddressFlag,
 	&ChainFlag, &HTTPPortFlag, &HTTPAPIFlag, &PortFlag, &BootnodesFlag, &StaticPeersFlag, &TrustedPeersFlag,
-	&SequencerFlag, &ProofTimeFlag, &SubmissionSlackFlag, &SequencerMaxDepthFlag, &SequencerFeeRecipientFlag, &SequencerKeyFileFlag,
+	&SequencerFlag, &ProofTimeFlag, &SubmissionSlackFlag, &ComposeTimeFlag, &SequencerMaxDepthFlag, &SequencerFeeRecipientFlag, &SequencerKeyFileFlag,
 	&ComposerFlag, &PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag, &L1BuilderFlag, &L1PriorityFeeFlag,
 	&BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag,
-	&ComposeListenFlag, &ComposeTicketTimeoutFlag, &ComposerSequencerFlag, &ComposerNameFlag, &ComposerFeeRecipientFlag,
+	&ComposeListenFlag, &ComposeTicketTimeoutFlag, &ComposeTLSCACertFlag, &ComposeTLSCertFlag, &ComposeTLSKeyFlag,
+	&ComposerSequencerFlag, &ComposerSequencerTLSCACertFlag, &ComposerSequencerTLSCertFlag, &ComposerSequencerTLSKeyFlag, &ComposerNameFlag, &ComposerFeeRecipientFlag,
 	&L1ChainIDFlag, &RegistryFlag, &RegistryDeployBlockFlag, &RollupIDFlag, &L1BlockTimeFlag, &L2BlockTimeFlag,
 }
 
@@ -334,8 +365,8 @@ type Config struct {
 
 // SequencerConfig is the configuration of a node's sequencer.
 type SequencerConfig struct {
-	ProofTime, SubmissionSlack time.Duration
-	MaxDepth                   uint64
+	ProofTime, SubmissionSlack, ComposeTime time.Duration
+	MaxDepth                                uint64
 	// FeeRecipient is the produced blocks' beneficiary; zero selects the
 	// chain's fee collector.
 	FeeRecipient common.Address
@@ -368,6 +399,8 @@ type ComposerConfig struct {
 	// compose.v1; TicketTimeout bounds the wait for a block's answers.
 	ComposeListen string
 	TicketTimeout time.Duration
+	// ComposeTLS, when set, secures compose.v1 with mutual TLS.
+	ComposeTLS credentials.TransportCredentials
 }
 
 // Fronts is where a composer reads L1 and takes cross-chain transactions.
@@ -393,6 +426,8 @@ type ComposerProcessConfig struct {
 	// Sequencer is the URL of the sequencer's compose.v1 listener; Name names
 	// the process in its logs.
 	Sequencer, Name string
+	// SequencerTLS reaches an https Sequencer.
+	SequencerTLS *tls.Config
 	// FeeRecipient is the beneficiary of the blocks; zero selects the
 	// chain's fee collector.
 	FeeRecipient common.Address
@@ -487,6 +522,26 @@ func attestersTLS(cmd *cli.Command, attesters []Attester) (*tls.Config, error) {
 		return nil, fmt.Errorf("%w: --eez.attesters.tls: %w", ErrConfig, err)
 	}
 	return config, nil
+}
+
+// tlsFiles returns the files of the CA, certificate and key flags of one end
+// of mutual TLS: all three set, or none, which returns nil.
+func tlsFiles(cmd *cli.Command, flags ...*cli.StringFlag) ([]string, error) {
+	var files, missing []string
+	for _, f := range flags {
+		if v := cmd.String(f.Name); v != "" {
+			files = append(files, v)
+		} else {
+			missing = append(missing, "--"+f.Name)
+		}
+	}
+	switch len(files) {
+	case 0:
+		return nil, nil
+	case len(flags):
+		return files, nil
+	}
+	return nil, fmt.Errorf("%w: %s not set: mutual TLS takes all of the CA, certificate and key flags, or none for plaintext", ErrConfig, strings.Join(missing, " and "))
 }
 
 // L2Flags are the l2 section fields set on the command line.
@@ -642,7 +697,7 @@ func addressFlag(cmd *cli.Command, f *cli.StringFlag) (common.Address, error) {
 // sequencerConfig reads the sequencer flags, nil without --eez.sequencer.
 func sequencerConfig(cmd *cli.Command) (*SequencerConfig, error) {
 	if !cmd.Bool(SequencerFlag.Name) {
-		refused := []cli.Flag{&ProofTimeFlag, &SubmissionSlackFlag, &SequencerMaxDepthFlag, &SequencerFeeRecipientFlag, &SequencerKeyFileFlag}
+		refused := []cli.Flag{&ProofTimeFlag, &SubmissionSlackFlag, &ComposeTimeFlag, &SequencerMaxDepthFlag, &SequencerFeeRecipientFlag, &SequencerKeyFileFlag}
 		if !cmd.IsSet(ComposerSequencerFlag.Name) {
 			refused = append(append(refused, &ComposerFlag), composerFlags...)
 		}
@@ -656,6 +711,7 @@ func sequencerConfig(cmd *cli.Command) (*SequencerConfig, error) {
 	s := &SequencerConfig{
 		ProofTime:       cmd.Duration(ProofTimeFlag.Name),
 		SubmissionSlack: cmd.Duration(SubmissionSlackFlag.Name),
+		ComposeTime:     cmd.Duration(ComposeTimeFlag.Name),
 		MaxDepth:        cmd.Uint64(SequencerMaxDepthFlag.Name),
 	}
 	if s.ProofTime <= 0 {
@@ -685,7 +741,7 @@ func sequencerConfig(cmd *cli.Command) (*SequencerConfig, error) {
 	return s, nil
 }
 
-var composerFlags = []cli.Flag{&PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag, &L1BuilderFlag, &L1PriorityFeeFlag, &BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag, &ComposeListenFlag, &ComposeTicketTimeoutFlag}
+var composerFlags = []cli.Flag{&PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag, &L1BuilderFlag, &L1PriorityFeeFlag, &BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag, &ComposeListenFlag, &ComposeTicketTimeoutFlag, &ComposeTLSCACertFlag, &ComposeTLSCertFlag, &ComposeTLSKeyFlag}
 
 // composerConfig reads the composer flags, nil without --eez.composer.
 func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
@@ -730,6 +786,17 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 	case c.TicketTimeout < 100*time.Millisecond:
 		return nil, fmt.Errorf("%w: --%s %s is under 100ms, the least time a ticket gets", ErrConfig, ComposeTicketTimeoutFlag.Name, c.TicketTimeout)
 	}
+	files, err := tlsFiles(cmd, &ComposeTLSCACertFlag, &ComposeTLSCertFlag, &ComposeTLSKeyFlag)
+	switch {
+	case err != nil:
+		return nil, err
+	case files != nil && c.ComposeListen == "":
+		return nil, fmt.Errorf("%w: --%s requires --%s", ErrConfig, ComposeTLSCertFlag.Name, ComposeListenFlag.Name)
+	case files != nil:
+		if c.ComposeTLS, err = grpcutil.TLS(files[0], files[1], files[2]); err != nil {
+			return nil, fmt.Errorf("%w: --eez.compose.tls: %w", ErrConfig, err)
+		}
+	}
 	if c.Builder == "" {
 		c.Builder = node
 	}
@@ -742,7 +809,6 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 			return nil, fmt.Errorf("%w: --%s requires --%s", ErrConfig, ComposerFlag.Name, f.Name)
 		}
 	}
-	var err error
 	if c.Attesters, err = attesters(cmd); err != nil {
 		return nil, err
 	}
@@ -804,7 +870,7 @@ var processFlags = []cli.Flag{&ComposerL1FrontFlag, &ComposerL2FrontFlag, &Compo
 // --eez.composer.sequencer.
 func composerProcessConfig(cmd *cli.Command) (*ComposerProcessConfig, error) {
 	if !cmd.IsSet(ComposerSequencerFlag.Name) {
-		for _, f := range []cli.Flag{&ComposerNameFlag, &ComposerFeeRecipientFlag} {
+		for _, f := range []cli.Flag{&ComposerNameFlag, &ComposerFeeRecipientFlag, &ComposerSequencerTLSCACertFlag, &ComposerSequencerTLSCertFlag, &ComposerSequencerTLSKeyFlag} {
 			if name := f.Names()[0]; cmd.IsSet(name) {
 				return nil, fmt.Errorf("%w: --%s requires --%s", ErrConfig, name, ComposerSequencerFlag.Name)
 			}
@@ -836,8 +902,19 @@ func composerProcessConfig(cmd *cli.Command) (*ComposerProcessConfig, error) {
 	}
 	// gRPC sends no user info; credentials here would only reach the logs.
 	_, secure, err := prove.Target(c.Sequencer)
-	if u, _ := url.Parse(c.Sequencer); err != nil || secure || u.User != nil {
-		return nil, fmt.Errorf("%w: --%s %s is not http://host:port; compose.v1 runs in plaintext until mutual TLS is supported", ErrConfig, ComposerSequencerFlag.Name, l1.RedactURL(c.Sequencer))
+	if u, _ := url.Parse(c.Sequencer); err != nil || u.User != nil {
+		return nil, fmt.Errorf("%w: --%s %s is not http(s)://host:port", ErrConfig, ComposerSequencerFlag.Name, l1.RedactURL(c.Sequencer))
+	}
+	files, err := tlsFiles(cmd, &ComposerSequencerTLSCACertFlag, &ComposerSequencerTLSCertFlag, &ComposerSequencerTLSKeyFlag)
+	switch {
+	case err != nil:
+		return nil, err
+	case secure != (files != nil):
+		return nil, fmt.Errorf("%w: an https --%s takes the --eez.composer.sequencer.tls flags, an http one none", ErrConfig, ComposerSequencerFlag.Name)
+	case secure:
+		if c.SequencerTLS, err = prove.ClientTLS(files[0], files[1], files[2]); err != nil {
+			return nil, fmt.Errorf("%w: --eez.composer.sequencer.tls: %w", ErrConfig, err)
+		}
 	}
 	if cmd.String(ComposerFeeRecipientFlag.Name) != "" {
 		if c.FeeRecipient, err = addressFlag(cmd, &ComposerFeeRecipientFlag); err != nil {

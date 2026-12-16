@@ -51,11 +51,16 @@ func witnessOf(w *testfixtures.Witness) *stateless.Witness {
 
 // TestDeriveWindows is T-DRV-1: the blocks of a recorded settlement, derived
 // from its DA payload and executed on their recorded witnesses, hash to the
-// recorded blocks. Window 468 rebuilds a Sync block with system transactions
-// whose outbound calls pass the outbound gate.
+// recorded blocks. The native windows rebuild Sync blocks with type-0x45
+// deliveries and outbound groups under the batch's L1 parent; windows with
+// type 0x76 no longer derive.
 func TestDeriveWindows(t *testing.T) {
 	systemtx.Register()
-	for _, name := range []string{"captured-devnet-window-84", "captured-devnet-anchor-402", "captured-devnet-window-468"} {
+	for _, name := range []string{
+		"captured-devnet-window-84", "captured-devnet-anchor-402",
+		"native-devnet-inbound-204", "native-devnet-mixed-210", "native-devnet-outbound-216", "native-devnet-pure-1062",
+		"native-devnet-siblings-1128",
+	} {
 		t.Run(name, func(t *testing.T) { deriveWindow(t, name) })
 	}
 }
@@ -98,10 +103,10 @@ func deriveWindow(t *testing.T, name string) {
 		var block types.Block
 		require.NoError(t, rlp.DecodeBytes(recorded.RLP, &block))
 		encoded := p.BlockTxs(i)
-		if i == len(w.Blocks)-1 && len(p.Actions) > 0 {
-			// The system address nonce at the parent; execution checks it.
-			nonce := block.Transactions()[0].GetNonce()
-			sb, err := BuildSyncBlock(p, appliedAll(b), protocol.SyncTxContext{ChainID: cfg.ChainID.Uint64(), RollupID: l2.RollupID, EEZL2: l2.EEZL2()}, nonce)
+		if i == len(w.Blocks)-1 && len(p.Brackets) > 0 {
+			l1Parent, err := w.OracleHash("l1_parent_hash")
+			require.NoError(t, err)
+			sb, err := BuildSyncBlock(p, appliedAll(b), protocol.SyncTxContext{ChainID: cfg.ChainID.Uint64(), RollupID: l2.RollupID, EEZL2: l2.EEZL2()}, l1Parent)
 			require.NoError(t, err)
 			encoded, outbound = sb.Txs, sb.Outbound
 		}

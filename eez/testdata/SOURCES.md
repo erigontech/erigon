@@ -23,6 +23,10 @@ License: `MIT` (eez-rollupX).
 
 License: `MIT OR Apache-2.0` (eez-rollup0).
 
+`evm-golden/execution.json` is `stateless-ecdsa/testing/evm-golden/execution.json` of `eez-association/provers` at `b8a44fc934bfc654db0a21feb8ebc595cf0a8b17`, the `provers` submodule of `eez-association/eez-rollup0` at `d15778bf`; its SHA-256 is `8fcc4cb855f002a3f66401d9ef476baabbfc16a0b04494470c003b8ab858a7aa`. Per its README, `cargo test -p eez-prover-evm --test golden -- --ignored regenerate` recorded it on that workspace's revm EVM, and eez-rollup0's node EVM replays it unchanged. Nine scenarios, each a genesis, blocks in consensus RLP and per block either `invalid` or the post-state root, receipts root, logs bloom and gas used; the blocks' own headers carry placeholder roots and share one parent hash.
+
+License: `MIT` (provers).
+
 ## windows/
 
 Recorded L2 block windows with their execution witnesses, from `eez-association/eez-rollup0` at `a270a06a92131d1987d49903a4174eef04ce959c`, `crates/eez-prover-stateless/tests/fixtures/<name>/`. Each directory keeps the upstream `README.md` describing its recording. Blocks are consensus RLP (`debug_getRawBlock`), witnesses are reth `debug_executionWitness` results, `oracle.json` and `blocks.json` hold values read back from the chain or the reference signer.
@@ -54,6 +58,18 @@ License: `LGPL-3.0-only` (nethermind).
 | `captured-devnet-outbound-678` | 6290 | blocks 673 to 678; block 678 carries four outbound pairs; its posting creates the L1 proxies they call through |
 | `captured-devnet-mixed-774` | 6290 | blocks 769 to 774; block 774 carries four outbound pairs, then four inbound deliveries |
 
+`native-devnet-inbound-204`, `native-devnet-mixed-210` and `native-devnet-outbound-216` were recorded on 2026-12-15 from a Kurtosis devnet of eez-rollup0 `d15778bff8eb65608f0d45385d96c3bd05487c1c` (node, `eez-proof-signer` and deployment images built locally, explorers off) with core protocol `143d87e62cade98bfc122d612638dcaaf1c85633`, its single-process `eez-node` composing, under two `cross-chain-wave.sh` waves in mixed mode. Blocks come from reth's `debug_getRawBlock`, witnesses from its `debug_executionWitness`, `postbatch.hex` is the mined L1 transaction's input, `shared_public_input` its `BatchPosted` event, `l1_parent_hash` and `l1_timestamp` its inclusion block, `public_inputs_hash` the `recomputed_public_inputs_hash` of the reference signer's `window_signed` record, `proof_system` and `attester` the deployment's, `proof_system_vkey` the rollup manager's `verificationKey(proof_system)` on L1, and `chain-config.json` the `config` of the deployed L2 genesis. Each batch is live. `native-devnet-pure-1062` and `native-devnet-siblings-1128` come from the same devnet and day, recorded alike: 1062 after a `cross-chain-wave.sh` wave in `mixed-pure` mode, 1128 after a transaction calling `setSameValueTwice(79)` on the wave's L2 `SetterWrapper`, sent to the composer's L2 front.
+
+| Window | L2 chain id | Content |
+|---|---|---|
+| `native-devnet-inbound-204` | 6290 | blocks 199 to 204; block 204 carries three type-0x45 `executeIncomingCrossChainCall` deliveries |
+| `native-devnet-mixed-210` | 6290 | blocks 205 to 210; block 210 carries two type-0x45 loads, each before its user transaction, then a delivery |
+| `native-devnet-outbound-216` | 6290 | blocks 211 to 216; block 216 carries two type-0x45 loads, each before its user transaction |
+| `native-devnet-pure-1062` | 6290 | blocks 1057 to 1062, after a `mixed-pure` wave; block 1059 carries an ordinary transaction, block 1062 three type-0x45 deliveries |
+| `native-devnet-siblings-1128` | 6290 | blocks 1123 to 1128; block 1128 carries one type-0x45 load of two rows before its user transaction, `setSameValueTwice(79)` on the wave's L2 `SetterWrapper`, two L2-to-L1 calls settled in one entry and one DA bracket |
+
+License: `MIT OR Apache-2.0` (eez-rollup0).
+
 ## chiado/
 
 `anchor-23507949.json` is a settlement mined on the eez.dev Chiado testnet (L1 Gnosis Chiado, chain id 10200; L2 chain id 699069), read from `https://eez.dev/rpc/l1` on 2026-10-14. The file is curated, not a raw RPC dump:
@@ -82,7 +98,7 @@ License: `LGPL-3.0-only` (nethermind).
 
 ## conformance/
 
-`rollup0-transcripts.json.gz` and `rollup0-limits-transcripts.json.gz` are `crates/eez-control-rpc/conformance/rollup0-transcripts.json` and `rollup0-limits-transcripts.json` of `eez-association/eez-rollup0` at `4e806552a2abe1f8eca50e3a0ce5a0c32ddda5af`, gzip-compressed with `gzip -9 -n`; decompressed, their SHA-256 are `f540b6ff4cc51881860ae44a6ff15b8dcfb7232adb83ce449c036d2e73cc90a3` and `9acf394f6e1eaa8976b759eb2dea9fc8e7b75a9d29db610a8a352b21a3188d5e`. Per that directory's `README.md` they are `prove.v1.Prover/ProveStream` requests and replies recorded from the reference stateless signer over window `captured-devnet-window-84`: 21 cases, 339 requests and 338 replies, as protobuf payloads without the gRPC length prefix. Their `Finalize` requests carry the mined `postAndVerifyBatch` calldata, proof included.
+`rollup0-transcripts.json.gz` and `rollup0-limits-transcripts.json.gz` are `crates/eez-control-rpc/conformance/rollup0-transcripts.json` and `rollup0-limits-transcripts.json` of `eez-association/eez-rollup0` at `d15778bff8eb65608f0d45385d96c3bd05487c1c`, gzip-compressed with `gzip -9 -n`; decompressed, their SHA-256 are `9933693591b927ed1f9af6e81630d5ffe96a07a0b2b3e35d0ed55a6a73bc2507` and `9acf394f6e1eaa8976b759eb2dea9fc8e7b75a9d29db610a8a352b21a3188d5e`. Per that directory's `README.md` they are `prove.v1.Prover/ProveStream` requests and replies recorded from the reference stateless signer over window `captured-devnet-window-84`: 22 cases, 353 requests and 352 replies, as protobuf payloads without the gRPC length prefix. Their `Finalize` requests carry the mined `postAndVerifyBatch` calldata, proof included.
 
 License: `MIT` (eez-rollup0, workspace `Cargo.toml`).
 
@@ -91,7 +107,7 @@ License: `MIT` (eez-rollup0, workspace `Cargo.toml`).
 | File | SHA-256 |
 |---|---|
 | `conformance/rollup0-limits-transcripts.json.gz` | `2a15b57577a23444d81dd0fd42bce75491a1d8a7e4572b60d3594ae2ff8f1e65` |
-| `conformance/rollup0-transcripts.json.gz` | `7fb98a799e2cfec5af9d6d6963b86acd604466d9ab610ff26054583709c0c8aa` |
+| `conformance/rollup0-transcripts.json.gz` | `539ee524f9de6f1d295c348381306716f409866b451658ba1d379e5b86d1e7af` |
 | `chiado/anchor-23507949.json` | `9253ff31da86cbb86177d4058583a72223a5a7da162f6bd2d6d0187cd73a939d` |
 | `chiado/blob-23507949-0.hex` | `384eaae16ad11854a0b1b83c2ff67542b7903b86ecd1ee189444699242b76f40` |
 | `chiado/header-23507949.rlp.hex` | `b6c2ffc4aea6c879093cd6bf111dddf24807997d1b1b6bda485953950b22d373` |

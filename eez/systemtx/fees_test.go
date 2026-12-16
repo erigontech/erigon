@@ -64,7 +64,7 @@ func newFeeEnv(t *testing.T, withCollector bool) *feeEnv {
 	eezl2 := append(append([]byte{}, codeGasPrice...), 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73)
 	gasPrice := gasPriceAddr.Value()
 	eezl2 = append(append(eezl2, gasPrice[:]...), 0x5a, 0xf1, 0x50, 0x00)
-	env := newExecEnv(t, eezl2, 0)
+	env := newExecEnv(t, eezl2)
 	if withCollector {
 		c := collector
 		env.cfg.FeeCollector = &c
@@ -133,9 +133,9 @@ func TestFeeCollector(t *testing.T) {
 	env.call(t, balanceAddr)
 	require.Equal(t, credited, env.slot0(t, balanceAddr))
 
-	// A system transaction credits nothing and pays nothing.
+	// A native transaction credits nothing and pays nothing.
 	collected, tips := env.balance(t, collectorAddr), env.balance(t, coinbase)
-	_, failed = env.run(t, systemTx(t, env.cfg, 0, 0))
+	_, failed = env.run(t, minters[0].tx(t, env.cfg.ChainID.Uint64(), new(uint256.Int)))
 	require.False(t, failed)
 	require.Equal(t, collected, env.balance(t, collectorAddr))
 	require.Equal(t, tips, env.balance(t, coinbase))
@@ -149,11 +149,11 @@ func TestBurnWithoutCollector(t *testing.T) {
 	require.Equal(t, uint64(1e18)-9*gasUsed, env.balance(t, env.user))
 }
 
-// TestSystemTxGasPrice is the GASPRICE part of T-EVM-1: zero in the outer
+// TestNativeGasPrice is the GASPRICE part of T-EVM-1: zero in the outer
 // frame and in nested ones.
-func TestSystemTxGasPrice(t *testing.T) {
+func TestNativeGasPrice(t *testing.T) {
 	env := newFeeEnv(t, true)
-	_, failed := env.run(t, systemTx(t, env.cfg, 0, 0))
+	_, failed := env.run(t, minters[0].tx(t, env.cfg.ChainID.Uint64(), new(uint256.Int)))
 	require.False(t, failed)
 	require.Equal(t, uint64(1), env.slot0(t, eezl2Addr))
 	require.Equal(t, uint64(1), env.slot0(t, gasPriceAddr))

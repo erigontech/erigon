@@ -34,8 +34,8 @@ import (
 // timestamp, so their genesis hash differs from this spec's.
 var Devnet = chainspec.Spec{
 	Name:             "eez-devnet",
-	GenesisHash:      common.HexToHash("0x451fe028e5717390ee41d96085c09f2715d10a15f0210f8944737a18f45a5b2c"),
-	GenesisStateRoot: common.HexToHash("0xb015fd4359695a92c09e587870e1c04920dcf308d4e6649259de5596c77de75e"),
+	GenesisHash:      common.HexToHash("0x82b48e879f564e9831266af0638edc8e1687d72567b07c10d256d5c652fdec35"),
+	GenesisStateRoot: common.HexToHash("0x7d55b3e3b358507b006d2ab73e347e939985d126be7eb865f29e0c49d4988517"),
 	Genesis: mustGenesis(devnetGenesis, &config.L2Config{
 		RollupID:            1,
 		L1ChainID:           7331,
@@ -48,7 +48,7 @@ var Devnet = chainspec.Spec{
 }
 
 // devnetGenesis is genesis.json of eez-association/eez-rollup0 at
-// a270a06a92131d1987d49903a4174eef04ce959c, unchanged.
+// d15778bff8eb65608f0d45385d96c3bd05487c1c, unchanged.
 //
 //go:embed devnet-genesis.json
 var devnetGenesis []byte

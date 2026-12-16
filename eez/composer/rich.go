@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -48,14 +49,14 @@ func (fx *effects) richBlock(block *types.Block, rollupID uint64) (*composepb.Ri
 		L1Context:         &composepb.SettlementContext{ParentHash: fx.anchor[:], Timestamp: &l1Time},
 	}
 	for i := range fx.outbound {
-		e, err := protocol.EncodeExecutionEntry(&fx.outbound[i])
+		e, err := protocol.EncodeExecutionEntries(fx.outbound[i])
 		if err != nil {
-			return nil, fmt.Errorf("outbound entry %d: %w", i, err)
+			return nil, fmt.Errorf("outbound group %d: %w", i, err)
 		}
 		r.OutboundEntries = append(r.OutboundEntries, e)
 	}
 	for _, tx := range block.Transactions() {
-		if tx.Type() == protocol.SystemTxType {
+		if systemtx.IsSystem(tx) {
 			continue
 		}
 		var b bytes.Buffer
@@ -153,11 +154,11 @@ func readRich(r *composepb.RichSyncBlock, rollupID uint64) (*richEffects, error)
 	}
 	re.l1Parent, re.l1Time = common.BytesToHash(ctx.GetParentHash()), ctx.GetTimestamp()
 	for i, enc := range r.GetOutboundEntries() {
-		e, err := protocol.DecodeCanonicalExecutionEntry(enc)
+		group, err := protocol.DecodeCanonicalExecutionEntries(enc)
 		if err != nil {
-			return nil, fmt.Errorf("outbound entry %d: %w", i, err)
+			return nil, fmt.Errorf("outbound group %d: %w", i, err)
 		}
-		re.fx.Outbound = append(re.fx.Outbound, *e)
+		re.fx.Outbound = append(re.fx.Outbound, group)
 	}
 	inbound := map[common.Hash]bool{}
 	for _, tx := range r.GetTxs() {

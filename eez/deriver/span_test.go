@@ -50,7 +50,7 @@ func TestDecodePayload(t *testing.T) {
 	p, err := DecodePayload(b, 1)
 	require.NoError(t, err)
 	require.Equal(t, uint64(len(w.Blocks)), p.Blocks())
-	require.Empty(t, p.Actions)
+	require.Empty(t, p.Brackets)
 	require.Empty(t, p.Span.Transactions)
 
 	p, err = DecodePayload(b, 2)

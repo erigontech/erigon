@@ -97,24 +97,18 @@ func (r *request) gates() error {
 }
 
 // TestGatesAdmitRecordedBatches: every recorded batch passes the profile
-// and state-chain gates, but window 468's: timeless, with terminal system
-// transactions, which need the live profile.
+// and state-chain gates.
 func TestGatesAdmitRecordedBatches(t *testing.T) {
 	for _, name := range settledWindows {
 		t.Run(name, func(t *testing.T) {
 			err := newRequest(t, loadWindow(t, name)).gates()
-			if name == "captured-devnet-window-468" {
-				require.ErrorContains(t, err, "needs the live profile")
-				require.Equal(t, codes.FailedPrecondition, refusalOf(err).code)
-				return
-			}
 			require.NoError(t, err)
 		})
 	}
 }
 
 func TestGatesRefuse(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	base := newRequest(t, w)
 	batch := func(mutate func(b *protocol.ProofSystemBatch)) func(t *testing.T) *request {
 		return func(t *testing.T) *request {
@@ -204,10 +198,6 @@ func TestSettleRecordedBatches(t *testing.T) {
 			w := loadWindow(t, name)
 			r := newRequest(t, w)
 			_, hash, err := r.settle()
-			if name == "captured-devnet-window-468" {
-				require.ErrorContains(t, err, "needs the live profile")
-				return
-			}
 			require.NoError(t, err)
 			require.Equal(t, w.publicInputsHash, hash)
 			sig, err := s.sign(hash)
@@ -220,7 +210,7 @@ func TestSettleRecordedBatches(t *testing.T) {
 // TestRefusalNamesItsGate: a refusal carries the gate that made it, which
 // the rejection's log event names.
 func TestRefusalNamesItsGate(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	r := newRequest(t, w)
 	for gate, edit := range map[string]func(b *protocol.ProofSystemBatch){
 		"public_inputs":      func(b *protocol.ProofSystemBatch) { b.ProofSystems = []common.Address{{0xee}} },
@@ -246,7 +236,7 @@ func TestRefusalNamesItsGate(t *testing.T) {
 // TestUndecodableInputIsNotMalformed: settlement input a composer may encode
 // otherwise is refused without counting towards a ban.
 func TestUndecodableInputIsNotMalformed(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	for name, in := range map[string]*provepb.SettlementInput{
 		"oversized":       {AbiCalldata: make([]byte, maxCalldata+1)},
 		"posting context": {AbiCalldata: w.PostBatch, PostingContext: &provepb.L1PostingContext{ChainId: 1}},

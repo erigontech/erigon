@@ -111,6 +111,7 @@ var (
 
 var (
 	executionEntryArgs       = abi.Arguments{{Type: mustType("tuple", executionEntryABI)}}
+	executionEntriesArgs     = abi.Arguments{{Type: mustType("tuple[]", executionEntryABI)}}
 	staticExecutionEntryArgs = abi.Arguments{{Type: mustType("tuple", staticExecutionEntryABI)}}
 
 	// The EEZL2 table entrypoints take the same two arguments.
@@ -167,6 +168,17 @@ func ExecutionEntryHash(e *ExecutionEntry) (common.Hash, error) {
 		return common.Hash{}, err
 	}
 	return crypto.Keccak256Hash(enc), nil
+}
+
+// EncodeExecutionEntries returns abi.encode(es), an ExecutionEntry[]: on
+// compose.v1, the sibling calls of one outbound transaction, an entry each.
+func EncodeExecutionEntries(es []ExecutionEntry) ([]byte, error) {
+	for i := range es {
+		if err := es[i].validate(); err != nil {
+			return nil, fmt.Errorf("execution entry %d: %w", i, err)
+		}
+	}
+	return executionEntriesArgs.Pack(es)
 }
 
 // EncodeStaticExecutionEntry returns abi.encode(e).

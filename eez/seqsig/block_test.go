@@ -49,7 +49,7 @@ func dynamicFee() types.DynamicFeeTransaction {
 func txsOfEveryType(t *testing.T) []types.Transaction {
 	t.Helper()
 	systemtx.Register()
-	sys, err := systemtx.New(protocol.SystemTx{ChainID: 1337, To: protocol.EEZL2Address, Input: []byte{1}})
+	native, err := systemtx.NewNative(protocol.NativeTx{ChainID: 1337, GasLimit: 1, To: protocol.EEZL2Address, Input: []byte{1}})
 	require.NoError(t, err)
 	return []types.Transaction{
 		&types.LegacyTx{CommonTx: common1(), GasPrice: *uint256.NewInt(1)},
@@ -57,7 +57,7 @@ func txsOfEveryType(t *testing.T) []types.Transaction {
 		&types.DynamicFeeTransaction{CommonTx: common1(), ChainID: chainID, TipCap: *uint256.NewInt(1), FeeCap: *uint256.NewInt(2)},
 		&types.BlobTx{DynamicFeeTransaction: dynamicFee(), MaxFeePerBlobGas: *uint256.NewInt(1), BlobVersionedHashes: []common.Hash{{1}}},
 		&types.SetCodeTransaction{DynamicFeeTransaction: dynamicFee(), Authorizations: []types.Authorization{{ChainID: chainID, Address: to}}},
-		sys,
+		native,
 	}
 }
 
@@ -144,7 +144,7 @@ func TestDecodeBlockRejects(t *testing.T) {
 
 	native, err := systemtx.NewNative(protocol.NativeTx{ChainID: 1337, GasLimit: 1, To: protocol.RollupXEEZL2Address})
 	require.NoError(t, err)
-	otherTarget, err := systemtx.New(protocol.SystemTx{ChainID: 1337, To: protocol.RollupXEEZL2Address, Input: []byte{1}})
+	sys, err := systemtx.New(protocol.SystemTx{ChainID: 1337, To: protocol.EEZL2Address, Input: []byte{1}})
 	require.NoError(t, err)
 	history, err := systemtx.NewHistory(protocol.HistoryTx{ChainID: 1337, Blocks: []protocol.HistoryBlock{{Number: 1, Hash: common.Hash{1}}}})
 	require.NoError(t, err)
@@ -181,8 +181,8 @@ func TestDecodeBlockRejects(t *testing.T) {
 		{"typed transaction without its string", assemble(t, dfHeader, dfEnc), seqsig.ErrBlockDecode},
 		{"typed transaction with a long-form length", assemble(t, dfHeader, append([]byte{0xb8, byte(len(dfEnc))}, dfEnc...)), seqsig.ErrBlockDecode},
 		{"legacy transaction as a string", assemble(t, blockWith(legacy).Header(), prefixed(0x80, legacyEnc)), seqsig.ErrBlockDecode},
-		{"type 0x45", encodeBlock(t, blockWith(native)), seqsig.ErrBlockDecode},
-		{"type 0x76 to another EEZL2", encodeBlock(t, blockWith(otherTarget)), seqsig.ErrBlockDecode},
+		{"type 0x45 to another EEZL2", encodeBlock(t, blockWith(native)), seqsig.ErrBlockDecode},
+		{"type 0x76", encodeBlock(t, blockWith(sys)), seqsig.ErrBlockDecode},
 		{"type 0x46", encodeBlock(t, blockWith(history)), seqsig.ErrBlockDecode},
 		{"number above 64 bits", shaped(&types.Header{Number: *new(uint256.Int).AddUint64(wide, 7)}), seqsig.ErrBlockDecode},
 		{"base fee above 64 bits", shaped(&types.Header{BaseFee: wide}), seqsig.ErrBlockDecode},

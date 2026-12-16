@@ -17,6 +17,7 @@
 package attester
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -57,9 +58,7 @@ func TestReplayRecordedWindows(t *testing.T) {
 			var outbound int
 			for i, e := range b.Entries {
 				roots[i] = e.RollupUpdates[0].NewRoot
-				if len(e.L2ToL1Calls) > 0 {
-					outbound++
-				}
+				outbound += len(e.L2ToL1Calls)
 			}
 			require.Equal(t, roots, terminal.sealed)
 			require.Len(t, terminal.outbound, outbound)
@@ -78,7 +77,7 @@ func TestReplayRecordedWindows(t *testing.T) {
 }
 
 func TestReplayRefuses(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	r := w.replayer(t)
 	parent, root := w.anchor(t)
 	for _, c := range []struct {
@@ -118,9 +117,11 @@ func TestReplayRefuses(t *testing.T) {
 }
 
 func TestCheckpoints(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+	w := loadWindow(t, "native-devnet-mixed-210")
 	txs := w.blocks[len(w.blocks)-1].Transactions()
-	// [load, user] x4, then 4 deliveries.
-	require.Equal(t, []int{0, 2, 4, 6, 8, 9, 10, 11, 12}, checkpoints(txs))
+	// [load, user] x2, then a delivery.
+	require.Equal(t, []int{0, 2, 4, 5}, checkpoints(txs))
 	require.Equal(t, []int{0}, checkpoints(nil))
+	// An ordinary transaction outside a group ends none.
+	require.Equal(t, []int{0, 2, 4, 5}, checkpoints(append(slices.Clone(txs), txs[1])))
 }

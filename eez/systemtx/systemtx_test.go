@@ -175,18 +175,19 @@ func TestSender(t *testing.T) {
 
 // TestAsMessage is the AsMessage part of T-RLP-1.
 func TestAsMessage(t *testing.T) {
-	tx := mustNew(t, protocol.SystemTx{ChainID: 1, Nonce: 9, To: protocol.EEZL2Address, Value: *uint256.NewInt(5), Input: []byte{1, 2}})
+	tx := mustNew(t, protocol.SystemTx{ChainID: 1, Nonce: 9, To: protocol.RollupXEEZL2Address, Value: *uint256.NewInt(5), Input: []byte{1, 2}})
 	signer := *types.LatestSignerForChainID(uint256.NewInt(1))
 	baseFee := uint256.NewInt(7)
+	rules := &chain.Rules{ChainID: uint256.NewInt(1), IsLondon: true, L2Version: config.RollupX}
 
-	msg, err := tx.AsMessage(signer, baseFee, eezRules)
+	msg, err := tx.AsMessage(signer, baseFee, rules)
 	require.NoError(t, err)
 	require.Equal(t, accounts.InternAddress(protocol.SystemAddress), msg.From())
-	require.Equal(t, accounts.InternAddress(protocol.EEZL2Address), msg.To())
+	require.Equal(t, accounts.InternAddress(protocol.RollupXEEZL2Address), msg.To())
 	require.Equal(t, uint64(9), msg.Nonce())
 	require.Equal(t, uint256.NewInt(5), msg.Value())
 	require.Equal(t, []byte{1, 2}, msg.Data())
-	require.Equal(t, protocol.SystemTxGasLimit, msg.Gas())
+	require.Equal(t, protocol.RollupXSystemTxGasCap, msg.Gas())
 	require.True(t, msg.GasPrice().IsZero())
 	require.True(t, msg.FeeCap().IsZero())
 	require.True(t, msg.TipCap().IsZero())
@@ -198,7 +199,7 @@ func TestAsMessage(t *testing.T) {
 
 	_, err = tx.AsMessage(signer, baseFee, &chain.Rules{ChainID: uint256.NewInt(1), IsLondon: true})
 	require.ErrorIs(t, err, types.ErrTxTypeNotSupported)
-	_, err = tx.AsMessage(*types.LatestSignerForChainID(uint256.NewInt(2)), baseFee, eezRules)
+	_, err = tx.AsMessage(*types.LatestSignerForChainID(uint256.NewInt(2)), baseFee, rules)
 	require.ErrorIs(t, err, types.ErrInvalidChainId)
 }
 

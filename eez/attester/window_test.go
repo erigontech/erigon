@@ -43,12 +43,12 @@ import (
 // reference signer's public-inputs hash and the mined proof.
 var settledWindows = []string{
 	"captured-devnet-window-84",
-	"captured-devnet-window-468",
 	"captured-devnet-anchor-402",
-	"captured-devnet-inbound-624",
-	"captured-devnet-outbound-630",
-	"captured-devnet-outbound-678",
-	"captured-devnet-mixed-774",
+	"native-devnet-inbound-204",
+	"native-devnet-mixed-210",
+	"native-devnet-outbound-216",
+	"native-devnet-pure-1062",
+	"native-devnet-siblings-1128",
 }
 
 type window struct {

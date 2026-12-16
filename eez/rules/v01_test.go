@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/systemtx"
+	core "github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -126,7 +127,6 @@ func TestV01BindTxGas(t *testing.T) {
 	}{
 		{"block above the cap", gas, 30_000_000, gas},
 		{"block below the cap", gas, 1_000_000, 1_000_000},
-		{"limit below the block", 1_000_000, 30_000_000, gas},
 		{"block spent", gas, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -142,6 +142,11 @@ func TestV01BindTxGas(t *testing.T) {
 	bound, err := e.BindTxGas(tx, 1_000_000)
 	require.NoError(t, err)
 	require.Same(t, tx, bound)
+	// Built with gas other than the cap, it must have its position's.
+	for _, left := range []uint64{30_000_000, 900_000} {
+		_, err = e.BindTxGas(tx, left)
+		require.ErrorIs(t, err, core.ErrGasLimitPosition, "%d left", left)
+	}
 	user := &types.DynamicFeeTransaction{CommonTx: types.CommonTx{GasLimit: 21_000}}
 	bound, err = e.BindTxGas(user, 0)
 	require.NoError(t, err)
@@ -194,7 +199,7 @@ func TestV01Validate(t *testing.T) {
 		{"other selector", 5, types.Transactions{native(t, [4]byte{1, 2, 3, 4}, gas)}, ok(1), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := e.validateV01(header(tc.number), tc.receipts, tc.txs)
+			err := e.validateSystemTxs(header(tc.number), tc.receipts, tc.txs)
 			if tc.valid {
 				require.NoError(t, err)
 			} else {

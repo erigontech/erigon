@@ -172,13 +172,13 @@ func (tx *Transaction) Sender(sg types.Signer) (accounts.Address, error) {
 }
 
 // AsMessage returns a fee-free message from protocol.SystemAddress whose
-// value is minted before execution; under rollupX it takes its gas from the
-// block. The nonce is checked; the EIP-3607 sender check and the EIP-7825 gas
-// cap are not. Outside an EEZ chain the type is not supported, and the target
-// must be the chain's EEZL2.
+// value is minted before execution and which takes its gas from the block.
+// The nonce is checked; the EIP-3607 sender check and the EIP-7825 gas cap
+// are not. Only a rollupX v0.0.1 chain runs the type, and the target must be
+// its EEZL2.
 func (tx *Transaction) AsMessage(s types.Signer, _ *uint256.Int, rules *chain.Rules) (*types.Message, error) {
-	if rules == nil || (rules.L2Version != config.Rollup0 && rules.L2Version != config.RollupX) {
-		return nil, fmt.Errorf("%w: 0x%x outside an EEZ chain", types.ErrTxTypeNotSupported, protocol.SystemTxType)
+	if rules == nil || rules.L2Version != config.RollupX {
+		return nil, fmt.Errorf("%w: 0x%x outside a rollupX v0.0.1 chain", types.ErrTxTypeNotSupported, protocol.SystemTxType)
 	}
 	if eezl2 := config.EEZL2(rules.L2Version); tx.body.To != eezl2 {
 		return nil, fmt.Errorf("%w: target %v is not the chain's EEZL2 %v", protocol.ErrSystemTx, tx.body.To, eezl2)
@@ -192,7 +192,7 @@ func (tx *Transaction) AsMessage(s types.Signer, _ *uint256.Int, rules *chain.Ru
 		tx.body.GasLimit(), &zero, &zero, &zero, tx.body.Input, nil,
 		true /* checkNonce */, false /* checkTransaction */, false /* checkGas */, true /* isFree */, nil)
 	msg.SetTxType(protocol.SystemTxType)
-	msg.SetGasFromBlock(rules.L2Version == config.RollupX)
+	msg.SetGasFromBlock(true)
 	return msg, nil
 }
 

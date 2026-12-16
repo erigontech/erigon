@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/eez/internal/stateless"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove/provepb"
+	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -112,7 +113,7 @@ func (r *replayer) check(w *provepb.BlockWitness, parent, parentRoot common.Hash
 		if err != nil {
 			return nil, refuse(codes.FailedPrecondition, "block %d: transaction %d: %w", block.NumberU64(), i, err)
 		}
-		c.system[i] = from.Value() == protocol.SystemAddress
+		c.system[i] = systemtx.IsSystemSender(from)
 		for _, l := range res.Receipts[i].Logs {
 			if l.Address != protocol.EEZL2Address {
 				continue
@@ -144,23 +145,16 @@ func parentStateRoot(w *stateless.Witness, parent, parentRoot common.Hash) error
 	return nil
 }
 
-// isSystemCall reports a native system transaction to EEZL2.
+// isSystemCall reports a system transaction to EEZL2.
 func isSystemCall(tx types.Transaction) bool {
 	to := tx.GetTo()
-	return tx.Type() == protocol.SystemTxType && to != nil && *to == protocol.EEZL2Address
+	return systemtx.IsSystem(tx) && to != nil && *to == protocol.EEZL2Address
 }
 
 // checkpoints is the checkpoint plan of a block that can end a batch, as
-// prefix lengths: the empty prefix, then the prefix through each
-// transaction that is not a system call, or that a system call or the
-// block's end follows (§6.2): an outbound [load, user] pair ends at the
-// user transaction, an inbound delivery at itself.
+// prefix lengths: the empty prefix, then the end of each cross-chain group,
+// an outbound [load, user] pair at the user transaction, an inbound
+// delivery at itself. Other transactions end none.
 func checkpoints(txs types.Transactions) []int {
-	plan := []int{0}
-	for i, tx := range txs {
-		if !isSystemCall(tx) || i+1 == len(txs) || isSystemCall(txs[i+1]) {
-			plan = append(plan, i+1)
-		}
-	}
-	return plan
+	return append([]int{0}, systemtx.GroupEnds(txs)...)
 }
