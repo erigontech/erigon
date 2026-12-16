@@ -821,7 +821,7 @@ func (f *ForkChoiceStore) JustifiedCheckpoint() solid.Checkpoint {
 	return f.justifiedCheckpoint.Load().(solid.Checkpoint)
 }
 
-// FinalizedCheckpoint returns justified checkpoint
+// JustifiedSlot returns the start slot of the justified checkpoint epoch.
 func (f *ForkChoiceStore) JustifiedSlot() uint64 {
 	return f.computeStartSlotAtEpoch(f.justifiedCheckpoint.Load().(solid.Checkpoint).Epoch)
 }
@@ -836,7 +836,6 @@ func (f *ForkChoiceStore) getUnrealizedJustification(blockRoot common.Hash) (sol
 	return obj.(solid.Checkpoint), true
 }
 
-// FinalizedCheckpoint returns justified checkpoint
 func (f *ForkChoiceStore) FinalizedCheckpoint() solid.Checkpoint {
 	return f.finalizedCheckpoint.Load().(solid.Checkpoint)
 }
@@ -846,7 +845,6 @@ func (f *ForkChoiceStore) FinalizedSlot() uint64 {
 	return f.computeStartSlotAtEpoch(f.finalizedCheckpoint.Load().(solid.Checkpoint).Epoch)
 }
 
-// FinalizedCheckpoint returns justified checkpoint
 func (f *ForkChoiceStore) Engine() execution_client.ExecutionEngine {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
