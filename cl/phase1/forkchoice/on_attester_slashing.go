@@ -32,13 +32,21 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
-var (
-	ErrAttesterSlashingEmptyIntersection = errors.New("attester slashing has an empty attesting indices intersection")
-	errNoSlashableValidators             = errors.New("no slashable validators in intersection")
-)
+var ErrAttesterSlashingEmptyIntersection = errors.New("attester slashing has an empty attesting indices intersection")
 
 // OnAttesterSlashing ignores an already known slashing without validating it, unless validateKnown is set.
 func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test, validateKnown bool) error {
+	return f.onAttesterSlashing(attesterSlashing, test, validateKnown, false)
+}
+
+// OnBlockAttesterSlashing processes a slashing from an imported block. The state transition has validated it, so it counts
+// as seen even if the head state has already slashed its validators: gossip must not reject a later copy. It is also
+// pooled, because a seen slashing is no longer accepted from gossip and must stay available to a branch that can include it.
+func (f *ForkChoiceStore) OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error {
+	return f.onAttesterSlashing(attesterSlashing, false, false, true)
+}
+
+func (f *ForkChoiceStore) onAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test, validateKnown, fromBlock bool) error {
 	if attesterSlashing == nil ||
 		attesterSlashing.Attestation_1 == nil ||
 		attesterSlashing.Attestation_2 == nil ||
@@ -66,36 +74,19 @@ func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterS
 	defer f.drainQueuedWork()
 	f.attesterSlashingMu.Lock()
 	defer f.attesterSlashingMu.Unlock()
-	inputs, done, err := f.prepareAttesterSlashing(attesterSlashing, intersection, test, validateKnown)
+	inputs, done, err := f.prepareAttesterSlashing(attesterSlashing, intersection, test, validateKnown, fromBlock)
 	if err != nil || done {
 		return err
 	}
 	if err := inputs.verify(attesterSlashing); err != nil {
 		return err
 	}
-	return f.finishAttesterSlashing(attesterSlashing, intersection, inputs, validateKnown)
-}
-
-// OnBlockAttesterSlashing processes a slashing from an imported block. The state transition has validated it, so it counts
-// as seen even if the head state has already slashed its validators: gossip must not reject a later copy. It is also
-// pooled, because a seen slashing is no longer accepted from gossip and must stay available to a branch that can include it.
-func (f *ForkChoiceStore) OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error {
-	err := f.OnAttesterSlashing(attesterSlashing, false, false)
-	if !errors.Is(err, errNoSlashableValidators) {
-		return err
-	}
-	// OnAttesterSlashing returns errNoSlashableValidators only after the intersection succeeded.
-	intersection, _ := attesterSlashingIntersection(attesterSlashing)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.markAttesterSlashingIndicesSeen(intersection)
-	f.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(attesterSlashing), attesterSlashing)
-	return nil
+	return f.finishAttesterSlashing(attesterSlashing, intersection, inputs, validateKnown, fromBlock)
 }
 
 // prepareAttesterSlashing either processes the slashing under the lock and returns done,
 // or returns the signing inputs to verify after the lock is released.
-func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlashing, intersection []uint64, test, validateKnown bool) (pending *slashingSigningInputs, done bool, err error) {
+func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlashing, intersection []uint64, test, validateKnown, fromBlock bool) (pending *slashingSigningInputs, done bool, err error) {
 	// Only the synced-head path that returns pending inputs may run under the read lock:
 	// it reads the seen-index set, copies keys and looks up domains. The syncing and test
 	// paths call onProcessAttesterSlashing, which writes the equivocating set, so they need
@@ -109,10 +100,10 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 			if err != nil {
 				log.Debug("[OnAttesterSlashing] failed to load the justified state", "err", err)
 			}
-			return nil, true, f.verifyAndProcessSlashingLocked(s, slashing, intersection, test, validateKnown)
+			return nil, true, f.verifyAndProcessSlashingLocked(s, slashing, intersection, test, validateKnown, fromBlock)
 		}
 		err := f.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
-			return f.verifyAndProcessSlashingLocked(s, slashing, intersection, test, validateKnown)
+			return f.verifyAndProcessSlashingLocked(s, slashing, intersection, test, validateKnown, fromBlock)
 		})
 		return nil, true, err
 	}
@@ -151,7 +142,7 @@ func (f *ForkChoiceStore) prepareSlashingInputsLocked(s *state.CachingBeaconStat
 
 // verifyAndProcessSlashingLocked verifies under the lock, then processes. The test path
 // skips verification.
-func (f *ForkChoiceStore) verifyAndProcessSlashingLocked(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, intersection []uint64, test, validateKnown bool) error {
+func (f *ForkChoiceStore) verifyAndProcessSlashingLocked(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, intersection []uint64, test, validateKnown, fromBlock bool) error {
 	inputs, err := f.prepareSlashingInputsLocked(s, slashing, intersection, validateKnown)
 	if err != nil {
 		return err
@@ -161,10 +152,10 @@ func (f *ForkChoiceStore) verifyAndProcessSlashingLocked(s *state.CachingBeaconS
 			return err
 		}
 	}
-	return f.onProcessAttesterSlashing(s, slashing, intersection)
+	return f.onProcessAttesterSlashing(s, slashing, intersection, fromBlock)
 }
 
-func (f *ForkChoiceStore) finishAttesterSlashing(slashing *cltypes.AttesterSlashing, intersection []uint64, verified *slashingSigningInputs, validateKnown bool) error {
+func (f *ForkChoiceStore) finishAttesterSlashing(slashing *cltypes.AttesterSlashing, intersection []uint64, verified *slashingSigningInputs, validateKnown, fromBlock bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -184,7 +175,7 @@ func (f *ForkChoiceStore) finishAttesterSlashing(slashing *cltypes.AttesterSlash
 				}
 			}
 		}
-		return f.onProcessAttesterSlashing(s, slashing, intersection)
+		return f.onProcessAttesterSlashing(s, slashing, intersection, fromBlock)
 	})
 }
 
@@ -259,7 +250,7 @@ func attesterSlashingInputs(s *state.CachingBeaconState, slashing *cltypes.Attes
 	return &inputs, nil
 }
 
-func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState, attesterSlashing *cltypes.AttesterSlashing, intersection []uint64) error {
+func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState, attesterSlashing *cltypes.AttesterSlashing, intersection []uint64, fromBlock bool) error {
 	seen := f.allAttesterSlashingIndicesSeen(intersection)
 	var anySlashed bool
 	for _, index := range intersection {
@@ -276,15 +267,18 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState,
 			}
 		}
 	}
-	if !anySlashed {
-		return errNoSlashableValidators
+	if !anySlashed && !fromBlock {
+		return errors.New("no slashable validators in intersection")
 	}
 	if seen {
 		return ErrIgnore
 	}
 	f.markAttesterSlashingIndicesSeen(intersection)
 	f.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(attesterSlashing), attesterSlashing)
-	f.queueEmit(func() { f.emitters.Operation().SendAttesterSlashing(attesterSlashing) })
+	// A block slashing with no slashable validator gets no event: it would not pass the gossip rules.
+	if anySlashed {
+		f.queueEmit(func() { f.emitters.Operation().SendAttesterSlashing(attesterSlashing) })
+	}
 	return nil
 }
 
