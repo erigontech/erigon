@@ -841,14 +841,16 @@ theorem two_namespaces_do_not_share_a_document
 /-! ### A derived namespace reads from another
 
     A namespace is either a source or derived from one: `domains` is rebuilt by
-    re-executing `blocks`, and so are the log and trace indices. The dependency
-    is per namespace, not per type, because the namespace is what is produced
-    and held as a unit. It bounds what can be produced and it is what makes a
-    derived holding reproducible, so dropping a source is not a local decision
-    about the source alone. -/
+    re-executing `blocks`, and so are the log and trace indices. It bounds what
+    can be produced and it is what makes a derived holding reproducible, so
+    dropping a source is not a local decision about the source alone.
 
-/-- Where a namespace reads its data from. `none` is a source. -/
-abbrev Source := Section -> Option Section
+    A namespace may read several, because one producer can require more than one
+    input. Every one of them is needed, so the dependency is a conjunction and
+    the graph branches. -/
+
+/-- Where a namespace reads its data from. The empty list is a source. -/
+abbrev Source := Section -> List Section
 
 /-- Coverage of one namespace, as a predicate on coordinates. -/
 abbrev Covers := Section -> Nat -> Bool
@@ -856,9 +858,7 @@ abbrev Covers := Section -> Nat -> Bool
 /-- Producing a derived namespace at a coordinate needs its source held there.
     A source namespace needs nothing beyond itself. -/
 def producible (src : Source) (held : Covers) (ns : Section) (c : Nat) : Bool :=
-  match src ns with
-  | none => true
-  | some from_ => held from_ c
+  (src ns).all (fun from_ => held from_ c)
 
 /-- **A derived namespace cannot be produced past its source.** The produce
     horizon of a derived namespace is bounded by what is held of the namespace it
@@ -866,16 +866,31 @@ def producible (src : Source) (held : Covers) (ns : Section) (c : Nat) : Bool :=
     an instruction that cannot be carried out. -/
 theorem a_derived_namespace_cannot_be_produced_past_its_source
     (src : Source) (held : Covers) (ns from_ : Section) (c : Nat)
-    (hsrc : src ns = some from_) (hgone : held from_ c = false) :
+    (hmem : from_ ∈ src ns) (hgone : held from_ c = false) :
     producible src held ns c = false := by
-  simp [producible, hsrc, hgone]
+  cases hp : producible src held ns c
+  case false => rfl
+  case true =>
+    simp only [producible, List.all_eq_true] at hp
+    have hheld := hp from_ hmem
+    simp [hgone] at hheld
+
+/-- **Every source a producer reads is required.** Holding some of what a
+    producer needs does not let it run, so one missing input is enough however
+    many others are there. This is what makes the branching graph a conjunction
+    rather than a choice. -/
+theorem every_source_is_required
+    (src : Source) (held : Covers) (ns a b : Section) (c : Nat)
+    (hsrc : src ns = [a, b]) (hhave : held a c = true) (hgone : held b c = false) :
+    producible src held ns c = false := by
+  simp [producible, hsrc, hhave, hgone]
 
 /-- **A source is produced wherever it is asked for.** Nothing reaches through
     to another namespace, which is what makes the dependency a bound on the
     derived side only. -/
 theorem a_source_namespace_is_always_producible
     (src : Source) (held : Covers) (ns : Section) (c : Nat)
-    (hsrc : src ns = none) : producible src held ns c = true := by
+    (hsrc : src ns = []) : producible src held ns c = true := by
   simp [producible, hsrc]
 
 /-- Whether a derived holding could be rebuilt from what is still held. -/
@@ -889,24 +904,22 @@ def reproducible (src : Source) (held : Covers) (ns : Section) (c : Nat) : Bool 
     the node is holding something it cannot restore. -/
 theorem releasing_a_source_strands_what_reads_it
     (src : Source) (held : Covers) (ns from_ : Section) (c : Nat)
-    (hsrc : src ns = some from_) (hheld : held ns c = true)
+    (hmem : from_ ∈ src ns) (hheld : held ns c = true)
     (hreleased : held from_ c = false) :
     held ns c = true ∧ reproducible src held ns c = false :=
-  ⟨hheld, by simp [reproducible, producible, hsrc, hreleased]⟩
+  ⟨hheld, a_derived_namespace_cannot_be_produced_past_its_source src held ns from_ c hmem hreleased⟩
 
 /-- Whether following sources from `ns` reaches a source within `k` steps. -/
 def reachesSource (src : Source) : Nat -> Section -> Bool
   | 0, _ => false
-  | k + 1, ns => match src ns with
-    | none => true
-    | some from_ => reachesSource src k from_
+  | k + 1, ns => (src ns).all (fun from_ => reachesSource src k from_)
 
 /-- **A namespace that reads itself never reaches a source.** Nothing bounds it
     and nothing can build it, at any depth of search: the chain is not long, it
     does not end. This is why the dependency graph has to be acyclic for
     producibility to be a question with an answer. -/
 theorem a_namespace_that_reads_itself_never_reaches_a_source
-    (src : Source) (ns : Section) (hself : src ns = some ns) :
+    (src : Source) (ns : Section) (hself : src ns = [ns]) :
     ∀ k, reachesSource src k ns = false := by
   intro k
   induction k with
@@ -917,7 +930,7 @@ theorem a_namespace_that_reads_itself_never_reaches_a_source
     self-loop is not the only shape, so the rule is acyclicity and not
     irreflexivity. -/
 theorem a_cycle_of_two_never_reaches_a_source
-    (src : Source) (a b : Section) (hab : src a = some b) (hba : src b = some a) :
+    (src : Source) (a b : Section) (hab : src a = [b]) (hba : src b = [a]) :
     ∀ k, reachesSource src k a = false ∧ reachesSource src k b = false := by
   intro k
   induction k with
@@ -926,9 +939,28 @@ theorem a_cycle_of_two_never_reaches_a_source
 
 /-- **A source is reached at once.** The base of every terminating chain. -/
 theorem a_source_is_reached_in_one_step
-    (src : Source) (ns : Section) (hsrc : src ns = none) :
+    (src : Source) (ns : Section) (hsrc : src ns = []) :
     reachesSource src 1 ns = true := by
   simp [reachesSource, hsrc]
+
+/-- **A cycle down one branch is still a cycle.** Which branch hides it must not
+    decide whether it is found, so the check follows every edge and not the
+    first. -/
+theorem a_cycle_in_one_branch_never_reaches_a_source
+    (src : Source) (a b c : Section) (habc : src a = [b, c]) (hca : src c = [a]) :
+    ∀ k, reachesSource src k a = false ∧ reachesSource src k c = false := by
+  intro k
+  induction k with
+  | zero => exact ⟨rfl, rfl⟩
+  | succ _ ih => exact ⟨by simp [reachesSource, habc, ih.2], by simp [reachesSource, hca, ih.1]⟩
+
+/-- **A source reached by two paths is not a cycle.** A diamond is a legal shape,
+    so a walk that records what it has seen without unwinding is too strict. -/
+theorem a_source_reached_by_two_paths_still_reaches
+    (src : Source) (a b c d : Section)
+    (habc : src a = [b, c]) (hbd : src b = [d]) (hcd : src c = [d])
+    (hd : src d = []) : reachesSource src 3 a = true := by
+  simp [reachesSource, habc, hbd, hcd, hd]
 
 /-! ### A window bounds an offer, not the chain
 

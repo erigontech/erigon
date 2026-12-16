@@ -17,6 +17,7 @@
 package snapshot
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -108,15 +109,15 @@ func TestWithholdingANamespaceWithholdsEveryTypeInIt(t *testing.T) {
 // Core state is derived too: re-executing blocks is how it is rebuilt.
 func TestADerivedNamespaceDeclaresWhatItReadsFrom(t *testing.T) {
 	t.Parallel()
-	for ns, want := range map[string]string{
-		"logs":             NamespaceBlocks,
-		"traces":           NamespaceBlocks,
-		rcache:             NamespaceBlocks,
-		NamespaceDomains:   NamespaceBlocks,
-		NamespaceBlocks:    "",
-		NamespaceConsensus: "",
+	for ns, want := range map[string][]string{
+		"logs":             {NamespaceBlocks},
+		"traces":           {NamespaceBlocks},
+		rcache:             {NamespaceBlocks},
+		NamespaceDomains:   {NamespaceBlocks},
+		NamespaceBlocks:    nil,
+		NamespaceConsensus: nil,
 	} {
-		require.Equal(t, want, SourceOf(ns), "source of %q", ns)
+		require.Equal(t, want, SourcesOf(ns), "sources of %q", ns)
 	}
 }
 
@@ -139,13 +140,13 @@ func TestADerivedNamespaceIsNotProducibleWithoutItsSource(t *testing.T) {
 func TestASourceCycleIsRefused(t *testing.T) {
 	t.Parallel()
 	require.Panics(t, func() {
-		validatedSources(map[string]string{"a": "b", "b": "a"})
+		validatedSources(map[string][]string{"a": {"b"}, "b": {"a"}})
 	}, "two namespaces reading each other")
 	require.Panics(t, func() {
-		validatedSources(map[string]string{"a": "a"})
+		validatedSources(map[string][]string{"a": {"a"}})
 	}, "a namespace reading itself")
 	require.NotPanics(t, func() {
-		validatedSources(map[string]string{"a": "b", "c": "b"})
+		validatedSources(map[string][]string{"a": {"b"}, "c": {"b"}})
 	}, "two namespaces sharing one source is not a cycle")
 }
 
@@ -171,13 +172,55 @@ func TestAnExtensionNamespaceMustDeclareASource(t *testing.T) {
 	require.Panics(t, func() {
 		requireEveryExtensionDeclaresASource(
 			map[string]Qualified{"newidx": {Namespace: "newidx", Type: "newidx"}},
-			map[string]string{},
+			map[string][]string{},
 		)
 	}, "an extension with no source must be refused")
 	require.NotPanics(t, func() {
 		requireEveryExtensionDeclaresASource(
 			map[string]Qualified{"newidx": {Namespace: "newidx", Type: "newidx"}},
-			map[string]string{"newidx": NamespaceBlocks},
+			map[string][]string{"newidx": {NamespaceBlocks}},
 		)
 	})
+}
+
+// A producer may read more than one namespace, so what a namespace reads is a
+// set rather than a single entry. Every member is required: holding some of
+// what a producer reads does not let it run.
+func TestANamespaceReadingTwoSourcesNeedsBoth(t *testing.T) {
+	t.Parallel()
+	graph := map[string][]string{"x": {"a", "b"}}
+	holds := func(have ...string) func(string) bool {
+		return func(ns string) bool { return slices.Contains(have, ns) }
+	}
+
+	require.True(t, producibleIn(graph, "x", holds("a", "b")))
+	require.False(t, producibleIn(graph, "x", holds("a")),
+		"a producer reading two namespaces cannot run on one of them")
+	require.False(t, producibleIn(graph, "x", holds("b")),
+		"which one is missing does not matter")
+}
+
+// A source reached by two paths is a diamond, not a cycle. A walk that records
+// what it has seen and never unwinds refuses one, and a diamond is legal.
+func TestASourceReachedByTwoPathsIsNotACycle(t *testing.T) {
+	t.Parallel()
+	require.NotPanics(t, func() {
+		validatedSources(map[string][]string{
+			"a": {"b", "c"},
+			"b": {"d"},
+			"c": {"d"},
+		})
+	}, "two paths to one source is a diamond")
+}
+
+// A cycle down one branch is still a cycle, and the branch it hides in must not
+// decide whether it is found.
+func TestACycleThroughABranchIsRefused(t *testing.T) {
+	t.Parallel()
+	require.Panics(t, func() {
+		validatedSources(map[string][]string{"a": {"b", "c"}, "c": {"a"}})
+	}, "a cycle through the second branch")
+	require.Panics(t, func() {
+		validatedSources(map[string][]string{"a": {"b"}, "b": {"c"}, "c": {"b"}})
+	}, "a cycle below the namespace that reaches it")
 }

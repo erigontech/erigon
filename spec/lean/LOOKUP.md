@@ -260,6 +260,19 @@ caught up - a consumer that cannot tell those apart waits forever for a depth
 nobody holds. So the states are `idle`, `backfilling`, `caughtUp` and
 `boundedBy`, recorded for the type.
 
+**A derived namespace reads from another, and may read several.** One producer
+can require more than one input, so what a namespace reads is a set and every
+member of it is needed. Holding some of what a producer reads does not let it
+run. The dependency graph therefore branches, and resolution is a conjunction
+over what one producer reads.
+
+The graph must be acyclic, or producibility is a question with no answer and the
+walk that asks it does not return, so a cycle is refused where it is declared
+rather than guarded at every use. Branching makes two shapes worth separating: a
+cycle hidden down one branch is still a cycle and must be found whichever branch
+it sits in, while a source reached by two paths is a diamond and is legal. A
+check that records what it has seen without unwinding refuses the diamond too.
+
 ## Communicating the validation state
 
 This carries **state, not meaning**. What validated means for a file is specific

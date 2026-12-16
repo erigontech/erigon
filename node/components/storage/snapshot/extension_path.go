@@ -115,29 +115,43 @@ func NamespaceForName(name string) string {
 // from it is a source: it reaches through to nothing, so nothing bounds how far
 // it may be produced. A derived namespace must declare, because an undeclared
 // dependency cannot be honoured.
-var namespaceSources = validatedSources(map[string]string{
-	NamespaceDomains: NamespaceBlocks,
-	"logs":           NamespaceBlocks,
-	"traces":         NamespaceBlocks,
-	rcache:           NamespaceBlocks,
+var namespaceSources = validatedSources(map[string][]string{
+	NamespaceDomains: {NamespaceBlocks},
+	"logs":           {NamespaceBlocks},
+	"traces":         {NamespaceBlocks},
+	rcache:           {NamespaceBlocks},
 })
 
 // spec:Lookup.reachesSource
 // spec:Lookup.a_namespace_that_reads_itself_never_reaches_a_source
 // spec:Lookup.a_cycle_of_two_never_reaches_a_source
 //
-// validatedSources refuses a declaration whose chains do not end. A cycle makes
+// validatedSources refuses a declaration whose walks do not end. A cycle makes
 // producibility a question with no answer and a walk that does not return, so
 // it is refused here, where it is written, rather than guarded at every use.
-func validatedSources(src map[string]string) map[string]string {
-	for ns := range src {
-		seen := map[string]struct{}{ns: {}}
-		for at := src[ns]; at != ""; at = src[at] {
-			if _, loop := seen[at]; loop {
-				panic("namespace sources form a cycle through " + at)
-			}
-			seen[at] = struct{}{}
+//
+// Because a namespace may read several, the walk branches: only what is on the
+// current path is a cycle, so the mark is unwound on the way back out and a
+// source reached by two paths stays legal.
+func validatedSources(src map[string][]string) map[string][]string {
+	onPath, done := map[string]bool{}, map[string]bool{}
+	var walk func(string)
+	walk = func(ns string) {
+		if onPath[ns] {
+			panic("namespace sources form a cycle through " + ns)
 		}
+		if done[ns] {
+			return
+		}
+		onPath[ns] = true
+		for _, src := range src[ns] {
+			walk(src)
+		}
+		onPath[ns] = false
+		done[ns] = true
+	}
+	for ns := range src {
+		walk(ns)
 	}
 	return src
 }
@@ -151,37 +165,48 @@ func init() {
 // about what it reads. A namespace absent from namespaceSources is taken for a
 // source, so forgetting to declare would leave an extension unbounded rather
 // than failing.
-func requireEveryExtensionDeclaresASource(extensions map[string]Qualified, sources map[string]string) {
+func requireEveryExtensionDeclaresASource(extensions map[string]Qualified, sources map[string][]string) {
 	for _, q := range extensions {
-		if sources[q.Namespace] == "" {
+		if len(sources[q.Namespace]) == 0 {
 			panic("extension namespace " + q.Namespace + " declares no source")
 		}
 	}
 }
 
-// SourceOf is the namespace a derived namespace reads its data from, empty for
-// a source.
-func SourceOf(ns string) string { return namespaceSources[ns] }
+// SourcesOf are the namespaces a derived namespace reads its data from, empty
+// for a source.
+func SourcesOf(ns string) []string { return namespaceSources[ns] }
 
 // spec:Lookup.producible
 // spec:Lookup.a_derived_namespace_cannot_be_produced_past_its_source
 // spec:Lookup.a_source_namespace_is_always_producible
 //
 // Producible reports whether this node could build a namespace's files, which
-// it can only do where what that namespace reads is available to it. A source
-// namespace is not produced at all - it is obtained - so nothing bounds it.
+// it can only do where everything that namespace reads is available to it. A
+// source namespace is not produced at all - it is obtained - so nothing bounds
+// it.
 func Producible(ns string, holds func(string) bool) bool {
-	src := SourceOf(ns)
-	return src == "" || availableFrom(src, holds)
+	return producibleIn(namespaceSources, ns, holds)
 }
 
-// availableFrom reports whether a namespace is there to read, either because it
-// is held or because it could be rebuilt from something that is. Terminates
-// because validatedSources refuses a cycle.
-func availableFrom(ns string, holds func(string) bool) bool {
+// producibleIn is Producible against a given declaration. Every source is
+// required, so this is a conjunction: holding some of what a producer reads
+// does not let it run.
+func producibleIn(src map[string][]string, ns string, holds func(string) bool) bool {
+	for _, read := range src[ns] {
+		if !availableFromIn(src, read, holds) {
+			return false
+		}
+	}
+	return true
+}
+
+// availableFromIn reports whether a namespace is there to read, either because
+// it is held or because it could be rebuilt from what is. Terminates because
+// validatedSources refuses a cycle.
+func availableFromIn(src map[string][]string, ns string, holds func(string) bool) bool {
 	if holds(ns) {
 		return true
 	}
-	src := SourceOf(ns)
-	return src != "" && availableFrom(src, holds)
+	return len(src[ns]) > 0 && producibleIn(src, ns, holds)
 }
