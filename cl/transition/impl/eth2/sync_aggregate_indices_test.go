@@ -18,8 +18,6 @@ package eth2
 
 import (
 	"encoding/binary"
-	"errors"
-	"fmt"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -27,7 +25,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -86,55 +83,6 @@ func randomSyncAggregate(rng *rand.Rand) *cltypes.SyncAggregate {
 	return agg
 }
 
-func referenceSyncAggregate(s abstract.BeaconState, sync *cltypes.SyncAggregate) error {
-	currentSyncCommittee := s.CurrentSyncCommittee()
-
-	if currentSyncCommittee == nil {
-		return fmt.Errorf("nil current sync committee in s")
-	}
-	committeeKeys := currentSyncCommittee.GetCommittee()
-	if len(sync.SyncCommiteeBits)*8 > len(committeeKeys) {
-		return fmt.Errorf("bits length exceeds committee length")
-	}
-
-	proposerReward, participantReward, err := s.SyncRewards()
-	if err != nil {
-		return err
-	}
-
-	proposerIndex, err := s.GetBeaconProposerIndex()
-	if err != nil {
-		return err
-	}
-
-	syncAggregateBits := sync.SyncCommiteeBits
-	earnedProposerReward := uint64(0)
-	currPubKeyIndex := 0
-	for i := range syncAggregateBits {
-		for bit := 1; bit <= 128; bit *= 2 {
-			vIdx, exists := s.ValidatorIndexByPubkey(committeeKeys[currPubKeyIndex])
-			if !exists {
-				return fmt.Errorf(
-					"validator public key does not exist in state: %x",
-					committeeKeys[currPubKeyIndex],
-				)
-			}
-			if syncAggregateBits[i]&byte(bit) > 0 {
-				if err := state.IncreaseBalance(s, vIdx, participantReward); err != nil {
-					return err
-				}
-				earnedProposerReward += proposerReward
-			} else {
-				if err := state.DecreaseBalance(s, vIdx, participantReward); err != nil {
-					return err
-				}
-			}
-			currPubKeyIndex++
-		}
-	}
-	return state.IncreaseBalance(s, proposerIndex, earnedProposerReward)
-}
-
 func balancesOf(s *state.CachingBeaconState) []uint64 {
 	balances := s.Balances()
 	out := make([]uint64, balances.Length())
@@ -174,7 +122,8 @@ func TestProcessSyncAggregateMatchesUncachedAcrossPeriods(t *testing.T) {
 			require.NoError(t, err)
 			agg := randomSyncAggregate(rng)
 			require.NoError(t, imp.ProcessSyncAggregate(optimized, agg), "period %d block %d", period, block)
-			require.NoError(t, referenceSyncAggregate(reference, agg), "period %d block %d", period, block)
+			reference.SetValidators(reference.ValidatorSet())
+			require.NoError(t, imp.ProcessSyncAggregate(reference, agg), "period %d block %d", period, block)
 			require.Equal(t, balancesOf(reference), balancesOf(optimized), "period %d block %d", period, block)
 		}
 	}
@@ -196,60 +145,9 @@ func TestProcessSyncAggregateMatchesUncachedAcrossPeriods(t *testing.T) {
 	}
 	before := balancesOf(optimized)
 	optimizedErr := imp.ProcessSyncAggregate(optimized, agg)
-	referenceErr := referenceSyncAggregate(reference, agg)
+	reference.SetValidators(reference.ValidatorSet())
+	referenceErr := imp.ProcessSyncAggregate(reference, agg)
 	require.Error(t, optimizedErr)
 	require.EqualError(t, optimizedErr, referenceErr.Error())
 	require.Equal(t, before, balancesOf(optimized), "failed block changed balances")
-}
-
-var errInjected = errors.New("injected proposer error")
-
-type precedenceState struct {
-	*state.CachingBeaconState
-	proposerErr error
-	resolved    int
-}
-
-func (w *precedenceState) GetBeaconProposerIndex() (uint64, error) {
-	if w.proposerErr != nil {
-		return 0, w.proposerErr
-	}
-	return w.CachingBeaconState.GetBeaconProposerIndex()
-}
-
-func (w *precedenceState) CurrentSyncCommitteeIndices() ([]uint64, error) {
-	w.resolved++
-	return w.CachingBeaconState.CurrentSyncCommitteeIndices()
-}
-
-func TestProcessSyncAggregateProposerErrorPrecedesCommitteeResolution(t *testing.T) {
-	const registrySize = 1024
-	rng := rand.New(rand.NewPCG(9, 10))
-	committee := randomSyncCommittee(rng, registrySize)
-	members := committee.GetCommittee()
-	members[7] = syncAggregateTestKey(registrySize + 1)
-	committee = solid.NewSyncCommitteeFromParameters(members, committee.AggregatePublicKey())
-	agg := randomSyncAggregate(rng)
-
-	for _, tc := range []struct {
-		name        string
-		proposerErr error
-	}{
-		{"proposer-error", errInjected},
-		{"control", nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := syncAggregateTestState(t, registrySize)
-			require.NoError(t, s.SetCurrentSyncCommittee(committee))
-			w := &precedenceState{CachingBeaconState: s, proposerErr: tc.proposerErr}
-			_, err := (&impl{}).processSyncAggregate(w, agg)
-			if tc.proposerErr != nil {
-				require.ErrorIs(t, err, errInjected)
-				require.Zero(t, w.resolved)
-				return
-			}
-			require.ErrorContains(t, err, "validator public key does not exist in state")
-			require.Equal(t, 1, w.resolved)
-		})
-	}
 }

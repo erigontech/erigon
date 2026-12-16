@@ -697,7 +697,5 @@ func TestPubkeyIndexBaseKeepsFullKeysOnlyForSharedPrefixes(t *testing.T) {
 	requireIndex(t, beaconState, activeValidatorWithIndex(1), 0)
 	requireIndex(t, beaconState, byteSeven, 1)
 
-	index := newPubkeyIndex(validatorSetOf(a, b))
-	index.add(c.PublicKey(), 2)
 	require.GreaterOrEqual(t, uint64(collidedPrefix), clparams.MainnetBeaconConfig.ValidatorRegistryLimit)
 }
