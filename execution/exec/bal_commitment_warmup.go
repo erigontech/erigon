@@ -240,11 +240,11 @@ type branchPrefetchContext struct {
 }
 
 func (c *branchPrefetchContext) PrefetchLeaf(hashedKey, accountAddr, storageAddr []byte) {
-	if len(accountAddr) == length.Addr && !c.seen.Contains(string(accountAddr)) &&
+	if len(accountAddr) == length.Addr && !c.seen.Contains(common.ToStringZeroCopy(accountAddr)) &&
 		!bytes.HasPrefix(hashedKey, commitment.KeyToHexNibbleHash(accountAddr)) {
 		c.readOnce(kv.AccountsDomain, accountAddr)
 	}
-	if len(storageAddr) == length.Addr+length.Hash && !c.seen.Contains(string(storageAddr)) &&
+	if len(storageAddr) == length.Addr+length.Hash && !c.seen.Contains(common.ToStringZeroCopy(storageAddr)) &&
 		!bytes.Equal(commitment.KeyToHexNibbleHash(storageAddr), hashedKey) {
 		c.readOnce(kv.StorageDomain, storageAddr)
 	}
