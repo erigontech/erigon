@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -37,19 +38,38 @@ import (
 
 func validatePeerWithStatusResponse(t *testing.T, topic string, body []byte) bool {
 	t.Helper()
-	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	return newStatusValidator(t, topic, body)()
+}
+
+// newStatusValidator returns a function that validates a peer replying with the body.
+func newStatusValidator(t *testing.T, topic string, body []byte) func() bool {
+	t.Helper()
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().ComputeForkDigest(uint64(0)).Return(common.Bytes4{}, nil).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()
+	handshaker := New(t.Context(), clock, &clparams.MainnetBeaconConfig, replyHandler(topic, body), nil, unconnectedPeerHeads(t))
+	return func() bool {
+		valid, err := handshaker.ValidatePeer(t.Context(), peer.ID("peer"))
+		require.NoError(t, err)
+		return valid
+	}
+}
+
+func replyHandler(topic string, body []byte) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("REQRESP-RESPONSE-CODE", "0")
 		w.Header().Set("REQRESP-TOPIC", topic)
 		_, _ = w.Write(body)
 	})
-	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	clock.EXPECT().CurrentForkDigest().Return(common.Bytes4{}, nil).AnyTimes()
-	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
-	clock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()
-	handshaker := New(t.Context(), clock, &clparams.MainnetBeaconConfig, handler, nil, p2p.NewPeerHeads(fakeNetwork()))
-	valid, err := handshaker.ValidatePeer(t.Context(), peer.ID("peer"))
+}
+
+func unconnectedPeerHeads(t *testing.T) *p2p.PeerHeads {
+	t.Helper()
+	local, err := libp2p.New(libp2p.NoListenAddrs)
 	require.NoError(t, err)
-	return valid
+	t.Cleanup(func() { _ = local.Close() })
+	return p2p.NewPeerHeads(local.Network())
 }
 
 func encodedStatus(t *testing.T, status *cltypes.Status, extra int) []byte {
@@ -86,9 +106,10 @@ func TestValidatePeerRejectsOversizedStatusBeforeDecompressing(t *testing.T) {
 	var body bytes.Buffer
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&body, rawSSZ(make([]byte, clparams.MaxPayloadSize))))
 
+	validate := newStatusValidator(t, communication2.StatusProtocolV1, body.Bytes())
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	valid := validatePeerWithStatusResponse(t, communication2.StatusProtocolV1, body.Bytes())
+	valid := validate()
 	runtime.ReadMemStats(&after)
 	require.False(t, valid)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(clparams.MaxPayloadSize)/4, "the response must not be decompressed")

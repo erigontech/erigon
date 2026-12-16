@@ -18,12 +18,11 @@ package handler
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
-	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p"
 	libp2ppeer "github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
 
@@ -32,37 +31,31 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
-type outboundConn struct{ network.Conn }
-
-func (outboundConn) IsClosed() bool { return false }
-func (outboundConn) Stat() network.ConnStats {
-	return network.ConnStats{Stats: network.Stats{Direction: network.DirOutbound}}
-}
-
-type connectedPeers struct {
-	network.Network
-	peers []libp2ppeer.ID
-}
-
-func (n connectedPeers) Peers() []libp2ppeer.ID { return n.peers }
-
-func (n connectedPeers) ConnsToPeer(libp2ppeer.ID) []network.Conn {
-	return []network.Conn{outboundConn{}}
-}
-
-func (n connectedPeers) Connectedness(libp2ppeer.ID) network.Connectedness {
-	return network.Connected
+// dialedPeers returns real PeerHeads with n connected peers we dialed and none sampled.
+func dialedPeers(t *testing.T, n int) (*p2p.PeerHeads, []libp2ppeer.ID) {
+	t.Helper()
+	local, err := libp2p.New(libp2p.NoListenAddrs)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = local.Close() })
+	heads := p2p.NewPeerHeads(local.Network())
+	local.Network().Notify(heads)
+	pids := make([]libp2ppeer.ID, n)
+	for i := range pids {
+		remote, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = remote.Close() })
+		require.NoError(t, local.Connect(t.Context(), libp2ppeer.AddrInfo{ID: remote.ID(), Addrs: remote.Addrs()}))
+		pids[i] = remote.ID()
+	}
+	return heads, pids
 }
 
 // peerHeadsAt returns real PeerHeads whose connected peers report the given head slots.
-func peerHeadsAt(headSlots ...uint64) *p2p.PeerHeads {
-	pids := make([]libp2ppeer.ID, len(headSlots))
-	for i := range headSlots {
-		pids[i] = libp2ppeer.ID(fmt.Sprintf("peer-%d", i))
-	}
-	heads := p2p.NewPeerHeads(connectedPeers{peers: pids})
+func peerHeadsAt(t *testing.T, headSlots ...uint64) *p2p.PeerHeads {
+	t.Helper()
+	heads, pids := dialedPeers(t, len(headSlots))
 	for i, slot := range headSlots {
-		heads.Observe(pids[i], slot, true)
+		heads.Observe(pids[i], heads.StartRequest(), slot, true)
 	}
 	return heads
 }
@@ -92,14 +85,14 @@ func TestMostPeersAheadMakesTheNodeSyncing(t *testing.T) {
 	ahead := postState.Slot() + (handler.beaconChainCfg.SlotsPerEpoch + 1)
 	within := postState.Slot() + handler.beaconChainCfg.SlotsPerEpoch
 
-	handler.peerHeads = peerHeadsAt(ahead, ahead, ahead, within)
+	handler.peerHeads = peerHeadsAt(t, ahead, ahead, ahead, within)
 	require.True(t, isSyncing(t, handler))
 	require.Equal(t, http.StatusPartialContent, get(t, handler, "/eth/v1/node/health").Code)
 	recorder := get(t, handler, "/eth/v1/validator/duties/proposer/0")
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
 	require.Contains(t, recorder.Body.String(), errHeadBehindPeers.Error())
 
-	handler.peerHeads = peerHeadsAt(ahead, ahead, within, within)
+	handler.peerHeads = peerHeadsAt(t, ahead, ahead, within, within)
 	require.False(t, isSyncing(t, handler), "half of the peers is not most of them")
 	require.Equal(t, http.StatusOK, get(t, handler, "/eth/v1/node/health").Code)
 	require.NotEqual(t, http.StatusServiceUnavailable, get(t, handler, "/eth/v1/validator/duties/proposer/0").Code)
@@ -107,6 +100,7 @@ func TestMostPeersAheadMakesTheNodeSyncing(t *testing.T) {
 
 func TestNoPeerHeadsKeepsTheNodeSynced(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	handler.peerHeads, _ = dialedPeers(t, 5)
 	require.False(t, isSyncing(t, handler))
 }
 
@@ -115,8 +109,33 @@ func TestStalledNetworkDoesNotMakeTheNodeSyncing(t *testing.T) {
 	_, _, _, _, postState, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	require.Greater(t, handler.ethClock.GetCurrentSlot(), postState.Slot()+10*handler.beaconChainCfg.SlotsPerEpoch)
 	stalled := postState.Slot() + handler.beaconChainCfg.SlotsPerEpoch
-	handler.peerHeads = peerHeadsAt(stalled, stalled, stalled, postState.Slot())
+	handler.peerHeads = peerHeadsAt(t, stalled, stalled, stalled, postState.Slot())
 
 	require.False(t, isSyncing(t, handler))
 	require.NotEqual(t, http.StatusServiceUnavailable, get(t, handler, "/eth/v1/validator/duties/proposer/0").Code)
+}
+
+func TestAFewSampledPeersDoNotMakeTheNodeSyncing(t *testing.T) {
+	_, _, _, _, postState, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	ahead := postState.Slot() + (handler.beaconChainCfg.SlotsPerEpoch + 1)
+	heads, pids := dialedPeers(t, 3)
+	handler.peerHeads = heads
+	refused := func() bool {
+		syncing := isSyncing(t, handler)
+		require.Equal(t, syncing, get(t, handler, "/eth/v1/node/health").Code == http.StatusPartialContent)
+		require.Equal(t, syncing, get(t, handler, "/eth/v1/validator/duties/proposer/0").Code == http.StatusServiceUnavailable)
+		return syncing
+	}
+
+	for i := range 2 {
+		heads.Observe(pids[i], heads.StartRequest(), ahead, true)
+		require.False(t, refused(), "%d sampled peers", i+1)
+	}
+	heads.Observe(pids[2], heads.StartRequest(), ahead, true)
+	require.True(t, refused(), "3 sampled peers")
+
+	heads.Observe(pids[2], heads.StartRequest(), 0, false)
+	require.False(t, refused(), "a lost sample")
+	heads.Observe(pids[2], heads.StartRequest(), ahead, true)
+	require.True(t, refused(), "a restored sample")
 }

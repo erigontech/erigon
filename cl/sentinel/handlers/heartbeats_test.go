@@ -374,6 +374,12 @@ func TestMetadataV1(t *testing.T) {
 
 func newStatusTestStream(t *testing.T, protocolID protocol.ID) (network.Stream, *cltypes.Status) {
 	t.Helper()
+	return newStatusTestStreamWithDigest(t, protocolID, common.Bytes4{})
+}
+
+// newStatusTestStreamWithDigest also sets a status with the given non-zero fork digest after the current one.
+func newStatusTestStreamWithDigest(t *testing.T, protocolID protocol.ID, setDigest common.Bytes4) (network.Stream, *cltypes.Status) {
+	t.Helper()
 	ctx := t.Context()
 
 	host, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
@@ -412,6 +418,9 @@ func newStatusTestStream(t *testing.T, protocolID protocol.ID) (network.Stream, 
 		HeadSlot:       1,
 	}
 	hs.SetStatus(status)
+	if setDigest != (common.Bytes4{}) {
+		hs.SetStatus(&cltypes.Status{ForkDigest: setDigest})
+	}
 	nc := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	_, beaconCfg := clparams.GetConfigsByNetwork(1)
 	c := NewConsensusHandlers(
@@ -454,6 +463,27 @@ func TestStatus(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, expectedStatus, p)
+}
+
+func TestStatusAnswersWithTheForkDigestOfTheCurrentEpoch(t *testing.T) {
+	ethClock := getEthClock(t)
+	current, err := ethClock.CurrentForkDigest()
+	require.NoError(t, err)
+	for _, topic := range []string{communication.StatusProtocolV1, communication.StatusProtocolV2} {
+		stream, _ := newStatusTestStreamWithDigest(t, protocol.ID(topic), common.Bytes4{9, 9, 9, 9})
+		request := &cltypes.Status{}
+		version := clparams.Phase0Version
+		if topic == communication.StatusProtocolV2 {
+			request.EarliestAvailableSlot = new(uint64)
+			version = clparams.FuluVersion
+		}
+		require.NoError(t, ssz_snappy.EncodeAndWrite(stream, request))
+		require.NoError(t, stream.CloseWrite())
+		requireResponseCode(t, stream, byte(SuccessfulResponsePrefix))
+		response := &cltypes.Status{EarliestAvailableSlot: request.EarliestAvailableSlot}
+		require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigest(stream, response, version))
+		require.Equal(t, [4]byte(current), response.ForkDigest, topic)
+	}
 }
 
 func TestStatusRejectsEmptyRequest(t *testing.T) {

@@ -26,7 +26,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
@@ -48,7 +47,7 @@ import (
 
 var refreshDigest = common.Bytes4{1, 2, 3, 4}
 
-// refreshEnv is a sentinel whose connected peers answer status through a fake req/resp handler.
+// refreshEnv is a sentinel whose dialed peers answer status through a fake req/resp handler.
 type refreshEnv struct {
 	s      *Sentinel
 	heads  *p2p.PeerHeads
@@ -57,35 +56,27 @@ type refreshEnv struct {
 	peers  []peer.ID
 
 	mu       sync.Mutex
-	headOf   map[string]uint64
+	head     uint64
 	gate     chan struct{}
 	hangPeer string
-	hanging  atomic.Bool
+	peak     int32
 	calls    atomic.Int32
 	inFlight atomic.Int32
-	peak     atomic.Int32
 }
 
 func newRefreshEnv(t *testing.T, peerCount int, headSlot uint64) *refreshEnv {
 	t.Helper()
-	local, err := libp2p.New(libp2p.NoListenAddrs)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = local.Close() })
+	local := newListeningHost(t)
 	heads := p2p.NewPeerHeads(local.Network())
 	local.Network().Notify(heads)
 
-	env := &refreshEnv{heads: heads, headOf: map[string]uint64{}}
+	env := &refreshEnv{heads: heads, head: headSlot}
 	for range peerCount {
-		remote, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = remote.Close() })
-		require.NoError(t, local.Connect(t.Context(), peer.AddrInfo{ID: remote.ID(), Addrs: remote.Addrs()}))
-		env.peers = append(env.peers, remote.ID())
-		env.headOf[remote.ID().String()] = headSlot
+		env.peers = append(env.peers, connectOutbound(t, local).ID())
 	}
 
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	clock.EXPECT().CurrentForkDigest().Return(refreshDigest, nil).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(refreshDigest, nil).AnyTimes()
 	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
 	clock.EXPECT().GetCurrentSlot().Return(uint64(10_000)).AnyTimes()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -102,31 +93,21 @@ func newRefreshEnv(t *testing.T, peerCount int, headSlot uint64) *refreshEnv {
 }
 
 func (e *refreshEnv) serveStatus(w http.ResponseWriter, r *http.Request) {
-	pid := r.Header.Get("REQRESP-PEER-ID")
+	if err := r.Context().Err(); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	e.calls.Add(1)
 	cur := e.inFlight.Add(1)
 	defer e.inFlight.Add(-1)
-	for {
-		peak := e.peak.Load()
-		if cur <= peak || e.peak.CompareAndSwap(peak, cur) {
-			break
-		}
-	}
 	e.mu.Lock()
-	gate, head, hangPeer := e.gate, e.headOf[pid], e.hangPeer
-	hang := hangPeer == pid
+	e.peak = max(e.peak, cur)
+	gate, head := e.gate, e.head
+	hang := e.hangPeer == r.Header.Get("REQRESP-PEER-ID")
 	e.mu.Unlock()
 	if hang {
-		e.hanging.Store(true)
 		<-r.Context().Done()
 		return
-	}
-	for hangPeer != "" && !e.hanging.Load() {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-time.After(time.Millisecond):
-		}
 	}
 	if gate != nil {
 		select {
@@ -145,12 +126,16 @@ func (e *refreshEnv) serveStatus(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body.Bytes())
 }
 
+func (e *refreshEnv) peakInFlight() int32 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.peak
+}
+
 func (e *refreshEnv) setHead(headSlot uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for pid := range e.headOf {
-		e.headOf[pid] = headSlot
-	}
+	e.head = headSlot
 }
 
 func (e *refreshEnv) setGate(gate chan struct{}) {
@@ -188,11 +173,11 @@ func TestStatusRefreshLimitsConcurrentCalls(t *testing.T) {
 	require.Eventually(t, func() bool { return env.inFlight.Load() == statusRefreshWorkers }, 5*time.Second, time.Millisecond)
 	close(gate)
 	require.Eventually(t, func() bool { return env.calls.Load() == 20 && env.inFlight.Load() == 0 }, 5*time.Second, time.Millisecond)
-	require.EqualValues(t, statusRefreshWorkers, env.peak.Load())
+	require.EqualValues(t, statusRefreshWorkers, env.peakInFlight())
 }
 
 func TestStatusRefreshSamplesPeersBehindAHangingPeer(t *testing.T) {
-	env := newRefreshEnv(t, 2, 900)
+	env := newRefreshEnv(t, 4, 900)
 	env.hangPeer = env.peers[0].String()
 	env.startLoop(t, make(chan time.Time))
 
@@ -236,7 +221,7 @@ func TestStatusRefreshRunsOnePassPerTickWithoutOverlap(t *testing.T) {
 	ticks <- time.Now()
 	require.Never(t, func() bool { return env.calls.Load() > 24+statusRefreshWorkers }, 200*time.Millisecond, 5*time.Millisecond,
 		"a tick during a pass must not start another pass")
-	require.EqualValues(t, statusRefreshWorkers, env.peak.Load())
+	require.EqualValues(t, statusRefreshWorkers, env.peakInFlight())
 
 	close(gate)
 	require.Eventually(t, func() bool { return env.calls.Load() == 48 }, 5*time.Second, time.Millisecond, "the pending tick runs one more pass")
@@ -251,15 +236,12 @@ func TestStatusRefreshDoesNotDialAPeerThatLeft(t *testing.T) {
 	asked := make(chan peer.ID, statusRefreshWorkers+1)
 	waiting := map[peer.ID]bool{}
 	for range statusRefreshWorkers + 1 {
-		remote, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = remote.Close() })
+		remote := connectOutbound(t, local)
 		remote.SetStreamHandler(protocol.ID(communication.StatusProtocolV1), func(stream network.Stream) {
 			defer stream.Close()
 			asked <- remote.ID()
 			<-gate
 		})
-		require.NoError(t, local.Connect(t.Context(), peer.AddrInfo{ID: remote.ID(), Addrs: remote.Addrs()}))
 		waiting[remote.ID()] = true
 	}
 
@@ -282,26 +264,27 @@ func TestStatusRefreshDoesNotDialAPeerThatLeft(t *testing.T) {
 
 func TestStartRefreshesPeersConnectedBeforeIt(t *testing.T) {
 	ethClock := getEthClock(t)
-	networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	mainnet, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	networkConfig := *mainnet
+	networkConfig.BootNodes = nil
+	networkConfig.StaticPeers = nil
 	manager := newTestP2PManager(t, ethClock)
 	s, err := New(t.Context(), &SentinelConfig{
-		P2PConfig: p2p.P2PConfig{NetworkConfig: networkConfig, BeaconConfig: beaconConfig, MaxPeerCount: 100},
+		P2PConfig: p2p.P2PConfig{NetworkConfig: &networkConfig, BeaconConfig: beaconConfig, MaxPeerCount: 100},
 	}, ethClock, nil, nil, nil, log.New(), nil, nil, newMockPeerDasStateReader(t), manager)
 	require.NoError(t, err)
 	t.Cleanup(s.cancel)
 
-	remote, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = remote.Close() })
 	digest, err := ethClock.CurrentForkDigest()
 	require.NoError(t, err)
-	remote.SetStreamHandler(protocol.ID(communication.StatusProtocolV1), func(stream network.Stream) {
-		defer stream.Close()
-		_, _ = io.Copy(io.Discard, stream)
-		_, _ = stream.Write([]byte{0})
-		_ = ssz_snappy.EncodeAndWrite(stream, &cltypes.Status{ForkDigest: digest, HeadSlot: 1})
-	})
-	require.NoError(t, manager.Host().Connect(t.Context(), peer.AddrInfo{ID: remote.ID(), Addrs: remote.Addrs()}))
+	for range 3 {
+		connectOutbound(t, manager.Host()).SetStreamHandler(protocol.ID(communication.StatusProtocolV1), func(stream network.Stream) {
+			defer stream.Close()
+			_, _ = io.Copy(io.Discard, stream)
+			_, _ = stream.Write([]byte{0})
+			_ = ssz_snappy.EncodeAndWrite(stream, &cltypes.Status{ForkDigest: digest, HeadSlot: 1})
+		})
+	}
 
 	_, err = s.Start()
 	require.NoError(t, err)
@@ -309,8 +292,17 @@ func TestStartRefreshesPeersConnectedBeforeIt(t *testing.T) {
 }
 
 func TestStatusRefreshIntervalIsHalfAnEpoch(t *testing.T) {
-	_, mainnet := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
-	require.Equal(t, 192*time.Second, statusRefreshInterval(mainnet))
-	_, gnosis := clparams.GetConfigsByNetwork(chainspec.GnosisChainID)
-	require.Equal(t, 40*time.Second, statusRefreshInterval(gnosis))
+	tests := []struct {
+		slotsPerEpoch, secondsPerSlot uint64
+		want                          time.Duration
+	}{
+		{slotsPerEpoch: 1, secondsPerSlot: 12, want: 6 * time.Second},
+		{slotsPerEpoch: 3, secondsPerSlot: 12, want: 18 * time.Second},
+		{slotsPerEpoch: 32, secondsPerSlot: 12, want: 192 * time.Second},
+		{slotsPerEpoch: 16, secondsPerSlot: 5, want: 40 * time.Second},
+	}
+	for _, tt := range tests {
+		cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: tt.slotsPerEpoch, SecondsPerSlot: tt.secondsPerSlot}
+		require.Equal(t, tt.want, statusRefreshInterval(cfg))
+	}
 }

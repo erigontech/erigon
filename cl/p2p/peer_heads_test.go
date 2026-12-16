@@ -36,25 +36,30 @@ func connectedHeads(pids ...peer.ID) (*PeerHeads, peersNetwork) {
 
 func TestPeerHeadsStoreReplaceAndDelete(t *testing.T) {
 	const slot = 100
-	h, _ := connectedHeads("a")
+	h, _ := connectedHeads("a", "b", "c")
+	h.Observe("b", h.StartRequest(), 500, true)
+	h.Observe("c", h.StartRequest(), 500, true)
 
-	h.Observe("a", 500, true)
+	h.Observe("a", h.StartRequest(), 500, true)
 	require.True(t, h.MostPeersAheadOf(slot))
 
-	h.Observe("a", 50, true)
+	h.Observe("a", h.StartRequest(), 50, true)
+	h.Observe("b", h.StartRequest(), 50, true)
 	require.False(t, h.MostPeersAheadOf(slot), "a lower slot replaces a higher one")
 
-	h.Observe("a", 500, true)
+	h.Observe("a", h.StartRequest(), 500, true)
 	require.True(t, h.MostPeersAheadOf(slot))
-	h.Observe("a", 0, false)
+	h.Observe("a", h.StartRequest(), 0, false)
 	require.False(t, h.MostPeersAheadOf(slot), "a failed observation deletes the sample")
 }
 
 func TestPeerHeadsForgetsAPeerOnlyWhenItsLastConnectionCloses(t *testing.T) {
 	const slot = 100
-	h, net := connectedHeads("a")
+	h, net := connectedHeads("a", "b", "c")
 	c := remoteConn{remote: "a"}
-	h.Observe("a", 500, true)
+	h.Observe("a", h.StartRequest(), 500, true)
+	h.Observe("b", h.StartRequest(), 500, true)
+	h.Observe("c", h.StartRequest(), 500, true)
 
 	h.Disconnected(net, c)
 	require.True(t, h.MostPeersAheadOf(slot))
@@ -63,9 +68,10 @@ func TestPeerHeadsForgetsAPeerOnlyWhenItsLastConnectionCloses(t *testing.T) {
 	h.Disconnected(net, c)
 	net.connected["a"] = true
 	require.False(t, h.MostPeersAheadOf(slot), "the sample does not outlive the last connection")
+	require.NotContains(t, h.applied, peer.ID("a"), "nor does the request order")
 
 	net.connected["a"] = false
-	h.Observe("a", 500, true)
+	h.Observe("a", h.StartRequest(), 500, true)
 	net.connected["a"] = true
 	require.False(t, h.MostPeersAheadOf(slot), "a result for a disconnected peer is dropped")
 }
@@ -75,39 +81,40 @@ func TestPeerHeadsMajorityRule(t *testing.T) {
 	h, _ := connectedHeads("a", "b", "c", "d", "e", "f")
 	require.False(t, h.MostPeersAheadOf(slot), "no samples")
 
-	h.Observe("a", 200, true)
-	h.Observe("b", 200, true)
-	h.Observe("c", 100, true)
-	h.Observe("d", 100, true)
+	h.Observe("a", h.StartRequest(), 200, true)
+	h.Observe("b", h.StartRequest(), 200, true)
+	h.Observe("c", h.StartRequest(), 100, true)
+	h.Observe("d", h.StartRequest(), 100, true)
 	require.False(t, h.MostPeersAheadOf(slot), "2 of 4 is not a majority")
 
-	h.Observe("c", 200, true)
+	h.Observe("c", h.StartRequest(), 200, true)
 	require.True(t, h.MostPeersAheadOf(slot), "3 of 4")
 
-	h.Observe("e", 0, true)
+	h.Observe("e", h.StartRequest(), 0, true)
 	require.True(t, h.MostPeersAheadOf(slot), "3 of 5")
-	h.Observe("f", 0, true)
+	h.Observe("f", h.StartRequest(), 0, true)
 	require.False(t, h.MostPeersAheadOf(slot), "3 of 6 is not a majority")
 }
 
 func TestPeerHeadsNeedsSamplesFromHalfOfTheConnectedPeers(t *testing.T) {
 	const slot = 100
-	h, _ := connectedHeads("a", "b", "c")
-	h.Observe("a", 200, true)
-	require.False(t, h.MostPeersAheadOf(slot), "1 sample among 3 connected peers")
+	h, _ := connectedHeads("a", "b", "c", "d", "e", "f", "g")
+	for _, pid := range []peer.ID{"a", "b", "c"} {
+		h.Observe(pid, h.StartRequest(), 200, true)
+	}
+	require.False(t, h.MostPeersAheadOf(slot), "3 samples among 7 connected peers")
 
-	h, _ = connectedHeads("a", "b", "c", "d")
-	h.Observe("a", 200, true)
-	h.Observe("b", 200, true)
-	require.True(t, h.MostPeersAheadOf(slot), "2 samples among 4 connected peers")
+	h.Observe("d", h.StartRequest(), 200, true)
+	require.True(t, h.MostPeersAheadOf(slot), "4 samples among 7 connected peers")
 }
 
 func TestPeerHeadsIgnoresSamplesOfPeersThatAreNoLongerConnected(t *testing.T) {
 	const slot = 100
-	h, net := connectedHeads("a", "b", "c")
-	h.Observe("a", 200, true)
-	h.Observe("b", 200, true)
-	h.Observe("c", 100, true)
+	h, net := connectedHeads("a", "b", "c", "d", "e")
+	for pid, slot := range map[peer.ID]uint64{"a": 200, "b": 200, "c": 200, "d": 100, "e": 100} {
+		h.Observe(pid, h.StartRequest(), slot, true)
+	}
+	require.True(t, h.MostPeersAheadOf(slot))
 
 	net.connected["a"] = false
 	net.connected["b"] = false
@@ -123,10 +130,10 @@ func TestPeerHeadsCountsOnlyDialedPeers(t *testing.T) {
 	}
 	local := newHost()
 	heads := NewPeerHeads(local.Network())
-	for range 2 {
+	for range 3 {
 		dialed := newHost()
 		require.NoError(t, local.Connect(t.Context(), peer.AddrInfo{ID: dialed.ID(), Addrs: dialed.Addrs()}))
-		heads.Observe(dialed.ID(), 1000, true)
+		heads.Observe(dialed.ID(), heads.StartRequest(), 1000, true)
 	}
 	inboundPeers := make([]peer.ID, 3)
 	for i := range inboundPeers {
@@ -134,12 +141,49 @@ func TestPeerHeadsCountsOnlyDialedPeers(t *testing.T) {
 		inboundPeers[i] = inbound.ID()
 		require.NoError(t, inbound.Connect(t.Context(), peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()}))
 		require.Eventually(t, func() bool { return len(local.Network().ConnsToPeer(inbound.ID())) > 0 }, 5*time.Second, time.Millisecond)
-		heads.Observe(inbound.ID(), 2000, true)
+		heads.Observe(inbound.ID(), heads.StartRequest(), 2000, true)
 	}
 	require.False(t, heads.MostPeersAheadOf(1032), "inbound peers have no vote")
 
 	for _, pid := range inboundPeers {
-		heads.Observe(pid, 0, false)
+		heads.Observe(pid, heads.StartRequest(), 0, false)
 	}
 	require.True(t, heads.MostPeersAheadOf(999), "unsampled inbound peers do not count against the quorum")
+}
+
+func TestPeerHeadsNeedsAMinimumNumberOfDialedSamples(t *testing.T) {
+	newHost := func() host.Host {
+		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = h.Close() })
+		return h
+	}
+	local := newHost()
+	heads := NewPeerHeads(local.Network())
+	dialed := newHost()
+	require.NoError(t, local.Connect(t.Context(), peer.AddrInfo{ID: dialed.ID(), Addrs: dialed.Addrs()}))
+	heads.Observe(dialed.ID(), heads.StartRequest(), 1000, true)
+	for range 10 {
+		inbound := newHost()
+		require.NoError(t, inbound.Connect(t.Context(), peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()}))
+		require.Eventually(t, func() bool { return len(local.Network().ConnsToPeer(inbound.ID())) > 0 }, 5*time.Second, time.Millisecond)
+	}
+	require.False(t, heads.MostPeersAheadOf(100), "one dialed peer must not decide alone")
+}
+
+func TestPeerHeadsIgnoresAResultOlderThanTheAppliedOne(t *testing.T) {
+	const slot = 100
+	h, _ := connectedHeads("a", "b", "c")
+	h.Observe("b", h.StartRequest(), 500, true)
+	h.Observe("c", h.StartRequest(), 500, true)
+	older, newer := h.StartRequest(), h.StartRequest()
+
+	h.Observe("a", newer, 0, false)
+	h.Observe("a", older, 500, true)
+	require.False(t, h.MostPeersAheadOf(slot), "an older success does not bring a deleted sample back")
+
+	h.Observe("a", newer+1, 500, true)
+	require.True(t, h.MostPeersAheadOf(slot))
+	h.Observe("a", older, 0, false)
+	require.True(t, h.MostPeersAheadOf(slot), "an older failure does not delete a newer sample")
 }

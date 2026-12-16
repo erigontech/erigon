@@ -251,26 +251,17 @@ func wantsOutbound(c peerCounts, maxPeers int) bool {
 	return c.total() < maxPeers || c.outbound < outboundReserve(maxPeers)
 }
 
-func peerIsInbound(conns []network.Conn) bool {
-	return len(conns) > 0 && conns[0].Stat().Direction != network.DirOutbound
-}
-
-// openConns leaves out connections that are closed but not yet removed from the network.
-func openConns(n network.Network, pid peer.ID) []network.Conn {
-	return slices.DeleteFunc(n.ConnsToPeer(pid), network.Conn.IsClosed)
-}
-
 func (s *Sentinel) peerCountsByDirection(exclude peer.ID) peerCounts {
 	var counts peerCounts
 	for _, pid := range s.p2p.Host().Network().Peers() {
 		if pid == exclude {
 			continue
 		}
-		conns := openConns(s.p2p.Host().Network(), pid)
+		conns := p2p.OpenConns(s.p2p.Host().Network(), pid)
 		if len(conns) == 0 {
 			continue
 		}
-		if peerIsInbound(conns) {
+		if p2p.PeerIsInbound(conns) {
 			counts.inbound++
 		} else {
 			counts.outbound++
@@ -315,7 +306,7 @@ func (s *Sentinel) GetPeersInfos() *sentinelproto.PeersInfoResponse {
 			entry.State = "connected"
 			conns = conns[i:]
 		}
-		if peerIsInbound(conns) {
+		if p2p.PeerIsInbound(conns) {
 			entry.Direction = "inbound"
 		} else {
 			entry.Direction = "outbound"
@@ -404,7 +395,7 @@ func (s *Sentinel) Config() *SentinelConfig {
 	return s.cfg
 }
 
-func (s *Sentinel) Status() *cltypes.Status {
+func (s *Sentinel) Status() (*cltypes.Status, error) {
 	return s.handshaker.Status()
 }
 
