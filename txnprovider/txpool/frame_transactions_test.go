@@ -1127,6 +1127,60 @@ func TestFramePoolBatchReplacements(t *testing.T) {
 	}
 }
 
+func TestFramePoolSameNonceReplacementUsesOneStateView(t *testing.T) {
+	ctx, pool, sender := framePoolEnv(t)
+	requireLocalFrameResult(t, ctx, pool, framePoolSlot(t, sender, 10, 20), txpoolcfg.Success)
+
+	// Raising the transfer value makes the required tip depend on whether
+	// the first input takes a slot. The new frame can compete at nonce zero
+	// either way, so simulation need not wait for that decision.
+	ordinary := newTestTxnSlot(0, 0, 12, 30, 21_000)
+	ordinary.Txn.GetValue().SetUint64(1)
+	var batch TxnSlots
+	batch.Append(encodeRemoteTxn(t, newTestTxnSlot(1, 0, 1, common.Ether, 21_000)), sender[:], true)
+	batch.Append(encodeRemoteTxn(t, ordinary), sender[:], true)
+	batch.Append(framePoolSlot(t, sender, 20, 40), sender[:], true)
+
+	probe := &stateViewProbe{Cache: pool._stateCache}
+	pool._stateCache = probe
+	reasons, err := pool.AddLocalTxns(ctx, batch)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.InsufficientFunds, txpoolcfg.ReplacedByHigherTip, txpoolcfg.Success}, reasons)
+	require.Equal(t, 1, probe.views, "only admission needs an account view")
+}
+
+func stallFrameSimulation(pool *TxPool, slow *TxnSlot) {
+	backend := pool.ethBackend
+	pool.ethBackend = &frameValidationFuncBackend{validate: func(ctx context.Context, req *remoteproto.FrameValidationRequest) (*remoteproto.FrameValidationReply, error) {
+		if bytes.Equal(req.Transaction, slow.Rlp) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return backend.FrameValidation(ctx, req)
+	}}
+}
+
+func TestFramePoolEligibleReplacementPreservesSimulationOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, pool, sender := framePoolEnv(t)
+		other := common.Address{2}
+		restoreParkedFrame(t, pool, framePoolSlotWithNonce(t, sender, 1, 1, 2))
+		replacement := encodeRemoteTxn(t, newTestTxnSlot(1, 0, 2, 4, 21_000))
+		next := framePoolSlot(t, sender, 1, 2)
+		slow := framePoolSlot(t, other, 1, 2)
+		stallFrameSimulation(pool, slow)
+
+		var batch TxnSlots
+		batch.Append(replacement, sender[:], true)
+		batch.Append(next, sender[:], true)
+		batch.Append(slow, other[:], true)
+		reasons, err := pool.AddLocalTxns(ctx, batch)
+		require.NoError(t, err)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.FrameValidationUnavailable}, reasons)
+		require.Contains(t, pool.byHash, string(next.IDHash[:]))
+	})
+}
+
 func TestFramePoolRejectedReplacementPreservesValidationBudget(t *testing.T) {
 	const blockGasLimit = 1_000_000
 	const (
@@ -1289,15 +1343,8 @@ func TestFramePoolPrioritizesNewlyEligibleFrameOnRetry(t *testing.T) {
 				batch.Append(replacement(31), second[:], true)
 				batch.Append(eligible, second[:], true)
 
-				backend := pool.ethBackend.(*frameValidationBackend)
-				backend.payer = second
-				pool.ethBackend = &frameValidationFuncBackend{validate: func(ctx context.Context, req *remoteproto.FrameValidationRequest) (*remoteproto.FrameValidationReply, error) {
-					if bytes.Equal(req.Transaction, blocked.Rlp) {
-						<-ctx.Done()
-						return nil, ctx.Err()
-					}
-					return backend.FrameValidation(ctx, req)
-				}}
+				pool.ethBackend.(*frameValidationBackend).payer = second
+				stallFrameSimulation(pool, blocked)
 				reasons, err := pool.AddLocalTxns(ctx, batch)
 				require.NoError(t, err)
 				want = append(want, txpoolcfg.InvalidFrame, txpoolcfg.InsufficientFunds, txpoolcfg.Success, txpoolcfg.Success)

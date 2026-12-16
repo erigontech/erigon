@@ -899,7 +899,8 @@ func (p *TxPool) KnownTxnReason(hash []byte) txpoolcfg.DiscardReason {
 	if reason, ok := p.discardReasonsLRU.Get(hashS); ok && reason == txpoolcfg.InvalidAuthorizationNonce {
 		return reason
 	}
-	// Admission rechecks the blocking entry and, for frames using the account nonce, the sender's nonce.
+	// Admission rechecks sender conflicts because an earlier input can remove
+	// the blocking frame and a spent nonce takes precedence over a conflict.
 	if rejection, ok := p.frameRejections.Get(hashS); ok && rejection.appliesToHead(p.stateGeneration) {
 		return rejection.reason
 	}
@@ -2100,8 +2101,9 @@ func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, vi
 }
 
 // SetCode signer recovery and type-3 sidecar verification run outside the pool
-// lock at most once per input. With a stable state view, each preparation retry
-// finishes or skips that work for at least one more input.
+// lock at most once per input. With a stable state view, each retry finishes or
+// skips that work for another input, or lets a previously deferred replacement
+// unblock frame simulation. Each replacement can do this once per generation.
 func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cells blobCells) error {
 	var offenders kzgOffenders
 	var needsNewPlan bool

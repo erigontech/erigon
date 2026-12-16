@@ -295,8 +295,9 @@ func (p *TxPool) precheckFramesLocked(txns []txnAdmission, previousGeneration *u
 		sameHash := pooled != nil && pooled.TxnSlot.IDHash == a.txn.IDHash
 		// A temporary backend failure left no result to reuse on this pass.
 		if !reuseResults || a.frame.blocker != nil || a.frame.reason == txpoolcfg.FrameValidationUnavailable {
-			// A remote copy with blobs needs its own sidecar check. Even a copy without
-			// blobs can be skipped after an earlier proof failure from the same peer.
+			// Gossip admits one frame at a time. A remote copy with blobs still
+			// needs its own sidecar check. In a batch, an earlier bad proof from
+			// the same peer could also cause the pool to skip this copy.
 			if sameHash && !frameMayReplace[pooled] && (a.local || (len(txns) == 1 && !a.txn.HasBlobs())) {
 				a.frame = frameValidationResult{reason: txpoolcfg.DuplicateHash, blocker: pooled}
 			} else {
@@ -386,7 +387,10 @@ func (p *TxPool) precheckOrdinaryFrameReplacements(txns []txnAdmission, state kv
 		}
 		if a.txn.TxType() == FrameTxnType {
 			senderID, _ := p.senders.getID(a.sender)
-			if pooled := p.all.senderIDFrameTxn[senderID]; pooled != nil {
+			pooled := p.all.senderIDFrameTxn[senderID]
+			// A different frame at the same nonce can compete for the slot
+			// regardless of whether an earlier ordinary replacement succeeds.
+			if pooled != nil && (pooled.TxnSlot.Nonce != a.txn.Nonce || pooled.TxnSlot.IDHash == a.txn.IDHash) {
 				laterFrames[a.sender] = pooled
 			}
 			continue
