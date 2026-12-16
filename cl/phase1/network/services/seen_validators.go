@@ -17,17 +17,19 @@
 package services
 
 import (
+	"hash/maphash"
 	"sync"
 
 	"github.com/erigontech/erigon/common"
 )
 
+var signatureHashSeed = maphash.MakeSeed()
+
 type seenValidators struct {
-	mu            sync.RWMutex
-	bits          bitset
-	signatures    []common.Bytes96
-	signatureBits bitset
-	pending       map[uint64]struct{}
+	mu         sync.RWMutex
+	bits       bitset
+	signatures map[uint64]uint64
+	pending    map[uint64]struct{}
 }
 
 func (s *seenValidators) contains(index uint64) bool {
@@ -71,16 +73,23 @@ func (s *seenValidators) releasePending(index uint64) {
 func (s *seenValidators) remember(index uint64, signature common.Bytes96) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if index >= uint64(len(s.signatures)) {
-		s.signatures = append(s.signatures, make([]common.Bytes96, index+1-uint64(len(s.signatures)))...)
+	if s.signatures == nil {
+		s.signatures = make(map[uint64]uint64)
 	}
-	s.signatures[index] = signature
-	s.signatureBits.claim(index)
+	s.signatures[index] = signatureDigest(signature)
 	delete(s.pending, index)
 }
 
 func (s *seenValidators) signatureMatches(index uint64, signature common.Bytes96) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.signatureBits.contains(index) && s.signatures[index] == signature
+	digest, ok := s.signatures[index]
+	return ok && digest == signatureDigest(signature)
+}
+
+func signatureDigest(signature common.Bytes96) uint64 {
+	var hash maphash.Hash
+	hash.SetSeed(signatureHashSeed)
+	_, _ = hash.Write(signature[:])
+	return hash.Sum64()
 }
