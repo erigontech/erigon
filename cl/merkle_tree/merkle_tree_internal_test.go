@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"testing"
-	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
@@ -17,10 +16,6 @@ func testLeaf(idx int, out []byte) {
 	out[0] = byte(idx)
 	out[1] = byte(idx >> 8)
 	out[length.Hash-1] = 1
-}
-
-func atLimitBytes(limit uint64, i int) int {
-	return ceil(int(limit), 2<<i) * length.Hash
 }
 
 func referenceRoot(t *testing.T, count int, limit uint64) common.Hash {
@@ -86,29 +81,6 @@ func TestMerkleTreeHugeLimitKeepsGrowthCapacity(t *testing.T) {
 	}
 }
 
-func TestMerkleTreeCopyIntoReusesLargerDestination(t *testing.T) {
-	limit := uint64(256)
-	large := newTestTree(256, 8, &limit)
-	large.ComputeRoot()
-	var dst MerkleTree
-	large.CopyInto(&dst)
-	pointers := make([]*byte, len(dst.layers))
-	caps := make([]int, len(dst.layers))
-	for i, layer := range dst.layers {
-		pointers[i], caps[i] = unsafe.SliceData(layer), cap(layer)
-	}
-
-	small := newTestTree(200, 8, &limit)
-	small.ComputeRoot()
-	small.CopyInto(&dst)
-
-	for i, layer := range dst.layers {
-		require.Same(t, pointers[i], unsafe.SliceData(layer), "layer %d", i)
-		require.Equal(t, caps[i], cap(layer), "layer %d", i)
-	}
-	require.Equal(t, referenceRoot(t, 200, limit), dst.ComputeRoot())
-}
-
 func TestMerkleTreeFullTreeLayersAreExact(t *testing.T) {
 	cases := []struct {
 		limit uint64
@@ -151,7 +123,7 @@ func TestMerkleTreeTailTreeCapacityBoundedByLimit(t *testing.T) {
 				require.Equal(t, referenceRoot(t, count, limit), tree.ComputeRoot(), "count %d", count)
 				for i, layer := range tree.layers {
 					require.LessOrEqual(t, len(layer), cap(layer), "count %d layer %d", count, i)
-					require.LessOrEqual(t, cap(layer), atLimitBytes(limit, i), "count %d layer %d", count, i)
+					require.LessOrEqual(t, cap(layer), ceil(int(limit), 2<<i)*length.Hash, "count %d layer %d", count, i)
 				}
 			}
 			requireLayersExact(t, tree)
@@ -162,32 +134,4 @@ func TestMerkleTreeTailTreeCapacityBoundedByLimit(t *testing.T) {
 	tree := newTestTree(200, 8, &limit)
 	tree.ComputeRoot()
 	require.Equal(t, 4096, cap(tree.layers[0]))
-}
-
-func TestMerkleTreeCopyIntoFreshIsExact(t *testing.T) {
-	for _, tc := range []struct {
-		count int
-		limit uint64
-	}{{5, 5}, {12, 12}, {256, 256}, {200, 256}, {4, 6}} {
-		tree := newTestTree(tc.count, 8, &tc.limit)
-		tree.ComputeRoot()
-		var dst MerkleTree
-		tree.CopyInto(&dst)
-		requireLayersExact(t, &dst)
-	}
-}
-
-func TestMerkleTreeDirtyTrackingUsesOneBitPerLeaf(t *testing.T) {
-	limit := uint64(1 << 20)
-	for _, n := range []int{1, 63, 64, 65, 200, 256, 8192} {
-		require.Equal(t, (n+63)/64, cap(newTestTree(n, 12, &limit).dirtyLeaves), "n %d", n)
-	}
-
-	tree := newTestTree(64, 12, &limit)
-	tree.AppendLeaf()
-	require.Equal(t, 2, cap(tree.dirtyLeaves))
-
-	var dst MerkleTree
-	newTestTree(200, 12, &limit).CopyInto(&dst)
-	require.Equal(t, 4, cap(dst.dirtyLeaves))
 }

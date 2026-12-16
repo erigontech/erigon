@@ -58,11 +58,10 @@ func (m *MerkleTree) layerCapacity(layerIdx, size int) int {
 	if m.limit == nil {
 		return grown
 	}
-	nodes := (*m.limit-1)>>(layerIdx+1) + 1
-	if nodes <= uint64(grown/length.Hash) {
-		grown = int(nodes) * length.Hash
+	if nodes := (*m.limit-1)>>(layerIdx+1) + 1; nodes <= uint64(grown/length.Hash) {
+		return max(size, int(nodes)*length.Hash)
 	}
-	return max(size, grown)
+	return grown
 }
 
 // SetBaseLevel makes the leaves stand for subtrees of height level, so padding

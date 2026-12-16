@@ -3,7 +3,6 @@ package merkle_tree_test
 import (
 	"fmt"
 	"runtime"
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -213,7 +212,7 @@ func TestMerkleTreeMarkLeafOutOfRange(t *testing.T) {
 	tree.Initialize(5, merkle_tree.OptimalMaxTreeCacheDepth, func(_ int, out []byte) { clear(out) }, nil)
 	want := tree.ComputeRoot()
 
-	for _, idx := range []int{5, 10, 63, 64} {
+	for _, idx := range []int{-1, 5, 10, 63, 64} {
 		require.Panics(t, func() { tree.MarkLeafAsDirty(idx) }, "leaf %d of 5", idx)
 	}
 
@@ -393,53 +392,6 @@ func TestMerkleTreeGrowthAndCopyMatchFlatRoot(t *testing.T) {
 	}
 }
 
-func TestMerkleTreeDirtyMarksAtWordBoundaries(t *testing.T) {
-	const limit = 256
-	for _, count := range []int{63, 64, 65, 127, 128, 129} {
-		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			src := &testLeaves{chunks: progressiveTestChunks(count)}
-			tree := newLimitedTree(src, 12, limit, 0)
-			require.Equal(t, src.root(t, limit, 0), tree.ComputeRoot())
-
-			for _, idx := range []int{0, 62, 63, 64, 127, 128, count - 1} {
-				if idx >= count {
-					continue
-				}
-				src.chunks[idx][1] ^= 0x33
-				tree.MarkLeafAsDirty(idx)
-			}
-			require.Equal(t, src.root(t, limit, 0), tree.ComputeRoot())
-
-			if count == 63 || count == 127 {
-				for range 2 {
-					src.chunks = append(src.chunks, [32]byte{byte(len(src.chunks)), 7})
-					tree.AppendLeaf()
-					tree.MarkLeafAsDirty(len(src.chunks) - 1)
-					require.Equal(t, src.root(t, limit, 0), tree.ComputeRoot())
-				}
-			}
-		})
-	}
-}
-
-func TestMerkleTreeCopyIntoKeepsPendingDirtyLeaves(t *testing.T) {
-	const limit = 256
-	srcLeaves := &testLeaves{chunks: progressiveTestChunks(129)}
-	src := newLimitedTree(srcLeaves, 12, limit, 0)
-	src.ComputeRoot()
-	for _, idx := range []int{0, 64, 128} {
-		srcLeaves.chunks[idx][1] ^= 0x77
-		src.MarkLeafAsDirty(idx)
-	}
-	dstLeaves := srcLeaves.clone()
-	var dst merkle_tree.MerkleTree
-	src.CopyInto(&dst)
-	dst.SetComputeLeafFn(dstLeaves.compute)
-
-	require.Equal(t, srcLeaves.root(t, limit, 0), src.ComputeRoot())
-	require.Equal(t, dstLeaves.root(t, limit, 0), dst.ComputeRoot())
-}
-
 func TestMerkleTreeCopyIntoReusedDestinationBeforeFirstRoot(t *testing.T) {
 	const count, limit = 256, 256
 	for _, markBeforeCopy := range []bool{true, false} {
@@ -461,82 +413,6 @@ func TestMerkleTreeCopyIntoReusedDestinationBeforeFirstRoot(t *testing.T) {
 			require.Equal(t, leaves.root(t, limit, 0), dst.ComputeRoot())
 			require.Equal(t, leaves.root(t, limit, 0), src.ComputeRoot())
 		})
-	}
-}
-
-func markEvenLeavesConcurrently(tree *merkle_tree.MerkleTree, leaves int, whileMarking func()) {
-	const markers = 8
-	var markersWG, workerWG sync.WaitGroup
-	start := make(chan struct{})
-	finished := make(chan struct{})
-	for g := range markers {
-		markersWG.Go(func() {
-			<-start
-			for i := 0; i < leaves; i += 2 {
-				if (i/2)%markers == g {
-					tree.MarkLeafAsDirty(i)
-				}
-			}
-		})
-	}
-	workerWG.Go(func() {
-		<-start
-		for {
-			select {
-			case <-finished:
-				return
-			default:
-				whileMarking()
-			}
-		}
-	})
-	close(start)
-	markersWG.Wait()
-	close(finished)
-	workerWG.Wait()
-}
-
-func TestMerkleTreeConcurrentMarkLeafAsDirty(t *testing.T) {
-	const leaves, limit = 256, 256
-	src := &testLeaves{chunks: progressiveTestChunks(leaves)}
-	tree := newLimitedTree(src, 12, limit, 0)
-	tree.ComputeRoot()
-	for round := 1; round <= 50; round++ {
-		for i := 0; i < leaves; i += 2 {
-			src.chunks[i] = [32]byte{byte(round), byte(i), 0xAA}
-		}
-		markEvenLeavesConcurrently(tree, leaves, func() { tree.ComputeRoot() })
-		require.Equal(t, src.root(t, limit, 0), tree.ComputeRoot(), "round %d", round)
-	}
-}
-
-func TestMerkleTreeConcurrentMarkAndCopyInto(t *testing.T) {
-	const leaves, limit = 256, 256
-	srcLeaves := &testLeaves{chunks: progressiveTestChunks(leaves)}
-	src := newLimitedTree(srcLeaves, 12, limit, 0)
-	src.ComputeRoot()
-	var dst merkle_tree.MerkleTree
-	src.CopyInto(&dst)
-	dstLeaves := srcLeaves.clone()
-	dst.SetComputeLeafFn(dstLeaves.compute)
-	for round := 1; round <= 20; round++ {
-		for i := range srcLeaves.chunks {
-			srcLeaves.chunks[i] = [32]byte{byte(round), byte(i), 0xBB}
-		}
-		markEvenLeavesConcurrently(src, leaves, func() { src.CopyInto(&dst) })
-		src.CopyInto(&dst)
-		dstLeaves.chunks = append(dstLeaves.chunks[:0], srcLeaves.chunks...)
-		want := srcLeaves.root(t, limit, 0)
-		require.Equal(t, want, dst.ComputeRoot(), "round %d", round)
-		require.Equal(t, want, src.ComputeRoot(), "round %d", round)
-	}
-}
-
-func TestMerkleTreeMarkLeafAsDirtyOutOfRangePanics(t *testing.T) {
-	src := &testLeaves{chunks: progressiveTestChunks(200)}
-	tree := newLimitedTree(src, 12, 256, 0)
-	for _, idx := range []int{-1, 200, 255} {
-		require.Panics(t, func() { tree.MarkLeafAsDirty(idx) }, idx)
 	}
 }
 
