@@ -246,10 +246,7 @@ func seenAggregatorError(immediate bool, seenRoot, root common.Hash) error {
 	return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregatorAlreadyKnown)
 }
 
-func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndProof *SignedAggregateAndProofForGossip, bits aggregateBits) error {
-	if _, _, err := a.checkSeenAggregator(aggregateAndProof, bits); err != nil {
-		return err
-	}
+func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndProof *SignedAggregateAndProofForGossip) error {
 	signedAggregate := aggregateAndProof.SignedAggregateAndProof
 	var signature1, signingRoot1, pubKey1, signature2, signingRoot2, pubKey2 []byte
 	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
@@ -385,7 +382,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	}
 	committee, committeesPerSlot, err := beaconCommittee(
 		a.forkchoiceStore, a.syncedDataManager, target, aggregateData.BeaconBlockRoot, slot, committeeIndex,
-		a.beaconCfg.SlotsPerEpoch, func() error { return a.verifyAggregateBeforeBuild(aggregateAndProof, bits) },
+		a.beaconCfg.SlotsPerEpoch, func() error { return a.verifyAggregateBeforeBuild(aggregateAndProof) },
 		claimTargetStateBuild(a.targetStateBuildClaims, aggregateAndProof.SignedAggregateAndProof.Message.AggregatorIndex, target.Epoch),
 	)
 	if err != nil {
