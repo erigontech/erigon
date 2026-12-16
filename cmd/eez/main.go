@@ -96,6 +96,7 @@ func main() {
 					&cli.StringFlag{Name: "beacon", Usage: "REST endpoint of the L1 beacon node serving the settlements' blobs", Required: true},
 					&cli.StringFlag{Name: "reference", Usage: "JSON-RPC endpoint of a node of the network serving debug_getRawBlock and debug_executionWitness", Required: true},
 					&cli.IntFlag{Name: "settlements", Usage: "Newest settlements derived", Value: 3},
+					&cli.StringFlag{Name: "record", Usage: "File the endpoints' answers are written to, gzipped JSON, for replaying the check offline"},
 				},
 				Action: tip,
 			},
@@ -244,13 +245,36 @@ func tip(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	urls := map[string]string{"l1": cmd.String("l1.rpc"), "beacon": cmd.String("beacon"), "reference": cmd.String("reference")}
+	if path := cmd.String("record"); path != "" {
+		rec := tools.NewRecording()
+		var stops []func()
+		defer func() {
+			for _, stop := range stops {
+				stop()
+			}
+		}()
+		for name, url := range urls {
+			local, stop, err := tools.Serve(ctx, rec.Record(name, url))
+			if err != nil {
+				return err
+			}
+			stops = append(stops, stop)
+			urls[name] = local
+		}
+		defer func() {
+			if err := rec.Save(path); err != nil {
+				fmt.Fprintln(os.Stderr, "recording:", err)
+			}
+		}()
+	}
 	logger := log.New()
-	reader, err := l1.DialRPC(ctx, cmd.String("l1.rpc"), logger)
+	reader, err := l1.DialRPC(ctx, urls["l1"], logger)
 	if err != nil {
 		return err
 	}
 	defer reader.Close()
-	ref, err := tools.DialReference(ctx, cmd.String("reference"), logger)
+	ref, err := tools.DialReference(ctx, urls["reference"], logger)
 	if err != nil {
 		return err
 	}
@@ -258,7 +282,7 @@ func tip(ctx context.Context, cmd *cli.Command) error {
 	r, err := tools.Tip(ctx, tools.TipConfig{
 		Chain:       spec.Config,
 		L1:          reader,
-		Blobs:       l1.NewBeacon(cmd.String("beacon")),
+		Blobs:       l1.NewBeacon(urls["beacon"]),
 		Reference:   ref,
 		Settlements: int(cmd.Int("settlements")),
 		Logger:      logger,
