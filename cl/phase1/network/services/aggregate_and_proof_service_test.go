@@ -407,6 +407,24 @@ func TestAggregateAndProofSeenAggregatorIsIgnoredBeforeTargetEpochCheck(t *testi
 	require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
 }
 
+func TestAggregateAndProofSeenAggregatorUnknownBlockIsIgnoredWithoutQueue(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	service, sd, _ := setupAggregateAndProofGossipTestWithConfig(t, &clparams.MainnetBeaconConfig)
+	require.NoError(t, sd.OnHeadState(s))
+	impl := service.(*aggregateAndProofServiceImpl)
+	message := agg.SignedAggregateAndProof.Message
+	impl.seenAggreatorIndexes.add(seenAggregateIndex{
+		epoch: message.Aggregate.Data.Target.Epoch,
+		index: message.AggregatorIndex,
+	}, common.Hash{0x81})
+
+	err := service.ProcessMessage(context.Background(), nil, agg)
+	require.ErrorIs(t, err, ErrIgnore)
+	require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
+	require.Empty(t, impl.awaitingBlock.byRoot)
+	require.Zero(t, impl.awaitingBlock.replays)
+}
+
 func TestAggregateAndProofUnseenAggregatorWithExpiredTargetIsRejected(t *testing.T) {
 	agg, s := getAggregateAndProofAndState()
 	service, sd, _ := setupAggregateAndProofGossipTestWithConfig(t, &clparams.MainnetBeaconConfig)
@@ -415,7 +433,6 @@ func TestAggregateAndProofUnseenAggregatorWithExpiredTargetIsRejected(t *testing
 	epoch := message.Aggregate.Data.Target.Epoch
 	service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{epoch: epoch, index: message.AggregatorIndex + 1}, common.Hash{0x81})
 	message.Aggregate.Data.Target.Epoch = epoch - 5
-	agg.ImmediateProcess = true
 
 	err := service.ProcessMessage(context.Background(), nil, agg)
 	require.EqualError(t, err, "invalid target epoch in aggregate and proof")
@@ -611,7 +628,6 @@ func TestAggregateAndProofAlreadySeenBeforeTargetShuffling(t *testing.T) {
 	aggregatorIndex := uint64(targetCommittee[0])
 	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = aggregatorIndex
 	aggregate.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
-	aggregate.ImmediateProcess = true
 	aggregateRoot, err := aggregate.SignedAggregateAndProof.HashSSZ()
 	require.NoError(t, err)
 	service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
@@ -621,8 +637,48 @@ func TestAggregateAndProofAlreadySeenBeforeTargetShuffling(t *testing.T) {
 
 	err = service.ProcessMessage(context.Background(), nil, aggregate)
 	require.ErrorIs(t, err, ErrIgnore)
-	require.ErrorIs(t, err, ErrAggregatorAlreadySeen)
+	require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
 	require.Zero(t, targetCalls)
+}
+
+func TestAggregateAndProofImmediateRetryChecksGloasPayload(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
+		return true, nil
+	})
+
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = 0
+	cfg.GloasForkEpoch = 0
+	agg, s := getAggregateAndProofAndStateForVersion(t, clparams.GloasVersion)
+	agg.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex = 1
+	blockRoot := agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot
+	service, _ := setupValidAggregateGossipMessage(t, &cfg, agg, s, clparams.GloasVersion)
+	fcu := service.(*aggregateAndProofServiceImpl).forkchoiceStore.(*mock_services.ForkChoiceStorageMock)
+	fcu.VerifiedPayloads = map[common.Hash]bool{blockRoot: true}
+	agg.ImmediateProcess = true
+
+	require.NoError(t, service.ProcessMessage(context.Background(), nil, agg))
+	fcu.VerifiedPayloads[blockRoot] = false
+	fcu.PayloadStatusByRootMap[blockRoot] = execution_client.PayloadStatusInvalidated
+
+	err := service.ProcessMessage(context.Background(), nil, agg)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrIgnore)
+	require.NotErrorIs(t, err, ErrAggregatorAlreadySeen)
+	require.Contains(t, err.Error(), "execution payload is invalid")
+
+	gossip := *agg
+	gossip.ImmediateProcess = false
+	err = service.ProcessMessage(context.Background(), nil, &gossip)
+	require.ErrorIs(t, err, ErrIgnore)
+	require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
+	require.NotErrorIs(t, err, ErrAggregatorAlreadySeen)
 }
 
 func TestAggregateAndProofBuildsUncachedTargetOncePerAggregatorAndEpoch(t *testing.T) {
@@ -1215,6 +1271,11 @@ func TestAggregateAndProofGloasRejectIndexGte2(t *testing.T) {
 
 	aggService, sd, _ := setupAggregateAndProofTestWithConfig(t, &cfg)
 	require.NoError(t, sd.OnHeadState(s))
+	message := agg.SignedAggregateAndProof.Message
+	aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
+		epoch: message.Aggregate.Data.Target.Epoch,
+		index: message.AggregatorIndex,
+	}, common.Hash{0x81})
 
 	err := aggService.ProcessMessage(context.Background(), nil, agg)
 	require.Error(t, err)
@@ -1561,6 +1622,11 @@ func TestAggregateAndProofElectraRejectIndexNot0(t *testing.T) {
 
 		aggService, sd, _ := setupAggregateAndProofTestWithConfig(t, &cfg)
 		require.NoError(t, sd.OnHeadState(s))
+		message := agg.SignedAggregateAndProof.Message
+		aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
+			epoch: message.Aggregate.Data.Target.Epoch,
+			index: message.AggregatorIndex,
+		}, common.Hash{0x81})
 		impl := aggService.(*aggregateAndProofServiceImpl)
 		require.Equal(t, slotDelta == 0, inGossipSlotWindow(&cfg, impl.netCfg, impl.ethClock, s.Slot()+slotDelta))
 

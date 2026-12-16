@@ -304,9 +304,9 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
 	}
 	// [IGNORE] The aggregate is the first valid aggregate received for the aggregator with index aggregate_and_proof.aggregator_index for the epoch aggregate.data.target.epoch
-	seenIndex, aggregateRoot, err := a.checkSeenAggregator(aggregateAndProof)
-	if err != nil {
-		return err
+	seenIndex, aggregateRoot, seenErr := a.checkSeenAggregator(aggregateAndProof)
+	if seenErr != nil && (!aggregateAndProof.ImmediateProcess || !errors.Is(seenErr, ErrAggregatorAlreadySeen)) {
+		return seenErr
 	}
 
 	var attestingIndices []uint64
@@ -374,6 +374,9 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 				return unverifiedGloasPayloadError(a.forkchoiceStore, aggregateData.BeaconBlockRoot)
 			}
 		}
+	}
+	if seenErr != nil {
+		return seenErr
 	}
 
 	// [REJECT] The number of aggregation bits matches the committee size -- i.e. len(aggregation_bits) == len(get_beacon_committee(state, aggregate.data.slot, index)).
