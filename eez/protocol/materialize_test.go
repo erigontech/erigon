@@ -57,7 +57,7 @@ func failed(a da.SemanticAction) da.SemanticAction {
 }
 
 func spanning(a da.SemanticAction, span int) da.SemanticAction {
-	a.RevertSpan = span
+	a.RevertSpans = []int{span}
 	return a
 }
 
@@ -157,7 +157,7 @@ func TestMaterializeRoundTrip(t *testing.T) {
 func retriedCallback() []da.SemanticAction {
 	callback := spanning(act(1, 0, matRollup, l1), 1)
 	retry := callback
-	retry.RevertSpan = 0
+	retry.RevertSpans = nil
 	return []da.SemanticAction{act(0, -1, l1, matRollup), callback, retry}
 }
 
@@ -167,7 +167,7 @@ func retriedCallback() []da.SemanticAction {
 func TestRevertedRetryReusesItsSlot(t *testing.T) {
 	first := spanning(act(0, -1, matRollup, l1), 1)
 	retry := first
-	retry.RevertSpan = 0
+	retry.RevertSpans = nil
 	hashes := roundTrip(t, []da.SemanticAction{first, retry}, matRollup)
 	h, err := sourceCallHash(&retry)
 	require.NoError(t, err)

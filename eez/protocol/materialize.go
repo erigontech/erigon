@@ -101,7 +101,7 @@ func ensureMaterializable(calls []da.SemanticAction) error {
 			if !c.Value.IsZero() {
 				return failMaterialize("static call %d carries value", i)
 			}
-			if c.RevertSpan != 0 {
+			if len(c.RevertSpans) > 0 {
 				return failMaterialize("static call %d carries a revert span", i)
 			}
 			if err := checkStaticCallbacks(calls, i); err != nil {
@@ -216,9 +216,14 @@ func newCallForest(calls []da.SemanticAction, entryRollupID uint64) (*callForest
 	}
 	previousEnd := 0
 	for i := range calls {
-		span := calls[i].RevertSpan
-		if span == 0 {
+		var span int
+		switch spans := calls[i].RevertSpans; len(spans) {
+		case 0:
 			continue
+		case 1:
+			span = spans[0]
+		default:
+			return nil, failMaterialize("nested or overlapping revert regions")
 		}
 		end := i + span
 		switch {
@@ -415,10 +420,11 @@ func l1AppliedRootMask(calls []da.SemanticAction) ([]bool, error) {
 			continue
 		}
 		reverted := i < revertedUntil
-		if c.RevertSpan != 0 {
-			end := i + c.RevertSpan
+		if len(c.RevertSpans) > 0 {
+			span := slices.Max(c.RevertSpans)
+			end := i + span
 			if end > len(calls) {
-				return nil, failMaterialize("root %d revert span %d exceeds %d calls", i, c.RevertSpan, len(calls))
+				return nil, failMaterialize("root %d revert span %d exceeds %d calls", i, span, len(calls))
 			}
 			reverted = true
 			revertedUntil = max(revertedUntil, end)

@@ -96,13 +96,14 @@ func TestDecodeNativeRejects(t *testing.T) {
 	initiate := Message{Type: InitiateCrossRollupTransaction}
 	finish := Message{Type: FinishCrossRollupTransaction}
 	for name, msgs := range map[string][]Message{
-		"call gas":        {initiate, call(1, 5), ret, finish},
-		"empty region":    {initiate, {Type: Snapshot}, {Type: Revert}, call(1, 0), ret, finish},
-		"revert in call":  {initiate, {Type: Snapshot}, call(1, 0), {Type: Revert}, ret, finish},
-		"open at finish":  {initiate, call(1, 0), finish},
-		"outside":         {call(1, 0), ret},
-		"unfinished":      {initiate, call(1, 0), ret},
-		"overlap regions": {initiate, {Type: Snapshot}, {Type: Snapshot}, call(1, 0), ret, {Type: Revert}, {Type: Revert}, finish},
+		"call gas":       {initiate, call(1, 5), ret, finish},
+		"empty region":   {initiate, {Type: Snapshot}, {Type: Revert}, call(1, 0), ret, finish},
+		"revert in call": {initiate, {Type: Snapshot}, call(1, 0), {Type: Revert}, ret, finish},
+		"open at finish": {initiate, call(1, 0), finish},
+		"outside":        {call(1, 0), ret},
+		"unfinished":     {initiate, call(1, 0), ret},
+		// The region opens inside call 0 and closes inside call 1.
+		"return crosses a Snapshot": {initiate, call(1, 0), {Type: Snapshot}, ret, call(1, 0), {Type: Revert}, ret, finish},
 	} {
 		_, err := SemanticTxs(msgs)
 		require.ErrorIs(t, err, ErrSemantic, name)
@@ -117,6 +118,12 @@ func TestDecodeNativeRejects(t *testing.T) {
 	txs, err := SemanticTxs([]Message{initiate, {Type: Snapshot}, call(1, 0), call(0, 0), {Type: ReturnFail}, ret, {Type: Revert}, finish})
 	require.NoError(t, err)
 	require.Equal(t, []int{-1, 0}, []int{txs[0].Actions[0].Parent, txs[0].Actions[1].Parent})
-	require.Equal(t, 2, txs[0].Actions[0].RevertSpan)
+	require.Equal(t, []int{2}, txs[0].Actions[0].RevertSpans)
 	require.False(t, txs[0].Actions[1].Success)
+
+	// Scopes nest and may share their first call; spans list outermost first.
+	txs, err = SemanticTxs([]Message{initiate, {Type: Snapshot}, {Type: Snapshot}, call(1, 0), ret, {Type: Revert}, call(1, 0), ret, {Type: Revert}, finish})
+	require.NoError(t, err)
+	require.Equal(t, []int{2, 1}, txs[0].Actions[0].RevertSpans)
+	require.Empty(t, txs[0].Actions[1].RevertSpans)
 }

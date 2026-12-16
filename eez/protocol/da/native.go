@@ -19,6 +19,7 @@ package da
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/holiman/uint256"
 
@@ -62,9 +63,9 @@ type SemanticAction struct {
 	Data           []byte
 	Success        bool
 	ReturnData     []byte
-	// RevertSpan is the number of actions from this one that a Snapshot
-	// region reverts, zero outside one.
-	RevertSpan int
+	// RevertSpans are the lengths, in actions from this one, of the Snapshot
+	// regions starting at it, outermost first.
+	RevertSpans []int
 }
 
 // DecodeNative decodes the native stream of a rollupX batch, carried in its
@@ -117,8 +118,8 @@ func DecodeNative(blobs [][]byte, rollupID uint64) (*NativePayload, error) {
 
 // SemanticTxs reads the cross-chain transactions of a decoded stream. Calls
 // carry no gas, a Revert closes a non-empty region at the depth its Snapshot
-// opened it, regions do not overlap, and no transaction keeps more than
-// MaxDepth calls or Snapshots open.
+// opened it, no call returns while a Snapshot opened inside it is open, and
+// no transaction keeps more than MaxDepth calls or Snapshots open.
 func SemanticTxs(msgs []Message) ([]SemanticTx, error) {
 	var txs []SemanticTx
 	var cur *SemanticTx
@@ -165,6 +166,9 @@ func SemanticTxs(msgs []Message) ([]SemanticTx, error) {
 			if len(open) == 0 {
 				return fail("return without a call")
 			}
+			if k := len(snapshots); k > 0 && snapshots[k-1].depth >= len(open) {
+				return fail("return crosses an open Snapshot")
+			}
 			a := &cur.Actions[open[len(open)-1]]
 			a.Success, a.ReturnData = m.Type == ReturnSuccess, m.Data
 			open = open[:len(open)-1]
@@ -184,13 +188,16 @@ func SemanticTxs(msgs []Message) ([]SemanticTx, error) {
 				return fail("Revert crosses an open call")
 			case len(cur.Actions) == s.first:
 				return fail("empty Snapshot region")
-			case cur.Actions[s.first].RevertSpan != 0:
-				return fail("overlapping Snapshot regions")
 			}
-			cur.Actions[s.first].RevertSpan = len(cur.Actions) - s.first
+			a := &cur.Actions[s.first]
+			a.RevertSpans = append(a.RevertSpans, len(cur.Actions)-s.first)
 		case FinishCrossRollupTransaction:
 			if len(open) != 0 || len(snapshots) != 0 {
 				return fail("finished with open calls or Snapshots")
+			}
+			// Regions close innermost first.
+			for i := range cur.Actions {
+				slices.Reverse(cur.Actions[i].RevertSpans)
 			}
 			txs = append(txs, *cur)
 			cur = nil
