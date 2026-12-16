@@ -759,6 +759,9 @@ func (p *TxPool) kickKZGOffenders(ctx context.Context, txns []txnAdmission) {
 // GetRlp returns the wire encoding for hash, or nil if it is unavailable.
 // Callers can keep or modify the returned bytes after tx ends.
 func (p *TxPool) GetRlp(tx kv.Tx, hash []byte) ([]byte, error) {
+	if p.refused(hash) {
+		return nil, nil
+	}
 	var slot *TxnSlot
 	var raw []byte
 	p.lock.Lock()
@@ -801,12 +804,15 @@ func (p *TxPool) AppendAllAnnouncements(types []byte, sizes []uint32, hashes []b
 	p.lock.Lock()
 	defer p.lock.Unlock()
 	for hash, txn := range p.byHash {
+		if p.refused(txn.TxnSlot.IDHash[:]) {
+			continue
+		}
 		types = append(types, txn.TxnSlot.TxType())
 		sizes = append(sizes, txn.TxnSlot.Size)
 		hashes = append(hashes, hash...)
 	}
 	for hash, txnSlot := range p.unprocessedRemoteByHash {
-		if txnSlot.TxType() == FrameTxnType {
+		if txnSlot.TxType() == FrameTxnType || p.refused(txnSlot.IDHash[:]) {
 			continue
 		}
 		types = append(types, txnSlot.TxType())
@@ -973,9 +979,15 @@ func (p *TxPool) SetMaxTxnSize(size uint64) {
 }
 
 // SetRefuses has the pool turn away each transaction refuses reports,
-// whether it comes from RPC, a peer or an unwound block.
+// whether it comes from RPC, a peer or an unwound block, and neither announce
+// nor serve a pooled one refuses comes to report.
 func (p *TxPool) SetRefuses(refuses func(hash common.Hash) bool) {
 	p.refuses.Store(&refuses)
+}
+
+func (p *TxPool) refused(hash []byte) bool {
+	refuses := p.refuses.Load()
+	return refuses != nil && (*refuses)(common.BytesToHash(hash))
 }
 
 // oversized reports a transaction over the limit of SetMaxTxnSize.
@@ -2033,7 +2045,7 @@ func (p *TxPool) validateTxns(batch *admissionBatch, view kvcache.CacheView) err
 
 // A candidate that passes validation keeps NotSet until insertion decides its result.
 func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, cells blobCells, unwinding bool) error {
-	if refuses := p.refuses.Load(); refuses != nil && (*refuses)(a.txn.IDHash) {
+	if p.refused(a.txn.IDHash[:]) {
 		a.reason = txpoolcfg.Refused
 		return nil
 	}
@@ -2060,20 +2072,6 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, cell
 		a.reason = reason
 	}
 	return nil
-}
-
-// DiscardTxns removes the pooled transactions of hashes, which the node has
-// come to refuse (SetRefuses), so the pool neither provides nor announces
-// them.
-func (p *TxPool) DiscardTxns(hashes []common.Hash) {
-	p.lock.Lock()
-	defer p.lock.Unlock()
-	for _, hash := range hashes {
-		if mt := p.byHash[string(hash[:])]; mt != nil {
-			p.removeFromSubPool(mt, "refused")
-			p.discardLocked(mt, txpoolcfg.Refused)
-		}
-	}
 }
 
 // punishSpammer drops high-nonce transactions without breaking local nonce chains.

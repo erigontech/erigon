@@ -297,8 +297,8 @@ func newSequencer(ctx context.Context, backend *eth.Ethereum, chain *deriver.Exe
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", eez.ErrConfig, err)
 	}
-	// The node has yet to start the pool, so the limit and the refusals
-	// apply to the transactions it reloads too.
+	// The node has yet to start the pool, so the limit applies to the
+	// transactions it reloads too.
 	pool.SetMaxTxnSize(sequencer.MaxTxnSize(budget))
 	refuseInPool(pool, held, chain.Refusals())
 	genesis, err := chain.HeaderByNumber(ctx, 0)
@@ -332,13 +332,12 @@ func sequencerTiming(l2 *config.L2Config, cfg *eez.SequencerConfig) sequencer.Ti
 	}
 }
 
-// refuseInPool has pool turn away, from its RPC and its peers alike, what
-// the node refuses in its blocks: the cross-chain transactions held, which
-// only a composition includes, and those of the Sync blocks it dropped, which
-// the pool also drops once refused. held may be nil.
+// refuseInPool has pool turn away, from its RPC and its peers alike, and
+// keep from its peers what the node refuses in its blocks: the cross-chain
+// transactions held, which only a composition includes, and those of the Sync
+// blocks it dropped. held may be nil.
 func refuseInPool(pool *txpool.TxPool, held func(common.Hash) bool, refusals *deriver.Refusals) {
 	pool.SetRefuses(func(hash common.Hash) bool { return held != nil && held(hash) || refusals.Refused(hash) })
-	refusals.OnRefuse(pool.DiscardTxns)
 }
 
 // registrationTimeout bounds the read of the manager's registration a
