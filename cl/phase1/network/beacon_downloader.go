@@ -757,15 +757,20 @@ func (f *ForwardBeaconDownloader) fetchGloasEnvelopes(
 	blocks []*cltypes.SignedBeaconBlock,
 	fullRoots [][32]byte,
 ) map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope {
-	local := make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
+	var local map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
 	if f.localEnvelope != nil {
 		for _, root := range fullRoots {
 			if envelope := f.localEnvelope(root); envelope != nil {
+				if local == nil {
+					local = make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
+				}
 				local[root] = envelope
 			}
 		}
-		if fullRoots = filterReceived(fullRoots, local); len(fullRoots) == 0 {
-			return local
+		if len(local) > 0 {
+			if fullRoots = FilterReceived(fullRoots, local); len(fullRoots) == 0 {
+				return local
+			}
 		}
 	}
 	var envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
@@ -790,7 +795,7 @@ func (f *ForwardBeaconDownloader) fetchGloasEnvelopes(
 			envelopes = make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
 		}
 		// Keep HTTP results separate so P2P envelopes are not checked again here.
-		missingRoots := filterReceived(fullRoots, envelopes)
+		missingRoots := FilterReceived(fullRoots, envelopes)
 		httpEnvelopes := make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
 		httpResult := fetchEnvelopesFromBeaconAPI(ctx, f.httpFallbackURL, blocks, missingRoots, httpEnvelopes, f.beaconCfg)
 		for root, envelope := range httpEnvelopes {
@@ -809,6 +814,9 @@ func (f *ForwardBeaconDownloader) fetchGloasEnvelopes(
 		"batchBlocks", len(blocks),
 		"firstSlot", blocks[0].Block.Slot,
 		"lastSlot", blocks[len(blocks)-1].Block.Slot)
+	if len(local) == 0 {
+		return envelopes
+	}
 	maps.Copy(local, envelopes)
 	return local
 }

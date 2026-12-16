@@ -529,6 +529,7 @@ func newAnchorGateFixtureWithDB(t *testing.T, db kv.RwDB) (*envelopeGateFixture,
 	cfg.chainTipRejections.lastLog = time.Now()
 	f := &envelopeGateFixture{cfg: cfg, graph: graph, parentRoot: anchorRoot, parent: anchorBlock, full: child, envelope: envelope, key: testProposerKey(t)}
 	cfg.rpc, f.sentinel = newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, envelope)
+	cfg.caplinConfig.DisabledCheckpointSync = true
 	return f, store, engine
 }
 
@@ -566,7 +567,6 @@ func TestEnsureAnchorEnvelopeSkipsFetchForUnsignedFullChild(t *testing.T) {
 
 func TestEnsureAnchorEnvelopeFetchesForUncheckedChild(t *testing.T) {
 	f, _, _ := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	f.full.Block.Slot += 2 * f.cfg.beaconCfg.SlotsPerEpoch
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
@@ -579,7 +579,6 @@ func TestEnsureAnchorEnvelopeFetchesForUncheckedChild(t *testing.T) {
 
 func TestForwardSyncDoesNotFetchOrBanForUnsignedChildOfAnchor(t *testing.T) {
 	f, store, _ := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	anchorSlot := store.AnchorSlot()
@@ -594,7 +593,6 @@ func TestForwardSyncDoesNotFetchOrBanForUnsignedChildOfAnchor(t *testing.T) {
 
 func TestChainTipBatchRejectsUnsignedChildOfUnresolvedAnchor(t *testing.T) {
 	f, _, _ := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 
 	_, rejected := f.run(t, 2*time.Second, f.full)
 

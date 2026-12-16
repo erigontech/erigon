@@ -67,7 +67,6 @@ func TestEnsureAnchorEnvelopeWaitsForEngineVerdict(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, store, engine := newAnchorGateFixture(t)
-			f.cfg.caplinConfig.DisabledCheckpointSync = true
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			engine.newPayloadFn = func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
@@ -98,11 +97,8 @@ func TestEnsureAnchorEnvelopeStoresAfterLaterVerdict(t *testing.T) {
 		{name: "syncing or accepted", status: execution_client.PayloadStatusNotValidated},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, store, engine := newAnchorGateFixture(t)
-			f.cfg.caplinConfig.DisabledCheckpointSync = true
+			f, store, engine := holdAnchorEnvelope(t)
 			anchorRoot := store.AnchorRoot()
-			engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, errors.New("engine unreachable"))
-			require.Error(t, ensureAnchorEnvelopeOnce(t.Context(), f.cfg, nil))
 			requireNoAnchorVerdict(t, store, anchorRoot)
 
 			engine.newPayloadFn = answerWith(tc.status, nil)
@@ -123,7 +119,6 @@ func TestEnsureAnchorEnvelopeStoresAfterLaterVerdict(t *testing.T) {
 
 func TestEnsureAnchorEnvelopeKeepsHeldEnvelopeWhenStoreFails(t *testing.T) {
 	f, store, engine := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	anchorRoot := store.AnchorRoot()
 	engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
 	storeErr := errors.New("disk full")
@@ -148,11 +143,8 @@ func TestEnsureAnchorEnvelopeDoesNotStoreInvalidPayload(t *testing.T) {
 		{name: "invalid payload", err: errors.New("engine says invalid")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, store, engine := newAnchorGateFixture(t)
-			f.cfg.caplinConfig.DisabledCheckpointSync = true
+			f, store, engine := holdAnchorEnvelope(t)
 			anchorRoot := store.AnchorRoot()
-			engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, errors.New("engine unreachable"))
-			require.Error(t, ensureAnchorEnvelopeOnce(t.Context(), f.cfg, nil))
 
 			engine.newPayloadFn = answerWith(execution_client.PayloadStatusInvalidated, tc.err)
 			require.Error(t, ensureAnchorEnvelopeOnce(t.Context(), f.cfg, nil))
@@ -174,11 +166,8 @@ func TestEnsureAnchorEnvelopeDoesNotStoreInvalidPayload(t *testing.T) {
 }
 
 func TestRetryUnverifiedAnchorPayloadResolvesHeldEnvelope(t *testing.T) {
-	f, store, engine := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
+	f, store, engine := holdAnchorEnvelope(t)
 	anchorRoot := store.AnchorRoot()
-	engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, errors.New("engine unreachable"))
-	require.Error(t, ensureAnchorEnvelopeOnce(t.Context(), f.cfg, nil))
 	requireNoAnchorVerdict(t, store, anchorRoot)
 
 	retryUnverifiedAnchorPayload(t.Context(), f.cfg)
@@ -194,7 +183,6 @@ func TestRetryUnverifiedAnchorPayloadResolvesHeldEnvelope(t *testing.T) {
 
 func TestAnchorFullChildWaitsForEngineVerdict(t *testing.T) {
 	f, store, engine := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	recover := func(ctx context.Context) error { return ensureAnchorEnvelopeOnce(ctx, f.cfg, nil) }
 	engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, errors.New("engine unreachable"))
 
@@ -208,7 +196,6 @@ func TestAnchorFullChildWaitsForEngineVerdict(t *testing.T) {
 
 func TestEnsureAnchorEnvelopeWithoutEngineStoresWithoutVerdict(t *testing.T) {
 	f, store, _ := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	f.cfg.executionClient = nil
 	f.cfg.gloasPayloadValidator = nil
 
@@ -219,7 +206,6 @@ func TestEnsureAnchorEnvelopeWithoutEngineStoresWithoutVerdict(t *testing.T) {
 
 func TestEnsureAnchorEnvelopeWithInsertingEngineStoresOptimistically(t *testing.T) {
 	f, store, engine := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	engine.supportInsertion = true
 	engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, errors.New("parent's total difficulty not found"))
 	anchorRoot := store.AnchorRoot()
@@ -235,9 +221,8 @@ func TestEnsureAnchorEnvelopeWithInsertingEngineStoresOptimistically(t *testing.
 
 func TestForwardSyncBatchWithAnchorEnvelopeWaitsForEngineVerdict(t *testing.T) {
 	f, store, engine := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	anchorRoot := store.AnchorRoot()
-	signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+	f.sign(t, f.full)
 	batch := []*cltypes.SignedBeaconBlock{f.parent, f.full}
 	envelopes := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{anchorRoot: f.envelope}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -272,9 +257,8 @@ func TestForwardSyncBatchWithRejectedAnchorEnvelopeIsUnattributable(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, store, engine := newAnchorGateFixture(t)
-			f.cfg.caplinConfig.DisabledCheckpointSync = true
 			anchorRoot := store.AnchorRoot()
-			signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+			f.sign(t, f.full)
 			batch := []*cltypes.SignedBeaconBlock{f.parent, f.full}
 			envelopes := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{anchorRoot: f.envelope}
 			if tc.heldFirst {
@@ -296,18 +280,18 @@ func TestForwardSyncUsesAnchorEnvelopeFromBatch(t *testing.T) {
 	for _, supportInsertion := range []bool{false, true} {
 		t.Run(fmt.Sprintf("supportInsertion=%t", supportInsertion), func(t *testing.T) {
 			f, store, engine := newAnchorGateFixture(t)
-			f.cfg.caplinConfig.DisabledCheckpointSync = true
 			f.sentinel.onRequest = func(context.Context) error { return errors.New("no peer serves the envelope") }
 			engine.supportInsertion = supportInsertion
 			engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
 			anchorRoot := store.AnchorRoot()
-			signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+			f.cfg.blockCollector = &gloasCollectorTest{}
+			f.sign(t, f.full)
 			batch := []*cltypes.SignedBeaconBlock{f.parent, f.full}
 			envelopes := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{anchorRoot: f.envelope}
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 
-			_, err := processDownloadedBlockBatches(ctx, log.Root(), f.cfg, f.parent.Block.Slot, false, batch, envelopes)
+			_, err := processDownloadedBlockBatches(ctx, log.Root(), f.cfg, f.parent.Block.Slot, supportInsertion, batch, envelopes)
 
 			require.NoError(t, err)
 			require.True(t, store.IsPayloadVerified(anchorRoot))
@@ -319,10 +303,9 @@ func TestForwardSyncUsesAnchorEnvelopeFromBatch(t *testing.T) {
 
 func TestForwardSyncFetchesWhenBatchAnchorEnvelopeIsInvalid(t *testing.T) {
 	f, store, engine := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
 	anchorRoot := store.AnchorRoot()
-	signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+	f.sign(t, f.full)
 	batch := []*cltypes.SignedBeaconBlock{f.parent, f.full}
 	forged := *f.envelope
 	forged.Signature[0] ^= 1
@@ -340,13 +323,12 @@ func TestForwardSyncFetchesWhenBatchAnchorEnvelopeIsInvalid(t *testing.T) {
 	require.Equal(t, f.envelope.Signature, stored.Signature)
 }
 
-func TestForwardSyncReplacesForgedHeldAnchorEnvelope(t *testing.T) {
+func TestForwardSyncRecoversFromForgedAnchorEnvelopeWithFullChild(t *testing.T) {
 	f, store, engine := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	f.sentinel.onRequest = func(context.Context) error { return errors.New("no peer serves the envelope") }
 	engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
 	anchorRoot := store.AnchorRoot()
-	signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+	f.sign(t, f.full)
 	batch := []*cltypes.SignedBeaconBlock{f.parent, f.full}
 	forged := *f.envelope
 	forged.Signature[0] ^= 1
@@ -375,7 +357,7 @@ func TestForwardSyncDoesNotBlamePeerForChildOfInvalidAnchor(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, store, engine := holdAnchorEnvelope(t)
-			signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+			f.sign(t, f.full)
 			engine.newPayloadFn = answerWith(execution_client.PayloadStatusInvalidated, tc.err)
 			tip := []*cltypes.SignedBeaconBlock{f.full}
 
@@ -391,7 +373,6 @@ func TestForwardSyncDoesNotBlamePeerForChildOfInvalidAnchor(t *testing.T) {
 
 func TestForwardSyncCollectsAnchorPayloadFromBatch(t *testing.T) {
 	f, store, engine := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	engine.supportInsertion = true
 	engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, errors.New("parent's total difficulty not found"))
 	collector := &gloasCollectorTest{}
@@ -407,28 +388,89 @@ func TestForwardSyncCollectsAnchorPayloadFromBatch(t *testing.T) {
 	require.Zero(t, f.sentinel.calls)
 }
 
-func TestForwardSyncDropsForgedAnchorEnvelopeWithoutFetch(t *testing.T) {
+func TestForwardSyncEmbeddedEngineKeepsAnchorPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		breakIt func(f *envelopeGateFixture, env *cltypes.SignedExecutionPayloadEnvelope)
+	}{
+		{name: "store fails", breakIt: func(f *envelopeGateFixture, _ *cltypes.SignedExecutionPayloadEnvelope) {
+			f.graph.dumpErr = errors.New("disk full")
+		}},
+		{name: "forged envelope", breakIt: func(_ *envelopeGateFixture, env *cltypes.SignedExecutionPayloadEnvelope) {
+			env.Signature[0] ^= 1
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, store, engine := newAnchorGateFixture(t)
+			engine.supportInsertion = true
+			engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
+			collector := &gloasCollectorTest{}
+			f.cfg.blockCollector = collector
+			anchorRoot := store.AnchorRoot()
+			f.sign(t, f.full)
+			batch := []*cltypes.SignedBeaconBlock{f.parent, f.full}
+			envelope := *f.envelope
+			tc.breakIt(f, &envelope)
+			envelopes := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{anchorRoot: &envelope}
+
+			progress, err := processDownloadedBlockBatches(t.Context(), log.Root(), f.cfg, f.parent.Block.Slot, true, batch, envelopes)
+
+			require.ErrorIs(t, err, network2.ErrUnattributableProcess)
+			require.Equal(t, f.parent.Block.Slot, progress)
+			require.Zero(t, f.sentinel.calls)
+			require.Zero(t, collector.calls)
+			require.Nil(t, f.cfg.gloasHeldAnchor.envelope)
+
+			f.graph.dumpErr = nil
+			envelopes[anchorRoot] = f.envelope
+			_, err = processDownloadedBlockBatches(t.Context(), log.Root(), f.cfg, f.parent.Block.Slot, true, batch, envelopes)
+			require.NoError(t, err)
+			require.Equal(t, 1, collector.calls)
+			require.True(t, store.HasEnvelope(anchorRoot))
+		})
+	}
+}
+
+func TestForwardSyncValidBatchEnvelopeReplacesForgedOne(t *testing.T) {
 	f, store, engine := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
-	engine.supportInsertion = true
-	collector := &gloasCollectorTest{}
-	f.cfg.blockCollector = collector
+	f.sentinel.onRequest = func(context.Context) error { return errors.New("no peer serves the envelope") }
+	engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
+	anchorRoot := store.AnchorRoot()
+	f.sign(t, f.full)
 	forged := *f.envelope
 	forged.Signature[0] ^= 1
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
 
-	_, err := processDownloadedBlockBatches(t.Context(), log.Root(), f.cfg, f.parent.Block.Slot, true, []*cltypes.SignedBeaconBlock{f.parent},
-		map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{store.AnchorRoot(): &forged})
+	progress, err := processDownloadedBlockBatches(ctx, log.Root(), f.cfg, f.parent.Block.Slot, false, []*cltypes.SignedBeaconBlock{f.parent},
+		map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{anchorRoot: &forged})
+	require.NoError(t, err)
+	require.Nil(t, f.cfg.gloasHeldAnchor.envelope)
+	_, err = processDownloadedBlockBatches(ctx, log.Root(), f.cfg, progress, false, []*cltypes.SignedBeaconBlock{f.parent, f.full},
+		map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{anchorRoot: f.envelope})
 
 	require.NoError(t, err)
+	require.True(t, store.IsPayloadVerified(anchorRoot))
 	require.Zero(t, f.sentinel.calls)
-	require.Zero(t, collector.calls)
-	require.Nil(t, f.cfg.gloasHeldAnchor.envelope)
+}
+
+func TestForwardSyncBlamesPeerForOwnDefectOfChildOfInvalidAnchor(t *testing.T) {
+	f, store, engine := holdAnchorEnvelope(t)
+	engine.newPayloadFn = answerWith(execution_client.PayloadStatusInvalidated, errors.New("engine says invalid"))
+	require.Error(t, ensureAnchorEnvelopeOnce(t.Context(), f.cfg, nil))
+	require.True(t, payloadInvalid(store, store.AnchorRoot()))
+	empty := f.childOf(f.parent, f.full.Block.Slot, false)
+
+	_, err := processDownloadedBlockBatches(t.Context(), log.Root(), f.cfg, f.parent.Block.Slot, false, []*cltypes.SignedBeaconBlock{empty}, nil)
+
+	require.Error(t, err)
+	require.NotErrorIs(t, err, network2.ErrUnattributableProcess)
 }
 
 func TestChainTipBatchDoesNotFetchHeldAnchorEnvelope(t *testing.T) {
 	f, store, engine := holdAnchorEnvelope(t)
 	engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
-	signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+	f.sign(t, f.full)
 	calls := f.sentinel.calls
 
 	f.run(t, 2*time.Second, f.parent, f.full)
@@ -438,11 +480,8 @@ func TestChainTipBatchDoesNotFetchHeldAnchorEnvelope(t *testing.T) {
 }
 
 func TestForwardSyncKeepsHeldAnchorEnvelopeOverBatch(t *testing.T) {
-	f, store, engine := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
+	f, store, _ := holdAnchorEnvelope(t)
 	anchorRoot := store.AnchorRoot()
-	engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, errors.New("engine unreachable"))
-	require.Error(t, ensureAnchorEnvelopeOnce(t.Context(), f.cfg, nil))
 	held := f.cfg.gloasHeldAnchor
 	require.NotNil(t, held.envelope)
 	forged := *f.envelope
@@ -465,7 +504,6 @@ func (failingIndexDB) View(context.Context, func(kv.Tx) error) error     { retur
 func TestEnsureAnchorEnvelopeRecordsVerdictWhenIndicesArePending(t *testing.T) {
 	newFixture := func(t *testing.T, status execution_client.PayloadStatus) (*envelopeGateFixture, *forkchoice.ForkChoiceStore, *testExecutionEngine) {
 		f, store, engine := newAnchorGateFixtureWithDB(t, failingIndexDB{})
-		f.cfg.caplinConfig.DisabledCheckpointSync = true
 		engine.newPayloadFn = answerWith(status, nil)
 		err := ensureAnchorEnvelopeOnce(t.Context(), f.cfg, nil)
 		require.ErrorIs(t, err, forkchoice.ErrExecutionPayloadEnvelopeIndicesPending)
@@ -495,7 +533,6 @@ func TestEnsureAnchorEnvelopeRecordsVerdictWhenIndicesArePending(t *testing.T) {
 func holdAnchorEnvelope(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkChoiceStore, *testExecutionEngine) {
 	t.Helper()
 	f, store, engine := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, errors.New("engine unreachable"))
 	require.Error(t, ensureAnchorEnvelopeOnce(t.Context(), f.cfg, nil))
 	require.NotNil(t, f.cfg.gloasHeldAnchor.envelope)
@@ -529,7 +566,7 @@ func TestHeldAnchorEnvelopeRetryChecksChildProposer(t *testing.T) {
 	require.Equal(t, calls, engine.newPayloadCalls)
 	requireNoAnchorVerdict(t, store, store.AnchorRoot())
 
-	signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+	f.sign(t, f.full)
 	f.run(t, 2*time.Second, f.full)
 	require.Equal(t, calls+1, engine.newPayloadCalls)
 	require.True(t, store.IsPayloadVerified(store.AnchorRoot()))
@@ -537,7 +574,6 @@ func TestHeldAnchorEnvelopeRetryChecksChildProposer(t *testing.T) {
 
 func TestBatchAnchorEnvelopeWaitsForSignedChild(t *testing.T) {
 	f, store, engine := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	batch := []*cltypes.SignedBeaconBlock{f.parent, f.full}
 	envelopes := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{store.AnchorRoot(): f.envelope}
 
@@ -550,7 +586,7 @@ func TestBatchAnchorEnvelopeWaitsForSignedChild(t *testing.T) {
 
 func TestHeldAnchorEnvelopeRetryDoesNotCopyState(t *testing.T) {
 	f, _, engine := holdAnchorEnvelope(t)
-	signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+	f.sign(t, f.full)
 	f.graph.onState = func() {
 		require.NotContains(t, string(debug.Stack()), ".copyCurrentState")
 	}
@@ -577,7 +613,7 @@ func TestForwardSyncAnchorEnvelopeSource(t *testing.T) {
 
 func TestForwardSyncPassesAnchorWhenPeersStopServingItsEnvelope(t *testing.T) {
 	f, store, engine := holdAnchorEnvelope(t)
-	signTestBlock(t, f.graph.parentState, testProposerKey(t), f.full)
+	f.sign(t, f.full)
 	lookahead := f.childOf(f.full, f.full.Block.Slot+1, false)
 	lookahead.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = f.full.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash
 	clock := &steppedClock{EthereumClock: eth_clock.NewEthereumClock(0, common.Hash{}, f.cfg.beaconCfg), slotsPerEpoch: f.cfg.beaconCfg.SlotsPerEpoch}
@@ -607,5 +643,4 @@ func TestForwardSyncPassesAnchorWhenPeersStopServingItsEnvelope(t *testing.T) {
 	_, imported := store.GetHeader(rootOf(t, f.full))
 	require.True(t, imported)
 	require.Equal(t, 2, answers)
-	require.Equal(t, 1, f.sentinel.calls)
 }

@@ -96,10 +96,7 @@ func TestForwardEnvelopesCombineLocalAndDownloaded(t *testing.T) {
 	downloader := NewForwardBeaconDownloader(t.Context(), nil, cfg)
 	downloader.SetHTTPFallbackURL(newEnvelopeServer(t, root, encoded).URL)
 	downloader.SetLocalEnvelopeSource(func(requested common.Hash) *cltypes.SignedExecutionPayloadEnvelope {
-		if requested == localRoot {
-			return localEnvelope
-		}
-		return nil
+		return map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{localRoot: localEnvelope}[requested]
 	})
 
 	envelopes := downloader.fetchGloasEnvelopes(t.Context(), t.Context(), "http-fallback", []*cltypes.SignedBeaconBlock{localBlock, block}, [][32]byte{localRoot, root})
