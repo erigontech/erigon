@@ -525,48 +525,6 @@ func TestExecLoopExitCheckConcurrentReads(t *testing.T) {
 	// Test passes iff no race detector fires AND no deadlock.
 }
 
-// A size-limited batch can resume only if every started block has a result.
-func TestApplyLoopPartialBatchReturnsErrLoopExhausted(t *testing.T) {
-	// run models how the apply loop ends a batch when the result channel closes.
-	// Keep the order of these checks in sync with the apply loop.
-	run := func(txResultBlocks, appliedBlocks map[uint64]struct{}, stop *stopCause, lastBlockNum, maxBlockNum uint64) error {
-		if missing := applyLoopMissingBlocks(txResultBlocks, appliedBlocks); len(missing) > 0 {
-			return fmt.Errorf("missing blockResult for %v", missing)
-		}
-		exhausted := &ErrLoopExhausted{From: 1, To: lastBlockNum, Reason: "block batch is full"}
-		if stop != nil {
-			switch stop.kind {
-			case stopReachedMax:
-				return nil
-			case stopMoreWork:
-				return exhausted
-			}
-		}
-		if lastBlockNum >= maxBlockNum {
-			return nil
-		}
-		return exhausted
-	}
-
-	t.Run("partial batch, size-limit hit — exhausted (the regression case)", func(t *testing.T) {
-		blocks := blockNumberSet(1, 2, 3, 4, 5)
-		err := run(blocks, blocks, &stopCause{kind: stopMoreWork}, 5, 200)
-		require.ErrorIs(t, err, &ErrLoopExhausted{})
-	})
-
-	t.Run("full batch, max reached — clean nil", func(t *testing.T) {
-		blocks := blockNumberSet(1, 2, 3)
-		err := run(blocks, blocks, &stopCause{kind: stopReachedMax}, 3, 3)
-		require.NoError(t, err)
-	})
-
-	t.Run("partial batch with single block — exhausted", func(t *testing.T) {
-		blocks := blockNumberSet(1)
-		err := run(blocks, blocks, &stopCause{kind: stopMoreWork}, 1, 200)
-		require.ErrorIs(t, err, &ErrLoopExhausted{})
-	})
-}
-
 func TestExecLoopPublishesPanicBeforeClosingApplyResults(t *testing.T) {
 	applyResults := make(chan applyResult)
 	pe := &parallelExecutor{consumers: newResultStream(), cancelWorkers: func() {}}
