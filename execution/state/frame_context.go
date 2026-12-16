@@ -80,8 +80,8 @@ func (ctx *FrameContext) HasClaim(claim types.FrameClaim) bool {
 	return ok
 }
 
-// HasTransactionSignature checks the secp256k1 claim over this transaction's signing hash.
-func (ctx *FrameContext) HasTransactionSignature(address common.Address) bool {
+// HasSecp256k1TransactionSignature checks for a verified claim over this transaction's signing hash.
+func (ctx *FrameContext) HasSecp256k1TransactionSignature(address common.Address) bool {
 	return ctx.HasClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: address.Hash(), Message: ctx.SigningHash()})
 }
 

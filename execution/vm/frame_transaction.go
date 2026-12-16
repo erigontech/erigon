@@ -221,7 +221,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		}
 		if frame.Mode == types.FrameVerify && codeHash.IsEmpty() {
 			scope := frame.Flags & types.FrameApproveBoth
-			if scope == 0 || len(frame.Data) != 0 || !ctx.HasTransactionSignature(target.Value()) {
+			if scope == 0 || len(frame.Data) != 0 || !ctx.HasSecp256k1TransactionSignature(target.Value()) {
 				return nil, gas.Execution, ErrExecutionReverted
 			}
 			err = evm.approveFrame(target, uint64(scope))
@@ -264,7 +264,7 @@ func (evm *EVM) setFrameDelegate(sender accounts.Address, data []byte, gas uint6
 	}
 	delegate := common.Address(data[len(setDelegateSelector):])
 	ctx := evm.FrameContext
-	if delegate == (common.Address{}) || !ctx.HasTransactionSignature(sender.Value()) {
+	if delegate == (common.Address{}) || !ctx.HasSecp256k1TransactionSignature(sender.Value()) {
 		return gas, ErrExecutionReverted
 	}
 	empty, err := evm.intraBlockState.Empty(sender)
