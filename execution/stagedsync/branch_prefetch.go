@@ -23,6 +23,7 @@ import (
 	"math/bits"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
@@ -40,7 +41,15 @@ type prefetchItem struct {
 	account [32]byte
 	slot    [32]byte
 	storage bool
+	walked  bool
 }
+
+var (
+	WalkProbeItems, WalkProbeWalkedItems   atomic.Uint64
+	WalkProbeNs, WalkProbeWalkedNs         atomic.Int64
+	WalkProbeReads, WalkProbeWalkedReads   atomic.Uint64
+	WalkProbeFoldMiss, WalkProbeFoldMissNs atomic.Int64
+)
 
 type prefetchedRecord struct {
 	data []byte
@@ -248,6 +257,19 @@ func (p *branchPrefetcher) walkChunk(it prefetchItem, read func(key []byte) []by
 }
 
 func (it *prefetchItem) touch(read func(key []byte) []byte) {
+	start := time.Now()
+	var reads uint64
+	counted := func(key []byte) []byte { reads++; return read(key) }
+	defer func() {
+		if it.walked {
+			WalkProbeWalkedNs.Add(int64(time.Since(start)))
+			WalkProbeWalkedReads.Add(reads)
+		} else {
+			WalkProbeNs.Add(int64(time.Since(start)))
+			WalkProbeReads.Add(reads)
+		}
+	}()
+	read = counted
 	var slot []byte
 	if it.storage {
 		slot = it.slot[:]

@@ -17,6 +17,7 @@
 package stagedsync
 
 import (
+	"github.com/erigontech/erigon/execution/exec"
 	"slices"
 
 	"github.com/erigontech/erigon/common/crypto"
@@ -139,6 +140,11 @@ func (cc *commitmentCalculator) queueBranch(account, slot []byte) {
 	it := prefetchItem{account: [32]byte(account)}
 	if slot != nil {
 		it.slot, it.storage = [32]byte(slot), true
+	}
+	it.walked = exec.IsWalkedPath(exec.WalkedPathKey(account, slot))
+	WalkProbeItems.Add(1)
+	if it.walked {
+		WalkProbeWalkedItems.Add(1)
 	}
 	cc.branchPrefetch.add(it)
 }

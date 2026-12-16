@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -118,6 +119,7 @@ func (bra *BlockReadAheader) WarmMempool(
 	var v3Paths *mempoolV3Paths
 	if execctx.PickTrieVariant() == commitment.VariantCommitmentV3 {
 		v3Paths = &mempoolV3Paths{walked: mapset.NewSet[string](), retry: mapset.NewSet[string]()}
+		WalkedPaths.Store(&sync.Map{})
 	}
 	var stats mempoolWarmupStats
 	var rounds int
@@ -303,6 +305,9 @@ func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempool
 			return err
 		}
 		stats.branchPathsWalked++
+		if m := WalkedPaths.Load(); m != nil {
+			m.Store(WalkedPathKey(account[:], slotHash), struct{}{})
+		}
 		return nil
 	}
 	for plainKey, ok := paths.retry.Pop(); ok; plainKey, ok = paths.retry.Pop() {
