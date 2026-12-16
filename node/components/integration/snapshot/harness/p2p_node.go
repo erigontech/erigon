@@ -29,6 +29,7 @@ import (
 
 	g "github.com/anacrolix/generics"
 	anatorrent "github.com/anacrolix/torrent"
+	"github.com/gammazero/workerpool"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
@@ -45,7 +46,6 @@ import (
 	execp2p "github.com/erigontech/erigon/execution/p2p"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/node/app/event"
-	"github.com/gammazero/workerpool"
 	"github.com/erigontech/erigon/node/components/downloader"
 	"github.com/erigontech/erigon/node/components/manifest_exchange"
 	sentrycomp "github.com/erigontech/erigon/node/components/sentry"

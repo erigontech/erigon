@@ -38,6 +38,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gammazero/workerpool"
 	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/common"
@@ -58,7 +59,6 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/app/event"
-	"github.com/gammazero/workerpool"
 	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/node/components/storage/lifecycle"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"

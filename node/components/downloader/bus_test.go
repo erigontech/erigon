@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gammazero/workerpool"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -32,7 +33,6 @@ import (
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/node/app/event"
 	"github.com/erigontech/erigon/node/app/util"
-	"github.com/gammazero/workerpool"
 	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 	downloaderproto "github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
