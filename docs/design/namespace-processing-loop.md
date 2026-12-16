@@ -228,6 +228,31 @@ A **type** is producible over a range when some registered producer of it has
 1. **every source it reads held** over the mapped range, and
 2. **its map function present** — that is, the producer is registered.
 
+### What a producer reads, and in which form
+
+A read names a source and the form it is needed in, because the two are not
+interchangeable. A map that runs **as of** a past point reads that source's
+**history**; a map that runs on the state as it stands reads its **values**.
+Holding the values of a namespace says nothing about whether a map that runs
+as-of can be run, and that is the difference between a range being refillable
+and not.
+
+A producer also has a requirement on **its own set**, which is a precondition
+rather than an edge — an edge would make a namespace read itself and invent a
+cycle. There are three cases, and they decide different things:
+
+| Own requirement | What it means | What it can reach |
+|---|---|---|
+| none | the inputs come from elsewhere | any range its sources cover |
+| its own history | the primary is rebuilt from the set's history | any range that history covers |
+| **its own frontier** | the run extends the set forward from where it already stands | **only the range above where it stands** |
+
+**A producer that extends its own frontier cannot fill a hole below it.** It has
+no way to stand at the bottom of the hole: doing that means restoring the state
+there, which is the thing the hole is. So a forward producer is not an answer
+for an invalidated range below the tip, however many types it emits — and
+reading it as one is the premise the unwind planner has been using.
+
 A type with several producers is producible if any one of them qualifies. A
 **namespace** is producible over a range when every type in it is — because the
 namespace is offered whole, a namespace missing one type is not a narrower
@@ -260,6 +285,14 @@ Blocks produce receipts and logs alike. `receipt`, `rcache`, `logs` and `traces`
 are therefore **siblings under `blocks`**, not a chain — none of them reads
 another. What relates them is the producer: re-executing a range yields all of
 them in one pass, which is why in practice you get both.
+
+Re-executing a past range reads more than the blocks: every transaction is
+executed against the state as of its own position, so the producer reads the
+state **history** over the range as well. A node holding every block and every
+current value still cannot re-execute a past range whose state history it does
+not hold, and neither can a peer be asked to, unless that history is offered
+over the same range — which is why a source must be offered wherever what reads
+it is offered.
 
 So a producer declares its outputs, and the loop **coalesces the request**:
 several namespaces needing the same range are satisfied by one run, and the cost

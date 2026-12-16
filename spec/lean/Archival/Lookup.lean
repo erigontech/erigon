@@ -1066,6 +1066,103 @@ theorem an_offered_range_needs_some_whole_producer
   intro p hmem
   exact hps p hmem
 
+/-! ### A read names a source and the form it is needed in
+
+    A map that runs as of a past point reads that source's history; a map that
+    runs on the state as it stands reads its values. Holding one is not holding
+    the other, and that difference is what decides whether an invalidated range
+    can be refilled at all. -/
+
+/-- The form a source is needed in. -/
+inductive Form where
+  | values
+  | history
+  deriving DecidableEq, Repr
+
+/-- A read: which source, in which form. -/
+abbrev Read := Section × Form
+
+/-- What a node holds, by source and form. -/
+abbrev HoldsForm := Section -> Form -> Bool
+
+/-- A producer runs only when every read it declares is held in the form it
+    names. -/
+def readsHeld (holds : HoldsForm) (rs : List Read) : Bool :=
+  rs.all (fun r => holds r.1 r.2)
+
+/-- **Holding a source's values is not holding its history.** The same namespace
+    answers a values read and refuses a history read, so a node with every
+    current value can still be unable to run a map that runs as-of. -/
+theorem holding_the_values_is_not_holding_the_history
+    (holds : HoldsForm) (ns : Section)
+    (hv : holds ns Form.values = true) (hh : holds ns Form.history = false) :
+    readsHeld holds [(ns, Form.values)] = true ∧
+      readsHeld holds [(ns, Form.history)] = false := by
+  constructor <;> simp [readsHeld, hv, hh]
+
+/-- Which types a namespace carries. -/
+abbrev Carries := Section -> List Section
+
+/-- A namespace is brought about only when every type in it is. -/
+def namespaceProducible (carries : Carries) (ns : Section) (typeProducible : Section -> Bool) : Bool :=
+  (carries ns).all typeProducible
+
+/-- **Every type in a namespace is required.** A namespace is held and offered
+    whole, so one type short is not a narrower answer - it is an unsound one, and
+    a walk that stops at the first type it can make reports an offer the node
+    cannot honour. -/
+theorem every_type_in_the_namespace_is_required
+    (carries : Carries) (ns : Section) (typeProducible : Section -> Bool) (t : Section)
+    (hmem : t ∈ carries ns) (hno : typeProducible t = false) :
+    namespaceProducible carries ns typeProducible = false := by
+  simp only [namespaceProducible, List.all_eq_false]
+  exact ⟨t, hmem, by simp [hno]⟩
+
+/-! ### A producer that extends its own frontier cannot fill a hole below it
+
+    A producer's requirement on its own set is a precondition and not an edge,
+    since an edge would make a namespace read itself. Which of the three
+    requirements it is decides what ranges the producer can reach: one that
+    extends the set forward from where it already stands has no way to stand at
+    the bottom of a hole, because standing there means restoring the state that
+    the hole is. -/
+
+/-- What a producer requires of the set it emits. -/
+inductive Own where
+  | nothing
+  | history
+  | frontier
+  deriving DecidableEq, Repr
+
+/-- Whether a producer can be aimed at a range, given whether that range sits at
+    the frontier of what it already holds. -/
+def canReach (own : Own) (atFrontier : Bool) : Bool :=
+  match own with
+  | .frontier => atFrontier
+  | _ => true
+
+/-- **A forward producer cannot fill a hole below its frontier.** -/
+theorem a_forward_producer_cannot_fill_below_its_frontier :
+    canReach Own.frontier false = false := by
+  simp [canReach]
+
+/-- **A forward producer does fill at its frontier.** The refusal is about where
+    the range sits, not about the producer. -/
+theorem a_forward_producer_fills_at_its_frontier :
+    canReach Own.frontier true = true := by
+  simp [canReach]
+
+/-- **A producer with no frontier requirement reaches any range its sources
+    cover.** Rebuilding from history or from captured inputs does not depend on
+    standing anywhere. -/
+theorem a_producer_without_a_frontier_requirement_reaches_any_range
+    (own : Own) (h : own ≠ Own.frontier) (atFrontier : Bool) :
+    canReach own atFrontier = true := by
+  cases own with
+  | nothing => simp [canReach]
+  | history => simp [canReach]
+  | frontier => exact absurd rfl h
+
 /-! ### One run serves every type it emits, and writes only what is missing
 
     Re-executing a range yields every output of that pass, so types wanting the

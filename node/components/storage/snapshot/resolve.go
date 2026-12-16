@@ -39,24 +39,29 @@ func (v Verb) String() string {
 // several types, so a produce step names every type it is being run for - and
 // only those, because an output already held is not rewritten.
 type Step struct {
-	Verb      Verb
-	Namespace string   // what VerbFetch obtains
-	Types     []string // what VerbProduce makes
-	Producer  string
+	Verb     Verb
+	Read     Read     // what VerbFetch obtains, in the form it is needed in
+	Types    []string // what VerbProduce makes
+	Producer string
 }
 
 // Conditions are what the node can answer about itself. Held reports residency
 // and Obtainable reports whether a fetch would succeed: residency decides
 // whether a fetch is needed, never whether the answer exists.
 type Conditions struct {
-	// Held reports whether a namespace is resident. Holding is a namespace
-	// question because a namespace is held and offered whole.
-	Held func(ns string) bool
-	// Obtainable reports whether a namespace can be fetched.
-	Obtainable func(ns string) bool
+	// Held reports whether a source is resident in the form asked for. Holding
+	// is a namespace question because a namespace is held and offered whole,
+	// but the form is not: values and history are different constituents.
+	Held func(r Read) bool
+	// Obtainable reports whether a source can be fetched in that form.
+	Obtainable func(r Read) bool
 	// OwnHistory reports whether a type's own history covers what is wanted,
 	// which is a precondition of the producers that work inside one set.
 	OwnHistory func(typ string) bool
+	// AtFrontier says the range sits at the tip of what the node already holds,
+	// which is the only place a producer that extends its own frontier can
+	// reach.
+	AtFrontier bool
 	// Offered says the result will be advertised or attested, which closes the
 	// plan to producers that cover only part of what they emit.
 	Offered bool
@@ -103,7 +108,7 @@ func shareRuns(steps []Step) []Step {
 	out := make([]Step, 0, len(steps))
 	at := map[string]int{}
 	for _, step := range steps {
-		key := step.Verb.String() + " " + step.Namespace + step.Producer
+		key := step.Verb.String() + " " + step.Read.String() + step.Producer
 		i, seen := at[key]
 		if !seen {
 			at[key] = len(out)
@@ -120,7 +125,7 @@ func shareRuns(steps []Step) []Step {
 }
 
 func resolveType(typ string, c Conditions, onPath map[string]bool) ([]Step, bool) {
-	if c.Held(QualifyType(typ).Namespace) {
+	if c.Held(Read{Namespace: QualifyType(typ).Namespace}) {
 		return nil, true
 	}
 	return produceVia(ProducersOf(typ), typ, c, onPath)
@@ -135,7 +140,7 @@ func resolveType(typ string, c Conditions, onPath map[string]bool) ([]Step, bool
 // spec:Lookup.an_offered_range_needs_some_whole_producer
 func produceVia(ps []Producer, typ string, c Conditions, onPath map[string]bool) ([]Step, bool) {
 	for _, p := range ps {
-		if p.NeedsOwnHistory && !c.OwnHistory(typ) {
+		if !ownRequirementMet(p, typ, c) {
 			continue
 		}
 		if c.Offered && !p.Whole {
@@ -150,12 +155,38 @@ func produceVia(ps []Producer, typ string, c Conditions, onPath map[string]bool)
 	return nil, false
 }
 
+// spec:Lookup.Own
+// spec:Lookup.canReach
+// spec:Lookup.a_forward_producer_cannot_fill_below_its_frontier
+// spec:Lookup.a_forward_producer_fills_at_its_frontier
+// spec:Lookup.a_producer_without_a_frontier_requirement_reaches_any_range
+//
+// ownRequirementMet answers whether a producer can be aimed at the range at all,
+// which its own-set requirement decides: one that extends its frontier reaches
+// only the range above where it stands.
+func ownRequirementMet(p Producer, typ string, c Conditions) bool {
+	switch p.Own {
+	case OwnHistory:
+		return c.OwnHistory(typ)
+	case OwnFrontier:
+		return c.AtFrontier
+	default:
+		return true
+	}
+}
+
+// spec:Lookup.Form
+// spec:Lookup.Read
+// spec:Lookup.HoldsForm
+// spec:Lookup.readsHeld
+// spec:Lookup.holding_the_values_is_not_holding_the_history
+//
 // resolveReads brings about everything a producer reads, before it runs. Every
 // read is required, so one that cannot be brought about fails the producer.
 func resolveReads(p Producer, c Conditions, onPath map[string]bool) ([]Step, bool) {
 	var steps []Step
 	for _, read := range p.Reads {
-		got, ok := resolveNamespace(read, c, onPath)
+		got, ok := resolveRead(read, c, onPath)
 		if !ok {
 			return nil, false
 		}
@@ -164,24 +195,33 @@ func resolveReads(p Producer, c Conditions, onPath map[string]bool) ([]Step, boo
 	return steps, true
 }
 
-func resolveNamespace(ns string, c Conditions, onPath map[string]bool) ([]Step, bool) {
-	if c.Held(ns) {
+// spec:Lookup.Carries
+// spec:Lookup.namespaceProducible
+// spec:Lookup.every_type_in_the_namespace_is_required
+func resolveRead(r Read, c Conditions, onPath map[string]bool) ([]Step, bool) {
+	if c.Held(r) {
 		return nil, true
 	}
-	if c.Obtainable(ns) {
-		return []Step{{Verb: VerbFetch, Namespace: ns}}, true
+	if c.Obtainable(r) {
+		return []Step{{Verb: VerbFetch, Read: r}}, true
 	}
-	if onPath[ns] {
+	if onPath[r.String()] {
 		return nil, false
 	}
-	onPath[ns] = true
-	defer delete(onPath, ns)
-	for _, typ := range typesOf(ns) {
-		if steps, ok := produceVia(ProducersOf(typ), typ, c, onPath); ok {
-			return steps, true
+	onPath[r.String()] = true
+	defer delete(onPath, r.String())
+	// A namespace is held and offered whole, so producing one means producing
+	// every type in it: one type short is not a narrower answer to the read, it
+	// is an unsound one.
+	var steps []Step
+	for _, typ := range typesOf(r.Namespace) {
+		got, ok := produceVia(ProducersOf(typ), typ, c, onPath)
+		if !ok {
+			return nil, false
 		}
+		steps = append(steps, got...)
 	}
-	return nil, false
+	return steps, true
 }
 
 // typesOf answers in a stable order, so that one set of conditions always

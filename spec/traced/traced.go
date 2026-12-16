@@ -4380,6 +4380,43 @@ var SnapshotIsStateTreeName = Translation{
 	},
 }
 
+// SnapshotOwnRead is the recorded translation of 10 rules into
+// node/components/storage/snapshot/producer.go, OwnRead.
+//
+// Rules carried:
+//   - Lookup.Form, in spec/lean/Archival/Lookup.lean
+//   - Lookup.HoldsForm, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Own, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Read, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_forward_producer_cannot_fill_below_its_frontier, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_forward_producer_fills_at_its_frontier, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, in spec/lean/Archival/Lookup.lean
+//   - Lookup.canReach, in spec/lean/Archival/Lookup.lean
+//   - Lookup.holding_the_values_is_not_holding_the_history, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readsHeld, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.OwnRead].
+//
+// Code hash 7e6150bd6ebdda5a; the profile that produced this record does not describe it.
+var SnapshotOwnRead = Translation{
+	File:     "node/components/storage/snapshot/producer.go",
+	Decl:     "OwnRead",
+	Hash:     "7e6150bd6ebdda5a",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_Form,
+		Lookup_HoldsForm,
+		Lookup_Own,
+		Lookup_Read,
+		Lookup_a_forward_producer_cannot_fill_below_its_frontier,
+		Lookup_a_forward_producer_fills_at_its_frontier,
+		Lookup_a_producer_without_a_frontier_requirement_reaches_any_range,
+		Lookup_canReach,
+		Lookup_holding_the_values_is_not_holding_the_history,
+		Lookup_readsHeld,
+	},
+}
+
 // SnapshotProducer is the recorded translation of 5 rules into
 // node/components/storage/snapshot/producer.go, Producer.
 //
@@ -4392,11 +4429,11 @@ var SnapshotIsStateTreeName = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Producer].
 //
-// Code hash c97e627e359e7304; the profile that produced this record does not describe it.
+// Code hash c34be5af33654693; the profile that produced this record does not describe it.
 var SnapshotProducer = Translation{
 	File:     "node/components/storage/snapshot/producer.go",
 	Decl:     "Producer",
-	Hash:     "c97e627e359e7304",
+	Hash:     "c34be5af33654693",
 	Evidence: "unmeasured",
 	Rules: []Rule{
 		Lookup_Producer,
@@ -4404,6 +4441,43 @@ var SnapshotProducer = Translation{
 		Lookup_a_partial_producer_may_fill_what_is_only_read,
 		Lookup_an_offered_range_needs_some_whole_producer,
 		Lookup_coverageAdmits,
+	},
+}
+
+// SnapshotRead is the recorded translation of 10 rules into
+// node/components/storage/snapshot/producer.go, Read.
+//
+// Rules carried:
+//   - Lookup.Form, in spec/lean/Archival/Lookup.lean
+//   - Lookup.HoldsForm, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Own, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Read, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_forward_producer_cannot_fill_below_its_frontier, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_forward_producer_fills_at_its_frontier, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, in spec/lean/Archival/Lookup.lean
+//   - Lookup.canReach, in spec/lean/Archival/Lookup.lean
+//   - Lookup.holding_the_values_is_not_holding_the_history, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readsHeld, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Read].
+//
+// Code hash db4be9fa243f4175; the profile that produced this record does not describe it.
+var SnapshotRead = Translation{
+	File:     "node/components/storage/snapshot/producer.go",
+	Decl:     "Read",
+	Hash:     "db4be9fa243f4175",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_Form,
+		Lookup_HoldsForm,
+		Lookup_Own,
+		Lookup_Read,
+		Lookup_a_forward_producer_cannot_fill_below_its_frontier,
+		Lookup_a_forward_producer_fills_at_its_frontier,
+		Lookup_a_producer_without_a_frontier_requirement_reaches_any_range,
+		Lookup_canReach,
+		Lookup_holding_the_values_is_not_holding_the_history,
+		Lookup_readsHeld,
 	},
 }
 
@@ -4442,6 +4516,41 @@ var SnapshotResolveAll = Translation{
 	},
 }
 
+// SnapshotOwnRequirementMet is the recorded translation of 10 rules into
+// node/components/storage/snapshot/resolve.go, ownRequirementMet.
+//
+// Rules carried:
+//   - Lookup.Form, in spec/lean/Archival/Lookup.lean
+//   - Lookup.HoldsForm, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Own, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Read, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_forward_producer_cannot_fill_below_its_frontier, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_forward_producer_fills_at_its_frontier, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, in spec/lean/Archival/Lookup.lean
+//   - Lookup.canReach, in spec/lean/Archival/Lookup.lean
+//   - Lookup.holding_the_values_is_not_holding_the_history, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readsHeld, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 8d90fe272287da30; a test runs it.
+var SnapshotOwnRequirementMet = Translation{
+	File:     "node/components/storage/snapshot/resolve.go",
+	Decl:     "ownRequirementMet",
+	Hash:     "8d90fe272287da30",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Form,
+		Lookup_HoldsForm,
+		Lookup_Own,
+		Lookup_Read,
+		Lookup_a_forward_producer_cannot_fill_below_its_frontier,
+		Lookup_a_forward_producer_fills_at_its_frontier,
+		Lookup_a_producer_without_a_frontier_requirement_reaches_any_range,
+		Lookup_canReach,
+		Lookup_holding_the_values_is_not_holding_the_history,
+		Lookup_readsHeld,
+	},
+}
+
 // SnapshotProduceVia is the recorded translation of 5 rules into
 // node/components/storage/snapshot/resolve.go, produceVia.
 //
@@ -4452,11 +4561,11 @@ var SnapshotResolveAll = Translation{
 //   - Lookup.an_offered_range_needs_some_whole_producer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.coverageAdmits, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 610a92cc0532cfd2; a test runs it.
+// Code hash 2ce0c192f2a90368; a test runs it.
 var SnapshotProduceVia = Translation{
 	File:     "node/components/storage/snapshot/resolve.go",
 	Decl:     "produceVia",
-	Hash:     "610a92cc0532cfd2",
+	Hash:     "2ce0c192f2a90368",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Producer,
@@ -4464,6 +4573,62 @@ var SnapshotProduceVia = Translation{
 		Lookup_a_partial_producer_may_fill_what_is_only_read,
 		Lookup_an_offered_range_needs_some_whole_producer,
 		Lookup_coverageAdmits,
+	},
+}
+
+// SnapshotResolveRead is the recorded translation of 3 rules into
+// node/components/storage/snapshot/resolve.go, resolveRead.
+//
+// Rules carried:
+//   - Lookup.Carries, in spec/lean/Archival/Lookup.lean
+//   - Lookup.every_type_in_the_namespace_is_required, in spec/lean/Archival/Lookup.lean
+//   - Lookup.namespaceProducible, in spec/lean/Archival/Lookup.lean
+//
+// Code hash dee635f39829bc1c; a test runs it.
+var SnapshotResolveRead = Translation{
+	File:     "node/components/storage/snapshot/resolve.go",
+	Decl:     "resolveRead",
+	Hash:     "dee635f39829bc1c",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Carries,
+		Lookup_every_type_in_the_namespace_is_required,
+		Lookup_namespaceProducible,
+	},
+}
+
+// SnapshotResolveReads is the recorded translation of 10 rules into
+// node/components/storage/snapshot/resolve.go, resolveReads.
+//
+// Rules carried:
+//   - Lookup.Form, in spec/lean/Archival/Lookup.lean
+//   - Lookup.HoldsForm, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Own, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Read, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_forward_producer_cannot_fill_below_its_frontier, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_forward_producer_fills_at_its_frontier, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, in spec/lean/Archival/Lookup.lean
+//   - Lookup.canReach, in spec/lean/Archival/Lookup.lean
+//   - Lookup.holding_the_values_is_not_holding_the_history, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readsHeld, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 908a15e935942e69; a test runs it.
+var SnapshotResolveReads = Translation{
+	File:     "node/components/storage/snapshot/resolve.go",
+	Decl:     "resolveReads",
+	Hash:     "908a15e935942e69",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Form,
+		Lookup_HoldsForm,
+		Lookup_Own,
+		Lookup_Read,
+		Lookup_a_forward_producer_cannot_fill_below_its_frontier,
+		Lookup_a_forward_producer_fills_at_its_frontier,
+		Lookup_a_producer_without_a_frontier_requirement_reaches_any_range,
+		Lookup_canReach,
+		Lookup_holding_the_values_is_not_holding_the_history,
+		Lookup_readsHeld,
 	},
 }
 
@@ -4481,11 +4646,11 @@ var SnapshotProduceVia = Translation{
 //   - Lookup.two_types_with_one_producer_make_one_run, in spec/lean/Archival/Lookup.lean
 //   - Lookup.writes, in spec/lean/Archival/Lookup.lean
 //
-// Code hash d2f72a0d908dd083; a test runs it.
+// Code hash 29a72761f8addc76; a test runs it.
 var SnapshotShareRuns = Translation{
 	File:     "node/components/storage/snapshot/resolve.go",
 	Decl:     "shareRuns",
-	Hash:     "d2f72a0d908dd083",
+	Hash:     "29a72761f8addc76",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Holds,

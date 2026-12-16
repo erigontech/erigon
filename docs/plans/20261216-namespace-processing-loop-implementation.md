@@ -165,6 +165,28 @@ regen actions apply to files with content below it, so the premise is false
 exactly where it is used. Delete the switch; the planner asks which producer can
 refill the range.
 
+**Respec, from reading the code the plan is aimed at.** Two declarations in A3
+were wrong, and both change what C1 can do:
+
+- **Re-execution reads the state history, not only the blocks.** The backfill
+  producer runs every transaction against a `HistoryReaderV3` positioned at that
+  transaction's own txNum (`execution/exec/historical_trace_worker.go`), so the
+  range's state history is as much an input as the blocks are. A read therefore
+  names a source **and the form it is needed in**; holding a namespace's values
+  says nothing about whether a map that runs as-of can run.
+- **A producer that extends its own frontier cannot fill a hole below it.**
+  Forward execution stands where its outputs already reach and goes on from
+  there; standing at the bottom of a hole means restoring the state the hole is.
+  So the model now refutes the switch's premise rather than merely replacing it.
+
+With both declared, the measured failure resolves to a definite answer rather
+than to a refill: rcache's straddler cannot be regenerated (no own history below
+the boundary) and cannot be refilled either (re-execution needs the state
+history over that range, which this node does not hold and the publisher does
+not offer). That is §6 — optional, irreproducible, so **wipe and disable** — and
+the availability half of it is D3. C1 makes the planner reach that answer from
+the registry; C2 carries it out.
+
 The straddler is cut at the **file boundary at or below** the unwind point.
 Snapping forward retains keys re-execution will rewrite. How much that discards
 is set by the merge level, not the unwind depth: a boundary inside a 128-step

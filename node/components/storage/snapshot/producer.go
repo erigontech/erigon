@@ -22,21 +22,54 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 )
 
+// Read names a source and the form it is needed in. A map that runs as of a
+// past point reads the history; a map that runs on the state as it stands reads
+// the values. Holding one is not holding the other.
+type Read struct {
+	Namespace string
+	History   bool
+}
+
+func (r Read) String() string {
+	if r.History {
+		return r.Namespace + " history"
+	}
+	return r.Namespace
+}
+
+// OwnRead is what a producer requires of the set it emits.
+// spec:Lookup.Own
+type OwnRead int
+
+const (
+	// OwnNothing takes its inputs from elsewhere and can be aimed anywhere its
+	// sources reach.
+	OwnNothing OwnRead = iota
+	// OwnHistory rebuilds the primary from the set's own history, so it reaches
+	// any range that history covers.
+	OwnHistory
+	// OwnFrontier extends the set forward from where it already stands, so it
+	// reaches only the range above that point: it has no way to stand at the
+	// bottom of a hole, because standing there means restoring the state the
+	// hole is.
+	OwnFrontier
+)
+
 // Producer is one way a type's sets can be made. A type may have several, and
 // they differ in what they read and what they cost, not only in how they run.
 // spec:Lookup.Producer
 type Producer struct {
 	Name string
 
-	// Reads are the other namespaces this producer needs, all of them. A
-	// producer that works inside one atomic set reads nothing: rebuilding a
-	// primary from that set's own history derives nothing from elsewhere, and
-	// calling it a read would make a namespace read itself.
-	Reads []string
+	// Reads are the other sources this producer needs, all of them, each in the
+	// form it is needed in. A producer that works inside one atomic set reads
+	// nothing: rebuilding a primary from that set's own history derives nothing
+	// from elsewhere, and calling it a read would make a namespace read itself.
+	Reads []Read
 
-	// NeedsOwnHistory is that internal requirement stated as what it is - a
-	// precondition on the set's own constituents rather than a dependency.
-	NeedsOwnHistory bool
+	// Own is that internal requirement stated as what it is - a precondition on
+	// the set's own constituents rather than a dependency.
+	Own OwnRead
 
 	// Emits are the types one run produces. Asking for one is asking for all,
 	// which is what lets a run be shared without the writes being shared.
@@ -76,11 +109,11 @@ var optionalTypes = []string{
 // are facts about the producer that no caller can work out from its output.
 var producers = validateProducers([]Producer{
 	{
-		Name:            "history-asof",
-		NeedsOwnHistory: true,
-		Emits:           stateTypes,
-		Whole:           true,
-		Ranged:          true,
+		Name:   "history-asof",
+		Own:    OwnHistory,
+		Emits:  stateTypes,
+		Whole:  true,
+		Ranged: true,
 	},
 	{
 		Name:   "commitment-branches",
@@ -90,15 +123,20 @@ var producers = validateProducers([]Producer{
 	},
 	{
 		Name:  "forward-execution",
-		Reads: []string{NamespaceBlocks},
+		Own:   OwnFrontier,
+		Reads: []Read{{Namespace: NamespaceBlocks}},
 		Emits: append(append([]string{}, stateTypes...), optionalTypes...),
 		Whole: true,
 	},
 	{
-		Name:  "custom-trace",
-		Reads: []string{NamespaceBlocks},
-		Emits: optionalTypes,
-		Whole: true,
+		Name: "custom-trace",
+		// Every transaction is executed against the state as of its own
+		// position, so the range's state history is as much an input as the
+		// blocks are.
+		Reads:  []Read{{Namespace: NamespaceBlocks}, {Namespace: NamespaceDomains, History: true}},
+		Emits:  optionalTypes,
+		Whole:  true,
+		Ranged: true,
 	},
 }, registry)
 

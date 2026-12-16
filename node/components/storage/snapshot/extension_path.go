@@ -183,12 +183,14 @@ func NamespaceForName(name string) string {
 // from it is a source: it reaches through to nothing, so nothing bounds how far
 // it may be produced. A derived namespace must declare, because an undeclared
 // dependency cannot be honoured.
+// Re-execution reads the state history over the range as well as the blocks,
+// so everything it yields reaches through the state too.
 var namespaceSources = validatedSources(map[string][]string{
 	NamespaceDomains: {NamespaceBlocks},
-	"logs":           {NamespaceBlocks},
-	"traces":         {NamespaceBlocks},
-	rcache:           {NamespaceBlocks},
-	receipt:          {NamespaceBlocks},
+	"logs":           {NamespaceBlocks, NamespaceDomains},
+	"traces":         {NamespaceBlocks, NamespaceDomains},
+	rcache:           {NamespaceBlocks, NamespaceDomains},
+	receipt:          {NamespaceBlocks, NamespaceDomains},
 })
 
 // spec:Lookup.reachesSource

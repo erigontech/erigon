@@ -23,10 +23,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// holding is a node that holds these namespaces in both forms.
 func holding(have ...string) Conditions {
 	return Conditions{
-		Held:       func(ns string) bool { return slices.Contains(have, ns) },
-		Obtainable: func(string) bool { return false },
+		Held:       func(r Read) bool { return slices.Contains(have, r.Namespace) },
+		Obtainable: func(Read) bool { return false },
 		OwnHistory: func(string) bool { return false },
 	}
 }
@@ -46,22 +47,24 @@ func TestResolvingAHeldTypeIsNoWork(t *testing.T) {
 func TestASourceIsFetchedBeforeWhatReadsItIsProduced(t *testing.T) {
 	t.Parallel()
 	c := holding()
-	c.Obtainable = func(ns string) bool { return ns == NamespaceBlocks }
+	c.Obtainable = func(Read) bool { return true }
 
 	plan, ok := Resolve(rcache, c)
 	require.True(t, ok)
-	require.Len(t, plan, 2)
+	require.Len(t, plan, 3)
 	require.Equal(t, VerbFetch, plan[0].Verb)
-	require.Equal(t, NamespaceBlocks, plan[0].Namespace)
-	require.Equal(t, VerbProduce, plan[1].Verb)
-	require.Equal(t, []string{rcache}, plan[1].Types)
+	require.Equal(t, Read{Namespace: NamespaceBlocks}, plan[0].Read)
+	require.Equal(t, VerbFetch, plan[1].Verb)
+	require.Equal(t, Read{Namespace: NamespaceDomains, History: true}, plan[1].Read)
+	require.Equal(t, VerbProduce, plan[2].Verb)
+	require.Equal(t, []string{rcache}, plan[2].Types)
 }
 
 // A source that is held needs no fetch: residency decides whether a fetch is
 // needed, never whether the answer exists.
 func TestAHeldSourceNeedsNoFetch(t *testing.T) {
 	t.Parallel()
-	plan, ok := Resolve(rcache, holding(NamespaceBlocks))
+	plan, ok := Resolve(rcache, holding(NamespaceBlocks, NamespaceDomains))
 	require.True(t, ok)
 	require.Len(t, plan, 1)
 	require.Equal(t, VerbProduce, plan[0].Verb)
@@ -75,8 +78,9 @@ func TestATypeWithTwoProducersFallsBackWhenTheFirstCannotRun(t *testing.T) {
 	require.Greater(t, len(ProducersOf(accounts)), 1, "fixture needs two producers")
 
 	// history-asof needs its own history and does not have it, so the plan has
-	// to come from the producer that re-executes blocks instead.
+	// to come from the producer that extends the frontier instead.
 	c := holding(NamespaceBlocks)
+	c.AtFrontier = true
 	plan, ok := Resolve(accounts, c)
 	require.True(t, ok)
 	require.Len(t, plan, 1)
@@ -91,8 +95,9 @@ func TestATypeWithTwoProducersFallsBackWhenTheFirstCannotRun(t *testing.T) {
 }
 
 func holdingOwnHistory(c Conditions) Conditions {
-	c.Held = func(string) bool { return false }
-	c.Obtainable = func(string) bool { return false }
+	c.Held = func(Read) bool { return false }
+	c.Obtainable = func(Read) bool { return false }
+	c.AtFrontier = false
 	return c
 }
 
@@ -110,12 +115,13 @@ func TestAnUnobtainableSourceMakesTheTypeUnresolvable(t *testing.T) {
 func TestResolutionIsBottomUp(t *testing.T) {
 	t.Parallel()
 	c := holding()
-	c.Obtainable = func(ns string) bool { return ns == NamespaceBlocks }
+	c.Obtainable = func(r Read) bool { return r.Namespace == NamespaceBlocks }
+	c.AtFrontier = true
 
 	plan, ok := Resolve("accounts", c)
 	require.True(t, ok)
 	require.Equal(t, VerbFetch, plan[0].Verb, "the source comes first")
-	require.Equal(t, NamespaceBlocks, plan[0].Namespace)
+	require.Equal(t, Read{Namespace: NamespaceBlocks}, plan[0].Read)
 	require.Equal(t, VerbProduce, plan[len(plan)-1].Verb)
 }
 
@@ -127,7 +133,7 @@ func TestAPartialProducerIsRefusedForAnOfferedRange(t *testing.T) {
 	t.Parallel()
 	partial := []Producer{{
 		Name:  "partial",
-		Reads: []string{NamespaceBlocks},
+		Reads: []Read{{Namespace: NamespaceBlocks}},
 		Emits: []string{rcache},
 	}}
 
@@ -145,7 +151,7 @@ func TestAPartialProducerIsRefusedForAnOfferedRange(t *testing.T) {
 // wanting it are satisfied by one run and the cost is paid once.
 func TestTypesSharingAProducerAreSatisfiedByOneRun(t *testing.T) {
 	t.Parallel()
-	plan, ok := ResolveAll([]string{receipt, rcache}, holding(NamespaceBlocks))
+	plan, ok := ResolveAll([]string{receipt, rcache}, holding(NamespaceBlocks, NamespaceDomains))
 	require.True(t, ok)
 	require.Len(t, plan, 1, "one run, not one per type")
 	require.ElementsMatch(t, []string{receipt, rcache}, plan[0].Types)
@@ -155,7 +161,7 @@ func TestTypesSharingAProducerAreSatisfiedByOneRun(t *testing.T) {
 // types that already hold the range, and those must not be rewritten.
 func TestAnOutputAlreadyHeldIsNotWritten(t *testing.T) {
 	t.Parallel()
-	plan, ok := ResolveAll([]string{receipt, rcache}, holding(NamespaceBlocks, receipt))
+	plan, ok := ResolveAll([]string{receipt, rcache}, holding(NamespaceBlocks, NamespaceDomains, receipt))
 	require.True(t, ok)
 	require.Len(t, plan, 1)
 	require.Equal(t, []string{rcache}, plan[0].Types, "the held output stays as it is")
@@ -165,14 +171,14 @@ func TestAnOutputAlreadyHeldIsNotWritten(t *testing.T) {
 // shared.
 func TestASharedSourceIsFetchedOnce(t *testing.T) {
 	t.Parallel()
-	c := holding()
-	c.Obtainable = func(ns string) bool { return ns == NamespaceBlocks }
+	c := holding(NamespaceDomains)
+	c.Obtainable = func(r Read) bool { return r.Namespace == NamespaceBlocks }
 
 	plan, ok := ResolveAll([]string{receipt, rcache}, c)
 	require.True(t, ok)
 	require.Len(t, plan, 2)
 	require.Equal(t, VerbFetch, plan[0].Verb)
-	require.Equal(t, NamespaceBlocks, plan[0].Namespace)
+	require.Equal(t, Read{Namespace: NamespaceBlocks}, plan[0].Read)
 	require.ElementsMatch(t, []string{receipt, rcache}, plan[1].Types)
 }
 
@@ -180,12 +186,68 @@ func TestASharedSourceIsFetchedOnce(t *testing.T) {
 // producer, never per request.
 func TestTypesWithDifferentProducersKeepSeparateRuns(t *testing.T) {
 	t.Parallel()
-	c := holding(NamespaceBlocks)
+	c := holdingReads(Read{Namespace: NamespaceBlocks}, Read{Namespace: NamespaceDomains, History: true})
 	c.OwnHistory = func(typ string) bool { return typ == "accounts" }
 
 	plan, ok := ResolveAll([]string{"accounts", rcache}, c)
 	require.True(t, ok)
 	require.Len(t, plan, 2)
 	require.Equal(t, "history-asof", plan[0].Producer)
-	require.Equal(t, "forward-execution", plan[1].Producer)
+	require.Equal(t, "custom-trace", plan[1].Producer)
+}
+
+// Re-executing a past range runs every transaction against the state as of its
+// own position, so the producer reads the state history and not only the
+// blocks. A node holding every block and every current value still cannot run
+// it over a range whose history it does not hold.
+func TestReExecutionReadsTheStateHistoryNotOnlyTheBlocks(t *testing.T) {
+	t.Parallel()
+	backfill := producerNamed(t, "custom-trace")
+	require.Contains(t, backfill.Reads, Read{Namespace: NamespaceBlocks})
+	require.Contains(t, backfill.Reads, Read{Namespace: NamespaceDomains, History: true})
+
+	c := holdingReads(Read{Namespace: NamespaceBlocks}, Read{Namespace: NamespaceDomains})
+	_, ok := produceVia([]Producer{backfill}, rcache, c, map[string]bool{})
+	require.False(t, ok, "holding the values is not holding the history")
+
+	c = holdingReads(Read{Namespace: NamespaceBlocks}, Read{Namespace: NamespaceDomains, History: true})
+	_, ok = produceVia([]Producer{backfill}, rcache, c, map[string]bool{})
+	require.True(t, ok)
+}
+
+// A producer that extends its own frontier has no way to stand at the bottom of
+// a hole, because standing there means restoring the state the hole is. So it
+// is not an answer for an invalidated range below the tip, however many types
+// it emits.
+func TestAForwardProducerCannotFillAHoleBelowTheTip(t *testing.T) {
+	t.Parallel()
+	forward := producerNamed(t, "forward-execution")
+	require.Equal(t, OwnFrontier, forward.Own)
+
+	c := holdingReads(Read{Namespace: NamespaceBlocks})
+	_, ok := produceVia([]Producer{forward}, rcache, c, map[string]bool{})
+	require.False(t, ok, "the range is below the tip")
+
+	c.AtFrontier = true
+	_, ok = produceVia([]Producer{forward}, rcache, c, map[string]bool{})
+	require.True(t, ok, "and reachable at the frontier")
+}
+
+func producerNamed(t *testing.T, name string) Producer {
+	t.Helper()
+	for _, p := range producers {
+		if p.Name == name {
+			return p
+		}
+	}
+	t.Fatalf("no producer named %q", name)
+	return Producer{}
+}
+
+func holdingReads(have ...Read) Conditions {
+	return Conditions{
+		Held:       func(r Read) bool { return slices.Contains(have, r) },
+		Obtainable: func(Read) bool { return false },
+		OwnHistory: func(string) bool { return false },
+	}
 }

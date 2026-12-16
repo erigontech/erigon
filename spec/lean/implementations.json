@@ -2298,6 +2298,27 @@
   },
   {
     "file": "node/components/storage/snapshot/producer.go",
+    "decl": "OwnRead",
+    "rules": [
+      "Lookup.Form",
+      "Lookup.HoldsForm",
+      "Lookup.Own",
+      "Lookup.Read",
+      "Lookup.a_forward_producer_cannot_fill_below_its_frontier",
+      "Lookup.a_forward_producer_fills_at_its_frontier",
+      "Lookup.a_producer_without_a_frontier_requirement_reaches_any_range",
+      "Lookup.canReach",
+      "Lookup.holding_the_values_is_not_holding_the_history",
+      "Lookup.readsHeld"
+    ],
+    "hash": "7e6150bd6ebdda5a",
+    "evidence": "unmeasured",
+    "tags": [
+      "Lookup.Own"
+    ]
+  },
+  {
+    "file": "node/components/storage/snapshot/producer.go",
     "decl": "Producer",
     "rules": [
       "Lookup.Producer",
@@ -2306,11 +2327,29 @@
       "Lookup.an_offered_range_needs_some_whole_producer",
       "Lookup.coverageAdmits"
     ],
-    "hash": "c97e627e359e7304",
+    "hash": "c34be5af33654693",
     "evidence": "unmeasured",
     "tags": [
       "Lookup.Producer"
     ]
+  },
+  {
+    "file": "node/components/storage/snapshot/producer.go",
+    "decl": "Read",
+    "rules": [
+      "Lookup.Form",
+      "Lookup.HoldsForm",
+      "Lookup.Own",
+      "Lookup.Read",
+      "Lookup.a_forward_producer_cannot_fill_below_its_frontier",
+      "Lookup.a_forward_producer_fills_at_its_frontier",
+      "Lookup.a_producer_without_a_frontier_requirement_reaches_any_range",
+      "Lookup.canReach",
+      "Lookup.holding_the_values_is_not_holding_the_history",
+      "Lookup.readsHeld"
+    ],
+    "hash": "db4be9fa243f4175",
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/snapshot/resolve.go",
@@ -2338,6 +2377,31 @@
   },
   {
     "file": "node/components/storage/snapshot/resolve.go",
+    "decl": "ownRequirementMet",
+    "rules": [
+      "Lookup.Form",
+      "Lookup.HoldsForm",
+      "Lookup.Own",
+      "Lookup.Read",
+      "Lookup.a_forward_producer_cannot_fill_below_its_frontier",
+      "Lookup.a_forward_producer_fills_at_its_frontier",
+      "Lookup.a_producer_without_a_frontier_requirement_reaches_any_range",
+      "Lookup.canReach",
+      "Lookup.holding_the_values_is_not_holding_the_history",
+      "Lookup.readsHeld"
+    ],
+    "hash": "8d90fe272287da30",
+    "evidence": "exercised",
+    "tags": [
+      "Lookup.Own",
+      "Lookup.a_forward_producer_cannot_fill_below_its_frontier",
+      "Lookup.a_forward_producer_fills_at_its_frontier",
+      "Lookup.a_producer_without_a_frontier_requirement_reaches_any_range",
+      "Lookup.canReach"
+    ]
+  },
+  {
+    "file": "node/components/storage/snapshot/resolve.go",
     "decl": "produceVia",
     "rules": [
       "Lookup.Producer",
@@ -2346,13 +2410,54 @@
       "Lookup.an_offered_range_needs_some_whole_producer",
       "Lookup.coverageAdmits"
     ],
-    "hash": "610a92cc0532cfd2",
+    "hash": "2ce0c192f2a90368",
     "evidence": "exercised",
     "tags": [
       "Lookup.a_partial_producer_is_refused_for_an_offered_range",
       "Lookup.a_partial_producer_may_fill_what_is_only_read",
       "Lookup.an_offered_range_needs_some_whole_producer",
       "Lookup.coverageAdmits"
+    ]
+  },
+  {
+    "file": "node/components/storage/snapshot/resolve.go",
+    "decl": "resolveRead",
+    "rules": [
+      "Lookup.Carries",
+      "Lookup.every_type_in_the_namespace_is_required",
+      "Lookup.namespaceProducible"
+    ],
+    "hash": "dee635f39829bc1c",
+    "evidence": "exercised",
+    "tags": [
+      "Lookup.Carries",
+      "Lookup.every_type_in_the_namespace_is_required",
+      "Lookup.namespaceProducible"
+    ]
+  },
+  {
+    "file": "node/components/storage/snapshot/resolve.go",
+    "decl": "resolveReads",
+    "rules": [
+      "Lookup.Form",
+      "Lookup.HoldsForm",
+      "Lookup.Own",
+      "Lookup.Read",
+      "Lookup.a_forward_producer_cannot_fill_below_its_frontier",
+      "Lookup.a_forward_producer_fills_at_its_frontier",
+      "Lookup.a_producer_without_a_frontier_requirement_reaches_any_range",
+      "Lookup.canReach",
+      "Lookup.holding_the_values_is_not_holding_the_history",
+      "Lookup.readsHeld"
+    ],
+    "hash": "908a15e935942e69",
+    "evidence": "exercised",
+    "tags": [
+      "Lookup.Form",
+      "Lookup.HoldsForm",
+      "Lookup.Read",
+      "Lookup.holding_the_values_is_not_holding_the_history",
+      "Lookup.readsHeld"
     ]
   },
   {
@@ -2369,7 +2474,7 @@
       "Lookup.two_types_with_one_producer_make_one_run",
       "Lookup.writes"
     ],
-    "hash": "d2f72a0d908dd083",
+    "hash": "29a72761f8addc76",
     "evidence": "exercised",
     "tags": [
       "Lookup.runsFor",

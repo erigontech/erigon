@@ -282,6 +282,20 @@ unread catalogue as empty. The disjunction over a type's producers does not
 rescue a set of partial ones: an offered range needs a whole producer or none of
 them will do.
 
+**A read names a source and the form it is needed in.** A map that runs as of a
+past point reads that source's history; a map that runs on the state as it
+stands reads its values. Holding one is not holding the other, so a node with
+every block and every current value can still be unable to run a map over a past
+range. A producer's requirement on **its own set** is a precondition and not an
+edge, and which of the three it is decides what the producer can reach: nothing,
+its own history, or **its own frontier** — and one that extends its frontier
+cannot fill a hole below it, because standing at the bottom of the hole means
+restoring the state the hole is.
+
+**Every type in a namespace is required.** A namespace is held and offered
+whole, so bringing one about means bringing about every type in it; a walk that
+stops at the first type it can make reports an offer the node cannot honour.
+
 **One run serves every type it emits, and writes only what is missing.** Types
 wanting the same producer are satisfied by one run, because re-executing a range
 yields every output of that pass and a loop that ran it per type would pay for
