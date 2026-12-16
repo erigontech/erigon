@@ -864,22 +864,20 @@ func TestGetRandaoFromForkchoice(t *testing.T) {
 func TestGetRandaoNonCanonicalForkchoice(t *testing.T) {
 	db, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
 
-	nonCanonicalBlock := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.BellatrixVersion)
-	nonCanonicalBlock.Block.Slot = blocks[0].Block.Slot
-	nonCanonicalBlock.Block.ParentRoot = blocks[0].Block.ParentRoot
-	nonCanonicalBlock.Block.StateRoot = common.Hash{0xca, 0xfe}
-	tx, err := db.BeginRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, nonCanonicalBlock, false))
-	require.NoError(t, tx.Commit())
-	root, err := nonCanonicalBlock.Block.HashSSZ()
-	require.NoError(t, err)
+	slot := blocks[0].Block.Slot
+	root := common.Hash{0xca, 0xfd}
+	stateRoot := common.Hash{0xca, 0xfe}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.WriteHeaderSlot(tx, root, slot); err != nil {
+			return err
+		}
+		return beacon_indicies.WriteStateRoot(tx, root, stateRoot)
+	}))
 
 	cfg := handler.beaconChainCfg
-	stateEpoch := nonCanonicalBlock.Block.Slot / cfg.SlotsPerEpoch
+	stateEpoch := slot / cfg.SlotsPerEpoch
 	fcu.RandaoMixVal = map[common.Hash]map[uint64]common.Hash{root: {stateEpoch: {0x55, 0x66}}}
-	path := "/eth/v1/beacon/states/0x" + common.Bytes2Hex(nonCanonicalBlock.Block.StateRoot[:]) + "/randao"
+	path := "/eth/v1/beacon/states/0x" + common.Bytes2Hex(stateRoot[:]) + "/randao"
 
 	code, body := getProposerDutiesStatus(t, handler, path)
 	require.Equal(t, http.StatusOK, code)

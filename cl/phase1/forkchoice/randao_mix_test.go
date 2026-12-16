@@ -34,7 +34,6 @@ import (
 )
 
 type randaoChain struct {
-	t     *testing.T
 	cfg   clparams.BeaconChainConfig
 	graph *getFinalizedExecutionHashForkGraph
 	store *ForkChoiceStore
@@ -49,7 +48,7 @@ func newRandaoChain(t *testing.T) *randaoChain {
 	deltas, err := lru.New[common.Hash, randaoDelta](checkpointsPerCache)
 	require.NoError(t, err)
 	store := &ForkChoiceStore{beaconCfg: &cfg, forkGraph: graph, randaoMixesLists: mixes, randaoDeltas: deltas}
-	return &randaoChain{t: t, cfg: cfg, graph: graph, store: store}
+	return &randaoChain{cfg: cfg, graph: graph, store: store}
 }
 
 func randaoRoot(slot uint64, tag byte) common.Hash {
@@ -63,10 +62,10 @@ func deltaMix(slot uint64, tag byte) common.Hash {
 }
 
 func (c *randaoChain) baseVector() []byte {
-	vec := make([]byte, c.cfg.EpochsPerHistoricalVector*32)
+	vec := make([]byte, c.cfg.EpochsPerHistoricalVector*length.Hash)
 	for i := range c.cfg.EpochsPerHistoricalVector {
 		mix := baseMix(i)
-		copy(vec[i*32:], mix[:])
+		copy(vec[i*length.Hash:], mix[:])
 	}
 	return vec
 }
@@ -85,7 +84,6 @@ func (c *randaoChain) addDelta(slot uint64, parent common.Hash, tag byte) common
 	return root
 }
 
-// case1 builds the base vector at slot 80 with deltas at slots 81..87 and returns roots by slot.
 func (c *randaoChain) case1() map[uint64]common.Hash {
 	roots := map[uint64]common.Hash{80: c.addVector(80, common.Hash{})}
 	for slot := uint64(81); slot <= 87; slot++ {
@@ -160,6 +158,15 @@ func TestRandaoMixAvailabilityAtCacheBoundaries(t *testing.T) {
 		roots[65] = c.addDelta(65, roots[64], 0)
 		requireNoMix(t, c, roots[1], 0)
 		requireMix(t, c, roots[9], 1, deltaMix(9, 0))
+	})
+	t.Run("read_vector_survives_pressure", func(t *testing.T) {
+		c := newRandaoChain(t)
+		r := c.case1()
+		c.pressureVectors(allowedCachedStates-1, 1)
+		requireMix(t, c, r[80], 10, baseMix(10))
+		c.pressureVectors(1, 2)
+		require.True(t, c.store.randaoMixesLists.Contains(r[80]))
+		requireMix(t, c, r[80], 10, baseMix(10))
 	})
 	t.Run("delta_evicted", func(t *testing.T) {
 		c := newRandaoChain(t)
@@ -313,16 +320,8 @@ func TestRandaoAnchorVectorDoesNotAliasState(t *testing.T) {
 	require.NoError(t, anchor.SetRandaoMixAt(0, poison))
 	require.NoError(t, anchor.SetRandaoMixAt(1, poison))
 
-	require.Equal(t, common.Hash{0x01}, cachedMix(store, root, 0))
-	require.Equal(t, common.Hash{0x02}, cachedMix(store, root, 1))
-}
-
-func cachedMix(store *ForkChoiceStore, root common.Hash, i int) common.Hash {
-	v, ok := store.randaoMixesLists.Peek(root)
-	if !ok {
-		panic("randao vector not cached")
-	}
-	return common.Hash(v[i*length.Hash : (i+1)*length.Hash])
+	require.Equal(t, common.Hash{0x01}, common.Hash(cached[:length.Hash]))
+	require.Equal(t, common.Hash{0x02}, common.Hash(cached[length.Hash:]))
 }
 
 func preparedMix(prepared *preparedPostState, i int) common.Hash {
