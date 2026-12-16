@@ -180,6 +180,29 @@ It follows that a range is invalidated and refilled a set at a time. Removing
 one member and leaving the rest is not a smaller operation, it is a broken set:
 the remaining members name a coordinate the type no longer holds.
 
+### A step range is covered by many files, of widths the ladder chooses
+
+A type's coverage over a span is a ragged ladder, not a uniform grid. Measured on
+one node, `rcache` covers `[379,384)` with four files — one step, two steps, one,
+one — then sixteen steps to 400, while its oldest file is 256 wide. Widths are
+whatever the merge ladder has reached, and they differ along the same type.
+
+Two consequences the earlier sections did not account for:
+
+- **An unwind boundary lands inside a file whose width the unwind did not
+  choose.** Cutting back to the file boundary at or below discards everything
+  from that boundary up, so the cost of a backward snap is set by how far the
+  ladder had merged, not by how deep the unwind was. A one-step unwind inside a
+  128-step file discards 128 steps.
+- **A regenerated range must be produced on the ladder's grid.** Filling a gap
+  with one off-grid file leaves the ladder wanting a canonical name it will later
+  build from different pieces, so the same name ends up with different bytes. The
+  gap is refilled as grid-aligned sets that merge upward by the ordinary route,
+  never as a single file shaped to the gap.
+
+A name must determine its bytes, and the ladder is what decides which names
+exist, so production has to defer to it rather than invent a coordinate.
+
 ## 3. Producibility
 
 A **type** is producible over a range when some registered producer of it has

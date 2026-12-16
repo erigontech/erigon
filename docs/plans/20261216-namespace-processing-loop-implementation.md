@@ -159,7 +159,17 @@ exactly where it is used. Delete the switch; the planner asks which producer can
 refill the range.
 
 The straddler is cut at the **file boundary at or below** the unwind point.
-Snapping forward retains keys re-execution will rewrite.
+Snapping forward retains keys re-execution will rewrite. How much that discards
+is set by the merge level, not the unwind depth: a boundary inside a 128-step
+file costs 128 steps.
+
+The refill is produced **on the ladder's grid**, as aligned sets that merge
+upward by the ordinary route. A single file shaped to the gap would leave the
+ladder to build the canonical name from different pieces later, which is the
+name-with-different-bytes defect the withholding fix already had to work around.
+
+Verify: regenerating a gap produces the same file names, at the same widths, that
+an uninterrupted run would have produced over that span.
 
 Red first: a straddler of a type with no history and a block-sourced producer is
 regenerated, not removed. That test fails today with the gap the soak hit —
