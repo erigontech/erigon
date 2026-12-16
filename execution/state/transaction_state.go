@@ -1843,6 +1843,12 @@ func (ts *TransactionState) SetTransientState(addr accounts.Address, key *Transi
 	ts.transientStorage.Set(ts.journal, addr, key, value)
 }
 
+// HasTransientSlots reports whether addr has any allocated transient slots.
+// A cleared or reverted slot can remain allocated with a zero value.
+func (ts *TransactionState) HasTransientSlots(addr accounts.Address) bool {
+	return ts.transientStorage[addr] != nil
+}
+
 // GetTransientState gets transient storage for a given account.
 func (ts *TransactionState) GetTransientState(addr accounts.Address, key TransientKey) uint256.Int {
 	return ts.transientStorage.Get(addr, key)
