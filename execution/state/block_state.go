@@ -78,7 +78,15 @@ func (r *ReceiptState) CommitLogs(txLogs types.Logs) uint32 {
 		copy(dst.Topics, src.Topics)
 		copy(dst.Data, src.Data)
 		dst.Removed = src.Removed
-		dst.TxHash, dst.BlockHash, dst.BlockNumber, dst.BlockTimestamp = src.TxHash, src.BlockHash, src.BlockNumber, src.BlockTimestamp
+		dst.TxHash, dst.BlockHash, dst.BlockNumber = src.TxHash, src.BlockHash, src.BlockNumber
+		// BlockTimestamp is a pointer; copy the value so a later mutation of the source
+		// log does not reach into this committed copy. A pooled dst may hold a stale one.
+		if src.BlockTimestamp != nil {
+			at := *src.BlockTimestamp
+			dst.BlockTimestamp = &at
+		} else {
+			dst.BlockTimestamp = nil
+		}
 	}
 	return first
 }

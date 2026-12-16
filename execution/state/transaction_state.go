@@ -580,10 +580,10 @@ func (ts *TransactionState) NotifyLog(lp *types.Log) {
 	if ts.tracingHooks != nil && ts.tracingHooks.OnLog != nil {
 		// The hook may retain the value; the arena entry is reused by later blocks.
 		logCopy := lp.Copy()
-		// The arena numbers a transaction's logs from zero; the block-wide index the
-		// hook expects is that local position offset by the block count so far, which
-		// the shared receipt accumulator — not this transaction's state — carries.
-		logCopy.Index = hexutil.Uint(ts.blockState.receipts.LogIndex() + uint32(lp.Index))
+		// The arena index counts the logs EndTransaction already folded into the shared
+		// receipt accumulator; the block-wide index is the accumulator's count plus this
+		// log's position among the unfolded ones.
+		logCopy.Index = hexutil.Uint(ts.blockState.receipts.LogIndex() + uint32(int(lp.Index)-ts.logs.folded))
 		ts.tracingHooks.OnLog(logCopy)
 	}
 }
@@ -1983,11 +1983,12 @@ func (ts *TransactionState) createAccount(addr accounts.Address, contractCreatio
 		prevInc = prevIncarnation
 	}
 	prevInc = max(prevInc, prevPrevIncarnation)
-	// Incarnation rides the account record: a prior tx's create flushed it on the
-	// ValuesPath cell, and accountBase's ValuesPath read above already records the
-	// create's conflict dependency on it.
-	if acc, res, ok := ts.blockState.ReadAccountValues(addr, ts.txIndex); ok && res.resolved() && acc != nil {
-		prevInc = max(prevInc, acc.Incarnation)
+	// Incarnation rides an IN-BLOCK create's ValuesPath record cell (spec:R4a — a version/cell concern;
+	// the committed base's incarnation is carried by prevIncarnation above, only when self-destructed).
+	// Use the record-cell resolver, not ReadAccountValues' origin-value fallback, so the committed base
+	// never leaks into the new incarnation.
+	if val, res, ok := readFloorRecord(ts.blockState.VersionMap, addr, ts.txIndex); ok && res.resolved() && !val.IsNil() {
+		prevInc = max(prevInc, val.incarnation)
 	}
 	balSource, balVersion := StorageRead, UnknownVersion
 	var preTxBalance uint256.Int
@@ -2506,7 +2507,7 @@ func (ts *TransactionState) Prepare(rules *chain.Rules, sender, coinbase account
 	}
 	ts.ClearTransientStorage()
 	ts.reads.access = nil
-	ts.recordAccess = rules.IsAmsterdam
+	ts.recordAccess = rules.IsAmsterdam || ts.balRequested()
 
 	// EIP-7928 records the EIP-3651 coinbase access even without a priority fee.
 	// The coinbase is the block's fee recipient, a real (non-revertable) access,
@@ -2581,7 +2582,14 @@ func (ts *TransactionState) MarkAddressAccess(addr accounts.Address, revertable 
 // recipient — still reaches the BAL as an access-only entry: its reads are validation-only and
 // FinalizedWrites withholds its created-empty writes.
 func (ts *TransactionState) StartAccessRecording(buildsBAL bool) {
-	ts.recordAccess = buildsBAL
+	ts.recordAccess = buildsBAL || ts.balRequested()
+}
+
+// balRequested reports whether an attached tracer asked for the block access list. Such a
+// tracer needs access-only addresses (e.g. an EIP-3651 warmed coinbase with a zero tip)
+// recorded even before Amsterdam, where the consensus BAL would not be built.
+func (ts *TransactionState) balRequested() bool {
+	return ts.tracingHooks != nil && ts.tracingHooks.OnBlockAccessList != nil
 }
 
 // StopAccessRecording disables versioned access tracking and drops the recorded
@@ -2993,15 +3001,16 @@ func (ts *TransactionState) recordStorageOrigin(addr accounts.Address, key accou
 	ts.origins.SetStorage(addr, key, vw)
 }
 
+// recordAddressOrigin seeds the committed base account into the shared origin layer at resolve time,
+// write-once and lock-free (spec:R4c, cell_store_rules.md). Seeding here rather than deferring to flush
+// means every observer — including a validator that has not executed this tx — resolves the same base
+// existence and version, and the account is marshalled from the domain exactly once. The former tx-local
+// deferral created a window where a base that existed but had not flushed read as absent to a validator.
 func (ts *TransactionState) recordAddressOrigin(addr accounts.Address, acc *accounts.Account) {
 	if ts.noOrigins {
 		return
 	}
-	vw := getVWAccountValues()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: originIndex}}
-	vw.Val = accountValues{}
-	vw.Val.setAccount(addr, acc)
-	ts.origins.SetAccountValues(addr, vw)
+	ts.blockState.StoreOriginAccount(addr, acc)
 }
 
 // PublishOrigins publishes this tx's collected committed-base origins into the versionMap's

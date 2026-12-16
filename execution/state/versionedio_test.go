@@ -532,7 +532,7 @@ func TestVersionedIO_RemovedDependencyFallsThroughToStorage(t *testing.T) {
 	_, live, _, _ := liveStorageValue(ts.blockState.VersionMap, addr, key, 2)
 	valid := ts.blockState.validateReadImpl(2, addr, StoragePath, key, MapRead,
 		Version{TxIndex: 1, Incarnation: 0}, live,
-		func(rv, wv Version) VersionValidity { return VersionValid }, false, "", false)
+		func(rv, wv Version) VersionValidity { return VersionValid }, false, "", false, false)
 	require.Equal(t, VersionInvalid, valid,
 		"a MapRead whose version-map cell was removed must invalidate at commit")
 }

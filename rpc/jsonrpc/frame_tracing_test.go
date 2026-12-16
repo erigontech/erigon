@@ -84,7 +84,7 @@ func traceFrameRPC(t *testing.T, evm *vm.EVM, tx *types.FrameTransaction, name s
 	require.NoError(t, err)
 	traceConfig := &config.TraceConfig{Tracer: &name, TracerConfig: &cfg}
 	var out bytes.Buffer
-	_, err = transactions.TraceTx(context.Background(), nil, tx, msg, evm.Context, protocol.NewEVMTxContext(msg), uint256.NewInt(1), common.Hash{}, 0, evm.TransactionState(), traceConfig, evm.ChainConfig(), jsonstream.New(&out), time.Second*10, nil)
+	_, err = transactions.TraceTx(context.Background(), nil, tx, msg, evm.Context, protocol.NewEVMTxContext(msg), uint256.NewInt(1), common.Hash{}, 0, evm.TransactionState(), traceConfig, evm.ChainConfig(), jsonstream.New(&out), time.Second*10, nil, nil)
 	require.NoError(t, err)
 	return out.Bytes()
 }

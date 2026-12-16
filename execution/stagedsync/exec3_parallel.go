@@ -695,6 +695,18 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 				case *blockResult:
 					built := balBuilder
 					balBuilder = nil
+					// A seed violation (execution diverged from a listed BAL value on a path the
+					// computed-BAL hash cannot see) is an authoritative exec verdict for this block.
+					// bal.Process below reports it too; surfacing it here before the finalized skip
+					// covers the case where an earlier block's failure already finalized the loop,
+					// so bal.Process would be skipped and the specific divergence lost.
+					if svErr := bal.SeedViolationError(applyResult.TxIO, applyResult.BlockNum, applyResult.BlockHash, pe.logger); svErr != nil {
+						fail.consider(applyResult.BlockNum, applyResult.BlockHash, true, svErr)
+						appliedBlocks[applyResult.BlockNum] = struct{}{}
+						finalized = true
+						deliberateCancel()
+						continue
+					}
 					if finalized {
 						appliedBlocks[applyResult.BlockNum] = struct{}{}
 						continue
@@ -1142,7 +1154,8 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 
 			if ok {
 				pe.lastExecutedBlockNum.Store(int64(blockResult.BlockNum))
-				pe.execCount.Add(int64(blockExecutor.cntExec))
+				pe.execCount.Add(blockExecutor.cntExec.Load())
+				pe.keptCount.Add(blockExecutor.cntKept.Load())
 				pe.invalidCount.Add(int64(blockExecutor.cntValidationFail))
 				pe.abortCount.Add(blockExecutor.cntAbort.Load())
 				ioReads, ioWrites := blockExecutor.ioCounts()
@@ -1160,10 +1173,11 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 					pe.logger.Info("[np-phase] execloop", "blk", blockResult.BlockNum,
 						"wait", npWait, "process", npProc,
 						"busy", busy, "workers", pe.workerCount, "occ", fmt.Sprintf("%.2f", occ),
-						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec,
+						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec.Load(),
 						"spec", blockExecutor.cntSpecExec,
 						"valFail", blockExecutor.cntValidationFail,
-						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3))
+						"finReval", blockExecutor.cntFinalizeReval,
+						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec.Load()))/1e3))
 					npWait, npProc = 0, 0
 				}
 				// Covers an empty block that created no accumulator via a tx-result; the
@@ -1311,6 +1325,10 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 
 			if !ok {
 				executor = newBlockExec(blockNum, execRequest.blockHash, execRequest.gasPool, execRequest.accessList, execRequest.consumers, execRequest.profile, execRequest.exhausted)
+				// Activate the incarnation frontier (R12): a self-loop re-run raises its tx's
+				// high-water incarnation so a reader skips the prior run's superseded cells.
+				// Without this the frontier is inert and a superseded write is never hidden.
+				executor.blockState.VersionMap.InitStamps(txCount)
 				executor.balSidecar = execRequest.balSidecar
 				// Set the coinbase once, before any worker runs, so self-loop workers
 				// can read it during validation without racing the exec loop.
@@ -1827,28 +1845,16 @@ type txResult struct {
 // A read that observes an in-flight estimate aborts the run (result.Dep); the task
 // is re-queued once the commit frontier reaches its predecessor.
 
-// selfLoopFlush publishes the writes of the run at version to the versionMap, after dropping the
-// writes of the previous run that this run no longer makes.
-func (be *blockExecutor) selfLoopFlush(version state.Version, result *exec.TxResult, prevWrites *state.WriteSet) {
-	if prevWrites != nil {
-		be.dropUnwritten(version, prevWrites, result.TxOut)
-	}
+// selfLoopFlush publishes the writes of the run to the versionMap as an estimate. A cell an
+// earlier run of this tx left that this run no longer writes is below the incarnation frontier
+// this flush raises, so a reader skips it — no reader-side drop is needed (R12/R16).
+func (be *blockExecutor) selfLoopFlush(result *exec.TxResult) {
+	// Raise the tx's incarnation frontier to this run's, even when it abandons every write, so a
+	// reader skips the prior run's cells (a non-empty flush would carry the frontier on its own).
+	be.blockState.RaiseFrontier(result.Version())
 	// Flush as ESTIMATE (complete=false) so a downstream read observes the in-flight
 	// dependency and pauses until this tx commits.
 	be.blockState.FlushWrites(result.TxOut, false)
-}
-
-// dropUnwritten drops the writes that an earlier run made and the run at version does not (see
-// VersionMap.DropWrite), and reports whether there were any. A net-zero storage write was never
-// materialized, so dropping it is a no-op.
-func (be *blockExecutor) dropUnwritten(version state.Version, prev, cur *state.WriteSet) (dropped bool) {
-	for h := range prev.AllHeaders() {
-		if !cur.Has(h) {
-			be.blockState.DropWrite(h.Address, h.Path, h.Key, version)
-			dropped = true
-		}
-	}
-	return dropped
 }
 
 // taskIndexOf maps a versionMap block-TxIndex into this block's dense task-list
@@ -2225,6 +2231,19 @@ func (result *execResult) calcFees(
 		addrAcc := emitResolvedBalance(addWrites, vm, result.Coinbase, taskVersion, txIndex,
 			newCoinbaseBalance, coinbaseAcc, coinbaseNonce, coinbaseCodeHash,
 			coinbaseNetDestructed, coinbaseSelfdestructed, coinbaseWasContract, skipAddress, chainRules.IsAmsterdam)
+		if coinbaseCreatedContract {
+			// The credit resolved the record from the floor (pre-recreate) account, so it
+			// carries incarnation 0. The worker recreated the coinbase this tx: re-stamp the
+			// record with its incarnation and create flag so the merge keeps them.
+			if wv, ok := result.TxOut.GetAccountValues(result.Coinbase); ok {
+				addrAcc.Incarnation = wv.Val.Incarnation()
+			}
+			addWrites.SetAccountValues(result.Coinbase, state.NewAccountValuesWrite(result.Coinbase, taskVersion, addrAcc))
+			addWrites.SetCreateContract(result.Coinbase, &state.VersionedWrite[bool]{
+				WriteHeader: state.WriteHeader{Address: result.Coinbase, Path: state.CreateContractPath, Version: taskVersion},
+				Val:         true,
+			})
+		}
 		// When the fee credit revives a coinbase absent from the committed domain, a
 		// CodeHashPath read resolves from its own cell, not the ValuesPath account — so
 		// without this sibling it reads back NilCodeHash instead of the revived account's
@@ -2558,9 +2577,17 @@ type blockExecutor struct {
 	profile bool
 
 	// Stats for debugging purposes
-	cntExec, cntSpecExec, cntValidationFail int
-	// cntAbort counts runs voided by reading an in-flight write; incremented by the
+	cntSpecExec, cntValidationFail int
+	// cntFinalizeReval counts stale committed readers caught by the unconditional
+	// finalize re-validation (R12a) — the ones dirty-tracking would have missed.
+	cntFinalizeReval int
+	// cntExec counts every worker execution attempt, including in-pool reruns that
+	// reuse the task with no new scheduler dispatch; cntKept counts the first run of
+	// each tx (incarnation 0), so cntExec-cntKept is the exact re-run count; cntAbort
+	// counts runs voided by reading an in-flight write. All are incremented by the
 	// concurrent pool workers, so atomic unlike the apply-loop-only counters above.
+	cntExec  atomic.Int64
+	cntKept  atomic.Int64
 	cntAbort atomic.Int64
 
 	// blockExecutionGasUsed and blockStateGasUsed are tracked separately so
@@ -2606,13 +2633,6 @@ type blockExecutor struct {
 	// every later task. A per-cell index costs several map operations per read on the
 	// serial execLoop; the exact cell is checked against the reader's read set instead.
 	readerByAddr map[accounts.Address][]addrReader
-
-	// revalidate[tx]: since tx last passed validation, a write to a cell it read has
-	// published, so it must be re-validated at the finalize boundary. A clean tx is
-	// provably still valid there — every predecessor is final and any write to one of
-	// its read cells went through markReadersDirty. Maintained only on the execLoop
-	// (the single result-processing/finalize goroutine), like readerByAddr, so no lock.
-	revalidate map[int]bool
 
 	// committedFrontier is the highest contiguous finalized task (== coinbaseFlushedUpTo).
 	// Fan-out: each worker waits for its actual dependency target, not the linear
@@ -2669,7 +2689,6 @@ func newBlockExec(blockNum uint64, blockHash common.Hash, gasPool *protocol.GasP
 		coinbaseFlushedUpTo: -1,
 		writeChangedPrev:    map[int]*state.WriteSet{},
 		readerByAddr:        map[accounts.Address][]addrReader{},
-		revalidate:          map[int]bool{},
 		selfLoopDispatched:  map[int]bool{},
 	}
 	be.committedFrontier.Store(-1)
@@ -2713,36 +2732,6 @@ func dispatchWindow(workers int) int {
 func readersAbove(l []addrReader, tx int) []addrReader {
 	i, _ := slices.BinarySearchFunc(l, tx+1, cmpReaderTx)
 	return l[i:]
-}
-
-// markReadersDirty flags every successor reader (> writerTx) of a cell writerTx
-// just published as needing finalize-boundary re-validation: a value it read may
-// have changed. Only successors can be invalidated by writerTx's write. Runs only
-// on the execLoop, so the readerByAddr read and revalidate write need no lock. A missed
-// reader is unsafe; the finalize oracle (ERIGON_ASSERT) guards against that.
-func (be *blockExecutor) markReadersDirty(writerTx int, ws *state.WriteSet) {
-	if ws == nil {
-		return
-	}
-	written := map[accounts.Address]uint16{}
-	for h := range ws.AllHeaders() {
-		if h.Path.AffectsAccountLifecycle() {
-			written[h.Address] = ^uint16(0) // invalidates a read of any path at the address
-		} else {
-			written[h.Address] |= pathBit(h.Path)
-		}
-	}
-	for addr, paths := range written {
-		readers := readersAbove(be.readerByAddr[addr], writerTx)
-		if len(readers) == 0 || be.blockState.WritesAlreadySeeded(addr, ws) {
-			continue
-		}
-		for _, r := range readers {
-			if r.paths&paths != 0 && !be.revalidate[r.tx] && be.slots[r.tx].reads.DependsOnAt(ws, addr) {
-				be.revalidate[r.tx] = true
-			}
-		}
-	}
 }
 
 // invalidBlockResult wraps a block-validity failure as a *blockResult carrying Err.
@@ -2872,7 +2861,6 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 		// Flush the merged writes (including fee changes) so subsequent per-tx
 		// finalizations see the full post-tx state via the versionMap fallback chain.
 		be.blockState.FlushWrites(merged, true)
-		be.markReadersDirty(tx, merged)
 	}
 
 	// A read-only versionMap-slice view over the tx's raw write-set; apply and
@@ -2906,24 +2894,21 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 		txVersion := txResult.TxTask.Version()
 
 		// Authoritative re-validation at the finalize boundary: every predecessor
-		// < tx is now final, so this is the last point a stale read can be caught.
-		// Incremental: a tx untouched since it validated (no write to a cell it read
-		// has published — tracked via markReadersDirty) is provably still valid here,
-		// so only dirty txs are re-checked. Under ERIGON_ASSERT clean txs are checked
-		// too and a failure panics, proving the dirty-tracking is complete. If stale,
-		// un-commit and stop the sweep; the fixpoint loop re-executes it.
+		// < tx is now final, so this is the last point a stale read can be caught. A
+		// write is valid only if its read-set still matches the final predecessor
+		// state, so re-validate every tx here rather than trusting dirty-tracking to
+		// have flagged it (the incarnation frontier cannot guarantee that completeness
+		// under concurrent re-run publication). If stale, un-commit and stop the sweep;
+		// the fixpoint loop re-executes it.
 		if txVersion.TxIndex >= 0 && !txTask.IsBlockEnd() && txResult.Err == nil {
-			dirty := be.revalidate[tx]
-			if dirty || dbg.AssertEnabled {
-				if !be.validateNow(txVersion.TxIndex) {
-					if !dirty {
-						panic(fmt.Sprintf("revalidate oracle: clean tx %d failed finalize re-validation", tx))
-					}
-					be.validateTasks.clearComplete(tx)
-					be.signalSelfLoopReexec(tx, tx-1)
-					break
+			if !be.validateNow(txVersion.TxIndex) {
+				be.cntFinalizeReval++
+				if onFinalizeReval != nil {
+					onFinalizeReval()
 				}
-				delete(be.revalidate, tx)
+				be.validateTasks.clearComplete(tx)
+				be.signalSelfLoopReexec(tx, tx-1)
+				break
 			}
 		}
 		if txVersion.TxIndex >= 0 && !txTask.IsBlockEnd() && txResult.Err == nil {
@@ -2944,7 +2929,6 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 					ownedWrites = be.slotWrites(txVersion.TxIndex).Merge(ws)
 				}
 				be.recordWrites(txVersion, ownedWrites)
-				be.markReadersDirty(tx, ws)
 				txResult.TxOut = ownedWrites
 			}
 			if chainTx := txTask; chainTx.ChargesSenderAtValidation(int(txVersion.Incarnation)) {
@@ -2985,7 +2969,6 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				} else {
 					be.recordWrites(txVersion, be.slotWrites(txVersion.TxIndex).Merge(tipWrites))
 				}
-				be.markReadersDirty(tx, tipWrites)
 			}
 		}
 		be.coinbaseFlushedUpTo = tx
@@ -3270,9 +3253,6 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 				}
 				be.validateTasks.markComplete(tx)
 				be.signalValidated(tx)
-				// Validated against current state; only a later write to one of its
-				// read cells (markReadersDirty) re-flags it for finalize re-validation.
-				delete(be.revalidate, tx)
 				be.slots[tx].finalized = txResult
 				// This tx's writes are now flushed. A committed dependent may have
 				// validated earlier against the pre-flush state (reading a key from base,
@@ -3337,19 +3317,14 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 	be.recordReads(txVersion, res.TxIn)
 	be.indexReads(tx, *res.TxIn)
-	// This tx's writes just published; flag any successor that already read one of
-	// its cells for finalize-boundary re-validation.
-	be.markReadersDirty(tx, res.TxOut)
 
 	if res.Version().Incarnation == 0 {
 		be.recordWrites(txVersion, res.TxOut)
 	} else {
 		prevWrites := be.slotWrites(txVersion.TxIndex)
-		hasWriteChange := res.TxOut.HasNewWrite(prevWrites)
-
-		if be.dropUnwritten(txVersion, prevWrites, res.TxOut) {
-			hasWriteChange = true
-		}
+		// A write this run added or dropped relative to the previous one changes what a
+		// committed dependent saw; HasNewWrite in both directions catches added and dropped.
+		hasWriteChange := res.TxOut.HasNewWrite(prevWrites) || prevWrites.HasNewWrite(res.TxOut)
 
 		be.recordWrites(txVersion, res.TxOut)
 
@@ -3555,7 +3530,11 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			ts := state.NewWithVersionMap(reader, be.blockState.VersionMap).WithTxContext(finalVersion.BlockNum, finalVersion.TxIndex)
 			defer ts.Close()
 			ts.SetVersion(finalVersion.Incarnation)
-			ts.StartAccessRecording(pe.cfg.chainConfig.IsAmsterdam(header.Time))
+			// This fresh finalize state carries no tracer hooks, so pass the BAL-tracer
+			// request explicitly: a pre-Amsterdam tracer still needs finalization's
+			// access-only addresses recorded.
+			balTracer := pe.cfg.vmConfig != nil && pe.cfg.vmConfig.Tracer != nil && pe.cfg.vmConfig.Tracer.OnBlockAccessList != nil
+			ts.StartAccessRecording(pe.cfg.chainConfig.IsAmsterdam(header.Time) || balTracer)
 
 			if tt := finalTask; tt != nil {
 				// Syscalls share the main ts so their writes land in
@@ -3713,7 +3692,6 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 			// Re-execution reuses the existing pool task, so the scheduler must not
 			// create another task for the same transaction.
 			if be.selfLoopDispatched[nextTx] {
-				be.cntExec++
 				dispatched++
 				continue
 			}
@@ -3726,7 +3704,6 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 			if !isNextValidated {
 				be.cntSpecExec++
 			}
-			be.cntExec++
 			dispatched++
 		}
 		return dispatched

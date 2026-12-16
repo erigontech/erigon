@@ -466,6 +466,23 @@ func TestTransientStorageManySlots(t *testing.T) {
 	check(transientScanLimit / 2)
 }
 
+// A tracer that requests the block access list needs access-only addresses — like an
+// EIP-3651 warmed coinbase with a zero tip — recorded even before Amsterdam, where the
+// consensus BAL is not built.
+func TestPrepareRecordsWarmedCoinbaseForBALTracerPreAmsterdam(t *testing.T) {
+	t.Parallel()
+	ts := New(NewNoopReader())
+	defer ts.Close()
+	ts.SetHooks(&tracing.Hooks{OnBlockAccessList: func(uint64, types.BlockAccessList) {}})
+	ts.WithTxContext(1, 0)
+	sender := accounts.InternAddress([20]byte{0x01})
+	coinbase := accounts.InternAddress([20]byte{0xc0})
+	// Pre-Amsterdam rules: Shanghai warms the coinbase (EIP-3651) but no EIP-7928 BAL.
+	ts.Prepare(&chain.Rules{IsBerlin: true, IsShanghai: true}, sender, coinbase, sender, nil, nil)
+	require.True(t, ts.AccessedAddr(coinbase),
+		"the warmed coinbase must be recorded for a BAL-requesting tracer even before Amsterdam")
+}
+
 func TestTransientStorageRevertAcrossClear(t *testing.T) {
 	t.Parallel()
 	for _, clearLast := range []bool{false, true} {
@@ -871,10 +888,14 @@ func TestVersionMapOverwrite(t *testing.T) {
 	val2 := u256.U64(2)
 	balance2 := u256.U64(200)
 
-	// Tx0 write
+	mvhm.InitStamps(4)
+
+	// Tx0 write. Flushed as validated (not complete) so a later re-run can abandon it: the frontier
+	// gates a validated cell, but never a Done one.
 	require.NoError(t, states[0].SetState(addr, key, val1))
 	require.NoError(t, states[0].SetBalance(addr, balance1, tracing.BalanceChangeUnspecified))
-	states[0].blockState.FlushWrites(states[0].Writes(), true)
+	states[0].blockState.FlushWrites(states[0].Writes(), false)
+	mvhm.MarkWritesValidated(states[0].Writes(), nil)
 
 	// Tx1 write
 	require.NoError(t, states[1].SetState(addr, key, val2))
@@ -883,7 +904,8 @@ func TestVersionMapOverwrite(t *testing.T) {
 	assert.NoError(t, err)
 	b, err := states[1].GetBalance(addr)
 	assert.NoError(t, err)
-	states[1].blockState.FlushWrites(states[1].Writes(), true)
+	states[1].blockState.FlushWrites(states[1].Writes(), false)
+	mvhm.MarkWritesValidated(states[1].Writes(), nil)
 
 	assert.Equal(t, val2, v)
 	assert.Equal(t, balance2, b)
@@ -896,10 +918,8 @@ func TestVersionMapOverwrite(t *testing.T) {
 	assert.Equal(t, val2, v)
 	assert.Equal(t, balance2, b)
 
-	// Tx1 delete
-	for h := range states[1].writes.AllHeaders() {
-		mvhm.Delete(h.Address, h.Path, h.Key, 1, true)
-	}
+	// Tx1 re-runs and abandons its writes: the frontier rises above them.
+	mvhm.RaiseFrontier(Version{TxIndex: 1, Incarnation: 1})
 	states[1].writes = WriteSet{}
 
 	// Tx2 read should get Tx0's value
@@ -919,10 +939,8 @@ func TestVersionMapOverwrite(t *testing.T) {
 	assert.Equal(t, val1, v)
 	assert.Equal(t, balance1, b)
 
-	// Tx0 delete
-	for h := range states[0].writes.AllHeaders() {
-		mvhm.Delete(h.Address, h.Path, h.Key, 0, true)
-	}
+	// Tx0 re-runs and abandons its writes: the frontier rises above them.
+	mvhm.RaiseFrontier(Version{TxIndex: 0, Incarnation: 1})
 	states[0].writes = WriteSet{}
 
 	// Tx2 read again should get default vals
@@ -961,19 +979,26 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 	balance1 := u256.U64(100)
 	val2 := u256.U64(2)
 
+	mvhm.InitStamps(4)
+
+	// Writes are flushed as validated (not complete) so a later re-run can abandon them: the frontier
+	// gates a validated cell, never a Done one.
 	// Tx0 write
 	require.NoError(t, states[0].CreateAccount(addr, false))
-	states[0].blockState.FlushWrites(states[0].Writes(), true)
+	states[0].blockState.FlushWrites(states[0].Writes(), false)
+	mvhm.MarkWritesValidated(states[0].Writes(), nil)
 
 	// Tx2 write
 	require.NoError(t, states[2].SetState(addr, key2, val2))
-	states[2].blockState.FlushWrites(states[2].Writes(), true)
+	states[2].blockState.FlushWrites(states[2].Writes(), false)
+	mvhm.MarkWritesValidated(states[2].Writes(), nil)
 
 	// Tx1 write
 	tx1Snapshot := states[1].PushSnapshot()
 	require.NoError(t, states[1].SetState(addr, key1, val1))
 	require.NoError(t, states[1].SetBalance(addr, balance1, tracing.BalanceChangeUnspecified))
-	states[1].blockState.FlushWrites(states[1].Writes(), true)
+	states[1].blockState.FlushWrites(states[1].Writes(), false)
+	mvhm.MarkWritesValidated(states[1].Writes(), nil)
 
 	// Tx1 read
 	v, err := states[1].GetState(addr, key1)
@@ -1015,10 +1040,8 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, balance1, b)
 
-	// Tx2 delete
-	for h := range states[2].writes.AllHeaders() {
-		mvhm.Delete(h.Address, h.Path, h.Key, 2, true)
-	}
+	// Tx2 re-runs and abandons its write: the frontier rises above it.
+	mvhm.RaiseFrontier(Version{TxIndex: 2, Incarnation: 1})
 	states[2].writes = WriteSet{}
 
 	// Tx3 read
@@ -1034,36 +1057,17 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, uint256.Int{}, v)
 
-	// Tx1 revert
+	// Tx1 reverts and re-runs, abandoning its writes: the frontier rises above the cells it flushed,
+	// which stand in the map (the revert clears the journal, not the published cells).
 	states[1].RevertToSnapshot(tx1Snapshot, nil)
 	states[1].PopSnapshot(tx1Snapshot)
-	states[1].blockState.FlushWrites(states[1].Writes(), true)
-	// map deletes necessary here as they happen in scheduler not ts
-	states[1].blockState.Delete(addr, StoragePath, key1, 1, true)
-	states[1].blockState.Delete(addr, StoragePath, key2, 1, true)
-	states[1].blockState.Delete(addr, BalancePath, accounts.NilKey, 1, true)
+	states[1].blockState.FlushWrites(states[1].Writes(), false)
+	mvhm.RaiseFrontier(Version{TxIndex: 1, Incarnation: 1})
+	states[1].writes = WriteSet{}
 
 	// Tx3 read
 	// we need to flush the cached reads as we're not
 	// resetting the state - which is artificial for the test
-	states[3].reads = &ReadSet{}
-	v, err = states[3].GetState(addr, key1)
-	assert.NoError(t, err)
-	assert.Equal(t, uint256.Int{}, v)
-	v, err = states[3].GetState(addr, key2)
-	assert.NoError(t, err)
-	assert.Equal(t, uint256.Int{}, v)
-	b, err = states[3].GetBalance(addr)
-	assert.NoError(t, err)
-	assert.Equal(t, uint256.Int{}, b)
-
-	// Tx1 delete
-	for h := range states[1].writes.AllHeaders() {
-		mvhm.Delete(h.Address, h.Path, h.Key, 1, true)
-	}
-	states[1].writes = WriteSet{}
-
-	// Tx3 read
 	states[3].reads = &ReadSet{}
 	v, err = states[3].GetState(addr, key1)
 	assert.NoError(t, err)

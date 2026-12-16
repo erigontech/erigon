@@ -216,26 +216,31 @@ func TestNoMaterialize_CreateAfterBurnedCreditAndDestructValidates(t *testing.T)
 	require.Equal(t, VersionValid, vm.ValidateReadSet(2, *ts.Reads(), validateEqualVersion, true, ""))
 }
 
-// The zero balance read by a creation over a burned credit depends on the
-// destruct; when that destruct goes away, the read must be invalidated.
+// The zero balance read by a creation over a burned credit depends on the destruct; when a re-run
+// of the destroying tx abandons it (the cell falls below the incarnation frontier), the read must be
+// invalidated.
 func TestNoMaterialize_CreateAfterBurnedCreditDependsOnDestruct(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xc0, 0x77})
 	vm := NewVersionMap(nil)
+	vm.InitStamps(2)
 	ts := newNoMaterializeTx(vm, 0)
 	require.NoError(t, ts.CreateAccount(addr, true))
 	_, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
 	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(9), tracing.BalanceChangeTransfer))
 	vm.FlushWrites(ts.Writes(), true)
-	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
+	destruct := &WriteSet{}
+	destruct.SetSelfDestruct(addr, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: Version{TxIndex: 1}}, Val: true})
+	vm.FlushWrites(destruct, false)
+	vm.MarkWritesValidated(destruct, nil)
 
 	ts = newNoMaterializeTx(vm, 2)
 	require.NoError(t, ts.CreateAccount(addr, false))
 	rs := *ts.Reads()
 	require.Equal(t, VersionValid, vm.ValidateReadSet(2, rs, validateEqualVersion, true, ""))
 
-	vm.Delete(addr, ValuesPath, accounts.NilKey, 1, true)
+	vm.RaiseFrontier(Version{TxIndex: 1, Incarnation: 1})
 	require.Equal(t, VersionInvalid, vm.ValidateReadSet(2, rs, validateEqualVersion, true, ""))
 }
 

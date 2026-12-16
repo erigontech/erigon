@@ -282,6 +282,34 @@ func newValidPayloadServer(t *testing.T) (*EngineServer, *stubExecutionModule, *
 	return srv, stub, payload
 }
 
+func TestNewPayloadRejectsKnownBadParentBeforeCheckingReadiness(t *testing.T) {
+	srv, stub, payload := newValidPayloadServer(t)
+	ancestor := makeParentHeader(998)
+	ancestor.Number.SetUint64(97)
+	latestValidHash := ancestor.Hash()
+	stub.getHeaderFunc = getHeaderReturning(latestValidHash, ancestor)
+
+	// A cached reply can name only the failed header. The downloader must also
+	// remember the rejected forkchoice head, which is this payload's parent.
+	rejection := execmodule.ForkChoiceResult{
+		Status:          execmodule.ExecutionStatusBadBlock,
+		ValidationError: "forkchoice rejected ancestor",
+		LatestValidHash: latestValidHash,
+		RejectedHeaders: &execmodule.RejectedHeaders{Hashes: []common.Hash{{0x22}}, ParentHash: latestValidHash},
+	}
+	_, err := srv.blockDownloader.ReportForkChoiceRejection(t.Context(), rejection, payload.ParentHash, common.Hash{})
+	require.NoError(t, err)
+	stub.readyFunc = func(context.Context) (bool, error) {
+		t.Fatal("newPayload checked execution readiness for a known bad parent")
+		return false, nil
+	}
+
+	status, err := srv.NewPayloadV2(t.Context(), payload)
+	require.NoError(t, err)
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, &latestValidHash, status.LatestValidHash)
+}
+
 // The witness view and onValid run after the engine lock is released, so a slow witness build delays no other
 // engine call.
 func TestNewPayloadBuildsTheWitnessAfterTheEngineLock(t *testing.T) {
@@ -330,6 +358,60 @@ func TestNewPayloadWaitsForReadinessWithoutTheEngineLock(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, engine_types.ValidStatus, status.Status)
 	require.False(t, lockHeldInReady)
+}
+
+func TestNewPayloadRechecksRejectionsBeforeInsertion(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		rejectParent    bool
+		removeParent    bool
+		waitingToInsert bool
+	}{
+		{name: "block during readiness"},
+		{name: "block while waiting to insert", waitingToInsert: true},
+		{name: "parent while waiting to insert", rejectParent: true, waitingToInsert: true},
+		{name: "parent already removed", rejectParent: true, removeParent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, stub, payload := newValidPayloadServer(t)
+			// At the reorg depth, insertion alone would return ACCEPTED.
+			srv.maxReorgDepth = 1
+			srv.test = true
+			rejected, latestValid := payload.BlockHash, payload.ParentHash
+			const reason = "forkchoice rejected header"
+			wantReason := reason
+			if tc.rejectParent {
+				rejected, latestValid = payload.ParentHash, common.Hash{0x11}
+				wantReason = fmt.Sprintf("ancestor %s rejected: %s", rejected, reason)
+			}
+			reject := func() {
+				srv.blockDownloader.ReportBadHeader(rejected, &latestValid, reason)
+				if tc.removeParent {
+					stub.getHeaderFunc = nil
+				}
+			}
+			if tc.waitingToInsert {
+				stub.beforeInsert = reject
+			} else {
+				stub.readyFunc = func(context.Context) (bool, error) {
+					reject()
+					return true, nil
+				}
+			}
+			inserted := false
+			stub.insertBlocksFunc = func(context.Context, []*types.Block) (execmodule.ExecutionStatus, error) {
+				inserted = true
+				return execmodule.ExecutionStatusSuccess, nil
+			}
+
+			status, err := srv.NewPayloadV2(t.Context(), payload)
+			require.NoError(t, err)
+			require.Equal(t, engine_types.InvalidStatus, status.Status)
+			require.Equal(t, &latestValid, status.LatestValidHash)
+			require.EqualError(t, status.ValidationError.Error(), wantReason)
+			require.False(t, inserted)
+		})
+	}
 }
 
 func TestNewPayloadRejectsMoreTransactionsThanGasLimitAllows(t *testing.T) {
@@ -789,6 +871,11 @@ type failingPurgeDB struct {
 	failNextWrite atomic.Bool
 }
 
+func (db *failingPurgeDB) wrap(store kv.TemporalRwDB) kv.TemporalRwDB {
+	db.DB = store.(*temporal.DB)
+	return db
+}
+
 func (db *failingPurgeDB) UpdateNosync(ctx context.Context, f func(kv.RwTx) error) error {
 	if db.failNextWrite.Swap(false) {
 		return errors.New("bad block cleanup failed")
@@ -800,10 +887,7 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 	var db failingPurgeDB
 	m := execmoduletester.New(t,
 		execmoduletester.WithGenesisSpec(&types.Genesis{Config: prePragueChainConfig(), Difficulty: uint256.NewInt(1)}),
-		execmoduletester.WithExecModuleDBWrap(func(store kv.TemporalRwDB) kv.TemporalRwDB {
-			db.DB = store.(*temporal.DB)
-			return &db
-		}))
+		execmoduletester.WithExecModuleDBWrap(db.wrap))
 	blocks, err := m.GenerateChain(2, func(int, *blockgen.BlockGen) {})
 	require.NoError(t, err)
 	valid := blocks.Blocks[0]

@@ -18,6 +18,7 @@ package txpool
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -132,7 +133,7 @@ type TxPool struct {
 	_stateCache            kvcache.Cache
 	poolDB                 kv.RwDB
 	lock                   sync.Mutex
-	recentlyConnectedPeers *recentlyConnectedPeers // all txns will be propagated to this peers eventually, and clear list
+	recentlyConnectedPeers *recentlyConnectedPeers // peers waiting for the new-peer sync
 	senders                *sendersBatch
 	// Batching remote transactions reduces database transactions, peer notifications,
 	// and lock contention. A batch in progress still counts toward the queue limits
@@ -147,7 +148,7 @@ type TxPool struct {
 	pending                 *PendingPool
 	baseFee                 *SubPool
 	queued                  *SubPool
-	sendersToRecheck        map[uint64]uint64
+	sendersToRefreshUntil   map[uint64]uint64
 	lastAnnouncedVersion    uint64
 	minedBlobTxnsByBlock    map[uint64][]*metaTxn            // (blockNum => slice): cache of recently mined blobs
 	minedBlobTxnsByHash     map[string]*metaTxn              // (hash => mt): map of recently mined blobs
@@ -264,7 +265,7 @@ func New(
 		pending:                 NewPendingSubPool(PendingSubPool, cfg.PendingSubPoolLimit),
 		baseFee:                 NewSubPool(BaseFeeSubPool, cfg.BaseFeeSubPoolLimit),
 		queued:                  NewSubPool(QueuedSubPool, cfg.QueuedSubPoolLimit),
-		sendersToRecheck:        make(map[uint64]uint64),
+		sendersToRefreshUntil:   make(map[uint64]uint64),
 		newPendingTxns:          newTxns,
 		_stateCache:             cache,
 		senders:                 newSendersBatch(tracedSenders),
@@ -487,7 +488,6 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 	if oldGasLimit != stateChanges.BlockGasLimit {
 		p.all.ascendAll(func(mt *metaTxn) bool {
 			p.updateGasLimitMarker(mt, stateChanges.BlockGasLimit)
-			p.updateInSubPool(mt)
 			return true
 		})
 	}
@@ -786,23 +786,96 @@ func readTxnRlp(tx kv.Tx, hash []byte, slot *TxnSlot, raw []byte) ([]byte, error
 	return buf.Bytes(), nil
 }
 
-func (p *TxPool) AppendAllAnnouncements(types []byte, sizes []uint32, hashes []byte) ([]byte, []uint32, []byte) {
+// announcementsForNewPeers returns up to cfg.NewPeerAnnouncementsLimit hashes of admitted pending txns, then base-fee
+// txns, each best first, so pool junk is offered last. Queued and not yet validated txns are skipped. promote announces
+// a txn only the first time it enters pending, so a peer that connects while a txn is not selected here does not get
+// its hash from this node later. It returns false while the state view is stale, because a failed block update can
+// leave the sub-pools out of order.
+func (p *TxPool) announcementsForNewPeers() (types []byte, sizes []uint32, hashes []byte, ok bool) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
-	for hash, txn := range p.byHash {
-		types = append(types, txn.TxnSlot.TxType())
-		sizes = append(sizes, txn.TxnSlot.Size)
-		hashes = append(hashes, hash...)
+	if p.stateViewStale {
+		return nil, nil, nil, false
 	}
-	for hash, txnSlot := range p.unprocessedRemoteByHash {
-		if txnSlot.TxType() == FrameTxnType {
-			continue
+	pending, baseFee := p.pending.best, p.baseFee.best
+	slots := len(pending.ms) + len(baseFee.ms)
+	if limit := p.cfg.NewPeerAnnouncementsLimit; limit != 0 {
+		slots = int(min(uint64(slots), limit))
+	}
+	bestPending := bestOfSlice(pending.ms, pending.pendingBaseFee, min(slots, len(pending.ms)))
+	bestBaseFee := bestOfHeap(baseFee.ms, baseFee.pendingBaseFee, slots-len(bestPending))
+	n := len(bestPending) + len(bestBaseFee)
+	types, sizes, hashes = make([]byte, 0, n), make([]uint32, 0, n), make([]byte, 0, n*len(common.Hash{}))
+	for _, txns := range [][]*metaTxn{bestPending, bestBaseFee} {
+		for _, txn := range txns {
+			types = append(types, txn.TxnSlot.TxType())
+			sizes = append(sizes, txn.TxnSlot.Size)
+			hashes = append(hashes, txn.TxnSlot.IDHash[:]...)
 		}
-		types = append(types, txnSlot.TxType())
-		sizes = append(sizes, txnSlot.Size)
-		hashes = append(hashes, hash...)
 	}
-	return types, sizes, hashes
+	return types, sizes, hashes, true
+}
+
+func compareBest(pendingBaseFee uint256.Int) func(a, b *metaTxn) int {
+	return func(a, b *metaTxn) int {
+		switch {
+		case a.better(b, pendingBaseFee):
+			return -1
+		case b.better(a, pendingBaseFee):
+			return 1
+		}
+		return 0
+	}
+}
+
+// bestOfSlice returns the n best txns, best first, without reordering txns. The pending best slice is
+// usually sorted already, so a copy is sorted only when it is not.
+func bestOfSlice(txns []*metaTxn, pendingBaseFee uint256.Int, n int) []*metaTxn {
+	if n == 0 {
+		return nil
+	}
+	cmp := compareBest(pendingBaseFee)
+	if !slices.IsSortedFunc(txns, cmp) {
+		txns = slices.Clone(txns)
+		slices.SortFunc(txns, cmp)
+	}
+	return txns[:n:n]
+}
+
+// bestOfHeap returns the n best txns of a best queue's heap, best first, without changing the heap. It pops
+// from a frontier that starts at the root and gains the children of each popped txn, so it costs O(n log n)
+// whatever the heap size. Sorting a copy is cheaper when all txns are wanted.
+func bestOfHeap(txns []*metaTxn, pendingBaseFee uint256.Int, n int) []*metaTxn {
+	if n == 0 || n == len(txns) {
+		return bestOfSlice(txns, pendingBaseFee, n)
+	}
+	best := make([]*metaTxn, 0, n)
+	frontier := &heapFrontier{ms: make([]*metaTxn, 1, n+1), pendingBaseFee: pendingBaseFee}
+	frontier.ms[0] = txns[0]
+	for len(best) < n {
+		mt := heap.Pop(frontier).(*metaTxn)
+		best = append(best, mt)
+		for child := 2*mt.bestIndex + 1; child <= 2*mt.bestIndex+2 && child < len(txns); child++ {
+			heap.Push(frontier, txns[child])
+		}
+	}
+	return best
+}
+
+// heapFrontier is a best-first heap that, unlike BestQueue, leaves metaTxn.bestIndex unchanged.
+type heapFrontier struct {
+	ms             []*metaTxn
+	pendingBaseFee uint256.Int
+}
+
+func (f *heapFrontier) Len() int           { return len(f.ms) }
+func (f *heapFrontier) Less(i, j int) bool { return f.ms[i].better(f.ms[j], f.pendingBaseFee) }
+func (f *heapFrontier) Swap(i, j int)      { f.ms[i], f.ms[j] = f.ms[j], f.ms[i] }
+func (f *heapFrontier) Push(x any)         { f.ms = append(f.ms, x.(*metaTxn)) }
+func (f *heapFrontier) Pop() any {
+	last := f.ms[len(f.ms)-1]
+	f.ms = f.ms[:len(f.ms)-1]
+	return last
 }
 
 func (p *TxPool) idHashKnown(tx kv.Tx, hash []byte, hashS string) (bool, error) {
@@ -1625,6 +1698,40 @@ func (p *TxPool) validateBlobSidecar(txn *TxnSlot, cellsByHash blobCells) txpool
 	return txpoolcfg.Success
 }
 
+// reusePooledSidecar looks up KZG-verified data by blob hash. Every blob,
+// commitment and proof must match byte for byte. A sidecar can stay in the
+// pool across a fork, so the proof count per blob must also match the active fork.
+func (p *TxPool) reusePooledSidecar(txn *TxnSlot, cells blobCells) bool {
+	hashes := txn.GetBlobHashes()
+	if len(hashes) == 0 || len(hashes) != len(txn.BlobBundles) {
+		return false
+	}
+	proofsPerBlob := 1
+	if p.isOsaka() {
+		proofsPerBlob = int(params.CellsPerExtBlob)
+	}
+	pooled := p.blobs.get(hashes)
+	for i, incoming := range txn.BlobBundles {
+		known := &pooled[i]
+		if known.Blob == nil || len(incoming.Proofs) != proofsPerBlob {
+			return false
+		}
+		if incoming.Commitment != known.Commitment || !slices.Equal(incoming.Proofs, known.Proofs) || !bytes.Equal(incoming.Blob, known.Blob) {
+			return false
+		}
+	}
+	if cells != nil && p.isAmsterdam() {
+		// Collect cells only after the entire sidecar matches. GetBlobsV4 can
+		// derive any cells missing from the bounded cache.
+		for i, hash := range hashes {
+			if pooled[i].Cells != nil {
+				cells.add(hash, pooled[i].Cells)
+			}
+		}
+	}
+	return true
+}
+
 var maxUint256 = new(uint256.Int).SetAllOne()
 
 // requiredBalance returns the sender funds needed for pool balance checks.
@@ -2007,7 +2114,7 @@ func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cel
 				a.reason = txpoolcfg.SkippedAfterKZGFailure
 			case a.txn.TxType() == SetCodeTxnType:
 				p.recoverAuthorizations(a.txn)
-			default:
+			case !p.reusePooledSidecar(a.txn, cells):
 				if reason := p.validateBlobSidecar(a.txn, cells); reason != txpoolcfg.Success {
 					a.reason = reason
 				}
@@ -2112,15 +2219,13 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells b
 		if a.frame.validation == nil {
 			a.reason = txpoolcfg.InvalidFrame
 		} else if a.txn.HasBlobs() {
-			// Frame simulation receives only the body, so admission checks the sidecar
-			// under the lock. Recheck blob limits on every pass because pool usage can change.
+			// Frame simulation receives only the body. Pool usage can change between
+			// passes, so recheck blob limits even for a verified sidecar. If the
+			// sidecar still needs KZG verification, do it here under the pool lock.
 			if reason := p.validateBlobTxn(a.txn, a.local, view); reason != txpoolcfg.Success {
 				a.reason = reason
 			} else if !a.canReuseSidecarCheck {
-				// Osaka changes the proof format and Amsterdam starts collecting cells.
-				// If both are active when verification starts, this input keeps its
-				// verified sidecar and cells even when a new head requires a new simulation.
-				canReuse := p.isOsaka() && p.isAmsterdam()
+				canReuse := p.frameSidecarRulesStable()
 				if reason := p.validateBlobSidecar(a.txn, cells); reason != txpoolcfg.Success {
 					a.reason = reason
 					a.fixedReason = reason
@@ -2274,7 +2379,7 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 			if stale {
 				return nil, errStateViewStale
 			}
-			frameGeneration = p.prepareFrames(simulationCtx, batch.txns)
+			frameGeneration = p.prepareFrames(simulationCtx, &batch)
 			needFrameSimulation = false
 		}
 		var reasons []txpoolcfg.DiscardReason
@@ -2447,7 +2552,7 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 			sendersToRefresh[senderID] = 0
 		}
 	} else {
-		maps.Copy(sendersToRefresh, p.sendersToRecheck)
+		maps.Copy(sendersToRefresh, p.sendersToRefreshUntil)
 	}
 
 	for senderID := range sendersWithActivity {
@@ -2465,13 +2570,13 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 			return announcements, err
 		}
 	}
-	maps.DeleteFunc(p.sendersToRecheck, func(_ uint64, requiredVersion uint64) bool {
+	maps.DeleteFunc(p.sendersToRefreshUntil, func(_ uint64, requiredVersion uint64) bool {
 		return requiredVersion <= stateVersion
 	})
 	if stateVersion < stateChanges.StateVersionId {
 		for senderID := range sendersWithActivity {
 			if p.all.hasTxns(senderID) {
-				p.sendersToRecheck[senderID] = max(p.sendersToRecheck[senderID], stateChanges.StateVersionId)
+				p.sendersToRefreshUntil[senderID] = max(p.sendersToRefreshUntil[senderID], stateChanges.StateVersionId)
 			}
 		}
 	}
@@ -2630,7 +2735,7 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 func (p *TxPool) addQueued(mt *metaTxn, reason string) {
 	p.queued.Add(mt, reason, p.logger)
 	id := mt.TxnSlot.SenderID
-	p.sendersToRecheck[id] = max(p.sendersToRecheck[id], p.lastAnnouncedVersion)
+	p.sendersToRefreshUntil[id] = max(p.sendersToRefreshUntil[id], p.lastAnnouncedVersion)
 }
 
 // discardLocked removes the entry from the pool indexes and queues its database
@@ -2646,7 +2751,7 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	p.deletedTxns = append(p.deletedTxns, mt)
 	p.all.delete(mt, reason, p.logger)
 	if !p.all.hasTxns(mt.TxnSlot.SenderID) {
-		delete(p.sendersToRecheck, mt.TxnSlot.SenderID)
+		delete(p.sendersToRefreshUntil, mt.TxnSlot.SenderID)
 	}
 	p.discardReasonsLRU.Add(hashStr, reason)
 	if mt.TxnSlot.HasBlobs() {
@@ -3280,7 +3385,7 @@ func (p *TxPool) promoteSubPools(pendingBaseFee uint64, pendingBlobFee uint64, a
 // Run - does:
 // send pending byHash to p2p:
 //   - new byHash
-//   - all pooled byHash to recently connected peers
+//   - the best pending and base-fee byHash to recently connected peers
 //   - all local pooled byHash to random peers periodically
 //
 // promote/demote transactions
@@ -3474,24 +3579,33 @@ func (p *TxPool) Run(ctx context.Context) error {
 				p.p2pSender.AnnouncePooledTxns(remoteTxnTypes, remoteTxnSizes, remoteTxnHashes, remoteTxnsBroadcastMaxPeers*2)
 			}()
 		case <-syncToNewPeersEvery.C: // new peer
-			newPeers := p.recentlyConnectedPeers.GetAndClean()
-			if len(newPeers) == 0 {
-				continue
-			}
-			if p.cfg.NoGossip {
-				// avoid transaction gossiping for new peers
-				p.logger.Debug("[txpool] txn gossip disabled", "state", "sync new peers")
-				continue
-			}
-			t := time.Now()
-			var hashes Hashes
-			var types []byte
-			var sizes []uint32
-			types, sizes, hashes = p.AppendAllAnnouncements(types, sizes, hashes[:0])
-			go p.p2pSender.PropagatePooledTxnsToPeersList(newPeers, types, sizes, hashes)
-			propagateToNewPeerTimer.ObserveDuration(t)
+			p.syncNewPeers()
 		}
 	}
+}
+
+// syncNewPeers announces pooled txns to the peers connected since the last call. While the state view is stale,
+// it keeps the peers for the next call.
+func (p *TxPool) syncNewPeers() {
+	newPeers := p.recentlyConnectedPeers.GetAndClean()
+	if len(newPeers) == 0 {
+		return
+	}
+	if p.cfg.NoGossip {
+		// avoid transaction gossiping for new peers
+		p.logger.Debug("[txpool] txn gossip disabled", "state", "sync new peers")
+		return
+	}
+	t := time.Now()
+	types, sizes, hashes, ok := p.announcementsForNewPeers()
+	if !ok {
+		for _, peer := range newPeers {
+			p.recentlyConnectedPeers.AddPeer(peer)
+		}
+		return
+	}
+	go p.p2pSender.PropagatePooledTxnsToPeersList(newPeers, types, sizes, hashes)
+	propagateToNewPeerTimer.ObserveDuration(t)
 }
 
 func (p *TxPool) flushNoFsync(ctx context.Context) (written uint64, err error) {
@@ -3732,6 +3846,12 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 
 	if _, err := p.addTxns(cacheView, txns, cells, true); err != nil {
 		return frameRevalidationBatch{}, err
+	}
+	// The announcements of restored txns are dropped, so let promote announce each one when it next enters pending.
+	for _, a := range txns {
+		if mt := p.byHash[string(a.txn.IDHash[:])]; mt != nil {
+			mt.announced = false
+		}
 	}
 
 	// Restore persisted dormancy state. On the first run after this feature was introduced

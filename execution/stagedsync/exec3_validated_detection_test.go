@@ -1,7 +1,6 @@
 package stagedsync
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -41,7 +40,6 @@ func newDetExecutor(t *testing.T, n int) *blockExecutor {
 		execFailed:          make([]int, n),
 		poolTasks:           poolTasks,
 		writeChangedPrev:    map[int]*state.WriteSet{},
-		revalidate:          map[int]bool{},
 	}
 }
 
@@ -179,6 +177,52 @@ func TestValidated_ReaderCommittingAfterWriterChange(t *testing.T) {
 		"R was committed early trusting the worker verdict; nothing re-checked it after the change")
 }
 
+// TestFinalizeRevalidatesStaleCommittedReader pins R12a: the finalize boundary
+// re-validates every committed tx, un-committing a stale reader even when nothing
+// flagged it dirty. W (tx0) commits v1; R (tx1) reads it and commits early, outside
+// any dirty list; W's final value is v2. With the incarnation frontier replacing
+// DropWrite's per-cell delete, no dirty-tracking re-flags R — only the unconditional
+// re-validation in advanceCoinbaseAndFinalize catches it.
+func TestFinalizeRevalidatesStaleCommittedReader(t *testing.T) {
+	be := newDetExecutor(t, 2)
+	addr := accounts.InternAddress(common.HexToAddress("0x00000000000000000000000000000000000000aa"))
+	key := accounts.InternKey(common.HexToHash("0x01"))
+	v1 := *uint256.NewInt(0x1111)
+	v2 := *uint256.NewInt(0x2222)
+
+	// W (tx0) writes key=v1 at (0,0), validated, and is finalized up to tx0.
+	wWrites := newWS().stor(addr, key, state.Version{TxIndex: 0, Incarnation: 0}, v1).build()
+	be.recordWrites(state.Version{TxIndex: 0, Incarnation: 0}, wWrites)
+	be.blockState.FlushWrites(wWrites, false)
+	be.blockState.MarkWritesValidated(wWrites, nil)
+	markValidated(be, 0)
+	be.coinbaseFlushedUpTo = 0
+
+	// R (tx1) read W's value at (0,0) and committed early, trusting the worker verdict.
+	rReads := state.ReadSet{}
+	rReads.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0, Incarnation: 0}})
+	be.recordReads(state.Version{TxIndex: 1, Incarnation: 0}, &rReads)
+	be.indexReads(1, rReads)
+	be.slots[1].finalized = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[1]}}
+	markValidated(be, 1)
+	require.True(t, be.validateTasks.checkComplete(1))
+	require.False(t, be.poolTasks[1].pending, "R is committed and on no dirty list")
+
+	// W's final value is v2 at (0,1): the incarnation frontier hides v1, but no
+	// dirty-tracking re-flags R.
+	newW := newWS().stor(addr, key, state.Version{TxIndex: 0, Incarnation: 1}, v2).build()
+	be.recordWrites(state.Version{TxIndex: 0, Incarnation: 1}, newW)
+	be.blockState.WriteStorage(addr, key, state.Version{TxIndex: 0, Incarnation: 1}, v2, false)
+
+	r, err := be.advanceCoinbaseAndFinalize(nil, nil, new(state.StateReader))
+	require.NoError(t, err)
+	require.Nil(t, r)
+
+	require.False(t, be.validateTasks.checkComplete(1),
+		"finalize re-validation must un-commit R: its recorded (0,0) no longer matches W's final (0,1)")
+	require.True(t, be.poolTasks[1].pending, "R must be signalled for re-execution")
+}
+
 // A write that a writer's new incarnation drops may not be in the BAL, so the BAL
 // skip must not hide the readers of that dropped cell.
 func TestRevalCandidates_BALKeepsReadersOfDroppedWrite(t *testing.T) {
@@ -195,109 +239,11 @@ func TestRevalCandidates_BALKeepsReadersOfDroppedWrite(t *testing.T) {
 	require.Equal(t, []int{1}, be.revalCandidates(0, newWS().build(), oldW))
 }
 
-func TestFinalizeFlushFlagsTheReaderOfAChangedCell(t *testing.T) {
-	be := newDetExecutor(t, 4)
-	be.blockState.HasBAL = true
-	addr := accounts.InternAddress(common.HexToAddress("0x00000000000000000000000000000000000000aa"))
-	slot := accounts.InternKey(common.HexToHash("0x01"))
-	reads := state.ReadSet{}
-	reads.SetHeader(addr, state.StoragePath, slot, state.ReadHeader{Source: state.StorageRead})
-	be.recordReads(state.Version{TxIndex: 2}, &reads)
-	be.indexReads(2, reads)
-
-	ws := newWS().stor(addr, slot, state.Version{TxIndex: 1}, *uint256.NewInt(1)).build()
-	be.blockState.FlushWrites(ws, true)
-	be.markReadersDirty(1, ws)
-
-	require.Equal(t, map[int]bool{2: true}, be.revalidate)
-}
-
-// A reader that read a BAL seed from the version map stays valid and clean while the writer's flush leaves the seed
-// untouched, and is flagged when the writer's value differs from the seed.
-func TestMarkReadersDirtyOnBALSeededAccountPaths(t *testing.T) {
-	addr := accounts.InternAddress(common.HexToAddress("0x00000000000000000000000000000000000000aa"))
-	writer := state.Version{TxIndex: 1}
-	slot := accounts.InternKey(common.HexToHash("0x01"))
-	seedCode, otherCode := accounts.NewCode([]byte{0x60, 0x01}), accounts.NewCode([]byte{0x60, 0x02})
-	codeSeed := types.AccountChanges{CodeChanges: []*types.CodeChange{{Index: 2, Bytecode: seedCode.Bytes}}}
-	codeWrites := func(c accounts.Code) *state.WriteSet {
-		return newWS().code(addr, writer, c).codeHash(addr, writer, c.Hash).codeSize(addr, writer, c.Len()).build()
-	}
-	cases := []struct {
-		name         string
-		path         state.AccountPath
-		seed         types.AccountChanges
-		same, differ *state.WriteSet
-	}{
-		{
-			"balance", state.BalancePath,
-			types.AccountChanges{BalanceChanges: []*types.BalanceChange{{Index: 2, Value: *uint256.NewInt(7)}}},
-			newWS().bal(addr, writer, *uint256.NewInt(7)).build(), newWS().bal(addr, writer, *uint256.NewInt(8)).build(),
-		},
-		{
-			"nonce", state.NoncePath,
-			types.AccountChanges{NonceChanges: []*types.NonceChange{{Index: 2, Value: 7}}},
-			newWS().nonce(addr, writer, 7).build(), newWS().nonce(addr, writer, 8).build(),
-		},
-		{"code", state.CodePath, codeSeed, codeWrites(seedCode), codeWrites(otherCode)},
-		{
-			"code hash", state.CodeHashPath, codeSeed,
-			newWS().codeHash(addr, writer, seedCode.Hash).build(), newWS().codeHash(addr, writer, otherCode.Hash).build(),
-		},
-		{
-			"code size", state.CodeSizePath, codeSeed,
-			newWS().codeSize(addr, writer, seedCode.Len()).build(), newWS().codeSize(addr, writer, seedCode.Len()+1).build(),
-		},
-		{
-			"storage", state.StoragePath,
-			types.AccountChanges{StorageChanges: []types.SlotChanges{{Slot: slot, Changes: []*types.StorageChange{{Index: 2, Value: *uint256.NewInt(7)}}}}},
-			newWS().stor(addr, slot, writer, *uint256.NewInt(7)).build(), newWS().stor(addr, slot, writer, *uint256.NewInt(8)).build(),
-		},
-	}
-	for _, c := range cases {
-		newBE := func() *blockExecutor {
-			be := newDetExecutor(t, 4)
-			seed := c.seed
-			seed.Address = addr.Value()
-			be.blockState.VersionMap = state.NewVersionMap(types.BlockAccessList{seed})
-			rs := state.ReadSet{}
-			key := accounts.NilKey
-			if c.path == state.StoragePath {
-				key = slot
-			}
-			rs.SetHeader(addr, c.path, key, state.ReadHeader{Source: state.MapRead, Version: writer})
-			be.recordReads(state.Version{TxIndex: 2}, &rs)
-			be.indexReads(2, rs)
-			return be
-		}
-		valid := func(be *blockExecutor) state.VersionValidity {
-			return be.blockState.ValidateReadSet(2, *be.slotReads(2), func(rv, wv state.Version) state.VersionValidity {
-				if rv != wv {
-					return state.VersionInvalid
-				}
-				return state.VersionValid
-			}, false, "")
-		}
-		t.Run(c.name+" seed left untouched", func(t *testing.T) {
-			be := newBE()
-			require.Equal(t, state.VersionValid, valid(be))
-			be.blockState.FlushWrites(c.same, true)
-			be.markReadersDirty(1, c.same)
-			require.Empty(t, be.revalidate)
-			require.Equal(t, state.VersionValid, valid(be))
-		})
-		t.Run(c.name+" seed overwritten", func(t *testing.T) {
-			be := newBE()
-			be.markReadersDirty(1, c.differ)
-			require.Equal(t, map[int]bool{2: true}, be.revalidate)
-		})
-	}
-}
-
-// A re-run that no longer writes a value the access list seeds at its tx puts the seed back instead
-// of removing the cell. Without the cell, a later tx would read the committed value, and validation
-// accepts a committed read of a seeded path once the seed is back. A value the access list seeds
-// only below the tx is not the tx's write, so the cell is removed.
+// A re-run that abandons a write raises the tx's incarnation frontier, hiding the prior run's cell
+// without mutating the map (R12/R16). A value the access list seeds *at* the tx is an immutable seed
+// (R16) the dropped write never displaced, so a later tx keeps reading it at the seed's own version.
+// A value seeded only *below* the tx is a separate lower cell: the dropped write above it is hidden
+// by the frontier, so the read falls through to that lower seed.
 func TestSelfLoopFlushKeepsTheSeedOfADroppedWrite(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x00000000000000000000000000000000000000aa"))
 	slot := accounts.InternKey(common.HexToHash("0x01"))
@@ -370,7 +316,7 @@ func TestSelfLoopFlushKeepsTheSeedOfADroppedWrite(t *testing.T) {
 			index uint32
 			want  state.Version
 		}{
-			{"seeded at the tx", 2, dropping},
+			{"seeded at the tx", 2, earlier},
 			{"seeded below the tx", 1, state.Version{TxIndex: 0}},
 		} {
 			t.Run(c.name+" "+at.name, func(t *testing.T) {
@@ -378,9 +324,11 @@ func TestSelfLoopFlushKeepsTheSeedOfADroppedWrite(t *testing.T) {
 				seed := c.seed(at.index)
 				seed.Address = addr.Value()
 				be.blockState.VersionMap = state.NewVersionMap(types.BlockAccessList{seed})
-				run := &exec.TxResult{TxTask: be.tasks[1], TxOut: c.earlier}
-				be.selfLoopFlush(earlier, run, nil)
-				be.selfLoopFlush(dropping, &exec.TxResult{TxTask: be.tasks[1], TxOut: &state.WriteSet{}}, run.TxOut)
+				be.blockState.VersionMap.InitStamps(2)
+				be.selfLoopFlush(&exec.TxResult{TxTask: be.tasks[1], TxOut: c.earlier})
+				dropTask := mkDetTask(1)
+				dropTask.Incarnation = dropping.Incarnation
+				be.selfLoopFlush(&exec.TxResult{TxTask: dropTask, TxOut: &state.WriteSet{}})
 
 				key := accounts.NilKey
 				if c.paths[0] == state.StoragePath {
@@ -395,116 +343,5 @@ func TestSelfLoopFlushKeepsTheSeedOfADroppedWrite(t *testing.T) {
 				require.Equal(t, c.want, c.value(be.blockState.VersionMap))
 			})
 		}
-	}
-}
-
-func TestMarkReadersDirty(t *testing.T) {
-	addr := accounts.InternAddress(common.HexToAddress("0x00000000000000000000000000000000000000aa"))
-	slot1 := accounts.InternKey(common.HexToHash("0x01"))
-	slot2 := accounts.InternKey(common.HexToHash("0x02"))
-	read := func(be *blockExecutor, tx int, incarnation state.Incarnation, key accounts.StorageKey) {
-		rs := state.ReadSet{}
-		rs.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.StorageRead})
-		be.recordReads(state.Version{TxIndex: tx, Incarnation: incarnation}, &rs)
-		be.indexReads(tx, rs)
-	}
-	newBE := func() *blockExecutor {
-		be := newDetExecutor(t, 4)
-		read(be, 0, 0, slot1)
-		read(be, 2, 0, slot1)
-		read(be, 3, 0, slot2)
-		return be
-	}
-	writer := state.Version{TxIndex: 1}
-
-	t.Run("storage write flags only the later reader of the slot", func(t *testing.T) {
-		be := newBE()
-		be.markReadersDirty(1, newWS().stor(addr, slot1, writer, *uint256.NewInt(1)).build())
-		require.Equal(t, map[int]bool{2: true}, be.revalidate)
-	})
-	t.Run("self-destruct flags every later reader of the address", func(t *testing.T) {
-		be := newBE()
-		be.markReadersDirty(1, newWS().selfDestruct(addr, writer, true).build())
-		require.Equal(t, map[int]bool{2: true, 3: true}, be.revalidate)
-	})
-	t.Run("a reader whose latest incarnation no longer reads the cell is not flagged", func(t *testing.T) {
-		be := newBE()
-		read(be, 2, 1, slot2)
-		be.markReadersDirty(1, newWS().stor(addr, slot1, writer, *uint256.NewInt(1)).build())
-		require.Empty(t, be.revalidate)
-	})
-	seeded := types.BlockAccessList{{Address: addr.Value(), StorageChanges: []types.SlotChanges{{Slot: slot1, Changes: []*types.StorageChange{{Index: 2, Value: *uint256.NewInt(1)}}}}}}
-	t.Run("a write the BAL already holds leaves the readers clean", func(t *testing.T) {
-		be := newBE()
-		be.blockState.VersionMap = state.NewVersionMap(seeded)
-		be.markReadersDirty(1, newWS().stor(addr, slot1, writer, *uint256.NewInt(1)).build())
-		require.Empty(t, be.revalidate)
-	})
-	t.Run("a write the BAL holds leaves the readers clean after validation", func(t *testing.T) {
-		be := newBE()
-		be.blockState.VersionMap = state.NewVersionMap(seeded)
-		ws := newWS().stor(addr, slot1, writer, *uint256.NewInt(1)).build()
-		be.blockState.FlushWrites(ws, false)
-		be.blockState.MarkWritesValidated(ws, func(accounts.Address) bool { return false })
-		be.markReadersDirty(1, ws)
-		require.Empty(t, be.revalidate)
-	})
-	t.Run("a Done cell a re-run left with the BAL value flags the readers", func(t *testing.T) {
-		be := newBE()
-		be.blockState.VersionMap = state.NewVersionMap(seeded)
-		be.blockState.WriteStorage(addr, slot1, state.Version{TxIndex: 1, Incarnation: 2}, *uint256.NewInt(1), true)
-		be.markReadersDirty(1, newWS().stor(addr, slot1, state.Version{TxIndex: 1, Incarnation: 3}, *uint256.NewInt(1)).build())
-		require.Equal(t, map[int]bool{2: true}, be.revalidate)
-	})
-	t.Run("a write the BAL does not hold flags the readers", func(t *testing.T) {
-		be := newBE()
-		be.blockState.VersionMap = state.NewVersionMap(types.BlockAccessList{{Address: addr.Value(), StorageChanges: []types.SlotChanges{{Slot: slot2, Changes: []*types.StorageChange{{Index: 2, Value: *uint256.NewInt(1)}}}}}})
-		be.markReadersDirty(1, newWS().stor(addr, slot1, writer, *uint256.NewInt(1)).build())
-		require.Equal(t, map[int]bool{2: true}, be.revalidate)
-	})
-	t.Run("a write that differs from the BAL flags the readers", func(t *testing.T) {
-		be := newBE()
-		be.blockState.VersionMap = state.NewVersionMap(seeded)
-		be.markReadersDirty(1, newWS().stor(addr, slot1, writer, *uint256.NewInt(2)).build())
-		require.Equal(t, map[int]bool{2: true}, be.revalidate)
-	})
-	t.Run("a BAL block still flags readers of a lifecycle write", func(t *testing.T) {
-		be := newBE()
-		be.blockState.VersionMap = state.NewVersionMap(seeded)
-		be.markReadersDirty(1, newWS().stor(addr, slot1, writer, *uint256.NewInt(1)).selfDestruct(addr, writer, true).build())
-		require.Equal(t, map[int]bool{2: true, 3: true}, be.revalidate)
-	})
-	writes := map[state.AccountPath]*state.WriteSet{
-		state.BalancePath:  newWS().bal(addr, writer, *uint256.NewInt(1)).build(),
-		state.NoncePath:    newWS().nonce(addr, writer, 1).build(),
-		state.CodePath:     newWS().code(addr, writer, accounts.Code{}).build(),
-		state.CodeHashPath: newWS().codeHash(addr, writer, accounts.CodeHash{}).build(),
-		state.CodeSizePath: newWS().codeSize(addr, writer, 1).build(),
-		state.StoragePath:  newWS().stor(addr, slot1, writer, *uint256.NewInt(1)).build(),
-	}
-	for written, ws := range writes {
-		for read := state.ValuesPath; read <= state.CreateContractPath; read++ {
-			t.Run(fmt.Sprintf("write %d read %d", written, read), func(t *testing.T) {
-				be := newDetExecutor(t, 4)
-				rs := state.ReadSet{}
-				rs.SetHeader(addr, read, slot1, state.ReadHeader{Source: state.StorageRead})
-				be.recordReads(state.Version{TxIndex: 2}, &rs)
-				be.indexReads(2, rs)
-				be.markReadersDirty(1, ws)
-				require.Equal(t, read == written, be.revalidate[2])
-			})
-		}
-	}
-	for _, written := range []state.AccountPath{state.BalancePath, state.NoncePath} {
-		t.Run(fmt.Sprintf("a reader of balance and nonce is flagged by a write %d", written), func(t *testing.T) {
-			be := newDetExecutor(t, 4)
-			rs := state.ReadSet{}
-			rs.SetHeader(addr, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.StorageRead})
-			rs.SetHeader(addr, state.NoncePath, accounts.NilKey, state.ReadHeader{Source: state.StorageRead})
-			be.recordReads(state.Version{TxIndex: 2}, &rs)
-			be.indexReads(2, rs)
-			be.markReadersDirty(1, writes[written])
-			require.True(t, be.revalidate[2])
-		})
 	}
 }

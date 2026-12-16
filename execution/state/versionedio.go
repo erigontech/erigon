@@ -71,11 +71,12 @@ const (
 // that produced the value and the tier it came from.  Shared by every
 // per-path read via embedding in VersionedRead.
 type ReadHeader struct {
-	Source    ReadSource
-	Version   Version
-	internal  bool // conflict-detection only; excluded from the block access list
-	wiped     bool // a balance read of the zero a destruct left, at the destruct's version
-	accSource AccountSource
+	Source       ReadSource
+	Version      Version
+	internal     bool // conflict-detection only; excluded from the block access list
+	wiped        bool // a balance read of the zero a destruct left, at the destruct's version
+	recordServed bool // a balance/nonce/code-hash field composed from the ValuesPath record, with no field cell of its own
+	accSource    AccountSource
 }
 
 // VersionedRead is a single versioned read.  The per-path map it lives in fixes
@@ -1306,17 +1307,11 @@ func (ws *WriteSet) Snapshot() *WriteSet {
 	// The single accountValues VW carries the record plus the selfDestruct and
 	// createContract markers. Under self-destruct, drop the surviving record but keep
 	// the markers (account = nil): fee finalization and the BAL need the creation
-	// marker, and the destruct marker records the wipe. Self-destructed addresses also
-	// drop their nonce/code/codeHash/codeSize below, so collect them first.
-	var selfDestructed map[accounts.Address]struct{}
+	// marker, and the destruct marker records the wipe.
 	for addr, vw := range ws.accountValues {
 		c := clonePooled(vw, getVWAccountValues)
 		if vw.Val.selfDestruct {
 			c.Val.address = accounts.NilAddress
-			if selfDestructed == nil {
-				selfDestructed = make(map[accounts.Address]struct{})
-			}
-			selfDestructed[addr] = struct{}{}
 		}
 		out.SetAccountValues(addr, c)
 	}
@@ -1328,9 +1323,11 @@ func (ws *WriteSet) Snapshot() *WriteSet {
 			out.SetStorage(addr, k, clonePooled(vw, getVWStorage))
 		}
 	}
+	// Self-destructed addresses drop their nonce/code/codeHash/codeSize below; the
+	// selfDestruct marker lives on the address's accountValues write.
 	isSelfDestructed := func(addr accounts.Address) bool {
-		_, ok := selfDestructed[addr]
-		return ok
+		vw, ok := ws.accountValues[addr]
+		return ok && vw.Val.selfDestruct
 	}
 	for addr, vw := range ws.nonce {
 		if !isSelfDestructed(addr) {
@@ -1740,6 +1737,15 @@ func (ws *WriteSet) txIndex() int {
 	panic("write stamp: empty write set")
 }
 
+// version returns the tx index and incarnation this write set was produced at; every write in a set
+// shares the one run's version.
+func (ws *WriteSet) version() (int, Incarnation) {
+	for h := range ws.AllHeaders() {
+		return h.Version.TxIndex, h.Version.Incarnation
+	}
+	panic("write stamp: empty write set")
+}
+
 // AllHeaders visits the type-agnostic header of every write; the value is read
 // typed-by-path from the per-path maps, so nothing is erased to an interface.
 func (ws *WriteSet) AllHeaders() iter.Seq[WriteHeader] {
@@ -1851,8 +1857,17 @@ func (ws *WriteSet) DelNonce(addr accounts.Address) {
 }
 
 func (ws *WriteSet) DelSelfDestruct(addr accounts.Address) {
-	if vw, ok := ws.accountValues[addr]; ok {
-		vw.Val.selfDestruct = false
+	vw, ok := ws.accountValues[addr]
+	if !ok {
+		return
+	}
+	vw.Val.selfDestruct = false
+	// The destruct allocated this ValuesPath cell only to carry its marker. With the marker
+	// cleared and nothing else on it, drop the cell so the account reads from its committed
+	// base again; a lingering bare marker (nil address) otherwise reads as a removal, which
+	// would leave a reverted self-destruct's account absent.
+	if vw.Val.contentless() {
+		ws.DelAccountValues(addr)
 	}
 }
 
@@ -3114,23 +3129,6 @@ func HasReadDep(txFrom *WriteSet, txTo ReadSet) bool {
 	}
 	for h := range txFrom.accountHeaders() {
 		if txTo.DependsOn(h) {
-			return true
-		}
-	}
-	return false
-}
-
-// DependsOnAt is HasReadDep for the writes ws makes at addr.
-func (s ReadSet) DependsOnAt(ws *WriteSet, addr accounts.Address) bool {
-	if ws == nil {
-		return false
-	}
-	if anyCommonKey(ws.storage[addr], s.storage[addr]) {
-		return true
-	}
-	for _, p := range [...]AccountPath{ValuesPath, SelfDestructPath, BalancePath, NoncePath, CodePath, CodeHashPath, CodeSizePath, CreateContractPath} {
-		h := WriteHeader{Address: addr, Path: p}
-		if ws.hasHeader(h) && s.DependsOn(h) {
 			return true
 		}
 	}

@@ -446,6 +446,7 @@ type Progress struct {
 	prevExecutedTxNum       uint64
 	prevExecutedGas         int64
 	prevExecCount           uint64
+	prevKeptCount           uint64
 	prevActivations         int64
 	prevTaskDuration        time.Duration
 	prevTaskReadDuration    time.Duration
@@ -566,7 +567,10 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 
 	execDiff := execCount - p.prevExecCount
 
-	repeats := max(int(execDiff)-max(int(te.lastExecutedTxNum.Load())-int(p.prevExecutedTxNum), 0), 0)
+	// A re-run is any worker attempt past each tx's first (kept) run; counting kept
+	// runs exactly avoids the tx-span approximation that miscounts system tasks.
+	keptCount := uint64(te.keptCount.Load())
+	repeats := max(int(execDiff)-int(keptCount-p.prevKeptCount), 0)
 	var repeatRatio float64
 
 	if repeats > 0 {
@@ -607,6 +611,7 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 	mxExecTriggers.SetInt(int(execCount))
 
 	p.prevExecCount = execCount
+	p.prevKeptCount = keptCount
 	p.prevAbortCount = abortCount
 	p.prevInvalidCount = invalidCount
 	p.prevReadCount = readCount

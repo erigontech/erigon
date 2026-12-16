@@ -287,17 +287,8 @@ func TestMVHashMapBasics(t *testing.T) {
 	require.Equal(t, 3, int(res.incarnation))
 	require.Equal(t, valueFor(ValuesPath, 8, 3), resVal)
 
-	// Delete the entry written by 10, write to a different ap.
-	mvh.Delete(ap1, ValuesPath, accounts.NilKey, 10, true)
+	// Writes and reads for ap2 and ap3 across versions.
 	writeFor(mvh, ap2, ValuesPath, accounts.NilKey, Version{0, 0, 10, 2}, valueFor(ValuesPath, 10, 2), true)
-
-	// Read by txn 11 no longer observes entry from txn 10.
-	resVal, res, _ = readFor(mvh, ap1, ValuesPath, accounts.NilKey, 11)
-	require.Equal(t, 8, res.depIdx)
-	require.Equal(t, 3, int(res.incarnation))
-	require.Equal(t, valueFor(ValuesPath, 8, 3), resVal)
-
-	// Reads, writes for ap2 and ap3.
 	writeFor(mvh, ap2, ValuesPath, accounts.NilKey, Version{0, 0, 5, 0}, valueFor(ValuesPath, 5, 0), true)
 	writeFor(mvh, ap3, ValuesPath, accounts.NilKey, Version{0, 0, 20, 4}, valueFor(ValuesPath, 20, 4), true)
 
@@ -310,21 +301,6 @@ func TestMVHashMapBasics(t *testing.T) {
 	require.Equal(t, 20, res.depIdx)
 	require.Equal(t, 4, int(res.incarnation))
 	require.Equal(t, valueFor(ValuesPath, 20, 4), resVal)
-
-	// Clear ap1 and ap3.
-	mvh.Delete(ap1, ValuesPath, accounts.NilKey, 12, true)
-	mvh.Delete(ap1, ValuesPath, accounts.NilKey, 8, true)
-	mvh.Delete(ap3, ValuesPath, accounts.NilKey, 20, true)
-
-	// Reads from ap1 and ap3 go to db.
-	_, res, _ = readFor(mvh, ap1, ValuesPath, accounts.NilKey, 30)
-	require.Equal(t, UnknownDep, res.depIdx)
-
-	_, res, _ = readFor(mvh, ap3, ValuesPath, accounts.NilKey, 30)
-	require.Equal(t, UnknownDep, res.depIdx)
-
-	// No-op delete at ap2 - doesn't panic because ap2 does exist
-	mvh.Delete(ap2, ValuesPath, accounts.NilKey, 11, true)
 
 	// Read entry by txn 10 at ap2.
 	resVal, res, _ = readFor(mvh, ap2, ValuesPath, accounts.NilKey, 15)
@@ -2003,6 +1979,7 @@ func TestFlushNetZeroRerunClearsEarlierRunsCell(t *testing.T) {
 			}
 			require.NoError(t, bal.Validate())
 			vm := NewVersionMap(bal)
+			vm.InitStamps(3)
 			vm.StoreOriginStorage(addr, slot, *uint256.NewInt(5))
 			if test.earlier != "" {
 				first := storageWriteSet(addr, slot, 0, test.earlierValue, ValueChanged)
@@ -2070,26 +2047,26 @@ func TestNewVersionMapAllocations(t *testing.T) {
 	require.False(t, ok)
 }
 
-// A net-zero re-run that resets a cell to the access list's value must not leave the version under
-// which an earlier run published another value there: a reader of that value would stay valid.
-func TestFlushNetZeroRerunInvalidatesReaderOfEarlierRun(t *testing.T) {
+// A seeded slot's value is immutable (R16): a speculative run that flushes a differing value is
+// refused, and a net-zero re-run publishes no cell, so a reader always resolves the access list's
+// value at its seeded version.
+func TestFlushNetZeroKeepsTheImmutableSeedForReaders(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xbe, 0xef})
 	slot := accounts.InternKey(common.Hash{0x04})
 	vm := NewVersionMap(types.BlockAccessList{{Address: addr.Value(), StorageChanges: []types.SlotChanges{{Slot: slot, Changes: []*types.StorageChange{{Index: 2, Value: *uint256.NewInt(42)}}}}}})
-	for incarnation, val := range []uint64{42, 9} {
-		ws := storageWriteSet(addr, slot, Incarnation(incarnation), val, ValueChanged)
-		vm.FlushWrites(ws, false)
-		vm.MarkWritesValidated(ws, func(accounts.Address) bool { return false })
-	}
-	reads := ReadSet{}
-	reads.SetStorage(addr, slot, VersionedRead[uint256.Int]{ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 1, Incarnation: 1}}, Val: *uint256.NewInt(9)})
-	require.Equal(t, VersionValid, vm.ValidateReadSet(2, reads, validateEqualVersion, false, ""))
-
-	vm.FlushWrites(storageWriteSet(addr, slot, 2, 5, ValueUnchanged), false)
-
-	require.Equal(t, VersionInvalid, vm.ValidateReadSet(2, reads, validateEqualVersion, false, ""))
+	vm.InitStamps(3)
+	// A speculative run flushes a differing value; seed immutability refuses it.
+	vm.FlushWrites(storageWriteSet(addr, slot, 1, 9, ValueChanged), false)
 	val, res, ok := vm.ReadStorage(addr, slot, 2)
+	require.True(t, ok)
+	require.Equal(t, MVReadResultDone, res.Status())
+	require.Equal(t, 1, res.DepIdx())
+	require.Equal(t, *uint256.NewInt(42), val, "the differing flush is refused; the seed resolves")
+
+	// A net-zero re-run publishes no cell; the seed still resolves.
+	vm.FlushWrites(storageWriteSet(addr, slot, 2, 5, ValueUnchanged), false)
+	val, res, ok = vm.ReadStorage(addr, slot, 2)
 	require.True(t, ok)
 	require.Equal(t, MVReadResultDone, res.Status())
 	require.Equal(t, 1, res.DepIdx())
@@ -2448,22 +2425,9 @@ func TestMarkWritesValidatedPanicsOnACellRecreatedAtANewerIncarnation(t *testing
 	addr := accounts.InternAddress(common.HexToAddress("0x15"))
 	stale := balanceWrite(addr, Version{TxIndex: 3}, 1)
 	vm.FlushWrites(stale, false)
-	vm.Delete(addr, BalancePath, accounts.NilKey, 3, true)
 	vm.FlushWrites(balanceWrite(addr, Version{TxIndex: 3, Incarnation: 1}, 2), false)
 	require.Panics(t, func() { vm.MarkWritesValidated(stale, nil) })
 	require.Equal(t, FlagEstimate, balanceFlag(t, vm, addr, 3))
-}
-
-func TestMarkWritesValidatedMarksACellRecreatedAtTheSameIncarnation(t *testing.T) {
-	t.Parallel()
-	vm := NewVersionMap(nil)
-	addr := accounts.InternAddress(common.HexToAddress("0x16"))
-	first := balanceWrite(addr, Version{TxIndex: 3}, 1)
-	vm.FlushWrites(first, false)
-	vm.Delete(addr, BalancePath, accounts.NilKey, 3, true)
-	vm.FlushWrites(balanceWrite(addr, Version{TxIndex: 3}, 1), false)
-	vm.MarkWritesValidated(first, nil)
-	require.Equal(t, FlagValidated, balanceFlag(t, vm, addr, 3))
 }
 
 // A read of the base skips validation only while no tx wrote a storage, lifecycle or address cell of the account;
@@ -2608,37 +2572,34 @@ func seededSlotBAL(addr accounts.Address, slot accounts.StorageKey) types.BlockA
 	return types.BlockAccessList{{Address: addr.Value(), StorageChanges: []types.SlotChanges{{Slot: slot, Changes: []*types.StorageChange{{Index: 2, Value: *uint256.NewInt(42)}}}}}}
 }
 
-// The net-zero reset puts the access list value back as Done, but a reader may hold the value an
-// earlier run published there.
-func TestWritesAlreadySeededRefusesACellTheNetZeroResetMadeDone(t *testing.T) {
+// A net-zero flush publishes no cell (R16), so the seeded value stays and is still recognised as
+// seeded; the frontier the flush raises hides any earlier run's cell.
+func TestWritesAlreadySeededKeepsTheSeedThroughANetZeroFlush(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xbe, 0xef})
 	slot := accounts.InternKey(common.Hash{0x04})
 	vm := NewVersionMap(seededSlotBAL(addr, slot))
-	for incarnation, val := range []uint64{42, 9} {
-		ws := storageWriteSet(addr, slot, Incarnation(incarnation), val, ValueChanged)
-		vm.FlushWrites(ws, false)
-		vm.MarkWritesValidated(ws, func(accounts.Address) bool { return false })
-	}
-	vm.FlushWrites(storageWriteSet(addr, slot, 2, 5, ValueUnchanged), false)
+	seed := storageWriteSet(addr, slot, 0, 42, ValueChanged)
+	vm.FlushWrites(seed, false)
+	vm.MarkWritesValidated(seed, func(accounts.Address) bool { return false })
+	vm.FlushWrites(storageWriteSet(addr, slot, 1, 5, ValueUnchanged), false)
 
-	require.False(t, vm.WritesAlreadySeeded(addr, storageWriteSet(addr, slot, 3, 42, ValueChanged)))
+	require.True(t, vm.WritesAlreadySeeded(addr, storageWriteSet(addr, slot, 0, 42, ValueChanged)))
 }
 
-// A run overwrote the seed and a re-run dropped the write: the access list's value is back, but a
-// reader may hold the overwritten value.
-func TestWritesAlreadySeededRefusesASeedADroppedWritePutBack(t *testing.T) {
+// A speculative run flushes a differing value to a seeded slot. Seed immutability (R16) refuses the
+// overwrite, so the access list's value stays and the seed is still recognised as seeded.
+func TestWritesAlreadySeededKeepsTheSeedThroughADifferingStorageFlush(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xbe, 0xef})
 	slot := accounts.InternKey(common.Hash{0x04})
 	vm := NewVersionMap(seededSlotBAL(addr, slot))
 	vm.FlushWrites(storageWriteSet(addr, slot, 1, 9, ValueChanged), false)
-	vm.DropWrite(addr, StoragePath, slot, Version{TxIndex: 1, Incarnation: 2})
-	require.Equal(t, *uint256.NewInt(42), requireDoneCell(t, mustLoadStorage(t, vm, addr, slot), 1, 2).Value)
 
-	require.False(t, vm.WritesAlreadySeeded(addr, storageWriteSet(addr, slot, 3, 42, ValueChanged)))
+	require.True(t, vm.WritesAlreadySeeded(addr, storageWriteSet(addr, slot, 3, 42, ValueChanged)))
 }
 
-// The same for a balance, also where the run wrote the seeded value with another status.
-func TestWritesAlreadySeededRefusesABalanceADroppedWritePutBack(t *testing.T) {
+// The same for a balance: a differing speculative flush to a seeded balance is refused, so the
+// access list's value stays and the seed is still recognised as seeded.
+func TestWritesAlreadySeededKeepsTheSeedThroughADifferingBalanceFlush(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xbe, 0xef})
 	balance := func(inc Incarnation, val uint64, status valueStatus) *WriteSet {
@@ -2646,36 +2607,10 @@ func TestWritesAlreadySeededRefusesABalanceADroppedWritePutBack(t *testing.T) {
 		ws.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1, Incarnation: inc}, valStatus: status}, Val: *uint256.NewInt(val)})
 		return ws
 	}
-	for _, tc := range []struct {
-		name   string
-		val    uint64
-		status valueStatus
-	}{
-		{"other value", 9, ValueChanged},
-		{"equal value with another status", 42, ValueCreated},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			vm := NewVersionMap(types.BlockAccessList{{Address: addr.Value(), BalanceChanges: []*types.BalanceChange{{Index: 2, Value: *uint256.NewInt(42)}}}})
-			vm.FlushWrites(balance(1, tc.val, tc.status), false)
-			vm.DropWrite(addr, BalancePath, accounts.NilKey, Version{TxIndex: 1, Incarnation: 2})
-			require.Equal(t, *uint256.NewInt(42), requireDoneCell(t, &vm.load(addr).Balance, 1, 2).Value)
+	vm := NewVersionMap(types.BlockAccessList{{Address: addr.Value(), BalanceChanges: []*types.BalanceChange{{Index: 2, Value: *uint256.NewInt(42)}}}})
+	vm.FlushWrites(balance(1, 9, ValueChanged), false)
 
-			require.False(t, vm.WritesAlreadySeeded(addr, balance(3, 42, ValueChanged)))
-		})
-	}
-}
-
-// A run wrote a slot's seeded value with another status, which keeps the cell Done. Only a balance's
-// status has readers, so the drop keeps the seed's version and its readers stay valid.
-func TestDropWriteKeepsTheVersionOfASlotARunWroteEqually(t *testing.T) {
-	addr := accounts.InternAddress([20]byte{0xbe, 0xef})
-	slot := accounts.InternKey(common.Hash{0x04})
-	vm := NewVersionMap(seededSlotBAL(addr, slot))
-	vm.FlushWrites(storageWriteSet(addr, slot, 1, 42, ValueCreated), false)
-
-	vm.DropWrite(addr, StoragePath, slot, Version{TxIndex: 1, Incarnation: 2})
-	requireDoneCell(t, mustLoadStorage(t, vm, addr, slot), 1, 0)
+	require.True(t, vm.WritesAlreadySeeded(addr, balance(3, 42, ValueChanged)))
 }
 
 func TestWritesAlreadySeededKeepsTheSeedThroughValidation(t *testing.T) {
@@ -2701,16 +2636,17 @@ func TestWritesAlreadySeededKeepsTheSeedThroughCompletion(t *testing.T) {
 	require.True(t, vm.WritesAlreadySeeded(addr, storageWriteSet(addr, slot, 0, 42, ValueChanged)))
 }
 
-func TestWritesAlreadySeededRefusesACellATxOverwrote(t *testing.T) {
+// A speculative run cannot overwrite a seeded value, even on a complete flush (R16), so it stays
+// recognised as seeded.
+func TestWritesAlreadySeededKeepsTheSeedThroughAnOverwritingFlush(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xbe, 0xef})
 	slot := accounts.InternKey(common.Hash{0x04})
 	vm := NewVersionMap(seededSlotBAL(addr, slot))
 	require.True(t, vm.WritesAlreadySeeded(addr, storageWriteSet(addr, slot, 0, 42, ValueChanged)))
 
 	vm.FlushWrites(storageWriteSet(addr, slot, 0, 9, ValueChanged), true)
-	vm.FlushWrites(storageWriteSet(addr, slot, 1, 42, ValueChanged), true)
 
-	require.False(t, vm.WritesAlreadySeeded(addr, storageWriteSet(addr, slot, 2, 42, ValueChanged)))
+	require.True(t, vm.WritesAlreadySeeded(addr, storageWriteSet(addr, slot, 0, 42, ValueChanged)))
 }
 
 // Reset must leave a pooled version map indistinguishable from a fresh one: no

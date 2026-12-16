@@ -62,6 +62,44 @@ theorem validate_sound (orig committed : Run) (txi : Nat)
   rw [hv]
   exact hR8 (orig.resolveVer txi)
 
+/-- **R4a — the version authority `ResolveVersion`.** The resolved version is a function of the
+    published cells alone (`cells k` = a cell sits at tx `k`): `origin` when no cell is at-or-below the
+    reader, else the greatest cell tx ≤ the reader. Note the type: it takes NO `Val`. This is the
+    half both observers share — a reader records it (R5), a validator re-runs it (R7). -/
+def greatestCell (cells : Nat → Bool) : Nat → Option Nat
+  | 0     => if cells 0 then some 0 else none
+  | (n+1) => if cells (n+1) then some (n+1) else greatestCell cells n
+
+def resolveVerC (cells : Nat → Bool) (txi : Nat) : Version :=
+  match greatestCell cells txi with
+  | some k => Version.tx k
+  | none   => Version.origin
+
+/-- Cell-absence at-or-below the reader forces the version `origin` — a property of the cells alone,
+    with no value involved. So a value-less observer (the validator, or a fee/commitment view) resolves
+    the same `origin` a reader did; the `origin` version does NOT depend on the base value being loaded. -/
+theorem resolveVerC_origin_of_absent (cells : Nat → Bool) (txi : Nat)
+    (h : ∀ k, k ≤ txi → cells k = false) : resolveVerC cells txi = Version.origin := by
+  have hg : greatestCell cells txi = none := by
+    induction txi with
+    | zero => simp [greatestCell, h 0 (Nat.le_refl 0)]
+    | succ n ih =>
+      simp [greatestCell, h (n+1) (Nat.le_refl (n+1))]
+      exact ih (fun k hk => h k (Nat.le_succ_of_le hk))
+  simp [resolveVerC, hg]
+
+/-- **Observer-independence (R4a).** A reader and the committed (validator) run that both resolve the
+    version through `ResolveVersion` over the SAME cells agree at every tx — even though their value
+    functions differ (the reader has loaded the base value, the validator has not). So R7 validation
+    holds by construction, with no base value materialized. The old `Resolve` bundled the value in, and
+    a value-less observer could land on a different version; splitting `ResolveVersion` off removes that
+    failure mode at the type level — `ResolveVersion` cannot see a value to depend on. -/
+theorem version_observer_independent
+    (cells : Nat → Bool) (vReader vCommitted : Version → Val) (txi : Nat) :
+    validates { resolveVer := resolveVerC cells, valAt := vCommitted }
+              ({ resolveVer := resolveVerC cells, valAt := vReader : Run }.read txi).1 txi := by
+  simp [validates, Run.read]
+
 /-
   Validation by DEPENDENCY, not by value — the organizing principle.
 
@@ -348,6 +386,206 @@ theorem preFork_always_burns (fk : Fork) (keptBalance : Bool) (h : fk.eip8246 = 
   cases f <;> rfl
 
 end Lifecycle
+
+/-
+  **Reverting a committed self-destruct must drop the cell it allocated.**
+
+  A SELFDESTRUCT with no prior ValuesPath write for the account records its marker by
+  allocating a bare cell (nil address, no account record) on the shared ValuesPath. The
+  consolidation moved that marker onto the shared cell but not its revert, so a reverted
+  self-destruct left the cleared cell in place — content-less (no record, no marker). The Go
+  existence read (accountBase) treats any ValuesPath cell that is not an account record as
+  absent, so that leftover reads as a *removal*: the reverted account vanishes.
+
+  The law is stated over `existsRead` — the read the Go code actually performs — so it is
+  falsifiable: the fixed `revert` satisfies it, the regressed `revertBuggy` does NOT
+  (`revertBuggy_breaks_law`). It is deliberately scoped to this case. The create path reverts
+  by `deleteAddr` (journal.go kindCreateObject) and a repeat destruct by `updateSelfDestruct
+  (prev)` (kindSelfdestruct, committed=false) — different journal entries that never leave this
+  leftover — so no single "clear-and-drop" models them; `TestZZReview4_RevertOfRepeatDestructKeepsFirst`
+  pins the repeat case the drop would wrongly erase.
+-/
+namespace Revert
+
+/-- The ValuesPath cell's lifecycle content: a materialised account record, and the two markers. -/
+structure Cell where
+  hasRecord : Bool
+  selfDestruct : Bool
+  createContract : Bool
+deriving DecidableEq, Repr
+
+/-- No record and no live marker: the cell carries nothing. -/
+def Cell.contentless (c : Cell) : Bool :=
+  !c.hasRecord && !c.selfDestruct && !c.createContract
+
+/-- The existence read the Go code performs (`accountBase` → `readAccount != nil`): a cell is
+    present only if it is an account record or a create; every other cell — a bare self-destruct
+    marker and a content-less leftover alike — reads as absent; no cell reads the base. This is
+    the read the bug lives under, where a content-less leftover reads as a removal. -/
+def existsRead : Option Cell → Bool → Bool
+  | none,   base => base
+  | some c, _ => bif c.hasRecord || c.createContract then true else false
+
+/-- A burning self-destruct of an account with no prior ValuesPath write allocates a bare marker. -/
+def applyBurn : Option Cell := some ⟨false, true, false⟩
+
+/-- The fixed revert: clear the marker, and drop the cell when that leaves it content-less. -/
+def revert : Option Cell → Option Cell
+  | none   => none
+  | some c => let cleared := { c with selfDestruct := false }
+              bif cleared.contentless then none else some cleared
+
+/-- The regressed revert: clear the marker but keep the now content-less cell. -/
+def revertBuggy : Option Cell → Option Cell
+  | none   => none
+  | some c => some { c with selfDestruct := false }
+
+/-- **LEFT-INVERSE LAW, over the Go read.** Reverting a committed burning self-destruct restores
+    the base existence read — for an account that existed and one that did not. Stated over
+    `existsRead`, so the fix is load-bearing: `revertBuggy` fails it (next theorem). -/
+theorem revert_restores_base (base : Bool) :
+    existsRead (revert applyBurn) base = base := by
+  cases base <;> rfl
+
+/-- **Falsifiability.** The regressed revert keeps the content-less cell, which the Go read
+    resolves as a removal, so a base-existing account reads absent — the law fails. This is what
+    makes the law discriminate the fix from the bug rather than hold vacuously. -/
+theorem revertBuggy_breaks_law :
+    existsRead (revertBuggy applyBurn) true = false := rfl
+
+end Revert
+
+/-
+  **Append-only: the version map only grows; retraction is an incarnation, not a delete; the
+  access list is a one-time origin seed, not a value spliced in on a drop.**
+
+  Block-STM keeps one cell per (path, txIdx), published once and never mutated or removed before
+  the block seam. A re-execution gets a new incarnation, and **a new incarnation retracts every
+  prior write of that txIdx**: a read resolves only cells at the txIdx's *current* incarnation, so
+  a field the re-run no longer writes is invisible and the read falls through the version chain —
+  to the access-list seed if one was written, else to base. The seed is therefore a **single
+  origin-level write**, not a value re-derived and spliced into a dropped write's cell mid-flight.
+
+  This rule ADJUDICATES the two mechanisms that mutate a published cell — deleting a dropped
+  write's cell (`DropWrite`/`deleteCell`) and `resetToSeed` re-injecting a BAL-derived value —
+  rather than assuming they are wrong. `delete_required_iff_read_is_blind` reduces the question to
+  one checkable fact about the Go read path: does the floor read gate on the writer's *current*
+  incarnation? If it does, a dropped write already resolves to the seed, so the mutation delivers
+  nothing a reader can observe — and a mid-flight mutation of a structure read lock-free is then
+  pure cost (the race `DropWrite`/`deleteCell` opens), i.e. illegal. If it does NOT, the stale cell
+  is genuinely read and the mutation IS required for correctness — but the cheaper, lock-free-safe
+  fix is to add the incarnation gate, not to mutate. Either way the mutation is the wrong tool; the
+  spec says which because it names the condition instead of the conclusion.
+-/
+namespace AppendOnly
+
+/-- A tx-write below the reader, tagged with whether its incarnation is the writer's current one.
+    A dropped (prior-incarnation) write has `live = false`; it is skipped, not removed. -/
+structure Write where
+  live : Bool
+  val  : Val
+
+/-- Append-only resolution of one field: a live write wins; a dropped write is invisible and the
+    field falls to the one-time seed (origin); absent likewise. The stale cell is never removed. -/
+def resolve (w : Option Write) (seed : Val) : Val :=
+  match w with
+  | some ⟨true,  v⟩ => v
+  | some ⟨false, _⟩ => seed
+  | none            => seed
+
+/-- **Dropped write ⇒ seed, with no delete.** A write retracted by the re-run (its incarnation is
+    not current) resolves to the one-time seed while the stale cell stays in place. This is the
+    `DropWrite`/`resetToSeed` behaviour obtained from the model, not from a mutation. -/
+theorem dropped_write_resolves_to_seed (v seed : Val) :
+    resolve (some ⟨false, v⟩) seed = seed := rfl
+
+/-- **The gate is load-bearing (falsifiability).** Without it — reading the cell regardless of
+    incarnation — a dropped write reads its *stale* value instead of the seed. -/
+def resolveNoGate (w : Option Write) (seed : Val) : Val :=
+  match w with | some ⟨_, v⟩ => v | none => seed
+
+theorem no_gate_reads_stale (v seed : Val) (h : v ≠ seed) :
+    resolveNoGate (some ⟨false, v⟩) seed ≠ resolve (some ⟨false, v⟩) seed := by
+  simpa [resolveNoGate, resolve] using h
+
+/-- **Re-seeding is redundant.** A dropped write already resolves to the seed, so materializing the
+    seed as a live write (what `resetToSeed` does) changes nothing a reader observes. -/
+theorem reseed_is_redundant (v seed : Val) :
+    resolve (some ⟨true, seed⟩) seed = resolve (some ⟨false, v⟩) seed := rfl
+
+/-- **Adjudication — the mutation is required for correctness IFF reads are incarnation-blind.**
+    The two halves, proven together so the spec names a condition rather than a verdict:
+    (1) under incarnation-gated reads (`resolve`) a dropped write already returns the seed, so
+        deleting/re-seeding the cell is not required — it is an illegal mutation of a lock-free-read
+        structure (all race, no effect);
+    (2) under incarnation-blind reads (`resolveNoGate`) a dropped write returns its stale value, so
+        the stale cell MUST be removed — there the mutation is required (and the gate is the cheaper
+        fix). The dispute reduces to which read the Go code performs; the model does not decide that
+        fact, it decides what follows from it. -/
+theorem delete_required_iff_read_is_blind :
+    (∀ (v seed : Val), resolve (some ⟨false, v⟩) seed = seed)
+    ∧ (∀ (v seed : Val), v ≠ seed → resolveNoGate (some ⟨false, v⟩) seed ≠ seed) :=
+  ⟨fun _ _ => rfl, fun _ _ h => h⟩
+
+/-
+  **The floor-read invariant: a floor read binds only to the writing tx's LATEST incarnation.**
+
+  This one rule generates the whole retraction model. The frontier `live : tx → incarnation` is the
+  per-tx latest incarnation (monotone, bumped on re-run, appended never mutated — it touches no
+  published cell). A cell written by tx `t` at incarnation `i` is CURRENT iff `i = live t`, and
+  SUPERSEDED (retracted, invisible) iff `i < live t`. The floor read consults the frontier, not a
+  tombstone — so retraction is a read, never a reader-side mutation.
+
+  Three consequences, each a theorem below:
+    • retraction — `superseded_invisible`: a cell below its tx's live incarnation never shows its
+      value; the read falls through to the seed, exactly as if the write were dropped, with nothing
+      removed.
+    • only-estimates-droppable — `done_never_hidden`: a committed (Done) cell is at its tx's live
+      incarnation by definition, so the frontier can never hide it. Only not-at-live cells — in-flight
+      estimates — are ever retracted. "Only estimates can be dropped" is structural, not a rule to
+      remember.
+    • validation clash — `revalidate_clash_on_move`: once the writer's incarnation moves, re-reading
+      the floor returns something other than the originally-seen value, so the recorded read is
+      invalidated. Same floor==latest test, re-run at validation time.
+-/
+abbrev Incar := Nat
+abbrev Frontier := Nat → Incar
+
+structure Cell where
+  tx  : Nat
+  inc : Incar
+  val : Val
+
+/-- The floor read, gated by the frontier: a cell shows its value only at its tx's live incarnation;
+    a superseded cell is invisible and the read falls through to the seed. No cell is touched. -/
+def readFloorGated (f : Frontier) (c : Option Cell) (seed : Val) : Val :=
+  match c with
+  | some cell => if cell.inc = f cell.tx then cell.val else seed
+  | none      => seed
+
+/-- **Retraction without removal.** A cell below its writer's live incarnation never shows its value. -/
+theorem superseded_invisible (f : Frontier) (cell : Cell) (seed : Val)
+    (hsup : cell.inc ≠ f cell.tx) :
+    readFloorGated f (some cell) seed = seed := by
+  simp only [readFloorGated]; exact if_neg hsup
+
+/-- **Only estimates can be dropped (structural).** A Done cell — at its tx's live incarnation — is
+    never hidden by the frontier, so retraction only ever touches not-at-live (in-flight) cells. -/
+theorem done_never_hidden (f : Frontier) (cell : Cell) (seed : Val)
+    (hdone : cell.inc = f cell.tx) :
+    readFloorGated f (some cell) seed = cell.val := by
+  simp only [readFloorGated]; exact if_pos hdone
+
+/-- **Validation clash on an incarnation move.** Once the writer's incarnation moves past the one a
+    read recorded, re-reading the floor no longer returns the seen value — the read is invalidated. -/
+theorem revalidate_clash_on_move (f : Frontier) (cell : Cell) (seed : Val)
+    (hmoved : cell.inc ≠ f cell.tx) (hval : cell.val ≠ seed) :
+    readFloorGated f (some cell) seed ≠ cell.val := by
+  have hs : readFloorGated f (some cell) seed = seed := by
+    simp only [readFloorGated]; exact if_neg hmoved
+  rw [hs]; exact fun h => hval h.symm
+
+end AppendOnly
 
 /-
   Coverage basis: the model as the DENOMINATOR for the test suite.
@@ -946,6 +1184,49 @@ def allCodeModes : List CodeMode := [.normal, .adoption]
 
 theorem codeMode_exhaustive (m : CodeMode) : m ∈ allCodeModes := by
   cases m <;> simp [allCodeModes]
+
+/-
+  **R8 payload = (value, status); R16 a listed BAL value is immutable.**
+
+  EIP-7928 lists a post-state VALUE per (account, path). The version-map payload is the pair
+  `(value, status)`: the listed value, plus the status that discriminates a live cell
+  (`ValueChanged`) from a removal (`ValueDeleted`) at the SAME value — a live zero vs a destruct-wipe
+  zero. Status is written by execution during a tx's single run (a removal writes removed, a touch
+  writes live); the value is what the BAL lists. This folds the #25330 `valStatus` fragment into R8,
+  and is the payload R16 reasons about: immutability binds the value, the status re-versions.
+-/
+abbrev Status := Bool          -- live (true, ValueChanged) vs removed (false, ValueDeleted)
+abbrev Payload := Val × Status
+
+/-- **obs extended to the whole payload.** Version-only validation is sound for `(value, status)`
+    together — the generic `dependency_validation_sound` at `V := Payload`. An unchanged recorded
+    version forces an unchanged value AND status: R8's "one `(value, status)` per version", read side. -/
+theorem payload_validation_sound {S : Type}
+    (dep : S → Version) (obs : S → Payload) (g : Version → Payload)
+    (factors : ∀ s, obs s = g (dep s)) (orig committed : S)
+    (hdep : dep orig = dep committed) : obs orig = obs committed :=
+  dependency_validation_sound dep obs g factors orig committed hdep
+
+/-- **A status re-version is a new payload, not a value overwrite (R16 exception 3).** A same-value
+    status change is a DISTINCT payload — by R8 a new version — while the listed value (`.1`) is
+    identical. Exception 3 is exactly this: a status written during the tx's single run leaves the
+    value the BAL lists untouched, so it is not an overwrite of a listed seed. -/
+theorem status_reversion_is_new_payload (value : Val) (s₁ s₂ : Status) (h : s₁ ≠ s₂) :
+    ((value, s₁) : Payload) ≠ (value, s₂) ∧ ((value, s₁) : Payload).1 = ((value, s₂) : Payload).1 := by
+  refine ⟨fun heq => h (congrArg Prod.snd heq), rfl⟩
+
+/-- **R16 seed immutability, on the value.** A flush to a listed seed is admissible iff it preserves
+    the listed value (`.1`): a matching flush and a status re-version both keep it. -/
+def admissibleFlush (seed flush : Payload) : Prop := flush.1 = seed.1
+
+theorem reversion_admissible (value : Val) (s₁ s₂ : Status) :
+    admissibleFlush (value, s₁) (value, s₂) := rfl
+
+/-- The falsifiable half: a flush with a DIFFERENT value is INadmissible — on a run-once BAL block
+    (R15) it is a divergence from the BAL, so the block is rejected and the seed is never overwritten;
+    it is not a stale write the seed absorbs and restores. -/
+theorem differing_value_inadmissible (seed flush : Payload) (h : flush.1 ≠ seed.1) :
+    ¬ admissibleFlush seed flush := h
 
 end BAL
 

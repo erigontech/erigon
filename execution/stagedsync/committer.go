@@ -51,12 +51,22 @@ type pendingBlock struct {
 	// txSeen: the exec loop saves this execution's changeset before the block's
 	// first txResult, replacing one an earlier execution left under the same hash.
 	txSeen bool
+	// rootMismatch: compute-ahead found this block's BAL-driven root disagrees with its
+	// header and deferred to incremental, unable to tell a wrong BAL from a wrong header
+	// root. Its own root must still be checked rather than folded into a later batch
+	// boundary, else a passing boundary block hides the mismatch.
+	rootMismatch bool
 }
 
 // computedAheadCount counts BAL compute-ahead computations across all calculators;
 // only tests read it (to assert compute-ahead actually engaged rather than
 // silently degrading to incremental).
 var computedAheadCount atomic.Int64
+
+// computeAheadAttempts counts entries to computeBlockFromBAL — a compute-ahead that
+// ran, whether it matched the header, deferred to incremental, or failed. Only tests
+// read it, to assert a block's request was processed (not dropped by its own result).
+var computeAheadAttempts atomic.Int64
 
 // logNpPhases emits the per-block additive newPayload phase breakdown
 // (stage/exec/commit/overlap/gap/residual) for perf attribution.
@@ -501,6 +511,7 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 		cc.txsSinceCheckpoint = 0
 
 		commitStart := time.Now()
+		pb := cc.pending[r.BlockNum]
 		switch {
 		case cc.computedAhead[r.BlockNum]:
 			// Already computed ahead from its BAL. In shadow mode, recompute
@@ -512,7 +523,12 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 			} else {
 				cc.clearTouched()
 			}
-		case cc.perBlockCompute(r.BlockNum):
+		case cc.perBlockCompute(r.BlockNum) || (pb != nil && pb.rootMismatch):
+			// A per-block block, or a batch-interior block whose BAL-driven root
+			// compute-ahead deferred on a mismatch: either way its own root must be
+			// checked here rather than folded into a later boundary block, where a
+			// passing check would hide the mismatch. A seed violation recorded at the
+			// seal (P2b) still outranks the wrong root this surfaces.
 			if cc.lastComputedBlock == 0 && r.isPartial {
 				// First block resumed mid-block: compute (as serial does) to save
 				// trie state without checking the root.
@@ -651,7 +667,40 @@ func (cc *commitmentCalculator) maybeComputeAhead(ctx context.Context, n uint64)
 // per-tx result stream. The root is verified against the block header's stateRoot —
 // a mismatch fails the block. The touched-key set comes wholly from the BAL, never
 // from the cross-block incremental accumulator.
+// balDrivenRoot computes block pb's commitment root wholly from its BAL, with no
+// opinion on the header. It returns the root and an optional own-changeset flush, or
+// ambiguous=true when the base state cannot be resolved from the BAL alone (the caller
+// must fall back to incremental). The header cross-check and publish are the caller's.
+func (cc *commitmentCalculator) balDrivenRoot(ctx context.Context, req *blockRequest, target commitTarget) (rh []byte, flushOwn func() error, ambiguous bool, err error) {
+	vm := state.NewVersionMap(req.bal)
+	vm.SetBaseTxNum(req.firstTxNum)
+	eip161Enabled := req.blockNum != 0 && cc.chainConfig.IsEIP161Enabled(req.blockNum)
+	isAura := cc.chainConfig.Aura != nil
+	base := newMemoAccountReader(cc.asOfReader.dr.StateReaderAt(req.firstTxNum))
+	if ambiguous, err := vm.HasAmbiguousBaseAccount(eip161Enabled, isAura, base); err != nil {
+		return nil, nil, false, fmt.Errorf("BAL-driven compute-ahead block %d: base read: %w", req.blockNum, err)
+	} else if ambiguous {
+		return nil, nil, true, nil
+	}
+	if err := vm.SeedEmptyRemovals(eip161Enabled, isAura, base); err != nil {
+		return nil, nil, false, fmt.Errorf("BAL-driven compute-ahead block %d: %w", req.blockNum, err)
+	}
+	// A block straddling an unfrozen step edge must checkpoint at that edge, else
+	// the step's commitment .kv lags its account/storage .kv. The per-tx BAL lets
+	// compute-ahead do this mid-block.
+	after, err := cc.checkpointStepsFromBAL(ctx, req, vm, base)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	rh, flushOwn, err = cc.computeRootFromBAL(ctx, req, vm, base, after, math.MaxUint32, target)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("BAL-driven compute-ahead block %d: %w", req.blockNum, err)
+	}
+	return rh, flushOwn, false, nil
+}
+
 func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pendingBlock) {
+	computeAheadAttempts.Add(1)
 	req := pb.req
 	br := &blockResult{
 		BlockNum:  req.blockNum,
@@ -664,38 +713,27 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 		cc.dropPendingUpdate(req.blockNum)
 		cc.fail(ctx, br, err)
 	}
-	vm := state.NewVersionMap(req.bal)
-	vm.SetBaseTxNum(req.firstTxNum)
-	eip161Enabled := req.blockNum != 0 && cc.chainConfig.IsEIP161Enabled(req.blockNum)
-	isAura := cc.chainConfig.Aura != nil
-	base := newMemoAccountReader(cc.asOfReader.dr.StateReaderAt(req.firstTxNum))
-	if ambiguous, err := vm.HasAmbiguousBaseAccount(eip161Enabled, isAura, base); err != nil {
-		fail(fmt.Errorf("BAL-driven compute-ahead block %d: base read: %w", req.blockNum, err))
-		return
-	} else if ambiguous {
-		pb.mode = calcModeIncremental
-		return
-	}
-	if err := vm.SeedEmptyRemovals(eip161Enabled, isAura, base); err != nil {
-		fail(fmt.Errorf("BAL-driven compute-ahead block %d: %w", req.blockNum, err))
-		return
-	}
-	// A block straddling an unfrozen step edge must checkpoint at that edge, else
-	// the step's commitment .kv lags its account/storage .kv. The per-tx BAL lets
-	// compute-ahead do this mid-block.
-	after, err := cc.checkpointStepsFromBAL(ctx, req, vm, base)
+	rh, flushOwn, ambiguous, err := cc.balDrivenRoot(ctx, req, targetOf(br))
 	if err != nil {
 		fail(err)
 		return
 	}
-	rh, flushOwn, err := cc.computeRootFromBAL(ctx, req, vm, base, after, math.MaxUint32, targetOf(br))
-	if err != nil {
-		fail(fmt.Errorf("BAL-driven compute-ahead block %d: %w", req.blockNum, err))
+	if ambiguous {
+		pb.mode = calcModeIncremental
 		return
 	}
 	if !bytes.Equal(rh, req.stateRoot[:]) {
-		fail(fmt.Errorf("%w: BAL-driven block %d root %x expected %x",
-			ErrWrongTrieRoot, req.blockNum, rh, req.stateRoot))
+		// The BAL-driven root disagrees with the header, but compute-ahead has no
+		// execution-derived root and so cannot tell a wrong BAL from a wrong header
+		// root. Discard the compute-ahead work and fall back to incremental validation,
+		// which classifies with the precedence-correct error: the incremental root
+		// check reports a wrong trie root, and bal.Process reports a block-access-list
+		// mismatch once execution's finalizing flush lands. Flag the mismatch so the
+		// block's own root is still checked even as a folded interior batch block,
+		// rather than hidden by a later boundary block's passing check.
+		cc.doms.GetCommitmentContext().ResetPendingUpdates()
+		pb.mode = calcModeIncremental
+		pb.rootMismatch = true
 		return
 	}
 	if flushOwn != nil {
@@ -788,7 +826,6 @@ func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blo
 // compute(). Used by BAL compute-ahead, which supplies its own BAL-folded updates
 // buffer rather than compute()'s shared one.
 func (cc *commitmentCalculator) computeRootFromUpdates(ctx context.Context, t commitTarget, updates *commitment.Updates, reader *asOfStateReader) ([]byte, func() error, error) {
-	cc.finishPrefetch()
 	sdCtx := cc.doms.GetCommitmentContext()
 	if cc.branchPrefetch != nil {
 		sdCtx.SetFeed(&cc.feed.Feed)
@@ -809,7 +846,6 @@ func (cc *commitmentCalculator) computeRootFromUpdates(ctx context.Context, t co
 // incremental root. BALShadowCompute only.
 func (cc *commitmentCalculator) shadowCrossCheck(ctx context.Context, r *blockResult) {
 	balRoot := cc.balRoots[r.BlockNum]
-	cc.finishPrefetch()
 	// Recompute block r the raw-view way (emitTouched over the version map) to
 	// cross-check against the BAL-driven root.
 	cc.asOfReader.txNum = r.lastTxNum + 1
@@ -927,20 +963,10 @@ func (cc *commitmentCalculator) prefetchKey(ctx context.Context, plainKey []byte
 	cc.prefetch.WarmKey(commitment.KeyToHexNibbleHash(plainKey), 0, 0)
 }
 
-func (cc *commitmentCalculator) finishPrefetch() {
-	if cc.prefetch == nil {
-		return
-	}
-	_ = cc.prefetch.WaitBufferFree(0)
-	cc.prefetch.CloseAndWait()
-	cc.prefetch = nil
-}
-
 // compute is the shared prologue/compute/footer for every calculator commitment
 // path; the per-call differences live in m.
 
 func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m computeMode) {
-	cc.finishPrefetch()
 	if cc.computeErr != nil {
 		if m.midBlock {
 			cc.clearFoldedKeys()
