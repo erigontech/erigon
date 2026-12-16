@@ -32,6 +32,10 @@ import (
 // ProtocolCommit is the eez-core-protocol revision the vendored vectors pin.
 const ProtocolCommit = "855fe0602484750861b4c31502a1a91355d33ed6"
 
+// RollupXCommit is the eez-rollupX revision whose follower rules the
+// rollupX rule set implements.
+const RollupXCommit = "8ca0bf23461123dbf15a6e6b929249bfe71f7e7a"
+
 // Dir returns the absolute path of eez/testdata.
 func Dir() string {
 	_, file, _, ok := runtime.Caller(0)
