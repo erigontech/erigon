@@ -353,3 +353,7 @@ func (ht *HistoryRoTx) checkValueAccessorOfFile(ctx context.Context, efItem visi
 	}
 	return nil
 }
+
+func (at *AggregatorRoTx) IntegrityAccessorSalt(ctx context.Context, failFast bool) error {
+	return nil
+}
