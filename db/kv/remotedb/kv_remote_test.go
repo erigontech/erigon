@@ -20,9 +20,11 @@ import (
 	"context"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -253,4 +255,17 @@ func TestIndexJoinFallsBackToClientSideJoin(t *testing.T) {
 	txNums, err := stream.ToArrayU64(it)
 	require.NoError(t, err)
 	require.Equal(t, []uint64{5, 8}, txNums)
+}
+
+func TestBeginRoNonBlockingAtReadTxLimit(t *testing.T) {
+	db, err := NewRemote(gointerfaces.Version{}, log.New(), remoteproto.NewMockKVClient(gomock.NewController(t))).Open()
+	require.NoError(t, err)
+	t.Cleanup(db.Close)
+	db.roTxsLimiter = semaphore.NewWeighted(1)
+	require.True(t, db.roTxsLimiter.TryAcquire(1))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	_, err = db.BeginRo(kv.WithNonBlockingAcquire(ctx)) //nolint:gocritic // the limiter refuses the tx.
+	require.ErrorIs(t, err, kv.ErrReadTxLimitExceeded)
 }
