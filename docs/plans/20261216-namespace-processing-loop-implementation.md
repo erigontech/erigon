@@ -404,6 +404,17 @@ now, and unpickable later if they start fused.
 - **Remap transport.** §4 of the spec specifies the request; nothing here
   implements it. Local regeneration covers every case the unwind needs.
 
+- **A mid-block resume cannot validate the straddling block's access list.**
+  Blocking the soak this plan is verified by, so it is named here rather than
+  worked around. A minimal-prune node resumes at a step frontier, which is
+  txNum-aligned and so lands inside a block, and from Amsterdam on
+  `exec3_parallel.go` requires that block's prefix history before execution may
+  start. A minimal-prune node holds no history below its frontier, and nothing
+  can supply it: offering it is what minimal prune means not doing, and
+  step-aligned files cannot be block-aligned. The guard is upstream's and is
+  deliberately tested, so whether the one straddling block may go unjudged is
+  upstream's call, not this plan's.
+
 ## Not in scope
 
 - Commitment v3 update pass — axis unspecified, ask first.
