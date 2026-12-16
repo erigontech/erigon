@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -242,8 +243,12 @@ func TestVerifyPayloadAttestationBatchMatchesSinglePath(t *testing.T) {
 	realVerifyMultipleSignatures := blsVerifyMultipleSignatures
 	firstBatchSize := make(chan int, 1)
 	var recordFirstBatch sync.Once
+	ours := make(map[string]bool, count)
 	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, []bls.Signature, error) {
-		recordFirstBatch.Do(func() { firstBatchSize <- len(signatures) })
+		// A verifier left running by an earlier test can call this hook too: count only batches with this test's entries.
+		if slices.ContainsFunc(signatures, func(s []byte) bool { return ours[string(s)] }) {
+			recordFirstBatch.Do(func() { firstBatchSize <- len(signatures) })
+		}
 		return realVerifyMultipleSignatures(signatures, signRoots, pks)
 	}
 
@@ -280,6 +285,7 @@ func TestVerifyPayloadAttestationBatchMatchesSinglePath(t *testing.T) {
 			signature[0] = 0xc0
 			signature[len(signature)-1] = 1
 		}
+		ours[string(signature)] = true
 		valid, _ := bls.VerifyAggregate(signature, signingRoot, [][]byte{publicKey})
 		expectedValid = append(expectedValid, valid)
 		entries = append(entries, &AggregateVerificationData{
@@ -290,39 +296,47 @@ func TestVerifyPayloadAttestationBatchMatchesSinglePath(t *testing.T) {
 		})
 	}
 
-	verifier := NewBatchSignatureVerifier(t.Context(), nil)
-	results := make([]chan error, count)
-	for i := range entries {
-		results[i] = make(chan error, 1)
-		go func() {
-			results[i] <- verifier.VerifyPayloadAttestation(t.Context(), entries[i])
+	// Fake time: the 20 ms flush tick cannot fire while the queued entries are drained.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() {
+			cancel()
+			synctest.Wait()
 		}()
-	}
-	waitForQueuedVerification(t, verifier.payloadAttestationVerify, count)
-	verifier.Start()
+		verifier := NewBatchSignatureVerifier(ctx, nil)
+		results := make([]chan error, count)
+		for i := range entries {
+			results[i] = make(chan error, 1)
+			go func() {
+				results[i] <- verifier.VerifyPayloadAttestation(t.Context(), entries[i])
+			}()
+		}
+		waitForQueuedVerification(t, verifier.payloadAttestationVerify, count)
+		verifier.Start()
 
-	deadline := time.NewTimer(5 * time.Second)
-	defer deadline.Stop()
-	for i := range entries {
-		var err error
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		for i := range entries {
+			var err error
+			select {
+			case err = <-results[i]:
+			case <-deadline.C:
+				t.Fatalf("timed out waiting for payload attestation result %d", i)
+			}
+			if expectedValid[i] {
+				require.NoError(t, err, "entry %d", i)
+				continue
+			}
+			require.Error(t, err, "entry %d", i)
+			require.NotErrorIs(t, err, ErrIgnore, "entry %d", i)
+		}
 		select {
-		case err = <-results[i]:
+		case size := <-firstBatchSize:
+			require.Equal(t, count, size)
 		case <-deadline.C:
-			t.Fatalf("timed out waiting for payload attestation result %d", i)
+			t.Fatal("timed out waiting for first payload attestation batch size")
 		}
-		if expectedValid[i] {
-			require.NoError(t, err, "entry %d", i)
-			continue
-		}
-		require.Error(t, err, "entry %d", i)
-		require.NotErrorIs(t, err, ErrIgnore, "entry %d", i)
-	}
-	select {
-	case size := <-firstBatchSize:
-		require.Equal(t, count, size)
-	case <-deadline.C:
-		t.Fatal("timed out waiting for first payload attestation batch size")
-	}
+	})
 }
 
 func TestBatchSignatureVerifierUsesPayloadAttestationFlushInterval(t *testing.T) {
