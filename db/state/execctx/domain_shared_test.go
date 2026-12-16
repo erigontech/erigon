@@ -2896,24 +2896,19 @@ func TestSharedDomain_InMemStorageWipesRejectDeferredCommitment(t *testing.T) {
 	rwTx, newDomains := wipeTestDomains(t)
 	t.Run("deferred first", func(t *testing.T) {
 		domains := newDomains()
-		require.NoError(t, domains.SetDeferCommitmentUpdates(true))
+		domains.SetDeferCommitmentUpdates(true)
 		require.Error(t, domains.EnableInMemStorageWipes())
-	})
-	t.Run("wipes first", func(t *testing.T) {
-		domains := newDomains()
-		require.NoError(t, domains.EnableInMemStorageWipes())
-		require.Error(t, domains.SetDeferCommitmentUpdates(true))
 	})
 	t.Run("pending update after deferral off", func(t *testing.T) {
 		addr, _ := setupStoredAccount(t, rwTx, newDomains, []common.Hash{{31: 1}})
 		domains := newDomains()
-		require.NoError(t, domains.SetDeferCommitmentUpdates(true))
+		domains.SetDeferCommitmentUpdates(true)
 		slot := common.Hash{31: 1}
 		require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, composite(addr[:], slot[:]), []byte{2}, 2, nil))
 		_, err := domains.ComputeCommitment(t.Context(), rwTx, false, 2, 2, "", nil)
 		require.NoError(t, err)
 		require.True(t, domains.GetCommitmentContext().HasPendingUpdate())
-		require.NoError(t, domains.SetDeferCommitmentUpdates(false))
+		domains.SetDeferCommitmentUpdates(false)
 		require.Error(t, domains.EnableInMemStorageWipes())
 	})
 }

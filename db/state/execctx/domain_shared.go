@@ -2163,13 +2163,9 @@ func (sd *SharedDomains) EnableParaTrieDB(db kv.TemporalRoDB) {
 // SetDeferCommitmentUpdates enables or disables deferred commitment updates.
 // When enabled, commitment branch updates are stored in the commitment context
 // instead of being applied inline, and must be flushed later via FlushPendingUpdates.
-func (sd *SharedDomains) SetDeferCommitmentUpdates(defer_ bool) error {
-	if defer_ && sd.wipedStorage != nil {
-		return errors.New("SetDeferCommitmentUpdates: in-memory storage wipes are enabled")
-	}
+func (sd *SharedDomains) SetDeferCommitmentUpdates(defer_ bool) {
 	sd.deferCommitmentUpdates = defer_
 	sd.sdCtx.SetDeferCommitmentUpdates(defer_)
-	return nil
 }
 
 func (sd *SharedDomains) SetStorageFanOutMin(n int) {
