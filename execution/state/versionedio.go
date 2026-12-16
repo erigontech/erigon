@@ -1142,17 +1142,6 @@ func (ws *WriteSet) AccountValuesRecord(addr accounts.Address) (*accounts.Accoun
 	return vw.Val.toAccount(), true
 }
 
-// AccountValuesLifecycle returns the selfDestruct and createContract facts on addr's single
-// ValuesPath write and the version carrying them, and whether that write exists, for callers
-// outside this package that cannot name the folded cell value.
-func (ws *WriteSet) AccountValuesLifecycle(addr accounts.Address) (selfDestruct, createContract bool, version Version, ok bool) {
-	vw, ok := ws.accountValues[addr]
-	if !ok {
-		return false, false, Version{}, false
-	}
-	return vw.Val.selfDestruct, vw.Val.createContract, vw.Version, true
-}
-
 // NewAccountValuesWrite builds a ValuesPath write carrying the account record, for
 // callers outside this package that cannot name the folded cell value. The lifecycle
 // facts carried alongside the record default off.

@@ -715,7 +715,7 @@ func (vm *VersionMap) hasNoCells(addr accounts.Address, path AccountPath) bool {
 	if e == nil {
 		return true
 	}
-	if hasLifecycleCells(e) || e.AccountValues.Len() > 0 {
+	if e.AccountValues.Len() > 0 {
 		return false
 	}
 	switch path {
