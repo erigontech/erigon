@@ -1873,6 +1873,10 @@ func TestSimulateV1HistoricalBaseStateOverrideClearsBaseStorage(t *testing.T) {
 // touched keys of the overridden account bounded by its base storage, and the state roots
 // follow a chain that clears the same storage.
 func TestSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded(t *testing.T) {
+	runCommitmentV3Tests(t, testSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded)
+}
+
+func testSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded(t *testing.T, v3 bool) {
 	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	require.NoError(t, err)
 	bank := crypto.PubkeyToAddress(bankKey.PublicKey)
@@ -1943,11 +1947,11 @@ func TestSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded(t *tes
 	require.NoError(t, err)
 	headers, err := sim.makeHeaders(blocks)
 	require.NoError(t, err)
-	sharedDomains, err := newSnapshotCommitmentDomains(ctx, tx, api.logger)
+	sharedDomains, err := newSimulationDomains(ctx, tx, api.logger)
 	require.NoError(t, err)
 	defer sharedDomains.Close()
-	sharedDomains.SetDeferCommitmentUpdates(false)
 
+	storedSlot := dbutils.GenerateStoragePlainKey(cleared, common.Hash{})
 	parent := sim.base
 	blockHashOverrides := ethapi.BlockHashOverrides{}
 	for i := range blocks {
@@ -1955,7 +1959,13 @@ func TestSimulateV1HistoricalRepeatedStateOverrideKeepsTouchedKeysBounded(t *tes
 		require.NoError(t, err)
 		require.Equal(t, wants[i].Root(), result.StateRoot, "block %d", wants[i].NumberU64())
 		touched := len(sim.touchedKeys[accounts.InternAddress(cleared)])
-		require.Equal(t, 3, touched, "touched keys after block %d: the base slots only", wants[i].NumberU64())
+		if v3 {
+			require.Zero(t, touched, "touched keys after block %d: the commitment drops the storage subtree", wants[i].NumberU64())
+		} else {
+			require.Equal(t, 3, touched, "touched keys after block %d: the base slots only", wants[i].NumberU64())
+		}
+		_, _, slotInMem := sharedDomains.GetMemBatch().GetLatest(kv.StorageDomain, storedSlot)
+		require.Equal(t, !v3, slotInMem, "the removal writes a tombstone for a stored slot only without commitment v3")
 		blockHashOverrides[current.NumberU64()] = current.Hash()
 		headers[i] = current.Header()
 		parent = current.Header()

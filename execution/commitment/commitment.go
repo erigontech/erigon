@@ -730,6 +730,18 @@ func (t *Updates) Untouch(plainKey string) bool {
 	return ok
 }
 
+// UntouchStorage removes the pending storage keys for which drop returns true.
+func (t *Updates) UntouchStorage(drop func(plainKey string) bool) {
+	if t.mode != ModeCollect {
+		return
+	}
+	for k := range t.treeIdx {
+		if len(k) == length.Addr+length.Hash && drop(k) {
+			delete(t.treeIdx, k)
+		}
+	}
+}
+
 func (t *Updates) UntouchAll() []string {
 	if t.mode != ModeCollect {
 		return nil
