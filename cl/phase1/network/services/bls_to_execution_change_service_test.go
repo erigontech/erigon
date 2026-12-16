@@ -415,7 +415,7 @@ func TestBlsToExecutionChangeOfASeenValidatorIsIgnoredAfterManyOtherChanges(t *t
 
 	require.NoError(t, service.ProcessMessage(context.Background(), nil, first))
 	for i := range uint64(16_384) {
-		require.NoError(t, service.claimChange(validatorIndex+1+i))
+		require.NoError(t, service.seen.claimOrErrIgnore(validatorIndex+1+i))
 	}
 	require.Eventually(t, func() bool {
 		return testCtx.operationsPool.BLSToExecutionChangesPool.Has(first.SignedBLSToExecutionChange.Signature)

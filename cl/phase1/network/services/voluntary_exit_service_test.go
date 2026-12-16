@@ -762,7 +762,7 @@ func (t *voluntaryExitTestSuite) TestExitOfASeenValidatorIsIgnoredAfterManyOther
 
 	t.Require().NoError(service.ProcessMessage(context.Background(), nil, exitAt(1)))
 	for i := range uint64(16_384) {
-		t.Require().NoError(service.claimExit(validatorIndex + 1 + i))
+		t.Require().NoError(service.seen.claimOrErrIgnore(validatorIndex + 1 + i))
 	}
 	t.Require().Eventually(func() bool { return t.operationsPool.VoluntaryExitsPool.Has(validatorIndex) }, 5*time.Second, time.Millisecond)
 	t.Require().True(t.operationsPool.VoluntaryExitsPool.DeleteIfExist(validatorIndex))

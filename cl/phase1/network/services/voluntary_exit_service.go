@@ -201,10 +201,7 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 		Pks:         [][]byte{pk[:]},
 		SendingPeer: msg.Receiver,
 		Claim: func() error {
-			if !s.seen.claim(voluntaryExit.ValidatorIndex) {
-				return ErrIgnore
-			}
-			return nil
+			return s.seen.claimOrErrIgnore(voluntaryExit.ValidatorIndex)
 		},
 	}
 

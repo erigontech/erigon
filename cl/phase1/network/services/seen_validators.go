@@ -16,33 +16,28 @@
 
 package services
 
-import (
-	"slices"
-	"sync"
-)
+import "sync"
 
 type seenValidators struct {
 	mu   sync.RWMutex
-	bits []uint64
+	bits bitset
 }
 
 func (s *seenValidators) contains(index uint64) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	word := index / 64
-	return word < uint64(len(s.bits)) && s.bits[word]&(1<<(index%64)) != 0
+	return s.bits.contains(index)
 }
 
 func (s *seenValidators) claim(index uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	word, mask := index/64, uint64(1)<<(index%64)
-	if word >= uint64(len(s.bits)) {
-		s.bits = slices.Grow(s.bits, int(word)+1-len(s.bits))[:word+1]
+	return s.bits.claim(index)
+}
+
+func (s *seenValidators) claimOrErrIgnore(index uint64) error {
+	if !s.claim(index) {
+		return ErrIgnore
 	}
-	if s.bits[word]&mask != 0 {
-		return false
-	}
-	s.bits[word] |= mask
-	return true
+	return nil
 }

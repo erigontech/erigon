@@ -161,7 +161,7 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 		Pks:         [][]byte{change.From[:]},
 		SendingPeer: msg.Receiver,
 		Claim: func() error {
-			return s.claimChange(change.ValidatorIndex)
+			return s.seen.claimOrErrIgnore(change.ValidatorIndex)
 		},
 	}
 	store := func() bool { return s.storeVerifiedChange(msg.SignedBLSToExecutionChange) }
@@ -170,13 +170,6 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 	}
 	aggregateVerificationData.F = func() { store() }
 	return s.batchSignatureVerifier.VerifyBlsToExecutionChange(ctx, aggregateVerificationData)
-}
-
-func (s *blsToExecutionChangeService) claimChange(index uint64) error {
-	if !s.seen.claim(index) {
-		return ErrIgnore
-	}
-	return nil
 }
 
 func (s *blsToExecutionChangeService) storeVerifiedChange(change *cltypes.SignedBLSToExecutionChange) bool {
