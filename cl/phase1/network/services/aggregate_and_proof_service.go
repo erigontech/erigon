@@ -85,18 +85,16 @@ type seenAggregateData struct {
 	committee uint64
 }
 
-type aggregateBits struct {
-	data seenAggregateData
-	bits []byte
-}
-
 func newSeenAggregators(epochs uint64) *seenAggregators {
 	return &seenAggregators{byEpoch: make(map[uint64]seenAggregatorEpoch), epochs: epochs}
 }
 
-func (s *seenAggregators) coveredLocked(epoch uint64, aggregate aggregateBits) bool {
-	return slices.ContainsFunc(s.byEpoch[epoch].bits[aggregate.data], func(seen []byte) bool {
-		return utils.IsNonStrictSupersetBitlist(seen, aggregate.bits)
+func (s *seenAggregators) coveredLocked(epoch uint64, data seenAggregateData, bits []byte) bool {
+	if utils.BitsOnCount(bits) <= 1 {
+		return false
+	}
+	return slices.ContainsFunc(s.byEpoch[epoch].bits[data], func(seen []byte) bool {
+		return utils.IsNonStrictSupersetBitlist(seen, bits)
 	})
 }
 
@@ -104,28 +102,30 @@ func (s *seenAggregators) expired(epoch uint64) bool {
 	return s.maxEpoch >= s.epochs && epoch <= s.maxEpoch-s.epochs
 }
 
-// lookup returns the root recorded for the aggregator and epoch, or else whether recorded bits cover the aggregate.
-func (s *seenAggregators) lookup(key seenAggregateIndex, aggregate aggregateBits) (common.Hash, bool, bool) {
+func (s *seenAggregators) lookup(key seenAggregateIndex, data seenAggregateData, bits []byte, immediate bool, aggregateRoot common.Hash) (common.Hash, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if root, ok := s.byEpoch[key.epoch].roots[key.index]; ok {
-		return root, true, false
+		return root, seenAggregatorError(immediate, root, aggregateRoot)
 	}
-	return common.Hash{}, false, s.coveredLocked(key.epoch, aggregate)
+	if s.coveredLocked(key.epoch, data, bits) {
+		return common.Hash{}, fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateAlreadyCovered)
+	}
+	return common.Hash{}, nil
 }
 
 // add records the root and bits unless the epoch expired, the aggregator already has one for it or recorded bits cover them.
-func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash, aggregate aggregateBits) (common.Hash, bool, bool) {
+func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash, data seenAggregateData, bits []byte, immediate bool) (common.Hash, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.expired(key.epoch) {
-		return common.Hash{}, false, false
+		return common.Hash{}, seenAggregatorError(immediate, common.Hash{}, root)
 	}
 	if seen, ok := s.byEpoch[key.epoch].roots[key.index]; ok {
-		return seen, false, false
+		return seen, seenAggregatorError(immediate, seen, root)
 	}
-	if s.coveredLocked(key.epoch, aggregate) {
-		return common.Hash{}, true, false
+	if s.coveredLocked(key.epoch, data, bits) {
+		return common.Hash{}, fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateAlreadyCovered)
 	}
 	if key.epoch > s.maxEpoch {
 		s.maxEpoch = key.epoch
@@ -141,8 +141,8 @@ func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash, aggregat
 		s.byEpoch[key.epoch] = entry
 	}
 	entry.roots[key.index] = root
-	entry.bits[aggregate.data] = append(entry.bits[aggregate.data], aggregate.bits)
-	return root, false, true
+	entry.bits[data] = append(entry.bits[data], bytes.Clone(bits))
+	return root, nil
 }
 
 type aggregateAndProofServiceImpl struct {
@@ -214,7 +214,7 @@ func (a *aggregateAndProofServiceImpl) DecodeGossipMessage(pid peer.ID, data []b
 	return obj, nil
 }
 
-func (a *aggregateAndProofServiceImpl) checkSeenAggregator(aggregateAndProof *SignedAggregateAndProofForGossip, bits aggregateBits) (seenAggregateIndex, common.Hash, error) {
+func (a *aggregateAndProofServiceImpl) checkSeenAggregator(aggregateAndProof *SignedAggregateAndProofForGossip, data seenAggregateData, bits []byte) (seenAggregateIndex, common.Hash, error) {
 	signedAggregate := aggregateAndProof.SignedAggregateAndProof
 	seenIndex := seenAggregateIndex{
 		epoch: signedAggregate.Message.Aggregate.Data.Target.Epoch,
@@ -228,14 +228,8 @@ func (a *aggregateAndProofServiceImpl) checkSeenAggregator(aggregateAndProof *Si
 		}
 		aggregateRoot = root
 	}
-	seenRoot, seen, covered := a.seenAggreatorIndexes.lookup(seenIndex, bits)
-	if seen {
-		return seenIndex, aggregateRoot, seenAggregatorError(aggregateAndProof.ImmediateProcess, seenRoot, aggregateRoot)
-	}
-	if covered {
-		return seenIndex, aggregateRoot, fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateAlreadyCovered)
-	}
-	return seenIndex, aggregateRoot, nil
+	_, err := a.seenAggreatorIndexes.lookup(seenIndex, data, bits, aggregateAndProof.ImmediateProcess, aggregateRoot)
+	return seenIndex, aggregateRoot, err
 }
 
 func seenAggregatorError(immediate bool, seenRoot, root common.Hash) error {
@@ -340,12 +334,10 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	if err != nil {
 		return err
 	}
-	bits := aggregateBits{
-		data: seenAggregateData{root: dataRoot, committee: committeeIndex},
-		bits: bytes.Clone(aggregate.AggregationBits.Bytes()),
-	}
+	seenData := seenAggregateData{root: dataRoot, committee: committeeIndex}
+	bits := aggregate.AggregationBits.Bytes()
 	// [IGNORE] The aggregate is the first valid aggregate received for the aggregator with index aggregate_and_proof.aggregator_index for the epoch aggregate.data.target.epoch
-	seenIndex, aggregateRoot, err := a.checkSeenAggregator(aggregateAndProof, bits)
+	seenIndex, aggregateRoot, err := a.checkSeenAggregator(aggregateAndProof, seenData, bits)
 	if err != nil {
 		return err
 	}
@@ -479,14 +471,8 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		}
 	}
 	aggregateVerificationData.Claim = func() error {
-		seenRoot, covered, added := a.seenAggreatorIndexes.add(seenIndex, aggregateRoot, bits)
-		if covered {
-			return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateAlreadyCovered)
-		}
-		if !added {
-			return seenAggregatorError(aggregateAndProof.ImmediateProcess, seenRoot, aggregateRoot)
-		}
-		return nil
+		_, err := a.seenAggreatorIndexes.add(seenIndex, aggregateRoot, seenData, bits, aggregateAndProof.ImmediateProcess)
+		return err
 	}
 	// for this specific request, collect data for potential peer banning or gossip publishing
 	aggregateVerificationData.SendingPeer = aggregateAndProof.Receiver
