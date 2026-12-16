@@ -604,7 +604,7 @@ func TestFrameNonceKeysJSON(t *testing.T) {
 
 func TestFrameTransactionJSON(t *testing.T) {
 	t.Parallel()
-	input := []byte(`{"type":"0x6","chainId":"0x1","nonce":"0x7","sender":"0x0000000000000000000000000000000000001234","frames":[{"mode":"0x1","flags":"0x3","target":null,"gasLimit":"0x64","stateGasLimit":"0x0","value":"0x0","data":"0x0102"},{"mode":"0x2","flags":"0x0","target":null,"gasLimit":"0x64","stateGasLimit":"0x0","value":"0x0","data":"0x0304"}],"maxPriorityFeePerGas":"0x2","maxFee":"0x14","blobVersionedHashes":[]}`)
+	input := []byte(`{"type":"0x6","chainId":"0x1","nonce":"0x7","sender":"0x0000000000000000000000000000000000001234","frames":[{"mode":"0x1","flags":"0x3","target":null,"executionGas":"0x64","stateGas":"0x0","value":"0x0","data":"0x0102"},{"mode":"0x2","flags":"0x0","target":null,"executionGas":"0x64","stateGas":"0x0","value":"0x0","data":"0x0304"}],"maxPriorityFeePerGas":"0x2","maxFee":"0x14","blobVersionedHashes":[]}`)
 	tx, err := UnmarshalTransactionFromJSON(input)
 	require.NoError(t, err)
 	require.Equal(t, uint64(7), tx.GetNonce())

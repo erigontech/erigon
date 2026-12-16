@@ -62,6 +62,26 @@ func TestFrameJSONMatchesMarshal(t *testing.T) {
 	}
 }
 
+func TestFrameJSONFieldNames(t *testing.T) {
+	t.Parallel()
+	target := common.Address{1}
+	frame := Frame{Mode: FrameSender, Target: &target, Limits: mdgas.MdGas{Execution: 100, State: 200}, Value: *uint256.NewInt(3), Data: []byte{4}}
+	data, err := json.Marshal(frame)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"mode":"0x2","flags":"0x0","target":"0x0100000000000000000000000000000000000000","executionGas":"0x64","stateGas":"0xc8","value":"0x3","data":"0x04"}`, string(data))
+	var decodedFrame Frame
+	require.NoError(t, json.Unmarshal(data, &decodedFrame))
+	require.Equal(t, frame, decodedFrame)
+
+	receipt := FrameReceipt{Status: ReceiptStatusSuccessful, GasUsed: mdgas.MdGas{Execution: 100, State: 200}, Logs: Logs{}}
+	data, err = json.Marshal(receipt)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"status":"0x1","gasUsed":"0x12c","executionGasUsed":"0x64","stateGasUsed":"0xc8","logs":[]}`, string(data))
+	var decodedReceipt FrameReceipt
+	require.NoError(t, json.Unmarshal(data, &decodedReceipt))
+	require.Equal(t, receipt, decodedReceipt)
+}
+
 func TestFrameJSONStreamsLargeArrays(t *testing.T) {
 	t.Parallel()
 	frames := make(Frames, 64)

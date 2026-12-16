@@ -33,24 +33,24 @@ import (
 
 // Preserve a null target. Replacing it with the sender would change the signing hash.
 type frameJSON struct {
-	Mode          hexutil.Uint64  `json:"mode"`
-	Flags         hexutil.Uint64  `json:"flags"`
-	Target        *common.Address `json:"target"`
-	GasLimit      hexutil.Uint64  `json:"gasLimit"`
-	StateGasLimit hexutil.Uint64  `json:"stateGasLimit"`
-	Value         hexutil.U256    `json:"value"`
-	Data          hexutil.Bytes   `json:"data"`
+	Mode         hexutil.Uint64  `json:"mode"`
+	Flags        hexutil.Uint64  `json:"flags"`
+	Target       *common.Address `json:"target"`
+	ExecutionGas hexutil.Uint64  `json:"executionGas"`
+	StateGas     hexutil.Uint64  `json:"stateGas"`
+	Value        hexutil.U256    `json:"value"`
+	Data         hexutil.Bytes   `json:"data"`
 }
 
 func (frame Frame) MarshalJSON() ([]byte, error) {
 	return json.Marshal(frameJSON{
-		Mode:          hexutil.Uint64(frame.Mode),
-		Flags:         hexutil.Uint64(frame.Flags),
-		Target:        frame.Target,
-		GasLimit:      hexutil.Uint64(frame.Limits.Execution),
-		StateGasLimit: hexutil.Uint64(frame.Limits.State),
-		Value:         hexutil.U256(frame.Value),
-		Data:          frame.Data,
+		Mode:         hexutil.Uint64(frame.Mode),
+		Flags:        hexutil.Uint64(frame.Flags),
+		Target:       frame.Target,
+		ExecutionGas: hexutil.Uint64(frame.Limits.Execution),
+		StateGas:     hexutil.Uint64(frame.Limits.State),
+		Value:        hexutil.U256(frame.Value),
+		Data:         frame.Data,
 	})
 }
 
@@ -67,8 +67,8 @@ func (frame *Frame) UnmarshalJSON(input []byte) error {
 		Flags:  uint8(dec.Flags),
 		Target: dec.Target,
 		Limits: mdgas.MdGas{
-			Execution: uint64(dec.GasLimit),
-			State:     uint64(dec.StateGasLimit),
+			Execution: uint64(dec.ExecutionGas),
+			State:     uint64(dec.StateGas),
 		},
 		Value: uint256.Int(dec.Value),
 		Data:  dec.Data,
@@ -184,8 +184,8 @@ func writeFrameElem(s *jsonstream.Stream, frame *Frame) {
 	} else {
 		ethjson.Data(s, "target", frame.Target[:])
 	}
-	ethjson.Quantity(s, "gasLimit", frame.Limits.Execution)
-	ethjson.Quantity(s, "stateGasLimit", frame.Limits.State)
+	ethjson.Quantity(s, "executionGas", frame.Limits.Execution)
+	ethjson.Quantity(s, "stateGas", frame.Limits.State)
 	ethjson.Quantity256(s, "value", &frame.Value)
 	ethjson.Data(s, "data", frame.Data)
 	s.WriteObjectEnd()
