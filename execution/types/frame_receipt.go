@@ -18,6 +18,7 @@ package types
 
 import (
 	"encoding/json"
+	"errors"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -109,7 +110,11 @@ func (r *FrameReceipt) UnmarshalJSON(input []byte) error {
 	if err := json.Unmarshal(input, &dec); err != nil {
 		return err
 	}
-	*r = FrameReceipt{uint64(dec.Status), mdgas.MdGas{Execution: uint64(dec.ExecutionGasUsed), State: uint64(dec.StateGasUsed)}, dec.Logs}
+	gasUsed := mdgas.MdGas{Execution: uint64(dec.ExecutionGasUsed), State: uint64(dec.StateGasUsed)}
+	if uint64(dec.GasUsed) != gasUsed.Total() {
+		return errors.New("frame receipt gasUsed is not executionGasUsed + stateGasUsed")
+	}
+	*r = FrameReceipt{uint64(dec.Status), gasUsed, dec.Logs}
 	return nil
 }
 

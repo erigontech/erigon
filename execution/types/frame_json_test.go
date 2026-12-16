@@ -35,7 +35,7 @@ func TestFrameJSONMatchesMarshal(t *testing.T) {
 	t.Parallel()
 	target := common.Address{1}
 	maxValue := *new(uint256.Int).SetAllOne()
-	limits := mdgas.MdGas{Execution: math.MaxUint64, State: math.MaxUint64}
+	limits := mdgas.MdGas{Execution: math.MaxUint64, State: math.MaxUint64 - 1}
 	timestamp := hexutil.Uint64(42)
 	for name, value := range map[string]jsonstream.Marshaler{
 		"nil frames":     Frames(nil),
@@ -80,6 +80,30 @@ func TestFrameJSONFieldNames(t *testing.T) {
 	var decodedReceipt FrameReceipt
 	require.NoError(t, json.Unmarshal(data, &decodedReceipt))
 	require.Equal(t, receipt, decodedReceipt)
+}
+
+func TestFrameJSONRejectsMissingGas(t *testing.T) {
+	t.Parallel()
+	for name, input := range map[string]string{
+		"legacy names":         `{"mode":"0x2","flags":"0x0","target":null,"gasLimit":"0x64","stateGasLimit":"0x0","value":"0x0","data":"0x"}`,
+		"missing stateGas":     `{"mode":"0x2","flags":"0x0","target":null,"executionGas":"0x64","value":"0x0","data":"0x"}`,
+		"missing executionGas": `{"mode":"0x2","flags":"0x0","target":null,"stateGas":"0x0","value":"0x0","data":"0x"}`,
+	} {
+		var frame Frame
+		require.Error(t, json.Unmarshal([]byte(input), &frame), name)
+	}
+}
+
+func TestFrameReceiptJSONRejectsInconsistentGasUsed(t *testing.T) {
+	t.Parallel()
+	for name, input := range map[string]string{
+		"total only":     `{"status":"0x1","gasUsed":"0x12c","logs":[]}`,
+		"total mismatch": `{"status":"0x1","gasUsed":"0x12d","executionGasUsed":"0x64","stateGasUsed":"0xc8","logs":[]}`,
+		"legacy array":   `{"status":"0x1","gasUsed":["0x64","0xc8"],"logs":[]}`,
+	} {
+		var receipt FrameReceipt
+		require.Error(t, json.Unmarshal([]byte(input), &receipt), name)
+	}
 }
 
 func TestFrameJSONStreamsLargeArrays(t *testing.T) {

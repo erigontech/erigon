@@ -36,8 +36,8 @@ type frameJSON struct {
 	Mode         hexutil.Uint64  `json:"mode"`
 	Flags        hexutil.Uint64  `json:"flags"`
 	Target       *common.Address `json:"target"`
-	ExecutionGas hexutil.Uint64  `json:"executionGas"`
-	StateGas     hexutil.Uint64  `json:"stateGas"`
+	ExecutionGas *hexutil.Uint64 `json:"executionGas"`
+	StateGas     *hexutil.Uint64 `json:"stateGas"`
 	Value        hexutil.U256    `json:"value"`
 	Data         hexutil.Bytes   `json:"data"`
 }
@@ -47,8 +47,8 @@ func (frame Frame) MarshalJSON() ([]byte, error) {
 		Mode:         hexutil.Uint64(frame.Mode),
 		Flags:        hexutil.Uint64(frame.Flags),
 		Target:       frame.Target,
-		ExecutionGas: hexutil.Uint64(frame.Limits.Execution),
-		StateGas:     hexutil.Uint64(frame.Limits.State),
+		ExecutionGas: (*hexutil.Uint64)(&frame.Limits.Execution),
+		StateGas:     (*hexutil.Uint64)(&frame.Limits.State),
 		Value:        hexutil.U256(frame.Value),
 		Data:         frame.Data,
 	})
@@ -62,13 +62,16 @@ func (frame *Frame) UnmarshalJSON(input []byte) error {
 	if dec.Mode > 255 || dec.Flags > 255 || !validModeAndFlags(uint8(dec.Mode), uint8(dec.Flags)) {
 		return errors.New("invalid frame mode or flags")
 	}
+	if dec.ExecutionGas == nil || dec.StateGas == nil {
+		return errors.New("missing frame executionGas or stateGas")
+	}
 	*frame = Frame{
 		Mode:   uint8(dec.Mode),
 		Flags:  uint8(dec.Flags),
 		Target: dec.Target,
 		Limits: mdgas.MdGas{
-			Execution: uint64(dec.ExecutionGas),
-			State:     uint64(dec.StateGas),
+			Execution: uint64(*dec.ExecutionGas),
+			State:     uint64(*dec.StateGas),
 		},
 		Value: uint256.Int(dec.Value),
 		Data:  dec.Data,
