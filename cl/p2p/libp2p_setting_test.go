@@ -392,3 +392,12 @@ func TestPubsubHelloSubscriptionsFitPeerLimits(t *testing.T) {
 		})
 	}
 }
+
+func newTestManager(t *testing.T, network string) (*p2pManager, []string) {
+	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName(network)
+	require.NoError(t, err)
+	manager := &p2pManager{cfg: &P2PConfig{NetworkConfig: networkConfig, BeaconConfig: beaconConfig}, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig)}
+	digests, err := manager.scheduledForkDigests(beaconConfig)
+	require.NoError(t, err)
+	return manager, digests
+}
