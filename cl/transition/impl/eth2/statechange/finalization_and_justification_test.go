@@ -62,7 +62,8 @@ func TestProcessJustificationWarmCacheMatchesColdScan(t *testing.T) {
 			require.NoError(t, cold.SetSlot(cold.Slot()+1))
 			warm, err := cold.Copy()
 			require.NoError(t, err)
-			require.NoError(t, WarmTargetBalances(warm))
+			_, _, err = WarmTargetBalances(warm)
+			require.NoError(t, err)
 			_, _, ok := cold.CachedTargetBalances()
 			require.False(t, ok)
 
@@ -108,7 +109,8 @@ func TestProcessJustificationUsesCacheWithoutScanning(t *testing.T) {
 	s := newRewardsTestState(t, 2048)
 	upgradeTo(t, s, clparams.FuluVersion)
 	setAllTargetFlags(s, false, 0, 2048)
-	require.NoError(t, WarmTargetBalances(s))
+	_, _, err := WarmTargetBalances(s)
+	require.NoError(t, err)
 
 	// direct list writes bypass the setters, so a registry scan would no longer see any target flag
 	for i := range 2048 {

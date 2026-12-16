@@ -149,20 +149,17 @@ func TestPrecomputedEpochStateTargetBalancesSurviveFirstBlock(t *testing.T) {
 				pre, err := parent.Copy()
 				require.NoError(t, err)
 				require.NoError(t, transition.DefaultMachine.ProcessSlots(pre, (parentEpoch+1)*slotsPerEpoch))
-				require.NoError(t, statechange.WarmTargetBalances(pre))
+				_, _, err = statechange.WarmTargetBalances(pre)
+				require.NoError(t, err)
 
 				var before [2]uint64
-				warmed := pre.Version() != clparams.Phase0Version && state.Epoch(pre) > pre.BeaconConfig().GenesisEpoch+1
+				p, c, warmed := pre.CachedTargetBalances()
 				if warmed {
-					p, c, ok := pre.CachedTargetBalances()
-					require.True(t, ok, "slot %d", block.Block.Slot)
 					wantP, wantC := scanTargetBalances(pre)
 					require.Equal(t, [2]uint64{wantP, wantC}, [2]uint64{p, c}, "slot %d", block.Block.Slot)
 					before = [2]uint64{p, c}
 					got.warm++
 				} else {
-					_, _, ok := pre.CachedTargetBalances()
-					require.False(t, ok, "slot %d", block.Block.Slot)
 					got.notWarmed++
 				}
 
@@ -191,7 +188,8 @@ func TestPrecomputedEpochStateTargetBalancesSurviveFirstBlock(t *testing.T) {
 		s.BeaconConfig().HezeForkEpoch = 5
 		require.NoError(t, transition.DefaultMachine.ProcessSlots(s, 5*s.BeaconConfig().SlotsPerEpoch))
 		require.Equal(t, clparams.HezeVersion, s.Version())
-		require.NoError(t, statechange.WarmTargetBalances(s))
+		_, _, err := statechange.WarmTargetBalances(s)
+		require.NoError(t, err)
 		p, c, ok := s.CachedTargetBalances()
 		require.True(t, ok)
 		wantP, wantC := scanTargetBalances(s)

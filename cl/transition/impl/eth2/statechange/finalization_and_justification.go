@@ -80,16 +80,16 @@ func weighJustificationAndFinalization(s abstract.BeaconState, previousEpochTarg
 }
 
 // WarmTargetBalances caches the target balances of s, so the next pull-up on s does not scan the registry.
-func WarmTargetBalances(s abstract.BeaconState) error {
+func WarmTargetBalances(s abstract.BeaconState) (previous, current uint64, err error) {
 	if s.Version() == clparams.Phase0Version || state.Epoch(s) <= s.BeaconConfig().GenesisEpoch+1 {
-		return nil
+		return 0, 0, nil
 	}
-	previous, current, err := computePreviousAndCurrentTargetBalancePostAltair(s, nil)
+	previous, current, err = computePreviousAndCurrentTargetBalancePostAltair(s, nil)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	s.SetCachedTargetBalances(previous, current)
-	return nil
+	return previous, current, nil
 }
 
 func ProcessJustificationBitsAndFinality(s abstract.BeaconState, unslashedParticipatingIndicies [][]bool) error {
@@ -137,12 +137,13 @@ func ProcessJustificationBitsAndFinality(s abstract.BeaconState, unslashedPartic
 		}
 		if !cached {
 			var err error
-			previousTargetBalance, currentTargetBalance, err = computePreviousAndCurrentTargetBalancePostAltair(s, unslashedParticipatingIndicies)
+			if useCache {
+				previousTargetBalance, currentTargetBalance, err = WarmTargetBalances(s)
+			} else {
+				previousTargetBalance, currentTargetBalance, err = computePreviousAndCurrentTargetBalancePostAltair(s, unslashedParticipatingIndicies)
+			}
 			if err != nil {
 				return err
-			}
-			if useCache {
-				s.SetCachedTargetBalances(previousTargetBalance, currentTargetBalance)
 			}
 		}
 	}
