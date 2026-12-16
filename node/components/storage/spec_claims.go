@@ -116,6 +116,9 @@ var _ = traced.Retention_narrowing_the_fetch_keeps_every_readable_member
 // Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable, Lookup.absent_means_the_catalogue_does_not_name_it, Lookup.acquisition, Lookup.unreachability_never_answers_absent
 var _ = (*Provider).availableFiles
 
+// Lookup.Reacquisition, Lookup.a_wanted_range_above_the_unwind_is_rebuilt, Lookup.a_wanted_range_below_the_unwind_is_refetched, Lookup.an_unwanted_range_is_withdrawn, Lookup.an_unwind_lowers_the_retention_floor, Lookup.reacquire, Lookup.retentionFloor
+var _ = coalesceRefills
+
 // Retention.a_consumer_fetches_nothing_below_its_frontier, Retention.an_offer_does_not_widen_read_retention, Retention.fetchable, Retention.narrowing_the_fetch_keeps_every_readable_member
 var _ = consumerRetention
 

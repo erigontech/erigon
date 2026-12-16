@@ -1382,6 +1382,24 @@
   },
   {
     "file": "node/components/storage/provider_unwind_state_plan.go",
+    "decl": "coalesceRefills",
+    "rules": [
+      "Lookup.Reacquisition",
+      "Lookup.a_wanted_range_above_the_unwind_is_rebuilt",
+      "Lookup.a_wanted_range_below_the_unwind_is_refetched",
+      "Lookup.an_unwanted_range_is_withdrawn",
+      "Lookup.an_unwind_lowers_the_retention_floor",
+      "Lookup.reacquire",
+      "Lookup.retentionFloor"
+    ],
+    "hash": "57be4d0468d715a9",
+    "evidence": "exercised",
+    "tags": [
+      "Lookup.a_wanted_range_above_the_unwind_is_rebuilt"
+    ]
+  },
+  {
+    "file": "node/components/storage/provider_unwind_state_plan.go",
     "decl": "resolveUnwindAction",
     "rules": [
       "Lookup.Core",
@@ -2601,6 +2619,24 @@
     "evidence": "unmeasured",
     "tags": [
       "Lookup.Attestation"
+    ]
+  },
+  {
+    "file": "node/eth/backend.go",
+    "decl": "Ethereum.produceRefillRange",
+    "rules": [
+      "Lookup.Reacquisition",
+      "Lookup.a_wanted_range_above_the_unwind_is_rebuilt",
+      "Lookup.a_wanted_range_below_the_unwind_is_refetched",
+      "Lookup.an_unwanted_range_is_withdrawn",
+      "Lookup.an_unwind_lowers_the_retention_floor",
+      "Lookup.reacquire",
+      "Lookup.retentionFloor"
+    ],
+    "hash": "a5151824757a98d3",
+    "evidence": "untested",
+    "tags": [
+      "Lookup.a_wanted_range_above_the_unwind_is_rebuilt"
     ]
   },
   {

@@ -129,6 +129,7 @@ type pendingRegenState struct {
 	pairs        []regenPair
 	historyPairs []historyRegenPair
 	removals     []removalEntry
+	refills      []rangeRefill
 }
 
 // regenerateBoundaryStepFiles walks every state domain
@@ -201,6 +202,7 @@ func (p *Provider) regenerateBoundaryStepFiles(
 	pairs := make([]regenPair, 0, len(snapshot.AllDomains))
 	historyPairs := make([]historyRegenPair, 0)
 	removals := make([]removalEntry, 0)
+	refills := make([]rangeRefill, 0)
 	// On error return, unlink every .regen already written so we don't
 	// leak partial artifacts between Provider.Unwind failures.
 	// AbortUnwind only cleans pendingRegen.pairs, which is never set
@@ -265,8 +267,11 @@ func (p *Provider) regenerateBoundaryStepFiles(
 				return nil, fmt.Errorf("classify %s file %s: %w", sd, fileEntry.Name, err)
 			}
 			if len(refill) > 0 {
-				p.logger.Info("mode-B unwind: range to produce again",
-					"type", string(sd), "file", fileEntry.Name, "steps", len(refill))
+				refills = append(refills, rangeRefill{
+					typ:       string(sd),
+					fromTxNum: plan.fromTxNum,
+					toTxNum:   lastTxNum + 1,
+				})
 			}
 			switch action {
 			case actionKeep:
@@ -412,7 +417,7 @@ func (p *Provider) regenerateBoundaryStepFiles(
 	if len(pairs) == 0 && len(historyPairs) == 0 && len(removals) == 0 {
 		return nil, nil
 	}
-	return &pendingRegenState{pairs: pairs, historyPairs: historyPairs, removals: removals}, nil
+	return &pendingRegenState{pairs: pairs, historyPairs: historyPairs, removals: removals, refills: refills}, nil
 }
 
 // emitPairedHistoryV4 looks up the straddler .v + .ef files paired with

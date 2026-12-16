@@ -433,3 +433,22 @@ func TestTheRegenDecisionComesFromTheRegistry(t *testing.T) {
 		require.Empty(t, refill)
 	}
 }
+
+// Several types cut back over the same unwind are refilled by one run: the
+// producer that can reach the range emits all of them in one pass, so asking
+// per type pays for the same result several times.
+func TestRefillsOfOneUnwindBecomeOneRequest(t *testing.T) {
+	t.Parallel()
+	req, ok := coalesceRefills([]rangeRefill{
+		{typ: "receipt", fromTxNum: 150, toTxNum: 400},
+		{typ: "rcache", fromTxNum: 100, toTxNum: 400},
+		{typ: "receipt", fromTxNum: 300, toTxNum: 400},
+	})
+	require.True(t, ok)
+	require.ElementsMatch(t, []string{"receipt", "rcache"}, req.Types)
+	require.Equal(t, uint64(100), req.FromTxNum, "the lowest cut is where the run starts")
+	require.Equal(t, uint64(400), req.ToTxNum)
+
+	_, ok = coalesceRefills(nil)
+	require.False(t, ok, "nothing cut back, nothing to produce")
+}

@@ -174,3 +174,42 @@ func TestCustomTraceIndexesBlockRewardRecipients(t *testing.T) {
 
 	require.Equal(byExec, coinbaseIndexed())
 }
+
+// The backfill producer answers the range it is asked for, not only "from where
+// my outputs already reach to the head". A refill is a hole below the tip,
+// which progress-to-head cannot express.
+func TestCustomTraceProducesTheRangeItIsAsked(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
+	ctx := context.Background()
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+
+	cfg := stagedsync.StageCustomTraceCfg([]string{"receipt"}, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
+	require.NoError(t, stagedsync.StageCustomTraceReset(ctx, m.DB, cfg.Produce))
+
+	require.NoError(t, stagedsync.ProduceCustomTraceRange(ctx, cfg, 1, 6, m.Log))
+
+	progressOf := func() (progress uint64) {
+		require.NoError(t, m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+			progress = tx.Debug().DomainProgress(kv.ReceiptDomain)
+			return nil
+		}))
+		return progress
+	}
+	asked := progressOf()
+	require.Greater(t, asked, uint64(0), "the asked range was produced")
+
+	require.NoError(t, stagedsync.SpawnCustomTrace(cfg, ctx, m.Log))
+	require.Greater(t, progressOf(), asked, "and it stopped short of the head")
+}
+
+// A caller that did not choose the list - an unwind naming the types it cut -
+// may name types this producer does not make. It takes the ones it can and
+// leaves the rest, rather than panicking in the caller's goroutine.
+func TestProducibleTypesTakesWhatItCanMake(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, []string{"receipt", "rcache"},
+		stagedsync.ProducibleTypes([]string{"receipt", "accounts", "rcache", "commitment"}))
+	require.Empty(t, stagedsync.ProducibleTypes([]string{"accounts"}))
+}

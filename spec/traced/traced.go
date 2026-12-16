@@ -2656,6 +2656,35 @@ var StorageReacquisitionFor = Translation{
 	},
 }
 
+// StorageCoalesceRefills is the recorded translation of 7 rules into
+// node/components/storage/provider_unwind_state_plan.go, coalesceRefills.
+//
+// Rules carried:
+//   - Lookup.Reacquisition, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_wanted_range_above_the_unwind_is_rebuilt, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_wanted_range_below_the_unwind_is_refetched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unwanted_range_is_withdrawn, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unwind_lowers_the_retention_floor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reacquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.retentionFloor, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 57be4d0468d715a9; a test runs it.
+var StorageCoalesceRefills = Translation{
+	File:     "node/components/storage/provider_unwind_state_plan.go",
+	Decl:     "coalesceRefills",
+	Hash:     "57be4d0468d715a9",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Reacquisition,
+		Lookup_a_wanted_range_above_the_unwind_is_rebuilt,
+		Lookup_a_wanted_range_below_the_unwind_is_refetched,
+		Lookup_an_unwanted_range_is_withdrawn,
+		Lookup_an_unwind_lowers_the_retention_floor,
+		Lookup_reacquire,
+		Lookup_retentionFloor,
+	},
+}
+
 // StorageResolveUnwindAction is the recorded translation of 39 rules into
 // node/components/storage/provider_unwind_state_plan.go,
 // resolveUnwindAction.
@@ -4897,6 +4926,35 @@ var ValidationContentCheck = Translation{
 		Lookup_no_policy_accepts_broken_integrity,
 		Lookup_requiring_a_vouching_refuses_an_unvouched_offer,
 		Lookup_usable,
+	},
+}
+
+// EthEthereumProduceRefillRange is the recorded translation of 7 rules into
+// node/eth/backend.go, Ethereum.produceRefillRange.
+//
+// Rules carried:
+//   - Lookup.Reacquisition, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_wanted_range_above_the_unwind_is_rebuilt, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_wanted_range_below_the_unwind_is_refetched, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unwanted_range_is_withdrawn, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unwind_lowers_the_retention_floor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reacquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.retentionFloor, in spec/lean/Archival/Lookup.lean
+//
+// Code hash a5151824757a98d3; no test runs it.
+var EthEthereumProduceRefillRange = Translation{
+	File:     "node/eth/backend.go",
+	Decl:     "Ethereum.produceRefillRange",
+	Hash:     "a5151824757a98d3",
+	Evidence: "untested",
+	Rules: []Rule{
+		Lookup_Reacquisition,
+		Lookup_a_wanted_range_above_the_unwind_is_rebuilt,
+		Lookup_a_wanted_range_below_the_unwind_is_refetched,
+		Lookup_an_unwanted_range_is_withdrawn,
+		Lookup_an_unwind_lowers_the_retention_floor,
+		Lookup_reacquire,
+		Lookup_retentionFloor,
 	},
 }
 

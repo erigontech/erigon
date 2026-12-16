@@ -538,6 +538,19 @@ func (p *Provider) FinalizeUnwind() error {
 		}
 		p.logger.Info("[storage] Provider.FinalizeUnwind: deferred snapshot-trim ops executed", "deleted", fileCount, "rebuilt", rebuildCount, "regenerated", regenCount, "historyRegenerated", historyRegenCount)
 	}
+
+	// The cut is done and committed, so what it owes can be asked for. Asking
+	// before this point would run a producer against the files the swap is
+	// still moving.
+	if regen != nil && p.eventBus != nil {
+		if req, owed := coalesceRefills(regen.refills); owed {
+			if p.logger != nil {
+				p.logger.Info("[storage] Provider.FinalizeUnwind: asking for the range the cut owes",
+					"types", req.Types, "fromTxNum", req.FromTxNum, "toTxNum", req.ToTxNum)
+			}
+			p.eventBus.Publish(req)
+		}
+	}
 	return nil
 }
 

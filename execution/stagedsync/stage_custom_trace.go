@@ -86,6 +86,22 @@ func NewProduce(produceList []string) Produce {
 	return produce
 }
 
+// ProducibleTypes are the ones this producer makes, out of a list it did not
+// choose. NewProduce panics on anything else, which is right for a configured
+// list and wrong for one an unwind handed over.
+func ProducibleTypes(types []string) []string {
+	producible := make([]string, 0, len(types))
+	for _, t := range types {
+		switch strings.TrimSpace(t) {
+		case kv.ReceiptDomain.String(), kv.RCacheDomain.String(),
+			kv.LogAddrIdx.String(), kv.LogTopicIdx.String(),
+			kv.TracesFromIdx.String(), kv.TracesToIdx.String():
+			producible = append(producible, strings.TrimSpace(t))
+		}
+	}
+	return producible
+}
+
 func StageCustomTraceCfg(produce []string, db kv.TemporalRwDB, dirs datadir.Dirs, br dbservices.FullBlockReader,
 	cc *chain.Config, engine rules.Engine,
 	genesis *types.Genesis, syncCfg ethconfig.Sync,
@@ -134,35 +150,20 @@ func unalignProduced(agg *dbstate.Aggregator, produce Produce) (realign func()) 
 	}
 }
 
+// SpawnCustomTrace is the caller that asks for progress-to-head: it derives the
+// range its outputs do not yet reach and hands it to the producer.
 func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger) error {
-	if cfg.Produce.RCacheDomain {
-		if err := cfg.db.View(context.Background(), func(tx kv.Tx) error {
-			return kvcfg.PersistReceipts.MustBeEnabled(tx, "you must enable `--prune.include-receipts` flag in db. remove chaindata and start erigon with this flag")
-		}); err != nil {
-			panic(err)
-		}
-		// rcache is off in the default schema, and a disabled domain discards writes.
-		// Producing it is an explicit request, so turn it on for this run.
-		cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator).EnableDomain(kv.RCacheDomain)
-	}
-
-	log.Info("[stage_custom_trace] start params", "produce", cfg.Produce)
 	txNumsReader := cfg.ExecArgs.BlockReader.TxnumReader()
-
-	// what this re-derives lags the state until it finishes, and must not clamp the files it
-	// re-executes from
-	defer unalignProduced(cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator), cfg.Produce)()
 
 	// 1. Require stage_exec > 0: means don't need handle "half-block execution case here"
 	// 2. Require stage_exec > 0: means has enough state-history
-	var execProgress uint64
 	var startBlock, endBlock uint64
 	if err := cfg.db.ViewTemporal(ctx, func(tx kv.TemporalTx) (err error) {
-		execProgress, err = stages.GetStageProgress(tx, stages.Execution)
+		endBlock, err = stages.GetStageProgress(tx, stages.Execution)
 		if err != nil {
 			return err
 		}
-		if execProgress == 0 {
+		if endBlock == 0 {
 			return errors.New("stage_exec progress is 0. please run `integration stage_exec --batchSize=1m` for couple minutes")
 		}
 
@@ -179,12 +180,35 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 	}); err != nil {
 		return err
 	}
-	endBlock = execProgress
+
+	return ProduceCustomTraceRange(ctx, cfg, startBlock, endBlock, logger)
+}
+
+// ProduceCustomTraceRange runs the map over exactly the blocks it is given. The
+// range is the parameter because a refill is a hole below the tip, which the
+// progress the stage reads cannot name.
+func ProduceCustomTraceRange(ctx context.Context, cfg CustomTraceCfg, startBlock, endBlock uint64, logger log.Logger) error {
+	if cfg.Produce.RCacheDomain {
+		if err := cfg.db.View(context.Background(), func(tx kv.Tx) error {
+			return kvcfg.PersistReceipts.MustBeEnabled(tx, "you must enable `--prune.include-receipts` flag in db. remove chaindata and start erigon with this flag")
+		}); err != nil {
+			panic(err)
+		}
+		// rcache is off in the default schema, and a disabled domain discards writes.
+		// Producing it is an explicit request, so turn it on for this run.
+		cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator).EnableDomain(kv.RCacheDomain)
+	}
+
+	log.Info("[stage_custom_trace] start params", "produce", cfg.Produce, "startBlock", startBlock, "endBlock", endBlock)
+	txNumsReader := cfg.ExecArgs.BlockReader.TxnumReader()
+
+	// what this re-derives lags the state until it finishes, and must not clamp the files it
+	// re-executes from
+	defer unalignProduced(cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator), cfg.Produce)()
 
 	defer cfg.ExecArgs.BlockReader.Snapshots().(*blocksnapshots.RoSnapshots).MadvNormal().DisableReadAhead()
 	//defer tx.(dbstate.HasAggTx).AggTx().(*dbstate.AggregatorRoTx).MadvNormal().DisableReadAhead()
 
-	log.Info("SpawnCustomTrace", "startBlock", startBlock, "endBlock", endBlock)
 	batchSize := uint64(50_000)
 	for startBlock < endBlock {
 		to := min(endBlock+1, startBlock+batchSize)

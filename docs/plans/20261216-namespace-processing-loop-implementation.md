@@ -211,6 +211,15 @@ wherever those already reach, so pointing it at a gap below the tip — which is
 what a straddler leaves — has no expression. Giving it an explicit range is the
 wiring this phase turns on.
 
+**Done.** The mapper is extracted and has a production caller: `FinalizeUnwind`
+publishes `flow.RangeRefillNeeded` once the cut is committed, and
+`Ethereum.produceRefillRange` converts the txNum range to blocks and runs
+`ProduceCustomTraceRange`. The subscription is async because producing a range
+re-executes blocks and the unwind's caller is an admin RPC. Note that the
+backfill producer had **no production caller at all** before this: the
+`default_stages.go` entries are commented out and only `cmd/integration` drove
+it.
+
 **The mapper is extracted, not written.** `customTraceBatchProduce` already
 takes `fromBlock, toBlock`, so the range-taking map exists one level down and no
 new mapping code is needed. `SpawnCustomTrace` splits into a stage that derives

@@ -463,6 +463,21 @@ type CanonicalHeadRewound struct {
 	ToBlock uint64
 }
 
+// RangeRefillNeeded asks for a range to be produced again. An unwind cuts a
+// file back to the boundary at or below its target; where the registry names a
+// producer that can reach that range, the range is not lost but owed, and this
+// is the ask. One request carries every type the same run emits, because
+// re-executing the range yields all of them in one pass.
+//
+// SUBSCRIBE ASYNC: producing a range re-executes blocks, so a synchronous
+// subscriber would hold the unwind's caller - an admin RPC - open for the whole
+// run.
+type RangeRefillNeeded struct {
+	Types     []string
+	FromTxNum uint64
+	ToTxNum   uint64
+}
+
 // UnwindCompleted signals that a user-initiated EL unwind has finished
 // committing — typically via debug_setHead (mode A or mode B) or
 // fork-from. It is the EL→CL scope seam: the EL has dropped state past

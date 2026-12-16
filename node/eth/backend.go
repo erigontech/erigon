@@ -1944,6 +1944,11 @@ func New(
 			}
 			backend.execModule.SetEventBus(storageBus)
 			logger.Info("[caplin-component] wired and subscribed to flow.UnwindCompleted")
+			if err := storageBus.SubscribeAsync(func(e flow.RangeRefillNeeded) {
+				backend.produceRefillRange(ctx, e, logger)
+			}); err != nil {
+				return nil, fmt.Errorf("subscribe flow.RangeRefillNeeded: %w", err)
+			}
 		} else {
 			logger.Warn("[caplin-component] storage bus is nil; CL restart on user-initiated SetHead will NOT fire")
 		}
@@ -3116,5 +3121,42 @@ func (s *Ethereum) headerStateRoot(ctx context.Context) downloader.HeaderStateRo
 			return [32]byte{}, fmt.Errorf("no header for block %d", blockNum)
 		}
 		return header.Root, nil
+	}
+}
+
+// spec:Lookup.a_wanted_range_above_the_unwind_is_rebuilt
+//
+// produceRefillRange runs the map over a range an unwind cut back. It is the
+// production caller of the backfill producer: everything else asks it for
+// progress-to-head, which cannot name a hole below the tip.
+func (s *Ethereum) produceRefillRange(ctx context.Context, e flow.RangeRefillNeeded, logger log.Logger) {
+	types := stagedsync.ProducibleTypes(e.Types)
+	if len(types) == 0 || e.ToTxNum <= e.FromTxNum {
+		return
+	}
+
+	txNums := s.blockReader.TxnumReader()
+	var fromBlock, toBlock uint64
+	if err := s.chainDB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		from, ok, err := txNums.FindBlockNum(ctx, tx, e.FromTxNum)
+		if err != nil || !ok {
+			return fmt.Errorf("block of txNum %d: %w", e.FromTxNum, err)
+		}
+		to, ok, err := txNums.FindBlockNum(ctx, tx, e.ToTxNum-1)
+		if err != nil || !ok {
+			return fmt.Errorf("block of txNum %d: %w", e.ToTxNum-1, err)
+		}
+		fromBlock, toBlock = from, to
+		return nil
+	}); err != nil {
+		logger.Warn("[storage] refill: cannot place the range in blocks", "err", err)
+		return
+	}
+
+	logger.Info("[storage] refill: producing the range the unwind cut", "types", types, "fromBlock", fromBlock, "toBlock", toBlock)
+	cfg := stagedsync.StageCustomTraceCfg(types, s.chainDB, s.config.Dirs, s.blockReader,
+		s.chainConfig, s.engine, s.config.Genesis, s.config.Sync)
+	if err := stagedsync.ProduceCustomTraceRange(ctx, cfg, fromBlock, toBlock, logger); err != nil {
+		logger.Error("[storage] refill: producing the range failed; the types stay short until it is asked again", "err", err, "types", types)
 	}
 }

@@ -19,7 +19,9 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"slices"
 
+	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
@@ -220,4 +222,31 @@ func planStateFileActions(files []stateFileRange, stepBoundary uint64, boundaryA
 		}
 	}
 	return out
+}
+
+// rangeRefill is one type's range owed after a cut.
+type rangeRefill struct {
+	typ       string
+	fromTxNum uint64
+	toTxNum   uint64
+}
+
+// spec:Lookup.a_wanted_range_above_the_unwind_is_rebuilt
+//
+// coalesceRefills turns the cuts of one unwind into a single ask. The run is
+// shared because one pass emits every type, and it has to start at the lowest
+// cut or the types cut deeper stay short.
+func coalesceRefills(refills []rangeRefill) (flow.RangeRefillNeeded, bool) {
+	if len(refills) == 0 {
+		return flow.RangeRefillNeeded{}, false
+	}
+	req := flow.RangeRefillNeeded{FromTxNum: refills[0].fromTxNum}
+	for _, r := range refills {
+		if !slices.Contains(req.Types, r.typ) {
+			req.Types = append(req.Types, r.typ)
+		}
+		req.FromTxNum = min(req.FromTxNum, r.fromTxNum)
+		req.ToTxNum = max(req.ToTxNum, r.toTxNum)
+	}
+	return req, true
 }
