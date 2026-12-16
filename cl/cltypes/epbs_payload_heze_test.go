@@ -27,8 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 )
 
-func newVersionedEnvelope(version clparams.StateVersion) *SignedExecutionPayloadEnvelope {
-	cfg := &clparams.MainnetBeaconConfig
+func newVersionedEnvelope(cfg *clparams.BeaconChainConfig, version clparams.StateVersion) *SignedExecutionPayloadEnvelope {
 	envelope := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelopeWithVersion(cfg, version), beaconCfg: cfg}
 	envelope.Message.beaconCfg = cfg
 	envelope.Message.Payload.Extra = solid.NewExtraData()
@@ -45,8 +44,8 @@ func newVersionedEnvelope(version clparams.StateVersion) *SignedExecutionPayload
 
 func TestEnvelopeDecodeFollowsTheFork(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
-	heze := newVersionedEnvelope(clparams.HezeVersion)
-	gloas := newVersionedEnvelope(clparams.GloasVersion)
+	heze := newVersionedEnvelope(cfg, clparams.HezeVersion)
+	gloas := newVersionedEnvelope(cfg, clparams.GloasVersion)
 	hezeEncoded, err := heze.EncodeSSZ(nil)
 	require.NoError(t, err)
 	gloasEncoded, err := gloas.EncodeSSZ(nil)
@@ -89,7 +88,7 @@ func TestEnvelopeDecodeFollowsTheFork(t *testing.T) {
 func TestValidateExecutionPayloadEnvelopeCommitmentsRejectsOtherLayout(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	block := NewSignedBeaconBlock(cfg, clparams.HezeVersion)
-	envelope := newVersionedEnvelope(clparams.GloasVersion)
+	envelope := newVersionedEnvelope(cfg, clparams.GloasVersion)
 	envelope.Message.Payload.SlotNumber = block.Block.Slot
 	envelope.Message.ParentBeaconBlockRoot = block.Block.ParentRoot
 	bid := block.Block.Body.GetSignedExecutionPayloadBid().Message
@@ -104,7 +103,10 @@ func TestValidateExecutionPayloadEnvelopeCommitmentsRejectsOtherLayout(t *testin
 }
 
 func TestPQRegistrationListsDecodeUpToTheConfigLimit(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
+	cfgCopy := clparams.MainnetBeaconConfig
+	cfgCopy.MaxValidatorPQRegistrationRequestsPerPayload = 3
+	cfgCopy.MaxBuilderPQRegistrationRequestsPerPayload = 5
+	cfg := &cfgCopy
 	version := clparams.HezeVersion
 	for _, kind := range []struct {
 		name  string
@@ -136,7 +138,7 @@ func TestPQRegistrationListsDecodeUpToTheConfigLimit(t *testing.T) {
 			blockSSZ, err := block.EncodeSSZ(nil)
 			require.NoError(t, err)
 
-			envelope := newVersionedEnvelope(version)
+			envelope := newVersionedEnvelope(cfg, version)
 			kind.fill(envelope.Message.ExecutionRequests, n-kind.count(envelope.Message.ExecutionRequests))
 			envelopeSSZ, err := envelope.EncodeSSZ(nil)
 			require.NoError(t, err)

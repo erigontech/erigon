@@ -5116,20 +5116,13 @@ func TestDecodeExecutionPayloadEnvelopeRequestUsesTheRequestVersion(t *testing.T
 			for _, blobData := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/blobs=%t", version, contentType, blobData), func(t *testing.T) {
 					want := build(version)
-					var payload any = want
+					var payload interface{ EncodeSSZ([]byte) ([]byte, error) } = want
 					if blobData {
 						contents := newSignedExecutionPayloadEnvelopeContentsForDecoding(&cfg, 0, version)
 						contents.SignedExecutionPayloadEnvelope = want
 						payload = contents
 					}
-					var body []byte
-					var err error
-					if contentType == "application/json" {
-						body, err = json.Marshal(payload)
-					} else {
-						body, err = payload.(interface{ EncodeSSZ([]byte) ([]byte, error) }).EncodeSSZ(nil)
-					}
-					require.NoError(t, err)
+					body := encodeEnvelope(t, contentType, payload)
 
 					got, _, err := handler.decodeExecutionPayloadEnvelopeRequest(contentType, body, blobData, version)
 					require.NoError(t, err)
@@ -5147,15 +5140,6 @@ func TestDecodeExecutionPayloadEnvelopeRequestUsesTheRequestVersion(t *testing.T
 
 	t.Run("legacy without header uses the current slot fork", func(t *testing.T) {
 		require.Equal(t, clparams.HezeVersion, handler.unversionedEnvelopeVersion("application/json", nil))
-	})
-	t.Run("header before Gloas is rejected", func(t *testing.T) {
-		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelopes", nil)
-		request.Header.Set("Content-Type", "application/json")
-		request.Header.Set("Eth-Consensus-Version", "fulu")
-		recorder := httptest.NewRecorder()
-		handler.PostEthV1BeaconExecutionPayloadEnvelope(recorder, request)
-		require.Equal(t, http.StatusBadRequest, recorder.Code)
-		require.Contains(t, recorder.Body.String(), "predates Gloas")
 	})
 }
 
@@ -5178,7 +5162,7 @@ func envelopeAtSlot(cfg *clparams.BeaconChainConfig, version clparams.StateVersi
 	return &cltypes.SignedExecutionPayloadEnvelope{Message: message}
 }
 
-func encodeEnvelope(t *testing.T, contentType string, envelope *cltypes.SignedExecutionPayloadEnvelope) []byte {
+func encodeEnvelope(t *testing.T, contentType string, envelope interface{ EncodeSSZ([]byte) ([]byte, error) }) []byte {
 	t.Helper()
 	var body []byte
 	var err error
@@ -5370,6 +5354,7 @@ func TestPostExecutionPayloadEnvelopeChecksHeadersBeforeReadingBody(t *testing.T
 		{"invalid blob data header", "/eth/v1/beacon/execution_payload_envelope", map[string]string{"Eth-Blob-Data-Included": "maybe"}, "invalid Eth-Blob-Data-Included"},
 		{"invalid broadcast validation", "/eth/v1/beacon/execution_payload_envelope?broadcast_validation=bogus", map[string]string{"Eth-Blob-Data-Included": "false"}, "broadcast_validation"},
 		{"invalid version header", "/eth/v1/beacon/execution_payload_envelope", map[string]string{"Eth-Blob-Data-Included": "false", "Eth-Consensus-Version": "bogus"}, "invalid Eth-Consensus-Version"},
+		{"version header before Gloas", "/eth/v1/beacon/execution_payload_envelopes", map[string]string{"Eth-Consensus-Version": "fulu"}, "predates Gloas"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.target, readFailsBody{t})
