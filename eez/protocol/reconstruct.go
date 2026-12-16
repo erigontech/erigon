@@ -31,7 +31,7 @@ import (
 )
 
 // This file ports blob_semantics/reconstruction.rs, entries/inbound.rs and
-// the Sync-group construction of system_tx.rs of eez-rollupX d0130ab9: the
+// the Sync-group construction of system_tx.rs of eez-rollupX 8ca0bf2346: the
 // L2 transactions a rollupX batch's cross-chain transactions settle into,
 // and the binding of their L1 tables to the batch's settlement.
 
@@ -123,7 +123,7 @@ func (r *RollupXReconstruction) add(tx *da.SemanticTx, inbound *bool, chainID ui
 			}
 		}
 	}
-	batches, err := materializeBatches(tx.Actions, tx.Origin)
+	batches, err := materializeBatchesWithVersion(tx.Actions, tx.Origin, tx.Version)
 	if err != nil {
 		return err
 	}

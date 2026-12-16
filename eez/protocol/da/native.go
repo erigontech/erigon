@@ -44,7 +44,10 @@ type NativePayload struct {
 // SemanticTx is a cross-chain transaction: where it starts, its signed
 // transaction when it starts on L2, and its calls in preorder.
 type SemanticTx struct {
-	Origin uint64
+	// Version is the version of the operations the transaction travels
+	// with, which selects how its tables are built.
+	Version byte
+	Origin  uint64
 	// TxData is the originating signed transaction, empty for an L1 origin.
 	TxData  []byte
 	Actions []SemanticAction
@@ -70,7 +73,8 @@ type SemanticAction struct {
 
 // DecodeNative decodes the native stream of a rollupX batch, carried in its
 // blobs alone: the version byte, rollupID's RollupOperation, complete
-// cross-chain transactions, CloseBlobStream, then zero padding.
+// cross-chain transactions, CloseBlobStream, then zero padding. Each
+// transaction takes the version of the operations.
 func DecodeNative(blobs [][]byte, rollupID uint64) (*NativePayload, error) {
 	if len(blobs) == 0 {
 		return nil, fmt.Errorf("%w: no blobs", ErrProfile)
@@ -109,9 +113,19 @@ func DecodeNative(blobs [][]byte, rollupID uint64) (*NativePayload, error) {
 	if msgs[0].RollupID != rollupID {
 		return nil, fmt.Errorf("%w: operations of rollup %d, not %d", ErrProfile, msgs[0].RollupID, rollupID)
 	}
+	operations := msgs[0].Data
+	switch {
+	case len(operations) == 0:
+		return nil, ErrSpanEmpty
+	case operations[0] != SpanVersionV0 && operations[0] != SpanVersionV1:
+		return nil, fmt.Errorf("%w: %#02x", ErrSpanVersion, operations[0])
+	}
 	txs, err := SemanticTxs(msgs[1:])
 	if err != nil {
 		return nil, err
+	}
+	for i := range txs {
+		txs[i].Version = operations[0]
 	}
 	return &NativePayload{Operations: msgs[0].Data, Txs: txs}, nil
 }

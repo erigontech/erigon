@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"math/big"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -464,22 +465,161 @@ func slicesClone(calls []da.SemanticAction) []da.SemanticAction {
 
 func TestRepeatedStaticCallbacksAgree(t *testing.T) {
 	r := matRollup
-	for _, tc := range []struct {
-		result   byte
-		accepted bool
-	}{{0x77, true}, {0x42, false}} {
-		calls := []da.SemanticAction{readCall(-1, r, l1), readCall(0, l1, r), outcome(readCall(0, l1, r), true, tc.result)}
-		host, source := materializeSettled(t, calls, r)
-		rows := host.entries[0].ExpectedL1ToL2Calls
-		require.Len(t, rows, 2)
-		require.Equal(t, rows[0].Hash, rows[1].Hash)
-		_, err := outboundFacts(host, source)
-		if tc.accepted {
+	for _, version := range []byte{da.SpanVersionV0, da.SpanVersionV1} {
+		for _, tc := range []struct {
+			result   byte
+			accepted bool
+		}{{0x77, true}, {0x42, false}} {
+			calls := []da.SemanticAction{readCall(-1, r, l1), readCall(0, l1, r), outcome(readCall(0, l1, r), true, tc.result)}
+			batches, err := materializeBatchesWithVersion(calls, r, version)
 			require.NoError(t, err)
-		} else {
-			require.ErrorContains(t, err, "callback results differ")
+			host, source := batches[l1], batches[r]
+			settle(t, host)
+			rows := host.entries[0].ExpectedL1ToL2Calls
+			if tc.accepted && version == da.SpanVersionV1 {
+				require.Len(t, rows, 1, "the equal completed row is reused")
+			} else {
+				require.Len(t, rows, 2)
+				require.Equal(t, rows[0].Hash, rows[1].Hash)
+			}
+			_, err = outboundFacts(host, source)
+			if tc.accepted {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "callback results differ")
+			}
 		}
 	}
+}
+
+// TestStaticLocalWriteCandidates reads a value back around local writes:
+// under span version 1 a read reuses the completed row of an equal earlier
+// one, under version 0 each keeps its own; both verify the same way.
+func TestStaticLocalWriteCandidates(t *testing.T) {
+	r := matRollup
+	for _, dir := range [][2]uint64{{l1, r}, {r, l1}} {
+		origin, reader := dir[0], dir[1]
+		for _, values := range [][]byte{{1, 2, 1}, {1, 1, 2, 1}, {1, 2, 2, 1}} {
+			for _, version := range []byte{da.SpanVersionV0, da.SpanVersionV1} {
+				root := act(0, -1, origin, reader)
+				root.Value = uint256.Int{}
+				calls := []da.SemanticAction{root}
+				for _, v := range values {
+					quote := len(calls)
+					calls = append(calls, outcome(static(act(1, 0, reader, origin)), true, v), outcome(static(act(2, quote, origin, reader)), true, v))
+				}
+				batches, err := materializeBatchesWithVersion(calls, origin, version)
+				require.NoError(t, err)
+				rows := batches[reader].entries[0].ExpectedL1ToL2Calls
+				second := byte(2)
+				if version == da.SpanVersionV0 {
+					require.Len(t, rows, len(values))
+					second = values[1]
+				} else {
+					require.Len(t, rows, 2)
+				}
+				require.Equal(t, []byte{1}, rows[0].ReturnData)
+				require.Equal(t, []byte{second}, rows[1].ReturnData)
+				i := slices.IndexFunc(rows, func(row ExpectedCall) bool { return bytes.Equal(row.ReturnData, []byte{2}) })
+				require.NotEqual(t, rows[0].RevertedOrStaticRollingHash, rows[i].RevertedOrStaticRollingHash)
+				require.Equal(t, rows[0].Hash, rows[1].Hash)
+				require.Len(t, batches[origin].entries[0].ExpectedL1ToL2Calls, len(values))
+
+				l1Table, l2Table := batches[l1], batches[r]
+				settle(t, l1Table)
+				verify := func(l1Entry ExecutionEntry, l2Entries []ExecutionEntry) error {
+					if origin == l1 {
+						_, err := VerifyInbound(&l1Entry, &l2Entries[0], r)
+						return err
+					}
+					_, err := VerifyOutbound(&l1Entry, l2Entries, nil, r)
+					return err
+				}
+				require.NoError(t, verify(l1Table.entries[0], l2Table.entries))
+				for mutation := range 5 {
+					forgedL1 := deepEntry(&l1Table.entries[0])
+					forgedL2 := []ExecutionEntry{deepEntry(&l2Table.entries[0])}
+					rows := forgedL1.ExpectedL1ToL2Calls
+					if reader != l1 {
+						rows = forgedL2[0].ExpectedL1ToL2Calls
+					}
+					switch mutation {
+					case 0:
+						rows[0].ReturnData = []byte{0xff}
+					case 1:
+						rows[0].RevertedOrStaticRollingHash = common.Hash{0xff}
+					case 2:
+						rows[0].Calls[0].Data = []byte{0xff}
+					case 3:
+						rows[0].Success = false
+					case 4:
+						rows[0].Calls[0].IsStatic = false
+					}
+					require.ErrorIs(t, verify(forgedL1, forgedL2), ErrTables, "mutation %d", mutation)
+				}
+			}
+		}
+	}
+}
+
+// TestStaticPoolCallbacksReuse: under span version 1 the equal callbacks of
+// one read share a row, while reads around local writes keep their own host
+// positions although the mutable cursor stays at zero.
+func TestStaticPoolCallbacksReuse(t *testing.T) {
+	r := matRollup
+	var calls []da.SemanticAction
+	for _, v := range []byte{1, 2, 1} {
+		root := len(calls)
+		callback := outcome(readCall(root, l1, r), true, v)
+		calls = append(calls, outcome(readCall(-1, r, l1), true, v), callback, callback)
+	}
+	batches, err := materializeBatchesWithVersion(calls, r, da.SpanVersionV1)
+	require.NoError(t, err)
+	host, source := batches[l1], batches[r]
+	settle(t, host)
+	rows := host.entries[0].ExpectedL1ToL2Calls
+	require.Len(t, rows, 3)
+	keys := map[common.Hash]bool{}
+	for _, row := range rows {
+		keys[row.Hash] = true
+	}
+	require.Len(t, keys, 3, "a read cannot reuse another read's host position")
+	require.Len(t, source.l2StaticEntries, 3)
+	for _, s := range source.l2StaticEntries {
+		require.Zero(t, s.ExpectedEntryIndex.Sign())
+		require.Len(t, s.IncomingCalls, 2)
+	}
+	_, err = outboundFacts(host, source)
+	require.NoError(t, err)
+	forged := deepEntry(&host.entries[0])
+	forged.ExpectedL1ToL2Calls[2].Hash = forged.ExpectedL1ToL2Calls[0].Hash
+	_, err = VerifyOutbound(&forged, nil, source.l2StaticEntries, r)
+	require.ErrorContains(t, err, "does not match its host row")
+}
+
+// TestStaticCompactionNeedsVersion: the L1 tables of an L1 call read twice
+// from the rollup are the same under both versions; only the version tells
+// the delivery's rows.
+func TestStaticCompactionNeedsVersion(t *testing.T) {
+	tx := da.SemanticTx{Origin: l1, Actions: []da.SemanticAction{
+		baselineCall(-1, 0, 1, false),
+		baselineCall(0, 1, 0, true),
+		baselineCall(0, 1, 0, true),
+	}}
+	legacy, err := materializeBatchesWithVersion(tx.Actions, l1, da.SpanVersionV0)
+	require.NoError(t, err)
+	compact, err := materializeBatchesWithVersion(tx.Actions, l1, da.SpanVersionV1)
+	require.NoError(t, err)
+	require.True(t, equalEntry(&legacy[l1].entries[0], &compact[l1].entries[0]))
+	require.Len(t, legacy[1].entries[0].ExpectedL1ToL2Calls, 2)
+	require.Len(t, compact[1].entries[0].ExpectedL1ToL2Calls, 1)
+
+	legacyRec, err := NewRollupXReconstruction([]da.SemanticTx{tx}, 1, 1)
+	require.NoError(t, err)
+	tx.Version = da.SpanVersionV1
+	compactRec, err := NewRollupXReconstruction([]da.SemanticTx{tx}, 1, 1)
+	require.NoError(t, err)
+	require.False(t, equalEntry(&legacyRec.Inbound[0].Entry, &compactRec.Inbound[0].Entry))
 }
 
 func TestNestedSourceRevertRegions(t *testing.T) {
@@ -945,20 +1085,32 @@ func TestRepeatedStaticReplay(t *testing.T) {
 		baselineCall(0, 0, 1, true),
 		baselineCall(0, 0, 1, true),
 	}}
-	batches, err := materializeBatches(tx.Actions, 1)
+	bound := func(tx da.SemanticTx, rows int) (*RollupXReconstruction, *ProofSystemBatch) {
+		batches, err := materializeBatchesWithVersion(tx.Actions, 1, tx.Version)
+		require.NoError(t, err)
+		host, source := batches[l1], batches[1]
+		require.Len(t, host.entries[0].ExpectedL1ToL2Calls, rows)
+		batch := baselineBatch(host.entries[0])
+		require.NoError(t, finalizeL1EntryTraces(batch.Entries[1:], host.traces))
+		_, err = VerifyOutbound(&batch.Entries[1], source.entries, nil, 1)
+		require.NoError(t, err)
+		rec, err := NewRollupXReconstruction([]da.SemanticTx{tx}, 1, 1)
+		require.NoError(t, err)
+		_, err = rec.BindSettlement(batch)
+		require.NoError(t, err)
+		return rec, batch
+	}
+	legacy, _ := bound(tx, 2)
+	frozen := loadBaselineBatch(t, "baseline_static_batch.hex")
+	_, err := legacy.BindSettlement(frozen)
 	require.NoError(t, err)
-	host, source := batches[l1], batches[1]
-	require.Len(t, host.entries[0].ExpectedL1ToL2Calls, 2)
-	batch := baselineBatch(host.entries[0])
-	require.NoError(t, finalizeL1EntryTraces(batch.Entries[1:], host.traces))
-	_, err = VerifyOutbound(&batch.Entries[1], source.entries, nil, 1)
-	require.NoError(t, err)
-	rec, err := NewRollupXReconstruction([]da.SemanticTx{tx}, 1, 1)
-	require.NoError(t, err)
-	_, err = rec.BindSettlement(batch)
-	require.NoError(t, err)
-	_, err = rec.BindSettlement(loadBaselineBatch(t, "baseline_static_batch.hex"))
-	require.NoError(t, err)
+
+	tx.Version = da.SpanVersionV1
+	compact, compactBatch := bound(tx, 1)
+	_, err = compact.BindSettlement(frozen)
+	require.ErrorIs(t, err, ErrBinding, "version 1 cannot accept version 0 tables")
+	_, err = legacy.BindSettlement(compactBatch)
+	require.ErrorIs(t, err, ErrBinding, "version 0 cannot accept version 1 tables")
 }
 
 func staticCallback(level byte) CrossChainCall {

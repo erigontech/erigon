@@ -250,13 +250,20 @@ func newCallForest(calls []da.SemanticAction, entryRollupID uint64) (*callForest
 }
 
 // materializeBatches materializes every chain a transaction starting on
-// entryRollupID executes on.
+// entryRollupID executes on, under span version 0.
 func materializeBatches(calls []da.SemanticAction, entryRollupID uint64) (map[uint64]*materializedBatch, error) {
+	return materializeBatchesWithVersion(calls, entryRollupID, da.SpanVersionV0)
+}
+
+// materializeBatchesWithVersion is materializeBatches under the span version
+// the transaction travels with: version 1 lets a static read reuse a row.
+func materializeBatchesWithVersion(calls []da.SemanticAction, entryRollupID uint64, version byte) (map[uint64]*materializedBatch, error) {
 	f, err := newCallForest(calls, entryRollupID)
 	if err != nil {
 		return nil, err
 	}
 	m := &materializer{
+		reuseStatic:  version == da.SpanVersionV1,
 		calls:        calls,
 		children:     f.children,
 		subtreeEnds:  f.subtreeEnds,
@@ -402,13 +409,17 @@ const (
 // staticFrame is a pending static read on its source chain: a pool entry, or
 // a row of the active entry. It owns its callbacks' result fold.
 type staticFrame struct {
-	kind    staticFrameKind
-	index   int // pool index, or the row's entry
-	row     int
+	kind  staticFrameKind
+	index int // pool index, or the row's entry
+	row   int
+	// reused marks a row an equal earlier read completed, its callbacks
+	// already in place.
+	reused  bool
 	results common.Hash
 }
 
 type materializer struct {
+	reuseStatic          bool
 	calls                []da.SemanticAction
 	children             [][]int
 	subtreeEnds          []int
@@ -629,12 +640,21 @@ func (m *materializer) executeStatic(node int, origin uint64, cursor int) error 
 	}
 	var frame *staticFrame
 	if ctx, ok := m.active[source]; ok {
-		row, _, err := m.pushRow(source, c)
-		if err != nil {
-			return err
+		row, reused := -1, false
+		if m.reuseStatic {
+			row, err = m.reusableStaticRow(node)
+			if err != nil {
+				return err
+			}
+			reused = row >= 0
+		}
+		if !reused {
+			if row, _, err = m.pushRow(source, c); err != nil {
+				return err
+			}
 		}
 		m.pushEvent(source, traceEvent{kind: traceStaticLookup, row: row, callHash: h})
-		frame = &staticFrame{kind: staticRow, index: ctx.entry, row: row}
+		frame = &staticFrame{kind: staticRow, index: ctx.entry, row: row, reused: reused}
 	} else if source == origin {
 		o := m.output(source)
 		if source == MainnetRollupID {
@@ -674,8 +694,10 @@ func (m *materializer) executeStatic(node int, origin uint64, cursor int) error 
 		case staticL2Pool:
 			o.l2StaticEntries[callback.index].IncomingCalls = append(o.l2StaticEntries[callback.index].IncomingCalls, call)
 		case staticRow:
-			row := &o.entries[callback.index].ExpectedL1ToL2Calls[callback.row]
-			row.Calls = append(row.Calls, call)
+			if !callback.reused {
+				row := &o.entries[callback.index].ExpectedL1ToL2Calls[callback.row]
+				row.Calls = append(row.Calls, call)
+			}
 		}
 		callback.results = StaticResult(callback.results, c.Success, c.ReturnData)
 	case direct:
@@ -708,6 +730,39 @@ func (m *materializer) executeStatic(node int, origin uint64, cursor int) error 
 		}
 	}
 	return nil
+}
+
+// reusableStaticRow returns the row, at or after the cursor, of an equal
+// completed read that static read node may reuse, -1 for none. An equal
+// position key is not enough: local writes between the reads can change
+// what the callbacks return, so the callbacks and every result must match.
+func (m *materializer) reusableStaticRow(node int) (int, error) {
+	c := &m.calls[node]
+	ctx := m.active[c.SourceRollupID]
+	o := m.outputs[c.SourceRollupID]
+	h, err := sourceCallHash(c)
+	if err != nil {
+		return 0, err
+	}
+	key := positionKey(h, o.positions[ctx.entry].rolling.Sum())
+	callbacks := make([]CrossChainCall, len(m.children[node]))
+	var results common.Hash
+	for i, child := range m.children[node] {
+		callbacks[i] = callFromAction(&m.calls[child])
+		results = StaticResult(results, m.calls[child].Success, m.calls[child].ReturnData)
+	}
+	rows := o.entries[ctx.entry].ExpectedL1ToL2Calls
+	for i := ctx.nextRow; i < len(rows); i++ {
+		r := &rows[i]
+		pending := slices.ContainsFunc(m.staticFrames[c.SourceRollupID], func(f *staticFrame) bool {
+			return f.kind == staticRow && f.index == ctx.entry && f.row == i
+		})
+		if !pending && r.Hash == key && r.RevertedOrStaticRollingHash == results && r.Success == c.Success &&
+			bytes.Equal(r.ReturnData, c.ReturnData) && slices.EqualFunc(r.Calls, callbacks, equalCall) {
+			return i, nil
+		}
+	}
+	return -1, nil
 }
 
 func (m *materializer) installContext(chain uint64, entry int) {

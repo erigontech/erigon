@@ -114,7 +114,7 @@ func TestRollupXSpanRejects(t *testing.T) {
 		{"run beyond the span", rollupXSpan(2, []byte{0xc1}), ErrSpanRunCoverage},
 		{"no blocks", []byte{0, 0}, ErrSpanNoBlocks},
 		{"too long", append([]byte{0}, encodeUvarint(MaxRollupXSpanBlocks+1)...), ErrSpanTooLong},
-		{"version", []byte{1, 1, 0}, ErrSpanVersion},
+		{"version", []byte{2, 1, 0}, ErrSpanVersion},
 		{"system transaction", rollupXSpan(1, []byte{1}, []byte{0x76, 0xc0}), ErrSpanUnsupportedTx},
 		{"blob transaction", rollupXSpan(1, []byte{1}, []byte{0x03, 0xc0}), ErrSpanUnsupportedTx},
 		{"trailing byte", append(rollupXSpan(1, []byte{1}, tx), 0), ErrSpanTrailingByte},
@@ -180,4 +180,20 @@ func FuzzDecodeRollupXSpan(f *testing.F) {
 		}
 		require.Equal(t, operations, s.EncodeRollupX())
 	})
+}
+
+// TestRollupXSpanVersions: version 1 keeps the columns of version 0.
+func TestRollupXSpanVersions(t *testing.T) {
+	tx := []byte{0x02, 0xc0}
+	v0 := rollupXSpan(3, []byte{0xc0, 1}, tx)
+	want, err := DecodeRollupXSpan(v0)
+	require.NoError(t, err)
+	v1 := append([]byte{SpanVersionV1}, v0[1:]...)
+	got, err := DecodeRollupXSpan(v1)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	for _, version := range []byte{2, 0xff} {
+		_, err := DecodeRollupXSpan(append([]byte{version}, v0[1:]...))
+		require.ErrorIs(t, err, ErrSpanVersion)
+	}
 }

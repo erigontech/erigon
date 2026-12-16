@@ -127,3 +127,27 @@ func TestDecodeNativeRejects(t *testing.T) {
 	require.Equal(t, []int{2, 1}, txs[0].Actions[0].RevertSpans)
 	require.Empty(t, txs[0].Actions[1].RevertSpans)
 }
+
+// TestDecodeNativeVersion binds each cross-chain transaction to the version
+// of the operations it travels with.
+func TestDecodeNativeVersion(t *testing.T) {
+	span := rollupXSpan(1, []byte{0})
+	for _, version := range []byte{SpanVersionV0, SpanVersionV1, 2} {
+		operations := append([]byte{version}, span[1:]...)
+		stream := append(Encode(
+			Message{Type: RollupOperation, RollupID: 1, Data: operations},
+			Message{Type: InitiateCrossRollupTransaction, RollupID: 0, Data: []byte{}},
+			Message{Type: Call, RollupID: 1, Data: []byte{}},
+			Message{Type: ReturnSuccess, Data: []byte{}},
+			Message{Type: FinishCrossRollupTransaction},
+		), byte(CloseBlobStream))
+		p, err := DecodeNative(packBlobs(stream), 1)
+		if version > SpanVersionV1 {
+			require.ErrorIs(t, err, ErrSpanVersion)
+			continue
+		}
+		require.NoError(t, err)
+		require.Len(t, p.Txs, 1)
+		require.Equal(t, version, p.Txs[0].Version)
+	}
+}
