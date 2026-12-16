@@ -2075,6 +2075,24 @@ func TestIntegrityCacheSkipsLoadWhenTorrentPiecesAreSkipped(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestIntegrityRunsAccessorSalt(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	genesis := common.HexToHash("0x01")
+	require.NoError(t, chainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteCanonicalHash(tx, genesis, 0); err != nil {
+			return err
+		}
+		return rawdb.WriteChainConfig(tx, genesis, &chain.Config{ChainID: uint256.NewInt(1337)})
+	}))
+	chainDB.Close()
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 1}, 0o644))
+	}
+	command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
+	require.NoError(t, command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--check", "AccessorSalt", "--skip-check", "TorrentPieces"}))
+}
+
 func caplinIntegrityCommandWithGenesis(t *testing.T, chainName string) error {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())
