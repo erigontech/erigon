@@ -400,9 +400,9 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 	// The fs module should use forward slash style paths only. We need this guarantee for how we use
 	// the metainfo.Info.Name field for nested snapshot names.
 	snapFS := os.DirFS(d.snapDir())
-	visitedDirs := make(map[string]struct{})
-	var walkFn fs.WalkDirFunc
-	walkFn = func(path string, de fs.DirEntry, err error) error {
+	var visitedDirs []fs.FileInfo
+	var linkedDirs []string
+	walkFn := func(path string, de fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
@@ -411,21 +411,28 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 			return nil
 		}
 		if de.IsDir() {
-			resolved, err := filepath.EvalSymlinks(filepath.Join(d.snapDir(), filepath.FromSlash(path)))
+			fi, err := fs.Stat(snapFS, path)
 			if err != nil {
 				d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
 				return fs.SkipDir
 			}
-			if _, ok := visitedDirs[resolved]; ok {
+			if slices.ContainsFunc(visitedDirs, func(v fs.FileInfo) bool { return os.SameFile(v, fi) }) {
 				return fs.SkipDir
 			}
-			visitedDirs[resolved] = struct{}{}
+			visitedDirs = append(visitedDirs, fi)
 			return nil
 		}
-		if !de.Type().IsRegular() {
-			if fi, err := fs.Stat(snapFS, path); err == nil && fi.IsDir() {
-				return fs.WalkDir(snapFS, path, walkFn)
+		if !de.Type().IsRegular() && !strings.HasSuffix(path, ".torrent") {
+			fi, err := fs.Stat(snapFS, path)
+			if err != nil {
+				d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
+				if d.cfg.ManualDataVerification {
+					refused = append(refused, fmt.Errorf("%w: snapshot path %q: %w", errRefusedSnapshotPath, path, err))
+				}
+			} else if fi.IsDir() {
+				linkedDirs = append(linkedDirs, path)
 			}
+			return nil
 		}
 		// Don't need relative file path here because we did it with os.DirFS.
 		name, ok := strings.CutSuffix(path, ".torrent")
@@ -451,6 +458,11 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 		return nil
 	}
 	err = fs.WalkDir(snapFS, ".", walkFn)
+	for err == nil && len(linkedDirs) > 0 {
+		linked := linkedDirs[0]
+		linkedDirs = linkedDirs[1:]
+		err = fs.WalkDir(snapFS, linked, walkFn)
+	}
 	if len(refused) > 0 {
 		err = errors.Join(append(refused, err)...)
 	}
