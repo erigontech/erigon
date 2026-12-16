@@ -74,9 +74,16 @@ nothing it re-executes the block and derives the receipts. Receipt is a cache
 for RPC, in the same category as rcache and differing only in what it stores.
 
 The fallback is not free: deriving at read time needs an execution environment,
-so it needs state history over the same range. An optional namespace can
-therefore be absent and still answerable, provided what its fallback reads is
-present.
+so it needs state history over the same range. Holding no receipts and holding
+no history reach the same result — the query cannot be answered — so the two are
+not worth telling apart in the answer. Both are a fault, never a report that the
+chain has no such receipts: unreadable must not become absent.
+
+A producer that derives at read time is therefore not a third kind. It is a
+producer that does not store its output, and whether it can run is the same
+conjunction over its sources as any other. Storing or not bears only on
+publication, since only what is kept can be advertised, and that is already the
+separation between producing and publishing.
 
 The definition is applied at namespace granularity, because the namespace is the
 unit. A namespace is core if execution needs it, and every type in it is then
