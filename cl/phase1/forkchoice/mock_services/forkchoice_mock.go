@@ -206,13 +206,13 @@ func makeSyncContributionPoolMock(t *testing.T) sync_contribution_pool.SyncContr
 		AnyTimes()
 	pool.EXPECT().
 		GetSyncContribution(gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(func(slot uint64, subcommitteeIndex uint64, beaconBlockRoot common.Hash) *cltypes.Contribution {
+		DoAndReturn(func(slot uint64, subcommitteeIndex uint64, beaconBlockRoot common.Hash) (*cltypes.Contribution, error) {
 			key := syncContributionKey{
 				slot:              slot,
 				subcommitteeIndex: subcommitteeIndex,
 				beaconBlockRoot:   beaconBlockRoot,
 			}
-			return u[key]
+			return u[key], nil
 		}).
 		AnyTimes()
 	pool.EXPECT().
