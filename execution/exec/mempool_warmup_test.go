@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -177,7 +176,7 @@ func TestMempoolWarmupStopsAtHeadCap(t *testing.T) {
 		txns[i] = types.NewTransaction(uint64(i), to, new(uint256.Int), 21_000, new(uint256.Int), nil)
 		txns[i].SetSender(accounts.InternAddress(common.Address{17: 1, 18: byte(i >> 8), 19: byte(i)}))
 	}
-	_, output := warmSenderBatches(t, dbg.MempoolWarmupSenderChains, tracked, chain.TestChainBerlinConfig, mempoolWarmupChild(head), txns[:expectedCap/2], txns[expectedCap/2:])
+	_, output := warmSenderBatches(t, tracked, chain.TestChainBerlinConfig, mempoolWarmupChild(head), txns[:expectedCap/2], txns[expectedCap/2:])
 	require.True(t, lastRead.Load(), "the last admitted transaction must execute")
 	require.False(t, excludedRead.Load(), "the first excluded transaction must not execute")
 	require.Contains(t, output, "txs=20000 ", "the cap should apply across rounds")
@@ -649,17 +648,14 @@ func mempoolWarmupSlot(n byte) []byte {
 	return slot
 }
 
-func warmSenderRounds(t *testing.T, chains bool, code []byte, rounds ...types.Transactions) (cache.ReadView, string) {
+func warmSenderRounds(t *testing.T, code []byte, rounds ...types.Transactions) (cache.ReadView, string) {
 	t.Helper()
 	db, head := newMempoolWarmupContract(t, code, [][]byte{mempoolWarmupSlot(0), mempoolWarmupSlot(1), mempoolWarmupSlot(2)})
-	return warmSenderBatches(t, chains, db, chain.TestChainBerlinConfig, mempoolWarmupChild(head), rounds...)
+	return warmSenderBatches(t, db, chain.TestChainBerlinConfig, mempoolWarmupChild(head), rounds...)
 }
 
-func warmSenderBatches(t *testing.T, chains bool, db kv.TemporalRoDB, config *chain.Config, child *types.Header, rounds ...types.Transactions) (cache.ReadView, string) {
+func warmSenderBatches(t *testing.T, db kv.TemporalRoDB, config *chain.Config, child *types.Header, rounds ...types.Transactions) (cache.ReadView, string) {
 	t.Helper()
-	previous := dbg.MempoolWarmupSenderChains
-	dbg.MempoolWarmupSenderChains = chains
-	t.Cleanup(func() { dbg.MempoolWarmupSenderChains = previous })
 	sc := newTestStateCache()
 	t.Cleanup(sc.Close)
 	require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
@@ -701,26 +697,18 @@ func dependentSlotCode() []byte {
 }
 
 func TestMempoolWarmupSenderChainsDependentSlot(t *testing.T) {
-	for _, chains := range []bool{true, false} {
-		t.Run(strconv.FormatBool(chains), func(t *testing.T) {
-			txns := types.Transactions{warmupCall(1, mempoolWarmupTo), warmupCall(0, mempoolWarmupTo, 1, 2)}
-			view, output := warmSenderRounds(t, chains, dependentSlotCode(), txns)
-			_, first := view.Get(kv.StorageDomain, warmupSlotKey(1))
-			require.True(t, first)
-			_, dependent := view.Get(kv.StorageDomain, warmupSlotKey(2))
-			require.Equal(t, chains, dependent, "slot 2")
-			value, ok := view.Get(kv.StorageDomain, warmupSlotKey(0))
-			require.True(t, ok)
-			require.Equal(t, []byte{1}, value)
-			if chains {
-				require.Contains(t, output, "senders=1 chains=1 chainedTxs=2 orphanSucc=0")
-				if statecfg.ExperimentalCommitmentV3 {
-					require.Contains(t, output, "branchPathsWalked=6 ", "three accounts and three slots")
-				}
-			} else {
-				require.Contains(t, output, "senders=1 chains=0 chainedTxs=0 orphanSucc=0")
-			}
-		})
+	txns := types.Transactions{warmupCall(1, mempoolWarmupTo), warmupCall(0, mempoolWarmupTo, 1, 2)}
+	view, output := warmSenderRounds(t, dependentSlotCode(), txns)
+	_, first := view.Get(kv.StorageDomain, warmupSlotKey(1))
+	require.True(t, first)
+	_, dependent := view.Get(kv.StorageDomain, warmupSlotKey(2))
+	require.True(t, dependent, "slot 2")
+	value, ok := view.Get(kv.StorageDomain, warmupSlotKey(0))
+	require.True(t, ok)
+	require.Equal(t, []byte{1}, value)
+	require.Contains(t, output, "chains=1 chainedTxs=2 ")
+	if statecfg.ExperimentalCommitmentV3 {
+		require.Contains(t, output, "branchPathsWalked=6 ", "three accounts and three slots")
 	}
 }
 
@@ -729,7 +717,7 @@ func TestMempoolWarmupSenderChainsCacheOnlyHead(t *testing.T) {
 	create := types.NewContractCreation(0, new(uint256.Int), 200_000, uint256.NewInt(1), program.New().ReturnData(code).Bytes())
 	create.SetSender(accounts.InternAddress(mempoolWarmupFrom))
 	created := types.CreateAddress(mempoolWarmupFrom, 0)
-	view, _ := warmSenderRounds(t, true, []byte{byte(vm.STOP)}, types.Transactions{create, warmupCall(1, created)})
+	view, _ := warmSenderRounds(t, []byte{byte(vm.STOP)}, types.Transactions{create, warmupCall(1, created)})
 	_, called := view.Get(kv.AccountsDomain, mempoolWarmupTo[:])
 	require.True(t, called, "the second transaction must run the new code")
 	account, _ := view.Get(kv.AccountsDomain, created[:])
@@ -741,7 +729,7 @@ func TestMempoolWarmupSenderChainsCacheOnlyHead(t *testing.T) {
 func TestMempoolWarmupSenderChainsFirstTxReverts(t *testing.T) {
 	code := program.New().Push(0).Op(vm.SLOAD, vm.COINBASE, vm.BALANCE, vm.ISZERO, vm.ADD, vm.SLOAD).
 		Sstore(0, 3).Push(0).Push(0).Op(vm.REVERT).Bytes()
-	view, _ := warmSenderRounds(t, true, code, types.Transactions{warmupCall(0, mempoolWarmupTo), warmupCall(1, mempoolWarmupTo)})
+	view, _ := warmSenderRounds(t, code, types.Transactions{warmupCall(0, mempoolWarmupTo), warmupCall(1, mempoolWarmupTo)})
 	_, first := view.Get(kv.StorageDomain, warmupSlotKey(2))
 	require.True(t, first)
 	_, second := view.Get(kv.StorageDomain, warmupSlotKey(1))
@@ -794,7 +782,7 @@ func TestMempoolWarmupSenderChainsRejectedTx(t *testing.T) {
 	for _, txn := range txns {
 		txn.SetSender(accounts.InternAddress(from))
 	}
-	view, _ := warmSenderBatches(t, true, db, config, child, txns)
+	view, _ := warmSenderBatches(t, db, config, child, txns)
 	_, dependent := view.Get(kv.StorageDomain, warmupSlotKey(2))
 	require.True(t, dependent, "a rejection must preserve earlier writes")
 	_, delegated := view.Get(kv.StorageDomain, warmupSlotKey(types.DelegateDesignationCodeSize))
@@ -824,55 +812,30 @@ func TestMempoolWarmupKeyedFrame(t *testing.T) {
 	ordinary := warmupCall(1, mempoolWarmupTo)
 	ordinary.SetSender(accounts.InternAddress(from))
 	db, child := newWarmupNonceState(t, from, program.New().Op(vm.CALLDATASIZE, vm.SLOAD).Bytes())
-	for _, chains := range []bool{true, false} {
-		t.Run(strconv.FormatBool(chains), func(t *testing.T) {
-			view, output := warmSenderBatches(t, chains, db, config, child, types.Transactions{frame}, types.Transactions{ordinary})
-			_, ran := view.Get(kv.StorageDomain, warmupSlotKey(2))
-			require.True(t, ran, "the keyed frame must execute")
-			require.Contains(t, output, "txs=2 senders=1 chains=0 chainedTxs=0 orphanSucc=0")
-		})
-	}
-	_, output := warmSenderBatches(t, true, db, config, child, types.Transactions{frame, ordinary})
-	require.Contains(t, output, "txs=2 senders=1 chains=0 chainedTxs=0 orphanSucc=0")
+	view, output := warmSenderBatches(t, db, config, child, types.Transactions{frame, ordinary})
+	_, ran := view.Get(kv.StorageDomain, warmupSlotKey(2))
+	require.True(t, ran, "the keyed frame must execute")
+	require.Contains(t, output, "txs=2 chains=0 chainedTxs=0 ")
 }
 
-func warmupSlotBatch(count, slots int, gas uint64) ([]byte, types.Transactions) {
+func TestMempoolWarmupSenderChainBranchBudget(t *testing.T) {
+	const slots = 4_000
 	p := program.New().Push(slots)
 	_, loop := p.Jumpdest()
 	p.Push(1).Op(vm.SWAP1, vm.SUB, vm.DUP1).Push(0).Op(vm.CALLDATALOAD, vm.ADD, vm.SLOAD, vm.POP).
 		Op(vm.DUP1).Push(loop).Op(vm.JUMPI)
-	batch := make(types.Transactions, count)
+	batch := make(types.Transactions, 4)
 	for i := range batch {
 		base := uint256.NewInt(uint64(i * slots)).Bytes32()
-		batch[i] = types.NewTransaction(uint64(i), mempoolWarmupTo, new(uint256.Int), gas, uint256.NewInt(1), base[:])
+		batch[i] = types.NewTransaction(uint64(i), mempoolWarmupTo, new(uint256.Int), 9_000_000, uint256.NewInt(1), base[:])
 		batch[i].SetSender(accounts.InternAddress(mempoolWarmupFrom))
 	}
-	return p.Bytes(), batch
-}
-
-func TestMempoolWarmupSenderChainBranchBudget(t *testing.T) {
-	code, batch := warmupSlotBatch(4, 4_000, 9_000_000)
-	for _, chains := range []bool{false, true} {
-		t.Run(strconv.FormatBool(chains), func(t *testing.T) {
-			_, output := warmSenderRounds(t, chains, code, batch)
-			require.Contains(t, output, "slots=16000 ")
-			if statecfg.ExperimentalCommitmentV3 {
-				require.Contains(t, output, "branchPathsWalked=16003 ")
-			} else {
-				require.Contains(t, output, "branchPathsWalked=0 ")
-			}
-		})
-	}
-}
-
-func TestMempoolWarmupBranchBudgetChainsOff(t *testing.T) {
-	code, batch := warmupSlotBatch(5, 7_000, 15_500_000)
-	_, output := warmSenderRounds(t, false, code, slices.Collect(slices.Chunk(batch, 1))...)
-	require.Contains(t, output, "slots=35000 ")
+	_, output := warmSenderRounds(t, p.Bytes(), batch)
+	require.Contains(t, output, "slots=16000 ")
 	if statecfg.ExperimentalCommitmentV3 {
-		require.Contains(t, output, "branchPathsWalked=33502 branchReads=33502 ")
+		require.Contains(t, output, "branchPathsWalked=16003 ")
 	} else {
-		require.Contains(t, output, "branchPathsWalked=0 branchReads=0 ")
+		require.Contains(t, output, "branchPathsWalked=0 ")
 	}
 }
 
@@ -888,20 +851,20 @@ func TestMempoolWarmupFullSenderChain(t *testing.T) {
 	for i := range batch {
 		batch[len(batch)-1-i] = warmupCall(uint64(i), common.Address{18: 55, 19: byte(i)})
 	}
-	_, output := warmSenderBatches(t, true, tracked, chain.TestChainBerlinConfig, mempoolWarmupChild(head), batch)
+	_, output := warmSenderBatches(t, tracked, chain.TestChainBerlinConfig, mempoolWarmupChild(head), batch)
 	require.Equal(t, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, order)
-	require.Contains(t, output, "txs=16 senders=1 chains=1 chainedTxs=16 orphanSucc=0")
+	require.Contains(t, output, "txs=16 chains=1 chainedTxs=16 ")
 }
 
 func TestMempoolWarmupSenderChainsAcrossRounds(t *testing.T) {
 	other := types.NewTransaction(0, mempoolWarmupTo, new(uint256.Int), 100_000, new(uint256.Int), nil)
 	other.SetSender(accounts.InternAddress(common.Address{19: 9}))
-	view, output := warmSenderRounds(t, true, dependentSlotCode(),
+	view, output := warmSenderRounds(t, dependentSlotCode(),
 		types.Transactions{warmupCall(0, mempoolWarmupTo, 1, 2), other},
 		types.Transactions{warmupCall(1, mempoolWarmupTo), warmupCall(3, mempoolWarmupTo)})
 	_, dependent := view.Get(kv.StorageDomain, warmupSlotKey(2))
 	require.False(t, dependent)
-	require.Contains(t, output, "txs=4 senders=2 chains=1 chainedTxs=2 orphanSucc=1")
+	require.Contains(t, output, "txs=4 chains=1 chainedTxs=2 ")
 }
 
 func TestMempoolWarmupRunsTransactionWithItsOwnGas(t *testing.T) {
@@ -1118,9 +1081,6 @@ func TestMempoolWarmupSharesBranchPathBudget(t *testing.T) {
 }
 
 func TestMempoolWarmupRetriesV3PathAtCap(t *testing.T) {
-	previous := dbg.MempoolWarmupSenderChains
-	dbg.MempoolWarmupSenderChains = true
-	t.Cleanup(func() { dbg.MempoolWarmupSenderChains = previous })
 	db, head, txn, _, _ := newMempoolV3Contract(t)
 	child := mempoolWarmupChild(head)
 	for _, n := range []int{1, 2, 4} {

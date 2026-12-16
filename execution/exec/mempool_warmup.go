@@ -20,7 +20,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"maps"
 	"math"
 	"slices"
 	"sync/atomic"
@@ -31,7 +30,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -43,6 +41,7 @@ import (
 	commitmentv3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/receipts"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -68,47 +67,11 @@ var errMempoolWarmupHeadChanged = errors.New("mempool warmup head changed")
 
 type MempoolTransactions func(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error)
 
-type mempoolNonce struct {
-	sender accounts.Address
-	nonce  uint64
-}
-
 type mempoolWarmupStats struct {
-	senders                        map[accounts.Address]struct{}
-	prior                          map[mempoolNonce]struct{}
-	ran                            []mempoolNonce
-	chains, chainedTxs, orphanSucc int
+	chains, chainedTxs             int
 	accounts, slots                int
 	branchPaths                    map[string]struct{}
 	branchPathsWalked, branchReads uint64
-}
-
-func hasKeyedNonce(txn types.Transaction) bool {
-	frame, ok := txn.Unwrap().(*types.FrameTransaction)
-	return ok && !frame.UsesLegacyNonce()
-}
-
-func (s *mempoolWarmupStats) record(sender accounts.Address, txn types.Transaction, count int, prior map[mempoolNonce]struct{}) {
-	if s.senders == nil {
-		s.senders = make(map[accounts.Address]struct{})
-	}
-	s.senders[sender] = struct{}{}
-	if hasKeyedNonce(txn) {
-		return
-	}
-	key := mempoolNonce{sender, txn.GetNonce()}
-	s.ran = append(s.ran, key)
-	if key.nonce > 0 {
-		if _, ok := prior[mempoolNonce{key.sender, key.nonce - 1}]; ok {
-			s.orphanSucc++
-		}
-	}
-	if count == 2 {
-		s.chains++
-		s.chainedTxs += 2
-	} else if count > 2 {
-		s.chainedTxs++
-	}
 }
 
 type mempoolV3Paths struct {
@@ -182,7 +145,7 @@ func (bra *BlockReadAheader) WarmMempool(
 		}
 	}
 	logger.Debug("[mempool warmup] pass", "head", headHash, "rounds", rounds, "txs", seen.Cardinality(),
-		"senders", len(stats.senders), "chains", stats.chains, "chainedTxs", stats.chainedTxs, "orphanSucc", stats.orphanSucc,
+		"chains", stats.chains, "chainedTxs", stats.chainedTxs,
 		"accounts", stats.accounts, "slots", stats.slots, "branchPathsWalked", stats.branchPathsWalked, "branchReads", stats.branchReads,
 		"elapsed", time.Since(start), "cancelled", ctx.Err() != nil, "err", lastErr)
 }
@@ -205,18 +168,13 @@ func checkMempoolWarmupHead(tx kv.TemporalTx, hash common.Hash, height uint64) e
 	return nil
 }
 
-func groupMempoolTxns(ctx context.Context, txns types.Transactions, signer *types.Signer) ([]types.Transactions, error) {
-	if !dbg.MempoolWarmupSenderChains {
-		return slices.Collect(slices.Chunk(txns, 1)), nil
-	}
+func groupMempoolTxns(txns types.Transactions, signer *types.Signer) []types.Transactions {
 	groups := make([]types.Transactions, 0, len(txns))
 	bySender := make(map[accounts.Address]int)
 	for i, txn := range txns {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		sender, err := txn.Sender(*signer)
-		if err != nil || hasKeyedNonce(txn) {
+		frame, isFrame := txn.Unwrap().(*types.FrameTransaction)
+		if err != nil || isFrame && !frame.UsesLegacyNonce() {
 			groups = append(groups, txns[i:i+1:i+1])
 			continue
 		}
@@ -227,21 +185,16 @@ func groupMempoolTxns(ctx context.Context, txns types.Transactions, signer *type
 		bySender[sender] = len(groups)
 		groups = append(groups, txns[i:i+1:i+1])
 	}
-	return groups, nil
+	return groups
 }
 
 func advanceMempoolState(ts *state.TransactionState, rules *chain.Rules, accepted bool) error {
-	if accepted {
-		writes, err := ts.FinalizedWrites(rules)
-		if err != nil {
-			return err
-		}
-		ts.FlushWritesToVersionMap(writes)
-	} else {
-		ts.PublishOrigins()
-	}
 	ts.ResetLogs()
 	ts.EndTransaction()
+	if accepted {
+		return receipts.EndTx(ts, rules, nil)
+	}
+	ts.PublishOrigins()
 	ts.ResetCallIO()
 	return nil
 }
@@ -253,18 +206,11 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 	var next atomic.Int64
 	var stats [mempoolWarmupWorkers]mempoolWarmupStats
 	signer := types.MakeSigner(config, child.Number.Uint64(), child.Time)
-	groups, err := groupMempoolTxns(ctx, txns, signer)
-	if err != nil {
-		return err
-	}
+	groups := groupMempoolTxns(txns, signer)
 	group, workerCtx := errgroup.WithContext(kv.WithNonBlockingAcquire(ctx))
 	workers := min(mempoolWarmupWorkers, len(groups))
 	if v3Paths != nil && v3Paths.retry.Cardinality() != 0 {
 		workers = max(workers, 1)
-	}
-	branchWorkers := mempoolWarmupWorkers
-	if dbg.MempoolWarmupSenderChains {
-		branchWorkers = workers
 	}
 	for worker := range workers {
 		group.Go(func() (err error) {
@@ -295,7 +241,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 			}
 			getter := &mempoolWarmupGetter{
 				StateGetter: readAheadGetter(tx, bra.stateCache, true), ctx: workerCtx, stats: &stats[worker], v3Paths: v3Paths,
-				branchWorkers: branchWorkers,
+				branchWorkers: workers,
 			}
 			if v3Paths != nil {
 				stats[worker].branchPaths = make(map[string]struct{})
@@ -366,26 +312,22 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 							return err
 						}
 					}
-					stats[worker].record(msg.From(), txn, executed, total.prior)
+					if executed == 2 {
+						stats[worker].chains++
+						stats[worker].chainedTxs += 2
+					} else if executed > 2 {
+						stats[worker].chainedTxs++
+					}
 				}
 			}
 			running = common.Hash{}
 			return walkMempoolV3Branches(workerCtx, tx, &stats[worker], v3Paths)
 		})
 	}
-	err = group.Wait()
-	if total.prior == nil {
-		total.prior = make(map[mempoolNonce]struct{})
-		total.senders = make(map[accounts.Address]struct{})
-	}
+	err := group.Wait()
 	for _, worker := range stats {
-		maps.Copy(total.senders, worker.senders)
-		for _, key := range worker.ran {
-			total.prior[key] = struct{}{}
-		}
 		total.chains += worker.chains
 		total.chainedTxs += worker.chainedTxs
-		total.orphanSucc += worker.orphanSucc
 		total.accounts += worker.accounts
 		total.slots += worker.slots
 		total.branchPathsWalked += worker.branchPathsWalked
