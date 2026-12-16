@@ -98,6 +98,16 @@ var stateTypes = func() []string {
 	return out
 }()
 
+// domainTypes is every domain, core or not. Rebuilding a primary from the set's
+// own history needs history and nothing else, so it applies to all of them.
+var domainTypes = func() []string {
+	out := make([]string, 0, kv.DomainLen)
+	for d := range kv.DomainLen {
+		out = append(out, kv.Domain(d).String())
+	}
+	return out
+}()
+
 var optionalTypes = []string{
 	receipt, rcache,
 	kv.FileLogAddressIdx, kv.FileLogTopicsIdx,
@@ -111,7 +121,7 @@ var producers = validateProducers([]Producer{
 	{
 		Name:   "history-asof",
 		Own:    OwnHistory,
-		Emits:  stateTypes,
+		Emits:  domainTypes,
 		Whole:  true,
 		Ranged: true,
 	},

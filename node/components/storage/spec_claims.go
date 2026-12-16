@@ -36,16 +36,39 @@ var _ = traced.Availability_Supply
 var _ = traced.Availability_an_unread_catalogue_faults_rather_than_rejects
 var _ = traced.Availability_an_unread_catalogue_is_not_an_empty_one
 var _ = traced.Availability_supplyAnswer
+var _ = traced.Lookup_Core
+var _ = traced.Lookup_Document
 var _ = traced.Lookup_Near
+var _ = traced.Lookup_Qualified
 var _ = traced.Lookup_Reacquisition
+var _ = traced.Lookup_Readable
+var _ = traced.Lookup_Recourse
+var _ = traced.Lookup_Section
+var _ = traced.Lookup_Source
+var _ = traced.Lookup_Window
 var _ = traced.Lookup_a_coordinate_no_reachable_supplier_offers_is_unreadable
+var _ = traced.Lookup_a_core_document_reads_without_the_extension
+var _ = traced.Lookup_a_core_namespace_fails_rather_than_narrowing
+var _ = traced.Lookup_a_cycle_in_one_branch_never_reaches_a_source
+var _ = traced.Lookup_a_cycle_of_two_never_reaches_a_source
+var _ = traced.Lookup_a_derived_namespace_cannot_be_produced_past_its_source
 var _ = traced.Lookup_a_gate_wider_than_its_fill_refuses_what_it_alone_names
+var _ = traced.Lookup_a_lapse_that_reaches_the_catalogue_answers_absent
+var _ = traced.Lookup_a_lapsed_window_withdraws_the_supplier_not_the_catalogue
+var _ = traced.Lookup_a_namespace_that_reads_itself_never_reaches_a_source
 var _ = traced.Lookup_a_naming_read_off_the_name_ignores_residency
 var _ = traced.Lookup_a_record_at_the_start_makes_the_checks_agree
+var _ = traced.Lookup_a_source_is_reached_in_one_step
+var _ = traced.Lookup_a_source_namespace_is_always_producible
+var _ = traced.Lookup_a_source_reached_by_two_paths_still_reaches
 var _ = traced.Lookup_a_wanted_range_above_the_unwind_is_rebuilt
 var _ = traced.Lookup_a_wanted_range_below_the_unwind_is_refetched
+var _ = traced.Lookup_a_window_stands_exactly_until_its_deadline
 var _ = traced.Lookup_absent_means_the_catalogue_does_not_name_it
 var _ = traced.Lookup_acquisition
+var _ = traced.Lookup_an_extension_in_the_core_document_breaks_the_core_reader
+var _ = traced.Lookup_an_offer_without_a_window_never_lapses
+var _ = traced.Lookup_an_unknown_section_rejects_the_whole_document
 var _ = traced.Lookup_an_unwanted_range_is_withdrawn
 var _ = traced.Lookup_an_unwind_lowers_the_retention_floor
 var _ = traced.Lookup_coveredByOffer
@@ -53,6 +76,8 @@ var _ = traced.Lookup_coveredBySpelling
 var _ = traced.Lookup_deciding_coverage_on_the_spelling_can_miss_an_offer
 var _ = traced.Lookup_descend
 var _ = traced.Lookup_descending_past_a_covering_level_loses_its_answer
+var _ = traced.Lookup_documentFor
+var _ = traced.Lookup_every_source_is_required
 var _ = traced.Lookup_gatePasses
 var _ = traced.Lookup_holds
 var _ = traced.Lookup_independentOfResidency
@@ -60,17 +85,28 @@ var _ = traced.Lookup_naming_from_residency_unnames_an_absent_type
 var _ = traced.Lookup_nearCovers
 var _ = traced.Lookup_nearCoversByRecord
 var _ = traced.Lookup_offerOf
+var _ = traced.Lookup_offerStands
 var _ = traced.Lookup_offered
 var _ = traced.Lookup_one_set_lets_the_fill_satisfy_the_gate
+var _ = traced.Lookup_only_an_optional_namespace_may_be_disabled
 var _ = traced.Lookup_placed
 var _ = traced.Lookup_placing_is_idempotent
 var _ = traced.Lookup_placing_preserves_the_offer
+var _ = traced.Lookup_producible
+var _ = traced.Lookup_reachesSource
 var _ = traced.Lookup_reaching_a_supplier_that_offers_it_answers_value
 var _ = traced.Lookup_reacquire
+var _ = traced.Lookup_readWith
+var _ = traced.Lookup_recourse
+var _ = traced.Lookup_releasing_a_source_strands_what_reads_it
+var _ = traced.Lookup_reproducible
 var _ = traced.Lookup_retentionFloor
 var _ = traced.Lookup_the_first_record_is_not_the_coverage_start
+var _ = traced.Lookup_the_namespace_names_the_document
 var _ = traced.Lookup_the_offer_does_not_depend_on_the_spelling
 var _ = traced.Lookup_the_union_covers_what_no_single_supplier_does
+var _ = traced.Lookup_two_namespaces_do_not_share_a_document
+var _ = traced.Lookup_types_of_one_namespace_share_a_document
 var _ = traced.Lookup_unreachability_never_answers_absent
 var _ = traced.Retention_a_consumer_fetches_nothing_below_its_frontier
 var _ = traced.Retention_an_offer_does_not_widen_read_retention
@@ -98,11 +134,14 @@ var _ = isHistoryOrIdxOrAccessor
 // Lookup.coveredByOffer, Lookup.coveredBySpelling, Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer, Lookup.holds, Lookup.offerOf, Lookup.offered, Lookup.placed, Lookup.placing_is_idempotent, Lookup.placing_preserves_the_offer, Lookup.reaching_a_supplier_that_offers_it_answers_value, Lookup.the_offer_does_not_depend_on_the_spelling, Lookup.the_union_covers_what_no_single_supplier_does
 var _ = itemsForHoles
 
-// Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_type
-var _ = overrideActionForDomain
-
 // Lookup.Reacquisition, Lookup.a_wanted_range_above_the_unwind_is_rebuilt, Lookup.a_wanted_range_below_the_unwind_is_refetched, Lookup.an_unwanted_range_is_withdrawn, Lookup.an_unwind_lowers_the_retention_floor, Lookup.reacquire, Lookup.retentionFloor
 var _ = reacquisitionFor
+
+// Lookup.Core, Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Recourse, Lookup.Section, Lookup.Source, Lookup.Window, Lookup.a_core_document_reads_without_the_extension, Lookup.a_core_namespace_fails_rather_than_narrowing, Lookup.a_cycle_in_one_branch_never_reaches_a_source, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_derived_namespace_cannot_be_produced_past_its_source, Lookup.a_lapse_that_reaches_the_catalogue_answers_absent, Lookup.a_lapsed_window_withdraws_the_supplier_not_the_catalogue, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_namespace_is_always_producible, Lookup.a_source_reached_by_two_paths_still_reaches, Lookup.a_window_stands_exactly_until_its_deadline, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_offer_without_a_window_never_lapses, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.every_source_is_required, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_type, Lookup.offerStands, Lookup.only_an_optional_namespace_may_be_disabled, Lookup.producible, Lookup.reachesSource, Lookup.readWith, Lookup.recourse, Lookup.releasing_a_source_strands_what_reads_it, Lookup.reproducible, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
+var _ = resolveUnwindAction
+
+// Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
+var _ = unwindConditions
 
 // Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
 var _ = walkDomainHistoryStart
@@ -115,3 +154,6 @@ var _ = walkStateDomains
 
 // Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
 var _ historyCoverage
+
+// Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
+var _ historyProbe

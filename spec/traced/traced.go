@@ -2278,6 +2278,64 @@ var LifecycleAdvertise = Translation{
 	},
 }
 
+// StorageHistoryProbe is the recorded translation of 7 rules into
+// node/components/storage/provider_unwind_conditions.go, historyProbe.
+//
+// Rules carried:
+//   - Lookup.Near, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descend, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 33f0737d244c0d1d; the profile that produced this record does not describe it.
+var StorageHistoryProbe = Translation{
+	File:     "node/components/storage/provider_unwind_conditions.go",
+	Decl:     "historyProbe",
+	Hash:     "33f0737d244c0d1d",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_Near,
+		Lookup_a_record_at_the_start_makes_the_checks_agree,
+		Lookup_descend,
+		Lookup_descending_past_a_covering_level_loses_its_answer,
+		Lookup_nearCovers,
+		Lookup_nearCoversByRecord,
+		Lookup_the_first_record_is_not_the_coverage_start,
+	},
+}
+
+// StorageUnwindConditions is the recorded translation of 7 rules into
+// node/components/storage/provider_unwind_conditions.go, unwindConditions.
+//
+// Rules carried:
+//   - Lookup.Near, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descend, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 0f3e4664f802b805; a test runs it.
+var StorageUnwindConditions = Translation{
+	File:     "node/components/storage/provider_unwind_conditions.go",
+	Decl:     "unwindConditions",
+	Hash:     "0f3e4664f802b805",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Near,
+		Lookup_a_record_at_the_start_makes_the_checks_agree,
+		Lookup_descend,
+		Lookup_descending_past_a_covering_level_loses_its_answer,
+		Lookup_nearCovers,
+		Lookup_nearCoversByRecord,
+		Lookup_the_first_record_is_not_the_coverage_start,
+	},
+}
+
 // StorageProviderAvailableFiles is the recorded translation of 4 rules into
 // node/components/storage/provider_unwind_history_ensure.go,
 // Provider.availableFiles.
@@ -2598,25 +2656,97 @@ var StorageReacquisitionFor = Translation{
 	},
 }
 
-// StorageOverrideActionForDomain is the recorded translation of 3 rules
-// into node/components/storage/provider_unwind_state_plan.go,
-// overrideActionForDomain.
+// StorageResolveUnwindAction is the recorded translation of 39 rules into
+// node/components/storage/provider_unwind_state_plan.go,
+// resolveUnwindAction.
 //
 // Rules carried:
+//   - Lookup.Core, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Qualified, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Readable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Recourse, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Section, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Window, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_core_document_reads_without_the_extension, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_core_namespace_fails_rather_than_narrowing, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_cycle_in_one_branch_never_reaches_a_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_cycle_of_two_never_reaches_a_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_derived_namespace_cannot_be_produced_past_its_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_lapse_that_reaches_the_catalogue_answers_absent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_lapsed_window_withdraws_the_supplier_not_the_catalogue, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_namespace_that_reads_itself_never_reaches_a_source, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_naming_read_off_the_name_ignores_residency, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_source_is_reached_in_one_step, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_source_namespace_is_always_producible, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_source_reached_by_two_paths_still_reaches, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_window_stands_exactly_until_its_deadline, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_extension_in_the_core_document_breaks_the_core_reader, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_offer_without_a_window_never_lapses, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unknown_section_rejects_the_whole_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.documentFor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.every_source_is_required, in spec/lean/Archival/Lookup.lean
 //   - Lookup.independentOfResidency, in spec/lean/Archival/Lookup.lean
 //   - Lookup.naming_from_residency_unnames_an_absent_type, in spec/lean/Archival/Lookup.lean
+//   - Lookup.offerStands, in spec/lean/Archival/Lookup.lean
+//   - Lookup.only_an_optional_namespace_may_be_disabled, in spec/lean/Archival/Lookup.lean
+//   - Lookup.producible, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reachesSource, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readWith, in spec/lean/Archival/Lookup.lean
+//   - Lookup.recourse, in spec/lean/Archival/Lookup.lean
+//   - Lookup.releasing_a_source_strands_what_reads_it, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reproducible, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_namespace_names_the_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_namespaces_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.types_of_one_namespace_share_a_document, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 74d6604235b5f0aa; a test runs it.
-var StorageOverrideActionForDomain = Translation{
+// Code hash 40067db0a837b529; a test runs it.
+var StorageResolveUnwindAction = Translation{
 	File:     "node/components/storage/provider_unwind_state_plan.go",
-	Decl:     "overrideActionForDomain",
-	Hash:     "74d6604235b5f0aa",
+	Decl:     "resolveUnwindAction",
+	Hash:     "40067db0a837b529",
 	Evidence: "exercised",
 	Rules: []Rule{
+		Lookup_Core,
+		Lookup_Document,
+		Lookup_Qualified,
+		Lookup_Readable,
+		Lookup_Recourse,
+		Lookup_Section,
+		Lookup_Source,
+		Lookup_Window,
+		Lookup_a_core_document_reads_without_the_extension,
+		Lookup_a_core_namespace_fails_rather_than_narrowing,
+		Lookup_a_cycle_in_one_branch_never_reaches_a_source,
+		Lookup_a_cycle_of_two_never_reaches_a_source,
+		Lookup_a_derived_namespace_cannot_be_produced_past_its_source,
+		Lookup_a_lapse_that_reaches_the_catalogue_answers_absent,
+		Lookup_a_lapsed_window_withdraws_the_supplier_not_the_catalogue,
+		Lookup_a_namespace_that_reads_itself_never_reaches_a_source,
 		Lookup_a_naming_read_off_the_name_ignores_residency,
+		Lookup_a_source_is_reached_in_one_step,
+		Lookup_a_source_namespace_is_always_producible,
+		Lookup_a_source_reached_by_two_paths_still_reaches,
+		Lookup_a_window_stands_exactly_until_its_deadline,
+		Lookup_an_extension_in_the_core_document_breaks_the_core_reader,
+		Lookup_an_offer_without_a_window_never_lapses,
+		Lookup_an_unknown_section_rejects_the_whole_document,
+		Lookup_documentFor,
+		Lookup_every_source_is_required,
 		Lookup_independentOfResidency,
 		Lookup_naming_from_residency_unnames_an_absent_type,
+		Lookup_offerStands,
+		Lookup_only_an_optional_namespace_may_be_disabled,
+		Lookup_producible,
+		Lookup_reachesSource,
+		Lookup_readWith,
+		Lookup_recourse,
+		Lookup_releasing_a_source_strands_what_reads_it,
+		Lookup_reproducible,
+		Lookup_the_namespace_names_the_document,
+		Lookup_two_namespaces_do_not_share_a_document,
+		Lookup_types_of_one_namespace_share_a_document,
 	},
 }
 

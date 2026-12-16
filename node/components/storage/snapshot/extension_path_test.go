@@ -321,3 +321,19 @@ func TestAProducerEmittingAnUnknownTypeIsRefused(t *testing.T) {
 		validateProducers([]Producer{{Name: "x", Emits: []string{receipt}}}, registry)
 	})
 }
+
+// Rebuilding a primary from the set's own history needs history and nothing
+// else, so every domain that keeps history can be rebuilt that way - an
+// optional domain as much as a core one.
+func TestEveryDomainIsRebuildableFromItsOwnHistory(t *testing.T) {
+	t.Parallel()
+	var asof Producer
+	for _, p := range producers {
+		if p.Name == "history-asof" {
+			asof = p
+		}
+	}
+	for d := range kv.DomainLen {
+		require.Contains(t, asof.Emits, kv.Domain(d).String())
+	}
+}

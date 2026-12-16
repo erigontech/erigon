@@ -17,9 +17,9 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 
-	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
@@ -166,42 +166,38 @@ type classifiedFiles struct {
 	inPlace []bool // parallel to regen: true if regenInPlace, false if regenTruncate
 }
 
-// overrideActionForDomain adjusts a per-file action after the
-// topological classifier based on the prune-mode IX-horizon check.
+// resolveUnwindAction answers what an unwind does with one classified file by
+// asking the registry which producer can make the type over the range, instead
+// of switching on the domain.
 //
-// Under `--prune.mode=minimal` the IX only covers the last ~100k
-// blocks; a deep mode-B target below that horizon makes per-key AsOf
-// impossible. Per-domain policy:
-//   - Receipt and its rcache: regen actions become actionRemove
-//     (forward-exec restores every value; receipt keys are re-written
-//     on every txN, so retire produces a fresh .kv naturally).
-//   - Commitment: pass through — regen uses the compute's captured
-//     branches (via WriteCommitmentBoundaryFileV4) plus an encoded
-//     anchor, not per-key AsOf, so the IX horizon doesn't apply.
-//   - Accounts/storage/code: error (silent removal would lose state
-//     for keys last written pre-target and never touched since).
-//   - actionKeep / actionRemove: no AsOf lookup performed, always
-//     pass through.
-func overrideActionForDomain(action stateFileAction, domain kv.Domain, ixCoversTarget bool) (stateFileAction, error) {
-	if ixCoversTarget {
-		return action, nil
-	}
+// A regen stands only where the plan runs on what the node already has open. A
+// plan that reads from elsewhere means the file is cut back to the boundary at
+// or below and the range produced again, which is the refill the caller is
+// handed. No plan at all is the end of the line: a core type fails, and an
+// optional one is cut back for the caller to turn off.
+func resolveUnwindAction(action stateFileAction, typ string, c snapshot.Conditions) (stateFileAction, []snapshot.Step, error) {
 	switch action {
 	case actionKeep, actionRemove:
-		return action, nil
+		return action, nil, nil
 	case actionRegenInPlace, actionRegenTruncate:
-		switch domain {
-		case kv.ReceiptDomain, kv.RCacheDomain:
-			return actionRemove, nil
-		case kv.CommitmentDomain:
-			return action, nil
-		default:
-			return 0, fmt.Errorf("domain %s history pruned past unwind target: regen requires history the pruning contract has removed", domain)
-		}
 	default:
-		return 0, fmt.Errorf("overrideActionForDomain: unknown stateFileAction %d", action)
+		return 0, nil, fmt.Errorf("resolveUnwindAction: unknown stateFileAction %d", action)
+	}
+
+	plan, ok := snapshot.Resolve(typ, c)
+	switch {
+	case ok && snapshot.InPlace(plan):
+		return action, nil, nil
+	case ok:
+		return actionRemove, plan, nil
+	case snapshot.Core(snapshot.QualifyType(typ).Namespace):
+		return 0, nil, fmt.Errorf("type %s cannot be produced over the unwind range: %w", typ, errNoProducerForRange)
+	default:
+		return actionRemove, nil, nil
 	}
 }
+
+var errNoProducerForRange = errors.New("no registered producer can be run over the range")
 
 // planStateFileActions iterates the input files and returns the
 // per-action partition. Used by regenerateBoundaryStepFiles to drive

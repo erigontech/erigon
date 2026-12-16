@@ -22,8 +22,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
-
-	"github.com/erigontech/erigon/db/kv"
 )
 
 // classifyStateFileForUnwind: per-file rule tests. Each case is one
@@ -296,82 +294,6 @@ func TestPlan_EmptyInput(t *testing.T) {
 	require.Empty(t, got.remove)
 }
 
-// overrideActionForDomain: per-file, per-domain override rule that
-// applies AFTER classifyStateFileForUnwind. Applies IX-horizon
-// policy under --prune.mode=minimal:
-//   - Receipt and its rcache: regen → actionRemove (forward-exec
-//     restores; keys re-written every txN).
-//   - Commitment: pass through — regen uses compute's captured
-//     branches via WriteCommitmentBoundaryFileV4 (mode-C v4 emit),
-//     not per-key AsOf, so IX horizon doesn't apply.
-//   - Accounts/storage/code: error (silent removal would lose state).
-//   - actionKeep / actionRemove: no AsOf, pass through.
-func TestOverrideActionForDomain(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name           string
-		action         stateFileAction
-		domain         kv.Domain
-		ixCoversTarget bool
-		wantAction     stateFileAction
-		wantErr        bool
-	}{
-		// Commitment truncate passes through — mode-C v4 emit uses
-		// compute's captured branches, no per-key AsOf, so IX-horizon
-		// pass-through applies (see WriteCommitmentBoundaryFileV4).
-		{"commitment truncate unchanged (ix covered)", actionRegenTruncate, kv.CommitmentDomain, true, actionRegenTruncate, false},
-		{"commitment truncate unchanged (ix pruned)", actionRegenTruncate, kv.CommitmentDomain, false, actionRegenTruncate, false},
-
-		// Commitment aligned in-place stays as regen (anchor replacement).
-		{"commitment regen-in-place unchanged (ix covered)", actionRegenInPlace, kv.CommitmentDomain, true, actionRegenInPlace, false},
-		{"commitment regen-in-place unchanged (ix pruned)", actionRegenInPlace, kv.CommitmentDomain, false, actionRegenInPlace, false},
-
-		// Commitment keep/remove pass through.
-		{"commitment keep unchanged", actionKeep, kv.CommitmentDomain, true, actionKeep, false},
-		{"commitment remove unchanged", actionRemove, kv.CommitmentDomain, false, actionRemove, false},
-
-		// IX covers target: non-commitment pass-through.
-		{"covered: receipt regen-in-place", actionRegenInPlace, kv.ReceiptDomain, true, actionRegenInPlace, false},
-		{"covered: accounts regen-truncate", actionRegenTruncate, kv.AccountsDomain, true, actionRegenTruncate, false},
-		{"covered: receipt keep", actionKeep, kv.ReceiptDomain, true, actionKeep, false},
-		{"covered: storage remove", actionRemove, kv.StorageDomain, true, actionRemove, false},
-
-		// IX doesn't cover: receipt regen actions become remove.
-		{"pruned: receipt regen-in-place → remove", actionRegenInPlace, kv.ReceiptDomain, false, actionRemove, false},
-		{"pruned: receipt regen-truncate → remove", actionRegenTruncate, kv.ReceiptDomain, false, actionRemove, false},
-
-		// IX doesn't cover: rcache is a cache of receipt, rebuilt by the
-		// same forward exec, so its regen actions become remove too.
-		{"pruned: rcache regen-in-place → remove", actionRegenInPlace, kv.RCacheDomain, false, actionRemove, false},
-		{"pruned: rcache regen-truncate → remove", actionRegenTruncate, kv.RCacheDomain, false, actionRemove, false},
-		{"covered: rcache regen-in-place", actionRegenInPlace, kv.RCacheDomain, true, actionRegenInPlace, false},
-
-		// IX doesn't cover: receipt keep/remove pass through (no AsOf needed).
-		{"pruned: receipt keep unchanged", actionKeep, kv.ReceiptDomain, false, actionKeep, false},
-		{"pruned: receipt remove unchanged", actionRemove, kv.ReceiptDomain, false, actionRemove, false},
-
-		// IX doesn't cover: non-receipt/non-commitment regen actions error.
-		{"pruned: accounts regen-in-place errors", actionRegenInPlace, kv.AccountsDomain, false, 0, true},
-		{"pruned: storage regen-truncate errors", actionRegenTruncate, kv.StorageDomain, false, 0, true},
-		{"pruned: code regen-in-place errors", actionRegenInPlace, kv.CodeDomain, false, 0, true},
-
-		// IX doesn't cover: non-receipt keep/remove pass through (no AsOf needed).
-		{"pruned: accounts keep unchanged", actionKeep, kv.AccountsDomain, false, actionKeep, false},
-		{"pruned: storage remove unchanged", actionRemove, kv.StorageDomain, false, actionRemove, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := overrideActionForDomain(tc.action, tc.domain, tc.ixCoversTarget)
-			if tc.wantErr {
-				require.Error(t, err)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, tc.wantAction, got)
-		})
-	}
-}
-
 // TestClassifyV4StateFileForUnwind pins the exact-range verdict for v4 state
 // files. They are cut mid-step, so the step classifier cannot place them: it
 // sees no step range and keeps every one, leaving content past the target
@@ -440,5 +362,74 @@ func TestPlanStateFileUnwind_V4Files(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, planStateFileUnwind(entry(tc.file), stepSize, lastTxNum, alignedTxNum, true))
 		})
+	}
+}
+
+// The planner asks the registry which producer can refill a range, rather than
+// switching on the domain. The switch's premise — that forward execution
+// restores every value — holds only above the boundary, and every regen action
+// applies to content below it.
+func TestTheRegenDecisionComesFromTheRegistry(t *testing.T) {
+	t.Parallel()
+	ownHistory := func(typ string) snapshot.Conditions {
+		return snapshot.Conditions{
+			Held:       func(snapshot.Read) bool { return false },
+			Obtainable: func(snapshot.Read) bool { return false },
+			OwnHistory: func(t string) bool { return t == typ },
+		}
+	}
+	sourceHistoryHeld := snapshot.Conditions{
+		Held: func(r snapshot.Read) bool {
+			return r.Namespace == snapshot.NamespaceBlocks ||
+				(r.Namespace == snapshot.NamespaceDomains && r.History)
+		},
+		Obtainable: func(snapshot.Read) bool { return false },
+		OwnHistory: func(string) bool { return false },
+	}
+	nothing := snapshot.Conditions{
+		Held:       func(snapshot.Read) bool { return false },
+		Obtainable: func(snapshot.Read) bool { return false },
+		OwnHistory: func(string) bool { return false },
+	}
+
+	// Its own history covers the range, so the regen the classifier chose
+	// stands: it runs against what the node already has open.
+	action, refill, err := resolveUnwindAction(actionRegenTruncate, "accounts", ownHistory("accounts"))
+	require.NoError(t, err)
+	require.Equal(t, actionRegenTruncate, action)
+	require.Empty(t, refill)
+
+	// Per-key AsOf is a property of having history, not of being core: an
+	// optional domain with its own history regenerates in place like any other.
+	action, refill, err = resolveUnwindAction(actionRegenTruncate, "rcache", ownHistory("rcache"))
+	require.NoError(t, err)
+	require.Equal(t, actionRegenTruncate, action)
+	require.Empty(t, refill)
+
+	// No own history, but a producer that reads the state history can run: the
+	// file is cut back and the range produced again.
+	action, refill, err = resolveUnwindAction(actionRegenTruncate, "rcache", sourceHistoryHeld)
+	require.NoError(t, err)
+	require.Equal(t, actionRemove, action)
+	require.NotEmpty(t, refill, "the cut leaves a range to produce")
+
+	// Neither: an optional type is cut back with nothing to refill it, which is
+	// what wipe-and-disable is for.
+	action, refill, err = resolveUnwindAction(actionRegenTruncate, "rcache", nothing)
+	require.NoError(t, err)
+	require.Equal(t, actionRemove, action)
+	require.Empty(t, refill)
+
+	// Neither, and core: execution cannot proceed, so it fails rather than
+	// narrowing.
+	_, _, err = resolveUnwindAction(actionRegenTruncate, "accounts", nothing)
+	require.Error(t, err)
+
+	// Keep and remove ask nothing of the registry: no map runs for them.
+	for _, a := range []stateFileAction{actionKeep, actionRemove} {
+		got, refill, err := resolveUnwindAction(a, "accounts", nothing)
+		require.NoError(t, err)
+		require.Equal(t, a, got)
+		require.Empty(t, refill)
 	}
 }

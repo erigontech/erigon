@@ -226,6 +226,21 @@ func resolveRead(r Read, c Conditions, onPath map[string]bool) ([]Step, bool) {
 
 // typesOf answers in a stable order, so that one set of conditions always
 // resolves to the same plan.
+// InPlace reports whether a plan runs on what the node already has open: one
+// run, reading nothing from elsewhere. Anything more means the range has to be
+// brought about before the type can be, which a regen in place cannot do.
+func InPlace(plan []Step) bool {
+	if len(plan) != 1 || plan[0].Verb != VerbProduce {
+		return false
+	}
+	for _, p := range producers {
+		if p.Name == plan[0].Producer {
+			return len(p.Reads) == 0
+		}
+	}
+	return false
+}
+
 func typesOf(ns string) []string {
 	var out []string
 	for token := range registry {

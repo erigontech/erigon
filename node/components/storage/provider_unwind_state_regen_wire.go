@@ -245,26 +245,28 @@ func (p *Provider) regenerateBoundaryStepFiles(
 			anchor = commitmentAnchor
 		}
 
-		// Probe once per domain: does this domain's IX cover the AsOf
-		// lookup ts (lastTxNum+1)? Under --prune.mode=minimal the IX
-		// only covers the last ~100k blocks; a deep unwind can target
-		// a txN below that horizon. Regen's per-key AsOf would then
-		// raise "data before txNum=<horizon> not available".
-		// overrideActionForDomain resolves this per-domain.
-		ixStart, _ := tx.Debug().HistoryStartFrom(kvDomain)
-		ixCoversTarget := ixStart <= lastTxNum+1
-		if !ixCoversTarget {
-			p.logger.Warn("mode-B unwind: domain IX pruned past target",
-				"domain", sd, "ixStart", ixStart, "target", lastTxNum+1)
+		// A regen's per-key AsOf reads the domain's own history at the
+		// unwind target. Ask what the history covers, not where its first
+		// record sits: a prune floor lands on a step boundary and the txNum
+		// of that record belongs to the step below, so no domain records a
+		// change on the floor itself.
+		conditions := unwindConditions(tx.Debug(), lastTxNum)
+		if !conditions.OwnHistory(string(sd)) {
+			p.logger.Warn("mode-B unwind: domain history does not cover target",
+				"domain", sd, "coverageStart", tx.Debug().HistoryCoverageStart(kvDomain), "target", lastTxNum+1)
 		}
 
 		// Walk every file; map each to an action via classifyStateFileForUnwind.
 		for _, fileEntry := range domainFiles {
 			plan := planStateFileUnwind(fileEntry, stepSize, lastTxNum, recompute.alignedTxNum, recompute.alignedBranches != nil)
 			action := plan.action
-			action, err = overrideActionForDomain(action, kvDomain, ixCoversTarget)
+			action, refill, err := resolveUnwindAction(action, string(sd), conditions)
 			if err != nil {
 				return nil, fmt.Errorf("classify %s file %s: %w", sd, fileEntry.Name, err)
+			}
+			if len(refill) > 0 {
+				p.logger.Info("mode-B unwind: range to produce again",
+					"type", string(sd), "file", fileEntry.Name, "steps", len(refill))
 			}
 			switch action {
 			case actionKeep:
