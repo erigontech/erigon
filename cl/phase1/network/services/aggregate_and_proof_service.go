@@ -214,9 +214,6 @@ func seenAggregatorError(immediate bool, seenRoot, root common.Hash) error {
 }
 
 func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndProof *SignedAggregateAndProofForGossip) error {
-	if _, _, err := a.checkSeenAggregator(aggregateAndProof); err != nil {
-		return err
-	}
 	signedAggregate := aggregateAndProof.SignedAggregateAndProof
 	var signature1, signingRoot1, pubKey1, signature2, signingRoot2, pubKey2 []byte
 	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
