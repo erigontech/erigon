@@ -244,13 +244,6 @@ func TestVerifyPayloadAttestationBatchMatchesSinglePath(t *testing.T) {
 	firstBatchSize := make(chan int, 1)
 	var recordFirstBatch sync.Once
 	ours := make(map[string]bool, count)
-	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, []bls.Signature, error) {
-		// A verifier left running by an earlier test can call this hook too: count only batches with this test's entries.
-		if slices.ContainsFunc(signatures, func(s []byte) bool { return ours[string(s)] }) {
-			recordFirstBatch.Do(func() { firstBatchSize <- len(signatures) })
-		}
-		return realVerifyMultipleSignatures(signatures, signRoots, pks)
-	}
 
 	root := make([]byte, 32)
 	otherRoot := make([]byte, 32)
@@ -294,6 +287,15 @@ func TestVerifyPayloadAttestationBatchMatchesSinglePath(t *testing.T) {
 			Pks:        [][]byte{publicKey},
 			F:          func() {},
 		})
+	}
+
+	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, []bls.Signature, error) {
+		// A verifier left running by an earlier test can call this hook too: count only batches with this test's entries.
+		// Installed after ours is filled, so that verifier never reads the map while it is written.
+		if slices.ContainsFunc(signatures, func(s []byte) bool { return ours[string(s)] }) {
+			recordFirstBatch.Do(func() { firstBatchSize <- len(signatures) })
+		}
+		return realVerifyMultipleSignatures(signatures, signRoots, pks)
 	}
 
 	// Fake time: the 20 ms flush tick cannot fire while the queued entries are drained.
