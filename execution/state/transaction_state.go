@@ -1503,7 +1503,12 @@ func (ts *TransactionState) CommitPendingDelegations() error {
 	if len(j.pendingDelegations) == 0 {
 		return nil
 	}
-	for _, authority := range slices.SortedFunc(maps.Keys(j.pendingDelegations), accounts.Address.Cmp) {
+	authorities := make([]accounts.Address, 0, len(j.pendingDelegations))
+	for authority := range j.pendingDelegations {
+		authorities = append(authorities, authority)
+	}
+	slices.SortFunc(authorities, accounts.Address.Cmp)
+	for _, authority := range authorities {
 		delegate := j.pendingDelegations[authority]
 		if err := ts.SetCode(authority, types.AddressToDisabledDelegation(delegate), tracing.CodeChangeSelfDelegation); err != nil {
 			return err
