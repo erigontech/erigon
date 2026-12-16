@@ -1243,6 +1243,71 @@ func TestFramePoolRejectedReplacementPreservesValidationBudget(t *testing.T) {
 	}
 }
 
+func TestFramePoolPrioritizesNewlyEligibleFrameOnRetry(t *testing.T) {
+	for _, conflict := range []string{"higher tip", "reclaimed authorization"} {
+		t.Run(conflict, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, pool, first := framePoolEnv(t)
+				second := common.Address{2}
+				require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, first, second), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+				restoreParkedFrame(t, pool, framePoolSlotWithNonce(t, first, 1, 10, 20))
+				restoreParkedFrame(t, pool, framePoolSlotWithNonce(t, second, 1, 10, 20))
+
+				// Increasing the transfer value makes the required tip depend on sender
+				// count. This tip covers one pooled transaction but not two.
+				replacement := func(fee uint64) *TxnSlot {
+					tx := newTestTxnSlot(1, 0, 12, fee, 21_000)
+					tx.Txn.GetValue().SetUint64(1)
+					return encodeRemoteTxn(t, tx)
+				}
+				blocked := framePoolSlot(t, first, 1, 2)
+				eligible := framePoolSlot(t, second, 1, 2)
+				var batch TxnSlots
+				var want []txpoolcfg.DiscardReason
+				switch conflict {
+				case "higher tip":
+					batch.Append(newTestSenderTxnSlot(t, first, 2), first[:], true)
+					batch.Append(replacement(30), first[:], true)
+					want = []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.NotReplaced}
+				case "reclaimed authorization":
+					holder, _ := newTestSetCodeWithAuthorization(t, pool.chainID, 2)
+					requireLocalTxnResult(t, ctx, pool, first, holder, txpoolcfg.Success)
+					claim := func(nonce uint64) *TxnSlot {
+						tx := newTestSetCodeTxnSlot(nonce, 0, 12, 30, 100_000)
+						tx.Txn.(*types.SetCodeTransaction).Authorizations = holder.Txn.GetAuthorizations()
+						return encodeRemoteTxn(t, tx)
+					}
+					batch.Append(encodeRemoteTxn(t, newTestTxnSlot(2, 0, 2, 4, 21_000)), first[:], true)
+					batch.Append(claim(3), first[:], true)
+					batch.Append(claim(1), first[:], true)
+					want = []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.ErrAuthorityReserved}
+				}
+				batch.Append(blocked, first[:], true)
+				// The second replacement becomes eligible once validation rules out
+				// the earlier transaction that would have raised its required tip.
+				batch.Append(encodeRemoteTxn(t, newTestTxnSlot(2, 0, 1, common.Ether, 21_000)), second[:], true)
+				batch.Append(replacement(31), second[:], true)
+				batch.Append(eligible, second[:], true)
+
+				backend := pool.ethBackend.(*frameValidationBackend)
+				backend.payer = second
+				pool.ethBackend = &frameValidationFuncBackend{validate: func(ctx context.Context, req *remoteproto.FrameValidationRequest) (*remoteproto.FrameValidationReply, error) {
+					if bytes.Equal(req.Transaction, blocked.Rlp) {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return backend.FrameValidation(ctx, req)
+				}}
+				reasons, err := pool.AddLocalTxns(ctx, batch)
+				require.NoError(t, err)
+				want = append(want, txpoolcfg.InvalidFrame, txpoolcfg.InsufficientFunds, txpoolcfg.Success, txpoolcfg.Success)
+				require.Equal(t, want, reasons)
+				require.Contains(t, pool.byHash, string(eligible.IDHash[:]))
+			})
+		})
+	}
+}
+
 func TestFramePoolBlobReplacementBelowPendingBlobFee(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	original := framePoolSlot(t, sender, 1, 2)
@@ -1358,12 +1423,15 @@ func TestFramePoolRechecksReplacementTipAfterSenderCountDrops(t *testing.T) {
 		pool.discardLocked(entry, txpoolcfg.Mined)
 	}
 	var batch TxnSlots
+	// The first input passes validation but cannot outbid the parked frame.
+	// Counting it as another slot must not prevent the next replacement.
+	batch.Append(encodeRemoteTxn(t, newTestTxnSlot(original.Nonce, 0, 1, 2, 21_000)), sender[:], true)
 	batch.Append(encodeRemoteTxn(t, replacement), sender[:], true)
 	batch.Append(blocked, sender[:], true)
 	batch.Append(independent, other[:], true)
 	reasons, err := pool.AddLocalTxns(ctx, batch)
 	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NotReplaced, txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
 	require.Equal(t, []common.Hash{independent.IDHash, blocked.IDHash}, backend.calls)
 }
 

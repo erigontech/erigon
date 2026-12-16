@@ -2161,11 +2161,6 @@ func (o *kzgOffenders) add(source remoteSource) {
 func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) error {
 	view := admissionView{state: state}
 	var offenders kzgOffenders
-	var retryBlockedFrames bool
-	var released map[AuthAndNonce]bool
-	if batch.hasFrames && len(p.auths) != 0 && slices.ContainsFunc(batch.txns, func(a txnAdmission) bool { return a.rejectedForFrame }) {
-		released = make(map[AuthAndNonce]bool)
-	}
 	for i := range batch.txns {
 		a := &batch.txns[i]
 		a.evictions = nil
@@ -2202,20 +2197,6 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 		} else if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
 			offenders.add(a.source)
 		}
-		if a.rejectedForFrame {
-			// Retry blocked frames only if this input can now replace their blocker.
-			pooled := p.all.senderIDFrameTxn[a.txn.SenderID]
-			if p.canReplaceAtAccountNonce(a, pooled, 0, released) {
-				a.rejectedForFrame = false
-				retryBlockedFrames = true
-			}
-		}
-		if released != nil {
-			p.recordPossibleAuthorizationReleases(a, released)
-		}
-	}
-	if retryBlockedFrames {
-		return errPreparationRequired
 	}
 	if batch.needsInitialPrecheck {
 		if (view.partial || len(view.bySender) != 0) && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
@@ -2238,6 +2219,9 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 				return errPreparationRequired
 			}
 		}
+	}
+	if batch.hasFrames && p.retryBlockedFrames(batch.txns) {
+		return errPreparationRequired
 	}
 	return nil
 }

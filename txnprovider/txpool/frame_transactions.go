@@ -317,6 +317,10 @@ func (a *txnAdmission) canAttemptReplacement(pooled *metaTxn) bool {
 		pooled != nil && pooled.TxnSlot.Nonce == a.txn.Nonce
 }
 
+func (a *txnAdmission) usesClaimedNonce(claimed func(AuthAndNonce) bool) bool {
+	return claimed(AuthAndNonce{a.sender, a.txn.Nonce}) || slices.ContainsFunc(a.txn.AuthAndNonces, claimed)
+}
+
 func (p *TxPool) canReplaceAtAccountNonce(a *txnAdmission, pooled *metaTxn, additionalSenderSlots int, released map[AuthAndNonce]bool) bool {
 	if !a.canAttemptReplacement(pooled) || p.belowPendingBlobFee(a.txn) {
 		return false
@@ -328,7 +332,7 @@ func (p *TxPool) canReplaceAtAccountNonce(a *txnAdmission, pooled *metaTxn, addi
 // A later replacement can use an authorization that an earlier replacement releases.
 // Insertion checks the actual owner at each input's turn.
 func (p *TxPool) recordPossibleAuthorizationReleases(a *txnAdmission, released map[AuthAndNonce]bool) {
-	if a.reason != txpoolcfg.NotSet || a.needsPreparation {
+	if len(p.auths) == 0 {
 		return
 	}
 	owner := p.all.get(a.txn.SenderID, a.txn.Nonce)
@@ -404,22 +408,58 @@ func (p *TxPool) precheckOrdinaryFrameReplacements(txns []txnAdmission, state kv
 			// A failed state read leaves eligibility undecided until admission.
 			continue
 		}
-		switch reason {
-		case txpoolcfg.Success:
-			// Earlier inputs can raise the required tip or reserve this sender nonce
-			// or an authorization through SetCode. Simulate independent frames first
-			// while the replacement is uncertain.
-			claimedEarlier := func(auth AuthAndNonce) bool {
-				first, ok := firstClaim[auth]
-				return ok && first < i
-			}
-			a.rejectedForFrame = !p.canReplaceAtAccountNonce(a, pooled, earlierInputs[a.sender], nil) ||
-				claimedEarlier(AuthAndNonce{a.sender, a.txn.Nonce}) || slices.ContainsFunc(a.txn.AuthAndNonces, claimedEarlier)
-		default:
-			a.rejectedForFrame = true
+		// Earlier inputs can raise the required tip or reserve a nonce through
+		// SetCode. Simulate independent frames first while the replacement is uncertain.
+		claimedEarlier := func(auth AuthAndNonce) bool {
+			first, ok := firstClaim[auth]
+			return ok && first < i
 		}
+		a.rejectedForFrame = reason != txpoolcfg.Success || a.usesClaimedNonce(claimedEarlier) ||
+			!p.canReplaceAtAccountNonce(a, pooled, earlierInputs[a.sender], nil)
 	}
 	return false
+}
+
+// Retry the frames whose replacements still qualify after counting earlier
+// validated inputs. Those inputs can still fail at insertion, so a possible
+// conflict delays simulation only until the other frames have had their turn.
+func (p *TxPool) retryBlockedFrames(txns []txnAdmission) bool {
+	if !slices.ContainsFunc(txns, func(a txnAdmission) bool { return a.rejectedForFrame }) {
+		return false
+	}
+	earlierInputs := make(map[uint64]int)
+	claimed := make(map[AuthAndNonce]bool)
+	claimedEarlier := func(auth AuthAndNonce) bool { return claimed[auth] }
+	released := make(map[AuthAndNonce]bool)
+	var uncertain []*txnAdmission
+	var ready bool
+	for i := range txns {
+		a := &txns[i]
+		if a.reason != txpoolcfg.NotSet {
+			continue
+		}
+		if a.rejectedForFrame {
+			pooled := p.all.senderIDFrameTxn[a.txn.SenderID]
+			if !a.usesClaimedNonce(claimedEarlier) && p.canReplaceAtAccountNonce(a, pooled, earlierInputs[a.txn.SenderID], released) {
+				a.rejectedForFrame = false
+				ready = true
+			} else if !ready && p.canReplaceAtAccountNonce(a, pooled, 0, released) {
+				uncertain = append(uncertain, a)
+			}
+		}
+		earlierInputs[a.txn.SenderID]++
+		for _, auth := range a.txn.AuthAndNonces {
+			claimed[auth] = true
+		}
+		p.recordPossibleAuthorizationReleases(a, released)
+	}
+	if ready {
+		return true
+	}
+	for _, a := range uncertain {
+		a.rejectedForFrame = false
+	}
+	return len(uncertain) != 0
 }
 
 // precheckFrame requires the pool lock. The caller passes nil when another input
