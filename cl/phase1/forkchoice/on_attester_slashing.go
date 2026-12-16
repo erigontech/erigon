@@ -22,6 +22,7 @@ import (
 	"slices"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
@@ -108,7 +109,7 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 		return nil, false, ErrIgnore
 	}
 	err = f.syncedDataManager.ViewHeadStateWithVersion(func(s *state.CachingBeaconState, headVersion synced_data.HeadStateVersion) error {
-		inputs, err := attesterSlashingInputs(s, slashing)
+		inputs, err := attesterSlashingInputs(s, slashing, clparams.Phase0Version)
 		if err != nil {
 			return err
 		}
@@ -126,7 +127,7 @@ func (f *ForkChoiceStore) prepareSlashingInputsLocked(s *state.CachingBeaconStat
 	if !validateKnown && f.allAttesterSlashingIndicesSeen(intersection) {
 		return nil, ErrIgnore
 	}
-	return attesterSlashingInputs(s, slashing)
+	return attesterSlashingInputs(s, slashing, clparams.Phase0Version)
 }
 
 // verifyAndProcessSlashingLocked verifies under the lock, then processes. The test path
@@ -154,7 +155,7 @@ func (f *ForkChoiceStore) finishAttesterSlashing(slashing *cltypes.AttesterSlash
 			return ErrIgnore
 		}
 		if headVersion != verified.headVersion {
-			inputs, err := attesterSlashingInputs(s, slashing)
+			inputs, err := attesterSlashingInputs(s, slashing, clparams.Phase0Version)
 			if err != nil {
 				return err
 			}
@@ -208,7 +209,9 @@ func (v *slashingSigningInputs) verify(slashing *cltypes.AttesterSlashing) error
 	return nil
 }
 
-func attesterSlashingInputs(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing) (*slashingSigningInputs, error) {
+// attesterSlashingInputs bounds the attesting indices by the later of the state's fork and slashingVersion, the fork of
+// the block that carried the slashing: a block slashing keeps its own limit when it is checked against an older state.
+func attesterSlashingInputs(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, slashingVersion clparams.StateVersion) (*slashingSigningInputs, error) {
 	attestation1, attestation2 := slashing.Attestation_1, slashing.Attestation_2
 	if attestation1.Data == nil || attestation2.Data == nil {
 		return nil, errors.New("invalid attester slashing data")
@@ -225,7 +228,7 @@ func attesterSlashingInputs(s *state.CachingBeaconState, slashing *cltypes.Attes
 	}
 	var inputs slashingSigningInputs
 	for i, att := range [2]*cltypes.IndexedAttestation{attestation1, attestation2} {
-		keys, err := getIndexedAttestationPublicKeys(s, att)
+		keys, err := getIndexedAttestationPublicKeys(s, att, max(s.Version(), slashingVersion))
 		if err != nil {
 			return nil, err
 		}
@@ -267,11 +270,21 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState,
 	return nil
 }
 
-// onBlockAttesterSlashingLocked applies on_attester_slashing for a slashing of an imported block. The state
-// transition has already validated it, and a slashing included in a block is neither pooled nor announced.
-func (f *ForkChoiceStore) onBlockAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing) {
+// onBlockAttesterSlashingLocked applies on_attester_slashing for a slashing of an imported block. Like the spec, it
+// checks the slashing against the justified state, not the block's pre-state; a slashing that fails there changes
+// nothing, and the block stays valid. A slashing that marks a new index is pooled, because the block can leave the
+// canonical chain while its validators are still slashable there. It is not announced: the attester_slashing event is
+// for slashings from gossip or the API.
+func (f *ForkChoiceStore) onBlockAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing, blockVersion clparams.StateVersion) {
 	intersection, err := attesterSlashingIntersection(attesterSlashing)
 	if err != nil {
+		log.Debug("[OnBlock] block attester slashing not applied", "err", err)
+		return
+	}
+	if f.allAttesterSlashingIndicesSeen(intersection) {
+		return
+	}
+	if err := f.verifyOnJustifiedStateLocked(attesterSlashing, blockVersion); err != nil {
 		log.Debug("[OnBlock] block attester slashing not applied", "err", err)
 		return
 	}
@@ -280,6 +293,19 @@ func (f *ForkChoiceStore) onBlockAttesterSlashingLocked(attesterSlashing *cltype
 			f.setUnequivocating(index)
 		}
 	}
+	f.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(attesterSlashing), attesterSlashing)
+}
+
+func (f *ForkChoiceStore) verifyOnJustifiedStateLocked(attesterSlashing *cltypes.AttesterSlashing, slashingVersion clparams.StateVersion) error {
+	justified, err := f.getStateLocked(f.justifiedCheckpoint.Load().(solid.Checkpoint).Root)
+	if err != nil {
+		return fmt.Errorf("failed to load the justified state: %w", err)
+	}
+	inputs, err := attesterSlashingInputs(justified, attesterSlashing, slashingVersion)
+	if err != nil {
+		return err
+	}
+	return inputs.verify(attesterSlashing)
 }
 
 func attesterSlashingIntersection(attesterSlashing *cltypes.AttesterSlashing) ([]uint64, error) {
@@ -322,9 +348,9 @@ func (f *ForkChoiceStore) allAttesterSlashingIndicesSeen(indices []uint64) bool 
 	return true
 }
 
-func getIndexedAttestationPublicKeys(b *state.CachingBeaconState, att *cltypes.IndexedAttestation) ([]common.Bytes48, error) {
+func getIndexedAttestationPublicKeys(b *state.CachingBeaconState, att *cltypes.IndexedAttestation, indicesVersion clparams.StateVersion) ([]common.Bytes48, error) {
 	inds := att.AttestingIndices
-	if err := state.ValidateIndexedAttestationIndices(b.BeaconConfig(), b.Version(), inds); err != nil {
+	if err := state.ValidateIndexedAttestationIndices(b.BeaconConfig(), indicesVersion, inds); err != nil {
 		return nil, err
 	}
 	pks := make([]common.Bytes48, inds.Length())

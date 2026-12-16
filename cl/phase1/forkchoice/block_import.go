@@ -214,7 +214,7 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 		return true
 	})
 	block.Body.AttesterSlashings.Range(func(_ int, slashing *cltypes.AttesterSlashing, _ int) bool {
-		f.onBlockAttesterSlashingLocked(slashing)
+		f.onBlockAttesterSlashingLocked(slashing, blockVersion)
 		return true
 	})
 	return pendingEnvelopeFound, nil

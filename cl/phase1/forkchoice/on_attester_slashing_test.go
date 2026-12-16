@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
@@ -320,8 +321,7 @@ func requireEquivocating(t *testing.T, store *ForkChoiceStore, indices []uint64,
 	}
 }
 
-// Staged sync and the block publishing API import blocks through OnBlock only, so OnBlock must apply the attester
-// slashings of the block.
+// The test store keeps the anchor as its head, so the imported block is off the head chain.
 func TestOnBlockMarksAttesterSlashingIndicesEquivocating(t *testing.T) {
 	for _, fixture := range blockSlashingFixtures {
 		for _, fullValidation := range slices.Compact([]bool{false, fixture.fullValidation}) {
@@ -329,14 +329,21 @@ func TestOnBlockMarksAttesterSlashingIndicesEquivocating(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/fullValidation=%t/serial=%t", fixture.name, fullValidation, serial), func(t *testing.T) {
 					test, block, intersection := newBlockSlashingStore(t, fixture, serial)
 					requireEquivocating(t, test.store, intersection, false)
+					operations := make(chan *beaconevents.EventStream, 16)
+					subscription := test.store.emitters.Operation().Subscribe(operations)
+					defer subscription.Unsubscribe()
 
 					importOverlapBlockWithValidation(t, test, block, fullValidation)
 
 					requireEquivocating(t, test.store, intersection, true)
 					slashing := block.Block.Body.AttesterSlashings.Get(0)
+					slashings := test.store.operationsPool.AttesterSlashingsPool
+					require.Equal(t, 1, slashings.Len())
+					require.True(t, slashings.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+					require.Empty(t, operations)
 					require.ErrorIs(t, test.store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
 					require.Error(t, test.store.OnAttesterSlashing(slashing, false, true))
-					require.Empty(t, test.store.operationsPool.AttesterSlashingsPool.Raw())
+					require.Equal(t, 1, slashings.Len())
 				})
 			}
 		}
@@ -354,6 +361,20 @@ func TestOnBlockMarksAttesterSlashingIndicesNotYetEquivocating(t *testing.T) {
 	requireEquivocating(t, test.store, intersection, true)
 }
 
+func TestOnBlockDoesNotPoolAttesterSlashingOfMarkedIndices(t *testing.T) {
+	test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], false)
+	test.store.mu.Lock()
+	for _, index := range intersection {
+		test.store.setUnequivocating(index)
+	}
+	test.store.mu.Unlock()
+
+	importOverlapBlock(t, test, block)
+
+	requireEquivocating(t, test.store, intersection, true)
+	require.Zero(t, test.store.operationsPool.AttesterSlashingsPool.Len())
+}
+
 func TestRejectedBlockLeavesAttesterSlashingIndicesUnmarked(t *testing.T) {
 	for _, fixture := range blockSlashingFixtures {
 		t.Run(fixture.name, func(t *testing.T) {
@@ -362,11 +383,72 @@ func TestRejectedBlockLeavesAttesterSlashingIndicesUnmarked(t *testing.T) {
 			slashing.Attestation_2.Data = slashing.Attestation_1.Data
 
 			tickOverlapStore(test, block)
-			require.Error(t, test.store.OnBlock(t.Context(), block, true, false, false))
+			require.ErrorIs(t, test.store.OnBlock(t.Context(), block, true, false, false), ErrBlockInvalid)
 
 			requireEquivocating(t, test.store, intersection, false)
 		})
 	}
+}
+
+// The block transition checks the slashing against the block's pre-state, but on_attester_slashing checks it against
+// the justified state. Here the justified state has another fork version, so the signatures do not verify there: the
+// block is still imported, and the slashing leaves the store unchanged.
+func TestOnBlockSkipsAttesterSlashingInvalidOnJustifiedState(t *testing.T) {
+	for _, fixture := range blockSlashingFixtures {
+		for _, serial := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/serial=%t", fixture.name, serial), func(t *testing.T) {
+				test, block, intersection := newBlockSlashingStore(t, fixture, serial)
+				anchorRoot := test.graph.AnchorRoot()
+				require.Equal(t, anchorRoot, test.store.justifiedCheckpoint.Load().(solid.Checkpoint).Root)
+				justified, err := test.store.GetStateAtBlockRoot(anchorRoot)
+				require.NoError(t, err)
+				justified.SetFork(&cltypes.Fork{PreviousVersion: common.Bytes4{0xde, 0xad}, CurrentVersion: common.Bytes4{0xbe, 0xef}})
+				require.NoError(t, test.manager.OnHeadStateWithBlockRoot(justified, anchorRoot))
+
+				importOverlapBlockWithValidation(t, test, block, fixture.fullValidation)
+
+				requireEquivocating(t, test.store, intersection, false)
+				require.Zero(t, test.store.operationsPool.AttesterSlashingsPool.Len())
+			})
+		}
+	}
+}
+
+func TestBlockAttesterSlashingWithoutJustifiedState(t *testing.T) {
+	test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], false)
+	store := test.store
+	store.mu.Lock()
+	store.justifiedCheckpoint.Store(solid.Checkpoint{Root: common.Hash{0xff}})
+	store.onBlockAttesterSlashingLocked(block.Block.Body.AttesterSlashings.Get(0), block.Version())
+	store.mu.Unlock()
+
+	requireEquivocating(t, store, intersection, false)
+	require.Zero(t, store.operationsPool.AttesterSlashingsPool.Len())
+}
+
+// The indices limit of a slashing follows the fork of the block that carries it. A block slashing checked against a
+// justified state from before Electra keeps the Electra limit.
+func TestBlockAttesterSlashingIndicesLimitFollowsTheBlockFork(t *testing.T) {
+	blocks, anchor, _ := tests.GetCapellaRandom()
+	cfg := anchor.BeaconConfig()
+	fixture := blocks[0].Block.Body.AttesterSlashings.Get(0)
+	limit := state.MaxIndexedAttestationIndices(cfg, clparams.ElectraVersion)
+	count := state.MaxIndexedAttestationIndices(cfg, anchor.Version()) + 1
+	require.Greater(t, limit, count)
+	indexed := func(data *solid.AttestationData) *cltypes.IndexedAttestation {
+		indices := solid.NewRawUint64List(int(limit), nil)
+		for index := range count {
+			indices.Append(index)
+		}
+		return &cltypes.IndexedAttestation{AttestingIndices: indices, Data: data}
+	}
+	slashing := &cltypes.AttesterSlashing{Attestation_1: indexed(fixture.Attestation_1.Data), Attestation_2: indexed(fixture.Attestation_2.Data)}
+
+	_, err := attesterSlashingInputs(anchor, slashing, anchor.Version())
+	require.ErrorContains(t, err, "too many attesting indices")
+	_, err = attesterSlashingInputs(anchor, slashing, clparams.ElectraVersion)
+	require.Error(t, err, "the fixture has fewer validators than the limit")
+	require.NotContains(t, err.Error(), "too many attesting indices")
 }
 
 // The justified state still holds the validators of a recent slashing as unslashed, so only the equivocating set keeps
