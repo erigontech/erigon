@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/stagedsync"
@@ -38,10 +39,26 @@ import (
 )
 
 // gatedWriterDB holds back the second write transaction, which prunes before the second startup batch commits.
+// With commitErr set, that transaction fails its MDBX commit after the batch is flushed into it.
 type gatedWriterDB struct {
 	kv.TemporalRwDB
-	gate   chan error
-	writes int
+	gate      chan error
+	writes    int
+	commitErr error
+}
+
+type failingCommitTx struct {
+	kv.TemporalRwTx
+	err error
+}
+
+func (tx failingCommitTx) BlockFilesRoTx() *blocksnapshots.View {
+	return tx.TemporalRwTx.(freezeblocks.HasBlockFilesRoTx).BlockFilesRoTx()
+}
+
+func (tx failingCommitTx) Commit() error {
+	tx.Rollback()
+	return tx.err
 }
 
 func (db *gatedWriterDB) BeginTemporalRw(ctx context.Context) (kv.TemporalRwTx, error) {
@@ -56,7 +73,11 @@ func (db *gatedWriterDB) BeginTemporalRw(ctx context.Context) (kv.TemporalRwTx, 
 			return nil, ctx.Err()
 		}
 	}
-	return db.TemporalRwDB.BeginTemporalRw(ctx)
+	tx, err := db.TemporalRwDB.BeginTemporalRw(ctx)
+	if err == nil && db.writes == 2 && db.commitErr != nil {
+		return failingCommitTx{TemporalRwTx: tx, err: db.commitErr}, nil
+	}
+	return tx, err
 }
 
 type overlapTest struct {
@@ -203,17 +224,26 @@ func TestStartupKeepsTheBatchInCommitWhenTheNextOneFails(t *testing.T) {
 
 func TestStartupDropsTheNextBatchWhenACommitFails(t *testing.T) {
 	commitErr := errors.New("commit failed")
-	for _, nextBatchErr := range []error{nil, errors.New("batch failed")} {
-		o := newOverlapTest(t, 5, func(o *overlapTest, batch uint64) error {
-			if batch == 3 {
-				o.db.gate <- commitErr
-				return nextBatchErr
+	for _, afterFlush := range []bool{false, true} {
+		for _, nextBatchErr := range []error{nil, errors.New("batch failed")} {
+			o := newOverlapTest(t, 5, func(o *overlapTest, batch uint64) error {
+				if batch == 3 {
+					if afterFlush {
+						o.db.gate <- nil
+					} else {
+						o.db.gate <- commitErr
+					}
+					return nextBatchErr
+				}
+				return nil
+			})
+			if afterFlush {
+				o.db.commitErr = commitErr
 			}
-			return nil
-		})
-		require.ErrorIs(t, o.run(), commitErr)
-		require.Equal(t, uint64(1), o.committedBatch(t))
-		require.Equal(t, []uint64{1}, o.pendingChanges())
+			require.ErrorIs(t, o.run(), commitErr, "afterFlush=%v nextBatchErr=%v", afterFlush, nextBatchErr)
+			require.Equal(t, uint64(1), o.committedBatch(t))
+			require.Equal(t, []uint64{1}, o.pendingChanges())
+		}
 	}
 }
 
