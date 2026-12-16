@@ -375,7 +375,7 @@ func (ba *BlockAssembler) AddTransactions(
 			state.ReleaseExec(cur)
 			return coalescedLogs, true, err
 		}
-		if reservedItems != 0 && !ba.balBuilder.CanAdd(cur.Reads(), writes, maxItems) {
+		if reservedItems != 0 && !ba.balBuilder.CanAdd(*cur.Reads(), writes, maxItems) {
 			// Bound the work spent on BAL rejections across batches without charging the block.
 			ba.balRejectedGas += gasAfterTxn.BlockExecution - ba.gasUsed.BlockExecution
 			logger.Debug(
