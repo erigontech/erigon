@@ -88,6 +88,18 @@ func main() {
 				Action: mirror,
 			},
 			{
+				Name:  "tip",
+				Usage: "Derive the newest settlements of an EEZ network and check every block against a reference node's",
+				Flags: []cli.Flag{
+					&cli.StringFlag{Name: "chain", Usage: "EEZ network", Required: true},
+					&cli.StringFlag{Name: "l1.rpc", Usage: "JSON-RPC endpoint of the L1 node, serving the network's L1 reference block", Required: true},
+					&cli.StringFlag{Name: "beacon", Usage: "REST endpoint of the L1 beacon node serving the settlements' blobs", Required: true},
+					&cli.StringFlag{Name: "reference", Usage: "JSON-RPC endpoint of a node of the network serving debug_getRawBlock and debug_executionWitness", Required: true},
+					&cli.IntFlag{Name: "settlements", Usage: "Newest settlements derived", Value: 3},
+				},
+				Action: tip,
+			},
+			{
 				Name:   "attester",
 				Usage:  "Attest settlement windows as a prove.v1 prover for one rollup and ECDSA proof system",
 				Flags:  attesterFlags,
@@ -223,5 +235,37 @@ func mirror(ctx context.Context, cmd *cli.Command) error {
 	if n := len(stats.Unavailable); n > 0 {
 		return fmt.Errorf("%d batches with blobs not served, L1 blocks %d to %d", n, stats.Unavailable[0].L1Block, stats.Unavailable[n-1].L1Block)
 	}
+	return nil
+}
+
+func tip(ctx context.Context, cmd *cli.Command) error {
+	eez.Register()
+	spec, err := chainspec.ChainSpecByName(cmd.String("chain"))
+	if err != nil {
+		return err
+	}
+	logger := log.New()
+	reader, err := l1.DialRPC(ctx, cmd.String("l1.rpc"), logger)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	ref, err := tools.DialReference(ctx, cmd.String("reference"), logger)
+	if err != nil {
+		return err
+	}
+	defer ref.Close()
+	r, err := tools.Tip(ctx, tools.TipConfig{
+		Chain:       spec.Config,
+		L1:          reader,
+		Blobs:       l1.NewBeacon(cmd.String("beacon")),
+		Reference:   ref,
+		Settlements: int(cmd.Int("settlements")),
+		Logger:      logger,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s: derived blocks %d to %d after settled block %d, each the reference's; head %x\n", cmd.String("chain"), r.Start+1, r.Head, r.Start, r.HeadHash)
 	return nil
 }

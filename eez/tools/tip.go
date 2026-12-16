@@ -1,0 +1,509 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package tools
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math/big"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/config"
+	"github.com/erigontech/erigon/eez/deriver"
+	"github.com/erigontech/erigon/eez/follower"
+	"github.com/erigontech/erigon/eez/internal/stateless"
+	"github.com/erigontech/erigon/eez/l1"
+	"github.com/erigontech/erigon/eez/protocol"
+	eezrules "github.com/erigontech/erigon/eez/rules"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/execmodule"
+	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/rlp"
+	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/txnprovider"
+)
+
+// ErrTipMismatch reports a derived block that is not the reference's.
+var ErrTipMismatch = errors.New("derived block differs from the reference's")
+
+// Reference is the node of a network a tip check compares derivation with.
+// It must serve debug_getRawBlock and debug_executionWitness.
+type Reference struct{ client *rpc.Client }
+
+// DialReference connects to the reference's JSON-RPC endpoint at url.
+func DialReference(ctx context.Context, url string, logger log.Logger) (*Reference, error) {
+	c, err := rpc.DialContext(ctx, url, logger)
+	if err != nil {
+		return nil, err
+	}
+	return &Reference{client: c}, nil
+}
+
+// Close releases the connection.
+func (r *Reference) Close() { r.client.Close() }
+
+// Block returns block number, nil when the reference does not serve it.
+func (r *Reference) Block(ctx context.Context, number uint64) (*types.Block, error) {
+	var raw hexutil.Bytes
+	if err := r.client.CallContext(ctx, &raw, "debug_getRawBlock", hexutil.Uint64(number)); err != nil {
+		return nil, fmt.Errorf("reference block %d: %w", number, err)
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	b := new(types.Block)
+	if err := rlp.DecodeBytes(raw, b); err != nil {
+		return nil, fmt.Errorf("reference block %d: %w", number, err)
+	}
+	return b, nil
+}
+
+// Number returns the number of the reference's block with hash.
+func (r *Reference) Number(ctx context.Context, hash common.Hash) (uint64, bool, error) {
+	var h *struct {
+		Number hexutil.Uint64 `json:"number"`
+	}
+	if err := r.client.CallContext(ctx, &h, "eth_getBlockByHash", hash, false); err != nil {
+		return 0, false, fmt.Errorf("reference block %x: %w", hash, err)
+	}
+	if h == nil {
+		return 0, false, nil
+	}
+	return uint64(h.Number), true, nil
+}
+
+// Witness returns the witness of block number on its parent's state.
+func (r *Reference) Witness(ctx context.Context, number uint64) (*stateless.Witness, error) {
+	var w struct {
+		State   []hexutil.Bytes `json:"state"`
+		Codes   []hexutil.Bytes `json:"codes"`
+		Headers []hexutil.Bytes `json:"headers"`
+	}
+	if err := r.client.CallContext(ctx, &w, "debug_executionWitness", hexutil.Uint64(number)); err != nil {
+		return nil, fmt.Errorf("reference witness of block %d: %w", number, err)
+	}
+	bs := func(in []hexutil.Bytes) [][]byte {
+		out := make([][]byte, len(in))
+		for i := range in {
+			out[i] = in[i]
+		}
+		return out
+	}
+	return &stateless.Witness{State: bs(w.State), Codes: bs(w.Codes), Headers: bs(w.Headers)}, nil
+}
+
+// Storage returns slot of addr after block number.
+func (r *Reference) Storage(ctx context.Context, number uint64, addr common.Address, slot common.Hash) (common.Hash, error) {
+	var v common.Hash
+	if err := r.client.CallContext(ctx, &v, "eth_getStorageAt", addr, slot, hexutil.Uint64(number)); err != nil {
+		return common.Hash{}, fmt.Errorf("reference storage at block %d: %w", number, err)
+	}
+	return v, nil
+}
+
+// Nonce returns the nonce of addr after block number.
+func (r *Reference) Nonce(ctx context.Context, number uint64, addr common.Address) (uint64, error) {
+	var n hexutil.Uint64
+	if err := r.client.CallContext(ctx, &n, "eth_getTransactionCount", addr, hexutil.Uint64(number)); err != nil {
+		return 0, fmt.Errorf("reference nonce at block %d: %w", number, err)
+	}
+	return uint64(n), nil
+}
+
+// Receipts returns the receipts of block number.
+func (r *Reference) Receipts(ctx context.Context, number uint64) (types.Receipts, error) {
+	var rs types.Receipts
+	if err := r.client.CallContext(ctx, &rs, "eth_getBlockReceipts", hexutil.Uint64(number)); err != nil {
+		return nil, fmt.Errorf("reference receipts of block %d: %w", number, err)
+	}
+	return rs, nil
+}
+
+// TipConfig is a tip check of one network.
+type TipConfig struct {
+	// Chain is the network's chain config, with its EEZ section.
+	Chain     *chain.Config
+	L1        l1.ChainReader
+	Blobs     l1.BlobSource
+	Reference *Reference
+	// Settlements is the number of the newest settlements derived.
+	Settlements int
+	Logger      log.Logger
+}
+
+// TipResult is the range a tip check derived.
+type TipResult struct {
+	// Start is the settled block derivation started after.
+	Start uint64
+	// Head is the last block derived.
+	Head     uint64
+	HeadHash common.Hash
+}
+
+// Tip derives the newest settlements of a network with the follower, from
+// the reference's block of the settlement before them, and checks every
+// block it builds against the reference's: same parent, header inputs and
+// transactions, and an execution on the reference's witness that reaches
+// the reference's state root.
+func Tip(ctx context.Context, cfg TipConfig) (*TipResult, error) {
+	l2, ok := cfg.Chain.L2.(*config.L2Config)
+	if !ok {
+		return nil, fmt.Errorf("chain %s is not an EEZ network", cfg.Chain.ChainName)
+	}
+	if cfg.Settlements < 1 {
+		return nil, errors.New("tip check of no settlement")
+	}
+	start, err := tipStart(ctx, cfg.L1, l2, cfg.Reference, cfg.Settlements)
+	if err != nil {
+		return nil, err
+	}
+	engine, err := eezrules.New(cfg.Chain)
+	if err != nil {
+		return nil, err
+	}
+	c := &refChain{ref: cfg.Reference, config: cfg.Chain, engine: engine, blocks: map[uint64]*types.Block{}, receipts: map[common.Hash]types.Receipts{}}
+	head, err := c.ref.Block(ctx, start)
+	if err != nil {
+		return nil, err
+	}
+	if head == nil {
+		return nil, fmt.Errorf("reference does not serve settled block %d", start)
+	}
+	c.blocks[start], c.head = head, head.Header()
+	logger := cfg.Logger
+	if logger == nil {
+		logger = log.Root()
+	}
+	f, err := follower.New(cfg.L1, c, cfg.Chain, follower.Config{
+		Poll:          time.Second,
+		FinalityEvery: 1,
+		ReorgDepth:    l1.DefaultReorgDepth,
+		Retry:         time.Second,
+		MaxRetry:      time.Second,
+		BootAttempts:  1,
+		Blobs:         cfg.Blobs,
+	}, logger)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Boot(ctx); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.built == 0 {
+		return nil, fmt.Errorf("no block derived after settled block %d", start)
+	}
+	return &TipResult{Start: start, Head: c.head.Number.Uint64(), HeadHash: c.head.Hash()}, nil
+}
+
+// tipStart returns the block the settlement before the newest n of the
+// rollup settled.
+func tipStart(ctx context.Context, reader l1.ChainReader, l2 *config.L2Config, ref *Reference, n int) (uint64, error) {
+	head, err := reader.Head(ctx)
+	if err != nil {
+		return 0, err
+	}
+	topics := [][]common.Hash{{protocol.L2ExecutionPerformedTopic}, {common.BigToHash(new(big.Int).SetUint64(l2.RollupID))}}
+	chunk := uint64(l1.LogChunk)
+	seen := 0
+	for hi := head.Number; hi >= l2.RegistryDeployBlock; {
+		lo := max(l2.RegistryDeployBlock, hi-min(hi, chunk-1))
+		logs, err := reader.Logs(ctx, lo, hi, l2.Registry, topics)
+		if errors.Is(err, l1.ErrRangeTooWide) && hi > lo {
+			chunk = max(1, chunk/2)
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		for _, l := range slices.Backward(logs) {
+			if seen++; seen <= n {
+				continue
+			}
+			e, err := protocol.ParseL2ExecutionPerformed(l)
+			if err != nil {
+				return 0, err
+			}
+			number, ok, err := ref.Number(ctx, e.NewRoot)
+			if err != nil {
+				return 0, err
+			}
+			if !ok {
+				return 0, fmt.Errorf("reference does not hold block %x, settled in L1 block %d", e.NewRoot, uint64(l.BlockNumber))
+			}
+			return number, nil
+		}
+		if lo == l2.RegistryDeployBlock {
+			break
+		}
+		hi = lo - 1
+	}
+	return 0, fmt.Errorf("fewer than %d settlements of rollup %d", n+1, l2.RollupID)
+}
+
+var errTipUnsupported = errors.New("not supported by a tip check")
+
+// refChain is a deriver.Chain whose blocks are the reference's up to its
+// head. Extend accepts only the reference's next block.
+type refChain struct {
+	ref    *Reference
+	config *chain.Config
+	engine rules.Engine
+
+	mu       sync.Mutex
+	blocks   map[uint64]*types.Block
+	receipts map[common.Hash]types.Receipts
+	head     *types.Header
+	final    common.Hash
+	built    int
+}
+
+var _ deriver.Chain = (*refChain)(nil)
+
+// block returns the canonical block at number, nil above the head.
+func (c *refChain) block(ctx context.Context, number uint64) (*types.Block, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if number > c.head.Number.Uint64() {
+		return nil, nil
+	}
+	if b, ok := c.blocks[number]; ok {
+		return b, nil
+	}
+	b, err := c.ref.Block(ctx, number)
+	if err != nil {
+		return nil, err
+	}
+	if b == nil {
+		return nil, fmt.Errorf("reference does not serve block %d", number)
+	}
+	c.blocks[number] = b
+	return b, nil
+}
+
+func (c *refChain) byHash(ctx context.Context, hash common.Hash) (*types.Block, error) {
+	number, ok, err := c.ref.Number(ctx, hash)
+	if err != nil || !ok {
+		return nil, err
+	}
+	b, err := c.block(ctx, number)
+	if err != nil || b == nil || b.Hash() != hash {
+		return nil, err
+	}
+	return b, nil
+}
+
+func (c *refChain) Head(context.Context) (*types.Header, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return types.CopyHeader(c.head), nil
+}
+
+func (c *refChain) HeaderByNumber(ctx context.Context, number uint64) (*types.Header, error) {
+	b, err := c.block(ctx, number)
+	if err != nil || b == nil {
+		return nil, err
+	}
+	return b.Header(), nil
+}
+
+func (c *refChain) HeaderByHash(ctx context.Context, hash common.Hash) (*types.Header, error) {
+	b, err := c.byHash(ctx, hash)
+	if err != nil || b == nil {
+		return nil, err
+	}
+	return b.Header(), nil
+}
+
+func (c *refChain) BlockByNumber(ctx context.Context, number uint64) (*types.Block, error) {
+	return c.block(ctx, number)
+}
+
+func (c *refChain) CanonicalHash(ctx context.Context, number uint64) (common.Hash, bool, error) {
+	b, err := c.block(ctx, number)
+	if err != nil || b == nil {
+		return common.Hash{}, false, err
+	}
+	return b.Hash(), true, nil
+}
+
+func (c *refChain) CanonicalNumber(ctx context.Context, hash common.Hash) (uint64, bool, error) {
+	b, err := c.byHash(ctx, hash)
+	if err != nil || b == nil {
+		return 0, false, err
+	}
+	return b.NumberU64(), true, nil
+}
+
+// below fails a state read above the head: every block up to it is the
+// reference's, so the reference's state is the chain's.
+func (c *refChain) below(number uint64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if number > c.head.Number.Uint64() {
+		return fmt.Errorf("state after block %d, above the head %d", number, c.head.Number.Uint64())
+	}
+	return nil
+}
+
+func (c *refChain) Nonce(ctx context.Context, number uint64, addr common.Address) (uint64, error) {
+	if err := c.below(number); err != nil {
+		return 0, err
+	}
+	return c.ref.Nonce(ctx, number, addr)
+}
+
+func (c *refChain) Storage(ctx context.Context, number uint64, addr common.Address, slot common.Hash) (common.Hash, error) {
+	if err := c.below(number); err != nil {
+		return common.Hash{}, err
+	}
+	return c.ref.Storage(ctx, number, addr, slot)
+}
+
+func (c *refChain) Receipts(ctx context.Context, block *types.Block) (types.Receipts, error) {
+	c.mu.Lock()
+	rs, ok := c.receipts[block.Hash()]
+	c.mu.Unlock()
+	if ok {
+		return rs, nil
+	}
+	return c.ref.Receipts(ctx, block.NumberU64())
+}
+
+// Extend accepts the reference's block after the head when derivation built
+// the same one: same parent, header inputs and transactions, and an
+// execution of it on the reference's witness reaching its state root.
+func (c *refChain) Extend(ctx context.Context, parent *types.Header, in deriver.HeaderInputs, txs []types.Transaction, _, finalized common.Hash) (*types.BlockWithReceipts, error) {
+	head, err := c.Head(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if parent.Hash() != head.Hash() {
+		return nil, fmt.Errorf("%w: block %d built on %x, not on the head %d %x", ErrTipMismatch, in.Number, parent.Hash(), head.Number.Uint64(), head.Hash())
+	}
+	ref, err := c.ref.Block(ctx, in.Number)
+	if err != nil {
+		return nil, err
+	}
+	if ref == nil {
+		return nil, fmt.Errorf("reference does not serve block %d", in.Number)
+	}
+	if err := sameBlock(ref, in, txs); err != nil {
+		return nil, fmt.Errorf("%w: block %d: %w", ErrTipMismatch, in.Number, err)
+	}
+	w, err := c.ref.Witness(ctx, in.Number)
+	if err != nil {
+		return nil, err
+	}
+	res, err := stateless.Verify(c.config, c.engine, ref, w)
+	if err != nil {
+		return nil, fmt.Errorf("%w: block %d: %w", ErrTipMismatch, in.Number, err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.blocks[in.Number], c.receipts[ref.Hash()] = ref, res.Receipts
+	c.head, c.final = ref.Header(), finalized
+	c.built++
+	return &types.BlockWithReceipts{Block: ref, Receipts: res.Receipts}, nil
+}
+
+// sameBlock names the header inputs and transactions of ref that are not in
+// and txs.
+func sameBlock(ref *types.Block, in deriver.HeaderInputs, txs []types.Transaction) error {
+	h := ref.HeaderNoCopy()
+	var diff []string
+	if h.ParentHash != in.ParentHash {
+		diff = append(diff, fmt.Sprintf("parent %x, reference %x", in.ParentHash, h.ParentHash))
+	}
+	if h.Time != in.Time {
+		diff = append(diff, fmt.Sprintf("time %d, reference %d", in.Time, h.Time))
+	}
+	if h.Coinbase != in.Coinbase {
+		diff = append(diff, fmt.Sprintf("coinbase %x, reference %x", in.Coinbase, h.Coinbase))
+	}
+	if !bytes.Equal(h.Extra, in.Extra) {
+		diff = append(diff, fmt.Sprintf("extraData %x, reference %x", in.Extra, h.Extra))
+	}
+	if h.GasLimit != in.GasLimit {
+		diff = append(diff, fmt.Sprintf("gas limit %d, reference %d", in.GasLimit, h.GasLimit))
+	}
+	if h.MixDigest != in.MixDigest {
+		diff = append(diff, fmt.Sprintf("mixHash %x, reference %x", in.MixDigest, h.MixDigest))
+	}
+	refTxs := ref.Transactions()
+	if len(refTxs) != len(txs) {
+		diff = append(diff, fmt.Sprintf("%d transactions, reference %d", len(txs), len(refTxs)))
+	}
+	for i := range min(len(txs), len(refTxs)) {
+		if txs[i].Hash() != refTxs[i].Hash() {
+			diff = append(diff, fmt.Sprintf("transaction %d %x, reference %x", i, txs[i].Hash(), refTxs[i].Hash()))
+			break
+		}
+	}
+	if len(diff) > 0 {
+		return errors.New(strings.Join(diff, "; "))
+	}
+	return nil
+}
+
+func (c *refChain) ForkChoice(ctx context.Context, head, _, finalized common.Hash) error {
+	b, err := c.byHash(ctx, head)
+	if err != nil {
+		return err
+	}
+	if b == nil {
+		return fmt.Errorf("%w: fork choice of %x, not a block of the chain", ErrTipMismatch, head)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.head, c.final = b.Header(), finalized
+	return nil
+}
+
+func (c *refChain) Finalized(context.Context) (common.Hash, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.final, nil
+}
+
+func (c *refChain) Assemble(context.Context, deriver.HeaderInputs, []types.Transaction) (*types.BlockWithReceipts, error) {
+	return nil, errTipUnsupported
+}
+
+func (c *refChain) Build(context.Context, deriver.HeaderInputs, txnprovider.TxnProvider, common.Hash, common.Hash) (*types.BlockWithReceipts, error) {
+	return nil, errTipUnsupported
+}
+
+func (c *refChain) Propose(context.Context, deriver.HeaderInputs, txnprovider.TxnProvider) (*types.BlockWithReceipts, error) {
+	return nil, errTipUnsupported
+}
+
+func (c *refChain) Insert(context.Context, []*types.Block) error { return errTipUnsupported }
+
+func (c *refChain) Import(context.Context, *types.Block, execmodule.BlockStateView) error {
+	return errTipUnsupported
+}
