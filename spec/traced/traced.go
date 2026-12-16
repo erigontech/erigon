@@ -3229,11 +3229,167 @@ var SnapshotQualified = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/snapshot.QualifyType].
 //
-// Code hash 62d5390976502c13; a test runs it.
+// Code hash 8cbb8b89bbeb2715; a test runs it.
 var SnapshotQualifyType = Translation{
 	File:     "node/components/storage/snapshot/extension_path.go",
 	Decl:     "QualifyType",
-	Hash:     "62d5390976502c13",
+	Hash:     "8cbb8b89bbeb2715",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Document,
+		Lookup_Qualified,
+		Lookup_Readable,
+		Lookup_Section,
+		Lookup_Source,
+		Lookup_Window,
+		Lookup_a_core_document_reads_without_the_extension,
+		Lookup_a_cycle_in_one_branch_never_reaches_a_source,
+		Lookup_a_cycle_of_two_never_reaches_a_source,
+		Lookup_a_derived_namespace_cannot_be_produced_past_its_source,
+		Lookup_a_lapse_that_reaches_the_catalogue_answers_absent,
+		Lookup_a_lapsed_window_withdraws_the_supplier_not_the_catalogue,
+		Lookup_a_namespace_that_reads_itself_never_reaches_a_source,
+		Lookup_a_source_is_reached_in_one_step,
+		Lookup_a_source_namespace_is_always_producible,
+		Lookup_a_source_reached_by_two_paths_still_reaches,
+		Lookup_a_window_stands_exactly_until_its_deadline,
+		Lookup_an_extension_in_the_core_document_breaks_the_core_reader,
+		Lookup_an_offer_without_a_window_never_lapses,
+		Lookup_an_unknown_section_rejects_the_whole_document,
+		Lookup_documentFor,
+		Lookup_every_source_is_required,
+		Lookup_offerStands,
+		Lookup_producible,
+		Lookup_reachesSource,
+		Lookup_readWith,
+		Lookup_releasing_a_source_strands_what_reads_it,
+		Lookup_reproducible,
+		Lookup_the_namespace_names_the_document,
+		Lookup_two_namespaces_do_not_share_a_document,
+		Lookup_types_of_one_namespace_share_a_document,
+	},
+}
+
+// SnapshotRegistration is the recorded translation of 31 rules into
+// node/components/storage/snapshot/extension_path.go, Registration.
+//
+// Rules carried:
+//   - Lookup.Document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Qualified, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Readable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Section, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Window, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_core_document_reads_without_the_extension, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_cycle_in_one_branch_never_reaches_a_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_cycle_of_two_never_reaches_a_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_derived_namespace_cannot_be_produced_past_its_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_lapse_that_reaches_the_catalogue_answers_absent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_lapsed_window_withdraws_the_supplier_not_the_catalogue, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_namespace_that_reads_itself_never_reaches_a_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_source_is_reached_in_one_step, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_source_namespace_is_always_producible, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_source_reached_by_two_paths_still_reaches, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_window_stands_exactly_until_its_deadline, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_extension_in_the_core_document_breaks_the_core_reader, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_offer_without_a_window_never_lapses, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unknown_section_rejects_the_whole_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.documentFor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.every_source_is_required, in spec/lean/Archival/Lookup.lean
+//   - Lookup.offerStands, in spec/lean/Archival/Lookup.lean
+//   - Lookup.producible, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reachesSource, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readWith, in spec/lean/Archival/Lookup.lean
+//   - Lookup.releasing_a_source_strands_what_reads_it, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reproducible, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_namespace_names_the_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_namespaces_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.types_of_one_namespace_share_a_document, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Registration].
+//
+// Code hash 66c211afad80abc6; the profile that produced this record does not describe it.
+var SnapshotRegistration = Translation{
+	File:     "node/components/storage/snapshot/extension_path.go",
+	Decl:     "Registration",
+	Hash:     "66c211afad80abc6",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_Document,
+		Lookup_Qualified,
+		Lookup_Readable,
+		Lookup_Section,
+		Lookup_Source,
+		Lookup_Window,
+		Lookup_a_core_document_reads_without_the_extension,
+		Lookup_a_cycle_in_one_branch_never_reaches_a_source,
+		Lookup_a_cycle_of_two_never_reaches_a_source,
+		Lookup_a_derived_namespace_cannot_be_produced_past_its_source,
+		Lookup_a_lapse_that_reaches_the_catalogue_answers_absent,
+		Lookup_a_lapsed_window_withdraws_the_supplier_not_the_catalogue,
+		Lookup_a_namespace_that_reads_itself_never_reaches_a_source,
+		Lookup_a_source_is_reached_in_one_step,
+		Lookup_a_source_namespace_is_always_producible,
+		Lookup_a_source_reached_by_two_paths_still_reaches,
+		Lookup_a_window_stands_exactly_until_its_deadline,
+		Lookup_an_extension_in_the_core_document_breaks_the_core_reader,
+		Lookup_an_offer_without_a_window_never_lapses,
+		Lookup_an_unknown_section_rejects_the_whole_document,
+		Lookup_documentFor,
+		Lookup_every_source_is_required,
+		Lookup_offerStands,
+		Lookup_producible,
+		Lookup_reachesSource,
+		Lookup_readWith,
+		Lookup_releasing_a_source_strands_what_reads_it,
+		Lookup_reproducible,
+		Lookup_the_namespace_names_the_document,
+		Lookup_two_namespaces_do_not_share_a_document,
+		Lookup_types_of_one_namespace_share_a_document,
+	},
+}
+
+// SnapshotRegistrationQualify is the recorded translation of 31 rules into
+// node/components/storage/snapshot/extension_path.go, Registration.qualify.
+//
+// Rules carried:
+//   - Lookup.Document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Qualified, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Readable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Section, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Window, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_core_document_reads_without_the_extension, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_cycle_in_one_branch_never_reaches_a_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_cycle_of_two_never_reaches_a_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_derived_namespace_cannot_be_produced_past_its_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_lapse_that_reaches_the_catalogue_answers_absent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_lapsed_window_withdraws_the_supplier_not_the_catalogue, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_namespace_that_reads_itself_never_reaches_a_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_source_is_reached_in_one_step, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_source_namespace_is_always_producible, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_source_reached_by_two_paths_still_reaches, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_window_stands_exactly_until_its_deadline, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_extension_in_the_core_document_breaks_the_core_reader, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_offer_without_a_window_never_lapses, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unknown_section_rejects_the_whole_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.documentFor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.every_source_is_required, in spec/lean/Archival/Lookup.lean
+//   - Lookup.offerStands, in spec/lean/Archival/Lookup.lean
+//   - Lookup.producible, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reachesSource, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readWith, in spec/lean/Archival/Lookup.lean
+//   - Lookup.releasing_a_source_strands_what_reads_it, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reproducible, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_namespace_names_the_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_namespaces_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.types_of_one_namespace_share_a_document, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 1ef7391275fcde82; a test runs it.
+var SnapshotRegistrationQualify = Translation{
+	File:     "node/components/storage/snapshot/extension_path.go",
+	Decl:     "Registration.qualify",
+	Hash:     "1ef7391275fcde82",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Document,
@@ -3390,6 +3546,83 @@ var SnapshotAvailableFromIn = Translation{
 	File:     "node/components/storage/snapshot/extension_path.go",
 	Decl:     "availableFromIn",
 	Hash:     "e84490bdb1bb3dbd",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Document,
+		Lookup_Qualified,
+		Lookup_Readable,
+		Lookup_Section,
+		Lookup_Source,
+		Lookup_Window,
+		Lookup_a_core_document_reads_without_the_extension,
+		Lookup_a_cycle_in_one_branch_never_reaches_a_source,
+		Lookup_a_cycle_of_two_never_reaches_a_source,
+		Lookup_a_derived_namespace_cannot_be_produced_past_its_source,
+		Lookup_a_lapse_that_reaches_the_catalogue_answers_absent,
+		Lookup_a_lapsed_window_withdraws_the_supplier_not_the_catalogue,
+		Lookup_a_namespace_that_reads_itself_never_reaches_a_source,
+		Lookup_a_source_is_reached_in_one_step,
+		Lookup_a_source_namespace_is_always_producible,
+		Lookup_a_source_reached_by_two_paths_still_reaches,
+		Lookup_a_window_stands_exactly_until_its_deadline,
+		Lookup_an_extension_in_the_core_document_breaks_the_core_reader,
+		Lookup_an_offer_without_a_window_never_lapses,
+		Lookup_an_unknown_section_rejects_the_whole_document,
+		Lookup_documentFor,
+		Lookup_every_source_is_required,
+		Lookup_offerStands,
+		Lookup_producible,
+		Lookup_reachesSource,
+		Lookup_readWith,
+		Lookup_releasing_a_source_strands_what_reads_it,
+		Lookup_reproducible,
+		Lookup_the_namespace_names_the_document,
+		Lookup_two_namespaces_do_not_share_a_document,
+		Lookup_types_of_one_namespace_share_a_document,
+	},
+}
+
+// SnapshotBuildRegistry is the recorded translation of 31 rules into
+// node/components/storage/snapshot/extension_path.go, buildRegistry.
+//
+// Rules carried:
+//   - Lookup.Document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Qualified, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Readable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Section, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Window, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_core_document_reads_without_the_extension, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_cycle_in_one_branch_never_reaches_a_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_cycle_of_two_never_reaches_a_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_derived_namespace_cannot_be_produced_past_its_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_lapse_that_reaches_the_catalogue_answers_absent, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_lapsed_window_withdraws_the_supplier_not_the_catalogue, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_namespace_that_reads_itself_never_reaches_a_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_source_is_reached_in_one_step, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_source_namespace_is_always_producible, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_source_reached_by_two_paths_still_reaches, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_window_stands_exactly_until_its_deadline, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_extension_in_the_core_document_breaks_the_core_reader, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_offer_without_a_window_never_lapses, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unknown_section_rejects_the_whole_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.documentFor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.every_source_is_required, in spec/lean/Archival/Lookup.lean
+//   - Lookup.offerStands, in spec/lean/Archival/Lookup.lean
+//   - Lookup.producible, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reachesSource, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readWith, in spec/lean/Archival/Lookup.lean
+//   - Lookup.releasing_a_source_strands_what_reads_it, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reproducible, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_namespace_names_the_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_namespaces_do_not_share_a_document, in spec/lean/Archival/Lookup.lean
+//   - Lookup.types_of_one_namespace_share_a_document, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 3dd922ff13236ade; a test runs it.
+var SnapshotBuildRegistry = Translation{
+	File:     "node/components/storage/snapshot/extension_path.go",
+	Decl:     "buildRegistry",
+	Hash:     "3dd922ff13236ade",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Document,

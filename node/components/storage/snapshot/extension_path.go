@@ -64,24 +64,63 @@ var extensionNamespaces = map[string]Qualified{
 	rcache:               {Namespace: rcache, Type: rcache},
 }
 
-// coreNamespaces maps every registered core type, and the accessors built from
-// it, to the namespace it travels in. Built from the registries rather than
-// listed, so a type added to one is in core without a second place to update.
-var coreNamespaces = func() map[string]string {
-	out := map[string]string{}
-	add := func(ns string, types []snaptype.Type) {
+// Registration is what one type declares about itself. Type is set only where
+// the token splits into two names; where the token is the type it is empty and
+// the token answers for it.
+type Registration struct {
+	Namespace string
+	Type      string
+}
+
+func (r Registration) qualify(token string) Qualified {
+	if r.Type != "" {
+		return Qualified(r)
+	}
+	return Qualified{Namespace: r.Namespace, Type: token}
+}
+
+// registry is every type this build knows, and the namespace it travels in.
+// Built once from the extension declarations and the type registries, so a type
+// travels in core because something registered it there and never because
+// nothing else claimed it.
+var registry = buildRegistry()
+
+func buildRegistry() map[string]Registration {
+	out := map[string]Registration{}
+	for token, q := range extensionNamespaces {
+		out[token] = Registration(q)
+	}
+	// A declared extension wins over the grouping a registry would otherwise
+	// give it, which is how a domain by layout travels as its own namespace.
+	// The guard is for two registries claiming one token by accident.
+	declare := func(ns, token string) {
+		if _, declared := extensionNamespaces[token]; declared {
+			return
+		}
+		if prev, taken := out[token]; taken {
+			if prev.Namespace != ns {
+				panic("type " + token + " is registered in both " + prev.Namespace + " and " + ns)
+			}
+			return
+		}
+		out[token] = Registration{Namespace: ns}
+	}
+	declareTypes := func(ns string, types []snaptype.Type) {
 		for _, t := range types {
-			out[t.Name()] = ns
+			declare(ns, t.Name())
 			for _, idx := range t.Indexes() {
-				out[idx.Name] = ns
+				declare(ns, idx.Name)
 			}
 		}
 	}
-	add(NamespaceBlocks, snaptype2.BlockSnapshotTypes)
-	add(NamespaceConsensus, snaptype.CaplinSnapshotTypes)
-	add(NamespaceConsensus, snaptype.CaplinStateSnapshotTypes)
+	declareTypes(NamespaceBlocks, snaptype2.BlockSnapshotTypes)
+	declareTypes(NamespaceConsensus, snaptype.CaplinSnapshotTypes)
+	declareTypes(NamespaceConsensus, snaptype.CaplinStateSnapshotTypes)
+	for d := range kv.DomainLen {
+		declare(NamespaceDomains, d.String())
+	}
 	return out
-}()
+}
 
 // spec:Lookup.types_of_one_namespace_share_a_document
 //
@@ -91,14 +130,15 @@ var coreNamespaces = func() map[string]string {
 // recognise is its own namespace rather than a core one, so nothing joins core
 // by not being listed.
 func QualifyType(typ string) Qualified {
-	if q, ok := extensionNamespaces[typ]; ok {
-		return q
+	if r, ok := registry[typ]; ok {
+		return r.qualify(typ)
 	}
-	if ns, ok := coreNamespaces[typ]; ok {
-		return Qualified{Namespace: ns, Type: typ}
-	}
-	if domainFromTypeString(typ) != "" {
-		return Qualified{Namespace: NamespaceDomains, Type: typ}
+	// A history or index token names the same type as the data it belongs to,
+	// so it is normalised to that token - which must itself be registered.
+	if base := string(domainFromTypeString(typ)); base != "" {
+		if r, ok := registry[base]; ok {
+			return r.qualify(typ)
+		}
 	}
 	return Qualified{Namespace: typ, Type: typ}
 }
