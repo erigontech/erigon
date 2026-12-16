@@ -31,8 +31,6 @@ const (
 // but it stays revertible until the in-order seal promotes it to Done.
 const FlagValidated statusFlag = 2
 
-const flagDeleted statusFlag = 3
-
 // flagSeeded asks noOpBind for the Done cell WriteChanges seeded, untouched since.
 const flagSeeded statusFlag = 4
 
@@ -166,8 +164,9 @@ func (av *accountValues) IsNil() bool { return av.address.IsNil() }
 func (av accountValues) Incarnation() uint64 { return av.incarnation }
 
 // contentless reports a bare marker carrying nothing: no account record and neither lifecycle
-// flag. Such a ValuesPath cell is indistinguishable from no cell and must be dropped rather than
-// left to read as a removal (see DelSelfDestruct, clearLifecycleCell).
+// flag. Such a ValuesPath cell is indistinguishable from no cell; DelSelfDestruct drops the
+// self-destruct write from the write set so no such marker is published — nothing drops a
+// published cell (the frontier hides a superseded write; it is never removed).
 func (av *accountValues) contentless() bool {
 	return av.IsNil() && !av.selfDestruct && !av.createContract
 }
@@ -252,11 +251,8 @@ func markCellFlag[T any](cells *cellStore[T], addr accounts.Address, path Accoun
 	}
 	// A cell at an EARLIER incarnation than the run is legitimate under the equal-value
 	// write-side no-bump; only a NEWER one means the flip targets a stale version.
-	switch have, outcome := ci.mark(incarnation, flag); outcome {
-	case markStale:
+	if have, outcome := ci.mark(incarnation, flag); outcome == markStale {
 		panic(staleMarkMsg(have, incarnation, addr, path, key, txIdx))
-	case markDeleted:
-		panic(missingCellMsg("markFlag", addr, path, key, txIdx))
 	}
 }
 
@@ -371,14 +367,11 @@ type VersionMap struct {
 // the tx's high-water frontier (R12). A Done cell is immutable, so a re-run never supersedes it; only
 // estimate/validated cells can be abandoned, and only those the frontier hides.
 func hiddenFromFloor[T any](vm *VersionMap, txIdx int, v *WriteCell[T]) bool {
-	inc, flag := v.loadState()
-	if flag == flagDeleted {
-		return true
-	}
+	_, flag := v.loadState()
 	if flag == FlagDone {
 		return false
 	}
-	return vm.belowFrontier(txIdx, inc)
+	return vm.belowFrontier(txIdx, v.frontierInc())
 }
 
 // belowFrontier reports whether incarnation inc of tx txIdx is under the tx's high-water frontier —
@@ -480,9 +473,6 @@ func hasLifecycleCells(e *AccountEntry) bool {
 	}
 	found := false
 	e.AccountValues.Scan(func(_ int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
-			return true
-		}
 		if v.Value.selfDestruct || v.Value.createContract {
 			found = true
 			return false
@@ -2095,11 +2085,13 @@ func flushCell[T any](vm *VersionMap, e *AccountEntry, cells *cellStore[T], addr
 			// Equal-value re-execution: keep the value and incarnation (version-identical, so
 			// readers bound to it stay valid), update only status/source and apply the flag.
 			// Publish a fresh cell rather than mutate the live one so a lock-free reader never
-			// observes a torn payload.
+			// observes a torn payload. Record this run as the flushing incarnation so the frontier
+			// it raised does not hide the cell — the latest run did write this value.
 			nc := cells.newCell()
 			nc.Value, nc.valStatus, nc.accSource = ci.Value, vw.valStatus, AccountFromBase
 			nc.state.Store(ci.state.Load())
 			nc.setFlagUnlessDone(flag)
+			nc.flushInc.Store(int32(vw.Version.Incarnation))
 			cells.Set(vw.Version.TxIndex, nc)
 			vw.bind(e, nc)
 			return
@@ -2398,11 +2390,8 @@ func markCell[T any](m *cellMarks, addr accounts.Address, vw *VersionedWrite[T],
 	if m.flag == FlagDone {
 		want = -1
 	}
-	switch have, outcome := c.mark(want, m.flag); outcome {
-	case markStale:
+	if have, outcome := c.mark(want, m.flag); outcome == markStale {
 		panic(staleMarkMsg(have, want, addr, vw.Path, vw.Key, vw.Version.TxIndex))
-	case markDeleted:
-		m.lock(addr)
 	}
 }
 
@@ -2627,7 +2616,7 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 			// A field read served by an in-block creation that superseded a lower BAL-seed field
 			// cell is recorded above the cell the floor re-read returns (R4a). Validate it against
 			// the ValuesPath record, as the cell-less record-override read is: the creation is the
-			// field's writer. A retracted creation drops the record below the recorded version, so
+			// field's writer. A creation a later run dropped falls below the recorded version, so
 			// the read invalidates — the immutable seed it sits above never moves.
 			valid = vm.validateReadImpl(txIndex, addr, ValuesPath, accounts.StorageKey{}, source,
 				version, vm.ReadStatus(addr, ValuesPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, false, true)
@@ -2708,15 +2697,15 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 			// A balance/nonce/code-hash field the ValuesPath record served, with no field
 			// cell of its own (R5): validate it against the record at the recorded version
 			// (R7). The field-path guard is the one-level recursion terminator (ValuesPath is
-			// not a record-servable field). A since-retracted record resolves to a different
-			// version and the recursive call returns invalid.
+			// not a record-servable field). A record a later run dropped resolves to a
+			// different version and the recursive call returns invalid.
 			valid = vm.validateReadImpl(txIndex, addr, ValuesPath, accounts.StorageKey{}, source,
 				version, vm.ReadStatus(addr, ValuesPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, false, true)
 		case source == MapRead && recordOverride(path):
-			// The read was served by a dedicated field cell now gone (the incarnation
-			// frontier dropped it, or a write replaced it). R8 binds a value to a version
-			// per carrier, not across carriers, so the surviving record may hold a different
-			// value at the same version — the cell-served read is stale.
+			// The read was served by a dedicated field cell the frontier now hides or a
+			// write replaced. R8 binds a value to a version per source, not across sources, so
+			// the surviving record may hold a different value at the same version — the
+			// cell-sourced read is stale.
 			valid = VersionInvalid
 		case source != StorageRead:
 			valid = VersionInvalid
@@ -2953,7 +2942,13 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 type WriteCell[T any] struct {
 	// state is atomic so the exec loop can mark a cell without the entry lock: readers
 	// of the same address do not wait for the commit.
-	state     atomic.Uint32
+	state atomic.Uint32
+	// flushInc is the incarnation of the run that last flushed this cell, which the
+	// frontier check uses instead of state's version incarnation. They differ only for a
+	// keep-version flush (an equal-value re-run keeps the earlier incarnation for
+	// validation): the frontier the re-run raised must not then hide the cell. -1 means
+	// unset — the cell sits at its own version incarnation.
+	flushInc  atomic.Int32
 	valStatus valueStatus
 	accSource AccountSource
 	Value     T
@@ -2969,11 +2964,6 @@ const seededCell uint32 = 1 << 24
 const supersededCell uint32 = 1 << 25
 
 func (c *WriteCell[T]) superseded() bool { return c.state.Load()&supersededCell != 0 }
-
-// deleted reports a cell a writer removed from the store and marked flagDeleted on the orphan.
-// It no longer exists in the live published snapshot, but a lock-free reader holding an earlier
-// snapshot still sees it and must treat it as absent.
-func (c *WriteCell[T]) deleted() bool { return c.loadFlag() == flagDeleted }
 
 func packCellState(inc Incarnation, flag statusFlag) uint32 {
 	return uint32(uint16(inc))<<8 | uint32(flag)
@@ -2995,6 +2985,16 @@ func (c *WriteCell[T]) loadFlag() statusFlag {
 func (c *WriteCell[T]) loadInc() Incarnation {
 	inc, _ := c.loadState()
 	return inc
+}
+
+// frontierInc is the incarnation the frontier check compares against: the run that last
+// flushed the cell. It equals the version incarnation unless a keep-version flush recorded
+// a higher one (an equal-value re-run keeps its predecessor's version for validation).
+func (c *WriteCell[T]) frontierInc() Incarnation {
+	if fi := c.flushInc.Load(); fi >= 0 {
+		return Incarnation(fi)
+	}
+	return c.loadInc()
 }
 
 func (c *WriteCell[T]) setState(inc Incarnation, flag statusFlag) {
@@ -3023,16 +3023,12 @@ type markOutcome uint8
 const (
 	marked markOutcome = iota
 	markStale
-	markDeleted
 )
 
 func (c *WriteCell[T]) mark(want Incarnation, flag statusFlag) (Incarnation, markOutcome) {
 	for {
 		old := c.state.Load()
 		inc, f := unpackCellState(old)
-		if f == flagDeleted {
-			return inc, markDeleted
-		}
 		// A mark targeting a specific incarnation (want >= 0) is stale if the cell moved past it
 		// OR was superseded: a higher-incarnation write at the same txIdx orphaned this cell
 		// (readers holding an earlier snapshot keep seeing it), the check an in-place incarnation

@@ -76,11 +76,14 @@ type cellStore[T any] struct {
 func (s *cellStore[T]) newCell() *WriteCell[T] {
 	n := len(s.free)
 	if n == 0 {
-		return &WriteCell[T]{}
+		c := &WriteCell[T]{}
+		c.flushInc.Store(-1)
+		return c
 	}
 	c := s.free[n-1]
 	s.free[n-1] = nil
 	s.free = s.free[:n-1]
+	c.flushInc.Store(-1)
 	return c
 }
 

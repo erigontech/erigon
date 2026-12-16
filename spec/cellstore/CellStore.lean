@@ -528,62 +528,101 @@ theorem delete_required_iff_read_is_blind :
   ⟨fun _ _ => rfl, fun _ _ h => h⟩
 
 /-
-  **The floor-read invariant: a floor read binds only to the writing tx's LATEST incarnation.**
+  **The floor-read frontier (R12), modelling the Go `hiddenFromFloor` + descending floor scan.**
 
-  This one rule generates the whole retraction model. The frontier `live : tx → incarnation` is the
-  per-tx latest incarnation (monotone, bumped on re-run, appended never mutated — it touches no
-  published cell). A cell written by tx `t` at incarnation `i` is CURRENT iff `i = live t`, and
-  SUPERSEDED (retracted, invisible) iff `i < live t`. The floor read consults the frontier, not a
-  tombstone — so retraction is a read, never a reader-side mutation.
+  The frontier `hw : tx → Incar` is the per-tx HIGH-WATER RUN-COUNT: the highest incarnation a run of
+  the tx has flushed (monotone, bumped on re-run, appended never mutated — it touches no published
+  cell). It is a RUN-COUNT, and is DISTINCT from a cell's VERSION incarnation (`inc`, a value-equality
+  class the validator compares, never the frontier). The two coincide for an ordinary cell and diverge
+  only for a keep-version flush: an equal-value re-run keeps its predecessor's `inc` for validation but
+  records the current run as the cell's `flushInc` (Go `WriteCell.flushInc`), so the frontier it raised
+  does not hide the cell — the latest run did write this value.
 
-  Three consequences, each a theorem below:
-    • retraction — `superseded_invisible`: a cell below its tx's live incarnation never shows its
-      value; the read falls through to the seed, exactly as if the write were dropped, with nothing
-      removed.
-    • only-estimates-droppable — `done_never_hidden`: a committed (Done) cell is at its tx's live
-      incarnation by definition, so the frontier can never hide it. Only not-at-live cells — in-flight
-      estimates — are ever retracted. "Only estimates can be dropped" is structural, not a rule to
-      remember.
-    • validation clash — `revalidate_clash_on_move`: once the writer's incarnation moves, re-reading
-      the floor returns something other than the originally-seen value, so the recorded read is
-      invalidated. Same floor==latest test, re-run at validation time.
+  `hidden` models `hiddenFromFloor`: a deleted cell is always hidden; a Done cell is NEVER hidden, at
+  any incarnation (the Go checks the flag before the frontier); an estimate cell is hidden iff the run
+  that flushed it is below the frontier. `readFloor` models the floor scan: it descends the cells
+  (highest tx first), SKIPPING hidden ones — a hidden cell does not fall straight to the seed, the scan
+  continues to the next lower cell — and reaches the seed only when every cell is hidden.
+
+  Consequences, each a theorem below:
+    • retraction — `superseded_invisible` + `scan_continues_below_hidden`: a below-frontier estimate is
+      hidden and the scan continues past it, exactly as the Go descends to the next lower cell.
+    • only-estimates-droppable — `done_never_hidden`: a Done cell is visible regardless of incarnation,
+      so retraction only ever touches estimates. Structural, not a remembered rule.
+    • keep-version visibility (R12 refinement) — `equal_value_rerun_visible`: a cell kept at an earlier
+      `inc` but flushed by the current run (`flushInc = hw`) is visible; the frontier sees the flushing
+      run, not the kept version. `keep_version_visible_and_valid` shows the two incarnations serve the
+      two roles — frontier visibility and version validation — without conflict.
+    • validation clash — `revalidate_clash_on_move`: validation compares the VERSION incarnation, so a
+      recorded read is invalid once the live cell's version moves past it (independent of the frontier).
 -/
 abbrev Incar := Nat
 abbrev Frontier := Nat → Incar
 
+inductive Flag where
+  | estimate   -- not committed (an estimate or a validated-but-unsealed write): subject to the frontier
+  | done
+  deriving DecidableEq
+
 structure Cell where
-  tx  : Nat
-  inc : Incar
-  val : Val
+  tx       : Nat
+  inc      : Incar   -- version incarnation (value class) — the validation identity
+  flushInc : Incar   -- the run that flushed the cell — the frontier's run-count; = inc but on a keep-version flush
+  flag     : Flag
+  val      : Val
 
-/-- The floor read, gated by the frontier: a cell shows its value only at its tx's live incarnation;
-    a superseded cell is invisible and the read falls through to the seed. No cell is touched. -/
-def readFloorGated (f : Frontier) (c : Option Cell) (seed : Val) : Val :=
-  match c with
-  | some cell => if cell.inc = f cell.tx then cell.val else seed
-  | none      => seed
+/-- `hiddenFromFloor`: Done ⇒ never hidden (any incarnation); otherwise hidden iff the flushing run is
+    below the frontier. (There is no delete flag — a superseded write is read past, never removed.) -/
+def hidden (hw : Frontier) (cell : Cell) : Bool :=
+  match cell.flag with
+  | .done     => false
+  | .estimate => decide (cell.flushInc < hw cell.tx)
 
-/-- **Retraction without removal.** A cell below its writer's live incarnation never shows its value. -/
-theorem superseded_invisible (f : Frontier) (cell : Cell) (seed : Val)
-    (hsup : cell.inc ≠ f cell.tx) :
-    readFloorGated f (some cell) seed = seed := by
-  simp only [readFloorGated]; exact if_neg hsup
+/-- The floor scan descends the cells, skipping hidden ones; a hidden cell does NOT fall to the seed —
+    the scan continues below. The seed is reached only when every cell is hidden. -/
+def readFloor (hw : Frontier) : List Cell → Val → Val
+  | [],           seed => seed
+  | cell :: rest, seed => if hidden hw cell then readFloor hw rest seed else cell.val
 
-/-- **Only estimates can be dropped (structural).** A Done cell — at its tx's live incarnation — is
-    never hidden by the frontier, so retraction only ever touches not-at-live (in-flight) cells. -/
-theorem done_never_hidden (f : Frontier) (cell : Cell) (seed : Val)
-    (hdone : cell.inc = f cell.tx) :
-    readFloorGated f (some cell) seed = cell.val := by
-  simp only [readFloorGated]; exact if_pos hdone
+/-- Validation of a recorded read compares the recorded VERSION incarnation to the live cell's, never
+    the value and never the frontier's `flushInc`. -/
+def validVersion (cell : Cell) (recordedInc : Incar) : Bool := decide (cell.inc = recordedInc)
 
-/-- **Validation clash on an incarnation move.** Once the writer's incarnation moves past the one a
-    read recorded, re-reading the floor no longer returns the seen value — the read is invalidated. -/
-theorem revalidate_clash_on_move (f : Frontier) (cell : Cell) (seed : Val)
-    (hmoved : cell.inc ≠ f cell.tx) (hval : cell.val ≠ seed) :
-    readFloorGated f (some cell) seed ≠ cell.val := by
-  have hs : readFloorGated f (some cell) seed = seed := by
-    simp only [readFloorGated]; exact if_neg hmoved
-  rw [hs]; exact fun h => hval h.symm
+/-- **A Done cell is never hidden — at any incarnation.** The Go checks the flag before the frontier,
+    so a committed cell below the high-water run-count is still visible. -/
+theorem done_never_hidden (hw : Frontier) (cell : Cell) (hd : cell.flag = Flag.done) :
+    hidden hw cell = false := by simp [hidden, hd]
+
+/-- **Retraction without removal.** A below-frontier estimate is hidden. -/
+theorem superseded_invisible (hw : Frontier) (cell : Cell)
+    (he : cell.flag = Flag.estimate) (hs : cell.flushInc < hw cell.tx) :
+    hidden hw cell = true := by simp [hidden, he, hs]
+
+/-- **The scan continues below a hidden cell** — it does not fall straight to the seed. -/
+theorem scan_continues_below_hidden (hw : Frontier) (cell : Cell) (rest : List Cell) (seed : Val)
+    (hh : hidden hw cell = true) :
+    readFloor hw (cell :: rest) seed = readFloor hw rest seed := by simp [readFloor, hh]
+
+/-- **Keep-version visibility (R12 refinement).** A cell kept at an earlier version incarnation but
+    flushed by the current run is visible: the frontier compares the flushing run, not the kept
+    version. This is the equal-value re-run fix (#1). -/
+theorem equal_value_rerun_visible (hw : Frontier) (cell : Cell)
+    (he : cell.flag = Flag.estimate) (hflush : cell.flushInc = hw cell.tx) :
+    hidden hw cell = false := by simp [hidden, he, hflush]
+
+/-- **Keep-version soundness.** The two incarnations serve the two roles without conflict: a
+    keep-version cell is visible (the frontier sees the flushing run) AND validates for a reader bound
+    to its kept version (validation compares `inc`). -/
+theorem keep_version_visible_and_valid (hw : Frontier) (cell : Cell)
+    (he : cell.flag = Flag.estimate) (hflush : cell.flushInc = hw cell.tx) :
+    hidden hw cell = false ∧ validVersion cell cell.inc = true := by
+  exact ⟨by simp [hidden, he, hflush], by simp [validVersion]⟩
+
+/-- **Validation clash on an incarnation move.** Validation compares the VERSION incarnation, not the
+    frontier: once the live cell's version moves past the one a read recorded, the recorded version no
+    longer matches, so the read is invalid. -/
+theorem revalidate_clash_on_move (cell : Cell) (recordedInc : Incar) (hmoved : cell.inc ≠ recordedInc) :
+    validVersion cell recordedInc = false := by simp [validVersion, hmoved]
 
 end AppendOnly
 

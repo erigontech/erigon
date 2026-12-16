@@ -1,16 +1,16 @@
 # Cell-store rules (draft contract)
 
-> **Status note (carrier discriminator required).** A cell-less balance/nonce/code-hash
+> **Status note (source discriminator required).** A cell-less balance/nonce/code-hash
 > read is served from the `ValuesPath` account record (`accountValues`) and validated
 > against that record **at its recorded version** via the `recordOverride` dispatch
 > (`versionmap.go:recordOverride` + the `source == MapRead && recordOverride(path)` case in
-> `validateReadImpl`). **The carrier that served the read must be recorded (R5) and
-> validation must dispatch on it (R7).** R8 binds a value to a version *per carrier*; it
-> does **not** make the field value a function of version *across* carriers: the R12
+> `validateReadImpl`). **The source that served the read must be recorded (R5) and
+> validation must dispatch on it (R7).** R8 binds a value to a version *per source*; it
+> does **not** make the field value a function of version *across* sources: the R12
 > incarnation frontier can drop a dedicated field cell while the `ValuesPath` record
 > persists at the same version, so a field read **served by a cell** must not fall through
 > to the record — the record may hold a different value at that version. The `fromRecord`
-> boolean was removed prematurely on the mistaken premise that R8 made the carrier
+> boolean was removed prematurely on the mistaken premise that R8 made the source
 > irrelevant; the discriminator is reinstated as `ReadHeader.recordServed` (a read the
 > record itself served), consistent with R5/R7. The R9 relative-balance /
 > `resolveRelativeBalance` / deferred-credit material remains **forward-looking** — it
@@ -65,7 +65,7 @@ by a write-side test.
   cell-less balance/nonce/code-hash read is served from the `ValuesPath` record and validated
   against that record at its recorded version (`recordOverride` dispatch) **only when the
   record served it** — carried by `ReadHeader.recordServed`. R8 ties a value to a version
-  *per carrier*, not across carriers, so a read served by a field *cell* the frontier later
+  *per source*, not across sources, so a read served by a field *cell* the frontier later
   drops must invalidate rather than match the surviving record — see "Extraction status" below.
 
 ## Validation
@@ -211,9 +211,9 @@ in `validateReadImpl` (`versionmap.go:2897`) re-validates the field against the 
 record at the read's recorded version. The discriminator moved from a flag to the recorded
 source, exactly as R5 specified.
 
-## Extraction status (`recordOverride` dispatches; the carrier is recorded on the read)
+## Extraction status (`recordOverride` dispatches; the source is recorded on the read)
 
-The characterization pass found that the carrier discriminator was load-bearing for **two**
+The characterization pass found that the source discriminator was load-bearing for **two**
 write-side shapes, not one:
 
 1. **Created account** (fresh, empty record at the creation tx) — the R6 target.
@@ -224,11 +224,11 @@ write-side shapes, not one:
 
 Both record-served shapes resolve the field from the `ValuesPath` record and validate against
 that record at its recorded version (`recordOverride` dispatch), gated on `ReadHeader.recordServed`
-so only a record-served read takes the fall-through. R8 ties a value to a version **per carrier**:
-it does not make the field value a function of version across carriers, so a read served by a
+so only a record-served read takes the fall-through. R8 ties a value to a version **per source**:
+it does not make the field value a function of version across sources, so a read served by a
 field *cell* the frontier later drops must invalidate — it cannot borrow the surviving record's
 value at the same version. The `fromRecord` bool was removed on the mistaken premise that R8 made
-the carrier irrelevant; the discriminator is reinstated as `ReadHeader.recordServed` (R5/R7). The
+the source irrelevant; the discriminator is reinstated as `ReadHeader.recordServed` (R5/R7). The
 write-side removal of the materialized record itself is the separate R9 relative-balance work
 (forward, `mh/balance-delta-pr2-build`).
 
@@ -435,20 +435,37 @@ tests only for genuine gaps. Representative existing coverage per rule:
   one checkable fact about the Go read path). Status: SPEC states the invariant; the code
   (incarnation-gated read, one-time origin seed, removal of the drop/reset machinery) follows it.
 
-- **R12 a floor read binds only to the writing tx's latest incarnation** — the single invariant R11
-  reduces to. A per-txIdx **frontier** `live(txIdx)` holds that tx's latest incarnation (monotone,
-  bumped on re-run, appended — it mutates no cell). `readFloor` returns a cell at writer W only when
-  its incarnation equals `live(W)`; a cell below the frontier is **superseded** and invisible, the
-  read falling through to the seed. Three consequences follow from this one rule — retraction
-  (a dropped write is invisible with nothing removed), **only estimates can be dropped** (a committed
-  Done cell is at its tx's live incarnation, so the frontier can never hide it; only in-flight
-  estimates are ever retracted — structural, not a remembered rule), and the **validation clash**
-  (a recorded read is invalid once `live(W)` moves past the incarnation it saw). This replaces the
-  reader-side mutation (`deleteCell` marking `flagDeleted` in place, which lock-free floor readers
-  race — the two `versionmap.go` panics) with a reader-side **read** of the frontier: it joins,
-  rather than re-opens, this PR's reader-side-mutation removal. Formal: `spec/cellstore/CellStore.lean`
-  `AppendOnly.superseded_invisible` + `done_never_hidden` (only-estimates) + `revalidate_clash_on_move`.
-  Status: SPEC; the frontier + gated `readFloor`/`validateReadImpl` is the code migration that follows.
+- **R12 a floor read skips a superseded cell by reading the frontier, not by mutating the store** —
+  the single invariant R11 reduces to. The per-txIdx **frontier** `hw(txIdx)` is a HIGH-WATER
+  RUN-COUNT: the highest incarnation a run of the tx has flushed (monotone, bumped on re-run,
+  appended — it mutates no cell). `hiddenFromFloor` decides visibility: a **Done cell is never hidden,
+  at any incarnation** (the flag is checked before the frontier, so a committed cell below the
+  high-water is still visible); any other cell is hidden iff the run that flushed it is below the
+  frontier. `readFloor` descends the cells, **skipping a hidden cell and continuing to the next lower
+  cell** — a hidden cell does not fall straight to the seed; the seed is reached only when every cell
+  is hidden. Consequences: retraction (a superseded write is invisible with nothing removed), **only
+  estimates can be dropped** (a Done cell is visible regardless of incarnation — structural, not a
+  remembered rule), and the **validation clash** (a recorded read is invalid once the live cell's
+  version moves past the incarnation it saw). This replaces the reader-side mutation (`deleteCell`
+  marking a cell deleted in place, which lock-free floor readers race — the two `versionmap.go`
+  panics) with a reader-side **read** of the frontier; no delete flag remains.
+
+- **R12 refinement — the incarnation is a version for validation and a run-count for the frontier.**
+  A cell's incarnation (`WriteCell.state`) is a VERSION: a value-equality class the validator compares,
+  never comparing the value (value-free validation, R8 / `value_tiebreaker_redundant`). The frontier
+  needs a different quantity — which run flushed the cell — so the cell also carries that run as
+  `WriteCell.flushInc`, and `hiddenFromFloor` compares `flushInc`, not the version, to `hw`. The two
+  coincide for an ordinary cell and diverge only for a **keep-version flush**: an equal-value re-run
+  keeps its predecessor's version (so a reader of the unchanged value stays valid without a value
+  compare) but records the current run as `flushInc`, so the frontier it raised does not hide the
+  cell — the latest run did write this value. Without this split the frontier would hide an
+  equal-value re-run's write, so a later reader would fall through to base and validation would accept
+  the stale read (sound only because the finalize re-validation (R12a) re-runs it). Formal:
+  `spec/cellstore/CellStore.lean` `AppendOnly` — `hidden`/`readFloor` model `hiddenFromFloor` and the
+  descending scan; `done_never_hidden` (any incarnation), `superseded_invisible` +
+  `scan_continues_below_hidden`, `equal_value_rerun_visible` + `keep_version_visible_and_valid` (the
+  refinement), `revalidate_clash_on_move` (version-based validation).
+  Status: SPEC + code (the frontier, `flushInc`, and gated `readFloor`/`validateReadImpl` are in `versionmap.go`).
 
 - **R12a a committed write is valid only if its read-set re-validates against the FINAL predecessor
   state — validated unconditionally at the finalize boundary, never assumed from dirty-tracking.** A

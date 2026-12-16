@@ -1932,6 +1932,55 @@ func storageWriteSet(addr accounts.Address, slot accounts.StorageKey, incarnatio
 	return ws
 }
 
+// A re-run that writes the same value again still writes it: the keep-version flush holds the
+// cell at its earlier version for validation, but the frontier the re-run raised must not then
+// hide that cell — a later reader must still see the re-run's value, not fall through to base.
+func TestEqualValueRerunWriteStaysVisible(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xbe, 0xef})
+	slot := accounts.InternKey(common.Hash{0x04})
+	vm := NewVersionMap(nil)
+	vm.InitStamps(2)
+
+	vm.FlushWrites(storageWriteSet(addr, slot, 0, 9, ValueChanged), false)
+	val, _, ok := vm.ReadStorage(addr, slot, 2)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(9), val)
+
+	vm.RaiseFrontier(Version{TxIndex: 1, Incarnation: 1})
+	vm.FlushWrites(storageWriteSet(addr, slot, 1, 9, ValueChanged), false)
+
+	val, _, ok = vm.ReadStorage(addr, slot, 2)
+	require.True(t, ok, "tx 1 incarnation 1 wrote slot = 9; the read must not fall through to base")
+	require.Equal(t, *uint256.NewInt(9), val)
+}
+
+// A reader that missed the re-run's equal-value write read base; validation must reject it.
+func TestReadMissingEqualValueRerunWriteIsInvalid(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xbe, 0xef})
+	slot := accounts.InternKey(common.Hash{0x04})
+	base := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: {Nonce: 1, CodeHash: accounts.EmptyCodeHash}}}
+	vm := NewVersionMap(nil)
+	vm.InitStamps(2)
+	vm.FlushWrites(storageWriteSet(addr, slot, 0, 9, ValueChanged), false)
+	vm.RaiseFrontier(Version{TxIndex: 1, Incarnation: 1})
+	run := storageWriteSet(addr, slot, 1, 9, ValueChanged)
+	vm.FlushWrites(run, false)
+
+	reader := NewWithVersionMap(base, vm)
+	defer reader.Close()
+	reader.WithTxContext(1, 2)
+	v, err := reader.GetState(addr, slot)
+	require.NoError(t, err)
+	reads := *reader.Reads()
+	vm.MarkWritesValidated(run, nil)
+	if v.IsZero() {
+		require.Equal(t, VersionInvalid, vm.ValidateReadSet(2, reads, validateEqualVersion, false, ""),
+			"tx 2 read slot = 0 while tx 1 wrote 9")
+	}
+}
+
 // On a BAL block a net-zero storage write is not materialized, so a later reader resolves the
 // floor. A cell that an earlier run of the tx left with a changed value must go too, whether it is
 // still an estimate or already validated: the reader would wait for it forever, or take its stale
