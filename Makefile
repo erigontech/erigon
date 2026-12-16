@@ -255,11 +255,14 @@ test-all: override GO_FLAGS := -timeout $(default_test_timeout) $(GO_FLAGS)
 test-all: test-filtered
 
 .PHONY: test-cl-crypto-pq
+ifeq ($(shell uname -s),Linux)
+CL_CRYPTO_PQ_LINK := ldflags=$$($(GO) -C cl/crypto/pq env CGO_LDFLAGS) && CGO_LDFLAGS="$$ldflags -Wl,--no-relax"
+endif
 test-cl-crypto-pq: export CGO_ENABLED := 1
 test-cl-crypto-pq:
 	$(GO) -C cl/crypto/pq mod tidy -diff
 	$(GO) -C cl/crypto/pq test ./...
-	$(GO) -C cl/crypto/pq test -tags leanvm ./...
+	$(CL_CRYPTO_PQ_LINK) $(GO) -C cl/crypto/pq test -tags leanvm ./...
 	set -e; cd cl/crypto/pq; \
 	cfg=$$(mktemp ../../../golangci-pq-XXXXXX); \
 	trap 'rm -f "$$cfg"' EXIT; \
