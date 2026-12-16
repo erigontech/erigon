@@ -461,6 +461,42 @@ func (c *MockPoolPeerDisconnectedCall) DoAndReturn(f func(sentryproto.SentryClie
 	return c
 }
 
+// PeerEventsEnded mocks base method.
+func (m *MockPool) PeerEventsEnded(sentry sentryproto.SentryClient) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "PeerEventsEnded", sentry)
+}
+
+// PeerEventsEnded indicates an expected call of PeerEventsEnded.
+func (mr *MockPoolMockRecorder) PeerEventsEnded(sentry any) *MockPoolPeerEventsEndedCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PeerEventsEnded", reflect.TypeOf((*MockPool)(nil).PeerEventsEnded), sentry)
+	return &MockPoolPeerEventsEndedCall{Call: call}
+}
+
+// MockPoolPeerEventsEndedCall wrap *gomock.Call
+type MockPoolPeerEventsEndedCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockPoolPeerEventsEndedCall) Return() *MockPoolPeerEventsEndedCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockPoolPeerEventsEndedCall) Do(f func(sentryproto.SentryClient)) *MockPoolPeerEventsEndedCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockPoolPeerEventsEndedCall) DoAndReturn(f func(sentryproto.SentryClient)) *MockPoolPeerEventsEndedCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // RejectFramePrefix mocks base method.
 func (m *MockPool) RejectFramePrefix(hash common.Hash) {
 	m.ctrl.T.Helper()

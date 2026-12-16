@@ -1326,6 +1326,11 @@ func (f *Fetch) receivePeerLoop(sentryClient sentryproto.SentryClient) {
 func (f *Fetch) receivePeer(sentryClient sentryproto.SentryClient) error {
 	streamCtx, cancel := context.WithCancel(f.ctx)
 	defer cancel()
+	defer func() {
+		if f.ctx.Err() == nil { // the stream is opened again
+			f.pool.PeerEventsEnded(sentryClient)
+		}
+	}()
 
 	stream, err := sentryClient.PeerEvents(streamCtx, &sentryproto.PeerEventsRequest{})
 	if err != nil {
