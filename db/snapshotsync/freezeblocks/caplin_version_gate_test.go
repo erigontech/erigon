@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
@@ -233,6 +234,14 @@ func TestOpenListUsesOpenedBeaconSegmentVersion(t *testing.T) {
 	panicValue := recoverPanic(func() { require.NoError(t, s.OpenList([]string{index}, false)) })
 	require.Nil(t, panicValue)
 	require.Equal(t, []string{name}, s.Files())
+
+	require.NoError(t, s.OpenList([]string{index, name}, false))
+	var openVersions []version.Version
+	s.WalkDirtySegments(typ.Enum(), func(segment *snapshotsync.DirtySegment) bool {
+		openVersions = append(openVersions, segment.Version())
+		return true
+	})
+	require.Equal(t, []version.Version{typ.Versions().Current}, openVersions)
 }
 
 func TestOpenListKeepsBeaconIndexVersionBehavior(t *testing.T) {

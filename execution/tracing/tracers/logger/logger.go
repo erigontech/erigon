@@ -197,7 +197,7 @@ func (l *StructLogger) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, cost 
 				address = common.Hash(stack[stackLen-1].Bytes32())
 				value   uint256.Int
 			)
-			value, _ = l.env.IntraBlockState.GetState(contractAddr, accounts.InternKey(address))
+			value, _ = l.env.TransactionState.GetState(contractAddr, accounts.InternKey(address))
 			l.storage[contractAddr][address] = value.Bytes32()
 		}
 		// capture SSTORE opcodes and record the written entry in the local storage.
@@ -219,7 +219,7 @@ func (l *StructLogger) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, cost 
 		cost = mdgas.MdGasCost{}
 	}
 	// create a new snapshot of the EVM.
-	log := StructLog{pc, op, gas, cost, mem, len(memory), stck, rdata, storage, depth, l.env.IntraBlockState.GetRefund(), err}
+	log := StructLog{pc, op, gas, cost, mem, len(memory), stck, rdata, storage, depth, l.env.TransactionState.GetRefund(), err}
 	l.logs = append(l.logs, log)
 	l.lastLogged = true
 }

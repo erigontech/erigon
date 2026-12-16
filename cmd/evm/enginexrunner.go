@@ -46,8 +46,8 @@ var engineXTestCommand = cli.Command{
 	Name:      "enginextest",
 	Usage:     "Executes engine-x test fixtures using the existing EngineXTestRunner",
 	ArgsUsage: "<path>",
-	Description: "Tests share a short-lived Erigon node when the fork, pre-alloc hash, and\n" +
-		"EIP-8253 account list match. Its datadir lives under $TMPDIR (default /tmp).\n" +
+	Description: "Tests share a short-lived Erigon node when the fork and pre-alloc hash match.\n" +
+		"Its datadir lives under $TMPDIR (default /tmp).\n" +
 		"On a journaled filesystem like ext4, the per-tester create/unlink work\n" +
 		"serialises through the journal and dominates wall time. Pointing $TMPDIR\n" +
 		"at a RAM-backed filesystem cuts wall time by ~2× on Linux. Easiest cross-platform setup:\n" +
@@ -271,8 +271,7 @@ func printTimings(results []testResult) {
 
 // loadEngineXGroups walks path for JSON files, parses each, filters tests by
 // the regex, and groups them by (fork, preAllocHash). A worker runs each group's
-// tests sequentially. The runner keeps separate testers for different account
-// lists within the group, then evicts all of them when the group finishes.
+// tests sequentially on one node and evicts it when the group finishes.
 //
 // Files under any pre_alloc/ directory are skipped: those are pre-allocation
 // inputs (consumed via --pre-alloc-dir), not test fixtures, and they don't
@@ -335,7 +334,7 @@ func isUnderPreAlloc(p string) bool {
 }
 
 // runEngineXGroup executes the group's tests sequentially and then evicts its
-// cached testers. Results are streamed to resultCh. When timeIt is true, each
+// cached tester. Results are streamed to resultCh. When timeIt is true, each
 // Run is wrapped in timedExec to include wall-time and memstats in the JSON output.
 func runEngineXGroup(
 	ctx context.Context,

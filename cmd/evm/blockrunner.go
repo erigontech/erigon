@@ -326,6 +326,7 @@ func runFixtures(ctx *cli.Command, fname string, filter testFilter, reportPath f
 		if ctx.Bool(BALSequentialFlag.Name) {
 			bt.ExecWorkers = 1
 		}
+		bt.NodeDefaults = true
 		bt.ExecutionPathReporter = reportPath
 		bt.Rejections = []testutil.Rejection{}
 		result := testResult{Name: name, Pass: true}

@@ -22,10 +22,23 @@ import (
 	"math"
 
 	"github.com/holiman/uint256"
+
+	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/vm"
 )
 
 const (
 	memoryPadLimit = 1024 * 1024
+)
+
+// StateAccessOpcodes are the only opcodes the access-list and prestate tracers react to; the rest
+// fall through their switch, so the interpreter is told not to deliver them at all.
+var StateAccessOpcodes = tracing.NewOpcodeMask(
+	byte(vm.SLOAD), byte(vm.SSTORE),
+	byte(vm.EXTCODECOPY), byte(vm.EXTCODEHASH), byte(vm.EXTCODESIZE),
+	byte(vm.BALANCE), byte(vm.SELFDESTRUCT),
+	byte(vm.DELEGATECALL), byte(vm.CALL), byte(vm.STATICCALL), byte(vm.CALLCODE),
+	byte(vm.CREATE), byte(vm.CREATE2),
 )
 
 // GetMemoryCopyPadded returns offset + size as a new slice.

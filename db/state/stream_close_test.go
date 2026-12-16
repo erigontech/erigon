@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"container/heap"
 	"context"
 	"errors"
@@ -53,8 +54,8 @@ func TestDomainLatestIterFileCloseClosesHeldDbCursors(t *testing.T) {
 	dup := &testCursorDupSort{}
 	nonDup := &testCursor{}
 	h := CursorHeap{
-		&CursorItem{t: DB_CURSOR, key: []byte("a"), cDup: dup},
-		&CursorItem{t: DB_CURSOR, key: []byte("b"), cNonDup: nonDup},
+		&CursorItem{t: DB_CURSOR, key: []byte("a"), dbCursor: dup},
+		&CursorItem{t: DB_CURSOR, key: []byte("b"), dbCursor: nonDup},
 	}
 	heap.Init(&h)
 	hi := &DomainLatestIterFile{h: &h}
@@ -66,44 +67,19 @@ func TestDomainLatestIterFileCloseClosesHeldDbCursors(t *testing.T) {
 	require.Zero(t, h.Len())
 }
 
-func TestDomainLatestIterFileInitCursorMDBXClosesDupCursorOutsideRange(t *testing.T) {
-	c := &testCursorDupSort{testCursor: testCursor{seekKey: []byte("b")}}
-	tx := &testTx{dupCursor: c}
-	hi := &DomainLatestIterFile{
-		roTx: tx,
-		to:   []byte("b"),
-		h:    &CursorHeap{},
-	}
-	domainRoTx := &DomainRoTx{
+func TestDomainPushDBCursorsClosesCursorOutsideRange(t *testing.T) {
+	c := &testCursor{seekKey: valsKey(nil, []byte("b"), 0)}
+	dt := &DomainRoTx{
 		stepSize: 1,
 		d:        &Domain{DomainCfg: statecfg.DomainCfg{ValuesTable: "vals"}},
 	}
+	h := &CursorHeap{}
 
-	err := hi.initCursorOnDB(domainRoTx)
-
-	require.NoError(t, err)
-	require.Equal(t, 1, c.closed)
-	require.Zero(t, hi.h.Len())
-}
-
-func TestDomainLatestIterFileInitCursorOnDBClosesCursorOutsideRangeForLargeValues(t *testing.T) {
-	c := &testCursor{seekKey: []byte("b\x00\x00\x00\x00\x00\x00\x00\x00")}
-	tx := &testTx{cursor: c}
-	hi := &DomainLatestIterFile{
-		roTx: tx,
-		to:   []byte("b"),
-		h:    &CursorHeap{},
-	}
-	domainRoTx := &DomainRoTx{
-		stepSize: 1,
-		d:        &Domain{DomainCfg: statecfg.DomainCfg{LargeValues: true, ValuesTable: "vals"}},
-	}
-
-	err := hi.initCursorOnDB(domainRoTx)
+	err := dt.pushDBCursors(h, &testTx{cursor: c}, nil, func(k []byte) bool { return bytes.Compare(k, []byte("b")) < 0 })
 
 	require.NoError(t, err)
 	require.Equal(t, 1, c.closed)
-	require.Zero(t, hi.h.Len())
+	require.Zero(t, h.Len())
 }
 
 type testTx struct {

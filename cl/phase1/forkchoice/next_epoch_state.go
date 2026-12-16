@@ -52,6 +52,10 @@ func (f *ForkChoiceStore) RunNextEpochPrecompute(ctx context.Context) {
 	}
 }
 
+func (f *ForkChoiceStore) ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error) {
+	return f.forkGraph.ViewNextEpochState(parentRoot, slot, fn)
+}
+
 func (f *ForkChoiceStore) precomputeNextEpochState(ctx context.Context, nextEpochStart uint64) error {
 	if !f.Synced() || f.syncedDataManager == nil {
 		return nil

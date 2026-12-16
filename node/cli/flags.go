@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
@@ -96,12 +97,6 @@ var (
 		Name:  "state.stream.disable",
 		Usage: "Disable streaming of state changes from core to RPC daemon",
 	}
-	ExperimentalBALFlag = cli.BoolFlag{
-		Name:  "experimental.bal",
-		Usage: "generate block access list",
-		Value: false,
-	}
-
 	// Throttling Flags
 	SyncLoopThrottleFlag = cli.StringFlag{
 		Name:  "sync.loop.throttle",
@@ -225,9 +220,10 @@ var (
 // and then applies the remaining flags defined in this package.
 //
 // After this function returns, the config is fully populated from CLI flags.
-func BuildEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeCfg *nodecfg.Config, cfg *ethconfig.Config, logger log.Logger) {
-	utils.SetEthConfig(nodeCtx, ctx, nodeCfg, cfg, logger)
+func BuildEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeCfg *nodecfg.Config, cfg *ethconfig.Config, logger log.Logger) *downloadercfg.Cfg {
+	downloaderCfg := utils.SetEthConfig(nodeCtx, ctx, nodeCfg, cfg, logger)
 	applyRemainingEthFlags(ctx, cfg, logger)
+	return downloaderCfg
 }
 
 func applyRemainingEthFlags(ctx *cli.Command, cfg *ethconfig.Config, logger log.Logger) {
@@ -273,7 +269,6 @@ func applyRemainingEthFlags(ctx *cli.Command, cfg *ethconfig.Config, logger log.
 	}
 
 	cfg.StateStream = !ctx.Bool(StateStreamDisableFlag.Name)
-	cfg.ExperimentalBAL = ctx.Bool(ExperimentalBALFlag.Name)
 	if bodyCacheLim := ctx.String(BodyCacheLimitFlag.Name); bodyCacheLim != "" {
 		if err := cfg.Sync.BodyCacheLimit.UnmarshalText([]byte(bodyCacheLim)); err != nil {
 			utils.Fatalf("Invalid bodyCacheLimit provided: %v", err)
@@ -311,14 +306,6 @@ func applyRemainingEthFlags(ctx *cli.Command, cfg *ethconfig.Config, logger log.
 		} else {
 			cfg.BadBlockHash = common.BytesToHash(bytes)
 		}
-	}
-
-	if ctx.Bool(utils.DisableIPV6.Name) {
-		cfg.Downloader.ClientConfig.DisableIPv6 = true
-	}
-
-	if ctx.Bool(utils.DisableIPV4.Name) {
-		cfg.Downloader.ClientConfig.DisableIPv4 = true
 	}
 
 	if ctx.Bool(utils.ChaosMonkeyFlag.Name) {
@@ -366,7 +353,6 @@ func ApplyFlagsForEthConfigCobra(f *pflag.FlagSet, cfg *ethconfig.Config) {
 	}
 
 	cfg.StateStream = !cobraBoolValueOrDefault(f, StateStreamDisableFlag.Name, StateStreamDisableFlag.Value)
-	cfg.ExperimentalBAL = cobraBoolValueOrDefault(f, ExperimentalBALFlag.Name, ExperimentalBALFlag.Value)
 
 	if cobraBoolValueOrDefault(f, utils.ChaosMonkeyFlag.Name, utils.ChaosMonkeyFlag.Value) {
 		cfg.ChaosMonkey = true

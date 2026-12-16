@@ -313,10 +313,9 @@ func TestFailedRunUnwindDoesNotLeakIntoNextRun(t *testing.T) {
 	}
 }
 
-// A forward stage can request an unwind for a bad block. Completing the unwind clears
-// the request, so both loops must preserve the original error. Run returns it before
-// Headers can wait for more work from the consensus client. RunNoInterrupt resumes
-// the forward stages and returns the same error when the cycle ends.
+// Completing an unwind clears its request, so both loops must keep the original
+// bad-block error. Run returns it immediately. RunNoInterrupt finishes the forward
+// pass before returning it.
 func TestSuccessfulUnwindReturnsBadBlock(t *testing.T) {
 	run := func(s *Sync, tx kv.TemporalRwTx) (bool, error) { return s.Run(nil, tx, false, false) }
 	runNoInterrupt := func(s *Sync, tx kv.TemporalRwTx) (bool, error) { return s.RunNoInterrupt(nil, tx) }
@@ -722,95 +721,71 @@ func TestStateSyncInterruptRestart(t *testing.T) {
 }
 
 func TestSyncInterruptLongUnwind(t *testing.T) {
-	flow := make([]stages.SyncStage, 0)
-	unwound := false
-	interrupted := false
+	const startHeight, target uint64 = 2000, 500
 	errInterrupted := errors.New("interrupted")
-
-	s := []*Stage{
-		{
-			ID:          stages.Headers,
-			Description: "Downloading headers",
-			Forward: func(badBlockUnwind bool, s *StageState, u Unwinder, sd *execctx.SharedDomains, tx kv.TemporalRwTx, logger log.Logger) error {
-				flow = append(flow, stages.Headers)
-				if s.BlockNumber == 0 {
-					return s.Update(tx, 2000)
-				}
-				return nil
-			},
-			Unwind: func(u *UnwindState, s *StageState, sd *execctx.SharedDomains, tx kv.TemporalRwTx, logger log.Logger) error {
-				flow = append(flow, unwindOf(stages.Headers))
-				return u.Done(tx)
-			},
-		},
-		{
-			ID:          stages.Bodies,
-			Description: "Downloading block bodiess",
-			Forward: func(badBlockUnwind bool, s *StageState, u Unwinder, sd *execctx.SharedDomains, tx kv.TemporalRwTx, logger log.Logger) error {
-				flow = append(flow, stages.Bodies)
-				if s.BlockNumber == 0 {
-					return s.Update(tx, 2000)
-				}
-				return nil
-			},
-			Unwind: func(u *UnwindState, s *StageState, sd *execctx.SharedDomains, tx kv.TemporalRwTx, logger log.Logger) error {
-				flow = append(flow, unwindOf(stages.Bodies))
-				return u.Done(tx)
-			},
-		},
-		{
-			ID:          stages.Senders,
-			Description: "Recovering senders from txn signatures",
-			Forward: func(badBlockUnwind bool, s *StageState, u Unwinder, sd *execctx.SharedDomains, tx kv.TemporalRwTx, logger log.Logger) error {
-				flow = append(flow, stages.Senders)
-				if !unwound {
-					unwound = true
-					_ = u.UnwindTo(500, UnwindReason{}, tx)
-					return s.Update(tx, 3000)
-				}
-				return nil
-			},
-			Unwind: func(u *UnwindState, s *StageState, sd *execctx.SharedDomains, tx kv.TemporalRwTx, logger log.Logger) error {
-				flow = append(flow, unwindOf(stages.Senders))
-				if !interrupted {
-					interrupted = true
-					return errInterrupted
-				}
-				assert.Equal(t, 500, int(u.UnwindPoint))
-				return u.Done(tx)
-			},
-		},
+	var interrupted bool
+	var flow []stages.SyncStage
+	requireProgress := func(tx kv.Tx, stage stages.SyncStage, want uint64) {
+		t.Helper()
+		got, err := stages.GetStageProgress(tx, stage)
+		require.NoError(t, err)
+		require.Equalf(t, want, got, "%s progress", stage)
 	}
-	state := New(ethconfig.Defaults.Sync, s, []stages.SyncStage{s[2].ID, s[1].ID, s[0].ID}, nil, log.New(), stages.ModeApplyingBlocks)
-	_, tx := temporaltest.NewTestTx(t)
-	_, err := state.Run(nil, tx, true /* initialCycle */, false)
-	assert.ErrorIs(t, err, errInterrupted)
+	forward := func(_ bool, s *StageState, u Unwinder, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
+		flow = append(flow, s.ID)
+		if s.ID == stages.Senders && !interrupted {
+			return u.UnwindTo(target, StagedUnwind, tx)
+		}
+		return nil
+	}
+	unwind := func(u *UnwindState, _ *StageState, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
+		flow = append(flow, unwindOf(u.ID))
+		if u.ID == stages.Bodies && !interrupted {
+			requireProgress(tx, stages.Senders, target)
+			interrupted = true
+			return errInterrupted
+		}
+		return u.Done(tx)
+	}
+	pipeline := []*Stage{
+		{ID: stages.Headers, Forward: forward, Unwind: unwind},
+		{ID: stages.Bodies, Forward: forward, Unwind: unwind},
+		{ID: stages.Senders, Forward: forward, Unwind: unwind},
+	}
+	state := New(ethconfig.Defaults.Sync, pipeline, UnwindOrder{stages.Senders, stages.Bodies, stages.Headers}, nil, log.New(), stages.ModeApplyingBlocks)
+	run := func(tx kv.TemporalRwTx) error {
+		_, err := state.Run(nil, tx, true, false)
+		return err
+	}
+	db, setup := temporaltest.NewTestTx(t)
+	for _, stage := range pipeline {
+		require.NoError(t, stages.SaveStageProgress(setup, stage.ID, startHeight))
+	}
+	require.NoError(t, setup.Commit())
 
-	// The caller can retry the interrupted unwind by requesting the same target.
-	require.NoError(t, state.UnwindTo(500, StagedUnwind, tx))
-	_, err = state.Run(nil, tx, true /* initialCycle */, false)
-	require.NoError(t, err)
+	require.ErrorIs(t, db.UpdateTemporal(t.Context(), run), errInterrupted)
 
-	expectedFlow := []stages.SyncStage{
+	// Senders reached the target before Bodies failed. The retry must see its
+	// original height and unwind it again.
+	require.NoError(t, db.UpdateTemporal(t.Context(), func(tx kv.TemporalRwTx) error {
+		requireProgress(tx, stages.Senders, startHeight)
+		if err := state.UnwindTo(target, StagedUnwind, tx); err != nil {
+			return err
+		}
+		return run(tx)
+	}))
+	require.Equal(t, []stages.SyncStage{
 		stages.Headers, stages.Bodies, stages.Senders,
-		unwindOf(stages.Senders), // interrupt here
+		unwindOf(stages.Senders), unwindOf(stages.Bodies),
 		unwindOf(stages.Senders), unwindOf(stages.Bodies), unwindOf(stages.Headers),
 		stages.Headers, stages.Bodies, stages.Senders,
-	}
-
-	assert.Equal(t, expectedFlow, flow)
-
-	stageState, err := state.StageState(stages.Headers, tx, false, false)
-	require.NoError(t, err)
-	assert.Equal(t, 500, int(stageState.BlockNumber))
-
-	stageState, err = state.StageState(stages.Bodies, tx, false, false)
-	require.NoError(t, err)
-	assert.Equal(t, 500, int(stageState.BlockNumber))
-
-	stageState, err = state.StageState(stages.Senders, tx, false, false)
-	require.NoError(t, err)
-	assert.Equal(t, 500, int(stageState.BlockNumber))
+	}, flow)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		for _, stage := range pipeline {
+			requireProgress(tx, stage.ID, target)
+		}
+		return nil
+	}))
 }
 
 func unwindOf(s stages.SyncStage) stages.SyncStage {

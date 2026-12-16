@@ -305,3 +305,38 @@ func GetBellatrixRandom() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconSta
 	postState := decodeStateFixture(b, clparams.BellatrixVersion)
 	return ret, preState, postState
 }
+
+func copyFixtureState(t testing.TB, st *state.CachingBeaconState) *state.CachingBeaconState {
+	t.Helper()
+	out, err := st.Copy()
+	require.NoError(t, err)
+	return out
+}
+
+// StatesPerFork returns one state per fork up to Gloas, reaching forks without a fixture through the upgrade chain.
+func StatesPerFork(t testing.TB) map[clparams.StateVersion]*state.CachingBeaconState {
+	t.Helper()
+	_, phase0, _ := GetPhase0Random()
+	altair := copyFixtureState(t, phase0)
+	require.NoError(t, altair.UpgradeToAltair())
+	bellatrix := copyFixtureState(t, altair)
+	require.NoError(t, bellatrix.UpgradeToBellatrix())
+	_, capella, _ := GetCapellaRandom()
+	deneb := copyFixtureState(t, capella)
+	require.NoError(t, deneb.UpgradeToDeneb())
+	_, electra, _ := GetElectraRandom()
+	fulu := copyFixtureState(t, electra)
+	require.NoError(t, fulu.UpgradeToFulu())
+	gloas := copyFixtureState(t, fulu)
+	require.NoError(t, gloas.UpgradeToGloas())
+	return map[clparams.StateVersion]*state.CachingBeaconState{
+		clparams.Phase0Version:    phase0,
+		clparams.AltairVersion:    altair,
+		clparams.BellatrixVersion: bellatrix,
+		clparams.CapellaVersion:   capella,
+		clparams.DenebVersion:     deneb,
+		clparams.ElectraVersion:   electra,
+		clparams.FuluVersion:      fulu,
+		clparams.GloasVersion:     gloas,
+	}
+}

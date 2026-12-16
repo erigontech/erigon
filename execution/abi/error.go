@@ -87,7 +87,10 @@ func (e *Error) Unpack(data []byte) (any, error) {
 	return e.Inputs.Unpack(data[4:])
 }
 
-var errBadBool = errors.New("abi: improperly encoded boolean value")
+var (
+	errBadBool    = errors.New("abi: improperly encoded boolean value")
+	errOutOfRange = errors.New("abi: integer value out of range for parameter type")
+)
 
 // formatSliceString formats the reflection kind with the given slice size
 // and returns a formatted string representation.

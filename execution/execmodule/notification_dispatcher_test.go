@@ -50,6 +50,7 @@ import (
 
 type stateChangesCapture struct {
 	batch *remoteproto.StateChangeBatch
+	calls int
 }
 
 func TestStateChangesSnapshotMissingExecutedHeader(t *testing.T) {
@@ -101,8 +102,11 @@ func TestStateChangesSnapshotUsesExecutionProgress(t *testing.T) {
 	require.Equal(t, gointerfaces.ConvertHashToH256(executed.Hash()), batch.ChangeBatch[0].BlockHash)
 }
 
+func (c *stateChangesCapture) HasStateChangeSubscribers() bool { return true }
+
 func (c *stateChangesCapture) SendStateChanges(_ context.Context, batch *remoteproto.StateChangeBatch) {
 	c.batch = batch
+	c.calls++
 }
 
 func TestDispatcherUsesSuppliedStateVersion(t *testing.T) {
@@ -211,7 +215,7 @@ func TestDispatcherClearsFrozenHeadNotifications(t *testing.T) {
 }
 
 func TestDispatcherRefreshesIncompleteAccountChanges(t *testing.T) {
-	for _, name := range []string{"updated", "deleted"} {
+	for _, name := range []string{"updated", "deleted", "code only"} {
 		t.Run(name, func(t *testing.T) {
 			_, tx := temporaltest.NewTestTx(t)
 			ctx := t.Context()
@@ -231,9 +235,13 @@ func TestDispatcherRefreshesIncompleteAccountChanges(t *testing.T) {
 			header := &types.Header{Number: *uint256.NewInt(2), GasLimit: 30_000_000, BaseFee: uint256.NewInt(1_000_000_000)}
 			accumulator := notifications.NewAccumulator()
 			accumulator.StartChange(header, [][]byte{{1}}, false)
-			account.Nonce = 2
-			account.Balance.SetUint64(75)
-			accumulator.ChangeAccount(address, 0, accounts.SerialiseV3(&account))
+			if name == "code only" {
+				accumulator.ChangeCode(address, 0, []byte{0x60, 1})
+			} else {
+				account.Nonce = 2
+				account.Balance.SetUint64(75)
+				accumulator.ChangeAccount(address, 0, accounts.SerialiseV3(&account))
+			}
 			slot := common.Hash{2}
 			accumulator.ChangeStorage(address, 0, slot, []byte{3})
 			recorded := accumulator.Changes()[0].ToProto()
@@ -278,6 +286,9 @@ func TestDispatcherRefreshesIncompleteAccountChanges(t *testing.T) {
 			value, err = view.Get(address[:])
 			require.NoError(t, err)
 			require.Equal(t, want, value, "the pool must see the announced account before commit")
+			code, err := view.GetCode(address[:])
+			require.NoError(t, err)
+			require.Empty(t, code, "the final account has no code")
 
 			require.NoError(t, doms.Flush(ctx, tx))
 			stateVersion, err := rawdb.GetStateVersion(tx)

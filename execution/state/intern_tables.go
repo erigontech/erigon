@@ -61,15 +61,15 @@ func (c *storageKeyCache) fill(i uint64, word *uint256.Int) accounts.StorageKey 
 // InternStorageKey returns word interned as a StorageKey, skipping the global
 // intern table for words seen before. Short-lived states intern uncached: the table only earns
 // back its allocation over a few hundred storage ops.
-func (ibs *IntraBlockState) InternStorageKey(word *uint256.Int) accounts.StorageKey {
-	c := ibs.internCache
+func (ts *TransactionState) InternStorageKey(word *uint256.Int) accounts.StorageKey {
+	c := ts.internCache
 	if c == nil {
-		if ibs.internOps < storageKeyCacheMinOps {
-			ibs.internOps++
+		if ts.internOps < storageKeyCacheMinOps {
+			ts.internOps++
 			return accounts.InternKey(word.Bytes32())
 		}
 		c = new(storageKeyCache)
-		ibs.internCache = c
+		ts.internCache = c
 		return c.fill(slotIndex(word), word)
 	}
 	i := slotIndex(word)
@@ -120,15 +120,15 @@ func (c *addressCache) fill(i uint64, word *uint256.Int) accounts.Address {
 // InternAddress returns the low 20 bytes of word interned as an Address,
 // skipping the global intern table for addresses seen before. Short-lived states intern
 // uncached: the table only earns back its allocation over a few dozen ops.
-func (ibs *IntraBlockState) InternAddress(word *uint256.Int) accounts.Address {
-	c := ibs.addrCache
+func (ts *TransactionState) InternAddress(word *uint256.Int) accounts.Address {
+	c := ts.addrCache
 	if c == nil {
-		if ibs.addrOps < addressCacheMinOps {
-			ibs.addrOps++
+		if ts.addrOps < addressCacheMinOps {
+			ts.addrOps++
 			return accounts.InternAddress(word.Bytes20())
 		}
 		c = new(addressCache)
-		ibs.addrCache = c
+		ts.addrCache = c
 		return c.fill(addrIndex(word), word)
 	}
 	i := addrIndex(word)

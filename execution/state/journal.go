@@ -26,6 +26,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -74,8 +75,7 @@ type journalExtra struct {
 	frame          *FrameContext
 	prevTransient  transientStorage
 	prevWrites     *createWriteSnapshot // kindResetObject
-	prevhash       accounts.CodeHash    // kindCode
-	prevcode       []byte               // kindCode
+	prevCode       accounts.Code        // kindCode
 	undoCodeChange func()
 }
 
@@ -83,6 +83,8 @@ type journalExtra struct {
 // Fields are reused across kinds: value holds the reverted uint256, aux the
 // reverted scalar (nonce/refund/log index/incarnation), flags the booleans,
 // extra only what the infrequent kinds need.
+// For code changes, aux holds the previous write's reason so a revert preserves
+// whether the BAL records a hash or inline bytecode.
 type journalEntry struct {
 	account accounts.Address
 	key     accounts.StorageKey
@@ -100,6 +102,8 @@ type journal struct {
 	dirties map[accounts.Address]int // Dirty accounts and the number of changes
 	entries []journalEntry           // Current changes tracked by the journal
 	epoch   uint64                   // Moves on every revert, reset and unjournalled state change
+
+	adoptedCode map[accounts.CodeHash][]byte
 }
 
 // newJournal gets a journal from the pool.
@@ -118,6 +122,7 @@ func (j *journal) Reset() {
 	clear(j.entries)
 	j.entries = j.entries[:0]
 	clear(j.dirties)
+	j.adoptedCode = nil
 }
 
 // push appends e, doubling the capacity when it is full: append grows a large slice by
@@ -135,7 +140,7 @@ func (j *journal) push(e journalEntry) {
 
 // revert undoes a batch of journalled modifications along with any reverted
 // dirty handling too.
-func (j *journal) revert(statedb *IntraBlockState, snapshot int) {
+func (j *journal) revert(statedb *TransactionState, snapshot int) {
 	for i := len(j.entries) - 1; i >= snapshot; i-- {
 		// Undo the changes made by the operation. A revert error means a
 		// journalled account can no longer be loaded — the state would be left
@@ -234,10 +239,10 @@ func (j *journal) storageChange(account accounts.Address, key accounts.StorageKe
 	j.dirties[account]++
 }
 
-func (j *journal) codeChange(account accounts.Address, prevcode []byte, prevhash accounts.CodeHash, wasCommitted bool) *journalEntry {
+func (j *journal) codeChange(account accounts.Address, prevCode accounts.Code, wasCommitted bool) *journalEntry {
 	var extra *journalExtra // nil means the previous code was accounts.EmptyCode
-	if len(prevcode) != 0 || prevhash != accounts.EmptyCodeHash {
-		extra = &journalExtra{prevcode: prevcode, prevhash: prevhash}
+	if !prevCode.IsEmpty() || prevCode.Hash != accounts.EmptyCodeHash {
+		extra = &journalExtra{prevCode: prevCode}
 	}
 	j.push(journalEntry{kind: kindCode, account: account, flags: commitFlag(wasCommitted), extra: extra})
 	j.dirties[account]++
@@ -284,7 +289,7 @@ func (je *journalEntry) dirtied() (accounts.Address, bool) {
 var ripemd = accounts.InternAddress(common.HexToAddress("0000000000000000000000000000000000000003"))
 
 // revert undoes the change recorded by this entry.
-func (je *journalEntry) revert(s *IntraBlockState) error {
+func (je *journalEntry) revert(s *TransactionState) error {
 	switch je.kind {
 	case kindFrameTransient:
 		s.transientStorage = je.extra.prevTransient
@@ -363,25 +368,13 @@ func (je *journalEntry) revert(s *IntraBlockState) error {
 		return nil
 
 	case kindCode:
-		prevcode, prevhash := []byte(nil), accounts.EmptyCodeHash
+		prev := accounts.EmptyCode
 		if je.extra != nil {
-			prevcode, prevhash = je.extra.prevcode, je.extra.prevhash
+			prev = je.extra.prevCode
 		}
-		if je.committed() {
-			s.writes.DelCodeHash(je.account)
-			s.writes.DelCode(je.account)
-			s.writes.DelCodeSize(je.account)
-		} else {
-			if _, ok := s.writes.GetCode(je.account); ok {
-				s.writes.updateCode(je.account, accounts.Code{Hash: prevhash, Bytes: prevcode})
-			}
-			if _, ok := s.writes.GetCodeHash(je.account); ok {
-				s.writes.updateCodeHash(je.account, prevhash)
-			}
-			if _, ok := s.writes.GetCodeSize(je.account); ok {
-				s.writes.updateCodeSize(je.account, len(prevcode))
-			}
-		}
+		// Restoring the transaction's original code can remove its pending code writes.
+		// Undoing that change must recreate the earlier writes.
+		s.writeCodeCells(je.account, prev, je.committed(), tracing.CodeChangeReason(je.aux))
 		if je.extra != nil && je.extra.undoCodeChange != nil {
 			je.extra.undoCodeChange()
 		}

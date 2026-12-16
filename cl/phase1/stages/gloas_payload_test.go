@@ -43,6 +43,8 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
+	"github.com/erigontech/erigon/execution/execmodule/chainreader"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/types"
@@ -1052,25 +1054,11 @@ func TestWaitForSelectedHeadEnvelopeDoesNotJoinLateRequester(t *testing.T) {
 }
 
 func TestForwardSyncRecoversAnchorForPendingFullChild(t *testing.T) {
-	cfg, graph, anchorRoot, child, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
-	anchor := graph.parentState
-	envelope := graph.envelopes[anchorRoot]
-	delete(graph.parents, anchorRoot)
-	delete(graph.envelopes, anchorRoot)
-	var err error
-	graph.ForkGraph, err = fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
-	require.NoError(t, err)
-	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg.beaconCfg)
-	store, err := forkchoice.NewForkChoiceStore(clock, anchor, engine, pool.NewOperationsPool(cfg.beaconCfg), graph, beaconevents.NewEventEmitter(), nil, nil,
-		public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil)
-	require.NoError(t, err)
-	require.Equal(t, anchorRoot, store.AnchorRoot())
-	store.OnTick((child.Block.Slot + 1) * cfg.beaconCfg.SecondsPerSlot * 1000)
-	cfg.forkChoice = store
-	cfg.gloasPayloadValidator = store
-	cfg.caplinConfig.DisabledCheckpointSync = true
-	peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, envelope)
-	cfg.rpc = peerRPC
+	f, store, engine := newAnchorGateFixture(t)
+	f.cfg.caplinConfig.DisabledCheckpointSync = true
+	cfg, child, anchorRoot, sentinel := f.cfg, f.full, f.parentRoot, f.sentinel
+	anchor := f.graph.parentState
+	signTestBlock(t, anchor, testProposerKey(t), child)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 
@@ -1134,7 +1122,7 @@ func TestEnsureAnchorEnvelopeReadsDiskAfterRestart(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 
-			require.NoError(t, ensureAnchorEnvelopeOnce(ctx, stageCfg))
+			require.NoError(t, ensureAnchorEnvelopeOnce(ctx, stageCfg, nil))
 
 			require.True(t, store.HasEnvelope(root))
 			if corrupt {
@@ -1189,7 +1177,7 @@ func TestEnsureAnchorEnvelopeRejectsBlobMismatchBeforeStorage(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 
-			err = ensureAnchorEnvelopeOnce(ctx, stageCfg)
+			err = ensureAnchorEnvelopeOnce(ctx, stageCfg, nil)
 
 			require.ErrorIs(t, err, misc.ErrMismatchBlobHashes)
 			require.True(t, store.IsEnvelopeRejected(root))
@@ -1197,7 +1185,7 @@ func TestEnsureAnchorEnvelopeRejectsBlobMismatchBeforeStorage(t *testing.T) {
 			require.Equal(t, bid.ParentBlockHash, store.GetFinalizedExecutionHash(root))
 			require.Zero(t, engine.newPayloadCalls)
 			require.Equal(t, 1, sentinel.calls)
-			require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg), forkchoice.ErrInvalidExecutionPayloadEnvelope)
+			require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg, nil), forkchoice.ErrInvalidExecutionPayloadEnvelope)
 			require.Equal(t, 1, sentinel.calls)
 		})
 	}
@@ -1268,12 +1256,12 @@ func TestAnchorPayloadDecodeFailureIsTerminal(t *testing.T) {
 					ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 					defer cancel()
 
-					err = ensureAnchorEnvelopeOnce(ctx, stageCfg)
+					err = ensureAnchorEnvelopeOnce(ctx, stageCfg, nil)
 
 					require.ErrorIs(t, err, forkchoice.ErrInvalidExecutionPayloadEnvelope)
 					require.Equal(t, 1, sentinel.calls)
 					require.False(t, store.HasEnvelope(root))
-					require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg), forkchoice.ErrInvalidExecutionPayloadEnvelope)
+					require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg, nil), forkchoice.ErrInvalidExecutionPayloadEnvelope)
 					require.Equal(t, 1, sentinel.calls)
 				}
 
@@ -1301,6 +1289,16 @@ func TestAnchorPayloadDecodeFailureIsTerminal(t *testing.T) {
 
 func TestValidateAndRecordAnchorEnvelopeRejectsBlobMismatch(t *testing.T) {
 	cfg, anchor, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
+	m := execmoduletester.New(t)
+	engine, err := execution_client.NewExecutionClientEngineLocal(nil, chainreader.NewChainReaderEth1(m.ChainConfig, m.ExecModule, time.Second), nil, cfg)
+	require.NoError(t, err)
+	payload := envelope.Message.Payload
+	payload.ParentHash = m.Genesis.Hash()
+	payload.BlockNumber = 1
+	payload.BlobGasUsed = misc.GetBlobGasUsed(1)
+	requestsHash := cltypes.ComputeExecutionRequestHash(cltypes.GetExecutionRequestsList(cfg, envelope.Message.ExecutionRequests))
+	payload.BlockHash = anchorPayloadHeaderHash(t, payload, bid.ParentBlockRoot, requestsHash)
+	bid.ParentBlockHash, bid.BlockHash = payload.ParentHash, payload.BlockHash
 	bid.BlobKzgCommitments.Append(&cltypes.KZGCommitment{1})
 	anchor.SetLatestExecutionPayloadBid(bid)
 	anchor.SetLatestBlockHash(bid.ParentBlockHash)
@@ -1311,7 +1309,10 @@ func TestValidateAndRecordAnchorEnvelopeRejectsBlobMismatch(t *testing.T) {
 	require.NoError(t, err)
 	signAnchorEnvelope(t, anchor, key, envelope, bid.Slot)
 	store := newAnchorForkChoiceStore(t, cfg, anchor, nil)
-	stageCfg := &Cfg{beaconCfg: cfg, forkChoice: store}
+	stageCfg := &Cfg{beaconCfg: cfg, forkChoice: store, executionClient: engine}
+	header, err := payload.RlpHeader(&bid.ParentBlockRoot, requestsHash, nil)
+	require.NoError(t, err)
+	require.NoError(t, engine.InsertBlock(t.Context(), types.NewBlockWithHeader(header, nil)))
 
 	t.Run("wrong signing key", func(t *testing.T) {
 		wrongKey, err := bls.NewPrivateKeyFromIKM([]byte("11234567890123456789012345678901"))
@@ -1324,6 +1325,10 @@ func TestValidateAndRecordAnchorEnvelopeRejectsBlobMismatch(t *testing.T) {
 		require.False(t, terminal)
 		require.False(t, store.IsEnvelopeRejected(root))
 		require.False(t, store.IsBlockInvalid(root))
+		m.ExecModule.Drain()
+		bodies, err := engine.GetBodiesByHashes(t.Context(), []common.Hash{payload.BlockHash})
+		require.NoError(t, err)
+		require.NotNil(t, bodies[0], "a bad signature must preserve the stored body")
 	})
 
 	terminal, err := validateAndRecordAnchorEnvelope(stageCfg, anchor, root, bid, envelope)
@@ -1331,6 +1336,10 @@ func TestValidateAndRecordAnchorEnvelopeRejectsBlobMismatch(t *testing.T) {
 	require.True(t, terminal)
 	require.True(t, store.IsEnvelopeRejected(root))
 	require.False(t, store.IsBlockInvalid(root))
+	m.ExecModule.Drain()
+	bodies, err := engine.GetBodiesByHashes(t.Context(), []common.Hash{payload.BlockHash})
+	require.NoError(t, err)
+	require.Equal(t, []*types.RawBody{nil}, bodies)
 }
 
 func TestValidateAndRecordAnchorEnvelope(t *testing.T) {
@@ -1514,7 +1523,8 @@ func TestFetchParentEnvelopesKeepsValidEnvelopesWhenAnotherRootStaysInvalid(t *t
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
 
-	envelopes, _ := fetchParentEnvelopes(ctx, stageCfg, [][32]byte{rootA, rootB}, network2.NewEnvelopeBlockValidator(cfg, func(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	envelopes := make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
+	fetchParentEnvelopes(ctx, stageCfg, [][32]byte{rootA, rootB}, envelopes, network2.NewEnvelopeBlockValidator(cfg, func(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
 		block, ok := blocks[root]
 		return block, ok
 	}))
@@ -1656,7 +1666,7 @@ func TestEnsureAnchorEnvelopeReportsEngineRejection(t *testing.T) {
 				engine.newPayloadFn = func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
 					return tc.priorStatus, tc.priorErr
 				}
-				require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg))
+				require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg, nil))
 			}
 			require.NoError(t, ensureStoredParentPayloadAccepted(t.Context(), stageCfg, store, root, env))
 			calls := engine.newPayloadCalls
@@ -1664,7 +1674,7 @@ func TestEnsureAnchorEnvelopeReportsEngineRejection(t *testing.T) {
 				return execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope
 			}
 
-			err := ensureAnchorEnvelopeOnce(t.Context(), stageCfg)
+			err := ensureAnchorEnvelopeOnce(t.Context(), stageCfg, nil)
 			require.Error(t, err)
 			require.Equal(t, tc.rejectEnvelope, store.IsEnvelopeRejected(root))
 			require.False(t, store.IsBlockInvalid(root))
@@ -1677,7 +1687,7 @@ func TestEnsureAnchorEnvelopeReportsEngineRejection(t *testing.T) {
 			} else {
 				require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
 			}
-			require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg), forkchoice.ErrInvalidExecutionPayloadEnvelope)
+			require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg, nil), forkchoice.ErrInvalidExecutionPayloadEnvelope)
 			require.Equal(t, calls+1, engine.newPayloadCalls)
 		})
 	}
@@ -2082,7 +2092,7 @@ func validAnchorEnvelopeFixture(t *testing.T, builderIndex uint64) (*clparams.Be
 	pubkey := common.Bytes48(bls.CompressPublicKey(privKey.PublicKey()))
 
 	require.NoError(t, st.AddValidator(solid.NewValidatorFromParameters(pubkey, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), cfg.MaxEffectiveBalance))
-	builders := solid.NewStaticListSSZ[*cltypes.Builder](64, 73)
+	builders := solid.NewStaticListSSZ[*cltypes.Builder](64, new(cltypes.Builder).EncodingSizeSSZ())
 	if builderIndex != clparams.BuilderIndexSelfBuild {
 		for i := uint64(0); i <= builderIndex; i++ {
 			builders.Append(&cltypes.Builder{Pubkey: pubkey})

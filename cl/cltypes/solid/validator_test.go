@@ -111,8 +111,8 @@ func TestValidatorSetRejectsNegativeIndex(t *testing.T) {
 	for range 3 {
 		set.Append(NewValidator())
 	}
-	wrapping := math.MinInt64 / validatorSize * 2
-	require.Positive(t, wrapping*validatorSize)
+	wrapping := math.MinInt64 / ValidatorSize * 2
+	require.Positive(t, wrapping*ValidatorSize)
 	for _, idx := range []int{-1, wrapping} {
 		require.PanicsWithValue(t, "ValidatorSet -- Get: out of bounds", func() { set.Get(idx) })
 		require.PanicsWithValue(t, "ValidatorSet -- Set: out of bounds", func() { set.Set(idx, NewValidator()) })

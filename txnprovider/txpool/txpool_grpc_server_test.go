@@ -106,7 +106,9 @@ func TestMapDiscardReasonToProto(t *testing.T) {
 		{txpoolcfg.NotReplaced, txpoolproto.ImportResult_FEE_TOO_LOW},
 		{txpoolcfg.ReplacedByHigherTip, txpoolproto.ImportResult_FEE_TOO_LOW},
 		{txpoolcfg.InvalidFrame, txpoolproto.ImportResult_INVALID},
+		{txpoolcfg.FrameProxyLimit, txpoolproto.ImportResult_INVALID},
 		{txpoolcfg.FrameValidationUnavailable, txpoolproto.ImportResult_INTERNAL_ERROR},
+		{txpoolcfg.FrameSignerLimit, txpoolproto.ImportResult_INVALID},
 		{txpoolcfg.FrameStateChanged, txpoolproto.ImportResult_INTERNAL_ERROR},
 	} {
 		t.Run(tc.reason.String(), func(t *testing.T) {
@@ -349,7 +351,7 @@ func TestGrpcServerAddFrameFailureAfterConcurrentAdmission(t *testing.T) {
 		{"unavailable", status.Error(codes.Unavailable, "backend unavailable")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, pool, sender := keyedFramePoolEnv(t)
+			ctx, pool, sender := framePoolEnv(t)
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 			pool.chainID.SetUint64(1)
@@ -375,7 +377,7 @@ func TestGrpcServerAddFrameFailureAfterConcurrentAdmission(t *testing.T) {
 				}
 				return &remoteproto.FrameValidationReply{Valid: false}, tc.err
 			}}
-			frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+			frame := framePoolSlot(t, sender, 1, 2)
 			server := NewGrpcServer(ctx, wrapped, pool.poolDB, nil, pool.chainID, pool.logger)
 			request := &txpoolproto.AddRequest{RlpTxs: [][]byte{frame.Rlp}}
 			type outcome struct {
@@ -527,8 +529,8 @@ func TestGrpcServerPendingAndAllOwnFlushedTransactionBytes(t *testing.T) {
 }
 
 func TestGrpcServerParkedFrame(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
-	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+	ctx, pool, sender := framePoolEnv(t)
+	frame := framePoolSlot(t, sender, 1, 2)
 	var txns TxnSlots
 	txns.Append(frame, sender[:], true)
 	reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -585,7 +587,7 @@ func TestGrpcServerParkedFrame(t *testing.T) {
 	checkMetrics(1, 0)
 }
 
-func TestGrpcServerCachedFrameRejectionBeforeSignatures(t *testing.T) {
+func TestGrpcServerCachedFrameRejectionBeforeProofs(t *testing.T) {
 	for _, tc := range []struct {
 		reason txpoolcfg.DiscardReason
 		want   txpoolproto.ImportResult
@@ -594,33 +596,29 @@ func TestGrpcServerCachedFrameRejectionBeforeSignatures(t *testing.T) {
 		{txpoolcfg.NonceTooLow, txpoolproto.ImportResult_STALE},
 	} {
 		t.Run(tc.reason.String(), func(t *testing.T) {
-			ctx, pool, sender := keyedFramePoolEnv(t)
+			ctx, pool, sender := framePoolEnv(t)
 			pool.chainID.SetUint64(1)
-			frame := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
-			// Invalid signatures make a repeated signature check observable without instrumenting the verifier.
-			frame.Signatures = []types.FrameSignature{{Scheme: types.FrameSignatureSecp256k1, Signer: sender[:], Signature: make([]byte, 65)}}
-			var encoded bytes.Buffer
-			require.NoError(t, frame.MarshalBinary(&encoded))
-			hash := crypto.Keccak256Hash(encoded.Bytes())
-			pool.frameRejections.Add(string(hash[:]), frameRejection{generation: pool.stateGeneration, reason: tc.reason})
+			// The cached rejection must take precedence over the invalid proof.
+			frame := framePoolSlotWithInvalidProof(t, sender)
+			pool.frameRejections.Add(string(frame.IDHash[:]), frameRejection{generation: pool.stateGeneration, reason: tc.reason})
 			server := NewGrpcServer(ctx, pool, pool.poolDB, nil, pool.chainID, pool.logger)
-			reply, err := server.Add(ctx, &txpoolproto.AddRequest{RlpTxs: [][]byte{encoded.Bytes()}})
+			reply, err := server.Add(ctx, &txpoolproto.AddRequest{RlpTxs: [][]byte{frame.Rlp}})
 			require.NoError(t, err)
 			require.Equal(t, []string{tc.reason.String()}, reply.Errors)
 			require.Equal(t, []txpoolproto.ImportResult{tc.want}, reply.Imported)
 			require.Empty(t, pool.ethBackend.(*frameValidationBackend).calls)
-			require.NotEqual(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(hash[:]))
+			require.NotEqual(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(frame.IDHash[:]))
 		})
 	}
 }
 
 func TestGrpcServerRejectedFrameResubmission(t *testing.T) {
 	for _, persisted := range []bool{false, true} {
-		ctx, pool, sender := keyedFramePoolEnv(t)
+		ctx, pool, sender := framePoolEnv(t)
 		pool.chainID.SetUint64(1)
 		backend := pool.ethBackend.(*frameValidationBackend)
 		backend.valid = false
-		frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+		frame := framePoolSlot(t, sender, 1, 2)
 		server := NewGrpcServer(ctx, pool, pool.poolDB, nil, pool.chainID, pool.logger)
 		request := &txpoolproto.AddRequest{RlpTxs: [][]byte{frame.Rlp}}
 		first, err := server.Add(ctx, request)
@@ -655,27 +653,23 @@ func TestGrpcServerRejectedFrameResubmission(t *testing.T) {
 }
 
 func TestGrpcServerFramePrefixRejectionKnownToGossip(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	pool.chainID.SetUint64(1)
-	frame := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
-	frame.Frames[0].Limits.Execution = 150_000
-	var encoded bytes.Buffer
-	require.NoError(t, frame.MarshalBinary(&encoded))
-	hash := crypto.Keccak256Hash(encoded.Bytes())
+	frame := framePoolSlotOverValidationLimit(t, sender)
 	server := NewGrpcServer(ctx, pool, pool.poolDB, nil, pool.chainID, pool.logger)
-	request := &txpoolproto.AddRequest{RlpTxs: [][]byte{encoded.Bytes()}}
+	request := &txpoolproto.AddRequest{RlpTxs: [][]byte{frame.Rlp}}
 	reply, err := server.Add(ctx, request)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolproto.ImportResult{txpoolproto.ImportResult_INVALID}, reply.Imported)
 	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
-		known, readErr := pool.IdHashKnown(tx, hash[:])
+		known, readErr := pool.IdHashKnown(tx, frame.IDHash[:])
 		require.True(t, known, "gossip must not fetch a prefix already rejected by RPC")
 		return readErr
 	}))
 	retry, err := server.Add(ctx, request)
 	require.NoError(t, err)
 	require.Equal(t, reply, retry)
-	require.NotEqual(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(hash[:]))
+	require.NotEqual(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(frame.IDHash[:]))
 	require.Empty(t, pool.ethBackend.(*frameValidationBackend).calls)
 }
 

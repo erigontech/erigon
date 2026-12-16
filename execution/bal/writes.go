@@ -49,6 +49,7 @@ func changedIn[T indexedChange](changes []T, afterTxIndex int64, maxTxIndex uint
 }
 
 // ToWriteSet returns the latest BAL changes at or before maxTxIndex as state writes.
+// For an adoption it emits only the code hash, which is enough to compute the state root.
 func ToWriteSet(blockAccessList types.BlockAccessList, maxTxIndex uint32) *state.WriteSet {
 	return ToWriteSetAfter(blockAccessList, -1, maxTxIndex)
 }
@@ -70,14 +71,16 @@ func ToWriteSetAfter(blockAccessList types.BlockAccessList, afterTxIndex int64, 
 			})
 		}
 		if code, ok := changedIn(accountChanges.CodeChanges, afterTxIndex, maxTxIndex); ok {
-			// Emit CodeHashPath alongside CodePath so codeHash is single-sourced from
-			// the bytecode on every path; the BAL carries only the bytecode.
-			c := accounts.NewCode(code.Bytecode)
-			writes.SetCode(addr, &state.VersionedWrite[accounts.Code]{
-				WriteHeader: state.WriteHeader{Address: addr, Path: state.CodePath}, Val: c,
-			})
+			hash := code.CodeHash
+			if !code.IsAdoption() {
+				c := accounts.NewCode(code.Bytecode)
+				hash = c.Hash
+				writes.SetCode(addr, &state.VersionedWrite[accounts.Code]{
+					WriteHeader: state.WriteHeader{Address: addr, Path: state.CodePath}, Val: c,
+				})
+			}
 			writes.SetCodeHash(addr, &state.VersionedWrite[accounts.CodeHash]{
-				WriteHeader: state.WriteHeader{Address: addr, Path: state.CodeHashPath}, Val: c.Hash,
+				WriteHeader: state.WriteHeader{Address: addr, Path: state.CodeHashPath}, Val: hash,
 			})
 		}
 		for _, slotChanges := range accountChanges.StorageChanges {

@@ -37,7 +37,6 @@ import (
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
-	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
@@ -122,7 +121,9 @@ type WorkerContext struct {
 	chain      rules.ChainReader
 
 	evm *vm.EVM
-	ibs *state.IntraBlockState
+	// tsRead holds the last run's per-tx read metrics, captured before the pooled
+	// per-run state is released so RunTxTask's deferred metrics can still read them.
+	tsRead tsReadCounters
 
 	dirs datadir.Dirs
 
@@ -133,12 +134,65 @@ type WorkerContext struct {
 	// a non-blocking TrySend hands them off; Close flushes the rest.
 	collectorAcc *kvmetrics.DomainMetrics
 	codeBuf      []byte
+
+	// execute runs a task's state transition. It defaults to runTransition (the real
+	// transition); the executor's Block-STM scheduler-simulation tests replace it with
+	// a synthetic one (controlled reads/writes and timing) via SetExecuteOverride.
+	execute func(txTask *TxTask, evm *vm.EVM, ts *state.TransactionState) *TxResult
+}
+
+// runTransition is the default executer: it runs the task's real state transition.
+func (rw *WorkerContext) runTransition(txTask *TxTask, evm *vm.EVM, ts *state.TransactionState) *TxResult {
+	return txTask.Execute(evm, rw.engine, rw.genesis, ts, rw.chainConfig, rw.chain, rw.dirs)
+}
+
+// SetExecuteOverride replaces the worker's executer with a synthetic transition, for
+// the executor's scheduler-simulation tests.
+func (rw *WorkerContext) SetExecuteOverride(fn func(txTask *TxTask, evm *vm.EVM, ts *state.TransactionState) *TxResult) {
+	rw.execute = fn
+}
+
+// runWithDepCancel runs the task's transition with read-dependency cancellation wired
+// for the parallel path: a read of an in-flight write cancels the EVM mid-run (the run
+// is re-executed anyway, so recordDep cancels it), and the EVM is reset afterwards —
+// even on a recovered panic — so the cancellation does not leak to the worker's next
+// task, which may run without a Reset. PostApplyMessage deferral and the Dep verdict
+// are carried inside TxTask.Execute.
+func (rw *WorkerContext) runWithDepCancel(txTask *TxTask, ts *state.TransactionState) *TxResult {
+	if txTask.BlockState != nil {
+		ts.SetCancel(rw.evm.Cancel)
+		defer func() {
+			ts.SetCancel(nil)
+			rw.evm.Reset(rw.evm.TxContext, rw.evm.TransactionState())
+		}()
+	}
+	return rw.execute(txTask, rw.evm, ts)
+}
+
+// tsReadCounters snapshots a per-run state's read metrics at the end of a run, before
+// the pooled state is released.
+type tsReadCounters struct {
+	readDuration, accountDuration, storageDuration, codeDuration time.Duration
+	readCount, accountCount, storageCount, codeCount             int64
+}
+
+func readCountersOf(ts *state.TransactionState) tsReadCounters {
+	return tsReadCounters{
+		readDuration:    ts.ReadDuration(),
+		accountDuration: ts.AccountReadDuration(),
+		storageDuration: ts.StorageReadDuration(),
+		codeDuration:    ts.CodeReadDuration(),
+		readCount:       ts.ReadCount(),
+		accountCount:    ts.AccountReadCount(),
+		storageCount:    ts.StorageReadCount(),
+		codeCount:       ts.CodeReadCount(),
+	}
 }
 
 // installWorkerGetHash points the EVM's BLOCKHASH lookup at the worker's own
 // chainTx, avoiding sharing the executeBlocks goroutine's roTx across workers.
 // chainTx is overlay-aware, so headers staged in the BlockOverlay are visible.
-func (rw *WorkerContext) installWorkerGetHash(txTask Task) {
+func (rw *WorkerContext) installWorkerGetHash(txTask *TxTask) {
 	header := txTask.BlockHeader()
 	if header == nil {
 		return
@@ -171,7 +225,7 @@ func NewWorkerContext(ctx context.Context, background bool, metrics *WorkerMetri
 		readMetrics:  kvmetrics.NewDomainMetrics(),
 		collectorAcc: kvmetrics.NewDomainMetrics(),
 	}
-	w.ibs = state.New(w.stateReader)
+	w.execute = w.runTransition
 	w.watchCtx(ctx)
 	return w
 }
@@ -190,8 +244,7 @@ func (rw *WorkerContext) Rebind(ctx context.Context, metrics *WorkerMetrics) {
 	rw.watchCtx(ctx)
 }
 
-// Park drops what an executor run bound to the worker; the IntraBlockState
-// keeps its capacity for the next run.
+// Park drops what an executor run bound to the worker.
 func (rw *WorkerContext) Park() {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
@@ -201,7 +254,6 @@ func (rw *WorkerContext) Park() {
 	}
 	_ = rw.bindTx(nil)
 	rw.flushCollector()
-	rw.ibs.ResetReader(nil)
 	// A new worker's EVM: no tracer, contexts or call-output buffers of the run.
 	rw.evm = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, rw.chainConfig, vm.Config{})
 	rw.rs, rw.stateReader, rw.historyMode, rw.prevBlockReg, rw.chain = nil, nil, false, nil, nil
@@ -234,7 +286,6 @@ func (rw *WorkerContext) Close() {
 		rw.stopCancel()
 		rw.stopCancel = nil
 	}
-	rw.ibs.Close()
 	_ = rw.bindTx(nil)
 	rw.flushCollector()
 }
@@ -304,7 +355,7 @@ func (rw *WorkerContext) bindTx(chainTx kv.TemporalTx) error {
 	return nil
 }
 
-func (rw *WorkerContext) RunTxTask(txTask Task) (result *TxResult) {
+func (rw *WorkerContext) RunTxTask(txTask *TxTask) (result *TxResult) {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
 
@@ -313,15 +364,15 @@ func (rw *WorkerContext) RunTxTask(txTask Task) (result *TxResult) {
 		start := time.Now()
 		defer func() {
 			rw.metrics.Duration.Add(time.Since(start))
-			if readDuration := rw.ibs.ReadDuration(); readDuration > 0 {
-				rw.metrics.ReadDuration.Add(rw.ibs.ReadDuration())
-				rw.metrics.ReadCount.Add(rw.ibs.ReadCount())
-				rw.metrics.AccountReadDuration.Add(rw.ibs.AccountReadDuration())
-				rw.metrics.AccountReadCount.Add(rw.ibs.AccountReadCount())
-				rw.metrics.StorageReadDuration.Add(rw.ibs.StorageReadDuration())
-				rw.metrics.StorageReadCount.Add(rw.ibs.StorageReadCount())
-				rw.metrics.CodeReadDuration.Add(rw.ibs.CodeReadDuration())
-				rw.metrics.CodeReadCount.Add(rw.ibs.CodeReadCount())
+			if rw.tsRead.readDuration > 0 {
+				rw.metrics.ReadDuration.Add(rw.tsRead.readDuration)
+				rw.metrics.ReadCount.Add(rw.tsRead.readCount)
+				rw.metrics.AccountReadDuration.Add(rw.tsRead.accountDuration)
+				rw.metrics.AccountReadCount.Add(rw.tsRead.accountCount)
+				rw.metrics.StorageReadDuration.Add(rw.tsRead.storageDuration)
+				rw.metrics.StorageReadCount.Add(rw.tsRead.storageCount)
+				rw.metrics.CodeReadDuration.Add(rw.tsRead.codeDuration)
+				rw.metrics.CodeReadCount.Add(rw.tsRead.codeCount)
 			}
 			if result != nil {
 				// EIP-8037: per-tx max(regular, state) overestimates vs the true block gas
@@ -372,11 +423,6 @@ func (rw *WorkerContext) SetReader(reader state.StateReader) {
 	case historic:
 		typedReader.SetTx(rw.chainTx)
 	}
-	if rw.prevBlockReg != nil {
-		rw.ibs.ResetReader(state.NewPrevBlockReader(rw.stateReader, rw.prevBlockReg))
-	} else {
-		rw.ibs.ResetReader(rw.stateReader)
-	}
 
 	switch reader.(type) {
 	case *state.HistoryReaderV3:
@@ -390,73 +436,88 @@ func (rw *WorkerContext) SetReader(reader state.StateReader) {
 // per-task reader over the finished-but-not-yet-committed prior blocks. The raw
 // reader stays as rw.stateReader (the getter plumbing keeps targeting it) and the
 // per-task reader wraps it by reference. Call once after ResetState; per task the
-// block is set via ibs.StateReader().(*PrevBlockReader).SetBlock.
+// block is set via ts.StateReader().(*PrevBlockReader).SetBlock.
 func (rw *WorkerContext) EnablePrevBlockReads(reg *state.PrevBlockList) {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
 	rw.prevBlockReg = reg
-	rw.ibs.ResetReader(state.NewPrevBlockReader(rw.stateReader, reg))
 }
 
-func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
-	if txTask.IsHistoric() && !rw.historyMode {
+// newRunState builds the committed-base reader for this worker and acquires a pooled
+// per-run state over it, bound to the task's block store; release with state.ReleaseExec.
+func (rw *WorkerContext) newRunState(txTask *TxTask) *state.TransactionState {
+	reader := rw.stateReader
+	if rw.prevBlockReg != nil {
+		reader = state.NewPrevBlockReader(rw.stateReader, rw.prevBlockReg)
+	}
+	return state.AcquireExec(reader, txTask.BlockState, txTask.Version().BlockNum, txTask.Version().TxIndex)
+}
+
+func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
+	task := txTask
+	if task.IsHistoric() && !rw.historyMode {
 		// in case if we cancelled execution and commitment happened in the middle of the block, we have to process block
 		// from the beginning until committed txNum and only then disable history mode.
 		// Needed to correctly evaluate spent gas and other things.
 		// Chain sd.mem → chainTx so historic-mode reads see prior-tx writes
 		// from the current batch.
-		rw.SetReader(state.NewHistoryReaderV3WithSharedDomains(rw.chainTx, rw.rs.Domains(), txTask.Version().TxNum))
-	} else if !txTask.IsHistoric() && (rw.stateReader == nil || rw.historyMode) {
+		rw.SetReader(state.NewHistoryReaderV3WithSharedDomains(rw.chainTx, rw.rs.Domains(), task.Version().TxNum))
+	} else if !task.IsHistoric() && (rw.stateReader == nil || rw.historyMode) {
 		rw.SetReader(state.NewReaderV3(rw.getter(rw.chainTx)))
 	}
 
 	if rw.background && rw.chainTx == nil {
 		return &TxResult{
-			Task:        txTask,
+			TxTask:      task,
 			Err:         fmt.Errorf("worker run without a bound roTx: the dispatch goroutine must bind a roTx before RunTxTask"),
 			Operational: true,
 		}
 	}
 
-	txIndex := txTask.Version().TxIndex
+	txIndex := task.Version().TxIndex
 
-	var callTracer *calltracer.CallTracer
+	rw.resetTxNum(task.Version().TxNum)
 
-	if txIndex != -1 && !txTask.IsBlockEnd() {
-		callTracer = calltracer.NewCallTracer(txTask.TracingHooks())
-	}
+	// The per-run state is pooled and released after the run. result.TxIn escapes its
+	// read set, so the release hands those maps over (Reset rebinds fresh) rather than
+	// reusing them; the read metrics are captured before the release clears them.
+	ts := rw.newRunState(txTask)
+	defer func() {
+		rw.tsRead = readCountersOf(ts)
+		state.ReleaseExec(ts)
+	}()
 
-	rw.resetTxNum(txTask.Version().TxNum)
-
-	if err := txTask.Reset(rw.evm, rw.ibs, callTracer); err != nil {
+	if err := txTask.Reset(rw.evm, ts); err != nil {
 		return &TxResult{
-			Task: txTask,
-			Err:  err,
-			Dep:  state.UnknownDep,
+			TxTask: task,
+			Err:    err,
+			Dep:    state.UnknownDep,
 		}
 	}
 	// Task reset may clear EVM cancellation, so check the worker context afterward.
 	if err := rw.ctx.Err(); err != nil {
-		return &TxResult{Task: txTask, Err: err, Operational: true}
+		return &TxResult{TxTask: task, Err: err, Operational: true}
 	}
 
 	if rw.background && rw.chainTx != nil && rw.blockReader != nil {
 		rw.installWorkerGetHash(txTask)
 	}
 
-	result := txTask.Execute(rw.evm, rw.engine, rw.genesis, rw.ibs, rw.chainConfig, rw.chain, rw.dirs, true)
+	execStart := time.Now()
+	result := rw.runWithDepCancel(txTask, ts)
+	execDuration := time.Since(execStart)
 	// The EVM can return a nil error after cancellation; reject that result.
 	if err := rw.ctx.Err(); err != nil {
-		return &TxResult{Task: txTask, Err: err, Operational: true}
+		return &TxResult{TxTask: task, Err: err, Operational: true}
 	}
 
-	if result.Task == nil {
-		result.Task = txTask
+	if result.TxTask == nil {
+		result.TxTask = task
 	}
+	result.Duration = execDuration
 
-	if callTracer != nil {
-		result.TraceFroms = callTracer.Froms()
-		result.TraceTos = callTracer.Tos()
+	if txIndex != -1 && !task.IsBlockEnd() {
+		result.TraceFroms, result.TraceTos = rw.evm.TakeTraceAddresses()
 	}
 
 	return result

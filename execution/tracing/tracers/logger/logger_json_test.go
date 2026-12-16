@@ -40,7 +40,7 @@ func captureJSONLoggerStep(t *testing.T, cfg *LogConfig, scope *mockOpContext, r
 	t.Helper()
 	var buf bytes.Buffer
 	l := NewJSONLogger(cfg, &buf)
-	l.env = &tracing.VMContext{IntraBlockState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 	l.OnOpcodeV2(42, byte(vm.SSTORE), mdgas.MdGas{Execution: 1_000_000}, mdgas.MdGasCost{Execution: 2100}, scope, rData, 3, err)
 	l.OnExitV2(3, nil, mdgas.MdGasUsage{}, nil, false) // the frame of the step ends, which writes it
 	return strings.TrimSuffix(buf.String(), "\n")
@@ -83,9 +83,9 @@ func TestJSONLoggerHaltedStepHasErrorAndNoCost(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
 			l := NewJSONLogger(&LogConfig{EnableMemory: true, EnableReturnData: true}, &buf)
-			ibs := &mockIBS{}
-			l.env = &tracing.VMContext{IntraBlockState: ibs, Rules: &chain.Rules{}}
-			runHaltedStep(l, ibs, tc)
+			ts := &mockIBS{}
+			l.env = &tracing.VMContext{TransactionState: ts, Rules: &chain.Rules{}}
+			runHaltedStep(l, ts, tc)
 			l.OnExitV2(0, nil, mdgas.MdGasUsage{}, nil, false)
 
 			var steps []map[string]json.RawMessage

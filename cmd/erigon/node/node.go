@@ -30,6 +30,7 @@ import (
 
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain/networkname"
@@ -121,10 +122,10 @@ func NewNodConfigUrfave(ctx *cli.Command, debugMux *http.ServeMux, logger log.Lo
 	return nodeConfig, nil
 }
 
-func NewEthConfigUrfave(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg.Config, logger log.Logger) *ethconfig.Config {
+func NewEthConfigUrfave(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg.Config, logger log.Logger) (*ethconfig.Config, *downloadercfg.Cfg) {
 	ethConfig := ethconfig.Defaults // Needs to be a copy, not pointer
-	erigoncli.BuildEthConfig(nodeCtx, ctx, nodeConfig, &ethConfig, logger)
-	return &ethConfig
+	downloaderCfg := erigoncli.BuildEthConfig(nodeCtx, ctx, nodeConfig, &ethConfig, logger)
+	return &ethConfig, downloaderCfg
 }
 
 // New creates a new `ErigonNode`.
@@ -132,6 +133,7 @@ func New(
 	ctx context.Context,
 	nodeConfig *nodecfg.Config,
 	ethConfig *ethconfig.Config,
+	downloaderCfg *downloadercfg.Cfg,
 	logger log.Logger,
 	tracer *tracers.Tracer,
 ) (*ErigonNode, error) {
@@ -141,7 +143,7 @@ func New(
 		utils.Fatalf("Failed to create Erigon node: %v", err)
 	}
 
-	ethereum, err := eth.New(ctx, node, ethConfig, logger, tracer)
+	ethereum, err := eth.New(ctx, node, ethConfig, downloaderCfg, logger, tracer)
 	if err != nil {
 		return nil, err
 	}

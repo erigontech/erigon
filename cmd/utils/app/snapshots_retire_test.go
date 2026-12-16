@@ -64,7 +64,7 @@ func legacyChaindataUnderV3(t *testing.T, withV3 bool) datadir.Dirs {
 			}
 		}
 		if withV3 {
-			if err := tx.Put(kv.TblCommitmentVals, commitment.KeyCommitmentV3State, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb, 1}); err != nil {
+			if err := tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb}, commitment.KeyCommitmentV3State...), []byte{1}); err != nil {
 				return err
 			}
 		}

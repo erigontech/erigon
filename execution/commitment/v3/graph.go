@@ -152,7 +152,13 @@ func (p *deltaParts) add(d recordDelta) {
 	n := len(*p)
 	switch {
 	case n == 0:
-		*p = append(*p, nil)
+		// Most parts hold a single delta: allocate it together with the outer slice.
+		first := new(struct {
+			parts [1][]recordDelta
+			delta [1]recordDelta
+		})
+		first.parts[0] = first.delta[:0]
+		*p = first.parts[:]
 	case len((*p)[n-1]) == deltaChunk:
 		*p = append(*p, make([]recordDelta, 0, deltaChunk))
 	}

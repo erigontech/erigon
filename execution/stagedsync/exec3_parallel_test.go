@@ -3,12 +3,14 @@ package stagedsync
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"errors"
 	"fmt"
 	"math/big"
 	"math/rand"
 	"os"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -59,15 +62,20 @@ type Op struct {
 	val      int
 }
 
+// testExecTask is op-replay bookkeeping for one simulated transaction: the
+// executor builds the real *exec.TxTask list itself, and the worker execute
+// override (SetExecuteOverride) replays these recorded ops keyed by TxIndex.
 type testExecTask struct {
-	*exec.TxTask
-	ctx          context.Context
-	ops          []Op
-	writeMap     *state.WriteSet
-	sender       accounts.Address
-	nonce        int
-	dependencies []int
+	txIndex  int
+	ctx      context.Context
+	ops      []Op
+	writeMap *state.WriteSet
+	sender   accounts.Address
+	nonce    int
+	deps     []int
 }
+
+func (t *testExecTask) Version() state.Version { return state.Version{TxIndex: t.txIndex} }
 
 type PathGenerator func(i int, j int, total int) opkey
 
@@ -81,19 +89,12 @@ type Sender func(int) accounts.Address
 
 func NewTestExecTask(txIdx int, ops []Op, sender accounts.Address, nonce int) *testExecTask {
 	return &testExecTask{
-		TxTask: &exec.TxTask{
-			Header: &types.Header{
-				Number: *uint256.NewInt(1),
-			},
-			TxNum:   1 + uint64(txIdx),
-			TxIndex: txIdx,
-		},
-		ctx:          context.Background(),
-		ops:          ops,
-		writeMap:     &state.WriteSet{},
-		sender:       sender,
-		nonce:        nonce,
-		dependencies: []int{},
+		txIndex:  txIdx,
+		ctx:      context.Background(),
+		ops:      ops,
+		writeMap: &state.WriteSet{},
+		sender:   sender,
+		nonce:    nonce,
 	}
 }
 
@@ -107,19 +108,14 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	return nil
 }
 
-func (t *testExecTask) Execute(evm *vm.EVM,
-	engine rules.Engine,
-	genesis *types.Genesis,
-	ibs *state.IntraBlockState,
-	chainConfig *chain.Config,
-	chainReader rules.ChainReader,
-	dirs datadir.Dirs,
-	calcFees bool,
-) *exec.TxResult {
+// replay re-runs the recorded ops against ts: reads probe the version map
+// (recording dependencies) and writes model into the local writeMap. It is
+// installed as the worker execute override; the real transition never runs.
+func (t *testExecTask) replay(txTask *exec.TxTask, evm *vm.EVM, ts *state.TransactionState) *exec.TxResult {
 	// Sleep for 50 microsecond to simulate setup time
 	sleepWithContext(t.ctx, time.Microsecond*50) //nolint:errcheck
 
-	version := t.Version()
+	version := txTask.Version()
 
 	t.writeMap = &state.WriteSet{}
 
@@ -135,13 +131,13 @@ func (t *testExecTask) Execute(evm *vm.EVM,
 				continue
 			}
 
-			result := ibs.ReadVersion(k.addr, k.path, k.key, version.TxIndex)
+			result := ts.ReadVersion(k.addr, k.path, k.key, version.TxIndex)
 
 			// op[0] is always a NoncePath read; peek the versionMap value (no
 			// extra recorded read) and abort on a nonce mismatch.
 			if i == 0 {
-				if nonce, _, ok := ibs.VersionMap().ReadNonce(k.addr, version.TxIndex); ok && int(nonce) != t.nonce {
-					return &exec.TxResult{Err: fmt.Errorf("invalid nonce: got: %d, expected: %d", nonce, t.nonce)}
+				if nonce, _, ok := ts.VersionMap().ReadNonce(k.addr, version.TxIndex); ok && int(nonce) != t.nonce {
+					return &exec.TxResult{Err: fmt.Errorf("invalid nonce: got: %d, expected: %d", nonce, t.nonce), Dep: ts.DepTxIndex()}
 				}
 			}
 
@@ -162,22 +158,14 @@ func (t *testExecTask) Execute(evm *vm.EVM,
 	}
 
 	if dep != -1 {
-		return &exec.TxResult{Err: fmt.Errorf("dependency error")}
+		return &exec.TxResult{Err: fmt.Errorf("dependency error"), Dep: ts.DepTxIndex()}
 	}
 
-	return &exec.TxResult{}
-}
-
-func (t *testExecTask) Sender() accounts.Address {
-	return t.sender
-}
-
-func (t *testExecTask) Hash() common.Hash {
-	return common.BytesToHash(fmt.Appendf(nil, "%d", t.TxIndex))
-}
-
-func (t *testExecTask) Dependencies() []int {
-	return t.dependencies
+	// The real deferred path carries the read-dependency verdict (UnknownDep when
+	// settled); the old taskVersion wrapper set it after Execute returned. Without
+	// it a bare result's Dep defaults to 0, which the self-loop reads as "depends on
+	// tx 0" and reruns forever.
+	return &exec.TxResult{Dep: ts.DepTxIndex()}
 }
 
 func logger(discardLogging bool) log.Logger {
@@ -238,8 +226,8 @@ var (
 	nonIOTime = randTimeGenerator(1*time.Microsecond, 2*time.Microsecond)
 )
 
-func taskFactory(numTask int, sender Sender, readsPerT int, writesPerT int, nonIOPerT int, pathGenerator PathGenerator, readTime Timer, writeTime Timer, nonIOTime Timer) ([]exec.Task, time.Duration) {
-	exec := make([]exec.Task, 0, numTask)
+func taskFactory(numTask int, sender Sender, readsPerT int, writesPerT int, nonIOPerT int, pathGenerator PathGenerator, readTime Timer, writeTime Timer, nonIOTime Timer) ([]*testExecTask, time.Duration) {
+	exec := make([]*testExecTask, 0, numTask)
 
 	var serialDuration time.Duration
 
@@ -464,7 +452,7 @@ func checkNoDroppedTx(pe *parallelExecutor) error {
 	return nil
 }
 
-func runParallel(tb testing.TB, tasks []exec.Task, validation propertyCheck, logger log.Logger) time.Duration {
+func runParallel(tb testing.TB, tasks []*testExecTask, validation propertyCheck, logger log.Logger) time.Duration {
 	tb.Helper()
 	ctx := tb.Context()
 
@@ -483,18 +471,7 @@ func runParallel(tb testing.TB, tasks []exec.Task, validation propertyCheck, log
 
 	chainSpec, _ := chainspec.ChainSpecByName(networkname.Mainnet)
 
-	pe := &parallelExecutor{
-		txExecutor: txExecutor{
-			cfg: ExecuteBlockCfg{
-				chainConfig: chainSpec.Config,
-				db:          db,
-			},
-			doms:   domains,
-			rs:     state.NewStateV3Buffered(state.NewStateV3(domains, false, logger)),
-			logger: logger,
-		},
-		workerCount: runtime.NumCPU() - 1,
-	}
+	pe := newSimExecutor(chainSpec.Config, db, domains, logger)
 	// prevBlocks must exist before pe.run(): the per-task SetBlock reads it and a
 	// nil registry panics (matches production setup in blockExecutor.execute).
 	pe.prevBlocks = state.NewPrevBlockList()
@@ -507,13 +484,11 @@ func runParallel(tb testing.TB, tasks []exec.Task, validation propertyCheck, log
 	defer executorCancel(nil)
 
 	for _, task := range tasks {
-		task := task.(*testExecTask)
-		task.TxTask.Config = chainSpec.Config
 		task.ctx = executorContext //nolint:fatcontext
 	}
 
 	start := time.Now()
-	result, err := executeParallelWithCheck(pe, tasks, false, validation)
+	result, err := executeParallelWithCheck(tb, pe, tasks, false, validation)
 
 	assert.NoError(tb, err, "error occur during parallel execution")
 	if result != nil {
@@ -525,7 +500,6 @@ func runParallel(tb testing.TB, tasks []exec.Task, validation propertyCheck, log
 	finalWriteSet := map[accounts.Address]map[state.AccountKey]time.Duration{}
 
 	for _, task := range tasks {
-		task := task.(*testExecTask)
 		for _, op := range task.ops {
 			if op.opType == writeType {
 				writes, ok := finalWriteSet[op.key.addr]
@@ -560,18 +534,122 @@ func discardConsumers(buf int) *resultStream {
 
 type propertyCheck func(*parallelExecutor) error
 
-func executeParallelWithCheck(pe *parallelExecutor, tasks []exec.Task, profile bool, check propertyCheck) (result *blockResult, err error) {
+// newSimExecutor wires the parallelExecutor the op-replay sim drives: a faker
+// engine, vmConfig and block reader so the executor-built tasks flow through the
+// real finalize/receipt path, with the worker transition replaced per-worker.
+func newSimExecutor(config *chain.Config, db kv.TemporalRwDB, domains *execctx.SharedDomains, logger log.Logger) *parallelExecutor {
+	br := freezeblocks.NewBlockReader(db.(freezeblocks.HasBlockFiles).DebugBlockFiles())
+	return &parallelExecutor{
+		txExecutor: txExecutor{
+			cfg: ExecuteBlockCfg{
+				chainConfig: config,
+				db:          db,
+				engine:      ethash.NewFaker(),
+				blockReader: br,
+				vmConfig:    &vm.Config{},
+			},
+			doms:   domains,
+			rs:     state.NewStateV3Buffered(state.NewStateV3(domains, false, logger)),
+			logger: logger,
+		},
+		workerCount: runtime.NumCPU() - 1,
+	}
+}
+
+// simKeys lazily provides a distinct signing key per task position. Each sim task's
+// tx therefore has a distinct sender, so the executor schedules the tasks in parallel
+// (the conflicts the sim tests come from the replayed ops, not the tx senders). A
+// shared sender would make processRequest serialise the block into a dependency chain
+// and the Block-STM conflict/re-exec machinery would never fire.
+var (
+	simKeysMu sync.Mutex
+	simKeys   []*ecdsa.PrivateKey
+)
+
+func simKey(i int) *ecdsa.PrivateKey {
+	simKeysMu.Lock()
+	defer simKeysMu.Unlock()
+	for len(simKeys) <= i {
+		k, err := crypto.GenerateKey()
+		if err != nil {
+			panic(err)
+		}
+		simKeys = append(simKeys, k)
+	}
+	return simKeys[i]
+}
+
+// simSelfSendTx builds a signed zero-value self-send tx with a distinct sender so the
+// executor-built task carries a sender-recoverable transaction for the finalize/receipt
+// path. The tx body is never executed — the worker execute override replays recorded ops.
+func simSelfSendTx(tb testing.TB, config *chain.Config, keyIdx int) types.Transaction {
+	tb.Helper()
+	key := simKey(keyIdx)
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	signer := types.MakeSigner(config, 1, 0)
+	tx := &types.LegacyTx{
+		CommonTx: types.CommonTx{
+			Nonce:    0,
+			To:       &addr,
+			Value:    *uint256.NewInt(0),
+			GasLimit: 21000,
+		},
+		GasPrice: *uint256.NewInt(1),
+	}
+	signed, err := types.SignTx(tx, *signer, key)
+	require.NoError(tb, err)
+	return signed
+}
+
+// installReplay points every worker's execute strategy at the recorded ops for
+// the task it is handed, keyed by TxIndex. The executor-built init (TxIndex -1)
+// and block-end (TxIndex numTask) tasks carry no ops, so they return an empty
+// result carrying only the read-dependency verdict.
+func installReplay(pe *parallelExecutor, tasks []*testExecTask) {
+	byTxIndex := make(map[int]*testExecTask, len(tasks))
+	for _, t := range tasks {
+		byTxIndex[t.txIndex] = t
+	}
+	replay := func(txTask *exec.TxTask, evm *vm.EVM, ts *state.TransactionState) *exec.TxResult {
+		if t, ok := byTxIndex[txTask.TxIndex]; ok {
+			return t.replay(txTask, evm, ts)
+		}
+		return &exec.TxResult{Dep: ts.DepTxIndex()}
+	}
+	for _, w := range pe.execWorkers {
+		w.SetExecuteOverride(replay)
+	}
+}
+
+func executeParallelWithCheck(tb testing.TB, pe *parallelExecutor, tasks []*testExecTask, profile bool, check propertyCheck) (result *blockResult, err error) {
 	if len(tasks) == 0 {
 		return nil, nil
 	}
+
+	numTask := len(tasks)
+	txs := make(types.Transactions, numTask)
+	for i := range txs {
+		txs[i] = simSelfSendTx(tb, pe.cfg.chainConfig, i)
+	}
+	bc := &exec.BlockContext{
+		Header: &types.Header{
+			Number:   *uint256.NewInt(1),
+			GasLimit: 30_000_000,
+		},
+		Txs:    txs,
+		Config: pe.cfg.chainConfig,
+		Engine: pe.cfg.engine,
+		Logger: pe.logger,
+	}
+
+	installReplay(pe, tasks)
 
 	applyResults := make(chan applyResult, 1000)
 	consumers := newResultStream()
 	consumers.register("applyResults", applyResults)
 
-	pe.execRequests <- &execRequest{0, common.Hash{}, nil, nil, tasks, consumers, profile, nil, nil}
-
-	// TODO get results back
+	// tx 0 is TxNum 1, so the block-init task (TxIndex -1) is TxNum 0: firstTxNum 0.
+	pe.execRequests <- &execRequest{blockNum: 1, blockContext: bc, firstTxNum: 0, initialTxNum: 0, consumers: consumers, profile: profile}
 
 	for applyResult := range applyResults {
 		var ok bool
@@ -653,7 +731,7 @@ func TestDispatchWindow(t *testing.T) {
 	}
 }
 
-func runParallelGetMetadata(tb testing.TB, tasks []exec.Task, validation propertyCheck) map[int]map[int]bool {
+func runParallelGetMetadata(tb testing.TB, tasks []*testExecTask, validation propertyCheck) map[int]map[int]bool {
 	tb.Helper()
 	ctx := tb.Context()
 
@@ -672,18 +750,7 @@ func runParallelGetMetadata(tb testing.TB, tasks []exec.Task, validation propert
 
 	chainSpec, _ := chainspec.ChainSpecByName(networkname.Mainnet)
 
-	pe := &parallelExecutor{
-		txExecutor: txExecutor{
-			cfg: ExecuteBlockCfg{
-				chainConfig: chainSpec.Config,
-				db:          db,
-			},
-			doms:   domains,
-			rs:     state.NewStateV3Buffered(state.NewStateV3(domains, false, logger)),
-			logger: logger,
-		},
-		workerCount: runtime.NumCPU() - 1,
-	}
+	pe := newSimExecutor(chainSpec.Config, db, domains, logger)
 	pe.prevBlocks = state.NewPrevBlockList()
 
 	executorContext, executorCancel, err := pe.run(ctx)
@@ -691,11 +758,10 @@ func runParallelGetMetadata(tb testing.TB, tasks []exec.Task, validation propert
 	assert.NoError(tb, err, "error occur during parallel init")
 
 	for _, task := range tasks {
-		task := task.(*testExecTask)
 		task.ctx = executorContext //nolint:fatcontext
 	}
 
-	res, err := executeParallelWithCheck(pe, tasks, true, validation)
+	res, err := executeParallelWithCheck(tb, pe, tasks, true, validation)
 
 	assert.NoError(tb, err, "error occur during parallel execution")
 
@@ -704,7 +770,7 @@ func runParallelGetMetadata(tb testing.TB, tasks []exec.Task, validation propert
 
 // runProfileAndExecute profiles tasks to discover dependencies, then re-runs with that metadata.
 // Uses a single DB stack for both passes, halving the MDBX/aggregator/temporal setup cost.
-func runProfileAndExecute(tb testing.TB, tasks []exec.Task, validation propertyCheck, logger log.Logger) time.Duration {
+func runProfileAndExecute(tb testing.TB, tasks []*testExecTask, validation propertyCheck, logger log.Logger) time.Duration {
 	tb.Helper()
 	ctx := tb.Context()
 
@@ -720,15 +786,7 @@ func runProfileAndExecute(tb testing.TB, tasks []exec.Task, validation propertyC
 		domains, err := execctx.NewSharedDomains(ctx, tx, log.New())
 		assert.NoError(tb, err)
 
-		pe := &parallelExecutor{
-			txExecutor: txExecutor{
-				cfg:    ExecuteBlockCfg{chainConfig: chainSpec.Config, db: db},
-				doms:   domains,
-				rs:     state.NewStateV3Buffered(state.NewStateV3(domains, false, logger)),
-				logger: logger,
-			},
-			workerCount: runtime.NumCPU() - 1,
-		}
+		pe := newSimExecutor(chainSpec.Config, db, domains, logger)
 		pe.prevBlocks = state.NewPrevBlockList()
 
 		executorCtx, executorCancel, err := pe.run(ctx)
@@ -749,12 +807,10 @@ func runProfileAndExecute(tb testing.TB, tasks []exec.Task, validation propertyC
 		defer cleanup()
 
 		for _, task := range tasks {
-			task := task.(*testExecTask)
-			task.TxTask.Config = chainSpec.Config
 			task.ctx = executorCtx //nolint:fatcontext
 		}
 
-		res, err := executeParallelWithCheck(pe, tasks, true, validation)
+		res, err := executeParallelWithCheck(tb, pe, tasks, true, validation)
 		assert.NoError(tb, err, "error during profiling pass")
 		cleanup() // cleanup eagerly so pass 2 gets a clean slate
 		allDeps = res.AllDeps
@@ -768,18 +824,15 @@ func runProfileAndExecute(tb testing.TB, tasks []exec.Task, validation propertyC
 	defer cleanup()
 
 	for _, task := range tasks {
-		task := task.(*testExecTask)
-		task.TxTask.Config = chainSpec.Config
 		task.ctx = executorCtx //nolint:fatcontext
 	}
 
 	start := time.Now()
-	_, err := executeParallelWithCheck(pe, tasks, false, validation)
+	_, err := executeParallelWithCheck(tb, pe, tasks, false, validation)
 	assert.NoError(tb, err, "error during metadata execution pass")
 
 	finalWriteSet := map[accounts.Address]map[state.AccountKey]time.Duration{}
 	for _, task := range tasks {
-		task := task.(*testExecTask)
 		for _, op := range task.ops {
 			if op.opType == writeType {
 				writes, ok := finalWriteSet[op.key.addr]
@@ -826,16 +879,15 @@ func randomSender(rng *rand.Rand) Sender {
 }
 
 // applyDeps enriches tasks with dependency metadata from a prior profiling run.
-func applyDeps(tasks []exec.Task, allDeps map[int]map[int]bool) []exec.Task {
-	newTasks := make([]exec.Task, 0, len(tasks))
+func applyDeps(tasks []*testExecTask, allDeps map[int]map[int]bool) []*testExecTask {
+	newTasks := make([]*testExecTask, 0, len(tasks))
 	for _, task := range tasks {
-		temp := task.(*testExecTask)
-		keys := make([]int, 0, len(allDeps[temp.Version().TxIndex]))
-		for k := range allDeps[temp.Version().TxIndex] {
+		keys := make([]int, 0, len(allDeps[task.Version().TxIndex]))
+		for k := range allDeps[task.Version().TxIndex] {
 			keys = append(keys, k)
 		}
-		temp.dependencies = keys
-		newTasks = append(newTasks, temp)
+		task.deps = keys
+		newTasks = append(newTasks, task)
 	}
 	return newTasks
 }
@@ -1355,16 +1407,7 @@ func BenchmarkDexScenarioWithMetadata(b *testing.B) {
 		parallelDuration := runParallel(b, tasks, checks, logger)
 
 		allDeps := runParallelGetMetadata(b, tasks, checks)
-		newTasks := make([]exec.Task, 0, len(tasks))
-		for _, task := range tasks {
-			temp := task.(*testExecTask)
-			keys := make([]int, 0, len(allDeps[temp.Version().TxIndex]))
-			for k := range allDeps[temp.Version().TxIndex] {
-				keys = append(keys, k)
-			}
-			temp.dependencies = keys
-			newTasks = append(newTasks, temp)
-		}
+		newTasks := applyDeps(tasks, allDeps)
 		return parallelDuration, runParallel(b, newTasks, checks, logger), serialDuration
 	}
 
@@ -1484,16 +1527,18 @@ func TestParallelResumeBoundaryOffsets(t *testing.T) {
 	// Create a task list that resumes mid-block
 	// First task has TxIndex = 1 (not -1/0), so isPartial will be true
 	txTask := &exec.TxTask{
-		Header: &types.Header{
-			Number: *uint256.NewInt(1),
+		BlockContext: &exec.BlockContext{
+			Header: &types.Header{
+				Number: *uint256.NewInt(1),
+			},
+			Config: chainSpec.Config,
+			Txs: []types.Transaction{
+				signedTx,
+				signedTx,
+			},
 		},
 		TxNum:   2,
 		TxIndex: 1,
-		Config:  chainSpec.Config,
-		Txs: []types.Transaction{
-			signedTx,
-			signedTx,
-		},
 	}
 
 	pe, roTx := newResumeTestExec(t, db, chainSpec.Config)
@@ -1501,26 +1546,19 @@ func TestParallelResumeBoundaryOffsets(t *testing.T) {
 	gasPool := new(protocol.GasPool).AddGas(10_000_000)
 
 	be := newBlockExec(0, common.Hash{}, gasPool, nil, discardConsumers(1), false, nil)
-	eTask := &execTask{
-		Task:  txTask,
-		index: 0,
-	}
-	be.tasks = []*execTask{eTask}
+	txTask.Index = 0
+	be.tasks = []*exec.TxTask{txTask}
 	be.results = []*execResult{nil}
 	be.execTasks.setInProgress(0)
 
-	tVersion := &taskVersion{
-		execTask: eTask,
-		version: state.Version{
-			BlockNum:    0,
-			TxIndex:     1,
-			Incarnation: 1,
-			TxNum:       2,
-		},
-	}
+	tVersion := *txTask
+	bcVersion := *txTask.BlockContext
+	bcVersion.Header = &types.Header{Number: uint256.Int{}}
+	tVersion.BlockContext = &bcVersion
+	tVersion.Incarnation = 1
 
 	txResult := &exec.TxResult{
-		Task: tVersion,
+		TxTask: &tVersion,
 		ExecutionResult: evmtypes.ExecutionResult{
 			ReceiptGasUsed: 10000,
 		},
@@ -1568,15 +1606,18 @@ func TestParallelResumeReconstructsPriorReceipts(t *testing.T) {
 		return rawtemporaldb.AppendReceiptMetadata(putter, 0, 21000, 0, 1)
 	})
 
-	txTask := &exec.TxTask{
+	bc := &exec.BlockContext{
 		Header: &types.Header{
 			Number:   *uint256.NewInt(1),
 			GasLimit: 10_000_000,
 		},
-		TxNum:   2,
-		TxIndex: 1,
-		Config:  config,
-		Txs:     []types.Transaction{tx0, tx1},
+		Config: config,
+		Txs:    []types.Transaction{tx0, tx1},
+	}
+	txTask := &exec.TxTask{
+		BlockContext: bc,
+		TxNum:        2,
+		TxIndex:      1,
 	}
 
 	pe, roTx := newResumeTestExec(t, db, config)
@@ -1584,47 +1625,33 @@ func TestParallelResumeReconstructsPriorReceipts(t *testing.T) {
 	gasPool := new(protocol.GasPool).AddGas(10_000_000)
 
 	be := newBlockExec(1, common.Hash{}, gasPool, nil, discardConsumers(4), false, nil)
-	eTask := &execTask{
-		Task:  txTask,
-		index: 0,
-	}
+	txTask.Index = 0
 	// Block-end anchor task (TxIndex == len(Txs)). The finalize step anchors on
 	// the last task, and a block-end task's versionMap index is exempt from the
 	// per-tx seal, so the coinbase-reward flush lands on an unsealed cell.
 	// Production's task generator always appends it (for txIndex := -1; txIndex <=
 	// len(txs)); without it here, finalize reuses the sealed last-tx index.
 	endTask := &exec.TxTask{
-		Header:  txTask.Header,
-		TxNum:   3,
-		TxIndex: 2,
-		Config:  config,
-		Txs:     []types.Transaction{tx0, tx1},
+		BlockContext: bc,
+		TxNum:        3,
+		TxIndex:      2,
+		Index:        1,
 	}
-	eTaskEnd := &execTask{Task: endTask, index: 1}
-	endVersion := &taskVersion{
-		execTask: eTaskEnd,
-		version:  state.Version{BlockNum: 1, TxIndex: 2, Incarnation: 1, TxNum: 3},
-	}
-	be.tasks = []*execTask{eTask, eTaskEnd}
-	be.results = []*execResult{nil, {TxResult: &exec.TxResult{Task: endVersion}}}
-	be.finalizedResults[1] = &execResult{TxResult: &exec.TxResult{Task: endVersion}}
+	endVersion := *endTask
+	endVersion.Incarnation = 1
+	be.tasks = []*exec.TxTask{txTask, endTask}
+	be.results = []*execResult{nil, {TxResult: &exec.TxResult{TxTask: &endVersion}}}
+	be.finalizedResults[1] = &execResult{TxResult: &exec.TxResult{TxTask: &endVersion}}
 	be.execTasks.setInProgress(0)
 	be.execTasks.setComplete(1)
 	be.validateTasks.setComplete(1)
 	be.publishTasks.setComplete(1)
 
-	tVersion := &taskVersion{
-		execTask: eTask,
-		version: state.Version{
-			BlockNum:    1,
-			TxIndex:     1,
-			Incarnation: 1,
-			TxNum:       2,
-		},
-	}
+	tVersion := *txTask
+	tVersion.Incarnation = 1
 
 	txResult := &exec.TxResult{
-		Task: tVersion,
+		TxTask: &tVersion,
 		ExecutionResult: evmtypes.ExecutionResult{
 			ReceiptGasUsed: 10000,
 		},
@@ -1662,15 +1689,18 @@ func TestParallelResumeReconstructionFailureIsNonFatal(t *testing.T) {
 		return rawtemporaldb.AppendReceiptMetadata(putter, 0, 21000, 0, 1)
 	})
 
-	txTask := &exec.TxTask{
+	bc := &exec.BlockContext{
 		Header: &types.Header{
 			Number:   *uint256.NewInt(1),
 			GasLimit: 10_000_000,
 		},
-		TxNum:   2,
-		TxIndex: 1,
-		Config:  config,
-		Txs:     []types.Transaction{tx0, tx1},
+		Config: config,
+		Txs:    []types.Transaction{tx0, tx1},
+	}
+	txTask := &exec.TxTask{
+		BlockContext: bc,
+		TxNum:        2,
+		TxIndex:      1,
 	}
 
 	pe, roTx := newResumeTestExec(t, db, config)
@@ -1678,47 +1708,33 @@ func TestParallelResumeReconstructionFailureIsNonFatal(t *testing.T) {
 	gasPool := new(protocol.GasPool).AddGas(10_000_000)
 
 	be := newBlockExec(1, common.Hash{}, gasPool, nil, discardConsumers(4), false, nil)
-	eTask := &execTask{
-		Task:  txTask,
-		index: 0,
-	}
+	txTask.Index = 0
 	// Block-end anchor task (TxIndex == len(Txs)). The finalize step anchors on
 	// the last task, and a block-end task's versionMap index is exempt from the
 	// per-tx seal, so the coinbase-reward flush lands on an unsealed cell.
 	// Production's task generator always appends it (for txIndex := -1; txIndex <=
 	// len(txs)); without it here, finalize reuses the sealed last-tx index.
 	endTask := &exec.TxTask{
-		Header:  txTask.Header,
-		TxNum:   3,
-		TxIndex: 2,
-		Config:  config,
-		Txs:     []types.Transaction{tx0, tx1},
+		BlockContext: bc,
+		TxNum:        3,
+		TxIndex:      2,
+		Index:        1,
 	}
-	eTaskEnd := &execTask{Task: endTask, index: 1}
-	endVersion := &taskVersion{
-		execTask: eTaskEnd,
-		version:  state.Version{BlockNum: 1, TxIndex: 2, Incarnation: 1, TxNum: 3},
-	}
-	be.tasks = []*execTask{eTask, eTaskEnd}
-	be.results = []*execResult{nil, {TxResult: &exec.TxResult{Task: endVersion}}}
-	be.finalizedResults[1] = &execResult{TxResult: &exec.TxResult{Task: endVersion}}
+	endVersion := *endTask
+	endVersion.Incarnation = 1
+	be.tasks = []*exec.TxTask{txTask, endTask}
+	be.results = []*execResult{nil, {TxResult: &exec.TxResult{TxTask: &endVersion}}}
+	be.finalizedResults[1] = &execResult{TxResult: &exec.TxResult{TxTask: &endVersion}}
 	be.execTasks.setInProgress(0)
 	be.execTasks.setComplete(1)
 	be.validateTasks.setComplete(1)
 	be.publishTasks.setComplete(1)
 
-	tVersion := &taskVersion{
-		execTask: eTask,
-		version: state.Version{
-			BlockNum:    1,
-			TxIndex:     1,
-			Incarnation: 1,
-			TxNum:       2,
-		},
-	}
+	tVersion := *txTask
+	tVersion.Incarnation = 1
 
 	txResult := &exec.TxResult{
-		Task: tVersion,
+		TxTask: &tVersion,
 		ExecutionResult: evmtypes.ExecutionResult{
 			ReceiptGasUsed: 10000,
 		},
@@ -1746,25 +1762,24 @@ func TestParallelFinalizeMissingPrevReceiptErrors(t *testing.T) {
 		Number:   *uint256.NewInt(1),
 		GasLimit: 10_000_000,
 	}
-	mkTask := func(index, txIndex int, txNum uint64) (*execTask, *taskVersion) {
-		eTask := &execTask{
-			Task: &exec.TxTask{
-				Header:  header,
-				TxNum:   txNum,
-				TxIndex: txIndex,
-				Config:  config,
-				Txs:     []types.Transaction{signedTx, signedTx, signedTx},
-			},
-			index: index,
+	bc := &exec.BlockContext{
+		Header: header,
+		Config: config,
+		Txs:    []types.Transaction{signedTx, signedTx, signedTx},
+	}
+	mkTask := func(index, txIndex int, txNum uint64) (*exec.TxTask, *exec.TxTask) {
+		eTask := &exec.TxTask{
+			BlockContext: bc,
+			TxNum:        txNum,
+			TxIndex:      txIndex,
+			Index:        index,
 		}
-		return eTask, &taskVersion{
-			execTask: eTask,
-			version: state.Version{
-				TxIndex:     txIndex,
-				Incarnation: 1,
-				TxNum:       txNum,
-			},
-		}
+		tVersion := *eTask
+		bcVersion := *bc
+		bcVersion.Header = &types.Header{Number: uint256.Int{}}
+		tVersion.BlockContext = &bcVersion
+		tVersion.Incarnation = 1
+		return eTask, &tVersion
 	}
 	eTask0, tVersion0 := mkTask(0, 1, 2)
 	eTask1, tVersion1 := mkTask(1, 2, 3)
@@ -1774,11 +1789,11 @@ func TestParallelFinalizeMissingPrevReceiptErrors(t *testing.T) {
 	gasPool := new(protocol.GasPool).AddGas(10_000_000)
 
 	be := newBlockExec(0, common.Hash{}, gasPool, nil, discardConsumers(1), false, nil)
-	be.tasks = []*execTask{eTask0, eTask1}
+	be.tasks = []*exec.TxTask{eTask0, eTask1}
 	be.results = []*execResult{nil, nil}
 	// tx 0 was "finalized" without a receipt — the invariant nextResult
 	// relies on for the in-memory prev-receipt lookup is broken.
-	be.finalizedResults[0] = &execResult{TxResult: &exec.TxResult{Task: tVersion0}}
+	be.finalizedResults[0] = &execResult{TxResult: &exec.TxResult{TxTask: tVersion0}}
 	be.execTasks.setComplete(0)
 	be.execTasks.setInProgress(1)
 	// Dependency-ordered validation finalizes over the contiguous validated
@@ -1789,7 +1804,7 @@ func TestParallelFinalizeMissingPrevReceiptErrors(t *testing.T) {
 	be.coinbaseFlushedUpTo = 0
 
 	txResult1 := &exec.TxResult{
-		Task: tVersion1,
+		TxTask: tVersion1,
 		ExecutionResult: evmtypes.ExecutionResult{
 			ReceiptGasUsed: 10000,
 		},
@@ -1819,11 +1834,12 @@ func TestParallelNextResultDropsUnmaterializedNetZeroWrite(t *testing.T) {
 	}}
 
 	txs := []types.Transaction{signedTx, signedTx}
-	eTask := &execTask{Task: &exec.TxTask{Header: header, TxNum: 2, TxIndex: 0, Config: config, Txs: txs}}
-	pending := &execTask{Task: &exec.TxTask{Header: header, TxNum: 3, TxIndex: 1, Config: config, Txs: txs}, index: 1}
+	bc := &exec.BlockContext{Header: header, Config: config, Txs: txs}
+	eTask := &exec.TxTask{BlockContext: bc, TxNum: 2, TxIndex: 0}
+	pending := &exec.TxTask{BlockContext: bc, TxNum: 3, TxIndex: 1, Index: 1}
 	pe, roTx := newResumeTestExec(t, db, config)
 	be := newBlockExec(1, common.Hash{}, new(protocol.GasPool).AddGas(10_000_000), bal, discardConsumers(1), false, nil)
-	be.tasks = []*execTask{eTask, pending}
+	be.tasks = []*exec.TxTask{eTask, pending}
 	be.results = []*execResult{nil, nil}
 	be.execTasks.setInProgress(0)
 	be.execTasks.setInProgress(1)
@@ -1835,8 +1851,10 @@ func TestParallelNextResultDropsUnmaterializedNetZeroWrite(t *testing.T) {
 	})
 	be.blockIO.RecordWrites(state.Version{BlockNum: 1, TxIndex: 0}, netZero)
 
+	rerunTask := *eTask
+	rerunTask.Incarnation = 1
 	rerun := &exec.TxResult{
-		Task:     &taskVersion{execTask: eTask, version: state.Version{BlockNum: 1, TxIndex: 0, Incarnation: 1, TxNum: 2}},
+		TxTask:   &rerunTask,
 		TxOut:    &state.WriteSet{},
 		Coinbase: accounts.ZeroAddress,
 	}
@@ -1857,11 +1875,12 @@ func TestParallelNextResultKeepsTheSeedOfADroppedWrite(t *testing.T) {
 	}}
 
 	txs := []types.Transaction{signedTx, signedTx}
-	eTask := &execTask{Task: &exec.TxTask{Header: header, TxNum: 2, TxIndex: 0, Config: config, Txs: txs}}
-	pending := &execTask{Task: &exec.TxTask{Header: header, TxNum: 3, TxIndex: 1, Config: config, Txs: txs}, index: 1}
+	bc := &exec.BlockContext{Header: header, Config: config, Txs: txs}
+	eTask := &exec.TxTask{BlockContext: bc, TxNum: 2, TxIndex: 0}
+	pending := &exec.TxTask{BlockContext: bc, TxNum: 3, TxIndex: 1, Index: 1}
 	pe, roTx := newResumeTestExec(t, db, config)
 	be := newBlockExec(1, common.Hash{}, new(protocol.GasPool).AddGas(10_000_000), bal, discardConsumers(1), false, nil)
-	be.tasks = []*execTask{eTask, pending}
+	be.tasks = []*exec.TxTask{eTask, pending}
 	be.results = []*execResult{nil, nil}
 	be.execTasks.setInProgress(0)
 	be.execTasks.setInProgress(1)
@@ -1871,9 +1890,10 @@ func TestParallelNextResultKeepsTheSeedOfADroppedWrite(t *testing.T) {
 	be.blockState.FlushWrites(earlierWrites, false)
 	be.blockIO.RecordWrites(earlier, earlierWrites)
 
-	dropping := state.Version{BlockNum: 1, TxIndex: 0, Incarnation: 1, TxNum: 2}
+	rerunTask := *eTask
+	rerunTask.Incarnation = 1
 	rerun := &exec.TxResult{
-		Task:     &taskVersion{execTask: eTask, version: dropping},
+		TxTask:   &rerunTask,
 		TxOut:    &state.WriteSet{},
 		Coinbase: accounts.ZeroAddress,
 	}
@@ -1897,11 +1917,12 @@ func TestParallelNextResultRevalidatesTheReaderOfADroppedWrite(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xaa})
 
 	txs := []types.Transaction{signedTx, signedTx}
-	eTask := &execTask{Task: &exec.TxTask{Header: header, TxNum: 2, TxIndex: 0, Config: config, Txs: txs}}
-	readerTask := &execTask{Task: &exec.TxTask{Header: header, TxNum: 3, TxIndex: 1, Config: config, Txs: txs}, index: 1}
+	bc := &exec.BlockContext{Header: header, Config: config, Txs: txs}
+	eTask := &exec.TxTask{BlockContext: bc, TxNum: 2, TxIndex: 0}
+	readerTask := &exec.TxTask{BlockContext: bc, TxNum: 3, TxIndex: 1, Index: 1}
 	pe, roTx := newResumeTestExec(t, db, config)
 	be := newBlockExec(1, common.Hash{}, new(protocol.GasPool).AddGas(10_000_000), nil, discardConsumers(1), false, nil)
-	be.tasks = []*execTask{eTask, readerTask}
+	be.tasks = []*exec.TxTask{eTask, readerTask}
 	be.results = []*execResult{nil, nil}
 	be.poolTasks = []*poolTask{{}, {}}
 	be.execFailed = make([]int, 2)
@@ -1916,12 +1937,13 @@ func TestParallelNextResultRevalidatesTheReaderOfADroppedWrite(t *testing.T) {
 	reads.SetHeader(addr, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: earlier})
 	be.blockIO.RecordReads(state.Version{BlockNum: 1, TxIndex: 1}, reads)
 	be.indexReads(1, reads)
-	be.finalizedResults[1] = &execResult{TxResult: &exec.TxResult{Task: readerTask.Task}}
+	be.finalizedResults[1] = &execResult{TxResult: &exec.TxResult{TxTask: readerTask}}
 	markValidated(be, 1)
 
-	dropping := state.Version{BlockNum: 1, TxIndex: 0, Incarnation: 1, TxNum: 2}
+	rerunTask := *eTask
+	rerunTask.Incarnation = 1
 	rerun := &exec.TxResult{
-		Task:     &taskVersion{execTask: eTask, version: dropping},
+		TxTask:   &rerunTask,
 		TxOut:    &state.WriteSet{},
 		Coinbase: accounts.ZeroAddress,
 	}
@@ -1971,7 +1993,8 @@ func TestBlockExecMetricsCountEachBlockOnce(t *testing.T) {
 		pe.blockExecMetrics = newBlockExecMetrics()
 		pe.workersCtx = t.Context()
 		header := &types.Header{Number: *uint256.NewInt(1)}
-		require.NoError(t, pe.processRequest(&execRequest{blockNum: 1, tasks: []exec.Task{&exec.TxTask{Header: header, Config: config}}}, nil))
+		bc := &exec.BlockContext{Header: header, Config: config}
+		require.NoError(t, pe.processRequest(&execRequest{blockNum: 1, blockContext: bc, firstTxNum: 0, initialTxNum: 0}, nil))
 		be := pe.blockExecutors[1]
 		require.False(t, be.execStarted.IsZero())
 		pe.recordBlockExecMetrics(be)
@@ -1999,7 +2022,8 @@ func TestStartBlockSeedsRemovalsOnce(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xd7a3"))
 	bal := types.BlockAccessList{{Address: addr.Value(), BalanceChanges: []*types.BalanceChange{{Index: 1, Value: uint256.Int{}}}}}
 	header := &types.Header{Number: *uint256.NewInt(1)}
-	require.NoError(t, pe.processRequest(&execRequest{blockNum: 1, accessList: bal, tasks: []exec.Task{&exec.TxTask{Header: header, Config: config}}}, roTx))
+	bc := &exec.BlockContext{Header: header, Config: config}
+	require.NoError(t, pe.processRequest(&execRequest{blockNum: 1, accessList: bal, blockContext: bc, firstTxNum: 0, initialTxNum: 0}, roTx))
 	be := pe.blockExecutors[1]
 	lc, _, _, _ := be.blockState.AccountLifecycleAt(addr, 1)
 	require.NotEqual(t, state.LifecycleLive, lc, "first start seeds the removal")
@@ -2024,7 +2048,8 @@ func TestStartBlockFailsOnSeedBaseReadError(t *testing.T) {
 	pe.workersCtx = t.Context()
 	bal := types.BlockAccessList{{Address: av, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: uint256.Int{}}}}}
 	header := &types.Header{Number: *uint256.NewInt(1)}
-	err := pe.processRequest(&execRequest{blockNum: 1, accessList: bal, tasks: []exec.Task{&exec.TxTask{Header: header, Config: config}}}, roTx)
+	bc := &exec.BlockContext{Header: header, Config: config}
+	err := pe.processRequest(&execRequest{blockNum: 1, accessList: bal, blockContext: bc, firstTxNum: 0, initialTxNum: 0}, roTx)
 	require.ErrorContains(t, err, "seed EIP-161 removals of block 1")
 }
 
@@ -2049,8 +2074,8 @@ func TestStartBlockSeedsHistoricBlockAgainstHistory(t *testing.T) {
 	pe.workersCtx = t.Context()
 	bal := types.BlockAccessList{{Address: av, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: uint256.Int{}}}}}
 	header := &types.Header{Number: *uint256.NewInt(1)}
-	task := &exec.TxTask{Header: header, Config: config, TxNum: 1, HistoryExecution: true}
-	require.NoError(t, pe.processRequest(&execRequest{blockNum: 1, accessList: bal, tasks: []exec.Task{task}}, roTx))
+	bc := &exec.BlockContext{Header: header, Config: config, HistoryExecution: true}
+	require.NoError(t, pe.processRequest(&execRequest{blockNum: 1, accessList: bal, blockContext: bc, firstTxNum: 0, initialTxNum: 0}, roTx))
 	lc, _, _, _ := pe.blockExecutors[1].blockState.AccountLifecycleAt(addr, 1)
 	require.NotEqual(t, state.LifecycleLive, lc)
 }
@@ -2081,10 +2106,144 @@ func TestStartBlockSeedsAgainstUncommittedPrevBlock(t *testing.T) {
 
 	bal := types.BlockAccessList{{Address: addr.Value(), BalanceChanges: []*types.BalanceChange{{Index: 1, Value: uint256.Int{}}}}}
 	header := &types.Header{Number: *uint256.NewInt(2)}
-	task := &exec.TxTask{Header: header, Config: config, TxNum: 4}
-	require.NoError(t, pe.processRequest(&execRequest{blockNum: 2, accessList: bal, tasks: []exec.Task{task}}, roTx))
+	bc := &exec.BlockContext{Header: header, Config: config}
+	require.NoError(t, pe.processRequest(&execRequest{blockNum: 2, accessList: bal, blockContext: bc, firstTxNum: 3, initialTxNum: 0}, roTx))
 	lc, _, _, _ := pe.blockExecutors[2].blockState.AccountLifecycleAt(addr, 1)
 	require.Equal(t, state.LifecycleLive, lc)
+}
+
+func TestStartBlockSeedsAdoptedCodeForLaterTransactions(t *testing.T) {
+	source, deposit, first, second := common.Address{1}, common.Address{2}, common.Address{3}, common.Address{4}
+	preBlock := accounts.NewCode([]byte{0x60, 1})
+	inBlock := accounts.NewCode([]byte{0x60, 2})
+	account := accounts.NewAccount()
+	account.CodeHash = preBlock.Hash
+	db := newResumeTestDB(t)
+	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
+		if err := putter.DomainPut(kv.AccountsDomain, source[:], accounts.SerialiseV3(&account), 0, nil); err != nil {
+			return err
+		}
+		return putter.DomainPut(kv.CodeDomain, source[:], preBlock.Bytes, 0, nil)
+	})
+	config := chain.AllProtocolChanges
+	pe, roTx := newResumeTestExec(t, db, config)
+	pe.applyTx = roTx
+	list := types.BlockAccessList{
+		{Address: source},
+		{Address: deposit, CodeChanges: []*types.CodeChange{{Index: 1, Bytecode: inBlock.Bytes}}},
+		{Address: first, CodeChanges: []*types.CodeChange{{Index: 2, CodeHash: preBlock.Hash}}},
+		{Address: second, CodeChanges: []*types.CodeChange{{Index: 2, CodeHash: inBlock.Hash}}},
+	}
+	header := &types.Header{Number: *uint256.NewInt(1)}
+	bc := &exec.BlockContext{Header: header, Config: config}
+	block := newBlockExec(1, common.Hash{}, nil, list, nil, false, nil)
+	block.tasks = []*exec.TxTask{{BlockContext: bc, TxIndex: -1, TxNum: 1}}
+	require.NoError(t, pe.startBlock(block))
+
+	// The later transaction can read both adoptions before any worker executes the writes.
+	for addr, want := range map[common.Address]accounts.Code{first: preBlock, second: inBlock} {
+		got, _, ok := block.blockState.ReadCode(accounts.InternAddress(addr), 2)
+		require.True(t, ok)
+		require.Equal(t, want, got)
+	}
+}
+
+func TestStartBlockKeepsAdoptedCodeReadErrorOperational(t *testing.T) {
+	source, adopter := common.Address{1}, common.Address{2}
+	adopted := accounts.NewCode([]byte{0x60, 1})
+	account := accounts.NewAccount()
+	account.CodeHash = adopted.Hash
+	malformed := []byte{0, 0, 0}
+	decodeErr := accounts.DeserialiseV3(new(accounts.Account), malformed)
+	require.Error(t, decodeErr)
+	for _, tc := range []struct {
+		name    string
+		record  []byte
+		wantErr string
+	}{
+		{"undecodable account", malformed, decodeErr.Error()},
+		{"mismatched bytecode", accounts.SerialiseV3(&account), "pre-block code does not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newResumeTestDB(t)
+			seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
+				if err := putter.DomainPut(kv.AccountsDomain, source[:], tc.record, 0, nil); err != nil {
+					return err
+				}
+				return putter.DomainPut(kv.CodeDomain, source[:], []byte{0x60, 2}, 0, nil)
+			})
+			config := chain.AllProtocolChanges
+			pe, roTx := newResumeTestExec(t, db, config)
+			pe.applyTx = roTx
+			list := types.BlockAccessList{
+				{Address: source},
+				{Address: adopter, CodeChanges: []*types.CodeChange{{Index: 1, CodeHash: adopted.Hash}}},
+			}
+			header := &types.Header{Number: *uint256.NewInt(1)}
+			bc := &exec.BlockContext{Header: header, Config: config}
+			block := newBlockExec(1, common.Hash{}, nil, list, nil, false, nil)
+			block.tasks = []*exec.TxTask{{BlockContext: bc, TxIndex: -1, TxNum: 1}}
+			err := pe.startBlock(block)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.ErrorContains(t, err, "block 1")
+			require.ErrorContains(t, err, source.Hex())
+			require.NotErrorIs(t, err, rules.ErrInvalidBlock)
+			require.NotErrorIs(t, err, types.ErrInvalidBlockAccessList)
+		})
+	}
+}
+
+func TestStartBlockSeedsRemovalsAgainstBlockStart(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xd7a5"))
+	av := addr.Value()
+	atBlock := accounts.NewAccount()
+	atBlock.Balance = *uint256.NewInt(5)
+	revived := accounts.NewAccount()
+	revived.Nonce = 1
+	db := newResumeTestDB(t)
+	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
+		if err := putter.DomainPut(kv.AccountsDomain, av[:], accounts.SerialiseV3(&atBlock), 0, nil); err != nil {
+			return err
+		}
+		if err := putter.DomainDel(kv.AccountsDomain, av[:], 101, nil); err != nil {
+			return err
+		}
+		return putter.DomainPut(kv.AccountsDomain, av[:], accounts.SerialiseV3(&revived), 102, nil)
+	})
+	config := chain.AllProtocolChanges
+	pe, roTx := newResumeTestExec(t, db, config)
+	pe.applyTx = roTx
+	pe.blockExecMetrics = newBlockExecMetrics()
+	pe.workersCtx = t.Context()
+	bal := types.BlockAccessList{{
+		Address:        av,
+		BalanceChanges: []*types.BalanceChange{{Index: 1, Value: uint256.Int{}}},
+		NonceChanges:   []*types.NonceChange{{Index: 2, Value: 1}},
+	}}
+	header := &types.Header{Number: *uint256.NewInt(1)}
+	for name, task := range map[string]*exec.TxTask{
+		"historical block": {BlockContext: &exec.BlockContext{Header: header, Config: config, HistoryExecution: true}, TxNum: 100, TxIndex: -1},
+		"after revival":    {BlockContext: &exec.BlockContext{Header: header, Config: config}, TxNum: 103, TxIndex: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			block := newBlockExec(1, common.Hash{}, nil, bal, nil, false, nil)
+			block.tasks = []*exec.TxTask{task}
+			require.NoError(t, pe.startBlock(block))
+			lc, _, _, _ := block.blockState.AccountLifecycleAt(addr, 1)
+			require.NotEqual(t, state.LifecycleLive, lc, "the account was empty before its nonce increased")
+		})
+	}
+}
+
+func TestStartBlockRequiresHistoryBeforeSeedingRemovals(t *testing.T) {
+	config := chain.AllProtocolChanges
+	pe, roTx := newResumeTestExec(t, newResumeTestDB(t), config)
+	pe.applyTx = roTx
+	bal := types.BlockAccessList{{Address: common.Address{1}, BalanceChanges: []*types.BalanceChange{{Index: 1}}}}
+	block := newBlockExec(1, common.Hash{}, nil, bal, nil, false, nil)
+	header := &types.Header{Number: *uint256.NewInt(1)}
+	block.tasks = []*exec.TxTask{{BlockContext: &exec.BlockContext{Header: header, Config: config}, TxNum: 103, TxIndex: 2}}
+	require.ErrorIs(t, pe.startBlock(block), state.ErrPruned)
 }
 
 // processRequest must map a mid-block step edge to the right TxIndex: a view at the edge excludes the later write.
@@ -2100,8 +2259,8 @@ func TestProcessRequestSetsVersionMapBase(t *testing.T) {
 		{Index: 6, Value: *uint256.NewInt(600)},
 	}}}
 	header := &types.Header{Number: *uint256.NewInt(1)}
-	task := &exec.TxTask{Header: header, Config: config, TxNum: 11, TxIndex: 0}
-	require.NoError(t, pe.processRequest(&execRequest{blockNum: 1, accessList: bal, tasks: []exec.Task{task}}, roTx))
+	bc := &exec.BlockContext{Header: header, Config: config}
+	require.NoError(t, pe.processRequest(&execRequest{blockNum: 1, accessList: bal, blockContext: bc, firstTxNum: 10, initialTxNum: 0}, roTx))
 
 	const edgeTxNum = 15
 	view := pe.blockExecutors[1].blockState.View(edgeTxNum, state.NewNoopReader())
@@ -2127,7 +2286,7 @@ func TestDispatchLimitBoundsEveryBlock(t *testing.T) {
 		{"access list", types.BlockAccessList{{Address: addr, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(1)}}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			be := &blockExecutor{blockState: state.NewBlockState(tc.bal), tasks: make([]*execTask, 100)}
+			be := &blockExecutor{blockState: state.NewBlockState(tc.bal), tasks: make([]*exec.TxTask, 100)}
 			be.committedFrontier.Store(-1)
 			require.Equal(t, dispatchWindow(4)-1, be.dispatchLimit(4))
 			be.committedFrontier.Store(90)

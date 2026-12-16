@@ -2318,232 +2318,146 @@ func TestDomain_PruneAfterAggregation(t *testing.T) {
 	}
 }
 
-// TestDomain_PruneProgress tests rolling-cursor progress tracking in domain.prune.
-//
-// The original test was skipped because it used the old ExecV3 progress API and
-// relied on unstable timing to interrupt scans. This rewrite uses direct state
-// injection via SavePruneValProgress to make tests deterministic.
-//
-// Tests verified:
-//  1. Mid-rotation cursor position (LastPrunedValue) is respected: prune resumes
-//     from the injected key position rather than scanning from First.
-//  2. Early-exit: when prg.TxTo >= txTo && Done, prune returns Done with no work.
-//  3. Rotation reset: after Done a new call with larger txTo starts from First.
-func TestDomain_PruneProgress(t *testing.T) {
+func TestDomain_PruneDropsWholeSteps(t *testing.T) {
 	t.Parallel()
 
-	const (
-		stepSize = uint64(1000)
-		keyCount = 200 // enough keys to make the midpoint test meaningful
-	)
-	ctx := t.Context()
+	const stepSize, keyCount = uint64(16), 40
 	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
-	d.HistoryLargeValues = false
-
-	rwTx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
-	defer rwTx.Rollback()
-
-	domainRoTx := d.beginForTests()
-	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter(db)
-	defer writer.Close()
-
-	// Write keyCount keys at txNum=1 (step 0).
-	// No segment files are built, so history CanPrune returns false and
-	// history.Prune is a no-op, letting us test domain values prune in isolation.
-	var k, v [8]byte
-	for keyNum := range uint64(keyCount) {
-		binary.BigEndian.PutUint64(k[:], keyNum)
-		binary.BigEndian.PutUint64(v[:], keyNum) // distinct value per key
-		err = writer.PutWithPrev(k[:], v[:], 1, nil)
-		require.NoError(t, err)
-	}
-	err = writer.Flush(ctx, rwTx)
-	require.NoError(t, err)
-
-	logEvery := time.NewTicker(30 * time.Second)
-	defer logEvery.Stop()
-
-	// --- Part 1: cursor injection — resume from midpoint -------------------
-	//
-	// Inject InProgress with LastPrunedValue = key[keyCount/2]. The subsequent
-	// prune call must seek to that key and only delete entries at or after it,
-	// leaving the first half untouched.
-	midKey := make([]byte, 8)
-	binary.BigEndian.PutUint64(midKey, keyCount/2)
-	injected := &prune.Stat{
-		ValueProgress:   prune.InProgress,
-		KeyProgress:     prune.Done,
-		LastPrunedValue: midKey,
-		TxFrom:          0,
-		TxTo:            stepSize,
-	}
-	err = SavePruneValProgress(rwTx, d.ValuesTable, injected)
-	require.NoError(t, err)
-
-	stat, err := domainRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, logEvery)
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, stat.Progress, "prune must complete the rotation from midpoint")
-	// Keys 0..keyCount/2-1 were skipped (before cursor); only keyCount/2..keyCount-1 deleted.
-	require.LessOrEqual(t, stat.Values+stat.Dups, uint64(keyCount/2),
-		"only entries at/after the cursor position should be deleted")
-
-	prg, err := GetPruneValProgress(rwTx, []byte(d.ValuesTable))
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, prg.ValueProgress)
-	require.Nil(t, prg.LastPrunedValue, "cursor must be nil after a completed rotation")
-
-	// Verify the first half of keys still exists (before the cursor, not pruned).
-	remaining := countDupSortKeys(t, rwTx, d.ValuesTable)
-	require.Equal(t, int(keyCount/2), remaining,
-		"keys 0..keyCount/2-1 skipped by rolling cursor must remain")
-
-	// --- Part 2: early-exit ------------------------------------------------
-	//
-	// prg.TxTo == txTo && Done → prune must return Done immediately (no work).
-	stat2, err := domainRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, logEvery)
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, stat2.Progress)
-	require.Zero(t, stat2.Values+stat2.Dups, "early-exit must do no deletions")
-	require.Equal(t, int(keyCount/2), countDupSortKeys(t, rwTx, d.ValuesTable),
-		"early-exit must not change table contents")
-
-	// --- Part 3: new rotation when txTo advances ---------------------------
-	//
-	// Previous rotation completed with TxTo=stepSize. A call with TxTo=stepSize+1
-	// triggers a new rotation starting from First, cleaning the remaining keys.
-	stat3, err := domainRoTx.prune(ctx, rwTx, 0, 0, stepSize+1, math.MaxUint64, logEvery)
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, stat3.Progress)
-	require.EqualValues(t, keyCount/2, stat3.Values+stat3.Dups,
-		"new rotation must clean the first half skipped in rotation 1")
-	require.Zero(t, countDupSortKeys(t, rwTx, d.ValuesTable), "all step-0 entries must be gone")
-
-	prg3, err := GetPruneValProgress(rwTx, []byte(d.ValuesTable))
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, prg3.ValueProgress)
-}
-
-// countDupSortKeys counts unique keys in a DupSort table.
-func countDupSortKeys(t testing.TB, tx kv.Tx, tbl string) int {
-	t.Helper()
-	cur, err := tx.CursorDupSort(tbl)
-	require.NoError(t, err)
-	defer cur.Close()
-	n := 0
-	for k, _, err := cur.First(); k != nil; k, _, err = cur.NextNoDup() {
-		require.NoError(t, err)
-		n++
-	}
-	return n
-}
-
-// TestDomain_PruneRollingCursorProgress verifies the three properties of the
-// rolling-cursor optimisation added to domain.prune:
-//
-//  1. Early-exit: prg.TxTo >= txTo && Done → return immediately, no work.
-//  2. Rotation reset: Done → next call with higher txTo resets cursor to First.
-//  3. Cursor preservation: InProgress cursor survives a txTo advance — the
-//     subsequent call continues from LastPrunedValue, not from First.
-func TestDomain_PruneRollingCursorProgress(t *testing.T) {
-	t.Parallel()
-
-	const (
-		stepSize = uint64(16)
-		keyCount = 40
-	)
-	ctx := t.Context()
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
-	d.HistoryLargeValues = false
-
 	rwTx := mdbxtest.BeginRw(t, db)
+	dt := d.beginForTests()
+	defer dt.Close()
 
-	domRoTx := d.beginForTests()
-	defer domRoTx.Close()
-
-	writeStep := func(step kv.Step) {
-		t.Helper()
-		w := domRoTx.NewWriter(db)
-		defer w.Close()
-		txNum := uint64(step)*stepSize + 1 // first txNum of the step
-		var k, v [8]byte
-		for keyNum := range uint64(keyCount) {
-			binary.BigEndian.PutUint64(k[:], keyNum)
-			binary.BigEndian.PutUint64(v[:], txNum+keyNum)
-			require.NoError(t, w.PutWithPrev(k[:], v[:], txNum, nil))
+	key := func(i int) []byte { return binary.BigEndian.AppendUint64(nil, uint64(i)) }
+	w := dt.NewWriter(db)
+	defer w.Close()
+	for step := range uint64(4) {
+		for i := range keyCount {
+			require.NoError(t, w.PutWithPrev(key(i), []byte{byte(step)}, step*stepSize, nil))
 		}
-		require.NoError(t, w.Flush(ctx, rwTx))
 	}
-	logEvery := time.NewTicker(30 * time.Second)
+	require.NoError(t, w.Flush(t.Context(), rwTx))
+	requireRows := func(want int) {
+		t.Helper()
+		n, err := rwTx.Count(d.ValuesTable)
+		require.NoError(t, err)
+		require.EqualValues(t, want, n)
+	}
+	requireRows(4 * keyCount)
+
+	logEvery := time.NewTicker(time.Hour)
 	defer logEvery.Stop()
-
-	// ── Property 1: full prune of step 0 + early-exit ─────────────────────
-	// Write only step 0 so each key has a single dup (^0 || v0, txNum=0).
-	// TableScanningPrune uses NextNoDup which returns only the first dup per
-	// key; writing step 1 first would place its dup ahead, hiding step 0.
-	writeStep(0)
-	stat0, err := domRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, logEvery)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	stat, err := dt.prune(canceled, rwTx, 0, 0, 2*stepSize, math.MaxUint64, logEvery)
 	require.NoError(t, err)
-	require.Equal(t, prune.Done, stat0.Progress)
-	require.NotZero(t, stat0.Values+stat0.Dups, "step-0 entries must have been deleted")
-	require.Zero(t, countDupSortKeys(t, rwTx, d.ValuesTable), "table must be empty after step-0 prune")
+	require.Equal(t, prune.InProgress, stat.Progress)
+	requireRows(4 * keyCount)
 
-	prg, err := GetPruneValProgress(rwTx, []byte(d.ValuesTable))
+	stat, err = dt.prune(t.Context(), rwTx, 0, 0, 2*stepSize, math.MaxUint64, logEvery)
 	require.NoError(t, err)
-	require.Equal(t, prune.Done, prg.ValueProgress)
-	require.EqualValues(t, stepSize, prg.TxTo)
+	require.Equal(t, prune.Done, stat.Progress)
+	require.EqualValues(t, 2*keyCount, stat.Values)
+	require.Equal(t, [2]kv.Step{0, 1}, [2]kv.Step{stat.MinStep, stat.MaxStep})
+	requireRows(2 * keyCount)
 
-	// Same txTo again → early-exit, no work.
-	statEarly, err := domRoTx.prune(ctx, rwTx, 0, 0, stepSize, math.MaxUint64, logEvery)
+	stat, err = dt.prune(t.Context(), rwTx, 3, 3*stepSize, 4*stepSize, math.MaxUint64, logEvery)
 	require.NoError(t, err)
-	require.Equal(t, prune.Done, statEarly.Progress)
-	require.Zero(t, statEarly.Values+statEarly.Dups, "early-exit must delete nothing")
-
-	// ── Property 2: rotation reset when txTo advances ──────────────────────
-	// Previous state is Done with TxTo=stepSize. Write step 1 (one dup per
-	// key: ^1 || v1, txNum=16), then call with TxTo=2*stepSize.
-	// The code resets cursor to First (new rotation) and deletes step-1 entries.
-	writeStep(1)
-	stat1, err := domRoTx.prune(ctx, rwTx, 1, stepSize, stepSize*2, math.MaxUint64, logEvery)
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, stat1.Progress)
-	require.NotZero(t, stat1.Values+stat1.Dups, "step-1 entries must be deleted in new rotation")
-	require.Zero(t, countDupSortKeys(t, rwTx, d.ValuesTable), "table must be empty after both rotations")
-
-	prg1, err := GetPruneValProgress(rwTx, []byte(d.ValuesTable))
-	require.NoError(t, err)
-	require.Equal(t, prune.Done, prg1.ValueProgress)
-	require.Nil(t, prg1.LastPrunedValue, "cursor reset after rotation completion")
-
-	// ── Property 3: cursor preservation when txTo advances mid-rotation ────
-	// Inject an InProgress state at key[keyCount/2] with TxTo=X, then call
-	// prune with a larger TxTo=Y. The cursor must continue from key[keyCount/2]
-	// rather than resetting to First.
-	writeStep(2)
-
-	midKey := make([]byte, 8)
-	binary.BigEndian.PutUint64(midKey, keyCount/2)
-	txFrom2, txTo2 := stepSize*2, stepSize*3
-	injected := &prune.Stat{
-		ValueProgress:   prune.InProgress,
-		KeyProgress:     prune.Done,
-		LastPrunedValue: midKey,
-		TxFrom:          txFrom2,
-		TxTo:            txTo2,
+	require.EqualValues(t, keyCount, stat.Values)
+	for i := range keyCount {
+		v, step, ok, err := dt.GetLatest(key(i), rwTx)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, kv.Step(2), step)
+		require.Equal(t, []byte{2}, v)
 	}
-	require.NoError(t, SavePruneValProgress(rwTx, d.ValuesTable, injected))
+}
 
-	// Call with the same txTo2 (InProgress, not Done → no reset).
-	stat2, err := domRoTx.prune(ctx, rwTx, 2, txFrom2, txTo2, math.MaxUint64, logEvery)
+// ctxDoneWhen is a context whose deadline passes once done returns true.
+type ctxDoneWhen struct {
+	context.Context
+	done func() bool
+}
+
+func (c ctxDoneWhen) Err() error {
+	if c.done() {
+		return context.DeadlineExceeded
+	}
+	return c.Context.Err()
+}
+
+func TestDomain_PruneStopsInsideStep(t *testing.T) {
+	t.Parallel()
+
+	const stepSize, keyCount = uint64(16), 10_000
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
+	rwTx := mdbxtest.BeginRw(t, db)
+	key := func(i int) []byte { return binary.BigEndian.AppendUint64(nil, uint64(i)) }
+
+	dt := d.beginForTests()
+	w := dt.NewWriter(db)
+	for i := range keyCount {
+		require.NoError(t, w.PutWithPrev(key(i), []byte{1}, 1, nil))
+	}
+	for i := range keyCount {
+		require.NoError(t, w.PutWithPrev(key(i), []byte{2}, stepSize+1, []byte{1}))
+	}
+	w.diff = &kv.DomainDiff{}
+	require.NoError(t, w.PutWithPrev(key(0), []byte{3}, 2*stepSize+1, []byte{2}))
+	diff := w.diff.GetDiffSet()
+	require.NoError(t, w.Flush(t.Context(), rwTx))
+	w.Close()
+	dt.Close()
+	for step := range kv.Step(2) {
+		require.NoError(t, d.collateBuildIntegrate(t.Context(), step, rwTx, background.NewProgressSet()))
+	}
+
+	dt = d.beginForTests()
+	defer dt.Close()
+	rows := func() int {
+		n, err := rwTx.Count(d.ValuesTable)
+		require.NoError(t, err)
+		return int(n)
+	}
+	requireLatest := func(first byte) {
+		t.Helper()
+		for i := range keyCount {
+			want := byte(2)
+			if i == 0 {
+				want = first
+			}
+			v, _, ok, err := dt.GetLatest(key(i), rwTx)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, []byte{want}, v, "key %d", i)
+		}
+	}
+	const allRows = 2*keyCount + 1
+	require.Equal(t, allRows, rows())
+
+	logEvery := time.NewTicker(time.Hour)
+	defer logEvery.Stop()
+	ctx := ctxDoneWhen{t.Context(), func() bool { return rows() < allRows }}
+	stat, err := dt.prune(ctx, rwTx, 1, 0, 2*stepSize, math.MaxUint64, logEvery)
 	require.NoError(t, err)
-	require.Equal(t, prune.Done, stat2.Progress)
-	// Only keys >= keyCount/2 were visited → at most keyCount/2 deletions.
-	require.LessOrEqual(t, stat2.Values+stat2.Dups, uint64(keyCount/2),
-		"cursor started at midKey so only the second half of keys could be deleted")
-	// First half still in table (cursor skipped them).
-	require.Equal(t, int(keyCount/2), countDupSortKeys(t, rwTx, d.ValuesTable),
-		"first half of step-2 keys must remain (before cursor position)")
+	require.Equal(t, prune.InProgress, stat.Progress)
+	require.Less(t, rows(), allRows)
+	require.Greater(t, rows(), allRows-keyCount, "prune must stop inside the step")
+	requireLatest(3)
+
+	require.NoError(t, dt.unwind(t.Context(), rwTx, 2*stepSize+1, diff, nil))
+	requireLatest(2)
+
+	stat, err = dt.prune(t.Context(), rwTx, 1, 0, 2*stepSize, math.MaxUint64, logEvery)
+	require.NoError(t, err)
+	require.Equal(t, prune.Done, stat.Progress)
+	c, err := rwTx.Cursor(d.ValuesTable)
+	require.NoError(t, err)
+	defer c.Close()
+	for k, _, err := c.First(); k != nil; k, _, err = c.Next() {
+		require.NoError(t, err)
+		require.Equal(t, kv.Step(2), valsKeyStep(k))
+	}
+	requireLatest(2)
 }
 
 func TestDomain_Unwind(t *testing.T) {
@@ -3606,10 +3520,8 @@ func TestDomain_KeyPosResetOnCollisionRetry(t *testing.T) {
 	}
 }
 
-// TestDomain_DeletedKeyNotResurrectedByFiles is a regression test for the bug
-// where getLatestFromDb discards deletion entries whose step is already covered
-// by frozen files. Since frozen files lack tombstones, the fallthrough to
-// getLatestFromFiles returns a stale pre-deletion value.
+// TestDomain_DeletedKeyNotResurrectedByFiles checks that a key stays deleted
+// when files cover the step of its deletion and an older file has its value.
 func TestDomain_DeletedKeyNotResurrectedByFiles(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
@@ -3617,68 +3529,54 @@ func TestDomain_DeletedKeyNotResurrectedByFiles(t *testing.T) {
 
 	t.Parallel()
 
-	// Cover both DupSort (LargeValues=false) and non-DupSort (LargeValues=true) paths.
-	for _, tc := range []struct {
-		name      string
-		domainCfg statecfg.DomainCfg
-	}{
-		{"DupSort", statecfg.Schema.AccountsDomain},
-		{"LargeValues", statecfg.Schema.CodeDomain},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
+	ctx := t.Context()
+	require := require.New(t)
 
-			db, d := testDbAndDomainOfStep(t, tc.domainCfg, 16)
-			ctx := t.Context()
-			require := require.New(t)
+	tx, err := db.BeginRw(ctx)
+	require.NoError(err)
+	defer tx.Rollback()
 
-			tx, err := db.BeginRw(ctx)
-			require.NoError(err)
-			defer tx.Rollback()
+	domainRoTx := d.beginForTests()
+	defer domainRoTx.Close()
+	writer := domainRoTx.NewWriter(db)
+	defer writer.Close()
 
-			domainRoTx := d.beginForTests()
-			defer domainRoTx.Close()
-			writer := domainRoTx.NewWriter(db)
-			defer writer.Close()
+	key := []byte("key1")
+	value := []byte("value1")
 
-			key := []byte("key1")
-			value := []byte("value1")
+	// Step 0 (txNum 2): write key1=value1
+	err = writer.PutWithPrev(key, value, 2, nil)
+	require.NoError(err)
 
-			// Step 0 (txNum 2): write key1=value1
-			err = writer.PutWithPrev(key, value, 2, nil)
-			require.NoError(err)
+	// Step 1 (txNum 18): delete key1
+	err = writer.DeleteWithPrev(key, 18, value)
+	require.NoError(err)
 
-			// Step 1 (txNum 18): delete key1
-			err = writer.DeleteWithPrev(key, 18, value)
-			require.NoError(err)
+	err = writer.Flush(ctx, tx)
+	require.NoError(err)
+	domainRoTx.Close()
 
-			err = writer.Flush(ctx, tx)
-			require.NoError(err)
-			domainRoTx.Close()
+	// Build files covering steps 0 and 1 without pruning DB entries.
+	// After this, files.EndTxNum() = 32 so the step-age guard considers
+	// step 1 "already covered by files" and would discard the deletion entry.
+	require.NoError(d.collateBuildIntegrate(ctx, 0, tx, background.NewProgressSet()))
+	require.NoError(d.collateBuildIntegrate(ctx, 1, tx, background.NewProgressSet()))
 
-			// Build files covering steps 0 and 1 without pruning DB entries.
-			// After this, files.EndTxNum() = 32 so the step-age guard considers
-			// step 1 "already covered by files" and would discard the deletion entry.
-			require.NoError(d.collateBuildIntegrate(ctx, 0, tx, background.NewProgressSet()))
-			require.NoError(d.collateBuildIntegrate(ctx, 1, tx, background.NewProgressSet()))
+	require.NoError(tx.Commit())
 
-			require.NoError(tx.Commit())
+	roTx := beginRo(t, db)
 
-			roTx := beginRo(t, db)
+	domainRoTx = d.beginForTests()
+	defer domainRoTx.Close()
 
-			domainRoTx = d.beginForTests()
-			defer domainRoTx.Close()
-
-			v, _, found, err := domainRoTx.GetLatest(key, roTx)
-			require.NoError(err)
-			// The key was deleted at step 1. The deletion entry in DB must be
-			// authoritative even though step 1 is covered by frozen files.
-			// Without the fix, getLatestFromDb discards the deletion entry and
-			// getLatestFromFiles returns stale "value1" from the step 0 file.
-			require.True(found, "deletion entry should be found in DB")
-			require.Empty(v, "deleted key should have empty value, got %q", v)
-		})
-	}
+	v, _, found, err := domainRoTx.GetLatest(key, roTx)
+	require.NoError(err)
+	// The key was deleted at step 1. Files cover that step, so its DB row is
+	// not read: the deletion entry of the step 1 file must hide "value1" of
+	// the step 0 file.
+	require.True(found, "deletion entry should be found in the step 1 file")
+	require.Empty(v, "deleted key should have empty value, got %q", v)
 }
 
 // TestDomain_UnwindRestoresDeletionMarker is a regression test for the bug
@@ -3693,99 +3591,86 @@ func TestDomain_UnwindRestoresDeletionMarker(t *testing.T) {
 
 	t.Parallel()
 
-	// Cover both DupSort (LargeValues=false) and non-DupSort (LargeValues=true) paths.
-	for _, tc := range []struct {
-		name      string
-		domainCfg statecfg.DomainCfg
-	}{
-		{"DupSort", statecfg.Schema.AccountsDomain},
-		{"LargeValues", statecfg.Schema.CodeDomain},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
+	ctx := t.Context()
+	require := require.New(t)
 
-			db, d := testDbAndDomainOfStep(t, tc.domainCfg, 16)
-			ctx := t.Context()
-			require := require.New(t)
+	// Phase 1: Write key1=value1 in step 0, then delete and re-write it in
+	// step 1, recording diffs. Step 0 gets filed; the unwind target stays
+	// above the file boundary, as production unwinds always do.
+	tx, err := db.BeginRw(ctx)
+	require.NoError(err)
+	defer tx.Rollback()
 
-			// Phase 1: Write key1=value1 in step 0, then delete and re-write it in
-			// step 1, recording diffs. Step 0 gets filed; the unwind target stays
-			// above the file boundary, as production unwinds always do.
-			tx, err := db.BeginRw(ctx)
-			require.NoError(err)
-			defer tx.Rollback()
+	domainRoTx := d.beginForTests()
+	defer domainRoTx.Close()
+	writer := domainRoTx.NewWriter(db)
+	defer writer.Close()
 
-			domainRoTx := d.beginForTests()
-			defer domainRoTx.Close()
-			writer := domainRoTx.NewWriter(db)
-			defer writer.Close()
+	key := []byte("key1")
+	value1 := []byte("value1")
+	value2 := []byte("value2")
 
-			key := []byte("key1")
-			value1 := []byte("value1")
-			value2 := []byte("value2")
+	// txNum 0 (step 0): write key1=value1 (new key, prev=nil)
+	writer.diff = &kv.DomainDiff{}
+	err = writer.PutWithPrev(key, value1, 0, nil)
+	require.NoError(err)
 
-			// txNum 0 (step 0): write key1=value1 (new key, prev=nil)
-			writer.diff = &kv.DomainDiff{}
-			err = writer.PutWithPrev(key, value1, 0, nil)
-			require.NoError(err)
+	// txNum 17 (step 1): delete key1 (prev=value1)
+	writer.diff = &kv.DomainDiff{}
+	err = writer.DeleteWithPrev(key, 17, value1)
+	require.NoError(err)
 
-			// txNum 17 (step 1): delete key1 (prev=value1)
-			writer.diff = &kv.DomainDiff{}
-			err = writer.DeleteWithPrev(key, 17, value1)
-			require.NoError(err)
+	// txNum 18 (step 1): re-write key1=value2 (prev=nil, key was deleted)
+	// Only this diff is needed for the unwind — it captures the previous
+	// state (deleted → Value=[]byte{}) that unwind must restore.
+	writer.diff = &kv.DomainDiff{}
+	err = writer.PutWithPrev(key, value2, 18, nil)
+	require.NoError(err)
+	txNum18Diff := writer.diff.GetDiffSet()
 
-			// txNum 18 (step 1): re-write key1=value2 (prev=nil, key was deleted)
-			// Only this diff is needed for the unwind — it captures the previous
-			// state (deleted → Value=[]byte{}) that unwind must restore.
-			writer.diff = &kv.DomainDiff{}
-			err = writer.PutWithPrev(key, value2, 18, nil)
-			require.NoError(err)
-			txNum18Diff := writer.diff.GetDiffSet()
+	// Verify the nil-vs-empty distinction survives serialization round-trip.
+	// Production diffs go through SerializeDiffSet/DeserializeDiffSet when
+	// stored in ChangeSets3; this ensures the []byte{} tombstone is preserved.
+	txNum18Diff = changeset.DeserializeDiffSet(changeset.SerializeDiffSet(txNum18Diff, nil))
 
-			// Verify the nil-vs-empty distinction survives serialization round-trip.
-			// Production diffs go through SerializeDiffSet/DeserializeDiffSet when
-			// stored in ChangeSets3; this ensures the []byte{} tombstone is preserved.
-			txNum18Diff = changeset.DeserializeDiffSet(changeset.SerializeDiffSet(txNum18Diff, nil))
+	err = writer.Flush(ctx, tx)
+	require.NoError(err)
+	domainRoTx.Close()
 
-			err = writer.Flush(ctx, tx)
-			require.NoError(err)
-			domainRoTx.Close()
+	// Phase 2: Build files for step 0. The file will contain key1=value1.
+	require.NoError(d.collateBuildIntegrate(ctx, 0, tx, background.NewProgressSet()))
+	require.NoError(tx.Commit())
 
-			// Phase 2: Build files for step 0. The file will contain key1=value1.
-			require.NoError(d.collateBuildIntegrate(ctx, 0, tx, background.NewProgressSet()))
-			require.NoError(tx.Commit())
+	// Phase 3: Unwind to revert txNum 18 (keep txNums 0..17).
+	tx, err = db.BeginRw(ctx)
+	require.NoError(err)
+	defer tx.Rollback()
 
-			// Phase 3: Unwind to revert txNum 18 (keep txNums 0..17).
-			tx, err = db.BeginRw(ctx)
-			require.NoError(err)
-			defer tx.Rollback()
+	domainRoTx = d.beginForTests()
+	defer domainRoTx.Close()
 
-			domainRoTx = d.beginForTests()
-			defer domainRoTx.Close()
+	// diff for txNum 18: prev was empty (key was deleted) → Value=[]byte{}
+	err = domainRoTx.unwind(ctx, tx, 18, txNum18Diff, nil)
+	require.NoError(err)
+	domainRoTx.Close()
+	require.NoError(tx.Commit())
 
-			// diff for txNum 18: prev was empty (key was deleted) → Value=[]byte{}
-			err = domainRoTx.unwind(ctx, tx, 18, txNum18Diff, nil)
-			require.NoError(err)
-			domainRoTx.Close()
-			require.NoError(tx.Commit())
+	// Phase 4: Verify GetLatest returns empty (deletion marker restored).
+	roTx := beginRo(t, db)
 
-			// Phase 4: Verify GetLatest returns empty (deletion marker restored).
-			roTx := beginRo(t, db)
+	domainRoTx = d.beginForTests()
+	defer domainRoTx.Close()
 
-			domainRoTx = d.beginForTests()
-			defer domainRoTx.Close()
-
-			v, _, found, err := domainRoTx.GetLatest(key, roTx)
-			require.NoError(err)
-			// After unwinding txNum 18, the state should reflect txNums 0..17.
-			// At txNum 17, key1 was deleted. The unwind must restore the deletion
-			// marker (empty tombstone) in DB. Without the fix, `if len(value) > 0`
-			// skips restoring the empty tombstone, and getLatestFromFiles returns
-			// stale "value1" from the step 0 file.
-			require.True(found, "deletion marker should be found after unwind")
-			require.Empty(v, "deleted key should have empty value after unwind, got %q", v)
-		})
-	}
+	v, _, found, err := domainRoTx.GetLatest(key, roTx)
+	require.NoError(err)
+	// After unwinding txNum 18, the state should reflect txNums 0..17.
+	// At txNum 17, key1 was deleted. The unwind must restore the deletion
+	// marker (empty tombstone) in DB. Without the fix, `if len(value) > 0`
+	// skips restoring the empty tombstone, and getLatestFromFiles returns
+	// stale "value1" from the step 0 file.
+	require.True(found, "deletion marker should be found after unwind")
+	require.Empty(v, "deleted key should have empty value after unwind, got %q", v)
 }
 
 func TestDomain_GetLatestValSize(t *testing.T) {
