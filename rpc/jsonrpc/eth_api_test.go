@@ -663,7 +663,7 @@ func TestGetCodeKeepsBytesAfterLaterWrites(t *testing.T) {
 
 func TestGetCodeAtCommittedTipIgnoresNextBatch(t *testing.T) {
 	addr := common.Address{1}
-	original, nextCode := []byte{0x60, 1}, []byte{0x60, 2}
+	original, adopted := []byte{0x60, 1}, []byte{0x60, 2}
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = common.NewUint64(0)
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
@@ -676,10 +676,10 @@ func TestGetCodeAtCommittedTipIgnoresNextBatch(t *testing.T) {
 	cache := kvcache.NewSnapshotBatchCache()
 	api := newEthApiForTest(newBaseApiWithFiltersForTest(nil, cache, m), m.DB, nil, nil)
 	selector := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(tip))
-	account := accounts.Account{Nonce: 2, CodeHash: accounts.NewCode(nextCode).Hash}
+	account := accounts.Account{Nonce: 2, CodeHash: accounts.NewCode(adopted).Hash}
 	change := &remoteproto.AccountChange{
 		Address: gointerfaces.ConvertAddressToH160(addr), Action: remoteproto.Action_UPSERT_CODE,
-		Data: accounts.SerialiseV3(&account), Code: nextCode,
+		Data: accounts.SerialiseV3(&account), Code: adopted,
 	}
 	require.NoError(t, m.DB.ViewTemporal(m.Ctx, func(tx kv.TemporalTx) error {
 		version, err := rawdb.GetStateVersion(tx)
