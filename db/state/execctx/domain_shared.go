@@ -1942,7 +1942,10 @@ func (sd *SharedDomains) GetAsOf(domain kv.Domain, key []byte, ts uint64) (v []b
 }
 
 func (sd *SharedDomains) HistorySeek(domain kv.Domain, key []byte, ts uint64) (v []byte, ok bool, err error) {
-	return sd.GetAsOf(domain, key, ts)
+	if v, ok, err = sd.mem.HistorySeek(domain, key, ts); err != nil || ok || !sd.batchParent || sd.parent == nil {
+		return v, ok, err
+	}
+	return sd.parent.mem.HistorySeek(domain, key, ts)
 }
 
 // DomainPut
