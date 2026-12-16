@@ -1445,7 +1445,8 @@ func TestBlobCountFromBlocksRejectsMissingCanonicalChild(t *testing.T) {
 	require.ErrorContains(t, err, "canonical block at slot 8 is missing")
 }
 
-func TestGenesisBlockIsReadFromTheDBWithoutSnapshots(t *testing.T) {
+func writeGloasGenesis(t *testing.T) (kv.RwDB, *cltypes.SignedBeaconBlock, common.Hash) {
+	t.Helper()
 	cfg := &clparams.MainnetBeaconConfig
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	genesis := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
@@ -1455,6 +1456,22 @@ func TestGenesisBlockIsReadFromTheDBWithoutSnapshots(t *testing.T) {
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, genesis, true)
 	}))
+	return db, genesis, root
+}
+
+func writeGloasGenesisSegment(t *testing.T, dirs datadir.Dirs, genesis *cltypes.SignedBeaconBlock) {
+	t.Helper()
+	writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, 0, snaptype.CaplinMergeLimit, true, func(slot uint64) []byte {
+		if slot == 0 {
+			return blockSnapshotWord(t, genesis)
+		}
+		return nil
+	})
+}
+
+func TestGenesisBlockIsReadFromTheDBWithoutSnapshots(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	db, genesis, root := writeGloasGenesis(t)
 
 	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
 	t.Cleanup(snapshots.Close)
@@ -1488,12 +1505,7 @@ func TestGenesisBlockIsReadFromTheSegmentWhenFrozen(t *testing.T) {
 	genesis := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
 	genesis.Block.StateRoot = common.Hash{1}
 	dirs := datadir.New(t.TempDir())
-	writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, 0, snaptype.CaplinMergeLimit, true, func(slot uint64) []byte {
-		if slot == 0 {
-			return blockSnapshotWord(t, genesis)
-		}
-		return nil
-	})
+	writeGloasGenesisSegment(t, dirs, genesis)
 	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
 	t.Cleanup(snapshots.Close)
 	require.NoError(t, snapshots.OpenFolder())
@@ -1507,6 +1519,45 @@ func TestGenesisBlockIsReadFromTheSegmentWhenFrozen(t *testing.T) {
 		require.Equal(t, genesis.Block.StateRoot, block.Block.StateRoot)
 		return nil
 	}))
+}
+
+func TestGenesisBlockIsReadFromTheDBWhenLowestSegmentStartsAboveZero(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	db, genesis, root := writeGloasGenesis(t)
+	dirs := datadir.New(t.TempDir())
+	writeEmptyCaplinSegment(t, dirs, snaptype.BeaconBlocks, snaptype.CaplinMergeLimit, 2*snaptype.CaplinMergeLimit, true)
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	require.Equal(t, uint64(2*snaptype.CaplinMergeLimit-1), snapshots.BlocksAvailable())
+	reader := NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, cfg)
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		block, err := reader.ReadBlockBySlot(t.Context(), tx, 0)
+		require.NoError(t, err)
+		require.NotNil(t, block)
+		require.Equal(t, genesis.Block.StateRoot, block.Block.StateRoot)
+
+		header, err := reader.ReadHeaderByRoot(t.Context(), tx, root)
+		require.NoError(t, err)
+		require.NotNil(t, header)
+		require.Equal(t, genesis.Block.StateRoot, header.Header.Root)
+		return nil
+	}))
+}
+
+func TestReadBlockBySlotWithoutTransactionReturnsError(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	reader := NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, cfg)
+
+	var err error
+	require.NotPanics(t, func() {
+		_, err = reader.ReadBlockBySlot(t.Context(), nil, 0)
+	})
+	require.EqualError(t, err, "no mdbx transaction provided for slot 0")
 }
 
 type snapshotChangeTx struct {
@@ -1526,25 +1577,13 @@ func (tx snapshotChangeTx) GetOne(table string, key []byte) ([]byte, error) {
 
 func TestGenesisReadsKeepPinnedView(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
-	genesis := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
-	genesis.Block.StateRoot = common.Hash{1}
-	root, err := genesis.Block.HashSSZ()
-	require.NoError(t, err)
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, genesis, true)
-	}))
+	db, genesis, root := writeGloasGenesis(t)
 
 	dirs := datadir.New(t.TempDir())
 	sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
 	t.Cleanup(sn.Close)
 	require.NoError(t, sn.OpenFolder())
-	writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, 0, snaptype.CaplinMergeLimit, true, func(slot uint64) []byte {
-		if slot == 0 {
-			return blockSnapshotWord(t, genesis)
-		}
-		return nil
-	})
+	writeGloasGenesisSegment(t, dirs, genesis)
 	require.Zero(t, sn.BlocksAvailable())
 	reader := NewBeaconSnapshotReader(sn, unavailableExecutionBlockReader{}, cfg)
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {

@@ -189,6 +189,11 @@ func (v *CaplinView) BeaconBlocksSegment(slot uint64) (*snapshotsync.VisibleSegm
 	return v.base.Segment(snaptype.BeaconBlocks, slot)
 }
 
+func (v *CaplinView) frozen(slot uint64) bool {
+	_, ok := v.BeaconBlocksSegment(slot)
+	return ok
+}
+
 func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
 	tmpDir, snapDir := dirs.Tmp, dirs.Snap
 

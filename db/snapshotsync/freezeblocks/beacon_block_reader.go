@@ -100,11 +100,6 @@ func (r *beaconSnapshotReader) FrozenSlots() uint64 {
 	return r.sn.BlocksAvailable()
 }
 
-func (v *CaplinView) frozen(slot uint64) bool {
-	available := v.base.BlocksAvailable()
-	return available > 0 && slot <= available
-}
-
 func (r *beaconSnapshotReader) CacheBlockBody(blockNumber uint64, blockHash common.Hash, transactions [][]byte, withdrawals []*types.Withdrawal) {
 	if r.eth1Getter != nil {
 		r.eth1Getter.CacheBody(blockNumber, blockHash, transactions, withdrawals)
@@ -120,6 +115,9 @@ func (r *beaconSnapshotReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, sl
 
 	var buf []byte
 	if !view.frozen(slot) {
+		if tx == nil {
+			return nil, fmt.Errorf("no mdbx transaction provided for slot %d", slot)
+		}
 		blockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
 		if err != nil {
 			return nil, err
