@@ -157,6 +157,9 @@ type ExecutionModule interface {
 
 	AddSendersRecovery(blockHash common.Hash, recovery *exec.SendersRecovery)
 
+	// SetMempoolSenders gives payload txs the senders the pool already recovered.
+	SetMempoolSenders(txns types.Transactions)
+
 	// --- Chain validation -------------------------------------------------
 
 	// ScheduleBadBlockPurge queues removal of a single noncanonical block. Call it only after

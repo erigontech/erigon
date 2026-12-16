@@ -230,6 +230,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				if !seen.Add(hash) {
 					continue
 				}
+				bra.addMempoolSender(txn)
 				running = hash
 				msg, err := txn.AsMessage(*signer, child.BaseFee, evm.ChainRules())
 				if err != nil {
@@ -322,4 +323,19 @@ func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempool
 		}
 	}
 	return nil
+}
+
+func (bra *BlockReadAheader) addMempoolSender(txn types.Transaction) {
+	if sender, ok := txn.GetSender(); ok {
+		bra.mempoolSenders.Add(txn.Hash(), sender)
+	}
+}
+
+// SetMempoolSenders gives each payload tx the sender the pool recovered for the same hash.
+func (bra *BlockReadAheader) SetMempoolSenders(txns types.Transactions) {
+	for _, txn := range txns {
+		if sender, ok := bra.mempoolSenders.Get(txn.Hash()); ok {
+			txn.SetSender(sender)
+		}
+	}
 }

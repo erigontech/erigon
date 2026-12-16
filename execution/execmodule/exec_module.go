@@ -1206,6 +1206,10 @@ func (e *ExecModule) AddSendersRecovery(blockHash common.Hash, recovery *exec.Se
 	e.readAheader.AddSendersRecovery(blockHash, recovery)
 }
 
+func (e *ExecModule) SetMempoolSenders(txns types.Transactions) {
+	e.readAheader.SetMempoolSenders(txns)
+}
+
 func (e *ExecModule) HasBlock(ctx context.Context, blockHash *common.Hash, _ *uint64) (bool, error) {
 	if blockHash == nil {
 		return false, errors.New("block hash is nil, HasBlock supports lookup by hash only")

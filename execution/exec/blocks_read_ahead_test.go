@@ -1070,6 +1070,27 @@ func TestStartSendersRecovery(t *testing.T) {
 	require.False(t, ok, "a taken recovery is not kept as a second copy of the senders")
 }
 
+func TestSendersRecoveryUsesMempoolSender(t *testing.T) {
+	signer := types.MakeSigner(chain.TestChainBerlinConfig, 1, 0)
+	unsigned := func(nonce uint64) *types.LegacyTx {
+		return &types.LegacyTx{CommonTx: types.CommonTx{Nonce: nonce, GasLimit: 21_000}, GasPrice: *uint256.NewInt(1)}
+	}
+	sender := accounts.InternAddress(common.Address{19: 1})
+	pooled := unsigned(0)
+	pooled.SetSender(sender)
+	bra := NewBlockReadAheader()
+	bra.addMempoolSender(pooled)
+
+	txns := types.Transactions{unsigned(0)}
+	bra.SetMempoolSenders(txns)
+	senders, err := StartSendersRecovery(context.Background(), signer, txns).Wait(context.Background())
+	require.NoError(t, err, "a payload tx with the hash of a pool tx takes the pool's sender")
+	require.Equal(t, []accounts.Address{sender}, senders)
+
+	_, err = StartSendersRecovery(context.Background(), signer, types.Transactions{unsigned(1)}).Wait(context.Background())
+	require.ErrorIs(t, err, rules.ErrInvalidBlock, "a tx the pool never saw is still recovered")
+}
+
 func TestSendersRecoveryMissingOrInvalid(t *testing.T) {
 	signer := types.MakeSigner(chain.TestChainBerlinConfig, 1, 0)
 	_, ok := NewBlockReadAheader().TakeSendersRecovery(common.HexToHash("0x01"))

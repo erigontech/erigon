@@ -36,7 +36,8 @@ type BlockReadAheader struct {
 	bodies  *lru.Cache[common.Hash, *types.Body]
 	bals    *lru.Cache[common.Hash, *types.BlockAccessListSidecar]
 
-	recoveries *lru.Cache[common.Hash, *SendersRecovery]
+	recoveries     *lru.Cache[common.Hash, *SendersRecovery]
+	mempoolSenders *lru.Cache[common.Hash, accounts.Address]
 
 	// The single permit belongs either to one warmup or to the code suspending
 	// warmup across an unwind. Warmups never wait for it: read-ahead is
@@ -72,12 +73,17 @@ func NewBlockReadAheader() *BlockReadAheader {
 	if err != nil {
 		panic(err)
 	}
+	mempoolSenders, err := lru.New[common.Hash, accounts.Address](2 * mempoolWarmupMaxTxs)
+	if err != nil {
+		panic(err)
+	}
 	return &BlockReadAheader{
-		recoveries: recoveries,
-		headers:    headers,
-		bodies:     bodies,
-		bals:       bals,
-		warmupGate: semaphore.NewWeighted(1),
+		recoveries:     recoveries,
+		mempoolSenders: mempoolSenders,
+		headers:        headers,
+		bodies:         bodies,
+		bals:           bals,
+		warmupGate:     semaphore.NewWeighted(1),
 	}
 }
 
@@ -314,6 +320,10 @@ func startSendersRecovery(ctx context.Context, signerOf func(int) *types.Signer,
 				for i := int(next.Add(1) - 1); i < len(txns); i = int(next.Add(1) - 1) {
 					if err := groupCtx.Err(); err != nil {
 						return err
+					}
+					if from, ok := txns[i].GetSender(); ok {
+						r.senders[i] = from
+						continue
 					}
 					from, err := signerOf(i).SenderWithContext(cryptoContext, txns[i])
 					if err != nil {

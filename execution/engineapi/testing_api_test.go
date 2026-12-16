@@ -125,6 +125,8 @@ func (s *stubExecutionModule) AddSendersRecovery(blockHash common.Hash, recovery
 	}
 }
 
+func (s *stubExecutionModule) SetMempoolSenders(types.Transactions) {}
+
 func (s *stubExecutionModule) InsertBlockWithCheck(ctx context.Context, block *types.Block, check func() error) (execmodule.ExecutionStatus, error) {
 	if s.beforeInsert != nil {
 		s.beforeInsert()
