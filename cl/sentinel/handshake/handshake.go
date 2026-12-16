@@ -129,7 +129,7 @@ func (h *HandShaker) IsSet() bool {
 
 // ValidatePeer sends our status to the peer and checks its reply. The reply updates the peer's head sample.
 func (h *HandShaker) ValidatePeer(ctx context.Context, id peer.ID) (bool, error) {
-	request := h.peerHeads.StartRequest()
+	request := h.peerHeads.StartRequest(id)
 	valid, headSlot, err := h.requestStatus(ctx, id)
 	h.peerHeads.Observe(id, request, headSlot, valid && h.plausibleHead(headSlot))
 	return valid, err
