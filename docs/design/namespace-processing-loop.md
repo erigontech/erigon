@@ -370,6 +370,11 @@ Two consequences:
   apart so that either answer can be adopted without a rename.
 - **Whether `map` as currently granted is a right to produce on request or only
   a right to have produced.** Only the first supports a remap request.
+- **Data availability, later, not scope here.** Declaring availability apart from
+  residency lets a node learn what exists without fetching it, which moves the
+  question from *keep* to *get*: acquisition becomes a decision against a
+  declaration rather than a discovery made by downloading. The model is shaped
+  to allow that; nothing here depends on it.
 - **Whether `receipt` is core.** Execution produces receipts and never reads a
   historical one, so the definition places `receipt` outside core. It currently
   travels in `domains`, which is core. The unwind planner already names
