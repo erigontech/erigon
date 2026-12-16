@@ -123,6 +123,22 @@ func TestRequestCustodyBackfillAsksForTheImportedRange(t *testing.T) {
 	requestCustodyBackfill(&Cfg{}, 100, 164)
 }
 
+// A block at or below the finalized slot passes OnBlock without validation; its payload must not
+// replace the canonical row, which the collector keys by block number only.
+func TestForwardSyncDoesNotCollectABlockForkChoiceIgnored(t *testing.T) {
+	anchorSlot := clparams.MainnetBeaconConfig.FuluForkEpoch * clparams.MainnetBeaconConfig.SlotsPerEpoch
+	cfg := newLockOrderFixtureWithConfig(t, anchorSlot, nil, common.Hash{1}, false, nil).cfg
+	cfg.indiciesDB = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	collector := &gloasCollectorTest{}
+	cfg.blockCollector = collector
+	block := cltypes.NewSignedBeaconBlock(cfg.beaconCfg, clparams.FuluVersion)
+	block.Block.Slot = cfg.forkChoice.AnchorSlot()
+
+	_, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+	require.NoError(t, err)
+	require.Zero(t, collector.calls)
+}
+
 type unavailableCheckpointGraph struct {
 	fork_graph.ForkGraph
 	err error
