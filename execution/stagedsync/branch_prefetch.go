@@ -49,6 +49,7 @@ var (
 	WalkProbeNs, WalkProbeWalkedNs         atomic.Int64
 	WalkProbeReads, WalkProbeWalkedReads   atomic.Uint64
 	WalkProbeFoldMiss, WalkProbeFoldMissNs atomic.Int64
+	WalkProbeMissIdle, WalkProbeMissKeyLen atomic.Int64
 )
 
 type prefetchedRecord struct {

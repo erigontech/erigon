@@ -325,7 +325,8 @@ func (cc *commitmentCalculator) Stop() {
 		cc.logger.Log(execLogLvl(cc.isForkValidation, log.LvlDebug), "["+cc.logPrefix+"] commitment branch prefetch", "bytes", p.bytes.Load(), "dropped", p.dropped.Load())
 		cc.logger.Info("[walkprobe]", "items", WalkProbeItems.Swap(0), "walked", WalkProbeWalkedItems.Swap(0),
 			"ns", WalkProbeNs.Swap(0), "walkedNs", WalkProbeWalkedNs.Swap(0), "reads", WalkProbeReads.Swap(0), "walkedReads", WalkProbeWalkedReads.Swap(0),
-			"foldMiss", WalkProbeFoldMiss.Swap(0), "foldMissNs", WalkProbeFoldMissNs.Swap(0))
+			"foldMiss", WalkProbeFoldMiss.Swap(0), "foldMissNs", WalkProbeFoldMissNs.Swap(0),
+			"missIdle", WalkProbeMissIdle.Swap(0), "missKeyLen", WalkProbeMissKeyLen.Swap(0), "dropped", p.dropped.Load())
 		if commitmentdb.ParentReadsWanted() {
 			if r := cc.parentRecords(); r != nil {
 				commitmentdb.PublishParentRecords(r)
@@ -1141,6 +1142,10 @@ func (r *asOfStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint64) (e
 			return enc, step, nil
 		}
 		if r.prefetched != nil {
+			if len(r.prefetched.work) == 0 {
+				WalkProbeMissIdle.Add(1)
+			}
+			WalkProbeMissKeyLen.Add(int64(len(plainKey)))
 			defer func(start time.Time) {
 				WalkProbeFoldMiss.Add(1)
 				WalkProbeFoldMissNs.Add(int64(time.Since(start)))
