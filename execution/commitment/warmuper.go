@@ -124,6 +124,10 @@ func (w *Warmuper) Start() {
 					if !ok {
 						return nil
 					}
+					if err := w.ctx.Err(); err != nil {
+						w.releaseGen(item.gen)
+						return err
+					}
 					w.warmupKey(trieCtx, item.hashedKey, item.startDepth)
 					w.keysProcessed.Add(1)
 					w.releaseGen(item.gen)
