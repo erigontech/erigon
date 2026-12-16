@@ -416,6 +416,48 @@ func TestDownloadSnapshotsRefusesBeforeInvalidatingData(t *testing.T) {
 	}
 }
 
+func TestManualVerificationReportsRefusedSnapshotPaths(t *testing.T) {
+	data := bytes.Repeat([]byte{0xcd}, 3*downloadercfg.DefaultPieceSize+1)
+	src := t.TempDir()
+	torrentBytes := buildAccountsTorrent(t, src, data)
+	fileSymlink := func(t *testing.T, test *downloaderTest) {
+		require.NoError(t, os.Symlink(filepath.Join(src, accountsName), filepath.Join(test.dirs.SnapDomain, accountsFile)))
+	}
+	for _, tc := range []struct {
+		name    string
+		refused string
+		setup   func(t *testing.T, test *downloaderTest)
+	}{
+		{"file symlink", accountsFile, fileSymlink},
+		{"part symlink", accountsFile + ".part", func(t *testing.T, test *downloaderTest) {
+			require.NoError(t, os.WriteFile(filepath.Join(test.dirs.SnapDomain, accountsFile), data, 0o644))
+			require.NoError(t, os.Symlink(filepath.Join(src, accountsName), filepath.Join(test.dirs.SnapDomain, accountsFile+".part")))
+		}},
+		{"mixed batch", accountsFile, func(t *testing.T, test *downloaderTest) {
+			const valid = "domain/v1.1-storage.0-32.kv"
+			require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, valid), data, 0o644))
+			_, err := BuildTorrentIfNeed(t.Context(), valid, test.dirs.Snap, test.downloader.torrentFS)
+			require.NoError(t, err)
+			fileSymlink(t, test)
+		}},
+	} {
+		for _, failFast := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s failFast=%v", tc.name, failFast), func(t *testing.T) {
+				test := newDownloaderTest(t, func(cfg *downloadercfg.Cfg) { cfg.ManualDataVerification = true })
+				require.NoError(t, os.WriteFile(filepath.Join(test.dirs.SnapDomain, accountsFile+".torrent"), torrentBytes, 0o644))
+				tc.setup(t, test)
+				incomplete, err := test.downloader.AddTorrentsFromDisk(t.Context())
+				if err == nil {
+					require.Zero(t, incomplete)
+					err = test.downloader.VerifyData(t.Context(), nil, failFast)
+				}
+				require.Error(t, err)
+				require.ErrorContains(t, err, fmt.Sprintf("%q", filepath.Join(test.dirs.SnapDomain, tc.refused)))
+			})
+		}
+	}
+}
+
 func TestChangeInfoHashOfSameFile(t *testing.T) {
 	ctx := t.Context()
 	require := require.New(t)
