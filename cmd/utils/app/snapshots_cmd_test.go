@@ -2075,22 +2075,49 @@ func TestIntegrityCacheSkipsLoadWhenTorrentPiecesAreSkipped(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestIntegrityRunsAccessorSalt(t *testing.T) {
+func TestIntegrityAccessorSaltReportsAnAccessorBuiltWithAnotherSalt(t *testing.T) {
+	require.Contains(t, integrity.FastChecks, integrity.AccessorSalt)
+
+	ctx := t.Context()
 	dirs := datadir.New(t.TempDir())
-	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
-	genesis := common.HexToHash("0x01")
-	require.NoError(t, chainDB.Update(t.Context(), func(tx kv.RwTx) error {
-		if err := rawdb.WriteCanonicalHash(tx, genesis, 0); err != nil {
-			return err
-		}
-		return rawdb.WriteChainConfig(tx, genesis, &chain.Config{ChainID: uint256.NewInt(1337)})
-	}))
+	logger := log.New()
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, state.ERIGONDB_SETTINGS_FILE),
+		[]byte("step_size = 1000\nsteps_in_frozen_file = 64\n"), 0o644))
+	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
+	writeChainMetadata(t, ctx, chainDB, networkname.Mainnet, 1)
 	chainDB.Close()
+
+	statePath := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.kv")
+	compressor, err := seg.NewCompressor(ctx, t.Name(), statePath, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
+	require.NoError(t, err)
+	compressor.DisableFsync()
+	writer := seg.NewWriter(compressor, statecfg.Schema.AccountsDomain.Compression)
+	for i := range 3 {
+		_, err = writer.Write(fmt.Appendf(nil, "account-key-%02d", i))
+		require.NoError(t, err)
+		_, err = writer.Write(fmt.Appendf(nil, "account-value-%02d", i))
+		require.NoError(t, err)
+	}
+	require.NoError(t, compressor.Compress())
+	compressor.Close()
+
+	data, err := seg.NewDecompressor(statePath)
+	require.NoError(t, err)
+	require.NoError(t, btindex.BuildBtreeIndexWithDecompressor(
+		filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.bt"), filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.kvei"),
+		seg.NewReader(data.MakeGetter(), statecfg.Schema.AccountsDomain.Compression),
+		background.NewProgressSet(), dirs.Tmp, 0x12345678, logger, true,
+		statecfg.Schema.AccountsDomain.Accessors,
+	))
+	data.Close()
 	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 1}, 0o644))
 	}
+
 	command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
-	require.NoError(t, command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--check", "AccessorSalt", "--skip-check", "TorrentPieces"}))
+	err = command.Run(ctx, []string{"integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "AccessorSalt", "--skip-check", "TorrentPieces"})
+	require.ErrorIs(t, err, integrity.ErrIntegrity)
+	require.ErrorContains(t, err, "v1.0-accounts.0-64.kvei")
 }
 
 func caplinIntegrityCommandWithGenesis(t *testing.T, chainName string) error {

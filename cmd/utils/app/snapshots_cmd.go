@@ -1702,7 +1702,7 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		case integrity.HistoryVi:
 			return integrity.HistoryValueAccessorFiles(ctx, db, failFast, fromStep, logger)
 		case integrity.AccessorSalt:
-			return integrity.CheckAccessorSalt(ctx, db, failFast, logger)
+			return integrity.CheckAccessorSalt(ctx, db, failFast, fromStep, logger)
 		case integrity.HistoryNoSystemTxs:
 			return integrity.HistoryCheckNoSystemTxs(ctx, db, blockReader)
 		case integrity.StateProgress:

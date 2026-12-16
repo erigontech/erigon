@@ -358,7 +358,7 @@ func (ht *HistoryRoTx) checkValueAccessorOfFile(ctx context.Context, efItem visi
 
 const accessorSaltSampleKeys = 64
 
-func (at *AggregatorRoTx) IntegrityAccessorSalt(ctx context.Context, failFast bool) error {
+func (at *AggregatorRoTx) IntegrityAccessorSalt(ctx context.Context, failFast bool, fromStep uint64) error {
 	var errs []error
 	add := func(err error) bool {
 		if err != nil {

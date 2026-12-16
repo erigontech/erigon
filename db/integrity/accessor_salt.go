@@ -25,7 +25,7 @@ import (
 	"github.com/erigontech/erigon/db/state"
 )
 
-func CheckAccessorSalt(ctx context.Context, db kv.TemporalRoDB, failFast bool, logger log.Logger) error {
+func CheckAccessorSalt(ctx context.Context, db kv.TemporalRoDB, failFast bool, fromStep uint64, logger log.Logger) error {
 	start := time.Now()
 	defer func() { logger.Info("[integrity] AccessorSalt done", "dur", time.Since(start)) }()
 
@@ -34,5 +34,5 @@ func CheckAccessorSalt(ctx context.Context, db kv.TemporalRoDB, failFast bool, l
 		return err
 	}
 	defer tx.Rollback()
-	return state.AggTx(tx).IntegrityAccessorSalt(ctx, failFast)
+	return state.AggTx(tx).IntegrityAccessorSalt(ctx, failFast, fromStep)
 }

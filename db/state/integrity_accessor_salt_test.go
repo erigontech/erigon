@@ -17,15 +17,19 @@
 package state_test
 
 import (
+	"context"
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
@@ -56,7 +60,7 @@ func TestIntegrityAccessorSalt(t *testing.T) {
 	check := func(failFast bool) error {
 		ac := agg.BeginFilesRo()
 		defer ac.Close()
-		return ac.IntegrityAccessorSalt(ctx, failFast)
+		return ac.IntegrityAccessorSalt(ctx, failFast, 0)
 	}
 	require.NoError(t, check(false))
 
@@ -73,5 +77,31 @@ func TestIntegrityAccessorSalt(t *testing.T) {
 	for _, accessor := range []string{"-rcache.0-16.kvi", "-accounts.0-16.efi", "-logaddrs.0-16.efi", "-accounts.0-16.kvei"} {
 		require.Contains(t, err.Error(), accessor)
 	}
-	require.Error(t, check(true))
+	require.Greater(t, strings.Count(err.Error(), "\n"), 1)
+
+	err = check(true)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "\n")
+
+	ac := agg.BeginFilesRo()
+	defer ac.Close()
+	require.NoError(t, ac.IntegrityAccessorSalt(ctx, false, 32))
+	err = ac.IntegrityAccessorSalt(ctx, false, 16)
+	require.ErrorContains(t, err, "-accounts.16-24.kvei")
+	require.NotContains(t, err.Error(), ".0-16.")
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	err = ac.IntegrityAccessorSalt(canceled, false, 0)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "-accounts.0-16.kvei")
+}
+
+func TestIntegrityAccessorSaltWithoutSalt(t *testing.T) {
+	agg, err := state.New(datadir.New(t.TempDir())).StepSize(10).Logger(log.New()).Open(t.Context())
+	require.NoError(t, err)
+	defer agg.Close()
+	ac := agg.BeginFilesRo()
+	defer ac.Close()
+	require.ErrorContains(t, ac.IntegrityAccessorSalt(t.Context(), false, 0), "salt-state.txt")
 }
