@@ -245,7 +245,8 @@ type SharedDomains struct {
 	disableInlineTouchKey bool
 	// wipedStorage maps an address whose storage DomainDelPrefix wiped in memory to the txNum of its last wipe;
 	// nil unless EnableInMemStorageWipes was called.
-	wipedStorage map[string]uint64
+	wipedStorage           map[string]uint64
+	deferCommitmentUpdates bool
 	// discardCommitment mirrors ExecuteBlockCfg.discardCommitment (exec-only mode):
 	// the single source of truth is the cfg, threaded here via SetDiscardCommitment
 	// at exec start, so IsUnfrozenStepEdge does not read dbg.DiscardCommitment()
@@ -2040,6 +2041,9 @@ func (sd *SharedDomains) EnableInMemStorageWipes() error {
 	if sd.cacheUnwind.pending {
 		return errors.New("EnableInMemStorageWipes: state has a pending unwind")
 	}
+	if sd.deferCommitmentUpdates {
+		return errors.New("EnableInMemStorageWipes: commitment updates are deferred")
+	}
 	if sd.wipedStorage == nil {
 		sd.wipedStorage = map[string]uint64{}
 	}
@@ -2073,9 +2077,6 @@ func (sd *SharedDomains) DomainDelPrefix(domain kv.Domain, roTx kv.TemporalTx, p
 		}
 		sd.wipedStorage[string(prefix)] = txNum
 		sd.DeleteStorageSubtree(prefix)
-		if err := sd.FlushPendingUpdates(roTx); err != nil {
-			return err
-		}
 		if err := sd.mem.DomainDel(kv.CommitmentDomain, string(v3.StorageNodeKey(crypto.Keccak256Hash(prefix), nil, nil)), txNum, nil); err != nil {
 			return err
 		}
@@ -2159,8 +2160,13 @@ func (sd *SharedDomains) EnableParaTrieDB(db kv.TemporalRoDB) {
 // SetDeferCommitmentUpdates enables or disables deferred commitment updates.
 // When enabled, commitment branch updates are stored in the commitment context
 // instead of being applied inline, and must be flushed later via FlushPendingUpdates.
-func (sd *SharedDomains) SetDeferCommitmentUpdates(defer_ bool) {
+func (sd *SharedDomains) SetDeferCommitmentUpdates(defer_ bool) error {
+	if defer_ && sd.wipedStorage != nil {
+		return errors.New("SetDeferCommitmentUpdates: in-memory storage wipes are enabled")
+	}
+	sd.deferCommitmentUpdates = defer_
 	sd.sdCtx.SetDeferCommitmentUpdates(defer_)
+	return nil
 }
 
 func (sd *SharedDomains) SetStorageFanOutMin(n int) {

@@ -3,6 +3,7 @@ package jsonrpc
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/big"
 	"testing"
 
@@ -247,6 +248,39 @@ func TestSimulateV1RepeatedStateOverrideChargesStorageOnce(t *testing.T) {
 	})
 }
 
+func runSimulateV1AcrossCommitments(t *testing.T, run func(v3, history bool) map[string]SimulationResult) map[bool]map[string]SimulationResult {
+	t.Helper()
+	results := map[bool]map[string]SimulationResult{}
+	for _, v3 := range []bool{false, true} {
+		results[v3] = map[string]SimulationResult{}
+		for _, history := range []bool{false, true} {
+			func() {
+				defer statecfg.SetCommitmentV3(v3)()
+				if history {
+					statecfg.EnableHistoricalCommitment()
+				}
+				maps.Copy(results[v3], run(v3, history))
+			}()
+		}
+	}
+	return results
+}
+
+func requireMatchingSimulateV1Results(t *testing.T, legacy, v3 SimulationResult, blocks []SimulatedBlock, want byte) {
+	t.Helper()
+	require.Len(t, v3, len(blocks))
+	for i := range legacy {
+		require.NotEqual(t, common.Hash{}, legacy[i].StateRoot, "block %d", i)
+		require.Equal(t, legacy[i].StateRoot, v3[i].StateRoot, "block %d", i)
+		for j, c := range v3[i].Calls {
+			require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(legacy[i].Calls[j].Status), "block %d: %v", i, legacy[i].Calls[j].Error)
+			require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(c.Status), "block %d: %v", i, c.Error)
+			require.Equal(t, legacy[i].Calls[j].ReturnData, c.ReturnData, "block %d", i)
+		}
+	}
+	require.Equal(t, common.Hash{31: want}.Hex(), v3[len(v3)-1].Calls[0].ReturnData)
+}
+
 // The legacy trie removes each stored slot of a removed storage, commitment v3 drops the storage subtree at once:
 // both give the same state roots and reads.
 func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
@@ -307,46 +341,27 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 		{"replaced with a value, then written", []SimulatedBlock{replacedWithSlot2, run(sstore(3, 9)), read(2)}, 7},
 	}
 	storage := map[common.Hash]common.Hash{{31: 1}: {31: 1}, {31: 2}: {31: 2}, {31: 3}: {31: 3}, {31: 6}: {31: 6}, {31: 8}: {31: 8}}
-	results := map[bool]map[string]SimulationResult{}
-	for _, v3 := range []bool{false, true} {
-		results[v3] = map[string]SimulationResult{}
-		for _, history := range []bool{false, true} {
-			func() {
-				defer statecfg.SetCommitmentV3(v3)()
-				if history {
-					statecfg.EnableHistoricalCommitment()
-				}
-				m, _ := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
-				require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, history) }))
-				api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-				for _, sc := range scenarios {
-					for _, base := range simulateBases {
-						name := fmt.Sprintf("%s/%s/commitment_history_%t", sc.name, base.name, history)
-						result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: sc.blocks}, base.base)
-						require.NoError(t, err, "%s v3=%v", name, v3)
-						results[v3][name] = result
-					}
-				}
-			}()
+	results := runSimulateV1AcrossCommitments(t, func(v3, history bool) map[string]SimulationResult {
+		m, _ := contractGenesis(t, chain.TestChainOsakaConfig, contract, types.GenesisAccount{Nonce: 1, Balance: big.NewInt(1), Code: []byte{0x00}, Storage: storage})
+		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, history) }))
+		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+		results := map[string]SimulationResult{}
+		for _, sc := range scenarios {
+			for _, base := range simulateBases {
+				name := fmt.Sprintf("%s/%s/commitment_history_%t", sc.name, base.name, history)
+				result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: sc.blocks}, base.base)
+				require.NoError(t, err, "%s v3=%v", name, v3)
+				results[name] = result
+			}
 		}
-	}
+		return results
+	})
 	for _, sc := range scenarios {
 		for _, base := range simulateBases {
 			for _, history := range []bool{false, true} {
 				name := fmt.Sprintf("%s/%s/commitment_history_%t", sc.name, base.name, history)
 				t.Run(name, func(t *testing.T) {
-					legacy, v3 := results[false][name], results[true][name]
-					require.Len(t, v3, len(sc.blocks))
-					for i := range legacy {
-						require.NotEqual(t, common.Hash{}, legacy[i].StateRoot, "block %d", i)
-						require.Equal(t, legacy[i].StateRoot, v3[i].StateRoot, "block %d", i)
-						for j, c := range v3[i].Calls {
-							require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(legacy[i].Calls[j].Status), "block %d: %v", i, legacy[i].Calls[j].Error)
-							require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(c.Status), "block %d: %v", i, c.Error)
-							require.Equal(t, legacy[i].Calls[j].ReturnData, c.ReturnData, "block %d", i)
-						}
-					}
-					require.Equal(t, common.Hash{31: sc.want}.Hex(), v3[len(v3)-1].Calls[0].ReturnData)
+					requireMatchingSimulateV1Results(t, results[false][name], results[true][name], sc.blocks, sc.want)
 				})
 			}
 		}
@@ -396,58 +411,39 @@ func TestSimulateV1RemovalOnAHistoricalBaseWithoutHeadStorage(t *testing.T) {
 		}
 	}
 	clearSlots := []byte{byte(vm.PUSH1), 0, byte(vm.PUSH1), 1, byte(vm.SSTORE), byte(vm.PUSH1), 0, byte(vm.PUSH1), 2, byte(vm.SSTORE), byte(vm.STOP)}
-	results := map[bool]map[string]SimulationResult{}
-	for _, v3 := range []bool{false, true} {
-		results[v3] = map[string]SimulationResult{}
-		for _, history := range []bool{false, true} {
-			func() {
-				defer statecfg.SetCommitmentV3(v3)()
-				if history {
-					statecfg.EnableHistoricalCommitment()
-				}
-				alloc := types.GenesisAlloc{
-					bank:     {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil)},
-					contract: {Nonce: 1, Balance: big.NewInt(1), Code: clearSlots, Storage: map[common.Hash]common.Hash{{31: 1}: {31: 1}, {31: 2}: {31: 2}}},
-				}
-				m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: chain.TestChainOsakaConfig, Alloc: alloc, GasLimit: 60_000_000}), execmoduletester.WithKey(bankKey))
-				require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, history) }))
-				signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
-				chainPack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
-					txn, err := types.SignTx(types.NewTransaction(b.TxNonce(bank), contract, uint256.NewInt(0), 100_000, uint256.NewInt(1_000_000_000), nil), *signer, bankKey)
-					require.NoError(t, err)
-					b.AddTx(txn)
-				})
-				require.NoError(t, err)
-				require.NoError(t, m.InsertChain(chainPack))
-				api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-				head, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{read(1)}}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
-				require.NoError(t, err)
-				require.Equal(t, common.Hash{}.Hex(), head[0].Calls[0].ReturnData, "the head block clears the storage")
-				for _, sc := range scenarios() {
-					name := fmt.Sprintf("%s/commitment_history_%t", sc.name, history)
-					result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: sc.blocks}, rpc.BlockNumberOrHashWithNumber(0))
-					require.NoError(t, err, "%s v3=%v", name, v3)
-					results[v3][name] = result
-				}
-			}()
+	results := runSimulateV1AcrossCommitments(t, func(v3, history bool) map[string]SimulationResult {
+		alloc := types.GenesisAlloc{
+			bank:     {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil)},
+			contract: {Nonce: 1, Balance: big.NewInt(1), Code: clearSlots, Storage: map[common.Hash]common.Hash{{31: 1}: {31: 1}, {31: 2}: {31: 2}}},
 		}
-	}
+		m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: chain.TestChainOsakaConfig, Alloc: alloc, GasLimit: 60_000_000}), execmoduletester.WithKey(bankKey))
+		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, history) }))
+		signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+		chainPack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+			txn, err := types.SignTx(types.NewTransaction(b.TxNonce(bank), contract, uint256.NewInt(0), 100_000, uint256.NewInt(1_000_000_000), nil), *signer, bankKey)
+			require.NoError(t, err)
+			b.AddTx(txn)
+		})
+		require.NoError(t, err)
+		require.NoError(t, m.InsertChain(chainPack))
+		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+		head, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{read(1)}}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+		require.NoError(t, err)
+		require.Equal(t, common.Hash{}.Hex(), head[0].Calls[0].ReturnData, "the head block clears the storage")
+		results := map[string]SimulationResult{}
+		for _, sc := range scenarios() {
+			name := fmt.Sprintf("%s/commitment_history_%t", sc.name, history)
+			result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: sc.blocks}, rpc.BlockNumberOrHashWithNumber(0))
+			require.NoError(t, err, "%s v3=%v", name, v3)
+			results[name] = result
+		}
+		return results
+	})
 	for _, sc := range scenarios() {
 		for _, history := range []bool{false, true} {
 			name := fmt.Sprintf("%s/commitment_history_%t", sc.name, history)
 			t.Run(name, func(t *testing.T) {
-				legacy, v3 := results[false][name], results[true][name]
-				require.Len(t, v3, len(sc.blocks))
-				for i := range legacy {
-					require.NotEqual(t, common.Hash{}, legacy[i].StateRoot, "block %d", i)
-					require.Equal(t, legacy[i].StateRoot, v3[i].StateRoot, "block %d", i)
-					for j, c := range v3[i].Calls {
-						require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(legacy[i].Calls[j].Status), "block %d: %v", i, legacy[i].Calls[j].Error)
-						require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(c.Status), "block %d: %v", i, c.Error)
-						require.Equal(t, legacy[i].Calls[j].ReturnData, c.ReturnData, "block %d", i)
-					}
-				}
-				require.Equal(t, common.Hash{31: sc.want}.Hex(), v3[len(v3)-1].Calls[0].ReturnData)
+				requireMatchingSimulateV1Results(t, results[false][name], results[true][name], sc.blocks, sc.want)
 			})
 		}
 	}
