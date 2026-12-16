@@ -40,6 +40,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.TxPoolTraceSendersFlag,
 	&utils.TxPoolCommitEveryFlag,
 	&utils.TxPoolQueuedDormancyFlag,
+	&utils.TxPoolNewPeerAnnouncementsFlag,
 	&PruneDistanceFlag,
 	&PruneBlocksDistanceFlag,
 	&PruneModeFlag,

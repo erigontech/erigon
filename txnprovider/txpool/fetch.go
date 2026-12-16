@@ -1326,6 +1326,11 @@ func (f *Fetch) receivePeerLoop(sentryClient sentryproto.SentryClient) {
 func (f *Fetch) receivePeer(sentryClient sentryproto.SentryClient) error {
 	streamCtx, cancel := context.WithCancel(f.ctx)
 	defer cancel()
+	defer func() {
+		if f.ctx.Err() == nil { // the stream is opened again
+			f.pool.PeerEventsEnded(sentryClient)
+		}
+	}()
 
 	stream, err := sentryClient.PeerEvents(streamCtx, &sentryproto.PeerEventsRequest{})
 	if err != nil {
@@ -1360,11 +1365,12 @@ func (f *Fetch) handleNewPeer(sentryClient sentryproto.SentryClient, req *sentry
 	}
 	switch req.EventId {
 	case sentryproto.PeerEvent_Connect:
-		f.pool.AddNewGoodPeer(req.PeerId)
+		f.pool.AddNewGoodPeer(sentryClient, req.PeerId)
 		f.requestedLock.Lock()
 		delete(f.disconnected, fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)})
 		f.requestedLock.Unlock()
 	case sentryproto.PeerEvent_Disconnect:
+		f.pool.PeerDisconnected(sentryClient, req.PeerId)
 		f.dropAlternate(fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)})
 	}
 	return nil

@@ -18,6 +18,7 @@ package txpool
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -98,7 +99,9 @@ type Pool interface {
 	Started() bool
 	GetRlp(tx kv.Tx, hash []byte) ([]byte, error)
 	GetBlobs(blobhashes []common.Hash) []PoolBlobBundle
-	AddNewGoodPeer(peerID PeerID)
+	AddNewGoodPeer(sentry sentryproto.SentryClient, peerID PeerID)
+	PeerDisconnected(sentry sentryproto.SentryClient, peerID PeerID)
+	PeerEventsEnded(sentry sentryproto.SentryClient)
 }
 
 var (
@@ -132,7 +135,7 @@ type TxPool struct {
 	_stateCache            kvcache.Cache
 	poolDB                 kv.RwDB
 	lock                   sync.Mutex
-	recentlyConnectedPeers *recentlyConnectedPeers // all txns will be propagated to this peers eventually, and clear list
+	recentlyConnectedPeers *recentlyConnectedPeers // peers waiting for the new-peer sync
 	senders                *sendersBatch
 	// Batching remote transactions reduces database transactions, peer notifications,
 	// and lock contention. A batch in progress still counts toward the queue limits
@@ -792,23 +795,100 @@ func readTxnRlp(tx kv.Tx, hash []byte, slot *TxnSlot, raw []byte) ([]byte, error
 	return buf.Bytes(), nil
 }
 
-func (p *TxPool) AppendAllAnnouncements(types []byte, sizes []uint32, hashes []byte) ([]byte, []uint32, []byte) {
+// announcementsForNewPeers returns the hashes of admitted pending txns, then base-fee txns, each best first, so pool junk
+// is offered last. A non-zero cfg.NewPeerAnnouncementsLimit caps their number. Queued and not yet validated txns are
+// skipped. A peer that connects after a txn was announced, and is not sent its hash here, may not get it from this node
+// at all. It returns false while the state view is stale, because a failed block update can leave the sub-pools out of
+// order.
+func (p *TxPool) announcementsForNewPeers() (types []byte, sizes []uint32, hashes []byte, ok bool) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
-	for hash, txn := range p.byHash {
-		types = append(types, txn.TxnSlot.TxType())
-		sizes = append(sizes, txn.TxnSlot.Size)
-		hashes = append(hashes, hash...)
+	return p.announcementsForNewPeersLocked()
+}
+
+func (p *TxPool) announcementsForNewPeersLocked() (types []byte, sizes []uint32, hashes []byte, ok bool) {
+	if p.stateViewStale {
+		return nil, nil, nil, false
 	}
-	for hash, txnSlot := range p.unprocessedRemoteByHash {
-		if txnSlot.TxType() == FrameTxnType {
-			continue
+	pending, baseFee := p.pending.best, p.baseFee.best
+	slots := len(pending.ms) + len(baseFee.ms)
+	if limit := p.cfg.NewPeerAnnouncementsLimit; limit != 0 {
+		slots = int(min(uint64(slots), limit))
+	}
+	bestPending := bestOfSlice(pending.ms, pending.pendingBaseFee, min(slots, len(pending.ms)))
+	bestBaseFee := bestOfHeap(baseFee.ms, baseFee.pendingBaseFee, slots-len(bestPending))
+	n := len(bestPending) + len(bestBaseFee)
+	types, sizes, hashes = make([]byte, 0, n), make([]uint32, 0, n), make([]byte, 0, n*len(common.Hash{}))
+	for _, txns := range [][]*metaTxn{bestPending, bestBaseFee} {
+		for _, txn := range txns {
+			types = append(types, txn.TxnSlot.TxType())
+			sizes = append(sizes, txn.TxnSlot.Size)
+			hashes = append(hashes, txn.TxnSlot.IDHash[:]...)
 		}
-		types = append(types, txnSlot.TxType())
-		sizes = append(sizes, txnSlot.Size)
-		hashes = append(hashes, hash...)
 	}
-	return types, sizes, hashes
+	return types, sizes, hashes, true
+}
+
+func compareBest(pendingBaseFee uint256.Int) func(a, b *metaTxn) int {
+	return func(a, b *metaTxn) int {
+		switch {
+		case a.better(b, pendingBaseFee):
+			return -1
+		case b.better(a, pendingBaseFee):
+			return 1
+		}
+		return 0
+	}
+}
+
+// bestOfSlice returns the n best txns, best first, without reordering txns. The pending best slice is
+// usually sorted already, so a copy is sorted only when it is not.
+func bestOfSlice(txns []*metaTxn, pendingBaseFee uint256.Int, n int) []*metaTxn {
+	if n == 0 {
+		return nil
+	}
+	cmp := compareBest(pendingBaseFee)
+	if !slices.IsSortedFunc(txns, cmp) {
+		txns = slices.Clone(txns)
+		slices.SortFunc(txns, cmp)
+	}
+	return txns[:n:n]
+}
+
+// bestOfHeap returns the n best txns of a best queue's heap, best first, without changing the heap. It pops
+// from a frontier that starts at the root and gains the children of each popped txn, so it costs O(n log n)
+// whatever the heap size. Sorting a copy is cheaper when all txns are wanted.
+func bestOfHeap(txns []*metaTxn, pendingBaseFee uint256.Int, n int) []*metaTxn {
+	if n == 0 || n == len(txns) {
+		return bestOfSlice(txns, pendingBaseFee, n)
+	}
+	best := make([]*metaTxn, 0, n)
+	frontier := &heapFrontier{ms: make([]*metaTxn, 1, n+1), pendingBaseFee: pendingBaseFee}
+	frontier.ms[0] = txns[0]
+	for len(best) < n {
+		mt := heap.Pop(frontier).(*metaTxn)
+		best = append(best, mt)
+		for child := 2*mt.bestIndex + 1; child <= 2*mt.bestIndex+2 && child < len(txns); child++ {
+			heap.Push(frontier, txns[child])
+		}
+	}
+	return best
+}
+
+// heapFrontier is a best-first heap that, unlike BestQueue, leaves metaTxn.bestIndex unchanged.
+type heapFrontier struct {
+	ms             []*metaTxn
+	pendingBaseFee uint256.Int
+}
+
+func (f *heapFrontier) Len() int           { return len(f.ms) }
+func (f *heapFrontier) Less(i, j int) bool { return f.ms[i].better(f.ms[j], f.pendingBaseFee) }
+func (f *heapFrontier) Swap(i, j int)      { f.ms[i], f.ms[j] = f.ms[j], f.ms[i] }
+func (f *heapFrontier) Push(x any)         { f.ms = append(f.ms, x.(*metaTxn)) }
+func (f *heapFrontier) Pop() any {
+	last := f.ms[len(f.ms)-1]
+	f.ms = f.ms[:len(f.ms)-1]
+	return last
 }
 
 func (p *TxPool) idHashKnown(tx kv.Tx, hash []byte, hashS string) (bool, error) {
@@ -952,8 +1032,21 @@ func (p *TxPool) IsLocal(idHash []byte) bool {
 	return p.isLocalLRU.Contains(hashS)
 }
 
-func (p *TxPool) AddNewGoodPeer(peerID PeerID) {
-	p.recentlyConnectedPeers.AddPeer(peerID)
+func (p *TxPool) AddNewGoodPeer(sentry sentryproto.SentryClient, peerID PeerID) {
+	if p.cfg.NoGossip {
+		return
+	}
+	p.recentlyConnectedPeers.AddPeer(sentry, peerID)
+}
+
+func (p *TxPool) PeerDisconnected(sentry sentryproto.SentryClient, peerID PeerID) {
+	p.recentlyConnectedPeers.RemovePeer(sentry, peerID)
+}
+
+// PeerEventsEnded drops the waiting peers of a sentry whose peer event stream ended: the next stream replays its
+// current connections, but not the disconnects in between.
+func (p *TxPool) PeerEventsEnded(sentry sentryproto.SentryClient) {
+	p.recentlyConnectedPeers.RemoveSentry(sentry)
 }
 
 func (p *TxPool) Started() bool {
@@ -3076,7 +3169,7 @@ func (p *TxPool) promoteSubPools(pendingBaseFee uint64, pendingBlobFee uint64, a
 // Run - does:
 // send pending byHash to p2p:
 //   - new byHash
-//   - all pooled byHash to recently connected peers
+//   - the best pending and base-fee byHash to recently connected peers
 //   - all local pooled byHash to random peers periodically
 //
 // promote/demote transactions
@@ -3270,24 +3363,36 @@ func (p *TxPool) Run(ctx context.Context) error {
 				p.p2pSender.AnnouncePooledTxns(remoteTxnTypes, remoteTxnSizes, remoteTxnHashes, remoteTxnsBroadcastMaxPeers*2)
 			}()
 		case <-syncToNewPeersEvery.C: // new peer
-			newPeers := p.recentlyConnectedPeers.GetAndClean()
-			if len(newPeers) == 0 {
-				continue
-			}
-			if p.cfg.NoGossip {
-				// avoid transaction gossiping for new peers
-				p.logger.Debug("[txpool] txn gossip disabled", "state", "sync new peers")
-				continue
-			}
-			t := time.Now()
-			var hashes Hashes
-			var types []byte
-			var sizes []uint32
-			types, sizes, hashes = p.AppendAllAnnouncements(types, sizes, hashes[:0])
-			go p.p2pSender.PropagatePooledTxnsToPeersList(newPeers, types, sizes, hashes)
-			propagateToNewPeerTimer.ObserveDuration(t)
+			p.syncNewPeers()
 		}
 	}
+}
+
+// syncNewPeers announces pooled txns to the peers connected since the last call. While the state view is stale,
+// it keeps the peers for the next call.
+func (p *TxPool) syncNewPeers() {
+	if p.recentlyConnectedPeers.Len() == 0 {
+		return
+	}
+	t := time.Now()
+	newPeers, types, sizes, hashes := p.takeNewPeers()
+	if len(newPeers) == 0 {
+		return
+	}
+	go p.p2pSender.PropagatePooledTxnsToPeersList(distinctPeerIDs(newPeers), types, sizes, hashes)
+	propagateToNewPeerTimer.ObserveDuration(t)
+}
+
+// takeNewPeers takes the waiting peers and their announcements under the pool lock that marks the state view stale,
+// so the peers taken get a usable state view and a peer listed after the state view turns stale keeps waiting.
+func (p *TxPool) takeNewPeers() (peers map[fetchPeer]struct{}, types []byte, sizes []uint32, hashes []byte) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	types, sizes, hashes, ok := p.announcementsForNewPeersLocked()
+	if !ok {
+		return nil, nil, nil, nil
+	}
+	return p.recentlyConnectedPeers.Take(), types, sizes, hashes
 }
 
 func (p *TxPool) flushNoFsync(ctx context.Context) (written uint64, err error) {
@@ -3544,6 +3649,12 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, coreTx kv.TemporalTx, cacheView kvcache.
 
 	if _, err := p.addTxns(cacheView, txns, cells, true); err != nil {
 		return err
+	}
+	// The announcements of restored txns are dropped, so let promote announce each one when it next enters pending.
+	for _, a := range txns {
+		if mt := p.byHash[string(a.txn.IDHash[:])]; mt != nil {
+			mt.announced = false
+		}
 	}
 
 	// Restore persisted dormancy state. On the first run after this feature was introduced

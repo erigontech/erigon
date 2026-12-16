@@ -1571,7 +1571,8 @@ func newAnnounceFetchTest(t *testing.T) *announceFetchTest {
 			}
 			return unknown, a.filterErr
 		}).AnyTimes()
-	pool.EXPECT().AddNewGoodPeer(gomock.Any()).AnyTimes()
+	pool.EXPECT().AddNewGoodPeer(gomock.Any(), gomock.Any()).AnyTimes()
+	pool.EXPECT().PeerDisconnected(gomock.Any(), gomock.Any()).AnyTimes()
 	pool.EXPECT().HeldOrQueuedIdHashes(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ kv.Tx, hashes Hashes) (Hashes, Hashes, error) {
 			if a.onFilter != nil {
@@ -2903,6 +2904,18 @@ func TestDisconnectedPeerLeavesTheAlternates(t *testing.T) {
 	require.NotContains(t, a.fetch.alternatesOf, fetchPeer{a.sentryClient, gone}, "a disconnected peer holds no alternate quota")
 	a.timeoutSweep()
 	require.Equal(t, [][64]byte{peerA, peerC}, a.requestedFrom, "the disconnected peer is not asked")
+}
+
+func TestDisconnectedPeerLeavesThePool(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	pool := NewMockPool(ctrl)
+	gone := [64]byte{0xb}
+	pool.EXPECT().PeerDisconnected(gomock.Any(), gomock.Any()).Do(func(_ sentryproto.SentryClient, peerID PeerID) {
+		require.Equal(t, gone, gointerfaces.ConvertH512ToHash(peerID))
+	}).Times(1)
+	fetch := NewFetch(t.Context(), nil, pool, nil, nil, *uint256.NewInt(1), log.New())
+	require.NoError(t, fetch.handleNewPeer(nil, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(gone), EventId: sentryproto.PeerEvent_Disconnect}))
 }
 
 func TestDisconnectedPeerIsNotKeptByALateAnnouncementOrFailedSend(t *testing.T) {
