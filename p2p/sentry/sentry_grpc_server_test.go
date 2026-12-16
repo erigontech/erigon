@@ -937,7 +937,7 @@ func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
 		peer, id := newTestPeerInfoWithEth(t)
 		rw := peer.rw.(*RLPReadWriter)
 		const (
-			burst    = 32
+			burst    = pooledTxRequestsBurst
 			requests = 4 * 12 // Each 100 KiB pool announcement can trigger 12 requests of up to 256 hashes.
 			interval = 100 * time.Millisecond
 		)
@@ -980,6 +980,33 @@ func TestRunPeer_PooledRequestsLetBlockRepliesThrough(t *testing.T) {
 		time.Sleep(interval)
 		synctest.Wait()
 		require.Empty(t, forwarded, "removing the peer cancels a deferred request")
+	})
+}
+
+func TestRunPeer_ServerShutdownCancelsQueuedPooledRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		peer, id := newTestPeerInfoWithEth(t)
+		rw := peer.rw.(*RLPReadWriter)
+		var forwarded int
+		go func() {
+			_ = runPeer(ctx, id, p2p.Cap{Name: eth.ProtocolName, Version: peer.EthProtocol()}, rw, peer,
+				func(sentryproto.MessageId, [64]byte, []byte) { forwarded++ },
+				func(sentryproto.MessageId) bool { return true }, log.Root())
+		}()
+
+		for range pooledTxRequestsBurst + 1 {
+			rw.readCh <- p2p.Msg{Code: eth.GetPooledTransactionsMsg}
+		}
+		synctest.Wait()
+		require.Equal(t, pooledTxRequestsBurst, forwarded)
+
+		// Keep ReadMsg blocked so only server shutdown can cancel the queued request.
+		cancel()
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, pooledTxRequestsBurst, forwarded, "the worker must drop the queued request on shutdown")
 	})
 }
 
