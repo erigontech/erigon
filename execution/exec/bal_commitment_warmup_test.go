@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
@@ -942,4 +943,19 @@ func TestBranchPrefetchStartsNoLeafReadAfterClose(t *testing.T) {
 			require.Equal(t, tc.stor, db.count(kv.StorageDomain, stor))
 		})
 	}
+}
+
+type absentValueTx struct{ kv.TemporalTx }
+
+func (absentValueTx) GetLatest(kv.Domain, []byte, kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	return nil, 0, nil
+}
+
+func TestBranchPrefetchLeafWithoutValue(t *testing.T) {
+	seen, err := lru.New[string, struct{}](16)
+	require.NoError(t, err)
+	c := &branchPrefetchContext{balCommitmentContext: &balCommitmentContext{tx: absentValueTx{}}, seen: seen}
+	acc := common.Address{19: 0x01}
+	stor := slices.Concat(acc[:], make([]byte, length.Hash))
+	require.NotPanics(t, func() { c.PrefetchLeaf(make([]byte, 64), acc[:], stor) })
 }
