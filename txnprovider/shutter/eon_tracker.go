@@ -30,11 +30,16 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/abi/bind"
+	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/txnprovider/shutter/internal/contracts"
 	"github.com/erigontech/erigon/txnprovider/shutter/shuttercfg"
 )
+
+var noActiveKeyperSetRevertData = hexutil.Encode(crypto.Keccak256([]byte("NoActiveKeyperSet()"))[:4])
 
 type EonTracker interface {
 	Run(ctx context.Context) error
@@ -173,9 +178,22 @@ func (et *KsmEonTracker) handleBlockEvent(blockEvent BlockEvent) error {
 	defer et.mu.Unlock()
 
 	blockNum := blockEvent.LatestBlockNum
+	if et.currentEon != nil && blockNum < et.currentEon.ActivationBlock {
+		var invalidated []Eon
+		et.recentEons.DescendLessOrEqual(*et.currentEon, func(eon Eon) bool {
+			if eon.ActivationBlock > blockNum {
+				invalidated = append(invalidated, eon)
+			}
+			return true
+		})
+		for _, eon := range invalidated {
+			et.recentEons.Delete(eon)
+		}
+		et.currentEon = nil
+	}
 	eon, ok, err := et.readEonAtNewBlockEvent(blockNum)
-	if errors.Is(err, bind.ErrNoCode) {
-		// A reset or unwind can precede deployment, invalidating all cached eons.
+	if errors.Is(err, bind.ErrNoCode) || isNoActiveKeyperSet(err) {
+		// A reset or unwind can precede deployment or the first keyper set activation.
 		et.currentEon = nil
 		et.recentEons.Clear(false)
 		et.lastCleanupBlockNum = 0
@@ -197,6 +215,11 @@ func (et *KsmEonTracker) handleBlockEvent(blockEvent BlockEvent) error {
 	et.recentEons.ReplaceOrInsert(eon)
 	et.maybeCleanup(blockNum)
 	return nil
+}
+
+func isNoActiveKeyperSet(err error) bool {
+	dataErr, ok := errors.AsType[rpc.DataError](err)
+	return ok && dataErr.ErrorData() == noActiveKeyperSetRevertData
 }
 
 func (et *KsmEonTracker) readEonAtNewBlockEvent(blockNum uint64) (_ Eon, _ bool, err error) {
