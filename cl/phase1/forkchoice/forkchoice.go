@@ -1089,11 +1089,14 @@ func (f *ForkChoiceStore) RandaoMix(blockRoot common.Hash, epoch uint64) (common
 			return common.Hash{}, false
 		}
 		headerEpoch := h.Slot / f.beaconCfg.SlotsPerEpoch
+		if root == blockRoot && (epoch > headerEpoch || headerEpoch-epoch >= f.beaconCfg.EpochsPerHistoricalVector) {
+			return common.Hash{}, false
+		}
 		// Deltas are valid only on top of a cached vector, so a walk that misses one returns false.
 		if mixes, ok := f.randaoMixesLists.Get(root); ok {
 			if !found {
 				index := min(epoch, headerEpoch) % f.beaconCfg.EpochsPerHistoricalVector
-				copy(candidate[:], mixes[index*length.Hash:(index+1)*length.Hash])
+				candidate = common.Hash(mixes[index*length.Hash:])
 			}
 			return candidate, true
 		}

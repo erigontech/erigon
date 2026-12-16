@@ -17,8 +17,10 @@
 package forkchoice
 
 import (
+	"math"
 	"testing"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
@@ -28,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 )
 
 type randaoChain struct {
@@ -41,7 +44,12 @@ func newRandaoChain(t *testing.T) *randaoChain {
 	cfg := clparams.MainnetBeaconConfig
 	clparams.ApplyMinimalPreset(&cfg)
 	graph := &getFinalizedExecutionHashForkGraph{headers: map[common.Hash]*cltypes.BeaconBlockHeader{}}
-	return &randaoChain{t: t, cfg: cfg, graph: graph, store: newRandaoStore(&cfg, graph)}
+	mixes, err := lru.New[common.Hash, []byte](allowedCachedStates)
+	require.NoError(t, err)
+	deltas, err := lru.New[common.Hash, randaoDelta](checkpointsPerCache)
+	require.NoError(t, err)
+	store := &ForkChoiceStore{beaconCfg: &cfg, forkGraph: graph, randaoMixesLists: mixes, randaoDeltas: deltas}
+	return &randaoChain{t: t, cfg: cfg, graph: graph, store: store}
 }
 
 func randaoRoot(slot uint64, tag byte) common.Hash {
@@ -139,7 +147,7 @@ func TestRandaoMixAvailabilityAtCacheBoundaries(t *testing.T) {
 	t.Run("base_evicted", func(t *testing.T) {
 		c := newRandaoChain(t)
 		r := c.case1()
-		c.pressureVectors(8, 1)
+		c.pressureVectors(allowedCachedStates, 1)
 		requireNoMix(t, c, r[87], 10)
 	})
 	t.Run("nine_vector_boundaries", func(t *testing.T) {
@@ -156,7 +164,7 @@ func TestRandaoMixAvailabilityAtCacheBoundaries(t *testing.T) {
 	t.Run("delta_evicted", func(t *testing.T) {
 		c := newRandaoChain(t)
 		r := c.case1()
-		c.pressureDeltas(1024, 1)
+		c.pressureDeltas(checkpointsPerCache, 1)
 		require.True(t, c.store.randaoMixesLists.Contains(r[80]))
 		requireNoMix(t, c, r[87], 10)
 	})
@@ -186,7 +194,7 @@ func TestRandaoMixAvailabilityAtCacheBoundaries(t *testing.T) {
 	t.Run("delta_recency", func(t *testing.T) {
 		c := newRandaoChain(t)
 		r := c.case1()
-		c.pressureDeltas(1017, 1)
+		c.pressureDeltas(checkpointsPerCache-7, 1)
 		requireMix(t, c, r[87], 10, deltaMix(87, 0))
 		c.pressureDeltas(7, 2)
 		requireMix(t, c, r[87], 10, deltaMix(87, 0))
@@ -196,12 +204,27 @@ func TestRandaoMixAvailabilityAtCacheBoundaries(t *testing.T) {
 		x := common.Hash{0xde, 0xad}
 		c.store.randaoDeltas.Add(x, randaoDelta{epoch: 10, delta: common.Hash{0xdd}})
 		r := c.case1()
-		c.pressureDeltas(1016, 1)
+		c.pressureDeltas(checkpointsPerCache-8, 1)
 		requireNoMix(t, c, x, 10)
 		c.pressureDeltas(1, 2)
 		require.False(t, c.store.randaoDeltas.Contains(x))
 		require.True(t, c.store.randaoDeltas.Contains(r[81]))
 		requireMix(t, c, r[87], 10, deltaMix(87, 0))
+	})
+}
+
+func TestRandaoMixOutsideStateRange(t *testing.T) {
+	t.Run("future_epoch", func(t *testing.T) {
+		c := newRandaoChain(t)
+		r := c.case1()
+		requireNoMix(t, c, r[87], 11)
+		requireNoMix(t, c, r[87], math.MaxUint64)
+	})
+	t.Run("epoch_before_vector_window", func(t *testing.T) {
+		c := newRandaoChain(t)
+		v := c.addVector(70*c.cfg.SlotsPerEpoch, common.Hash{})
+		requireNoMix(t, c, v, 6)
+		requireMix(t, c, v, 7, baseMix(7))
 	})
 }
 
@@ -235,6 +258,18 @@ func TestRandaoMixEmptyEpochKeepsPreviousMix(t *testing.T) {
 	})
 }
 
+func TestRandaoMixNearestDeltaWinsAcrossVectorWrap(t *testing.T) {
+	c := newRandaoChain(t)
+	r0 := c.addVector(0, common.Hash{})
+	r9 := c.addDelta(9, r0, 0)
+	r521 := c.addDelta(521, r9, 0)
+
+	requireMix(t, c, r521, 2, deltaMix(9, 0))
+	requireMix(t, c, r521, 64, deltaMix(9, 0))
+	requireMix(t, c, r521, 65, deltaMix(521, 0))
+	requireMix(t, c, r9, 1, deltaMix(9, 0))
+}
+
 func TestPreparedRandaoVectorDoesNotAliasState(t *testing.T) {
 	_, anchor, _ := tests.GetBellatrixRandom()
 	st, err := anchor.Copy()
@@ -244,7 +279,9 @@ func TestPreparedRandaoVectorDoesNotAliasState(t *testing.T) {
 	block := cltypes.NewBeaconBlock(cfg, st.Version())
 
 	prepared := preparePostState(st, block)
-	require.NotNil(t, prepared.randaoMixes)
+	size := int(cfg.EpochsPerHistoricalVector) * length.Hash
+	require.Equal(t, size, len(prepared.randaoMixes))
+	require.Equal(t, size, cap(prepared.randaoMixes))
 
 	epochIndex := int((st.Slot() / cfg.SlotsPerEpoch) % cfg.EpochsPerHistoricalVector)
 	want0, wantEpoch := preparedMix(prepared, 0), preparedMix(prepared, epochIndex)
@@ -265,6 +302,12 @@ func TestRandaoAnchorVectorDoesNotAliasState(t *testing.T) {
 	require.NoError(t, err)
 	store, err := NewForkChoiceStore(nil, anchor, nil, pool.OperationsPool{}, nil, nil, nil, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
 	require.NoError(t, err)
+	cached, ok := store.randaoMixesLists.Peek(root)
+	require.True(t, ok)
+	size := int(cfg.EpochsPerHistoricalVector) * length.Hash
+	require.Equal(t, size, len(cached))
+	require.Equal(t, size, cap(cached))
+	require.Equal(t, anchor.RandaoMixes().Bytes(), cached)
 
 	poison := common.Hash{0xff, 0xff, 0xff}
 	require.NoError(t, anchor.SetRandaoMixAt(0, poison))
@@ -272,4 +315,16 @@ func TestRandaoAnchorVectorDoesNotAliasState(t *testing.T) {
 
 	require.Equal(t, common.Hash{0x01}, cachedMix(store, root, 0))
 	require.Equal(t, common.Hash{0x02}, cachedMix(store, root, 1))
+}
+
+func cachedMix(store *ForkChoiceStore, root common.Hash, i int) common.Hash {
+	v, ok := store.randaoMixesLists.Peek(root)
+	if !ok {
+		panic("randao vector not cached")
+	}
+	return common.Hash(v[i*length.Hash : (i+1)*length.Hash])
+}
+
+func preparedMix(prepared *preparedPostState, i int) common.Hash {
+	return common.Hash(prepared.randaoMixes[i*length.Hash : (i+1)*length.Hash])
 }
