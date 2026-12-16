@@ -47,10 +47,8 @@ func BenchmarkPubkeyIndex2420k(b *testing.B) {
 	})
 
 	const lookups = 512
-	present := make([][48]byte, len(keys))
-	for i, j := range rng.Perm(len(keys)) {
-		present[i] = keys[j]
-	}
+	rng.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
+	present := keys
 	absent := make([][48]byte, 2*lookups)
 	for i := range absent {
 		absent[i] = randomPubkey(rng)

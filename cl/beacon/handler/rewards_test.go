@@ -242,16 +242,7 @@ func absentSyncCommittee() *solid.SyncCommittee {
 	return solid.NewSyncCommitteeFromParameters(slices.Repeat([]common.Bytes48{absent}, int(clparams.MainnetBeaconConfig.SyncCommitteeSize)), absent)
 }
 
-func syncCommitteeRewardsRequest(t *testing.T, h *ApiHandler, headRoot common.Hash) *httptest.ResponseRecorder {
-	t.Helper()
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/rewards/sync_committee/0x"+common.Bytes2Hex(headRoot[:]), strings.NewReader(""))
-	rec := httptest.NewRecorder()
-	h.mux.ServeHTTP(rec, req)
-	return rec
-}
-
-func setupSyncCommitteeRewards(t *testing.T, committee *solid.SyncCommittee) (*ApiHandler, common.Hash) {
-	t.Helper()
+func TestPostSyncCommitteeRewardsUnknownCommitteeKey(t *testing.T) {
 	db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	var err error
 	fcu.HeadVal, err = blocks[len(blocks)-1].Block.HashSSZ()
@@ -260,21 +251,16 @@ func setupSyncCommitteeRewards(t *testing.T, committee *solid.SyncCommittee) (*A
 	fcu.FinalizedSlotVal = math.MaxInt64
 	fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 99999999, Root: fcu.HeadVal}
 	fcu.JustifiedCheckpointVal = solid.Checkpoint{Epoch: fcu.HeadSlotVal / 32, Root: fcu.HeadVal}
-	if committee != nil {
-		tx, err := db.BeginRw(t.Context())
-		require.NoError(t, err)
-		defer tx.Rollback()
-		period := h.beaconChainCfg.RoundSlotToSyncCommitteePeriod(fcu.HeadSlotVal)
-		require.NoError(t, tx.Put(kv.CurrentSyncCommittee, base_encoding.Encode64ToBytes4(period), committee.Bytes()))
-		require.NoError(t, tx.Commit())
-	}
-	return h, fcu.HeadVal
-}
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	period := h.beaconChainCfg.RoundSlotToSyncCommitteePeriod(fcu.HeadSlotVal)
+	require.NoError(t, tx.Put(kv.CurrentSyncCommittee, base_encoding.Encode64ToBytes4(period), absentSyncCommittee().Bytes()))
+	require.NoError(t, tx.Commit())
 
-func TestPostSyncCommitteeRewardsUnknownCommitteeKey(t *testing.T) {
-	h, headRoot := setupSyncCommitteeRewards(t, absentSyncCommittee())
-
-	rec := syncCommitteeRewardsRequest(t, h, headRoot)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/rewards/sync_committee/0x"+common.Bytes2Hex(fcu.HeadVal[:]), strings.NewReader(""))
+	rec := httptest.NewRecorder()
+	h.mux.ServeHTTP(rec, req)
 
 	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 }

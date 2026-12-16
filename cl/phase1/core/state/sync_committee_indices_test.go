@@ -37,6 +37,14 @@ func syncCommitteeTestState(t *testing.T) *CachingBeaconState {
 	return stateWithValidators(t, indices...)
 }
 
+var syncCommitteeMembers = []uint64{5, 3, 3, 60, 0, 17, 42, 9}
+
+func reversedMembers() []uint64 {
+	reversed := slices.Clone(syncCommitteeMembers)
+	slices.Reverse(reversed)
+	return reversed
+}
+
 func syncCommitteeOf(aggregate common.Bytes48, members ...uint64) *solid.SyncCommittee {
 	keys := make([]common.Bytes48, len(members))
 	for i, member := range members {
@@ -51,17 +59,6 @@ func reversedCommittee(c *solid.SyncCommittee) *solid.SyncCommittee {
 	return solid.NewSyncCommitteeFromParameters(keys, c.AggregatePublicKey())
 }
 
-func wantSyncCommitteeIndices(t *testing.T, s *CachingBeaconState, c *solid.SyncCommittee) []uint64 {
-	t.Helper()
-	want := make([]uint64, c.CommitteeSize())
-	for i := range want {
-		index, ok := s.ValidatorIndexByPubkey(c.PublicKeyAt(i))
-		require.True(t, ok)
-		want[i] = index
-	}
-	return want
-}
-
 func requireCommitteeIndices(t *testing.T, s *CachingBeaconState, want []uint64) {
 	t.Helper()
 	got, err := s.CurrentSyncCommitteeIndices()
@@ -72,10 +69,10 @@ func requireCommitteeIndices(t *testing.T, s *CachingBeaconState, want []uint64)
 func TestCurrentSyncCommitteeIndicesReusedUntilCommitteeChanges(t *testing.T) {
 	s := syncCommitteeTestState(t)
 	aggregate := common.Bytes48{0xee}
-	c1 := syncCommitteeOf(aggregate, 5, 3, 3, 60, 0, 17, 42, 9)
+	c1 := syncCommitteeOf(aggregate, syncCommitteeMembers...)
 	c1r := reversedCommittee(c1)
 	require.NoError(t, s.SetCurrentSyncCommittee(c1))
-	requireCommitteeIndices(t, s, wantSyncCommitteeIndices(t, s, c1))
+	requireCommitteeIndices(t, s, syncCommitteeMembers)
 
 	c, err := s.Copy()
 	require.NoError(t, err)
@@ -83,29 +80,31 @@ func TestCurrentSyncCommitteeIndicesReusedUntilCommitteeChanges(t *testing.T) {
 	c.publicKeyIndices.base, c.publicKeyIndices.delta = nil, nil
 	got, err := c.CurrentSyncCommitteeIndices()
 	require.NoError(t, err)
-	require.Equal(t, wantSyncCommitteeIndices(t, s, c1), got)
+	require.Equal(t, syncCommitteeMembers, got)
 
 	c.publicKeyIndices.base, c.publicKeyIndices.delta = idx.base, idx.delta
 	require.NoError(t, c.SetCurrentSyncCommittee(c1r))
-	requireCommitteeIndices(t, c, wantSyncCommitteeIndices(t, c, c1r))
+	requireCommitteeIndices(t, c, reversedMembers())
 
-	requireCommitteeIndices(t, s, wantSyncCommitteeIndices(t, s, c1))
+	requireCommitteeIndices(t, s, syncCommitteeMembers)
 }
 
 func TestCurrentSyncCommitteeIndicesFollowRegistryReplacement(t *testing.T) {
 	s := syncCommitteeTestState(t)
-	c1 := syncCommitteeOf(common.Bytes48{0xee}, 5, 3, 3, 60, 0, 17, 42, 9)
+	c1 := syncCommitteeOf(common.Bytes48{0xee}, syncCommitteeMembers...)
 	require.NoError(t, s.SetCurrentSyncCommittee(c1))
-	requireCommitteeIndices(t, s, wantSyncCommitteeIndices(t, s, c1))
+	requireCommitteeIndices(t, s, syncCommitteeMembers)
 
 	reversed := make([]uint64, 64)
 	for i := range reversed {
 		reversed[i] = uint64(63 - i)
 	}
 	s.SetValidators(validatorSet(reversed...))
-	got := wantSyncCommitteeIndices(t, s, c1)
-	require.Equal(t, uint64(58), got[0])
-	requireCommitteeIndices(t, s, got)
+	want := make([]uint64, len(syncCommitteeMembers))
+	for i, member := range syncCommitteeMembers {
+		want[i] = 63 - member
+	}
+	requireCommitteeIndices(t, s, want)
 
 	s.SetValidatorAtIndex(60, activeValidatorWithIndex(99))
 	_, err := s.CurrentSyncCommitteeIndices()
@@ -114,7 +113,7 @@ func TestCurrentSyncCommitteeIndicesFollowRegistryReplacement(t *testing.T) {
 
 func TestCurrentSyncCommitteeIndicesUnknownKey(t *testing.T) {
 	s := syncCommitteeTestState(t)
-	c1 := syncCommitteeOf(common.Bytes48{0xee}, 5, 3, 3, 60, 0, 17, 42, 9)
+	c1 := syncCommitteeOf(common.Bytes48{0xee}, syncCommitteeMembers...)
 	unknown := activeValidatorWithIndex(99).PublicKey()
 	members := c1.GetCommittee()
 	members[3] = unknown
@@ -125,17 +124,17 @@ func TestCurrentSyncCommitteeIndicesUnknownKey(t *testing.T) {
 		require.EqualError(t, err, want)
 	}
 	require.NoError(t, s.SetCurrentSyncCommittee(c1))
-	requireCommitteeIndices(t, s, wantSyncCommitteeIndices(t, s, c1))
+	requireCommitteeIndices(t, s, syncCommitteeMembers)
 }
 
 func TestCurrentSyncCommitteeIndicesConcurrentCopies(t *testing.T) {
 	s := syncCommitteeTestState(t)
 	aggregate := common.Bytes48{0xee}
-	c1 := syncCommitteeOf(aggregate, 5, 3, 3, 60, 0, 17, 42, 9)
+	c1 := syncCommitteeOf(aggregate, syncCommitteeMembers...)
 	c1r := reversedCommittee(c1)
 	require.NoError(t, s.SetCurrentSyncCommittee(c1))
-	wantC1 := wantSyncCommitteeIndices(t, s, c1)
-	wantC1r := wantSyncCommitteeIndices(t, s, c1r)
+	wantC1 := syncCommitteeMembers
+	wantC1r := reversedMembers()
 	requireCommitteeIndices(t, s, wantC1)
 	copies := make([]*CachingBeaconState, 8)
 	for i := range copies {
@@ -145,16 +144,16 @@ func TestCurrentSyncCommitteeIndicesConcurrentCopies(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	failures := make(chan string, 9)
 	run := func(target *CachingBeaconState, want []uint64) {
-		defer wg.Done()
-		for range 100 {
-			got, err := target.CurrentSyncCommitteeIndices()
-			if err != nil || !slices.Equal(got, want) {
-				failures <- fmt.Sprintf("got %v, err %v, want %v", got, err, want)
-				return
+		wg.Go(func() {
+			for range 100 {
+				got, err := target.CurrentSyncCommitteeIndices()
+				if err != nil || !slices.Equal(got, want) {
+					t.Errorf("got %v, err %v, want %v", got, err, want)
+					return
+				}
 			}
-		}
+		})
 	}
 	for i, c := range copies {
 		want := wantC1
@@ -162,54 +161,44 @@ func TestCurrentSyncCommitteeIndicesConcurrentCopies(t *testing.T) {
 			require.NoError(t, c.SetCurrentSyncCommittee(c1r.Copy()))
 			want = wantC1r
 		}
-		wg.Add(1)
-		go run(c, want)
+		run(c, want)
 	}
-	wg.Add(1)
-	go run(s, wantC1)
+	run(s, wantC1)
 	wg.Wait()
-	close(failures)
-	for failure := range failures {
-		t.Error(failure)
-	}
 }
 
 func TestCurrentSyncCommitteeIndicesDuplicateAppend(t *testing.T) {
 	s := syncCommitteeTestState(t)
-	c1 := syncCommitteeOf(common.Bytes48{0xee}, 5, 3, 3, 60, 0, 17, 42, 9)
+	c1 := syncCommitteeOf(common.Bytes48{0xee}, syncCommitteeMembers...)
 	require.NoError(t, s.SetCurrentSyncCommittee(c1))
-	requireCommitteeIndices(t, s, wantSyncCommitteeIndices(t, s, c1))
+	requireCommitteeIndices(t, s, syncCommitteeMembers)
 
 	require.NoError(t, s.AddValidator(activeValidatorWithIndex(3), 32_000_000_000))
-	want := wantSyncCommitteeIndices(t, s, c1)
-	require.Equal(t, []uint64{5, 64, 64, 60, 0, 17, 42, 9}, want)
-	requireCommitteeIndices(t, s, want)
+	requireCommitteeIndices(t, s, []uint64{5, 64, 64, 60, 0, 17, 42, 9})
 }
 
 func TestCurrentSyncCommitteeIndicesSamePrefixMember(t *testing.T) {
 	s := syncCommitteeTestState(t)
 	require.NoError(t, s.AddValidator(collidingValidator(5, 1), 32_000_000_000))
 	aggregate := common.Bytes48{0xee}
-	c1 := syncCommitteeOf(aggregate, 5, 3, 3, 60, 0, 17, 42, 9)
+	c1 := syncCommitteeOf(aggregate, syncCommitteeMembers...)
 	require.NoError(t, s.SetCurrentSyncCommittee(c1))
-	requireCommitteeIndices(t, s, wantSyncCommitteeIndices(t, s, c1))
+	requireCommitteeIndices(t, s, syncCommitteeMembers)
 
 	members := c1.GetCommittee()
 	members[0] = collidingValidator(5, 1).PublicKey()
 	c2 := solid.NewSyncCommitteeFromParameters(members, aggregate)
 	require.NoError(t, s.SetCurrentSyncCommittee(c2))
-	want := wantSyncCommitteeIndices(t, s, c2)
-	require.Equal(t, uint64(64), want[0])
-	requireCommitteeIndices(t, s, want)
+	requireCommitteeIndices(t, s, []uint64{64, 3, 3, 60, 0, 17, 42, 9})
 }
 
 func TestCurrentSyncCommitteeIndicesInPlaceCommitteeMutation(t *testing.T) {
 	s := syncCommitteeTestState(t)
-	c1 := syncCommitteeOf(common.Bytes48{0xee}, 5, 3, 3, 60, 0, 17, 42, 9)
+	c1 := syncCommitteeOf(common.Bytes48{0xee}, syncCommitteeMembers...)
 	c1r := reversedCommittee(c1)
 	require.NoError(t, s.SetCurrentSyncCommittee(c1))
-	requireCommitteeIndices(t, s, wantSyncCommitteeIndices(t, s, c1))
+	requireCommitteeIndices(t, s, syncCommitteeMembers)
 
 	s.CurrentSyncCommittee().SetCommittee(c1r.GetCommittee())
-	requireCommitteeIndices(t, s, wantSyncCommitteeIndices(t, s, c1r))
+	requireCommitteeIndices(t, s, reversedMembers())
 }

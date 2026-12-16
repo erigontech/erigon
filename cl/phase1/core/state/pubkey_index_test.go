@@ -21,7 +21,6 @@ import (
 	"math"
 	"math/rand"
 	randv2 "math/rand/v2"
-	"slices"
 	"sync"
 	"testing"
 
@@ -495,11 +494,6 @@ func TestPubkeyIndexDeltaKeyCollidingWithBase(t *testing.T) {
 	requireIndex(t, beaconState, a, 0)
 	requireIndex(t, beaconState, b, 1)
 
-	copied, err := beaconState.Copy()
-	require.NoError(t, err)
-	requireIndex(t, copied, a, 0)
-	requireIndex(t, copied, b, 1)
-
 	into := New(beaconState.BeaconConfig())
 	require.NoError(t, beaconState.CopyInto(into))
 	requireIndex(t, into, a, 0)
@@ -581,14 +575,11 @@ func FuzzPubkeyIndexMatchesRegistry(f *testing.F) {
 			selector := next() % 16
 			return fuzzKey(selector/4, selector%4)
 		}
-		baseKeys := make([][48]byte, baseLength)
-		for i := range baseKeys {
-			baseKeys[i] = selected()
+		keys := make([][48]byte, max(baseLength, stateLength))
+		for i := range keys {
+			keys[i] = selected()
 		}
-		registry := slices.Clone(baseKeys[:min(baseLength, stateLength)])
-		for len(registry) < stateLength {
-			registry = append(registry, selected())
-		}
+		baseKeys, registry := keys[:baseLength], keys[:stateLength]
 		beaconState := New(&clparams.MainnetBeaconConfig)
 		beaconState.SetValidators(validatorSetOfKeys(registry))
 		beaconState.publicKeyIndices = pubkeyIndexFromBase(newPubkeyIndex(validatorSetOfKeys(baseKeys)), beaconState.ValidatorSet())
@@ -681,11 +672,7 @@ func TestPubkeyIndexBaseKeepsFullKeysOnlyForSharedPrefixes(t *testing.T) {
 	require.Len(t, duplicated.collided, 1)
 	require.True(t, duplicated.duplicates)
 
-	distinct := make([]solid.Validator, 0, 8)
-	for index := uint64(1); index <= 8; index++ {
-		distinct = append(distinct, activeValidatorWithIndex(index))
-	}
-	require.Nil(t, newPubkeyIndex(validatorSetOf(distinct...)).base.collided)
+	require.Nil(t, newPubkeyIndex(validatorSet(1, 2, 3, 4, 5, 6, 7, 8)).base.collided)
 
 	byteSeven := activeValidatorWithIndex(1)
 	key := byteSeven.PublicKey()
