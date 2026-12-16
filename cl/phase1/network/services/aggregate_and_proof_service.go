@@ -100,30 +100,31 @@ func (s *seenAggregators) expired(epoch uint64) bool {
 	return s.maxEpoch >= s.epochs && epoch <= s.maxEpoch-s.epochs
 }
 
-func (s *seenAggregators) lookup(key seenAggregateIndex, data seenAggregateData, bits []byte, immediate bool, aggregateRoot common.Hash) (common.Hash, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *seenAggregators) checkLocked(key seenAggregateIndex, data seenAggregateData, bits []byte, immediate bool, aggregateRoot common.Hash) error {
 	if root, ok := s.byEpoch[key.epoch].roots[key.index]; ok {
-		return root, seenAggregatorError(immediate, root, aggregateRoot)
+		return seenAggregatorError(immediate, root, aggregateRoot)
 	}
 	if s.coveredLocked(key.epoch, data, bits) {
-		return common.Hash{}, fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateAlreadyCovered)
+		return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateAlreadyCovered)
 	}
-	return common.Hash{}, nil
+	return nil
+}
+
+func (s *seenAggregators) lookup(key seenAggregateIndex, data seenAggregateData, bits []byte, immediate bool, aggregateRoot common.Hash) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.checkLocked(key, data, bits, immediate, aggregateRoot)
 }
 
 // add records the root and bits unless the epoch expired, the aggregator already has one for it or recorded bits cover them.
-func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash, data seenAggregateData, bits []byte, immediate bool) (common.Hash, error) {
+func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash, data seenAggregateData, bits []byte, immediate bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.expired(key.epoch) {
-		return common.Hash{}, seenAggregatorError(immediate, common.Hash{}, root)
+		return seenAggregatorError(immediate, common.Hash{}, root)
 	}
-	if seen, ok := s.byEpoch[key.epoch].roots[key.index]; ok {
-		return seen, seenAggregatorError(immediate, seen, root)
-	}
-	if s.coveredLocked(key.epoch, data, bits) {
-		return common.Hash{}, fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateAlreadyCovered)
+	if err := s.checkLocked(key, data, bits, immediate, root); err != nil {
+		return err
 	}
 	if key.epoch > s.maxEpoch {
 		s.maxEpoch = key.epoch
@@ -140,7 +141,7 @@ func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash, data see
 	}
 	entry.roots[key.index] = root
 	entry.bits[data] = append(entry.bits[data], bytes.Clone(bits))
-	return root, nil
+	return nil
 }
 
 type aggregateAndProofServiceImpl struct {
@@ -226,7 +227,7 @@ func (a *aggregateAndProofServiceImpl) checkSeenAggregator(aggregateAndProof *Si
 		}
 		aggregateRoot = root
 	}
-	_, err := a.seenAggreatorIndexes.lookup(seenIndex, data, bits, aggregateAndProof.ImmediateProcess, aggregateRoot)
+	err := a.seenAggreatorIndexes.lookup(seenIndex, data, bits, aggregateAndProof.ImmediateProcess, aggregateRoot)
 	return seenIndex, aggregateRoot, err
 }
 
@@ -479,8 +480,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		}
 	}
 	aggregateVerificationData.Claim = func() error {
-		_, err := a.seenAggreatorIndexes.add(seenIndex, aggregateRoot, seenData, bits, aggregateAndProof.ImmediateProcess)
-		return err
+		return a.seenAggreatorIndexes.add(seenIndex, aggregateRoot, seenData, bits, aggregateAndProof.ImmediateProcess)
 	}
 	// for this specific request, collect data for potential peer banning or gossip publishing
 	aggregateVerificationData.SendingPeer = aggregateAndProof.Receiver
