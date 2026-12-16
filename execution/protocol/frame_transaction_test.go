@@ -203,7 +203,7 @@ func TestDefaultSetDelegate(t *testing.T) {
 			if tc.wrongHash {
 				message[0] ^= 1
 			}
-			ctx.RecordClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(tx.SenderAddress[:]), Message: message})
+			ctx.RecordClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: tx.SenderAddress.Hash(), Message: message})
 			out, left, err := evm.ExecuteTransactionFrame()
 			require.ErrorIs(t, err, tc.wantErr)
 			require.Empty(t, out)
@@ -257,7 +257,7 @@ func TestDefaultSetDelegateDispatch(t *testing.T) {
 			evm.FrameContext = ctx
 			ctx.SenderApproved = true
 			for _, account := range []common.Address{tx.SenderAddress, other} {
-				ctx.RecordClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(account[:]), Message: ctx.SigningHash()})
+				ctx.RecordClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: account.Hash(), Message: ctx.SigningHash()})
 			}
 			_, _, err := evm.ExecuteTransactionFrame()
 			require.NoError(t, err, "the frame runs the target's code, or empty code")

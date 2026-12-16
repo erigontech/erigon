@@ -239,7 +239,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			evm.captureEnd(0, CALL, caller, target, remaining, mdgas.MdGasUsage{}, nil, err)
 			return nil, left, err
 		}
-		delegated, ok, err := evm.intraBlockState.GetDelegatedDesignation(target, true)
+		delegated, ok, err := evm.CallDelegation(target)
 		if err != nil {
 			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}

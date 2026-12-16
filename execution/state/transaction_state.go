@@ -1504,9 +1504,7 @@ func (ts *TransactionState) CommitPendingDelegations() error {
 		return nil
 	}
 	authorities := make([]accounts.Address, 0, len(j.pendingDelegations))
-	for authority := range j.pendingDelegations {
-		authorities = append(authorities, authority)
-	}
+	authorities = slices.AppendSeq(authorities, maps.Keys(j.pendingDelegations))
 	slices.SortFunc(authorities, accounts.Address.Cmp)
 	for _, authority := range authorities {
 		delegate := j.pendingDelegations[authority]
