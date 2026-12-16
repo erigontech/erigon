@@ -1176,20 +1176,34 @@ func TestFramePoolUnavailableSimulationChecksAccountNonce(t *testing.T) {
 func TestFramePoolSenderInfoErrorIsolated(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	frameSender := common.Address{2}
+	pooled := framePoolSlot(t, frameSender, 1, 2)
+	var initial TxnSlots
+	initial.Append(pooled, frameSender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, initial)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	// Publish the bad record directly so admission reads it before a block update refreshes the sender.
 	change := newBlockChangeForAccounts(common.Hash{1}, 0, frameSender, sender)
 	change.ChangeBatch[0].Changes[0].Data = []byte{0, 0, 0} // Truncated account record.
-	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	pool.ethBackend.(*frameValidationBackend).err = status.Error(codes.Unavailable, "backend unavailable")
+	pool._stateCache.OnNewBlock(change)
+	backend := pool.ethBackend.(*frameValidationBackend)
+	backend.err = status.Error(codes.Unavailable, "backend unavailable")
 
-	frame := framePoolSlot(t, frameSender, 1, 2)
+	conflict := framePoolSlotWithNonce(t, frameSender, 1, 1, 2)
+	replacement := framePoolSlot(t, frameSender, 2, 4)
 	ordinary := newTestSenderTxnSlot(t, sender, 0)
 	var txns TxnSlots
-	txns.Append(frame, frameSender[:], true)
+	txns.Append(conflict, frameSender[:], true)
+	txns.Append(replacement, frameSender[:], true)
 	txns.Append(ordinary, sender[:], true)
-	reasons, err := pool.AddLocalTxns(ctx, txns)
+	reasons, err = pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrGetSenderInfo, txpoolcfg.Success}, reasons)
-	require.Equal(t, txpoolcfg.NotSet, pool.KnownTxnReason(frame.IDHash[:]))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrGetSenderInfo, txpoolcfg.ErrGetSenderInfo, txpoolcfg.Success}, reasons)
+	require.Equal(t, []common.Hash{pooled.IDHash, replacement.IDHash}, backend.calls, "only the conflicting nonce skips simulation")
+	require.Equal(t, txpoolcfg.NotSet, pool.KnownTxnReason(conflict.IDHash[:]))
+	require.Equal(t, txpoolcfg.NotSet, pool.KnownTxnReason(replacement.IDHash[:]))
+	require.Contains(t, pool.byHash, string(pooled.IDHash[:]))
 	require.Contains(t, pool.byHash, string(ordinary.IDHash[:]))
 }
 
