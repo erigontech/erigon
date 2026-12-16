@@ -699,35 +699,6 @@ func TestBlobPoolLimitsCheckedBeforeKZG(t *testing.T) {
 	}
 }
 
-func TestPooledBlobProofFormatAfterOsaka(t *testing.T) {
-	ctx := t.Context()
-	pool := seedBlobKZGTestPool(t, ctx)
-	require.NoError(t, pool.start(ctx))
-	blob := makeBlobSlot(0x51, false)
-	var txns TxnSlots
-	sender := common.Address{1}
-	txns.Append(&blob, sender[:], false)
-	reasons, err := pool.addNewTxns(ctx, txns, nil)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-
-	// The copy can match the pooled legacy sidecar during preparation, then
-	// reach admission after the network has switched to cell proofs.
-	onAdmissionView(pool, func() { pool.osakaTime = common.NewUint64(0) })
-	reasons, err = pool.addNewTxns(ctx, txns, nil)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt}, reasons)
-
-	// A pooled copy's bad proof still counts when its fee is below the remote minimum.
-	pool.cfg.MinFeeCap = blob.GetFeeCap().Uint64() + 1
-	next := encodeRemoteTxn(t, newTestTxnSlot(1, 0, 300_000, 300_000, 100_000))
-	txns.Append(next, sender[:], false)
-	pool.AddRemoteTxns(ctx, txns, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
-	reasons, err = pool.processRemoteBatch(ctx)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons)
-}
-
 func TestQueuedBlobProofAfterLocalAdmission(t *testing.T) {
 	for _, tc := range []struct {
 		name               string

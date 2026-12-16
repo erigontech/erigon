@@ -1879,10 +1879,9 @@ func (p *TxPool) recoverAuthorizations(tx *TxnSlot) {
 }
 
 var (
-	errStateViewStale         = errors.New("pool state recovery pending")
-	errPoolNotReady           = errors.New("transaction pool is not ready; retry later")
-	errPreparationRequired    = errors.New("transaction became eligible for preparation")
-	errBlobProofFormatChanged = errors.New("blob proof format changed during admission")
+	errStateViewStale      = errors.New("pool state recovery pending")
+	errPoolNotReady        = errors.New("transaction pool is not ready; retry later")
+	errPreparationRequired = errors.New("transaction became eligible for preparation")
 )
 
 func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kvcache.CacheView) error) error {
@@ -1944,7 +1943,6 @@ type admissionBatch struct {
 	hasFrames            bool
 	needsInitialPrecheck bool // stays fixed as individual inputs clear needsPreparation
 	cellsByHash          blobCells
-	legacyBlobProofs     bool // the batch started under the pre-Osaka proof rules
 }
 
 // Any supplied sources must follow input order so a bad sidecar is attributed to the correct peer.
@@ -1994,7 +1992,6 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 		return admissionBatch{}, err
 	}
 	batch := newAdmissionBatch(txns, sources)
-	batch.legacyBlobProofs = batch.cellsByHash != nil && !p.isOsaka()
 	if !batch.needsInitialPrecheck {
 		return batch, nil
 	}
@@ -2085,8 +2082,8 @@ func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, vi
 }
 
 // prepareCandidates recovers SetCode signers and verifies sidecars outside the
-// pool lock, at most once per input under the same proof rules. With a stable
-// state view, each retry finishes or skips that work for at least one more input.
+// pool lock at most once per input. With a stable state view, each retry
+// finishes or skips that work for at least one more input.
 func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cells blobCells) error {
 	var offenders kzgOffenders
 	var needsNewPlan bool
@@ -2135,6 +2132,7 @@ type kzgOffenders struct {
 }
 
 func (o *kzgOffenders) skip(source remoteSource) bool {
+	// Avoid building a 64-byte peer key for every remote input when no proof has failed.
 	return o.allRemote || (len(o.peers) != 0 && source.peerID != nil && slices.Contains(o.peers, source.peerKey()))
 }
 
@@ -2396,9 +2394,6 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 			if err := p.validateTxns(&batch, cacheView); err != nil {
 				return err
 			}
-			if batch.legacyBlobProofs && p.isOsaka() {
-				return errBlobProofFormatChanged
-			}
 			if len(sources) != 0 {
 				p.kickKZGOffenders(ctx, batch.txns)
 			}
@@ -2411,11 +2406,6 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 			return nil
 		})
 		switch {
-		case errors.Is(err, errBlobProofFormatChanged):
-			// Osaka changes the proof format for every blob transaction. Recheck
-			// the whole batch because peer skips and sender penalties can change too.
-			batch = newAdmissionBatch(newTxns, sources)
-			needFrameSimulation = batch.hasFrames
 		case errors.Is(err, errPreparationRequired):
 			if err := p.prepareCandidates(ctx, batch.txns, batch.cellsByHash); err != nil {
 				return nil, err
