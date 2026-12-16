@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -51,6 +52,7 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
+	v3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/commitmenttest"
 )
@@ -2962,4 +2964,167 @@ func TestSharedDomain_InMemStorageWipesKeepTheirContract(t *testing.T) {
 	t.Run("no flush before the first wipe", func(t *testing.T) {
 		require.Error(t, newWiping(t).Flush(t.Context(), rwTx))
 	})
+}
+
+type storageBranchReads struct {
+	commitmentdb.StateReader
+	prefix []byte
+	reads  *int
+}
+
+func (r storageBranchReads) Read(d kv.Domain, plainKey []byte, stepSize uint64) ([]byte, kv.Step, error) {
+	if d == kv.CommitmentDomain && bytes.HasPrefix(plainKey, r.prefix) {
+		*r.reads++
+	}
+	return r.StateReader.Read(d, plainKey, stepSize)
+}
+
+func (r storageBranchReads) Clone(tx kv.TemporalTx) commitmentdb.StateReader {
+	return storageBranchReads{r.StateReader.Clone(tx), r.prefix, r.reads}
+}
+
+func (r storageBranchReads) CloneForWorker(ctx context.Context, tx kv.TemporalTx) commitmentdb.StateReader {
+	return storageBranchReads{r.StateReader.CloneForWorker(ctx, tx), r.prefix, r.reads}
+}
+
+func wipeTestDomains(t *testing.T) (kv.TemporalRwTx, func() *execctx.SharedDomains) {
+	t.Helper()
+	db := newTestDb(t, 100)
+	rwTx, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(rwTx.Rollback)
+	for bn := uint64(0); bn <= 5; bn++ {
+		require.NoError(t, rawdbv3.TxNums.Append(rwTx, bn, bn))
+	}
+	return rwTx, func() *execctx.SharedDomains {
+		domains, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+		require.NoError(t, err)
+		t.Cleanup(domains.Close)
+		return domains
+	}
+}
+
+func storageRoot(t *testing.T, addr common.Address, acc []byte, slots map[common.Hash][]byte) []byte {
+	t.Helper()
+	rwTx, newDomains := wipeTestDomains(t)
+	domains := newDomains()
+	require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, addr[:], acc, 1, nil))
+	for slot, v := range slots {
+		require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, composite(addr[:], slot[:]), v, 1, nil))
+	}
+	root, err := domains.ComputeCommitment(t.Context(), rwTx, true, 1, 1, "", nil)
+	require.NoError(t, err)
+	return root
+}
+
+func TestSharedDomain_InMemStorageWipeReadsNoStoredBranches(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	addr := common.HexToAddress("0x0000000000000000000000000000000000000005")
+	acc := accounts.SerialiseV3(&accounts.Account{Nonce: 1, Balance: *uint256.NewInt(100)})
+
+	rwTx, newDomains := wipeTestDomains(t)
+	base := newDomains()
+	require.NoError(t, base.DomainPut(kv.AccountsDomain, rwTx, addr[:], acc, 1, nil))
+	for i := range 1000 {
+		slot := common.Hash{30: byte(i >> 8), 31: byte(i)}
+		require.NoError(t, base.DomainPut(kv.StorageDomain, rwTx, composite(addr[:], slot[:]), []byte{1}, 1, nil))
+	}
+	_, err := base.ComputeCommitment(t.Context(), rwTx, true, 1, 1, "", nil)
+	require.NoError(t, err)
+	require.NoError(t, base.Flush(t.Context(), rwTx))
+	base.Close()
+
+	domains := newDomains()
+	require.NoError(t, domains.EnableInMemStorageWipes())
+	reads := 0
+	domains.GetCommitmentContext().SetStateReader(storageBranchReads{
+		StateReader: commitmentdb.NewLatestStateReader(rwTx, domains, commitmentdb.LatestStateReaderOptions{}),
+		prefix:      v3.StorageNodeKey(crypto.Keccak256Hash(addr[:]), nil, nil)[:1+length.Hash],
+		reads:       &reads,
+	})
+	require.NoError(t, domains.DomainDelPrefix(kv.StorageDomain, rwTx, addr[:], 2))
+	root, err := domains.ComputeCommitment(t.Context(), rwTx, false, 2, 2, "", nil)
+	require.NoError(t, err)
+	require.LessOrEqual(t, reads, 1, "storage branch records read for a wiped account")
+	require.Equal(t, storageRoot(t, addr, acc, nil), root)
+}
+
+func TestSharedDomain_InMemStorageWipeAfterADeferredCommitment(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	addr := common.HexToAddress("0x0000000000000000000000000000000000000005")
+	acc := accounts.SerialiseV3(&accounts.Account{Nonce: 1, Balance: *uint256.NewInt(100)})
+
+	rwTx, newDomains := wipeTestDomains(t)
+	base := newDomains()
+	require.NoError(t, base.DomainPut(kv.AccountsDomain, rwTx, addr[:], acc, 1, nil))
+	for i := range 1000 {
+		slot := common.Hash{30: byte(i >> 8), 31: byte(i)}
+		require.NoError(t, base.DomainPut(kv.StorageDomain, rwTx, composite(addr[:], slot[:]), []byte{1}, 1, nil))
+	}
+	_, err := base.ComputeCommitment(t.Context(), rwTx, true, 1, 1, "", nil)
+	require.NoError(t, err)
+	require.NoError(t, base.Flush(t.Context(), rwTx))
+	base.Close()
+
+	domains := newDomains()
+	require.NoError(t, domains.EnableInMemStorageWipes())
+	domains.SetDeferCommitmentUpdates(true)
+	changed := common.Hash{31: 7}
+	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, composite(addr[:], changed[:]), []byte{2}, 2, nil))
+	_, err = domains.ComputeCommitment(t.Context(), rwTx, false, 2, 2, "", nil)
+	require.NoError(t, err)
+
+	reads := 0
+	domains.GetCommitmentContext().SetStateReader(storageBranchReads{
+		StateReader: commitmentdb.NewLatestStateReader(rwTx, domains, commitmentdb.LatestStateReaderOptions{}),
+		prefix:      v3.StorageNodeKey(crypto.Keccak256Hash(addr[:]), nil, nil)[:1+length.Hash],
+		reads:       &reads,
+	})
+	require.NoError(t, domains.DomainDelPrefix(kv.StorageDomain, rwTx, addr[:], 3))
+	root, err := domains.ComputeCommitment(t.Context(), rwTx, false, 3, 3, "", nil)
+	require.NoError(t, err)
+	require.LessOrEqual(t, reads, 1, "storage branch records read for a wiped account")
+	require.Equal(t, storageRoot(t, addr, acc, nil), root)
+}
+
+func TestSharedDomain_InMemStorageWipeOfAPartlyStoredTrie(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	addr := common.HexToAddress("0x0000000000000000000000000000000000000005")
+	acc := accounts.SerialiseV3(&accounts.Account{Nonce: 1, Balance: *uint256.NewInt(100)})
+	slot := func(n byte) common.Hash { return common.Hash{31: n} }
+
+	rwTx, newDomains := wipeTestDomains(t)
+	base := newDomains()
+	require.NoError(t, base.DomainPut(kv.AccountsDomain, rwTx, addr[:], acc, 1, nil))
+	for _, n := range []byte{1, 6, 8} {
+		s := slot(n)
+		require.NoError(t, base.DomainPut(kv.StorageDomain, rwTx, composite(addr[:], s[:]), []byte{1}, 1, nil))
+	}
+	_, err := base.ComputeCommitment(t.Context(), rwTx, true, 1, 1, "", nil)
+	require.NoError(t, err)
+	require.NoError(t, base.Flush(t.Context(), rwTx))
+	base.Close()
+
+	domains := newDomains()
+	require.NoError(t, domains.EnableInMemStorageWipes())
+	one, two := slot(1), slot(2)
+	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, composite(addr[:], one[:]), []byte{2}, 2, nil))
+	_, err = domains.ComputeCommitment(t.Context(), rwTx, false, 2, 2, "", nil)
+	require.NoError(t, err)
+
+	require.NoError(t, domains.DomainDelPrefix(kv.StorageDomain, rwTx, addr[:], 3))
+	root, err := domains.ComputeCommitment(t.Context(), rwTx, false, 3, 3, "", nil)
+	require.NoError(t, err)
+	require.Equal(t, storageRoot(t, addr, acc, nil), root, "after the wipe")
+
+	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, composite(addr[:], two[:]), []byte{7}, 4, nil))
+	root, err = domains.ComputeCommitment(t.Context(), rwTx, false, 4, 4, "", nil)
+	require.NoError(t, err)
+	require.Equal(t, storageRoot(t, addr, acc, map[common.Hash][]byte{two: {7}}), root, "a write after the wipe")
+
+	three := slot(3)
+	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, composite(addr[:], three[:]), []byte{9}, 5, nil))
+	root, err = domains.ComputeCommitment(t.Context(), rwTx, false, 5, 5, "", nil)
+	require.NoError(t, err)
+	require.Equal(t, storageRoot(t, addr, acc, map[common.Hash][]byte{two: {7}, three: {9}}), root, "a second write after the wipe")
 }
