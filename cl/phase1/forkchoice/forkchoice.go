@@ -1341,16 +1341,8 @@ func (f *ForkChoiceStore) untrackExecutionPayloadRootLocked(blockRoot, execution
 	if link, invalid := f.invalidatedExecutionPayloads.Load(executionBlockHash); !invalid || link != nil {
 		return
 	}
-	if f.forkGraph != nil {
-		retained := false
-		f.forkGraph.RangeRetainedBlocks(func(_ common.Hash, block *cltypes.BeaconBlock) {
-			if payload := block.Body.ExecutionPayload; payload != nil && payload.BlockHash == executionBlockHash {
-				retained = true
-			}
-		})
-		if retained {
-			return
-		}
+	if retained, _ := f.retainedInlineRoots(map[common.Hash]struct{}{executionBlockHash: {}}); len(retained) != 0 {
+		return
 	}
 	f.invalidatedExecutionPayloads.CompareAndDelete(executionBlockHash, nil)
 }
@@ -1582,36 +1574,49 @@ func (f *ForkChoiceStore) invalidateRootLocked(root common.Hash, isRetained func
 	}
 }
 
-// invalidateInlineBlocksLocked invalidates every retained block that carries one of the payloads in its body.
-// The caches can miss such a block. It scans all retained blocks, so callers pass all hashes of one verdict together.
-func (f *ForkChoiceStore) invalidateInlineBlocksLocked(hashes map[common.Hash]struct{}, isRetained func(common.Hash) bool) {
+// retainedInlineRoots returns the retained blocks that carry one of the payloads in their body and the lowest slot
+// among them. Each call walks all retained blocks.
+func (f *ForkChoiceStore) retainedInlineRoots(hashes map[common.Hash]struct{}) (roots []common.Hash, lowestSlot uint64) {
 	if f.forkGraph == nil || len(hashes) == 0 {
-		return
+		return nil, 0
 	}
-	var roots []common.Hash
 	f.forkGraph.RangeRetainedBlocks(func(root common.Hash, block *cltypes.BeaconBlock) {
 		if payload := block.Body.ExecutionPayload; payload != nil {
-			if _, invalid := hashes[payload.BlockHash]; invalid {
+			if _, match := hashes[payload.BlockHash]; match {
+				if len(roots) == 0 || block.Slot < lowestSlot {
+					lowestSlot = block.Slot
+				}
 				roots = append(roots, root)
 			}
 		}
 	})
+	return roots, lowestSlot
+}
+
+// invalidateInlineBlocksLocked invalidates every retained block that carries one of the payloads in its body,
+// except blocks of the justified chain, because pre-Gloas head selection starts at the justified root.
+// The caches can miss such a block. It walks all retained blocks, so callers batch the hashes of one payload chain.
+func (f *ForkChoiceStore) invalidateInlineBlocksLocked(hashes map[common.Hash]struct{}, isRetained func(common.Hash) bool) {
+	roots, lowestSlot := f.retainedInlineRoots(hashes)
+	if len(roots) == 0 {
+		return
+	}
+	justifiedChain := f.justifiedChainDownTo(lowestSlot)
 	for _, root := range roots {
-		f.invalidateRootLocked(root, isRetained, payloadInBeaconBlock)
+		if _, onJustifiedChain := justifiedChain[root]; !onJustifiedChain {
+			f.invalidateRootLocked(root, isRetained, payloadInBeaconBlock)
+		}
 	}
-	if len(roots) != 0 {
-		f.invalidateCachedHead()
-		f.selectedHead.Store(nil)
-	}
+	f.invalidateCachedHead()
+	f.selectedHead.Store(nil)
 }
 
 // recordInvalidHashesLocked records the INVALID verdict for a whole payload chain before its roots are resolved
-// one by one, so the retained blocks are scanned once and not once per payload.
+// one by one, so the retained blocks are walked once per chain and not once per payload.
 func (f *ForkChoiceStore) recordInvalidHashesLocked(hashes []common.Hash) {
 	recorded := make(map[common.Hash]struct{})
 	for _, hash := range hashes {
-		link, _ := f.optimisticPayloads.Load(hash)
-		if _, known := f.invalidatedExecutionPayloads.LoadOrStore(hash, link); !known {
+		if _, known := f.invalidatedExecutionPayloads.LoadOrStore(hash, nil); !known {
 			recorded[hash] = struct{}{}
 		}
 	}

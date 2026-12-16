@@ -107,6 +107,67 @@ func TestInvalidPayloadInvalidatesOptimisticAncestorsAfterLatestValidHash(t *tes
 	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{3}))
 }
 
+func addJustifiedTwinOfBlock2(store *ForkChoiceStore, graph *invalidTrackingGraph, root common.Hash) {
+	twin := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.BellatrixVersion)
+	twin.Block.Slot = 2
+	twin.Block.ParentRoot = common.Hash{1}
+	*twin.Block.Body.ExecutionPayload = *graph.blocks[common.Hash{2}].Block.Body.ExecutionPayload
+	addInvalidAncestorsBlock(graph, root, twin)
+	store.justifiedCheckpoint.Store(solid.Checkpoint{Root: root})
+}
+
+func TestRetainedScanKeepsJustifiedBlockValid(t *testing.T) {
+	store, graph := invalidAncestorsFixture(t)
+	justified := common.Hash{0x20}
+	addJustifiedTwinOfBlock2(store, graph, justified)
+
+	store.MarkPayloadInvalid(common.Hash{2}, common.Hash{0xe, 2})
+
+	require.True(t, graph.invalid[common.Hash{2}])
+	require.False(t, graph.invalid[justified], "the justified block stays valid")
+}
+
+func TestRetainedScanKeepsAncestorOfJustifiedBlockValid(t *testing.T) {
+	store, graph := invalidAncestorsFixture(t)
+	ancestor, justified := common.Hash{0x20}, common.Hash{0x21}
+	addJustifiedTwinOfBlock2(store, graph, ancestor)
+	child := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.BellatrixVersion)
+	child.Block.Slot = 3
+	child.Block.ParentRoot = ancestor
+	addInvalidAncestorsBlock(graph, justified, child)
+	store.justifiedCheckpoint.Store(solid.Checkpoint{Root: justified})
+	for n := range byte(16) {
+		twin := *graph.blocks[common.Hash{2}]
+		block := *twin.Block
+		block.Slot = 4 + uint64(n)
+		twin.Block = &block
+		addInvalidAncestorsBlock(graph, common.Hash{0x30, n}, &twin)
+	}
+
+	store.MarkPayloadInvalid(common.Hash{2}, common.Hash{0xe, 2})
+
+	require.True(t, graph.invalid[common.Hash{0x30}])
+	require.False(t, graph.invalid[ancestor])
+}
+
+func TestInvalidAncestorKeepsSelectedHeadValid(t *testing.T) {
+	store, graph := invalidAncestorsFixture(t)
+	justified := common.Hash{0x20}
+	addJustifiedTwinOfBlock2(store, graph, justified)
+	store.updateChildren(1, common.Hash{1}, justified)
+	store.updateChildren(1, common.Hash{1}, common.Hash{2})
+	store.updateChildren(2, common.Hash{2}, common.Hash{3})
+	verdict := &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{0xe, 1}}
+	require.NoError(t, store.invalidatePreGloasPayloadLocked(verdict, invalidChildOf3(store)))
+	require.True(t, graph.invalid[common.Hash{2}])
+
+	head, _, _, err := store.selectHeadLocked(store.JustifiedCheckpoint(), nil, 3)
+
+	require.NoError(t, err)
+	require.Equal(t, justified, head)
+	require.False(t, store.IsBlockInvalid(head))
+}
+
 func TestInvalidPayloadChainScansRetainedBlocksOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

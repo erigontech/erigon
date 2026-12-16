@@ -3478,11 +3478,11 @@ func TestValidatePayloadWithELDoesNotRelockForkChoiceMu(t *testing.T) {
 
 			blockRoot := common.HexToHash("0x1234")
 			executionBlockHash := common.HexToHash("0xabcd")
-			invalidatedHeader := common.Hash{}
+			invalidatedRoots := map[common.Hash]bool{}
 			f := &ForkChoiceStore{
 				beaconCfg:                cfg,
 				engine:                   engine,
-				forkGraph:                payloadVoteForkGraph{invalidatedHeader: &invalidatedHeader},
+				forkGraph:                payloadVoteForkGraph{invalidatedRoots: invalidatedRoots},
 				verifiedExecutionPayload: verifiedExecutionPayload,
 				executionPayloadStatus:   executionPayloadStatus,
 				payloadStatusByRoot:      payloadStatusByRoot,
@@ -3524,7 +3524,7 @@ func TestValidatePayloadWithELDoesNotRelockForkChoiceMu(t *testing.T) {
 			}
 			require.Equal(t, tt.wantVerify, f.IsPayloadVerified(blockRoot))
 			if tt.status == execution_client.PayloadStatusInvalidated {
-				require.Equal(t, common.Hash{}, invalidatedHeader)
+				require.Empty(t, invalidatedRoots)
 			}
 		})
 	}
