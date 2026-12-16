@@ -156,7 +156,7 @@ var (
 	TipTrieWarmupers = EnvInt("TIP_TRIE_WARMUPERS", estimate.HalfCPUs())
 	TrieBALWarmupers = EnvInt("TRIE_BAL_WARMUPERS", balCommitmentWarmupWorkersDefault(runtime.GOMAXPROCS(-1)))
 
-	TipGCAfterFCU      = EnvString("TIP_GC_AFTER_FCU", "")
+	TipGCAfterFCU      = EnvString("TIP_GC_AFTER_FCU", "on")
 	TipGCAfterFCUEvery = EnvDuration("TIP_GC_AFTER_FCU_EVERY", 90*time.Second)
 
 	PerfProfiles = EnvBool("PERF_PROFILES", false)
