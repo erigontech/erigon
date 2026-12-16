@@ -217,14 +217,15 @@ func (p *TxPool) prepareFrames(ctx context.Context, batch *admissionBatch) uint6
 	generation, stateBlockHash := p.precheckFrames(batch.txns)
 	for i := range batch.txns {
 		a := &batch.txns[i]
-		if a.needsFrameValidation() && a.frame.reason == txpoolcfg.Success {
-			a.frame = p.simulateFrameResult(ctx, a.txn, generation, stateBlockHash, true /* admission */)
-			if a.frame.validation != nil && !a.canReuseSidecarCheck && a.txn.HasBlobs() && p.frameSidecarRulesStable() {
-				a.canReuseSidecarCheck = p.reusePooledSidecar(a.txn, batch.cellsByHash)
-			}
-			if a.frame.headChanged && p.waitForStateChange(ctx, generation) {
-				break
-			}
+		if !a.needsFrameValidation() || a.frame.reason != txpoolcfg.Success {
+			continue
+		}
+		a.frame = p.simulateFrameResult(ctx, a.txn, generation, stateBlockHash, true /* admission */)
+		if a.frame.validation != nil && !a.canReuseSidecarCheck && a.txn.HasBlobs() && p.frameSidecarRulesStable() {
+			a.canReuseSidecarCheck = p.reusePooledSidecar(a.txn, batch.cellsByHash)
+		}
+		if a.frame.headChanged && p.waitForStateChange(ctx, generation) {
+			break
 		}
 	}
 	return generation
@@ -295,17 +296,8 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 			}
 		}
 		if result.senderConflict || result.reason == txpoolcfg.FrameValidationUnavailable {
-			// A consumed account nonce takes precedence over sender policy, including
-			// cached conflicts. Use the same state view as the rest of admission.
-			senderNonce, _, _, err := p.senders.info(stateCache, txn.SenderID)
-			if err != nil {
-				p.logger.Warn("[txpool] Failed to read frame sender state", "hash", txn.IDHash, "err", err)
-				result.reason = txpoolcfg.ErrGetSenderInfo
-			} else if txn.Nonce < senderNonce {
-				result.reason = txpoolcfg.NonceTooLow
-				p.cacheFrameAdmissionRejection(string(txn.IDHash[:]), p.stateGeneration, result.reason)
-			} else if conflict := p.checkFrameSender(txn, txn.SenderID); conflict != txpoolcfg.Success {
-				result.reason = conflict
+			if reason := p.checkFrameSenderState(txn, stateCache); reason != txpoolcfg.Success {
+				result.reason = reason
 			} else if result.senderConflict && ctx.Err() == nil {
 				// A sender conflict can clear without a head change. Retry the skipped simulation.
 				return errFrameStateChanged
@@ -324,6 +316,22 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 		}
 	}
 	return nil
+}
+
+// checkFrameSenderState requires the pool lock and the same state view as the
+// rest of admission. A consumed account nonce takes precedence over sender
+// policy, including cached conflicts.
+func (p *TxPool) checkFrameSenderState(txn *TxnSlot, stateCache kvcache.CacheView) txpoolcfg.DiscardReason {
+	senderNonce, _, _, err := p.senders.info(stateCache, txn.SenderID)
+	if err != nil {
+		p.logger.Warn("[txpool] Failed to read frame sender state", "hash", txn.IDHash, "err", err)
+		return txpoolcfg.ErrGetSenderInfo
+	}
+	if txn.Nonce < senderNonce {
+		p.cacheFrameAdmissionRejection(string(txn.IDHash[:]), p.stateGeneration, txpoolcfg.NonceTooLow)
+		return txpoolcfg.NonceTooLow
+	}
+	return p.checkFrameSender(txn, txn.SenderID)
 }
 
 func (p *TxPool) simulateFrameResult(ctx context.Context, txn *TxnSlot, generation uint64, stateBlockHash common.Hash, admission bool) frameValidationResult {
