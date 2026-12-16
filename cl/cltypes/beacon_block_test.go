@@ -847,3 +847,35 @@ func TestBeaconBodySyncAggregateJSON(t *testing.T) {
 		})
 	}
 }
+
+func TestBeaconBodyJSONForkFields(t *testing.T) {
+	for _, tc := range []struct {
+		version                clparams.StateVersion
+		wantExecutionChanges   bool
+		wantBlobKzgCommitments bool
+	}{
+		{version: clparams.BellatrixVersion},
+		{version: clparams.CapellaVersion, wantExecutionChanges: true},
+		{version: clparams.DenebVersion, wantExecutionChanges: true, wantBlobKzgCommitments: true},
+	} {
+		t.Run(tc.version.String(), func(t *testing.T) {
+			bodies := map[string]any{
+				"full":    NewBeaconBody(&clparams.MainnetBeaconConfig, tc.version),
+				"blinded": NewBlindedBeaconBody(&clparams.MainnetBeaconConfig, tc.version),
+			}
+			for name, body := range bodies {
+				t.Run(name, func(t *testing.T) {
+					encoded, err := json.Marshal(body)
+					require.NoError(t, err)
+					var fields map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(encoded, &fields))
+
+					_, hasExecutionChanges := fields["bls_to_execution_changes"]
+					_, hasBlobKzgCommitments := fields["blob_kzg_commitments"]
+					assert.Equal(t, tc.wantExecutionChanges, hasExecutionChanges)
+					assert.Equal(t, tc.wantBlobKzgCommitments, hasBlobKzgCommitments)
+				})
+			}
+		})
+	}
+}

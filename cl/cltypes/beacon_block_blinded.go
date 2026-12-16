@@ -240,10 +240,10 @@ type BlindedBeaconBody struct {
 	// Data related to crosslink records and executing operations on the Ethereum 2.0 chain
 	ExecutionPayload *Eth1Header `json:"execution_payload_header,omitempty"`
 	// Withdrawals Diffs for Execution Layer
-	ExecutionChanges *solid.ListSSZ[*SignedBLSToExecutionChange] `json:"bls_to_execution_changes"`
+	ExecutionChanges *solid.ListSSZ[*SignedBLSToExecutionChange] `json:"bls_to_execution_changes,omitempty"`
 	// The commitments for beacon chain blobs
 	// With a max of 4 per block
-	BlobKzgCommitments *solid.ListSSZ[*KZGCommitment] `json:"blob_kzg_commitments"`
+	BlobKzgCommitments *solid.ListSSZ[*KZGCommitment] `json:"blob_kzg_commitments,omitempty"`
 	ExecutionRequests  *ExecutionRequests             `json:"execution_requests,omitempty"`
 
 	// The version of the beacon chain
@@ -288,19 +288,20 @@ func NewBlindedBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparam
 
 func (b *BlindedBeaconBody) MarshalJSON() ([]byte, error) {
 	type bodyJSON BlindedBeaconBody
-	if b.Version >= clparams.BellatrixVersion {
-		return json.Marshal((*bodyJSON)(b))
-	}
 	body := *b
 	if !body.Version.HasSyncCommittee() {
 		body.SyncAggregate = nil
 	}
-	body.ExecutionPayload = nil
-	return json.Marshal(struct {
-		*bodyJSON
-		ExecutionChanges   *solid.ListSSZ[*SignedBLSToExecutionChange] `json:"bls_to_execution_changes,omitempty"`
-		BlobKzgCommitments *solid.ListSSZ[*KZGCommitment]              `json:"blob_kzg_commitments,omitempty"`
-	}{bodyJSON: (*bodyJSON)(&body)})
+	if body.Version < clparams.BellatrixVersion {
+		body.ExecutionPayload = nil
+	}
+	if body.Version < clparams.CapellaVersion {
+		body.ExecutionChanges = nil
+	}
+	if body.Version < clparams.DenebVersion {
+		body.BlobKzgCommitments = nil
+	}
+	return json.Marshal((*bodyJSON)(&body))
 }
 
 func (b *BlindedBeaconBody) UnmarshalJSON(buf []byte) error {
