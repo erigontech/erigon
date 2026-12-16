@@ -61,7 +61,7 @@ func newAnnouncementTestPoolWithSenders(t *testing.T, cfg txpoolcfg.Config, send
 	t.Cleanup(cancel)
 	coreDB := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	pool, err := New(ctx, make(chan Announcements, 100), mdbxtest.NewTestPoolDB(t), coreDB, cfg,
-		kvcache.New(kvcache.DefaultCoherentConfig), chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
+		newAnnouncedStateCache(), chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(t, err)
 	pool.started.Store(true)
 
