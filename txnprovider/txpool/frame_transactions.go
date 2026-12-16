@@ -45,10 +45,9 @@ type frameReservation struct {
 	paymasters uint64
 }
 
-// A state-dependent rejection applies only to the generation that produced it.
-// A cached sender conflict can be reused only while the blocking hash is pooled.
-// Cache access and membership checks require the pool lock. A copied rejection
-// can be compared with a captured generation after unlocking.
+// Rejections without a blocker expire with state; sender-policy rejections expire when
+// the conflicting transaction leaves the pool. Cache access and blocker membership
+// checks require p.lock; copied rejection values can be used after unlocking.
 type frameRejection struct {
 	generation uint64
 	blocker    common.Hash
@@ -63,8 +62,13 @@ func (r frameRejection) applies(p *TxPool, generation uint64) bool {
 	return r.generation == generation
 }
 
-func (r frameRejection) appliesToHead(generation uint64) bool {
-	return r.blocker == (common.Hash{}) && r.generation == generation
+// Only head-dependent rejections can skip admission. A sender conflict needs
+// a fresh check of the pool and the account nonce. The caller holds p.lock.
+func (p *TxPool) frameRejectionAtHead(hash string, generation uint64) txpoolcfg.DiscardReason {
+	if r, ok := p.frameRejections.Get(hash); ok && r.blocker == (common.Hash{}) && r.generation == generation {
+		return r.reason
+	}
+	return txpoolcfg.NotSet
 }
 
 // cacheFrameAdmissionRejection records a rejection for the current generation
@@ -86,8 +90,7 @@ func (p *TxPool) RejectFramePrefix(hash common.Hash) {
 
 type frameValidationResult struct {
 	validation  *protocol.FrameValidation
-	blocker     *metaTxn                // the pooled entry that prevented simulation
-	reason      txpoolcfg.DiscardReason // NotSet means this stage found no rejection.
+	reason      txpoolcfg.DiscardReason
 	headChanged bool
 }
 
@@ -214,277 +217,45 @@ func (p *TxPool) frameSidecarRulesStable() bool {
 // for the backend simulation against the captured head and for sidecar matching.
 // applyFrameValidation rechecks the state generation under the lock before
 // admission uses a simulation result.
-// At the same head, a replacement can finish preparation or a pooled blocker
-// can disappear. Recheck blocked frames and keep completed simulations.
-// A new generation requires fresh simulation results.
-func (p *TxPool) prepareFrames(ctx, simulationCtx context.Context, batch *admissionBatch, previousGeneration *uint64) (uint64, error) {
-	p.lock.Lock()
-	stale := p.stateViewStale
-	sameGeneration := previousGeneration != nil && *previousGeneration == p.stateGeneration
-	p.lock.Unlock()
-	if stale {
-		return 0, errStateViewStale
-	}
-	if sameGeneration && !slices.ContainsFunc(batch.txns, func(a txnAdmission) bool { return a.frame.blocker != nil }) {
-		return *previousGeneration, nil
-	}
-	generation, stateBlockHash, needsState := func() (uint64, common.Hash, bool) {
-		p.lock.Lock()
-		defer p.lock.Unlock()
-		return p.precheckFramesLocked(batch.txns, previousGeneration, nil)
-	}()
-	if needsState {
-		err := p.withLockedState(ctx, nil, func(state kvcache.CacheView) error {
-			generation, stateBlockHash, _ = p.precheckFramesLocked(batch.txns, previousGeneration, state)
-			return nil
-		})
-		if err != nil {
-			return 0, err
-		}
-	}
+func (p *TxPool) prepareFrames(ctx context.Context, batch *admissionBatch) uint64 {
+	generation, stateBlockHash := p.precheckFrames(batch.txns)
 	for i := range batch.txns {
 		a := &batch.txns[i]
-		if a.needsFrameValidation() && a.frame.reason == txpoolcfg.NotSet && a.frame.validation == nil {
-			a.frame = p.simulateFrameResult(simulationCtx, a.txn, generation, stateBlockHash, true /* admission */)
+		if a.needsFrameValidation() && a.frame.reason == txpoolcfg.Success {
+			a.frame = p.simulateFrameResult(ctx, a.txn, generation, stateBlockHash, true /* admission */)
 			if a.frame.validation != nil && !a.canReuseSidecarCheck && a.txn.HasBlobs() && p.frameSidecarRulesStable() {
 				a.canReuseSidecarCheck = p.reusePooledSidecar(a.txn, batch.cellsByHash)
 			}
-			if a.frame.headChanged && p.waitForStateChange(simulationCtx, generation) {
+			if a.frame.headChanged && p.waitForStateChange(ctx, generation) {
 				break
 			}
 		}
 	}
-	return generation, nil
+	return generation
 }
 
-// Ask for an account view only when a later frame would rely on an earlier
-// ordinary transaction to free its slot. Opening the view can release the lock,
-// so the second pass checks pool membership and the head again.
-func (p *TxPool) precheckFramesLocked(txns []txnAdmission, previousGeneration *uint64, state kvcache.CacheView) (uint64, common.Hash, bool) {
-	reuseResults := previousGeneration != nil && *previousGeneration == p.stateGeneration
-	if !reuseResults && p.precheckOrdinaryFrameReplacements(txns, state) {
-		return 0, common.Hash{}, true
-	}
-	ordinaryMayFreeSlot := make(map[*metaTxn]bool)
-	frameMayReplace := make(map[*metaTxn]bool)
+func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
 	for i := range txns {
 		a := &txns[i]
-		if a.fixedReason != txpoolcfg.NotSet {
+		if !a.needsFrameValidation() {
 			continue
 		}
-		var pooled *metaTxn
-		if len(p.all.senderIDFrameTxn) != 0 {
-			senderID, _ := p.senders.getID(a.sender)
-			pooled = p.all.senderIDFrameTxn[senderID]
-		}
-		if a.txn.TxType() != FrameTxnType {
-			if !a.rejectedForFrame && a.canAttemptReplacement(pooled) {
-				if !reuseResults && frameMayReplace[pooled] {
-					// An earlier frame may change which price this input must beat.
-					// Simulate independent frames before retrying the blocked ones.
-					a.rejectedForFrame = true
-				} else {
-					ordinaryMayFreeSlot[pooled] = true
-				}
-			}
+		if reason := p.frameRejectionAtHead(string(a.txn.IDHash[:]), p.stateGeneration); reason != txpoolcfg.NotSet {
+			a.frame = frameValidationResult{reason: reason}
 			continue
 		}
-		if ordinaryMayFreeSlot[pooled] {
-			pooled = nil
-		}
-		sameHash := pooled != nil && pooled.TxnSlot.IDHash == a.txn.IDHash
-		// A temporary backend failure left no result to reuse on this pass.
-		if !reuseResults || a.frame.blocker != nil || a.frame.reason == txpoolcfg.FrameValidationUnavailable {
-			// Gossip admits one frame at a time. A remote copy with blobs still
-			// needs its own sidecar check. In a batch, an earlier bad proof from
-			// the same peer could also cause the pool to skip this copy.
-			if sameHash && !frameMayReplace[pooled] && (a.local || (len(txns) == 1 && !a.txn.HasBlobs())) {
-				a.frame = frameValidationResult{reason: txpoolcfg.DuplicateHash, blocker: pooled}
-			} else {
-				a.frame = p.precheckFrame(a.txn, a.local, pooled)
-			}
-		}
-		if a.frame.reason == txpoolcfg.NotSet && pooled != nil && !sameHash {
-			// A replacement frame keeps the slot occupied, but can displace the hash
-			// that a later duplicate or replacement expects to find.
-			frameMayReplace[pooled] = true
-		}
-	}
-	return p.stateGeneration, p.stateBlockHash, false
-}
-
-func (a *txnAdmission) canAttemptReplacement(pooled *metaTxn) bool {
-	return !a.needsPreparation && a.reason == txpoolcfg.NotSet &&
-		pooled != nil && pooled.TxnSlot.Nonce == a.txn.Nonce
-}
-
-func (a *txnAdmission) usesClaimedNonce(claimed func(AuthAndNonce) bool) bool {
-	return claimed(AuthAndNonce{a.sender, a.txn.Nonce}) || slices.ContainsFunc(a.txn.AuthAndNonces, claimed)
-}
-
-func (p *TxPool) canReplaceAtAccountNonce(a *txnAdmission, pooled *metaTxn, additionalSenderSlots int, released map[AuthAndNonce]bool) bool {
-	if !a.canAttemptReplacement(pooled) || p.belowPendingBlobFee(a.txn) {
-		return false
-	}
-	return p.checkReplacement(a.txn, a.local, pooled, additionalSenderSlots).reason == txpoolcfg.NotSet &&
-		p.checkAuthorizations(a.txn, a.sender, pooled, released) == txpoolcfg.NotSet
-}
-
-// A later replacement can use an authorization that an earlier replacement releases.
-// Insertion checks the actual owner at each input's turn.
-func (p *TxPool) recordPossibleAuthorizationReleases(a *txnAdmission, released map[AuthAndNonce]bool) {
-	if len(p.auths) == 0 {
-		return
-	}
-	owner := p.all.get(a.txn.SenderID, a.txn.Nonce)
-	if owner == nil || len(owner.TxnSlot.AuthAndNonces) == 0 || owner.TxnSlot.IDHash == a.txn.IDHash {
-		return
-	}
-	if !p.canReplaceAtAccountNonce(a, owner, 0, released) {
-		return
-	}
-	retained := make(map[AuthAndNonce]bool, len(a.txn.AuthAndNonces))
-	for _, auth := range a.txn.AuthAndNonces {
-		retained[auth] = true
-	}
-	for _, auth := range owner.TxnSlot.AuthAndNonces {
-		if !retained[auth] {
-			released[auth] = true
-		}
-	}
-}
-
-// Check replacement eligibility at the head used for frame simulation, including
-// inputs whose authorizations or sidecars have already been prepared.
-func (p *TxPool) precheckOrdinaryFrameReplacements(txns []txnAdmission, state kvcache.CacheView) (needsState bool) {
-	if len(txns) < 2 || len(p.all.senderIDFrameTxn) == 0 {
-		return false
-	}
-	firstClaim := make(map[AuthAndNonce]int)
-	earlierInputs := make(map[common.Address]int)
-	if state != nil {
-		for i := range txns {
-			if txns[i].fixedReason != txpoolcfg.NotSet {
-				continue
-			}
-			earlierInputs[txns[i].sender]++
-			for _, auth := range txns[i].txn.AuthAndNonces {
-				if _, exists := firstClaim[auth]; !exists {
-					firstClaim[auth] = i
-				}
-			}
-		}
-	}
-	laterFrames := make(map[common.Address]*metaTxn)
-	for i := len(txns) - 1; i >= 0; i-- {
-		a := &txns[i]
-		if a.fixedReason != txpoolcfg.NotSet {
+		a.frame = frameValidationResult{reason: p.validateFrame(a.txn, a.local)}
+		if a.frame.reason != txpoolcfg.Success {
 			continue
 		}
-		if state != nil {
-			// The reverse scan leaves only earlier inputs in the count. Each can add at most one sender slot.
-			earlierInputs[a.sender]--
-		}
-		if a.txn.TxType() == FrameTxnType {
-			senderID, _ := p.senders.getID(a.sender)
-			pooled := p.all.senderIDFrameTxn[senderID]
-			// A different frame at the same nonce can compete for the slot
-			// regardless of whether an earlier ordinary replacement succeeds.
-			if pooled != nil && (pooled.TxnSlot.Nonce != a.txn.Nonce || pooled.TxnSlot.IDHash == a.txn.IDHash) {
-				laterFrames[a.sender] = pooled
-			}
-			continue
-		}
-		pooled := laterFrames[a.sender]
-		a.rejectedForFrame = false
-		if !a.canAttemptReplacement(pooled) {
-			// Admission checks a deferred input's price and authorizations after preparation.
-			a.rejectedForFrame = pooled != nil && a.needsPreparation
-			continue
-		}
-		if state == nil {
-			return true
-		}
-		replacement := *a.txn
-		replacement.SenderID = pooled.TxnSlot.SenderID
-		reason, err := p.validateOrdinaryTxn(&replacement, a.local, &admissionView{state: state}, false)
-		if err != nil {
-			// A failed state read leaves eligibility undecided until admission.
-			continue
-		}
-		// Earlier inputs can raise the required tip or reserve a nonce through
-		// SetCode. Simulate independent frames first while the replacement is uncertain.
-		claimedEarlier := func(auth AuthAndNonce) bool {
-			first, ok := firstClaim[auth]
-			return ok && first < i
-		}
-		a.rejectedForFrame = reason != txpoolcfg.Success || a.usesClaimedNonce(claimedEarlier) ||
-			!p.canReplaceAtAccountNonce(a, pooled, earlierInputs[a.sender], nil)
-	}
-	return false
-}
-
-// Retry the frames whose replacements still qualify after counting earlier
-// validated inputs. Those inputs can still fail at insertion, so a possible
-// conflict delays simulation only until the other frames have had their turn.
-func (p *TxPool) retryBlockedFrames(txns []txnAdmission) bool {
-	if !slices.ContainsFunc(txns, func(a txnAdmission) bool { return a.rejectedForFrame }) {
-		return false
-	}
-	earlierInputs := make(map[uint64]int)
-	claimed := make(map[AuthAndNonce]bool)
-	claimedEarlier := func(auth AuthAndNonce) bool { return claimed[auth] }
-	released := make(map[AuthAndNonce]bool)
-	var uncertain []*txnAdmission
-	var ready bool
-	for i := range txns {
-		a := &txns[i]
-		if a.reason != txpoolcfg.NotSet {
-			continue
-		}
-		if a.rejectedForFrame {
-			pooled := p.all.senderIDFrameTxn[a.txn.SenderID]
-			if !a.usesClaimedNonce(claimedEarlier) && p.canReplaceAtAccountNonce(a, pooled, earlierInputs[a.txn.SenderID], released) {
-				a.rejectedForFrame = false
-				ready = true
-			} else if !ready && p.canReplaceAtAccountNonce(a, pooled, 0, released) {
-				uncertain = append(uncertain, a)
-			}
-		}
-		earlierInputs[a.txn.SenderID]++
-		for _, auth := range a.txn.AuthAndNonces {
-			claimed[auth] = true
-		}
-		p.recordPossibleAuthorizationReleases(a, released)
-	}
-	if ready {
-		return true
-	}
-	for _, a := range uncertain {
-		a.rejectedForFrame = false
-	}
-	return len(uncertain) != 0
-}
-
-// precheckFrame requires the pool lock. The caller passes nil when another input
-// could free the sender's frame slot. This lets the candidate reach simulation
-// even if a conflict with the current occupant is cached.
-func (p *TxPool) precheckFrame(txn *TxnSlot, isLocal bool, pooled *metaTxn) frameValidationResult {
-	if rejection, ok := p.frameRejections.Get(string(txn.IDHash[:])); ok {
-		if rejection.appliesToHead(p.stateGeneration) {
-			return frameValidationResult{reason: rejection.reason}
-		}
-		if pooled != nil && rejection.blocker == pooled.TxnSlot.IDHash {
-			return frameValidationResult{reason: rejection.reason, blocker: pooled}
+		if id, ok := p.senders.getID(a.sender); ok && p.checkFrameSender(a.txn, id) != txpoolcfg.Success {
+			// Leave the result unset until admission rechecks the sender's slot.
+			a.frame.reason = txpoolcfg.NotSet
 		}
 	}
-	if reason := p.validateFrame(txn, isLocal); reason != txpoolcfg.Success {
-		return frameValidationResult{reason: reason}
-	}
-	if reason := p.checkFrameSender(txn, pooled); reason != txpoolcfg.Success {
-		return frameValidationResult{reason: reason, blocker: pooled}
-	}
-	return frameValidationResult{}
+	return p.stateGeneration, p.stateBlockHash
 }
 
 // Head publication can precede pool updates. Waiting on the generation also
@@ -497,13 +268,11 @@ func (p *TxPool) waitForStateChange(ctx context.Context, generation uint64) bool
 	})
 }
 
-// applyFrameValidation requires the pool lock. Fixed sidecar rejections and
-// prechecked duplicates whose hash is still pooled survive a head change. Other
-// frames retry when their generation or blocker changes while time remains.
-// After the deadline, keep current simulations and check stale frames for
-// policy rejections or a spent account nonce. Insertion confirms duplicates
-// and resolves sender conflicts in input order. A frame that still needs
-// simulation gets FrameValidationUnavailable.
+// applyFrameValidation requires the pool lock. A fixed sidecar rejection survives
+// a head change. Other frames retry on a stale generation or a cleared sender
+// conflict while time remains. After the deadline, keep a current simulation result
+// or a specific precheck rejection. A frame that still needs simulation receives
+// the retryable FrameValidationUnavailable reason.
 func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, generation uint64, stateCache kvcache.CacheView) error {
 	stale := generation != p.stateGeneration
 	for i := range txns {
@@ -512,60 +281,44 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 			continue
 		}
 		txn := a.txn
-		result := a.frame
-		if result.reason == txpoolcfg.DuplicateHash && p.byHash[string(txn.IDHash[:])] != nil {
-			a.reason = txpoolcfg.DuplicateHash
-			continue
-		}
+		reason := a.frame.reason
 		if stale {
 			if ctx.Err() == nil {
 				return errFrameStateChanged
 			}
-			result = frameValidationResult{reason: txpoolcfg.FrameValidationUnavailable}
-			if reason := p.validateFrame(txn, a.local); reason != txpoolcfg.Success {
-				result.reason = reason
+			reason = p.validateFrame(txn, a.local)
+			if reason == txpoolcfg.Success {
+				reason = txpoolcfg.FrameValidationUnavailable
 			}
 		}
-		if result.blocker == nil && result.reason != txpoolcfg.FrameValidationUnavailable {
-			// Copy NotSet too so a successful retry clears the previous pass's rejection.
-			a.reason = result.reason
-			continue
+		switch reason {
+		case txpoolcfg.Success:
+			// A successful retry clears the previous pass's rejection.
+			a.reason = txpoolcfg.NotSet
+		case txpoolcfg.NotSet, txpoolcfg.FrameValidationUnavailable:
+			// Without a simulation result, use the same state view as admission.
+			// A spent nonce takes precedence over a sender conflict.
+			nonce, _, _, err := p.senders.info(stateCache, txn.SenderID)
+			if err != nil {
+				return err
+			}
+			if txn.Nonce < nonce {
+				a.reason = txpoolcfg.NonceTooLow
+				p.cacheFrameAdmissionRejection(string(txn.IDHash[:]), p.stateGeneration, a.reason)
+			} else if conflict := p.checkFrameSender(txn, txn.SenderID); conflict != txpoolcfg.Success {
+				a.reason = conflict
+			} else if reason == txpoolcfg.NotSet && ctx.Err() == nil {
+				// The conflict cleared while the lock was released. Simulate now.
+				return errFrameStateChanged
+			} else {
+				a.reason = txpoolcfg.FrameValidationUnavailable
+				p.discardReasonsLRU.Add(string(txn.IDHash[:]), a.reason)
+			}
+		default:
+			a.reason = reason
 		}
-		// A spent account nonce takes precedence over a sender conflict, even
-		// when simulation is unavailable. Use the same state view as admission.
-		senderNonce, _, _, err := p.senders.info(stateCache, txn.SenderID)
-		if err != nil {
-			return err
-		}
-		if txn.Nonce < senderNonce {
-			a.reason = txpoolcfg.NonceTooLow
-			continue
-		}
-		blockerChanged := result.blocker != nil && p.all.senderIDFrameTxn[txn.SenderID] != result.blocker
-		if blockerChanged && ctx.Err() == nil {
-			return errFrameStateChanged
-		}
-		a.reason = txpoolcfg.FrameValidationUnavailable
 	}
 	return nil
-}
-
-// Earlier inputs may have changed the sender's frame since precheck. Resolve
-// sender conflicts at this input's turn while the caller holds the pool lock.
-func (p *TxPool) finalizeFrameRejection(txn *TxnSlot, reason txpoolcfg.DiscardReason) txpoolcfg.DiscardReason {
-	switch reason {
-	case txpoolcfg.NonceTooLow:
-		p.cacheFrameAdmissionRejection(string(txn.IDHash[:]), p.stateGeneration, reason)
-	case txpoolcfg.DuplicateHash, txpoolcfg.FrameValidationUnavailable:
-		// A prechecked duplicate reaches here only if its pooled copy is gone.
-		// Its simulation was skipped, so a later submission must simulate it before admission.
-		if senderReason := p.checkFrameSender(txn, p.all.senderIDFrameTxn[txn.SenderID]); senderReason != txpoolcfg.Success {
-			return senderReason
-		}
-		reason = txpoolcfg.FrameValidationUnavailable
-		p.discardReasonsLRU.Add(string(txn.IDHash[:]), reason)
-	}
-	return reason
 }
 
 func (p *TxPool) simulateFrameResult(ctx context.Context, txn *TxnSlot, generation uint64, stateBlockHash common.Hash, admission bool) frameValidationResult {
@@ -595,18 +348,16 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 		return frameValidationResult{}, err
 	}
 	// A simulation waiting on the gate can reuse a rejection for this head.
-	// The admission loop resolves sender conflicts against the pool at insertion.
 	hash := string(txn.IDHash[:])
 	p.lock.Lock()
 	if p.stateViewStale {
 		p.lock.Unlock()
 		return frameValidationResult{}, errFrameStateChanged
 	}
-	rejection, rejected := p.frameRejections.Get(hash)
-	rejected = rejected && rejection.appliesToHead(generation)
+	reason := p.frameRejectionAtHead(hash, generation)
 	p.lock.Unlock()
-	if rejected {
-		return frameValidationResult{reason: rejection.reason}, nil
+	if reason != txpoolcfg.NotSet {
+		return frameValidationResult{reason: reason}, nil
 	}
 	var data bytes.Buffer
 	if err := txn.Txn.MarshalBinary(&data); err != nil {
@@ -683,12 +434,13 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 			Paymaster:   signer.Paymaster,
 		}
 	}
-	return frameValidationResult{validation: v}, nil
+	return frameValidationResult{validation: v, reason: txpoolcfg.Success}, nil
 }
 
 // checkFrameSender requires the pool lock. A replacement must match the nonce
 // of the sender's pooled frame, even if that frame is parked.
-func (p *TxPool) checkFrameSender(txn *TxnSlot, pooled *metaTxn) txpoolcfg.DiscardReason {
+func (p *TxPool) checkFrameSender(txn *TxnSlot, senderID uint64) txpoolcfg.DiscardReason {
+	pooled := p.all.senderIDFrameTxn[senderID]
 	if pooled == nil {
 		return txpoolcfg.Success
 	}
@@ -703,7 +455,7 @@ func (p *TxPool) checkFrameSender(txn *TxnSlot, pooled *metaTxn) txpoolcfg.Disca
 // the pool lock. Restored frames remain parked without a validation result.
 func (p *TxPool) checkFrameAdmission(txn *TxnSlot, found *metaTxn) txpoolcfg.DiscardReason {
 	// Simulation releases the pool lock, so sender conflicts must be checked again.
-	if reason := p.checkFrameSender(txn, p.all.senderIDFrameTxn[txn.SenderID]); reason != txpoolcfg.Success {
+	if reason := p.checkFrameSender(txn, txn.SenderID); reason != txpoolcfg.Success {
 		return reason
 	}
 	v := txn.frameValidation
@@ -978,8 +730,8 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 	return parked
 }
 
-// revalidateFrames simulates parked transactions outside the pool lock. A result
-// applies only if the state generation still matches and the same entry is still parked.
+// revalidateFrames simulates parked transactions outside the pool lock. Results
+// apply only while both the state generation and the pooled entry still match.
 func (p *TxPool) revalidateFrames(ctx context.Context, parked []*metaTxn, generation uint64, stateBlockHash common.Hash) error {
 	if len(parked) == 0 {
 		return nil

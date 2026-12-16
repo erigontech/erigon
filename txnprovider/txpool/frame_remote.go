@@ -182,6 +182,11 @@ func (p *TxPool) processRemoteFrame(ctx context.Context, frame remoteFrameTxn) {
 		p.remoteFrames.release(frame.txn, frame.source)
 		p.lock.Unlock()
 	}()
+	// Local admission can win the race while this frame waits in the queue.
+	// A matching hash says nothing about the peer's blob sidecar.
+	if !frame.txn.HasBlobs() && p.KnownTxnReason(frame.txn.IDHash[:]) == txpoolcfg.AlreadyKnown {
+		return
+	}
 	var txns TxnSlots
 	txns.Append(frame.txn, frame.sender[:], false)
 	sources := []remoteSource{frame.source}

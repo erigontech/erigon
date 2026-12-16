@@ -30,9 +30,8 @@ type replacementDecision struct {
 }
 
 // checkReplacement requires the pool lock and leaves pool state unchanged.
-// Before insertion, additionalSenderSlots counts slots earlier inputs may add.
-func (p *TxPool) checkReplacement(newTxn *TxnSlot, isLocal bool, previous *metaTxn, additionalSenderSlots int) replacementDecision {
-	oldTxn := previous.TxnSlot
+func (p *TxPool) checkReplacement(replacement, previous *metaTxn) replacementDecision {
+	newTxn, oldTxn := replacement.TxnSlot, previous.TxnSlot
 	if newTxn.TxType() == FrameTxnType || oldTxn.TxType() == FrameTxnType {
 		if reason := validateFrameReplacement(oldTxn, newTxn, p.cfg.PriceBump, p.cfg.BlobPriceBump); reason != txpoolcfg.Success {
 			return replacementDecision{reason: reason}
@@ -71,13 +70,11 @@ func (p *TxPool) checkReplacement(newTxn *TxnSlot, isLocal bool, previous *metaT
 	feecapThreshold.Div(feecapThreshold, &u256.N100)
 
 	if newTxn.GetValue().Cmp(oldTxn.GetValue()) > 0 {
-		// To limit overdrafts, scale the required tip by the sender's pool count at
-		// insertion. During precheck only the pooled entry has a reliable sender ID.
-		senderCount := p.all.count(oldTxn.SenderID) + additionalSenderSlots
-		tipThreshold.Mul(tipThreshold, uint256.NewInt(uint64(senderCount)))
+		// Potential latent overdraft attack
+		tipThreshold.Mul(tipThreshold, uint256.NewInt(uint64(p.all.count(newTxn.SenderID))))
 	}
 	if newTxn.GetTipCap().Cmp(tipThreshold) < 0 || newTxn.GetFeeCap().Cmp(feecapThreshold) < 0 {
-		rebroadcast := isLocal && (previous.currentSubPool == PendingSubPool || previous.currentSubPool == BaseFeeSubPool)
+		rebroadcast := replacement.subPool&IsLocal != 0 && (previous.currentSubPool == PendingSubPool || previous.currentSubPool == BaseFeeSubPool)
 		return replacementDecision{
 			reason:      txpoolcfg.NotReplaced,
 			rebroadcast: rebroadcast,
