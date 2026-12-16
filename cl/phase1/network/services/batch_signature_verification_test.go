@@ -313,7 +313,8 @@ func TestVerifyPayloadAttestationBatchMatchesSinglePath(t *testing.T) {
 				results[i] <- verifier.VerifyPayloadAttestation(t.Context(), entries[i])
 			}()
 		}
-		waitForQueuedVerification(t, verifier.payloadAttestationVerify, count)
+		synctest.Wait()
+		require.Len(t, verifier.payloadAttestationVerify, count)
 		verifier.Start()
 
 		deadline := time.NewTimer(5 * time.Second)
