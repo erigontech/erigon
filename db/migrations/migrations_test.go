@@ -17,6 +17,7 @@
 package migrations
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -24,12 +25,15 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
@@ -463,10 +467,74 @@ func TestVerifyVersionRefusesNewerDB(t *testing.T) {
 	}
 }
 
-func TestVerifyVersionRefusesLegacyDomainVals(t *testing.T) {
-	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen()
-	defer db.Close()
-	require.ErrorContains(t, NewMigrator(dbcfg.ChainDB).VerifyVersion(db, ""), "older DB schema")
+func TestApplyMovesDomainValsStepToFront(t *testing.T) {
+	for _, versioned := range []bool{true, false} { // Erigon 3.8 writes no version to a re-created chaindata
+		t.Run(fmt.Sprintf("versioned=%t", versioned), func(t *testing.T) { testApplyMovesDomainValsStepToFront(t, versioned) })
+	}
+}
+
+func testApplyMovesDomainValsStepToFront(t *testing.T, versioned bool) {
+	opts := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir())
+	legacyDB := opts.WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen()
+	step := func(s uint64) []byte { return binary.BigEndian.AppendUint64(nil, ^s) }
+	row := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	require.NoError(t, legacyDB.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, r := range []struct {
+			table string
+			k, v  []byte
+		}{
+			{kv.TblAccountVals, []byte("addr-1"), row(step(1), []byte("old"))},
+			{kv.TblAccountVals, []byte("addr-1"), row(step(2), []byte("new"))},
+			{kv.TblAccountVals, []byte("addr-1"), row(step(2), []byte("unused"))}, // old readers take the first row of a step
+			{kv.TblAccountVals, []byte("addr-2"), step(2)},                        // deleted account
+			{kv.TblCodeVals, row([]byte("addr-1"), step(2)), []byte("code")},
+			{kv.TblCodeVals, row([]byte("addr-2"), step(1)), []byte{}},
+		} {
+			if err := tx.Put(r.table, r.k, r.v); err != nil {
+				return err
+			}
+		}
+		if !versioned {
+			return nil
+		}
+		v := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 7), 1)
+		return tx.Put(kv.DatabaseInfo, kv.DBSchemaVersionKey, binary.BigEndian.AppendUint32(v, 0))
+	}))
+	legacyDB.Close()
+	db := opts.MustOpen()
+	defer func() { db.Close() }()
+
+	migrator := NewMigrator(dbcfg.ChainDB)
+	require.ErrorContains(t, migrator.StampVersion(db, ""), "older DB schema")
+	dirs := datadir.New(t.TempDir())
+	migrationsDB, err := OpenMigrationsDB(dirs.Migrations, log.New())
+	require.NoError(t, err)
+	defer migrationsDB.Close()
+	for range 2 { // the upgrade must run once
+		require.NoError(t, migrator.Apply(db, migrationsDB, dirs.DataDir, "", log.New()))
+		require.NoError(t, migrator.StampVersion(db, ""))
+		got := map[string][]string{}
+		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+			for _, table := range []string{kv.TblAccountVals, kv.TblCodeVals} {
+				if err := tx.ForEach(table, nil, func(k, v []byte) error {
+					got[table] = append(got[table], fmt.Sprintf("%d %s=%s", ^binary.BigEndian.Uint64(k), k[8:], v))
+					return nil
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+		require.Equal(t, map[string][]string{
+			kv.TblAccountVals: {"2 addr-1=new", "2 addr-2=", "1 addr-1=old"},
+			kv.TblCodeVals:    {"2 addr-1=code", "1 addr-2="},
+		}, got)
+		db.Close()
+		db = opts.MustOpen()
+		for _, table := range []string{kv.TblAccountVals, kv.TblStorageVals, kv.TblCommitmentVals, kv.TblReceiptVals} {
+			require.Zero(t, db.AllTables()[table].Flags&kv.DupSort, table)
+		}
+	}
 }
 
 func TestVerifyVersionQuotesChaindataInRemoveHint(t *testing.T) {
@@ -480,6 +548,69 @@ func TestVerifyVersionQuotesChaindataInRemoveHint(t *testing.T) {
 	require.ErrorContains(t, err, `rm -rf '/data/my node/it'\''s $HOME/chaindata'`)
 	err = NewMigrator(dbcfg.ChainDB).VerifyVersion(db, "")
 	require.ErrorContains(t, err, "`rm -rf <chaindata>`")
+}
+
+func TestApplyUpgradesDomainValsInDatadirTemp(t *testing.T) {
+	defer func(size datasize.ByteSize) { etl.BufferOptimalSize = size }(etl.BufferOptimalSize)
+	etl.BufferOptimalSize = datasize.KB // spill to disk
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen()
+	defer db.Close()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for i := range uint64(1000) {
+			if err := tx.Put(kv.TblAccountVals, binary.BigEndian.AppendUint64(nil, i), binary.BigEndian.AppendUint64(nil, ^uint64(1))); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	dirs := datadir.New(t.TempDir())
+	migrationsDB, err := OpenMigrationsDB(dirs.Migrations, log.New())
+	require.NoError(t, err)
+	defer migrationsDB.Close()
+
+	// only <datadir>/temp is cleaned after a kill, so the upgrade must not use the directory of a migration
+	migrator := &Migrator{Migrations: []Migration{{Name: "last", Up: func(db kv.RwDB, dirs datadir.Dirs, _ []byte, done Callback, _ log.Logger) error {
+		return db.Update(t.Context(), func(tx kv.RwTx) error {
+			return errors.Join(dir.RemoveAll(dirs.Tmp), done(tx, nil, true))
+		})
+	}}}}
+	require.NoError(t, migrator.Apply(db, migrationsDB, dirs.DataDir, "", log.New()))
+}
+
+func TestDomainValsUpgradeRefusesMixedLayouts(t *testing.T) {
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).WithTableCfg(func(cfg kv.TableCfg) kv.TableCfg {
+		cfg = mdbxtest.LegacyDomainVals(cfg)
+		cfg[kv.TblReceiptVals] = kv.TableCfgItem{}
+		return cfg
+	}).MustOpen()
+	defer db.Close()
+	step := binary.BigEndian.AppendUint64(nil, ^uint64(1))
+	upgrade := func(tx kv.RwTx) error { return upgradeDomainVals(tx, db.AllTables(), t.TempDir(), log.New()) }
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.TblReceiptVals, append(step, 0), []byte{42})
+	}))
+	require.ErrorContains(t, db.Update(t.Context(), upgrade), "already has step-first keys")
+}
+
+func TestFailedDomainValsUpgradeKeepsOldRows(t *testing.T) {
+	opts := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir())
+	db := opts.WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen()
+	defer func() { db.Close() }()
+	v := binary.BigEndian.AppendUint64(nil, ^uint64(1))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return tx.Put(kv.TblAccountVals, []byte("addr"), v) }))
+	failed := errors.New("failed")
+	require.ErrorIs(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return errors.Join(upgradeDomainVals(tx, db.AllTables(), t.TempDir(), log.New()), failed)
+	}), failed)
+
+	db.Close()
+	db = opts.MustOpen()
+	require.True(t, kv.HasLegacyDomainVals(db))
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		got, err := tx.GetOne(kv.TblAccountVals, []byte("addr"))
+		require.Equal(t, v, got)
+		return err
+	}))
 }
 
 func TestStampVersionRefusesAnyLegacyDomainTable(t *testing.T) {

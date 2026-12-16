@@ -954,9 +954,9 @@ func requireNoCommitmentStepAbove(t *testing.T, rwTx kv.TemporalRwTx, maxStep ui
 // drives in production. It splits the unwind of a step-boundary-crossing range
 // between two SharedDomains: sd1 carries the step-0 slice and sd2 carries the
 // step-1 slice. Merging sd2 into sd1 must preserve every (key, step) entry so
-// the subsequent Flush deletes orphan values-table rows on both sides of the
-// boundary. Under the pre-fix Merge, the collapsed (one-entry-per-real-key)
-// map would have dropped one step per key, leaving step-1 orphans.
+// the subsequent Flush puts back the step-0 value at the unwind target. Under
+// the pre-fix Merge, the collapsed (one-entry-per-real-key) map kept only the
+// step-1 entry per key, so Flush put back a value newer than the target.
 func TestSharedDomain_MergeUnwindAcrossStepBoundary(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
