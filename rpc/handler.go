@@ -632,7 +632,14 @@ func (h *handler) handleCallMsg(ctx *callProc, msg *jsonrpcMessage, stream *json
 			start = time.Now()
 		}
 
+		var callStart time.Time
+		if slowCalls != nil {
+			callStart = time.Now()
+		}
 		resp, answered := h.handleCall(ctx, msg, stream)
+		if slowCalls != nil {
+			slowCalls.observe(msg.Method, time.Since(callStart))
+		}
 
 		if doSlowLog {
 			requestDuration := time.Since(start)
