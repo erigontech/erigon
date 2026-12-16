@@ -17,6 +17,7 @@
 package vm
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -29,4 +30,28 @@ func TestIsPushWithImmediateArgs(t *testing.T) {
 	assert.True(t, PUSH10.IsPushWithImmediateArgs())
 	assert.True(t, PUSH32.IsPushWithImmediateArgs())
 	assert.False(t, DUP1.IsPushWithImmediateArgs())
+}
+
+// Every byte has a name: a defined opcode maps back to itself by its mnemonic, any other byte
+// reads as not defined.
+func TestOpCodeString(t *testing.T) {
+	defined := 0
+	for b := range 256 {
+		op := OpCode(b)
+		name := op.String()
+		if StringToOp(name) == op {
+			defined++
+			continue
+		}
+		assert.Equal(t, fmt.Sprintf("opcode 0x%x not defined", b), name)
+	}
+	distinct := map[OpCode]struct{}{}
+	for _, op := range stringToOp {
+		distinct[op] = struct{}{}
+	}
+	assert.Len(t, distinct, defined)
+	assert.Equal(t, SELFDESTRUCT, StringToOp("SENDALL"))
+	assert.Equal(t, "STOP", STOP.String())
+	assert.Equal(t, "SELFDESTRUCT", SELFDESTRUCT.String())
+	assert.Equal(t, "opcode 0xc not defined", OpCode(0x0c).String())
 }
