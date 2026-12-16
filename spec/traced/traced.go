@@ -4407,6 +4407,41 @@ var SnapshotProducer = Translation{
 	},
 }
 
+// SnapshotResolveAll is the recorded translation of 9 rules into
+// node/components/storage/snapshot/resolve.go, ResolveAll.
+//
+// Rules carried:
+//   - Lookup.Holds, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ProducerOf, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_held_output_is_not_written, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_missing_output_is_written, in spec/lean/Archival/Lookup.lean
+//   - Lookup.runsFor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.sharing_a_run_does_not_share_the_write, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_types_with_different_producers_make_two_runs, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_types_with_one_producer_make_one_run, in spec/lean/Archival/Lookup.lean
+//   - Lookup.writes, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.ResolveAll].
+//
+// Code hash 67045197f13f246f; a test runs it.
+var SnapshotResolveAll = Translation{
+	File:     "node/components/storage/snapshot/resolve.go",
+	Decl:     "ResolveAll",
+	Hash:     "67045197f13f246f",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Holds,
+		Lookup_ProducerOf,
+		Lookup_a_held_output_is_not_written,
+		Lookup_a_missing_output_is_written,
+		Lookup_runsFor,
+		Lookup_sharing_a_run_does_not_share_the_write,
+		Lookup_two_types_with_different_producers_make_two_runs,
+		Lookup_two_types_with_one_producer_make_one_run,
+		Lookup_writes,
+	},
+}
+
 // SnapshotProduceVia is the recorded translation of 5 rules into
 // node/components/storage/snapshot/resolve.go, produceVia.
 //
@@ -4417,11 +4452,11 @@ var SnapshotProducer = Translation{
 //   - Lookup.an_offered_range_needs_some_whole_producer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.coverageAdmits, in spec/lean/Archival/Lookup.lean
 //
-// Code hash e15caa560c250df3; a test runs it.
+// Code hash 610a92cc0532cfd2; a test runs it.
 var SnapshotProduceVia = Translation{
 	File:     "node/components/storage/snapshot/resolve.go",
 	Decl:     "produceVia",
-	Hash:     "e15caa560c250df3",
+	Hash:     "610a92cc0532cfd2",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Producer,
@@ -4429,6 +4464,39 @@ var SnapshotProduceVia = Translation{
 		Lookup_a_partial_producer_may_fill_what_is_only_read,
 		Lookup_an_offered_range_needs_some_whole_producer,
 		Lookup_coverageAdmits,
+	},
+}
+
+// SnapshotShareRuns is the recorded translation of 9 rules into
+// node/components/storage/snapshot/resolve.go, shareRuns.
+//
+// Rules carried:
+//   - Lookup.Holds, in spec/lean/Archival/Lookup.lean
+//   - Lookup.ProducerOf, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_held_output_is_not_written, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_missing_output_is_written, in spec/lean/Archival/Lookup.lean
+//   - Lookup.runsFor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.sharing_a_run_does_not_share_the_write, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_types_with_different_producers_make_two_runs, in spec/lean/Archival/Lookup.lean
+//   - Lookup.two_types_with_one_producer_make_one_run, in spec/lean/Archival/Lookup.lean
+//   - Lookup.writes, in spec/lean/Archival/Lookup.lean
+//
+// Code hash d2f72a0d908dd083; a test runs it.
+var SnapshotShareRuns = Translation{
+	File:     "node/components/storage/snapshot/resolve.go",
+	Decl:     "shareRuns",
+	Hash:     "d2f72a0d908dd083",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Holds,
+		Lookup_ProducerOf,
+		Lookup_a_held_output_is_not_written,
+		Lookup_a_missing_output_is_written,
+		Lookup_runsFor,
+		Lookup_sharing_a_run_does_not_share_the_write,
+		Lookup_two_types_with_different_producers_make_two_runs,
+		Lookup_two_types_with_one_producer_make_one_run,
+		Lookup_writes,
 	},
 }
 

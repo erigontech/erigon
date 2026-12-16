@@ -54,7 +54,7 @@ func TestASourceIsFetchedBeforeWhatReadsItIsProduced(t *testing.T) {
 	require.Equal(t, VerbFetch, plan[0].Verb)
 	require.Equal(t, NamespaceBlocks, plan[0].Namespace)
 	require.Equal(t, VerbProduce, plan[1].Verb)
-	require.Equal(t, rcache, plan[1].Type)
+	require.Equal(t, []string{rcache}, plan[1].Types)
 }
 
 // A source that is held needs no fetch: residency decides whether a fetch is
@@ -139,4 +139,53 @@ func TestAPartialProducerIsRefusedForAnOfferedRange(t *testing.T) {
 	c.Offered = true
 	_, ok = produceVia(partial, rcache, c, map[string]bool{})
 	require.False(t, ok, "and must not fill what is offered as whole")
+}
+
+// Re-executing a range yields every output of that pass, so several types
+// wanting it are satisfied by one run and the cost is paid once.
+func TestTypesSharingAProducerAreSatisfiedByOneRun(t *testing.T) {
+	t.Parallel()
+	plan, ok := ResolveAll([]string{receipt, rcache}, holding(NamespaceBlocks))
+	require.True(t, ok)
+	require.Len(t, plan, 1, "one run, not one per type")
+	require.ElementsMatch(t, []string{receipt, rcache}, plan[0].Types)
+}
+
+// Coalescing the request is not coalescing the write: a run emits outputs for
+// types that already hold the range, and those must not be rewritten.
+func TestAnOutputAlreadyHeldIsNotWritten(t *testing.T) {
+	t.Parallel()
+	plan, ok := ResolveAll([]string{receipt, rcache}, holding(NamespaceBlocks, receipt))
+	require.True(t, ok)
+	require.Len(t, plan, 1)
+	require.Equal(t, []string{rcache}, plan[0].Types, "the held output stays as it is")
+}
+
+// What a shared producer reads is fetched once, for the same reason the run is
+// shared.
+func TestASharedSourceIsFetchedOnce(t *testing.T) {
+	t.Parallel()
+	c := holding()
+	c.Obtainable = func(ns string) bool { return ns == NamespaceBlocks }
+
+	plan, ok := ResolveAll([]string{receipt, rcache}, c)
+	require.True(t, ok)
+	require.Len(t, plan, 2)
+	require.Equal(t, VerbFetch, plan[0].Verb)
+	require.Equal(t, NamespaceBlocks, plan[0].Namespace)
+	require.ElementsMatch(t, []string{receipt, rcache}, plan[1].Types)
+}
+
+// Types that need different producers need different runs: sharing is per
+// producer, never per request.
+func TestTypesWithDifferentProducersKeepSeparateRuns(t *testing.T) {
+	t.Parallel()
+	c := holding(NamespaceBlocks)
+	c.OwnHistory = func(typ string) bool { return typ == "accounts" }
+
+	plan, ok := ResolveAll([]string{"accounts", rcache}, c)
+	require.True(t, ok)
+	require.Len(t, plan, 2)
+	require.Equal(t, "history-asof", plan[0].Producer)
+	require.Equal(t, "forward-execution", plan[1].Producer)
 }

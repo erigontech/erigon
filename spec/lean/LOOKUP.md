@@ -282,6 +282,15 @@ unread catalogue as empty. The disjunction over a type's producers does not
 rescue a set of partial ones: an offered range needs a whole producer or none of
 them will do.
 
+**One run serves every type it emits, and writes only what is missing.** Types
+wanting the same producer are satisfied by one run, because re-executing a range
+yields every output of that pass and a loop that ran it per type would pay for
+the same result several times. Sharing is per producer and never per request, so
+types wanting different producers still need different runs. Sharing the run is
+not sharing the write: a run emits outputs for types that already hold the range,
+and those are left as they are — the work would be wasted, and nothing may
+rewrite the bytes of a file another party holds open.
+
 ## Communicating the validation state
 
 This carries **state, not meaning**. What validated means for a file is specific

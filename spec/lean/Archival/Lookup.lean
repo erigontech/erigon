@@ -1066,6 +1066,67 @@ theorem an_offered_range_needs_some_whole_producer
   intro p hmem
   exact hps p hmem
 
+/-! ### One run serves every type it emits, and writes only what is missing
+
+    Re-executing a range yields every output of that pass, so types wanting the
+    same producer are satisfied by one run and the cost is paid once. Sharing the
+    run is not sharing the write: a run emits outputs for types that already hold
+    the range, and those must not be rewritten - the work is wasted, and nothing
+    may rewrite the bytes of a file another party holds open. -/
+
+/-- Which producer a type is to be run from. -/
+abbrev ProducerOf := Section -> Section
+
+/-- The runs a request needs: one per distinct producer, first ask first. -/
+def runsFor (producerOf : ProducerOf) (wanted : List Section) : List Section :=
+  wanted.foldl
+    (fun acc t => if acc.contains (producerOf t) then acc else acc ++ [producerOf t]) []
+
+/-- Whether a type already holds the range. -/
+abbrev Holds := Section -> Bool
+
+/-- What one run writes: the outputs it was asked for that are not already
+    held. -/
+def writes (asked : List Section) (holds : Holds) : List Section :=
+  asked.filter (fun t => !holds t)
+
+/-- **Types wanting one producer are satisfied by one run.** -/
+theorem two_types_with_one_producer_make_one_run
+    (producerOf : ProducerOf) (t1 t2 : Section) (hsame : producerOf t1 = producerOf t2) :
+    (runsFor producerOf [t1, t2]).length = 1 := by
+  simp [runsFor, hsame]
+
+/-- **Types wanting different producers need different runs.** Sharing is per
+    producer, never per request. -/
+theorem two_types_with_different_producers_make_two_runs
+    (producerOf : ProducerOf) (t1 t2 : Section) (hdiff : producerOf t2 ≠ producerOf t1) :
+    (runsFor producerOf [t1, t2]).length = 2 := by
+  simp [runsFor, hdiff]
+
+/-- **An output already held is not written.** -/
+theorem a_held_output_is_not_written
+    (asked : List Section) (holds : Holds) (t : Section) (h : holds t = true) :
+    t ∉ writes asked holds := by
+  simp [writes, h]
+
+/-- **An output that is missing is written.** Withholding the write is for what
+    is already there, not for what was asked and is absent. -/
+theorem a_missing_output_is_written
+    (asked : List Section) (holds : Holds) (t : Section)
+    (hmem : t ∈ asked) (h : holds t = false) :
+    t ∈ writes asked holds := by
+  simp [writes, h, hmem]
+
+/-- **Sharing the run does not share the write.** One run answers both asks and
+    writes only the one that is missing. -/
+theorem sharing_a_run_does_not_share_the_write
+    (producerOf : ProducerOf) (t1 t2 : Section) (holds : Holds)
+    (hsame : producerOf t1 = producerOf t2)
+    (hheld : holds t1 = true) (hmissing : holds t2 = false) :
+    (runsFor producerOf [t1, t2]).length = 1 ∧ writes [t1, t2] holds = [t2] := by
+  refine ⟨two_types_with_one_producer_make_one_run producerOf t1 t2 hsame, ?_⟩
+  simp [writes, hheld, hmissing]
+
 /-! ### Core is what execution needs, and only the rest may be dropped
 
     A namespace is core when execution cannot succeed without it, which is a

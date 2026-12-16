@@ -142,6 +142,11 @@ may rewrite bytes another party holds open.
 Verify: one execution run requested for a range that three types need; outputs
 already present are left untouched, including their mtimes.
 
+The plan half of this is what B2 delivers: a produce step names the types the
+run is for, and a type already held never enters a plan, so the write set
+excludes it. The mtime half is only observable once a producer actually runs
+from a plan, which is C1's wiring, and the check belongs there.
+
 ## C — invalidation, and the defect
 
 ### C1 — the planner asks the registry, a set at a time
@@ -269,11 +274,10 @@ now, and unpickable later if they start fused.
 
 ## TODO — rules named but not claimed here
 
-- **Producer rules.** A3's declarations carry no spec claim: there is no rule yet
-  saying that one run emits several types, that a producer reads externally only
-  with its own-set requirement stated separately, or that a partial producer may
-  not satisfy a range offered as whole. The last of those is a correctness rule
-  and should be written before anything relies on `Whole`.
+- **A producer reads externally only with its own-set requirement stated
+  separately.** A3's declaration carries that distinction in `NeedsOwnHistory`
+  and no rule says it. The other two producer rules are now written and claimed:
+  coverage (`coverageAdmits`) in B1 and run sharing (`runsFor`, `writes`) in B2.
 
 - **Nameability of a produced file.** Whether a regenerated or remapped file may
   be advertised and attested under the name it reconstructs. Evolving

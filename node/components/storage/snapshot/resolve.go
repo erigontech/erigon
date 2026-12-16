@@ -35,11 +35,13 @@ func (v Verb) String() string {
 	return "produce"
 }
 
-// Step is one action, in the order it must happen.
+// Step is one action, in the order it must happen. One producer run makes
+// several types, so a produce step names every type it is being run for - and
+// only those, because an output already held is not rewritten.
 type Step struct {
 	Verb      Verb
-	Namespace string // what VerbFetch obtains
-	Type      string // what VerbProduce makes
+	Namespace string   // what VerbFetch obtains
+	Types     []string // what VerbProduce makes
 	Producer  string
 }
 
@@ -68,6 +70,55 @@ func Resolve(typ string, c Conditions) ([]Step, bool) {
 	return resolveType(typ, c, map[string]bool{})
 }
 
+// spec:Lookup.ProducerOf
+// spec:Lookup.Holds
+// spec:Lookup.writes
+// spec:Lookup.a_held_output_is_not_written
+// spec:Lookup.a_missing_output_is_written
+//
+// ResolveAll answers for several types at once. Types wanting the same producer
+// share one run: re-executing a range yields every output of that pass, so a
+// loop that ran it per type would pay for the same result several times.
+func ResolveAll(types []string, c Conditions) ([]Step, bool) {
+	var steps []Step
+	for _, typ := range types {
+		got, ok := Resolve(typ, c)
+		if !ok {
+			return nil, false
+		}
+		steps = append(steps, got...)
+	}
+	return shareRuns(steps), true
+}
+
+// spec:Lookup.runsFor
+// spec:Lookup.two_types_with_one_producer_make_one_run
+// spec:Lookup.two_types_with_different_producers_make_two_runs
+// spec:Lookup.sharing_a_run_does_not_share_the_write
+//
+// shareRuns merges the steps that do the same work, keeping each the first time
+// it is asked for: a producer is already ordered after everything it reads, so
+// merging a later ask into the earlier one cannot move work above its sources.
+func shareRuns(steps []Step) []Step {
+	out := make([]Step, 0, len(steps))
+	at := map[string]int{}
+	for _, step := range steps {
+		key := step.Verb.String() + " " + step.Namespace + step.Producer
+		i, seen := at[key]
+		if !seen {
+			at[key] = len(out)
+			out = append(out, step)
+			continue
+		}
+		for _, typ := range step.Types {
+			if !slices.Contains(out[i].Types, typ) {
+				out[i].Types = append(out[i].Types, typ)
+			}
+		}
+	}
+	return out
+}
+
 func resolveType(typ string, c Conditions, onPath map[string]bool) ([]Step, bool) {
 	if c.Held(QualifyType(typ).Namespace) {
 		return nil, true
@@ -94,7 +145,7 @@ func produceVia(ps []Producer, typ string, c Conditions, onPath map[string]bool)
 		if !ok {
 			continue
 		}
-		return append(steps, Step{Verb: VerbProduce, Type: typ, Producer: p.Name}), true
+		return append(steps, Step{Verb: VerbProduce, Types: []string{typ}, Producer: p.Name}), true
 	}
 	return nil, false
 }
