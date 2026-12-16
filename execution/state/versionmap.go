@@ -1867,7 +1867,7 @@ func accountLifecycleLocked(vm *VersionMap, e *AccountEntry, txIdx int, resolved
 
 	revivalLimit := txIdx - 1
 	if hi, ok := highestBelowRecord(vm, &e.AccountValues, revivalLimit, resolvedRevivalsOnly); ok && hi >= destroyedAt {
-		if c, _ := e.AccountValues.Get(hi); hi > destroyedAt || c.accSource != AccountFromBAL {
+		if c, ok := e.AccountValues.Get(hi); hi > destroyedAt || (ok && c.accSource != AccountFromBAL) {
 			return LifecycleRevived, canonicalVer, destroyedAt, wipeInc
 		}
 	}

@@ -30,9 +30,13 @@ by a write-side test.
 ## Entry classification
 
 - **R1 — `account` is a READ.** It is the committed DB baseline at **origin**
-  (immutable). It is never stamped at a tx version, with one documented exception —
-  the coinbase fee-revival materialized record (see the R6 refinement below), which
-  the relative-balance work removes at its root.
+  (immutable), resolved by R4 when no field cell covers the read. One production path
+  breaks the "origin-only" reading and is part of the contract, not a footnote: the
+  coinbase fee-revival path materializes an in-block `account` (`ValuesPath`) record
+  stamped at a tx version, carrying real field values (R6 refinement). So an
+  `account`-sourced read is **not** always the origin baseline, and validation must not
+  assume it is — the recordServed discriminator (R5/R7) tells a record-served read from
+  a field-cell read. The relative-balance work removes this materialized record at its root.
 - **R2 — `selfDestruct` / `createContract` are WRITES.** Lifecycle, at the tx
   version. Existence, creation, and destruction are answered *here*.
 - **R3 — field cells (balance/nonce/incarnation/codeHash/code/storage) are
@@ -54,7 +58,7 @@ by a write-side test.
   `TestR6Refinement_InBlockMaterializedRecordServesRealCellLessField`).** The store
   as it stands also materializes an in-block `account` record carrying *real* field
   values at a tx version, outside creation: the coinbase fee-revival path
-  (`exec3_parallel.go`) writes an AddressPath account with the credited balance and
+  (`exec3_parallel.go`) writes a `ValuesPath` account record with the credited balance and
   the live nonce, and does not always emit companion field cells (e.g. on Amsterdam,
   or when the version-map floor nonce already matches). A later cell-less field read
   then resolves that record's real value, at an in-block version — identical in shape
