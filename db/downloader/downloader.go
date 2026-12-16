@@ -2675,7 +2675,7 @@ func newTorrentClient(
 	// We're using part-file-only piece completion. This requires hashing incomplete files at
 	// start-up, but the expectation is that files should not be partial. Also managing separate
 	// piece completion complicates user management of snapshots.
-	m = storage.NewFileOpts(storage.NewFileClientOpts{
+	m = newSnapshotFileStorage(storage.NewFileClientOpts{
 		ClientBaseDir: snapDir,
 		UsePartFiles:  g.Some(true),
 		Logger:        cfg.Slogger.With("names", "storage"),
@@ -2999,7 +2999,7 @@ func (d *Downloader) Supersede(name string) error {
 
 	opts := d.makeAddTorrentOpts(infoHash)
 	opts.InfoBytes = infoBytes
-	opts.Storage = storage.NewFileOpts(storage.NewFileClientOpts{
+	opts.Storage = newSnapshotFileStorage(storage.NewFileClientOpts{
 		ClientBaseDir: filepath.Join(d.snapDir(), snaptype.MergedDirName),
 	})
 	held, _ := d.torrentClient.AddTorrentOpt(opts)
