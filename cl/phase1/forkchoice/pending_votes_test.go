@@ -136,3 +136,53 @@ func TestPendingVotesOfALaterSlot(t *testing.T) {
 	message, _ := f.getLatestMessage(0)
 	require.Equal(t, common.Hash{2}, message.Root)
 }
+
+// Two queued slots never share the reused queue, so a slot start applies only the votes of its previous slot.
+func TestPendingVotesOfTwoQueuedSlots(t *testing.T) {
+	f := newPendingVotesTestStore(true)
+	vote := func(slot uint64, root common.Hash, index uint64) {
+		f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{Slot: slot, BeaconBlockRoot: root}}, []uint64{index})
+	}
+	f.tickToSlot(1)
+	vote(1, common.Hash{1}, 0)
+	f.tickToSlot(2)
+	vote(2, common.Hash{2}, 1)
+	vote(3, common.Hash{3}, 2)
+	f.tickToSlot(3)
+	message, _ := f.getLatestMessage(1)
+	require.Equal(t, common.Hash{2}, message.Root)
+	_, has := f.getLatestMessage(2)
+	require.False(t, has, "a vote must not count before its slot has passed")
+	f.tickToSlot(4)
+	message, _ = f.getLatestMessage(2)
+	require.Equal(t, common.Hash{3}, message.Root)
+}
+
+// The start of a slot keeps the applied queue for the next queued slot, so queueing does not allocate a queue.
+func TestPendingVotesReuseTheAppliedQueue(t *testing.T) {
+	f := newPendingVotesTestStore(false)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	slot := uint64(0)
+	require.Zero(t, testing.AllocsPerRun(10, func() {
+		f.queueVotes(LatestMessage{Slot: slot}, []uint64{0})
+		slot++
+		f.applyPendingVotes(slot)
+	}))
+}
+
+// Until the start of the first Gloas slot runs, a vote whose slot has passed counts with the pre-Gloas rules.
+func TestVoteBeforeTheDeferredFirstGloasSlotStart(t *testing.T) {
+	f := newPendingVotesTestStore(true)
+	f.beaconCfg.GloasForkEpoch = 1
+	f.beaconCfg.InitializeForkSchedule()
+	last := f.beaconCfg.SlotsPerEpoch - 1
+	f.setTimeWithSlotStartsRun(last * f.beaconCfg.SecondsPerSlot * 1000)
+	f.timeMs.Store((last + 1) * f.beaconCfg.SecondsPerSlot * 1000)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updateLatestMessages(&solid.Attestation{Data: &solid.AttestationData{Slot: last - 1, BeaconBlockRoot: common.Hash{1}, CommitteeIndex: 1}}, []uint64{0})
+	message, _ := f.getLatestMessage(0)
+	require.Equal(t, LatestMessage{Slot: last - 1, Root: common.Hash{1}}, message)
+}
