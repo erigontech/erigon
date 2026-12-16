@@ -161,6 +161,10 @@ func TestDefaultSetDelegate(t *testing.T) {
 	setDelegate := setDelegateInput(wallet)
 	const writeGas = 9000
 	const entryGas = 100
+	fundedSenderBudget := mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasAuthBase}
+	emptySenderBudget := mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasAuthBase + params.StateGasNewAccount}
+	revertBudget := mdgas.MdGas{Execution: 20_000}
+
 	for _, tc := range []struct {
 		name         string
 		data         []byte
@@ -170,16 +174,28 @@ func TestDefaultSetDelegate(t *testing.T) {
 		budget       mdgas.MdGas
 		wantErr      error
 	}{
-		{name: "first delegation", data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasAuthBase}},
-		{name: "new sender", newAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasNewAccount + params.StateGasAuthBase}},
-		{name: "existing empty sender", emptyAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasNewAccount + params.StateGasAuthBase}},
-		{name: "sender signed another message", wrongHash: true, data: setDelegate, budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
-		{name: "selector without address", data: setDelegate[:4], budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
-		{name: "address followed by another byte", data: append(setDelegateInput(wallet), 0), budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
-		{name: "zero delegate", data: setDelegateInput(common.Address{}), budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
-		{name: "insufficient execution gas", data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas - 1, State: params.StateGasAuthBase}, wantErr: vm.ErrOutOfGas},
-		{name: "insufficient state gas", newAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: 20_000, State: params.StateGasNewAccount + params.StateGasAuthBase - 1}, wantErr: vm.ErrOutOfGas},
-		{name: "existing empty sender without account gas", emptyAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: 20_000, State: params.StateGasAuthBase}, wantErr: vm.ErrOutOfGas},
+		{name: "first delegation", data: setDelegate, budget: fundedSenderBudget},
+		{name: "new sender", newAccount: true, data: setDelegate, budget: emptySenderBudget},
+		{name: "existing empty sender", emptyAccount: true, data: setDelegate, budget: emptySenderBudget},
+		{name: "sender signed another message", wrongHash: true, data: setDelegate, budget: revertBudget, wantErr: vm.ErrExecutionReverted},
+		{name: "selector without address", data: setDelegate[:4], budget: revertBudget, wantErr: vm.ErrExecutionReverted},
+		{name: "address followed by another byte", data: append(setDelegateInput(wallet), 0), budget: revertBudget, wantErr: vm.ErrExecutionReverted},
+		{name: "zero delegate", data: setDelegateInput(common.Address{}), budget: revertBudget, wantErr: vm.ErrExecutionReverted},
+		{
+			name: "insufficient execution gas", data: setDelegate,
+			budget:  mdgas.MdGas{Execution: fundedSenderBudget.Execution - 1, State: fundedSenderBudget.State},
+			wantErr: vm.ErrOutOfGas,
+		},
+		{
+			name: "insufficient state gas", newAccount: true, data: setDelegate,
+			budget:  mdgas.MdGas{Execution: 20_000, State: emptySenderBudget.State - 1},
+			wantErr: vm.ErrOutOfGas,
+		},
+		{
+			name: "existing empty sender without account gas", emptyAccount: true, data: setDelegate,
+			budget:  mdgas.MdGas{Execution: 20_000, State: params.StateGasAuthBase},
+			wantErr: vm.ErrOutOfGas,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
@@ -210,7 +226,7 @@ func TestDefaultSetDelegate(t *testing.T) {
 			code, err := ts.GetCode(sender)
 			require.NoError(t, err)
 			if tc.wantErr == nil {
-				require.Equal(t, types.AddressToDisabledDelegation(accounts.InternAddress(wallet)), code)
+				require.Equal(t, types.AddressToECDSADisabledDelegation(accounts.InternAddress(wallet)), code)
 				require.Zero(t, ctx.StateGasLeft())
 			} else {
 				require.Empty(t, code)
@@ -242,7 +258,7 @@ func TestDefaultSetDelegateDispatch(t *testing.T) {
 		{name: "another account without code", target: &other, data: setDelegate},
 		{name: "another selector", data: anotherSelector},
 		{name: "sender with an EIP-7702 delegation", data: setDelegate, senderCode: types.AddressToDelegation(accounts.InternAddress(other))},
-		{name: "sender with an ECDSA-disabled delegation", data: setDelegate, senderCode: types.AddressToDisabledDelegation(accounts.InternAddress(other))},
+		{name: "sender with an ECDSA-disabled delegation", data: setDelegate, senderCode: types.AddressToECDSADisabledDelegation(accounts.InternAddress(other))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
@@ -625,7 +641,7 @@ func TestProofDataIsPrivate(t *testing.T) {
 	}
 }
 
-func TestFrameTargetWithDisabledDelegationIsChargedLikeEIP7702(t *testing.T) {
+func TestFrameTargetWithECDSADisabledDelegationIsChargedLikeEIP7702(t *testing.T) {
 	used := func(code func(accounts.Address) []byte) uint64 {
 		evm, tx := frameTestEnv(t)
 		ts := evm.TransactionState()
@@ -648,7 +664,7 @@ func TestFrameTargetWithDisabledDelegationIsChargedLikeEIP7702(t *testing.T) {
 	}
 	enabled := used(types.AddressToDelegation)
 	require.Equal(t, used(nil)+params.ColdAccountAccessCostEIP8038, enabled, "the delegate's access is charged")
-	require.Equal(t, enabled, used(types.AddressToDisabledDelegation))
+	require.Equal(t, enabled, used(types.AddressToECDSADisabledDelegation))
 }
 
 func TestFrameTransactionCommitsSelfDelegationBetweenFrames(t *testing.T) {

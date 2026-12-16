@@ -251,21 +251,24 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 	if _, ok := vm.Precompiles(v.evm.ChainRules())[address]; ok {
 		return
 	}
-	ctx := v.evm.FrameContext
-	sender := address.Value() == ctx.Transaction.SenderAddress
 	code, err := v.evm.TransactionState().GetCode(address)
 	if err != nil {
 		v.fail(err)
 		return
 	}
-	if delegated, ok := types.ParseDelegationForExecution(code, true); ok {
-		if !top || !sender || ctx.Transaction.Frames[ctx.Index].Mode == types.FrameProof {
+	ctx := v.evm.FrameContext
+	mode := ctx.Transaction.Frames[ctx.Index].Mode
+	isSender := address.Value() == ctx.Transaction.SenderAddress
+	allowDelegation := top && isSender && mode != types.FrameProof
+	allowEmptyCode := isSender || (top && mode == types.FrameVerify)
+	if delegate, ok := types.ParseDelegationForExecution(code, true); ok {
+		if !allowDelegation {
 			v.fail(errors.New("delegated validation target"))
 			return
 		}
-		v.dependencies[delegated.Value()] = struct{}{}
+		v.dependencies[delegate.Value()] = struct{}{}
 	}
-	if len(code) == 0 && !sender && !(top && ctx.Transaction.Frames[ctx.Index].Mode == types.FrameVerify) {
+	if len(code) == 0 && !allowEmptyCode {
 		v.fail(errors.New("validation target has no code"))
 	}
 }

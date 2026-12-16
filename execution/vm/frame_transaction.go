@@ -280,7 +280,7 @@ func (evm *EVM) setFrameDelegate(sender accounts.Address, data []byte, gas uint6
 	if gas < params.AccountWriteCostEIP8038 || !ctx.ChargeStateGas(stateGas) {
 		return 0, ErrOutOfGas
 	}
-	code := types.AddressToDisabledDelegation(accounts.InternAddress(delegate))
+	code := types.AddressToECDSADisabledDelegation(accounts.InternAddress(delegate))
 	if err := evm.intraBlockState.SetCode(sender, code, tracing.CodeChangeSelfDelegation); err != nil {
 		return gas, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}

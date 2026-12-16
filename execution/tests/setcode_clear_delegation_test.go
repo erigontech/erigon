@@ -240,7 +240,7 @@ func TestSelfdestructPreservesSelfDelegatedAuthority(t *testing.T) {
 				require.EqualValues(t, 1, nonce)
 				code, err := st.GetCode(addr)
 				require.NoError(t, err)
-				require.Equal(t, types.AddressToDisabledDelegation(accounts.InternAddress(nextDelegate)), code)
+				require.Equal(t, types.AddressToECDSADisabledDelegation(accounts.InternAddress(nextDelegate)), code)
 				require.Equal(t, uint256.Int{1}, storageAt(t, st, authority, 0))
 				balance, err := st.GetBalance(addr)
 				require.NoError(t, err)

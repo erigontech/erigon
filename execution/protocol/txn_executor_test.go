@@ -403,7 +403,7 @@ func TestEIP2780AuthorizationChargesAtRuntime(t *testing.T) {
 	require.Equal(t, accounts.InternAddress(auth.Address), delegatedTo)
 }
 
-func TestDisabledDelegationRejectsECDSASenderAndSkipsAuthorization(t *testing.T) {
+func TestECDSADisabledDelegationRejectsOrdinaryTxAndSkipsAuthorization(t *testing.T) {
 	const gasLimit = 1_000_000
 	auth, authority := eip2780TestAuthorization()
 	cfg := eip2780TestConfig(t)
@@ -411,7 +411,7 @@ func TestDisabledDelegationRejectsECDSASenderAndSkipsAuthorization(t *testing.T)
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()
 	wallet := accounts.InternAddress(common.Address{19: 0x42})
-	indicator := types.AddressToDisabledDelegation(wallet)
+	indicator := types.AddressToECDSADisabledDelegation(wallet)
 	require.NoError(t, ts.SetCode(authority, indicator, tracing.CodeChangeSelfDelegation))
 	require.NoError(t, ts.SetNonce(authority, auth.Nonce, tracing.NonceChangeUnspecified))
 	evm := newTestEVM(ts, cfg, gasLimit)
@@ -619,7 +619,7 @@ func TestEIP2780DelegationTargetAccessUsesWarmCost(t *testing.T) {
 	require.Zero(t, result.BlockStateGasUsed)
 }
 
-func TestDisabledDelegationTargetIsChargedLikeEIP7702(t *testing.T) {
+func TestECDSADisabledDelegationTargetIsChargedLikeEIP7702(t *testing.T) {
 	const blockGasLimit = 1_000_000
 	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
 	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
@@ -639,7 +639,7 @@ func TestDisabledDelegationTargetIsChargedLikeEIP7702(t *testing.T) {
 	}
 	enabled := used(types.AddressToDelegation(delegatedTo))
 	require.Equal(t, used(nil)+params.ColdAccountAccessCostEIP8038, enabled, "the delegate's access is charged")
-	require.Equal(t, enabled, used(types.AddressToDisabledDelegation(delegatedTo)))
+	require.Equal(t, enabled, used(types.AddressToECDSADisabledDelegation(delegatedTo)))
 }
 
 func TestEIP2780DelegationTargetIsNotReadWhenAccessChargeRunsOutOfGas(t *testing.T) {

@@ -3301,7 +3301,7 @@ func TestFramePoolSenderDisablesECDSA(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
 
-	disabled := accounts.NewCode(types.AddressToDisabledDelegation(accounts.InternAddress(common.Address{19: 0x42})))
+	disabled := accounts.NewCode(types.AddressToECDSADisabledDelegation(accounts.InternAddress(common.Address{19: 0x42})))
 	change := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
 	account := accounts.Account{Balance: *uint256.NewInt(common.Ether), CodeHash: disabled.Hash}
 	announced := change.ChangeBatch[0].Changes[0]

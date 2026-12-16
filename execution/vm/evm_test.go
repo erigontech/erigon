@@ -434,7 +434,7 @@ func TestSelfDelegationBeforeActivation(t *testing.T) {
 		undefined OpCode
 	}{
 		{"EIP-7702", types.AddressToDelegation(wallet), true, SETSELFDELEGATE},
-		{"EIP-7851", types.AddressToDisabledDelegation(wallet), false, 0xef},
+		{"EIP-7851", types.AddressToECDSADisabledDelegation(wallet), false, 0xef},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, ts.SetCode(authority, tc.indicator, tracing.CodeChangeUnspecified))
@@ -455,20 +455,20 @@ func TestSetSelfDelegateRules(t *testing.T) {
 	const readGas = 3 + 100 // PUSH1 and SETSELFDELEGATE
 	const writeGas = readGas + 9000
 	for _, tc := range []struct {
-		name     string
-		disabled bool
-		regular  bool
-		static   bool
-		target   byte
-		gas      uint64
-		wantErr  error
+		name          string
+		ecdsaDisabled bool
+		regular       bool
+		static        bool
+		target        byte
+		gas           uint64
+		wantErr       error
 	}{
-		{name: "disable", target: 0x42, gas: writeGas},
-		{name: "disable keeping delegate", target: 0x21, gas: writeGas},
-		{name: "rotate", disabled: true, target: 0x42, gas: writeGas},
-		{name: "keep disabled indicator", disabled: true, target: 0x21, gas: readGas},
+		{name: "disable ECDSA and change delegate", target: 0x42, gas: writeGas},
+		{name: "disable ECDSA and keep delegate", target: 0x21, gas: writeGas},
+		{name: "change delegate with ECDSA disabled", ecdsaDisabled: true, target: 0x42, gas: writeGas},
+		{name: "keep delegate with ECDSA disabled", ecdsaDisabled: true, target: 0x21, gas: readGas},
 		{name: "insufficient write gas", target: 0x42, gas: writeGas - 1, wantErr: ErrOutOfGas},
-		{name: "insufficient read gas", disabled: true, target: 0x21, gas: readGas - 1, wantErr: ErrOutOfGas},
+		{name: "insufficient read gas", ecdsaDisabled: true, target: 0x21, gas: readGas - 1, wantErr: ErrOutOfGas},
 		{name: "regular code", regular: true, gas: readGas, wantErr: ErrSelfDelegateWithoutDelegation},
 		{name: "static", static: true, gas: readGas, wantErr: ErrWriteProtection},
 	} {
@@ -482,8 +482,8 @@ func TestSetSelfDelegateRules(t *testing.T) {
 			code := []byte{byte(PUSH1), tc.target, byte(SETSELFDELEGATE), byte(STOP)}
 			require.NoError(t, ts.SetCode(wallet, code, tracing.CodeChangeContractCreation))
 			initial := types.AddressToDelegation(wallet)
-			if tc.disabled {
-				initial = types.AddressToDisabledDelegation(wallet)
+			if tc.ecdsaDisabled {
+				initial = types.AddressToECDSADisabledDelegation(wallet)
 			}
 			if tc.regular {
 				initial = code
@@ -501,7 +501,7 @@ func TestSetSelfDelegateRules(t *testing.T) {
 			require.Zero(t, left)
 			want := initial
 			if tc.wantErr == nil {
-				want = types.AddressToDisabledDelegation(accounts.InternAddress(common.Address{19: tc.target}))
+				want = types.AddressToECDSADisabledDelegation(accounts.InternAddress(common.Address{19: tc.target}))
 			}
 			got, err := ts.GetCode(authority)
 			require.NoError(t, err)

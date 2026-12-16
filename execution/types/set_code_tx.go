@@ -472,8 +472,8 @@ func AddressToDelegation(addr accounts.Address) []byte {
 	return append(params.DelegatedDesignationPrefix, addrVal[:]...)
 }
 
-// AddressToDisabledDelegation encodes an EIP-7851 delegation indicator with ECDSA disabled.
-func AddressToDisabledDelegation(addr accounts.Address) []byte {
+// AddressToECDSADisabledDelegation encodes an EIP-7851 delegation indicator with ECDSA disabled.
+func AddressToECDSADisabledDelegation(addr accounts.Address) []byte {
 	addrVal := addr.Value()
 	return append(params.ECDSADisabledDelegationPrefix, addrVal[:]...)
 }

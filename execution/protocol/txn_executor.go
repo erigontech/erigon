@@ -775,14 +775,14 @@ func (st *TxnExecutor) verifyAuthorities(auths []types.Authorization, chainID *u
 		if err != nil {
 			return gasRemaining, gasUsed, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
 		}
-		hasDelegation := !codeHash.IsEmpty()
-		if hasDelegation {
+		hasCode := !codeHash.IsEmpty()
+		if hasCode {
 			_, ok, err := st.state.GetDelegatedDesignation(authority, false)
 			if err != nil {
 				return gasRemaining, gasUsed, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
 			}
 			if !ok {
-				log.Debug("authority code is not empty or not delegated, skipping", "authIndex", i)
+				log.Debug("authority code disallows ECDSA authorization, skipping", "authIndex", i)
 				continue
 			}
 		}
@@ -813,7 +813,7 @@ func (st *TxnExecutor) verifyAuthorities(auths []types.Authorization, chainID *u
 			}
 			preTxDelegated, seen := preTxDelegates[authority]
 			if !seen {
-				preTxDelegated = hasDelegation
+				preTxDelegated = hasCode
 				preTxDelegates[authority] = preTxDelegated
 			}
 			if auth.Address != (common.Address{}) {

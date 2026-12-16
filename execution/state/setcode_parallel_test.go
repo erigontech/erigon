@@ -417,7 +417,7 @@ func TestPendingDelegationRevertsAndResets(t *testing.T) {
 	require.NoError(t, ts.CommitPendingDelegations())
 	got, err := ts.GetCode(authority)
 	require.NoError(t, err)
-	require.Equal(t, types.AddressToDisabledDelegation(first), got)
+	require.Equal(t, types.AddressToECDSADisabledDelegation(first), got)
 
 	ts.SetPendingDelegation(authority, second)
 	ts.Reset()

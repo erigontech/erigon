@@ -1509,7 +1509,7 @@ func (ts *TransactionState) CommitPendingDelegations() error {
 	slices.SortFunc(authorities, accounts.Address.Cmp)
 	for _, authority := range authorities {
 		delegate := j.pendingDelegations[authority]
-		if err := ts.SetCode(authority, types.AddressToDisabledDelegation(delegate), tracing.CodeChangeSelfDelegation); err != nil {
+		if err := ts.SetCode(authority, types.AddressToECDSADisabledDelegation(delegate), tracing.CodeChangeSelfDelegation); err != nil {
 			return err
 		}
 		j.pendingDelegationChange(authority, delegate)

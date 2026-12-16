@@ -72,7 +72,7 @@ func TestSelfDelegationOnNewHeadAndDuringCatchup(t *testing.T) {
 
 	authorities := []common.Address{{0xa1}, {0xa2}, {0xa3}, {0xa4}, {0xa5}}
 	next := accounts.InternAddress(common.Address{0xcc})
-	indicator := types.AddressToDisabledDelegation(next)
+	indicator := types.AddressToECDSADisabledDelegation(next)
 	m, pack := newSelfDelegationChain(t, authorities, next, WithAlwaysGenerateChangesets(false), WithMaxReorgDepth(2))
 	var codeChanges []*types.CodeChange
 	for _, account := range pack.Blocks[0].BlockAccessList() {
