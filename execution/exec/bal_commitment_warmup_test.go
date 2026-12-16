@@ -833,3 +833,44 @@ func TestBranchPrefetchReadsSplitLeafValues(t *testing.T) {
 		require.Equal(t, 0, db.totalLeafReads())
 	})
 }
+
+type failFirstAccountReadDB struct {
+	*leafPrefetchRecordingDB
+	failed atomic.Bool
+}
+
+func (db *failFirstAccountReadDB) BeginRo(context.Context) (kv.Tx, error) {
+	return &failFirstAccountReadTx{leafPrefetchRecordingTx: &leafPrefetchRecordingTx{db: db.leafPrefetchRecordingDB}, failed: &db.failed}, nil
+}
+
+type failFirstAccountReadTx struct {
+	*leafPrefetchRecordingTx
+	failed *atomic.Bool
+}
+
+func (tx *failFirstAccountReadTx) GetLatest(domain kv.Domain, k []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	v, step, err := tx.leafPrefetchRecordingTx.GetLatest(domain, k, opts)
+	if domain == kv.AccountsDomain && tx.failed.CompareAndSwap(false, true) {
+		return nil, 0, errors.New("account read failed")
+	}
+	return v, step, err
+}
+
+func TestBranchPrefetchRetriesALeafAfterAFailedRead(t *testing.T) {
+	acc := common.Address{19: 0x03}
+	branches := map[string][]byte{string(nibbles.HexToCompact(nil)): encodeTestBranch(map[int]branch.BranchCell{
+		0x3: {AccountAddr: acc[:], StateHash: bytes.Repeat([]byte{0xaa}, length.Hash)},
+	})}
+	db := &failFirstAccountReadDB{leafPrefetchRecordingDB: &leafPrefetchRecordingDB{branches: branches, reads: map[leafValueReadKey]int{}}}
+
+	prefetch := StartBranchPrefetch(t.Context(), db, 1)
+	for _, n := range []byte{0x1, 0x2} {
+		k := make([]byte, 64)
+		k[0], k[1] = 0x3, n
+		prefetch.WarmKey(k, 0, 0)
+		require.NoError(t, prefetch.WaitBufferFree(0))
+	}
+	prefetch.CloseAndWait()
+
+	require.Equal(t, 2, db.count(kv.AccountsDomain, acc[:]))
+}

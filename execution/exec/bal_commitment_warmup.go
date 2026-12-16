@@ -253,7 +253,12 @@ func (c *branchPrefetchContext) readOnce(domain kv.Domain, key []byte) {
 	if dup, _ := c.seen.ContainsOrAdd(string(key), struct{}{}); dup {
 		return
 	}
-	if v, _, err := c.tx.GetLatest(domain, key, kv.GetLatestOptions{}); err == nil && len(v) > 0 {
+	v, _, err := c.tx.GetLatest(domain, key, kv.GetLatestOptions{})
+	if err != nil {
+		c.seen.Remove(string(key))
+		return
+	}
+	if len(v) > 0 {
 		c.lastPageSink ^= v[len(v)-1]
 	}
 }
