@@ -954,27 +954,49 @@ func TestFramePoolQueuedCopyAfterStateRecovery(t *testing.T) {
 	})
 }
 
-func TestFramePoolQueuedBlobCopyStillSimulated(t *testing.T) {
-	ctx, pool, sender := framePoolEnv(t)
-	backend := pool.ethBackend.(*frameValidationBackend)
-	backend.balance = common.Ether
-	pool.pendingBlobFee.Store(1)
-	tx := framePoolTransaction(sender, 0, 1, 2)
-	tx.Fees.MaxFee.AddUint64(&tx.Fees.MaxFee, params.GasPerBlob)
-	frame := framePoolSlotWithBlob(t, tx)
+func TestFramePoolKicksPeerForQueuedCopyWithBadBlobProof(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, pool, sender := framePoolEnv(t)
+		pool.ethBackend.(*frameValidationBackend).balance = common.Ether
+		pool.pendingBlobFee.Store(1)
+		tx := framePoolTransaction(sender, 0, 1, 2)
+		tx.Fees.MaxFee.AddUint64(&tx.Fees.MaxFee, params.GasPerBlob)
+		frame := framePoolSlotWithBlob(t, tx)
 
-	remoteCopy := parseWrappedTestSlot(t, tx.ChainID, frame.Rlp)
-	submitRemoteTxns(t, pool, sender, remoteCopy)
-	require.Len(t, pool.remoteFrames.ready, 1)
+		remoteCopy := parseWrappedTestSlot(t, tx.ChainID, frame.Rlp)
+		remoteCopy.BlobBundles[0].Proofs[0][0] ^= 1
+		var remote TxnSlots
+		remote.Append(remoteCopy, sender[:], false)
+		submitRemoteBatchExpectingKicks(t, pool, remote, 1)
+		require.Len(t, pool.remoteFrames.ready, 1)
 
-	var local TxnSlots
-	local.Append(frame, sender[:], true)
-	reasons, err := pool.AddLocalTxns(ctx, local)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+		var local TxnSlots
+		local.Append(frame, sender[:], true)
+		reasons, err := pool.AddLocalTxns(ctx, local)
+		require.NoError(t, err)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+		entry := pool.byHash[string(frame.IDHash[:])]
+		require.NotNil(t, entry)
 
-	pool.processRemoteFrame(ctx, <-pool.remoteFrames.ready)
-	require.Len(t, backend.calls, 2, "the queued copy needs its own sidecar check even when the hash is pooled")
+		// GetBlobs shares the pool's buffers. Keep independent copies to detect in-place changes.
+		hashes := frame.GetBlobHashes()
+		before := pool.GetBlobs(hashes)[0]
+		require.NotEmpty(t, before.Blob)
+		before.Blob = bytes.Clone(before.Blob)
+		before.Proofs = slices.Clone(before.Proofs)
+
+		pool.processRemoteFrame(ctx, <-pool.remoteFrames.ready)
+		synctest.Wait()
+		require.Empty(t, pool.remoteFrames.pending)
+		require.Same(t, entry, pool.byHash[string(frame.IDHash[:])])
+		require.Same(t, frame, entry.TxnSlot)
+
+		after := pool.GetBlobs(hashes)[0]
+		require.True(t, bytes.Equal(before.Blob, after.Blob), "the queued copy changed the stored blob")
+		require.True(t, slices.Equal(before.Proofs, after.Proofs), "the queued copy changed the stored proofs")
+		require.Equal(t, before.Commitment, after.Commitment)
+		require.Same(t, before.Cells, after.Cells)
+	})
 }
 
 func TestFramePoolRejectionCacheWithinBatch(t *testing.T) {
