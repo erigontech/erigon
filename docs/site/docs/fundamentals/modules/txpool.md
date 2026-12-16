@@ -127,7 +127,7 @@ Flags:
       --tls.cert string                    certificate for client side TLS handshake
       --tls.key string                     key file for client side TLS handshake
       --trace string                       Write execution trace to the given file
-      --txpool.accountslots uint           Minimum executable slots guaranteed per account (default 16)
+      --txpool.accountslots uint           Per-sender spam threshold for ordinary transactions received from peers (default 16)
       --txpool.api.addr string             txpool service <host>:<port> (default "localhost:9094")
       --txpool.blobpricebump uint          Price bump percentage to replace an existing blob (type-3) transaction (default 100)
       --txpool.blobslots uint              Max allowed total number of blobs (within type-3 txs) per account (default 48)

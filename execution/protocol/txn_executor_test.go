@@ -1970,9 +1970,8 @@ func TestPrecompileCallRunsOutOfGas(t *testing.T) {
 	require.False(t, PrecompileCallRunsOutOfGas(hash(need), beforeFloor))
 }
 
-// TestSenderWithDelegationDesignatorIsNotEOABeforePrague pins that the EIP-7702 exemption
-// from EIP-3607 starts at Prague: before it, a sender whose code is a delegation designator
-// is a contract like any other.
+// Before Prague, EIP-3607 rejects senders whose code matches the EIP-7702
+// delegation indicator just as it rejects senders with any other code.
 func TestSenderWithDelegationDesignatorIsNotEOABeforePrague(t *testing.T) {
 	const blockGasLimit = 1_000_000
 	const gasLimit = 100_000

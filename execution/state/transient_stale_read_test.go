@@ -112,15 +112,8 @@ func TestTransientStale_FieldGettersPreferCells(t *testing.T) {
 	assert.Equal(t, uint64(3), inc, "incarnation must come from the IncarnationPath cell")
 }
 
-// TestTransientStale_GetDelegatedDesignation is the warm-callcode consensus
-// regression. A prior tx published an AddressPath account record with an EMPTY
-// code hash (stale) alongside CodePath/CodeHashPath cells carrying a delegation.
-// GetDelegatedDesignation goes through getStateObject, which on the noMaterialize
-// path rebuilds a transient from the AddressPath record. It must reconcile the
-// transient's code with the CodePath cell — otherwise it sees empty code,
-// reports "not delegated", the EIP-7702 authorization is skipped, the delegation
-// persists, and a later CALL runs the delegated code and runs out of gas
-// (execution over-counts gas, producing a wrong receipt/trie root).
+// The account record can still show an empty code hash after a prior transaction
+// writes a delegation. The lookup must use the indicator in the CodePath cell.
 func TestTransientStale_GetDelegatedDesignation(t *testing.T) {
 	authority := accounts.InternAddress([20]byte{0x35, 0x85, 0x97, 0xa2})
 	target := accounts.InternAddress([20]byte{0x55, 0xe5, 0xb3, 0x85})

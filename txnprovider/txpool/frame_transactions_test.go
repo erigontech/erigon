@@ -3288,6 +3288,7 @@ func framePoolEnv(t *testing.T) (context.Context, *TxPool, common.Address) {
 	return ctx, pool, sender
 }
 
+// Disabling ECDSA evicts the sender's ordinary transaction but keeps its frame transaction.
 func TestFramePoolSenderDisablesECDSA(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	frame := framePoolSlot(t, sender, 1, 2)

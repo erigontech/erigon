@@ -37,10 +37,8 @@ import (
 	"github.com/erigontech/erigon/execution/vm/program"
 )
 
-// TestSetCodeClearDelegationPurgesCodeDomain verifies the account/code invariant
-// across the EIP-7702 delegation lifecycle: setting a delegation stores its
-// designator in CodeDomain, while clearing it deletes the entry and restores
-// the authority's empty code hash.
+// Clearing an EIP-7702 delegation must remove the indicator from CodeDomain
+// and restore the authority's empty code hash.
 func TestSetCodeClearDelegationPurgesCodeDomain(t *testing.T) {
 	senderKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	require.NoError(t, err)

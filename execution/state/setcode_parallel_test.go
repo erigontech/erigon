@@ -278,12 +278,8 @@ func TestSetCodeParallel_NoMaterialize_DelegateThenRevokeBALCreatedAccount(t *te
 	assert.False(t, hasCodeWrite)
 }
 
-// TestGetDelegatedDesignationParallel_NoMaterialize_OwnWrite pins the multi-hop
-// EIP-7702 case: a delegation set earlier in the same tx must be visible to
-// GetDelegatedDesignation (used for the auth state-gas refund). On the
-// noMaterialize path stateObject.Code() resolves via the versionMap floor
-// (prior-tx only) and would miss this tx's own SetCode without the code seed in
-// reconstructCellFlags.
+// A later EIP-7702 authorization must see a delegation set earlier in the
+// same transaction, even before the write reaches the version map.
 func TestGetDelegatedDesignationParallel_NoMaterialize_OwnWrite(t *testing.T) {
 	target := accounts.InternAddress([20]byte{0xBB, 0xBB})
 	delegationCode := types.AddressToDelegation(target)

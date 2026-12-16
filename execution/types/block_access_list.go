@@ -233,6 +233,8 @@ type NonceChange struct {
 	Value uint64
 }
 
+// CodeChange records an account's new code at a block access index.
+// Empty Bytecode clears the code. Unchanged code has no entry.
 type CodeChange struct {
 	Index    uint32
 	Bytecode []byte

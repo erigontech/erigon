@@ -963,9 +963,8 @@ func (ts *TransactionState) ResolveCode(addr accounts.Address, followDelegation 
 // GetDelegatedDesignation returns the target stored in the account's raw code.
 // EIP-7851 execution accepts both indicators. ECDSA authorization accepts only EIP-7702.
 func (ts *TransactionState) GetDelegatedDesignation(addr accounts.Address, allowECDSADisabled bool) (accounts.Address, bool, error) {
-	// eip-7702 - for account read recording we don't count this as
-	// it may not result in an actual gas recorded access - if it
-	// is it will be marked via a direct call
+	// Parallel execution tracks the authority's code read for conflict detection.
+	// The caller handles any gas charge and warming for the delegate.
 	code, _, _, err := readCode(ts, addr)
 	if err != nil {
 		return accounts.ZeroAddress, false, err
@@ -1497,7 +1496,8 @@ func (ts *TransactionState) SetPendingDelegation(authority, delegate accounts.Ad
 	}
 }
 
-// CommitPendingDelegations writes in address order so tracing is deterministic.
+// CommitPendingDelegations makes the new delegates visible to later frames.
+// An enclosing atomic batch can still roll back these changes.
 func (ts *TransactionState) CommitPendingDelegations() error {
 	j := ts.journal
 	if len(j.pendingDelegations) == 0 {
@@ -1505,6 +1505,7 @@ func (ts *TransactionState) CommitPendingDelegations() error {
 	}
 	authorities := make([]accounts.Address, 0, len(j.pendingDelegations))
 	authorities = slices.AppendSeq(authorities, maps.Keys(j.pendingDelegations))
+	// Write in address order so tracing is deterministic.
 	slices.SortFunc(authorities, accounts.Address.Cmp)
 	for _, authority := range authorities {
 		delegate := j.pendingDelegations[authority]

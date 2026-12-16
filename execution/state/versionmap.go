@@ -611,8 +611,8 @@ func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 			seed(e.Nonce, int(nonceChange.Index)-1)
 		}
 		for _, codeChange := range accountChanges.CodeChanges {
-			// Seed the whole code trio together: a CodePath cell without its
-			// CodeHashPath/CodeSizePath siblings lets a reader see code but no code hash.
+			// Readers look up bytecode, hash and size independently.
+			// Seed all three at the same version so the reads agree.
 			code := accounts.NewCode(codeChange.Bytecode)
 			v := Version{TxIndex: int(codeChange.Index) - 1}
 			vm.WriteCode(addr, v, code, true)

@@ -44,6 +44,8 @@ func gasSetSelfDelegate(evm *EVM, scope *CallContext, _ mdgas.MdGas, _ uint64) (
 		return mdgas.MdGasCost{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
 	current, delegated := types.ParseDelegationForExecution(code, true)
+	// Let the opcode report a missing delegation. Returning that error here
+	// would cause the interpreter to wrap it with ErrOutOfGas.
 	scope.hasDelegation = delegated
 	delegate := scope.peekAddress(evm)
 	if !delegated || delegate == accounts.ZeroAddress {

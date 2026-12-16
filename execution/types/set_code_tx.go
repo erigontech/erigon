@@ -449,7 +449,8 @@ func ParseECDSAEnabledDelegation(code []byte) (accounts.Address, bool) {
 	return ParseDelegationForExecution(code, false)
 }
 
-// ParseDelegationForExecution recognizes both indicators once EIP-7851 is active.
+// ParseDelegationForExecution accepts the EIP-7702 delegation indicator.
+// It also accepts the EIP-7851 indicator when allowECDSADisabled is true.
 func ParseDelegationForExecution(code []byte, allowECDSADisabled bool) (accounts.Address, bool) {
 	if len(code) != DelegateDesignationCodeSize || !(bytes.HasPrefix(code, params.DelegatedDesignationPrefix) ||
 		allowECDSADisabled && bytes.HasPrefix(code, params.ECDSADisabledDelegationPrefix)) {
@@ -465,13 +466,13 @@ func EcrecoverCodeAllowed(code []byte) bool {
 	return len(code) == 0 || delegated
 }
 
-// AddressToDelegation adds the delegation prefix to the specified address.
+// AddressToDelegation encodes an EIP-7702 delegation indicator with ECDSA enabled.
 func AddressToDelegation(addr accounts.Address) []byte {
 	addrVal := addr.Value()
 	return append(params.DelegatedDesignationPrefix, addrVal[:]...)
 }
 
-// AddressToDisabledDelegation encodes an EIP-7851 delegation with ECDSA authority disabled.
+// AddressToDisabledDelegation encodes an EIP-7851 delegation indicator with ECDSA disabled.
 func AddressToDisabledDelegation(addr accounts.Address) []byte {
 	addrVal := addr.Value()
 	return append(params.ECDSADisabledDelegationPrefix, addrVal[:]...)

@@ -264,6 +264,8 @@ func (evm *EVM) setFrameDelegate(sender accounts.Address, data []byte, gas uint6
 	}
 	delegate := common.Address(data[len(setDelegateSelector):])
 	ctx := evm.FrameContext
+	// Installing the first wallet permanently disables the sender's original key.
+	// Even with prior execution approval, that key must have signed this transaction.
 	if delegate == (common.Address{}) || !ctx.HasSecp256k1TransactionSignature(sender.Value()) {
 		return gas, ErrExecutionReverted
 	}

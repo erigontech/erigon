@@ -56,7 +56,7 @@ type FrameValidation struct {
 
 // FrameSignerDependency records a recovered signer's paid ECRECOVER code read,
 // including reads that reject the signer. CodeAllowed means the raw code is
-// empty or an exact EIP-7702 delegation designator.
+// empty or an EIP-7702 delegation indicator.
 // Canonical means the digest equals TXPARAM(0x08); Paymaster means the recovery
 // occurred in the separate payment frame.
 type FrameSignerDependency struct {
@@ -240,8 +240,9 @@ func (v *frameValidationTracer) fail(err error) {
 	}
 }
 
-// A delegated sender can validate through its wallet. Other delegated targets can
-// change the code of a pending validation, so the public pool excludes them.
+// During validation, only the sender may be a delegated target, and only at
+// the top level outside PROOF frames. The pool tracks both the sender and
+// its wallet because a code change at either address can affect validation.
 func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) {
 	if v.err != nil {
 		return

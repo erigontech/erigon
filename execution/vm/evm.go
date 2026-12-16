@@ -48,7 +48,7 @@ func (evm *EVM) IsProtocolVerifier(addr accounts.Address) bool {
 	return evm.chainRules.IsBogota && types.IsProtocolVerifier(addr)
 }
 
-// CallDelegation returns the designation used to price a call. A protocol
+// CallDelegation returns the delegate used to price a call. A protocol
 // verifier rejects ordinary calls without consulting the code at its address.
 func (evm *EVM) CallDelegation(addr accounts.Address) (accounts.Address, bool, error) {
 	if evm.IsProtocolVerifier(addr) {
