@@ -27,6 +27,7 @@ The first start on 3.10 converts the existing `chaindata/` to a new layout. The 
 * **Transaction pool**: the default `--txpool.globalqueue` is 10000 instead of 30000, and queued transactions above it are discarded. Set `--txpool.globalqueue=30000` to keep the old limit.
 * **Beacon API**: request bodies of the Caplin `POST` endpoints for validators and pool operations now have size limits, and pool batches have item limits. A larger body or batch gets a `400` response, so split large batches.
 * **Block tracing RPC**: in `debug_traceBlock`, `debug_traceBlockByNumber` and `debug_traceBlockByHash`, the `error` of a transaction that could not be traced is now the error message string, not a `{code, message}` object. Clients that read `error.message` must read `error`.
+* **RPC gas cap**: the default `--rpc.gascap` is 200M instead of 50M. A call without `gas` and with a nonzero gas price now needs the sender to cover 200M gas. Set `--rpc.gascap=50000000` to keep the old cap.
 
 ## Upgrading from 3.6 to 3.7
 
