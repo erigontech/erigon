@@ -44,8 +44,8 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 }
 
 // runPrecompile puts the output of a precompile that can append it into the buffer a RETURN of the
-// callee frame would use. A top-level call takes a fresh output instead, except identity: its caller
-// keeps the transaction's output, and may pass it as the input of the next transaction.
+// callee frame would use. At the top level only identity does: the input there can be the previous
+// transaction's output in that buffer, and only the copy of identity is safe when output and input overlap.
 func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if limit := evm.precompileGasCap; limit != 0 && p.RequiredGas(input) > uint64(limit) {
 		return nil, gas, ErrOutOfGas
@@ -106,6 +106,8 @@ type EVM struct {
 
 	// depth is the current call stack
 	depth int
+	// txOutput receives the top-level frame's output; nil means a fresh copy.
+	txOutput *[]byte
 	// outputs[depth] receives the output of a nested call at depth, a frame or a
 	// precompile. Only the caller reads it, and only until its next call.
 	outputs *[16][]byte
@@ -177,6 +179,7 @@ func NewEVM(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxContext, ts *state.
 func (evm *EVM) Reset(txCtx evmtypes.TxContext, ts *state.TransactionState) {
 	evm.TxContext = txCtx
 	evm.intraBlockState = ts
+	evm.txOutput = nil
 
 	evm.abort.Store(false)
 }
@@ -213,6 +216,7 @@ func (evm *EVM) ResetForSystemCall(blockCtx evmtypes.BlockContext, txCtx evmtype
 	evm.Context = blockCtx
 	evm.TxContext = txCtx
 	evm.intraBlockState = ts
+	evm.txOutput = nil
 	evm.config = vmConfig
 	evm.chainRules = chainRules
 	evm.traceFroms, evm.traceTos = nil, nil
@@ -984,6 +988,9 @@ func (evm *EVM) callTraceDepth(depth int) int {
 }
 
 func (evm *EVM) enterFrame(traced bool, depth int, typ OpCode, from, to accounts.Address, precompile bool, input []byte, startGas mdgas.MdGas, value uint256.Int, code []byte) {
+	if depth == 0 {
+		evm.txOutput = evm.intraBlockState.TxOutputBuffer()
+	}
 	evm.TraceFrame(from, to)
 	if traced {
 		evm.captureBegin(depth, typ, from, to, precompile, input, startGas, value, code)

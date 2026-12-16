@@ -537,6 +537,15 @@ func TestCachedPrecompileOwnershipAndGas(t *testing.T) {
 	}
 }
 
+// The cache clones a miss for itself, so Run returns the output of a precompile that cannot append as it is.
+func TestCachedPrecompileMissReturnsTheOutputOfRun(t *testing.T) {
+	p := &countingPrecompile{output: make([]byte, 64)}
+	c := newCachedPrecompile(p, wholeInputKey, [21]byte{209})
+	out, err := c.Run(fmt.Appendf(nil, "%s/%d", t.Name(), cacheTestID.Add(1)))
+	require.NoError(t, err)
+	require.Same(t, &p.output[0], &out[0])
+}
+
 func TestPrecompilesAppendTheirOutput(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)

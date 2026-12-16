@@ -88,24 +88,30 @@ func newCachedPrecompile(p PrecompiledContract, normalize func([]byte) ([]byte, 
 }
 
 func (c *cachedPrecompile) Run(input []byte) ([]byte, error) {
-	return c.RunAppend(nil, input)
+	return c.runCached(nil, input, false)
 }
 
 func (c *cachedPrecompile) RunAppend(dst, input []byte) ([]byte, error) {
+	return c.runCached(dst, input, true)
+}
+
+// runCached appends the output to dst. Without appendOutput, dst is nil and a precompile that cannot append
+// returns its own output, as it does without the cache.
+func (c *cachedPrecompile) runCached(dst, input []byte, appendOutput bool) ([]byte, error) {
 	in, ok := c.normalize(input)
 	if !ok || len(in) > maxCachedPrecompileInput {
-		return c.run(dst, input)
+		return c.run(dst, input, appendOutput)
 	}
 	gas := c.RequiredGas(input)
 	// Below its key length a call costs less than the insert a miss pays.
 	if gas < uint64(len(in)) {
-		return c.run(dst, input)
+		return c.run(dst, input, appendOutput)
 	}
 	key, check := maphash.Bytes(precompileSeed, in)^c.domainHash, maphash.Bytes(precompileCheckSeed, in)
 	if r, ok := precompileResults.Get(key); ok && r.domain == c.domain && r.check == check {
 		return append(dst, r.output...), nil
 	}
-	out, err := c.run(dst, input)
+	out, err := c.run(dst, input, appendOutput)
 	if err != nil {
 		return out, err
 	}
@@ -115,12 +121,12 @@ func (c *cachedPrecompile) RunAppend(dst, input []byte) ([]byte, error) {
 	return out, nil
 }
 
-func (c *cachedPrecompile) run(dst, input []byte) ([]byte, error) {
+func (c *cachedPrecompile) run(dst, input []byte, appendOutput bool) ([]byte, error) {
 	if appender, ok := c.PrecompiledContract.(outputAppender); ok {
 		return appender.RunAppend(dst, input)
 	}
 	out, err := c.PrecompiledContract.Run(input)
-	if err != nil {
+	if err != nil || !appendOutput {
 		return out, err
 	}
 	return append(dst, out...), nil
