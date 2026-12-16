@@ -30,7 +30,7 @@ import (
 )
 
 // ProtocolCommit is the eez-core-protocol revision the vendored vectors pin.
-const ProtocolCommit = "855fe0602484750861b4c31502a1a91355d33ed6"
+const ProtocolCommit = "84a5b5207880f192a6a5896cbfe0bac5249db47f"
 
 // RollupXCommit is the eez-rollupX revision whose follower rules the
 // rollupX rule set implements.

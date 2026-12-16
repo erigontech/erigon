@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "protocolCommit": "855fe0602484750861b4c31502a1a91355d33ed6",
+  "protocolCommit": "84a5b5207880f192a6a5896cbfe0bac5249db47f",
   "solidityOracle": "contracts/test/PublicInputsHashVectors.t.sol",
   "vectors": [
     {

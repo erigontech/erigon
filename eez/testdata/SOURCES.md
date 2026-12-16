@@ -9,7 +9,7 @@ Vectors and recordings consumed by the `eez/...` tests. Every expected value was
 | `rolling_hash_vectors.json` | `eez-association/eez-rollup0` at `a270a06a92131d1987d49903a4174eef04ce959c`, `crates/eez-protocol/tests/fixtures/` | `contracts/test/RollingHashVectors.t.sol` against `eez-core-protocol` `855fe0602484750861b4c31502a1a91355d33ed6` |
 | `public_inputs_hash_vectors.json` | same | `contracts/test/PublicInputsHashVectors.t.sol` against the same revision |
 
-Both files carry `schemaVersion`, `protocolCommit` and `solidityOracle`; the loaders in `eez/internal/testfixtures` reject any other values. The inputs of the rolling-hash vectors are fixed by the Solidity oracle, not by the file: rollup updates `[(1, 0x…11), (2^64-1, 0x…22)]`, proxy entry hash `0x…33`, call hash `0x…44`, return data `0xaabbcc`, static results `(true, 0xaabbcc)` then `(false, 0xdeadbeef)`.
+Both files carry `schemaVersion`, `protocolCommit` and `solidityOracle`; the loaders in `eez/internal/testfixtures` reject any other values. `protocolCommit` is rewritten to `84a5b5207880f192a6a5896cbfe0bac5249db47f`, the revision 699169 and 916969 run: both oracles, and `CallHashVectors.t.sol`, pass unchanged against it (Foundry 1.8.5, solc 0.8.34), so every expected value holds there. The inputs of the rolling-hash vectors are fixed by the Solidity oracle, not by the file: rollup updates `[(1, 0x…11), (2^64-1, 0x…22)]`, proxy entry hash `0x…33`, call hash `0x…44`, return data `0xaabbcc`, static results `(true, 0xaabbcc)` then `(false, 0xdeadbeef)`.
 
 License: `MIT OR Apache-2.0` (eez-rollup0).
 
