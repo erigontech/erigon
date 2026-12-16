@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -873,4 +874,72 @@ func TestBranchPrefetchRetriesALeafAfterAFailedRead(t *testing.T) {
 	prefetch.CloseAndWait()
 
 	require.Equal(t, 2, db.count(kv.AccountsDomain, acc[:]))
+}
+
+type closeDuringReadDB struct {
+	*leafPrefetchRecordingDB
+	blockOn kv.Domain
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (db *closeDuringReadDB) BeginRo(context.Context) (kv.Tx, error) {
+	return &closeDuringReadTx{leafPrefetchRecordingTx: &leafPrefetchRecordingTx{db: db.leafPrefetchRecordingDB}, db: db}, nil
+}
+
+type closeDuringReadTx struct {
+	*leafPrefetchRecordingTx
+	db *closeDuringReadDB
+}
+
+func (tx *closeDuringReadTx) GetLatest(domain kv.Domain, k []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	if domain == tx.db.blockOn {
+		tx.db.once.Do(func() {
+			close(tx.db.started)
+			<-tx.db.release
+		})
+	}
+	return tx.leafPrefetchRecordingTx.GetLatest(domain, k, opts)
+}
+
+func TestBranchPrefetchStartsNoLeafReadAfterClose(t *testing.T) {
+	acc := common.Address{19: 0x03}
+	slot := common.Hash{31: 0x04}
+	stor := slices.Concat(acc[:], slot[:])
+	branches := map[string][]byte{string(nibbles.HexToCompact(nil)): encodeTestBranch(map[int]branch.BranchCell{
+		0x3: {AccountAddr: acc[:], StorageAddr: stor, StateHash: bytes.Repeat([]byte{0xaa}, length.Hash)},
+	})}
+	for _, tc := range []struct {
+		name      string
+		blockOn   kv.Domain
+		acc, stor int
+	}{
+		{"close during the branch read", kv.CommitmentDomain, 0, 0},
+		{"close during the account read", kv.AccountsDomain, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &closeDuringReadDB{
+				leafPrefetchRecordingDB: &leafPrefetchRecordingDB{branches: branches, reads: map[leafValueReadKey]int{}},
+				blockOn:                 tc.blockOn,
+				started:                 make(chan struct{}),
+				release:                 make(chan struct{}),
+			}
+			prefetch := StartBranchPrefetch(t.Context(), db, 1)
+			k := make([]byte, 64)
+			k[0], k[1] = 0x3, 0x1
+			prefetch.WarmKey(k, 0, 0)
+			select {
+			case <-db.started:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the walk did not reach the blocked read")
+			}
+			prefetch.Close()
+			close(db.release)
+			prefetch.CloseAndWait()
+
+			require.Equal(t, tc.acc, db.count(kv.AccountsDomain, acc[:]))
+			require.Equal(t, tc.stor, db.count(kv.StorageDomain, stor))
+		})
+	}
 }

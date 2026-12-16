@@ -224,7 +224,7 @@ func balCommitmentContextFactory(db kv.RoDB, cacheStats *balCommitmentCacheStats
 			cacheStats: cacheStats,
 		}
 		if seen != nil {
-			return &branchPrefetchContext{balCommitmentContext: c, seen: seen}, tx.Rollback
+			return &branchPrefetchContext{balCommitmentContext: c, seen: seen, done: workerCtx.Done()}, tx.Rollback
 		}
 		return c, tx.Rollback
 	}
@@ -235,6 +235,7 @@ const seenKeySetCap = 1 << 16
 type branchPrefetchContext struct {
 	*balCommitmentContext
 	seen         *lru.Cache[string, struct{}]
+	done         <-chan struct{}
 	lastPageSink byte
 }
 
@@ -250,6 +251,11 @@ func (c *branchPrefetchContext) PrefetchLeaf(hashedKey, accountAddr, storageAddr
 }
 
 func (c *branchPrefetchContext) readOnce(domain kv.Domain, key []byte) {
+	select {
+	case <-c.done:
+		return
+	default:
+	}
 	if dup, _ := c.seen.ContainsOrAdd(string(key), struct{}{}); dup {
 		return
 	}
