@@ -329,7 +329,7 @@ func (t *voluntaryExitTestSuite) TestSeenValidatorIsIgnoredAfterPoolPrune() {
 	t.Require().True(t.gomockCtrl.Satisfied())
 }
 
-func (t *voluntaryExitTestSuite) TestImmediateVerificationIgnoresVerifiedDuplicateAfterPoolPrune() {
+func (t *voluntaryExitTestSuite) TestImmediateVerificationStoresVerifiedDuplicateAfterPoolEviction() {
 	const validatorIndex = uint64(10)
 	curEpoch := uint64(100)
 	msg := &SignedVoluntaryExitForGossip{
@@ -347,10 +347,17 @@ func (t *voluntaryExitTestSuite) TestImmediateVerificationIgnoresVerifiedDuplica
 	t.gomockCtrl.RecordCall(t.mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(2)
 
 	t.Require().NoError(t.voluntaryExitService.ProcessMessage(context.Background(), nil, msg))
-	t.Require().True(t.operationsPool.VoluntaryExitsPool.DeleteIfExist(validatorIndex))
-
-	t.Require().ErrorIs(t.voluntaryExitService.ProcessMessage(context.Background(), nil, msg), ErrIgnore)
+	for i := range uint64(10) {
+		t.Require().True(t.operationsPool.VoluntaryExitsPool.Insert(validatorIndex+1+i, msg.SignedVoluntaryExit))
+	}
 	t.Require().False(t.operationsPool.VoluntaryExitsPool.Has(validatorIndex))
+
+	t.Require().NoError(t.voluntaryExitService.ProcessMessage(context.Background(), nil, msg))
+	t.Require().True(t.operationsPool.VoluntaryExitsPool.Has(validatorIndex))
+
+	gossipMsg := *msg
+	gossipMsg.ImmediateVerification = false
+	t.Require().ErrorIs(t.voluntaryExitService.ProcessMessage(context.Background(), nil, &gossipMsg), ErrIgnore)
 	t.Require().True(t.gomockCtrl.Satisfied())
 }
 

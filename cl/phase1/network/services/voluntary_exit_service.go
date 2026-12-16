@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -46,6 +47,7 @@ type voluntaryExitService struct {
 	ethClock               eth_clock.EthereumClock
 	batchSignatureVerifier *BatchSignatureVerifier
 	seen                   *seenValidators
+	immediateMu            sync.Mutex
 	now                    func() time.Time
 }
 
@@ -194,6 +196,7 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 	if err != nil {
 		return err
 	}
+	restore := false
 
 	aggregateVerificationData := &AggregateVerificationData{
 		Signatures:  [][]byte{msg.SignedVoluntaryExit.Signature[:]},
@@ -201,23 +204,41 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 		Pks:         [][]byte{pk[:]},
 		SendingPeer: msg.Receiver,
 		Claim: func() error {
-			return s.seen.claimOrErrIgnore(voluntaryExit.ValidatorIndex)
+			if msg.ImmediateVerification {
+				s.immediateMu.Lock()
+			}
+			if s.seen.claim(voluntaryExit.ValidatorIndex) {
+				return nil
+			}
+			if msg.ImmediateVerification && !s.operationsPool.VoluntaryExitsPool.Has(voluntaryExit.ValidatorIndex) {
+				restore = true
+				return nil
+			}
+			if msg.ImmediateVerification {
+				s.immediateMu.Unlock()
+			}
+			return ErrIgnore
 		},
 	}
 
 	if !msg.ImmediateVerification {
 		aggregateVerificationData.F = func() {
-			s.storeVerifiedExit(msg.SignedVoluntaryExit)
+			s.storeVerifiedExit(msg.SignedVoluntaryExit, false)
 		}
 		return s.batchSignatureVerifier.VerifyVoluntaryExit(ctx, aggregateVerificationData)
 	}
 	return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, func() bool {
-		return s.storeVerifiedExit(msg.SignedVoluntaryExit)
+		defer s.immediateMu.Unlock()
+		return s.storeVerifiedExit(msg.SignedVoluntaryExit, restore)
 	})
 }
 
-func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit) bool {
-	if !s.operationsPool.VoluntaryExitsPool.Insert(exit.VoluntaryExit.ValidatorIndex, exit) {
+func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit, restore bool) bool {
+	if restore {
+		if !s.operationsPool.VoluntaryExitsPool.InsertAfterEviction(exit.VoluntaryExit.ValidatorIndex, exit) {
+			return false
+		}
+	} else if !s.operationsPool.VoluntaryExitsPool.Insert(exit.VoluntaryExit.ValidatorIndex, exit) {
 		return false
 	}
 	s.emitters.Operation().SendVoluntaryExit(exit)

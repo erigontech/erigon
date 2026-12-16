@@ -206,7 +206,7 @@ func TestBlsToExecutionChangeProcessMessage(t *testing.T) {
 			wantInPool: true,
 		},
 		{
-			name: "immediate verification ignores a verified change for a seen validator",
+			name: "immediate verification restores a verified change for a seen validator",
 			prepare: func(t *testing.T, testCtx *blsToExecutionChangeTestContext, st *state.CachingBeaconState, msg *SignedBLSToExecutionChangeForGossip) {
 				testCtx.service.(*blsToExecutionChangeService).seen.claim(validatorIndex)
 				st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(int(validatorIndex), matchingWithdrawalCredentials(testCtx.beaconCfg, msg.SignedBLSToExecutionChange.Message.From))
@@ -214,7 +214,7 @@ func TestBlsToExecutionChangeProcessMessage(t *testing.T) {
 				testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "ComputeSigningRoot", msg.SignedBLSToExecutionChange.Message, gomock.Any()).Return([32]byte{}, nil).Times(1)
 				testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(1)
 			},
-			wantErr: ErrIgnore,
+			wantInPool: true,
 		},
 	}
 
@@ -276,6 +276,39 @@ func TestBlsToExecutionChangeIgnoresSeenValidatorAfterPoolPrune(t *testing.T) {
 	gossipMsg.ImmediateVerification = false
 	require.ErrorIs(t, testCtx.service.ProcessMessage(context.Background(), nil, &gossipMsg), ErrIgnore)
 	require.True(t, testCtx.gomockCtrl.Satisfied())
+}
+
+func TestBlsToExecutionChangeStoresSeenValidatorAfterPoolEviction(t *testing.T) {
+	const validatorIndex = uint64(1)
+	testCtx, st := setupBLSToExecutionChangeTest(t)
+	service := testCtx.service.(*blsToExecutionChangeService)
+	msg := newSignedBLSToExecutionChangeForGossip(validatorIndex)
+	st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(
+		int(validatorIndex),
+		matchingWithdrawalCredentials(testCtx.beaconCfg, msg.SignedBLSToExecutionChange.Message.From),
+	)
+	syncHeadState(t, testCtx.syncedData, st)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	testCtx.gomockCtrl.RecordCall(
+		testCtx.mockFuncs,
+		"ComputeSigningRoot",
+		msg.SignedBLSToExecutionChange.Message,
+		gomock.Any(),
+	).Return([32]byte{}, nil).Times(2)
+
+	require.NoError(t, service.ProcessMessage(context.Background(), nil, msg))
+	for i := range uint64(10) {
+		key := common.Bytes96{byte(i + 10)}
+		testCtx.operationsPool.BLSToExecutionChangesPool.Insert(key, &cltypes.SignedBLSToExecutionChange{Signature: key})
+	}
+	require.False(t, testCtx.operationsPool.BLSToExecutionChangesPool.Has(msg.SignedBLSToExecutionChange.Signature))
+
+	require.NoError(t, service.ProcessMessage(context.Background(), nil, msg))
+	require.True(t, testCtx.operationsPool.BLSToExecutionChangesPool.Has(msg.SignedBLSToExecutionChange.Signature))
+
+	gossipMsg := *msg
+	gossipMsg.ImmediateVerification = false
+	require.ErrorIs(t, service.ProcessMessage(context.Background(), nil, &gossipMsg), ErrIgnore)
 }
 
 func TestBlsToExecutionChangeIgnoresVerifiedChangeThePoolSkips(t *testing.T) {

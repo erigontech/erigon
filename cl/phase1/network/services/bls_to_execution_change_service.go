@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/libp2p/go-libp2p/core/peer"
 
@@ -54,6 +55,7 @@ type blsToExecutionChangeService struct {
 	ethClock               eth_clock.EthereumClock
 	batchSignatureVerifier *BatchSignatureVerifier
 	seen                   *seenValidators
+	immediateMu            sync.Mutex
 }
 
 func NewBLSToExecutionChangeService(
@@ -154,6 +156,7 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 	if err != nil {
 		return err
 	}
+	restore := false
 
 	aggregateVerificationData := &AggregateVerificationData{
 		Signatures:  [][]byte{msg.SignedBLSToExecutionChange.Signature[:]},
@@ -161,10 +164,30 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 		Pks:         [][]byte{change.From[:]},
 		SendingPeer: msg.Receiver,
 		Claim: func() error {
-			return s.seen.claimOrErrIgnore(change.ValidatorIndex)
+			if msg.ImmediateVerification {
+				s.immediateMu.Lock()
+			}
+			if s.seen.claim(change.ValidatorIndex) {
+				return nil
+			}
+			if msg.ImmediateVerification && !s.hasPooledChange(change.ValidatorIndex) {
+				restore = true
+				return nil
+			}
+			if msg.ImmediateVerification {
+				s.immediateMu.Unlock()
+			}
+			return ErrIgnore
 		},
 	}
-	store := func() bool { return s.storeVerifiedChange(msg.SignedBLSToExecutionChange) }
+	store := func() bool {
+		defer func() {
+			if msg.ImmediateVerification {
+				s.immediateMu.Unlock()
+			}
+		}()
+		return s.storeVerifiedChange(msg.SignedBLSToExecutionChange, restore)
+	}
 	if msg.ImmediateVerification {
 		return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, store)
 	}
@@ -172,8 +195,21 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 	return s.batchSignatureVerifier.VerifyBlsToExecutionChange(ctx, aggregateVerificationData)
 }
 
-func (s *blsToExecutionChangeService) storeVerifiedChange(change *cltypes.SignedBLSToExecutionChange) bool {
-	if !s.operationsPool.BLSToExecutionChangesPool.Insert(change.Signature, change) {
+func (s *blsToExecutionChangeService) hasPooledChange(validatorIndex uint64) bool {
+	for _, change := range s.operationsPool.BLSToExecutionChangesPool.Raw() {
+		if change != nil && change.Message != nil && change.Message.ValidatorIndex == validatorIndex {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *blsToExecutionChangeService) storeVerifiedChange(change *cltypes.SignedBLSToExecutionChange, restore bool) bool {
+	if restore {
+		if !s.operationsPool.BLSToExecutionChangesPool.InsertAfterEviction(change.Signature, change) {
+			return false
+		}
+	} else if !s.operationsPool.BLSToExecutionChangesPool.Insert(change.Signature, change) {
 		return false
 	}
 	s.emitters.Operation().SendBlsToExecution(change)
