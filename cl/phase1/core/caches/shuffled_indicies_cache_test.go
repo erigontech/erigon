@@ -30,11 +30,17 @@ func useFreshCaches(t *testing.T) {
 	t.Helper()
 	prevMain := caches.ShuffledIndiciesCacheGlobal
 	prevLookahead := caches.LookaheadShuffledIndiciesCacheGlobal
+	prevActive := caches.ActiveValidatorsCacheGlobal
+	prevLookaheadActive := caches.LookaheadActiveValidatorsCacheGlobal
 	caches.ShuffledIndiciesCacheGlobal = caches.NewShuffledIndiciesCache("shuffled_indicies", caches.MaxShuffledIndiciesCacheSize)
 	caches.LookaheadShuffledIndiciesCacheGlobal = caches.NewShuffledIndiciesCache("lookahead_shuffled_indicies", caches.MaxLookaheadShuffledIndiciesCacheSize)
+	caches.ActiveValidatorsCacheGlobal = caches.NewActiveValidatorsCache("active_validators", caches.MaxActiveValidatorsCacheSize)
+	caches.LookaheadActiveValidatorsCacheGlobal = caches.NewActiveValidatorsCache("lookahead_active_validators", caches.MaxLookaheadActiveValidatorsCacheSize)
 	t.Cleanup(func() {
 		caches.ShuffledIndiciesCacheGlobal = prevMain
 		caches.LookaheadShuffledIndiciesCacheGlobal = prevLookahead
+		caches.ActiveValidatorsCacheGlobal = prevActive
+		caches.LookaheadActiveValidatorsCacheGlobal = prevLookaheadActive
 	})
 }
 
@@ -63,12 +69,13 @@ func TestGetShuffledIndicies(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				got, ok := caches.GetShuffledIndicies(tc.config, tc.epoch, func(uint64) (common.Hash, common.Hash, bool) {
+				got, root, ok := caches.GetShuffledIndicies(tc.config, tc.epoch, func(uint64) (common.Hash, common.Hash, bool) {
 					t.Fatal("callback must not run")
 					return common.Hash{}, common.Hash{}, false
 				})
 				require.False(t, ok)
 				require.Nil(t, got)
+				require.Equal(t, common.Hash{}, root)
 			})
 		}
 	})
@@ -82,13 +89,14 @@ func TestGetShuffledIndicies(t *testing.T) {
 			caches.LookaheadShuffledIndiciesCacheGlobal.Put(3, stateRoot, lookaheadShuffle)
 
 			var gotSlot uint64
-			got, ok := caches.GetShuffledIndicies(&cfg, 3, func(slot uint64) (common.Hash, common.Hash, bool) {
+			got, root, ok := caches.GetShuffledIndicies(&cfg, 3, func(slot uint64) (common.Hash, common.Hash, bool) {
 				gotSlot = slot
 				return blockRoot, stateRoot, true
 			})
 			require.True(t, ok)
 			require.Equal(t, 2*cfg.SlotsPerEpoch-1, gotSlot)
 			require.Equal(t, mainShuffle, got)
+			require.Equal(t, stateRoot, root)
 		}
 	})
 
@@ -97,22 +105,24 @@ func TestGetShuffledIndicies(t *testing.T) {
 		cfg := clparams.MainnetBeaconConfig
 		caches.LookaheadShuffledIndiciesCacheGlobal.Put(3, stateRoot, lookaheadShuffle)
 
-		got, ok := caches.GetShuffledIndicies(&cfg, 3, func(uint64) (common.Hash, common.Hash, bool) {
+		got, root, ok := caches.GetShuffledIndicies(&cfg, 3, func(uint64) (common.Hash, common.Hash, bool) {
 			return blockRoot, stateRoot, true
 		})
 		require.True(t, ok)
 		require.Equal(t, lookaheadShuffle, got)
+		require.Equal(t, stateRoot, root)
 	})
 	t.Run("ignores zero block root", func(t *testing.T) {
 		useFreshCaches(t)
 		cfg := clparams.MainnetBeaconConfig
 		caches.ShuffledIndiciesCacheGlobal.Put(3, common.Hash{}, mainShuffle)
 
-		got, ok := caches.GetShuffledIndicies(&cfg, 3, func(uint64) (common.Hash, common.Hash, bool) {
+		got, root, ok := caches.GetShuffledIndicies(&cfg, 3, func(uint64) (common.Hash, common.Hash, bool) {
 			return common.Hash{}, common.Hash{}, true
 		})
 		require.False(t, ok)
 		require.Nil(t, got)
+		require.Equal(t, common.Hash{}, root)
 	})
 	t.Run("returns cached empty shuffle", func(t *testing.T) {
 		useFreshCaches(t)
@@ -120,23 +130,83 @@ func TestGetShuffledIndicies(t *testing.T) {
 		caches.ShuffledIndiciesCacheGlobal.Put(3, blockRoot, []uint32{})
 		caches.LookaheadShuffledIndiciesCacheGlobal.Put(3, stateRoot, lookaheadShuffle)
 
-		got, ok := caches.GetShuffledIndicies(&cfg, 3, func(uint64) (common.Hash, common.Hash, bool) {
+		got, root, ok := caches.GetShuffledIndicies(&cfg, 3, func(uint64) (common.Hash, common.Hash, bool) {
 			return blockRoot, stateRoot, true
 		})
 		require.True(t, ok)
 		require.NotNil(t, got)
 		require.Empty(t, got)
+		require.Equal(t, stateRoot, root)
 	})
 	t.Run("returns cached empty lookahead shuffle", func(t *testing.T) {
 		useFreshCaches(t)
 		cfg := clparams.MainnetBeaconConfig
 		caches.LookaheadShuffledIndiciesCacheGlobal.Put(3, stateRoot, []uint32{})
 
-		got, ok := caches.GetShuffledIndicies(&cfg, 3, func(uint64) (common.Hash, common.Hash, bool) {
+		got, root, ok := caches.GetShuffledIndicies(&cfg, 3, func(uint64) (common.Hash, common.Hash, bool) {
 			return blockRoot, stateRoot, true
 		})
 		require.True(t, ok)
 		require.NotNil(t, got)
 		require.Empty(t, got)
+		require.Equal(t, stateRoot, root)
+	})
+}
+
+func TestGetActiveValidators(t *testing.T) {
+	blockRoot := common.Hash{0x01}
+	stateRoot := common.Hash{0x02}
+	active := []uint32{1, 2, 3}
+
+	t.Run("returns main cache hit and decision state root", func(t *testing.T) {
+		useFreshCaches(t)
+		cfg := clparams.MainnetBeaconConfig
+		caches.ActiveValidatorsCacheGlobal.Put(3, blockRoot, active)
+
+		got, root, ok := caches.GetActiveValidators(&cfg, 3, func(uint64) (common.Hash, common.Hash, bool) {
+			return blockRoot, stateRoot, true
+		})
+		require.True(t, ok)
+		require.Equal(t, active, got)
+		require.Equal(t, stateRoot, root)
+	})
+
+	t.Run("returns lookahead cache hit and decision state root", func(t *testing.T) {
+		useFreshCaches(t)
+		cfg := clparams.MainnetBeaconConfig
+		caches.LookaheadActiveValidatorsCacheGlobal.Put(3, stateRoot, active)
+
+		got, root, ok := caches.GetActiveValidators(&cfg, 3, func(uint64) (common.Hash, common.Hash, bool) {
+			return blockRoot, stateRoot, true
+		})
+		require.True(t, ok)
+		require.Equal(t, active, got)
+		require.Equal(t, stateRoot, root)
+	})
+
+	t.Run("returns decision state root on miss", func(t *testing.T) {
+		useFreshCaches(t)
+		cfg := clparams.MainnetBeaconConfig
+
+		got, root, ok := caches.GetActiveValidators(&cfg, 3, func(uint64) (common.Hash, common.Hash, bool) {
+			return blockRoot, stateRoot, true
+		})
+		require.False(t, ok)
+		require.Nil(t, got)
+		require.Equal(t, stateRoot, root)
+	})
+
+	t.Run("returns zero root when MaxSeedLookahead is zero", func(t *testing.T) {
+		useFreshCaches(t)
+		cfg := clparams.MainnetBeaconConfig
+		cfg.MaxSeedLookahead = 0
+
+		got, root, ok := caches.GetActiveValidators(&cfg, 3, func(uint64) (common.Hash, common.Hash, bool) {
+			t.Fatal("callback must not run")
+			return common.Hash{}, common.Hash{}, false
+		})
+		require.False(t, ok)
+		require.Nil(t, got)
+		require.Equal(t, common.Hash{}, root)
 	})
 }

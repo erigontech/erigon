@@ -47,12 +47,8 @@ func (b *CachingBeaconState) GetActiveValidatorsIndices(epoch uint64) []uint32 {
 		return cachedIndicies
 	}
 
-	var lookaheadRoot common.Hash
-	if cachedIndicies, ok := caches.GetActiveValidatorsIndicies(b.BeaconConfig(), epoch, func(decisionSlot uint64) (common.Hash, common.Hash, bool) {
-		decisionRoot, lookahead, ok := b.shufflingDecisionRootsAtSlot(decisionSlot)
-		lookaheadRoot = lookahead
-		return decisionRoot, lookahead, ok
-	}); ok {
+	cachedIndicies, lookaheadRoot, ok := caches.GetActiveValidators(b.BeaconConfig(), epoch, b.shufflingDecisionRootsAtSlot)
+	if ok {
 		b.activeValidatorsCache.Add(epoch, cachedIndicies)
 		return cachedIndicies
 	}
@@ -131,11 +127,7 @@ func (b *CachingBeaconState) ComputeCommittee(
 		shuffledIndicies = shuffledIndicesInterface
 	} else {
 		var lookaheadRoot common.Hash
-		shuffledIndicies, _ = caches.GetShuffledIndicies(beaconConfig, epoch, func(decisionSlot uint64) (common.Hash, common.Hash, bool) {
-			decisionRoot, lookahead, ok := b.shufflingDecisionRootsAtSlot(decisionSlot)
-			lookaheadRoot = lookahead
-			return decisionRoot, lookahead, ok
-		})
+		shuffledIndicies, lookaheadRoot, _ = caches.GetShuffledIndicies(beaconConfig, epoch, b.shufflingDecisionRootsAtSlot)
 		if shuffledIndicies == nil {
 			shuffledIndicies = make([]uint32, lenIndicies)
 			start := time.Now()

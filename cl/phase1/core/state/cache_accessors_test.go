@@ -272,6 +272,29 @@ func TestComputeCommitteeSharedShuffleCacheGate(t *testing.T) {
 	}
 }
 
+func TestSharedCacheGatesDoNotWriteLookahead(t *testing.T) {
+	t.Run("MinSeedLookahead zero", func(t *testing.T) {
+		useFreshSharedCaches(t)
+		s, epoch, targetSlot, indicies, _, _, lookaheadRoot := newComputeCommitteeTestState(t, 0, true)
+
+		_, err := s.ComputeCommittee(indicies, targetSlot, 0, 1)
+		require.NoError(t, err)
+		_, ok := caches.LookaheadShuffledIndiciesCacheGlobal.Get(epoch, lookaheadRoot)
+		require.False(t, ok)
+	})
+
+	t.Run("MaxSeedLookahead zero", func(t *testing.T) {
+		useFreshSharedCaches(t)
+		const epoch = uint64(2)
+		s, _, lookaheadRoot, _ := newActiveSetTestState(t, 1, 0, epoch, true)
+
+		_, err := s.GetBeaconCommitee(epoch*s.BeaconConfig().SlotsPerEpoch, 0)
+		require.NoError(t, err)
+		_, ok := caches.LookaheadActiveValidatorsCacheGlobal.Get(epoch, lookaheadRoot)
+		require.False(t, ok)
+	})
+}
+
 func newActiveSetTestState(t *testing.T, minSeedLookahead, maxSeedLookahead uint64, epoch uint64, atDecisionSlot bool) (*state.CachingBeaconState, common.Hash, common.Hash, []uint32) {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig

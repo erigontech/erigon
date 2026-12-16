@@ -43,26 +43,18 @@ func (c *ActiveValidatorsCache) Put(epoch uint64, root common.Hash, activeValida
 	c.cache.Add(activeValidatorsCacheKey{epoch: epoch, root: root}, activeValidators)
 }
 
-func GetActiveValidatorsIndicies(
+func GetActiveValidators(
 	cfg *clparams.BeaconChainConfig,
 	epoch uint64,
 	rootsAtSlot func(slot uint64) (blockRoot, stateRoot common.Hash, ok bool),
-) ([]uint32, bool) {
-	if cfg.MaxSeedLookahead == 0 {
-		return nil, false
-	}
-	blockRoot, stateRoot, ok := decisionRoots(cfg, epoch, rootsAtSlot)
-	if !ok {
-		return nil, false
-	}
-	if indicies, hit := ActiveValidatorsCacheGlobal.Get(epoch, blockRoot); hit && len(indicies) > 0 {
-		return indicies, true
-	}
-	if stateRoot == (common.Hash{}) {
-		return nil, false
-	}
-	if indicies, hit := LookaheadActiveValidatorsCacheGlobal.Get(epoch, stateRoot); hit && len(indicies) > 0 {
-		return indicies, true
-	}
-	return nil, false
+) ([]uint32, common.Hash, bool) {
+	return getByDecisionRoots(
+		cfg,
+		epoch,
+		ActiveValidatorsCacheGlobal,
+		LookaheadActiveValidatorsCacheGlobal,
+		rootsAtSlot,
+		cfg.MaxSeedLookahead != 0,
+		false,
+	)
 }
