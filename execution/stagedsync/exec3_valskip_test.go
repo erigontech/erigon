@@ -99,9 +99,9 @@ func TestValidateWithBlockerNamesHighestStaleWriter(t *testing.T) {
 			},
 			blocker: 4,
 		},
-		"dropped write above its replacement": {
+		"dropped balance write above its replacement re-runs after tx-1": {
 			reads:   []read{{state.Version{TxIndex: 2}, state.Version{TxIndex: 0}}},
-			blocker: 3,
+			blocker: reader,
 		},
 		"same writer, new incarnation": {
 			reads:   []read{{state.Version{TxIndex: 1}, state.Version{TxIndex: 1, Incarnation: 1}}},
