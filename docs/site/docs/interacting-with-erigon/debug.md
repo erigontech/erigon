@@ -362,12 +362,15 @@ Each `structLogs` entry has `pc`, `op`, `gas`, `gasCost` and `depth` (JSON numbe
 | `callTracer` | `onlyTopCall`, `withLog`, `includePrecompiles` (default `true`) |
 | `flatCallTracer` | `convertParityErrors`, `includePrecompiles` |
 | `prestateTracer` | `diffMode`, `disableCode`, `disableStorage`, `includeEmpty` |
+| `erc7562Tracer` | `ignoredOpcodes`, `withLog` |
 | `4byteTracer`, `noopTracer` | none |
 | `muxTracer` | an object that maps tracer names to their configuration |
 
 JavaScript tracers: `bigramTracer`, `evmdisTracer`, `opcountTracer`, `trigramTracer`, `unigramTracer`, and the legacy versions `callTracerLegacy`, `prestateTracerLegacy`, `4byteTracerLegacy` and `noopTracerLegacy`.
 
 `callTracer` frames omit `value` on `STATICCALL`, `to` on a failed `CREATE` or `CREATE2`, and `output` when it is empty. A reverted frame keeps the revert data in `output` and, when it can be decoded, the reason in `revertReason`. With `withLog`, logs of a failed frame and of its descendants are dropped. Each log has an `index` that is the log's index **within the block**, matching `eth_getLogs` and the receipts, in `debug_traceTransaction` and `debug_traceBlockByNumber`/`ByHash`; `debug_traceCall` counts from `0x0`, and `debug_traceCallMany` counts within each bundle. The root frame reports the transaction gas limit as `gas` and the receipt gas as `gasUsed`.
+
+`erc7562Tracer` returns a call tree like `callTracer`, where each frame also lists the opcodes it ran, the storage slots and transient slots it accessed and the code sizes it looked up, for the ERC-7562 validation rules; the root frame lists the `KECCAK256` preimages of the whole transaction. `ignoredOpcodes` replaces the default list of opcodes left out of `usedOpcodes`. A trace past 64 MiB fails with `trace exceeds the size limit`.
 
 #### Errors
 

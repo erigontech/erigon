@@ -34,6 +34,9 @@ var ErrNoActiveValidators = errors.New("no active validators")
 // contributions for slot. Members assigned to slot + 1 sign for slot, so the period of slot + 1 decides,
 // not the period of the state's slot: the head may still be one slot behind at the last slot of a period.
 func SyncCommitteeForMessageSlot(s *CachingBeaconState, slot uint64) (*solid.SyncCommittee, error) {
+	if !s.Version().HasSyncCommittee() {
+		return nil, ErrSyncCommitteeNotInState
+	}
 	cfg := s.BeaconConfig()
 	statePeriod := cfg.SyncCommitteePeriod(s.Slot())
 	switch cfg.SyncCommitteePeriod(slot + 1) {

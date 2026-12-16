@@ -166,6 +166,7 @@ func (b *BeaconState) SetValidatorSet(validatorSet *solid.ValidatorSet) {
 }
 
 func (b *BeaconState) init() {
+	clear(b.leaves)
 	b.touchedLeaves = make([]atomic.Uint32, StateLeafSizeLatest)
 }
 

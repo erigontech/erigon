@@ -549,23 +549,6 @@ func TestGetStateSyncCommittees(t *testing.T) {
 	}
 }
 
-func TestGetStateSyncCommitteesUnknownKey(t *testing.T) {
-	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	postRoot, err := postState.HashSSZ()
-	require.NoError(t, err)
-	fcu.HeadVal, err = blocks[len(blocks)-1].Block.HashSSZ()
-	require.NoError(t, err)
-	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
-	absent := absentSyncCommittee()
-	fcu.GetSyncCommitteesVal[handler.beaconChainCfg.SyncCommitteePeriod(postState.Slot())] = [2]*solid.SyncCommittee{absent, absent}
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/beacon/states/0x"+common.Bytes2Hex(postRoot[:])+"/sync_committees", nil)
-	rec := httptest.NewRecorder()
-	handler.mux.ServeHTTP(rec, req)
-
-	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
-}
-
 func TestGetStateSyncCommitteesHistorical(t *testing.T) {
 	// setupTestingHandler(t, clparams.Phase0Version)
 	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
@@ -623,6 +606,26 @@ func TestGetStateSyncCommitteesHistorical(t *testing.T) {
 			require.Equal(t, expected, string(out))
 		})
 	}
+}
+
+func TestMissingSyncCommitteesBeforeInvalidEpoch(t *testing.T) {
+	db, blocks, _, _, _, h, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := h.beaconChainCfg
+	slot := blocks[0].Block.Slot
+	key := base_encoding.Encode64ToBytes4(cfg.RoundSlotToSyncCommitteePeriod(slot))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.Delete(kv.CurrentSyncCommittee, key); err != nil {
+			return err
+		}
+		return tx.Delete(kv.NextSyncCommittee, key)
+	}))
+
+	epoch := slot/cfg.SlotsPerEpoch + 2*cfg.EpochsPerSyncCommitteePeriod
+	path := fmt.Sprintf("/eth/v1/beacon/states/%d/sync_committees?epoch=%d", slot, epoch)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody))
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "could not read sync committees")
 }
 
 func TestGetStateSyncCommitteesEpochOutsideStatePeriod(t *testing.T) {

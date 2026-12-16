@@ -35,6 +35,13 @@ type syncDutyResponse struct {
 	ValidatorSyncCommitteeIndicies []string       `json:"validator_sync_committee_indices"`
 }
 
+func (a *ApiHandler) requireSyncCommittee(epoch uint64) *beaconhttp.EndpointError {
+	if !a.beaconChainCfg.GetCurrentStateVersion(epoch).HasSyncCommittee() {
+		return beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("sync committees are disabled at epoch %d", epoch))
+	}
+	return nil
+}
+
 func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	if err := a.refuseLaggingHead(); err != nil {
 		return nil, err
@@ -46,13 +53,20 @@ func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*bea
 
 	// compute the sync committee period
 	period := epoch / a.beaconChainCfg.EpochsPerSyncCommitteePeriod
-	if period > a.ethClock.GetCurrentEpoch()/a.beaconChainCfg.EpochsPerSyncCommitteePeriod+1 {
+	currentEpoch := a.ethClock.GetCurrentEpoch()
+	if period > currentEpoch/a.beaconChainCfg.EpochsPerSyncCommitteePeriod+1 {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("sync duties: epoch %d is too far in the future", epoch))
 	}
 
 	var idxsStr []string
 	if err := readJSONBody(w, r, maxValidatorListRequestSize, &idxsStr); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("could not decode request body: %w. request body is required", err))
+	}
+	if err := a.requireSyncCommittee(currentEpoch); err != nil {
+		return nil, err
+	}
+	if err := a.requireSyncCommittee(epoch); err != nil {
+		return nil, err
 	}
 	if len(idxsStr) == 0 {
 		return newBeaconResponse([]string{}).WithOptimistic(a.forkchoiceStore.IsHeadOptimistic()), nil
@@ -127,10 +141,7 @@ func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*bea
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not find validator with public key %x: %w", committeeParticipantPublicKey, err))
 		}
-		if !found {
-			continue
-		}
-		if _, ok := dutiesSet[committeeParticipantIndex]; !ok {
+		if _, ok := dutiesSet[committeeParticipantIndex]; !found || !ok {
 			continue
 		}
 		dutiesSet[committeeParticipantIndex].ValidatorSyncCommitteeIndicies = append(

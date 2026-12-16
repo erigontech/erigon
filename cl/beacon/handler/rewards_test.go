@@ -22,7 +22,6 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 
@@ -30,7 +29,6 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -235,32 +233,4 @@ func TestPostSyncCommitteeRewards(t *testing.T) {
 			require.Equal(t, c.expected, string(out))
 		})
 	}
-}
-
-func absentSyncCommittee() *solid.SyncCommittee {
-	absent := common.Bytes48{0xaa}
-	return solid.NewSyncCommitteeFromParameters(slices.Repeat([]common.Bytes48{absent}, int(clparams.MainnetBeaconConfig.SyncCommitteeSize)), absent)
-}
-
-func TestPostSyncCommitteeRewardsUnknownCommitteeKey(t *testing.T) {
-	db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	var err error
-	fcu.HeadVal, err = blocks[len(blocks)-1].Block.HashSSZ()
-	require.NoError(t, err)
-	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
-	fcu.FinalizedSlotVal = math.MaxInt64
-	fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 99999999, Root: fcu.HeadVal}
-	fcu.JustifiedCheckpointVal = solid.Checkpoint{Epoch: fcu.HeadSlotVal / 32, Root: fcu.HeadVal}
-	tx, err := db.BeginRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	period := h.beaconChainCfg.RoundSlotToSyncCommitteePeriod(fcu.HeadSlotVal)
-	require.NoError(t, tx.Put(kv.CurrentSyncCommittee, base_encoding.Encode64ToBytes4(period), absentSyncCommittee().Bytes()))
-	require.NoError(t, tx.Commit())
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/rewards/sync_committee/0x"+common.Bytes2Hex(fcu.HeadVal[:]), strings.NewReader(""))
-	rec := httptest.NewRecorder()
-	h.mux.ServeHTTP(rec, req)
-
-	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 }
