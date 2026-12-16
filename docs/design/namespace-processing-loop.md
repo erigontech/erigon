@@ -73,17 +73,30 @@ it — and the generator does not require it either: when the lookup yields
 nothing it re-executes the block and derives the receipts. Receipt is a cache
 for RPC, in the same category as rcache and differing only in what it stores.
 
-The fallback is not free: deriving at read time needs an execution environment,
-so it needs state history over the same range. Holding no receipts and holding
-no history reach the same result — the query cannot be answered — so the two are
-not worth telling apart in the answer. Both are a fault, never a report that the
-chain has no such receipts: unreadable must not become absent.
+Deriving at read time needs an execution environment, so it needs state history
+over the same range — but not resident. A node holding neither the receipts nor
+the history can still answer: it loads the history it needs, derives, and
+releases it. Receipts are **available** either way, and what differs is cost.
+That is what makes this a caching requirement rather than a dependency.
+
+So residency is the wrong question. **Producibility is about what is obtainable,
+not what is held**, and residency is the caching decision underneath it. A
+`holds` predicate answers whether a fetch is needed, not whether the answer
+exists. Only where a source can be obtained by nobody does the outcome become a
+fault — and a fault is still never a report that the chain has no such data.
+
+### A transient fetch is not a holding
+
+Loading a source to produce something and then releasing it must not change what
+the node offers. It does not extend the horizon, does not become advertisable,
+and is gone afterwards. The node holds nothing new, so it says nothing new —
+the same rule as holding not implying reading, applied in the other direction.
 
 A producer that derives at read time is therefore not a third kind. It is a
 producer that does not store its output, and whether it can run is the same
-conjunction over its sources as any other. Storing or not bears only on
-publication, since only what is kept can be advertised, and that is already the
-separation between producing and publishing.
+question as for any other producer: can what it reads be obtained. Storing or
+not bears only on publication, since only what is kept can be advertised, and
+that is already the separation between producing and publishing.
 
 The definition is applied at namespace granularity, because the namespace is the
 unit. A namespace is core if execution needs it, and every type in it is then
