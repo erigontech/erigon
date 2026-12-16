@@ -322,6 +322,26 @@ be asked carries caveats that bound it — namespace, range length, who may ask 
 and it expires, for the same reason interest must expire rather than be inferred
 from a connection.
 
+### A producer is a map service, not a stage
+
+Both verbs — regenerate here, remap elsewhere — ask the same thing of a producer:
+run the map over this range and return these types. That is a service
+interface. A node asking itself and a node asking a peer differ only in who runs
+it.
+
+A stage cannot answer that request. A stage derives its start from how far its
+outputs already reach, so the only range it can express is *from the tip of what
+exists to the head* — which is the one range a refill never needs, because a
+refill is a hole below the tip. The range must be a parameter, and the caller
+must choose it.
+
+So the backfill producer becomes a map service and the stage becomes one of its
+callers: the one that asks for progress-to-head each cycle. The mapper is
+**extracted from the stage, not written beside it** — a second implementation
+would let the refill path and the backfill path disagree about what the map is,
+and the refill path is the one nobody exercises. What stays in the stage is the
+range derivation; what moves is everything downstream of the range.
+
 ## 5. Invalidation
 
 Invalidation is **uniform**, and its unit is the atomic set. A range is

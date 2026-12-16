@@ -184,6 +184,19 @@ wherever those already reach, so pointing it at a gap below the tip — which is
 what a straddler leaves — has no expression. Giving it an explicit range is the
 wiring this phase turns on.
 
+**The mapper is extracted, not written.** `customTraceBatchProduce` already
+takes `fromBlock, toBlock`, so the range-taking map exists one level down and no
+new mapping code is needed. `SpawnCustomTrace` splits into a stage that derives
+the range and a service entry that takes it: the rcache enable, `unalignProduced`,
+the batch loop, the build-and-merge wait and the progress validation all move
+below the split; `progressOfDomains`, `firstStepNotInFiles` and the exec-progress
+read stay above it as the stage's own caller.
+
+Checked for impact before planning the move: `integrity.ValidateDomainProgress`
+compares the output's progress against `accounts` and only **warns** when it is
+behind, so a mid-range refill — which legitimately leaves the output behind the
+tip — does not turn into a failure at the service boundary.
+
 Base code already flags the weakness: both functions carry
 `// TODO: need better way to detect start point. What if domain/index is sparse
 (has rare events).` A single-key domain is the sparse case that TODO describes,

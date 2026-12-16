@@ -24,6 +24,7 @@ import (
 
 // Producer is one way a type's sets can be made. A type may have several, and
 // they differ in what they read and what they cost, not only in how they run.
+// spec:Lookup.Producer
 type Producer struct {
 	Name string
 

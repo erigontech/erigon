@@ -273,6 +273,15 @@ cycle hidden down one branch is still a cycle and must be found whichever branch
 it sits in, while a source reached by two paths is a diamond and is legal. A
 check that records what it has seen without unwinding refuses the diamond too.
 
+**Coverage travels with the producer, and a partial one cannot answer for a
+whole range.** A producer that maps only part of what it emits may fill a range
+the node merely reads, and may never fill one the node then claims, publishes or
+attests as whole — producing part of a range and reporting all of it leaves the
+data looking present and quietly short, which is the same defect as reporting an
+unread catalogue as empty. The disjunction over a type's producers does not
+rescue a set of partial ones: an offered range needs a whole producer or none of
+them will do.
+
 ## Communicating the validation state
 
 This carries **state, not meaning**. What validated means for a file is specific

@@ -4380,6 +4380,58 @@ var SnapshotIsStateTreeName = Translation{
 	},
 }
 
+// SnapshotProducer is the recorded translation of 5 rules into
+// node/components/storage/snapshot/producer.go, Producer.
+//
+// Rules carried:
+//   - Lookup.Producer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_partial_producer_is_refused_for_an_offered_range, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_partial_producer_may_fill_what_is_only_read, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_offered_range_needs_some_whole_producer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.coverageAdmits, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Producer].
+//
+// Code hash c97e627e359e7304; the profile that produced this record does not describe it.
+var SnapshotProducer = Translation{
+	File:     "node/components/storage/snapshot/producer.go",
+	Decl:     "Producer",
+	Hash:     "c97e627e359e7304",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_Producer,
+		Lookup_a_partial_producer_is_refused_for_an_offered_range,
+		Lookup_a_partial_producer_may_fill_what_is_only_read,
+		Lookup_an_offered_range_needs_some_whole_producer,
+		Lookup_coverageAdmits,
+	},
+}
+
+// SnapshotProduceVia is the recorded translation of 5 rules into
+// node/components/storage/snapshot/resolve.go, produceVia.
+//
+// Rules carried:
+//   - Lookup.Producer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_partial_producer_is_refused_for_an_offered_range, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_partial_producer_may_fill_what_is_only_read, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_offered_range_needs_some_whole_producer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.coverageAdmits, in spec/lean/Archival/Lookup.lean
+//
+// Code hash e15caa560c250df3; a test runs it.
+var SnapshotProduceVia = Translation{
+	File:     "node/components/storage/snapshot/resolve.go",
+	Decl:     "produceVia",
+	Hash:     "e15caa560c250df3",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Producer,
+		Lookup_a_partial_producer_is_refused_for_an_offered_range,
+		Lookup_a_partial_producer_may_fill_what_is_only_read,
+		Lookup_an_offered_range_needs_some_whole_producer,
+		Lookup_coverageAdmits,
+	},
+}
+
 // ValidationStepChainAttests is the recorded translation of 9 rules into
 // node/components/storage/validation/step.go, StepChain.Attests.
 //

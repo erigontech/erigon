@@ -1027,6 +1027,45 @@ theorem a_present_constituent_does_not_make_the_set_held
     present c = true ∧ complete cs ns present = false :=
   ⟨hc, a_set_missing_one_constituent_is_not_complete cs ns present d hdmem hd⟩
 
+/-! ### A partial producer may not satisfy an offered range
+
+    Coverage travels with the producer. A producer that maps only part of what
+    it emits may fill a range the node merely reads, and may never fill one the
+    node then claims, publishes or attests as whole: producing part of a range
+    and reporting all of it is the same defect as reporting an unread catalogue
+    as empty - the data looks present and is quietly short. -/
+
+/-- A registered map, with the coverage it achieves over what it emits. -/
+structure Producer where
+  whole : Bool
+  deriving DecidableEq, Repr
+
+/-- Whether a producer may be planned for a range, given what the range is for. -/
+def coverageAdmits (p : Producer) (offered : Bool) : Bool :=
+  p.whole || !offered
+
+/-- **A partial producer is refused for an offered range.** -/
+theorem a_partial_producer_is_refused_for_an_offered_range
+    (p : Producer) (hp : p.whole = false) :
+    coverageAdmits p true = false := by
+  simp [coverageAdmits, hp]
+
+/-- **A partial producer may fill what is only read.** The refusal is on the
+    claim, not on the producer, so a range the node keeps to itself is still
+    worth filling partially. -/
+theorem a_partial_producer_may_fill_what_is_only_read (p : Producer) :
+    coverageAdmits p false = true := by
+  simp [coverageAdmits]
+
+/-- **Only a whole producer can fill an offered range.** The disjunction over a
+    type's producers does not rescue a set of partial ones. -/
+theorem an_offered_range_needs_some_whole_producer
+    (ps : List Producer) (hps : ps.all (fun p => !p.whole) = true) :
+    ps.any (fun p => coverageAdmits p true) = false := by
+  simp [coverageAdmits] at *
+  intro p hmem
+  exact hps p hmem
+
 /-! ### Core is what execution needs, and only the rest may be dropped
 
     A namespace is core when execution cannot succeed without it, which is a

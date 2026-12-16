@@ -2297,6 +2297,41 @@
     "evidence": "exercised"
   },
   {
+    "file": "node/components/storage/snapshot/producer.go",
+    "decl": "Producer",
+    "rules": [
+      "Lookup.Producer",
+      "Lookup.a_partial_producer_is_refused_for_an_offered_range",
+      "Lookup.a_partial_producer_may_fill_what_is_only_read",
+      "Lookup.an_offered_range_needs_some_whole_producer",
+      "Lookup.coverageAdmits"
+    ],
+    "hash": "c97e627e359e7304",
+    "evidence": "unmeasured",
+    "tags": [
+      "Lookup.Producer"
+    ]
+  },
+  {
+    "file": "node/components/storage/snapshot/resolve.go",
+    "decl": "produceVia",
+    "rules": [
+      "Lookup.Producer",
+      "Lookup.a_partial_producer_is_refused_for_an_offered_range",
+      "Lookup.a_partial_producer_may_fill_what_is_only_read",
+      "Lookup.an_offered_range_needs_some_whole_producer",
+      "Lookup.coverageAdmits"
+    ],
+    "hash": "e15caa560c250df3",
+    "evidence": "exercised",
+    "tags": [
+      "Lookup.a_partial_producer_is_refused_for_an_offered_range",
+      "Lookup.a_partial_producer_may_fill_what_is_only_read",
+      "Lookup.an_offered_range_needs_some_whole_producer",
+      "Lookup.coverageAdmits"
+    ]
+  },
+  {
     "file": "node/components/storage/validation/step.go",
     "decl": "StepChain.Attests",
     "rules": [
