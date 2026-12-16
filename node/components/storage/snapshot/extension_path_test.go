@@ -254,3 +254,71 @@ func TestCoreIsWhatExecutionNeeds(t *testing.T) {
 	require.False(t, Core("somethingnobodyregistered"),
 		"an unrecognised namespace is not core")
 }
+
+// Every type is made by something or is fetched. A type no producer emits and
+// whose namespace is not a source cannot come to exist at all, which is a
+// declaration fault rather than a runtime one.
+func TestEveryTypeIsProducedOrFetched(t *testing.T) {
+	t.Parallel()
+	for token := range registry {
+		ns := QualifyType(token).Namespace
+		if len(SourcesOf(ns)) == 0 {
+			continue // a source namespace is obtained, not produced
+		}
+		require.NotEmpty(t, ProducersOf(token),
+			"%q is derived but nothing produces it", token)
+	}
+}
+
+// A producer reading another namespace declares it; a producer working inside
+// one atomic set - rebuilding a primary from that set's own history - reads
+// nothing external and says so, because calling it a read would make the
+// namespace read itself.
+func TestAProducerWorkingInsideOneSetReadsNothingExternal(t *testing.T) {
+	t.Parallel()
+	byName := func(name string) Producer {
+		for _, p := range producers {
+			if p.Name == name {
+				return p
+			}
+		}
+		t.Fatalf("no producer named %q", name)
+		return Producer{}
+	}
+	require.Empty(t, byName("history-asof").Reads,
+		"regenerating from the set's own history reads no other namespace")
+	require.True(t, byName("history-asof").NeedsOwnHistory,
+		"it does need its own history to cover the range")
+	require.Equal(t, []string{NamespaceBlocks}, byName("custom-trace").Reads,
+		"the backfill producer re-executes blocks")
+	require.False(t, byName("custom-trace").NeedsOwnHistory)
+}
+
+// One run emits several types, so asking for one of them is asking for all of
+// them. The outputs are what lets the loop share a run without sharing a write.
+func TestOneProducerEmitsSeveralTypes(t *testing.T) {
+	t.Parallel()
+	for _, token := range []string{receipt, rcache, kv.FileLogAddressIdx, kv.FileTracesToIdx} {
+		found := false
+		for _, p := range ProducersOf(token) {
+			if p.Name == "custom-trace" {
+				found = true
+			}
+		}
+		require.True(t, found, "custom-trace emits %q", token)
+	}
+	require.NotContains(t, ProducerNames(NamespaceDomains), "custom-trace",
+		"the backfill producer does not emit state")
+}
+
+// A producer naming a type nothing registers is a declaration that cannot be
+// honoured, so it is refused where it is written.
+func TestAProducerEmittingAnUnknownTypeIsRefused(t *testing.T) {
+	t.Parallel()
+	require.Panics(t, func() {
+		validateProducers([]Producer{{Name: "x", Emits: []string{"nosuchtype"}}}, registry)
+	})
+	require.NotPanics(t, func() {
+		validateProducers([]Producer{{Name: "x", Emits: []string{receipt}}}, registry)
+	})
+}

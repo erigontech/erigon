@@ -256,6 +256,12 @@ now, and unpickable later if they start fused.
 
 ## TODO — rules named but not claimed here
 
+- **Producer rules.** A3's declarations carry no spec claim: there is no rule yet
+  saying that one run emits several types, that a producer reads externally only
+  with its own-set requirement stated separately, or that a partial producer may
+  not satisfy a range offered as whole. The last of those is a correctness rule
+  and should be written before anything relies on `Whole`.
+
 - **Nameability of a produced file.** Whether a regenerated or remapped file may
   be advertised and attested under the name it reconstructs. Evolving
   requirement; the structure carries the map version and keeps produce and
