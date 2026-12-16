@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -5158,45 +5159,54 @@ func TestDecodeExecutionPayloadEnvelopeRequestUsesTheRequestVersion(t *testing.T
 	})
 }
 
-func TestLegacyEnvelopeRequestUsesTheForkOfItsBlock(t *testing.T) {
-	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+func newFirstHezeEpochHandler(t *testing.T) *ApiHandler {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	cfg := handler.beaconChainCfg
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
 	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 0, 1
 	handler.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-10*cfg.SlotsPerEpoch*cfg.SecondsPerSlot, common.Hash{}, cfg)
+	return handler
+}
 
-	lastGloasSlot := cfg.SlotsPerEpoch - 1
-	gloasRoot, hezeRoot, unknownRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}
-	fcu.Blocks[gloasRoot] = &cltypes.SignedBeaconBlock{Block: &cltypes.BeaconBlock{Slot: lastGloasSlot, Body: cltypes.NewBeaconBody(cfg, clparams.GloasVersion)}}
-	fcu.Blocks[hezeRoot] = &cltypes.SignedBeaconBlock{Block: &cltypes.BeaconBlock{Slot: lastGloasSlot + 1, Body: cltypes.NewBeaconBody(cfg, clparams.HezeVersion)}}
+func envelopeAtSlot(cfg *clparams.BeaconChainConfig, version clparams.StateVersion, slot uint64) *cltypes.SignedExecutionPayloadEnvelope {
+	message := cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, version)
+	message.Payload.Extra = solid.NewExtraData()
+	message.Payload.Transactions = solid.NewProgressiveTransactionsSSZ()
+	message.Payload.Withdrawals = solid.NewStaticProgressiveListSSZWithDecodeLimit[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
+	message.Payload.SlotNumber = slot
+	message.BeaconBlockRoot = common.Hash{3}
+	return &cltypes.SignedExecutionPayloadEnvelope{Message: message}
+}
 
-	build := func(version clparams.StateVersion, root common.Hash) *cltypes.SignedExecutionPayloadEnvelope {
-		message := cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, version)
-		message.Payload.Extra = solid.NewExtraData()
-		message.Payload.Transactions = solid.NewProgressiveTransactionsSSZ()
-		message.Payload.Withdrawals = solid.NewStaticProgressiveListSSZWithDecodeLimit[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
-		message.BeaconBlockRoot = root
-		return &cltypes.SignedExecutionPayloadEnvelope{Message: message}
+func encodeEnvelope(t *testing.T, contentType string, envelope *cltypes.SignedExecutionPayloadEnvelope) []byte {
+	t.Helper()
+	var body []byte
+	var err error
+	if contentType == "application/json" {
+		body, err = json.Marshal(envelope)
+	} else {
+		body, err = envelope.EncodeSSZ(nil)
 	}
+	require.NoError(t, err)
+	return body
+}
+
+func TestLegacyEnvelopeRequestUsesTheForkOfItsSlot(t *testing.T) {
+	handler := newFirstHezeEpochHandler(t)
+	cfg := handler.beaconChainCfg
+	lastGloasSlot := cfg.SlotsPerEpoch - 1
+
 	for _, tc := range []struct {
 		name     string
 		envelope *cltypes.SignedExecutionPayloadEnvelope
 		want     clparams.StateVersion
 	}{
-		{"last Gloas slot", build(clparams.GloasVersion, gloasRoot), clparams.GloasVersion},
-		{"Heze slot", build(clparams.HezeVersion, hezeRoot), clparams.HezeVersion},
-		{"unknown block uses the clock", build(clparams.HezeVersion, unknownRoot), clparams.HezeVersion},
+		{"last Gloas slot", envelopeAtSlot(cfg, clparams.GloasVersion, lastGloasSlot), clparams.GloasVersion},
+		{"Heze slot", envelopeAtSlot(cfg, clparams.HezeVersion, lastGloasSlot+1), clparams.HezeVersion},
 	} {
 		for _, contentType := range []string{"application/json", "application/octet-stream"} {
 			t.Run(tc.name+" "+contentType, func(t *testing.T) {
-				var body []byte
-				var err error
-				if contentType == "application/json" {
-					body, err = json.Marshal(tc.envelope)
-				} else {
-					body, err = tc.envelope.EncodeSSZ(nil)
-				}
-				require.NoError(t, err)
+				body := encodeEnvelope(t, contentType, tc.envelope)
 
 				version := handler.unversionedEnvelopeVersion(contentType, body)
 				require.Equal(t, tc.want, version)
@@ -5206,6 +5216,52 @@ func TestLegacyEnvelopeRequestUsesTheForkOfItsBlock(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestLegacyEnvelopeRequestFallsBackToTheClockWhenTheSlotIsUnreadable(t *testing.T) {
+	handler := newFirstHezeEpochHandler(t)
+	cfg := handler.beaconChainCfg
+	ssz := encodeEnvelope(t, "application/octet-stream", envelopeAtSlot(cfg, clparams.GloasVersion, 1))
+	hugeOffset := bytes.Clone(ssz)
+	binary.LittleEndian.PutUint32(hugeOffset[:4], math.MaxUint32)
+	hugePayloadOffset := bytes.Clone(ssz)
+	binary.LittleEndian.PutUint32(hugePayloadOffset[binary.LittleEndian.Uint32(ssz[:4]):], math.MaxUint32)
+
+	for name, body := range map[string][]byte{
+		"empty":               nil,
+		"truncated offsets":   ssz[:3],
+		"truncated payload":   ssz[:len(ssz)/2],
+		"huge message offset": hugeOffset,
+		"huge payload offset": hugePayloadOffset,
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, clparams.HezeVersion, handler.unversionedEnvelopeVersion("application/octet-stream", body))
+		})
+	}
+	for name, body := range map[string][]byte{
+		"empty":    nil,
+		"not json": []byte("{"),
+		"no slot":  []byte(`{"message":{"payload":{}}}`),
+		"bad slot": []byte(`{"message":{"payload":{"slot_number":"x"}}}`),
+		"negative": []byte(`{"message":{"payload":{"slot_number":"-1"}}}`),
+	} {
+		t.Run("json "+name, func(t *testing.T) {
+			require.Equal(t, clparams.HezeVersion, handler.unversionedEnvelopeVersion("application/json", body))
+		})
+	}
+}
+
+func TestLegacyEnvelopeRequestForAnUnknownGloasBlockGetsPastDecoding(t *testing.T) {
+	handler := newFirstHezeEpochHandler(t)
+	cfg := handler.beaconChainCfg
+	body := encodeEnvelope(t, "application/octet-stream", envelopeAtSlot(cfg, clparams.GloasVersion, cfg.SlotsPerEpoch-1))
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelope", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/octet-stream")
+	recorder := httptest.NewRecorder()
+
+	handler.postEthV1BeaconExecutionPayloadEnvelopeLegacy(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 }
 
 func TestLegacyEnvelopeRequestRejectsOversizedBody(t *testing.T) {

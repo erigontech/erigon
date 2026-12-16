@@ -56,7 +56,7 @@ func decodeGloasBlockProductionOptions(w http.ResponseWriter, r *http.Request, c
 	}
 	parsedVersion, err := clparams.StringToClVersion(version)
 	slotVersion := cfg.GetCurrentStateVersion(targetSlot / cfg.SlotsPerEpoch)
-	if err != nil || slotVersion < clparams.GloasVersion || parsedVersion != slotVersion {
+	if err != nil || parsedVersion != slotVersion {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("v4 block production requires the %s consensus version at slot %d", slotVersion, targetSlot))
 	}
 	includePayloadValue := r.URL.Query().Get("include_payload")
