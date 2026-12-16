@@ -265,7 +265,7 @@ jobs:
           set +e # Disable exit on error
           echo "Starting Erigon..."
 
-          taskset -c "$CLIENT_CPUS" ./erigon --prune.mode=minimal --datadir $ERIGON_TESTBED_DATA_DIR --http.api admin,debug,eth,parity,erigon,trace,web3,txpool,ots,net --ws > erigon.log 2>&1 &
+          GODEBUG=gctrace=1 taskset -c "$CLIENT_CPUS" ./erigon --pprof --prune.mode=minimal --datadir $ERIGON_TESTBED_DATA_DIR --http.api admin,debug,eth,parity,erigon,trace,web3,txpool,ots,net --ws > erigon.log 2>&1 &
 
           ERIGON_PID=$!
           echo "ERIGON_PID=$ERIGON_PID" >> $GITHUB_ENV
@@ -716,7 +716,48 @@ jobs:
         if: env.EXCLUDED_AT == '' && (env.RPC_TEST == 'all' || env.RPC_TEST == 'eth_getBlockReceipts_gen')
         continue-on-error: true
         timeout-minutes: 20
-        run: bash .github/workflows/scripts/run_rpc_perf.sh eth_getBlockReceipts stress_test_eth_getBlockReceipts_gen_latest 100:20,1000:20 eth_getBlockReceipts_gen
+        run: |
+          DBG_DIR="$RUNNER_WS/rcpt_gen_dbg"
+          rm -rf "$DBG_DIR" && mkdir -p "$DBG_DIR"
+          bg=()
+          if [ -n "$ERIGON_PID" ]; then
+            vmstat -t 1 > "$DBG_DIR/vmstat.log" 2>&1 &
+            bg+=($!)
+            # time minflt majflt VmRSS RssAnon RssFile (kB)
+            ( while kill -0 "$ERIGON_PID" 2>/dev/null; do
+                echo "$(date +%s.%N) $(cut -d' ' -f10,12 /proc/$ERIGON_PID/stat) $(awk '/^(VmRSS|RssAnon|RssFile):/{printf "%s ", $2}' /proc/$ERIGON_PID/status)"
+                sleep 0.2
+              done ) > "$DBG_DIR/proc_faults.log" &
+            bg+=($!)
+            # One execution trace for each of the first two 1000 qps repetitions, started when its proc.csv appears.
+            ( for rep in 1 2; do
+                for _ in $(seq 1 3000); do
+                  f=$(find "$RUNNER_WS/rpc-tests/perf/reports" -name "*_eth_getBlockReceipts_1000_20_${rep}.proc.csv" 2>/dev/null | head -1)
+                  [ -n "$f" ] && break
+                  sleep 0.1
+                done
+                [ -z "$f" ] && break
+                echo "rep $rep trace start $(date +%s.%N) after $f"
+                curl -s -o "$DBG_DIR/rep${rep}.trace" "http://127.0.0.1:6060/debug/pprof/trace?seconds=21" || true
+                echo "rep $rep trace end $(date +%s.%N)"
+              done ) > "$DBG_DIR/trace_timing.log" 2>&1 &
+            bg+=($!)
+          fi
+          status=0
+          bash .github/workflows/scripts/run_rpc_perf.sh eth_getBlockReceipts stress_test_eth_getBlockReceipts_gen_latest 100:20,1000:20 eth_getBlockReceipts_gen || status=$?
+          sleep 2
+          for p in "${bg[@]}"; do kill "$p" 2>/dev/null || true; done
+          find "$RUNNER_WS/rpc-tests/perf/reports" -name "*_eth_getBlockReceipts_*.proc.csv" -exec cp {} "$DBG_DIR/" \;
+          cp "${{ github.workspace }}/build/bin/erigon.log" "$DBG_DIR/" 2>/dev/null || true
+          ls -la "$DBG_DIR"
+          exit $status
+
+      - name: Upload eth_getBlockReceipts_gen debug data
+        if: always() && matrix.client == 'erigon'
+        uses: actions/upload-artifact@v7
+        with:
+          name: rcpt-gen-debug-${{ env.CHAIN }}
+          path: ${{ runner.workspace }}/rcpt_gen_dbg
 
       - name: Sync clients before eth_getBlockByNumber_gen
         if: needs.setup.outputs.coordinated == 'true' && env.EXCLUDED_AT == '' && (env.RPC_TEST == 'all' || env.RPC_TEST == 'eth_getBlockByNumber_gen')
