@@ -191,3 +191,36 @@ func TestOnNewBlockKeepsSenderIDOfMinedSenderWithUnwoundTxn(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, senderID, pool.byHash[string(unwound.IDHash[:])].TxnSlot.SenderID)
 }
+
+func TestOnNewBlockDoesNotLeakSenderIDsOfRejectedUnwinds(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		accountNonce uint64
+		refused      bool
+	}{
+		{"refused", 0, true},
+		{"nonce too low", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, pool, _, _, _ := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+			sender := common.Address{0x40}
+			unwound := newTestTxnSlot(0, 0, 1, 2, 100_000)
+			unwound.IDHash[0] = 0x40
+			pool.SetRefuses(func(hash common.Hash) bool { return tc.refused && hash == unwound.IDHash })
+
+			pool.lock.Lock()
+			idsBefore, addrsBefore := len(pool.senders.senderIDs), len(pool.senders.senderID2Addr)
+			pool.lock.Unlock()
+
+			var unwindTxns TxnSlots
+			unwindTxns.Append(unwound, sender[:], false)
+			require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, tc.accountNonce, sender), unwindTxns, TxnSlots{}, TxnSlots{}))
+
+			pool.lock.Lock()
+			defer pool.lock.Unlock()
+			require.Empty(t, pool.byHash)
+			require.Equal(t, idsBefore, len(pool.senders.senderIDs))
+			require.Equal(t, addrsBefore, len(pool.senders.senderID2Addr))
+		})
+	}
+}

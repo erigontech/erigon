@@ -535,10 +535,10 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 	if err := p.senders.registerNewSenders(&unwindTxns, p.logger); err != nil {
 		return frames, err
 	}
+	defer p.forgetUnusedSenders(senderIDsOf(&unwindTxns))
 	if stateChanges.StateChangesIncomplete {
 		// A retained unwind may have been re-mined in an omitted block. Reconcile
 		// its nonce before parking it, even when frame validation is unavailable.
-		defer p.forgetUnusedSenders(senderIDsOf(&unwindTxns))
 		var consumed TxnSlots
 		consumed, unwindTxns, err = p.partitionByNonceState(unwindTxns, cacheView)
 		if err != nil {
