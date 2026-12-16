@@ -31,10 +31,6 @@ DISABLED_TEST_LIST=(
    debug_traceBlockByNumber/test_30.json # huge JSON response => slow diff
    debug_traceCallMany
    erigon_
-   # Erigon returns the next block's blob base fee since this change (ethereum/execution-apis#1004).
-   # Geth does the same since ethereum/go-ethereum#36198, merged after v1.17.11 and not released yet.
-   # Re-enable once the reference system runs a version with this fix (new geth release).
-   eth_blobBaseFee/test_01.json
    eth_callBundle
    eth_fillTransaction/test_13.json # Geth returns -32000 for differing data/input, Erigon -32602 (invalid params)
    # Erigon applies the EIP-7825 gas cap in eth_simulateV1 with validation since #27444 (ethereum/execution-apis#1066).
