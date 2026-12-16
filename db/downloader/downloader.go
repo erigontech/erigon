@@ -399,44 +399,58 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 	}()
 	// The fs module should use forward slash style paths only. We need this guarantee for how we use
 	// the metainfo.Info.Name field for nested snapshot names.
-	err = fs.WalkDir(
-		os.DirFS(d.snapDir()),
-		".",
-		func(path string, de fs.DirEntry, err error) error {
-			if ctx.Err() != nil {
-				return context.Cause(ctx)
-			}
+	snapFS := os.DirFS(d.snapDir())
+	visitedDirs := make(map[string]struct{})
+	var walkFn fs.WalkDirFunc
+	walkFn = func(path string, de fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if err != nil {
+			d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
+			return nil
+		}
+		if de.IsDir() {
+			resolved, err := filepath.EvalSymlinks(filepath.Join(d.snapDir(), filepath.FromSlash(path)))
 			if err != nil {
 				d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
-				return nil
+				return fs.SkipDir
 			}
-			if de.IsDir() {
-				return nil
+			if _, ok := visitedDirs[resolved]; ok {
+				return fs.SkipDir
 			}
-			// Don't need relative file path here because we did it with os.DirFS.
-			name, ok := strings.CutSuffix(path, ".torrent")
-			if !ok {
-				return nil
-			}
-			t, complete, new, err := d.addTorrentIfComplete(name)
-			if err != nil {
-				if d.cfg.ManualDataVerification && errors.Is(err, errRefusedSnapshotPath) {
-					refused = append(refused, err)
-				}
-				d.log(log.LvlWarn, "add torrents from disk: skipping malformed torrent", "path", path, "err", err)
-				return nil
-			}
-			if !complete {
-				d.log(log.LvlDebug, "add torrents from disk: skipping incomplete torrent",
-					"name", name)
-				incompleteTorrents++
-			}
-			if new {
-				newTorrents = append(newTorrents, t)
-			}
+			visitedDirs[resolved] = struct{}{}
 			return nil
-		},
-	)
+		}
+		if !de.Type().IsRegular() {
+			if fi, err := fs.Stat(snapFS, path); err == nil && fi.IsDir() {
+				return fs.WalkDir(snapFS, path, walkFn)
+			}
+		}
+		// Don't need relative file path here because we did it with os.DirFS.
+		name, ok := strings.CutSuffix(path, ".torrent")
+		if !ok {
+			return nil
+		}
+		t, complete, new, err := d.addTorrentIfComplete(name)
+		if err != nil {
+			if d.cfg.ManualDataVerification && errors.Is(err, errRefusedSnapshotPath) {
+				refused = append(refused, err)
+			}
+			d.log(log.LvlWarn, "add torrents from disk: skipping malformed torrent", "path", path, "err", err)
+			return nil
+		}
+		if !complete {
+			d.log(log.LvlDebug, "add torrents from disk: skipping incomplete torrent",
+				"name", name)
+			incompleteTorrents++
+		}
+		if new {
+			newTorrents = append(newTorrents, t)
+		}
+		return nil
+	}
+	err = fs.WalkDir(snapFS, ".", walkFn)
 	if len(refused) > 0 {
 		err = errors.Join(append(refused, err)...)
 	}
