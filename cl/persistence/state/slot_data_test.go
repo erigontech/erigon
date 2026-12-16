@@ -445,6 +445,18 @@ func TestSlotDataDeserializeReadsConsecutiveFrames(t *testing.T) {
 	}
 }
 
+func TestSlotDataDeserializeRejectsPayloadLongerThanRow(t *testing.T) {
+	raw := make([]byte, 9)
+	raw[0] = byte(clparams.Phase0Version)
+	binary.BigEndian.PutUint64(raw[1:], 1<<63)
+
+	var err error
+	require.NotPanics(t, func() {
+		err = (&SlotData{}).Deserialize(bytes.NewReader(raw))
+	})
+	require.Error(t, err)
+}
+
 func encodeElectraSlotDataWord(t *testing.T, legacy bool) []byte {
 	t.Helper()
 	row := SlotData{Version: clparams.ElectraVersion, Eth1Data: &cltypes.Eth1Data{}, Fork: &cltypes.Fork{}, ValidatorLength: 42}

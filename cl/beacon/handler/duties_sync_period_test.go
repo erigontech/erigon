@@ -28,7 +28,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -122,19 +124,33 @@ func TestPhase0SyncEndpoints(t *testing.T) {
 	id := strconv.FormatUint(slot, 10)
 	fcu.GetSyncCommitteesVal[0] = [2]*solid.SyncCommittee{post.CurrentSyncCommittee(), post.NextSyncCommittee()}
 	h.syncMessagePool = sync_contribution_pool.NewSyncContributionPool(cfg)
-	for _, tc := range []struct{ path, body string }{
-		{"/validator/duties/sync/0", `["0"]`},
-		{"/validator/sync_committee_subscriptions", `[{"validator_index":"0","sync_committee_indices":["0"],"until_epoch":"1000000"}]`},
-		{"/validator/sync_committee_contribution?slot=0&subcommittee_index=0&beacon_block_root=" + (common.Hash{1}).Hex(), ""},
-		{"/validator/contribution_and_proofs", "[]"},
-		{"/beacon/pool/sync_committees", "[]"},
-		{"/beacon/rewards/sync_committee/" + id, "[]"},
-		{"/beacon/light_client/bootstrap/" + id, ""},
-		{"/beacon/light_client/optimistic_update", ""},
-		{"/beacon/light_client/finality_update", ""},
-		{"/beacon/light_client/updates?start_period=0&count=1", ""},
+	syncCommitteeMessage, err := json.Marshal(&cltypes.SyncCommitteeMessage{})
+	require.NoError(t, err)
+	contributionAndProof, err := json.Marshal(&cltypes.SignedContributionAndProof{Message: &cltypes.ContributionAndProof{
+		Contribution: &cltypes.Contribution{AggregationBits: make([]byte, cfg.SyncCommitteeAggregationBitsSize())},
+	}})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, path, body string
+		code             int
+		failures         bool
+	}{
+		{name: "sync duties", path: "/validator/duties/sync/0", body: `["0"]`, code: http.StatusBadRequest},
+		{name: "subscriptions", path: "/validator/sync_committee_subscriptions", body: `[{"validator_index":"0","sync_committee_indices":["0"],"until_epoch":"1000000"}]`, code: http.StatusBadRequest},
+		{name: "sync contribution", path: "/validator/sync_committee_contribution?slot=0&subcommittee_index=0&beacon_block_root=" + (common.Hash{1}).Hex(), code: http.StatusBadRequest},
+		{name: "empty contributions and proofs", path: "/validator/contribution_and_proofs", body: "[]", code: http.StatusOK},
+		{name: "empty sync committee pool", path: "/beacon/pool/sync_committees", body: "[]", code: http.StatusOK},
+		{name: "sync committee pool item", path: "/beacon/pool/sync_committees", body: "[" + string(syncCommitteeMessage) + "]", code: http.StatusBadRequest, failures: true},
+		{name: "contributions and proofs item", path: "/validator/contribution_and_proofs", body: "[" + string(contributionAndProof) + "]", code: http.StatusBadRequest, failures: true},
+		{name: "sync rewards", path: "/beacon/rewards/sync_committee/" + id, body: "[]", code: http.StatusBadRequest},
+		{name: "light client bootstrap", path: "/beacon/light_client/bootstrap/" + id, code: http.StatusNotFound},
+		{name: "malformed light client bootstrap", path: "/beacon/light_client/bootstrap/not-a-block-id", code: http.StatusBadRequest},
+		{name: "light client optimistic update", path: "/beacon/light_client/optimistic_update", code: http.StatusNotFound},
+		{name: "light client finality update", path: "/beacon/light_client/finality_update", code: http.StatusNotFound},
+		{name: "light client updates", path: "/beacon/light_client/updates?start_period=0&count=1", code: http.StatusOK},
+		{name: "malformed light client updates", path: "/beacon/light_client/updates?start_period=invalid&count=1", code: http.StatusBadRequest},
 	} {
-		t.Run(tc.path, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			method := http.MethodGet
 			if tc.body != "" {
 				method = http.MethodPost
@@ -142,7 +158,16 @@ func TestPhase0SyncEndpoints(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), method, "/eth/v1"+tc.path, strings.NewReader(tc.body))
 			rec := httptest.NewRecorder()
 			h.mux.ServeHTTP(rec, req)
-			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			require.Equal(t, tc.code, rec.Code, rec.Body.String())
+			if tc.failures {
+				var response poolingError
+				require.NoError(t, json.NewDecoder(rec.Body).Decode(&response))
+				require.Len(t, response.Failures, 1)
+				require.Equal(t, 0, response.Failures[0].Index)
+			}
+			if tc.name == "light client updates" {
+				require.JSONEq(t, "[]", rec.Body.String())
+			}
 		})
 	}
 }
@@ -183,6 +208,7 @@ func TestUnknownSyncCommitteeKey(t *testing.T) {
 	t.Run("state", func(t *testing.T) {
 		_, err := h.listSyncCommittee(committee.GetCommittee())
 		require.Error(t, err)
+		require.Equal(t, http.StatusInternalServerError, beaconhttp.WrapEndpointError(err).Code)
 	})
 }
 
@@ -224,6 +250,6 @@ func TestUnknownSyncCommitteeRewardKey(t *testing.T) {
 	path := "/eth/v1/beacon/rewards/sync_committee/" + strconv.FormatUint(slot, 10)
 	rec := httptest.NewRecorder()
 	h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["0"]`)))
-	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 	require.Contains(t, rec.Body.String(), "unknown sync committee public key")
 }

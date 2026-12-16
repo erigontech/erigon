@@ -30,12 +30,16 @@ const maxRequestLightClientUpdates = 128
 
 func (a *ApiHandler) requireLightClient() *beaconhttp.EndpointError {
 	if !a.beaconChainCfg.GetCurrentStateVersion(a.ethClock.GetCurrentEpoch()).HasLightClient() {
-		return beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("light client is disabled for the current fork"))
+		return beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("light client is disabled for the current fork"))
 	}
 	return nil
 }
 
 func (a *ApiHandler) GetEthV1BeaconLightClientBootstrap(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
+	blockId, err := beaconhttp.BlockIdFromRequest(r)
+	if err != nil {
+		return nil, err
+	}
 	if err := a.requireLightClient(); err != nil {
 		return nil, err
 	}
@@ -46,10 +50,6 @@ func (a *ApiHandler) GetEthV1BeaconLightClientBootstrap(w http.ResponseWriter, r
 	}
 	defer tx.Rollback()
 
-	blockId, err := beaconhttp.BlockIdFromRequest(r)
-	if err != nil {
-		return nil, err
-	}
 	root, err := a.rootFromBlockId(tx, blockId)
 	if err != nil {
 		return nil, err
@@ -97,10 +97,6 @@ func (a *ApiHandler) GetEthV1BeaconLightClientFinalityUpdate(w http.ResponseWrit
 }
 
 func (a *ApiHandler) GetEthV1BeaconLightClientUpdates(w http.ResponseWriter, r *http.Request) {
-	if err := a.requireLightClient(); err != nil {
-		err.WriteTo(w)
-		return
-	}
 	startPeriod, err := beaconhttp.Uint64FromQueryParams(r, "start_period")
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
@@ -121,6 +117,12 @@ func (a *ApiHandler) GetEthV1BeaconLightClientUpdates(w http.ResponseWriter, r *
 	}
 
 	resp := []any{}
+	if err := a.requireLightClient(); err != nil {
+		if err := json.NewEncoder(w).Encode(resp); err != nil {
+			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+		}
+		return
+	}
 	endPeriod := a.beaconChainCfg.SyncCommitteePeriod(a.ethClock.GetCurrentSlot()) + 1
 	if *startPeriod < endPeriod && *count < endPeriod-*startPeriod {
 		endPeriod = *startPeriod + *count

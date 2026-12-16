@@ -717,13 +717,17 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 // PostEthV1BeaconPoolSyncCommittees is a handler for POST /eth/v1/beacon/pool/sync_committees.
 // it receives a list of sync committee messages and adds them to the sync committee pool.
 func (a *ApiHandler) PostEthV1BeaconPoolSyncCommittees(w http.ResponseWriter, r *http.Request) {
-	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil {
-		err.WriteTo(w)
-		return
-	}
 	msgs, err := decodePoolJSONList[cltypes.SyncCommitteeMessage](w, r, a.beaconChainCfg.SyncCommitteeSize, syncCommitteeMessageJSONBytes)
 	if err != nil {
 		beaconhttp.WrapEndpointError(err).WriteTo(w)
+		return
+	}
+	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil && len(msgs) > 0 {
+		failures := make([]poolingFailure, len(msgs))
+		for idx := range failures {
+			failures[idx] = poolingFailure{Index: idx, Message: err.Message}
+		}
+		a.writePoolingFailures(w, failures)
 		return
 	}
 
@@ -823,14 +827,18 @@ func (a *ApiHandler) PostEthV1BeaconPoolSyncCommittees(w http.ResponseWriter, r 
 // PostEthV1ValidatorContributionsAndProofs is a handler for POST /eth/v1/validator/contributions_and_proofs.
 // it receives a list of signed contributions and proofs and adds them to the sync committee pool.
 func (a *ApiHandler) PostEthV1ValidatorContributionsAndProofs(w http.ResponseWriter, r *http.Request) {
-	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil {
-		err.WriteTo(w)
-		return
-	}
 	contributionBytes := contributionAndProofJSONBytes + 2*uint64(a.beaconChainCfg.SyncCommitteeAggregationBitsSize())
 	msgs, err := decodePoolJSONList[cltypes.SignedContributionAndProof](w, r, a.beaconChainCfg.SyncCommitteeSize, contributionBytes)
 	if err != nil {
 		beaconhttp.WrapEndpointError(err).WriteTo(w)
+		return
+	}
+	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil && len(msgs) > 0 {
+		failures := make([]poolingFailure, len(msgs))
+		for idx := range failures {
+			failures[idx] = poolingFailure{Index: idx, Message: err.Message}
+		}
+		a.writePoolingFailures(w, failures)
 		return
 	}
 	failures := []poolingFailure{}

@@ -612,7 +612,7 @@ func (a *ApiHandler) listSyncCommittee(committee []common.Bytes48) (*syncCommitt
 			return nil, fmt.Errorf("could not read validator index: %x. %w", publicKey, err)
 		}
 		if !found {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("unknown sync committee public key %x", publicKey))
+			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("unknown sync committee public key %x", publicKey))
 		}
 		idx := strconv.FormatInt(int64(validatorIndex), 10)
 		response.Validators[i] = idx

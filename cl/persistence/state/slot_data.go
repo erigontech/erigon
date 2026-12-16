@@ -120,9 +120,13 @@ func (m *SlotData) Deserialize(r io.Reader) error {
 		return err
 	}
 	m.Version = version
-	buf := make([]byte, binary.BigEndian.Uint64(header[1:]))
-	if _, err := io.ReadFull(r, buf); err != nil {
+	payloadLength := binary.BigEndian.Uint64(header[1:])
+	buf, err := io.ReadAll(io.LimitReader(r, int64(payloadLength)))
+	if err != nil {
 		return err
+	}
+	if uint64(len(buf)) != payloadLength {
+		return io.ErrUnexpectedEOF
 	}
 	return ssz2.UnmarshalSSZ(buf, int(m.Version), m.getSchema()...)
 }
