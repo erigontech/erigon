@@ -1991,10 +1991,11 @@ func TestBlockServiceCanceledHandoffDoesNotClaimSeen(t *testing.T) {
 func TestBlockServiceGossipIgnoresInvalidatedFullParentPayload(t *testing.T) {
 	service, child, fcu, parentRoot, _ := newGloasGossipValidationFixture(t, nil)
 	fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusInvalidated
-	scheduled := false
-	err := service.(*blockService).validateFirstGossip(t.Context(), child, func(bool) { scheduled = true }, false)
+	scheduled, prioritized := false, false
+	err := service.(*blockService).validateFirstGossip(t.Context(), child, func(expectedProposer bool) { scheduled, prioritized = true, expectedProposer }, false)
 	require.ErrorIs(t, err, ErrIgnore)
 	require.True(t, scheduled)
+	require.False(t, prioritized, "a block on an invalid parent payload cannot be imported, so it gets no priority")
 }
 
 func TestBlockServiceGossipIgnoresUnavailableParentState(t *testing.T) {

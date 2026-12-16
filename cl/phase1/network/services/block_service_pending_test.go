@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -966,7 +967,8 @@ func newGossipOrphanFixture(t *testing.T, proposers int) (service *blockService,
 		return block
 	}
 	expect = func(slot, proposer uint64) {
-		headState.GetProposerLookahead().Set(int(slot-headState.Slot()), proposer)
+		epochs := slot/cfg.SlotsPerEpoch - headState.Slot()/cfg.SlotsPerEpoch
+		headState.GetProposerLookahead().Set(int(epochs*cfg.SlotsPerEpoch+slot%cfg.SlotsPerEpoch), proposer)
 		require.NoError(t, service.syncedData.OnHeadState(headState))
 	}
 	return service, template, signOrphan, expect
@@ -989,6 +991,7 @@ func isScheduled(t *testing.T, service *blockService, block *cltypes.SignedBeaco
 // fillGossipQueue queues maxQueuedGossipBlocks orphans of slot from proposers 1.., oldest first.
 func fillGossipQueue(t *testing.T, service *blockService, slot uint64, signOrphan signOrphanFunc) []*cltypes.SignedBeaconBlock {
 	t.Helper()
+	scheduled := scheduledBlockCount(t, service)
 	var queued []*cltypes.SignedBeaconBlock
 	for proposer := uint64(1); proposer <= maxQueuedGossipBlocks/maxQueuedGossipBlocksPerProposer; proposer++ {
 		for parent := range maxQueuedGossipBlocksPerProposer {
@@ -997,7 +1000,7 @@ func fillGossipQueue(t *testing.T, service *blockService, slot uint64, signOrpha
 			queued = append(queued, block)
 		}
 	}
-	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+	require.Equal(t, scheduled+maxQueuedGossipBlocks, scheduledBlockCount(t, service))
 	return queued
 }
 
@@ -1097,6 +1100,18 @@ func TestFullGossipQueueGivesPlaceToExpectedProposerOfUnverifiedParentPayload(t 
 	require.False(t, isScheduled(t, service, queued[0]))
 }
 
+func TestFullGossipQueueWithoutHeadStateGivesPlaceToExpectedProposer(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	service, template, signOrphan, _ := newGossipOrphanFixture(t, proposers+1)
+	queued := fillGossipQueue(t, service, template.Block.Slot, signOrphan)
+	service.syncedData.UnsetHeadState()
+
+	block := signOrphan(template.Block.Slot, proposers+1, 0)
+	service.queueGossipBlock(block, true)
+	require.True(t, isScheduled(t, service, block), "a block of the expected proposer needs no head state to take a place")
+	require.False(t, isScheduled(t, service, queued[0]))
+}
+
 func TestFullGossipQueueWithoutBlockToEvictDropsExpectedProposer(t *testing.T) {
 	const proposers = maxQueuedGossipBlocks/maxQueuedGossipBlocksPerProposer + 1
 	service, template, signOrphan, expect := newGossipOrphanFixture(t, proposers)
@@ -1127,6 +1142,156 @@ func TestGossipQueueLimitCountsOnlyGossipBlocks(t *testing.T) {
 	require.Equal(t, maxQueuedGossipBlocks+1, scheduledBlockCount(t, service))
 }
 
+func TestEvictingGossipBlockThatLeftTheQueueFreesItsPlace(t *testing.T) {
+	service, template, signOrphan, _ := newGossipOrphanFixture(t, 1)
+	block := signOrphan(template.Block.Slot, 1, 0)
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	job, _ := service.scheduleBlockForLaterProcessing(block, nil, false, false)
+	service.ScheduleBlockForLaterProcessing(block)
+
+	require.True(t, service.evictGossipBlock(root, job), "a block reused outside the gossip queue no longer takes a place")
+	require.True(t, isScheduled(t, service, block), "eviction must not drop a block reused outside the gossip queue")
+}
+
+func TestEvictingGossipBlockThatChangedAfterTheScanKeepsIt(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*blockJob)
+	}{
+		{name: "prioritized", change: func(job *blockJob) { job.prioritized = true }},
+		{name: "running", change: func(job *blockJob) { job.running = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, template, signOrphan, _ := newGossipOrphanFixture(t, 1)
+			block := signOrphan(template.Block.Slot, 1, 0)
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			job, _ := service.scheduleBlockForLaterProcessing(block, nil, false, false)
+			tc.change(job)
+
+			require.False(t, service.evictGossipBlock(root, job))
+			require.True(t, isScheduled(t, service, block))
+			require.False(t, job.terminal)
+		})
+	}
+}
+
+func TestEvictingOldestGossipBlockTriesTheNextCandidate(t *testing.T) {
+	service, template, signOrphan, _ := newGossipOrphanFixture(t, 3)
+	var blocks []*cltypes.SignedBeaconBlock
+	var candidates []gossipEvictionCandidate
+	for proposer := uint64(1); proposer <= 3; proposer++ {
+		block := signOrphan(template.Block.Slot, proposer, 0)
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		job, _ := service.scheduleBlockForLaterProcessing(block, nil, false, false)
+		blocks = append(blocks, block)
+		candidates = append(candidates, gossipEvictionCandidate{key: root, job: job, sequence: job.scheduleSequence})
+	}
+	slices.Reverse(candidates)
+	candidates[2].job.running = true
+	candidates[1].lookahead = true
+
+	require.True(t, service.evictOldestGossipBlock(candidates))
+	require.True(t, isScheduled(t, service, blocks[0]), "a block that started processing after the scan is not replaced")
+	require.True(t, isScheduled(t, service, blocks[1]), "a block of the lookahead proposer is not replaced")
+	require.False(t, isScheduled(t, service, blocks[2]))
+}
+
+func TestAuthenticatedGossipBlockWaitingForColumnsKeepsItsPlace(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	service, child, signOrphan, expect := newGossipOrphanFixture(t, proposers+1)
+	service.forkchoiceStore = &onBlockErrorStore{ForkChoiceStorage: service.forkchoiceStore, err: forkchoice.ErrEIP7594ColumnDataNotAvailable}
+	slot := child.Block.Slot
+	root, err := child.Block.HashSSZ()
+	require.NoError(t, err)
+	job, _ := service.scheduleBlockForLaterProcessing(child, nil, false, false)
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	require.ErrorIs(t, job.lastAttempt.err, forkchoice.ErrEIP7594ColumnDataNotAvailable)
+	expect(slot, proposers+1)
+
+	for i := range maxQueuedGossipBlocks - 1 {
+		block := signOrphan(slot, uint64(1+i/maxQueuedGossipBlocksPerProposer), byte(i%maxQueuedGossipBlocksPerProposer))
+		requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, block))
+	}
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+
+	expect(slot+1, proposers+1)
+	expected := signOrphan(slot+1, proposers+1, 0)
+	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, expected))
+	require.True(t, isScheduled(t, service, expected))
+	require.True(t, isScheduled(t, service, child), "a block whose proposer processing confirmed must not give its place")
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+}
+
+func TestGossipQueueCountsEachRefusedLimit(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	queueFull := pendingJobQueueRejectedCounter.WithLabelValues("gossip_block")
+	proposerLimit := pendingJobQueueRejectedCounter.WithLabelValues("gossip_block_proposer")
+	service, template, signOrphan, _ := newGossipOrphanFixture(t, proposers+1)
+	slot := template.Block.Slot
+	fillGossipQueue(t, service, slot, signOrphan)
+	full, perProposer := queueFull.GetValueUint64(), proposerLimit.GetValueUint64()
+
+	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, signOrphan(slot, 1, maxQueuedGossipBlocksPerProposer)))
+	require.Equal(t, perProposer+1, proposerLimit.GetValueUint64(), "the proposer limit refused the block")
+	require.Equal(t, full, queueFull.GetValueUint64())
+
+	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, signOrphan(slot, proposers+1, 0)))
+	require.Equal(t, full+1, queueFull.GetValueUint64(), "the queue limit refused the block")
+	require.Equal(t, perProposer+1, proposerLimit.GetValueUint64())
+}
+
+func TestFullGossipQueueKeepsBlockOfLookaheadProposerQueuedWithRoom(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	service, template, signOrphan, expect := newGossipOrphanFixture(t, proposers+2)
+	slot := template.Block.Slot
+	expect(slot+1, proposers+1)
+	honest := signOrphan(slot+1, proposers+1, 0)
+	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, honest))
+	for i := range maxQueuedGossipBlocks - 1 {
+		block := signOrphan(slot, uint64(1+i/maxQueuedGossipBlocksPerProposer), byte(i%maxQueuedGossipBlocksPerProposer))
+		requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, block))
+	}
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+
+	expect(slot+2, proposers+2)
+	next := signOrphan(slot+2, proposers+2, 0)
+	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, next))
+	require.True(t, isScheduled(t, service, next))
+	require.True(t, isScheduled(t, service, honest), "a block of the lookahead proposer must not give its place")
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+}
+
+func TestEvictingGossipBlockThatProcessingRemovedFreesItsPlace(t *testing.T) {
+	service, child, _, _ := newGossipOrphanFixture(t, 0)
+	service.forkchoiceStore = &onBlockErrorStore{ForkChoiceStorage: service.forkchoiceStore, err: forkchoice.ErrBlockInvalid}
+	root, err := child.Block.HashSSZ()
+	require.NoError(t, err)
+	job, _ := service.scheduleBlockForLaterProcessing(child, nil, false, false)
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	require.False(t, isScheduled(t, service, child))
+
+	require.True(t, service.evictGossipBlock(root, job), "a block removed since the scan no longer takes a place")
+}
+
+func TestRepeatedGossipBlockOfExpectedProposerGetsPriority(t *testing.T) {
+	service, template, signOrphan, _ := newGossipOrphanFixture(t, 1)
+	block := signOrphan(template.Block.Slot, 1, 0)
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	service.queueGossipBlock(block, false)
+	service.queueGossipBlock(block, true)
+
+	value, ok := service.blocksScheduledForLaterExecution.Load(root)
+	require.True(t, ok)
+	job := value.(*blockJob)
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	require.True(t, job.prioritized)
+}
+
 func TestGossipBlockOfUnexpectedProposerIsNotQueuedForParentPayload(t *testing.T) {
 	api, child, fcu, parentRoot, _ := newGloasGossipValidationFixture(t, nil)
 	service := api.(*blockService)
@@ -1134,4 +1299,253 @@ func TestGossipBlockOfUnexpectedProposerIsNotQueuedForParentPayload(t *testing.T
 
 	require.ErrorContains(t, service.ProcessMessage(t.Context(), nil, child), "parent payload is not verified")
 	require.Zero(t, scheduledBlockCount(t, service))
+}
+
+func gossipJob(t *testing.T, service *blockService, block *cltypes.SignedBeaconBlock) *blockJob {
+	t.Helper()
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	return serviceJob(t, service, root)
+}
+
+func TestFullGossipQueueReadsHeadLookaheadOfSlot(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	slotsPerEpoch := clparams.MainnetBeaconConfig.SlotsPerEpoch
+	for _, tc := range []struct {
+		name                   string
+		headInEpoch, blockSlot uint64
+	}{
+		{name: "head at epoch start", headInEpoch: 0, blockSlot: slotsPerEpoch + 8},
+		{name: "head inside epoch", headInEpoch: 8, blockSlot: slotsPerEpoch + 18},
+		{name: "head inside epoch, next epoch", headInEpoch: 8, blockSlot: 2*slotsPerEpoch + 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, template, signOrphan, expect := newGossipOrphanFixture(t, proposers+1)
+			headState := service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock).StateAtBlockRootVal[template.Block.ParentRoot]
+			require.NoError(t, headState.SetSlot(slotsPerEpoch+tc.headInEpoch))
+			expect(tc.blockSlot, proposers+1)
+			queued := fillGossipQueue(t, service, template.Block.Slot, signOrphan)
+
+			expected := signOrphan(tc.blockSlot, proposers+1, 0)
+			service.queueGossipBlock(expected, false)
+			require.True(t, isScheduled(t, service, expected), "a full queue must take a block of the proposer in the head state's lookahead")
+			require.False(t, isScheduled(t, service, queued[0]))
+		})
+	}
+}
+
+func TestFullGossipQueueEvictsOldestEvictableBlock(t *testing.T) {
+	const (
+		proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+		arrivals  = 3
+	)
+	var even, odd []int
+	for i := range maxQueuedGossipBlocks {
+		if i%2 == 0 {
+			even = append(even, i)
+		} else {
+			odd = append(odd, i)
+		}
+	}
+	for _, tc := range []struct {
+		name                          string
+		prioritized, running, evicted []int
+	}{
+		{name: "oldest first", evicted: []int{0, 1, 2}},
+		{name: "prioritized and running blocks stay", prioritized: []int{0, 2}, running: []int{1, 3}, evicted: []int{4, 5, 6}},
+		{name: "nothing to evict", prioritized: even, running: odd},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, template, signOrphan, _ := newGossipOrphanFixture(t, proposers+arrivals)
+			slot := template.Block.Slot
+			queued := fillGossipQueue(t, service, slot, signOrphan)
+			for _, i := range tc.prioritized {
+				gossipJob(t, service, queued[i]).prioritized = true
+			}
+			for _, i := range tc.running {
+				gossipJob(t, service, queued[i]).running = true
+			}
+
+			rejected := gossipBlockQueueRejected.GetValueUint64()
+			for i := range arrivals {
+				block := signOrphan(slot, uint64(proposers+1+i), 0)
+				service.queueGossipBlock(block, true)
+				require.Equal(t, i < len(tc.evicted), isScheduled(t, service, block), "arrival %d", i)
+			}
+			require.Equal(t, uint64(arrivals-len(tc.evicted)), gossipBlockQueueRejected.GetValueUint64()-rejected)
+			require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+			for i, block := range queued {
+				require.Equal(t, !slices.Contains(tc.evicted, i), isScheduled(t, service, block), "queued block %d", i)
+			}
+		})
+	}
+}
+
+func TestFullGossipQueueIgnoresResentBlock(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	service, template, signOrphan, _ := newGossipOrphanFixture(t, proposers+1)
+	queued := fillGossipQueue(t, service, template.Block.Slot, signOrphan)
+	expected := signOrphan(template.Block.Slot, proposers+1, 0)
+	service.queueGossipBlock(expected, true)
+	require.False(t, isScheduled(t, service, queued[0]))
+
+	service.queueGossipBlock(expected, true)
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+	for _, block := range queued[1:] {
+		require.True(t, isScheduled(t, service, block), "a resent block must not evict another one")
+	}
+}
+
+func TestGossipQueueProposerLimitAppliesToPrioritizedBlocks(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	for _, tc := range []struct {
+		name      string
+		lookahead bool
+	}{
+		{name: "expected proposer"},
+		{name: "lookahead proposer", lookahead: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, template, signOrphan, expect := newGossipOrphanFixture(t, proposers)
+			slot := template.Block.Slot
+			queued := fillGossipQueue(t, service, slot, signOrphan)
+			if tc.lookahead {
+				expect(slot+1, proposers)
+			}
+
+			extra := signOrphan(slot+1, proposers, 0)
+			service.queueGossipBlock(extra, !tc.lookahead)
+			require.False(t, isScheduled(t, service, extra))
+			require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+			for _, block := range queued {
+				require.True(t, isScheduled(t, service, block), "a block over the proposer limit must not evict another one")
+			}
+		})
+	}
+}
+
+func TestGossipQueueSkipsBlockReusedByLaterSchedule(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	for _, tc := range []struct {
+		name  string
+		reuse func(*blockService, *cltypes.SignedBeaconBlock)
+	}{
+		{name: "published", reuse: func(service *blockService, block *cltypes.SignedBeaconBlock) {
+			service.SchedulePublishedBlockForLaterProcessing(block, func(context.Context) error { return nil })
+		}},
+		{name: "accepted", reuse: func(service *blockService, block *cltypes.SignedBeaconBlock) {
+			service.scheduleBlockForLaterProcessing(block, nil, true, true)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, template, signOrphan, _ := newGossipOrphanFixture(t, proposers+1)
+			slot := template.Block.Slot
+			reused := signOrphan(slot, 1, 0xaa)
+			requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, reused))
+			tc.reuse(service, reused)
+			job := gossipJob(t, service, reused)
+			attempt := job.attempt
+
+			queued := fillGossipQueue(t, service, slot, signOrphan)
+			expected := signOrphan(slot, proposers+1, 0)
+			service.queueGossipBlock(expected, true)
+			require.True(t, isScheduled(t, service, expected))
+			require.False(t, isScheduled(t, service, queued[0]), "the oldest gossip block must give its place")
+			require.Same(t, job, gossipJob(t, service, reused), "a reused block must not be evicted")
+			select {
+			case <-attempt.done:
+				t.Fatal("a reused block must not be terminated")
+			default:
+			}
+		})
+	}
+}
+
+func TestGossipBlockEvictionReleasesImportClaimAndWaiters(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	service, template, signOrphan, _ := newGossipOrphanFixture(t, proposers+1)
+	queued := fillGossipQueue(t, service, template.Block.Slot, signOrphan)
+	job := gossipJob(t, service, queued[0])
+	finished := 0
+	job.finishPayloadImport = func() { finished++ }
+	attempt := job.attempt
+	waited := make(chan error, 1)
+	go func() { waited <- (&publishedBlockJobHandle{job: job}).Wait(t.Context()) }()
+
+	service.queueGossipBlock(signOrphan(template.Block.Slot, proposers+1, 0), true)
+	require.False(t, isScheduled(t, service, queued[0]))
+	require.Equal(t, 1, finished)
+	select {
+	case <-attempt.done:
+	default:
+		t.Fatal("eviction must close the attempt")
+	}
+	require.ErrorIs(t, <-waited, ErrPublishedBlockJobExpired)
+}
+
+func TestStoppedBlockServiceDropsGossipQueue(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	service, template, signOrphan, _ := newGossipOrphanFixture(t, proposers+1)
+	queued := fillGossipQueue(t, service, template.Block.Slot, signOrphan)
+	attempt := gossipJob(t, service, queued[0]).attempt
+
+	service.stopPublishedBlockJobs()
+	require.Zero(t, scheduledBlockCount(t, service))
+	select {
+	case <-attempt.done:
+	default:
+		t.Fatal("stop must close the attempt")
+	}
+	require.ErrorIs(t, attempt.err, ErrPublishedBlockJobStopped)
+
+	late := signOrphan(template.Block.Slot, proposers+1, 0)
+	service.queueGossipBlock(late, true)
+	require.False(t, isScheduled(t, service, late))
+}
+
+func TestAcceptedGossipBlockLeavesGossipQueue(t *testing.T) {
+	service, child, signOrphan, _ := newGossipOrphanFixture(t, maxQueuedGossipBlocks/maxQueuedGossipBlocksPerProposer)
+	service.forkchoiceStore = &onBlockErrorStore{ForkChoiceStorage: service.forkchoiceStore}
+	service.db = &blockDBError{RwDB: service.db, updateErr: errors.New("database unavailable")}
+	root, err := child.Block.HashSSZ()
+	require.NoError(t, err)
+	service.queueGossipBlock(child, true)
+	job := serviceJob(t, service, root)
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	require.ErrorIs(t, job.lastAttempt.err, errBlockStorage)
+	require.NotNil(t, job.pendingBlockWrite)
+
+	fillGossipQueue(t, service, child.Block.Slot, signOrphan)
+	require.Same(t, job, serviceJob(t, service, root))
+}
+
+func TestPreFuluHeadStateGivesNoLookaheadPriority(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	for _, tc := range []struct {
+		name    string
+		version clparams.StateVersion
+		evicts  bool
+	}{
+		{name: "electra", version: clparams.ElectraVersion},
+		{name: "fulu", version: clparams.FuluVersion, evicts: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, template, signOrphan, expect := newGossipOrphanFixture(t, proposers+1)
+			slot := template.Block.Slot
+			queued := fillGossipQueue(t, service, slot, signOrphan)
+			expect(slot+1, proposers+1)
+			// Head states are copied into reused buffers, and a pre-Fulu copy keeps the lookahead of an earlier head.
+			headState := service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock).StateAtBlockRootVal[template.Block.ParentRoot]
+			for range 3 {
+				require.NoError(t, service.syncedData.OnHeadState(headState))
+			}
+			headState.SetVersion(tc.version)
+			require.NoError(t, service.syncedData.OnHeadState(headState))
+
+			block := signOrphan(slot+1, proposers+1, 0)
+			service.queueGossipBlock(block, false)
+			require.Equal(t, tc.evicts, isScheduled(t, service, block))
+			require.Equal(t, !tc.evicts, isScheduled(t, service, queued[0]))
+		})
+	}
 }
