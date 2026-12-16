@@ -66,15 +66,6 @@ func (r frameRejection) validationResult() frameValidationResult {
 	return frameValidationResult{reason: r.reason, senderConflict: r.blocker != (common.Hash{})}
 }
 
-// cacheFrameAdmissionRejection records a rejection for the current generation
-// while the caller holds the pool lock. If the hash is pooled, caching a rejected
-// copy could make revalidation discard the original frame.
-func (p *TxPool) cacheFrameAdmissionRejection(hash string, generation uint64, reason txpoolcfg.DiscardReason) {
-	if generation == p.stateGeneration && p.byHash[hash] == nil {
-		p.frameRejections.Add(hash, frameRejection{generation: generation, reason: reason})
-	}
-}
-
 // RejectFramePrefix caches a prefix policy rejection for gossip deduplication.
 // The rejection depends only on the transaction, so it remains valid across state changes.
 func (p *TxPool) RejectFramePrefix(hash common.Hash) {
@@ -220,7 +211,7 @@ func (p *TxPool) prepareFrames(ctx context.Context, batch *admissionBatch) uint6
 		if !a.needsFrameValidation() || a.frame.reason != txpoolcfg.Success {
 			continue
 		}
-		a.frame = p.simulateFrameResult(ctx, a.txn, generation, stateBlockHash, true /* admission */)
+		a.frame = p.simulateFrameResult(ctx, a.txn, generation, stateBlockHash)
 		if a.frame.validation != nil && !a.canReuseSidecarCheck && a.txn.HasBlobs() && p.frameSidecarRulesStable() {
 			a.canReuseSidecarCheck = p.reusePooledSidecar(a.txn, batch.cellsByHash)
 		}
@@ -324,18 +315,18 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 func (p *TxPool) checkFrameSenderState(txn *TxnSlot, stateCache kvcache.CacheView) txpoolcfg.DiscardReason {
 	senderNonce, _, _, err := p.senders.info(stateCache, txn.SenderID)
 	if err != nil {
-		p.logger.Warn("[txpool] Failed to read frame sender state", "hash", txn.IDHash, "err", err)
+		p.logger.Warn("[txpool] Failed to read frame sender state", "hash", common.Hash(txn.IDHash), "err", err)
 		return txpoolcfg.ErrGetSenderInfo
 	}
 	if txn.Nonce < senderNonce {
-		p.cacheFrameAdmissionRejection(string(txn.IDHash[:]), p.stateGeneration, txpoolcfg.NonceTooLow)
+		p.frameRejections.Add(string(txn.IDHash[:]), frameRejection{generation: p.stateGeneration, reason: txpoolcfg.NonceTooLow})
 		return txpoolcfg.NonceTooLow
 	}
 	return p.checkFrameSender(txn, txn.SenderID)
 }
 
-func (p *TxPool) simulateFrameResult(ctx context.Context, txn *TxnSlot, generation uint64, stateBlockHash common.Hash, admission bool) frameValidationResult {
-	result, err := p.simulateFrame(ctx, txn, generation, stateBlockHash, admission)
+func (p *TxPool) simulateFrameResult(ctx context.Context, txn *TxnSlot, generation uint64, stateBlockHash common.Hash) frameValidationResult {
+	result, err := p.simulateFrame(ctx, txn, generation, stateBlockHash)
 	if err != nil {
 		// Backend failures do not establish invalidity. New submissions may retry
 		// a head mismatch; admitted transactions remain parked.
@@ -345,7 +336,7 @@ func (p *TxPool) simulateFrameResult(ctx context.Context, txn *TxnSlot, generati
 	return result
 }
 
-func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uint64, stateBlockHash common.Hash, admission bool) (frameValidationResult, error) {
+func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uint64, stateBlockHash common.Hash) (frameValidationResult, error) {
 	if p.ethBackend == nil {
 		return frameValidationResult{}, errors.New("frame validation backend is unavailable")
 	}
@@ -361,6 +352,7 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 		return frameValidationResult{}, err
 	}
 	// Another request may have cached a rejection while this one waited.
+	// Publish rejections before releasing the gate so its waiters can reuse them.
 	hash := string(txn.IDHash[:])
 	p.lock.Lock()
 	if p.stateViewStale {
@@ -390,13 +382,11 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 		if reply.RejectionReason == remoteproto.FrameValidationReply_NONCE_TOO_LOW {
 			reason = txpoolcfg.NonceTooLow
 		}
-		if admission {
-			// Publish before releasing the gate so waiting submissions can reuse the rejection.
-			// Revalidation records a failure only when it discards the same parked entry.
-			p.lock.Lock()
-			p.cacheFrameAdmissionRejection(hash, generation, reason)
-			p.lock.Unlock()
+		p.lock.Lock()
+		if generation == p.stateGeneration {
+			p.frameRejections.Add(hash, frameRejection{generation: generation, reason: reason})
 		}
+		p.lock.Unlock()
 		return frameValidationResult{reason: reason}, nil
 	}
 	if reply.Payer.GetHi() == nil ||
@@ -753,7 +743,7 @@ func (p *TxPool) revalidateFrames(ctx context.Context, parked []*metaTxn, genera
 	validationCtx, cancel := context.WithTimeout(ctx, frameValidationTimeout)
 	defer cancel()
 	for _, mt := range parked {
-		result := p.simulateFrameResult(validationCtx, mt.TxnSlot, generation, stateBlockHash, false /* admission */)
+		result := p.simulateFrameResult(validationCtx, mt.TxnSlot, generation, stateBlockHash)
 		if result.reason == txpoolcfg.FrameValidationUnavailable {
 			// Keep admitted transactions parked. The next block update retries
 			// them even without further dependency changes.
@@ -778,13 +768,6 @@ func (p *TxPool) revalidateFrames(ctx context.Context, parked []*metaTxn, genera
 			frame := mt.TxnSlot.Txn.(*types.FrameTransaction)
 			p.frameAccountsToRefresh[frame.SenderAddress] = struct{}{}
 		} else {
-			// Cache simulation rejections for this generation. checkFrameReservation
-			// caches signer-limit rejections separately. When a transaction leaves
-			// the pool, it can free payer funds, a paymaster slot or a proxy slot
-			// without a head change.
-			if validation == nil {
-				p.frameRejections.Add(string(mt.TxnSlot.IDHash[:]), frameRejection{generation: generation, reason: result.reason})
-			}
 			p.discardLocked(mt, txpoolcfg.FrameStateChanged)
 		}
 		p.lock.Unlock()

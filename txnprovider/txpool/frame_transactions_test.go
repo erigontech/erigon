@@ -137,15 +137,6 @@ func framePoolSlotFromTransaction(t *testing.T, tx *types.FrameTransaction) *Txn
 	return &TxnSlot{Txn: tx, Nonce: tx.Nonce, Rlp: data.Bytes(), IDHash: tx.Hash(), Size: uint32(data.Len())}
 }
 
-func requireLocalTxnResult(t *testing.T, ctx context.Context, pool *TxPool, sender common.Address, txn *TxnSlot, want txpoolcfg.DiscardReason) {
-	t.Helper()
-	var txns TxnSlots
-	txns.Append(txn, sender[:], true)
-	reasons, err := pool.AddLocalTxns(ctx, txns)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{want}, reasons)
-}
-
 func framePoolSlotOverValidationLimit(t *testing.T, sender common.Address) *TxnSlot {
 	t.Helper()
 	tx := framePoolTransaction(sender, 0, 1, 2)
@@ -963,7 +954,7 @@ func TestFramePoolQueuedCopyAfterStateRecovery(t *testing.T) {
 	})
 }
 
-func TestFramePoolRemoteBlobCopyCannotInvalidateParkedFrame(t *testing.T) {
+func TestFramePoolQueuedBlobCopyStillSimulated(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	backend := pool.ethBackend.(*frameValidationBackend)
 	backend.balance = common.Ether
@@ -972,26 +963,18 @@ func TestFramePoolRemoteBlobCopyCannotInvalidateParkedFrame(t *testing.T) {
 	tx.Fees.MaxFee.AddUint64(&tx.Fees.MaxFee, params.GasPerBlob)
 	frame := framePoolSlotWithBlob(t, tx)
 
-	// The remote copy reaches the worker after the local submission has been admitted and parked.
 	remoteCopy := parseWrappedTestSlot(t, tx.ChainID, frame.Rlp)
 	submitRemoteTxns(t, pool, sender, remoteCopy)
 	require.Len(t, pool.remoteFrames.ready, 1)
-	requireLocalTxnResult(t, ctx, pool, sender, frame, txpoolcfg.Success)
 
-	pool.lock.Lock()
-	mt := pool.byHash[string(frame.IDHash[:])]
-	pool.parkFrameLocked(mt, "test revalidation")
-	pool.lock.Unlock()
-	backend.valid = false
+	var local TxnSlots
+	local.Append(frame, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, local)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
 	pool.processRemoteFrame(ctx, <-pool.remoteFrames.ready)
-	require.Len(t, backend.calls, 2, "the remote blob copy must be simulated")
-
-	backend.valid = true
-	require.NoError(t, pool.revalidateFrames(ctx, []*metaTxn{mt}, pool.stateGeneration, pool.stateBlockHash))
-	require.Len(t, backend.calls, 3, "the parked frame must get its own simulation")
-	require.Same(t, mt, pool.byHash[string(frame.IDHash[:])])
-	require.Equal(t, PendingSubPool, mt.currentSubPool)
-	require.Equal(t, tx.Fees.MaxFee, pool.frameReservations[sender].cost)
+	require.Len(t, backend.calls, 2, "the queued copy needs its own sidecar check even when the hash is pooled")
 }
 
 func TestFramePoolRejectionCacheWithinBatch(t *testing.T) {
@@ -3007,31 +2990,6 @@ func TestFramePoolParkedCapacityWithOrdinaryOrphan(t *testing.T) {
 	}
 }
 
-func TestFramePoolRevalidationIgnoresReplacedEntry(t *testing.T) {
-	ctx, pool, sender := framePoolEnv(t)
-	backend := pool.ethBackend.(*frameValidationBackend)
-	frame := framePoolSlot(t, sender, 1, 2)
-	requireLocalTxnResult(t, ctx, pool, sender, frame, txpoolcfg.Success)
-
-	pool.lock.Lock()
-	mt := pool.byHash[string(frame.IDHash[:])]
-	pool.parkFrameLocked(mt, "test revalidation")
-	pool.lock.Unlock()
-	ordinary := encodeRemoteTxn(t, newTestTxnSlot(0, 0, 2, 4, 21_000))
-	backend.onValidate = func() {
-		backend.onValidate = nil
-		requireLocalTxnResult(t, ctx, pool, sender, ordinary, txpoolcfg.Success)
-	}
-	backend.valid = false
-	require.NoError(t, pool.revalidateFrames(ctx, []*metaTxn{mt}, pool.stateGeneration, pool.stateBlockHash))
-	require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
-	require.Contains(t, pool.byHash, string(ordinary.IDHash[:]))
-
-	backend.valid, backend.calls = true, nil
-	requireLocalTxnResult(t, ctx, pool, sender, frame, txpoolcfg.NotReplaced)
-	require.Equal(t, []common.Hash{common.Hash(frame.IDHash)}, backend.calls)
-}
-
 func TestFramePoolRevalidationAllowsResubmission(t *testing.T) {
 	for _, failure := range []string{"invalid prefix", "payer balance"} {
 		t.Run(failure, func(t *testing.T) {
@@ -3062,7 +3020,6 @@ func TestFramePoolRevalidationAllowsResubmission(t *testing.T) {
 			require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
 			require.Empty(t, pool.frameReservations)
 			if failure == "invalid prefix" {
-				require.Equal(t, txpoolcfg.InvalidFrame, pool.KnownTxnReason(frame.IDHash[:]))
 				require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
 			}
 			require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
