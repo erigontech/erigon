@@ -17,16 +17,42 @@
 package state_test
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
 func TestIntegrityAccessorSalt(t *testing.T) {
-	db, agg := testDbAggregatorWithFiles(t, &testAggConfig{stepSize: 10})
+	saved := statecfg.Schema.RCacheDomain
+	statecfg.EnableHistoricalRCache()
+	t.Cleanup(func() { statecfg.Schema.RCacheDomain = saved })
+
+	cfg := &testAggConfig{stepSize: 10}
+	txCount := int(cfg.stepSize) * 32
+	db, agg := testDbAggregatorWithNoFiles(t, txCount, cfg)
 	ctx := t.Context()
+
+	rwTx, err := db.BeginTemporalRw(ctx)
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	domains, err := execctx.NewSharedDomains(ctx, rwTx, log.New(), execctx.WithParaTrieDB(db))
+	require.NoError(t, err)
+	defer domains.Close()
+	for txNum := range uint64(txCount) {
+		require.NoError(t, domains.DomainPut(kv.RCacheDomain, rwTx, binary.BigEndian.AppendUint64(nil, txNum), []byte("receipt"), txNum, nil))
+	}
+	require.NoError(t, domains.Flush(ctx, rwTx))
+	require.NoError(t, rwTx.Commit())
+	require.NoError(t, agg.BuildFiles(db, uint64(txCount), collateAll))
+
 	check := func(failFast bool) error {
 		ac := agg.BeginFilesRo()
 		defer ac.Close()
@@ -44,7 +70,7 @@ func TestIntegrityAccessorSalt(t *testing.T) {
 
 	err = check(false)
 	require.Error(t, err)
-	for _, accessor := range []string{".kvi", ".efi", ".kvei"} {
+	for _, accessor := range []string{"-rcache.0-16.kvi", "-accounts.0-16.efi", "-logaddrs.0-16.efi", "-accounts.0-16.kvei"} {
 		require.Contains(t, err.Error(), accessor)
 	}
 	require.Error(t, check(true))

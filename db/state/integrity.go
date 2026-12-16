@@ -3,6 +3,7 @@ package state
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/stream"
+	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/recsplit/multiencseq"
 	"github.com/erigontech/erigon/db/version"
 )
@@ -354,6 +356,63 @@ func (ht *HistoryRoTx) checkValueAccessorOfFile(ctx context.Context, efItem visi
 	return nil
 }
 
+const accessorSaltSampleKeys = 64
+
 func (at *AggregatorRoTx) IntegrityAccessorSalt(ctx context.Context, failFast bool) error {
+	var errs []error
+	add := func(err error) bool {
+		if err != nil {
+			errs = append(errs, err)
+		}
+		return failFast && len(errs) > 0
+	}
+	iits := slices.Clone(at.standaloneIIs())
+	for _, dt := range at.d {
+		if dt == nil {
+			continue
+		}
+		iits = append(iits, dt.ht.iit)
+		for _, f := range dt.files {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if add(hashMapSaltErr(f.src.index, *dt.ht.iit.salt)) || add(dt.existenceSaltErr(f.src)) {
+				return errors.Join(errs...)
+			}
+		}
+	}
+	for _, iit := range iits {
+		for _, f := range iit.files {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if add(hashMapSaltErr(f.src.index, *iit.salt)) {
+				return errors.Join(errs...)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func hashMapSaltErr(idx *recsplit.Index, salt uint32) error {
+	if idx == nil || idx.Salt() == salt {
+		return nil
+	}
+	return fmt.Errorf("%s: salt %d, salt-state.txt has %d", idx.FileName(), idx.Salt(), salt)
+}
+
+func (dt *DomainRoTx) existenceSaltErr(item *FilesItem) error {
+	if item.existence == nil || item.decompressor == nil {
+		return nil
+	}
+	r := dt.d.dataReader(item.decompressor)
+	var key []byte
+	for i := 0; i < accessorSaltSampleKeys && r.HasNext(); i++ {
+		key, _ = r.Next(key[:0])
+		if hi, _ := dt.ht.iit.hashKey(key); !item.existence.ContainsHash(hi) {
+			return fmt.Errorf("%s: key %x of %s is absent under salt-state.txt salt %d", item.existence.FileName, key, item.decompressor.FileName(), *dt.ht.iit.salt)
+		}
+		r.Skip()
+	}
 	return nil
 }
