@@ -87,12 +87,20 @@ already implemented and need naming, not writing:
 | --- | --- | --- | --- |
 | per-key lookup against history | the domain's own history | that domain | whole |
 | commitment captured branches | the compute's branches plus an encoded anchor | `commitment` | whole |
-| execution over a range | `blocks` | `domains`, `receipt`, `rcache`, `logs`, `traces` | whole |
+| forward execution | `blocks` | `domains`, and the six below as it advances | whole |
+| `stage_custom_trace` | `blocks` | `receipt`, `rcache`, `logs/addrs`, `logs/topics`, `traces/from`, `traces/to` | whole |
 
-The third row's outputs are the model's claim and **must be read off the
-production path before the loop may coalesce on them** (spec §9). Confirm which
-outputs each path actually emits; a wrong entry here makes the loop skip
-regenerating something it believes it just produced.
+Read off the code rather than assumed, as spec §9 requires. Two corrections to
+what the model first claimed:
+
+- **`domains` is not an output of the backfill producer.** Forward execution
+  writes state as it advances; `stage_custom_trace` emits only the six optional
+  outputs. They are two producers with overlapping outputs, which is the
+  disjunction the spec describes rather than one producer emitting everything.
+- **The six outputs are already selectable.** `stagedsync.Produce` is a struct
+  of six booleans built by `NewProduce` from type tokens, so a caller can ask for
+  exactly the outputs that are missing. Coalescing the request without coalescing
+  the write is supported by the existing producer, not something to add.
 
 Carry the map version as data from the start, constant for now.
 
@@ -141,6 +149,18 @@ Snapping forward retains keys re-execution will rewrite.
 Red first: a straddler of a type with no history and a block-sourced producer is
 regenerated, not removed. That test fails today with the gap the soak hit —
 `rcache` cut from `256-384` to a hole below `379`.
+
+**The backfill producer cannot yet be asked for a range.** `stage_custom_trace`
+derives its start from the minimum progress across the outputs it was asked for,
+via `progressOfDomains` and `firstStepNotInFiles`. It is forward-only from
+wherever those already reach, so pointing it at a gap below the tip — which is
+what a straddler leaves — has no expression. Giving it an explicit range is the
+wiring this phase turns on.
+
+Base code already flags the weakness: both functions carry
+`// TODO: need better way to detect start point. What if domain/index is sparse
+(has rare events).` A single-key domain is the sparse case that TODO describes,
+so the detection is least reliable exactly where the defect appeared.
 
 ### C2 — wipe and disable
 

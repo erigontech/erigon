@@ -66,6 +66,14 @@ testable rather than declared: remove the namespace and ask whether the node can
 still execute. Everything else is optional, whatever its layout — a domain by
 storage shape can still be optional, and an index can still be core.
 
+Required *for execution* is narrower than required *to operate a node*, and the
+two are easy to conflate. `kv.ReceiptDomain` is annotated "Required for
+node-operations" in the base code, which is true and does not make it core: no
+reader on the execution path touches it — the readers are the RPC receipts
+generator, the unwind planner, and the stage that builds it. A namespace needed
+only to answer queries is optional under this definition, however badly a node
+without it serves its users.
+
 The definition is applied at namespace granularity, because the namespace is the
 unit. A namespace is core if execution needs it, and every type in it is then
 carried as core, including types execution does not itself read.
