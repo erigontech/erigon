@@ -158,11 +158,12 @@ func (c *MockSyncContributionPoolGetSyncAggregateCall) DoAndReturn(f func(uint64
 }
 
 // GetSyncContribution mocks base method.
-func (m *MockSyncContributionPool) GetSyncContribution(slot, subcommitteeIndex uint64, beaconBlockRoot common.Hash) *cltypes.Contribution {
+func (m *MockSyncContributionPool) GetSyncContribution(slot, subcommitteeIndex uint64, beaconBlockRoot common.Hash) (*cltypes.Contribution, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetSyncContribution", slot, subcommitteeIndex, beaconBlockRoot)
 	ret0, _ := ret[0].(*cltypes.Contribution)
-	return ret0
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
 }
 
 // GetSyncContribution indicates an expected call of GetSyncContribution.
@@ -178,19 +179,19 @@ type MockSyncContributionPoolGetSyncContributionCall struct {
 }
 
 // Return rewrite *gomock.Call.Return
-func (c *MockSyncContributionPoolGetSyncContributionCall) Return(arg0 *cltypes.Contribution) *MockSyncContributionPoolGetSyncContributionCall {
-	c.Call = c.Call.Return(arg0)
+func (c *MockSyncContributionPoolGetSyncContributionCall) Return(arg0 *cltypes.Contribution, arg1 error) *MockSyncContributionPoolGetSyncContributionCall {
+	c.Call = c.Call.Return(arg0, arg1)
 	return c
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockSyncContributionPoolGetSyncContributionCall) Do(f func(uint64, uint64, common.Hash) *cltypes.Contribution) *MockSyncContributionPoolGetSyncContributionCall {
+func (c *MockSyncContributionPoolGetSyncContributionCall) Do(f func(uint64, uint64, common.Hash) (*cltypes.Contribution, error)) *MockSyncContributionPoolGetSyncContributionCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockSyncContributionPoolGetSyncContributionCall) DoAndReturn(f func(uint64, uint64, common.Hash) *cltypes.Contribution) *MockSyncContributionPoolGetSyncContributionCall {
+func (c *MockSyncContributionPoolGetSyncContributionCall) DoAndReturn(f func(uint64, uint64, common.Hash) (*cltypes.Contribution, error)) *MockSyncContributionPoolGetSyncContributionCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

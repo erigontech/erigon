@@ -149,7 +149,7 @@ Withdrawal entries are an Erigon extension: other clients report one result per 
 
 Historical replays and `trace_rawTransaction` apply normal fee accounting, including
 upfront charges, refunds and block-producer payments. This also applies to frame
-transactions, so their assertions observe the same fee debits as block execution.
+transactions, so frames observe the same balances as during block execution.
 
 `trace_call` and `trace_callMany` follow `eth_call`: a call with a zero effective gas
 price runs free and sees `BASEFEE` 0; a priced call must cover and pay for its gas.

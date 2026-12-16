@@ -49,6 +49,16 @@ func (l *recentlyConnectedPeers) RemovePeer(sentry sentryproto.SentryClient, p P
 	delete(l.peers, fetchPeer{sentry, gointerfaces.ConvertH512ToHash(p)})
 }
 
+func (l *recentlyConnectedPeers) RemoveSentry(sentry sentryproto.SentryClient) {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	for p := range l.peers {
+		if p.sentry == sentry {
+			delete(l.peers, p)
+		}
+	}
+}
+
 func (l *recentlyConnectedPeers) Len() int {
 	l.lock.Lock()
 	defer l.lock.Unlock()

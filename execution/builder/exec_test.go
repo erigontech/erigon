@@ -102,24 +102,11 @@ func TestFakeTxnProviderDefaultAmount(t *testing.T) {
 
 type frameFilterState struct {
 	state.NoopReader
-	state.NoopWriter
 	account *accounts.Account
 }
 
 func (s *frameFilterState) ReadAccountData(accounts.Address) (*accounts.Account, error) {
 	return s.account, nil
-}
-
-func (s *frameFilterState) GetNonce(accounts.Address) (uint64, error) {
-	if s.account == nil {
-		return 0, nil
-	}
-	return s.account.Nonce, nil
-}
-
-func (s *frameFilterState) UpdateAccountData(_ accounts.Address, _, account *accounts.Account) error {
-	s.account = account
-	return nil
 }
 
 func TestFrameFilterAllowsSponsoredSender(t *testing.T) {
@@ -129,8 +116,8 @@ func TestFrameFilterAllowsSponsoredSender(t *testing.T) {
 			if deployed {
 				sim.account = &accounts.Account{CodeHash: accounts.InternCodeHash(common.Hash{1})}
 			}
-			tx := &types.FrameTransaction{NonceKeys: nil, ChainID: *uint256.NewInt(1), SenderAddress: common.Address{1}, Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}}, Fees: types.FrameFees{MaxFee: *uint256.NewInt(1)}}
-			got, nonceTooHigh, err := filterBadTransactions([]types.Transaction{tx}, uint256.NewInt(1), chain.AllProtocolChanges, 1, &types.Header{BaseFee: uint256.NewInt(0)}, sim, sim, sim.GetNonce, log.New(), nil)
+			tx := &types.FrameTransaction{ChainID: *uint256.NewInt(1), SenderAddress: common.Address{1}, Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}}, Fees: types.FrameFees{MaxFee: *uint256.NewInt(1)}}
+			got, nonceTooHigh, err := filterBadTransactions([]types.Transaction{tx}, uint256.NewInt(1), chain.AllProtocolChanges, 1, &types.Header{BaseFee: uint256.NewInt(0)}, sim, log.New(), nil)
 			require.NoError(t, err)
 			require.Len(t, got, 1)
 			require.Empty(t, nonceTooHigh)
@@ -143,59 +130,26 @@ func TestFrameFilterAllowsSponsoredSender(t *testing.T) {
 	}
 }
 
-func TestFrameFilterKeyedNonce(t *testing.T) {
-	t.Parallel()
-	const accountNonce = uint64(7)
-	for _, test := range []struct {
-		name    string
-		seq     uint64
-		wrapped bool
-	}{
-		{name: "below account nonce", seq: 0},
-		{name: "equal to account nonce", seq: accountNonce},
-		{name: "above account nonce", seq: accountNonce + 1},
-		{name: "wrapped frame", seq: 0, wrapped: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			sim := &frameFilterState{account: &accounts.Account{Nonce: accountNonce}}
-			frame := &types.FrameTransaction{
-				NonceKeys: []uint256.Int{{1}}, Nonce: test.seq, ChainID: *uint256.NewInt(1), SenderAddress: common.Address{1},
-				Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
-				Fees:   types.FrameFees{MaxFee: *uint256.NewInt(1)},
-			}
-			var tx types.Transaction = frame
-			if test.wrapped {
-				tx = &types.FrameTxWrapper{FrameTransaction: frame}
-			}
-			got, nonceTooHigh, err := filterBadTransactions([]types.Transaction{tx}, uint256.NewInt(1), chain.AllProtocolChanges, 1, &types.Header{BaseFee: uint256.NewInt(0)}, sim, sim, sim.GetNonce, log.New(), nil)
-			require.NoError(t, err)
-			require.Len(t, got, 1)
-			require.Empty(t, nonceTooHigh)
-			require.Same(t, tx, got[0])
-			require.Equal(t, accountNonce, sim.account.Nonce)
-		})
-	}
-}
-
 func TestGetNextTransactionsFrameNonceRetry(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name         string
-		keys         []uint256.Int
 		wrapped      bool
 		wantNonceGap bool
 	}{
-		{name: "legacy nonce gap", wantNonceGap: true},
-		{name: "keyed nonce with low fee", keys: []uint256.Int{{1}}},
-		{name: "zero key with low fee", keys: []uint256.Int{{}}},
-		{name: "wrapped keyed nonce with low fee", keys: []uint256.Int{{1}}, wrapped: true},
+		{name: "nonce gap", wantNonceGap: true},
+		{name: "current nonce with low fee"},
+		{name: "wrapped current nonce with low fee", wrapped: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			sim := &frameFilterState{account: &accounts.Account{}}
 			frame := &types.FrameTransaction{
-				NonceKeys: test.keys, Nonce: 1, ChainID: *uint256.NewInt(1), SenderAddress: common.Address{1},
+				Nonce: 0, ChainID: *uint256.NewInt(1), SenderAddress: common.Address{1},
 				Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
 				Fees:   types.FrameFees{MaxFee: *uint256.NewInt(1)},
+			}
+			if test.wantNonceGap {
+				frame.Nonce = 1
 			}
 			var tx types.Transaction = frame
 			if test.wrapped {
@@ -209,7 +163,7 @@ func TestGetNextTransactionsFrameNonceRetry(t *testing.T) {
 			}
 			yielded := mapset.NewSet[[32]byte](tx.Hash())
 			nonceTooHigh := map[accounts.Address][]nonceTooHighTxn{}
-			got, provided, err := getNextTransactions(t.Context(), cfg, uint256.NewInt(1), header, protocol.GasUsed{}, 1, 0, yielded, nonceTooHigh, sim, sim, sim.GetNonce, log.New(), nil)
+			got, provided, err := getNextTransactions(t.Context(), cfg, uint256.NewInt(1), header, protocol.GasUsed{}, 1, 0, yielded, nonceTooHigh, sim, log.New(), nil)
 			require.NoError(t, err)
 			require.Empty(t, got)
 			require.Equal(t, 1, provided)
@@ -242,7 +196,7 @@ func TestFrameFilterBlobFeeBudget(t *testing.T) {
 			frame.Fees.MaxFee.SubUint64(&frame.Fees.MaxFee, shortfall)
 			frame.Fees.TipCap.AddUint64(&frame.Fees.MaxFee, 1)
 			sim := &frameFilterState{account: &accounts.Account{}}
-			got, _, err := filterBadTransactions([]types.Transaction{frame}, &frame.ChainID, chain.AllProtocolChanges, 1, header, sim, sim, sim.GetNonce, log.New(), nil)
+			got, _, err := filterBadTransactions([]types.Transaction{frame}, &frame.ChainID, chain.AllProtocolChanges, 1, header, sim, log.New(), nil)
 			require.NoError(t, err)
 			if shortfall == 0 {
 				require.Equal(t, []types.Transaction{frame}, got)
@@ -257,23 +211,20 @@ func TestGetNextTransactionsFrameReleasesNonceGap(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name      string
-		keys      []uint256.Int
 		wrapped   bool
 		postNonce uint64
 	}{
-		{name: "legacy nonce", postNonce: 1},
-		{name: "legacy nonce with create", postNonce: 2},
-		{name: "rejected legacy frame"},
-		{name: "keyed nonce", keys: []uint256.Int{{1}}},
-		{name: "keyed nonce with create", keys: []uint256.Int{{1}}, postNonce: 1},
-		{name: "wrapped keyed nonce with create", keys: []uint256.Int{{1}}, wrapped: true, postNonce: 1},
+		{name: "account nonce", postNonce: 1},
+		{name: "account nonce with create", postNonce: 2},
+		{name: "rejected frame"},
+		{name: "wrapped frame with create", wrapped: true, postNonce: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			sender := accounts.InternAddress(common.Address{1})
 			st := newFundedState(sender)
 			gapped := newTxnFrom(sender, 1, params.TxGas)
 			frame := &types.FrameTransaction{
-				NonceKeys: test.keys, ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(),
+				ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(),
 				Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
 			}
 			frame.Fees.MaxFee.SetUint64(frame.GetGasLimit())
@@ -289,16 +240,16 @@ func TestGetNextTransactionsFrameReleasesNonceGap(t *testing.T) {
 			}
 			yielded := mapset.NewSet[[32]byte]()
 			nonceTooHigh := map[accounts.Address][]nonceTooHighTxn{}
-			got, _, err := getNextTransactions(t.Context(), cfg, cfg.chainConfig.ChainID, header, protocol.GasUsed{}, 1, 0, yielded, nonceTooHigh, st, st, st.GetNonce, log.New(), nil)
+			got, _, err := getNextTransactions(t.Context(), cfg, cfg.chainConfig.ChainID, header, protocol.GasUsed{}, 1, 0, yielded, nonceTooHigh, st, log.New(), nil)
 			require.NoError(t, err)
 			require.Empty(t, got)
 			require.Equal(t, []nonceTooHighTxn{{hash: gapped.Hash(), nonce: gapped.GetNonce()}}, nonceTooHigh[sender])
-			got, _, err = getNextTransactions(t.Context(), cfg, cfg.chainConfig.ChainID, header, protocol.GasUsed{}, 1, 0, yielded, nonceTooHigh, st, st, st.GetNonce, log.New(), nil)
+			got, _, err = getNextTransactions(t.Context(), cfg, cfg.chainConfig.ChainID, header, protocol.GasUsed{}, 1, 0, yielded, nonceTooHigh, st, log.New(), nil)
 			require.NoError(t, err)
 			require.Equal(t, []types.Transaction{tx}, got)
 			require.True(t, yielded.Contains(gapped.Hash()), "selection alone must not release the successor")
 			st.accounts[sender].Nonce = test.postNonce
-			retry, err := retryNonceTooHighTransactions(nonceTooHigh, yielded, st.GetNonce)
+			retry, err := retryNonceTooHighTransactions(nonceTooHigh, yielded, st)
 			require.NoError(t, err)
 			require.Equal(t, test.postNonce != 0, retry)
 			require.Equal(t, test.postNonce == 0, yielded.Contains(gapped.Hash()))
@@ -337,24 +288,11 @@ func (p *prioritisedProvider) ProvideTxns(_ context.Context, opts ...txnprovider
 
 type accountsState struct {
 	state.StateReader
-	state.StateWriter
 	accounts map[accounts.Address]*accounts.Account
 }
 
 func (s *accountsState) ReadAccountData(a accounts.Address) (*accounts.Account, error) {
 	return s.accounts[a], nil
-}
-
-func (s *accountsState) GetNonce(a accounts.Address) (uint64, error) {
-	if account := s.accounts[a]; account != nil {
-		return account.Nonce, nil
-	}
-	return 0, nil
-}
-
-func (s *accountsState) UpdateAccountData(a accounts.Address, _, acc *accounts.Account) error {
-	s.accounts[a] = acc
-	return nil
 }
 
 func newFundedState(addrs ...accounts.Address) *accountsState {
@@ -385,10 +323,14 @@ func pollTxns(t *testing.T, provider txnprovider.TxnProvider, st *accountsState,
 	var got []types.Transaction
 	for range 5 {
 		txns, _, err := getNextTransactions(context.Background(), cfg, chain.AllProtocolChanges.ChainID, header, protocol.GasUsed{}, amount, 0,
-			yielded, nonceTooHigh, st, st, st.GetNonce, log.New(), &filtrationStats{})
+			yielded, nonceTooHigh, st, log.New(), &filtrationStats{})
 		require.NoError(t, err)
 		got = append(got, txns...)
-		_, err = retryNonceTooHighTransactions(nonceTooHigh, yielded, st.GetNonce)
+		for _, txn := range txns {
+			sender, _ := txn.GetSender()
+			st.accounts[sender].Nonce++
+		}
+		_, err = retryNonceTooHighTransactions(nonceTooHigh, yielded, st)
 		require.NoError(t, err)
 	}
 	return got
@@ -450,20 +392,23 @@ func TestFilterBadTransactionsReturnsOnlyNonceTooHighLeftovers(t *testing.T) {
 	unfunded := accounts.InternAddress(common.Address{0xb})
 	st := newFundedState(sender)
 	st.accounts[sender].Nonce = 1
+	st.accounts[sender].Balance.SetUint64(2 * params.TxGas)
+	before := *st.accounts[sender]
 	tooLow := newTxnFrom(sender, 0, params.TxGas)
 	accepted1 := newTxnFrom(sender, 1, params.TxGas)
 	accepted2 := newTxnFrom(sender, 2, params.TxGas)
+	tooExpensive := newTxnFrom(sender, 3, params.TxGas)
 	tooHigh := newTxnFrom(sender, 4, params.TxGas)
 	noAccount := newTxnFrom(unfunded, 0, params.TxGas)
 	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, BaseFee: uint256.NewInt(1)}
 
-	filtered, nonceTooHigh, err := filterBadTransactions([]types.Transaction{tooHigh, accepted2, tooLow, noAccount, accepted1},
-		chain.AllProtocolChanges.ChainID, chain.AllProtocolChanges, 1, header, st, st, st.GetNonce, log.New(), nil)
+	filtered, nonceTooHigh, err := filterBadTransactions([]types.Transaction{tooHigh, accepted2, tooLow, noAccount, accepted1, tooExpensive},
+		chain.AllProtocolChanges.ChainID, chain.AllProtocolChanges, 1, header, st, log.New(), nil)
 
 	require.NoError(t, err)
 	require.Equal(t, []types.Transaction{accepted1, accepted2}, filtered)
 	require.Equal(t, []types.Transaction{tooHigh}, nonceTooHigh)
-	require.Equal(t, uint64(3), st.accounts[sender].Nonce)
+	require.Equal(t, before, *st.accounts[sender])
 }
 
 func TestGetNextTransactionsWithoutTxnProviderYieldsNothing(t *testing.T) {
