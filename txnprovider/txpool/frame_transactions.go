@@ -296,9 +296,9 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 			// cached conflicts. Use the same state view as the rest of admission.
 			senderNonce, _, _, err := p.senders.info(stateCache, txn.SenderID)
 			if err != nil {
-				return err
-			}
-			if txn.Nonce < senderNonce {
+				p.logger.Warn("[txpool] Failed to read frame sender state", "hash", txn.IDHash, "err", err)
+				result.reason = txpoolcfg.ErrGetSenderInfo
+			} else if txn.Nonce < senderNonce {
 				result.reason = txpoolcfg.NonceTooLow
 				p.cacheFrameAdmissionRejection(string(txn.IDHash[:]), p.stateGeneration, result.reason)
 			} else if conflict := p.checkFrameSender(txn, txn.SenderID); conflict != txpoolcfg.Success {

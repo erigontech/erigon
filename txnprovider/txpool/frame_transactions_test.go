@@ -1168,6 +1168,26 @@ func TestFramePoolUnavailableSimulationChecksAccountNonce(t *testing.T) {
 	require.Equal(t, txpoolcfg.NotSet, pool.KnownTxnReason(current.IDHash[:]))
 }
 
+func TestFramePoolSenderInfoErrorIsolated(t *testing.T) {
+	ctx, pool, sender := framePoolEnv(t)
+	frameSender := common.Address{2}
+	change := newBlockChangeForAccounts(common.Hash{1}, 0, frameSender, sender)
+	change.ChangeBatch[0].Changes[0].Data = []byte{0, 0, 0} // Truncated account record.
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.ethBackend.(*frameValidationBackend).err = status.Error(codes.Unavailable, "backend unavailable")
+
+	frame := framePoolSlot(t, frameSender, 1, 2)
+	ordinary := newTestSenderTxnSlot(t, sender, 0)
+	var txns TxnSlots
+	txns.Append(frame, frameSender[:], true)
+	txns.Append(ordinary, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrGetSenderInfo, txpoolcfg.Success}, reasons)
+	require.Equal(t, txpoolcfg.NotSet, pool.KnownTxnReason(frame.IDHash[:]))
+	require.Contains(t, pool.byHash, string(ordinary.IDHash[:]))
+}
+
 func TestFramePoolConsumedNonceBeforeSenderConflict(t *testing.T) {
 	for _, cached := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cached=%t", cached), func(t *testing.T) {
