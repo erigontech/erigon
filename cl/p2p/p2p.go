@@ -373,7 +373,7 @@ func (p *p2pManager) updateENR() {
 		p.syncnetsMu.Lock()
 		p.publishSyncnets()
 		p.syncnetsMu.Unlock()
-		log.Info("[Sentinel] Updated fork id and nfd")
+		log.Info("[Sentinel] Updated fork id, nfd and syncnets")
 	}
 }
 

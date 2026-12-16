@@ -61,7 +61,9 @@ func TestLightClientUnavailableInPhase0(t *testing.T) {
 	t.Run("empty range", func(t *testing.T) {
 		stream := newHandlerTestStream(t, communication.LightClientUpdatesByRangeProtocolV1,
 			&cltypes.LightClientUpdatesByRangeRequest{StartPeriod: 0, Count: 1})
-		requireUnavailable(t, stream, c.lightClientUpdatesByRangeHandler(stream))
+		require.NoError(t, c.lightClientUpdatesByRangeHandler(stream))
+		_, err := stream.response.ReadByte()
+		require.ErrorIs(t, err, io.EOF)
 	})
 	update := cltypes.NewLightClientUpdate(clparams.AltairVersion, &cfg)
 	update.AttestedHeader.Beacon.Slot = altairSlot
