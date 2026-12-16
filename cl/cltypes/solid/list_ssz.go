@@ -64,6 +64,8 @@ type ListSSZ[T EncodableHashableSSZ] struct {
 	progressive     bool
 	// cacheElementRoots keeps per-element roots so a progressive hash only
 	// rehashes changed elements. Elements must not be mutated after insertion.
+	// A zero cached root means unknown, so cached element types must never
+	// have an all-zero root: a concurrent copy would otherwise race.
 	cacheElementRoots bool
 	// root caches the hash-tree root computed by HashSSZ.
 	root common.Hash
@@ -142,7 +144,6 @@ func (l *ListSSZ[T]) UnmarshalJSON(data []byte) error {
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		l.list = nil
 		l.resetElementRoots()
-		l.invalidateRoots()
 		return nil
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -179,7 +180,6 @@ func (l *ListSSZ[T]) UnmarshalJSON(data []byte) error {
 	}
 	l.list = list
 	l.resetElementRoots()
-	l.invalidateRoots()
 	return nil
 }
 
@@ -251,7 +251,6 @@ func (l *ListSSZ[T]) decodeSSZ(buf []byte, version int, strict bool) (err error)
 		l.list, err = ssz.DecodeDynamicList[T](buf, 0, uint32(len(buf)), limit, version)
 	}
 	l.resetElementRoots()
-	l.invalidateRoots()
 	return
 }
 
@@ -263,7 +262,6 @@ func (l *ListSSZ[T]) DecodeDynamicSSZWithDecoder(buf []byte, version int, strict
 	}
 	l.list, err = ssz.DecodeDynamicListWithDecoder[T](buf, 0, uint32(len(buf)), uint64(l.limit), version, strict, decode)
 	l.resetElementRoots()
-	l.invalidateRoots()
 	return
 }
 
@@ -301,12 +299,9 @@ func (l *ListSSZ[T]) HashSSZProgressive(hashElement func(T) ([32]byte, error)) (
 			}
 		}
 	}
-	roots, cached, err := l.fillElementRoots(cache, hashElement)
+	roots, err := l.fillElementRoots(cache, hashElement)
 	if err != nil {
 		return [32]byte{}, err
-	}
-	if cached != nil {
-		return *cached, nil
 	}
 	root, err := merkle_tree.ProgressiveListRoot(roots, uint64(len(l.list)))
 	if err != nil {
@@ -321,15 +316,11 @@ func (l *ListSSZ[T]) HashSSZProgressive(hashElement func(T) ([32]byte, error)) (
 // fillElementRoots returns the element roots of the list, hashing the missing
 // ones. The shared roots mutex is held only here, not during the Merkle step:
 // siblings clone before they write, so the returned slice is not written again.
-// It returns the cached root instead when another hash has already stored it.
-func (l *ListSSZ[T]) fillElementRoots(cache *progressiveRootCache[T], hashElement func(T) ([32]byte, error)) ([][32]byte, *[32]byte, error) {
+func (l *ListSSZ[T]) fillElementRoots(cache *progressiveRootCache[T], hashElement func(T) ([32]byte, error)) ([][32]byte, error) {
 	var roots [][32]byte
 	if cache != nil && cache.elements != nil {
 		cache.elements.mu.Lock()
 		defer cache.elements.mu.Unlock()
-		if root := cache.root.Load(); root != nil {
-			return nil, root, nil
-		}
 		if len(cache.elements.roots) != len(l.list) {
 			cache.elements.roots = make([][32]byte, len(l.list))
 		}
@@ -348,10 +339,10 @@ func (l *ListSSZ[T]) fillElementRoots(cache *progressiveRootCache[T], hashElemen
 			roots[i], err = hashElement(element)
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
-	return roots, nil, nil
+	return roots, nil
 }
 
 func (l *ListSSZ[T]) ownedProgressiveRoot() *progressiveRootCache[T] {
@@ -431,7 +422,6 @@ func (l *ListSSZ[T]) Append(obj T) {
 func (l *ListSSZ[T]) Clear() {
 	l.list = nil
 	l.resetElementRoots()
-	l.invalidateRoots()
 }
 
 func (l *ListSSZ[T]) Truncate(length int) {
@@ -454,7 +444,6 @@ func (l *ListSSZ[T]) Cut(length int) {
 		l.list = l.list[length:]
 	}
 	l.resetElementRoots()
-	l.invalidateRoots()
 }
 
 func (l *ListSSZ[T]) invalidateRoots() {
@@ -463,15 +452,14 @@ func (l *ListSSZ[T]) invalidateRoots() {
 		cache.root.Store(nil)
 		return
 	}
-	l.progressiveRoot = l.newProgressiveRootCache()
+	l.progressiveRoot = l.newProgressiveRootCache(nil)
 }
 
-func (l *ListSSZ[T]) newProgressiveRootCache() *progressiveRootCache[T] {
-	cache := &progressiveRootCache[T]{owner: l}
-	if l.cacheElementRoots {
-		cache.elements = &elementRoots{}
+func (l *ListSSZ[T]) newProgressiveRootCache(elements *elementRoots) *progressiveRootCache[T] {
+	if elements == nil && l.cacheElementRoots {
+		elements = &elementRoots{}
 	}
-	return cache
+	return &progressiveRootCache[T]{owner: l, elements: elements}
 }
 
 // privateElementRoots returns the element roots to update before a mutation,
@@ -495,6 +483,7 @@ func (l *ListSSZ[T]) resetElementRoots() {
 	if cache := l.ownedProgressiveRoot(); cache != nil && cache.elements != nil {
 		cache.elements = &elementRoots{}
 	}
+	l.invalidateRoots()
 }
 
 func (l *ListSSZ[T]) ElementProof(i int) [][32]byte {
@@ -536,19 +525,16 @@ func (l *ListSSZ[T]) ShallowCopyTo(cpy *ListSSZ[T]) {
 		root:              source.root,
 		cacheElementRoots: source.cacheElementRoots,
 	}
-	cpy.progressiveRoot = &progressiveRootCache[T]{owner: cpy}
+	var elements *elementRoots
+	if cache != nil && cache.elements != nil {
+		cache.elements.mu.Lock()
+		cache.elements.shared = true
+		cache.elements.mu.Unlock()
+		elements = cache.elements
+	}
+	cpy.progressiveRoot = cpy.newProgressiveRootCache(elements)
 	if cache != nil {
 		cpy.progressiveRoot.root.Store(cache.root.Load())
-	}
-	if cpy.cacheElementRoots {
-		if cache != nil && cache.elements != nil {
-			cache.elements.mu.Lock()
-			cache.elements.shared = true
-			cache.elements.mu.Unlock()
-			cpy.progressiveRoot.elements = cache.elements
-		} else {
-			cpy.progressiveRoot.elements = &elementRoots{}
-		}
 	}
 	copy(cpy.list, source.list)
 }

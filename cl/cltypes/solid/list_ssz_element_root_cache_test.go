@@ -24,7 +24,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -119,18 +118,17 @@ func TestElementRootCacheRehashCounts(t *testing.T) {
 	require.EqualValues(t, 1, hashesDuring(t, list))
 	requireRoots(t, list)
 
-	for name, tc := range map[string]struct {
-		index  func() int
-		hashes int64
-	}{
-		"first":  {func() int { return 0 }, 1},
-		"middle": {func() int { return 50 }, 1},
-		"last":   {func() int { return list.Len() - 1 }, 0},
-	} {
-		swapAndPop(list, tc.index())
-		require.EqualValues(t, tc.hashes, hashesDuring(t, list), name)
-		requireRoots(t, list)
-	}
+	swapAndPop(list, 0)
+	require.EqualValues(t, 1, hashesDuring(t, list))
+	requireRoots(t, list)
+
+	swapAndPop(list, 50)
+	require.EqualValues(t, 1, hashesDuring(t, list))
+	requireRoots(t, list)
+
+	swapAndPop(list, list.Len()-1)
+	require.EqualValues(t, 0, hashesDuring(t, list))
+	requireRoots(t, list)
 
 	cpy := list.ShallowCopy()
 	require.EqualValues(t, 0, hashesDuring(t, cpy))
@@ -443,55 +441,17 @@ func TestPQRegistrationListsEnableElementRootCache(t *testing.T) {
 
 func TestElementRootCacheSwapAndPopRehashesOneElement(t *testing.T) {
 	for name, index := range map[string]int{"middle": 25, "last": 49} {
-		for _, copied := range []bool{false, true} {
-			caseName := name
-			if copied {
-				caseName += "/shallow-copy"
-			}
-			t.Run(caseName, func(t *testing.T) {
-				src := newCachedList(sequence(50)...)
-				hashesDuring(t, src)
-				list := src
-				if copied {
-					list = src.ShallowCopy()
-				}
+		t.Run(name, func(t *testing.T) {
+			src := newCachedList(sequence(50)...)
+			hashesDuring(t, src)
+			list := src.ShallowCopy()
 
-				swapAndPop(list, index)
-				require.LessOrEqual(t, hashesDuring(t, list), int64(1))
-				got, err := list.HashSSZProgressive(nil)
-				require.NoError(t, err)
-				values := make([]uint64, 0, list.Len())
-				list.Range(func(_ int, e *countedElem, _ int) bool { values = append(values, e.V); return true })
-				require.Equal(t, explicitRoot(t, newCachedList(values...)), got)
-				requireRoots(t, src)
-				if copied {
-					require.Equal(t, 50, src.Len())
-					require.Equal(t, explicitRoot(t, newCachedList(sequence(50)...)), explicitRoot(t, src))
-				}
-			})
-		}
-	}
-}
-
-func TestElementRootCacheWaitersReuseRootStoredWhileBlocked(t *testing.T) {
-	list := newCachedList(sequence(50)...)
-	cache := list.ownedProgressiveRoot()
-	require.NotNil(t, cache)
-	sentinel := [32]byte{0xAB}
-	countedHashes.Store(0)
-
-	cache.elements.mu.Lock()
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Go(func() {
-			got, err := list.HashSSZProgressive(nil)
-			require.NoError(t, err)
-			require.Equal(t, sentinel, got)
+			swapAndPop(list, index)
+			require.LessOrEqual(t, hashesDuring(t, list), int64(1))
+			requireRoots(t, list)
+			requireRoots(t, src)
+			require.Equal(t, 50, src.Len())
+			require.Equal(t, explicitRoot(t, newCachedList(sequence(50)...)), explicitRoot(t, src))
 		})
 	}
-	time.Sleep(100 * time.Millisecond)
-	cache.root.Store(&sentinel)
-	cache.elements.mu.Unlock()
-	wg.Wait()
-	require.Zero(t, countedHashes.Load())
 }
