@@ -337,11 +337,10 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	bits := aggregate.AggregationBits.Bytes()
 	// [IGNORE] The aggregate is the first valid aggregate received for the aggregator with index aggregate_and_proof.aggregator_index for the epoch aggregate.data.target.epoch
 	seenIndex, aggregateRoot, seenErr := a.checkSeenAggregator(aggregateAndProof, seenData, bits)
-	if seenErr != nil && (!aggregateAndProof.ImmediateProcess || !errors.Is(seenErr, ErrAggregatorAlreadySeen)) {
+	if seenErr != nil && !errors.Is(seenErr, ErrAggregatorAlreadySeen) {
 		return seenErr
 	}
 
-	var attestingIndices []uint64
 	currentSlot := a.ethClock.GetCurrentSlot()
 	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		// If our head state is too far from the aggregate's epoch, committee
@@ -422,6 +421,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	if aggregate.AggregationBits.Bits() != len(committee) {
 		return fmt.Errorf("aggregation bits length %d does not match committee size %d", aggregate.AggregationBits.Bits(), len(committee))
 	}
+	var attestingIndices []uint64
 	for i, validatorIndex := range committee {
 		if aggregate.AggregationBits.GetBitAt(i) {
 			attestingIndices = append(attestingIndices, uint64(validatorIndex))
