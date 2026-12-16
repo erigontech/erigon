@@ -635,9 +635,13 @@ tests only for genuine gaps. Representative existing coverage per rule:
   and never leave this leftover, so the rule is scoped to the allocating self-destruct.
   Formal: `spec/cellstore/CellStore.lean` `Revert.revert_restores_base` stated over `existsRead`
   (the Go read) + `Revert.revertBuggy_breaks_law` (falsifiability — the regressed revert fails
-  it). Shared check: `accountValues.contentless()` (DelSelfDestruct + clearLifecycleCell).
-  Coverage: `TestBurnSelfDestructRevert_AccountSurvives`, `reverted_create_phantom_test.go`
-  (`TestRevertedFreshCreate_NoPhantom`/`TestRevertedRecreate_NoPhantom`),
+  it). Code: `WriteSet.DelSelfDestruct` (the contentless drop), the `kindSelfdestruct` revert
+  (`journal.go`), and `accountValues.contentless()`. The allocating self-destruct reverts through
+  `DelSelfDestruct`, which consults `contentless()` and drops; the repeat-destruct branch
+  (`updateSelfDestruct(prev)`, committed=false) restores `prev=true` and so never produces a
+  contentless cell. Coverage: `TestBurnSelfDestructRevert_AccountSurvives`,
+  `TestNoMaterialize_RevertedRepeatDestructAfterBurnKeepsBalanceDeleted` (the repeat-destruct path),
+  `reverted_create_phantom_test.go` (`TestRevertedFreshCreate_NoPhantom`/`TestRevertedRecreate_NoPhantom`),
   `TestEIP8246PreserveSelfDestructRevert`.
 - **R8 one-value-per-version / drop** — `TestOneValuePerVersion_WriteSide/StorageCell…`,
   `TestDropWrite*` (re-seed on drop).

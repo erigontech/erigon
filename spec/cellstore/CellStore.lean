@@ -402,7 +402,8 @@ end Lifecycle
   (`revertBuggy_breaks_law`). It is deliberately scoped to this case. The create path reverts
   by `deleteAddr` (journal.go kindCreateObject) and a repeat destruct by `updateSelfDestruct
   (prev)` (kindSelfdestruct, committed=false) — different journal entries that never leave this
-  leftover — so no single "clear-and-drop" models them; `TestZZReview4_RevertOfRepeatDestructKeepsFirst`
+  leftover — so no single "clear-and-drop" models them;
+  `TestNoMaterialize_RevertedRepeatDestructAfterBurnKeepsBalanceDeleted`
   pins the repeat case the drop would wrongly erase.
 -/
 namespace Revert
