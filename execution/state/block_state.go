@@ -45,9 +45,10 @@ func NewBlockState(changes types.BlockAccessList) *BlockState {
 	return &BlockState{VersionMap: NewVersionMap(changes)}
 }
 
-// NewPooledBlockState is NewBlockState drawing its version map from the pool; the
-// caller must return it (via the IO coordinator) once the block is applied and
-// committed.
+// NewPooledBlockState is NewBlockState with a version map whose lifecycle the IO coordinator
+// manages: it drops its reference once the block is applied and committed, and GC reclaims the
+// map after the last prev-block reader drops. The map itself is not pooled — AcquireVersionMap
+// allocates a fresh one (a later block's prev-block reader can still be reading this one at commit).
 func NewPooledBlockState(changes types.BlockAccessList) *BlockState {
 	return &BlockState{VersionMap: AcquireVersionMap(changes)}
 }

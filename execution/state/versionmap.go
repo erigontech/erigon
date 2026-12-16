@@ -664,8 +664,8 @@ func AcquireVersionMap(changes types.BlockAccessList) *VersionMap {
 	return vm
 }
 
-// Reset returns vm to the empty state NewVersionMap produces for changes, reusing
-// its maps so a pooled version map can serve the next block.
+// Reset returns vm to the empty state NewVersionMap produces for changes, reusing its backing
+// maps in place rather than reallocating.
 func (vm *VersionMap) Reset(changes types.BlockAccessList) {
 	if m := vm.s.Load(); m != nil {
 		size := m.Size()

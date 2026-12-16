@@ -1345,7 +1345,7 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 		executor.tasks = append(executor.tasks, t)
 		if len(executor.tasks) == 1 {
 			v := t.Version()
-			executor.blockState.SetBaseTxNum(v.TxNum - uint64(v.TxIndex) - 1)
+			executor.blockState.SetBaseTxNum(v.BlockStartTxNum())
 		}
 		executor.slots = append(executor.slots, taskSlot{})
 		executor.execFailed = append(executor.execFailed, 0)
@@ -3412,7 +3412,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 		receiptsComplete := !isPartial
 		if isPartial && be.blockNum > 0 && header != nil {
 			startTxIndex := be.tasks[0].Version().TxIndex
-			blockStartTxNum := be.tasks[0].Version().TxNum - uint64(startTxIndex) - 1
+			blockStartTxNum := be.tasks[0].Version().BlockStartTxNum()
 			receiptsComplete = startTxIndex == 0
 			if startTxIndex > 0 && len(txs) > 0 {
 				priorReceipts, err := pe.reconstructPriorReceipts(ctx, applyTx, header, txs, startTxIndex, blockStartTxNum+1)
