@@ -9,7 +9,7 @@
       "Coordinates.modes_a_and_b_leave_coverage_alone"
     ],
     "hash": "284f57a11f5b49cc",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "cmd/integration/commands/regime_depths.go",
@@ -21,7 +21,7 @@
       "Coordinates.modes_a_and_b_leave_coverage_alone"
     ],
     "hash": "7c596910e950c8f1",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/downloader/chaintoml_extension.go",
@@ -65,7 +65,7 @@
       "Lookup.types_of_one_namespace_share_a_document"
     ],
     "hash": "20a60cf4adbffda7",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/downloader/chaintoml_extension.go",
@@ -157,7 +157,7 @@
       "Lookup.types_of_one_namespace_share_a_document"
     ],
     "hash": "b2015b834c734514",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Lookup.Window",
       "Lookup.a_window_stands_exactly_until_its_deadline",
@@ -207,7 +207,7 @@
       "Lookup.types_of_one_namespace_share_a_document"
     ],
     "hash": "86fc68d94c5c4480",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/downloader/chaintoml_v2.go",
@@ -224,7 +224,7 @@
       "Lookup.usable"
     ],
     "hash": "0014624490e0de9e",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Lookup.AcceptPolicy"
     ]
@@ -266,7 +266,7 @@
       "Lookup.usable"
     ],
     "hash": "22d7d5c4e952620f",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/downloader/chaintoml_v2.go",
@@ -275,7 +275,7 @@
       "Coordinates.alignment_must_not_gate_the_offer"
     ],
     "hash": "c65957eb172172cf",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Coordinates.alignment_must_not_gate_the_offer"
     ]
@@ -287,7 +287,7 @@
       "Quorum.mayAdvertise"
     ],
     "hash": "997bfa92e427c6e2",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.mayAdvertise"
     ]
@@ -300,7 +300,7 @@
       "Residency.pieceResident"
     ],
     "hash": "63cf0f6af491d444",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/downloader/residency_build.go",
@@ -309,7 +309,7 @@
       "Residency.Holding"
     ],
     "hash": "faaaffdbbfa178ea",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Residency.Holding"
     ]
@@ -323,7 +323,7 @@
       "Residency.same_period_same_lease"
     ],
     "hash": "d3a25f64ae468b5b",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Residency.leaseEnd"
     ]
@@ -336,7 +336,7 @@
       "Residency.pieceResident"
     ],
     "hash": "a3364d66b2e8cc80",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Residency.pieceResident"
     ]
@@ -381,6 +381,20 @@
     ],
     "hash": "7d0fae39dc492646",
     "evidence": "exercised"
+  },
+  {
+    "file": "db/kv/kvcfg/accessors_config.go",
+    "decl": "SnapNamespaceOff",
+    "rules": [
+      "Lookup.Teardown",
+      "Lookup.teardownAt",
+      "Lookup.the_offer_is_withdrawn_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_offer_comes_off",
+      "Lookup.writing_stops_before_the_files_go"
+    ],
+    "hash": "8e86baa4aefa009f",
+    "evidence": "unmeasured"
   },
   {
     "file": "db/snapshotsync/canonical_view.go",
@@ -555,7 +569,21 @@
       "Availability.remnants"
     ],
     "hash": "78e8dee495a70b2d",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
+  },
+  {
+    "file": "db/state/aggregator.go",
+    "decl": "Aggregator.DisableDomain",
+    "rules": [
+      "Lookup.Teardown",
+      "Lookup.teardownAt",
+      "Lookup.the_offer_is_withdrawn_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_offer_comes_off",
+      "Lookup.writing_stops_before_the_files_go"
+    ],
+    "hash": "dbc2485f775e94d8",
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/aggregator.go",
@@ -571,7 +599,7 @@
       "Retention.the_record_does_not_follow_the_answer_down"
     ],
     "hash": "1731aadb1c234208",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/aggregator.go",
@@ -584,7 +612,7 @@
       "Retention.the_record_does_not_follow_the_answer_down"
     ],
     "hash": "bc0ce582fe0c3d7e",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/aggregator.go",
@@ -601,7 +629,7 @@
       "Availability.the_cause_is_the_level_that_lowers_the_starting_cap"
     ],
     "hash": "e85ea83742dd9ad0",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/aggregator.go",
@@ -614,7 +642,7 @@
       "Coordinates.step_contains_its_txNums"
     ],
     "hash": "2cacf452fa93773a",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/aggregator.go",
@@ -623,7 +651,7 @@
       "Coordinates.lastFullyCovered"
     ],
     "hash": "0ad4c3436291939d",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/dirty_files.go",
@@ -633,7 +661,7 @@
       "Coordinates.aligned"
     ],
     "hash": "1716d4e69c4bbbc5",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/dirty_files.go",
@@ -644,7 +672,7 @@
       "Availability.gapAfter"
     ],
     "hash": "67706335ff080ef0",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/dirty_files.go",
@@ -655,7 +683,7 @@
       "Availability.gapAfter"
     ],
     "hash": "1d969ea5d891314b",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain.go",
@@ -665,7 +693,7 @@
       "Coordinates.straddler_sits_above_the_last_fully_covered_step"
     ],
     "hash": "68cedcd548f8d855",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain.go",
@@ -676,7 +704,7 @@
       "Lookup.readAnswer"
     ],
     "hash": "68c1db5973cfc5a4",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain.go",
@@ -687,7 +715,7 @@
       "Lookup.readAnswer"
     ],
     "hash": "a111edba0a85a7f4",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain.go",
@@ -702,7 +730,7 @@
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
     "hash": "40cd4696609f970f",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain.go",
@@ -717,7 +745,7 @@
       "Lookup.readAnswer"
     ],
     "hash": "10ee3603a0a8cfed",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain_stream.go",
@@ -728,7 +756,7 @@
       "Coordinates.coverageOf"
     ],
     "hash": "c7cc0c109a2f08be",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain_stream.go",
@@ -739,7 +767,7 @@
       "Coordinates.coverageOf"
     ],
     "hash": "0677142029d5270c",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain_stream.go",
@@ -750,7 +778,7 @@
       "Coordinates.coverageOf"
     ],
     "hash": "f899ca46f196c533",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/domain_stream.go",
@@ -761,7 +789,7 @@
       "Coordinates.coverageOf"
     ],
     "hash": "c124a36dec84d049",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/execctx/domain_shared.go",
@@ -772,7 +800,7 @@
       "Lookup.readAnswer"
     ],
     "hash": "b02035523f36db13",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/history.go",
@@ -787,7 +815,7 @@
       "Availability.remnants"
     ],
     "hash": "7faa6dd76af8386d",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/inverted_index.go",
@@ -798,7 +826,7 @@
       "Retention.mayAdmit"
     ],
     "hash": "9b6adcaa49918a62",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/inverted_index.go",
@@ -808,7 +836,7 @@
       "Availability.readable"
     ],
     "hash": "267a938b4b0ea9b5",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "db/state/merge.go",
@@ -818,7 +846,7 @@
       "Coordinates.modes_c_and_d_cut_coverage_into_a_step"
     ],
     "hash": "ccbbd728ca39350c",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "execution/stagedsync/stage_custom_trace.go",
@@ -828,7 +856,7 @@
       "Coordinates.straddler_sits_above_the_last_fully_covered_step"
     ],
     "hash": "9f62c09c7ab597af",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "execution/stagedsync/stage_custom_trace.go",
@@ -842,7 +870,7 @@
       "Lookup.the_archive_half_answers_whether_offered_or_not"
     ],
     "hash": "89e85c5d2b9747cb",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "execution/stagedsync/stage_execute.go",
@@ -853,7 +881,7 @@
       "Retention.frontierOf"
     ],
     "hash": "47ece914500a8cdf",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "execution/state/history_reader_v3.go",
@@ -867,7 +895,7 @@
       "Lookup.the_archive_half_answers_whether_offered_or_not"
     ],
     "hash": "b7ba9f66013fff74",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "execution/state/history_reader_v3.go",
@@ -910,7 +938,7 @@
       "Quorum.votedFor"
     ],
     "hash": "faf3e0b69544db2c",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.offer_does_not_confer_quorum"
     ]
@@ -932,7 +960,7 @@
       "Quorum.votedFor"
     ],
     "hash": "6096c6ef4f582ac9",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Quorum.the_catalogue_must_not_narrow_the_offer"
     ]
@@ -946,7 +974,7 @@
       "Lookup.naming_from_residency_unnames_an_absent_type"
     ],
     "hash": "a570d5205574be25",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/snapshotauth/admission.go",
@@ -1118,7 +1146,7 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "6566c2d077181e00",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/flow/atomic_set.go",
@@ -1245,7 +1273,7 @@
       "Lookup.the_archive_half_answers_whether_offered_or_not"
     ],
     "hash": "96aef5e3e6bbb581",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/provider_unwind_conditions.go",
@@ -1260,7 +1288,85 @@
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
     "hash": "de71bf1c94d7e605",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
+  },
+  {
+    "file": "node/components/storage/provider_unwind_disable.go",
+    "decl": "Provider.persistNamespacesOff",
+    "rules": [
+      "Lookup.Teardown",
+      "Lookup.teardownAt",
+      "Lookup.the_offer_is_withdrawn_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_offer_comes_off",
+      "Lookup.writing_stops_before_the_files_go"
+    ],
+    "hash": "bb3afb3c90e73393",
+    "evidence": "unmeasured",
+    "tags": [
+      "Lookup.Recourse",
+      "Lookup.recourse"
+    ]
+  },
+  {
+    "file": "node/components/storage/provider_unwind_disable.go",
+    "decl": "Provider.stopProducing",
+    "rules": [
+      "Lookup.Teardown",
+      "Lookup.teardownAt",
+      "Lookup.the_offer_is_withdrawn_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_offer_comes_off",
+      "Lookup.writing_stops_before_the_files_go"
+    ],
+    "hash": "6d199c73117d80e4",
+    "evidence": "unmeasured",
+    "tags": [
+      "Lookup.Recourse",
+      "Lookup.recourse"
+    ]
+  },
+  {
+    "file": "node/components/storage/provider_unwind_disable.go",
+    "decl": "Provider.withdrawNamespaces",
+    "rules": [
+      "Lookup.Teardown",
+      "Lookup.teardownAt",
+      "Lookup.the_offer_is_withdrawn_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_offer_comes_off",
+      "Lookup.writing_stops_before_the_files_go"
+    ],
+    "hash": "493c1e7a5ec853c0",
+    "evidence": "unmeasured",
+    "tags": [
+      "Lookup.Recourse",
+      "Lookup.a_private_holding_is_an_advertise_horizon_of_zero",
+      "Lookup.only_an_optional_namespace_may_be_disabled",
+      "Lookup.recourse"
+    ]
+  },
+  {
+    "file": "node/components/storage/provider_unwind_finalize.go",
+    "decl": "Provider.FinalizeUnwind",
+    "rules": [
+      "Lookup.Teardown",
+      "Lookup.teardownAt",
+      "Lookup.the_offer_is_withdrawn_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_offer_comes_off",
+      "Lookup.writing_stops_before_the_files_go"
+    ],
+    "hash": "9bbe30c486d31945",
+    "evidence": "unmeasured",
+    "tags": [
+      "Lookup.Teardown",
+      "Lookup.teardownAt",
+      "Lookup.the_offer_is_withdrawn_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_offer_comes_off",
+      "Lookup.writing_stops_before_the_files_go"
+    ]
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1272,7 +1378,7 @@
       "Lookup.unreachability_never_answers_absent"
     ],
     "hash": "129f4c536eed2eca",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1283,7 +1389,7 @@
       "Lookup.one_set_lets_the_fill_satisfy_the_gate"
     ],
     "hash": "71a077f1b78b1e07",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1294,7 +1400,7 @@
       "Lookup.one_set_lets_the_fill_satisfy_the_gate"
     ],
     "hash": "6e2ff91790140791",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1321,7 +1427,7 @@
       "Availability.supplyAnswer"
     ],
     "hash": "e4b2a4797a091e97",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Availability.an_unread_catalogue_is_not_an_empty_one"
     ]
@@ -1344,7 +1450,7 @@
       "Lookup.the_union_covers_what_no_single_supplier_does"
     ],
     "hash": "676e039c27e4f077",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1364,7 +1470,7 @@
       "Lookup.the_union_covers_what_no_single_supplier_does"
     ],
     "hash": "cb93be74ea09739c",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1379,7 +1485,7 @@
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
     "hash": "7c83197e12d9d613",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Lookup.the_first_record_is_not_the_coverage_start"
     ]
@@ -1397,7 +1503,7 @@
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
     "hash": "7e1cdd8f6c539840",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1427,7 +1533,7 @@
       "Lookup.retentionFloor"
     ],
     "hash": "192c4257a7b27711",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Lookup.Reacquisition",
       "Lookup.a_wanted_range_above_the_unwind_is_rebuilt",
@@ -1449,9 +1555,28 @@
       "Lookup.retentionFloor"
     ],
     "hash": "57be4d0468d715a9",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "Lookup.a_wanted_range_above_the_unwind_is_rebuilt"
+    ]
+  },
+  {
+    "file": "node/components/storage/provider_unwind_state_plan.go",
+    "decl": "namespacesToDisable",
+    "rules": [
+      "Lookup.Teardown",
+      "Lookup.teardownAt",
+      "Lookup.the_offer_is_withdrawn_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_offer_comes_off",
+      "Lookup.writing_stops_before_the_files_go"
+    ],
+    "hash": "cb54cf4ec0930fde",
+    "evidence": "unmeasured",
+    "tags": [
+      "Lookup.Recourse",
+      "Lookup.only_an_optional_namespace_may_be_disabled",
+      "Lookup.recourse"
     ]
   },
   {
@@ -1498,8 +1623,22 @@
       "Lookup.two_namespaces_do_not_share_a_document",
       "Lookup.types_of_one_namespace_share_a_document"
     ],
-    "hash": "40067db0a837b529",
-    "evidence": "exercised"
+    "hash": "d60d60c789aa5755",
+    "evidence": "unmeasured"
+  },
+  {
+    "file": "node/components/storage/provider_unwind_state_plan.go",
+    "decl": "unwindDecision",
+    "rules": [
+      "Lookup.Teardown",
+      "Lookup.teardownAt",
+      "Lookup.the_offer_is_withdrawn_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_files_go",
+      "Lookup.the_refusal_is_recorded_before_the_offer_comes_off",
+      "Lookup.writing_stops_before_the_files_go"
+    ],
+    "hash": "d031c75c65750340",
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/snapshot/attestation.go",
@@ -2675,7 +2814,7 @@
       "Lookup.usable"
     ],
     "hash": "65506d415647ad82",
-    "evidence": "untested"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/validation/validation.go",
@@ -2692,7 +2831,7 @@
       "Lookup.usable"
     ],
     "hash": "e7728310e22d396c",
-    "evidence": "exercised"
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/storage/validation/validation.go",
@@ -2727,7 +2866,7 @@
       "Lookup.retentionFloor"
     ],
     "hash": "a5151824757a98d3",
-    "evidence": "untested",
+    "evidence": "unmeasured",
     "tags": [
       "Lookup.a_wanted_range_above_the_unwind_is_rebuilt"
     ]
@@ -2742,7 +2881,7 @@
       "LongOperation.an_unnamed_operation_without_a_lease_is_admitted"
     ],
     "hash": "07ebd79f19eef987",
-    "evidence": "exercised",
+    "evidence": "unmeasured",
     "tags": [
       "LongOperation.a_lease_with_a_name_is_admitted",
       "LongOperation.a_lease_without_a_name_is_refused"

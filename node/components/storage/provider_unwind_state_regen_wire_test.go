@@ -62,6 +62,8 @@ func (a *pathSpyAggregator) HistoryCompressions(_ kv.Domain) (seg.FileCompressio
 	return seg.CompressNone, seg.CompressNone
 }
 
+func (a *pathSpyAggregator) DisableDomain(_ kv.Domain) {}
+
 func (a *pathSpyAggregator) DomainCompression(_ kv.Domain) seg.FileCompression {
 	return seg.CompressNone
 }

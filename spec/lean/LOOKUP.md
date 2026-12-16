@@ -305,6 +305,15 @@ not sharing the write: a run emits outputs for types that already hold the range
 and those are left as they are — the work would be wasted, and nothing may
 rewrite the bytes of a file another party holds open.
 
+**Turning a namespace off is a sequence, not a flag.** Wiping a namespace and
+refusing it are four acts, and their order is what keeps anyone else from seeing
+a half-done one. The refusal is recorded in the datadir first, so a crash or a
+restart cannot undo it and find the namespace back on over a range whose files
+are already gone. The offer comes off next, so no peer is left holding a name
+its supplier has dropped. The writing stops before the files go, so nothing
+refills above a cut nothing can fill below — a gap below and contiguous above is
+the shape the cut was undoing. Only then do the files go.
+
 **Storage is local plus archive.** A node's storage has two halves. The archive
 is the files: each carries a name, the name determines its bytes, and what one
 node holds another can verify and fetch. The local half is the database: it

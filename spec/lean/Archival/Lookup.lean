@@ -1118,6 +1118,50 @@ theorem every_type_in_the_namespace_is_required
   simp only [namespaceProducible, List.all_eq_false]
   exact ⟨t, hmem, by simp [hno]⟩
 
+/-! ### Turning a namespace off is a sequence, not a flag
+
+    Wiping a namespace and refusing it are four acts, and their order is what
+    keeps anyone else from seeing a half-done one. The refusal is recorded
+    first, so a restart cannot undo it; the offer comes off next, so no peer is
+    left holding a name its supplier has dropped; the writing stops before the
+    files go, so nothing refills above a cut nothing can fill below. -/
+
+/-- The acts of turning a namespace off. -/
+inductive Teardown where
+  | record
+  | withdraw
+  | stopWriting
+  | delete
+  deriving DecidableEq, Repr
+
+/-- Where each act sits in the order. -/
+def teardownAt : Teardown -> Nat
+  | .record => 0
+  | .withdraw => 1
+  | .stopWriting => 2
+  | .delete => 3
+
+/-- **The refusal is durable before the files go.** Deleting first and recording
+    second leaves a crash window where the namespace comes back on over a range
+    whose files are already gone. -/
+theorem the_refusal_is_recorded_before_the_files_go :
+    teardownAt .record < teardownAt .delete := by decide
+
+/-- **The offer comes off before the files do.** A consumer must never be left
+    holding a name whose supplier has already dropped it. -/
+theorem the_offer_is_withdrawn_before_the_files_go :
+    teardownAt .withdraw < teardownAt .delete := by decide
+
+/-- **Writing stops before the files go.** A namespace still being written above
+    the cut rebuilds the shape the cut left: a gap below, contiguous above. -/
+theorem writing_stops_before_the_files_go :
+    teardownAt .stopWriting < teardownAt .delete := by decide
+
+/-- **Recording the refusal comes before withdrawing the offer.** The order is
+    total, so there is one sequence and not a set of pairwise constraints. -/
+theorem the_refusal_is_recorded_before_the_offer_comes_off :
+    teardownAt .record < teardownAt .withdraw := by decide
+
 /-! ### Storage is local plus archive
 
     A node's storage has two halves. The archive is the files: each carries a

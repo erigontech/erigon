@@ -52,6 +52,8 @@ func (stubAggregator) HistoryCompressions(_ kv.Domain) (seg.FileCompression, seg
 	return seg.CompressNone, seg.CompressNone
 }
 
+func (stubAggregator) DisableDomain(_ kv.Domain) {}
+
 func (stubAggregator) DomainCompression(_ kv.Domain) seg.FileCompression {
 	return seg.CompressNone
 }

@@ -47,6 +47,7 @@ func (mockAggregator) WipeWritableShadowPast(context.Context, kv.TemporalRwTx, u
 	return nil
 }
 func (mockAggregator) DomainCompression(kv.Domain) seg.FileCompression { return seg.CompressNone }
+func (mockAggregator) DisableDomain(kv.Domain)                         {}
 func (mockAggregator) HistoryCompressions(kv.Domain) (seg.FileCompression, seg.FileCompression) {
 	return seg.CompressNone, seg.CompressNone
 }

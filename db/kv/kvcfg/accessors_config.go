@@ -51,6 +51,14 @@ var (
 	SnapTrustPin = ConfigKey("snap.trust.fingerprint")
 )
 
+// SnapNamespaceOff names a namespace an unwind turned off because nothing could
+// bring its invalidated range back. The datadir outranks the configuration
+// here: the range is no more recoverable on the next boot than it was on this
+// one, so a node configured to want the namespace still does not get it.
+func SnapNamespaceOff(namespace string) ConfigKey {
+	return ConfigKey("snap.namespace-off." + namespace)
+}
+
 func (k ConfigKey) Enabled(tx kv.Tx) (bool, error) { return kv.GetBool(tx, kv.DatabaseInfo, k) }
 
 func (k ConfigKey) EnsureNotChanged(tx kv.RwTx, value bool) (notChanged, enabled bool, err error) {

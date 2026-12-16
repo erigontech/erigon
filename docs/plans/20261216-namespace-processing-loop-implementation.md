@@ -298,6 +298,29 @@ Verify: a restart does not re-enable the namespace; the resulting on-disk shape
 is contiguous-then-nothing, so the existing gap check passes with **no new
 tolerance** — a tolerance for gaps is a tolerance for the defect it catches.
 
+**Done, except the measurement.** The planner's decision is a value the caller
+can act on (`unwindDecision`), because cutting a file back and cutting it back
+for good leave the same shape on disk: a caller that could not tell them apart
+would either wipe what a refill was about to restore or keep offering what
+nothing will bring back. `FinalizeUnwind` acts on it in order — record the
+refusal in the datadir, withdraw the offer, stop the store writing, and only
+then let the files go — and the order is now a rule rather than a comment
+(`Lookup.Teardown`). The off-switch is a `kvcfg` key both startup sites consult
+before enabling, so the datadir outranks the configuration: the range is no more
+recoverable on the next boot than on this one.
+
+Two things turned up on the way. `Aggregator` had `EnableDomain` and no
+counterpart, so there was no way to stop the store writing a namespace that had
+just been turned off. And `Disposition.Produce` has no reader anywhere, so
+setting it records the decision where dispositions live but enacts nothing; the
+enacting goes through `DisableDomain`. That field predates this work and is
+named in the TODO rather than wired here.
+
+**Not done: the on-disk shape is reasoned, not measured.** Removals cover the
+straddler and everything above it, and the alignment checks skip a disabled
+domain, so the result should be contiguous-then-nothing and the gap check should
+pass untouched. Nothing has been run that shows it. The soak is what shows it.
+
 **The soak unblocks here.** Restart the campaign at cycle 1 leg P, never at the
 leg that failed.
 
@@ -365,6 +388,11 @@ now, and unpickable later if they start fused.
   unwind today, which keeps it honest, but nothing enforces that. Carrying the
   range on the read changes the `shareRuns` key and the Lean `Read`, so it is
   named here rather than done.
+
+- **Nothing reads `Disposition.Produce`.** The produce horizon is declared,
+  stored and never consulted, so a namespace's production is stopped at the
+  store rather than at the disposition. Pre-existing; the reader belongs with
+  whatever next consults a horizon to decide whether to build.
 
 - **Nameability of a produced file.** Whether a regenerated or remapped file may
   be advertised and attested under the name it reconstructs. Evolving

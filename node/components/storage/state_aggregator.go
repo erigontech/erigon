@@ -62,6 +62,11 @@ type StateAggregator interface {
 	// returns a.Cfg(domain).Compression; mocks return CompressNone.
 	DomainCompression(domain kv.Domain) seg.FileCompression
 
+	// DisableDomain stops the store writing a domain. An unwind calls it for
+	// the domains of a namespace it turned off, so nothing goes on writing
+	// above a cut nothing can fill below.
+	DisableDomain(domain kv.Domain)
+
 	// HistoryCompressions returns the (.ef, .v) compression settings for
 	// the domain's inverted-index and history files, in that order —
 	// matching the (efPath, vPath) ordering used by the mode-C v4

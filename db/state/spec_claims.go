@@ -67,6 +67,7 @@ var _ = traced.Coordinates_step_contains_its_txNums
 var _ = traced.Coordinates_straddler_sits_above_the_last_fully_covered_step
 var _ = traced.Coordinates_the_handover_is_total_and_disjoint
 var _ = traced.Lookup_Near
+var _ = traced.Lookup_Teardown
 var _ = traced.Lookup_a_disposition_never_answers_absent
 var _ = traced.Lookup_a_private_holding_still_reads
 var _ = traced.Lookup_a_record_at_the_start_makes_the_checks_agree
@@ -75,7 +76,12 @@ var _ = traced.Lookup_descending_past_a_covering_level_loses_its_answer
 var _ = traced.Lookup_nearCovers
 var _ = traced.Lookup_nearCoversByRecord
 var _ = traced.Lookup_readAnswer
+var _ = traced.Lookup_teardownAt
 var _ = traced.Lookup_the_first_record_is_not_the_coverage_start
+var _ = traced.Lookup_the_offer_is_withdrawn_before_the_files_go
+var _ = traced.Lookup_the_refusal_is_recorded_before_the_files_go
+var _ = traced.Lookup_the_refusal_is_recorded_before_the_offer_comes_off
+var _ = traced.Lookup_writing_stops_before_the_files_go
 var _ = traced.Retention_a_rewind_lowers_the_answer
 var _ = traced.Retention_a_served_span_is_not_in_the_read_listing
 var _ = traced.Retention_a_wider_window_lowers_the_answer
@@ -87,6 +93,9 @@ var _ = traced.Retention_the_record_does_not_follow_the_answer_down
 
 // Availability.a_gap_above_the_frontier_still_holes, Availability.a_gap_below_the_frontier_does_not_stop_the_reader, Availability.a_gap_spanning_the_frontier_is_a_hole, Availability.a_listing_entirely_below_the_frontier_reaches_it, Availability.a_listing_that_never_reached_the_frontier_is_behind, Availability.an_unreadable_level_faults_rather_than_rejects, Availability.coverageFrom, Availability.remnants
 var _ = (*Aggregator).CheckExecutable
+
+// Lookup.Teardown, Lookup.teardownAt, Lookup.the_offer_is_withdrawn_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_offer_comes_off, Lookup.writing_stops_before_the_files_go
+var _ = (*Aggregator).DisableDomain
 
 // Retention.a_rewind_lowers_the_answer, Retention.a_served_span_is_not_in_the_read_listing, Retention.a_wider_window_lowers_the_answer, Retention.an_unbounded_answer_clears_the_record, Retention.applyFrontier, Retention.holding_is_not_reading, Retention.mayAdmit, Retention.the_record_does_not_follow_the_answer_down
 var _ = (*Aggregator).SetReadFrontier

@@ -397,43 +397,47 @@ func TestTheRegenDecisionComesFromTheRegistry(t *testing.T) {
 
 	// Its own history covers the range, so the regen the classifier chose
 	// stands: it runs against what the node already has open.
-	action, refill, err := resolveUnwindAction(actionRegenTruncate, "accounts", ownHistory("accounts"))
+	got, err := resolveUnwindAction(actionRegenTruncate, "accounts", ownHistory("accounts"))
 	require.NoError(t, err)
-	require.Equal(t, actionRegenTruncate, action)
-	require.Empty(t, refill)
+	require.Equal(t, actionRegenTruncate, got.action, "the regen the classifier chose stands")
+	require.Empty(t, got.refill)
+	require.Empty(t, got.disable)
 
 	// Per-key AsOf is a property of having history, not of being core: an
 	// optional domain with its own history regenerates in place like any other.
-	action, refill, err = resolveUnwindAction(actionRegenTruncate, "rcache", ownHistory("rcache"))
+	got, err = resolveUnwindAction(actionRegenTruncate, "rcache", ownHistory("rcache"))
 	require.NoError(t, err)
-	require.Equal(t, actionRegenTruncate, action)
-	require.Empty(t, refill)
+	require.Equal(t, actionRegenTruncate, got.action)
+	require.Empty(t, got.refill)
+	require.Empty(t, got.disable)
 
 	// No own history, but a producer that reads the state history can run: the
 	// file is cut back and the range produced again.
-	action, refill, err = resolveUnwindAction(actionRegenTruncate, "rcache", sourceHistoryHeld)
+	got, err = resolveUnwindAction(actionRegenTruncate, "rcache", sourceHistoryHeld)
 	require.NoError(t, err)
-	require.Equal(t, actionRemove, action)
-	require.NotEmpty(t, refill, "the cut leaves a range to produce")
+	require.Equal(t, actionRemove, got.action)
+	require.NotEmpty(t, got.refill, "the cut leaves a range to produce")
+	require.Empty(t, got.disable, "a range that can be produced is not a reason to turn anything off")
 
 	// Neither: an optional type is cut back with nothing to refill it, which is
 	// what wipe-and-disable is for.
-	action, refill, err = resolveUnwindAction(actionRegenTruncate, "rcache", nothing)
+	got, err = resolveUnwindAction(actionRegenTruncate, "rcache", nothing)
 	require.NoError(t, err)
-	require.Equal(t, actionRemove, action)
-	require.Empty(t, refill)
+	require.Equal(t, actionRemove, got.action)
+	require.Empty(t, got.refill)
 
 	// Neither, and core: execution cannot proceed, so it fails rather than
 	// narrowing.
-	_, _, err = resolveUnwindAction(actionRegenTruncate, "accounts", nothing)
+	_, err = resolveUnwindAction(actionRegenTruncate, "accounts", nothing)
 	require.Error(t, err)
 
 	// Keep and remove ask nothing of the registry: no map runs for them.
 	for _, a := range []stateFileAction{actionKeep, actionRemove} {
-		got, refill, err := resolveUnwindAction(a, "accounts", nothing)
+		got, err := resolveUnwindAction(a, "accounts", nothing)
 		require.NoError(t, err)
-		require.Equal(t, a, got)
-		require.Empty(t, refill)
+		require.Equal(t, a, got.action)
+		require.Empty(t, got.refill)
+		require.Empty(t, got.disable)
 	}
 }
 
@@ -454,4 +458,36 @@ func TestRefillsOfOneUnwindBecomeOneRequest(t *testing.T) {
 
 	_, ok = coalesceRefills(nil)
 	require.False(t, ok, "nothing cut back, nothing to produce")
+}
+
+// Cutting a file back and cutting it back for good leave the same shape on
+// disk, so the decision has to say which it was. Only the second turns a
+// namespace off, and a caller that cannot tell them apart would either wipe
+// what a refill was about to restore or keep offering what nothing will.
+func TestAnOptionalTypeWithNoProducerTurnsItsNamespaceOff(t *testing.T) {
+	t.Parallel()
+	nothing := snapshot.Conditions{
+		Resident:   func(snapshot.Read) snapshot.StorageHalf { return snapshot.NotHeld },
+		Obtainable: func(snapshot.Read) bool { return false },
+		OwnHistory: func(string) bool { return false },
+	}
+
+	got, err := resolveUnwindAction(actionRegenTruncate, "rcache", nothing)
+	require.NoError(t, err)
+	require.Equal(t, actionRemove, got.action)
+	require.Empty(t, got.refill)
+	require.Equal(t, snapshot.QualifyType("rcache").Namespace, got.disable,
+		"nothing can bring the range back, so the namespace it belongs to goes off")
+}
+
+// An unwind decides per file and acts per namespace. Several files of one
+// namespace are one decision to turn it off, and a namespace with any range
+// that can be produced is not turned off at all: a refill restores what the
+// disable would have thrown away.
+func TestFilesOfOneNamespaceMakeOneDisable(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, []string{"logs", "rcache"},
+		namespacesToDisable([]string{"rcache", "logs", "rcache"}),
+		"one namespace named by several files goes off once")
+	require.Empty(t, namespacesToDisable(nil))
 }

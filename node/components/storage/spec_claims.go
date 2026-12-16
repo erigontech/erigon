@@ -46,6 +46,7 @@ var _ = traced.Lookup_Recourse
 var _ = traced.Lookup_Section
 var _ = traced.Lookup_Source
 var _ = traced.Lookup_StorageHalf
+var _ = traced.Lookup_Teardown
 var _ = traced.Lookup_Window
 var _ = traced.Lookup_a_coordinate_no_reachable_supplier_offers_is_unreadable
 var _ = traced.Lookup_a_core_document_reads_without_the_extension
@@ -106,21 +107,38 @@ var _ = traced.Lookup_releasing_a_source_strands_what_reads_it
 var _ = traced.Lookup_reproducible
 var _ = traced.Lookup_retentionFloor
 var _ = traced.Lookup_satisfies
+var _ = traced.Lookup_teardownAt
 var _ = traced.Lookup_the_archive_half_answers_whether_offered_or_not
 var _ = traced.Lookup_the_first_record_is_not_the_coverage_start
 var _ = traced.Lookup_the_namespace_names_the_document
 var _ = traced.Lookup_the_offer_does_not_depend_on_the_spelling
+var _ = traced.Lookup_the_offer_is_withdrawn_before_the_files_go
+var _ = traced.Lookup_the_refusal_is_recorded_before_the_files_go
+var _ = traced.Lookup_the_refusal_is_recorded_before_the_offer_comes_off
 var _ = traced.Lookup_the_union_covers_what_no_single_supplier_does
 var _ = traced.Lookup_two_namespaces_do_not_share_a_document
 var _ = traced.Lookup_types_of_one_namespace_share_a_document
 var _ = traced.Lookup_unreachability_never_answers_absent
+var _ = traced.Lookup_writing_stops_before_the_files_go
 var _ = traced.Retention_a_consumer_fetches_nothing_below_its_frontier
 var _ = traced.Retention_an_offer_does_not_widen_read_retention
 var _ = traced.Retention_fetchable
 var _ = traced.Retention_narrowing_the_fetch_keeps_every_readable_member
 
+// Lookup.Teardown, Lookup.teardownAt, Lookup.the_offer_is_withdrawn_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_offer_comes_off, Lookup.writing_stops_before_the_files_go
+var _ = (*Provider).FinalizeUnwind
+
 // Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable, Lookup.absent_means_the_catalogue_does_not_name_it, Lookup.acquisition, Lookup.unreachability_never_answers_absent
 var _ = (*Provider).availableFiles
+
+// Lookup.Teardown, Lookup.teardownAt, Lookup.the_offer_is_withdrawn_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_offer_comes_off, Lookup.writing_stops_before_the_files_go
+var _ = (*Provider).persistNamespacesOff
+
+// Lookup.Teardown, Lookup.teardownAt, Lookup.the_offer_is_withdrawn_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_offer_comes_off, Lookup.writing_stops_before_the_files_go
+var _ = (*Provider).stopProducing
+
+// Lookup.Teardown, Lookup.teardownAt, Lookup.the_offer_is_withdrawn_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_offer_comes_off, Lookup.writing_stops_before_the_files_go
+var _ = (*Provider).withdrawNamespaces
 
 // Lookup.Reacquisition, Lookup.a_wanted_range_above_the_unwind_is_rebuilt, Lookup.a_wanted_range_below_the_unwind_is_refetched, Lookup.an_unwanted_range_is_withdrawn, Lookup.an_unwind_lowers_the_retention_floor, Lookup.reacquire, Lookup.retentionFloor
 var _ = coalesceRefills
@@ -142,6 +160,9 @@ var _ = isHistoryOrIdxOrAccessor
 
 // Lookup.coveredByOffer, Lookup.coveredBySpelling, Lookup.deciding_coverage_on_the_spelling_can_miss_an_offer, Lookup.holds, Lookup.offerOf, Lookup.offered, Lookup.placed, Lookup.placing_is_idempotent, Lookup.placing_preserves_the_offer, Lookup.reaching_a_supplier_that_offers_it_answers_value, Lookup.the_offer_does_not_depend_on_the_spelling, Lookup.the_union_covers_what_no_single_supplier_does
 var _ = itemsForHoles
+
+// Lookup.Teardown, Lookup.teardownAt, Lookup.the_offer_is_withdrawn_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_offer_comes_off, Lookup.writing_stops_before_the_files_go
+var _ = namespacesToDisable
 
 // Lookup.Reacquisition, Lookup.a_wanted_range_above_the_unwind_is_rebuilt, Lookup.a_wanted_range_below_the_unwind_is_refetched, Lookup.an_unwanted_range_is_withdrawn, Lookup.an_unwind_lowers_the_retention_floor, Lookup.reacquire, Lookup.retentionFloor
 var _ = reacquisitionFor
@@ -169,3 +190,6 @@ var _ historyCoverage
 
 // Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
 var _ historyProbe
+
+// Lookup.Teardown, Lookup.teardownAt, Lookup.the_offer_is_withdrawn_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_offer_comes_off, Lookup.writing_stops_before_the_files_go
+var _ unwindDecision

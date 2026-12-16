@@ -395,6 +395,14 @@ func New(
 		if !notChanged {
 			logger.Warn("--prune.include-receipts differs from the value stored in the datadir; using the stored value (changing it requires a fresh datadir)", "inDB", config.PersistReceiptsCacheV2, "inConfig", inConfig)
 		}
+		rcacheOff, err := kvcfg.SnapNamespaceOff("rcache").Enabled(tx)
+		if err != nil {
+			return err
+		}
+		if rcacheOff {
+			logger.Warn("[storage] rcache stays off: an unwind turned it off because nothing could bring its invalidated range back", "inConfig", config.PersistReceiptsCacheV2)
+			config.PersistReceiptsCacheV2 = false
+		}
 		if config.PersistReceiptsCacheV2 {
 			statecfg.EnableHistoricalRCache()
 		}

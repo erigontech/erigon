@@ -291,6 +291,11 @@ func InPlace(plan []Step) bool {
 	return false
 }
 
+// TypesOfNamespace answers which types a namespace carries, in a stable order.
+// A namespace is held and offered whole, so acting on one means acting on every
+// type in it.
+func TypesOfNamespace(ns string) []string { return typesOf(ns) }
+
 func typesOf(ns string) []string {
 	var out []string
 	for token := range registry {

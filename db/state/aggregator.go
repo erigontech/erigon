@@ -975,6 +975,8 @@ func (a *Aggregator) closeDirtyFiles() {
 
 func (a *Aggregator) EnableDomain(domain kv.Domain) { a.d[domain].Enabled = true }
 
+func (a *Aggregator) DisableDomain(domain kv.Domain) { a.d[domain].Enabled = false }
+
 func (a *Aggregator) setBuildAccessorsWorkers(i int) {
 	a.workers.trySet(func() {
 		for _, d := range a.d {

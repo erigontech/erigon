@@ -168,6 +168,17 @@ type classifiedFiles struct {
 	inPlace []bool // parallel to regen: true if regenInPlace, false if regenTruncate
 }
 
+// unwindDecision is what an unwind does with one classified file. Cutting a
+// file back and cutting it back for good look the same on disk, so the two are
+// told apart here rather than left for the caller to infer: only the second
+// turns a namespace off.
+type unwindDecision struct {
+	action stateFileAction
+	refill []snapshot.Step
+	// disable names the namespace to turn off, empty when none is.
+	disable string
+}
+
 // resolveUnwindAction answers what an unwind does with one classified file by
 // asking the registry which producer can make the type over the range, instead
 // of switching on the domain.
@@ -176,26 +187,27 @@ type classifiedFiles struct {
 // plan that reads from elsewhere means the file is cut back to the boundary at
 // or below and the range produced again, which is the refill the caller is
 // handed. No plan at all is the end of the line: a core type fails, and an
-// optional one is cut back for the caller to turn off.
-func resolveUnwindAction(action stateFileAction, typ string, c snapshot.Conditions) (stateFileAction, []snapshot.Step, error) {
+// optional one is cut back and its namespace turned off.
+func resolveUnwindAction(action stateFileAction, typ string, c snapshot.Conditions) (unwindDecision, error) {
 	switch action {
 	case actionKeep, actionRemove:
-		return action, nil, nil
+		return unwindDecision{action: action}, nil
 	case actionRegenInPlace, actionRegenTruncate:
 	default:
-		return 0, nil, fmt.Errorf("resolveUnwindAction: unknown stateFileAction %d", action)
+		return unwindDecision{}, fmt.Errorf("resolveUnwindAction: unknown stateFileAction %d", action)
 	}
 
+	ns := snapshot.QualifyType(typ).Namespace
 	plan, ok := snapshot.Resolve(typ, c)
 	switch {
 	case ok && snapshot.InPlace(plan):
-		return action, nil, nil
+		return unwindDecision{action: action}, nil
 	case ok:
-		return actionRemove, plan, nil
-	case snapshot.Core(snapshot.QualifyType(typ).Namespace):
-		return 0, nil, fmt.Errorf("type %s cannot be produced over the unwind range: %w", typ, errNoProducerForRange)
+		return unwindDecision{action: actionRemove, refill: plan}, nil
+	case snapshot.Core(ns):
+		return unwindDecision{}, fmt.Errorf("type %s cannot be produced over the unwind range: %w", typ, errNoProducerForRange)
 	default:
-		return actionRemove, nil, nil
+		return unwindDecision{action: actionRemove, disable: ns}, nil
 	}
 }
 
@@ -249,4 +261,20 @@ func coalesceRefills(refills []rangeRefill) (flow.RangeRefillNeeded, bool) {
 		req.ToTxNum = max(req.ToTxNum, r.toTxNum)
 	}
 	return req, true
+}
+
+// spec:Lookup.Recourse
+// spec:Lookup.recourse
+// spec:Lookup.only_an_optional_namespace_may_be_disabled
+//
+// namespacesToDisable reduces the per-file decisions to what the unwind acts
+// on. A namespace is the unit: several of its files naming it is one disable,
+// because half a namespace off is not a state it can be in.
+func namespacesToDisable(disables []string) []string {
+	if len(disables) == 0 {
+		return nil
+	}
+	out := slices.Clone(disables)
+	slices.Sort(out)
+	return slices.Compact(out)
 }

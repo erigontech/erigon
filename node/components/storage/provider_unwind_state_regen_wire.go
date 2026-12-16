@@ -130,6 +130,7 @@ type pendingRegenState struct {
 	historyPairs []historyRegenPair
 	removals     []removalEntry
 	refills      []rangeRefill
+	disables     []string
 }
 
 // regenerateBoundaryStepFiles walks every state domain
@@ -203,6 +204,7 @@ func (p *Provider) regenerateBoundaryStepFiles(
 	historyPairs := make([]historyRegenPair, 0)
 	removals := make([]removalEntry, 0)
 	refills := make([]rangeRefill, 0)
+	var disables []string
 	// On error return, unlink every .regen already written so we don't
 	// leak partial artifacts between Provider.Unwind failures.
 	// AbortUnwind only cleans pendingRegen.pairs, which is never set
@@ -262,11 +264,15 @@ func (p *Provider) regenerateBoundaryStepFiles(
 		for _, fileEntry := range domainFiles {
 			plan := planStateFileUnwind(fileEntry, stepSize, lastTxNum, recompute.alignedTxNum, recompute.alignedBranches != nil)
 			action := plan.action
-			action, refill, err := resolveUnwindAction(action, string(sd), conditions)
+			decision, err := resolveUnwindAction(action, string(sd), conditions)
 			if err != nil {
 				return nil, fmt.Errorf("classify %s file %s: %w", sd, fileEntry.Name, err)
 			}
-			if len(refill) > 0 {
+			action = decision.action
+			if decision.disable != "" {
+				disables = append(disables, decision.disable)
+			}
+			if len(decision.refill) > 0 {
 				refills = append(refills, rangeRefill{
 					typ:       string(sd),
 					fromTxNum: plan.fromTxNum,
@@ -417,7 +423,7 @@ func (p *Provider) regenerateBoundaryStepFiles(
 	if len(pairs) == 0 && len(historyPairs) == 0 && len(removals) == 0 {
 		return nil, nil
 	}
-	return &pendingRegenState{pairs: pairs, historyPairs: historyPairs, removals: removals, refills: refills}, nil
+	return &pendingRegenState{pairs: pairs, historyPairs: historyPairs, removals: removals, refills: refills, disables: namespacesToDisable(disables)}, nil
 }
 
 // emitPairedHistoryV4 looks up the straddler .v + .ef files paired with

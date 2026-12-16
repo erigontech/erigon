@@ -50,6 +50,12 @@ import (
 // refresh the view stays stale until the next process restart, and
 // reads of the rebuilt range can hit the old file's mmap (which
 // Linux keeps live across unlink) and return stale data.
+// spec:Lookup.Teardown
+// spec:Lookup.teardownAt
+// spec:Lookup.the_refusal_is_recorded_before_the_files_go
+// spec:Lookup.the_offer_is_withdrawn_before_the_files_go
+// spec:Lookup.writing_stops_before_the_files_go
+// spec:Lookup.the_refusal_is_recorded_before_the_offer_comes_off
 func (p *Provider) FinalizeUnwind() error {
 	p.pendingTrimLock.Lock()
 	staged := p.pendingTrim
@@ -63,8 +69,21 @@ func (p *Provider) FinalizeUnwind() error {
 	hadRegen := regen != nil && len(regen.pairs) > 0
 	hadHistoryPairs := regen != nil && len(regen.historyPairs) > 0
 	hadRemovals := regen != nil && len(regen.removals) > 0
-	if (staged == nil || len(staged.names) == 0) && rebuilt == nil && !hadRegen && !hadHistoryPairs && !hadRemovals {
+	hadDisables := regen != nil && len(regen.disables) > 0
+	if (staged == nil || len(staged.names) == 0) && rebuilt == nil && !hadRegen && !hadHistoryPairs && !hadRemovals && !hadDisables {
 		return nil
+	}
+
+	// Before any file goes: the refusal is recorded, the offer withdrawn and the
+	// writing stopped. A consumer must never be left holding a name whose
+	// supplier has already dropped it, and a restart must not find the
+	// namespace back on over a range nothing filled.
+	if hadDisables {
+		if err := p.persistNamespacesOff(context.Background(), regen.disables); err != nil {
+			return err
+		}
+		p.withdrawNamespaces(regen.disables)
+		p.stopProducing(regen.disables)
 	}
 
 	if staged != nil && len(staged.names) > 0 {

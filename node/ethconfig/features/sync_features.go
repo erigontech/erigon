@@ -23,6 +23,13 @@ func EnableSyncCfg(chainDB kv.RoDB, syncCfg ethconfig.Sync) (ethconfig.Sync, err
 		if err != nil {
 			return err
 		}
+		rcacheOff, err := kvcfg.SnapNamespaceOff("rcache").Enabled(tx)
+		if err != nil {
+			return err
+		}
+		if rcacheOff {
+			syncCfg.PersistReceiptsCacheV2 = false
+		}
 		if syncCfg.PersistReceiptsCacheV2 {
 			statecfg.EnableHistoricalRCache()
 		}
