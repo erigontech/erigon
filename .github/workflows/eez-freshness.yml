@@ -34,7 +34,7 @@ jobs:
           pinned=$(sed -nE 's/^const ProtocolCommit = "([0-9a-f]{40})"$/\1/p' eez/internal/testfixtures/testfixtures.go)
           [ -n "$pinned" ] || { echo "::error::no ProtocolCommit in eez/internal/testfixtures/testfixtures.go"; exit 1; }
           status=0
-          for url in https://eez.dev/dashboard/config.json https://mainnet.eez.dev/dashboard/config.json; do
+          for url in https://eez.dev/dashboard/config.json https://eez.asuscomm.com/dashboard/config.json; do
             live=$(curl -sf --max-time 30 "$url" | jq -r .protocolCommit) || { echo "::error::$url unreachable"; status=1; continue; }
             if [ "$live" = "$pinned" ]; then
               echo "$url: $live"
