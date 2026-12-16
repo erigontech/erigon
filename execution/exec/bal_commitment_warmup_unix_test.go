@@ -22,6 +22,7 @@ import (
 	"os"
 	"runtime/debug"
 	"testing"
+	"unsafe"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/stretchr/testify/require"
@@ -56,10 +57,20 @@ func TestBranchPrefetchLoadsLeafValueLastPage(t *testing.T) {
 	acc := common.Address{19: 0x01}
 
 	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
-	faulted := func() (faulted bool) {
-		defer func() { faulted = recover() != nil }()
+	faultAddr := func() (addr uintptr) {
+		defer func() {
+			if r := recover(); r != nil {
+				fault, ok := r.(interface{ Addr() uintptr })
+				if !ok {
+					panic(r)
+				}
+				addr = fault.Addr()
+			}
+		}()
 		c.PrefetchLeaf(make([]byte, 64), acc[:], nil)
-		return false
+		return 0
 	}()
-	require.True(t, faulted, "the leaf prefetch must load the last page of a value that crosses a page boundary")
+	protected := uintptr(unsafe.Pointer(&mem[page]))
+	require.True(t, faultAddr >= protected && faultAddr < protected+uintptr(page),
+		"the leaf prefetch must load the last page of a value that crosses a page boundary, fault at %#x, protected page at %#x", faultAddr, protected)
 }
