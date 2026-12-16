@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"slices"
@@ -717,11 +718,33 @@ func (m *materializer) closeEntry(chain uint64) {
 	delete(m.active, chain)
 }
 
-// executeLookupCall handles an L1 root that does not apply on L2.
+// executeLookupCall runs an L1 root that does not apply on L2: its source
+// entry keeps the callbacks the root makes before it fails, and its
+// destination execution is not delivered.
 func (m *materializer) executeLookupCall(root int) error {
-	if len(m.children[root]) > 0 {
-		return failMaterialize("non-applying L1 root %d has callbacks", root)
+	// A successful root reverted later by its caller cannot authorize
+	// callbacks that would persist on L1.
+	if m.calls[root].Success && len(m.children[root]) > 0 {
+		return failMaterialize("successful non-applying L1 root %d has callbacks", root)
 	}
+	delivered := map[uint64]*chainOutput{}
+	for chain, o := range m.outputs {
+		if chain != MainnetRollupID {
+			delivered[chain] = o
+			delete(m.outputs, chain)
+		}
+	}
+	hashes := len(m.sourceOutboundHashes)
+	if err := m.executeCall(root); err != nil {
+		return err
+	}
+	for chain := range m.outputs {
+		if chain != MainnetRollupID {
+			delete(m.outputs, chain)
+		}
+	}
+	maps.Copy(m.outputs, delivered)
+	m.sourceOutboundHashes = m.sourceOutboundHashes[:hashes]
 	return nil
 }
 

@@ -103,8 +103,13 @@ func TestRollupXSemanticsRejects(t *testing.T) {
 		_, err := NewRollupXReconstruction(txs, 1, 699069)
 		require.ErrorIs(t, err, ErrSemantics, name)
 	}
-	// A failed call cannot have calls under it.
+	// A failed L1 root keeps its callbacks and delivers nothing; a reverted
+	// successful one cannot have any.
 	failed := []da.SemanticTx{{Origin: 0, Actions: []da.SemanticAction{{Parent: -1, SourceRollupID: 0, TargetRollupID: 1}, {Parent: 0, SourceRollupID: 1, Success: true}}}}
-	_, err := NewRollupXReconstruction(failed, 1, 699069)
+	e, err := NewRollupXReconstruction(failed, 1, 699069)
+	require.NoError(t, err)
+	require.Empty(t, e.Inbound)
+	failed[0].Actions[0].Success, failed[0].Actions[0].RevertSpans = true, []int{2}
+	_, err = NewRollupXReconstruction(failed, 1, 699069)
 	require.ErrorIs(t, err, ErrMaterialize)
 }

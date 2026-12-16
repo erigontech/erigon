@@ -484,6 +484,16 @@ func TestNestedSourceRevertRegions(t *testing.T) {
 	require.Len(t, batches, 1, "reverted roots deliver nothing")
 	require.Empty(t, batches[l1].sourceOutboundHashes)
 
+	// A failed root runs its callbacks on L1 before it reverts.
+	calls = []da.SemanticAction{withSpans(outcome(act(0, -1, l1, r), false), 2), act(1, 0, r, l1)}
+	_, err = materializeBatches(calls, l1)
+	require.NoError(t, err)
+	calls[1] = withSpans(calls[1], 1)
+	batches, err = materializeBatches(calls, l1)
+	require.NoError(t, err)
+	require.Len(t, batches, 1)
+	require.Empty(t, batches[l1].sourceOutboundHashes)
+
 	crossing := []da.SemanticAction{withSpans(act(0, -1, l1, r), 2), withSpans(act(1, -1, l1, r), 2), act(2, -1, l1, r)}
 	_, err = materializeBatches(crossing, l1)
 	require.ErrorContains(t, err, "crossing")
@@ -606,9 +616,6 @@ func TestNaturalRollbackNotForced(t *testing.T) {
 			remote = l1
 		}
 		for _, failedAt := range []int{0, 1} {
-			if origin == l1 && failedAt == 0 {
-				continue
-			}
 			calls := []da.SemanticAction{act(0, -1, origin, remote), act(1, 0, remote, origin), act(2, 1, origin, remote)}
 			calls[failedAt] = outcome(calls[failedAt], false, 0xde, 0xad)
 			natural, err := materializeBatches(calls, origin)
@@ -633,7 +640,7 @@ func TestNaturalRollbackNotForced(t *testing.T) {
 // before the third runs.
 func TestNaturalRollbackKeepsPartialRollback(t *testing.T) {
 	r := matRollup
-	for _, origin := range []uint64{r} {
+	for _, origin := range []uint64{l1, r} {
 		remote := r
 		if origin == r {
 			remote = l1
@@ -1045,4 +1052,47 @@ func TestStaticResolverCachedDepth(t *testing.T) {
 	_, _, err := r.resolve(0, key(0), 0)
 	require.ErrorContains(t, err, "deeper than")
 	require.NotContains(t, r.children, [2]int{0, 0})
+}
+
+// TestFailedInboundRootKeepsCallbacks: the source resolver runs the callback
+// and its nested call before the root's revert; nothing is delivered.
+func TestFailedInboundRootKeepsCallbacks(t *testing.T) {
+	r := matRollup
+	calls := []da.SemanticAction{outcome(writeCall(-1, l1, r), false, 0xde, 0xad), writeCall(0, r, l1), writeCall(1, l1, r)}
+	batches, err := materializeBatches(calls, l1)
+	require.NoError(t, err)
+	require.Len(t, batches, 1, "a failed root delivers nothing")
+	source := batches[l1]
+	e := &source.entries[0]
+	require.False(t, e.Success)
+	require.Len(t, e.L2ToL1Calls, 1)
+	require.Len(t, e.ExpectedL1ToL2Calls, 1)
+	e.RollupUpdates = []RollupUpdate{{RollupID: r, EtherDelta: new(big.Int), CurrentRoot: common.Hash{7}, NewRoot: common.Hash{7}}}
+	require.NoError(t, finalizeL1EntryTraces(source.entries, source.traces))
+	require.True(t, IsLookupOnly(e, r))
+
+	_, err = materializeBatches([]da.SemanticAction{withSpans(writeCall(-1, l1, r), 2), writeCall(0, r, l1)}, l1)
+	require.ErrorContains(t, err, "callbacks", "a successful root that does not apply cannot run callbacks")
+}
+
+func TestLookupOnlyShape(t *testing.T) {
+	const rollupID = 7
+	root, proxy := common.Hash{0x11}, common.Hash{0x22}
+	update := RollupUpdate{RollupID: rollupID, EtherDelta: new(big.Int), CurrentRoot: root, NewRoot: root}
+	seed := L1EntrySeed([]RollupUpdate{update}, proxy)
+	e := ExecutionEntry{RollupUpdates: []RollupUpdate{update}, ProxyEntryHash: proxy, DestinationRollupID: rollupID, ReturnData: []byte{0xde, 0xad}, RollingHash: seed.Sum()}
+	require.True(t, IsLookupOnly(&e, rollupID))
+	e.RollupUpdates[0].NewRoot = common.Hash{0x33}
+	require.False(t, IsLookupOnly(&e, rollupID))
+	e.RollupUpdates[0].NewRoot = root
+	// A failed lookup may keep a callback table, which binding checks.
+	e.ExpectedL1ToL2Calls = []ExpectedCall{{Success: true}}
+	require.True(t, IsLookupOnly(&e, rollupID))
+	e.RollingHash = common.Hash{}
+	require.True(t, IsLookupOnly(&e, rollupID))
+	e.Success = true
+	require.False(t, IsLookupOnly(&e, rollupID), "a successful lookup runs nothing")
+	e.Success = false
+	e.RollupUpdates[0].EtherDelta = big.NewInt(1)
+	require.False(t, IsLookupOnly(&e, rollupID))
 }
