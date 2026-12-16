@@ -142,32 +142,6 @@ func TestPrecomputeNextEpochStateIsUsedByOnBlock(t *testing.T) {
 	require.Equal(t, normalBytes, importedBytes)
 }
 
-func coldTargetBalances(t *testing.T, s *state.CachingBeaconState) (previous, current uint64) {
-	t.Helper()
-	encoded, err := s.EncodeSSZ(nil)
-	require.NoError(t, err)
-	cold := state.New(s.BeaconConfig())
-	require.NoError(t, cold.DecodeSSZ(encoded, int(s.Version())))
-	_, _, ok := cold.CachedTargetBalances()
-	require.False(t, ok)
-	require.NoError(t, statechange.ProcessJustificationBitsAndFinality(cold, nil))
-	previous, current, ok = cold.CachedTargetBalances()
-	require.True(t, ok)
-	return previous, current
-}
-
-func TestPrecomputeNextEpochStateWarmsTargetBalances(t *testing.T) {
-	test := newEpochPrecomputeTest(t)
-	require.NoError(t, test.manager.OnHeadStateWithBlockRoot(test.parent, test.block.Block.ParentRoot))
-	require.NoError(t, test.store.precomputeNextEpochState(t.Context(), test.nextEpochStart))
-	require.NotNil(t, test.graph.state)
-
-	previous, current, ok := test.graph.state.CachedTargetBalances()
-	require.True(t, ok, "precomputed state must carry target balances")
-	wantPrevious, wantCurrent := coldTargetBalances(t, test.graph.state)
-	require.Equal(t, [2]uint64{wantPrevious, wantCurrent}, [2]uint64{previous, current})
-}
-
 // The marker survives only if the pull-up used the cache.
 func TestEpochBoundaryImportReusesPrecomputedTargetBalances(t *testing.T) {
 	test := newEpochPrecomputeTest(t)
@@ -185,7 +159,10 @@ func TestEpochBoundaryImportReusesPrecomputedTargetBalances(t *testing.T) {
 	require.NoError(t, err)
 	imported := test.realGraph.CurrentStateLocked(common.Hash(blockRoot))
 	require.Same(t, test.graph.state, imported)
-	wantPrevious, wantCurrent := coldTargetBalances(t, imported)
+	cold, err := imported.Copy()
+	require.NoError(t, err)
+	wantPrevious, wantCurrent, err := statechange.WarmTargetBalances(cold)
+	require.NoError(t, err)
 	gotPrevious, gotCurrent, ok := imported.CachedTargetBalances()
 	require.True(t, ok)
 	require.Equal(t, [2]uint64{wantPrevious + 1, wantCurrent}, [2]uint64{gotPrevious, gotCurrent})

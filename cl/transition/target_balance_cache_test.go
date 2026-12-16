@@ -103,29 +103,23 @@ func TestTargetBalanceCacheMatchesScanAcrossBlocks(t *testing.T) {
 }
 
 func TestPrecomputedEpochStateTargetBalancesSurviveFirstBlock(t *testing.T) {
-	gloas := func(name string, transitionFixture bool, forkEpoch uint64) func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState) {
-		return func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState) {
+	gloas := func(name string, transitionFixture bool, forkEpoch uint64) func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState, *state.CachingBeaconState) {
+		return func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState, *state.CachingBeaconState) {
 			f := tests.GetGloasFixture(name, transitionFixture, forkEpoch)
-			return f.Blocks, f.PreState
-		}
-	}
-	random := func(load func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState, *state.CachingBeaconState)) func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState) {
-		return func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState) {
-			blocks, pre, _ := load()
-			return blocks, pre
+			return f.Blocks, f.PreState, nil
 		}
 	}
 	type counters struct{ warm, notWarmed, skipped, delta int }
 	rows := []struct {
 		name           string
-		load           func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState)
+		load           func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState, *state.CachingBeaconState)
 		fullValidation bool
 		want           counters
 	}{
-		{"phase0", random(tests.GetPhase0Random), true, counters{0, 2, 0, 0}},
-		{"bellatrix", random(tests.GetBellatrixRandom), true, counters{3, 0, 0, 3}},
-		{"capella", random(tests.GetCapellaRandom), true, counters{2, 0, 1, 1}},
-		{"electra", random(tests.GetElectraRandom), true, counters{1, 0, 0, 1}},
+		{"phase0", tests.GetPhase0Random, true, counters{0, 2, 0, 0}},
+		{"bellatrix", tests.GetBellatrixRandom, true, counters{3, 0, 0, 3}},
+		{"capella", tests.GetCapellaRandom, true, counters{2, 0, 1, 1}},
+		{"electra", tests.GetElectraRandom, true, counters{1, 0, 0, 1}},
 		{"gloas/normal_transition", gloas("normal_transition", true, 2), false, counters{2, 1, 0, 0}},
 		{"gloas/transition_missing_first_post_block", gloas("transition_missing_first_post_block", true, 2), false, counters{2, 1, 0, 0}},
 		{"gloas/transition_only_blocks_post_fork", gloas("transition_only_blocks_post_fork", true, 2), false, counters{0, 1, 1, 0}},
@@ -136,7 +130,7 @@ func TestPrecomputedEpochStateTargetBalancesSurviveFirstBlock(t *testing.T) {
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
-			blocks, parent := row.load()
+			blocks, parent, _ := row.load()
 			slotsPerEpoch := parent.BeaconConfig().SlotsPerEpoch
 			var got counters
 			for _, block := range blocks {
