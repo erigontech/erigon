@@ -145,39 +145,41 @@ func TestBlobHistoryDownloaderFuluColumnRecoveryIsBounded(t *testing.T) {
 }
 
 func TestBlobHistoryDownloaderFuluInitialStorageCheckUsesBlockTimeout(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	peerDas := mock_services.NewMockPeerDas(ctrl)
-	peerDas.EXPECT().DownloadColumnsAndRecoverBlobs(gomock.Any(), gomock.Any()).Return(context.Canceled).AnyTimes()
-	blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
-	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ common.Hash) (uint32, error) {
-		<-ctx.Done()
-		return 0, ctx.Err()
-	})
-	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
-	block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
-	downloader := &BlobHistoryDownloader{
-		ctx:                   ctx,
-		rpc:                   boundaryPeerCounter(1),
-		blobStorage:           blobStorage,
-		peerDasGetter:         staticPeerDasGetter{pd: peerDas},
-		columnBackfillTimeout: 20 * time.Millisecond,
-		logger:                log.New(),
-	}
-	blocks := rootedBlocks(t, block)
-	done := make(chan bool, 1)
-	go func() { done <- downloader.recoverFuluColumns(blocks) }()
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		peerDas := mock_services.NewMockPeerDas(ctrl)
+		peerDas.EXPECT().DownloadColumnsAndRecoverBlobs(gomock.Any(), gomock.Any()).Return(context.Canceled).AnyTimes()
+		blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
+		blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ common.Hash) (uint32, error) {
+			<-ctx.Done()
+			return 0, ctx.Err()
+		})
+		block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+		block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+		downloader := &BlobHistoryDownloader{
+			ctx:                   ctx,
+			rpc:                   boundaryPeerCounter(1),
+			blobStorage:           blobStorage,
+			peerDasGetter:         staticPeerDasGetter{pd: peerDas},
+			columnBackfillTimeout: 20 * time.Millisecond,
+			logger:                log.New(),
+		}
+		blocks := rootedBlocks(t, block)
+		done := make(chan bool, 1)
+		go func() { done <- downloader.recoverFuluColumns(blocks) }()
 
-	bounded := false
-	select {
-	case result := <-done:
-		bounded = !result
-	case <-time.After(100 * time.Millisecond):
-		cancel()
-		<-done
-	}
-	require.True(t, bounded, "initial durable check exceeded the per-block timeout")
+		bounded := false
+		select {
+		case result := <-done:
+			bounded = !result
+		case <-time.After(100 * time.Millisecond):
+			cancel()
+			<-done
+		}
+		require.True(t, bounded, "initial durable check exceeded the per-block timeout")
+	})
 }
 
 func TestBlobHistoryDownloaderMixedBatchAttemptsFuluAfterDenebFailure(t *testing.T) {
