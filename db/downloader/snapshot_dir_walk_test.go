@@ -7,10 +7,12 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/stretchr/testify/require"
 
@@ -115,6 +117,47 @@ func TestAddTorrentsFromDiskReportsDanglingLinkedDir(t *testing.T) {
 			require.ErrorContains(t, err, `snapshot path "domain"`)
 		})
 	}
+}
+
+func TestAddTorrentsFromDiskReportsUnlistableLinkedDir(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires directory permissions")
+	}
+	for _, manual := range []bool{false, true} {
+		t.Run(fmt.Sprintf("manual=%v", manual), func(t *testing.T) {
+			test := newDownloaderTest(t, func(cfg *downloadercfg.Cfg) { cfg.ManualDataVerification = manual })
+			outside := symlinkSnapDomain(t, test.dirs)
+			t.Cleanup(func() { _ = os.Chmod(outside, 0o755) })
+			require.NoError(t, os.Chmod(outside, 0o311))
+			_, err := test.downloader.AddTorrentsFromDisk(t.Context())
+			if !manual {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, errRefusedSnapshotPath)
+			require.ErrorContains(t, err, `snapshot path "domain"`)
+		})
+	}
+}
+
+func TestAddTorrentsFromDiskCleansMetainfoName(t *testing.T) {
+	data := bytes.Repeat([]byte{0xcd}, 3*downloadercfg.DefaultPieceSize+1)
+	test := newDownloaderTest(t)
+	torrentBytes := buildAccountsTorrent(t, test.dirs.Snap, data)
+	mi, err := metainfo.Load(bytes.NewReader(torrentBytes))
+	require.NoError(t, err)
+	info, err := mi.UnmarshalInfo()
+	require.NoError(t, err)
+	info.Name = "./" + accountsName
+	mi.InfoBytes, err = bencode.Marshal(&info)
+	require.NoError(t, err)
+	var updatedTorrent bytes.Buffer
+	require.NoError(t, mi.Write(&updatedTorrent))
+	require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, accountsName+".torrent"), updatedTorrent.Bytes(), 0o644))
+	_, err = test.downloader.AddTorrentsFromDisk(t.Context())
+	require.NoError(t, err)
+	require.Contains(t, test.downloader.torrentsByName, accountsName)
+	require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), accountsName))
 }
 
 func TestAddTorrentsFromDiskKeepsBackupSidecarOffTheLiveName(t *testing.T) {

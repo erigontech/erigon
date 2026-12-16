@@ -408,12 +408,18 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 		}
 		if err != nil {
 			d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
+			if d.cfg.ManualDataVerification {
+				refused = append(refused, fmt.Errorf("%w: snapshot path %q: %w", errRefusedSnapshotPath, path, err))
+			}
 			return nil
 		}
 		if de.IsDir() {
 			fi, err := fs.Stat(snapFS, path)
 			if err != nil {
 				d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
+				if d.cfg.ManualDataVerification {
+					refused = append(refused, fmt.Errorf("%w: snapshot path %q: %w", errRefusedSnapshotPath, path, err))
+				}
 				return fs.SkipDir
 			}
 			if slices.ContainsFunc(visitedDirs, func(v fs.FileInfo) bool { return os.SameFile(v, fi) }) {
@@ -1547,6 +1553,7 @@ func (d *Downloader) addTorrentIfComplete(
 		return
 	}
 	if infoName, err := ensureCantLeaveDir(info.Name, d.snapDir()); err == nil {
+		infoName = path.Clean(infoName)
 		walked, walkedErr := os.Stat(d.metainfoFilePathForName(name))
 		named, namedErr := os.Stat(d.metainfoFilePathForName(infoName))
 		if walkedErr == nil && namedErr == nil && os.SameFile(walked, named) {
