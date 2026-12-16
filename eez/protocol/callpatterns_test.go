@@ -148,7 +148,10 @@ func TestNestedRollbackRootsScanForward(t *testing.T) {
 		spans = append(spans, c.RevertNextNCalls)
 	}
 	require.Equal(t, []uint16{1, 1, 0}, spans)
-	_, err := outboundFacts(host, source)
+	counts, err := OutboundRootCounts(host.entries)
+	require.NoError(t, err)
+	require.Equal(t, []int{3}, counts)
+	_, err = outboundFacts(host, source)
 	require.NoError(t, err)
 	omitted := []ExecutionEntry{source.entries[0], source.entries[2]}
 	_, err = VerifyOutbound(&host.entries[0], omitted, nil, r)
@@ -301,6 +304,9 @@ func TestFailedRootRetrySlots(t *testing.T) {
 	f, err := outboundFacts(host, source)
 	require.NoError(t, err)
 	require.Empty(t, f.outbound)
+	counts, err := OutboundSourceCounts(host.entries, []SourceShape{{Entries: 2}})
+	require.NoError(t, err)
+	require.Equal(t, []int{2}, counts)
 }
 
 // TestRecursiveStaticReads: each pending read keeps its own frame; the third
@@ -324,6 +330,9 @@ func TestRecursiveStaticReads(t *testing.T) {
 	require.Empty(t, h.ExpectedL1ToL2Calls[1].Calls)
 	_, err := outboundFacts(host, source)
 	require.NoError(t, err)
+	counts, err := OutboundSourceCounts(host.entries, []SourceShape{{Entries: 2, Static: true}})
+	require.NoError(t, err)
+	require.Equal(t, []int{2}, counts, "both pool entries belong to the one host")
 
 	forged := deepEntry(h)
 	forged.ExpectedL1ToL2Calls[0].RevertedOrStaticRollingHash = common.Hash{}
@@ -509,6 +518,9 @@ func TestRootRevertRegionSpan(t *testing.T) {
 		spans = append(spans, c.RevertNextNCalls)
 	}
 	require.Equal(t, []uint16{0, 2, 0}, spans)
+	counts, err := OutboundRootCounts(host.entries)
+	require.NoError(t, err)
+	require.Equal(t, []int{3}, counts)
 	f, err := outboundFacts(host, source)
 	require.NoError(t, err)
 	require.Equal(t, []common.Hash{callHash(t, &calls[0])}, f.outbound)
@@ -1095,4 +1107,47 @@ func TestLookupOnlyShape(t *testing.T) {
 	e.Success = false
 	e.RollupUpdates[0].EtherDelta = big.NewInt(1)
 	require.False(t, IsLookupOnly(&e, rollupID))
+}
+
+// TestOutboundSourceCounts partitions a batch's outbound sources by host:
+// one complete group per host when they pair up, else by the cursor slots
+// each host's roots take.
+func TestOutboundSourceCounts(t *testing.T) {
+	root := CrossChainCall{SourceRollupID: 1, SourceAddress: common.Address{1}, TargetAddress: common.Address{2}, Value: new(big.Int), Data: []byte{3}}
+	host := ExecutionEntry{L2ToL1Calls: []CrossChainCall{root, root}, ExpectedL1ToL2Calls: []ExpectedCall{{Hash: common.Hash{0x31}, Success: true}}}
+	counts, err := OutboundRootCounts([]ExecutionEntry{host})
+	require.NoError(t, err)
+	require.Equal(t, []int{2}, counts)
+	counts, err = OutboundSourceCounts([]ExecutionEntry{host, host}, []SourceShape{{Entries: 4}})
+	require.NoError(t, err)
+	require.Equal(t, []int{2, 2}, counts)
+	_, err = OutboundSourceCounts([]ExecutionEntry{host, host}, []SourceShape{{Entries: 3}})
+	require.ErrorContains(t, err, "splits")
+	_, err = OutboundSourceCounts([]ExecutionEntry{host, host}, []SourceShape{{Entries: 2, Static: true}})
+	require.ErrorContains(t, err, "exceed")
+	// A reverted attempt and its retry share a slot.
+	host.L2ToL1Calls[0].RevertNextNCalls = 1
+	counts, err = OutboundRootCounts([]ExecutionEntry{host})
+	require.NoError(t, err)
+	require.Equal(t, []int{1}, counts)
+
+	hosts := []ExecutionEntry{{L2ToL1Calls: []CrossChainCall{root}}, {L2ToL1Calls: []CrossChainCall{root}}}
+	pairs := []SourceShape{{Entries: 1}, {Entries: 1}}
+	counts, err = OutboundSourceCounts(hosts, pairs)
+	require.NoError(t, err)
+	require.Equal(t, []int{1, 1}, counts)
+	for name, tamper := range map[string]func(h *ExecutionEntry){
+		"call gas":           func(h *ExecutionEntry) { h.L2ToL1Calls[0].Gas = 1 },
+		"static with value":  func(h *ExecutionEntry) { h.L2ToL1Calls[0].IsStatic, h.L2ToL1Calls[0].Value = true, big.NewInt(1) },
+		"span past the host": func(h *ExecutionEntry) { h.L2ToL1Calls[0].RevertNextNCalls = 2 },
+		"proxy hash":         func(h *ExecutionEntry) { h.ProxyEntryHash = common.Hash{1} },
+		"no root":            func(h *ExecutionEntry) { h.L2ToL1Calls = nil },
+	} {
+		bad := []ExecutionEntry{hosts[0], deepEntry(&hosts[1])}
+		tamper(&bad[1])
+		_, err := OutboundSourceCounts(bad, pairs)
+		require.ErrorIs(t, err, ErrBinding, name)
+	}
+	_, err = OutboundSourceCounts(hosts, []SourceShape{{Entries: 0}, {Entries: 2}})
+	require.ErrorContains(t, err, "empty")
 }

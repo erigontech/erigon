@@ -422,20 +422,22 @@ func (r *RollupXReconstruction) suffix(out, in []int, system func(group int, val
 	return txs, nil
 }
 
-// Sources returns the source counts of the reconstruction's outbound
+// Shapes returns the source loads of the reconstruction's outbound
 // transactions.
-func (r *RollupXReconstruction) Sources() []int {
-	counts := make([]int, len(r.Outbound))
+func (r *RollupXReconstruction) Shapes() []SourceShape {
+	shapes := make([]SourceShape, len(r.Outbound))
 	for i := range r.Outbound {
-		counts[i] = len(r.Outbound[i].Mutable) + len(r.Outbound[i].Static)
+		o := &r.Outbound[i]
+		shapes[i] = SourceShape{Entries: len(o.Mutable) + len(o.Static), Static: len(o.Static) > 0}
 	}
-	return counts
+	return shapes
 }
 
 // SelectGroups maps the producing run L1 applied, skip and take over the
 // outbound hosts then the deliveries, to the ranges of outbound
-// transactions and deliveries it covers. A host carries hostRoots source
-// roots and a transaction groupRoots; a run must not split a transaction.
+// transactions and deliveries it covers. A host settles hostRoots source
+// entries and a transaction loads groupRoots; a run must not split a
+// transaction.
 func SelectGroups(skip, take int, hostRoots, groupRoots []int, inbound int) (out, in [2]int, err error) {
 	sum := func(counts []int) int {
 		s := 0

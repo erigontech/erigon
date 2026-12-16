@@ -374,12 +374,17 @@ type v01Context struct {
 // Sync block it built, zero when it built none.
 func (d *Deriver) reconcileRollupXBlocks(ctx context.Context, b *l1.ScannedBatch, p *rollupXPayload, r Range, sched *Schedule, v01 *v01Context) (common.Hash, error) {
 	hosts, inbound := settlementEffects(b.Batch, d.l2.RollupID)
-	hostRoots, err := protocol.OutboundRootCounts(hosts)
+	shapes := p.rec.Shapes()
+	hostSources, err := protocol.OutboundSourceCounts(hosts, shapes)
 	if err != nil {
 		return common.Hash{}, d.diverged(b, r.To, "%w", err)
 	}
+	groupSources := make([]int, len(shapes))
+	for i := range shapes {
+		groupSources[i] = shapes[i].Entries
+	}
 	skip, take := producing(&b.Settlement, len(hosts))
-	out, in, err := protocol.SelectGroups(skip, take, hostRoots, p.rec.Sources(), len(p.rec.Inbound))
+	out, in, err := protocol.SelectGroups(skip, take, hostSources, groupSources, len(p.rec.Inbound))
 	if err != nil {
 		return common.Hash{}, d.diverged(b, r.To, "%w", err)
 	}
