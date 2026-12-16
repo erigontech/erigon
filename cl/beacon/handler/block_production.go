@@ -3377,20 +3377,6 @@ func (a *ApiHandler) publishGossip(ctx context.Context, topic string, data []byt
 	return nil
 }
 
-func (a *ApiHandler) publishGossipAtSlot(ctx context.Context, slot uint64, topic string, data []byte) error {
-	if a.gossipManager == nil {
-		return errors.New("gossip publisher unavailable")
-	}
-	forkDigest, err := a.ethClock.ComputeForkDigest(slot / a.beaconChainCfg.SlotsPerEpoch)
-	if err != nil {
-		return err
-	}
-	if err := a.gossipManager.PublishToForkDigest(ctx, forkDigest, topic, data); err != nil {
-		return fmt.Errorf("publish %s: %w", topic, err)
-	}
-	return nil
-}
-
 func collectPublishedPayloadData(
 	commitments *solid.ListSSZ[*cltypes.KZGCommitment],
 	deferMissing bool,

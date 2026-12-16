@@ -96,7 +96,7 @@ func BenchmarkRemoveValidatorPQRegistrationFewRegistrations(b *testing.B) {
 		for i := range registered {
 			base.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: uint64(i)})
 		}
-		for _, exits := range []int{2, 16} {
+		for _, exits := range []int{1, 2, 16} {
 			b.Run(fmt.Sprintf("registered=%d/exits=%d", registered, exits), func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {

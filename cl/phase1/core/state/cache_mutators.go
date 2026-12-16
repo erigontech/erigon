@@ -215,5 +215,5 @@ func (b *CachingBeaconState) InitiateBuilderExit(builderIndex uint64) {
 	newBuilder.WithdrawableEpoch = Epoch(b) + b.BeaconConfig().MinBuilderWithdrawabilityDelay
 	builders.Set(int(builderIndex), &newBuilder)
 	b.SetBuilders(builders)
-	RemoveBuilderPQRegistration(b, builder.Pubkey)
+	b.RemoveBuilderPQRegistration(builder.Pubkey)
 }

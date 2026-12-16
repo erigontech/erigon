@@ -1934,9 +1934,7 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 				return true
 			}
 			if _, ok := requested[builder.Pubkey]; ok {
-				if _, seen := builderIndex[builder.Pubkey]; !seen {
-					builderIndex[builder.Pubkey] = i
-				}
+				builderIndex[builder.Pubkey] = i
 			}
 			return len(builderIndex) < len(requested)
 		})
@@ -1974,7 +1972,6 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 		return true
 	})
 
-	changed := false
 	err := solid.RangeErr[*solid.BuilderPQRegistrationRequest](requests, func(_ int, req *solid.BuilderPQRegistrationRequest, _ int) error {
 		if !eligible(req) {
 			return nil
@@ -1991,12 +1988,9 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 			registrations.Append(registration)
 		}
 		registeredData[req.PQData] = struct{}{}
-		changed = true
 		return nil
 	})
-	if changed {
-		s.SetBuilderPQRegistrations(registrations)
-	}
+	s.SetBuilderPQRegistrations(registrations)
 	return err
 }
 
