@@ -51,25 +51,24 @@ func (r *Refusals) Refuse(hashes []common.Hash, last uint64) {
 	}
 }
 
-// Advance moves the head Refused answers on.
+// Advance moves the head Refused answers on, dropping the windows it closed.
 func (r *Refusals) Advance(head uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.head = head
-}
-
-// Refuses reports whether hash is refused in a block on head, dropping the
-// windows head closed.
-func (r *Refusals) Refuses(hash common.Hash, head uint64) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	for h, until := range r.until {
 		if until <= head {
 			delete(r.until, h)
 		}
 	}
-	_, ok := r.until[hash]
-	return ok
+}
+
+// Refuses reports whether hash is refused in a block on head.
+func (r *Refusals) Refuses(hash common.Hash, head uint64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	until, ok := r.until[hash]
+	return ok && until > head
 }
 
 // Refused reports whether hash is refused in a block on the chain's head.
