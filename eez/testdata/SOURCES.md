@@ -98,6 +98,8 @@ License: `LGPL-3.0-only` (nethermind).
 
 `tables/baseline_static_batch.hex` and `tables/baseline_terminal_source.hex` are `crates/eez-protocol/tests/call_patterns/fixtures/` of `eez-association/eez-rollupX` at `8ca0bf23461123dbf15a6e6b929249bfe71f7e7a`, unchanged: hex `abi.encode` of an `EvmBatch`. Per `historical_static_replay.rs` beside them, the first is frozen from `c702f90da19cc149890d0a17a4ef6c200dcb6a21` (protocol `84a5b5207880f192a6a5896cbfe0bac5249db47f`), the anchor and host of an L2 call to L1 that reads the L2 back twice with equal static calls, which baseline verification and native settlement binding accepted; the second is the L2 source table of an L2 transaction whose two equal calls to L1 both fail, as the baseline built it.
 
+`chiado-699169/tip-v1.json.gz` is what `eez tip --chain=eez-chiado --settlements=1 --record` read on 2026-12-16 from `https://rpc.chiadochain.net` (L1), `https://rpc-gbc.chiadochain.net` (beacon) and `https://eez.dev/rpc/l2` (reth v2.11.0-b9abbcc): the answers by endpoint, method and parameters, gzip-compressed JSON. It holds the newest settlement then, in L1 block 24493535, of L2 blocks 4216086 to 4216235, posted with operations version `0x01`, with the blocks and their execution witnesses; block 4216235's hash is `0x8e1295a9cc3fc4ba8618fb795a9662537c978b20cb4c329a7caabbd7a37c3831`.
+
 License: `MIT` (eez-rollupX).
 
 ## conformance/
@@ -118,6 +120,7 @@ License: `MIT` (eez-rollup0, workspace `Cargo.toml`).
 | `chiado/rollup-created-23413747.json` | `986dbf338aa6ed9b8bae098578d5421665aa298caddc72095ce7aa0cca2a953d` |
 | `rollupx/chiado-699169/l1-23731489-23731968.json.gz` | `092105abd787aa955c97acda2aadfeb542b60365a6fbfb2661a946468e8b8eba` |
 | `rollupx/chiado-699169/blocks-0-2600.hex.gz` | `10cbd741d8d5ed0ed77f392829e45c8e4b30a64f1258fe38262266fe3e5102f1` |
+| `rollupx/chiado-699169/tip-v1.json.gz` | `f6b784d47f664acb9802c46f08c2e6ff1bff8cd1249ba6185ce8a15d3bc2d690` |
 | `rollupx/chiado-916969/blocks-0-770.hex.gz` | `7baf18765a4e74fe78214f416f9ee8ec31529542980a3d495ba1e2b81104bacd` |
 | `rollupx/chiado-916969/l1-23731445-23731589.json.gz` | `1d14be06abf94ea69220b3c55a8c399774be24d03887e769729304daa4f356d1` |
 | `rollupx/tables/baseline_static_batch.hex` | `76eb708a5e9ff85f602b2d92b9e25d846b8021c44352db7b45cfca5f0be97bf4` |
