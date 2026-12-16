@@ -200,41 +200,31 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 		return err
 	}
 
-	stored := false
 	aggregateVerificationData := &AggregateVerificationData{
 		Signatures:  [][]byte{msg.SignedVoluntaryExit.Signature[:]},
 		SignRoots:   [][]byte{signingRoot[:]},
 		Pks:         [][]byte{pk[:]},
 		SendingPeer: msg.Receiver,
 		Claim: func() error {
-			return s.claimExit(voluntaryExit.ValidatorIndex)
-		},
-		F: func() {
-			stored = s.storeVerifiedExit(msg.SignedVoluntaryExit)
+			if s.operationsPool.VoluntaryExitsPool.Has(voluntaryExit.ValidatorIndex) {
+				return ErrIgnore
+			}
+			if seen, _ := s.seen.ContainsOrAdd(voluntaryExit.ValidatorIndex, struct{}{}); seen {
+				return ErrIgnore
+			}
+			return nil
 		},
 	}
 
 	if !msg.ImmediateVerification {
+		aggregateVerificationData.F = func() {
+			s.storeVerifiedExit(msg.SignedVoluntaryExit)
+		}
 		return s.batchSignatureVerifier.VerifyVoluntaryExit(ctx, aggregateVerificationData)
 	}
-	if err := s.batchSignatureVerifier.ImmediateVerification(aggregateVerificationData); err != nil {
-		return err
-	}
-	// Only ImmediateVerification runs F before it returns; the batch path runs F on another goroutine.
-	if !stored {
-		return ErrIgnore
-	}
-	return nil
-}
-
-func (s *voluntaryExitService) claimExit(index uint64) error {
-	if s.operationsPool.VoluntaryExitsPool.Has(index) {
-		return ErrIgnore
-	}
-	if seen, _ := s.seen.ContainsOrAdd(index, struct{}{}); seen {
-		return ErrIgnore
-	}
-	return nil
+	return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, func() bool {
+		return s.storeVerifiedExit(msg.SignedVoluntaryExit)
+	})
 }
 
 func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit) bool {

@@ -45,10 +45,7 @@ type BatchSignatureVerifier struct {
 	ctx                        context.Context
 }
 
-var (
-	ErrInvalidBlsSignature    = errors.New("invalid bls signature")
-	errVerificationDataReused = errors.New("aggregate verification data reused")
-)
+var ErrInvalidBlsSignature = errors.New("invalid bls signature")
 
 type AggregateVerificationData struct {
 	barrier     chan struct{}
@@ -63,7 +60,6 @@ type AggregateVerificationData struct {
 	waiterDone  <-chan struct{}
 	claimErr    error
 	decided     atomic.Bool
-	queued      atomic.Bool
 }
 
 // VerifiedSignature returns signature i as the batch verification decompressed it, or nil when it was verified on its
@@ -127,9 +123,6 @@ func (b *BatchSignatureVerifier) VerifyPayloadAttestation(ctx context.Context, d
 
 // verifyAndWait blocks until the entry's batch is verified so libp2p forwards gossip only after signature checks.
 func (b *BatchSignatureVerifier) verifyAndWait(ctx context.Context, queue chan<- *AggregateVerificationData, data *AggregateVerificationData) error {
-	if !data.queued.CompareAndSwap(false, true) {
-		return errVerificationDataReused
-	}
 	data.result = make(chan error)
 	waiterDone := make(chan struct{})
 	data.waiterDone = waiterDone
