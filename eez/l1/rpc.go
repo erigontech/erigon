@@ -340,6 +340,7 @@ var rangeTooWide = []string{
 	"too many results",
 	"exceed maximum block range",
 	"narrow your filter",
+	"use a narrower",
 }
 
 var notFound = []string{"not found", "unknown block", "finalized block", "is not executed"}
