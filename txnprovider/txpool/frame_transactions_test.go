@@ -932,6 +932,37 @@ func TestFramePoolQueuedCopyAfterLocalAdmission(t *testing.T) {
 	require.Contains(t, pool.byHash, string(frame.IDHash[:]))
 }
 
+func TestFramePoolQueuedCopyAfterStateRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, pool, sender := framePoolEnv(t)
+		backend := pool.ethBackend.(*frameValidationBackend)
+		queued := framePoolSlot(t, sender, 1, 2)
+		submitRemoteTxns(t, pool, sender, queued)
+		require.Len(t, pool.remoteFrames.ready, 1)
+
+		pool.MarkStateStale()
+		go pool.processRemoteFrame(ctx, <-pool.remoteFrames.ready)
+		synctest.Wait()
+		require.Contains(t, pool.remoteFrames.pending, string(queued.IDHash[:]))
+		require.Empty(t, backend.calls)
+
+		// The unwind restores the same hash while the worker waits for recovery.
+		restored := framePoolSlot(t, sender, 1, 2)
+		var unwind TxnSlots
+		unwind.Append(restored, sender[:], false)
+		change := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
+		change.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
+		require.NoError(t, pool.OnNewBlock(ctx, change, unwind, TxnSlots{}, TxnSlots{}))
+		synctest.Wait()
+
+		require.Empty(t, pool.remoteFrames.pending)
+		entry := pool.byHash[string(queued.IDHash[:])]
+		require.NotNil(t, entry)
+		require.Same(t, restored, entry.TxnSlot)
+		require.Len(t, backend.calls, 1, "only the restored frame needs validation")
+	})
+}
+
 func TestFramePoolRemoteBlobCopyCannotInvalidateParkedFrame(t *testing.T) {
 	ctx, pool, sender := framePoolEnv(t)
 	backend := pool.ethBackend.(*frameValidationBackend)
