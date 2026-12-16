@@ -96,6 +96,10 @@ License: `LGPL-3.0-only` (nethermind).
 
 `chiado-699169/l1-23731489-23731968.json.gz` and `chiado-916969/l1-23731445-23731589.json.gz` are the L1 side of the first 31 settlements of 699169 and the first 12 of 916969, read on 2026-10-29: every header from the network's L1 reference to its last batch's block and the registry's logs from its first batch on, by `eth_getBlockByNumber` and `eth_getLogs` of an Erigon archive Chiado node; the batches' posting transactions by `eth_getTransactionByHash` of the same node; their blobs, trailing zeros trimmed, from `https://rpc-gbc.chiadochain.net`, each checked against its versioned hash; and the hashes of the L2 blocks up to the last batch's time, by `eth_getBlockByNumber` of the networks' L2 RPCs.
 
+`tables/baseline_static_batch.hex` and `tables/baseline_terminal_source.hex` are `crates/eez-protocol/tests/call_patterns/fixtures/` of `eez-association/eez-rollupX` at `8ca0bf23461123dbf15a6e6b929249bfe71f7e7a`, unchanged: hex `abi.encode` of an `EvmBatch`. Per `historical_static_replay.rs` beside them, the first is frozen from `c702f90da19cc149890d0a17a4ef6c200dcb6a21` (protocol `84a5b5207880f192a6a5896cbfe0bac5249db47f`), the anchor and host of an L2 call to L1 that reads the L2 back twice with equal static calls, which baseline verification and native settlement binding accepted; the second is the L2 source table of an L2 transaction whose two equal calls to L1 both fail, as the baseline built it.
+
+License: `MIT` (eez-rollupX).
+
 ## conformance/
 
 `rollup0-transcripts.json.gz` and `rollup0-limits-transcripts.json.gz` are `crates/eez-control-rpc/conformance/rollup0-transcripts.json` and `rollup0-limits-transcripts.json` of `eez-association/eez-rollup0` at `d15778bff8eb65608f0d45385d96c3bd05487c1c`, gzip-compressed with `gzip -9 -n`; decompressed, their SHA-256 are `9933693591b927ed1f9af6e81630d5ffe96a07a0b2b3e35d0ed55a6a73bc2507` and `9acf394f6e1eaa8976b759eb2dea9fc8e7b75a9d29db610a8a352b21a3188d5e`. Per that directory's `README.md` they are `prove.v1.Prover/ProveStream` requests and replies recorded from the reference stateless signer over window `captured-devnet-window-84`: 22 cases, 353 requests and 352 replies, as protobuf payloads without the gRPC length prefix. Their `Finalize` requests carry the mined `postAndVerifyBatch` calldata, proof included.
@@ -116,6 +120,8 @@ License: `MIT` (eez-rollup0, workspace `Cargo.toml`).
 | `rollupx/chiado-699169/blocks-0-2600.hex.gz` | `10cbd741d8d5ed0ed77f392829e45c8e4b30a64f1258fe38262266fe3e5102f1` |
 | `rollupx/chiado-916969/blocks-0-770.hex.gz` | `7baf18765a4e74fe78214f416f9ee8ec31529542980a3d495ba1e2b81104bacd` |
 | `rollupx/chiado-916969/l1-23731445-23731589.json.gz` | `1d14be06abf94ea69220b3c55a8c399774be24d03887e769729304daa4f356d1` |
+| `rollupx/tables/baseline_static_batch.hex` | `76eb708a5e9ff85f602b2d92b9e25d846b8021c44352db7b45cfca5f0be97bf4` |
+| `rollupx/tables/baseline_terminal_source.hex` | `5dc61661988455f2007c1c4eb656c9b077949a5e9ed347d5ea49ff2da0260f78` |
 | `rollupx/eezdev-699069/replay-0-2250.json.gz` | `3beb797895731d8584d44f77b16e30fd0623f82ac01f6a2f5732d74d65c798ff` |
 | `vectors/native-profile-v1.json` | `e34194f2a2cba5151f27fb3964be1c6a22961a3ad7a11ff46d66668e9d966276` |
 | `vectors/public_inputs_hash_vectors.json` | `8a787a8e307089a5be0ec4a56d8bd0e1ef4d8862eb58bb6b5086347ff2745472` |
