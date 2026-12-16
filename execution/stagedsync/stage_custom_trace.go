@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/backup"
 	"github.com/erigontech/erigon/db/kv/kvcfg"
+	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	dbstate "github.com/erigontech/erigon/db/state"
@@ -42,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -201,6 +203,10 @@ func ProduceCustomTraceRange(ctx context.Context, cfg CustomTraceCfg, startBlock
 
 	log.Info("[stage_custom_trace] start params", "produce", cfg.Produce, "startBlock", startBlock, "endBlock", endBlock)
 	txNumsReader := cfg.ExecArgs.BlockReader.TxnumReader()
+
+	if err := requireReplayableRange(ctx, cfg.db, txNumsReader, startBlock, endBlock); err != nil {
+		return err
+	}
 
 	// what this re-derives lags the state until it finishes, and must not clamp the files it
 	// re-executes from
@@ -572,4 +578,29 @@ func newCustomTraceSharedDomains(ctx context.Context, db kv.TemporalRwDB, tx kv.
 	}
 	doms.EnableParaTrieDB(db)
 	return doms, nil
+}
+
+// requireReplayableRange refuses a range whose state history is not there to
+// read. A replay runs every transaction as of its own position, and a history
+// read that finds no record answers from the latest state instead of failing,
+// so without this the run completes and writes values for a state it never saw.
+func requireReplayableRange(ctx context.Context, db kv.TemporalRwDB, txNumsReader rawdbv3.TxNumsReader, startBlock, endBlock uint64) error {
+	tx, err := db.BeginTemporalRo(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	fromTxNum, err := txNumsReader.Min(ctx, tx, startBlock)
+	if err != nil {
+		return err
+	}
+	toTxNum, err := txNumsReader.Max(ctx, tx, endBlock)
+	if err != nil {
+		return err
+	}
+	if err := state.RequireStateHistory(tx.Debug(), fromTxNum, toTxNum+1); err != nil {
+		return fmt.Errorf("cannot replay blocks %d-%d: %w", startBlock, endBlock, err)
+	}
+	return nil
 }

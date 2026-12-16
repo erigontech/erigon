@@ -831,6 +831,20 @@
     "evidence": "exercised"
   },
   {
+    "file": "execution/stagedsync/stage_custom_trace.go",
+    "decl": "requireReplayableRange",
+    "rules": [
+      "Lookup.StorageHalf",
+      "Lookup.a_plan_that_is_not_offered_reads_either_half",
+      "Lookup.an_offered_plan_may_not_rest_on_local_data",
+      "Lookup.nothing_satisfies_a_read_neither_half_holds",
+      "Lookup.satisfies",
+      "Lookup.the_archive_half_answers_whether_offered_or_not"
+    ],
+    "hash": "89e85c5d2b9747cb",
+    "evidence": "exercised"
+  },
+  {
     "file": "execution/stagedsync/stage_execute.go",
     "decl": "historyRetireCutoffs",
     "rules": [
@@ -840,6 +854,34 @@
     ],
     "hash": "47ece914500a8cdf",
     "evidence": "exercised"
+  },
+  {
+    "file": "execution/state/history_reader_v3.go",
+    "decl": "RequireStateHistory",
+    "rules": [
+      "Lookup.StorageHalf",
+      "Lookup.a_plan_that_is_not_offered_reads_either_half",
+      "Lookup.an_offered_plan_may_not_rest_on_local_data",
+      "Lookup.nothing_satisfies_a_read_neither_half_holds",
+      "Lookup.satisfies",
+      "Lookup.the_archive_half_answers_whether_offered_or_not"
+    ],
+    "hash": "b7ba9f66013fff74",
+    "evidence": "exercised"
+  },
+  {
+    "file": "execution/state/history_reader_v3.go",
+    "decl": "StateHistoryProbe",
+    "rules": [
+      "Lookup.StorageHalf",
+      "Lookup.a_plan_that_is_not_offered_reads_either_half",
+      "Lookup.an_offered_plan_may_not_rest_on_local_data",
+      "Lookup.nothing_satisfies_a_read_neither_half_holds",
+      "Lookup.satisfies",
+      "Lookup.the_archive_half_answers_whether_offered_or_not"
+    ],
+    "hash": "818e75c91f08980e",
+    "evidence": "unmeasured"
   },
   {
     "file": "node/components/manifest_exchange/consumer_gate.go",
@@ -1188,8 +1230,22 @@
       "Lookup.nearCoversByRecord",
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
-    "hash": "33f0737d244c0d1d",
+    "hash": "0dbdfa50694a4b51",
     "evidence": "unmeasured"
+  },
+  {
+    "file": "node/components/storage/provider_unwind_conditions.go",
+    "decl": "stateHistoryResidency",
+    "rules": [
+      "Lookup.StorageHalf",
+      "Lookup.a_plan_that_is_not_offered_reads_either_half",
+      "Lookup.an_offered_plan_may_not_rest_on_local_data",
+      "Lookup.nothing_satisfies_a_read_neither_half_holds",
+      "Lookup.satisfies",
+      "Lookup.the_archive_half_answers_whether_offered_or_not"
+    ],
+    "hash": "96aef5e3e6bbb581",
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_conditions.go",
@@ -1203,7 +1259,7 @@
       "Lookup.nearCoversByRecord",
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
-    "hash": "0f3e4664f802b805",
+    "hash": "de71bf1c94d7e605",
     "evidence": "exercised"
   },
   {
@@ -2437,6 +2493,26 @@
   },
   {
     "file": "node/components/storage/snapshot/resolve.go",
+    "decl": "Conditions.satisfies",
+    "rules": [
+      "Lookup.StorageHalf",
+      "Lookup.a_plan_that_is_not_offered_reads_either_half",
+      "Lookup.an_offered_plan_may_not_rest_on_local_data",
+      "Lookup.nothing_satisfies_a_read_neither_half_holds",
+      "Lookup.satisfies",
+      "Lookup.the_archive_half_answers_whether_offered_or_not"
+    ],
+    "hash": "df229e5a2c27c278",
+    "evidence": "exercised",
+    "tags": [
+      "Lookup.StorageHalf",
+      "Lookup.a_plan_that_is_not_offered_reads_either_half",
+      "Lookup.an_offered_plan_may_not_rest_on_local_data",
+      "Lookup.satisfies"
+    ]
+  },
+  {
+    "file": "node/components/storage/snapshot/resolve.go",
     "decl": "ResolveAll",
     "rules": [
       "Lookup.Holds",
@@ -2457,6 +2533,23 @@
       "Lookup.a_held_output_is_not_written",
       "Lookup.a_missing_output_is_written",
       "Lookup.writes"
+    ]
+  },
+  {
+    "file": "node/components/storage/snapshot/resolve.go",
+    "decl": "StorageHalf",
+    "rules": [
+      "Lookup.StorageHalf",
+      "Lookup.a_plan_that_is_not_offered_reads_either_half",
+      "Lookup.an_offered_plan_may_not_rest_on_local_data",
+      "Lookup.nothing_satisfies_a_read_neither_half_holds",
+      "Lookup.satisfies",
+      "Lookup.the_archive_half_answers_whether_offered_or_not"
+    ],
+    "hash": "1e77e454e29f7614",
+    "evidence": "unmeasured",
+    "tags": [
+      "Lookup.StorageHalf"
     ]
   },
   {
@@ -2511,7 +2604,7 @@
       "Lookup.every_type_in_the_namespace_is_required",
       "Lookup.namespaceProducible"
     ],
-    "hash": "dee635f39829bc1c",
+    "hash": "3f25a2b37917e35c",
     "evidence": "exercised",
     "tags": [
       "Lookup.Carries",

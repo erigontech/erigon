@@ -19,6 +19,7 @@ package stagedsync_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/state"
 )
 
 func TestCustomTraceReceiptDomain(t *testing.T) {
@@ -231,4 +233,28 @@ func TestTheBuildCoversTheHoleAndNotTheFilesAboveIt(t *testing.T) {
 	require.Equal(t, kv.Step(40),
 		stagedsync.BuildFromStep(kv.Step(40), 55*stepSize, stepSize),
 		"and otherwise at the first step not in files")
+}
+
+// A replay reads the state as of each transaction's own position, and a history
+// read that finds no record answers from the latest state rather than failing.
+// So a range with no state history behind it has to be refused before the run:
+// left to itself it produces values for a state it never saw.
+func TestARangeWithNoStateHistoryIsRefused(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+
+	cfg := stagedsync.StageCustomTraceCfg([]string{"receipt"}, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
+	require.NoError(t, stagedsync.StageCustomTraceReset(ctx, m.DB, cfg.Produce))
+
+	var head uint64
+	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) (err error) {
+		head, err = stages.GetStageProgress(tx, stages.Execution)
+		return err
+	}))
+	err := stagedsync.ProduceCustomTraceRange(ctx, cfg, head+10, head+20, m.Log)
+	require.ErrorIs(t, err, state.ErrPruned, "a range the node has no history for is refused, not replayed")
 }

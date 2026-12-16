@@ -45,14 +45,43 @@ type Step struct {
 	Producer string
 }
 
-// Conditions are what the node can answer about itself. Held reports residency
-// and Obtainable reports whether a fetch would succeed: residency decides
-// whether a fetch is needed, never whether the answer exists.
+// StorageHalf says which half of storage answers a read. Storage is local plus
+// archive, and the halves differ in what may be done with the answer: the
+// archive carries names, so what one node holds another can verify, fetch and
+// be offered, while the local half carries none and nobody else can supply it.
+// spec:Lookup.StorageHalf
+type StorageHalf int
+
+const (
+	// NotHeld means neither half answers.
+	NotHeld StorageHalf = iota
+	// LocalOnly means the database answers. Readable here, never fetchable and
+	// never offerable, and gone from whatever range an unwind cuts.
+	LocalOnly
+	// Archived means a named file answers. Readable, verifiable and offerable.
+	Archived
+)
+
+func (r StorageHalf) String() string {
+	switch r {
+	case LocalOnly:
+		return "local"
+	case Archived:
+		return "archived"
+	default:
+		return "not held"
+	}
+}
+
+// Conditions are what the node can answer about itself. Resident reports which
+// half of storage holds a source and Obtainable reports whether a fetch would
+// succeed: residency decides whether a fetch is needed, never whether the
+// answer exists.
 type Conditions struct {
-	// Held reports whether a source is resident in the form asked for. Holding
-	// is a namespace question because a namespace is held and offered whole,
-	// but the form is not: values and history are different constituents.
-	Held func(r Read) bool
+	// Resident reports where a source is held in the form asked for. Holding is
+	// a namespace question because a namespace is held and offered whole, but
+	// the form is not: values and history are different constituents.
+	Resident func(r Read) StorageHalf
 	// Obtainable reports whether a source can be fetched in that form.
 	Obtainable func(r Read) bool
 	// OwnHistory reports whether a type's own history covers what is wanted,
@@ -63,8 +92,29 @@ type Conditions struct {
 	// reach.
 	AtFrontier bool
 	// Offered says the result will be advertised or attested, which closes the
-	// plan to producers that cover only part of what they emit.
+	// plan to producers that cover only part of what they emit and to sources
+	// held only in the local half.
 	Offered bool
+}
+
+// spec:Lookup.StorageHalf
+// spec:Lookup.satisfies
+// spec:Lookup.an_offered_plan_may_not_rest_on_local_data
+// spec:Lookup.a_plan_that_is_not_offered_reads_either_half
+//
+// satisfies answers whether a read is already met. An offered result must rest
+// on the archive half throughout: an offer the node cannot honour from named,
+// verifiable bytes is not an offer, and nobody else can supply the local half
+// in its place.
+func (c Conditions) satisfies(r Read) bool {
+	switch c.Resident(r) {
+	case Archived:
+		return true
+	case LocalOnly:
+		return !c.Offered
+	default:
+		return false
+	}
 }
 
 // Resolve answers how to bring a type about, as the ordered steps to take. An
@@ -125,7 +175,7 @@ func shareRuns(steps []Step) []Step {
 }
 
 func resolveType(typ string, c Conditions, onPath map[string]bool) ([]Step, bool) {
-	if c.Held(Read{Namespace: QualifyType(typ).Namespace}) {
+	if c.satisfies(Read{Namespace: QualifyType(typ).Namespace}) {
 		return nil, true
 	}
 	return produceVia(ProducersOf(typ), typ, c, onPath)
@@ -199,7 +249,7 @@ func resolveReads(p Producer, c Conditions, onPath map[string]bool) ([]Step, boo
 // spec:Lookup.namespaceProducible
 // spec:Lookup.every_type_in_the_namespace_is_required
 func resolveRead(r Read, c Conditions, onPath map[string]bool) ([]Step, bool) {
-	if c.Held(r) {
+	if c.satisfies(r) {
 		return nil, true
 	}
 	if c.Obtainable(r) {

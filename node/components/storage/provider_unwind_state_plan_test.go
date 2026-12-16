@@ -373,21 +373,24 @@ func TestTheRegenDecisionComesFromTheRegistry(t *testing.T) {
 	t.Parallel()
 	ownHistory := func(typ string) snapshot.Conditions {
 		return snapshot.Conditions{
-			Held:       func(snapshot.Read) bool { return false },
+			Resident:   func(snapshot.Read) snapshot.StorageHalf { return snapshot.NotHeld },
 			Obtainable: func(snapshot.Read) bool { return false },
 			OwnHistory: func(t string) bool { return t == typ },
 		}
 	}
 	sourceHistoryHeld := snapshot.Conditions{
-		Held: func(r snapshot.Read) bool {
-			return r.Namespace == snapshot.NamespaceBlocks ||
-				(r.Namespace == snapshot.NamespaceDomains && r.History)
+		Resident: func(r snapshot.Read) snapshot.StorageHalf {
+			if r.Namespace == snapshot.NamespaceBlocks ||
+				(r.Namespace == snapshot.NamespaceDomains && r.History) {
+				return snapshot.Archived
+			}
+			return snapshot.NotHeld
 		},
 		Obtainable: func(snapshot.Read) bool { return false },
 		OwnHistory: func(string) bool { return false },
 	}
 	nothing := snapshot.Conditions{
-		Held:       func(snapshot.Read) bool { return false },
+		Resident:   func(snapshot.Read) snapshot.StorageHalf { return snapshot.NotHeld },
 		Obtainable: func(snapshot.Read) bool { return false },
 		OwnHistory: func(string) bool { return false },
 	}

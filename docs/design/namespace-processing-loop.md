@@ -85,6 +85,40 @@ not what is held**, and residency is the caching decision underneath it. A
 exists. Only where a source can be obtained by nobody does the outcome become a
 fault — and a fault is still never a report that the chain has no such data.
 
+### Storage is local plus archive
+
+A node's storage has two halves, and they answer differently to everything the
+loop asks. The **archive** is the files: each carries a name, the name
+determines its bytes, and what one node holds another can verify and fetch. The
+**local** half is the database: it carries no names, nobody else can supply it,
+and an unwind over its range deletes it. Only execution puts data there.
+
+The two halves are not two retention periods. Retention — stored, or fetched on
+demand and kept for a window — is a choice *within* the archive half, and both
+of its modes end in a named file. Local data has no such mode, because there is
+nothing to fetch and nothing to advertise.
+
+So a read is answered from one half or the other, and which one decides what may
+be done with the answer:
+
+| | local | archive |
+|---|---|---|
+| read | yes | yes |
+| fetch | never | where it is offered |
+| offer | never | yes |
+| recovered by | execution | a fetch, or a producer |
+
+A plan resting on the local half is one only this node can run, and only while
+that data is still there. A plan whose result is **offered** must rest on the
+archive half throughout: an offer the node cannot honour from named, verifiable
+bytes is not an offer.
+
+This is also why a producer that extends its own frontier is the recovery path
+for the local half and for nothing else. Execution is what writes to the
+database, it writes at the frontier, and so local data below a cut has no
+recovery at all — neither a fetch, because it was never named, nor a producer,
+because the only one that writes there cannot reach below where it stands.
+
 ### A fetch is a holding with a retention period
 
 Loading a source to produce something does not create a second kind of
@@ -100,7 +134,7 @@ never left holding a name whose supplier has already dropped it.
 ### Residency is a mode, not a fact about the data
 
 The end state is one choice per source: **either the node stores it, or it is
-downloaded on demand and kept only for its retention period.** Availability is
+downloaded on demand and kept only for its retention period.** Within the archive half availability is
 the same either way, so the loop does not branch on which — it asks for the
 source, and the mode decides whether that is a disk read or a fetch. Retention
 policy picks the mode, and the difference between the two is how long the result

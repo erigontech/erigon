@@ -23,10 +23,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// holding is a node that holds these namespaces in both forms.
+// holding is a node holding these namespaces in both forms, as named files.
 func holding(have ...string) Conditions {
+	return residing(func(r Read) StorageHalf {
+		if slices.Contains(have, r.Namespace) {
+			return Archived
+		}
+		return NotHeld
+	})
+}
+
+func residing(where func(Read) StorageHalf) Conditions {
 	return Conditions{
-		Held:       func(r Read) bool { return slices.Contains(have, r.Namespace) },
+		Resident:   where,
 		Obtainable: func(Read) bool { return false },
 		OwnHistory: func(string) bool { return false },
 	}
@@ -95,7 +104,7 @@ func TestATypeWithTwoProducersFallsBackWhenTheFirstCannotRun(t *testing.T) {
 }
 
 func holdingOwnHistory(c Conditions) Conditions {
-	c.Held = func(Read) bool { return false }
+	c.Resident = func(Read) StorageHalf { return NotHeld }
 	c.Obtainable = func(Read) bool { return false }
 	c.AtFrontier = false
 	return c
@@ -245,9 +254,49 @@ func producerNamed(t *testing.T, name string) Producer {
 }
 
 func holdingReads(have ...Read) Conditions {
-	return Conditions{
-		Held:       func(r Read) bool { return slices.Contains(have, r) },
-		Obtainable: func(Read) bool { return false },
-		OwnHistory: func(string) bool { return false },
+	return residing(func(r Read) StorageHalf {
+		if slices.Contains(have, r) {
+			return Archived
+		}
+		return NotHeld
+	})
+}
+
+// Storage is local plus archive, and only the archive half carries names. A
+// result the node will advertise has to rest on named, verifiable bytes the
+// whole way down: a source held only in the local database cannot be supplied
+// by anyone else, so an offer built on it is one the node cannot honour.
+func TestAnOfferedResultMayNotRestOnLocalData(t *testing.T) {
+	t.Parallel()
+	localHistory := func(r Read) StorageHalf {
+		switch {
+		case r.Namespace == NamespaceBlocks:
+			return Archived
+		case r.Namespace == NamespaceDomains && r.History:
+			return LocalOnly
+		default:
+			return NotHeld
+		}
+	}
+
+	c := residing(localHistory)
+	plan, ok := Resolve(rcache, c)
+	require.True(t, ok, "the node may read its own database to produce for itself")
+	require.Len(t, plan, 1)
+
+	c.Offered = true
+	_, ok = Resolve(rcache, c)
+	require.False(t, ok, "but it may not offer what rests on bytes nobody can verify")
+}
+
+// The local half is readable, so a plan that stays on this node is free to use
+// it. Refusing it would make the node unable to produce from its own database.
+func TestAPlanThatIsNotOfferedReadsEitherHalf(t *testing.T) {
+	t.Parallel()
+	for _, where := range []StorageHalf{LocalOnly, Archived} {
+		c := residing(func(Read) StorageHalf { return where })
+		plan, ok := Resolve(rcache, c)
+		require.True(t, ok, where.String())
+		require.Empty(t, plan, "already held in "+where.String())
 	}
 }

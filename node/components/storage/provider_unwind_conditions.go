@@ -18,6 +18,7 @@ package storage
 
 import (
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
@@ -25,6 +26,7 @@ import (
 // step boundary and the first record above it belongs to the step below, so the
 // coverage start is the question and the first record is not.
 type historyProbe interface {
+	state.StateHistoryProbe
 	HistoryCoverageStart(kv.Domain) uint64
 }
 
@@ -35,19 +37,14 @@ func unwindConditions(probe historyProbe, lastTxNum uint64) snapshot.Conditions 
 	target := lastTxNum + 1
 	covers := func(d kv.Domain) bool { return probe.HistoryCoverageStart(d) <= target }
 	return snapshot.Conditions{
-		Held: func(r snapshot.Read) bool {
+		Resident: func(r snapshot.Read) snapshot.StorageHalf {
 			switch {
 			case r.Namespace == snapshot.NamespaceBlocks:
-				return true
+				return snapshot.Archived
 			case r.Namespace == snapshot.NamespaceDomains && r.History:
-				for _, d := range kv.StateDomains {
-					if !covers(d) {
-						return false
-					}
-				}
-				return true
+				return stateHistoryResidency(probe, target)
 			default:
-				return false
+				return snapshot.NotHeld
 			}
 		},
 		Obtainable: func(snapshot.Read) bool { return false },
@@ -56,4 +53,18 @@ func unwindConditions(probe historyProbe, lastTxNum uint64) snapshot.Conditions 
 			return err == nil && covers(d)
 		},
 	}
+}
+
+// stateHistoryResidency says which half of storage answers a replay's reads at
+// a past txNum. The coverage start reports the end of the values files when the
+// history lives only in the database, so coverage alone does not say whether
+// anything is behind the range.
+func stateHistoryResidency(probe historyProbe, target uint64) snapshot.StorageHalf {
+	if state.RequireStateHistory(probe, target, target+1) != nil {
+		return snapshot.NotHeld
+	}
+	if target < probe.TxNumsInFiles(state.StateHistoryDomains...) {
+		return snapshot.Archived
+	}
+	return snapshot.LocalOnly
 }

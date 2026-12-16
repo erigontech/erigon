@@ -305,6 +305,23 @@ not sharing the write: a run emits outputs for types that already hold the range
 and those are left as they are — the work would be wasted, and nothing may
 rewrite the bytes of a file another party holds open.
 
+**Storage is local plus archive.** A node's storage has two halves. The archive
+is the files: each carries a name, the name determines its bytes, and what one
+node holds another can verify and fetch. The local half is the database: it
+carries no names, nobody else can supply it, and an unwind over its range leaves
+nothing to recover it but execution. The halves read alike and offer
+differently, so a read answered from the local half satisfies a plan the node
+runs for itself and refuses one whose result it will advertise — an offer the
+node cannot honour from named, verifiable bytes is not an offer. Refusing the
+local half outright would be the opposite mistake: it would stop a node
+producing from its own database.
+
+This is why coverage alone does not answer a history read. A history held only
+in the database reports the end of the values files as its coverage start, so a
+range above that end passes a coverage check with nothing behind it, and a
+history read that finds no record answers from the latest state rather than
+failing. The read has to be refused before the run, not discovered during it.
+
 ## Communicating the validation state
 
 This carries **state, not meaning**. What validated means for a file is specific

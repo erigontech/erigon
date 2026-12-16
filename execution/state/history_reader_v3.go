@@ -93,7 +93,9 @@ func (hr *HistoryReaderV3) TracePrefix() string {
 	return hr.tracePrefix
 }
 
-var stateHistoryDomains = []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain}
+// StateHistoryDomains are the domains a replay of a past range reads: the
+// state the EVM sees, and not every domain the set carries.
+var StateHistoryDomains = []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain}
 
 // StateHistoryStartTxNum returns a conservative lower bound for account, storage
 // and code history. A domain may start later because it had no earlier changes,
@@ -105,7 +107,7 @@ func StateHistoryStartTxNum(ttx kv.TemporalTx) (uint64, error) {
 		return 0, errors.New("state history requires a temporal debug view")
 	}
 	var start uint64
-	for i, domain := range stateHistoryDomains {
+	for i, domain := range StateHistoryDomains {
 		domainStart, err := dbg.HistoryStartFrom(domain)
 		if err != nil {
 			return 0, err
@@ -117,20 +119,29 @@ func StateHistoryStartTxNum(ttx kv.TemporalTx) (uint64, error) {
 	return start, nil
 }
 
+// StateHistoryProbe is what answering whether state history can serve a past
+// read takes: where the history's coverage starts, where its files end, and
+// whether the local database holds a record in the range.
+type StateHistoryProbe interface {
+	HistoryCoverageStart(domain kv.Domain) uint64
+	TxNumsInFiles(domains ...kv.Domain) uint64
+	HistoryRecordedInDB(domain kv.Domain, fromTxNum, toTxNum uint64) (bool, error)
+}
+
 // RequireStateHistory returns an ErrPruned error unless account, storage and
 // code history cover the txNums [fromTxNum, toTxNum). History held only in the
 // DB must show a record in that range: an empty history table reports no start,
 // and a history read then answers from the latest state.
-func RequireStateHistory(dbg kv.TemporalDebugTx, fromTxNum, toTxNum uint64) error {
-	for _, domain := range stateHistoryDomains {
+func RequireStateHistory(dbg StateHistoryProbe, fromTxNum, toTxNum uint64) error {
+	for _, domain := range StateHistoryDomains {
 		if start := dbg.HistoryCoverageStart(domain); fromTxNum < start {
 			return fmt.Errorf("%w: %s history starts at txNum %d, requested %d", ErrPruned, domain, start, fromTxNum)
 		}
 	}
-	if fromTxNum < dbg.TxNumsInFiles(stateHistoryDomains...) {
+	if fromTxNum < dbg.TxNumsInFiles(StateHistoryDomains...) {
 		return nil
 	}
-	for _, domain := range stateHistoryDomains {
+	for _, domain := range StateHistoryDomains {
 		recorded, err := dbg.HistoryRecordedInDB(domain, fromTxNum, toTxNum)
 		if err != nil {
 			return err

@@ -1118,6 +1118,55 @@ theorem every_type_in_the_namespace_is_required
   simp only [namespaceProducible, List.all_eq_false]
   exact ⟨t, hmem, by simp [hno]⟩
 
+/-! ### Storage is local plus archive
+
+    A node's storage has two halves. The archive is the files: each carries a
+    name, the name determines its bytes, and what one node holds another can
+    verify and fetch. The local half is the database: it carries no names and
+    nobody else can supply it, so an unwind over its range leaves nothing to
+    recover it but execution. The halves read alike and offer differently. -/
+
+/-- Which half of storage answers a read, if either. -/
+inductive StorageHalf where
+  | notHeld
+  | localOnly
+  | archived
+  deriving DecidableEq, Repr
+
+/-- Whether a read is already met. An offered result must rest on the archive
+    half throughout, since an offer the node cannot honour from named,
+    verifiable bytes is not an offer. -/
+def satisfies (offered : Bool) (r : StorageHalf) : Bool :=
+  match r with
+  | StorageHalf.archived => true
+  | StorageHalf.localOnly => !offered
+  | StorageHalf.notHeld => false
+
+/-- **An offered plan may not rest on local data.** The same read that answers a
+    plan the node runs for itself refuses one whose result it will advertise. -/
+theorem an_offered_plan_may_not_rest_on_local_data :
+    satisfies true StorageHalf.localOnly = false ∧
+      satisfies false StorageHalf.localOnly = true := by
+  constructor <;> rfl
+
+/-- **A plan that is not offered reads either half.** Refusing the local half
+    outright would stop a node producing from its own database. -/
+theorem a_plan_that_is_not_offered_reads_either_half (r : StorageHalf)
+    (h : r ≠ StorageHalf.notHeld) : satisfies false r = true := by
+  cases r <;> simp_all [satisfies]
+
+/-- **The archive half answers either way.** Being offered narrows which half may
+    answer and nothing else, so a named file is never refused for it. -/
+theorem the_archive_half_answers_whether_offered_or_not (offered : Bool) :
+    satisfies offered StorageHalf.archived = true := by
+  rfl
+
+/-- **Neither half holding it is a fault, not an absence.** A read nothing
+    answers is refused whether or not the result would be offered. -/
+theorem nothing_satisfies_a_read_neither_half_holds (offered : Bool) :
+    satisfies offered StorageHalf.notHeld = false := by
+  rfl
+
 /-! ### A producer that extends its own frontier cannot fill a hole below it
 
     A producer's requirement on its own set is a precondition and not an edge,

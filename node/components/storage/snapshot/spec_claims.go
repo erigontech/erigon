@@ -53,6 +53,7 @@ var _ = traced.Lookup_Readable
 var _ = traced.Lookup_Recourse
 var _ = traced.Lookup_Section
 var _ = traced.Lookup_Source
+var _ = traced.Lookup_StorageHalf
 var _ = traced.Lookup_Window
 var _ = traced.Lookup_Windows
 var _ = traced.Lookup_a_core_document_reads_without_the_extension
@@ -71,6 +72,7 @@ var _ = traced.Lookup_a_naming_read_off_the_name_ignores_residency
 var _ = traced.Lookup_a_node_may_hold_past_what_it_offers
 var _ = traced.Lookup_a_partial_producer_is_refused_for_an_offered_range
 var _ = traced.Lookup_a_partial_producer_may_fill_what_is_only_read
+var _ = traced.Lookup_a_plan_that_is_not_offered_reads_either_half
 var _ = traced.Lookup_a_present_constituent_does_not_make_the_set_held
 var _ = traced.Lookup_a_private_holding_is_an_advertise_horizon_of_zero
 var _ = traced.Lookup_a_producer_without_a_frontier_requirement_reaches_any_range
@@ -85,6 +87,7 @@ var _ = traced.Lookup_accounts
 var _ = traced.Lookup_an_axis_read_off_the_registry_splits_one_tree
 var _ = traced.Lookup_an_extension_in_the_core_document_breaks_the_core_reader
 var _ = traced.Lookup_an_offer_without_a_window_never_lapses
+var _ = traced.Lookup_an_offered_plan_may_not_rest_on_local_data
 var _ = traced.Lookup_an_offered_range_needs_some_whole_producer
 var _ = traced.Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one
 var _ = traced.Lookup_an_undeclared_constituent_is_not_missing
@@ -104,6 +107,7 @@ var _ = traced.Lookup_isVouched
 var _ = traced.Lookup_namespaceProducible
 var _ = traced.Lookup_naming_from_residency_unnames_an_absent_type
 var _ = traced.Lookup_no_policy_accepts_broken_integrity
+var _ = traced.Lookup_nothing_satisfies_a_read_neither_half_holds
 var _ = traced.Lookup_offerStands
 var _ = traced.Lookup_one_window_is_a_legal_disposition
 var _ = traced.Lookup_only_an_optional_namespace_may_be_disabled
@@ -117,7 +121,9 @@ var _ = traced.Lookup_releasing_a_source_strands_what_reads_it
 var _ = traced.Lookup_reproducible
 var _ = traced.Lookup_requiring_a_vouching_refuses_an_unvouched_offer
 var _ = traced.Lookup_runsFor
+var _ = traced.Lookup_satisfies
 var _ = traced.Lookup_sharing_a_run_does_not_share_the_write
+var _ = traced.Lookup_the_archive_half_answers_whether_offered_or_not
 var _ = traced.Lookup_the_layout_is_its_own_axis
 var _ = traced.Lookup_the_namespace_names_the_document
 var _ = traced.Lookup_two_namespaces_do_not_share_a_document
@@ -135,6 +141,9 @@ var _ = (*Inventory).AdvertisesNamespace
 
 // Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
 var _ = Attestation.IsVouched
+
+// Lookup.StorageHalf, Lookup.a_plan_that_is_not_offered_reads_either_half, Lookup.an_offered_plan_may_not_rest_on_local_data, Lookup.nothing_satisfies_a_read_neither_half_holds, Lookup.satisfies, Lookup.the_archive_half_answers_whether_offered_or_not
+var _ = Conditions.satisfies
 
 // Lookup.Core, Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Recourse, Lookup.Section, Lookup.Source, Lookup.Window, Lookup.a_core_document_reads_without_the_extension, Lookup.a_core_namespace_fails_rather_than_narrowing, Lookup.a_cycle_in_one_branch_never_reaches_a_source, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_derived_namespace_cannot_be_produced_past_its_source, Lookup.a_lapse_that_reaches_the_catalogue_answers_absent, Lookup.a_lapsed_window_withdraws_the_supplier_not_the_catalogue, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_namespace_is_always_producible, Lookup.a_source_reached_by_two_paths_still_reaches, Lookup.a_window_stands_exactly_until_its_deadline, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_offer_without_a_window_never_lapses, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.every_source_is_required, Lookup.offerStands, Lookup.only_an_optional_namespace_may_be_disabled, Lookup.producible, Lookup.reachesSource, Lookup.readWith, Lookup.recourse, Lookup.releasing_a_source_strands_what_reads_it, Lookup.reproducible, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
 var _ = Core
@@ -252,3 +261,6 @@ var _ Read
 
 // Lookup.Core, Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Recourse, Lookup.Section, Lookup.Source, Lookup.Window, Lookup.a_core_document_reads_without_the_extension, Lookup.a_core_namespace_fails_rather_than_narrowing, Lookup.a_cycle_in_one_branch_never_reaches_a_source, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_derived_namespace_cannot_be_produced_past_its_source, Lookup.a_lapse_that_reaches_the_catalogue_answers_absent, Lookup.a_lapsed_window_withdraws_the_supplier_not_the_catalogue, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_namespace_is_always_producible, Lookup.a_source_reached_by_two_paths_still_reaches, Lookup.a_window_stands_exactly_until_its_deadline, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_offer_without_a_window_never_lapses, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.every_source_is_required, Lookup.offerStands, Lookup.only_an_optional_namespace_may_be_disabled, Lookup.producible, Lookup.reachesSource, Lookup.readWith, Lookup.recourse, Lookup.releasing_a_source_strands_what_reads_it, Lookup.reproducible, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
 var _ Registration
+
+// Lookup.StorageHalf, Lookup.a_plan_that_is_not_offered_reads_either_half, Lookup.an_offered_plan_may_not_rest_on_local_data, Lookup.nothing_satisfies_a_read_neither_half_holds, Lookup.satisfies, Lookup.the_archive_half_answers_whether_offered_or_not
+var _ StorageHalf

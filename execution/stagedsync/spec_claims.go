@@ -34,6 +34,12 @@ import (
 // The rules claimed here, as the spec declares them.
 var _ = traced.Coordinates_firstStepNotInFiles
 var _ = traced.Coordinates_straddler_sits_above_the_last_fully_covered_step
+var _ = traced.Lookup_StorageHalf
+var _ = traced.Lookup_a_plan_that_is_not_offered_reads_either_half
+var _ = traced.Lookup_an_offered_plan_may_not_rest_on_local_data
+var _ = traced.Lookup_nothing_satisfies_a_read_neither_half_holds
+var _ = traced.Lookup_satisfies
+var _ = traced.Lookup_the_archive_half_answers_whether_offered_or_not
 var _ = traced.Retention_a_bounded_class_keeps_only_its_window
 var _ = traced.Retention_an_archive_keeps_everything
 var _ = traced.Retention_frontierOf
@@ -43,3 +49,6 @@ var _ = firstStepNotInFiles
 
 // Retention.a_bounded_class_keeps_only_its_window, Retention.an_archive_keeps_everything, Retention.frontierOf
 var _ = historyRetireCutoffs
+
+// Lookup.StorageHalf, Lookup.a_plan_that_is_not_offered_reads_either_half, Lookup.an_offered_plan_may_not_rest_on_local_data, Lookup.nothing_satisfies_a_read_neither_half_holds, Lookup.satisfies, Lookup.the_archive_half_answers_whether_offered_or_not
+var _ = requireReplayableRange

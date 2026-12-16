@@ -246,6 +246,47 @@ Base code already flags the weakness: both functions carry
 (has rare events).` A single-key domain is the sparse case that TODO describes,
 so the detection is least reliable exactly where the defect appeared.
 
+### C1b — tighten the read before carrying the answer out
+
+Review of C1 found the declaration too loose to be worth having: it restated, at
+a coarser grain, checks the storage layer already answers exactly, and nothing
+connected the two.
+
+**Storage is local plus archive** (user). The archive is the files: each carries
+a name, the name determines its bytes, and what one node holds another can
+verify and fetch. The local half is the database: no names, nobody else can
+supply it, an unwind over its range deletes it, and only execution puts data
+there. `Held` collapsed both into one boolean, which is three faults at once:
+
+- **Coverage alone does not answer a history read.** `HistoryCoverageStart`
+  reports the end of the *values* files when the history lives only in the
+  database, so a range above that end passes the coverage check with nothing
+  behind it. `RequireStateHistory` already has the second limb — a record in the
+  range — and the condition was not asking for it. A `GetAsOf` whose history
+  seek misses falls through to the latest value, so the replay would have
+  completed and written values for a state it never saw.
+- **An offered result may not rest on the local half.** An offer the node cannot
+  honour from named, verifiable bytes is not an offer, and nobody else can
+  supply the local half in its place. This is the availability rule stated where
+  the plan is made rather than only in D3.
+- **The read over-demanded.** It required every state domain including the
+  commitment, where a replay reads accounts, storage and code. The storage layer
+  knows which, so the condition asks it rather than listing them.
+
+**The producer did not check what it declared.** `RequireStateHistory` has two
+call sites in the parallel executor and had none on the backfill path, so the
+range C1 wired could be re-executed with no history behind it. Measured: a range
+with no state history ran for the full 90s test bound and failed with `nil block
+23`, naming the missing block rather than the missing history. With the gate it
+is refused in 0.02s. That had been true since before this work; C1 gave it a
+production caller and so exposed it.
+
+Done: `StorageHalf` (not held / local only / archived) with `Conditions.satisfies`
+closing an offered plan to the local half; `stateHistoryResidency` deriving both
+halves from `RequireStateHistory` and `TxNumsInFiles`; `requireReplayableRange`
+gating `ProduceCustomTraceRange`; `StateHistoryProbe` narrowed from
+`kv.TemporalDebugTx` to the three methods the question needs.
+
 ### C2 — wipe and disable
 
 When an optional namespace cannot be produced or obtained over the invalidated
@@ -317,6 +358,13 @@ now, and unpickable later if they start fused.
   separately.** A3's declaration carries that distinction in `NeedsOwnHistory`
   and no rule says it. The other two producer rules are now written and claimed:
   coverage (`coverageAdmits`) in B1 and run sharing (`runsFor`, `writes`) in B2.
+
+- **A read names its range.** `Read` names a source and a form; the range it is
+  wanted over lives in whatever closure built the `Conditions`, so the same
+  declaration means different things per caller. The conditions are built per
+  unwind today, which keeps it honest, but nothing enforces that. Carrying the
+  range on the read changes the `shareRuns` key and the Lean `Read`, so it is
+  named here rather than done.
 
 - **Nameability of a produced file.** Whether a regenerated or remapped file may
   be advertised and attested under the name it reconstructs. Evolving
