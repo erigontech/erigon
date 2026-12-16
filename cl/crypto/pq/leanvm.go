@@ -19,23 +19,19 @@
 package pq
 
 import (
-	"encoding/binary"
 	"fmt"
 
 	leanpq "leanvm.org/go"
 )
 
-func XMSSVerify(publicKey [XMSSPublicKeySize]byte, leafIndex uint64, message [32]byte, signature []byte) error {
+func XMSSVerify(publicKey [XMSSPublicKeySize]byte, message [MessageSize]byte, signature []byte) error {
 	if len(signature) != XMSSSignatureSize {
 		return fmt.Errorf("pq: XMSS signature length is %d, want %d", len(signature), XMSSSignatureSize)
-	}
-	if got := uint64(binary.LittleEndian.Uint32(signature)); got != leafIndex {
-		return fmt.Errorf("pq: XMSS signature leaf index is %d, want %d", got, leafIndex)
 	}
 	return leanpq.XmssVerify(publicKey, message, leanpq.XmssSignature(signature))
 }
 
-func VRFVerify(root [32]byte, slot uint64, proof []byte) error {
+func VRFVerify(root [VRFRootSize]byte, slot uint64, proof []byte) error {
 	if len(proof) != VRFProofSize {
 		return fmt.Errorf("pq: VRF proof length is %d, want %d", len(proof), VRFProofSize)
 	}

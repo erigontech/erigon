@@ -18,11 +18,11 @@
 
 package pq
 
-func XMSSVerify(publicKey [XMSSPublicKeySize]byte, leafIndex uint64, message [32]byte, signature []byte) error {
+func XMSSVerify(publicKey [XMSSPublicKeySize]byte, message [MessageSize]byte, signature []byte) error {
 	return ErrUnavailable
 }
 
-func VRFVerify(root [32]byte, slot uint64, proof []byte) error {
+func VRFVerify(root [VRFRootSize]byte, slot uint64, proof []byte) error {
 	return ErrUnavailable
 }
 

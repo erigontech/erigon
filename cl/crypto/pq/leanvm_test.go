@@ -28,12 +28,12 @@ import (
 )
 
 func TestProtocolVersion(t *testing.T) {
-	require.Equal(t, uint32(1), leanpq.ProtocolVersion())
+	require.Equal(t, uint32(9), leanpq.ProtocolVersion())
 }
 
-func signXMSS(t *testing.T, seed byte, message [32]byte, leaf uint32) ([32]byte, leanpq.XmssSignature) {
+func signXMSS(t *testing.T, seed byte, message [MessageSize]byte, leaf uint32) ([XMSSPublicKeySize]byte, leanpq.XmssSignature) {
 	t.Helper()
-	key, err := leanpq.XmssSecretKeyFromSeed([32]byte{seed})
+	key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{seed}, leaf, leaf)
 	require.NoError(t, err)
 	defer key.Close()
 	publicKey, err := key.PublicKey()
@@ -45,40 +45,47 @@ func signXMSS(t *testing.T, seed byte, message [32]byte, leaf uint32) ([32]byte,
 
 func TestXMSSVerify(t *testing.T) {
 	const leaf = 0x01020304
-	message := [32]byte{42}
-	publicKey, sig := signXMSS(t, 1, message, leaf)
-	require.NoError(t, XMSSVerify(publicKey, leaf, message, sig[:]))
+	message := [MessageSize]byte{42}
+	key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{1}, leaf, leaf+1)
+	require.NoError(t, err)
+	defer key.Close()
+	publicKey, err := key.PublicKey()
+	require.NoError(t, err)
+	for _, l := range []uint32{leaf, leaf + 1} {
+		sig, err := key.Sign(message, l)
+		require.NoError(t, err)
+		require.NoError(t, XMSSVerify(publicKey, message, sig[:]))
+	}
 }
 
 func TestXMSSRejects(t *testing.T) {
-	const leaf = 7
-	message := [32]byte{42}
-	publicKey, sig := signXMSS(t, 1, message, leaf)
+	message := [MessageSize]byte{42}
+	publicKey, sig := signXMSS(t, 1, message, 7)
 	otherKey := publicKey
 	otherKey[0] ^= 1
+	otherLeaf := sig
+	otherLeaf[0] ^= 1
 
 	for _, tc := range []struct {
 		name      string
 		publicKey [XMSSPublicKeySize]byte
-		leaf      uint64
-		message   [32]byte
+		message   [MessageSize]byte
 		signature []byte
 	}{
-		{"wrong message", publicKey, leaf, [32]byte{43}, sig[:]},
-		{"wrong public key", otherKey, leaf, message, sig[:]},
-		{"wrong leaf", publicKey, leaf + 1, message, sig[:]},
-		{"leaf exceeds uint32", publicKey, 1<<32 + leaf, message, sig[:]},
-		{"short signature", publicKey, leaf, message, sig[:len(sig)-1]},
-		{"long signature", publicKey, leaf, message, append(sig[:], 0)},
+		{"wrong message", publicKey, [MessageSize]byte{43}, sig[:]},
+		{"wrong public key", otherKey, message, sig[:]},
+		{"changed leaf index", publicKey, message, otherLeaf[:]},
+		{"short signature", publicKey, message, sig[:len(sig)-1]},
+		{"long signature", publicKey, message, append(sig[:], 0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Error(t, XMSSVerify(tc.publicKey, tc.leaf, tc.message, tc.signature))
+			require.Error(t, XMSSVerify(tc.publicKey, tc.message, tc.signature))
 		})
 	}
 }
 
 func TestVRFVerify(t *testing.T) {
-	key, err := leanpq.VrfKeyFromSeed([32]byte{2}, 0, 4)
+	key, err := leanpq.VrfKeyFromSeedPruned([32]byte{2}, 0, 4)
 	require.NoError(t, err)
 	defer key.Close()
 
@@ -99,17 +106,17 @@ func TestVRFVerify(t *testing.T) {
 func TestVRFVerifySpecVector(t *testing.T) {
 	proof := make([]byte, VRFProofSize)
 	for i := range proof {
-		proof[i] = byte(i/32 + 1)
+		proof[i] = byte(i/VRFRootSize + 1)
 	}
-	rootBytes, err := hex.DecodeString("ab1d9d1d54034bb8c10e1a0700f82d85121ffc0348e85e05e779ec2eeeae1420")
+	rootBytes, err := hex.DecodeString("bd7df4a4bc473e5b811ecadeaa4dd615394328f8f3690125265f82bd35a1961d08a1b8bec49ad510")
 	require.NoError(t, err)
-	root := [32]byte(rootBytes)
+	root := [VRFRootSize]byte(rootBytes)
 	require.NoError(t, VRFVerify(root, 0x2AAAAAAB, proof))
 	require.Error(t, VRFVerify(root, 0x2AAAAAAA, proof))
 }
 
 func TestAggregateVerify(t *testing.T) {
-	messages := [][32]byte{{1}, {2}, {3}}
+	messages := [][MessageSize]byte{{1}, {2}, {3}}
 	signed := make([]leanpq.XmssSignedMessage, len(messages))
 	claims := make([]Claim, len(messages))
 	for i, message := range messages {
@@ -147,7 +154,7 @@ func TestAggregateVerify(t *testing.T) {
 	})
 	t.Run("extra claim", func(t *testing.T) {
 		seed := byte(len(messages) + 1)
-		message := [32]byte{seed}
+		message := [MessageSize]byte{seed}
 		publicKey, _ := signXMSS(t, seed, message, 0)
 		extra := Claim{PublicKey: publicKey, Message: message}
 		require.Error(t, AggregateVerify(slices.Concat(claims, []Claim{extra}), proof))

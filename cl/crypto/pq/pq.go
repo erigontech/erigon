@@ -19,9 +19,11 @@ package pq
 import "errors"
 
 const (
-	XMSSSignatureSize = 2404
-	XMSSPublicKeySize = 32
-	VRFProofSize      = 1024
+	XMSSSignatureSize = 2264
+	XMSSPublicKeySize = 40
+	MessageSize       = 40
+	VRFRootSize       = 40
+	VRFProofSize      = 1320
 	MaxSTARKProofSize = 1 << 20
 )
 
@@ -29,5 +31,5 @@ var ErrUnavailable = errors.New("pq: leanVM unavailable")
 
 type Claim struct {
 	PublicKey [XMSSPublicKeySize]byte
-	Message   [32]byte
+	Message   [MessageSize]byte
 }

@@ -2,5 +2,5 @@ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWD
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
 go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
-leanvm.org/go v0.19.2 h1:e62ov4IW8cRUP5cCsr4arR9S2X3e3zCdj3jZ/7Ff720=
-leanvm.org/go v0.19.2/go.mod h1:jHkH9qsDIPGA+F8gCcBlzOdsOlENseHK1mCUL61tsCU=
+leanvm.org/go v0.24.0 h1:jYlfQzt5Mp4q12wK8R8M9uMS4mAFsSGnSXhEf8WVUPE=
+leanvm.org/go v0.24.0/go.mod h1:jHkH9qsDIPGA+F8gCcBlzOdsOlENseHK1mCUL61tsCU=
