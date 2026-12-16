@@ -291,7 +291,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 	const initialCycle = true
 	pruner := *pe
 	pruner.sync = pe.sync.PruneCopy()
-	prune := func(tx kv.RwTx) error {
+	prune := func(ctx context.Context, tx kv.RwTx) error {
 		_, err := pruner.pruneStages(ctx, tx, initialCycle, 0)
 		return err
 	}
@@ -385,7 +385,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			if writer != nil {
 				return nil
 			}
-			return prune(rwtx)
+			return prune(ctx, rwtx)
 		},
 		CommitCycle: func(ctx context.Context, hasMore bool, sd *execctx.SharedDomains) (kv.TemporalRwTx, *execctx.SharedDomains, error) {
 			commit := func(tx kv.TemporalRwTx) error {

@@ -26,7 +26,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/stagedsync"
@@ -158,15 +160,15 @@ func TestStartupKeepsCommittedBatchesWhenABatchFails(t *testing.T) {
 	require.Equal(t, []uint64{1}, o.pendingChanges())
 }
 
-func TestStartupDropsTheBatchWhenPruneFails(t *testing.T) {
-	pruneErr := errors.New("prune failed")
+func TestStartupDropsTheBatchWhenItsWriteTxFailsToOpen(t *testing.T) {
+	openErr := errors.New("write tx failed to open")
 	o := newOverlapTest(t, 5, func(o *overlapTest, batch uint64) error {
 		if batch == 2 {
-			o.db.gate <- pruneErr
+			o.db.gate <- openErr
 		}
 		return nil
 	})
-	require.ErrorIs(t, o.run(), pruneErr)
+	require.ErrorIs(t, o.run(), openErr)
 	require.Equal(t, uint64(1), o.committedBatch(t))
 	require.Equal(t, []uint64{1}, o.pendingChanges())
 }
@@ -212,5 +214,54 @@ func TestStartupDropsTheNextBatchWhenACommitFails(t *testing.T) {
 		require.ErrorIs(t, o.run(), commitErr)
 		require.Equal(t, uint64(1), o.committedBatch(t))
 		require.Equal(t, []uint64{1}, o.pendingChanges())
+	}
+}
+
+func stageProgress(t *testing.T, db kv.RoDB, stage stages.SyncStage) (progress uint64) {
+	t.Helper()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) (err error) {
+		progress, err = stages.GetStageProgress(tx, stage)
+		return err
+	}))
+	return progress
+}
+
+func TestStartupBatchWriterDropsPruneAndBatchWhenPruneFails(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	pruneErr := errors.New("prune failed")
+	w := startBatchWriter(t.Context(), db, func(_ context.Context, tx kv.RwTx) error {
+		require.NoError(t, stages.SaveStageProgress(tx, stages.Execution, 1))
+		return pruneErr
+	})
+	defer w.stop()
+	w.commit(func(tx kv.TemporalRwTx) error {
+		if err := stages.SaveStageProgress(tx, stages.Finish, 1); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}, false)
+	require.ErrorIs(t, w.wait(), pruneErr)
+	require.Zero(t, stageProgress(t, db, stages.Execution), "prune changes must not be durable")
+	require.Zero(t, stageProgress(t, db, stages.Finish), "the batch must not be durable")
+}
+
+func TestStartupBatchWriterStopCancelsPrune(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	pruning := make(chan struct{})
+	w := startBatchWriter(t.Context(), db, func(ctx context.Context, _ kv.RwTx) error {
+		close(pruning)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	<-pruning
+	stopped := make(chan struct{})
+	go func() {
+		w.stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "stop waits for prune to finish")
 	}
 }

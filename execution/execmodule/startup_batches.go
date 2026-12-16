@@ -31,6 +31,7 @@ var errBatchWriterStopped = errors.New("startup batch writer stopped")
 type batchWriter struct {
 	batches chan batchCommit // closed when no batch follows
 	done    chan error       // one result per batch; closed when the writer stops
+	cancel  context.CancelFunc
 }
 
 type batchCommit struct {
@@ -38,13 +39,14 @@ type batchCommit struct {
 	more   bool                        // another batch follows
 }
 
-func startBatchWriter(ctx context.Context, db kv.TemporalRwDB, prune func(kv.RwTx) error) *batchWriter {
-	w := &batchWriter{batches: make(chan batchCommit, 1), done: make(chan error, 1)}
+func startBatchWriter(ctx context.Context, db kv.TemporalRwDB, prune func(context.Context, kv.RwTx) error) *batchWriter {
+	pruneCtx, cancel := context.WithCancel(ctx)
+	w := &batchWriter{batches: make(chan batchCommit, 1), done: make(chan error, 1), cancel: cancel}
 	go func() {
 		defer close(w.done)
 		for more := true; more; {
 			var err error
-			if more, err = w.write(ctx, db, prune); err != nil {
+			if more, err = w.write(ctx, pruneCtx, db, prune); err != nil {
 				w.done <- err
 				return
 			}
@@ -54,13 +56,14 @@ func startBatchWriter(ctx context.Context, db kv.TemporalRwDB, prune func(kv.RwT
 }
 
 // write prunes in a new write tx, then commits the next batch in it. It reports whether another batch follows.
-func (w *batchWriter) write(ctx context.Context, db kv.TemporalRwDB, prune func(kv.RwTx) error) (more bool, err error) {
+// The tx uses ctx and not pruneCtx: the tx's range reads check its context, and stop must not fail a handed-over commit.
+func (w *batchWriter) write(ctx, pruneCtx context.Context, db kv.TemporalRwDB, prune func(context.Context, kv.RwTx) error) (more bool, err error) {
 	tx, err := db.BeginTemporalRw(ctx) //nolint:gocritic
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
-	if err := prune(tx); err != nil {
+	if err := prune(pruneCtx, tx); err != nil {
 		return false, err
 	}
 	b, ok := <-w.batches
@@ -86,8 +89,10 @@ func (w *batchWriter) wait() error {
 	return errBatchWriterStopped
 }
 
-// stop rolls back the write tx of a batch that was not handed over and waits for the writer to exit.
+// stop cancels a prune in progress, rolls back the write tx of a batch that was not handed over and waits for the
+// writer to exit. A batch already handed over still commits.
 func (w *batchWriter) stop() {
+	w.cancel()
 	close(w.batches)
 	for range w.done {
 	}
