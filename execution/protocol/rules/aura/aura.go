@@ -17,14 +17,11 @@
 package aura
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"math/big"
-	"slices"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,7 +48,7 @@ import (
 
 var DEBUG_LOG_FROM = uint64(dbg.EnvInt("AURA_DEBUG_FROM", 999_999_999))
 
-var errNoEpochData = errors.New("no AuRa epoch data: the node did not execute the AuRa blocks")
+var errNestedMulti = errors.New("AuRa simulation does not support a multi validator set inside another")
 
 /*
 Not implemented features from OS:
@@ -258,9 +255,10 @@ type AuRa struct {
 	db        kv.RwDB
 
 	history ChainHistory // set on simulation copies only
+	base    uint64       // the block a simulation copy builds on
 }
 
-// ChainHistory reads the canonical chain up to a simulation's base, to check the stored epoch rows against it.
+// ChainHistory reads the canonical chain up to a simulation's base, to rebuild its epochs.
 type ChainHistory struct {
 	// Logs returns the logs of contract with topic in blocks from through to.
 	Logs func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error)
@@ -359,16 +357,16 @@ func NewRo(spec *chain.AuRaConfig, db kv.RoDB) (*AuRa, error) {
 }
 
 // ForSimulation returns a copy of the engine for one chain simulated on the block base, with its own finality state
-// and epoch writes kept in memory. The copy shares the database, so it must not be closed. It checks the stored epoch
-// rows against history.
+// and epochs kept in memory, which it rebuilds from history. The copy shares the database, so it must not be closed.
 func (c *AuRa) ForSimulation(base uint64, history ChainHistory) rules.Engine {
 	sim := &AuRa{
-		e:            c.e.withMemoryWrites(base),
+		e:            newMemoryEpochReader(),
 		step:         PermissionedStep{inner: c.step.inner},
 		cfg:          c.cfg,
 		EpochManager: NewEpochManager(),
 		db:           c.db,
 		history:      history,
+		base:         base,
 	}
 	sim.certifier.Store(c.certifier.Load())
 	return sim
@@ -726,11 +724,10 @@ func (c *AuRa) Initialize(config *chain.Config, chain rules.ChainHeaderReader, h
 		}
 	}
 
-	// A simulation copy can run on a node that took the AuRa blocks from snapshots and so has no epoch data, or whose
-	// rows RPC calls wrote. Without the right rows it cannot tell when the validator set changes, so it checks them
-	// before building on its base and fails instead of guessing.
-	if c.e.epochs != nil && blockNum-1 == c.e.base {
-		if err := c.checkEpochHistory(chain, header.ParentHash, blockNum-1); err != nil {
+	// A simulation copy does not use the node's epoch rows, which a node that took the AuRa blocks from snapshots does
+	// not have, and which RPC calls or other branches can write. It rebuilds them from history before its first block.
+	if c.e.epochs != nil && blockNum-1 == c.base {
+		if err := c.replayEpochs(chain, header.ParentHash, c.base); err != nil {
 			return err
 		}
 	}
@@ -759,109 +756,82 @@ func (c *AuRa) Initialize(config *chain.Config, chain rules.ChainHeaderReader, h
 	return nil
 }
 
-// checkEpochHistory checks the stored epoch rows up to parent against the chain. An RPC call that runs a block's
-// finalization on the node's engine, as the witness endpoints do, stores rows by what it finds in a store that may
-// miss others, so the rows can miss a change or hold a transition at a block that is not one.
-func (c *AuRa) checkEpochHistory(chain rules.ChainHeaderReader, parentHash common.Hash, parent uint64) error {
-	changes, events, err := c.changesBetween(chain, 1, parent)
-	if err != nil {
-		return err
-	}
-	newest, hash, proof, err := c.e.FindBeforeOrEqualNumber(parent)
-	if err != nil {
-		return err
-	}
-	var epoch EpochTransitionProof
-	if rlp.DecodeBytes(proof, &epoch) != nil {
-		return errNoEpochData
-	}
-	// Each epoch is stored by the first block that finalizes a change after the epoch before it, and its signal is that
-	// change, as isEpochEnd takes the oldest finalized pending epoch. Each row checked is the one the engine finds for
-	// the blocks after it, as a number can also hold rows of other branches.
-	for transition := newest; transition > 0; {
-		previous, previousHash, previousProof, err := c.e.FindBeforeOrEqualNumber(transition - 1)
-		if err != nil {
-			return err
-		}
-		var previousEpoch EpochTransitionProof
-		next := sort.Search(len(changes), func(i int) bool { return changes[i] > previous })
-		before, at := chain.GetHeaderByNumber(transition-1), chain.GetHeaderByNumber(transition)
-		if rlp.DecodeBytes(previousProof, &previousEpoch) != nil || next == len(changes) ||
-			changes[next] != epoch.SignalNumber || before == nil || at == nil || hash != at.Hash() ||
-			!c.sameSet(epoch.SignalNumber, epoch.SetProof, events) {
-			return errNoEpochData
-		}
-		// The engine reads the epoch's validator set when it finalizes the block after the epoch's.
-		call := c.history.SystemCall(previous + 1)
-		finalizedBefore, okBefore := c.finalizedUpTo(chain, before.Hash(), before.Hash(), transition-1, call)
-		finalizedAt, okAt := c.finalizedUpTo(chain, before.Hash(), at.Hash(), transition, call)
-		if !okBefore || !okAt || finalizedBefore >= epoch.SignalNumber || finalizedAt < epoch.SignalNumber {
-			return errNoEpochData
-		}
-		transition, hash, epoch = previous, previousHash, previousEpoch
-	}
-	if !c.sameSet(0, epoch.SetProof, events) {
-		return errNoEpochData
-	}
-	// After the newest epoch, a finalized change would have stored a newer one, and one that is not needs its pending
-	// epoch, for the simulated blocks to finalize it.
-	pending := changes[sort.Search(len(changes), func(i int) bool { return changes[i] > newest }):]
-	if len(pending) == 0 {
+// replayEpochs stores in memory the epochs and pending epochs the engine stores up to the block base, from the chain's
+// history only, and loads the validator set the engine uses after base.
+func (c *AuRa) replayEpochs(chain rules.ChainHeaderReader, baseHash common.Hash, base uint64) error {
+	if base == 0 {
 		return nil
 	}
-	// Like the epochs above, the validator set comes from the chain's history, not from the simulated block's state.
-	finalized, ok := c.finalizedUpTo(chain, parentHash, parentHash, parent, c.history.SystemCall(newest+1))
-	if !ok {
-		return errNoEpochData
+	first := chain.GetHeaderByNumber(1)
+	if first == nil {
+		return rules.ErrUnknownAncestor
 	}
-	for _, change := range pending {
+	genesis, err := c.GenesisEpochData(first, nil)
+	if err != nil {
+		return err
+	}
+	if err := c.e.PutEpoch(first.ParentHash, 0, genesis); err != nil {
+		return err
+	}
+	changes, err := c.changesBetween(1, base)
+	if err != nil {
+		return err
+	}
+	epoch := uint64(0)
+	for _, change := range common.SortedKeys(changes) {
 		header := chain.GetHeaderByNumber(change)
-		if header == nil || change <= finalized {
-			return errNoEpochData
+		if header == nil {
+			return rules.ErrUnknownAncestor
 		}
-		pending, err := c.e.GetPendingEpoch(header.Hash(), change)
+		pending, err := c.cfg.Validators.signalEpochEnd(false, header, changes[change])
 		if err != nil {
 			return err
 		}
-		if pending == nil || !c.sameSet(change, pending, events) {
-			return errNoEpochData
+		// A change up to the newest epoch's block is never finalized: finality restarts after that block.
+		if pending == nil || change <= epoch {
+			continue
 		}
+		if err := c.e.PutPendingEpoch(header.Hash(), change, pending); err != nil {
+			return err
+		}
+		// Each walk starts from the chain, as the engine does after a restart, so a window that a signer outside the
+		// set cut short does not carry over to the next change.
+		epochs := NewEpochManager()
+		for n := change; n <= base; n++ {
+			if header = chain.GetHeaderByNumber(n); header == nil {
+				return rules.ErrUnknownAncestor
+			}
+			// The engine reads an epoch's validator set when it finalizes the block after the epoch's.
+			finalized := buildFinality(epochs, chain, c.e, c.cfg.Validators, header, c.history.SystemCall(epoch+1))
+			proof, err := isEpochEnd(chain, c.e, finalized, header)
+			if err != nil {
+				return err
+			}
+			if proof != nil {
+				if err := c.e.PutEpoch(header.Hash(), n, proof); err != nil {
+					return err
+				}
+				epoch = n
+				break
+			}
+		}
+	}
+	// An epoch at base has its set read by the first simulated block, as the engine reads it in the block after.
+	if epoch < base {
+		c.EpochManager.zoomToAfter(chain, c.e, c.cfg.Validators, baseHash, c.history.SystemCall(epoch+1))
 	}
 	return nil
 }
 
-// finalizedUpTo returns the newest block that the blocks up to head finalize, under the validator set of the epoch the
-// block epochOf is in. A block whose signer the set does not know counts for nothing: the engine finalizes nothing
-// while such a block is in its window, so no block it finalized is newer than the one returned.
-func (c *AuRa) finalizedUpTo(chain rules.ChainHeaderReader, epochOf, headHash common.Hash, head uint64, syscall rules.SystemCall) (uint64, bool) {
-	epochs := NewEpochManager()
-	finality, _, ok := epochs.zoomToAfter(chain, c.e, c.cfg.Validators, epochOf, syscall)
-	signers := headerSigners(chain)
-	known := func(hash common.Hash) ([]common.Address, common.Hash, common.Hash, uint64, bool) {
-		addresses, hash, parentHash, number, ok := signers(hash)
-		return slices.DeleteFunc(addresses, func(signer common.Address) bool { return !finality.hasSigner(signer) }), hash, parentHash, number, ok
-	}
-	if !ok || finality.buildAncestrySubChain(known, headHash, epochs.epochTransitionHash) != nil {
-		return 0, false
-	}
-	// The walk keeps the blocks after the newest finalized one.
-	if oldest := finality.headers.Front(); oldest != nil {
-		return oldest.number - 1, true
-	}
-	return head, true
-}
-
-// changesBetween returns the blocks from through to that signal a validator set change, found without the epoch rows:
-// the first block of a contract set, and the blocks with a change event of the contract set they are in. Like
-// signalEpochEnd, a block is in the set that starts at the block after it at the latest. For the blocks with an event,
-// it also returns the change event the engine takes the new set from.
-func (c *AuRa) changesBetween(chain rules.ChainHeaderReader, from, to uint64) ([]uint64, map[uint64]*types.Log, error) {
+// changesBetween returns the blocks from through to that can signal a validator set change, each with the change events
+// of the contract set it is in as its receipts: the first block of a contract set, and the blocks with such an event.
+// Like signalEpochEnd, a block is in the set that starts at the block after it at the latest.
+func (c *AuRa) changesBetween(from, to uint64) (map[uint64]types.Receipts, error) {
 	sets := []MultiItem{{set: c.cfg.Validators}}
 	if multi, ok := c.cfg.Validators.(*Multi); ok {
 		sets = multi.sorted
 	}
-	var changes []uint64
-	events := map[uint64]*types.Log{}
+	changes := map[uint64]types.Receipts{}
 	for i, item := range sets {
 		first, last := max(item.num, 1)-1, uint64(math.MaxUint64)
 		if i+1 < len(sets) {
@@ -870,69 +840,32 @@ func (c *AuRa) changesBetween(chain rules.ChainHeaderReader, from, to uint64) ([
 			}
 			last = sets[i+1].num - 2
 		}
-		contract, ok := contractAddress(item.set)
 		first, last = max(first, from), min(last, to)
+		// A multi set inside another is not read here, so the changes of its sets are unknown.
+		if _, nested := item.set.(*Multi); nested && first <= last {
+			return nil, errNestedMulti
+		}
+		contract, ok := contractAddress(item.set)
 		if !ok || first > last {
 			continue
 		}
 		logs, err := c.history.Logs(contract, EVENT_NAME_HASH, first, last)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		receipts := map[uint64]types.Receipts{}
 		for _, l := range logs {
 			number := uint64(l.BlockNumber)
-			if r := receipts[number]; len(r) > 0 && r[len(r)-1].TransactionIndex == uint(l.TxIndex) {
+			if r := changes[number]; len(r) > 0 && r[len(r)-1].TransactionIndex == uint(l.TxIndex) {
 				r[len(r)-1].Logs = append(r[len(r)-1].Logs, l)
 			} else {
-				receipts[number] = append(r, &types.Receipt{TransactionIndex: uint(l.TxIndex), Logs: types.Logs{l}})
+				changes[number] = append(r, &types.Receipt{TransactionIndex: uint(l.TxIndex), Logs: types.Logs{l}})
 			}
 		}
-		// Like extractFromEvent, an event counts only with the parent hash of its block as its topic.
-		for number, r := range receipts {
-			header := chain.GetHeaderByNumber(number)
-			if header == nil {
-				return nil, nil, errNoEpochData
-			}
-			event := changeEvent(header, r, contract)
-			if event == nil {
-				continue
-			}
-			changes = append(changes, number)
-			events[number] = event
-		}
-		if item.num > 0 && first <= item.num && item.num <= last {
-			changes = append(changes, item.num)
+		if _, ok := changes[item.num]; !ok && item.num > 0 && first <= item.num && item.num <= last {
+			changes[item.num] = nil
 		}
 	}
-	slices.Sort(changes)
-	return slices.Compact(changes), events, nil
-}
-
-// sameSet reports whether a stored proof of the change at number is one epochSet can read, and for a change event,
-// whether it holds the event the chain has. epochSet reads the first block of a contract set as a FirstValidatorSetProof
-// and a change event as the block's receipts, which a store can hold in another form, and takes the first event of the
-// last receipt that has one, so the form decides the set. A proof it cannot read panics there.
-func (c *AuRa) sameSet(number uint64, proof []byte, events map[uint64]*types.Log) bool {
-	set, first := c.cfg.Validators, number == 0
-	if multi, ok := set.(*Multi); ok {
-		var start uint64
-		start, set = multi.correctSetByNumber(number)
-		first = start == number
-	}
-	contract, ok := contractAddress(set)
-	if !ok {
-		return true
-	}
-	if first {
-		return rlp.DecodeBytes(proof, new(FirstValidatorSetProof)) == nil
-	}
-	var p ValidatorSetProof
-	if rlp.DecodeBytes(proof, &p) != nil {
-		return false
-	}
-	got, want := changeEvent(p.Header, p.Receipts, contract), events[number]
-	return got != nil && want != nil && bytes.Equal(got.Data, want.Data)
+	return changes, nil
 }
 
 func (c *AuRa) applyRewards(header *types.Header, state *state.TransactionState, syscall rules.SystemCall) error {
@@ -1003,7 +936,13 @@ func buildFinality(e *EpochManager, chain rules.ChainHeaderReader, er *NonTransa
 		return []unAssembledHeader{}
 	}
 	if e.finalityChecker.lastPushed == nil || *e.finalityChecker.lastPushed != header.ParentHash {
-		if err := e.finalityChecker.buildAncestrySubChain(headerSigners(chain), header.ParentHash, e.epochTransitionHash); err != nil {
+		if err := e.finalityChecker.buildAncestrySubChain(func(hash common.Hash) ([]common.Address, common.Hash, common.Hash, uint64, bool) {
+			h := chain.GetHeaderByHash(hash)
+			if h == nil {
+				return nil, common.Hash{}, common.Hash{}, 0, false
+			}
+			return []common.Address{h.Coinbase}, h.Hash(), h.ParentHash, h.Number.Uint64(), true
+		}, header.ParentHash, e.epochTransitionHash); err != nil {
 			//log.Warn("[aura] buildAncestrySubChain", "err", err)
 			return []unAssembledHeader{}
 		}
@@ -1015,17 +954,6 @@ func buildFinality(e *EpochManager, chain rules.ChainHeaderReader, er *NonTransa
 		return []unAssembledHeader{}
 	}
 	return res
-}
-
-// headerSigners returns a lookup of a block's signers, hash, parent hash and number for the finality walk.
-func headerSigners(chain rules.ChainHeaderReader) func(hash common.Hash) ([]common.Address, common.Hash, common.Hash, uint64, bool) {
-	return func(hash common.Hash) ([]common.Address, common.Hash, common.Hash, uint64, bool) {
-		h := chain.GetHeaderByHash(hash)
-		if h == nil {
-			return nil, common.Hash{}, common.Hash{}, 0, false
-		}
-		return []common.Address{h.Coinbase}, h.Hash(), h.ParentHash, h.Number.Uint64(), true
-	}
 }
 
 func isEpochEnd(chain rules.ChainHeaderReader, e *NonTransactionalEpochReader, finalized []unAssembledHeader, header *types.Header) ([]byte, error) {

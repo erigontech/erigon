@@ -616,14 +616,58 @@ func (s *ValidatorSafeContract) extractFromEvent(header *types.Header, receipts 
 		fmt.Printf("extractFromEvent111: %d,%d\n", header.Number.Uint64(), len(receipts))
 	}
 
-	// Only the last change in a block has any effect.
-	if l := changeEvent(header, receipts, s.contractAddress); l != nil {
-		contract := bind.NewBoundContract(l.Address, s.abi, nil, nil, nil)
-		event := new(auraabi.ValidatorSetInitiateChange)
-		if err := contract.UnpackLog(event, "InitiateChange", *l); err != nil {
-			panic(err)
+	// iterate in reverse because only the _last_ change in a given
+	// block actually has any effect.
+	// the contract should only increment the nonce once.
+	for _, receipt := range slices.Backward(receipts) {
+		logs := receipt.Logs
+		/*
+			TODO: skipped next bloom check (is it required?)
+					expectedBloom := expected_bloom(&self, header: &Header) -> Bloom {
+				        let topics = vec![*EVENT_NAME_HASH, *header.parent_hash()];
+
+				        debug!(target: "engine", "Expected topics for header {}: {:?}",
+							header.hash(), topics);
+
+				        LogEntry {
+				            address: self.contract_address,
+				            topics: topics,
+				            data: Vec::new(), // irrelevant for bloom.
+				        }
+				        .bloom()
+				    }
+					if !r.log_bloom.contains_bloom(&bloom){
+						continue
+					}
+		*/
+		for i := range logs {
+			l := logs[i]
+			if header.Number.Uint64() >= DEBUG_LOG_FROM {
+				fmt.Printf("extractFromEvent3: %d\n", header.Number.Uint64())
+			}
+			if len(l.Topics) != 2 {
+				continue
+			}
+			found := l.Address == s.contractAddress && l.Topics[0] == EVENT_NAME_HASH && l.Topics[1] == header.ParentHash
+			if !found {
+				if header.Number.Uint64() >= DEBUG_LOG_FROM {
+					fmt.Printf("extractFromEvent4: %d\n", header.Number.Uint64())
+				}
+				continue
+			}
+
+			contract := bind.NewBoundContract(l.Address, s.abi, nil, nil, nil)
+			event := new(auraabi.ValidatorSetInitiateChange)
+			if err := contract.UnpackLog(event, "InitiateChange", *l); err != nil {
+				panic(err)
+			}
+			if header.Number.Uint64() >= DEBUG_LOG_FROM {
+				fmt.Printf("extractFromEvent5: %d\n", header.Number.Uint64())
+			}
+
+			// only one last log is taken into account
+			return NewSimpleList(event.NewSet), true
 		}
-		return NewSimpleList(event.NewSet), true
 	}
 	/*
 					  let check_log = |log: &LogEntry| {
@@ -657,19 +701,6 @@ func (s *ValidatorSafeContract) extractFromEvent(header *types.Header, receipts 
 		        })
 	*/
 	return nil, false
-}
-
-// changeEvent returns the change event of contract in a block's receipts that takes effect: the first one with the
-// block's parent hash as its topic, in the last receipt that has one. It returns nil if there is none.
-func changeEvent(header *types.Header, receipts types.Receipts, contract common.Address) *types.Log {
-	for _, receipt := range slices.Backward(receipts) {
-		for _, l := range receipt.Logs {
-			if l.Address == contract && len(l.Topics) == 2 && l.Topics[0] == EVENT_NAME_HASH && l.Topics[1] == header.ParentHash {
-				return l
-			}
-		}
-	}
-	return nil
 }
 
 const EVENT_NAME = "InitiateChange(bytes32,address[])"

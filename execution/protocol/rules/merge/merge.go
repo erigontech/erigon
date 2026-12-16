@@ -87,7 +87,7 @@ func (s *Merge) InnerEngine() rules.Engine {
 }
 
 // ForSimulation returns the engine for one chain simulated on the block base. Only an AuRa inner engine needs its own
-// copy, which checks its epoch rows against history.
+// copy, which rebuilds its epochs from history.
 func (s *Merge) ForSimulation(base uint64, history aura.ChainHistory) rules.Engine {
 	if auraEngine, ok := s.eth1Engine.(*aura.AuRa); ok {
 		return New(auraEngine.ForSimulation(base, history))

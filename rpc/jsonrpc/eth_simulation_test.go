@@ -1624,9 +1624,8 @@ func TestSimulateV1AuRa(t *testing.T) {
 	}
 }
 
-// TestSimulateV1AuRaWithoutEpochData simulates on a block after genesis. The engine that executed the blocks answers;
-// one whose AuRa store is empty, as on a node that took the AuRa blocks from snapshots, cannot tell whether a validator
-// set change starts at a simulated block and fails.
+// TestSimulateV1AuRaWithoutEpochData simulates on a block after genesis with the engine that executed the blocks and
+// with one whose AuRa store is empty, as on a node that took the AuRa blocks from snapshots: both give the same roots.
 func TestSimulateV1AuRaWithoutEpochData(t *testing.T) {
 	genesis := chainspec.GnosisGenesisBlock()
 	genesisBlock, _, err := genesiswrite.GenesisToBlock(genesis)
@@ -1652,14 +1651,15 @@ func TestSimulateV1AuRaWithoutEpochData(t *testing.T) {
 	result, err := simulate(engine)
 	require.NoError(t, err)
 	require.Len(t, result, 2)
-	_, err = simulate(newEngine())
-	require.ErrorContains(t, err, "no AuRa epoch data")
+	snapshot, err := simulate(newEngine())
+	require.NoError(t, err)
+	require.Equal(t, result, snapshot)
 }
 
 // TestSimulateV1AuRaValidatorContract finalizes a validator set change in block 2, so block 3 starts with
 // finalizeChange, which here writes a storage slot. One request over blocks 1 to 3 must give the roots of the imported
-// blocks, and a node without epoch data must keep failing after trace_block(1) stores the genesis epoch, since that
-// epoch alone does not cover the change.
+// blocks, also on a node without epoch data, before and after trace_block(1) stores the genesis epoch, which alone does
+// not cover the change.
 func TestSimulateV1AuRaValidatorContract(t *testing.T) {
 	genesis := chainspec.GnosisGenesisBlock()
 	genesis.Config = genesis.Config.Copy()
@@ -1714,17 +1714,19 @@ func TestSimulateV1AuRaValidatorContract(t *testing.T) {
 		require.Equal(t, roots, []common.Hash{result[0].StateRoot, result[1].StateRoot, result[2].StateRoot})
 	}
 
-	_, err = simulate(engine, 2, 1)
-	require.NoError(t, err)
-	_, err = simulate(snapshotNode, 2, 1)
-	require.ErrorContains(t, err, "no AuRa epoch data")
+	for _, engine := range []*aura.AuRa{engine, snapshotNode} {
+		result, err := simulate(engine, 2, 1)
+		require.NoError(t, err)
+		require.Equal(t, roots[2], result[0].StateRoot)
+	}
 
 	base := newBaseApiForTest(m)
 	base._engine = merge.New(snapshotNode)
 	_, err = NewTraceAPI(base, m.DB, &rpccfg.TraceApiConfig{}).Block(t.Context(), 1, nil)
 	require.NoError(t, err)
-	_, err = simulate(snapshotNode, 2, 1)
-	require.ErrorContains(t, err, "no AuRa epoch data")
+	result, err := simulate(snapshotNode, 2, 1)
+	require.NoError(t, err)
+	require.Equal(t, roots[2], result[0].StateRoot)
 }
 
 // TestSimulateV1AuRaValidatorSetChange finalizes a validator set change signalled in the third simulated block, so
