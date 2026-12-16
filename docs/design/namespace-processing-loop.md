@@ -92,6 +92,27 @@ the node offers. It does not extend the horizon, does not become advertisable,
 and is gone afterwards. The node holds nothing new, so it says nothing new —
 the same rule as holding not implying reading, applied in the other direction.
 
+### Residency is a mode, not a fact about the data
+
+The end state is one choice per source: **either the node stores it, or it is
+downloaded on demand and discarded.** Availability is the same either way, so
+the loop does not branch on which — it asks for the source, and the mode decides
+whether that is a disk read or a fetch that is released afterwards. Retention
+policy picks the mode; the model does not care which was picked.
+
+What the model does require is that the choice be real. **A derived namespace
+offered over a range obliges its source to be obtainable over that range.**
+Otherwise on-demand is not a mode, it is a dead end: a consumer that did not
+store the source has nothing to fetch, and the data it holds cannot be
+reconstructed by anyone. This is releasing-a-source-strands-what-reads-it as an
+obligation on the archive rather than on one node.
+
+The current publisher does not meet it. It offers `rcache`, `receipt` and the
+state domains as **values from step 0**, and their **history and indexes only
+from step 397**. Everything below 397 is therefore offered without its source,
+so nothing that reads it can be rebuilt — which is the condition under the
+straddler that could not be trimmed.
+
 A producer that derives at read time is therefore not a third kind. It is a
 producer that does not store its output, and whether it can run is the same
 question as for any other producer: can what it reads be obtained. Storing or

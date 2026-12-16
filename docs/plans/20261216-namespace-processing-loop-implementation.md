@@ -200,7 +200,22 @@ re-deriving its documents from the list.
 Verify: partitioning a real chain list reproduces the current core document's
 membership minus exactly the types that moved.
 
-### D3 — already-published documents
+### D3 — a source must be offered wherever what reads it is offered
+
+Measured on the hoodi publisher: `rcache`, `receipt` and the state domains are
+offered as values from step 0, with history and indexes only from step 397.
+Everything below 397 is offered without its source, so on-demand reconstruction
+has nothing to pull and the straddler could not have been trimmed by any node.
+
+Either the archive offers the sources over the ranges it offers derived data
+for, or it declares the derived data's availability as bounded at the point its
+source ends. Both are expressible; silently offering the one without the other
+is not.
+
+Verify: a document whose derived range exceeds its source's range is refused at
+generation, with the publisher's current output as the test case.
+
+### D4 — already-published documents
 
 A published core document naming a type that now belongs elsewhere is right
 about the bytes and wrong about the grouping. Whether it stays valid, is
