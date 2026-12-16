@@ -337,9 +337,9 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	seenData := seenAggregateData{root: dataRoot, committee: committeeIndex}
 	bits := aggregate.AggregationBits.Bytes()
 	// [IGNORE] The aggregate is the first valid aggregate received for the aggregator with index aggregate_and_proof.aggregator_index for the epoch aggregate.data.target.epoch
-	seenIndex, aggregateRoot, err := a.checkSeenAggregator(aggregateAndProof, seenData, bits)
-	if err != nil {
-		return err
+	seenIndex, aggregateRoot, seenErr := a.checkSeenAggregator(aggregateAndProof, seenData, bits)
+	if seenErr != nil && (!aggregateAndProof.ImmediateProcess || !errors.Is(seenErr, ErrAggregatorAlreadySeen)) {
+		return seenErr
 	}
 
 	var attestingIndices []uint64
@@ -372,6 +372,36 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		}
 		return fmt.Errorf("%w: block not seen: %v", ErrIgnore, aggregateData.BeaconBlockRoot)
 	}
+	// [IGNORE] The current finalized_checkpoint is an ancestor of the block defined by aggregate.data.beacon_block_root -- i.e. get_checkpoint_block(store, aggregate.data.beacon_block_root, finalized_checkpoint.epoch) == store.finalized_checkpoint.root
+	// [New in GLOAS] [REJECT] aggregate.data.index == 0 if block.slot == aggregate.data.slot
+	// This means: when same slot, index MUST be 0 (reject if not 0)
+	checkFinalizedAndPayload := func() error {
+		finalizedCheckpoint := a.forkchoiceStore.FinalizedCheckpoint()
+		finalizedSlot := finalizedCheckpoint.Epoch * a.beaconCfg.SlotsPerEpoch
+		if a.forkchoiceStore.Ancestor(
+			aggregateData.BeaconBlockRoot,
+			finalizedSlot,
+		).Root != finalizedCheckpoint.Root {
+			return fmt.Errorf("%w: invalid finalized checkpoint: %v", ErrIgnore, finalizedCheckpoint.Root)
+		}
+
+		if clversion.AfterOrEqual(clparams.GloasVersion) {
+			if blockHeader.Slot == slot && aggregate.Data.CommitteeIndex != 0 {
+				return errors.New("invalid committee_index in aggregate and proof: must be 0 when block.slot == aggregate.data.slot")
+			}
+
+			if aggregate.Data.CommitteeIndex == 1 && !a.forkchoiceStore.IsPayloadVerified(aggregateData.BeaconBlockRoot) {
+				return unverifiedGloasPayloadError(a.forkchoiceStore, aggregateData.BeaconBlockRoot)
+			}
+		}
+		return nil
+	}
+	if seenErr != nil {
+		if err := checkFinalizedAndPayload(); err != nil {
+			return err
+		}
+		return seenErr
+	}
 	committee, committeesPerSlot, err := beaconCommittee(
 		a.forkchoiceStore, a.syncedDataManager, target, aggregateData.BeaconBlockRoot, slot, committeeIndex,
 		a.beaconCfg.SlotsPerEpoch, func() error { return a.verifyAggregateBeforeBuild(aggregateAndProof) },
@@ -385,28 +415,8 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		return errors.New("invalid committee index in aggregate and proof")
 	}
 
-	finalizedCheckpoint := a.forkchoiceStore.FinalizedCheckpoint()
-	finalizedSlot := finalizedCheckpoint.Epoch * a.beaconCfg.SlotsPerEpoch
-	// [IGNORE] The current finalized_checkpoint is an ancestor of the block defined by aggregate.data.beacon_block_root -- i.e. get_checkpoint_block(store, aggregate.data.beacon_block_root, finalized_checkpoint.epoch) == store.finalized_checkpoint.root
-	if a.forkchoiceStore.Ancestor(
-		aggregateData.BeaconBlockRoot,
-		finalizedSlot,
-	).Root != finalizedCheckpoint.Root {
-		return fmt.Errorf("%w: invalid finalized checkpoint: %v", ErrIgnore, finalizedCheckpoint.Root)
-	}
-
-	// [New in GLOAS] [REJECT] aggregate.data.index == 0 if block.slot == aggregate.data.slot
-	// This means: when same slot, index MUST be 0 (reject if not 0)
-	if clversion.AfterOrEqual(clparams.GloasVersion) {
-		if blockHeader.Slot == slot && aggregate.Data.CommitteeIndex != 0 {
-			return errors.New("invalid committee_index in aggregate and proof: must be 0 when block.slot == aggregate.data.slot")
-		}
-
-		if aggregate.Data.CommitteeIndex == 1 {
-			if !a.forkchoiceStore.IsPayloadVerified(aggregateData.BeaconBlockRoot) {
-				return unverifiedGloasPayloadError(a.forkchoiceStore, aggregateData.BeaconBlockRoot)
-			}
-		}
+	if err := checkFinalizedAndPayload(); err != nil {
+		return err
 	}
 
 	// [REJECT] The number of aggregation bits matches the committee size -- i.e. len(aggregation_bits) == len(get_beacon_committee(state, aggregate.data.slot, index)).
