@@ -1419,7 +1419,7 @@ func (vm *VersionMap) destructKeptBalance(addr accounts.Address, destructTxIndex
 	return ok && (!res.resolved() || res.ValStatus() != ValueDeleted && !bal.IsZero())
 }
 
-// netAbsentDestruct reports whether a lower tx left addr net-absent via create+self-destruct with no revival above it, so a base read of it is not stale (see IsNetAbsent).
+// netAbsentDestruct reports whether a lower tx left addr net-absent via self-destruct with no revival above it (see IsNetAbsent).
 func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool {
 	destructed, sdRR, ok := vm.ReadSelfDestruct(addr, txIndex)
 	if !ok || !destructed || (!sdRR.resolved() && sdRR.Status() != MVReadResultDependency) {
@@ -1435,7 +1435,7 @@ func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool
 			return false
 		}
 	}
-	// EIP-8246: a self-destruct may preserve a non-zero balance/nonce, keeping the account
+	// EIP-8246: a self-destruct may preserve a non-zero balance, keeping the account
 	// alive as balance-only. That preserve is written in the destruct tx itself, so the
 	// strictly-above revival checks miss it — the account is not net-absent.
 	if bal, _, ok := vm.ReadBalance(addr, txIndex); ok && !bal.IsZero() {
@@ -2263,8 +2263,7 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 				path != SelfDestructPath && !vm.netAbsentDestruct(addr, txIndex) {
 				// Cross-validate any account-property read against AddressPath and
 				// SelfDestructPath: a prior tx may have created or self-destructed the account.
-				// Skipped for a net-absent create+self-destruct (the account was absent both
-				// at base and after, so the base read is not stale — invalidating it livelocked).
+				// Skipped for a net-absent destruct: invalidating the base read livelocked.
 				if path != AddressPath {
 					if valid = vm.validateReadImpl(txIndex, addr, AddressPath, accounts.StorageKey{}, source,
 						version, false, vm.ReadStatus(addr, AddressPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true); valid == VersionValid {
