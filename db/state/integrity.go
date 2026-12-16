@@ -418,7 +418,7 @@ func (dt *DomainRoTx) existenceSaltErr(item *FilesItem) error {
 	if item.existence == nil || item.decompressor == nil {
 		return nil
 	}
-	r := dt.d.dataReader(item.decompressor)
+	r := dt.dataReader(item.decompressor)
 	var key []byte
 	for i := 0; i < accessorSaltSampleKeys && r.HasNext(); i++ {
 		key, _ = r.Next(key[:0])

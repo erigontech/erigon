@@ -1765,11 +1765,13 @@ func Test_DeleteBlockSnaps_NoBlockFilesSweepsTmp(t *testing.T) {
 	confirmDoesntExist(t, tmp)
 }
 
-func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
+type kvEntry struct{ key, value []byte }
+
+func accountsDatadirWithSaltedAccessors(t *testing.T, entries []kvEntry) datadir.Dirs {
+	t.Helper()
 	ctx := t.Context()
 	dirs := datadir.New(t.TempDir())
 	logger := log.New()
-
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, state.ERIGONDB_SETTINGS_FILE),
 		[]byte("step_size = 1000\nsteps_in_frozen_file = 64\n"), 0o644))
 	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
@@ -1781,11 +1783,6 @@ func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
 	require.NoError(t, err)
 	compressor.DisableFsync()
 	writer := seg.NewWriter(compressor, statecfg.Schema.AccountsDomain.Compression)
-	entries := []struct{ key, value []byte }{
-		{[]byte("account-key-01"), []byte("account-value-01")},
-		{[]byte("account-key-02"), []byte("account-value-02")},
-		{[]byte("account-key-03"), []byte("account-value-03")},
-	}
 	for _, entry := range entries {
 		_, err = writer.Write(entry.key)
 		require.NoError(t, err)
@@ -1795,29 +1792,41 @@ func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
 	require.NoError(t, compressor.Compress())
 	compressor.Close()
 
+	data, err := seg.NewDecompressor(statePath)
+	require.NoError(t, err)
+	defer data.Close()
+	require.NoError(t, btindex.BuildBtreeIndexWithDecompressor(
+		filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.bt"), filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.kvei"),
+		seg.NewReader(data.MakeGetter(), statecfg.Schema.AccountsDomain.Compression),
+		background.NewProgressSet(), dirs.Tmp, 0x12345678, logger, true,
+		statecfg.Schema.AccountsDomain.Accessors,
+	))
+	return dirs
+}
+
+func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
+	ctx := t.Context()
+	logger := log.New()
+	entries := []kvEntry{
+		{[]byte("account-key-01"), []byte("account-value-01")},
+		{[]byte("account-key-02"), []byte("account-value-02")},
+		{[]byte("account-key-03"), []byte("account-value-03")},
+	}
+	dirs := accountsDatadirWithSaltedAccessors(t, entries)
+
 	oldSalt := []byte{0x12, 0x34, 0x56, 0x78}
 	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), oldSalt, 0o644))
 	}
-
-	oldData, err := seg.NewDecompressor(statePath)
-	require.NoError(t, err)
 	oldBtree := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.bt")
 	oldExistence := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.kvei")
-	require.NoError(t, btindex.BuildBtreeIndexWithDecompressor(
-		oldBtree, oldExistence,
-		seg.NewReader(oldData.MakeGetter(), statecfg.Schema.AccountsDomain.Compression),
-		background.NewProgressSet(), dirs.Tmp, 0x12345678, logger, true,
-		statecfg.Schema.AccountsDomain.Accessors,
-	))
-	oldData.Close()
 	require.FileExists(t, oldBtree)
 	require.FileExists(t, oldExistence)
 
 	app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
 	args := []string{"erigon", "seg", "accessor", "--log.dir.disable", "--datadir", dirs.DataDir, "--rebuild", "--new-salt"}
 
-	err = app.Run(ctx, args)
+	err := app.Run(ctx, args)
 	require.ErrorContains(t, err, "requires a completed initial snapshot download")
 	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
 		salt, readErr := os.ReadFile(filepath.Join(dirs.Snap, name))
@@ -1846,7 +1855,7 @@ func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, existenceFilters, 1, "the full command must recreate the state existence filter")
 
-	chainDB = mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
+	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
 	defer chainDB.Close()
 	agg, err := tryOpenAgg(ctx, dirs, chainDB, true, logger)
 	require.NoError(t, err)
@@ -2078,44 +2087,17 @@ func TestIntegrityCacheSkipsLoadWhenTorrentPiecesAreSkipped(t *testing.T) {
 func TestIntegrityAccessorSaltReportsAnAccessorBuiltWithAnotherSalt(t *testing.T) {
 	require.Contains(t, integrity.FastChecks, integrity.AccessorSalt)
 
-	ctx := t.Context()
-	dirs := datadir.New(t.TempDir())
-	logger := log.New()
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, state.ERIGONDB_SETTINGS_FILE),
-		[]byte("step_size = 1000\nsteps_in_frozen_file = 64\n"), 0o644))
-	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
-	writeChainMetadata(t, ctx, chainDB, networkname.Mainnet, 1)
-	chainDB.Close()
-
-	statePath := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.kv")
-	compressor, err := seg.NewCompressor(ctx, t.Name(), statePath, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
-	require.NoError(t, err)
-	compressor.DisableFsync()
-	writer := seg.NewWriter(compressor, statecfg.Schema.AccountsDomain.Compression)
-	for i := range 3 {
-		_, err = writer.Write(fmt.Appendf(nil, "account-key-%02d", i))
-		require.NoError(t, err)
-		_, err = writer.Write(fmt.Appendf(nil, "account-value-%02d", i))
-		require.NoError(t, err)
-	}
-	require.NoError(t, compressor.Compress())
-	compressor.Close()
-
-	data, err := seg.NewDecompressor(statePath)
-	require.NoError(t, err)
-	require.NoError(t, btindex.BuildBtreeIndexWithDecompressor(
-		filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.bt"), filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.kvei"),
-		seg.NewReader(data.MakeGetter(), statecfg.Schema.AccountsDomain.Compression),
-		background.NewProgressSet(), dirs.Tmp, 0x12345678, logger, true,
-		statecfg.Schema.AccountsDomain.Accessors,
-	))
-	data.Close()
+	dirs := accountsDatadirWithSaltedAccessors(t, []kvEntry{
+		{[]byte("account-key-01"), []byte("account-value-01")},
+		{[]byte("account-key-02"), []byte("account-value-02")},
+		{[]byte("account-key-03"), []byte("account-value-03")},
+	})
 	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 1}, 0o644))
 	}
 
 	command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
-	err = command.Run(ctx, []string{"integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "AccessorSalt", "--skip-check", "TorrentPieces"})
+	err := command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "AccessorSalt", "--skip-check", "TorrentPieces"})
 	require.ErrorIs(t, err, integrity.ErrIntegrity)
 	require.ErrorContains(t, err, "v1.0-accounts.0-64.kvei")
 }
