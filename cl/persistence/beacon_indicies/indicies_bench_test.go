@@ -17,6 +17,7 @@
 package beacon_indicies
 
 import (
+	"fmt"
 	"runtime"
 	"testing"
 
@@ -32,35 +33,24 @@ func BenchmarkWriteBeaconBlock(b *testing.B) {
 	block.Block.Slot = 42
 	block.EncodingSizeSSZ()
 
-	b.Run("warm", func(b *testing.B) {
-		tx, err := db.BeginRw(b.Context())
-		if err != nil {
-			b.Fatal(err)
-		}
-		defer tx.Rollback()
-		b.ReportAllocs()
-		for b.Loop() {
-			if err := WriteBeaconBlock(tx, block); err != nil {
+	for _, gc := range []bool{false, true} {
+		b.Run(fmt.Sprintf("gcBetweenWrites=%t", gc), func(b *testing.B) {
+			tx, err := db.BeginRw(b.Context())
+			if err != nil {
 				b.Fatal(err)
 			}
-		}
-	})
-
-	b.Run("gcBetweenWrites", func(b *testing.B) {
-		tx, err := db.BeginRw(b.Context())
-		if err != nil {
-			b.Fatal(err)
-		}
-		defer tx.Rollback()
-		b.ReportAllocs()
-		for b.Loop() {
-			b.StopTimer()
-			runtime.GC()
-			runtime.GC()
-			b.StartTimer()
-			if err := WriteBeaconBlock(tx, block); err != nil {
-				b.Fatal(err)
+			defer tx.Rollback()
+			b.ReportAllocs()
+			for b.Loop() {
+				if gc {
+					b.StopTimer()
+					runtime.GC()
+					b.StartTimer()
+				}
+				if err := WriteBeaconBlock(tx, block); err != nil {
+					b.Fatal(err)
+				}
 			}
-		}
-	})
+		})
+	}
 }

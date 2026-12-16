@@ -45,18 +45,6 @@ var (
 		zstd.WithLowerEncoderMem(true))
 )
 
-// getZstdWriter returns the shared encoder writing to w. Release with putZstdWriter.
-func getZstdWriter(w io.Writer) *zstd.Encoder {
-	zstdWriterMu.Lock()
-	zstdWriter.Reset(w)
-	return zstdWriter
-}
-
-func putZstdWriter(v *zstd.Encoder) {
-	v.Reset(nil)
-	zstdWriterMu.Unlock()
-}
-
 func WriteHighestFinalized(tx kv.RwTx, slot uint64) error {
 	return tx.Put(kv.HighestFinalized, kv.HighestFinalizedKey, base_encoding.Encode64ToBytes4(slot))
 }
@@ -388,12 +376,14 @@ func WriteBeaconBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock) error {
 }
 
 func compressBlock(w io.Writer, block *cltypes.SignedBeaconBlock) error {
-	encoder := getZstdWriter(w)
-	defer putZstdWriter(encoder)
-	if _, err := snapshot_format.WriteBlockForSnapshot(encoder, block, nil); err != nil {
+	zstdWriterMu.Lock()
+	defer zstdWriterMu.Unlock()
+	zstdWriter.Reset(w)
+	defer zstdWriter.Reset(nil)
+	if _, err := snapshot_format.WriteBlockForSnapshot(zstdWriter, block, nil); err != nil {
 		return err
 	}
-	return encoder.Close()
+	return zstdWriter.Close()
 }
 
 // ReadBlockRootsAtSlot returns the roots of the blocks stored at slot, canonical or not.

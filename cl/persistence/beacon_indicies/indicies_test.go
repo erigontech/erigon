@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
-	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -652,13 +651,7 @@ func TestWriteBeaconBlockMatchesReferenceEncoderOptions(t *testing.T) {
 	stored, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, blockRoot))
 	require.NoError(t, err)
 
-	var want bytes.Buffer
-	enc := newReferenceZstdWriter(t, &want)
-	_, err = snapshot_format.WriteBlockForSnapshot(enc, block, nil)
-	require.NoError(t, err)
-	require.NoError(t, enc.Close())
-
-	require.Equal(t, want.Bytes(), stored)
+	require.Equal(t, referenceBlockEncoding(t, block), stored)
 }
 
 // Slot keys are 4 bytes: a slot beyond them has no canonical block, it is not read as the truncated slot.
@@ -677,33 +670,6 @@ func TestReadCanonicalBlockRootIgnoresASlotBeyondTheKeyRange(t *testing.T) {
 	got, err = ReadCanonicalBlockRoot(tx, 1<<32+5)
 	require.NoError(t, err)
 	require.Equal(t, common.Hash{}, got)
-}
-
-func releasedZstdWriter() *zstd.Encoder {
-	enc := getZstdWriter(io.Discard)
-	defer putZstdWriter(enc)
-	return enc
-}
-
-func encodeWithZstdWriter(payload []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := getZstdWriter(&buf)
-	defer putZstdWriter(enc)
-	if _, err := enc.Write(payload); err != nil {
-		return nil, err
-	}
-	if err := enc.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-func TestGetZstdWriterReusesEncoderAcrossGC(t *testing.T) {
-	first := releasedZstdWriter()
-	runtime.GC()
-	runtime.GC()
-	second := releasedZstdWriter()
-	require.Same(t, first, second)
 }
 
 func newReferenceZstdWriter(t *testing.T, w io.Writer) *zstd.Encoder {
@@ -804,8 +770,17 @@ func TestZstdWriterMatchesFreshEncoderAcrossPayloadSequence(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, ref.Close())
 
-		got, err := encodeWithZstdWriter(payload)
-		require.NoError(t, err)
+		got := func() []byte {
+			var buf bytes.Buffer
+			zstdWriterMu.Lock()
+			defer zstdWriterMu.Unlock()
+			zstdWriter.Reset(&buf)
+			defer zstdWriter.Reset(nil)
+			_, err := zstdWriter.Write(payload)
+			require.NoError(t, err)
+			require.NoError(t, zstdWriter.Close())
+			return buf.Bytes()
+		}()
 		require.Equal(t, want.Bytes(), got, "size %d", size)
 	}
 }
