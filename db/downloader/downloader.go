@@ -401,8 +401,8 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 	// the metainfo.Info.Name field for nested snapshot names.
 	snapFS := os.DirFS(d.snapDir())
 	var visitedDirs []fs.FileInfo
-	var linkedDirs []string
-	walkFn := func(path string, de fs.DirEntry, err error) error {
+	var walkFn fs.WalkDirFunc
+	walkFn = func(path string, de fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
@@ -430,7 +430,7 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 					refused = append(refused, fmt.Errorf("%w: snapshot path %q: %w", errRefusedSnapshotPath, path, err))
 				}
 			} else if fi.IsDir() {
-				linkedDirs = append(linkedDirs, path)
+				return fs.WalkDir(snapFS, path, walkFn)
 			}
 			return nil
 		}
@@ -458,11 +458,6 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 		return nil
 	}
 	err = fs.WalkDir(snapFS, ".", walkFn)
-	for err == nil && len(linkedDirs) > 0 {
-		linked := linkedDirs[0]
-		linkedDirs = linkedDirs[1:]
-		err = fs.WalkDir(snapFS, linked, walkFn)
-	}
 	if len(refused) > 0 {
 		err = errors.Join(append(refused, err)...)
 	}
@@ -1549,6 +1544,10 @@ func (d *Downloader) addTorrentIfComplete(
 	}
 	if !d.snapshotDataSizesMatch(&info) {
 		err = nil
+		return
+	}
+	name, err = ensureCantLeaveDir(info.Name, d.snapDir())
+	if err != nil {
 		return
 	}
 	t, new, err = d.addCompleteTorrentFromMetainfo(name, mi)

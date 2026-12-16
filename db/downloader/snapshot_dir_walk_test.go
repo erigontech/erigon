@@ -92,6 +92,19 @@ func TestAddTorrentsFromDiskPrefersRealDirOverAlias(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, os.Symlink(test.dirs.SnapHistory, filepath.Join(outside, "zz")))
 		}, []snapshotName{accountsName, historyName}},
+		{"two links to one dir, alias sorts first", func(t *testing.T, test *downloaderTest) {
+			outside := symlinkSnapDomain(t, test.dirs)
+			buildAccountsTorrent(t, test.dirs.Snap, data)
+			require.NoError(t, os.Symlink(outside, filepath.Join(test.dirs.Snap, "aaa")))
+		}, []snapshotName{accountsName}},
+		{"link to the parent of a linked dir", func(t *testing.T, test *downloaderTest) {
+			parent := t.TempDir()
+			require.NoError(t, os.Mkdir(filepath.Join(parent, "domain"), 0o755))
+			require.NoError(t, dir.RemoveAll(test.dirs.SnapDomain))
+			require.NoError(t, os.Symlink(filepath.Join(parent, "domain"), test.dirs.SnapDomain))
+			buildAccountsTorrent(t, test.dirs.Snap, data)
+			require.NoError(t, os.Symlink(parent, filepath.Join(test.dirs.Snap, "backup")))
+		}, []snapshotName{accountsName}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			test := newDownloaderTest(t)
@@ -99,6 +112,7 @@ func TestAddTorrentsFromDiskPrefersRealDirOverAlias(t *testing.T) {
 			_, err := test.downloader.AddTorrentsFromDisk(t.Context())
 			require.NoError(t, err)
 			require.ElementsMatch(t, tc.want, slices.Collect(maps.Keys(test.downloader.torrentsByName)))
+			require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), accountsName))
 		})
 	}
 }
