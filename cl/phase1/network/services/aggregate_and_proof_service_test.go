@@ -1213,8 +1213,11 @@ func TestSeenAggregatorsKeepEveryEpochTheValidationRangeAdmits(t *testing.T) {
 	require.NoError(t, err)
 
 	data, bits = distinctAggregateBits()
-	err = seen.lookup(seenAggregateIndex{epoch: 9, index: 7}, data, bits, false, common.Hash{})
+	err = seen.lookup(seenAggregateIndex{epoch: 9, index: 7}, data, bits, true, common.Hash{1})
+	require.ErrorIs(t, err, ErrAggregatorAlreadySeen)
+	err = seen.lookup(seenAggregateIndex{epoch: 9, index: 7}, data, bits, true, common.Hash{2})
 	require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
+	require.NotErrorIs(t, err, ErrAggregatorAlreadySeen)
 
 	data, bits = distinctAggregateBits()
 	addErr = seen.add(seenAggregateIndex{epoch: 15, index: 1}, common.Hash{4}, data, bits, false)
