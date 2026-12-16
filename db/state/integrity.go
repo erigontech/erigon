@@ -359,6 +359,18 @@ func (ht *HistoryRoTx) checkValueAccessorOfFile(ctx context.Context, efItem visi
 const accessorSaltSampleKeys = 64
 
 func (at *AggregatorRoTx) IntegrityAccessorSalt(ctx context.Context, failFast bool, fromStep uint64) error {
+	iits := slices.Clone(at.standaloneIIs())
+	for _, dt := range at.d {
+		if dt != nil {
+			iits = append(iits, dt.ht.iit)
+		}
+	}
+	for _, iit := range iits {
+		if iit.salt == nil {
+			return fmt.Errorf("%s: no state salt, salt-state.txt is missing or malformed", iit.name)
+		}
+	}
+
 	var errs []error
 	add := func(err error) bool {
 		if err != nil {
@@ -366,29 +378,30 @@ func (at *AggregatorRoTx) IntegrityAccessorSalt(ctx context.Context, failFast bo
 		}
 		return failFast && len(errs) > 0
 	}
-	iits := slices.Clone(at.standaloneIIs())
+	checkable := func(item *FilesItem, stepSize uint64) bool {
+		return item.endTxNum > fromStep*stepSize
+	}
 	for _, dt := range at.d {
 		if dt == nil {
 			continue
 		}
-		iits = append(iits, dt.ht.iit)
-		for _, f := range dt.files {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if add(hashMapSaltErr(f.src.index, *dt.ht.iit.salt)) || add(dt.existenceSaltErr(f.src)) {
+		for _, item := range dt.d.dirtyFiles.Items() {
+			if checkable(item, dt.stepSize) && (add(hashMapSaltErr(item.index, *dt.ht.iit.salt)) || add(dt.existenceSaltErr(item))) {
 				return errors.Join(errs...)
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
 	}
 	for _, iit := range iits {
-		for _, f := range iit.files {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if add(hashMapSaltErr(f.src.index, *iit.salt)) {
+		for _, item := range iit.ii.dirtyFiles.Items() {
+			if checkable(item, iit.stepSize) && add(hashMapSaltErr(item.index, *iit.salt)) {
 				return errors.Join(errs...)
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
 		}
 	}
 	return errors.Join(errs...)

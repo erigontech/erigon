@@ -18,6 +18,7 @@ package integrity
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -34,5 +35,9 @@ func CheckAccessorSalt(ctx context.Context, db kv.TemporalRoDB, failFast bool, f
 		return err
 	}
 	defer tx.Rollback()
-	return state.AggTx(tx).IntegrityAccessorSalt(ctx, failFast, fromStep)
+	err = state.AggTx(tx).IntegrityAccessorSalt(ctx, failFast, fromStep)
+	if err != nil && ctx.Err() == nil {
+		return fmt.Errorf("%w: %w", ErrIntegrity, err)
+	}
+	return err
 }
