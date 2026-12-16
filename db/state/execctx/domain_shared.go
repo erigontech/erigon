@@ -2041,6 +2041,9 @@ func (sd *SharedDomains) EnableInMemStorageWipes() error {
 	if sd.cacheUnwind.pending {
 		return errors.New("EnableInMemStorageWipes: state has a pending unwind")
 	}
+	if sd.sdCtx.HasPendingUpdate() {
+		return errors.New("EnableInMemStorageWipes: commitment update is pending")
+	}
 	if sd.deferCommitmentUpdates {
 		return errors.New("EnableInMemStorageWipes: commitment updates are deferred")
 	}
