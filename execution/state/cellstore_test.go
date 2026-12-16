@@ -58,12 +58,15 @@ func TestCellStoreBasic(t *testing.T) {
 	c, _ = s.Get(3)
 	require.Equal(t, 999, c.Value)
 
-	// Middle insert keeps order.
-	s.Delete(1)
-	s.Set(1, cell(0, 11))
+	// Middle insert keeps order: a lower txIdx written after a higher one (an out-of-order re-run
+	// write) lands between existing cells, not at the end.
+	var mi cellStore[int]
+	mi.Set(0, cell(0, 0))
+	mi.Set(2, cell(0, 20))
+	mi.Set(1, cell(0, 11))
 	got := []int{}
-	s.Descend(1<<30, func(_ int, v *WriteCell[int]) bool { got = append(got, v.Value); return true })
-	require.Equal(t, []int{40, 999, 20, 11, 0}, got, "descending by txIdx 4,3,2,1,0")
+	mi.Descend(1<<30, func(_ int, v *WriteCell[int]) bool { got = append(got, v.Value); return true })
+	require.Equal(t, []int{20, 11, 0}, got, "descending by txIdx 2,1,0")
 
 	s.reset()
 	require.Equal(t, 0, s.Len())

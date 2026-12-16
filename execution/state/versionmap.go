@@ -363,9 +363,9 @@ type VersionMap struct {
 }
 
 // hiddenFromFloor reports whether a floor or latest-cell scan must skip v (written by tx txIdx): it
-// was deleted, or it is a non-final cell a later run of the tx superseded — its incarnation is below
-// the tx's high-water frontier (R12). A Done cell is immutable, so a re-run never supersedes it; only
-// estimate/validated cells can be abandoned, and only those the frontier hides.
+// is a non-final cell a later run of the tx superseded — its incarnation is below the tx's high-water
+// frontier (R12). A Done cell is immutable, so a re-run never supersedes it; only estimate/validated
+// cells can be abandoned, and only those the frontier hides.
 func hiddenFromFloor[T any](vm *VersionMap, txIdx int, v *WriteCell[T]) bool {
 	_, flag := v.loadState()
 	if flag == FlagDone {

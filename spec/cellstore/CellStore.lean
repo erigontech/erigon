@@ -538,9 +538,10 @@ theorem delete_required_iff_read_is_blind :
   records the current run as the cell's `flushInc` (Go `WriteCell.flushInc`), so the frontier it raised
   does not hide the cell — the latest run did write this value.
 
-  `hidden` models `hiddenFromFloor`: a deleted cell is always hidden; a Done cell is NEVER hidden, at
-  any incarnation (the Go checks the flag before the frontier); an estimate cell is hidden iff the run
-  that flushed it is below the frontier. `readFloor` models the floor scan: it descends the cells
+  `hidden` models `hiddenFromFloor`: a Done cell is NEVER hidden, at any incarnation (the Go checks
+  the flag before the frontier); an estimate cell is hidden iff the run that flushed it is below the
+  frontier. There is no delete flag — a superseded write is read past, never removed. `readFloor`
+  models the floor scan: it descends the cells
   (highest tx first), SKIPPING hidden ones — a hidden cell does not fall straight to the seed, the scan
   continues to the next lower cell — and reaches the seed only when every cell is hidden.
 
@@ -618,9 +619,21 @@ theorem keep_version_visible_and_valid (hw : Frontier) (cell : Cell)
     hidden hw cell = false ∧ validVersion cell cell.inc = true := by
   exact ⟨by simp [hidden, he, hflush], by simp [validVersion]⟩
 
+/-- **The flusher discriminates, not the version.** Two cells whose version sits below the frontier
+    are told apart by which run flushed them, not by the version (equal in both): a cell the latest
+    run flushed (`flushInc = hw` — a re-run that wrote the same value again) is visible; a cell an
+    earlier run flushed and the latest run did not (`flushInc < hw` — a slot written at an earlier run
+    but not re-written) is hidden. The re-run's omission is the retraction; nothing is removed. -/
+theorem flusher_not_version_discriminates (hw : Frontier) (rewrote abandoned : Cell)
+    (hr : rewrote.flag = Flag.estimate) (ha : abandoned.flag = Flag.estimate)
+    (hrf : rewrote.flushInc = hw rewrote.tx) (haf : abandoned.flushInc < hw abandoned.tx) :
+    hidden hw rewrote = false ∧ hidden hw abandoned = true :=
+  ⟨by simp [hidden, hr, hrf], by simp [hidden, ha, haf]⟩
+
 /-- **Validation clash on an incarnation move.** Validation compares the VERSION incarnation, not the
     frontier: once the live cell's version moves past the one a read recorded, the recorded version no
-    longer matches, so the read is invalid. -/
+    longer matches, so the read is invalid. A re-run that wrote a NEW value moves the version and so
+    invalidates a reader of the old value; a keep-version re-run does not (`keep_version_visible_and_valid`). -/
 theorem revalidate_clash_on_move (cell : Cell) (recordedInc : Incar) (hmoved : cell.inc ≠ recordedInc) :
     validVersion cell recordedInc = false := by simp [validVersion, hmoved]
 

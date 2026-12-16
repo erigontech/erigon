@@ -287,32 +287,6 @@ func (s *cellStore[T]) promoteAppend(idx []int, cells []*WriteCell[T], txIdx int
 	s.promote(nidx, ncells)
 }
 
-// Delete removes the cell at txIdx if present. Caller holds the account write lock.
-func (s *cellStore[T]) Delete(txIdx int) {
-	cur := s.pub.Load()
-	if cur == nil {
-		return
-	}
-	if cur.tree != nil {
-		nt := cur.tree.Copy()
-		nt.Delete(txIdx)
-		s.pub.Store(&cellSnap[T]{tree: nt})
-		return
-	}
-	n := int(cur.n.Load())
-	i, found := linearAt(cur.idx[:n], txIdx)
-	if !found {
-		return
-	}
-	nidx := make([]int, n-1)
-	ncells := make([]*WriteCell[T], n-1)
-	copy(nidx, cur.idx[:i])
-	copy(ncells, cur.cells[:i])
-	copy(nidx[i:], cur.idx[i+1:n])
-	copy(ncells[i:], cur.cells[i+1:n])
-	s.publish(nidx, ncells, n-1)
-}
-
 // reset returns the store to empty so its AccountEntry can back a different address next block.
 // The flat backing is kept (length 0, capacity reused); a btree snapshot is dropped. Called at
 // block end (both applied and committed), so no reader holds the snapshot and setting the live

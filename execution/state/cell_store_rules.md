@@ -458,13 +458,18 @@ tests only for genuine gaps. Representative existing coverage per rule:
   coincide for an ordinary cell and diverge only for a **keep-version flush**: an equal-value re-run
   keeps its predecessor's version (so a reader of the unchanged value stays valid without a value
   compare) but records the current run as `flushInc`, so the frontier it raised does not hide the
-  cell — the latest run did write this value. Without this split the frontier would hide an
+  cell — the latest run did write this value. The flusher is the discriminator, not the version: a
+  slot the latest run re-wrote (same value) stays visible (`flushInc = hw`), while a slot the latest
+  run did **not** write is hidden (`flushInc < hw`) — both leave the version below the frontier, so
+  only the flusher tells "wrote the same value again" from "did not write it", and the re-run's
+  omission is itself the retraction (nothing is removed). Without this split the frontier would hide an
   equal-value re-run's write, so a later reader would fall through to base and validation would accept
   the stale read (sound only because the finalize re-validation (R12a) re-runs it). Formal:
   `spec/cellstore/CellStore.lean` `AppendOnly` — `hidden`/`readFloor` model `hiddenFromFloor` and the
   descending scan; `done_never_hidden` (any incarnation), `superseded_invisible` +
   `scan_continues_below_hidden`, `equal_value_rerun_visible` + `keep_version_visible_and_valid` (the
-  refinement), `revalidate_clash_on_move` (version-based validation).
+  refinement), `flusher_not_version_discriminates` (the abandoned-vs-keep-version contrast),
+  `revalidate_clash_on_move` (version-based validation).
   Status: SPEC + code (the frontier, `flushInc`, and gated `readFloor`/`validateReadImpl` are in `versionmap.go`).
 
 - **R12a a committed write is valid only if its read-set re-validates against the FINAL predecessor
@@ -499,11 +504,15 @@ tests only for genuine gaps. Representative existing coverage per rule:
   `resetToSeed` (which publishes a fresh cell — append-shaped — but from `DropWrite`, not flush).
   `deleteCell`/`DropWrite`/`resetToSeed`/`clearLifecycleCell` and the mid-block `cells.Delete` are
   all mutations outside flush, hence all invalid. Enforcement: flush is the only exported mutator;
-  `putCell`/state-advance are unexported and called only by flush; the read-path store exposes no
-  `Delete` (the seam uses a wholesale `reset()` when no readers exist); a ruleguard flags any
-  version-map write outside the flush implementation as `spec:R13`, and an `AssertEnabled` guard
-  panics on a non-flush mutation at runtime. Status: SPEC; the surface-narrowing is the code
-  migration — consolidating the scattered write surface is what makes R11/R12 checkable at all.
+  `putCell`/state-advance are unexported and called only by flush; the store has no mid-block cell
+  delete at all (the method is removed — `delete_required_iff_read_is_blind` proves it unnecessary
+  under gated reads; the seam uses a wholesale `reset()` when no readers exist). The remaining
+  enforcement is not yet built: a ruleguard flagging any version-map write outside the flush
+  implementation as
+  `spec:R13`, and an `AssertEnabled` guard panicking on a non-flush mutation at runtime. Status:
+  SPEC — the surface-narrowing (unexported mutators, `FlushWrites` the only exported entry) is the
+  realized code migration that makes R11/R12 checkable at all; the ruleguard + runtime assert are
+  the intended enforcement and are not yet present.
 
 - **R14 the BAL is a read-only input; execution never writes it** — the Block Access List is an
   input to execution, invariant throughout. It seeds the version map **exactly once**, at block
