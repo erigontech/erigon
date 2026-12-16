@@ -85,20 +85,26 @@ not what is held**, and residency is the caching decision underneath it. A
 exists. Only where a source can be obtained by nobody does the outcome become a
 fault — and a fault is still never a report that the chain has no such data.
 
-### A transient fetch is not a holding
+### A fetch is a holding with a retention period
 
-Loading a source to produce something and then releasing it must not change what
-the node offers. It does not extend the horizon, does not become advertisable,
-and is gone afterwards. The node holds nothing new, so it says nothing new —
-the same rule as holding not implying reading, applied in the other direction.
+Loading a source to produce something does not create a second kind of
+possession. It is a holding under a retention period, and **while it is retained
+the node can serve it**. "Downloaded on demand and discarded" is a short
+retention, not a different category: the discard is the period expiring.
+
+So residency is one axis — how long — rather than two kinds. A short-retention
+holding is offered like any other, with the window that says when the offer
+ends, and the expiry withdraws the offer before the files go. A consumer is
+never left holding a name whose supplier has already dropped it.
 
 ### Residency is a mode, not a fact about the data
 
 The end state is one choice per source: **either the node stores it, or it is
-downloaded on demand and discarded.** Availability is the same either way, so
-the loop does not branch on which — it asks for the source, and the mode decides
-whether that is a disk read or a fetch that is released afterwards. Retention
-policy picks the mode; the model does not care which was picked.
+downloaded on demand and kept only for its retention period.** Availability is
+the same either way, so the loop does not branch on which — it asks for the
+source, and the mode decides whether that is a disk read or a fetch. Retention
+policy picks the mode, and the difference between the two is how long the result
+is kept, not whether it counts as held.
 
 What the model does require is that the choice be real. **A derived namespace
 offered over a range obliges its source to be obtainable over that range.**
