@@ -1065,10 +1065,14 @@ func (f *ForkChoiceStorageMock) GetExecutionPayloadGasLimit(executionBlockHash c
 }
 
 func (f *ForkChoiceStorageMock) RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64) {
+	f.executionPayloadMu.Lock()
+	defer f.executionPayloadMu.Unlock()
 	f.GossipExecutionPayloadGasLimitMap[executionBlockHash] = gasLimit
 }
 
 func (f *ForkChoiceStorageMock) GetGossipExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
+	f.executionPayloadMu.RLock()
+	defer f.executionPayloadMu.RUnlock()
 	gasLimit, ok := f.GossipExecutionPayloadGasLimitMap[executionBlockHash]
 	return gasLimit, ok
 }

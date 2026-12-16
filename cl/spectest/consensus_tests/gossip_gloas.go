@@ -141,7 +141,6 @@ func (s *gossipFixtureStore) ViewStateAtBlockRoot(root common.Hash, fn func(*sta
 }
 
 type gloasGossipServices struct {
-	store       *gossipFixtureStore
 	bid         services.ExecutionPayloadBidService
 	envelope    services.ExecutionPayloadService
 	attestation services.PayloadAttestationService
@@ -219,7 +218,6 @@ func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 
 	epbsPool := pool.NewEpbsPool()
 	fixtureServices := gloasGossipServices{
-		store:       store,
 		bid:         services.NewExecutionPayloadBidService(ctx, syncedData, store, clock, &gossipCfg, epbsPool, emitters, nil),
 		envelope:    services.NewExecutionPayloadService(ctx, syncedData, store, clock, &gossipCfg, emitters, nil),
 		attestation: services.NewPayloadAttestationService(ctx, store, clock, networkCfg, epbsPool, emitters, nil),
@@ -357,11 +355,7 @@ func (s gloasGossipServices) process(ctx context.Context, root fs.FS, version cl
 	case strings.HasPrefix(name, "execution_payload_bid_"):
 		return processGossip(ctx, s.bid, data, version), nil
 	case strings.HasPrefix(name, "execution_payload_envelope_"):
-		msg, err := s.envelope.DecodeGossipMessage("", data, version)
-		if err == nil {
-			err = s.envelope.ProcessMessage(ctx, nil, msg)
-		}
-		return err, nil
+		return processGossip(ctx, s.envelope, data, version), nil
 	case strings.HasPrefix(name, "payload_attestation_message_"):
 		return processGossip(ctx, s.attestation, data, version), nil
 	case strings.HasPrefix(name, "proposer_preferences_"):

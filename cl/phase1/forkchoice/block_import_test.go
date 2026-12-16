@@ -18,6 +18,7 @@ package forkchoice
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -670,4 +671,32 @@ func TestOnBlockRecordsPreGloasPayloadGasLimitForGossip(t *testing.T) {
 	gasLimit, ok := store.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
 	require.True(t, ok)
 	require.Equal(t, payload.GasLimit, gasLimit)
+}
+
+func TestOnBlockDoesNotRecordPreGloasPayloadWhenEngineRejectsBlock(t *testing.T) {
+	cases := map[string]struct {
+		status execution_client.PayloadStatus
+		err    error
+	}{
+		"invalid":   {execution_client.PayloadStatusInvalidated, errors.New("invalid payload")},
+		"no status": {execution_client.PayloadStatusNone, errors.New("EL unavailable")},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			blocks, anchor, _ := tests.GetBellatrixRandom()
+			block := blocks[0]
+			store := newBlockTestStore(t, anchor)
+			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+			engine.EXPECT().
+				NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				Return(c.status, c.err).MinTimes(1)
+			store.engine = engine
+			store.OnTick(slotStartTimeMs(store, block.Block.Slot))
+
+			require.Error(t, store.OnBlock(t.Context(), block, true, true, false))
+
+			_, ok := store.GetGossipExecutionPayloadGasLimit(block.Block.Body.ExecutionPayload.BlockHash)
+			require.False(t, ok)
+		})
+	}
 }

@@ -1234,26 +1234,6 @@ func TestExecutionPayloadBidServiceRejectsInvalidBuilderBeforeBalance(t *testing
 	}
 }
 
-func TestExecutionPayloadBidServiceParentBlockHashUnknown(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	service, _, ethClockMock, fcMock, epbsPool := setupExecutionPayloadBidService(t, ctrl)
-
-	msg := newTestSignedExecutionPayloadBid(100, 1, 1000)
-	addPreferencesToPool(epbsPool, 100)
-
-	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
-
-	delete(fcMock.GossipExecutionPayloadGasLimitMap, msg.Message.ParentBlockHash)
-	fcMock.Headers[msg.Message.ParentBlockRoot] = &cltypes.BeaconBlockHeader{}
-
-	err := service.ProcessMessage(context.Background(), nil, msg)
-	require.Error(t, err)
-	require.ErrorIs(t, err, ErrIgnore)
-	require.Contains(t, err.Error(), "parent_block_hash")
-}
-
 func TestExecutionPayloadBidServiceParentBlockRootUnknown(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

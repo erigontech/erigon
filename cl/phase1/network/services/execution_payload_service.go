@@ -78,6 +78,7 @@ type pendingEnvelopeLookupRetry struct {
 
 const (
 	seenEnvelopeCacheSize              = 1000
+	duplicateReplayFailedCacheSize     = 16
 	pendingEnvelopeExpiry              = 30 * time.Second
 	pendingEnvelopeCheckInterval       = 100 * time.Millisecond
 	pendingEnvelopeLookupRetryInterval = 5 * time.Second
@@ -105,8 +106,10 @@ type executionPayloadService struct {
 	// Cache to track seen envelopes: (beaconBlockRoot, builderIndex) -> struct{}
 	seenEnvelopesCache *lru.Cache[seenEnvelopeKey, struct{}]
 
-	// Held while a duplicate is validated. Never waited on, so duplicates cannot queue up expensive validations.
-	duplicateValidationMu sync.Mutex
+	// Payload block hashes whose duplicate is being validated. A copy for a hash in it is dropped, never waited on.
+	duplicateInFlight sync.Map
+	// Beacon block roots whose state replay failed for a duplicate; copies are ignored for a slot.
+	duplicateReplayFailed *lru.CacheWithTTL[common.Hash, struct{}]
 
 	// Pending envelopes waiting for block to arrive
 	pending               *pendingJobQueue[pendingEnvelopeKey, *pendingEnvelopeJob]
@@ -140,6 +143,7 @@ func NewExecutionPayloadService(
 		emitters:              emitters,
 		gossipManager:         gossipManager,
 		seenEnvelopesCache:    seenEnvelopesCache,
+		duplicateReplayFailed: lru.NewWithTTL[common.Hash, struct{}]("duplicate_envelope_replay_failed", duplicateReplayFailedCacheSize, time.Duration(beaconCfg.SecondsPerSlot)*time.Second),
 		backgroundImportBytes: semaphore.NewWeighted(int64(maxBackgroundImportBytes)),
 		now:                   time.Now,
 	}
@@ -337,8 +341,10 @@ func (s *executionPayloadService) processMessage(
 			}
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 				s.forkchoiceStore.ForgetExecutionPayloadEnvelopeForGossip(beaconBlockRoot, builderIndex)
-			} else if validationErr := s.validateDuplicate(block, signedEnvelope); validationErr != nil {
-				return validationErr
+			} else if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen) {
+				if validationErr := s.validateDuplicate(block, signedEnvelope); validationErr != nil {
+					return validationErr
+				}
 			}
 			return fmt.Errorf("%w: %w", ErrIgnore, err)
 		}
@@ -405,14 +411,20 @@ func (s *executionPayloadService) processMessage(
 // validateDuplicate validates a gossip copy of an envelope this node already holds and records its payload.
 // It only returns an error for an invalid copy; fork choice never imports a duplicate.
 func (s *executionPayloadService) validateDuplicate(block *cltypes.SignedBeaconBlock, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
-	payload := signedEnvelope.Message.Payload
+	blockRoot, payload := signedEnvelope.Message.BeaconBlockRoot, signedEnvelope.Message.Payload
 	if payload.BlockHash != block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash {
 		return nil
 	}
-	if !s.duplicateValidationMu.TryLock() {
+	if _, ok := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(payload.BlockHash); ok {
 		return nil
 	}
-	defer s.duplicateValidationMu.Unlock()
+	if _, busy := s.duplicateInFlight.LoadOrStore(payload.BlockHash, struct{}{}); busy {
+		return nil
+	}
+	defer s.duplicateInFlight.Delete(payload.BlockHash)
+	if _, failed := s.duplicateReplayFailed.Get(blockRoot); failed {
+		return nil
+	}
 	if _, ok := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(payload.BlockHash); ok {
 		return nil
 	}
@@ -420,6 +432,9 @@ func (s *executionPayloadService) validateDuplicate(block *cltypes.SignedBeaconB
 	switch {
 	case err == nil:
 		s.forkchoiceStore.RecordGossipExecutionPayload(payload.BlockHash, payload.GasLimit)
+	case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed),
+		errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable):
+		s.duplicateReplayFailed.Add(blockRoot, struct{}{})
 	case !errors.Is(err, forkchoice.ErrIgnore):
 		return fmt.Errorf("%w: %w", forkchoice.ErrInvalidExecutionPayloadEnvelope, err)
 	}
