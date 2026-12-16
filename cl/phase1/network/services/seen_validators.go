@@ -19,8 +19,9 @@ package services
 import "sync"
 
 type seenValidators struct {
-	mu   sync.RWMutex
-	bits bitset
+	mu      sync.RWMutex
+	bits    bitset
+	pending map[uint64]struct{}
 }
 
 func (s *seenValidators) contains(index uint64) bool {
@@ -33,6 +34,32 @@ func (s *seenValidators) claim(index uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.bits.claim(index)
+}
+
+func (s *seenValidators) claimPending(index uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.bits.claim(index) {
+		return false
+	}
+	if s.pending == nil {
+		s.pending = make(map[uint64]struct{})
+	}
+	s.pending[index] = struct{}{}
+	return true
+}
+
+func (s *seenValidators) isPending(index uint64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.pending[index]
+	return ok
+}
+
+func (s *seenValidators) releasePending(index uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.pending, index)
 }
 
 func (s *seenValidators) claimOrErrIgnore(index uint64) error {

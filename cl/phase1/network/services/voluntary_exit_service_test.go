@@ -741,6 +741,49 @@ func (t *voluntaryExitTestSuite) TestSecondExitOfAValidatorInOneBatchIsIgnored()
 	t.Require().Equal(first.SignedVoluntaryExit, exit)
 }
 
+func (t *voluntaryExitTestSuite) TestRestExitDoesNotRestorePendingGossipClaim() {
+	const validatorIndex = uint64(10)
+	service := t.voluntaryExitService.(*voluntaryExitService)
+	verifier := NewBatchSignatureVerifier(t.T().Context(), nil)
+	service.batchSignatureVerifier = verifier
+	cfg := clparams.MainnetBeaconConfig
+	cfg.ShardCommitteePeriod = 0
+	service.beaconCfg = &cfg
+	clock := eth_clock.NewEthereumClock(1000, common.Hash{}, &cfg)
+	service.ethClock = clock
+	service.now = func() time.Time { return clock.GetSlotTime(100 * cfg.SlotsPerEpoch) }
+	_, st, _ := tests.GetBellatrixRandom()
+	t.Require().NoError(st.SetSlot(100 * cfg.SlotsPerEpoch))
+	st.ValidatorSet().Set(int(validatorIndex), solid.NewValidatorFromParameters(
+		common.Bytes48{}, common.Hash{}, 0, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch,
+	))
+	t.Require().NoError(t.syncedData.OnHeadState(st))
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	exitAt := func(epoch uint64, immediate bool) *SignedVoluntaryExitForGossip {
+		return &SignedVoluntaryExitForGossip{
+			SignedVoluntaryExit: &cltypes.SignedVoluntaryExit{
+				VoluntaryExit: &cltypes.VoluntaryExit{Epoch: epoch, ValidatorIndex: validatorIndex},
+			},
+			ImmediateVerification: immediate,
+		}
+	}
+	first := exitAt(1, false)
+	second := exitAt(2, true)
+	result := make(chan error, 1)
+	go func() { result <- service.ProcessMessage(t.T().Context(), nil, first) }()
+	t.Require().Eventually(func() bool { return len(verifier.voluntaryExitVerify) == 1 }, time.Second, time.Millisecond)
+	queued := <-verifier.voluntaryExitVerify
+	callbacks, err := verifier.processSignatureVerification([]*AggregateVerificationData{queued})
+	t.Require().NoError(err)
+	t.Require().NoError(<-result)
+	t.Require().Len(callbacks, 1)
+
+	t.Require().ErrorIs(service.ProcessMessage(t.T().Context(), nil, second), ErrIgnore)
+	t.Require().Empty(t.operationsPool.VoluntaryExitsPool.Raw())
+	callbacks[0]()
+	t.Require().Equal([]*cltypes.SignedVoluntaryExit{first.SignedVoluntaryExit}, t.operationsPool.VoluntaryExitsPool.Raw())
+}
+
 func (t *voluntaryExitTestSuite) TestExitOfASeenValidatorIsIgnoredAfterManyOtherExits() {
 	const validatorIndex = uint64(10)
 	service := t.voluntaryExitService.(*voluntaryExitService)

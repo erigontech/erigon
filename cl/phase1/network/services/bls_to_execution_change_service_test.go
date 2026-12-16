@@ -43,6 +43,7 @@ import (
 type blsToExecutionChangeTestContext struct {
 	gomockCtrl     *gomock.Controller
 	operationsPool *pool.OperationsPool
+	emitters       *beaconevents.EventEmitter
 	syncedData     *synced_data.SyncedDataManager
 	beaconCfg      *clparams.BeaconChainConfig
 
@@ -61,6 +62,7 @@ func setupBLSToExecutionChangeTest(t *testing.T) (*blsToExecutionChangeTestConte
 	operationsPool := &pool.OperationsPool{
 		BLSToExecutionChangesPool: pool.NewOperationPool[common.Bytes96, *cltypes.SignedBLSToExecutionChange](10, "blsToExecutionChangesPool"),
 	}
+	emitters := beaconevents.NewEventEmitter()
 	_, st, _ := tests.GetCapellaRandom()
 
 	syncedData := synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
@@ -87,9 +89,10 @@ func setupBLSToExecutionChangeTest(t *testing.T) (*blsToExecutionChangeTestConte
 	return &blsToExecutionChangeTestContext{
 		gomockCtrl:     gomockCtrl,
 		operationsPool: operationsPool,
+		emitters:       emitters,
 		syncedData:     syncedData,
 		beaconCfg:      &clparams.MainnetBeaconConfig,
-		service:        NewBLSToExecutionChangeService(*operationsPool, beaconevents.NewEventEmitter(), syncedData, &clparams.MainnetBeaconConfig, clock, batchSignatureVerifier),
+		service:        NewBLSToExecutionChangeService(*operationsPool, emitters, syncedData, &clparams.MainnetBeaconConfig, clock, batchSignatureVerifier),
 		mockFuncs:      mockFuncs,
 	}, st
 }
@@ -425,6 +428,49 @@ func TestBlsToExecutionChangeSecondChangeOfAValidatorInOneBatchIsIgnored(t *test
 	)
 	require.NoError(t, errs[0])
 	require.ErrorIs(t, errs[1], ErrIgnore, "a second change of the validator must not be accepted")
+	require.Equal(t, []*cltypes.SignedBLSToExecutionChange{first.SignedBLSToExecutionChange}, testCtx.operationsPool.BLSToExecutionChangesPool.Raw())
+}
+
+func TestBlsToExecutionChangeRestDoesNotRestorePendingGossipClaim(t *testing.T) {
+	const validatorIndex = uint64(1)
+	testCtx, st := setupBLSToExecutionChangeTest(t)
+	service := testCtx.service.(*blsToExecutionChangeService)
+	verifier := NewBatchSignatureVerifier(t.Context(), nil)
+	service.batchSignatureVerifier = verifier
+	computeSigningRoot = func(ssz.HashableSSZ, []byte) ([32]byte, error) { return [32]byte{}, nil }
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	first := newSignedBLSToExecutionChangeForGossip(validatorIndex)
+	first.ImmediateVerification = false
+	second := newSignedBLSToExecutionChangeForGossip(validatorIndex)
+	second.ImmediateVerification = true
+	second.SignedBLSToExecutionChange.Message.To = common.Address{9}
+	second.SignedBLSToExecutionChange.Signature[0] = 9
+	st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(
+		int(validatorIndex),
+		matchingWithdrawalCredentials(testCtx.beaconCfg, first.SignedBLSToExecutionChange.Message.From),
+	)
+	syncHeadState(t, testCtx.syncedData, st)
+	result := make(chan error, 1)
+	go func() { result <- service.ProcessMessage(t.Context(), nil, first) }()
+	require.Eventually(t, func() bool { return len(verifier.blsToExecutionChangeVerify) == 1 }, time.Second, time.Millisecond)
+	queued := <-verifier.blsToExecutionChangeVerify
+	callbacks, err := verifier.processSignatureVerification([]*AggregateVerificationData{queued})
+	require.NoError(t, err)
+	require.NoError(t, <-result)
+	require.Len(t, callbacks, 1)
+
+	events := make(chan *beaconevents.EventStream, 1)
+	subscription := testCtx.emitters.Operation().Subscribe(events)
+	t.Cleanup(subscription.Unsubscribe)
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, second), ErrIgnore)
+	require.Empty(t, testCtx.operationsPool.BLSToExecutionChangesPool.Raw())
+	select {
+	case <-events:
+		t.Fatal("pending gossip change was published")
+	default:
+	}
+
+	callbacks[0]()
 	require.Equal(t, []*cltypes.SignedBLSToExecutionChange{first.SignedBLSToExecutionChange}, testCtx.operationsPool.BLSToExecutionChangesPool.Raw())
 }
 

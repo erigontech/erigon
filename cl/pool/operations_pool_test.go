@@ -404,6 +404,33 @@ func TestOperationPoolConcurrentInsertOfOneKeyStoresOnce(t *testing.T) {
 	}
 }
 
+func TestOperationPoolConcurrentInsertAndInsertAfterEvictionStoresOnce(t *testing.T) {
+	const rounds = 1000
+	operationPool := NewOperationPool[uint64, *cltypes.SignedBLSToExecutionChange](1, "test")
+	for key := range uint64(rounds) {
+		start := make(chan struct{})
+		var stored atomic.Int32
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				<-start
+				if operationPool.Insert(key, blsChange(key, 0)) {
+					stored.Add(1)
+				}
+			})
+			wg.Go(func() {
+				<-start
+				if operationPool.InsertAfterEviction(key, blsChange(key, 1)) {
+					stored.Add(1)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		require.Equal(t, int32(1), stored.Load())
+	}
+}
+
 func proposerSlashing(validatorIndex uint64, signatureByte byte) *cltypes.ProposerSlashing {
 	return &cltypes.ProposerSlashing{
 		Header1: &cltypes.SignedBeaconBlockHeader{

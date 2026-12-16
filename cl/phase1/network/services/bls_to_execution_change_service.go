@@ -167,31 +167,33 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 			if msg.ImmediateVerification {
 				s.immediateMu.Lock()
 			}
-			if s.seen.claim(change.ValidatorIndex) {
-				return nil
-			}
-			if msg.ImmediateVerification && !s.hasPooledChange(change.ValidatorIndex) {
-				restore = true
-				return nil
-			}
 			if msg.ImmediateVerification {
+				if s.seen.claim(change.ValidatorIndex) {
+					return nil
+				}
+				if !s.seen.isPending(change.ValidatorIndex) && !s.hasPooledChange(change.ValidatorIndex) {
+					restore = true
+					return nil
+				}
 				s.immediateMu.Unlock()
+				return ErrIgnore
 			}
-			return ErrIgnore
+			if !s.seen.claimPending(change.ValidatorIndex) {
+				return ErrIgnore
+			}
+			return nil
 		},
 	}
-	store := func() bool {
-		defer func() {
-			if msg.ImmediateVerification {
-				s.immediateMu.Unlock()
-			}
-		}()
-		return s.storeVerifiedChange(msg.SignedBLSToExecutionChange, restore)
-	}
 	if msg.ImmediateVerification {
-		return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, store)
+		return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, func() bool {
+			defer s.immediateMu.Unlock()
+			return s.storeVerifiedChange(msg.SignedBLSToExecutionChange, restore)
+		})
 	}
-	aggregateVerificationData.F = func() { store() }
+	aggregateVerificationData.F = func() {
+		defer s.seen.releasePending(change.ValidatorIndex)
+		s.storeVerifiedChange(msg.SignedBLSToExecutionChange, false)
+	}
 	return s.batchSignatureVerifier.VerifyBlsToExecutionChange(ctx, aggregateVerificationData)
 }
 

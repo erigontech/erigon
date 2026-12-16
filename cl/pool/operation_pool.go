@@ -30,6 +30,7 @@ type OperationPool[K comparable, T any] struct {
 	pool         *lru.Cache[K, T] // Map the Signature to the underlying object
 	recentlySeen sync.Map         // map from K to time.Time
 	lastPruned   atomic.Pointer[time.Time]
+	mu           sync.Mutex
 }
 
 func NewOperationPool[K comparable, T any](capacity int, matricName string) *OperationPool[K, T] {
@@ -45,6 +46,12 @@ func NewOperationPool[K comparable, T any](capacity int, matricName string) *Ope
 
 // A key inserted within lifeSpan is skipped, even if the pool has dropped it since.
 func (o *OperationPool[K, T]) Insert(k K, operation T) (stored bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.insert(k, operation)
+}
+
+func (o *OperationPool[K, T]) insert(k K, operation T) (stored bool) {
 	// LoadOrStore boxes the key and the value even when the key is present; Load does not.
 	if _, ok := o.recentlySeen.Load(k); ok {
 		return false
@@ -69,18 +76,20 @@ func (o *OperationPool[K, T]) Insert(k K, operation T) (stored bool) {
 }
 
 func (o *OperationPool[K, T]) InsertAfterEviction(k K, operation T) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if o.pool.Contains(k) {
 		return false
 	}
 	_, removed := o.recentlySeen.LoadAndDelete(k)
 	if !removed {
-		return o.Insert(k, operation)
+		return o.insert(k, operation)
 	}
 	if o.pool.Contains(k) {
 		o.recentlySeen.Store(k, time.Now())
 		return false
 	}
-	return o.Insert(k, operation)
+	return o.insert(k, operation)
 }
 
 func (o *OperationPool[K, T]) DeleteIfExist(k K) (removed bool) {

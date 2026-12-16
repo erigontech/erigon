@@ -207,22 +207,27 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 			if msg.ImmediateVerification {
 				s.immediateMu.Lock()
 			}
-			if s.seen.claim(voluntaryExit.ValidatorIndex) {
-				return nil
-			}
-			if msg.ImmediateVerification && !s.operationsPool.VoluntaryExitsPool.Has(voluntaryExit.ValidatorIndex) {
-				restore = true
-				return nil
-			}
 			if msg.ImmediateVerification {
+				if s.seen.claim(voluntaryExit.ValidatorIndex) {
+					return nil
+				}
+				if !s.seen.isPending(voluntaryExit.ValidatorIndex) && !s.operationsPool.VoluntaryExitsPool.Has(voluntaryExit.ValidatorIndex) {
+					restore = true
+					return nil
+				}
 				s.immediateMu.Unlock()
+				return ErrIgnore
 			}
-			return ErrIgnore
+			if !s.seen.claimPending(voluntaryExit.ValidatorIndex) {
+				return ErrIgnore
+			}
+			return nil
 		},
 	}
 
 	if !msg.ImmediateVerification {
 		aggregateVerificationData.F = func() {
+			defer s.seen.releasePending(voluntaryExit.ValidatorIndex)
 			s.storeVerifiedExit(msg.SignedVoluntaryExit, false)
 		}
 		return s.batchSignatureVerifier.VerifyVoluntaryExit(ctx, aggregateVerificationData)
