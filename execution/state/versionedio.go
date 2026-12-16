@@ -1845,16 +1845,19 @@ func (ws *WriteSet) DelNonce(addr accounts.Address) {
 	delCell(ws, ws.nonce, addr, releaseVWNonce)
 }
 
-func (ws *WriteSet) DelSelfDestruct(addr accounts.Address) {
+// restoreSelfDestruct sets addr's selfDestruct marker back to its pre-destruct value prev on
+// revert, and drops the ValuesPath cell when that leaves it contentless. A self-destruct that
+// allocated the cell only to carry its marker (prev=false) is dropped so the account reads its
+// committed base again; a lingering bare marker (nil address, no record) otherwise reads as a
+// removal, leaving the reverted account absent. A destruct over an already-destructed account
+// (prev=true) keeps the marker — the cell is not contentless — so it is never dropped. One path,
+// so the drop does not depend on how the revert routed here (R10).
+func (ws *WriteSet) restoreSelfDestruct(addr accounts.Address, prev bool) {
 	vw, ok := ws.accountValues[addr]
 	if !ok {
 		return
 	}
-	vw.Val.selfDestruct = false
-	// The destruct allocated this ValuesPath cell only to carry its marker. With the marker
-	// cleared and nothing else on it, drop the cell so the account reads from its committed
-	// base again; a lingering bare marker (nil address) otherwise reads as a removal, which
-	// would leave a reverted self-destruct's account absent.
+	vw.Val.selfDestruct = prev
 	if vw.Val.contentless() {
 		ws.DelAccountValues(addr)
 	}
@@ -1920,12 +1923,6 @@ func (ws *WriteSet) updateStorage(addr accounts.Address, key accounts.StorageKey
 func (ws *WriteSet) updateNonce(addr accounts.Address, val uint64) {
 	if vw, ok := ws.nonce[addr]; ok {
 		vw.Val = val
-	}
-}
-
-func (ws *WriteSet) updateSelfDestruct(addr accounts.Address, val bool) {
-	if vw, ok := ws.accountValues[addr]; ok {
-		vw.Val.selfDestruct = val
 	}
 }
 

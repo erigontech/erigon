@@ -164,7 +164,7 @@ func (av *accountValues) IsNil() bool { return av.address.IsNil() }
 func (av accountValues) Incarnation() uint64 { return av.incarnation }
 
 // contentless reports a bare marker carrying nothing: no account record and neither lifecycle
-// flag. Such a ValuesPath cell is indistinguishable from no cell; DelSelfDestruct drops the
+// flag. Such a ValuesPath cell is indistinguishable from no cell; restoreSelfDestruct drops the
 // self-destruct write from the write set so no such marker is published — nothing drops a
 // published cell (the frontier hides a superseded write; it is never removed).
 func (av *accountValues) contentless() bool {

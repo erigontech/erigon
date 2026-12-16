@@ -628,18 +628,20 @@ tests only for genuine gaps. Representative existing coverage per rule:
   the tx's post-state, authoritative); conformance oracle = EEST `tests-bal` via `make eest-devnet`.
   See R14's provenance note.**
 
-- **R10 revert is a left-inverse** — reverting a committed burning self-destruct (one that
-  allocated the account's ValuesPath cell) must drop that cell, so the account reads its
-  committed base again; a content-less bare marker left behind reads as a removal. The create and
-  repeat-destruct paths revert by other journal entries (`deleteAddr`, `updateSelfDestruct(prev)`)
-  and never leave this leftover, so the rule is scoped to the allocating self-destruct.
+- **R10 revert is a left-inverse** — reverting a self-destruct must restore the marker to its
+  pre-destruct value, and drop the account's ValuesPath cell when that leaves it contentless, so the
+  account reads its committed base again; a content-less bare marker left behind reads as a removal.
+  The create path reverts separately by `deleteAddr` (`kindCreateObject`).
   Formal: `spec/cellstore/CellStore.lean` `Revert.revert_restores_base` stated over `existsRead`
   (the Go read) + `Revert.revertBuggy_breaks_law` (falsifiability — the regressed revert fails
-  it). Code: `WriteSet.DelSelfDestruct` (the contentless drop), the `kindSelfdestruct` revert
-  (`journal.go`), and `accountValues.contentless()`. The allocating self-destruct reverts through
-  `DelSelfDestruct`, which consults `contentless()` and drops; the repeat-destruct branch
-  (`updateSelfDestruct(prev)`, committed=false) restores `prev=true` and so never produces a
-  contentless cell. Coverage: `TestBurnSelfDestructRevert_AccountSurvives`,
+  it). Code: `WriteSet.restoreSelfDestruct` sets the marker to `prev` and drops the cell iff
+  `accountValues.contentless()`, called once from the `kindSelfdestruct` revert (`journal.go`). The
+  allocating destruct (`prev=false`) clears the marker and drops the now-contentless cell; a repeat
+  destruct (`prev=true`) restores the marker, which is never contentless, so the cell is kept. One
+  cleanup path, so the drop no longer depends on how the revert routed here (previously two
+  functions — `DelSelfDestruct` dropped, `updateSelfDestruct` did not — safe only via the
+  `committed == !prev` invariant). Coverage: `TestRestoreSelfDestruct_DropsIffContentless` (the
+  unified contract), `TestBurnSelfDestructRevert_AccountSurvives`,
   `TestNoMaterialize_RevertedRepeatDestructAfterBurnKeepsBalanceDeleted` (the repeat-destruct path),
   `reverted_create_phantom_test.go` (`TestRevertedFreshCreate_NoPhantom`/`TestRevertedRecreate_NoPhantom`),
   `TestEIP8246PreserveSelfDestructRevert`.

@@ -399,12 +399,12 @@ end Lifecycle
 
   The law is stated over `existsRead` — the read the Go code actually performs — so it is
   falsifiable: the fixed `revert` satisfies it, the regressed `revertBuggy` does NOT
-  (`revertBuggy_breaks_law`). It is deliberately scoped to this case. The create path reverts
-  by `deleteAddr` (journal.go kindCreateObject) and a repeat destruct by `updateSelfDestruct
-  (prev)` (kindSelfdestruct, committed=false) — different journal entries that never leave this
-  leftover — so no single "clear-and-drop" models them;
-  `TestNoMaterialize_RevertedRepeatDestructAfterBurnKeepsBalanceDeleted`
-  pins the repeat case the drop would wrongly erase.
+  (`revertBuggy_breaks_law`). The Go `kindSelfdestruct` revert is a single clear-and-drop,
+  `restoreSelfDestruct(prev)`: it sets the marker to `prev` and drops the cell iff contentless. The
+  allocating destruct (`prev=false`) drops; a repeat destruct (`prev=true`) restores a non-contentless
+  marker, so the gate keeps it — `TestNoMaterialize_RevertedRepeatDestructAfterBurnKeepsBalanceDeleted`
+  pins that the drop does not erase the repeat case. The create path reverts separately by `deleteAddr`
+  (journal.go kindCreateObject).
 -/
 namespace Revert
 

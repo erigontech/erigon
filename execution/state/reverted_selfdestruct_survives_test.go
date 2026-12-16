@@ -58,3 +58,41 @@ func TestBurnSelfDestructRevert_AccountSurvives(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(5), nonce, "revert leaves the original nonce")
 }
+
+// restoreSelfDestruct is the single revert cleanup for a self-destruct marker: it sets the marker
+// back to prev and drops the ValuesPath cell when that leaves it contentless. The drop must not
+// depend on how the revert routed here (the old DelSelfDestruct dropped, updateSelfDestruct did
+// not); this pins the unified contract directly.
+func TestRestoreSelfDestruct_DropsIffContentless(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress(common.HexToAddress("0x5de570"))
+	ver := Version{TxIndex: 1, Incarnation: 0}
+
+	// prev=false over a bare marker (no record, no create): clearing it leaves the cell
+	// contentless, so it is dropped and the account reads its base again.
+	bare := &WriteSet{}
+	bare.accountValuesVW(addr, ver).Val.selfDestruct = true
+	bare.restoreSelfDestruct(addr, false)
+	_, ok := bare.GetAccountValues(addr)
+	require.False(t, ok, "a now-contentless marker must be dropped on revert")
+
+	// prev=false over a cell that also creates the account: the marker clears but the cell
+	// stays, because createContract keeps it non-contentless.
+	created := &WriteSet{}
+	cvw := created.accountValuesVW(addr, ver)
+	cvw.Val.selfDestruct = true
+	cvw.Val.createContract = true
+	created.restoreSelfDestruct(addr, false)
+	got, ok := created.GetAccountValues(addr)
+	require.True(t, ok, "a cell with other content must be kept")
+	require.False(t, got.Val.selfDestruct, "the marker must be cleared")
+
+	// prev=true (repeat destruct over an already-destructed account): the marker is restored,
+	// so the cell is never contentless and is kept.
+	repeat := &WriteSet{}
+	repeat.accountValuesVW(addr, ver).Val.selfDestruct = true
+	repeat.restoreSelfDestruct(addr, true)
+	got, ok = repeat.GetAccountValues(addr)
+	require.True(t, ok, "a restored marker keeps the cell")
+	require.True(t, got.Val.selfDestruct, "prev=true restores the marker")
+}
