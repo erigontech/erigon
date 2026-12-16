@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
@@ -95,6 +96,30 @@ func TestIntegrityAccessorSalt(t *testing.T) {
 	err = ac.IntegrityAccessorSalt(canceled, false, 0)
 	require.ErrorIs(t, err, context.Canceled)
 	require.ErrorContains(t, err, "-accounts.0-16.kvei")
+}
+
+func TestIntegrityAccessorSaltReportsATruncatedKv(t *testing.T) {
+	db, agg := testDbAggregatorWithFiles(t, &testAggConfig{stepSize: 10})
+
+	matches, err := filepath.Glob(filepath.Join(agg.Dirs().SnapDomain, "*-accounts.0-16.kv"))
+	require.NoError(t, err)
+	require.Len(t, matches, 1)
+	kvPath := matches[0]
+	d, err := seg.NewDecompressor(kvPath)
+	require.NoError(t, err)
+	dataLen := int64(d.MakeGetter().DataLen())
+	cut := d.Size() - dataLen + dataLen/16 + 3
+	d.Close()
+	agg.Close()
+	require.NoError(t, os.Truncate(kvPath, cut))
+	agg = state.NewTest(agg.Dirs()).StepSize(10).Logger(log.New()).MustOpen(t.Context())
+	t.Cleanup(agg.Close)
+	require.NoError(t, agg.OpenFolder(db))
+
+	ac := agg.BeginFilesRo()
+	defer ac.Close()
+	err = ac.IntegrityAccessorSalt(t.Context(), false, 0)
+	require.ErrorContains(t, err, filepath.Base(kvPath))
 }
 
 func TestIntegrityAccessorSaltWithoutSalt(t *testing.T) {
