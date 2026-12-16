@@ -499,9 +499,17 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		SignRoots:   [][]byte{signingRoot[:]},
 		Pks:         [][]byte{pubKey[:]},
 		SendingPeer: att.Receiver,
+		// Claimed only now: a message dropped before its signature was
+		// verified must not consume the validator's slot for the epoch.
+		Claim: func() error {
+			if !s.validatorVotes.claim(vIndex, targetEpoch) {
+				return fmt.Errorf("%w: %w", ErrIgnore, ErrAttestationAlreadySeen)
+			}
+			return nil
+		},
 	}
 	aggregateVerificationData.F = func() {
-		s.onVerifiedAttestation(vIndex, targetEpoch, attestation, att, aggregateVerificationData.VerifiedSignature(0))
+		s.onVerifiedAttestation(attestation, att, aggregateVerificationData.VerifiedSignature(0))
 	}
 
 	if att.ImmediateProcess {
@@ -520,14 +528,9 @@ func contains[T uint32 | uint64](target uint64, slices []T) int {
 	return -1
 }
 
-func (s *attestationService) onVerifiedAttestation(vIndex, targetEpoch uint64, attestation *solid.Attestation, att *AttestationForGossip, sig *bls.Signature) {
+func (s *attestationService) onVerifiedAttestation(attestation *solid.Attestation, att *AttestationForGossip, sig *bls.Signature) {
 	start := time.Now()
 	defer monitor.ObserveAggregateAttestation(start)
-	// Claimed only now: a message dropped before its signature was
-	// verified must not consume the validator's slot for the epoch.
-	if !s.validatorVotes.claim(vIndex, targetEpoch) {
-		return
-	}
 	if err := s.aggregationPool.AddVerifiedAttestation(attestation, sig); errors.Is(err, aggregation.ErrPoolLimit) || errors.Is(err, aggregation.ErrVoterAlreadyCounted) {
 		dataRoot, _ := attestation.Data.HashSSZ()
 		log.Debug("aggregation pool refused attestation", "slot", attestation.Data.Slot,
