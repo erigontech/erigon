@@ -246,7 +246,7 @@ func testStallValidationAcceptsAggregateFromWire(t *testing.T, version clparams.
 	signed.SetVersion(version)
 	encoded, err := signed.EncodeSSZ(nil)
 	require.NoError(t, err)
-	decodedService := NewAggregateAndProofService(
+	decodedService, _ := NewAggregateAndProofService(
 		t.Context(),
 		fixture.synced,
 		fixture.store,
@@ -461,7 +461,7 @@ func TestStallValidationRejectsStaleAggregate(t *testing.T) {
 			s := newStallAttestationSetup(t, f, slot, target)
 			wire := encodeStallAggregate(t, f, s, slot, clparams.ElectraVersion)
 			clock := clockAtSlot(&f.config, clockSlot, test.clockOffset)
-			service := NewAggregateAndProofService(
+			service, _ := NewAggregateAndProofService(
 				t.Context(), f.synced, f.store, clock, &f.config, aggregateTestNetworkConfig,
 				pool.NewOperationsPool(&f.config), true, NewBatchSignatureVerifier(t.Context(), nil),
 				false,
@@ -541,7 +541,7 @@ func TestStallGossipWindowAggregateSlots(t *testing.T) {
 			require.True(t, f.store.StallObserved(nowSlot))
 			s := newStallAttestationSetup(t, f, slot, target)
 			wire := encodeStallAggregate(t, f, s, slot, clparams.ElectraVersion)
-			service := NewAggregateAndProofService(
+			service, _ := NewAggregateAndProofService(
 				t.Context(), f.synced, f.store, clockAtSlot(&f.config, nowSlot, test.clockOffset),
 				&f.config, aggregateTestNetworkConfig, pool.NewOperationsPool(&f.config), true, NewBatchSignatureVerifier(t.Context(), nil),
 				false,
@@ -618,7 +618,7 @@ func TestStallValidationRequiresTheSelectedHead(t *testing.T) {
 			}
 			s := newStallAttestationSetup(t, f, slot, target)
 			wire := encodeStallAggregate(t, f, s, slot, clparams.ElectraVersion)
-			service := NewAggregateAndProofService(
+			service, _ := NewAggregateAndProofService(
 				t.Context(), f.synced, f.store, f.clock, &f.config, aggregateTestNetworkConfig,
 				pool.NewOperationsPool(&f.config), true, NewBatchSignatureVerifier(t.Context(), nil),
 				false,
@@ -709,7 +709,7 @@ func testGossipWindowLowerEdgeAggregate(t *testing.T, version clparams.StateVers
 	wire, err := signed.EncodeSSZ(nil)
 	require.NoError(t, err)
 	process := func(offset time.Duration) error {
-		service := NewAggregateAndProofService(t.Context(), f.synced, f.store, clockAtSlot(&f.config, headSlot, offset),
+		service, _ := NewAggregateAndProofService(t.Context(), f.synced, f.store, clockAtSlot(&f.config, headSlot, offset),
 			&f.config, aggregateTestNetworkConfig, pool.NewOperationsPool(&f.config), true,
 			NewBatchSignatureVerifier(t.Context(), nil), false)
 		decoded, err := service.DecodeGossipMessage("peer", wire, version)
@@ -791,7 +791,7 @@ func testAdmittedSlotBoundaryAggregate(t *testing.T, version clparams.StateVersi
 	f, s, slot := newAdmittedSlotBoundaryFixture(t, version)
 	wire := encodeStallAggregate(t, f, s, slot, version)
 	process := func(offset time.Duration) error {
-		service := NewAggregateAndProofService(t.Context(), f.synced, f.store, clockAtSlot(&f.config, slot, offset),
+		service, _ := NewAggregateAndProofService(t.Context(), f.synced, f.store, clockAtSlot(&f.config, slot, offset),
 			&f.config, s.netCfg, pool.NewOperationsPool(&f.config), true, NewBatchSignatureVerifier(t.Context(), nil), false)
 		decoded, err := service.DecodeGossipMessage("peer", wire, version)
 		if err != nil {

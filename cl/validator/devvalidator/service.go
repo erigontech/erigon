@@ -266,7 +266,7 @@ func (s *Service) slotLoop(ctx context.Context) {
 		// Attest for all validators with duties at this slot.
 		s.maybeAttest(ctx, currentSlot)
 
-		// Submit sync committee messages for validators in the current committee.
+		// Submit sync committee messages for the signing committee.
 		s.maybeSyncCommittee(ctx, currentSlot)
 
 		// Wait for next slot.

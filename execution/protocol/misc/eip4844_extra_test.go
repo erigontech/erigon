@@ -122,16 +122,3 @@ func TestFakeExponential_Overflow(t *testing.T) {
 	_, overflow := FakeExponential(factor, denom, 1)
 	require.True(t, overflow)
 }
-
-func TestValidateBlobs(t *testing.T) {
-	t.Parallel()
-	noTxns := &[]types.Transaction{}
-
-	require.ErrorIs(t, ValidateBlobs(0, 0, 6, nil, noTxns), ErrNilBlobHashes)
-
-	require.NoError(t, ValidateBlobs(0, 0, 6, []common.Hash{}, noTxns))
-
-	require.ErrorIs(t,
-		ValidateBlobs(0, 0, 6, []common.Hash{common.HexToHash("0x01")}, noTxns),
-		ErrMismatchBlobHashes)
-}

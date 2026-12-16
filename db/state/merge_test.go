@@ -1434,7 +1434,7 @@ func TestHistoryOnlyMergePairsWithIndex(t *testing.T) {
 	index := merged.dIdx[domain]
 	require.NotNil(t, index)
 	source.Close()
-	agg.integrateMergedDirtyFiles(merged)
+	agg.IntegrateMergedDirtyFiles(merged)
 
 	read := agg.BeginFilesRo()
 	defer read.Close()

@@ -28,6 +28,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -57,9 +58,10 @@ func confirmStatusCode(t *testing.T, got, want int) {
 	t.Fatalf("response status code: got %d, want %d", got, want)
 }
 
-func confirmRequestValidationCode(t *testing.T, method, contentType, body string, expectedStatusCode int) {
+func confirmRequestValidationCode(t *testing.T, method, contentType string, contentLength int64, expectedStatusCode int) {
 	t.Helper()
-	request := httptest.NewRequestWithContext(t.Context(), method, "http://url.com", strings.NewReader(body))
+	request := httptest.NewRequestWithContext(t.Context(), method, "http://url.com", nil)
+	request.ContentLength = contentLength
 	if len(contentType) > 0 {
 		request.Header.Set("Content-Type", contentType)
 	}
@@ -75,25 +77,23 @@ func confirmRequestValidationCode(t *testing.T, method, contentType, body string
 }
 
 func TestHTTPErrorResponseWithDelete(t *testing.T) {
-	confirmRequestValidationCode(t, http.MethodDelete, contentType, "", http.StatusMethodNotAllowed)
+	confirmRequestValidationCode(t, http.MethodDelete, contentType, 0, http.StatusMethodNotAllowed)
 }
 
 func TestHTTPErrorResponseWithPut(t *testing.T) {
-	confirmRequestValidationCode(t, http.MethodPut, contentType, "", http.StatusMethodNotAllowed)
+	confirmRequestValidationCode(t, http.MethodPut, contentType, 0, http.StatusMethodNotAllowed)
 }
 
 func TestHTTPErrorResponseWithMaxContentLength(t *testing.T) {
-	body := make([]rune, MaxRequestContentLength+1)
-	confirmRequestValidationCode(t,
-		http.MethodPost, contentType, string(body), http.StatusRequestEntityTooLarge)
+	confirmRequestValidationCode(t, http.MethodPost, contentType, MaxRequestContentLength+1, http.StatusRequestEntityTooLarge)
 }
 
 func TestHTTPErrorResponseWithEmptyContentType(t *testing.T) {
-	confirmRequestValidationCode(t, http.MethodPost, "", "", http.StatusUnsupportedMediaType)
+	confirmRequestValidationCode(t, http.MethodPost, "", 0, http.StatusUnsupportedMediaType)
 }
 
 func TestHTTPErrorResponseWithValidRequest(t *testing.T) {
-	confirmRequestValidationCode(t, http.MethodPost, contentType, "", 0)
+	confirmRequestValidationCode(t, http.MethodPost, contentType, 0, 0)
 }
 
 func confirmHTTPRequestYieldsStatusCode(t *testing.T, method, contentType, body string, expectedStatusCode int) {
@@ -606,6 +606,127 @@ func TestReadAllBody(t *testing.T) {
 	}
 }
 
+// TestHTTPLargeBodyAllocations checks that a body above smallBodyLimit with a true
+// Content-Length is read without growing the buffer in many small steps.
+func TestHTTPLargeBodyAllocations(t *testing.T) {
+	param := strings.Repeat("a", 5*int(smallBodyLimit)+12345)
+	body := `{"jsonrpc":"2.0","id":1,"method":"test_echo","params":["` + param + `"]}`
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+	codec := newHTTPServerConn(req, io.Discard, req.Body)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	msgs, _, err := codec.ReadBatch(0)
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, uint64(3*len(body)), "bytes allocated for a %d-byte body", len(body))
+}
+
+// TestReadAllBodyLyingSize checks that a declared size larger than the body does not
+// drive an allocation before the bytes arrive.
+func TestReadAllBodyLyingSize(t *testing.T) {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, err := readAllBody(strings.NewReader("{}"), MaxRequestContentLength)
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	require.Equal(t, "{}", string(got))
+	require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, uint64(2*smallBodyLimit))
+}
+
+// chunkReader returns at most chunk bytes per Read, and EOF with the last bytes when eofWithData.
+type chunkReader struct {
+	data        []byte
+	chunk       int
+	eofWithData bool
+}
+
+func (r *chunkReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p[:min(len(p), r.chunk)], r.data)
+	r.data = r.data[n:]
+	if r.eofWithData && len(r.data) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// TestReadAllBodyLarge checks bodies around and above smallBodyLimit with true, missing and
+// lying sizes, and the final buffer bound for a true size.
+func TestReadAllBodyLarge(t *testing.T) {
+	lim := int(smallBodyLimit)
+	for _, n := range []int{lim - 1, lim, lim + 1, 2*lim - 1, 2 * lim, 2*lim + 1, 4 * lim, 5*lim + 300_000, 8 * lim} {
+		want := make([]byte, n)
+		for i := range want {
+			want[i] = byte(i * 7)
+		}
+		for _, size := range []int{n, 0, n / 2, n * 2, lim} {
+			for _, chunk := range []int{1 << 15, 4093, 1 << 20} {
+				for _, eof := range []bool{false, true} {
+					got, err := readAllBody(&chunkReader{data: want, chunk: chunk, eofWithData: eof}, size)
+					require.NoError(t, err)
+					require.True(t, bytes.Equal(want, got), "n %d size %d chunk %d: content differs", n, size, chunk)
+					if size == n {
+						require.Equal(t, max(n+1, 512), cap(got), "n %d true size", n)
+					}
+				}
+			}
+		}
+	}
+}
+
+// capReader sees each buffer readAllBody offers: its capacity is the bytes read so far plus len(p).
+type capReader struct {
+	data     []byte
+	read     int
+	maxRatio float64
+	lastCap  int
+	grows    int
+}
+
+func (r *capReader) Read(p []byte) (int, error) {
+	if c := r.read + len(p); c != r.lastCap {
+		if r.lastCap != 0 {
+			r.grows++
+		}
+		r.lastCap = c
+	}
+	if r.read >= int(smallBodyLimit) {
+		r.maxRatio = max(r.maxRatio, float64(r.read+len(p))/float64(r.read))
+	}
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p[:min(len(p), 1<<15)], r.data)
+	r.data, r.read = r.data[n:], r.read+n
+	return n, nil
+}
+
+// TestReadAllBodyGrowthBound checks that past smallBodyLimit the buffer stays within 2.5x of
+// the bytes read, with and without a declared size.
+func TestReadAllBodyGrowthBound(t *testing.T) {
+	n := 5*int(smallBodyLimit) + 300_000
+	for _, size := range []int{n, 0, 1 << 25} {
+		r := &capReader{data: make([]byte, n)}
+		_, err := readAllBody(r, size)
+		require.NoError(t, err)
+		require.LessOrEqual(t, r.maxRatio, 2.5, "size %d", size)
+	}
+}
+
+// TestReadAllBodyTrueSizeGrows checks that a body with a true size grows no more often than it must.
+func TestReadAllBodyTrueSizeGrows(t *testing.T) {
+	lim := int(smallBodyLimit)
+	for _, tc := range []struct{ n, grows int }{{lim, 0}, {lim + 1, 0}, {2*lim + 10, 1}, {5*lim + 300_000, 3}} {
+		r := &capReader{data: make([]byte, tc.n)}
+		_, err := readAllBody(r, tc.n)
+		require.NoError(t, err)
+		require.Equal(t, tc.grows, r.grows, "n %d", tc.n)
+	}
+}
+
 // TestReadAllBodyError checks that a read failure is reported rather than
 // treated as the end of the body.
 func TestReadAllBodyError(t *testing.T) {
@@ -979,7 +1100,7 @@ func TestHTTPRequestValidationContentTypes(t *testing.T) {
 		{"text/plain", http.StatusUnsupportedMediaType},
 	} {
 		t.Run(tc.contentType, func(t *testing.T) {
-			confirmRequestValidationCode(t, http.MethodPost, tc.contentType, "", tc.want)
+			confirmRequestValidationCode(t, http.MethodPost, tc.contentType, 0, tc.want)
 		})
 	}
 }

@@ -518,6 +518,9 @@ func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (*Downl
 		}
 	}
 
+	if cfg.WaitPublicIp != nil {
+		cfg.WaitPublicIp()
+	}
 	m, torrentClient, err := newTorrentClient(cfg.Dirs.Snap, cfg.ClientConfig)
 	if err != nil {
 		return nil, fmt.Errorf("newTorrentClient: %w", err)
@@ -1594,7 +1597,7 @@ func (d *Downloader) addNewSeedableFile(ctx context.Context, name string, publis
 		}
 	}
 	// if we don't have the torrent file we build it if we have the .seg file
-	_, err := buildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS, dbg.DownloaderHybridTorrents, published)
+	_, err := BuildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS)
 	if err != nil {
 		return fmt.Errorf("building metainfo for new seedable file: %w", err)
 	}
@@ -2152,12 +2155,12 @@ func (d *Downloader) prepareLocalDataForDownload(
 // none is on disk. Must run without d.lock: addCompleteTorrent takes it and the lock is not
 // reentrant, so calling this under it deadlocks. Deriving also hashes the whole file. A ctx-caused
 // failure is returned but not logged; the batch counts those into one drop total.
-func (d *Downloader) seedKeptSnapshot(ctx context.Context, name string, published metainfo.Hash) error {
+func (d *Downloader) seedKeptSnapshot(ctx context.Context, name string) error {
 	if err := d.removeMalformedMetainfo(name); err != nil {
 		d.log(log.LvlWarn, "cannot remove malformed metainfo", "err", err, "name", name)
 		return err
 	}
-	err := d.addNewSeedableFile(ctx, name, published)
+	err := d.AddNewSeedableFile(ctx, name)
 	if err != nil && ctx.Err() == nil {
 		d.log(log.LvlWarn, "cannot seed kept local snapshot", "err", err, "name", name)
 	}
@@ -2262,9 +2265,10 @@ func (d *Downloader) applyMetainfo(
 	if err != nil {
 		return
 	}
-	// The only field which can be verified, and isn't erigon-wide configuration (for now). If it
-	// errors we also don't currently care, it's BitTorrent v2, and we're not using it.
-	t.AddPieceLayers(mi.PieceLayers)
+	// The only field which can be verified, and isn't erigon-wide configuration (for now).
+	for _, layerErr := range t.AddPieceLayers(mi.PieceLayers) {
+		d.logger.Warn("[Downloader] invalid piece layer in metainfo", "name", t.Name(), "err", layerErr)
+	}
 	return
 }
 

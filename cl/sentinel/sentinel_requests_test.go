@@ -130,7 +130,11 @@ func newTestP2PManager(t *testing.T, ethClock eth_clock.EthereumClock) p2p.P2PMa
 		MaxPeerCount:  100,
 	}, log.New(), ethClock)
 	noErr(err)
-	t.Cleanup(func() { pm.Host().Close() })
+	t.Cleanup(func() {
+		pm.Host().Close()
+		pm.UDPv5Listener().Close()
+		pm.UDPv5Listener().LocalNode().Database().Close()
+	})
 	return pm
 }
 

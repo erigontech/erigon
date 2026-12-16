@@ -421,10 +421,10 @@ func TestPoolRoTxOpenFailureIsOperational(t *testing.T) {
 func TestPoolStepPanicIsOperational(t *testing.T) {
 	pe, be := newPoolUnit(t, 3)
 	pt := newPoolUnitTask(be, 1)
-	pt.next = psRecheck
+	pt.next = psRun
 
-	pt.step(pe.pool, nil)
-	requireOperational(t, pe, "self-loop worker panic (block 1 tx 1)")
+	pt.step(pe.pool, &poolWorker{tx: &accountReadsTx{}})
+	requireOperational(t, pe, "self-loop worker panic (block 1 tx 1): self-loop: tx 1 run at incarnation 0 <= last-run 0")
 }
 
 func TestPoolBALSeededBlockMatchesUnseeded(t *testing.T) {

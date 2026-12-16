@@ -2505,7 +2505,7 @@ Options for configuring the [transaction pool](https://docs.erigon.tech/fundamen
   - Default: `30000`
 
 - `--txpool.globalqueue value`: Sets the maximum number of non-executable transaction slots for all accounts.
-  - Default: `30000`
+  - Default: `10000`
 
 - `--txpool.trace.senders value`: A comma-separated list of addresses whose transactions will be traced.
 - `--txpool.commit.every value`: Sets how often transactions are committed to storage.
@@ -2517,6 +2517,10 @@ Options for configuring the [transaction pool](https://docs.erigon.tech/fundamen
 - `--txpool.queued.dormancy value`: Evicts queued transactions from senders with no on-chain state changes for at least this duration (e.g. `3h`, `2h30m`).
   - Default: `3h0m0s`
   - Set to `0` to disable dormancy-based eviction.
+
+- `--txpool.newpeer.announcements value`: Sets the maximum number of transaction hashes announced to a newly connected peer. Pending transactions go first, then base-fee transactions, each in best-first order. Queued transactions are never announced to new peers.
+  - Default: `4096`
+  - Set to `0` to disable the limit.
 
 ### Network and Peers
 
@@ -2681,7 +2685,7 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
 
 - `--rpc.gascap value`: Sets a cap on gas usage for `eth_call`/`estimateGas`.
 
-  - Default: `50000000`
+  - Default: `200000000`
 
 - `--rpc.batch.limit value`: Sets the maximum number of requests in a batch.
 
@@ -3273,6 +3277,8 @@ The four below are parsed as base-10 integers. **An unparseable value panics at 
 - `DOWNLOADER_NETWORK_CHUNK_SIZE` - BitTorrent chunk request size, in bytes (default: `262144`, i.e. 256 KiB)
 
 `DOWNLOADER_PIECE_SIZE` sets the piece length of `.torrent` files that Erigon builds from local snapshot files (default: `16MB`, i.e. 16 MiB). Unlike the four above, it accepts unit suffixes such as `16MB`, `512KB` or a bare number of bytes. It must be a power of two from `16KB` to `256MB`, otherwise Erigon panics at startup. A different piece length gives a different infohash for the same file, so a `.torrent` built for a local file that has none may not match the published one.
+
+`DOWNLOADER_HYBRID_TORRENTS` makes those `.torrent` files hybrid, BitTorrent v1 and v2 (default: `true`). Set it to `false` to build v1-only torrents. Hybrid and v1-only torrents of the same file have different infohashes.
 
 ### Memory and Debugging Variables
 
@@ -4922,7 +4928,7 @@ Flags:
       --rpc.batch.concurrency uint                  Does limit amount of goroutines to process 1 batch request. Means 1 bach request can't overload server. 1 batch still can have unlimited amount of request (default 2)
       --rpc.batch.limit int                         Maximum number of requests in a batch (default 100)
       --rpc.evmtimeout duration                     Maximum amount of time to wait for the answer from EVM call. (default 5m0s)
-      --rpc.gascap uint                             Sets a cap on gas that can be used in eth_call/estimateGas (default 50000000)
+      --rpc.gascap uint                             Sets a cap on gas that can be used in eth_call/estimateGas (default 200000000)
       --rpc.overlay.getlogstimeout duration         Maximum amount of time to wait for the answer from the overlay_getLogs call. (default 5m0s)
       --rpc.overlay.replayblocktimeout duration     Maximum amount of time to wait for the answer to replay a single block when called from an overlay_getLogs call. (default 10s)
       --rpc.returndata.limit int                    Maximum number of bytes returned from eth_call or similar invocations (default 100000)
@@ -5082,9 +5088,10 @@ Flags:
       --txpool.blobslots uint              Max allowed total number of blobs (within type-3 txs) per account (default 48)
       --txpool.commit.every duration       How often transactions should be committed to the storage (default 15s)
       --txpool.globalbasefeeslots int      Maximum number of non-executable transactions where only not enough baseFee (default 30000)
-      --txpool.globalqueue int             Maximum number of non-executable transaction slots for all accounts (default 30000)
+      --txpool.globalqueue int             Maximum number of non-executable transaction slots for all accounts (default 10000)
       --txpool.globalslots int             Maximum number of executable transaction slots for all accounts (default 10000)
       --txpool.gossip.disable              Disabling p2p gossip of txs. Any txs received by p2p - will be dropped. Some networks like 'Optimism execution engine'/'Optimistic Rollup' - using it to protect against MEV attacks
+      --txpool.newpeer.announcements uint  Maximum number of transaction hashes announced to a newly connected peer, pending first, then base-fee; queued are never announced (0 = no limit) (default 4096)
       --txpool.pricebump uint              Price bump percentage to replace an already existing transaction (default 10)
       --txpool.pricelimit uint             Minimum gas price (fee cap) limit to enforce for acceptance into the pool (default 1)
       --txpool.totalblobpoollimit uint     Total limit of number of all blobs in txs within the txpool (default 480)
@@ -6259,7 +6266,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 #### Performance Considerations
 
-- Tracing methods (`debug_traceBlockByHash`, `debug_traceBlockByNumber`, `debug_traceTransaction`, `debug_traceCall`, `debug_traceCallMany`) support streaming for large results to reduce memory usage
+- Tracing methods (`debug_traceBlock`, `debug_traceBlockByHash`, `debug_traceBlockByNumber`, `debug_traceTransaction`, `debug_traceCall`, `debug_traceCallMany`) support streaming for large results to reduce memory usage
 - The `AccountRangeMaxResults` constant limits account range queries to 8192 results, or 256 when storage is included;
 - Memory and garbage collection (GC) control methods allow fine-tuning of node performance.
 - Some methods like `debug_accountRange` have compatibility layers for both Geth and legacy Erigon parameter formats.
@@ -6584,12 +6591,15 @@ Each `structLogs` entry has `pc`, `op`, `gas`, `gasCost` and `depth` (JSON numbe
 | `callTracer` | `onlyTopCall`, `withLog`, `includePrecompiles` (default `true`) |
 | `flatCallTracer` | `convertParityErrors`, `includePrecompiles` |
 | `prestateTracer` | `diffMode`, `disableCode`, `disableStorage`, `includeEmpty` |
+| `erc7562Tracer` | `ignoredOpcodes`, `withLog` |
 | `4byteTracer`, `noopTracer` | none |
 | `muxTracer` | an object that maps tracer names to their configuration |
 
 JavaScript tracers: `bigramTracer`, `evmdisTracer`, `opcountTracer`, `trigramTracer`, `unigramTracer`, and the legacy versions `callTracerLegacy`, `prestateTracerLegacy`, `4byteTracerLegacy` and `noopTracerLegacy`.
 
 `callTracer` frames omit `value` on `STATICCALL`, `to` on a failed `CREATE` or `CREATE2`, and `output` when it is empty. A reverted frame keeps the revert data in `output` and, when it can be decoded, the reason in `revertReason`. With `withLog`, logs of a failed frame and of its descendants are dropped. Each log has an `index` that is the log's index **within the block**, matching `eth_getLogs` and the receipts, in `debug_traceTransaction` and `debug_traceBlockByNumber`/`ByHash`; `debug_traceCall` counts from `0x0`, and `debug_traceCallMany` counts within each bundle. The root frame reports the transaction gas limit as `gas` and the receipt gas as `gasUsed`.
+
+`erc7562Tracer` returns a call tree like `callTracer`, where each frame also lists the opcodes it ran, the storage slots and transient slots it accessed and the code sizes it looked up, for the ERC-7562 validation rules; the root frame lists the `KECCAK256` preimages of the whole transaction. `ignoredOpcodes` replaces the default list of opcodes left out of `usedOpcodes`. A trace past 64 MiB fails with `trace exceeds the size limit`.
 
 #### Errors
 
@@ -6598,6 +6608,29 @@ JavaScript tracers: `bigramTracer`, `evmdisTracer`, `opcountTracer`, `trigramTra
 - The genesis block cannot be traced: `genesis is not traceable`.
 - A block that is not executed yet returns `block N is not executed (last executed: M)`.
 - In `debug_traceBlockByNumber` and `debug_traceBlockByHash`, a transaction whose trace fails does not stop the block: its entry carries `error` instead of `result`.
+
+### debug_traceBlock
+
+Returns Geth style transaction traces for an RLP-encoded block, which the node does not need to know. The canonical block, once it is executed and while its own history is kept, is traced as `debug_traceBlockByHash` traces it. Any other block is traced on the state at the end of its parent, which must be a canonical, executed block whose state history is kept, and its header is checked against that parent: from the merge on, and on a proof-of-stake parent, it must pass the proof-of-stake header checks, as in `engine_newPayload`, and before the merge the proof-of-work header checks other than the difficulty and the seal. A block with more transactions than its gas limit fits at the least gas a transaction uses is refused, as in `engine_newPayload`. The block's system calls run before its transactions, which share the block's gas and blob gas limits as in block execution: a transaction that cannot run gets an error in its own entry, and the first one that asks for more gas or blob gas than the earlier ones left gets an error in its own entry and ends the answer. Such a request ends as a whole at the server's EVM timeout (`--rpc.evmtimeout`), which also bounds the size of the answer. Two cases are refused for a block traced on its parent: block 1 of an AuRa chain, and `NoRefunds` before Amsterdam.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| block | DATA | RLP-encoded block |
+| config | Object (optional) | Trace configuration options |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_traceBlock","params":["0xf9...",{}],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description |
+| --- | --- |
+| Array | Array of transaction trace objects |
 
 ### debug_traceBlockByHash
 
@@ -7023,7 +7056,7 @@ Withdrawal entries are an Erigon extension: other clients report one result per 
 
 ## Fee accounting
 
-Historical replays and `trace_rawTransaction` apply normal fee accounting, including upfront charges, refunds and block-producer payments. This also applies to frame transactions, so their assertions observe the same fee debits as block execution.
+Historical replays and `trace_rawTransaction` apply normal fee accounting, including upfront charges, refunds and block-producer payments. This also applies to frame transactions, so frames observe the same balances as during block execution.
 
 `trace_call` and `trace_callMany` follow `eth_call`: a call with a zero effective gas price runs free and sees `BASEFEE` 0; a priced call must cover and pay for its gas. The gas is bought before execution, so balance reads observe the charge.
 
@@ -7047,7 +7080,7 @@ A failure inside the EVM, such as a revert or an out-of-gas halt, is reported in
 
 | Flag | Default | Effect on the `trace_*` methods |
 | --- | --- | --- |
-| `--rpc.gascap` | `50000000` | Gas limit of `trace_call` and `trace_callMany` calls without `gas`; larger supplied limits are reduced to it. A `trace_rawTransaction` transaction above it is rejected (`-38026`). |
+| `--rpc.gascap` | `200000000` | Gas limit of `trace_call` and `trace_callMany` calls without `gas`; larger supplied limits are reduced to it. A `trace_rawTransaction` transaction above it is rejected (`-38026`). |
 | `--rpc.evmtimeout` | `5m` | Time limit of an execution. `trace_call` and `trace_rawTransaction` abort the EVM (`execution aborted (timeout = …)`). `trace_filter` aborts the EVM in the same way, with the limit applied to each transaction. `trace_callMany` and the replay methods check it between transactions. |
 | `--rpc.blockrange.limit` | `1000` | Maximum `toBlock - fromBlock` of a `trace_filter` range, so the default allows 1,001 blocks; `0` means no limit. |
 | `--trace.compat` | `false` | Bug-for-bug compatibility with OpenEthereum: the error of a root `create` frame is not reported, and `vmTrace` operations have no `op` member. |
@@ -7262,7 +7295,7 @@ Fees and gas follow `eth_call`:
 - With a zero effective gas price (no fee field, or all of them `0`) the call pays no fee and sees `GASPRICE` and `BASEFEE` 0. The sender must still be able to transfer `value`.
 - The blob fee is decided on its own: a blob call with `maxFeePerBlobGas` omitted or `0` pays no blob fee and sees `BLOBBASEFEE` 0, a positive `maxFeePerBlobGas` is validated against the block blob base fee and charged, and a call without blob fields sees the `BLOBBASEFEE` of the block.
 - A priced call is validated against the block base fee and charged for its gas.
-- Without `gas`, the call gets `--rpc.gascap` (50,000,000 by default); a larger `gas` is reduced to it. With a nonzero gas price the sender must be able to pay for that whole limit, so set `gas` explicitly. An explicit `"gas": "0x0"` is a limit of zero and is rejected with `-38013`.
+- Without `gas`, the call gets `--rpc.gascap` (200,000,000 by default); a larger `gas` is reduced to it. With a nonzero gas price the sender must be able to pay for that whole limit, so set `gas` explicitly. An explicit `"gas": "0x0"` is a limit of zero and is rejected with `-38013`.
 
 #### Returns
 
@@ -8417,7 +8450,7 @@ Without state overrides, replay preserves the original gas budgets and charges f
 
 In this mode, replay can credit the transaction value to its recipient without debiting an underfunded sender. Gas refunds are also skipped, while tips are still credited to the block producer. These balance changes can affect later transactions and their logs.
 
-Blocks containing a frame transaction preserve the original gas budgets and normal fee accounting for **every transaction in the block**, even with overrides. Frame assertions can observe the fee effects of earlier transactions. An override that leaves a payer underfunded returns an error; code that exceeds its original budget runs out of gas. The RPC gas cap does not apply to these blocks or to replay without overrides.
+Blocks containing a frame transaction preserve the original gas budgets and normal fee accounting for **every transaction in the block**, even with overrides. A frame can read balances affected by fees paid earlier in the block. An override that leaves a payer underfunded returns an error; code that exceeds its original budget runs out of gas. The RPC gas cap does not apply to these blocks or to replay without overrides.
 
 ### `overlay_callConstructor`
 
@@ -8436,7 +8469,7 @@ Replays the transaction that deployed a contract using replacement initcode at t
 { "code": "0x<runtime_bytecode>" }
 ```
 
-A successful deployment returns `null` if its runtime code is empty, the factory reverts it, or `SELFDESTRUCT` deletes it in the same transaction. If an `ASSERT` frame fails, the method returns `null` for deployments rolled back with the transaction body. Deployments from the payment-approval frame survive that rollback.
+A successful deployment returns `null` if its runtime code is empty, the factory reverts it, or `SELFDESTRUCT` deletes it in the same transaction. A deployment rolled back by a failed atomic batch also returns `null`.
 
 If an accepted transaction never reaches the target creation during replay, the RPC returns `null`. For example, the factory may run out of gas before it executes `CREATE` or `CREATE2`.
 

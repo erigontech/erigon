@@ -2708,3 +2708,119 @@ func TestSharedDomain_DomainPutOwnedKeepsTheValue(t *testing.T) {
 	require.Equal(t, copied, got)
 	require.NotSame(t, &copied[0], &got[0])
 }
+
+// DomainDel of an account removes its storage and code; DeleteAccountNoCascade removes only the account.
+func TestSharedDomain_DeleteAccountNoCascadeKeepsStorageAndCode(t *testing.T) {
+	addr := common.HexToAddress("0x0000000000000000000000000000000000000004")
+	slot := common.Hash{31: 1}
+	storageKey := composite(addr[:], slot[:])
+	acc := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(1000)}
+	for _, tc := range []struct {
+		name string
+		del  func(sd *execctx.SharedDomains, tx kv.TemporalTx) error
+		kept bool
+	}{
+		{"DomainDel", func(sd *execctx.SharedDomains, tx kv.TemporalTx) error {
+			return sd.DomainDel(kv.AccountsDomain, tx, addr[:], 2, nil)
+		}, false},
+		{"DeleteAccountNoCascade", func(sd *execctx.SharedDomains, tx kv.TemporalTx) error {
+			return sd.DeleteAccountNoCascade(tx, addr[:], 2, nil)
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newTestDb(t, 100)
+			rwTx, err := db.BeginTemporalRw(t.Context())
+			require.NoError(t, err)
+			defer rwTx.Rollback()
+			domains, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+			require.NoError(t, err)
+			defer domains.Close()
+
+			require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, addr[:], accounts.SerialiseV3(&acc), 1, nil))
+			require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, storageKey, []byte{1}, 1, nil))
+			require.NoError(t, domains.DomainPut(kv.CodeDomain, rwTx, addr[:], []byte{0x60, 0x00}, 1, nil))
+			require.NoError(t, tc.del(domains, rwTx))
+
+			for _, d := range []struct {
+				domain kv.Domain
+				key    []byte
+			}{{kv.AccountsDomain, addr[:]}, {kv.StorageDomain, storageKey}, {kv.CodeDomain, addr[:]}} {
+				v, _, err := domains.GetLatest(d.domain, rwTx, d.key)
+				require.NoError(t, err)
+				require.Equal(t, tc.kept && d.domain != kv.AccountsDomain, len(v) > 0, "%s", d.domain)
+			}
+		})
+	}
+}
+
+// With storage wiped in memory, DomainDelPrefix hides the account's stored slots without deleting each one.
+func TestSharedDomain_InMemStorageWipes(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	addr := common.HexToAddress("0x0000000000000000000000000000000000000005")
+	other := common.HexToAddress("0x0000000000000000000000000000000000000006")
+	slot := func(b byte) []byte { h := common.Hash{31: b}; return h[:] }
+	stored, writtenBefore, writtenAfter := composite(addr[:], slot(1)), composite(addr[:], slot(2)), composite(addr[:], slot(3))
+	otherSlot := composite(other[:], slot(1))
+
+	db := newTestDb(t, 100)
+	rwTx, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	base, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+	require.NoError(t, err)
+	require.NoError(t, base.DomainPut(kv.StorageDomain, rwTx, stored, []byte{1}, 1, nil))
+	require.NoError(t, base.DomainPut(kv.StorageDomain, rwTx, otherSlot, []byte{1}, 1, nil))
+	require.NoError(t, base.Flush(t.Context(), rwTx))
+	base.Close()
+
+	domains, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+	require.NoError(t, err)
+	defer domains.Close()
+	require.NoError(t, domains.EnableInMemStorageWipes())
+	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, writtenBefore, []byte{2}, 2, nil))
+	require.NoError(t, domains.DomainDelPrefix(kv.StorageDomain, rwTx, addr[:], 3))
+	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, writtenAfter, []byte{3}, 4, nil))
+	_, _, inMem := domains.GetMemBatch().GetLatest(kv.StorageDomain, stored)
+	require.False(t, inMem, "the wipe wrote a delete for a stored slot")
+	require.NoError(t, domains.EnableInMemStorageWipes())
+
+	for _, tc := range []struct {
+		key  []byte
+		want []byte
+	}{{stored, nil}, {writtenBefore, nil}, {writtenAfter, []byte{3}}, {otherSlot, []byte{1}}} {
+		v, _, err := domains.GetLatest(kv.StorageDomain, rwTx, tc.key)
+		require.NoError(t, err)
+		require.Equal(t, len(tc.want) > 0, len(v) > 0, "%x", tc.key)
+		if len(tc.want) > 0 {
+			require.Equal(t, tc.want, v, "%x", tc.key)
+		}
+	}
+	var left [][]byte
+	require.NoError(t, domains.IteratePrefix(kv.StorageDomain, addr[:], rwTx, func(k, _ []byte) (bool, error) {
+		left = append(left, bytes.Clone(k))
+		return true, nil
+	}))
+	require.Equal(t, [][]byte{writtenAfter}, left)
+	require.Error(t, domains.IteratePrefix(kv.StorageDomain, addr[:length.Addr-1], rwTx, func(k, _ []byte) (bool, error) { return true, nil }))
+	require.Error(t, domains.Flush(t.Context(), rwTx))
+
+	target, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+	require.NoError(t, err)
+	defer target.Close()
+	require.Error(t, target.Merge(t.Context(), 0, domains, 4))
+	require.Error(t, domains.Merge(t.Context(), 4, target, 4))
+
+	require.Panics(t, func() { domains.Unwind(4, nil) })
+
+	unwound, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+	require.NoError(t, err)
+	defer unwound.Close()
+	unwound.Unwind(1, nil)
+	require.Error(t, unwound.EnableInMemStorageWipes())
+
+	unwiped, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+	require.NoError(t, err)
+	defer unwiped.Close()
+	require.NoError(t, unwiped.EnableInMemStorageWipes())
+	require.Error(t, unwiped.Merge(t.Context(), 0, unwound, 4))
+}

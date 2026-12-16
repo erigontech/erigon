@@ -32,7 +32,7 @@ import (
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/node/app/event"
 	"github.com/erigontech/erigon/node/app/util"
-	"github.com/erigontech/erigon/node/app/workerpool"
+	"github.com/gammazero/workerpool"
 	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 	downloaderproto "github.com/erigontech/erigon/node/gointerfaces/downloaderproto"

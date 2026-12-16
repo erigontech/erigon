@@ -445,7 +445,7 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 		var dd accounts.Address
 		var ok bool
 		if !repeat {
-			if dd, ok, err = evm.intraBlockState.GetDelegatedDesignation(addr); err != nil {
+			if dd, ok, err = evm.CallDelegation(addr); err != nil {
 				return mdgas.MdGasCost{}, err
 			}
 		}

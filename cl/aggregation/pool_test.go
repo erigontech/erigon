@@ -309,7 +309,8 @@ func (t *PoolTestSuite) newPoolAt(denebEpoch, nowSlot uint64, offset time.Durati
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.T().Cleanup(cancel)
-	return NewAggregationPool(ctx, &cfg, netCfg, clock).(*aggregationPoolImpl)
+	pool, _ := NewAggregationPool(ctx, &cfg, netCfg, clock)
+	return pool.(*aggregationPoolImpl)
 }
 
 func (t *PoolTestSuite) TestSlotIsStale() {

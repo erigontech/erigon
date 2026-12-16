@@ -329,7 +329,10 @@ func (s *executionPayloadBidService) ProcessMessage(ctx context.Context, _ *uint
 	if err := s.storeValidBidAt(msg, now, builder.maxForwardedBids, localProposer); err != nil {
 		return err
 	}
-	s.emitters.Operation().SendExecutionPayloadBid(msg)
+	s.emitters.Operation().SendExecutionPayloadBid(&beaconevents.VersionedSignedExecutionPayloadBid{
+		Version: s.beaconCfg.GetCurrentStateVersion(slot / s.beaconCfg.SlotsPerEpoch).String(),
+		Data:    msg,
+	})
 	log.Trace("Processed execution payload bid via gossip", "slot", slot, "builderIndex", builderIndex,
 		"value", bid.Value, "parentBlockHash", bid.ParentBlockHash)
 	return nil
@@ -682,22 +685,34 @@ func (s *executionPayloadBidService) isBidCompatibleWithHead(bid *cltypes.Execut
 			return bid.ParentBlockRoot == headRoot && bid.ParentBlockHash == headPayload.BlockHash, nil
 		}
 	}
-	headState, err := s.forkchoiceStore.GetStateAtBlockRoot(headRoot)
-	if err != nil || headState == nil {
+	var (
+		gloas           bool
+		headBid         *cltypes.ExecutionPayloadBid
+		headPayloadHash *common.Hash
+	)
+	if err := s.forkchoiceStore.ViewStateAtBlockRoot(headRoot, func(headState *state.CachingBeaconState) error {
+		if gloas = headState.Version() >= clparams.GloasVersion; gloas {
+			if b := headState.GetLatestExecutionPayloadBid(); b != nil {
+				headBid = b.Copy()
+			}
+		} else if h := headState.LatestExecutionPayloadHeader(); h != nil {
+			hash := h.BlockHash
+			headPayloadHash = &hash
+		}
+		return nil
+	}); err != nil {
 		return false, fmt.Errorf("%w: head state unavailable", errBidDependencyUnavailable)
 	}
-	if headState.Version() >= clparams.GloasVersion {
-		headBid := headState.GetLatestExecutionPayloadBid()
+	if gloas {
 		if headBid == nil {
 			return false, fmt.Errorf("%w: head bid unavailable", errBidDependencyUnavailable)
 		}
 		return s.bidCompatibleWithHead(bid, headRoot, headHeader, headBid, s.forkchoiceStore.ShouldBuildOnFull(headNode, bid.Slot)), nil
 	}
-	headPayload := headState.LatestExecutionPayloadHeader()
-	if headPayload == nil {
+	if headPayloadHash == nil {
 		return false, fmt.Errorf("%w: head execution payload unavailable", errBidDependencyUnavailable)
 	}
-	return bid.ParentBlockRoot == headRoot && bid.ParentBlockHash == headPayload.BlockHash, nil
+	return bid.ParentBlockRoot == headRoot && bid.ParentBlockHash == *headPayloadHash, nil
 }
 
 func (s *executionPayloadBidService) bidCompatibleWithHead(bid *cltypes.ExecutionPayloadBid, headRoot common.Hash, headHeader *cltypes.BeaconBlockHeader, headBid *cltypes.ExecutionPayloadBid, buildOnFull bool) bool {

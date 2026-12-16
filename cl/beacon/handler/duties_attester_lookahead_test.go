@@ -754,7 +754,7 @@ func TestAttesterDutiesAndPoolGossipUseTargetCommittee(t *testing.T) {
 
 			netCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
 			f.h.netConfig = &netCfg
-			aggregationPool := aggregation.NewAggregationPool(t.Context(), cfg, &netCfg, f.h.ethClock)
+			aggregationPool, _ := aggregation.NewAggregationPool(t.Context(), cfg, &netCfg, f.h.ethClock)
 			f.h.attestationService = services.NewAttestationService(
 				t.Context(), f.store, aggregationPool, f.h.ethClock, f.h.syncedData, cfg,
 				&netCfg, beaconevents.NewEventEmitter(), services.NewBatchSignatureVerifier(t.Context(), nil), false,

@@ -2646,9 +2646,9 @@ func readersAbove(l []addrReader, tx int) []addrReader {
 	return l[i:]
 }
 
-// markReadersDirty flags every successor reader (> writerTx) of a cell writerTx
-// just published as needing finalize-boundary re-validation: a value it read may
-// have changed. Only successors can be invalidated by writerTx's write. Runs only
+// markReadersDirty flags for finalize-boundary re-validation each successor
+// reader (> writerTx) whose read a write writerTx just published may have
+// changed. Only successors can be invalidated by writerTx's write. Runs only
 // on the execLoop, so the readerByAddr read and revalidate write need no lock. A missed
 // reader is unsafe; the finalize oracle (ERIGON_ASSERT) guards against that.
 func (be *blockExecutor) markReadersDirty(writerTx int, ws *state.WriteSet) {

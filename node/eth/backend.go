@@ -2164,7 +2164,14 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
 		})
 	}
 
+	// Clients take the open RPC port as a sign that the Engine API is ready too.
+	engineListening := make(chan struct{})
 	s.bgComponentsEg.Go(func() error {
+		select {
+		case <-engineListening:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		err := rpcdaemoncli.StartRpcServer(ctx, &httpRpcCfg, s.apiList, s.logger)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			s.logger.Error("cli.StartRpcServer error", "err", err)
@@ -2174,7 +2181,7 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
 
 	s.bgComponentsEg.Go(func() error {
 		defer s.logger.Debug("[EngineServer] goroutine terminated")
-		err := s.engineBackendRPC.Start(ctx, &httpRpcCfg, s.chainDB, s.blockReader, s.rpcFilters, s.rpcDaemonStateCache, s.engine, s.ethRpcClient, s.miningRpcClient, s.notifications.Events)
+		err := s.engineBackendRPC.Start(ctx, &httpRpcCfg, s.chainDB, s.blockReader, s.rpcFilters, s.rpcDaemonStateCache, s.engine, s.ethRpcClient, s.miningRpcClient, s.notifications.Events, engineListening)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			s.logger.Error("[EngineServer] background goroutine failed", "err", err)
 		}

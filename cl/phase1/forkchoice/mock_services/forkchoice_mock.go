@@ -206,13 +206,13 @@ func makeSyncContributionPoolMock(t *testing.T) sync_contribution_pool.SyncContr
 		AnyTimes()
 	pool.EXPECT().
 		GetSyncContribution(gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(func(slot uint64, subcommitteeIndex uint64, beaconBlockRoot common.Hash) *cltypes.Contribution {
+		DoAndReturn(func(slot uint64, subcommitteeIndex uint64, beaconBlockRoot common.Hash) (*cltypes.Contribution, error) {
 			key := syncContributionKey{
 				slot:              slot,
 				subcommitteeIndex: subcommitteeIndex,
 				beaconBlockRoot:   beaconBlockRoot,
 			}
-			return u[key]
+			return u[key], nil
 		}).
 		AnyTimes()
 	pool.EXPECT().
@@ -441,6 +441,11 @@ func (f *ForkChoiceStorageMock) GetStateAtBlockRoot(blockRoot common.Hash) (*sta
 
 func (f *ForkChoiceStorageMock) GetOwnedStateAtBlockRoot(blockRoot common.Hash, _ *state.CachingBeaconState) (*state.CachingBeaconState, error) {
 	return f.GetStateAtBlockRoot(blockRoot)
+}
+
+func (f *ForkChoiceStorageMock) GetPooledStateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, func(), error) {
+	st, err := f.GetStateAtBlockRoot(blockRoot)
+	return st, func() {}, err
 }
 
 func (f *ForkChoiceStorageMock) ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error) {

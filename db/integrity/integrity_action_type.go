@@ -151,9 +151,9 @@ const (
 
 	CaplinState Check = "CaplinState"
 
-	// TorrentPieces re-hashes data files against their .torrent piece hashes. It runs as a
-	// pre-pass rather than from the check loop, because only --file-integrity-cache enables
-	// it, but it is named so --skip-check can turn it off like any other check.
+	// TorrentPieces re-hashes data files against their .torrent piece hashes. With
+	// --file-integrity-cache it runs as a pre-pass, otherwise from the check loop when
+	// --check names it. --skip-check turns it off like any other check.
 	TorrentPieces Check = "TorrentPieces"
 
 	// CodeHash verifies that the code domain holds the code of each account's code hash: in the

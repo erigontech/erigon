@@ -608,6 +608,55 @@ func TestGetStateSyncCommitteesHistorical(t *testing.T) {
 	}
 }
 
+func TestMissingSyncCommitteesBeforeInvalidEpoch(t *testing.T) {
+	db, blocks, _, _, _, h, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := h.beaconChainCfg
+	slot := blocks[0].Block.Slot
+	key := base_encoding.Encode64ToBytes4(cfg.RoundSlotToSyncCommitteePeriod(slot))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.Delete(kv.CurrentSyncCommittee, key); err != nil {
+			return err
+		}
+		return tx.Delete(kv.NextSyncCommittee, key)
+	}))
+
+	epoch := slot/cfg.SlotsPerEpoch + 2*cfg.EpochsPerSyncCommitteePeriod
+	path := fmt.Sprintf("/eth/v1/beacon/states/%d/sync_committees?epoch=%d", slot, epoch)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody))
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "could not read sync committees")
+}
+
+func TestGetStateSyncCommitteesEpochOutsideStatePeriod(t *testing.T) {
+	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	var err error
+	fcu.HeadVal, err = blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
+	stateEpoch := postState.Slot() / handler.beaconChainCfg.SlotsPerEpoch
+	epochsPerPeriod := handler.beaconChainCfg.EpochsPerSyncCommitteePeriod
+
+	for _, c := range []struct {
+		name  string
+		epoch uint64
+		code  int
+	}{
+		{name: "state period", epoch: stateEpoch, code: http.StatusOK},
+		{name: "next period", epoch: stateEpoch + epochsPerPeriod, code: http.StatusOK},
+		{name: "two periods ahead", epoch: stateEpoch + 2*epochsPerPeriod, code: http.StatusBadRequest},
+		// Its first slot wraps to the first slot of the state's epoch.
+		{name: "epoch whose slot overflows", epoch: math.MaxUint64/handler.beaconChainCfg.SlotsPerEpoch + 1 + stateEpoch, code: http.StatusBadRequest},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+				fmt.Sprintf("/eth/v1/beacon/states/%d/sync_committees?epoch=%d", postState.Slot(), c.epoch), http.NoBody))
+			require.Equal(t, c.code, recorder.Code, recorder.Body.String())
+		})
+	}
+}
+
 func TestGetStateFinalityCheckpoints(t *testing.T) {
 	// setupTestingHandler(t, clparams.Phase0Version)
 	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
