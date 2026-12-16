@@ -506,8 +506,9 @@ func CaplinStateWordRule(table string, syncCommitteeSize uint64) (fixedLength in
 }
 
 // errIncompleteStateRange signals that a state table has a missing or unreadable
-// row in the range being dumped: a missing dense entry (block/state roots, required
-// sparse rows) or a malformed PQ registrations row. The range must not be frozen yet.
+// row in the range being dumped: a missing required row (every block/state root, and
+// required slots of sparse tables) or a malformed PQ registrations row. The range must
+// not be frozen yet.
 var errIncompleteStateRange = errors.New("state range not fully reconstructed")
 
 func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot uint64, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool) error {

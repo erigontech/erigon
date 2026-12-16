@@ -1753,9 +1753,7 @@ func writePQRegistrationsSegment(t *testing.T, wordCount int, rows map[uint64][]
 	require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
 	words := make([][]byte, wordCount)
 	for slot, row := range rows {
-		if slot < uint64(wordCount) {
-			words[slot] = row
-		}
+		words[slot] = row
 	}
 	writeRootSeg(t, dirs, kv.PQRegistrations, 0, pqFileEnd, words)
 	return dirs
