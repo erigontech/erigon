@@ -19,14 +19,16 @@ import (
 )
 
 const (
-	batchSignatureVerificationThreshold  = 50
-	reservedSize                         = 512
-	batchCheckInterval                   = 50 * time.Millisecond
-	payloadAttestationBatchCheckInterval = 20 * time.Millisecond
-	peerBanQueueSize                     = 256
+	batchSignatureVerificationThreshold = 50
+	reservedSize                        = 512
+	batchCheckInterval                  = 50 * time.Millisecond
+	peerBanQueueSize                    = 256
 )
 
-var blsVerifyMultipleSignatures = bls.VerifyMultipleSignaturesDecompressed
+var (
+	payloadAttestationBatchCheckInterval = 20 * time.Millisecond
+	blsVerifyMultipleSignatures          = bls.VerifyMultipleSignaturesDecompressed
+)
 
 type BatchSignatureVerifier struct {
 	sentinel                   sentinelproto.SentinelClient

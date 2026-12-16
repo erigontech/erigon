@@ -98,10 +98,12 @@ func saveSignatureGlobals(t testing.TB) {
 	origComputeSigningRoot := computeSigningRoot
 	origBlsVerify := blsVerify
 	origBlsVerifyMultipleSignatures := blsVerifyMultipleSignatures
+	origPayloadAttestationBatchCheckInterval := payloadAttestationBatchCheckInterval
 	t.Cleanup(func() {
 		computeSigningRoot = origComputeSigningRoot
 		blsVerify = origBlsVerify
 		blsVerifyMultipleSignatures = origBlsVerifyMultipleSignatures
+		payloadAttestationBatchCheckInterval = origPayloadAttestationBatchCheckInterval
 	})
 }
 
