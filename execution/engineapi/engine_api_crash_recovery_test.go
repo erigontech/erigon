@@ -492,7 +492,7 @@ func runUnwindCrashChild(t *testing.T) {
 	})
 	require.NoError(t, err)
 	if startupBoundary != nil {
-		require.NoError(t, waitCrashRecoveryTransition(ctx, startupBoundary, nil, true), "startup cycle %d", request.StartupCycle)
+		startupBoundary.wait(t)
 		waitForCrashKill(t, ctx, request.ControlAddress, request.Deadline, int(startupBoundary.point))
 		return
 	}
