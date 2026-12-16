@@ -234,19 +234,27 @@ const seenKeySetCap = 1 << 16
 
 type branchPrefetchContext struct {
 	*balCommitmentContext
-	seen *lru.Cache[string, struct{}]
+	seen         *lru.Cache[string, struct{}]
+	lastPageSink byte
 }
 
 func (c *branchPrefetchContext) PrefetchLeaf(hashedKey, accountAddr, storageAddr []byte) {
-	if len(accountAddr) == length.Addr && !bytes.Equal(commitment.KeyToHexNibbleHash(accountAddr), hashedKey) {
-		if dup, _ := c.seen.ContainsOrAdd(string(accountAddr), struct{}{}); !dup {
-			_, _, _ = c.tx.GetLatest(kv.AccountsDomain, accountAddr, kv.GetLatestOptions{})
-		}
+	if len(accountAddr) == length.Addr && !c.seen.Contains(string(accountAddr)) &&
+		!bytes.HasPrefix(hashedKey, commitment.KeyToHexNibbleHash(accountAddr)) {
+		c.readOnce(kv.AccountsDomain, accountAddr)
 	}
-	if len(storageAddr) == length.Addr+length.Hash && !bytes.Equal(commitment.KeyToHexNibbleHash(storageAddr), hashedKey) {
-		if dup, _ := c.seen.ContainsOrAdd(string(storageAddr), struct{}{}); !dup {
-			_, _, _ = c.tx.GetLatest(kv.StorageDomain, storageAddr, kv.GetLatestOptions{})
-		}
+	if len(storageAddr) == length.Addr+length.Hash && !c.seen.Contains(string(storageAddr)) &&
+		!bytes.Equal(commitment.KeyToHexNibbleHash(storageAddr), hashedKey) {
+		c.readOnce(kv.StorageDomain, storageAddr)
+	}
+}
+
+func (c *branchPrefetchContext) readOnce(domain kv.Domain, key []byte) {
+	if dup, _ := c.seen.ContainsOrAdd(string(key), struct{}{}); dup {
+		return
+	}
+	if v, _, err := c.tx.GetLatest(domain, key, kv.GetLatestOptions{}); err == nil && len(v) > 0 {
+		c.lastPageSink ^= v[len(v)-1]
 	}
 }
 

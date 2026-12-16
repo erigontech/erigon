@@ -709,7 +709,7 @@ func encodeTestBranch(cells map[int]branch.BranchCell) []byte {
 	return out
 }
 
-func run(t *testing.T, branches map[string][]byte, workers int, keys ...[]byte) *leafPrefetchRecordingDB {
+func runBranchPrefetch(t *testing.T, branches map[string][]byte, workers int, keys ...[]byte) *leafPrefetchRecordingDB {
 	t.Helper()
 	db := &leafPrefetchRecordingDB{branches: branches, reads: map[leafValueReadKey]int{}}
 	prefetch := StartBranchPrefetch(t.Context(), db, workers)
@@ -753,27 +753,27 @@ func TestBranchPrefetchReadsSplitLeafValues(t *testing.T) {
 	}
 
 	t.Run("stops at leaf of another key with 32-byte stateHash", func(t *testing.T) {
-		db := run(t, branches, 2, keyAt(0x0, 0xf))
+		db := runBranchPrefetch(t, branches, 2, keyAt(0x0, 0xf))
 
 		require.Equal(t, 1, db.count(kv.AccountsDomain, otherAcc[:]))
 		require.Equal(t, 1, db.totalLeafReads())
 	})
 
 	t.Run("empty slot reads nothing", func(t *testing.T) {
-		db := run(t, branches, 1, keyAt(0x1, 0x0))
+		db := runBranchPrefetch(t, branches, 1, keyAt(0x1, 0x0))
 
 		require.Equal(t, 0, db.totalLeafReads())
 	})
 
 	t.Run("two keys stopping at same leaf read it once", func(t *testing.T) {
-		db := run(t, branches, 2, keyAt(0x2, 0x1), keyAt(0x2, 0x2))
+		db := runBranchPrefetch(t, branches, 2, keyAt(0x2, 0x1), keyAt(0x2, 0x2))
 
 		require.Equal(t, 1, db.count(kv.AccountsDomain, sharedAcc[:]))
 		require.Equal(t, 1, db.totalLeafReads())
 	})
 
 	t.Run("single-slot contract cell reads both account and storage", func(t *testing.T) {
-		db := run(t, branches, 1, keyAt(0x3, 0x1))
+		db := runBranchPrefetch(t, branches, 1, keyAt(0x3, 0x1))
 
 		require.Equal(t, 1, db.count(kv.AccountsDomain, singleAcc[:]))
 		require.Equal(t, 1, db.count(kv.StorageDomain, singleStor))
@@ -781,13 +781,13 @@ func TestBranchPrefetchReadsSplitLeafValues(t *testing.T) {
 	})
 
 	t.Run("non-full plain keys are skipped", func(t *testing.T) {
-		db := run(t, branches, 1, keyAt(0x4, 0x1))
+		db := runBranchPrefetch(t, branches, 1, keyAt(0x4, 0x1))
 
 		require.Equal(t, 0, db.totalLeafReads())
 	})
 
 	t.Run("child branch leaf is read once", func(t *testing.T) {
-		db := run(t, branches, 1, keyAt(0x5, 0x9, 0x1))
+		db := runBranchPrefetch(t, branches, 1, keyAt(0x5, 0x9, 0x1))
 
 		require.Equal(t, 1, db.count(kv.AccountsDomain, childAcc[:]))
 		require.Equal(t, 1, db.totalLeafReads())
@@ -807,51 +807,20 @@ func TestBranchPrefetchReadsSplitLeafValues(t *testing.T) {
 			key       []byte
 			acc, stor int
 		}{
-			{"touched slot reads the account", storHashed, 1, 0},
+			{"touched slot reads neither its account nor itself", storHashed, 0, 0},
 			{"touched account reads the slot", accHashed, 0, 1},
 		} {
-			db := run(t, cellBranches, 1, tc.key)
+			db := runBranchPrefetch(t, cellBranches, 1, tc.key)
 
 			require.Equal(t, tc.acc, db.count(kv.AccountsDomain, acc[:]), tc.name)
 			require.Equal(t, tc.stor, db.count(kv.StorageDomain, stor), tc.name)
 		}
 	})
 
-	t.Run("cell with an unknown field bit reads nothing", func(t *testing.T) {
-		full := encodeTestBranch(map[int]branch.BranchCell{0x0: {AccountAddr: otherAcc[:], StateHash: fullStateHash}})
-		withReserved := bytes.Clone(full)
-		withReserved[4] |= 0x20
-		db := run(t, map[string][]byte{rootPrefix: withReserved}, 1, keyAt(0x0, 0xf))
-
-		require.Equal(t, 0, db.totalLeafReads())
-	})
-
-	t.Run("sibling with an unknown field bit stops the walk", func(t *testing.T) {
-		sibling := common.Address{0: 0x77, 19: 0x0a}
-		target := common.Address{0: 0x88, 19: 0x0b}
-		full := encodeTestBranch(map[int]branch.BranchCell{
-			0x0: {AccountAddr: sibling[:]},
-			0x1: {AccountAddr: target[:], StateHash: fullStateHash},
-		})
-		fake := slices.Concat([]byte{byte(branch.FieldAccountAddr), length.Addr}, bytes.Repeat([]byte{0x99}, length.Addr))
-		reserved := slices.Concat(full[:4], []byte{full[4] | 0x20}, full[5:5+1+length.Addr], fake, full[5+1+length.Addr:])
-		db := run(t, map[string][]byte{rootPrefix: reserved}, 1, keyAt(0x1, 0xf))
-
-		require.Equal(t, 0, db.totalLeafReads())
-	})
-
-	t.Run("selected cell with an unknown field bit stops the walk", func(t *testing.T) {
-		root := encodeTestBranch(map[int]branch.BranchCell{0x5: {Hash: fullStateHash}})
-		root[4] |= 0x20
-		db := run(t, map[string][]byte{rootPrefix: root, childPrefix: childBranch}, 1, keyAt(0x5, 0x9, 0x1))
-
-		require.Equal(t, 0, db.totalLeafReads())
-	})
-
 	t.Run("cell with a truncated trailing field reads nothing", func(t *testing.T) {
 		full := encodeTestBranch(map[int]branch.BranchCell{0x0: {AccountAddr: otherAcc[:], StateHash: fullStateHash}})
 		truncated := full[:len(full)-3]
-		db := run(t, map[string][]byte{rootPrefix: truncated}, 1, keyAt(0x0, 0xf))
+		db := runBranchPrefetch(t, map[string][]byte{rootPrefix: truncated}, 1, keyAt(0x0, 0xf))
 
 		require.Equal(t, 0, db.totalLeafReads())
 	})

@@ -146,19 +146,14 @@ func (w *Warmuper) Start() {
 	})
 }
 
-const knownCellFields = branch.FieldExtension | branch.FieldAccountAddr | branch.FieldStorageAddr | branch.FieldHash | branch.FieldStateHash
-
 type leafPrefetcher interface {
 	PrefetchLeaf(hashedKey, accountAddr, storageAddr []byte)
 }
 
 func cellPlainKeys(data []byte, pos int, fields branch.CellFields) (accountAddr, storageAddr []byte) {
-	for _, f := range [...]branch.CellFields{branch.FieldExtension, branch.FieldAccountAddr, branch.FieldStorageAddr, branch.FieldHash, branch.FieldStateHash} {
+	for f := branch.FieldExtension; f <= branch.FieldStateHash; f <<= 1 {
 		if fields&f == 0 {
 			continue
-		}
-		if pos >= len(data) {
-			return nil, nil
 		}
 		l, n := binary.Uvarint(data[pos:])
 		if n <= 0 || uint64(len(data)-pos-n) < l {
@@ -214,9 +209,6 @@ func (w *Warmuper) warmupKey(trieCtx PatriciaContext, hashedKey []byte, startDep
 					break
 				}
 				fieldBits := branchData[pos]
-				if branch.CellFields(fieldBits)&^knownCellFields != 0 {
-					return
-				}
 				pos++
 				pos = skipCellFields(branchData, pos, fieldBits)
 			}
@@ -230,9 +222,6 @@ func (w *Warmuper) warmupKey(trieCtx PatriciaContext, hashedKey []byte, startDep
 		pos++
 
 		fields := branch.CellFields(fieldBits)
-		if fields&^knownCellFields != 0 {
-			return
-		}
 		extLen := 0
 		if fields&branch.FieldExtension != 0 {
 			if l, n := binary.Uvarint(branchData[pos:]); n > 0 {

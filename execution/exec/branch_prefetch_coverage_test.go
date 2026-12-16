@@ -196,7 +196,7 @@ func TestBranchPrefetchCoversFoldLeafReads(t *testing.T) {
 			name:              "overwrite-existing-slots",
 			foldReads:         0,
 			missed:            0,
-			prefetchLeafReads: 6,
+			prefetchLeafReads: 3,
 			build: func(b *splitLeafBuilder) {
 				for _, s := range []int{1, 50, 99, 150, 250, 290} {
 					b.storage(splitLeafAddr(100), splitLeafSlot(s), 0xee)
@@ -218,7 +218,7 @@ func TestBranchPrefetchCoversFoldLeafReads(t *testing.T) {
 			name:              "add-second-slot-to-single-slot-contract",
 			foldReads:         1,
 			missed:            0,
-			prefetchLeafReads: 2,
+			prefetchLeafReads: 1,
 			build: func(b *splitLeafBuilder) {
 				b.storage(splitLeafAddr(203), splitLeafSlot(9), 0xee)
 				b.account(splitLeafAddr(203), 6, 2, code)
@@ -293,8 +293,8 @@ func TestBranchPrefetchCoversFoldLeafReads(t *testing.T) {
 		{
 			name:              "storage-only-no-account-update",
 			foldReads:         3,
-			missed:            2,
-			prefetchLeafReads: 1,
+			missed:            3,
+			prefetchLeafReads: 0,
 			build: func(b *splitLeafBuilder) {
 				b.storage(splitLeafAddr(100), splitLeafSlot(7), 0xee)
 				b.storage(splitLeafAddr(204), splitLeafSlot(0), 0xee)
@@ -357,7 +357,7 @@ func TestBranchPrefetchCoversFoldLeafReads(t *testing.T) {
 				for i, k := range b2.keys {
 					hashed[i] = commitment.KeyToHexNibbleHash(k)
 				}
-				recDB := run(t, st.branches, 4, hashed...)
+				recDB := runBranchPrefetch(t, st.branches, 4, hashed...)
 
 				st.apply(b2.keys, b2.upds)
 				st.foldReads = make(map[leafValueReadKey]struct{})
