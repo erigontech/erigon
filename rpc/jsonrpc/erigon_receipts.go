@@ -369,25 +369,14 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 			continue
 		}
 
-		body, err := api._blockReader.BodyWithTransactions(ctx, tx, blockHash, blockNum)
-		if err != nil {
-			return nil, err
-		}
-		if body == nil {
-			return nil, fmt.Errorf("block not found %d", blockNum)
-		}
 		for _, log := range filtered {
 			if api.getLogsMaxResults != 0 && len(rpcLogs) >= api.getLogsMaxResults {
 				return nil, &rpc.CustomError{Message: fmt.Sprintf("%s: %d", errExceedLogResults, api.getLogsMaxResults), Code: rpc.ErrCodeInvalidParams}
 			}
-			txi := int(log.TxIndex)
-			if txi >= len(body.Transactions) {
-				return nil, fmt.Errorf("log txIndex %d out of range in block %d with %d txns", txi, blockNum, len(body.Transactions))
-			}
 			rpcLog := types.StampedLog(log, timestamp)
 			rpcLog.BlockNumber = hexutil.Uint64(blockNum)
 			rpcLog.BlockHash = blockHash
-			rpcLog.TxHash = body.Transactions[txi].Hash()
+			rpcLog.TxHash = txn.Hash()
 			rpcLogs = append(rpcLogs, rpcLog)
 		}
 

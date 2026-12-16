@@ -235,13 +235,21 @@ func (m *MerkleTree) CopyInto(other *MerkleTree) {
 		other.layers = other.layers[:requiredLayersLen]
 	}
 
-	// Copy layers while reusing memory, and allocate with +50% extra space if needed
+	// Copy layers while reusing memory. Layers that do not fit get +50% extra
+	// space, carved from one allocation.
+	missing := 0
 	for i := range m.layers {
-		requiredLayerLen := len(m.layers[i])
-		if cap(other.layers[i]) < requiredLayerLen {
-			other.layers[i] = make([]byte, requiredLayerLen, requiredLayerLen+(requiredLayerLen/2))
+		if n := len(m.layers[i]); cap(other.layers[i]) < n {
+			missing += n + n/2
+		}
+	}
+	slab := make([]byte, missing)
+	for i := range m.layers {
+		n := len(m.layers[i])
+		if cap(other.layers[i]) < n {
+			other.layers[i], slab = slab[:n:n+n/2], slab[n+n/2:]
 		} else {
-			other.layers[i] = other.layers[i][:requiredLayerLen]
+			other.layers[i] = other.layers[i][:n]
 		}
 		copy(other.layers[i], m.layers[i])
 	}

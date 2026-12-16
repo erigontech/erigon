@@ -54,7 +54,7 @@ func (tx *FrameTxWrapper) DecodeRLP(s *rlp.Stream) error {
 	if err := tx.validateSidecarShape(); err != nil {
 		return err
 	}
-	return tx.validateNonceKeys()
+	return tx.ValidateNonceKeys()
 }
 
 func (tx *FrameTxWrapper) MarshalBinaryWrapped(w io.Writer) error {

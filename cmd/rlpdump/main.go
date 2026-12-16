@@ -125,12 +125,16 @@ func rlpToText(in *inStream, out io.Writer) error {
 }
 
 func dump(in *inStream, s *rlp.Stream, depth int, out io.Writer) (err error) {
+	var pos string
 	if *showpos {
-		fmt.Fprintf(out, "%s: ", in.posLabel())
+		pos = in.posLabel()
 	}
 	kind, size, err := s.Kind()
 	if err != nil {
 		return err
+	}
+	if *showpos {
+		fmt.Fprintf(out, "%s: ", pos)
 	}
 	switch kind {
 	case rlp.Byte, rlp.String:

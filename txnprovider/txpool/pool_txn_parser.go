@@ -94,6 +94,20 @@ func (ctx *TxnParseContext) RejectPrefix(f func(common.Hash)) { ctx.rejectPrefix
 // Set the with sender flag
 func (ctx *TxnParseContext) WithSender(v bool) { ctx.withSender = v }
 
+func (ctx *TxnParseContext) recoverSender(txn types.Transaction, sender []byte) error {
+	signer := ctx.signer
+	if ctx.allowPreEip2s && txn.Type() == types.LegacyTxType {
+		signer = ctx.malleableSigner
+	}
+	addr, err := txn.Sender(*signer)
+	if err != nil {
+		return fmt.Errorf("%w: %w: recovering sender from signature: %w", ErrRejected, ErrParseTxn, err)
+	}
+	addrBytes := addr.Value()
+	copy(sender, addrBytes[:])
+	return nil
+}
+
 // Set the AllowPreEIP2s flag
 func (ctx *TxnParseContext) WithAllowPreEip2s(v bool) { ctx.allowPreEip2s = v }
 
@@ -154,8 +168,16 @@ func (ctx *TxnParseContext) decodeTxn(txBytes []byte, legacy bool) (types.Transa
 	if s.Remaining() != 0 {
 		return nil, fmt.Errorf("trailing bytes after transaction")
 	}
-	if blob, ok := txn.(*types.BlobTx); ok && len(blob.BlobVersionedHashes) == 0 {
-		return nil, types.ErrBlobTxnEmptyBlobs
+	switch tx := txn.(type) {
+	case *types.BlobTx:
+		if len(tx.BlobVersionedHashes) == 0 {
+			return nil, types.ErrBlobTxnEmptyBlobs
+		}
+	case *types.FrameTransaction:
+		// Invalid nonce keys make the gossip packet malformed even if the frame also fails pool policy.
+		if err := tx.ValidateNonceKeys(); err != nil {
+			return nil, err
+		}
 	}
 	return txn, nil
 }
@@ -469,17 +491,8 @@ func (ctx *TxnParseContext) parseTransaction(
 	slot.Nonce = txn.GetNonce()
 
 	// Step 8: Recover sender if needed.
-	if ctx.withSender && len(sender) == length.Addr {
-		signer := ctx.signer
-		if ctx.allowPreEip2s && txn.Type() == types.LegacyTxType {
-			signer = ctx.malleableSigner
-		}
-		addr, senderErr := txn.Sender(*signer)
-		if senderErr != nil {
-			return p, fmt.Errorf("%w: %w: recovering sender from signature: %w", ErrRejected, ErrParseTxn, senderErr)
-		}
-		addrBytes := addr.Value()
-		copy(sender, addrBytes[:])
+	if ctx.withSender {
+		return p, ctx.recoverSender(slot.Txn, sender)
 	}
 
 	return p, nil

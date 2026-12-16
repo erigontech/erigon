@@ -727,14 +727,15 @@ func syncAddPeer(srv *Server, node *enode.Node) bool {
 // listenWithUDPTaken listens on a TCP port whose UDP counterpart is in use.
 func listenWithUDPTaken(t *testing.T) func(network, addr string) (net.Listener, error) {
 	return func(network, addr string) (net.Listener, error) {
+		// TCP first: Windows reserves TCP port ranges that a UDP ephemeral port can fall into.
 		for range 10 {
-			udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			listener, err := net.Listen(network, "127.0.0.1:0") //nolint:noctx
 			if err != nil {
 				return nil, err
 			}
-			listener, err := net.Listen(network, udp.LocalAddr().String()) //nolint:noctx
+			udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: listener.Addr().(*net.TCPAddr).Port})
 			if err != nil {
-				udp.Close()
+				listener.Close()
 				continue
 			}
 			t.Cleanup(func() { udp.Close() })

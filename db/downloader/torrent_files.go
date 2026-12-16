@@ -150,15 +150,15 @@ func (tf *AtomicTorrentFS) createFromMetaInfo(name string, mi *metainfo.MetaInfo
 
 // TODO: Refactor this to not return created? At this point all callers (could) assume the file does
 // not exist.
-func (tf *AtomicTorrentFS) CreateWithMetaInfo(info *metainfo.Info, additionalMetaInfo *metainfo.MetaInfo) (created bool, err error) {
-	name := info.Name
+func (tf *AtomicTorrentFS) Create(name string, mi *metainfo.MetaInfo) (created bool, err error) {
 	if !strings.HasSuffix(name, ".torrent") {
 		name += ".torrent"
 	}
-	mi, err := CreateMetaInfo(info, additionalMetaInfo, tf.announce)
-	if err != nil {
-		return false, err
-	}
+	// The announce list is this node's policy and sits outside the info dict,
+	// so stamping it here cannot rename the torrent. load does the same, and
+	// the two must agree or a closed swarm writes public trackers it will not
+	// announce to.
+	mi.AnnounceList = tf.announce
 
 	tf.lock.Lock()
 	defer tf.lock.Unlock()

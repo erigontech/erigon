@@ -986,7 +986,7 @@ func TestCanonicalWitnessReplaysCodeDestroyedInEarlierTransaction(t *testing.T) 
 		existing: {Nonce: 1, Code: runtimeCode},
 	}, runtimeCode, factory, existing)
 	created := types.CreateAddress2(factory, [32]byte{}, accounts.NewCode(initcode).Hash)
-	code, err := eth.GetCode(t.Context(), created, &at)
+	code, err := ethGetCode(eth, t.Context(), created, &at)
 	require.NoError(t, err)
 	require.Empty(t, code)
 	balance, err := eth.GetBalance(t.Context(), beneficiary, &at)

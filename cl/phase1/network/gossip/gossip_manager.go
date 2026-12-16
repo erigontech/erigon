@@ -34,7 +34,6 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 
-	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/lifecycle"
@@ -346,8 +345,7 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 			subnetId = &subnetIdVal
 		}
 		err = service.ProcessMessage(serviceintf.WithGossipPeer(ctx, pid), subnetId, msgObj)
-		if errors.Is(err, synced_data.ErrNotSynced) || (err != nil && strings.Contains(err.Error(), "ignore")) {
-			// services.ErrIgnore is a big package. To avoid circular dependency, we use a simple string check.
+		if serviceintf.IsIgnore(err) {
 			log.Trace("[GossipManager] ignore message", "topic", name, "err", err)
 			g.stats.addIgnore(name)
 			return pubsub.ValidationIgnore
@@ -674,9 +672,8 @@ func (g *GossipManager) goCheckForkAndResubscribe(ctx context.Context) {
 
 	slotLookahead := uint64(8)
 	for {
-		// Wait for the next slot tick before checking. This ensures that
-		// RegisterGossipServices has completed before we attempt to
-		// re-subscribe topics for an upcoming fork.
+		// Wait for the next slot tick before checking. Topics registered after a
+		// tick are copied to the upcoming fork digest on a later tick.
 		select {
 		case <-ctx.Done():
 			return
@@ -719,12 +716,10 @@ func (g *GossipManager) goCheckForkAndResubscribe(ctx context.Context) {
 					}
 				}
 			}(oldForkDigest)
-
-			// subscribe new topics immediately
-			if err := g.subscribeUpcomingTopics(upcomingForkDigest); err != nil {
-				log.Warn("[GossipManager] failed to subscribe upcoming topics", "err", err)
-			}
 			forkDigest = upcomingForkDigest
+		}
+		if err := g.subscribeUpcomingTopics(upcomingForkDigest); err != nil {
+			log.Warn("[GossipManager] failed to subscribe upcoming topics", "err", err)
 		}
 	}
 }

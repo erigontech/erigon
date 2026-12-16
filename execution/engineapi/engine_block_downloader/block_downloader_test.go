@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/p2p"
 	"github.com/erigontech/erigon/execution/p2p/p2pcfg"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -57,15 +58,22 @@ func TestBadHeader_RoundTripWithValidationErr(t *testing.T) {
 	lastValid := common.HexToHash("0xbeef")
 	const errStr = "max initcode size exceeded"
 
-	bad, _, _ := e.IsBadHeader(badHash)
+	_, bad := e.BadHeader(badHash)
 	require.False(t, bad)
 
-	e.ReportBadHeader(badHash, lastValid, errStr)
+	e.ReportBadHeader(badHash, &lastValid, errStr)
 
-	bad, gotLastValid, gotErr := e.IsBadHeader(badHash)
+	entry, bad := e.BadHeader(badHash)
 	require.True(t, bad)
-	require.Equal(t, lastValid, gotLastValid)
-	require.Equal(t, errStr, gotErr)
+	require.Equal(t, &lastValid, entry.ancestor.latestValidHash())
+	require.Equal(t, errStr, entry.ValidationErr)
+}
+
+func TestBadHeader_MissDoesNotAllocate(t *testing.T) {
+	e := newTestBadHeadersDownloader(t)
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		e.BadHeader(common.Hash{1})
+	}))
 }
 
 func TestBadHeader_EmptyValidationErrPreserved(t *testing.T) {
@@ -74,12 +82,12 @@ func TestBadHeader_EmptyValidationErrPreserved(t *testing.T) {
 	badHash := common.HexToHash("0xdead")
 	lastValid := common.HexToHash("0xbeef")
 
-	e.ReportBadHeader(badHash, lastValid, "")
+	e.ReportBadHeader(badHash, &lastValid, "")
 
-	bad, gotLastValid, gotErr := e.IsBadHeader(badHash)
+	entry, bad := e.BadHeader(badHash)
 	require.True(t, bad)
-	require.Equal(t, lastValid, gotLastValid)
-	require.Empty(t, gotErr)
+	require.Equal(t, &lastValid, entry.ancestor.latestValidHash())
+	require.Empty(t, entry.ValidationErr)
 }
 
 func TestBadHeader_LaterReportOverridesValidationErr(t *testing.T) {
@@ -88,11 +96,33 @@ func TestBadHeader_LaterReportOverridesValidationErr(t *testing.T) {
 	badHash := common.HexToHash("0xdead")
 	lastValid := common.HexToHash("0xbeef")
 
-	e.ReportBadHeader(badHash, lastValid, "first reason")
-	e.ReportBadHeader(badHash, lastValid, "second reason")
+	e.ReportBadHeader(badHash, &lastValid, "first reason")
+	e.ReportBadHeader(badHash, nil, "second reason")
 
-	_, _, gotErr := e.IsBadHeader(badHash)
-	require.Equal(t, "second reason", gotErr)
+	entry, bad := e.BadHeader(badHash)
+	require.True(t, bad)
+	require.Equal(t, &lastValid, entry.ancestor.latestValidHash())
+	require.Equal(t, "second reason", entry.ValidationErr)
+
+	unencoded := ValidAncestor{hash: common.HexToHash("0xcafe")}
+	require.Equal(t, &lastValid, e.ReportBadHeaderWithParent(badHash, common.Hash{}, unencoded, "second reason"))
+}
+
+func TestValidAncestorBeyondFullBadHeaderCache(t *testing.T) {
+	genesis := &types.Genesis{Config: chain.AllProtocolChanges, Difficulty: uint256.NewInt(1)}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+	e := NewEngineBlockDownloader(t.Context(), m.Log, m.ExecModule, nil, nil, m.ChainConfig, ethconfig.Sync{}, nil)
+	parent := m.Genesis.Hash()
+	for i := range badHeaderCacheSize {
+		header := &types.Header{ParentHash: parent, Number: *uint256.NewInt(uint64(i + 1))}
+		hash := header.Hash()
+		e.ReportBadHeaderWithParent(hash, parent, ValidAncestor{}, "invalid block")
+		parent = hash
+	}
+
+	ancestor, err := e.ValidAncestorForBadPayload(t.Context(), BadHeaderEntry{}, parent)
+	require.NoError(t, err)
+	require.Equal(t, new(common.Hash), ancestor.latestValidHash(), "proof-of-work genesis")
 }
 
 func TestNewPayloadGapExceedsLimit(t *testing.T) {
@@ -122,9 +152,11 @@ func TestNewPayloadGapExceedsLimit(t *testing.T) {
 // ahead of its TxNums index.
 type domainAheadExecStub struct {
 	execmodule.ExecutionModule
-	fcuStatus      execmodule.ExecutionStatus
-	fcuLatestValid common.Hash
-	fcuCalls       int
+	fcuStatus  execmodule.ExecutionStatus
+	checkpoint *types.Header
+	validated  *types.Header
+	headerErr  error
+	fcuCalls   int
 }
 
 func (*domainAheadExecStub) ValidateChain(context.Context, *types.Block) (execmodule.ValidationResult, error) {
@@ -133,7 +165,31 @@ func (*domainAheadExecStub) ValidateChain(context.Context, *types.Block) (execmo
 
 func (s *domainAheadExecStub) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
 	s.fcuCalls++
-	return execmodule.ForkChoiceResult{Status: s.fcuStatus, ValidationError: "domain ahead of blocks", LatestValidHash: s.fcuLatestValid}, nil
+	result := execmodule.ForkChoiceResult{Status: s.fcuStatus, ValidationError: "domain ahead of blocks"}
+	if s.checkpoint != nil {
+		result.LatestValidHash = s.checkpoint.Hash()
+	}
+	return result, nil
+}
+
+func (s *domainAheadExecStub) IsCanonicalHash(_ context.Context, hash common.Hash) (bool, error) {
+	return s.checkpoint != nil && hash == s.checkpoint.Hash(), nil
+}
+
+func (s *domainAheadExecStub) IsValidated(hash common.Hash) bool {
+	return s.validated != nil && hash == s.validated.Hash()
+}
+
+func (s *domainAheadExecStub) GetHeader(_ context.Context, hash *common.Hash, _ *uint64) (*types.Header, error) {
+	if s.headerErr != nil {
+		return nil, s.headerErr
+	}
+	for _, header := range []*types.Header{s.checkpoint, s.validated} {
+		if hash != nil && header != nil && *hash == header.Hash() {
+			return header, nil
+		}
+	}
+	return nil, nil
 }
 
 // A domain-ahead fork choice has already stored the batch's canonical markers
@@ -162,21 +218,58 @@ func TestExecDownloadedBatch_RejectedForkChoiceFails(t *testing.T) {
 	}
 }
 
-// The fork choice names the pre-batch head as latest valid, which the batch
-// blocks below the bad one are not known to fail, so the ancestor stays unknown.
+// The requested block descends from the rejected batch tip, so both have the
+// same last valid ancestor. A checkpoint older than the tip's parent cannot
+// identify that ancestor on its own because the parent may also have been valid.
 func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
-	e := newTestBadHeadersDownloader(t)
-	e.logger = testlog.Logger(t, log.LvlCrit)
-	exec := &domainAheadExecStub{fcuStatus: execmodule.ExecutionStatusBadBlock, fcuLatestValid: common.Hash{0x01}}
-	e.chainRW = chainreader.NewChainReaderEth1(nil, exec, 0)
-	block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(5000)}, nil)
-	requested := common.Hash{0x02}
-	require.Error(t, e.execDownloadedBatch(t.Context(), block, requested))
-	for _, h := range []common.Hash{block.Hash(), requested} {
-		bad, lastValid, validationErr := e.IsBadHeader(h)
-		require.True(t, bad, h)
-		require.Equal(t, common.Hash{}, lastValid)
-		require.Equal(t, "domain ahead of blocks", validationErr)
+	older := &types.Header{Number: *uint256.NewInt(4998)}
+	posParent := &types.Header{Number: *uint256.NewInt(4999), ParentHash: older.Hash()}
+	powParent := &types.Header{Number: *uint256.NewInt(4999), Difficulty: *uint256.NewInt(1)}
+	posHash := posParent.Hash()
+	for _, tc := range []struct {
+		name       string
+		parentHash common.Hash
+		checkpoint *types.Header
+		validated  *types.Header
+		lookupErr  error
+		wantLatest *common.Hash
+	}{
+		{name: "proof of stake parent", parentHash: posHash, checkpoint: posParent, wantLatest: &posHash},
+		{name: "proof of work parent", parentHash: powParent.Hash(), checkpoint: powParent, wantLatest: new(common.Hash)},
+		{name: "older checkpoint", parentHash: posHash, checkpoint: older},
+		{name: "validated parent with older checkpoint", parentHash: posHash, checkpoint: older, validated: posParent, wantLatest: &posHash},
+		{name: "parent lookup failed", parentHash: posHash, checkpoint: posParent, lookupErr: context.Canceled, wantLatest: &posHash},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestBadHeadersDownloader(t)
+			e.logger = testlog.Logger(t, log.LvlCrit)
+			exec := &domainAheadExecStub{fcuStatus: execmodule.ExecutionStatusBadBlock, checkpoint: tc.checkpoint, validated: tc.validated, headerErr: tc.lookupErr}
+			e.chainRW = chainreader.NewChainReaderEth1(nil, exec, 0)
+			block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(5000), ParentHash: tc.parentHash}, nil)
+			requested := common.Hash{0x02}
+
+			err := e.execDownloadedBatch(t.Context(), block, requested)
+			if tc.lookupErr != nil {
+				require.ErrorIs(t, err, tc.lookupErr)
+			} else {
+				require.ErrorContains(t, err, "bad block when updating fork choice")
+			}
+			exec.headerErr = nil
+			for _, hash := range []common.Hash{block.Hash(), requested} {
+				entry, bad := e.BadHeader(hash)
+				require.True(t, bad, hash)
+				require.Equal(t, "domain ahead of blocks", entry.ValidationErr)
+				if tc.lookupErr != nil {
+					require.Nil(t, entry.ancestor.latestValidHash(), hash)
+				} else {
+					require.Equal(t, tc.wantLatest, entry.ancestor.latestValidHash(), hash)
+				}
+
+				ancestor, err := e.ValidAncestorForBadPayload(t.Context(), entry, common.Hash{})
+				require.NoError(t, err)
+				require.Equal(t, tc.wantLatest, ancestor.latestValidHash(), hash)
+			}
+		})
 	}
 }
 
@@ -287,13 +380,13 @@ func TestDownloadOversizedBlockMarksBadChain(t *testing.T) {
 			err := e.processReq(t.Context(), req)
 			require.ErrorIs(t, err, types.ErrBlockExceedsMaxRlpSize)
 			for _, block := range badBlocks {
-				bad, lastValid, validationErr := e.IsBadHeader(block.Hash())
+				entry, bad := e.BadHeader(block.Hash())
 				require.True(t, bad, "block %d", block.NumberU64())
-				require.Equal(t, common.Hash{}, lastValid)
-				require.Contains(t, validationErr, types.ErrBlockExceedsMaxRlpSize.Error())
+				require.Nil(t, entry.ancestor.latestValidHash())
+				require.Contains(t, entry.ValidationErr, types.ErrBlockExceedsMaxRlpSize.Error())
 			}
 			for _, block := range blocks[:2] {
-				bad, _, _ := e.IsBadHeader(block.Hash())
+				_, bad := e.BadHeader(block.Hash())
 				require.False(t, bad, "block %d", block.NumberU64())
 			}
 		})
@@ -309,11 +402,11 @@ func TestDownloadOversizedChainTipMarksOnlyTipBad(t *testing.T) {
 		MissingHash: parent.Hash(), Trigger: NewPayloadTrigger, ValidateChainTip: tip,
 	})
 	require.ErrorIs(t, err, types.ErrBlockExceedsMaxRlpSize)
-	bad, lastValid, validationErr := e.IsBadHeader(tip.Hash())
+	entry, bad := e.BadHeader(tip.Hash())
 	require.True(t, bad)
-	require.Equal(t, common.Hash{}, lastValid)
-	require.Contains(t, validationErr, types.ErrBlockExceedsMaxRlpSize.Error())
-	bad, _, _ = e.IsBadHeader(parent.Hash())
+	require.Nil(t, entry.ancestor.latestValidHash())
+	require.Contains(t, entry.ValidationErr, types.ErrBlockExceedsMaxRlpSize.Error())
+	_, bad = e.BadHeader(parent.Hash())
 	require.False(t, bad)
 }
 

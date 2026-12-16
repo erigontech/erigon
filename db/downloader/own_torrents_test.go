@@ -21,6 +21,9 @@ import (
 
 	"github.com/anacrolix/torrent"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 )
 
 // The torrent client may be shared with anything else in the process that
@@ -47,4 +50,19 @@ func TestOwnNames_KeepsOnlyWhatThePredicateClaims(t *testing.T) {
 func TestOwnNames_EmptyWhenNoneAreOurs(t *testing.T) {
 	got := ownNames([]string{"one", "two"}, func(string) bool { return false })
 	assert.Empty(t, got)
+}
+
+// A BEP-52 file tree names the torrent after its root directory, so a nested
+// snapshot name must be read from the file rather than from the torrent.
+func TestANestedHybridTorrentIsOwnedByTheDownloaderThatAddedIt(t *testing.T) {
+	setHybridTorrents(t, true)
+	setPieceSize(t, 32<<10)
+	const name = "idx/v1.0-accounts.0-64.ef"
+	test := newDownloaderTest(t)
+	writeSnapshot(t, test.dirs.Snap, name, 2*int(downloadercfg.PieceSize)+123)
+	require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), name))
+
+	own := test.downloader.ownTorrents()
+	require.Len(t, own, 1)
+	require.Equal(t, name, torrentSnapshotName(own[0]))
 }

@@ -217,6 +217,8 @@ func (api *TraceAPIImpl) Block(ctx context.Context, blockNr rpc.BlockNumber, tra
 	if err != nil {
 		return nil, err
 	}
+	// Rewards are those of the canonical block: overridden header fields would break the uncle
+	// distances, the PoW/PoS choice and the trace_filter address index.
 	var rewards []protocolrules.Reward
 	traces, wdiffs, err := api.callBlock(ctx, tx, block, []string{TraceTypeTrace}, cfg, traceConfig,
 		func(syscall protocolrules.SystemCall) error {
@@ -356,8 +358,12 @@ func (api *TraceAPIImpl) Filter(ctx context.Context, req TraceFilterRequest, tra
 	if err := overrideBlockContext(traceConfig, &evmtypes.BlockContext{}); err != nil {
 		return err
 	}
+	oeConfig, err := parseOeTracerConfig(traceConfig)
+	if err != nil {
+		return err
+	}
 
-	return api.filterV3(ctx, dbtx, fromBlock, toBlock, req, stream, traceConfig)
+	return api.filterV3(ctx, dbtx, fromBlock, toBlock, req, stream, traceConfig, oeConfig)
 }
 
 // resolveFilterBound resolves an explicit trace_filter bound. A bound past the
@@ -397,9 +403,7 @@ func (api *TraceAPIImpl) resolveFilterBlockHash(ctx context.Context, tx kv.Tx, h
 }
 
 func unknownBlockAsResourceNotFound(err error) error {
-	var unresolvedTag *rpc.CustomError
-	if errors.As(err, &rpc.BlockNotFoundErr{}) || errors.As(err, &rpchelper.NonCanonicalHashError{}) ||
-		(errors.As(err, &unresolvedTag) && unresolvedTag.Code == rpchelper.UnknownBlockCode) {
+	if errors.As(err, &rpc.BlockNotFoundErr{}) || errors.As(err, &rpchelper.NonCanonicalHashError{}) {
 		return &rpc.ResourceNotFoundError{Message: err.Error()}
 	}
 	return err
@@ -415,7 +419,7 @@ func callBlockError(err error, block rpc.BlockNumberOrHash) error {
 	return unknownBlockAsResourceNotFound(err)
 }
 
-func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromBlock, toBlock uint64, req TraceFilterRequest, stream *jsonstream.Stream, traceConfig *config.TraceConfig) error {
+func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromBlock, toBlock uint64, req TraceFilterRequest, stream *jsonstream.Stream, traceConfig *config.TraceConfig, oeConfig OeTracerConfig) error {
 	var fromTxNum, toTxNum uint64
 	var err error
 
@@ -506,10 +510,6 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 	traceFilterTxn := func(blockNum, txNum uint64, txIndex int, txn types.Transaction, msg *types.Message) (*TraceCallResult, error) {
 		traceResult := &TraceCallResult{Trace: []*ParityTrace{}}
 		var ot OeTracer
-		oeConfig, err := parseOeTracerConfig(traceConfig)
-		if err != nil {
-			return nil, err
-		}
 		ot.config = oeConfig
 		ot.compat = api.compatibility
 		ot.r = traceResult
@@ -879,7 +879,7 @@ func (api *TraceAPIImpl) callBlock(
 		})
 	}
 
-	getHash := protocol.GetHashFn(header, func(hash common.Hash, number uint64) (*types.Header, error) {
+	blockCtx.GetHash = protocol.GetHashFn(header, func(hash common.Hash, number uint64) (*types.Header, error) {
 		return api._blockReader.Header(ctx, dbtx, hash, number)
 	})
 	// Parallel path: reward/finalize may need post-tx history. Allocate that
@@ -898,8 +898,7 @@ func (api *TraceAPIImpl) callBlock(
 			}
 			ibsForCall = parallelRewardIbs
 		}
-		ret, err := protocol.SysCallContract(contract, data, cfg, ibsForCall, header, engine, false /* constCall */, vm.Config{}, getHash)
-		return ret, err
+		return protocol.SysCallContractWithBlockContext(contract, data, cfg, ibsForCall, blockCtx, false /* constCall */, vm.Config{})
 	}
 
 	if withSyscall != nil {

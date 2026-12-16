@@ -61,12 +61,10 @@ func TestRequestHandlersRejectOversizedRequestBeforeDecompressing(t *testing.T) 
 	for _, test := range []struct {
 		name    string
 		handler func(network.Stream) error
-		// returnsError: the handler returns the decode error and its caller answers InvalidRequest.
-		returnsError bool
 	}{
 		{name: "data column sidecars by range", handler: c.dataColumnSidecarsByRangeHandler},
 		{name: "data column sidecars by root", handler: c.dataColumnSidecarsByRootHandler},
-		{name: "execution payload envelopes by root", handler: c.executionPayloadEnvelopesByRootHandler, returnsError: true},
+		{name: "execution payload envelopes by root", handler: c.executionPayloadEnvelopesByRootHandler},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stream := &requestStream{r: bytes.NewReader(request.Bytes())}
@@ -75,12 +73,8 @@ func TestRequestHandlersRejectOversizedRequestBeforeDecompressing(t *testing.T) 
 			err := test.handler(stream)
 			runtime.ReadMemStats(&after)
 			require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(clparams.MaxPayloadSize)/4, "the request must not be decompressed")
-			if test.returnsError {
-				require.ErrorIs(t, err, ssz_snappy.ErrPayloadExceedsLimit)
-			} else {
-				require.NoError(t, err)
-				require.Equal(t, []byte{InvalidRequestPrefix}, stream.w.Bytes()[:1])
-			}
+			require.NoError(t, err)
+			require.Equal(t, []byte{InvalidRequestPrefix}, stream.w.Bytes()[:1])
 		})
 	}
 }

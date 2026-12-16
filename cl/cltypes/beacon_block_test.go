@@ -811,3 +811,16 @@ func TestSignedBeaconBlockJSONPayloadAttestationValidationVersionBoundary(t *tes
 		})
 	}
 }
+
+func TestBlindedWithHeaderDoesNotReadTheBodyPayload(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	header := &Eth1Header{BlockHash: common.Hash{0x01}}
+
+	body := NewBeaconBody(cfg, clparams.ElectraVersion)
+	blinded, err := body.BlindedWithHeader(header)
+	require.NoError(t, err)
+	require.Same(t, header, blinded.ExecutionPayload)
+
+	_, err = NewBeaconBody(cfg, clparams.GloasVersion).BlindedWithHeader(header)
+	require.ErrorIs(t, err, ErrGloasCannotBlind)
+}

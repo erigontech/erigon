@@ -93,14 +93,14 @@ type Cfg struct {
 	safeUpdatePending            bool
 	lastFailedForkChoice         forkChoiceUpdate
 	forkChoiceRetryAt            time.Time
-	// executionHead tracks the canonical execution-head decision for wake detection, not confirmed
-	// EL adoption. Tolerated FCU timeouts still update it; an FCU the EL turned away as busy does not.
-	executionHead               common.Hash
-	forkChoiceRerunAt           time.Time
-	forkChoiceWaitingForIndices bool
-	forkChoiceIndicesChanged    <-chan struct{}
-	chainTipRejections          *chainTipRejections
-	ancestorLookupFailedSlot    uint64
+	forkChoiceRerunAt            time.Time
+	committedRoot                common.Hash
+	committedExecutionHead       common.Hash
+	forkChoiceWaitingForIndices  bool
+	forkChoiceSuperseded         bool
+	forkChoiceIndicesChanged     <-chan struct{}
+	chainTipRejections           *chainTipRejections
+	ancestorLookupFailedSlot     uint64
 	// chainTipResumeSlot is the slot after a capped window, so a run of skipped slots longer than one request is crossed.
 	chainTipResumeSlot atomic.Uint64
 	pendingTipFetch    *chainTipFetch
@@ -405,11 +405,10 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					return ChainTipSync
 				},
 				ActionFunc: func(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
+					// The finalized state file is only a restart aid, so a failed save must not hold the node in this stage.
 					if err := saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, cfg.state.Slot(), &cfg.savedFinalizedRoot); err != nil {
-						return err
+						logger.Warn("[Caplin] failed to save finalized state on disk, continuing", "err", err)
 					}
-					// We only download historical blocks once
-					cfg.hasDownloaded = true
 					stateRoot, err := cfg.state.HashSSZ()
 					if err != nil {
 						return err
@@ -422,14 +421,25 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 						// Initialize syncedData so Syncing() returns false at genesis.
 						// Without this, the VC gets 503 "beacon node is syncing" forever.
 						if err := cfg.syncedData.OnHeadStateWithBlockRoot(cfg.state, startingRoot); err != nil {
-							return fmt.Errorf("failed to set genesis head state: %w", err)
+							err = fmt.Errorf("failed to set genesis head state: %w", err)
+							if sleepErr := common.Sleep(ctx, genesisRetryDelay); sleepErr != nil {
+								return errors.Join(err, sleepErr)
+							}
+							return err
 						}
 						// Mark forkchoice as synced so OnAttestation processes attestations.
 						cfg.forkChoice.SetSynced(true)
 						// Write genesis beacon block to DB so block production can find the parent block.
 						if err := writeGenesisBeaconBlock(ctx, cfg); err != nil {
-							return fmt.Errorf("failed to write genesis beacon block: %w", err)
+							err = fmt.Errorf("failed to write genesis beacon block: %w", err)
+							if sleepErr := common.Sleep(ctx, genesisRetryDelay); sleepErr != nil {
+								return errors.Join(err, sleepErr)
+							}
+							return err
 						}
+						// A genesis start has no block history to download.
+						cfg.antiquary.NotifyBackfilled()
+						cfg.hasDownloaded = true
 						cfg.state = nil // Release the state
 						return nil
 					}
@@ -463,6 +473,7 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 						}
 						return err
 					}
+					cfg.hasDownloaded = true
 					cfg.state = nil // Release the state
 					return nil
 				},
@@ -513,6 +524,9 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 				TransitionFunc: func(cfg *Cfg, args Args, err error) string {
 					if cfg.forkChoiceWaitingForIndices {
 						return CleanupAndPruning
+					}
+					if cfg.forkChoiceSuperseded {
+						return ForkChoice
 					}
 					if x := MetaCatchingUp(args); x != "" {
 						return x
@@ -592,7 +606,7 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					}
 					nextSlot := args.seenSlot + 1
 					wake, headChanged, err := waitForNextSlotOrHeadChange(
-						ctx, nextSlot, cfg.beaconCfg, cfg.forkChoice, cfg.syncedData, cfg.ethClock, cfg.sleepForSlotLastWake, cfg.executionHead,
+						ctx, nextSlot, cfg.beaconCfg, cfg.forkChoice, cfg.syncedData, cfg.ethClock, cfg.sleepForSlotLastWake, cfg.committedRoot, cfg.committedExecutionHead,
 					)
 					cfg.safeUpdatePending = wake.safeChanged
 					cfg.sleepForSlotHeadChanged = headChanged
@@ -605,6 +619,8 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 		},
 	}
 }
+
+const genesisRetryDelay = time.Second
 
 // writeGenesisBeaconBlock writes a synthetic genesis beacon block to the DB.
 func writeGenesisBeaconBlock(ctx context.Context, cfg *Cfg) error {

@@ -58,8 +58,10 @@ func (arr *uint64ListSSZ) Clear() {
 	arr.u.Clear()
 }
 
+// Bytes returns a copy of the SSZ encoding.
 func (arr *uint64ListSSZ) Bytes() []byte {
-	return arr.u.u[:arr.u.l*8]
+	out, _ := arr.u.EncodeSSZ(nil)
+	return out
 }
 
 func (arr *uint64ListSSZ) CopyTo(target IterableSSZ[uint64]) {

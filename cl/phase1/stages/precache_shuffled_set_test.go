@@ -45,6 +45,7 @@ func useFreshPrecacheValidatorCaches(t *testing.T) {
 	caches.ActiveValidatorsCacheGlobal = caches.NewActiveValidatorsCache("active_validators", caches.MaxActiveValidatorsCacheSize)
 	caches.LookaheadActiveValidatorsCacheGlobal = caches.NewActiveValidatorsCache("lookahead_active_validators", caches.MaxLookaheadActiveValidatorsCacheSize)
 	t.Cleanup(func() {
+		require.Eventually(t, func() bool { return !workingPreCacheNextShuffledValidatorSet.Load() }, 10*time.Second, time.Millisecond)
 		caches.ShuffledIndiciesCacheGlobal = previousShuffled
 		caches.LookaheadShuffledIndiciesCacheGlobal = previousLookaheadShuffled
 		caches.ActiveValidatorsCacheGlobal = previousActive

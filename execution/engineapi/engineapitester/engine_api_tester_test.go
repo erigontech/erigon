@@ -28,8 +28,30 @@ import (
 	"github.com/erigontech/erigon/common/jwt"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/testlog"
+	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 )
+
+func TestEngineApiTesterAcceptsTransactionAtGenesis(t *testing.T) {
+	genesis, key, err := DefaultEngineApiTesterGenesis()
+	require.NoError(t, err)
+	// A zero-cost local transfer can enter the pool before the first block.
+	txn := types.MustSignNewTx(key, *types.LatestSignerForChainID(genesis.Config.ChainID), &types.LegacyTx{
+		CommonTx: types.CommonTx{To: &genesis.Coinbase, GasLimit: params.TxGas},
+	})
+
+	tester, err := InitialiseEngineApiTester(t.Context(), EngineApiTesterInitArgs{
+		Logger:        testlog.Logger(t, log.LvlError),
+		DataDir:       t.TempDir(),
+		Genesis:       genesis,
+		NoEmptyBlock1: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, tester.Close()) })
+	_, err = tester.RpcApiClient.SendTransaction(txn)
+	require.NoError(t, err)
+}
 
 func TestEngineApiTesterSlowRequest(t *testing.T) {
 	defaultTimeouts := rpccfg.DefaultHTTPTimeouts

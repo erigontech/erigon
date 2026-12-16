@@ -54,9 +54,21 @@ func (d *Downloader) ownTorrents() []*torrent.Torrent {
 	all := d.torrentClient.Torrents()
 	own := make([]*torrent.Torrent, 0, len(all))
 	for _, t := range all {
-		if d.isRegistered(t.Name()) {
+		if d.isRegistered(torrentSnapshotName(t)) {
 			own = append(own, t)
 		}
 	}
 	return own
+}
+
+// torrentSnapshotName is the snapshot name a torrent is registered under. A
+// BEP-52 file tree names the torrent after the tree's root, so t.Name() on a
+// nested name yields the directory rather than the file; only the file itself
+// carries the whole name. Until the metadata arrives there is nothing else to
+// go on.
+func torrentSnapshotName(t *torrent.Torrent) string {
+	if info := t.Info(); info != nil {
+		return snapshotFileName(info)
+	}
+	return t.Name()
 }

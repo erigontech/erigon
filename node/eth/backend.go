@@ -987,7 +987,9 @@ func New(
 			if parentSpec, err := chainspec.ChainSpecByName(chainConfig.Parent); err == nil && parentSpec.Config != nil {
 				parentGenesisTime := uint64(0)
 				if parentSpec.Genesis != nil {
-					parentGenesisTime = parentSpec.Genesis.Timestamp
+					if g := parentSpec.Genesis(); g != nil {
+						parentGenesisTime = g.Timestamp
+					}
 				}
 				_, parentSection.ParentForks = downloader.BuildChainIdentity(parentSpec.Config, parentSpec.GenesisHash, parentGenesisTime)
 			}
@@ -1649,7 +1651,6 @@ func New(
 			blockReader,
 			config.Genesis,
 			config.Sync,
-			config.ExperimentalBAL,
 			backend.readAheader,
 		),
 		backend.notifications.Events,
@@ -1787,7 +1788,7 @@ func New(
 	pipelineStages := stageloop.NewPipelineStages(ctx, backend.chainDB, config, backend.sentryProvider.Client, backend.notifications, backend.downloaderClient, blockReader, blockRetire, tracer, afterSnapshotDownload, backend.readAheader, execWorkers)
 	backend.pipelineStagedSync = stagedsync.New(config.Sync, pipelineStages, stagedsync.PipelineUnwindOrder, stagedsync.PipelinePruneOrder, logger, stages.ModeApplyingBlocks)
 
-	validationNotifications := shards.NewNotifications(nil)
+	validationNotifications := backend.notifications.ForForkValidation()
 	validationSync := stageloop.NewInMemoryExecution(backend.sentryCtx, backend.chainDB, config, backend.sentryProvider.Client,
 		validationNotifications, blockReader, blockWriter, logger, backend.readAheader, execWorkers)
 	pipelineExecutor := execmodule.NewPipelineExecutor(backend.pipelineStagedSync, backend.chainDB, blockReader, chainConfig, backend.engine, validationSync, validationNotifications, dispatcher, logger)

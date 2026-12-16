@@ -17,7 +17,8 @@
 package downloader
 
 import (
-	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/anacrolix/torrent/metainfo"
@@ -44,18 +45,25 @@ func TestPublicTrackers_TheDefaultsOnAnOpenSwarm(t *testing.T) {
 // must not rename a torrent — a renamed one would be a different file to
 // every pin, manifest and peer that already names it.
 func TestPublicTrackers_DoNotChangeTheInfoHash(t *testing.T) {
+	dir := t.TempDir()
 	body := []byte("a document a private chain would rather not advertise")
-	pieces, err := metainfo.GeneratePieces(bytes.NewReader(body), 1<<14, nil)
-	require.NoError(t, err)
-	info := &metainfo.Info{Name: "doc.bin", Length: int64(len(body)), PieceLength: 1 << 14, Pieces: pieces}
-	open, err := CreateMetaInfo(info, nil, Trackers)
-	require.NoError(t, err)
-	private, err := CreateMetaInfo(info, nil, nil)
-	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "doc.bin"), body, 0o644))
 
-	require.NotEmpty(t, open.AnnounceList)
+	mi, err := newMetaInfoFromFile(filepath.Join(dir, "doc.bin"), "doc.bin", false, 1<<14)
+	require.NoError(t, err)
+	require.NotEmpty(t, mi.AnnounceList)
+	openHash := mi.HashInfoBytes()
+
+	tf := NewAtomicTorrentFS(dir)
+	tf.announce = nil
+	created, err := tf.Create("doc.bin", mi)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	private, err := metainfo.LoadFromFile(filepath.Join(dir, "doc.bin.torrent"))
+	require.NoError(t, err)
 	require.Empty(t, private.AnnounceList)
-	assert.Equal(t, open.HashInfoBytes(), private.HashInfoBytes())
+	assert.Equal(t, openHash, private.HashInfoBytes())
 }
 
 // An open swarm keeps the public trackers, but a test fleet wants them off

@@ -601,7 +601,7 @@ func newP2PNodeAtWithSwarm(t *testing.T, baseDir string, logger log.Logger, mode
 	spec, err := chainspec.ChainSpecByName(networkname.Test)
 	require.NoError(t, err)
 
-	_, genesisBlock, err := genesiswrite.CommitGenesisBlock(chainDB, spec.Genesis, spec.Name, dirs, logger)
+	_, genesisBlock, err := genesiswrite.CommitGenesisBlock(chainDB, spec.Genesis(), spec.Name, dirs, logger)
 	require.NoError(t, err)
 
 	// Empty snapshots registry — genesis-only state, no frozen files.

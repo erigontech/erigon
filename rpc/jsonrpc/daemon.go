@@ -167,7 +167,7 @@ func APIList(ctx context.Context, db kv.TemporalRoDB, eth rpchelper.ApiBackend, 
 			list = append(list, rpc.API{
 				Namespace: "trace",
 				Public:    true,
-				Service:   TraceAPI(traceImpl),
+				Service:   traceRPC{traceImpl},
 				Version:   "1.0",
 			})
 		case "db": /* Deprecated */

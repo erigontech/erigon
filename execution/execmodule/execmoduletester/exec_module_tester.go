@@ -177,11 +177,17 @@ func (emt *ExecModuleTester) Close() {
 	if emt.blockRetire != nil {
 		emt.blockRetire.Close()
 	}
+	if emt.ExecModule != nil {
+		emt.ExecModule.Drain()
+	}
 	if emt.Engine != nil {
 		emt.Engine.Close()
 	}
 	if emt.BlockSnapshots != nil {
 		emt.BlockSnapshots.Close()
+	}
+	if emt.ForkValidator != nil {
+		emt.ForkValidator.ClearWithUnwind()
 	}
 	if emt.DB != nil {
 		emt.DB.Close()
@@ -326,12 +332,6 @@ func WithE2RetireStep(e2RetireStep uint64) Option {
 	}
 }
 
-func WithExperimentalBAL() Option {
-	return func(opts *options) {
-		opts.experimentalBAL = true
-	}
-}
-
 func WithGenesisSpec(gspec *types.Genesis) Option {
 	return func(opts *options) {
 		opts.genesis = gspec
@@ -341,6 +341,12 @@ func WithGenesisSpec(gspec *types.Genesis) Option {
 func WithBlockReaderWrap(wrap func(dbservices.FullBlockReader) dbservices.FullBlockReader) Option {
 	return func(opts *options) {
 		opts.wrapBlockReader = wrap
+	}
+}
+
+func WithStateChangeConsumerWrap(wrap func(shards.StateChangeConsumer) shards.StateChangeConsumer) Option {
+	return func(opts *options) {
+		opts.wrapStateChangeConsumer = wrap
 	}
 }
 
@@ -486,10 +492,17 @@ func WithExecutionPathReporter(report func(ethconfig.BlockExecutionPath)) Option
 	}
 }
 
+// WithDefaultStateCacheBudget keeps the node's state-cache budget instead of the small test one.
+func WithDefaultStateCacheBudget() Option {
+	return func(opts *options) {
+		opts.defaultStateCacheBudget = true
+	}
+}
+
 type options struct {
+	defaultStateCacheBudget  bool
 	stepSize                 *uint64
 	e2RetireStep             *uint64
-	experimentalBAL          bool
 	genesis                  *types.Genesis
 	chainConfig              *chain.Config
 	key                      *ecdsa.PrivateKey
@@ -513,17 +526,17 @@ type options struct {
 	skipSystemContracts      bool
 	wrapBlockReader          func(dbservices.FullBlockReader) dbservices.FullBlockReader
 	wrapExecModuleDB         func(kv.TemporalRwDB) kv.TemporalRwDB
+	wrapStateChangeConsumer  func(shards.StateChangeConsumer) shards.StateChangeConsumer
 }
 
 func applyOptions(opts []Option) options {
 	defaultKey, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	defaultPruneMode := prune.MockMode
 	opt := options{
-		key:             defaultKey,
-		pruneMode:       &defaultPruneMode,
-		chainConfig:     chain.TestChainBerlinConfig,
-		experimentalBAL: false,
-		sentryProtocol:  direct.ETH68,
+		key:            defaultKey,
+		pruneMode:      &defaultPruneMode,
+		chainConfig:    chain.TestChainBerlinConfig,
+		sentryProtocol: direct.ETH68,
 	}
 	for _, o := range opts {
 		o(&opt)
@@ -605,7 +618,9 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	cfg.BatchSize = 5 * datasize.MB
 	// One module per test, many at once: the production budget would let each
 	// claim the whole shared envelope.
-	cfg.StateCacheBudget = 1 * datasize.MB
+	if !opt.defaultStateCacheBudget {
+		cfg.StateCacheBudget = 1 * datasize.MB
+	}
 	cfg.Sync.ParallelStateFlushing = opt.parallelStateFlushing
 	cfg.TxPool.Disable = !withTxPool
 	cfg.Dirs = dirs
@@ -640,7 +655,6 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	}
 	cfg.Genesis = gspec
 	cfg.Prune = pruneMode
-	cfg.ExperimentalBAL = opt.experimentalBAL
 	cfg.FcuBackgroundPrune = opt.fcuBackgroundPrune
 
 	logLvl := log.LvlError
@@ -675,6 +689,10 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	}
 
 	erigonGrpcServer := remotedbserver.NewKvServer(ctx, db, nil, nil, logger)
+	var stateChanges shards.StateChangeConsumer = erigonGrpcServer
+	if opt.wrapStateChangeConsumer != nil {
+		stateChanges = opt.wrapStateChangeConsumer(erigonGrpcServer)
+	}
 	allSnapshots := db.(freezeblocks.HasBlockFiles).DebugBlockFiles()
 	br := freezeblocks.NewBlockReader(allSnapshots)
 	var blockReader dbservices.FullBlockReader = br
@@ -690,7 +708,7 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		Engine:             engine,
 		ChainConfig:        gspec.Config,
 		Key:                key,
-		Notifications:      shards.NewNotifications(erigonGrpcServer),
+		Notifications:      shards.NewNotifications(stateChanges),
 		stateChangesClient: direct.NewStateDiffClientDirect(erigonGrpcServer),
 		PeerId:             gointerfaces.ConvertHashToH512([64]byte{0x12, 0x34, 0x50}), // "12345"
 		BlockSnapshots:     allSnapshots,
@@ -836,7 +854,6 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 			mock.BlockReader,
 			gspec,
 			cfg.Sync,
-			false, /*experimentalBAL*/
 			readAheader,
 		),
 		nil, /*notifier*/
@@ -873,7 +890,6 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 				mock.BlockReader,
 				gspec,
 				cfg.Sync,
-				false, /*experimentalBAL*/
 				readAheader,
 			),
 			stagedsync.StageTxLookupCfg(pruneMode, dirs.Tmp, mock.BlockReader),
@@ -899,7 +915,7 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	mock.posStagedSync = stagedsync.New(cfg.Sync, pipelineStages, stagedsync.PipelineUnwindOrder, stagedsync.PipelinePruneOrder, logger, stages.ModeApplyingBlocks)
 
 	// Create validation Sync and PipelineExecutor.
-	validationNotifications := shards.NewNotifications(nil)
+	validationNotifications := mock.Notifications.ForForkValidation()
 	validationSync := stageloop.NewInMemoryExecution(mock.Ctx, mock.DB, &cfg, mock.sentriesClient,
 		validationNotifications, mock.BlockReader, blockWriter, logger, readAheader, execWorkers)
 	pipelineExecutor := execmodule.NewPipelineExecutor(mock.posStagedSync, mock.DB, mock.BlockReader, mock.ChainConfig, mock.Engine, validationSync, validationNotifications, dispatcher, logger)
@@ -1006,17 +1022,12 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 }
 
 func (emt *ExecModuleTester) waitForTxPoolStartup(timeout time.Duration) {
-	ctx, cancel := context.WithTimeout(emt.Ctx, timeout)
-	defer cancel()
-	for !emt.TxPool.Started() {
-		if err := common.Sleep(ctx, time.Millisecond); err != nil {
-			err = fmt.Errorf("transaction pool did not finish startup: %w", err)
-			if emt.tb == nil {
-				emt.Close()
-				panic(err)
-			}
-			emt.tb.Fatal(err)
+	if err := txpoolwait.WaitForStartup(emt.Ctx, emt.TxPool, timeout); err != nil {
+		if emt.tb == nil {
+			emt.Close()
+			panic(err)
 		}
+		emt.tb.Fatal(err)
 	}
 }
 

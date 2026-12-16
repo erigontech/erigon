@@ -193,7 +193,7 @@ func (b *CachingBeaconState) InitiateBuilderExit(builderIndex uint64) {
 		log.Debug("builders is nil")
 		return
 	}
-	if int(builderIndex) >= builders.Len() {
+	if builderIndex >= uint64(builders.Len()) {
 		log.Debug("builder index out of range", "builderIndex", builderIndex, "len", builders.Len())
 		return
 	}
