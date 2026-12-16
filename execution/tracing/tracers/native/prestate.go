@@ -182,9 +182,9 @@ func (t *prestateTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasU
 
 // EIP-7702 authorizations and earlier EIP-8141 frames can change the delegate
 // between transaction start and call entry.
-func (t *prestateTracer) OnEnterV2(depth int, typ byte, _ accounts.Address, to accounts.Address, precompile bool, _ []byte, _ mdgas.MdGas, _ uint256.Int, _ []byte) {
+func (t *prestateTracer) OnEnterV2(depth int, typ byte, _ accounts.Address, to accounts.Address, precompile bool, _ []byte, _ mdgas.MdGas, _ uint256.Int, code []byte) {
 	setCodeCall := t.txType == types.SetCodeTxType && depth == 0
-	frameCall := t.txType == types.FrameTxType && depth == 1
+	frameCall := t.txType == types.FrameTxType && depth == 1 && code != nil
 	if (!setCodeCall && !frameCall) || precompile || t.interrupt.Load() {
 		return
 	}
@@ -252,11 +252,10 @@ func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction,
 	t.lookupAccount(from)
 	t.lookupAccount(env.Coinbase)
 	if frameTx, ok := tx.Unwrap().(*types.FrameTransaction); ok {
-		// Capture the original state of all frame targets before execution can change them.
+		// Capture direct targets before execution. Only dispatched frames access their delegates.
 		for _, frame := range frameTx.Frames {
 			target := accounts.InternAddress(frame.ResolvedTarget(frameTx.SenderAddress))
 			t.lookupAccount(target)
-			t.lookupDelegate(target)
 		}
 	} else if tx.IsContractDeploy() {
 		nonce, _ := env.TransactionState.GetNonce(from)
