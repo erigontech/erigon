@@ -879,10 +879,6 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		pe.LogExecution()
 	}
 
-	// handleCommitResult updates the executor's in-memory counters. The stage
-	// saves progress only for a successful batch, including one that stops
-	// at a batch limit.
-
 	// Sender recovery can fail before the apply loop receives a block result.
 	// In that case pe.wait() returns an error wrapping rules.ErrInvalidBlock
 	// even when pe.verdict is nil.
@@ -1168,8 +1164,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 							kind = stopReachedMax
 						}
 						pe.cancelExecLoop(&stopCause{block: blockResult.BlockNum, kind: kind})
-						drop := pe.chaosFaults.DropLastBlockResult
-						if pe.enableChaosMonkey && drop != nil && drop(blockResult.BlockNum) {
+						if drop := pe.chaosFaults.DropLastBlockResult; pe.enableChaosMonkey && drop != nil && drop(blockResult.BlockNum) {
 							return nil
 						}
 					}

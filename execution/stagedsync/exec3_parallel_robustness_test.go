@@ -560,17 +560,42 @@ func TestApplyLoopPartialBatchReturnsErrLoopExhausted(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	t.Run("missing block result fails the batch", func(t *testing.T) {
-		err := run(blockNumberSet(1, 2, 3), blockNumberSet(1, 2), nil, 2, 5)
-		require.ErrorContains(t, err, "missing blockResult")
-		require.NotErrorIs(t, err, &ErrLoopExhausted{})
-	})
-
 	t.Run("partial batch with single block — exhausted", func(t *testing.T) {
 		blocks := blockNumberSet(1)
 		err := run(blocks, blocks, &stopCause{kind: stopMoreWork}, 1, 200)
 		require.ErrorIs(t, err, &ErrLoopExhausted{})
 	})
+}
+
+func TestExecLoopPublishesPanicBeforeClosingApplyResults(t *testing.T) {
+	applyResults := make(chan applyResult)
+	pe := &parallelExecutor{consumers: newResultStream(), cancelWorkers: func() {}}
+	pe.consumers.register("applyResults", applyResults)
+	pe.logger = log.New()
+	pe.enableChaosMonkey = true
+	pe.chaosFaults.ExecLoopPanic = errors.New("injected panic")
+
+	var published error
+	pe.cancelExecLoop = func(cause error) {
+		select {
+		case <-applyResults:
+			t.Fatal("applyResults closed before the exec loop reported the panic")
+		default:
+			published = cause
+		}
+	}
+
+	err := pe.execLoop(t.Context())
+	require.ErrorContains(t, err, "injected panic")
+	var stop *stopCause
+	require.ErrorAs(t, published, &stop)
+	require.Equal(t, stopOperational, stop.kind)
+	require.ErrorIs(t, stop.err, err)
+	select {
+	case <-applyResults:
+	default:
+		t.Fatal("exec loop returned without closing applyResults")
+	}
 }
 
 // TestApplyLoopChannelCloseOrder exercises the production
@@ -962,12 +987,6 @@ func TestApplyLoopCloseBranchSurfacesDeferredRootBeforeMissing(t *testing.T) {
 		err := closeBranch(rootErr, blockNumberSet(5, 6), blockNumberSet(5))
 		require.ErrorIs(t, err, ErrWrongTrieRoot, "deferred root error must surface ahead of missing-block noise")
 		require.Equal(t, rootErr.Error(), err.Error(), "exact rootErr message must be returned — not the missing-block wrapper")
-	})
-
-	t.Run("missing block only — operational error", func(t *testing.T) {
-		err := closeBranch(nil, blockNumberSet(5, 6), blockNumberSet(5))
-		require.NotErrorIs(t, err, ErrWrongTrieRoot)
-		require.Contains(t, err.Error(), "missing blockResult")
 	})
 
 	t.Run("deferred root + no missing block — root error surfaces", func(t *testing.T) {

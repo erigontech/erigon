@@ -130,8 +130,6 @@ type execRange struct {
 
 // execV3Outcome carries the parallel executor's result to the stage. The stage
 // uses applyTx to save progress when there is no block overlay.
-// renderExecOutcome checks the error returned by ExecV3 first, then the apply
-// loop's invalid-block verdict, then the resumable batch boundary.
 type execV3Outcome struct {
 	applyTx               kv.TemporalRwTx
 	lastCommittedBlockNum uint64

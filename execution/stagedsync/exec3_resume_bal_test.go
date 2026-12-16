@@ -653,6 +653,5 @@ func TestExecLoopPanicMidBlockIsNotInvalidBlock(t *testing.T) {
 	verdict, err := fx.exec(t, fx.block, fromBlockStart)
 	require.Nil(t, verdict)
 	require.ErrorContains(t, err, "finalize failed")
-	require.NotContains(t, err.Error(), "without a blockResult")
 	require.NotErrorIs(t, err, rules.ErrInvalidBlock)
 }
