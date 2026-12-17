@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
@@ -331,6 +330,27 @@ func (e *ExecModule) finishedBlockHash(ctx context.Context, tx kv.Tx) (common.Ha
 	return e.canonicalHash(ctx, tx, finish)
 }
 
+// Only a rejection on the requested chain can invalidate its head.
+func (e *ExecModule) rejectedBlockParent(
+	ctx context.Context, tx kv.Getter, headHash common.Hash, head *types.Header, bad *stagedsync.RejectedBlockError,
+) (common.Hash, error) {
+	onRequestedChain, err := e.blockReader.IsCanonical(ctx, tx, bad.Hash, bad.Number)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	if bad.Number > head.Number.Uint64() || !onRequestedChain {
+		return common.Hash{}, fmt.Errorf("updateForkChoice: rejected block %d (%x) is outside the chain ending at %x", bad.Number, bad.Hash, headHash)
+	}
+	if bad.Hash == headHash {
+		return head.ParentHash, nil
+	}
+	failed, err := e.blockReader.Header(ctx, tx, bad.Hash, bad.Number)
+	if err != nil || failed == nil {
+		return common.Hash{}, err
+	}
+	return failed.ParentHash, nil
+}
+
 // unwindIfNeeded updates the canonical chain, unwinding state if needed.
 // finalisedBlockNum is the stored finalized height, not the one proposed by this request.
 // A non-nil result ends forkchoice processing; otherwise the unwind point is non-nil when state was unwound.
@@ -562,8 +582,6 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, fmt.Errorf("suspend read-ahead: %w", err), false)
 	}
 	defer resumeReadAhead()
-
-	var validationError string
 
 	// Open a RO tx as the base for all reads. Writes accumulate in the block
 	// overlay (MemoryMutation) which implements kv.TemporalRwTx. No MDBX write
@@ -828,7 +846,6 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
 				LatestValidHash: blockHash,
 				Status:          ExecutionStatusSuccess,
-				ValidationError: validationError,
 			}, false)
 			e.logHeadUpdated(blockHash, fcuHeader, 0, "head validated", false)
 		}
@@ -916,13 +933,15 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	if err != nil {
 		err = fmt.Errorf("updateForkChoice: %w", err)
 		e.logger.Warn("Cannot update chain head", "hash", blockHash, "err", err)
-		var latestValidHash common.Hash
+		var latestValidHash, rejectedHash, parentHash common.Hash
 		bad, rejected := errors.AsType[*stagedsync.RejectedBlockError](err)
 		switch {
 		case rejected && bad.Hash != (common.Hash{}):
-			// A catch-up batch from this forkchoice or an earlier one may have
-			// marked the rejected block canonical on disk.
-			// Check the committed view before taking the writer lock for cleanup.
+			// Read the requested chain before cleanup closes the overlay.
+			failedParent, chainErr := e.rejectedBlockParent(ctx, tx, blockHash, fcuHeader, bad)
+
+			// A catch-up batch may have marked the rejected block canonical on disk.
+			// Check the committed view even if the overlay lookup failed.
 			canonical, cleanupErr := rawdb.ReadCanonicalHash(roTx, bad.Number)
 			if cleanupErr != nil {
 				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, cleanupErr, stateFlushingInParallel)
@@ -936,14 +955,17 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 					latestValidHash = checkpoint.hash
 					e.forkValidator.NotifyCurrentHeight(checkpoint.number)
 				}
-			} else {
+			} else if chainErr == nil {
 				latestValidHash, cleanupErr = e.finishedBlockHash(ctx, tx)
 			}
-			if cleanupErr != nil {
-				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, cleanupErr, stateFlushingInParallel)
+			if err := errors.Join(chainErr, cleanupErr); err != nil {
+				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 			}
+			rejectedHash, parentHash = bad.Hash, failedParent
 		case errors.Is(err, rules.ErrInvalidBlock):
-			// A rejection without a block hash gives us no canonical range to trim.
+			// Without a failed block hash, only the requested head is known invalid
+			// and there is no canonical range to trim.
+			rejectedHash, parentHash = blockHash, fcuHeader.ParentHash
 			var readErr error
 			latestValidHash, readErr = e.finishedBlockHash(ctx, tx)
 			if readErr != nil {
@@ -956,11 +978,11 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			Status:          ExecutionStatusBadBlock,
 			ValidationError: err.Error(),
 			LatestValidHash: latestValidHash,
+			RejectedHeaders: &RejectedHeaders{Hashes: []common.Hash{rejectedHash}, ParentHash: parentHash},
 		}, stateFlushingInParallel)
 		return nil
 	}
 
-	// if head hash was set then success otherwise no
 	headHash := rawdb.ReadHeadBlockHash(tx)
 	headNumber, err := e.blockReader.HeaderNumber(ctx, tx, headHash)
 	if err != nil {
@@ -970,31 +992,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		e.forkValidator.NotifyCurrentHeight(*headNumber)
 	}
 
-	latestValidHash := headHash
-	var status ExecutionStatus
-
-	if headHash != blockHash {
-		latestValidHash, err = e.finishedBlockHash(ctx, tx)
-		if err != nil {
-			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
-		}
-		status = ExecutionStatusBadBlock
-		blockHashBlockNum, _ := e.blockReader.HeaderNumber(ctx, tx, blockHash)
-
-		validationError = "headHash and blockHash mismatch"
-		if headNumber != nil && e.logger != nil {
-			headNum := strconv.FormatUint(*headNumber, 10)
-			hashBlockNum := "unknown"
-			if blockHashBlockNum != nil {
-				hashBlockNum = strconv.FormatUint(*blockHashBlockNum, 10)
-			}
-			e.logger.Warn("bad forkchoice", "head", headHash, "headBlock", headNum, "hash", blockHash, "hashBlockNum", hashBlockNum)
-		}
-		currentContext.Close()
-		currentContext = nil
-	} else {
-		status = ExecutionStatusSuccess
-		// Update forks...
+	if headHash == blockHash {
 		if err := writeForkChoiceHashes(tx, blockHash, safeHash, finalizedHash); err != nil {
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 		}
@@ -1103,14 +1101,17 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 
 		e.logTimings("Timings: Forkchoice", commitTimings)
 		e.emitBlockMetrics(blockHash, e.forkValidator.GetTimings(blockHash), persist, headNum, finishProgressBefore, mergeExtendingFork)
+		sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
+			LatestValidHash: blockHash,
+			Status:          ExecutionStatusSuccess,
+		}, stateFlushingInParallel)
+		return nil
 	}
 
-	sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
-		LatestValidHash: latestValidHash,
-		Status:          status,
-		ValidationError: validationError,
-	}, stateFlushingInParallel)
-	return nil
+	// The pipeline finished without rejecting a block. Returning INVALID here could
+	// make the consensus client discard a valid chain. An error lets it retry.
+	err = fmt.Errorf("updateForkChoice: execution head %x did not reach requested head %d (%x)", headHash, headNum, blockHash)
+	return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 }
 
 // runPostForkchoice runs the background FCU prune. Flush+commit and the

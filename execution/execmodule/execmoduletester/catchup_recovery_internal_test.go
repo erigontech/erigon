@@ -17,6 +17,7 @@
 package execmoduletester
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
@@ -38,33 +40,103 @@ import (
 )
 
 func TestForkchoiceRejectionUsesFinishedCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	m, chain := NewWithExecLag(t, 1, 1)
+	executed, parent, head := chain.Blocks[0], chain.Blocks[1], chain.TopBlock
+	requireBlocksInserted(t, m, head)
+	// Catch-up can persist the proposed head before execution reaches it.
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		rawdb.WriteHeadBlockHash(tx, parent.Hash())
+		return rawdb.WriteHeadHeaderHash(tx, parent.Hash())
+	}))
+	m.posStagedSync.MockExecFunc(stages.Execution, func(bool, *stagedsync.StageState, stagedsync.Unwinder, *execctx.SharedDomains, kv.TemporalRwTx, log.Logger) error {
+		return rules.ErrInvalidBlock
+	})
+
+	result, err := m.UpdateForkChoice(ctx, head.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	require.Contains(t, result.ValidationError, rules.ErrInvalidBlock.Error())
+	require.Equal(t, executed.Hash(), result.LatestValidHash)
+	require.Equal(t, &execmodule.RejectedHeaders{
+		Hashes: []common.Hash{head.Hash()}, ParentHash: parent.Hash(),
+	}, result.RejectedHeaders)
+}
+
+type failingRejectionReader struct {
+	dbservices.FullBlockReader
+	hash      common.Hash
+	err       error
+	headerErr error
+}
+
+func (r *failingRejectionReader) IsCanonical(ctx context.Context, tx kv.Getter, hash common.Hash, number uint64) (bool, error) {
+	if r.err != nil && hash == r.hash {
+		return false, r.err
+	}
+	return r.FullBlockReader.IsCanonical(ctx, tx, hash, number)
+}
+
+func (r *failingRejectionReader) Header(ctx context.Context, tx kv.Getter, hash common.Hash, number uint64) (*types.Header, error) {
+	if r.headerErr != nil && hash == r.hash {
+		return nil, r.headerErr
+	}
+	return r.FullBlockReader.Header(ctx, tx, hash, number)
+}
+
+func TestForkchoiceRetriesWithoutHeadRejection(t *testing.T) {
+	other := &stagedsync.RejectedBlockError{Number: 1, Hash: common.Hash{99}, Err: rules.ErrInvalidBlock}
 	for _, tc := range []struct {
-		name         string
-		executionErr error
-		wantReason   string
+		name      string
+		stageErr  error
+		readErr   error
+		headerErr error
 	}{
-		{"invalid block without a hash", rules.ErrInvalidBlock, rules.ErrInvalidBlock.Error()},
-		{"head did not advance", nil, "headHash and blockHash mismatch"},
+		{name: "rejected block on another branch", stageErr: other},
+		{name: "failed to check the rejected block", stageErr: other, readErr: errors.New("canonical lookup failed")},
+		{name: "failed to read the rejected ancestor", headerErr: errors.New("header lookup failed")},
+		{name: "head did not advance"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			m, chain := NewWithExecLag(t, 1, 1)
-			executed, parent, head := chain.Blocks[0], chain.Blocks[1], chain.TopBlock
-			requireBlocksInserted(t, m, head)
-			// Catch-up can persist the proposed head before execution reaches it.
-			require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
-				rawdb.WriteHeadBlockHash(tx, parent.Hash())
-				return rawdb.WriteHeadHeaderHash(tx, parent.Hash())
+			reader := &failingRejectionReader{hash: other.Hash, err: tc.readErr}
+			m := New(t, WithBlockReaderWrap(func(br dbservices.FullBlockReader) dbservices.FullBlockReader {
+				reader.FullBlockReader = br
+				return reader
 			}))
-			m.posStagedSync.MockExecFunc(stages.Execution, func(bool, *stagedsync.StageState, stagedsync.Unwinder, *execctx.SharedDomains, kv.TemporalRwTx, log.Logger) error {
-				return tc.executionErr
+			chain, err := m.GenerateChain(2, nil)
+			require.NoError(t, err)
+			head := chain.TopBlock
+			requireBlocksInserted(t, m, chain.Blocks...)
+			firstAttempt := true
+			m.posStagedSync.MockExecFunc(stages.Finish, func(_ bool, s *stagedsync.StageState, _ stagedsync.Unwinder, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
+				if firstAttempt {
+					firstAttempt = false
+					if tc.headerErr != nil {
+						reader.hash, reader.headerErr = chain.Blocks[0].Hash(), tc.headerErr
+						return &stagedsync.RejectedBlockError{Number: 1, Hash: reader.hash, Err: rules.ErrInvalidBlock}
+					}
+					return tc.stageErr
+				}
+				return stagedsync.FinishForward(s, tx, stagedsync.StageFinishCfg())
 			})
 
 			result, err := m.UpdateForkChoice(ctx, head.Header())
+			require.Error(t, err, "unexpected forkchoice result %+v", result)
+			// The Engine API also treats errors wrapping ErrInvalidBlock as INVALID.
+			require.NotErrorIs(t, err, rules.ErrInvalidBlock)
+			if tc.readErr != nil {
+				require.ErrorIs(t, err, tc.readErr)
+			}
+			if tc.headerErr != nil {
+				require.ErrorIs(t, err, tc.headerErr)
+				reader.headerErr = nil
+			}
+
+			result, err = m.UpdateForkChoice(ctx, head.Header())
 			require.NoError(t, err)
-			require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
-			require.Contains(t, result.ValidationError, tc.wantReason)
-			require.Equal(t, executed.Hash(), result.LatestValidHash)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+			require.Equal(t, head.Hash(), result.LatestValidHash)
 		})
 	}
 }
@@ -187,6 +259,9 @@ func testRejectedCatchupRetry(t *testing.T, accepted int, finalizedOnly bool) {
 	result, err = m.UpdateForkChoice(ctx, retryHead.Header())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	require.Equal(t, &execmodule.RejectedHeaders{
+		Hashes: []common.Hash{badTip.Hash()}, ParentHash: badTip.ParentHash(),
+	}, result.RejectedHeaders)
 	m.ExecModule.WaitIdle(ctx)
 	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
 		hash, err := rawdb.ReadCanonicalHash(tx, badTip.NumberU64())

@@ -93,7 +93,7 @@ func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
 			require.NoError(t, err)
 			client.EnableFastConfirmation = true
 			update := func(ctx context.Context, hash common.Hash) error {
-				_, err := client.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, hash, nil, clparams.GloasVersion)
+				_, _, err := client.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, hash, nil, clparams.GloasVersion)
 				return err
 			}
 			deadline, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
@@ -114,15 +114,15 @@ func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
 			require.Equal(t, rules.ErrInvalidBlock.Error(), result.ValidationError)
 			m.ExecModule.WaitIdle(ctx)
 			var invalid *InvalidPayloadError
+			_, _, err = client.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, head.Hash(), nil, clparams.FuluVersion)
+			m.ExecModule.WaitIdle(ctx)
 			if tc.parentValidAtRejection {
 				require.Equal(t, parent.Hash(), result.LatestValidHash)
-				_, err = client.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, head.Hash(), nil, clparams.FuluVersion)
-				require.Error(t, err)
-				require.NotErrorAs(t, err, &invalid)
-				require.NotErrorIs(t, err, ErrInvalidEnvelope)
-				m.ExecModule.WaitIdle(ctx)
+				require.ErrorAs(t, err, &invalid)
+				require.Equal(t, parent.Hash(), invalid.LatestValidHash)
 			} else {
 				require.Zero(t, result.LatestValidHash)
+				require.ErrorIs(t, err, ErrInvalidEnvelope)
 				require.ErrorIs(t, update(ctx, head.Hash()), ErrInvalidEnvelope)
 				m.ExecModule.WaitIdle(ctx)
 				validateParent()

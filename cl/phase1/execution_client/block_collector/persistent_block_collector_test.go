@@ -112,11 +112,11 @@ func newFlushTestHarness(t *testing.T, frozen uint64) *flushTestHarness {
 	).AnyTimes()
 	engine.EXPECT().CurrentHeader(gomock.Any()).Return(nil, nil).AnyTimes()
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, finalized, safe, head common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
+		func(_ context.Context, finalized, safe, head common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, bool, error) {
 			h.fcuFinalized = append(h.fcuFinalized, finalized)
 			h.fcuSafe = append(h.fcuSafe, safe)
 			h.fcuHeads = append(h.fcuHeads, head)
-			return nil, nil
+			return nil, false, nil
 		},
 	).AnyTimes()
 

@@ -23,6 +23,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 )
 
 // GetExecutionHead resolves the execution hash for a Gloas fork-choice node.
@@ -52,6 +53,33 @@ func (f *ForkChoiceStore) GetHeadExecutionHash(head ForkChoiceNode) common.Hash 
 		return hash
 	}
 	return f.GetEth1Hash(head.Root)
+}
+
+// ApplyGloasHeadVerdict applies the EL reply to the execution hash sent in forkchoiceUpdated.
+// For an EMPTY or PENDING head with a bid, this is the bid's ParentBlockHash.
+// If discardHead is true, the caller must stop using this hash as the execution head.
+// For a known invalid hash, discardHead stays true when a retry returns SYNCING
+// or otherwise gives no verdict.
+func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, engineReportedValid bool, err error) (discardHead bool) {
+	invalid, rejectedWithHash := errors.AsType[*execution_client.InvalidPayloadError](err)
+	rejected := rejectedWithHash || errors.Is(err, execution_client.ErrInvalidEnvelope)
+	if !engineReportedValid && !rejected {
+		return f.executionHashMarkedInvalid(hash)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if engineReportedValid {
+		// The engine confirms the hash even without a matching local payload.
+		if f.executionPayloadStatus != nil {
+			f.executionPayloadStatus.Add(hash, execution_client.PayloadStatusValidated)
+		}
+		f.validateOptimisticChainFromHashLocked(hash)
+		return false
+	}
+
+	log.Warn("[Caplin] Execution layer rejected fork choice head", "executionHash", hash, "err", err)
+	f.invalidateGloasPayloadLocked(hash, nil, invalid)
+	return true
 }
 
 // LockExecutionHead orders the head's execution hash resolution and FCU, head-state installs, and publication's attestation data caching.

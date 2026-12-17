@@ -107,7 +107,7 @@ func (cc *ExecutionClientDirect) NewPayload(
 			if lookupErr != nil {
 				return PayloadStatusNone, lookupErr
 			}
-			return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, blockErr)
+			return PayloadStatusInvalidated, newPayloadRejection(payload.Version(), latestValidHash, blockErr)
 		}
 	}
 
@@ -152,7 +152,7 @@ func (cc *ExecutionClientDirect) NewPayload(
 				return PayloadStatusNone, err
 			}
 		}
-		return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, errors.New("bad block"))
+		return PayloadStatusInvalidated, newPayloadRejection(payload.Version(), latestValidHash, errors.New("bad block"))
 	case execmodule.ExecutionStatusBusy, execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:
 		return PayloadStatusNotValidated, nil
 	case execmodule.ExecutionStatusSuccess:
@@ -161,13 +161,37 @@ func (cc *ExecutionClientDirect) NewPayload(
 	return PayloadStatusNone, errors.New("unexpected status")
 }
 
-func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, version clparams.StateVersion) ([]byte, error) {
-	if attr == nil {
-		_, err := cc.ForkChoiceUpdateHead(ctx, finalized, safe, head, version)
-		return nil, err
+func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, bool, error) {
+	result, err := cc.chainRW.UpdateForkChoiceResult(ctx, head, safe, finalized)
+	if err != nil {
+		return nil, false, fmt.Errorf("execution Client RPC failed to retrieve ForkChoiceUpdate response, err: %w", err)
 	}
-	if _, err := cc.updateForkChoice(ctx, finalized, safe, head, version); err != nil {
-		return nil, err
+	switch result.Status {
+	case execmodule.ExecutionStatusInvalidForkchoice:
+		return nil, false, errors.New("forkchoice was invalid")
+	case execmodule.ExecutionStatusBadBlock:
+		return nil, false, cc.forkChoiceRejection(ctx, result)
+	case execmodule.ExecutionStatusReorgTooDeep:
+		return nil, false, errors.New("forkchoice reorg is too deep")
+	}
+
+	// Execution can confirm a canonical block below finality without moving its head.
+	valid := result.Status == execmodule.ExecutionStatusSuccess
+	if attr == nil {
+		if result.Status == execmodule.ExecutionStatusBusy && !result.UpdateInProgress {
+			return nil, false, ErrForkChoiceUpdateBusy
+		}
+		if valid || !cc.EnableFastConfirmation {
+			return nil, valid, nil
+		}
+		switch result.Status {
+		case execmodule.ExecutionStatusBusy:
+			return nil, false, ErrForkChoiceUpdateTimeout
+		case execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:
+			return nil, false, ErrForkChoiceUpdateSyncing
+		default:
+			return nil, false, fmt.Errorf("forkchoice update failed: %s", result.Status)
+		}
 	}
 	// The forkchoice update answers before its commit releases the execution semaphore, so the
 	// build that follows it is usually busy for tens of milliseconds.
@@ -175,68 +199,31 @@ func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized
 		return cc.chainRW.AssembleBlock(ctx, head, attr)
 	})
 	if err != nil {
-		return nil, err
+		return nil, valid, err
 	}
-	return encodeDirectPayloadID(id), nil
+	return encodeDirectPayloadID(id), valid, nil
 }
 
-// ForkChoiceUpdateHead reports whether the execution layer has validated the chain
-// through the requested block. It can confirm a canonical block below the finalized
-// height without moving the current head.
-func (cc *ExecutionClientDirect) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
-	result, err := cc.updateForkChoice(ctx, finalized, safe, head, version)
-	if err != nil {
-		return false, err
-	}
-	if result.Status == execmodule.ExecutionStatusSuccess {
-		return true, nil
-	}
-	if result.Status == execmodule.ExecutionStatusBusy && !result.UpdateInProgress {
-		return false, ErrForkChoiceUpdateBusy
-	}
-	if !cc.EnableFastConfirmation {
-		return false, nil
-	}
-	switch result.Status {
-	case execmodule.ExecutionStatusBusy:
-		return false, ErrForkChoiceUpdateTimeout
-	case execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:
-		return false, ErrForkChoiceUpdateSyncing
-	default:
-		return false, fmt.Errorf("forkchoice update failed: %s", result.Status)
-	}
-}
-
-func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (execmodule.ForkChoiceResult, error) {
-	result, err := cc.chainRW.UpdateForkChoiceResult(ctx, head, safe, finalized)
-	if err != nil {
-		return result, fmt.Errorf("execution Client RPC failed to retrieve ForkChoiceUpdate response, err: %w", err)
-	}
-	switch result.Status {
-	case execmodule.ExecutionStatusInvalidForkchoice:
-		return result, errors.New("forkchoice was invalid")
-	case execmodule.ExecutionStatusBadBlock:
-		if version < clparams.GloasVersion || result.RejectedHeaders == nil {
-			return result, errors.New("bad block as forkchoice")
-		}
-
-		parent := result.RejectedHeaders.ParentHash
-		var latestValidHash *common.Hash
-		// A matching LatestValidHash confirms the parent. Otherwise, check again
-		// because execution may have validated the parent since caching the rejection.
-		if result.LatestValidHash == parent {
-			latestValidHash, err = cc.chainRW.LatestValidHash(ctx, parent)
+func (cc *ExecutionClientDirect) forkChoiceRejection(ctx context.Context, result execmodule.ForkChoiceResult) error {
+	var latest *common.Hash
+	if rejected := result.RejectedHeaders; rejected != nil {
+		// A recovery checkpoint confirms the rejected block's parent only if
+		// their hashes match. Otherwise execution may have validated it since.
+		var err error
+		if result.LatestValidHash == rejected.ParentHash {
+			latest, err = cc.chainRW.LatestValidHash(ctx, rejected.ParentHash)
 		} else {
-			latestValidHash, err = cc.chainRW.KnownValidHash(ctx, parent)
+			latest, err = cc.chainRW.KnownValidHash(ctx, rejected.ParentHash)
 		}
 		if err != nil {
-			return result, err
+			return err
 		}
-		return result, invalidPayloadError(version, latestValidHash, errors.New(result.ValidationError))
-	case execmodule.ExecutionStatusReorgTooDeep:
-		return result, errors.New("forkchoice reorg is too deep")
 	}
-	return result, nil
+	var reason error
+	if result.ValidationError != "" {
+		reason = errors.New(result.ValidationError)
+	}
+	return invalidPayloadError(latest, reason)
 }
 
 func (cc *ExecutionClientDirect) StartPayloadBuild(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes) ([]byte, error) {

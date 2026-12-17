@@ -44,11 +44,7 @@ var ErrNotSupported = errors.New("operation not supported in engine API mode")
 const DefaultRPCHTTPTimeout = 30 * time.Second
 
 func checkPayloadStatus(payloadStatus *engine_types.PayloadStatus) error {
-	if payloadStatus == nil {
-		return nil
-	}
-	validationErr := payloadStatus.ValidationError
-	if validationErr != nil {
+	if validationErr := payloadStatus.ValidationError; validationErr != nil {
 		return fmt.Errorf("engine payload status error: %w", validationErr.Error())
 	}
 	return nil
@@ -159,7 +155,7 @@ func (cc *ExecutionClientEngine) NewPayload(
 		return status, errors.Join(fmt.Errorf("engine NewPayload returned unknown status %q", payloadStatus.Status), err)
 	}
 	if payloadStatus.Status == engine_types.InvalidStatus {
-		err = invalidPayloadError(payload.Version(), payloadStatus.LatestValidHash, err)
+		err = newPayloadRejection(payload.Version(), payloadStatus.LatestValidHash, err)
 	}
 	return status, err
 }
@@ -169,53 +165,45 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdate(
 	finalized, safe, head common.Hash,
 	attributes *engine_types.PayloadAttributes,
 	version clparams.StateVersion,
-) ([]byte, error) {
-	if attributes == nil {
-		if _, err := cc.ForkChoiceUpdateHead(ctx, finalized, safe, head, version); err != nil {
-			return nil, err
-		}
-		return []byte{}, nil
-	}
+) ([]byte, bool, error) {
 	resp, err := cc.forkChoiceUpdated(ctx, finalized, safe, head, attributes, version)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if resp.PayloadId == nil {
-		if err := checkPayloadStatus(resp.PayloadStatus); err != nil {
-			return nil, err
+	if resp == nil {
+		resp = &engine_types.ForkChoiceUpdatedResponse{}
+	}
+	status := resp.PayloadStatus
+	if status != nil {
+		err = checkPayloadStatus(status)
+		if status.Status == engine_types.InvalidStatus {
+			err = invalidPayloadError(status.LatestValidHash, err)
 		}
-		return nil, ErrForkChoiceUpdateNoPayloadID
 	}
-	return *resp.PayloadId, checkPayloadStatus(resp.PayloadStatus)
-}
-
-func (cc *ExecutionClientEngine) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
-	resp, err := cc.forkChoiceUpdated(ctx, finalized, safe, head, nil, version)
-	if err != nil {
-		return false, err
-	}
-	if resp == nil || resp.PayloadStatus == nil {
-		if cc.EnableFastConfirmation {
-			return false, errors.New("engine forkchoice response is missing payload status")
+	valid := status != nil && status.Status == engine_types.ValidStatus && err == nil
+	if attributes != nil {
+		if resp.PayloadId != nil {
+			return *resp.PayloadId, valid, err
 		}
-		return false, nil
+		if err == nil {
+			err = ErrForkChoiceUpdateNoPayloadID
+		}
+		return nil, valid, err
 	}
-	if err := checkPayloadStatus(resp.PayloadStatus); err != nil {
-		return false, err
+	if err != nil || !cc.EnableFastConfirmation {
+		return nil, valid, err
 	}
-	if !cc.EnableFastConfirmation {
-		return resp.PayloadStatus.Status == engine_types.ValidStatus, nil
-	}
-	if resp.PayloadId != nil {
-		return false, errors.New("engine forkchoice returned a payload ID without attributes")
-	}
-	switch resp.PayloadStatus.Status {
-	case engine_types.ValidStatus:
-		return true, nil
-	case engine_types.SyncingStatus:
-		return false, ErrForkChoiceUpdateSyncing
+	switch {
+	case status == nil:
+		return nil, false, errors.New("engine forkchoice response is missing payload status")
+	case resp.PayloadId != nil:
+		return nil, false, errors.New("engine forkchoice returned a payload ID without attributes")
+	case valid:
+		return nil, true, nil
+	case status.Status == engine_types.SyncingStatus:
+		return nil, false, ErrForkChoiceUpdateSyncing
 	default:
-		return false, fmt.Errorf("engine forkchoice status: %s", resp.PayloadStatus.Status)
+		return nil, false, fmt.Errorf("engine forkchoice status: %s", status.Status)
 	}
 }
 

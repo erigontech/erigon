@@ -26,6 +26,7 @@ verified against the Go code in this repository.
 | `types.go`: `LatestMessage`, `ForkChoiceNode` | Phase0 `LatestMessage`; Gloas modified `LatestMessage`, `ForkChoiceNode` |
 | `get_head.go`: `accountWeights`, `computeVotes`, `getHead`, `GetHead` | Phase0 `get_attestation_score`, `get_weight`, `get_head`; Gloas dispatch boundary for modified `get_head` |
 | `get_head.go`: `getHeadGloas`, `computeHeadGloas` | Gloas `get_head`, `get_node_children`, `get_weight`, `get_payload_status_tiebreaker` |
+| `execution_head.go`: `ApplyGloasHeadVerdict` | [Gloas optimistic sync](https://ethereum.github.io/consensus-specs/specs/gloas/optimistic-sync/#how-to-optimistically-import-payloads) tracks verdicts by payload hash and applies the [Bellatrix `latestValidHash` rules](https://ethereum.github.io/consensus-specs/specs/bellatrix/optimistic-sync/#how-to-apply-latestvalidhash-when-payload-status-is-invalid) to the payload chain |
 | `get_head.go`: `getFilteredBlockTree`, `isViableLeaf`, `hasCorrectJustification` | Phase0 `get_filtered_node_tree`, `filter_node_tree` (via `markViableUncutBlocks` in `forkchoice.go`), `get_voting_source`, `get_checkpoint_block` |
 | `get_head.go`: `getFilteredNodeTree`, `hasCorrectJustification` | Gloas modified `get_filtered_node_tree`, `get_checkpoint_block`; inherited `filter_node_tree`, `get_voting_source` |
 | `utils.go`: `getUnslashedActiveBalance` | Phase0 `calculate_committee_fraction` |

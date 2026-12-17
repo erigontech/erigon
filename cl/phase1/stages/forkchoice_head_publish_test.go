@@ -51,14 +51,14 @@ func withForkchoiceRoutineDeps(t *testing.T, cfg *Cfg, syncedData synced_data.Sy
 	return published
 }
 
-func blockingForkChoice(entered chan<- struct{}, release <-chan struct{}) func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
-	return func(ctx context.Context, _, _, _ common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
+func blockingForkChoice(entered chan<- struct{}, release <-chan struct{}) func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error) {
+	return func(ctx context.Context, _, _, _ common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, bool, error) {
 		close(entered)
 		select {
 		case <-release:
 		case <-ctx.Done():
 		}
-		return nil, nil
+		return nil, false, nil
 	}
 }
 
@@ -149,10 +149,11 @@ func TestPublishHeadBeforeExecutionOnlyForValidatedPreGloasHeads(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := mock_services.NewForkChoiceStorageMock(t)
+			store.SlotVal = tc.slot
 			if tc.verdict {
 				store.PayloadStatusByRootMap[common.Hash{1}] = tc.status
 			}
-			require.Equal(t, tc.want, publishHeadBeforeExecution(&beaconCfg, store, common.Hash{1}, tc.slot))
+			require.Equal(t, tc.want, publishHeadBeforeExecution(&beaconCfg, store, common.Hash{1}))
 		})
 	}
 }
@@ -485,7 +486,7 @@ func (s *publishingOnInstall) OnOwnedHeadStateWithBlockRoot(newState *state.Cach
 }
 
 func TestInstallHeadStateIsOrderedWithGloasPublication(t *testing.T) {
-	cfg, _, headRoot, headBlock, _, _ := newGloasCanonicalForkChoiceFixture(t, true)
+	cfg, _, headRoot, _, _, _ := newGloasCanonicalForkChoiceFixture(t, true)
 	headState, err := cfg.forkChoice.GetStateAtBlockRoot(headRoot)
 	require.NoError(t, err)
 	manager := synced_data.NewSyncedDataManager(cfg.beaconCfg, true)
@@ -495,7 +496,7 @@ func TestInstallHeadStateIsOrderedWithGloasPublication(t *testing.T) {
 		publicationSkipped = !ok
 	}}
 
-	require.NoError(t, installHeadState(cfg, headState, headBlock.Block.Slot, headRoot))
+	require.NoError(t, installHeadState(cfg, headState, headRoot))
 
 	require.True(t, publicationSkipped, "publication must find the execution head lock held while the stage installs")
 	root, _, ok := manager.StateHead()

@@ -65,6 +65,15 @@ func verifyKzgCommitmentsAgainstTransactions(cfg *clparams.BeaconChainConfig, bl
 	return misc.ValidateBlobHashes(maxBlobsPerBlock, expectedBlobHashes, actualBlobHashes)
 }
 
+func verifyInlinePayloadHash(block *cltypes.BeaconBlock, requests []hexutil.Bytes) error {
+	var requestsHash common.Hash
+	if block.Version() >= clparams.ElectraVersion {
+		requestsHash = cltypes.ComputeExecutionRequestHash(requests)
+	}
+	_, err := block.Body.ExecutionPayload.RlpHeader(&block.ParentRoot, requestsHash, nil)
+	return err
+}
+
 func collectOnBlockLatencyToUnixTime(ethClock eth_clock.EthereumClock, slot, currentSlotOnEntry uint64) {
 	if slot != currentSlotOnEntry {
 		return
@@ -309,28 +318,18 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			}
 		}
 
-		// Get execution requests list for Electra+
-		var executionRequestsList []hexutil.Bytes
-		if block.Version() >= clparams.ElectraVersion {
-			executionRequestsList = block.Block.Body.GetExecutionRequestsList()
-			if executionRequestsList == nil {
-				executionRequestsList = []hexutil.Bytes{}
-			}
-		}
-
-		// Call NewPayload to validate execution payload
 		if newPayload && f.engine != nil && !isVerifiedExecutionPayload {
-			executionBlockHash := block.Block.Body.ExecutionPayload.BlockHash
 			if err := f.rejectInvalidatedPayloadLocked(blockRoot, block.Block); err != nil {
 				return err
 			}
+			payload := block.Block.Body.ExecutionPayload
+			executionBlockHash := payload.BlockHash
+			executionRequestsList := block.Block.Body.GetExecutionRequestsList()
 			if block.Version() >= clparams.DenebVersion {
 				if err := verifyKzgCommitmentsAgainstTransactions(f.beaconCfg, block.Block, versionedHashes); err != nil {
 					unlocked = true
 					f.mu.Unlock()
-					payload := block.Block.Body.ExecutionPayload
-					requestsHash := cltypes.ComputeExecutionRequestHash(executionRequestsList)
-					if _, hashErr := payload.RlpHeader(&block.Block.ParentRoot, requestsHash, nil); hashErr == nil {
+					if verifyInlinePayloadHash(block.Block, executionRequestsList) == nil {
 						execution_client.ScheduleBlockPurgeIfBlobsInvalid(f.engine, payload)
 					}
 					return invalidKzgCommitmentsError(err)
@@ -361,17 +360,10 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 					}
 				}
 			}
-			payloadStatus, publishedInvalidHash, err := f.newPayloadForBlockWhileYieldingForkChoiceLock(ctx, blockRoot, func() error {
+			payloadStatus, publishedInvalidHash, err := f.newPayloadForBlockWhileYieldingForkChoiceLock(ctx, blockRoot, block.Block, func() error {
 				_, _, admissionErr = f.validateBlockAdmissionLocked(block, rejectEquivocation, newPayload)
 				return admissionErr
-			}, func() (common.Hash, bool) {
-				var requestsHash common.Hash
-				if block.Version() >= clparams.ElectraVersion {
-					requestsHash = cltypes.ComputeExecutionRequestHash(executionRequestsList)
-				}
-				executionHash, hashErr := block.Block.Body.ExecutionPayload.ComputeBlockHash(&block.Block.ParentRoot, requestsHash, nil)
-				return executionHash, hashErr == nil
-			}, block.Block.Body.ExecutionPayload, &block.Block.ParentRoot, versionedHashes, executionRequestsList, join)
+			}, versionedHashes, executionRequestsList, join)
 			if publishedInvalidHash != (common.Hash{}) {
 				// Only the caller that published the verdict may retract it, and only once
 				// its own durable write below has happened.
@@ -390,13 +382,15 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			if validationErr := validatePayloadValidationResult(payloadStatus, err); validationErr != nil {
 				return validationErr
 			}
-			if payloadStatus == execution_client.PayloadStatusInvalidated {
-				var requestsHash common.Hash
-				if block.Version() >= clparams.ElectraVersion {
-					requestsHash = cltypes.ComputeExecutionRequestHash(executionRequestsList)
-				}
-				if _, hashErr := block.Block.Body.ExecutionPayload.RlpHeader(&block.Block.ParentRoot, requestsHash, nil); hashErr != nil {
+			// Another beacon root may have received VALID while newPayload was in flight.
+			// Check that this copy produces the same execution hash before reusing the verdict.
+			reuseValid := payloadStatus == execution_client.PayloadStatusNotValidated && f.payloadValidatedLocked(blockRoot, executionBlockHash)
+			if payloadStatus == execution_client.PayloadStatusInvalidated || reuseValid {
+				if hashErr := verifyInlinePayloadHash(block.Block, executionRequestsList); hashErr != nil {
 					return invalidBlockError(fmt.Errorf("OnBlock: invalid execution payload hash: %w", hashErr))
+				}
+				if reuseValid {
+					payloadStatus = execution_client.PayloadStatusValidated
 				}
 			}
 
@@ -408,14 +402,14 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				return invalidBlockError(err)
 			}
 			payloadStatus = f.markPayloadStatusLocked(blockRoot, executionBlockHash, payloadStatus)
-			f.executionPayloadGasLimit.Add(executionBlockHash, block.Block.Body.ExecutionPayload.GasLimit)
+			f.executionPayloadGasLimit.Add(executionBlockHash, payload.GasLimit)
 
 			switch payloadStatus {
 			case execution_client.PayloadStatusNone:
 				log.Debug("OnBlock: EL failed to process block", "block", common.Hash(blockRoot), "err", err)
 				return fmt.Errorf("%w: %w", ErrNewPayloadNoStatus, err)
 			case execution_client.PayloadStatusNotValidated:
-				f.trackOptimisticPayloadLocked(blockRoot, block.Block.Body.ExecutionPayload, payloadInBeaconBlock)
+				f.trackOptimisticPayloadLocked(blockRoot, payload, payloadInBeaconBlock)
 				log.Trace("OnBlock: block is not validated yet", "block", common.Hash(blockRoot))
 				// optimistic block candidate
 				if err := f.optimisticStore.AddOptimisticCandidate(blockRoot, block.Block); err != nil {
@@ -432,7 +426,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				}
 				return invalidBlockError(errors.New("execution payload is invalid"))
 			case execution_client.PayloadStatusValidated:
-				f.validateOptimisticPayloadChainLocked(block.Block.Body.ExecutionPayload)
+				f.validateOptimisticPayloadChainLocked(payload)
 				log.Trace("OnBlock: block is validated", "block", common.Hash(blockRoot))
 				// remove from optimistic candidate
 				if err := f.optimisticStore.ValidateBlock(blockRoot, block.Block); err != nil {

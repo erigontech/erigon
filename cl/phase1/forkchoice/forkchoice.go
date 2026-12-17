@@ -154,9 +154,10 @@ type ForkChoiceStore struct {
 	// Keep it while a cached beacon root maps to the hash or the hash matches the BlockHash
 	// of a retained block's inline payload.
 	//
-	// A stored *optimisticPayload also records the execution parent hash. These links survive
-	// cache eviction. Pruning keeps links reachable from the anchor bid, retained blocks,
-	// or in-flight block imports.
+	// A stored *optimisticPayload records the execution parent hash when known.
+	// Pruning keeps entries reachable from the anchor bid, retained blocks, or
+	// in-flight imports. Even without a parent link, the verdict must survive
+	// cache eviction so fork choice can exclude bids that build on the rejected hash.
 	invalidatedExecutionPayloads sync.Map
 	optimisticPayloads           sync.Map // execution hash -> *optimisticPayload
 	// Carries an invalid verdict until the caller makes it durable, since the bounded
@@ -594,6 +595,9 @@ func (f *ForkChoiceStore) GetPeerDas() das.PeerDas {
 // GetRecentExecutionPayloadStatus looks up the cached payload status by execution block hash.
 // [New in Gloas:EIP7732]
 func (f *ForkChoiceStore) GetRecentExecutionPayloadStatus(executionBlockHash common.Hash) (execution_client.PayloadStatus, bool) {
+	if f.executionPayloadStatus == nil {
+		return execution_client.PayloadStatusNone, false
+	}
 	return f.executionPayloadStatus.Get(executionBlockHash)
 }
 
@@ -1313,10 +1317,7 @@ func (f *ForkChoiceStore) payloadExecutionHashInvalidated(blockRoot common.Hash)
 	if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
 		return true
 	}
-	if f.executionPayloadStatus == nil {
-		return false
-	}
-	status, ok := f.executionPayloadStatus.Get(executionBlockHash)
+	status, ok := f.GetRecentExecutionPayloadStatus(executionBlockHash)
 	return ok && status == execution_client.PayloadStatusInvalidated
 }
 
@@ -1496,10 +1497,8 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
 		effective = execution_client.PayloadStatusInvalidated
 	}
-	if f.executionPayloadStatus != nil {
-		if executionStatus, ok := f.executionPayloadStatus.Get(executionBlockHash); ok && executionStatus == execution_client.PayloadStatusInvalidated {
-			effective = execution_client.PayloadStatusInvalidated
-		}
+	if executionStatus, ok := f.GetRecentExecutionPayloadStatus(executionBlockHash); ok && executionStatus == execution_client.PayloadStatusInvalidated {
+		effective = execution_client.PayloadStatusInvalidated
 	}
 	current, known := f.payloadStatusAuthorityWithRetention(blockRoot, isRetained != nil)
 	if known {
@@ -1530,7 +1529,11 @@ func (f *ForkChoiceStore) markPayloadStatus(
 					f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
 				}
 				if f.forkGraph != nil {
-					f.invalidatePayloadRoot(root, location)
+					inline := location == payloadInBeaconBlock
+					if block, ok := f.forkGraph.GetBlock(root); ok {
+						inline = block.Version() < clparams.GloasVersion
+					}
+					f.invalidatePayloadRoot(root, inline)
 				}
 			}
 			if isRetained != nil {
@@ -1557,7 +1560,8 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	if f.verifiedExecutionPayloadHashes != nil {
 		f.verifiedExecutionPayloadHashes.Add(blockRoot, executionBlockHash)
 	}
-	if f.executionPayloadStatus != nil {
+	// A missing verdict on this root says nothing about the shared execution hash.
+	if f.executionPayloadStatus != nil && status != execution_client.PayloadStatusNone {
 		f.executionPayloadStatus.Add(executionBlockHash, effective)
 	}
 	if f.payloadStatusByRoot != nil {
@@ -1575,7 +1579,7 @@ func (f *ForkChoiceStore) markPayloadStatus(
 			f.forkGraph.MarkPayloadAvailable(blockRoot)
 			f.forkGraph.MarkPayloadAccepted(blockRoot, true)
 		case execution_client.PayloadStatusInvalidated:
-			f.invalidatePayloadRoot(blockRoot, location)
+			f.invalidatePayloadRoot(blockRoot, location == payloadInBeaconBlock)
 		}
 	}
 	if !known || current != effective {
@@ -1586,13 +1590,13 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	return effective
 }
 
-func (f *ForkChoiceStore) invalidatePayloadRoot(root common.Hash, location payloadSource) {
+func (f *ForkChoiceStore) invalidatePayloadRoot(root common.Hash, inline bool) {
 	f.forkGraph.ClearPayloadAccepted(root)
-	if location != payloadInBeaconBlock {
-		f.forkGraph.MarkPayloadUnavailable(root)
-	} else {
+	if inline {
 		f.forkGraph.MarkPayloadAvailable(root)
 		f.forkGraph.MarkHeaderAsInvalid(root)
+	} else {
+		f.forkGraph.MarkPayloadUnavailable(root)
 	}
 }
 

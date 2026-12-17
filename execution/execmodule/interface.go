@@ -89,9 +89,9 @@ type ForkChoiceResult struct {
 // BadHeaderCacheSize bounds the recent rejections kept for forkchoice retries.
 const BadHeaderCacheSize = 96
 
-// RejectedHeaders lists consecutive hashes ending at the header that failed verification.
-// A fresh rejection starts at the requested head. After cleanup, a retry may identify
-// only the failed header. Its parent may still be awaiting validation.
+// RejectedHeaders lists consecutive hashes ending at the rejected block.
+// Header validation reports the branch from the requested head. Execution
+// and retries after cleanup can identify just the failed block and its parent.
 type RejectedHeaders struct {
 	Hashes     []common.Hash
 	ParentHash common.Hash

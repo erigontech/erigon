@@ -113,7 +113,7 @@ func (f *parentProduction) start(t *testing.T, requests *cltypes.ExecutionReques
 	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), executionParent, gomock.Any(), clparams.GloasVersion).
-		Return([]byte{1}, nil)
+		Return([]byte{1}, true, nil)
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.GloasVersion).
 		Return(payload, &engine_types.BlobsBundle{}, nil, big.NewInt(1), nil)
 	f.handler.engine = engine

@@ -19,6 +19,7 @@ package execution_client
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"testing"
 	"time"
 
@@ -42,6 +43,7 @@ type payloadBuildModuleStub struct {
 	forkChoice       execmodule.ForkChoiceState
 	forkChoiceResult execmodule.ForkChoiceResult
 	assembled        execmodule.AssembleBlockResult
+	assembleErr      error
 	assembleCalls    int
 	forkChoiceCalls  int
 }
@@ -57,7 +59,7 @@ func (s *payloadBuildModuleStub) UpdateForkChoice(context.Context, common.Hash, 
 
 func (s *payloadBuildModuleStub) AssembleBlock(context.Context, *builder.Parameters) (execmodule.AssembleBlockResult, error) {
 	s.assembleCalls++
-	return s.assembled, nil
+	return s.assembled, s.assembleErr
 }
 
 func TestDirectStartPayloadBuildDoesNotUpdateForkChoice(t *testing.T) {
@@ -82,52 +84,51 @@ func TestDirectStartPayloadBuildDoesNotUpdateForkChoice(t *testing.T) {
 }
 
 func TestDirectForkChoiceUpdateWithoutPayloadBuild(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		result execmodule.ForkChoiceResult
-		want   error
-	}{
-		{"success", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusSuccess}, nil},
-		{"busy", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy}, ErrForkChoiceUpdateBusy},
-		{"in progress", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy, UpdateInProgress: true}, ErrForkChoiceUpdateTimeout},
-		{"missing segment", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusMissingSegment}, ErrForkChoiceUpdateSyncing},
-		{"too far away", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusTooFarAway}, ErrForkChoiceUpdateSyncing},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			module := &payloadBuildModuleStub{forkChoiceResult: tc.result}
-			client, err := NewExecutionClientDirect(
-				chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil,
-			)
-			require.NoError(t, err)
-			client.EnableFastConfirmation = true
-
-			id, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.ElectraVersion)
-
-			require.ErrorIs(t, err, tc.want)
-			require.Nil(t, id)
-			require.Zero(t, module.assembleCalls)
-		})
+	errorIs := func(want error) require.ErrorAssertionFunc {
+		return func(t require.TestingT, err error, _ ...any) {
+			require.ErrorIs(t, err, want)
+		}
 	}
-}
+	busy := errorIs(ErrForkChoiceUpdateBusy)
+	timeout := errorIs(ErrForkChoiceUpdateTimeout)
+	syncing := errorIs(ErrForkChoiceUpdateSyncing)
+	invalid := errorIs(ErrInvalidEnvelope)
 
-func TestDirectForkChoiceUpdateRejectsFailedStatuses(t *testing.T) {
-	for _, status := range []execmodule.ExecutionStatus{
-		execmodule.ExecutionStatusInvalidForkchoice,
-		execmodule.ExecutionStatusBadBlock,
-		execmodule.ExecutionStatusReorgTooDeep,
-		execmodule.ExecutionStatus(-1),
+	for _, tc := range []struct {
+		name                  string
+		result                execmodule.ForkChoiceResult
+		wantValid             bool
+		withoutFast, withFast require.ErrorAssertionFunc
+	}{
+		{"success", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusSuccess}, true, require.NoError, require.NoError},
+		{"busy", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy}, false, busy, busy},
+		{"in progress", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy, UpdateInProgress: true}, false, require.NoError, timeout},
+		{"missing segment", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusMissingSegment}, false, require.NoError, syncing},
+		{"too far away", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusTooFarAway}, false, require.NoError, syncing},
+		{"invalid forkchoice", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusInvalidForkchoice}, false, require.Error, require.Error},
+		{"bad block", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBadBlock}, false, invalid, invalid},
+		{"reorg too deep", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusReorgTooDeep}, false, require.Error, require.Error},
+		{"unknown", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatus(-1)}, false, require.NoError, require.Error},
 	} {
-		t.Run(status.String(), func(t *testing.T) {
-			module := &payloadBuildModuleStub{forkChoiceResult: execmodule.ForkChoiceResult{Status: status}}
-			client, err := NewExecutionClientDirect(
-				chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil,
-			)
-			require.NoError(t, err)
-			client.EnableFastConfirmation = true
-			_, err = client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.ElectraVersion)
-			require.Error(t, err)
-			require.Zero(t, module.assembleCalls)
-		})
+		for _, fastConfirmation := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/fastConfirmation=%t", tc.name, fastConfirmation), func(t *testing.T) {
+				module := &payloadBuildModuleStub{forkChoiceResult: tc.result}
+				client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
+				require.NoError(t, err)
+				client.EnableFastConfirmation = fastConfirmation
+
+				id, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.ElectraVersion)
+
+				require.Nil(t, id)
+				require.Zero(t, module.assembleCalls)
+				require.Equal(t, tc.wantValid, valid)
+				if fastConfirmation {
+					tc.withFast(t, err)
+				} else {
+					tc.withoutFast(t, err)
+				}
+			})
+		}
 	}
 }
 
@@ -151,16 +152,31 @@ func TestDirectForkChoiceUpdateKeepsBuildingWithAttributes(t *testing.T) {
 				require.NoError(t, err)
 				client.EnableFastConfirmation = enabled
 
-				id, err := client.ForkChoiceUpdate(
+				id, valid, err := client.ForkChoiceUpdate(
 					t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, &engine_types.PayloadAttributes{}, clparams.ElectraVersion,
 				)
 
 				require.NoError(t, err)
+				require.Equal(t, result.Status == execmodule.ExecutionStatusSuccess, valid)
 				require.Equal(t, encodeDirectPayloadID(42), id)
 				require.Equal(t, 1, module.assembleCalls)
 			}
 		})
 	}
+}
+
+func TestDirectPayloadBuildKeepsValidVerdictOnAssemblyError(t *testing.T) {
+	module := &payloadBuildModuleStub{
+		forkChoiceResult: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusSuccess},
+		assembleErr:      context.Canceled,
+	}
+	client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
+	require.NoError(t, err)
+	id, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{2}, &engine_types.PayloadAttributes{}, clparams.GloasVersion)
+
+	require.True(t, valid)
+	require.Empty(t, id)
+	require.ErrorIs(t, err, module.assembleErr)
 }
 
 func TestDirectForkChoiceUpdateRejectsTooDeepReorg(t *testing.T) {
@@ -174,7 +190,7 @@ func TestDirectForkChoiceUpdateRejectsTooDeepReorg(t *testing.T) {
 		)
 		require.NoError(t, err)
 
-		id, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, attr, clparams.ElectraVersion)
+		id, _, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, attr, clparams.ElectraVersion)
 
 		require.EqualError(t, err, "forkchoice reorg is too deep")
 		require.Nil(t, id)
@@ -216,7 +232,7 @@ func TestDirectPreparationAndForkChoiceReuseTheSameExecutionBuild(t *testing.T) 
 	// Parallel state flushing can outlive a successful fork-choice response. Wait for the setup work
 	// so this test isolates build reuse from expected execution-module contention.
 	module.ExecModule.WaitIdle(t.Context())
-	_, err = client.ForkChoiceUpdate(t.Context(), head, head, head, nil, clparams.ElectraVersion)
+	_, _, err = client.ForkChoiceUpdate(t.Context(), head, head, head, nil, clparams.ElectraVersion)
 	require.NoError(t, err)
 	module.ExecModule.WaitIdle(t.Context())
 
@@ -231,7 +247,7 @@ func TestDirectPreparationAndForkChoiceReuseTheSameExecutionBuild(t *testing.T) 
 	}
 	preparedID, err := client.StartPayloadBuild(t.Context(), head, attributes)
 	require.NoError(t, err)
-	productionID, err := client.ForkChoiceUpdate(
+	productionID, _, err := client.ForkChoiceUpdate(
 		t.Context(), head, head, head, attributes, clparams.ElectraVersion,
 	)
 	require.NoError(t, err)
@@ -298,42 +314,78 @@ func TestDirectNewPayloadReportsAnEndedContextAsNoVerdict(t *testing.T) {
 	require.True(t, ValidationInterrupted(ctx, status, err))
 }
 
-func TestDirectForkChoiceUpdateAllowsBusyUpdateInProgress(t *testing.T) {
-	module := &payloadBuildModuleStub{forkChoiceResult: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy, UpdateInProgress: true}}
-	client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
-	require.NoError(t, err)
-	_, err = client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.ElectraVersion)
-	require.NoError(t, err)
+type rejectedHeadModule struct {
+	payloadBuildModuleStub
+	parent      *types.Header
+	parentValid bool
+	lookupErr   error
 }
 
-// The direct client reports the head valid only when the EL made it its head.
-func TestDirectForkChoiceUpdateHeadReportsValidOnlyForSuccess(t *testing.T) {
+func (m *rejectedHeadModule) GetHeader(_ context.Context, hash *common.Hash, _ *uint64) (*types.Header, error) {
+	if *hash == m.parent.Hash() {
+		return m.parent, m.lookupErr
+	}
+	return nil, nil
+}
+
+func (m *rejectedHeadModule) IsCanonicalHash(context.Context, common.Hash) (bool, error) {
+	return false, nil
+}
+
+func (m *rejectedHeadModule) IsValidated(hash common.Hash) bool {
+	return m.parentValid && hash == m.parent.Hash()
+}
+
+func TestDirectGloasForkChoiceUpdateCarriesInvalidVerdict(t *testing.T) {
+	parent := &types.Header{}
+	parentHash := parent.Hash()
+	rejectedHash := (&types.Header{ParentHash: parentHash}).Hash()
+	headHash := (&types.Header{ParentHash: rejectedHash}).Hash()
 	for _, tc := range []struct {
-		name      string
-		result    execmodule.ForkChoiceResult
-		wantValid bool
-		wantErr   bool
+		name        string
+		status      execmodule.ExecutionStatus
+		checkpoint  common.Hash
+		parentValid bool
+		wantHash    *common.Hash
+		lookupErr   error
+		reason      string
 	}{
-		{name: "success", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusSuccess}, wantValid: true},
-		{name: "busy, update in progress", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy, UpdateInProgress: true}},
-		{name: "busy, not started", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy}, wantErr: true},
-		{name: "missing segment", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusMissingSegment}},
-		{name: "too far away", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusTooFarAway}},
-		{name: "invalid forkchoice", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusInvalidForkchoice}, wantErr: true},
-		{name: "bad block", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBadBlock}, wantErr: true},
-		{name: "reorg too deep", result: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusReorgTooDeep}, wantErr: true},
+		{name: "parent checkpoint", status: execmodule.ExecutionStatusBadBlock, checkpoint: parentHash, wantHash: &parentHash},
+		{name: "validated parent", status: execmodule.ExecutionStatusBadBlock, checkpoint: common.Hash{99}, parentValid: true, wantHash: &parentHash},
+		{name: "unverified parent", status: execmodule.ExecutionStatusBadBlock, checkpoint: common.Hash{99}},
+		{name: "unverified parent with reason", status: execmodule.ExecutionStatusBadBlock, checkpoint: common.Hash{99}, reason: "invalid state root"},
+		{
+			name: "ancestor read failed after rejection", status: execmodule.ExecutionStatusBadBlock, checkpoint: parentHash,
+			lookupErr: context.DeadlineExceeded,
+		},
+		{name: "invalid forkchoice state", status: execmodule.ExecutionStatusInvalidForkchoice, checkpoint: parentHash, parentValid: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			module := &payloadBuildModuleStub{forkChoiceResult: tc.result}
-			client, err := NewExecutionClientDirect(
-				chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil,
-			)
+			m := &rejectedHeadModule{parent: parent, parentValid: tc.parentValid, lookupErr: tc.lookupErr}
+			m.forkChoiceResult = execmodule.ForkChoiceResult{Status: tc.status, LatestValidHash: tc.checkpoint, ValidationError: tc.reason}
+			m.forkChoiceResult.RejectedHeaders = &execmodule.RejectedHeaders{Hashes: []common.Hash{rejectedHash}, ParentHash: parentHash}
+			client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, m, time.Second), nil)
 			require.NoError(t, err)
-
-			valid, err := client.ForkChoiceUpdateHead(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, clparams.ElectraVersion)
-
-			require.Equal(t, tc.wantValid, valid)
-			require.Equal(t, tc.wantErr, err != nil, err)
+			_, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, headHash, nil, clparams.GloasVersion)
+			require.False(t, valid)
+			require.Error(t, err)
+			if tc.lookupErr != nil {
+				require.ErrorIs(t, err, tc.lookupErr)
+			}
+			if tc.reason != "" {
+				require.ErrorContains(t, err, tc.reason)
+			}
+			var invalid *InvalidPayloadError
+			switch {
+			case tc.lookupErr != nil || tc.status == execmodule.ExecutionStatusInvalidForkchoice:
+				require.NotErrorAs(t, err, &invalid)
+				require.NotErrorIs(t, err, ErrInvalidEnvelope)
+			case tc.wantHash == nil:
+				require.ErrorIs(t, err, ErrInvalidEnvelope)
+			default:
+				require.ErrorAs(t, err, &invalid)
+				require.Equal(t, *tc.wantHash, invalid.LatestValidHash)
+			}
 		})
 	}
 }
