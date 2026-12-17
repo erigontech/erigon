@@ -256,7 +256,11 @@ func tip(ctx context.Context, cmd *cli.Command) (err error) {
 			}
 		}()
 		for name, url := range urls {
-			local, stop, err := tools.Serve(ctx, rec.Record(name, url))
+			h, err := rec.Record(name, url)
+			if err != nil {
+				return err
+			}
+			local, stop, err := tools.Serve(ctx, h)
 			if err != nil {
 				return err
 			}

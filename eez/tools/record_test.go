@@ -62,7 +62,9 @@ func TestRecordingReplaysAnswersInOrder(t *testing.T) {
 	const logs = `{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"toBlock":"0x64"}]}`
 
 	rec := tools.NewRecording()
-	live := httptest.NewServer(rec.Record("l1", upstream.URL))
+	h, err := rec.Record("l1", upstream.URL)
+	require.NoError(t, err)
+	live := httptest.NewServer(h)
 	defer live.Close()
 	require.Contains(t, call(live.URL, latest), `"0x64"`)
 	require.NotContains(t, call(live.URL, logs), "error")
@@ -82,28 +84,62 @@ func TestRecordingReplaysAnswersInOrder(t *testing.T) {
 	}
 }
 
-// An upstream URL may carry a key in its path; a failed forward names only
-// its scheme and host, and an upstream that does not parse none of it.
+func post(t *testing.T, url string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}`))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, string(body)
+}
+
+// An upstream URL may carry a key in its path: a failed forward names only
+// its scheme and host, and an upstream a recording cannot forward to is
+// refused naming no more.
 func TestRecordRedactsUpstream(t *testing.T) {
-	for _, c := range []struct {
-		upstream, shown string
-		status          int
-	}{
-		{"http://127.0.0.1:1/v1/secret-key", "127.0.0.1:1", http.StatusBadGateway},
-		{"http://127.0.0.1:1/v1/secret-key\n", "endpoint", http.StatusInternalServerError},
+	h, err := tools.NewRecording().Record("l1", "http://127.0.0.1:1/v1/secret-key")
+	require.NoError(t, err)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	status, body := post(t, srv.URL)
+	require.Equal(t, http.StatusBadGateway, status)
+	require.Contains(t, body, "127.0.0.1:1")
+	require.NotContains(t, body, "secret-key")
+
+	for upstream, shown := range map[string]string{
+		"http://127.0.0.1:1/v1/secret-key\n": "endpoint",
+		"wss://127.0.0.1:1/v1/secret-key":    "wss://127.0.0.1:1",
 	} {
-		srv := httptest.NewServer(tools.NewRecording().Record("l1", c.upstream))
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}`))
-		require.NoError(t, err)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := http.DefaultClient.Do(req)
-		require.NoError(t, err)
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		srv.Close()
-		require.NoError(t, err)
-		require.Equal(t, c.status, resp.StatusCode)
-		require.Contains(t, string(body), c.shown)
-		require.NotContains(t, string(body), "secret-key")
+		_, err := tools.NewRecording().Record("l1", upstream)
+		require.ErrorContains(t, err, shown)
+		require.NotContains(t, err.Error(), "secret-key")
 	}
+}
+
+// A server may redirect a path that lacks its trailing slash with a 301,
+// which a client follows with a GET.
+func TestRecordKeepsUpstreamPath(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/rpc":
+			http.Redirect(w, r, "/rpc/", http.StatusMovedPermanently)
+		case r.URL.Path == "/rpc/" && r.Method == http.MethodPost:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":"0x27d8"}`)
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+	h, err := tools.NewRecording().Record("l1", upstream.URL+"/rpc/")
+	require.NoError(t, err)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	status, body := post(t, srv.URL)
+	require.Equal(t, http.StatusOK, status, body)
+	require.Contains(t, body, "0x27d8")
 }

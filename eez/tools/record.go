@@ -24,6 +24,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -137,19 +138,25 @@ func encodeBatch(out []rpcResponse, batch bool) ([]byte, error) {
 	return json.Marshal(out[0])
 }
 
-// Record returns a handler that forwards to upstream and records the
-// successful answers under endpoint.
-func (r *Recording) Record(endpoint, upstream string) http.Handler {
-	upstream = strings.TrimSuffix(upstream, "/")
+// Record returns a handler that forwards to upstream, an HTTP endpoint, and
+// records the successful answers under endpoint.
+func (r *Recording) Record(endpoint, upstream string) (http.Handler, error) {
+	if u, err := url.Parse(upstream); err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, fmt.Errorf("%s endpoint %s: a recording forwards HTTP only", endpoint, l1.RedactURL(upstream))
+	}
+	base := strings.TrimSuffix(upstream, "/")
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		body, err := io.ReadAll(req.Body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		// JSON-RPC posts to the root, upstream as given: a server may redirect
+		// it without its trailing slash, and a redirected POST is followed as
+		// a GET.
 		target := upstream
 		if uri := req.URL.RequestURI(); uri != "/" {
-			target += uri
+			target = base + uri
 		}
 		// The host is the configured upstream; the client picks only the path.
 		up, err := http.NewRequestWithContext(req.Context(), req.Method, target, bytes.NewReader(body)) //nolint:gosec
@@ -177,7 +184,7 @@ func (r *Recording) Record(endpoint, upstream string) http.Handler {
 		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(answer)
-	})
+	}), nil
 }
 
 func (r *Recording) store(endpoint string, req *http.Request, body, answer []byte) {
