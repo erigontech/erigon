@@ -65,6 +65,7 @@ type ForkChoiceStorageMock struct {
 	BlockProcessingVal                    bool
 	GetHeadNodeFn                         func() (forkchoice.ForkChoiceNode, uint64, error)
 	TryGetHeadNodeFn                      func() (forkchoice.ForkChoiceNode, bool)
+	ApplyGloasHeadVerdictFn               func(common.Hash, bool, error) bool
 	IsNodeOptimisticFn                    func(forkchoice.ForkChoiceNode) bool
 	GetStateAtBlockRootFn                 func(common.Hash) (*state.CachingBeaconState, error)
 	ViewStateAtBlockRootFn                func(common.Hash, func(*state.CachingBeaconState) error) error
@@ -925,7 +926,10 @@ func (f *ForkChoiceStorageMock) TryLockExecutionHead() (func(), bool) {
 	return func() {}, true
 }
 
-func (*ForkChoiceStorageMock) ApplyGloasHeadVerdict(common.Hash, bool, error) bool {
+func (f *ForkChoiceStorageMock) ApplyGloasHeadVerdict(head common.Hash, valid bool, err error) bool {
+	if f.ApplyGloasHeadVerdictFn != nil {
+		return f.ApplyGloasHeadVerdictFn(head, valid, err)
+	}
 	return false
 }
 

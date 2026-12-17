@@ -800,15 +800,6 @@ func (f *ForkChoiceStore) validateOptimisticAncestorsLocked(hash common.Hash) co
 	}
 }
 
-func (f *ForkChoiceStore) trackedPayloadLocked(hash common.Hash) *optimisticPayload {
-	entry, ok := f.optimisticPayloads.Load(hash)
-	if !ok {
-		entry, _ = f.invalidatedExecutionPayloads.Load(hash)
-	}
-	payload, _ := entry.(*optimisticPayload)
-	return payload
-}
-
 type retainedInlinePayload struct {
 	blocks  map[common.Hash]*cltypes.BeaconBlock
 	parent  *common.Hash
@@ -851,7 +842,11 @@ func (p *retainedInlinePayload) verifiedParent() (common.Hash, bool) {
 }
 
 func (f *ForkChoiceStore) invalidationParentLocked(hash common.Hash, inline *retainedInlinePayload) (common.Hash, bool) {
-	if payload := f.trackedPayloadLocked(hash); payload != nil {
+	entry, ok := f.optimisticPayloads.Load(hash)
+	if !ok {
+		entry, _ = f.invalidatedExecutionPayloads.Load(hash)
+	}
+	if payload, _ := entry.(*optimisticPayload); payload != nil {
 		return payload.parentHash, true
 	}
 	return inline.verifiedParent()

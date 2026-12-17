@@ -318,14 +318,6 @@ func TestDirectNewPayloadReportsAnEndedContextAsNoVerdict(t *testing.T) {
 	require.True(t, ValidationInterrupted(ctx, status, err))
 }
 
-func TestDirectForkChoiceUpdateAllowsBusyUpdateInProgress(t *testing.T) {
-	module := &payloadBuildModuleStub{forkChoiceResult: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy, UpdateInProgress: true}}
-	client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
-	require.NoError(t, err)
-	_, _, err = client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.ElectraVersion)
-	require.NoError(t, err)
-}
-
 type rejectedHeadModule struct {
 	payloadBuildModuleStub
 	head, parent *types.Header

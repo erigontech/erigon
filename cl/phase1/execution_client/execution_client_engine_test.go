@@ -239,6 +239,7 @@ func TestForkChoiceUpdateReportsATimeoutRatherThanAnEmptySuccess(t *testing.T) {
 		name string
 		err  error
 	}{
+		{"context deadline", context.DeadlineExceeded},
 		{"wrapped context deadline", fmt.Errorf("wrapped: %w", context.DeadlineExceeded)},
 		{"grpc deadline", status.Error(codes.DeadlineExceeded, "context deadline exceeded")},
 		{"legacy grpc string", errors.New("rpc error: code = DeadlineExceeded desc = context deadline exceeded")},
@@ -247,9 +248,10 @@ func TestForkChoiceUpdateReportsATimeoutRatherThanAnEmptySuccess(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
 			cc := &ExecutionClientEngine{engine: &fcuEngineStub{err: tc.err}, beaconCfg: &cfg}
 
-			id, _, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
+			id, valid, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
 
 			require.Nil(t, id)
+			require.False(t, valid)
 			require.ErrorIs(t, err, ErrForkChoiceUpdateTimeout)
 		})
 	}
@@ -318,14 +320,14 @@ func TestForkChoiceUpdateWithoutPayloadBuild(t *testing.T) {
 						response.PayloadId = &id
 					}
 					cc := &ExecutionClientEngine{EnableFastConfirmation: enabled, engine: &fcuEngineStub{response: response}}
-					id, _, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
+					id, valid, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
+					require.Empty(t, id)
+					require.Equal(t, status == engine_types.ValidStatus && err == nil, valid)
 					switch {
 					case status == engine_types.InvalidStatus:
 						require.ErrorIs(t, err, ErrInvalidEnvelope)
-						require.Empty(t, id)
 					case !enabled || status == engine_types.ValidStatus && !withID:
 						require.NoError(t, err)
-						require.Empty(t, id)
 					case status == engine_types.SyncingStatus && !withID:
 						require.ErrorIs(t, err, ErrForkChoiceUpdateSyncing)
 					default:
@@ -334,18 +336,22 @@ func TestForkChoiceUpdateWithoutPayloadBuild(t *testing.T) {
 				})
 			}
 		}
-	}
-	for name, response := range map[string]*engine_types.ForkChoiceUpdatedResponse{
-		"nil response": nil,
-		"nil status":   {},
-	} {
-		t.Run(name, func(t *testing.T) {
-			cc := &ExecutionClientEngine{EnableFastConfirmation: true, engine: &fcuEngineStub{response: response}}
-			require.NotPanics(t, func() {
-				_, _, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
-				require.Error(t, err)
+		for name, response := range map[string]*engine_types.ForkChoiceUpdatedResponse{
+			"nil response": nil,
+			"nil status":   {},
+		} {
+			t.Run(fmt.Sprintf("%s/fcr=%t", name, enabled), func(t *testing.T) {
+				cc := &ExecutionClientEngine{EnableFastConfirmation: enabled, engine: &fcuEngineStub{response: response}}
+				id, valid, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
+				require.Empty(t, id)
+				require.False(t, valid)
+				if enabled {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
 			})
-		})
+		}
 	}
 }
 
@@ -570,19 +576,18 @@ func TestGloasNewPayloadDistinguishesNullLatestValidHash(t *testing.T) {
 }
 
 func TestForkChoiceUpdateCarriesInvalidVerdict(t *testing.T) {
+	reason := engine_types.NewStringifiedErrorFromString("invalid state root")
 	for name, tc := range map[string]struct {
 		latestValidHash *common.Hash
 		validationError *engine_types.StringifiedError
 		payloadID       *hexutil.Bytes
 		attributes      *engine_types.PayloadAttributes
 	}{
-		"null hash": {},
-		"zero hash": {latestValidHash: new(common.Hash)},
-		"ancestor":  {latestValidHash: &common.Hash{1}},
-		"with reason": {
-			latestValidHash: &common.Hash{1},
-			validationError: engine_types.NewStringifiedErrorFromString("invalid state root"),
-		},
+		"null hash":             {},
+		"null hash with reason": {validationError: reason},
+		"zero hash":             {latestValidHash: new(common.Hash)},
+		"ancestor":              {latestValidHash: &common.Hash{1}},
+		"ancestor with reason":  {latestValidHash: &common.Hash{1}, validationError: reason},
 		"payload build":         {latestValidHash: &common.Hash{1}, attributes: &engine_types.PayloadAttributes{}},
 		"unexpected payload ID": {latestValidHash: &common.Hash{1}, payloadID: engine_types.ConvertPayloadId(1)},
 	} {
@@ -608,52 +613,11 @@ func TestForkChoiceUpdateCarriesInvalidVerdict(t *testing.T) {
 						require.Equal(t, *status.LatestValidHash, invalid.LatestValidHash)
 					}
 					if status.ValidationError != nil {
-						require.ErrorContains(t, err, "invalid state root")
+						require.ErrorIs(t, err, reason.Error())
+						require.ErrorContains(t, err, "engine payload status error: invalid state root")
 					}
 				})
 			}
 		}
-	}
-}
-
-// Only a VALID answer reports the head valid: a syncing or accepted head is still optimistic.
-func TestForkChoiceUpdateHeadReportsValidOnlyForValidStatus(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		status    *engine_types.PayloadStatus
-		err       error
-		wantValid bool
-		wantErr   error
-	}{
-		{name: "valid", status: &engine_types.PayloadStatus{Status: engine_types.ValidStatus}, wantValid: true},
-		{name: "syncing", status: &engine_types.PayloadStatus{Status: engine_types.SyncingStatus}},
-		{name: "accepted", status: &engine_types.PayloadStatus{Status: engine_types.AcceptedStatus}},
-		{name: "no payload status"},
-		{name: "invalid", status: &engine_types.PayloadStatus{
-			Status:          engine_types.InvalidStatus,
-			ValidationError: engine_types.NewStringifiedErrorFromString("bad block"),
-		}, wantErr: errors.Join(ErrInvalidEnvelope, errors.New("engine payload status error: bad block"))},
-		{name: "timeout", err: context.DeadlineExceeded, wantErr: ErrForkChoiceUpdateTimeout},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := clparams.MainnetBeaconConfig
-			var response *engine_types.ForkChoiceUpdatedResponse
-			if tc.err == nil {
-				response = &engine_types.ForkChoiceUpdatedResponse{PayloadStatus: tc.status}
-			}
-			cc := &ExecutionClientEngine{engine: &fcuEngineStub{response: response, err: tc.err}, beaconCfg: &cfg}
-
-			_, valid, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
-
-			require.Equal(t, tc.wantValid, valid)
-			switch {
-			case tc.wantErr == nil:
-				require.NoError(t, err)
-			case errors.Is(tc.wantErr, ErrForkChoiceUpdateTimeout):
-				require.ErrorIs(t, err, ErrForkChoiceUpdateTimeout)
-			default:
-				require.EqualError(t, err, tc.wantErr.Error())
-			}
-		})
 	}
 }

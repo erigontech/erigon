@@ -3147,19 +3147,6 @@ func TestStoreBlockAndBlobsInstallsTheOwnedHeadStateBeforeGloas(t *testing.T) {
 	require.Zero(t, recorder.copiedInstalls)
 }
 
-type publicationVerdictStore struct {
-	forkchoice.ForkChoiceStorage
-	rejected common.Hash
-}
-
-func (s *publicationVerdictStore) ApplyGloasHeadVerdict(head common.Hash, valid bool, err error) bool {
-	if !valid && errors.Is(err, execution_client.ErrInvalidEnvelope) {
-		s.rejected = head
-		return true
-	}
-	return false
-}
-
 func TestPublicationRejectsFuluHeadAfterGloas(t *testing.T) {
 	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
 	cfg := handler.beaconChainCfg
@@ -3181,14 +3168,19 @@ func TestPublicationRejectsFuluHeadAfterGloas(t *testing.T) {
 	fcu.StateAtBlockRootVal[root] = postState
 	fcu.HeadVal, fcu.HeadSlotVal = root, block.Block.Slot
 	fcu.Eth1Hashes[root] = hash
-	store := &publicationVerdictStore{ForkChoiceStorage: fcu}
-	handler.forkchoiceStore = store
+	var rejected common.Hash
+	fcu.ApplyGloasHeadVerdictFn = func(head common.Hash, valid bool, err error) bool {
+		require.False(t, valid)
+		require.ErrorIs(t, err, execution_client.ErrInvalidEnvelope)
+		rejected = head
+		return true
+	}
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), hash, nil, clparams.FuluVersion).Return(nil, false, execution_client.ErrInvalidEnvelope)
 	handler.engine = engine
 
 	require.NoError(t, handler.storeBlockAndBlobs(t.Context(), block, nil, nil, BlockPublishingValidationConsensus, func() {}))
-	require.Equal(t, hash, store.rejected)
+	require.Equal(t, hash, rejected)
 }
 
 func TestStoreBlockAndBlobsClassifiesKnownRootMismatchAsPermanent(t *testing.T) {
