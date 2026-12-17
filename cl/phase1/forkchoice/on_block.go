@@ -472,6 +472,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				}
 				return recheckErr
 			}
+			f.gossipExecutionPayloadGasLimit.Add(executionBlockHash, block.Block.Body.ExecutionPayload.GasLimit)
 		}
 	}
 	log.Trace("OnBlock: engine", "elapsed", time.Since(startEngine))

@@ -149,8 +149,11 @@ type ForkChoiceStore struct {
 	envelopeAppliesMu        sync.Mutex
 	envelopeApplies          map[common.Hash]int // envelope applies past the signature check, by block root
 	// [New in Gloas:EIP7732] Track execution payload gas_limit by execution block hash.
-	// Used for the is_gas_limit_target_compatible IGNORE check in bid gossip validation.
+	// Used by block production to request builder bids.
 	executionPayloadGasLimit *lru.Cache[common.Hash, uint64]
+	// Gas limits of payloads that bid gossip accepts as a parent, by execution block hash: pre-Gloas payloads
+	// from their block, Gloas payloads whose envelope passed gossip validation.
+	gossipExecutionPayloadGasLimit *lru.Cache[common.Hash, uint64]
 	// childrens
 	childrens sync.Map
 
@@ -446,6 +449,10 @@ func NewForkChoiceStore(
 	if err != nil {
 		return nil, err
 	}
+	gossipExecutionPayloadGasLimit, err := lru.New[common.Hash, uint64](checkpointsPerCache)
+	if err != nil {
+		return nil, err
+	}
 	payloadAttestationContexts, err := newPayloadAttestationValidationContexts()
 	if err != nil {
 		return nil, err
@@ -525,6 +532,7 @@ func NewForkChoiceStore(
 		executionPayloadStatus:         executionPayloadStatus,
 		payloadStatusByRoot:            payloadStatusByRoot,
 		executionPayloadGasLimit:       executionPayloadGasLimit,
+		gossipExecutionPayloadGasLimit: gossipExecutionPayloadGasLimit,
 		payloadAttestationContexts:     payloadAttestationContexts,
 		db:                             db,
 	}
@@ -620,6 +628,14 @@ func (f *ForkChoiceStore) initParentBuilderExitRequests() {
 // GetExecutionPayloadGasLimit looks up the cached gas limit, including for optimistic payloads.
 func (f *ForkChoiceStore) GetExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
 	return f.executionPayloadGasLimit.Get(executionBlockHash)
+}
+
+func (f *ForkChoiceStore) RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64) {
+	f.gossipExecutionPayloadGasLimit.Add(executionBlockHash, gasLimit)
+}
+
+func (f *ForkChoiceStore) GetGossipExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
+	return f.gossipExecutionPayloadGasLimit.Get(executionBlockHash)
 }
 
 // IsBlobDataAvailable returns the local node's assessment of blob data availability

@@ -18,11 +18,13 @@ package forkchoice
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -559,6 +561,8 @@ func TestBlockConflictingWithPendingPromotedFinalityIsRejected(t *testing.T) {
 
 			require.ErrorIs(t, err, ErrNotFinalizedDescendant)
 			requireBlockNotAdded(t, f, block)
+			_, recorded := f.GetGossipExecutionPayloadGasLimit(block.Block.Body.ExecutionPayload.BlockHash)
+			require.False(t, recorded)
 		})
 	}
 }
@@ -600,4 +604,41 @@ func TestEpochTickDuringAdmissionRunsThePromotionFirst(t *testing.T) {
 	f.advanceTime(tickMs(f))
 
 	requireSameCheckpoints(t, serial, f)
+}
+
+func TestOnBlockRecordsPreGloasPayloadGasLimitForGossipOnlyWhenEngineAcceptsBlock(t *testing.T) {
+	cases := map[string]struct {
+		status execution_client.PayloadStatus
+		err    error
+	}{
+		"validated": {execution_client.PayloadStatusValidated, nil},
+		"invalid":   {execution_client.PayloadStatusInvalidated, errors.New("invalid payload")},
+		"no status": {execution_client.PayloadStatusNone, errors.New("EL unavailable")},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			blocks, anchor, _ := tests.GetBellatrixRandom()
+			block := blocks[0]
+			store := newBlockTestStore(t, anchor)
+			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+			engine.EXPECT().
+				NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				Return(c.status, c.err).MinTimes(1)
+			store.engine = engine
+			store.OnTick(slotStartTimeMs(store, block.Block.Slot))
+
+			err := store.OnBlock(t.Context(), block, true, true, false)
+
+			payload := block.Block.Body.ExecutionPayload
+			gasLimit, ok := store.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
+			if c.err != nil {
+				require.Error(t, err)
+				require.False(t, ok)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, payload.GasLimit, gasLimit)
+		})
+	}
 }
