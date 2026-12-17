@@ -16,6 +16,8 @@ spec.loader.exec_module(reorg)
 PROOF_FIXTURE = Path(__file__).resolve().parents[1] / "execution/commitment/trie/proofResponse.json"
 ACCOUNT_PROOF = dict(json.loads(PROOF_FIXTURE.read_text()), storageProof=[])
 STATE_ROOT = "0x21054df428c339643677a514d1df8414d114b5a858aeb45b7dc9698b189c5ddf"
+WITNESS_ID = 5
+WITNESS_INDEX = WITNESS_ID - 1
 HEAD_AT_CATCHUP = 110
 FINALIZED_AT_CATCHUP = (5, 6, 7, 5, 6, 5)
 
@@ -48,11 +50,15 @@ class ReorgRecoveryTests(unittest.TestCase):
         def head(node):
             if restarted_at is not None:
                 # The witness catches up before the next blocks are produced.
-                if elapsed == restarted_at and node == 4:
+                if elapsed == restarted_at and node == WITNESS_INDEX:
                     return 100
                 if elapsed >= restarted_at + 4:
                     return next_height
-            return HEAD_AT_CATCHUP if healed else split_height + 2 if partitioned else 20
+            if healed:
+                return HEAD_AT_CATCHUP
+            if partitioned:
+                return split_height + 2
+            return 20
 
         def block_at(node, height):
             block_hash = f"{branches[node]}-{height}"
@@ -109,14 +115,15 @@ class ReorgRecoveryTests(unittest.TestCase):
             service = services_by_port[endpoint.port]
             operation = data.get("method") if data and "method" in data else url.rsplit("/", 1)[-1]
             if url.endswith("/v1/state"):
-                returning = partitioned and branches[4] == "B" and 5 in data["partitions"][0]["groups"][0]["node-index"]
+                groups = data["partitions"][0]["groups"]
+                returning = branches[WITNESS_INDEX] == "B" and WITNESS_ID in groups[0]["node-index"]
                 if partitioned and (running_beacons or (returning and not votes_ready)):
                     # Model the loss of A if beacons can gossip during a rule change
                     # or the witness returns before A has enough votes.
                     branches[:] = ["B"] * 6
                 previous = branches[:]
                 partitioned = True
-                for group in data["partitions"][0]["groups"]:
+                for group in groups:
                     nodes = group["node-index"]
                     for node in nodes:
                         branches[node - 1] = previous[0] if 1 in nodes else "B"
@@ -130,11 +137,16 @@ class ReorgRecoveryTests(unittest.TestCase):
 
             node = int(service.split("-")[1]) - 1
             overrides = restarted_witness_overrides if restarted_at is not None else witness_overrides
-            witness_override = overrides.get(operation) if node == 4 and overrides else None
+            witness_override = overrides.get(operation) if node == WITNESS_INDEX and overrides else None
             if url.endswith("/debug/fork_choice"):
+                weight = "1"
+                if node == 0 and votes_ready:
+                    weight = "3"
+                elif node == WITNESS_INDEX:
+                    weight = "2"
                 return {"fork_choice_nodes": [{
                     "execution_block_hash": f"{branches[node]}-{split_height}",
-                    "weight": "3" if node == 0 and votes_ready else "2" if node == 4 else "1",
+                    "weight": weight,
                 }]}
             if url.endswith("/finality_checkpoints"):
                 epoch = 2

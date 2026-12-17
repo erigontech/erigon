@@ -164,7 +164,6 @@ def run(enclave):
             account_proofs[address] = proofs[0]
         verify_account_proofs(blocks[0]["stateRoot"], account_proofs)
 
-    wait("initial finality on every CL", lambda: common_finality(2), timeout=1200)
     partitioned = False
 
     def partition(groups):
@@ -191,70 +190,80 @@ def run(enclave):
 
     stopped_validators = set()
 
-    def validators(node, running):
+    def validators(node, *, running):
         cli(("service", "start" if running else "stop"), f"vc-{node}-erigon-{clients[node-1]}")
         if running:
             stopped_validators.discard(node)
         else:
             stopped_validators.add(node)
 
+    wait("initial finality on every CL", lambda: common_finality(2), timeout=1200)
     common = wait("common canonical chain", lambda: converged(1))
-    start = int(common[0]["number"], 16)
+    common_height = int(common[0]["number"], 16)
+
     # Of six equal validator groups, one starts on A and two on B. The witness
     # only observes. Even with A's two reserves, neither isolated branch has
     # the four groups needed for finality.
+    witness_on_a = [[branch_a_node, 2, witness, 6], [branch_b_node, 4]]
+    witness_on_b = [[branch_a_node, 2, 6], [branch_b_node, 4, witness]]
     try:
         for node in (2, witness, 6):
-            validators(node, False)
-        left, right = [branch_a_node, 2, witness, 6], [branch_b_node, 4]
-        partition([left, right])
-        print(json.dumps({"phase": "partition", "groups": [left, right], "split_at": start}), flush=True)
+            validators(node, running=False)
+        partition(witness_on_a)
+        print(json.dumps({"phase": "partition", "groups": witness_on_a, "split_at": common_height}), flush=True)
 
         def split_heads():
-            heads = blocks_at_common_height(start + 3)
+            heads = blocks_at_common_height(common_height + 3)
             if heads is None:
                 return None
-            if not all(same_block([heads[node-1] for node in group]) for group in (left, right)):
+            if not all(same_block([heads[node-1] for node in group]) for group in witness_on_a):
                 return None
             if heads[branch_a_node-1]["hash"] == heads[branch_b_node-1]["hash"]:
                 return None
-            if any(int(heads[group[0]-1]["gasUsed"], 16) == 0 for group in (left, right)):
+            if any(int(heads[group[0]-1]["gasUsed"], 16) == 0 for group in witness_on_a):
                 return None
             return heads
 
         split_blocks = wait("two live branches with transactions", split_heads, timeout=1200)
-        height = split_blocks[0]["number"]
+        split_height_hex = split_blocks[0]["number"]
+        split_height = int(split_height_hex, 16)
         branch_a_hash = split_blocks[branch_a_node-1]["hash"]
         branch_b = split_blocks[branch_b_node-1]
         branch_b_hash = branch_b["hash"]
-        partition([[branch_a_node, 2, 6], [branch_b_node, 4, witness]])
-        wait("witness switches from A to B", lambda: block(witness, height)["hash"] == branch_b_hash)
+
+        partition(witness_on_b)
+        wait("witness switches from A to B", lambda: block(witness, split_height_hex)["hash"] == branch_b_hash)
 
         def witness_b_receipts():
-            rows = rpc(execution[witness-1], "eth_getBlockReceipts", height)
-            if rows and rows == rpc(execution[branch_b_node-1], "eth_getBlockReceipts", height):
+            rows = rpc(execution[witness-1], "eth_getBlockReceipts", split_height_hex)
+            if rows and rows == rpc(execution[branch_b_node-1], "eth_getBlockReceipts", split_height_hex):
                 return rows
 
         receipts_b = wait("witness serves B's receipts", witness_b_receipts)
         check_block_receipts(branch_b, receipts_b)
-        print(json.dumps({"phase": "A_to_B", "height": height, "old": branch_a_hash, "new": branch_b_hash}), flush=True)
+        print(json.dumps({
+            "phase": "A_to_B", "height": split_height_hex, "old": branch_a_hash, "new": branch_b_hash,
+        }), flush=True)
 
         for node in (2, 6):
-            validators(node, True)
+            validators(node, running=True)
         # The reserve validators may be running before their votes affect fork choice.
         wait("A has greater fork-choice weight than B",
              lambda: branch_weight(branch_a_node, branch_a_hash) > branch_weight(witness, branch_b_hash))
-        partition([left, right])
-        wait("witness returns from B to A", lambda: block(witness, height)["hash"] == branch_a_hash)
-        block_a = retry("read branch A", lambda: block(branch_a_node, height))
+
+        partition(witness_on_a)
+        wait("witness returns from B to A", lambda: block(witness, split_height_hex)["hash"] == branch_a_hash)
+        block_a = retry("read branch A", lambda: block(branch_a_node, split_height_hex))
         assert block_a["hash"] == branch_a_hash, "A's original branch was lost"
-        block_b = retry("read branch B", lambda: block(branch_b_node, height))
+        block_b = retry("read branch B", lambda: block(branch_b_node, split_height_hex))
         assert block_b["hash"] == branch_b_hash, "B's original branch was lost"
-        print(json.dumps({"phase": "B_to_A", "height": height, "old": branch_b_hash, "new": branch_a_hash}), flush=True)
+        print(json.dumps({
+            "phase": "B_to_A", "height": split_height_hex, "old": branch_b_hash, "new": branch_a_hash,
+        }), flush=True)
     finally:
         with ExitStack() as restore:
             for node in stopped_validators:
-                restore.callback(validators, node, True)
+                restore.callback(validators, node, running=True)
             retry("clear network partition", lambda: request(disruptoor + "/v1/state/clear", {}, "POST"))
 
     def find_receipt_mismatch(agreed_height, witness_head):
@@ -294,7 +303,7 @@ def run(enclave):
             # A missing receipt is valid unless the transaction was mined again on A.
             # Scan only up to the witness head recorded before the queries. A later
             # block could include the transaction after its receipt lookup.
-            for number in range(start + 1, witness_head + 1):
+            for number in range(common_height + 1, witness_head + 1):
                 source = branch_a_node if number <= agreed_height else witness
                 canonical = block(source, hex(number))
                 for tx_hash in canonical["transactions"]:
@@ -315,15 +324,16 @@ def run(enclave):
         wait("check discarded transactions on a stable witness chain", check, timeout=60)
 
     def check_restored_branch(agreed_height):
-        blocks = retry(f"restored block at {height}", lambda: [block(node, height) for node in node_ids])
+        blocks = retry(f"restored block at {split_height_hex}",
+                       lambda: [block(node, split_height_hex) for node in node_ids])
         for node, header in zip(node_ids, blocks, strict=True):
             assert header["hash"] == branch_a_hash, (
-                f"node {node} lost the restored branch at {height}: {header['hash']} != {branch_a_hash}"
+                f"node {node} lost the restored branch at {split_height_hex}: {header['hash']} != {branch_a_hash}"
             )
         check_state(blocks)
         check_discarded_transactions(agreed_height)
 
-    healed = wait("healed chain advances", lambda: converged(int(height, 16) + 6))
+    healed = wait("healed chain advances", lambda: converged(split_height + 6))
     healed_height = int(healed[0]["number"], 16)
     check_restored_branch(healed_height)
 
@@ -331,21 +341,22 @@ def run(enclave):
     cli(("service", "stop"), service)
     cli(("service", "start"), service)
     execution[witness-1] = endpoint(service, "ws-rpc")
-    recovery_height = max(healed_height, int(height, 16) + 12)
-    recovered = wait("restarted witness EL catches up", lambda: converged(recovery_height))
-    check_restored_branch(int(recovered[0]["number"], 16))
-    check_state(recovered)
+    recovery_height = max(healed_height, split_height + 12)
+    catchup_blocks = wait("restarted witness EL catches up", lambda: converged(recovery_height))
+    check_restored_branch(int(catchup_blocks[0]["number"], 16))
+    check_state(catchup_blocks)
+
     # A lagging node can catch up even if the network has stalled. Require a
     # block and a finalized checkpoint newer than any node had at catch-up.
     head_after_recovery = retry("heads after recovery", lambda: max(int(block(node)["number"], 16) for node in node_ids))
     finalized_after_recovery = max(epoch for epoch, _ in retry("finality after recovery", finalized_checkpoints))
-    recovered = wait("new execution blocks after recovery", lambda: converged(head_after_recovery + 1))
-    check_state(recovered)
-    check_discarded_transactions(int(recovered[0]["number"], 16))
+    new_blocks = wait("new execution blocks after recovery", lambda: converged(head_after_recovery + 1))
+    check_state(new_blocks)
+    check_discarded_transactions(int(new_blocks[0]["number"], 16))
 
     finalized = wait("common finalized checkpoint after recovery",
                      lambda: common_finality(finalized_after_recovery + 1), timeout=1200)
-    print(json.dumps({"phase": "recovered", "height": recovered[0]["number"], "finalized": finalized}), flush=True)
+    print(json.dumps({"phase": "recovered", "height": new_blocks[0]["number"], "finalized": finalized}), flush=True)
 
 
 if __name__ == "__main__":
