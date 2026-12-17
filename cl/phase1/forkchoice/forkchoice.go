@@ -586,6 +586,9 @@ func (f *ForkChoiceStore) GetPeerDas() das.PeerDas {
 // GetRecentExecutionPayloadStatus looks up the cached payload status by execution block hash.
 // [New in Gloas:EIP7732]
 func (f *ForkChoiceStore) GetRecentExecutionPayloadStatus(executionBlockHash common.Hash) (execution_client.PayloadStatus, bool) {
+	if f.executionPayloadStatus == nil {
+		return execution_client.PayloadStatusNone, false
+	}
 	return f.executionPayloadStatus.Get(executionBlockHash)
 }
 
@@ -1297,10 +1300,7 @@ func (f *ForkChoiceStore) payloadExecutionHashInvalidated(blockRoot common.Hash)
 	if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
 		return true
 	}
-	if f.executionPayloadStatus == nil {
-		return false
-	}
-	status, ok := f.executionPayloadStatus.Get(executionBlockHash)
+	status, ok := f.GetRecentExecutionPayloadStatus(executionBlockHash)
 	return ok && status == execution_client.PayloadStatusInvalidated
 }
 
@@ -1480,10 +1480,8 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	if _, invalidated := f.invalidatedExecutionPayloads.Load(executionBlockHash); invalidated {
 		effective = execution_client.PayloadStatusInvalidated
 	}
-	if f.executionPayloadStatus != nil {
-		if executionStatus, ok := f.executionPayloadStatus.Get(executionBlockHash); ok && executionStatus == execution_client.PayloadStatusInvalidated {
-			effective = execution_client.PayloadStatusInvalidated
-		}
+	if executionStatus, ok := f.GetRecentExecutionPayloadStatus(executionBlockHash); ok && executionStatus == execution_client.PayloadStatusInvalidated {
+		effective = execution_client.PayloadStatusInvalidated
 	}
 	current, known := f.payloadStatusAuthorityWithRetention(blockRoot, isRetained != nil)
 	if known {

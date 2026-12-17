@@ -423,10 +423,7 @@ func (f *ForkChoiceStore) executionHashMarkedInvalid(executionBlockHash common.H
 			return true
 		}
 	}
-	if f.executionPayloadStatus == nil {
-		return false
-	}
-	status, ok := f.executionPayloadStatus.Get(executionBlockHash)
+	status, ok := f.GetRecentExecutionPayloadStatus(executionBlockHash)
 	return ok && status == execution_client.PayloadStatusInvalidated
 }
 
@@ -447,14 +444,13 @@ func (f *ForkChoiceStore) rootMarkedInvalid(blockRoot common.Hash) bool {
 func (f *ForkChoiceStore) newPayloadForBlockWhileYieldingForkChoiceLock(
 	ctx context.Context,
 	blockRoot common.Hash,
+	block *cltypes.BeaconBlock,
 	stillAdmissible func() error,
-	derivedExecutionHash func() (common.Hash, bool),
-	payload *cltypes.Eth1Block,
-	parentBlockRoot *common.Hash,
 	versionedHashes []common.Hash,
 	executionRequestsList []hexutil.Bytes,
 	join func(),
 ) (execution_client.PayloadStatus, common.Hash, error) {
+	payload := block.Body.ExecutionPayload
 	var publishedInvalidHash common.Hash
 	f.mu.Unlock()
 	defer f.mu.Lock()
@@ -484,7 +480,7 @@ func (f *ForkChoiceStore) newPayloadForBlockWhileYieldingForkChoiceLock(
 		if f.verifiedExecutionPayload != nil && f.verifiedExecutionPayload.Contains(blockRoot) {
 			return execution_client.PayloadStatusValidated, nil
 		}
-		status, err := f.engine.NewPayload(ctx, payload, parentBlockRoot, versionedHashes, executionRequestsList)
+		status, err := f.engine.NewPayload(ctx, payload, &block.ParentRoot, versionedHashes, executionRequestsList)
 		switch status {
 		case execution_client.PayloadStatusValidated:
 			// A VALID status alongside an error is contradictory; the caller rejects it.
@@ -493,16 +489,12 @@ func (f *ForkChoiceStore) newPayloadForBlockWhileYieldingForkChoiceLock(
 				f.verifiedExecutionPayload.Add(blockRoot, struct{}{})
 			}
 		case execution_client.PayloadStatusInvalidated:
-			// Cache nothing unless the request named its own payload. A mismatched hash is
-			// rejected for naming the wrong payload, which says nothing about the content
-			// of either one, and a root verdict cached here is later promoted to the
-			// claimed hash by the caller's early invalid branch.
-			executionHash, derived := derivedExecutionHash()
-			if !derived || executionHash != payload.BlockHash {
+			// A hash mismatch says nothing about the payload that owns the claimed hash.
+			// Even a rejection cached by beacon root can later be applied to that hash.
+			if verifyInlinePayloadHash(block, executionRequestsList) != nil {
 				break
 			}
-			// Both clients report INVALID with the reason attached, so this cannot be
-			// gated on err.
+			executionHash := payload.BlockHash
 			if f.payloadStatusByRoot != nil {
 				f.payloadStatusByRoot.Add(blockRoot, status)
 			}
@@ -1197,7 +1189,7 @@ func (f *ForkChoiceStore) payloadValidatedLocked(blockRoot, executionBlockHash c
 			return true
 		}
 	}
-	if f.cachedValidPayload(executionBlockHash) {
+	if status, ok := f.GetRecentExecutionPayloadStatus(executionBlockHash); ok && status == execution_client.PayloadStatusValidated {
 		return true
 	}
 	// Validating a long chain can evict the head's hash while the fork graph

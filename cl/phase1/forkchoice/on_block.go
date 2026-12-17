@@ -360,12 +360,10 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 					}
 				}
 			}
-			payloadStatus, publishedInvalidHash, err := f.newPayloadForBlockWhileYieldingForkChoiceLock(ctx, blockRoot, func() error {
+			payloadStatus, publishedInvalidHash, err := f.newPayloadForBlockWhileYieldingForkChoiceLock(ctx, blockRoot, block.Block, func() error {
 				_, _, admissionErr = f.validateBlockAdmissionLocked(block, rejectEquivocation, newPayload)
 				return admissionErr
-			}, func() (common.Hash, bool) {
-				return executionBlockHash, verifyInlinePayloadHash(block.Block, executionRequestsList) == nil
-			}, payload, &block.Block.ParentRoot, versionedHashes, executionRequestsList, join)
+			}, versionedHashes, executionRequestsList, join)
 			if publishedInvalidHash != (common.Hash{}) {
 				// Only the caller that published the verdict may retract it, and only once
 				// its own durable write below has happened.

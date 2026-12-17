@@ -79,14 +79,6 @@ func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, engineReported
 	return true
 }
 
-func (f *ForkChoiceStore) cachedValidPayload(hash common.Hash) bool {
-	if f.executionPayloadStatus == nil {
-		return false
-	}
-	status, _ := f.executionPayloadStatus.Get(hash)
-	return status == execution_client.PayloadStatusValidated
-}
-
 // LockExecutionHead orders the head's execution hash resolution and FCU, head-state installs, and publication's attestation data caching.
 func (f *ForkChoiceStore) LockExecutionHead(ctx context.Context) (unlock func(), err error) {
 	if err := f.executionHeadLock.Acquire(ctx, 1); err != nil {
