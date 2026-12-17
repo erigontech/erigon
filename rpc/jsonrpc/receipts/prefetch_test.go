@@ -97,6 +97,26 @@ func TestPrefetchReceiptsMatchesPersistedReceipts(t *testing.T) {
 	require.Equal(t, want, got)
 }
 
+func TestPrefetchReceiptsStoresTheBloomInline(t *testing.T) {
+	servePersistedReceipts(t)
+	m := mockWithLogTxs(t, 2)
+	gen := newPrefetchGenerator(m, shards.NewEvents())
+
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	block := readBlock(t, m, tx, 1)
+
+	p := gen.PrefetchReceipts(m.Ctx, m.ChainConfig, m.DB, 1, block.Hash(), eth.ReceiptsOpts{})
+	defer p.Close()
+	got := p.Receipts(block)
+	require.Len(t, got, 2)
+	for _, r := range got {
+		require.Len(t, r.Logs, 1)
+		require.Equal(t, types.CreateBloom(types.Receipts{{Logs: r.Logs}}), r.Bloom)
+	}
+}
+
 // rcacheSeekCountingTx counts the RCache reads made on the request tx.
 type rcacheSeekCountingTx struct {
 	kv.TemporalTx
