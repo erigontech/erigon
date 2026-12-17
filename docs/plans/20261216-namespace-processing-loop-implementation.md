@@ -377,6 +377,15 @@ now, and unpickable later if they start fused.
 
 ## TODO — rules named but not claimed here
 
+- **The preverified list is narrowed twice.** It reaches the orchestrator as a
+  synthetic manifest, so both paths already converge there, but the items are
+  narrowed once as a list and again as manifest entries. The two agree by
+  construction and a test now pins their frontier derivations to each other,
+  so this is one rule applied twice rather than two rules. Removing the first
+  application means rescoping the startup settle-watcher, which takes its
+  initial set from the filtered manifest and would otherwise wait on files the
+  node never fetches. Left as scope for whoever rescopes that watcher.
+
 - **A producer reads externally only with its own-set requirement stated
   separately.** A3's declaration carries that distinction in `NeedsOwnHistory`
   and no rule says it. The other two producer rules are now written and claimed:

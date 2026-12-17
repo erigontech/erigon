@@ -175,7 +175,7 @@ func (k PruneKeeper) resumeReachesAbove(name string) bool {
 	if k.frontierStep == 0 {
 		return false
 	}
-	resumeFrontier := k.frontierStep - 1
+	resumeFrontier := ResumeStep(k.frontierStep)
 	info, isStateFile, ok := snaptype.ParseFileName("", name)
 	if !ok || !isStateFile || info.To <= resumeFrontier {
 		return false
