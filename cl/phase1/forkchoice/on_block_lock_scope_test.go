@@ -205,6 +205,9 @@ func TestGloasHeadVerdictSurvivesLateNewPayloadForAnotherRoot(t *testing.T) {
 	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		DoAndReturn(func(context.Context, *cltypes.Eth1Block, *common.Hash, []common.Hash, []hexutil.Bytes) (execution_client.PayloadStatus, error) {
 			require.False(t, store.ApplyGloasHeadVerdict(hash, true, nil))
+			status, known := store.GetRecentExecutionPayloadStatusByRoot(root)
+			require.True(t, known, "forkchoiceUpdated must cover the forward-synced copy before newPayload returns")
+			require.EqualValues(t, execution_client.PayloadStatusValidated, status)
 			require.True(t, store.cachedValidPayload(hash))
 			require.True(t, store.executionPayloadStatus.Remove(hash))
 			return execution_client.PayloadStatusNotValidated, nil

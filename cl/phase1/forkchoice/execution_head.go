@@ -66,38 +66,20 @@ func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, engineReported
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if engineReportedValid {
-		untracked := f.validateOptimisticAncestorsLocked(hash)
-		f.validateInlineAncestorsLocked(hash, untracked)
+		if f.cachedValidPayload(hash) {
+			return false
+		}
+		// The engine confirms the hash even without a matching local payload.
+		if f.executionPayloadStatus != nil {
+			f.executionPayloadStatus.Add(hash, execution_client.PayloadStatusValidated)
+		}
+		f.validateExecutionChainLocked(hash, nil, f.retainedInlinePayloadsLocked())
 		return false
 	}
 
 	log.Warn("[Caplin] Execution layer rejected fork choice head", "executionHash", hash, "err", err)
 	f.invalidateGloasPayloadLocked(hash, common.Hash{}, invalid)
 	return true
-}
-
-func (f *ForkChoiceStore) validateInlineAncestorsLocked(head, untracked common.Hash) {
-	if f.cachedValidPayload(untracked) {
-		return
-	}
-	inline := f.retainedInlinePayloadsLocked()
-	for {
-		var parent *common.Hash
-		for root, payload := range inline[untracked].verifiedCopies {
-			// A late SYNCING reply from newPayload must see the verdict on this root.
-			f.markPayloadStatusIfRetainedLocked(root, untracked, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
-			parent = &payload.ParentHash
-		}
-		if parent == nil {
-			// The engine confirms the head hash even without a matching local payload.
-			if untracked == head && f.executionPayloadStatus != nil {
-				f.executionPayloadStatus.Add(head, execution_client.PayloadStatusValidated)
-			}
-			return
-		}
-		delete(inline, untracked)
-		untracked = f.validateOptimisticAncestorsLocked(*parent)
-	}
 }
 
 func (f *ForkChoiceStore) cachedValidPayload(hash common.Hash) bool {

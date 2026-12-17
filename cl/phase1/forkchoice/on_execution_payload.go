@@ -780,23 +780,29 @@ func (f *ForkChoiceStore) trackOptimisticPayloadLocked(root common.Hash, payload
 }
 
 func (f *ForkChoiceStore) validatePayloadAndAncestorsLocked(payload *cltypes.Eth1Block) {
-	untracked := f.validateOptimisticPayloadChainLocked(payload)
-	f.validateInlineAncestorsLocked(payload.BlockHash, untracked)
+	// A new payload extending a validated parent needs no ancestor walk.
+	if _, tracked := f.optimisticPayloads.Load(payload.BlockHash); !tracked && f.cachedValidPayload(payload.ParentHash) {
+		return
+	}
+	f.validateExecutionChainLocked(payload.BlockHash, &payload.ParentHash, f.retainedInlinePayloadsLocked())
 }
 
-func (f *ForkChoiceStore) validateOptimisticPayloadChainLocked(payload *cltypes.Eth1Block) common.Hash {
-	f.resolveOptimisticPayloadLocked(payload.BlockHash, execution_client.PayloadStatusValidated)
-	return f.validateOptimisticAncestorsLocked(payload.ParentHash)
-}
-
-// validateOptimisticAncestorsLocked returns the first hash outside the optimistic set.
-func (f *ForkChoiceStore) validateOptimisticAncestorsLocked(hash common.Hash) common.Hash {
+// A hash can have both optimistic and forward-synced copies. Validate both
+// before moving to the parent. Callers with the payload supply the first parent.
+func (f *ForkChoiceStore) validateExecutionChainLocked(hash common.Hash, parent *common.Hash, inline map[common.Hash]*retainedInlinePayload) {
 	for {
-		payload := f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusValidated)
-		if payload == nil {
-			return hash
+		if tracked := f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusValidated); tracked != nil {
+			parent = &tracked.parentHash
 		}
-		hash = payload.parentHash
+		for root, payload := range inline[hash].verifiedCopies {
+			f.markPayloadStatusIfRetainedLocked(root, hash, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
+			parent = &payload.ParentHash
+		}
+		if parent == nil {
+			return
+		}
+		delete(inline, hash)
+		hash, parent = *parent, nil
 	}
 }
 
@@ -865,11 +871,17 @@ func (f *ForkChoiceStore) retainedInlinePayloadsLocked() map[common.Hash]*retain
 	inline := make(map[common.Hash]*retainedInlinePayload)
 	for root, block := range f.forkGraph.RangeRetainedBlocks {
 		payload := block.Body.ExecutionPayload
-		if block.Version() >= clparams.GloasVersion || payload == nil {
+		if block.Version() < clparams.BellatrixVersion || block.Version() >= clparams.GloasVersion || payload == nil {
 			continue
 		}
-		if verified, _ := f.forkGraph.PayloadAccepted(root); verified || f.payloadValidatedLocked(root, payload.BlockHash) {
+		// Filter by beacon root. A verdict on the shared hash cannot authenticate this copy.
+		if verified, _ := f.forkGraph.PayloadAccepted(root); verified {
 			continue
+		}
+		if tracked, ok := f.optimisticPayloads.Load(payload.BlockHash); ok {
+			if _, known := tracked.(*optimisticPayload).roots[root]; known {
+				continue
+			}
 		}
 		if inline[payload.BlockHash] == nil {
 			inline[payload.BlockHash] = &retainedInlinePayload{blocks: make(map[common.Hash]*cltypes.BeaconBlock)}

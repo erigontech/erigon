@@ -1418,7 +1418,7 @@ func (f *ForkChoiceStore) OnHeadPayloadValidated(headRoot, executionHead common.
 		return
 	}
 	f.optimisticStore.ValidateChain(headRoot)
-	f.validateOptimisticPayloadChainLocked(head.Block.Body.ExecutionPayload)
+	f.validateExecutionChainLocked(executionHead, &head.Block.Body.ExecutionPayload.ParentHash, nil)
 	if f.validateAncestorsLocked(headRoot) {
 		f.validatedHead = headRoot
 	}

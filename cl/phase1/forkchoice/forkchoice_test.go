@@ -2673,6 +2673,8 @@ func newForkBoundaryTree(t *testing.T) *viabilityTree {
 	var err error
 	f.eth2Roots, err = lru.New[common.Hash, common.Hash](16)
 	require.NoError(t, err)
+	f.executionPayloadStatus, err = lru.New[common.Hash, execution_client.PayloadStatus](16)
+	require.NoError(t, err)
 	v.graph.noEnvelope = make(map[common.Hash]bool)
 	v.graph.acceptedPayloads = map[common.Hash]bool{v.justified.Root: true}
 	return v
@@ -2734,9 +2736,6 @@ func TestGloasHeadVerdictValidatesAcrossUntrackedInlinePayload(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			v := newForkBoundaryTree(t)
 			f := v.store
-			var err error
-			f.executionPayloadStatus, err = lru.New[common.Hash, execution_client.PayloadStatus](16)
-			require.NoError(t, err)
 			parentRoot, childRoot, tip := common.Hash{2}, common.Hash{3}, common.Hash{4}
 			validHash := common.Hash{10}
 			v.addForkBoundaryBlock(v.justified.Root, common.Hash{}, 32, &cltypes.Eth1Block{BlockHash: validHash})
@@ -2777,21 +2776,43 @@ func TestGloasHeadVerdictValidatesAcrossUntrackedInlinePayload(t *testing.T) {
 }
 
 func TestGloasHeadVerdictVerifiesEachInlineCopy(t *testing.T) {
-	v := newForkBoundaryTree(t)
-	f := v.store
-	f.forkGraph = payloadVoteForkGraph{ForkGraph: v.graph, acceptedPayloads: v.graph.acceptedPayloads}
-	justified, validHash := v.justified.Root, common.Hash{10}
-	v.addForkBoundaryBlock(justified, common.Hash{}, 32, &cltypes.Eth1Block{BlockHash: validHash})
-	first, second, mismatch := common.Hash{1}, common.Hash{2}, common.Hash{3}
-	payload := v.addInlinePayload(t, first, justified, 63, validHash, false)
-	other := v.addInlinePayload(t, second, justified, 63, validHash, false)
-	require.Equal(t, payload.BlockHash, other.BlockHash)
-	v.addForkBoundaryBlock(mismatch, justified, 63, &cltypes.Eth1Block{BlockHash: payload.BlockHash, ParentHash: common.Hash{99}})
+	for _, tc := range []struct {
+		name            string
+		optimistic      bool
+		newPayloadFirst bool
+	}{
+		{name: "both copies from forward sync"},
+		{name: "one optimistic copy", optimistic: true},
+		{name: "newPayload validates the optimistic copy first", optimistic: true, newPayloadFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newForkBoundaryTree(t)
+			f := v.store
+			f.forkGraph = payloadVoteForkGraph{ForkGraph: v.graph, acceptedPayloads: v.graph.acceptedPayloads}
+			justified, validHash := v.justified.Root, common.Hash{10}
+			v.addForkBoundaryBlock(justified, common.Hash{}, 32, &cltypes.Eth1Block{BlockHash: validHash})
+			f.MarkPayloadVerified(justified, validHash)
+			first, second, mismatch := common.Hash{1}, common.Hash{2}, common.Hash{3}
+			payload := v.addInlinePayload(t, first, justified, 63, validHash, false)
+			other := v.addInlinePayload(t, second, justified, 63, validHash, false)
+			require.Equal(t, payload.BlockHash, other.BlockHash)
+			v.addForkBoundaryBlock(mismatch, justified, 63, &cltypes.Eth1Block{BlockHash: payload.BlockHash, ParentHash: common.Hash{99}})
 
-	require.False(t, f.ApplyGloasHeadVerdict(payload.BlockHash, true, nil))
-	require.True(t, v.graph.acceptedPayloads[first])
-	require.True(t, v.graph.acceptedPayloads[second])
-	require.NotContains(t, v.graph.acceptedPayloads, mismatch)
+			if tc.optimistic {
+				f.MarkPayloadStatus(first, payload.BlockHash, execution_client.PayloadStatusNotValidated)
+				f.trackOptimisticPayloadLocked(first, payload, payloadInBeaconBlock)
+			}
+			if tc.newPayloadFirst {
+				f.MarkPayloadVerified(first, payload.BlockHash)
+				f.validatePayloadAndAncestorsLocked(payload)
+				require.True(t, v.graph.acceptedPayloads[second], "newPayload must also validate the forward-synced copy")
+			}
+			require.False(t, f.ApplyGloasHeadVerdict(payload.BlockHash, true, nil))
+			require.True(t, v.graph.acceptedPayloads[first])
+			require.True(t, v.graph.acceptedPayloads[second])
+			require.NotContains(t, v.graph.acceptedPayloads, mismatch)
+		})
+	}
 }
 
 func TestGloasHeadVerdictExcludesUntrackedInlineBranch(t *testing.T) {
