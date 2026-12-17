@@ -64,7 +64,7 @@ func BenchmarkRemoveValidatorPQRegistrationMassExit(b *testing.B) {
 		registered = 1_000_000
 		exits      = 131_072
 	)
-	base := benchBaseState(registered, registered)
+	base := benchBaseState(registered+exits/2, registered)
 	rng := rand.New(rand.NewSource(1))
 	exiting := make([]uint64, 0, exits)
 	for _, i := range rng.Perm(registered)[:exits/2] {
