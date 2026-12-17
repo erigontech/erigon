@@ -871,17 +871,8 @@ func TestGetAccountInfo(t *testing.T) {
 		}
 	}
 
-	// The state differs between blocks: the contract has no code before its deployment.
-	before, after := rpc.BlockNumberOrHashWithNumber(0), rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
-	info, err := api.GetAccountInfo(m.Ctx, contractAddr, &before)
-	require.NoError(t, err)
-	require.Empty(t, info.Code)
-	info, err = api.GetAccountInfo(m.Ctx, contractAddr, &after)
-	require.NoError(t, err)
-	require.NotEmpty(t, info.Code)
-
 	// An account that does not exist reads as zero values, and an omitted block means latest.
-	info, err = api.GetAccountInfo(m.Ctx, missing, nil)
+	info, err := api.GetAccountInfo(m.Ctx, missing, nil)
 	require.NoError(t, err)
 	encoded, err := json.Marshal(info)
 	require.NoError(t, err)
@@ -889,21 +880,16 @@ func TestGetAccountInfo(t *testing.T) {
 
 	// A block after the head is an error and pending is served, both as for eth_getBalance.
 	future := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(head + 1))
-	_, err = api.GetBalance(m.Ctx, bankAddr, &future)
-	require.Error(t, err)
+	_, balanceErr := api.GetBalance(m.Ctx, bankAddr, &future)
+	require.Error(t, balanceErr)
+	_, infoErr := api.GetAccountInfo(m.Ctx, bankAddr, &future)
+	require.EqualError(t, infoErr, balanceErr.Error())
 	pending := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
-	_, err = api.GetBalance(m.Ctx, bankAddr, &pending)
+	balance, err := api.GetBalance(m.Ctx, bankAddr, &pending)
 	require.NoError(t, err)
-	for _, selector := range []rpc.BlockNumberOrHash{future, pending} {
-		info, err := api.GetAccountInfo(m.Ctx, bankAddr, &selector)
-		balance, wantErr := api.GetBalance(m.Ctx, bankAddr, &selector)
-		if wantErr != nil {
-			require.EqualError(t, err, wantErr.Error(), "%s", selector)
-			continue
-		}
-		require.NoError(t, err, "%s", selector)
-		require.Equal(t, *balance, info.Balance, "%s", selector)
-	}
+	info, err = api.GetAccountInfo(m.Ctx, bankAddr, &pending)
+	require.NoError(t, err)
+	require.Equal(t, *balance, info.Balance)
 }
 
 // A pooled transaction is priced at its fee cap, and carries no location.

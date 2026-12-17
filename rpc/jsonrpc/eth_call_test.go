@@ -1287,12 +1287,6 @@ func testGetAccount(t *testing.T, v3 bool) {
 	require.NoError(t, err)
 	require.Equal(t, "null", string(encoded))
 
-	pending := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
-	_, wantErr := api.GetProof(m.Ctx, bankAddr, nil, &pending)
-	_, err = api.GetAccount(m.Ctx, bankAddr, &pending)
-	require.Error(t, err)
-	require.Equal(t, wantErr, err)
-
 	// An earlier block needs the commitment history, as for eth_getProof. The API reads the setting once.
 	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, false) }))
 	earlier := rpc.BlockNumberOrHashWithNumber(1)

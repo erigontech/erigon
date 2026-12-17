@@ -152,16 +152,20 @@ func (api *APIImpl) code(ctx context.Context, address common.Address, blockNrOrH
 	if err != nil {
 		return err
 	}
-	if acc == nil || acc.IsEmptyCodeHash() {
-		use(nil)
-		return nil
-	}
-	res, err := reader.ReadAccountCode(addr)
+	res, err := readCode(reader, addr, acc)
 	if err != nil {
 		return err
 	}
 	use(res)
 	return nil
+}
+
+// readCode reads the code of acc, read before from reader; nil for a missing account or one without code.
+func readCode(reader state.StateReader, addr accounts.Address, acc *accounts.Account) ([]byte, error) {
+	if acc == nil || acc.IsEmptyCodeHash() {
+		return nil, nil
+	}
+	return reader.ReadAccountCode(addr)
 }
 
 // AccountInfo is eth_getAccountInfo's answer.
@@ -188,16 +192,12 @@ func (api *APIImpl) GetAccountInfo(ctx context.Context, address common.Address, 
 	if acc == nil {
 		return &AccountInfo{}, nil
 	}
-	info := &AccountInfo{Balance: hexutil.U256(acc.Balance), Nonce: hexutil.Uint64(acc.Nonce)}
-	if !acc.IsEmptyCodeHash() {
-		code, err := reader.ReadAccountCode(addr)
-		if err != nil {
-			return nil, err
-		}
-		// The code may reference transaction-scoped mmap memory, so detach before rollback.
-		info.Code = bytes.Clone(code)
+	code, err := readCode(reader, addr, acc)
+	if err != nil {
+		return nil, err
 	}
-	return info, nil
+	// The code may reference transaction-scoped mmap memory, so detach before rollback.
+	return &AccountInfo{Balance: hexutil.U256(acc.Balance), Nonce: hexutil.Uint64(acc.Nonce), Code: bytes.Clone(code)}, nil
 }
 
 // GetStorageValues implements eth_getStorageValues. Returns the values of multiple
