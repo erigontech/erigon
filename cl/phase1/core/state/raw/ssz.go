@@ -146,6 +146,7 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 
 	if b.version.IsHezeLineage() {
 		size -= 72 + 4 + 8 + 8 // eth1_data, eth1_data_votes offset, eth1_deposit_index, deposit_requests_start_index
+		size += 4 + 4          // validator_pq_registrations, builder_pq_registrations offsets
 	}
 
 	return size
@@ -195,6 +196,9 @@ func (b *BeaconState) getSchema() []any {
 	if b.version >= clparams.GloasVersion {
 		s = append(s, b.builders, &b.nextWithdrawalBuilderIndex, b.executionPayloadAvailability, b.builderPendingPayments, b.builderPendingWithdrawals, b.latestExecutionPayloadBid, b.payloadExpectedWithdrawals, b.ptcWindow)
 	}
+	if b.version.IsHezeLineage() {
+		s = append(s, b.validatorPQRegistrations, b.builderPQRegistrations)
+	}
 	return s
 }
 
@@ -224,6 +228,12 @@ func (b *BeaconState) DecodeSSZ(buf []byte, version int) error {
 		b.latestBlockHash = common.Hash{}
 		b.payloadExpectedWithdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(b.beaconConfig.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ())
 		b.ptcWindow = solid.NewUint64VectorOfVectors(int((2+b.beaconConfig.MinSeedLookahead)*b.beaconConfig.SlotsPerEpoch), int(b.beaconConfig.PtcSize))
+	}
+	b.validatorPQPositions = nil
+	b.validatorPQRemoved = false
+	if b.version.IsHezeLineage() {
+		b.validatorPQRegistrations = solid.NewValidatorPQRegistrationList(b.beaconConfig.ValidatorRegistryLimit)
+		b.builderPQRegistrations = solid.NewBuilderPQRegistrationList(b.beaconConfig.BuilderRegistryLimit)
 	}
 	if err := ssz2.UnmarshalSSZ(buf, version, b.getSchema()...); err != nil {
 		return err
@@ -268,6 +278,10 @@ func (b *BeaconState) EncodingSizeSSZ() (size int) {
 		size += b.builderPendingWithdrawals.EncodingSizeSSZ()
 		size += b.latestExecutionPayloadBid.EncodingSizeSSZ()
 		size += b.payloadExpectedWithdrawals.EncodingSizeSSZ()
+	}
+	if b.version.IsHezeLineage() {
+		size += b.validatorPQRegistrations.EncodingSizeSSZ()
+		size += b.builderPQRegistrations.EncodingSizeSSZ()
 	}
 	return
 }
