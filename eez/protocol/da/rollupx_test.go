@@ -173,6 +173,7 @@ func TestRollupXChiadoSpan(t *testing.T) {
 func FuzzDecodeRollupXSpan(f *testing.F) {
 	f.Add(rollupXSpan(3, []byte{0xc0, 1}, []byte{0x02, 0xc0}))
 	f.Add(rollupXSpan(600, []byte{0xff, 0xd8, 4}))
+	f.Add(append([]byte{SpanVersionV1}, rollupXSpan(3, []byte{0xc0, 1}, []byte{0x02, 0xc0})[1:]...))
 	f.Fuzz(func(t *testing.T, operations []byte) {
 		s, err := DecodeRollupXSpan(operations)
 		if err != nil {
@@ -191,6 +192,7 @@ func TestRollupXSpanVersions(t *testing.T) {
 	v1 := append([]byte{SpanVersionV1}, v0[1:]...)
 	got, err := DecodeRollupXSpan(v1)
 	require.NoError(t, err)
+	want.Version = SpanVersionV1
 	require.Equal(t, want, got)
 	for _, version := range []byte{2, 0xff} {
 		_, err := DecodeRollupXSpan(append([]byte{version}, v0[1:]...))

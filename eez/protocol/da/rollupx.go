@@ -74,7 +74,7 @@ func DecodeRollupXSpan(operations []byte) (*Span, error) {
 	case blocks > MaxRollupXSpanBlocks:
 		return nil, fmt.Errorf("%w: %d blocks", ErrSpanTooLong, blocks)
 	}
-	s := &Span{TxCounts: make([]uint32, 0, blocks)}
+	s := &Span{Version: operations[0], TxCounts: make([]uint32, 0, blocks)}
 	var txs uint64
 	var previousEmpty bool
 	for uint32(len(s.TxCounts)) < blocks {
@@ -149,7 +149,7 @@ func (r *spanReader) countToken() (count, run uint32, err error) {
 // EncodeRollupX returns the RollupX encoding of s, the one DecodeRollupXSpan
 // admits.
 func (s *Span) EncodeRollupX() []byte {
-	out := []byte{SpanVersionV0}
+	out := []byte{s.Version}
 	out = binary.AppendUvarint(out, uint64(len(s.TxCounts)))
 	for i := 0; i < len(s.TxCounts); {
 		if n := s.TxCounts[i]; n > 0 {

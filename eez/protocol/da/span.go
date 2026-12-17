@@ -48,6 +48,8 @@ var (
 // Span is a decoded native_block_span_v0, kept columnar: the transaction
 // counts delimit the blocks within Transactions.
 type Span struct {
+	// Version is the operations version the span was posted with.
+	Version byte
 	// TxCounts holds each block's pure-L2 transaction count; its length is
 	// the number of blocks.
 	TxCounts      []uint32
