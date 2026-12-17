@@ -119,16 +119,13 @@ func TestEntryFromPreverifiedItem(t *testing.T) {
 	}
 }
 
-// TestBuildBootstrapManifest_RespectsPruneMode pins the L2 contract:
-// buildBootstrapManifest must (1) apply the prune-mode filter via
-// snapshotsync.FilterPreverifiedByPruneMode and (2) route the
-// surviving entries into the correct PeerManifestReceived buckets. A
-// regression in either piece is the bug-N class — a publisher under
-// --prune.mode=minimal pulling the full archive history (1.3 TB+ of
-// .v files) onto disk.
-//
-// Integration sentinel linking L1's filter contract to the observable
-// manifest the orchestrator receives.
+// TestBuildBootstrapManifest_RespectsPruneMode pins the L2 contract: the
+// preverified list routes into the correct PeerManifestReceived buckets
+// and is narrowed by the same retention the orchestrator applies to any
+// manifest. The builder itself narrows nothing — one list, one narrowing
+// — so this asserts the observable end of it. A regression is the bug-N
+// class: a publisher under --prune.mode=minimal pulling the full archive
+// history (1.3 TB+ of .v files) onto disk.
 func TestBuildBootstrapManifest_RespectsPruneMode(t *testing.T) {
 	t.Parallel()
 
@@ -175,8 +172,12 @@ func TestBuildBootstrapManifest_RespectsPruneMode(t *testing.T) {
 		return set
 	}
 
+	narrowed := func(mode prune.Mode) flow.PeerManifestReceived {
+		return flow.Narrow(buildBootstrapManifest(items, nil), consumerRetention(mode, cc))
+	}
+
 	t.Run("archive mode keeps every entry; bucket routing intact", func(t *testing.T) {
-		m := buildBootstrapManifest(items, cc, prune.ArchiveMode, nil)
+		m := narrowed(prune.ArchiveMode)
 		require.Equal(t, "bootstrap-preverified", m.PeerID,
 			"PeerID sentinel must be stable — orchestrator peer-attribution depends on it")
 
@@ -212,7 +213,7 @@ func TestBuildBootstrapManifest_RespectsPruneMode(t *testing.T) {
 	})
 
 	t.Run("minimal mode drops state history; bucket routing intact for survivors", func(t *testing.T) {
-		m := buildBootstrapManifest(items, cc, prune.MinimalMode, nil)
+		m := narrowed(prune.MinimalMode)
 		got := gather(m)
 
 		// Bug-N regression sentinel: history/idx/accessor + caplin
@@ -238,7 +239,7 @@ func TestBuildBootstrapManifest_RespectsPruneMode(t *testing.T) {
 
 	t.Run("uninitialised prune mode is a defensive no-op pass-through", func(t *testing.T) {
 		var zero prune.Mode
-		m := buildBootstrapManifest(items, cc, zero, nil)
+		m := narrowed(zero)
 		got := gather(m)
 		require.Len(t, got, len(items),
 			"uninitialised prune.Mode must not silently filter; callers wire an initialised mode when they want filtering")

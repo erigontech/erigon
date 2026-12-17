@@ -1058,7 +1058,8 @@ func (p *Provider) Initialize(deps Deps) error {
 			flow.NewInventoryStorage(deps.Inventory, validation.DefaultStage1ChainWithDisk(snapDir), snapDir),
 			logger,
 		)
-		if wanted := consumerRetention(config.Prune, p.ChainConfig); wanted != nil {
+		wanted := consumerRetention(config.Prune, p.ChainConfig)
+		if wanted != nil {
 			if err := p.Orchestrator.SetWanted(wanted); err != nil {
 				p.LifecycleDriver.Stop()
 				return fmt.Errorf("storage: orchestrator.SetWanted: %w", err)
@@ -1173,7 +1174,7 @@ func (p *Provider) Initialize(deps Deps) error {
 		if config.Snapshot.BootstrapFromPreverified {
 			if cfg, known := snapcfg.KnownCfg(config.Snapshot.ChainName); known {
 				initialSet = manifestFileNames(
-					buildBootstrapManifest(cfg.Preverified.Items, p.ChainConfig, config.Prune, nil))
+					flow.Narrow(buildBootstrapManifest(cfg.Preverified.Items, nil), wanted))
 			}
 		}
 		go p.watchInitialValidation(ctx, flow.InitialDownloadsCompleteChannel(p.eventBus), revalPolicy, initialSet)
@@ -1548,7 +1549,7 @@ func (p *Provider) bootstrapFromPreverified(chainName string) error {
 		return fmt.Errorf("no preverified config for chain %q", chainName)
 	}
 
-	manifest := buildBootstrapManifest(cfg.Preverified.Items, p.ChainConfig, p.bootstrapPruneMode, p.logger)
+	manifest := buildBootstrapManifest(cfg.Preverified.Items, p.logger)
 
 	totalEntries := len(manifest.Blocks) + len(manifest.Meta) + len(manifest.Salt) + len(manifest.Caplin)
 	for _, d := range manifest.Domains {
@@ -1568,34 +1569,20 @@ func (p *Provider) bootstrapFromPreverified(chainName string) error {
 }
 
 // buildBootstrapManifest produces the synthetic
-// flow.PeerManifestReceived for the bootstrap-from-preverified path.
-// Composes the prune-mode filter (snapshotsync.FilterPreverifiedByPruneMode)
-// with the per-kind bucket routing (KindMeta → Meta, KindSalt → Salt,
+// flow.PeerManifestReceived for the bootstrap-from-preverified path,
+// routing each item to its bucket (KindMeta → Meta, KindSalt → Salt,
 // KindCaplin → Caplin, Domain != "" → Domains[d], else → Blocks).
 //
-// Pure function: no event bus, no Provider state — testable in
-// isolation against synthetic preverified inputs and synthetic
-// prune.Mode values. Logging is optional via the passed logger.
-//
-// Filter is skipped when pruneMode.Initialised is false (defensive
-// no-op for callers that don't yet wire the mode through).
+// It narrows nothing. The preverified list reaches the orchestrator as a
+// manifest and is narrowed there by the node's retention, like any other
+// manifest; narrowing here as well would be the same rule applied twice to
+// the same data.
 func buildBootstrapManifest(
 	items snapcfg.PreverifiedItems,
-	chainConfig *chain.Config,
-	pruneMode prune.Mode,
 	logger log.Logger,
 ) flow.PeerManifestReceived {
-	if pruneMode.Initialised {
-		raw := len(items)
-		items = snapshotsync.FilterPreverifiedByPruneMode(items, chainConfig, pruneMode)
-		if logger != nil {
-			logger.Info("[storage] bootstrap-from-preverified: filtered by prune mode",
-				"prune.mode", pruneMode.String(),
-				"raw", raw,
-				"kept", len(items),
-				"dropped", raw-len(items),
-			)
-		}
+	if logger != nil {
+		logger.Info("[storage] bootstrap-from-preverified: seeding the orchestrator", "entries", len(items))
 	}
 
 	manifest := flow.PeerManifestReceived{

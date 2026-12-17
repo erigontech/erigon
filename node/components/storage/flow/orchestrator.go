@@ -2196,3 +2196,48 @@ func offeredBlockTip(entries []*snapshot.FileEntry) uint64 {
 	}
 	return tip
 }
+
+// Narrow returns the entries of m that wanted admits, taking the offer
+// from m itself — the same derivation the orchestrator applies to a peer's
+// manifest. A caller that must know which of a manifest's files this node
+// will fetch asks through this rather than narrowing the list a second
+// way. A nil wanted narrows nothing, matching SetWanted.
+func Narrow(m PeerManifestReceived, wanted Wanted) PeerManifestReceived {
+	if wanted == nil {
+		return m
+	}
+	all := make([]*snapshot.FileEntry, 0, len(m.Blocks)+len(m.Caplin)+len(m.Meta)+len(m.Salt))
+	all = append(all, m.Blocks...)
+	all = append(all, m.Caplin...)
+	all = append(all, m.Meta...)
+	all = append(all, m.Salt...)
+	for _, list := range m.Domains {
+		all = append(all, list...)
+	}
+	offer := Offer{BlockTip: offeredBlockTip(all), FrontierStep: offeredStateFrontier(all)}
+
+	keep := func(list []*snapshot.FileEntry) []*snapshot.FileEntry {
+		out := make([]*snapshot.FileEntry, 0, len(list))
+		for _, e := range list {
+			if e != nil && wanted(e, offer) {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	out := PeerManifestReceived{
+		PeerID:     m.PeerID,
+		Generation: m.Generation,
+		Blocks:     keep(m.Blocks),
+		Caplin:     keep(m.Caplin),
+		Meta:       keep(m.Meta),
+		Salt:       keep(m.Salt),
+	}
+	if m.Domains != nil {
+		out.Domains = make(map[snapshot.Domain][]*snapshot.FileEntry, len(m.Domains))
+		for domain, list := range m.Domains {
+			out.Domains[domain] = keep(list)
+		}
+	}
+	return out
+}
