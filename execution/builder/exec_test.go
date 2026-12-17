@@ -103,10 +103,15 @@ func TestFakeTxnProviderDefaultAmount(t *testing.T) {
 type frameFilterState struct {
 	state.NoopReader
 	account *accounts.Account
+	code    []byte
 }
 
 func (s *frameFilterState) ReadAccountData(accounts.Address) (*accounts.Account, error) {
 	return s.account, nil
+}
+
+func (s *frameFilterState) ReadAccountCode(accounts.Address) ([]byte, error) {
+	return s.code, nil
 }
 
 func TestFrameFilterAllowsSponsoredSender(t *testing.T) {
@@ -133,6 +138,29 @@ func TestFrameFilterAllowsSponsoredSender(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A transaction signed by a retired key must not consume the nonce of a valid frame transaction.
+func TestFrameFilterRejectsRetiredKey(t *testing.T) {
+	t.Parallel()
+
+	sender := accounts.InternAddress(common.Address{1})
+	disabled := accounts.NewCode(types.AddressToECDSADisabledDelegation(accounts.InternAddress(common.Address{2})))
+	st := &frameFilterState{
+		account: &accounts.Account{Balance: *uint256.NewInt(common.Ether), CodeHash: disabled.Hash},
+		code:    disabled.Bytes,
+	}
+	frame := &types.FrameTransaction{
+		ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(),
+		Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
+		Fees:   types.FrameFees{MaxFee: *uint256.NewInt(1)},
+	}
+	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, BaseFee: uint256.NewInt(0)}
+
+	got, err := filterBadTransactions([]types.Transaction{newTxnFrom(sender, 0, params.TxGas), frame},
+		chain.AllProtocolChanges, 1, header, st, make(nonceRetries), log.New(), nil)
+	require.NoError(t, err)
+	require.Equal(t, []types.Transaction{frame}, got)
 }
 
 func TestGetNextTransactionsFrameNonceRetry(t *testing.T) {

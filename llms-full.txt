@@ -2504,7 +2504,7 @@ Options for configuring the [transaction pool](https://docs.erigon.tech/fundamen
 - `--txpool.blobpricebump value`: Sets the price bump percentage for replacing a type-3 blob transaction.
   - Default: `100`
 
-- `--txpool.accountslots value` sets the minimum number of executable slots guaranteed per account and the maximum number of pooled frame transactions per validation proxy (at least one).
+- `--txpool.accountslots value` sets the spam threshold for each sender. The pool counts all transactions it holds for that sender, including frame transactions. Above the threshold, it rejects new ordinary transactions from peers and may evict some of the sender's pooled transactions. Incoming frame transactions, local submissions and transactions restored after a chain reorganization bypass this check.
   - Default: `16`
 
 - `--txpool.blobslots value`: Sets the maximum number of blobs per account.
@@ -5039,9 +5039,11 @@ On each of the other hosts, point the same flag at Erigon rather than at themsel
 
 An account with an active EIP-7702 delegation may have only one ordinary transaction in the pool, and it must use the account's current nonce. A further transaction, or one with a nonce gap, is rejected with `in-flight transaction limit reached for delegated account` or `gapped-nonce transaction from delegated account`. Replacing the pooled transaction at the same nonce is still allowed, subject to the usual price bump (`--txpool.pricebump`, and `--txpool.blobpricebump` for blob transactions). When an account becomes delegated, its pooled ordinary transactions are cut back to at most one on the next block. No flag changes the one-transaction limit.
 
-An EIP-7702 delegation stores a marker pointing to code at another address. From Bogotá, a sender with contract bytecode installed at its own address can submit frame transactions. The pool rejects ordinary ECDSA transactions from that sender and removes any it already holds when it sees the code change.
+Under EIP-7851, a delegated account can retire its original ECDSA key by running `SETSELFDELEGATE` in its wallet code. An account without code can retire its key when it installs its first wallet through an EIP-8141 frame transaction. The pool then rejects ordinary transactions signed by that key and evicts any it already holds. The account can still submit frame transactions, as can accounts with deployed contract code.
 
-Frame validation can depend on a proxy whose code contains `DELEGATECALL` or `CALLCODE`. Erigon limits how many pooled frame transactions can depend on the same proxy across all senders. The limit is `--txpool.accountslots` (default 16), with a minimum of one. This is a pool admission rule.
+A pending EIP-7702 authorization signed by the retired key can still reserve the account's nonce. The pool rejects a frame transaction at that nonce while the reservation is active. [Nonce reservation issue](https://github.com/erigontech/erigon/issues/27708)
+
+The public pool rejects a frame transaction if its validation prefix attempts `SETSELFDELEGATE`.
 
 ## Flags explanation
 
@@ -5097,7 +5099,7 @@ Flags:
       --tls.cert string                    certificate for client side TLS handshake
       --tls.key string                     key file for client side TLS handshake
       --trace string                       Write execution trace to the given file
-      --txpool.accountslots uint           Minimum executable slots guaranteed per account. Also caps frame transactions per validation proxy (at least one) (default 16)
+      --txpool.accountslots uint           Per-sender spam threshold for ordinary transactions received from peers (default 16)
       --txpool.api.addr string             txpool service <host>:<port> (default "localhost:9094")
       --txpool.blobpricebump uint          Price bump percentage to replace an existing blob (type-3) transaction (default 100)
       --txpool.blobslots uint              Max allowed total number of blobs (within type-3 txs) per account (default 48)
@@ -5702,13 +5704,7 @@ An object mapping each requested address to an array of 32-byte values, in the s
 
 ### eth_getBlockAccessList
 
-`eth_getBlockAccessList` returns the accounts a block accessed and their state changes. From Bogotá, an entry in an account's `codeChanges` can refer to bytecode already present elsewhere. Check both fields to interpret the change.
-
-| Change | `code` | `codeHash` |
-| --- | --- | --- |
-| Install inline bytecode | The new bytecode | Omitted |
-| Adopt existing bytecode | `"0x"` | Hash of the adopted bytecode |
-| Clear code | `"0x"` | Omitted |
+`eth_getBlockAccessList` returns the accounts a block accessed and their state changes. Each entry in an account's `codeChanges` contains the new bytecode, including the delegation indicator when the account changes its delegate. Empty bytecode clears the account's code.
 
 ### eth_getWitness and eth_getTxWitness
 
@@ -7247,7 +7243,7 @@ From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep
 
 ### Frame transactions
 
-For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame with one child per frame. The root `gas` is the transaction gas limit and the root `gasUsed` is the `gasUsed` of the receipt; each child reports the gas limit of its frame as `gas` and the gas of its frame receipt as `gasUsed`. A frame that was skipped has the error `"frame skipped"` and `result: null`. In `vmTrace`, the root has one operation per frame with code: its `pc` is the frame index and it has no `op`.
+For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame with one child per frame. The root `gas` is the transaction gas limit and the root `gasUsed` is the `gasUsed` of the receipt; each child reports the `executionGas` of its frame as `gas`, and the `executionGasUsed` and `stateGasUsed` of its frame receipt as `gasUsed` and `stateGasUsed`. A frame that was skipped has the error `"frame skipped"` and `result: null`. In `vmTrace`, the root has one operation per frame with code: its `pc` is the frame index and it has no `op`.
 
 ### State diff
 

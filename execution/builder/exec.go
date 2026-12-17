@@ -496,9 +496,7 @@ func filterBadTransactions(
 				if err != nil {
 					return nil, err
 				}
-
-				_, isDelegated := types.ParseDelegation(code)
-				isEoaCodeAllowed = isDelegated // non-empty code allowed for eoa if it points to delegation
+				_, isEoaCodeAllowed = types.ParseECDSAEnabledDelegation(code)
 			}
 
 			if !isEoaCodeAllowed {
