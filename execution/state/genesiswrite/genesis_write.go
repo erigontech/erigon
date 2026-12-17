@@ -280,16 +280,18 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	if !reflect.DeepEqual(saved.Config, newCfg) {
 		original := saved.Config
 		saved.Config = newCfg
-		hash, err := GenesisHashWithOverrides(saved, nil, nil)
-		if err != nil {
-			return newCfg, nil, err
-		}
-		if hash != storedHash {
-			if original == nil {
-				return newCfg, nil, types.ErrGenesisNoConfig
+		if !sameConfigExceptName(original, newCfg) {
+			hash, err := GenesisHashWithOverrides(saved, nil, nil)
+			if err != nil {
+				return newCfg, nil, err
 			}
-			saved.Config = original
-			saved.Config.ChainName = newCfg.ChainName
+			if hash != storedHash {
+				if original == nil {
+					return newCfg, nil, types.ErrGenesisNoConfig
+				}
+				saved.Config = original
+				saved.Config.ChainName = newCfg.ChainName
+			}
 		}
 	} else if genesis == nil {
 		return newCfg, storedGenesis, nil
@@ -307,6 +309,15 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		return newCfg, nil, err
 	}
 	return newCfg, storedGenesis, nil
+}
+
+func sameConfigExceptName(a, b *chain.Config) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	c := a.Copy()
+	c.ChainName = b.ChainName
+	return reflect.DeepEqual(c, b)
 }
 
 func sameGenesis(a, b types.Genesis) bool {
