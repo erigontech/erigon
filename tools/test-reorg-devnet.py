@@ -255,11 +255,22 @@ def run(enclave):
             assert receipt_hash == tx_hash, f"receipt for {tx_hash} names {receipt_hash}"
             receipts_by_block.setdefault(receipt["blockNumber"], []).append(receipt)
 
+        def reference_receipts(header):
+            number = header["number"]
+            source = branch_a_node
+            # Use A as an independent check whenever it has the same block.
+            # Near the tip, A may be behind or on a different fork.
+            if int(number, 16) > agreed_height:
+                peer = rpc(execution[branch_a_node-1], "eth_getBlockByNumber", number, False)
+                if not same_block([header, peer]):
+                    source = witness
+            rows = rpc(execution[source-1], "eth_getBlockReceipts", number)
+            return rows and (source, rows)
+
         for number, receipts in receipts_by_block.items():
             canonical = retry(f"witness block {number}", lambda: block(witness, number))
-            # The witness can already see a new block while A is still catching up.
-            winning_receipts = wait(f"branch A receipts at {number}",
-                                    lambda: rpc(execution[branch_a_node-1], "eth_getBlockReceipts", number), timeout=60)
+            source, expected = wait(f"block receipts at {number}", lambda: reference_receipts(canonical), timeout=60)
+            source_name = "branch A" if source == branch_a_node else "witness"
             transactions = canonical["transactions"]
             for receipt in receipts:
                 tx_hash = receipt["transactionHash"]
@@ -270,13 +281,12 @@ def run(enclave):
                 assert 0 <= index < len(transactions) and transactions[index] == tx_hash, (
                     f"receipt for {tx_hash} points to index {index} in block {canonical['hash']}"
                 )
-                assert index < len(winning_receipts) and receipt == winning_receipts[index], (
-                    f"receipt for {tx_hash} differs from branch A at {number}[{index}]"
+                assert index < len(expected) and receipt == expected[index], (
+                    f"receipt for {tx_hash} differs from {source_name} block receipts at {number}[{index}]"
                 )
 
         if missing_receipts:
-            # A transaction from B can be mined again on A. Above the last agreed
-            # block, A and the witness may still have different tips.
+            # A transaction from B can be mined again at a different height.
             for number in range(start + 1, witness_head + 1):
                 source = branch_a_node if number <= agreed_height else witness
                 canonical = retry(f"canonical block {number}", lambda: block(source, hex(number)))

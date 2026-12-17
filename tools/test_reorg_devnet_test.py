@@ -281,6 +281,24 @@ class ReorgRecoveryTests(unittest.TestCase):
             "eth_getTransactionReceipt": lambda row: None,
         })
 
+    def test_remined_receipt_on_a_different_witness_tip(self):
+        # Both tips include the transaction, but their receipts name different blocks.
+        def other_tip(row):
+            if row and row["blockHash"] == "A-110":
+                return dict(row, blockHash="other-110")
+            return row
+
+        overrides = {
+            "eth_getBlockByNumber": lambda b: dict(b, hash="other-110") if b["hash"] == "A-110" else b,
+            "eth_getBlockReceipts": lambda rows: [other_tip(row) for row in rows],
+            "eth_getTransactionReceipt": other_tip,
+        }
+        self.run_recovery(remined_height=110, witness_overrides=overrides)
+
+        overrides["eth_getTransactionReceipt"] = lambda row: dict(other_tip(row), status="0x0") if row else None
+        with self.assertRaisesRegex(AssertionError, "receipt for tx-A-110-1 differs from witness"):
+            self.run_recovery(remined_height=110, witness_overrides=overrides)
+
     def test_restart_requires_receipts_at_catchup_and_in_new_blocks(self):
         for height in (108, 110, 112):
             error = f"missing receipt for tx-A-{height}-1"
@@ -289,14 +307,19 @@ class ReorgRecoveryTests(unittest.TestCase):
                                   restarted_witness_overrides={"eth_getTransactionReceipt": lambda row: None})
 
     def test_restart_checks_remined_receipt_against_winning_peer(self):
-        def stale_receipt(row):
-            return dict(row, status="0x0") if row and row["transactionHash"] == "tx-A-29-1" else row
+        # Check both a settled block and a shared tip above the last agreed height.
+        for height in (29, 114):
+            tx_hash = f"tx-A-{height}-1"
 
-        with self.assertRaisesRegex(AssertionError, "receipt for tx-A-29-1 differs from branch A"):
-            self.run_recovery(restarted_witness_overrides={
-                "eth_getTransactionReceipt": stale_receipt,
-                "eth_getBlockReceipts": lambda rows: [stale_receipt(row) for row in rows],
-            })
+            def stale_receipt(row):
+                return dict(row, status="0x0") if row and row["transactionHash"] == tx_hash else row
+
+            error = f"receipt for {tx_hash} differs from branch A"
+            with self.subTest(height=height), self.assertRaisesRegex(AssertionError, error):
+                self.run_recovery(remined_height=height, restarted_witness_overrides={
+                    "eth_getTransactionReceipt": stale_receipt,
+                    "eth_getBlockReceipts": lambda rows: [stale_receipt(row) for row in rows],
+                })
 
     def test_recovery_rejects_proofs_that_do_not_match_the_block(self):
         for name, method, change in [
