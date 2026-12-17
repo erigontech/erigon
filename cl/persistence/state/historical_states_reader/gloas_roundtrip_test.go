@@ -1132,9 +1132,10 @@ func TestReadPQRegistrationsNamesTheSlotOfACorruptDiff(t *testing.T) {
 					string(base_encoding.Encode64ToBytes4(0)): pqRow(t, base_encoding.PQRegistrationsRowFull, empty),
 					string(base_encoding.Encode64ToBytes4(1)): validDiff,
 					string(base_encoding.Encode64ToBytes4(2)): row,
+					string(base_encoding.Encode64ToBytes4(3)): validDiff,
 				},
 			})
-			err := ReadPQRegistrations(getter, 2, solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit))
+			err := ReadPQRegistrations(getter, 4, solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit))
 			require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
 			require.ErrorContains(t, err, "diff row at slot 2")
 		})

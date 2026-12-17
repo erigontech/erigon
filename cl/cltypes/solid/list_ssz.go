@@ -353,7 +353,7 @@ func (l *ListSSZ[T]) Len() int {
 	return len(l.list)
 }
 
-// Cap returns the maximum number of elements the list may hold.
+// Cap returns the configured limit. For a progressive list this is only a decode limit, so Len can exceed it.
 func (l *ListSSZ[T]) Cap() int {
 	return l.limit
 }

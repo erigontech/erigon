@@ -18,8 +18,6 @@ package snapshotsync
 
 import (
 	"context"
-	"maps"
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -60,8 +58,6 @@ func hezeAtSlot4Config() *clparams.BeaconChainConfig {
 func dumpPQRegistrationsTestRange(t *testing.T, cfg *clparams.BeaconChainConfig, rows map[uint64][]byte, to uint64) []string {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())
-	require.NoError(t, os.MkdirAll(dirs.SnapCaplin, 0o755))
-	require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
 	getter := func(slot uint64) ([]byte, []byte, error) { return nil, rows[slot], nil }
 	types := SnapshotTypes{
 		KeyValueGetters: map[string]KeyValueGetter{kv.PQRegistrations: requirePQRegistrationsRows(cfg, getter)},
@@ -120,7 +116,6 @@ func TestDumpPQRegistrationsRejectsUnreadableFullRows(t *testing.T) {
 
 func TestDumpPQRegistrationsRejectsCorruptRowAtNonRequiredSlot(t *testing.T) {
 	cfg := hezeAtSlot4Config()
-	base := map[uint64][]byte{4: pqFullRow, pqDump: pqFullRow}
 	for name, bad := range map[string][]byte{
 		"marker only":            {base_encoding.PQRegistrationsRowDiff},
 		"not zstd":               {base_encoding.PQRegistrationsRowDiff, 1},
@@ -131,8 +126,7 @@ func TestDumpPQRegistrationsRejectsCorruptRowAtNonRequiredSlot(t *testing.T) {
 		"corrupt full row":       pqRow(base_encoding.PQRegistrationsRowFull, make([]byte, 3)),
 	} {
 		t.Run(name, func(t *testing.T) {
-			rows := map[uint64][]byte{pqDump + 7: bad}
-			maps.Copy(rows, base)
+			rows := map[uint64][]byte{4: pqFullRow, pqDump: pqFullRow, pqDump + 7: bad}
 			require.Empty(t, dumpPQRegistrationsTestRange(t, cfg, rows, pqRange))
 		})
 	}

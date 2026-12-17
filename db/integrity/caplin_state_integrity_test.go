@@ -1749,8 +1749,6 @@ const pqFileEnd = 3000
 func writePQRegistrationsSegment(t *testing.T, wordCount int, rows map[uint64][]byte) datadir.Dirs {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())
-	require.NoError(t, os.MkdirAll(dirs.SnapCaplin, 0o755))
-	require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
 	words := make([][]byte, wordCount)
 	for slot, row := range rows {
 		words[slot] = row

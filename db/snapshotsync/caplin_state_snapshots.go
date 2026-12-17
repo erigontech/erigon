@@ -123,7 +123,7 @@ func requirePtcWindowEpochRows(cfg *clparams.BeaconChainConfig, getter KeyValueG
 }
 
 // CheckPQRegistrationsRow verifies that the row is a readable full row if PQRegistrationsRowRequired needs one at the slot,
-// and a readable or empty row otherwise.
+// and a readable or empty row otherwise. A nil cfg disables the check.
 func CheckPQRegistrationsRow(cfg *clparams.BeaconChainConfig, slot uint64, row []byte) error {
 	if cfg == nil {
 		return nil
