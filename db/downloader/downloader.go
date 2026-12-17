@@ -385,6 +385,7 @@ func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (*Downl
 func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrents int, err error) {
 	d.log(log.LvlInfo, "Adding torrents from disk")
 	var newTorrents []*torrent.Torrent
+	var refused []error
 	defer func() {
 		d.log(log.LvlInfo, "Finished adding torrents from disk", "new", len(newTorrents))
 		go func() {
@@ -416,6 +417,9 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 			}
 			t, complete, new, err := d.addTorrentIfComplete(name)
 			if err != nil {
+				if d.cfg.ManualDataVerification && errors.Is(err, errRefusedSnapshotPath) {
+					refused = append(refused, err)
+				}
 				d.log(log.LvlWarn, "add torrents from disk: skipping malformed torrent", "path", path, "err", err)
 				return nil
 			}
@@ -430,6 +434,9 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 			return nil
 		},
 	)
+	if len(refused) > 0 {
+		err = errors.Join(append(refused, err)...)
+	}
 	return
 }
 
@@ -1214,9 +1221,6 @@ func (d *Downloader) addTorrentForPreverifiedSnapshot(
 		keptLocal = err == nil
 		return
 	}
-	if err = checkSnapshotFilePath(d.snapDir(), d.filePathForName(name)); err != nil {
-		return
-	}
 	t, isNew, err := d.addTorrent(name, preverifiedInfoHash)
 	if err != nil {
 		return
@@ -1666,9 +1670,6 @@ func snapshotFilePath(opts storage.FilePathMakerOpts) string {
 func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Info, infoHash metainfo.Hash) (storage.TorrentImpl, error) {
 	for f := range info.UpvertedFilesIter() {
 		p := filepath.Join(s.dir, snapshotFilePath(storage.FilePathMakerOpts{Info: info, File: &f}))
-		if filepath.Clean(p) == filepath.Clean(s.dir) && !info.IsDir() {
-			p = filepath.Join(s.dir, infoHash.HexString())
-		}
 		if err := checkSnapshotFilePath(s.dir, p); err != nil {
 			return storage.TorrentImpl{}, err
 		}
@@ -1682,16 +1683,11 @@ func checkSnapshotFilePath(dir, p string) error {
 		return err
 	}
 	parent := dir
-	exists, err := checkSnapshotDir(parent)
-	for comp := range strings.SplitSeq(filepath.Dir(rel), string(filepath.Separator)) {
-		if err != nil || !exists || comp == "." {
-			break
+	for comp := range strings.SplitSeq(rel, string(filepath.Separator)) {
+		if exists, err := checkSnapshotDir(parent); err != nil || !exists {
+			return err
 		}
 		parent = filepath.Join(parent, comp)
-		exists, err = checkSnapshotDir(parent)
-	}
-	if err != nil {
-		return err
 	}
 	for _, path := range []string{p, p + ".part"} {
 		fi, err := os.Lstat(path)
@@ -1987,11 +1983,17 @@ func (d *Downloader) getExistingSnapshotTorrent(name string, infoHash metainfo.H
 	return
 }
 
+var errRefusedSnapshotPath = errors.New("refused snapshot path")
+
 // Central function through which all must pass. Does name and infoHash validation (in
 // getExistingSnapshotTorrent).
 func (d *Downloader) addTorrent(name string, infoHash metainfo.Hash) (t *torrent.Torrent, new bool, err error) {
 	t, ok, err := d.getExistingSnapshotTorrent(name, infoHash)
 	if err != nil || ok {
+		return
+	}
+	if err = checkSnapshotFilePath(d.snapDir(), d.filePathForName(name)); err != nil {
+		err = fmt.Errorf("%w: %w", errRefusedSnapshotPath, err)
 		return
 	}
 	opts := d.makeAddTorrentOpts(infoHash)
