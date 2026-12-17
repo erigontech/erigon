@@ -91,6 +91,10 @@ func (m *addMockTxPool) NonceFromAddress(addr [20]byte) (nonce uint64, inPool bo
 
 func (m *addMockTxPool) GetBlobs(blobhashes []common.Hash) (blobBundles []PoolBlobBundle) { return nil }
 
+func (m *addMockTxPool) GetRlpBySenderAndNonce(tx kv.Tx, sender common.Address, nonce uint64) ([]byte, error) {
+	return nil, nil
+}
+
 func TestMapDiscardReasonToProto(t *testing.T) {
 	t.Parallel()
 

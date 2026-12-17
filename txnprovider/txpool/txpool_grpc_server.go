@@ -51,6 +51,7 @@ type txPool interface {
 	RejectFramePrefix(hash common.Hash)
 	NonceFromAddress(addr [20]byte) (nonce uint64, inPool bool)
 	GetBlobs(blobhashes []common.Hash) (blobBundles []PoolBlobBundle)
+	GetRlpBySenderAndNonce(tx kv.Tx, sender common.Address, nonce uint64) ([]byte, error)
 }
 
 var (
@@ -101,6 +102,10 @@ func (*GrpcDisabled) Nonce(ctx context.Context, request *txpoolproto.NonceReques
 }
 
 func (*GrpcDisabled) GetBlobs(ctx context.Context, request *txpoolproto.GetBlobsRequest) (*txpoolproto.GetBlobsReply, error) {
+	return nil, ErrPoolDisabled
+}
+
+func (*GrpcDisabled) TransactionBySenderAndNonce(ctx context.Context, request *txpoolproto.TransactionBySenderAndNonceRequest) (*txpoolproto.TransactionBySenderAndNonceReply, error) {
 	return nil, ErrPoolDisabled
 }
 
@@ -265,6 +270,19 @@ func (s *GrpcServer) GetBlobs(ctx context.Context, in *txpoolproto.GetBlobsReque
 		}
 	}
 	return &txpoolproto.GetBlobsReply{BlobsWithProofs: reply}, nil
+}
+
+func (s *GrpcServer) TransactionBySenderAndNonce(ctx context.Context, in *txpoolproto.TransactionBySenderAndNonceRequest) (*txpoolproto.TransactionBySenderAndNonceReply, error) {
+	tx, err := s.db.BeginRo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	txnRlp, err := s.txPool.GetRlpBySenderAndNonce(tx, gointerfaces.ConvertH160toAddress(in.Sender), in.Nonce)
+	if err != nil {
+		return nil, err
+	}
+	return &txpoolproto.TransactionBySenderAndNonceReply{RlpTx: txnRlp}, nil
 }
 
 func mapDiscardReasonToProto(reason txpoolcfg.DiscardReason) txpoolproto.ImportResult {

@@ -122,3 +122,7 @@ func (s *TxPoolClient) Nonce(ctx context.Context, in *txpoolproto.NonceRequest, 
 func (s *TxPoolClient) GetBlobs(ctx context.Context, in *txpoolproto.GetBlobsRequest, opts ...grpc.CallOption) (*txpoolproto.GetBlobsReply, error) {
 	return s.server.GetBlobs(ctx, in)
 }
+
+func (s *TxPoolClient) TransactionBySenderAndNonce(ctx context.Context, in *txpoolproto.TransactionBySenderAndNonceRequest, opts ...grpc.CallOption) (*txpoolproto.TransactionBySenderAndNonceReply, error) {
+	return s.server.TransactionBySenderAndNonce(ctx, in)
+}

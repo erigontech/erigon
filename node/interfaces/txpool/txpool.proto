@@ -80,6 +80,14 @@ message NonceReply {
   uint64 nonce = 2;
 }
 
+message TransactionBySenderAndNonceRequest {
+  types.H160 sender = 1;
+  uint64 nonce = 2;
+}
+message TransactionBySenderAndNonceReply {
+  bytes rlp_tx = 1; // empty when the pool has no such transaction
+}
+
 message GetBlobsRequest{
   repeated types.H256 blob_hashes = 1;
 }
@@ -115,4 +123,6 @@ service Txpool {
   rpc Nonce(NonceRequest) returns (NonceReply);
   // returns the list of blobs and proofs for a given list of blob hashes
   rpc GetBlobs(GetBlobsRequest) returns (GetBlobsReply);
+  // returns the pool transaction of sender that uses the account nonce
+  rpc TransactionBySenderAndNonce(TransactionBySenderAndNonceRequest) returns (TransactionBySenderAndNonceReply);
 }

@@ -25,6 +25,7 @@ import (
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
@@ -122,5 +123,46 @@ func TestGetTransactionBySenderAndNonceIgnoresTxnsFromOtherSenders(t *testing.T)
 		reply, err = api.GetTransactionBySenderAndNonce(m.Ctx, recipient, nonce)
 		require.NoError(t, err)
 		require.Nil(t, reply, "nonce %d", nonce)
+	}
+}
+
+// A nonce used before the account history kept starts can't be looked up: it is an error, not "no such transaction".
+// The first nonce used inside that history is still found.
+func TestGetTransactionBySenderAndNonceRetiredHistory(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	apis, chainInfo := setupPhysicallyPrunedHistory(t, prunedHistoryConfig{
+		mode: prune.Mode{Initialised: true, History: prunedHistoryDistance, Blocks: prune.KeepAllBlocksPruneMode},
+	})
+	tx, err := apis.eth.db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	start, err := tx.Debug().HistoryStartFrom(kv.AccountsDomain)
+	require.NoError(t, err)
+	firstKept, ok, err := apis.eth._txNumReader.FindBlockNum(ctx, tx, start)
+	require.NoError(t, err)
+	require.True(t, ok)
+	minTxNum, err := apis.eth._txNumReader.Min(ctx, tx, firstKept)
+	require.NoError(t, err)
+	if start > minTxNum+1 { // the block's only user transaction, after its system one, is already below the history
+		firstKept++
+	}
+
+	old, err := apis.eth.GetTransactionByHash(ctx, chainInfo.old.txHash)
+	require.NoError(t, err)
+	recent, err := apis.eth.GetTransactionByHash(ctx, chainInfo.recent.txHash)
+	require.NoError(t, err)
+	require.Less(t, old.BlockNumber.ToInt().Uint64(), firstKept)
+	for nonce := uint64(old.Nonce); nonce <= uint64(recent.Nonce); nonce++ {
+		got, err := apis.ots.GetTransactionBySenderAndNonce(ctx, old.From, nonce)
+		if nonce+1 < firstKept { // one transaction per block, from block 1 with nonce 0
+			require.ErrorIs(t, err, state.ErrPruned, "nonce %d", nonce)
+			continue
+		}
+		require.NoError(t, err, "nonce %d", nonce)
+		require.NotNil(t, got, "nonce %d", nonce)
+		txn, err := apis.eth.GetTransactionByHash(ctx, *got)
+		require.NoError(t, err)
+		require.Equal(t, nonce, uint64(txn.Nonce))
 	}
 }
