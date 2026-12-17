@@ -417,16 +417,40 @@ func TestOnBlockSkipsAttesterSlashingInvalidOnJustifiedState(t *testing.T) {
 	}
 }
 
-func TestBlockAttesterSlashingWithoutJustifiedState(t *testing.T) {
-	test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], false)
-	store := test.store
-	store.mu.Lock()
-	store.justifiedCheckpoint.Store(solid.Checkpoint{Root: common.Hash{0xff}})
-	store.onBlockAttesterSlashingLocked(block.Block.Body.AttesterSlashings.Get(0), block.Version())
-	store.mu.Unlock()
+type failingReplayForkGraph struct {
+	fork_graph.ForkGraph
+}
 
-	requireEquivocating(t, store, intersection, false)
-	require.Zero(t, store.operationsPool.AttesterSlashingsPool.Len())
+func (failingReplayForkGraph) ReplayState(common.Hash) (*state.CachingBeaconState, error) {
+	return nil, errors.New("replay failed")
+}
+
+func TestBlockAttesterSlashingNotAppliedLeavesStoreUnchanged(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*ForkChoiceStore, *cltypes.AttesterSlashing)
+	}{
+		{"no justified state", func(*ForkChoiceStore, *cltypes.AttesterSlashing) {}},
+		{"justified state fails to load", func(store *ForkChoiceStore, _ *cltypes.AttesterSlashing) {
+			store.forkGraph = failingReplayForkGraph{ForkGraph: store.forkGraph}
+		}},
+		{"empty intersection", func(_ *ForkChoiceStore, slashing *cltypes.AttesterSlashing) {
+			slashing.Attestation_2.AttestingIndices = solid.NewRawUint64List(1, nil)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], false)
+			store, slashing := test.store, block.Block.Body.AttesterSlashings.Get(0)
+			store.mu.Lock()
+			store.justifiedCheckpoint.Store(solid.Checkpoint{Root: common.Hash{0xff}})
+			tc.setup(store, slashing)
+			store.onBlockAttesterSlashingLocked(slashing, block.Version())
+			store.mu.Unlock()
+
+			requireEquivocating(t, store, intersection, false)
+			require.Zero(t, store.operationsPool.AttesterSlashingsPool.Len())
+		})
+	}
 }
 
 // A block slashing checked against a justified state from before Electra keeps the Electra indices limit. The config of
