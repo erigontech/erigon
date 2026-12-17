@@ -299,6 +299,7 @@ func TestRunCaplinServiceChecksPrivateMarker(t *testing.T) {
 		t.Run(tc.want, func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
 			path := filepath.Join(dirs.Snap, "caplin-private.txt")
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "v1.1-000000-000100-beaconblocks.seg"), nil, 0o600))
 			if tc.dir {
 				require.NoError(t, os.Mkdir(path, 0o700))
 			} else {

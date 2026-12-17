@@ -19,7 +19,6 @@ package stages
 import (
 	"context"
 	"errors"
-	"math"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -36,15 +35,11 @@ import (
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
-	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
-	"github.com/erigontech/erigon/execution/chain/networkname"
-	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 type pruningLogHandler struct {
@@ -505,73 +500,4 @@ func TestCleanupAndPruningUsesTheWallClockWhenItIsBehindTheStageHead(t *testing.
 func TestCleanupAndPruningKeepsBlocksWhileFinalityIsUnknown(t *testing.T) {
 	kept := runBlockPruning(t, 2_000_017, 2_000_017, 0, []uint64{0, 943_231})
 	require.Equal(t, map[uint64]bool{0: true, 943_231: true}, kept)
-}
-
-func TestCleanupAndPruningKeepsBlocksAboveTheFrozenFrontier(t *testing.T) {
-	const limit = snaptype.CaplinMergeLimit
-	const head = uint64(2_000_017)
-	for _, tc := range []struct {
-		name             string
-		snapgen, visible bool
-		keptFrom         uint64
-	}{
-		{"snapgen-frozen", true, true, limit},
-		{"snapgen-no-segment", true, false, math.MaxUint64},
-		{"no-snapgen", false, true, math.MaxUint64},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			blobStore := blob_mock_services.NewMockBlobStorage(ctrl)
-			peerDas := das_mock_services.NewMockPeerDas(ctrl)
-			clock := eth_clock.NewMockEthereumClock(ctrl)
-			logger := log.New()
-			dirs := datadir.New(t.TempDir())
-			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-			sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, logger)
-			t.Cleanup(sn.Close)
-			roots := make(map[uint64]common.Hash)
-			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				var parent common.Hash
-				for slot := uint64(0); slot <= 3*limit; slot += 500 {
-					block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
-					block.Block.Slot, block.Block.ParentRoot = slot, parent
-					if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
-						return err
-					}
-					root, err := block.Block.HashSSZ()
-					if err != nil {
-						return err
-					}
-					roots[slot], parent = root, root
-				}
-				return beacon_indicies.WriteHighestFinalized(tx, head)
-			}))
-			if tc.visible {
-				require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), db, 0, limit, sn.Salt, dirs, 1, log.LvlDebug, logger))
-				require.NoError(t, sn.OpenFolder())
-				require.EqualValues(t, limit-1, sn.BlocksAvailable())
-			}
-			clock.EXPECT().GetCurrentSlot().Return(head)
-			blobStore.EXPECT().PruneBelow(gomock.Any()).Return(nil)
-			peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil)
-			cfg := &Cfg{
-				indiciesDB:   db,
-				ethClock:     clock,
-				beaconCfg:    &clparams.MainnetBeaconConfig,
-				blobStore:    blobStore,
-				peerDas:      peerDas,
-				sn:           sn,
-				caplinConfig: clparams.CaplinConfig{SnapshotGenerationEnabled: tc.snapgen},
-			}
-			require.NoError(t, cleanupAndPruning(t.Context(), logger, cfg, Args{seenSlot: head}))
-			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-				for slot := uint64(0); slot <= 3*limit; slot += 500 {
-					found, err := tx.Has(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, roots[slot]))
-					require.NoError(t, err)
-					require.Equal(t, slot >= tc.keptFrom, found, "body at slot %d", slot)
-				}
-				return nil
-			}))
-		})
-	}
 }

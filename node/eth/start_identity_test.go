@@ -2279,6 +2279,7 @@ func TestEthNewRefusesArchiveOnPrivateMarker(t *testing.T) {
 	sentinel := filepath.Join(dirs.Tmp, "sentinel")
 	require.NoError(t, os.WriteFile(path, []byte("private\n"), 0o600))
 	require.NoError(t, os.WriteFile(sentinel, nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "v1.1-000000-000100-beaconblocks.seg"), nil, 0o600))
 	cfg := eth.DiskConfigForTest(dirs)
 	cfg.CaplinConfig.ArchiveBlocks = true
 	_, err := startBackend(t, cfg, nil)

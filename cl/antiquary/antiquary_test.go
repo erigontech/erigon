@@ -21,7 +21,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1032,4 +1035,23 @@ func TestCanonicalHeadCapIsReportedOncePerInterval(t *testing.T) {
 
 	a.reportCanonicalHeadCap(9_998, 10_000, start.Add(10*time.Minute))
 	require.Equal(t, 2, strings.Count(buf.String(), "canonicalHead="))
+}
+
+func TestCheckPrivateMarkerDropsMarkerWithoutBeaconSegments(t *testing.T) {
+	archive := clparams.CaplinConfig{ArchiveBlocks: true}
+	for _, withSegment := range []bool{false, true} {
+		t.Run(fmt.Sprint(withSegment), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			_, err := writePrivateMarker(dirs)
+			require.NoError(t, err)
+			if withSegment {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "v1.1-000000-000100-beaconblocks.seg"), nil, 0o600))
+				require.ErrorContains(t, CheckPrivateMarker(dirs, archive), "--caplin.blocks-archive")
+				require.True(t, hasPrivateMarker(dirs))
+				return
+			}
+			require.NoError(t, CheckPrivateMarker(dirs, archive))
+			require.False(t, hasPrivateMarker(dirs), "marker kept on a folder with no beacon segment")
+		})
+	}
 }

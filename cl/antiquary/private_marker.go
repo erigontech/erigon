@@ -54,6 +54,12 @@ func CheckPrivateMarker(dirs datadir.Dirs, config clparams.CaplinConfig) error {
 		return err
 	}
 	if archiveFlag := caplinArchiveFlag(config); archiveFlag != "" {
+		if segments, err := beaconBlockSegments(dirs); err == nil && len(segments) == 0 && info.Mode().IsRegular() {
+			if err := dir.RemoveFile(path); err != nil {
+				return err
+			}
+			return dir.FsyncDir(dirs.Snap)
+		}
 		return fmt.Errorf("private Caplin marker %s rejects %s; remove the caplin folder, beacon block segments, and the marker, then resync", path, archiveFlag)
 	}
 	if !info.Mode().IsRegular() {
