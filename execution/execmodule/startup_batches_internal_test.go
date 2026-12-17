@@ -73,7 +73,7 @@ func (db *gatedWriterDB) BeginTemporalRw(ctx context.Context) (kv.TemporalRwTx, 
 			return nil, ctx.Err()
 		}
 	}
-	tx, err := db.TemporalRwDB.BeginTemporalRw(ctx)
+	tx, err := db.TemporalRwDB.BeginTemporalRw(ctx) //nolint:gocritic // wrapper returns the tx to the caller; it owns Rollback
 	if err == nil && db.writes == 2 && db.commitErr != nil {
 		return failingCommitTx{TemporalRwTx: tx, err: db.commitErr}, nil
 	}
