@@ -2201,6 +2201,29 @@ func TestChainTipAncestorLookupRejectsABlockPastThePage(t *testing.T) {
 	require.NotContains(t, f.graph.added, tipRoot)
 }
 
+func TestChainTipAncestorLookupRecoversShortAnswersAfterRequestCap(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	slot := uint64(200)
+	f.pinCurrentSlot(&slot)
+	f.tickTo(slot)
+	var branch []*cltypes.SignedBeaconBlock
+	parent := f.parent
+	for i := slot - ancestorLookupWindow; i < slot; i++ {
+		block, _ := f.child(parent, i)
+		branch = append(branch, block)
+		parent = block
+	}
+	tip, _ := f.child(parent, slot)
+	f.sentinel.serve = servingChain(8, branch...)
+	f.process(slot, make(map[common.Hash]error), tip)
+	require.Len(t, f.sentinel.requests, 4)
+	require.True(t, gapPartSelected(t, f.cfg))
+	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+	require.NotNil(t, f.cfg.chainTipGap)
+	require.NotNil(t, f.cfg.chainTipGap.fork)
+	require.Equal(t, rootOf(t, branch[0]), rootOf(t, f.cfg.chainTipGap.fork))
+}
+
 func TestChainTipAncestorLookupStopsAfterFourRequests(t *testing.T) {
 	f := newAncestorLookupFixture(t)
 	unknownParent, _ := f.child(f.parent, 150)
@@ -2820,7 +2843,7 @@ func TestChainTipSlowEnvelopesUseFetchDeadline(t *testing.T) {
 				cfg, graph, parentRoot, child, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
 				peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, graph.envelopes[parentRoot])
 				cfg.rpc = peerRPC
-				sentinel.onRequest = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+				sentinel.onRequest = stallEnvelopeRequest
 				delete(graph.envelopes, parentRoot)
 				if kind == "anchor" {
 					cfg.forkChoice = newAnchorForkChoiceStore(t, cfg.beaconCfg, graph.parentState, engine)
@@ -3299,45 +3322,62 @@ func TestForwardSyncRecoversAChainTipGapBelowTheReorgRange(t *testing.T) {
 // A peer that answers slowly with one block at a time advances the search within a page, which counts as progress, and
 // the next part continues from the rest of the page.
 func TestForwardSyncContinuesAForkPointSearchThroughSlowPartialAnswers(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newAncestorLookupFixture(t)
-		const tipSlot = 301
-		slot := uint64(tipSlot)
-		f.pinCurrentSlot(&slot)
-		f.tickTo(tipSlot)
-		branch := []*cltypes.SignedBeaconBlock{}
-		parent := f.parent
-		for s := f.parent.Block.Slot + 100; s <= tipSlot; s += 4 {
-			block, _ := f.child(parent, s)
-			branch = append(branch, block)
-			parent = block
-		}
-		tip, _ := f.child(parent, tipSlot)
-		recordChainTipGap(f.cfg, ancestorPeer, tip, tipSlot-ancestorLookupWindow)
-		gap := f.cfg.chainTipGap
-		require.NotNil(t, gap)
-		f.sentinel.serve = servingChain(1, branch...)
-		f.sentinel.onRequest = func(ctx context.Context) {
-			select {
-			case <-time.After(5 * time.Second):
-			case <-ctx.Done():
-			}
-		}
-		require.True(t, gapPartSelected(t, f.cfg))
-
-		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
-
-		require.Same(t, gap, f.cfg.chainTipGap, "a search that advances within a page is not stalled")
-		require.Nil(t, gap.fork)
-		requests := len(f.sentinel.requests)
-		f.sentinel.onRequest = nil
-		require.True(t, gapPartSelected(t, f.cfg))
-
-		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
-
-		require.Greater(t, f.sentinel.requests[requests].start, f.sentinel.requests[0].start, "the next part asks for the rest of the page")
-		require.Equal(t, rootOf(t, branch[0]), rootOf(t, gap.fork))
-	})
+	for _, tc := range []struct {
+		name   string
+		finish bool
+	}{{"links on last part", true}, {"partial answers exhaust the budget", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newAncestorLookupFixture(t)
+				const tipSlot = 301
+				slot := uint64(tipSlot)
+				f.pinCurrentSlot(&slot)
+				f.tickTo(tipSlot)
+				branch := []*cltypes.SignedBeaconBlock{}
+				parent := f.parent
+				for s := f.parent.Block.Slot + 100; s <= tipSlot; s += 4 {
+					block, _ := f.child(parent, s)
+					branch = append(branch, block)
+					parent = block
+				}
+				tip, _ := f.child(parent, tipSlot)
+				recordChainTipGap(f.cfg, ancestorPeer, tip, tipSlot-ancestorLookupWindow)
+				gap := f.cfg.chainTipGap
+				require.NotNil(t, gap)
+				f.sentinel.serve = servingChain(1, branch...)
+				f.sentinel.onRequest = func(ctx context.Context) {
+					select {
+					case <-time.After(5 * time.Second):
+					case <-ctx.Done():
+					}
+				}
+				for i := range 2 {
+					requests := len(f.sentinel.requests)
+					require.True(t, gapPartSelected(t, f.cfg))
+					require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+					require.Same(t, gap, f.cfg.chainTipGap)
+					require.Nil(t, gap.fork)
+					if i == 1 {
+						require.Greater(t, f.sentinel.requests[requests].start, f.sentinel.requests[0].start)
+					}
+				}
+				if tc.finish {
+					f.sentinel.onRequest = nil
+				}
+				require.True(t, gapPartSelected(t, f.cfg))
+				require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+				if tc.finish {
+					require.Same(t, gap, f.cfg.chainTipGap)
+					require.NotNil(t, gap.fork)
+					require.Equal(t, rootOf(t, branch[0]), rootOf(t, gap.fork))
+					return
+				}
+				require.Nil(t, f.cfg.chainTipGap)
+				require.False(t, gapPartSelected(t, f.cfg))
+				require.Equal(t, slot+4*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
+			})
+		})
+	}
 }
 
 // The fork point search keeps the blocks of a page across partial answers, so on a dense branch it sends about one
@@ -3448,10 +3488,7 @@ func TestForwardSyncGapPartSkipsStoredParent(t *testing.T) {
 		f.sign(t, f.full)
 		f.graph.envelopes[f.parentRoot] = f.envelope
 		s := f.serveGapDownload(t, f.full)
-		s.chainTipBatchEnvelopeSentinel.onRequest = func(ctx context.Context) error {
-			<-ctx.Done()
-			return ctx.Err()
-		}
+		s.chainTipBatchEnvelopeSentinel.onRequest = stallEnvelopeRequest
 		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
 		require.Zero(t, s.calls)
 		_, imported := f.cfg.forkChoice.GetHeader(rootOf(t, f.full))
@@ -3489,10 +3526,7 @@ func TestForwardSyncGapPartBoundsSiblingFetch(t *testing.T) {
 		f, _, _ := newAnchorGateFixture(t)
 		f.sign(t, f.full)
 		s := f.serveGapDownload(t, f.empty)
-		s.chainTipBatchEnvelopeSentinel.onRequest = func(ctx context.Context) error {
-			<-ctx.Done()
-			return ctx.Err()
-		}
+		s.chainTipBatchEnvelopeSentinel.onRequest = stallEnvelopeRequest
 		start := time.Now()
 		require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
 		require.Positive(t, s.calls)

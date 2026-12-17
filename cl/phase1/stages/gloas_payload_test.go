@@ -1087,18 +1087,14 @@ func TestForwardSyncRecoversAnchorForPendingFullChild(t *testing.T) {
 // does not build on the anchor's payload needs no envelope, and one whose signature cannot be checked gets the short
 // fetch budget.
 func TestChainTipGapDownloadPartRecoversTheAnchorEnvelope(t *testing.T) {
-	for _, tc := range []struct {
-		name                       string
-		empty, signed, uncheckable bool
-		fetched, short, invalid    bool
-	}{
+	for _, tc := range []gapEnvelopeCase{
 		{name: "signed", signed: true, fetched: true},
 		{name: "unsigned", invalid: true},
-		{name: "signature not checkable", uncheckable: true, fetched: true, short: true},
+		{name: "signature not checkable", uncheckable: true, fetched: true},
 		{name: "child of an empty anchor payload", empty: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, store, _ := newAnchorGateFixture(t)
+			f, _, _ := newAnchorGateFixture(t)
 			f.cfg.caplinConfig.DisabledCheckpointSync = true
 			fork := f.full
 			if tc.empty {
@@ -1125,26 +1121,7 @@ func TestChainTipGapDownloadPartRecoversTheAnchorEnvelope(t *testing.T) {
 
 			download := chainTipGapPart(ctx, log.Root(), f.cfg)
 
-			if tc.invalid {
-				require.False(t, download)
-				require.Nil(t, f.cfg.chainTipGap)
-				require.Equal(t, fork.Block.Slot+4*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
-				require.Zero(t, f.sentinel.calls)
-				return
-			}
-			require.True(t, download)
-			require.Same(t, gap, f.cfg.chainTipGap)
-			if !tc.fetched {
-				require.Zero(t, f.sentinel.calls)
-				return
-			}
-			require.True(t, store.HasEnvelope(f.parentRoot))
-			require.Equal(t, 1, f.sentinel.calls)
-			if tc.short {
-				requireAllDeadlinesAtMost(t, f.sentinel.deadlines, uncheckedEnvelopeFetchBudget(f.cfg))
-			} else {
-				require.Greater(t, f.sentinel.deadlines[0], uncheckedEnvelopeFetchBudget(f.cfg))
-			}
+			f.requireGapDownload(t, gap, download, tc)
 		})
 	}
 }

@@ -214,6 +214,12 @@ func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) bool {
 		switch err := recoverForkParentEnvelope(ctx, cfg, gap.fork); {
 		case err == nil:
 			return true
+		case errors.Is(err, errForkParentEnvelopePending):
+			gap.pendingParts++
+			if gap.pendingParts >= chainTipGapPendingParts {
+				logger.Info("[Caplin] Forward sync: fork parent envelope still pending", "orphanSlot", gap.slot)
+				endChainTipGap(cfg, true)
+			}
 		case errors.Is(err, errUnexpectedProposerSignature):
 			logger.Info("[Caplin] Forward sync: the fork block of a chain-tip gap has an invalid proposer signature", "orphanSlot", gap.slot)
 			endChainTipGap(cfg, true)
@@ -228,6 +234,7 @@ func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) bool {
 		}
 		return false
 	}
+	gap.searchParts++
 	low, rest := gap.low, gap.rest
 	err := findChainTipGapForkPoint(ctx, cfg, gap)
 	switch {
@@ -237,6 +244,9 @@ func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) bool {
 		endChainTipGap(cfg, true)
 	case gap.fork != nil:
 		logger.Info("[Caplin] Forward sync: found the fork point of a chain-tip gap", "forkSlot", gap.fork.Block.Slot, "orphanSlot", gap.slot)
+	case gap.searchParts >= chainTipGapSearchParts:
+		logger.Info("[Caplin] Forward sync: fork point search limit reached", "orphanSlot", gap.slot)
+		endChainTipGap(cfg, true)
 	case gap.low == low && gap.rest == rest:
 		logger.Info("[Caplin] Forward sync: the fork point search of a chain-tip gap made no progress", "orphanSlot", gap.slot, "err", err)
 		endChainTipGap(cfg, false)
@@ -279,18 +289,16 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 	)
 	startSlot := forwardSyncStartSlot(cfg.forkChoice.HighestSeen(), finalizedSlot, cfg.forkChoice.AnchorSlot(), gap)
 	var flushErr error
+	minSlot := startSlot
 	if gap != nil {
+		// Keep the cursor below the first block, but exclude its known parent
+		// from overlapping requests that would require its envelope again.
+		minSlot = max(minSlot, gap.fork.Block.Slot)
 		defer func() {
 			finishChainTipGapPart(cfg, gap, startSlot, downloader.GetHighestProcessedSlot(), flushErr == nil, hadParentEnvelope)
 		}()
-	}
-
-	// Gap recovery checks the fork block first. A different anchor child in a
-	// downloaded batch can still need the envelope during import.
-	if gap == nil {
-		if err := ensureAnchorEnvelopeOnce(ctx, ctx, cfg, nil); err != nil {
-			logger.Warn("[Caplin] Failed to fetch anchor envelope (will retry)", "err", err)
-		}
+	} else if err := ensureAnchorEnvelopeOnce(ctx, ctx, cfg, nil); err != nil {
+		logger.Warn("[Caplin] Failed to fetch anchor envelope (will retry)", "err", err)
 	}
 
 	// Set HTTP fallback URL for when P2P blocks_by_range fails.
@@ -300,12 +308,6 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 
 	currentSlot.Store(startSlot)
 	downloader.SetHighestProcessedSlot(currentSlot.Load())
-	minSlot := startSlot
-	if gap != nil {
-		// Keep the cursor below the first block, but exclude its known parent
-		// from overlapping requests that would require its envelope again.
-		minSlot = max(minSlot, gap.fork.Block.Slot)
-	}
 	downloader.SetMinSlot(minSlot)
 	downloader.SetCurrentSlotSampler(cfg.ethClock.GetCurrentSlot)
 
