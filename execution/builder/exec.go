@@ -300,7 +300,7 @@ func getNextTransactions(
 		return allTxns, len(allTxns), nil
 	}
 
-	txns, err := filterBadTransactions(allTxns, cfg.chainConfig, executionAt+1, header, reader, retries, logger, stats)
+	txns, err := filterBadTransactions(allTxns, cfg.chainConfig, header, reader, retries, logger, stats)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -420,7 +420,6 @@ func (s *filtrationStats) logArgs() []any {
 func filterBadTransactions(
 	transactions []types.Transaction,
 	config *chain.Config,
-	blockNumber uint64,
 	header *types.Header,
 	reader state.StateReader,
 	retries nonceRetries,
@@ -428,6 +427,7 @@ func filterBadTransactions(
 	stats *filtrationStats,
 ) ([]types.Transaction, error) {
 	initialCnt := len(transactions)
+	isLondon := config.IsLondon(header.Number.Uint64())
 	var filtered []types.Transaction
 	// An earlier transaction in this batch may cost less than its maximum
 	// or be rejected. Defer transactions that fail a check based on the
@@ -505,7 +505,7 @@ func filterBadTransactions(
 			}
 		}
 
-		if config.IsLondon(blockNumber) {
+		if isLondon {
 			baseFee256 := header.BaseFee
 			var feeErr error
 			if isFrame {

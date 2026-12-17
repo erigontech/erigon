@@ -126,8 +126,9 @@ func TestFrameFilterAllowsSponsoredSender(t *testing.T) {
 				Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
 				Fees:   types.FrameFees{MaxFee: *uint256.NewInt(1)},
 			}
+			header := &types.Header{Number: *uint256.NewInt(1), BaseFee: uint256.NewInt(0)}
 			deferred := make(nonceRetries)
-			got, err := filterBadTransactions([]types.Transaction{tx}, chain.AllProtocolChanges, 1, &types.Header{BaseFee: uint256.NewInt(0)}, sim, deferred, log.New(), nil)
+			got, err := filterBadTransactions([]types.Transaction{tx}, chain.AllProtocolChanges, header, sim, deferred, log.New(), nil)
 			require.NoError(t, err)
 			require.Len(t, got, 1)
 			require.Empty(t, deferred)
@@ -158,7 +159,7 @@ func TestFrameFilterRejectsRetiredKey(t *testing.T) {
 	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, BaseFee: uint256.NewInt(0)}
 
 	got, err := filterBadTransactions([]types.Transaction{newTxnFrom(sender, 0, params.TxGas), frame},
-		chain.AllProtocolChanges, 1, header, st, make(nonceRetries), log.New(), nil)
+		chain.AllProtocolChanges, header, st, make(nonceRetries), log.New(), nil)
 	require.NoError(t, err)
 	require.Equal(t, []types.Transaction{frame}, got)
 }
@@ -188,7 +189,7 @@ func TestGetNextTransactionsFrameNonceRetry(t *testing.T) {
 			if test.wrapped {
 				tx = &types.FrameTxWrapper{FrameTransaction: frame}
 			}
-			header := &types.Header{GasLimit: 30_000_000, BaseFee: uint256.NewInt(2)}
+			header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, BaseFee: uint256.NewInt(2)}
 			cfg := BuilderExecCfg{
 				builderState: BuilderState{BuiltBlock: &exec.AssembledBlock{Header: header}},
 				chainConfig:  chain.AllProtocolChanges,
@@ -215,7 +216,7 @@ func TestFrameFilterBlobFeeBudget(t *testing.T) {
 	t.Parallel()
 	for _, shortfall := range []uint64{0, 1} {
 		t.Run(fmt.Sprint(shortfall), func(t *testing.T) {
-			header := &types.Header{Time: 1, BaseFee: uint256.NewInt(2), ExcessBlobGas: new(uint64)}
+			header := &types.Header{Number: *uint256.NewInt(1), Time: 1, BaseFee: uint256.NewInt(2), ExcessBlobGas: new(uint64)}
 			blobBaseFee, err := misc.GetBlobGasPrice(chain.AllProtocolChanges, *header.ExcessBlobGas, header.Time)
 			require.NoError(t, err)
 			frame := &types.FrameTransaction{
@@ -229,7 +230,7 @@ func TestFrameFilterBlobFeeBudget(t *testing.T) {
 			frame.Fees.MaxFee.SubUint64(&frame.Fees.MaxFee, shortfall)
 			frame.Fees.TipCap.AddUint64(&frame.Fees.MaxFee, 1)
 			sim := &frameFilterState{account: &accounts.Account{}}
-			got, err := filterBadTransactions([]types.Transaction{frame}, chain.AllProtocolChanges, 1, header, sim, make(nonceRetries), log.New(), nil)
+			got, err := filterBadTransactions([]types.Transaction{frame}, chain.AllProtocolChanges, header, sim, make(nonceRetries), log.New(), nil)
 			require.NoError(t, err)
 			if shortfall == 0 {
 				require.Equal(t, []types.Transaction{frame}, got)
@@ -268,7 +269,7 @@ func TestGetNextTransactionsFrameReleasesNonceGap(t *testing.T) {
 			if test.wrapped {
 				tx = &types.FrameTxWrapper{FrameTransaction: frame}
 			}
-			header := &types.Header{GasLimit: 30_000_000, BaseFee: uint256.NewInt(1)}
+			header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, BaseFee: uint256.NewInt(1)}
 			cfg := BuilderExecCfg{
 				builderState: BuilderState{BuiltBlock: &exec.AssembledBlock{Header: header}},
 				chainConfig:  chain.AllProtocolChanges,
@@ -346,7 +347,7 @@ func newTxnFrom(from accounts.Address, nonce, gas uint64) types.Transaction {
 }
 
 // pollTxns calls getNextTransactions a few times, the way execBlock polls until the build deadline.
-func pollTxns(t *testing.T, provider txnprovider.TxnProvider, st *accountsState, amount int) []types.Transaction {
+func pollTxns(t *testing.T, provider txnprovider.TxnProvider, st *accountsState) []types.Transaction {
 	t.Helper()
 	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, BaseFee: uint256.NewInt(1)}
 	cfg := BuilderExecCfg{
@@ -358,7 +359,7 @@ func pollTxns(t *testing.T, provider txnprovider.TxnProvider, st *accountsState,
 	deferred := make(nonceRetries)
 	var got []types.Transaction
 	for range 5 {
-		txns, _, err := getNextTransactions(context.Background(), cfg, protocol.GasUsed{}, amount, 0,
+		txns, _, err := getNextTransactions(context.Background(), cfg, protocol.GasUsed{}, txnBatchSize, 0,
 			yielded, deferred, st, log.New(), &filtrationStats{})
 		require.NoError(t, err)
 		got = append(got, txns...)
@@ -375,17 +376,16 @@ func pollTxns(t *testing.T, provider txnprovider.TxnProvider, st *accountsState,
 func TestGetNextTransactionsReachesExecutableTxnBehindNonceTooHighBatch(t *testing.T) {
 	t.Parallel()
 
-	const amount = 50
 	stuck := accounts.InternAddress(common.Address{0xa})
 	ready := accounts.InternAddress(common.Address{0xb})
 	var ordered []types.Transaction
-	for nonce := uint64(1); nonce <= amount; nonce++ {
+	for nonce := uint64(1); nonce <= txnBatchSize; nonce++ {
 		ordered = append(ordered, newTxnFrom(stuck, nonce, 21_000))
 	}
 	executable := newTxnFrom(ready, 0, 21_000)
 	ordered = append(ordered, executable)
 
-	got := pollTxns(t, &prioritisedProvider{ordered: ordered}, newFundedState(stuck, ready), amount)
+	got := pollTxns(t, &prioritisedProvider{ordered: ordered}, newFundedState(stuck, ready))
 
 	require.Len(t, got, 1)
 	require.Equal(t, executable.Hash(), got[0].Hash())
@@ -399,7 +399,7 @@ func TestGetNextTransactionsReconsidersNonceTooHighTxnAfterGapIsFilled(t *testin
 	second := newTxnFrom(sender, 1, params.TxGas)
 	provider := &prioritisedProvider{ordered: []types.Transaction{first, second}, withheld: first}
 
-	got := pollTxns(t, provider, newFundedState(sender), 50)
+	got := pollTxns(t, provider, newFundedState(sender))
 
 	require.Len(t, got, 2)
 	require.Equal(t, first.Hash(), got[0].Hash())
@@ -418,7 +418,7 @@ func TestGetNextTransactionsKeepsStaleAndFutureNoncesYielded(t *testing.T) {
 	gapped := newTxnFrom(sender, 3, params.TxGas)
 	provider := &prioritisedProvider{ordered: []types.Transaction{first, alternative, stale, gapped}}
 
-	got := pollTxns(t, provider, st, 50)
+	got := pollTxns(t, provider, st)
 
 	require.Equal(t, []types.Transaction{first}, got)
 	require.Equal(t, provider.ordered, provider.served)
@@ -499,7 +499,7 @@ func TestFilterBadTransactionsDefersNonceGapsAndPredictedFailures(t *testing.T) 
 	txns := []types.Transaction{tooHigh, accepted2, tooLow, noAccount, tooExpensive, accepted1, alternative, afterPredictedSpend}
 	var stats filtrationStats
 	deferred := make(nonceRetries)
-	filtered, err := filterBadTransactions(txns, chain.AllProtocolChanges, 1, header, st, deferred, log.New(), &stats)
+	filtered, err := filterBadTransactions(txns, chain.AllProtocolChanges, header, st, deferred, log.New(), &stats)
 
 	require.NoError(t, err)
 	require.Equal(t, []types.Transaction{accepted1, accepted2}, filtered)
@@ -516,7 +516,7 @@ func TestFilterBadTransactionsDefersNonceGapsAndPredictedFailures(t *testing.T) 
 func TestGetNextTransactionsWithoutTxnProviderYieldsNothing(t *testing.T) {
 	t.Parallel()
 
-	got := pollTxns(t, nil, newFundedState(), 50)
+	got := pollTxns(t, nil, newFundedState())
 
 	require.Empty(t, got)
 }
