@@ -31,7 +31,7 @@ type Config struct {
 	BaseFeeSubPoolLimit int
 	QueuedSubPoolLimit  int
 	MinFeeCap           uint64
-	AccountSlots        uint64 // Executable slots guaranteed per account. The pool caps frame transactions per proxy at max(1, AccountSlots).
+	AccountSlots        uint64 // Per-sender spam threshold for ordinary transactions from peers. The count includes frame transactions.
 	BlobSlots           uint64 // Total number of blobs (not txns) allowed per account
 	TotalBlobPoolLimit  uint64 // Total number of blobs (not txns) allowed within the txpool
 	PriceBump           uint64 // Price bump percentage to replace an already existing transaction
@@ -141,7 +141,6 @@ const (
 	BlobSlotsOverflow
 	BlobReplacementTypeMismatch
 	SkippedAfterKZGFailure // an earlier remote blob proof failed in this batch
-	FrameProxyLimit
 	FrameSignerLimit
 )
 
@@ -227,8 +226,6 @@ func (r DiscardReason) String() string {
 		return "EIP-7702 transaction with authority already reserved"
 	case InvalidFrame:
 		return "frame transaction failed validation"
-	case FrameProxyLimit:
-		return "frame proxy transaction limit reached"
 	case FrameValidationUnavailable:
 		return "frame transaction validation unavailable"
 	case FrameStateChanged:
