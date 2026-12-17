@@ -165,13 +165,13 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 			if stop {
 				break
 			}
-			retry, err := retries.releaseReady(yielded, acceptedState())
+			released, err := retries.releaseReady(yielded, acceptedState())
 			if err != nil {
 				return err
 			}
 			// The pool deducts gas and block space before execution. A BAL rejection
 			// can free room for another transaction even after a short batch.
-			if retry || ba.BALRejectedGas() != rejectedGasBefore {
+			if released || ba.BALRejectedGas() != rejectedGasBefore {
 				continue
 			}
 		}
@@ -332,7 +332,7 @@ func readyNonceCount(txns []deferredTxn, start uint64) uint64 {
 // A rejection can leave the nonce available for an alternative. A frame
 // that calls CREATE can advance the nonce past a waiting transaction.
 func (retries nonceRetries) releaseReady(yielded mapset.Set[[32]byte], reader state.StateReader) (bool, error) {
-	var retry bool
+	var released bool
 	for sender, txns := range retries {
 		account, err := reader.ReadAccountData(sender)
 		if err != nil {
@@ -342,16 +342,16 @@ func (retries nonceRetries) releaseReady(yielded mapset.Set[[32]byte], reader st
 		if account != nil {
 			nextNonce = account.Nonce
 		}
-		ready := readyNonceCount(txns, nextNonce)
+		readyCount := readyNonceCount(txns, nextNonce)
 		pending := txns[:0]
 		for _, txn := range txns {
-			if txn.nonce < nextNonce {
+			switch {
+			case txn.nonce < nextNonce:
 				continue
-			}
-			if txn.nonce-nextNonce < ready {
+			case txn.nonce-nextNonce < readyCount:
 				yielded.Remove(txn.hash)
-				retry = true
-			} else {
+				released = true
+			default:
 				pending = append(pending, txn)
 			}
 		}
@@ -362,7 +362,7 @@ func (retries nonceRetries) releaseReady(yielded mapset.Set[[32]byte], reader st
 			retries[sender] = pending
 		}
 	}
-	return retry, nil
+	return released, nil
 }
 
 // filtrationStats accumulates txpool-filtration outcomes across all batches of a
@@ -403,14 +403,23 @@ func (s *filtrationStats) logArgs() []any {
 	return args
 }
 
-func filterBadTransactions(transactions []types.Transaction, config *chain.Config, blockNumber uint64, header *types.Header, reader state.StateReader, retries nonceRetries, logger log.Logger, stats *filtrationStats) ([]types.Transaction, error) {
+func filterBadTransactions(
+	transactions []types.Transaction,
+	config *chain.Config,
+	blockNumber uint64,
+	header *types.Header,
+	reader state.StateReader,
+	retries nonceRetries,
+	logger log.Logger,
+	stats *filtrationStats,
+) ([]types.Transaction, error) {
 	initialCnt := len(transactions)
 	var filtered []types.Transaction
 	// An earlier transaction in this batch may cost less than its maximum
 	// or be rejected. Defer transactions that fail a check based on the
 	// predicted nonce or balance. releaseReady checks only nonces. The filter
 	// rechecks balances when the pool offers the transactions again.
-	senders := make(map[accounts.Address]accounts.Account)
+	predictedAccounts := make(map[accounts.Address]accounts.Account)
 
 	missedTxs := 0
 	badChainId := 0
@@ -435,7 +444,7 @@ func filterBadTransactions(transactions []types.Transaction, config *chain.Confi
 			noSenderCnt++
 			continue
 		}
-		account, predicted := senders[senderAddress]
+		account, predicted := predictedAccounts[senderAddress]
 		if !predicted {
 			current, err := reader.ReadAccountData(senderAddress)
 			if err != nil {
@@ -449,7 +458,8 @@ func filterBadTransactions(transactions []types.Transaction, config *chain.Confi
 				account = *current
 			}
 		}
-		if account.Nonce > transaction.GetNonce() {
+		nonce := transaction.GetNonce()
+		if nonce < account.Nonce {
 			if predicted {
 				retries.add(transaction)
 			} else {
@@ -457,7 +467,7 @@ func filterBadTransactions(transactions []types.Transaction, config *chain.Confi
 			}
 			continue
 		}
-		if account.Nonce < transaction.GetNonce() {
+		if nonce > account.Nonce {
 			missedTxs++
 			transactions = append(transactions, transaction)
 			continue
@@ -527,7 +537,7 @@ func filterBadTransactions(transactions []types.Transaction, config *chain.Confi
 			account.Balance.Sub(&account.Balance, want)
 		}
 		account.Nonce++
-		senders[senderAddress] = account
+		predictedAccounts[senderAddress] = account
 		filtered = append(filtered, transaction)
 	}
 	for _, txn := range transactions {

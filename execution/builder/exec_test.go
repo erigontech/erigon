@@ -214,14 +214,17 @@ func TestFrameFilterBlobFeeBudget(t *testing.T) {
 
 func TestGetNextTransactionsFrameReleasesNonceGap(t *testing.T) {
 	t.Parallel()
+	// CREATE can advance the account past the waiting nonce.
 	for _, test := range []struct {
-		name      string
-		wrapped   bool
-		postNonce uint64
+		name        string
+		wrapped     bool
+		postNonce   uint64
+		wantRetry   bool
+		wantPending bool
 	}{
-		{name: "account nonce", postNonce: 1},
+		{name: "account nonce", postNonce: 1, wantRetry: true},
 		{name: "account nonce with create", postNonce: 2},
-		{name: "rejected frame"},
+		{name: "rejected frame", postNonce: 0, wantPending: true},
 		{name: "wrapped frame with create", wrapped: true, postNonce: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -254,12 +257,11 @@ func TestGetNextTransactionsFrameReleasesNonceGap(t *testing.T) {
 			require.Equal(t, []types.Transaction{tx}, got)
 			require.True(t, yielded.Contains(gapped.Hash()), "selection alone must not release the successor")
 			st.accounts[sender].Nonce = test.postNonce
-			retry, err := deferred.releaseReady(yielded, st)
+			released, err := deferred.releaseReady(yielded, st)
 			require.NoError(t, err)
-			// CREATE can advance the account past the waiting nonce.
-			require.Equal(t, test.postNonce == gapped.GetNonce(), retry)
-			require.Equal(t, test.postNonce != gapped.GetNonce(), yielded.Contains(gapped.Hash()))
-			require.Equal(t, test.postNonce < gapped.GetNonce(), len(deferred[sender]) != 0)
+			require.Equal(t, test.wantRetry, released)
+			require.Equal(t, !test.wantRetry, yielded.Contains(gapped.Hash()))
+			require.Equal(t, test.wantPending, len(deferred[sender]) != 0)
 		})
 	}
 }
@@ -413,9 +415,9 @@ func TestNonceRetriesReleaseConsecutiveNonces(t *testing.T) {
 		yielded.Add(txn.Hash())
 	}
 
-	retry, err := retries.releaseReady(yielded, st)
+	released, err := retries.releaseReady(yielded, st)
 	require.NoError(t, err)
-	require.True(t, retry)
+	require.True(t, released)
 	require.ElementsMatch(t, [][32]byte{stale.Hash(), gapped.Hash()}, yielded.ToSlice())
 	require.Equal(t, []deferredTxn{{hash: gapped.Hash(), nonce: 4}}, retries[sender])
 }
@@ -433,16 +435,16 @@ func TestNonceRetriesReleaseOneBatchAtATime(t *testing.T) {
 		yielded.Add(txn.Hash())
 	}
 
-	retry, err := retries.releaseReady(yielded, st)
+	released, err := retries.releaseReady(yielded, st)
 	require.NoError(t, err)
-	require.True(t, retry)
+	require.True(t, released)
 	require.Equal(t, 1, yielded.Cardinality())
 	require.True(t, yielded.ContainsOne(newTxnFrom(sender, txnBatchSize, params.TxGas).Hash()))
 
 	st.accounts[sender].Nonce = txnBatchSize
-	retry, err = retries.releaseReady(yielded, st)
+	released, err = retries.releaseReady(yielded, st)
 	require.NoError(t, err)
-	require.True(t, retry)
+	require.True(t, released)
 	require.True(t, yielded.IsEmpty())
 	require.Empty(t, retries)
 }

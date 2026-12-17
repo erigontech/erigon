@@ -1421,8 +1421,8 @@ func TestAssembleBlockRetriesAfterReplacement(t *testing.T) {
 			sign := func(nonce uint64, to common.Address, gas, price uint64) types.Transaction {
 				return types.MustSignNewTx(key, *signer, types.NewTransaction(nonce, to, new(uint256.Int), gas, uint256.NewInt(price), nil))
 			}
-			first := sign(0, common.Address{1}, 2_000_000, 3*common.GWei)
-			original := sign(1, common.Address{2}, 9_500_000, 3*common.GWei)
+			firstCall := sign(0, common.Address{1}, 2_000_000, 3*common.GWei)
+			rejectedCall := sign(1, common.Address{2}, 9_500_000, 3*common.GWei)
 			successor := sign(2, common.Address{3}, 1_000_000, 2*common.GWei)
 			replacement := sign(1, common.Address{4}, params.TxGas, 4*common.GWei)
 
@@ -1436,22 +1436,22 @@ func TestAssembleBlockRetriesAfterReplacement(t *testing.T) {
 				waitForProvidedTxnCount(t, provider.txnCounts, len(txns))
 				waitForProvidedTxnCount(t, provider.txnCounts, 0)
 			}
-			firstInPool := first
+			firstInPool := firstCall
 			if tc.replaceFirstInPool {
-				submitBatch(first)
+				submitBatch(firstCall)
 				// The block already includes the first call. The pool reserves
 				// less for its replacement, so it can offer a successor that
 				// looks unaffordable to the builder.
 				firstInPool = sign(0, common.Address{5}, params.TxGas, 4*common.GWei)
 			}
-			submitBatch(firstInPool, original, successor)
+			submitBatch(firstInPool, rejectedCall, successor)
 			submitBatch(replacement)
 
 			block, err := m.GetAssembledBlock(ctx, id)
 			require.NoError(t, err)
 			txns := block.Transactions()
 			require.Len(t, txns, 3)
-			require.Equal(t, first.Hash(), txns[0].Hash())
+			require.Equal(t, firstCall.Hash(), txns[0].Hash())
 			require.Equal(t, replacement.Hash(), txns[1].Hash())
 			require.Equal(t, successor.Hash(), txns[2].Hash())
 			require.NoError(t, m.InsertValidateAndUfc1By1(ctx, []*types.Block{block}))
