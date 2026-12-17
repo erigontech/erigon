@@ -138,6 +138,9 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	}
 
 	// Versioning
+	if minVersion := r.cfg.GetCurrentStateVersion(slot / r.cfg.SlotsPerEpoch); slotData.Version < minVersion {
+		return nil, fmt.Errorf("%w: slot %d has slot data of version %s, want %s", state_accessors.ErrHistoryRebuildRequired, slot, slotData.Version, minVersion)
+	}
 	ret.SetVersion(slotData.Version)
 	ret.SetGenesisTime(r.genesisState.GenesisTime())
 	ret.SetGenesisValidatorsRoot(r.genesisState.GenesisValidatorsRoot())

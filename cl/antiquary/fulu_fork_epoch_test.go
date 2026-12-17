@@ -17,6 +17,7 @@
 package antiquary
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -101,6 +102,18 @@ func TestHistoricalStateInFirstFuluEpoch(t *testing.T) {
 		gotRoot, err := got.HashSSZ()
 		require.NoError(t, err)
 		require.Equal(t, wantRoot, gotRoot)
+
+		// The epoch row may have the Electra layout, but a Fulu slot must have a Fulu slot row.
+		slotKey := base_encoding.Encode64ToBytes4(last.Block.Slot)
+		slotRow, err := tx.GetOne(kv.SlotData, slotKey)
+		require.NoError(t, err)
+		staleRow := bytes.Clone(slotRow)
+		slotRow = bytes.Clone(slotRow)
+		staleRow[0] = byte(clparams.ElectraVersion)
+		require.NoError(t, tx.Put(kv.SlotData, slotKey, staleRow))
+		_, err = historical.ReadHistoricalState(ctx, tx, last.Block.Slot)
+		require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+		require.NoError(t, tx.Put(kv.SlotData, slotKey, slotRow))
 
 		// Without a seed mix the lookahead must not be derived.
 		require.NoError(t, tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4(forkSlot-cfg.SlotsPerEpoch)))
