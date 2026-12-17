@@ -792,21 +792,33 @@ func TestMempoolWarmupSenderChainsRejectedTx(t *testing.T) {
 func TestMempoolWarmupFrameJoinsSenderChain(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = common.NewUint64(0)
-	from := common.Address{17: 3}
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	claim := types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: from.Hash()}
 	frame := &types.FrameTransaction{
 		ChainID: *config.ChainID, Nonce: 1, SenderAddress: from,
 		Frames: []types.Frame{
+			claim.ProofFrame(make([]byte, crypto.SignatureLength), 3_100),
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000, State: params.StateGasPerStorageSet}},
 			{Mode: types.FrameSender, Target: &mempoolWarmupTo, Limits: mdgas.MdGas{Execution: 100_000, State: params.StateGasPerStorageSet}, Data: []byte{1, 2}},
 		},
 		Fees: types.FrameFees{MaxFee: uint256.Int{1_000_000}, TipCap: uint256.Int{1}},
 	}
+	hash := frame.SigningHash(nil)
+	sig, err := crypto.Sign(hash[:], key)
+	require.NoError(t, err)
+	witness := frame.Frames[0].Data[types.FrameProofHeaderSize:]
+	witness[0] = sig[crypto.RecoveryIDOffset]
+	copy(witness[1:], sig[:crypto.RecoveryIDOffset])
 	require.NoError(t, frame.Validate())
-	ordinary := warmupCall(2, mempoolWarmupTo)
-	ordinary.SetSender(accounts.InternAddress(from))
+	next := warmupCall(2, mempoolWarmupTo)
+	next.SetSender(accounts.InternAddress(from))
 	db, child := newWarmupNonceState(t, from, dependentSlotCode())
-	_, output := warmSenderBatches(t, db, config, child, types.Transactions{ordinary, frame})
-	require.Contains(t, output, "txs=2 chains=1 chainedTxs=2 ", "a frame uses its sender's account nonce")
+	view, output := warmSenderBatches(t, db, config, child, types.Transactions{next, frame})
+	_, dependent := view.Get(kv.StorageDomain, warmupSlotKey(2))
+	require.True(t, dependent, "the sender's next transaction must read the frame's write")
+	require.Contains(t, output, "txs=2 chains=1 chainedTxs=2 ")
 }
 
 func TestMempoolWarmupSenderChainBranchBudget(t *testing.T) {
