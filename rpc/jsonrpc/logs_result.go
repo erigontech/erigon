@@ -19,6 +19,7 @@ package jsonrpc
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/types"
@@ -58,6 +59,8 @@ type headBlockLogs struct {
 	num     uint64
 	logs    types.Logs
 	encoded [][]byte
+	// byAddress lists the positions in logs of the logs of each address, in block order.
+	byAddress map[common.Address][]int
 	// tooMany marks a block with more logs than rpc.logs.maxresults: its logs are not kept, and
 	// queries on it read the block with their own filter.
 	tooMany bool
@@ -65,25 +68,54 @@ type headBlockLogs struct {
 
 func newHeadBlockLogs(hash common.Hash, num uint64, logs types.Logs) (*headBlockLogs, error) {
 	encoded := make([][]byte, len(logs))
+	byAddress := make(map[common.Address][]int)
 	for i, l := range logs {
 		e, err := jsonstream.Marshal(types.Logs{l})
 		if err != nil {
 			return nil, err
 		}
 		encoded[i] = e[1 : len(e)-1]
+		byAddress[l.Address] = append(byAddress[l.Address], i)
 	}
-	return &headBlockLogs{hash: hash, num: num, logs: logs, encoded: encoded}, nil
+	return &headBlockLogs{hash: hash, num: num, logs: logs, encoded: encoded, byAddress: byAddress}, nil
 }
 
-// filter returns the logs matching f, in block order, with their JSON.
-func (h *headBlockLogs) filter(f *types.LogFilter) LogsResult {
-	matched := h.logs.FilterWith(f, 0)
+// filter returns the logs matching addrs and f, in block order, with their JSON. f must be built
+// from addrs: only the logs of addrs are checked against it.
+func (h *headBlockLogs) filter(addrs []common.Address, f *types.LogFilter) LogsResult {
+	positions := h.positions(addrs)
+	candidates := make(types.Logs, len(positions))
+	for k, i := range positions {
+		candidates[k] = h.logs[i]
+	}
+	matched := candidates.FilterWith(f, 0)
 	res := LogsResult{Logs: matched, encoded: make([][]byte, 0, len(matched))}
-	for i, j := 0, 0; j < len(matched); i++ {
-		if h.logs[i] == matched[j] {
-			res.encoded = append(res.encoded, h.encoded[i])
+	for k, j := 0, 0; j < len(matched); k++ {
+		if candidates[k] == matched[j] {
+			res.encoded = append(res.encoded, h.encoded[positions[k]])
 			j++
 		}
 	}
 	return res
+}
+
+// positions returns the positions of the logs of addrs in block order, or of every log when addrs
+// is empty.
+func (h *headBlockLogs) positions(addrs []common.Address) []int {
+	if len(addrs) == 0 {
+		all := make([]int, len(h.logs))
+		for i := range all {
+			all[i] = i
+		}
+		return all
+	}
+	if len(addrs) == 1 {
+		return h.byAddress[addrs[0]]
+	}
+	var positions []int
+	for _, a := range addrs {
+		positions = append(positions, h.byAddress[a]...)
+	}
+	slices.Sort(positions)
+	return slices.Compact(positions)
 }

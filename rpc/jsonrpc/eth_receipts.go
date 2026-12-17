@@ -293,7 +293,7 @@ func (api *APIImpl) headLogsResult(ctx context.Context, tx kv.TemporalTx, blockN
 		return LogsResult{Logs: logs}, err
 	}
 	// A cached block has at most rpc.logs.maxresults logs, so its matches are within the cap.
-	return head.filter(types.NewLogFilter(crit.Addresses, crit.Topics)), nil
+	return head.filter(crit.Addresses, types.NewLogFilter(crit.Addresses, crit.Topics)), nil
 }
 
 // loadHeadLogs returns the cached logs of the head block, filling the cache once for all the
