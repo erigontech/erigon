@@ -33,7 +33,7 @@ func consumerRetention(pruneMode prune.Mode, cc *chain.Config) flow.Wanted {
 	if !pruneMode.Initialised || (!pruneMode.History.Enabled() && !pruneMode.Blocks.Enabled()) {
 		return nil
 	}
-	return func(e *snapshot.FileEntry, offeredTip uint64) bool {
-		return snapshotsync.NewPruneKeeper(pruneMode, cc, offeredTip).Keeps(e.Name)
+	return func(e *snapshot.FileEntry, offer flow.Offer) bool {
+		return snapshotsync.NewPruneKeeper(pruneMode, cc, offer.BlockTip, offer.FrontierStep).Keeps(e.Name)
 	}
 }

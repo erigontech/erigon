@@ -31,7 +31,7 @@ func TestWantedScopesRequestsNotTheOffer(t *testing.T) {
 	bus := newBusForTest()
 	o := NewWithStorage(bus, &recordingStorage{inv: snapshot.NewInventory()}, logger())
 	wanted := map[string]bool{"v1.0-accounts.2048-4096.kv": true, "v1.0-000500-001000-headers.seg": true, "salt-state.txt": true}
-	require.NoError(t, o.SetWanted(func(e *snapshot.FileEntry, _ uint64) bool { return wanted[e.Name] }))
+	require.NoError(t, o.SetWanted(func(e *snapshot.FileEntry, _ Offer) bool { return wanted[e.Name] }))
 	require.NoError(t, o.Start(context.Background()))
 	t.Cleanup(func() { _ = o.Close() })
 
@@ -68,7 +68,7 @@ func TestWantedHoldsThroughTheOfferedRecompute(t *testing.T) {
 	bus := newBusForTest()
 	o := NewWithStorage(bus, &recordingStorage{inv: snapshot.NewInventory()}, logger())
 	o.SetOfferedDebounce(time.Millisecond)
-	require.NoError(t, o.SetWanted(func(e *snapshot.FileEntry, _ uint64) bool { return e.Name == "v1.0-accounts.2048-4096.kv" }))
+	require.NoError(t, o.SetWanted(func(e *snapshot.FileEntry, _ Offer) bool { return e.Name == "v1.0-accounts.2048-4096.kv" }))
 	require.NoError(t, o.Start(context.Background()))
 	t.Cleanup(func() { _ = o.Close() })
 
@@ -111,7 +111,7 @@ func TestWantedIsFixedAtStart(t *testing.T) {
 	o := NewWithStorage(newBusForTest(), &recordingStorage{inv: snapshot.NewInventory()}, logger())
 	require.NoError(t, o.Start(context.Background()))
 	t.Cleanup(func() { _ = o.Close() })
-	require.Error(t, o.SetWanted(func(*snapshot.FileEntry, uint64) bool { return true }))
+	require.Error(t, o.SetWanted(func(*snapshot.FileEntry, Offer) bool { return true }))
 }
 
 // A consumer's block window is placed against a tip, and before it syncs the
@@ -149,10 +149,10 @@ func TestWantedIsGivenTheOfferedTip(t *testing.T) {
 				tips  []uint64
 				names []string
 			)
-			require.NoError(t, o.SetWanted(func(e *snapshot.FileEntry, offeredTip uint64) bool {
+			require.NoError(t, o.SetWanted(func(e *snapshot.FileEntry, offer Offer) bool {
 				mu.Lock()
 				defer mu.Unlock()
-				tips = append(tips, offeredTip)
+				tips = append(tips, offer.BlockTip)
 				names = append(names, e.Name)
 				return true
 			}))

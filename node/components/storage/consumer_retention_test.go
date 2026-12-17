@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/db/kv/prune"
+	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
@@ -36,7 +37,7 @@ func TestConsumerRetentionRefusesAnOfferItCannotRead(t *testing.T) {
 	require.NotNil(t, wanted, "a bounded policy has to narrow the fetch")
 
 	keeps := func(name string) bool {
-		return wanted(&snapshot.FileEntry{Name: name}, offeredTip)
+		return wanted(&snapshot.FileEntry{Name: name}, flow.Offer{BlockTip: offeredTip})
 	}
 
 	require.True(t, keeps("domain/v1.0-accounts.0-1024.kv"))
@@ -53,4 +54,25 @@ func TestConsumerRetentionIsAbsentForAnArchive(t *testing.T) {
 
 	require.Nil(t, consumerRetention(prune.ArchiveMode, nil))
 	require.Nil(t, consumerRetention(prune.Mode{}, nil))
+}
+
+// The bootstrap filter and the running consumer ask one question, so they must
+// read one answer. A node taking this offer resumes inside the block its state
+// ends in and replays that block from the step below the frontier.
+func TestConsumerRetentionKeepsTheStepItWouldResumeFrom(t *testing.T) {
+	t.Parallel()
+
+	wanted := consumerRetention(prune.MinimalMode, nil)
+	require.NotNil(t, wanted)
+
+	offer := flow.Offer{BlockTip: 4_000_000, FrontierStep: 407}
+	keeps := func(name string) bool {
+		return wanted(&snapshot.FileEntry{Name: name}, offer)
+	}
+
+	require.True(t, keeps("history/v2.1-accounts.406-407.v"),
+		"the resumed block replays from this step")
+	require.True(t, keeps("idx/v3.0-storage.406-407.ef"))
+	require.False(t, keeps("history/v2.1-accounts.400-404.v"),
+		"nothing replays from below the frontier")
 }

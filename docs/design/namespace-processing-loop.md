@@ -431,6 +431,38 @@ Discarding is always sound; retaining never is. The boundary is snapped
 backward, and the discarded remainder is then obtained through the loop like any
 other missing range.
 
+### A start is a resume
+
+A node that starts with an empty database resumes at the frontier of what it
+holds, which is the question a start after an unwind asks: **can execution
+replay from here?** There is no bootstrap-specific recovery path, for the same
+reason there is no unwind-specific one.
+
+Replaying reads the state history, not only the blocks. The frontier is a step
+boundary and a block is far shorter than a step, so the block the frontier lands
+in always begins in the step immediately below it, and the history of that one
+step is the whole requirement. It is derivable from the offer alone — no head,
+no bodies, no local state — so a node choosing what to fetch can name it before
+it holds anything.
+
+A resume therefore puts that range in the plan like any other range the node
+does not hold. What differs between the two starts is only the conditions: at a
+start the step is in the archive and the plan fetches it, while after an unwind
+that found nothing able to supply it the plan faults and §6 applies.
+
+This is not an exception to the retention frontier. A span is fetched when it
+**reaches above** the frontier rather than when it starts above it, so the
+frontier of a node that resumes sits one step below the state it resumes at,
+and the file straddling it is fetched by the ordinary rule. Placing that
+frontier at the state frontier instead is the defect: it is the level's first
+record read as the level.
+
+What a node keeps is consequently not a second policy. A download filter that
+decides for itself which history a prune mode wants places that frontier
+itself, gets it one step high, and refuses the step the resume reads — a
+refusal that saves one step of history and costs the whole node, since a node
+that cannot replay its first block cannot start at all.
+
 ## 6. Optional data that cannot be reproduced
 
 When an optional namespace cannot be produced over the invalidated range and

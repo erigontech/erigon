@@ -17,8 +17,10 @@
 package snapshotsync
 
 import (
+	"slices"
 	"strings"
 
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -31,11 +33,12 @@ import (
 // against — a head-anchored horizon collapses to "keep everything" there, which
 // is what used to make a minimal node pull the whole archive.
 func FilterPreverifiedByPruneMode(items snapcfg.PreverifiedItems, cc *chain.Config, pruneMode prune.Mode) snapcfg.PreverifiedItems {
-	var blockTip uint64
-	if pruneMode.Initialised && pruneMode.Blocks.Enabled() {
-		blockTip = DeriveManifestTips(items).BlockTip
+	var blockTip, frontierStep uint64
+	if pruneMode.Initialised && (pruneMode.Blocks.Enabled() || pruneMode.History.Enabled()) {
+		tips := DeriveManifestTips(items)
+		blockTip, frontierStep = tips.BlockTip, tips.StateTipStep
 	}
-	keeper := NewPruneKeeper(pruneMode, cc, blockTip)
+	keeper := NewPruneKeeper(pruneMode, cc, blockTip, frontierStep)
 	out := make(snapcfg.PreverifiedItems, 0, len(items))
 	for _, p := range items {
 		if keeper.Keeps(p.Name) {
@@ -125,28 +128,61 @@ func filterPreverifiedByLocalTip(items snapcfg.PreverifiedItems, localTip uint64
 // same question, so they read the same answer: what a node keeps is its own
 // policy and not a property of the path that happens to be asking.
 //
-// The history axis is all or nothing, and so subsumes commitment and receipt
-// history, which SyncSnapshots' running-node filter prunes by their own windows
-// instead. Placing those windows needs frozen bodies on disk to turn a block
-// boundary into a step, which a node choosing what to fetch does not have. A
-// node that keeps commitment history therefore refuses an offered copy and
-// rebuilds it by executing: slower, never wrong.
+// The history axis is otherwise all or nothing, and so subsumes commitment and
+// receipt history, which SyncSnapshots' running-node filter prunes by their own
+// windows instead. Placing those windows needs frozen bodies on disk to turn a
+// block boundary into a step, which a node choosing what to fetch does not
+// have. A node that keeps commitment history therefore refuses an offered copy
+// and rebuilds it by executing: slower, never wrong.
+//
+// A node that resumes reads the step below the state it resumes at, so its
+// frontier for those domains sits one step lower. The offer supplies the tip
+// and the node still supplies the window: where its own first read starts is
+// not the publisher's retention. See the spec's "a start is a resume".
 type PruneKeeper struct {
 	cc           *chain.Config
 	mode         prune.Mode
 	blockHorizon uint64
+	// frontierStep is the step the offered state ends at, which is where a node
+	// taking the offer resumes.
+	frontierStep uint64
 }
 
 // NewPruneKeeper fixes the policy against a chain tip. blockTip is the highest
-// block the offer reaches, which is the only tip a node has before it syncs; 0
-// leaves the block window unapplied, because an unplaced window that refused
-// would starve the node rather than save it anything.
-func NewPruneKeeper(mode prune.Mode, cc *chain.Config, blockTip uint64) PruneKeeper {
-	k := PruneKeeper{cc: cc, mode: mode}
+// block the offer reaches and frontierStep the step its state ends at, which
+// are the only tips a node has before it syncs; 0 leaves that window
+// unapplied, because an unplaced window that refused would starve the node
+// rather than save it anything.
+func NewPruneKeeper(mode prune.Mode, cc *chain.Config, blockTip, frontierStep uint64) PruneKeeper {
+	k := PruneKeeper{cc: cc, mode: mode, frontierStep: frontierStep}
 	if mode.Initialised && mode.Blocks.Enabled() && blockTip > 0 {
 		k.blockHorizon = mode.Blocks.PruneTo(blockTip)
 	}
 	return k
+}
+
+// resumeReadDomains are the domains a replay of the resumed block reads.
+// execution/state.StateHistoryDomains is the authority; a db-layer package
+// cannot reach it without inverting the dependency.
+var resumeReadDomains = []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain}
+
+// resumeReachesAbove reports whether a state-history file reaches above the
+// read frontier of a node resuming at frontierStep. Replaying the block the
+// state ends inside reads the step below that point, so the frontier these
+// files are measured against sits one step lower and the file straddling it is
+// kept by the ordinary rule rather than by an exception to it.
+func (k PruneKeeper) resumeReachesAbove(name string) bool {
+	if k.frontierStep == 0 {
+		return false
+	}
+	resumeFrontier := k.frontierStep - 1
+	info, isStateFile, ok := snaptype.ParseFileName("", name)
+	if !ok || !isStateFile || info.To <= resumeFrontier {
+		return false
+	}
+	return slices.ContainsFunc(resumeReadDomains, func(d kv.Domain) bool {
+		return d.String() == info.TypeString
+	})
 }
 
 // Keeps reports whether a node under this policy downloads name.
@@ -155,8 +191,11 @@ func (k PruneKeeper) Keeps(name string) bool {
 		return true
 	}
 	historyEnabled := k.mode.History.Enabled()
-	if historyEnabled && (isStateHistory(name) || isCLData(name)) {
+	if historyEnabled && isCLData(name) {
 		return false
+	}
+	if historyEnabled && isStateHistory(name) {
+		return k.resumeReachesAbove(name)
 	}
 	if strings.Contains(name, "transactions") &&
 		k.mode.Blocks == prune.KeepPostMergeBlocksPruneMode &&

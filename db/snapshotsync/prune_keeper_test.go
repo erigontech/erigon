@@ -31,7 +31,7 @@ func TestPruneKeeperRefusesWhatTheNodeWillNeverRead(t *testing.T) {
 	t.Parallel()
 
 	const offeredTip = 4_000_000
-	minimal := NewPruneKeeper(prune.MinimalMode, nil, offeredTip)
+	minimal := NewPruneKeeper(prune.MinimalMode, nil, offeredTip, 0)
 
 	require.True(t, minimal.Keeps("domain/v1.0-accounts.0-1024.kv"),
 		"state itself is what a minimal node runs on")
@@ -65,8 +65,8 @@ func TestPruneKeeperKeepsEverythingWithoutABoundedPolicy(t *testing.T) {
 		"v1.0-000000-000500-transactions.seg",
 	}
 	for _, k := range []PruneKeeper{
-		NewPruneKeeper(prune.ArchiveMode, nil, 4_000_000),
-		NewPruneKeeper(prune.Mode{}, nil, 4_000_000),
+		NewPruneKeeper(prune.ArchiveMode, nil, 4_000_000, 0),
+		NewPruneKeeper(prune.Mode{}, nil, 4_000_000, 0),
 	} {
 		for _, name := range names {
 			require.True(t, k.Keeps(name), "%s under %s", name, k.mode.String())
@@ -76,11 +76,12 @@ func TestPruneKeeperKeepsEverythingWithoutABoundedPolicy(t *testing.T) {
 
 // A policy with no tip to measure against cannot place the block window, and
 // must not guess: an unplaced window keeps the blocks rather than refusing
-// them. History needs no tip — it is all or nothing.
+// them. History goes the other way, because an offer naming no state frontier
+// is one a node cannot resume from, so there is no replay to starve.
 func TestPruneKeeperWithoutATipKeepsBlocksAndStillRefusesHistory(t *testing.T) {
 	t.Parallel()
 
-	k := NewPruneKeeper(prune.MinimalMode, nil, 0)
+	k := NewPruneKeeper(prune.MinimalMode, nil, 0, 0)
 	require.True(t, k.Keeps("v1.0-000000-000500-bodies.seg"))
 	require.False(t, k.Keeps("history/v1.0-accountsHistory.0-1024.v"))
 }
@@ -93,7 +94,7 @@ func TestPruneKeeperWithoutATipKeepsBlocksAndStillRefusesHistory(t *testing.T) {
 func TestPruneKeeperDecidesOneFileTheSameUnderEitherSpelling(t *testing.T) {
 	t.Parallel()
 
-	minimal := NewPruneKeeper(prune.MinimalMode, nil, 4_000_000)
+	minimal := NewPruneKeeper(prune.MinimalMode, nil, 4_000_000, 0)
 
 	for _, spelling := range [][2]string{
 		{"history/v2.1-accounts.399-400.v", "v2.1-accounts.399-400.v"},
@@ -114,7 +115,7 @@ func TestPruneKeeperDecidesOneFileTheSameUnderEitherSpelling(t *testing.T) {
 func TestPruneKeeperRefusesAContiguousHistoryRunWhole(t *testing.T) {
 	t.Parallel()
 
-	minimal := NewPruneKeeper(prune.MinimalMode, nil, 4_000_000)
+	minimal := NewPruneKeeper(prune.MinimalMode, nil, 4_000_000, 0)
 
 	for _, name := range []string{
 		"v2.1-accounts.397-398.v",

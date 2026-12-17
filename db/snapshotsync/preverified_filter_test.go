@@ -454,3 +454,56 @@ func TestFilterPreverifiedByLocalTip_NonBlockPassThrough(t *testing.T) {
 	got := filterPreverifiedByLocalTip(items, 3_047_999)
 	require.Equal(t, items, got, "non-block entries must pass through")
 }
+
+// A node that starts with an empty database resumes inside the block its state
+// files end in, and replays that block from the state history of the step below
+// the frontier. Refusing that one step saves 19MB and costs the node its start.
+func TestMinimalKeepsTheHistoryItsFirstBlockReplaysFrom(t *testing.T) {
+	t.Parallel()
+
+	mergeHeight := uint64(15_000_000)
+	cc := &chain.Config{MergeHeight: &mergeHeight}
+
+	items := snapcfg.PreverifiedItems{
+		// Values end at step 407, so commitment puts the frontier there.
+		preverified.Item{Name: "domain/v2.0-commitment.406-407.kv", Hash: "0001"},
+		preverified.Item{Name: "domain/v2.1-accounts.406-407.kv", Hash: "0002"},
+		// The step below the frontier, for the domains the guard reads.
+		preverified.Item{Name: "history/v2.1-accounts.406-407.v", Hash: "0003"},
+		preverified.Item{Name: "history/v2.0-storage.406-407.v", Hash: "0004"},
+		preverified.Item{Name: "history/v2.1-code.406-407.v", Hash: "0005"},
+		preverified.Item{Name: "idx/v3.1-accounts.406-407.ef", Hash: "0006"},
+		preverified.Item{Name: "idx/v3.0-storage.406-407.ef", Hash: "0007"},
+		preverified.Item{Name: "idx/v3.1-code.406-407.ef", Hash: "0008"},
+		// Below the frontier: nothing replays from these.
+		preverified.Item{Name: "history/v2.1-accounts.400-404.v", Hash: "0009"},
+		preverified.Item{Name: "idx/v3.1-accounts.400-404.ef", Hash: "000a"},
+		// At the frontier but not read by the resume.
+		preverified.Item{Name: "history/v2.1-rcache.406-407.v", Hash: "000b"},
+		preverified.Item{Name: "idx/v3.1-commitment.406-407.ef", Hash: "000c"},
+	}
+
+	got := namesOf(FilterPreverifiedByPruneMode(items, cc, prune.MinimalMode))
+
+	for _, want := range []string{
+		"history/v2.1-accounts.406-407.v",
+		"history/v2.0-storage.406-407.v",
+		"history/v2.1-code.406-407.v",
+		"idx/v3.1-accounts.406-407.ef",
+		"idx/v3.0-storage.406-407.ef",
+		"idx/v3.1-code.406-407.ef",
+	} {
+		require.Contains(t, got, want,
+			"the first block replays from this step, and a node that cannot replay it cannot start")
+	}
+
+	for _, notWant := range []string{
+		"history/v2.1-accounts.400-404.v",
+		"idx/v3.1-accounts.400-404.ef",
+		"history/v2.1-rcache.406-407.v",
+		"idx/v3.1-commitment.406-407.ef",
+	} {
+		require.NotContains(t, got, notWant,
+			"a resume reads the step below its frontier for accounts, storage and code, and nothing else")
+	}
+}
