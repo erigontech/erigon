@@ -249,18 +249,8 @@ func (ba *BlockAssembler) remainingGasPool() *protocol.GasPool {
 	)
 }
 
-// InterruptGraceExpired starts the grace period when the builder first observes
-// a getPayload interrupt. Pool polling and execution share the same deadline.
-// The grace period does not apply to explicit transaction lists.
-func (ba *BlockAssembler) InterruptGraceExpired(interrupt *atomic.Bool, logger log.Logger) bool {
-	if !ba.interruptedAt.IsZero() {
-		return time.Since(ba.interruptedAt) >= 500*time.Millisecond
-	}
-	if !ba.cfg.RequireAllTransactions && interrupt != nil && interrupt.Load() {
-		ba.interruptedAt = time.Now()
-		logger.Debug("Transaction adding was requested to stop", "payload", ba.PayloadId)
-	}
-	return false
+func (ba *BlockAssembler) interruptGraceExpired() bool {
+	return !ba.interruptedAt.IsZero() && time.Since(ba.interruptedAt) >= 500*time.Millisecond
 }
 
 func (ba *BlockAssembler) AddTransactions(
@@ -300,8 +290,14 @@ func (ba *BlockAssembler) AddTransactions(
 			return nil, true, err
 		}
 
-		if ba.InterruptGraceExpired(interrupt, logger) {
+		// All batches share one execution grace period after getPayload.
+		// The grace period does not apply to explicit transaction lists.
+		if ba.interruptGraceExpired() {
 			return coalescedLogs, true, nil
+		}
+		if !ba.cfg.RequireAllTransactions && interrupt != nil && interrupt.Load() && ba.interruptedAt.IsZero() {
+			logger.Debug("Transaction adding was requested to stop", "payload", ba.PayloadId)
+			ba.interruptedAt = time.Now()
 		}
 		// Transactions can have a zero state gas limit, so only the execution
 		// pool bounds this early exit.
@@ -408,7 +404,7 @@ func (ba *BlockAssembler) AddTransactions(
 		coalescedLogs = append(coalescedLogs, receipt.Logs...)
 	}
 
-	return coalescedLogs, ba.InterruptGraceExpired(interrupt, logger), nil
+	return coalescedLogs, ba.interruptGraceExpired(), nil
 }
 
 func (ba *BlockAssembler) AssembleBlock(ts *state.TransactionState, tx kv.TemporalTx, logger log.Logger) (block *types.Block, err error) {

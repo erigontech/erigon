@@ -149,7 +149,21 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 
 	interrupt := cfg.interrupt
 	filtration := &filtrationStats{}
-	for !ba.InterruptGraceExpired(interrupt, logger) {
+	signals := stopSignalsOf(ctx)
+	// The provider's wait limit also bounds polling. A batch already fetched
+	// still gets its chance to execute.
+	direct := signals.parentBlockWaitStopped == nil && interrupt != nil && !cfg.requireAllTransactions
+	var pollStart time.Time
+	for cfg.requireAllTransactions || common.Stopped(signals.parentBlockWaitStopped) == nil {
+		// A direct build only has a flag. Once set, keep the start time of
+		// the interrupted fetch, even if the entire batch was filtered out.
+		if direct {
+			if pollStart.IsZero() || !interrupt.Load() {
+				pollStart = time.Now()
+			} else if time.Since(pollStart) >= parentBlockWaitGrace {
+				break
+			}
+		}
 		txns, provided, err := getNextTransactions(ctx, cfg, ba.CumulativeGasUsed(), txnBatchSize, executionAt, yielded, retries, acceptedState(), logger, filtration)
 		if err != nil {
 			return err
@@ -185,7 +199,7 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 		}
 		select {
 		case <-time.After(50 * time.Millisecond):
-		case <-stopSignalsOf(ctx).stopped:
+		case <-signals.stopped:
 		}
 	}
 	logger.Info("Block txn filtration", append([]any{"block", current.Header.Number.Uint64()}, filtration.logArgs()...)...)

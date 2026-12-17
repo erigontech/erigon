@@ -1516,6 +1516,59 @@ func TestBuildContinuesAfterFilteringFullBatch(t *testing.T) {
 	}
 }
 
+func TestBuildInterruptWithSlowFirstFetch(t *testing.T) {
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.TestChainOsakaConfig))
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	// A full batch would normally trigger another fetch.
+	const batchSize = 50
+	txns := make([]types.Transaction, batchSize+1)
+	for i := range txns {
+		tx := types.MustSignNewTx(m.Key, *signer, types.NewTransaction(uint64(i), common.Address{1}, new(uint256.Int), params.TxGas, m.Genesis.BaseFee(), nil))
+		tx.SetSender(accounts.InternAddress(m.Address))
+		txns[i] = tx
+	}
+
+	for _, tc := range []struct {
+		name        string
+		direct      bool
+		stopAfter   time.Duration
+		wantFetches int
+		wantTxns    int
+	}{
+		{"interrupt before fetch", true, 0, 1, batchSize},
+		{"interrupt during fetch", true, time.Millisecond, 1, batchSize},
+		{"stop early in fetch", false, time.Millisecond, 1, batchSize},
+		{"stop near end of fetch", false, 550 * time.Millisecond, 2, batchSize + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				provider := &orderedTxnProvider{ordered: txns, delay: 600 * time.Millisecond}
+				request := genesisBuildRequest(m, provider)
+				var built *types.BlockWithReceipts
+				var err error
+				if tc.direct {
+					var interrupted atomic.Bool
+					if tc.stopAfter == 0 {
+						interrupted.Store(true)
+					} else {
+						time.AfterFunc(tc.stopAfter, func() { interrupted.Store(true) })
+					}
+					built, err = m.BlockBuilder.Build(t.Context(), request, &interrupted)
+				} else {
+					payload := builder.NewBlockBuilder(t.Context(), m.BlockBuilder.Build, request, time.Minute, time.Minute)
+					synctest.Wait()
+					time.Sleep(tc.stopAfter)
+					provider.delay = 0
+					built, err = payload.Stop(t.Context())
+				}
+				require.NoError(t, err)
+				require.Len(t, provider.batchSizes, tc.wantFetches)
+				require.Len(t, built.Block.Transactions(), tc.wantTxns)
+			})
+		})
+	}
+}
+
 func TestBuildInterruptGraceCoversFilteredBatches(t *testing.T) {
 	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
 	// Without nonce zero, both full batches are filtered out before execution.
