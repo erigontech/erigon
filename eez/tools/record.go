@@ -154,7 +154,7 @@ func (r *Recording) Record(endpoint, upstream string) http.Handler {
 		// The host is the configured upstream; the client picks only the path.
 		up, err := http.NewRequestWithContext(req.Context(), req.Method, target, bytes.NewReader(body)) //nolint:gosec
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, l1.RedactTransport(err).Error(), http.StatusInternalServerError)
 			return
 		}
 		up.Header = req.Header.Clone()

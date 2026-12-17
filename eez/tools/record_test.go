@@ -83,19 +83,27 @@ func TestRecordingReplaysAnswersInOrder(t *testing.T) {
 }
 
 // An upstream URL may carry a key in its path; a failed forward names only
-// its scheme and host.
+// its scheme and host, and an upstream that does not parse none of it.
 func TestRecordRedactsUpstream(t *testing.T) {
-	srv := httptest.NewServer(tools.NewRecording().Record("l1", "http://127.0.0.1:1/v1/secret-key"))
-	defer srv.Close()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}`))
-	require.NoError(t, err)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusBadGateway, resp.StatusCode)
-	require.Contains(t, string(body), "127.0.0.1:1")
-	require.NotContains(t, string(body), "secret-key")
+	for _, c := range []struct {
+		upstream, shown string
+		status          int
+	}{
+		{"http://127.0.0.1:1/v1/secret-key", "127.0.0.1:1", http.StatusBadGateway},
+		{"http://127.0.0.1:1/v1/secret-key\n", "endpoint", http.StatusInternalServerError},
+	} {
+		srv := httptest.NewServer(tools.NewRecording().Record("l1", c.upstream))
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}`))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		srv.Close()
+		require.NoError(t, err)
+		require.Equal(t, c.status, resp.StatusCode)
+		require.Contains(t, string(body), c.shown)
+		require.NotContains(t, string(body), "secret-key")
+	}
 }
