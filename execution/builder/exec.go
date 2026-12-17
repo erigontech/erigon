@@ -383,9 +383,10 @@ func (s *filtrationStats) logArgs() []any {
 
 func filterBadTransactions(transactions []types.Transaction, chainID *uint256.Int, config *chain.Config, blockNumber uint64, header *types.Header, reader state.StateReader, logger log.Logger, stats *filtrationStats) ([]types.Transaction, []types.Transaction, error) {
 	initialCnt := len(transactions)
-	var filtered, alternatives []types.Transaction
-	// Selection can overestimate costs or include transactions the assembler
-	// later rejects. Keep predicted balances and nonces local to this batch.
+	var filtered, deferred []types.Transaction
+	// An earlier transaction in this batch may cost less than its maximum
+	// or be rejected. Recheck nonce and balance failures based on these
+	// predictions against the accepted state.
 	senders := make(map[accounts.Address]accounts.Account)
 
 	missedTxs := 0
@@ -426,10 +427,8 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			}
 		}
 		if account.Nonce > transaction.GetNonce() {
-			// A nonce below the prediction may still be usable if the
-			// assembler rejects an earlier transaction from this sender.
 			if predicted {
-				alternatives = append(alternatives, transaction)
+				deferred = append(deferred, transaction)
 			} else {
 				nonceTooLowCnt++
 			}
@@ -495,7 +494,11 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 				continue
 			}
 			if account.Balance.Cmp(want) < 0 {
-				balanceTooLowCnt++
+				if predicted {
+					deferred = append(deferred, transaction)
+				} else {
+					balanceTooLowCnt++
+				}
 				continue
 			}
 			account.Balance.Sub(&account.Balance, want)
@@ -516,7 +519,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 		stats.overflow += overflowCnt
 		stats.balanceTooLow += balanceTooLowCnt
 	}
-	return filtered, append(transactions, alternatives...), nil
+	return filtered, append(transactions, deferred...), nil
 }
 
 func NotifyPendingLogs(logPrefix string, notifier stagedsync.ChainEventNotifier, logs types.Logs, logger log.Logger) {

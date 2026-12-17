@@ -403,7 +403,7 @@ func TestGetNextTransactionsKeepsConsumedNoncesYielded(t *testing.T) {
 	require.Equal(t, provider.ordered, provider.served)
 }
 
-func TestFilterBadTransactionsDefersNonceGapsAndAlternatives(t *testing.T) {
+func TestFilterBadTransactionsDefersNonceGapsAndPredictedFailures(t *testing.T) {
 	t.Parallel()
 
 	sender := accounts.InternAddress(common.Address{0xa})
@@ -413,20 +413,23 @@ func TestFilterBadTransactionsDefersNonceGapsAndAlternatives(t *testing.T) {
 	st.accounts[sender].Balance.SetUint64(2 * params.TxGas)
 	before := *st.accounts[sender]
 	tooLow := newTxnFrom(sender, 0, params.TxGas)
+	tooExpensive := newTxnFrom(sender, 1, 3*params.TxGas)
 	accepted1 := newTxnFrom(sender, 1, params.TxGas)
 	accepted2 := newTxnFrom(sender, 2, params.TxGas)
 	alternative := newTxnFrom(sender, 1, 2*params.TxGas)
-	tooExpensive := newTxnFrom(sender, 3, params.TxGas)
+	afterPredictedSpend := newTxnFrom(sender, 3, params.TxGas)
 	tooHigh := newTxnFrom(sender, 4, params.TxGas)
 	noAccount := newTxnFrom(unfunded, 0, params.TxGas)
 	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, BaseFee: uint256.NewInt(1)}
 
-	txns := []types.Transaction{tooHigh, accepted2, tooLow, noAccount, accepted1, alternative, tooExpensive}
-	filtered, deferred, err := filterBadTransactions(txns, chain.AllProtocolChanges.ChainID, chain.AllProtocolChanges, 1, header, st, log.New(), nil)
+	txns := []types.Transaction{tooHigh, accepted2, tooLow, noAccount, tooExpensive, accepted1, alternative, afterPredictedSpend}
+	var stats filtrationStats
+	filtered, deferred, err := filterBadTransactions(txns, chain.AllProtocolChanges.ChainID, chain.AllProtocolChanges, 1, header, st, log.New(), &stats)
 
 	require.NoError(t, err)
 	require.Equal(t, []types.Transaction{accepted1, accepted2}, filtered)
-	require.ElementsMatch(t, []types.Transaction{tooHigh, alternative}, deferred)
+	require.ElementsMatch(t, []types.Transaction{tooHigh, alternative, afterPredictedSpend}, deferred)
+	require.Equal(t, 1, stats.balanceTooLow)
 	require.Equal(t, before, *st.accounts[sender])
 }
 

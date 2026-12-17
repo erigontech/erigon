@@ -1374,9 +1374,9 @@ func TestAssembleBlockRetriesAfterReplacement(t *testing.T) {
 	require.NoError(t, err)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 	reader := storageReader(512).Bytes()
-	alloc := func() types.GenesisAlloc {
+	alloc := func(balance int64) types.GenesisAlloc {
 		return types.GenesisAlloc{
-			sender: {Balance: big.NewInt(common.Ether)},
+			sender: {Balance: big.NewInt(balance)},
 			{1}:    {Code: reader},
 			{2}:    {Code: reader},
 		}
@@ -1386,11 +1386,13 @@ func TestAssembleBlockRetriesAfterReplacement(t *testing.T) {
 	// The first call leaves too little gas for the second call's declared
 	// limit, or too little block access list space when the queues are full.
 	for _, tc := range []struct {
-		name    string
-		genesis *types.Genesis
+		name               string
+		genesis            *types.Genesis
+		replaceFirstInPool bool
 	}{
-		{"gas limit", &types.Genesis{Config: chain.TestChainOsakaConfig, GasLimit: 10_000_000, Alloc: alloc()}},
-		{"block access list limit", pqRegistrationGenesis(0, 1024, alloc())},
+		{"gas limit", &types.Genesis{Config: chain.TestChainOsakaConfig, GasLimit: 10_000_000, Alloc: alloc(common.Ether)}, false},
+		{"block access list limit", pqRegistrationGenesis(0, 1024, alloc(common.Ether)), false},
+		{"predicted balance", pqRegistrationGenesis(0, 1024, alloc(0.032*common.Ether)), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -1405,9 +1407,8 @@ func TestAssembleBlockRetriesAfterReplacement(t *testing.T) {
 			}
 			first := sign(0, common.Address{1}, 2_000_000, 3*common.GWei)
 			original := sign(1, common.Address{2}, 9_500_000, 3*common.GWei)
-			successor := sign(2, common.Address{3}, params.TxGas, 2*common.GWei)
+			successor := sign(2, common.Address{3}, 1_000_000, 2*common.GWei)
 			replacement := sign(1, common.Address{4}, params.TxGas, 4*common.GWei)
-			addTxnsToPool(ctx, t, m.TxPoolGrpcServer, first, original, successor)
 
 			provider := &observingTxnProvider{TxnProvider: m.TxPool, txnCounts: make(chan int, 16)}
 			request := &builder.Parameters{
@@ -1423,12 +1424,22 @@ func TestAssembleBlockRetriesAfterReplacement(t *testing.T) {
 			id, err := m.AssembleBlock(ctx, request)
 			require.NoError(t, err)
 
-			// Wait for the builder to try the successor before replacing its predecessor.
-			waitForProvidedTxnCount(t, provider.txnCounts, 3)
-			waitForProvidedTxnCount(t, provider.txnCounts, 0)
-			addTxnsToPool(ctx, t, m.TxPoolGrpcServer, replacement)
-			waitForProvidedTxnCount(t, provider.txnCounts, 1)
-			waitForProvidedTxnCount(t, provider.txnCounts, 0)
+			submitBatch := func(txns ...types.Transaction) {
+				t.Helper()
+				addTxnsToPool(ctx, t, m.TxPoolGrpcServer, txns...)
+				waitForProvidedTxnCount(t, provider.txnCounts, len(txns))
+				waitForProvidedTxnCount(t, provider.txnCounts, 0)
+			}
+			firstInPool := first
+			if tc.replaceFirstInPool {
+				submitBatch(first)
+				// The block already includes the first call. The pool reserves
+				// less for its replacement, so it can offer a successor that
+				// looks unaffordable to the builder.
+				firstInPool = sign(0, common.Address{5}, params.TxGas, 4*common.GWei)
+			}
+			submitBatch(firstInPool, original, successor)
+			submitBatch(replacement)
 
 			block, err := m.GetAssembledBlock(ctx, id)
 			require.NoError(t, err)
