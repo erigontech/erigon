@@ -44,11 +44,7 @@ var ErrNotSupported = errors.New("operation not supported in engine API mode")
 const DefaultRPCHTTPTimeout = 30 * time.Second
 
 func checkPayloadStatus(payloadStatus *engine_types.PayloadStatus) error {
-	if payloadStatus == nil {
-		return nil
-	}
-	validationErr := payloadStatus.ValidationError
-	if validationErr != nil {
+	if validationErr := payloadStatus.ValidationError; validationErr != nil {
 		return fmt.Errorf("engine payload status error: %w", validationErr.Error())
 	}
 	return nil
@@ -176,10 +172,7 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdate(
 	}
 	if attributes == nil {
 		valid, err := cc.checkHeadUpdate(resp)
-		if err != nil {
-			return nil, valid, err
-		}
-		return []byte{}, valid, nil
+		return nil, valid, err
 	}
 	if resp == nil {
 		return nil, false, ErrForkChoiceUpdateNoPayloadID
@@ -213,11 +206,8 @@ func (cc *ExecutionClientEngine) checkHeadUpdate(resp *engine_types.ForkChoiceUp
 		return false, nil
 	}
 	valid, err := forkChoiceHeadVerdict(resp.PayloadStatus)
-	if err != nil {
-		return false, err
-	}
-	if !cc.EnableFastConfirmation {
-		return valid, nil
+	if err != nil || !cc.EnableFastConfirmation {
+		return valid, err
 	}
 	if resp.PayloadId != nil {
 		return false, errors.New("engine forkchoice returned a payload ID without attributes")

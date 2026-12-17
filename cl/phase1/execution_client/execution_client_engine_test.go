@@ -300,11 +300,7 @@ func TestForkChoiceUpdateHeadVerdictAndPayloadID(t *testing.T) {
 			id, headValid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{2}, tc.attributes, tc.version)
 			require.ErrorIs(t, err, tc.wantErr)
 			require.Equal(t, tc.wantValid, headValid)
-			if tc.attributes == nil {
-				require.Empty(t, id)
-			} else {
-				require.Equal(t, tc.wantID, id)
-			}
+			require.Equal(t, tc.wantID, id)
 		})
 	}
 }
@@ -321,7 +317,7 @@ func TestForkChoiceUpdateWithoutPayloadBuild(t *testing.T) {
 					}
 					cc := &ExecutionClientEngine{EnableFastConfirmation: enabled, engine: &fcuEngineStub{response: response}}
 					id, valid, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
-					require.Empty(t, id)
+					require.Nil(t, id)
 					require.Equal(t, status == engine_types.ValidStatus && err == nil, valid)
 					switch {
 					case status == engine_types.InvalidStatus:
@@ -343,7 +339,7 @@ func TestForkChoiceUpdateWithoutPayloadBuild(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/fcr=%t", name, enabled), func(t *testing.T) {
 				cc := &ExecutionClientEngine{EnableFastConfirmation: enabled, engine: &fcuEngineStub{response: response}}
 				id, valid, err := cc.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.DenebVersion)
-				require.Empty(t, id)
+				require.Nil(t, id)
 				require.False(t, valid)
 				if enabled {
 					require.Error(t, err)

@@ -819,12 +819,10 @@ func (p *retainedInlinePayload) verifiedCopies(yield func(common.Hash, *cltypes.
 		return
 	}
 	for root, block := range p.blocks {
-		payload := block.Body.ExecutionPayload
-		requestsHash := cltypes.ComputeExecutionRequestHash(block.Body.GetExecutionRequestsList())
-		if _, err := payload.RlpHeader(&block.ParentRoot, requestsHash, nil); err != nil {
+		if err := verifyInlinePayloadHash(block, block.Body.GetExecutionRequestsList()); err != nil {
 			continue
 		}
-		if !yield(root, payload) {
+		if !yield(root, block.Body.ExecutionPayload) {
 			return
 		}
 	}
