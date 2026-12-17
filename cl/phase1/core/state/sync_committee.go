@@ -18,15 +18,17 @@ package state
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 )
 
 // ErrSyncCommitteeNotInState reports a slot whose sync committee is neither the current nor the next one of the state.
 var ErrSyncCommitteeNotInState = errors.New("sync committee of the slot is not in the state")
 
 // ErrNoActiveValidators reports an epoch the state has no active validators for.
-var ErrNoActiveValidators = errors.New("no active validators")
+var ErrNoActiveValidators = fmt.Errorf("no active validators: %w", shuffling.ErrNoValidatorsToSelect)
 
 // SyncCommitteeForMessageSlot returns the committee whose members sign sync committee messages and
 // contributions for slot. Members assigned to slot + 1 sign for slot, so the period of slot + 1 decides,

@@ -26,9 +26,16 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 )
 
+// ErrNoValidatorsToSelect is wrapped by every error reporting a validator selection
+// (proposer, sync committee, PTC) with no validator to pick from, so callers can check one name.
+var ErrNoValidatorsToSelect = errors.New("no validators to select")
+
+// ErrEmptyProposerIndices is returned when a proposer is computed from an empty index list.
+var ErrEmptyProposerIndices = fmt.Errorf("ComputeProposerIndex: indices must not be empty: %w", ErrNoValidatorsToSelect)
+
 func ComputeProposerIndex[T uint32 | uint64](b *raw.BeaconState, indices []T, seed [32]byte) (uint64, error) {
 	if len(indices) == 0 {
-		return 0, nil
+		return 0, ErrEmptyProposerIndices
 	}
 	if b.Version() >= clparams.ElectraVersion {
 		return computeProposerIndexElectra(b, indices, seed)
@@ -106,7 +113,7 @@ func computeProposerIndexElectra[T uint32 | uint64](b *raw.BeaconState, indices 
 	}
 }
 
-var ErrNoUnslashedProposers = errors.New("ComputeProposerIndices: no unslashed validators")
+var ErrNoUnslashedProposers = fmt.Errorf("ComputeProposerIndices: no unslashed validators: %w", ErrNoValidatorsToSelect)
 
 func ComputeProposerIndices[T uint32 | uint64](b *raw.BeaconState, epoch uint64, seed [32]byte, indices []T) ([]uint64, error) {
 	startSlot := epoch * b.BeaconConfig().SlotsPerEpoch

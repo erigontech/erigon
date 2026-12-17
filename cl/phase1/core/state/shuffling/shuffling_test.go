@@ -34,6 +34,16 @@ func TestShuffling(t *testing.T) {
 	require.Equal(t, uint64(2), idx)
 }
 
+func TestComputeProposerIndexEmptyIndices(t *testing.T) {
+	s := raw.GetTestState()
+	for _, v := range []clparams.StateVersion{clparams.Phase0Version, clparams.ElectraVersion} {
+		s.SetVersion(v)
+		_, err := shuffling.ComputeProposerIndex(s, []uint64{}, [32]byte{1})
+		require.ErrorIs(t, err, shuffling.ErrEmptyProposerIndices)
+		require.ErrorIs(t, err, shuffling.ErrNoValidatorsToSelect)
+	}
+}
+
 func TestComputeProposerIndexFuluAllowsSlashedValidators(t *testing.T) {
 	s := raw.GetTestState()
 	s.SetVersion(clparams.FuluVersion)

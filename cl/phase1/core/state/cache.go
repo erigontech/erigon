@@ -19,6 +19,7 @@ package state
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -98,7 +99,7 @@ func (b *CachingBeaconState) SetPreviousStateRoot(root common.Hash) {
 	b.previousStateRoot = root
 }
 
-func (b *CachingBeaconState) _updateProposerIndex() (err error) {
+func (b *CachingBeaconState) _updateProposerIndex() error {
 	epoch := Epoch(b)
 
 	hash := sha256.New()
@@ -124,9 +125,13 @@ func (b *CachingBeaconState) _updateProposerIndex() (err error) {
 	// Write the seed to an array.
 	seedArray := [32]byte{}
 	copy(seedArray[:], seed)
-	b.proposerIndex = new(uint64)
-	*b.proposerIndex, err = shuffling.ComputeProposerIndex(b.BeaconState, indices, seedArray)
-	return
+	proposerIndex, err := shuffling.ComputeProposerIndex(b.BeaconState, indices, seedArray)
+	if err != nil {
+		b.proposerIndex = nil
+		return err
+	}
+	b.proposerIndex = &proposerIndex
+	return nil
 }
 
 // _initializeValidatorsPhase0 initializes the validators matching flags based on previous/current attestations
@@ -313,7 +318,9 @@ func (b *CachingBeaconState) reinitCaches(totalActiveBalance *uint64) error {
 	if err := b.initCaches(); err != nil {
 		return err
 	}
-	if err := b._updateProposerIndex(); err != nil {
+	// A state with no active validators has no proposer. Leave the cache empty so
+	// GetBeaconProposerIndex reports the error, rather than failing to build the state.
+	if err := b._updateProposerIndex(); err != nil && !errors.Is(err, shuffling.ErrEmptyProposerIndices) {
 		return err
 	}
 	if b.Version() == clparams.Phase0Version {
