@@ -24,14 +24,17 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/config"
+	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -62,7 +65,8 @@ func performed(block uint64, index uint, root common.Hash) *types.Log {
 
 // A settlement that applies its anchor and one effect logs two roots: the
 // Sync block with its pure transactions, which no node keeps, and the Sync
-// block L1 settled. The settlement before the newest one is A's.
+// block L1 settled. An anchor-only settlement logs B's root again. The
+// settlement before the newest one is A's.
 func TestTipStartCountsSettlements(t *testing.T) {
 	a, b0, b1 := common.HexToHash("0xa"), common.HexToHash("0xb0"), common.HexToHash("0xb1")
 	canonical := map[common.Hash]string{a: "0x64", b1: "0x6e"}
@@ -98,4 +102,23 @@ func TestTipStartCountsSettlements(t *testing.T) {
 	require.Equal(t, uint64(110), start)
 	_, err = tipStart(t.Context(), reader, l2, ref, 2)
 	require.Error(t, err)
+
+	reader.logs = append(reader.logs, performed(25, 3, b1))
+	start, err = tipStart(t.Context(), reader, l2, ref, 1)
+	require.NoError(t, err)
+	require.Equal(t, uint64(100), start)
+}
+
+// Derivation gives a native transaction the cap; the block holds it at the
+// gas left at its position.
+func TestSameBlockNativeGas(t *testing.T) {
+	native := func(gas uint64, input byte) types.Transaction {
+		tx, err := systemtx.NewNative(protocol.NativeTx{ChainID: 699169, SourceHash: common.Hash{7}, GasLimit: gas, To: protocol.RollupXEEZL2Address, Input: []byte{input}})
+		require.NoError(t, err)
+		return tx
+	}
+	ref := types.NewBlock(&types.Header{Number: *uint256.NewInt(5), GasLimit: 30_000_000}, []types.Transaction{native(1_000_000, 1)}, nil, nil, nil, nil)
+	in := deriver.HeaderInputs{Number: 5, GasLimit: 30_000_000}
+	require.NoError(t, sameBlock(ref, in, []types.Transaction{native(protocol.NativeTxGasCap, 1)}))
+	require.ErrorContains(t, sameBlock(ref, in, []types.Transaction{native(protocol.NativeTxGasCap, 2)}), "transaction 0")
 }

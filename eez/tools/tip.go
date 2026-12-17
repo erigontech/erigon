@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/eez/follower"
 	"github.com/erigontech/erigon/eez/internal/stateless"
 	"github.com/erigontech/erigon/eez/l1"
+	"github.com/erigontech/erigon/eez/protocol"
 	eezrules "github.com/erigontech/erigon/eez/rules"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule"
@@ -225,20 +226,26 @@ func Tip(ctx context.Context, cfg TipConfig) (*TipResult, error) {
 
 // tipStart returns the block the settlement before the newest n of the
 // rollup settled. A settlement's last root is the block it settled; the
-// interim roots before it are blocks no node keeps, so only roots the
-// reference holds count.
+// interim roots before it are blocks no node keeps, and an anchor-only
+// settlement logs its current root again, so each root the reference holds
+// counts once.
 func tipStart(ctx context.Context, reader l1.ChainReader, l2 *config.L2Config, ref *Reference, n int) (uint64, error) {
 	head, err := reader.Head(ctx)
 	if err != nil {
 		return 0, err
 	}
 	skip := n
+	counted := map[common.Hash]bool{}
 	r, err := deriver.FindResumePoint(ctx, reader, l2.Registry, l2.RollupID, l2.RegistryDeployBlock, head.Number,
 		func(ctx context.Context, root common.Hash) (uint64, bool, error) {
+			if counted[root] {
+				return 0, false, nil
+			}
 			number, ok, err := ref.Number(ctx, root)
 			if err != nil || !ok {
 				return 0, false, err
 			}
+			counted[root] = true
 			if skip > 0 {
 				skip--
 				return 0, false, nil
@@ -448,7 +455,11 @@ func sameBlock(ref *types.Block, in deriver.HeaderInputs, txs []types.Transactio
 		diff = append(diff, fmt.Sprintf("%d transactions, reference %d", len(txs), len(refTxs)))
 	}
 	for i := range min(len(txs), len(refTxs)) {
-		if txs[i].Hash() != refTxs[i].Hash() {
+		same, err := sameTx(txs[i], refTxs[i])
+		if err != nil {
+			return fmt.Errorf("transaction %d: %w", i, err)
+		}
+		if !same {
 			diff = append(diff, fmt.Sprintf("transaction %d %x, reference %x", i, txs[i].Hash(), refTxs[i].Hash()))
 			break
 		}
@@ -457,6 +468,23 @@ func sameBlock(ref *types.Block, in deriver.HeaderInputs, txs []types.Transactio
 		return errors.New(strings.Join(diff, "; "))
 	}
 	return nil
+}
+
+// sameTx reports whether derived is ref. Derivation gives native
+// transactions the cap; the block binds them to the gas left at their
+// position, which execution on the witness checks.
+func sameTx(derived, ref types.Transaction) (bool, error) {
+	if derived.Hash() == ref.Hash() {
+		return true, nil
+	}
+	var a, b bytes.Buffer
+	if err := derived.MarshalBinary(&a); err != nil {
+		return false, err
+	}
+	if err := ref.MarshalBinary(&b); err != nil {
+		return false, err
+	}
+	return protocol.SameUpToNativeGas(a.Bytes(), b.Bytes())
 }
 
 func (c *refChain) ForkChoice(ctx context.Context, head, _, finalized common.Hash) error {

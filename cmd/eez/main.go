@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -239,7 +240,7 @@ func mirror(ctx context.Context, cmd *cli.Command) error {
 	return nil
 }
 
-func tip(ctx context.Context, cmd *cli.Command) error {
+func tip(ctx context.Context, cmd *cli.Command) (err error) {
 	eez.Register()
 	spec, err := chainspec.ChainSpecByName(cmd.String("chain"))
 	if err != nil {
@@ -263,8 +264,8 @@ func tip(ctx context.Context, cmd *cli.Command) error {
 			urls[name] = local
 		}
 		defer func() {
-			if err := rec.Save(path); err != nil {
-				fmt.Fprintln(os.Stderr, "recording:", err)
+			if serr := rec.Save(path); serr != nil {
+				err = errors.Join(err, fmt.Errorf("recording: %w", serr))
 			}
 		}()
 	}
