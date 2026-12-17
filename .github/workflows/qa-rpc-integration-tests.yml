@@ -106,8 +106,11 @@ jobs:
         run: |
           make clean
 
+      - name: Require GCC 14 or newer
+        uses: ./.github/actions/check-gcc
+
       - name: Build Erigon RPCDaemon and integration
-        run: .github/workflows/scripts/build_rpc_binaries.sh
+        run: make rpcdaemon integration
         working-directory: ${{ github.workspace }}
 
       - name: Pause the Erigon instance dedicated to db maintenance
