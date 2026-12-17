@@ -95,21 +95,20 @@ func getKvGetterForStateTable(db kv.RoDB, tableName string) KeyValueGetter {
 	}
 }
 
-func requirePtcWindowEpochRows(cfg *clparams.BeaconChainConfig, getter KeyValueGetter) KeyValueGetter {
+func requireEpochRows(cfg *clparams.BeaconChainConfig, table string, firstSlot uint64, getter KeyValueGetter) KeyValueGetter {
 	return func(slot uint64) ([]byte, []byte, error) {
 		key, value, err := getter(slot)
 		if err != nil {
 			return nil, nil, err
 		}
-		if cfg != nil && slot%cfg.SlotsPerEpoch == 0 && slot/cfg.SlotsPerEpoch >= cfg.GloasForkEpoch && len(value) == 0 {
-			return nil, nil, fmt.Errorf("%w: %s slot %d", errIncompleteStateRange, kv.PtcWindowEpochTable, slot)
+		if cfg != nil && slot%cfg.SlotsPerEpoch == 0 && slot >= firstSlot && len(value) == 0 {
+			return nil, nil, fmt.Errorf("%w: %s slot %d", errIncompleteStateRange, table, slot)
 		}
 		return key, value, nil
 	}
 }
 
 func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) SnapshotTypes {
-	ptcWindowEpochGetter := requirePtcWindowEpochRows(cfg, getKvGetterForStateTable(db, kv.PtcWindowEpochTable))
 	var gloasForkSlot uint64
 	if cfg != nil {
 		if hi, lo := bits.Mul64(cfg.GloasForkEpoch, cfg.SlotsPerEpoch); hi != 0 {
@@ -118,6 +117,8 @@ func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) 
 			gloasForkSlot = lo
 		}
 	}
+	ptcWindowEpochGetter := requireEpochRows(cfg, kv.PtcWindowEpochTable, gloasForkSlot, getKvGetterForStateTable(db, kv.PtcWindowEpochTable))
+	randaoMixesGetter := requireEpochRows(cfg, kv.RandaoMixes, 0, getKvGetterForStateTable(db, kv.RandaoMixes))
 	return SnapshotTypes{
 		KeyValueGetters: map[string]KeyValueGetter{
 			kv.ValidatorEffectiveBalance:     getKvGetterForStateTable(db, kv.ValidatorEffectiveBalance),
@@ -134,7 +135,7 @@ func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) 
 			kv.CurrentSyncCommittee:          getKvGetterForStateTable(db, kv.CurrentSyncCommittee),
 			kv.Eth1DataVotes:                 getKvGetterForStateTable(db, kv.Eth1DataVotes),
 			kv.IntraRandaoMixes:              getKvGetterForStateTable(db, kv.IntraRandaoMixes),
-			kv.RandaoMixes:                   getKvGetterForStateTable(db, kv.RandaoMixes),
+			kv.RandaoMixes:                   randaoMixesGetter,
 			kv.BalancesDump:                  getKvGetterForStateTable(db, kv.BalancesDump),
 			kv.EffectiveBalancesDump:         getKvGetterForStateTable(db, kv.EffectiveBalancesDump),
 			kv.PendingConsolidations:         getKvGetterForStateTable(db, kv.PendingConsolidations),

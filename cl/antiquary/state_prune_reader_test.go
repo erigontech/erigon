@@ -114,13 +114,17 @@ func TestPruneStateHistoricalReadsServedFromSegments(t *testing.T) {
 	midRootBefore := env.readRoot(t, ctx, midSlot)
 	require.Equal(t, stateRootOf(t, blocks, headSlot), env.readRoot(t, ctx, headSlot))
 
-	// The fixture chain starts past slot 0, so the dense root tables have no
-	// rows outside the transitioned window and would refuse to freeze. Backfill
-	// synthetic roots (never read back: history reads stay within the window)
-	// to make the whole [0, boundary) range freezable, as it is in production.
+	// The fixture chain starts past slot 0, so the dense root tables and the
+	// epoch-start randao mix rows have no rows outside the transitioned window
+	// and would refuse to freeze. Backfill synthetic rows (never read back:
+	// history reads stay within the window) to make the whole [0, boundary)
+	// range freezable, as it is in production.
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-		for _, table := range []string{kv.BlockRoot, kv.StateRoot} {
+		for _, table := range []string{kv.BlockRoot, kv.StateRoot, kv.RandaoMixes} {
 			for slot := range boundary {
+				if table == kv.RandaoMixes && slot%clparams.MainnetBeaconConfig.SlotsPerEpoch != 0 {
+					continue
+				}
 				key := base_encoding.Encode64ToBytes4(slot)
 				v, err := tx.GetOne(table, key)
 				if err != nil {

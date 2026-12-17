@@ -50,6 +50,10 @@ func (h *slotHookReader) ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx
 }
 
 func missedEpochSetup(t *testing.T, progress uint64) (*ApiHandler, kv.RwDB, *state_accessors.StaticValidatorTable, *slotHookReader) {
+	return missedEpochSetupWithReplay(t, progress, true)
+}
+
+func missedEpochSetupWithReplay(t *testing.T, progress uint64, replay bool) (*ApiHandler, kv.RwDB, *state_accessors.StaticValidatorTable, *slotHookReader) {
 	db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	fcu.FinalizedSlotVal = 159
 	mockBlocks := h.blockReader.(*tests.MockBlockReader)
@@ -69,7 +73,7 @@ func missedEpochSetup(t *testing.T, progress uint64) (*ApiHandler, kv.RwDB, *sta
 		}
 		return nil
 	}))
-	table := loadHistoricalDutiesTable(t, db, true, true)
+	table := loadHistoricalDutiesTable(t, db, true, replay)
 	hr := &slotHookReader{MockBlockReader: mockBlocks, hook: func(uint64) {}, stateReadHook: func(uint64) {}}
 	h.blockReader = hr
 	h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, hr, table, preState, nil, h.syncedData)
@@ -113,6 +117,14 @@ func TestHistoricalProposerDutiesMissedEpochWithoutSeedRandaoMix(t *testing.T) {
 				}))
 				status, body = dutiesSpecStatusRequest(t, h, http.MethodGet, path, "")
 				require.Equal(t, http.StatusInternalServerError, status, body)
+
+				h, db, _, _ = missedEpochSetupWithReplay(t, 160, false)
+				fork.apply(h.beaconChainCfg)
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4(seedEpoch*cfg.SlotsPerEpoch))
+				}))
+				status, body = dutiesSpecStatusRequest(t, h, http.MethodGet, path, "")
+				require.Equal(t, http.StatusBadRequest, status, body)
 			})
 		}
 	}

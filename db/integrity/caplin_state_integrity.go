@@ -205,7 +205,7 @@ func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.E
 		return checkPtcWindowEpochWord(cfg, fileName, slot, word)
 	}
 	if len(word) == 0 {
-		if dense {
+		if dense || (table == snaptype.RandaoMixes.Enum() && slot%cfg.SlotsPerEpoch == 0) {
 			return fmt.Errorf("state table %s slot %d: expected %d bytes, got 0", table.String(), slot, wordLength)
 		}
 		return nil

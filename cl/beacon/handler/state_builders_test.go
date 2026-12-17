@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
@@ -151,6 +152,23 @@ func TestPostStateBuildersRejectsPreGloasAndMissingState(t *testing.T) {
 
 	handler, _, _ := setupStateBuildersHandler(t)
 	resp, _ = postStateBuilders(t, handler, "finalized", `{}`)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusNotFound, resp.StatusCode)
+}
+
+func TestPostStateBuildersArchiveStateMissingRandaoMixReturns404(t *testing.T) {
+	handler, _, _ := setupStateBuildersHandler(t)
+	fcu := handler.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)
+	fcu.StateAtBlockRootVal = nil
+	slotsPerEpoch := handler.beaconChainCfg.SlotsPerEpoch
+	var slot *uint64
+	require.NoError(t, handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) (err error) {
+		if slot, err = beacon_indicies.ReadBlockSlotByBlockRoot(tx, fcu.HeadVal); err != nil {
+			return err
+		}
+		return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4((*slot/slotsPerEpoch-1)*slotsPerEpoch))
+	}))
+	resp, _ := postStateBuilders(t, handler, strconv.FormatUint(*slot, 10), `{}`)
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusNotFound, resp.StatusCode)
 }

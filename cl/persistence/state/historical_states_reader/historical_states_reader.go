@@ -196,7 +196,7 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	ret.SetValidators(validatorSet)
 	// Randomness
 	randaoMixes := solid.NewHashVector(int(r.cfg.EpochsPerHistoricalVector))
-	if err := r.readRandaoMixes(tx, kvGetter, slot, randaoMixes); err != nil {
+	if err := r.readRandaoMixes(kvGetter, slot, randaoMixes); err != nil {
 		return nil, fmt.Errorf("failed to read randao mixes: %w", err)
 	}
 	ret.SetRandaoMixes(randaoMixes)
@@ -343,9 +343,6 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	}
 
 	if epochData.ProposerLookahead == nil && state_accessors.IsPreUpgradeEpochBoundary(r.cfg, roundedSlot) {
-		if err := r.checkFuluLookaheadSeedMixes(kvGetter, slot); err != nil {
-			return nil, fmt.Errorf("failed to derive proposer lookahead: %w", err)
-		}
 		if err := r.initFuluProposerLookahead(ret); err != nil {
 			return nil, fmt.Errorf("failed to derive proposer lookahead: %w", err)
 		}
@@ -407,19 +404,6 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	ret.SetPtcWindow(ptcWindow)
 
 	return ret, nil
-}
-
-// checkFuluLookaheadSeedMixes returns an error if a mix that seeds the lookahead is missing,
-// because readRandaoMixes skips missing rows.
-func (r *HistoricalStatesReader) checkFuluLookaheadSeedMixes(kvGetter state_accessors.GetValFn, slot uint64) error {
-	size := r.cfg.EpochsPerHistoricalVector
-	for i := range r.cfg.MinSeedLookahead + 1 {
-		mixPosition := (r.cfg.FuluForkEpoch + i + size - r.cfg.MinSeedLookahead - 1) % size
-		if _, err := r.ReadRandaoMixBySlotAndIndex(kvGetter, slot, mixPosition); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // initFuluProposerLookahead recomputes the lookahead UpgradeToFulu set for a state of the first
@@ -538,58 +522,14 @@ func (r *HistoricalStatesReader) highestSlotInSnapshotsAndDB(tx kv.Tx, tbl strin
 	return max(avaiableInDB, availableInSnapshots), nil
 }
 
-func (r *HistoricalStatesReader) readRandaoMixes(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64, out solid.HashVectorSSZ) error {
-	size := r.cfg.EpochsPerHistoricalVector
-	genesisVector := r.genesisState.RandaoMixes()
-	var needFromGenesis, inserted uint64
-	roundedSlot := r.cfg.RoundSlotToEpoch(slot)
-	epoch := slot / r.cfg.SlotsPerEpoch
-	genesisEpoch := r.genesisState.Slot() / r.cfg.SlotsPerEpoch
-	if size > epoch || epoch-size <= genesisEpoch {
-		needFromGenesis = size - (epoch - genesisEpoch)
-	}
-
-	needFromDB := size - needFromGenesis
-
-	highestAvaiableSlot, err := r.highestSlotInSnapshotsAndDB(tx, kv.RandaoMixes)
-	if err != nil {
-		return err
-	}
-	var currKeyEpoch uint64
-
-	for i := roundedSlot - needFromDB*r.cfg.SlotsPerEpoch; i <= highestAvaiableSlot; i++ {
-		key := base_encoding.Encode64ToBytes4(i)
-		v, err := kvGetter(kv.RandaoMixes, key)
+func (r *HistoricalStatesReader) readRandaoMixes(kvGetter state_accessors.GetValFn, slot uint64, out solid.HashVectorSSZ) error {
+	for i := range r.cfg.EpochsPerHistoricalVector {
+		mix, err := r.ReadRandaoMixBySlotAndIndex(kvGetter, slot, i)
 		if err != nil {
 			return err
 		}
-		if len(v) == 0 {
-			continue
-		}
-		if len(v) != 32 {
-			return fmt.Errorf("invalid key %x", key)
-		}
-		currKeyEpoch = i / r.cfg.SlotsPerEpoch
-		out.Set(int(currKeyEpoch%size), common.BytesToHash(v))
-		inserted++
-		if inserted == needFromDB {
-			break
-		}
+		out.Set(int(i), mix)
 	}
-	for i := 0; i < int(needFromGenesis); i++ {
-		currKeyEpoch++
-		out.Set(int(currKeyEpoch%size), genesisVector.Get(int(currKeyEpoch%size)))
-	}
-
-	// Now we need to read the intra epoch randao mix.
-	intraRandaoMix, err := kvGetter(kv.IntraRandaoMixes, base_encoding.Encode64ToBytes4(slot))
-	if err != nil {
-		return err
-	}
-	if len(intraRandaoMix) != 32 {
-		return fmt.Errorf("invalid intra randao mix length %d", len(intraRandaoMix))
-	}
-	out.Set(int(epoch%r.cfg.EpochsPerHistoricalVector), common.BytesToHash(intraRandaoMix))
 	return nil
 }
 

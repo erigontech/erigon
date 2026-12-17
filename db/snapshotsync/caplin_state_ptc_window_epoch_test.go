@@ -25,19 +25,28 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
-func ptcWindowEpochTestTypes(cfg *clparams.BeaconChainConfig, rows map[uint64][]byte) SnapshotTypes {
-	getter := func(slot uint64) ([]byte, []byte, error) {
-		return nil, rows[slot], nil
-	}
+func ptcWindowEpochTestTypes(t *testing.T, cfg *clparams.BeaconChainConfig, rows map[uint64][]byte) SnapshotTypes {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
+		for slot, value := range rows {
+			if err := tx.Put(kv.PtcWindowEpochTable, base_encoding.Encode64ToBytes4(slot), value); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
 	return SnapshotTypes{
-		KeyValueGetters: map[string]KeyValueGetter{kv.PtcWindowEpochTable: requirePtcWindowEpochRows(cfg, getter)},
+		KeyValueGetters: map[string]KeyValueGetter{kv.PtcWindowEpochTable: MakeCaplinStateSnapshotsTypes(db, cfg).KeyValueGetters[kv.PtcWindowEpochTable]},
 		Compression:     map[string]bool{},
 	}
 }
@@ -47,7 +56,7 @@ func dumpPtcWindowEpochTestRange(t *testing.T, cfg *clparams.BeaconChainConfig, 
 	dirs := datadir.New(t.TempDir())
 	require.NoError(t, os.MkdirAll(dirs.SnapCaplin, 0o755))
 	require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
-	snapshots := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: "test"}, dirs, ptcWindowEpochTestTypes(cfg, rows), log.New())
+	snapshots := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: "test"}, dirs, ptcWindowEpochTestTypes(t, cfg, rows), log.New())
 	t.Cleanup(snapshots.Close)
 	require.NoError(t, snapshots.DumpCaplinState(context.Background(), to, to, 0, dirs, 1, log.LvlDebug, log.New()))
 	files, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*.seg"))
@@ -102,4 +111,12 @@ func TestDumpPtcWindowEpochAllowsEmptyPreForkRange(t *testing.T) {
 	files := dumpPtcWindowEpochTestRange(t, &cfg, map[uint64][]byte{0: []byte("ignored"), 1: []byte("also-ignored")}, 4)
 	require.Len(t, files, 1)
 	require.Equal(t, [][]byte{[]byte("ignored"), []byte("also-ignored"), nil, nil}, readSegmentWords(t, files[0]))
+}
+
+func TestDumpPtcWindowEpochWritesPreForkRangeWithoutRows(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.SlotsPerEpoch = 4
+	cfg.GloasForkEpoch = 1
+	files := dumpPtcWindowEpochTestRange(t, &cfg, nil, 4)
+	require.Len(t, files, 1)
 }

@@ -694,6 +694,9 @@ func seedGloasHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slo
 	defer tx.Rollback()
 
 	zeroHash := make([]byte, 32)
+	for e := range slot / cfg.SlotsPerEpoch {
+		require.NoError(t, tx.Put(kv.RandaoMixes, base_encoding.Encode64ToBytes4(e*cfg.SlotsPerEpoch), zeroHash))
+	}
 	for i := range slot {
 		k := base_encoding.Encode64ToBytes4(i)
 		require.NoError(t, tx.Put(kv.BlockRoot, k, zeroHash))
@@ -942,6 +945,19 @@ func TestReadHistoricalState_GloasValidatorRootUsesProgressiveLayout(t *testing.
 	require.Equal(t, want, got)
 	_, err = reconstructed.HashSSZ()
 	require.NoError(t, err)
+}
+
+func TestReadHistoricalState_MissingRandaoMixRow(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	slot := cfg.SlotsPerEpoch
+	fixture := seedGloasHistoricalState(t, cfg, slot)
+	rw, err := fixture.db.BeginRw(context.Background())
+	require.NoError(t, err)
+	defer rw.Rollback()
+	require.NoError(t, rw.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4(0)))
+
+	_, err = fixture.reader.ReadHistoricalState(context.Background(), rw, slot)
+	require.ErrorIs(t, err, ErrRandaoMixUnavailable)
 }
 
 func validatorLeafRoots(t *testing.T, validators *solid.ValidatorSet) [][32]byte {
