@@ -19,8 +19,11 @@ package commitment
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/erigontech/erigon/db/kv"
 )
 
 func TestWarmuperFactoryMustNotOutliveCloseAndWait(t *testing.T) {
@@ -253,5 +256,46 @@ func TestCloseLeavesWorkChannelOpen(t *testing.T) {
 			t.Fatal("Close must not close w.work")
 		}
 	default:
+	}
+}
+
+type blockingBranchContext struct {
+	PatriciaContext
+	entered chan struct{}
+	release chan struct{}
+	reads   atomic.Int32
+}
+
+func (c *blockingBranchContext) Branch([]byte) ([]byte, kv.Step, error) {
+	if c.reads.Add(1) == 1 {
+		close(c.entered)
+		<-c.release
+	}
+	return nil, 0, nil
+}
+
+func TestWarmuperCloseSkipsQueuedKeys(t *testing.T) {
+	t.Parallel()
+	const queued = 40
+	key := make([]byte, 64)
+	for round := range 20 {
+		trieCtx := &blockingBranchContext{entered: make(chan struct{}), release: make(chan struct{})}
+		w := NewWarmuper(context.Background(), WarmupConfig{
+			Enabled:    true,
+			CtxFactory: func(context.Context) (PatriciaContext, func()) { return trieCtx, nil },
+			NumWorkers: 1,
+			MaxDepth:   WarmupMaxDepth,
+		})
+		w.Start()
+		for range queued + 1 {
+			w.WarmKey(key, 0, 0)
+		}
+		<-trieCtx.entered
+		w.Close()
+		close(trieCtx.release)
+		w.CloseAndWait()
+		if got := trieCtx.reads.Load(); got != 1 {
+			t.Fatalf("round %d: %d branch reads after Close, want only the read in flight", round, got)
+		}
 	}
 }
