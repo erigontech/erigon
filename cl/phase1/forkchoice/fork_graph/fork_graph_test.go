@@ -1277,10 +1277,12 @@ func TestAddChainSegmentDoesNotExcludeLifecycleReaders(t *testing.T) {
 	statePublished := make(chan struct{})
 	go func() {
 		for {
-			_, _, published := f.GetSyncCommittees(f.beaconCfg.SyncCommitteePeriod(block.Block.Slot))
-			if published {
-				close(statePublished)
-				return
+			if _, ok := f.GetBlockRewards(common.Hash(blockRoot)); ok {
+				if !f.lifecycleMu.TryRLock() {
+					close(statePublished)
+					return
+				}
+				f.lifecycleMu.RUnlock()
 			}
 			runtime.Gosched()
 		}
@@ -2363,4 +2365,29 @@ func TestHeadFastPathRechecksRootAfterHeadMoves(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, uint64(1), out.Slot())
+}
+
+func TestPhase0ChainSegmentCommittees(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	parent := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+	require.NoError(t, utils.DecodeSSZSnappy(parent, block1, int(clparams.Phase0Version)))
+	cfg.AltairForkEpoch = parent.Block.Slot/cfg.SlotsPerEpoch + 1
+	st := state.New(&cfg)
+	require.NoError(t, utils.DecodeSSZSnappy(st, anchor, int(clparams.Phase0Version)))
+	graph, err := NewForkGraphDisk(st, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{Beacon: true})
+	require.NoError(t, err)
+	_, result, err := graph.AddChainSegment(parent, true)
+	require.NoError(t, err)
+	require.Equal(t, Success, result)
+	t.Run("cache", func(t *testing.T) {
+		_, _, ok := graph.GetSyncCommittees(cfg.SyncCommitteePeriod(parent.Block.Slot))
+		require.False(t, ok)
+	})
+	t.Run("first Altair block", func(t *testing.T) {
+		child := cltypes.NewSignedBeaconBlock(&cfg, clparams.AltairVersion)
+		child.Block.Slot = cfg.AltairForkEpoch * cfg.SlotsPerEpoch
+		child.Block.ParentRoot = mustBlockRoot(t, parent)
+		seg := beginStartedSegment(t, graph.(*forkGraphDisk), child)
+		require.False(t, seg.buildLCUpdate)
+	})
 }

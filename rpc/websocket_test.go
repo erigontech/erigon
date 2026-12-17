@@ -129,7 +129,8 @@ func TestWebsocketLargeCall(t *testing.T) {
 	defer srv.Stop()
 	defer httpsrv.Close()
 
-	client, clientErr := DialWebsocket(context.Background(), wsURL, "", logger)
+	// Without its own limit the client accepts any echo, so only the server can reject a call.
+	client, clientErr := DialOptions(context.Background(), wsURL, logger, WithWebsocketMessageSizeLimit(0))
 	if clientErr != nil {
 		t.Fatalf("can't dial: %v", clientErr)
 	}
@@ -137,7 +138,8 @@ func TestWebsocketLargeCall(t *testing.T) {
 
 	// This call sends slightly less than the limit and should work.
 	var result echoResult
-	arg := strings.Repeat("x", MaxRequestContentLength-200)
+	tooLarge := strings.Repeat("x", MaxRequestContentLength)
+	arg := tooLarge[200:]
 	if err := client.Call(&result, "test_echo", arg, 1); err != nil {
 		t.Fatalf("valid call didn't work: %v", err)
 	}
@@ -145,9 +147,8 @@ func TestWebsocketLargeCall(t *testing.T) {
 		t.Fatal("wrong string echoed")
 	}
 
-	// This call sends twice the allowed size and shouldn't work.
-	arg = strings.Repeat("x", MaxRequestContentLength*2)
-	if err := client.Call(&result, "test_echo", arg); err == nil {
+	// This call sends slightly more than the limit and shouldn't work.
+	if err := client.Call(&result, "test_echo", tooLarge, 1); err == nil {
 		t.Fatal("no error for too large call")
 	}
 }
