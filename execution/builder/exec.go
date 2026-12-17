@@ -91,9 +91,14 @@ func StageBuilderExecCfg(
 // write set for initialization, each included transaction and finalization.
 // Later phases see earlier writes through the version map.
 //
-// After finalization, the builder applies the write sets to its temporary
-// domains in execution order. It can then compute the state root without
-// executing the block again. Build discards the temporary writes on return.
+// State changes flow through a single execution path:
+//  1. TransactionState executes transactions using a NoopWriter / in-memory buffer (no per-tx writes to sd)
+//  2. the builder applies the assembler's per-phase write sets to sd
+//  3. ComputeCommitment(sd) produces the state root
+//  4. sd writes are discarded when Builder.Build returns (tx is read-only, sd is never flushed)
+//
+// TODO:
+// - resubmitAdjustCh - variable is not implemented
 func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx, executionAt uint64, cfg BuilderExecCfg, execCfg stagedsync.ExecuteBlockCfg, logger log.Logger) (err error) {
 	const logPrefix = "BuilderExec"
 

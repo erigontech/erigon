@@ -48,7 +48,7 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 		reader.accounts[addr].CodeHash = accounts.InternCodeHash(common.HexToHash("0xc0de"))
 
 		vm := NewVersionMap(nil)
-		ts := newAmsterdamIBS(reader, vm, 0)
+		ts := newAmsterdamTS(reader, vm, 0)
 		t.Cleanup(ts.Close)
 
 		destroyed, err := ts.Selfdestruct(addr, false)
@@ -67,7 +67,7 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 		reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
 
 		vm := NewVersionMap(nil)
-		ts := newAmsterdamIBS(reader, vm, 0)
+		ts := newAmsterdamTS(reader, vm, 0)
 		t.Cleanup(ts.Close)
 
 		require.NoError(t, ts.CreateAccount(addr, true))
@@ -91,7 +91,7 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 
 		vm := NewVersionMap(nil)
 
-		destroyer := newAmsterdamIBS(reader, vm, 0)
+		destroyer := newAmsterdamTS(reader, vm, 0)
 		t.Cleanup(destroyer.Close)
 		destroyed, err := destroyer.Selfdestruct(addr, false)
 		require.NoError(t, err)
@@ -99,7 +99,7 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 		destroyer.EndTransaction()
 		vm.FlushWrites(finalizedWrites(t, destroyer, sd), true)
 
-		recreator := newAmsterdamIBS(reader, vm, 1)
+		recreator := newAmsterdamTS(reader, vm, 1)
 		t.Cleanup(recreator.Close)
 		require.NoError(t, recreator.CreateAccount(addr, true))
 		require.NoError(t, recreator.SetNonce(addr, 1, tracing.NonceChangeNewContract))
@@ -121,13 +121,13 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 
 		vm := NewVersionMap(nil)
 
-		recreator := newAmsterdamIBS(reader, vm, 1)
+		recreator := newAmsterdamTS(reader, vm, 1)
 		t.Cleanup(recreator.Close)
 		require.NoError(t, recreator.SetNonce(addr, 1, tracing.NonceChangeAuthorization))
 		recreator.EndTransaction()
 		vm.FlushWrites(finalizedWrites(t, recreator, sd), true)
 
-		toucher := newAmsterdamIBS(reader, vm, 0)
+		toucher := newAmsterdamTS(reader, vm, 0)
 		t.Cleanup(toucher.Close)
 		require.NoError(t, toucher.AddBalance(addr, uint256.Int{}, tracing.BalanceChangeUnspecified))
 		toucher.EndTransaction()
@@ -143,7 +143,7 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 		reader := newAccountStateReader(addr) // balance 100
 
 		vm := NewVersionMap(nil)
-		ts := newAmsterdamIBS(reader, vm, 0)
+		ts := newAmsterdamTS(reader, vm, 0)
 		t.Cleanup(ts.Close)
 
 		require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(50), tracing.BalanceChangeUnspecified))
@@ -257,10 +257,9 @@ func TestVersionMapView_GetAccountTable(t *testing.T) {
 		{name: "every field cell over base", setup: func(vm *VersionMap) {
 			vm.WriteBalance(addr, v(0), *uint256.NewInt(50), true)
 			vm.WriteNonce(addr, v(1), 9, true)
-			vm.WriteIncarnation(addr, v(0), 3, true)
 			vm.WriteCodeHash(addr, v(1), cellCode, true)
 		}, base: &committed, acc: with(committed, func(a *accounts.Account) {
-			a.Balance, a.Nonce, a.Incarnation, a.CodeHash = *uint256.NewInt(50), 9, 3, cellCode
+			a.Balance, a.Nonce, a.CodeHash = *uint256.NewInt(50), 9, cellCode
 		}), ok: true, baseReads: 1},
 		{
 			name: "balance cell only, base absent", setup: func(vm *VersionMap) { vm.WriteBalance(addr, v(0), *uint256.NewInt(50), true) },
@@ -271,8 +270,11 @@ func TestVersionMapView_GetAccountTable(t *testing.T) {
 			acc: with(fresh, func(a *accounts.Account) { a.Nonce = 9 }), ok: true, baseReads: 1,
 		},
 		{
-			name: "incarnation cell only, base absent", setup: func(vm *VersionMap) { vm.WriteIncarnation(addr, v(0), 3, true) },
-			acc: with(fresh, func(a *accounts.Account) { a.Incarnation = 3 }), ok: true, baseReads: 1,
+			name: "incarnation on record, base absent", setup: func(vm *VersionMap) {
+				rec := with(fresh, func(a *accounts.Account) { a.Incarnation = 3 })
+				vm.WriteAccountValues(addr, v(0), &rec, true)
+			},
+			acc: with(fresh, func(a *accounts.Account) { a.Incarnation = 3 }), ok: true, baseReads: 0,
 		},
 		{
 			name: "code-hash cell only, base absent", setup: func(vm *VersionMap) { vm.WriteCodeHash(addr, v(0), cellCode, true) },
@@ -295,11 +297,15 @@ func TestVersionMapView_GetAccountTable(t *testing.T) {
 		{name: "revived above an EIP-161 removal", setup: func(vm *VersionMap) {
 			removal(true)(vm)
 			vm.WriteBalance(addr, v(1), *uint256.NewInt(5), true)
-		}, base: &committed, acc: with(committed, bal(5)), ok: true, wasDeleted: true, baseReads: 1},
+		}, base: &committed, acc: with(committed, func(a *accounts.Account) {
+			// A balance-only revival of a removed account is a fresh EOA: incarnation 0,
+			// not the destroyed contract's.
+			a.Balance, a.Incarnation = *uint256.NewInt(5), 0
+		}), ok: true, wasDeleted: true, baseReads: 1},
 		{name: "recreated above an EIP-161 removal", setup: func(vm *VersionMap) {
 			removal(true)(vm)
 			vm.WriteSelfDestruct(addr, v(1), false, true)
-			vm.WriteAddress(addr, v(1), &fresh, true)
+			vm.WriteAccountValues(addr, v(1), &fresh, true)
 			vm.WriteBalance(addr, v(1), *uint256.NewInt(5), true)
 			vm.WriteNonce(addr, v(1), 1, true)
 		}, base: &committed, acc: with(fresh, func(a *accounts.Account) { a.Balance, a.Nonce = *uint256.NewInt(5), 1 }), ok: true, wasDeleted: true},
@@ -320,7 +326,7 @@ func TestVersionMapView_GetAccountTable(t *testing.T) {
 			vm.WriteSelfDestruct(addr, v(1), true, true)
 			vm.WriteBalance(addr, v(1), *uint256.NewInt(3), true)
 		}, base: &committed, acc: with(committed, func(a *accounts.Account) {
-			a.Balance, a.Nonce, a.CodeHash = *uint256.NewInt(3), 0, accounts.EmptyCodeHash
+			a.Balance, a.Nonce, a.CodeHash, a.Incarnation = *uint256.NewInt(3), 0, accounts.EmptyCodeHash, 0
 		}), ok: true, wasDeleted: true, baseReads: 1},
 		{name: "BAL marker over base", setup: func(vm *VersionMap) {
 			vm.WriteAddressExists(addr, v(0), &marker)
@@ -340,11 +346,11 @@ func TestVersionMapView_GetAccountTable(t *testing.T) {
 			vm.WriteBalance(addr, v(0), *uint256.NewInt(50), true)
 		}, base: &committed, acc: with(committed, bal(50)), ok: true, baseReads: 1},
 		{name: "address cell is the base", setup: func(vm *VersionMap) {
-			vm.WriteAddress(addr, v(0), &addrAcc, true)
+			vm.WriteAccountValues(addr, v(0), &addrAcc, true)
 			vm.WriteBalance(addr, v(1), *uint256.NewInt(50), true)
 		}, base: &committed, acc: with(addrAcc, bal(50)), ok: true},
 		{
-			name: "nil address cell falls back to base", setup: func(vm *VersionMap) { vm.WriteAddress(addr, v(0), nil, true) },
+			name: "nil address cell falls back to base", setup: func(vm *VersionMap) { vm.WriteAccountValues(addr, v(0), nil, true) },
 			base: &committed, acc: committed, ok: true, baseReads: 1,
 		},
 		{
@@ -357,7 +363,7 @@ func TestVersionMapView_GetAccountTable(t *testing.T) {
 		},
 		{name: "address cell wins over origin", setup: func(vm *VersionMap) {
 			vm.StoreOriginAccount(addr, &originAcc)
-			vm.WriteAddress(addr, v(0), &addrAcc, true)
+			vm.WriteAccountValues(addr, v(0), &addrAcc, true)
 		}, base: &committed, acc: addrAcc, ok: true},
 		{name: "base read error", baseErr: readErr, err: readErr, baseReads: 1},
 		{

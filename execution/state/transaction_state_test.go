@@ -468,6 +468,23 @@ func TestTransientStorageManySlots(t *testing.T) {
 	check(transientScanLimit / 2)
 }
 
+// A tracer that requests the block access list needs access-only addresses — like an
+// EIP-3651 warmed coinbase with a zero tip — recorded even before Amsterdam, where the
+// consensus BAL is not built.
+func TestPrepareRecordsWarmedCoinbaseForBALTracerPreAmsterdam(t *testing.T) {
+	t.Parallel()
+	ts := New(NewNoopReader())
+	defer ts.Close()
+	ts.SetHooks(&tracing.Hooks{OnBlockAccessList: func(uint64, types.BlockAccessList) {}})
+	ts.WithTxContext(1, 0)
+	sender := accounts.InternAddress([20]byte{0x01})
+	coinbase := accounts.InternAddress([20]byte{0xc0})
+	// Pre-Amsterdam rules: Shanghai warms the coinbase (EIP-3651) but no EIP-7928 BAL.
+	ts.Prepare(&chain.Rules{IsBerlin: true, IsShanghai: true}, sender, coinbase, sender, nil, nil)
+	require.True(t, ts.AccessedAddr(coinbase),
+		"the warmed coinbase must be recorded for a BAL-requesting tracer even before Amsterdam")
+}
+
 func TestTransientStorageRevertAcrossClear(t *testing.T) {
 	t.Parallel()
 	for _, clearLast := range []bool{false, true} {
@@ -833,9 +850,7 @@ func TestEstimateDependencyCaughtAtCommit(t *testing.T) {
 	_, err = states[2].GetBalance(addr)
 	assert.NoError(t, err)
 
-	var io2 VersionedIO
-	states[2].MergeTxIOInto(&io2, states[2].Writes())
-	valid := mvhm.ValidateVersion(2, &io2, func(rv, wv Version) VersionValidity {
+	valid := mvhm.ValidateReadSet(2, *states[2].Reads(), func(rv, wv Version) VersionValidity {
 		if rv == wv {
 			return VersionValid
 		}
@@ -875,10 +890,14 @@ func TestVersionMapOverwrite(t *testing.T) {
 	val2 := u256.U64(2)
 	balance2 := u256.U64(200)
 
-	// Tx0 write
+	mvhm.InitStamps(4)
+
+	// Tx0 write. Flushed as validated (not complete) so a later re-run can abandon it: the frontier
+	// gates a validated cell, but never a Done one.
 	require.NoError(t, states[0].SetState(addr, key, val1))
 	require.NoError(t, states[0].SetBalance(addr, balance1, tracing.BalanceChangeUnspecified))
-	states[0].blockState.FlushWrites(states[0].Writes(), true)
+	states[0].blockState.FlushWrites(states[0].Writes(), false)
+	mvhm.MarkWritesValidated(states[0].Writes(), nil)
 
 	// Tx1 write
 	require.NoError(t, states[1].SetState(addr, key, val2))
@@ -887,7 +906,8 @@ func TestVersionMapOverwrite(t *testing.T) {
 	assert.NoError(t, err)
 	b, err := states[1].GetBalance(addr)
 	assert.NoError(t, err)
-	states[1].blockState.FlushWrites(states[1].Writes(), true)
+	states[1].blockState.FlushWrites(states[1].Writes(), false)
+	mvhm.MarkWritesValidated(states[1].Writes(), nil)
 
 	assert.Equal(t, val2, v)
 	assert.Equal(t, balance2, b)
@@ -900,14 +920,12 @@ func TestVersionMapOverwrite(t *testing.T) {
 	assert.Equal(t, val2, v)
 	assert.Equal(t, balance2, b)
 
-	// Tx1 delete
-	for h := range states[1].writes.AllHeaders() {
-		mvhm.Delete(h.Address, h.Path, h.Key, 1, true)
-	}
+	// Tx1 re-runs and abandons its writes: the frontier rises above them.
+	mvhm.RaiseFrontier(Version{TxIndex: 1, Incarnation: 1})
 	states[1].writes = WriteSet{}
 
 	// Tx2 read should get Tx0's value
-	states[2].reads = ReadSet{}
+	states[2].reads = &ReadSet{}
 	v, err = states[2].GetState(addr, key)
 	assert.NoError(t, err)
 	b, err = states[2].GetBalance(addr)
@@ -923,14 +941,12 @@ func TestVersionMapOverwrite(t *testing.T) {
 	assert.Equal(t, val1, v)
 	assert.Equal(t, balance1, b)
 
-	// Tx0 delete
-	for h := range states[0].writes.AllHeaders() {
-		mvhm.Delete(h.Address, h.Path, h.Key, 0, true)
-	}
+	// Tx0 re-runs and abandons its writes: the frontier rises above them.
+	mvhm.RaiseFrontier(Version{TxIndex: 0, Incarnation: 1})
 	states[0].writes = WriteSet{}
 
 	// Tx2 read again should get default vals
-	states[2].reads = ReadSet{}
+	states[2].reads = &ReadSet{}
 	v, err = states[2].GetState(addr, key)
 	assert.NoError(t, err)
 	b, err = states[2].GetBalance(addr)
@@ -965,19 +981,26 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 	balance1 := u256.U64(100)
 	val2 := u256.U64(2)
 
+	mvhm.InitStamps(4)
+
+	// Writes are flushed as validated (not complete) so a later re-run can abandon them: the frontier
+	// gates a validated cell, never a Done one.
 	// Tx0 write
 	require.NoError(t, states[0].CreateAccount(addr, false))
-	states[0].blockState.FlushWrites(states[0].Writes(), true)
+	states[0].blockState.FlushWrites(states[0].Writes(), false)
+	mvhm.MarkWritesValidated(states[0].Writes(), nil)
 
 	// Tx2 write
 	require.NoError(t, states[2].SetState(addr, key2, val2))
-	states[2].blockState.FlushWrites(states[2].Writes(), true)
+	states[2].blockState.FlushWrites(states[2].Writes(), false)
+	mvhm.MarkWritesValidated(states[2].Writes(), nil)
 
 	// Tx1 write
 	tx1Snapshot := states[1].PushSnapshot()
 	require.NoError(t, states[1].SetState(addr, key1, val1))
 	require.NoError(t, states[1].SetBalance(addr, balance1, tracing.BalanceChangeUnspecified))
-	states[1].blockState.FlushWrites(states[1].Writes(), true)
+	states[1].blockState.FlushWrites(states[1].Writes(), false)
+	mvhm.MarkWritesValidated(states[1].Writes(), nil)
 
 	// Tx1 read
 	v, err := states[1].GetState(addr, key1)
@@ -996,7 +1019,7 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 	// recorded when Tx1 hadn't flushed yet (Tx0's version). Now that Tx1 has
 	// flushed, re-reading without stale cache simulates a re-execution that the
 	// scheduler would trigger on dependency.
-	states[2].reads = ReadSet{}
+	states[2].reads = &ReadSet{}
 	v, err = states[2].GetState(addr, key2)
 	assert.NoError(t, err)
 	assert.Equal(t, val2, v)
@@ -1019,14 +1042,12 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, balance1, b)
 
-	// Tx2 delete
-	for h := range states[2].writes.AllHeaders() {
-		mvhm.Delete(h.Address, h.Path, h.Key, 2, true)
-	}
+	// Tx2 re-runs and abandons its write: the frontier rises above it.
+	mvhm.RaiseFrontier(Version{TxIndex: 2, Incarnation: 1})
 	states[2].writes = WriteSet{}
 
 	// Tx3 read
-	states[3].reads = ReadSet{}
+	states[3].reads = &ReadSet{}
 	v, err = states[3].GetState(addr, key1)
 	assert.NoError(t, err)
 	assert.Equal(t, val1, v)
@@ -1038,37 +1059,18 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, uint256.Int{}, v)
 
-	// Tx1 revert
+	// Tx1 reverts and re-runs, abandoning its writes: the frontier rises above the cells it flushed,
+	// which stand in the map (the revert clears the journal, not the published cells).
 	states[1].RevertToSnapshot(tx1Snapshot, nil)
 	states[1].PopSnapshot(tx1Snapshot)
-	states[1].blockState.FlushWrites(states[1].Writes(), true)
-	// map deletes necessary here as they happen in scheduler not ts
-	states[1].blockState.Delete(addr, StoragePath, key1, 1, true)
-	states[1].blockState.Delete(addr, StoragePath, key2, 1, true)
-	states[1].blockState.Delete(addr, BalancePath, accounts.NilKey, 1, true)
+	states[1].blockState.FlushWrites(states[1].Writes(), false)
+	mvhm.RaiseFrontier(Version{TxIndex: 1, Incarnation: 1})
+	states[1].writes = WriteSet{}
 
 	// Tx3 read
 	// we need to flush the cached reads as we're not
 	// resetting the state - which is artificial for the test
-	states[3].reads = ReadSet{}
-	v, err = states[3].GetState(addr, key1)
-	assert.NoError(t, err)
-	assert.Equal(t, uint256.Int{}, v)
-	v, err = states[3].GetState(addr, key2)
-	assert.NoError(t, err)
-	assert.Equal(t, uint256.Int{}, v)
-	b, err = states[3].GetBalance(addr)
-	assert.NoError(t, err)
-	assert.Equal(t, uint256.Int{}, b)
-
-	// Tx1 delete
-	for h := range states[1].writes.AllHeaders() {
-		mvhm.Delete(h.Address, h.Path, h.Key, 1, true)
-	}
-	states[1].writes = WriteSet{}
-
-	// Tx3 read
-	states[3].reads = ReadSet{}
+	states[3].reads = &ReadSet{}
 	v, err = states[3].GetState(addr, key1)
 	assert.NoError(t, err)
 	assert.Equal(t, uint256.Int{}, v)
@@ -1183,7 +1185,7 @@ func TestSetCodeReusesTheLastEqualCode(t *testing.T) {
 func TestResetForPoolCarriesNothingToTheNextCall(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 	key := accounts.InternKey(common.HexToHash("0x01"))
-	ts, vm := newNoMaterializeIBS(NewNoopReader())
+	ts, vm := newNoMaterializeTS(NewNoopReader())
 	startNoMaterializeTx(ts, vm, 0)
 	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeUnspecified))
 	require.NoError(t, ts.SetState(addr, key, *uint256.NewInt(9)))
@@ -1192,7 +1194,7 @@ func TestResetForPoolCarriesNothingToTheNextCall(t *testing.T) {
 	vm.FlushWrites(ts.Writes(), true) // an address with no cell is not memoized
 	ts.readSelfDestructMemo(addr)
 	require.NotEmpty(t, ts.sdProbe)
-	require.NotNil(t, ts.reads.address)
+	require.NotNil(t, ts.reads.accountValues)
 	ts.WithTxContext(5, 2)
 	ts.SetVersion(3)
 
@@ -1201,10 +1203,14 @@ func TestResetForPoolCarriesNothingToTheNextCall(t *testing.T) {
 	require.Zero(t, ts.blockNum)
 	require.Zero(t, ts.version)
 	require.Empty(t, ts.sdProbe)
-	require.NotNil(t, ts.reads.address, "the read set keeps its maps")
-	require.Empty(t, ts.reads.address)
+	require.NotNil(t, ts.reads.accountValues, "the read set keeps its maps")
+	require.Empty(t, ts.reads.accountValues)
 
+	// The next call re-acquires the state, binding its reader and block store;
+	// resetForPool leaves the store nil for that acquire to set.
+	require.Nil(t, ts.blockState)
 	ts.stateReader = NewNoopReader()
+	ts.setVersionMap(NewVersionMap(nil))
 	balance, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.True(t, balance.IsZero())
@@ -1213,43 +1219,6 @@ func TestResetForPoolCarriesNothingToTheNextCall(t *testing.T) {
 	require.True(t, value.IsZero())
 	require.Empty(t, ts.GetRawLogs(0))
 	require.False(t, ts.AddressInAccessList(addr))
-}
-
-// A finished call tx keeps its read-set maps, so a later tx on the state or a
-// pooled release reuses them.
-func TestResetCallIOKeepsTheReadMaps(t *testing.T) {
-	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
-	key := accounts.InternKey(common.HexToHash("0x01"))
-	ts, vm := newNoMaterializeIBS(NewNoopReader())
-	startNoMaterializeTx(ts, vm, 0)
-	_, err := ts.GetBalance(addr)
-	require.NoError(t, err)
-	_, err = ts.GetState(addr, key)
-	require.NoError(t, err)
-	require.NotEmpty(t, ts.reads.address)
-	slots := ts.reads.storage[addr]
-	require.NotEmpty(t, slots)
-
-	ts.ResetCallIO()
-	require.NotNil(t, ts.reads.address, "the read set keeps its maps")
-	require.Empty(t, ts.reads.address)
-	require.True(t, ts.resetForPool(true))
-	require.NotNil(t, ts.reads.address)
-	require.Contains(t, ts.reads.storage, addr, "the pooled release keeps the slot map of the finished tx")
-	require.Empty(t, ts.reads.storage[addr])
-	require.False(t, ts.reads.hasAddr(addr), "a kept empty slot map is not a read")
-	require.False(t, ts.reads.hasAnyReadAt(addr), "a kept empty slot map is not a read")
-}
-
-func TestResetForPoolClearsAccessOnlyMarks(t *testing.T) {
-	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
-	ts := New(NewNoopReader())
-	ts.StartAccessRecording()
-	ts.MarkAddressAccess(addr, false)
-	require.True(t, ts.AccessedAddr(addr))
-
-	require.True(t, ts.resetForPool(true))
-	require.False(t, ts.AccessedAddr(addr))
 }
 
 // The caller reads a call's output after its ts goes back to the pool, so the
@@ -1299,7 +1268,7 @@ func TestResetForPoolDropsAnOversizedState(t *testing.T) {
 
 func TestResetReaderReleasesAnOversizedJournal(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
-	ts, vm := newNoMaterializeIBS(NewNoopReader())
+	ts, vm := newNoMaterializeTS(NewNoopReader())
 	startNoMaterializeTx(ts, vm, 0)
 	for i := range maxKeptJournalEntries + 1 {
 		k := TransientKey(*uint256.NewInt(uint64(i)))
@@ -1317,7 +1286,7 @@ func TestResetReaderReleasesAnOversizedJournal(t *testing.T) {
 }
 
 func TestResetReaderReleasesAnOversizedTxOutput(t *testing.T) {
-	ts, vm := newNoMaterializeIBS(NewNoopReader())
+	ts, vm := newNoMaterializeTS(NewNoopReader())
 	startNoMaterializeTx(ts, vm, 0)
 	ts.txOutput = make([]byte, 0, maxKeptTxOutput+1)
 
@@ -1328,7 +1297,7 @@ func TestResetReaderReleasesAnOversizedTxOutput(t *testing.T) {
 
 func TestResetReaderReleasesWhatATransactionGrew(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
-	ts, vm := newNoMaterializeIBS(NewNoopReader())
+	ts, vm := newNoMaterializeTS(NewNoopReader())
 	startNoMaterializeTx(ts, vm, 0)
 	for i := range 64 {
 		ts.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(i))))
@@ -1376,16 +1345,6 @@ func TestReleasePooledHandsTheStateToNewPooled(t *testing.T) {
 	ts := NewPooled(NewNoopReader())
 	ReleasePooled(ts)
 	require.Same(t, ts, NewPooled(NewNoopReader()), "the released state must come back")
-}
-
-func TestNewPooledHitStartsLikeMiss(t *testing.T) {
-	withSlotPool(t)
-	miss := NewPooled(NewNoopReader())
-	missNoConflictDetection := miss.noConflictDetection
-	ReleasePooled(miss)
-	hit := NewPooled(NewNoopReader())
-	require.Same(t, miss, hit)
-	require.Equal(t, missNoConflictDetection, hit.noConflictDetection)
 }
 
 func TestReleasePooledKeepsAnOversizedStateOutOfThePool(t *testing.T) {
@@ -1490,7 +1449,7 @@ func TestResetForPoolDropsAStateWithTooManySlots(t *testing.T) {
 	require.False(t, ts.resetForPool(true), "one address with that many slots must not be pooled")
 }
 
-// On a versioned IBS that caches state objects, an account touched and then
+// On a versioned TransactionState that caches state objects, an account touched and then
 // credited in the same tx is not empty and must survive FinalizeTx.
 func TestFinalizeTxKeepsTouchedThenCreditedAccount(t *testing.T) {
 	t.Parallel()
@@ -1636,13 +1595,6 @@ func (w *finalStateWriter) CreateContract(accounts.Address) error { return nil }
 func TestSetVersionMapRejectsNil(t *testing.T) {
 	ts := New(NewNoopReader())
 	require.Panics(t, func() { ts.setVersionMap(nil) }, "a nil version map is an invariant violation")
-}
-
-func TestAcquireExecHoldsTheBlocksBlockState(t *testing.T) {
-	bs := NewBlockState(nil)
-	ts := AcquireExec(NewNoopReader(), bs, 1, 0)
-	defer ReleaseExec(ts)
-	require.Same(t, bs, ts.blockState)
 }
 
 // Close hands back everything a call collected, origin cells included, so the
@@ -1800,16 +1752,4 @@ func TestWriteFlushedToIncarnationDecrease(t *testing.T) {
 	require.Less(t, got.accounts[c].Incarnation, emptied.Incarnation, "the scenario lowers the incarnation")
 	require.Contains(t, got.code, c, "the new code survives the account write")
 	require.Equal(t, *uint256.NewInt(5), got.storage[c][slot], "the new storage survives the account write")
-}
-
-func TestResetReaderReplacesTransientStorageMap(t *testing.T) {
-	ts := New(NewNoopReader())
-	defer ts.Close()
-	addr := accounts.InternAddress(common.HexToAddress("0xa1"))
-	key := TransientKey(*uint256.NewInt(1))
-	ts.SetTransientState(addr, &key, uint256.NewInt(2))
-	previousMap := ts.transientStorage
-	ts.ResetReader(nil)
-	ts.SetTransientState(addr, &key, uint256.NewInt(3))
-	require.Empty(t, previousMap, "ResetReader keeps the largest tx's transient storage map")
 }

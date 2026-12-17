@@ -34,7 +34,7 @@ import (
 // kind on the versioned path. See TestJournalDirtySymmetry for the complementary
 // per-kind dirty accounting.
 
-func revertIBS(reader StateReader) *TransactionState {
+func revertTS(reader StateReader) *TransactionState {
 	ts := NewWithVersionMap(reader, NewVersionMap(nil))
 	ts.WithTxContext(0, 0)
 	ts.SetVersion(0)
@@ -54,7 +54,7 @@ func committedAccountReader(addr accounts.Address, nonce uint64, balance uint64,
 func TestJournalRevert_Balance(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xba, 0x01})
-	ts := revertIBS(committedAccountReader(addr, 1, 1000, nil))
+	ts := revertTS(committedAccountReader(addr, 1, 1000, nil))
 
 	snap := ts.PushSnapshot()
 	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(500), tracing.BalanceChangeUnspecified))
@@ -71,7 +71,7 @@ func TestJournalRevert_Balance(t *testing.T) {
 func TestJournalRevert_Nonce(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xba, 0x02})
-	ts := revertIBS(committedAccountReader(addr, 5, 10, nil))
+	ts := revertTS(committedAccountReader(addr, 5, 10, nil))
 
 	snap := ts.PushSnapshot()
 	require.NoError(t, ts.SetNonce(addr, 9, tracing.NonceChangeUnspecified))
@@ -92,7 +92,7 @@ func TestJournalRevert_Storage(t *testing.T) {
 	acc := accounts.NewAccount()
 	acc.Nonce, acc.Incarnation = 1, 1
 	reader := &storageReader{addr: addr, account: &acc, storage: map[accounts.StorageKey]uint256.Int{key: *uint256.NewInt(7)}}
-	ts := revertIBS(reader)
+	ts := revertTS(reader)
 
 	snap := ts.PushSnapshot()
 	require.NoError(t, ts.SetState(addr, key, *uint256.NewInt(42)))
@@ -110,7 +110,7 @@ func TestJournalRevert_Code(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xba, 0x04})
 	oldCode := []byte{0x60, 0x01}
-	ts := revertIBS(committedAccountReader(addr, 1, 1, oldCode))
+	ts := revertTS(committedAccountReader(addr, 1, 1, oldCode))
 	oldHash := accounts.InternCodeHash(crypto.Keccak256Hash(oldCode))
 
 	snap := ts.PushSnapshot()
@@ -130,7 +130,7 @@ func TestJournalRevert_Code(t *testing.T) {
 
 func TestJournalRevert_Refund(t *testing.T) {
 	t.Parallel()
-	ts := revertIBS(&emptyReader{})
+	ts := revertTS(&emptyReader{})
 
 	snap := ts.PushSnapshot()
 	ts.AddRefund(7)
@@ -143,7 +143,7 @@ func TestJournalRevert_Refund(t *testing.T) {
 func TestJournalRevert_AccessListAccount(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xba, 0x05})
-	ts := revertIBS(&emptyReader{})
+	ts := revertTS(&emptyReader{})
 
 	snap := ts.PushSnapshot()
 	ts.AddAddressToAccessList(addr)
@@ -157,7 +157,7 @@ func TestJournalRevert_AccessListSlot(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xba, 0x06})
 	slot := accounts.InternKey([32]byte{0x02})
-	ts := revertIBS(&emptyReader{})
+	ts := revertTS(&emptyReader{})
 	ts.AddAddressToAccessList(addr)
 
 	snap := ts.PushSnapshot()
@@ -174,7 +174,7 @@ func TestJournalRevert_TransientStorage(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xba, 0x07})
 	key := TransientKey(*uint256.NewInt(1))
-	ts := revertIBS(&emptyReader{})
+	ts := revertTS(&emptyReader{})
 
 	snap := ts.PushSnapshot()
 	ts.SetTransientState(addr, &key, uint256.NewInt(99))
@@ -187,7 +187,7 @@ func TestJournalRevert_TransientStorage(t *testing.T) {
 func TestJournalRevert_Selfdestruct(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xba, 0x08})
-	ts := revertIBS(committedAccountReader(addr, 1, 1000, []byte{0x60, 0x01}))
+	ts := revertTS(committedAccountReader(addr, 1, 1000, []byte{0x60, 0x01}))
 
 	snap := ts.PushSnapshot()
 	_, err := ts.Selfdestruct(addr, false)
@@ -207,7 +207,7 @@ func TestJournalRevert_Selfdestruct(t *testing.T) {
 
 func TestJournalRevert_FrameApproval(t *testing.T) {
 	t.Parallel()
-	ts := revertIBS(&emptyReader{})
+	ts := revertTS(&emptyReader{})
 	payer := accounts.InternAddress([20]byte{0xfa, 0x01})
 	ctx := ts.NewFrameContext(&types.FrameTransaction{}, uint256.Int{})
 	prevPayer, prevApproved := ctx.Payer, ctx.SenderApproved
@@ -224,7 +224,7 @@ func TestJournalRevert_FrameApproval(t *testing.T) {
 
 func TestJournalRevert_FrameStateGas(t *testing.T) {
 	t.Parallel()
-	ts := revertIBS(&emptyReader{})
+	ts := revertTS(&emptyReader{})
 	ctx := ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{Limits: mdgas.MdGas{State: 10}}}}, uint256.Int{})
 
 	snap := ts.PushSnapshot()
@@ -239,7 +239,7 @@ func TestJournalRevert_FrameTransient(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xfa, 0x03})
 	key := TransientKey(*uint256.NewInt(1))
-	ts := revertIBS(&emptyReader{})
+	ts := revertTS(&emptyReader{})
 	ts.SetTransientState(addr, &key, uint256.NewInt(55))
 
 	snap := ts.PushSnapshot()
@@ -261,7 +261,7 @@ func TestJournalRevert_FrameStorageOwner(t *testing.T) {
 
 	t.Run("install_then_revert_removes_owner", func(t *testing.T) {
 		t.Parallel()
-		ts := revertIBS(&emptyReader{})
+		ts := revertTS(&emptyReader{})
 		ctx := ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{Limits: mdgas.MdGas{State: 100}}}}, uint256.Int{})
 
 		snap := ts.PushSnapshot()
@@ -275,7 +275,7 @@ func TestJournalRevert_FrameStorageOwner(t *testing.T) {
 
 	t.Run("overwrite_then_revert_refunds_outer_frame", func(t *testing.T) {
 		t.Parallel()
-		ts := revertIBS(&emptyReader{})
+		ts := revertTS(&emptyReader{})
 		ctx := ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{
 			{Limits: mdgas.MdGas{State: 100}},
 			{Limits: mdgas.MdGas{State: 100}},
@@ -303,14 +303,14 @@ func TestJournalRevert_FrameStorageOwner(t *testing.T) {
 func TestJournalRevert_BalanceCreateOnAbsent(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xba, 0x09})
-	ts := revertIBS(&emptyReader{})
+	ts := revertTS(&emptyReader{})
 
 	snap := ts.PushSnapshot()
 	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(500), tracing.BalanceChangeUnspecified))
 	exists, err := ts.Exist(addr)
 	require.NoError(t, err)
 	require.True(t, exists, "AddBalance created the absent account")
-	require.True(t, ts.hasWrite(addr, AddressPath, accounts.NilKey), "create records the AddressPath write OCC needs")
+	require.True(t, ts.hasWrite(addr, ValuesPath, accounts.NilKey), "create records the ValuesPath write OCC needs")
 	require.True(t, ts.hasWrite(addr, BalancePath, accounts.NilKey), "the balance write is recorded")
 
 	ts.RevertToSnapshot(snap, nil)
@@ -320,21 +320,21 @@ func TestJournalRevert_BalanceCreateOnAbsent(t *testing.T) {
 	bal, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.True(t, bal.IsZero(), "revert restores the absent balance")
-	require.False(t, ts.hasWrite(addr, AddressPath, accounts.NilKey), "revert drops the created AddressPath write")
+	require.False(t, ts.hasWrite(addr, ValuesPath, accounts.NilKey), "revert drops the created ValuesPath write")
 	require.False(t, ts.hasWrite(addr, BalancePath, accounts.NilKey), "revert drops the balance write")
 }
 
 func TestJournalRevert_NonceCreateOnAbsent(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xba, 0x0a})
-	ts := revertIBS(&emptyReader{})
+	ts := revertTS(&emptyReader{})
 
 	snap := ts.PushSnapshot()
 	require.NoError(t, ts.SetNonce(addr, 3, tracing.NonceChangeUnspecified))
 	exists, err := ts.Exist(addr)
 	require.NoError(t, err)
 	require.True(t, exists, "SetNonce created the absent account")
-	require.True(t, ts.hasWrite(addr, AddressPath, accounts.NilKey), "create records the AddressPath write OCC needs")
+	require.True(t, ts.hasWrite(addr, ValuesPath, accounts.NilKey), "create records the ValuesPath write OCC needs")
 	require.True(t, ts.hasWrite(addr, NoncePath, accounts.NilKey), "the nonce write is recorded")
 
 	ts.RevertToSnapshot(snap, nil)
@@ -344,7 +344,7 @@ func TestJournalRevert_NonceCreateOnAbsent(t *testing.T) {
 	nonce, err := ts.GetNonce(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(0), nonce, "revert restores the absent nonce")
-	require.False(t, ts.hasWrite(addr, AddressPath, accounts.NilKey), "revert drops the created AddressPath write")
+	require.False(t, ts.hasWrite(addr, ValuesPath, accounts.NilKey), "revert drops the created ValuesPath write")
 	require.False(t, ts.hasWrite(addr, NoncePath, accounts.NilKey), "revert drops the nonce write")
 }
 
@@ -357,7 +357,7 @@ func TestSelfdestructThenBalanceKeepsRecord(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xba, 0x0b})
 	code := []byte{0x60, 0x01}
 	codeHash := accounts.InternCodeHash(crypto.Keccak256Hash(code))
-	ts := revertIBS(committedAccountReader(addr, 7, 1000, code))
+	ts := revertTS(committedAccountReader(addr, 7, 1000, code))
 
 	_, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
@@ -385,7 +385,7 @@ func TestSelfdestructThenNonceKeepsRecord(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xba, 0x0c})
 	code := []byte{0x60, 0x01}
 	codeHash := accounts.InternCodeHash(crypto.Keccak256Hash(code))
-	ts := revertIBS(committedAccountReader(addr, 7, 1000, code))
+	ts := revertTS(committedAccountReader(addr, 7, 1000, code))
 
 	_, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)

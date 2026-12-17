@@ -115,8 +115,8 @@ func (mb *AssembledBlock) TxnsRlpSize(withAdditional ...types.Transaction) int {
 type BlockAssembler struct {
 	*AssembledBlock
 	cfg            AssemblerCfg
-	balBuilder     *state.BlockAccessListBuilder
-	balRejectedGas uint64
+	balBuilder     *state.BlockAccessListBuilder // nil when the block carries no access list
+	balRejectedGas uint64                        // EIP-7928: execution gas of txs skipped to keep the BAL under its item budget
 	interruptedAt  time.Time
 	writeSets      []*state.WriteSet // per-phase writes, applied by the builder in order
 	blockRules     *chain.Rules
@@ -129,6 +129,9 @@ func (ba *BlockAssembler) BALRejectedGas() uint64 { return ba.balRejectedGas }
 
 func NewBlockAssembler(cfg AssemblerCfg, block *AssembledBlock) *BlockAssembler {
 	ba := &BlockAssembler{AssembledBlock: block, cfg: cfg}
+	if ba.HasBAL() {
+		ba.balBuilder = state.NewBlockAccessListBuilder()
+	}
 	blockContext := protocol.NewEVMBlockContext(
 		block.Header, protocol.GetHashFn(block.Header, nil), cfg.Engine, accounts.NilAddress, cfg.ChainConfig,
 	)
@@ -148,7 +151,10 @@ func (ba *BlockAssembler) WriteSets() []*state.WriteSet {
 func (ba *BlockAssembler) recordPhase(ts *state.TransactionState, writes *state.WriteSet) {
 	ba.writeSets = append(ba.writeSets, writes)
 	if ba.balBuilder != nil {
-		ba.balBuilder.Add(ts.TxnIndex(), ts.Reads(), writes)
+		// The builder attributes each change by the write's own version, so phases
+		// are sequenced contiguously via Next() — a skipped pre-block init (some
+		// test paths) or rejected tx advances no index.
+		ba.balBuilder.Add(ba.balBuilder.Next(), *ts.Reads(), writes)
 	}
 	// Keep the version map current even when finalization updates an account
 	// that an earlier transaction already wrote.
@@ -369,7 +375,7 @@ func (ba *BlockAssembler) AddTransactions(
 			state.ReleaseExec(cur)
 			return coalescedLogs, true, err
 		}
-		if reservedItems != 0 && !ba.balBuilder.CanAdd(cur.Reads(), writes, maxItems) {
+		if reservedItems != 0 && !ba.balBuilder.CanAdd(*cur.Reads(), writes, maxItems) {
 			// Bound the work spent on BAL rejections across batches without charging the block.
 			ba.balRejectedGas += gasAfterTxn.BlockExecution - ba.gasUsed.BlockExecution
 			logger.Debug(
@@ -428,6 +434,12 @@ func (ba *BlockAssembler) AssembleBlock(ts *state.TransactionState, tx kv.Tempor
 		return nil, err
 	}
 	ba.recordPhase(cur, writes)
+	// Publish finalize-phase writes to the versionMap, mirroring the init and
+	// per-tx phases: the versioned commit loop normalizes each phase against the
+	// map and prefers the map value, so a finalize update to an address already
+	// written earlier in the block (fee recipient, withdrawal target) must be
+	// visible there or the commit reuses the stale pre-finalize value.
+	cur.FlushWritesToVersionMap(writes)
 	if ba.balBuilder != nil {
 		ba.BlockAccessList = ba.balBuilder.Build()
 		if ba.cfg.ChainConfig.IsEIPEnabled(7928, header.Time) {

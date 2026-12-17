@@ -146,11 +146,11 @@ func (g *Regenerator) GetBlockAccessListBytes(ctx context.Context, cfg *chain.Co
 	if block == nil {
 		return nil, nil
 	}
-	vio, err := RederiveFromHistory(ctx, cfg, g.engine, g.blockReader, tx, block, blockStartTxNum, g.logger)
+	built, err := RederiveFromHistory(ctx, cfg, g.engine, g.blockReader, tx, block, blockStartTxNum, g.logger)
 	if err != nil {
 		return nil, err
 	}
-	bal := vio.AsBlockAccessList()
+	bal := built.Build()
 	computedHash := bal.Hash()
 	if computedHash != *header.BlockAccessListHash {
 		// A canonical block whose replay diverges from its commitment is a
@@ -185,9 +185,9 @@ func (g *Regenerator) historyStartTxNum(ctx context.Context, tx kv.TemporalTx, b
 }
 
 // RederiveFromHistory replays block on the state history at blockStartTxNum,
-// the txNum of its init system call, and returns the I/O its access list is
+// the txNum of its init system call, and returns the builder its access list is
 // built from.
-func RederiveFromHistory(ctx context.Context, cfg *chain.Config, engine rules.Engine, blockReader dbservices.FullBlockReader, tx kv.TemporalTx, block *types.Block, blockStartTxNum uint64, logger log.Logger) (*state.VersionedIO, error) {
+func RederiveFromHistory(ctx context.Context, cfg *chain.Config, engine rules.Engine, blockReader dbservices.FullBlockReader, tx kv.TemporalTx, block *types.Block, blockStartTxNum uint64, logger log.Logger) (*state.BlockAccessListBuilder, error) {
 	ts := state.New(state.NewHistoryReaderV3(tx, blockStartTxNum))
 	defer ts.Close()
 	getHeader := func(hash common.Hash, number uint64) (*types.Header, error) {

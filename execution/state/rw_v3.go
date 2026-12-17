@@ -77,8 +77,7 @@ func (rs *StateV3) SetTxNum(txNum uint64) {
 // ApplyWrites writes a finalized write-set directly to the shared
 // domains — the single write-set commit path shared by the parallel executor and
 // block production. Writes carry complete account state, so no domain reads are
-// needed to reconstruct the serialised account. domains keeps the code bytes of
-// writes without a copy, so callers must not change them after the call.
+// needed to reconstruct the serialised account.
 func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.TemporalTx, blockNum, txNum uint64, trace bool) error {
 	if writes != nil && !writes.IsEmpty() {
 		// One buffer for every storage key this call writes: consumers copy what they keep.
@@ -122,9 +121,19 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 				ensure(a).nonce = g.Some(vw.Val)
 			}
 		}
-		if writes.hasPath(IncarnationPath) {
-			for a, vw := range writes.Incarnations() {
-				ensure(a).incarnation = g.Some(vw.Val)
+		// Incarnation, self-destruct and create-contract are folded into the
+		// accountValues cell, so all three share its presence check.
+		if writes.hasPath(ValuesPath) {
+			for a, vw := range writes.AccountValues() {
+				if !vw.Val.IsNil() {
+					ensure(a).incarnation = g.Some(vw.Val.incarnation)
+				}
+			}
+			for a, vw := range writes.SelfDestructs() {
+				ensure(a).selfDestruct = vw.Val
+			}
+			for a, vw := range writes.CreateContracts() {
+				ensure(a).createContract = vw.Val
 			}
 		}
 		// CodeHashes before Codes: an explicit CodeHashPath write wins; a code
@@ -139,16 +148,6 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 				d := ensure(a)
 				d.code = vw.Val.Bytes
 				d.codeWritten = true
-			}
-		}
-		if writes.hasPath(SelfDestructPath) {
-			for a, vw := range writes.SelfDestructs() {
-				ensure(a).selfDestruct = vw.Val
-			}
-		}
-		if writes.hasPath(CreateContractPath) {
-			for a, vw := range writes.CreateContracts() {
-				ensure(a).createContract = vw.Val
 			}
 		}
 		if writes.hasPath(StoragePath) {
@@ -308,7 +307,7 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 					if err := domains.DomainDel(kv.CodeDomain, roTx, address[:], txNum, nil); err != nil {
 						return err
 					}
-				} else if err := domains.DomainPutOwned(kv.CodeDomain, roTx, address[:], d.code, txNum, prevCode); err != nil {
+				} else if err := domains.DomainPut(kv.CodeDomain, roTx, address[:], d.code, txNum, prevCode); err != nil {
 					return err
 				}
 			}
@@ -530,13 +529,11 @@ func (c *versionedWriteCollector) UpdateAccountData(address accounts.Address, or
 		}
 		c.rs.accountsMutex.RUnlock()
 	}
-	if needsCleanup {
-		c.writes.SetSelfDestruct(address, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: address, Path: SelfDestructPath}, Val: true})
-	}
-
 	c.writes.SetBalance(address, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: address, Path: BalancePath}, Val: accountCopy.Balance})
 	c.writes.SetNonce(address, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: address, Path: NoncePath}, Val: accountCopy.Nonce})
-	c.writes.SetIncarnation(address, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: address, Path: IncarnationPath}, Val: accountCopy.Incarnation})
+	avVW := &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: address, Path: ValuesPath}, Val: accountValues{selfDestruct: needsCleanup}}
+	avVW.Val.setAccount(address, &accountCopy)
+	c.writes.SetAccountValues(address, avVW)
 	c.writes.SetCodeHash(address, &VersionedWrite[accounts.CodeHash]{WriteHeader: WriteHeader{Address: address, Path: CodeHashPath}, Val: accountCopy.CodeHash})
 
 	c.rs.accountsMutex.Lock()
@@ -569,8 +566,8 @@ func (c *versionedWriteCollector) UpdateAccountCode(address accounts.Address, in
 }
 
 func (c *versionedWriteCollector) DeleteAccount(address accounts.Address, original *accounts.Account) error {
-	// IBS records any accompanying incarnation change separately.
-	c.writes.SetSelfDestruct(address, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: address, Path: SelfDestructPath}, Val: true})
+	// TransactionState records any accompanying incarnation change separately.
+	c.writes.accountValuesVW(address, Version{}).Val.selfDestruct = true
 
 	c.rs.accountsMutex.Lock()
 	obj, ok := c.rs.accounts[address]

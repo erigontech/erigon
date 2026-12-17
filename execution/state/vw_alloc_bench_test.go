@@ -13,7 +13,7 @@ import (
 )
 
 // BenchmarkSetBalance exercises the typed write-set Set path that the
-// IBS hot recordWriteBalance helper uses on every BalancePath emit.
+// TransactionState hot recordWriteBalance helper uses on every BalancePath emit.
 // Target: zero allocs/op (struct allocation aside).
 func BenchmarkSetBalance(b *testing.B) {
 	addr := accounts.InternAddress([20]byte{0x01})
@@ -78,9 +78,9 @@ func BenchmarkSetAddress(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		s.SetAddress(addr, &VersionedWrite[*accounts.Account]{
-			WriteHeader: WriteHeader{Address: addr, Path: AddressPath},
-			Val:         a,
+		s.SetAccountValues(addr, &VersionedWrite[accountValues]{
+			WriteHeader: WriteHeader{Address: addr, Path: ValuesPath},
+			Val:         avRecord(a),
 		})
 	}
 }
@@ -319,6 +319,7 @@ func BenchmarkCreatedContractSetCode(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		ts := NewPooled(reader)
+		ts.setVersionMap(NewVersionMap(nil))
 		ts.WithTxContext(1, 0)
 		for _, a := range addrs {
 			if err := ts.CreateAccount(a, true); err != nil {

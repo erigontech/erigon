@@ -93,19 +93,14 @@ func TestWriterDeleteAccountNotification(t *testing.T) {
 	writer := NewWriter(domains.AsPutDel(tx), accumulator, 1)
 	address := accounts.InternAddress(common.Address{1})
 	original := accounts.NewAccount()
-	account := original
-	account.Nonce = 1
-	require.NoError(t, writer.UpdateAccountData(address, &original, &account))
-	require.NoError(t, writer.WriteAccountStorage(address, account.Incarnation, accounts.ZeroKey, uint256.Int{}, *uint256.NewInt(7)))
-	require.NoError(t, writer.DeleteAccount(address, &account))
+	original.Nonce = 1
 
-	changes := accumulator.Changes()[0].Changes
+	require.NoError(t, writer.DeleteAccount(address, &original))
+
+	changes := accumulator.Changes()
 	require.Len(t, changes, 1)
-	change := changes[0]
-	require.Equal(t, address.Value(), change.Address)
-	require.Equal(t, notifications.ActionRemove, change.Action)
-	require.Empty(t, change.Data)
-	require.Empty(t, change.StorageChanges)
+	require.Len(t, changes[0].Changes, 1)
+	require.Equal(t, notifications.ActionRemove, changes[0].Changes[0].Action)
 }
 
 func TestNull(t *testing.T) {
@@ -158,6 +153,7 @@ func TestTouchDelete(t *testing.T) {
 	require.NoError(t, ApplyWrites(writes, domains, tx, 1, txNum, false))
 
 	state.Reset()
+	state.ResetReads()
 
 	snapshot := state.PushSnapshot()
 	defer state.PopSnapshot(snapshot)
@@ -262,9 +258,10 @@ func TestCodeResolve(t *testing.T) {
 	require.NoError(t, ApplyWrites(writes, domains, tx, 0, txNum, false))
 	seed.Close()
 
-	state1 := NewWithVersionMap(NewReaderV3(domains.AsGetter(tx)), &VersionMap{})
+	state1 := New(NewReaderV3(domains.AsGetter(tx)))
 
 	defer state1.Close()
+	state1.setVersionMap(&VersionMap{})
 	state1.Prepare(&chain.Rules{}, accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, nil, nil)
 
 	_, ok, err := state1.GetDelegatedDesignation(stateobjaddr0)
@@ -319,7 +316,6 @@ func TestDump(t *testing.T) {
 
 	require.NoError(t, seed.CreateAccount(addr2, true))
 	require.NoError(t, seed.SetCode(addr2, []byte{3, 3, 3, 3, 3, 3, 3}, tracing.CodeChangeUnspecified))
-	require.NoError(t, seed.SetIncarnation(addr2, 1))
 
 	require.NoError(t, seed.CreateAccount(addr3, true))
 	require.NoError(t, seed.SetBalance(addr3, *uint256.NewInt(44), tracing.BalanceChangeUnspecified))

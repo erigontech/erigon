@@ -56,7 +56,6 @@ func (r *preBlockStateReader) ReadAccountCodeSize(accounts.Address) (int, error)
 func destructThenRevive(vm *VersionMap, addr accounts.Address) {
 	writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 1}, true, true)
 	writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2}, false, true)
-	writeFor(vm, addr, IncarnationPath, accounts.NilKey, Version{TxIndex: 2}, uint64(2), true)
 }
 
 // A value-transfer revival writes no Nonce or CodeHash, so the account record
@@ -97,10 +96,10 @@ func TestVersionedStateReader_PreBlockCodeHashWipedByInRangeDestruct(t *testing.
 	vm := NewVersionMap(nil)
 	destructThenRevive(vm, addr)
 	// A real value-transfer revival re-creates the account record (empty code, nonce 0);
-	// ReadAccountData reconstructs the wiped code hash from that AddressPath write rather
+	// ReadAccountData reconstructs the wiped code hash from that ValuesPath write rather
 	// than synthesising it over the stale pre-block cell the fall-through still serves.
 	empty := accounts.NewAccount()
-	writeFor(vm, addr, AddressPath, accounts.NilKey, Version{TxIndex: 2}, &empty, true)
+	writeFor(vm, addr, ValuesPath, accounts.NilKey, Version{TxIndex: 2}, &empty, true)
 	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: 2}, *uint256.NewInt(1000), true)
 
 	vr := NewVersionedStateReader(3, ReadSet{}, vm, reader)
@@ -312,7 +311,7 @@ func TestVersionedStateReader_RecreateAboveDestructIsServedWhole(t *testing.T) {
 	fresh := accounts.NewAccount()
 	fresh.CodeHash = recreated.Hash
 	writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2}, false, true)
-	writeFor(vm, addr, AddressPath, accounts.NilKey, Version{TxIndex: 2}, &fresh, true)
+	writeFor(vm, addr, ValuesPath, accounts.NilKey, Version{TxIndex: 2}, &fresh, true)
 	writeFor(vm, addr, CodeHashPath, accounts.NilKey, Version{TxIndex: 2}, recreated.Hash, true)
 	writeFor(vm, addr, CodePath, accounts.NilKey, Version{TxIndex: 2}, recreated, true)
 
@@ -356,8 +355,11 @@ func TestSelfdestructWriteSetShape(t *testing.T) {
 
 			writes, fwErr := ts.FinalizedWrites(&chain.Rules{})
 			require.NoError(t, fwErr)
-			for _, path := range []AccountPath{AddressPath, CodePath, CodeSizePath} {
+			for _, path := range []AccountPath{CodePath, CodeSizePath} {
 				require.False(t, writes.Has(WriteHeader{Address: addr, Path: path}), "%s must not survive the destruct", path)
+			}
+			if av, ok := writes.GetAccountValues(addr); ok {
+				require.Nil(t, av.Val.toAccount(), "no account record survives the destruct (the ValuesPath cell is a bare marker)")
 			}
 			_, hasNonce := writes.GetNonce(addr)
 			_, hasCodeHash := writes.GetCodeHash(addr)
@@ -371,9 +373,6 @@ func TestSelfdestructWriteSetShape(t *testing.T) {
 			} else {
 				require.True(t, bal.Val.IsZero(), "a burning destruct zeroes the balance")
 			}
-			inc, hasIncarnation := writes.GetIncarnation(addr)
-			require.True(t, hasIncarnation, "the destruct always writes an incarnation of its own")
-			require.Zero(t, inc.Val, "the destroyed account's incarnation resets to 0")
 		})
 	}
 }
@@ -481,7 +480,6 @@ func TestApplySubFieldWrites_LaterSelfDestructCellKeepsSkip(t *testing.T) {
 		addr := getAddress(1)
 		vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, false)
 		vm.WriteBalance(addr, Version{TxIndex: 1}, uint256.Int{}, false)
-		vm.WriteIncarnation(addr, Version{TxIndex: 1}, 3, false)
 		if withLaterSD {
 			vm.WriteSelfDestruct(addr, Version{TxIndex: 2}, false, true)
 		}
@@ -585,7 +583,7 @@ func TestWipedReadAfterRevivalKeepsSelfDestructFalse(t *testing.T) {
 			fresh := accounts.NewAccount()
 			fresh.Balance = *uint256.NewInt(1)
 			writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2}, false, true)
-			writeFor(vm, addr, AddressPath, accounts.NilKey, Version{TxIndex: 2}, &fresh, true)
+			writeFor(vm, addr, ValuesPath, accounts.NilKey, Version{TxIndex: 2}, &fresh, true)
 
 			ts := NewWithVersionMap(newAccountStateReader(addr), vm)
 			ts.WithTxContext(1, 3)

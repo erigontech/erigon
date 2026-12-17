@@ -168,6 +168,7 @@ func ExecuteBlockEphemerally(
 				state.ReleaseExec(cur)
 				return nil, fmt.Errorf("could not apply txn %d from block %d [%v]: %w", i, block.NumberU64(), txn.Hash().Hex(), err)
 			}
+			cur.ResetIO()
 			rejectedTxs = append(rejectedTxs, &RejectedTx{i, err.Error()})
 		} else {
 			if err := endPhase(cur); err != nil {
@@ -378,7 +379,7 @@ func FinalizeBlockExecutionWithHash(engine rules.Engine, header *types.Header, t
 		return ret, err
 	}
 
-	ts.StartAccessRecording()
+	ts.StartAccessRecording(cc.IsAmsterdam(header.Time))
 
 	if isMining {
 		newBlock, retRequests, err = engine.FinalizeAndAssemble(cc, header, ts, txs, uncles, receipts, withdrawals, chainReader, syscall, nil, logger)
@@ -398,8 +399,8 @@ func InitializeBlockExecution(engine rules.Engine, chain rules.ChainHeaderReader
 }
 
 func InitializeBlockExecutionWithHash(engine rules.Engine, chain rules.ChainHeaderReader, header *types.Header, cc *chain.Config, ts *state.TransactionState, logger log.Logger, tracer *tracing.Hooks, getHash func(uint64) (common.Hash, error)) error {
-	err := engine.Initialize(cc, chain, header, ts, func(contract accounts.Address, data []byte, ibState *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
-		ret, err := SysCallContract(contract, data, cc, ibState, header, engine, constCall, vm.Config{}, getHash)
+	err := engine.Initialize(cc, chain, header, ts, func(contract accounts.Address, data []byte, callTs *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
+		ret, err := SysCallContract(contract, data, cc, callTs, header, engine, constCall, vm.Config{}, getHash)
 		return ret, err
 	}, logger, tracer)
 	if err != nil {

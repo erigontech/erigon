@@ -78,7 +78,6 @@ func newBenchEnv(t testing.TB, gasLimit uint64) *vm.EVM {
 
 	reader := state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	statedb := state.New(reader)
-	statedb.SetNoConflictDetection()
 	return envFor(statedb, gasLimit)
 }
 
@@ -101,7 +100,6 @@ func newCommittedBenchEnv(t testing.TB, gasLimit uint64, seed func(*state.Transa
 	seeded.FlushWritesToVersionMap(writes)
 	require.NoError(t, seeded.WriteFlushedTo(writes, state.NewWriter(domains.AsPutDel(tx), nil, 1)))
 	statedb := state.New(reader)
-	statedb.SetNoConflictDetection()
 	return envFor(statedb, gasLimit)
 }
 

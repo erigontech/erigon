@@ -288,7 +288,6 @@ func BenchmarkEVM_SWAP1(b *testing.B) {
 func benchState(b *testing.B, reader state.StateReader) *state.TransactionState {
 	b.Helper()
 	statedb := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
-	statedb.SetNoConflictDetection()
 	return statedb
 }
 

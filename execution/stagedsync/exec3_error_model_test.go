@@ -35,7 +35,7 @@ func TestSavesExecProgress(t *testing.T) {
 
 	require.True(t, savesExecProgress(nil, execV3Outcome{}), "clean batch")
 	require.True(t, savesExecProgress(nil, execV3Outcome{exhausted: exhausted}), "purely exhausted batch")
-	require.False(t, savesExecProgress(nil, execV3Outcome{verdict: &RejectedBlockError{Err: errors.New("bad")}}),
+	require.False(t, savesExecProgress(nil, execV3Outcome{verdict: &blockVerdict{err: errors.New("bad")}}),
 		"an invalid-block verdict must not advance stage progress")
 	require.False(t, savesExecProgress(errors.New("boom"), execV3Outcome{}), "operational failure")
 }

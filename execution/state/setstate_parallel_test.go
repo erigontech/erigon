@@ -90,11 +90,11 @@ func TestGetCommittedStateParallel_ValidatedFloor(t *testing.T) {
 	vm := NewVersionMap(nil)
 
 	// tx0: SSTORE the slot, flushed Validated (pre-seal early-break state).
-	ibs0 := NewWithVersionMap(reader, vm)
-	ibs0.WithTxContext(100, 0)
-	ibs0.SetVersion(0)
-	require.NoError(t, ibs0.SetState(addr, key, *predVal))
-	writes0 := ibs0.Writes()
+	ts0 := NewWithVersionMap(reader, vm)
+	ts0.WithTxContext(100, 0)
+	ts0.SetVersion(0)
+	require.NoError(t, ts0.SetState(addr, key, *predVal))
+	writes0 := ts0.Writes()
 	vm.FlushWrites(writes0, false)
 	vm.MarkWritesValidated(writes0, nil)
 
@@ -103,20 +103,20 @@ func TestGetCommittedStateParallel_ValidatedFloor(t *testing.T) {
 	require.Equal(t, MVReadResultValidated, rr.Status(), "tx0 floor must be Validated")
 
 	// tx1: committed read must see tx0's Validated write (42), not domain (5).
-	ibs1 := NewWithVersionMap(reader, vm)
-	ibs1.WithTxContext(100, 5)
-	ibs1.SetVersion(0)
+	ts1 := NewWithVersionMap(reader, vm)
+	ts1.WithTxContext(100, 5)
+	ts1.SetVersion(0)
 
-	committed, err := ibs1.GetCommittedState(addr, key)
+	committed, err := ts1.GetCommittedState(addr, key)
 	require.NoError(t, err)
 	assert.Equal(t, predVal, &committed, "GetCommittedState must resolve the Validated predecessor write, not the domain")
 
-	current, err := ibs1.GetState(addr, key)
+	current, err := ts1.GetState(addr, key)
 	require.NoError(t, err)
 	assert.Equal(t, predVal, &current, "GetState must resolve the Validated predecessor write")
 }
 
-// TestBaseStateReadConsistency_NoReResolve pins the base-state read invariant:
+// TestAccountValuesReadConsistency_NoReResolve pins the base-state read invariant:
 // within one execution, every read of a slot's BASE state (before the tx writes
 // it locally) must resolve to the same dependency version+value, even if the
 // version-map floor moves under the tx. GetState (current) and GetCommittedState
@@ -124,7 +124,7 @@ func TestGetCommittedStateParallel_ValidatedFloor(t *testing.T) {
 // and, worse, rewriting the recorded read to the moved floor hides a
 // consumed-but-abandoned value from seal validation. The pinned dep lets
 // validation catch the version change and re-execute.
-func TestBaseStateReadConsistency_NoReResolve(t *testing.T) {
+func TestAccountValuesReadConsistency_NoReResolve(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xC0, 0xDE})
 	key := accounts.InternKey([32]byte{0x11})
 	base := uint256.NewInt(1000)

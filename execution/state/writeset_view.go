@@ -13,10 +13,11 @@ import (
 // reads so a consumer cannot perturb the backing map. The mutable *WriteSet
 // satisfies it today.
 type WriteSetView interface {
+	AccountValues() iter.Seq2[accounts.Address, *VersionedWrite[accountValues]]
 	Balances() iter.Seq2[accounts.Address, *VersionedWrite[uint256.Int]]
 	Nonces() iter.Seq2[accounts.Address, *VersionedWrite[uint64]]
-	Incarnations() iter.Seq2[accounts.Address, *VersionedWrite[uint64]]
 	CodeHashes() iter.Seq2[accounts.Address, *VersionedWrite[accounts.CodeHash]]
+	CodeSizes() iter.Seq2[accounts.Address, *VersionedWrite[int]]
 	Codes() iter.Seq2[accounts.Address, *VersionedWrite[accounts.Code]]
 	SelfDestructs() iter.Seq2[accounts.Address, *VersionedWrite[bool]]
 	CreateContracts() iter.Seq2[accounts.Address, *VersionedWrite[bool]]
@@ -48,11 +49,6 @@ func accountChangeAddrs(ws WriteSetView) iter.Seq[accounts.Address] {
 			}
 		}
 		for a := range ws.CodeHashes() {
-			if !yield(a) {
-				return
-			}
-		}
-		for a := range ws.Incarnations() {
 			if !yield(a) {
 				return
 			}

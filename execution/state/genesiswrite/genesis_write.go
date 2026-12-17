@@ -487,6 +487,13 @@ func GenesisState(g *types.Genesis, head *types.Header) (*state.TransactionState
 			}
 		}
 		address := accounts.InternAddress(addr)
+		// Create a pre-state contract (code/storage, no constructor) through the normal
+		// contract path; a constructor alloc is created by its SysCreate deploy below.
+		if len(account.Constructor) == 0 && (len(account.Code) > 0 || len(account.Storage) > 0) {
+			if err := statedb.CreateAccount(address, true); err != nil {
+				return nil, nil, err
+			}
+		}
 		err := statedb.AddBalance(address, *balance, tracing.BalanceIncreaseGenesisBalance)
 		if err != nil {
 			return nil, nil, err
@@ -536,12 +543,6 @@ func GenesisState(g *types.Genesis, head *types.Header) (*state.TransactionState
 			}
 		}
 
-		if len(account.Code) > 0 || len(account.Storage) > 0 || len(account.Constructor) > 0 {
-			err = statedb.SetIncarnation(address, state.FirstContractIncarnation)
-			if err != nil {
-				return nil, nil, err
-			}
-		}
 	}
 	statedb.BurnSelfDestructs()
 	writes, err := statedb.FinalizedWrites(&chain.Rules{})

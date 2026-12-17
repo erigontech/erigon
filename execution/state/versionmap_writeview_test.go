@@ -265,10 +265,10 @@ func TestWithoutVanished_CreatedAndDestroyedInTx(t *testing.T) {
 	funded.FlushWrites(w, true)
 	require.True(t, removed(run(t, &minimalStateReader{}, funded)), "an earlier tx of the block funded the address")
 
-	// Before EIP-161 an earlier tx can leave an empty account that only its AddressPath cell records.
+	// Before EIP-161 an earlier tx can leave an empty account that only its ValuesPath cell records.
 	empty := NewVersionMap(nil)
 	w = &WriteSet{}
-	w.SetAddress(addr, &VersionedWrite[*accounts.Account]{WriteHeader: WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: 0}}, Val: &accounts.Account{CodeHash: accounts.EmptyCodeHash}})
+	w.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 0}}, Val: avRecord(&accounts.Account{CodeHash: accounts.EmptyCodeHash})})
 	empty.FlushWrites(w, true)
 	require.True(t, removed(run(t, &minimalStateReader{}, empty)), "an earlier tx of the block left an empty account")
 }
@@ -310,7 +310,6 @@ func TestVersionMapWriteView_IteratorsDoNotAllocatePerElement(t *testing.T) {
 			addr := getAddress(100 + i)
 			keys.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(uint64(i))})
 			keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: uint64(i)})
-			keys.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: IncarnationPath}, Val: 1})
 			keys.SetCodeHash(addr, &VersionedWrite[accounts.CodeHash]{WriteHeader: WriteHeader{Address: addr, Path: CodeHashPath}, Val: code.Hash})
 			keys.SetCode(addr, &VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath}, Val: code})
 			keys.SetSelfDestruct(addr, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath}, Val: true})
@@ -325,10 +324,6 @@ func TestVersionMapWriteView_IteratorsDoNotAllocatePerElement(t *testing.T) {
 		},
 		"Nonces": func(v WriteSetView) {
 			for range v.Nonces() {
-			}
-		},
-		"Incarnations": func(v WriteSetView) {
-			for range v.Incarnations() {
 			}
 		},
 		"CodeHashes": func(v WriteSetView) {

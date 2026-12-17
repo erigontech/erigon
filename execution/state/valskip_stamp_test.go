@@ -24,7 +24,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -69,20 +68,6 @@ func TestValSkip_SelfDestructPromotionBumpsStamp(t *testing.T) {
 		"after the destruct is Validated, the read of the destroyed contract's slot is stale")
 	require.False(t, vm.QuietBelow(i, stamp),
 		"promoting a lifecycle cell must invalidate stamps taken before it")
-}
-
-func TestQuietBelow_SeedPutBackByADroppedWriteBlocks(t *testing.T) {
-	t.Parallel()
-	addr := accounts.InternAddress(common.HexToAddress("0xaa"))
-	vm := NewVersionMap(types.BlockAccessList{{Address: addr.Value(), BalanceChanges: []*types.BalanceChange{{Index: 2, Value: *uint256.NewInt(7)}}}})
-	vm.InitStamps(8)
-	earlier := &WriteSet{}
-	earlier.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1}}, Val: *uint256.NewInt(8)})
-	vm.FlushWrites(earlier, false)
-	stamp := vm.WriteSeq()
-
-	vm.DropWrite(addr, BalancePath, accounts.NilKey, Version{TxIndex: 1, Incarnation: 1})
-	require.False(t, vm.QuietBelow(2, stamp), "putting the seed back changes the cell a reader of tx 1 saw")
 }
 
 func newStampedMap(n int) *VersionMap {
@@ -173,8 +158,6 @@ func flushPath(vm *VersionMap, addr accounts.Address, tx int, path AccountPath) 
 	h := WriteHeader{Address: addr, Version: Version{TxIndex: tx}, Path: path}
 	var ws *WriteSet
 	switch path {
-	case IncarnationPath:
-		ws = newWriteSet(&VersionedWrite[uint64]{WriteHeader: h, Val: 1})
 	case CreateContractPath, SelfDestructPath:
 		ws = newWriteSet(&VersionedWrite[bool]{WriteHeader: h, Val: true})
 	default:
@@ -188,7 +171,6 @@ func TestValSkip_LifecyclePromotionBumpsStamp(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress(common.HexToAddress("0x02"))
 	for name, path := range map[string]AccountPath{
-		"incarnation":    IncarnationPath,
 		"createContract": CreateContractPath,
 		"selfDestruct":   SelfDestructPath,
 	} {
@@ -266,45 +248,6 @@ func TestValSkip_PromotionWithoutLifecycleCellDoesNotBump(t *testing.T) {
 	require.True(t, vm.QuietBelow(5, stamp), "Estimate->Validated on a plain account must not bump")
 	vm.MarkWritesComplete(ws)
 	require.True(t, vm.QuietBelow(5, stamp), "Validated->Done on a plain account must not bump")
-}
-
-func TestQuietBelow_DeleteBumpsStamp(t *testing.T) {
-	t.Parallel()
-	addr := accounts.InternAddress(common.HexToAddress("0x05"))
-	ops := map[string]func(vm *VersionMap, j int){
-		"Delete": func(vm *VersionMap, j int) { vm.Delete(addr, BalancePath, accounts.NilKey, j, true) },
-	}
-	for name, op := range ops {
-		for _, tc := range []struct {
-			j     int
-			quiet bool
-		}{{3, false}, {4, false}, {5, true}, {9, true}} {
-			vm := newStampedMap(32)
-			flushPath(vm, addr, tc.j, BalancePath)
-			stamp := vm.WriteSeq()
-			op(vm, tc.j)
-			require.Equal(t, tc.quiet, vm.QuietBelow(5, stamp), "%s by j=%d against i=5", name, tc.j)
-		}
-	}
-}
-
-func TestQuietBelow_NoOpDeleteDoesNotBump(t *testing.T) {
-	t.Parallel()
-	addr := accounts.InternAddress(common.HexToAddress("0x06"))
-	ops := map[string]func(vm *VersionMap, j int){
-		"Delete": func(vm *VersionMap, j int) { vm.Delete(addr, BalancePath, accounts.NilKey, j, false) },
-	}
-	for name, op := range ops {
-		vm := newStampedMap(32)
-		stamp := vm.WriteSeq()
-		op(vm, 3)
-		require.True(t, vm.QuietBelow(5, stamp), "%s of an absent account must not stamp", name)
-
-		flushPath(vm, addr, 2, BalancePath)
-		stamp = vm.WriteSeq()
-		op(vm, 3)
-		require.True(t, vm.QuietBelow(5, stamp), "%s with no cell at j must not stamp", name)
-	}
 }
 
 func TestQuietBelow_WritePrimitivesBumpStamp(t *testing.T) {

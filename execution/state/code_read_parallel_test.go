@@ -310,9 +310,7 @@ func TestCodeSegment_LowerTxCodeWriteInvalidatesTheRead(t *testing.T) {
 	ws.SetCode(addr, &VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath, Version: Version{TxIndex: 1}, valStatus: ValueChanged}, Val: lowerCode})
 	vm.FlushWrites(ws, true)
 
-	io := NewVersionedIO(6)
-	io.RecordReads(Version{TxIndex: 5}, ts.Reads())
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(5, io, validateEqualVersion, false, ""))
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(5, *ts.Reads(), validateEqualVersion, false, ""))
 }
 
 func TestCodeSegment_LowerTxSelfDestructInvalidatesTheRead(t *testing.T) {
@@ -325,9 +323,7 @@ func TestCodeSegment_LowerTxSelfDestructInvalidatesTheRead(t *testing.T) {
 	ws.SetSelfDestruct(addr, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: Version{TxIndex: 1}}, Val: true})
 	vm.FlushWrites(ws, true)
 
-	io := NewVersionedIO(6)
-	io.RecordReads(Version{TxIndex: 5}, ts.Reads())
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(5, io, validateEqualVersion, false, ""))
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(5, *ts.Reads(), validateEqualVersion, false, ""))
 }
 
 func TestCodeSegment_UncommittedCodeStaysOnTheNormalPath(t *testing.T) {
@@ -399,7 +395,7 @@ func TestCodeSegment_CopiesCodeAnEarlierTxWrote(t *testing.T) {
 
 func TestCodeSegment_VersionedReaderKeepsTheFirstReadCode(t *testing.T) {
 	ts, vm, addr, code := segmentReadThenLowerCodeWrite(t)
-	vr := NewVersionedStateReader(5, ts.Reads(), vm, ts.stateReader)
+	vr := NewVersionedStateReader(5, *ts.Reads(), vm, ts.stateReader)
 	got, err := vr.ReadAccountCode(addr)
 	require.NoError(t, err)
 	require.Equal(t, code, got)

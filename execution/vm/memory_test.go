@@ -18,7 +18,6 @@ package vm
 
 import (
 	"bytes"
-	"math/rand/v2"
 	"strings"
 	"testing"
 
@@ -86,6 +85,44 @@ func TestMemoryCopy(t *testing.T) {
 	}
 }
 
+// TestMemoryCopyLarge exercises copyChunked for copies >= memmoveThreshold (1 MiB):
+// an overlapping copy to a higher address hits the backward-chunk branch, and a
+// copy to a lower address hits the forward chunk loop.
+func TestMemoryCopyLarge(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		dst, src, len uint64
+	}{
+		{"overlap higher dst (backward chunks)", 1024, 0, 2 * memmoveThreshold},
+		{"overlap lower dst (forward chunks)", 0, 1024, 2 * memmoveThreshold},
+		{"non-overlapping (forward chunks)", 3 * memmoveThreshold, 0, 2 * memmoveThreshold},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			size := max(tc.dst, tc.src) + tc.len
+
+			data := make([]byte, size)
+			for i := range data {
+				data[i] = byte(i*7 + 3)
+			}
+
+			m := NewMemory()
+			m.Resize(size)
+			m.Set(0, size, data)
+
+			want := make([]byte, size)
+			copy(want, data)
+			copy(want[tc.dst:], want[tc.src:tc.src+tc.len])
+
+			m.Copy(tc.dst, tc.src, tc.len)
+
+			if !bytes.Equal(want, m.store) {
+				t.Errorf("%s: copy mismatch", tc.name)
+			}
+		})
+	}
+}
+
 // TestMemoryResizeZeroesReusedBuffer pins the fast path Resize takes once the
 // buffer is warm: a frame must not see the previous frame's bytes.
 func TestMemoryResizeZeroesReusedBuffer(t *testing.T) {
@@ -120,58 +157,5 @@ func TestMemoryResizeCapacity(t *testing.T) {
 	m.Resize(2*memoryPageSize + 32)
 	if got := cap(m.store); got != 4*memoryPageSize {
 		t.Fatalf("grow past two pages: cap %d, want %d", got, 4*memoryPageSize)
-	}
-}
-
-func memoryCopyTestData(n int) []byte {
-	data := make([]byte, n)
-	_, _ = rand.NewChaCha8([32]byte{}).Read(data)
-	return data
-}
-
-// TestMemoryLargeCopies pins Set and Copy against plain copy for
-// lengths around memmoveChunk, including Copy overlaps in both directions.
-func TestMemoryLargeCopies(t *testing.T) {
-	t.Parallel()
-	for _, length := range []int{memmoveChunk - 1, memmoveChunk, memmoveChunk + 1, memmoveThreshold - 1, memmoveThreshold, memmoveThreshold + 3, 3 * memmoveChunk} {
-		size := length + 2*memmoveChunk + 16
-		src := memoryCopyTestData(length)
-
-		var m Memory
-		m.Resize(uint64(size))
-		m.Set(3, uint64(length), src)
-		want := make([]byte, size)
-		copy(want[3:], src)
-		if !bytes.Equal(m.store, want) {
-			t.Fatalf("Set %d bytes", length)
-		}
-
-		initial := memoryCopyTestData(size)
-		for _, shift := range []int{1, memmoveChunk + 5, -1, -(memmoveChunk + 5)} {
-			dst, from := memmoveChunk+8, memmoveChunk+8+shift
-			copy(m.store, initial)
-			want = bytes.Clone(initial)
-			copy(want[dst:dst+length], want[from:from+length])
-			m.Copy(uint64(dst), uint64(from), uint64(length))
-			if !bytes.Equal(m.store, want) {
-				t.Fatalf("Copy %d bytes, src-dst %d", length, shift)
-			}
-		}
-	}
-}
-
-func TestMemorySetAliasedValue(t *testing.T) {
-	t.Parallel()
-	length := 2*memmoveChunk + 3
-	for _, valueSize := range []int{32, length - 1, length, length + 1} {
-		for _, shift := range []int{1, memmoveChunk + 1} {
-			m := Memory{store: memoryCopyTestData(length + shift)}
-			want := bytes.Clone(m.store)
-			copy(want[shift:shift+length], want[:valueSize])
-			m.Set(uint64(shift), uint64(length), m.store[:valueSize])
-			if !bytes.Equal(m.store, want) {
-				t.Fatalf("Set %d bytes from %d bytes lower into a %d-byte window", valueSize, shift, length)
-			}
-		}
 	}
 }

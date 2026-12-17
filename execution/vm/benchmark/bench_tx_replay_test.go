@@ -113,7 +113,6 @@ func (r *txReplay) run(tb testing.TB) *evmtypes.ExecutionResult {
 	ts := state.NewPooled(r.reader)
 	defer state.ReleasePooled(ts)
 	ts.WithTxContext(0, 0)
-	ts.SetNoConflictDetection()
 	msg, err := r.txn.AsMessage(r.signer, &r.blockCtx.BaseFee, r.rules)
 	require.NoError(tb, err)
 	msg.SetCheckNonce(false)

@@ -510,6 +510,43 @@ func TestLogIndexIsBlockWide(t *testing.T) {
 	require.Empty(t, rs.Logs())
 }
 
+// CommitLogs must own its timestamp: mutating the source log through its pointer after
+// commit must not change the aggregated block log, and the arena-assigned index stays.
+func TestCommitLogsCopiesBlockTimestamp(t *testing.T) {
+	t.Parallel()
+
+	var rs ReceiptState
+	ts := hexutil.Uint64(7)
+	src := &types.Log{Address: common.Address{0x01}, BlockTimestamp: &ts}
+	rs.CommitLogs(types.Logs{src})
+	*src.BlockTimestamp = 8 // mutate through the source's pointer
+
+	block := rs.Logs()
+	require.Len(t, block, 1)
+	require.NotNil(t, block[0].BlockTimestamp)
+	require.Equal(t, hexutil.Uint64(7), *block[0].BlockTimestamp, "the committed log owns its timestamp")
+	require.Equal(t, hexutil.Uint(0), block[0].Index, "the arena-assigned block index is preserved")
+}
+
+// OnLog must report block-wide indices across a reused TransactionState: the arena
+// index counts logs EndTransaction already folded into the shared accumulator, so the
+// transaction-local offset must exclude them, not double-count them.
+func TestOnLogIndexAcrossReusedTransactionState(t *testing.T) {
+	t.Parallel()
+
+	ts := New(NewNoopReader())
+	var indices []uint
+	ts.SetHooks(&tracing.Hooks{OnLog: func(l *types.Log) { indices = append(indices, uint(l.Index)) }})
+
+	ts.WithTxContext(1, 0)
+	ts.AddLog(&types.Log{Address: common.Address{0x11}})
+	ts.EndTransaction()
+	ts.WithTxContext(1, 1)
+	ts.AddLog(&types.Log{Address: common.Address{0x22}})
+
+	require.Equal(t, []uint{0, 1}, indices)
+}
+
 // Reading a transaction the run has moved past would answer empty, which a
 // receipt records as "emitted no logs" - so it panics instead. A transaction that
 // simply emitted nothing is newer than the tail, not older, so it stays legal.
@@ -575,20 +612,4 @@ func TestArenaRetentionStaysBounded(t *testing.T) {
 
 	held := slotBytes + len(ts.logs.pool)*304 + ts.logs.poolBytes
 	require.Less(t, held, 4<<20, "an arena holds %dKB after mixed traffic", held/1024)
-}
-
-func TestOnLogIndexAcrossReusedTransactionState(t *testing.T) {
-	t.Parallel()
-
-	ibs := New(NewNoopReader())
-	var indices []uint
-	ibs.SetHooks(&tracing.Hooks{OnLog: func(l *types.Log) { indices = append(indices, uint(l.Index)) }})
-
-	ibs.WithTxContext(1, 0)
-	ibs.AddLog(&types.Log{Address: common.Address{0x11}})
-	ibs.EndTransaction()
-	ibs.WithTxContext(1, 1)
-	ibs.AddLog(&types.Log{Address: common.Address{0x22}})
-
-	require.Equal(t, []uint{0, 1}, indices)
 }

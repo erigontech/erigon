@@ -261,6 +261,5 @@ func Call(address accounts.Address, input []byte, cfg *Config) ([]byte, mdgas.Md
 // runtime's own. The caller keeps the states it was returned.
 func ownState(cfg *Config) {
 	cfg.State = state.New(state.NewNoopReader())
-	cfg.State.SetNoConflictDetection()
 	cfg.ownState = cfg.State
 }

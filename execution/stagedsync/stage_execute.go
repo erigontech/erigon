@@ -500,24 +500,36 @@ func savesExecProgress(execErr error, out execV3Outcome) bool {
 	return execErr == nil && out.verdict == nil
 }
 
-// renderExecOutcome gives operational errors priority over block verdicts and
-// block verdicts priority over a resumable batch boundary. Only a wrong trie
-// root outside the initial cycle and fork validation can schedule a binary-search
-// unwind to locate the bad block. For other verdicts, return a RejectedBlockError
-// only when the hash identifies the block for recovery.
+// renderExecOutcome converts the parallel executor's typed outcome back to the
+// stage's error contracts. Precedence is fixed by the order of the checks: an
+// operational failure (execErr) outranks a verdict, which outranks a resumable
+// boundary. A non-initial-cycle wrong trie root binary-searches the bad-block
+// unwind from the implicated block; any other verdict propagates for the caller to
+// unwind. Under badBlockHalt (in-memory fork validation), or on the initial cycle,
+// it unwinds nothing and returns the verdict unchanged.
 func renderExecOutcome(execErr error, out execV3Outcome, cfg ExecuteBlockCfg, s *StageState, u Unwinder, logger log.Logger) error {
 	if execErr != nil {
 		return execErr
 	}
 
 	if v := out.verdict; v != nil {
-		if !s.CurrentSyncCycle.IsInitialCycle && errors.Is(v, ErrWrongTrieRoot) && !cfg.badBlockHalt && u != nil {
-			return handleIncorrectRootHashError(v.Number, v.Hash, out.applyTx, s, logger, u)
+		if errors.Is(v.err, ErrWrongTrieRoot) && !cfg.badBlockHalt && u != nil {
+			// During the initial cycle a wrong trie root is fatal: there is no fork to
+			// recover from, and handleIncorrectRootHashError can return nil (hiding the
+			// mismatch) or unwind a canonical block. Propagate it instead.
+			if !s.CurrentSyncCycle.IsInitialCycle {
+				return handleIncorrectRootHashError(v.blockNum, v.blockHash, out.applyTx, cfg, s, logger, u)
+			}
 		}
-		if v.Hash == (common.Hash{}) {
-			return v.Err
+		// A zero hash can't identify the block for recovery, so propagate the raw error;
+		// otherwise wrap it as a RejectedBlockError so the caller can tell a consensus-invalid
+		// block from an infrastructure error. Either way no stage unwind point is set — the
+		// caller owns the unwind; setting one here would leave a stale bad-block verdict that
+		// blocks a fresh canonical block at the same height from re-executing on the next fork-choice.
+		if v.blockHash == (common.Hash{}) {
+			return v.err
 		}
-		return v
+		return &RejectedBlockError{Number: v.blockNum, Hash: v.blockHash, Err: v.err}
 	}
 
 	if out.exhausted != nil {

@@ -60,6 +60,7 @@ func TestReproduceCrash(t *testing.T) {
 		require.NoError(t, err, msg)
 		require.NoError(t, state.ApplyWrites(writes, sd, tx, blockNum, txNum, false), msg)
 		ts.Reset()
+		ts.ResetReads()
 	}
 
 	intraBlockState := state.New(tsr)

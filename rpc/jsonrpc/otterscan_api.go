@@ -174,7 +174,6 @@ func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, ha
 		return nil, err
 	}
 	defer ts.Close()
-	ts.SetNoConflictDetection()
 	api.shareCodeByHash(ts)
 
 	msg, txCtx, err := transactions.ComputeTxContext(ts, rules, signer, block, int(txIndex))

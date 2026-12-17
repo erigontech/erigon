@@ -164,7 +164,6 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 	runTx := func(i int, txn types.Transaction) (*evmtypes.ExecutionResult, error) {
 		cur := state.AcquireExec(stateReader, bs, blockCtx.BlockNumber, i)
 		defer state.ReleasePooled(cur)
-		cur.SetNoConflictDetection()
 		msg, err := txn.AsMessage(*signer, header.BaseFee, rules)
 		if err != nil {
 			return nil, err

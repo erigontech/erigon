@@ -30,7 +30,7 @@ import (
 )
 
 // Create finishes b, which may hold a prefix of the block's txs or be nil, with the rest of txIO.
-func Create(blockNum uint64, b *state.BlockAccessListBuilder, txIO *state.VersionedIO, dataDir string, logger log.Logger) types.BlockAccessList {
+func Create(blockNum uint64, b *state.BlockAccessListBuilder, txIO state.TxIO, dataDir string, logger log.Logger) types.BlockAccessList {
 	if b == nil {
 		b = state.NewBlockAccessListBuilder()
 	}
@@ -58,12 +58,12 @@ func writeBALToFile(bal types.BlockAccessList, dataDir string, name string, logg
 	}
 }
 
-// Process derives the block's access list from the executed VersionedIO and,
+// Process derives the block's access list from the executed TxIO and,
 // once Amsterdam is active, cross-checks it against the header commitment. It
 // returns the computed BAL so callers can capture it. blockBal is the block's
 // BAL sidecar, nil when absent. Building a BAL independently of this consensus
 // path (e.g. for a pre-Amsterdam block) is done through Create via a BalTracer.
-func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, vio *state.VersionedIO, isEIP7928 bool, dataDir string, logger log.Logger) (types.BlockAccessList, error) {
+func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, vio state.TxIO, isEIP7928 bool, dataDir string, logger log.Logger) (types.BlockAccessList, error) {
 	if !isEIP7928 {
 		return nil, nil
 	}
@@ -85,6 +85,12 @@ func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *sta
 	}
 	if err := computedBlockBal.ValidateMaxItems(h.GasLimit); err != nil {
 		return nil, fmt.Errorf("%w, block %d: %w", rules.ErrInvalidBlock, blockNum, err)
+	}
+	// A value the access list lists (a seed) that execution did not reproduce is a BAL divergence.
+	// For code (and other paths whose computed BAL resolves from the immutable seed cell) the hash
+	// check below cannot see it, so the version map notices it at flush and surfaces it here.
+	if err := SeedViolationError(vio, blockNum, blockHash, logger); err != nil {
+		return nil, err
 	}
 	if h.BlockAccessListHash == nil {
 		return nil, fmt.Errorf("block %d: EIP-7928 active but BlockAccessListHash is nil in header", blockNum)
@@ -113,7 +119,30 @@ func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *sta
 	return computedBlockBal, nil
 }
 
-func matchesSidecar(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, vio *state.VersionedIO) bool {
+// SeedViolationError reports a block access list mismatch when execution diverged from a value the
+// access list lists (a seed). The computed-BAL hash cannot see divergences on paths that resolve
+// from the immutable seed cell (code/codeHash/selfDestruct), so the version map notices them at
+// flush; this surfaces that notice. Returns nil when there is no violation. Callable independently
+// of the hash cross-check so the apply loop can surface it even when a concurrent commit wrong-root
+// finalized the block first.
+func SeedViolationError(vio state.TxIO, blockNum uint64, blockHash common.Hash, logger log.Logger) error {
+	if vio == nil {
+		return nil
+	}
+	vm := vio.VersionMap()
+	if vm == nil {
+		return nil
+	}
+	addr, path, txIdx, violated := vm.SeedViolation()
+	if !violated {
+		return nil
+	}
+	logger.Error("BAL seed violation", "block", blockNum, "addr", fmt.Sprintf("%x", addr.Value()), "path", path, "tx", txIdx)
+	return fmt.Errorf("%w, block=%d (hash=%s): block access list mismatch: account %x %v at tx %d not reproduced by execution",
+		rules.ErrInvalidBlock, blockNum, blockHash, addr.Value(), path, txIdx)
+}
+
+func matchesSidecar(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, vio state.TxIO) bool {
 	if blockBal == nil || h.BlockAccessListHash == nil || dbg.TraceBlockAccessLists {
 		return false
 	}
