@@ -136,15 +136,16 @@ func TestPQRegistrationBacklogBAL(t *testing.T) {
 }
 
 func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
-	// Full queues leave 752 BAL items. The first transaction reads 800 slots.
+	// Full queues leave 752 BAL items. The first two blob transactions each read 800 slots.
 	reader := storageReader(800)
 	// The sender can afford the transfer and only one blob transaction.
-	// Rejecting the first must free both its reserved balance and its blob slot.
+	// Each rejection must free both the reserved balance and the blob slot.
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 	genesis := pqRegistrationGenesis(0, 1024, types.GenesisAlloc{
 		{1}:    {Code: reader.Bytes()},
+		{2}:    {Code: reader.Bytes()},
 		sender: {Balance: big.NewInt(7_000_000_000_000_000)},
 	})
 	signer := types.LatestSignerForChainID(genesis.Config.ChainID)
@@ -165,36 +166,38 @@ func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
 		tx.SetSender(accounts.InternAddress(sender))
 		return tx
 	}
-	original, replacement := blobTx(1), blobTx(2)
-	// The transfer passes the filter in the first batch. Once the original
-	// is rejected, the builder must retry the transfer after the replacement.
-	transfer := types.NewTransaction(1, common.Address{3}, new(uint256.Int), params.TxGas, uint256.NewInt(2_000_000_000), nil)
+	original, alsoRejected, replacement := blobTx(1), blobTx(2), blobTx(3)
+	transfer := types.NewTransaction(1, common.Address{4}, new(uint256.Int), params.TxGas, uint256.NewInt(2_000_000_000), nil)
 	successor, err := types.SignTx(transfer, *signer, key)
 	require.NoError(t, err)
 	successor.SetSender(accounts.InternAddress(sender))
-	txns := []types.Transaction{original, successor, replacement}
+	txns := []types.Transaction{original, successor, alsoRejected, replacement}
 
 	var interrupted atomic.Bool
 	interrupted.Store(true)
-	// With one blob slot the provider holds the replacement for the next
-	// batch. With two slots it returns both nonce-zero transactions at once.
+	// With one blob slot the provider offers one alternative per fetch.
+	// With three slots the filter sees all alternatives at once.
+	// The transfer should be retried with each one, even after a second rejection.
 	for _, tc := range []struct {
-		name      string
-		maxBlobs  uint64
-		interrupt *atomic.Bool
+		name       string
+		maxBlobs   uint64
+		interrupt  *atomic.Bool
+		batchSizes []int
 	}{
-		{"next batch", 1, nil},
-		{"next batch interrupted", 1, &interrupted},
-		{"same batch", 2, nil},
-		{"same batch interrupted", 2, &interrupted},
+		{"next batch", 1, nil, []int{2, 1, 1, 1}},
+		{"next batch interrupted", 1, &interrupted, []int{2, 1, 1, 1}},
+		{"same batch", 3, nil, []int{4, 3, 2}},
+		{"same batch interrupted", 3, &interrupted, []int{4, 3, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			genesis.Config.BlobSchedule = map[string]*params.BlobConfig{
 				"gloas": {Target: 1, Max: tc.maxBlobs, BaseFeeUpdateFraction: params.DefaultPragueBlobConfig.BaseFeeUpdateFraction},
 			}
 			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
-			built, err := m.BlockBuilder.Build(t.Context(), pqBlockParams(m, txns), tc.interrupt)
+			request := pqBlockParams(m, txns)
+			built, err := m.BlockBuilder.Build(t.Context(), request, tc.interrupt)
 			require.NoError(t, err)
+			require.Equal(t, tc.batchSizes, request.CustomTxnProvider.(*orderedTxnProvider).batchSizes)
 			require.Len(t, built.Block.Transactions(), 2)
 			require.Equal(t, replacement.Hash(), built.Block.Transactions()[0].Hash())
 			require.Equal(t, successor.Hash(), built.Block.Transactions()[1].Hash())

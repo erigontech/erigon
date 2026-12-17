@@ -48,6 +48,8 @@ import (
 	"github.com/erigontech/erigon/txnprovider"
 )
 
+const txnBatchSize = 50
+
 type BuilderExecCfg struct {
 	builderState           BuilderState
 	notifier               stagedsync.ChainEventNotifier
@@ -147,10 +149,9 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	}
 
 	interrupt := cfg.interrupt
-	const amount = 50
 	filtration := &filtrationStats{}
 	for !ba.InterruptGraceExpired(interrupt, logger) {
-		txns, provided, err := getNextTransactions(ctx, cfg, chainID, current.Header, ba.CumulativeGasUsed(), amount, executionAt, yielded, retries, acceptedState(), logger, filtration)
+		txns, provided, err := getNextTransactions(ctx, cfg, chainID, current.Header, ba.CumulativeGasUsed(), txnBatchSize, executionAt, yielded, retries, acceptedState(), logger, filtration)
 		if err != nil {
 			return err
 		}
@@ -177,7 +178,7 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 		}
 
 		// Filtering can shrink a full batch even when the provider has more transactions.
-		if provided >= amount {
+		if provided >= txnBatchSize {
 			continue
 		}
 		if cfg.requireAllTransactions || interrupt == nil || interrupt.Load() {
@@ -311,6 +312,26 @@ func (retries nonceRetries) add(txn types.Transaction) {
 	retries[sender] = append(retries[sender], deferredTxn{hash: txn.Hash(), nonce: txn.GetNonce()})
 }
 
+// The pool scans from the start on each fetch. Retry up to one batch of
+// consecutive nonces together, stopping at the first gap. Deferred transactions
+// can arrive out of order and several can have the same nonce.
+func readyNonceCount(txns []deferredTxn, start uint64) uint64 {
+	var present [txnBatchSize]bool
+	for _, txn := range txns {
+		if txn.nonce < start {
+			continue
+		}
+		if offset := txn.nonce - start; offset < txnBatchSize {
+			present[offset] = true
+		}
+	}
+	var count uint64
+	for count < txnBatchSize && present[count] {
+		count++
+	}
+	return count
+}
+
 // A rejection can leave the nonce available for an alternative. A frame
 // that calls CREATE can advance the nonce past a waiting transaction.
 func (retries nonceRetries) releaseReady(yielded mapset.Set[[32]byte], reader state.StateReader) (bool, error) {
@@ -320,16 +341,20 @@ func (retries nonceRetries) releaseReady(yielded mapset.Set[[32]byte], reader st
 		if err != nil {
 			return false, err
 		}
-		var nonce uint64
+		var nextNonce uint64
 		if account != nil {
-			nonce = account.Nonce
+			nextNonce = account.Nonce
 		}
+		ready := readyNonceCount(txns, nextNonce)
 		pending := txns[:0]
 		for _, txn := range txns {
-			if txn.nonce == nonce {
+			if txn.nonce < nextNonce {
+				continue
+			}
+			if txn.nonce-nextNonce < ready {
 				yielded.Remove(txn.hash)
 				retry = true
-			} else if txn.nonce > nonce {
+			} else {
 				pending = append(pending, txn)
 			}
 		}

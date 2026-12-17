@@ -1342,10 +1342,11 @@ func TestStopWakesBuilderWaitingForMoreTransactions(t *testing.T) {
 // orderedTxnProvider serves txns in a fixed priority order like the txpool's best(), skipping and
 // recording yielded IDs, and reports when it serves want.
 type orderedTxnProvider struct {
-	ordered []types.Transaction
-	want    types.Transaction
-	served  chan struct{}
-	delay   time.Duration
+	ordered    []types.Transaction
+	want       types.Transaction
+	served     chan struct{}
+	delay      time.Duration
+	batchSizes []int
 }
 
 func (p *orderedTxnProvider) ProvideTxns(_ context.Context, opts ...txnprovider.ProvideOption) ([]types.Transaction, error) {
@@ -1366,6 +1367,7 @@ func (p *orderedTxnProvider) ProvideTxns(_ context.Context, opts ...txnprovider.
 			close(p.served)
 		}
 	}
+	p.batchSizes = append(p.batchSizes, len(out))
 	return out, nil
 }
 

@@ -1117,7 +1117,7 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 		mt := best.ms[i]
 		slot := mt.TxnSlot
 
-		if yielded != nil && yielded.Contains(slot.IDHash) {
+		if yielded != nil && yielded.ContainsOne(slot.IDHash) {
 			continue
 		}
 		var limits mdgas.MdGas

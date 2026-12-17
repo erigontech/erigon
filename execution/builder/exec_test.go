@@ -389,6 +389,59 @@ func TestGetNextTransactionsKeepsStaleAndFutureNoncesYielded(t *testing.T) {
 	require.Equal(t, provider.ordered, provider.served)
 }
 
+func TestNonceRetriesReleaseConsecutiveNonces(t *testing.T) {
+	t.Parallel()
+
+	sender := accounts.InternAddress(common.Address{1})
+	st := newFundedState(sender)
+	st.accounts[sender].Nonce = 1
+	stale := newTxnFrom(sender, 0, params.TxGas)
+	first := newTxnFrom(sender, 1, params.TxGas)
+	second := newTxnFrom(sender, 2, params.TxGas)
+	alternative := newTxnFrom(sender, 2, 2*params.TxGas)
+	gapped := newTxnFrom(sender, 4, params.TxGas)
+
+	retries := make(nonceRetries)
+	yielded := mapset.NewSet[[32]byte]()
+	for _, txn := range []types.Transaction{second, gapped, first, stale, alternative} {
+		retries.add(txn)
+		yielded.Add(txn.Hash())
+	}
+
+	retry, err := retries.releaseReady(yielded, st)
+	require.NoError(t, err)
+	require.True(t, retry)
+	require.ElementsMatch(t, [][32]byte{stale.Hash(), gapped.Hash()}, yielded.ToSlice())
+	require.Equal(t, []deferredTxn{{hash: gapped.Hash(), nonce: 4}}, retries[sender])
+}
+
+func TestNonceRetriesReleaseOneBatchAtATime(t *testing.T) {
+	t.Parallel()
+
+	sender := accounts.InternAddress(common.Address{1})
+	st := newFundedState(sender)
+	retries := make(nonceRetries)
+	yielded := mapset.NewSet[[32]byte]()
+	for nonce := uint64(0); nonce <= txnBatchSize; nonce++ {
+		txn := newTxnFrom(sender, nonce, params.TxGas)
+		retries.add(txn)
+		yielded.Add(txn.Hash())
+	}
+
+	retry, err := retries.releaseReady(yielded, st)
+	require.NoError(t, err)
+	require.True(t, retry)
+	require.Equal(t, 1, yielded.Cardinality())
+	require.True(t, yielded.ContainsOne(newTxnFrom(sender, txnBatchSize, params.TxGas).Hash()))
+
+	st.accounts[sender].Nonce = txnBatchSize
+	retry, err = retries.releaseReady(yielded, st)
+	require.NoError(t, err)
+	require.True(t, retry)
+	require.True(t, yielded.IsEmpty())
+	require.Empty(t, retries)
+}
+
 func TestFilterBadTransactionsDefersNonceGapsAndPredictedFailures(t *testing.T) {
 	t.Parallel()
 
