@@ -275,7 +275,7 @@ func ExecV3(ctx context.Context,
 		exhausted:             pe.exhausted,
 	}
 
-	// The finalize tail (BAD_BLOCK_HALT, frozen-step commitment guard, tx-pool
+	// The finalize tail (frozen-step commitment guard, tx-pool
 	// notification) runs only for a healthy or resumable batch — an operational
 	// failure or an invalid-block verdict left nothing durable to persist. An
 	// operational failure outranks a recorded verdict, which outranks exhaustion.
