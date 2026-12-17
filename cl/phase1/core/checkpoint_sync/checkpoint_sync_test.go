@@ -605,9 +605,15 @@ func TestCycleDetectVersion(t *testing.T) {
 
 func checkpointStateEndpoint(t *testing.T, st *state.CachingBeaconState) *atomic.Int32 {
 	t.Helper()
+	var count atomic.Int32
+	setCheckpointURLs(t, checkpointStateServer(t, st, &count))
+	return &count
+}
+
+func checkpointStateServer(t *testing.T, st *state.CachingBeaconState, count *atomic.Int32) string {
+	t.Helper()
 	body, err := st.EncodeSSZ(nil)
 	require.NoError(t, err)
-	var count atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		count.Add(1)
 		if r.Method != http.MethodGet || r.URL.Path != beaconStatePath || r.Header.Get("Accept") != "application/octet-stream" {
@@ -618,8 +624,7 @@ func checkpointStateEndpoint(t *testing.T, st *state.CachingBeaconState) *atomic
 		_, _ = w.Write(body)
 	}))
 	t.Cleanup(server.Close)
-	setCheckpointURLs(t, server.URL)
-	return &count
+	return server.URL
 }
 
 func requireCheckpointMismatch(t *testing.T, got *state.CachingBeaconState, err error) {
@@ -680,7 +685,7 @@ func TestCheckpointChecksRootOfDownloadedState(t *testing.T) {
 				got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, base.BeaconConfig(), clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID}, db)
 				require.EqualValues(t, 1, requests.Load(), "downloaded checkpoint GETs")
 				if foreign {
-					requireCheckpointMismatch(t, got, err)
+					requireRemoteMismatch(t, got, err, clparams.ConfigurableCheckpointsURLs[0], root, remote.GenesisValidatorsRoot())
 					return
 				}
 				require.NoError(t, err)
@@ -689,6 +694,45 @@ func TestCheckpointChecksRootOfDownloadedState(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestCheckpointTriesNextEndpointAfterForeignState(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	_, base, _ := tests.GetPhase0Random()
+	db := genesisdb.NewGenesisDB(base.BeaconConfig(), dirs.CaplinGenesis)
+	require.NoError(t, db.Initialize(base))
+	healthy := distinctRemoteState(t, base)
+	foreign := distinctRemoteState(t, base)
+	root := foreign.GenesisValidatorsRoot()
+	root[0] ^= 1
+	foreign.SetGenesisValidatorsRoot(root)
+	var healthyGets, foreignGets atomic.Int32
+	healthyURL := checkpointStateServer(t, healthy, &healthyGets)
+	foreignURL := checkpointStateServer(t, foreign, &foreignGets)
+	cfg := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID}
+
+	setCheckpointURLs(t, foreignURL, healthyURL)
+	for range 16 {
+		got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, base.BeaconConfig(), cfg, db)
+		require.NoError(t, err)
+		assertSameRoot(t, healthy, got)
+	}
+	require.Positive(t, foreignGets.Load(), "foreign endpoint never tried")
+
+	setCheckpointURLs(t, foreignURL)
+	got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, base.BeaconConfig(), cfg, db)
+	requireRemoteMismatch(t, got, err, foreignURL, base.GenesisValidatorsRoot(), root)
+}
+
+func requireRemoteMismatch(t *testing.T, got *state.CachingBeaconState, err error, endpoint string, expected, actual common.Hash) {
+	t.Helper()
+	require.Nil(t, got)
+	var mismatch *raw.GenesisValidatorsRootMismatchError
+	require.ErrorAs(t, err, &mismatch)
+	for _, want := range []string{endpoint, expected.String(), actual.String()} {
+		require.Contains(t, err.Error(), want)
+	}
+	require.NotContains(t, err.Error(), "remove the caplin folder")
 }
 
 func legacyGloasCheckpoint(t *testing.T, local, foreign bool, slot uint64) {
@@ -830,10 +874,7 @@ func TestForeignCheckpointWithoutVersionHeaderReportsBothRoots(t *testing.T) {
 	defer server.Close()
 	setCheckpointURLs(t, server.URL)
 	got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, genesis.BeaconConfig(), clparams.CaplinConfig{NetworkId: chainspec.BloatnetNetworkID}, db)
-	require.Nil(t, got)
-	require.ErrorContains(t, err, foreign.GenesisValidatorsRoot().String(), "foreign downloaded root")
-	require.ErrorContains(t, err, genesis.GenesisValidatorsRoot().String())
-	require.ErrorContains(t, err, "remove the caplin folder and resync")
+	requireRemoteMismatch(t, got, err, server.URL, genesis.GenesisValidatorsRoot(), foreign.GenesisValidatorsRoot())
 }
 
 func TestForeignCheckpointBeforeUnavailableEndpoint(t *testing.T) {
@@ -865,7 +906,7 @@ func TestForeignCheckpointBeforeUnavailableEndpoint(t *testing.T) {
 		t.Fatalf("accepted local slot %d after foreign checkpoint, requests=%d, error=%v", got.Slot(), calls.Load(), err)
 	}
 	require.ErrorContains(t, err, foreign.String())
-	require.ErrorContains(t, err, "remove the caplin folder and resync")
+	require.NotContains(t, err.Error(), "remove the caplin folder")
 }
 
 func TestIntactForeignFinalizedStateDiagnosis(t *testing.T) {

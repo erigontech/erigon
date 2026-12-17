@@ -45,9 +45,13 @@ const (
 type GenesisValidatorsRootMismatchError struct {
 	Expected common.Hash
 	Actual   common.Hash
+	Endpoint string
 }
 
 func (e *GenesisValidatorsRootMismatchError) Error() string {
+	if e.Endpoint != "" {
+		return fmt.Sprintf("caplin genesis validators root mismatch: checkpoint endpoint %s serves a state of another network: expected %s, got %s", e.Endpoint, e.Expected, e.Actual)
+	}
 	return fmt.Sprintf("caplin genesis validators root mismatch: expected %s, got %s; state is from a different network; remove the caplin folder and resync", e.Expected, e.Actual)
 }
 

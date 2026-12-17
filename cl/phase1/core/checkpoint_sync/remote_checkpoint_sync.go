@@ -85,6 +85,9 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		}
 		if r.expectedRoot != nil {
 			if err := raw.ValidateGenesisValidatorsRootSSZ(*r.expectedRoot, marshaled); err != nil {
+				if mismatch, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
+					mismatch.Endpoint = uri
+				}
 				return nil, fmt.Errorf("checkpoint sync read failed: %w", err)
 			}
 		}
@@ -121,7 +124,7 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 	}
 
 	// Try all uris until one succeeds
-	var err error
+	var err, mismatch error
 	var beaconState *state.CachingBeaconState
 	for _, uri := range uris {
 		beaconState, err = fetchBeaconState(uri)
@@ -132,9 +135,12 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 			return nil, err
 		}
 		if _, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
-			return nil, err
+			mismatch = err
 		}
 		log.Warn("[Checkpoint Sync] Failed to fetch beacon state", "uri", uri, "err", err)
+	}
+	if mismatch != nil {
+		return nil, mismatch
 	}
 	return nil, err
 }

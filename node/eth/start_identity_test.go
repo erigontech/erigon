@@ -1129,7 +1129,7 @@ func serveWithEmbeddedCaplin(t *testing.T, ctx context.Context, chainName string
 	t.Helper()
 	spec, err := chainspec.ChainSpecByName(chainName)
 	require.NoError(t, err)
-	seedIdentity(t, cfg.Dirs, spec.Genesis(), 0)
+	eth.SeedIdentityForTest(t, cfg.Dirs, spec.Genesis(), 0)
 	cfg.Snapshot.ChainName = chainName
 	cfg.InternalCL = true
 	cfg.CaplinConfig.BootstrapNodes = loopbackBootnodes(t)
@@ -1161,7 +1161,7 @@ func TestEmbeddedCaplinStartupErrorEndsServeWithCause(t *testing.T) {
 		isolatedStart(t, tc.chain, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			cfg := diskConfig(datadir.New(t.TempDir()))
+			cfg := eth.DiskConfigForTest(datadir.New(t.TempDir()))
 			want := fmt.Sprint(tc.status)
 			request := make(chan struct{}, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1223,7 +1223,7 @@ func TestEmbeddedCaplinCallerCancellationEndsServeCleanly(t *testing.T) {
 			defer server.Close()
 			defer server.CloseClientConnections()
 			clparams.ConfigurableCheckpointsURLs = []string{server.URL}
-			stopped := serveWithEmbeddedCaplin(t, ctx, chain, diskConfig(datadir.New(t.TempDir())))
+			stopped := serveWithEmbeddedCaplin(t, ctx, chain, eth.DiskConfigForTest(datadir.New(t.TempDir())))
 			select {
 			case <-request:
 			case err := <-stopped:

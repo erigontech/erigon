@@ -27,6 +27,7 @@ func RemoteCheckpointSyncEnabled(caplinConfig clparams.CaplinConfig) bool {
 // ReadOrFetchLatestBeaconState reads the latest beacon state from disk or fetches it from the network.
 // If remote checkpoint sync fails, it falls back to the local finalized state on disk.
 // If no local finalized state is available, it returns an error.
+// A genesis validators root mismatch, in the local file or from every remote endpoint, returns at once with no fallback.
 func ReadOrFetchLatestBeaconState(ctx context.Context, dirs datadir.Dirs, beaconCfg *clparams.BeaconChainConfig, caplinConfig clparams.CaplinConfig, genesisDB genesisdb.GenesisDB) (*state.CachingBeaconState, error) {
 	genesisState, err := genesisDB.ReadGenesisState()
 	if err != nil {
@@ -80,7 +81,8 @@ func ReadLocalFinalizedState(dirs datadir.Dirs, beaconCfg *clparams.BeaconChainC
 // tryResumeFromLocalFinalizedState returns the node's own most-recently-finalized state when it is a
 // safe local resume anchor, or nil to fall through to remote checkpoint sync. It is safe when the file
 // is present, its GenesisValidatorsRoot matches the configured genesis (same network), and it is within
-// the data-availability resume horizon. Any failure is logged and yields nil (non-fatal fall-through).
+// the data-availability resume horizon. A genesis validators root mismatch is returned; any other failure
+// is logged and yields nil (non-fatal fall-through).
 func tryResumeFromLocalFinalizedState(dirs datadir.Dirs, beaconCfg *clparams.BeaconChainConfig, caplinConfig clparams.CaplinConfig, expectedRoot common.Hash) (*state.CachingBeaconState, error) {
 	localFinalized, err := readFinalizedState(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinLatest), beaconCfg, &expectedRoot)
 	if err != nil {
