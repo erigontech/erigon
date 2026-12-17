@@ -84,11 +84,11 @@ func (r *ReceiptForStorage) decodeFrameStorage(s *rlp.Stream) error {
 type FrameReceipts []FrameReceipt
 
 type frameReceiptJSON struct {
-	Status           hexutil.Uint64 `json:"status"`
-	GasUsed          hexutil.Uint64 `json:"gasUsed"`
-	ExecutionGasUsed hexutil.Uint64 `json:"executionGasUsed"`
-	StateGasUsed     hexutil.Uint64 `json:"stateGasUsed"`
-	Logs             Logs           `json:"logs"`
+	Status           hexutil.Uint64  `json:"status"`
+	GasUsed          *hexutil.Uint64 `json:"gasUsed"`
+	ExecutionGasUsed *hexutil.Uint64 `json:"executionGasUsed"`
+	StateGasUsed     *hexutil.Uint64 `json:"stateGasUsed"`
+	Logs             Logs            `json:"logs"`
 }
 
 func (r FrameReceipt) MarshalJSON() ([]byte, error) {
@@ -96,11 +96,12 @@ func (r FrameReceipt) MarshalJSON() ([]byte, error) {
 	if logs == nil {
 		logs = Logs{}
 	}
+	total := r.GasUsed.Total()
 	return json.Marshal(frameReceiptJSON{
 		Status:           hexutil.Uint64(r.Status),
-		GasUsed:          hexutil.Uint64(r.GasUsed.Total()),
-		ExecutionGasUsed: hexutil.Uint64(r.GasUsed.Execution),
-		StateGasUsed:     hexutil.Uint64(r.GasUsed.State),
+		GasUsed:          (*hexutil.Uint64)(&total),
+		ExecutionGasUsed: (*hexutil.Uint64)(&r.GasUsed.Execution),
+		StateGasUsed:     (*hexutil.Uint64)(&r.GasUsed.State),
 		Logs:             logs,
 	})
 }
@@ -110,8 +111,11 @@ func (r *FrameReceipt) UnmarshalJSON(input []byte) error {
 	if err := json.Unmarshal(input, &dec); err != nil {
 		return err
 	}
-	gasUsed := mdgas.MdGas{Execution: uint64(dec.ExecutionGasUsed), State: uint64(dec.StateGasUsed)}
-	if total := gasUsed.Total(); total < gasUsed.Execution || uint64(dec.GasUsed) != total {
+	if dec.GasUsed == nil || dec.ExecutionGasUsed == nil || dec.StateGasUsed == nil {
+		return errors.New("missing frame receipt gasUsed, executionGasUsed or stateGasUsed")
+	}
+	gasUsed := mdgas.MdGas{Execution: uint64(*dec.ExecutionGasUsed), State: uint64(*dec.StateGasUsed)}
+	if total := gasUsed.Total(); total < gasUsed.Execution || uint64(*dec.GasUsed) != total {
 		return errors.New("frame receipt gasUsed is not executionGasUsed + stateGasUsed")
 	}
 	*r = FrameReceipt{uint64(dec.Status), gasUsed, dec.Logs}

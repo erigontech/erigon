@@ -97,12 +97,17 @@ func TestFrameJSONRejectsMissingGas(t *testing.T) {
 func TestFrameReceiptJSONRejectsInconsistentGasUsed(t *testing.T) {
 	t.Parallel()
 	for name, input := range map[string]string{
-		"total only":     `{"status":"0x1","gasUsed":"0x12c","logs":[]}`,
-		"total mismatch": `{"status":"0x1","gasUsed":"0x12d","executionGasUsed":"0x64","stateGasUsed":"0xc8","logs":[]}`,
-		"legacy array":   `{"status":"0x1","gasUsed":["0x64","0xc8"],"logs":[]}`,
+		"total only":                    `{"status":"0x1","gasUsed":"0x12c","logs":[]}`,
+		"total mismatch":                `{"status":"0x1","gasUsed":"0x12d","executionGasUsed":"0x64","stateGasUsed":"0xc8","logs":[]}`,
+		"legacy array":                  `{"status":"0x1","gasUsed":["0x64","0xc8"],"logs":[]}`,
+		"zero usage without components": `{"status":"0x2","gasUsed":"0x0","logs":[]}`,
+		"zero usage without total":      `{"status":"0x2","executionGasUsed":"0x0","stateGasUsed":"0x0","logs":[]}`,
+		"overflowing total":             `{"status":"0x1","gasUsed":"0x0","executionGasUsed":"0xffffffffffffffff","stateGasUsed":"0x1","logs":[]}`,
 	} {
-		var receipt FrameReceipt
-		require.Error(t, json.Unmarshal([]byte(input), &receipt), name)
+		t.Run(name, func(t *testing.T) {
+			var receipt FrameReceipt
+			require.Error(t, json.Unmarshal([]byte(input), &receipt))
+		})
 	}
 }
 
