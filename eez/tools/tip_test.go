@@ -18,7 +18,6 @@ package tools_test
 
 import (
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -26,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez"
+	"github.com/erigontech/erigon/eez/internal/testfixtures"
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/eez/tools"
@@ -66,7 +66,7 @@ func replayTip(t *testing.T, spec chainspec.Spec, path string, settlements int) 
 // 2026-12-16, posted with operations version 0x01, and requires every
 // block the network served.
 func TestTipV1(t *testing.T) {
-	r, err := replayTip(t, networks.Chiado699169, filepath.Join("..", "testdata", "rollupx", "chiado-699169", "tip-v1.json.gz"), 1)
+	r, err := replayTip(t, networks.Chiado699169, testfixtures.Path("rollupx", "chiado-699169", "tip-v1.json.gz"), 1)
 	require.NoError(t, err)
 	require.Equal(t, uint64(4216085), r.Start)
 	require.Equal(t, uint64(4216235), r.Head)
