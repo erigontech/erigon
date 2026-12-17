@@ -70,8 +70,7 @@ func TestFrameTransactionInsertChain(t *testing.T) {
 				b.SetCoinbase(common.Address{1})
 				for nonce := range uint64(2) {
 					tx := &types.FrameTransaction{
-						NonceKeys: nil,
-						ChainID:   *cfg.ChainID, SenderAddress: sender, Nonce: nonce,
+						ChainID: *cfg.ChainID, SenderAddress: sender, Nonce: nonce,
 						Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}, {Mode: types.FrameSender, Target: &target, Limits: mdgas.MdGas{Execution: 200_000, State: genesis.GasLimit - params.StateGasPerStorageSet}}},
 						Fees:   types.FrameFees{TipCap: *uint256.NewInt(common.GWei)},
 					}
@@ -113,7 +112,6 @@ func TestFrameValidationUsesPublishedHead(t *testing.T) {
 		sender:                    {Balance: big.NewInt(1_000_000_000_000_000_000), Code: []byte{0x60, 3, 0x5f, 0x5f, 0xaa}},
 		withdrawn:                 {Code: []byte{0x60, 3, 0x5f, 0x5f, 0xaa}},
 		recipient:                 {Balance: big.NewInt(1)},
-		types.FrameNonceManager:   {Nonce: 1, Code: common.FromHex("60006000fd")},
 		types.FrameExpiryVerifier: {Code: common.FromHex("60083614600a575f5ffd5b5f3560c01c4211601657005b5f5ffd")},
 	}}
 	var armed atomic.Bool
@@ -129,36 +127,38 @@ func TestFrameValidationUsesPublishedHead(t *testing.T) {
 			case <-ctx.Done():
 			}
 		}))
-	frame := func(sender common.Address, key, nonce, feePerGas uint64) *types.FrameTransaction {
+	frame := func(sender common.Address, nonce, feePerGas uint64) *types.FrameTransaction {
 		tx := &types.FrameTransaction{
-			NonceKeys: []uint256.Int{*uint256.NewInt(key)},
-			ChainID:   *cfg.ChainID, SenderAddress: sender, Nonce: nonce,
-			Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000, State: params.StateGasPerStorageSet}}},
+			ChainID: *cfg.ChainID, SenderAddress: sender, Nonce: nonce,
+			Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}},
 			Fees:   types.FrameFees{TipCap: *uint256.NewInt(feePerGas)},
 		}
 		tx.Fees.MaxFee.Mul(uint256.NewInt(tx.GetGasLimit()), uint256.NewInt(feePerGas))
 		return tx
 	}
-	expiring := frame(sender, 2, 0, 10_000_000_000)
-	expiring.Frames = append([]types.Frame{{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Data: make([]byte, 8), Limits: mdgas.MdGas{Execution: 5_000}}}, expiring.Frames...)
-	binary.BigEndian.PutUint64(expiring.Frames[0].Data, m.Genesis.Time()+cfg.SecondsPerSlot())
-	tests := []struct {
-		name                     string
-		tx                       *types.FrameTransaction
-		validBefore, validAtHead bool
-	}{
-		{"withdrawal", frame(withdrawn, 0, 0, 10_000_000_000), false, true},
-		{"consumed key", frame(sender, 1, 0, 10_000_000_000), true, false},
-		{"next sequence", frame(sender, 1, 1, 10_000_000_000), false, true},
-		{"other key", frame(sender, 2, 0, 10_000_000_000), true, true},
-		{"reduced payer balance", frame(sender, 2, 0, 1_000_000_000_000), true, false},
-		{"expired", expiring, true, false},
-	}
 	server := privateapi.NewEthBackendServer(t.Context(), nil, m.DB, m.Notifications, m.BlockReader, log.New(), nil, cfg)
 	expectedHash := m.Genesis.Hash()
 	check := func(phase string, atHead bool) {
 		t.Run(phase, func(t *testing.T) {
-			for _, tt := range tests {
+			var senderNonce uint64
+			if atHead {
+				senderNonce = 1
+			}
+			expiring := frame(sender, senderNonce, 10_000_000_000)
+			expiry := types.Frame{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Data: make([]byte, 8), Limits: mdgas.MdGas{Execution: 5_000}}
+			binary.BigEndian.PutUint64(expiry.Data, m.Genesis.Time()+cfg.SecondsPerSlot())
+			expiring.Frames = append([]types.Frame{expiry}, expiring.Frames...)
+			for _, tt := range []struct {
+				name  string
+				tx    *types.FrameTransaction
+				valid bool
+			}{
+				{"withdrawal", frame(withdrawn, 0, 10_000_000_000), atHead},
+				{"consumed nonce", frame(sender, 0, 10_000_000_000), !atHead},
+				{"next nonce", frame(sender, 1, 10_000_000_000), atHead},
+				{"reduced payer balance", frame(sender, senderNonce, 10_000_000_000_000), !atHead},
+				{"expired", expiring, !atHead},
+			} {
 				t.Run(tt.name, func(t *testing.T) {
 					var encoded bytes.Buffer
 					require.NoError(t, tt.tx.MarshalBinary(&encoded))
@@ -166,11 +166,7 @@ func TestFrameValidationUsesPublishedHead(t *testing.T) {
 						Transaction: encoded.Bytes(), ExpectedBlockHash: gointerfaces.ConvertHashToH256(expectedHash),
 					})
 					require.NoError(t, err)
-					valid := tt.validBefore
-					if atHead {
-						valid = tt.validAtHead
-					}
-					require.Equal(t, valid, result.Valid)
+					require.Equal(t, tt.valid, result.Valid)
 					if tt.tx.SenderAddress == withdrawn && atHead {
 						require.Equal(t, uint256.NewInt(1_000_000_000_000_000_000), gointerfaces.ConvertH256ToUint256Int(result.PayerBalance))
 					}
@@ -181,7 +177,7 @@ func TestFrameValidationUsesPublishedHead(t *testing.T) {
 	check("before publication", false)
 	pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
 		b.AddWithdrawal(&types.Withdrawal{Address: withdrawn, Amount: 1_000_000_000})
-		tx := frame(sender, 1, 0, 10_000_000_000)
+		tx := frame(sender, 0, 10_000_000_000)
 		tx.Frames = append(tx.Frames, types.Frame{Mode: types.FrameSender, Target: &recipient, Value: *uint256.NewInt(900_000_000_000_000_000), Limits: mdgas.MdGas{Execution: 50_000}})
 		b.AddTx(tx)
 	})
@@ -320,7 +316,7 @@ func TestFrameValidationCreationNonces(t *testing.T) {
 			}}
 			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 			frame := &types.FrameTransaction{
-				NonceKeys: nil, ChainID: *cfg.ChainID, SenderAddress: sender,
+				ChainID: *cfg.ChainID, SenderAddress: sender,
 				Frames: []types.Frame{
 					{Mode: types.FrameDefault, Target: &factory, Limits: mdgas.MdGas{Execution: 80_000, State: 400_000}},
 					{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
@@ -349,7 +345,7 @@ func TestFrameValidationPendingFees(t *testing.T) {
 			}}
 			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 			frame := &types.FrameTransaction{
-				NonceKeys: nil, ChainID: *cfg.ChainID, SenderAddress: sender,
+				ChainID: *cfg.ChainID, SenderAddress: sender,
 				Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}},
 			}
 			frame.Fees.MaxFee.SetUint64(feePerGas * frame.GetGasLimit())
@@ -375,7 +371,7 @@ func TestFrameValidationAtBogotaActivation(t *testing.T) {
 	}}
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 	frame := &types.FrameTransaction{
-		NonceKeys: nil, ChainID: *cfg.ChainID, SenderAddress: sender,
+		ChainID: *cfg.ChainID, SenderAddress: sender,
 		Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}}},
 	}
 	frame.Fees.MaxFee.SetUint64(10 * common.GWei * frame.GetGasLimit())
@@ -398,7 +394,7 @@ func TestFrameValidationExpectedHead(t *testing.T) {
 	}}
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 	frame := &types.FrameTransaction{
-		NonceKeys: nil, ChainID: *cfg.ChainID, SenderAddress: sender,
+		ChainID: *cfg.ChainID, SenderAddress: sender,
 		Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}},
 	}
 	frame.Fees.MaxFee.SetUint64(10 * common.GWei * frame.GetGasLimit())
@@ -441,7 +437,7 @@ func TestFrameValidationRejectsBlockhash(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(pack))
 	frame := &types.FrameTransaction{
-		NonceKeys: nil, ChainID: *cfg.ChainID, SenderAddress: sender,
+		ChainID: *cfg.ChainID, SenderAddress: sender,
 		Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}},
 	}
 	frame.Fees.MaxFee.SetUint64(10 * common.GWei * frame.GetGasLimit())
@@ -463,7 +459,7 @@ func TestFrameValidationPendingBlobFee(t *testing.T) {
 	}
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 	frame := &types.FrameTransaction{
-		NonceKeys: nil, ChainID: *cfg.ChainID, SenderAddress: sender,
+		ChainID: *cfg.ChainID, SenderAddress: sender,
 		Frames:              []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}},
 		BlobVersionedHashes: []common.Hash{{1}},
 	}

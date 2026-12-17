@@ -71,6 +71,11 @@ func (api *BaseAPI) stateReaderAt(ctx context.Context, db kv.TemporalRoDB, block
 	return tx, reader, nil
 }
 
+// Accounts implements eth_accounts. Erigon holds no keys, so the list is always empty.
+func (api *APIImpl) Accounts(_ context.Context) ([]common.Address, error) {
+	return []common.Address{}, nil
+}
+
 // GetBalance implements eth_getBalance. Returns the balance of an account for a given address.
 func (api *APIImpl) GetBalance(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*hexutil.U256, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)

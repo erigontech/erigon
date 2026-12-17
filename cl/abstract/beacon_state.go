@@ -63,6 +63,7 @@ type BeaconStateExtension interface {
 	GetAttestingIndicies(attestation *solid.Attestation, checkBitsLength bool) ([]uint64, error)
 	GetValidatorChurnLimit() uint64
 	ValidatorIndexByPubkey(key [48]byte) (uint64, bool)
+	CurrentSyncCommitteeIndices() ([]uint64, error)
 	PreviousStateRoot() common.Hash
 	SetPreviousStateRoot(root common.Hash)
 	GetValidatorActivationChurnLimit() uint64
@@ -134,6 +135,7 @@ type BeaconStateMutator interface {
 	SetValidatorIsPreviousMatchingTargetAttester(index int, value bool) error
 	SetValidatorIsPreviousMatchingHeadAttester(index int, value bool) error
 	SetValidatorBalance(index int, balance uint64) error
+	SetValidatorBalances(indices, balances []uint64) error
 	SetRandaoMixAt(index int, mix common.Hash) error
 	SetSlashingSegmentAt(index int, segment uint64) error
 	SetEpochParticipationForValidatorIndex(isCurrentEpoch bool, index int, flags cltypes.ParticipationFlags)

@@ -1167,6 +1167,45 @@ func (c *MockBeaconStateCurrentSyncCommitteeCall) DoAndReturn(f func() *solid.Sy
 	return c
 }
 
+// CurrentSyncCommitteeIndices mocks base method.
+func (m *MockBeaconState) CurrentSyncCommitteeIndices() ([]uint64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CurrentSyncCommitteeIndices")
+	ret0, _ := ret[0].([]uint64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CurrentSyncCommitteeIndices indicates an expected call of CurrentSyncCommitteeIndices.
+func (mr *MockBeaconStateMockRecorder) CurrentSyncCommitteeIndices() *MockBeaconStateCurrentSyncCommitteeIndicesCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CurrentSyncCommitteeIndices", reflect.TypeOf((*MockBeaconState)(nil).CurrentSyncCommitteeIndices))
+	return &MockBeaconStateCurrentSyncCommitteeIndicesCall{Call: call}
+}
+
+// MockBeaconStateCurrentSyncCommitteeIndicesCall wrap *gomock.Call
+type MockBeaconStateCurrentSyncCommitteeIndicesCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateCurrentSyncCommitteeIndicesCall) Return(arg0 []uint64, arg1 error) *MockBeaconStateCurrentSyncCommitteeIndicesCall {
+	c.Call = c.Call.Return(arg0, arg1)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateCurrentSyncCommitteeIndicesCall) Do(f func() ([]uint64, error)) *MockBeaconStateCurrentSyncCommitteeIndicesCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateCurrentSyncCommitteeIndicesCall) DoAndReturn(f func() ([]uint64, error)) *MockBeaconStateCurrentSyncCommitteeIndicesCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // DebugPrint mocks base method.
 func (m *MockBeaconState) DebugPrint(prefix string) {
 	m.ctrl.T.Helper()
@@ -5566,6 +5605,44 @@ func (c *MockBeaconStateSetValidatorBalanceCall) Do(f func(int, uint64) error) *
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBeaconStateSetValidatorBalanceCall) DoAndReturn(f func(int, uint64) error) *MockBeaconStateSetValidatorBalanceCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// SetValidatorBalances mocks base method.
+func (m *MockBeaconState) SetValidatorBalances(indices, balances []uint64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetValidatorBalances", indices, balances)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetValidatorBalances indicates an expected call of SetValidatorBalances.
+func (mr *MockBeaconStateMockRecorder) SetValidatorBalances(indices, balances any) *MockBeaconStateSetValidatorBalancesCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetValidatorBalances", reflect.TypeOf((*MockBeaconState)(nil).SetValidatorBalances), indices, balances)
+	return &MockBeaconStateSetValidatorBalancesCall{Call: call}
+}
+
+// MockBeaconStateSetValidatorBalancesCall wrap *gomock.Call
+type MockBeaconStateSetValidatorBalancesCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateSetValidatorBalancesCall) Return(arg0 error) *MockBeaconStateSetValidatorBalancesCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateSetValidatorBalancesCall) Do(f func([]uint64, []uint64) error) *MockBeaconStateSetValidatorBalancesCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateSetValidatorBalancesCall) DoAndReturn(f func([]uint64, []uint64) error) *MockBeaconStateSetValidatorBalancesCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
