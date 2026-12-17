@@ -102,7 +102,7 @@ func verifyInbound(l1Entry, delivery *ExecutionEntry, rollupID uint64) (*facts, 
 	if err := l2.finish(); err != nil {
 		return nil, err
 	}
-	return f, nil
+	return f.finish()
 }
 
 // VerifyOutbound checks an outbound settlement host against the source
@@ -267,7 +267,7 @@ func verifyOutbound(host *ExecutionEntry, mutable []ExecutionEntry, statics []L2
 	if err := l1.finish(); err != nil {
 		return nil, err
 	}
-	return f, nil
+	return f.finish()
 }
 
 // resolveStaticCallbacks binds a static read's callbacks to the host rows
@@ -712,11 +712,14 @@ func (s *chainState) finish() error {
 }
 
 // facts are what verification accumulates: the committed calls leaving the
-// rollup, and the value crossing in each direction.
+// rollup, the value crossing in each direction, and the gross value sent to
+// L1, which a rollback does not restore: execution must afford a call before
+// its outcome is known.
 type facts struct {
-	outbound []common.Hash
-	toL2     big.Int
-	toL1     big.Int
+	outbound     []common.Hash
+	toL2         big.Int
+	toL1         big.Int
+	executedToL1 big.Int
 }
 
 // factsCheckpoint is facts before a frame that may roll back; the frame only
@@ -745,15 +748,27 @@ func (f *facts) value(source uint64, v *big.Int) error {
 	if err := checkUint256(v); err != nil {
 		return err
 	}
-	total := &f.toL1
-	if source == MainnetRollupID {
-		total = &f.toL2
+	total := &f.toL2
+	if source != MainnetRollupID {
+		f.executedToL1.Add(&f.executedToL1, v)
+		if f.executedToL1.BitLen() > 256 {
+			return failTables("executed value overflows")
+		}
+		total = &f.toL1
 	}
 	total.Add(total, v)
 	if total.BitLen() > 256 {
 		return failTables("value overflows")
 	}
 	return nil
+}
+
+// finish bounds each direction's total to I256, as the ether delta is.
+func (f *facts) finish() (*facts, error) {
+	if f.toL2.BitLen() > 255 || f.toL1.BitLen() > 255 {
+		return nil, failTables("value exceeds I256")
+	}
+	return f, nil
 }
 
 func equalIndex(index *big.Int, n int) bool {

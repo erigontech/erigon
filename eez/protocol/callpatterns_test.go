@@ -1306,3 +1306,28 @@ func TestOutboundSourceCounts(t *testing.T) {
 	_, err = OutboundSourceCounts(hosts, []SourceShape{{Entries: 0}, {Entries: 2}})
 	require.ErrorContains(t, err, "empty")
 }
+
+// Value bounds: each direction's surviving total fits I256, and the gross
+// value sent to L1, rolled-back frames included, fits U256.
+func TestValueBounds(t *testing.T) {
+	r := matRollup
+	half := *new(uint256.Int).Lsh(uint256.NewInt(1), 255)
+
+	in := writeCall(-1, l1, r)
+	in.Value = half
+	host, target := materializeSettled(t, []da.SemanticAction{in}, l1)
+	_, err := verifyInbound(&host.entries[0], &target.entries[0], r)
+	require.ErrorIs(t, err, ErrTables, "L1-to-L2 value of 2^255")
+
+	// Two failed sends of 2^255 each: none survives, their gross sum is 2^256.
+	out := outcome(writeCall(-1, r, l1), false, 0xde)
+	out.Value = half
+	host, source := materializeSettled(t, []da.SemanticAction{out, out}, r)
+	_, err = outboundFacts(host, source)
+	require.ErrorIs(t, err, ErrTables, "gross L2-to-L1 value of 2^256")
+
+	out.Value = *new(uint256.Int).Rsh(&half, 1)
+	host, source = materializeSettled(t, []da.SemanticAction{out, out}, r)
+	_, err = outboundFacts(host, source)
+	require.NoError(t, err)
+}
