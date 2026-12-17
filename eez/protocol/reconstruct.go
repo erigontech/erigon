@@ -429,61 +429,19 @@ func (r *RollupXReconstruction) suffix(out, in []int, system func(group int, val
 	return txs, nil
 }
 
-// Shapes returns the source loads of the reconstruction's outbound
-// transactions.
-func (r *RollupXReconstruction) Shapes() []SourceShape {
-	shapes := make([]SourceShape, len(r.Outbound))
-	for i := range r.Outbound {
-		o := &r.Outbound[i]
-		shapes[i] = SourceShape{Entries: len(o.Mutable) + len(o.Static), Static: len(o.Static) > 0}
-	}
-	return shapes
-}
-
 // SelectGroups maps the producing run L1 applied, skip and take over the
 // outbound hosts then the deliveries, to the ranges of outbound
-// transactions and deliveries it covers. A host settles hostRoots source
-// entries and a transaction loads groupRoots; a run must not split a
-// transaction.
-func SelectGroups(skip, take int, hostRoots, groupRoots []int, inbound int) (out, in [2]int, err error) {
-	sum := func(counts []int) int {
-		s := 0
-		for _, c := range counts {
-			s += c
-		}
-		return s
+// transactions and deliveries it covers. Binding pairs each host with one
+// outbound transaction.
+func SelectGroups(skip, take, outbound, inbound int) (out, in [2]int, err error) {
+	if skip < 0 || take < 0 || skip+take > outbound+inbound {
+		return out, in, fmt.Errorf("%w: L1 applied effects %d to %d of %d", ErrBinding, skip, skip+take, outbound+inbound)
 	}
-	if slices.Contains(hostRoots, 0) || slices.Contains(groupRoots, 0) || sum(hostRoots) != sum(groupRoots) {
-		return out, in, fmt.Errorf("%w: outbound hosts and transactions cover different roots", ErrBinding)
-	}
-	if skip < 0 || take < 0 || skip+take > len(hostRoots)+inbound {
-		return out, in, fmt.Errorf("%w: L1 applied effects %d to %d of %d", ErrBinding, skip, skip+take, len(hostRoots)+inbound)
-	}
-	outSkip := min(skip, len(hostRoots))
-	outTake := min(take, len(hostRoots)-outSkip)
+	outSkip := min(skip, outbound)
+	outTake := min(take, outbound-outSkip)
 	inSkip := min(skip-outSkip, inbound)
 	inTake := min(take-outTake, inbound-inSkip)
-	boundary := func(root int) int {
-		position := 0
-		if root == 0 {
-			return 0
-		}
-		for i, size := range groupRoots {
-			position += size
-			if position == root {
-				return i + 1
-			}
-			if position > root {
-				return -1
-			}
-		}
-		return -1
-	}
-	from, to := boundary(sum(hostRoots[:outSkip])), boundary(sum(hostRoots[:outSkip+outTake]))
-	if from < 0 || to < 0 {
-		return out, in, fmt.Errorf("%w: L1 applied part of an outbound transaction", ErrBinding)
-	}
-	return [2]int{from, to}, [2]int{inSkip, inSkip + inTake}, nil
+	return [2]int{outSkip, outSkip + outTake}, [2]int{inSkip, inSkip + inTake}, nil
 }
 
 // committedValue is the value a table's incoming calls carry, its own and
