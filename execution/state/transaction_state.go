@@ -2953,10 +2953,7 @@ func (ts *TransactionState) ResetIO() {
 func (ts *TransactionState) ResetCall() {
 	reads := ts.reads
 	ts.Reset()
-	if reads.entries() <= maxPooledEntries {
-		reads.clearForReuse()
-		ts.reads = reads
-	}
+	ts.keepReads(reads)
 }
 
 // ResetCallIO is ResetIO for a state whose reads never escape, such as an RPC
@@ -2964,6 +2961,12 @@ func (ts *TransactionState) ResetCall() {
 func (ts *TransactionState) ResetCallIO() {
 	reads := ts.reads
 	ts.ResetIO()
+	ts.keepReads(reads)
+}
+
+// keepReads puts back the read set a reset replaced, cleared, unless it grew
+// past the pool bound.
+func (ts *TransactionState) keepReads(reads ReadSet) {
 	if reads.entries() <= maxPooledEntries {
 		reads.clearForReuse()
 		ts.reads = reads
