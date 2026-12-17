@@ -191,6 +191,21 @@ runs:
           echo "ERIGON_EXECUTION_TESTS_TMPDIR=$path" >> "$GITHUB_ENV"
         fi
 
+    - name: Select gcc-14 and g++-14
+      if: ${{ runner.os == 'Linux' }}
+      shell: bash
+      run: |
+        for compiler in gcc-14 g++-14; do
+          if ! command -v "$compiler" > /dev/null; then
+            echo "::error::$compiler is not installed on this runner"
+            exit 1
+          fi
+        done
+        {
+          echo "CC=gcc-14"
+          echo "CXX=g++-14"
+        } >> "$GITHUB_ENV"
+
     - name: Get Go minor version from go.mod
       id: goversion
       shell: bash

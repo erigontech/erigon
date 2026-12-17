@@ -905,3 +905,25 @@ func TestForkSchemaMatchesSlotAcrossHeze(t *testing.T) {
 	require.False(t, cfg.ForkSchemaMatchesSlot(spe, HezeVersion))
 	require.False(t, cfg.ForkSchemaMatchesSlot(spe, HighestStateVersion+1))
 }
+
+func TestCaplinConfigColumnRetentionFloor(t *testing.T) {
+	beaconCfg := BeaconChainConfig{SlotsPerEpoch: 16, FuluForkEpoch: 100, MinEpochsForDataColumnSidecarsRequests: 4_096}
+	specFloor := beaconCfg.DataColumnSidecarServeRangeStartSlot(5_000 * 16)
+	tests := []struct {
+		name string
+		keep uint64
+		head uint64
+		want uint64
+	}{
+		{name: "unset uses the spec window", head: 5_000 * 16, want: specFloor},
+		{name: "head below keep", keep: 11, head: 10, want: 0},
+		{name: "head equals keep", keep: 11, head: 11, want: 0},
+		{name: "keep forever", keep: ^uint64(0), head: 11, want: 0},
+		{name: "normal window", keep: 30, head: 100, want: 70},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.want, CaplinConfig{ColumnKeepSlots: test.keep}.ColumnRetentionFloor(&beaconCfg, test.head))
+		})
+	}
+}

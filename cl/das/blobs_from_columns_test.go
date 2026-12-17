@@ -28,10 +28,12 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
+	blob_storage_mock_services "github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -1476,4 +1478,14 @@ func TestBlobsFromColumnsAcceptsExactlyTheMaximumBlobCount(t *testing.T) {
 	_, sidecars, err := s.blobsFromColumns(nil, true)
 	require.NoError(t, err)
 	require.Len(t, sidecars, 2)
+}
+
+func TestBlobsFromColumnsIgnoresTheAdvertisedSlotInitializedAtStartup(t *testing.T) {
+	g := startGossipRecovery(t, false, atFuluFromGenesis)
+	emptyStore := blob_storage_mock_services.NewMockDataColumnStorage(gomock.NewController(t))
+	emptyStore.EXPECT().EarliestStoredSlot().Return(uint64(0), false, nil)
+	InitEarliestAvailableSlot(g.d.state, emptyStore, g.d.beaconConfig, &clparams.CaplinConfig{}, recoveryTestSlot)
+	require.Equal(t, uint64(recoveryTestSlot+1), g.d.state.GetEarliestAvailableSlot())
+
+	g.requireBlobsRebuilt(t)
 }

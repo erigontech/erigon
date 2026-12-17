@@ -372,7 +372,10 @@ func TestValidateSlotDataWordRejectsMalformedFrames(t *testing.T) {
 		require.NoError(t, ValidateSlotDataWord(raw))
 		for _, version := range []clparams.StateVersion{clparams.EIP8483Version, clparams.PQVersion, clparams.PQVersion + 1} {
 			raw[0] = byte(version)
-			require.EqualError(t, ValidateSlotDataWord(raw), fmt.Sprintf("unsupported state version %d", version))
+			want := fmt.Sprintf("unsupported state version %d", version)
+			require.EqualError(t, ValidateSlotDataWord(raw), want)
+			_, err := ReadSlotData(func(string, []byte) ([]byte, error) { return raw, nil }, 0)
+			require.EqualError(t, err, want)
 		}
 	})
 	t.Run("declared length", func(t *testing.T) {
@@ -403,6 +406,7 @@ func TestSlotDataDeserializeAcceptsVersionedRows(t *testing.T) {
 		clparams.ElectraVersion,
 		clparams.FuluVersion,
 		clparams.GloasVersion,
+		clparams.HezeVersion,
 	} {
 		t.Run(version.String(), func(t *testing.T) {
 			want := &SlotData{
@@ -442,6 +446,18 @@ func TestSlotDataDeserializeReadsConsecutiveFrames(t *testing.T) {
 			require.Zero(t, frames.Len())
 		})
 	}
+}
+
+func TestSlotDataDeserializeRejectsPayloadLongerThanRow(t *testing.T) {
+	raw := make([]byte, 9)
+	raw[0] = byte(clparams.Phase0Version)
+	binary.BigEndian.PutUint64(raw[1:], 1<<63)
+
+	var err error
+	require.NotPanics(t, func() {
+		err = (&SlotData{}).Deserialize(bytes.NewReader(raw))
+	})
+	require.Error(t, err)
 }
 
 func encodeElectraSlotDataWord(t *testing.T, legacy bool) []byte {
