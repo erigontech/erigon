@@ -571,7 +571,7 @@ func authHolder(t *testing.T, pool *TxPool, a AuthAndNonce) *metaTxn {
 	return nil
 }
 
-var testRetiredKeyCode = types.AddressToDisabledDelegation(accounts.InternAddress(common.Address{19: 0x42}))
+var testRetiredKeyCode = types.AddressToECDSADisabledDelegation(accounts.InternAddress(common.Address{19: 0x42}))
 
 func announceAccountState(t *testing.T, pool *TxPool, height byte, direction remoteproto.Direction, addr common.Address, nonce uint64, code []byte) {
 	t.Helper()
