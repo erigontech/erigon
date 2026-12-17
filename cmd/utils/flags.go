@@ -214,7 +214,7 @@ var (
 	}
 	TxPoolAccountSlotsFlag = cli.Uint64Flag{
 		Name:  "txpool.accountslots",
-		Usage: "Minimum executable slots guaranteed per account. Also caps frame transactions per validation proxy (at least one)",
+		Usage: "Per-sender spam threshold for ordinary transactions received from peers",
 		Value: txpoolcfg.DefaultConfig.AccountSlots,
 	}
 	TxPoolBlobSlotsFlag = cli.Uint64Flag{
