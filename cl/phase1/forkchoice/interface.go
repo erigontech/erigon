@@ -84,7 +84,7 @@ type ForkChoiceStorageReader interface {
 	Slot() uint64
 	Time() uint64
 	Participation(epoch uint64) (*solid.ParticipationBitList, bool)
-	RandaoMixes(blockRoot common.Hash, out solid.HashListSSZ) bool
+	RandaoMix(blockRoot common.Hash, epoch uint64) (common.Hash, bool)
 	BlockRewards(root common.Hash) (*eth2.BlockRewardsCollector, bool)
 	TotalActiveBalance(root common.Hash) (uint64, bool)
 
