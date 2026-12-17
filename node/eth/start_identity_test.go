@@ -2272,3 +2272,17 @@ func TestCustomFirstStartPersistsCommitmentRefs(t *testing.T) {
 		t.Logf("local downloader=%t, manifest requests=%d", pattern != "", sources.manifests.Load())
 	})
 }
+
+func TestEthNewRefusesArchiveOnPrivateMarker(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	path := filepath.Join(dirs.Snap, "caplin-private.txt")
+	sentinel := filepath.Join(dirs.Tmp, "sentinel")
+	require.NoError(t, os.WriteFile(path, []byte("private\n"), 0o600))
+	require.NoError(t, os.WriteFile(sentinel, nil, 0o600))
+	cfg := eth.DiskConfigForTest(dirs)
+	cfg.CaplinConfig.ArchiveBlocks = true
+	_, err := startBackend(t, cfg, nil)
+	require.ErrorContains(t, err, path)
+	require.ErrorContains(t, err, "--caplin.blocks-archive")
+	require.FileExists(t, sentinel, "refusal came after the tmp dir cleanup")
+}

@@ -56,6 +56,7 @@ func newTickHarness(t *testing.T) *tickHarness {
 	blobBackfilled.Store(true)
 
 	h.a = &Antiquary{
+		blocks:         true,
 		ctx:            ctx,
 		backfilled:     backfilled,
 		blobBackfilled: blobBackfilled,

@@ -1033,3 +1033,28 @@ func TestCanonicalHeadCapIsReportedOncePerInterval(t *testing.T) {
 	a.reportCanonicalHeadCap(9_998, 10_000, start.Add(10*time.Minute))
 	require.Equal(t, 2, strings.Count(buf.String(), "canonicalHead="))
 }
+
+func TestRetirementTickSkipsBlobsOnPrunedNode(t *testing.T) {
+	backfilled := &atomic.Bool{}
+	blobBackfilled := &atomic.Bool{}
+	backfilled.Store(true)
+	blobBackfilled.Store(true)
+	blobsRun := false
+	a := &Antiquary{
+		cfg:            &clparams.MainnetBeaconConfig,
+		blocks:         false,
+		blobs:          false,
+		snapgen:        true,
+		backfilled:     backfilled,
+		blobBackfilled: blobBackfilled,
+	}
+	blocks := &retirementStep{run: func() error { return nil }}
+	merges := &retirementStep{run: func() error { return nil }}
+	blobs := &retirementStep{run: func() error {
+		blobsRun = true
+		return nil
+	}}
+
+	a.retirementTick(blocks, merges, blobs)
+	require.False(t, blobsRun, "pruned node ran blob retirement")
+}

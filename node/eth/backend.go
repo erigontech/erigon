@@ -40,6 +40,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/protobuf/types/known/emptypb"
 
+	"github.com/erigontech/erigon/cl/antiquary"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format/getters"
 	executionclient "github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -284,6 +285,10 @@ func New(
 	for _, opt := range opts {
 		opt(&options)
 	}
+	dirs := stack.Config().Dirs
+	if err := antiquary.CheckPrivateMarker(dirs, antiquary.CaplinArchiveFlag(config.CaplinConfig)); err != nil {
+		return nil, err
+	}
 
 	var kzgWarmupDone chan struct{}
 	if config.WarmupKzgCtxOnInit {
@@ -295,8 +300,6 @@ func New(
 			logger.Info("KZG crypto context ready", "took", time.Since(t))
 		}()
 	}
-
-	dirs := stack.Config().Dirs
 
 	tmpdir := dirs.Tmp
 	if err := RemoveContents(tmpdir); err != nil { // clean it on startup
