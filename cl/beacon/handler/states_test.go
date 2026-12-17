@@ -856,6 +856,58 @@ func TestGetRandaoHistoricalEpochBoundary(t *testing.T) {
 	}
 }
 
+func TestGetRandaoFromForkchoice(t *testing.T) {
+	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
+	postRoot, err := postState.HashSSZ()
+	require.NoError(t, err)
+	lastRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+
+	cfg := handler.beaconChainCfg
+	stateEpoch := postState.Slot() / cfg.SlotsPerEpoch
+	fcu.RandaoMixVal = map[common.Hash]map[uint64]common.Hash{
+		lastRoot: {
+			stateEpoch:     {0x11, 0x22},
+			stateEpoch - 1: {0x33, 0x44},
+		},
+	}
+
+	code, body := getProposerDutiesStatus(t, handler, "/eth/v1/beacon/states/0x"+common.Bytes2Hex(postRoot[:])+"/randao")
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, `{"data":{"randao":"0x1122000000000000000000000000000000000000000000000000000000000000"},"execution_optimistic":false,"finalized":false}`+"\n", body)
+
+	code, body = getProposerDutiesStatus(t, handler, "/eth/v1/beacon/states/0x"+common.Bytes2Hex(postRoot[:])+"/randao?epoch="+strconv.FormatUint(stateEpoch-1, 10))
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, `{"data":{"randao":"0x3344000000000000000000000000000000000000000000000000000000000000"},"execution_optimistic":false,"finalized":false}`+"\n", body)
+}
+
+func TestGetRandaoNonCanonicalForkchoice(t *testing.T) {
+	db, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
+
+	slot := blocks[0].Block.Slot
+	root := common.Hash{0xca, 0xfd}
+	stateRoot := common.Hash{0xca, 0xfe}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.WriteHeaderSlot(tx, root, slot); err != nil {
+			return err
+		}
+		return beacon_indicies.WriteStateRoot(tx, root, stateRoot)
+	}))
+
+	cfg := handler.beaconChainCfg
+	stateEpoch := slot / cfg.SlotsPerEpoch
+	fcu.RandaoMixVal = map[common.Hash]map[uint64]common.Hash{root: {stateEpoch: {0x55, 0x66}}}
+	path := "/eth/v1/beacon/states/0x" + common.Bytes2Hex(stateRoot[:]) + "/randao"
+
+	code, body := getProposerDutiesStatus(t, handler, path)
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, `{"data":{"randao":"0x5566000000000000000000000000000000000000000000000000000000000000"},"execution_optimistic":false,"finalized":false}`+"\n", body)
+
+	delete(fcu.RandaoMixVal, root)
+	code, _ = getProposerDutiesStatus(t, handler, path)
+	require.Equal(t, http.StatusNotFound, code)
+}
+
 func requireCommitteeStatus(t *testing.T, h *ApiHandler, stateID string, epoch uint64, want int) *httptest.ResponseRecorder {
 	t.Helper()
 
