@@ -87,6 +87,27 @@ type outputFolder struct {
 	Datadir string
 }
 
+// lockDatadir takes the lock that a running node holds on the datadir, then creates the datadir's
+// directories. Call unlock only after every database in the datadir is closed.
+func (o outputFolder) lockDatadir() (dirs datadir.Dirs, unlock func(), err error) {
+	unlock, err = tryLockDatadir(datadir.Open(o.Datadir))
+	if err != nil {
+		return dirs, nil, err
+	}
+	return datadir.New(o.Datadir), unlock, nil
+}
+
+func tryLockDatadir(dirs datadir.Dirs) (unlock func(), err error) {
+	unlock, err = dirs.TryFlock()
+	if errors.Is(err, datadir.ErrDataDirLocked) {
+		return nil, fmt.Errorf("stop the node that uses the datadir first: %w", err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock the datadir: %w", err)
+	}
+	return unlock, nil
+}
+
 type withSentinel struct {
 	Sentinel string
 }
@@ -129,7 +150,11 @@ func (c *Chain) Run(ctx context.Context) error {
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 	log.Info("Started chain download", "chain", c.Chain)
 
-	dirs := datadir.New(c.Datadir)
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	freezingCfg := ethconfig.Defaults.Snapshot
 	freezingCfg.ChainName = c.Chain
@@ -243,7 +268,11 @@ func (c *ChainEndpoint) Run(ctx context.Context) error {
 	}
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
-	dirs := datadir.New(c.Datadir)
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	db, blobDB, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
 		return err
@@ -408,7 +437,11 @@ func (c *DumpSnapshots) Run(ctx context.Context) error {
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started chain download", "chain", c.Chain)
 
-	dirs := datadir.New(c.Datadir)
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -452,7 +485,11 @@ func (c *CheckSnapshots) Run(ctx context.Context) error {
 	log.Info("Started the checking process", "chain", c.Chain, "datadir", c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
-	dirs := datadir.New(c.Datadir)
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
@@ -540,7 +577,11 @@ func (c *LoopSnapshots) Run(ctx context.Context) error {
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started the checking process", "chain", c.Chain)
 
-	dirs := datadir.New(c.Datadir)
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -597,7 +638,11 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	dirs := datadir.New(r.Datadir)
+	dirs, unlock, err := r.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, _, _, err := cliutils.SetCommitmentV3FromFiles(dirs); err != nil {
 		return err
 	}
@@ -1074,7 +1119,11 @@ func (b *BlobArchiveStoreCheck) Run(ctx context.Context) error {
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 	log.Info("Started archive node checking", "chain", b.Chain)
 
-	dirs := datadir.New(b.Datadir)
+	dirs, unlock, err := b.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	db, blobStorage, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
@@ -1211,7 +1260,11 @@ func (c *DumpBlobsSnapshots) Run(ctx context.Context) error {
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started chain download", "chain", c.Chain)
 
-	dirs := datadir.New(c.Datadir)
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, blobStorage, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -1354,7 +1407,11 @@ func (c *CheckBlobsSnapshots) Run(ctx context.Context) error {
 	c.withProfile()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started the checking process", "chain", c.Chain)
-	dirs := datadir.New(c.Datadir)
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, blobStorage, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -1419,7 +1476,11 @@ func (c *CheckBlobsSnapshotsCount) Run(ctx context.Context) error {
 	c.withProfile()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started the checking process", "chain", c.Chain)
-	dirs := datadir.New(c.Datadir)
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -1504,7 +1565,11 @@ func (c *DumpBlobsSnapshotsToStore) Run(ctx context.Context) error {
 	c.withProfile()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started the dumping process", "chain", c.Chain)
-	dirs := datadir.New(c.Datadir)
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, blobStore, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -1565,7 +1630,11 @@ func (c *DumpStateSnapshots) Run(ctx context.Context) error {
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started chain download", "chain", c.Chain)
 
-	dirs := datadir.New(c.Datadir)
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
