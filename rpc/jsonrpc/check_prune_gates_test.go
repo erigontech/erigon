@@ -1421,6 +1421,41 @@ func requireLogRangesBeginAt(t *testing.T, apis pruneGatingAPIs, crit filters.Fi
 	require.Equal(t, want, begin, "erigon_getLogs")
 }
 
+// TestEarliestHistoryMethodsFollowCapabilities pins what "earliest" does when history
+// is pruned further than blocks: the tag stays on the blocks floor, so a method that
+// reads logs or receipts there returns the pruning error exactly when eth_capabilities
+// reports that data from a later block.
+func TestEarliestHistoryMethodsFollowCapabilities(t *testing.T) {
+	t.Parallel()
+	var crit filters.FilterCriteria
+	require.NoError(t, json.Unmarshal([]byte(`{"fromBlock":"earliest"}`), &crit))
+	crit.Addresses = []common.Address{testAddr} // an address filter reads the log index, as capabilities' logs field assumes
+	for _, cfg := range pruneGatingConfigs {
+		t.Run(cfg.name, func(t *testing.T) {
+			t.Parallel()
+			apis, _ := setupPruneGating(t, cfg)
+			ctx := t.Context()
+			caps, err := apis.eth.Capabilities(ctx)
+			require.NoError(t, err)
+			earliest := uint64(*caps.Blocks.OldestBlock)
+
+			_, err = apis.eth.GetLogs(ctx, crit)
+			requirePrunedIff(t, uint64(*caps.Logs.OldestBlock) > earliest, err, "eth_getLogs")
+			_, err = apis.eth.GetBlockReceipts(ctx, rpc.BlockNumberOrHashWithNumber(rpc.EarliestBlockNumber))
+			requirePrunedIff(t, uint64(*caps.Receipts.OldestBlock) > earliest, err, "eth_getBlockReceipts")
+		})
+	}
+}
+
+func requirePrunedIff(t *testing.T, pruned bool, err error, method string) {
+	t.Helper()
+	if pruned {
+		require.ErrorIs(t, err, state.ErrPruned, method)
+		return
+	}
+	require.NoError(t, err, method)
+}
+
 func TestEarliestFollowsTheBlockRetention(t *testing.T) {
 	t.Parallel()
 	apis, _ := setupPruneGating(t, pruneGatingConfig{
