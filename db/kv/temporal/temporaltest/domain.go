@@ -24,6 +24,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -77,6 +78,7 @@ func ReadHistory(tb testing.TB, tx kv.TemporalTx, domain kv.Domain) []HistoryEnt
 // indexed by block number. The canonical hashes must stop at lastBlock.
 func ReadCanonicalChain(tb testing.TB, tx kv.Tx, lastBlock uint64) ([]common.Hash, []uint64) {
 	tb.Helper()
+	AssertCanonicalChainEnd(tb, tx, lastBlock)
 	hashes := make([]common.Hash, lastBlock+1)
 	txNums := make([]uint64, lastBlock+1)
 	for block := uint64(0); block <= lastBlock; block++ {
@@ -86,10 +88,16 @@ func ReadCanonicalChain(tb testing.TB, tx kv.Tx, lastBlock uint64) ([]common.Has
 		txNums[block], err = rawdbv3.TxNums.Max(tb.Context(), tx, block)
 		require.NoError(tb, err)
 	}
-	next, err := rawdb.ReadCanonicalHash(tx, lastBlock+1)
-	require.NoError(tb, err)
-	require.Zero(tb, next, "canonical hashes must not extend beyond block %d", lastBlock)
 	return hashes, txNums
+}
+
+func AssertCanonicalChainEnd(tb testing.TB, tx kv.Tx, want uint64) {
+	tb.Helper()
+	key, err := kv.LastKey(tx, kv.HeaderCanonical)
+	require.NoError(tb, err)
+	last, err := dbutils.DecodeBlockNumber(key)
+	require.NoError(tb, err)
+	require.Equal(tb, want, last, "last canonical block")
 }
 
 func ReadTxLookup(tb testing.TB, tx kv.Tx) map[string]string {

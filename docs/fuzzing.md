@@ -89,14 +89,14 @@ unwind workflow. The nightly workflow runs 100 additional seeds.
 
 These node integration tests use a seeded generator because file builds and
 restarts can exceed Go's native fuzz worker limit of ten seconds per input.
-The failing subtest name contains its seed. Replay it with:
+The failing subtest name contains its seed. This example replays `seed_123`.
 
 ```bash
-ERIGON_REORG_SEED=123 go test ./execution/engineapi -run '^TestEngineApiReorgSchedules$/seed_123$' -count=1 -timeout=10m
+ERIGON_REORG_SEED=123 go test ./execution/engineapi -run '^TestEngineApiReorgSchedules$/^seed_' -count=1 -timeout=10m
 ```
 
-Set `ERIGON_REORG_CASES` to test more consecutive seeds, starting at
-`ERIGON_REORG_SEED`. If a shard times out, CI labels the seed that was running
+The default is one seed. Prefix the command with `ERIGON_REORG_CASES=3` to run
+seeds 123, 124 and 125. If a shard times out, CI labels the seed that was running
 when the shared time limit expired. That seed may pass on its own.
 
 [`.github/workflows/test-fuzz.yml`](../.github/workflows/test-fuzz.yml) runs

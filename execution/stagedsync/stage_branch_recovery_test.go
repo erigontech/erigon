@@ -98,15 +98,12 @@ func TestStagedSyncBranchRecovery(t *testing.T) {
 			// blocks, but must not repair their indexes by importing them again.
 			downloadRecoveryBlocks(t, m, allBlocks)
 			if tc.badAt != 0 {
-				require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
-					selectRecoveryBranch(t, tx, branch[prefix:])
-					return nil
-				}))
+				selectRecoveryBranch(t, m, branch[prefix:])
 			}
 			tx, err := m.DB.BeginTemporalRw(t.Context())
 			require.NoError(t, err)
 			defer tx.Rollback()
-			assertRecoveryHeaders(t, m, tx, allBlocks, nil)
+			assertRecoveryBlocks(t, m, tx, allBlocks, nil)
 			domains, err := execctx.NewSharedDomains(t.Context(), tx, m.Log)
 			require.NoError(t, err)
 			defer func() { domains.Close() }()
@@ -117,7 +114,7 @@ func TestStagedSyncBranchRecovery(t *testing.T) {
 				require.NotNil(t, unwindPoint, "rejection must execute a staged unwind")
 				require.Less(t, *unwindPoint, uint64(tc.badAt))
 				assertRecoveryUnwind(t, tx, *unwindPoint)
-				assertRecoveryHeaders(t, m, tx, valid, rejected)
+				assertRecoveryBlocks(t, m, tx, valid, rejected)
 				// Failed execution is not flushed. Keep the stage unwind's metadata
 				// in the caller-owned transaction while discarding its state batch.
 				domains.Close()
@@ -127,7 +124,7 @@ func TestStagedSyncBranchRecovery(t *testing.T) {
 			require.NoError(t, m.Sync.UnwindTo(prefix, stagedsync.ForkChoice, tx))
 			require.NoError(t, m.Sync.RunUnwind(domains, tx))
 			assertRecoveryUnwind(t, tx, prefix)
-			assertRecoveryHeaders(t, m, tx, valid, rejected)
+			assertRecoveryBlocks(t, m, tx, valid, rejected)
 			require.NoError(t, domains.Commit(t.Context(), tx))
 			domains.Close()
 			runRecoveryPipeline(t, m, canonical.Blocks[prefix:length])
@@ -198,7 +195,7 @@ func corruptRecoveryBranch(blocks []*types.Block, badAt int) []*types.Block {
 	return branch
 }
 
-func assertRecoveryHeaders(t *testing.T, m *execmoduletester.ExecModuleTester, tx kv.Tx, valid, rejected []*types.Block) {
+func assertRecoveryBlocks(t *testing.T, m *execmoduletester.ExecModuleTester, tx kv.Tx, valid, rejected []*types.Block) {
 	t.Helper()
 	for _, block := range valid {
 		number := rawdb.ReadHeaderNumber(tx, block.Hash())
@@ -211,6 +208,7 @@ func assertRecoveryHeaders(t *testing.T, m *execmoduletester.ExecModuleTester, t
 		require.NoError(t, readErr)
 		require.NotNil(t, header)
 		require.Equal(t, block.Hash(), header.Hash())
+		require.True(t, rawdb.HasBlock(tx, block.Hash(), *number), "missing body for valid block %d %s", *number, block.Hash())
 	}
 	for _, block := range rejected {
 		require.Nil(t, rawdb.ReadHeaderNumber(tx, block.Hash()), "rejected branch block %d %s must stay unindexed", block.NumberU64(), block.Hash())
@@ -226,9 +224,7 @@ func assertRecoveryHeaders(t *testing.T, m *execmoduletester.ExecModuleTester, t
 
 func assertRecoveryUnwind(t *testing.T, tx kv.Tx, point uint64) {
 	t.Helper()
-	next, err := rawdb.ReadCanonicalHash(tx, point+1)
-	require.NoError(t, err)
-	require.Zero(t, next, "canonical chain must stop at the unwind point")
+	temporaltest.AssertCanonicalChainEnd(t, tx, point)
 	lastBlock, _, err := rawdbv3.TxNums.Last(tx)
 	require.NoError(t, err)
 	require.Equal(t, point, lastBlock, "transaction numbering must stop at the unwind point")
@@ -237,7 +233,7 @@ func assertRecoveryUnwind(t *testing.T, tx kv.Tx, point uint64) {
 func assertRecoveryState(t *testing.T, m *execmoduletester.ExecModuleTester, valid, rejected []*types.Block, want recoveryState) {
 	t.Helper()
 	require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
-		assertRecoveryHeaders(t, m, tx, valid, rejected)
+		assertRecoveryBlocks(t, m, tx, valid, rejected)
 		return nil
 	}))
 	got := readRecoveryState(t, m)
@@ -334,28 +330,27 @@ func downloadRecoveryBlocks(t *testing.T, m *execmoduletester.ExecModuleTester, 
 }
 
 // Selection updates download progress, but must not repair header indexes.
-func selectRecoveryBranch(t *testing.T, tx kv.RwTx, blocks []*types.Block) {
+func selectRecoveryBranch(t *testing.T, m *execmoduletester.ExecModuleTester, blocks []*types.Block) {
 	t.Helper()
-	for _, block := range blocks {
-		require.NoError(t, rawdb.WriteCanonicalHash(tx, block.Hash(), block.NumberU64()))
-	}
-	head := blocks[len(blocks)-1]
-	require.NoError(t, rawdb.WriteHeadHeaderHash(tx, head.Hash()))
-	for _, stage := range []stages.SyncStage{stages.Headers, stages.Bodies} {
-		require.NoError(t, stages.SaveStageProgress(tx, stage, head.NumberU64()))
-	}
-	last, _, err := rawdbv3.TxNums.Last(tx)
-	require.NoError(t, err)
-	require.NoError(t, rawdb.AppendCanonicalTxNums(tx, last+1))
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, block := range blocks {
+			require.NoError(t, rawdb.WriteCanonicalHash(tx, block.Hash(), block.NumberU64()))
+		}
+		head := blocks[len(blocks)-1]
+		require.NoError(t, rawdb.WriteHeadHeaderHash(tx, head.Hash()))
+		for _, stage := range []stages.SyncStage{stages.Headers, stages.Bodies} {
+			require.NoError(t, stages.SaveStageProgress(tx, stage, head.NumberU64()))
+		}
+		last, _, err := rawdbv3.TxNums.Last(tx)
+		require.NoError(t, err)
+		return rawdb.AppendCanonicalTxNums(tx, last+1)
+	}))
 }
 
 func runRecoveryPipeline(t *testing.T, m *execmoduletester.ExecModuleTester, blocks []*types.Block) {
 	t.Helper()
 	if len(blocks) > 0 {
-		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
-			selectRecoveryBranch(t, tx, blocks)
-			return nil
-		}))
+		selectRecoveryBranch(t, m, blocks)
 	}
 	tx, err := m.DB.BeginTemporalRw(t.Context())
 	require.NoError(t, err)

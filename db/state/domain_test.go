@@ -3562,9 +3562,9 @@ func TestDomain_DeletedKeyNotResurrectedByFiles(t *testing.T) {
 				_, pruneErr := view.Prune(t.Context(), tx, step, step.ToTxNum(16), (step + 1).ToTxNum(16), math.MaxUint64, logEvery)
 				require.NoError(t, pruneErr)
 			}
-			_, _, found, err := view.getLatestFromDb(key, tx, kv.NoStepBound)
+			remaining, err := tx.Count(d.ValuesTable)
 			require.NoError(t, err)
-			require.False(t, found, "the file-only read must not be shadowed by MDBX")
+			require.Zero(t, remaining, "pruning must remove both the value and its deletion marker from MDBX")
 			view.Close()
 			checkDeleted(true)
 			view = d.beginForTests()

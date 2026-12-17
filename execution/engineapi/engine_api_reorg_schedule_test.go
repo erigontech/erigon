@@ -191,14 +191,13 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, eat.Close()) })
 			branch, headIndex := 0, forkIndex
-			initialized := false
 			selectHead := func(nextBranch, nextHeadIndex int) {
 				ref := branches[nextBranch]
 				payload := ref.payloads[nextHeadIndex]
 				previousHash := branches[branch].payloads[headIndex].ExecutionPayload.BlockHash
 				nextHash := payload.ExecutionPayload.BlockHash
 				var stream remoteproto.KV_StateChangesClient
-				if initialized && previousHash != nextHash {
+				if previousHash != nextHash {
 					streamCtx, cancel := context.WithTimeout(ctx, time.Minute)
 					defer cancel()
 					stream, err = eat.StateChangesClient.StateChanges(streamCtx, &remoteproto.StateChangeRequest{WithStorage: true})
@@ -217,7 +216,6 @@ func TestEngineApiReorgSchedules(t *testing.T) {
 					eat.MockCl.State().SlotNumber = max(eat.MockCl.State().SlotNumber, uint64(*slot)+1)
 				}
 				branch, headIndex = nextBranch, nextHeadIndex
-				initialized = true
 			}
 			assertHeadMatchesReference := func() {
 				t.Helper()
