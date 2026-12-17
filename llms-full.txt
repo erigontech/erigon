@@ -865,8 +865,23 @@ Updating to the latest version of Erigon gives you access to the latest features
 ## General Recommendations Before Upgrade
 
 - **Read Release Notes**: Carefully review the [Release Notes](https://github.com/erigontech/erigon/releases) for breaking changes and new features relevant to your setup.
-- **Terminate your Erigon**: End your current Erigon session by pressing `CTRL+C`.
+- **Terminate your Erigon**: End your current Erigon session by pressing `CTRL+C`. Also stop every other process that uses the same `datadir`, such as a local `rpcdaemon`.
 - **Backup**: Always back up your `datadir` before performing major upgrades.
+
+## Upgrading to 3.10
+
+The first start on 3.10 converts the existing `chaindata/` to a new layout. The snapshot files do not change. Before that start, check the following:
+
+- **Stop a local `rpcdaemon`**: the conversion needs exclusive access to `chaindata/`. If an `rpcdaemon --datadir` or another tool still has it open, Erigon does not start. Upgrade `rpcdaemon` together with `erigon`, because an older one refuses the converted datadir.
+- **Free disk space**: the conversion needs space in `chaindata/` for a second copy of the latest-state tables and of the transaction lookup table, and in `temp/` for temporary files of the largest of these tables. If it fails, the old `chaindata/` stays usable.
+- **Standalone `rpcdaemon` and `txpool`**: the private gRPC API changes, so upgrade them together with `erigon` even when they run on another machine.
+- **Other tools**: the first `erigon` start converts `chaindata/`, and so does a 3.10 `integration` command such as `dump_state` or `reset_state`. Some tools, such as `erigon seg ls`, still start on an unconverted datadir, so a tool that starts does not show that the conversion ran. The standalone `downloader` refuses an unconverted `chaindata/` until the first `erigon` start. Do not run an older `integration` or `erigon seg` on a converted datadir: most of their commands do not check its version.
+- **Downgrade**: older Erigon versions refuse the converted datadir. To go back, remove `chaindata/`; Erigon then [rebuilds it from the snapshots](https://docs.erigon.tech/fundamentals/database).
+- **Transaction pool**: the default `--txpool.globalqueue` is 10000 instead of 30000, and queued transactions above it are discarded. Set `--txpool.globalqueue=30000` to keep the old limit.
+- **Beacon API**: request bodies of the Caplin `POST` endpoints for validators and pool operations now have size limits. Batches under `/eth/v1/beacon/pool/` and `/eth/v*/validator/` also have item limits, for example 2,048 aggregates in a JSON body or 1,024 in an SSZ body, or 512 sync committee contributions on mainnet. A larger body or batch gets a `400` response, so split large batches.
+- **Fee recipients**: `prepare_beacon_proposer` answers `200` but keeps a fee recipient only for an index in the head state's validator registry, and none while Caplin has no head state. A validator client that registers only once at startup can then propose with the zero address, so make sure it registers again every epoch.
+- **Block tracing RPC**: in `debug_traceBlock`, `debug_traceBlockByNumber` and `debug_traceBlockByHash`, the `error` of a transaction that could not be traced is now the error message string, not a `{code, message}` object. Clients that read `error.message` must read `error`.
+- **RPC gas cap**: the default `--rpc.gascap` is 200M instead of 50M. A call without `gas` and with a nonzero gas price now needs the sender to cover 200M gas. Set `--rpc.gascap=50000000` to keep the old cap.
 
 ## Upgrading from 3.6 to 3.7
 
@@ -2489,7 +2504,7 @@ Options for configuring the [transaction pool](https://docs.erigon.tech/fundamen
 - `--txpool.blobpricebump value`: Sets the price bump percentage for replacing a type-3 blob transaction.
   - Default: `100`
 
-- `--txpool.accountslots value` sets the minimum number of executable slots guaranteed per account and the maximum number of pooled frame transactions per validation proxy (at least one).
+- `--txpool.accountslots value` sets the spam threshold for each sender. The pool counts all transactions it holds for that sender, including frame transactions. Above the threshold, it rejects new ordinary transactions from peers and may evict some of the sender's pooled transactions. Incoming frame transactions, local submissions and transactions restored after a chain reorganization bypass this check.
   - Default: `16`
 
 - `--txpool.blobslots value`: Sets the maximum number of blobs per account.
@@ -5024,9 +5039,11 @@ On each of the other hosts, point the same flag at Erigon rather than at themsel
 
 An account with an active EIP-7702 delegation may have only one ordinary transaction in the pool, and it must use the account's current nonce. A further transaction, or one with a nonce gap, is rejected with `in-flight transaction limit reached for delegated account` or `gapped-nonce transaction from delegated account`. Replacing the pooled transaction at the same nonce is still allowed, subject to the usual price bump (`--txpool.pricebump`, and `--txpool.blobpricebump` for blob transactions). When an account becomes delegated, its pooled ordinary transactions are cut back to at most one on the next block. No flag changes the one-transaction limit.
 
-An EIP-7702 delegation stores a marker pointing to code at another address. From Bogotá, a sender with contract bytecode installed at its own address can submit frame transactions. The pool rejects ordinary ECDSA transactions from that sender and removes any it already holds when it sees the code change.
+Under EIP-7851, a delegated account can retire its original ECDSA key by running `SETSELFDELEGATE` in its wallet code. An account without code can retire its key when it installs its first wallet through an EIP-8141 frame transaction. The pool then rejects ordinary transactions signed by that key and evicts any it already holds. The account can still submit frame transactions, as can accounts with deployed contract code.
 
-Frame validation can depend on a proxy whose code contains `DELEGATECALL` or `CALLCODE`. Erigon limits how many pooled frame transactions can depend on the same proxy across all senders. The limit is `--txpool.accountslots` (default 16), with a minimum of one. This is a pool admission rule.
+A pending EIP-7702 authorization signed by the retired key can still reserve the account's nonce. The pool rejects a frame transaction at that nonce while the reservation is active. [Nonce reservation issue](https://github.com/erigontech/erigon/issues/27708)
+
+The public pool rejects a frame transaction if its validation prefix attempts `SETSELFDELEGATE`.
 
 ## Flags explanation
 
@@ -5082,7 +5099,7 @@ Flags:
       --tls.cert string                    certificate for client side TLS handshake
       --tls.key string                     key file for client side TLS handshake
       --trace string                       Write execution trace to the given file
-      --txpool.accountslots uint           Minimum executable slots guaranteed per account. Also caps frame transactions per validation proxy (at least one) (default 16)
+      --txpool.accountslots uint           Per-sender spam threshold for ordinary transactions received from peers (default 16)
       --txpool.api.addr string             txpool service <host>:<port> (default "localhost:9094")
       --txpool.blobpricebump uint          Price bump percentage to replace an existing blob (type-3) transaction (default 100)
       --txpool.blobslots uint              Max allowed total number of blobs (within type-3 txs) per account (default 48)
@@ -5687,13 +5704,7 @@ An object mapping each requested address to an array of 32-byte values, in the s
 
 ### eth_getBlockAccessList
 
-`eth_getBlockAccessList` returns the accounts a block accessed and their state changes. From Bogotá, an entry in an account's `codeChanges` can refer to bytecode already present elsewhere. Check both fields to interpret the change.
-
-| Change | `code` | `codeHash` |
-| --- | --- | --- |
-| Install inline bytecode | The new bytecode | Omitted |
-| Adopt existing bytecode | `"0x"` | Hash of the adopted bytecode |
-| Clear code | `"0x"` | Omitted |
+`eth_getBlockAccessList` returns the accounts a block accessed and their state changes. Each entry in an account's `codeChanges` contains the new bytecode, including the delegation indicator when the account changes its delegate. Empty bytecode clears the account's code.
 
 ### eth_getWitness and eth_getTxWitness
 
@@ -7056,7 +7067,7 @@ Withdrawal entries are an Erigon extension: other clients report one result per 
 
 ## Fee accounting
 
-Historical replays and `trace_rawTransaction` apply normal fee accounting, including upfront charges, refunds and block-producer payments. This also applies to frame transactions, so their assertions observe the same fee debits as block execution.
+Historical replays and `trace_rawTransaction` apply normal fee accounting, including upfront charges, refunds and block-producer payments. This also applies to frame transactions, so frames observe the same balances as during block execution.
 
 `trace_call` and `trace_callMany` follow `eth_call`: a call with a zero effective gas price runs free and sees `BASEFEE` 0; a priced call must cover and pay for its gas. The gas is bought before execution, so balance reads observe the charge.
 
@@ -7232,7 +7243,7 @@ From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep
 
 ### Frame transactions
 
-For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame with one child per frame. The root `gas` is the transaction gas limit and the root `gasUsed` is the `gasUsed` of the receipt; each child reports the gas limit of its frame as `gas` and the gas of its frame receipt as `gasUsed`. A frame that was skipped has the error `"frame skipped"` and `result: null`. In `vmTrace`, the root has one operation per frame with code: its `pc` is the frame index and it has no `op`.
+For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame with one child per frame. The root `gas` is the transaction gas limit and the root `gasUsed` is the `gasUsed` of the receipt; each child reports the `executionGas` of its frame as `gas`, and the `executionGasUsed` and `stateGasUsed` of its frame receipt as `gasUsed` and `stateGasUsed`. A frame that was skipped has the error `"frame skipped"` and `result: null`. In `vmTrace`, the root has one operation per frame with code: its `pc` is the frame index and it has no `op`.
 
 ### State diff
 
@@ -8450,7 +8461,7 @@ Without state overrides, replay preserves the original gas budgets and charges f
 
 In this mode, replay can credit the transaction value to its recipient without debiting an underfunded sender. Gas refunds are also skipped, while tips are still credited to the block producer. These balance changes can affect later transactions and their logs.
 
-Blocks containing a frame transaction preserve the original gas budgets and normal fee accounting for **every transaction in the block**, even with overrides. Frame assertions can observe the fee effects of earlier transactions. An override that leaves a payer underfunded returns an error; code that exceeds its original budget runs out of gas. The RPC gas cap does not apply to these blocks or to replay without overrides.
+Blocks containing a frame transaction preserve the original gas budgets and normal fee accounting for **every transaction in the block**, even with overrides. A frame can read balances affected by fees paid earlier in the block. An override that leaves a payer underfunded returns an error; code that exceeds its original budget runs out of gas. The RPC gas cap does not apply to these blocks or to replay without overrides.
 
 ### `overlay_callConstructor`
 
@@ -8469,7 +8480,7 @@ Replays the transaction that deployed a contract using replacement initcode at t
 { "code": "0x<runtime_bytecode>" }
 ```
 
-A successful deployment returns `null` if its runtime code is empty, the factory reverts it, or `SELFDESTRUCT` deletes it in the same transaction. If an `ASSERT` frame fails, the method returns `null` for deployments rolled back with the transaction body. Deployments from the payment-approval frame survive that rollback.
+A successful deployment returns `null` if its runtime code is empty, the factory reverts it, or `SELFDESTRUCT` deletes it in the same transaction. A deployment rolled back by a failed atomic batch also returns `null`.
 
 If an accepted transaction never reaches the target creation during replay, the RPC returns `null`. For example, the factory may run out of gas before it executes `CREATE` or `CREATE2`.
 

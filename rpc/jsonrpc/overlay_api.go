@@ -489,7 +489,7 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 		}
 	}
 
-	// Assertions can observe earlier transactions' fee effects, so any frame
+	// Frames can read balances affected by earlier fees, so any frame
 	// transaction requires original gas budgets and normal fee accounting
 	// for the whole block.
 	relaxedReplay := hasStateOverrides && !slices.ContainsFunc(replayTransactions, func(txn types.Transaction) bool {
