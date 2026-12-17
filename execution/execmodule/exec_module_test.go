@@ -1371,6 +1371,20 @@ func (p *orderedTxnProvider) ProvideTxns(_ context.Context, opts ...txnprovider.
 	return out, nil
 }
 
+func genesisBuildRequest(m *execmoduletester.ExecModuleTester, provider txnprovider.TxnProvider) *builder.Parameters {
+	request := &builder.Parameters{
+		ParentHash:            m.Genesis.Hash(),
+		Timestamp:             m.Genesis.Time() + 1,
+		Withdrawals:           []*types.Withdrawal{},
+		ParentBeaconBlockRoot: &common.Hash{},
+		CustomTxnProvider:     provider,
+	}
+	if m.ChainConfig.IsAmsterdam(request.Timestamp) {
+		request.SlotNumber = syntheticSlotNumber(m.Genesis)
+	}
+	return request
+}
+
 func TestAssembleBlockRetriesAfterReplacement(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -1413,17 +1427,7 @@ func TestAssembleBlockRetriesAfterReplacement(t *testing.T) {
 			replacement := sign(1, common.Address{4}, params.TxGas, 4*common.GWei)
 
 			provider := &observingTxnProvider{TxnProvider: m.TxPool, txnCounts: make(chan int, 16)}
-			request := &builder.Parameters{
-				ParentHash:            m.Genesis.Hash(),
-				Timestamp:             m.Genesis.Time() + 1,
-				Withdrawals:           []*types.Withdrawal{},
-				ParentBeaconBlockRoot: &common.Hash{},
-				CustomTxnProvider:     provider,
-			}
-			if m.ChainConfig.IsAmsterdam(request.Timestamp) {
-				request.SlotNumber = syntheticSlotNumber(m.Genesis)
-			}
-			id, err := m.AssembleBlock(ctx, request)
+			id, err := m.AssembleBlock(ctx, genesisBuildRequest(m, provider))
 			require.NoError(t, err)
 
 			submitBatch := func(txns ...types.Transaction) {
@@ -1473,7 +1477,6 @@ func TestBuildContinuesAfterFilteringFullBatch(t *testing.T) {
 		execmoduletester.WithKey(key),
 		execmoduletester.WithTxPool(),
 	)
-	parent := m.Genesis
 	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
 	sign := func(sender *ecdsa.PrivateKey, nonce, gas, price uint64) types.Transaction {
 		return types.MustSignNewTx(sender, *signer, types.NewTransaction(nonce, common.Address{1}, new(uint256.Int), gas, uint256.NewInt(price), nil))
@@ -1502,12 +1505,7 @@ func TestBuildContinuesAfterFilteringFullBatch(t *testing.T) {
 		{"interrupted", &interrupted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			built, err := m.BlockBuilder.Build(t.Context(), &builder.Parameters{
-				ParentHash:            parent.Hash(),
-				Timestamp:             parent.Time() + 1,
-				Withdrawals:           []*types.Withdrawal{},
-				ParentBeaconBlockRoot: &common.Hash{},
-			}, tc.interrupt)
+			built, err := m.BlockBuilder.Build(t.Context(), genesisBuildRequest(m, nil), tc.interrupt)
 			require.NoError(t, err)
 			txns := built.Block.Transactions()
 			require.Len(t, txns, batchSize)
@@ -1520,11 +1518,10 @@ func TestBuildContinuesAfterFilteringFullBatch(t *testing.T) {
 
 func TestBuildInterruptGraceCoversFilteredBatches(t *testing.T) {
 	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
-	parent := m.Genesis
 	// Without nonce zero, both full batches are filtered out before execution.
 	provider := &orderedTxnProvider{delay: 250 * time.Millisecond}
 	for nonce := uint64(1); nonce <= 100; nonce++ {
-		tx := types.NewTransaction(nonce, common.Address{1}, new(uint256.Int), params.TxGas, parent.BaseFee(), nil)
+		tx := types.NewTransaction(nonce, common.Address{1}, new(uint256.Int), params.TxGas, m.Genesis.BaseFee(), nil)
 		tx.SetSender(accounts.InternAddress(m.Address))
 		provider.ordered = append(provider.ordered, tx)
 	}
@@ -1533,14 +1530,7 @@ func TestBuildInterruptGraceCoversFilteredBatches(t *testing.T) {
 		var interrupted atomic.Bool
 		interrupted.Store(true)
 		started := time.Now()
-		built, err := m.BlockBuilder.Build(t.Context(), &builder.Parameters{
-			ParentHash:            parent.Hash(),
-			Timestamp:             parent.Time() + 1,
-			Withdrawals:           []*types.Withdrawal{},
-			ParentBeaconBlockRoot: &common.Hash{},
-			SlotNumber:            syntheticSlotNumber(parent),
-			CustomTxnProvider:     provider,
-		}, &interrupted)
+		built, err := m.BlockBuilder.Build(t.Context(), genesisBuildRequest(m, provider), &interrupted)
 		require.NoError(t, err)
 		require.Empty(t, built.Block.Transactions())
 		require.Equal(t, 500*time.Millisecond, time.Since(started), "the grace period should end before a third fetch")

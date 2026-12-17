@@ -103,7 +103,6 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	vmConfig := *cfg.vmConfig
 	vmConfig.NoReceipts = false
 	cfg.vmConfig = &vmConfig
-	chainID := cfg.chainConfig.ChainID
 	current := cfg.builderState.BuiltBlock
 
 	txNum, _, err := sd.SeekCommitment(ctx, tx)
@@ -151,7 +150,7 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	interrupt := cfg.interrupt
 	filtration := &filtrationStats{}
 	for !ba.InterruptGraceExpired(interrupt, logger) {
-		txns, provided, err := getNextTransactions(ctx, cfg, chainID, current.Header, ba.CumulativeGasUsed(), txnBatchSize, executionAt, yielded, retries, acceptedState(), logger, filtration)
+		txns, provided, err := getNextTransactions(ctx, cfg, ba.CumulativeGasUsed(), txnBatchSize, executionAt, yielded, retries, acceptedState(), logger, filtration)
 		if err != nil {
 			return err
 		}
@@ -236,8 +235,6 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 func getNextTransactions(
 	ctx context0.Context,
 	cfg BuilderExecCfg,
-	chainID *uint256.Int,
-	header *types.Header,
 	gasUsed protocol.GasUsed,
 	amount int,
 	executionAt uint64,
@@ -250,7 +247,9 @@ func getNextTransactions(
 	if cfg.txnProvider == nil {
 		return nil, 0, nil
 	}
-	availableRlpSpace := cfg.builderState.BuiltBlock.AvailableRlpSpace(cfg.chainConfig)
+	block := cfg.builderState.BuiltBlock
+	header := block.Header
+	availableRlpSpace := block.AvailableRlpSpace(cfg.chainConfig)
 	remainingBlobGas := uint64(0)
 	if header.BlobGasUsed != nil {
 		maxBlobs := cfg.chainConfig.GetMaxBlobsPerBlock(header.Time)
@@ -287,16 +286,10 @@ func getNextTransactions(
 		return allTxns, len(allTxns), nil
 	}
 
-	blockNum := executionAt + 1
-	txns, deferred, err := filterBadTransactions(allTxns, chainID, cfg.chainConfig, blockNum, header, reader, logger, stats)
+	txns, err := filterBadTransactions(allTxns, cfg.chainConfig, executionAt+1, header, reader, retries, logger, stats)
 	if err != nil {
 		return nil, 0, err
 	}
-
-	for _, txn := range deferred {
-		retries.add(txn)
-	}
-
 	return txns, len(allTxns), nil
 }
 
@@ -406,9 +399,9 @@ func (s *filtrationStats) logArgs() []any {
 	return args
 }
 
-func filterBadTransactions(transactions []types.Transaction, chainID *uint256.Int, config *chain.Config, blockNumber uint64, header *types.Header, reader state.StateReader, logger log.Logger, stats *filtrationStats) ([]types.Transaction, []types.Transaction, error) {
+func filterBadTransactions(transactions []types.Transaction, config *chain.Config, blockNumber uint64, header *types.Header, reader state.StateReader, retries nonceRetries, logger log.Logger, stats *filtrationStats) ([]types.Transaction, error) {
 	initialCnt := len(transactions)
-	var filtered, deferred []types.Transaction
+	var filtered []types.Transaction
 	// An earlier transaction in this batch may cost less than its maximum
 	// or be rejected. Recheck nonce and balance failures based on these
 	// predictions against the accepted state.
@@ -428,7 +421,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 		transactions = transactions[1:]
 		frame, isFrame := transaction.Unwrap().(*types.FrameTransaction)
 		transactionChainId := transaction.GetChainID()
-		if !transactionChainId.IsZero() && transactionChainId.Cmp(chainID) != 0 {
+		if !transactionChainId.IsZero() && transactionChainId.Cmp(config.ChainID) != 0 {
 			badChainId++
 			continue
 		}
@@ -441,7 +434,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 		if !predicted {
 			current, err := reader.ReadAccountData(senderAddress)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			if current == nil && !isFrame {
 				noAccountCnt++
@@ -453,7 +446,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 		}
 		if account.Nonce > transaction.GetNonce() {
 			if predicted {
-				deferred = append(deferred, transaction)
+				retries.add(transaction)
 			} else {
 				nonceTooLowCnt++
 			}
@@ -472,7 +465,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			if config.IsPrague(header.Time) {
 				code, err := reader.ReadAccountCode(senderAddress)
 				if err != nil {
-					return nil, nil, err
+					return nil, err
 				}
 
 				_, isDelegated := types.ParseDelegation(code)
@@ -494,7 +487,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 					var err error
 					blobBaseFee, err = misc.GetBlobGasPrice(config, *header.ExcessBlobGas, header.Time)
 					if err != nil {
-						return nil, nil, err
+						return nil, err
 					}
 				}
 				_, _, feeErr = frame.Fees.RequiredCost(frame.GetGasLimit(), frame.GetBlobGas(), baseFee256, &blobBaseFee)
@@ -520,7 +513,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			}
 			if account.Balance.Cmp(want) < 0 {
 				if predicted {
-					deferred = append(deferred, transaction)
+					retries.add(transaction)
 				} else {
 					balanceTooLowCnt++
 				}
@@ -532,6 +525,10 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 		senders[senderAddress] = account
 		filtered = append(filtered, transaction)
 	}
+	for _, txn := range transactions {
+		retries.add(txn)
+	}
+
 	logger.Debug("Filtration", "initial", initialCnt, "noSender", noSenderCnt, "noAccount", noAccountCnt, "nonceTooLow", nonceTooLowCnt, "nonceTooHigh", missedTxs, "senderNotEOA", notEOACnt, "feeTooLow", feeTooLowCnt, "overflow", overflowCnt, "balanceTooLow", balanceTooLowCnt, "badChainID", badChainId, "filtered", len(filtered))
 	if stats != nil {
 		stats.filtered += len(filtered)
@@ -544,7 +541,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 		stats.overflow += overflowCnt
 		stats.balanceTooLow += balanceTooLowCnt
 	}
-	return filtered, append(transactions, deferred...), nil
+	return filtered, nil
 }
 
 func NotifyPendingLogs(logPrefix string, notifier stagedsync.ChainEventNotifier, logs types.Logs, logger log.Logger) {

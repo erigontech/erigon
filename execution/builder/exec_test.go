@@ -116,8 +116,13 @@ func TestFrameFilterAllowsSponsoredSender(t *testing.T) {
 			if deployed {
 				sim.account = &accounts.Account{CodeHash: accounts.InternCodeHash(common.Hash{1})}
 			}
-			tx := &types.FrameTransaction{ChainID: *uint256.NewInt(1), SenderAddress: common.Address{1}, Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}}, Fees: types.FrameFees{MaxFee: *uint256.NewInt(1)}}
-			got, deferred, err := filterBadTransactions([]types.Transaction{tx}, uint256.NewInt(1), chain.AllProtocolChanges, 1, &types.Header{BaseFee: uint256.NewInt(0)}, sim, log.New(), nil)
+			tx := &types.FrameTransaction{
+				ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: common.Address{1},
+				Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
+				Fees:   types.FrameFees{MaxFee: *uint256.NewInt(1)},
+			}
+			deferred := make(nonceRetries)
+			got, err := filterBadTransactions([]types.Transaction{tx}, chain.AllProtocolChanges, 1, &types.Header{BaseFee: uint256.NewInt(0)}, sim, deferred, log.New(), nil)
 			require.NoError(t, err)
 			require.Len(t, got, 1)
 			require.Empty(t, deferred)
@@ -144,7 +149,7 @@ func TestGetNextTransactionsFrameNonceRetry(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			sim := &frameFilterState{account: &accounts.Account{}}
 			frame := &types.FrameTransaction{
-				Nonce: 0, ChainID: *uint256.NewInt(1), SenderAddress: common.Address{1},
+				Nonce: 0, ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: common.Address{1},
 				Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
 				Fees:   types.FrameFees{MaxFee: *uint256.NewInt(1)},
 			}
@@ -163,7 +168,7 @@ func TestGetNextTransactionsFrameNonceRetry(t *testing.T) {
 			}
 			yielded := mapset.NewSet[[32]byte](tx.Hash())
 			deferred := make(nonceRetries)
-			got, provided, err := getNextTransactions(t.Context(), cfg, uint256.NewInt(1), header, protocol.GasUsed{}, 1, 0, yielded, deferred, sim, log.New(), nil)
+			got, provided, err := getNextTransactions(t.Context(), cfg, protocol.GasUsed{}, 1, 0, yielded, deferred, sim, log.New(), nil)
 			require.NoError(t, err)
 			require.Empty(t, got)
 			require.Equal(t, 1, provided)
@@ -186,7 +191,7 @@ func TestFrameFilterBlobFeeBudget(t *testing.T) {
 			blobBaseFee, err := misc.GetBlobGasPrice(chain.AllProtocolChanges, *header.ExcessBlobGas, header.Time)
 			require.NoError(t, err)
 			frame := &types.FrameTransaction{
-				ChainID: *uint256.NewInt(1), SenderAddress: common.Address{1},
+				ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: common.Address{1},
 				Frames:              []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100_000, State: 40_000}}},
 				BlobVersionedHashes: []common.Hash{{1}},
 			}
@@ -196,7 +201,7 @@ func TestFrameFilterBlobFeeBudget(t *testing.T) {
 			frame.Fees.MaxFee.SubUint64(&frame.Fees.MaxFee, shortfall)
 			frame.Fees.TipCap.AddUint64(&frame.Fees.MaxFee, 1)
 			sim := &frameFilterState{account: &accounts.Account{}}
-			got, _, err := filterBadTransactions([]types.Transaction{frame}, &frame.ChainID, chain.AllProtocolChanges, 1, header, sim, log.New(), nil)
+			got, err := filterBadTransactions([]types.Transaction{frame}, chain.AllProtocolChanges, 1, header, sim, make(nonceRetries), log.New(), nil)
 			require.NoError(t, err)
 			if shortfall == 0 {
 				require.Equal(t, []types.Transaction{frame}, got)
@@ -240,11 +245,11 @@ func TestGetNextTransactionsFrameReleasesNonceGap(t *testing.T) {
 			}
 			yielded := mapset.NewSet[[32]byte]()
 			deferred := make(nonceRetries)
-			got, _, err := getNextTransactions(t.Context(), cfg, cfg.chainConfig.ChainID, header, protocol.GasUsed{}, 1, 0, yielded, deferred, st, log.New(), nil)
+			got, _, err := getNextTransactions(t.Context(), cfg, protocol.GasUsed{}, 1, 0, yielded, deferred, st, log.New(), nil)
 			require.NoError(t, err)
 			require.Empty(t, got)
 			require.Equal(t, []deferredTxn{{hash: gapped.Hash(), nonce: gapped.GetNonce()}}, deferred[sender])
-			got, _, err = getNextTransactions(t.Context(), cfg, cfg.chainConfig.ChainID, header, protocol.GasUsed{}, 1, 0, yielded, deferred, st, log.New(), nil)
+			got, _, err = getNextTransactions(t.Context(), cfg, protocol.GasUsed{}, 1, 0, yielded, deferred, st, log.New(), nil)
 			require.NoError(t, err)
 			require.Equal(t, []types.Transaction{tx}, got)
 			require.True(t, yielded.Contains(gapped.Hash()), "selection alone must not release the successor")
@@ -323,7 +328,7 @@ func pollTxns(t *testing.T, provider txnprovider.TxnProvider, st *accountsState,
 	deferred := make(nonceRetries)
 	var got []types.Transaction
 	for range 5 {
-		txns, _, err := getNextTransactions(context.Background(), cfg, chain.AllProtocolChanges.ChainID, header, protocol.GasUsed{}, amount, 0,
+		txns, _, err := getNextTransactions(context.Background(), cfg, protocol.GasUsed{}, amount, 0,
 			yielded, deferred, st, log.New(), &filtrationStats{})
 		require.NoError(t, err)
 		got = append(got, txns...)
@@ -463,11 +468,17 @@ func TestFilterBadTransactionsDefersNonceGapsAndPredictedFailures(t *testing.T) 
 
 	txns := []types.Transaction{tooHigh, accepted2, tooLow, noAccount, tooExpensive, accepted1, alternative, afterPredictedSpend}
 	var stats filtrationStats
-	filtered, deferred, err := filterBadTransactions(txns, chain.AllProtocolChanges.ChainID, chain.AllProtocolChanges, 1, header, st, log.New(), &stats)
+	deferred := make(nonceRetries)
+	filtered, err := filterBadTransactions(txns, chain.AllProtocolChanges, 1, header, st, deferred, log.New(), &stats)
 
 	require.NoError(t, err)
 	require.Equal(t, []types.Transaction{accepted1, accepted2}, filtered)
-	require.ElementsMatch(t, []types.Transaction{tooHigh, alternative, afterPredictedSpend}, deferred)
+	require.Len(t, deferred, 1)
+	require.ElementsMatch(t, []deferredTxn{
+		{hash: tooHigh.Hash(), nonce: tooHigh.GetNonce()},
+		{hash: alternative.Hash(), nonce: alternative.GetNonce()},
+		{hash: afterPredictedSpend.Hash(), nonce: afterPredictedSpend.GetNonce()},
+	}, deferred[sender])
 	require.Equal(t, 1, stats.balanceTooLow)
 	require.Equal(t, before, *st.accounts[sender])
 }
