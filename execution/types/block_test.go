@@ -889,11 +889,8 @@ func TestBlockSizeMatchesEncoding(t *testing.T) {
 	tr := &TRand{rnd: rand.New(rand.NewSource(1))}
 	var txs []Transaction
 	for _, txType := range []int{LegacyTxType, AccessListTxType, DynamicFeeTxType, BlobTxType, SetCodeTxType, FrameTxType} {
-		for added := 0; added < 3; {
-			if txn := tr.RandTransaction(txType); txType != BlobTxType || txn.GetTo() != nil { // a blob txn without To cannot be encoded
-				txs = append(txs, txn)
-				added++
-			}
+		for range 3 {
+			txs = append(txs, requireTo(tr.RandTransaction(txType)))
 		}
 	}
 	for _, withdrawals := range [][]*Withdrawal{nil, {}, tr.RandWithdrawals(4)} {
