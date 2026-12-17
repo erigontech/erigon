@@ -1295,7 +1295,13 @@ func TestGetStateProposerLookaheadFirstFuluEpoch(t *testing.T) {
 	postRoot, err := postState.HashSSZ()
 	require.NoError(t, err)
 
-	// The fixture was archived as Electra; the state of a Fulu epoch has the Fulu version.
+	server := httptest.NewServer(handler.mux)
+	defer server.Close()
+
+	// The fixture was archived as Electra, but the state of a Fulu epoch has the Fulu version.
+	code, _ := getProposerLookahead(t, server, postRoot)
+	require.Equal(t, http.StatusInternalServerError, code)
+
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		slotData, err := state_accessors.ReadSlotData(state_accessors.GetValFnTxAndSnapshot(tx, nil), slot)
 		if err != nil {
@@ -1318,8 +1324,6 @@ func TestGetStateProposerLookaheadFirstFuluEpoch(t *testing.T) {
 		}
 	}
 
-	server := httptest.NewServer(handler.mux)
-	defer server.Close()
 	code, data := getProposerLookahead(t, server, postRoot)
 	require.Equal(t, http.StatusOK, code)
 	require.Equal(t, want, data)
