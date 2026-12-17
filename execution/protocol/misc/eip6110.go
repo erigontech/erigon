@@ -33,6 +33,7 @@ const (
 	WithdrawalCredentialsLen = 32 // withdrawalCredentials size
 	BLSSigLen                = 96 // signature size
 	DepositLogLen            = 576
+	depositRequestDataLen    = BLSPubKeyLen + WithdrawalCredentialsLen + 8 + BLSSigLen + 8
 )
 
 var depositTopic = common.HexToHash("0x649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5")
@@ -106,7 +107,7 @@ func unpackDepositLog(data []byte) ([]byte, error) {
 	if err := DepositABI.UnpackIntoInterface(&du, "DepositEvent", data); err != nil {
 		return nil, err
 	}
-	reqData := make([]byte, 0, types.DepositRequestDataLen)
+	reqData := make([]byte, 0, depositRequestDataLen)
 	reqData = append(reqData, du.Pubkey...)
 	reqData = append(reqData, du.WithdrawalCredentials...)
 	reqData = append(reqData, du.Amount...)
@@ -122,7 +123,7 @@ func ParseDepositLogs(logs []*types.Log, depositContractAddress common.Address) 
 	if depositContractAddress == (common.Address{}) {
 		log.Warn("Error in ParseDepositLogs - depositContractAddress is 0x0")
 	}
-	reqData := make([]byte, 0, len(logs)*types.DepositRequestDataLen)
+	reqData := make([]byte, 0, len(logs)*depositRequestDataLen)
 	for _, l := range logs {
 		if l.Address == depositContractAddress && len(l.Topics) > 0 && l.Topics[0] == depositTopic {
 			d, err := unpackDepositLog(l.Data)

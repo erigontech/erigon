@@ -1305,25 +1305,50 @@ func (b *Block) DecodeRLP(s *rlp.Stream) error {
 }
 
 func (b *Block) payloadSize() (payloadSize int, txsLen, unclesLen, withdrawalsLen int) {
-	// size of Header
-	headerLen := b.header.EncodingSize()
-	payloadSize += rlp.ListPrefixLen(headerLen) + headerLen
+	txsLen = EncodingSizeGenericList(b.transactions)
+	payloadSize, unclesLen, withdrawalsLen = blockPayloadSize(b.header, txsLen, b.uncles, b.withdrawals)
+	return payloadSize, txsLen, unclesLen, withdrawalsLen
+}
 
-	// size of Transactions
-	txsLen += EncodingSizeGenericList(b.transactions)
+// blockPayloadSize is the payload size of a block whose txn list content takes txsLen bytes.
+func blockPayloadSize(header *Header, txsLen int, uncles []*Header, withdrawals []*Withdrawal) (payloadSize, unclesLen, withdrawalsLen int) {
+	headerLen := header.EncodingSize()
+	payloadSize += rlp.ListPrefixLen(headerLen) + headerLen
 	payloadSize += rlp.ListPrefixLen(txsLen) + txsLen
 
-	// size of Uncles
-	unclesLen += EncodingSizeGenericList(b.uncles)
+	unclesLen = EncodingSizeGenericList(uncles)
 	payloadSize += rlp.ListPrefixLen(unclesLen) + unclesLen
 
-	// size of Withdrawals
-	if b.withdrawals != nil {
-		withdrawalsLen += EncodingSizeGenericList(b.withdrawals)
+	if withdrawals != nil {
+		withdrawalsLen = EncodingSizeGenericList(withdrawals)
 		payloadSize += rlp.ListPrefixLen(withdrawalsLen) + withdrawalsLen
 	}
+	return payloadSize, unclesLen, withdrawalsLen
+}
 
-	return payloadSize, txsLen, unclesLen, withdrawalsLen
+// BlockSizeWithTxnsLen is Size for a block read without its txns, whose encodings in the block's
+// txn list take txsLen bytes (see TxnLenInBlock).
+func BlockSizeWithTxnsLen(header *Header, txsLen int, uncles []*Header, withdrawals []*Withdrawal) uint64 {
+	payloadSize, _, _ := blockPayloadSize(header, txsLen, uncles, withdrawals)
+	return uint64(rlp.ListPrefixLen(payloadSize) + payloadSize)
+}
+
+// SplitTxnHashes returns b without its txns, the hashes of its txns and its size.
+func SplitTxnHashes(b *Block) (*Block, []common.Hash, uint64) {
+	txnHashes := make([]common.Hash, len(b.transactions))
+	for i, txn := range b.transactions {
+		txnHashes[i] = txn.Hash()
+	}
+	return NewBlockFromStorage(b.Hash(), b.header, nil, b.uncles, b.withdrawals, nil), txnHashes, uint64(b.Size())
+}
+
+// TxnLenInBlock is the length that the stored encoding of a txn takes in a block's txn list: a
+// typed txn stored in its binary encoding is wrapped in an RLP string there.
+func TxnLenInBlock(stored []byte) int {
+	if len(stored) == 0 || stored[0] >= 0x80 {
+		return len(stored)
+	}
+	return rlp.StringLen(stored)
 }
 
 func (b *Block) EncodingSize() int {
@@ -1491,7 +1516,7 @@ var txnFieldCount = map[byte]int{
 	DynamicFeeTxType: 12,
 	BlobTxType:       14,
 	SetCodeTxType:    13,
-	FrameTxType:      8,
+	FrameTxType:      FrameTxPayloadFields,
 }
 
 // checkTxnShape reports whether binary is framed as one transaction of a type this code knows: the
@@ -1581,16 +1606,15 @@ func (b *Body) RawBody() *RawBody {
 	return br
 }
 
-// Size returns the true RLP encoded storage size of the block, either by encoding
-// and returning it, or returning a previously cached value.
+// Size returns the RLP-encoded size of the block, computed from the encoding
+// lengths or taken from the cached value.
 func (b *Block) Size() common.StorageSize {
 	if size := b.size.Load(); size > 0 {
 		return common.StorageSize(size)
 	}
-	c := writeCounter(0)
-	_ = rlp.Encode(&c, b)
-	b.size.Store(uint64(c))
-	return common.StorageSize(c)
+	size := uint64(rlp.ListLen(b.EncodingSize()))
+	b.size.Store(size)
+	return common.StorageSize(size)
 }
 
 // SanityCheck can be used to prevent that unbounded fields are
@@ -1619,13 +1643,6 @@ func (b *Block) HashCheck(fullCheck bool) error {
 	}
 
 	return nil
-}
-
-type writeCounter common.StorageSize
-
-func (c *writeCounter) Write(b []byte) (int, error) {
-	*c += writeCounter(len(b))
-	return len(b), nil
 }
 
 func CalcUncleHash(uncles []*Header) common.Hash {

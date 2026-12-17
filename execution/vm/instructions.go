@@ -32,7 +32,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/misc"
@@ -1181,8 +1180,7 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 	if suberr == nil {
 		res, addr, returnGas, childGasUsed, suberr = evm.createPrepared(scope.Contract.Address(), codeAndHash, gas, value, address, typ, preparation)
 	} else if forwarded {
-		tracer := evm.Config().Tracer
-		traced := tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
+		traced := evm.callTracingEnabled()
 		evm.enterFrame(traced, evm.depth, typ, scope.Contract.Address(), address, false, codeAndHash.code, gas, value, nil)
 		if traced {
 			evm.captureEnd(evm.depth, typ, scope.Contract.Address(), address, returnGas, childGasUsed, nil, suberr)
@@ -1472,16 +1470,17 @@ func opStop(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	return pc, nil, errStopToken
 }
 
-func opSetCodeFrom(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
-	if scope.adoption.IsEmpty() {
-		scope.Stack.peek().Clear()
-		return pc, nil, nil
+func opSetSelfDelegate(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+	if !scope.hasDelegation {
+		return pc, nil, ErrSelfDelegateWithoutDelegation
 	}
-	scope.Stack.peek().SetOne()
-	if scope.writeAdoption {
-		return pc, nil, evm.TransactionState().AdoptCode(scope.Address(), scope.adoption)
+	delegate := scope.peekAddress(evm)
+	scope.Stack.drop()
+	if delegate == accounts.ZeroAddress {
+		return pc, nil, ErrSelfDelegateToZeroAddress
 	}
-	return pc, nil, nil
+	evm.TransactionState().SetPendingDelegation(scope.Address(), delegate)
+	return pc, nil, errStopToken
 }
 
 func opSelfdestruct(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
