@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"math/rand"
 	"reflect"
 	"testing"
 
@@ -871,4 +872,36 @@ func TestHeaderMarshalFastJSONTo(t *testing.T) {
 			require.JSONEq(t, string(want), string(generated))
 		})
 	}
+}
+
+func TestBlockSizeMatchesEncoding(t *testing.T) {
+	t.Parallel()
+	tr := &TRand{rnd: rand.New(rand.NewSource(1))}
+	var txs []Transaction
+	for _, txType := range []int{LegacyTxType, AccessListTxType, DynamicFeeTxType, BlobTxType, SetCodeTxType, FrameTxType} {
+		for range 3 {
+			txs = append(txs, requireTo(tr.RandTransaction(txType)))
+		}
+	}
+	for _, withdrawals := range [][]*Withdrawal{nil, {}, tr.RandWithdrawals(4)} {
+		block := NewBlockFromStorage(common.Hash{}, tr.RandHeader(), txs, tr.RandHeaders(2), withdrawals, nil)
+		encoded, err := rlp.EncodeToBytes(block)
+		require.NoError(t, err)
+		require.Equal(t, common.StorageSize(len(encoded)), block.Size())
+	}
+}
+
+func requireTo(tx Transaction) Transaction {
+	to := common.Address{0x01, 0x02}
+	switch v := tx.(type) {
+	case *BlobTx:
+		if v.To == nil {
+			v.To = &to
+		}
+	case *SetCodeTransaction:
+		if v.To == nil {
+			v.To = &to
+		}
+	}
+	return tx
 }
