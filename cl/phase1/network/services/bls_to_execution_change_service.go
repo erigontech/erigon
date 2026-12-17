@@ -54,7 +54,7 @@ type blsToExecutionChangeService struct {
 	beaconCfg              *clparams.BeaconChainConfig
 	ethClock               eth_clock.EthereumClock
 	batchSignatureVerifier *BatchSignatureVerifier
-	seen                   *seenValidators
+	seen                   seenValidators
 	immediateMu            sync.Mutex
 }
 
@@ -73,7 +73,6 @@ func NewBLSToExecutionChangeService(
 		beaconCfg:              beaconCfg,
 		ethClock:               ethClock,
 		batchSignatureVerifier: batchSignatureVerifier,
-		seen:                   &seenValidators{},
 	}
 }
 
@@ -164,49 +163,33 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 		Pks:         [][]byte{change.From[:]},
 		SendingPeer: msg.Receiver,
 		Claim: func() error {
-			if msg.ImmediateVerification {
-				if s.seen.claim(change.ValidatorIndex) {
-					return nil
-				}
-				if s.seen.isPending(change.ValidatorIndex) ||
-					s.operationsPool.BLSToExecutionChangesPool.Has(msg.SignedBLSToExecutionChange.Signature) ||
-					!s.seen.signatureMatches(change.ValidatorIndex, msg.SignedBLSToExecutionChange.Signature) {
-					return ErrIgnore
-				}
-				restore = true
-				return nil
-			}
-			if !s.seen.claimPending(change.ValidatorIndex) {
-				return ErrIgnore
-			}
-			return nil
+			var err error
+			restore, err = s.seen.claimOrRestore(change.ValidatorIndex, msg.SignedBLSToExecutionChange.Signature, msg.ImmediateVerification)
+			return err
 		},
 	}
+	store := func() bool { return s.storeVerifiedChange(msg.SignedBLSToExecutionChange, restore) }
 	if msg.ImmediateVerification {
 		s.immediateMu.Lock()
 		defer s.immediateMu.Unlock()
-		return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, func() bool {
-			return s.storeVerifiedChange(msg.SignedBLSToExecutionChange, restore)
-		})
+		return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, store)
 	}
-	aggregateVerificationData.F = func() {
-		s.storeVerifiedChange(msg.SignedBLSToExecutionChange, false)
-	}
+	aggregateVerificationData.F = func() { store() }
 	return s.batchSignatureVerifier.VerifyBlsToExecutionChange(ctx, aggregateVerificationData)
 }
 
 func (s *blsToExecutionChangeService) storeVerifiedChange(change *cltypes.SignedBLSToExecutionChange, restore bool) bool {
-	var stored bool
+	p := s.operationsPool.BLSToExecutionChangesPool
 	if restore {
-		stored = s.operationsPool.BLSToExecutionChangesPool.InsertAfterEviction(change.Signature, change)
+		if !p.InsertAfterEviction(change.Signature, change) {
+			return false
+		}
 	} else {
-		stored = s.operationsPool.BLSToExecutionChangesPool.Insert(change.Signature, change)
+		if !p.Insert(change.Signature, change) {
+			return false
+		}
+		s.seen.remember(change.Message.ValidatorIndex, change.Signature)
 	}
-	if !stored {
-		s.seen.releasePending(change.Message.ValidatorIndex)
-		return false
-	}
-	s.seen.remember(change.Message.ValidatorIndex, change.Signature)
 	s.emitters.Operation().SendBlsToExecution(change)
 	return true
 }

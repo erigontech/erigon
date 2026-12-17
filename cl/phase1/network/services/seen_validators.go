@@ -29,7 +29,6 @@ type seenValidators struct {
 	mu         sync.RWMutex
 	bits       bitset
 	signatures map[uint64]uint64
-	pending    map[uint64]struct{}
 }
 
 func (s *seenValidators) contains(index uint64) bool {
@@ -44,30 +43,14 @@ func (s *seenValidators) claim(index uint64) bool {
 	return s.bits.claim(index)
 }
 
-func (s *seenValidators) claimPending(index uint64) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.bits.claim(index) {
-		return false
+func (s *seenValidators) claimOrRestore(index uint64, signature common.Bytes96, immediate bool) (restore bool, err error) {
+	if s.claim(index) {
+		return false, nil
 	}
-	if s.pending == nil {
-		s.pending = make(map[uint64]struct{})
+	if immediate && s.signatureMatches(index, signature) {
+		return true, nil
 	}
-	s.pending[index] = struct{}{}
-	return true
-}
-
-func (s *seenValidators) isPending(index uint64) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	_, ok := s.pending[index]
-	return ok
-}
-
-func (s *seenValidators) releasePending(index uint64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.pending, index)
+	return false, ErrIgnore
 }
 
 func (s *seenValidators) remember(index uint64, signature common.Bytes96) {
@@ -76,20 +59,12 @@ func (s *seenValidators) remember(index uint64, signature common.Bytes96) {
 	if s.signatures == nil {
 		s.signatures = make(map[uint64]uint64)
 	}
-	s.signatures[index] = signatureDigest(signature)
-	delete(s.pending, index)
+	s.signatures[index] = maphash.Bytes(signatureHashSeed, signature[:])
 }
 
 func (s *seenValidators) signatureMatches(index uint64, signature common.Bytes96) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	digest, ok := s.signatures[index]
-	return ok && digest == signatureDigest(signature)
-}
-
-func signatureDigest(signature common.Bytes96) uint64 {
-	var hash maphash.Hash
-	hash.SetSeed(signatureHashSeed)
-	_, _ = hash.Write(signature[:])
-	return hash.Sum64()
+	return ok && digest == maphash.Bytes(signatureHashSeed, signature[:])
 }

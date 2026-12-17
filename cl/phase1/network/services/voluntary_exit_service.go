@@ -46,7 +46,7 @@ type voluntaryExitService struct {
 	beaconCfg              *clparams.BeaconChainConfig
 	ethClock               eth_clock.EthereumClock
 	batchSignatureVerifier *BatchSignatureVerifier
-	seen                   *seenValidators
+	seen                   seenValidators
 	immediateMu            sync.Mutex
 	now                    func() time.Time
 }
@@ -73,7 +73,6 @@ func NewVoluntaryExitService(
 		beaconCfg:              beaconCfg,
 		ethClock:               ethClock,
 		batchSignatureVerifier: batchSignatureVerifier,
-		seen:                   &seenValidators{},
 		now:                    time.Now,
 	}
 }
@@ -105,10 +104,8 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 	voluntaryExit := msg.SignedVoluntaryExit.VoluntaryExit
 
 	// [IGNORE] The voluntary exit is the first valid voluntary exit received for the validator with index signed_voluntary_exit.message.validator_index.
-	if !msg.ImmediateVerification {
-		if s.seen.contains(voluntaryExit.ValidatorIndex) {
-			return ErrIgnore
-		}
+	if !msg.ImmediateVerification && s.seen.contains(voluntaryExit.ValidatorIndex) {
+		return ErrIgnore
 	}
 
 	currentEpoch := uint64(0)
@@ -204,22 +201,9 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 		Pks:         [][]byte{pk[:]},
 		SendingPeer: msg.Receiver,
 		Claim: func() error {
-			if msg.ImmediateVerification {
-				if s.seen.claim(voluntaryExit.ValidatorIndex) {
-					return nil
-				}
-				if s.seen.isPending(voluntaryExit.ValidatorIndex) ||
-					s.operationsPool.VoluntaryExitsPool.Has(voluntaryExit.ValidatorIndex) ||
-					!s.seen.signatureMatches(voluntaryExit.ValidatorIndex, msg.SignedVoluntaryExit.Signature) {
-					return ErrIgnore
-				}
-				restore = true
-				return nil
-			}
-			if !s.seen.claimPending(voluntaryExit.ValidatorIndex) {
-				return ErrIgnore
-			}
-			return nil
+			var err error
+			restore, err = s.seen.claimOrRestore(voluntaryExit.ValidatorIndex, msg.SignedVoluntaryExit.Signature, msg.ImmediateVerification)
+			return err
 		},
 	}
 	store := func() bool { return s.storeVerifiedExit(msg.SignedVoluntaryExit, restore) }
@@ -233,17 +217,17 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 }
 
 func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit, restore bool) bool {
-	var stored bool
+	p := s.operationsPool.VoluntaryExitsPool
 	if restore {
-		stored = s.operationsPool.VoluntaryExitsPool.InsertAfterEviction(exit.VoluntaryExit.ValidatorIndex, exit)
+		if !p.InsertAfterEviction(exit.VoluntaryExit.ValidatorIndex, exit) {
+			return false
+		}
 	} else {
-		stored = s.operationsPool.VoluntaryExitsPool.Insert(exit.VoluntaryExit.ValidatorIndex, exit)
+		if !p.Insert(exit.VoluntaryExit.ValidatorIndex, exit) {
+			return false
+		}
+		s.seen.remember(exit.VoluntaryExit.ValidatorIndex, exit.Signature)
 	}
-	if !stored {
-		s.seen.releasePending(exit.VoluntaryExit.ValidatorIndex)
-		return false
-	}
-	s.seen.remember(exit.VoluntaryExit.ValidatorIndex, exit.Signature)
 	s.emitters.Operation().SendVoluntaryExit(exit)
 	return true
 }
