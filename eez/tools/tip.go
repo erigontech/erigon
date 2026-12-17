@@ -21,8 +21,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/big"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,7 +33,6 @@ import (
 	"github.com/erigontech/erigon/eez/follower"
 	"github.com/erigontech/erigon/eez/internal/stateless"
 	"github.com/erigontech/erigon/eez/l1"
-	"github.com/erigontech/erigon/eez/protocol"
 	eezrules "github.com/erigontech/erigon/eez/rules"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule"
@@ -221,48 +218,34 @@ func Tip(ctx context.Context, cfg TipConfig) (*TipResult, error) {
 }
 
 // tipStart returns the block the settlement before the newest n of the
-// rollup settled.
+// rollup settled. A settlement's last root is the block it settled; the
+// interim roots before it are blocks no node keeps, so only roots the
+// reference holds count.
 func tipStart(ctx context.Context, reader l1.ChainReader, l2 *config.L2Config, ref *Reference, n int) (uint64, error) {
 	head, err := reader.Head(ctx)
 	if err != nil {
 		return 0, err
 	}
-	topics := [][]common.Hash{{protocol.L2ExecutionPerformedTopic}, {common.BigToHash(new(big.Int).SetUint64(l2.RollupID))}}
-	chunk := uint64(l1.LogChunk)
-	seen := 0
-	for hi := head.Number; hi >= l2.RegistryDeployBlock; {
-		lo := max(l2.RegistryDeployBlock, hi-min(hi, chunk-1))
-		logs, err := reader.Logs(ctx, lo, hi, l2.Registry, topics)
-		if errors.Is(err, l1.ErrRangeTooWide) && hi > lo {
-			chunk = max(1, chunk/2)
-			continue
-		}
-		if err != nil {
-			return 0, err
-		}
-		for _, l := range slices.Backward(logs) {
-			if seen++; seen <= n {
-				continue
+	skip := n
+	r, err := deriver.FindResumePoint(ctx, reader, l2.Registry, l2.RollupID, l2.RegistryDeployBlock, head.Number,
+		func(ctx context.Context, root common.Hash) (uint64, bool, error) {
+			number, ok, err := ref.Number(ctx, root)
+			if err != nil || !ok {
+				return 0, false, err
 			}
-			e, err := protocol.ParseL2ExecutionPerformed(l)
-			if err != nil {
-				return 0, err
+			if skip > 0 {
+				skip--
+				return 0, false, nil
 			}
-			number, ok, err := ref.Number(ctx, e.NewRoot)
-			if err != nil {
-				return 0, err
-			}
-			if !ok {
-				return 0, fmt.Errorf("reference does not hold block %x, settled in L1 block %d", e.NewRoot, uint64(l.BlockNumber))
-			}
-			return number, nil
-		}
-		if lo == l2.RegistryDeployBlock {
-			break
-		}
-		hi = lo - 1
+			return number, true, nil
+		})
+	if err != nil {
+		return 0, err
 	}
-	return 0, fmt.Errorf("fewer than %d settlements of rollup %d", n+1, l2.RollupID)
+	if r == nil {
+		return 0, fmt.Errorf("fewer than %d settlements of rollup %d whose block the reference holds", n+1, l2.RollupID)
+	}
+	return r.LastL2Block, nil
 }
 
 var errTipUnsupported = errors.New("not supported by a tip check")
