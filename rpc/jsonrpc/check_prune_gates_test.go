@@ -1390,12 +1390,35 @@ func TestEarliestIsTheLowestAvailableBlock(t *testing.T) {
 	require.NoError(t, err)
 	_, err = apis.erigon.GetLatestLogs(ctx, crit, filters.LogFilterOptions{LogCount: 10})
 	require.NoError(t, err)
+	// The fixture has no logs, so the range is checked where it is resolved.
+	requireLogRangesBeginAt(t, apis, crit, floorBlock)
 
 	earliest := rpc.EarliestBlockNumber
-	_, err = streamedResult(func(stream *jsonstream.Stream) error {
+	res, err := streamedResult(func(stream *jsonstream.Stream) error {
 		return apis.trace.Filter(ctx, TraceFilterRequest{FromBlock: &earliest}, nil, stream)
 	})
 	require.NoError(t, err)
+	var traces []struct {
+		BlockNumber uint64 `json:"blockNumber"`
+	}
+	require.NoError(t, json.Unmarshal(res.([]byte), &traces))
+	require.NotEmpty(t, traces)
+	require.Equal(t, floorBlock, traces[0].BlockNumber)
+}
+
+// requireLogRangesBeginAt checks the first block of the ranges that eth_getLogs and
+// erigon_getLogs/erigon_getLatestLogs resolve for crit.
+func requireLogRangesBeginAt(t *testing.T, apis pruneGatingAPIs, crit filters.FilterCriteria, want uint64) {
+	t.Helper()
+	tx, err := apis.rwDB.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	begin, _, err := apis.eth.resolveLogsRange(t.Context(), tx, crit, true)
+	require.NoError(t, err)
+	require.Equal(t, want, begin, "eth_getLogs")
+	begin, _, err = logRangeLatestOrEarliest(t.Context(), tx, apis.erigon._blockReader, crit)
+	require.NoError(t, err)
+	require.Equal(t, want, begin, "erigon_getLogs")
 }
 
 func TestEarliestFollowsTheBlockRetention(t *testing.T) {
@@ -1416,9 +1439,19 @@ func TestEarliestFollowsTheBlockRetention(t *testing.T) {
 	number, err := apis.erigon.BlockNumber(ctx, new(rpc.EarliestBlockNumber))
 	require.NoError(t, err)
 	require.Equal(t, oldest, uint64(number))
+	slots := &readSlotCountingDB{TemporalRoDB: apis.rwDB}
+	_, err = NewErigonAPI(apis.erigon.BaseAPI, slots, nil).BlockNumber(ctx, new(rpc.EarliestBlockNumber))
+	require.NoError(t, err)
+	require.Equal(t, 1, slots.maxOpen, "erigon_blockNumber(\"earliest\") holds one read slot")
 	fees, err := apis.eth.FeeHistory(ctx, 1, rpc.EarliestBlockNumber, nil)
 	require.NoError(t, err)
 	require.Equal(t, oldest, fees.OldestBlock.ToInt().Uint64())
+
+	var crit filters.FilterCriteria
+	require.NoError(t, json.Unmarshal([]byte(`{"fromBlock":"earliest"}`), &crit))
+	_, err = apis.erigon.GetLogs(ctx, crit)
+	require.NoError(t, err)
+	requireLogRangesBeginAt(t, apis, crit, oldest)
 
 	// debug_traceCall resolves its block through canonicalViewReader, which must not
 	// hide the retention-aware resolution behind the physical floor.
@@ -3583,4 +3616,74 @@ func TestReceiptsWithoutCacheStopAtRetiredHistory(t *testing.T) {
 			require.ErrorIs(t, err, state.ErrPruned)
 		})
 	}
+}
+
+// readSlotCountingDB records the most read txs open at once, plain and temporal,
+// as both take a slot of the same MDBX read limiter.
+type readSlotCountingDB struct {
+	kv.TemporalRoDB
+	open, maxOpen int
+}
+
+func (db *readSlotCountingDB) acquire() {
+	db.open++
+	db.maxOpen = max(db.maxOpen, db.open)
+}
+
+func (db *readSlotCountingDB) release(closed *bool) {
+	if !*closed {
+		*closed = true
+		db.open--
+	}
+}
+
+func (db *readSlotCountingDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	tx, err := db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // The caller owns the returned tx.
+	if err != nil {
+		return nil, err
+	}
+	db.acquire()
+	return &readSlotTemporalTx{TemporalTx: tx, HasBlockFilesRoTx: tx.(freezeblocks.HasBlockFilesRoTx), db: db}, nil
+}
+
+// InternalDB is where rpchelper.Filters.BeginRoWithOverlay opens a plain tx.
+func (db *readSlotCountingDB) InternalDB() kv.RwDB {
+	return readSlotRwDB{RwDB: db.TemporalRoDB.(interface{ InternalDB() kv.RwDB }).InternalDB(), db: db}
+}
+
+type readSlotRwDB struct {
+	kv.RwDB
+	db *readSlotCountingDB
+}
+
+func (r readSlotRwDB) BeginRo(ctx context.Context) (kv.Tx, error) {
+	tx, err := r.RwDB.BeginRo(ctx) //nolint:gocritic // The caller owns the returned tx.
+	if err != nil {
+		return nil, err
+	}
+	r.db.acquire()
+	return &readSlotTx{Tx: tx, db: r.db}, nil
+}
+
+type readSlotTx struct {
+	kv.Tx
+	db     *readSlotCountingDB
+	closed bool
+}
+
+func (tx *readSlotTx) Rollback() {
+	tx.db.release(&tx.closed)
+	tx.Tx.Rollback()
+}
+
+type readSlotTemporalTx struct {
+	kv.TemporalTx
+	freezeblocks.HasBlockFilesRoTx
+	db     *readSlotCountingDB
+	closed bool
+}
+
+func (tx *readSlotTemporalTx) Rollback() {
+	tx.db.release(&tx.closed)
+	tx.TemporalTx.Rollback()
 }

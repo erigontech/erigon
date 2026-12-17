@@ -144,12 +144,14 @@ type EarliestBlockReader interface {
 	EarliestBlock(ctx context.Context, tx kv.Tx) (uint64, error)
 }
 
-// ResolveEarliestBlock returns the block the "earliest" tag names.
+// ResolveEarliestBlock returns the block the "earliest" tag names. A reader without
+// EarliestBlock is an error: the physical floor would hide the retention boundary.
 func ResolveEarliestBlock(ctx context.Context, tx kv.Tx, br dbservices.FullBlockReader) (uint64, error) {
-	if r, ok := br.(EarliestBlockReader); ok {
-		return r.EarliestBlock(ctx, tx)
+	r, ok := br.(EarliestBlockReader)
+	if !ok {
+		return 0, fmt.Errorf("block reader %T cannot resolve the earliest block", br)
 	}
-	return br.MinimumBlockAvailable(ctx, tx)
+	return r.EarliestBlock(ctx, tx)
 }
 
 func resolveBlockNumber(ctx context.Context, requireCanonical bool, blockNrOrHash rpc.BlockNumberOrHash, tx kv.Tx, br dbservices.FullBlockReader, plainStateBlockNumber uint64) (blockNumber uint64, hash common.Hash, latest bool, found bool, err error) {

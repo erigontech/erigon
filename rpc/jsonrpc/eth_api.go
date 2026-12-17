@@ -278,7 +278,6 @@ func NewBaseApi(f *rpchelper.Filters, stateCache kvcache.Cache, blockReader dbse
 		blocksLRU:         blocksLRU,
 		headersLRU:        headersLRU,
 		blockTxnHashesLRU: blockTxnHashesLRU,
-		_blockReader:      blockReader,
 		_txnReader:        blockReader,
 		_txNumReader:      blockReader.TxnumReader(),
 		evmCallTimeout:    evmCallTimeout,

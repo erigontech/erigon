@@ -104,6 +104,9 @@ func TestEarliestFollowsTheReaderFloor(t *testing.T) {
 	number, _, _, err = ResolveExecutedBlock(t.Context(), true, byNumber(0), tx, earliestFloorReader{floor: 2})
 	require.NoError(t, err)
 	require.Zero(t, number, "an explicit block 0 is not the earliest tag")
+
+	_, _, _, err = ResolveExecutedBlock(t.Context(), true, byNumber(rpc.EarliestBlockNumber), tx, rawdbBlockReader{})
+	require.Error(t, err, "a reader without EarliestBlock must not fall back to another floor")
 }
 
 func TestResolveExecutedBlock(t *testing.T) {
@@ -120,7 +123,6 @@ func TestResolveExecutedBlock(t *testing.T) {
 	}{
 		{"number below execution", byNumber(2), 2, false},
 		{"number at execution", byNumber(3), 3, true},
-		{"earliest", byNumber(rpc.EarliestBlockNumber), 0, false},
 		{"latestExecuted", byNumber(rpc.LatestExecutedBlockNumber), 3, true},
 		{"safe", byNumber(rpc.SafeBlockNumber), 2, false},
 		{"finalized", byNumber(rpc.FinalizedBlockNumber), 1, false},

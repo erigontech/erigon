@@ -94,10 +94,10 @@ func (api *ErigonImpl) GetLogsByHash(ctx context.Context, hash common.Hash) ([]t
 	return logs, nil
 }
 
-// logRangeLatestOnly resolves a filter range where the only tags accepted for
+// logRangeLatestOrEarliest resolves a filter range where the only tags accepted for
 // FromBlock/ToBlock are "latest" and "earliest"; other tags (pending, safe,
 // finalized) are rejected.
-func logRangeLatestOnly(ctx context.Context, tx kv.Tx, br dbservices.FullBlockReader, crit filters.FilterCriteria) (begin, end uint64, err error) {
+func logRangeLatestOrEarliest(ctx context.Context, tx kv.Tx, br dbservices.FullBlockReader, crit filters.FilterCriteria) (begin, end uint64, err error) {
 	latest, err := rpchelper.GetLatestBlockNumber(tx)
 	if err != nil {
 		return 0, 0, err
@@ -151,7 +151,7 @@ func (api *ErigonImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria)
 		begin, end = number, number
 	} else {
 		var err error
-		begin, end, err = logRangeLatestOnly(ctx, tx, api._blockReader, crit)
+		begin, end, err = logRangeLatestOrEarliest(ctx, tx, api._blockReader, crit)
 		if err != nil {
 			return nil, err
 		}
@@ -224,7 +224,7 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		begin = number
 		end = number
 	} else {
-		begin, end, err = logRangeLatestOnly(ctx, tx, api._blockReader, crit)
+		begin, end, err = logRangeLatestOrEarliest(ctx, tx, api._blockReader, crit)
 		if err != nil {
 			return nil, err
 		}
