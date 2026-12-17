@@ -114,6 +114,13 @@ func validLegacyElectraQueues(payload []byte, fixedSize uint64) bool {
 	return true
 }
 
+// IsPreUpgradeEpochBoundary reports whether slot is the exact positive Fulu fork slot.
+// ProcessSlots runs SetSlot, and with it the antiquary's epoch-boundary hook, before
+// UpgradeToFulu, so the hook serializes the pre-Fulu frame at this slot.
+func IsPreUpgradeEpochBoundary(cfg *clparams.BeaconChainConfig, slot uint64) bool {
+	return cfg.FuluForkEpoch != 0 && slot%cfg.SlotsPerEpoch == 0 && slot/cfg.SlotsPerEpoch == cfg.FuluForkEpoch
+}
+
 func ValidateEpochDataWord(word []byte, version clparams.StateVersion, cfg *clparams.BeaconChainConfig) error {
 	if len(word) < 8 {
 		return io.ErrUnexpectedEOF

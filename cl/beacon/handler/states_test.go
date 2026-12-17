@@ -1192,6 +1192,22 @@ func TestGetPendingQueuesFallBackToHistoricalOnCacheMiss(t *testing.T) {
 	}
 }
 
+func getProposerLookahead(t *testing.T, server *httptest.Server, stateRoot common.Hash) (int, []string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), "GET", server.URL+"/eth/v1/beacon/states/0x"+common.Bytes2Hex(stateRoot[:])+"/proposer_lookahead", nil)
+	require.NoError(t, err)
+	resp, err := server.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	var body struct {
+		Data []string `json:"data"`
+	}
+	if resp.StatusCode == http.StatusOK {
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+	}
+	return resp.StatusCode, body.Data
+}
+
 // A state that left the fork-choice cache is served from the epoch data stored under the
 // epoch's start slot. States before Fulu have no proposer lookahead.
 func TestGetStateProposerLookaheadHistorical(t *testing.T) {
@@ -1204,20 +1220,7 @@ func TestGetStateProposerLookaheadHistorical(t *testing.T) {
 
 	server := httptest.NewServer(handler.mux)
 	defer server.Close()
-	get := func() (int, []string) {
-		req, err := http.NewRequestWithContext(t.Context(), "GET", server.URL+"/eth/v1/beacon/states/0x"+common.Bytes2Hex(postRoot[:])+"/proposer_lookahead", nil)
-		require.NoError(t, err)
-		resp, err := server.Client().Do(req)
-		require.NoError(t, err)
-		defer resp.Body.Close()
-		var body struct {
-			Data []string `json:"data"`
-		}
-		if resp.StatusCode == http.StatusOK {
-			require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
-		}
-		return resp.StatusCode, body.Data
-	}
+	get := func() (int, []string) { return getProposerLookahead(t, server, postRoot) }
 
 	lookahead := solid.NewUint64VectorSSZ(int((1 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch))
 	for i := range lookahead.Length() {
@@ -1251,5 +1254,52 @@ func TestGetStateProposerLookaheadHistorical(t *testing.T) {
 	// The row belongs to the canonical chain; a side-branch state must not be served from it.
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return beacon_indicies.MarkRootCanonical(tx, postState.Slot(), common.Hash{1}) }))
 	code, _ = get()
+	require.Equal(t, http.StatusNotFound, code)
+}
+
+// The row of the first Fulu epoch has no lookahead, so the handler takes it from the reconstructed state.
+func TestGetStateProposerLookaheadFirstFuluEpoch(t *testing.T) {
+	db, _, _, _, postState, handler, _, _, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	slot := postState.Slot()
+	epoch := slot / cfg.SlotsPerEpoch
+	require.NotZero(t, slot%cfg.SlotsPerEpoch, "the state must not be the first slot of its epoch")
+	cfg.FuluForkEpoch = epoch
+	postRoot, err := postState.HashSSZ()
+	require.NoError(t, err)
+
+	// The fixture was archived as Electra; the state of a Fulu epoch has the Fulu version.
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		slotData, err := state_accessors.ReadSlotData(state_accessors.GetValFnTxAndSnapshot(tx, nil), slot)
+		if err != nil {
+			return err
+		}
+		slotData.Version = clparams.FuluVersion
+		var buf bytes.Buffer
+		if err := slotData.Serialize(&buf); err != nil {
+			return err
+		}
+		return tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(slot), buf.Bytes())
+	}))
+
+	var want []string
+	for i := range cfg.MinSeedLookahead + 1 {
+		indices, err := postState.GetBeaconProposerIndices(epoch + i)
+		require.NoError(t, err)
+		for _, index := range indices {
+			want = append(want, strconv.FormatUint(index, 10))
+		}
+	}
+
+	server := httptest.NewServer(handler.mux)
+	defer server.Close()
+	code, data := getProposerLookahead(t, server, postRoot)
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, want, data)
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(slot))
+	}))
+	code, _ = getProposerLookahead(t, server, postRoot)
 	require.Equal(t, http.StatusNotFound, code)
 }

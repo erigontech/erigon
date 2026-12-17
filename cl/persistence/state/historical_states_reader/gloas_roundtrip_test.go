@@ -35,6 +35,8 @@ import (
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -950,4 +952,43 @@ func validatorLeafRoots(t *testing.T, validators *solid.ValidatorSet) [][32]byte
 		roots[i] = root
 	}
 	return roots
+}
+
+func TestInitFuluProposerLookaheadWhenGloasStartsInSameEpoch(t *testing.T) {
+	const forkEpoch = 259
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
+	cfg.FuluForkEpoch, cfg.GloasForkEpoch = forkEpoch, forkEpoch
+
+	_, electraPre, _ := tests.GetElectraRandom()
+	s := state.New(&cfg)
+	require.NoError(t, electraPre.CopyInto(s))
+	for i := 0; i < s.ValidatorLength(); i += 3 {
+		require.NoError(t, s.SetValidatorSlashed(i, true))
+	}
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(s, forkEpoch*cfg.SlotsPerEpoch))
+	require.Equal(t, clparams.GloasVersion, s.Version())
+	want, err := s.GetProposerLookahead().EncodeSSZ(nil)
+	require.NoError(t, err)
+	wantRoot, err := s.HashSSZ()
+	require.NoError(t, err)
+
+	// The setup must tell the Fulu selection rule from the Gloas one.
+	plain, err := s.Copy()
+	require.NoError(t, err)
+	require.NoError(t, plain.InitProposerLookahead(forkEpoch))
+	plainLookahead, err := plain.GetProposerLookahead().EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NotEqual(t, want, plainLookahead)
+
+	reader := NewHistoricalStatesReader(&cfg, nil, nil, state.New(&cfg), nil, nil)
+	got := plain
+	require.NoError(t, reader.initFuluProposerLookahead(got))
+	require.Equal(t, clparams.GloasVersion, got.Version())
+	gotLookahead, err := got.GetProposerLookahead().EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, want, gotLookahead)
+	gotRoot, err := got.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, wantRoot, gotRoot)
 }

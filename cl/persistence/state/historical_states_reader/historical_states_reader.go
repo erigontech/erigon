@@ -342,7 +342,11 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 		return ret, nil
 	}
 
-	ret.SetProposerLookahead(epochData.ProposerLookahead)
+	if epochData.ProposerLookahead != nil {
+		ret.SetProposerLookahead(epochData.ProposerLookahead)
+	} else if err := r.initFuluProposerLookahead(ret); err != nil {
+		return nil, fmt.Errorf("failed to derive proposer lookahead: %w", err)
+	}
 
 	if ret.Version() < clparams.GloasVersion {
 		return ret, nil
@@ -398,6 +402,16 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	ret.SetPtcWindow(ptcWindow)
 
 	return ret, nil
+}
+
+// initFuluProposerLookahead recomputes the lookahead UpgradeToFulu set for a state of the first
+// Fulu epoch. Its inputs do not change within the epoch, and it follows the Fulu selection rule
+// even when a later fork starts in the same epoch.
+func (r *HistoricalStatesReader) initFuluProposerLookahead(s *state.CachingBeaconState) error {
+	version := s.Version()
+	s.SetVersion(clparams.FuluVersion)
+	defer s.SetVersion(version)
+	return s.InitProposerLookahead(r.cfg.FuluForkEpoch)
 }
 
 func (r *HistoricalStatesReader) readHistoryHashVector(tx kv.Tx, kvGetter state_accessors.GetValFn, genesisVector solid.HashVectorSSZ, slot, size uint64, table string, out solid.HashVectorSSZ) (err error) {
