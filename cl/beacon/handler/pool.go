@@ -688,7 +688,7 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 		switch {
 		case errors.Is(err, services.ErrAggregatorAlreadySeen):
 			// The service validated this exact aggregate earlier; its publication may have failed.
-		case errors.Is(err, services.ErrAggregatorAlreadyKnown):
+		case errors.Is(err, services.ErrAggregatorAlreadyKnown), errors.Is(err, services.ErrAggregateAlreadyCovered):
 			log.Debug("[Beacon REST] aggregate ignored", "err", err, "slot", v.Message.Aggregate.Data.Slot)
 			continue
 		case errors.Is(err, services.ErrIgnore):
