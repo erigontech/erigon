@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1365,6 +1366,53 @@ func (p *orderedTxnProvider) ProvideTxns(_ context.Context, opts ...txnprovider.
 		}
 	}
 	return out, nil
+}
+
+func TestBuildContinuesAfterFilteringFullBatch(t *testing.T) {
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
+	parent := m.Genesis
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	transfer := func(nonce uint64) types.Transaction {
+		t.Helper()
+		tx := types.NewTransaction(nonce, common.Address{1}, new(uint256.Int), params.TxGas, parent.BaseFee(), nil)
+		signed, err := types.SignTx(tx, *signer, m.Key)
+		require.NoError(t, err)
+		signed.SetSender(accounts.InternAddress(m.Address))
+		return signed
+	}
+
+	// One transaction with a nonce gap pushes the last transfer into the
+	// next batch. Leave the gap open so no retry triggers another fetch.
+	const batchSize = 50
+	ordered := []types.Transaction{transfer(batchSize + 1)}
+	for nonce := range uint64(batchSize) {
+		ordered = append(ordered, transfer(nonce))
+	}
+
+	var interrupted atomic.Bool
+	interrupted.Store(true)
+	for _, tc := range []struct {
+		name      string
+		interrupt *atomic.Bool
+	}{
+		{"no interrupt", nil},
+		{"interrupted", &interrupted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			built, err := m.BlockBuilder.Build(t.Context(), &builder.Parameters{
+				ParentHash:            parent.Hash(),
+				Timestamp:             parent.Time() + 1,
+				Withdrawals:           []*types.Withdrawal{},
+				ParentBeaconBlockRoot: &common.Hash{},
+				SlotNumber:            syntheticSlotNumber(parent),
+				CustomTxnProvider:     &orderedTxnProvider{ordered: ordered},
+			}, tc.interrupt)
+			require.NoError(t, err)
+			txns := built.Block.Transactions()
+			require.Len(t, txns, batchSize)
+			require.Equal(t, ordered[batchSize].Hash(), txns[batchSize-1].Hash())
+		})
+	}
 }
 
 func TestBuildDoesNotWaitBetweenFullBatchesOfNonceTooHighTxns(t *testing.T) {

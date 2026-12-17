@@ -176,23 +176,16 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 			}
 		}
 
-		// if we yielded less than the count we wanted, assume the txpool has run dry now
-		if len(txns) < amount {
-			if cfg.requireAllTransactions {
-				break
-			}
-			if interrupt != nil && !interrupt.Load() {
-				// if we are in interrupt mode, then keep on poking the txpool until we get interrupted
-				// since there may be new txns that can arrive
-				if provided < amount {
-					select {
-					case <-time.After(50 * time.Millisecond):
-					case <-stopSignalsOf(ctx).stopped:
-					}
-				}
-			} else {
-				break
-			}
+		// Filtering can shrink a full batch even when the provider has more transactions.
+		if provided >= amount {
+			continue
+		}
+		if cfg.requireAllTransactions || interrupt == nil || interrupt.Load() {
+			break
+		}
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-stopSignalsOf(ctx).stopped:
 		}
 	}
 	logger.Info("Block txn filtration", append([]any{"block", current.Header.Number.Uint64()}, filtration.logArgs()...)...)
