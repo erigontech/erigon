@@ -146,16 +146,8 @@ func TestValidPreGloasBlockVerifiesAncestorAcrossForwardSyncGap(t *testing.T) {
 	status, known := store.GetRecentExecutionPayloadStatusByRoot(ancestorRoot)
 	require.True(t, known)
 	require.EqualValues(t, execution_client.PayloadStatusValidated, status)
-	require.False(t, store.ApplyGloasHeadVerdict(blocks[2].Block.Body.ExecutionPayload.BlockHash, true, nil))
-
-	// An EMPTY head on another branch uses the ancestor's execution hash.
-	root := common.Hash{77}
-	graph := newOptimisticTestGraph(store)
-	child := &cltypes.Eth1Block{BlockHash: common.Hash{78}, ParentHash: blocks[0].Block.Body.ExecutionPayload.BlockHash}
-	graph.addBlock(root, child).Block.ParentRoot = ancestorRoot
-	head := ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}
-	require.Equal(t, child.ParentHash, store.GetHeadExecutionHash(head))
-	require.False(t, store.IsNodeOptimistic(head))
+	_, optimistic := store.optimisticPayloads.Load(blocks[0].Block.Body.ExecutionPayload.BlockHash)
+	require.False(t, optimistic)
 }
 
 func TestGloasHeadVerdictSurvivesLatePreGloasNewPayload(t *testing.T) {

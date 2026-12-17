@@ -339,27 +339,21 @@ func (m *rejectedHeadModule) IsValidated(hash common.Hash) bool {
 func TestDirectGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
 	parent := &types.Header{}
 	parentHash := parent.Hash()
+	rejectedHash := (&types.Header{ParentHash: parentHash}).Hash()
+	headHash := (&types.Header{ParentHash: rejectedHash}).Hash()
 	for _, tc := range []struct {
-		name             string
-		status           execmodule.ExecutionStatus
-		checkpoint       common.Hash
-		parentValid      bool
-		rejectedAncestor bool
-		wantHash         *common.Hash
-		lookupErr        error
-		reason           string
+		name        string
+		status      execmodule.ExecutionStatus
+		checkpoint  common.Hash
+		parentValid bool
+		wantHash    *common.Hash
+		lookupErr   error
+		reason      string
 	}{
 		{name: "parent checkpoint", status: execmodule.ExecutionStatusBadBlock, checkpoint: parentHash, wantHash: &parentHash},
 		{name: "validated parent", status: execmodule.ExecutionStatusBadBlock, checkpoint: common.Hash{99}, parentValid: true, wantHash: &parentHash},
-		{name: "unrelated checkpoint", status: execmodule.ExecutionStatusBadBlock, checkpoint: common.Hash{99}, reason: "invalid state root"},
-		{
-			name: "rejected ancestor with unverified parent", status: execmodule.ExecutionStatusBadBlock,
-			rejectedAncestor: true, checkpoint: common.Hash{99},
-		},
-		{
-			name: "rejected ancestor with validated parent", status: execmodule.ExecutionStatusBadBlock,
-			rejectedAncestor: true, checkpoint: common.Hash{99}, parentValid: true, wantHash: &parentHash,
-		},
+		{name: "unverified parent", status: execmodule.ExecutionStatusBadBlock, checkpoint: common.Hash{99}},
+		{name: "unverified parent with reason", status: execmodule.ExecutionStatusBadBlock, checkpoint: common.Hash{99}, reason: "invalid state root"},
 		{
 			name: "ancestor read failed after rejection", status: execmodule.ExecutionStatusBadBlock, checkpoint: parentHash,
 			lookupErr: context.DeadlineExceeded,
@@ -369,11 +363,7 @@ func TestDirectGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := &rejectedHeadModule{parent: parent, parentValid: tc.parentValid, lookupErr: tc.lookupErr}
 			m.forkChoiceResult = execmodule.ForkChoiceResult{Status: tc.status, LatestValidHash: tc.checkpoint, ValidationError: tc.reason}
-			headHash := (&types.Header{ParentHash: parentHash}).Hash()
-			m.forkChoiceResult.RejectedHeaders = &execmodule.RejectedHeaders{Hashes: []common.Hash{headHash}, ParentHash: parentHash}
-			if tc.rejectedAncestor {
-				headHash = (&types.Header{ParentHash: headHash}).Hash()
-			}
+			m.forkChoiceResult.RejectedHeaders = &execmodule.RejectedHeaders{Hashes: []common.Hash{rejectedHash}, ParentHash: parentHash}
 			client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, m, time.Second), nil)
 			require.NoError(t, err)
 			_, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, headHash, nil, clparams.GloasVersion)
