@@ -18,7 +18,6 @@ package tools
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -29,6 +28,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/erigontech/erigon/eez/l1"
 )
@@ -57,10 +58,11 @@ func LoadRecording(path string) (*Recording, error) {
 		return nil, err
 	}
 	defer f.Close()
-	z, err := gzip.NewReader(f)
+	z, err := zstd.NewReader(f)
 	if err != nil {
 		return nil, err
 	}
+	defer z.Close()
 	r := NewRecording()
 	if err := json.NewDecoder(z).Decode(r); err != nil {
 		return nil, fmt.Errorf("recording %s: %w", path, err)
@@ -68,7 +70,8 @@ func LoadRecording(path string) (*Recording, error) {
 	return r, nil
 }
 
-// Save writes the recording to path, gzipped.
+// Save writes the recording to path, zstd-compressed. The window spans many
+// blocks, whose execution witnesses share most of their nodes.
 func (r *Recording) Save(path string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -76,7 +79,11 @@ func (r *Recording) Save(path string) error {
 	if err != nil {
 		return err
 	}
-	z := gzip.NewWriter(f)
+	z, err := zstd.NewWriter(f, zstd.WithEncoderLevel(zstd.SpeedBestCompression), zstd.WithWindowSize(8<<20))
+	if err != nil {
+		f.Close()
+		return err
+	}
 	if err := json.NewEncoder(z).Encode(r); err != nil {
 		f.Close()
 		return err

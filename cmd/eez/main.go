@@ -96,7 +96,7 @@ func main() {
 					&cli.StringFlag{Name: "beacon", Usage: "REST endpoint of the L1 beacon node serving the settlements' blobs", Required: true},
 					&cli.StringFlag{Name: "reference", Usage: "JSON-RPC endpoint of a node of the network serving debug_getRawBlock and debug_executionWitness", Required: true},
 					&cli.IntFlag{Name: "settlements", Usage: "Newest settlements derived", Value: 3},
-					&cli.StringFlag{Name: "record", Usage: "File the endpoints' answers are written to, gzipped JSON, for replaying the check offline"},
+					&cli.StringFlag{Name: "record", Usage: "File the endpoints' answers are written to, zstd-compressed JSON, for replaying the check offline"},
 				},
 				Action: tip,
 			},

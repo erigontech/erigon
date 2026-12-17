@@ -68,7 +68,7 @@ func TestRecordingReplaysAnswersInOrder(t *testing.T) {
 	require.NotContains(t, call(live.URL, logs), "error")
 	require.Contains(t, call(live.URL, latest), `"0x65"`)
 
-	path := filepath.Join(t.TempDir(), "rec.json.gz")
+	path := filepath.Join(t.TempDir(), "rec.json.zst")
 	require.NoError(t, rec.Save(path))
 	saved, err := tools.LoadRecording(path)
 	require.NoError(t, err)

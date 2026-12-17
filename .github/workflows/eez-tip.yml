@@ -50,13 +50,13 @@ jobs:
         run: |
           build/bin/eez tip --chain "$CHAIN" --reference "$REFERENCE" \
             --l1.rpc https://rpc.chiadochain.net --beacon https://rpc-gbc.chiadochain.net \
-            --settlements 3 --record "tip-$CHAIN.json.gz"
+            --settlements 3 --record "tip-$CHAIN.json.zst"
 
       - name: Upload the recording
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: eez-tip-${{ matrix.chain }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: tip-${{ matrix.chain }}.json.gz
+          path: tip-${{ matrix.chain }}.json.zst
           if-no-files-found: warn
           retention-days: 14

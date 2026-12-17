@@ -66,7 +66,7 @@ func replayTip(t *testing.T, spec chainspec.Spec, path string, settlements int) 
 // 2026-12-16, posted with operations version 0x01, and requires every
 // block the network served.
 func TestTipV1(t *testing.T) {
-	r, err := replayTip(t, networks.Chiado699169, testfixtures.Path("rollupx", "chiado-699169", "tip-v1.json.gz"), 1)
+	r, err := replayTip(t, networks.Chiado699169, testfixtures.Path("rollupx", "chiado-699169", "tip-v1.json.zst"), 1)
 	require.NoError(t, err)
 	require.Equal(t, uint64(4216085), r.Start)
 	require.Equal(t, uint64(4216235), r.Head)
