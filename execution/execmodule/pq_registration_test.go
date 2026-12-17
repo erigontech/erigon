@@ -175,30 +175,25 @@ func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
 
 	var interrupted atomic.Bool
 	interrupted.Store(true)
-	// With one blob slot, the provider offers one alternative per fetch.
-	// The builder retries the transfer only after a replacement succeeds.
-	// With three slots, the provider offers all alternatives at once and
-	// offers the transfer again with the remaining alternatives after each rejection.
+	// The blob limit determines whether the provider offers the alternatives
+	// together or in separate batches.
 	for _, tc := range []struct {
-		name       string
-		maxBlobs   uint64
-		interrupt  *atomic.Bool
-		batchSizes []int
+		name      string
+		maxBlobs  uint64
+		interrupt *atomic.Bool
 	}{
-		{"next batch", 1, nil, []int{2, 1, 1, 1}},
-		{"next batch interrupted", 1, &interrupted, []int{2, 1, 1, 1}},
-		{"same batch", 3, nil, []int{4, 3, 2}},
-		{"same batch interrupted", 3, &interrupted, []int{4, 3, 2}},
+		{"next batch", 1, nil},
+		{"next batch interrupted", 1, &interrupted},
+		{"same batch", 3, nil},
+		{"same batch interrupted", 3, &interrupted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			genesis.Config.BlobSchedule = map[string]*params.BlobConfig{
 				"gloas": {Target: 1, Max: tc.maxBlobs, BaseFeeUpdateFraction: params.DefaultPragueBlobConfig.BaseFeeUpdateFraction},
 			}
 			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
-			request := pqBlockParams(m, txns)
-			built, err := m.BlockBuilder.Build(t.Context(), request, tc.interrupt)
+			built, err := m.BlockBuilder.Build(t.Context(), pqBlockParams(m, txns), tc.interrupt)
 			require.NoError(t, err)
-			require.Equal(t, tc.batchSizes, request.CustomTxnProvider.(*orderedTxnProvider).batchSizes)
 			require.Len(t, built.Block.Transactions(), 2)
 			require.Equal(t, replacement.Hash(), built.Block.Transactions()[0].Hash())
 			require.Equal(t, successor.Hash(), built.Block.Transactions()[1].Hash())

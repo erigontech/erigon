@@ -1342,14 +1342,15 @@ func TestStopWakesBuilderWaitingForMoreTransactions(t *testing.T) {
 // orderedTxnProvider serves txns in a fixed priority order like the txpool's best(), skipping and
 // recording yielded IDs, and reports when it serves want.
 type orderedTxnProvider struct {
-	ordered    []types.Transaction
-	want       types.Transaction
-	served     chan struct{}
-	delay      time.Duration
-	batchSizes []int
+	ordered []types.Transaction
+	want    types.Transaction
+	served  chan struct{}
+	delay   time.Duration
+	fetches int
 }
 
 func (p *orderedTxnProvider) ProvideTxns(_ context.Context, opts ...txnprovider.ProvideOption) ([]types.Transaction, error) {
+	p.fetches++
 	time.Sleep(p.delay)
 	o := txnprovider.ApplyProvideOptions(opts...)
 	var out []types.Transaction
@@ -1367,7 +1368,6 @@ func (p *orderedTxnProvider) ProvideTxns(_ context.Context, opts ...txnprovider.
 			close(p.served)
 		}
 	}
-	p.batchSizes = append(p.batchSizes, len(out))
 	return out, nil
 }
 
@@ -1562,7 +1562,7 @@ func TestBuildInterruptWithSlowFirstFetch(t *testing.T) {
 					built, err = payload.Stop(t.Context())
 				}
 				require.NoError(t, err)
-				require.Len(t, provider.batchSizes, tc.wantFetches)
+				require.Equal(t, tc.wantFetches, provider.fetches)
 				require.Len(t, built.Block.Transactions(), tc.wantTxns)
 			})
 		})
