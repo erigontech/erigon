@@ -161,7 +161,13 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 			return genesis.Config, nil, err
 		}
 		if genesis.Config.ChainName == "" {
-			chainName = chainidentity.New(block.Hash(), chainName).PublicName()
+			saved, err := rawdb.ReadGenesis(tx)
+			if err != nil {
+				return nil, nil, err
+			}
+			if saved == nil {
+				chainName = chainidentity.New(block.Hash(), chainName).PublicName()
+			}
 		}
 		genesis.Config.ChainName = chainName
 		if err := rawdb.WriteGenesis(tx, genesis); err != nil {

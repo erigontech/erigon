@@ -438,17 +438,11 @@ func TestGenesisFileRestartUsesHashBeforeEffectiveChainName(t *testing.T) {
 				if changeHash {
 					supplied.GasLimit = stored.GasLimit + uint64(i+1)
 				}
-				block, ts, err := genesiswrite.GenesisToBlock(supplied)
+				newHash, err := genesiswrite.GenesisHashWithOverrides(supplied, nil, nil)
 				require.NoError(t, err)
-				newHash := block.Hash()
-				ts.Close()
 				require.Equal(t, changeHash, newHash != hash, "stored %s, supplied %s", hash, newHash)
 				cfg := DiskConfigForTest(dirs)
 				ParseStartFlagsForTest(t, cfg, "mainnet", false, GenesisFileFlagForTest(t, dirs, supplied), "--downloader.api.addr=127.0.0.1:1")
-				cfg.InternalCL = false
-				cfg.TxPool.Disable = true
-				cfg.Snapshot.NoDownloader = true
-				cfg.Snapshot.DownloaderAddr = ""
 				cfg.KeepStoredChainConfig = true
 				db, err := startGenesisFromDisk(t, cfg)
 				if !changeHash {
@@ -525,7 +519,6 @@ func TestCustomRestartUsesSuppliedForkSchedule(t *testing.T) {
 			cfg := DiskConfigForTest(dirs)
 			ParseStartFlagsForTest(t, cfg, "mainnet", false, GenesisFileFlagForTest(t, dirs, g), "--downloader.api.addr=127.0.0.1:1")
 			require.False(t, cfg.KeepStoredChainConfig)
-			cfg.Snapshot.NoDownloader = true
 			db, err := startGenesisFromDisk(t, cfg)
 			require.NoError(t, err)
 			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {

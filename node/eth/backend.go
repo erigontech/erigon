@@ -407,9 +407,8 @@ func New(
 	publicName := identity.PublicName()
 	config.Snapshot.ChainName = publicName
 	if downloaderCfg != nil {
-		local := *downloaderCfg
-		local.ChainName = publicName
-		downloaderCfg = &local
+		downloaderCfg = new(*downloaderCfg)
+		downloaderCfg.ChainName = publicName
 	}
 	if _, _, networkID, err := clparams.GetConfigsByNetworkName(publicName); err == nil {
 		config.CaplinConfig.NetworkId = networkID
@@ -1265,18 +1264,12 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 	}
 	if config.ExplicitChain {
 		identity = identity.WithExplicitName(effective)
-	} else if config.GenesisFromFile || effective == "" {
-		return identity, nil
 	}
-	switch identity.Kind {
-	case chainidentity.Known:
-		if identity.Name != effective {
-			return identity, fmt.Errorf("stored chain %q does not match effective chain %q", identity.Name, effective)
-		}
-	case chainidentity.Custom:
-		if !config.ExplicitChain || effective == networkname.Dev {
-			return identity, nil
-		}
+	checkName := config.ExplicitChain || (!config.GenesisFromFile && effective != "")
+	if identity.Kind == chainidentity.Known && checkName && identity.Name != effective {
+		return identity, fmt.Errorf("stored chain %q does not match effective chain %q", identity.Name, effective)
+	}
+	if identity.Kind == chainidentity.Custom && config.ExplicitChain && effective != networkname.Dev {
 		return identity, fmt.Errorf("explicit chain %q does not match custom genesis %x", effective, identity.Hash)
 	}
 	return identity, nil

@@ -31,7 +31,6 @@ import (
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
-	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node"
 	"github.com/erigontech/erigon/node/direct"
@@ -205,15 +204,8 @@ func TestPrivateSharedGenesisKeepsSentryBootnodesEmpty(t *testing.T) {
 		Dirs: dirs, MdbxDBSizeLimit: datasize.GB,
 		P2P: p2p.Config{PrivateKey: key, ListenAddr: "127.0.0.1:0", NoDiscovery: true, NoDial: true, MaxPeers: 1, MaxPendingPeers: 1, ProtocolVersion: []uint{direct.ETH68}},
 	}
-	db, err := node.OpenDatabase(t.Context(), nc, dbcfg.ChainDB, "", false, log.New())
-	require.NoError(t, err)
-	g := *chainspec.Mainnet.Genesis()
-	g.Config = g.Config.Copy()
-	g.Config.ChainName = "private-shadow"
-	_, block, err := genesiswrite.CommitGenesisBlock(db, &g, g.Config.ChainName, dirs, log.New())
-	db.Close()
-	require.NoError(t, err)
-	require.Equal(t, chainspec.Mainnet.GenesisHash, block.Hash())
+	g := NamedGenesisForTest(chainspec.Mainnet, "private-shadow")
+	require.Equal(t, chainspec.Mainnet.GenesisHash, SeedIdentityForTest(t, dirs, g, 0))
 	cfg := ethconfig.Defaults
 	cfg.Dirs, cfg.TxPool.Disable, cfg.InternalCL = dirs, true, false
 	cfg.Snapshot.ChainName, cfg.Snapshot.NoDownloader = "mainnet", true
