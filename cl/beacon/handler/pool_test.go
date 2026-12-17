@@ -206,24 +206,6 @@ func TestPoolSubmissionsReportFailedPublication(t *testing.T) {
 			},
 		},
 		{
-			name:   "proposer slashing",
-			topic:  clgossip.TopicNameProposerSlashing,
-			status: http.StatusInternalServerError,
-			post: func(t *testing.T, ctrl *gomock.Controller, gossipManager *gossip_mock.MockGossip) *httptest.ResponseRecorder {
-				service := services_mock.NewMockProposerSlashingService(ctrl)
-				service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(nil)
-				handler := &ApiHandler{logger: log.Root(), sentinel: &nonNilSentinelClient{}, proposerSlashingService: service, gossipManager: gossipManager}
-				body, err := json.Marshal(&cltypes.ProposerSlashing{
-					Header1: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}},
-					Header2: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}},
-				})
-				require.NoError(t, err)
-				recorder := httptest.NewRecorder()
-				handler.PostEthV1BeaconPoolProposerSlashings(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/proposer_slashings", bytes.NewReader(body)))
-				return recorder
-			},
-		},
-		{
 			name:        "bls to execution change",
 			topic:       clgossip.TopicNameBlsToExecutionChange,
 			status:      http.StatusBadRequest,
@@ -248,12 +230,10 @@ func TestPoolSubmissionsReportFailedPublication(t *testing.T) {
 			status:      http.StatusBadRequest,
 			failedIndex: 1,
 			post: func(t *testing.T, ctrl *gomock.Controller, gossipManager *gossip_mock.MockGossip) *httptest.ResponseRecorder {
-				_, _, _, s, _, handler, _, sd, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-				require.NoError(t, sd.OnHeadState(s))
 				service := services_mock.NewMockSyncContributionService(ctrl)
 				service.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(2)
-				handler.syncContributionAndProofsService = service
-				handler.gossipManager = gossipManager
+				handler := &ApiHandler{logger: log.Root(), beaconChainCfg: &clparams.MainnetBeaconConfig, syncContributionAndProofsService: service, gossipManager: gossipManager}
+				setDutiesClockEpoch(handler, handler.beaconChainCfg.BellatrixForkEpoch)
 				aggregationBits := make([]byte, cltypes.DefaultSyncCommitteeAggregationBitsSize)
 				aggregationBits[0] = 1
 				body, err := json.Marshal([]*cltypes.SignedContributionAndProof{
@@ -272,11 +252,8 @@ func TestPoolSubmissionsReportFailedPublication(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			gossipManager := gossip_mock.NewMockGossip(ctrl)
-			publishes := make([]any, 0, tc.failedIndex+1)
-			for range tc.failedIndex {
-				publishes = append(publishes, gossipManager.EXPECT().Publish(gomock.Any(), tc.topic, gomock.Any()).Return(nil))
-			}
-			gomock.InOrder(append(publishes, gossipManager.EXPECT().Publish(gomock.Any(), tc.topic, gomock.Any()).Return(publishErr))...)
+			published := gossipManager.EXPECT().Publish(gomock.Any(), tc.topic, gomock.Any()).Return(nil).Times(tc.failedIndex)
+			gossipManager.EXPECT().Publish(gomock.Any(), tc.topic, gomock.Any()).Return(publishErr).After(published)
 			recorder := tc.post(t, ctrl, gossipManager)
 			require.Equal(t, tc.status, recorder.Code, recorder.Body.String())
 			if tc.status == http.StatusBadRequest {

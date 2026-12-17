@@ -513,27 +513,26 @@ func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Reque
 }
 
 func (a *ApiHandler) PostEthV1BeaconPoolProposerSlashings(w http.ResponseWriter, r *http.Request) {
-	req := cltypes.ProposerSlashing{}
-	if err := readJSONBody(w, r, poolJSONOverhead+proposerSlashingJSONBytes, &req); err != nil {
+	req := &cltypes.ProposerSlashing{}
+	if err := readJSONBody(w, r, poolJSONOverhead+proposerSlashingJSONBytes, req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
-	slashing := &req
-	err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, slashing)
+	err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, req)
 	if errors.Is(err, services.ErrIgnore) {
-		pooled, ok := a.operationsPool.ProposerSlashingsPool.Get(pool.ComputeKeyForProposerSlashing(slashing))
+		pooled, ok := a.operationsPool.ProposerSlashingsPool.Get(pool.ComputeKeyForProposerSlashing(req))
 		if !ok {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		slashing = pooled
+		req = pooled
 	} else if err != nil {
 		poolSubmissionError(err).WriteTo(w)
 		return
 	}
 	// Broadcast to gossip
 	if a.sentinel != nil {
-		encodedSSZ, err := slashing.EncodeSSZ(nil)
+		encodedSSZ, err := req.EncodeSSZ(nil)
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
