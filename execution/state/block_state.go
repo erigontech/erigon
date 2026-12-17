@@ -80,6 +80,16 @@ func (r *ReceiptState) LogIndex() uint32 { return r.logIndex }
 // The slice is reused after the next reset.
 func (r *ReceiptState) Logs() types.Logs { return r.logs }
 
+// TruncateLogs discards the logs of a transaction rejected after execution.
+func (r *ReceiptState) TruncateLogs(n int) {
+	if n >= len(r.logs) {
+		return
+	}
+	r.logIndex -= uint32(len(r.logs) - n)
+	clear(r.logs[n:])
+	r.logs = r.logs[:n]
+}
+
 // LogsRlpHash is the RLP hash of the block's aggregated logs.
 func (r *ReceiptState) LogsRlpHash() common.Hash { return types.RlpHashLogs(r.logs) }
 

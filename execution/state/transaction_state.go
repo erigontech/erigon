@@ -807,7 +807,7 @@ func (ts *TransactionState) getBalance(addr accounts.Address) (uint256.Int, bool
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ts *TransactionState) GetNonce(addr accounts.Address) (uint64, error) {
-	nonce, _, _, err := readNonce(ts, addr, false)
+	nonce, _, _, err := readNonce(ts, addr)
 
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) GetNonce %x: %d\n", ts.blockNum, ts.txIndex, ts.version, addr, nonce)
@@ -1155,7 +1155,7 @@ func (ts *TransactionState) eip8246PreservedAccount(addr accounts.Address) (*acc
 	if err != nil {
 		return nil, err
 	}
-	nonce, _, _, err := readNonce(ts, addr, false)
+	nonce, _, _, err := readNonce(ts, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -1840,6 +1840,12 @@ func (ts *TransactionState) ContractCreatedInTx(addr accounts.Address) bool {
 // to its previous value if there is a revert.
 func (ts *TransactionState) SetTransientState(addr accounts.Address, key *TransientKey, value *uint256.Int) {
 	ts.transientStorage.Set(ts.journal, addr, key, value)
+}
+
+// HasTransientSlots reports whether addr has any allocated transient slots.
+// A cleared or reverted slot can remain allocated with a zero value.
+func (ts *TransactionState) HasTransientSlots(addr accounts.Address) bool {
+	return ts.transientStorage[addr] != nil
 }
 
 // GetTransientState gets transient storage for a given account.

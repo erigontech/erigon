@@ -22,12 +22,12 @@ import (
 	"sync"
 	"testing"
 
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/lru"
 	"github.com/erigontech/erigon/common/testlog"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
@@ -44,15 +44,12 @@ import (
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
-func newTestBadHeadersDownloader(t *testing.T) *EngineBlockDownloader {
-	t.Helper()
-	cache, err := lru.New[common.Hash, BadHeaderEntry](16)
-	require.NoError(t, err)
-	return &EngineBlockDownloader{badHeaders: cache}
+func newTestBadHeadersDownloader() *EngineBlockDownloader {
+	return &EngineBlockDownloader{badHeaders: lru.NewCache[common.Hash, BadHeaderEntry](16)}
 }
 
 func TestBadHeader_RoundTripWithValidationErr(t *testing.T) {
-	e := newTestBadHeadersDownloader(t)
+	e := newTestBadHeadersDownloader()
 
 	badHash := common.HexToHash("0xdead")
 	lastValid := common.HexToHash("0xbeef")
@@ -70,14 +67,14 @@ func TestBadHeader_RoundTripWithValidationErr(t *testing.T) {
 }
 
 func TestBadHeader_MissDoesNotAllocate(t *testing.T) {
-	e := newTestBadHeadersDownloader(t)
+	e := newTestBadHeadersDownloader()
 	require.Zero(t, testing.AllocsPerRun(100, func() {
 		e.BadHeader(common.Hash{1})
 	}))
 }
 
 func TestBadHeader_EmptyValidationErrPreserved(t *testing.T) {
-	e := newTestBadHeadersDownloader(t)
+	e := newTestBadHeadersDownloader()
 
 	badHash := common.HexToHash("0xdead")
 	lastValid := common.HexToHash("0xbeef")
@@ -91,7 +88,7 @@ func TestBadHeader_EmptyValidationErrPreserved(t *testing.T) {
 }
 
 func TestBadHeader_LaterReportOverridesValidationErr(t *testing.T) {
-	e := newTestBadHeadersDownloader(t)
+	e := newTestBadHeadersDownloader()
 
 	badHash := common.HexToHash("0xdead")
 	lastValid := common.HexToHash("0xbeef")
@@ -113,7 +110,7 @@ func TestValidAncestorBeyondFullBadHeaderCache(t *testing.T) {
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 	e := NewEngineBlockDownloader(t.Context(), m.Log, m.ExecModule, nil, nil, m.ChainConfig, ethconfig.Sync{}, nil)
 	parent := m.Genesis.Hash()
-	for i := range badHeaderCacheSize {
+	for i := range execmodule.BadHeaderCacheSize {
 		header := &types.Header{ParentHash: parent, Number: *uint256.NewInt(uint64(i + 1))}
 		hash := header.Hash()
 		e.ReportBadHeaderWithParent(hash, parent, ValidAncestor{}, "invalid block")
@@ -155,6 +152,8 @@ type domainAheadExecStub struct {
 	fcuStatus  execmodule.ExecutionStatus
 	checkpoint *types.Header
 	validated  *types.Header
+	rejected   *execmodule.RejectedHeaders
+	fromCache  bool
 	headerErr  error
 	fcuCalls   int
 }
@@ -163,11 +162,16 @@ func (*domainAheadExecStub) ValidateChain(context.Context, *types.Block) (execmo
 	return execmodule.ValidationResult{ValidationStatus: execmodule.ExecutionStatusTooFarAway}, nil
 }
 
-func (s *domainAheadExecStub) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
+func (s *domainAheadExecStub) UpdateForkChoice(_ context.Context, _, _, _ common.Hash, reportRejected ...func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
 	s.fcuCalls++
-	result := execmodule.ForkChoiceResult{Status: s.fcuStatus, ValidationError: "domain ahead of blocks"}
+	result := execmodule.ForkChoiceResult{Status: s.fcuStatus, ValidationError: "domain ahead of blocks", RejectedHeaders: s.rejected}
 	if s.checkpoint != nil {
 		result.LatestValidHash = s.checkpoint.Hash()
+	}
+	if s.rejected != nil && !s.fromCache {
+		for _, report := range reportRejected {
+			report(result)
+		}
 	}
 	return result, nil
 }
@@ -195,7 +199,7 @@ func (s *domainAheadExecStub) GetHeader(_ context.Context, hash *common.Hash, _ 
 // A domain-ahead fork choice has already stored the batch's canonical markers
 // and TxNums, so the download must go on instead of dropping the run.
 func TestExecDownloadedBatch_DomainAheadOfBlocksKeepsDownloading(t *testing.T) {
-	e := newTestBadHeadersDownloader(t)
+	e := newTestBadHeadersDownloader()
 	e.logger = testlog.Logger(t, log.LvlCrit)
 	exec := &domainAheadExecStub{fcuStatus: execmodule.ExecutionStatusTooFarAway}
 	e.chainRW = chainreader.NewChainReaderEth1(nil, exec, 0)
@@ -207,7 +211,7 @@ func TestExecDownloadedBatch_DomainAheadOfBlocksKeepsDownloading(t *testing.T) {
 func TestExecDownloadedBatch_RejectedForkChoiceFails(t *testing.T) {
 	for _, status := range []execmodule.ExecutionStatus{execmodule.ExecutionStatusBusy, execmodule.ExecutionStatusBadBlock} {
 		t.Run(status.String(), func(t *testing.T) {
-			e := newTestBadHeadersDownloader(t)
+			e := newTestBadHeadersDownloader()
 			e.logger = testlog.Logger(t, log.LvlCrit)
 			exec := &domainAheadExecStub{fcuStatus: status}
 			e.chainRW = chainreader.NewChainReaderEth1(nil, exec, 0)
@@ -218,19 +222,25 @@ func TestExecDownloadedBatch_RejectedForkChoiceFails(t *testing.T) {
 	}
 }
 
-// The requested block descends from the rejected batch tip, so both have the
-// same last valid ancestor. A checkpoint older than the tip's parent cannot
-// identify that ancestor on its own because the parent may also have been valid.
+// The download target shares the rejected batch tip's latest valid ancestor,
+// whether it is the tip or a descendant. A checkpoint older than the tip's parent
+// can still match the failed header's parent. With a checkpoint farther back,
+// the downloader needs other evidence to confirm that parent.
 func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 	older := &types.Header{Number: *uint256.NewInt(4998)}
 	posParent := &types.Header{Number: *uint256.NewInt(4999), ParentHash: older.Hash()}
 	powParent := &types.Header{Number: *uint256.NewInt(4999), Difficulty: *uint256.NewInt(1)}
 	posHash := posParent.Hash()
+	batchTip := &types.Header{Number: *uint256.NewInt(5000), ParentHash: posHash}
 	for _, tc := range []struct {
 		name       string
 		parentHash common.Hash
 		checkpoint *types.Header
 		validated  *types.Header
+		validLater *types.Header
+		rejected   *types.Header
+		fromCache  bool
+		requestTip bool
 		lookupErr  error
 		wantLatest *common.Hash
 	}{
@@ -238,15 +248,43 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		{name: "proof of work parent", parentHash: powParent.Hash(), checkpoint: powParent, wantLatest: new(common.Hash)},
 		{name: "older checkpoint", parentHash: posHash, checkpoint: older},
 		{name: "validated parent with older checkpoint", parentHash: posHash, checkpoint: older, validated: posParent, wantLatest: &posHash},
+		{name: "confirmed parent of rejected header", parentHash: posHash, checkpoint: older, rejected: posParent, wantLatest: new(older.Hash())},
+		{name: "purged branch", parentHash: posHash, checkpoint: older, rejected: posParent, fromCache: true, wantLatest: new(older.Hash())},
+		{name: "parent validated after purge", parentHash: posHash, rejected: posParent, fromCache: true, validLater: older},
+		{name: "batch tip's parent validated after purge", parentHash: posHash, rejected: batchTip, fromCache: true, validLater: posParent},
+		{name: "download target is the rejected tip", parentHash: posHash, rejected: batchTip, fromCache: true, requestTip: true, validLater: posParent},
+		{name: "validated parent of rejected header", parentHash: posHash, validated: older, rejected: posParent, wantLatest: new(older.Hash())},
+		{name: "checkpoint outside rejected branch", parentHash: posHash, checkpoint: powParent, rejected: posParent},
 		{name: "parent lookup failed", parentHash: posHash, checkpoint: posParent, lookupErr: context.Canceled, wantLatest: &posHash},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := newTestBadHeadersDownloader(t)
+			e := newTestBadHeadersDownloader()
 			e.logger = testlog.Logger(t, log.LvlCrit)
-			exec := &domainAheadExecStub{fcuStatus: execmodule.ExecutionStatusBadBlock, checkpoint: tc.checkpoint, validated: tc.validated, headerErr: tc.lookupErr}
+			exec := &domainAheadExecStub{
+				fcuStatus:  execmodule.ExecutionStatusBadBlock,
+				checkpoint: tc.checkpoint,
+				validated:  tc.validated,
+				fromCache:  tc.fromCache,
+				headerErr:  tc.lookupErr,
+			}
 			e.chainRW = chainreader.NewChainReaderEth1(nil, exec, 0)
 			block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(5000), ParentHash: tc.parentHash}, nil)
 			requested := common.Hash{0x02}
+			if tc.requestTip {
+				requested = block.Hash()
+			}
+			badHashes := []common.Hash{requested, block.Hash()}
+			if tc.rejected != nil {
+				failedHash := tc.rejected.Hash()
+				var reportedHashes []common.Hash
+				if tc.fromCache {
+					reportedHashes = []common.Hash{failedHash}
+				} else {
+					reportedHashes = []common.Hash{block.Hash(), failedHash}
+				}
+				exec.rejected = &execmodule.RejectedHeaders{Hashes: reportedHashes, ParentHash: tc.rejected.ParentHash}
+				badHashes = append(badHashes, failedHash)
+			}
 
 			err := e.execDownloadedBatch(t.Context(), block, requested)
 			if tc.lookupErr != nil {
@@ -255,7 +293,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 				require.ErrorContains(t, err, "bad block when updating fork choice")
 			}
 			exec.headerErr = nil
-			for _, hash := range []common.Hash{block.Hash(), requested} {
+			for _, hash := range badHashes {
 				entry, bad := e.BadHeader(hash)
 				require.True(t, bad, hash)
 				require.Equal(t, "domain ahead of blocks", entry.ValidationErr)
@@ -268,6 +306,15 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 				ancestor, err := e.ValidAncestorForBadPayload(t.Context(), entry, common.Hash{})
 				require.NoError(t, err)
 				require.Equal(t, tc.wantLatest, ancestor.latestValidHash(), hash)
+			}
+			if parent := tc.validLater; parent != nil {
+				exec.validated = parent
+				for _, hash := range badHashes {
+					entry, _ := e.BadHeader(hash)
+					ancestor, err := e.ValidAncestorForBadPayload(t.Context(), entry, common.Hash{})
+					require.NoError(t, err)
+					require.Equal(t, new(parent.Hash()), ancestor.latestValidHash(), hash)
+				}
 			}
 		})
 	}

@@ -35,7 +35,10 @@ import (
 var testHash = common.Hash{0x01, 0x02, 0x03, 0x04}
 
 func getTestCommitteesMessages(n int) (privateKeys [][]byte, messages []cltypes.SyncCommitteeMessage, s *state.CachingBeaconState) {
-	s = state.New(&clparams.MainnetBeaconConfig)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	s = state.New(&cfg)
+	s.SetVersion(clparams.AltairVersion)
 	for i := range n {
 		privateKey, err := bls.GenerateKey()
 		if err != nil {
@@ -68,14 +71,21 @@ func getTestCommitteesMessages(n int) (privateKeys [][]byte, messages []cltypes.
 	return
 }
 
+func readContribution(t *testing.T, pool SyncContributionPool, slot uint64) *cltypes.Contribution {
+	t.Helper()
+	c, err := pool.GetSyncContribution(slot, 0, testHash)
+	require.NoError(t, err)
+	return c
+}
+
 func TestSyncContributionPool(t *testing.T) {
 	_, msgs, s := getTestCommitteesMessages(16)
-	pool := NewSyncContributionPool(&clparams.MainnetBeaconConfig)
+	pool := NewSyncContributionPool(s.BeaconConfig())
 	require.NoError(t, pool.AddSyncCommitteeMessage(s, 0, &msgs[0]))
 	require.NoError(t, pool.AddSyncCommitteeMessage(s, 0, &msgs[1]))
 	require.NoError(t, pool.AddSyncCommitteeMessage(s, 0, &msgs[2]))
 
-	contribution := pool.GetSyncContribution(0, 0, testHash)
+	contribution := readContribution(t, pool, 0)
 	require.NotEqual(t, contribution.Signature, common.Bytes96(bls.InfiniteSignature))
 
 	contribution.SubcommitteeIndex = 1
@@ -101,7 +111,7 @@ func TestSyncContributionPoolAggregatesTheLastSlotOfAPeriodBeforeItsBlock(t *tes
 	msg.Slot = nextPeriod - 1
 	pool := NewSyncContributionPool(cfg)
 	require.NoError(t, pool.AddSyncCommitteeMessage(s, 0, &msg))
-	contribution := pool.GetSyncContribution(msg.Slot, 0, testHash)
+	contribution := readContribution(t, pool, msg.Slot)
 	require.Equal(t, msg.Signature, contribution.Signature)
 }
 
@@ -128,7 +138,7 @@ func TestSyncContributionPoolKeepsOneEpochFromTheHead(t *testing.T) {
 	}
 
 	for slot, want := range kept {
-		contribution := pool.GetSyncContribution(slot, 0, testHash)
+		contribution := readContribution(t, pool, slot)
 		if want {
 			require.Equal(t, msgs[0].Signature, contribution.Signature, "slot %d", slot)
 		} else {
@@ -154,7 +164,7 @@ func TestSyncContributionPoolKeepsOneEpochFromTheHeadForBlocks(t *testing.T) {
 	msg := msgs[0]
 	msg.Slot = headSlot
 	require.NoError(t, pool.AddSyncCommitteeMessage(s, 0, &msg))
-	contribution := pool.GetSyncContribution(headSlot, 0, testHash)
+	contribution := readContribution(t, pool, headSlot)
 	for slot := range kept {
 		c := contribution.Copy()
 		c.Slot = slot
@@ -180,7 +190,7 @@ func TestSyncContributionPoolSignatureIsAggregateOfAddedMessages(t *testing.T) {
 	current.SetCommittee(keys)
 	require.NoError(t, s.SetCurrentSyncCommittee(current))
 
-	pool := NewSyncContributionPool(&clparams.MainnetBeaconConfig)
+	pool := NewSyncContributionPool(s.BeaconConfig())
 	var wantSignatures [][]byte
 	wantBits := make([]byte, 16)
 	for _, step := range []struct {
@@ -202,7 +212,7 @@ func TestSyncContributionPoolSignatureIsAggregateOfAddedMessages(t *testing.T) {
 		wantSignature, err := bls.AggregateSignatures(wantSignatures)
 		require.NoError(t, err)
 
-		contribution := pool.GetSyncContribution(0, 0, testHash)
+		contribution := readContribution(t, pool, 0)
 		require.Equal(t, hexutil.Bytes(wantBits), contribution.AggregationBits, "after validator %d", step.validator)
 		require.Equal(t, common.Bytes96(wantSignature), contribution.Signature, "after validator %d", step.validator)
 	}
@@ -210,7 +220,7 @@ func TestSyncContributionPoolSignatureIsAggregateOfAddedMessages(t *testing.T) {
 
 func TestSyncContributionPoolRejectsMalformedSignatureWithoutChangingContribution(t *testing.T) {
 	_, msgs, s := getTestCommitteesMessages(2)
-	pool := NewSyncContributionPool(&clparams.MainnetBeaconConfig)
+	pool := NewSyncContributionPool(s.BeaconConfig())
 	require.NoError(t, pool.AddSyncCommitteeMessage(s, 0, &msgs[0]))
 
 	malformed := msgs[1]
@@ -218,12 +228,12 @@ func TestSyncContributionPoolRejectsMalformedSignatureWithoutChangingContributio
 		malformed.Signature[i] = 0xFF
 	}
 	require.Error(t, pool.AddSyncCommitteeMessage(s, 0, &malformed))
-	contribution := pool.GetSyncContribution(0, 0, testHash)
+	contribution := readContribution(t, pool, 0)
 	require.Equal(t, 1, utils.BitsOnCount(contribution.AggregationBits))
 	require.Equal(t, msgs[0].Signature, contribution.Signature)
 
 	require.NoError(t, pool.AddSyncCommitteeMessage(s, 0, &msgs[1]))
-	contribution = pool.GetSyncContribution(0, 0, testHash)
+	contribution = readContribution(t, pool, 0)
 	require.Equal(t, 2, utils.BitsOnCount(contribution.AggregationBits))
 	wantSignature, err := bls.AggregateSignatures([][]byte{msgs[0].Signature[:], msgs[1].Signature[:]})
 	require.NoError(t, err)
@@ -245,13 +255,44 @@ func TestSyncContributionPoolCleanupDropsRunningSignature(t *testing.T) {
 	later := msgs[1]
 	later.Slot = staleSlot + epoch + 1
 	require.NoError(t, pool.AddSyncCommitteeMessage(s, 0, &later))
-	require.Zero(t, utils.BitsOnCount(pool.GetSyncContribution(staleSlot, 0, testHash).AggregationBits))
+	require.Zero(t, utils.BitsOnCount(readContribution(t, pool, staleSlot).AggregationBits))
 
 	require.NoError(t, s.SetSlot(staleSlot))
 	again := msgs[1]
 	again.Slot = staleSlot
 	require.NoError(t, pool.AddSyncCommitteeMessage(s, 0, &again))
-	contribution := pool.GetSyncContribution(staleSlot, 0, testHash)
+	contribution := readContribution(t, pool, staleSlot)
 	require.Equal(t, 1, utils.BitsOnCount(contribution.AggregationBits))
 	require.Equal(t, msgs[1].Signature, contribution.Signature)
+}
+
+func TestPhase0SyncContributionPool(t *testing.T) {
+	pool := NewSyncContributionPool(&clparams.MainnetBeaconConfig)
+	t.Run("add", func(t *testing.T) {
+		require.Error(t, pool.AddSyncContribution(&cltypes.Contribution{BeaconBlockRoot: testHash}))
+	})
+	t.Run("message", func(t *testing.T) {
+		_, msgs, s := getTestCommitteesMessages(1)
+		require.ErrorIs(t, pool.AddSyncCommitteeMessage(s, 0, &msgs[0]), errSyncCommitteeDisabled)
+	})
+	t.Run("read", func(t *testing.T) {
+		c, err := pool.GetSyncContribution(0, 0, testHash)
+		require.Error(t, err)
+		require.Nil(t, c)
+	})
+	t.Run("aggregate", func(t *testing.T) {
+		_, err := pool.GetSyncAggregate(0, testHash)
+		require.Error(t, err)
+	})
+}
+
+func TestFirstAltairSyncAggregate(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	pool := NewSyncContributionPool(cfg)
+	slot := cfg.AltairForkEpoch*cfg.SlotsPerEpoch - 1
+	_, err := pool.GetSyncContribution(slot, 0, testHash)
+	require.ErrorIs(t, err, errSyncCommitteeDisabled)
+	aggregate, err := pool.GetSyncAggregate(slot, testHash)
+	require.NoError(t, err)
+	require.Equal(t, common.Bytes96(bls.InfiniteSignature), aggregate.SyncCommiteeSignature)
 }

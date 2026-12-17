@@ -479,7 +479,7 @@ func TestTxnEncodingsAddDoesNotDecodeRegisteredTxnAgain(t *testing.T) {
 	forEachTxnHashPath(t, func(t *testing.T, batch bool) {
 		e := newTxnEncodings(1, batch)
 		defer e.Release()
-		require.NoError(t, e.Add(stored))
+		require.NoError(t, e.Add(stored, txn))
 		e.CacheHashes([]Transaction{txn})
 		require.Equal(t, 1, decoders, "Add decoded the txn again")
 		require.Equal(t, crypto.Keccak256Hash(stored), common.Hash(e.hashes[0]))

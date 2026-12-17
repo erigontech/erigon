@@ -257,6 +257,11 @@ var (
 		Usage: "Evict queued transactions from senders with no on-chain state changes for this duration (e.g. 3h, 2h30m; 0 to disable)",
 		Value: txpoolcfg.DefaultConfig.QueuedDormancyDuration,
 	}
+	TxPoolNewPeerAnnouncementsFlag = cli.Uint64Flag{
+		Name:  "txpool.newpeer.announcements",
+		Usage: "Maximum number of transaction hashes announced to a newly connected peer, pending first, then base-fee; queued are never announced (0 = no limit)",
+		Value: txpoolcfg.DefaultConfig.NewPeerAnnouncementsLimit,
+	}
 
 	// Block builder/proposer settings
 	ProposingDisableFlag = cli.BoolFlag{
@@ -1750,6 +1755,9 @@ func setTxPool(ctx *cli.Command, dbDir string, fullCfg *ethconfig.Config) {
 	if ctx.IsSet(TxPoolQueuedDormancyFlag.Name) {
 		cfg.QueuedDormancyDuration = ctx.Duration(TxPoolQueuedDormancyFlag.Name)
 	}
+	if ctx.IsSet(TxPoolNewPeerAnnouncementsFlag.Name) {
+		cfg.NewPeerAnnouncementsLimit = ctx.Uint64(TxPoolNewPeerAnnouncementsFlag.Name)
+	}
 	cfg.DBDir = dbDir
 	fullCfg.TxPool = cfg
 }
@@ -2365,7 +2373,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		if err != nil {
 			panic(err)
 		}
-		downloadernat.DoNat(nodeConfig.P2P.NAT, downloaderCfg.ClientConfig, logger)
+		downloaderCfg.WaitPublicIp = downloadernat.DoNat(nodeConfig.P2P.NAT, downloaderCfg.ClientConfig, logger)
 		if ctx.Bool(DisableIPV6.Name) {
 			downloaderCfg.ClientConfig.DisableIPv6 = true
 		}

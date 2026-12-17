@@ -83,9 +83,7 @@ func importChain(ctx context.Context, cliCtx *cli.Command) error {
 
 	// Force-disable subsystems the one-shot import doesn't need, via the normal
 	// flag path so the downstream config build skips their setup entirely.
-	// --nat=none in particular avoids a ~2s UPnP/NAT-PMP autodiscovery probe in
-	// downloadernat.DoNat that otherwise dominates per-run startup (observable
-	// in hive eest/consume-rlp).
+	// --nat=none in particular avoids a UPnP/NAT-PMP autodiscovery probe.
 	for flag, value := range map[string]string{
 		utils.NATFlag.Name:               "none",
 		utils.NoDownloaderFlag.Name:      "true",

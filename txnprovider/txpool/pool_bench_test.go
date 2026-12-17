@@ -178,12 +178,12 @@ func BenchmarkOnNewBlockQueuedSenders(b *testing.B) {
 	b.Run("committed", func(b *testing.B) {
 		benchmarkOnNewBlockQueuedSenders(b, false)
 	})
-	b.Run("precommit", func(b *testing.B) {
+	b.Run("beforeCommit", func(b *testing.B) {
 		benchmarkOnNewBlockQueuedSenders(b, true)
 	})
 }
 
-func benchmarkOnNewBlockQueuedSenders(b *testing.B, precommit bool) {
+func benchmarkOnNewBlockQueuedSenders(b *testing.B, beforeCommit bool) {
 	const senderCount = 10_000
 
 	ctx := b.Context()
@@ -205,17 +205,17 @@ func benchmarkOnNewBlockQueuedSenders(b *testing.B, precommit bool) {
 	block.BlockGasLimit = initial.BlockGasLimit
 	block.ChangeBatch[0].BlockHeight = 1
 	committedVersion := committedPoolTestVersion(b, ctx, coreDB)
-	if !precommit {
+	if !beforeCommit {
 		require.NoError(b, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if precommit {
+		if beforeCommit {
 			block.StateVersionId = committedVersion + 1
 			block.ChangeBatch[0].BlockHeight++
 		}
 		require.NoError(b, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-		if precommit {
+		if beforeCommit {
 			b.StopTimer()
 			committedVersion = commitPoolTestStateVersion(b, ctx, coreDB)
 			b.StartTimer()
