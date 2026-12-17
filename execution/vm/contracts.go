@@ -21,6 +21,7 @@ package vm
 
 import (
 	"bytes"
+	"crypto/elliptic"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -35,6 +36,7 @@ import (
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fp"
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/consensys/gnark-crypto/ecc/bn254"
+	bn254fp "github.com/consensys/gnark-crypto/ecc/bn254/fp"
 	bn254fr "github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	evmone "github.com/erigontech/evmone_precompiles"
 	"github.com/holiman/uint256"
@@ -69,10 +71,11 @@ type PrecompiledContract interface {
 }
 
 // StatefulPrecompiledContract adds a state-dependent step after a successful Run.
-// RunState receives Run's output and remaining gas. This step also runs on cache
-// hits; its result must not be cached because the state can change between calls.
+// RunState receives the original input, Run's output and the remaining gas.
+// Only Run's result may be cached. RunState must run even on cache hits
+// because the state can change between calls.
 type StatefulPrecompiledContract interface {
-	RunState(ts *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
+	RunState(ts *state.TransactionState, input, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
 }
 
 // PrecompiledContracts contains the precompiled contracts supported at the given fork.
@@ -302,7 +305,7 @@ func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdg
 		return output, remaining, err
 	}
 	if stateful, ok := p.(StatefulPrecompiledContract); ok {
-		return stateful.RunState(ts, output, remaining, tracer)
+		return stateful.RunState(ts, input, output, remaining, tracer)
 	}
 	return output, remaining, nil
 }
@@ -316,6 +319,8 @@ type outputAppender interface {
 // ECRECOVER implemented as a native contract.
 type ecrecover struct{}
 
+const ecRecoverInputLength = 128
+
 func (c *ecrecover) RequiredGas(input []byte) uint64 {
 	return params.EcrecoverGas
 }
@@ -325,8 +330,6 @@ func (c *ecrecover) Run(input []byte) ([]byte, error) {
 }
 
 func (c *ecrecover) RunAppend(dst, input []byte) ([]byte, error) {
-	const ecRecoverInputLength = 128
-
 	input = common.RightPadBytes(input, ecRecoverInputLength)
 	// "input" is (hash, v, r, s), each 32 bytes
 	// but for ecrecover we want (r, s, v)
@@ -365,7 +368,7 @@ type ecrecoverAccountCode struct {
 	ecrecover
 }
 
-func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, input, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if len(output) == 0 {
 		return nil, gas, nil
 	}
@@ -380,10 +383,28 @@ func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, output []byte,
 	if err != nil {
 		return nil, remaining, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
-	if !types.EcrecoverCodeAllowed(code) {
+	if !types.EcrecoverCodeAllowed(code) && !hasEcrecoverVouch(ts, signer, input) {
 		return nil, remaining, nil
 	}
 	return output, remaining, nil
+}
+
+var ecrecoverVouchPrefix = crypto.Keccak256Hash([]byte("EIP-8151 vouch"))
+
+func hasEcrecoverVouch(ts *state.TransactionState, signer accounts.Address, input []byte) bool {
+	// Deriving the vouch key costs two Keccak permutations even on a recovery cache hit.
+	if !ts.HasTransientSlots(signer) {
+		return false
+	}
+
+	// A vouch covers the 128 bytes ECRECOVER reads. Inputs share a vouch if they
+	// match after right-padding with zeros or truncation to that length.
+	var preimage [len(ecrecoverVouchPrefix) + ecRecoverInputLength]byte
+	copy(preimage[:], ecrecoverVouchPrefix[:])
+	copy(preimage[len(ecrecoverVouchPrefix):], input)
+	key := state.TransientKey(crypto.Keccak256Hash(preimage[:]).U256())
+	vouch := ts.GetTransientState(signer, key)
+	return !vouch.IsZero()
 }
 
 func codeAccessGas(ts *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) uint64 {
@@ -630,12 +651,55 @@ var (
 	errModExpModulusLengthTooLarge  = errors.New("modulus length is too large")
 )
 
-// PLONK verifiers invert BN254 scalars with MODEXP: base^(p-2) mod p is the inverse of base
-// for a prime p, and 0 for base 0.
-var (
-	bn254FrModulus    = bn254fr.Modulus().Bytes()
-	bn254FrInverseExp = new(big.Int).Sub(bn254fr.Modulus(), big.NewInt(2)).Bytes()
-)
+// modExpInversions are 32-byte primes p for which MODEXP with exponent p-2 is answered as an inverse: base^(p-2)
+// mod p is the inverse of base for a prime p, and 0 for base 0. PLONK verifiers invert BN254 scalars this way.
+var modExpInversions = []modExpInversion{
+	newModExpInversion(bn254fr.Modulus(), func(b []byte) [32]byte { var x bn254fr.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
+	newModExpInversion(bn254fp.Modulus(), func(b []byte) [32]byte { var x bn254fp.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
+	newModExpInversion(fr.Modulus(), func(b []byte) [32]byte { var x fr.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
+	bigModExpInversion(crypto.S256().Params().P),
+	bigModExpInversion(crypto.S256().Params().N),
+	bigModExpInversion(elliptic.P256().Params().P),
+	bigModExpInversion(elliptic.P256().Params().N),
+}
+
+type modExpInversion struct {
+	mod, exp []byte
+	inverse  func(base []byte) [32]byte
+}
+
+func newModExpInversion(p *big.Int, inverse func(base []byte) [32]byte) modExpInversion {
+	return modExpInversion{mod: p.Bytes(), exp: new(big.Int).Sub(p, big.NewInt(2)).Bytes(), inverse: inverse}
+}
+
+// bigModExpInversion inverts with math/big, which the gnark elements of these fields call anyway.
+func bigModExpInversion(p *big.Int) modExpInversion {
+	return newModExpInversion(p, func(b []byte) (out [32]byte) {
+		if x := new(big.Int).ModInverse(new(big.Int).SetBytes(b), p); x != nil {
+			x.FillBytes(out[:])
+		}
+		return out
+	})
+}
+
+// modExpInverse returns the inverse routine when mod is one of modExpInversions and exp is that prime minus 2,
+// ignoring leading zero bytes.
+func modExpInverse(exp, mod []byte) func(base []byte) [32]byte {
+	if len(mod) < 32 || len(exp) < 32 {
+		return nil
+	}
+	modHigh, expHigh := mod[:len(mod)-32], exp[:len(exp)-32]
+	mod, exp = mod[len(mod)-32:], exp[len(exp)-32:]
+	for i := range modExpInversions {
+		if bytes.Equal(mod, modExpInversions[i].mod) && bytes.Equal(exp, modExpInversions[i].exp) {
+			if bitutil.TestBytes(modHigh) || bitutil.TestBytes(expHigh) {
+				return nil
+			}
+			return modExpInversions[i].inverse
+		}
+	}
+	return nil
+}
 
 func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	return c.RunAppend(nil, input)
@@ -696,12 +760,6 @@ func (c *bigModExp) RunAppend(dst, input []byte) ([]byte, error) {
 	case len(base) > 0 && !bitutil.TestBytes(base[:len(base)-1]) && base[len(base)-1] == 1:
 		// If base == 1 (and mod > 1), then the result is 1
 		result[modLen-1] = 1
-	case bytes.Equal(mod, bn254FrModulus) && bytes.Equal(exp, bn254FrInverseExp):
-		var inverse bn254fr.Element
-		inverse.SetBytes(base)
-		inverse.Inverse(&inverse)
-		out := inverse.Bytes()
-		copy(result, out[:])
 	case modLen > 32 && smallExp && (exp[len(exp)-1] <= 1 || modLen > 192):
 		// math/big computes exponent 1 as a single remainder, while evmone converts the base into
 		// Montgomery form. Above 1536-bit moduli, math/big is faster for the smallest exponents,
@@ -719,7 +777,12 @@ func (c *bigModExp) RunAppend(dst, input []byte) ([]byte, error) {
 		m.SetBytes(mod)
 		b.ExpMod(&b, &e, &m).WriteToSlice(result)
 	default:
-		evmone.ModExp(result, base, exp, mod)
+		if inverse := modExpInverse(exp, mod); inverse != nil {
+			out := inverse(base)
+			copy(result[modLen-32:], out[:])
+		} else {
+			evmone.ModExp(result, base, exp, mod)
+		}
 	}
 	return dst, nil
 }

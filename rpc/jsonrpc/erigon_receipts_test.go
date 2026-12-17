@@ -320,7 +320,7 @@ func TestGetLatestLogsFrameFeeAccounting(t *testing.T) {
 		},
 	}))
 	frameTx := &types.FrameTransaction{
-		ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: sender,
+		ChainID: *cfg.ChainID, SenderAddress: sender,
 		Frames: []types.Frame{
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 			{Mode: types.FrameSender, Target: &target, Limits: mdgas.MdGas{Execution: 10_000}},
@@ -578,6 +578,30 @@ func TestErigonGetLatestLogsCountsOnlyMatchingLogs(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, all[4:5], got, "IgnoreTopicsOrder=%v", ignoreOrder)
 	}
+}
+
+// The log index matches topics per transaction: separate A and B logs match an [[A],[B]] query, but no log passes the filter.
+func TestErigonGetLatestLogsBlockCountSkipsBlocksWithoutMatchingLogs(t *testing.T) {
+	a, b := common.Hash{0x11}, common.Hash{0x22}
+	signer := types.LatestSignerForChainID(nil)
+	m := mockWithGenerator(t, 2, func(i int, block *blockgen.BlockGen) {
+		code := slices.Concat([]byte{0x7f}, b[:], []byte{0x7f}, a[:], []byte{0x60, 0x00, 0x60, 0x00, 0xa2}) // LOG2 A B
+		if i == 1 {
+			code = slices.Concat([]byte{0x7f}, a[:], []byte{0x60, 0x00, 0x60, 0x00, 0xa1, 0x7f}, b[:], []byte{0x60, 0x00, 0x60, 0x00, 0xa1}) // LOG1 A, LOG1 B
+		}
+		txn, err := types.SignTx(types.NewContractCreation(block.TxNonce(testAddr), uint256.NewInt(0), 100_000, uint256.NewInt(1), code), *signer, testKey)
+		require.NoError(t, err)
+		block.AddTx(txn)
+	})
+	crit := filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(2), Topics: [][]common.Hash{{a}, {b}}}
+	want, err := logsOf(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetLogs(m.Ctx, crit))
+	require.NoError(t, err)
+	require.Len(t, want, 1)
+	require.EqualValues(t, 1, want[0].BlockNumber)
+
+	got, err := NewErigonAPI(newBaseApiForTest(m), m.DB, nil).GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{BlockCount: 1})
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }
 
 var (
