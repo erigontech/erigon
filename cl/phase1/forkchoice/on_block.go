@@ -392,7 +392,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			}
 			// Another beacon root may have received VALID while newPayload was in flight.
 			// Check that this copy produces the same execution hash before reusing the verdict.
-			reuseValid := payloadStatus == execution_client.PayloadStatusNotValidated && f.cachedValidPayload(executionBlockHash)
+			reuseValid := payloadStatus == execution_client.PayloadStatusNotValidated && f.payloadValidatedLocked(blockRoot, executionBlockHash)
 			if payloadStatus == execution_client.PayloadStatusInvalidated || reuseValid {
 				var requestsHash common.Hash
 				if block.Version() >= clparams.ElectraVersion {

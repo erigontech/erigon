@@ -1229,7 +1229,17 @@ func (f *ForkChoiceStore) payloadValidatedLocked(blockRoot, executionBlockHash c
 			return true
 		}
 	}
-	return f.cachedValidPayload(executionBlockHash)
+	if f.cachedValidPayload(executionBlockHash) {
+		return true
+	}
+	// Validating a long chain can evict the head's hash while the fork graph
+	// still retains a verified copy of the payload under another beacon root.
+	for root := range f.executionPayloadRoots[executionBlockHash] {
+		if status, _ := f.payloadStatusAuthority(root); status == execution_client.PayloadStatusValidated {
+			return true
+		}
+	}
+	return false
 }
 
 // Another import can store the envelope while NewPayload runs without the fork-choice lock.

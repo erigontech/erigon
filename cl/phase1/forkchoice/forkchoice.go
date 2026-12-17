@@ -1541,7 +1541,8 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	if f.verifiedExecutionPayloadHashes != nil {
 		f.verifiedExecutionPayloadHashes.Add(blockRoot, executionBlockHash)
 	}
-	if f.executionPayloadStatus != nil {
+	// A missing verdict on this root says nothing about the shared execution hash.
+	if f.executionPayloadStatus != nil && status != execution_client.PayloadStatusNone {
 		f.executionPayloadStatus.Add(executionBlockHash, effective)
 	}
 	if f.payloadStatusByRoot != nil {

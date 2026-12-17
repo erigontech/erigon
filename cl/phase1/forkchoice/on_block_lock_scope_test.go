@@ -206,6 +206,7 @@ func TestGloasHeadVerdictSurvivesLateNewPayloadForAnotherRoot(t *testing.T) {
 		DoAndReturn(func(context.Context, *cltypes.Eth1Block, *common.Hash, []common.Hash, []hexutil.Bytes) (execution_client.PayloadStatus, error) {
 			require.False(t, store.ApplyGloasHeadVerdict(hash, true, nil))
 			require.True(t, store.cachedValidPayload(hash))
+			require.True(t, store.executionPayloadStatus.Remove(hash))
 			return execution_client.PayloadStatusNotValidated, nil
 		})
 	require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
@@ -216,6 +217,20 @@ func TestGloasHeadVerdictSurvivesLateNewPayloadForAnotherRoot(t *testing.T) {
 		require.EqualValues(t, execution_client.PayloadStatusValidated, status)
 		require.False(t, store.IsRootOptimistic(r))
 	}
+}
+
+func TestOnBlockKeepsValidatedHashOnNewPayloadError(t *testing.T) {
+	failure := errors.New("execution unavailable")
+	engine := newReturningEngine(t, execution_client.PayloadStatusNone, failure)
+	store, block := buildExAnteStorePendingLast(t, engine)
+	selfConsistentPayload(t, block)
+	hash := block.Block.Body.ExecutionPayload.BlockHash
+	require.False(t, store.ApplyGloasHeadVerdict(hash, true, nil))
+
+	err := store.OnBlock(t.Context(), block, true, false, false)
+	require.ErrorIs(t, err, ErrNewPayloadNoStatus)
+	require.ErrorIs(t, err, failure)
+	require.True(t, store.cachedValidPayload(hash))
 }
 
 func TestOnBlockChecksPayloadHashBeforeReusingValidVerdict(t *testing.T) {

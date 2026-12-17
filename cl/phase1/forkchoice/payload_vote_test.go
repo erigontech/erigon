@@ -1465,6 +1465,34 @@ func TestGloasHeadVerdictValidatesUntrackedHash(t *testing.T) {
 	require.EqualValues(t, execution_client.PayloadStatusValidated, status)
 }
 
+func TestGloasHeadVerdictSurvivesHashCacheEviction(t *testing.T) {
+	store := newGloasPayloadTestStore(t)
+	graph := newOptimisticTestGraph(store)
+	store.executionPayloadStatus.Resize(1)
+	store.payloadStatusByRoot.Resize(1)
+	parentRoot, root, otherRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}
+	parent := &cltypes.Eth1Block{SlotNumber: 10, BlockHash: common.Hash{10}, ParentHash: common.Hash{9}}
+	payload := &cltypes.Eth1Block{SlotNumber: 11, BlockHash: common.Hash{11}, ParentHash: parent.BlockHash}
+	graph.addBlock(parentRoot, parent)
+	graph.addBlock(root, payload).Block.ParentRoot = parentRoot
+	graph.addBlock(otherRoot, payload).Block.ParentRoot = parentRoot
+	store.RecordGloasPayloadResult(parentRoot, parent, execution_client.PayloadStatusNotValidated, nil)
+	store.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusNotValidated, nil)
+
+	// Validating the parent evicts the head from the one-entry caches.
+	require.False(t, store.ApplyGloasHeadVerdict(payload.BlockHash, true, nil))
+	require.False(t, store.executionPayloadStatus.Contains(payload.BlockHash))
+	require.True(t, store.IsPayloadVerified(root))
+	head := ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}
+	require.False(t, store.IsNodeOptimistic(head))
+
+	status, retained := store.RecordGloasPayloadResult(otherRoot, payload, execution_client.PayloadStatusNotValidated, nil)
+	require.True(t, retained)
+	require.False(t, store.IsNodeOptimistic(head))
+	require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+	require.True(t, store.IsPayloadVerified(otherRoot))
+}
+
 func TestGloasHeadVerdictPreservesValidatedPayload(t *testing.T) {
 	for _, name := range []string{"head", "ancestor"} {
 		t.Run(name, func(t *testing.T) {
