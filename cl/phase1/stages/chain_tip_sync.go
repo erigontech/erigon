@@ -1325,6 +1325,13 @@ type anchorEnvelopeStore interface {
 
 type anchorEnvelopeRecoverer func(*state.CachingBeaconState) error
 
+// A checkpoint can cross the fork on skipped slots. Its state then contains
+// a bid copied from the last inline payload, which has no envelope.
+func anchorBlockPredatesGloas(anchor *state.CachingBeaconState) bool {
+	cfg := anchor.BeaconConfig()
+	return state.GetEpochAtSlot(cfg, anchor.LatestBlockHeader().Slot) < cfg.GloasForkEpoch
+}
+
 // ensureAnchorEnvelopeForChild reports whether the child can proceed to block validation.
 // Only children that build on the anchor's FULL payload require envelope recovery.
 func ensureAnchorEnvelopeForChild(
@@ -1348,6 +1355,9 @@ func ensureAnchorEnvelopeForChild(
 	anchorState, err := store.GetStateAtBlockRoot(anchorRoot)
 	if err != nil || anchorState == nil {
 		return false
+	}
+	if anchorBlockPredatesGloas(anchorState) {
+		return true
 	}
 	anchorBid := anchorState.GetLatestExecutionPayloadBid()
 	childBid := child.Block.Body.GetSignedExecutionPayloadBid()

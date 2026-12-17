@@ -240,6 +240,39 @@ func (s *stalledCheckpoint) RoundTrip(req *http.Request) (*http.Response, error)
 	return nil, req.Context().Err()
 }
 
+func TestChainTipGapSkipsPreGloasAnchorAfterUpgrade(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, anchor, bid, env, _ := validAnchorEnvelopeFixture(t, 0)
+		cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+		cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
+		cfg.GloasForkEpoch = anchor.Slot() / cfg.SlotsPerEpoch
+		cfg.InitializeForkSchedule()
+		// The upgrade copies the last inline payload into a bid even if the fork slot was skipped.
+		bid.Slot = anchor.Slot() - 1
+		anchor.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: bid.Slot, Root: common.Hash{1}})
+		anchor.SetLatestExecutionPayloadBid(bid)
+		anchor.SetLatestBlockHash(bid.BlockHash)
+		store := newAnchorForkChoiceStore(t, cfg, anchor, nil)
+		client, sentinel := newChainTipBatchEnvelopeRPC(t, cfg, env)
+		sentinel.onRequest = stallEnvelopeRequest
+		f := &envelopeGateFixture{cfg: &Cfg{beaconCfg: cfg, forkChoice: store, rpc: client}}
+		f.cfg.caplinConfig.DisabledCheckpointSync = true
+		child := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+		child.Block.Slot = anchor.Slot() + 1
+		child.Block.ParentRoot = store.AnchorRoot()
+		child.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = bid.BlockHash
+		signTestBlock(t, anchor, testProposerKey(t), child)
+		f.openGap(child)
+		download := chainTipGapPart(t.Context(), log.Root(), f.cfg)
+		gapRequests := sentinel.calls
+		err := ensureAnchorEnvelopeOnce(t.Context(), t.Context(), f.cfg, nil)
+		require.Zero(t, sentinel.calls-gapRequests, "ordinary forward sync")
+		require.NoError(t, err)
+		require.Zero(t, gapRequests, "gap recovery")
+		require.True(t, download)
+	})
+}
+
 func TestChainTipGapReservesTimeForAnchorP2P(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f, store, _ := newAnchorGateFixture(t)
