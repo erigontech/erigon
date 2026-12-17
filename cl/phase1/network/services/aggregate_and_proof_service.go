@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -38,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 
@@ -63,18 +65,30 @@ type seenAggregateIndex struct {
 	index uint64
 }
 
-// seenAggregators records, per target epoch, the root of the first valid aggregate of each aggregator. It keeps the
-// newest epochs that the gossip slot window can admit; an aggregate for an older epoch is never the first one. Keys are
-// added only for aggregates whose signatures verified, so an epoch holds at most one key per validator.
+type aggregateCoverageKey struct {
+	dataRoot       common.Hash
+	committeeIndex uint64
+}
+
+type seenInEpoch struct {
+	aggregators map[uint64]common.Hash
+	coverage    map[aggregateCoverageKey][][]byte
+}
+
+// seenAggregators records, per target epoch, the root of the first valid aggregate of each aggregator and the maximal
+// validated aggregation bitlists per aggregateCoverageKey. It keeps the newest epochs that the gossip slot window can
+// admit; an aggregate for an older epoch is never the first one. Entries are added only by admit, for aggregates whose
+// signatures verified, so an epoch holds at most one aggregate per aggregator and its size is bounded by the number of
+// valid aggregators.
 type seenAggregators struct {
 	mu       sync.RWMutex
-	byEpoch  map[uint64]map[uint64]common.Hash // target epoch -> aggregator index -> aggregate root
+	byEpoch  map[uint64]*seenInEpoch
 	maxEpoch uint64
 	epochs   uint64
 }
 
 func newSeenAggregators(epochs uint64) *seenAggregators {
-	return &seenAggregators{byEpoch: make(map[uint64]map[uint64]common.Hash), epochs: epochs}
+	return &seenAggregators{byEpoch: make(map[uint64]*seenInEpoch), epochs: epochs}
 }
 
 func (s *seenAggregators) expired(epoch uint64) bool {
@@ -89,33 +103,82 @@ func (s *seenAggregators) peek(key seenAggregateIndex) (common.Hash, bool) {
 	if s.expired(key.epoch) {
 		return common.Hash{}, true
 	}
-	root, ok := s.byEpoch[key.epoch][key.index]
+	bucket, ok := s.byEpoch[key.epoch]
+	if !ok {
+		return common.Hash{}, false
+	}
+	root, ok := bucket.aggregators[key.index]
 	return root, ok
 }
 
-// add records the root unless the aggregator already has one for the epoch.
-func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.expired(key.epoch) {
-		return
+func (s *seenAggregators) bucketLocked(epoch uint64) *seenInEpoch {
+	if s.expired(epoch) {
+		return nil
 	}
-	if key.epoch > s.maxEpoch {
-		s.maxEpoch = key.epoch
-		for epoch := range s.byEpoch {
-			if s.expired(epoch) {
-				delete(s.byEpoch, epoch)
+	if epoch > s.maxEpoch {
+		s.maxEpoch = epoch
+		for e := range s.byEpoch {
+			if s.expired(e) {
+				delete(s.byEpoch, e)
 			}
 		}
 	}
-	roots, ok := s.byEpoch[key.epoch]
+	bucket, ok := s.byEpoch[epoch]
 	if !ok {
-		roots = make(map[uint64]common.Hash)
-		s.byEpoch[key.epoch] = roots
+		bucket = &seenInEpoch{aggregators: make(map[uint64]common.Hash), coverage: make(map[aggregateCoverageKey][][]byte)}
+		s.byEpoch[epoch] = bucket
 	}
-	if _, ok := roots[key.index]; !ok {
-		roots[key.index] = root
+	return bucket
+}
+
+func (b *seenInEpoch) covers(key aggregateCoverageKey, bits []byte) bool {
+	return slices.ContainsFunc(b.coverage[key], func(seen []byte) bool { return utils.IsNonStrictSupersetBitlist(seen, bits) })
+}
+
+func (b *seenInEpoch) addCoverage(key aggregateCoverageKey, bits []byte) {
+	entries := slices.DeleteFunc(b.coverage[key], func(seen []byte) bool { return utils.IsNonStrictSupersetBitlist(bits, seen) })
+	b.coverage[key] = append(entries, bytes.Clone(bits))
+}
+
+// covered reports whether one validated aggregate for the key has every bit of bits set. A union of entries is not enough.
+func (s *seenAggregators) covered(epoch uint64, key aggregateCoverageKey, bits []byte) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	bucket, ok := s.byEpoch[epoch]
+	return ok && bucket.covers(key, bits)
+}
+
+func aggregatorSeenError(immediate bool, seenRoot, aggregateRoot common.Hash) error {
+	if immediate && seenRoot == aggregateRoot {
+		// ErrAggregatorAlreadySeen means this exact signed aggregate was validated before.
+		return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregatorAlreadySeen)
 	}
+	return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregatorAlreadyKnown)
+}
+
+var errAggregateCovered = fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateAlreadyCovered)
+
+// admit atomically admits a signature-verified aggregate. Immediate submissions skip the coverage check so that they
+// are still published, but they record coverage and consume their aggregator's entry like gossip ones.
+func (s *seenAggregators) admit(agg seenAggregateIndex, aggregateRoot common.Hash, key aggregateCoverageKey, bits []byte, immediate bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	bucket := s.bucketLocked(agg.epoch)
+	if bucket == nil {
+		return aggregatorSeenError(immediate, common.Hash{}, aggregateRoot)
+	}
+	covered := bucket.covers(key, bits)
+	if !immediate && covered {
+		return errAggregateCovered
+	}
+	if seenRoot, ok := bucket.aggregators[agg.index]; ok {
+		return aggregatorSeenError(immediate, seenRoot, aggregateRoot)
+	}
+	bucket.aggregators[agg.index] = aggregateRoot
+	if !covered {
+		bucket.addCoverage(key, bits)
+	}
+	return nil
 }
 
 type aggregateAndProofServiceImpl struct {
@@ -202,11 +265,7 @@ func (a *aggregateAndProofServiceImpl) checkSeenAggregator(aggregateAndProof *Si
 		aggregateRoot = root
 	}
 	if seenRoot, ok := a.seenAggreatorIndexes.peek(seenIndex); ok {
-		if aggregateAndProof.ImmediateProcess && seenRoot == aggregateRoot {
-			// ErrAggregatorAlreadySeen means this exact signed aggregate was validated before.
-			return seenIndex, aggregateRoot, fmt.Errorf("%w: %w", ErrIgnore, ErrAggregatorAlreadySeen)
-		}
-		return seenIndex, aggregateRoot, fmt.Errorf("%w: %w", ErrIgnore, ErrAggregatorAlreadyKnown)
+		return seenIndex, aggregateRoot, aggregatorSeenError(aggregateAndProof.ImmediateProcess, seenRoot, aggregateRoot)
 	}
 	return seenIndex, aggregateRoot, nil
 }
@@ -303,6 +362,16 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	// the committee.
 	if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot) {
 		return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
+	}
+	dataRoot, err := aggregateData.HashSSZ()
+	if err != nil {
+		return err
+	}
+	coverageKey := aggregateCoverageKey{dataRoot: dataRoot, committeeIndex: committeeIndex}
+	aggregationBits := aggregate.AggregationBits.Bytes()
+	// [IGNORE] A valid aggregate with a superset of aggregation bits has not already been seen.
+	if !aggregateAndProof.ImmediateProcess && a.seenAggreatorIndexes.covered(target.Epoch, coverageKey, aggregationBits) {
+		return errAggregateCovered
 	}
 
 	var (
@@ -442,8 +511,10 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 				attestingIndices,
 			)
 		}
-		// Keep the root of the first aggregate validated for this aggregator and epoch.
-		a.seenAggreatorIndexes.add(seenIndex, aggregateRoot)
+	}
+	// Claimed only now: a message dropped before its signatures were verified must not consume the aggregator's entry.
+	aggregateVerificationData.Claim = func() error {
+		return a.seenAggreatorIndexes.admit(seenIndex, aggregateRoot, coverageKey, aggregationBits, aggregateAndProof.ImmediateProcess)
 	}
 	// for this specific request, collect data for potential peer banning or gossip publishing
 	aggregateVerificationData.SendingPeer = aggregateAndProof.Receiver

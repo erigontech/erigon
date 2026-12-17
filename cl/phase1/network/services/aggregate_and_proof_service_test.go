@@ -22,9 +22,11 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -381,7 +383,7 @@ func TestAggregateAndProofAlreadySeenBeforeTargetAncestor(t *testing.T) {
 	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
 	fcu.Headers[agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
 	message := agg.SignedAggregateAndProof.Message
-	aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
+	aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.seed(seenAggregateIndex{
 		epoch: message.Aggregate.Data.Target.Epoch,
 		index: message.AggregatorIndex,
 	}, common.Hash{0x81})
@@ -584,7 +586,7 @@ func TestAggregateAndProofAlreadySeenBeforeTargetShuffling(t *testing.T) {
 	aggregate.ImmediateProcess = true
 	aggregateRoot, err := aggregate.SignedAggregateAndProof.HashSSZ()
 	require.NoError(t, err)
-	service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
+	service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.seed(seenAggregateIndex{
 		epoch: data.Target.Epoch,
 		index: aggregatorIndex,
 	}, aggregateRoot)
@@ -881,7 +883,7 @@ func TestAggregateAndProofAggregatorStaysSeenForTheWholeEpoch(t *testing.T) {
 	seen := service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes
 	aggregators := (cfg.SlotsPerEpoch - 1) * cfg.MaxCommitteesPerSlot * cfg.TargetAggregatorsPerCommittee
 	for index := range aggregators {
-		seen.add(seenAggregateIndex{epoch: epoch, index: 1_000_000 + index}, common.Hash{})
+		seen.seed(seenAggregateIndex{epoch: epoch, index: 1_000_000 + index}, common.Hash{})
 	}
 
 	differentSignedAggregate := *agg.SignedAggregateAndProof
@@ -896,9 +898,9 @@ func TestSeenAggregatorsKeepEveryEpochTheValidationRangeAdmits(t *testing.T) {
 	minimal := clparams.MainnetBeaconConfig
 	minimal.SlotsPerEpoch = 8
 	seen := newSeenAggregators(validatorVoteEpochs(&minimal, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}))
-	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1})
-	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{2})
-	seen.add(seenAggregateIndex{epoch: 14, index: 1}, common.Hash{3})
+	seen.seed(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1})
+	seen.seed(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{2})
+	seen.seed(seenAggregateIndex{epoch: 14, index: 1}, common.Hash{3})
 
 	_, ok := seen.peek(seenAggregateIndex{epoch: 9, index: 8})
 	require.False(t, ok)
@@ -907,23 +909,23 @@ func TestSeenAggregatorsKeepEveryEpochTheValidationRangeAdmits(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, common.Hash{1}, root)
 
-	seen.add(seenAggregateIndex{epoch: 15, index: 1}, common.Hash{4})
+	seen.seed(seenAggregateIndex{epoch: 15, index: 1}, common.Hash{4})
 	require.Len(t, seen.byEpoch, 2)
 	root, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 8})
 	require.True(t, ok)
 	require.Zero(t, root)
-	seen.add(seenAggregateIndex{epoch: 9, index: 8}, common.Hash{5})
+	seen.seed(seenAggregateIndex{epoch: 9, index: 8}, common.Hash{5})
 	require.Len(t, seen.byEpoch, 2)
 }
 
 func TestSeenAggregatorsKeepThreeEpochsOnMainnet(t *testing.T) {
 	seen := newSeenAggregators(validatorVoteEpochs(&clparams.MainnetBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}))
-	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1})
-	seen.add(seenAggregateIndex{epoch: 11, index: 1}, common.Hash{2})
+	seen.seed(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1})
+	seen.seed(seenAggregateIndex{epoch: 11, index: 1}, common.Hash{2})
 	root, ok := seen.peek(seenAggregateIndex{epoch: 9, index: 8})
 	require.False(t, ok)
 	require.Zero(t, root)
-	seen.add(seenAggregateIndex{epoch: 12, index: 1}, common.Hash{3})
+	seen.seed(seenAggregateIndex{epoch: 12, index: 1}, common.Hash{3})
 	require.Len(t, seen.byEpoch, 2)
 	root, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 7})
 	require.True(t, ok)
@@ -995,23 +997,34 @@ func getAggregateAndProofAndStateForVersion(t *testing.T, version clparams.State
 
 // setupAggregateAndProofTestWithConfig creates a test setup with custom config
 func setupAggregateAndProofTestWithConfig(t *testing.T, cfg *clparams.BeaconChainConfig) (AggregateAndProofService, *synced_data.SyncedDataManager, *mock_services.ForkChoiceStorageMock) {
+	return setupAggregateAndProofTestWithVerifier(t, cfg, nil)
+}
+
+// setupAggregateAndProofTestWithVerifier starts its own verifier when none is given.
+func setupAggregateAndProofTestWithVerifier(t *testing.T, cfg *clparams.BeaconChainConfig, batchSignatureVerifier *BatchSignatureVerifier) (AggregateAndProofService, *synced_data.SyncedDataManager, *mock_services.ForkChoiceStorageMock) {
 	ctx, cn := context.WithCancel(context.Background())
 	cn()
 	syncedDataManager := synced_data.NewSyncedDataManager(cfg, true)
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	p := pool.OperationsPool{}
 	p.AttestationsPool = pool.NewOperationPool[common.Bytes96, *solid.Attestation](100, "test")
-	verifierCtx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	batchSignatureVerifier := NewBatchSignatureVerifier(verifierCtx, nil)
-	go batchSignatureVerifier.Start()
+	if batchSignatureVerifier == nil {
+		verifierCtx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		batchSignatureVerifier = NewBatchSignatureVerifier(verifierCtx, nil)
+		go batchSignatureVerifier.Start()
+	}
 	clock := headSlotClock(cfg, syncedDataManager)
 	blockService := NewAggregateAndProofService(ctx, syncedDataManager, forkchoiceMock, clock, cfg, aggregateTestNetworkConfig, p, true, batchSignatureVerifier, false)
 	return blockService, syncedDataManager, forkchoiceMock
 }
 
 func setupAggregateAndProofGossipTestWithConfig(t *testing.T, cfg *clparams.BeaconChainConfig) (AggregateAndProofService, *synced_data.SyncedDataManager, *mock_services.ForkChoiceStorageMock) {
-	service, syncedDataManager, forkchoiceMock := setupAggregateAndProofTestWithConfig(t, cfg)
+	return setupAggregateAndProofGossipTestWithVerifier(t, cfg, nil)
+}
+
+func setupAggregateAndProofGossipTestWithVerifier(t *testing.T, cfg *clparams.BeaconChainConfig, verifier *BatchSignatureVerifier) (AggregateAndProofService, *synced_data.SyncedDataManager, *mock_services.ForkChoiceStorageMock) {
+	service, syncedDataManager, forkchoiceMock := setupAggregateAndProofTestWithVerifier(t, cfg, verifier)
 	serviceImpl := service.(*aggregateAndProofServiceImpl)
 	serviceImpl.test = false
 	return service, syncedDataManager, forkchoiceMock
@@ -1024,13 +1037,24 @@ func setupValidAggregateGossipMessage(
 	s *state.CachingBeaconState,
 	encodingVersion clparams.StateVersion,
 ) (AggregateAndProofService, []byte) {
+	return setupValidAggregateGossipMessageWithVerifier(t, cfg, agg, s, encodingVersion, nil)
+}
+
+func setupValidAggregateGossipMessageWithVerifier(
+	t *testing.T,
+	cfg *clparams.BeaconChainConfig,
+	agg *SignedAggregateAndProofForGossip,
+	s *state.CachingBeaconState,
+	encodingVersion clparams.StateVersion,
+	verifier *BatchSignatureVerifier,
+) (AggregateAndProofService, []byte) {
 	t.Helper()
 	setValidAggregateSelectionProof(t, cfg, agg, s)
 	agg.SignedAggregateAndProof.SetVersion(encodingVersion)
 	encoded, err := agg.SignedAggregateAndProof.EncodeSSZ(nil)
 	require.NoError(t, err)
 
-	service, syncedDataManager, forkchoiceMock := setupAggregateAndProofGossipTestWithConfig(t, cfg)
+	service, syncedDataManager, forkchoiceMock := setupAggregateAndProofGossipTestWithVerifier(t, cfg, verifier)
 	require.NoError(t, syncedDataManager.OnHeadState(s))
 	forkchoiceMock.FinalizedCheckpointVal = s.FinalizedCheckpoint()
 	forkchoiceMock.Ancestors[s.FinalizedCheckpoint().Epoch*cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
@@ -1845,4 +1869,508 @@ func TestAggregateAndProofIgnoresAggregateOutsideGossipSlotWindow(t *testing.T) 
 			require.ErrorContains(t, err, "not in propagation range")
 		})
 	}
+}
+
+const invalidSignatureMarker = 0xFF
+
+type coverageFixture struct {
+	t         *testing.T
+	service   *aggregateAndProofServiceImpl
+	fc        *attestingIndicesRecorder
+	committee []uint32
+	template  *SignedAggregateAndProofForGossip
+	blsCalls  atomic.Int32
+	gate      func()
+	verifier  *BatchSignatureVerifier
+}
+
+func newCoverageFixture(t *testing.T) *coverageFixture {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	agg, s := getAggregateAndProofAndState()
+	epoch := agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot / cfg.SlotsPerEpoch
+	return newCoverageFixtureFor(t, &cfg, agg, s, cfg.GetCurrentStateVersion(epoch), nil)
+}
+
+// newManualCoverageFixture uses a verifier that never starts, so a test decides which queued requests form a batch.
+func newManualCoverageFixture(t *testing.T) (*coverageFixture, *BatchSignatureVerifier) {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	agg, s := getAggregateAndProofAndState()
+	epoch := agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot / cfg.SlotsPerEpoch
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	verifier := NewBatchSignatureVerifier(ctx, nil)
+	f := newCoverageFixtureFor(t, &cfg, agg, s, cfg.GetCurrentStateVersion(epoch), verifier)
+	f.verifier = verifier
+	return f, verifier
+}
+
+func newCoverageFixtureFor(t *testing.T, cfg *clparams.BeaconChainConfig, agg *SignedAggregateAndProofForGossip, s *state.CachingBeaconState, version clparams.StateVersion, verifier *BatchSignatureVerifier) *coverageFixture {
+	t.Helper()
+	saveSignatureGlobals(t)
+	f := &coverageFixture{t: t, template: agg}
+	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, _, _ [][]byte) (bool, error) {
+		f.blsCalls.Add(1)
+		if f.gate != nil {
+			f.gate()
+		}
+		for _, signature := range signatures {
+			if signature[0] == invalidSignatureMarker {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+	service, _ := setupValidAggregateGossipMessageWithVerifier(t, cfg, agg, s, version, verifier)
+	f.service = service.(*aggregateAndProofServiceImpl)
+	f.fc = &attestingIndicesRecorder{ForkChoiceStorageMock: f.service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)}
+	f.service.forkchoiceStore = f.fc
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	var err error
+	f.committee, err = s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
+	require.NoError(t, err)
+	return f
+}
+
+func bitlistOf(length int, set ...int) *solid.BitList {
+	encoded := make([]byte, length/8+1)
+	for _, i := range set {
+		encoded[i/8] |= 1 << (i % 8)
+	}
+	encoded[length/8] |= 1 << (length % 8)
+	return solid.BitlistFromBytes(encoded, 2048)
+}
+
+func (f *coverageFixture) message(aggregator int, bits ...int) *SignedAggregateAndProofForGossip {
+	return f.messageWithBits(aggregator, bitlistOf(len(f.committee), bits...))
+}
+
+func (f *coverageFixture) messageWithBits(aggregator int, bits *solid.BitList) *SignedAggregateAndProofForGossip {
+	template := f.template.SignedAggregateAndProof
+	data := *template.Message.Aggregate.Data
+	aggregate := &solid.Attestation{AggregationBits: bits, Data: &data}
+	if committeeBits := template.Message.Aggregate.CommitteeBits; committeeBits != nil {
+		aggregate.CommitteeBits = committeeBits.Copy()
+	}
+	aggregate.Signature[1] = byte(aggregator)
+	signed := &cltypes.SignedAggregateAndProof{Message: &cltypes.AggregateAndProof{
+		AggregatorIndex: uint64(f.committee[aggregator]),
+		SelectionProof:  template.Message.SelectionProof,
+		Aggregate:       aggregate,
+	}}
+	signed.Signature[1] = byte(aggregator)
+	return &SignedAggregateAndProofForGossip{SignedAggregateAndProof: signed}
+}
+
+func (f *coverageFixture) process(m *SignedAggregateAndProofForGossip) error {
+	return f.service.ProcessMessage(context.Background(), nil, m)
+}
+
+// processBatchedNow runs a gossip message to completion, also when the fixture verifier never starts.
+func (f *coverageFixture) processBatchedNow(m *SignedAggregateAndProofForGossip) error {
+	if f.verifier == nil {
+		return f.process(m)
+	}
+	result := f.submitQueued(f.verifier, m)[0]
+	runQueuedBatch(f.t, f.verifier, 1)
+	return <-result
+}
+
+func (f *coverageFixture) processAsync(m *SignedAggregateAndProofForGossip) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- f.process(m) }()
+	return done
+}
+
+// fRuns waits for the callbacks already handed to the started verifier before counting.
+func (f *coverageFixture) fRuns() int {
+	if f.verifier == nil {
+		require.NoError(f.t, f.service.batchSignatureVerifier.FlushAttestations(context.Background()))
+	}
+	return len(f.fc.calls())
+}
+
+func (f *coverageFixture) requireCovered(err error) {
+	f.t.Helper()
+	require.ErrorIs(f.t, err, ErrIgnore)
+	require.ErrorIs(f.t, err, ErrAggregateAlreadyCovered)
+}
+
+// submitQueued starts the gossip messages one by one, each waiting until the previous one is queued, and returns their results.
+func (f *coverageFixture) submitQueued(verifier *BatchSignatureVerifier, messages ...*SignedAggregateAndProofForGossip) []<-chan error {
+	results := make([]<-chan error, 0, len(messages))
+	for i, m := range messages {
+		results = append(results, f.processAsync(m))
+		require.Eventually(f.t, func() bool { return len(verifier.aggregateProofVerify) == i+1 }, 5*time.Second, time.Millisecond)
+	}
+	return results
+}
+
+func runQueuedBatch(t *testing.T, verifier *BatchSignatureVerifier, n int) {
+	t.Helper()
+	items := make([]*AggregateVerificationData, 0, n)
+	for range n {
+		items = append(items, <-verifier.aggregateProofVerify)
+	}
+	callbacks, _ := verifier.processSignatureVerification(items)
+	for _, callback := range callbacks {
+		callback()
+	}
+}
+
+func TestAggregateAndProofGossipDuplicateIsCoveredWithoutSignatureWork(t *testing.T) {
+	f := newCoverageFixture(t)
+	require.NoError(t, f.process(f.message(0, 0, 1)))
+	calls := f.blsCalls.Load()
+
+	f.requireCovered(f.process(f.message(1, 0, 1)))
+	require.Equal(t, calls, f.blsCalls.Load())
+	require.Equal(t, 1, f.fRuns())
+}
+
+func TestAggregateAndProofGossipCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		recorded [][]int
+		incoming []int
+		covered  bool
+	}{
+		{name: "equal bits", recorded: [][]int{{0, 1, 2}}, incoming: []int{0, 1, 2}, covered: true},
+		{name: "strict subset", recorded: [][]int{{0, 1, 2}}, incoming: []int{0, 2}, covered: true},
+		{name: "strict superset", recorded: [][]int{{0, 1}}, incoming: []int{0, 1, 2}},
+		{name: "overlapping", recorded: [][]int{{0, 1}}, incoming: []int{1, 2}},
+		{name: "disjoint", recorded: [][]int{{0, 1}}, incoming: []int{2, 3}},
+		{name: "covered only by the union of two entries", recorded: [][]int{{0, 1}, {2, 3}}, incoming: []int{1, 2}},
+		{name: "subset of the second entry", recorded: [][]int{{0, 1}, {2, 3, 4}}, incoming: []int{3, 4}, covered: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCoverageFixture(t)
+			for i, bits := range tc.recorded {
+				require.NoError(t, f.process(f.message(i, bits...)))
+			}
+			err := f.process(f.message(len(tc.recorded), tc.incoming...))
+			if tc.covered {
+				f.requireCovered(err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestAggregateAndProofGossipDifferentDataRootIsNotCovered(t *testing.T) {
+	f := newCoverageFixture(t)
+	require.NoError(t, f.process(f.message(0, 0, 1)))
+	other := f.message(1, 0, 1)
+	other.SignedAggregateAndProof.Message.Aggregate.Data.Source.Root[0] ^= 1
+	require.NoError(t, f.process(other))
+}
+
+func TestAggregateAndProofGossipDifferentBitlistLengthIsNotCovered(t *testing.T) {
+	f := newCoverageFixture(t)
+	last := len(f.committee) - 1
+	require.NoError(t, f.process(f.message(0, 0, 1, last)))
+	calls := f.blsCalls.Load()
+
+	err := f.process(f.messageWithBits(1, bitlistOf(last, 0, 1)))
+	require.ErrorContains(t, err, "aggregation bits length")
+	require.NotErrorIs(t, err, ErrAggregateAlreadyCovered)
+	require.Equal(t, calls, f.blsCalls.Load())
+}
+
+func TestAggregateAndProofElectraCommitteeIndexIsPartOfCoverageKey(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = cfg.FarFutureEpoch
+	cfg.GloasForkEpoch = cfg.FarFutureEpoch
+	cfg.TargetCommitteeSize = 2
+
+	_, _, fixtureState := tests.GetElectraRandom()
+	encodedState, err := fixtureState.EncodeSSZ(nil)
+	require.NoError(t, err)
+	headState := state.New(&cfg)
+	require.NoError(t, headState.DecodeSSZ(encodedState, int(clparams.ElectraVersion)))
+	epoch := headState.Slot() / cfg.SlotsPerEpoch
+	require.GreaterOrEqual(t, headState.CommitteeCount(epoch), uint64(2))
+
+	blockRoot, err := headState.BlockRoot()
+	require.NoError(t, err)
+	source := headState.CurrentJustifiedCheckpoint()
+	target := source
+	target.Epoch = epoch
+	committeeBits := solid.NewBitVector(int(cfg.MaxCommitteesPerSlot))
+	require.NoError(t, committeeBits.SetBitAt(0, true))
+	template := &SignedAggregateAndProofForGossip{SignedAggregateAndProof: &cltypes.SignedAggregateAndProof{Message: &cltypes.AggregateAndProof{
+		Aggregate: &solid.Attestation{
+			AggregationBits: bitlistOf(1),
+			Data:            &solid.AttestationData{Slot: headState.Slot(), BeaconBlockRoot: blockRoot, Source: source, Target: target},
+			CommitteeBits:   committeeBits,
+		},
+	}}}
+	f := newCoverageFixtureFor(t, &cfg, template, headState, clparams.ElectraVersion, nil)
+	f.fc.Ancestors[epoch*cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: target.Root}
+
+	committees := make([][]uint32, 2)
+	for i := range committees {
+		committees[i], err = headState.GetBeaconCommitee(headState.Slot(), uint64(i))
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, len(committees[i]), 2)
+	}
+	message := func(committee int, aggregator int, bits ...int) *SignedAggregateAndProofForGossip {
+		f.committee = committees[committee]
+		m := f.message(aggregator, bits...)
+		bitVector := solid.NewBitVector(int(cfg.MaxCommitteesPerSlot))
+		require.NoError(t, bitVector.SetBitAt(committee, true))
+		m.SignedAggregateAndProof.Message.Aggregate.CommitteeBits = bitVector
+		return m
+	}
+
+	require.NoError(t, f.process(message(0, 0, 0, 1)))
+	require.NoError(t, f.process(message(1, 0, 0, 1)))
+	f.requireCovered(f.process(message(0, 1, 0, 1)))
+	f.requireCovered(f.process(message(1, 1, 0, 1)))
+}
+
+func TestAggregateAndProofGloasDataIndexIsNotCoveredByOtherIndex(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = 0
+	cfg.GloasForkEpoch = 0
+	agg, s := getAggregateAndProofAndStateForVersion(t, clparams.GloasVersion)
+	f := newCoverageFixtureFor(t, &cfg, agg, s, clparams.GloasVersion, nil)
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	blockRoot := data.BeaconBlockRoot
+	fc := f.fc.ForkChoiceStorageMock
+	fc.Headers[blockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot - 1}
+	fc.SetEnvelope(blockRoot, &cltypes.SignedExecutionPayloadEnvelope{})
+	fc.VerifiedPayloads = map[common.Hash]bool{blockRoot: true}
+
+	require.NoError(t, f.process(f.message(0, 0, 1)))
+	indexOne := f.message(1, 0, 1)
+	indexOne.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex = 1
+	require.NoError(t, f.process(indexOne))
+	f.requireCovered(f.process(f.message(2, 0, 1)))
+}
+
+func TestAggregateAndProofInvalidMessagesRecordNothing(t *testing.T) {
+	f := newCoverageFixture(t)
+
+	badSignature := f.message(0, 0, 1)
+	badSignature.SignedAggregateAndProof.Signature[0] = invalidSignatureMarker
+	require.ErrorIs(t, f.process(badSignature), ErrInvalidBlsSignature)
+
+	outsideCommittee := f.message(1, 0, 1)
+	outsideCommittee.SignedAggregateAndProof.Message.AggregatorIndex = 1 << 30
+	require.Error(t, f.process(outsideCommittee))
+
+	noAttesters := f.message(2)
+	require.Error(t, f.process(noAttesters))
+
+	require.NoError(t, f.process(f.message(0, 0, 1)))
+	require.Equal(t, 1, f.fRuns())
+}
+
+func TestAggregateAndProofSameBatchClaimsEqualAggregatesOnce(t *testing.T) {
+	for _, withInvalid := range []bool{false, true} {
+		t.Run(fmt.Sprintf("with invalid aggregate %v", withInvalid), func(t *testing.T) {
+			f, verifier := newManualCoverageFixture(t)
+			messages := []*SignedAggregateAndProofForGossip{f.message(0, 0, 1, 2), f.message(1, 0, 1, 2)}
+			if withInvalid {
+				invalid := f.message(2, 3, 4)
+				invalid.SignedAggregateAndProof.Signature[0] = invalidSignatureMarker
+				messages = append(messages, invalid)
+			}
+			results := f.submitQueued(verifier, messages...)
+			runQueuedBatch(t, verifier, len(messages))
+
+			var errs []error
+			for _, result := range results {
+				errs = append(errs, <-result)
+			}
+			require.NoError(t, errs[0])
+			f.requireCovered(errs[1])
+			if withInvalid {
+				require.ErrorIs(t, errs[2], ErrInvalidBlsSignature)
+			}
+			require.Equal(t, 1, f.fRuns())
+		})
+	}
+}
+
+func TestAggregateAndProofImmediateSubmissionAlreadyCoveredStillRuns(t *testing.T) {
+	f := newCoverageFixture(t)
+	require.NoError(t, f.process(f.message(0, 0, 1, 2)))
+
+	immediate := f.message(1, 0, 1)
+	immediate.ImmediateProcess = true
+	require.NoError(t, f.process(immediate))
+	require.Equal(t, 2, f.fRuns())
+}
+
+func TestAggregateAndProofImmediateSubmissionCoversLaterGossip(t *testing.T) {
+	f := newCoverageFixture(t)
+	immediate := f.message(0, 0, 1, 2)
+	immediate.ImmediateProcess = true
+	require.NoError(t, f.process(immediate))
+	calls := f.blsCalls.Load()
+
+	f.requireCovered(f.process(f.message(1, 0, 1)))
+	require.Equal(t, calls, f.blsCalls.Load())
+}
+
+func TestAggregateAndProofCoveredAggregateDoesNotConsumeAggregator(t *testing.T) {
+	f := newCoverageFixture(t)
+	require.NoError(t, f.process(f.message(0, 0, 1, 2)))
+	f.requireCovered(f.process(f.message(1, 0, 1)))
+	require.NoError(t, f.process(f.message(1, 0, 1, 2, 3)))
+}
+
+func TestAggregateAndProofCancelledBatchedRequestRecordsNothing(t *testing.T) {
+	f := newCoverageFixture(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var first atomic.Bool
+	f.gate = func() {
+		if first.CompareAndSwap(false, true) {
+			close(entered)
+		}
+		<-release
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.service.ProcessMessage(ctx, nil, f.message(0, 0, 1)) }()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("returned before signature verification: %v", err)
+	}
+	cancel()
+	require.ErrorIs(t, <-done, ErrIgnore)
+	close(release)
+	require.NoError(t, f.service.batchSignatureVerifier.FlushAttestations(context.Background()))
+
+	require.Zero(t, f.fRuns())
+	f.gate = nil
+	require.NoError(t, f.process(f.message(1, 0, 1)))
+	require.NoError(t, f.process(f.message(0, 0, 1, 2)))
+}
+
+func TestAggregateAndProofSameAggregatorTwoIncomparableAggregates(t *testing.T) {
+	requireOneWinner := func(t *testing.T, f *coverageFixture, bits [][]int, errs ...error) {
+		t.Helper()
+		var winners int
+		var loserBits []int
+		for i, err := range errs {
+			if err == nil {
+				winners++
+				continue
+			}
+			require.ErrorIs(t, err, ErrIgnore)
+			require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
+			loserBits = bits[i]
+		}
+		require.Equal(t, 1, winners)
+		require.Equal(t, 1, f.fRuns())
+		require.NoError(t, f.processBatchedNow(f.message(3, loserBits...)))
+	}
+	bitsA, bitsB := []int{0, 1}, []int{2, 3}
+
+	t.Run("one batch", func(t *testing.T) {
+		f, verifier := newManualCoverageFixture(t)
+		results := f.submitQueued(verifier, f.message(0, 0, 1), f.message(0, 2, 3))
+		runQueuedBatch(t, verifier, 2)
+		requireOneWinner(t, f, [][]int{bitsA, bitsB}, <-results[0], <-results[1])
+	})
+
+	t.Run("individual fallback", func(t *testing.T) {
+		f, verifier := newManualCoverageFixture(t)
+		invalid := f.message(1, 4, 5)
+		invalid.SignedAggregateAndProof.Signature[0] = invalidSignatureMarker
+		results := f.submitQueued(verifier, f.message(0, 0, 1), f.message(0, 2, 3), invalid)
+		runQueuedBatch(t, verifier, 3)
+		requireOneWinner(t, f, [][]int{bitsA, bitsB}, <-results[0], <-results[1])
+		require.ErrorIs(t, <-results[2], ErrInvalidBlsSignature)
+	})
+
+	t.Run("concurrent immediate submissions", func(t *testing.T) {
+		f := newCoverageFixture(t)
+		var entered atomic.Int32
+		f.gate = func() {
+			entered.Add(1)
+			assert.Eventually(t, func() bool { return entered.Load() >= 2 }, 5*time.Second, time.Millisecond)
+		}
+		first, second := f.message(0, 0, 1), f.message(0, 2, 3)
+		first.ImmediateProcess, second.ImmediateProcess = true, true
+		firstDone, secondDone := f.processAsync(first), f.processAsync(second)
+		requireOneWinner(t, f, [][]int{bitsA, bitsB}, <-firstDone, <-secondDone)
+	})
+
+	t.Run("immediate submission wins before the gossip message is queued", func(t *testing.T) {
+		f := newCoverageFixture(t)
+		immediate := f.message(0, 2, 3)
+		immediate.ImmediateProcess = true
+		require.NoError(t, f.process(immediate))
+		requireOneWinner(t, f, [][]int{bitsB, bitsA}, nil, f.process(f.message(0, bitsA...)))
+	})
+
+	t.Run("immediate submission wins while the gossip message is queued", func(t *testing.T) {
+		f, verifier := newManualCoverageFixture(t)
+		immediate := f.message(0, 2, 3)
+		immediate.ImmediateProcess = true
+		results := f.submitQueued(verifier, f.message(0, 0, 1))
+		immediateErr := f.process(immediate)
+		runQueuedBatch(t, verifier, 1)
+		requireOneWinner(t, f, [][]int{bitsB, bitsA}, immediateErr, <-results[0])
+	})
+
+	t.Run("gossip message wins while the immediate submission is verifying", func(t *testing.T) {
+		f, verifier := newManualCoverageFixture(t)
+		immediate := f.message(0, 2, 3)
+		immediate.ImmediateProcess = true
+		var first atomic.Bool
+		release := make(chan struct{})
+		entered := make(chan struct{})
+		f.gate = func() {
+			if first.CompareAndSwap(false, true) {
+				close(entered)
+				<-release
+			}
+		}
+		immediateDone := f.processAsync(immediate)
+		select {
+		case <-entered:
+		case err := <-immediateDone:
+			t.Fatalf("returned before signature verification: %v", err)
+		}
+		results := f.submitQueued(verifier, f.message(0, 0, 1))
+		runQueuedBatch(t, verifier, 1)
+		close(release)
+		requireOneWinner(t, f, [][]int{bitsB, bitsA}, <-immediateDone, <-results[0])
+	})
+}
+
+func TestAggregateAndProofImmediateRetryClassification(t *testing.T) {
+	f := newCoverageFixture(t)
+	gossip := f.message(0, 0, 1)
+	require.NoError(t, f.process(gossip))
+	retry := *gossip
+	retry.ImmediateProcess = true
+	err := f.process(&retry)
+	require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
+	require.NotErrorIs(t, err, ErrAggregatorAlreadySeen)
+
+	immediate := f.message(1, 0, 1, 2)
+	immediate.ImmediateProcess = true
+	require.NoError(t, f.process(immediate))
+	require.ErrorIs(t, f.process(immediate), ErrAggregatorAlreadySeen)
 }
