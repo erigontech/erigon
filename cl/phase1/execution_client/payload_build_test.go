@@ -84,19 +84,31 @@ func TestDirectStartPayloadBuildDoesNotUpdateForkChoice(t *testing.T) {
 }
 
 func TestDirectForkChoiceUpdateWithoutPayloadBuild(t *testing.T) {
+	errorIs := func(want error) require.ErrorAssertionFunc {
+		return func(t require.TestingT, err error, _ ...any) {
+			require.ErrorIs(t, err, want)
+		}
+	}
+	busy := errorIs(ErrForkChoiceUpdateBusy)
+	timeout := errorIs(ErrForkChoiceUpdateTimeout)
+	syncing := errorIs(ErrForkChoiceUpdateSyncing)
+	invalid := errorIs(ErrInvalidEnvelope)
+
 	for _, tc := range []struct {
-		name   string
-		result execmodule.ForkChoiceResult
+		name                  string
+		result                execmodule.ForkChoiceResult
+		wantValid             bool
+		withoutFast, withFast require.ErrorAssertionFunc
 	}{
-		{"success", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusSuccess}},
-		{"busy", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy}},
-		{"in progress", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy, UpdateInProgress: true}},
-		{"missing segment", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusMissingSegment}},
-		{"too far away", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusTooFarAway}},
-		{"invalid forkchoice", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusInvalidForkchoice}},
-		{"bad block", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBadBlock}},
-		{"reorg too deep", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusReorgTooDeep}},
-		{"unknown", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatus(-1)}},
+		{"success", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusSuccess}, true, require.NoError, require.NoError},
+		{"busy", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy}, false, busy, busy},
+		{"in progress", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy, UpdateInProgress: true}, false, require.NoError, timeout},
+		{"missing segment", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusMissingSegment}, false, require.NoError, syncing},
+		{"too far away", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusTooFarAway}, false, require.NoError, syncing},
+		{"invalid forkchoice", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusInvalidForkchoice}, false, require.Error, require.Error},
+		{"bad block", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBadBlock}, false, invalid, invalid},
+		{"reorg too deep", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusReorgTooDeep}, false, require.Error, require.Error},
+		{"unknown", execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatus(-1)}, false, require.NoError, require.Error},
 	} {
 		for _, fastConfirmation := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/fastConfirmation=%t", tc.name, fastConfirmation), func(t *testing.T) {
@@ -107,25 +119,13 @@ func TestDirectForkChoiceUpdateWithoutPayloadBuild(t *testing.T) {
 
 				id, valid, err := client.ForkChoiceUpdate(t.Context(), common.Hash{}, common.Hash{}, common.Hash{}, nil, clparams.ElectraVersion)
 
-				status := tc.result.Status
 				require.Nil(t, id)
 				require.Zero(t, module.assembleCalls)
-				require.Equal(t, status == execmodule.ExecutionStatusSuccess, valid)
-				switch {
-				case status == execmodule.ExecutionStatusBadBlock:
-					require.ErrorIs(t, err, ErrInvalidEnvelope)
-				case status == execmodule.ExecutionStatusInvalidForkchoice, status == execmodule.ExecutionStatusReorgTooDeep:
-					require.Error(t, err)
-				case status == execmodule.ExecutionStatusBusy && !tc.result.UpdateInProgress:
-					require.ErrorIs(t, err, ErrForkChoiceUpdateBusy)
-				case !fastConfirmation, status == execmodule.ExecutionStatusSuccess:
-					require.NoError(t, err)
-				case status == execmodule.ExecutionStatusBusy:
-					require.ErrorIs(t, err, ErrForkChoiceUpdateTimeout)
-				case status == execmodule.ExecutionStatusMissingSegment, status == execmodule.ExecutionStatusTooFarAway:
-					require.ErrorIs(t, err, ErrForkChoiceUpdateSyncing)
-				default:
-					require.Error(t, err)
+				require.Equal(t, tc.wantValid, valid)
+				if fastConfirmation {
+					tc.withFast(t, err)
+				} else {
+					tc.withoutFast(t, err)
 				}
 			})
 		}

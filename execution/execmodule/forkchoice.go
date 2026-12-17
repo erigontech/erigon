@@ -330,6 +330,27 @@ func (e *ExecModule) finishedBlockHash(ctx context.Context, tx kv.Tx) (common.Ha
 	return e.canonicalHash(ctx, tx, finish)
 }
 
+// Only a rejection on the requested chain can invalidate its head.
+func (e *ExecModule) rejectedBlockParent(
+	ctx context.Context, tx kv.Getter, headHash common.Hash, head *types.Header, bad *stagedsync.RejectedBlockError,
+) (common.Hash, error) {
+	onRequestedChain, err := e.blockReader.IsCanonical(ctx, tx, bad.Hash, bad.Number)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	if bad.Number > head.Number.Uint64() || !onRequestedChain {
+		return common.Hash{}, fmt.Errorf("updateForkChoice: rejected block %d (%x) is outside the chain ending at %x", bad.Number, bad.Hash, headHash)
+	}
+	if bad.Hash == headHash {
+		return head.ParentHash, nil
+	}
+	failed, err := e.blockReader.Header(ctx, tx, bad.Hash, bad.Number)
+	if err != nil || failed == nil {
+		return common.Hash{}, err
+	}
+	return failed.ParentHash, nil
+}
+
 // unwindIfNeeded updates the canonical chain, unwinding state if needed.
 // finalisedBlockNum is the stored finalized height, not the one proposed by this request.
 // A non-nil result ends forkchoice processing; otherwise the unwind point is non-nil when state was unwound.
@@ -912,29 +933,15 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	if err != nil {
 		err = fmt.Errorf("updateForkChoice: %w", err)
 		e.logger.Warn("Cannot update chain head", "hash", blockHash, "err", err)
-		var latestValidHash common.Hash
-		// If the pipeline reports no earlier failure, only the requested head is known invalid.
-		rejectedHash, parentHash := blockHash, fcuHeader.ParentHash
+		var latestValidHash, rejectedHash, parentHash common.Hash
 		bad, rejected := errors.AsType[*stagedsync.RejectedBlockError](err)
 		switch {
 		case rejected && bad.Hash != (common.Hash{}):
-			// Check the requested chain before cleanup closes the overlay. Only a
-			// rejection on this chain can invalidate the requested head.
-			onRequestedChain, chainErr := e.blockReader.IsCanonical(ctx, tx, bad.Hash, bad.Number)
-			if chainErr == nil && (bad.Number > headNum || !onRequestedChain) {
-				chainErr = fmt.Errorf("updateForkChoice: rejected block %d (%x) is outside the chain ending at %x", bad.Number, bad.Hash, blockHash)
-			}
-			if chainErr == nil && bad.Hash != blockHash {
-				rejectedHash, parentHash = bad.Hash, common.Hash{}
-				var failed *types.Header
-				failed, chainErr = e.blockReader.Header(ctx, tx, bad.Hash, bad.Number)
-				if failed != nil {
-					parentHash = failed.ParentHash
-				}
-			}
-			// A catch-up batch from this forkchoice or an earlier one may have
-			// marked the rejected block canonical on disk.
-			// Check the committed view before taking the writer lock for cleanup.
+			// Read the requested chain before cleanup closes the overlay.
+			failedParent, chainErr := e.rejectedBlockParent(ctx, tx, blockHash, fcuHeader, bad)
+
+			// A catch-up batch may have marked the rejected block canonical on disk.
+			// Check the committed view even if the overlay lookup failed.
 			canonical, cleanupErr := rawdb.ReadCanonicalHash(roTx, bad.Number)
 			if cleanupErr != nil {
 				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, cleanupErr, stateFlushingInParallel)
@@ -954,8 +961,11 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			if err := errors.Join(chainErr, cleanupErr); err != nil {
 				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 			}
+			rejectedHash, parentHash = bad.Hash, failedParent
 		case errors.Is(err, rules.ErrInvalidBlock):
-			// A rejection without a block hash gives us no canonical range to trim.
+			// Without a failed block hash, only the requested head is known invalid
+			// and there is no canonical range to trim.
+			rejectedHash, parentHash = blockHash, fcuHeader.ParentHash
 			var readErr error
 			latestValidHash, readErr = e.finishedBlockHash(ctx, tx)
 			if readErr != nil {

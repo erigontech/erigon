@@ -62,7 +62,8 @@ func (f *ForkChoiceStore) GetHeadExecutionHash(head ForkChoiceNode) common.Hash 
 // or otherwise gives no verdict.
 func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, engineReportedValid bool, err error) (discardHead bool) {
 	invalid, rejectedWithHash := errors.AsType[*execution_client.InvalidPayloadError](err)
-	if !engineReportedValid && !rejectedWithHash && !errors.Is(err, execution_client.ErrInvalidEnvelope) {
+	rejected := rejectedWithHash || errors.Is(err, execution_client.ErrInvalidEnvelope)
+	if !engineReportedValid && !rejected {
 		return f.executionHashMarkedInvalid(hash)
 	}
 	f.mu.Lock()
@@ -72,7 +73,7 @@ func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, engineReported
 		if f.executionPayloadStatus != nil {
 			f.executionPayloadStatus.Add(hash, execution_client.PayloadStatusValidated)
 		}
-		f.validateOptimisticAncestorsLocked(hash)
+		f.validateOptimisticChainFromHashLocked(hash)
 		return false
 	}
 
