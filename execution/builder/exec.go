@@ -149,7 +149,7 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	interrupt := cfg.interrupt
 	const amount = 50
 	filtration := &filtrationStats{}
-	for {
+	for !ba.InterruptGraceExpired(interrupt, logger) {
 		txns, provided, err := getNextTransactions(ctx, cfg, chainID, current.Header, ba.CumulativeGasUsed(), amount, executionAt, yielded, retries, acceptedState(), logger, filtration)
 		if err != nil {
 			return err

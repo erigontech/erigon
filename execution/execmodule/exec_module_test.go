@@ -1346,9 +1346,11 @@ type orderedTxnProvider struct {
 	ordered []types.Transaction
 	want    types.Transaction
 	served  chan struct{}
+	delay   time.Duration
 }
 
 func (p *orderedTxnProvider) ProvideTxns(_ context.Context, opts ...txnprovider.ProvideOption) ([]types.Transaction, error) {
+	time.Sleep(p.delay)
 	o := txnprovider.ApplyProvideOptions(opts...)
 	var out []types.Transaction
 	for _, txn := range p.ordered {
@@ -1413,6 +1415,35 @@ func TestBuildContinuesAfterFilteringFullBatch(t *testing.T) {
 			require.Equal(t, ordered[batchSize].Hash(), txns[batchSize-1].Hash())
 		})
 	}
+}
+
+func TestBuildInterruptGraceCoversFilteredBatches(t *testing.T) {
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
+	parent := m.Genesis
+	// Without nonce zero, both full batches are filtered out before execution.
+	provider := &orderedTxnProvider{delay: 250 * time.Millisecond}
+	for nonce := uint64(1); nonce <= 100; nonce++ {
+		tx := types.NewTransaction(nonce, common.Address{1}, new(uint256.Int), params.TxGas, parent.BaseFee(), nil)
+		tx.SetSender(accounts.InternAddress(m.Address))
+		provider.ordered = append(provider.ordered, tx)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		var interrupted atomic.Bool
+		interrupted.Store(true)
+		started := time.Now()
+		built, err := m.BlockBuilder.Build(t.Context(), &builder.Parameters{
+			ParentHash:            parent.Hash(),
+			Timestamp:             parent.Time() + 1,
+			Withdrawals:           []*types.Withdrawal{},
+			ParentBeaconBlockRoot: &common.Hash{},
+			SlotNumber:            syntheticSlotNumber(parent),
+			CustomTxnProvider:     provider,
+		}, &interrupted)
+		require.NoError(t, err)
+		require.Empty(t, built.Block.Transactions())
+		require.Equal(t, 500*time.Millisecond, time.Since(started), "the grace period should end before a third fetch")
+	})
 }
 
 func TestBuildDoesNotWaitBetweenFullBatchesOfNonceTooHighTxns(t *testing.T) {
