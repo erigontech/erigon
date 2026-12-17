@@ -48,7 +48,7 @@ func (evm *EVM) IsProtocolVerifier(addr accounts.Address) bool {
 	return evm.chainRules.IsBogota && types.IsProtocolVerifier(addr)
 }
 
-// CallDelegation returns the designation used to price a call. A protocol
+// CallDelegation returns the delegate used to price a call. A protocol
 // verifier rejects ordinary calls without consulting the code at its address.
 func (evm *EVM) CallDelegation(addr accounts.Address) (accounts.Address, bool, error) {
 	if evm.IsProtocolVerifier(addr) {
@@ -113,7 +113,7 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 // specific errors should ever be performed. The interpreter makes
 // sure that any errors generated are to be considered faulty code.
 //
-// The EVM should never be reused and is not thread safe.
+// The EVM is not thread safe.
 type EVM struct {
 	// Context provides auxiliary blockchain related information
 	Context evmtypes.BlockContext

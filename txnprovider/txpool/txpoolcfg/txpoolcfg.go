@@ -31,7 +31,7 @@ type Config struct {
 	BaseFeeSubPoolLimit int
 	QueuedSubPoolLimit  int
 	MinFeeCap           uint64
-	AccountSlots        uint64 // Executable slots guaranteed per account.
+	AccountSlots        uint64 // Per-sender spam threshold for ordinary transactions from peers. The count includes frame transactions.
 	BlobSlots           uint64 // Total number of blobs (not txns) allowed per account
 	TotalBlobPoolLimit  uint64 // Total number of blobs (not txns) allowed within the txpool
 	PriceBump           uint64 // Price bump percentage to replace an already existing transaction

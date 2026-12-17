@@ -56,7 +56,7 @@ type FrameValidation struct {
 
 // FrameSignerDependency records a recovered signer's paid ECRECOVER code read,
 // including reads that reject the signer. CodeAllowed means the raw code is
-// empty or an exact EIP-7702 delegation designator.
+// empty or an EIP-7702 delegation indicator.
 // Canonical means the digest equals TXPARAM(0x08); Paymaster means the recovery
 // occurred in the separate payment frame.
 type FrameSignerDependency struct {
@@ -240,8 +240,9 @@ func (v *frameValidationTracer) fail(err error) {
 	}
 }
 
-// A delegated sender can validate through its wallet. Other delegated targets can
-// change the code of a pending validation, so the public pool excludes them.
+// During validation, only the sender may be a delegated target, and only at
+// the top level outside PROOF frames. The pool tracks both the sender and
+// its wallet because a code change at either address can affect validation.
 func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) {
 	if v.err != nil {
 		return
@@ -250,21 +251,24 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 	if _, ok := vm.Precompiles(v.evm.ChainRules())[address]; ok {
 		return
 	}
-	ctx := v.evm.FrameContext
-	sender := address.Value() == ctx.Transaction.SenderAddress
 	code, err := v.evm.TransactionState().GetCode(address)
 	if err != nil {
 		v.fail(err)
 		return
 	}
-	if delegated, ok := types.ParseDelegationForExecution(code, true); ok {
-		if !top || !sender || ctx.Transaction.Frames[ctx.Index].Mode == types.FrameProof {
+	ctx := v.evm.FrameContext
+	mode := ctx.Transaction.Frames[ctx.Index].Mode
+	isSender := address.Value() == ctx.Transaction.SenderAddress
+	allowDelegation := top && isSender && mode != types.FrameProof
+	allowEmptyCode := isSender || (top && mode == types.FrameVerify)
+	if delegate, ok := types.ParseDelegationForExecution(code, true); ok {
+		if !allowDelegation {
 			v.fail(errors.New("delegated validation target"))
 			return
 		}
-		v.dependencies[delegated.Value()] = struct{}{}
+		v.dependencies[delegate.Value()] = struct{}{}
 	}
-	if len(code) == 0 && !sender && !(top && ctx.Transaction.Frames[ctx.Index].Mode == types.FrameVerify) {
+	if len(code) == 0 && !allowEmptyCode {
 		v.fail(errors.New("validation target has no code"))
 	}
 }

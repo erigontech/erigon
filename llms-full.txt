@@ -865,8 +865,23 @@ Updating to the latest version of Erigon gives you access to the latest features
 ## General Recommendations Before Upgrade
 
 - **Read Release Notes**: Carefully review the [Release Notes](https://github.com/erigontech/erigon/releases) for breaking changes and new features relevant to your setup.
-- **Terminate your Erigon**: End your current Erigon session by pressing `CTRL+C`.
+- **Terminate your Erigon**: End your current Erigon session by pressing `CTRL+C`. Also stop every other process that uses the same `datadir`, such as a local `rpcdaemon`.
 - **Backup**: Always back up your `datadir` before performing major upgrades.
+
+## Upgrading to 3.10
+
+The first start on 3.10 converts the existing `chaindata/` to a new layout. The snapshot files do not change. Before that start, check the following:
+
+- **Stop a local `rpcdaemon`**: the conversion needs exclusive access to `chaindata/`. If an `rpcdaemon --datadir` or another tool still has it open, Erigon does not start. Upgrade `rpcdaemon` together with `erigon`, because an older one refuses the converted datadir.
+- **Free disk space**: the conversion needs space in `chaindata/` for a second copy of the latest-state tables and of the transaction lookup table, and in `temp/` for temporary files of the largest of these tables. If it fails, the old `chaindata/` stays usable.
+- **Standalone `rpcdaemon` and `txpool`**: the private gRPC API changes, so upgrade them together with `erigon` even when they run on another machine.
+- **Other tools**: the first `erigon` start converts `chaindata/`, and so does a 3.10 `integration` command such as `dump_state` or `reset_state`. Some tools, such as `erigon seg ls`, still start on an unconverted datadir, so a tool that starts does not show that the conversion ran. The standalone `downloader` refuses an unconverted `chaindata/` until the first `erigon` start. Do not run an older `integration` or `erigon seg` on a converted datadir: most of their commands do not check its version.
+- **Downgrade**: older Erigon versions refuse the converted datadir. To go back, remove `chaindata/`; Erigon then [rebuilds it from the snapshots](https://docs.erigon.tech/fundamentals/database).
+- **Transaction pool**: the default `--txpool.globalqueue` is 10000 instead of 30000, and queued transactions above it are discarded. Set `--txpool.globalqueue=30000` to keep the old limit.
+- **Beacon API**: request bodies of the Caplin `POST` endpoints for validators and pool operations now have size limits. Batches under `/eth/v1/beacon/pool/` and `/eth/v*/validator/` also have item limits, for example 2,048 aggregates in a JSON body or 1,024 in an SSZ body, or 512 sync committee contributions on mainnet. A larger body or batch gets a `400` response, so split large batches.
+- **Fee recipients**: `prepare_beacon_proposer` answers `200` but keeps a fee recipient only for an index in the head state's validator registry, and none while Caplin has no head state. A validator client that registers only once at startup can then propose with the zero address, so make sure it registers again every epoch.
+- **Block tracing RPC**: in `debug_traceBlock`, `debug_traceBlockByNumber` and `debug_traceBlockByHash`, the `error` of a transaction that could not be traced is now the error message string, not a `{code, message}` object. Clients that read `error.message` must read `error`.
+- **RPC gas cap**: the default `--rpc.gascap` is 200M instead of 50M. A call without `gas` and with a nonzero gas price now needs the sender to cover 200M gas. Set `--rpc.gascap=50000000` to keep the old cap.
 
 ## Upgrading from 3.6 to 3.7
 
@@ -2489,7 +2504,7 @@ Options for configuring the [transaction pool](https://docs.erigon.tech/fundamen
 - `--txpool.blobpricebump value`: Sets the price bump percentage for replacing a type-3 blob transaction.
   - Default: `100`
 
-- `--txpool.accountslots value` sets the minimum number of executable slots guaranteed per account.
+- `--txpool.accountslots value` sets the spam threshold for each sender. The pool counts all transactions it holds for that sender, including frame transactions. Above the threshold, it rejects new ordinary transactions from peers and may evict some of the sender's pooled transactions. Incoming frame transactions, local submissions and transactions restored after a chain reorganization bypass this check.
   - Default: `16`
 
 - `--txpool.blobslots value`: Sets the maximum number of blobs per account.
@@ -5024,9 +5039,9 @@ On each of the other hosts, point the same flag at Erigon rather than at themsel
 
 An account with an active EIP-7702 delegation may have only one ordinary transaction in the pool, and it must use the account's current nonce. A further transaction, or one with a nonce gap, is rejected with `in-flight transaction limit reached for delegated account` or `gapped-nonce transaction from delegated account`. Replacing the pooled transaction at the same nonce is still allowed, subject to the usual price bump (`--txpool.pricebump`, and `--txpool.blobpricebump` for blob transactions). When an account becomes delegated, its pooled ordinary transactions are cut back to at most one on the next block. No flag changes the one-transaction limit.
 
-Under EIP-7851, a delegated wallet can use `SETSELFDELEGATE` to retire the account's original ECDSA key. An account without code can retire its key when it installs its first wallet through an EIP-8141 frame transaction. The pool then rejects ordinary transactions signed by that key and evicts any it already holds. The wallet and accounts with deployed contract code can submit frame transactions.
+Under EIP-7851, a delegated account can retire its original ECDSA key by running `SETSELFDELEGATE` in its wallet code. An account without code can retire its key when it installs its first wallet through an EIP-8141 frame transaction. The pool then rejects ordinary transactions signed by that key and evicts any it already holds. The account can still submit frame transactions, as can accounts with deployed contract code.
 
-A pending EIP-7702 authorization signed by the retired key can still reserve the wallet's nonce. The pool rejects a frame transaction at that nonce while the reservation is active. [Nonce reservation issue](https://github.com/erigontech/erigon/issues/27708)
+A pending EIP-7702 authorization signed by the retired key can still reserve the account's nonce. The pool rejects a frame transaction at that nonce while the reservation is active. [Nonce reservation issue](https://github.com/erigontech/erigon/issues/27708)
 
 The public pool rejects a frame transaction if its validation prefix attempts `SETSELFDELEGATE`.
 
@@ -5084,7 +5099,7 @@ Flags:
       --tls.cert string                    certificate for client side TLS handshake
       --tls.key string                     key file for client side TLS handshake
       --trace string                       Write execution trace to the given file
-      --txpool.accountslots uint           Minimum executable slots guaranteed per account (default 16)
+      --txpool.accountslots uint           Per-sender spam threshold for ordinary transactions received from peers (default 16)
       --txpool.api.addr string             txpool service <host>:<port> (default "localhost:9094")
       --txpool.blobpricebump uint          Price bump percentage to replace an existing blob (type-3) transaction (default 100)
       --txpool.blobslots uint              Max allowed total number of blobs (within type-3 txs) per account (default 48)
@@ -7228,7 +7243,7 @@ From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep
 
 ### Frame transactions
 
-For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame with one child per frame. The root `gas` is the transaction gas limit and the root `gasUsed` is the `gasUsed` of the receipt; each child reports the gas limit of its frame as `gas` and the gas of its frame receipt as `gasUsed`. A frame that was skipped has the error `"frame skipped"` and `result: null`. In `vmTrace`, the root has one operation per frame with code: its `pc` is the frame index and it has no `op`.
+For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame with one child per frame. The root `gas` is the transaction gas limit and the root `gasUsed` is the `gasUsed` of the receipt; each child reports the `executionGas` of its frame as `gas`, and the `executionGasUsed` and `stateGasUsed` of its frame receipt as `gasUsed` and `stateGasUsed`. A frame that was skipped has the error `"frame skipped"` and `result: null`. In `vmTrace`, the root has one operation per frame with code: its `pc` is the frame index and it has no `op`.
 
 ### State diff
 

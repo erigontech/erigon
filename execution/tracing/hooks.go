@@ -459,7 +459,7 @@ const (
 	GasChangeCallStorageColdAccess GasChangeReason = 13
 	// GasChangeCallFailedExecution burns the remaining execution gas on an exceptional halt or a rejected proof.
 	GasChangeCallFailedExecution GasChangeReason = 14
-	// GasChangeDelegatedDesignation is the amount of gas that will be charged for resolution of delegated designation.
+	// GasChangeDelegatedDesignation records the gas charged to access the delegate.
 	GasChangeDelegatedDesignation GasChangeReason = 15
 	// GasChangeCallStateGasReturned is EIP-8037 state gas moving out of the reservoir back into gas_left, after a
 	// child frame refilled a slot this frame had spilled gas_left to allocate. This value is always positive. It is
@@ -547,7 +547,8 @@ const (
 	// It is only emitted when the tracer has opted in to use the journaling wrapper (WrapWithJournal).
 	CodeChangeRevert CodeChangeReason = 6
 
-	// CodeChangeSelfDelegation records an ECDSA-disabled delegation written by the account's code or the EIP-8141 default code.
+	// CodeChangeSelfDelegation records the ECDSA-disabled delegation indicator
+	// installed by SETSELFDELEGATE or EIP-8141's default setDelegate call.
 	CodeChangeSelfDelegation CodeChangeReason = 7
 )
 

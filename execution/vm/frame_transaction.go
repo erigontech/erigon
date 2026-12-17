@@ -221,7 +221,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		}
 		if frame.Mode == types.FrameVerify && codeHash.IsEmpty() {
 			scope := frame.Flags & types.FrameApproveBoth
-			if scope == 0 || len(frame.Data) != 0 || !ctx.HasTransactionSignature(target.Value()) {
+			if scope == 0 || len(frame.Data) != 0 || !ctx.HasSecp256k1TransactionSignature(target.Value()) {
 				return nil, gas.Execution, ErrExecutionReverted
 			}
 			err = evm.approveFrame(target, uint64(scope))
@@ -239,7 +239,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			evm.captureEnd(0, CALL, caller, target, remaining, mdgas.MdGasUsage{}, nil, err)
 			return nil, left, err
 		}
-		delegated, ok, err := evm.intraBlockState.GetDelegatedDesignation(target, true)
+		delegated, ok, err := evm.CallDelegation(target)
 		if err != nil {
 			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
@@ -264,7 +264,9 @@ func (evm *EVM) setFrameDelegate(sender accounts.Address, data []byte, gas uint6
 	}
 	delegate := common.Address(data[len(setDelegateSelector):])
 	ctx := evm.FrameContext
-	if delegate == (common.Address{}) || !ctx.HasTransactionSignature(sender.Value()) {
+	// Installing the first wallet permanently disables the sender's original key.
+	// Even with prior execution approval, that key must have signed this transaction.
+	if delegate == (common.Address{}) || !ctx.HasSecp256k1TransactionSignature(sender.Value()) {
 		return gas, ErrExecutionReverted
 	}
 	empty, err := evm.intraBlockState.Empty(sender)
@@ -278,7 +280,7 @@ func (evm *EVM) setFrameDelegate(sender accounts.Address, data []byte, gas uint6
 	if gas < params.AccountWriteCostEIP8038 || !ctx.ChargeStateGas(stateGas) {
 		return 0, ErrOutOfGas
 	}
-	code := types.AddressToDisabledDelegation(accounts.InternAddress(delegate))
+	code := types.AddressToECDSADisabledDelegation(accounts.InternAddress(delegate))
 	if err := evm.intraBlockState.SetCode(sender, code, tracing.CodeChangeSelfDelegation); err != nil {
 		return gas, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}

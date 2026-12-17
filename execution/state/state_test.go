@@ -280,7 +280,7 @@ func TestCodeResolve(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, target, resolved.Bytes)
 
-	disabled := types.AddressToDisabledDelegation(stateobjaddr1)
+	disabled := types.AddressToECDSADisabledDelegation(stateobjaddr1)
 	require.NoError(t, state1.SetCode(stateobjaddr0, disabled, tracing.CodeChangeSelfDelegation))
 	resolved, err = state1.ResolveCode(stateobjaddr0, true)
 	require.NoError(t, err)

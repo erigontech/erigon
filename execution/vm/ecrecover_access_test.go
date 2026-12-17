@@ -66,7 +66,7 @@ func TestRunPrecompiledEcrecoverState(t *testing.T) {
 	input, expected := common.FromHex(fixtures[index].Input), common.FromHex(fixtures[index].Expected)
 	signer := accounts.InternAddress(common.BytesToAddress(expected))
 	precompile := accounts.InternAddress(common.HexToAddress("0x01"))
-	disabledDelegation := types.AddressToDisabledDelegation(accounts.ZeroAddress)
+	ecdsaDisabledDelegation := types.AddressToECDSADisabledDelegation(accounts.ZeroAddress)
 	for _, fork := range []struct {
 		name   string
 		bogota bool
@@ -87,7 +87,7 @@ func TestRunPrecompiledEcrecoverState(t *testing.T) {
 				{name: "regular code", code: []byte{byte(STOP)}, gasUsed: 6100},
 				{name: "empty code", output: expected, gasUsed: 3200},
 				{name: "delegation", code: types.AddressToDelegation(accounts.ZeroAddress), output: expected, gasUsed: 3200},
-				{name: "ECDSA-disabled delegation", code: disabledDelegation, gasUsed: 3200},
+				{name: "ECDSA-disabled delegation", code: ecdsaDisabledDelegation, gasUsed: 3200},
 				{name: "regular code again", code: []byte{byte(STOP)}, gasUsed: 3200},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -162,8 +162,8 @@ func TestRunPrecompiledEcrecoverOutOfGas(t *testing.T) {
 }
 
 func TestEcrecoverVouchedSignature(t *testing.T) {
-	// The four input words are hash=1, v=27, r=1, s=256. The final zero byte
-	// lets the same signature exercise both right-padding and truncation.
+	// The four input words are hash=1, v=27, r=1, s=256. Since the last byte
+	// is zero, right-padding the 127-byte input restores the original signature.
 	var input [128]byte
 	input[31], input[63], input[95], input[126] = 1, 27, 1, 1
 	expected := common.HexToHash("0x8a13d55f8375c74c150994d2f5528592cbe03673")
@@ -194,6 +194,7 @@ func TestEcrecoverVouchedSignature(t *testing.T) {
 	check(append(slices.Clone(input[:]), 0xff), expected[:])
 
 	// Flipping the recovery parity and replacing s with n-s recovers the same signer.
+	// The changed signature has a different vouch key, so the original vouch does not apply.
 	other := input
 	other[63] = 28
 	s := uint256.MustFromBig(crypto.S256().Params().N)
@@ -205,10 +206,6 @@ func TestEcrecoverVouchedSignature(t *testing.T) {
 
 	ts.RevertToSnapshot(snapshot, ErrExecutionReverted)
 	ts.PopSnapshot(snapshot)
-	check(input[:], nil)
-
-	ts.SetTransientState(signer, &slot, value)
-	ts.ResetFrameTransientStorage()
 	check(input[:], nil)
 }
 
@@ -248,7 +245,7 @@ func TestEcrecoverAccountAccess(t *testing.T) {
 		{name: "reverted cold read", input: input, code: contractCode, gas: 6100, wantRead: true, revert: true},
 		{name: "reverted warm read", input: input, code: contractCode, gas: 3200, warm: true, wantRead: true, revert: true},
 		{name: "delegation", input: input, code: delegationCode, gas: 6100, wantRead: true, output: expected},
-		{name: "ECDSA-disabled delegation", input: input, code: types.AddressToDisabledDelegation(target), gas: 6100, wantRead: true},
+		{name: "ECDSA-disabled delegation", input: input, code: types.AddressToECDSADisabledDelegation(target), gas: 6100, wantRead: true},
 		{name: "delegation prefix only", input: input, code: delegationCode[:3], gas: 6100, wantRead: true},
 		{name: "short delegation", input: input, code: delegationCode[:22], gas: 6100, wantRead: true},
 		{name: "long delegation", input: input, code: append(slices.Clone(delegationCode), 0), gas: 6100, wantRead: true},

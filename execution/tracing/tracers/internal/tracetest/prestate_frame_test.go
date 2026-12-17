@@ -103,7 +103,7 @@ func TestPrestateTracerListsDelegateOfECDSADisabledCallee(t *testing.T) {
 	delegate := accounts.InternAddress(common.HexToAddress("0x4000"))
 	require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
 	require.NoError(t, ts.SetCode(caller, program.New().Call(nil, authority.Value(), 0, 0, 0, 0, 0).Bytes(), tracing.CodeChangeUnspecified))
-	require.NoError(t, ts.SetCode(authority, types.AddressToDisabledDelegation(delegate), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(authority, types.AddressToECDSADisabledDelegation(delegate), tracing.CodeChangeUnspecified))
 	require.NoError(t, ts.SetCode(delegate, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 	tx := types.NewTransaction(0, caller.Value(), nil, 200_000, uint256.NewInt(2), nil)
 	tx.SetSender(sender)

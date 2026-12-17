@@ -38,8 +38,13 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
 
-func newSelfDelegationChain(t *testing.T, authorities []common.Address, next accounts.Address, opts ...Option) (*ExecModuleTester, *blockgen.ChainPack) {
-	t.Helper()
+func TestSelfDelegationOnNewHeadAndDuringCatchup(t *testing.T) {
+	defer func(prev bool) { dbg.BALDrivenCommitment = prev }(dbg.BALDrivenCommitment)
+	defer func(prev bool) { dbg.IgnoreBAL = prev }(dbg.IgnoreBAL)
+	dbg.BALDrivenCommitment, dbg.IgnoreBAL = true, false
+
+	authorities := []common.Address{{0xa1}, {0xa2}, {0xa3}, {0xa4}, {0xa5}}
+	next := accounts.InternAddress(common.Address{0xcc})
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	caller := crypto.PubkeyToAddress(key.PublicKey)
@@ -54,7 +59,7 @@ func newSelfDelegationChain(t *testing.T, authorities []common.Address, next acc
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = common.NewUint64(0)
 	genesis := &types.Genesis{Config: config, Alloc: alloc}
-	m := New(t, append(opts, WithKey(key), WithGenesisSpec(genesis))...)
+	m := New(t, WithAlwaysGenerateChangesets(false), WithMaxReorgDepth(2), WithKey(key), WithGenesisSpec(genesis))
 	signer := *types.LatestSignerForChainID(config.ChainID)
 	gasPrice := uint256.NewInt(m.Genesis.BaseFee().Uint64() * 2)
 	pack, err := m.GenerateChain(len(authorities), func(i int, b *blockgen.BlockGen) {
@@ -62,18 +67,8 @@ func newSelfDelegationChain(t *testing.T, authorities []common.Address, next acc
 		b.AddTx(types.MustSignNewTx(key, signer, txn))
 	})
 	require.NoError(t, err)
-	return m, pack
-}
 
-func TestSelfDelegationOnNewHeadAndDuringCatchup(t *testing.T) {
-	defer func(prev bool) { dbg.BALDrivenCommitment = prev }(dbg.BALDrivenCommitment)
-	defer func(prev bool) { dbg.IgnoreBAL = prev }(dbg.IgnoreBAL)
-	dbg.BALDrivenCommitment, dbg.IgnoreBAL = true, false
-
-	authorities := []common.Address{{0xa1}, {0xa2}, {0xa3}, {0xa4}, {0xa5}}
-	next := accounts.InternAddress(common.Address{0xcc})
-	indicator := types.AddressToDisabledDelegation(next)
-	m, pack := newSelfDelegationChain(t, authorities, next, WithAlwaysGenerateChangesets(false), WithMaxReorgDepth(2))
+	indicator := types.AddressToECDSADisabledDelegation(next)
 	var codeChanges []*types.CodeChange
 	for _, account := range pack.Blocks[0].BlockAccessList() {
 		if account.Address == authorities[0] {

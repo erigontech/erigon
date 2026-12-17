@@ -101,6 +101,7 @@ type Pool interface {
 	GetBlobs(blobhashes []common.Hash) []PoolBlobBundle
 	AddNewGoodPeer(sentry sentryproto.SentryClient, peerID PeerID)
 	PeerDisconnected(sentry sentryproto.SentryClient, peerID PeerID)
+	PeerEventsEnded(sentry sentryproto.SentryClient)
 }
 
 var (
@@ -1020,6 +1021,12 @@ func (p *TxPool) AddNewGoodPeer(sentry sentryproto.SentryClient, peerID PeerID) 
 
 func (p *TxPool) PeerDisconnected(sentry sentryproto.SentryClient, peerID PeerID) {
 	p.recentlyConnectedPeers.RemovePeer(sentry, peerID)
+}
+
+// PeerEventsEnded drops the waiting peers of a sentry whose peer event stream ended: the next stream replays its
+// current connections, but not the disconnects in between.
+func (p *TxPool) PeerEventsEnded(sentry sentryproto.SentryClient) {
+	p.recentlyConnectedPeers.RemoveSentry(sentry)
 }
 
 func (p *TxPool) Started() bool {

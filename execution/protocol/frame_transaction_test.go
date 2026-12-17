@@ -161,6 +161,10 @@ func TestDefaultSetDelegate(t *testing.T) {
 	setDelegate := setDelegateInput(wallet)
 	const writeGas = 9000
 	const entryGas = 100
+	fundedSenderBudget := mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasAuthBase}
+	emptySenderBudget := mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasAuthBase + params.StateGasNewAccount}
+	revertBudget := mdgas.MdGas{Execution: 20_000}
+
 	for _, tc := range []struct {
 		name         string
 		data         []byte
@@ -170,16 +174,28 @@ func TestDefaultSetDelegate(t *testing.T) {
 		budget       mdgas.MdGas
 		wantErr      error
 	}{
-		{name: "first delegation", data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasAuthBase}},
-		{name: "new sender", newAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasNewAccount + params.StateGasAuthBase}},
-		{name: "existing empty sender", emptyAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas, State: params.StateGasNewAccount + params.StateGasAuthBase}},
-		{name: "sender signed another message", wrongHash: true, data: setDelegate, budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
-		{name: "selector without address", data: setDelegate[:4], budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
-		{name: "address followed by another byte", data: append(setDelegateInput(wallet), 0), budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
-		{name: "zero delegate", data: setDelegateInput(common.Address{}), budget: mdgas.MdGas{Execution: 20_000}, wantErr: vm.ErrExecutionReverted},
-		{name: "insufficient execution gas", data: setDelegate, budget: mdgas.MdGas{Execution: entryGas + writeGas - 1, State: params.StateGasAuthBase}, wantErr: vm.ErrOutOfGas},
-		{name: "insufficient state gas", newAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: 20_000, State: params.StateGasNewAccount + params.StateGasAuthBase - 1}, wantErr: vm.ErrOutOfGas},
-		{name: "existing empty sender without account gas", emptyAccount: true, data: setDelegate, budget: mdgas.MdGas{Execution: 20_000, State: params.StateGasAuthBase}, wantErr: vm.ErrOutOfGas},
+		{name: "first delegation", data: setDelegate, budget: fundedSenderBudget},
+		{name: "new sender", newAccount: true, data: setDelegate, budget: emptySenderBudget},
+		{name: "existing empty sender", emptyAccount: true, data: setDelegate, budget: emptySenderBudget},
+		{name: "sender signed another message", wrongHash: true, data: setDelegate, budget: revertBudget, wantErr: vm.ErrExecutionReverted},
+		{name: "selector without address", data: setDelegate[:4], budget: revertBudget, wantErr: vm.ErrExecutionReverted},
+		{name: "address followed by another byte", data: append(setDelegateInput(wallet), 0), budget: revertBudget, wantErr: vm.ErrExecutionReverted},
+		{name: "zero delegate", data: setDelegateInput(common.Address{}), budget: revertBudget, wantErr: vm.ErrExecutionReverted},
+		{
+			name: "insufficient execution gas", data: setDelegate,
+			budget:  mdgas.MdGas{Execution: fundedSenderBudget.Execution - 1, State: fundedSenderBudget.State},
+			wantErr: vm.ErrOutOfGas,
+		},
+		{
+			name: "insufficient state gas", newAccount: true, data: setDelegate,
+			budget:  mdgas.MdGas{Execution: 20_000, State: emptySenderBudget.State - 1},
+			wantErr: vm.ErrOutOfGas,
+		},
+		{
+			name: "existing empty sender without account gas", emptyAccount: true, data: setDelegate,
+			budget:  mdgas.MdGas{Execution: 20_000, State: params.StateGasAuthBase},
+			wantErr: vm.ErrOutOfGas,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
@@ -203,14 +219,14 @@ func TestDefaultSetDelegate(t *testing.T) {
 			if tc.wrongHash {
 				message[0] ^= 1
 			}
-			ctx.RecordClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(tx.SenderAddress[:]), Message: message})
+			ctx.RecordClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: tx.SenderAddress.Hash(), Message: message})
 			out, left, err := evm.ExecuteTransactionFrame()
 			require.ErrorIs(t, err, tc.wantErr)
 			require.Empty(t, out)
 			code, err := ts.GetCode(sender)
 			require.NoError(t, err)
 			if tc.wantErr == nil {
-				require.Equal(t, types.AddressToDisabledDelegation(accounts.InternAddress(wallet)), code)
+				require.Equal(t, types.AddressToECDSADisabledDelegation(accounts.InternAddress(wallet)), code)
 				require.Zero(t, ctx.StateGasLeft())
 			} else {
 				require.Empty(t, code)
@@ -242,7 +258,7 @@ func TestDefaultSetDelegateDispatch(t *testing.T) {
 		{name: "another account without code", target: &other, data: setDelegate},
 		{name: "another selector", data: anotherSelector},
 		{name: "sender with an EIP-7702 delegation", data: setDelegate, senderCode: types.AddressToDelegation(accounts.InternAddress(other))},
-		{name: "sender with an ECDSA-disabled delegation", data: setDelegate, senderCode: types.AddressToDisabledDelegation(accounts.InternAddress(other))},
+		{name: "sender with an ECDSA-disabled delegation", data: setDelegate, senderCode: types.AddressToECDSADisabledDelegation(accounts.InternAddress(other))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
@@ -257,7 +273,7 @@ func TestDefaultSetDelegateDispatch(t *testing.T) {
 			evm.FrameContext = ctx
 			ctx.SenderApproved = true
 			for _, account := range []common.Address{tx.SenderAddress, other} {
-				ctx.RecordClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(account[:]), Message: ctx.SigningHash()})
+				ctx.RecordClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: account.Hash(), Message: ctx.SigningHash()})
 			}
 			_, _, err := evm.ExecuteTransactionFrame()
 			require.NoError(t, err, "the frame runs the target's code, or empty code")
@@ -429,7 +445,6 @@ func TestProofRestrictions(t *testing.T) {
 		{"read storage", contract, program.New().Push0().Op(vm.SLOAD).Bytes(), 10_000},
 		{"caller", contract, []byte{byte(vm.CALLER)}, 10_000},
 		{"transaction parameter", contract, program.New().Push0().Op(vm.TXPARAM).Bytes(), 10_000},
-		{"stateful ecrecover", contract, program.New().StaticCall(nil, 1, 0, 0, 0, 0).Bytes(), 10_000},
 		{"static call to contract", contract, program.New().StaticCall(nil, contract, 0, 0, 0, 0).Bytes(), 10_000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -444,33 +459,24 @@ func TestProofRestrictions(t *testing.T) {
 	}
 }
 
-func TestProofPrecompiles(t *testing.T) {
-	for _, precompile := range vm.ActivePrecompiles(&chain.Rules{IsBogota: true}) {
-		t.Run(precompile.Value().String(), func(t *testing.T) {
-			evm, tx := frameTestEnv(t)
-			verifier := common.HexToAddress("0x4545")
-			// Ignoring the call result distinguishes an opcode halt from a failed precompile call.
-			code := program.New().StaticCall(uint256.NewInt(50_000), precompile.Value(), 0, 0, 0, 0).Op(vm.POP, vm.STOP).Bytes()
-			require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(verifier), code, tracing.CodeChangeUnspecified))
-			approve := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes()
-			require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), approve, tracing.CodeChangeUnspecified))
-			tx.Frames = []types.Frame{
-				(types.FrameClaim{Verifier: verifier, Key: common.Hash{1}}).ProofFrame(nil, 60_000),
-				{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
-			}
-			_, validationErr := ValidateFrameTransaction(evm, tx)
-			result, err := applyFrameTest(t, evm, tx)
-			if precompile.Value() == (common.Address{19: 1}) {
-				require.ErrorContains(t, validationErr, "verification frame 0 failed")
-				require.ErrorIs(t, err, vm.ErrProofStaticCallTarget)
-				return
-			}
-			require.NoError(t, validationErr)
-			require.NoError(t, err)
-			require.NoError(t, result.Err)
-			require.EqualValues(t, types.ReceiptStatusSuccessful, result.FrameReceipts[0].Status)
-		})
+func TestProofRejectsEcrecover(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	verifier := common.HexToAddress("0x4545")
+	// Ignoring the call result distinguishes an opcode halt from a failed precompile call.
+	code := program.New().StaticCall(uint256.NewInt(50_000), 1, 0, 0, 0, 0).Op(vm.POP, vm.STOP).Bytes()
+	approve := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes()
+	ts := evm.TransactionState()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(verifier), code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), approve, tracing.CodeChangeUnspecified))
+	tx.Frames = []types.Frame{
+		(types.FrameClaim{Verifier: verifier, Key: common.Hash{1}}).ProofFrame(nil, 60_000),
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
 	}
+
+	_, err := ValidateFrameTransaction(evm, tx)
+	require.ErrorIs(t, err, vm.ErrProofStaticCallTarget)
+	_, err = applyFrameTest(t, evm, tx)
+	require.ErrorIs(t, err, vm.ErrProofStaticCallTarget)
 }
 
 func TestProofContextInstructions(t *testing.T) {
@@ -635,7 +641,7 @@ func TestProofDataIsPrivate(t *testing.T) {
 	}
 }
 
-func TestFrameTargetWithDisabledDelegationIsChargedLikeEIP7702(t *testing.T) {
+func TestFrameTargetWithECDSADisabledDelegationIsChargedLikeEIP7702(t *testing.T) {
 	used := func(code func(accounts.Address) []byte) uint64 {
 		evm, tx := frameTestEnv(t)
 		ts := evm.TransactionState()
@@ -658,7 +664,7 @@ func TestFrameTargetWithDisabledDelegationIsChargedLikeEIP7702(t *testing.T) {
 	}
 	enabled := used(types.AddressToDelegation)
 	require.Equal(t, used(nil)+params.ColdAccountAccessCostEIP8038, enabled, "the delegate's access is charged")
-	require.Equal(t, enabled, used(types.AddressToDisabledDelegation))
+	require.Equal(t, enabled, used(types.AddressToECDSADisabledDelegation))
 }
 
 func TestFrameTransactionCommitsSelfDelegationBetweenFrames(t *testing.T) {
@@ -721,7 +727,7 @@ func TestFrameTransactionRollsBackSelfDelegation(t *testing.T) {
 			require.NoError(t, ts.SetCode(helper, rotate.Bytes(), tracing.CodeChangeContractCreation))
 			code := program.New().DelegateCall(nil, helper.Value(), 0, 0, 0, 0).AssertEq(1).Append(tc.walletEnding)
 			require.NoError(t, ts.SetCode(wallet, code.Bytes(), tracing.CodeChangeContractCreation))
-			// The second call in the atomic batch runs the new delegate and reverts the batch.
+			// A delegation visible to later frames still rolls back with its atomic batch.
 			require.NoError(t, ts.SetCode(next, revert, tracing.CodeChangeContractCreation))
 			require.NoError(t, ts.SetCode(accounts.InternAddress(finish), []byte{byte(vm.STOP)}, tracing.CodeChangeContractCreation))
 
@@ -1241,22 +1247,29 @@ func TestFrameTransactionTransientStorage(t *testing.T) {
 	require.True(t, stored.IsZero())
 }
 
+func signedEcrecoverInput(t testing.TB, key *ecdsa.PrivateKey, digest common.Hash) []byte {
+	t.Helper()
+	sig, err := crypto.Sign(digest[:], key)
+	require.NoError(t, err)
+	input := make([]byte, 128)
+	copy(input, digest[:])
+	input[63] = sig[crypto.RecoveryIDOffset] + 27
+	copy(input[64:], sig[:crypto.RecoveryIDOffset])
+	return input
+}
+
 func TestFrameTransactionEcrecoverVouchLifetime(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	signer := crypto.PubkeyToAddress(key.PublicKey)
-	var input [128]byte
-	signature, err := crypto.Sign(input[:32], key)
-	require.NoError(t, err)
-	input[63] = signature[64] + 27
-	copy(input[64:], signature[:64])
-	slot := crypto.Keccak256(crypto.Keccak256([]byte("EIP-8151 vouch")), input[:])
+	input := signedEcrecoverInput(t, key, common.Hash{})
+	slot := crypto.Keccak256(crypto.Keccak256([]byte("EIP-8151 vouch")), input)
 
 	// Both frames use the same contract to call ECRECOVER and log its exact output.
 	reader := common.HexToAddress("0x2000")
-	recoverAndLog := program.New().Mstore(input[:], 0).
+	recoverAndLog := program.New().Mstore(input, 0).
 		StaticCall(nil, 1, 0, len(input), 0, 32).AssertEq(1).
 		Op(vm.RETURNDATASIZE).Push0().Op(vm.LOG0)
 	vouchAndCall := program.New().Tstore(slot, 1).Call(nil, reader, 0, 0, 0, 0, 0).AssertEq(1)

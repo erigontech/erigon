@@ -532,7 +532,7 @@ func TestBogotaRefreshesSenderCodeFromCommittedState(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
 
-			retired := accounts.NewCode(types.AddressToDisabledDelegation(accounts.InternAddress(common.Address{2})))
+			retired := accounts.NewCode(types.AddressToECDSADisabledDelegation(accounts.InternAddress(common.Address{2})))
 			for i, code := range []accounts.Code{testDelegation, retired} {
 				version := uint64(i + 1)
 				update := newBlockChangeForAccounts(common.Hash{byte(version + 1)}, uint64(i), sender, other)
@@ -600,7 +600,7 @@ func testBogotaEvictsECDSADisabledSender(t *testing.T, action remoteproto.Action
 	}
 	changeSenderCode(1, 1, remoteproto.Direction_FORWARD, testDelegation.Bytes)
 	require.Contains(t, pool.byHash, string(first.IDHash[:]))
-	changeSenderCode(2, 2, remoteproto.Direction_FORWARD, types.AddressToDisabledDelegation(accounts.InternAddress(common.Address{19: 0x42})))
+	changeSenderCode(2, 2, remoteproto.Direction_FORWARD, types.AddressToECDSADisabledDelegation(accounts.InternAddress(common.Address{19: 0x42})))
 	require.NotContains(t, pool.byHash, string(first.IDHash[:]))
 	txns.Txns[0] = newTestTxnSlot(0, 0, 2, 3, 21_000)
 	txns.Txns[0].IDHash[0]++

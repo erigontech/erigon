@@ -223,7 +223,7 @@ func TestECDSADisabledSenderCannotVerifyItsOwnProof(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	sender := accounts.InternAddress(tx.SenderAddress)
 	wallet := accounts.InternAddress(common.HexToAddress("0x4545"))
-	require.NoError(t, evm.TransactionState().SetCode(sender, types.AddressToDisabledDelegation(wallet), tracing.CodeChangeSelfDelegation))
+	require.NoError(t, evm.TransactionState().SetCode(sender, types.AddressToECDSADisabledDelegation(wallet), tracing.CodeChangeSelfDelegation))
 	tx.Frames = []types.Frame{
 		(types.FrameClaim{Verifier: tx.SenderAddress, Key: common.Hash{1}}).ProofFrame(nil, 10_000),
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 5_000}},
@@ -239,17 +239,11 @@ func TestFrameValidationEcrecoverDependency(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	owner := crypto.PubkeyToAddress(key.PublicKey)
-	hash := crypto.Keccak256Hash([]byte("frame validation"))
-	signature, err := crypto.Sign(hash[:], key)
-	require.NoError(t, err)
-	input := make([]byte, 128)
-	copy(input, hash[:])
-	input[63] = signature[64] + 27
-	copy(input[64:], signature[:64])
+	input := signedEcrecoverInput(t, key, crypto.Keccak256Hash([]byte("frame validation")))
 	precompile := common.HexToAddress("0x01")
 	target := accounts.InternAddress(common.HexToAddress("0x2000"))
 	code := program.New().Mstore(input, 0).
-		StaticCall(uint256.NewInt(6_100), precompile, 0, 128, 0, 32).Op(vm.POP).
+		StaticCall(uint256.NewInt(6_100), precompile, 0, len(input), 0, 32).Op(vm.POP).
 		Push0().Op(vm.MLOAD).Push(owner).Op(vm.EQ).Push(types.FrameApproveBoth).Op(vm.MUL).
 		Push0().Push0().Op(vm.APPROVE).Bytes()
 	for name, ownerCode := range map[string][]byte{
@@ -279,7 +273,7 @@ func TestFrameValidationSignerShares(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	owner := crypto.PubkeyToAddress(key.PublicKey)
-	disabledDelegation := types.AddressToDisabledDelegation(accounts.ZeroAddress)
+	ecdsaDisabledDelegation := types.AddressToECDSADisabledDelegation(accounts.ZeroAddress)
 	for _, tc := range []struct {
 		name                                            string
 		canonical, paymaster, sender, rejected, invalid bool
@@ -296,7 +290,7 @@ func TestFrameValidationSignerShares(t *testing.T) {
 		{name: "reverted helper", revert: true, gas: 6100},
 		{name: "rejected code", rejected: true, gas: 6100, code: []byte{byte(vm.STOP)}},
 		{name: "delegation", gas: 6100, code: types.AddressToDelegation(accounts.ZeroAddress)},
-		{name: "ECDSA-disabled delegation", rejected: true, gas: 6100, code: disabledDelegation},
+		{name: "ECDSA-disabled delegation", rejected: true, gas: 6100, code: ecdsaDisabledDelegation},
 		{name: "unpaid read", gas: 6099},
 		{name: "invalid recovery", invalid: true, gas: 6100},
 	} {
@@ -331,12 +325,7 @@ func TestFrameValidationSignerShares(t *testing.T) {
 			if tc.canonical {
 				digest = tx.SigningHash(nil)
 			}
-			signature, err := crypto.Sign(digest[:], key)
-			require.NoError(t, err)
-			input := make([]byte, 128)
-			copy(input, digest[:])
-			input[63] = signature[64] + 27
-			copy(input[64:], signature[:64])
+			input := signedEcrecoverInput(t, key, digest)
 			if tc.invalid {
 				input[63] = 0
 			}
@@ -345,7 +334,7 @@ func TestFrameValidationSignerShares(t *testing.T) {
 			}
 			code := program.New().Mstore(input, 0)
 			for range 2 {
-				code.StaticCall(uint256.NewInt(tc.gas), common.HexToAddress("0x01"), 0, 128, 128, 32).Op(vm.POP)
+				code.StaticCall(uint256.NewInt(tc.gas), common.HexToAddress("0x01"), 0, len(input), len(input), 32).Op(vm.POP)
 			}
 			switch {
 			case tc.deploy:
@@ -543,7 +532,7 @@ func TestFrameValidationRejectsFaultingSetSelfDelegateAttempt(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	ts := evm.TransactionState()
 	helper := accounts.InternAddress(common.HexToAddress("0x3000"))
-	// The helper runs out of gas at SETSELFDELEGATE. The sender ignores the failed call and approves.
+	// A forbidden opcode invalidates the prefix even if the caller ignores the failed call.
 	require.NoError(t, ts.SetCode(helper, program.New().Push0().Op(vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeContractCreation))
 	code := program.New().StaticCall(uint256.NewInt(100), helper.Value(), 0, 0, 0, 0).Op(vm.POP).Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
 	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
@@ -552,14 +541,14 @@ func TestFrameValidationRejectsFaultingSetSelfDelegateAttempt(t *testing.T) {
 	require.ErrorContains(t, err, "opcode SETSELFDELEGATE is not allowed in frame validation")
 }
 
-func TestFrameValidationAllowsDisabledSenderAndFixedHelper(t *testing.T) {
+func TestFrameValidationAllowsECDSADisabledSenderAndFixedHelper(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	ts := evm.TransactionState()
 	sender := accounts.InternAddress(tx.SenderAddress)
 	wallet := accounts.InternAddress(common.HexToAddress("0x2000"))
 	helper := accounts.InternAddress(common.HexToAddress("0x3000"))
 	code := program.New().Push(helper.Value()).Op(vm.EXTCODESIZE, vm.POP).Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
-	require.NoError(t, ts.SetCode(sender, types.AddressToDisabledDelegation(wallet), tracing.CodeChangeSelfDelegation))
+	require.NoError(t, ts.SetCode(sender, types.AddressToECDSADisabledDelegation(wallet), tracing.CodeChangeSelfDelegation))
 	require.NoError(t, ts.SetCode(wallet, code, tracing.CodeChangeContractCreation))
 	require.NoError(t, ts.SetCode(helper, []byte{byte(vm.STOP), byte(vm.SETSELFDELEGATE)}, tracing.CodeChangeContractCreation))
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}}}
@@ -568,7 +557,7 @@ func TestFrameValidationAllowsDisabledSenderAndFixedHelper(t *testing.T) {
 	require.Contains(t, result.Dependencies, wallet.Value())
 	require.Contains(t, result.Dependencies, helper.Value())
 
-	require.NoError(t, ts.SetCode(helper, types.AddressToDisabledDelegation(wallet), tracing.CodeChangeSelfDelegation))
+	require.NoError(t, ts.SetCode(helper, types.AddressToECDSADisabledDelegation(wallet), tracing.CodeChangeSelfDelegation))
 	_, err = ValidateFrameTransaction(evm, tx)
 	require.ErrorContains(t, err, "delegated validation target")
 }

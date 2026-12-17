@@ -182,7 +182,7 @@ func testDelegatedEOACreator(t *testing.T, config *chain.Config, retireKey bool)
 		next := accounts.InternAddress(common.HexToAddress("0xc0de"))
 		alloc[delegate] = types.GenesisAccount{Code: program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE).Bytes()}
 		to = authority
-		wantCode = types.AddressToDisabledDelegation(next)
+		wantCode = types.AddressToECDSADisabledDelegation(next)
 	}
 	auth, err := types.SignAuthorization(authorityKey, *config.ChainID, delegate, 0)
 	require.NoError(t, err)

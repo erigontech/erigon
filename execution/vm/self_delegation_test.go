@@ -60,7 +60,7 @@ func TestSetSelfDelegateUsesLowAddressBits(t *testing.T) {
 			require.Zero(t, left)
 		} else {
 			require.NoError(t, err)
-			wantCode = types.AddressToDisabledDelegation(accounts.InternAddress(common.Address{19: low}))
+			wantCode = types.AddressToECDSADisabledDelegation(accounts.InternAddress(common.Address{19: low}))
 		}
 		require.Empty(t, output)
 		got, err := ts.GetCode(authority)
@@ -80,15 +80,16 @@ func TestSetSelfDelegatePendingWriteGas(t *testing.T) {
 		code := program.New().Push(target.Value()).Op(vm.SETSELFDELEGATE)
 		require.NoError(t, ts.SetCode(accounts.InternAddress(helper), code.Bytes(), tracing.CodeChangeContractCreation))
 	}
-	// Each helper spends 3 gas on PUSH1 before it sets the authority's delegate.
+	const readGas = 3 + 100 // PUSH1 and SETSELFDELEGATE
+	const writeGas = readGas + 9000
 	code := program.New().
-		DelegateCall(uint256.NewInt(9103), rotate, 0, 0, 0, 0).AssertEq(1).
-		DelegateCall(uint256.NewInt(103), rotate, 0, 0, 0, 0).AssertEq(1).
-		DelegateCall(uint256.NewInt(9102), restore, 0, 0, 0, 0).AssertEq(0).
-		DelegateCall(uint256.NewInt(103), rotate, 0, 0, 0, 0).AssertEq(1).
-		DelegateCall(uint256.NewInt(9103), restore, 0, 0, 0, 0).AssertEq(1)
+		DelegateCall(uint256.NewInt(writeGas), rotate, 0, 0, 0, 0).AssertEq(1).
+		DelegateCall(uint256.NewInt(readGas), rotate, 0, 0, 0, 0).AssertEq(1).
+		DelegateCall(uint256.NewInt(writeGas-1), restore, 0, 0, 0, 0).AssertEq(0).
+		DelegateCall(uint256.NewInt(readGas), rotate, 0, 0, 0, 0).AssertEq(1).
+		DelegateCall(uint256.NewInt(writeGas), restore, 0, 0, 0, 0).AssertEq(1)
 	require.NoError(t, ts.SetCode(wallet, code.Bytes(), tracing.CodeChangeContractCreation))
-	indicator := types.AddressToDisabledDelegation(wallet)
+	indicator := types.AddressToECDSADisabledDelegation(wallet)
 	require.NoError(t, ts.SetCode(authority, indicator, tracing.CodeChangeUnspecified))
 	_, _, _, err := evm.Call(accounts.ZeroAddress, authority, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
 	require.NoError(t, err)
@@ -110,7 +111,7 @@ func TestSetSelfDelegateWaitsForTopLevelFrame(t *testing.T) {
 	require.NoError(t, ts.SetCode(wallet, walletCode.Bytes(), tracing.CodeChangeContractCreation))
 	require.NoError(t, ts.SetCode(next, []byte{byte(vm.INVALID)}, tracing.CodeChangeContractCreation))
 
-	// Observe the account after both a successful nested call and a successful nested creation.
+	// Successful nested calls and creations must leave the delegation pending.
 	code := program.New().Call(nil, authority.Value(), 0, 0, 0, 0, 0).AssertEq(1).
 		Push0().Push0().Push0().Op(vm.CREATE, vm.ISZERO).AssertEq(0).
 		Call(nil, authority.Value(), 0, 0, 0, 0, 0).AssertEq(1).
@@ -121,7 +122,7 @@ func TestSetSelfDelegateWaitsForTopLevelFrame(t *testing.T) {
 	require.Equal(t, crypto.Keccak256(oldCode), output)
 	got, err := ts.GetCode(authority)
 	require.NoError(t, err)
-	require.Equal(t, types.AddressToDisabledDelegation(next), got)
+	require.Equal(t, types.AddressToECDSADisabledDelegation(next), got)
 }
 
 func TestFailedCallDropsItsPendingDelegation(t *testing.T) {
@@ -154,7 +155,7 @@ func TestFailedCallDropsItsPendingDelegation(t *testing.T) {
 			result := common.Hash{31: tc.success}
 			require.Equal(t, result[:], output)
 			if tc.success == 1 {
-				want = types.AddressToDisabledDelegation(next)
+				want = types.AddressToECDSADisabledDelegation(next)
 			}
 			got, err := ts.GetCode(authority)
 			require.NoError(t, err)
@@ -163,7 +164,7 @@ func TestFailedCallDropsItsPendingDelegation(t *testing.T) {
 	}
 }
 
-func TestDisabledDelegationRunsLikeEIP7702(t *testing.T) {
+func TestECDSADisabledDelegationRunsLikeEIP7702(t *testing.T) {
 	for _, op := range []vm.OpCode{vm.CALL, vm.CALLCODE, vm.DELEGATECALL, vm.STATICCALL} {
 		t.Run(op.String(), func(t *testing.T) {
 			run := func(indicator func(accounts.Address) []byte) ([]byte, uint64) {
@@ -185,7 +186,7 @@ func TestDisabledDelegationRunsLikeEIP7702(t *testing.T) {
 			}
 			output, left := run(types.AddressToDelegation)
 			require.Equal(t, []byte{42}, output)
-			disabledOutput, disabledLeft := run(types.AddressToDisabledDelegation)
+			disabledOutput, disabledLeft := run(types.AddressToECDSADisabledDelegation)
 			require.Equal(t, output, disabledOutput)
 			require.Equal(t, left, disabledLeft)
 		})
@@ -218,7 +219,7 @@ func TestCreationCommitsPendingDelegations(t *testing.T) {
 			require.ErrorIs(t, err, tc.wantErr)
 			want := oldCode
 			if tc.wantErr == nil {
-				want = types.AddressToDisabledDelegation(next)
+				want = types.AddressToECDSADisabledDelegation(next)
 			}
 			for _, authority := range authorities {
 				code, err := ts.GetCode(authority)
