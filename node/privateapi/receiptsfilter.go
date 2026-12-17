@@ -298,7 +298,7 @@ func (a *ReceiptsFilterAggregator) receiptNotificationToProto(rn *notifications.
 				protoReceipt.BlobGasPrice = gointerfaces.ConvertUint256IntToH256(blobPrice)
 			}
 		}
-		protoReceipt.EffectiveGasPrice = gointerfaces.ConvertUint256IntToH256(ethutils.ReceiptGasPrice(rn.Tx, receipt.GasUsed, rn.Header.BaseFee, blobPrice))
+		protoReceipt.EffectiveGasPrice = gointerfaces.ConvertUint256IntToH256(ethutils.ReceiptGasPrice(rn.Tx, rn.Header.BaseFee, blobPrice))
 	}
 
 	return protoReceipt

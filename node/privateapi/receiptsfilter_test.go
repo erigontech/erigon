@@ -455,7 +455,7 @@ func TestReceiptsFilter_SendsEffectiveGasPrice(t *testing.T) {
 	}
 }
 
-func TestReceiptsFilter_SendsSettledBlobFrameGasPrice(t *testing.T) {
+func TestReceiptsFilter_SendsBlobFrameGasPrice(t *testing.T) {
 	const gasUsed = 21_000
 	rn := createReceiptNotification(txHash1)
 	rn.Receipt.Type = types.FrameTxType
@@ -463,12 +463,15 @@ func TestReceiptsFilter_SendsSettledBlobFrameGasPrice(t *testing.T) {
 	rn.Receipt.GasUsed = gasUsed
 	rn.Receipt.CumulativeGasUsed = 2 * gasUsed
 	rn.Header = &types.Header{BaseFee: uint256.NewInt(1), ExcessBlobGas: common.NewUint64(0)}
-	rn.Tx = &types.FrameTransaction{
+	frame := &types.FrameTransaction{
 		Frames:              []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 30_000}}},
 		BlobVersionedHashes: []common.Hash{{1}},
-		// At one wei per blob gas, the remaining budget pays four wei per unit of gas used.
-		Fees: types.FrameFees{MaxFee: uint256.Int{params.GasPerBlob + 4*gasUsed}, TipCap: uint256.Int{10}},
+		Fees:                types.FrameFees{TipCap: uint256.Int{10}},
 	}
+	// At one wei per blob gas, the budget left after both base fees reserves three
+	// wei per unit of the declared gas limit, below the tip cap.
+	frame.Fees.MaxFee.SetUint64(params.GasPerBlob + 4*frame.GetGasLimit())
+	rn.Tx = frame
 	agg := NewReceiptsFilterAggregator(shards.NewEvents(), chain.AllProtocolChanges)
 	reply := agg.receiptNotificationToProto(rn)
 	require.NotNil(t, reply.EffectiveGasPrice)
