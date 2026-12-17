@@ -173,8 +173,7 @@ func groupMempoolTxns(txns types.Transactions, signer *types.Signer) []types.Tra
 	bySender := make(map[accounts.Address]int)
 	for i, txn := range txns {
 		sender, err := txn.Sender(*signer)
-		frame, isFrame := txn.Unwrap().(*types.FrameTransaction)
-		if err != nil || isFrame && !frame.UsesLegacyNonce() {
+		if err != nil {
 			groups = append(groups, txns[i:i+1:i+1])
 			continue
 		}

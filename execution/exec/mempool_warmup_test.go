@@ -742,7 +742,7 @@ func newWarmupNonceState(t *testing.T, from common.Address, code []byte) (kv.Tem
 	head := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000}
 	tx, domains := temporaltest.NewTestTxSD(t, db)
 	domains.SetTxNum(10)
-	for addr, data := range map[common.Address][]byte{from: nil, types.FrameNonceManager: common.FromHex("60006000fd"), mempoolWarmupTo: code} {
+	for addr, data := range map[common.Address][]byte{from: nil, mempoolWarmupTo: code} {
 		acc := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(100_000_000)}
 		if len(data) > 0 {
 			acc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(data))
@@ -789,33 +789,24 @@ func TestMempoolWarmupSenderChainsRejectedTx(t *testing.T) {
 	require.True(t, delegated, "the sender must authorize at nonce 3 after the rejected creation")
 }
 
-func TestMempoolWarmupKeyedFrame(t *testing.T) {
+func TestMempoolWarmupFrameJoinsSenderChain(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = common.NewUint64(0)
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	from := crypto.PubkeyToAddress(key.PublicKey)
+	from := common.Address{17: 3}
 	frame := &types.FrameTransaction{
-		NonceKeys: []uint256.Int{{1}}, ChainID: *config.ChainID, SenderAddress: from,
+		ChainID: *config.ChainID, Nonce: 1, SenderAddress: from,
 		Frames: []types.Frame{
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000, State: params.StateGasPerStorageSet}},
 			{Mode: types.FrameSender, Target: &mempoolWarmupTo, Limits: mdgas.MdGas{Execution: 100_000, State: params.StateGasPerStorageSet}, Data: []byte{1, 2}},
 		},
-		Fees:       types.FrameFees{MaxFee: uint256.Int{1_000_000}, TipCap: uint256.Int{1}},
-		Signatures: []types.FrameSignature{{Scheme: types.FrameSignatureSecp256k1, Signature: make([]byte, 65)}},
+		Fees: types.FrameFees{MaxFee: uint256.Int{1_000_000}, TipCap: uint256.Int{1}},
 	}
-	hash := frame.SigningHash(nil)
-	sig, err := crypto.Sign(hash[:], key)
-	require.NoError(t, err)
-	frame.Signatures[0].Signature = append([]byte{sig[64]}, sig[:64]...)
 	require.NoError(t, frame.Validate())
-	ordinary := warmupCall(1, mempoolWarmupTo)
+	ordinary := warmupCall(2, mempoolWarmupTo)
 	ordinary.SetSender(accounts.InternAddress(from))
-	db, child := newWarmupNonceState(t, from, program.New().Op(vm.CALLDATASIZE, vm.SLOAD).Bytes())
-	view, output := warmSenderBatches(t, db, config, child, types.Transactions{frame, ordinary})
-	_, ran := view.Get(kv.StorageDomain, warmupSlotKey(2))
-	require.True(t, ran, "the keyed frame must execute")
-	require.Contains(t, output, "txs=2 chains=0 chainedTxs=0 ")
+	db, child := newWarmupNonceState(t, from, dependentSlotCode())
+	_, output := warmSenderBatches(t, db, config, child, types.Transactions{ordinary, frame})
+	require.Contains(t, output, "txs=2 chains=1 chainedTxs=2 ", "a frame uses its sender's account nonce")
 }
 
 func TestMempoolWarmupSenderChainBranchBudget(t *testing.T) {
