@@ -19,9 +19,9 @@
 package pq
 
 import (
+	_ "embed"
 	"encoding/binary"
 	"encoding/hex"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -69,16 +69,13 @@ type xmssReferenceCase struct {
 	fields [3][]byte
 }
 
+//go:embed testdata/xmss_reference.hex
+var xmssReference string
+
 func readXMSSReference(t *testing.T) []xmssReferenceCase {
 	t.Helper()
-	data, err := os.ReadFile("testdata/xmss_reference.hex")
-	require.NoError(t, err)
-	if err != nil {
-		return nil
-	}
-
 	var cases []xmssReferenceCase
-	for lineNumber, line := range strings.Split(string(data), "\n") {
+	for lineNumber, line := range strings.Split(xmssReference, "\n") {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
