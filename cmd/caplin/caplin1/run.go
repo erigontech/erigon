@@ -200,7 +200,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
 	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
 ) error {
-	if err := antiquary.CheckPrivateMarker(dirs, antiquary.CaplinArchiveFlag(config)); err != nil {
+	if err := antiquary.CheckPrivateMarker(dirs, config); err != nil {
 		return err
 	}
 	var networkConfig *clparams.NetworkConfig

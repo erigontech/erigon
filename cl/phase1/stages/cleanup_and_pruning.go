@@ -33,6 +33,14 @@ func cleanupAndPruning(ctx context.Context, logger log.Logger, cfg *Cfg, args Ar
 		if err != nil {
 			return err
 		}
+		if cfg.caplinConfig.SnapshotGenerationEnabled {
+			view := cfg.sn.View()
+			frozen := len(view.BeaconBlocks()) != 0
+			view.Close()
+			if frozen {
+				pruneTo = min(pruneTo, cfg.sn.BlocksAvailable()+1)
+			}
+		}
 		if err := beacon_indicies.PruneBlocks(tx, pruneTo); err != nil {
 			return err
 		}

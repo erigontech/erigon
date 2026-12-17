@@ -17,10 +17,11 @@
 package antiquary
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common/dir"
@@ -30,7 +31,7 @@ import (
 
 const privateMarkerName = "caplin-private.txt"
 
-func CaplinArchiveFlag(config clparams.CaplinConfig) string {
+func caplinArchiveFlag(config clparams.CaplinConfig) string {
 	switch {
 	case config.ArchiveStates:
 		return "--caplin.states-archive"
@@ -43,7 +44,7 @@ func CaplinArchiveFlag(config clparams.CaplinConfig) string {
 	}
 }
 
-func CheckPrivateMarker(dirs datadir.Dirs, archiveFlag string) error {
+func CheckPrivateMarker(dirs datadir.Dirs, config clparams.CaplinConfig) error {
 	path := filepath.Join(dirs.Snap, privateMarkerName)
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
@@ -52,7 +53,7 @@ func CheckPrivateMarker(dirs datadir.Dirs, archiveFlag string) error {
 	if err != nil {
 		return err
 	}
-	if archiveFlag != "" {
+	if archiveFlag := caplinArchiveFlag(config); archiveFlag != "" {
 		return fmt.Errorf("private Caplin marker %s rejects %s; remove the caplin folder, beacon block segments, and the marker, then resync", path, archiveFlag)
 	}
 	if !info.Mode().IsRegular() {
@@ -92,12 +93,30 @@ func writePrivateMarker(dirs datadir.Dirs) (created bool, err error) {
 	return created, nil
 }
 
-func removeUnusedPrivateMarker(dirs datadir.Dirs) error {
-	segments, err := filepath.Glob(filepath.Join(dirs.Snap, "*-"+snaptype.BeaconBlocks.Name()+".seg"))
-	if err != nil || len(segments) != 0 {
+func beaconBlockSegments(dirs datadir.Dirs) ([]string, error) {
+	entries, err := os.ReadDir(dirs.Snap)
+	if err != nil {
+		return nil, err
+	}
+	suffix := "-" + snaptype.BeaconBlocks.Name() + ".seg"
+	var names []string
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), suffix) {
+			names = append(names, entry.Name())
+		}
+	}
+	return names, nil
+}
+
+func removeUnusedPrivateMarker(dirs datadir.Dirs, created bool, entrySegments []string) error {
+	if !hasPrivateMarker(dirs) {
+		return nil
+	}
+	segments, err := beaconBlockSegments(dirs)
+	if err != nil || len(segments) != 0 && (!created || !slices.Equal(segments, entrySegments)) {
 		return err
 	}
-	if err := dir.RemoveFile(filepath.Join(dirs.Snap, privateMarkerName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := dir.RemoveFile(filepath.Join(dirs.Snap, privateMarkerName)); err != nil {
 		return err
 	}
 	return dir.FsyncDir(dirs.Snap)

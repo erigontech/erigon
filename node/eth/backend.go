@@ -286,7 +286,7 @@ func New(
 		opt(&options)
 	}
 	dirs := stack.Config().Dirs
-	if err := antiquary.CheckPrivateMarker(dirs, antiquary.CaplinArchiveFlag(config.CaplinConfig)); err != nil {
+	if err := antiquary.CheckPrivateMarker(dirs, config.CaplinConfig); err != nil {
 		return nil, err
 	}
 

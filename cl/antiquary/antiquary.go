@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -449,7 +450,6 @@ func (s *Antiquary) antiquate() error {
 	view.Close()
 
 	var from, to, canonicalHead uint64
-	hasCanonical := true
 
 	if err := s.mainDB.View(s.ctx, func(roTx kv.Tx) error {
 		// read the last beacon snapshots
@@ -459,8 +459,7 @@ func (s *Antiquary) antiquate() error {
 			if err != nil {
 				return err
 			}
-			hasCanonical = key != nil
-			if hasCanonical {
+			if key != nil {
 				from = (base_encoding.Decode64FromBytes4(key) + snaptype.CaplinMergeLimit - 1) / snaptype.CaplinMergeLimit * snaptype.CaplinMergeLimit
 			}
 		}
@@ -474,9 +473,6 @@ func (s *Antiquary) antiquate() error {
 		return err
 	}); err != nil {
 		return err
-	}
-	if !hasCanonical {
-		return nil
 	}
 
 	from = (from / snaptype.CaplinMergeLimit) * snaptype.CaplinMergeLimit
@@ -531,11 +527,13 @@ func (s *Antiquary) antiquate() error {
 }
 
 func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) (err error) {
+	entrySegments, err := beaconBlockSegments(s.dirs)
+	if err != nil {
+		return err
+	}
 	createdMarker := false
 	defer func() {
-		if createdMarker {
-			err = errors.Join(err, removeUnusedPrivateMarker(s.dirs))
-		}
+		err = errors.Join(err, removeUnusedPrivateMarker(s.dirs, createdMarker, entrySegments))
 	}()
 	for from < to && to-from >= snaptype.CaplinMergeLimit {
 		rangeFrom, rangeTo := from, from+snaptype.CaplinMergeLimit
@@ -554,7 +552,7 @@ func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) (er
 				from = rangeTo
 				continue
 			}
-			return fmt.Errorf("failed to dump beacon blocks at range %d-%d: %w; remove the caplin folder and resync", rangeFrom, rangeTo, err)
+			return fmt.Errorf("failed to dump beacon blocks at range %d-%d: %w; remove the caplin folder, beacon block segments, and the marker %s, then resync", rangeFrom, rangeTo, err, filepath.Join(s.dirs.Snap, privateMarkerName))
 		}
 		if err != nil {
 			return fmt.Errorf("failed to dump beacon blocks at range %d-%d: %w", rangeFrom, rangeTo, err)
