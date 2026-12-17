@@ -20,6 +20,7 @@ package pq
 
 import (
 	"fmt"
+	"strings"
 
 	leanpq "leanvm.org/go"
 )
@@ -53,6 +54,9 @@ func AggregateVerify(claims []Claim, proof []byte) error {
 	}
 	aggregate, err := leanpq.AggregateFromBytes(proof, xmssClaims, nil)
 	if err != nil {
+		if strings.HasPrefix(err.Error(), "leanpq: cannot start a thread") {
+			return fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
 		return err
 	}
 	aggregate.Close()
