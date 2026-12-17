@@ -29,6 +29,7 @@ func (b *BeaconState) CopyInto(dst *BeaconState) error {
 	defer b.mu.RUnlock()
 
 	dst.version = b.version
+	dst.targetBalances = b.targetBalances
 	dst.genesisTime = b.genesisTime
 	dst.genesisValidatorsRoot = b.genesisValidatorsRoot
 	dst.slot = b.slot
@@ -65,12 +66,15 @@ func (b *BeaconState) CopyInto(dst *BeaconState) error {
 	dst.previousJustifiedCheckpoint = b.previousJustifiedCheckpoint
 	dst.justificationBits = b.justificationBits.Copy()
 	if b.version == clparams.Phase0Version {
+		setUint64ListProgressiveHashing(dst.inactivityScores, false)
 		dst.init()
 		return nil
 	}
-	dst.currentSyncCommittee = b.currentSyncCommittee.Copy()
-	dst.nextSyncCommittee = b.nextSyncCommittee.Copy()
 	b.inactivityScores.CopyTo(dst.inactivityScores)
+	if b.version.HasSyncCommittee() {
+		dst.currentSyncCommittee = b.currentSyncCommittee.Copy()
+		dst.nextSyncCommittee = b.nextSyncCommittee.Copy()
+	}
 
 	if b.version >= clparams.BellatrixVersion {
 		if b.version >= clparams.GloasVersion {

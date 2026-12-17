@@ -640,6 +640,8 @@ type RPCBlock struct {
 	TransactionCount *uint64       `json:"transactionCount,omitempty"`
 	TotalDifficulty  *hexutil.U256 `json:"totalDifficulty,omitempty"`
 	Calls            []CallResult  `json:"calls,omitzero"`
+
+	encoded []byte
 }
 
 // CallResult represents the result of a single call in the simulation.
@@ -751,6 +753,20 @@ func RPCMarshalBlockWithFramePrices(block *types.Block, inclTx, fullTx bool, blo
 		}
 	}
 
+	return newRPCBlock(block, uint64(block.Size()), transactions)
+}
+
+// RPCMarshalBlockTxnHashes is RPCMarshalBlock(block, true, false) for a block read without its
+// txns: txnHashes are their hashes and size is the encoded size of the whole block.
+func RPCMarshalBlockTxnHashes(block *types.Block, txnHashes []common.Hash, size uint64) *RPCBlock {
+	transactions := noTxHashes
+	if len(txnHashes) > 0 {
+		transactions = txnHashes
+	}
+	return newRPCBlock(block, size, transactions)
+}
+
+func newRPCBlock(block *types.Block, size uint64, transactions any) *RPCBlock {
 	uncles := block.Uncles()
 	uncleHashes := make([]common.Hash, len(uncles))
 	for i, uncle := range uncles {
@@ -758,7 +774,7 @@ func RPCMarshalBlockWithFramePrices(block *types.Block, inclTx, fullTx bool, blo
 	}
 
 	result := &RPCBlock{
-		Size:         hexutil.Uint64(block.Size()),
+		Size:         hexutil.Uint64(size),
 		Transactions: transactions,
 		Uncles:       uncleHashes,
 	}
@@ -850,7 +866,6 @@ type RPCTransaction struct {
 	NonceKeys            *types.FrameNonceKeys   `json:"nonceKeys,omitempty" ethjson:"objects"`
 	Sender               *common.Address         `json:"sender,omitempty" ethjson:"data"`
 	Frames               types.Frames            `json:"frames,omitempty" ethjson:"objects"`
-	Signatures           *types.FrameSignatures  `json:"signatures,omitempty" ethjson:"objects"`
 	BlockHash            *common.Hash            `json:"blockHash" ethjson:"data"`
 	BlockNumber          *hexutil.U256           `json:"blockNumber" ethjson:"quantity"`
 	BlockTimestamp       *hexutil.Uint64         `json:"blockTimestamp" ethjson:"quantity"`
@@ -957,14 +972,8 @@ func newRPCTransaction(txn types.Transaction, baseFee, blobBaseFee *uint256.Int,
 		case types.FrameTxType:
 			frame := txn.(*types.FrameTransaction)
 			result.Sender = &frame.SenderAddress
-			keys := types.FrameNonceKeys(frame.NonceKeys)
-			result.NonceKeys = &keys
+			result.NonceKeys = &frame.NonceKeys
 			result.Frames = frame.Frames
-			signatures := types.FrameSignatures(frame.Signatures)
-			if signatures == nil {
-				signatures = types.FrameSignatures{}
-			}
-			result.Signatures = &signatures
 			result.MaxFee = (*hexutil.U256)(&frame.Fees.MaxFee)
 			result.BlobVersionedHashes = frame.BlobVersionedHashes
 			result.Accesses, result.YParity, result.V, result.R, result.S = nil, nil, nil, nil, nil

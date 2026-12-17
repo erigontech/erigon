@@ -20,6 +20,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -73,8 +74,8 @@ func TestRunPrecompiledEcrecoverState(t *testing.T) {
 		{name: "bogota", bogota: true},
 	} {
 		t.Run(fork.name, func(t *testing.T) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
 			p := Precompiles(&chain.Rules{IsOsaka: true, IsBogota: fork.bogota})[precompile]
 			for _, tc := range []struct {
 				name    string
@@ -88,9 +89,9 @@ func TestRunPrecompiledEcrecoverState(t *testing.T) {
 				{name: "regular code again", code: []byte{byte(STOP)}, gasUsed: 3200},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					require.NoError(t, ibs.SetCode(signer, tc.code, tracing.CodeChangeUnspecified))
+					require.NoError(t, ts.SetCode(signer, tc.code, tracing.CodeChangeUnspecified))
 					initial := mdgas.MdGas{Execution: 10_000, State: 50_000}
-					output, remaining, err := RunPrecompiledContract(p, input, initial, ibs, nil)
+					output, remaining, err := RunPrecompiledContract(p, input, initial, ts, nil)
 					require.NoError(t, err)
 					wantOutput, gasUsed := tc.output, tc.gasUsed
 					if !fork.bogota {
@@ -142,13 +143,13 @@ func TestRunPrecompiledEcrecoverOutOfGas(t *testing.T) {
 				{name: "warm check out of gas", gas: 3199, remaining: 199, warm: true},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					ibs := state.New(state.NewNoopReader())
-					defer ibs.Close()
+					ts := state.New(state.NewNoopReader())
+					defer ts.Close()
 					if tc.warm {
-						ibs.AddAddressToAccessList(signer)
+						ts.AddAddressToAccessList(signer)
 					}
 					initial := mdgas.MdGas{Execution: tc.gas, State: 50_000}
-					output, remaining, err := RunPrecompiledContract(implementation.p, input, initial, ibs, nil)
+					output, remaining, err := RunPrecompiledContract(implementation.p, input, initial, ts, nil)
 					require.ErrorIs(t, err, ErrOutOfGas)
 					require.Empty(t, output)
 					require.Equal(t, mdgas.MdGas{Execution: tc.remaining, State: initial.State}, remaining)
@@ -156,6 +157,54 @@ func TestRunPrecompiledEcrecoverOutOfGas(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEcrecoverVouchedSignature(t *testing.T) {
+	// The four input words are hash=1, v=27, r=1, s=256. Since the last byte
+	// is zero, right-padding the 127-byte input restores the original signature.
+	var input [128]byte
+	input[31], input[63], input[95], input[126] = 1, 27, 1, 1
+	expected := common.HexToHash("0x8a13d55f8375c74c150994d2f5528592cbe03673")
+	signer := accounts.InternAddress(common.BytesToAddress(expected[:]))
+	slot := state.TransientKey(common.HexToHash("0xd37c5ec1373211b173eaffb2238a405f49efcf4abcc6f749b800782da8ae8a2b").U256())
+
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	require.NoError(t, ts.SetCode(signer, []byte{byte(STOP)}, tracing.CodeChangeUnspecified))
+	ts.AddAddressToAccessList(signer)
+	precompile := Precompiles(&chain.Rules{IsBogota: true})[accounts.InternAddress(common.HexToAddress("0x01"))]
+	check := func(data, want []byte) {
+		t.Helper()
+		got, left, err := RunPrecompiledContract(precompile, data, mdgas.MdGas{Execution: 3200}, ts, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Zero(t, left)
+	}
+
+	value := new(uint256.Int).Lsh(uint256.NewInt(1), 255)
+	ts.SetTransientState(accounts.ZeroAddress, &slot, value)
+	check(input[:], nil)
+
+	snapshot := ts.PushSnapshot()
+	ts.SetTransientState(signer, &slot, value)
+	check(input[:], expected[:])
+	check(input[:127], expected[:])
+	check(append(slices.Clone(input[:]), 0xff), expected[:])
+
+	// Flipping the recovery parity and replacing s with n-s recovers the same signer.
+	// The changed signature has a different vouch key, so the original vouch does not apply.
+	other := input
+	other[63] = 28
+	s := uint256.MustFromBig(crypto.S256().Params().N)
+	s.SubUint64(s, 256).WriteToSlice(other[96:])
+	recovered, err := (&ecrecover{}).Run(other[:])
+	require.NoError(t, err)
+	require.Equal(t, expected[:], recovered)
+	check(other[:], nil)
+
+	ts.RevertToSnapshot(snapshot, ErrExecutionReverted)
+	ts.PopSnapshot(snapshot)
+	check(input[:], nil)
 }
 
 func TestEcrecoverAccountAccess(t *testing.T) {
@@ -209,39 +258,39 @@ func TestEcrecoverAccountAccess(t *testing.T) {
 			if tc.code != nil {
 				reader.code[signer] = tc.code
 			}
-			ibs := state.New(reader)
-			defer ibs.Close()
-			ibs.SetTxContext(1, 0)
-			evm := NewEVM(evmtypes.BlockContext{Coinbase: coinbase}, evmtypes.TxContext{}, ibs, config, Config{})
+			ts := state.New(reader)
+			defer ts.Close()
+			ts.WithTxContext(1, 0)
+			evm := NewEVM(evmtypes.BlockContext{Coinbase: coinbase}, evmtypes.TxContext{}, ts, config, Config{})
 			var accessList types.AccessList
 			if tc.warm {
 				accessList = types.AccessList{{Address: signer.Value()}}
 			}
-			ibs.Prepare(evm.ChainRules(), caller, coinbase, precompile, ActivePrecompiles(evm.ChainRules()), accessList)
+			ts.Prepare(evm.ChainRules(), caller, coinbase, precompile, ActivePrecompiles(evm.ChainRules()), accessList)
 			require.Zero(t, reader.accountReads[signer])
 			require.Zero(t, reader.codeReads[signer])
-			require.Equal(t, tc.warm, ibs.AddressInAccessList(signer))
+			require.Equal(t, tc.warm, ts.AddressInAccessList(signer))
 
-			snapshot := ibs.PushSnapshot()
+			snapshot := ts.PushSnapshot()
 			output, _, _, err := evm.StaticCall(caller, precompile, tc.input, mdgas.MdGas{Execution: tc.gas})
 			require.ErrorIs(t, err, tc.err)
 			require.Equal(t, tc.output, output)
-			require.Equal(t, tc.warm || tc.wantRead, ibs.AddressInAccessList(signer))
+			require.Equal(t, tc.warm || tc.wantRead, ts.AddressInAccessList(signer))
 			if tc.revert {
-				ibs.RevertToSnapshot(snapshot, ErrExecutionReverted)
+				ts.RevertToSnapshot(snapshot, ErrExecutionReverted)
 			}
-			ibs.PopSnapshot(snapshot)
+			ts.PopSnapshot(snapshot)
 
 			require.Equal(t, tc.wantRead, reader.accountReads[signer] > 0, "signer account read")
 			require.Equal(t, tc.wantRead && len(tc.code) > 0, reader.codeReads[signer] > 0, "signer code read")
-			require.Equal(t, tc.warm || (tc.wantRead && !tc.revert), ibs.AddressInAccessList(signer))
+			require.Equal(t, tc.warm || (tc.wantRead && !tc.revert), ts.AddressInAccessList(signer))
 			require.Zero(t, reader.accountReads[target])
 			require.Zero(t, reader.codeReads[target])
-			require.False(t, ibs.AddressInAccessList(target))
+			require.False(t, ts.AddressInAccessList(target))
 
 			io := state.NewVersionedIO(1)
-			io.RecordReads(state.Version{TxIndex: 0}, ibs.Reads())
-			io.RecordWrites(state.Version{TxIndex: 0}, ibs.Writes())
+			io.RecordReads(state.Version{TxIndex: 0}, ts.Reads())
+			io.RecordWrites(state.Version{TxIndex: 0}, ts.Writes())
 			want := types.BlockAccessList{{Address: precompile.Value()}, {Address: coinbase.Value()}}
 			if tc.wantRead {
 				want = append(want, types.AccountChanges{Address: signer.Value()})

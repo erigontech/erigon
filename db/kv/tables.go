@@ -30,7 +30,15 @@ import (
 // 6.0 - BlockTransaction table now has system-txs before and after block (records are absent if block has no system-tx, but sequence increasing)
 // 6.1 - Canonical/NonCanonical/BadBlock transitions now stored in same table: kv.EthTx. Add kv.BadBlockNumber table
 // 7.1 - standalone InvertedIndex values tables store chunks of txNums per dup
-var DBSchemaVersion = typesproto.VersionReply{Major: 7, Minor: 1, Patch: 0}
+// 7.2 - domain values tables are keyed by ^step + key
+// 7.3 - TxLookup is keyed by ^(blockNum/1000) + txnHash
+var DBSchemaVersion = typesproto.VersionReply{Major: 7, Minor: 3, Patch: 0}
+
+// HasLegacyDomainVals reports whether domain values have keys from before schema 7.2, when their tables were DupSort.
+func HasLegacyDomainVals(db RoDB) bool {
+	t := db.AllTables()
+	return (t[TblAccountVals].Flags|t[TblStorageVals].Flags|t[TblCommitmentVals].Flags|t[TblReceiptVals].Flags)&DupSort != 0
+}
 
 const ChangeSets3 = "ChangeSets3"
 
@@ -86,7 +94,7 @@ const (
 	EthTx    = "BlockTransaction" // tx_id_u64 -> rlp(tx)
 	MaxTxNum = "MaxTxNum"         // block_number_u64 -> max_tx_num_in_block_u64
 
-	TxLookup = "BlockTransactionLookup" // hash -> transaction/receipt lookup metadata
+	TxLookup = "BlockTransactionLookup" // ^(block_num/1000)_u32 + hash -> transaction/receipt lookup metadata
 
 	ConfigTable = "Config" // config prefix for the db
 
@@ -523,12 +531,10 @@ var ChaindataTablesCfg = TableCfg{
 	AccountChangeSetDeprecated: {Flags: DupSort},
 	StorageChangeSetDeprecated: {Flags: DupSort},
 
-	TblAccountVals:        {Flags: DupSort},
 	TblAccountHistoryKeys: {Flags: DupSort},
 	TblAccountHistoryVals: {Flags: DupSort},
 	TblAccountIdx:         {Flags: DupSort},
 
-	TblStorageVals:        {Flags: DupSort},
 	TblStorageHistoryKeys: {Flags: DupSort},
 	TblStorageHistoryVals: {Flags: DupSort},
 	TblStorageIdx:         {Flags: DupSort},
@@ -536,12 +542,10 @@ var ChaindataTablesCfg = TableCfg{
 	TblCodeHistoryKeys: {Flags: DupSort},
 	TblCodeIdx:         {Flags: DupSort},
 
-	TblCommitmentVals:        {Flags: DupSort},
 	TblCommitmentHistoryKeys: {Flags: DupSort},
 	TblCommitmentHistoryVals: {Flags: DupSort},
 	TblCommitmentIdx:         {Flags: DupSort},
 
-	TblReceiptVals:        {Flags: DupSort},
 	TblReceiptHistoryKeys: {Flags: DupSort},
 	TblReceiptHistoryVals: {Flags: DupSort},
 	TblReceiptIdx:         {Flags: DupSort},

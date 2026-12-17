@@ -454,6 +454,11 @@ func ParseDelegation(code []byte) (accounts.Address, bool) {
 	return accounts.InternAddress(addr), true
 }
 
+func EcrecoverCodeAllowed(code []byte) bool {
+	_, delegated := ParseDelegation(code)
+	return len(code) == 0 || delegated
+}
+
 // AddressToDelegation adds the delegation prefix to the specified address.
 func AddressToDelegation(addr accounts.Address) []byte {
 	addrVal := addr.Value()

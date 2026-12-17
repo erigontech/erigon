@@ -43,12 +43,14 @@ type IterableSSZ[T any] interface {
 
 type Uint64ListSSZ interface {
 	IterableSSZ[uint64]
+	SetAscending(indices, values []uint64)
 	json.Marshaler
 	json.Unmarshaler
 }
 
 type Uint64VectorSSZ interface {
 	IterableSSZ[uint64]
+	SetAscending(indices, values []uint64)
 	json.Marshaler
 	json.Unmarshaler
 }

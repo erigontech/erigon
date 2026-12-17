@@ -112,9 +112,9 @@ message Pair {
 
 enum Action {
   STORAGE = 0;     // Change only in the storage
-  UPSERT = 1;      // Change of balance or nonce (and optionally storage)
-  CODE = 2;        // Change of code (and optionally storage)
-  UPSERT_CODE = 3; // Change in (balance or nonce) and code (and optionally storage)
+  UPSERT = 1;      // Account record, with optional storage changes
+  CODE = 2;        // Bytecode, with optional storage changes
+  UPSERT_CODE = 3; // Account record and bytecode, with optional storage changes
   REMOVE = 4;      // Account is deleted
 }
 

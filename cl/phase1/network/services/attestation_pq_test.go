@@ -142,7 +142,7 @@ func (f *pqGossipFixture) attestationService(t *testing.T) (AttestationService, 
 	aggregationPool := mockAggregation.NewMockAggregationPool(gomock.NewController(t))
 	pqPool := pool.NewPQAttestationPool()
 	return NewAttestationService(ctx, f.fc, aggregationPool, pqPool, f.clock, f.syncedData, f.cfg, &netCfg,
-		beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(ctx, nil)), pqPool
+		beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(ctx, nil), false), pqPool
 }
 
 func TestAttestationServicePQ(t *testing.T) {
@@ -216,7 +216,7 @@ func TestAggregateAndProofServicePQ(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
 		opPool := pool.NewOperationsPool(f.cfg)
-		return NewAggregateAndProofService(ctx, f.syncedData, f.fc, f.clock, f.cfg, opPool, false, NewBatchSignatureVerifier(ctx, nil)), opPool.PQAttestations
+		return NewAggregateAndProofService(ctx, f.syncedData, f.fc, f.clock, f.cfg, &clparams.NetworkConfig{}, opPool, false, NewBatchSignatureVerifier(ctx, nil), false), opPool.PQAttestations
 	}
 	newService := func(t *testing.T) AggregateAndProofService {
 		service, _ := newServiceWithPool(t)
@@ -345,7 +345,7 @@ func TestPQAggregatorAggregatePassesGossip(t *testing.T) {
 	sig := f.sign(t, aggregator, f.signingRoot(t, message, f.cfg.DomainAggregateAndProof), pqcrypto.SlotLeafIndex(f.data.Slot, pqcrypto.LeafOffsetAggregateAndProof))
 	signed := &cltypes.SignedAggregateAndProof{Message: message, XMSSSignature: sig[:]}
 	signed.SetVersion(clparams.PQVersion)
-	service := NewAggregateAndProofService(ctx, f.syncedData, f.fc, f.clock, f.cfg, opPool, false, NewBatchSignatureVerifier(ctx, nil))
+	service := NewAggregateAndProofService(ctx, f.syncedData, f.fc, f.clock, f.cfg, &clparams.NetworkConfig{}, opPool, false, NewBatchSignatureVerifier(ctx, nil), false)
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, &SignedAggregateAndProofForGossip{SignedAggregateAndProof: signed, ImmediateProcess: true}))
 	require.Equal(t, []pool.PQAggregate{*aggregate}, opPool.PQAttestations.Aggregates())
 }

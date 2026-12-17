@@ -214,7 +214,7 @@ var (
 	}
 	TxPoolAccountSlotsFlag = cli.Uint64Flag{
 		Name:  "txpool.accountslots",
-		Usage: "Minimum number of executable transaction slots guaranteed per account",
+		Usage: "Minimum executable slots guaranteed per account. Also caps frame transactions per validation proxy (at least one)",
 		Value: txpoolcfg.DefaultConfig.AccountSlots,
 	}
 	TxPoolBlobSlotsFlag = cli.Uint64Flag{
@@ -256,6 +256,11 @@ var (
 		Name:  "txpool.queued.dormancy",
 		Usage: "Evict queued transactions from senders with no on-chain state changes for this duration (e.g. 3h, 2h30m; 0 to disable)",
 		Value: txpoolcfg.DefaultConfig.QueuedDormancyDuration,
+	}
+	TxPoolNewPeerAnnouncementsFlag = cli.Uint64Flag{
+		Name:  "txpool.newpeer.announcements",
+		Usage: "Maximum number of transaction hashes announced to a newly connected peer, pending first, then base-fee; queued are never announced (0 = no limit)",
+		Value: txpoolcfg.DefaultConfig.NewPeerAnnouncementsLimit,
 	}
 
 	// Block builder/proposer settings
@@ -998,6 +1003,11 @@ var (
 		Name:  "caplin.validator-monitor",
 		Usage: "Enable caplin validator monitoring metrics",
 		Value: false,
+	}
+	EnableFastConfirmationFlag = cli.BoolFlag{
+		Name:    "caplin.fast-confirmation",
+		Aliases: []string{"enable-fast-confirmation"},
+		Usage:   "Use Caplin fast confirmations for the execution RPC safe block tag. Fork choice includes single gossip attestations, defers current-slot votes until the next slot, and ignores aggregate votes for blocks newer than the attestation slot.",
 	}
 	CaplinPayloadPreparationDisableFlag = cli.BoolFlag{
 		Name:  "caplin.payload-preparation.disable",
@@ -1754,6 +1764,9 @@ func setTxPool(ctx *cli.Command, dbDir string, fullCfg *ethconfig.Config) {
 	if ctx.IsSet(TxPoolQueuedDormancyFlag.Name) {
 		cfg.QueuedDormancyDuration = ctx.Duration(TxPoolQueuedDormancyFlag.Name)
 	}
+	if ctx.IsSet(TxPoolNewPeerAnnouncementsFlag.Name) {
+		cfg.NewPeerAnnouncementsLimit = ctx.Uint64(TxPoolNewPeerAnnouncementsFlag.Name)
+	}
 	cfg.DBDir = dbDir
 	fullCfg.TxPool = cfg
 }
@@ -1904,6 +1917,7 @@ func setBeaconAPI(ctx *cli.Command, cfg *ethconfig.Config) error {
 }
 
 func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
+	cfg.CaplinConfig.EnableFastConfirmation = ctx.Bool(EnableFastConfirmationFlag.Name)
 	cfg.CaplinConfig.EnableEngineAPI = ctx.Bool(CaplinUseEngineApiFlag.Name)
 	cfg.CaplinConfig.DisableIPBlockLimits = ctx.Bool(CaplinIPBlockLimitsDisableFlag.Name)
 	trustedCIDRs := ctx.StringSlice(CaplinIPBlockLimitsTrustedCIDRsFlag.Name)
@@ -2299,7 +2313,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 			Fatalf("ChainDB name is not recognized: %s %s", chain, err)
 			return
 		}
-		cfg.Genesis = spec.Genesis
+		cfg.Genesis = spec.Genesis()
 		SetDNSDiscoveryDefaults(cfg, spec)
 	case "":
 		if cfg.NetworkID == 1 {
@@ -2370,7 +2384,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		if err != nil {
 			panic(err)
 		}
-		downloadernat.DoNat(nodeConfig.P2P.NAT, downloaderCfg.ClientConfig, logger)
+		downloaderCfg.WaitPublicIp = downloadernat.DoNat(nodeConfig.P2P.NAT, downloaderCfg.ClientConfig, logger)
 		if ctx.Bool(DisableIPV6.Name) {
 			downloaderCfg.ClientConfig.DisableIPv6 = true
 		}
@@ -2472,11 +2486,11 @@ func setDevnetEthConfig(ctx *cli.Command, cfg *ethconfig.Config, logger log.Logg
 	genesisTime := uint64(time.Now().Unix())
 	// Compute the EL genesis block hash so the beacon state's Eth1Data
 	// matches the actual chain genesis.
-	elGenesisBlock, ibs, err := genesiswrite.GenesisToBlock(cfg.Genesis)
+	elGenesisBlock, ts, err := genesiswrite.GenesisToBlock(cfg.Genesis)
 	if err != nil {
 		Fatalf("Failed to compute dev EL genesis hash: %v", err)
 	}
-	defer ibs.Close()
+	defer ts.Close()
 
 	elGenesisHash := elGenesisBlock.Hash()
 	beaconState, _, err := devgenesis.BuildGenesisState(seed, validatorCount, &beaconCfg, genesisTime, elGenesisHash)

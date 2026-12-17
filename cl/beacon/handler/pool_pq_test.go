@@ -93,7 +93,6 @@ func TestPoolAttestationsPQ(t *testing.T) {
 		})
 	syncedData := sync_mock_services.NewMockSyncedData(ctrl)
 	syncedData.EXPECT().Syncing().Return(false)
-	syncedData.EXPECT().CommitteeCount(uint64(0)).Return(uint64(2))
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
 	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), digest, gomock.Any(), wantSSZ).Return(nil)
 	h := &ApiHandler{

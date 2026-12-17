@@ -303,6 +303,49 @@ func TestFeeHistoryValues(t *testing.T) {
 	}
 }
 
+// The reward percentiles are of the gas that the receipts record, not of the header's gas used.
+func TestFeeHistoryRewardsOfReceiptGas(t *testing.T) {
+	gwei := func(n uint64) *uint256.Int { return uint256.NewInt(n * common.GWei) }
+	header := func(number, gasUsed uint64) *types.Header {
+		return &types.Header{Number: *uint256.NewInt(number), GasLimit: 30_000_000, GasUsed: gasUsed, BaseFee: gwei(8)}
+	}
+	tip := func(tipGwei uint64) types.Transaction {
+		return &types.DynamicFeeTransaction{TipCap: *gwei(tipGwei), FeeCap: *gwei(100)}
+	}
+	// Each block has two transactions of 50000 receipt gas, with tips of 1 and 2 gwei.
+	tests := []struct {
+		name          string
+		headerGasUsed uint64
+		percentiles   []float64
+		wantGwei      []uint64
+	}{
+		// EIP-7778: the header counts gas before refunds, so it is above the receipt sum.
+		{name: "header above receipts", headerGasUsed: 130_000, percentiles: []float64{45, 100}, wantGwei: []uint64{1, 2}},
+		// EIP-8037: the header takes the larger of the execution and state gas sums, so it can be below the receipt sum.
+		{name: "header below receipts", headerGasUsed: 60_000, percentiles: []float64{0, 50, 51, 100}, wantGwei: []uint64{1, 1, 2, 2}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			backend := &feeChain{
+				blocks: []*types.Block{
+					types.NewBlock(header(0, 0), nil, nil, nil, nil, nil),
+					types.NewBlock(header(1, tt.headerGasUsed), []types.Transaction{tip(1), tip(2)}, nil, nil, nil, nil),
+				},
+				receipts: map[uint64]types.Receipts{1: {{GasUsed: 50_000}, {GasUsed: 50_000}}},
+			}
+			oracle := gasprice.NewOracle(backend, gaspricecfg.Config{}, nil, gasprice.NewFeeHistoryCache(), log.New())
+
+			_, reward, _, _, _, _, err := oracle.FeeHistory(t.Context(), 1, rpc.BlockNumber(1), tt.percentiles)
+			require.NoError(t, err)
+			want := make([]hexutil.U256, len(tt.wantGwei))
+			for i, g := range tt.wantGwei {
+				want[i] = hexutil.U256(*gwei(g))
+			}
+			require.Equal(t, [][]hexutil.U256{want}, reward)
+		})
+	}
+}
+
 // pendingFeeChain has head 1 and a pending block 2 with one transaction; the mining feed sends no receipts.
 func pendingFeeChain() *feeChain {
 	header := func(number, gasUsed uint64) *types.Header {

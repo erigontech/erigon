@@ -22,6 +22,7 @@ import (
 	"net/http"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -49,14 +50,27 @@ func (p *ValidatorPreparationPayload) UnmarshalJSON(data []byte) error {
 }
 
 func (a *ApiHandler) PostEthV1ValidatorPrepareBeaconProposal(w http.ResponseWriter, r *http.Request) {
-	req, err := decodeJSONList[ValidatorPreparationPayload](r.Body)
+	req, err := decodeValidatorObjectList[ValidatorPreparationPayload](w, r, maxValidatorObjectListRequestSize)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
+	registryLength, _ := a.validatorRegistryLength()
 	for _, v := range req {
+		if v.ValidatorIndex >= registryLength {
+			continue
+		}
 		a.logger.Trace("[Caplin] Registered new proposer", "index", v.ValidatorIndex, "fee_recipient", v.FeeRecipient.String())
 		a.validatorParams.SetFeeRecipient(v.ValidatorIndex, v.FeeRecipient)
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+func (a *ApiHandler) validatorRegistryLength() (uint64, error) {
+	var length uint64
+	err := a.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
+		length = uint64(headState.ValidatorLength())
+		return nil
+	})
+	return length, err
 }

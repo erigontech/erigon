@@ -58,8 +58,10 @@ func (arr *uint64ListSSZ) Clear() {
 	arr.u.Clear()
 }
 
+// Bytes returns a copy of the SSZ encoding.
 func (arr *uint64ListSSZ) Bytes() []byte {
-	return arr.u.u[:arr.u.l*8]
+	out, _ := arr.u.EncodeSSZ(nil)
+	return out
 }
 
 func (arr *uint64ListSSZ) CopyTo(target IterableSSZ[uint64]) {
@@ -80,6 +82,10 @@ func (arr *uint64ListSSZ) Get(index int) uint64 {
 
 func (arr *uint64ListSSZ) Set(index int, v uint64) {
 	arr.u.Set(index, v)
+}
+
+func (arr *uint64ListSSZ) SetAscending(indices, values []uint64) {
+	arr.u.SetAscending(indices, values)
 }
 
 func (arr *uint64ListSSZ) Length() int {

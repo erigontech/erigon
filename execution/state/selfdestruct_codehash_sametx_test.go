@@ -20,19 +20,19 @@ func TestEIP6780_Selfdestruct_CodeHashSameTx(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress(common.HexToAddress("0x82474"))
 	vm := NewVersionMap(nil)
-	ibs := NewWithVersionMap(newAccountStateReader(), vm)
-	ibs.SetTxContext(0, 0)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(newAccountStateReader(), vm)
+	ts.WithTxContext(0, 0)
+	ts.SetVersion(0)
 
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	require.NoError(t, ibs.SetCode(addr, []byte("contract-runtime-code"), tracing.CodeChangeUnspecified))
-	want, err := ibs.GetCodeHash(addr)
+	require.NoError(t, ts.CreateAccount(addr, true))
+	require.NoError(t, ts.SetCode(addr, []byte("contract-runtime-code"), tracing.CodeChangeUnspecified))
+	want, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
 
-	_, err = ibs.Selfdestruct(addr, true /* preserveBalance */)
+	_, err = ts.Selfdestruct(addr, true /* preserveBalance */)
 	require.NoError(t, err)
 
-	got, err := ibs.GetCodeHash(addr)
+	got, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, want, got, "same-tx EXTCODEHASH of a self-destructed contract must return the real code hash (EIP-6780 alive), not the cleared empty")
 }

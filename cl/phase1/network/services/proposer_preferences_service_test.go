@@ -378,20 +378,27 @@ func TestProposerPreferencesServiceAcceptsCurrentSlotAtDisparityEdge(t *testing.
 }
 
 func TestProposerPreferencesServiceEmitsEvent(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	service, _, _, _, _ := setupProposerPreferencesService(t, ctrl)
-	emitter := beaconevents.NewEventEmitter()
-	service.emitters = emitter
-	events := make(chan *beaconevents.EventStream, 1)
-	subscription := emitter.Operation().Subscribe(events)
-	defer subscription.Unsubscribe()
-	msg := newTestSignedProposerPreferences(100, 42)
-	service.now = func() time.Time { return service.ethClock.GetSlotTime(96).Add(maximumGossipClockDisparity) }
+	for hezeForkEpoch, version := range map[uint64]string{4: "gloas", 3: "heze"} {
+		t.Run(version, func(t *testing.T) {
+			service, _, _, _, _ := setupProposerPreferencesService(t, gomock.NewController(t))
+			cfg := service.beaconCfg
+			cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0, 0, 0, 0
+			cfg.GloasForkEpoch = 0
+			cfg.HezeForkEpoch = hezeForkEpoch
+			emitter := beaconevents.NewEventEmitter()
+			service.emitters = emitter
+			events := make(chan *beaconevents.EventStream, 1)
+			subscription := emitter.Operation().Subscribe(events)
+			defer subscription.Unsubscribe()
+			msg := newTestSignedProposerPreferences(100, 42)
+			service.now = func() time.Time { return service.ethClock.GetSlotTime(96).Add(maximumGossipClockDisparity) }
 
-	require.NoError(t, service.ProcessMessage(context.Background(), nil, msg))
-	event := <-events
-	require.Equal(t, beaconevents.OpProposerPreferences, event.Event)
-	require.Equal(t, &beaconevents.VersionedSignedProposerPreferences{Version: "gloas", Data: msg}, event.Data)
+			require.NoError(t, service.ProcessMessage(context.Background(), nil, msg))
+			event := <-events
+			require.Equal(t, beaconevents.OpProposerPreferences, event.Event)
+			require.Equal(t, &beaconevents.VersionedSignedProposerPreferences{Version: version, Data: msg}, event.Data)
+		})
+	}
 }
 
 func TestProposerPreferencesServiceProgressesWhileEventFeedIsBlocked(t *testing.T) {

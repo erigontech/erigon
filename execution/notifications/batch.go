@@ -25,9 +25,9 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// RefreshAccounts appends final account values for addresses in an incomplete
-// batch's recorded account changes, which may precede omitted updates. The getter
-// must include uncommitted state because the batch can reach consumers before commit.
+// RefreshAccounts appends final account records for addresses with account or
+// code changes in an incomplete batch. Recorded changes can precede omitted updates,
+// so the getter must reflect the announced head even before commit.
 func (b *BlockBatchNotification) RefreshAccounts(getter kv.TemporalGetter) error {
 	if !b.StateChangesIncomplete || len(b.Changes) == 0 {
 		return nil
@@ -37,7 +37,9 @@ func (b *BlockBatchNotification) RefreshAccounts(getter kv.TemporalGetter) error
 	seen := make(map[common.Address]struct{})
 	for _, block := range b.Changes {
 		for _, change := range block.Changes {
-			if change.Action != ActionUpsert && change.Action != ActionUpsertCode && change.Action != ActionRemove {
+			switch change.Action {
+			case ActionUpsert, ActionUpsertCode, ActionCode, ActionRemove:
+			default:
 				continue
 			}
 			if _, ok := seen[change.Address]; ok {

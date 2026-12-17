@@ -1328,11 +1328,10 @@ func TestRunDownloadDoesNotRepeatConclusiveInvalidBlobValidation(t *testing.T) {
 // This drives the real BeaconRpcP2P decode path, so it also pins that
 // DataColumnSidecar.Version() reflects the peer's digest choice.
 func TestRunDownloadRejectsGloasSidecarWithPreGloasSlot(t *testing.T) {
-	// Gloas sits at a future epoch that no slot here reaches, so its digest is
-	// registered and resolvable even though no slot maps to Gloas. It must stay
-	// below FAR_FUTURE_EPOCH, where later unscheduled forks win.
+	// Gloas sits one epoch before Heze at FAR_FUTURE_EPOCH, so its digest is
+	// registered and resolvable even though no slot maps to Gloas.
 	cfg := clparams.MainnetBeaconConfig
-	cfg.GloasForkEpoch = 1 << 32
+	cfg.GloasForkEpoch = cfg.FarFutureEpoch - 1
 	cfg.InitializeForkSchedule()
 	initTestBeaconConfig(&cfg)
 

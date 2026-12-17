@@ -99,10 +99,10 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 
 	if b.version >= clparams.AltairVersion {
 		size += 4 // inactivity_scores offset (List, variable)
-	}
-	if b.version >= clparams.AltairVersion && b.version < clparams.PQVersion {
-		size += uint32(cfg.SyncCommitteeSize)*48 + 48 // current_sync_committee
-		size += uint32(cfg.SyncCommitteeSize)*48 + 48 // next_sync_committee
+		if b.version.HasSyncCommittee() {
+			size += uint32(cfg.SyncCommitteeSize)*48 + 48 // current_sync_committee
+			size += uint32(cfg.SyncCommitteeSize)*48 + 48 // next_sync_committee
+		}
 	}
 
 	if b.version >= clparams.BellatrixVersion {
@@ -152,6 +152,9 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 		size += 4 // builder_preregistrations offset
 		size += 4 // aggregation_committee_window offset
 	}
+	if b.version.IsHezeLineage() {
+		size -= 72 + 4 + 8 + 8 // eth1_data, eth1_data_votes offset, eth1_deposit_index, deposit_requests_start_index
+	}
 
 	return size
 }
@@ -164,15 +167,18 @@ func (b *BeaconState) EncodeSSZ(buf []byte) ([]byte, error) {
 func (b *BeaconState) getSchema() []any {
 	s := []any{
 		&b.genesisTime, b.genesisValidatorsRoot[:], &b.slot, b.fork, b.latestBlockHeader, b.blockRoots, b.stateRoots, b.historicalRoots,
-		b.eth1Data, b.eth1DataVotes, &b.eth1DepositIndex, b.validators, b.balances, b.randaoMixes, b.slashings,
 	}
+	if !b.version.IsHezeLineage() {
+		s = append(s, b.eth1Data, b.eth1DataVotes, &b.eth1DepositIndex)
+	}
+	s = append(s, b.validators, b.balances, b.randaoMixes, b.slashings)
 	if b.version == clparams.Phase0Version {
 		return append(s, b.previousEpochAttestations, b.currentEpochAttestations, &b.justificationBits, &b.previousJustifiedCheckpoint, &b.currentJustifiedCheckpoint,
 			&b.finalizedCheckpoint)
 	}
 	s = append(s, b.previousEpochParticipation, b.currentEpochParticipation, &b.justificationBits, &b.previousJustifiedCheckpoint, &b.currentJustifiedCheckpoint,
 		&b.finalizedCheckpoint, b.inactivityScores)
-	if b.version < clparams.PQVersion {
+	if b.version.HasSyncCommittee() {
 		s = append(s, b.currentSyncCommittee, b.nextSyncCommittee)
 	}
 	if b.version >= clparams.BellatrixVersion {
@@ -188,7 +194,10 @@ func (b *BeaconState) getSchema() []any {
 	}
 	if b.version >= clparams.ElectraVersion {
 		// Electra fields
-		s = append(s, &b.depositRequestsStartIndex, &b.depositBalanceToConsume, &b.exitBalanceToConsume, &b.earliestExitEpoch, &b.consolidationBalanceToConsume,
+		if !b.version.IsHezeLineage() {
+			s = append(s, &b.depositRequestsStartIndex)
+		}
+		s = append(s, &b.depositBalanceToConsume, &b.exitBalanceToConsume, &b.earliestExitEpoch, &b.consolidationBalanceToConsume,
 			&b.earliestConsolidationEpoch, b.pendingDeposits, b.pendingPartialWithdrawals, b.pendingConsolidations)
 	}
 	if b.version >= clparams.FuluVersion {
@@ -206,6 +215,7 @@ func (b *BeaconState) getSchema() []any {
 // prepareDecode sets the version and allocates the fields that depend on it, before the body is decoded.
 func (b *BeaconState) prepareDecode(length, version int) error {
 	b.version = clparams.StateVersion(version)
+	b.invalidateTargetBalances()
 	if length < int(b.baseOffsetSSZ()) {
 		return fmt.Errorf("[BeaconState] err: %w", ssz.ErrLowBufferSize)
 	}
@@ -235,7 +245,10 @@ func (b *BeaconState) prepareDecode(length, version int) error {
 		b.allocatePQFields()
 	}
 	b.validators.SetPQLayout(b.version >= clparams.PQVersion)
-	b.validators.SetProgressiveHashing(b.version >= clparams.GloasVersion)
+	progressive := b.version >= clparams.GloasVersion
+	b.validators.SetProgressiveHashing(progressive)
+	setUint64ListProgressiveHashing(b.balances, progressive)
+	setUint64ListProgressiveHashing(b.inactivityScores, progressive)
 	return nil
 }
 
@@ -265,7 +278,7 @@ func (b *BeaconState) EncodeSSZTo(w io.Writer) error {
 
 // DecodeCanonicalSSZFrom decodes length bytes of canonical SSZ from r; only the validator registry is decoded without a buffer.
 func (b *BeaconState) DecodeCanonicalSSZFrom(r io.Reader, length, version int) error {
-	if version < 0 || version > int(clparams.HezeVersion) {
+	if version < 0 || version > int(clparams.HighestStateVersion) {
 		return fmt.Errorf("unknown state version %d", version)
 	}
 	if err := b.prepareDecode(length, version); err != nil {
@@ -284,7 +297,9 @@ func (b *BeaconState) EncodingSizeSSZ() (size int) {
 	size = int(b.baseOffsetSSZ())
 	// Add the variable-size field data (only fields where Static() == false).
 	size += b.historicalRoots.EncodingSizeSSZ()
-	size += b.eth1DataVotes.EncodingSizeSSZ()
+	if !b.version.IsHezeLineage() {
+		size += b.eth1DataVotes.EncodingSizeSSZ()
+	}
 	size += b.validators.EncodingSizeSSZ()
 	size += b.balances.Length() * 8
 	if b.version == clparams.Phase0Version {

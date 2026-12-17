@@ -115,7 +115,7 @@ func TestGloasEventFeedsDoNotBlockOnSlowSubscriber(t *testing.T) {
 				return sub.Unsubscribe
 			},
 			send: func(emitter *EventEmitter) int {
-				return emitter.Operation().SendPayloadAttestationMessage(&VersionedPayloadAttestationMessage{})
+				return emitter.Operation().SendPayloadAttestationMessage(&VersionedPayloadAttestationMessage{Version: "gloas"})
 			},
 		},
 		{
@@ -125,7 +125,7 @@ func TestGloasEventFeedsDoNotBlockOnSlowSubscriber(t *testing.T) {
 				return sub.Unsubscribe
 			},
 			send: func(emitter *EventEmitter) int {
-				return emitter.Operation().SendExecutionPayloadBid(&VersionedSignedExecutionPayloadBid{})
+				return emitter.Operation().SendExecutionPayloadBid(&VersionedSignedExecutionPayloadBid{Version: "gloas"})
 			},
 		},
 		{

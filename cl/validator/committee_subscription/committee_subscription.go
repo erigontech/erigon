@@ -107,9 +107,8 @@ func (c *CommitteeSubscribeMgmt) AddAttestationSubscription(ctx context.Context,
 			log.Warn("Could not add a PQ aggregator duty", "slot", slot, "committeeIndex", cIndex, "validatorIndex", p.ValidatorIndex, "err", err)
 		}
 	}
-	commiteePerSlot := c.syncedData.CommitteeCount(p.Slot / c.beaconConfig.SlotsPerEpoch)
 	subnetCount := c.beaconConfig.AttestationSubnetCountAtEpoch(slot/c.beaconConfig.SlotsPerEpoch, c.netConfig)
-	subnetId := subnets.ComputeSubnetForAttestation(commiteePerSlot, slot, cIndex, c.beaconConfig.SlotsPerEpoch, subnetCount)
+	subnetId := subnets.ComputeSubnetForAttestation(p.CommitteesAtSlot, slot, cIndex, c.beaconConfig.SlotsPerEpoch, subnetCount)
 
 	epochDuration := 2 * time.Duration(c.beaconConfig.SlotsPerEpoch) * time.Duration(c.beaconConfig.SecondsPerSlot) * time.Second
 	// set sentinel gossip expiration by subnet id

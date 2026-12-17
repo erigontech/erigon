@@ -28,9 +28,9 @@ import (
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
-func TestPQVersionSitsBetweenGloasAndHeze(t *testing.T) {
-	require.True(t, PQVersion.After(GloasVersion))
-	require.True(t, PQVersion.Before(HezeVersion))
+func TestPQVersionFollowsHeze(t *testing.T) {
+	require.True(t, PQVersion.After(HezeVersion))
+	require.Equal(t, HighestStateVersion, PQVersion)
 	require.Equal(t, "pq", PQVersion.String())
 	v, err := StringToClVersion("pq")
 	require.NoError(t, err)

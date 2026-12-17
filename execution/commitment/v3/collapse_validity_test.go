@@ -255,7 +255,7 @@ func validityRandomBatch(rng *rand.Rand, b *witnessBed, storage bool) []commitme
 		}
 	}
 	for range 2 {
-		batch = append(batch, commitmenttest.Op{Key: craftKey(rng, length.Addr, nil, accountNibbles), Account: randomWitnessAccount(rng)})
+		batch = append(batch, commitmenttest.Op{Key: craftKey(rng, length.Addr, nil), Account: randomWitnessAccount(rng)})
 	}
 	return batch
 }

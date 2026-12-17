@@ -353,7 +353,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		// cycles still have committed notifications to publish below.
 		doms.Close()
 		tx.Rollback()
-		checkpoint, cleanupErr := pe.discardRejectedCanonicalTail(ctx, bad)
+		checkpoint, cleanupErr := pe.discardRejectedCanonicalTail(ctx, bad.Number, bad.Hash)
 		if cleanupErr != nil {
 			return fmt.Errorf("ProcessFrozenBlocks: %w", cleanupErr)
 		}
@@ -392,14 +392,14 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 
 // A committed batch records the proposed chain beyond Finish. Return the checkpoint
 // only after the transaction that discards the rejected suffix commits.
-func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, bad *stagedsync.RejectedBlockError) (*canonicalEntry, error) {
+func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, number uint64, rejected common.Hash) (*canonicalEntry, error) {
 	var checkpoint *canonicalEntry
 	err := pe.db.Update(ctx, func(tx kv.RwTx) error {
-		hash, err := rawdb.ReadCanonicalHash(tx, bad.Number)
+		hash, err := rawdb.ReadCanonicalHash(tx, number)
 		if err != nil {
 			return err
 		}
-		if hash == (common.Hash{}) || hash != bad.Hash {
+		if hash == (common.Hash{}) || hash != rejected {
 			return nil
 		}
 
@@ -407,11 +407,11 @@ func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, ba
 		if err != nil {
 			return err
 		}
-		if !aligned || bad.Number <= finish || finish < pe.blockReader.FrozenBlocksInView(tx) {
+		if !aligned || number <= finish || finish < pe.blockReader.FrozenBlocksInView(tx) {
 			return nil
 		}
 
-		safe, err := pe.preservesAcceptedChain(ctx, tx, finish, bad.Number)
+		safe, err := pe.preservesAcceptedChain(ctx, tx, finish, number)
 		if err != nil {
 			return err
 		}

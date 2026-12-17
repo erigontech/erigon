@@ -169,7 +169,7 @@ func (f *forkGraphDisk) beginChainSegmentLocked(signedBlock *cltypes.SignedBeaco
 		parentSlot:     parentState.Slot(),
 		runTransition:  runTransition,
 		storeDiffs:     f.rcfg.Beacon || f.rcfg.Validator || f.rcfg.Lighthouse,
-		buildLCUpdate:  hasLightClientData(block.Version()) && hasParentBlock && fullValidation && f.rcfg.Beacon && !isBlockRootTheCurrentState,
+		buildLCUpdate:  runTransition && fullValidation && f.rcfg.Beacon && hasParentBlock && block.Version().HasLightClient() && parentState.Version().HasLightClient(),
 		finalizedBlock: finalizedBlock,
 		parentBlock:    parentBlock,
 	}
@@ -199,11 +199,6 @@ func (s *ChainSegment) PostState() *state.CachingBeaconState {
 		return nil
 	}
 	return s.postState
-}
-
-// hasLightClientData reports whether blocks of a version have the sync committees that light-client data proves.
-func hasLightClientData(version clparams.StateVersion) bool {
-	return version >= clparams.AltairVersion && version < clparams.PQVersion
 }
 
 func (s *ChainSegment) transition() error {
@@ -281,11 +276,13 @@ func (s *ChainSegment) transition() error {
 	}
 
 	if s.storeDiffs {
-		s.syncCommittees = syncCommittees{
-			currentSyncCommittee: newState.CurrentSyncCommittee().Copy(),
-			nextSyncCommittee:    newState.NextSyncCommittee().Copy(),
+		if newState.Version().HasSyncCommittee() {
+			s.syncCommittees = syncCommittees{
+				currentSyncCommittee: newState.CurrentSyncCommittee().Copy(),
+				nextSyncCommittee:    newState.NextSyncCommittee().Copy(),
+			}
 		}
-		if hasLightClientData(block.Version()) {
+		if block.Version().HasLightClient() && newState.Version().HasLightClient() {
 			lightclientBootstrap, err := lightclient_utils.CreateLightClientBootstrap(newState, s.signedBlock)
 			if err != nil {
 				return err
@@ -347,7 +344,9 @@ func (f *forkGraphDisk) commitChainSegmentLocked(s *ChainSegment) (*state.Cachin
 			f.currentIndicies.add(epoch, newState.RawCurrentEpochParticipation())
 			f.previousIndicies.add(epoch, newState.RawPreviousEpochParticipation())
 		}
-		f.syncCommittees.Store(f.beaconCfg.SyncCommitteePeriod(newState.Slot()), s.syncCommittees)
+		if s.syncCommittees.currentSyncCommittee != nil {
+			f.syncCommittees.Store(f.beaconCfg.SyncCommitteePeriod(newState.Slot()), s.syncCommittees)
+		}
 		if s.lcBootstrap != nil {
 			f.lightclientBootstraps.Store(s.blockRoot, s.lcBootstrap)
 		}

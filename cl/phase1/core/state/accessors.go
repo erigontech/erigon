@@ -299,8 +299,7 @@ func MaxIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version clpar
 		return limit
 	}
 	committees := cfg.MaxCommitteesPerSlot
-	// Heze follows PQ in version order but builds on PQ only where PQ is scheduled.
-	if version >= clparams.PQVersion && cfg.PQForkEpoch != cfg.FarFutureEpoch {
+	if version >= clparams.PQVersion {
 		committees = cfg.MaxCommitteesPerSlotPQ
 	}
 	if committees != 0 && limit > ^uint64(0)/committees {
@@ -364,7 +363,7 @@ func GetPendingPartialWithdrawals(b abstract.BeaconState, withdrawalIndex uint64
 			return false
 		}
 
-		if int(w.ValidatorIndex) >= validatorSetLen {
+		if w.ValidatorIndex >= uint64(validatorSetLen) {
 			rangeErr = fmt.Errorf("GetPendingPartialWithdrawals: validator_index %d out of range (validators length %d)", w.ValidatorIndex, validatorSetLen)
 			return false
 		}
@@ -653,5 +652,8 @@ func GetNextSyncCommitteeIndices(b *CachingBeaconState) ([]uint64, error) {
 	seed := shuffling.GetSeed(mix, epoch, conf.DomainSyncCommittee)
 
 	indices := b.GetActiveValidatorsIndices(epoch)
+	if len(indices) == 0 {
+		return nil, fmt.Errorf("cannot compute next sync committee: %w at epoch %d", ErrNoActiveValidators, epoch)
+	}
 	return shuffling.ComputeBalanceWeightedSelection(b.BeaconState, indices, seed, conf.SyncCommitteeSize, true)
 }

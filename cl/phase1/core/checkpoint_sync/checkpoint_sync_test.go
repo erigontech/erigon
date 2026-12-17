@@ -208,16 +208,10 @@ func TestNormalizeCheckpointURL(t *testing.T) {
 	}
 }
 
-func TestHeaderStateVersion(t *testing.T) {
-	tests := map[string]clparams.StateVersion{
-		"fulu":    clparams.FuluVersion,
-		"GLOAS":   clparams.GloasVersion,
-		"pq":      clparams.PQVersion,
-		"unknown": clparams.ElectraVersion,
-	}
-	for header, want := range tests {
-		assert.Equal(t, want, headerStateVersion(header, clparams.ElectraVersion), header)
-	}
+func TestCycleDetectVersionReadsPQHeader(t *testing.T) {
+	version, ok := cycleDetectVersion("pq")
+	assert.True(t, ok)
+	assert.Equal(t, clparams.PQVersion, version)
 }
 
 func TestRemoteCheckpointSyncFetchEnvelopeUsesStandardPath(t *testing.T) {
@@ -612,4 +606,13 @@ func TestLocalCheckpointSyncFallsBackToGenesisWhenAbsent(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, wantRoot, haveRoot)
+}
+
+func TestCycleDetectVersion(t *testing.T) {
+	version, ok := cycleDetectVersion("Heze")
+	require.True(t, ok)
+	require.Equal(t, clparams.HezeVersion, version)
+
+	_, ok = cycleDetectVersion("unknown-fork")
+	require.False(t, ok)
 }

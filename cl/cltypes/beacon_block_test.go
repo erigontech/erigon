@@ -811,3 +811,71 @@ func TestSignedBeaconBlockJSONPayloadAttestationValidationVersionBoundary(t *tes
 		})
 	}
 }
+
+func TestBlindedWithHeaderDoesNotReadTheBodyPayload(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	header := &Eth1Header{BlockHash: common.Hash{0x01}}
+
+	body := NewBeaconBody(cfg, clparams.ElectraVersion)
+	blinded, err := body.BlindedWithHeader(header)
+	require.NoError(t, err)
+	require.Same(t, header, blinded.ExecutionPayload)
+
+	_, err = NewBeaconBody(cfg, clparams.GloasVersion).BlindedWithHeader(header)
+	require.ErrorIs(t, err, ErrGloasCannotBlind)
+}
+
+func TestBeaconBodySyncAggregateJSON(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			cfg := &clparams.MainnetBeaconConfig
+			body := NewBeaconBody(cfg, version)
+			blinded := NewBlindedBeaconBody(cfg, version)
+			_, err := body.HashSSZ()
+			require.NoError(t, err)
+			_, err = blinded.HashSSZ()
+			require.NoError(t, err)
+			assert.Equal(t, version == clparams.AltairVersion, body.SyncAggregate != nil)
+			assert.Equal(t, version == clparams.AltairVersion, blinded.SyncAggregate != nil)
+			body.SyncAggregate = NewSyncAggregate()
+			blinded.SyncAggregate = NewSyncAggregate()
+			for _, b := range []any{body, blinded} {
+				data, err := json.Marshal(b)
+				require.NoError(t, err)
+				assert.Equal(t, version == clparams.AltairVersion, strings.Contains(string(data), `"sync_aggregate"`), "%T", b)
+			}
+		})
+	}
+}
+
+func TestBeaconBodyJSONForkFields(t *testing.T) {
+	for _, tc := range []struct {
+		version                clparams.StateVersion
+		wantExecutionChanges   bool
+		wantBlobKzgCommitments bool
+	}{
+		{version: clparams.BellatrixVersion},
+		{version: clparams.CapellaVersion, wantExecutionChanges: true},
+		{version: clparams.DenebVersion, wantExecutionChanges: true, wantBlobKzgCommitments: true},
+	} {
+		t.Run(tc.version.String(), func(t *testing.T) {
+			bodies := map[string]any{
+				"full":    NewBeaconBody(&clparams.MainnetBeaconConfig, tc.version),
+				"blinded": NewBlindedBeaconBody(&clparams.MainnetBeaconConfig, tc.version),
+			}
+			for name, body := range bodies {
+				t.Run(name, func(t *testing.T) {
+					encoded, err := json.Marshal(body)
+					require.NoError(t, err)
+					var fields map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(encoded, &fields))
+
+					_, hasExecutionChanges := fields["bls_to_execution_changes"]
+					_, hasBlobKzgCommitments := fields["blob_kzg_commitments"]
+					assert.Equal(t, tc.wantExecutionChanges, hasExecutionChanges)
+					assert.Equal(t, tc.wantBlobKzgCommitments, hasBlobKzgCommitments)
+				})
+			}
+		})
+	}
+}

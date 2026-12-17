@@ -227,7 +227,11 @@ func (c *Compiler) compileElement(element token) error {
 		c.pushBin(vm.OpCode(int(vm.PUSH1) - 1 + len(value)))
 		c.pushBin(value)
 	default:
-		c.pushBin(toBinary(element.text))
+		op := toBinary(element.text)
+		if op == vm.STOP && !strings.EqualFold(element.text, "STOP") {
+			return compileErr(element, element.text, "opcode")
+		}
+		c.pushBin(op)
 	}
 
 	return nil

@@ -153,6 +153,7 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 			OnSystemCallStartV2: t.OnSystemCallStartV2,
 			OnTxEndV2:           t.OnTxEndV2,
 			OnOpcodeV2:          t.OnOpcodeV2,
+			OnOpcodeMask:        tracers.StateAccessOpcodes,
 			OnExitV2:            t.OnExitV2,
 			OnAccountRead:       t.OnAccountRead,
 		},
@@ -162,7 +163,7 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 	}, nil
 }
 
-// Capture the journaled status after call, atomic batch and ASSERT body rollbacks.
+// Capture the journaled status after call and atomic batch rollbacks.
 // Finalization can clear these markers before OnTxEnd runs.
 func (t *prestateTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
 	if depth != 0 || !t.config.DiffMode {
@@ -251,13 +252,6 @@ func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction,
 			code, _ := env.TransactionState.GetCode(target)
 			if delegated, ok := types.ParseDelegation(code); ok {
 				t.lookupAccount(delegated)
-			}
-		}
-		if !frameTx.UsesLegacyNonce() {
-			manager := accounts.InternAddress(types.FrameNonceManager)
-			t.lookupAccount(manager)
-			for _, key := range frameTx.NonceKeys {
-				t.lookupStorage(manager, types.FrameNonceSlot(frameTx.SenderAddress, key))
 			}
 		}
 	} else if tx.IsContractDeploy() {

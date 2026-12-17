@@ -143,7 +143,6 @@ func TestMaxIndexedAttestationIndicesPQ(t *testing.T) {
 	cfg.PQForkEpoch = 0
 	require.Equal(t, electraLimit, MaxIndexedAttestationIndices(&cfg, clparams.GloasVersion))
 	require.Equal(t, pqLimit, MaxIndexedAttestationIndices(&cfg, clparams.PQVersion))
-	require.Equal(t, pqLimit, MaxIndexedAttestationIndices(&cfg, clparams.HezeVersion))
 }
 
 func TestIsValidIndexedAttestationPQ(t *testing.T) {
