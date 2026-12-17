@@ -278,7 +278,7 @@ func New(
 	logger log.Logger,
 	tracer *tracers.Tracer,
 	opts ...NewOption,
-) (result *Ethereum, newErr error) {
+) (*Ethereum, error) {
 	options := newOptions{}
 	for _, opt := range opts {
 		opt(&options)
@@ -311,23 +311,6 @@ func New(
 		}
 		return nil, err
 	}
-	ctx, ctxCancel := context.WithCancel(context.Background())
-	var backend *Ethereum
-	defer func() {
-		if result != nil {
-			return
-		}
-		if backend == nil || backend.chainDB == nil {
-			ctxCancel()
-			rawChainDB.Close()
-			if dbg.OnlyCreateDB && newErr == nil {
-				os.Exit(1)
-			}
-			return
-		}
-		_ = backend.Stop()
-		backend.blockSnapshots.Close()
-	}()
 	latestBlockBuiltStore := builder.NewLatestBlockBuiltStore()
 	var identity chainidentity.Identity
 	var chainConfig *chain.Config
@@ -395,12 +378,15 @@ func New(
 		_, err = state.ResolveErigonDBSettingsWithRefsDefault(dirs, logger, config.Snapshot.NoDownloader || identity.PublicName() == "", config.CommitmentRefsFirstStart())
 		return err
 	}); err != nil {
+		rawChainDB.Close()
 		return nil, err
 	}
 	notifyBlockchainInit(tracer, chainConfig)
 
+	ctx, ctxCancel := context.WithCancel(context.Background())
+
 	// kv_remote architecture does blocks on stream.Send - means current architecture require unlimited amount of txs to provide good throughput
-	backend = &Ethereum{
+	backend := &Ethereum{
 		sentryCtx:                 ctx,
 		sentryCancel:              ctxCancel,
 		config:                    config,
@@ -434,6 +420,8 @@ func New(
 	if downloaderCfg != nil && publicName != "" && downloaderCfg.WebSeedUrls == nil {
 		webseeds, _ := snapcfg.Webseeds(ctx, publicName)
 		if err := downloaderCfg.SetWebseeds(webseeds); err != nil {
+			ctxCancel()
+			rawChainDB.Close()
 			return nil, fmt.Errorf("parse webseed for chain %q: %w", publicName, err)
 		}
 	}
@@ -446,7 +434,7 @@ func New(
 	logger.Info("Initialised chain configuration", "config", chainConfig, "genesis", genesis.Hash())
 	if dbg.OnlyCreateDB {
 		logger.Info("done")
-		return nil, nil
+		os.Exit(1)
 	}
 
 	segmentsBuildLimiter := semaphore.NewWeighted(int64(dbg.BuildSnapshotAllowance))
@@ -507,6 +495,8 @@ func New(
 	if p2pConfig.StaticNodes == nil {
 		p2pConfig.StaticNodes, err = enode.ParseNodesFromURLs(chainspec.StaticPeerURLsOfChain(discoveryChain))
 		if err != nil {
+			ctxCancel()
+			rawChainDB.Close()
 			return nil, fmt.Errorf("parse static peers: %w", err)
 		}
 	}
@@ -1619,13 +1609,9 @@ func (s *Ethereum) Stop() error {
 		case <-shutdownDone:
 		}
 	}
-	if s.engine != nil {
-		_ = s.engine.Close()
-	}
-	if s.sentryProvider != nil {
-		if err := s.sentryProvider.Close(); err != nil && !errors.Is(err, context.Canceled) {
-			s.logger.Error("sentry component close", "err", err)
-		}
+	_ = s.engine.Close()
+	if err := s.sentryProvider.Close(); err != nil && !errors.Is(err, context.Canceled) {
+		s.logger.Error("sentry component close", "err", err)
 	}
 
 	// Wait for background goroutines to release DB transactions before closing DB.

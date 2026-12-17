@@ -2206,8 +2206,10 @@ func TestCustomFirstStartPersistsCommitmentRefs(t *testing.T) {
 				return nil
 			},
 		}
-		require.NoError(t, cmd.Run(t.Context(), []string{"erigon", genesisFileFlag(t, dirs, g), "--externalcl",
-			"--commitment.plainValues=false", "--" + utils.SnapChainTomlURLFlag.Name + "=" + sources.url + "/manifest.toml"}))
+		require.NoError(t, cmd.Run(t.Context(), []string{
+			"erigon", genesisFileFlag(t, dirs, g), "--externalcl",
+			"--commitment.plainValues=false", "--" + utils.SnapChainTomlURLFlag.Name + "=" + sources.url + "/manifest.toml",
+		}))
 		require.NotNil(t, dl)
 		require.False(t, cfg.Snapshot.NoDownloader)
 		require.Empty(t, cfg.Snapshot.DownloaderAddr)
@@ -2221,10 +2223,10 @@ func TestCustomFirstStartPersistsCommitmentRefs(t *testing.T) {
 		require.Eventually(t, reader.Snapshots().DownloadReady, 10*time.Second, 10*time.Millisecond)
 		_, pattern := http.DefaultServeMux.Handler(httptest.NewRequestWithContext(t.Context(), http.MethodGet, downloader.TorrentClientStatusPath, nil))
 		t.Logf("local downloader=%t, manifest requests=%d", pattern != "", sources.manifests.Load())
-		if _, err := os.Stat(path); os.IsNotExist(err) {
+		if _, statErr := os.Stat(path); os.IsNotExist(statErr) {
 			t.Fatal("after snapshot stage: erigondb.toml absent, want references_in_commitment_branches=true")
 		} else {
-			require.NoError(t, err)
+			require.NoError(t, statErr)
 		}
 		settings, err := state.ResolveErigonDBSettings(dirs, log.New(), false)
 		require.NoError(t, err)

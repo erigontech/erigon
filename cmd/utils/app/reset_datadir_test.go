@@ -369,7 +369,6 @@ func TestResetRejectsCustomGenesis(t *testing.T) {
 		{"wrong_stored_name", "mainnet", "mainnet", chainspec.Sepolia.GenesisHash},
 		{"flag_matches_hash_only", "mainnet", "sepolia", chainspec.Sepolia.GenesisHash},
 		{"wrong_name_implicit", "sepolia", "", chainspec.Mainnet.GenesisHash},
-		{"empty_name", "", "sepolia", chainspec.Sepolia.GenesisHash},
 		{"dev", "dev", "dev", chainspec.Mainnet.GenesisHash},
 		{"missing_config", "", "mainnet", chainspec.Mainnet.GenesisHash},
 	} {
@@ -444,6 +443,10 @@ func TestResetAcceptsMatchingChain(t *testing.T) {
 			requireResetByChain(t, dirs, spec.Name, spec.Name)
 		})
 	}
+	resetCase(t, "empty_name", func(t *testing.T, dirs datadir.Dirs) {
+		writeResetIdentity(t, dirs, "", chainspec.Sepolia.GenesisHash)
+		requireResetByChain(t, dirs, "sepolia", "sepolia")
+	})
 }
 
 func TestResetEmptyDatadirRequiresChain(t *testing.T) {
