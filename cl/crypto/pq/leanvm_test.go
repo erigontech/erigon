@@ -255,7 +255,7 @@ func TestAggregateVerify(t *testing.T) {
 	require.Error(t, AggregateVerify(claims, tampered))
 
 	differentClaims := slices.Clone(claims)
-	differentClaims[0].Message[0]++
+	differentClaims[0].Message[MessageSize-1]++
 	require.Error(t, AggregateVerify(differentClaims, proof))
 
 	t.Run("changed public key", func(t *testing.T) {
