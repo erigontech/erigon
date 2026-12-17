@@ -1195,8 +1195,20 @@ func TestGloasProposalBuildRejectsParent(t *testing.T) {
 	f.handler.epbsPool = pool.NewEpbsPool()
 	f.handler.epbsPool.StoreHighestBid(pool.HighestBidKey{Slot: slot, ParentBlockHash: f.seedHash, ParentBlockRoot: f.parentRoot}, bid)
 
-	requireRejected := func(t *testing.T, store *forkchoice.ForkChoiceStore, reply error, want execution_client.PayloadStatus) {
-		t.Helper()
+	// The receiving node has the beacon block but no verdict on its execution parent.
+	store, _ := initGloasIntegrationStore(t, f.handler, f.anchor, f.engine)
+	store.OnTick(utils.SecondsToMilliseconds(f.anchor.GenesisTime() + f.parentSlot*f.handler.beaconChainCfg.SecondsPerSlot))
+	require.NoError(t, store.OnBlock(t.Context(), f.parentBlock, true, false, false))
+	_, known := store.GetRecentExecutionPayloadStatus(f.seedHash)
+	require.False(t, known)
+	head, _, err := store.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, cltypes.PayloadStatusEmpty, head.PayloadStatus)
+	require.Equal(t, f.seedHash, store.GetHeadExecutionHash(head))
+	require.False(t, store.IsNodeOptimistic(head))
+
+	// A retry without a verdict must still rule out the rejected parent.
+	for _, reply := range []error{execution_client.ErrInvalidEnvelope, execution_client.ErrForkChoiceUpdateNoPayloadID} {
 		f.engine.forkChoiceErr = reply
 		before := len(f.engine.forkChoiceHeads)
 		options := &gloasBlockProductionOptions{builderConfig: &cltypes.BuilderConfig{BuilderBoostFactor: 100}}
@@ -1209,47 +1221,21 @@ func TestGloasProposalBuildRejectsParent(t *testing.T) {
 		require.Equal(t, []common.Hash{f.seedHash}, f.engine.forkChoiceHeads[before:])
 		status, known := store.GetRecentExecutionPayloadStatus(f.seedHash)
 		require.True(t, known)
-		require.Equal(t, want, status)
+		require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
 	}
-	t.Run("validated during the local build", func(t *testing.T) {
-		status, known := f.store.GetRecentExecutionPayloadStatus(f.seedHash)
-		require.True(t, known)
-		require.EqualValues(t, execution_client.PayloadStatusValidated, status)
-		requireRejected(t, f.store, execution_client.ErrInvalidEnvelope, execution_client.PayloadStatusValidated)
-	})
-	t.Run("untracked on a receiving node", func(t *testing.T) {
-		store, _ := initGloasIntegrationStore(t, f.handler, f.anchor, f.engine)
-		store.OnTick(utils.SecondsToMilliseconds(f.anchor.GenesisTime() + f.parentSlot*f.handler.beaconChainCfg.SecondsPerSlot))
-		require.NoError(t, store.OnBlock(t.Context(), f.parentBlock, true, false, false))
-		_, known := store.GetRecentExecutionPayloadStatus(f.seedHash)
-		require.False(t, known)
-		head, _, err := store.GetHeadNode()
-		require.NoError(t, err)
-		require.Equal(t, cltypes.PayloadStatusEmpty, head.PayloadStatus)
-		require.Equal(t, f.seedHash, store.GetHeadExecutionHash(head))
-		require.False(t, store.IsNodeOptimistic(head))
-		requireRejected(t, store, execution_client.ErrInvalidEnvelope, execution_client.PayloadStatusInvalidated)
-		requireRejected(t, store, execution_client.ErrForkChoiceUpdateNoPayloadID, execution_client.PayloadStatusInvalidated)
-	})
 }
 
 func TestPublicationAppliesGloasHeadVerdict(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		previouslyValid bool
-		rejected        bool
-		want            execution_client.PayloadStatus
+		name string
+		want execution_client.PayloadStatus
 	}{
 		{name: "valid", want: execution_client.PayloadStatusValidated},
-		{name: "invalid", rejected: true, want: execution_client.PayloadStatusInvalidated},
-		{name: "invalid after valid", previouslyValid: true, rejected: true, want: execution_client.PayloadStatusValidated},
+		{name: "invalid", want: execution_client.PayloadStatusInvalidated},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newGloasFixtureWithOptimisticParent(t)
-			if tc.previouslyValid {
-				f.store.RecordGloasPayloadResult(f.parentRoot, f.parentPayload.Payload, execution_client.PayloadStatusValidated, nil)
-			}
-			if tc.rejected {
+			if tc.want == execution_client.PayloadStatusInvalidated {
 				f.engine.forkChoiceErr = &execution_client.InvalidPayloadError{LatestValidHash: f.seedHash}
 			}
 			before := len(f.engine.forkChoiceHeads)

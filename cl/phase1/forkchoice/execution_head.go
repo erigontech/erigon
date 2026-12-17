@@ -57,8 +57,7 @@ func (f *ForkChoiceStore) GetHeadExecutionHash(head ForkChoiceNode) common.Hash 
 
 // ApplyGloasHeadVerdict applies the EL reply to the execution hash sent in forkchoiceUpdated.
 // For an EMPTY or PENDING head with a bid, this is the bid's ParentBlockHash.
-// Callers must discard this head update if the engine rejects it or the hash is already invalid.
-// A conflicting engine reply leaves the stored verdict in place.
+// A reply without a verdict leaves any earlier rejection in effect.
 func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, engineReportedValid bool, err error) (discardHead bool) {
 	invalid, rejectedWithHash := errors.AsType[*execution_client.InvalidPayloadError](err)
 	if !engineReportedValid && !rejectedWithHash && !errors.Is(err, execution_client.ErrInvalidEnvelope) {
@@ -66,33 +65,15 @@ func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, engineReported
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	knownInvalid := f.executionHashMarkedInvalid(hash)
 	if engineReportedValid {
-		if knownInvalid {
-			log.Error("[Caplin] Execution layer confirmed a rejected fork choice head", "executionHash", hash)
-			return true
-		}
-		f.validateExecutionHeadLocked(hash)
+		untracked := f.validateOptimisticAncestorsLocked(hash)
+		f.validateInlineAncestorsLocked(hash, untracked)
 		return false
 	}
 
-	var verified map[common.Hash]bool
-	if !knownInvalid || rejectedWithHash {
-		verified = f.verifiedPayloadsLocked(hash)
-	}
-	if !knownInvalid && verified[hash] {
-		log.Error("[Caplin] Execution layer rejected a validated fork choice head", "executionHash", hash, "err", err)
-		f.validateExecutionHeadLocked(hash)
-		return true
-	}
 	log.Warn("[Caplin] Execution layer rejected fork choice head", "executionHash", hash, "err", err)
-	f.invalidateGloasPayloadLocked(hash, common.Hash{}, invalid, verified)
+	f.invalidateGloasPayloadLocked(hash, common.Hash{}, invalid)
 	return true
-}
-
-func (f *ForkChoiceStore) validateExecutionHeadLocked(hash common.Hash) {
-	untracked := f.validateOptimisticAncestorsLocked(hash)
-	f.validateInlineAncestorsLocked(hash, untracked)
 }
 
 func (f *ForkChoiceStore) validateInlineAncestorsLocked(head, untracked common.Hash) {
@@ -100,7 +81,7 @@ func (f *ForkChoiceStore) validateInlineAncestorsLocked(head, untracked common.H
 		return
 	}
 	inline := f.retainedInlinePayloadsLocked()
-	for !f.executionHashMarkedInvalid(untracked) {
+	for {
 		var parent *common.Hash
 		for root, payload := range inline[untracked].verifiedCopies {
 			// A late SYNCING reply from newPayload must see the verdict on this root.
@@ -125,35 +106,6 @@ func (f *ForkChoiceStore) cachedValidPayload(hash common.Hash) bool {
 	}
 	status, _ := f.executionPayloadStatus.Get(hash)
 	return status == execution_client.PayloadStatusValidated
-}
-
-// After cache eviction another root can still carry a verified copy of the
-// head or an ancestor. Inline ancestors can be absent from optimisticPayloads.
-func (f *ForkChoiceStore) verifiedPayloadsLocked(head common.Hash) map[common.Hash]bool {
-	if f.cachedValidPayload(head) {
-		return map[common.Hash]bool{head: true}
-	}
-	if f.forkGraph == nil {
-		return nil
-	}
-	verified := make(map[common.Hash]bool)
-	for root, block := range f.forkGraph.RangeRetainedBlocks {
-		var hash common.Hash
-		if bid := block.Body.SignedExecutionPayloadBid; bid != nil && bid.Message != nil {
-			hash = bid.Message.BlockHash
-			if _, optimistic := f.optimisticPayloads.Load(hash); !optimistic && hash != head {
-				continue
-			}
-		} else if payload := block.Body.ExecutionPayload; payload != nil {
-			hash = payload.BlockHash
-		} else {
-			continue
-		}
-		if valid, _ := f.forkGraph.PayloadAccepted(root); valid {
-			verified[hash] = true
-		}
-	}
-	return verified
 }
 
 // LockExecutionHead orders the head's execution hash resolution and FCU, head-state installs, and publication's attestation data caching.

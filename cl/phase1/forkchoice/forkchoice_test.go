@@ -2796,7 +2796,7 @@ func TestGloasHeadVerdictVerifiesEachInlineCopy(t *testing.T) {
 
 func TestGloasHeadVerdictExcludesUntrackedInlineBranch(t *testing.T) {
 	validHash := common.Hash{10}
-	for _, name := range []string{"parent", "child", "malformed child", "verified copy of parent"} {
+	for _, name := range []string{"parent", "child", "malformed child"} {
 		t.Run(name, func(t *testing.T) {
 			v := newForkBoundaryTree(t)
 			justified := v.justified.Root
@@ -2804,12 +2804,6 @@ func TestGloasHeadVerdictExcludesUntrackedInlineBranch(t *testing.T) {
 			v.addForkBoundaryBlock(justified, common.Hash{}, 32, &cltypes.Eth1Block{BlockHash: validHash})
 			parent := v.addInlinePayload(t, parentRoot, justified, 40, validHash, false)
 			child := v.addInlinePayload(t, childRoot, parentRoot, 63, parent.BlockHash, name == "malformed child")
-			if name == "verified copy of parent" {
-				otherRoot := common.Hash{1}
-				other := v.addInlinePayload(t, otherRoot, justified, 40, validHash, false)
-				require.Equal(t, parent.BlockHash, other.BlockHash)
-				v.graph.acceptedPayloads[otherRoot] = true
-			}
 			v.addForkBoundaryBlock(tip, childRoot, 65, &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: child.BlockHash})
 			v.addForkBoundaryBlock(sibling, justified, 66, &cltypes.Eth1Block{BlockHash: common.Hash{14}, ParentHash: validHash})
 			v.store.setLatestMessage(0, LatestMessage{Slot: 65, Root: tip})
@@ -2825,7 +2819,7 @@ func TestGloasHeadVerdictExcludesUntrackedInlineBranch(t *testing.T) {
 			head, _, err = v.store.GetHeadNode()
 			require.NoError(t, err)
 			require.Equal(t, sibling, head.Root)
-			wantParentInvalid := name == "parent" || name == "child"
+			wantParentInvalid := name != "malformed child"
 			require.Equal(t, wantParentInvalid, v.store.IsBlockInvalid(parentRoot))
 			require.Equal(t, wantParentInvalid, v.store.executionHashMarkedInvalid(parent.BlockHash))
 			require.True(t, v.store.IsBlockInvalid(childRoot))

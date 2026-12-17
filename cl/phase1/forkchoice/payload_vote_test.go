@@ -1457,7 +1457,6 @@ func TestGloasHeadVerdictValidatesUntrackedHash(t *testing.T) {
 	status, found := store.GetRecentExecutionPayloadStatus(payload.BlockHash)
 	require.True(t, found)
 	require.EqualValues(t, execution_client.PayloadStatusValidated, status)
-	require.True(t, store.ApplyGloasHeadVerdict(payload.BlockHash, false, execution_client.ErrInvalidEnvelope))
 
 	graph.addBlock(root, payload)
 	status, retained := store.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusNotValidated, nil)
@@ -1491,44 +1490,6 @@ func TestGloasHeadVerdictSurvivesHashCacheEviction(t *testing.T) {
 	require.False(t, store.IsNodeOptimistic(head))
 	require.EqualValues(t, execution_client.PayloadStatusValidated, status)
 	require.True(t, store.IsPayloadVerified(otherRoot))
-}
-
-func TestGloasHeadVerdictPreservesValidatedPayload(t *testing.T) {
-	for _, name := range []string{"head", "ancestor"} {
-		t.Run(name, func(t *testing.T) {
-			store := newGloasPayloadTestStore(t)
-			graph := newOptimisticTestGraph(store)
-			root := common.Hash{1}
-			payload := &cltypes.Eth1Block{SlotNumber: 10, BlockHash: common.Hash{12}, ParentHash: common.Hash{11}}
-			graph.addBlock(root, payload)
-			store.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusValidated, nil)
-
-			store.executionPayloadStatus.Purge()
-			store.verifiedExecutionPayloadHashes.Purge()
-			store.payloadStatusByRoot.Purge()
-			otherRoot := common.Hash{2}
-			graph.addBlock(otherRoot, payload)
-			store.RecordGloasPayloadResult(otherRoot, payload, execution_client.PayloadStatusNotValidated, nil)
-
-			if name == "ancestor" {
-				childRoot := common.Hash{3}
-				child := &cltypes.Eth1Block{SlotNumber: 11, BlockHash: common.Hash{13}, ParentHash: payload.BlockHash}
-				graph.addBlock(childRoot, child).Block.ParentRoot = otherRoot
-				store.RecordGloasPayloadResult(childRoot, child, execution_client.PayloadStatusNotValidated, nil)
-				verdict := &execution_client.InvalidPayloadError{LatestValidHash: payload.ParentHash}
-				require.True(t, store.ApplyGloasHeadVerdict(child.BlockHash, false, verdict))
-				require.True(t, store.executionHashMarkedInvalid(child.BlockHash))
-			} else {
-				require.True(t, store.ApplyGloasHeadVerdict(payload.BlockHash, false, execution_client.ErrInvalidEnvelope))
-			}
-			require.True(t, store.IsPayloadVerified(root))
-			require.True(t, store.IsPayloadVerified(otherRoot))
-			status, found := store.GetRecentExecutionPayloadStatus(payload.BlockHash)
-			require.True(t, found)
-			require.EqualValues(t, execution_client.PayloadStatusValidated, status)
-			require.False(t, store.executionHashMarkedInvalid(payload.BlockHash))
-		})
-	}
 }
 
 func TestGloasHeadRejectionWithoutParentLinkInvalidatesOptimisticChild(t *testing.T) {

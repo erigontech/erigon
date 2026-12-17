@@ -738,7 +738,7 @@ func (f *ForkChoiceStore) applyGloasPayloadStatusLocked(root common.Hash, payloa
 		f.validatePayloadAndAncestorsLocked(payload)
 	case execution_client.PayloadStatusInvalidated:
 		invalid, _ := errors.AsType[*execution_client.InvalidPayloadError](validationErr)
-		f.invalidateGloasPayloadLocked(payload.BlockHash, payload.ParentHash, invalid, nil)
+		f.invalidateGloasPayloadLocked(payload.BlockHash, payload.ParentHash, invalid)
 	}
 	return effective, true
 }
@@ -879,7 +879,7 @@ func (f *ForkChoiceStore) retainedInlinePayloadsLocked() map[common.Hash]*retain
 	return inline
 }
 
-func (f *ForkChoiceStore) invalidateGloasPayloadLocked(hash, parentHash common.Hash, invalid *execution_client.InvalidPayloadError, verified map[common.Hash]bool) {
+func (f *ForkChoiceStore) invalidateGloasPayloadLocked(hash, parentHash common.Hash, invalid *execution_client.InvalidPayloadError) {
 	inline := f.retainedInlinePayloadsLocked()
 	if parentHash == (common.Hash{}) {
 		parentHash, _ = f.invalidationParentLocked(hash, inline[hash])
@@ -894,13 +894,6 @@ func (f *ForkChoiceStore) invalidateGloasPayloadLocked(hash, parentHash common.H
 	if invalid != nil {
 		visited := make(map[common.Hash]bool)
 		for parent := parentHash; parent != invalid.LatestValidHash; {
-			if verified[parent] && !f.executionHashMarkedInvalid(parent) {
-				// The reported boundary conflicts with a verified payload.
-				// Keep that verdict and apply the rejection only to the head and its descendants.
-				f.validateExecutionHeadLocked(parent)
-				invalidHashes = invalidHashes[:1]
-				break
-			}
 			next, known := f.invalidationParentLocked(parent, inline[parent])
 			if parent == (common.Hash{}) || visited[parent] || !known {
 				invalidHashes = invalidHashes[:1]
