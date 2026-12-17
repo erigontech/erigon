@@ -312,9 +312,9 @@ def run(enclave):
                     return f"receipt for {tx_hash} differs from {source_name} block receipts at {number}[{index}]"
 
         if missing_receipts:
-            # A missing receipt is valid unless the transaction was mined again on A.
-            # Scan only up to the witness head recorded before the queries. A later
-            # block could include the transaction after its receipt lookup.
+            # Check for re-inclusion on the witness. A peer may have switched
+            # forks since the nodes agreed. Stop at the recorded head because
+            # a later block could include the transaction after the receipt lookup.
             block_count = witness_head - common_height
             if block_count > MAX_RECEIPT_SCAN_BLOCKS:
                 raise AssertionError(
@@ -323,8 +323,7 @@ def run(enclave):
                 )
             for offset in range(block_count):
                 number = common_height + 1 + offset
-                source = branch_a_node if number <= agreed_height else witness
-                canonical = block(source, hex(number))
+                canonical = block(witness, hex(number))
                 for tx_hash in canonical["transactions"]:
                     if tx_hash in missing_receipts:
                         return f"missing receipt for {tx_hash} in canonical block {number}"

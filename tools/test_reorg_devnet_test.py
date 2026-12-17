@@ -383,6 +383,36 @@ class ReorgRecoveryTests(unittest.TestCase):
         with patch.object(reorg, "rpc", change_tip):
             self.run_recovery(remined_height=110)
 
+    def test_missing_receipt_during_reference_peer_reorg(self):
+        beyond_witness_head = 200
+
+        def simulate(remined_height):
+            rpc = reorg.rpc
+            witness_url = None
+
+            def change_peer(url, method, *params):
+                nonlocal witness_url
+                result = rpc(url, method, *params)
+                if method == "eth_getTransactionReceipt":
+                    witness_url = url
+                # The nodes agreed at 108, then the peer replaced that block
+                # while the witness was answering receipt queries.
+                if witness_url and method == "eth_getBlockByNumber" and params[0] == hex(108):
+                    if url != witness_url:
+                        result = dict(result, hash="other-108", transactions=[f"tx-A-{beyond_witness_head}-1"])
+                    witness_url = None
+                return result
+
+            with patch.object(reorg, "rpc", change_peer):
+                self.run_recovery(remined_height=remined_height,
+                                  witness_overrides={"eth_getTransactionReceipt": lambda row: None})
+
+        with self.subTest("mined only on the peer"):
+            simulate(beyond_witness_head)
+        error = "missing receipt for tx-A-108-1 in canonical block 108"
+        with self.subTest("mined only on the witness"), self.assertRaisesRegex(AssertionError, error):
+            simulate(108)
+
     def test_witness_may_have_a_different_tip_before_restart(self):
         self.run_recovery(remined_height=110, witness_overrides={
             "eth_getBlockByNumber": empty_tip,
