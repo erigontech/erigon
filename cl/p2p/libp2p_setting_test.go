@@ -73,7 +73,7 @@ func sendRawRPC(t *testing.T, rpc []byte) bool {
 		_, _ = io.Copy(io.Discard, s)
 	})
 
-	manager, _ := newTestManager(t, "mainnet")
+	manager := newTestManager(t, "mainnet")
 	beaconConfig := manager.cfg.BeaconConfig
 	tracer := &rpcReceiveTracer{received: make(chan struct{}, 1)}
 	opts, err := manager.pubsubOptions(beaconConfig)
@@ -154,7 +154,7 @@ func TestGossipSubscriptionFilter(t *testing.T) {
 	t.Parallel()
 	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName("mainnet")
 	require.NoError(t, err)
-	filter := gossipSubscriptionFilter([]string{"4a26c58b"}, gossipTopicNames(networkConfig, beaconConfig))
+	filter := gossipSubscriptionFilter(map[string]clparams.StateVersion{"4a26c58b": clparams.FuluVersion}, gossipTopicNames(networkConfig, beaconConfig))
 	require.True(t, filter.CanSubscribe("/eth2/4a26c58b/beacon_block/ssz_snappy"))
 	require.True(t, filter.CanSubscribe("/eth2/4a26c58b/data_column_sidecar_127/ssz_snappy"))
 	require.True(t, filter.CanSubscribe("/eth2/4a26c58b/beacon_attestation_63/ssz_snappy"))
@@ -176,13 +176,10 @@ func TestGossipSubscriptionFilter(t *testing.T) {
 	require.ErrorIs(t, err, pubsub.ErrTooManySubscriptions)
 }
 
-func newTestManager(t *testing.T, network string) (*p2pManager, []string) {
+func newTestManager(t *testing.T, network string) *p2pManager {
 	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName(network)
 	require.NoError(t, err)
-	manager := &p2pManager{cfg: &P2PConfig{NetworkConfig: networkConfig, BeaconConfig: beaconConfig}, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig)}
-	digests, err := manager.scheduledForkDigests(beaconConfig)
-	require.NoError(t, err)
-	return manager, digests
+	return &p2pManager{cfg: &P2PConfig{NetworkConfig: networkConfig, BeaconConfig: beaconConfig}, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig)}
 }
 
 func newTestGossipSub(t *testing.T, network string) *pubsub.PubSub {
@@ -190,7 +187,7 @@ func newTestGossipSub(t *testing.T, network string) *pubsub.PubSub {
 	t.Cleanup(func() { require.NoError(t, mn.Close()) })
 	host, err := mn.GenPeer()
 	require.NoError(t, err)
-	manager, _ := newTestManager(t, network)
+	manager := newTestManager(t, network)
 	beaconConfig := manager.cfg.BeaconConfig
 	psOpts, err := manager.pubsubOptions(beaconConfig)
 	require.NoError(t, err)
@@ -203,6 +200,31 @@ func TestPubsubOptionsRefuseNonGossipTopics(t *testing.T) {
 	t.Parallel()
 	_, err := newTestGossipSub(t, "mainnet").Join("/junk/topic")
 	require.ErrorContains(t, err, "subscription filter")
+}
+
+func TestPubsubSyncAndLightClientTopics(t *testing.T) {
+	ps := newTestGossipSub(t, "mainnet")
+	_, cfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+	for _, epoch := range []uint64{0, cfg.AltairForkEpoch} {
+		digest, err := clock.ComputeForkDigest(epoch)
+		require.NoError(t, err)
+		for _, name := range []string{
+			gossip.TopicNameSyncCommittee(0),
+			gossip.TopicNameSyncCommitteeContributionAndProof,
+			gossip.TopicNameLightClientFinalityUpdate,
+			gossip.TopicNameLightClientOptimisticUpdate,
+		} {
+			t.Run(cfg.GetCurrentStateVersion(epoch).String()+"/"+name, func(t *testing.T) {
+				_, err := ps.Join("/eth2/" + hex.EncodeToString(digest[:]) + "/" + name + "/" + gossip.SSZSnappyCodec)
+				if epoch == 0 {
+					require.ErrorContains(t, err, "subscription filter")
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
 }
 
 func TestGossipMessageHasPriority(t *testing.T) {
@@ -249,10 +271,13 @@ func TestPubsubOptionsSendAttestationAheadOfQueuedColumns(t *testing.T) {
 	inbound := make(chan network.Stream, 1)
 	remote.SetStreamHandler(pubsub.GossipSubID_v11, func(s network.Stream) { inbound <- s })
 
-	manager, digests := newTestManager(t, "mainnet")
+	manager := newTestManager(t, "mainnet")
 	networkConfig, beaconConfig := manager.cfg.NetworkConfig, manager.cfg.BeaconConfig
-	columnTopic := "/eth2/" + digests[0] + "/" + gossip.TopicNameDataColumnSidecar(0) + "/" + gossip.SSZSnappyCodec
-	attestationTopic := "/eth2/" + digests[0] + "/" + gossip.TopicNameBeaconAttestation(0) + "/" + gossip.SSZSnappyCodec
+	digest, err := manager.ethClock.ComputeForkDigest(beaconConfig.FuluForkEpoch)
+	require.NoError(t, err)
+	prefix := "/eth2/" + hex.EncodeToString(digest[:]) + "/"
+	columnTopic := prefix + gossip.TopicNameDataColumnSidecar(0) + "/" + gossip.SSZSnappyCodec
+	attestationTopic := prefix + gossip.TopicNameBeaconAttestation(0) + "/" + gossip.SSZSnappyCodec
 	attestationQueued := make(chan struct{}, 1)
 	psOpts, err := manager.pubsubOptions(beaconConfig)
 	require.NoError(t, err)
@@ -371,12 +396,14 @@ func TestSeenMessagesTTLIsTwoEpochs(t *testing.T) {
 
 func TestPubsubHelloSubscriptionsFitPeerLimits(t *testing.T) {
 	t.Parallel()
-	manager, digests := newTestManager(t, "mainnet")
+	manager := newTestManager(t, "mainnet")
 	networkConfig, beaconConfig := manager.cfg.NetworkConfig, manager.cfg.BeaconConfig
 	var topics []string
-	for _, digest := range digests[:2] {
+	for _, epoch := range []uint64{beaconConfig.ElectraForkEpoch, beaconConfig.FuluForkEpoch} {
+		digest, err := manager.ethClock.ComputeForkDigest(epoch)
+		require.NoError(t, err)
 		for _, name := range gossipTopicNames(networkConfig, beaconConfig) {
-			topics = append(topics, "/eth2/"+digest+"/"+name+"/"+gossip.SSZSnappyCodec)
+			topics = append(topics, "/eth2/"+hex.EncodeToString(digest[:])+"/"+name+"/"+gossip.SSZSnappyCodec)
 		}
 	}
 	require.Len(t, topics, 436)
