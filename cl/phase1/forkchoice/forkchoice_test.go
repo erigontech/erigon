@@ -2796,16 +2796,28 @@ func TestGloasHeadVerdictVerifiesEachInlineCopy(t *testing.T) {
 			if tc.lateCopy {
 				require.False(t, f.ApplyGloasHeadVerdict(payload.BlockHash, true, nil))
 				require.True(t, v.graph.acceptedPayloads[first])
+				tip := common.Hash{4}
+				v.addForkBoundaryBlock(tip, first, 65, &cltypes.Eth1Block{ParentHash: payload.BlockHash})
+				f.setLatestMessage(0, LatestMessage{Slot: 65, Root: tip})
+				head, _, err := f.GetHeadNode()
+				require.NoError(t, err)
+				require.Equal(t, ForkChoiceNode{Root: tip, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+				require.Equal(t, payload.BlockHash, f.GetHeadExecutionHash(head))
+				require.False(t, f.IsHeadOptimistic())
+
+				// Read the published head while forward sync checks the second copy.
+				v.graph.onGetBlock = func() {
+					v.graph.onGetBlock = nil
+					require.False(t, readOptimismDuringImport(t, f, f.IsHeadOptimistic))
+				}
 			}
 			other := v.addInlinePayload(t, second, justified, 63, validHash, false)
 			require.Equal(t, payload.BlockHash, other.BlockHash)
 			v.addForkBoundaryBlock(mismatch, justified, 63, &cltypes.Eth1Block{BlockHash: payload.BlockHash, ParentHash: common.Hash{99}})
 			if tc.lateCopy {
-				tip := common.Hash{4}
-				v.addForkBoundaryBlock(tip, second, 65, &cltypes.Eth1Block{ParentHash: payload.BlockHash})
-				head := ForkChoiceNode{Root: tip, PayloadStatus: cltypes.PayloadStatusEmpty}
-				require.Equal(t, payload.BlockHash, f.GetHeadExecutionHash(head))
-				require.False(t, f.IsNodeOptimistic(head), "a new copy cannot undo validation of the execution hash")
+				require.Nil(t, v.graph.onGetBlock, "the head must be read during import")
+				require.True(t, v.graph.acceptedPayloads[second])
+				require.False(t, f.IsHeadOptimistic(), "a new copy cannot undo validation of the execution hash")
 			}
 
 			if tc.optimistic {

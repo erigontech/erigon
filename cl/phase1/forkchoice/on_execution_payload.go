@@ -777,9 +777,15 @@ func (f *ForkChoiceStore) trackInlinePayloadLocked(root common.Hash, payload *cl
 		f.markPayloadStatusLocked(root, payload.BlockHash, execution_client.PayloadStatusInvalidated)
 		return
 	}
-	f.trackOptimisticPayloadLocked(root, payload, uncheckedInline)
-	if f.payloadValidatedLocked(root, payload.BlockHash) {
-		f.validateOptimisticAncestorsLocked(payload.BlockHash)
+	if !f.payloadValidatedLocked(root, payload.BlockHash) {
+		f.trackOptimisticPayloadLocked(root, payload, uncheckedInline)
+		return
+	}
+	// Head readers can see optimisticPayloads during import. A late copy must
+	// never make a confirmed execution hash look optimistic again.
+	if verified := f.verifiedInlinePayload(root, payload.BlockHash); verified != nil {
+		f.markPayloadStatusIfRetainedLocked(root, verified.BlockHash, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
+		f.validateOptimisticPayloadChainLocked(verified)
 	}
 }
 
@@ -811,20 +817,26 @@ func (f *ForkChoiceStore) validateOptimisticAncestorsLocked(hash common.Hash) {
 
 // Different beacon blocks can claim the same execution hash. Check each
 // forward-synced copy before using its parent or applying a VALID verdict.
+func (f *ForkChoiceStore) verifiedInlinePayload(root, hash common.Hash) *cltypes.Eth1Block {
+	block, ok := f.forkGraph.GetBlock(root)
+	if !ok || block.Block.Body.ExecutionPayload.BlockHash != hash {
+		return nil
+	}
+	if verifyInlinePayloadHash(block.Block, block.Block.Body.GetExecutionRequestsList()) != nil {
+		return nil
+	}
+	return block.Block.Body.ExecutionPayload
+}
+
 func (f *ForkChoiceStore) verifyInlineCopiesLocked(hash common.Hash, link *optimisticPayload) {
 	for root, source := range link.roots {
 		if source != uncheckedInline {
 			continue
 		}
-		block, ok := f.forkGraph.GetBlock(root)
-		if !ok || block.Block.Body.ExecutionPayload.BlockHash != hash {
-			continue
+		if payload := f.verifiedInlinePayload(root, hash); payload != nil {
+			link.parentHash = new(payload.ParentHash)
+			link.roots[root] = payloadInBeaconBlock
 		}
-		if verifyInlinePayloadHash(block.Block, block.Block.Body.GetExecutionRequestsList()) != nil {
-			continue
-		}
-		link.parentHash = new(block.Block.Body.ExecutionPayload.ParentHash)
-		link.roots[root] = payloadInBeaconBlock
 	}
 }
 
