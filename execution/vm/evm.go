@@ -1037,8 +1037,9 @@ func (evm *EVM) callTraceDepth(depth int) int {
 func (evm *EVM) enterFrame(traced bool, depth int, typ OpCode, from, to accounts.Address, precompile bool, input []byte, startGas mdgas.MdGas, value uint256.Int, code []byte) {
 	evm.TraceFrame(from, to)
 	if traced {
-		// EIP-8141 also emits synthetic entries with nil code. A real call can resolve to empty code.
-		if evm.FrameContext != nil && depth == 0 && !precompile && code == nil {
+		// Synthetic entries for failed call setup and skipped frames use nil code.
+		// A real call can resolve to empty code, so give tracers a non-nil slice.
+		if depth == 0 && !precompile && code == nil && (typ == CALL || typ == STATICCALL) {
 			code = []byte{}
 		}
 		evm.captureBegin(depth, typ, from, to, precompile, input, startGas, value, code)

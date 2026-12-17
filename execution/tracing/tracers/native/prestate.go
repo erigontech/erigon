@@ -184,8 +184,8 @@ func (t *prestateTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasU
 // between transaction start and call entry.
 func (t *prestateTracer) OnEnterV2(depth int, typ byte, _ accounts.Address, to accounts.Address, precompile bool, _ []byte, _ mdgas.MdGas, _ uint256.Int, code []byte) {
 	setCodeCall := t.txType == types.SetCodeTxType && depth == 0
-	frameCall := t.txType == types.FrameTxType && depth == 1 && code != nil
-	if (!setCodeCall && !frameCall) || precompile || t.interrupt.Load() {
+	frameCall := t.txType == types.FrameTxType && depth == 1
+	if (!setCodeCall && !frameCall) || precompile || code == nil || t.interrupt.Load() {
 		return
 	}
 	if vm.OpCode(typ) == vm.CALL || vm.OpCode(typ) == vm.STATICCALL {
