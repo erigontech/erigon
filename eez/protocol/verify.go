@@ -337,7 +337,10 @@ func verifyCall(destination, source *chainState, call CrossChainCall, success bo
 		next    int
 		facts   factsCheckpoint
 	}
-	failed := saved{rolling: destination.rolling, next: destination.next, facts: f.checkpoint()}
+	var failed saved
+	if !success {
+		failed = saved{rolling: destination.rolling, next: destination.next, facts: f.checkpoint()}
+	}
 	slot := source.slot()
 	var scopes []saved
 	for {

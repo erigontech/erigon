@@ -108,7 +108,7 @@ func netToL2(f *facts) *big.Int { return new(big.Int).Sub(&f.toL2, &f.toL1) }
 
 func callHash(t *testing.T, a *da.SemanticAction) common.Hash {
 	t.Helper()
-	h, err := destinationCallHash(a)
+	h, err := actionHash(a)
 	require.NoError(t, err)
 	return h
 }

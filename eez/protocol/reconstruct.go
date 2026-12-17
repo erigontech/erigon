@@ -193,7 +193,7 @@ func (r *RollupXReconstruction) add(tx *da.SemanticTx, inbound *bool, chainID ui
 		return failMaterialize("%d applying roots for %d deliveries", len(applying), len(deliveries))
 	}
 	for k, i := range applying {
-		h, err := destinationCallHash(&tx.Actions[i])
+		h, err := actionHash(&tx.Actions[i])
 		if err != nil {
 			return err
 		}

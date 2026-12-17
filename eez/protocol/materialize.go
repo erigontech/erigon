@@ -150,11 +150,12 @@ func ensureMaterializable(calls []da.SemanticAction) error {
 	return nil
 }
 
-// callForest is the preorder of a transaction's calls: each call's
-// children, the end of each subtree, and the revert regions starting at each
-// call, outermost first.
+// callForest is the preorder of a transaction's calls: each call's hash
+// and children, the end of each subtree, and the revert regions starting at
+// each call, outermost first.
 type callForest struct {
 	roots       []int
+	hashes      []common.Hash
 	children    [][]int
 	subtreeEnds []int
 	regions     map[int][]revertRegion
@@ -172,10 +173,15 @@ func newCallForest(calls []da.SemanticAction, entryRollupID uint64) (*callForest
 	if err := ensureMaterializable(calls); err != nil {
 		return nil, err
 	}
-	f := &callForest{children: make([][]int, len(calls)), regions: map[int][]revertRegion{}}
+	f := &callForest{hashes: make([]common.Hash, len(calls)), children: make([][]int, len(calls)), regions: map[int][]revertRegion{}}
 	depths := make([]int, len(calls))
 	for i := range calls {
 		c := &calls[i]
+		h, err := actionHash(c)
+		if err != nil {
+			return nil, err
+		}
+		f.hashes[i] = h
 		if c.Parent < 0 {
 			if c.SourceRollupID != entryRollupID {
 				return nil, failMaterialize("root call %d originates on %d, not %d", i, c.SourceRollupID, entryRollupID)
@@ -265,6 +271,7 @@ func materializeBatchesWithVersion(calls []da.SemanticAction, entryRollupID uint
 	m := &materializer{
 		reuseStatic:  version == da.SpanVersionV1,
 		calls:        calls,
+		hashes:       f.hashes,
 		children:     f.children,
 		subtreeEnds:  f.subtreeEnds,
 		regions:      f.regions,
@@ -291,11 +298,7 @@ func materializeBatchesWithVersion(calls []da.SemanticAction, entryRollupID uint
 				}
 				continue
 			}
-			h, err := sourceCallHash(c)
-			if err != nil {
-				return nil, err
-			}
-			m.openEntry(entryRollupID, h, c.TargetRollupID, c)
+			m.openEntry(entryRollupID, f.hashes[root], c.TargetRollupID, c)
 			if applied[root] {
 				m.beginRegion(root)
 				if err := m.executeCall(root); err != nil {
@@ -421,6 +424,7 @@ type staticFrame struct {
 type materializer struct {
 	reuseStatic          bool
 	calls                []da.SemanticAction
+	hashes               []common.Hash
 	children             [][]int
 	subtreeEnds          []int
 	regions              map[int][]revertRegion
@@ -566,11 +570,7 @@ func (m *materializer) pushEntry(chain uint64, proxyEntryHash common.Hash, desti
 // one the VM selects; a retry rebuilds it and must reproduce it. A terminal
 // failure takes a slot of its own, as the networks' first tables did.
 func (m *materializer) executeSourceRoot(root int, chain uint64) error {
-	c := &m.calls[root]
-	h, err := sourceCallHash(c)
-	if err != nil {
-		return err
-	}
+	c, h := &m.calls[root], m.hashes[root]
 	o := m.output(chain)
 	selected := -1
 	for i := m.originCursor; i < len(o.entries); i++ {
@@ -600,11 +600,12 @@ func (m *materializer) executeSourceRoot(root int, chain uint64) error {
 	}
 	if slot < 0 {
 		slot = m.pushEntry(chain, h, c.TargetRollupID, c)
+	} else {
+		e := &o.entries[slot]
+		e.L2ToL1Calls, e.ExpectedL1ToL2Calls = nil, nil
+		o.traces[slot] = entryTrace{}
+		o.positions[slot] = &constructionPosition{rolling: L2EntrySeed(h)}
 	}
-	e := &o.entries[slot]
-	e.L2ToL1Calls, e.ExpectedL1ToL2Calls = nil, nil
-	o.traces[slot] = entryTrace{}
-	o.positions[slot] = &constructionPosition{rolling: L2EntrySeed(h)}
 	m.installContext(chain, slot)
 	if err := m.executeCall(root); err != nil {
 		return err
@@ -632,24 +633,18 @@ func (m *materializer) executeSourceRoot(root int, chain uint64) error {
 // the innermost pending read of its destination; only a call its
 // destination's mutable entry makes directly moves that entry's hash.
 func (m *materializer) executeStatic(node int, origin uint64, cursor int) error {
-	c := &m.calls[node]
+	c, h := &m.calls[node], m.hashes[node]
 	source, destination := c.SourceRollupID, c.TargetRollupID
-	h, err := sourceCallHash(c)
-	if err != nil {
-		return err
-	}
 	var frame *staticFrame
 	if ctx, ok := m.active[source]; ok {
 		row, reused := -1, false
 		if m.reuseStatic {
-			row, err = m.reusableStaticRow(node)
-			if err != nil {
-				return err
-			}
+			row = m.reusableStaticRow(node)
 			reused = row >= 0
 		}
 		if !reused {
-			if row, _, err = m.pushRow(source, c); err != nil {
+			var err error
+			if row, _, err = m.pushRow(source, node); err != nil {
 				return err
 			}
 		}
@@ -701,12 +696,8 @@ func (m *materializer) executeStatic(node int, origin uint64, cursor int) error 
 		}
 		callback.results = StaticResult(callback.results, c.Success, c.ReturnData)
 	case direct:
-		dh, err := destinationCallHash(c)
-		if err != nil {
-			return err
-		}
 		m.appendFlatCall(destination, c)
-		m.pushEvent(destination, traceEvent{kind: traceCallBegin, callHash: dh})
+		m.pushEvent(destination, traceEvent{kind: traceCallBegin, callHash: h})
 	}
 	for _, child := range m.children[node] {
 		if err := m.executeStatic(child, origin, cursor); err != nil {
@@ -736,33 +727,37 @@ func (m *materializer) executeStatic(node int, origin uint64, cursor int) error 
 // completed read that static read node may reuse, -1 for none. An equal
 // position key is not enough: local writes between the reads can change
 // what the callbacks return, so the callbacks and every result must match.
-func (m *materializer) reusableStaticRow(node int) (int, error) {
+func (m *materializer) reusableStaticRow(node int) int {
 	c := &m.calls[node]
 	ctx := m.active[c.SourceRollupID]
 	o := m.outputs[c.SourceRollupID]
-	h, err := sourceCallHash(c)
-	if err != nil {
-		return 0, err
-	}
-	key := positionKey(h, o.positions[ctx.entry].rolling.Sum())
-	callbacks := make([]CrossChainCall, len(m.children[node]))
-	var results common.Hash
-	for i, child := range m.children[node] {
-		callbacks[i] = callFromAction(&m.calls[child])
-		results = StaticResult(results, m.calls[child].Success, m.calls[child].ReturnData)
-	}
 	rows := o.entries[ctx.entry].ExpectedL1ToL2Calls
+	if ctx.nextRow >= len(rows) {
+		return -1
+	}
+	key := positionKey(m.hashes[node], o.positions[ctx.entry].rolling.Sum())
+	var callbacks []CrossChainCall
+	var results common.Hash
 	for i := ctx.nextRow; i < len(rows); i++ {
 		r := &rows[i]
+		if r.Hash != key || r.Success != c.Success || !bytes.Equal(r.ReturnData, c.ReturnData) {
+			continue
+		}
+		if callbacks == nil {
+			callbacks = make([]CrossChainCall, len(m.children[node]))
+			for j, child := range m.children[node] {
+				callbacks[j] = callFromAction(&m.calls[child])
+				results = StaticResult(results, m.calls[child].Success, m.calls[child].ReturnData)
+			}
+		}
 		pending := slices.ContainsFunc(m.staticFrames[c.SourceRollupID], func(f *staticFrame) bool {
 			return f.kind == staticRow && f.index == ctx.entry && f.row == i
 		})
-		if !pending && r.Hash == key && r.RevertedOrStaticRollingHash == results && r.Success == c.Success &&
-			bytes.Equal(r.ReturnData, c.ReturnData) && slices.EqualFunc(r.Calls, callbacks, equalCall) {
-			return i, nil
+		if !pending && r.RevertedOrStaticRollingHash == results && slices.EqualFunc(r.Calls, callbacks, equalCall) {
+			return i
 		}
 	}
-	return -1, nil
+	return -1
 }
 
 func (m *materializer) installContext(chain uint64, entry int) {
@@ -804,18 +799,10 @@ func (m *materializer) executeLookupCall(root int) error {
 }
 
 func (m *materializer) executeCall(node int) error {
-	c := &m.calls[node]
+	c, dh := &m.calls[node], m.hashes[node]
 	destination := c.TargetRollupID
 	if !c.Static && c.SourceRollupID != MainnetRollupID && destination == MainnetRollupID && c.Success {
-		h, err := sourceCallHash(c)
-		if err != nil {
-			return err
-		}
-		m.sourceOutboundHashes = append(m.sourceOutboundHashes, h)
-	}
-	dh, err := destinationCallHash(c)
-	if err != nil {
-		return err
+		m.sourceOutboundHashes = append(m.sourceOutboundHashes, dh)
 	}
 	opened := false
 	if _, ok := m.active[destination]; !ok {
@@ -858,11 +845,7 @@ func (m *materializer) executeReentrant(source uint64, node int) error {
 	}
 	ctx := m.active[source]
 	saved := ctx.nextRow
-	row, reused, err := m.pushRow(source, c)
-	if err != nil {
-		return err
-	}
-	h, err := sourceCallHash(c)
+	row, reused, err := m.pushRow(source, node)
 	if err != nil {
 		return err
 	}
@@ -872,7 +855,7 @@ func (m *materializer) executeReentrant(source uint64, node int) error {
 		r := &m.outputs[source].entries[ctx.entry].ExpectedL1ToL2Calls[row]
 		prior, r.Calls = r.Calls, nil
 	}
-	m.pushEvent(source, traceEvent{kind: traceNestedBegin, row: row, callHash: h})
+	m.pushEvent(source, traceEvent{kind: traceNestedBegin, row: row, callHash: m.hashes[node]})
 	ctx.frameRows = append(ctx.frameRows, row)
 	if err := m.executeCall(node); err != nil {
 		return err
@@ -932,17 +915,14 @@ func (m *materializer) callAt(loc callArrayLocation, index int) *CrossChainCall 
 	return &e.L2ToL1Calls[index]
 }
 
-// pushRow returns the row answering c on its source's active entry: a new
-// row for a static read, else the first row at or after the cursor with c's
-// position key, which a reverted call left for its retry.
-func (m *materializer) pushRow(chain uint64, c *da.SemanticAction) (int, bool, error) {
+// pushRow returns the row answering call node on its source's active
+// entry: a new row for a static read, else the first row at or after the
+// cursor with its position key, which a reverted call left for its retry.
+func (m *materializer) pushRow(chain uint64, node int) (int, bool, error) {
+	c := &m.calls[node]
 	ctx := m.active[chain]
 	o := m.outputs[chain]
-	h, err := sourceCallHash(c)
-	if err != nil {
-		return 0, false, err
-	}
-	key := positionKey(h, o.positions[ctx.entry].rolling.Sum())
+	key := positionKey(m.hashes[node], o.positions[ctx.entry].rolling.Sum())
 	e := &o.entries[ctx.entry]
 	row := len(e.ExpectedL1ToL2Calls)
 	if !c.Static {
@@ -1149,8 +1129,10 @@ func callFromAction(c *da.SemanticAction) CrossChainCall {
 	}
 }
 
-// destinationCallHash is the hash a call's destination executes it under.
-func destinationCallHash(c *da.SemanticAction) (common.Hash, error) {
+// actionHash is the hash a call's destination executes it under. The L2
+// managers of rollupX hash proxy calls with zero call gas, so its source
+// chain keys it by the same hash.
+func actionHash(c *da.SemanticAction) (common.Hash, error) {
 	return CrossChainCallHash(&CallHashInput{
 		IsStatic:       c.Static,
 		SourceAddress:  c.SourceAddress,
@@ -1160,13 +1142,6 @@ func destinationCallHash(c *da.SemanticAction) (common.Hash, error) {
 		Value:          c.Value.ToBig(),
 		Data:           c.Data,
 	})
-}
-
-// sourceCallHash is the hash a call's source chain keys it by. The L2
-// managers of rollupX hash proxy calls with zero call gas, so it is the
-// destination hash on every chain.
-func sourceCallHash(c *da.SemanticAction) (common.Hash, error) {
-	return destinationCallHash(c)
 }
 
 // equalEntry reports whether a and b have the same ABI encoding.

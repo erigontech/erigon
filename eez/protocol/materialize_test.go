@@ -169,7 +169,7 @@ func TestRevertedRetryReusesItsSlot(t *testing.T) {
 	retry := first
 	retry.RevertSpans = nil
 	hashes := roundTrip(t, []da.SemanticAction{first, retry}, matRollup)
-	h, err := sourceCallHash(&retry)
+	h, err := actionHash(&retry)
 	require.NoError(t, err)
 	require.Equal(t, []common.Hash{h}, hashes)
 
@@ -186,14 +186,14 @@ func TestOutboundCalls(t *testing.T) {
 	r := matRollup
 	calls := []da.SemanticAction{act(0, -1, l1, r), act(1, 0, r, l1), failed(act(2, 0, r, l1))}
 	hashes := roundTrip(t, calls, l1)
-	h, err := sourceCallHash(&calls[1])
+	h, err := actionHash(&calls[1])
 	require.NoError(t, err)
 	require.Equal(t, []common.Hash{h}, hashes)
 
 	calls = []da.SemanticAction{act(0, -1, r, l1), act(1, 0, l1, r), act(2, 1, r, l1)}
 	hashes = roundTrip(t, calls, r)
-	h0, _ := sourceCallHash(&calls[0])
-	h2, _ := sourceCallHash(&calls[2])
+	h0, _ := actionHash(&calls[0])
+	h2, _ := actionHash(&calls[2])
 	require.Equal(t, []common.Hash{h0, h2}, hashes)
 }
 
