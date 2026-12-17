@@ -2480,24 +2480,6 @@ func TestExecutionPayloadServiceDuplicateIsValidatedAndRecorded(t *testing.T) {
 	}
 }
 
-func TestExecutionPayloadServiceDuplicateIgnoredByValidationIsNotRecordedOrQueued(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		service, fcu := setupExecutionPayloadService(t)
-		blockHash := common.HexToHash("0xb10c")
-		duplicate := newTestSignedEnvelope(100, common.HexToHash("0x1234"), 1)
-		duplicate.Message.Payload.BlockHash = blockHash
-		signEnvelope(duplicate, testEnvelopeKey("builder", 1))
-		fcu.ValidateExecutionPayloadEnvelopeForGossipErr = forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable
-
-		err := processDuplicate(t, service, fcu, duplicate, newTestGloasBlockWithBidHash(100, 1, blockHash), false, duplicatePaths()[0])
-
-		require.ErrorIs(t, err, ErrIgnore)
-		require.True(t, fcu.ValidateExecutionPayloadEnvelopeForGossipCalled)
-		require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
-		require.Empty(t, fcu.PendingEnvelopeRoots)
-	})
-}
-
 func TestExecutionPayloadServiceDuplicateSkipsValidation(t *testing.T) {
 	recordedHash := common.HexToHash("0xb10c")
 	for _, pending := range []bool{false, true} {
@@ -2656,9 +2638,14 @@ func TestExecutionPayloadServiceDuplicateStateReplayFailureIsRememberedForOneSlo
 				for i := range 4 {
 					require.ErrorIs(t, send(byte(i)), ErrIgnore)
 				}
+				slot := time.Duration(clparams.MainnetBeaconConfig.SecondsPerSlot) * time.Second
+				time.Sleep(slot - time.Second)
+				require.ErrorIs(t, send(4), ErrIgnore)
 				require.Equal(t, int32(1), validations.Load())
+				require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
+				require.Empty(t, fcu.PendingEnvelopeRoots)
 
-				time.Sleep(time.Duration(clparams.MainnetBeaconConfig.SecondsPerSlot+1) * time.Second)
+				time.Sleep(2 * time.Second)
 				validationFixed.Store(true)
 				require.ErrorIs(t, send(9), ErrIgnore)
 				require.Equal(t, int32(2), validations.Load())

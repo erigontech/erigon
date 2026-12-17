@@ -561,6 +561,8 @@ func TestBlockConflictingWithPendingPromotedFinalityIsRejected(t *testing.T) {
 
 			require.ErrorIs(t, err, ErrNotFinalizedDescendant)
 			requireBlockNotAdded(t, f, block)
+			_, recorded := f.GetGossipExecutionPayloadGasLimit(block.Block.Body.ExecutionPayload.BlockHash)
+			require.False(t, recorded)
 		})
 	}
 }
@@ -654,30 +656,12 @@ func TestGloasBlockWithoutBidKeepsParentExecutionHash(t *testing.T) {
 	}
 }
 
-func TestOnBlockRecordsPreGloasPayloadGasLimitForGossip(t *testing.T) {
-	blocks, anchor, _ := tests.GetBellatrixRandom()
-	block := blocks[0]
-	store := newBlockTestStore(t, anchor)
-	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
-	engine.EXPECT().
-		NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(execution_client.PayloadStatusValidated, nil)
-	store.engine = engine
-	store.OnTick(slotStartTimeMs(store, block.Block.Slot))
-
-	require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
-
-	payload := block.Block.Body.ExecutionPayload
-	gasLimit, ok := store.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
-	require.True(t, ok)
-	require.Equal(t, payload.GasLimit, gasLimit)
-}
-
-func TestOnBlockDoesNotRecordPreGloasPayloadWhenEngineRejectsBlock(t *testing.T) {
+func TestOnBlockRecordsPreGloasPayloadGasLimitForGossipOnlyWhenEngineAcceptsBlock(t *testing.T) {
 	cases := map[string]struct {
 		status execution_client.PayloadStatus
 		err    error
 	}{
+		"validated": {execution_client.PayloadStatusValidated, nil},
 		"invalid":   {execution_client.PayloadStatusInvalidated, errors.New("invalid payload")},
 		"no status": {execution_client.PayloadStatusNone, errors.New("EL unavailable")},
 	}
@@ -693,10 +677,18 @@ func TestOnBlockDoesNotRecordPreGloasPayloadWhenEngineRejectsBlock(t *testing.T)
 			store.engine = engine
 			store.OnTick(slotStartTimeMs(store, block.Block.Slot))
 
-			require.Error(t, store.OnBlock(t.Context(), block, true, true, false))
+			err := store.OnBlock(t.Context(), block, true, true, false)
 
-			_, ok := store.GetGossipExecutionPayloadGasLimit(block.Block.Body.ExecutionPayload.BlockHash)
-			require.False(t, ok)
+			payload := block.Block.Body.ExecutionPayload
+			gasLimit, ok := store.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
+			if c.err != nil {
+				require.Error(t, err)
+				require.False(t, ok)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, payload.GasLimit, gasLimit)
 		})
 	}
 }
