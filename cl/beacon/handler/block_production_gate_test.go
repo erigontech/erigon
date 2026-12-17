@@ -139,7 +139,7 @@ func TestGetEthV3ValidatorBlockUsesFirstFutureForkEpochForGloasGate(t *testing.T
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
 	cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0
-	cfg.FuluForkEpoch, cfg.GloasForkEpoch = 2, 1
+	cfg.FuluForkEpoch, cfg.GloasForkEpoch = 1, 2
 	require.Less(t, cfg.GetCurrentStateVersion(1), clparams.GloasVersion)
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()

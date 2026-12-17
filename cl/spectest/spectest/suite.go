@@ -2,7 +2,7 @@ package spectest
 
 import (
 	"io/fs"
-	"path/filepath"
+	"path"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/transition/machine"
@@ -10,12 +10,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs.FS) {
-	cases, err := ReadTestCases(root)
-	require.NoError(t, err, "reading cases")
+func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs.FS, cases []TestCase) {
 	runLevel(t, cases, 0, func(t *testing.T, value TestCase) {
 		if value.ForkPhaseName == "whisk" || value.ForkPhaseName == "eip7594" || value.ForkPhaseName == "heze" {
 			t.Skipf("skipping %s", value.ForkPhaseName)
+		}
+		if value.ForkPhaseName == "pq" {
+			// https://github.com/erigontech/erigon/issues/27191
+			t.Skip("pq handler not implemented")
 		}
 		t.Run(value.CaseName, func(t *testing.T) {
 			require.NotPanics(t, func() {
@@ -28,8 +30,8 @@ func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs
 				if err != nil {
 					t.Fatalf("handler not found: %s/%s", value.RunnerName, value.HandlerName)
 				}
-				path := value.path()
-				subfs, err := fs.Sub(root, filepath.Join(path[:]...))
+				parts := value.path()
+				subfs, err := fs.Sub(root, path.Join(parts[:]...))
 				value.Machine = machineImpl
 				require.NoError(t, err)
 				err = handler.Run(t, subfs, value)

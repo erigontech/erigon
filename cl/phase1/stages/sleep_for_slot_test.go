@@ -489,15 +489,18 @@ func readySleepForSlotArgs() Args {
 }
 
 func sleepForSlotConfig(gloasForkEpoch uint64) *clparams.BeaconChainConfig {
-	return &clparams.BeaconChainConfig{
-		AltairForkEpoch:    0,
-		BellatrixForkEpoch: 0,
-		CapellaForkEpoch:   0,
-		DenebForkEpoch:     0,
-		ElectraForkEpoch:   0,
-		FuluForkEpoch:      0,
-		GloasForkEpoch:     gloasForkEpoch,
-	}
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = 0
+	cfg.GloasForkEpoch = gloasForkEpoch
+	cfg.HezeForkEpoch = math.MaxUint64
+	cfg.EIP8483ForkEpoch = math.MaxUint64
+	cfg.PQForkEpoch = math.MaxUint64
+	return &cfg
 }
 
 func (f sleepForSlotForkChoiceFake) LastExecutionHead() common.Hash { return f.lastExecutionHead }

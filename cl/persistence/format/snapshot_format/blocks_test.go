@@ -21,6 +21,7 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"encoding/json"
+	"strconv"
 	"testing"
 	"testing/iotest"
 
@@ -219,15 +220,19 @@ func TestPreMergeBellatrixBlockSkipsExecutionLookup(t *testing.T) {
 func TestBlockReadersRejectUnsupportedVersion(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
-	frame := writeBlockFrame(t, block)
-	frame[0] = byte(clparams.HighestStateVersion + 1)
+	for _, version := range []clparams.StateVersion{clparams.EIP8483Version, clparams.PQVersion, clparams.PQVersion + 1} {
+		t.Run(strconv.Itoa(int(version)), func(t *testing.T) {
+			frame := bytes.Clone(writeBlockFrame(t, block))
+			frame[0] = byte(version)
 
-	_, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), nil, cfg)
-	require.ErrorContains(t, err, "unsupported snapshot block version")
-	_, _, _, err = snapshot_format.ReadBlockHeaderFromSnapshotWithExecutionData(bytes.NewReader(frame), cfg)
-	require.ErrorContains(t, err, "unsupported snapshot block version")
-	_, err = snapshot_format.ReadBeaconBlockBodyFromSnapshotForIntegrity(bytes.NewReader(frame), cfg)
-	require.ErrorContains(t, err, "unsupported snapshot block version")
+			_, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), nil, cfg)
+			require.ErrorContains(t, err, "unsupported snapshot block version")
+			_, _, _, err = snapshot_format.ReadBlockHeaderFromSnapshotWithExecutionData(bytes.NewReader(frame), cfg)
+			require.ErrorContains(t, err, "unsupported snapshot block version")
+			_, err = snapshot_format.ReadBeaconBlockBodyFromSnapshotForIntegrity(bytes.NewReader(frame), cfg)
+			require.ErrorContains(t, err, "unsupported snapshot block version")
+		})
+	}
 }
 
 func TestIntegrityBlockReadersRejectNonCanonicalSSZ(t *testing.T) {

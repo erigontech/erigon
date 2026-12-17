@@ -41,11 +41,11 @@ func init() {
 			// Recover from panic if config already initialized by another package
 			_ = recover()
 		}()
-		cfg := &clparams.BeaconChainConfig{
-			MaxBlobCommittmentsPerBlock: 6,
-			NumberOfColumns:             128,
-			SlotsPerEpoch:               32,
-		}
+		cfgValue := clparams.MainnetBeaconConfig
+		cfgValue.MaxBlobCommittmentsPerBlock = 6
+		cfgValue.NumberOfColumns = 128
+		cfgValue.SlotsPerEpoch = 32
+		cfg := &cfgValue
 		clparams.InitGlobalStaticConfig(cfg)
 	})
 }
@@ -93,16 +93,18 @@ func (t *dataColumnSidecarTestSuite) SetupTest() {
 	// Set up default mock behavior for PeerDasStateReader
 	t.mockPeerDasStateReader.EXPECT().GetMyCustodyColumns().Return(map[uint64]bool{0: true, 1: true, 2: true, 3: true}, nil).AnyTimes()
 
-	t.beaconConfig = &clparams.BeaconChainConfig{
-		SlotsPerEpoch:           testSlotsPerEpoch,
-		NumberOfColumns:         4,
-		ElectraForkEpoch:        0,
-		FuluForkEpoch:           0,
-		GloasForkEpoch:          100000,
-		HezeForkEpoch:           math.MaxUint64,
-		MaxBlobsPerBlockElectra: 9,
-		SecondsPerSlot:          12,
-	}
+	cfg := clparams.MainnetBeaconConfig
+	cfg.SlotsPerEpoch = testSlotsPerEpoch
+	cfg.NumberOfColumns = 4
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = 0
+	cfg.GloasForkEpoch = 100000
+	cfg.HezeForkEpoch = math.MaxUint64
+	cfg.EIP8483ForkEpoch = math.MaxUint64
+	cfg.PQForkEpoch = math.MaxUint64
+	cfg.MaxBlobsPerBlockElectra = 9
+	cfg.SecondsPerSlot = 12
+	t.beaconConfig = &cfg
 
 	t.emitters = beaconevents.NewEventEmitter()
 	t.dataColumnSidecarService = NewDataColumnSidecarService(

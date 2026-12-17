@@ -727,6 +727,10 @@ type BeaconChainConfig struct {
 	GloasForkEpoch       uint64            `yaml:"GLOAS_FORK_EPOCH" spec:"true" json:"GLOAS_FORK_EPOCH,string"`         // GloasForkEpoch is used to represent the assigned fork epoch for Gloas (Glamsterdam).
 	HezeForkVersion      ConfigForkVersion `yaml:"HEZE_FORK_VERSION" spec:"true" json:"HEZE_FORK_VERSION"`              // HezeForkVersion is used to represent the fork version for Heze.
 	HezeForkEpoch        uint64            `yaml:"HEZE_FORK_EPOCH" spec:"true" json:"HEZE_FORK_EPOCH,string"`           // HezeForkEpoch is used to represent the assigned fork epoch for Heze.
+	EIP8483ForkVersion   ConfigForkVersion `yaml:"EIP8483_FORK_VERSION" spec:"true" json:"EIP8483_FORK_VERSION"`
+	EIP8483ForkEpoch     uint64            `yaml:"EIP8483_FORK_EPOCH" spec:"true" json:"EIP8483_FORK_EPOCH,string"`
+	PQForkVersion        ConfigForkVersion `yaml:"PQ_FORK_VERSION" spec:"true" json:"PQ_FORK_VERSION"`
+	PQForkEpoch          uint64            `yaml:"PQ_FORK_EPOCH" spec:"true" json:"PQ_FORK_EPOCH,string"`
 
 	ForkVersionSchedule map[common.Bytes4]VersionScheduleEntry `json:"-"` // Schedule of fork epochs by version.
 
@@ -929,22 +933,32 @@ func (b *BeaconChainConfig) RoundSlotToVotePeriod(slot uint64) uint64 {
 }
 
 func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
-	forkEpochList := []uint64{
-		b.AltairForkEpoch,
-		b.BellatrixForkEpoch,
-		b.CapellaForkEpoch,
-		b.DenebForkEpoch,
-		b.ElectraForkEpoch,
-		b.FuluForkEpoch,
-		b.GloasForkEpoch,
-		b.HezeForkEpoch,
+	forks := []struct {
+		epoch   uint64
+		version StateVersion
+	}{
+		{b.AltairForkEpoch, AltairVersion},
+		{b.BellatrixForkEpoch, BellatrixVersion},
+		{b.CapellaForkEpoch, CapellaVersion},
+		{b.DenebForkEpoch, DenebVersion},
+		{b.ElectraForkEpoch, ElectraVersion},
+		{b.FuluForkEpoch, FuluVersion},
+		{b.GloasForkEpoch, GloasVersion},
+		{b.HezeForkEpoch, HezeVersion},
+		{b.EIP8483ForkEpoch, EIP8483Version},
+		{b.PQForkEpoch, PQVersion},
 	}
 	stateVersion := Phase0Version
-	for _, forkEpoch := range forkEpochList {
-		if forkEpoch > epoch {
-			return stateVersion
+	for _, fork := range forks {
+		if fork.epoch == math.MaxUint64 {
+			if fork.version <= GloasVersion {
+				break
+			}
+			continue
 		}
-		stateVersion++
+		if fork.epoch <= epoch {
+			stateVersion = fork.version
+		}
 	}
 	return stateVersion
 }
@@ -960,15 +974,17 @@ func (b *BeaconChainConfig) ForkSchemaMatchesSlot(slot uint64, decodedVersion St
 	return bodySchema(b.GetCurrentStateVersion(slot/b.SlotsPerEpoch)) == bodySchema(decodedVersion)
 }
 
-// bodySchema returns the first fork of the body layout that v uses.
+// bodySchema returns the first fork of the body layout that v uses, or v itself for a fork whose layout this build does not implement.
 func bodySchema(v StateVersion) StateVersion {
 	switch {
 	case v.IsHezeLineage():
 		return HezeVersion
-	case v >= GloasVersion:
+	case v == GloasVersion:
 		return GloasVersion
-	default:
+	case v < GloasVersion:
 		return Phase0Version
+	default:
+		return v
 	}
 }
 
@@ -1025,6 +1041,8 @@ func configForkSchedule(b *BeaconChainConfig) map[common.Bytes4]VersionScheduleE
 	add(b.FuluForkVersion, b.FuluForkEpoch, FuluVersion)
 	add(b.GloasForkVersion, b.GloasForkEpoch, GloasVersion)
 	add(b.HezeForkVersion, b.HezeForkEpoch, HezeVersion)
+	add(b.EIP8483ForkVersion, b.EIP8483ForkEpoch, EIP8483Version)
+	add(b.PQForkVersion, b.PQForkEpoch, PQVersion)
 	return fvs
 }
 
@@ -1201,6 +1219,10 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	GloasForkEpoch:       math.MaxUint64,
 	HezeForkVersion:      0x08000000,
 	HezeForkEpoch:        math.MaxUint64,
+	EIP8483ForkVersion:   0xe8483000,
+	EIP8483ForkEpoch:     math.MaxUint64,
+	PQForkVersion:        0xe0000000,
+	PQForkEpoch:          math.MaxUint64,
 
 	// New values introduced in Altair hard fork 1.
 	// Participation flag indices.
@@ -1323,6 +1345,30 @@ func mainnetConfig() BeaconChainConfig {
 	return cfg
 }
 
+func (b *BeaconChainConfig) CheckForkSupport() error {
+	for _, fork := range []struct {
+		key   string
+		epoch uint64
+	}{{"EIP8483_FORK_EPOCH", b.EIP8483ForkEpoch}, {"PQ_FORK_EPOCH", b.PQForkEpoch}} {
+		if fork.epoch != math.MaxUint64 {
+			return fmt.Errorf("PQ support is incomplete: %s is scheduled at %d", fork.key, fork.epoch)
+		}
+	}
+	return nil
+}
+
+func (b *BeaconChainConfig) validatePQForkSchedule() error {
+	switch {
+	case b.HezeForkEpoch != math.MaxUint64 && b.PQForkEpoch != math.MaxUint64:
+		return errors.New("HEZE_FORK_EPOCH and PQ_FORK_EPOCH cannot both be scheduled")
+	case b.HezeForkEpoch != math.MaxUint64 && b.EIP8483ForkEpoch != math.MaxUint64:
+		return errors.New("HEZE_FORK_EPOCH and EIP8483_FORK_EPOCH cannot both be scheduled")
+	case b.PQForkEpoch != 0 && b.PQForkEpoch != math.MaxUint64 && b.EIP8483ForkEpoch == math.MaxUint64:
+		return errors.New("PQ_FORK_EPOCH requires EIP8483_FORK_EPOCH at or before it")
+	}
+	return nil
+}
+
 func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	networkConfig, beaconCfg := GetConfigsByNetwork(chainspec.MainnetChainID)
 	b, err := os.ReadFile(configFile) // just pass the file name
@@ -1357,18 +1403,29 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
 	forkEpochs := []struct {
-		key     string
-		epoch   *uint64
-		version ConfigForkVersion
+		key          string
+		epoch        *uint64
+		version      ConfigForkVersion
+		stateVersion StateVersion
 	}{
-		{"ALTAIR_FORK_EPOCH", &beaconCfg.AltairForkEpoch, beaconCfg.AltairForkVersion},
-		{"BELLATRIX_FORK_EPOCH", &beaconCfg.BellatrixForkEpoch, beaconCfg.BellatrixForkVersion},
-		{"CAPELLA_FORK_EPOCH", &beaconCfg.CapellaForkEpoch, beaconCfg.CapellaForkVersion},
-		{"DENEB_FORK_EPOCH", &beaconCfg.DenebForkEpoch, beaconCfg.DenebForkVersion},
-		{"ELECTRA_FORK_EPOCH", &beaconCfg.ElectraForkEpoch, beaconCfg.ElectraForkVersion},
-		{"FULU_FORK_EPOCH", &beaconCfg.FuluForkEpoch, beaconCfg.FuluForkVersion},
-		{"GLOAS_FORK_EPOCH", &beaconCfg.GloasForkEpoch, beaconCfg.GloasForkVersion},
-		{"HEZE_FORK_EPOCH", &beaconCfg.HezeForkEpoch, beaconCfg.HezeForkVersion},
+		{"ALTAIR_FORK_EPOCH", &beaconCfg.AltairForkEpoch, beaconCfg.AltairForkVersion, AltairVersion},
+		{"BELLATRIX_FORK_EPOCH", &beaconCfg.BellatrixForkEpoch, beaconCfg.BellatrixForkVersion, BellatrixVersion},
+		{"CAPELLA_FORK_EPOCH", &beaconCfg.CapellaForkEpoch, beaconCfg.CapellaForkVersion, CapellaVersion},
+		{"DENEB_FORK_EPOCH", &beaconCfg.DenebForkEpoch, beaconCfg.DenebForkVersion, DenebVersion},
+		{"ELECTRA_FORK_EPOCH", &beaconCfg.ElectraForkEpoch, beaconCfg.ElectraForkVersion, ElectraVersion},
+		{"FULU_FORK_EPOCH", &beaconCfg.FuluForkEpoch, beaconCfg.FuluForkVersion, FuluVersion},
+		{"GLOAS_FORK_EPOCH", &beaconCfg.GloasForkEpoch, beaconCfg.GloasForkVersion, GloasVersion},
+		{"HEZE_FORK_EPOCH", &beaconCfg.HezeForkEpoch, beaconCfg.HezeForkVersion, HezeVersion},
+		{"EIP8483_FORK_EPOCH", &beaconCfg.EIP8483ForkEpoch, beaconCfg.EIP8483ForkVersion, EIP8483Version},
+		{"PQ_FORK_EPOCH", &beaconCfg.PQForkEpoch, beaconCfg.PQForkVersion, PQVersion},
+	}
+	for _, fork := range forkEpochs {
+		if _, ok := rawCfg[fork.key]; !ok {
+			*fork.epoch = math.MaxUint64
+		}
+	}
+	if err := beaconCfg.validatePQForkSchedule(); err != nil {
+		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
 	prevKey, prevEpoch, unscheduledKey := "", uint64(0), ""
 	type versionUse struct {
@@ -1377,17 +1434,14 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	}
 	versionUses := map[ConfigForkVersion]versionUse{beaconCfg.GenesisForkVersion: {"genesis", beaconCfg.GenesisSlot / beaconCfg.SlotsPerEpoch}}
 	for _, fork := range forkEpochs {
-		if _, ok := rawCfg[fork.key]; !ok {
-			*fork.epoch = math.MaxUint64
-		}
 		if *fork.epoch == math.MaxUint64 {
-			if unscheduledKey == "" {
+			if unscheduledKey == "" && fork.stateVersion <= GloasVersion {
 				unscheduledKey = fork.key
 			}
 			continue
 		}
-		if fork.epoch == &beaconCfg.HezeForkEpoch && unscheduledKey != "" {
-			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("HEZE_FORK_EPOCH requires %s", unscheduledKey)
+		if unscheduledKey != "" {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s requires %s", fork.key, unscheduledKey)
 		}
 		if *fork.epoch < prevEpoch {
 			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s %d is before %s %d", fork.key, *fork.epoch, prevKey, prevEpoch)
@@ -1876,6 +1930,10 @@ func (b *BeaconChainConfig) GetForkVersionByVersion(v StateVersion) uint32 {
 		return uint32(b.GloasForkVersion)
 	case HezeVersion:
 		return uint32(b.HezeForkVersion)
+	case EIP8483Version:
+		return uint32(b.EIP8483ForkVersion)
+	case PQVersion:
+		return uint32(b.PQForkVersion)
 	}
 	panic("invalid version")
 }
@@ -1900,6 +1958,10 @@ func (b *BeaconChainConfig) GetForkEpochByVersion(v StateVersion) uint64 {
 		return b.GloasForkEpoch
 	case HezeVersion:
 		return b.HezeForkEpoch
+	case EIP8483Version:
+		return b.EIP8483ForkEpoch
+	case PQVersion:
+		return b.PQForkEpoch
 	}
 	panic("invalid version")
 }

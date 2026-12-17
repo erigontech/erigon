@@ -6,7 +6,7 @@ tests:
 	$(MAKE) -C ../.. test-fixtures-cl
 
 clean:
-	rm -rf ../../test-fixtures-cache/cl_mainnet
+	rm -rf ../../test-fixtures-cache/cl_mainnet ../../test-fixtures-cache/cl_pq_mainnet
 
 mainnet:
 	CGO_CFLAGS=-D__BLST_PORTABLE__ go test -run=/mainnet/ -v --timeout 30m
@@ -31,3 +31,6 @@ fulu:
 
 gloas:
 	CGO_CFLAGS=-D__BLST_PORTABLE__ go test -tags=spectest -run=/mainnet/gloas/ -v --timeout 30m
+
+pq:
+	CGO_CFLAGS=-D__BLST_PORTABLE__ go test -tags=spectest_pq -run='^TestPQCaseCounts$$' -v --timeout 30m

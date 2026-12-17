@@ -3,6 +3,7 @@ package rpc
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"slices"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/ssz"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
@@ -67,6 +69,41 @@ func TestParseResponseDataBoundsEachChunkByItemSize(t *testing.T) {
 			require.ErrorIs(t, err, errChunkTooLarge)
 			require.Empty(t, chunks)
 			require.Equal(t, "peer", sentinel.softBannedPeer)
+		})
+	}
+}
+
+func clientForForkResponse(t *testing.T, fork clparams.StateVersion, value ssz.Marshaler) (*BeaconRpcP2P, *blockResponseSentinel) {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	cfg.GloasForkEpoch = cfg.FuluForkEpoch + 1
+	cfg.EIP8483ForkEpoch = cfg.GloasForkEpoch + 1
+	cfg.PQForkEpoch = cfg.EIP8483ForkEpoch + 1
+	cfg.InitializeForkSchedule()
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
+	digest, err := clock.ComputeForkDigest(cfg.GetForkEpochByVersion(fork))
+	require.NoError(t, err)
+	var response bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, value, digest[:]...))
+	sentinel := &blockResponseSentinel{response: response.Bytes()}
+	return &BeaconRpcP2P{ctx: t.Context(), beaconConfig: &cfg, ethClock: clock, sentinel: sentinel}, sentinel
+}
+
+func TestExecutionPayloadEnvelopeResponseRejectsUnimplementedForkVersions(t *testing.T) {
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
+	envelope.Message.BeaconBlockRoot = common.Hash{1}
+	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.EIP8483Version, clparams.PQVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			client, sentinel := clientForForkResponse(t, version, envelope)
+			got, _, err := client.SendExecutionPayloadEnvelopesByRootReq(t.Context(), [][32]byte{envelope.Message.BeaconBlockRoot})
+			if version == clparams.GloasVersion {
+				require.NoError(t, err)
+				require.Len(t, got, 1)
+				return
+			}
+			require.EqualError(t, err, fmt.Sprintf("invalid peer response: unsupported execution payload envelope consensus version %d", version))
+			require.Empty(t, got)
+			require.Empty(t, sentinel.rewardedPeers)
 		})
 	}
 }

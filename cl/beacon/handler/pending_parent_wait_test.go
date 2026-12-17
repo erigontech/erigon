@@ -398,6 +398,11 @@ func (c slotTimeClock) IsSlotCurrentSlotWithMaximumClockDisparity(uint64) bool {
 func TestProduceBlockBuildsOnTheParentAppliedDuringTheWait(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	_, _, _, _, postState, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+	handler.beaconChainCfg.AltairForkEpoch = 0
+	handler.beaconChainCfg.BellatrixForkEpoch = 0
+	handler.beaconChainCfg.CapellaForkEpoch = 0
+	handler.beaconChainCfg.DenebForkEpoch = 0
+	handler.beaconChainCfg.ElectraForkEpoch = 0
 	handler.beaconChainCfg.FuluForkEpoch = 0
 	handler.beaconChainCfg.GloasForkEpoch = 0
 	handler.beaconChainCfg.InitializeForkSchedule()

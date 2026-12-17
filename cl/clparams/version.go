@@ -30,6 +30,8 @@ const (
 	FuluVersion      StateVersion = 6
 	GloasVersion     StateVersion = 7
 	HezeVersion      StateVersion = 8
+	EIP8483Version   StateVersion = 9
+	PQVersion        StateVersion = 10
 
 	HighestStateVersion = HezeVersion
 )
@@ -58,6 +60,10 @@ func (v StateVersion) String() string {
 		return "gloas"
 	case HezeVersion:
 		return "heze"
+	case EIP8483Version:
+		return "eip8483"
+	case PQVersion:
+		return "pq"
 	default:
 		panic("unsupported fork version")
 	}
