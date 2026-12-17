@@ -72,3 +72,14 @@ func TestTipV1(t *testing.T) {
 	require.Equal(t, uint64(4216235), r.Head)
 	require.Equal(t, common.HexToHash("0x8e1295a9cc3fc4ba8618fb795a9662537c978b20cb4c329a7caabbd7a37c3831"), r.HeadHash)
 }
+
+// A reference URL may carry a key in its path; errors name only its scheme
+// and host.
+func TestReferenceRedactsURL(t *testing.T) {
+	ref, err := tools.DialReference(t.Context(), "http://127.0.0.1:1/v1/secret-key", log.New())
+	require.NoError(t, err)
+	defer ref.Close()
+	_, err = ref.Block(t.Context(), 1)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "secret-key")
+}

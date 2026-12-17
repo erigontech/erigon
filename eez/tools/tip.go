@@ -54,7 +54,7 @@ type Reference struct{ client *rpc.Client }
 func DialReference(ctx context.Context, url string, logger log.Logger) (*Reference, error) {
 	c, err := rpc.DialContext(ctx, url, logger)
 	if err != nil {
-		return nil, err
+		return nil, l1.RedactTransport(err)
 	}
 	return &Reference{client: c}, nil
 }
@@ -62,10 +62,16 @@ func DialReference(ctx context.Context, url string, logger log.Logger) (*Referen
 // Close releases the connection.
 func (r *Reference) Close() { r.client.Close() }
 
+// call is CallContext with the endpoint's URL, which may carry a key,
+// reduced to its scheme and host.
+func (r *Reference) call(ctx context.Context, result any, method string, args ...any) error {
+	return l1.RedactTransport(r.client.CallContext(ctx, result, method, args...))
+}
+
 // Block returns block number, nil when the reference does not serve it.
 func (r *Reference) Block(ctx context.Context, number uint64) (*types.Block, error) {
 	var raw hexutil.Bytes
-	if err := r.client.CallContext(ctx, &raw, "debug_getRawBlock", hexutil.Uint64(number)); err != nil {
+	if err := r.call(ctx, &raw, "debug_getRawBlock", hexutil.Uint64(number)); err != nil {
 		return nil, fmt.Errorf("reference block %d: %w", number, err)
 	}
 	if len(raw) == 0 {
@@ -83,7 +89,7 @@ func (r *Reference) Number(ctx context.Context, hash common.Hash) (uint64, bool,
 	var h *struct {
 		Number hexutil.Uint64 `json:"number"`
 	}
-	if err := r.client.CallContext(ctx, &h, "eth_getBlockByHash", hash, false); err != nil {
+	if err := r.call(ctx, &h, "eth_getBlockByHash", hash, false); err != nil {
 		return 0, false, fmt.Errorf("reference block %x: %w", hash, err)
 	}
 	if h == nil {
@@ -99,7 +105,7 @@ func (r *Reference) Witness(ctx context.Context, number uint64) (*stateless.Witn
 		Codes   []hexutil.Bytes `json:"codes"`
 		Headers []hexutil.Bytes `json:"headers"`
 	}
-	if err := r.client.CallContext(ctx, &w, "debug_executionWitness", hexutil.Uint64(number)); err != nil {
+	if err := r.call(ctx, &w, "debug_executionWitness", hexutil.Uint64(number)); err != nil {
 		return nil, fmt.Errorf("reference witness of block %d: %w", number, err)
 	}
 	bs := func(in []hexutil.Bytes) [][]byte {
@@ -115,7 +121,7 @@ func (r *Reference) Witness(ctx context.Context, number uint64) (*stateless.Witn
 // Storage returns slot of addr after block number.
 func (r *Reference) Storage(ctx context.Context, number uint64, addr common.Address, slot common.Hash) (common.Hash, error) {
 	var v common.Hash
-	if err := r.client.CallContext(ctx, &v, "eth_getStorageAt", addr, slot, hexutil.Uint64(number)); err != nil {
+	if err := r.call(ctx, &v, "eth_getStorageAt", addr, slot, hexutil.Uint64(number)); err != nil {
 		return common.Hash{}, fmt.Errorf("reference storage at block %d: %w", number, err)
 	}
 	return v, nil
@@ -124,7 +130,7 @@ func (r *Reference) Storage(ctx context.Context, number uint64, addr common.Addr
 // Nonce returns the nonce of addr after block number.
 func (r *Reference) Nonce(ctx context.Context, number uint64, addr common.Address) (uint64, error) {
 	var n hexutil.Uint64
-	if err := r.client.CallContext(ctx, &n, "eth_getTransactionCount", addr, hexutil.Uint64(number)); err != nil {
+	if err := r.call(ctx, &n, "eth_getTransactionCount", addr, hexutil.Uint64(number)); err != nil {
 		return 0, fmt.Errorf("reference nonce at block %d: %w", number, err)
 	}
 	return uint64(n), nil
@@ -133,7 +139,7 @@ func (r *Reference) Nonce(ctx context.Context, number uint64, addr common.Addres
 // Receipts returns the receipts of block number.
 func (r *Reference) Receipts(ctx context.Context, number uint64) (types.Receipts, error) {
 	var rs types.Receipts
-	if err := r.client.CallContext(ctx, &rs, "eth_getBlockReceipts", hexutil.Uint64(number)); err != nil {
+	if err := r.call(ctx, &rs, "eth_getBlockReceipts", hexutil.Uint64(number)); err != nil {
 		return nil, fmt.Errorf("reference receipts of block %d: %w", number, err)
 	}
 	return rs, nil

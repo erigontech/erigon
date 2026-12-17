@@ -29,6 +29,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/erigontech/erigon/eez/l1"
 )
 
 // Recording holds what JSON-RPC and REST endpoints answered, by endpoint
@@ -153,13 +155,13 @@ func (r *Recording) Record(endpoint, upstream string) http.Handler {
 		up.Header.Del("Accept-Encoding")
 		resp, err := http.DefaultClient.Do(up) //nolint:gosec
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
+			http.Error(w, l1.RedactTransport(err).Error(), http.StatusBadGateway)
 			return
 		}
 		defer resp.Body.Close()
 		answer, err := io.ReadAll(resp.Body)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
+			http.Error(w, l1.RedactTransport(err).Error(), http.StatusBadGateway)
 			return
 		}
 		if resp.StatusCode == http.StatusOK {
