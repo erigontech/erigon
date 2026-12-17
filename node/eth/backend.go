@@ -1175,7 +1175,7 @@ func setupGenesis(db kv.RwDB, config *ethconfig.Config, dirs datadir.Dirs, logge
 			return err
 		}
 
-		chainConfig, genesisBlock, err = genesiswrite.WriteGenesisBlock(tx, genesisSpec, config.Snapshot.ChainName, config.OverrideOsakaTime, config.OverrideAmsterdamTime, config.KeepStoredChainConfig, dirs, logger)
+		chainConfig, genesisBlock, err = genesiswrite.WriteGenesisBlock(tx, genesisSpec, config.Snapshot.ChainName, config.OverrideOsakaTime, config.OverrideAmsterdamTime, config.OverrideBogotaTime, config.KeepStoredChainConfig, dirs, logger)
 		return err
 	}); err != nil {
 		if _, ok := errors.AsType[*chain.ConfigCompatError](err); ok {
