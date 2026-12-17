@@ -35,7 +35,7 @@ func (d detachedViews) ValidatorForValidatorIndex(i int) (solid.ValidatorView, e
 	return v.Clone().View(), err
 }
 
-func electraStateWith(t *testing.T, cfg *clparams.BeaconChainConfig, vals ...solid.Validator) *state.CachingBeaconState {
+func electraStateWith(t testing.TB, cfg *clparams.BeaconChainConfig, vals ...solid.Validator) *state.CachingBeaconState {
 	t.Helper()
 	s := state.New(cfg)
 	s.SetVersion(clparams.ElectraVersion)

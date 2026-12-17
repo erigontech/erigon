@@ -50,16 +50,27 @@ type parentProduction struct {
 	baseBlockRoot   common.Hash
 	parentSlot      uint64
 	targetSlot      uint64
+	version         clparams.StateVersion
 }
 
 func newParentProduction(t *testing.T) *parentProduction {
 	t.Helper()
+	return newParentProductionAt(t, clparams.GloasVersion)
+}
+
+func newParentProductionAt(t *testing.T, version clparams.StateVersion) *parentProduction {
+	t.Helper()
 	postState, handler, _, forkchoiceStore, _ := setupGloasPreparationTest(t)
+	if version >= clparams.HezeVersion {
+		require.NoError(t, postState.UpgradeToHeze())
+		handler.beaconChainCfg.HezeForkEpoch = postState.Slot() / handler.beaconChainCfg.SlotsPerEpoch
+		handler.beaconChainCfg.InitializeForkSchedule()
+	}
 	baseState := state.New(handler.beaconChainCfg)
 	require.NoError(t, postState.CopyInto(baseState))
 	handler.epbsPool = pool.NewEpbsPool()
 	handler.elClientVersion.Store(elClientVersionUnavailable)
-	return &parentProduction{handler: handler, forkchoiceStore: forkchoiceStore, baseState: baseState, parentSlot: baseState.Slot()}
+	return &parentProduction{handler: handler, forkchoiceStore: forkchoiceStore, baseState: baseState, parentSlot: baseState.Slot(), version: version}
 }
 
 // start makes the base state's block a parent with the given payload status and advances the base
@@ -103,7 +114,7 @@ func (f *parentProduction) start(t *testing.T, requests *cltypes.ExecutionReques
 	clock.EXPECT().GetSlotTime(f.targetSlot).Return(time.Now()).AnyTimes()
 	f.handler.ethClock = clock
 
-	payload := cltypes.NewEth1Block(clparams.GloasVersion, cfg)
+	payload := cltypes.NewEth1Block(f.version, cfg)
 	payload.ParentHash = executionParent
 	payload.BlockHash = common.HexToHash("0x3333")
 	payload.PrevRandao = s.GetRandaoMixes(f.targetSlot / cfg.SlotsPerEpoch)
@@ -112,9 +123,9 @@ func (f *parentProduction) start(t *testing.T, requests *cltypes.ExecutionReques
 	payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
 	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
 	engine := execution_client.NewMockExecutionEngine(ctrl)
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), executionParent, gomock.Any(), clparams.GloasVersion).
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), executionParent, gomock.Any(), f.version).
 		Return([]byte{1}, nil)
-	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.GloasVersion).
+	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, f.version).
 		Return(payload, &engine_types.BlobsBundle{}, nil, big.NewInt(1), nil)
 	f.handler.engine = engine
 }
@@ -125,6 +136,27 @@ func (f *parentProduction) produce(t *testing.T) *cltypes.BeaconBody {
 		f.targetSlot, common.Bytes96{0xc0}, common.Hash{})
 	require.NoError(t, err)
 	return body
+}
+
+func TestProduceBeaconBodyCommitsToTheSlotForkRequestsLayout(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newParentProductionAt(t, version)
+				f.start(t, cltypes.NewExecutionRequestsWithVersion(f.handler.beaconChainCfg, version), 0, cltypes.PayloadStatusEmpty)
+
+				body := f.produce(t)
+
+				want, err := cltypes.NewExecutionRequestsWithVersion(f.handler.beaconChainCfg, version).HashSSZ()
+				require.NoError(t, err)
+				bid := body.SignedExecutionPayloadBid.Message
+				require.Equal(t, common.Hash(want), bid.ExecutionRequestsRoot)
+				cached, ok := f.handler.selfBuildPayloads.Get(bid.BlockHash)
+				require.True(t, ok)
+				require.Equal(t, version, cached.ExecutionRequests.Version())
+			})
+		})
+	}
 }
 
 // A withdrawal request in the FULL parent payload exits a validator before the block's operations
