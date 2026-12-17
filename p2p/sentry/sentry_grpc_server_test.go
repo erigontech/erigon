@@ -907,7 +907,7 @@ func TestRunPeer_PacesPooledTransactionRequestsPerPeer(t *testing.T) {
 			hasSubscribers bool
 			wantForwarded  int
 		}{
-			{requests: burst, hasSubscribers: true, wantForwarded: burst},
+			{requests: burst + 1, hasSubscribers: true, wantForwarded: burst},
 			// The second peer gets a fresh burst before the clock advances.
 			{requests: burst, hasSubscribers: true, wantForwarded: burst},
 			{requests: burst + 1, hasSubscribers: false, wantForwarded: 0},
