@@ -2208,6 +2208,9 @@ func (a *ApiHandler) produceBeaconBody(
 	})
 	// process the sync aggregate in parallel
 	wg.Go(func() {
+		if !stateVersion.HasSyncCommittee() {
+			return
+		}
 		start := time.Now()
 		defer func() {
 			log.Info("BlockProduction: GetSyncAggregate took", "duration", time.Since(start))
@@ -3070,7 +3073,7 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 	if r.ContentLength > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	body, err := readChunked(http.MaxBytesReader(nil, r.Body, limit))
+	body, err := readChunked(limitedRequestBody(nil, r, limit))
 	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
