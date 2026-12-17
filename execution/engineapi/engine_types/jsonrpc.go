@@ -62,6 +62,30 @@ type ForkChoiceState struct {
 	FinalizedBlockHash common.Hash `json:"finalizedBlockHash"`
 }
 
+// UnmarshalJSON requires all three fields: an explicit zero hash is valid, a missing one is not.
+func (s *ForkChoiceState) UnmarshalJSON(input []byte) error {
+	type forkChoiceState struct {
+		HeadHash           *common.Hash `json:"headBlockHash"`
+		SafeBlockHash      *common.Hash `json:"safeBlockHash"`
+		FinalizedBlockHash *common.Hash `json:"finalizedBlockHash"`
+	}
+	var dec forkChoiceState
+	if err := json.Unmarshal(input, &dec); err != nil {
+		return err
+	}
+	if dec.HeadHash == nil {
+		return errors.New("missing required field 'headBlockHash' for ForkChoiceState")
+	}
+	if dec.SafeBlockHash == nil {
+		return errors.New("missing required field 'safeBlockHash' for ForkChoiceState")
+	}
+	if dec.FinalizedBlockHash == nil {
+		return errors.New("missing required field 'finalizedBlockHash' for ForkChoiceState")
+	}
+	*s = ForkChoiceState{HeadHash: *dec.HeadHash, SafeBlockHash: *dec.SafeBlockHash, FinalizedBlockHash: *dec.FinalizedBlockHash}
+	return nil
+}
+
 // PayloadAttributes represent the attributes required to start assembling a payload
 type PayloadAttributes struct {
 	Timestamp             hexutil.Uint64        `json:"timestamp"`
