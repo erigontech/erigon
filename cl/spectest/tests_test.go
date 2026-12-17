@@ -21,6 +21,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/spectest/consensus_tests"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
@@ -44,5 +46,8 @@ func Test(t *testing.T) {
 	t.Run("mainnet_config", testMainnetConfig)
 	t.Run("mainnet_gloas_gossip_time_rewind", testGloasGossipTimeRewind)
 	t.Run("mainnet_gloas_gossip_failed_block_floor", testGloasGossipFailedBlockFloor)
-	spectest.RunCases(t, consensus_tests.TestFormats, transition.ValidatingMachine, os.DirFS(mainnetDir))
+	root := os.DirFS(mainnetDir)
+	cases, err := spectest.ReadTestCases(root, ".")
+	require.NoError(t, err)
+	spectest.RunCases(t, consensus_tests.TestFormats, transition.ValidatingMachine, root, cases)
 }
