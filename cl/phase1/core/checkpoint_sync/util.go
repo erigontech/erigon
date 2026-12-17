@@ -10,7 +10,6 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/utils"
@@ -28,11 +27,7 @@ func RemoteCheckpointSyncEnabled(caplinConfig clparams.CaplinConfig) bool {
 // If remote checkpoint sync fails, it falls back to the local finalized state on disk.
 // If no local finalized state is available, it returns an error.
 // A genesis validators root mismatch in the local file, or from any remote endpoint when no endpoint succeeds, returns at once with no fallback.
-func ReadOrFetchLatestBeaconState(ctx context.Context, dirs datadir.Dirs, beaconCfg *clparams.BeaconChainConfig, caplinConfig clparams.CaplinConfig, genesisDB genesisdb.GenesisDB) (*state.CachingBeaconState, error) {
-	genesisState, err := genesisDB.ReadGenesisState()
-	if err != nil {
-		return nil, fmt.Errorf("could not read genesis state: %w", err)
-	}
+func ReadOrFetchLatestBeaconState(ctx context.Context, dirs datadir.Dirs, beaconCfg *clparams.BeaconChainConfig, caplinConfig clparams.CaplinConfig, genesisState *state.CachingBeaconState) (*state.CachingBeaconState, error) {
 	expectedRoot := genesisState.GenesisValidatorsRoot()
 	if RemoteCheckpointSyncEnabled(caplinConfig) {
 		// Prefer resuming from our own most-recently-finalized state (local, reorg-immune) so the
