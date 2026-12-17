@@ -1,9 +1,8 @@
 name: Consensus reorg recovery
 
 on:
-  schedule:
-    - cron: '30 3 * * *'
-  workflow_dispatch:
+  push:
+    branches: [yperbasis/reorg-devnet-run-d9f0b9e15e]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -23,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: d9f0b9e15eab45adcad0175a0d09c9904a212c64
           persist-credentials: false
       - name: Docker Hub login
         if: github.repository == 'erigontech/erigon' && github.actor != 'dependabot[bot]'
