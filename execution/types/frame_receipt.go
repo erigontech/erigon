@@ -111,7 +111,7 @@ func (r *FrameReceipt) UnmarshalJSON(input []byte) error {
 		return err
 	}
 	gasUsed := mdgas.MdGas{Execution: uint64(dec.ExecutionGasUsed), State: uint64(dec.StateGasUsed)}
-	if uint64(dec.GasUsed) != gasUsed.Total() {
+	if total := gasUsed.Total(); total < gasUsed.Execution || uint64(dec.GasUsed) != total {
 		return errors.New("frame receipt gasUsed is not executionGasUsed + stateGasUsed")
 	}
 	*r = FrameReceipt{uint64(dec.Status), gasUsed, dec.Logs}
