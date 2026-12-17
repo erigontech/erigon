@@ -46,9 +46,9 @@ import (
 // ErigonNode represents a single node, that runs sync and p2p network.
 // it also can export the private endpoint for RPC daemon, etc.
 type ErigonNode struct {
-	ctx     context.Context
-	stack   *node.Node
-	backend *eth.Ethereum
+	ctx       context.Context
+	stack     *node.Node
+	caplinErr <-chan error
 }
 
 // Serve runs the node and blocks until it is closed; the end of ctx, which a shutdown signal brings, closes it.
@@ -61,12 +61,8 @@ func (eri *ErigonNode) Serve() error {
 	stop := context.AfterFunc(eri.ctx, eri.Close)
 	defer stop()
 
-	var caplinErr <-chan error
-	if eri.backend != nil {
-		caplinErr = eri.backend.CaplinError()
-	}
 	select {
-	case err := <-caplinErr:
+	case err := <-eri.caplinErr:
 		return err
 	case <-eri.stack.Done():
 	}
@@ -159,7 +155,7 @@ func New(
 	if err != nil {
 		return nil, err
 	}
-	return &ErigonNode{ctx: ctx, stack: node, backend: ethereum}, nil
+	return &ErigonNode{ctx: ctx, stack: node, caplinErr: ethereum.CaplinError()}, nil
 }
 
 func NewNodeConfig(debugMux *http.ServeMux) *nodecfg.Config {

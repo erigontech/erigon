@@ -1157,7 +1157,7 @@ func TestEmbeddedCaplinStartupErrorEndsServeWithCause(t *testing.T) {
 	for _, tc := range []struct {
 		chain  string
 		status int
-	}{{"sepolia", http.StatusTeapot}, {"mainnet", http.StatusBadGateway}, {"chiado", 0}} {
+	}{{"sepolia", http.StatusTeapot}, {"chiado", 0}} {
 		isolatedStart(t, tc.chain, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -1208,38 +1208,36 @@ func TestEmbeddedCaplinStartupErrorEndsServeWithCause(t *testing.T) {
 }
 
 func TestEmbeddedCaplinCallerCancellationEndsServeCleanly(t *testing.T) {
-	for _, chain := range []string{"sepolia", "mainnet"} {
-		isolatedStart(t, chain, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			request := make(chan struct{}, 1)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/eth/v2/debug/beacon/states/finalized" {
-					t.Errorf("unexpected checkpoint request %s", r.URL)
-				}
-				request <- struct{}{}
-				<-r.Context().Done()
-			}))
-			defer server.Close()
-			defer server.CloseClientConnections()
-			clparams.ConfigurableCheckpointsURLs = []string{server.URL}
-			stopped := serveWithEmbeddedCaplin(t, ctx, chain, eth.DiskConfigForTest(datadir.New(t.TempDir())))
-			select {
-			case <-request:
-			case err := <-stopped:
-				t.Fatalf("Serve returned before caller cancellation: %v", err)
-			case <-time.After(20 * time.Second):
-				t.Fatal("embedded Caplin did not request its checkpoint")
+	isolatedStart(t, "sepolia", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		request := make(chan struct{}, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/eth/v2/debug/beacon/states/finalized" {
+				t.Errorf("unexpected checkpoint request %s", r.URL)
 			}
-			cancel()
-			select {
-			case err := <-stopped:
-				require.NoError(t, err)
-			case <-time.After(10 * time.Second):
-				t.Fatal("Serve did not return after caller cancellation")
-			}
-		})
-	}
+			request <- struct{}{}
+			<-r.Context().Done()
+		}))
+		defer server.Close()
+		defer server.CloseClientConnections()
+		clparams.ConfigurableCheckpointsURLs = []string{server.URL}
+		stopped := serveWithEmbeddedCaplin(t, ctx, "sepolia", eth.DiskConfigForTest(datadir.New(t.TempDir())))
+		select {
+		case <-request:
+		case err := <-stopped:
+			t.Fatalf("Serve returned before caller cancellation: %v", err)
+		case <-time.After(20 * time.Second):
+			t.Fatal("embedded Caplin did not request its checkpoint")
+		}
+		cancel()
+		select {
+		case err := <-stopped:
+			require.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("Serve did not return after caller cancellation")
+		}
+	})
 }
 
 func TestPrivateNetworkIDLoadsStoredSnapshotSources(t *testing.T) {

@@ -207,8 +207,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 
 	var genesisState *state.CachingBeaconState
 	var genesisDb genesisdb.GenesisDB
-	var expectedGenesisValidatorsRoot common.Hash
-	checkGenesisValidatorsRoot := false
+	var expectedGenesisValidatorsRoot *common.Hash
 
 	if config.IsDevnet() {
 		config.NetworkId = clparams.CustomNetwork // Force custom network
@@ -246,8 +245,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		if err := genesisState.DecodeSSZ(stateBytes, int(actualVersion)); err != nil {
 			return fmt.Errorf("could not decode genesis state (detected version %s): %w", actualVersion, err)
 		}
-		expectedGenesisValidatorsRoot = genesisState.GenesisValidatorsRoot()
-		checkGenesisValidatorsRoot = true
+		root := genesisState.GenesisValidatorsRoot()
+		expectedGenesisValidatorsRoot = &root
 		// If the genesis SSZ is at an older fork version than expected, apply sequential upgrades.
 		if actualVersion < targetVersion {
 			log.Info("[Caplin] Upgrading genesis state to target fork", "from", actualVersion, "to", targetVersion)
@@ -272,11 +271,11 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			}
 		}
 		if initial_state.IsGenesisStateSupported(config.NetworkId) {
-			expectedGenesisValidatorsRoot, err = initial_state.GetGenesisValidatorsRoot(config.NetworkId)
+			root, err := initial_state.GetGenesisValidatorsRoot(config.NetworkId)
 			if err != nil {
 				return err
 			}
-			checkGenesisValidatorsRoot = true
+			expectedGenesisValidatorsRoot = &root
 		}
 	}
 
@@ -308,8 +307,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if err != nil {
 		return err
 	}
-	if checkGenesisValidatorsRoot {
-		if err := raw.ValidateGenesisValidatorsRootSSZ(expectedGenesisValidatorsRoot, genesisBytes); err != nil {
+	if expectedGenesisValidatorsRoot != nil {
+		if err := raw.ValidateGenesisValidatorsRootSSZ(*expectedGenesisValidatorsRoot, genesisBytes); err != nil {
 			return err
 		}
 	}

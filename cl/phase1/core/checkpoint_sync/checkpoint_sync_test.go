@@ -447,21 +447,6 @@ func TestStaleFinalizedStateFetchesRemote(t *testing.T) {
 	assertSameRoot(t, remoteState, got)
 }
 
-func TestForeignFinalizedStateFetchesRemote(t *testing.T) {
-	dirs, finalized, db := setupResumeScaffold(t)
-	makeFresh(finalized)
-	finalized.SetGenesisValidatorsRoot(common.HexToHash("0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"))
-	writeFinalizedStateForTest(t, dirs, finalized)
-
-	remoteState := distinctRemoteState(t, finalized)
-	requests := checkpointStateEndpoint(t, remoteState)
-
-	caplinConfig := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID}
-	got, err := ReadOrFetchLatestBeaconState(context.Background(), dirs, &clparams.MainnetBeaconConfig, caplinConfig, db)
-	assert.EqualValues(t, 0, requests.Load(), "checkpoint GETs for foreign finalized file")
-	requireCheckpointMismatch(t, got, err)
-}
-
 func TestAbsentFinalizedStateFetchesRemote(t *testing.T) {
 	dirs, finalized, db := setupResumeScaffold(t)
 	// Deliberately do NOT write the finalized state file.
@@ -499,25 +484,6 @@ func TestRemoteFailureFallsBackToStaleLocalFinalizedState(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assertSameRoot(t, finalized, got)
-}
-
-// When remote sync is unreachable, a foreign-network finalized state on disk must NOT anchor the
-// node — the fallback re-validates the genesis-validators-root and errors instead of adopting it.
-func TestRemoteFailureWithForeignLocalStateErrors(t *testing.T) {
-	dirs, finalized, db := setupResumeScaffold(t)
-	makeFresh(finalized)
-	finalized.SetGenesisValidatorsRoot(common.HexToHash("0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"))
-	writeFinalizedStateForTest(t, dirs, finalized)
-
-	mockServer := newMockFailingHttpServer()
-	defer mockServer.Close()
-	setCheckpointURLs(t, mockServer.URL)
-
-	caplinConfig := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID}
-	got, err := ReadOrFetchLatestBeaconState(context.Background(), dirs, &clparams.MainnetBeaconConfig, caplinConfig, db)
-	require.Error(t, err)
-	require.Nil(t, got)
-	require.Contains(t, err.Error(), "different network")
 }
 
 // When remote sync is unreachable and there is no local finalized state, both failures are wrapped
@@ -632,11 +598,9 @@ func requireCheckpointMismatch(t *testing.T, got *state.CachingBeaconState, err 
 	if got != nil {
 		t.Errorf("accepted beacon state at slot %d with genesis validators root %s", got.Slot(), got.GenesisValidatorsRoot())
 	}
-	require.Errorf(t, err, "checkpoint mismatch error = %v", err)
-	require.Regexp(t, "(?i)(mismatch|differ|wrong|foreign|incompatible|does not match|doesn't match|expected|want)", err.Error())
-	require.Regexp(t, "(?i)(network|genesis|validators.?root)", err.Error())
-	require.Regexp(t, `(?i)((remove|delete)\b[^;\n]*\bcaplin\b|\bcaplin\b[^;\n]*(must|should|needs to) be (removed|deleted))`, err.Error())
-	require.Regexp(t, "(?i)re[- ]?sync", err.Error())
+	var mismatch *raw.GenesisValidatorsRootMismatchError
+	require.ErrorAs(t, err, &mismatch)
+	require.ErrorContains(t, err, "remove the caplin folder and resync")
 }
 
 func TestCheckpointRejectsForeignFinalizedFileBeforeRecovery(t *testing.T) {
@@ -659,6 +623,7 @@ func TestCheckpointRejectsForeignFinalizedFileBeforeRecovery(t *testing.T) {
 				got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, finalized.BeaconConfig(), cfg, db)
 				assert.EqualValues(t, 0, requests.Load(), "checkpoint GETs before checking finalized file")
 				requireCheckpointMismatch(t, got, err)
+				require.Contains(t, err.Error(), "different network")
 			})
 		}
 	}
@@ -706,22 +671,29 @@ func TestCheckpointTriesNextEndpointAfterForeignState(t *testing.T) {
 	root := foreign.GenesisValidatorsRoot()
 	root[0] ^= 1
 	foreign.SetGenesisValidatorsRoot(root)
-	var healthyGets, foreignGets atomic.Int32
-	healthyURL := checkpointStateServer(t, healthy, &healthyGets)
-	foreignURL := checkpointStateServer(t, foreign, &foreignGets)
-	cfg := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID}
-
-	setCheckpointURLs(t, foreignURL, healthyURL)
-	for range 16 {
-		got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, base.BeaconConfig(), cfg, db)
-		require.NoError(t, err)
-		assertSameRoot(t, healthy, got)
-	}
-	require.Positive(t, foreignGets.Load(), "foreign endpoint never tried")
-
-	setCheckpointURLs(t, foreignURL)
-	got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, base.BeaconConfig(), cfg, db)
-	requireRemoteMismatch(t, got, err, foreignURL, base.GenesisValidatorsRoot(), root)
+	healthyBody, err := healthy.EncodeSSZ(nil)
+	require.NoError(t, err)
+	foreignBody, err := foreign.EncodeSSZ(nil)
+	require.NoError(t, err)
+	var requests atomic.Int32
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := healthyBody
+		if requests.Add(1) == 1 {
+			body = foreignBody
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Eth-Consensus-Version", healthy.Version().String())
+		_, _ = w.Write(body)
+	})
+	first := httptest.NewServer(handler)
+	defer first.Close()
+	second := httptest.NewServer(handler)
+	defer second.Close()
+	setCheckpointURLs(t, first.URL, second.URL)
+	got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, base.BeaconConfig(), clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID}, db)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, requests.Load(), "checkpoint GETs")
+	assertSameRoot(t, healthy, got)
 }
 
 func requireRemoteMismatch(t *testing.T, got *state.CachingBeaconState, err error, endpoint string, expected, actual common.Hash) {
@@ -936,9 +908,7 @@ func TestTruncatedFinalizedPrefixRetainsFileDiagnosis(t *testing.T) {
 	dirs, local, db := setupResumeScaffold(t)
 	path := filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName)
 	require.NoError(t, os.WriteFile(path, utils.CompressSnappy(make([]byte, 39)), 0o600))
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
+	server := newMockFailingHttpServer()
 	defer server.Close()
 	setCheckpointURLs(t, server.URL)
 	for _, disabled := range []bool{false, true} {

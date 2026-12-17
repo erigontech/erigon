@@ -27,7 +27,7 @@ func RemoteCheckpointSyncEnabled(caplinConfig clparams.CaplinConfig) bool {
 // ReadOrFetchLatestBeaconState reads the latest beacon state from disk or fetches it from the network.
 // If remote checkpoint sync fails, it falls back to the local finalized state on disk.
 // If no local finalized state is available, it returns an error.
-// A genesis validators root mismatch, in the local file or from every remote endpoint, returns at once with no fallback.
+// A genesis validators root mismatch in the local file, or from any remote endpoint when no endpoint succeeds, returns at once with no fallback.
 func ReadOrFetchLatestBeaconState(ctx context.Context, dirs datadir.Dirs, beaconCfg *clparams.BeaconChainConfig, caplinConfig clparams.CaplinConfig, genesisDB genesisdb.GenesisDB) (*state.CachingBeaconState, error) {
 	genesisState, err := genesisDB.ReadGenesisState()
 	if err != nil {

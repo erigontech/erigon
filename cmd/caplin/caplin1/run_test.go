@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -68,6 +69,8 @@ func caplinStartCase(t *testing.T, name string, test func(*testing.T)) {
 	})
 }
 
+const hoodiGenesisURL = "https://github.com/eth-clients/hoodi/raw/main/metadata/genesis.ssz"
+
 type genesisTransport func(*http.Request) (*http.Response, error)
 
 func (f genesisTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
@@ -88,7 +91,7 @@ func checkCaplinStart(t *testing.T, dirs datadir.Dirs, cfg clparams.CaplinConfig
 	defer server.Close()
 	clparams.ConfigurableCheckpointsURLs = []string{server.URL}
 	http.DefaultClient = &http.Client{Transport: genesisTransport(func(r *http.Request) (*http.Response, error) {
-		if hoodiSSZ != nil && r.Method == "GET" && r.URL.String() == "https://github.com/eth-clients/hoodi/raw/main/metadata/genesis.ssz" {
+		if hoodiSSZ != nil && r.Method == "GET" && r.URL.String() == hoodiGenesisURL {
 			downloads.Add(1)
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/octet-stream"}}, Body: io.NopCloser(bytes.NewReader(hoodiSSZ))}, nil
 		}
@@ -117,10 +120,20 @@ func checkCaplinStart(t *testing.T, dirs datadir.Dirs, cfg clparams.CaplinConfig
 	if err == nil {
 		t.Fatal("foreign genesis accepted without an error")
 	}
-	require.Regexp(t, "(?i)(mismatch|differ|wrong|foreign|incompatible|does not match|doesn't match|expected|want)", err.Error())
-	require.Regexp(t, "(?i)(network|genesis|validators.?root)", err.Error())
-	require.Regexp(t, `(?i)((remove|delete)\b[^;\n]*\bcaplin\b|\bcaplin\b[^;\n]*(must|should|needs to) be (removed|deleted))`, err.Error())
-	require.Regexp(t, "(?i)re[- ]?sync", err.Error())
+	var mismatch *raw.GenesisValidatorsRootMismatchError
+	require.ErrorAs(t, err, &mismatch)
+	if hoodiSSZ == nil {
+		require.ErrorContains(t, err, "remove the caplin folder and resync")
+		return
+	}
+	expected, rootErr := initial_state.GetGenesisValidatorsRoot(chainspec.HoodiChainID)
+	require.NoError(t, rootErr)
+	actual, rootErr := raw.GenesisValidatorsRootFromSSZ(hoodiSSZ)
+	require.NoError(t, rootErr)
+	for _, want := range []string{hoodiGenesisURL, expected.String(), actual.String()} {
+		require.ErrorContains(t, err, want)
+	}
+	require.NotContains(t, err.Error(), "remove the caplin folder")
 }
 
 func embeddedGenesis(t *testing.T, name string) (clparams.NetworkType, *state.CachingBeaconState) {
@@ -141,9 +154,6 @@ func TestCaplinRejectsAnotherNetworksFolder(t *testing.T) {
 				_, st := embeddedGenesis(t, pair[0])
 				db := genesisdb.NewGenesisDB(st.BeaconConfig(), dirs.CaplinGenesis)
 				require.NoError(t, db.Initialize(st))
-				b, err := st.EncodeSSZ(nil)
-				require.NoError(t, err)
-				require.NoError(t, os.WriteFile(filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName), utils.CompressSnappy(b), 0o600))
 				_, _, id, err := clparams.GetConfigsByNetworkName(target)
 				require.NoError(t, err)
 				checkCaplinStart(t, dirs, clparams.CaplinConfig{NetworkId: id}, nil, target == pair[0])

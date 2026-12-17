@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -33,7 +34,10 @@ import (
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
-const hoodiGenesisValidatorsRoot = "0x212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f"
+const (
+	hoodiGenesisValidatorsRoot = "0x212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f"
+	hoodiGenesisURL            = "https://github.com/eth-clients/hoodi/raw/main/metadata/genesis.ssz"
+)
 
 func downloadGenesisState(ctx context.Context, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
@@ -112,11 +116,14 @@ func GetGenesisState(ctx context.Context, network clparams.NetworkType) (*state.
 	compressed, version, embedded := embeddedGenesisState(network)
 	if network == chainspec.HoodiChainID {
 		// Download genesis state by wget the url
-		encodedState, err := downloadGenesisState(ctx, "https://github.com/eth-clients/hoodi/raw/main/metadata/genesis.ssz")
+		encodedState, err := downloadGenesisState(ctx, hoodiGenesisURL)
 		if err != nil {
 			return nil, err
 		}
 		if err := raw.ValidateGenesisValidatorsRootSSZ(common.HexToHash(hoodiGenesisValidatorsRoot), encodedState); err != nil {
+			if mismatch, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
+				mismatch.Endpoint = hoodiGenesisURL
+			}
 			return nil, err
 		}
 		if err := returnState.DecodeSSZ(encodedState, int(clparams.DenebVersion)); err != nil {

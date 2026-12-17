@@ -417,9 +417,6 @@ func New(
 		config.CaplinConfig.NetworkId = clparams.CustomNetwork
 	}
 	config.InternalCL = config.InternalCL && (clparams.EmbeddedSupported(uint64(config.CaplinConfig.NetworkId)) || config.CaplinConfig.IsDevnet())
-	if config.InternalCL {
-		backend.caplinErr = make(chan error, 1)
-	}
 	if downloaderCfg != nil && publicName != "" && downloaderCfg.WebSeedUrls == nil {
 		webseeds, _ := snapcfg.Webseeds(ctx, publicName)
 		if err := downloaderCfg.SetWebseeds(webseeds); err != nil {
@@ -987,6 +984,7 @@ func New(
 	backend.engineBackendRPC = engineBackendRPC
 	// If we choose not to run a consensus layer, run our embedded.
 	if config.InternalCL {
+		backend.caplinErr = make(chan error, 1)
 		config.CaplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
 		if config.CaplinConfig.EnableEngineAPI {
 			executionEngine, err = executionclient.NewExecutionClientEngineLocal(
