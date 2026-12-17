@@ -245,6 +245,11 @@ type Orchestrator struct {
 	postIndexed     func(ctx context.Context) error
 	postIndexedDone bool
 
+	// postIndexedErr is the last error postIndexed returned. Kept so the
+	// gate can say why it is shut: the retry is driven by the next
+	// inventory ChangeSet and reports nothing on its own.
+	postIndexedErr error
+
 	// postIndexedRecheck is how often the gate is re-evaluated without a
 	// ChangeSet. Zero means defaultPostIndexedRecheck; tests shorten it.
 	postIndexedRecheck time.Duration
@@ -1284,15 +1289,84 @@ func (o *Orchestrator) tryFireInitialStateReady(ctx context.Context) {
 	if !postIndexedDone {
 		if err := postIndexed(ctx); err != nil {
 			o.log.Warn("[flow] postIndexed failed; will retry on next ChangeSet", "err", err)
+			o.peerMu.Lock()
+			o.postIndexedErr = err
+			o.peerMu.Unlock()
 			return
 		}
 		o.peerMu.Lock()
 		o.postIndexedDone = true
+		o.postIndexedErr = nil
 		o.peerMu.Unlock()
 	}
 
 	o.fireInitialStateReady()
 }
+
+// InitialStateGateReport names the gate holding InitialStateReady shut,
+// with the counts that move while it progresses, and is empty once the
+// signal has fired. Mirrors the stack in tryFireInitialStateReady. A
+// caller watching the text for change can tell a start that is working
+// from one that has stopped.
+func (o *Orchestrator) InitialStateGateReport() string {
+	if o == nil {
+		return "nil orchestrator"
+	}
+	o.peerMu.Lock()
+	fired := o.stateReadyFired
+	awaiting := o.awaitingBootstrap
+	statePending := o.statePending
+	postIndexed := o.postIndexed
+	postIndexedDone := o.postIndexedDone
+	postIndexedErr := o.postIndexedErr
+	phase1 := make([]string, 0, len(o.phase1Files))
+	for name := range o.phase1Files {
+		phase1 = append(phase1, name)
+	}
+	o.peerMu.Unlock()
+
+	switch {
+	case fired:
+		return ""
+	case awaiting:
+		return "awaitingBootstrap: the bootstrap manifest has not been processed"
+	case statePending > 0:
+		return fmt.Sprintf("statePending=%d", statePending)
+	case postIndexed == nil:
+		return gateOpenReport
+	}
+
+	indexed, firstNotIndexed := 0, ""
+	if o.storage != nil {
+		if inv := o.storage.Inventory(); inv != nil {
+			slices.Sort(phase1)
+			for _, name := range phase1 {
+				e, ok := inv.GetByName(name)
+				if !ok || e.State < snapshot.LifecycleIndexed {
+					if firstNotIndexed == "" {
+						firstNotIndexed = name
+					}
+					continue
+				}
+				indexed++
+			}
+		}
+	}
+	if indexed < len(phase1) {
+		return fmt.Sprintf("phase1 indexed %d/%d, waiting on %s", indexed, len(phase1), firstNotIndexed)
+	}
+	if !postIndexedDone {
+		if postIndexedErr != nil {
+			return fmt.Sprintf("postIndexed failed: %v", postIndexedErr)
+		}
+		return "postIndexed has not completed"
+	}
+	return gateOpenReport
+}
+
+// gateOpenReport marks a gate with nothing outstanding that has still not
+// fired — the signal is on its way rather than blocked.
+const gateOpenReport = "(gate open)"
 
 // phase was in flight. Safe to call concurrently — the state-ready flag
 // serialises.

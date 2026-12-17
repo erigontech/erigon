@@ -475,23 +475,46 @@ reclaimable the moment the frontier moves, so when to release it is readable
 from the file set. A node still holding it afterwards holds a reclaimable file
 rather than obeying a second policy.
 
-### The three starts
+### One start, different data
 
-A start differs in which manifest assembled the set, and in whether the
-database still answers. Three cases exhaust it:
+A start is one process: read the local file set, take the frontier from it,
+name what is missing, obtain it, resume. The cases differ in the data the
+process runs against, not in the process.
 
-| Start | Manifest | Files | Database |
-|---|---|---|---|
-| first | advertised | none | none |
-| restart | the node's own | held | answers |
-| after the database is removed | the node's own | held | none |
+| | agreed manifest | produced, unpublished | withheld | non-canonical | database |
+|---|---|---|---|---|---|
+| first start | to be established | — | — | — | — |
+| restart | held | may hold | may hold | may hold | answers |
+| after the database is removed | held | may hold | may hold | may hold | — |
 
-The first two differ in who assembled the set; the last two differ in whether
-the database answers, and only the last puts the startability question to the
-node's own files. A first start fetches a set a supplier assembled, so it is
-startable whenever the supplier is. A start after the database is removed has
-only what the node narrowed for itself, which is why that case is the one worth
-testing and the one a narrowing keyed on someone else's frontier gets wrong.
+A first start is the case where the local set is exactly the agreed
+manifest, because nothing has been produced yet, and the one step it adds
+is establishing that manifest for the first time. Every later start reads a
+set the agreed manifest does not describe, since what a node holds is that
+manifest plus what it has produced and not yet published, plus what it holds
+and never will publish, plus what it holds at a generation that is no longer
+canonical.
+
+Startability is a question about that whole set, because execution resumes
+from what is on disk whatever its publication status. So the frontier is
+read from the local set and never from a manifest: a manifest describes the
+population, and only on a first start does it also describe this node.
+
+### A start-up failure must end the start
+
+Every gate in front of execution retries when the next change arrives, so
+none of them ends on its own: a manifest that never comes, a file no
+supplier serves, post-download work that keeps failing, and a validator that
+keeps pausing all leave the node up and silent. A start therefore carries one
+bound, placed where execution waits for storage, and the bound is on the
+gate's reported progress standing still rather than on elapsed time — a
+first start legitimately holds the gate shut for as long as its download
+takes.
+
+When the bound expires the start fails, naming the gate still shut, and the
+node stops through its ordinary shutdown. It does not exit under itself: the
+contexts are cancelled and the components close, because a start-up failure
+is a stop, not a crash.
 
 ## 6. Optional data that cannot be reproduced
 

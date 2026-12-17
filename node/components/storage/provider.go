@@ -1258,6 +1258,16 @@ func (p *Provider) scanLocalBlockFilesAtStartup(inv *snapshot.Inventory) {
 	}
 }
 
+// InitialStateGateReport reports why the orchestrator has not signalled
+// InitialStateReady yet, for a waiter that must tell a slow start from a
+// stalled one.
+func (p *Provider) InitialStateGateReport() string {
+	if p == nil || p.Orchestrator == nil {
+		return "storage provider not initialised"
+	}
+	return p.Orchestrator.InitialStateGateReport()
+}
+
 // BootstrapFromPreverified seeds the orchestrator with a synthetic
 // peer-manifest derived from preverified.toml so a fresh publisher can
 // drive its initial download even when no V2-advertising peer is

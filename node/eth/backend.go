@@ -1798,6 +1798,7 @@ func New(
 	// the framework's RW tx. Without this, the two writers deadlock.
 	if backend.components.Storage != nil && backend.components.Storage.InitialStateReady != nil {
 		pipelineExecutor.SetInitialStateReady(backend.components.Storage.InitialStateReady)
+		pipelineExecutor.SetInitialStateGateReport(backend.components.Storage.InitialStateGateReport)
 	}
 
 	hook := stageloop.NewHook(backend.sentryCtx, backend.notifications, backend.stagedSync, backend.chainConfig, backend.logger, dispatcher, backend.sentryProvider.Client.SetStatus, statusDataProvider, backend.sentryProvider.ExecutionP2PPublisher, blockReader)

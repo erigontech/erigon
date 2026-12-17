@@ -70,6 +70,11 @@ type PipelineExecutor struct {
 	// nil → no wait (legacy mode, non-V2 paths).
 	initialStateReady <-chan struct{}
 
+	// initialStateGateReport, when non-nil, describes why
+	// initialStateReady has not fired. The text carries the gate's own
+	// counts, so the watchdog reads a change in it as progress.
+	initialStateGateReport func() string
+
 	// pendingSnapshotReconcile is set by the mode-B unwind path after
 	// it has trimmed snapshot files. The next RunLoop reads + clears it
 	// and passes FirstCycle=true to Sync.Run so OtterSync's
@@ -89,6 +94,12 @@ type PipelineExecutor struct {
 // wires this in backend.go after storage.Initialize.
 func (pe *PipelineExecutor) SetInitialStateReady(ch <-chan struct{}) {
 	pe.initialStateReady = ch
+}
+
+// SetInitialStateGateReport installs a description of why the storage
+// gate is still shut, used to tell a slow start from a stalled one.
+func (pe *PipelineExecutor) SetInitialStateGateReport(fn func() string) {
+	pe.initialStateGateReport = fn
 }
 
 // SignalSnapshotReconcileNeeded marks the next RunLoop cycle as
@@ -312,6 +323,80 @@ func watchdogStep(stuckIters, lastExecProgress, curExecProgress uint64) (uint64,
 	}
 }
 
+// initialStateStallWarn / initialStateStallAbort bound the wait on the
+// storage gate. A first start holds the gate shut for as long as the
+// initial file set takes to download, so the bound is on the gate's report
+// standing still rather than on how long the gate has been shut.
+const (
+	initialStateStallWarn  = 10 * time.Minute
+	initialStateStallAbort = 30 * time.Minute
+)
+
+type gateWatchdogAction int
+
+const (
+	gateContinue gateWatchdogAction = iota
+	gateWarn
+	gateAbort
+)
+
+// gateWatchdogStep advances the storage-gate stall clock by one tick and
+// reports the action the caller should take. A changed report is progress
+// and resets the clock; WARN fires once, ABORT on every tick from the
+// bound on so the caller cannot accidentally suppress it.
+func gateWatchdogStep(stalled time.Duration, last, cur string, tick time.Duration) (time.Duration, string, gateWatchdogAction) {
+	if cur != last {
+		return 0, cur, gateContinue
+	}
+	stalled += tick
+	switch {
+	case stalled >= initialStateStallAbort:
+		return stalled, last, gateAbort
+	case stalled >= initialStateStallWarn && stalled-tick < initialStateStallWarn:
+		return stalled, last, gateWarn
+	default:
+		return stalled, last, gateContinue
+	}
+}
+
+// awaitInitialState waits for the storage component's post-download work.
+// Every gate in that stack retries on the next inventory ChangeSet and so
+// has no exit of its own; this wait is the one place their failures can
+// surface, and it surfaces them as an error the caller halts the node on
+// through its ordinary stop path.
+func (pe *PipelineExecutor) awaitInitialState(ctx context.Context) error {
+	if pe.initialStateReady == nil {
+		return nil
+	}
+	const tick = 30 * time.Second
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+	var stalled time.Duration
+	var last string
+	for {
+		select {
+		case <-pe.initialStateReady:
+			pe.logger.Info("[exec] storage signalled initialStateReady, opening framework tx")
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			cur := "(no gate report wired)"
+			if pe.initialStateGateReport != nil {
+				cur = pe.initialStateGateReport()
+			}
+			var action gateWatchdogAction
+			stalled, last, action = gateWatchdogStep(stalled, last, cur, tick)
+			switch action {
+			case gateWarn:
+				pe.logger.Warn("[exec] storage gate has not advanced", "stalled", stalled, "gate", last)
+			case gateAbort:
+				return fmt.Errorf("PipelineExecutor.ProcessFrozenBlocks: storage gate shut and unchanged for %s: %s", stalled, last)
+			}
+		}
+	}
+}
+
 // snapshotStageProgress returns a compact "stage=N stage=N ..." string of
 // every AllStages entry's current progress. Diagnostic-only, used by the
 // RunLoop watchdog to show which stages advanced vs stalled.
@@ -362,13 +447,8 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 	// stage_snapshots.go's open tx). By the time the signal fires,
 	// storage has committed all its writes; we open a fresh tx and
 	// run stages normally.
-	if pe.initialStateReady != nil {
-		select {
-		case <-pe.initialStateReady:
-			pe.logger.Info("[exec] storage signalled initialStateReady, opening framework tx")
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	if err := pe.awaitInitialState(ctx); err != nil {
+		return err
 	}
 
 	tx, err := pe.db.BeginTemporalRw(ctx)

@@ -110,8 +110,10 @@ hex_to_dec() { printf '%d\n' "$1"; }
 
 # Bounds for the Phase 3a/3b restarts. A restart with the database intact
 # returns at once; one without it re-executes from the files frontier.
-RECOVERY_DEADLINE_SEC="${RECOVERY_DEADLINE_SEC:-3600}"
-RECOVERY_STAGNATION_POLL_LIMIT="${RECOVERY_STAGNATION_POLL_LIMIT:-20}"
+# The stagnation bound sits above the node's own storage-gate bound so the
+# node names which gate is shut before the harness gives up on it.
+RECOVERY_DEADLINE_SEC="${RECOVERY_DEADLINE_SEC:-5400}"
+RECOVERY_STAGNATION_POLL_LIMIT="${RECOVERY_STAGNATION_POLL_LIMIT:-80}"
 
 # The launcher truncates its stdout capture, so a restart moves the
 # previous start's copy aside. Erigon's own rotating log under
