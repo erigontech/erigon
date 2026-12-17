@@ -189,11 +189,6 @@ func (v *CaplinView) BeaconBlocksSegment(slot uint64) (*snapshotsync.VisibleSegm
 	return v.base.Segment(snaptype.BeaconBlocks, slot)
 }
 
-func (v *CaplinView) frozen(slot uint64) bool {
-	_, ok := v.BeaconBlocksSegment(slot)
-	return ok
-}
-
 func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
 	tmpDir, snapDir := dirs.Tmp, dirs.Snap
 
@@ -541,20 +536,19 @@ func (s *CaplinSnapshots) ReadFrozenBeaconBlockBodyForIntegrity(slot uint64) (*c
 func (s *CaplinSnapshots) ReadHeader(slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
 	view := s.View()
 	defer view.Close()
-	return s.readHeader(view, slot, tx)
+	sn, ok := view.BeaconBlocksSegment(slot)
+	if !ok {
+		return nil, 0, common.Hash{}, nil
+	}
+	return s.readHeader(sn, slot, tx)
 }
 
-func (s *CaplinSnapshots) readHeader(view *CaplinView, slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
+func (s *CaplinSnapshots) readHeader(sn *snapshotsync.VisibleSegment, slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			panic(fmt.Sprintf("ReadHeader(%d), %s, %s\n", slot, rec, dbg.Stack()))
 		}
 	}()
-
-	sn, ok := view.BeaconBlocksSegment(slot)
-	if !ok {
-		return nil, 0, common.Hash{}, nil
-	}
 
 	buf, err := sn.Get(slot)
 	if err != nil {
