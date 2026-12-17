@@ -321,7 +321,8 @@ func requireEquivocating(t *testing.T, store *ForkChoiceStore, indices []uint64,
 	}
 }
 
-// The test store keeps the anchor as its head, so the imported block is off the head chain.
+// The imported block is not published as the head, so it is off the head chain and its slashed validators are still
+// slashable on the head state.
 func TestOnBlockMarksAttesterSlashingIndicesEquivocating(t *testing.T) {
 	for _, fixture := range blockSlashingFixtures {
 		for _, fullValidation := range slices.Compact([]bool{false, fixture.fullValidation}) {
@@ -333,7 +334,8 @@ func TestOnBlockMarksAttesterSlashingIndicesEquivocating(t *testing.T) {
 					subscription := test.store.emitters.Operation().Subscribe(operations)
 					defer subscription.Unsubscribe()
 
-					importOverlapBlockWithValidation(t, test, block, fullValidation)
+					tickOverlapStore(test, block)
+					require.NoError(t, test.store.OnBlock(t.Context(), block, true, fullValidation, false))
 
 					requireEquivocating(t, test.store, intersection, true)
 					slashing := block.Block.Body.AttesterSlashings.Get(0)
@@ -341,8 +343,9 @@ func TestOnBlockMarksAttesterSlashingIndicesEquivocating(t *testing.T) {
 					require.Equal(t, 1, slashings.Len())
 					require.True(t, slashings.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 					require.Empty(t, operations)
+					require.Equal(t, test.graph.AnchorRoot(), test.manager.HeadRoot())
 					require.ErrorIs(t, test.store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
-					require.Error(t, test.store.OnAttesterSlashing(slashing, false, true))
+					require.ErrorIs(t, test.store.OnAttesterSlashing(slashing, false, true), ErrIgnore)
 					require.Equal(t, 1, slashings.Len())
 				})
 			}
@@ -426,29 +429,31 @@ func TestBlockAttesterSlashingWithoutJustifiedState(t *testing.T) {
 	require.Zero(t, store.operationsPool.AttesterSlashingsPool.Len())
 }
 
-// The indices limit of a slashing follows the fork of the block that carries it. A block slashing checked against a
-// justified state from before Electra keeps the Electra limit.
-func TestBlockAttesterSlashingIndicesLimitFollowsTheBlockFork(t *testing.T) {
-	blocks, anchor, _ := tests.GetCapellaRandom()
-	cfg := anchor.BeaconConfig()
-	fixture := blocks[0].Block.Body.AttesterSlashings.Get(0)
-	limit := state.MaxIndexedAttestationIndices(cfg, clparams.ElectraVersion)
-	count := state.MaxIndexedAttestationIndices(cfg, anchor.Version()) + 1
-	require.Greater(t, limit, count)
-	indexed := func(data *solid.AttestationData) *cltypes.IndexedAttestation {
-		indices := solid.NewRawUint64List(int(limit), nil)
-		for index := range count {
-			indices.Append(index)
-		}
-		return &cltypes.IndexedAttestation{AttestingIndices: indices, Data: data}
-	}
-	slashing := &cltypes.AttesterSlashing{Attestation_1: indexed(fixture.Attestation_1.Data), Attestation_2: indexed(fixture.Attestation_2.Data)}
+// A block slashing checked against a justified state from before Electra keeps the Electra indices limit. The config of
+// the justified state has a limit of one index per committee, so two indices are over its own limit.
+func TestOnBlockAttesterSlashingIndicesLimitFollowsTheBlockFork(t *testing.T) {
+	blocks, _, _ := tests.GetElectraRandom()
+	test, block, _ := newBlockSlashingStore(t, blockSlashingFixtures[2], false)
+	block.Block.Body.AttesterSlashings = blocks[1].Block.Body.AttesterSlashings
+	intersection, err := attesterSlashingIntersection(block.Block.Body.AttesterSlashings.Get(0))
+	require.NoError(t, err)
+	anchorRoot := test.graph.AnchorRoot()
+	anchor, err := test.store.GetStateAtBlockRoot(anchorRoot)
+	require.NoError(t, err)
+	electraCfg := *anchor.BeaconConfig()
+	electraCfg.AltairForkEpoch, electraCfg.BellatrixForkEpoch, electraCfg.CapellaForkEpoch, electraCfg.DenebForkEpoch, electraCfg.ElectraForkEpoch = 0, 0, 0, 0, 0
+	test.store.beaconCfg = &electraCfg
+	justifiedCfg := electraCfg
+	justifiedCfg.MaxValidatorsPerCommittee = 1
+	justified := state.New(&justifiedCfg)
+	require.NoError(t, anchor.CopyInto(justified))
+	justified.SetVersion(clparams.DenebVersion)
+	require.Greater(t, uint64(len(intersection)), state.MaxIndexedAttestationIndices(&justifiedCfg, justified.Version()))
+	require.NoError(t, test.manager.OnHeadStateWithBlockRoot(justified, anchorRoot))
 
-	_, err := attesterSlashingInputs(anchor, slashing, anchor.Version())
-	require.ErrorContains(t, err, "too many attesting indices")
-	_, err = attesterSlashingInputs(anchor, slashing, clparams.ElectraVersion)
-	require.Error(t, err, "the fixture has fewer validators than the limit")
-	require.NotContains(t, err.Error(), "too many attesting indices")
+	importOverlapBlockWithValidation(t, test, block, false)
+
+	requireEquivocating(t, test.store, intersection, true)
 }
 
 // The justified state still holds the validators of a recent slashing as unslashed, so only the equivocating set keeps
