@@ -2524,6 +2524,33 @@ func TestFullPayloadSourceReusesDecodedRequests(t *testing.T) {
 	require.Equal(t, 1, reads)
 }
 
+func TestFullPayloadSourceConvertsPreHezeParentRequests(t *testing.T) {
+	beaconState, handler, _, store, _ := setupGloasPreparationTest(t)
+	requests := cltypes.NewExecutionRequestsWithVersion(handler.beaconChainCfg, clparams.GloasVersion)
+	requests.BuilderExits.Append(&solid.BuilderExitRequest{PubKey: common.Bytes48{1}})
+	store.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+		return &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{ExecutionRequests: requests}}, nil
+	}
+
+	gloasSource := handler.executionPayloadSourceForGloasPath(beaconState, common.Hash{1}, gloasPayloadPathFull)
+	require.Same(t, requests, gloasSource.parentExecutionRequests)
+
+	beaconState.SetVersion(clparams.HezeVersion)
+	hezeSource := handler.executionPayloadSourceForGloasPath(beaconState, common.Hash{2}, gloasPayloadPathFull)
+	require.Nil(t, hezeSource.fallbackCause)
+	converted := hezeSource.parentExecutionRequests
+	require.Equal(t, clparams.HezeVersion, converted.Version())
+	require.Equal(t, 1, converted.BuilderExits.Len())
+	require.Zero(t, converted.ValidatorPQRegistrations.Len())
+	require.Zero(t, converted.BuilderPQRegistrations.Len())
+
+	oldRoot, err := requests.HashSSZ()
+	require.NoError(t, err)
+	gloasRoot, err := converted.ToGloas().HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, oldRoot, gloasRoot)
+}
+
 func TestFullPayloadSourceCoalescesConcurrentRequestReads(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_, handler, _, store, _ := setupGloasPreparationTest(t)

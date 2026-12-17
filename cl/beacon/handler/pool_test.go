@@ -634,6 +634,7 @@ func TestPostPoolBodyLimits(t *testing.T) {
 		voluntaryExitService:    exitService,
 		proposerSlashingService: slashingService,
 	}
+	setDutiesClockEpoch(handler, cfg.AltairForkEpoch)
 	exit, err := json.Marshal(&cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{}})
 	require.NoError(t, err)
 	slashing, err := json.Marshal(&cltypes.ProposerSlashing{
@@ -797,6 +798,7 @@ func TestPostPoolBatchItemLimits(t *testing.T) {
 	cfg.MaxValidatorsPerCommittee = 3
 	cfg.SyncCommitteeSize = 32
 	handler := &ApiHandler{beaconChainCfg: &cfg}
+	setDutiesClockEpoch(handler, cfg.AltairForkEpoch)
 
 	attestation := &solid.Attestation{
 		AggregationBits: solid.BitlistFromBytes([]byte{0x03}, int(cfg.MaxValidatorsPerCommittee)),

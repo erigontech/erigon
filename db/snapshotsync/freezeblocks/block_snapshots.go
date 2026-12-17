@@ -594,7 +594,7 @@ var bufPool = sync.Pool{
 }
 
 // DumpTxs - [from, to)
-// Format: hash[0]_1byte + sender_address_2bytes + txnRlp
+// Format: hash[0]_1byte + sender_address_20bytes + txnRlp
 func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFrom, blockTo uint64, _ firstKeyGetter, collect func([]byte) error, workers int, lvl log.Lvl, logger log.Logger) (lastTx uint64, err error) {
 	logEvery := time.NewTicker(20 * time.Second)
 	defer logEvery.Stop()

@@ -722,6 +722,14 @@ func (a *ApiHandler) PostEthV1BeaconPoolSyncCommittees(w http.ResponseWriter, r 
 		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
 	}
+	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil && len(msgs) > 0 {
+		failures := make([]poolingFailure, len(msgs))
+		for idx := range failures {
+			failures[idx] = poolingFailure{Index: idx, Message: err.Message}
+		}
+		a.writePoolingFailures(w, failures)
+		return
+	}
 
 	failures := []poolingFailure{}
 	var admissionErr error
@@ -730,7 +738,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolSyncCommittees(w http.ResponseWriter, r 
 		var publishingSubnets []uint64
 		if err := a.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
 			// A phase0 head has zero-filled sync committees, so no validator would be found in them.
-			if headState.Version() < clparams.AltairVersion {
+			if !headState.Version().HasSyncCommittee() {
 				return errors.New("head state is before Altair and has no sync committee")
 			}
 			publishingSubnets, err = subnets.ComputeSubnetsForSyncCommittee(headState, v.Slot, v.ValidatorIndex)
@@ -823,6 +831,14 @@ func (a *ApiHandler) PostEthV1ValidatorContributionsAndProofs(w http.ResponseWri
 	msgs, err := decodePoolJSONList[cltypes.SignedContributionAndProof](w, r, a.beaconChainCfg.SyncCommitteeSize, contributionBytes)
 	if err != nil {
 		beaconhttp.WrapEndpointError(err).WriteTo(w)
+		return
+	}
+	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil && len(msgs) > 0 {
+		failures := make([]poolingFailure, len(msgs))
+		for idx := range failures {
+			failures[idx] = poolingFailure{Index: idx, Message: err.Message}
+		}
+		a.writePoolingFailures(w, failures)
 		return
 	}
 	failures := []poolingFailure{}
