@@ -193,9 +193,11 @@ Both methods need commitment history for any block above genesis, so sync the no
 ```
 
 `eth_getWitness requires commitment history` means the node lacks commitment history.
-In head-capture mode (`--witness.cache.head-capture`), both methods report an
-out-of-window error above genesis. `commitment history pruned` gives the start of
-commitment history and the first transaction number of the requested block.
+A node without commitment history that runs the head-capture witness cache
+(`--witness.cache.blocks` with `--witness.cache.head-capture`) reports
+`requested block is outside the head-capture witness cache window` instead, for every
+block above genesis. `commitment history pruned` gives the start of commitment history
+and the first transaction number of the requested block.
 
 ### eth\_fillTransaction
 
