@@ -274,16 +274,12 @@ def run(enclave):
             expected = rpc(execution[source-1], "eth_getBlockReceipts", canonical["hash"])
             if expected is None:
                 raise RPCUnavailable(f"node {source}: receipts at {number} are not available")
+            check_block_receipts(canonical, expected)
             source_name = "branch A" if source == branch_a_node else "witness"
-            transactions = canonical["transactions"]
             for receipt in receipts:
                 tx_hash = receipt["transactionHash"]
-                if (receipt["blockHash"], number) != (canonical["hash"], canonical["number"]):
-                    return f"stale receipt for {tx_hash}"
                 index = int(receipt["transactionIndex"], 16)
-                if not 0 <= index < len(transactions) or transactions[index] != tx_hash:
-                    return f"receipt for {tx_hash} points to index {index} in block {canonical['hash']}"
-                if index >= len(expected) or receipt != expected[index]:
+                if not 0 <= index < len(expected) or receipt != expected[index]:
                     return f"receipt for {tx_hash} differs from {source_name} block receipts at {number}[{index}]"
 
         if missing_receipts:

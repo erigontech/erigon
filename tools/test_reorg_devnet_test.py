@@ -20,6 +20,12 @@ HEAD_AT_CATCHUP = 110
 FINALIZED_AT_CATCHUP = (5, 6, 7, 5, 6, 5)
 
 
+def empty_tip(block):
+    if block and block["hash"] == "A-110":
+        return dict(block, hash="other-110", transactions=[])
+    return block
+
+
 class ReorgRecoveryTests(unittest.TestCase):
     def run_recovery(self, *, next_height=114, next_epoch=8, rpc_overrides=None,
                      witness_overrides=None, restarted_witness_overrides=None, remined_height=29,
@@ -27,7 +33,7 @@ class ReorgRecoveryTests(unittest.TestCase):
         enclave = "-reorg-test"
         services_by_port = {}
         branches = ["A"] * 6
-        partitioned = healed = restarted = False
+        partitioned = healed = False
         finalized_reads = 0
         elapsed = 0
         running_beacons = set(range(1, 7))
@@ -40,7 +46,7 @@ class ReorgRecoveryTests(unittest.TestCase):
         remined_tx = f"tx-A-{remined_height}-1"
 
         def head(node):
-            if restarted:
+            if restarted_at is not None:
                 # The witness catches up before the next blocks are produced.
                 if elapsed == restarted_at and node == 4:
                     return 100
@@ -68,7 +74,7 @@ class ReorgRecoveryTests(unittest.TestCase):
             } for i, tx in enumerate(block["transactions"])]
 
         def cli(command, **kwargs):
-            nonlocal restarted, restarted_at
+            nonlocal restarted_at
             if command[0] == "docker":
                 if command[1] == "ps":
                     return "\n".join(f"beacon-{node}" for node in range(1, 7))
@@ -93,7 +99,6 @@ class ReorgRecoveryTests(unittest.TestCase):
                 else:
                     stopped_validators.remove(command[5])
             if command[2] == "start" and command[5].startswith("el-"):
-                restarted = True
                 restarted_at = elapsed
             return ""
 
@@ -123,7 +128,7 @@ class ReorgRecoveryTests(unittest.TestCase):
                 return {}
 
             node = int(service.split("-")[1]) - 1
-            overrides = restarted_witness_overrides if restarted else witness_overrides
+            overrides = restarted_witness_overrides if restarted_at is not None else witness_overrides
             witness_override = overrides.get(operation) if node == 4 and overrides else None
             if url.endswith("/debug/fork_choice"):
                 return {"fork_choice_nodes": [{
@@ -132,7 +137,7 @@ class ReorgRecoveryTests(unittest.TestCase):
                 }]}
             if url.endswith("/finality_checkpoints"):
                 epoch = 2
-                if restarted:
+                if restarted_at is not None:
                     epoch = FINALIZED_AT_CATCHUP[node] if finalized_reads < len(FINALIZED_AT_CATCHUP) else next_epoch
                     finalized_reads += 1
                 checkpoint = {"epoch": str(epoch), "root": f"0x{epoch:064x}"}
@@ -168,10 +173,10 @@ class ReorgRecoveryTests(unittest.TestCase):
             votes_ready = True
 
         output = io.StringIO()
-        with (patch.object(reorg.subprocess, "check_output", side_effect=cli),
-              patch.object(reorg, "request", side_effect=request),
-              patch.object(reorg.time, "monotonic", side_effect=lambda: elapsed),
-              patch.object(reorg.time, "sleep", side_effect=sleep),
+        with (patch.object(reorg.subprocess, "check_output", cli),
+              patch.object(reorg, "request", request),
+              patch.object(reorg.time, "monotonic", lambda: elapsed),
+              patch.object(reorg.time, "sleep", sleep),
               redirect_stdout(output)):
             reorg.run(enclave)
         self.assertEqual(set(range(1, 7)), running_beacons)
@@ -239,8 +244,9 @@ class ReorgRecoveryTests(unittest.TestCase):
             "wrong transaction order": lambda rows: rows[::-1],
             "missing transaction": lambda rows: rows[:1],
             "wrong index": lambda rows: [dict(row, transactionIndex="0x0") for row in rows],
+            "wrong block number": lambda rows: [dict(rows[0], blockNumber="0x0"), *rows[1:]],
         }.items():
-            for block_hash in ("A-28", "B-28"):
+            for block_hash in ("A-28", "B-28", "A-29"):
                 with self.subTest(name=name, block=block_hash), self.assertRaisesRegex(AssertionError, "receipt"):
                     self.run_recovery(rpc_overrides={
                         "eth_getBlockReceipts": lambda rows: change(rows) if rows[0]["blockHash"] == block_hash else rows,
@@ -288,11 +294,6 @@ class ReorgRecoveryTests(unittest.TestCase):
         def simulate(*, enters_chain, missing_receipt=False):
             mined = not enters_chain
 
-            def witness_block(block):
-                if block["hash"] == "A-110" and not mined:
-                    return dict(block, hash="other-110", transactions=[])
-                return block
-
             def receipt(row):
                 nonlocal mined
                 if row is None:
@@ -303,7 +304,7 @@ class ReorgRecoveryTests(unittest.TestCase):
                 return result
 
             self.run_recovery(remined_height=110, witness_overrides={
-                "eth_getBlockByNumber": witness_block,
+                "eth_getBlockByNumber": lambda block: block if mined else empty_tip(block),
                 "eth_getTransactionReceipt": receipt,
                 "eth_getBlockReceipts": lambda rows: [] if not mined and rows[0]["blockHash"] == "A-110" else rows,
             })
@@ -325,21 +326,16 @@ class ReorgRecoveryTests(unittest.TestCase):
                 changed_peer = url
                 return None if params[0] == "A-110" else []
             result = rpc(url, method, *params)
-            if url == changed_peer and method == "eth_getBlockByNumber" and result and result["hash"] == "A-110":
-                return dict(result, hash="other-110", transactions=[])
+            if url == changed_peer and method == "eth_getBlockByNumber":
+                return empty_tip(result)
             return result
 
         with patch.object(reorg, "rpc", change_tip):
             self.run_recovery(remined_height=110)
 
     def test_witness_may_have_a_different_tip_before_restart(self):
-        def other_tip(block):
-            if block["hash"] == "A-110":
-                return dict(block, hash="other-110", transactions=[])
-            return block
-
         self.run_recovery(remined_height=110, witness_overrides={
-            "eth_getBlockByNumber": other_tip,
+            "eth_getBlockByNumber": empty_tip,
             "eth_getTransactionReceipt": lambda row: None,
         })
 
