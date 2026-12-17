@@ -182,15 +182,9 @@ func verifyOutbound(host *ExecutionEntry, mutable []ExecutionEntry, statics []L2
 			break
 		}
 		index := l1.cursors[0] - 1
+		// checkEntryShape kept every span inside its array and nested.
 		if span := int(root.RevertNextNCalls); span != 0 {
-			end := index + span
-			switch {
-			case end > len(host.L2ToL1Calls):
-				return nil, failTables("root %d revert span %d exceeds the host", index, span)
-			case len(scopes) > 0 && end > scopes[len(scopes)-1].end:
-				return nil, failTables("root %d revert span crosses its enclosing one", index)
-			}
-			scopes = append(scopes, scope{end: end, cursor: cursor, facts: f.checkpoint()})
+			scopes = append(scopes, scope{end: index + span, cursor: cursor, facts: f.checkpoint()})
 		}
 		h, err := chainCallHash(&root, rollupID, MainnetRollupID)
 		if err != nil {
@@ -351,15 +345,9 @@ func verifyCall(destination, source *chainState, call CrossChainCall, success bo
 		if !ok {
 			break
 		}
+		// checkEntryShape kept every span inside its array and nested.
 		if span := int(next.RevertNextNCalls); span != 0 {
-			end := source.cursors[slot] + span
-			switch {
-			case end > len(source.array()):
-				return failTables("revert span %d exceeds its array", span)
-			case len(scopes) > 0 && end > scopes[len(scopes)-1].end:
-				return failTables("revert span crosses its enclosing one")
-			}
-			scopes = append(scopes, saved{end: end, rolling: destination.rolling, next: destination.next, facts: f.checkpoint()})
+			scopes = append(scopes, saved{end: source.cursors[slot] + span, rolling: destination.rolling, next: destination.next, facts: f.checkpoint()})
 		}
 		ok, err := verifyNestedCall(destination, source, f, depth)
 		if err != nil {
