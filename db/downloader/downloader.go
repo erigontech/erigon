@@ -399,44 +399,71 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 	}()
 	// The fs module should use forward slash style paths only. We need this guarantee for how we use
 	// the metainfo.Info.Name field for nested snapshot names.
-	err = fs.WalkDir(
-		os.DirFS(d.snapDir()),
-		".",
-		func(path string, de fs.DirEntry, err error) error {
-			if ctx.Err() != nil {
-				return context.Cause(ctx)
-			}
-			if err != nil {
-				d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
-				return nil
-			}
-			if de.IsDir() {
-				return nil
-			}
-			// Don't need relative file path here because we did it with os.DirFS.
-			name, ok := strings.CutSuffix(path, ".torrent")
-			if !ok {
-				return nil
-			}
-			t, complete, new, err := d.addTorrentIfComplete(name)
-			if err != nil {
-				if d.cfg.ManualDataVerification && errors.Is(err, errRefusedSnapshotPath) {
-					refused = append(refused, err)
-				}
-				d.log(log.LvlWarn, "add torrents from disk: skipping malformed torrent", "path", path, "err", err)
-				return nil
-			}
-			if !complete {
-				d.log(log.LvlDebug, "add torrents from disk: skipping incomplete torrent",
-					"name", name)
-				incompleteTorrents++
-			}
-			if new {
-				newTorrents = append(newTorrents, t)
+	snapFS := os.DirFS(d.snapDir())
+	var visitedDirs []fs.FileInfo
+	var walkFn fs.WalkDirFunc
+	walkFn = func(path string, de fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if err != nil {
+			d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
+			if d.cfg.ManualDataVerification {
+				refused = append(refused, fmt.Errorf("%w: snapshot path %q: %w", errRefusedSnapshotPath, path, err))
 			}
 			return nil
-		},
-	)
+		}
+		if de.IsDir() {
+			fi, err := fs.Stat(snapFS, path)
+			if err != nil {
+				d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
+				if d.cfg.ManualDataVerification {
+					refused = append(refused, fmt.Errorf("%w: snapshot path %q: %w", errRefusedSnapshotPath, path, err))
+				}
+				return fs.SkipDir
+			}
+			if slices.ContainsFunc(visitedDirs, func(v fs.FileInfo) bool { return os.SameFile(v, fi) }) {
+				return fs.SkipDir
+			}
+			visitedDirs = append(visitedDirs, fi)
+			return nil
+		}
+		if !de.Type().IsRegular() && !strings.HasSuffix(path, ".torrent") {
+			fi, err := fs.Stat(snapFS, path)
+			if err != nil {
+				d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
+				if d.cfg.ManualDataVerification {
+					refused = append(refused, fmt.Errorf("%w: snapshot path %q: %w", errRefusedSnapshotPath, path, err))
+				}
+			} else if fi.IsDir() {
+				return fs.WalkDir(snapFS, path, walkFn)
+			}
+			return nil
+		}
+		// Don't need relative file path here because we did it with os.DirFS.
+		name, ok := strings.CutSuffix(path, ".torrent")
+		if !ok {
+			return nil
+		}
+		t, complete, new, err := d.addTorrentIfComplete(name)
+		if err != nil {
+			if d.cfg.ManualDataVerification && errors.Is(err, errRefusedSnapshotPath) {
+				refused = append(refused, err)
+			}
+			d.log(log.LvlWarn, "add torrents from disk: skipping malformed torrent", "path", path, "err", err)
+			return nil
+		}
+		if !complete {
+			d.log(log.LvlDebug, "add torrents from disk: skipping incomplete torrent",
+				"name", name)
+			incompleteTorrents++
+		}
+		if new {
+			newTorrents = append(newTorrents, t)
+		}
+		return nil
+	}
+	err = fs.WalkDir(snapFS, ".", walkFn)
 	if len(refused) > 0 {
 		err = errors.Join(append(refused, err)...)
 	}
@@ -1524,6 +1551,14 @@ func (d *Downloader) addTorrentIfComplete(
 	if !d.snapshotDataSizesMatch(&info) {
 		err = nil
 		return
+	}
+	if infoName, err := ensureCantLeaveDir(info.Name, d.snapDir()); err == nil {
+		infoName = path.Clean(infoName)
+		walked, walkedErr := os.Stat(d.metainfoFilePathForName(name))
+		named, namedErr := os.Stat(d.metainfoFilePathForName(infoName))
+		if walkedErr == nil && namedErr == nil && os.SameFile(walked, named) {
+			name = infoName
+		}
 	}
 	t, new, err = d.addCompleteTorrentFromMetainfo(name, mi)
 	complete = err == nil
