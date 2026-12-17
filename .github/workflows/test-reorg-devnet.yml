@@ -60,15 +60,17 @@ jobs:
         run: make test-reorg-devnet
       - name: Collect enclave logs
         timeout-minutes: 3
-        if: always()
+        if: failure() || cancelled()
         continue-on-error: true
         run: kurtosis enclave dump unwind-reorg ./reorg-logs
       - uses: actions/upload-artifact@v7
         timeout-minutes: 3
-        if: always()
+        if: failure() || cancelled()
+        continue-on-error: true
         with:
           name: reorg-devnet-logs
           path: reorg-logs
+          retention-days: 7
       - name: Remove test enclave
         timeout-minutes: 3
         if: always()

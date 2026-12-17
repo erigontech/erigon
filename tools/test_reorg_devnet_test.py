@@ -16,6 +16,7 @@ spec.loader.exec_module(reorg)
 PROOF_FIXTURE = Path(__file__).resolve().parents[1] / "execution/commitment/trie/proofResponse.json"
 ACCOUNT_PROOF = dict(json.loads(PROOF_FIXTURE.read_text()), storageProof=[])
 STATE_ROOT = "0x21054df428c339643677a514d1df8414d114b5a858aeb45b7dc9698b189c5ddf"
+HEAD_AT_CATCHUP = 110
 FINALIZED_AT_CATCHUP = (5, 6, 7, 5, 6, 5)
 
 
@@ -29,7 +30,6 @@ class ReorgRecoveryTests(unittest.TestCase):
         partitioned = healed = restarted = False
         finalized_reads = 0
         elapsed = 0
-        checked_heights = []
         running_beacons = set(range(1, 7))
         stopped_validators = set()
         self.addCleanup(self.assertFalse, stopped_validators)
@@ -41,12 +41,12 @@ class ReorgRecoveryTests(unittest.TestCase):
 
         def head(node):
             if restarted:
-                # The witness catches up to 110 before the next blocks are produced.
+                # The witness catches up before the next blocks are produced.
                 if elapsed == restarted_at and node == 4:
                     return 100
                 if elapsed >= restarted_at + 4:
                     return next_height
-            return 110 if healed else split_height + 2 if partitioned else 20
+            return HEAD_AT_CATCHUP if healed else split_height + 2 if partitioned else 20
 
         def block_at(node, height):
             block_hash = f"{branches[node]}-{height}"
@@ -146,10 +146,7 @@ class ReorgRecoveryTests(unittest.TestCase):
                 height = latest if params[0] == "latest" else int(params[0], 16)
                 result = block_at(node, height) if height <= latest else None
             elif method == "eth_getBlockReceipts":
-                height = int(params[0], 16)
-                if restarted and node == 4:
-                    checked_heights.append(height)
-                result = receipts_at(node, height)
+                result = receipts_at(node, int(params[0], 16))
             elif method == "eth_getProof":
                 result = ACCOUNT_PROOF
             elif method == "eth_getTransactionReceipt":
@@ -176,7 +173,7 @@ class ReorgRecoveryTests(unittest.TestCase):
               redirect_stdout(output)):
             reorg.run(enclave)
         self.assertEqual(set(range(1, 7)), running_beacons)
-        return json.loads(output.getvalue().splitlines()[-1]), checked_heights
+        return json.loads(output.getvalue().splitlines()[-1])
 
     def test_validators_restart_even_if_clearing_partition_fails(self):
         with self.assertRaisesRegex(AssertionError, "Timed out: clear network partition"):
@@ -203,13 +200,21 @@ class ReorgRecoveryTests(unittest.TestCase):
 
     def test_recovery_rejects_only_catching_up_to_existing_blocks(self):
         with self.assertRaisesRegex(AssertionError, "Timed out: .*execution"):
-            self.run_recovery(next_height=110)
+            self.run_recovery(next_height=HEAD_AT_CATCHUP)
 
     def test_recovery_checks_new_execution_state(self):
-        result, checked_heights = self.run_recovery()
+        result = self.run_recovery()
         self.assertEqual("recovered", result["phase"])
-        self.assertGreater(int(result["height"], 16), 110)
-        self.assertEqual(int(result["height"], 16), checked_heights[-1])
+        self.assertGreater(int(result["height"], 16), HEAD_AT_CATCHUP)
+
+    def test_recovery_rejects_wrong_receipt_in_new_block(self):
+        def wrong_status(rows):
+            if int(rows[0]["blockNumber"], 16) > HEAD_AT_CATCHUP:
+                rows[0]["status"] = "0x0"
+            return rows
+
+        with self.assertRaisesRegex(AssertionError, "receipt disagreement"):
+            self.run_recovery(restarted_witness_overrides={"eth_getBlockReceipts": wrong_status})
 
     def test_recovery_requires_a_new_common_finalized_checkpoint(self):
         with self.assertRaisesRegex(AssertionError, "Timed out: .*finalized"):
