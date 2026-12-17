@@ -471,9 +471,9 @@ func (f *ForkChoiceStore) newPayloadForBlockWhileYieldingForkChoiceLock(
 				return execution_client.PayloadStatusNone, err
 			}
 		}
-		// Invalid is terminal and outranks a validated marker, matching markPayloadStatus.
-		// The claimed hash is safe to read: only derived hashes are ever written, so a hit
-		// means this payload really is the one the EL rejected.
+		// A rejection takes precedence over a cached VALID marker. A hit on the
+		// claimed hash lets us skip newPayload. The caller still checks that this
+		// payload produces that hash before recording the rejection.
 		if f.rootMarkedInvalid(blockRoot) || f.executionHashMarkedInvalid(payload.BlockHash) {
 			return execution_client.PayloadStatusInvalidated, nil
 		}

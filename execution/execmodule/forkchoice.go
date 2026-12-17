@@ -1098,6 +1098,8 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		return nil
 	}
 
+	// The pipeline finished without rejecting a block. Returning INVALID here could
+	// make the consensus client discard a valid chain. An error lets it retry.
 	err = fmt.Errorf("updateForkChoice: execution head %x did not reach requested head %d (%x)", headHash, headNum, blockHash)
 	return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 }

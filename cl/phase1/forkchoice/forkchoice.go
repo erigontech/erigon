@@ -154,9 +154,10 @@ type ForkChoiceStore struct {
 	// Keep it while a cached beacon root maps to the hash or the hash matches the BlockHash
 	// of a retained block's inline payload.
 	//
-	// A stored *optimisticPayload also records the execution parent hash. These links survive
-	// cache eviction. Pruning keeps links reachable from the anchor bid, retained blocks,
-	// or in-flight block imports.
+	// A stored *optimisticPayload records the execution parent hash when known.
+	// Pruning keeps entries reachable from the anchor bid, retained blocks, or
+	// in-flight imports. Even without a parent link, the verdict must survive
+	// cache eviction so fork choice can exclude bids that build on the rejected hash.
 	invalidatedExecutionPayloads sync.Map
 	optimisticPayloads           sync.Map // execution hash -> *optimisticPayload
 	// Carries an invalid verdict until the caller makes it durable, since the bounded
