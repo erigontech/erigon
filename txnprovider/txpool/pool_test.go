@@ -252,6 +252,114 @@ func TestReadPooledTransactionAcrossFlush(t *testing.T) {
 	})
 }
 
+// TestRefusedTransactions: the pool turns away a transaction SetRefuses's
+// function reports; a refusal is temporary, so a peer's copy may be fetched
+// again.
+func TestRefusedTransactions(t *testing.T) {
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	refused := map[common.Hash]bool{}
+	pool.SetRefuses(func(hash common.Hash) bool { return refused[hash] })
+
+	add := func(nonce uint64, id byte) txpoolcfg.DiscardReason {
+		txn := newTestTxnSlot(nonce, 0, 1, 2, 21_000)
+		txn.IDHash = common.Hash{id}
+		var txns TxnSlots
+		txns.Append(txn, sender[:], true)
+		reasons, err := pool.AddLocalTxns(ctx, txns)
+		require.NoError(t, err)
+		require.Len(t, reasons, 1)
+		return reasons[0]
+	}
+	refused[common.Hash{1}] = true
+	require.Equal(t, txpoolcfg.Refused, add(0, 1))
+	require.Equal(t, txpoolcfg.Success, add(0, 2))
+	pending, baseFee, queued := pool.CountContent()
+	require.Equal(t, 1, pending+baseFee+queued)
+	require.True(t, refetchableDiscard(txpoolcfg.Refused))
+}
+
+// TestRefusedTransactionsStayInTheNode: a pooled transaction the node comes
+// to refuse is neither announced nor served, flushed or not, and its sender's
+// nonce chain keeps its order.
+func TestRefusedTransactionsStayInTheNode(t *testing.T) {
+	ctx, pool, db, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	refused := map[common.Hash]bool{}
+	pool.SetRefuses(func(hash common.Hash) bool { return refused[hash] })
+	first, second := newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1)
+	want := bytes.Clone(second.Rlp)
+	var slots TxnSlots
+	slots.Append(first, sender[:], true)
+	slots.Append(second, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, slots)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	_, err = pool.flushNoFsync(ctx)
+	require.NoError(t, err)
+
+	refused[first.IDHash] = true
+	tx, err := db.BeginRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	got, err := pool.GetRlp(tx, first.IDHash[:])
+	require.NoError(t, err)
+	require.Nil(t, got, "a refused body is not served")
+	got, err = pool.GetRlp(tx, second.IDHash[:])
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	_, _, hashes := pool.AppendAllAnnouncements(nil, nil, nil)
+	require.Equal(t, second.IDHash[:], hashes, "a refused transaction is not announced")
+	require.Equal(t, []uint64{0, 1}, providedNonces(t, ctx, pool))
+}
+
+// TestRefusedRemoteTransactionNotAnnounced: a peer's transaction the node
+// refuses is not announced while it waits for validation.
+func TestRefusedRemoteTransactionNotAnnounced(t *testing.T) {
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	slot := newTestSenderTxnSlot(t, sender, 0)
+	pool.SetRefuses(func(hash common.Hash) bool { return hash == slot.IDHash })
+	var txns TxnSlots
+	txns.Append(slot, sender[:], false)
+	pool.AddRemoteTxns(ctx, txns, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+	require.Len(t, pool.unprocessedRemoteTxns.Txns, 1)
+	_, _, hashes := pool.AppendAllAnnouncements(nil, nil, nil)
+	require.Empty(t, hashes)
+}
+
+// TestRefusedUnwindForgetsMined: a mined transaction unwound while refused
+// stays out of the pool and, once the refusal ends, is no longer known as
+// mined, so a peer's copy is fetched.
+func TestRefusedUnwindForgetsMined(t *testing.T) {
+	ctx, pool, db, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	slot := newTestSenderTxnSlot(t, sender, 0)
+	refused := false
+	pool.SetRefuses(func(hash common.Hash) bool { return refused && hash == slot.IDHash })
+	var txns TxnSlots
+	txns.Append(slot, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	mined := newBlockChangeForAccounts(common.Hash{1}, 1, sender)
+	mined.ChangeBatch[0].BlockHeight = 1
+	require.NoError(t, pool.OnNewBlock(ctx, mined, TxnSlots{}, TxnSlots{}, txns))
+	require.Empty(t, pool.byHash)
+
+	refused = true
+	unwind := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
+	unwind.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
+	var unwound TxnSlots
+	unwound.Append(slot, sender[:], false)
+	require.NoError(t, pool.OnNewBlock(ctx, unwind, unwound, TxnSlots{}, TxnSlots{}))
+	require.Empty(t, pool.byHash)
+
+	refused = false
+	tx, err := db.BeginRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	known, err := pool.IdHashKnown(tx, slot.IDHash[:])
+	require.NoError(t, err)
+	require.False(t, known)
+}
+
 func TestIdHashKnownDiscardReasons(t *testing.T) {
 	ctx, pool, poolDB, _, _ := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	hash := common.Hash{1}

@@ -357,6 +357,41 @@ func TestDroppedSyncBlockRefusesItsCrossChainTxs(t *testing.T) {
 	require.False(t, refused.Refuses(cross[0], last+deriver.RefusedBlocks))
 }
 
+// TestRefusalWindowClosesWithTheHead: the fork choices that move the head
+// past a dropped cross-chain transaction's window end its refusal, though no
+// block was built to ask.
+func TestRefusalWindowClosesWithTheHead(t *testing.T) {
+	transfers := func(c *derivertest.Composer, coinbase common.Address, from, n int) []derivertest.Block {
+		blocks := make([]derivertest.Block, n)
+		for i := range blocks {
+			blocks[i] = derivertest.Block{Coinbase: coinbase, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, uint64(from+i))}}
+		}
+		return blocks
+	}
+	rival := derivertest.NewComposer(t)
+	settled := rival.Compose(nil, transfers(rival, alice, 1, 2)...)
+	rival.Post(derivertest.Posting{Batch: settled})
+	local := derivertest.NewComposer(t)
+	tail := local.Compose([]da.Action{outbound(derivertest.UserAddress(), bob)}, transfers(local, bob, 1, 2)...)
+	sync := tail.Blocks[len(tail.Blocks)-1]
+	cross := deriver.CrossChainUserTxs(sync.Transactions())
+	require.Len(t, cross, 1)
+	f := followerOn(t, local.Chain)
+	f.m = local.L2
+	require.NoError(t, f.deriver.Reconcile(t.Context(), rival.Scan()))
+	refused := local.Chain.Refusals()
+	require.True(t, refused.Refused(cross[0]))
+
+	end := sync.NumberU64() + deriver.RefusedBlocks
+	rest := rival.Compose(nil, transfers(rival, alice, 3, int(end)-len(settled.Blocks))...)
+	rival.Post(derivertest.Posting{Batch: rest})
+	require.NoError(t, f.deriver.Reconcile(t.Context(), rival.Scan()))
+	head, err := local.Chain.Head(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, end, head.Number.Uint64())
+	require.False(t, refused.Refused(cross[0]), "the head closed the window")
+}
+
 // TestRefusedForkChoiceRefusesNothing: a fork choice the execution module
 // refuses drops no block, so it refuses none of the cross-chain user
 // transactions of the blocks it would have dropped.

@@ -12,7 +12,9 @@
 # compose the cross-chain ones; the pure-L2 transactions and the deposit go to
 # the first, the withdrawal to the second's front, whose Sync block must be
 # taken; the sequencer keeps the settlement, with a compose time that leaves
-# a rich Sync ticket its time after a block ticket's whole timeout.
+# a rich Sync ticket its time after a block ticket's whole timeout. The three
+# nodes peer over devp2p: a transfer sent to the sequencer, whose pool only
+# its fallback blocks draw on, must reach a composer's block by gossip.
 #
 #   ROLLUP0           eez-rollup0 checkout, for its devnet args
 #   ERIGON, EEZ       erigon and eez binaries under test
@@ -91,13 +93,15 @@ until_true() {
 	done
 }
 
-PORTS=(--authrpc.port 18551 --private.api.addr 127.0.0.1:19090 --port 30399 --torrent.port 42099
+# devp2p ports, where the block-building nodes gossip pure-L2 transactions.
+P2P_PORT=30399 COMPOSER_P2P_PORT=30499 COMPOSER2_P2P_PORT=30599
+PORTS=(--authrpc.port 18551 --private.api.addr 127.0.0.1:19090 --port "$P2P_PORT" --torrent.port 42099
 	--ws.port 18546 --mcp.port 18553 --sentinel.port 17777 --beacon.api.port 15555
 	--caplin.discovery.port 14000 --caplin.discovery.tcpport 14001 --caplin.discovery.quicport 14002)
-COMPOSER_PORTS=(--authrpc.port 18651 --private.api.addr 127.0.0.1:19190 --port 30499 --torrent.port 42199
+COMPOSER_PORTS=(--authrpc.port 18651 --private.api.addr 127.0.0.1:19190 --port "$COMPOSER_P2P_PORT" --torrent.port 42199
 	--ws.port 18646 --mcp.port 18653 --sentinel.port 17877 --beacon.api.port 15655
 	--caplin.discovery.port 14100 --caplin.discovery.tcpport 14101 --caplin.discovery.quicport 14102)
-COMPOSER2_PORTS=(--authrpc.port 18751 --private.api.addr 127.0.0.1:19290 --port 30599 --torrent.port 42299
+COMPOSER2_PORTS=(--authrpc.port 18751 --private.api.addr 127.0.0.1:19290 --port "$COMPOSER2_P2P_PORT" --torrent.port 42299
 	--ws.port 18746 --mcp.port 18753 --sentinel.port 17977 --beacon.api.port 15755
 	--caplin.discovery.port 14200 --caplin.discovery.tcpport 14201 --caplin.discovery.quicport 14202)
 
@@ -230,9 +234,17 @@ if [ "$COMPOSER_SEQUENCER_SPLIT" = 1 ]; then
 	sequencer_address=$(cast wallet address --private-key "$sequencer_key")
 	printf '%s' "${sequencer_key#0x}" > "$OUT/sequencer.key"
 	chmod 600 "$OUT/sequencer.key"
+	# Fixed node keys give the three nodes their enodes; each names the
+	# other two as static peers.
+	node_key=$(openssl rand -hex 32) composer_key=$(openssl rand -hex 32) composer2_key=$(openssl rand -hex 32)
+	enode() { echo "enode://$(cast wallet public-key --private-key "0x$1" | sed 's/^0x//')@127.0.0.1:$2"; }
+	node_enode=$(enode "$node_key" "$P2P_PORT")
+	composer_enode=$(enode "$composer_key" "$COMPOSER_P2P_PORT")
+	composer2_enode=$(enode "$composer2_key" "$COMPOSER2_P2P_PORT")
 	# On the devnet's timing a block ticket's whole timeout would leave a rich
 	# Sync ticket none.
-	composing=(--eez.sequencer.keyfile "$OUT/sequencer.key" --eez.compose.listen "$COMPOSE_LISTEN" --eez.compose.time=800ms)
+	composing=(--eez.sequencer.keyfile "$OUT/sequencer.key" --eez.compose.listen "$COMPOSE_LISTEN" --eez.compose.time=800ms
+		--nodekeyhex "$node_key" --staticpeers "$composer_enode,$composer2_enode")
 fi
 
 # start_node starts node $1, which serves JSON-RPC at $2, with erigon's
@@ -262,13 +274,14 @@ start_erigon() {
 }
 
 # start_composer starts composer process $1 with datadir $2, JSON-RPC at
-# $3 on port $4 and fronts $5 (L1) and $6 (L2), with erigon's port arguments
-# after them.
+# $3 on port $4, fronts $5 (L1) and $6 (L2), node key $7 and static peers
+# $8, with erigon's port arguments after them.
 start_composer() {
 	local name=$1 datadir=$2 url=$3 port=$4 fronts_args
 	read -ra fronts_args <<< "$(fronts "$url" "$5" "$6")"
-	shift 6
-	start_node "$name" "$url" --datadir "$datadir" --http.port "$port" "$@" \
+	local key=$7 peers=$8
+	shift 8
+	start_node "$name" "$url" --datadir "$datadir" --http.port "$port" "$@" --nodekeyhex "$key" --staticpeers "$peers" \
 		--eez.composer --eez.composer.sequencer "http://$COMPOSE_LISTEN" --eez.sequencer.address "$sequencer_address" --eez.composer.name "$name" \
 		"${fronts_args[@]}"
 }
@@ -285,9 +298,11 @@ log "erigon up"
 if [ "$COMPOSER_SEQUENCER_SPLIT" = 1 ]; then
 	grep -q 'event=eez.sequencer.timing.ticket_timeout_over_compose_time' "$OUT/erigon.log" \
 		&& fail "the sequencer warns that its ticket timeout leaves a rich Sync ticket no time"
-	start_composer composer "$COMPOSER_DATADIR" "$COMPOSER_RPC" 18645 "$L1_FRONT_ADDR" "$L2_FRONT_ADDR" "${COMPOSER_PORTS[@]}"
+	start_composer composer "$COMPOSER_DATADIR" "$COMPOSER_RPC" 18645 "$L1_FRONT_ADDR" "$L2_FRONT_ADDR" \
+		"$composer_key" "$node_enode,$composer2_enode" "${COMPOSER_PORTS[@]}"
 	COMPOSER_PID=$NODE_PID
-	start_composer composer2 "$COMPOSER2_DATADIR" "$COMPOSER2_RPC" 18745 "$L1_FRONT2_ADDR" "$L2_FRONT2_ADDR" "${COMPOSER2_PORTS[@]}"
+	start_composer composer2 "$COMPOSER2_DATADIR" "$COMPOSER2_RPC" 18745 "$L1_FRONT2_ADDR" "$L2_FRONT2_ADDR" \
+		"$composer2_key" "$node_enode,$composer_enode" "${COMPOSER2_PORTS[@]}"
 	COMPOSER2_PID=$NODE_PID
 	joined() {
 		grep -qE 'event=eez.sequencer.composer.connected .*name=composer( |$)' "$OUT/erigon.log" &&
@@ -325,6 +340,17 @@ log "pure L2: three transfers"
 for _ in 1 2 3; do
 	cast send --rpc-url "$USER_RPC" --private-key "$user_key" "0x$(openssl rand -hex 20)" --value 1000 > /dev/null
 done
+if [ "$COMPOSER_SEQUENCER_SPLIT" = 1 ]; then
+	log "pure L2: a transfer to the sequencer, gossiped to the composers"
+	raw=$(cast mktx --rpc-url "$ERIGON_RPC" --private-key "$user_key" "0x$(openssl rand -hex 20)" --value 1000)
+	gossiped=$(rpc "$ERIGON_RPC" eth_sendRawTransaction "[\"$raw\"]" | jq -r '.result // empty') || gossiped=
+	[ -n "$gossiped" ] || fail "the sequencer's pool refused the transfer"
+	until_true 120 receipt_ok "$ERIGON_RPC" "$gossiped" || fail "transfer $gossiped sent to the sequencer never landed"
+	n=$(($(rpc "$ERIGON_RPC" eth_getTransactionReceipt "[\"$gossiped\"]" | jq -r '.result.blockNumber')))
+	! grep -qE "event=eez.sequencer.block.(fallback|built_without_ticket) .*number=$n( |$)" "$OUT/erigon.log" \
+		|| fail "block $n carrying $gossiped is the sequencer's own, not a composer's"
+	log "the transfer to the sequencer landed in block $n, a composer's"
+fi
 # Held transactions compose only in steady slots, once the sequencer has
 # produced the blocks it missed since genesis.
 until_true 1800 steady || fail "the sequencer never reached a steady slot"

@@ -103,6 +103,7 @@ func TestMapDiscardReasonToProto(t *testing.T) {
 		{txpoolcfg.NonceTooDistant, txpoolproto.ImportResult_INVALID},
 		{txpoolcfg.DelegatedNonceGap, txpoolproto.ImportResult_INVALID},
 		{txpoolcfg.DelegatedTxnLimit, txpoolproto.ImportResult_INVALID},
+		{txpoolcfg.Refused, txpoolproto.ImportResult_INVALID},
 		{txpoolcfg.NotReplaced, txpoolproto.ImportResult_FEE_TOO_LOW},
 		{txpoolcfg.ReplacedByHigherTip, txpoolproto.ImportResult_FEE_TOO_LOW},
 		{txpoolcfg.InvalidFrame, txpoolproto.ImportResult_INVALID},

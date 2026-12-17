@@ -67,3 +67,16 @@ func TestRefusals(t *testing.T) {
 	r.Refuse([]common.Hash{a}, 20)
 	require.True(t, r.Refuses(a, 20))
 }
+
+// TestRefusalsForThePool: Refused answers on the head of the latest Advance.
+func TestRefusalsForThePool(t *testing.T) {
+	r := NewRefusals()
+	a := common.Hash{0xa}
+	r.Refuse([]common.Hash{a}, 10)
+	require.True(t, r.Refused(a))
+	require.False(t, r.Refused(common.Hash{0xb}))
+	r.Advance(10 + RefusedBlocks - 1)
+	require.True(t, r.Refused(a))
+	r.Advance(10 + RefusedBlocks)
+	require.False(t, r.Refused(a), "the head closed its window")
+}

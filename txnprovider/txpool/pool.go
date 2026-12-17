@@ -169,6 +169,7 @@ type TxPool struct {
 	pendingBlobFee          atomic.Uint64 // For gas accounting for blobs, which has its own dimension
 	blockGasLimit           atomic.Uint64
 	maxTxnSize              atomic.Uint64
+	refuses                 atomic.Pointer[func(common.Hash) bool]
 	totalBlobsInPool        atomic.Uint64
 	shanghaiTime            *uint64
 	isPostShanghai          atomic.Bool
@@ -534,10 +535,10 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 	if err := p.senders.registerNewSenders(&unwindTxns, p.logger); err != nil {
 		return frames, err
 	}
+	defer p.forgetUnusedSenders(senderIDsOf(&unwindTxns))
 	if stateChanges.StateChangesIncomplete {
 		// A retained unwind may have been re-mined in an omitted block. Reconcile
 		// its nonce before parking it, even when frame validation is unavailable.
-		defer p.forgetUnusedSenders(senderIDsOf(&unwindTxns))
 		var consumed TxnSlots
 		consumed, unwindTxns, err = p.partitionByNonceState(unwindTxns, cacheView)
 		if err != nil {
@@ -547,7 +548,7 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 			minedTxns.Append(txn, consumed.Senders.At(i), false)
 		}
 	}
-	ordinary, unwindFrames := p.splitRestoredTxns(unwindTxns)
+	ordinary, unwindFrames := p.splitRestoredTxns(p.withoutRefused(unwindTxns))
 	unwindTxns = TxnSlots{}
 	for i, txn := range ordinary.Txns {
 		a := txnAdmission{txn: txn, local: ordinary.IsLocal[i]}
@@ -758,6 +759,9 @@ func (p *TxPool) kickKZGOffenders(ctx context.Context, txns []txnAdmission) {
 // GetRlp returns the wire encoding for hash, or nil if it is unavailable.
 // Callers can keep or modify the returned bytes after tx ends.
 func (p *TxPool) GetRlp(tx kv.Tx, hash []byte) ([]byte, error) {
+	if p.refused(hash) {
+		return nil, nil
+	}
 	var slot *TxnSlot
 	var raw []byte
 	p.lock.Lock()
@@ -800,12 +804,15 @@ func (p *TxPool) AppendAllAnnouncements(types []byte, sizes []uint32, hashes []b
 	p.lock.Lock()
 	defer p.lock.Unlock()
 	for hash, txn := range p.byHash {
+		if p.refused(txn.TxnSlot.IDHash[:]) {
+			continue
+		}
 		types = append(types, txn.TxnSlot.TxType())
 		sizes = append(sizes, txn.TxnSlot.Size)
 		hashes = append(hashes, hash...)
 	}
 	for hash, txnSlot := range p.unprocessedRemoteByHash {
-		if txnSlot.TxType() == FrameTxnType {
+		if txnSlot.TxType() == FrameTxnType || p.refused(txnSlot.IDHash[:]) {
 			continue
 		}
 		types = append(types, txnSlot.TxType())
@@ -881,13 +888,13 @@ func (p *TxPool) FilterKnownIdHashes(tx kv.Tx, hashes Hashes) (unknownHashes Has
 	return unknownHashes, err
 }
 
-// refetchableDiscard reports a discard another body can undo: a retryable failure (a nonce gap, frame validation) can
-// clear before the discarded pool row is removed, and a blob txn's hash does not cover its sidecar, so one peer's bad
-// sidecar says nothing about the txn.
+// refetchableDiscard reports a discard another body can undo: a retryable failure (a nonce gap, frame validation, a
+// node's refusal) can clear before the discarded pool row is removed, and a blob txn's hash does not cover its sidecar,
+// so one peer's bad sidecar says nothing about the txn.
 func refetchableDiscard(reason txpoolcfg.DiscardReason) bool {
 	switch reason {
 	case txpoolcfg.NonceTooDistant, txpoolcfg.BlobNonceGap, txpoolcfg.FrameValidationUnavailable, txpoolcfg.FrameStateChanged,
-		txpoolcfg.UnequalBlobTxExt, txpoolcfg.BlobHashCheckFail, txpoolcfg.UnmatchedBlobTxExt:
+		txpoolcfg.UnequalBlobTxExt, txpoolcfg.BlobHashCheckFail, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.Refused:
 		return true
 	}
 	return false
@@ -969,6 +976,36 @@ func (p *TxPool) Started() bool {
 // the transactions it reloads too, and to those an unwind restores.
 func (p *TxPool) SetMaxTxnSize(size uint64) {
 	p.maxTxnSize.Store(size)
+}
+
+// SetRefuses has the pool turn away each transaction refuses reports,
+// whether it comes from RPC, a peer or an unwound block, and neither announce
+// nor serve a pooled one refuses comes to report.
+func (p *TxPool) SetRefuses(refuses func(hash common.Hash) bool) {
+	p.refuses.Store(&refuses)
+}
+
+func (p *TxPool) refused(hash []byte) bool {
+	refuses := p.refuses.Load()
+	return refuses != nil && (*refuses)(common.BytesToHash(hash))
+}
+
+// withoutRefused returns the unwound txns less those the node refuses, each
+// recorded as a retryable discard: a mined one would otherwise stay known as
+// mined once the refusal ends.
+func (p *TxPool) withoutRefused(txns TxnSlots) TxnSlots {
+	if p.refuses.Load() == nil {
+		return txns
+	}
+	var kept TxnSlots
+	for i, txn := range txns.Txns {
+		if !p.refused(txn.IDHash[:]) {
+			kept.Append(txn, txns.Senders.At(i), txns.IsLocal[i])
+		} else if hash := string(txn.IDHash[:]); p.byHash[hash] == nil {
+			p.discardReasonsLRU.Add(hash, txpoolcfg.Refused)
+		}
+	}
+	return kept
 }
 
 // oversized reports a transaction over the limit of SetMaxTxnSize.
@@ -2026,6 +2063,10 @@ func (p *TxPool) validateTxns(batch *admissionBatch, view kvcache.CacheView) err
 
 // A candidate that passes validation keeps NotSet until insertion decides its result.
 func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, cells blobCells, unwinding bool) error {
+	if p.refused(a.txn.IDHash[:]) {
+		a.reason = txpoolcfg.Refused
+		return nil
+	}
 	if a.txn.TxType() == FrameTxnType {
 		if a.frame.validation == nil {
 			a.reason = txpoolcfg.InvalidFrame

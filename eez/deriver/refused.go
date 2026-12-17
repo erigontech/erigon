@@ -34,6 +34,8 @@ const RefusedBlocks = 64
 type Refusals struct {
 	mu    sync.Mutex
 	until map[common.Hash]uint64
+	// head is the chain's, set by each fork choice.
+	head uint64
 }
 
 // NewRefusals returns an empty set.
@@ -49,6 +51,13 @@ func (r *Refusals) Refuse(hashes []common.Hash, last uint64) {
 	}
 }
 
+// Advance moves the head Refused answers on.
+func (r *Refusals) Advance(head uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.head = head
+}
+
 // Refuses reports whether hash is refused in a block on head, dropping the
 // windows head closed.
 func (r *Refusals) Refuses(hash common.Hash, head uint64) bool {
@@ -61,6 +70,14 @@ func (r *Refusals) Refuses(hash common.Hash, head uint64) bool {
 	}
 	_, ok := r.until[hash]
 	return ok
+}
+
+// Refused reports whether hash is refused in a block on the chain's head.
+func (r *Refusals) Refused(hash common.Hash) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	until, ok := r.until[hash]
+	return ok && until > r.head
 }
 
 // CrossChainUserTxs returns the hashes of the user transactions of txs, a
