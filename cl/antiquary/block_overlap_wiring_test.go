@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -466,4 +467,203 @@ func TestAntiquateKeepsTheSafetyMarginOnAYoungChain(t *testing.T) {
 		require.NoError(t, a.antiquate())
 		require.Equal(t, tc.available, a.sn.BlocksAvailable(), "finalized %d", tc.finalized)
 	}
+}
+
+func pruneBlockRoot(slot uint64) common.Hash {
+	return common.BytesToHash(dbutils.EncodeBlockNumber(slot + 1))
+}
+
+func seedPruneBlocks(t *testing.T, a *Antiquary, slots ...uint64) {
+	t.Helper()
+	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		var parent common.Hash
+		for _, slot := range slots {
+			root := pruneBlockRoot(slot)
+			if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, root), root[:]); err != nil {
+				return err
+			}
+			if err := beacon_indicies.MarkRootCanonical(tx, slot, root); err != nil {
+				return err
+			}
+			if err := beacon_indicies.WriteParentBlockRoot(tx, root, parent); err != nil {
+				return err
+			}
+			parent = root
+		}
+		return nil
+	}))
+}
+
+func requirePruneBlocks(t *testing.T, a *Antiquary, want bool, reason string, slots ...uint64) {
+	t.Helper()
+	require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
+		for _, slot := range slots {
+			roots, err := beacon_indicies.ReadBlockRootsAtSlot(tx, slot)
+			require.NoError(t, err)
+			require.Equal(t, want, len(roots) > 0, "%s: slot %d has %d rows", reason, slot, len(roots))
+			if want {
+				require.Equal(t, []common.Hash{pruneBlockRoot(slot)}, roots, "%s: roots at slot %d", reason, slot)
+			}
+		}
+		return nil
+	}))
+}
+
+func runStartupPrune(t *testing.T, a *Antiquary, cursor uint64) {
+	t.Helper()
+	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteLastBeaconSnapshot(tx, cursor)
+	}))
+	a.NotifyBackfilled()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a.ctx = ctx
+		done := make(chan error, 1)
+		go func() { done <- a.Loop() }()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("Loop returned before cancellation: %v", err)
+		default:
+		}
+		cancel()
+		require.NoError(t, <-done)
+	})
+}
+
+func TestLoopPrunesOnlyFromFirstVisibleBeaconSegment(t *testing.T) {
+	const L = snaptype.CaplinMergeLimit
+	for _, span := range [][2]uint64{{L, 2 * L}, {3 * L, 5 * L}} {
+		from, end := span[0], span[1]
+		t.Run(fmt.Sprintf("%d_to_%d", from, end), func(t *testing.T) {
+			a, _ := antiquaryWithBlockSegments(t, from, end)
+			seedPruneBlocks(t, a, 0, from/2, from-1, from, from+1, end-2, end-1, end, end+1)
+			runStartupPrune(t, a, end)
+			requirePruneBlocks(t, a, false, "covered rows must go", from, from+1, end-2)
+			requirePruneBlocks(t, a, true, "the startup upper bound is exclusive", end-1, end, end+1)
+			requirePruneBlocks(t, a, true, "rows below the first visible segment stay", from-1, from/2, 0)
+		})
+	}
+}
+
+func TestAntiquatePrunesOnlyFromFirstVisibleBeaconSegment(t *testing.T) {
+	const L = snaptype.CaplinMergeLimit
+	for _, span := range [][2]uint64{{L, 2 * L}, {3 * L, 5 * L}} {
+		from, dumpFrom := span[0], span[1]
+		t.Run(fmt.Sprintf("%d_to_%d", from, dumpFrom), func(t *testing.T) {
+			a, _ := antiquaryWithBlockSegments(t, from, dumpFrom)
+			to := dumpFrom + L
+			covered := []uint64{from, dumpFrom - 1}
+			for slot := dumpFrom; slot < to; slot += 500 {
+				covered = append(covered, slot)
+			}
+			covered = append(covered, to-1)
+			slots := append([]uint64{0, from / 2, from - 1}, covered...)
+			seedPruneBlocks(t, a, append(slots, to, to+1)...)
+			require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+				for _, slot := range []uint64{from, to - 1} {
+					sibling := pruneBlockRoot(slot)
+					sibling[0] = 1
+					if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, sibling), sibling[:]); err != nil {
+						return err
+					}
+				}
+				return beacon_indicies.WriteHighestFinalized(tx, to+safetyMargin)
+			}))
+			require.NoError(t, a.antiquate())
+			view := a.sn.View()
+			defer view.Close()
+			segment, ok := view.BeaconBlocksSegment(to - 1)
+			require.True(t, ok)
+			body, err := segment.Get(to - 1)
+			require.NoError(t, err)
+			tail := pruneBlockRoot(to - 1)
+			require.Equal(t, tail[:], body, "the dumped segment must contain its last block")
+			requirePruneBlocks(t, a, false, "old and newly dumped rows must go", covered...)
+			requirePruneBlocks(t, a, true, "the dump upper bound is exclusive", to, to+1)
+			requirePruneBlocks(t, a, true, "rows below the first visible segment stay", from-1, from/2, 0)
+		})
+	}
+}
+
+func TestLoopPrunesArchiveBlocksFromSlotZero(t *testing.T) {
+	for _, end := range []uint64{snaptype.CaplinMergeLimit, 2 * snaptype.CaplinMergeLimit} {
+		t.Run(fmt.Sprint(end), func(t *testing.T) {
+			a, _ := antiquaryWithBlockSegments(t, 0, end)
+			seedPruneBlocks(t, a, 0, 1, end/2, end-2, end-1, end)
+			runStartupPrune(t, a, end)
+			requirePruneBlocks(t, a, false, "archive rows from zero must go", 0, 1, end/2, end-2)
+			requirePruneBlocks(t, a, true, "the startup upper bound is exclusive", end-1, end)
+		})
+	}
+}
+
+func TestLoopPreservesBlocksWithoutVisibleBeaconSegments(t *testing.T) {
+	for _, cursor := range []uint64{1, 3 * snaptype.CaplinMergeLimit} {
+		t.Run(fmt.Sprint(cursor), func(t *testing.T) {
+			a, _ := antiquaryWithBlockSegments(t, 0, 0)
+			if cursor > 1 {
+				writeStateFixture(t, a.dirs.Snap, "blobsidecars", 0, snaptype.CaplinMergeLimit, a.logger)
+			}
+			seedPruneBlocks(t, a, 0, cursor, cursor+1)
+			runStartupPrune(t, a, cursor)
+			view := a.sn.View()
+			defer view.Close()
+			require.Empty(t, view.BeaconBlocks())
+			if cursor > 1 {
+				require.Len(t, view.BlobSidecars(), 1, "startup must open the blob-only snapshot folder")
+			}
+			requirePruneBlocks(t, a, true, "no beacon segment covers these rows", 0, cursor, cursor+1)
+		})
+	}
+}
+
+func TestPostDumpPrunePreservesRowInNewSnapshotGap(t *testing.T) {
+	const L = snaptype.CaplinMergeLimit
+	const gapSlot = L + 500
+	a, _ := antiquaryWithBlockSegments(t, 0, 0)
+	var gapKey []byte
+	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		var parent common.Hash
+		for slot := uint64(0); slot <= 4*L; slot += 500 {
+			block := cltypes.NewSignedBeaconBlock(a.cfg, clparams.Phase0Version)
+			block.Block.Slot, block.Block.ParentRoot = slot, parent
+			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+				return err
+			}
+			root, err := block.Block.HashSSZ()
+			if err != nil {
+				return err
+			}
+			parent = root
+			if slot == gapSlot {
+				gapKey = dbutils.BlockBodyKey(slot, root)
+			}
+		}
+		present, err := tx.Has(kv.BeaconBlocks, gapKey)
+		require.NoError(t, err)
+		require.True(t, present, "canonical body before prune")
+		return beacon_indicies.WriteHighestFinalized(tx, 4*L+safetyMargin)
+	}))
+	dump := func(from, to uint64) {
+		t.Helper()
+		require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), a.mainDB, from, to, a.sn.Salt, a.dirs, 1, log.LvlDebug, a.logger))
+	}
+	dump(2*L, 3*L)
+	require.NoError(t, a.sn.OpenFolder())
+	require.EqualValues(t, 3*L-1, a.sn.BlocksAvailable())
+	dump(0, L)
+	require.NoError(t, a.antiquate())
+	view := a.sn.View()
+	defer view.Close()
+	_, visible := view.BeaconBlocksSegment(gapSlot)
+	require.False(t, visible)
+	require.FileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 3*L, 4*L).Path)
+	require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
+		present, err := tx.Has(kv.BeaconBlocks, gapKey)
+		require.NoError(t, err)
+		require.Truef(t, present, "canonical body at uncovered slot %d present=%t", gapSlot, present)
+		return nil
+	}))
 }

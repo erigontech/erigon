@@ -243,7 +243,9 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 		}
 
 		slot := blk.Block.Slot
-		isInCLSnapshots := cfg.sn.SegmentsMax() > blk.Block.Slot
+		view := cfg.sn.View()
+		_, isInCLSnapshots := view.BeaconBlocksSegment(slot)
+		view.Close()
 		if err := writeDownloadedBlock(tx, blk, envelope, isInCLSnapshots, signatureVerifiable); err != nil {
 			return false, err
 		}
@@ -322,7 +324,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 			}
 		}
 
-		if slot == 0 || (isInCLSnapshots && isInElSnapshots) {
+		if slot == 0 || (cfg.sn.SegmentsMax() > slot && isInElSnapshots) {
 			return true, tx.Commit()
 		}
 		return hasDownloadEnoughForImmediateBlobsBackfilling &&
