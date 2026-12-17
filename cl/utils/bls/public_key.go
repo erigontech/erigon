@@ -27,9 +27,11 @@ func newPublicKeyFromBytes(b []byte, loadInCache bool) (PublicKey, error) {
 		return nil, fmt.Errorf("bls(public): invalid key length. should be %d", publicKeyLength)
 	}
 
-	cachedAffine := getAffineFromCache(b)
-	if cachedAffine != nil {
-		return cachedAffine, nil
+	cacheKey := [publicKeyLength]byte(b)
+	if enabledCache {
+		if cached, ok := pkCache.Load(cacheKey); ok {
+			return cached, nil
+		}
 	}
 
 	// Subgroup check NOT done when decompressing pubkey.
@@ -41,8 +43,8 @@ func newPublicKeyFromBytes(b []byte, loadInCache bool) (PublicKey, error) {
 	if !p.KeyValidate() {
 		return nil, ErrInfinitePublicKey
 	}
-	if loadInCache {
-		loadAffineIntoCache(b, p)
+	if loadInCache && enabledCache {
+		pkCache.Store(cacheKey, p)
 	}
 
 	return p, nil
