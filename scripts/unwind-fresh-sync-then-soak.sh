@@ -139,16 +139,18 @@ wait_for_rpc_down() {
     exit 1
 }
 
-# relaunch_consumer <bootstrap-source> — bring the node back up through
-# the same launcher. "false" leaves the node's own files and manifest as
-# the only source, so preverified cannot stand in for them.
+# relaunch_consumer — bring the node back up through the same launcher with
+# the same environment as the first launch. --snap.bootstrap-from-preverified
+# is persisted in the datadir and the node refuses a restart that changes it,
+# so what distinguishes a restart from a first start is the data, not a flag:
+# the node holds a manifest and its own files, and the preverified list adds
+# nothing it does not already have.
 relaunch_consumer() {
-    local bootstrap="$1"
     # shellcheck disable=SC2086
-    DATADIR="$DATADIR" LOG="$LOG" BOOTSTRAP_FROM_PREVERIFIED="$bootstrap" \
+    DATADIR="$DATADIR" LOG="$LOG" \
         nohup $LAUNCH_CMD </dev/null >/dev/null 2>&1 &
     ELPID=$!
-    echo "  relaunched pid=$ELPID (bootstrap-from-preverified=$bootstrap)"
+    echo "  relaunched pid=$ELPID"
 }
 
 # wait_for_recovery <label> <floor-head> <deadline-sec> — a restarted node
@@ -191,8 +193,8 @@ wait_for_recovery() {
     exit 1
 }
 
-# restart_from_local_manifest <label> <log-tag> [--drop-chaindata]
-restart_from_local_manifest() {
+# restart_consumer <label> <log-tag> [--drop-chaindata]
+restart_consumer() {
     local label="$1" tag="$2" drop="${3:-}"
     local floor
     floor=$(hex_to_dec "$(eth_block_number)")
@@ -204,7 +206,7 @@ restart_from_local_manifest() {
         echo "  removed $DATADIR/chaindata"
     fi
     rotate_launch_log "$tag"
-    relaunch_consumer false
+    relaunch_consumer
     wait_for_recovery "$label" "$floor" "$RECOVERY_DEADLINE_SEC"
 }
 
@@ -527,18 +529,17 @@ if [[ $(date +%s) -ge $sync_end ]]; then
 fi
 
 # Phase 3a / 3b: a start is a resume. The set a node assembled for itself
-# is not the set a supplier advertised, so both restarts run with
-# preverified disabled and the node's own manifest as the only source.
-# Dropping chaindata puts the question to the files alone: execution then
+# is not the set a supplier advertised, and dropping chaindata puts the
+# question to the files alone: execution then
 # resumes inside the block the values frontier lands in, and that block's
 # prefix is replayable only if the history of the step below the frontier
 # is held — the rule in Storage.Startability. A set that fails it does not
 # stall, it refuses to start.
-stage "Phase 3a: restart from the local manifest (preverified disabled)"
-restart_from_local_manifest "restart from local manifest" "start1"
+stage "Phase 3a: restart from the files the node holds"
+restart_consumer "restart" "start1"
 
-stage "Phase 3b: restart from the local manifest with chaindata removed"
-restart_from_local_manifest "restart without chaindata" "start2" --drop-chaindata
+stage "Phase 3b: restart with chaindata removed"
+restart_consumer "restart without chaindata" "start2" --drop-chaindata
 
 # Phase 3.5: compute DEPTHS from live file layout via `integration
 # regime-depths`. Requires all 4 regimes to be reachable — a per-step
