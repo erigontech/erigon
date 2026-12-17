@@ -487,15 +487,12 @@ func PruneExecutionPayloadEnvelopeSignatures(tx kv.RwTx, to uint64) error {
 }
 
 func PruneBlocksLimit(tx kv.RwTx, from, to uint64, limit int) (deleted int, hasMore bool, err error) {
-	if from >= to {
-		return 0, false, nil
-	}
 	cursor, err := tx.RwCursor(kv.BeaconBlocks)
 	if err != nil {
 		return 0, false, err
 	}
 	defer cursor.Close()
-	for k, _, err := cursor.Seek(dbutils.BlockBodyKey(from, common.Hash{})); ; k, _, err = cursor.Next() {
+	for k, _, err := cursor.Seek(dbutils.EncodeBlockNumber(from)); ; k, _, err = cursor.Next() {
 		if err != nil {
 			return deleted, false, err
 		}

@@ -478,7 +478,7 @@ func TestPruneBlocksRemovesAllBlocksBeforeSlot(t *testing.T) {
 	}
 
 	var blocks []storedBlock
-	for _, slot := range []uint64{1, 2, 3, 4} {
+	for _, slot := range []uint64{0, 1, 2, 3, 4} {
 		block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 		block.Block.Slot = slot
 		block.EncodingSizeSSZ()
@@ -803,28 +803,6 @@ func TestZstdWriterMatchesFreshEncoderAcrossPayloadSequence(t *testing.T) {
 			return buf.Bytes()
 		}()
 		require.Equal(t, want.Bytes(), got, "size %d", size)
-	}
-}
-
-func TestPruneBlocksWithoutSnapshotsStillPrunesFromSlotZero(t *testing.T) {
-	for _, to := range []uint64{2, 17_003} {
-		t.Run(fmt.Sprint(to), func(t *testing.T) {
-			_, tx := mdbxtest.NewTestTx(t)
-			for _, slot := range []uint64{0, to - 1, to, to + 1} {
-				root := common.BytesToHash(dbutils.EncodeBlockNumber(slot + 1))
-				require.NoError(t, tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, root), root[:]))
-			}
-			require.NoError(t, PruneBlocks(tx, to))
-			for _, slot := range []uint64{0, to - 1, to, to + 1} {
-				roots, err := ReadBlockRootsAtSlot(tx, slot)
-				require.NoError(t, err)
-				if slot < to {
-					require.Empty(t, roots, "cleanup at %d: roots remaining at slot %d", to, slot)
-				} else {
-					require.Equal(t, []common.Hash{common.BytesToHash(dbutils.EncodeBlockNumber(slot + 1))}, roots)
-				}
-			}
-		})
 	}
 }
 

@@ -133,10 +133,8 @@ func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope
 	if err != nil {
 		return err
 	}
-	if !inSnapshots {
-		if err := beacon_indicies.WriteExecutionPayloadEnvelopeIndicies(tx, common.Hash(blockRoot), envelope.Message); err != nil {
-			return err
-		}
+	if err := beacon_indicies.WriteExecutionPayloadEnvelopeIndicies(tx, common.Hash(blockRoot), envelope.Message); err != nil {
+		return err
 	}
 	if !signatureVerifiable {
 		return nil

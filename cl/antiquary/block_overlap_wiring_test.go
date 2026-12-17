@@ -623,27 +623,13 @@ func TestPostDumpPrunePreservesRowInNewSnapshotGap(t *testing.T) {
 	const L = snaptype.CaplinMergeLimit
 	const gapSlot = L + 500
 	a, _ := antiquaryWithBlockSegments(t, 0, 0)
-	var gapKey []byte
+	var slots []uint64
+	for slot := uint64(0); slot <= 4*L; slot += 500 {
+		slots = append(slots, slot)
+	}
+	seedPruneBlocks(t, a, slots...)
+	requirePruneBlocks(t, a, true, "before prune", gapSlot)
 	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
-		var parent common.Hash
-		for slot := uint64(0); slot <= 4*L; slot += 500 {
-			block := cltypes.NewSignedBeaconBlock(a.cfg, clparams.Phase0Version)
-			block.Block.Slot, block.Block.ParentRoot = slot, parent
-			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
-				return err
-			}
-			root, err := block.Block.HashSSZ()
-			if err != nil {
-				return err
-			}
-			parent = root
-			if slot == gapSlot {
-				gapKey = dbutils.BlockBodyKey(slot, root)
-			}
-		}
-		present, err := tx.Has(kv.BeaconBlocks, gapKey)
-		require.NoError(t, err)
-		require.True(t, present, "canonical body before prune")
 		return beacon_indicies.WriteHighestFinalized(tx, 4*L+safetyMargin)
 	}))
 	dump := func(from, to uint64) {
@@ -660,10 +646,5 @@ func TestPostDumpPrunePreservesRowInNewSnapshotGap(t *testing.T) {
 	_, visible := view.BeaconBlocksSegment(gapSlot)
 	require.False(t, visible)
 	require.FileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 3*L, 4*L).Path)
-	require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
-		present, err := tx.Has(kv.BeaconBlocks, gapKey)
-		require.NoError(t, err)
-		require.Truef(t, present, "canonical body at uncovered slot %d present=%t", gapSlot, present)
-		return nil
-	}))
+	requirePruneBlocks(t, a, true, "after prune", gapSlot)
 }

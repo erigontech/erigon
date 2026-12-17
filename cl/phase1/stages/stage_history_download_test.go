@@ -31,7 +31,6 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/cl/phase1/network"
-	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -554,16 +553,44 @@ func TestWaitForHistoryCompletion(t *testing.T) {
 	})
 }
 
+func historySegment(t *testing.T, cfg *clparams.BeaconChainConfig, from uint64, block func(slot uint64, parent common.Hash) *cltypes.SignedBeaconBlock) *freezeblocks.CaplinSnapshots {
+	t.Helper()
+	end := from + snaptype.CaplinMergeLimit
+	archive := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, archive.Update(t.Context(), func(tx kv.RwTx) error {
+		var parent common.Hash
+		for s := from; s < end; s++ {
+			b := block(s, parent)
+			if b == nil {
+				continue
+			}
+			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, b, true); err != nil {
+				return err
+			}
+			h, err := b.Block.HashSSZ()
+			if err != nil {
+				return err
+			}
+			parent = h
+		}
+		return nil
+	}))
+	dirs := datadir.New(t.TempDir())
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
+	t.Cleanup(sn.Close)
+	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), archive, from, end, sn.Salt, dirs, 1, log.LvlDebug, log.New()))
+	require.NoError(t, sn.OpenFolder())
+	return sn
+}
+
 func checkHistoryBlockAtSlot(t *testing.T, from, slot uint64, version clparams.StateVersion, wantBody bool) {
 	t.Helper()
-	cfg, st, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
+	cfg, _, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
 	if version == clparams.Phase0Version {
 		cfg = &clparams.MainnetBeaconConfig
 		envelope = nil
 	}
 	end := from + snaptype.CaplinMergeLimit
-	dirs := datadir.New(t.TempDir())
-	archive := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	var block *cltypes.SignedBeaconBlock
 	makeDownloadedBlock := func(parent common.Hash) *cltypes.SignedBeaconBlock {
 		b := cltypes.NewSignedBeaconBlock(cfg, version)
@@ -580,41 +607,23 @@ func checkHistoryBlockAtSlot(t *testing.T, from, slot uint64, version clparams.S
 		h, err := b.Block.HashSSZ()
 		require.NoError(t, err)
 		envelope.Message.BeaconBlockRoot, envelope.Message.ParentBeaconBlockRoot = h, parent
-		key, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
-		require.NoError(t, err)
-		signAnchorEnvelope(t, st, key, envelope, slot)
 		return b
 	}
-	require.NoError(t, archive.Update(t.Context(), func(tx kv.RwTx) error {
-		var parent common.Hash
-		for s := from; s < end; s++ {
-			if (s-from)%500 != 0 && s != slot {
-				continue
-			}
-			b := cltypes.NewSignedBeaconBlock(cfg, version)
-			b.Block.Slot, b.Block.ParentRoot = s, parent
-			if s == slot {
-				block = makeDownloadedBlock(parent)
-				b = block
-			}
-			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, b, true); err != nil {
-				return err
-			}
-			h, err := b.Block.HashSSZ()
-			if err != nil {
-				return err
-			}
-			parent = h
+	sn := historySegment(t, cfg, from, func(s uint64, parent common.Hash) *cltypes.SignedBeaconBlock {
+		if (s-from)%500 != 0 && s != slot {
+			return nil
 		}
-		return nil
-	}))
+		if s == slot {
+			block = makeDownloadedBlock(parent)
+			return block
+		}
+		b := cltypes.NewSignedBeaconBlock(cfg, version)
+		b.Block.Slot, b.Block.ParentRoot = s, parent
+		return b
+	})
 	if block == nil {
 		block = makeDownloadedBlock(common.BytesToHash(dbutils.EncodeBlockNumber(slot - 1)))
 	}
-	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
-	t.Cleanup(sn.Close)
-	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), archive, from, end, sn.Salt, dirs, 1, log.LvlDebug, log.New()))
-	require.NoError(t, sn.OpenFolder())
 	view := sn.View()
 	defer view.Close()
 	segments := view.BeaconBlocks()
@@ -656,11 +665,13 @@ func checkHistoryBlockAtSlot(t *testing.T, from, slot uint64, version clparams.S
 		require.NoError(t, err)
 		hash, err := beacon_indicies.ReadExecutionBlockHash(tx, root)
 		require.NoError(t, err)
+		if envelope != nil {
+			require.Equal(t, &envelope.Message.Payload.BlockNumber, number, "execution number at slot %d", slot)
+			require.Equal(t, envelope.Message.Payload.BlockHash, hash, "execution hash at slot %d", slot)
+		}
 		if !wantBody {
 			require.Zero(t, canonical)
 			require.Nil(t, headerSlot)
-			require.Nil(t, number)
-			require.Zero(t, hash)
 			return nil
 		}
 		require.Equal(t, root, canonical)
@@ -669,10 +680,6 @@ func checkHistoryBlockAtSlot(t *testing.T, from, slot uint64, version clparams.S
 		require.NoError(t, err)
 		require.True(t, canonicalHeader)
 		require.Equal(t, block.SignedBeaconBlockHeader(), storedHeader)
-		if envelope != nil {
-			require.Equal(t, &envelope.Message.Payload.BlockNumber, number)
-			require.Equal(t, envelope.Message.Payload.BlockHash, hash)
-		}
 		decoder, err := zstd.NewReader(bytes.NewReader(body))
 		require.NoError(t, err)
 		defer decoder.Close()
@@ -710,32 +717,15 @@ func TestHistoryDownloadSkipsLastCoveredBeaconSlot(t *testing.T) {
 
 func TestHistoryWriteGateKeepsDownloadStopAtSegmentTip(t *testing.T) {
 	const first = snaptype.CaplinMergeLimit
-	dirs := datadir.New(t.TempDir())
 	cfg := &clparams.MainnetBeaconConfig
-	archive := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	require.NoError(t, archive.Update(t.Context(), func(tx kv.RwTx) error {
-		var parent common.Hash
-		for slot := uint64(first); slot < 2*first; slot++ {
-			if (slot-first)%500 != 0 && slot != 2*first-1 {
-				continue
-			}
-			block := cltypes.NewSignedBeaconBlock(cfg, clparams.Phase0Version)
-			block.Block.Slot, block.Block.ParentRoot = slot, parent
-			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
-				return err
-			}
-			h, err := block.Block.HashSSZ()
-			if err != nil {
-				return err
-			}
-			parent = h
+	sn := historySegment(t, cfg, first, func(slot uint64, parent common.Hash) *cltypes.SignedBeaconBlock {
+		if (slot-first)%500 != 0 && slot < 2*first-2 {
+			return nil
 		}
-		return nil
-	}))
-	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
-	t.Cleanup(sn.Close)
-	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), archive, first, 2*first, sn.Salt, dirs, 1, log.LvlDebug, log.New()))
-	require.NoError(t, sn.OpenFolder())
+		block := cltypes.NewSignedBeaconBlock(cfg, clparams.Phase0Version)
+		block.Block.Slot, block.Block.ParentRoot = slot, parent
+		return block
+	})
 	slot := sn.BlocksAvailable()
 	reader := freezeblocks.NewBeaconSnapshotReader(sn, nil, cfg)
 	block, err := reader.ReadBeaconBlockBodyBySlot(t.Context(), nil, slot)
@@ -755,4 +745,10 @@ func TestHistoryWriteGateKeepsDownloadStopAtSegmentTip(t *testing.T) {
 	if finished {
 		t.Fatalf("history callback at last covered slot %d returned finished=%t", slot, finished)
 	}
+	below, err := reader.ReadBeaconBlockBodyBySlot(t.Context(), nil, slot-1)
+	require.NoError(t, err)
+	require.NotNil(t, below)
+	finished, err = d.onBlock(below, nil)
+	require.NoError(t, err)
+	require.True(t, finished, "history callback below the segment tip at slot %d", slot-1)
 }

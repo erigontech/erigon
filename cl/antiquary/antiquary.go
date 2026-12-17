@@ -214,6 +214,11 @@ func (s *Antiquary) Loop() error {
 		pruneFrom = segments[0].From()
 	}
 	view.Close()
+	if pruneFrom < indexedTo {
+		if err := dir.FsyncDir(s.dirs.Snap); err != nil {
+			return err
+		}
+	}
 	if err := pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, pruneFrom, indexedTo, indexedTo, snaptype.CaplinMergeLimit); err != nil {
 		return err
 	}
@@ -503,15 +508,13 @@ func (s *Antiquary) reopenAndPruneBlocks(to uint64) error {
 	}
 	view := s.sn.View()
 	segments := view.BeaconBlocks()
-	canPrune := len(segments) != 0 && segments[len(segments)-1].To() >= to
-	var pruneFrom uint64
-	if canPrune {
-		pruneFrom = segments[0].From()
-	}
-	view.Close()
-	if !canPrune {
+	if len(segments) == 0 || segments[len(segments)-1].To() < to {
+		view.Close()
+		s.logger.Warn("[Antiquary] Visible beacon segments do not reach the dump, prune skipped", "to", to, "segments", len(segments))
 		return nil
 	}
+	pruneFrom := segments[0].From()
+	view.Close()
 	if err := dir.FsyncDir(s.dirs.Snap); err != nil {
 		return err
 	}
