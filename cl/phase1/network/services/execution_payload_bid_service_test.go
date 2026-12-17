@@ -54,7 +54,7 @@ func setupExecutionPayloadBidService(t *testing.T, ctrl *gomock.Controller) (
 	beaconCfg.DomainBeaconBuilder = [4]byte{0x0B, 0x00, 0x00, 0x00}
 	fcMock.StateAtBlockRootVal[common.HexToHash("0xbbbb")] = newBidParentState(&beaconCfg, testDependentRoot)
 	fcMock.Headers[common.HexToHash("0xbbbb")] = &cltypes.BeaconBlockHeader{Slot: 99}
-	fcMock.ExecutionPayloadGasLimitMap[common.HexToHash("0xaaaa")] = 30_000_000
+	fcMock.GossipExecutionPayloadGasLimitMap[common.HexToHash("0xaaaa")] = 30_000_000
 	fcMock.Ancestors[63] = forkchoice.ForkChoiceNode{Root: testDependentRoot, PayloadStatus: cltypes.PayloadStatusPending}
 	headRoot := common.HexToHash("0xeeee")
 	headBlock := cltypes.NewBeaconBlock(&beaconCfg, clparams.GloasVersion)
@@ -662,12 +662,56 @@ func TestExecutionPayloadBidServiceOrdersHighestBeforeStatelessChecks(t *testing
 	require.Contains(t, err.Error(), "not higher")
 }
 
-func TestExecutionPayloadBidServiceAuthenticatesAcceptedBidOnce(t *testing.T) {
+func TestExecutionPayloadBidServiceIgnoresParentPayloadNotSeenOnGossip(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	service, _, ethClockMock, fcMock, epbsPool := setupExecutionPayloadBidService(t, ctrl)
 	msg := newTestSignedExecutionPayloadBid(100, 1, 1)
 	addPreferencesToPool(epbsPool, 100)
-	fcMock.ExecutionPayloadStatusMap[msg.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
+	parentHash := msg.Message.ParentBlockHash
+	delete(fcMock.GossipExecutionPayloadGasLimitMap, parentHash)
+	fcMock.ExecutionPayloadGasLimitMap[parentHash] = 30_000_000
+	fcMock.ExecutionPayloadStatusMap[parentHash] = execution_client.PayloadStatusValidated
+	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100)).AnyTimes()
+	var blsCalls int
+	blsVerify = func(_, _, _ []byte) (bool, error) {
+		blsCalls++
+		return true, nil
+	}
+
+	err := service.ProcessMessage(context.Background(), nil, msg)
+	require.ErrorIs(t, err, ErrIgnore)
+	require.Contains(t, err.Error(), "parent_block_hash")
+	require.Zero(t, blsCalls)
+	require.Zero(t, service.validationStateCache.Len())
+	_, stored := epbsPool.GetHighestBid(pool.HighestBidKey{
+		Slot: msg.Message.Slot, ParentBlockHash: parentHash, ParentBlockRoot: msg.Message.ParentBlockRoot,
+	})
+	require.False(t, stored)
+
+	fcMock.RecordGossipExecutionPayload(parentHash, 30_000_000)
+	require.NoError(t, service.ProcessMessage(context.Background(), nil, msg))
+}
+
+func TestExecutionPayloadBidServiceUsesGossipRecordedGasLimit(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	service, _, ethClockMock, fcMock, epbsPool := setupExecutionPayloadBidService(t, ctrl)
+	msg := newTestSignedExecutionPayloadBid(100, 1, 1)
+	addPreferencesToPool(epbsPool, 100)
+	parentHash := msg.Message.ParentBlockHash
+	fcMock.ExecutionPayloadGasLimitMap[parentHash] = 30_000_000
+	fcMock.RecordGossipExecutionPayload(parentHash, 60_000_000)
+	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100)).AnyTimes()
+
+	err := service.ProcessMessage(context.Background(), nil, msg)
+	require.ErrorIs(t, err, ErrIgnore)
+	require.Contains(t, err.Error(), "gas_limit")
+}
+
+func TestExecutionPayloadBidServiceAuthenticatesAcceptedBidOnce(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	service, _, ethClockMock, _, epbsPool := setupExecutionPayloadBidService(t, ctrl)
+	msg := newTestSignedExecutionPayloadBid(100, 1, 1)
+	addPreferencesToPool(epbsPool, 100)
 	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
 	var calls int
 	blsVerify = func(_, _, _ []byte) (bool, error) {
@@ -813,7 +857,6 @@ func TestExecutionPayloadBidServiceCurrentSlot(t *testing.T) {
 	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
 
 	// Set up forkchoice mock
-	fcMock.ExecutionPayloadStatusMap[common.HexToHash("0xaaaa")] = execution_client.PayloadStatusValidated
 	fcMock.Headers[common.HexToHash("0xbbbb")] = &cltypes.BeaconBlockHeader{}
 
 	err := service.ProcessMessage(context.Background(), nil, msg)
@@ -834,7 +877,6 @@ func TestExecutionPayloadBidServiceRejectsNonPayloadBuilderVersion(t *testing.T)
 	fcMock.StateAtBlockRootVal[msg.Message.ParentBlockRoot] = parentState
 
 	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
-	fcMock.ExecutionPayloadStatusMap[msg.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
 	fcMock.Headers[msg.Message.ParentBlockRoot] = &cltypes.BeaconBlockHeader{}
 
 	err := service.ProcessMessage(context.Background(), nil, msg)
@@ -858,7 +900,6 @@ func TestExecutionPayloadBidServiceNextSlot(t *testing.T) {
 	}
 	fcMock.Headers[fcMock.HeadVal].Slot = 100
 
-	fcMock.ExecutionPayloadStatusMap[common.HexToHash("0xaaaa")] = execution_client.PayloadStatusValidated
 	fcMock.Headers[common.HexToHash("0xbbbb")] = &cltypes.BeaconBlockHeader{}
 
 	err := service.ProcessMessage(context.Background(), nil, msg)
@@ -946,7 +987,6 @@ func TestExecutionPayloadBidServiceWaitsForMatchingDependentRootPreference(t *te
 	require.ErrorIs(t, err, ErrIgnore)
 
 	addPreferencesToPool(epbsPool, 100)
-	fcMock.ExecutionPayloadStatusMap[msg.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
 	fcMock.Headers[msg.Message.ParentBlockRoot] = &cltypes.BeaconBlockHeader{}
 	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
 
@@ -963,7 +1003,6 @@ func TestExecutionPayloadBidServiceMissingParentStateIsNotQueued(t *testing.T) {
 	msg := newTestSignedExecutionPayloadBid(100, 1, 1000)
 	addPreferencesToPool(epbsPool, 100)
 	fcMock.Headers[msg.Message.ParentBlockRoot] = &cltypes.BeaconBlockHeader{}
-	fcMock.ExecutionPayloadStatusMap[msg.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
 	delete(fcMock.StateAtBlockRootVal, msg.Message.ParentBlockRoot)
 
 	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
@@ -986,7 +1025,6 @@ func TestExecutionPayloadBidServiceUsesDependentRootFromForkchoiceStore(t *testi
 
 	msg := newTestSignedExecutionPayloadBid(100, 1, 1000)
 	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
-	fcMock.ExecutionPayloadStatusMap[msg.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
 	fcMock.Headers[msg.Message.ParentBlockRoot] = &cltypes.BeaconBlockHeader{}
 
 	err := service.ProcessMessage(context.Background(), nil, msg)
@@ -1009,7 +1047,6 @@ func TestExecutionPayloadBidServiceUsesGenesisDependentRootInEarlyEpoch(t *testi
 	fcMock.StateAtBlockRootVal[msg.Message.ParentBlockRoot] = newBidParentState(service.beaconCfg, genesisRoot)
 	require.NoError(t, fcMock.StateAtBlockRootVal[msg.Message.ParentBlockRoot].SetSlot(0))
 	fcMock.StateAtBlockRootVal[msg.Message.ParentBlockRoot].GetBuilders().Get(1).DepositEpoch = 0
-	fcMock.ExecutionPayloadStatusMap[msg.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
 	addPreferencesToPoolWithRoot(epbsPool, 1, genesisRoot)
 
 	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(1))
@@ -1099,8 +1136,7 @@ func TestExecutionPayloadBidServiceGasLimitIncompatible(t *testing.T) {
 	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
 
 	// Set up parent block hash as known with gas limit
-	fcMock.ExecutionPayloadStatusMap[common.HexToHash("0xaaaa")] = execution_client.PayloadStatusValidated
-	fcMock.ExecutionPayloadGasLimitMap[common.HexToHash("0xaaaa")] = 30_000_000
+	fcMock.GossipExecutionPayloadGasLimitMap[common.HexToHash("0xaaaa")] = 30_000_000
 	fcMock.Headers[msg.Message.ParentBlockRoot] = &cltypes.BeaconBlockHeader{}
 
 	err := service.ProcessMessage(context.Background(), nil, msg)
@@ -1109,33 +1145,11 @@ func TestExecutionPayloadBidServiceGasLimitIncompatible(t *testing.T) {
 	require.Contains(t, err.Error(), "gas_limit")
 }
 
-func TestExecutionPayloadBidServiceKnownPayloadWithoutGasLimitIsIgnored(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	service, _, ethClockMock, fcMock, epbsPool := setupExecutionPayloadBidService(t, ctrl)
-	msg := newTestSignedExecutionPayloadBid(100, 1, 1000)
-	addPreferencesToPool(epbsPool, 100)
-	fcMock.ExecutionPayloadStatusMap[msg.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
-	delete(fcMock.ExecutionPayloadGasLimitMap, msg.Message.ParentBlockHash)
-	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
-	var blsCalls int
-	blsVerify = func(_, _, _ []byte) (bool, error) {
-		blsCalls++
-		return true, nil
-	}
-
-	err := service.ProcessMessage(context.Background(), nil, msg)
-	require.ErrorIs(t, err, ErrIgnore)
-	require.Contains(t, err.Error(), "gas limit")
-	require.Zero(t, blsCalls)
-	require.Zero(t, service.validationStateCache.Len())
-}
-
 func TestExecutionPayloadBidServiceHeadUnavailableDoesNotFetchValidationState(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	service, _, ethClockMock, fcMock, epbsPool := setupExecutionPayloadBidService(t, ctrl)
 	msg := newTestSignedExecutionPayloadBid(100, 1, 1000)
 	addPreferencesToPool(epbsPool, 100)
-	fcMock.ExecutionPayloadStatusMap[msg.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
 	fcMock.GetHeadNodeFn = func() (forkchoice.ForkChoiceNode, uint64, error) {
 		return forkchoice.ForkChoiceNode{}, 0, errors.New("head unavailable")
 	}
@@ -1156,7 +1170,6 @@ func TestExecutionPayloadBidServiceDuplicate(t *testing.T) {
 	msg := newTestSignedExecutionPayloadBid(100, 1, 1000)
 	addPreferencesToPool(epbsPool, 100)
 
-	fcMock.ExecutionPayloadStatusMap[common.HexToHash("0xaaaa")] = execution_client.PayloadStatusValidated
 	fcMock.Headers[common.HexToHash("0xbbbb")] = &cltypes.BeaconBlockHeader{}
 
 	// First call succeeds
@@ -1186,7 +1199,6 @@ func TestExecutionPayloadBidServiceBuilderInactiveError(t *testing.T) {
 	parentState.GetBuilders().Get(1).WithdrawableEpoch = 3
 	fcMock.StateAtBlockRootVal[msg.Message.ParentBlockRoot] = parentState
 	fcMock.Headers[msg.Message.ParentBlockRoot] = &cltypes.BeaconBlockHeader{}
-	fcMock.ExecutionPayloadStatusMap[msg.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
 	addPreferencesToPool(epbsPool, 100)
 
 	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
@@ -1222,27 +1234,6 @@ func TestExecutionPayloadBidServiceRejectsInvalidBuilderBeforeBalance(t *testing
 	}
 }
 
-func TestExecutionPayloadBidServiceParentBlockHashUnknown(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	service, _, ethClockMock, fcMock, epbsPool := setupExecutionPayloadBidService(t, ctrl)
-
-	msg := newTestSignedExecutionPayloadBid(100, 1, 1000)
-	addPreferencesToPool(epbsPool, 100)
-
-	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
-
-	// parent_block_hash NOT in forkchoice
-	// (ExecutionPayloadStatusMap is empty for this hash)
-	fcMock.Headers[msg.Message.ParentBlockRoot] = &cltypes.BeaconBlockHeader{}
-
-	err := service.ProcessMessage(context.Background(), nil, msg)
-	require.Error(t, err)
-	require.ErrorIs(t, err, ErrIgnore)
-	require.Contains(t, err.Error(), "parent_block_hash")
-}
-
 func TestExecutionPayloadBidServiceParentBlockRootUnknown(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -1255,7 +1246,6 @@ func TestExecutionPayloadBidServiceParentBlockRootUnknown(t *testing.T) {
 	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
 
 	// parent_block_hash known, but parent_block_root NOT known
-	fcMock.ExecutionPayloadStatusMap[common.HexToHash("0xaaaa")] = execution_client.PayloadStatusValidated
 	// Headers map is empty → parent_block_root not found
 	delete(fcMock.Headers, msg.Message.ParentBlockRoot)
 	delete(fcMock.StateAtBlockRootVal, msg.Message.ParentBlockRoot)
@@ -1272,7 +1262,6 @@ func TestExecutionPayloadBidServiceHighestBid(t *testing.T) {
 
 	service, _, ethClockMock, fcMock, epbsPool := setupExecutionPayloadBidService(t, ctrl)
 
-	fcMock.ExecutionPayloadStatusMap[common.HexToHash("0xaaaa")] = execution_client.PayloadStatusValidated
 	fcMock.Headers[common.HexToHash("0xbbbb")] = &cltypes.BeaconBlockHeader{}
 
 	addPreferencesToPool(epbsPool, 100)
@@ -1446,9 +1435,7 @@ func TestExecutionPayloadBidServiceAcceptsSameBuilderAtSameSlotForDifferentParen
 	parentRoot1 := common.HexToHash("0xbbbb")
 	parentRoot2 := common.HexToHash("0xeeee")
 
-	fcMock.ExecutionPayloadStatusMap[parentHash1] = execution_client.PayloadStatusValidated
-	fcMock.ExecutionPayloadStatusMap[parentHash2] = execution_client.PayloadStatusValidated
-	fcMock.ExecutionPayloadGasLimitMap[parentHash2] = 30_000_000
+	fcMock.GossipExecutionPayloadGasLimitMap[parentHash2] = 30_000_000
 	fcMock.Headers[parentRoot1] = &cltypes.BeaconBlockHeader{Slot: 99}
 	fcMock.StateAtBlockRootVal[parentRoot2] = newBidParentState(service.beaconCfg, testDependentRoot)
 
@@ -1490,7 +1477,6 @@ func TestExecutionPayloadBidServiceSuccess(t *testing.T) {
 
 	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
 
-	fcMock.ExecutionPayloadStatusMap[common.HexToHash("0xaaaa")] = execution_client.PayloadStatusValidated
 	fcMock.Headers[common.HexToHash("0xbbbb")] = &cltypes.BeaconBlockHeader{}
 
 	err := service.ProcessMessage(context.Background(), nil, msg)
@@ -1989,7 +1975,6 @@ func TestExecutionPayloadBidServiceRejectsInvalidSignatureVariantsBeforeValidBid
 	valid := newTestSignedExecutionPayloadBid(100, 1, 1000)
 	blsVerify = func(signature, _, _ []byte) (bool, error) { return signature[0] == 0, nil }
 	fc.Headers[valid.Message.ParentBlockRoot] = &cltypes.BeaconBlockHeader{Slot: 99}
-	fc.ExecutionPayloadStatusMap[valid.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
 	addPreferencesToPool(epbsPool, 100)
 	const invalidVariants = 5
 	ethClock.EXPECT().GetCurrentSlot().Return(uint64(100)).Times(invalidVariants + 1)
@@ -2172,7 +2157,6 @@ func TestExecutionPayloadBidServiceRejectsPrevRandaoMismatch(t *testing.T) {
 	require.NoError(t, parentState.SetRandaoMixAt(int(state2.Epoch(parentState)%service.beaconCfg.EpochsPerHistoricalVector), common.Hash{0x42}))
 	fcMock.StateAtBlockRootVal[msg.Message.ParentBlockRoot] = parentState
 	fcMock.Headers[msg.Message.ParentBlockRoot] = &cltypes.BeaconBlockHeader{}
-	fcMock.ExecutionPayloadStatusMap[msg.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
 	addPreferencesToPool(epbsPool, 100)
 
 	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
@@ -2192,7 +2176,6 @@ func TestExecutionPayloadBidServiceRejectsBidAtParentSlot(t *testing.T) {
 	addPreferencesToPool(epbsPool, 100)
 
 	ethClockMock.EXPECT().GetCurrentSlot().Return(uint64(100))
-	fcMock.ExecutionPayloadStatusMap[msg.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
 	fcMock.Headers[msg.Message.ParentBlockRoot] = &cltypes.BeaconBlockHeader{Slot: 100}
 
 	err := service.ProcessMessage(context.Background(), nil, msg)
@@ -2232,7 +2215,6 @@ func TestExecutionPayloadBidServiceBuilderBidLimit(t *testing.T) {
 	clock.EXPECT().GetCurrentSlot().Return(uint64(100)).AnyTimes()
 	msg := newTestSignedExecutionPayloadBid(100, 1, 1)
 	addPreferencesToPool(bids, 100)
-	fc.ExecutionPayloadStatusMap[msg.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
 	parent := fc.StateAtBlockRootVal[msg.Message.ParentBlockRoot]
 	parent.GetBuilders().Get(1).Balance = 3_000_000_000
 	parent.GetBuilderPendingWithdrawals().Append(&cltypes.BuilderPendingWithdrawal{BuilderIndex: 1, Amount: 1_000_000_000})
@@ -2243,10 +2225,9 @@ func TestExecutionPayloadBidServiceBuilderBidLimit(t *testing.T) {
 }
 
 func TestExecutionPayloadBidServicePreviousSlotDeadline(t *testing.T) {
-	service, _, clock, fc, bids := setupExecutionPayloadBidService(t, gomock.NewController(t))
+	service, _, clock, _, bids := setupExecutionPayloadBidService(t, gomock.NewController(t))
 	msg := newTestSignedExecutionPayloadBid(100, 1, 1)
 	addPreferencesToPool(bids, 100)
-	fc.ExecutionPayloadStatusMap[msg.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
 	deadline := clock.GetSlotTime(99).Add(time.Duration(service.beaconCfg.PayloadAttestationDueMs()) * time.Millisecond)
 	service.now = func() time.Time { return deadline.Add(-time.Millisecond) }
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, msg), ErrIgnore)
@@ -2279,7 +2260,6 @@ func TestLocalProposerCanUseBidAboveForwardingLimit(t *testing.T) {
 	service.validators.AddAttachedValidator(99)
 	addPreferencesToPool(bids, 100)
 	msg := newTestSignedExecutionPayloadBid(100, 1, 1)
-	fc.ExecutionPayloadStatusMap[msg.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
 	parent := fc.StateAtBlockRootVal[msg.Message.ParentBlockRoot]
 	parent.GetBuilders().Get(1).Balance = service.beaconCfg.MinDepositAmount + 10
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, msg))
