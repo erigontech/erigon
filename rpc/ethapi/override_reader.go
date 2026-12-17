@@ -22,6 +22,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -38,17 +39,15 @@ type OverrideReader struct {
 
 // accountOverride holds one account's resolved overrides. A nil field is not overridden;
 // fullState (the complete storage the account should have) and diff (slots layered over
-// the base storage) are mutually exclusive.
+// the base storage) are mutually exclusive. removed marks an account the overrides leave
+// empty where EIP-161 is active: it does not exist and has no storage.
 type accountOverride struct {
 	nonce     *uint64
 	balance   *uint256.Int
 	code      *accounts.Code
 	fullState map[accounts.StorageKey]uint256.Int
 	diff      map[accounts.StorageKey]uint256.Int
-}
-
-func (o *accountOverride) touchesAccount() bool {
-	return o.nonce != nil || o.balance != nil || o.code != nil || o.fullState != nil || o.diff != nil
+	removed   bool
 }
 
 var _ state.StateReader = (*OverrideReader)(nil)
@@ -57,8 +56,8 @@ var _ state.StateReader = (*OverrideReader)(nil)
 // them to each read. A precompile-only entry (movePrecompileToAddress with no state
 // fields) leaves the account's reads untouched; precompile moves are applied to the EVM's
 // precompile set, not here.
-func NewOverrideReader(base state.StateReader, overrides *StateOverrides) (*OverrideReader, error) {
-	resolved := make(map[accounts.Address]*accountOverride, len(*overrides))
+func NewOverrideReader(base state.StateReader, overrides *StateOverrides, rules *chain.Rules) (*OverrideReader, error) {
+	r := &OverrideReader{StateReader: base, accounts: make(map[accounts.Address]*accountOverride, len(*overrides))}
 	for addr, account := range *overrides {
 		if account.State != nil && account.StateDiff != nil {
 			return nil, fmt.Errorf("account %s has both 'state' and 'stateDiff'", addr)
@@ -82,11 +81,19 @@ func NewOverrideReader(base state.StateReader, overrides *StateOverrides) (*Over
 		if account.StateDiff != nil && len(*account.StateDiff) > 0 {
 			o.diff = internStorageOverride(*account.StateDiff)
 		}
-		if o.touchesAccount() {
-			resolved[addr] = o
+		if !account.writesAccount() {
+			continue
+		}
+		r.accounts[addr] = o
+		if account.removedIfEmpty(rules, addr) {
+			overridden, err := r.ReadAccountData(addr)
+			if err != nil {
+				return nil, err
+			}
+			o.removed = overridden.Empty()
 		}
 	}
-	return &OverrideReader{StateReader: base, accounts: resolved}, nil
+	return r, nil
 }
 
 func internStorageOverride(src map[common.Hash]common.Hash) map[accounts.StorageKey]uint256.Int {
@@ -107,6 +114,9 @@ func (r *OverrideReader) ReadAccountData(address accounts.Address) (*accounts.Ac
 	o, ok := r.accounts[address]
 	if !ok {
 		return base, nil
+	}
+	if o.removed {
+		return nil, nil
 	}
 	var account accounts.Account
 	if base != nil {
@@ -135,8 +145,8 @@ func (r *OverrideReader) ReadAccountDataForDebug(address accounts.Address) (*acc
 }
 
 func (r *OverrideReader) HasAccount(address common.Address) (bool, error) {
-	if _, ok := r.accounts[accounts.InternAddress(address)]; ok {
-		return true, nil
+	if o, ok := r.accounts[accounts.InternAddress(address)]; ok {
+		return !o.removed, nil
 	}
 	return r.StateReader.HasAccount(address)
 }
@@ -145,6 +155,9 @@ func (r *OverrideReader) ReadAccountStorage(address accounts.Address, key accoun
 	o, ok := r.accounts[address]
 	if !ok {
 		return r.StateReader.ReadAccountStorage(address, key)
+	}
+	if o.removed {
+		return uint256.Int{}, false, nil
 	}
 	if o.fullState != nil {
 		// A full-state override declares the account's complete storage: a slot it does

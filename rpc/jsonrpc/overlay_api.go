@@ -484,7 +484,7 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 		if precompiles, err = stateOverride.ActivePrecompiles(rules); err != nil {
 			return nil, err
 		}
-		if reader, err = ethapi.NewOverrideReader(reader, stateOverride); err != nil {
+		if reader, err = ethapi.NewOverrideReader(reader, stateOverride, rules); err != nil {
 			return nil, err
 		}
 	}
