@@ -269,7 +269,7 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 						}
 					}
 					// An EIP-7702 authority comes from a signature, so it is never a predeploy whose code has no account record.
-					if _, isDelegation := types.ParseDelegation(d.code); isDelegation && acc.IsEmptyCodeHash() {
+					if _, isDelegation := types.ParseECDSAEnabledDelegation(d.code); isDelegation && acc.IsEmptyCodeHash() {
 						prevCode = []byte{}
 					}
 				}
