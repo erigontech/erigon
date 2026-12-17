@@ -336,7 +336,7 @@ func (m *rejectedHeadModule) IsValidated(hash common.Hash) bool {
 	return m.parentValid && hash == m.parent.Hash()
 }
 
-func TestDirectGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
+func TestDirectGloasForkChoiceUpdateCarriesInvalidVerdict(t *testing.T) {
 	parent := &types.Header{}
 	parentHash := parent.Hash()
 	rejectedHash := (&types.Header{ParentHash: parentHash}).Hash()
@@ -390,8 +390,7 @@ func TestDirectGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
 	}
 }
 
-// The direct client reports the head valid only when the EL made it its head.
-func TestDirectForkChoiceUpdateHeadReportsValidOnlyForSuccess(t *testing.T) {
+func TestDirectForkChoiceUpdateReportsValidOnlyForSuccess(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		result    execmodule.ForkChoiceResult
