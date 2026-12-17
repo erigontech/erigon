@@ -19,6 +19,11 @@ import urllib.error
 import urllib.request
 
 
+# Each block costs one RPC call. Allow headroom above the 600 blocks
+# possible in an hour with six-second slots.
+MAX_RECEIPT_SCAN_BLOCKS = 1024
+
+
 class RPCUnavailable(RuntimeError):
     pass
 
@@ -310,7 +315,14 @@ def run(enclave):
             # A missing receipt is valid unless the transaction was mined again on A.
             # Scan only up to the witness head recorded before the queries. A later
             # block could include the transaction after its receipt lookup.
-            for number in range(common_height + 1, witness_head + 1):
+            block_count = witness_head - common_height
+            if block_count > MAX_RECEIPT_SCAN_BLOCKS:
+                raise AssertionError(
+                    f"receipt scan requires {block_count} blocks, limit is {MAX_RECEIPT_SCAN_BLOCKS} "
+                    f"(common height {common_height}, witness head {witness_head})"
+                )
+            for offset in range(block_count):
+                number = common_height + 1 + offset
                 source = branch_a_node if number <= agreed_height else witness
                 canonical = block(source, hex(number))
                 for tx_hash in canonical["transactions"]:

@@ -18,6 +18,7 @@ ACCOUNT_PROOF = dict(json.loads(PROOF_FIXTURE.read_text()), storageProof=[])
 STATE_ROOT = "0x21054df428c339643677a514d1df8414d114b5a858aeb45b7dc9698b189c5ddf"
 WITNESS_ID = 5
 WITNESS_INDEX = WITNESS_ID - 1
+COMMON_HEIGHT = 18
 HEAD_AT_CATCHUP = 110
 FINALIZED_AT_CATCHUP = (5, 6, 7, 5, 6, 5)
 
@@ -58,7 +59,7 @@ class ReorgRecoveryTests(unittest.TestCase):
                 return HEAD_AT_CATCHUP
             if partitioned:
                 return split_height + 2
-            return 20
+            return COMMON_HEIGHT + 2
 
         def block_at(node, height):
             block_hash = f"{branches[node]}-{height}"
@@ -287,6 +288,15 @@ class ReorgRecoveryTests(unittest.TestCase):
                 self.run_recovery(remined_height=height, rpc_overrides={
                     "eth_getTransactionReceipt": lambda row: None,
                 })
+
+    def test_missing_receipt_scan_limit(self):
+        last_height = COMMON_HEIGHT + 1024
+        with self.assertRaisesRegex(AssertionError, f"missing receipt for tx-A-{last_height}-1"):
+            self.run_recovery(next_height=last_height, remined_height=last_height,
+                              restarted_witness_overrides={"eth_getTransactionReceipt": lambda row: None})
+
+        with self.assertRaisesRegex(AssertionError, "receipt scan requires 1025 blocks, limit is 1024"):
+            self.run_recovery(next_height=last_height + 1)
 
     def test_restart_preserves_winning_block_at_split_height(self):
         def stale_split_block(block):
