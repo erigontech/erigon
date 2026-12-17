@@ -1132,7 +1132,6 @@ func serveWithEmbeddedCaplin(t *testing.T, ctx context.Context, chainName string
 	eth.SeedIdentityForTest(t, cfg.Dirs, spec.Genesis(), 0)
 	cfg.Snapshot.ChainName = chainName
 	cfg.InternalCL = true
-	cfg.WarmupKzgCtxOnInit = false
 	cfg.CaplinConfig.BootstrapNodes = loopbackBootnodes(t)
 	cfg.CaplinConfig.StaticPeers = []string{}
 	key, err := crypto.GenerateKey()
