@@ -40,6 +40,12 @@ import (
 	"github.com/erigontech/erigon/execution/vm/program"
 )
 
+func pragueConfig() *chain.Config {
+	config := chain.TestChainOsakaConfig.Copy()
+	config.OsakaTime = nil
+	return config
+}
+
 func bogotaConfig() *chain.Config {
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = new(uint64)
@@ -66,8 +72,25 @@ func traceDelegatedTransaction(t *testing.T, config *chain.Config, ts *state.Tra
 	return pre, result
 }
 
-func TestPrestateTracerListsDelegateInstalledByAuthorization(t *testing.T) {
+func traceAuthorizedCall(t *testing.T, config *chain.Config, ts *state.TransactionState, authority common.Address, auth types.Authorization) prestateTrace {
+	t.Helper()
 	sender := accounts.InternAddress(common.HexToAddress("0x1000"))
+	require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
+	tx := &types.SetCodeTransaction{
+		DynamicFeeTransaction: types.DynamicFeeTransaction{
+			CommonTx: types.CommonTx{GasLimit: 1_000_000, To: &authority},
+			ChainID:  *config.ChainID,
+			FeeCap:   *uint256.NewInt(2),
+		},
+		Authorizations: []types.Authorization{auth},
+	}
+	tx.SetSender(sender)
+	pre, result := traceDelegatedTransaction(t, config, ts, tx)
+	require.NoError(t, result.Err)
+	return pre
+}
+
+func TestPrestateTracerListsDelegateInstalledByAuthorization(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	authority := crypto.PubkeyToAddress(key.PublicKey)
@@ -76,30 +99,17 @@ func TestPrestateTracerListsDelegateInstalledByAuthorization(t *testing.T) {
 		t.Helper()
 		ts := state.New(state.NewNoopReader())
 		t.Cleanup(ts.Close)
-		require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
 		require.NoError(t, ts.SetCode(wallet, walletCode, tracing.CodeChangeUnspecified))
 		auth, err := types.SignAuthorization(key, *config.ChainID, wallet.Value(), 0)
 		require.NoError(t, err)
-		tx := &types.SetCodeTransaction{
-			DynamicFeeTransaction: types.DynamicFeeTransaction{
-				CommonTx: types.CommonTx{GasLimit: 1_000_000, To: &authority},
-				ChainID:  *config.ChainID,
-				FeeCap:   *uint256.NewInt(2),
-			},
-			Authorizations: []types.Authorization{auth},
-		}
-		tx.SetSender(sender)
-		pre, result := traceDelegatedTransaction(t, config, ts, tx)
-		require.NoError(t, result.Err)
+		pre := traceAuthorizedCall(t, config, ts, authority, auth)
 		require.Contains(t, pre, wallet)
 		require.Equal(t, walletCode, common.FromHex(pre[wallet].Code))
 		return ts
 	}
 
 	t.Run("Prague", func(t *testing.T) {
-		config := chain.TestChainOsakaConfig.Copy()
-		config.OsakaTime = nil
-		ts := run(t, config, program.New().Sstore(0, 42).Bytes())
+		ts := run(t, pragueConfig(), program.New().Sstore(0, 42).Bytes())
 		stored, err := ts.GetState(accounts.InternAddress(authority), accounts.InternKey(common.Hash{}))
 		require.NoError(t, err)
 		require.Equal(t, uint64(42), stored.Uint64())
@@ -111,6 +121,72 @@ func TestPrestateTracerListsDelegateInstalledByAuthorization(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, types.AddressToECDSADisabledDelegation(next), code)
 	})
+}
+
+func TestPrestateTracerListsDelegateAfterReauthorization(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	authority := accounts.InternAddress(crypto.PubkeyToAddress(key.PublicKey))
+	oldWallet := accounts.InternAddress(common.HexToAddress("0x3000"))
+	newWallet := accounts.InternAddress(common.HexToAddress("0x4000"))
+	original := types.AddressToDelegation(oldWallet)
+	for fork, config := range map[string]*chain.Config{"Prague": pragueConfig(), "Bogota": bogotaConfig()} {
+		for _, tc := range []struct {
+			name       string
+			target     common.Address
+			nonce      uint64
+			wantWallet accounts.Address
+			wantStored uint64
+		}{
+			{"replace", newWallet.Value(), 0, newWallet, 42},
+			{"clear", common.Address{}, 0, accounts.NilAddress, 0},
+			{"invalid nonce", newWallet.Value(), 1, oldWallet, 11},
+		} {
+			t.Run(fork+"/"+tc.name, func(t *testing.T) {
+				ts := state.New(state.NewNoopReader())
+				defer ts.Close()
+				require.NoError(t, ts.SetCode(authority, original, tracing.CodeChangeUnspecified))
+				require.NoError(t, ts.SetCode(oldWallet, program.New().Sstore(0, 11).Bytes(), tracing.CodeChangeUnspecified))
+				require.NoError(t, ts.SetCode(newWallet, program.New().Sstore(0, 42).Bytes(), tracing.CodeChangeUnspecified))
+				auth, err := types.SignAuthorization(key, *config.ChainID, tc.target, tc.nonce)
+				require.NoError(t, err)
+
+				pre := traceAuthorizedCall(t, config, ts, authority.Value(), auth)
+				stored, err := ts.GetState(authority, accounts.InternKey(common.Hash{}))
+				require.NoError(t, err)
+				require.Equal(t, tc.wantStored, stored.Uint64())
+				require.Contains(t, pre, authority)
+				require.Equal(t, original, common.FromHex(pre[authority].Code))
+				require.Equal(t, tc.wantWallet == oldWallet, pre[oldWallet] != nil, "old wallet in prestate")
+				require.Equal(t, tc.wantWallet == newWallet, pre[newWallet] != nil, "new wallet in prestate")
+			})
+		}
+	}
+}
+
+func TestPrestateTracerListsDelegateOfVerifyFrame(t *testing.T) {
+	sender := accounts.InternAddress(common.HexToAddress("0x1000"))
+	wallet := accounts.InternAddress(common.HexToAddress("0x3000"))
+	approve := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes()
+	for name, designation := range map[string][]byte{
+		"ECDSA enabled":  types.AddressToDelegation(wallet),
+		"ECDSA disabled": types.AddressToECDSADisabledDelegation(wallet),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
+			require.NoError(t, ts.SetCode(sender, designation, tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(wallet, approve, tracing.CodeChangeUnspecified))
+			tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: []types.Frame{
+				{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 50_000}},
+			}}
+			pre, result := traceDelegatedTransaction(t, bogotaConfig(), ts, tx)
+			require.NoError(t, result.Err)
+			require.Contains(t, pre, wallet)
+			require.Equal(t, approve, common.FromHex(pre[wallet].Code))
+		})
+	}
 }
 
 func TestPrestateTracerListsDelegateChosenByEarlierFrame(t *testing.T) {
@@ -194,14 +270,17 @@ func TestPrestateTracerListsDelegateOfECDSADisabledCallee(t *testing.T) {
 	caller := accounts.InternAddress(common.HexToAddress("0x2000"))
 	authority := accounts.InternAddress(common.HexToAddress("0x3000"))
 	delegate := accounts.InternAddress(common.HexToAddress("0x4000"))
+	callerWallet := accounts.InternAddress(common.HexToAddress("0x5000"))
 	require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
-	require.NoError(t, ts.SetCode(caller, program.New().Call(nil, authority.Value(), 0, 0, 0, 0, 0).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(caller, types.AddressToDelegation(callerWallet), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(callerWallet, program.New().Call(nil, authority.Value(), 0, 0, 0, 0, 0).Bytes(), tracing.CodeChangeUnspecified))
 	require.NoError(t, ts.SetCode(authority, types.AddressToECDSADisabledDelegation(delegate), tracing.CodeChangeUnspecified))
 	require.NoError(t, ts.SetCode(delegate, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 	tx := types.NewTransaction(0, caller.Value(), nil, 200_000, uint256.NewInt(2), nil)
 	tx.SetSender(sender)
 	pre, result := traceDelegatedTransaction(t, bogotaConfig(), ts, tx)
 	require.NoError(t, result.Err)
+	require.Contains(t, pre, callerWallet)
 	require.Contains(t, pre, authority)
 	require.Contains(t, pre, delegate)
 }

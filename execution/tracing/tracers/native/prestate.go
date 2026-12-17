@@ -263,7 +263,9 @@ func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction,
 	} else if tx.GetTo() != nil {
 		to := accounts.InternAddress(*tx.GetTo())
 		t.lookupAccount(to)
-		t.lookupDelegate(to)
+		if t.txType != types.SetCodeTxType {
+			t.lookupDelegate(to)
+		}
 	}
 
 	// Add accounts with authorizations to the prestate before they get applied.
