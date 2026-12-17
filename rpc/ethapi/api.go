@@ -40,7 +40,6 @@ import (
 	"github.com/erigontech/erigon/execution/tracing/tracers/logger"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
-	"github.com/erigontech/erigon/execution/types/ethutils"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 	"github.com/erigontech/erigon/rpc"
 )
@@ -717,10 +716,9 @@ func RPCMarshalBlock(block *types.Block, inclTx bool, fullTx bool) *RPCBlock {
 	return RPCMarshalBlockWithFramePrices(block, inclTx, fullTx, nil, nil)
 }
 
-// RPCMarshalBlockWithFramePrices uses the blob base fee and receipt gas usage to
-// price frame transactions. When supplied, receipts match the length and order of
-// the block's transactions. A frame without a receipt uses the pre-execution
-// estimate when the required fees are available.
+// RPCMarshalBlockWithFramePrices uses the blob base fee to price frame
+// transactions at their EIP-8141 GASPRICE when the required fees are available.
+// Frame prices do not depend on gas used, so receipts are ignored.
 func RPCMarshalBlockWithFramePrices(block *types.Block, inclTx, fullTx bool, blobBaseFee *uint256.Int, receipts types.Receipts) *RPCBlock {
 	// A concrete slice type, not []any: boxing each element would heap-allocate
 	// every hash and send the encoder down its reflection path per transaction.
@@ -736,11 +734,7 @@ func RPCMarshalBlockWithFramePrices(block *types.Block, inclTx, fullTx bool, blo
 			baseFee := block.BaseFee()
 			for i, txn := range txs {
 				indexes[i] = hexutil.Uint64(i)
-				var gasUsed uint64
-				if receipts != nil && receipts[i] != nil {
-					gasUsed = receipts[i].GasUsed
-				}
-				full[i] = newRPCTransaction(txn, baseFee, blobBaseFee, gasUsed)
+				full[i] = newRPCTransaction(txn, baseFee, blobBaseFee)
 				full[i].BlockHash, full[i].BlockNumber, full[i].BlockTimestamp, full[i].TransactionIndex = &hash, &number, &time, &indexes[i]
 			}
 			transactions = full
@@ -897,9 +891,10 @@ type RPCTransaction struct {
 }
 
 // NewRPCTransaction returns a transaction that will serialize to the RPC
-// representation, with the given location metadata set (if available).
+// representation, with the given location metadata set (if available). Frame
+// prices do not depend on gas used, so gasUsed is ignored.
 func NewRPCTransaction(txn types.Transaction, blockHash common.Hash, blockTime uint64, blockNumber uint64, index uint64, baseFee, blobBaseFee *uint256.Int, gasUsed uint64) *RPCTransaction {
-	result := newRPCTransaction(txn, baseFee, blobBaseFee, gasUsed)
+	result := newRPCTransaction(txn, baseFee, blobBaseFee)
 	if blockHash != (common.Hash{}) {
 		result.BlockHash = &blockHash
 		result.BlockNumber = (*hexutil.U256)(uint256.NewInt(blockNumber))
@@ -909,7 +904,7 @@ func NewRPCTransaction(txn types.Transaction, blockHash common.Hash, blockTime u
 	return result
 }
 
-func newRPCTransaction(txn types.Transaction, baseFee, blobBaseFee *uint256.Int, gasUsed uint64) *RPCTransaction {
+func newRPCTransaction(txn types.Transaction, baseFee, blobBaseFee *uint256.Int) *RPCTransaction {
 	var chainId *uint256.Int
 	result := &RPCTransaction{
 		Type:  hexutil.Uint64(txn.Type()),
@@ -957,7 +952,7 @@ func newRPCTransaction(txn types.Transaction, baseFee, blobBaseFee *uint256.Int,
 		if txType == types.AccessListTxType {
 			result.GasPrice = (*hexutil.U256)(txn.GetTipCap())
 		} else {
-			result.setGasPrice(txn, baseFee, blobBaseFee, gasUsed)
+			result.setGasPrice(txn, baseFee, blobBaseFee)
 			result.MaxPriorityFeePerGas = (*hexutil.U256)(txn.GetTipCap())
 			if txType != types.FrameTxType {
 				result.MaxFeePerGas = (*hexutil.U256)(txn.GetFeeCap())
@@ -1007,10 +1002,10 @@ func newRPCTransaction(txn types.Transaction, baseFee, blobBaseFee *uint256.Int,
 	return result
 }
 
-// In a block with a base fee, a frame's settled price can exceed its GASPRICE
-// estimate. Use receipt gas usage when available. Leave the price unset if the
-// budget cannot cover base fees or a blob-carrying frame's blob base fee is unknown.
-func (r *RPCTransaction) setGasPrice(txn types.Transaction, baseFee, blobBaseFee *uint256.Int, gasUsed uint64) {
+// A frame's price is its EIP-8141 GASPRICE, the value the EVM exposes and the
+// receipt reports as effectiveGasPrice. Leave the price unset if the budget cannot
+// cover base fees or a blob-carrying frame's blob base fee is unknown.
+func (r *RPCTransaction) setGasPrice(txn types.Transaction, baseFee, blobBaseFee *uint256.Int) {
 	if baseFee == nil {
 		r.GasPrice = (*hexutil.U256)(txn.GetFeeCap())
 		return
@@ -1023,19 +1018,11 @@ func (r *RPCTransaction) setGasPrice(txn types.Transaction, baseFee, blobBaseFee
 			}
 			blobBaseFee = new(uint256.Int)
 		}
-		if gasUsed != 0 {
-			tip, err := ethutils.ReceiptGasTip(frame, gasUsed, baseFee, blobBaseFee)
-			if err != nil {
-				return
-			}
-			r.computedGasPrice = hexutil.U256(u256.Add(*baseFee, tip))
-		} else {
-			budget, err := frame.Fees.Budget(uint64(r.Gas), frame.GetBlobGas(), baseFee, blobBaseFee)
-			if err != nil {
-				return
-			}
-			r.computedGasPrice = hexutil.U256(budget.GasPrice)
+		budget, err := frame.Fees.Budget(uint64(r.Gas), frame.GetBlobGas(), baseFee, blobBaseFee)
+		if err != nil {
+			return
 		}
+		r.computedGasPrice = hexutil.U256(budget.GasPrice)
 	} else {
 		r.computedGasPrice = hexutil.U256(u256.Min(u256.Add(*txn.GetTipCap(), *baseFee), *txn.GetFeeCap()))
 	}

@@ -78,7 +78,7 @@ func framePriceTestChain(t *testing.T) (*execmoduletester.ExecModuleTester, *typ
 	return m, pack.Blocks[0], pack.Receipts[0]
 }
 
-func TestFrameTransactionRPCSettledGasPrice(t *testing.T) {
+func TestFrameTransactionRPCGasPrice(t *testing.T) {
 	m, block, receipts := framePriceTestChain(t)
 	base := newBaseApiForTest(m)
 	api := newEthApiForTest(base, m.DB, nil, nil)
@@ -89,7 +89,10 @@ func TestFrameTransactionRPCSettledGasPrice(t *testing.T) {
 		t.Helper()
 		txn := block.Transactions()[i].(*types.FrameTransaction)
 		receipt := ethutils.MarshalReceipt(receipts[i], txn, m.ChainConfig, block.HeaderNoCopy(), false)
-		want := new(uint256.Int).Add(block.BaseFee(), &txn.Fees.TipCap)
+		// MaxFee covers only the base fee at the declared gas limit, so GASPRICE
+		// reserves no tip even though the frame used less gas.
+		require.Less(t, receipts[i].GasUsed, txn.GetGasLimit())
+		want := block.BaseFee()
 		require.Equal(t, want, (*uint256.Int)(receipt.EffectiveGasPrice))
 		require.NotNil(t, got)
 		require.Equal(t, txn.Hash(), got.Hash)
