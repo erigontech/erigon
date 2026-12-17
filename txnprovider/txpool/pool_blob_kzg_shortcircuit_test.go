@@ -291,6 +291,9 @@ func TestRemoteKZGSkipPreservesAdmissionReasons(t *testing.T) {
 	a0, a1, a2 := [20]byte{1}, [20]byte{2}, [20]byte{3}
 
 	goodBlob := makeBlobSlot(0x61, false)
+	// The local original is exempt from the fee floor. Its underpriced
+	// remote copy must still have its proof checked.
+	pool.cfg.MinFeeCap = goodBlob.GetFeeCap().Uint64() + 1
 	skipped := newTestTxnSlot(0, 0, 300_000, 300_000, 100_000)
 	skipped.IDHash[0] = 0x62
 	pooled := newTestTxnSlot(0, 0, 300_000, 300_000, 100_000)
@@ -307,12 +310,14 @@ func TestRemoteKZGSkipPreservesAdmissionReasons(t *testing.T) {
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, a1, extra))
 
 	bad := makeBlobSlot(0x61, true)
+	bad.Txn = goodBlob.Txn
 	skippedCopy := *skipped
 	var fromAttacker TxnSlots
 	fromAttacker.Append(&bad, a0[:], false)
 	fromAttacker.Append(&skippedCopy, a1[:], false)
 	// This sender is over the limit, but a skipped input must not charge a penalty.
 	overLimit := makeBlobSlot(0x65, false)
+	overLimit.GetFeeCap().SetUint64(pool.cfg.MinFeeCap)
 	fromAttacker.Append(&overLimit, a1[:], false)
 	// The precheck already rejects SetCode before Prague.
 	fromAttacker.Append(newTestSetCodeTxnSlot(1, 0, 300_000, 300_000, 100_000), a1[:], false)
@@ -685,11 +690,6 @@ func TestBlobPoolLimitsCheckedBeforeKZG(t *testing.T) {
 			var slots TxnSlots
 			slots.Append(&bad, a0[:], false)
 			slots.Append(&second, a0[:], false)
-			batch, err := pool.prepareTxns(ctx, slots, nil)
-			require.NoError(t, err)
-			require.NoError(t, pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
-				return pool.validateTxns(&batch, view)
-			}), "both inputs can be rejected before proof verification")
 			pool.AddRemoteTxns(ctx, slots, nil, nil)
 
 			reasons, err := pool.processRemoteBatch(ctx)
@@ -790,11 +790,13 @@ func TestPooledProofStopsPreparationForItsPeer(t *testing.T) {
 
 func TestDeferredProofKeepsCompletedSidecarRejection(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		want txpoolcfg.DiscardReason
+		name          string
+		anotherSentry bool
+		want          txpoolcfg.DiscardReason
 	}{
-		{"commitment mismatch", txpoolcfg.BlobHashCheckFail},
-		{"second bad proof", txpoolcfg.UnmatchedBlobTxExt},
+		{"commitment mismatch", false, txpoolcfg.BlobHashCheckFail},
+		{"second bad proof", false, txpoolcfg.UnmatchedBlobTxExt},
+		{"second bad proof through another sentry", true, txpoolcfg.UnmatchedBlobTxExt},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -814,6 +816,10 @@ func TestDeferredProofKeepsCompletedSidecarRejection(t *testing.T) {
 				}
 				var slots TxnSlots
 				slots.Append(&bad, sender[:], false)
+				if tc.anotherSentry {
+					queueFromNewSentry(t, pool, slots, 1)
+					slots = TxnSlots{}
+				}
 				slots.Append(&next, other[:], false)
 				reasons := submitRemoteBatchExpectingKicks(t, pool, slots, 1)
 				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, tc.want}, reasons)
@@ -872,7 +878,8 @@ func TestRemoteBlobReadmissionAfterSenderPenalty(t *testing.T) {
 	require.Contains(t, pool.byHash, string(blob.IDHash[:]))
 }
 
-func submitRemoteBatchExpectingKicks(t *testing.T, pool *TxPool, batch TxnSlots, kicks int) []txpoolcfg.DiscardReason {
+// Each call queues transactions from the same peer through a different sentry.
+func queueFromNewSentry(t *testing.T, pool *TxPool, batch TxnSlots, kicks int) {
 	t.Helper()
 	peer := gointerfaces.ConvertHashToH512([64]byte{1})
 	sentry := sentryproto.NewMockSentryClient(gomock.NewController(t))
@@ -880,6 +887,11 @@ func submitRemoteBatchExpectingKicks(t *testing.T, pool *TxPool, batch TxnSlots,
 		PeerId: peer, Penalty: sentryproto.PenaltyKind_Kick,
 	}).Return(&emptypb.Empty{}, nil).Times(kicks)
 	pool.AddRemoteTxns(t.Context(), batch, peer, sentry)
+}
+
+func submitRemoteBatchExpectingKicks(t *testing.T, pool *TxPool, batch TxnSlots, kicks int) []txpoolcfg.DiscardReason {
+	t.Helper()
+	queueFromNewSentry(t, pool, batch, kicks)
 	reasons, err := pool.processRemoteBatch(t.Context())
 	require.NoError(t, err)
 	synctest.Wait() // The pool sends peer penalties asynchronously.

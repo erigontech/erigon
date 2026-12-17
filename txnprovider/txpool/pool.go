@@ -690,20 +690,21 @@ func (p *TxPool) removeProcessedRemoteTxns(n int) {
 	p.hasUnprocessedRemoteTxns.Store(len(p.unprocessedRemoteTxns.Txns) > 0)
 }
 
-// Proofs from one peer can fail in different preparation passes. Request one
-// kick per peer once the proof results are final, even if insertion later fails.
+// Proofs from one peer can fail in different preparation passes. Each sentry
+// can disconnect only its own peers, so request one kick per peer per sentry
+// once the proof results are final, even if insertion later fails.
 // Send requests asynchronously to avoid waiting for sentry I/O under p.lock.
 func (p *TxPool) kickKZGOffenders(ctx context.Context, txns []txnAdmission) {
-	var offenders map[[64]byte]remoteSource
+	var offenders map[fetchPeer]remoteSource
 	for i := range txns {
 		src := txns[i].source
 		if txns[i].reason != txpoolcfg.UnmatchedBlobTxExt || src.peerID == nil || src.sentry == nil {
 			continue
 		}
 		if offenders == nil {
-			offenders = make(map[[64]byte]remoteSource)
+			offenders = make(map[fetchPeer]remoteSource)
 		}
-		offenders[src.peerKey()] = src
+		offenders[fetchPeer{src.sentry, src.peerKey()}] = src
 	}
 	if len(offenders) == 0 {
 		return
