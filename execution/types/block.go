@@ -1606,14 +1606,13 @@ func (b *Body) RawBody() *RawBody {
 	return br
 }
 
-// Size returns the true RLP encoded storage size of the block, either by encoding
-// and returning it, or returning a previously cached value.
+// Size returns the RLP-encoded size of the block, computed from the encoding
+// lengths or taken from the cached value.
 func (b *Block) Size() common.StorageSize {
 	if size := b.size.Load(); size > 0 {
 		return common.StorageSize(size)
 	}
-	payloadSize, _, _, _ := b.payloadSize()
-	size := uint64(rlp.ListPrefixLen(payloadSize) + payloadSize)
+	size := uint64(rlp.ListLen(b.EncodingSize()))
 	b.size.Store(size)
 	return common.StorageSize(size)
 }
