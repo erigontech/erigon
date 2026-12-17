@@ -226,8 +226,8 @@ func epochTransitionFor(chain rules.ChainHeaderReader, e *NonTransactionalEpochR
 	if transitionProof == nil {
 		panic("genesis epoch transition must already be set")
 	}
-	// An epoch a simulation stored keeps its block's hash from before the state root was set; take the block's real
-	// hash from the chain, or finality tracking would not stop at the transition.
+	// A simulation keeps its epochs without hashes, as a simulated block's hash changes once its state root is set; take
+	// the block's hash from the chain, or finality tracking would not stop at the transition.
 	if _, simulated := e.epochs[num]; simulated {
 		if h := chain.GetHeaderByNumber(num); h != nil {
 			hash = h.Hash()
@@ -255,7 +255,6 @@ type AuRa struct {
 	db        kv.RwDB
 
 	history ChainHistory // set on simulation copies only
-	base    uint64       // the block a simulation copy builds on
 }
 
 // ChainHistory reads the canonical chain up to a simulation's base, to rebuild its epochs.
@@ -356,17 +355,15 @@ func NewRo(spec *chain.AuRaConfig, db kv.RoDB) (*AuRa, error) {
 	return c, nil
 }
 
-// ForSimulation returns a copy of the engine for one chain simulated on the block base, with its own finality state
-// and epochs kept in memory, which it rebuilds from history. The copy shares the database, so it must not be closed.
-func (c *AuRa) ForSimulation(base uint64, history ChainHistory) rules.Engine {
+// ForSimulation returns a copy of the engine for one simulated chain, with its own finality state and epochs kept in
+// memory, which it rebuilds from history before its first block. The copy has no database and must not be closed.
+func (c *AuRa) ForSimulation(history ChainHistory) rules.Engine {
 	sim := &AuRa{
 		e:            newMemoryEpochReader(),
 		step:         PermissionedStep{inner: c.step.inner},
 		cfg:          c.cfg,
 		EpochManager: NewEpochManager(),
-		db:           c.db,
 		history:      history,
-		base:         base,
 	}
 	sim.certifier.Store(c.certifier.Load())
 	return sim
@@ -725,9 +722,10 @@ func (c *AuRa) Initialize(config *chain.Config, chain rules.ChainHeaderReader, h
 	}
 
 	// A simulation copy does not use the node's epoch rows, which a node that took the AuRa blocks from snapshots does
-	// not have, and which RPC calls or other branches can write. It rebuilds them from history before its first block.
-	if c.e.epochs != nil && blockNum-1 == c.base {
-		if err := c.replayEpochs(chain, header.ParentHash, c.base); err != nil {
+	// not have, and which RPC calls or other branches can write. It rebuilds them from history before its first block;
+	// on genesis, block 1 stored the only epoch above.
+	if c.e.epochs != nil && len(c.e.epochs) == 0 {
+		if err := c.replayEpochs(chain, header.ParentHash, blockNum-1); err != nil {
 			return err
 		}
 	}
@@ -759,9 +757,6 @@ func (c *AuRa) Initialize(config *chain.Config, chain rules.ChainHeaderReader, h
 // replayEpochs stores in memory the epochs and pending epochs the engine stores up to the block base, from the chain's
 // history only, and loads the validator set the engine uses after base.
 func (c *AuRa) replayEpochs(chain rules.ChainHeaderReader, baseHash common.Hash, base uint64) error {
-	if base == 0 {
-		return nil
-	}
 	first := chain.GetHeaderByNumber(1)
 	if first == nil {
 		return rules.ErrUnknownAncestor
@@ -773,7 +768,7 @@ func (c *AuRa) replayEpochs(chain rules.ChainHeaderReader, baseHash common.Hash,
 	if err := c.e.PutEpoch(first.ParentHash, 0, genesis); err != nil {
 		return err
 	}
-	changes, err := c.changesBetween(1, base)
+	changes, err := c.changesUpTo(base)
 	if err != nil {
 		return err
 	}
@@ -823,10 +818,10 @@ func (c *AuRa) replayEpochs(chain rules.ChainHeaderReader, baseHash common.Hash,
 	return nil
 }
 
-// changesBetween returns the blocks from through to that can signal a validator set change, each with the change events
+// changesUpTo returns the blocks 1 through to that can signal a validator set change, each with the change events
 // of the contract set it is in as its receipts: the first block of a contract set, and the blocks with such an event.
 // Like signalEpochEnd, a block is in the set that starts at the block after it at the latest.
-func (c *AuRa) changesBetween(from, to uint64) (map[uint64]types.Receipts, error) {
+func (c *AuRa) changesUpTo(to uint64) (map[uint64]types.Receipts, error) {
 	sets := []MultiItem{{set: c.cfg.Validators}}
 	if multi, ok := c.cfg.Validators.(*Multi); ok {
 		sets = multi.sorted
@@ -840,7 +835,7 @@ func (c *AuRa) changesBetween(from, to uint64) (map[uint64]types.Receipts, error
 			}
 			last = sets[i+1].num - 2
 		}
-		first, last = max(first, from), min(last, to)
+		first, last = max(first, 1), min(last, to)
 		// A multi set inside another is not read here, so the changes of its sets are unknown.
 		if _, nested := item.set.(*Multi); nested && first <= last {
 			return nil, errNestedMulti
@@ -861,7 +856,7 @@ func (c *AuRa) changesBetween(from, to uint64) (map[uint64]types.Receipts, error
 				changes[number] = append(r, &types.Receipt{TransactionIndex: uint(l.TxIndex), Logs: types.Logs{l}})
 			}
 		}
-		if _, ok := changes[item.num]; !ok && item.num > 0 && first <= item.num && item.num <= last {
+		if _, ok := changes[item.num]; !ok && first <= item.num && item.num <= last {
 			changes[item.num] = nil
 		}
 	}

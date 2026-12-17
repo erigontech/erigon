@@ -255,9 +255,9 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 	// Create a simulator instance to help with input sanitisation and execution of the simulated blocks.
 	engine := api.engine()
 	if e, ok := engine.(interface {
-		ForSimulation(base uint64, history aura.ChainHistory) protocolrules.Engine
+		ForSimulation(history aura.ChainHistory) protocolrules.Engine
 	}); ok {
-		engine = e.ForSimulation(blockNumber, aura.ChainHistory{
+		engine = e.ForSimulation(aura.ChainHistory{
 			Logs: func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
 				crit := filters.FilterCriteria{Addresses: []common.Address{contract}, Topics: [][]common.Hash{{topic}}}
 				if err := api.checkLogsAvailable(ctx, tx, from, to, crit); err != nil {
@@ -960,6 +960,10 @@ func (s *simulator) simulateBlock(
 	}
 	block, _, err := engine.FinalizeAndAssemble(s.chainConfig, header, endState, txnList, nil,
 		receiptList, withdrawals, chainReader, systemCall, nil, s.logger)
+	// The flag stays set for the block, so this also covers a miss in Initialize.
+	if err == nil && chainReader.missing {
+		err = protocolrules.ErrUnknownAncestor
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1228,6 +1232,9 @@ func (s *simulator) simulateCall(
 type simulatedChainReader struct {
 	*consensuschain.Reader
 	headers []*types.Header
+	// missing records a header asked for by hash that was not found: the AuRa engine reads a missing ancestor as
+	// nothing finalized, so the block would get another root without an error.
+	missing bool
 }
 
 func (s *simulatedChainReader) GetHeader(hash common.Hash, number uint64) *types.Header {
@@ -1254,7 +1261,9 @@ func (s *simulatedChainReader) GetHeaderByHash(hash common.Hash) *types.Header {
 			return header
 		}
 	}
-	return s.Reader.GetHeaderByHash(hash)
+	header := s.Reader.GetHeaderByHash(hash)
+	s.missing = s.missing || header == nil
+	return header
 }
 
 type simulatedCanonicalReader struct {
