@@ -251,7 +251,7 @@ func (ba *BlockAssembler) remainingGasPool() *protocol.GasPool {
 
 // InterruptGraceExpired starts the grace period when the builder first observes
 // a getPayload interrupt. Pool polling and execution share the same deadline.
-// Explicit lists must finish unless the build context is cancelled.
+// The grace period does not apply to explicit transaction lists.
 func (ba *BlockAssembler) InterruptGraceExpired(interrupt *atomic.Bool, logger log.Logger) bool {
 	if !ba.interruptedAt.IsZero() {
 		return time.Since(ba.interruptedAt) >= 500*time.Millisecond

@@ -175,9 +175,10 @@ func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
 
 	var interrupted atomic.Bool
 	interrupted.Store(true)
-	// With one blob slot the provider offers one alternative per fetch.
-	// With three slots the filter sees all alternatives at once.
-	// The transfer should be retried with each one, even after a second rejection.
+	// With one blob slot, the provider offers one alternative per fetch.
+	// The builder retries the transfer only after a replacement succeeds.
+	// With three slots, the provider offers all alternatives at once and
+	// offers the transfer again with the remaining alternatives after each rejection.
 	for _, tc := range []struct {
 		name       string
 		maxBlobs   uint64

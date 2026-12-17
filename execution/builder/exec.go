@@ -298,6 +298,9 @@ type deferredTxn struct {
 	nonce uint64
 }
 
+// The pool skips hashes in yielded. To retry a deferred transaction,
+// releaseReady removes its hash from yielded. If the nonce is already
+// used, the hash stays in yielded for the rest of the build.
 type nonceRetries map[accounts.Address][]deferredTxn
 
 func (retries nonceRetries) add(txn types.Transaction) {
@@ -305,9 +308,10 @@ func (retries nonceRetries) add(txn types.Transaction) {
 	retries[sender] = append(retries[sender], deferredTxn{hash: txn.Hash(), nonce: txn.GetNonce()})
 }
 
-// The pool scans from the start on each fetch. Retry up to one batch of
-// consecutive nonces together, stopping at the first gap. Deferred transactions
-// can arrive out of order and several can have the same nonce.
+// The pool scans from the start on each fetch. To avoid a fetch per nonce,
+// count up to txnBatchSize consecutive nonce values from the sender's next
+// nonce, stopping at the first gap. Deferred transactions can arrive out
+// of order. All alternatives in the counted range become eligible together.
 func readyNonceCount(txns []deferredTxn, start uint64) uint64 {
 	var present [txnBatchSize]bool
 	for _, txn := range txns {
@@ -403,8 +407,9 @@ func filterBadTransactions(transactions []types.Transaction, config *chain.Confi
 	initialCnt := len(transactions)
 	var filtered []types.Transaction
 	// An earlier transaction in this batch may cost less than its maximum
-	// or be rejected. Recheck nonce and balance failures based on these
-	// predictions against the accepted state.
+	// or be rejected. Defer transactions that fail a check based on the
+	// predicted nonce or balance. releaseReady checks only nonces. The filter
+	// rechecks balances when the pool offers the transactions again.
 	senders := make(map[accounts.Address]accounts.Account)
 
 	missedTxs := 0
