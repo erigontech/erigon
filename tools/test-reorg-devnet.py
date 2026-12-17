@@ -105,17 +105,20 @@ def run(enclave):
             raise RPCUnavailable(f"node {node}: block {number} is not available")
         return result
 
-    def finalized_checkpoints():
+    def finalized_checkpoints(minimum_epoch=0):
         checkpoints = []
         for url in consensus:
             finalized = request(url + "/eth/v1/beacon/states/head/finality_checkpoints")["data"]["finalized"]
-            checkpoints.append((int(finalized["epoch"]), finalized["root"]))
+            epoch = int(finalized["epoch"])
+            if epoch < minimum_epoch:
+                return []
+            checkpoints.append((epoch, finalized["root"]))
         return checkpoints
 
     def common_finality(minimum_epoch):
-        checkpoints = finalized_checkpoints()
-        epochs = [epoch for epoch, _ in checkpoints]
-        return epochs if epochs[0] >= minimum_epoch and len(set(checkpoints)) == 1 else None
+        checkpoints = finalized_checkpoints(minimum_epoch)
+        if len(set(checkpoints)) == 1:
+            return [epoch for epoch, _ in checkpoints]
 
     def branch_weight(node, block_hash):
         nodes = request(consensus[node-1] + "/eth/v1/debug/fork_choice")["fork_choice_nodes"]

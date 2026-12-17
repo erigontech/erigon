@@ -4,7 +4,7 @@ import json
 from contextlib import redirect_stdout
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 
@@ -219,8 +219,12 @@ class ReorgRecoveryTests(unittest.TestCase):
             self.run_recovery(restarted_witness_overrides={"eth_getBlockReceipts": wrong_status})
 
     def test_recovery_requires_a_new_common_finalized_checkpoint(self):
+        witness_checkpoint = Mock(side_effect=lambda checkpoint: checkpoint)
         with self.assertRaisesRegex(AssertionError, "Timed out: .*finalized"):
-            self.run_recovery(next_epoch=max(FINALIZED_AT_CATCHUP))
+            self.run_recovery(next_epoch=max(FINALIZED_AT_CATCHUP),
+                              restarted_witness_overrides={"finality_checkpoints": witness_checkpoint})
+        # The first node stays below the target. Only the baseline needs to query the witness.
+        self.assertEqual(1, witness_checkpoint.call_count)
 
         for field, change in {
             "root": lambda checkpoint: dict(checkpoint, root="0x" + "ab" * 32),
