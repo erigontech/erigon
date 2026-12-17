@@ -438,20 +438,16 @@ func TestMixedStaticResults(t *testing.T) {
 func TestMixedOutboundSources(t *testing.T) {
 	r := matRollup
 	base := []da.SemanticAction{readCall(-1, r, l1), withData(writeCall(-1, r, l1), 1)}
-	nested := append(slicesClone(base), withData(writeCall(1, l1, r), 2))
-	failedWrite := slicesClone(base)
+	nested := append(slices.Clone(base), withData(writeCall(1, l1, r), 2))
+	failedWrite := slices.Clone(base)
 	failedWrite[1] = outcome(failedWrite[1], false, 0x41)
-	rollback := slicesClone(base)
+	rollback := slices.Clone(base)
 	rollback[1] = withSpans(rollback[1], 1)
 	for name, calls := range map[string][]da.SemanticAction{"flat": base, "nested": nested, "failed": failedWrite, "rollback": rollback} {
 		host, source := materializeSettled(t, calls, r)
 		_, err := outboundFacts(host, source)
 		require.NoError(t, err, name)
 	}
-}
-
-func slicesClone(calls []da.SemanticAction) []da.SemanticAction {
-	return append([]da.SemanticAction(nil), calls...)
 }
 
 func TestRepeatedStaticCallbacksAgree(t *testing.T) {
@@ -725,7 +721,7 @@ func TestRevertedRowRetryReusesCallbacks(t *testing.T) {
 
 		if targetFails {
 			// The retry's callback returned something else under the same row.
-			trace := entryTrace{events: slicesCloneEvents(target.traces[0].events)}
+			trace := entryTrace{events: slices.Clone(target.traces[0].events)}
 			for i := len(trace.events) - 1; i >= 0; i-- {
 				if e := &trace.events[i]; e.kind == traceCallEnd && bytes.Equal(e.returnData, []byte{0x42}) {
 					e.returnData = []byte{0x43}
@@ -735,15 +731,11 @@ func TestRevertedRowRetryReusesCallbacks(t *testing.T) {
 			e := deepEntry(&target.entries[0])
 			require.ErrorContains(t, finalizeTrace(&e, &trace, L2EntrySeed(e.ProxyEntryHash)), "execution commitment")
 		}
-		forged := slicesClone(calls)
+		forged := slices.Clone(calls)
 		forged[4] = withData(forged[4], []byte("different callback")...)
 		_, err = materializeBatches(forged, l1)
 		require.ErrorContains(t, err, "callback array")
 	}
-}
-
-func slicesCloneEvents(events []traceEvent) []traceEvent {
-	return append([]traceEvent(nil), events...)
 }
 
 // TestNaturalRollbackNotForced: a failed target's descendants roll back with
@@ -1056,13 +1048,9 @@ func TestTerminalRetriesKeepBaselineSlots(t *testing.T) {
 	for i := range frozen.Entries {
 		require.True(t, equalEntry(&frozen.Entries[i], &source.entries[i]), "source entry %d", i)
 	}
-	extra := append(slicesCloneEntries(source.entries), source.entries[0])
+	extra := append(slices.Clone(source.entries), source.entries[0])
 	_, err = VerifyOutbound(&batch.Entries[1], extra, nil, 1)
 	require.Error(t, err, "a duplicate slot without its attempt stays unchecked")
-}
-
-func slicesCloneEntries(entries []ExecutionEntry) []ExecutionEntry {
-	return append([]ExecutionEntry(nil), entries...)
 }
 
 // TestRepeatedStaticReplay binds the tables the networks built for two equal

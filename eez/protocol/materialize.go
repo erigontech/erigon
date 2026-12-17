@@ -255,14 +255,9 @@ func newCallForest(calls []da.SemanticAction, entryRollupID uint64) (*callForest
 	return f, nil
 }
 
-// materializeBatches materializes every chain a transaction starting on
-// entryRollupID executes on, under span version 0.
-func materializeBatches(calls []da.SemanticAction, entryRollupID uint64) (map[uint64]*materializedBatch, error) {
-	return materializeBatchesWithVersion(calls, entryRollupID, da.SpanVersionV0)
-}
-
-// materializeBatchesWithVersion is materializeBatches under the span version
-// the transaction travels with: version 1 lets a static read reuse a row.
+// materializeBatchesWithVersion materializes every chain a transaction
+// starting on entryRollupID executes on, under the span version it travels
+// with: version 1 lets a static read reuse a row.
 func materializeBatchesWithVersion(calls []da.SemanticAction, entryRollupID uint64, version byte) (map[uint64]*materializedBatch, error) {
 	f, err := newCallForest(calls, entryRollupID)
 	if err != nil {

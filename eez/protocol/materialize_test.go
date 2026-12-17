@@ -33,6 +33,12 @@ const matRollup uint64 = 1
 
 // act is call i of a test forest, made from chain src to chain dst; its
 // fields are distinct per index.
+// materializeBatches materializes every chain a transaction starting on
+// entryRollupID executes on, under span version 0.
+func materializeBatches(calls []da.SemanticAction, entryRollupID uint64) (map[uint64]*materializedBatch, error) {
+	return materializeBatchesWithVersion(calls, entryRollupID, da.SpanVersionV0)
+}
+
 func act(i, parent int, src, dst uint64) da.SemanticAction {
 	return da.SemanticAction{
 		Parent:         parent,
@@ -79,11 +85,7 @@ func settle(t *testing.T, b *materializedBatch) {
 // returns the committed calls from the rollup to L1 the verifier finds.
 func roundTrip(t *testing.T, calls []da.SemanticAction, origin uint64) []common.Hash {
 	t.Helper()
-	batches, err := materializeBatches(calls, origin)
-	require.NoError(t, err)
-	l1, l2 := batches[MainnetRollupID], batches[matRollup]
-	require.NotNil(t, l1)
-	settle(t, l1)
+	l1, l2 := materializeSettled(t, calls, origin)
 	var outbound []common.Hash
 	if origin == matRollup {
 		require.Len(t, l1.entries, 1, "one host per L2 transaction")
