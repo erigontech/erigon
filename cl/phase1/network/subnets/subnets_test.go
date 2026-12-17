@@ -69,6 +69,7 @@ func TestComputeSubscribedSubnets(t *testing.T) {
 
 func TestComputeSubnetsForSyncCommittee(t *testing.T) {
 	s := state.New(&clparams.MainnetBeaconConfig)
+	s.SetVersion(clparams.AltairVersion)
 	for i := range 3 {
 		v := solid.NewValidator()
 		v.SetPublicKey(common.Bytes48{byte(i + 1)})

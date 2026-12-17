@@ -149,7 +149,7 @@ Withdrawal entries are an Erigon extension: other clients report one result per 
 
 Historical replays and `trace_rawTransaction` apply normal fee accounting, including
 upfront charges, refunds and block-producer payments. This also applies to frame
-transactions, so their assertions observe the same fee debits as block execution.
+transactions, so frames observe the same balances as during block execution.
 
 `trace_call` and `trace_callMany` follow `eth_call`: a call with a zero effective gas
 price runs free and sees `BASEFEE` 0; a priced call must cover and pay for its gas.
@@ -327,7 +327,7 @@ From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep
 
 ### Frame transactions
 
-For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame with one child per frame. The root `gas` is the transaction gas limit and the root `gasUsed` is the `gasUsed` of the receipt; each child reports the gas limit of its frame as `gas` and the gas of its frame receipt as `gasUsed`. A frame that was skipped has the error `"frame skipped"` and `result: null`. In `vmTrace`, the root has one operation per frame with code: its `pc` is the frame index and it has no `op`.
+For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame with one child per frame. The root `gas` is the transaction gas limit and the root `gasUsed` is the `gasUsed` of the receipt; each child reports the `executionGas` of its frame as `gas`, and the `executionGasUsed` and `stateGasUsed` of its frame receipt as `gasUsed` and `stateGasUsed`. A frame that was skipped has the error `"frame skipped"` and `result: null`. In `vmTrace`, the root has one operation per frame with code: its `pc` is the frame index and it has no `op`.
 
 ### State diff
 
