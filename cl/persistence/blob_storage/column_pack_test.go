@@ -693,11 +693,38 @@ func TestEarliestStoredSlotCountsABucketHoldingOnlyAPack(t *testing.T) {
 
 	require.NoError(t, err)
 	require.True(t, found)
-	require.Equal(t, uint64(3*subdivisionSlot), earliest)
+	require.Equal(t, packSlot, earliest)
 	olderBinaryHolds, err := h.storage.(*dataColumnStorageImpl).holdsSidecar("3")
 	require.NoError(t, err)
 	require.False(t, olderBinaryHolds)
 	require.Empty(t, handles.openHandles())
+}
+
+func TestEarliestStoredSlotIgnoresAColumnLeftUnderItsTempName(t *testing.T) {
+	const tempSlot, storedSlot = 25_000, 35_123
+	mem := afero.NewMemMapFs()
+	h := newBatchHarness(t, mem)
+	tempRoot, storedRoot := common.Hash{2}, common.Hash{3}
+	require.NoError(t, h.storage.WriteColumnSidecars(t.Context(), tempRoot, 0, createTestDataColumnSidecar(tempSlot, 0)))
+	require.NoError(t, h.storage.WriteColumnSidecars(t.Context(), storedRoot, 0, createTestDataColumnSidecar(storedSlot, 0)))
+	_, file := h.storage.(*dataColumnStorageImpl).path(tempSlot, tempRoot, 0)
+	require.NoError(t, mem.Rename(file, file+tmpSuffix))
+
+	earliest, found, err := newBatchHarness(t, mem).storage.EarliestStoredSlot()
+
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, uint64(storedSlot), earliest)
+}
+
+func TestEarliestStoredSlotReturnsTheErrorOfTheOnlyUnreadableBucket(t *testing.T) {
+	const slot = 35_123
+	mem := afero.NewMemMapFs()
+	require.NoError(t, newBatchHarness(t, mem).storage.WriteColumnSidecars(t.Context(), common.Hash{3}, 0, createTestDataColumnSidecar(slot, 0)))
+
+	_, _, err := newBatchHarness(t, openFailingFs{Fs: mem, name: "3"}).storage.EarliestStoredSlot()
+
+	require.ErrorIs(t, err, os.ErrPermission)
 }
 
 func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
@@ -719,7 +746,7 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 
 		require.NoError(t, err)
 		require.True(t, found)
-		require.Equal(t, uint64(5*subdivisionSlot), earliest)
+		require.Equal(t, uint64(goodSlot), earliest)
 	})
 
 	t.Run("a corrupt pack alone holds nothing", func(t *testing.T) {
@@ -742,7 +769,7 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 
 		require.NoError(t, err)
 		require.True(t, found)
-		require.Equal(t, uint64(5*subdivisionSlot), earliest)
+		require.Equal(t, uint64(goodSlot), earliest)
 	})
 
 	t.Run("an unreadable pack alone returns its error", func(t *testing.T) {
@@ -767,7 +794,7 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 
 		require.NoError(t, err)
 		require.True(t, found)
-		require.Equal(t, uint64(3*subdivisionSlot), earliest)
+		require.Equal(t, uint64(badSlot), earliest)
 	})
 
 	t.Run("a corrupt pack found by the scan drops the cached columns", func(t *testing.T) {
