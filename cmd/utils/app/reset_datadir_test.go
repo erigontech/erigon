@@ -334,6 +334,9 @@ func requireWrongResetChain(t *testing.T, dirs datadir.Dirs, stored, flag chains
 }
 
 func TestResetRejectsDifferentChain(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	for _, pair := range [][2]chainspec.Spec{{chainspec.Sepolia, chainspec.Mainnet}, {chainspec.Hoodi, chainspec.Sepolia}} {
 		resetCase(t, pair[0].Name, func(t *testing.T, dirs datadir.Dirs) {
 			requireWrongResetChain(t, dirs, pair[0], pair[1])
@@ -342,6 +345,9 @@ func TestResetRejectsDifferentChain(t *testing.T) {
 }
 
 func TestResetDistinguishesChainsWithSharedGenesis(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	require.Equal(t, chainspec.Mainnet.GenesisHash, chainspec.Bloatnet.GenesisHash)
 	for _, pair := range [][2]chainspec.Spec{{chainspec.Bloatnet, chainspec.Mainnet}, {chainspec.Mainnet, chainspec.Bloatnet}} {
 		resetCase(t, pair[0].Name, func(t *testing.T, dirs datadir.Dirs) {
@@ -351,6 +357,9 @@ func TestResetDistinguishesChainsWithSharedGenesis(t *testing.T) {
 }
 
 func TestResetRejectsCustomGenesis(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	for _, tc := range []struct {
 		name, stored, flag string
 		hash               common.Hash
@@ -380,6 +389,9 @@ func TestResetRejectsCustomGenesis(t *testing.T) {
 }
 
 func TestResetUsesStoredChain(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	for _, spec := range []chainspec.Spec{chainspec.Sepolia, chainspec.Hoodi, chainspec.Bloatnet} {
 		resetCase(t, spec.Name, func(t *testing.T, dirs datadir.Dirs) {
 			writeResetIdentity(t, dirs, spec.Name, spec.GenesisHash)
@@ -389,6 +401,9 @@ func TestResetUsesStoredChain(t *testing.T) {
 }
 
 func TestResetWithoutChainUsesStoredNameOnSharedGenesis(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	require.Equal(t, chainspec.Mainnet.GenesisHash, chainspec.Bloatnet.GenesisHash)
 	for _, tc := range []struct {
 		name   string
@@ -420,6 +435,9 @@ func TestResetWithoutChainUsesStoredNameOnSharedGenesis(t *testing.T) {
 }
 
 func TestResetAcceptsMatchingChain(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	for _, spec := range []chainspec.Spec{chainspec.Sepolia, chainspec.Mainnet, chainspec.Bloatnet} {
 		resetCase(t, spec.Name, func(t *testing.T, dirs datadir.Dirs) {
 			writeResetIdentity(t, dirs, spec.Name, spec.GenesisHash)
@@ -429,6 +447,9 @@ func TestResetAcceptsMatchingChain(t *testing.T) {
 }
 
 func TestResetEmptyDatadirRequiresChain(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	for _, shape := range []string{"no_chaindata", "no_block_zero"} {
 		for _, flag := range []string{"", "sepolia", "hoodi"} {
 			resetCase(t, shape+"_"+flag, func(t *testing.T, dirs datadir.Dirs) {
@@ -467,6 +488,9 @@ func writeUnreadableResetDB(t *testing.T, dirs datadir.Dirs, badConfig bool) {
 }
 
 func TestResetExplainsUnreadableChaindata(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	for _, kind := range []string{"open", "read"} {
 		for _, flag := range []string{"", "mainnet"} {
 			resetCase(t, kind+"_"+flag, func(t *testing.T, dirs datadir.Dirs) {
@@ -485,6 +509,9 @@ func TestResetExplainsUnreadableChaindata(t *testing.T) {
 }
 
 func TestResetLocksBeforeReadingChaindata(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	for _, flag := range []string{"", "mainnet"} {
 		resetCase(t, "locked_"+flag, func(t *testing.T, dirs datadir.Dirs) {
 			writeUnreadableResetDB(t, dirs, true)
@@ -502,6 +529,9 @@ func TestResetLocksBeforeReadingChaindata(t *testing.T) {
 }
 
 func TestResetRequiresPublishedSnapshots(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	for _, name := range []string{chainspec.Test.Name, "private-network"} {
 		resetCase(t, name, func(t *testing.T, dirs datadir.Dirs) {
 			hasDB := name == chainspec.Test.Name
@@ -525,6 +555,9 @@ func TestResetRequiresPublishedSnapshots(t *testing.T) {
 }
 
 func TestResetRejectsMalformedBlockZeroHash(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	for _, tc := range []struct {
 		name  string
 		value []byte
@@ -547,6 +580,9 @@ func TestResetRejectsMalformedBlockZeroHash(t *testing.T) {
 }
 
 func TestResetRejectsDanglingDatabaseLink(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	for _, entry := range []string{"chaindata", "mdbx.dat"} {
 		resetCase(t, entry, func(t *testing.T, dirs datadir.Dirs) {
 			link := dirs.Chaindata
@@ -566,6 +602,9 @@ func TestResetRejectsDanglingDatabaseLink(t *testing.T) {
 }
 
 func TestResetReturnsUnreadableCause(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	resetCase(t, "invalid_config", func(t *testing.T, dirs datadir.Dirs) {
 		writeUnreadableResetDB(t, dirs, true)
 		err := runErigonCommand("--log.dir.disable", "--log.console.verbosity=error", "--chain=mainnet",
@@ -576,6 +615,9 @@ func TestResetReturnsUnreadableCause(t *testing.T) {
 }
 
 func TestResetUsesStoredSpecWithoutCanonicalGenesis(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	resetCase(t, "sepolia", func(t *testing.T, dirs datadir.Dirs) {
 		writeResetDB(t, dirs, func(tx kv.RwTx) error {
 			return rawdb.WriteGenesis(tx, chainspec.Sepolia.Genesis())

@@ -107,14 +107,18 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 		}
 	}
 
+	// Check the lineage, we don't want to use the mainnet default, but due to how urfave/cli@v2
+	// works we shouldn't randomly re-add the chain flag in the current command context.
+	explicit := isSetLineage(cliCtx, utils.ChainFlag.Name)
+	requested := cliCtx.String(utils.ChainFlag.Name)
+	if explicit {
+		identity = identity.WithExplicitName(requested)
+	}
 	if identity.Kind == chainidentity.Custom {
 		return fmt.Errorf("chaindata contains a custom or unrecognized genesis %s for stored chain %q", identity.Hash, identity.Name)
 	}
 	chainName := identity.PublicName()
-	// Check the lineage, we don't want to use the mainnet default, but due to how urfave/cli@v2
-	// works we shouldn't randomly re-add the chain flag in the current command context.
-	if isSetLineage(cliCtx, utils.ChainFlag.Name) {
-		requested := cliCtx.String(utils.ChainFlag.Name)
+	if explicit {
 		if identity.Kind == chainidentity.Known && chainName != requested {
 			return fmt.Errorf("chain name flag %q does not match stored chain %q", requested, chainName)
 		}
@@ -230,7 +234,7 @@ func getChainNameFromChainData(ctx context.Context, logger log.Logger, chainData
 	// See tool.ChainConfigFromDB for another example, but that panics on errors.
 	var result chainidentity.Identity
 	err = db.View(ctx, func(tx kv.Tx) (err error) {
-		result, _, err = genesiswrite.ReadGenesisIdentity(tx, nil, nil, false)
+		result, _, err = genesiswrite.ReadGenesisIdentity(tx, nil, nil, true)
 		return err
 	})
 	if err != nil {

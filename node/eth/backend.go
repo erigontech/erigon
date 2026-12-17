@@ -278,7 +278,7 @@ func New(
 	logger log.Logger,
 	tracer *tracers.Tracer,
 	opts ...NewOption,
-) (*Ethereum, error) {
+) (result *Ethereum, newErr error) {
 	options := newOptions{}
 	for _, opt := range opts {
 		opt(&options)
@@ -311,6 +311,23 @@ func New(
 		}
 		return nil, err
 	}
+	ctx, ctxCancel := context.WithCancel(context.Background())
+	var backend *Ethereum
+	defer func() {
+		if result != nil {
+			return
+		}
+		if backend == nil || backend.chainDB == nil {
+			ctxCancel()
+			rawChainDB.Close()
+			if dbg.OnlyCreateDB && newErr == nil {
+				os.Exit(1)
+			}
+			return
+		}
+		_ = backend.Stop()
+		backend.blockSnapshots.Close()
+	}()
 	latestBlockBuiltStore := builder.NewLatestBlockBuiltStore()
 	var identity chainidentity.Identity
 	var chainConfig *chain.Config
@@ -334,6 +351,8 @@ func New(
 				config.NetworkID = spec.NetworkIDOrChainID()
 			} else if id := chainConfig.ChainID; id != nil && id.IsUint64() && !id.IsZero() {
 				config.NetworkID = id.Uint64()
+			} else {
+				logger.Warn("Custom chain ID cannot be used as a network ID, set --networkid to override", "networkid", config.NetworkID)
 			}
 		}
 
@@ -373,18 +392,15 @@ func New(
 		}
 
 		// Seed erigondb.toml with the first-start commitment regime (--commitment.plainValues) before SetUpBlockReader reads it.
-		_, err = state.ResolveErigonDBSettingsWithRefsDefault(dirs, logger, config.Snapshot.NoDownloader, config.CommitmentRefsFirstStart())
+		_, err = state.ResolveErigonDBSettingsWithRefsDefault(dirs, logger, config.Snapshot.NoDownloader || identity.PublicName() == "", config.CommitmentRefsFirstStart())
 		return err
 	}); err != nil {
-		rawChainDB.Close()
 		return nil, err
 	}
 	notifyBlockchainInit(tracer, chainConfig)
 
-	ctx, ctxCancel := context.WithCancel(context.Background())
-
 	// kv_remote architecture does blocks on stream.Send - means current architecture require unlimited amount of txs to provide good throughput
-	backend := &Ethereum{
+	backend = &Ethereum{
 		sentryCtx:                 ctx,
 		sentryCancel:              ctxCancel,
 		config:                    config,
@@ -430,7 +446,7 @@ func New(
 	logger.Info("Initialised chain configuration", "config", chainConfig, "genesis", genesis.Hash())
 	if dbg.OnlyCreateDB {
 		logger.Info("done")
-		os.Exit(1)
+		return nil, nil
 	}
 
 	segmentsBuildLimiter := semaphore.NewWeighted(int64(dbg.BuildSnapshotAllowance))
@@ -1257,7 +1273,9 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 			return chainidentity.Identity{}, &genesiswrite.GenesisMismatchError{Stored: identity.Hash, New: hash}
 		}
 	}
-	if !config.ExplicitChain && (config.GenesisFromFile || effective == "") {
+	if config.ExplicitChain {
+		identity = identity.WithExplicitName(effective)
+	} else if config.GenesisFromFile || effective == "" {
 		return identity, nil
 	}
 	switch identity.Kind {
@@ -1268,12 +1286,6 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 	case chainidentity.Custom:
 		if !config.ExplicitChain || effective == networkname.Dev {
 			return identity, nil
-		}
-		if identity.Name == "" {
-			named := chainidentity.New(identity.Hash, effective)
-			if named.Kind == chainidentity.Known {
-				return named, nil
-			}
 		}
 		return identity, fmt.Errorf("explicit chain %q does not match custom genesis %x", effective, identity.Hash)
 	}
@@ -1607,9 +1619,13 @@ func (s *Ethereum) Stop() error {
 		case <-shutdownDone:
 		}
 	}
-	_ = s.engine.Close()
-	if err := s.sentryProvider.Close(); err != nil && !errors.Is(err, context.Canceled) {
-		s.logger.Error("sentry component close", "err", err)
+	if s.engine != nil {
+		_ = s.engine.Close()
+	}
+	if s.sentryProvider != nil {
+		if err := s.sentryProvider.Close(); err != nil && !errors.Is(err, context.Canceled) {
+			s.logger.Error("sentry component close", "err", err)
+		}
 	}
 
 	// Wait for background goroutines to release DB transactions before closing DB.

@@ -47,6 +47,15 @@ func New(hash common.Hash, name string) Identity {
 	return id
 }
 
+func (id Identity) WithExplicitName(name string) Identity {
+	if id.Kind == Custom && id.Name == "" {
+		if named := New(id.Hash, name); named.Kind == Known {
+			return named
+		}
+	}
+	return id
+}
+
 func (id Identity) PublicName() string {
 	if id.Kind == Known {
 		return id.Name

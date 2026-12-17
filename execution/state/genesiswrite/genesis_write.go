@@ -24,6 +24,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -91,7 +92,7 @@ func CommitGenesisBlockWithOverride(db kv.RwDB, genesis *types.Genesis, chainNam
 		return nil, nil, err
 	}
 	defer tx.Rollback()
-	if genesis != nil && genesis.Config != nil && genesis.Config.ChainName != chainName {
+	if genesis != nil && genesis.Config != nil && genesis.Config.ChainName != "" && genesis.Config.ChainName != chainName {
 		hash, err := rawdb.ReadCanonicalHash(tx, 0)
 		if err != nil {
 			return nil, nil, err
@@ -155,13 +156,19 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		genesis = &g
 	}
 	if (storedHash == common.Hash{}) {
+		block, err := WriteGenesisState(genesis)
+		if err != nil {
+			return genesis.Config, nil, err
+		}
+		if genesis.Config.ChainName == "" {
+			chainName = chainidentity.New(block.Hash(), chainName).PublicName()
+		}
 		genesis.Config.ChainName = chainName
 		if err := rawdb.WriteGenesis(tx, genesis); err != nil {
 			return nil, nil, err
 		}
-		block, err1 := write(tx, genesis)
-		if err1 != nil {
-			return genesis.Config, nil, err1
+		if err := WriteGenesisBesideState(block, tx, genesis); err != nil {
+			return genesis.Config, nil, err
 		}
 		if custom {
 			logger.Info("Writing custom genesis block", "hash", block.Hash().String())
@@ -267,7 +274,13 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	if err := rawdb.WriteChainConfig(tx, storedHash, newCfg); err != nil {
 		return newCfg, nil, err
 	}
-	if saved != nil && (genesis != nil || !reflect.DeepEqual(saved.Config, newCfg)) {
+	if genesis != nil {
+		genesis.Config.ChainName = newCfg.ChainName
+	}
+	if saved == nil {
+		return newCfg, storedGenesis, nil
+	}
+	if !reflect.DeepEqual(saved.Config, newCfg) {
 		original := saved.Config
 		saved.Config = newCfg
 		hash, err := GenesisHashWithOverrides(saved, nil, nil)
@@ -281,11 +294,36 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 			saved.Config = original
 			saved.Config.ChainName = newCfg.ChainName
 		}
-		if err := rawdb.WriteGenesis(tx, saved); err != nil {
+	} else if genesis == nil {
+		return newCfg, storedGenesis, nil
+	}
+	if genesis != nil {
+		previous, err := rawdb.ReadGenesis(tx)
+		if err != nil {
 			return newCfg, nil, err
 		}
+		if previous != nil && sameGenesis(*previous, *saved) {
+			return newCfg, storedGenesis, nil
+		}
+	}
+	if err := rawdb.WriteGenesis(tx, saved); err != nil {
+		return newCfg, nil, err
 	}
 	return newCfg, storedGenesis, nil
+}
+
+func sameGenesis(a, b types.Genesis) bool {
+	left, right := a.Alloc, b.Alloc
+	a.Alloc, b.Alloc = nil, nil
+	if !bytes.Equal(a.ExtraData, b.ExtraData) {
+		return false
+	}
+	a.ExtraData, b.ExtraData = nil, nil
+	return reflect.DeepEqual(a, b) && maps.EqualFunc(left, right, func(x, y types.GenesisAccount) bool {
+		return x.Nonce == y.Nonce && x.Balance != nil && y.Balance != nil && x.Balance.Cmp(y.Balance) == 0 &&
+			bytes.Equal(x.Code, y.Code) && bytes.Equal(x.Constructor, y.Constructor) &&
+			bytes.Equal(x.PrivateKey, y.PrivateKey) && maps.Equal(x.Storage, y.Storage)
+	})
 }
 
 func ReadGenesisIdentity(tx kv.Getter, overrideOsakaTime, overrideAmsterdamTime *uint64, recoverMissingConfig bool) (chainidentity.Identity, *types.Genesis, error) {

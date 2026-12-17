@@ -57,7 +57,6 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
 	"github.com/erigontech/erigon/node/shards"
 	"github.com/erigontech/erigon/p2p"
-	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/protocols/eth"
 	"github.com/erigontech/erigon/p2p/sentry"
 	"github.com/erigontech/erigon/p2p/sentry/libsentry"
@@ -311,17 +310,8 @@ func (p *Provider) startSharedP2PServer(cfg *p2p.Config, chainBootnodes []string
 
 	// Seed each missing bootnode list from the chain spec. Preserve an
 	// explicit empty slice from --bootnodes=.
-	if (cfg.BootstrapNodes == nil || cfg.BootstrapNodesV5 == nil) && len(chainBootnodes) > 0 {
-		bootstrapNodes, err := enode.ParseNodesFromURLs(chainBootnodes)
-		if err != nil {
-			return fmt.Errorf("sentry provider: parse chain bootnodes: %w", err)
-		}
-		if cfg.BootstrapNodes == nil {
-			cfg.BootstrapNodes = bootstrapNodes
-		}
-		if cfg.BootstrapNodesV5 == nil {
-			cfg.BootstrapNodesV5 = bootstrapNodes
-		}
+	if err := sentry.SetDefaultBootnodes(cfg, chainBootnodes); err != nil {
+		return fmt.Errorf("sentry provider: parse chain bootnodes: %w", err)
 	}
 
 	// Apply DNS discovery to each Protocol's DialCandidates, then merge.

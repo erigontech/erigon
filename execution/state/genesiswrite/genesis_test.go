@@ -1300,6 +1300,53 @@ func TestCommitGenesisBlockKeepsPrivateNameOnSharedHash(t *testing.T) {
 	require.Equal(t, g.Config.ChainName, cfg.ChainName)
 }
 
+type genesisWriteCounter struct {
+	kv.RwTx
+	writes int
+}
+
+func (tx *genesisWriteCounter) Put(table string, key, value []byte) error {
+	if table == kv.ConfigTable && bytes.Equal(key, kv.GenesisKey) {
+		tx.writes++
+	}
+	return tx.RwTx.Put(table, key, value)
+}
+
+func TestUnchangedGenesisOverrideSkipsSavedSpecWrite(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	file, err := json.Marshal(chainspec.DeveloperGenesisBlock())
+	require.NoError(t, err)
+	g := new(types.Genesis)
+	require.NoError(t, json.Unmarshal(file, g))
+	g.Config.ChainName = "private"
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		counter := &genesisWriteCounter{RwTx: tx}
+		write := func() common.Hash {
+			_, block, writeErr := genesiswrite.WriteGenesisBlock(counter, g, g.Config.ChainName, nil, nil, false, dirs, log.New())
+			require.NoError(t, writeErr)
+			return block.Hash()
+		}
+		hash := write()
+		require.Equal(t, 1, counter.writes)
+		require.Equal(t, hash, write())
+		require.Equal(t, 1, counter.writes)
+		for address, account := range g.Alloc {
+			if account.Storage == nil {
+				account.Storage = map[common.Hash]common.Hash{}
+				g.Alloc[address] = account
+			}
+		}
+		require.Equal(t, hash, write())
+		require.Equal(t, 1, counter.writes)
+		g.Config.AmsterdamTime = common.NewUint64(900)
+		require.Equal(t, hash, write())
+		require.Equal(t, 2, counter.writes)
+		return nil
+	}))
+	require.Equal(t, g.Config, readStoredGenesis(t, db).Config)
+}
+
 func TestStoredGenesisReproducesOverriddenBlock(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	db := temporaltest.NewTestDB(t, dirs)

@@ -27,9 +27,9 @@ An identity read error stops startup or reset.
 
 **Inputs**
 
-- With a canonical block 0 hash, use that hash and the stored chain config's name. If the config is missing and no genesis file is supplied, startup recovers the config and name from the saved genesis spec only if it reproduces block 0. A failed recovery or missing block stops startup before it writes settings. With a supplied file or during `snapshots reset`, a missing config gives an empty name.
+- With a canonical block 0 hash, use that hash and the stored chain config's name. Startup without a genesis file and `snapshots reset` resolve the same identity, recovering a missing config and name only from a saved genesis spec that reproduces block 0. A failed recovery or missing block stops startup before it writes settings. With a supplied file, a missing config gives an empty name.
 - If canonical block 0 is missing, including after a state reset, use the remaining genesis spec's hash and config name. Startup applies the same name check before it restores block 0.
-- On an initialized datadir, an implicit default never fills an empty name. An explicit `--chain` can fill it at startup only if the requested spec's genesis hash matches. Otherwise a custom chain starts privately without `--chain` or with `--chain=dev`. It rejects other explicit chain selections.
+- On an initialized datadir, an implicit default never fills an empty name. An explicit `--chain` can fill it at startup or during `snapshots reset` only if the requested spec's genesis hash matches. Otherwise a custom chain starts privately without `--chain` or with `--chain=dev`. It rejects other explicit chain selections.
 - A known identity must match the effective chain name, including the implicit mainnet default. Without an explicit `--chain`, a supplied genesis file or an empty effective name selects the stored identity. A supplied file must reproduce the stored hash after fork overrides or startup returns `GenesisMismatchError`. The file cannot rename the chain.
 - On an empty datadir, use the hash of the genesis that the node writes. A matching effective chain spec supplies the name even if its config is unnamed. A nil genesis selects mainnet. With `--override.genesis`, the file supplies both inputs. An unnamed file stays private even on a public hash. The CLI rejects `--chain` together with `--override.genesis`.
 - Without a genesis file or `--chain`, `resolveChainName` maps a registered `--networkid` to its chain. An unmapped ID gives an empty effective name and a fresh datadir gets the mainnet genesis.
@@ -37,7 +37,7 @@ An identity read error stops startup or reset.
 
 **Stored name**
 
-- On a fresh write, `WriteGenesisBlock` stores the resolved name. For a fresh `erigon init`, the genesis file supplies that name.
+- On a fresh write, `WriteGenesisBlock` stores the resolved name. For a fresh `erigon init`, the chain name in the file takes precedence. An unnamed genesis takes an explicit `--chain` name only if the spec hash matches.
 - Over canonical block 0, the writer keeps a nonempty stored name with one exception. If the name is registered for a different hash, a supplied genesis with both an empty name argument and an unnamed replacement config clears it.
 - With an empty or missing stored name, the writer accepts the name argument only if the registered genesis hash matches block 0. Otherwise the name stays empty, regardless of the supplied or fallback config's name. `erigon init` passes a chain argument only for an explicit `--chain`.
 - With canonical block 0 and a stored config, `--keep.stored.chain.config` retains that config and rejects a supplied genesis with a different chain ID. Without that flag a compatible supplied fork schedule can update the stored config, including the Amsterdam time.

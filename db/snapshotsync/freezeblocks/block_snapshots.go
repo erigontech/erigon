@@ -272,7 +272,7 @@ func (br *BlockRetire) MergeBlocks(
 	notifier, logger, _, tmpDir, db, workers := br.notifier, br.logger, br.blockReader, br.tmpDir, br.db, br.workers.Load()
 	snapshots := br.snapshots()
 
-	merger := snapshotsync.NewMergerWithSnapshotConfig(tmpDir, int(workers), lvl, db, br.chainConfig, br.snapshotConfig(), logger)
+	merger := snapshotsync.NewMerger(tmpDir, int(workers), lvl, db, br.chainConfig, br.snapshotConfig(), logger)
 	rangesToMerge := merger.FindMergeRanges(snapshots.Ranges(true), snaptype.Unknown)
 	if len(rangesToMerge) == 0 {
 		//TODO: enable, but optimize to reduce chain-tip impact
