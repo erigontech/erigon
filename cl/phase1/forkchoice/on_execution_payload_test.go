@@ -28,7 +28,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/hashicorp/golang-lru/v2"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -1223,6 +1223,8 @@ func TestOnExecutionPayloadWithoutEngineMarksPayloadOptimistic(t *testing.T) {
 			gasLimits, err := lru.New[common.Hash, uint64](1)
 			require.NoError(t, err)
 			f.executionPayloadGasLimit = gasLimits
+			f.gossipExecutionPayloadGasLimit, err = lru.New[common.Hash, uint64](1)
+			require.NoError(t, err)
 			f.beaconCfg = cfg
 			f.forkGraph = &persistingEnvelopeForkGraph{dataAvailabilityForkGraph: dataAvailabilityForkGraph{
 				state: blockState,
@@ -1241,6 +1243,8 @@ func TestOnExecutionPayloadWithoutEngineMarksPayloadOptimistic(t *testing.T) {
 			gasLimit, ok := f.GetExecutionPayloadGasLimit(envelope.Message.Payload.BlockHash)
 			require.True(t, ok)
 			require.Equal(t, envelope.Message.Payload.GasLimit, gasLimit)
+			_, ok = f.GetGossipExecutionPayloadGasLimit(envelope.Message.Payload.BlockHash)
+			require.False(t, ok)
 			exits, ok := f.GetCachedParentBuilderExitRequests(root)
 			require.True(t, ok)
 			require.Empty(t, exits)
@@ -4313,7 +4317,7 @@ func TestValidatePayloadBlobHashes(t *testing.T) {
 		DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{To: &common.Address{1}}},
 		BlobVersionedHashes:   hashes[:2],
 	}
-	frame := &types.FrameTransaction{NonceKeys: nil, Frames: []types.Frame{{}}, BlobVersionedHashes: hashes[2:]}
+	frame := &types.FrameTransaction{Frames: []types.Frame{{}}, BlobVersionedHashes: hashes[2:]}
 	raw, err := types.MarshalTransactionsBinary(types.Transactions{
 		&types.LegacyTx{}, &types.AccessListTx{}, &types.DynamicFeeTransaction{},
 		&types.SetCodeTransaction{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{To: &common.Address{1}}}},

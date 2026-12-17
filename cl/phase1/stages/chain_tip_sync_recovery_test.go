@@ -98,6 +98,7 @@ type chainTipBatchForkGraph struct {
 	current     common.Hash
 	envReadErr  error
 	addErr      map[common.Hash]error
+	onState     func()
 }
 
 type chainTipBatchEnvelopeSentinel struct {
@@ -163,6 +164,9 @@ func (g *chainTipBatchForkGraph) AddChainSegment(block *cltypes.SignedBeaconBloc
 }
 
 func (g *chainTipBatchForkGraph) CurrentStateLocked(root common.Hash) *state2.CachingBeaconState {
+	if g.onState != nil {
+		g.onState()
+	}
 	if g.current != (common.Hash{}) && root == g.current {
 		return g.parentState
 	}

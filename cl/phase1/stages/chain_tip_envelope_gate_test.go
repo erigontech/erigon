@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
 )
 
 func signTestBlock(t *testing.T, s *state.CachingBeaconState, key *bls.PrivateKey, block *cltypes.SignedBeaconBlock) {
@@ -321,6 +322,23 @@ func TestChainTipGapRetriesAfterEmptyAnchorResponse(t *testing.T) {
 		chainTipGapPart(ctx, log.Root(), f.cfg)
 		require.True(t, store.HasEnvelope(f.parentRoot))
 	})
+}
+
+func TestChainTipGapRetriesHeldAnchorWithoutFetchingAgain(t *testing.T) {
+	f, store, engine := newAnchorGateFixture(t)
+	f.sign(t, f.full)
+	gap := f.openGap(f.full)
+	engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, context.DeadlineExceeded)
+
+	require.False(t, chainTipGapPart(t.Context(), log.Root(), f.cfg))
+	requireNoAnchorVerdict(t, store, f.parentRoot)
+	require.Same(t, gap, f.cfg.chainTipGap)
+	require.Equal(t, 1, f.sentinel.calls)
+
+	engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
+	require.True(t, chainTipGapPart(t.Context(), log.Root(), f.cfg))
+	require.True(t, store.IsPayloadVerified(f.parentRoot))
+	require.Equal(t, 1, f.sentinel.calls)
 }
 
 func TestChainTipGapWaitsForForkParentColumns(t *testing.T) {
@@ -742,10 +760,16 @@ func TestChainTipBatchUncheckedRootNotStarvedByMissingCheckedRoot(t *testing.T) 
 
 func newAnchorGateFixture(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkChoiceStore, *testExecutionEngine) {
 	t.Helper()
+	return newAnchorGateFixtureWithDB(t, nil)
+}
+
+func newAnchorGateFixtureWithDB(t *testing.T, db kv.RwDB) (*envelopeGateFixture, *forkchoice.ForkChoiceStore, *testExecutionEngine) {
+	t.Helper()
 	cfg, graph, anchorRoot, child, empty, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
 	graph.insertOnAdd = true
 	anchor := graph.parentState
 	envelope := graph.envelopes[anchorRoot]
+	anchorBlock := graph.parents[anchorRoot]
 	delete(graph.parents, anchorRoot)
 	delete(graph.envelopes, anchorRoot)
 	var err error
@@ -753,7 +777,7 @@ func newAnchorGateFixture(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkC
 	require.NoError(t, err)
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg.beaconCfg)
 	store, err := forkchoice.NewForkChoiceStore(clock, anchor, engine, pool.NewOperationsPool(cfg.beaconCfg), graph, beaconevents.NewEventEmitter(), nil, nil,
-		public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil)
+		public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, db)
 	require.NoError(t, err)
 	require.Equal(t, anchorRoot, store.AnchorRoot())
 	store.OnTick((child.Block.Slot + 1) * cfg.beaconCfg.SecondsPerSlot * 1000)
@@ -761,8 +785,9 @@ func newAnchorGateFixture(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkC
 	cfg.gloasPayloadValidator = store
 	cfg.chainTipRejections = newChainTipRejections(time.Hour, nil)
 	cfg.chainTipRejections.lastLog = time.Now()
-	f := &envelopeGateFixture{cfg: cfg, graph: graph, parentRoot: anchorRoot, full: child, empty: empty, envelope: envelope, key: testProposerKey(t)}
+	f := &envelopeGateFixture{cfg: cfg, graph: graph, parentRoot: anchorRoot, parent: anchorBlock, full: child, empty: empty, envelope: envelope, key: testProposerKey(t)}
 	cfg.rpc, f.sentinel = newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, envelope)
+	cfg.caplinConfig.DisabledCheckpointSync = true
 	return f, store, engine
 }
 
@@ -821,7 +846,6 @@ func TestChainTipBatchValidatesAnchorUnderImportDeadline(t *testing.T) {
 
 func TestEnsureAnchorEnvelopeFetchesForUncheckedChild(t *testing.T) {
 	f, _, engine := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	f.full.Block.Slot += 3 * f.cfg.beaconCfg.SlotsPerEpoch
 	ctx, cancel := context.WithTimeout(t.Context(), 24*time.Second)
 	defer cancel()
@@ -840,7 +864,6 @@ func TestEnsureAnchorEnvelopeFetchesForUncheckedChild(t *testing.T) {
 
 func TestForwardSyncDoesNotFetchOrBanForUnsignedChildOfAnchor(t *testing.T) {
 	f, store, _ := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	anchorSlot := store.AnchorSlot()
@@ -855,7 +878,6 @@ func TestForwardSyncDoesNotFetchOrBanForUnsignedChildOfAnchor(t *testing.T) {
 
 func TestChainTipBatchRejectsUnsignedChildOfUnresolvedAnchor(t *testing.T) {
 	f, _, _ := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 
 	_, rejected := f.run(t, 2*time.Second, f.full)
 

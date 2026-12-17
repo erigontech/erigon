@@ -89,11 +89,11 @@ func (s *anchorEnvelopeTestStore) HasEnvelope(root common.Hash) bool {
 	return root == s.root && s.envelope != nil
 }
 
-func (s *anchorEnvelopeTestStore) GetStateAtBlockRoot(root common.Hash) (*state2.CachingBeaconState, error) {
-	if root != s.root {
-		return nil, nil
+func (s *anchorEnvelopeTestStore) ViewStateAtBlockRoot(root common.Hash, fn func(*state2.CachingBeaconState) error) error {
+	if root != s.root || s.state == nil {
+		return errors.New("block state not found")
 	}
-	return s.state, nil
+	return fn(s.state)
 }
 
 func (s *selectedHeadEnvelopeTestStore) HasEnvelope(root common.Hash) bool {
@@ -488,7 +488,7 @@ func TestChainTipAnchorEnvelopeRetriesAfterUnavailableResponse(t *testing.T) {
 	child.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = anchorBid.BlockHash
 	store := &anchorEnvelopeTestStore{root: anchorRoot, state: anchorState}
 	requests := 0
-	recoverAnchor := func(*state2.CachingBeaconState) error {
+	recoverAnchor := func(context.Context) error {
 		requests++
 		if requests == 2 {
 			store.envelope = envelope
@@ -496,9 +496,9 @@ func TestChainTipAnchorEnvelopeRetriesAfterUnavailableResponse(t *testing.T) {
 		return nil
 	}
 
-	require.False(t, ensureAnchorEnvelopeForChild(store, recoverAnchor, child))
+	require.False(t, ensureAnchorEnvelopeForChild(context.Background(), store, recoverAnchor, child))
 	require.False(t, store.HasEnvelope(anchorRoot))
-	require.True(t, ensureAnchorEnvelopeForChild(store, recoverAnchor, child))
+	require.True(t, ensureAnchorEnvelopeForChild(context.Background(), store, recoverAnchor, child))
 	require.True(t, store.HasEnvelope(anchorRoot))
 	require.Equal(t, 2, requests)
 }
@@ -509,7 +509,7 @@ func TestChainTipAnchorEnvelopeDoesNotNeedStateForRejectedAnchor(t *testing.T) {
 	child := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
 	child.Block.ParentRoot = root
 
-	require.True(t, ensureAnchorEnvelopeForChild(store, nil, child))
+	require.True(t, ensureAnchorEnvelopeForChild(t.Context(), store, nil, child))
 }
 
 func TestChainTipAnchorEnvelopeStopsRecoveryForInvalidPayload(t *testing.T) {
@@ -527,14 +527,14 @@ func TestChainTipAnchorEnvelopeStopsRecoveryForInvalidPayload(t *testing.T) {
 			child.Block.ParentRoot = root
 			child.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = bid.BlockHash
 			requests := 0
-			recoverAnchor := func(*state2.CachingBeaconState) error {
+			recoverAnchor := func(context.Context) error {
 				requests++
 				store.MarkPayloadInvalid(root, bid.BlockHash)
 				return forkchoice.ErrInvalidExecutionPayloadEnvelope
 			}
 
-			require.True(t, ensureAnchorEnvelopeForChild(store, recoverAnchor, child))
-			require.True(t, ensureAnchorEnvelopeForChild(store, recoverAnchor, child))
+			require.True(t, ensureAnchorEnvelopeForChild(t.Context(), store, recoverAnchor, child))
+			require.True(t, ensureAnchorEnvelopeForChild(t.Context(), store, recoverAnchor, child))
 			require.False(t, store.HasEnvelope(root))
 			if alreadyInvalid {
 				require.Zero(t, requests)
