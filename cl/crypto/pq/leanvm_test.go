@@ -19,8 +19,12 @@
 package pq
 
 import (
+	"encoding/binary"
 	"encoding/hex"
+	"os"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -56,6 +60,114 @@ func TestXMSSVerify(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, XMSSVerify(publicKey, message, sig[:]))
 	}
+}
+
+type xmssReferenceCase struct {
+	name   string
+	accept bool
+	leaf   uint32
+	fields [3][]byte
+}
+
+func readXMSSReference(t *testing.T) []xmssReferenceCase {
+	t.Helper()
+	data, err := os.ReadFile("testdata/xmss_reference.hex")
+	require.NoError(t, err)
+	if err != nil {
+		return nil
+	}
+
+	var cases []xmssReferenceCase
+	for lineNumber, line := range strings.Split(string(data), "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.Split(line, " ")
+		fieldCount := 6
+		if len(parts) > 3 {
+			_, isPatch := strings.CutPrefix(parts[3], "@")
+			if isPatch {
+				fieldCount = 7
+			}
+		}
+		require.Len(t, parts, fieldCount, "line %d", lineNumber+1)
+		leaf, err := strconv.ParseUint(parts[2], 10, 32)
+		require.NoError(t, err, "line %d", lineNumber+1)
+
+		fields := [3][]byte{}
+		if baseName, isPatch := strings.CutPrefix(parts[3], "@"); isPatch {
+			base := -1
+			for i := range cases {
+				if cases[i].name == baseName {
+					base = i
+					break
+				}
+			}
+			require.NotEqual(t, -1, base, "line %d", lineNumber+1)
+			for i := range fields {
+				fields[i] = slices.Clone(cases[base].fields[i])
+			}
+			for i, patch := range parts[4:] {
+				if patch == "-" {
+					continue
+				}
+				for change := range strings.SplitSeq(patch, ",") {
+					changeParts := strings.SplitN(change, ":", 2)
+					require.Len(t, changeParts, 2, "line %d", lineNumber+1)
+					offset, err := strconv.ParseUint(changeParts[0], 16, 64)
+					require.NoError(t, err, "line %d", lineNumber+1)
+					patchBytes, err := hex.DecodeString(changeParts[1])
+					require.NoError(t, err, "line %d", lineNumber+1)
+					require.LessOrEqual(t, int(offset)+len(patchBytes), len(fields[i]), "line %d", lineNumber+1)
+					copy(fields[i][int(offset):], patchBytes)
+				}
+			}
+		} else {
+			for i := range fields {
+				fields[i], err = hex.DecodeString(parts[3+i])
+				require.NoError(t, err, "line %d", lineNumber+1)
+			}
+		}
+
+		cases = append(cases, xmssReferenceCase{
+			name:   parts[0],
+			accept: parts[1] == "accept",
+			leaf:   uint32(leaf),
+			fields: fields,
+		})
+	}
+	return cases
+}
+
+func TestXMSSVerifyReference(t *testing.T) {
+	cases := readXMSSReference(t)
+	accepts := 0
+	for _, tc := range cases {
+		if tc.accept {
+			accepts++
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			var publicKey [XMSSPublicKeySize]byte
+			var message [MessageSize]byte
+			require.Len(t, tc.fields[0], len(publicKey))
+			require.Len(t, tc.fields[1], len(message))
+			require.Len(t, tc.fields[2], XMSSSignatureSize-4)
+			copy(publicKey[:], tc.fields[0])
+			copy(message[:], tc.fields[1])
+
+			signature := make([]byte, 4+len(tc.fields[2]))
+			binary.LittleEndian.PutUint32(signature, tc.leaf)
+			copy(signature[4:], tc.fields[2])
+			if tc.accept {
+				require.NoError(t, XMSSVerify(publicKey, message, signature))
+			} else {
+				require.Error(t, XMSSVerify(publicKey, message, signature))
+			}
+		})
+	}
+	require.Equal(t, 32, len(cases))
+	require.Equal(t, 5, accepts)
+	require.Equal(t, 27, len(cases)-accepts)
 }
 
 func TestXMSSRejects(t *testing.T) {
