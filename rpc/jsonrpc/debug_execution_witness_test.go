@@ -225,12 +225,8 @@ func TestEmptyCodeTrigger_OnAccountLoad(t *testing.T) {
 	})
 }
 
-// TestCollectAccessedState_Legacy7702Designator asserts the legacy code set carries the
-// EIP-7702 delegation designator. For a delegated account the designator is read first
-// (AccessedCode[A]=designator) then overwritten by the resolved target code on the second
-// read (AccessedCode[A]=target, last-write-wins); the designator survives only in
-// PreStateCode. Without it, stateless verification of a block touching the delegated
-// account recomputes the wrong state root.
+// A legacy witness needs the original EIP-7702 delegation indicator to verify
+// the state root, even when AccessedCode holds only the delegate's code.
 func TestCollectAccessedState_Legacy7702Designator(t *testing.T) {
 	eoa := common.HexToAddress("0x1111111111111111111111111111111111111111")
 	target := common.HexToAddress("0x3fc8c2b6e4ea901721aef251c67bc7c2591a1e1f")
@@ -282,7 +278,7 @@ func TestRecordingStateCodeReadAfterRevertedWrite(t *testing.T) {
 					_, err := ts.GetCodeSize(reader)
 					return err
 				case "delegation":
-					_, _, err := ts.GetDelegatedDesignation(reader)
+					_, _, err := ts.GetDelegatedDesignation(reader, false)
 					return err
 				default:
 					_, err := ts.GetCode(reader)
