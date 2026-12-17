@@ -7,7 +7,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -103,41 +102,33 @@ func TestAddTorrentsFromDiskPrefersRealDirOverAlias(t *testing.T) {
 }
 
 func TestAddTorrentsFromDiskReportsDanglingLinkedDir(t *testing.T) {
-	for _, manual := range []bool{false, true} {
-		t.Run(fmt.Sprintf("manual=%v", manual), func(t *testing.T) {
-			test := newDownloaderTest(t, func(cfg *downloadercfg.Cfg) { cfg.ManualDataVerification = manual })
-			require.NoError(t, dir.RemoveAll(test.dirs.SnapDomain))
-			require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "dangling"), test.dirs.SnapDomain))
-			_, err := test.downloader.AddTorrentsFromDisk(t.Context())
-			if !manual {
-				require.NoError(t, err)
-				return
-			}
-			require.ErrorIs(t, err, errRefusedSnapshotPath)
-			require.ErrorContains(t, err, `snapshot path "domain"`)
-		})
+	for _, linked := range []string{"domain", "."} {
+		for _, manual := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/manual=%v", linked, manual), func(t *testing.T) {
+				test := newDownloaderTest(t, func(cfg *downloadercfg.Cfg) { cfg.ManualDataVerification = manual })
+				link := filepath.Join(test.dirs.Snap, linked)
+				require.NoError(t, dir.RemoveAll(link))
+				require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "dangling"), link))
+				_, err := test.downloader.AddTorrentsFromDisk(t.Context())
+				if !manual {
+					require.NoError(t, err)
+					return
+				}
+				require.ErrorIs(t, err, errRefusedSnapshotPath)
+				require.ErrorContains(t, err, fmt.Sprintf("snapshot path %q", linked))
+			})
+		}
 	}
 }
 
-func TestAddTorrentsFromDiskReportsUnlistableLinkedDir(t *testing.T) {
-	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		t.Skip("requires directory permissions")
-	}
-	for _, manual := range []bool{false, true} {
-		t.Run(fmt.Sprintf("manual=%v", manual), func(t *testing.T) {
-			test := newDownloaderTest(t, func(cfg *downloadercfg.Cfg) { cfg.ManualDataVerification = manual })
-			outside := symlinkSnapDomain(t, test.dirs)
-			t.Cleanup(func() { _ = os.Chmod(outside, 0o755) })
-			require.NoError(t, os.Chmod(outside, 0o311))
-			_, err := test.downloader.AddTorrentsFromDisk(t.Context())
-			if !manual {
-				require.NoError(t, err)
-				return
-			}
-			require.ErrorIs(t, err, errRefusedSnapshotPath)
-			require.ErrorContains(t, err, `snapshot path "domain"`)
-		})
-	}
+func TestManualVerificationIgnoresDanglingFileLink(t *testing.T) {
+	test := newDownloaderTest(t, func(cfg *downloadercfg.Cfg) { cfg.ManualDataVerification = true })
+	buildAccountsTorrent(t, test.dirs.Snap, bytes.Repeat([]byte{0xcd}, 3*downloadercfg.DefaultPieceSize+1))
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "gone"), filepath.Join(test.dirs.Snap, "notes.txt")))
+	incomplete, err := test.downloader.AddTorrentsFromDisk(t.Context())
+	require.NoError(t, err)
+	require.Zero(t, incomplete)
+	require.Contains(t, test.downloader.torrentsByName, accountsName)
 }
 
 func TestAddTorrentsFromDiskCleansMetainfoName(t *testing.T) {

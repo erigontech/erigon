@@ -401,25 +401,25 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 	// the metainfo.Info.Name field for nested snapshot names.
 	snapFS := os.DirFS(d.snapDir())
 	var visitedDirs []fs.FileInfo
+	walkErr := func(path string, err error) {
+		d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
+		if d.cfg.ManualDataVerification {
+			refused = append(refused, fmt.Errorf("%w: snapshot path %q: %w", errRefusedSnapshotPath, path, err))
+		}
+	}
 	var walkFn fs.WalkDirFunc
 	walkFn = func(path string, de fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
 		if err != nil {
-			d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
-			if d.cfg.ManualDataVerification {
-				refused = append(refused, fmt.Errorf("%w: snapshot path %q: %w", errRefusedSnapshotPath, path, err))
-			}
+			walkErr(path, err)
 			return nil
 		}
 		if de.IsDir() {
 			fi, err := fs.Stat(snapFS, path)
 			if err != nil {
-				d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
-				if d.cfg.ManualDataVerification {
-					refused = append(refused, fmt.Errorf("%w: snapshot path %q: %w", errRefusedSnapshotPath, path, err))
-				}
+				walkErr(path, err)
 				return fs.SkipDir
 			}
 			if slices.ContainsFunc(visitedDirs, func(v fs.FileInfo) bool { return os.SameFile(v, fi) }) {
@@ -430,13 +430,11 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 		}
 		if !de.Type().IsRegular() && !strings.HasSuffix(path, ".torrent") {
 			fi, err := fs.Stat(snapFS, path)
-			if err != nil {
-				d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
-				if d.cfg.ManualDataVerification {
-					refused = append(refused, fmt.Errorf("%w: snapshot path %q: %w", errRefusedSnapshotPath, path, err))
-				}
-			} else if fi.IsDir() {
+			switch {
+			case err == nil && fi.IsDir():
 				return fs.WalkDir(snapFS, path, walkFn)
+			case err != nil && filepath.Ext(path) == "":
+				walkErr(path, err)
 			}
 			return nil
 		}
@@ -1553,11 +1551,12 @@ func (d *Downloader) addTorrentIfComplete(
 		return
 	}
 	if infoName, err := ensureCantLeaveDir(info.Name, d.snapDir()); err == nil {
-		infoName = path.Clean(infoName)
-		walked, walkedErr := os.Stat(d.metainfoFilePathForName(name))
-		named, namedErr := os.Stat(d.metainfoFilePathForName(infoName))
-		if walkedErr == nil && namedErr == nil && os.SameFile(walked, named) {
-			name = infoName
+		if infoName = path.Clean(infoName); infoName != name {
+			walked, walkedErr := os.Stat(d.metainfoFilePathForName(name))
+			named, namedErr := os.Stat(d.metainfoFilePathForName(infoName))
+			if walkedErr == nil && namedErr == nil && os.SameFile(walked, named) {
+				name = infoName
+			}
 		}
 	}
 	t, new, err = d.addCompleteTorrentFromMetainfo(name, mi)
@@ -1753,7 +1752,7 @@ func checkSnapshotDir(path string) (exists bool, err error) {
 	if err != nil {
 		return false, fmt.Errorf("checking snapshot dir %q: %w", path, err)
 	}
-	if fi.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+	if !fi.IsDir() {
 		fi, err = os.Stat(path)
 		if err != nil {
 			return false, fmt.Errorf("resolving snapshot dir symlink %q: %w", path, err)
