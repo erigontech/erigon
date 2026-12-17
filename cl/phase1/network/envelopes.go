@@ -93,7 +93,7 @@ func RequestEnvelopesFrantically(
 			rangeCtx, cancelRange := context.WithTimeout(requestCtx, requestEnvelopeAttemptTimeout)
 			requestEnvelopesByRangeWithValidator(rangeCtx, r, fullBlocks, requestedRoots, received, validate, ban)
 			cancelRange()
-			needed = filterReceived(needed, received)
+			needed = FilterReceived(needed, received)
 			if len(needed) == 0 {
 				break
 			}
@@ -103,7 +103,7 @@ func RequestEnvelopesFrantically(
 		err := requestEnvelopesByRoot(attemptCtx, r, needed, requestedRoots, received, validate, ban)
 		attemptTimedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && requestCtx.Err() == nil
 		cancelAttempt()
-		needed = filterReceived(needed, received)
+		needed = FilterReceived(needed, received)
 		if len(needed) == 0 {
 			break
 		}
@@ -192,7 +192,7 @@ func acceptEnvelopeResponsesWithValidator(
 	}
 }
 
-func filterReceived(needed [][32]byte, received map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) [][32]byte {
+func FilterReceived(needed [][32]byte, received map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) [][32]byte {
 	var remaining [][32]byte
 	for _, root := range needed {
 		if _, ok := received[common.Hash(root)]; !ok {
