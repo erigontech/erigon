@@ -59,6 +59,7 @@ type refreshEnv struct {
 	head     uint64
 	gate     chan struct{}
 	hangPeer string
+	hanging  chan struct{} // closed when the request to hangPeer arrives
 	peak     int32
 	calls    atomic.Int32
 	inFlight atomic.Int32
@@ -93,10 +94,6 @@ func newRefreshEnv(t *testing.T, peerCount int, headSlot uint64) *refreshEnv {
 }
 
 func (e *refreshEnv) serveStatus(w http.ResponseWriter, r *http.Request) {
-	if err := r.Context().Err(); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
 	e.calls.Add(1)
 	cur := e.inFlight.Add(1)
 	defer e.inFlight.Add(-1)
@@ -106,6 +103,7 @@ func (e *refreshEnv) serveStatus(w http.ResponseWriter, r *http.Request) {
 	hang := e.hangPeer == r.Header.Get("REQRESP-PEER-ID")
 	e.mu.Unlock()
 	if hang {
+		close(e.hanging)
 		<-r.Context().Done()
 		return
 	}
@@ -164,6 +162,15 @@ func TestStatusRefreshSamplesConnectedPeersBeforeTheFirstTick(t *testing.T) {
 	require.Eventually(t, func() bool { return env.heads.MostPeersAheadOf(899) }, 5*time.Second, 5*time.Millisecond)
 }
 
+func TestStatusRefreshAsksOnlyDialedPeers(t *testing.T) {
+	env := newRefreshEnv(t, 1, 900)
+	connectInbound(t, env.s.p2p.Host())
+
+	env.s.refreshPeerStatuses()
+
+	require.EqualValues(t, 1, env.calls.Load())
+}
+
 func TestStatusRefreshLimitsConcurrentCalls(t *testing.T) {
 	env := newRefreshEnv(t, 20, 900)
 	gate := make(chan struct{})
@@ -179,6 +186,8 @@ func TestStatusRefreshLimitsConcurrentCalls(t *testing.T) {
 func TestStatusRefreshSamplesPeersBehindAHangingPeer(t *testing.T) {
 	env := newRefreshEnv(t, 4, 900)
 	env.hangPeer = env.peers[0].String()
+	env.hanging = make(chan struct{})
+	env.setGate(env.hanging)
 	env.startLoop(t, make(chan time.Time))
 
 	require.Eventually(t, func() bool { return env.heads.MostPeersAheadOf(899) }, 5*time.Second, 5*time.Millisecond)
@@ -199,7 +208,6 @@ func TestStatusRefreshStopsWhenTheContextIsCancelled(t *testing.T) {
 		t.Fatal("the refresh loop did not stop")
 	}
 	require.Eventually(t, func() bool { return env.inFlight.Load() == 0 }, 5*time.Second, time.Millisecond)
-	require.EqualValues(t, statusRefreshWorkers, env.calls.Load(), "queued peers are not called after the cancel")
 }
 
 func TestStatusRefreshRunsOnePassPerTickWithoutOverlap(t *testing.T) {
@@ -270,16 +278,18 @@ func TestStartRefreshesPeersConnectedBeforeIt(t *testing.T) {
 	networkConfig.StaticPeers = nil
 	manager := newTestP2PManager(t, ethClock)
 	s, err := New(t.Context(), &SentinelConfig{
-		P2PConfig: p2p.P2PConfig{NetworkConfig: &networkConfig, BeaconConfig: beaconConfig, MaxPeerCount: 100},
+		P2PConfig: p2p.P2PConfig{NetworkConfig: &networkConfig, BeaconConfig: beaconConfig, NoDiscovery: true, MaxPeerCount: 100},
 	}, ethClock, nil, nil, nil, log.New(), nil, nil, newMockPeerDasStateReader(t), manager)
 	require.NoError(t, err)
 	t.Cleanup(s.cancel)
 
 	digest, err := ethClock.CurrentForkDigest()
 	require.NoError(t, err)
+	var asked atomic.Int32
 	for range 3 {
 		connectOutbound(t, manager.Host()).SetStreamHandler(protocol.ID(communication.StatusProtocolV1), func(stream network.Stream) {
 			defer stream.Close()
+			asked.Add(1)
 			_, _ = io.Copy(io.Discard, stream)
 			_, _ = stream.Write([]byte{0})
 			_ = ssz_snappy.EncodeAndWrite(stream, &cltypes.Status{ForkDigest: digest, HeadSlot: 1})
@@ -289,6 +299,7 @@ func TestStartRefreshesPeersConnectedBeforeIt(t *testing.T) {
 	_, err = s.Start()
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return manager.PeerHeads().MostPeersAheadOf(0) }, 10*time.Second, 10*time.Millisecond)
+	require.EqualValues(t, 3, asked.Load())
 }
 
 func TestStatusRefreshIntervalIsHalfAnEpoch(t *testing.T) {

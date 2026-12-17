@@ -395,10 +395,6 @@ func (s *Sentinel) Config() *SentinelConfig {
 	return s.cfg
 }
 
-func (s *Sentinel) Status() (*cltypes.Status, error) {
-	return s.handshaker.Status()
-}
-
 func (s *Sentinel) PeersList() []peer.AddrInfo {
 	pids := s.p2p.Host().Network().Peers()
 	infos := make([]peer.AddrInfo, 0, len(pids))

@@ -136,7 +136,7 @@ func TestPeerHeadsCountsOnlyDialedPeers(t *testing.T) {
 		require.NoError(t, local.Connect(t.Context(), peer.AddrInfo{ID: dialed.ID(), Addrs: dialed.Addrs()}))
 		heads.Observe(dialed.ID(), heads.StartRequest(dialed.ID()), 1000, true)
 	}
-	inboundPeers := make([]peer.ID, 3)
+	inboundPeers := make([]peer.ID, 4)
 	for i := range inboundPeers {
 		inbound := newHost()
 		inboundPeers[i] = inbound.ID()
@@ -153,23 +153,11 @@ func TestPeerHeadsCountsOnlyDialedPeers(t *testing.T) {
 }
 
 func TestPeerHeadsNeedsAMinimumNumberOfDialedSamples(t *testing.T) {
-	newHost := func() host.Host {
-		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = h.Close() })
-		return h
+	h, _ := connectedHeads("a", "b")
+	for _, pid := range []peer.ID{"a", "b"} {
+		h.Observe(pid, h.StartRequest(pid), 1000, true)
 	}
-	local := newHost()
-	heads := NewPeerHeads(local.Network())
-	dialed := newHost()
-	require.NoError(t, local.Connect(t.Context(), peer.AddrInfo{ID: dialed.ID(), Addrs: dialed.Addrs()}))
-	heads.Observe(dialed.ID(), heads.StartRequest(dialed.ID()), 1000, true)
-	for range 10 {
-		inbound := newHost()
-		require.NoError(t, inbound.Connect(t.Context(), peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()}))
-		require.Eventually(t, func() bool { return len(local.Network().ConnsToPeer(inbound.ID())) > 0 }, 5*time.Second, time.Millisecond)
-	}
-	require.False(t, heads.MostPeersAheadOf(100), "one dialed peer must not decide alone")
+	require.False(t, h.MostPeersAheadOf(100), "two dialed peers must not decide alone")
 }
 
 func TestPeerHeadsIgnoresAResultOlderThanTheAppliedOne(t *testing.T) {
@@ -204,17 +192,14 @@ func (n overlapNetwork) Peers() []peer.ID {
 
 func (n overlapNetwork) ConnsToPeer(pid peer.ID) []network.Conn { return n.conns[pid] }
 
-type numberedConn struct {
-	outboundConn
-	n int
+func dialedConn(pid peer.ID) *fakeConn {
+	return &fakeConn{remote: pid, dir: network.DirOutbound}
 }
-
-func (numberedConn) RemotePeer() peer.ID { return "a" }
 
 func TestPeerHeadsKeepsTheSampleAndRequestsAcrossOverlappingConnections(t *testing.T) {
 	const slot = 100
-	first, second := numberedConn{n: 1}, numberedConn{n: 2}
-	net := overlapNetwork{conns: map[peer.ID][]network.Conn{"a": {first}, "b": {numberedConn{n: 3}}, "c": {numberedConn{n: 4}}}}
+	first, second := dialedConn("a"), dialedConn("a")
+	net := overlapNetwork{conns: map[peer.ID][]network.Conn{"a": {first}, "b": {dialedConn("b")}, "c": {dialedConn("c")}}}
 	h := NewPeerHeads(net)
 	for _, pid := range []peer.ID{"a", "b", "c"} {
 		h.Observe(pid, h.StartRequest(pid), 500, true)
@@ -247,8 +232,8 @@ func (n closingNetwork) ConnsToPeer(pid peer.ID) []network.Conn {
 
 func TestPeerHeadsCountsAPeerAndItsSampleFromOneSnapshot(t *testing.T) {
 	conns := make(map[peer.ID][]network.Conn)
-	for i, pid := range []peer.ID{"a", "b", "c", "level", "e", "f", "g"} {
-		conns[pid] = []network.Conn{numberedConn{n: i}}
+	for _, pid := range []peer.ID{"a", "b", "c", "level", "e", "f", "g"} {
+		conns[pid] = []network.Conn{dialedConn(pid)}
 	}
 	net := closingNetwork{overlapNetwork: overlapNetwork{conns: conns}, closing: new(peer.ID)}
 	h := NewPeerHeads(net)

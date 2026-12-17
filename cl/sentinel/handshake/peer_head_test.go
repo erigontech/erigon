@@ -219,18 +219,10 @@ func TestValidatePeerIgnoresAnOlderResult(t *testing.T) {
 			require.True(t, env.recordedHead(900))
 
 			held, release := make(chan struct{}), make(chan struct{})
-			var calls atomic.Int32
 			env.handshaker.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch {
-				case r.Header.Get("REQRESP-PEER-ID") != env.peers[0].String():
-					good.ServeHTTP(w, r)
-				case calls.Add(1) == 1:
-					close(held)
-					<-release
-					tt.old.ServeHTTP(w, r)
-				default:
-					tt.newer.ServeHTTP(w, r)
-				}
+				close(held)
+				<-release
+				tt.old.ServeHTTP(w, r)
 			})
 			oldDone := make(chan struct{})
 			go func() {
@@ -238,6 +230,7 @@ func TestValidatePeerIgnoresAnOlderResult(t *testing.T) {
 				env.validatePeer(t.Context(), env.peers[0])
 			}()
 			<-held
+			env.handshaker.handler = tt.newer
 			env.validatePeer(t.Context(), env.peers[0])
 			close(release)
 			<-oldDone
@@ -250,9 +243,10 @@ func TestValidatePeerIgnoresAnOlderResult(t *testing.T) {
 func TestStatusRequestCarriesTheForkDigestOfTheCurrentEpoch(t *testing.T) {
 	fuluEpoch := clparams.MainnetBeaconConfig.FuluForkEpoch
 	var v2Body, v1Body []byte
+	var v2Err, v1Err error
 	capture := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		v2Body = encodedBody(t, r)
-		v1Body = fallbackBody(t, r)
+		v2Body, v2Err = io.ReadAll(r.Body)
+		v1Body, v1Err = hex.DecodeString(r.Header.Get("REQRESP-FALLBACK-BODY"))
 		reply := &cltypes.Status{ForkDigest: headTestDigest, HeadSlot: 900, EarliestAvailableSlot: new(uint64)}
 		statusReplyHandler(t, communication2.StatusProtocolV2, reply).ServeHTTP(w, r)
 	})
@@ -268,6 +262,8 @@ func TestStatusRequestCarriesTheForkDigestOfTheCurrentEpoch(t *testing.T) {
 
 	env.validatePeer(t.Context(), env.peers[0])
 
+	require.NoError(t, v2Err)
+	require.NoError(t, v1Err)
 	v2 := &cltypes.Status{EarliestAvailableSlot: new(uint64)}
 	require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigest(bytes.NewReader(v2Body), v2, clparams.FuluVersion))
 	require.Equal(t, [4]byte(headTestDigest), v2.ForkDigest)
@@ -290,18 +286,4 @@ func TestValidatePeerAcceptsAReplyFromAfterTheFork(t *testing.T) {
 	}
 
 	require.True(t, env.validatePeer(t.Context(), env.peers[0]))
-}
-
-func encodedBody(t *testing.T, r *http.Request) []byte {
-	t.Helper()
-	body, err := io.ReadAll(r.Body)
-	require.NoError(t, err)
-	return body
-}
-
-func fallbackBody(t *testing.T, r *http.Request) []byte {
-	t.Helper()
-	body, err := hex.DecodeString(r.Header.Get("REQRESP-FALLBACK-BODY"))
-	require.NoError(t, err)
-	return body
 }
