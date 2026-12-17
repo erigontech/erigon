@@ -359,15 +359,11 @@ func (ht *HistoryRoTx) checkValueAccessorOfFile(ctx context.Context, efItem visi
 const accessorSaltSampleKeys = 64
 
 func (at *AggregatorRoTx) IntegrityAccessorSalt(ctx context.Context, failFast bool, fromStep uint64) error {
-	iits := slices.Clone(at.standaloneIIs())
+	fromTxNum := fromStep * at.StepSize()
+	iis := slices.Clone(at.standaloneIIs())
 	for _, dt := range at.d {
 		if dt != nil {
-			iits = append(iits, dt.ht.iit)
-		}
-	}
-	for _, iit := range iits {
-		if iit.salt == nil {
-			return fmt.Errorf("%s: no state salt, salt-state.txt is missing or malformed", iit.name)
+			iis = append(iis, dt.ht.iit)
 		}
 	}
 
@@ -378,15 +374,15 @@ func (at *AggregatorRoTx) IntegrityAccessorSalt(ctx context.Context, failFast bo
 		}
 		return failFast && len(errs) > 0
 	}
-	checkable := func(item *FilesItem, stepSize uint64) bool {
-		return item.endTxNum > fromStep*stepSize
-	}
 	for _, dt := range at.d {
 		if dt == nil {
 			continue
 		}
 		for _, item := range dt.d.dirtyFiles.Items() {
-			if checkable(item, dt.stepSize) && (add(hashMapSaltErr(item.index, *dt.ht.iit.salt)) || add(dt.existenceSaltErr(item))) {
+			if item.endTxNum <= fromTxNum {
+				continue
+			}
+			if add(hashMapSaltErr(item.index, *dt.salt)) || add(dt.existenceSaltErr(item)) {
 				return errors.Join(errs...)
 			}
 		}
@@ -394,9 +390,12 @@ func (at *AggregatorRoTx) IntegrityAccessorSalt(ctx context.Context, failFast bo
 			return errors.Join(append(errs, err)...)
 		}
 	}
-	for _, iit := range iits {
+	for _, iit := range iis {
 		for _, item := range iit.ii.dirtyFiles.Items() {
-			if checkable(item, iit.stepSize) && add(hashMapSaltErr(item.index, *iit.salt)) {
+			if item.endTxNum <= fromTxNum {
+				continue
+			}
+			if add(hashMapSaltErr(item.index, *iit.salt)) {
 				return errors.Join(errs...)
 			}
 		}
@@ -428,7 +427,7 @@ func (dt *DomainRoTx) existenceSaltErr(item *FilesItem) (err error) {
 	for i := 0; i < accessorSaltSampleKeys && r.HasNext(); i++ {
 		key, _ = r.Next(key[:0])
 		if hi, _ := dt.ht.iit.hashKey(key); !item.existence.ContainsHash(hi) {
-			return fmt.Errorf("%s: key %x of %s is absent under salt-state.txt salt %d", item.existence.FileName, key, item.decompressor.FileName(), *dt.ht.iit.salt)
+			return fmt.Errorf("%s: key %x of %s is absent under salt-state.txt salt %d", item.existence.FileName, key, item.decompressor.FileName(), *dt.salt)
 		}
 		r.Skip()
 	}

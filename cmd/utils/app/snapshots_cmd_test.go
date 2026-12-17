@@ -1765,9 +1765,7 @@ func Test_DeleteBlockSnaps_NoBlockFilesSweepsTmp(t *testing.T) {
 	confirmDoesntExist(t, tmp)
 }
 
-type kvEntry struct{ key, value []byte }
-
-func accountsDatadirWithSaltedAccessors(t *testing.T, entries []kvEntry) datadir.Dirs {
+func accountsDatadirWithAccessors(t *testing.T) (datadir.Dirs, []struct{ key, value []byte }) {
 	t.Helper()
 	ctx := t.Context()
 	dirs := datadir.New(t.TempDir())
@@ -1783,6 +1781,11 @@ func accountsDatadirWithSaltedAccessors(t *testing.T, entries []kvEntry) datadir
 	require.NoError(t, err)
 	compressor.DisableFsync()
 	writer := seg.NewWriter(compressor, statecfg.Schema.AccountsDomain.Compression)
+	entries := []struct{ key, value []byte }{
+		{[]byte("account-key-01"), []byte("account-value-01")},
+		{[]byte("account-key-02"), []byte("account-value-02")},
+		{[]byte("account-key-03"), []byte("account-value-03")},
+	}
 	for _, entry := range entries {
 		_, err = writer.Write(entry.key)
 		require.NoError(t, err)
@@ -1801,18 +1804,13 @@ func accountsDatadirWithSaltedAccessors(t *testing.T, entries []kvEntry) datadir
 		background.NewProgressSet(), dirs.Tmp, 0x12345678, logger, true,
 		statecfg.Schema.AccountsDomain.Accessors,
 	))
-	return dirs
+	return dirs, entries
 }
 
 func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
 	ctx := t.Context()
 	logger := log.New()
-	entries := []kvEntry{
-		{[]byte("account-key-01"), []byte("account-value-01")},
-		{[]byte("account-key-02"), []byte("account-value-02")},
-		{[]byte("account-key-03"), []byte("account-value-03")},
-	}
-	dirs := accountsDatadirWithSaltedAccessors(t, entries)
+	dirs, entries := accountsDatadirWithAccessors(t)
 
 	oldSalt := []byte{0x12, 0x34, 0x56, 0x78}
 	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
@@ -2087,11 +2085,7 @@ func TestIntegrityCacheSkipsLoadWhenTorrentPiecesAreSkipped(t *testing.T) {
 func TestIntegrityAccessorSaltReportsAnAccessorBuiltWithAnotherSalt(t *testing.T) {
 	require.Contains(t, integrity.FastChecks, integrity.AccessorSalt)
 
-	dirs := accountsDatadirWithSaltedAccessors(t, []kvEntry{
-		{[]byte("account-key-01"), []byte("account-value-01")},
-		{[]byte("account-key-02"), []byte("account-value-02")},
-		{[]byte("account-key-03"), []byte("account-value-03")},
-	})
+	dirs, _ := accountsDatadirWithAccessors(t)
 	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 1}, 0o644))
 	}

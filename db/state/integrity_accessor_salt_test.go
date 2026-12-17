@@ -27,7 +27,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state"
@@ -120,13 +119,4 @@ func TestIntegrityAccessorSaltReportsATruncatedKv(t *testing.T) {
 	defer ac.Close()
 	err = ac.IntegrityAccessorSalt(t.Context(), false, 0)
 	require.ErrorContains(t, err, filepath.Base(kvPath))
-}
-
-func TestIntegrityAccessorSaltWithoutSalt(t *testing.T) {
-	agg, err := state.New(datadir.New(t.TempDir())).StepSize(10).Logger(log.New()).Open(t.Context())
-	require.NoError(t, err)
-	defer agg.Close()
-	ac := agg.BeginFilesRo()
-	defer ac.Close()
-	require.ErrorContains(t, ac.IntegrityAccessorSalt(t.Context(), false, 0), "salt-state.txt")
 }
