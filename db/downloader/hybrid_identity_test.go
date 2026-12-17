@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/merkle"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
@@ -56,4 +57,43 @@ func TestHybridRenamesTheSameBytesInTheV1Swarm(t *testing.T) {
 	spec, err := torrent.TorrentSpecFromMetaInfoErr(miHybrid)
 	require.NoError(t, err)
 	require.True(t, spec.InfoHashV2.Ok, "the v2 root comes from the content, not from the v1 infohash")
+}
+
+// A hybrid torrent carries two hashes that are easy to mistake for each
+// other. The v2 infohash is taken over the info dict, so it moves with the
+// piece length and resolves a torrent; the per-file pieces root is the merkle
+// root of the content alone, so it names the bytes and resolves nothing. A
+// manifest that has to locate a torrent needs the first; one that has to say
+// what a name's bytes are wants the second.
+func TestTheV2InfohashNamesTheTorrentAndThePiecesRootNamesTheBytes(t *testing.T) {
+	const name = "v1.0-000000-000500-headers.seg"
+	setHybridTorrents(t, true)
+
+	roots := map[string]struct{}{}
+	infohashes := map[string]struct{}{}
+	for _, pieceSize := range []int64{32 << 10, 64 << 10, 16 << 20} {
+		setPieceSize(t, pieceSize)
+		root := t.TempDir()
+		data := writeSnapshot(t, root, name, 3*(32<<10)+77)
+		mi, info := buildAndLoadTorrent(t, root, name)
+
+		files := info.UpvertedFiles()
+		require.Len(t, files, 1)
+		require.True(t, files[0].PiecesRoot.Ok)
+
+		whole := merkle.NewHash()
+		_, _ = whole.Write(data)
+		require.Equal(t, whole.Sum(nil), files[0].PiecesRoot.Value[:],
+			"the pieces root is the merkle root of the file and needs no torrent to compute")
+
+		spec, err := torrent.TorrentSpecFromMetaInfoErr(mi)
+		require.NoError(t, err)
+		require.True(t, spec.InfoHashV2.Ok)
+
+		roots[string(files[0].PiecesRoot.Value[:])] = struct{}{}
+		infohashes[spec.InfoHashV2.Value.HexString()] = struct{}{}
+	}
+
+	require.Len(t, roots, 1, "one pieces root across every piece length")
+	require.Len(t, infohashes, 3, "a v2 infohash per piece length, so piece length is part of it")
 }
