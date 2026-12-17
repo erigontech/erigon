@@ -1754,6 +1754,12 @@ func (sd *SharedDomains) codeForSegment(tx kv.TemporalTx, view cache.ReadView, a
 	return v, true, nil
 }
 
+// CodeHashForAddr resolves the latest code hash for addr, reading through
+// the shared domains' cache view.
+func (sd *SharedDomains) CodeHashForAddr(tx kv.TemporalTx, addr []byte, txNum uint64) []byte {
+	return sd.codeHashForAddr(tx, sd.cacheReader(), addr, txNum)
+}
+
 // codeHashForAddr returns the Ethereum codeHash for an account, or nil if the
 // account cannot be resolved or has no code. Reads the account through this
 // SD's normal layered lookup chain so the AccountsDomain cache absorbs the
@@ -1767,12 +1773,6 @@ func (sd *SharedDomains) codeForSegment(tx kv.TemporalTx, view cache.ReadView, a
 // committed account frontier that established the absence of code. The value
 // is passed in by the caller rather than read from sd.txNum, which the parallel
 // execution loop advances concurrently.
-// CodeHashForAddr resolves the code hash for addr as of txNum, reading through
-// the shared domains' cache view.
-func (sd *SharedDomains) CodeHashForAddr(tx kv.TemporalTx, addr []byte, txNum uint64) []byte {
-	return sd.codeHashForAddr(tx, sd.cacheReader(), addr, txNum)
-}
-
 func (sd *SharedDomains) codeHashForAddr(tx kv.TemporalTx, view cache.ReadView, addr []byte, txNum uint64) []byte {
 	if len(addr) == 0 {
 		return nil

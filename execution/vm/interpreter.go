@@ -86,6 +86,7 @@ type CallContext struct {
 	stateGasSpill     uint64
 	frameContext      *state.FrameContext
 	newAccountCharged bool
+	hasDelegation     bool // gasSetSelfDelegate found a delegation indicator on the execution account
 	input             []byte
 	Memory            Memory
 
@@ -112,8 +113,6 @@ type CallContext struct {
 	// Stack.data is 32 KB it can skip entirely.
 	Contract        Contract
 	create          createGasPreparation
-	adoption        accounts.Code
-	writeAdoption   bool
 	slots           frameSlots
 	callee          calleeMemo
 	Stack           Stack
@@ -267,7 +266,6 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.newAccountCharged = false
 	ctx.create = createGasPreparation{}
 	ctx.callee = calleeMemo{}
-	ctx.adoption = accounts.Code{}
 	ctx.slots.ok = [2]bool{}                 // the next frame may have another storage address
 	ctx.slots.key = [2]accounts.StorageKey{} // like cachedKey below: release the canon table entries
 	ctx.slots.memoGen = ^uint64(0)
@@ -569,11 +567,13 @@ func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly b
 	tracer := evm.config.Tracer
 	debug := tracer != nil && (tracer.HasOpcodeHook() || tracer.HasGasChangeHook() || tracer.HasFaultHook())
 	trace := dbg.TraceInstructions && evm.intraBlockState.Trace()
-	if debug && !trace && !dbg.TraceDynamicGas && keepsFastPath(tracer) {
-		return evm.runHooked(&contract, gas, input, readOnly, true, false)
-	}
-	if debug || trace || dbg.TraceDynamicGas {
+	// Contract proofs must consult their restricted jump table for every opcode.
+	// Both generated loops inline some instructions that proofs forbid.
+	if evm.pure || trace || dbg.TraceDynamicGas || (debug && !keepsFastPath(tracer)) {
 		return evm.runTraced(&contract, gas, input, readOnly, debug, trace)
+	}
+	if debug {
+		return evm.runHooked(&contract, gas, input, readOnly, true, false)
 	}
 	return evm.run(&contract, gas, input, readOnly, false, false)
 }
@@ -742,7 +742,8 @@ run:
 			var dynamicCost mdgas.MdGasCost
 			dynamicCost, err = operation.dynamicGas(evm, callContext, callContext.Gas(), memorySize)
 			if err != nil {
-				if !errors.Is(err, ErrOutOfGas) {
+				// Proof target checks run before the call's gas is calculated.
+				if !errors.Is(err, ErrOutOfGas) && !errors.Is(err, ErrProofStaticCallTarget) {
 					err = fmt.Errorf("%w: %w", ErrOutOfGas, err)
 				}
 				return nil, callContext.Gas(), mdgas.MdGasUsage{}, err

@@ -394,6 +394,9 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 				if err := sd.Commit(ctx, tx, func(tx kv.RwTx) (err error) {
 					collateToTxNum, err = execfinality.ResolveTxNum(ctx, tx, pe.sync.Cfg().MaxReorgDepth, initialCycle, pe.blockReader.TxnumReader())
 					return err
+				}, func(kv.RwTx) error {
+					pe.observeStateTransition(ctx, StateTransitionStartupCommitReady)
+					return nil
 				}); err != nil {
 					return err
 				}
