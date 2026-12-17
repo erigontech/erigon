@@ -209,11 +209,10 @@ func TestJumpdestCacheAfterSpeculativeCodeRead(t *testing.T) {
 			require.Equal(t, original.Hash, code.Hash)
 			require.Equal(t, next.Bytes, code.Bytes)
 
-			// A cold cache builds the bitmap from the new bytes. A warm cache uses
-			// the bitmap for the old hash. Validation discards this attempt, so either
-			// jump result is acceptable as long as the lookup stays in bounds.
+			// A cache hit reuses the shorter bitmap for the original hash.
+			// Only a miss builds a bitmap that includes the new jump destination.
 			speculative := Contract{Code: code.Bytes, CodeHash: code.Hash}
-			speculative.validJumpdest(uint256.NewInt(nextDest))
+			require.Equal(t, !tc.warm, speculative.validJumpdest(uint256.NewInt(nextDest)))
 			validity := versions.ValidateReadSet(1, tx.Reads(), func(read, write state.Version) state.VersionValidity {
 				if read == write {
 					return state.VersionValid

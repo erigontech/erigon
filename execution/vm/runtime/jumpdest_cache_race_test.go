@@ -33,9 +33,9 @@ import (
 	"github.com/erigontech/erigon/execution/vm/program"
 )
 
-// jumpdestCodes returns two codes with a random tail after STOP, which keeps the process-global
-// JUMPDEST analysis cache entries to one test: oldCode jumps over PUSH2 data at bytes 4..5, and
-// newCode jumps to a JUMPDEST at byte 4.
+// jumpdestCodes uses a random suffix to give each test its own cache keys.
+// Both jump targets must precede the suffix in both programs because the
+// bitmap includes unreachable bytes after STOP.
 func jumpdestCodes() (oldCode, newCode accounts.Code) {
 	salt := make([]byte, 16)
 	_, _ = rand.Read(salt)
@@ -43,7 +43,7 @@ func jumpdestCodes() (oldCode, newCode accounts.Code) {
 		byte(vm.PUSH1), 6, byte(vm.JUMP), byte(vm.PUSH2), 0, 0, byte(vm.JUMPDEST), byte(vm.STOP),
 	}, salt...))
 	newCode = accounts.NewCode(append([]byte{
-		byte(vm.PUSH1), 4, byte(vm.JUMP), byte(vm.STOP), byte(vm.JUMPDEST), byte(vm.STOP),
+		byte(vm.PUSH1), 4, byte(vm.JUMP), byte(vm.STOP), byte(vm.JUMPDEST), byte(vm.STOP), byte(vm.STOP),
 	}, salt...))
 	return oldCode, newCode
 }

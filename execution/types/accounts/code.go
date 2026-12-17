@@ -21,8 +21,8 @@ import "github.com/erigontech/erigon/common/crypto"
 // Code pairs EVM bytecode with an interned code hash. Treat Bytes as read-only
 // because it may share its backing array with a cache.
 //
-// NewCode computes Hash from Bytes. A partial state read can carry just Hash.
-// A speculative read can return a hash and bytes from different state versions.
+// A partial state read can carry just Hash. A speculative read can return
+// a hash and bytes from different state versions.
 type Code struct {
 	Hash  CodeHash
 	Bytes []byte
@@ -31,8 +31,7 @@ type Code struct {
 // EmptyCode is the canonical empty bytecode value (len 0, Hash = EmptyCodeHash).
 var EmptyCode = Code{Hash: EmptyCodeHash}
 
-// NewCode builds a Code from raw bytecode, hashing once so the
-// Hash == Keccak256(Bytes) invariant holds by construction.
+// NewCode pairs bytecode with its Keccak-256 hash without copying the bytes.
 func NewCode(bytes []byte) Code {
 	if len(bytes) == 0 {
 		return EmptyCode
