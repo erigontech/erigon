@@ -63,6 +63,7 @@ func TestRefusals(t *testing.T) {
 	require.True(t, r.Refuses(a, 10+RefusedBlocks-1))
 	require.False(t, r.Refuses(common.Hash{0xc}, 0))
 	require.False(t, r.Refuses(a, 10+RefusedBlocks), "its window closed")
+	r.Advance(10 + RefusedBlocks)
 	require.False(t, r.Refuses(b, 0), "expired with the head that closed it")
 	r.Refuse([]common.Hash{a}, 20)
 	require.True(t, r.Refuses(a, 20))
@@ -79,4 +80,27 @@ func TestRefusalsForThePool(t *testing.T) {
 	require.True(t, r.Refused(a))
 	r.Advance(10 + RefusedBlocks)
 	require.False(t, r.Refused(a), "the head closed its window")
+}
+
+// TestRefusalsCloseWithTheHead: windows close as the head advances, on a node
+// that never builds too.
+func TestRefusalsCloseWithTheHead(t *testing.T) {
+	r := NewRefusals()
+	a, b := common.Hash{0xa}, common.Hash{0xb}
+	r.Refuse([]common.Hash{a}, 10)
+	r.Refuse([]common.Hash{b}, 20)
+	r.Advance(10 + RefusedBlocks)
+	require.False(t, r.Refused(a))
+	require.True(t, r.Refused(b))
+	require.Len(t, r.until, 1, "the closed window is gone")
+}
+
+// TestRefusesLeavesTheWindows: a builder's query on a later parent leaves the
+// head's answer.
+func TestRefusesLeavesTheWindows(t *testing.T) {
+	r := NewRefusals()
+	a := common.Hash{0xa}
+	r.Refuse([]common.Hash{a}, 10)
+	require.False(t, r.Refuses(a, 10+RefusedBlocks))
+	require.True(t, r.Refused(a))
 }
