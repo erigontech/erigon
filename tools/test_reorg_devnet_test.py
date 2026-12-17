@@ -21,7 +21,8 @@ FINALIZED_AT_CATCHUP = (5, 6, 7, 5, 6, 5)
 
 class ReorgRecoveryTests(unittest.TestCase):
     def run_recovery(self, *, next_height=114, next_epoch=8, rpc_overrides=None,
-                     restarted_witness_overrides=None, remined_height=29):
+                     witness_overrides=None, restarted_witness_overrides=None, remined_height=29,
+                     fail_clear=False):
         enclave = "-reorg-test"
         services_by_port = {}
         branches = ["A"] * 6
@@ -30,11 +31,22 @@ class ReorgRecoveryTests(unittest.TestCase):
         elapsed = 0
         checked_heights = []
         running_beacons = set(range(1, 7))
+        stopped_validators = set()
+        self.addCleanup(self.assertFalse, stopped_validators)
         votes_ready = False
         restarted_at = None
         # One transaction from B's split block returns at another height and index on A.
         split_height = 28
         remined_tx = f"tx-A-{remined_height}-1"
+
+        def head(node):
+            if restarted:
+                # The witness catches up to 110 before the next blocks are produced.
+                if elapsed == restarted_at and node == 4:
+                    return 100
+                if elapsed >= restarted_at + 4:
+                    return next_height
+            return 110 if healed else split_height + 2 if partitioned else 20
 
         def block_at(node, height):
             block_hash = f"{branches[node]}-{height}"
@@ -75,6 +87,11 @@ class ReorgRecoveryTests(unittest.TestCase):
                 return str(port)
             self.assertEqual("service", command[1])
             self.assertEqual(["--", enclave], command[3:5])
+            if command[5].startswith("vc-"):
+                if command[2] == "stop":
+                    stopped_validators.add(command[5])
+                else:
+                    stopped_validators.remove(command[5])
             if command[2] == "start" and command[5].startswith("el-"):
                 restarted = True
                 restarted_at = elapsed
@@ -99,14 +116,15 @@ class ReorgRecoveryTests(unittest.TestCase):
                         branches[node - 1] = previous[0] if 1 in nodes else "B"
                 return {}
             if url.endswith("/v1/state/clear"):
+                if fail_clear:
+                    raise ConnectionError("Disruptoor unavailable")
                 healed = True
                 branches[:] = ["A"] * 6
                 return {}
 
             node = int(service.split("-")[1]) - 1
-            witness_override = None
-            if restarted and node == 4 and restarted_witness_overrides:
-                witness_override = restarted_witness_overrides.get(operation)
+            overrides = restarted_witness_overrides if restarted else witness_overrides
+            witness_override = overrides.get(operation) if node == 4 and overrides else None
             if url.endswith("/debug/fork_choice"):
                 return {"fork_choice_nodes": [{
                     "execution_block_hash": f"{branches[node]}-{split_height}",
@@ -124,24 +142,19 @@ class ReorgRecoveryTests(unittest.TestCase):
 
             method, params = data["method"], data["params"]
             if method == "eth_getBlockByNumber":
-                latest = 110 if healed else split_height + 2 if partitioned else 20
-                if restarted:
-                    # The witness catches up to 110 before the next blocks are produced.
-                    if elapsed == restarted_at and node == 4:
-                        latest = 100
-                    elif elapsed >= restarted_at + 4:
-                        latest = next_height
+                latest = head(node)
                 height = latest if params[0] == "latest" else int(params[0], 16)
                 result = block_at(node, height) if height <= latest else None
             elif method == "eth_getBlockReceipts":
                 height = int(params[0], 16)
-                if restarted:
+                if restarted and node == 4:
                     checked_heights.append(height)
                 result = receipts_at(node, height)
             elif method == "eth_getProof":
                 result = ACCOUNT_PROOF
             elif method == "eth_getTransactionReceipt":
-                result = receipts_at(node, remined_height)[1] if params[0] == remined_tx else None
+                mined = params[0] == remined_tx and remined_height <= head(node)
+                result = receipts_at(node, remined_height)[1] if mined else None
             else:
                 self.fail(f"unexpected RPC method: {method}")
             if rpc_overrides and method in rpc_overrides:
@@ -164,6 +177,29 @@ class ReorgRecoveryTests(unittest.TestCase):
             reorg.run(enclave)
         self.assertEqual(set(range(1, 7)), running_beacons)
         return json.loads(output.getvalue().splitlines()[-1]), checked_heights
+
+    def test_validators_restart_even_if_clearing_partition_fails(self):
+        with self.assertRaisesRegex(AssertionError, "Timed out: clear network partition"):
+            self.run_recovery(fail_clear=True)
+
+    def test_witness_must_serve_branch_b_receipts(self):
+        for name, change in [
+            ("missing", lambda rows: []),
+            ("wrong status", lambda rows: [dict(row, status="0x0") for row in rows]),
+        ]:
+            with self.subTest(name=name), self.assertRaisesRegex(AssertionError, "Timed out: .*receipts"):
+                self.run_recovery(witness_overrides={
+                    "eth_getBlockReceipts": lambda rows: change(rows) if rows[0]["blockHash"] == "B-28" else rows,
+                })
+
+    def test_witness_must_agree_with_other_nodes(self):
+        for method, change, error in [
+            ("eth_getBlockReceipts", lambda rows: [dict(row, status="0x0") for row in rows], "receipt disagreement"),
+            ("eth_getProof", lambda proof: dict(proof, nonce="0x99"), "state disagreement"),
+            ("eth_getBlockByNumber", lambda block: dict(block, stateRoot="0x" + "ff" * 32), "state root disagreement"),
+        ]:
+            with self.subTest(method=method), self.assertRaisesRegex(AssertionError, error):
+                self.run_recovery(restarted_witness_overrides={method: change})
 
     def test_recovery_rejects_only_catching_up_to_existing_blocks(self):
         with self.assertRaisesRegex(AssertionError, "Timed out: .*execution"):
@@ -226,11 +262,31 @@ class ReorgRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "restored branch"):
             self.run_recovery(restarted_witness_overrides={"eth_getBlockByNumber": stale_split_block})
 
-    def test_restart_requires_receipts_through_pre_restart_height(self):
-        # Before restart the nodes agree through 108. The witness initially returns at 100.
-        with self.assertRaisesRegex(AssertionError, "missing receipt for tx-A-108-1"):
-            self.run_recovery(remined_height=108,
-                              restarted_witness_overrides={"eth_getTransactionReceipt": lambda row: None})
+    def test_restart_cannot_hide_missing_receipt_at_witness_tip(self):
+        # The witness has reached 110, but the common block check stops at 108.
+        for height in (109, 110):
+            error = f"missing receipt for tx-A-{height}-1"
+            with self.subTest(height=height), self.assertRaisesRegex(AssertionError, error):
+                self.run_recovery(remined_height=height,
+                                  witness_overrides={"eth_getTransactionReceipt": lambda row: None})
+
+    def test_witness_may_have_a_different_tip_before_restart(self):
+        def other_tip(block):
+            if block["hash"] == "A-110":
+                return dict(block, hash="other-110", transactions=[])
+            return block
+
+        self.run_recovery(remined_height=110, witness_overrides={
+            "eth_getBlockByNumber": other_tip,
+            "eth_getTransactionReceipt": lambda row: None,
+        })
+
+    def test_restart_requires_receipts_at_catchup_and_in_new_blocks(self):
+        for height in (108, 110, 112):
+            error = f"missing receipt for tx-A-{height}-1"
+            with self.subTest(height=height), self.assertRaisesRegex(AssertionError, error):
+                self.run_recovery(remined_height=height,
+                                  restarted_witness_overrides={"eth_getTransactionReceipt": lambda row: None})
 
     def test_restart_checks_remined_receipt_against_winning_peer(self):
         def stale_receipt(row):

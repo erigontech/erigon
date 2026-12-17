@@ -57,8 +57,10 @@ def same_block(blocks):
 
 
 def verify_account_proofs(state_root, proofs):
+    verifier = os.environ.get("REORG_PROOF_VERIFIER")
+    command = [verifier] if verifier else ["go", "run", "./tools/verify-reorg-proofs"]
     result = subprocess.run(
-        ["go", "run", "./tools/verify-reorg-proofs"], cwd=Path(__file__).resolve().parents[1],
+        command, cwd=Path(__file__).resolve().parents[1],
         input=json.dumps({"stateRoot": state_root, "proofs": proofs}), text=True, stderr=subprocess.PIPE,
     )
     assert result.returncode == 0, f"account proof verification at {state_root} failed: {result.stderr.strip()}"
@@ -126,7 +128,7 @@ def run(enclave):
 
     def check_state(blocks):
         height = blocks[0]["number"]
-        assert len({b["stateRoot"] for b in blocks}) == 1, blocks
+        assert len({b["stateRoot"] for b in blocks}) == 1, f"state root disagreement at {height}"
         receipts = retry(f"receipts at {height}", lambda: [rpc(url, "eth_getBlockReceipts", height) for url in execution])
         assert receipts[0], f"no transaction workload at {height}"
         assert all(rows == receipts[0] for rows in receipts), f"receipt disagreement at {height}"
@@ -208,9 +210,17 @@ def run(enclave):
         split_blocks = wait("two live branches with transactions", split_heads, timeout=1200)
         height = split_blocks[0]["number"]
         branch_a_hash = split_blocks[branch_a_node-1]["hash"]
-        branch_b_hash = split_blocks[branch_b_node-1]["hash"]
+        branch_b = split_blocks[branch_b_node-1]
+        branch_b_hash = branch_b["hash"]
         partition([[branch_a_node, 2, 6], [branch_b_node, 4, witness]])
         wait("witness switches from A to B", lambda: block(witness, height)["hash"] == branch_b_hash)
+
+        def witness_serves_b_receipts():
+            rows = rpc(execution[witness-1], "eth_getBlockReceipts", height)
+            return (rows and rows[0]["blockHash"] == branch_b_hash
+                    and rows == rpc(execution[branch_b_node-1], "eth_getBlockReceipts", height))
+
+        wait("witness serves B's receipts", witness_serves_b_receipts)
         print(json.dumps({"phase": "A_to_B", "height": height, "old": branch_a_hash, "new": branch_b_hash}), flush=True)
 
         for node in (2, 6):
@@ -225,14 +235,18 @@ def run(enclave):
         assert block_b["hash"] == branch_b_hash, "B's original branch was lost"
         print(json.dumps({"phase": "B_to_A", "height": height, "old": branch_b_hash, "new": branch_a_hash}), flush=True)
     finally:
-        retry("clear network partition", lambda: request(disruptoor + "/v1/state/clear", {}, "POST"))
-        for node in list(stopped_validators):
-            validators(node, True)
+        with ExitStack() as restore:
+            for node in stopped_validators:
+                restore.callback(validators, node, True)
+            retry("clear network partition", lambda: request(disruptoor + "/v1/state/clear", {}, "POST"))
 
-    def check_discarded_transactions(tx_hashes, through_height):
+    def check_discarded_transactions(agreed_height):
+        # A transaction can be mined while we query receipts. Only require receipts
+        # for blocks the witness had already reached when the checks started.
+        witness_head = int(retry("witness head", lambda: block(witness))["number"], 16)
         missing_receipts = set()
         receipts_by_block = {}
-        for tx_hash in tx_hashes:
+        for tx_hash in branch_b["transactions"]:
             receipt = retry(f"receipt for {tx_hash}", lambda: rpc(execution[witness-1], "eth_getTransactionReceipt", tx_hash))
             if receipt is None:
                 missing_receipts.add(tx_hash)
@@ -261,20 +275,22 @@ def run(enclave):
                 )
 
         if missing_receipts:
-            # A transaction from B can also appear at a different height on A.
-            for number in range(start + 1, through_height + 1):
-                canonical = retry(f"canonical block {number}", lambda: block(branch_a_node, hex(number)))
+            # A transaction from B can be mined again on A. Above the last agreed
+            # block, A and the witness may still have different tips.
+            for number in range(start + 1, witness_head + 1):
+                source = branch_a_node if number <= agreed_height else witness
+                canonical = retry(f"canonical block {number}", lambda: block(source, hex(number)))
                 for tx_hash in canonical["transactions"]:
                     assert tx_hash not in missing_receipts, f"missing receipt for {tx_hash} in canonical block {number}"
 
-    def check_restored_branch(through_height):
+    def check_restored_branch(agreed_height):
         blocks = retry(f"restored block at {height}", lambda: [block(node, height) for node in node_ids])
         for node, header in zip(node_ids, blocks, strict=True):
             assert header["hash"] == branch_a_hash, (
                 f"node {node} lost the restored branch at {height}: {header['hash']} != {branch_a_hash}"
             )
         check_state(blocks)
-        check_discarded_transactions(split_blocks[branch_b_node-1]["transactions"], through_height)
+        check_discarded_transactions(agreed_height)
 
     healed = wait("healed chain advances", lambda: converged(int(height, 16) + 6))
     healed_height = int(healed[0]["number"], 16)
@@ -293,6 +309,7 @@ def run(enclave):
     finalized_after_recovery = max(epoch for epoch, _ in retry("finality after recovery", finalized_checkpoints))
     recovered = wait("new execution blocks after recovery", lambda: converged(head_after_recovery + 1))
     check_state(recovered)
+    check_discarded_transactions(int(recovered[0]["number"], 16))
 
     finalized = wait("common finalized checkpoint after recovery",
                      lambda: common_finality(finalized_after_recovery + 1), timeout=1200)
