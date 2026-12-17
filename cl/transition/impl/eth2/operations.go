@@ -1943,23 +1943,21 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 		builder, ok := requestedBuilders[req.BuilderPubkey]
 		return ok && builder.WithdrawableEpoch == s.BeaconConfig().FarFutureEpoch && builder.ExecutionAddress == req.SourceAddress
 	}
-	namedPubkeys := make(map[common.Bytes48]struct{}, requests.Len())
 	namedData := make(map[common.Bytes36]struct{}, requests.Len())
 	requests.Range(func(_ int, req *solid.BuilderPQRegistrationRequest, _ int) bool {
 		if eligible(req) {
-			namedPubkeys[req.BuilderPubkey] = struct{}{}
 			namedData[req.PQData] = struct{}{}
 		}
 		return true
 	})
-	if len(namedPubkeys) == 0 {
+	if len(namedData) == 0 {
 		return nil
 	}
 	registrations := s.GetBuilderPQRegistrations()
-	position := make(map[common.Bytes48]int, len(namedPubkeys))
+	position := make(map[common.Bytes48]int, len(requestedBuilders))
 	registeredData := make(map[common.Bytes36]struct{}, len(namedData))
 	registrations.Range(func(i int, registration *solid.BuilderPQRegistration, _ int) bool {
-		if _, ok := namedPubkeys[registration.BuilderPubkey]; ok {
+		if _, ok := requestedBuilders[registration.BuilderPubkey]; ok {
 			position[registration.BuilderPubkey] = i
 		}
 		if _, ok := namedData[registration.PQData]; ok {
