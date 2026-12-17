@@ -532,7 +532,7 @@ func TestFrameValidationRejectsFaultingSetSelfDelegateAttempt(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	ts := evm.TransactionState()
 	helper := accounts.InternAddress(common.HexToAddress("0x3000"))
-	// The helper runs out of gas at SETSELFDELEGATE. The sender ignores the failed call and approves.
+	// A forbidden opcode invalidates the prefix even if the caller ignores the failed call.
 	require.NoError(t, ts.SetCode(helper, program.New().Push0().Op(vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeContractCreation))
 	code := program.New().StaticCall(uint256.NewInt(100), helper.Value(), 0, 0, 0, 0).Op(vm.POP).Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
 	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))

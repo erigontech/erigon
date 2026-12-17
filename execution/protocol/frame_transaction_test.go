@@ -727,7 +727,7 @@ func TestFrameTransactionRollsBackSelfDelegation(t *testing.T) {
 			require.NoError(t, ts.SetCode(helper, rotate.Bytes(), tracing.CodeChangeContractCreation))
 			code := program.New().DelegateCall(nil, helper.Value(), 0, 0, 0, 0).AssertEq(1).Append(tc.walletEnding)
 			require.NoError(t, ts.SetCode(wallet, code.Bytes(), tracing.CodeChangeContractCreation))
-			// The second call in the atomic batch runs the new delegate and reverts the batch.
+			// A delegation visible to later frames still rolls back with its atomic batch.
 			require.NoError(t, ts.SetCode(next, revert, tracing.CodeChangeContractCreation))
 			require.NoError(t, ts.SetCode(accounts.InternAddress(finish), []byte{byte(vm.STOP)}, tracing.CodeChangeContractCreation))
 

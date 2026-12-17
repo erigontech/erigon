@@ -111,7 +111,7 @@ func TestSetSelfDelegateWaitsForTopLevelFrame(t *testing.T) {
 	require.NoError(t, ts.SetCode(wallet, walletCode.Bytes(), tracing.CodeChangeContractCreation))
 	require.NoError(t, ts.SetCode(next, []byte{byte(vm.INVALID)}, tracing.CodeChangeContractCreation))
 
-	// Observe the account after both a successful nested call and a successful nested creation.
+	// Successful nested calls and creations must leave the delegation pending.
 	code := program.New().Call(nil, authority.Value(), 0, 0, 0, 0, 0).AssertEq(1).
 		Push0().Push0().Push0().Op(vm.CREATE, vm.ISZERO).AssertEq(0).
 		Call(nil, authority.Value(), 0, 0, 0, 0, 0).AssertEq(1).

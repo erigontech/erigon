@@ -29,7 +29,14 @@
 	result: function() { return this.stack[0].ops; },
 
 	// fault is invoked when the actual execution of an opcode fails.
-	fault: function(log, db) { },
+	fault: function(log, db) {
+		var frame = this.stack[log.getDepth() - 1];
+		if (frame && log.op.toString() == "SETSELFDELEGATE") {
+			// step records an empty return before the opcode can fail.
+			frame.error = log.getError();
+			frame.return = null;
+		}
+	},
 
 	// step is invoked for every opcode that the VM executes.
 	step: function(log, db) {

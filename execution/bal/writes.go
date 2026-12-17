@@ -70,7 +70,6 @@ func ToWriteSetAfter(blockAccessList types.BlockAccessList, afterTxIndex int64, 
 			})
 		}
 		if code, ok := changedIn(accountChanges.CodeChanges, afterTxIndex, maxTxIndex); ok {
-			// Account reads also need the code hash in the write set.
 			c := accounts.NewCode(code.Bytecode)
 			writes.SetCode(addr, &state.VersionedWrite[accounts.Code]{
 				WriteHeader: state.WriteHeader{Address: addr, Path: state.CodePath}, Val: c,
