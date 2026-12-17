@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -676,7 +677,10 @@ func TestCheckpointTriesNextEndpointAfterForeignState(t *testing.T) {
 	foreignBody, err := foreign.EncodeSSZ(nil)
 	require.NoError(t, err)
 	var requests atomic.Int32
+	var hosts sync.Map
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count, _ := hosts.LoadOrStore(r.Host, new(atomic.Int32))
+		count.(*atomic.Int32).Add(1)
 		body := healthyBody
 		if requests.Add(1) == 1 {
 			body = foreignBody
@@ -693,6 +697,11 @@ func TestCheckpointTriesNextEndpointAfterForeignState(t *testing.T) {
 	got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, base.BeaconConfig(), clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID}, db)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, requests.Load(), "checkpoint GETs")
+	for _, server := range []*httptest.Server{first, second} {
+		count, ok := hosts.Load(server.Listener.Addr().String())
+		require.True(t, ok, "endpoint %s never asked", server.URL)
+		require.EqualValues(t, 1, count.(*atomic.Int32).Load(), "GETs to %s", server.URL)
+	}
 	assertSameRoot(t, healthy, got)
 }
 
