@@ -108,11 +108,30 @@ func TestDecodeNativeRejects(t *testing.T) {
 		_, err := SemanticTxs(msgs)
 		require.ErrorIs(t, err, ErrSemantic, name)
 	}
-	deep := []Message{initiate}
-	for range MaxDepth + 1 {
-		deep = append(deep, call(1, 0))
+	// The transaction's own context counts against MaxDepth; Snapshots have their own MaxDepth.
+	nested := func(calls, snapshots int) []Message {
+		msgs := []Message{initiate}
+		for range snapshots {
+			msgs = append(msgs, Message{Type: Snapshot})
+		}
+		for range calls {
+			msgs = append(msgs, call(1, 0))
+		}
+		for range calls {
+			msgs = append(msgs, ret)
+		}
+		for range snapshots {
+			msgs = append(msgs, Message{Type: Revert})
+		}
+		return append(msgs, finish)
 	}
-	_, err = SemanticTxs(deep)
+	_, err = SemanticTxs(nested(MaxDepth-1, 0))
+	require.NoError(t, err)
+	_, err = SemanticTxs(nested(MaxDepth, 0))
+	require.ErrorIs(t, err, ErrSemantic)
+	_, err = SemanticTxs(nested(1, MaxDepth))
+	require.NoError(t, err)
+	_, err = SemanticTxs(nested(1, MaxDepth+1))
 	require.ErrorIs(t, err, ErrSemantic)
 
 	txs, err := SemanticTxs([]Message{initiate, {Type: Snapshot}, call(1, 0), call(0, 0), {Type: ReturnFail}, ret, {Type: Revert}, finish})

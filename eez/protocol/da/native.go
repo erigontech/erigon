@@ -26,7 +26,8 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-// MaxDepth bounds the calls and Snapshots a rollupX transaction keeps open.
+// MaxDepth bounds the contexts a rollupX transaction keeps open, its own
+// included, and separately its open Snapshots.
 const MaxDepth = 64
 
 var (
@@ -133,7 +134,8 @@ func DecodeNative(blobs [][]byte, rollupID uint64) (*NativePayload, error) {
 // SemanticTxs reads the cross-chain transactions of a decoded stream. Calls
 // carry no gas, a Revert closes a non-empty region at the depth its Snapshot
 // opened it, no call returns while a Snapshot opened inside it is open, and
-// no transaction keeps more than MaxDepth calls or Snapshots open.
+// no transaction keeps more than MaxDepth contexts, its own included, or
+// MaxDepth Snapshots open.
 func SemanticTxs(msgs []Message) ([]SemanticTx, error) {
 	var txs []SemanticTx
 	var cur *SemanticTx
@@ -158,8 +160,8 @@ func SemanticTxs(msgs []Message) ([]SemanticTx, error) {
 			if m.Gas != 0 {
 				return fail("call gas %d", m.Gas)
 			}
-			if len(open) == MaxDepth {
-				return fail("deeper than %d calls", MaxDepth)
+			if len(open) == MaxDepth-1 {
+				return fail("deeper than %d calls", MaxDepth-1)
 			}
 			parent := -1
 			if len(open) > 0 {
