@@ -66,19 +66,16 @@ func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, engineReported
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if engineReportedValid {
-		if f.cachedValidPayload(hash) {
-			return false
-		}
 		// The engine confirms the hash even without a matching local payload.
 		if f.executionPayloadStatus != nil {
 			f.executionPayloadStatus.Add(hash, execution_client.PayloadStatusValidated)
 		}
-		f.validateExecutionChainLocked(hash, nil, f.retainedInlinePayloadsLocked())
+		f.validateOptimisticAncestorsLocked(hash)
 		return false
 	}
 
 	log.Warn("[Caplin] Execution layer rejected fork choice head", "executionHash", hash, "err", err)
-	f.invalidateGloasPayloadLocked(hash, common.Hash{}, invalid)
+	f.invalidateGloasPayloadLocked(hash, nil, invalid)
 	return true
 }
 

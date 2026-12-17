@@ -58,46 +58,64 @@ func TestForkchoiceRejectionUsesFinishedCheckpoint(t *testing.T) {
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
 	require.Contains(t, result.ValidationError, rules.ErrInvalidBlock.Error())
 	require.Equal(t, executed.Hash(), result.LatestValidHash)
-	require.Zero(t, result.RejectedBlockHash)
+	require.Equal(t, &execmodule.RejectedHeaders{
+		Hashes: []common.Hash{head.Hash()}, ParentHash: parent.Hash(),
+	}, result.RejectedHeaders)
 }
 
-type failingCanonicalReader struct {
+type failingRejectionReader struct {
 	dbservices.FullBlockReader
-	hash common.Hash
-	err  error
+	hash      common.Hash
+	err       error
+	headerErr error
 }
 
-func (r failingCanonicalReader) IsCanonical(ctx context.Context, tx kv.Getter, hash common.Hash, number uint64) (bool, error) {
+func (r *failingRejectionReader) IsCanonical(ctx context.Context, tx kv.Getter, hash common.Hash, number uint64) (bool, error) {
 	if r.err != nil && hash == r.hash {
 		return false, r.err
 	}
 	return r.FullBlockReader.IsCanonical(ctx, tx, hash, number)
 }
 
+func (r *failingRejectionReader) Header(ctx context.Context, tx kv.Getter, hash common.Hash, number uint64) (*types.Header, error) {
+	if r.headerErr != nil && hash == r.hash {
+		return nil, r.headerErr
+	}
+	return r.FullBlockReader.Header(ctx, tx, hash, number)
+}
+
 func TestForkchoiceRetriesWithoutHeadRejection(t *testing.T) {
 	other := &stagedsync.RejectedBlockError{Number: 1, Hash: common.Hash{99}, Err: rules.ErrInvalidBlock}
 	for _, tc := range []struct {
-		name     string
-		stageErr error
-		readErr  error
+		name      string
+		stageErr  error
+		readErr   error
+		headerErr error
 	}{
 		{name: "rejected block on another branch", stageErr: other},
 		{name: "failed to check the rejected block", stageErr: other, readErr: errors.New("canonical lookup failed")},
+		{name: "failed to read the rejected ancestor", headerErr: errors.New("header lookup failed")},
 		{name: "head did not advance"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
+			reader := &failingRejectionReader{hash: other.Hash, err: tc.readErr}
 			m := New(t, WithBlockReaderWrap(func(br dbservices.FullBlockReader) dbservices.FullBlockReader {
-				return failingCanonicalReader{br, other.Hash, tc.readErr}
+				reader.FullBlockReader = br
+				return reader
 			}))
-			chain, err := m.GenerateChain(1, nil)
+			chain, err := m.GenerateChain(2, nil)
 			require.NoError(t, err)
 			head := chain.TopBlock
-			requireBlocksInserted(t, m, head)
+			requireBlocksInserted(t, m, chain.Blocks...)
 			firstAttempt := true
 			m.posStagedSync.MockExecFunc(stages.Finish, func(_ bool, s *stagedsync.StageState, _ stagedsync.Unwinder, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
 				if firstAttempt {
 					firstAttempt = false
+					if tc.headerErr != nil {
+						reader.hash, reader.headerErr = chain.Blocks[0].Hash(), tc.headerErr
+						return &stagedsync.RejectedBlockError{Number: 1, Hash: reader.hash, Err: rules.ErrInvalidBlock}
+					}
 					return tc.stageErr
 				}
 				return stagedsync.FinishForward(s, tx, stagedsync.StageFinishCfg())
@@ -109,6 +127,10 @@ func TestForkchoiceRetriesWithoutHeadRejection(t *testing.T) {
 			require.NotErrorIs(t, err, rules.ErrInvalidBlock)
 			if tc.readErr != nil {
 				require.ErrorIs(t, err, tc.readErr)
+			}
+			if tc.headerErr != nil {
+				require.ErrorIs(t, err, tc.headerErr)
+				reader.headerErr = nil
 			}
 
 			result, err = m.UpdateForkChoice(ctx, head.Header())
@@ -237,6 +259,9 @@ func testRejectedCatchupRetry(t *testing.T, accepted int, finalizedOnly bool) {
 	result, err = m.UpdateForkChoice(ctx, retryHead.Header())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	require.Equal(t, &execmodule.RejectedHeaders{
+		Hashes: []common.Hash{badTip.Hash()}, ParentHash: badTip.ParentHash(),
+	}, result.RejectedHeaders)
 	m.ExecModule.WaitIdle(ctx)
 	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
 		hash, err := rawdb.ReadCanonicalHash(tx, badTip.NumberU64())

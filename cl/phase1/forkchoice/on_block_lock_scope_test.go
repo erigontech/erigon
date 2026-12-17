@@ -192,7 +192,7 @@ func TestGloasHeadVerdictSurvivesLateNewPayloadForAnotherRoot(t *testing.T) {
 	hash := block.Block.Body.ExecutionPayload.BlockHash
 	root := mustRoot(t, block)
 
-	// Only the second beacon root is tracked as optimistic for this execution hash.
+	// Only the second copy has received a newPayload reply.
 	other := cloneOverlapFixture(t, block)
 	other.Block.Body.Graffiti[0] ^= 1
 	otherRoot := mustRoot(t, other)
@@ -823,7 +823,7 @@ func TestNewPayloadHonoursTheAuthoritativeInvalidSet(t *testing.T) {
 	derived := selfConsistentPayload(t, block)
 
 	// Only the authoritative set knows, as it would be once the LRUs evicted the entry.
-	store.invalidatedExecutionPayloads.Store(payload.BlockHash, &optimisticPayload{parentHash: payload.ParentHash})
+	store.invalidatedExecutionPayloads.Store(payload.BlockHash, &optimisticPayload{parentHash: new(payload.ParentHash)})
 
 	store.mu.Lock()
 	status, _, err := store.newPayloadForBlockWhileYieldingForkChoiceLock(context.Background(),

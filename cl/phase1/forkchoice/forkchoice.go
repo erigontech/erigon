@@ -1338,10 +1338,14 @@ func (f *ForkChoiceStore) untrackExecutionPayloadRootLocked(blockRoot, execution
 		return
 	}
 	if f.forkGraph != nil {
-		for _, block := range f.forkGraph.RangeRetainedBlocks {
+		retained := false
+		f.forkGraph.RangeRetainedBlocks(func(block *cltypes.BeaconBlock) {
 			if payload := block.Body.ExecutionPayload; payload != nil && payload.BlockHash == executionBlockHash {
-				return
+				retained = true
 			}
+		})
+		if retained {
+			return
 		}
 	}
 	f.invalidatedExecutionPayloads.CompareAndDelete(executionBlockHash, nil)
@@ -1418,7 +1422,7 @@ func (f *ForkChoiceStore) OnHeadPayloadValidated(headRoot, executionHead common.
 		return
 	}
 	f.optimisticStore.ValidateChain(headRoot)
-	f.validateExecutionChainLocked(executionHead, &head.Block.Body.ExecutionPayload.ParentHash, nil)
+	f.validateOptimisticPayloadChainLocked(head.Block.Body.ExecutionPayload)
 	if f.validateAncestorsLocked(headRoot) {
 		f.validatedHead = headRoot
 	}

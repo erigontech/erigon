@@ -170,55 +170,40 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdate(
 	if err != nil {
 		return nil, false, err
 	}
-	if attributes == nil {
-		valid, err := cc.checkHeadUpdate(resp)
+	if resp == nil {
+		resp = &engine_types.ForkChoiceUpdatedResponse{}
+	}
+	status := resp.PayloadStatus
+	if status != nil {
+		err = checkPayloadStatus(status)
+		if status.Status == engine_types.InvalidStatus {
+			err = invalidPayloadError(status.LatestValidHash, err)
+		}
+	}
+	valid := status != nil && status.Status == engine_types.ValidStatus && err == nil
+	if attributes != nil {
+		if resp.PayloadId != nil {
+			return *resp.PayloadId, valid, err
+		}
+		if err == nil {
+			err = ErrForkChoiceUpdateNoPayloadID
+		}
 		return nil, valid, err
 	}
-	if resp == nil {
-		return nil, false, ErrForkChoiceUpdateNoPayloadID
-	}
-	valid, err := forkChoiceHeadVerdict(resp.PayloadStatus)
-	if resp.PayloadId != nil {
-		return *resp.PayloadId, valid, err
-	}
-	if err == nil {
-		err = ErrForkChoiceUpdateNoPayloadID
-	}
-	return nil, valid, err
-}
-
-func forkChoiceHeadVerdict(status *engine_types.PayloadStatus) (bool, error) {
-	if status == nil {
-		return false, nil
-	}
-	err := checkPayloadStatus(status)
-	if status.Status == engine_types.InvalidStatus {
-		return false, invalidPayloadError(status.LatestValidHash, err)
-	}
-	return status.Status == engine_types.ValidStatus && err == nil, err
-}
-
-func (cc *ExecutionClientEngine) checkHeadUpdate(resp *engine_types.ForkChoiceUpdatedResponse) (bool, error) {
-	if resp == nil || resp.PayloadStatus == nil {
-		if cc.EnableFastConfirmation {
-			return false, errors.New("engine forkchoice response is missing payload status")
-		}
-		return false, nil
-	}
-	valid, err := forkChoiceHeadVerdict(resp.PayloadStatus)
 	if err != nil || !cc.EnableFastConfirmation {
-		return valid, err
+		return nil, valid, err
 	}
-	if resp.PayloadId != nil {
-		return false, errors.New("engine forkchoice returned a payload ID without attributes")
-	}
-	switch resp.PayloadStatus.Status {
-	case engine_types.ValidStatus:
-		return true, nil
-	case engine_types.SyncingStatus:
-		return false, ErrForkChoiceUpdateSyncing
+	switch {
+	case status == nil:
+		return nil, false, errors.New("engine forkchoice response is missing payload status")
+	case resp.PayloadId != nil:
+		return nil, false, errors.New("engine forkchoice returned a payload ID without attributes")
+	case valid:
+		return nil, true, nil
+	case status.Status == engine_types.SyncingStatus:
+		return nil, false, ErrForkChoiceUpdateSyncing
 	default:
-		return false, fmt.Errorf("engine forkchoice status: %s", resp.PayloadStatus.Status)
+		return nil, false, fmt.Errorf("engine forkchoice status: %s", status.Status)
 	}
 }
 

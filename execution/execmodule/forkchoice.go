@@ -912,7 +912,9 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	if err != nil {
 		err = fmt.Errorf("updateForkChoice: %w", err)
 		e.logger.Warn("Cannot update chain head", "hash", blockHash, "err", err)
-		var latestValidHash, rejectedBlockHash common.Hash
+		var latestValidHash common.Hash
+		// If the pipeline reports no earlier failure, only the requested head is known invalid.
+		rejectedHash, parentHash := blockHash, fcuHeader.ParentHash
 		bad, rejected := errors.AsType[*stagedsync.RejectedBlockError](err)
 		switch {
 		case rejected && bad.Hash != (common.Hash{}):
@@ -921,6 +923,14 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			onRequestedChain, chainErr := e.blockReader.IsCanonical(ctx, tx, bad.Hash, bad.Number)
 			if chainErr == nil && (bad.Number > headNum || !onRequestedChain) {
 				chainErr = fmt.Errorf("updateForkChoice: rejected block %d (%x) is outside the chain ending at %x", bad.Number, bad.Hash, blockHash)
+			}
+			if chainErr == nil && bad.Hash != blockHash {
+				rejectedHash, parentHash = bad.Hash, common.Hash{}
+				var failed *types.Header
+				failed, chainErr = e.blockReader.Header(ctx, tx, bad.Hash, bad.Number)
+				if failed != nil {
+					parentHash = failed.ParentHash
+				}
 			}
 			// A catch-up batch from this forkchoice or an earlier one may have
 			// marked the rejected block canonical on disk.
@@ -944,7 +954,6 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			if err := errors.Join(chainErr, cleanupErr); err != nil {
 				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 			}
-			rejectedBlockHash = bad.Hash
 		case errors.Is(err, rules.ErrInvalidBlock):
 			// A rejection without a block hash gives us no canonical range to trim.
 			var readErr error
@@ -956,10 +965,10 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 		}
 		sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
-			Status:            ExecutionStatusBadBlock,
-			ValidationError:   err.Error(),
-			LatestValidHash:   latestValidHash,
-			RejectedBlockHash: rejectedBlockHash,
+			Status:          ExecutionStatusBadBlock,
+			ValidationError: err.Error(),
+			LatestValidHash: latestValidHash,
+			RejectedHeaders: &RejectedHeaders{Hashes: []common.Hash{rejectedHash}, ParentHash: parentHash},
 		}, stateFlushingInParallel)
 		return nil
 	}

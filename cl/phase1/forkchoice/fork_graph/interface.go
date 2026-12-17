@@ -48,7 +48,7 @@ type ForkGraph interface {
 	ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error)
 	GetHeader(blockRoot common.Hash) (*cltypes.BeaconBlockHeader, bool)
 	GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBlock, bool)
-	RangeRetainedBlocks(yield func(common.Hash, *cltypes.BeaconBlock) bool)
+	RangeRetainedBlocks(visit func(*cltypes.BeaconBlock))
 	HasBlockChildAtOrAfter(blockRoot common.Hash, slot uint64) bool
 	HasBlockEquivocation(slot, proposerIndex uint64, exceptRoot common.Hash) bool
 	// CurrentStateLocked is valid only while the caller holds the fork-choice lock.

@@ -2327,11 +2327,9 @@ func (g *getFinalizedExecutionHashForkGraph) GetBlock(blockRoot common.Hash) (*c
 	return block, block != nil
 }
 
-func (g *getFinalizedExecutionHashForkGraph) RangeRetainedBlocks(yield func(common.Hash, *cltypes.BeaconBlock) bool) {
-	for root, block := range g.blocks {
-		if !yield(root, block.Block) {
-			return
-		}
+func (g *getFinalizedExecutionHashForkGraph) RangeRetainedBlocks(visit func(*cltypes.BeaconBlock)) {
+	for _, block := range g.blocks {
+		visit(block.Block)
 	}
 }
 
@@ -2693,10 +2691,10 @@ func (v *viabilityTree) addForkBoundaryBlock(root, parent common.Hash, slot uint
 		bid := block.Block.Body.SignedExecutionPayloadBid.Message
 		bid.BlockHash, bid.ParentBlockHash = payload.BlockHash, payload.ParentHash
 	}
-	v.store.applyExecutionHashLocked(block.Block, root, version)
 	v.graph.blocks[root] = block
 	v.graph.headers[root] = block.SignedBeaconBlockHeader().Header
 	v.graph.noEnvelope[root] = true
+	v.store.applyExecutionHashLocked(block.Block, root, version)
 	if root != v.justified.Root {
 		v.store.updateChildren(v.graph.headers[parent].Slot, parent, root)
 		v.store.unrealizedJustifications.Store(root, v.justified)
@@ -2722,7 +2720,7 @@ func (v *viabilityTree) addInlinePayload(t *testing.T, root, parentRoot common.H
 	return payload
 }
 
-func TestGloasHeadVerdictValidatesAcrossUntrackedInlinePayload(t *testing.T) {
+func TestGloasHeadVerdictValidatesAcrossForwardSyncedPayload(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		full            bool
@@ -2780,10 +2778,12 @@ func TestGloasHeadVerdictVerifiesEachInlineCopy(t *testing.T) {
 		name            string
 		optimistic      bool
 		newPayloadFirst bool
+		lateCopy        bool
 	}{
 		{name: "both copies from forward sync"},
 		{name: "one optimistic copy", optimistic: true},
 		{name: "newPayload validates the optimistic copy first", optimistic: true, newPayloadFirst: true},
+		{name: "forward sync adds a copy after VALID", lateCopy: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v, validHash := newForkBoundaryTree(t)
@@ -2793,9 +2793,20 @@ func TestGloasHeadVerdictVerifiesEachInlineCopy(t *testing.T) {
 			f.MarkPayloadVerified(justified, validHash)
 			first, second, mismatch := common.Hash{1}, common.Hash{2}, common.Hash{3}
 			payload := v.addInlinePayload(t, first, justified, 63, validHash, false)
+			if tc.lateCopy {
+				require.False(t, f.ApplyGloasHeadVerdict(payload.BlockHash, true, nil))
+				require.True(t, v.graph.acceptedPayloads[first])
+			}
 			other := v.addInlinePayload(t, second, justified, 63, validHash, false)
 			require.Equal(t, payload.BlockHash, other.BlockHash)
 			v.addForkBoundaryBlock(mismatch, justified, 63, &cltypes.Eth1Block{BlockHash: payload.BlockHash, ParentHash: common.Hash{99}})
+			if tc.lateCopy {
+				tip := common.Hash{4}
+				v.addForkBoundaryBlock(tip, second, 65, &cltypes.Eth1Block{ParentHash: payload.BlockHash})
+				head := ForkChoiceNode{Root: tip, PayloadStatus: cltypes.PayloadStatusEmpty}
+				require.Equal(t, payload.BlockHash, f.GetHeadExecutionHash(head))
+				require.False(t, f.IsNodeOptimistic(head), "a new copy cannot undo validation of the execution hash")
+			}
 
 			if tc.optimistic {
 				f.MarkPayloadStatus(first, payload.BlockHash, execution_client.PayloadStatusNotValidated)
@@ -2803,7 +2814,7 @@ func TestGloasHeadVerdictVerifiesEachInlineCopy(t *testing.T) {
 			}
 			if tc.newPayloadFirst {
 				f.MarkPayloadVerified(first, payload.BlockHash)
-				f.validatePayloadAndAncestorsLocked(payload)
+				f.validateOptimisticPayloadChainLocked(payload)
 				require.True(t, v.graph.acceptedPayloads[second], "newPayload must also validate the forward-synced copy")
 			}
 			require.False(t, f.ApplyGloasHeadVerdict(payload.BlockHash, true, nil))
@@ -2814,7 +2825,7 @@ func TestGloasHeadVerdictVerifiesEachInlineCopy(t *testing.T) {
 	}
 }
 
-func TestGloasHeadVerdictExcludesUntrackedInlineBranch(t *testing.T) {
+func TestGloasHeadVerdictExcludesForwardSyncedBranch(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		rejectParent      bool
@@ -2880,6 +2891,7 @@ func TestGloasHeadVerdictRejectsInlineBlockAtPruneBoundary(t *testing.T) {
 	payload := &cltypes.Eth1Block{BlockHash: common.Hash{11}}
 	v.addForkBoundaryBlock(root, v.justified.Root, 63, payload)
 	v.graph.lowestAvailableSlot = 64
+	v.store.pruneOptimisticPayloads()
 
 	require.True(t, v.store.ApplyGloasHeadVerdict(payload.BlockHash, false, execution_client.ErrInvalidEnvelope))
 	require.True(t, v.store.IsBlockInvalid(root))
@@ -2896,6 +2908,12 @@ func TestGloasHeadVerdictKeepsEmptyBlockSharingRejectedInlineHash(t *testing.T) 
 	require.True(t, v.store.ApplyGloasHeadVerdict(payload.BlockHash, false, execution_client.ErrInvalidEnvelope))
 	require.True(t, v.store.IsBlockInvalid(inline))
 	require.False(t, v.store.IsBlockInvalid(envelope))
+
+	lateCopy := common.Hash{4}
+	v.addForkBoundaryBlock(lateCopy, v.justified.Root, 63, payload)
+	require.True(t, v.store.IsBlockInvalid(lateCopy))
+	require.False(t, v.store.IsBlockInvalid(envelope))
+	require.False(t, v.store.IsNodeOptimistic(ForkChoiceNode{Root: envelope, PayloadStatus: cltypes.PayloadStatusFull}))
 }
 
 func TestGloasHeadExcludesInvalidPreGloasBranch(t *testing.T) {

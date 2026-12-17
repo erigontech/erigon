@@ -17,7 +17,6 @@
 package execution_client
 
 import (
-	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -163,15 +162,37 @@ func (cc *ExecutionClientDirect) NewPayload(
 }
 
 func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attr *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, bool, error) {
-	result, err := cc.updateForkChoice(ctx, finalized, safe, head)
+	result, err := cc.chainRW.UpdateForkChoiceResult(ctx, head, safe, finalized)
 	if err != nil {
-		return nil, false, err
+		return nil, false, fmt.Errorf("execution Client RPC failed to retrieve ForkChoiceUpdate response, err: %w", err)
 	}
-	if attr == nil {
-		valid, err := cc.checkHeadUpdate(result)
-		return nil, valid, err
+	switch result.Status {
+	case execmodule.ExecutionStatusInvalidForkchoice:
+		return nil, false, errors.New("forkchoice was invalid")
+	case execmodule.ExecutionStatusBadBlock:
+		return nil, false, cc.forkChoiceRejection(ctx, result)
+	case execmodule.ExecutionStatusReorgTooDeep:
+		return nil, false, errors.New("forkchoice reorg is too deep")
 	}
+
+	// Execution can confirm a canonical block below finality without moving its head.
 	valid := result.Status == execmodule.ExecutionStatusSuccess
+	if attr == nil {
+		if result.Status == execmodule.ExecutionStatusBusy && !result.UpdateInProgress {
+			return nil, false, ErrForkChoiceUpdateBusy
+		}
+		if valid || !cc.EnableFastConfirmation {
+			return nil, valid, nil
+		}
+		switch result.Status {
+		case execmodule.ExecutionStatusBusy:
+			return nil, false, ErrForkChoiceUpdateTimeout
+		case execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:
+			return nil, false, ErrForkChoiceUpdateSyncing
+		default:
+			return nil, false, fmt.Errorf("forkchoice update failed: %s", result.Status)
+		}
+	}
 	// The forkchoice update answers before its commit releases the execution semaphore, so the
 	// build that follows it is usually busy for tens of milliseconds.
 	id, err := retryAssembleBlock(ctx, 30, 10*time.Millisecond, 200*time.Millisecond, func(ctx context.Context) (uint64, error) {
@@ -183,71 +204,26 @@ func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized
 	return encodeDirectPayloadID(id), valid, nil
 }
 
-// The execution layer can confirm a canonical block below the finalized
-// height without moving the current head.
-func (cc *ExecutionClientDirect) checkHeadUpdate(result execmodule.ForkChoiceResult) (bool, error) {
-	if result.Status == execmodule.ExecutionStatusSuccess {
-		return true, nil
-	}
-	if result.Status == execmodule.ExecutionStatusBusy && !result.UpdateInProgress {
-		return false, ErrForkChoiceUpdateBusy
-	}
-	if !cc.EnableFastConfirmation {
-		return false, nil
-	}
-	switch result.Status {
-	case execmodule.ExecutionStatusBusy:
-		return false, ErrForkChoiceUpdateTimeout
-	case execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:
-		return false, ErrForkChoiceUpdateSyncing
-	default:
-		return false, fmt.Errorf("forkchoice update failed: %s", result.Status)
-	}
-}
-
-func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized, safe, head common.Hash) (execmodule.ForkChoiceResult, error) {
-	result, err := cc.chainRW.UpdateForkChoiceResult(ctx, head, safe, finalized)
-	if err != nil {
-		return result, fmt.Errorf("execution Client RPC failed to retrieve ForkChoiceUpdate response, err: %w", err)
-	}
-	switch result.Status {
-	case execmodule.ExecutionStatusInvalidForkchoice:
-		return result, errors.New("forkchoice was invalid")
-	case execmodule.ExecutionStatusBadBlock:
-		latest, err := cc.latestValidForkChoiceHash(ctx, head, result)
-		if err != nil {
-			return result, err
-		}
-		var reason error
-		if result.ValidationError != "" {
-			reason = errors.New(result.ValidationError)
-		}
-		return result, invalidPayloadError(latest, reason)
-	case execmodule.ExecutionStatusReorgTooDeep:
-		return result, errors.New("forkchoice reorg is too deep")
-	}
-	return result, nil
-}
-
-func (cc *ExecutionClientDirect) latestValidForkChoiceHash(ctx context.Context, head common.Hash, result execmodule.ForkChoiceResult) (*common.Hash, error) {
-	var parent common.Hash
+func (cc *ExecutionClientDirect) forkChoiceRejection(ctx context.Context, result execmodule.ForkChoiceResult) error {
+	var latest *common.Hash
 	if rejected := result.RejectedHeaders; rejected != nil {
-		// Header cleanup can finish before Caplin receives the verdict.
-		parent = rejected.ParentHash
-	} else {
-		rejectedHash := cmp.Or(result.RejectedBlockHash, head)
-		header, err := cc.chainRW.HeaderByHash(ctx, rejectedHash)
-		if err != nil || header == nil || header.ParentHash == (common.Hash{}) {
-			return nil, err
+		// A recovery checkpoint confirms the rejected block's parent only if
+		// their hashes match. Otherwise execution may have validated it since.
+		var err error
+		if result.LatestValidHash == rejected.ParentHash {
+			latest, err = cc.chainRW.LatestValidHash(ctx, rejected.ParentHash)
+		} else {
+			latest, err = cc.chainRW.KnownValidHash(ctx, rejected.ParentHash)
 		}
-		parent = header.ParentHash
+		if err != nil {
+			return err
+		}
 	}
-	// A recovery checkpoint can be older or on another branch. Report the rejected block's
-	// parent only if the checkpoint matches it or execution has validated it separately.
-	if parent == result.LatestValidHash {
-		return cc.chainRW.LatestValidHash(ctx, parent)
+	var reason error
+	if result.ValidationError != "" {
+		reason = errors.New(result.ValidationError)
 	}
-	return cc.chainRW.KnownValidHash(ctx, parent)
+	return invalidPayloadError(latest, reason)
 }
 
 func (cc *ExecutionClientDirect) StartPayloadBuild(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes) ([]byte, error) {

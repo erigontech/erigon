@@ -51,10 +51,6 @@ func (s *payloadBuildModuleStub) GetForkChoice(context.Context) (execmodule.Fork
 	return s.forkChoice, nil
 }
 
-func (s *payloadBuildModuleStub) GetHeader(context.Context, *common.Hash, *uint64) (*types.Header, error) {
-	return nil, nil
-}
-
 func (s *payloadBuildModuleStub) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash, ...func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
 	s.forkChoiceCalls++
 	return s.forkChoiceResult, nil
@@ -320,16 +316,13 @@ func TestDirectNewPayloadReportsAnEndedContextAsNoVerdict(t *testing.T) {
 
 type rejectedHeadModule struct {
 	payloadBuildModuleStub
-	head, parent *types.Header
-	parentValid  bool
-	lookupErr    error
+	parent      *types.Header
+	parentValid bool
+	lookupErr   error
 }
 
 func (m *rejectedHeadModule) GetHeader(_ context.Context, hash *common.Hash, _ *uint64) (*types.Header, error) {
-	switch *hash {
-	case m.head.Hash():
-		return m.head, nil
-	case m.parent.Hash():
+	if *hash == m.parent.Hash() {
 		return m.parent, m.lookupErr
 	}
 	return nil, nil
@@ -374,11 +367,11 @@ func TestDirectGloasForkChoiceUpdateHeadCarriesInvalidVerdict(t *testing.T) {
 		{name: "invalid forkchoice state", status: execmodule.ExecutionStatusInvalidForkchoice, checkpoint: parentHash, parentValid: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := &rejectedHeadModule{head: &types.Header{ParentHash: parentHash}, parent: parent, parentValid: tc.parentValid, lookupErr: tc.lookupErr}
+			m := &rejectedHeadModule{parent: parent, parentValid: tc.parentValid, lookupErr: tc.lookupErr}
 			m.forkChoiceResult = execmodule.ForkChoiceResult{Status: tc.status, LatestValidHash: tc.checkpoint, ValidationError: tc.reason}
-			headHash := m.head.Hash()
+			headHash := (&types.Header{ParentHash: parentHash}).Hash()
+			m.forkChoiceResult.RejectedHeaders = &execmodule.RejectedHeaders{Hashes: []common.Hash{headHash}, ParentHash: parentHash}
 			if tc.rejectedAncestor {
-				m.forkChoiceResult.RejectedBlockHash = headHash
 				headHash = (&types.Header{ParentHash: headHash}).Hash()
 			}
 			client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, m, time.Second), nil)

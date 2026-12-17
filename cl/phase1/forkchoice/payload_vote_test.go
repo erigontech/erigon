@@ -83,19 +83,6 @@ func (g payloadVoteForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconB
 	return g.ForkGraph.GetBlock(root)
 }
 
-func (g payloadVoteForkGraph) RangeRetainedBlocks(yield func(common.Hash, *cltypes.BeaconBlock) bool) {
-	if g.ForkGraph != nil {
-		g.ForkGraph.RangeRetainedBlocks(yield)
-	}
-}
-
-func (g payloadVoteForkGraph) LowestAvailableSlot() uint64 {
-	if g.ForkGraph != nil {
-		return g.ForkGraph.LowestAvailableSlot()
-	}
-	return 0
-}
-
 func (g payloadVoteForkGraph) IsBlockRetained(common.Hash) bool {
 	return g.retained == nil || *g.retained
 }
@@ -1276,11 +1263,9 @@ func (g optimisticTestGraph) Prune(slot uint64) error {
 	return nil
 }
 
-func (g optimisticTestGraph) RangeRetainedBlocks(yield func(common.Hash, *cltypes.BeaconBlock) bool) {
-	for root, block := range g.blocks {
-		if !yield(root, block.Block) {
-			return
-		}
+func (g optimisticTestGraph) RangeRetainedBlocks(visit func(*cltypes.BeaconBlock)) {
+	for _, block := range g.blocks {
+		visit(block.Block)
 	}
 }
 

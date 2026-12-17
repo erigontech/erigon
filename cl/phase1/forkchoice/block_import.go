@@ -103,8 +103,11 @@ func preparePostState(postState *state.CachingBeaconState, block *cltypes.Beacon
 
 // applyExecutionHashLocked records the execution head for a block from its payload or, in Gloas, its bid.
 func (f *ForkChoiceStore) applyExecutionHashLocked(block *cltypes.BeaconBlock, blockRoot common.Hash, blockVersion clparams.StateVersion) {
-	if block.Body.ExecutionPayload != nil {
-		f.eth2Roots.Add(blockRoot, block.Body.ExecutionPayload.BlockHash)
+	if payload := block.Body.ExecutionPayload; payload != nil {
+		f.eth2Roots.Add(blockRoot, payload.BlockHash)
+		if block.Version() >= clparams.BellatrixVersion && payload.BlockHash != (common.Hash{}) {
+			f.trackInlinePayloadLocked(blockRoot, payload)
+		}
 	} else if blockVersion >= clparams.GloasVersion {
 		// Until the envelope arrives the head is the bid's parent hash.
 		if bid := block.Body.SignedExecutionPayloadBid; bid != nil && bid.Message != nil {
