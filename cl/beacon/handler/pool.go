@@ -518,18 +518,22 @@ func (a *ApiHandler) PostEthV1BeaconPoolProposerSlashings(w http.ResponseWriter,
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
-	err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, &req)
+	slashing := &req
+	err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, slashing)
 	if errors.Is(err, services.ErrIgnore) {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	if err != nil {
+		pooled, ok := a.operationsPool.ProposerSlashingsPool.Get(pool.ComputeKeyForProposerSlashing(slashing))
+		if !ok {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		slashing = pooled
+	} else if err != nil {
 		poolSubmissionError(err).WriteTo(w)
 		return
 	}
 	// Broadcast to gossip
 	if a.sentinel != nil {
-		encodedSSZ, err := req.EncodeSSZ(nil)
+		encodedSSZ, err := slashing.EncodeSSZ(nil)
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
@@ -831,7 +835,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolSyncCommittees(w http.ResponseWriter, r 
 	w.WriteHeader(http.StatusOK)
 }
 
-// PostEthV1ValidatorContributionsAndProofs is a handler for POST /eth/v1/validator/contributions_and_proofs.
+// PostEthV1ValidatorContributionsAndProofs is a handler for POST /eth/v1/validator/contribution_and_proofs.
 // it receives a list of signed contributions and proofs and adds them to the sync committee pool.
 func (a *ApiHandler) PostEthV1ValidatorContributionsAndProofs(w http.ResponseWriter, r *http.Request) {
 	contributionBytes := contributionAndProofJSONBytes + 2*uint64(a.beaconChainCfg.SyncCommitteeAggregationBitsSize())
