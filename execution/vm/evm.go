@@ -354,6 +354,9 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 	}
 
 	depth := evm.depth
+	if depth == 0 {
+		evm.txOutput = evm.intraBlockState.TxOutputBuffer()
+	}
 	gasRemaining = gas
 	inputTotal := gas.Total()
 	var (
@@ -497,9 +500,6 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 	tracer := evm.Config().Tracer
 	gasTracing := evm.callTracingEnabled()
 	defer func() {
-		if depth == 0 {
-			evm.txOutput = nil
-		}
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
 		if gasTracing {
 			evm.captureEnd(depth, CALLCODE, caller, addr, gasRemaining, gasUsed, ret, err)
@@ -569,9 +569,6 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 	tracer := evm.Config().Tracer
 	gasTracing := evm.callTracingEnabled()
 	defer func() {
-		if depth == 0 {
-			evm.txOutput = nil
-		}
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
 		if gasTracing {
 			evm.captureEnd(depth, DELEGATECALL, caller, addr, gasRemaining, gasUsed, ret, err)
@@ -631,9 +628,6 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	tracer := evm.Config().Tracer
 	gasTracing := evm.callTracingEnabled()
 	defer func() {
-		if depth == 0 {
-			evm.txOutput = nil
-		}
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
 		if gasTracing {
 			evm.captureEnd(depth, STATICCALL, caller, addr, gasRemaining, gasUsed, ret, err)
@@ -796,6 +790,9 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	}
 
 	depth := evm.depth
+	if depth == 0 {
+		evm.txOutput = evm.intraBlockState.TxOutputBuffer()
+	}
 	inputTotal := gas.Total()
 	tracer := evm.Config().Tracer
 	gasTracing := evm.callTracingEnabled()
@@ -1053,9 +1050,6 @@ func (evm *EVM) callTraceDepth(depth int) int {
 }
 
 func (evm *EVM) enterFrame(traced bool, depth int, typ OpCode, from, to accounts.Address, precompile bool, input []byte, startGas mdgas.MdGas, value uint256.Int, code []byte) {
-	if depth == 0 {
-		evm.txOutput = evm.intraBlockState.TxOutputBuffer()
-	}
 	evm.TraceFrame(from, to)
 	if traced {
 		evm.captureBegin(depth, typ, from, to, precompile, input, startGas, value, code)
