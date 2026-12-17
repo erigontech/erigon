@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -1119,6 +1120,24 @@ func TestAntiquateSearchPastEmptyRange(t *testing.T) {
 	rows := localRangeBodies(t, a)
 	require.NoError(t, a.antiquate())
 	requireLocalRanges(t, a, 30_000, 40_000, rows)
+}
+
+func TestAntiquateSearchStartsAtFirstRetainedBody(t *testing.T) {
+	a := localRangeNode(t, false, localRangeSlots(1_000, 52_000, 500), common.Hash{1}, 70_000)
+	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		_, _, err := beacon_indicies.PruneBlocksLimit(tx, 0, 30_000, snaptype.CaplinMergeLimit)
+		return err
+	}))
+	rows := localRangeBodies(t, a)
+	var logs bytes.Buffer
+	a.logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
+	require.NoError(t, a.antiquate())
+	for _, m := range regexp.MustCompile(`Dumping beacon blocks.* from=(\d+)`).FindAllStringSubmatch(logs.String(), -1) {
+		from, err := strconv.ParseUint(m[1], 10, 64)
+		require.NoError(t, err)
+		require.GreaterOrEqualf(t, from, uint64(30_000), "dump attempted below the first retained body")
+	}
+	requireLocalRanges(t, a, 30_000, 50_000, rows)
 }
 
 func TestAntiquateEmptyExtensionWithKnownSuccessor(t *testing.T) {

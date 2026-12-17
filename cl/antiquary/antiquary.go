@@ -18,6 +18,7 @@ package antiquary
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -459,8 +460,16 @@ func (s *Antiquary) antiquate() error {
 			if err != nil {
 				return err
 			}
+			body, err := kv.FirstKey(roTx, kv.BeaconBlocks)
+			if err != nil {
+				return err
+			}
 			if key != nil {
-				from = (base_encoding.Decode64FromBytes4(key) + snaptype.CaplinMergeLimit - 1) / snaptype.CaplinMergeLimit * snaptype.CaplinMergeLimit
+				first := base_encoding.Decode64FromBytes4(key)
+				if body != nil {
+					first = max(first, binary.BigEndian.Uint64(body))
+				}
+				from = (first + snaptype.CaplinMergeLimit - 1) / snaptype.CaplinMergeLimit * snaptype.CaplinMergeLimit
 			}
 		}
 		// read the finalized head
