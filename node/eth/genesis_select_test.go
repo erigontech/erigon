@@ -386,6 +386,7 @@ func DiskConfigForTest(dirs datadir.Dirs) *ethconfig.Config {
 	cfg.KeepStoredChainConfig = true
 	cfg.Snapshot.NoDownloader = true
 	cfg.InternalCL = false
+	cfg.WarmupKzgCtxOnInit = false
 	cfg.Snapshot.ChainName = "mainnet"
 	cfg.StateCacheBudget = datasize.MB
 	return &cfg
