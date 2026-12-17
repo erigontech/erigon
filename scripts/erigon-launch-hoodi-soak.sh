@@ -23,6 +23,9 @@
 #   Both publishers and this consumer root at the same identity, set by
 #   SNAPSHOT_TRUST_ROOTS (default "dev"), so no per-publisher pinning
 #   is wired here.
+#
+#   BOOTSTRAP_FROM_PREVERIFIED (true|false) overrides the per-leg default
+#   above, independently of which publishers are wired.
 
 set -u
 
@@ -90,9 +93,15 @@ EXTRA_ARGS+=(--snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-dev}")
 EXTRA_ARGS+=(--snapshot.quorum="${SNAPSHOT_QUORUM:-1}")
 # Leg M: manifest MUST come from the publisher; preverified is disabled
 # so any failure to reach the publisher surfaces as a hang, not silent
-# degradation to preverified.
-if [[ -n "${PUBLISHER_ENR:-}" ]]; then
-  EXTRA_ARGS+=(--snap.bootstrap-from-preverified=false)
+# degradation to preverified. BOOTSTRAP_FROM_PREVERIFIED overrides that
+# for either leg, which is how a restart is made to start from the
+# manifest the node already holds rather than from preverified again.
+BOOTSTRAP_SOURCE="${BOOTSTRAP_FROM_PREVERIFIED:-}"
+if [[ -z "$BOOTSTRAP_SOURCE" && -n "${PUBLISHER_ENR:-}" ]]; then
+  BOOTSTRAP_SOURCE=false
+fi
+if [[ -n "$BOOTSTRAP_SOURCE" ]]; then
+  EXTRA_ARGS+=(--snap.bootstrap-from-preverified="$BOOTSTRAP_SOURCE")
 fi
 
 # Unset, every node in the swarm takes the chain default, which is what ships.

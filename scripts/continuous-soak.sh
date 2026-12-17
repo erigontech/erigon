@@ -235,6 +235,12 @@ preserve_consumer_logs() {
   if [[ -f "$CONSUMER_STDERR_LOG" ]]; then
     gzip -c "$CONSUMER_STDERR_LOG" >"$out/consumer-stderr.log.gz" || true
   fi
+  # The restart phases move each start's capture aside, so the first
+  # start's is no longer the live one.
+  for f in "$CONSUMER_STDERR_LOG".*; do
+    [[ -e "$f" ]] || continue
+    gzip -c "$f" >"$out/consumer-$(basename "$f").gz" || true
+  done
   preserve_consumer_file_listing "$out"
 }
 

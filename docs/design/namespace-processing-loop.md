@@ -439,29 +439,59 @@ replay from here?** There is no bootstrap-specific recovery path, for the same
 reason there is no unwind-specific one.
 
 Replaying reads the state history, not only the blocks. The frontier is a step
-boundary and a block is far shorter than a step, so the block the frontier lands
-in always begins in the step immediately below it, and the history of that one
-step is the whole requirement. It is derivable from the offer alone — no head,
-no bodies, no local state — so a node choosing what to fetch can name it before
-it holds anything.
+boundary and a block is far shorter than a step, so the block the frontier
+lands in always begins in the step immediately below it, and the history of
+that one step is the whole requirement — accounts, storage and code. It is
+derivable from the file names alone: no head, no bodies, no local state, no
+execution progress.
 
-A resume therefore puts that range in the plan like any other range the node
-does not hold. What differs between the two starts is only the conditions: at a
-start the step is in the archive and the plan fetches it, while after an unwind
-that found nothing able to supply it the plan faults and §6 applies.
+### A file set is startable or it is not
 
-This is not an exception to the retention frontier. A span is fetched when it
-**reaches above** the frontier rather than when it starts above it, so the
-frontier of a node that resumes sits one step below the state it resumes at,
-and the file straddling it is fetched by the ordinary rule. Placing that
-frontier at the state frontier instead is the defect: it is the level's first
-record read as the level.
+That makes it a completeness property of a **file set**, in the same category
+as a block segment missing one member of its triple. For the step its values
+end in, that step's state history must be readable; a set that fails this
+cannot be started from at all, whatever else it holds. `Storage.Startability`
+states the rule.
 
-What a node keeps is consequently not a second policy. A download filter that
-decides for itself which history a prune mode wants places that frontier
-itself, gets it one step high, and refuses the step the resume reads — a
-refusal that saves one step of history and costs the whole node, since a node
-that cannot replay its first block cannot start at all.
+One predicate reads three sets, because a manifest, a selection from it and a
+node's own holdings are all file lists:
+
+* what a supplier **advertises** — advertising values at a frontier whose step
+  history is withheld advertises a set nobody can start from;
+* what a consumer **selects** out of it — a narrowing may be cheap and may not
+  be unstartable;
+* what a node **holds** — a set that fails the predicate names a repair, not a
+  start to attempt.
+
+Only the third is measured against the node's own frontier, and that is the
+distinction a narrowing keyed on the advertised frontier loses: the two agree
+only on a datadir that holds nothing.
+
+Stating the requirement as a quantity of history cannot work, however the
+quantity is chosen. One step of the right history starts; a window four times
+as deep that stops one step short does not. Nor is the step an exception carved
+out of retention: it is constitutive of the set while that frontier stands, and
+reclaimable the moment the frontier moves, so when to release it is readable
+from the file set. A node still holding it afterwards holds a reclaimable file
+rather than obeying a second policy.
+
+### The three starts
+
+A start differs in which manifest assembled the set, and in whether the
+database still answers. Three cases exhaust it:
+
+| Start | Manifest | Files | Database |
+|---|---|---|---|
+| first | advertised | none | none |
+| restart | the node's own | held | answers |
+| after the database is removed | the node's own | held | none |
+
+The first two differ in who assembled the set; the last two differ in whether
+the database answers, and only the last puts the startability question to the
+node's own files. A first start fetches a set a supplier assembled, so it is
+startable whenever the supplier is. A start after the database is removed has
+only what the node narrowed for itself, which is why that case is the one worth
+testing and the one a narrowing keyed on someone else's frontier gets wrong.
 
 ## 6. Optional data that cannot be reproduced
 

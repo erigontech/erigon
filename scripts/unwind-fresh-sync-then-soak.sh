@@ -17,6 +17,9 @@
 #   2. Launch erigon (uses the standard launcher).
 #   3. Wait for sync to live tip — head growth must slow to
 #      ~chain-tip cadence (delta < 5 over a 30-second poll).
+#   3a. Restart from the manifest the node holds, preverified disabled.
+#   3b. The same restart with chaindata removed, so the node's own files
+#       alone decide where execution resumes.
 #   4. Run the standard 3-scenario soak with the configured depths.
 #
 # Designed to be a one-shot CI-equivalent — exit non-zero on any failure
@@ -104,6 +107,104 @@ eth_block_number() {
         "$RPC" | jq -r '.result // "null"'
 }
 hex_to_dec() { printf '%d\n' "$1"; }
+
+# Bounds for the Phase 3a/3b restarts. A restart with the database intact
+# returns at once; one without it re-executes from the files frontier.
+RECOVERY_DEADLINE_SEC="${RECOVERY_DEADLINE_SEC:-3600}"
+RECOVERY_STAGNATION_POLL_LIMIT="${RECOVERY_STAGNATION_POLL_LIMIT:-20}"
+
+# The launcher truncates its stdout capture, so a restart moves the
+# previous start's copy aside. Erigon's own rotating log under
+# $DATADIR/logs survives a restart and is untouched.
+rotate_launch_log() {
+    local tag="$1"
+    [[ -f "$LOG" ]] && mv "$LOG" "$LOG.$tag"
+    return 0
+}
+
+# wait_for_rpc_down <deadline-sec> — the old process must have released
+# the RPC port before the next one binds it.
+wait_for_rpc_down() {
+    local end=$(( $(date +%s) + $1 )) r
+    while [[ $(date +%s) -lt $end ]]; do
+        r=$(eth_block_number)
+        if [[ "$r" == "null" || -z "$r" ]]; then
+            return 0
+        fi
+        sleep 5
+    done
+    echo "FAIL: previous erigon still answering RPC after ${1}s"
+    exit 1
+}
+
+# relaunch_consumer <bootstrap-source> — bring the node back up through
+# the same launcher. "false" leaves the node's own files and manifest as
+# the only source, so preverified cannot stand in for them.
+relaunch_consumer() {
+    local bootstrap="$1"
+    # shellcheck disable=SC2086
+    DATADIR="$DATADIR" LOG="$LOG" BOOTSTRAP_FROM_PREVERIFIED="$bootstrap" \
+        nohup $LAUNCH_CMD </dev/null >/dev/null 2>&1 &
+    ELPID=$!
+    echo "  relaunched pid=$ELPID (bootstrap-from-preverified=$bootstrap)"
+}
+
+# wait_for_recovery <label> <floor-head> <deadline-sec> — a restarted node
+# has recovered when it answers again and has executed back to where it
+# stopped. The exit check is the point: a node that cannot replay the
+# block its files end in refuses to start rather than stalling.
+wait_for_recovery() {
+    local label="$1" floor="$2" deadline_sec="$3"
+    local end=$(( $(date +%s) + deadline_sec ))
+    local h_hex head last=-1 stagnant=0
+    while [[ $(date +%s) -lt $end ]]; do
+        if ! liveness_node_alive "$ELPID"; then
+            echo "FAIL: erigon (pid $ELPID) exited during $label — see $LOG"
+            exit 1
+        fi
+        h_hex=$(eth_block_number)
+        if [[ "$h_hex" == "null" || -z "$h_hex" ]]; then
+            sleep 5
+            continue
+        fi
+        head=$(hex_to_dec "$h_hex")
+        if [[ $head -ge $floor ]]; then
+            echo "  $label recovered: head=$head floor=$floor"
+            return 0
+        fi
+        if [[ $head -eq $last ]]; then
+            stagnant=$((stagnant + 1))
+        else
+            stagnant=0
+        fi
+        last=$head
+        echo "  $(date -u +%H:%M:%S) $label head=$head floor=$floor stagnation=$stagnant/$RECOVERY_STAGNATION_POLL_LIMIT"
+        if [[ $stagnant -ge $RECOVERY_STAGNATION_POLL_LIMIT ]]; then
+            echo "FAIL: $label stagnated at head=$head (floor=$floor)"
+            exit 1
+        fi
+        sleep 30
+    done
+    echo "FAIL: $label did not reach head=$floor within ${deadline_sec}s (last head=${head:-none})"
+    exit 1
+}
+
+# restart_from_local_manifest <label> <log-tag> [--drop-chaindata]
+restart_from_local_manifest() {
+    local label="$1" tag="$2" drop="${3:-}"
+    local floor
+    floor=$(hex_to_dec "$(eth_block_number)")
+    echo "  head before restart: $floor"
+    cleanup_erigon
+    wait_for_rpc_down 60
+    if [[ "$drop" == "--drop-chaindata" ]]; then
+        rm -rf "$DATADIR/chaindata"
+        echo "  removed $DATADIR/chaindata"
+    fi
+    rotate_launch_log "$tag"
+    relaunch_consumer false
+    wait_for_recovery "$label" "$floor" "$RECOVERY_DEADLINE_SEC"
+}
 
 # force_perstep_commitment_rebuild <target_block>
 # A bootstrap whose commitment files all arrive merged has no per-step
@@ -422,6 +523,20 @@ if [[ $(date +%s) -ge $sync_end ]]; then
     echo "FAIL: sync did not reach live tip within hard deadline ${SYNC_HARD_DEADLINE_SEC}s (last head=$head, stagnation=${LIVENESS_STAGNANT}/${stagnation_limit:-$SYNC_STAGNATION_POLL_LIMIT})"
     exit 1
 fi
+
+# Phase 3a / 3b: a start is a resume. The set a node assembled for itself
+# is not the set a supplier advertised, so both restarts run with
+# preverified disabled and the node's own manifest as the only source.
+# Dropping chaindata puts the question to the files alone: execution then
+# resumes inside the block the values frontier lands in, and that block's
+# prefix is replayable only if the history of the step below the frontier
+# is held — the rule in Storage.Startability. A set that fails it does not
+# stall, it refuses to start.
+stage "Phase 3a: restart from the local manifest (preverified disabled)"
+restart_from_local_manifest "restart from local manifest" "start1"
+
+stage "Phase 3b: restart from the local manifest with chaindata removed"
+restart_from_local_manifest "restart without chaindata" "start2" --drop-chaindata
 
 # Phase 3.5: compute DEPTHS from live file layout via `integration
 # regime-depths`. Requires all 4 regimes to be reachable — a per-step
