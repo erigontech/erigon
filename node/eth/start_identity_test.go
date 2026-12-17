@@ -312,7 +312,7 @@ func startBackend(t *testing.T, cfg *ethconfig.Config, dl *downloadercfg.Cfg) (*
 	return backend, nil
 }
 
-type diskStarter struct {
+type runner struct {
 	name  string
 	start func(*testing.T, *ethconfig.Config, *downloadercfg.Cfg) (kv.RoDB, error)
 }
@@ -357,7 +357,7 @@ func omitGenesisName(t *testing.T, file string) {
 
 func TestEmptyDatadirWritesDefaultGenesis(t *testing.T) {
 	for _, emptyDB := range []bool{false, true} {
-		for _, runner := range diskStarters {
+		for _, runner := range runners {
 			isolatedStart(t, fmt.Sprint(emptyDB)+"_"+runner.name, func(t *testing.T) {
 				dirs := datadir.New(t.TempDir())
 				if emptyDB {
@@ -465,7 +465,7 @@ func recordStartSources(t *testing.T) *startSources {
 	return s
 }
 
-var diskStarters = []diskStarter{{"node", startFromDisk}, {"harness", startWithHarnessOptions}}
+var runners = []runner{{"node", startFromDisk}, {"harness", startWithHarnessOptions}}
 
 func localStartNetworking(t *testing.T, cfg *ethconfig.Config, dl *downloadercfg.Cfg) {
 	t.Helper()
@@ -496,7 +496,7 @@ func (s *startSources) expectNoRequests(t *testing.T) {
 	})
 }
 
-func startWithSources(t *testing.T, runner diskStarter, g *types.Genesis, stored bool, effective, networkFlag string, custom bool) {
+func startWithSources(t *testing.T, runner runner, g *types.Genesis, stored bool, effective, networkFlag string, custom bool) {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())
 	sources := recordStartSources(t)
@@ -818,7 +818,7 @@ func TestChainAndGenesisFlagsAreMutuallyExclusive(t *testing.T) {
 }
 
 func TestCustomRestartDisablesPublicSources(t *testing.T) {
-	for _, runner := range diskStarters {
+	for _, runner := range runners {
 		for i, flag := range []string{"", "1"} {
 			isolatedStart(t, runner.name+"_custom_"+flag, func(t *testing.T) {
 				startWithSources(t, runner, eth.PrivateGenesisForTest("mainnet", uint64(130+i)), true, "mainnet", flag, true)
@@ -831,7 +831,7 @@ func TestCustomRestartDisablesPublicSources(t *testing.T) {
 }
 
 func TestCustomFirstStartDisablesPublicSources(t *testing.T) {
-	for _, runner := range diskStarters {
+	for _, runner := range runners {
 		for i, s := range []chainspec.Spec{chainspec.Mainnet, chainspec.Sepolia} {
 			isolatedStart(t, runner.name+"_"+s.Name+"_custom", func(t *testing.T) {
 				startWithSources(t, runner, eth.PrivateGenesisForTest(s.Name, uint64(170+i)), false, s.Name, "", true)
@@ -1132,6 +1132,7 @@ func serveWithEmbeddedCaplin(t *testing.T, ctx context.Context, chainName string
 	eth.SeedIdentityForTest(t, cfg.Dirs, spec.Genesis(), 0)
 	cfg.Snapshot.ChainName = chainName
 	cfg.InternalCL = true
+	cfg.WarmupKzgCtxOnInit = false
 	cfg.CaplinConfig.BootstrapNodes = loopbackBootnodes(t)
 	cfg.CaplinConfig.StaticPeers = []string{}
 	key, err := crypto.GenerateKey()

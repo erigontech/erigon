@@ -1508,11 +1508,12 @@ func SetP2PConfig(ctx *cli.Command, cfg *p2p.Config, nodeName, datadir string, l
 	setNodeKey(ctx, cfg, datadir)
 	setNAT(ctx, cfg)
 	setListenAddress(ctx, cfg)
+	bootnodes := nodesFromFlag(ctx, BootnodesFlag.Name)
 	if cfg.BootstrapNodes == nil {
-		cfg.BootstrapNodes = nodesFromFlag(ctx, BootnodesFlag.Name)
+		cfg.BootstrapNodes = bootnodes
 	}
 	if cfg.BootstrapNodesV5 == nil {
-		cfg.BootstrapNodesV5 = nodesFromFlag(ctx, BootnodesFlag.Name)
+		cfg.BootstrapNodesV5 = bootnodes
 	}
 	cfg.StaticNodes = nodesFromFlag(ctx, StaticPeersFlag.Name)
 	cfg.TrustedNodes = append(cfg.TrustedNodes, nodesFromFlag(ctx, TrustedPeersFlag.Name)...)
