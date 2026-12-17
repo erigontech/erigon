@@ -210,6 +210,10 @@ func TestVRFVerify(t *testing.T) {
 	require.Error(t, VRFVerify(root, 2, proof[:len(proof)-1]))
 	require.Error(t, VRFVerify(root, 2, append(proof[:], 0)))
 
+	otherRoot := root
+	otherRoot[0] ^= 1
+	require.Error(t, VRFVerify(otherRoot, 2, proof[:]))
+
 	tampered := slices.Clone(proof[:])
 	tampered[len(tampered)-1] ^= 1
 	require.Error(t, VRFVerify(root, 2, tampered))
@@ -257,6 +261,11 @@ func TestAggregateVerify(t *testing.T) {
 	differentClaims[0].Message[0]++
 	require.Error(t, AggregateVerify(differentClaims, proof))
 
+	t.Run("changed public key", func(t *testing.T) {
+		changed := slices.Clone(claims)
+		changed[0].PublicKey[0] ^= 1
+		require.Error(t, AggregateVerify(changed, proof))
+	})
 	t.Run("repeated claim counts once", func(t *testing.T) {
 		repeatedClaims := slices.Concat(claims, claims[:1])
 		require.NoError(t, AggregateVerify(repeatedClaims, proof))
@@ -275,6 +284,12 @@ func TestAggregateVerify(t *testing.T) {
 	overSize := make([]byte, 1048576+1)
 	err = AggregateVerify(claims, overSize)
 	require.ErrorContains(t, err, "aggregate proof length")
+
+	t.Run("proof at the size limit", func(t *testing.T) {
+		err := AggregateVerify(claims, make([]byte, MaxSTARKProofSize))
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "aggregate proof length")
+	})
 
 	t.Run("no claims and empty proof", func(t *testing.T) {
 		require.NoError(t, AggregateVerify(nil, nil))
