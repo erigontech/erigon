@@ -846,7 +846,7 @@ var (
 	}
 	SnapBootstrapFromPreverifiedFlag = cli.BoolFlag{
 		Name:  "snap.bootstrap-from-preverified",
-		Usage: "Use preverified.toml as the initial download set AND seed it into the published chain.toml. Default true — every consumer / publisher has a working initial-manifest source out of the box. Set to false only to test pure peer-manifest mode where the swarm must supply the initial chain.toml.",
+		Usage: "Make this node a root publisher, for which preverified.toml is authoritative: for a name it covers its hash wins over any discovered manifest, anything it does not cover is handled locally, and the node publishes preverified ∪ local-files. Recorded in the datadir at creation and fixed for its life, because retracting it would withdraw names this node has been advertising. Default true. Set to false only to test pure peer-manifest mode, where discovery replaces preverified instead of merging onto it.",
 		Value: true,
 	}
 	SnapBlockAlignedBoundariesFlag = cli.BoolFlag{

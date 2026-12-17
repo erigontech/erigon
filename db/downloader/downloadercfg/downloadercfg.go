@@ -127,16 +127,15 @@ type Cfg struct {
 	// ourselves.
 	ManualDataVerification bool
 
-	// BootstrapFromPreverified marks this node as a bootstrap publisher.
-	// When true, ApplyDiscoveredChainToml uses preverified.toml as the
-	// merge base and the downloader publishes preverified ∪ local-files
-	// in its chain.toml. When false (default), V2 discovery REPLACES
-	// preverified — the published chain.toml contains only local files
-	// and the discovery merge base is empty.
+	// BootstrapFromPreverified marks this node a root publisher, which it
+	// stays for the life of its datadir. When true, preverified.toml is
+	// authoritative: ApplyDiscoveredChainToml merges onto it rather than
+	// over it, and the downloader publishes preverified ∪ local-files.
+	// When false (default), V2 discovery REPLACES preverified — the merge
+	// base is empty and the published chain.toml holds only local files.
 	//
 	// See docs/plans/20260502-app-integration-completion.md §5b for the
-	// architectural rule. Set on bootstrap publishers (initial chain
-	// rollout / recovery); leave default for regular V2 nodes.
+	// architectural rule.
 	BootstrapFromPreverified bool
 
 	// SwarmAuth records that this node runs a closed swarm, so parts of the

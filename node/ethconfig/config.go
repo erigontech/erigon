@@ -200,16 +200,18 @@ type BlocksFreezing struct {
 	// across multiple releases.
 	LifecycleDrivenByStorage bool
 
-	// BootstrapFromPreverified opts a node into using preverified.toml
-	// as its initial download set + the seed of its published
-	// chain.toml. Default false — V2 nodes use peer-discovered
-	// chain.toml exclusively.
+	// BootstrapFromPreverified makes this node a root publisher, for
+	// which preverified.toml is authoritative: for a name it covers its
+	// hash is the truth and a discovered manifest cannot override it,
+	// and anything it does not cover — on disk or in a manifest — is
+	// handled locally. The node publishes preverified ∪ local-files, and
+	// subsequent V2 nodes inherit that view.
 	//
-	// Operators set this on the initial publisher for a chain rollout
-	// or for recovery scenarios. Once running, the bootstrap publishes
-	// chain.toml = preverified ∪ local-files via P2P; subsequent V2
-	// nodes inherit that view. preverified is invisible to non-bootstrap
-	// V2 nodes.
+	// The role is permanent, recorded in the datadir at creation, and a
+	// start that changes it is refused: dropping it would withdraw names
+	// this node has been advertising. It is a claim about which hashes
+	// win and what gets published, not about how the node starts — a
+	// start is the same for every node.
 	//
 	// See docs/plans/20260502-app-integration-completion.md §5b for the
 	// behaviour matrix. Active only when P2PManifest is true.
