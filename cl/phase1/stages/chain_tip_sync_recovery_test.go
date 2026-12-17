@@ -2064,7 +2064,7 @@ func TestChainTipAncestorLookupAsksNothingWhenTheWindowIsEmpty(t *testing.T) {
 func TestChainTipAncestorLookupRequestsSmallerRangesAtPQ(t *testing.T) {
 	f := newAncestorLookupFixture(t)
 	orphan, _ := f.child(f.parent, 200)
-	f.cfg.beaconCfg.GloasForkEpoch, f.cfg.beaconCfg.PQForkEpoch = 0, 0
+	f.cfg.beaconCfg.GloasForkEpoch, f.cfg.beaconCfg.HezeForkEpoch, f.cfg.beaconCfg.PQForkEpoch = 0, 0, 0
 
 	_, err := fetchLinkedAncestors(t.Context(), f.cfg, ancestorPeer, orphan, 136)
 

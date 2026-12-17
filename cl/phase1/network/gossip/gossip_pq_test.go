@@ -32,7 +32,7 @@ func newPQTestGossipManager(t *testing.T, pqForkEpoch uint64, digest common.Byte
 	ctrl := gomock.NewController(t)
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.PQForkEpoch = 0, 0, 0, pqForkEpoch
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0, pqForkEpoch
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().CurrentForkDigest().Return(digest, nil).AnyTimes()
 	clock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()

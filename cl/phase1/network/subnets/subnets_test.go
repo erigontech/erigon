@@ -72,7 +72,7 @@ func TestComputeSubscribedSubnetsPQ(t *testing.T) {
 	networkConfig, mainnet := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	beaconConfig := *mainnet
 	beaconConfig.AltairForkEpoch, beaconConfig.BellatrixForkEpoch, beaconConfig.CapellaForkEpoch, beaconConfig.DenebForkEpoch = 0, 0, 0, 0
-	beaconConfig.ElectraForkEpoch, beaconConfig.FuluForkEpoch, beaconConfig.GloasForkEpoch, beaconConfig.PQForkEpoch = 0, 0, 0, 0
+	beaconConfig.ElectraForkEpoch, beaconConfig.FuluForkEpoch, beaconConfig.GloasForkEpoch, beaconConfig.HezeForkEpoch, beaconConfig.PQForkEpoch = 0, 0, 0, 0, 0
 	tests := []struct {
 		nodeID      string
 		epoch       uint64

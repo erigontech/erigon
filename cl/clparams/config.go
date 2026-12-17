@@ -731,8 +731,6 @@ type BeaconChainConfig struct {
 	HezeForkEpoch        uint64            `yaml:"HEZE_FORK_EPOCH" spec:"true" json:"HEZE_FORK_EPOCH,string"`           // HezeForkEpoch is used to represent the assigned fork epoch for Heze.
 	PQForkVersion        ConfigForkVersion `yaml:"PQ_FORK_VERSION" spec:"true" json:"PQ_FORK_VERSION"`
 	PQForkEpoch          uint64            `yaml:"PQ_FORK_EPOCH" spec:"true" json:"PQ_FORK_EPOCH,string"`
-	EIP8483ForkVersion   ConfigForkVersion `yaml:"EIP8483_FORK_VERSION" spec:"true" json:"EIP8483_FORK_VERSION"`
-	EIP8483ForkEpoch     uint64            `yaml:"EIP8483_FORK_EPOCH" spec:"true" json:"EIP8483_FORK_EPOCH,string"`
 
 	ForkVersionSchedule map[common.Bytes4]VersionScheduleEntry `json:"-"` // Schedule of fork epochs by version.
 
@@ -966,16 +964,11 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 		b.PQForkEpoch,
 	}
 	stateVersion := Phase0Version
-	for i, forkEpoch := range forkEpochList {
-		version := StateVersion(i + 1)
+	for _, forkEpoch := range forkEpochList {
 		if forkEpoch > epoch {
-			// A post-Gloas fork may stay unscheduled while a later one is scheduled.
-			if version <= GloasVersion {
-				break
-			}
-			continue
+			return stateVersion
 		}
-		stateVersion = version
+		stateVersion++
 	}
 	return stateVersion
 }
@@ -1247,8 +1240,6 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	HezeForkEpoch:        math.MaxUint64,
 	PQForkVersion:        0xe0000000,
 	PQForkEpoch:          math.MaxUint64,
-	EIP8483ForkVersion:   0xe8483000,
-	EIP8483ForkEpoch:     math.MaxUint64,
 
 	// New values introduced in Altair hard fork 1.
 	// Participation flag indices.

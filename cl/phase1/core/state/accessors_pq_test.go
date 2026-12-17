@@ -139,8 +139,6 @@ func TestMaxIndexedAttestationIndicesPQ(t *testing.T) {
 	electraLimit := cfg.MaxValidatorsPerCommittee * cfg.MaxCommitteesPerSlot
 	pqLimit := cfg.MaxValidatorsPerCommittee * cfg.MaxCommitteesPerSlotPQ
 	require.Equal(t, electraLimit, MaxIndexedAttestationIndices(&cfg, clparams.HezeVersion))
-
-	cfg.PQForkEpoch = 0
 	require.Equal(t, electraLimit, MaxIndexedAttestationIndices(&cfg, clparams.GloasVersion))
 	require.Equal(t, pqLimit, MaxIndexedAttestationIndices(&cfg, clparams.PQVersion))
 }

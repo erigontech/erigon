@@ -206,7 +206,7 @@ func TestSingleAttestationPQJSON(t *testing.T) {
 func TestSingleAttestationToAttestationPQ(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0, 0
 	single := &SingleAttestation{CommitteeIndex: 15, Data: &AttestationData{}}
 
 	att, err := single.ToAttestation(3, 8, &cfg)

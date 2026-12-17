@@ -79,7 +79,7 @@ func TestSetupENRAttestationSubnets(t *testing.T) {
 			if tt.pq {
 				pqConfig := *p.cfg.BeaconConfig
 				pqConfig.AltairForkEpoch, pqConfig.BellatrixForkEpoch, pqConfig.CapellaForkEpoch, pqConfig.DenebForkEpoch = 0, 0, 0, 0
-				pqConfig.ElectraForkEpoch, pqConfig.FuluForkEpoch, pqConfig.GloasForkEpoch, pqConfig.PQForkEpoch = 0, 0, 0, 0
+				pqConfig.ElectraForkEpoch, pqConfig.FuluForkEpoch, pqConfig.GloasForkEpoch, pqConfig.HezeForkEpoch, pqConfig.PQForkEpoch = 0, 0, 0, 0, 0
 				p.cfg.BeaconConfig = &pqConfig
 				p.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, &pqConfig)
 			}

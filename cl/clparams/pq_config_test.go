@@ -51,8 +51,6 @@ func TestCustomConfigLoadsPQDevnetConfig(t *testing.T) {
 	require.Equal(t, uint64(16), cfg.XMaxCommitteeCountPerSlot)
 	require.Equal(t, []uint64{1, 2, 4, 8, 16}, cfg.XCommitteeCounts)
 	require.Equal(t, uint64(4096), cfg.MinTransactionGas)
-	require.Equal(t, ConfigForkVersion(0xa3000000), cfg.EIP8483ForkVersion)
-	require.Equal(t, uint64(math.MaxUint64), cfg.EIP8483ForkEpoch)
 	require.Equal(t, uint64(8192), cfg.PreregistrationExpiryEpochs)
 	require.Equal(t, uint64(708091750), cfg.DepositChainID)
 	require.Equal(t, uint64(65536), cfg.MinGenesisActiveValidatorCount)
@@ -61,7 +59,6 @@ func TestCustomConfigLoadsPQDevnetConfig(t *testing.T) {
 	require.Equal(t, uint32(0xe0770090), cfg.GetForkVersionByVersion(PQVersion))
 	require.Equal(t, uint64(0), cfg.GetForkEpochByVersion(PQVersion))
 	require.Equal(t, VersionScheduleEntry{0, PQVersion}, cfg.ForkVersionSchedule[utils.Uint32ToBytes4(0xe0770090)])
-	require.NotContains(t, cfg.ForkVersionSchedule, utils.Uint32ToBytes4(0xa3000000))
 }
 
 func TestPQPresetDefaults(t *testing.T) {
@@ -75,8 +72,6 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(16), cfg.MaxVoluntaryExitRequestsPerPayload)
 	require.Equal(t, uint64(8192), cfg.PreregistrationExpiryEpochs)
 	require.Equal(t, uint64(math.MaxUint64), cfg.PQForkEpoch)
-	require.Equal(t, ConfigForkVersion(0xe8483000), cfg.EIP8483ForkVersion)
-	require.Equal(t, uint64(math.MaxUint64), cfg.EIP8483ForkEpoch)
 	require.Empty(t, cfg.XCommitteeCounts)
 
 	ApplyMinimalPreset(&cfg)
@@ -139,14 +134,8 @@ DENEB_FORK_EPOCH: 0
 ELECTRA_FORK_EPOCH: 0
 FULU_FORK_EPOCH: 0
 GLOAS_FORK_EPOCH: 0
+HEZE_FORK_EPOCH: 0
 `
-
-func TestCustomConfigUnsetPQForkIsFarFuture(t *testing.T) {
-	cfg, err := loadConfigString(t, allForksBeforePQAtGenesis)
-	require.NoError(t, err)
-	require.Equal(t, uint64(math.MaxUint64), cfg.PQForkEpoch)
-	require.Equal(t, GloasVersion, cfg.GetCurrentStateVersion(0))
-}
 
 func TestCommitteeCountPerSlotRotation(t *testing.T) {
 	cfg, err := loadConfigString(t, pqAtGenesis+"X_COMMITTEE_COUNTS: [16, 8, 4, 2, 1]\n")
@@ -202,7 +191,7 @@ func TestAttestationSubnetCountAtEpoch(t *testing.T) {
 	network := NetworkConfigs[chainspec.MainnetChainID]
 	cfg := MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 5
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 1, 5
 	require.Equal(t, network.AttestationSubnetCount, cfg.AttestationSubnetCountAtEpoch(4, &network))
 	require.Equal(t, uint64(16), cfg.AttestationSubnetCountAtEpoch(5, &network))
 }

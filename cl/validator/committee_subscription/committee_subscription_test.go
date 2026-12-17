@@ -175,7 +175,7 @@ func (f *fakePQAggregator) AddDuty(slot, committeeIndex, validatorIndex uint64) 
 func TestAddAttestationSubscriptionAddsPQAggregatorDuty(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0, 0
 	netCfg := clparams.NetworkConfig{AttestationSubnetCount: 64}
 	ctrl := gomock.NewController(t)
 	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
