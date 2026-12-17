@@ -2850,15 +2850,15 @@ func TestSharedDomain_InMemStorageWipesKeepTheirContract(t *testing.T) {
 		require.NoError(t, err)
 		return rh
 	}
-	wipe := func(sd *execctx.SharedDomains, addr common.Address) {
+	wipe := func(t *testing.T, sd *execctx.SharedDomains, addr common.Address) {
 		require.NoError(t, sd.DomainDelPrefix(kv.StorageDomain, rwTx, addr[:], 3))
 	}
 
 	t.Run("an equal value put before the wipe", func(t *testing.T) {
-		want := root(t, func(sd *execctx.SharedDomains) { wipe(sd, wiped) })
+		want := root(t, func(sd *execctx.SharedDomains) { wipe(t, sd, wiped) })
 		got := root(t, func(sd *execctx.SharedDomains) {
 			require.NoError(t, sd.DomainPut(kv.StorageDomain, rwTx, stored, []byte{1}, 2, nil))
-			wipe(sd, wiped)
+			wipe(t, sd, wiped)
 		})
 		require.Equal(t, want, got)
 	})
@@ -2868,7 +2868,7 @@ func TestSharedDomain_InMemStorageWipesKeepTheirContract(t *testing.T) {
 			require.NoError(t, sd.DomainPut(kv.AccountsDomain, rwTx, other[:], changed, 2, nil))
 		}
 		want := root(t, changeOther)
-		got := root(t, func(sd *execctx.SharedDomains) { changeOther(sd); wipe(sd, unused) })
+		got := root(t, func(sd *execctx.SharedDomains) { changeOther(sd); wipe(t, sd, unused) })
 		require.Equal(t, want, got)
 	})
 	t.Run("a wipe of an address with a new empty account", func(t *testing.T) {
@@ -2878,13 +2878,13 @@ func TestSharedDomain_InMemStorageWipesKeepTheirContract(t *testing.T) {
 		}
 		want := root(t, putEmpty)
 		require.NotEqual(t, want, root(t, func(*execctx.SharedDomains) {}))
-		require.Equal(t, want, root(t, func(sd *execctx.SharedDomains) { putEmpty(sd); wipe(sd, unused) }))
+		require.Equal(t, want, root(t, func(sd *execctx.SharedDomains) { putEmpty(sd); wipe(t, sd, unused) }))
 	})
 	t.Run("a wipe drops the pending touches of its storage", func(t *testing.T) {
-		want := root(t, func(sd *execctx.SharedDomains) { wipe(sd, wiped) })
+		want := root(t, func(sd *execctx.SharedDomains) { wipe(t, sd, wiped) })
 		got := root(t, func(sd *execctx.SharedDomains) {
 			require.NoError(t, sd.GetCommitmentCtx().TouchKeyFromState(rwTx, stored))
-			wipe(sd, wiped)
+			wipe(t, sd, wiped)
 		})
 		require.Equal(t, want, got)
 	})
@@ -2893,7 +2893,7 @@ func TestSharedDomain_InMemStorageWipesKeepTheirContract(t *testing.T) {
 		written := composite(wiped[:], writtenSlot[:])
 		write := func(sd *execctx.SharedDomains) {
 			require.NoError(t, sd.GetCommitmentCtx().TouchKeyFromState(rwTx, written))
-			wipe(sd, wiped)
+			wipe(t, sd, wiped)
 			require.NoError(t, sd.DomainPut(kv.StorageDomain, rwTx, written, []byte{2}, 4, nil))
 		}
 		plain := newDomains(t)
@@ -2904,7 +2904,7 @@ func TestSharedDomain_InMemStorageWipesKeepTheirContract(t *testing.T) {
 	})
 	t.Run("a wiped slot written in memory keeps its value over a stale touch", func(t *testing.T) {
 		put := func(sd *execctx.SharedDomains) {
-			wipe(sd, wiped)
+			wipe(t, sd, wiped)
 			require.NoError(t, sd.DomainPut(kv.StorageDomain, rwTx, stored, []byte{2}, 4, nil))
 		}
 		want := root(t, put)
@@ -2937,11 +2937,6 @@ func TestSharedDomain_InMemStorageWipesKeepTheirContract(t *testing.T) {
 		child.SetParent(parent)
 		require.Error(t, parent.EnableInMemStorageWipes())
 		require.Error(t, child.EnableInMemStorageWipes())
-	})
-	t.Run("no wipes after an equal storage put", func(t *testing.T) {
-		sd := newDomains(t)
-		require.NoError(t, sd.DomainPut(kv.StorageDomain, rwTx, stored, []byte{1}, 2, nil))
-		require.Error(t, sd.EnableInMemStorageWipes())
 	})
 	t.Run("no flush before the first wipe", func(t *testing.T) {
 		require.Error(t, newWiping(t).Flush(t.Context(), rwTx))

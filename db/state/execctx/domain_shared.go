@@ -947,9 +947,9 @@ func (sd *SharedDomains) GetLatestFromMemory(domain kv.Domain, key []byte) (v []
 
 // SetParent sets a parent SD for read-through domain chaining. Domain reads
 // that miss in the local mem batch will check the parent's mem batch before
-// falling through to the underlying tx/aggregator.
-// SetParent chains the reads of sd to parent. A SharedDomains that wipes storage in memory is neither a parent nor a
-// child: reads through a wipe would see the stored state.
+// falling through to the underlying tx/aggregator. A SharedDomains that wipes
+// storage in memory is neither a parent nor a child: reads through a wipe
+// would see the stored state.
 func (sd *SharedDomains) SetParent(parent *SharedDomains) {
 	if sd.wipedStorage != nil || (parent != nil && parent.wipedStorage != nil) {
 		panic("assert: SharedDomains.SetParent with in-memory storage wipes enabled")
@@ -1956,9 +1956,7 @@ func (sd *SharedDomains) domainPut(domain kv.Domain, roTx kv.TemporalTx, k, v []
 	if err != nil {
 		return err
 	}
-	// A later in-memory wipe removes only the slots it finds in memory, so there an equal storage value is kept too.
-	keepEqual := sd.wipedStorage != nil && domain == kv.StorageDomain
-	if domain != kv.RCacheDomain && !keepEqual && bytes.Equal(prevVal, v) {
+	if domain != kv.RCacheDomain && bytes.Equal(prevVal, v) {
 		return nil
 	}
 
@@ -2035,7 +2033,8 @@ func (sd *SharedDomains) domainDel(domain kv.Domain, tx kv.TemporalTx, k []byte,
 // EnableInMemStorageWipes makes a storage removal cost the slots written in memory, not all stored slots: latest reads of
 // the account then see only the slots written in memory since, and commitment drops its storage subtree. As-of reads do
 // not check the wipe. Such SharedDomains cannot be flushed, merged or unwound, so this is only for state that is thrown
-// away, and it needs commitment that collects updates and no touched keys.
+// away, and it needs commitment that collects updates. The root is correct only from
+// SharedDomains.ComputeCommitment: the commitment context alone does not see the wipes.
 func (sd *SharedDomains) EnableInMemStorageWipes() error {
 	if sd.sdCtx.GetUpdates().Mode() != commitment.ModeCollect {
 		return errors.New("EnableInMemStorageWipes: commitment does not drop storage subtrees")
@@ -2050,9 +2049,6 @@ func (sd *SharedDomains) EnableInMemStorageWipes() error {
 		return errors.New("EnableInMemStorageWipes: state is chained to other SharedDomains")
 	}
 	if sd.wipedStorage == nil {
-		if sd.sdCtx.GetUpdates().Size() > 0 {
-			return errors.New("EnableInMemStorageWipes: state has touched keys")
-		}
 		sd.wipedStorage = map[string]uint64{}
 	}
 	return nil
@@ -2160,10 +2156,17 @@ func (sd *SharedDomains) ComputeCommitment(ctx context.Context, tx kv.TemporalTx
 		return nil, errors.New("ComputeCommitment: a commitment feed does not carry in-memory storage wipes")
 	}
 	if len(sd.wipedStorage) > 0 {
-		// A wiped slot that is not in memory was touched outside of a write; its stored value must not return to the root.
+		// A touch of a wiped slot may carry a value read outside of sd: keep only the value in memory, or drop the touch.
 		sd.sdCtx.GetUpdates().UntouchStorage(func(k string) bool {
-			_, _, inMem := sd.mem.GetLatest(kv.StorageDomain, common.ToBytesZeroCopy(k))
-			return !inMem && sd.StorageWiped(common.ToBytesZeroCopy(k))
+			key := common.ToBytesZeroCopy(k)
+			if !sd.StorageWiped(key) {
+				return false
+			}
+			v, _, inMem := sd.mem.GetLatest(kv.StorageDomain, key)
+			if inMem {
+				sd.sdCtx.TouchKey(kv.StorageDomain, k, v)
+			}
+			return !inMem
 		})
 	}
 	return sd.sdCtx.ComputeCommitment(ctx, tx, saveStateAfter, blockNum, txNum, logPrefix, onProgress)

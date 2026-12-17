@@ -735,11 +735,9 @@ func (t *Updates) UntouchStorage(drop func(plainKey string) bool) {
 	if t.mode != ModeCollect {
 		return
 	}
-	for k := range t.treeIdx {
-		if len(k) == length.Addr+length.Hash && drop(k) {
-			delete(t.treeIdx, k)
-		}
-	}
+	maps.DeleteFunc(t.treeIdx, func(k string, _ *KeyUpdate) bool {
+		return len(k) == length.Addr+length.Hash && drop(k)
+	})
 }
 
 func (t *Updates) UntouchAll() []string {

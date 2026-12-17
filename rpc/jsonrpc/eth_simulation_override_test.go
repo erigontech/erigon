@@ -268,6 +268,7 @@ func TestSimulateV1RemovalWipesStorageInMemory(t *testing.T) {
 				}
 				_, _, slotInMem := sharedDomains.GetMemBatch().GetLatest(kv.StorageDomain, stored)
 				require.Equal(t, !v3, slotInMem, "the removal writes a delete for a stored slot only without commitment v3")
+				require.Equal(t, v3, sharedDomains.StorageWiped(stored))
 			})
 		}
 	})
