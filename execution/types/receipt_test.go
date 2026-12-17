@@ -670,10 +670,10 @@ func TestReceiptDecodeClearsDerivedBloom(t *testing.T) {
 		Status: ReceiptStatusSuccessful, TxHash: common.Hash{9},
 		Logs: Logs{{Address: common.Address{2}, Topics: []common.Hash{{3}}, Data: []byte{}}},
 	}
-	rlpEnc, err := rlp.EncodeToBytes(next)
+	// A zero bloom on the wire keeps Bloom unset after the decode, so LogsBloom reads derivedBloom.
+	rlpEnc, err := rlp.EncodeToBytes(&receiptRLP{next.statusEncoding(), next.CumulativeGasUsed, Bloom{}, next.Logs})
 	require.NoError(t, err)
-	binEnc, err := next.MarshalBinary()
-	require.NoError(t, err)
+	binEnc := rlpEnc // a legacy receipt has the same RLP and binary encoding
 	jsonEnc, err := json.Marshal(next)
 	require.NoError(t, err)
 

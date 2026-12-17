@@ -1063,9 +1063,8 @@ func TestReadReceiptsCacheV2UnorderedTxIndex(t *testing.T) {
 	require.Empty(t, rs)
 }
 
-// readCachedBlockReceipts writes one RCacheV2 receipt with one log per txn of block 1 and reads them back.
-func readCachedBlockReceipts(t *testing.T, txns types.Transactions) types.Receipts {
-	t.Helper()
+func TestReadReceiptsCacheV2DerivesTxHashes(t *testing.T) {
+	t.Parallel()
 	m := execmoduletester.New(t, execmoduletester.WithEnableDomain(kv.RCacheDomain))
 	tx, err := m.DB.BeginTemporalRw(m.Ctx)
 	require.NoError(t, err)
@@ -1074,6 +1073,11 @@ func readCachedBlockReceipts(t *testing.T, txns types.Transactions) types.Receip
 	txNumReader := br.TxnumReader()
 	ctx := m.Ctx
 
+	txns := types.Transactions{
+		newTestLegacyTx(1, common.HexToAddress("0x1"), u256.Num1, 1, u256.Num1),
+		newTestLegacyTx(2, common.HexToAddress("0x2"), u256.Num2, 2, u256.Num2),
+		newTestLegacyTx(3, common.HexToAddress("0x3"), u256.Num1, 3, u256.Num1),
+	}
 	header := &types.Header{Number: *common.Num1}
 	hash := header.Hash()
 	body := &types.Body{Transactions: txns}
@@ -1112,33 +1116,15 @@ func readCachedBlockReceipts(t *testing.T, txns types.Transactions) types.Receip
 	rs, err := rawdb.ReadReceiptsCacheV2(tx, b, txNumReader)
 	require.NoError(t, err)
 	require.Len(t, rs, len(txns))
-	return rs
-}
-
-func testCachedReceiptTxns() types.Transactions {
-	return types.Transactions{
-		newTestLegacyTx(1, common.HexToAddress("0x1"), u256.Num1, 1, u256.Num1),
-		newTestLegacyTx(2, common.HexToAddress("0x2"), u256.Num2, 2, u256.Num2),
-		newTestLegacyTx(3, common.HexToAddress("0x3"), u256.Num1, 3, u256.Num1),
-	}
-}
-
-func TestReadReceiptsCacheV2DerivesTxHashes(t *testing.T) {
-	t.Parallel()
-	txns := testCachedReceiptTxns()
-	rs := readCachedBlockReceipts(t, txns)
 	for i, r := range rs {
 		require.Equal(t, txns[i].Hash(), r.TxHash)
 		require.Len(t, r.Logs, 1)
 		require.Equal(t, txns[i].Hash(), r.Logs[0].TxHash)
-	}
-}
 
-func TestReadReceiptsCacheV2DerivesBloomOnDemand(t *testing.T) {
-	t.Parallel()
-	for _, r := range readCachedBlockReceipts(t, testCachedReceiptTxns()) {
-		require.True(t, r.Bloom.IsEmpty(), "the bloom is derived only for the callers that read it")
-		require.Equal(t, types.CreateBloom(types.Receipts{r}), *r.LogsBloom())
+		require.True(t, r.Bloom.IsEmpty())
+		r.Logs[0].Address = common.Address{0xff} // a bloom derived at read time would miss this address
+		want := types.CreateBloom(types.Receipts{{Logs: types.Logs{{Address: common.Address{0xff}}}}})
+		require.Equal(t, want, *r.LogsBloom())
 	}
 }
 

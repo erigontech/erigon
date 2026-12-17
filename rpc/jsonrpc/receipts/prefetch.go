@@ -60,8 +60,9 @@ func (g *Generator) PrefetchReceipts(ctx context.Context, cfg *chain.Config, db 
 		}
 		if receipts, err := rawdb.ReadBlockReceiptsCacheV2(ctx, view, blockNum, g.txNumReader); err == nil {
 			// eth_getBlockReceipts renders every bloom: derive them here, off the request path.
+			// No other goroutine sees the receipts before close(p.done), so Bloom can be written.
 			for _, r := range receipts {
-				r.LogsBloom()
+				r.Bloom = types.CreateBloom(types.Receipts{r})
 			}
 			p.receipts = receipts
 		}
