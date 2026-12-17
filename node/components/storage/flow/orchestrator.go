@@ -30,8 +30,9 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/preverified"
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/node/app/event"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
@@ -399,7 +400,7 @@ func (o *Orchestrator) recomputeOffered() {
 	// narrower files sitting in pending.
 	inv := o.storage.Inventory()
 	offeredEntries := slices.Collect(maps.Values(next))
-	offer := Offer{BlockTip: offeredBlockTip(offeredEntries), FrontierStep: offeredStateFrontier(offeredEntries)}
+	offer := offeredFrom(offeredEntries)
 	var toRequest []*snapshot.FileEntry
 	for _, name := range added {
 		entry := next[name]
@@ -1020,7 +1021,7 @@ func (o *Orchestrator) requestSimpleGaps(peerEntries []*snapshot.FileEntry, peer
 		return
 	}
 
-	offer := Offer{BlockTip: offeredBlockTip(peerEntries), FrontierStep: offeredStateFrontier(peerEntries)}
+	offer := offeredFrom(peerEntries)
 	toRequest := make([]*snapshot.FileEntry, 0, len(peerEntries))
 	o.peerMu.Lock()
 	for _, entry := range peerEntries {
@@ -1127,7 +1128,7 @@ func (o *Orchestrator) requestGapsFor(domain snapshot.Domain, peerEntries []*sna
 	// A coordinate whose members we hold at mixed generations must be
 	// re-fetched whole, so holding the name is not enough to skip it.
 	stale := staleCoordinates(peerEntries, o.heldHashes(domain))
-	offer := Offer{BlockTip: offeredBlockTip(peerEntries), FrontierStep: offeredStateFrontier(peerEntries)}
+	offer := offeredFrom(peerEntries)
 	o.peerMu.Lock()
 	for _, entry := range peerEntries {
 		eligibleForPhase1 := domain != "" || entry.Kind != snapshot.KindCaplin
@@ -2157,44 +2158,20 @@ func (o *Orchestrator) Wants(e *snapshot.FileEntry, offer Offer) bool {
 	return o.wanted == nil || o.wanted(e, offer)
 }
 
-// offeredBlockTip is the highest block the offer reaches. Read from the name
-// rather than the entry: a block file's range arrives in FromBlock/ToBlock from
-// the bootstrap path and in FromStep/ToStep from a V2 peer manifest, and a tip
-// read off either field is zero for the other sender. State and caplin files
-// measure in other units and do not contribute.
-func offeredStateFrontier(entries []*snapshot.FileEntry) uint64 {
-	var frontier uint64
+// offeredFrom reads the tips an offer reaches. The derivation belongs to the
+// manifest, not to the orchestrator: a tip read off entry fields is zero for
+// whichever sender puts the range in the other pair, and a beacon-block name
+// measures slots that run far past the execution tip.
+func offeredFrom(entries []*snapshot.FileEntry) Offer {
+	items := make(snapcfg.PreverifiedItems, 0, len(entries))
 	for _, e := range entries {
-		if e == nil || e.Kind == snapshot.KindCaplin {
+		if e == nil || e.Name == "" {
 			continue
 		}
-		info, isStateFile, ok := snaptype.ParseFileName("", e.Name)
-		if !ok || !isStateFile || info.TypeString != kv.CommitmentDomain.String() ||
-			!strings.HasSuffix(e.Name, ".kv") {
-			continue
-		}
-		if info.To > frontier {
-			frontier = info.To
-		}
+		items = append(items, preverified.Item{Name: e.Name})
 	}
-	return frontier
-}
-
-func offeredBlockTip(entries []*snapshot.FileEntry) uint64 {
-	var tip uint64
-	for _, e := range entries {
-		if e == nil || e.Kind == snapshot.KindCaplin {
-			continue
-		}
-		info, isStateFile, ok := snaptype.ParseFileName("", e.Name)
-		if !ok || isStateFile {
-			continue
-		}
-		if info.To > tip {
-			tip = info.To
-		}
-	}
-	return tip
+	tips := snapshotsync.DeriveManifestTips(items)
+	return Offer{BlockTip: tips.BlockTip, FrontierStep: tips.StateTipStep}
 }
 
 // Narrow returns the entries of m that wanted admits, taking the offer
@@ -2214,7 +2191,7 @@ func Narrow(m PeerManifestReceived, wanted Wanted) PeerManifestReceived {
 	for _, list := range m.Domains {
 		all = append(all, list...)
 	}
-	offer := Offer{BlockTip: offeredBlockTip(all), FrontierStep: offeredStateFrontier(all)}
+	offer := offeredFrom(all)
 
 	keep := func(list []*snapshot.FileEntry) []*snapshot.FileEntry {
 		out := make([]*snapshot.FileEntry, 0, len(list))

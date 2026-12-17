@@ -21,10 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/db/preverified"
-	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
-	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
 // The preverified list reaches a node as a synthetic manifest and is
@@ -41,16 +38,11 @@ func TestTheOfferedFrontierAgreesWithTheManifestTip(t *testing.T) {
 		"idx/v3.1-accounts.406-407.ef",
 	}
 
-	items := make(snapcfg.PreverifiedItems, 0, len(names))
-	entries := make([]*snapshot.FileEntry, 0, len(names))
-	for i, name := range names {
-		items = append(items, preverified.Item{Name: name, Hash: "00"})
-		entries = append(entries, &snapshot.FileEntry{Name: name, ToStep: uint64(i)})
-	}
+	items, entries := entriesFor(names)
 
 	require.Equal(t,
 		snapshotsync.DeriveManifestTips(items).StateTipStep,
-		offeredStateFrontier(entries),
+		offeredFrom(entries).FrontierStep,
 		"a manifest and the same manifest as entries must name one frontier")
-	require.Equal(t, uint64(8192), offeredStateFrontier(entries))
+	require.Equal(t, uint64(8192), offeredFrom(entries).FrontierStep)
 }

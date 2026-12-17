@@ -2328,11 +2328,11 @@ var FlowOrchestratorWants = Translation{
 //   - Lookup.a_stale_holding_does_not_cover_itself, in spec/lean/Archival/Lookup.lean
 //   - Lookup.coveredNow, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 8cbeea0f73ca9a8b; a test runs it.
+// Code hash 466ef793a669a8f7; a test runs it.
 var FlowOrchestratorRequestGapsFor = Translation{
 	File:     "node/components/storage/flow/orchestrator.go",
 	Decl:     "Orchestrator.requestGapsFor",
-	Hash:     "8cbeea0f73ca9a8b",
+	Hash:     "466ef793a669a8f7",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_settled_holding_still_covers,
@@ -2341,8 +2341,8 @@ var FlowOrchestratorRequestGapsFor = Translation{
 	},
 }
 
-// FlowOfferedBlockTip is the recorded translation of 4 rules into
-// node/components/storage/flow/orchestrator.go, offeredBlockTip.
+// FlowOfferedFrom is the recorded translation of 4 rules into
+// node/components/storage/flow/orchestrator.go, offeredFrom.
 //
 // Rules carried:
 //   - Retention.a_consumer_fetches_nothing_below_its_frontier, in spec/lean/Archival/Retention.lean
@@ -2350,11 +2350,11 @@ var FlowOrchestratorRequestGapsFor = Translation{
 //   - Retention.fetchable, in spec/lean/Archival/Retention.lean
 //   - Retention.narrowing_the_fetch_keeps_every_readable_member, in spec/lean/Archival/Retention.lean
 //
-// Code hash 5a2a18732dc642a2; a test runs it.
-var FlowOfferedBlockTip = Translation{
+// Code hash 7bbcf9b46d5e5bf3; a test runs it.
+var FlowOfferedFrom = Translation{
 	File:     "node/components/storage/flow/orchestrator.go",
-	Decl:     "offeredBlockTip",
-	Hash:     "5a2a18732dc642a2",
+	Decl:     "offeredFrom",
+	Hash:     "7bbcf9b46d5e5bf3",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Retention_a_consumer_fetches_nothing_below_its_frontier,

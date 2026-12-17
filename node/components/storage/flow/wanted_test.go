@@ -119,7 +119,8 @@ func TestWantedIsFixedAtStart(t *testing.T) {
 // what sees the offer, has to supply it. A block file's range arrives in
 // FromBlock/ToBlock from the bootstrap path and in FromStep/ToStep from a V2
 // peer manifest, so the tip is read from the name: off either field it would be
-// zero for the other sender, and the window would go unplaced in silence.
+// zero for the other sender, and the window would go unplaced in silence. A tip
+// stands on the complete triple, so the offer names all three types.
 func TestWantedIsGivenTheOfferedTip(t *testing.T) {
 	for _, c := range []struct {
 		name   string
@@ -130,6 +131,8 @@ func TestWantedIsGivenTheOfferedTip(t *testing.T) {
 			blocks: []*snapshot.FileEntry{
 				{FromBlock: 0, ToBlock: 500_000, Name: "v1.0-000000-000500-bodies.seg"},
 				{FromBlock: 500_000, ToBlock: 1_000_000, Name: "v1.0-000500-001000-bodies.seg"},
+				{FromBlock: 500_000, ToBlock: 1_000_000, Name: "v1.0-000500-001000-headers.seg"},
+				{FromBlock: 500_000, ToBlock: 1_000_000, Name: "v1.0-000500-001000-transactions.seg"},
 			},
 		},
 		{
@@ -137,6 +140,8 @@ func TestWantedIsGivenTheOfferedTip(t *testing.T) {
 			blocks: []*snapshot.FileEntry{
 				{FromStep: 0, ToStep: 500_000, Name: "v1.0-000000-000500-bodies.seg"},
 				{FromStep: 500_000, ToStep: 1_000_000, Name: "v1.0-000500-001000-bodies.seg"},
+				{FromStep: 500_000, ToStep: 1_000_000, Name: "v1.0-000500-001000-headers.seg"},
+				{FromStep: 500_000, ToStep: 1_000_000, Name: "v1.0-000500-001000-transactions.seg"},
 			},
 		},
 	} {
@@ -166,7 +171,7 @@ func TestWantedIsGivenTheOfferedTip(t *testing.T) {
 			defer mu.Unlock()
 			require.NotEmpty(t, names, "the predicate must be asked about the offered files")
 			for i, tip := range tips {
-				require.Equal(t, uint64(1_000_000), tip,
+				require.Equal(t, uint64(999_999), tip,
 					"%s was judged against a tip below the offer's own reach", names[i])
 			}
 		})

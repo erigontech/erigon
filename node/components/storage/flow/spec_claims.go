@@ -57,7 +57,7 @@ var _ = (*Orchestrator).Wants
 var _ = (*Orchestrator).requestGapsFor
 
 // Retention.a_consumer_fetches_nothing_below_its_frontier, Retention.an_offer_does_not_widen_read_retention, Retention.fetchable, Retention.narrowing_the_fetch_keeps_every_readable_member
-var _ = offeredBlockTip
+var _ = offeredFrom
 
 // Lookup.a_settled_holding_still_covers, Lookup.a_stale_holding_does_not_cover_itself, Lookup.coveredNow
 var _ = staleCoordinates

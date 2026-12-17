@@ -1203,19 +1203,19 @@
       "Lookup.a_stale_holding_does_not_cover_itself",
       "Lookup.coveredNow"
     ],
-    "hash": "8cbeea0f73ca9a8b",
+    "hash": "466ef793a669a8f7",
     "evidence": "exercised"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
-    "decl": "offeredBlockTip",
+    "decl": "offeredFrom",
     "rules": [
       "Retention.a_consumer_fetches_nothing_below_its_frontier",
       "Retention.an_offer_does_not_widen_read_retention",
       "Retention.fetchable",
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
-    "hash": "5a2a18732dc642a2",
+    "hash": "7bbcf9b46d5e5bf3",
     "evidence": "exercised"
   },
   {
