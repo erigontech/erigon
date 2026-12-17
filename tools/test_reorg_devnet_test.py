@@ -327,6 +327,33 @@ class ReorgRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "missing receipt for tx-A-110-1"):
             simulate(enters_chain=True, missing_receipt=True)
 
+    def test_witness_rechecks_receipts_above_recorded_head(self):
+        def simulate(*, replaced):
+            receipt_read = False
+
+            def witness_block(block):
+                # The witness reaches 110 during the first receipt lookup.
+                if not receipt_read and block["hash"] == "A-110":
+                    return {"number": hex(109), "hash": "A-109"}
+                return empty_tip(block) if replaced else block
+
+            def receipt(row):
+                nonlocal receipt_read
+                if row is None or (receipt_read and replaced):
+                    return None
+                receipt_read = True
+                return row if replaced else dict(row, status="0x0")
+
+            self.run_recovery(remined_height=110, witness_overrides={
+                "eth_getBlockByNumber": witness_block,
+                "eth_getTransactionReceipt": receipt,
+                "eth_getBlockReceipts": lambda rows: [] if replaced and rows[0]["blockHash"] == "A-110" else rows,
+            })
+
+        simulate(replaced=True)
+        with self.assertRaisesRegex(AssertionError, "receipt for tx-A-110-1 differs from branch A"):
+            simulate(replaced=False)
+
     def test_reference_peer_reorg_during_receipt_check(self):
         rpc = reorg.rpc
         changed_peer = None

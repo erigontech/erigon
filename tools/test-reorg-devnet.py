@@ -266,7 +266,7 @@ def run(enclave):
                 restore.callback(validators, node, running=True)
             retry("clear network partition", lambda: request(disruptoor + "/v1/state/clear", {}, "POST"))
 
-    def find_receipt_mismatch(agreed_height, witness_head):
+    def read_witness_receipts():
         missing_receipts = set()
         receipts_by_block = {}
         for tx_hash in branch_b["transactions"]:
@@ -277,13 +277,20 @@ def run(enclave):
             receipt_hash = receipt.get("transactionHash")
             assert receipt_hash == tx_hash, f"receipt for {tx_hash} names {receipt_hash}"
             receipts_by_block.setdefault(receipt["blockNumber"], []).append(receipt)
+        return receipts_by_block, missing_receipts
 
+    def find_receipt_mismatch(agreed_height, witness_head, receipts_by_block, missing_receipts):
         for number, receipts in receipts_by_block.items():
+            # Rechecking the recorded head cannot detect a reorg above it.
+            # Retry with a fresh head so every receipt is covered by that check.
+            height = int(number, 16)
+            if height > witness_head:
+                raise RPCUnavailable(f"receipt at block {height} is above the recorded witness head {witness_head}")
             canonical = block(witness, number)
             source = branch_a_node
             # Use A as an independent check whenever it has the same block.
             # Near the tip, A may be behind or on a different fork.
-            if int(number, 16) > agreed_height:
+            if height > agreed_height:
                 peer = rpc(execution[branch_a_node-1], "eth_getBlockByNumber", number, False)
                 if not same_block([canonical, peer]):
                     source = witness
@@ -310,20 +317,28 @@ def run(enclave):
                     if tx_hash in missing_receipts:
                         return f"missing receipt for {tx_hash} in canonical block {number}"
 
-    def check_discarded_transactions(agreed_height):
+    def check_discarded_transactions(phase, agreed_height):
         def check():
             head = block(witness)
-            mismatch = find_receipt_mismatch(agreed_height, int(head["number"], 16))
+            witness_head = int(head["number"], 16)
+            receipts_by_block, missing_receipts = read_witness_receipts()
+            mismatch = find_receipt_mismatch(agreed_height, witness_head, receipts_by_block, missing_receipts)
             # The RPCs can span a reorg. Recheck the original height so a
             # normal extension of the chain doesn't invalidate the comparison.
             if not same_block([head, block(witness, head["number"])]):
                 return False
             assert mismatch is None, mismatch
-            return True
+            return {
+                "phase": phase,
+                "witness_head": head["number"],
+                "remined": len(branch_b["transactions"]) - len(missing_receipts),
+                "null_receipts": len(missing_receipts),
+            }
 
-        wait("check discarded transactions on a stable witness chain", check, timeout=60)
+        result = wait("check discarded transactions on a stable witness chain", check, timeout=60)
+        print(json.dumps(result), flush=True)
 
-    def check_restored_branch(agreed_height):
+    def check_restored_branch(phase, agreed_height):
         blocks = retry(f"restored block at {split_height_hex}",
                        lambda: [block(node, split_height_hex) for node in node_ids])
         for node, header in zip(node_ids, blocks, strict=True):
@@ -331,11 +346,11 @@ def run(enclave):
                 f"node {node} lost the restored branch at {split_height_hex}: {header['hash']} != {branch_a_hash}"
             )
         check_state(blocks)
-        check_discarded_transactions(agreed_height)
+        check_discarded_transactions(phase, agreed_height)
 
     healed = wait("healed chain advances", lambda: converged(split_height + 6))
     healed_height = int(healed[0]["number"], 16)
-    check_restored_branch(healed_height)
+    check_restored_branch("before_restart", healed_height)
 
     service = f"el-{witness}-erigon-{clients[witness-1]}"
     cli(("service", "stop"), service)
@@ -343,7 +358,7 @@ def run(enclave):
     execution[witness-1] = endpoint(service, "ws-rpc")
     recovery_height = max(healed_height, split_height + 12)
     catchup_blocks = wait("restarted witness EL catches up", lambda: converged(recovery_height))
-    check_restored_branch(int(catchup_blocks[0]["number"], 16))
+    check_restored_branch("at_catchup", int(catchup_blocks[0]["number"], 16))
     check_state(catchup_blocks)
 
     # A lagging node can catch up even if the network has stalled. Require a
@@ -352,7 +367,7 @@ def run(enclave):
     finalized_after_recovery = max(epoch for epoch, _ in retry("finality after recovery", finalized_checkpoints))
     new_blocks = wait("new execution blocks after recovery", lambda: converged(head_after_recovery + 1))
     check_state(new_blocks)
-    check_discarded_transactions(int(new_blocks[0]["number"], 16))
+    check_discarded_transactions("new_blocks", int(new_blocks[0]["number"], 16))
 
     finalized = wait("common finalized checkpoint after recovery",
                      lambda: common_finality(finalized_after_recovery + 1), timeout=1200)
