@@ -2902,6 +2902,18 @@ func TestSharedDomain_InMemStorageWipesKeepTheirContract(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, root(t, write))
 	})
+	t.Run("a wiped slot written in memory keeps its value over a stale touch", func(t *testing.T) {
+		put := func(sd *execctx.SharedDomains) {
+			wipe(sd, wiped)
+			require.NoError(t, sd.DomainPut(kv.StorageDomain, rwTx, stored, []byte{2}, 4, nil))
+		}
+		want := root(t, put)
+		got := root(t, func(sd *execctx.SharedDomains) {
+			put(sd)
+			require.NoError(t, sd.GetCommitmentCtx().TouchKeyValue(stored, []byte{1}))
+		})
+		require.Equal(t, want, got)
+	})
 	t.Run("no commitment from a feed with wipes", func(t *testing.T) {
 		sd := newWiping(t)
 		sd.GetCommitmentCtx().SetFeed(&commitment.Feed{})
