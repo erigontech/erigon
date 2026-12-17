@@ -525,6 +525,9 @@ func TestCachedPrecompileOwnershipAndGas(t *testing.T) {
 	if err != nil || gas.Execution != 50 {
 		t.Fatalf("gas=%v err=%v", gas, err)
 	}
+	if &out[0] != &p.output[0] {
+		t.Fatal("a miss copied the output of a precompile that cannot append")
+	}
 	out[0] = 9
 	out, gas, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3050}, nil, nil)
 	if err != nil || gas.Execution != 50 || !bytes.Equal(out, []byte{1, 2, 3}) || p.calls != 1 {
@@ -539,15 +542,6 @@ func TestCachedPrecompileOwnershipAndGas(t *testing.T) {
 	if !errors.Is(err, ErrOutOfGas) || p.calls != 1 {
 		t.Fatal("cache hit bypassed gas check")
 	}
-}
-
-// The cache clones a miss for itself, so Run returns the output of a precompile that cannot append as it is.
-func TestCachedPrecompileMissReturnsTheOutputOfRun(t *testing.T) {
-	p := &countingPrecompile{output: make([]byte, 64)}
-	c := newCachedPrecompile(p, wholeInputKey, [21]byte{209})
-	out, err := c.Run(fmt.Appendf(nil, "%s/%d", t.Name(), cacheTestID.Add(1)))
-	require.NoError(t, err)
-	require.Same(t, &p.output[0], &out[0])
 }
 
 func TestPrecompilesAppendTheirOutput(t *testing.T) {

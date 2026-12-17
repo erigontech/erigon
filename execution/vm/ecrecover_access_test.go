@@ -335,7 +335,7 @@ func TestNestedEcrecoverRejectsSignerWithCode(t *testing.T) {
 			defer ts.Close()
 			ts.WithTxContext(1, 0)
 			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, config, Config{})
-			ts.Prepare(evm.ChainRules(), accounts.ZeroAddress, accounts.ZeroAddress, caller, ActivePrecompiles(evm.ChainRules()), nil)
+			prepareTx(evm, ts, caller)
 
 			out, _, _, err := evm.Call(accounts.ZeroAddress, caller, input, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
 			require.NoError(t, err)

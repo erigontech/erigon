@@ -94,7 +94,7 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 			appender, _ = p.(outputAppender)
 		}
 	}
-	if !identity && appender == nil || len(input) == 0 {
+	if identity && len(input) == 0 || !identity && appender == nil {
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
 	buf := evm.outputBuffer(evm.depth+1, uint64(len(input)))
@@ -218,7 +218,6 @@ func NewEVM(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxContext, ts *state.
 func (evm *EVM) Reset(txCtx evmtypes.TxContext, ts *state.TransactionState) {
 	evm.TxContext = txCtx
 	evm.intraBlockState = ts
-	evm.txOutput = nil
 
 	evm.abort.Store(false)
 }
@@ -255,7 +254,6 @@ func (evm *EVM) ResetForSystemCall(blockCtx evmtypes.BlockContext, txCtx evmtype
 	evm.Context = blockCtx
 	evm.TxContext = txCtx
 	evm.intraBlockState = ts
-	evm.txOutput = nil
 	evm.config = vmConfig
 	evm.chainRules = chainRules
 	evm.traceFroms, evm.traceTos = nil, nil
@@ -499,6 +497,9 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 	tracer := evm.Config().Tracer
 	gasTracing := evm.callTracingEnabled()
 	defer func() {
+		if depth == 0 {
+			evm.txOutput = nil
+		}
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
 		if gasTracing {
 			evm.captureEnd(depth, CALLCODE, caller, addr, gasRemaining, gasUsed, ret, err)
@@ -568,6 +569,9 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 	tracer := evm.Config().Tracer
 	gasTracing := evm.callTracingEnabled()
 	defer func() {
+		if depth == 0 {
+			evm.txOutput = nil
+		}
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
 		if gasTracing {
 			evm.captureEnd(depth, DELEGATECALL, caller, addr, gasRemaining, gasUsed, ret, err)
@@ -627,6 +631,9 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	tracer := evm.Config().Tracer
 	gasTracing := evm.callTracingEnabled()
 	defer func() {
+		if depth == 0 {
+			evm.txOutput = nil
+		}
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
 		if gasTracing {
 			evm.captureEnd(depth, STATICCALL, caller, addr, gasRemaining, gasUsed, ret, err)
