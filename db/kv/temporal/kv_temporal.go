@@ -130,6 +130,10 @@ func (db *DB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
 // state-file view substitutes the given .kv files for their live counterparts.
 // Used to validate staged (not-yet-live) snapshot files in the context of the
 // live state. The substitute files are released on Rollback.
+//
+// Only the state view is substituted; block files are the live ones and are
+// pinned as in BeginTemporalRo, because a tx pinning none panics on the first
+// block read.
 func (db *DB) BeginTemporalRoWithOverrides(ctx context.Context, overridePaths []string) (kv.TemporalTx, error) {
 	kvTx, err := db.RwDB.BeginRo(ctx) //nolint:gocritic
 	if err != nil {
@@ -142,6 +146,7 @@ func (db *DB) BeginTemporalRoWithOverrides(ctx context.Context, overridePaths []
 		kvTx.Rollback()
 		return nil, err
 	}
+	tx.blocktx = db.beginBlockFilesRo()
 	return tx, nil
 }
 
