@@ -32,19 +32,20 @@ import (
 )
 
 // Recording holds what JSON-RPC and REST endpoints answered, by endpoint
-// name and request, so that a run against them replays offline.
+// name and request, so that a run against them replays offline. A request
+// asked again keeps each answer in order: an L1 head moves between asks.
 type Recording struct {
 	mu sync.Mutex
-	// RPC maps "<endpoint> <method> <params>" to the response without its
-	// id: its result or its error.
-	RPC map[string]json.RawMessage `json:"rpc"`
-	// GET maps "<endpoint> <path>" to the response body.
-	GET map[string]json.RawMessage `json:"get"`
+	// RPC maps "<endpoint> <method> <params>" to the responses without their
+	// id: results or errors.
+	RPC map[string][]json.RawMessage `json:"rpc"`
+	// GET maps "<endpoint> <path>" to the response bodies.
+	GET map[string][]json.RawMessage `json:"get"`
 }
 
 // NewRecording returns an empty recording.
 func NewRecording() *Recording {
-	return &Recording{RPC: map[string]json.RawMessage{}, GET: map[string]json.RawMessage{}}
+	return &Recording{RPC: map[string][]json.RawMessage{}, GET: map[string][]json.RawMessage{}}
 }
 
 // LoadRecording reads a recording Save wrote.
@@ -175,7 +176,8 @@ func (r *Recording) store(endpoint string, req *http.Request, body, answer []byt
 	defer r.mu.Unlock()
 	if req.Method == http.MethodGet {
 		if json.Valid(answer) {
-			r.GET[endpoint+" "+req.URL.RequestURI()] = answer
+			key := endpoint + " " + req.URL.RequestURI()
+			r.GET[key] = append(r.GET[key], answer)
 		}
 		return
 	}
@@ -198,25 +200,34 @@ func (r *Recording) store(endpoint string, req *http.Request, body, answer []byt
 		}
 		a.ID, a.JSONRPC = nil, ""
 		if enc, err := json.Marshal(a); err == nil {
-			r.RPC[rpcKey(endpoint, &qs[i])] = enc
+			key := rpcKey(endpoint, &qs[i])
+			r.RPC[key] = append(r.RPC[key], enc)
 		}
 	}
 }
 
 // Replay returns a handler answering what the recording holds for
-// endpoint; a request it does not hold gets a JSON-RPC error or a 404.
+// endpoint: the k-th ask of a request gets its k-th answer, the last once
+// they run out. A request it does not hold gets a JSON-RPC error or a 404.
 func (r *Recording) Replay(endpoint string) http.Handler {
+	asked := map[string]int{}
+	next := func(answers []json.RawMessage, key string) json.RawMessage {
+		k := min(asked[key], len(answers)-1)
+		asked[key]++
+		return answers[k]
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if req.Method == http.MethodGet {
-			body, ok := r.GET[endpoint+" "+req.URL.RequestURI()]
-			if !ok {
+			key := endpoint + " " + req.URL.RequestURI()
+			answers := r.GET[key]
+			if len(answers) == 0 {
 				http.NotFound(w, req)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(body)
+			_, _ = w.Write(next(answers, "GET "+key))
 			return
 		}
 		body, err := io.ReadAll(req.Body)
@@ -233,13 +244,13 @@ func (r *Recording) Replay(endpoint string) http.Handler {
 		for i := range qs {
 			key := rpcKey(endpoint, &qs[i])
 			out[i] = rpcResponse{JSONRPC: "2.0", ID: qs[i].ID}
-			stored, ok := r.RPC[key]
-			if !ok {
+			answers := r.RPC[key]
+			if len(answers) == 0 {
 				out[i].Error, _ = json.Marshal(map[string]any{"code": -32000, "message": "not recorded: " + key})
 				continue
 			}
 			var a rpcResponse
-			if err := json.Unmarshal(stored, &a); err != nil {
+			if err := json.Unmarshal(next(answers, key), &a); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
