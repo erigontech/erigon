@@ -3873,16 +3873,11 @@ func TestTraceCallConfigRejectsMalformedAddressKey(t *testing.T) {
 	}
 }
 
-func TestTraceCallConfigKeepsUnknownAccountFieldInBothForms(t *testing.T) {
-	const target = "0x00000000000000000000000000000000cafe0001"
-	const account = `{"` + target + `":{"balance":"0x1","foo":1}}`
+func TestTraceCallConfigRejectsUnknownAccountFieldInBothForms(t *testing.T) {
+	const account = `{"0x00000000000000000000000000000000cafe0001":{"balance":"0x1","foo":1}}`
 	for _, in := range []string{account, `{"stateOverrides":` + account + `}`} {
 		var c TraceCallConfig
-		require.NoError(t, json.Unmarshal([]byte(in), &c), in)
-		require.NotNil(t, c.StateOverrides, in)
-		got := (*c.StateOverrides)[accounts.InternAddress(common.HexToAddress(target))]
-		require.NotNil(t, got.Balance, in)
-		require.Equal(t, uint64(1), (*uint256.Int)(*got.Balance).Uint64(), in)
+		require.EqualError(t, json.Unmarshal([]byte(in), &c), `unknown field "foo" in state override for 0x00000000000000000000000000000000caFe0001`, in)
 	}
 }
 

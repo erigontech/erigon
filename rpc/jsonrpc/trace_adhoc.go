@@ -115,7 +115,7 @@ func (c *TraceCallConfig) UnmarshalJSON(data []byte) error {
 	}
 	switch addresses {
 	case 0:
-		if err := checkKeys(maps.Keys(members), reflect.TypeFor[config.TraceConfig](), "trace settings"); err != nil {
+		if err := ethapi.CheckKeys(maps.Keys(members), reflect.TypeFor[config.TraceConfig](), "trace settings"); err != nil {
 			return err
 		}
 		return (*DebugTraceCallConfig)(c).UnmarshalJSON(data)
@@ -326,7 +326,7 @@ func parseOeTracerConfig(traceConfig *config.TraceConfig) (OeTracerConfig, error
 		return OeTracerConfig{}, nil
 	}
 
-	if err := checkOverrideKeys(*traceConfig.TracerConfig, reflect.TypeFor[OeTracerConfig](), "tracerConfig"); err != nil {
+	if err := ethapi.CheckOverrideKeys(*traceConfig.TracerConfig, reflect.TypeFor[OeTracerConfig](), "tracerConfig"); err != nil {
 		return OeTracerConfig{}, &rpc.InvalidParamsError{Message: err.Error()}
 	}
 	var config OeTracerConfig

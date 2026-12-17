@@ -18,11 +18,17 @@ package ethapi
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"iter"
+	"maps"
+	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/holiman/uint256"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -31,6 +37,95 @@ import (
 )
 
 type StateOverrides map[accounts.Address]Account
+
+// UnmarshalJSON rejects account override keys that are not defined.
+// encoding/json alone ignores unknown keys.
+func (so *StateOverrides) UnmarshalJSON(input []byte) error {
+	var raw map[common.Address]json.RawMessage
+	if err := json.Unmarshal(input, &raw); err != nil {
+		return err
+	}
+	if raw == nil {
+		*so = nil
+		return nil
+	}
+	overrides := make(StateOverrides, len(raw))
+	for _, addr := range slices.SortedFunc(maps.Keys(raw), common.Address.Cmp) {
+		if err := CheckOverrideKeys(raw[addr], reflect.TypeFor[Account](), "state override for "+addr.Hex()); err != nil {
+			return err
+		}
+		var account Account
+		if err := json.Unmarshal(raw[addr], &account); err != nil {
+			return err
+		}
+		overrides[accounts.InternAddress(addr)] = account
+	}
+	*so = overrides
+	return nil
+}
+
+// CheckOverrideKeys runs CheckKeys on the keys of a JSON object.
+func CheckOverrideKeys(input json.RawMessage, t reflect.Type, what string) error {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(input, &members); err != nil || members == nil {
+		return nil
+	}
+	return CheckKeys(maps.Keys(members), t, what)
+}
+
+// CheckKeys returns an error for a key that does not name a field of t, or that
+// names a field another key already names. Names match case-insensitively, as in
+// encoding/json, and fields of embedded structs count as fields of t. The keys
+// come from a decoded object, so only different spellings of a name are rejected:
+// for a key repeated with the same spelling, encoding/json keeps the last value.
+func CheckKeys(keys iter.Seq[string], t reflect.Type, what string) error {
+	names := jsonFieldNames(t)
+	seen := make(map[string]string)
+	for _, key := range slices.Sorted(keys) {
+		i := slices.IndexFunc(names, func(name string) bool { return strings.EqualFold(key, name) })
+		if i < 0 {
+			return fmt.Errorf("unknown field %q in %s", truncateKey(key), what)
+		}
+		if prev, ok := seen[names[i]]; ok {
+			return fmt.Errorf("keys %q and %q in %s name the same field", truncateKey(prev), truncateKey(key), what)
+		}
+		seen[names[i]] = key
+	}
+	return nil
+}
+
+func jsonFieldNames(t reflect.Type) []string {
+	var names []string
+	for f := range t.Fields() {
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		ft := f.Type
+		if ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if f.Anonymous && name == "" && ft.Kind() == reflect.Struct {
+			names = append(names, jsonFieldNames(ft)...)
+			continue
+		}
+		if !f.IsExported() || name == "-" {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
+// truncateKey bounds a client-supplied key quoted in an error, which is sent
+// back in the response.
+func truncateKey(key string) string {
+	const maxKeyLen = 64
+	if len(key) <= maxKeyLen {
+		return key
+	}
+	return key[:maxKeyLen] + "…"
+}
 
 func (so *StateOverrides) override(ts *state.TransactionState, addrs []accounts.Address) error {
 	for _, addr := range addrs {

@@ -21,11 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"iter"
-	"maps"
 	"reflect"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -93,102 +89,26 @@ type SimulatedBlock struct {
 // encoding/json alone ignores unknown keys.
 func (b *SimulatedBlock) UnmarshalJSON(input []byte) error {
 	var dec struct {
-		BlockOverrides json.RawMessage                    `json:"blockOverrides"`
-		StateOverrides map[common.Address]json.RawMessage `json:"stateOverrides"`
-		Calls          []ethapi.CallArgs                  `json:"calls"`
+		BlockOverrides json.RawMessage        `json:"blockOverrides"`
+		StateOverrides *ethapi.StateOverrides `json:"stateOverrides"`
+		Calls          []ethapi.CallArgs      `json:"calls"`
 	}
 	if err := json.Unmarshal(input, &dec); err != nil {
 		return err
 	}
 	var res SimulatedBlock
 	if dec.BlockOverrides != nil {
-		if err := checkOverrideKeys(dec.BlockOverrides, reflect.TypeFor[ethapi.BlockOverrides](), "block override"); err != nil {
+		if err := ethapi.CheckOverrideKeys(dec.BlockOverrides, reflect.TypeFor[ethapi.BlockOverrides](), "block override"); err != nil {
 			return err
 		}
 		if err := json.Unmarshal(dec.BlockOverrides, &res.BlockOverrides); err != nil {
 			return err
 		}
 	}
-	if dec.StateOverrides != nil {
-		overrides := make(ethapi.StateOverrides, len(dec.StateOverrides))
-		for addr, raw := range dec.StateOverrides {
-			if err := checkOverrideKeys(raw, reflect.TypeFor[ethapi.Account](), "state override for "+addr.Hex()); err != nil {
-				return err
-			}
-			var account ethapi.Account
-			if err := json.Unmarshal(raw, &account); err != nil {
-				return err
-			}
-			overrides[accounts.InternAddress(addr)] = account
-		}
-		res.StateOverrides = &overrides
-	}
+	res.StateOverrides = dec.StateOverrides
 	res.Calls = dec.Calls
 	*b = res
 	return nil
-}
-
-// checkOverrideKeys runs checkKeys on the keys of a JSON object.
-func checkOverrideKeys(input json.RawMessage, t reflect.Type, what string) error {
-	var members map[string]json.RawMessage
-	if err := json.Unmarshal(input, &members); err != nil || members == nil {
-		return nil
-	}
-	return checkKeys(maps.Keys(members), t, what)
-}
-
-// checkKeys returns an error for a key that does not name a field of t, or that
-// names a field another key already names. Names match case-insensitively, as in
-// encoding/json, and fields of embedded structs count as fields of t. The keys
-// come from a decoded object, so only different spellings of a name are rejected:
-// for a key repeated with the same spelling, encoding/json keeps the last value.
-func checkKeys(keys iter.Seq[string], t reflect.Type, what string) error {
-	names := jsonFieldNames(t)
-	seen := make(map[string]string)
-	for _, key := range slices.Sorted(keys) {
-		i := slices.IndexFunc(names, func(name string) bool { return strings.EqualFold(key, name) })
-		if i < 0 {
-			return fmt.Errorf("unknown field %q in %s", truncateKey(key), what)
-		}
-		if prev, ok := seen[names[i]]; ok {
-			return fmt.Errorf("keys %q and %q in %s name the same field", truncateKey(prev), truncateKey(key), what)
-		}
-		seen[names[i]] = key
-	}
-	return nil
-}
-
-func jsonFieldNames(t reflect.Type) []string {
-	var names []string
-	for f := range t.Fields() {
-		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
-		ft := f.Type
-		if ft.Kind() == reflect.Pointer {
-			ft = ft.Elem()
-		}
-		if f.Anonymous && name == "" && ft.Kind() == reflect.Struct {
-			names = append(names, jsonFieldNames(ft)...)
-			continue
-		}
-		if !f.IsExported() || name == "-" {
-			continue
-		}
-		if name == "" {
-			name = f.Name
-		}
-		names = append(names, name)
-	}
-	return names
-}
-
-// truncateKey bounds a client-supplied key quoted in an error, which is sent
-// back in the response.
-func truncateKey(key string) string {
-	const maxKeyLen = 64
-	if len(key) <= maxKeyLen {
-		return key
-	}
-	return key[:maxKeyLen] + "…"
 }
 
 // SimulatedBlockResult represents the result of the simulated calls for a single block (i.e. one SimulatedBlock).
