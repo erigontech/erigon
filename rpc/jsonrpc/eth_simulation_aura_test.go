@@ -357,6 +357,59 @@ func TestSimulateV1AuRaMissingAncestor(t *testing.T) {
 	}
 }
 
+// TestSimulateV1AuRaMissingGenesisMarker checks that a request fails when the canonical genesis header is missing while
+// the API has genesis cached: the genesis epoch would get no hash, and the engine would load no validator set for it.
+func TestSimulateV1AuRaMissingGenesisMarker(t *testing.T) {
+	a := common.Address{0x11}
+	c := newAuRaChain(t, []common.Address{a}, contractSet{2, []common.Address{a}})
+	c.extend(t, a, a)
+	api := newBaseApiForTest(c.m)
+	api._engine = merge.New(c.engine)
+	eth := newEthApiForTest(api, c.m.DB, nil, nil)
+	request := SimulationRequest{BlockStateCalls: []SimulatedBlock{simulatedBlock(a, nil, 0)}}
+	_, err := eth.SimulateV1(t.Context(), request, rpc.BlockNumberOrHashWithNumber(2))
+	require.NoError(t, err)
+	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.HeaderCanonical, hexutil.EncodeTs(0))
+	}))
+	_, err = eth.SimulateV1(t.Context(), request, rpc.BlockNumberOrHashWithNumber(2))
+	require.ErrorIs(t, err, protocolrules.ErrUnknownAncestor)
+}
+
+// TestSystemCallAfterMissingCanonicalHash checks that a system call on history fails when BLOCKHASH reads a block
+// without a canonical hash, instead of reading zero.
+func TestSystemCallAfterMissingCanonicalHash(t *testing.T) {
+	a, contract := common.Address{0x11}, common.Address{0xbb}
+	genesis := chainspec.GnosisGenesisBlock()
+	genesis.Config = genesis.Config.Copy()
+	cfg := *genesis.Config.Aura
+	cfg.Validators = &chain.ValidatorSetJson{Multi: map[uint64]*chain.ValidatorSetJson{0: {List: []common.Address{a}}}}
+	genesis.Config.Aura = &cfg
+	// Returns BLOCKHASH(2).
+	genesis.Alloc[contract] = types.GenesisAccount{Code: hexutil.MustDecode("0x60024060005260206000f3"), Balance: new(big.Int)}
+	c := newAuRaChainFromGenesis(t, genesis)
+	c.extend(t, a, a, a)
+	eth := newEthApiForTest(newBaseApiForTest(c.m), c.m.DB, nil, nil)
+	call := func() ([]byte, error) {
+		tx, err := c.m.DB.BeginTemporalRo(t.Context())
+		require.NoError(t, err)
+		defer tx.Rollback()
+		return eth.systemCallAfter(t.Context(), tx, genesis.Config, 3, accounts.InternAddress(contract), nil)
+	}
+	out, err := call()
+	require.NoError(t, err)
+	var block2 common.Hash
+	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) (err error) {
+		if block2, err = rawdb.ReadCanonicalHash(tx, 2); err != nil {
+			return err
+		}
+		return tx.Delete(kv.HeaderCanonical, hexutil.EncodeTs(2))
+	}))
+	require.Equal(t, block2, common.BytesToHash(out))
+	_, err = call()
+	require.ErrorIs(t, err, protocolrules.ErrUnknownAncestor)
+}
+
 // TestSimulateV1AuRaChangeInRequest checks a validator set change signalled inside a request on genesis, in block 1 for
 // the contract set from block 2: its pending epoch, its finalization and finalizeChange all happen on simulated blocks,
 // whose roots must be the ones import gives.

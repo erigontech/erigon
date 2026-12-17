@@ -1232,8 +1232,8 @@ func (s *simulator) simulateCall(
 type simulatedChainReader struct {
 	*consensuschain.Reader
 	headers []*types.Header
-	// missing records a header asked for by hash that was not found: the AuRa engine reads a missing ancestor as
-	// nothing finalized, so the block would get another root without an error.
+	// missing records a header that was asked for and not found: the AuRa engine reads a missing ancestor as nothing
+	// finalized, or as an epoch without a validator set, so the block would get another root without an error.
 	missing bool
 }
 
@@ -1252,7 +1252,9 @@ func (s *simulatedChainReader) GetHeaderByNumber(number uint64) *types.Header {
 			return header
 		}
 	}
-	return s.Reader.GetHeaderByNumber(number)
+	header := s.Reader.GetHeaderByNumber(number)
+	s.missing = s.missing || header == nil
+	return header
 }
 
 func (s *simulatedChainReader) GetHeaderByHash(hash common.Hash) *types.Header {
@@ -1706,7 +1708,10 @@ func (api *APIImpl) systemCallAfter(ctx context.Context, tx kv.TemporalTx, chain
 		return nil, err
 	}
 	getHash := func(n uint64) (common.Hash, error) {
-		hash, _, err := api._blockReader.CanonicalHash(ctx, tx, n)
+		hash, ok, err := api._blockReader.CanonicalHash(ctx, tx, n)
+		if err == nil && !ok {
+			err = fmt.Errorf("canonical hash of block %d: %w", n, protocolrules.ErrUnknownAncestor)
+		}
 		return hash, err
 	}
 	return protocol.SysCallContract(contract, data, chainConfig, state.New(reader), header, api.engine(), true, vm.Config{}, getHash)
