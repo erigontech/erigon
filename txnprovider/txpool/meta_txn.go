@@ -146,9 +146,9 @@ func (mt *metaTxn) better(than *metaTxn, pendingBaseFee uint256.Int) bool {
 // frameExpiry returns the signed deadline of a frame transaction, or MaxUint64
 // for a transaction that never expires.
 func frameExpiry(slot *TxnSlot) uint64 {
-	if frame, ok := slot.Txn.(*types.FrameTransaction); ok && len(frame.Frames) > 0 {
-		if first := &frame.Frames[0]; first.IsExpiryVerifier() && len(first.Data) == 8 {
-			return binary.BigEndian.Uint64(first.Data)
+	if frame, ok := slot.Txn.(*types.FrameTransaction); ok {
+		if expiry := frame.ExpiryFrame(); expiry != nil && len(expiry.Data) == 8 {
+			return binary.BigEndian.Uint64(expiry.Data)
 		}
 	}
 	return math.MaxUint64

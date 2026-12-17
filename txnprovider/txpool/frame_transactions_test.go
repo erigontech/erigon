@@ -3322,11 +3322,11 @@ func TestAddedBlobsOfFrameReplacement(t *testing.T) {
 	require.EqualValues(t, 1, pool.addedBlobs(pooled, senderPenalty{lowest: entry}), "the penalty already removed the frame from the admission view")
 }
 
-func framePoolSlotWithExpiry(t *testing.T, sender common.Address, expiry, tip, feePerGas uint64) *TxnSlot {
+func framePoolSlotWithExpiry(t *testing.T, sender common.Address, expiry, tip, feePerGas uint64, leading ...types.Frame) *TxnSlot {
 	t.Helper()
 	tx := framePoolSlot(t, sender, tip, feePerGas).Txn.(*types.FrameTransaction)
 	verifier := types.Frame{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Data: binary.BigEndian.AppendUint64(nil, expiry), Limits: mdgas.MdGas{Execution: 5_000}}
-	tx.Frames = append([]types.Frame{verifier}, tx.Frames...)
+	tx.Frames = append(append(leading, verifier), tx.Frames...)
 	tx.Fees.MaxFee.Mul(uint256.NewInt(tx.GetGasLimit()), uint256.NewInt(feePerGas))
 	return framePoolSlotFromTransaction(t, tx)
 }
@@ -3336,6 +3336,7 @@ func TestFramePoolEvictionOrder(t *testing.T) {
 	type entry struct {
 		ordinary    bool
 		expiresIn   uint64 // seconds; zero means no expiry
+		proof       bool   // a PROOF frame precedes the expiry verifier
 		tip, feeCap uint64
 	}
 	for _, tc := range []struct {
@@ -3359,6 +3360,10 @@ func TestFramePoolEvictionOrder(t *testing.T) {
 			{expiresIn: day, tip: 9, feeCap: 10},
 			{ordinary: true, tip: 4, feeCap: 5},
 		}, []int{0, 2}},
+		{"expiry after a PROOF frame before ordinary", 1, []entry{
+			{ordinary: true, tip: 1, feeCap: 2},
+			{expiresIn: 10, proof: true, tip: 9, feeCap: 10},
+		}, []int{1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, pool, payer := framePoolEnv(t)
@@ -3376,7 +3381,11 @@ func TestFramePoolEvictionOrder(t *testing.T) {
 					slot = newTestTxnSlot(0, 0, e.tip, e.feeCap, 21_000)
 					slot.IDHash[0] = byte(i + 1)
 				case e.expiresIn != 0:
-					slot = framePoolSlotWithExpiry(t, sender, now+e.expiresIn, e.tip, e.feeCap)
+					var leading []types.Frame
+					if e.proof {
+						leading = append(leading, types.Frame{Mode: types.FrameProof, Data: bytes.Repeat([]byte{1}, types.FrameProofHeaderSize)})
+					}
+					slot = framePoolSlotWithExpiry(t, sender, now+e.expiresIn, e.tip, e.feeCap, leading...)
 				default:
 					slot = framePoolSlot(t, sender, e.tip, e.feeCap)
 				}
