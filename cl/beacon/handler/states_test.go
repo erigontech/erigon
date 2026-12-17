@@ -1297,7 +1297,24 @@ func TestGetStateProposerLookaheadFirstFuluEpoch(t *testing.T) {
 	require.Equal(t, http.StatusOK, code)
 	require.Equal(t, want, data)
 
+	seedMixKey := base_encoding.Encode64ToBytes4((epoch - 1) * cfg.SlotsPerEpoch)
+	var seedMix []byte
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		v, err := tx.GetOne(kv.RandaoMixes, seedMixKey)
+		if err != nil {
+			return err
+		}
+		seedMix = bytes.Clone(v)
+		return tx.Delete(kv.RandaoMixes, seedMixKey)
+	}))
+	require.Len(t, seedMix, 32)
+	code, _ = getProposerLookahead(t, server, postRoot)
+	require.Equal(t, http.StatusNotFound, code)
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.Put(kv.RandaoMixes, seedMixKey, seedMix); err != nil {
+			return err
+		}
 		return tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(slot))
 	}))
 	code, _ = getProposerLookahead(t, server, postRoot)

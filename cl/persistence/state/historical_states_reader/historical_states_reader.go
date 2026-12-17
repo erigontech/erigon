@@ -342,10 +342,15 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 		return ret, nil
 	}
 
-	if epochData.ProposerLookahead != nil {
+	if epochData.ProposerLookahead == nil && state_accessors.IsPreUpgradeEpochBoundary(r.cfg, roundedSlot) {
+		if err := r.checkFuluLookaheadSeedMixes(kvGetter, slot); err != nil {
+			return nil, fmt.Errorf("failed to derive proposer lookahead: %w", err)
+		}
+		if err := r.initFuluProposerLookahead(ret); err != nil {
+			return nil, fmt.Errorf("failed to derive proposer lookahead: %w", err)
+		}
+	} else {
 		ret.SetProposerLookahead(epochData.ProposerLookahead)
-	} else if err := r.initFuluProposerLookahead(ret); err != nil {
-		return nil, fmt.Errorf("failed to derive proposer lookahead: %w", err)
 	}
 
 	if ret.Version() < clparams.GloasVersion {
@@ -402,6 +407,19 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	ret.SetPtcWindow(ptcWindow)
 
 	return ret, nil
+}
+
+// checkFuluLookaheadSeedMixes returns an error if a mix that seeds the lookahead is missing,
+// because readRandaoMixes skips missing rows.
+func (r *HistoricalStatesReader) checkFuluLookaheadSeedMixes(kvGetter state_accessors.GetValFn, slot uint64) error {
+	size := r.cfg.EpochsPerHistoricalVector
+	for i := range r.cfg.MinSeedLookahead + 1 {
+		mixPosition := (r.cfg.FuluForkEpoch + i + size - r.cfg.MinSeedLookahead - 1) % size
+		if _, err := r.ReadRandaoMixBySlotAndIndex(kvGetter, slot, mixPosition); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // initFuluProposerLookahead recomputes the lookahead UpgradeToFulu set for a state of the first

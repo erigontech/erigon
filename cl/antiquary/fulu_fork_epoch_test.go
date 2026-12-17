@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -83,7 +84,7 @@ func TestHistoricalStateInFirstFuluEpoch(t *testing.T) {
 	a := NewAntiquary(ctx, nil, preState, state_accessors.NewStaticValidatorTable(), &cfg, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, nil)
 	require.NoError(t, a.IncrementBeaconState(ctx, last.Block.Slot+33))
 
-	require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 		validators := state_accessors.NewStaticValidatorTable()
 		require.NoError(t, state_accessors.ReadValidatorsTable(tx, validators))
 		historical := historical_states_reader.NewHistoricalStatesReader(&cfg, reader, validators, genesis, nil, sn)
@@ -100,6 +101,11 @@ func TestHistoricalStateInFirstFuluEpoch(t *testing.T) {
 		gotRoot, err := got.HashSSZ()
 		require.NoError(t, err)
 		require.Equal(t, wantRoot, gotRoot)
+
+		// Without a seed mix the lookahead must not be derived.
+		require.NoError(t, tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4(forkSlot-cfg.SlotsPerEpoch)))
+		_, err = historical.ReadHistoricalState(ctx, tx, last.Block.Slot)
+		require.ErrorIs(t, err, historical_states_reader.ErrRandaoMixUnavailable)
 		return nil
 	}))
 }

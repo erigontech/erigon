@@ -931,6 +931,7 @@ func TestReadHistoricalState_GloasValidatorRootUsesProgressiveLayout(t *testing.
 	require.NoError(t, err)
 	require.NotNil(t, reconstructed)
 	require.Equal(t, clparams.GloasVersion, reconstructed.Version())
+	require.Nil(t, reconstructed.GetProposerLookahead(), "only the first Fulu epoch may derive a missing lookahead")
 
 	got, err := reconstructed.Validators().HashSSZProgressive()
 	require.NoError(t, err)

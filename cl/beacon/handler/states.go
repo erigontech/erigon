@@ -1061,6 +1061,9 @@ func (a *ApiHandler) GetEthV1BeaconStatesProposerLookahead(w http.ResponseWriter
 		proposerLookahead = epochData.ProposerLookahead
 		if proposerLookahead == nil {
 			st, err := a.stateReader.ReadHistoricalState(ctx, tx, *slot)
+			if errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) {
+				return nil, randaoReadError(err)
+			}
 			if err != nil {
 				return nil, beaconhttp.NewEndpointError(
 					http.StatusInternalServerError,
