@@ -331,6 +331,9 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 				return sd.Commit(ctx, tx, func(tx kv.RwTx) (err error) {
 					collateToTxNum, err = execfinality.ResolveTxNum(ctx, tx, pe.sync.Cfg().MaxReorgDepth, initialCycle, pe.blockReader.TxnumReader())
 					return err
+				}, func(kv.RwTx) error {
+					pe.observeStateTransition(ctx, StateTransitionStartupCommitReady)
+					return nil
 				})
 			}
 			// The spent SD is closed by RunLoop; a fresh one opens for the next cycle.
