@@ -33,8 +33,8 @@ def run(plan, args):
 
 
 def configure_peers(plan, args):
-    # Fixed, trusted peers keep gossip penalties from extending a deliberate partition.
-    # Reuse the package's public test identities; Disruptoor controls connectivity.
+    # Lighthouse trusts known peers and Teku disables gossip scoring so penalties
+    # do not prolong the partition after Disruptoor clears it.
     participants = []
     peer_ids = []
     keys = PACKAGE + "/static_files/peerdas-node-keys/"
@@ -43,6 +43,8 @@ def configure_peers(plan, args):
             participant = dict(group)
             participant["count"] = 1
             index = len(participants) + 1
+            # The package uses the same test key across clients for each node index.
+            # Lodestar's peer ID therefore matches the Lighthouse or Teku key we mount.
             identity = json.decode(read_file(keys + "lodestar/node-key-file-{}/peer-id.json@{}".format(index, REVISION)))
             peer_ids.append(identity["id"])
             params = list(participant.get("cl_extra_params", []))

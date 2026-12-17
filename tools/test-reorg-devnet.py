@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Bounce a witness between two live CL branches, then verify recovery."""
+"""Move one node (the witness) from branch A to B and back to A.
+
+After the network reconnects, compare receipts and account proofs across nodes
+before and after restarting the witness's execution client. Check that the
+network keeps producing and finalizing blocks.
+"""
 
 import argparse
 from contextlib import ExitStack
@@ -128,6 +133,8 @@ def run(enclave):
         raise RPCUnavailable(f"node {node}: fork choice has no block {block_hash}")
 
     def blocks_at_common_height(minimum):
+        # Nodes can briefly disagree at the tip. Sample two blocks behind the
+        # slowest head and let callers compare hashes to see which nodes agree.
         height = min(int(block(node)["number"], 16) for node in node_ids) - 2
         if height < minimum:
             return None
@@ -193,9 +200,9 @@ def run(enclave):
 
     common = wait("common canonical chain", lambda: converged(1))
     start = int(common[0]["number"], 16)
-    # Six equal validator groups: A starts with one, B with two, and the witness
-    # only observes. Activating A's two reserves makes A heavier than B without
-    # either isolated branch having the two-thirds needed for finality.
+    # Of six equal validator groups, one starts on A and two on B. The witness
+    # only observes. Even with A's two reserves, neither isolated branch has
+    # the four groups needed for finality.
     try:
         for node in (2, witness, 6):
             validators(node, False)
@@ -234,6 +241,7 @@ def run(enclave):
 
         for node in (2, 6):
             validators(node, True)
+        # The reserve validators may be running before their votes affect fork choice.
         wait("A has greater fork-choice weight than B",
              lambda: branch_weight(branch_a_node, branch_a_hash) > branch_weight(witness, branch_b_hash))
         partition([left, right])
@@ -283,8 +291,9 @@ def run(enclave):
                     return f"receipt for {tx_hash} differs from {source_name} block receipts at {number}[{index}]"
 
         if missing_receipts:
-            # A transaction from B can be mined again while we query receipts.
-            # Only require receipts through the height reached before the queries.
+            # A missing receipt is valid unless the transaction was mined again on A.
+            # Scan only up to the witness head recorded before the queries. A later
+            # block could include the transaction after its receipt lookup.
             for number in range(start + 1, witness_head + 1):
                 source = branch_a_node if number <= agreed_height else witness
                 canonical = block(source, hex(number))
@@ -326,7 +335,8 @@ def run(enclave):
     recovered = wait("restarted witness EL catches up", lambda: converged(recovery_height))
     check_restored_branch(int(recovered[0]["number"], 16))
     check_state(recovered)
-    # Convergence trails the slowest node; require a block beyond every current EL head.
+    # A lagging node can catch up even if the network has stalled. Require a
+    # block and a finalized checkpoint newer than any node had at catch-up.
     head_after_recovery = retry("heads after recovery", lambda: max(int(block(node)["number"], 16) for node in node_ids))
     finalized_after_recovery = max(epoch for epoch, _ in retry("finality after recovery", finalized_checkpoints))
     recovered = wait("new execution blocks after recovery", lambda: converged(head_after_recovery + 1))

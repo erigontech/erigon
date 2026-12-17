@@ -111,7 +111,8 @@ class ReorgRecoveryTests(unittest.TestCase):
             if url.endswith("/v1/state"):
                 returning = partitioned and branches[4] == "B" and 5 in data["partitions"][0]["groups"][0]["node-index"]
                 if partitioned and (running_beacons or (returning and not votes_ready)):
-                    # Rule replacement briefly reconnects the network; B has more votes.
+                    # Model the loss of A if beacons can gossip during a rule change
+                    # or the witness returns before A has enough votes.
                     branches[:] = ["B"] * 6
                 previous = branches[:]
                 partitioned = True
