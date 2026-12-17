@@ -413,7 +413,7 @@ func TestSyncCommitteesRejectsSignatureOutsideG2BeforeThePool(t *testing.T) {
 		for range 200 {
 			require.ErrorIs(t, f.service.ProcessMessage(t.Context(), new(uint64), f.forged), ErrInvalidBlsSignature)
 		}
-		require.Zero(t, utils.BitsOnCount(f.contribution().AggregationBits))
+		require.Zero(t, utils.BitsOnCount(f.contribution(t).AggregationBits))
 	})
 
 	t.Run("batched", func(t *testing.T) {
@@ -443,7 +443,7 @@ func TestSyncCommitteesRejectsSignatureOutsideG2BeforeThePool(t *testing.T) {
 		require.NoError(t, <-validResult)
 		require.ElementsMatch(t, [][]byte{f.forged.SyncCommitteeMessage.Signature[:], f.valid.SyncCommitteeMessage.Signature[:]}, <-firstBatch)
 
-		contribution := f.contribution()
+		contribution := f.contribution(t)
 		wantBits := make([]byte, len(contribution.AggregationBits))
 		for _, position := range f.validPositions {
 			utils.FlipBitOn(wantBits, position)
@@ -466,9 +466,12 @@ type outsideG2SyncCommitteeFixture struct {
 	validPositions []int
 }
 
-func (f *outsideG2SyncCommitteeFixture) contribution() *cltypes.Contribution {
+func (f *outsideG2SyncCommitteeFixture) contribution(t *testing.T) *cltypes.Contribution {
+	t.Helper()
 	msg := f.valid.SyncCommitteeMessage
-	return f.pool.GetSyncContribution(msg.Slot, 0, msg.BeaconBlockRoot)
+	contribution, err := f.pool.GetSyncContribution(msg.Slot, 0, msg.BeaconBlockRoot)
+	require.NoError(t, err)
+	return contribution
 }
 
 func newOutsideG2SyncCommitteeFixture(t *testing.T) *outsideG2SyncCommitteeFixture {
@@ -518,7 +521,9 @@ func newOutsideG2SyncCommitteeFixture(t *testing.T) *outsideG2SyncCommitteeFixtu
 	ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
 	synced := synced_data.NewSyncedDataManager(cfg, true)
 	require.NoError(t, synced.OnHeadState(head))
-	pool := sync_contribution_pool.NewSyncContributionPool(cfg)
+	poolCfg := *cfg
+	poolCfg.AltairForkEpoch = 0
+	pool := sync_contribution_pool.NewSyncContributionPool(&poolCfg)
 	verifier := NewBatchSignatureVerifier(t.Context(), nil)
 	return &outsideG2SyncCommitteeFixture{
 		service:        NewSyncCommitteeMessagesService(cfg, ethClock, synced, pool, verifier, false),

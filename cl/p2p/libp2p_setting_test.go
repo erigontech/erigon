@@ -73,9 +73,8 @@ func sendRawRPC(t *testing.T, rpc []byte) bool {
 		_, _ = io.Copy(io.Discard, s)
 	})
 
-	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName("mainnet")
-	require.NoError(t, err)
-	manager := &p2pManager{cfg: &P2PConfig{NetworkConfig: networkConfig, BeaconConfig: beaconConfig}, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig)}
+	manager, _ := newTestManager(t, "mainnet")
+	beaconConfig := manager.cfg.BeaconConfig
 	tracer := &rpcReceiveTracer{received: make(chan struct{}, 1)}
 	opts, err := manager.pubsubOptions(beaconConfig)
 	require.NoError(t, err)
@@ -177,14 +176,22 @@ func TestGossipSubscriptionFilter(t *testing.T) {
 	require.ErrorIs(t, err, pubsub.ErrTooManySubscriptions)
 }
 
+func newTestManager(t *testing.T, network string) (*p2pManager, map[string]clparams.StateVersion) {
+	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName(network)
+	require.NoError(t, err)
+	manager := &p2pManager{cfg: &P2PConfig{NetworkConfig: networkConfig, BeaconConfig: beaconConfig}, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig)}
+	digests, err := manager.scheduledForkDigests(beaconConfig)
+	require.NoError(t, err)
+	return manager, digests
+}
+
 func newTestGossipSub(t *testing.T, network string) *pubsub.PubSub {
 	mn := mocknet.New()
 	t.Cleanup(func() { require.NoError(t, mn.Close()) })
 	host, err := mn.GenPeer()
 	require.NoError(t, err)
-	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName(network)
-	require.NoError(t, err)
-	manager := &p2pManager{cfg: &P2PConfig{NetworkConfig: networkConfig, BeaconConfig: beaconConfig}, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig)}
+	manager, _ := newTestManager(t, network)
+	beaconConfig := manager.cfg.BeaconConfig
 	psOpts, err := manager.pubsubOptions(beaconConfig)
 	require.NoError(t, err)
 	ps, err := pubsub.NewGossipSub(t.Context(), host, psOpts...)
@@ -267,9 +274,8 @@ func TestPubsubOptionsSendAttestationAheadOfQueuedColumns(t *testing.T) {
 	inbound := make(chan network.Stream, 1)
 	remote.SetStreamHandler(pubsub.GossipSubID_v11, func(s network.Stream) { inbound <- s })
 
-	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName("mainnet")
-	require.NoError(t, err)
-	manager := &p2pManager{cfg: &P2PConfig{NetworkConfig: networkConfig, BeaconConfig: beaconConfig}, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig)}
+	manager, _ := newTestManager(t, "mainnet")
+	networkConfig, beaconConfig := manager.cfg.NetworkConfig, manager.cfg.BeaconConfig
 	digest, err := manager.ethClock.ComputeForkDigest(beaconConfig.FuluForkEpoch)
 	require.NoError(t, err)
 	prefix := "/eth2/" + hex.EncodeToString(digest[:]) + "/"
@@ -393,9 +399,8 @@ func TestSeenMessagesTTLIsTwoEpochs(t *testing.T) {
 
 func TestPubsubHelloSubscriptionsFitPeerLimits(t *testing.T) {
 	t.Parallel()
-	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName("mainnet")
-	require.NoError(t, err)
-	manager := &p2pManager{cfg: &P2PConfig{NetworkConfig: networkConfig, BeaconConfig: beaconConfig}, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig)}
+	manager, _ := newTestManager(t, "mainnet")
+	networkConfig, beaconConfig := manager.cfg.NetworkConfig, manager.cfg.BeaconConfig
 	var topics []string
 	for _, epoch := range []uint64{beaconConfig.ElectraForkEpoch, beaconConfig.FuluForkEpoch} {
 		digest, err := manager.ethClock.ComputeForkDigest(epoch)
