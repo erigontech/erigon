@@ -189,6 +189,27 @@ func TestCommitGenesisBlockOverrideLeavesTheSpecGenesisAlone(t *testing.T) {
 		"applyOverrides must not reach the registered spec's Genesis")
 }
 
+// --override.bogota schedules Bogota on a datadir whose stored chain config has none.
+func TestCommitGenesisBlockOverrideBogota(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow test")
+	}
+
+	cfg := *chain.AllProtocolChanges
+	require.Nil(t, cfg.BogotaTime)
+	db := dbAtHeightOne(t, &cfg)
+
+	got, _, err := genesiswrite.CommitGenesisBlockWithOverride(
+		db, nil, "", nil, nil, common.NewUint64(1000), false, datadir.New(t.TempDir()), log.New(),
+	)
+	require.NoError(t, err)
+	require.NotNil(t, got.BogotaTime)
+	require.Equal(t, uint64(1000), *got.BogotaTime)
+	stored := readStoredChainConfig(t, db)
+	require.NotNil(t, stored.BogotaTime)
+	require.Equal(t, uint64(1000), *stored.BogotaTime)
+}
+
 func TestCommitGenesisBlockWithOverrideKeepStoredChainConfig(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
