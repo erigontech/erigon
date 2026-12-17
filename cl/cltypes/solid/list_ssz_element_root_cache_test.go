@@ -300,6 +300,7 @@ func TestElementRootCacheColdSiblings(t *testing.T) {
 		copies[i] = src.ShallowCopy()
 	}
 	want := explicitRoot(t, src)
+	countedHashes.Store(0)
 
 	var wg sync.WaitGroup
 	for _, l := range append([]*ListSSZ[*countedElem]{src}, copies...) {
@@ -310,6 +311,7 @@ func TestElementRootCacheColdSiblings(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	require.EqualValues(t, 500, countedHashes.Load())
 
 	for i, l := range append([]*ListSSZ[*countedElem]{src}, copies...) {
 		wg.Go(func() {
@@ -449,6 +451,8 @@ func TestElementRootCacheSwapAndPopRehashesOneElement(t *testing.T) {
 			swapAndPop(list, index)
 			require.LessOrEqual(t, hashesDuring(t, list), int64(1))
 			requireRoots(t, list)
+			src.invalidateRoots()
+			require.Zero(t, hashesDuring(t, src))
 			requireRoots(t, src)
 			require.Equal(t, 50, src.Len())
 			require.Equal(t, explicitRoot(t, newCachedList(sequence(50)...)), explicitRoot(t, src))
