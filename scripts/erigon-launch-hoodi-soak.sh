@@ -118,6 +118,11 @@ if [[ -n "${SOAK_NO_PUBLIC_TRACKERS:-}" ]]; then
   EXTRA_ARGS+=(--torrent.trackers.public.disable)
 fi
 
+# PORT_BASE shifts every listening port by a fixed amount so a second
+# consumer can run beside the soak's. 0 keeps the soak's own ports.
+PORT_BASE="${PORT_BASE:-0}"
+port() { echo $(( $1 + PORT_BASE )); }
+
 exec "$BIN" \
   --datadir="$DATADIR" \
   --chain=hoodi --prune.mode=minimal \
@@ -125,10 +130,12 @@ exec "$BIN" \
   --snap.p2p-manifest \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool \
   --http.timeouts.write="$HTTP_WRITE_TIMEOUT" \
-  --http.port=19545 --authrpc.port=19551 --private.api.addr=127.0.0.1:11590 \
-  --torrent.port=43369 --port=31503 \
-  --caplin.discovery.port=4750 --caplin.discovery.tcpport=4751 \
-  --caplin.discovery.quicport=4752 \
-  --sentinel.port=8490 --beacon.api.port=6260 --mcp.port=9260 \
+  --http.port="$(port 19545)" --authrpc.port="$(port 19551)" \
+  --private.api.addr=127.0.0.1:"$(port 11590)" \
+  --torrent.port="$(port 43369)" --port="$(port 31503)" \
+  --caplin.discovery.port="$(port 4750)" --caplin.discovery.tcpport="$(port 4751)" \
+  --caplin.discovery.quicport="$(port 4752)" \
+  --sentinel.port="$(port 8490)" --beacon.api.port="$(port 6260)" \
+  --mcp.port="$(port 9260)" \
   "${EXTRA_ARGS[@]}" \
   --log.console.verbosity=3 >"$LOG" 2>&1
