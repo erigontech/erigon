@@ -86,7 +86,11 @@ func initGenesis(ctx context.Context, cliCtx *cli.Command) error {
 			tracer.Hooks.OnBlockchainInit(genesis.Config)
 		}
 	}
-	_, block, err := genesiswrite.CommitGenesisBlock(chaindb, genesis, cliCtx.String(utils.ChainFlag.Name), datadir.New(cliCtx.String(utils.DataDirFlag.Name)), logger)
+	var chainName string
+	if isSetLineage(cliCtx, utils.ChainFlag.Name) {
+		chainName = cliCtx.String(utils.ChainFlag.Name)
+	}
+	_, block, err := genesiswrite.CommitGenesisBlock(chaindb, genesis, chainName, datadir.New(cliCtx.String(utils.DataDirFlag.Name)), logger)
 	if err != nil {
 		utils.Fatalf("Failed to write genesis block: %v", err)
 	}

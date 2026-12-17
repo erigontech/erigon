@@ -137,6 +137,21 @@ func (cfg *Cfg) CloseTorrentLogFile() error {
 	return nil
 }
 
+func (cfg *Cfg) SetWebseeds(webseeds []string) error {
+	if webseeds == nil {
+		return nil
+	}
+	cfg.WebSeedUrls = make([]string, 0, len(webseeds))
+	for _, webseed := range webseeds {
+		after, err := snapcfg.WebseedToUrl(webseed)
+		if err != nil {
+			return err
+		}
+		cfg.WebSeedUrls = append(cfg.WebSeedUrls, after+"/")
+	}
+	return nil
+}
+
 // Before options/flags applied.
 func defaultTorrentClientConfig() *torrent.ClientConfig {
 	// TODO: Add config dump in client status writer output...
@@ -312,16 +327,8 @@ func New(
 		LogPrefix:         "[Downloader] ",
 	}
 
-	cfg.WebSeedUrls = make([]string, 0, len(webseeds))
-	for _, webseed := range webseeds {
-		var after string
-		after, err = snapcfg.WebseedToUrl(webseed)
-		if err != nil {
-			return
-		}
-		// WebSeed URLs must have a trailing slash if the implementation should append the file
-		// name. In Erigon they don't, in anacrolix/torrent they do for our use case.
-		cfg.WebSeedUrls = append(cfg.WebSeedUrls, after+"/")
+	if err = cfg.SetWebseeds(webseeds); err != nil {
+		return
 	}
 
 	for value := range opts.WebseedDownloadRateLimit.Iter {
@@ -373,8 +380,12 @@ func LoadSnapshotsHashes(ctx context.Context, dirs datadir.Dirs, chainName strin
 // from the network. Should only occur when full preverified snapshot is complete. Probably doesn't
 // belong in this package, and neither does LoadSnapshotHashes.
 func SaveSnapshotHashes(dirs datadir.Dirs, chainName string) (err error) {
+	manifest := snapcfg.GetToml(chainName)
+	if len(manifest) == 0 {
+		return nil
+	}
 	// TODO: Should the file data be checked to match?
-	err = dir.WriteExclusiveFileWithFsync(dirs.PreverifiedPath(), snapcfg.GetToml(chainName), 0o444)
+	err = dir.WriteExclusiveFileWithFsync(dirs.PreverifiedPath(), manifest, 0o444)
 	if errors.Is(err, os.ErrExist) {
 		err = nil
 	}

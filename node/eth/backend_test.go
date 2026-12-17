@@ -11,8 +11,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
@@ -26,16 +28,26 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/state/statecfg"
-	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/chain/networkname"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/node"
+	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/nodecfg"
+	"github.com/erigontech/erigon/p2p"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 	"github.com/erigontech/erigon/txnprovider/shutter"
 )
+
+func (s *Ethereum) LocalP2PServerForTest() *p2p.Server {
+	if s.sentryProvider == nil || len(s.sentryProvider.Servers) == 0 {
+		return nil
+	}
+	return s.sentryProvider.Servers[0].GetP2PServer()
+}
 
 func TestShutterBlockStateUsesExecutionProgress(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
@@ -146,7 +158,7 @@ func TestSetUpBlockReaderRebuildsMissedAccessor(t *testing.T) {
 		return stages.SaveStageProgress(tx, stages.Snapshots, 1)
 	}))
 	cfg := ethconfig.Defaults
-	_, _, blockSnapshots, temporalDB, err := SetUpBlockReader(t.Context(), chainDB, dirs, &cfg, &chain.Config{ChainName: networkname.Test}, log.New(), nil)
+	_, _, blockSnapshots, temporalDB, err := SetUpBlockReader(t.Context(), chainDB, dirs, &cfg, log.New(), nil)
 	require.NoError(t, err)
 	t.Cleanup(blockSnapshots.Close)
 	t.Cleanup(temporalDB.Close)
@@ -173,7 +185,7 @@ func TestSetUpBlockReaderRefusesChaindataOfTheOtherTrie(t *testing.T) {
 			}))
 			cfg := ethconfig.Defaults
 			cfg.Snapshot.NoDownloader = true
-			_, _, blockSnapshots, temporalDB, err := SetUpBlockReader(t.Context(), chainDB, dirs, &cfg, &chain.Config{ChainName: networkname.Test}, log.New(), nil)
+			_, _, blockSnapshots, temporalDB, err := SetUpBlockReader(t.Context(), chainDB, dirs, &cfg, log.New(), nil)
 			if err == nil {
 				blockSnapshots.Close()
 				temporalDB.Close()
@@ -181,5 +193,32 @@ func TestSetUpBlockReaderRefusesChaindataOfTheOtherTrie(t *testing.T) {
 			require.ErrorContains(t, err, tc.wantErr)
 			require.ErrorContains(t, err, "`rm -rf '"+dirs.Chaindata+"'`")
 		})
+	}
+}
+
+func TestPrivateSharedGenesisKeepsSentryBootnodesEmpty(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	nc := &nodecfg.Config{
+		Dirs: dirs, MdbxDBSizeLimit: datasize.GB,
+		P2P: p2p.Config{PrivateKey: key, ListenAddr: "127.0.0.1:0", NoDiscovery: true, NoDial: true, MaxPeers: 1, MaxPendingPeers: 1, ProtocolVersion: []uint{direct.ETH68}},
+	}
+	g := NamedGenesisForTest(chainspec.Mainnet, "private-shadow")
+	require.Equal(t, chainspec.Mainnet.GenesisHash, SeedIdentityForTest(t, dirs, g, 0))
+	cfg := ethconfig.Defaults
+	cfg.Dirs, cfg.TxPool.Disable, cfg.InternalCL = dirs, true, false
+	cfg.Snapshot.ChainName, cfg.Snapshot.NoDownloader = "mainnet", true
+	stack, err := node.New(t.Context(), nc, log.New())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, stack.Close()) })
+	backend, err := New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, backend.Stop()) })
+	require.Equal(t, g.Config.ChainName, backend.ChainConfig().ChainName)
+	servers := backend.sentryProvider.Servers
+	require.Len(t, servers, 1)
+	if bootnodes := servers[0].GetP2PServer().Config.BootstrapNodes; len(bootnodes) != 0 {
+		t.Fatalf("private-shadow sentry configured %d public bootstrap nodes", len(bootnodes))
 	}
 }

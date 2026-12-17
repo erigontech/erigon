@@ -12,7 +12,9 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
@@ -30,13 +32,15 @@ type RemoteCheckpointSync struct {
 	beaconConfig *clparams.BeaconChainConfig
 	net          clparams.NetworkType
 	timeout      time.Duration
+	expectedRoot *common.Hash
 }
 
-func NewRemoteCheckpointSync(beaconConfig *clparams.BeaconChainConfig, net clparams.NetworkType) CheckpointSyncer {
+func NewRemoteCheckpointSync(beaconConfig *clparams.BeaconChainConfig, net clparams.NetworkType, expectedRoot *common.Hash) CheckpointSyncer {
 	return &RemoteCheckpointSync{
 		beaconConfig: beaconConfig,
 		net:          net,
 		timeout:      CheckpointHttpTimeout,
+		expectedRoot: expectedRoot,
 	}
 }
 
@@ -79,6 +83,14 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint sync read failed: %w", err)
 		}
+		if r.expectedRoot != nil {
+			if err := raw.ValidateGenesisValidatorsRootSSZ(*r.expectedRoot, marshaled); err != nil {
+				if mismatch, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
+					mismatch.Endpoint = uri
+				}
+				return nil, fmt.Errorf("checkpoint sync read failed: %w", err)
+			}
+		}
 
 		slot, err := utils.ExtractSlotFromSerializedBeaconState(marshaled)
 		if err != nil {
@@ -112,7 +124,7 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 	}
 
 	// Try all uris until one succeeds
-	var err error
+	var err, mismatch error
 	var beaconState *state.CachingBeaconState
 	for _, uri := range uris {
 		beaconState, err = fetchBeaconState(uri)
@@ -122,7 +134,13 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		if errors.Is(err, context.Canceled) {
 			return nil, err
 		}
+		if _, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
+			mismatch = err
+		}
 		log.Warn("[Checkpoint Sync] Failed to fetch beacon state", "uri", uri, "err", err)
+	}
+	if mismatch != nil {
+		return nil, mismatch
 	}
 	return nil, err
 }

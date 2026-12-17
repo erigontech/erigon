@@ -22,11 +22,15 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -35,17 +39,24 @@ import (
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
+	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/shards"
@@ -159,7 +170,7 @@ func newReporterHarness(t *testing.T, chainName string, frozen uint64, downloade
 			db:                 temporaltest.NewTestDB(t, datadir.New(t.TempDir())),
 			chainConfig:        &chain.Config{ChainName: chainName},
 			snapshotDownloader: downloader,
-			blockReader:        frozenBlockReader{frozen: frozen},
+			blockReader:        frozenBlockReader{frozen: frozen, freezing: ethconfig.BlocksFreezing{ChainName: chainName}},
 			notifier:           notifications,
 		},
 		events: events,
@@ -472,7 +483,7 @@ func TestSnapshotDownloadProgressReporterNoopWithoutProgressCapability(t *testin
 func TestSnapshotDownloadProgressReporterNoopWithoutStateSnapshotDownload(t *testing.T) {
 	h := newSeededReporterHarness(t, 0)
 	br := h.cfg.blockReader.(frozenBlockReader)
-	br.freezing = ethconfig.BlocksFreezing{DisableDownloadE3: true}
+	br.freezing.DisableDownloadE3 = true
 	h.cfg.blockReader = br
 
 	stop := startSnapshotDownloadProgressReporter(t.Context(), h.cfg)
@@ -532,19 +543,12 @@ func TestDownloadAndIndexSnapshotsRebuildsMissedAccessorBeforeSavingHashes(t *te
 	require.Len(t, accessors, 1)
 	require.NoError(t, dir.RemoveFile(accessors[0]))
 
-	db := temporaltest.NewTestDB(t, dirs)
+	seedPreverified(t, networkname.Bloatnet)
+	cfg := newManifestStage(t, dirs, ethconfig.BlocksFreezing{ChainName: networkname.Bloatnet}, chainspec.Bloatnet.Config.Copy(), &manifestDownloader{})
 	notADir := filepath.Join(t.TempDir(), "file")
 	require.NoError(t, os.WriteFile(notADir, nil, 0o600))
-	unsavableDirs := dirs
-	unsavableDirs.Snap = filepath.Join(notADir, "snapshots")
-	cfg := SnapshotsCfg{
-		db:          db,
-		chainConfig: &chain.Config{ChainName: networkname.Test},
-		dirs:        unsavableDirs,
-		blockReader: freezeblocks.NewBlockReader(db.(freezeblocks.HasBlockFiles).DebugBlockFiles()),
-		notifier:    shards.NewNotifications(nil),
-	}
-	rwTx, err := db.BeginTemporalRw(t.Context())
+	cfg.dirs.Snap = filepath.Join(notADir, "snapshots")
+	rwTx, err := cfg.db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
 	defer rwTx.Rollback()
 
@@ -552,4 +556,405 @@ func TestDownloadAndIndexSnapshotsRebuildsMissedAccessorBeforeSavingHashes(t *te
 	err = DownloadAndIndexSnapshotsIfNeed(s, t.Context(), rwTx, cfg, log.New())
 	require.ErrorContains(t, err, "saving snapshot hashes")
 	require.FileExists(t, accessors[0])
+}
+
+func withSnapshotRegistry(t *testing.T, run func(*testing.T)) {
+	t.Helper()
+	const key = "ERIGON_SNAPSHOT_STAGE_TEST"
+	if os.Getenv(key) == t.Name() {
+		run(t)
+		return
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=90s")
+	cmd.Env = append(os.Environ(), key+"="+t.Name(), "TMPDIR="+t.TempDir())
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+}
+
+type stageManifest []dbservices.DownloadRequest
+
+func blockManifest(end, seed int) stageManifest {
+	var files stageManifest
+	for i, kind := range []string{"headers", "bodies", "transactions"} {
+		files = append(files, dbservices.DownloadRequest{
+			Path:        fmt.Sprintf("v1.1-000000-%06d-%s.seg", end, kind),
+			TorrentHash: fmt.Sprintf("%040x", seed+i),
+		})
+	}
+	return append(files, dbservices.DownloadRequest{
+		Path: "history/v2.0-accounts.0-16.v", TorrentHash: fmt.Sprintf("%040x", seed+3),
+	})
+}
+
+func (m stageManifest) toml() []byte {
+	var b strings.Builder
+	for _, item := range m {
+		fmt.Fprintf(&b, "%q = %q\n", item.Path, item.TorrentHash)
+	}
+	return []byte(b.String())
+}
+
+type manifestDownloader struct {
+	progressDownloader
+	requests map[string]stageManifest
+	onFull   func()
+}
+
+func (d *manifestDownloader) Download(_ context.Context, req *downloaderproto.DownloadRequest) error {
+	if d.requests == nil {
+		d.requests = make(map[string]stageManifest)
+	}
+	for _, item := range req.Items {
+		if item.GetTorrentHash().GetHi() == nil {
+			return fmt.Errorf("missing torrent hash for %q", item.GetPath())
+		}
+		d.requests[req.LogTarget] = append(d.requests[req.LogTarget], dbservices.DownloadRequest{
+			Path: item.Path, TorrentHash: fmt.Sprintf("%x", gointerfaces.ConvertH160toAddress(item.TorrentHash)),
+		})
+	}
+	if req.LogTarget == "snapshots" && d.onFull != nil {
+		d.onFull()
+	}
+	return nil
+}
+
+func (d *manifestDownloader) checkRequests(t *testing.T, want stageManifest) {
+	t.Helper()
+	assert.Len(t, d.requests, 2)
+	assert.ElementsMatch(t, want[:2], d.requests["header-chain"], "header-chain")
+	assert.ElementsMatch(t, want, d.requests["snapshots"], "snapshots")
+}
+
+func newManifestStage(t *testing.T, dirs datadir.Dirs, freezing ethconfig.BlocksFreezing, cc *chain.Config, downloader dbservices.DownloaderClient) SnapshotsCfg {
+	t.Helper()
+	logger := log.New()
+	blocks := blocksnapshots.NewRoSnapshots(freezing, dirs.Snap, logger)
+	t.Cleanup(blocks.Close)
+	require.NoError(t, blocks.OpenFolder())
+	reader := freezeblocks.NewBlockReader(blocks)
+	agg := state.NewTest(dirs).MustOpen(t.Context())
+	db, err := temporal.New(mdbxtest.NewChainDB(t, dirs.Chaindata), agg, blocks)
+	require.NoError(t, err)
+	t.Cleanup(db.Close)
+	require.NoError(t, db.OpenStateSnapshots(t.Context()))
+	cfg := ethconfig.Defaults
+	cfg.Snapshot = freezing
+	retire := freezeblocks.NewBlockRetire(t.Context(), 1, dirs, reader, nil, db, cc, &cfg, nil, nil, logger)
+	t.Cleanup(retire.Close)
+	return StageSnapshotsCfg(db, cc, ethconfig.Sync{}, dirs, retire, downloader, reader,
+		shards.NewNotifications(nil), false, false, 0, false, prune.ArchiveMode, nil, nil)
+}
+
+func runManifestStage(t *testing.T, cfg SnapshotsCfg) {
+	t.Helper()
+	s := &StageState{ID: stages.Snapshots, CurrentSyncCycle: CurrentSyncCycleInfo{IsFirstCycle: true}}
+	require.False(t, cfg.blockReader.Snapshots().DownloadReady())
+	require.NoError(t, cfg.db.Update(t.Context(), func(tx kv.RwTx) error {
+		return SpawnStageSnapshots(s, t.Context(), tx, cfg, log.New())
+	}))
+	require.True(t, cfg.blockReader.Snapshots().DownloadReady())
+}
+
+func checkSavedManifest(t *testing.T, dirs datadir.Dirs, want stageManifest) {
+	t.Helper()
+	got, err := os.ReadFile(dirs.PreverifiedPath())
+	require.NoError(t, err)
+	assert.Equal(t, want.toml(), got, "saved preverified.toml")
+}
+
+func checkNoManifest(t *testing.T, dirs datadir.Dirs) {
+	t.Helper()
+	_, err := os.Stat(dirs.PreverifiedPath())
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestSnapshotStageRequestsAndSavesPublicManifest(t *testing.T) {
+	withSnapshotRegistry(t, func(t *testing.T) {
+		require.Equal(t, chainspec.Mainnet.GenesisHash, chainspec.Bloatnet.GenesisHash)
+		check := func(public string, config *chain.Config, files stageManifest) {
+			t.Run(public+"/"+config.ChainName, func(t *testing.T) {
+				d := &manifestDownloader{}
+				dirs := datadir.New(t.TempDir())
+				cc := config.Copy()
+				runManifestStage(t, newManifestStage(t, dirs, ethconfig.BlocksFreezing{ChainName: public}, cc, d))
+				assert.Equal(t, config.ChainName, cc.ChainName)
+				d.checkRequests(t, files)
+				checkSavedManifest(t, dirs, files)
+			})
+		}
+		sepolia := blockManifest(10, 300)
+		require.NoError(t, snapcfg.SetToml(networkname.Sepolia, sepolia.toml(), false))
+		for _, pair := range []struct{ mainnet, bloatnet stageManifest }{
+			{blockManifest(500, 100), blockManifest(100, 200)},
+			{blockManifest(100, 1000), blockManifest(100, 1100)},
+		} {
+			require.NoError(t, snapcfg.SetToml(networkname.Mainnet, pair.mainnet.toml(), false))
+			require.NoError(t, snapcfg.SetToml(networkname.Bloatnet, pair.bloatnet.toml(), false))
+			check(networkname.Mainnet, chainspec.Mainnet.Config, pair.mainnet)
+			check(networkname.Mainnet, chainspec.Bloatnet.Config, pair.mainnet)
+			check(networkname.Bloatnet, chainspec.Mainnet.Config, pair.bloatnet)
+		}
+		for _, name := range []string{"private-override", ""} {
+			cc := chainspec.Sepolia.Config.Copy()
+			cc.ChainName = name
+			check(networkname.Sepolia, cc, sepolia)
+		}
+	})
+}
+
+func TestCustomSnapshotStageRequestsAndSavesNoPublicManifest(t *testing.T) {
+	withSnapshotRegistry(t, func(t *testing.T) {
+		for i, spec := range []chainspec.Spec{chainspec.Mainnet, chainspec.Sepolia} {
+			files := blockManifest(100, 400+10*i)
+			require.NoError(t, snapcfg.SetToml(spec.Name, files.toml(), false))
+			t.Run(spec.Name, func(t *testing.T) {
+				d := &manifestDownloader{}
+				dirs := datadir.New(t.TempDir())
+				runManifestStage(t, newManifestStage(t, dirs, ethconfig.BlocksFreezing{ChainName: spec.Name}, spec.Config.Copy(), d))
+				d.checkRequests(t, files)
+				assert.Equal(t, 1, d.resetCount())
+				checkSavedManifest(t, dirs, files)
+			})
+		}
+		check := func(cc *chain.Config) {
+			t.Run("custom/config="+cc.ChainName, func(t *testing.T) {
+				d := &manifestDownloader{}
+				dirs := datadir.New(t.TempDir())
+				runManifestStage(t, newManifestStage(t, dirs, ethconfig.BlocksFreezing{}, cc.Copy(), d))
+				assert.Empty(t, d.requests, "custom chain requested public items")
+				assert.Zero(t, d.resetCount(), "custom chain started public progress")
+				checkNoManifest(t, dirs)
+			})
+		}
+		for _, cc := range []*chain.Config{chainspec.Mainnet.Config, chainspec.Sepolia.Config, {ChainName: "private"}, {}} {
+			check(cc)
+		}
+		require.NoError(t, snapcfg.SetToml(networkname.Mainnet, blockManifest(100, 1000).toml(), false))
+		require.NoError(t, snapcfg.SetToml(networkname.Bloatnet, blockManifest(100, 1100).toml(), false))
+		check(chainspec.Mainnet.Config)
+		check(chainspec.Bloatnet.Config)
+	})
+}
+
+type skippedDownload struct {
+	mode     string
+	spec     *chainspec.Spec
+	freezing ethconfig.BlocksFreezing
+}
+
+func (tc skippedDownload) run(t *testing.T, dirs datadir.Dirs, files stageManifest) {
+	t.Helper()
+	d := &manifestDownloader{}
+	var downloader dbservices.DownloaderClient
+	if tc.freezing.NoDownloader || tc.freezing.DisableDownloadE3 {
+		downloader = d
+	}
+	tc.freezing.ChainName = tc.spec.Name
+	runManifestStage(t, newManifestStage(t, dirs, tc.freezing, tc.spec.Config.Copy(), downloader))
+	if tc.freezing.NoDownloader {
+		assert.Empty(t, d.requests)
+		assert.Zero(t, d.resetCount())
+	}
+	if tc.freezing.DisableDownloadE3 && len(files) > 0 {
+		d.checkRequests(t, files[:3])
+		assert.Zero(t, d.resetCount())
+	}
+}
+
+func forSkippedDownloads(t *testing.T, check func(*testing.T, skippedDownload)) {
+	t.Helper()
+	withSnapshotRegistry(t, func(t *testing.T) {
+		for _, tc := range []skippedDownload{
+			{"nil", &chainspec.Mainnet, ethconfig.BlocksFreezing{}},
+			{"NoDownloader", &chainspec.Sepolia, ethconfig.BlocksFreezing{NoDownloader: true}},
+			{"DisableDownloadE3", &chainspec.Bloatnet, ethconfig.BlocksFreezing{DisableDownloadE3: true}},
+		} {
+			t.Run(tc.mode, func(t *testing.T) { check(t, tc) })
+		}
+	})
+}
+
+func downloadPublishedManifest(t *testing.T, dirs datadir.Dirs, spec chainspec.Spec, files stageManifest) {
+	t.Helper()
+	d := downloadWithManifest(t, dirs, spec, files, files)
+	d.checkRequests(t, files)
+}
+
+func downloadWithManifest(t *testing.T, dirs datadir.Dirs, spec chainspec.Spec, published, want stageManifest) *manifestDownloader {
+	t.Helper()
+	source := filepath.Join(t.TempDir(), spec.Name+".toml")
+	require.NoError(t, os.WriteFile(source, published.toml(), 0o600))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, source)
+	require.NoError(t, downloadercfg.LoadSnapshotsHashes(t.Context(), dirs, spec.Name, ""))
+	assert.Equal(t, want.toml(), snapcfg.GetToml(spec.Name), "loaded manifest")
+	d := &manifestDownloader{}
+	runManifestStage(t, newManifestStage(t, dirs, ethconfig.BlocksFreezing{ChainName: spec.Name}, spec.Config.Copy(), d))
+	checkSavedManifest(t, dirs, want)
+	return d
+}
+
+func TestSkippedSnapshotDownloadDoesNotPinManifestOnRestart(t *testing.T) {
+	forSkippedDownloads(t, func(t *testing.T, tc skippedDownload) {
+		spec := *tc.spec
+		next := blockManifest(500, 600)
+		for _, loaded := range []bool{false, true} {
+			t.Run(fmt.Sprintf("loaded=%t", loaded), func(t *testing.T) {
+				dirs := datadir.New(t.TempDir())
+				var files stageManifest
+				if loaded {
+					files = blockManifest(100, 500)
+					require.NoError(t, snapcfg.SetToml(spec.Name, files.toml(), false))
+				} else {
+					require.Empty(t, snapcfg.GetToml(spec.Name))
+				}
+				saved := loaded && tc.freezing.DisableDownloadE3
+				t.Run("skip", func(t *testing.T) {
+					tc.run(t, dirs, files)
+					if saved {
+						checkSavedManifest(t, dirs, files)
+					} else {
+						checkNoManifest(t, dirs)
+					}
+				})
+				t.Run("restart", func(t *testing.T) {
+					if saved {
+						d := downloadWithManifest(t, dirs, spec, next, files)
+						assert.Empty(t, d.requests)
+					} else {
+						downloadPublishedManifest(t, dirs, spec, next)
+					}
+				})
+			})
+		}
+		t.Run("fresh", func(t *testing.T) {
+			downloadPublishedManifest(t, datadir.New(t.TempDir()), spec, next)
+		})
+	})
+}
+
+func TestSkippedSnapshotDownloadPreservesExistingManifest(t *testing.T) {
+	forSkippedDownloads(t, func(t *testing.T, tc skippedDownload) {
+		spec := *tc.spec
+		dirs := datadir.New(t.TempDir())
+		original := blockManifest(100, 800)
+		t.Run("download", func(t *testing.T) {
+			downloadPublishedManifest(t, dirs, spec, original)
+		})
+		next := blockManifest(500, 900)
+		require.NoError(t, snapcfg.SetToml(spec.Name, next.toml(), false))
+		tc.run(t, dirs, next)
+		checkSavedManifest(t, dirs, original)
+	})
+}
+
+func TestSnapshotStageProgressUsesPublicHeaderTip(t *testing.T) {
+	withSnapshotRegistry(t, func(t *testing.T) {
+		snapshotDownloadProgressInterval = 5 * time.Millisecond
+		require.NoError(t, snapcfg.SetToml(networkname.Mainnet, blockManifest(500, 100).toml(), false))
+		require.NoError(t, snapcfg.SetToml(networkname.Bloatnet, blockManifest(100, 200).toml(), false))
+		for _, tc := range []struct {
+			public string
+			config *chain.Config
+			tip    uint64
+		}{
+			{networkname.Mainnet, chainspec.Mainnet.Config, 499_999},
+			{networkname.Mainnet, chainspec.Bloatnet.Config, 499_999},
+			{networkname.Bloatnet, chainspec.Mainnet.Config, 99_999},
+		} {
+			t.Run(tc.public+"/"+tc.config.ChainName, func(t *testing.T) {
+				d := &manifestDownloader{}
+				cfg := newManifestStage(t, datadir.New(t.TempDir()), ethconfig.BlocksFreezing{ChainName: tc.public}, tc.config.Copy(), d)
+				events, cancel := cfg.notifier.Events.AddSyncStateSubscription()
+				defer cancel()
+				var tip uint64
+				d.onFull = func() {
+					if d.resetCount() != 0 {
+						d.set(1, 2)
+						tip = (&reporterHarness{events: events}).awaitEvent(t).LastNewBlockSeen
+					}
+				}
+				runManifestStage(t, cfg)
+				require.Equal(t, tc.tip, tip, "public %s progress tip = %d", tc.public, tip)
+			})
+		}
+	})
+}
+
+func TestSnapshotStageBlobWindowUsesPublicName(t *testing.T) {
+	withSnapshotRegistry(t, func(t *testing.T) {
+		el := blockManifest(100, 700)
+		blobs := stageManifest{
+			{Path: "v1.1-008720-008730-blobsidecars.seg", TorrentHash: strings.Repeat("a", 40)},
+			{Path: "v1.1-008730-008740-blobsidecars.seg", TorrentHash: strings.Repeat("b", 40)},
+			{Path: "v1.1-008860-008870-blobsidecars.seg", TorrentHash: strings.Repeat("c", 40)},
+			{Path: "v1.1-008990-009000-blobsidecars.seg", TorrentHash: strings.Repeat("d", 40)},
+		}
+		files := slices.Concat(el, blobs)
+		for _, name := range []string{networkname.Sepolia, networkname.Gnosis} {
+			require.NoError(t, snapcfg.SetToml(name, files.toml(), false))
+		}
+		for _, tc := range []struct {
+			public string
+			config *chain.Config
+			window uint64
+			first  int
+		}{
+			{networkname.Sepolia, chainspec.Sepolia.Config, 131_104, 2},
+			{networkname.Sepolia, chainspec.Gnosis.Config, 131_104, 2},
+			{networkname.Gnosis, chainspec.Sepolia.Config, 262_160, 1},
+			{"", chainspec.Sepolia.Config, math.MaxUint64, 0},
+			{"", chainspec.Gnosis.Config, math.MaxUint64, 0},
+		} {
+			t.Run(tc.config.ChainName+"/public="+tc.public, func(t *testing.T) {
+				d := &manifestDownloader{}
+				cfg := newManifestStage(t, datadir.New(t.TempDir()), ethconfig.BlocksFreezing{ChainName: tc.public}, tc.config.Copy(), d)
+				cfg.caplin, cfg.blobs, cfg.blobsFromSlot = true, true, 9_000_000
+				got := snapshotBlobRetention(cfg).ServeWindowSlots
+				assert.Equal(t, tc.window, got, "public %q blob window = %d slots", tc.public, got)
+				runManifestStage(t, cfg)
+				if tc.public == "" {
+					assert.Empty(t, d.requests)
+				} else {
+					d.checkRequests(t, slices.Concat(el, blobs[tc.first:]))
+				}
+			})
+		}
+	})
+}
+
+func TestSnapshotStageWithoutLoadedManifestDoesNotSaveHashes(t *testing.T) {
+	withSnapshotRegistry(t, func(t *testing.T) {
+		for _, spec := range []chainspec.Spec{chainspec.Sepolia, chainspec.Mainnet} {
+			t.Run(spec.Name, func(t *testing.T) {
+				require.Empty(t, snapcfg.GetToml(spec.Name))
+				dirs := datadir.New(t.TempDir())
+				d := &manifestDownloader{}
+				runManifestStage(t, newManifestStage(t, dirs, ethconfig.BlocksFreezing{ChainName: spec.Name}, spec.Config.Copy(), d))
+				assert.Empty(t, d.requests)
+				checkNoManifest(t, dirs)
+				downloadPublishedManifest(t, datadir.New(t.TempDir()), spec, blockManifest(100, 1200))
+			})
+		}
+	})
+}
+
+func TestSnapshotStageDoesNotPinEmptyTOML(t *testing.T) {
+	withSnapshotRegistry(t, func(t *testing.T) {
+		spec := chainspec.Hoodi
+		dirs := datadir.New(t.TempDir())
+		source := filepath.Join(t.TempDir(), "hoodi.toml")
+		t.Setenv(snapcfg.RemotePreverifiedEnvKey, source)
+		require.NoError(t, os.WriteFile(source, []byte("\n"), 0o600))
+		require.NoError(t, downloadercfg.LoadSnapshotsHashes(t.Context(), dirs, spec.Name, ""))
+		d := &manifestDownloader{}
+		runManifestStage(t, newManifestStage(t, dirs, ethconfig.BlocksFreezing{ChainName: spec.Name}, spec.Config.Copy(), d))
+		require.Empty(t, d.requests)
+		checkNoManifest(t, dirs)
+
+		require.NoError(t, os.WriteFile(source, blockManifest(100, 42).toml(), 0o600))
+		require.NoError(t, downloadercfg.LoadSnapshotsHashes(t.Context(), dirs, spec.Name, ""))
+		cfg, known := snapcfg.KnownCfg(spec.Name)
+		require.True(t, known)
+		require.Equal(t, uint64(99_999), cfg.ExpectBlocks, "restart with local=%t", cfg.Local)
+	})
 }

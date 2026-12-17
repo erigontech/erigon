@@ -128,11 +128,7 @@ func RegisterChainSpec(name string, spec Spec) {
 	registeredChainsByName[name] = spec
 
 	// Use custom NetworkID if specified, otherwise use ChainID
-	networkID := spec.NetworkID
-	if networkID == 0 {
-		networkID = spec.Config.ChainID.Uint64()
-	}
-	NetworkNameByID[networkID] = name
+	NetworkNameByID[spec.NetworkIDOrChainID()] = name
 }
 
 type Spec struct {
@@ -144,6 +140,13 @@ type Spec struct {
 	Bootnodes        []string // list of bootnodes for the chain, if any
 	DNSNetwork       string   // address of a public DNS-based node list. See https://github.com/ethereum/discv4-dns-lists for more information.
 	NetworkID        uint64   // Optional custom network ID (defaults to ChainID if 0)
+}
+
+func (cs Spec) NetworkIDOrChainID() uint64 {
+	if cs.NetworkID != 0 {
+		return cs.NetworkID
+	}
+	return cs.Config.ChainID.Uint64()
 }
 
 func (cs Spec) IsEmpty() bool {

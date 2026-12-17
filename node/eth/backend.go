@@ -32,6 +32,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/erigontech/mdbx-go/mdbx"
 	"github.com/holiman/uint256"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
@@ -77,6 +78,8 @@ import (
 	"github.com/erigontech/erigon/diagnostics/mem"
 	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/chain"
+	chainidentity "github.com/erigontech/erigon/execution/chain/identity"
+	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/engineapi"
 	"github.com/erigontech/erigon/execution/engineapi/engine_block_downloader"
@@ -84,6 +87,7 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
 	execp2p "github.com/erigontech/erigon/execution/p2p"
+	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/stagedsync"
@@ -176,6 +180,7 @@ type Ethereum struct {
 	syncPruneOrder     stagedsync.PruneOrder
 
 	downloaderClient dbservices.DownloaderClient
+	caplinErr        chan error
 
 	notifications *shards.Notifications
 
@@ -302,11 +307,39 @@ func New(
 	stack.Config().ExecWorkerCount = config.Sync.ExecWorkerCount
 	rawChainDB, err := node.OpenDatabase(ctx, stack.Config(), dbcfg.ChainDB, "", false, logger)
 	if err != nil {
+		if errors.Is(err, mdbx.Invalid) || errors.Is(err, mdbx.Corrupted) {
+			return nil, unreadableChaindata(err)
+		}
 		return nil, err
 	}
 	latestBlockBuiltStore := builder.NewLatestBlockBuiltStore()
+	var identity chainidentity.Identity
+	var chainConfig *chain.Config
+	var genesis *types.Block
 
-	if err := rawChainDB.Update(context.Background(), func(tx kv.RwTx) error {
+	if err := rawChainDB.Update(context.Background(), func(tx kv.RwTx) (err error) {
+		identity, err = resolveChainIdentity(tx, config)
+		if err != nil {
+			return err
+		}
+		chainConfig, genesis, err = setupGenesisTx(tx, config, identity.Name, dirs, logger)
+		if err != nil {
+			return err
+		}
+		if !config.ExplicitNetworkID {
+			if identity.Kind == chainidentity.Known {
+				spec, err := chainspec.ChainSpecByName(identity.Name)
+				if err != nil {
+					return err
+				}
+				config.NetworkID = spec.NetworkIDOrChainID()
+			} else if id := chainConfig.ChainID; id != nil && id.IsUint64() && !id.IsZero() {
+				config.NetworkID = id.Uint64()
+			} else {
+				logger.Warn("Custom chain ID cannot be used as a network ID, set --networkid to override", "networkid", config.NetworkID)
+			}
+		}
+
 		var notChanged bool
 
 		inConfig := config.PersistReceiptsCacheV2
@@ -342,10 +375,14 @@ func New(
 			return err
 		}
 
-		return nil
+		// Seed erigondb.toml with the first-start commitment regime (--commitment.plainValues) before SetUpBlockReader reads it.
+		_, err = state.ResolveErigonDBSettingsWithRefsDefault(dirs, logger, config.Snapshot.NoDownloader || identity.PublicName() == "", config.CommitmentRefsFirstStart())
+		return err
 	}); err != nil {
+		rawChainDB.Close()
 		return nil, err
 	}
+	notifyBlockchainInit(tracer, chainConfig)
 
 	ctx, ctxCancel := context.WithCancel(context.Background())
 
@@ -368,18 +405,25 @@ func New(
 		},
 	}
 
-	// Seed erigondb.toml with the first-start commitment regime (--commitment.plainValues)
-	// before genesis-root computation. On a legacy datadir GenesisToBlock resolves erigondb
-	// settings against the real dir and would create erigondb.toml with the default regime,
-	// which the later flag-aware resolve in SetUpBlockReader then reads as pre-existing and
-	// drops the flag. Seeding here first makes --commitment.plainValues stick.
-	if _, err := state.ResolveErigonDBSettingsWithRefsDefault(dirs, logger, config.Snapshot.NoDownloader, config.CommitmentRefsFirstStart()); err != nil {
-		return nil, err
+	publicName := identity.PublicName()
+	config.Snapshot.ChainName = publicName
+	if downloaderCfg != nil {
+		downloaderCfg = new(*downloaderCfg)
+		downloaderCfg.ChainName = publicName
 	}
-
-	chainConfig, genesis, err := setupGenesis(rawChainDB, config, dirs, logger, tracer)
-	if err != nil {
-		return nil, err
+	if _, _, networkID, err := clparams.GetConfigsByNetworkName(publicName); err == nil {
+		config.CaplinConfig.NetworkId = networkID
+	} else if identity.Kind != chainidentity.Custom || !config.CaplinConfig.IsDevnet() {
+		config.CaplinConfig.NetworkId = clparams.CustomNetwork
+	}
+	config.InternalCL = config.InternalCL && (clparams.EmbeddedSupported(uint64(config.CaplinConfig.NetworkId)) || config.CaplinConfig.IsDevnet())
+	if downloaderCfg != nil && publicName != "" && downloaderCfg.WebSeedUrls == nil {
+		webseeds, _ := snapcfg.Webseeds(ctx, publicName)
+		if err := downloaderCfg.SetWebseeds(webseeds); err != nil {
+			ctxCancel()
+			rawChainDB.Close()
+			return nil, fmt.Errorf("parse webseed for chain %q: %w", publicName, err)
+		}
 	}
 	backend.chainConfig = chainConfig
 	backend.genesisBlock = genesis
@@ -397,7 +441,7 @@ func New(
 
 	// Check if we have an already initialized chain and fall back to
 	// that if so. Otherwise we need to generate a new genesis spec.
-	blockReader, blockWriter, allSnapshots, temporalDb, err := SetUpBlockReader(ctx, rawChainDB, config.Dirs, config, chainConfig, logger, segmentsBuildLimiter)
+	blockReader, blockWriter, allSnapshots, temporalDb, err := SetUpBlockReader(ctx, rawChainDB, config.Dirs, config, logger, segmentsBuildLimiter)
 	if err != nil {
 		return nil, err
 	}
@@ -443,7 +487,19 @@ func New(
 		return nil, err
 	}
 
+	discoveryChain := publicName
+	if _, known := chainspec.NetworkNameByID[config.NetworkID]; config.ExplicitNetworkID && !config.ExplicitChain && !known {
+		discoveryChain = ""
+	}
 	p2pConfig := stack.Config().P2P
+	if p2pConfig.StaticNodes == nil {
+		p2pConfig.StaticNodes, err = enode.ParseNodesFromURLs(chainspec.StaticPeerURLsOfChain(discoveryChain))
+		if err != nil {
+			ctxCancel()
+			rawChainDB.Close()
+			return nil, fmt.Errorf("parse static peers: %w", err)
+		}
+	}
 
 	// Sentry component: owns the P2P stack (servers, direct sentry clients, or
 	// external gRPC connections per --sentry.api.addr). The Provider's Configure +
@@ -460,7 +516,7 @@ func New(
 		Genesis:          genesis,
 		BlockReader:      blockReader,
 		EthDiscoveryURLs: backend.config.EthDiscoveryURLs,
-		ChainName:        config.Snapshot.ChainName,
+		ChainName:        discoveryChain,
 		NodesDir:         stack.Config().Dirs.Nodes,
 		Events:           backend.notifications.Events,
 		Logger:           logger,
@@ -927,8 +983,8 @@ func New(
 	)
 	backend.engineBackendRPC = engineBackendRPC
 	// If we choose not to run a consensus layer, run our embedded.
-	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || config.CaplinConfig.IsDevnet()) {
-		config.CaplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
+	if config.InternalCL {
+		backend.caplinErr = make(chan error, 1)
 		config.CaplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
 		if config.CaplinConfig.EnableEngineAPI {
 			executionEngine, err = executionclient.NewExecutionClientEngineLocal(
@@ -947,6 +1003,7 @@ func New(
 			if err := caplin1.RunCaplinService(ctx, executionEngine, config.CaplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
 				if !errors.Is(err, context.Canceled) {
 					logger.Error("could not start caplin", "err", err)
+					backend.caplinErr <- err
 				}
 			}
 			ctxCancel()
@@ -1166,53 +1223,106 @@ func (s *Ethereum) shutterBlockState(ctx context.Context) (shutter.BlockState, e
 func (s *Ethereum) ChainKV() kv.RwDB            { return s.chainDB }
 func (s *Ethereum) NetVersion() (uint64, error) { return s.networkID, nil }
 
-func setupGenesis(db kv.RwDB, config *ethconfig.Config, dirs datadir.Dirs, logger log.Logger, tracer *tracers.Tracer) (*chain.Config, *types.Block, error) {
-	var chainConfig *chain.Config
-	var genesisBlock *types.Block
-	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
-		genesisSpec, err := selectGenesis(tx, config)
-		if err != nil {
-			return err
-		}
+func unreadableChaindata(err error) error {
+	return fmt.Errorf("cannot read chaindata; remove the chaindata directory and run again with --chain: %w", err)
+}
 
-		chainConfig, genesisBlock, err = genesiswrite.WriteGenesisBlock(tx, genesisSpec, config.Snapshot.ChainName, config.OverrideOsakaTime, config.OverrideAmsterdamTime, config.KeepStoredChainConfig, dirs, logger)
-		return err
-	}); err != nil {
-		if _, ok := errors.AsType[*chain.ConfigCompatError](err); ok {
-			// The rejected config is not written, so starting would run this process on a schedule
-			// the database contradicts, with no path back to agreement short of a rewind.
-			return nil, nil, fmt.Errorf("incompatible chain config: %w", err)
+func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Identity, error) {
+	osaka, amsterdam := config.OverrideOsakaTime, config.OverrideAmsterdamTime
+	if config.GenesisFromFile {
+		osaka, amsterdam = nil, nil
+	}
+	identity, saved, err := genesiswrite.ReadGenesisIdentity(tx, osaka, amsterdam, !config.GenesisFromFile)
+	if err != nil {
+		return chainidentity.Identity{}, unreadableChaindata(err)
+	}
+	if saved != nil && !config.GenesisFromFile {
+		config.Genesis = saved
+	}
+	effective := config.Snapshot.ChainName
+	if identity.Kind == chainidentity.Empty || config.GenesisFromFile {
+		if config.Genesis == nil && !config.GenesisFromFile {
+			config.Genesis = chainspec.Mainnet.Genesis()
+			effective = chainspec.Mainnet.Name
 		}
+		genesis := config.Genesis
+		if genesis == nil || genesis.Config == nil {
+			return chainidentity.Identity{}, types.ErrGenesisNoConfig
+		}
+		hash, err := genesiswrite.GenesisHashWithOverrides(genesis, config.OverrideOsakaTime, config.OverrideAmsterdamTime)
+		if err != nil {
+			return chainidentity.Identity{}, err
+		}
+		if identity.Kind == chainidentity.Empty {
+			if !config.GenesisFromFile {
+				if named := chainidentity.New(hash, effective); named.Kind == chainidentity.Known {
+					return named, nil
+				}
+			}
+			return chainidentity.New(hash, genesis.Config.ChainName), nil
+		}
+		if hash != identity.Hash {
+			return chainidentity.Identity{}, &genesiswrite.GenesisMismatchError{Stored: identity.Hash, New: hash}
+		}
+	}
+	if config.ExplicitChain {
+		identity = identity.WithExplicitName(effective)
+	}
+	checkName := config.ExplicitChain || (!config.GenesisFromFile && effective != "")
+	if identity.Kind == chainidentity.Known && checkName && identity.Name != effective {
+		return identity, fmt.Errorf("stored chain %q does not match effective chain %q", identity.Name, effective)
+	}
+	if identity.Kind == chainidentity.Custom && config.ExplicitChain && effective != networkname.Dev {
+		return identity, fmt.Errorf("explicit chain %q does not match custom genesis %x", effective, identity.Hash)
+	}
+	return identity, nil
+}
+
+func setupGenesisTx(tx kv.RwTx, config *ethconfig.Config, chainName string, dirs datadir.Dirs, logger log.Logger) (*chain.Config, *types.Block, error) {
+	genesisSpec, err := selectGenesis(tx, config)
+	if err != nil {
 		return nil, nil, err
 	}
+	chainConfig, genesisBlock, err := genesiswrite.WriteGenesisBlock(tx, genesisSpec, chainName, config.OverrideOsakaTime, config.OverrideAmsterdamTime, config.KeepStoredChainConfig, dirs, logger)
+	if errors.Is(err, protocol.ErrNoGenesis) {
+		return nil, nil, unreadableChaindata(err)
+	}
+	if _, ok := errors.AsType[*chain.ConfigCompatError](err); ok {
+		// The rejected config is not written, so starting would run this process on a schedule
+		// the database contradicts, with no path back to agreement short of a rewind.
+		return nil, nil, fmt.Errorf("incompatible chain config: %w", err)
+	}
+	return chainConfig, genesisBlock, err
+}
+
+func notifyBlockchainInit(tracer *tracers.Tracer, chainConfig *chain.Config) {
 	if tracer != nil && tracer.Hooks != nil && tracer.Hooks.OnBlockchainInit != nil {
 		tracer.Hooks.OnBlockchainInit(chainConfig)
 	}
-	return chainConfig, genesisBlock, nil
 }
 
 // selectGenesis returns an explicit genesis for the writer to validate.
-// Otherwise, any stored genesis replaces config.Genesis. If block 0 exists,
-// this path returns nil so the writer uses the stored block.
+// Otherwise, a stored genesis replaces config.Genesis only if block 0 exists.
+// This path returns nil so the writer uses the stored block.
 func selectGenesis(tx kv.Tx, config *ethconfig.Config) (*types.Genesis, error) {
 	if config.GenesisFromFile {
 		return config.Genesis, nil
 	}
-	storedGenesis, err := rawdb.ReadGenesis(tx)
+	storedHash, err := rawdb.ReadCanonicalHash(tx, 0)
+	if err != nil {
+		return nil, err
+	}
+	if storedHash == (common.Hash{}) {
+		return config.Genesis, nil
+	}
+	storedGenesis, err := rawdb.ReadGenesis(tx) // fallback to db content
 	if err != nil {
 		return nil, err
 	}
 	if storedGenesis != nil {
 		config.Genesis = storedGenesis
 	}
-	storedHash, err := rawdb.ReadCanonicalHash(tx, 0)
-	if err != nil {
-		return nil, err
-	}
-	if storedHash != (common.Hash{}) { // fallback to db content
-		return nil, nil
-	}
-	return config.Genesis, nil
+	return nil, nil
 }
 
 func (s *Ethereum) NetPeerCount() (uint64, error) {
@@ -1273,12 +1383,11 @@ func (s *Ethereum) NodesInfo(limit int) (*remoteproto.NodesInfoReply, error) {
 	return nodesInfo, nil
 }
 
-func SetUpBlockReader(ctx context.Context, db kv.RwDB, dirs datadir.Dirs, snConfig *ethconfig.Config, chainConfig *chain.Config, logger log.Logger, blockSnapBuildSema *semaphore.Weighted) (*freezeblocks.BlockReader, *blockio.BlockWriter, *blocksnapshots.RoSnapshots, kv.TemporalRwDB, error) {
-	snConfig.Snapshot.ChainName = chainConfig.ChainName
+func SetUpBlockReader(ctx context.Context, db kv.RwDB, dirs datadir.Dirs, snConfig *ethconfig.Config, logger log.Logger, blockSnapBuildSema *semaphore.Weighted) (*freezeblocks.BlockReader, *blockio.BlockWriter, *blocksnapshots.RoSnapshots, kv.TemporalRwDB, error) {
 	allSnapshots := blocksnapshots.NewRoSnapshots(snConfig.Snapshot, dirs.Snap, logger)
 	blockReader := freezeblocks.NewBlockReader(allSnapshots)
 
-	_, knownSnapCfg := snapcfg.KnownCfg(chainConfig.ChainName)
+	_, knownSnapCfg := snapcfg.KnownCfg(snConfig.Snapshot.ChainName)
 	createNewSaltFileIfNeeded := snConfig.Snapshot.NoDownloader || snConfig.Snapshot.DisableDownloadE3 || !knownSnapCfg
 	if _, err := snaptype.LoadSalt(dirs.Snap, createNewSaltFileIfNeeded, logger); err != nil {
 		return nil, nil, nil, nil, err
@@ -1556,6 +1665,14 @@ func (s *Ethereum) ChainDB() kv.RwDB {
 
 func (s *Ethereum) ChainConfig() *chain.Config {
 	return s.chainConfig
+}
+
+func (s *Ethereum) GenesisBlock() *types.Block {
+	return s.genesisBlock
+}
+
+func (s *Ethereum) CaplinError() <-chan error {
+	return s.caplinErr
 }
 
 func (s *Ethereum) StagedSync() *stagedsync.Sync {

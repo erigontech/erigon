@@ -106,7 +106,7 @@ func createTestSegmentOnlyFile(t *testing.T, from, to uint64, name snaptype.Enum
 }
 
 func TestFindMergeRange(t *testing.T) {
-	merger := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, nil)
+	merger := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), nil)
 	merger.DisableFsync()
 	t.Run("big", func(t *testing.T) {
 		var RangesOld []Range
@@ -215,7 +215,7 @@ func TestMergeSnapshots(t *testing.T) {
 	defer s.Close()
 	require.NoError(s.OpenFolder())
 	{
-		merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+		merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 		merger.DisableFsync()
 		require.NoError(s.OpenSegments(snaptype2.BlockSnapshotTypes, true))
 		Ranges := merger.FindMergeRanges(s.Ranges(false), snaptype.Unknown)
@@ -237,7 +237,7 @@ func TestMergeSnapshots(t *testing.T) {
 	require.Equal(50, a)
 
 	{
-		merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+		merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 		merger.DisableFsync()
 		require.NoError(s.OpenFolder())
 		Ranges := merger.FindMergeRanges(s.Ranges(false), snaptype.Unknown)
@@ -328,7 +328,7 @@ func TestMergeFailureKeepsSamePathInput(t *testing.T) {
 	require.NoError(t, s.OpenFolder())
 
 	injected := errors.New("injected")
-	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 	merger.DisableFsync()
 	var deletedOnFailure []string
 	err := merger.Merge(t.Context(), s, types, []Range{NewRange(0, 100_000)}, dir, false, func([]string) error {
@@ -378,7 +378,7 @@ func TestMergeAbortDropsTheBuiltIndexOfASameRangeInput(t *testing.T) {
 	s.SetIndexBuilder(snaptype.BeaconBlocks, snaptype.IndexBuilderFunc(func(ctx context.Context, info snaptype.FileInfo, salt uint32, _ *chain.Config, tmpDir string, p *background.Progress, lvl log.Lvl, logger log.Logger) error {
 		return BeaconSimpleIdx(ctx, info, salt, tmpDir, p, lvl, logger)
 	}))
-	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 	merger.DisableFsync()
 	injected := errors.New("injected")
 	// Windows refuses to rename the output's index over the open input index, so the merge fails there first.
@@ -455,7 +455,7 @@ func TestFailedMergeLeavesInputFilesAsTheyWere(t *testing.T) {
 				if step.failOnMerge {
 					onMerge = func([]string) error { return injected }
 				}
-				merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+				merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 				merger.DisableFsync()
 				require.Error(merger.Merge(t.Context(), s, types, []Range{NewRange(0, 20_000)}, dir, true, onMerge, nil))
 
@@ -520,7 +520,7 @@ func TestMergeFailureClosesMergedSegments(t *testing.T) {
 				return BeaconSimpleIdx(ctx, info, salt, tmpDir, p, lvl, logger)
 			}))
 
-			merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+			merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 			merger.DisableFsync()
 			ranges := []Range{NewRange(0, 20_000), NewRange(20_000, 40_000)}
 
@@ -561,7 +561,7 @@ func TestMergeKeepsFinishedRangesOnLaterFailure(t *testing.T) {
 		}
 		return nil
 	}
-	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 	merger.DisableFsync()
 	err := merger.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, []Range{NewRange(0, 20_000), NewRange(20_000, 40_000)}, s.Dir(), false, onMerge, nil)
 	require.ErrorIs(err, errSecond)
@@ -593,7 +593,7 @@ func TestMergeSubSegmentClosesOutputOnIndexFailure(t *testing.T) {
 		return true
 	})
 
-	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 	merger.DisableFsync()
 	seg, err := merger.mergeSubSegment(t.Context(), snaptype2.Headers.FileInfo(dir, 0, 20_000), toMerge, dir, true, nil)
 	require.ErrorContains(t, err, "salt not found") // the index build fails without salt-blocks.txt
@@ -609,7 +609,7 @@ func TestIntegrateFrozenMergeKeepsSegmentsBelowItsRange(t *testing.T) {
 	below := &DirtySegment{Range: NewRange(0, 100_000), segType: snaptype2.Headers}
 	s.dirty[snaptype2.Headers.Enum()].Set(below)
 
-	merger := NewMerger(t.TempDir(), 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	merger := NewMerger(t.TempDir(), 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 	frozen := &DirtySegment{Range: NewRange(100_000, 600_000), segType: snaptype2.Headers, frozen: true}
 	merger.integrateMergedDirtyFiles(s, map[snaptype.Enum][]*DirtySegment{snaptype2.Headers.Enum(): {frozen}}, map[snaptype.Enum][]*DirtySegment{})
 
@@ -666,7 +666,7 @@ func TestMergeRangeWithCoveredBodies(t *testing.T) {
 			// Transactions lack the bodies range, so bodies show their smaller files, like headers.
 			require.Equal(t, visibleRanges(s, snaptype2.Headers), visibleRanges(s, snaptype2.Bodies))
 
-			merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+			merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 			merger.DisableFsync()
 			ranges := merger.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
 			require.Equal(t, []Range{NewRange(90_000, 100_000)}, ranges)
@@ -696,7 +696,7 @@ func TestMergeSkipsPreClaimedRange(t *testing.T) {
 	claimed, free := NewRange(0, 20_000), NewRange(20_000, 40_000)
 	require.True(s.TryAcquireRange(snaptype2.Transactions.Enum(), claimed.From(), claimed.To()))
 
-	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 	merger.DisableFsync()
 	require.NoError(merger.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, []Range{claimed, free}, s.Dir(), false, nil, nil))
 
@@ -738,7 +738,7 @@ func TestMergeRangeUnderALargerBodiesFile(t *testing.T) {
 	}
 	require.Equal(t, append([]Range{NewRange(0, 10_000)}, small...), visibleRanges(s, snaptype2.Bodies))
 
-	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 	merger.DisableFsync()
 	ranges := merger.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
 	require.Equal(t, []Range{NewRange(10_000, 20_000)}, ranges)
@@ -2122,7 +2122,7 @@ func TestMergeRemovesBuiltOutputsWhenALaterTypeFails(t *testing.T) {
 	lastType := snaptype2.BlockSnapshotTypes[len(snaptype2.BlockSnapshotTypes)-1]
 	inputs[lastType.Enum()][0].closeSeg() // its merge fails after the earlier types are built
 
-	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 	merger.DisableFsync()
 	require.Error(merger.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, []Range{NewRange(0, 20_000)}, s.Dir(), false, nil, nil))
 
@@ -2167,7 +2167,7 @@ func TestMergeAbortKeepsTheIndexOfASameRangeInput(t *testing.T) {
 		return false
 	})
 
-	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 	merger.DisableFsync()
 	require.Error(merger.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, []Range{NewRange(0, 20_000)}, s.Dir(), false, nil, nil))
 
@@ -2217,7 +2217,7 @@ func TestVisibleBlockFilesKeepOneLayoutAfterAnInterruptedMerge(t *testing.T) {
 	before, err := os.Stat(leftover)
 	require.NoError(t, err)
 
-	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 	merger.DisableFsync()
 	ranges := merger.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
 	require.Equal(t, []Range{NewRange(0, 100_000)}, ranges)
@@ -2282,7 +2282,7 @@ func TestMergeFailsWhenAReusedOutputIsMissingFromDisk(t *testing.T) {
 			}
 			before := fileNames(t, dir)
 
-			merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+			merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 			merger.DisableFsync()
 			ranges := merger.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
 			require.Equal(t, []Range{NewRange(0, 100_000)}, ranges)
@@ -2623,7 +2623,7 @@ func TestMergeSkippedTypeKeepsItsFilesAndStops(t *testing.T) {
 	for _, hidden := range []bool{true, false} {
 		t.Run(map[bool]string{true: "reuse", false: "build"}[hidden], func(t *testing.T) {
 			d, s := mergeUnderLargerHeadersLayout(t, hidden)
-			m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+			m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), log.New())
 			m.DisableFsync()
 			ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
 			require.Equal(t, []Range{NewRange(100_000, 200_000)}, ranges)
@@ -2664,7 +2664,7 @@ func TestMergeFailsWhenNoBaseFileIsInsideTheRange(t *testing.T) {
 	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
 	defer s.Close()
 	require.NoError(t, s.OpenFolder())
-	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), logger)
 	m.DisableFsync()
 	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
 	require.NotEmpty(t, ranges)
@@ -2680,7 +2680,7 @@ func TestMergeSkippedTypeIgnoresItsHiddenOutput(t *testing.T) {
 	createTestSegmentFile(t, 100_000, 200_000, snaptype2.Headers.Enum(), d, snaptype2.Headers.Versions().Current, log.New())
 	require.NoError(t, s.OpenFolder())
 	require.Equal(t, []Range{NewRange(0, 200_000)}, visibleRanges(s, snaptype2.Headers))
-	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), log.New())
 	m.DisableFsync()
 	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
 	require.Equal(t, []Range{NewRange(100_000, 200_000)}, ranges)
@@ -2699,7 +2699,7 @@ func TestMergeWithIndexUnderALargerBodiesFileFailsAndKeepsInputs(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
 	before, err := os.ReadDir(d)
 	require.NoError(t, err)
-	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), log.New())
 	m.DisableFsync()
 	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
 	require.Equal(t, []Range{NewRange(100_000, 200_000)}, ranges)

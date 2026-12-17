@@ -135,7 +135,7 @@ func (c *Chain) Run(ctx context.Context) error {
 	freezingCfg.ChainName = c.Chain
 	csn := freezeblocks.NewCaplinSnapshots(freezingCfg, beaconConfig, dirs, log.Root())
 	defer csn.Close()
-	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, networkType).GetLatestBeaconState(ctx)
+	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, networkType, nil).GetLatestBeaconState(ctx)
 	if err != nil {
 		return err
 	}
@@ -675,7 +675,7 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 		return err
 	}
 
-	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, t).GetLatestBeaconState(ctx)
+	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, t, nil).GetLatestBeaconState(ctx)
 	if err != nil {
 		return err
 	}

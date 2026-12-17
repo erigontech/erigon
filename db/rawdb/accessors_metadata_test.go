@@ -93,7 +93,7 @@ func TestGenesisWithoutDifficultyRoundTrip(t *testing.T) {
 	_, tx := mdbxtest.NewTestTx(t)
 
 	spec := &types.Genesis{Config: chain.AllProtocolChanges}
-	require.NoError(t, rawdb.WriteGenesisIfNotExist(tx, spec))
+	require.NoError(t, rawdb.WriteGenesis(tx, spec))
 
 	got, err := rawdb.ReadGenesis(tx)
 	require.NoError(t, err)
@@ -104,7 +104,7 @@ func TestWriteGenesisDoesNotMutateSpec(t *testing.T) {
 	_, tx := mdbxtest.NewTestTx(t)
 
 	spec := &types.Genesis{Config: chain.AllProtocolChanges}
-	require.NoError(t, rawdb.WriteGenesisIfNotExist(tx, spec))
+	require.NoError(t, rawdb.WriteGenesis(tx, spec))
 
 	require.Nil(t, spec.Difficulty)
 }
