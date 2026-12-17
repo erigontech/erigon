@@ -587,19 +587,18 @@ func parentEnvelopeNeedsRecovery(child, parent *cltypes.SignedBeaconBlock, store
 // It retries until all envelopes are obtained or the context is cancelled.
 func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, validate network.EnvelopeValidator) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, map[common.Hash]struct{}) {
 	envelopes, storedRoots := storedParentEnvelopes(roots, cfg.forkChoice.HasEnvelope, cfg.forkChoice.ReadEnvelopeFromDisk)
-	if len(roots) == 0 {
+	if anchorRoot := cfg.forkChoice.AnchorRoot(); slices.Contains(roots, [32]byte(anchorRoot)) && envelopes[anchorRoot] == nil {
+		if held := localAnchorEnvelope(cfg, anchorRoot); held != nil {
+			envelopes[anchorRoot] = held
+		}
+	}
+	remaining := network.FilterReceived(roots, envelopes)
+	if len(remaining) == 0 {
 		return envelopes, storedRoots
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-
-	remaining := make([][32]byte, 0, len(roots))
-	for _, root := range roots {
-		if _, ok := envelopes[common.Hash(root)]; !ok {
-			remaining = append(remaining, root)
-		}
-	}
 
 	const maxAttempts = 10
 	for attempt := 0; attempt < maxAttempts && len(remaining) > 0; attempt++ {
@@ -615,14 +614,7 @@ func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, valid
 		if err != nil {
 			log.Debug("[chainTipSync] envelope fetch attempt failed", "err", err, "attempt", attempt+1, "remaining", len(remaining))
 		}
-		// Recalculate remaining
-		var stillMissing [][32]byte
-		for _, root := range remaining {
-			if _, ok := envelopes[common.Hash(root)]; !ok {
-				stillMissing = append(stillMissing, root)
-			}
-		}
-		remaining = stillMissing
+		remaining = network.FilterReceived(remaining, envelopes)
 	}
 	if len(remaining) > 0 {
 		log.Debug("[chainTipSync] some parent envelopes still missing after retries", "missing", len(remaining))
@@ -889,7 +881,11 @@ type envelopeStatusReader interface {
 // envelopeResolved reports whether fetching or waiting for an envelope can stop.
 // This includes terminal failures and stored envelopes that still need execution validation.
 func envelopeResolved(store envelopeStatusReader, root common.Hash) bool {
-	if store.HasEnvelope(root) || store.IsEnvelopeRejected(root) || store.IsBlockInvalid(root) {
+	return store.HasEnvelope(root) || payloadInvalid(store, root)
+}
+
+func payloadInvalid(store envelopeStatusReader, root common.Hash) bool {
+	if store.IsEnvelopeRejected(root) || store.IsBlockInvalid(root) {
 		return true
 	}
 	status, _ := store.GetRecentExecutionPayloadStatusByRoot(root)
@@ -904,7 +900,7 @@ type selectedHeadEnvelopeStore interface {
 type anchorEnvelopeStore interface {
 	envelopeStatusReader
 	AnchorRoot() common.Hash
-	GetStateAtBlockRoot(common.Hash) (*state.CachingBeaconState, error)
+	ViewStateAtBlockRoot(common.Hash, func(*state.CachingBeaconState) error) error
 }
 
 type anchorEnvelopeRecoverer func(context.Context) error
@@ -930,11 +926,15 @@ func ensureAnchorEnvelopeForChild(
 	if envelopeResolved(store, anchorRoot) {
 		return true
 	}
-	anchorState, err := store.GetStateAtBlockRoot(anchorRoot)
-	if err != nil || anchorState == nil {
+	var anchorBid *cltypes.ExecutionPayloadBid
+	if err := store.ViewStateAtBlockRoot(anchorRoot, func(s *state.CachingBeaconState) error {
+		if bid := s.GetLatestExecutionPayloadBid(); bid != nil {
+			anchorBid = bid.Copy()
+		}
+		return nil
+	}); err != nil {
 		return false
 	}
-	anchorBid := anchorState.GetLatestExecutionPayloadBid()
 	childBid := child.Block.Body.GetSignedExecutionPayloadBid()
 	if anchorBid == nil || childBid == nil || childBid.Message == nil {
 		return false
@@ -1569,7 +1569,15 @@ func retryUnverifiedAnchorPayload(ctx context.Context, cfg *Cfg) {
 		return
 	}
 	anchorRoot := cfg.forkChoice.AnchorRoot()
-	if anchorRoot == (common.Hash{}) || cfg.forkChoice.IsPayloadVerified(anchorRoot) || !cfg.forkChoice.HasEnvelope(anchorRoot) {
+	if anchorRoot == (common.Hash{}) || cfg.forkChoice.IsPayloadVerified(anchorRoot) {
+		return
+	}
+	if !cfg.forkChoice.HasEnvelope(anchorRoot) {
+		if anchorEnvelopeMatches(cfg.gloasHeldAnchor.envelope, anchorRoot) {
+			if err := ensureAnchorEnvelopeOnce(ctx, cfg); err != nil {
+				log.Warn("[chainTipSync] held anchor envelope not resolved", "anchorRoot", anchorRoot, "err", err)
+			}
+		}
 		return
 	}
 	if status, ok := cfg.forkChoice.GetRecentExecutionPayloadStatusByRoot(anchorRoot); ok && status == execution_client.PayloadStatusInvalidated {

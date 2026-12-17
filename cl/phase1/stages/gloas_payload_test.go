@@ -87,11 +87,11 @@ func (s *anchorEnvelopeTestStore) HasEnvelope(root common.Hash) bool {
 	return root == s.root && s.envelope != nil
 }
 
-func (s *anchorEnvelopeTestStore) GetStateAtBlockRoot(root common.Hash) (*state2.CachingBeaconState, error) {
-	if root != s.root {
-		return nil, nil
+func (s *anchorEnvelopeTestStore) ViewStateAtBlockRoot(root common.Hash, fn func(*state2.CachingBeaconState) error) error {
+	if root != s.root || s.state == nil {
+		return errors.New("block state not found")
 	}
-	return s.state, nil
+	return fn(s.state)
 }
 
 func (s *selectedHeadEnvelopeTestStore) HasEnvelope(root common.Hash) bool {

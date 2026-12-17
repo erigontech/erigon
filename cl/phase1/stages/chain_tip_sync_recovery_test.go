@@ -85,16 +85,23 @@ type chainTipBatchForkGraph struct {
 	envReads    map[common.Hash]int
 	anchorSlot  *uint64
 	dumpErr     error
+	onState     func()
 }
 
 type chainTipBatchEnvelopeSentinel struct {
 	sentinelproto.SentinelClient
-	response []byte
-	calls    int
+	response  []byte
+	calls     int
+	onRequest func(context.Context) error
 }
 
-func (s *chainTipBatchEnvelopeSentinel) SendRequest(context.Context, *sentinelproto.RequestData, ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
+func (s *chainTipBatchEnvelopeSentinel) SendRequest(ctx context.Context, _ *sentinelproto.RequestData, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
 	s.calls++
+	if s.onRequest != nil {
+		if err := s.onRequest(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return &sentinelproto.ResponseData{Data: s.response, Peer: &sentinelproto.Peer{Pid: "envelope-peer"}}, nil
 }
 
@@ -121,6 +128,13 @@ func (g *chainTipBatchForkGraph) AddChainSegment(block *cltypes.SignedBeaconBloc
 		return g.parentState, fork_graph.Success, nil
 	}
 	return nil, fork_graph.PreValidated, nil
+}
+
+func (g *chainTipBatchForkGraph) CurrentStateLocked(root common.Hash) *state2.CachingBeaconState {
+	if g.onState != nil {
+		g.onState()
+	}
+	return g.ForkGraph.CurrentStateLocked(root)
 }
 
 func (g *chainTipBatchForkGraph) AnchorSlot() uint64 {
