@@ -371,22 +371,7 @@ func TestGetNextTransactionsReconsidersNonceTooHighTxnAfterGapIsFilled(t *testin
 	require.Equal(t, second.Hash(), got[1].Hash())
 }
 
-func TestGetNextTransactionsKeepsNonceTooHighTxnYieldedWhenSenderAdvancedInSameBatch(t *testing.T) {
-	t.Parallel()
-
-	sender := accounts.InternAddress(common.Address{0xa})
-	first := newTxnFrom(sender, 0, params.TxGas)
-	gapped := newTxnFrom(sender, 2, params.TxGas)
-	provider := &prioritisedProvider{ordered: []types.Transaction{first, gapped}}
-
-	got := pollTxns(t, provider, newFundedState(sender), 50)
-
-	require.Len(t, got, 1)
-	require.Equal(t, first.Hash(), got[0].Hash())
-	require.Len(t, provider.served, 2, "the gapped txn must not be served again while its sender makes no progress")
-}
-
-func TestGetNextTransactionsKeepsConsumedNoncesYielded(t *testing.T) {
+func TestGetNextTransactionsKeepsStaleAndFutureNoncesYielded(t *testing.T) {
 	t.Parallel()
 
 	sender := accounts.InternAddress(common.Address{0xa})
@@ -395,7 +380,8 @@ func TestGetNextTransactionsKeepsConsumedNoncesYielded(t *testing.T) {
 	first := newTxnFrom(sender, 1, params.TxGas)
 	alternative := newTxnFrom(sender, 1, 2*params.TxGas)
 	stale := newTxnFrom(sender, 0, params.TxGas)
-	provider := &prioritisedProvider{ordered: []types.Transaction{first, alternative, stale}}
+	gapped := newTxnFrom(sender, 3, params.TxGas)
+	provider := &prioritisedProvider{ordered: []types.Transaction{first, alternative, stale, gapped}}
 
 	got := pollTxns(t, provider, st, 50)
 
