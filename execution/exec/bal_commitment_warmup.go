@@ -433,9 +433,9 @@ func prefetchBALCommitment(ctx context.Context, db kv.RoDB, keys [][]byte) {
 	logBatchPrefetch(ctx, "trie", len(keys), started, prefetchCommitment(ctx, db, keys))
 }
 
-// prefetchBALCommitmentV3 reads into the page cache, in io_uring batches, the flat levels of the BAL's v3 trie paths, so
-// the committer's per-key branch prefetch finds them resident.
-func prefetchBALCommitmentV3(ctx context.Context, db kv.RoDB, hashedKeys [][]byte) {
+// PrefetchCommitmentV3 reads into the page cache, in io_uring batches, the flat levels of the v3 trie paths of
+// hashedKeys, so the per-key branch prefetch finds them resident.
+func PrefetchCommitmentV3(ctx context.Context, db kv.RoDB, hashedKeys [][]byte) {
 	started := time.Now()
 	var keys [][]byte
 	var err error

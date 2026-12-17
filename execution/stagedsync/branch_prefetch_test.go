@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/binary"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
+	"github.com/erigontech/erigon/execution/commitment/nibbles"
 	v3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
@@ -338,8 +340,10 @@ func TestBranchPrefetcherSetsLeafRefsPerPath(t *testing.T) {
 		stored[string(key)] = data
 		return data
 	}
-	p.work <- prefetchItem{account: common.Hash{1}, slot: common.Hash{0x30}, storage: true}
-	p.walkChunk(prefetchItem{account: common.Hash{1}, slot: common.Hash{0x10}, storage: true}, read, &refs)
+	p.walkChunk([]prefetchItem{
+		{account: common.Hash{1}, slot: common.Hash{0x10}, storage: true},
+		{account: common.Hash{1}, slot: common.Hash{0x30}, storage: true},
+	}, read, &refs)
 	require.Len(t, keys, 2)
 	var got []*commitment.LeafRefs
 	for _, k := range keys {
@@ -367,9 +371,13 @@ type blockingPrefetchDB struct {
 	release chan struct{}
 }
 
-func (db *blockingPrefetchDB) BeginTemporalRo(context.Context) (kv.TemporalTx, error) {
+func (db *blockingPrefetchDB) BeginRo(context.Context) (kv.Tx, error) {
 	db.started <- struct{}{}
 	<-db.release
+	return nil, context.Canceled
+}
+
+func (db *blockingPrefetchDB) BeginTemporalRo(context.Context) (kv.TemporalTx, error) {
 	return nil, context.Canceled
 }
 
@@ -395,4 +403,91 @@ func TestBranchPrefetcherHandsOffItsQueueOnlyAfterItsWorkersStop(t *testing.T) {
 	<-closed
 	queue := <-spareQueue
 	require.Zero(t, len(queue), "the handed-off queue must be drained")
+}
+
+type batchRecordingTx struct {
+	kv.TemporalTx
+	mu                sync.Mutex
+	batches           [][][]byte
+	readsAtFirstBatch int
+	commitmentReads   int
+}
+
+func (tx *batchRecordingTx) AggTx() any { return tx }
+func (tx *batchRecordingTx) Rollback()  {}
+
+func (tx *batchRecordingTx) PrefetchLatest(_ context.Context, domain kv.Domain, keys [][]byte) (int, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if domain == kv.CommitmentDomain {
+		if len(tx.batches) == 0 {
+			tx.readsAtFirstBatch = tx.commitmentReads
+		}
+		tx.batches = append(tx.batches, keys)
+	}
+	return len(keys), nil
+}
+
+func (tx *batchRecordingTx) GetLatest(domain kv.Domain, _ []byte, _ kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if domain == kv.CommitmentDomain {
+		tx.commitmentReads++
+	}
+	return nil, 0, nil
+}
+
+func (tx *batchRecordingTx) reads() int {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return tx.commitmentReads
+}
+
+type batchRecordingDB struct {
+	kv.TemporalRoDB
+	tx *batchRecordingTx
+}
+
+func (db *batchRecordingDB) BeginRo(context.Context) (kv.Tx, error) { return db.tx, nil }
+func (db *batchRecordingDB) BeginTemporalRo(context.Context) (kv.TemporalTx, error) {
+	return db.tx, nil
+}
+
+// A worker reads the flat trie levels of all paths of its chunk in one batch before it walks the first path.
+func TestBranchPrefetcherBatchesTheFlatLevelsOfAChunk(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	items := []prefetchItem{
+		{account: common.Hash{0x10}},
+		{account: common.Hash{0x20}, slot: common.Hash{0x30}, storage: true},
+		{account: common.Hash{0x40}, slot: common.Hash{0x50}, storage: true},
+	}
+	p := newPrefetchRecords()
+	p.work = make(chan prefetchItem, len(items))
+	for _, it := range items {
+		p.work <- it
+	}
+	tx := &batchRecordingTx{}
+	done := make(chan struct{})
+	go func() { p.run(t.Context(), &batchRecordingDB{tx: tx}); close(done) }()
+	require.Eventually(t, func() bool { return tx.reads() == len(items) }, 5*time.Second, time.Millisecond)
+	close(p.stop)
+	<-done
+
+	require.Len(t, tx.batches, 1, "one batch for the whole chunk")
+	require.Zero(t, tx.readsAtFirstBatch, "the batch comes before the walks")
+	batched := map[string]bool{}
+	for _, k := range tx.batches[0] {
+		batched[string(k)] = true
+	}
+	for _, it := range items {
+		hashed := make([]byte, 64, 128)
+		nibbles.Expand(it.account[:], hashed)
+		if it.storage {
+			hashed = hashed[:128]
+			nibbles.Expand(it.slot[:], hashed[64:])
+		}
+		for _, k := range v3.PathNodeKeys(nil, hashed, 8) {
+			require.Truef(t, batched[string(k)], "node key %x of path %x is not in the batch", k, hashed)
+		}
+	}
 }
