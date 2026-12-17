@@ -1119,7 +1119,7 @@ func (t *attestationTestSuite) TestPreElectraAttestationUsesTargetCommitteeMembe
 		ImmediateProcess: true,
 	})
 	t.Require().NoError(err)
-	t.Require().Equal(wantPubkey[:], gotPubkey)
+	t.Require().Equal(wantPubkey, gotPubkey)
 }
 
 // The pool endpoint publishes to the subnet the validation derived, so a locally submitted attestation

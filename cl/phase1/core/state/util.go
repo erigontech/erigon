@@ -43,7 +43,7 @@ func GetValidatorFromDeposit(s abstract.BeaconState, pubkey [48]byte, withdrawal
 	conf := s.BeaconConfig()
 
 	validator := solid.NewValidator()
-	validator.SetPublicKey(pubkey)
+	validator.SetPublicKeyBytes(pubkey[:])
 	validator.SetWithdrawalCredentials(withdrawalCredentials)
 	validator.SetActivationEligibilityEpoch(conf.FarFutureEpoch)
 	validator.SetActivationEpoch(conf.FarFutureEpoch)

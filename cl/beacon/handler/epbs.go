@@ -171,7 +171,7 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 					return err
 				}
 				duties = append(duties, ptcDutyResponse{
-					Pubkey:         pk,
+					Pubkey:         common.Bytes48(pk),
 					ValidatorIndex: validatorIndex,
 					Slot:           slot,
 				})
@@ -818,7 +818,10 @@ func (a *ApiHandler) recordPreferredFeeRecipients(reqs []*cltypes.SignedProposer
 		var genesisValidatorsRoot common.Hash
 		err := a.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
 			var err error
-			pubkey, err = headState.ValidatorPublicKey(int(req.Message.ValidatorIndex))
+			pubkeyBytes, err := headState.ValidatorPublicKey(int(req.Message.ValidatorIndex))
+			if err == nil {
+				pubkey = common.Bytes48(pubkeyBytes)
+			}
 			genesisValidatorsRoot = headState.GenesisValidatorsRoot()
 			return err
 		})

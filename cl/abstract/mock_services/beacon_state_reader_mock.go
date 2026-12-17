@@ -236,10 +236,10 @@ func (c *MockBeaconStateReaderValidatorForValidatorIndexCall) DoAndReturn(f func
 }
 
 // ValidatorPublicKey mocks base method.
-func (m *MockBeaconStateReader) ValidatorPublicKey(index int) (common.Bytes48, error) {
+func (m *MockBeaconStateReader) ValidatorPublicKey(index int) ([]byte, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ValidatorPublicKey", index)
-	ret0, _ := ret[0].(common.Bytes48)
+	ret0, _ := ret[0].([]byte)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -257,19 +257,19 @@ type MockBeaconStateReaderValidatorPublicKeyCall struct {
 }
 
 // Return rewrite *gomock.Call.Return
-func (c *MockBeaconStateReaderValidatorPublicKeyCall) Return(arg0 common.Bytes48, arg1 error) *MockBeaconStateReaderValidatorPublicKeyCall {
+func (c *MockBeaconStateReaderValidatorPublicKeyCall) Return(arg0 []byte, arg1 error) *MockBeaconStateReaderValidatorPublicKeyCall {
 	c.Call = c.Call.Return(arg0, arg1)
 	return c
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockBeaconStateReaderValidatorPublicKeyCall) Do(f func(int) (common.Bytes48, error)) *MockBeaconStateReaderValidatorPublicKeyCall {
+func (c *MockBeaconStateReaderValidatorPublicKeyCall) Do(f func(int) ([]byte, error)) *MockBeaconStateReaderValidatorPublicKeyCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockBeaconStateReaderValidatorPublicKeyCall) DoAndReturn(f func(int) (common.Bytes48, error)) *MockBeaconStateReaderValidatorPublicKeyCall {
+func (c *MockBeaconStateReaderValidatorPublicKeyCall) DoAndReturn(f func(int) ([]byte, error)) *MockBeaconStateReaderValidatorPublicKeyCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

@@ -722,8 +722,7 @@ func appendValidatorJSON(dst []byte, e validatorEntry, status validatorStatus, c
 	dst = append(dst, `","balance":"`...)
 	dst = strconv.AppendUint(dst, e.balance, 10)
 	dst = append(dst, `","validator":{"pubkey":"0x`...)
-	pubkey := v.PublicKey()
-	dst = hex.AppendEncode(dst, pubkey[:])
+	dst = hex.AppendEncode(dst, v.PublicKeyBytes())
 	dst = append(dst, `","withdrawal_credentials":"0x`...)
 	credentials := v.WithdrawalCredentials()
 	dst = hex.AppendEncode(dst, credentials[:])
@@ -752,7 +751,7 @@ func responseValidator(idx uint64, stateEpoch uint64, balances solid.Uint64ListS
 	v := validators.Get(int(idx))
 	status := validatorStatusFromValidator(v, stateEpoch, balances.Get(int(idx)))
 
-	if _, err = b.WriteString(fmt.Sprintf(validatorJsonTemplate, idx, status.String(), balances.Get(int(idx)), v.PublicKey(), v.WithdrawalCredentials(), v.EffectiveBalance(), v.Slashed(), v.ActivationEligibilityEpoch(), v.ActivationEpoch(), v.ExitEpoch(), v.WithdrawableEpoch())); err != nil {
+	if _, err = b.WriteString(fmt.Sprintf(validatorJsonTemplate, idx, status.String(), balances.Get(int(idx)), v.PublicKeyBytes(), v.WithdrawalCredentials(), v.EffectiveBalance(), v.Slashed(), v.ActivationEligibilityEpoch(), v.ActivationEpoch(), v.ExitEpoch(), v.WithdrawableEpoch())); err != nil {
 		return nil, err
 	}
 
@@ -1019,7 +1018,7 @@ func newValidatorIdentities(validators *solid.ValidatorSet, filter *validatorIde
 	validators.Range(func(i int, v solid.ValidatorView, l int) bool {
 		if !filter.empty() {
 			_, byIndex := filter.indices[uint64(i)]
-			_, byPubkey := filter.pubkeys[common.Bytes48(v.PublicKey())]
+			_, byPubkey := filter.pubkeys[v.PublicKey()]
 			if !byIndex && !byPubkey {
 				return true
 			}

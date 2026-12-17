@@ -20,7 +20,7 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-func (b *CachingBeaconState) ValidatorIndexByPubkey(key [48]byte) (uint64, bool) {
+func (b *CachingBeaconState) ValidatorIndexByPubkey(key []byte) (uint64, bool) {
 	return b.publicKeyIndices.get(key)
 }
 

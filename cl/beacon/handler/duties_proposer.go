@@ -314,7 +314,7 @@ func fillProposerDuties(duties []proposerDuties, s *raw.BeaconState, expectedSlo
 			return err
 		}
 		duties[i] = proposerDuties{
-			Pubkey:         pk,
+			Pubkey:         common.Bytes48(pk),
 			ValidatorIndex: proposerIndex,
 			Slot:           expectedSlot + uint64(i),
 		}

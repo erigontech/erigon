@@ -1343,7 +1343,7 @@ func TestGetBuilderPayloadRejectsInvalidBidSignature(t *testing.T) {
 			signBuilderHeaderForTest(t, postState, header)
 			pubKey, err := postState.ValidatorPublicKey(0)
 			require.NoError(t, err)
-			header.Data.Message.PubKey = pubKey
+			header.Data.Message.PubKey = common.Bytes48(pubKey)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

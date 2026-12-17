@@ -339,7 +339,7 @@ func TestStateAtEmptySlotSyncCommittees(t *testing.T) {
 	committee := f.state.CurrentSyncCommittee().GetCommittee()
 	require.Len(t, got.Validators, len(committee))
 	for i, pubkey := range committee {
-		index, ok := f.state.ValidatorIndexByPubkey(pubkey)
+		index, ok := f.state.ValidatorIndexByPubkey(pubkey[:])
 		require.True(t, ok)
 		require.Equal(t, strconv.FormatUint(index, 10), got.Validators[i])
 	}

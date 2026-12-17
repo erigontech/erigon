@@ -6793,7 +6793,7 @@ func (c *MockBeaconStateValidatorInactivityScoreCall) DoAndReturn(f func(int) (u
 }
 
 // ValidatorIndexByPubkey mocks base method.
-func (m *MockBeaconState) ValidatorIndexByPubkey(key [48]byte) (uint64, bool) {
+func (m *MockBeaconState) ValidatorIndexByPubkey(key []byte) (uint64, bool) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ValidatorIndexByPubkey", key)
 	ret0, _ := ret[0].(uint64)
@@ -6820,13 +6820,13 @@ func (c *MockBeaconStateValidatorIndexByPubkeyCall) Return(arg0 uint64, arg1 boo
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockBeaconStateValidatorIndexByPubkeyCall) Do(f func([48]byte) (uint64, bool)) *MockBeaconStateValidatorIndexByPubkeyCall {
+func (c *MockBeaconStateValidatorIndexByPubkeyCall) Do(f func([]byte) (uint64, bool)) *MockBeaconStateValidatorIndexByPubkeyCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockBeaconStateValidatorIndexByPubkeyCall) DoAndReturn(f func([48]byte) (uint64, bool)) *MockBeaconStateValidatorIndexByPubkeyCall {
+func (c *MockBeaconStateValidatorIndexByPubkeyCall) DoAndReturn(f func([]byte) (uint64, bool)) *MockBeaconStateValidatorIndexByPubkeyCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

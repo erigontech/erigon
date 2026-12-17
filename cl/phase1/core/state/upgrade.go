@@ -423,7 +423,7 @@ func (b *CachingBeaconState) onboardBuildersFromPendingDeposits() error {
 			return err
 		}
 		if !IsBuilderPubkey(b, deposit.PubKey) {
-			if _, exists := b.ValidatorIndexByPubkey(deposit.PubKey); exists || IsPendingValidator(cfg, newPendingDeposits, deposit.PubKey) {
+			if _, exists := b.ValidatorIndexByPubkey(deposit.PubKey[:]); exists || IsPendingValidator(cfg, newPendingDeposits, deposit.PubKey) {
 				newPendingDeposits.Append(deposit)
 			}
 		}
