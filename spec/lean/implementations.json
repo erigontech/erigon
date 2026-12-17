@@ -1357,7 +1357,7 @@
       "Lookup.the_refusal_is_recorded_before_the_offer_comes_off",
       "Lookup.writing_stops_before_the_files_go"
     ],
-    "hash": "9bbe30c486d31945",
+    "hash": "ca6b18a2ed9a8f95",
     "evidence": "exercised",
     "tags": [
       "Lookup.Teardown",
@@ -1554,7 +1554,7 @@
       "Lookup.reacquire",
       "Lookup.retentionFloor"
     ],
-    "hash": "57be4d0468d715a9",
+    "hash": "c89cb32a957ff883",
     "evidence": "exercised",
     "tags": [
       "Lookup.a_wanted_range_above_the_unwind_is_rebuilt"
@@ -2865,7 +2865,7 @@
       "Lookup.reacquire",
       "Lookup.retentionFloor"
     ],
-    "hash": "a5151824757a98d3",
+    "hash": "9dd22f575b7027cc",
     "evidence": "untested",
     "tags": [
       "Lookup.a_wanted_range_above_the_unwind_is_rebuilt"

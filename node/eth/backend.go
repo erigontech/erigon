@@ -3141,12 +3141,37 @@ func (s *Ethereum) headerStateRoot(ctx context.Context) downloader.HeaderStateRo
 	}
 }
 
+func (s *Ethereum) releaseCutNames(names []string, logger log.Logger) {
+	if len(names) == 0 || s.components.Storage == nil {
+		return
+	}
+	inv := s.components.Storage.Inventory
+	if inv == nil {
+		return
+	}
+	released := make([]string, 0, len(names))
+	for _, name := range names {
+		if inv.AbandonRebuild(name) {
+			released = append(released, name)
+		}
+	}
+	if len(released) > 0 {
+		logger.Info("[storage] refill: these names are free to come from a peer again", "files", released)
+		s.components.Storage.Orchestrator.ReleasedForRefetch(released...)
+	}
+}
+
 // spec:Lookup.a_wanted_range_above_the_unwind_is_rebuilt
 //
 // produceRefillRange runs the map over a range an unwind cut back. It is the
 // production caller of the backfill producer: everything else asks it for
 // progress-to-head, which cannot name a hole below the tip.
 func (s *Ethereum) produceRefillRange(ctx context.Context, e flow.RangeRefillNeeded, logger log.Logger) {
+	// Removing a file locally claims it as the producer's, and this is that
+	// producer. The claim is spent once the attempt is over, however it went:
+	// held open it leaves a name nothing holds and nothing may fetch.
+	defer s.releaseCutNames(e.Names, logger)
+
 	types := stagedsync.ProducibleTypes(e.Types)
 	if len(types) == 0 || e.ToTxNum <= e.FromTxNum {
 		return
@@ -3159,9 +3184,17 @@ func (s *Ethereum) produceRefillRange(ctx context.Context, e flow.RangeRefillNee
 		if err != nil || !ok {
 			return fmt.Errorf("block of txNum %d: %w", e.FromTxNum, err)
 		}
+		minOfFrom, err := txNums.Min(ctx, tx, from)
+		if err != nil {
+			return fmt.Errorf("first txNum of block %d: %w", from, err)
+		}
+		from = stagedsync.RefillFromBlock(from, minOfFrom, e.FromTxNum)
 		to, ok, err := txNums.FindBlockNum(ctx, tx, e.ToTxNum-1)
 		if err != nil || !ok {
 			return fmt.Errorf("block of txNum %d: %w", e.ToTxNum-1, err)
+		}
+		if from > to {
+			return fmt.Errorf("range %d-%d holds no whole block", e.FromTxNum, e.ToTxNum)
 		}
 		fromBlock, toBlock = from, to
 		return nil

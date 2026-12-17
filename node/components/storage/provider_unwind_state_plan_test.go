@@ -355,7 +355,10 @@ func TestPlanStateFileUnwind_V4Files(t *testing.T) {
 		},
 		{
 			"wide step straddler still split-emits", "domain/v2.2-accounts.256-320.kv",
-			stateFileUnwindPlan{action: actionRegenTruncate, fromTxNum: 256 * stepSize, splitEmit: true},
+			stateFileUnwindPlan{
+				action: actionRegenTruncate, fromTxNum: 256 * stepSize, splitEmit: true,
+				stepBoundary: lastTxNum/stepSize + 1,
+			},
 		},
 	}
 	for _, tc := range cases {
@@ -458,6 +461,22 @@ func TestRefillsOfOneUnwindBecomeOneRequest(t *testing.T) {
 
 	_, ok = coalesceRefills(nil)
 	require.False(t, ok, "nothing cut back, nothing to produce")
+}
+
+// A refill that cannot run has to release the names the cut took, or the
+// inventory keeps reading them as owned by a producer that will never deliver
+// them and nothing fetches a peer's copy either. So the ask carries them.
+func TestTheRefillAskCarriesTheNamesTheCutTook(t *testing.T) {
+	t.Parallel()
+	req, ok := coalesceRefills([]rangeRefill{
+		{typ: "rcache", name: "v3.1-rcache.384-400.kv", fromTxNum: 100, toTxNum: 400},
+		{typ: "receipt", name: "v3.0-receipt.384-400.kv", fromTxNum: 150, toTxNum: 400},
+		{typ: "rcache", name: "v3.1-rcache.384-400.kv", fromTxNum: 100, toTxNum: 400},
+	})
+	require.True(t, ok)
+	require.ElementsMatch(t,
+		[]string{"v3.1-rcache.384-400.kv", "v3.0-receipt.384-400.kv"}, req.Names,
+		"each name once, whatever repeats across the per-file decisions")
 }
 
 // Cutting a file back and cutting it back for good leave the same shape on

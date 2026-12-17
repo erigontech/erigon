@@ -558,6 +558,21 @@ func (p *Provider) FinalizeUnwind() error {
 		p.logger.Info("[storage] Provider.FinalizeUnwind: deferred snapshot-trim ops executed", "deleted", fileCount, "rebuilt", rebuildCount, "regenerated", regenCount, "historyRegenerated", historyRegenCount)
 	}
 
+	if regen != nil {
+		released := make([]string, 0, len(regen.refetches))
+		for _, name := range regen.refetches {
+			if p.Inventory != nil && p.Inventory.AbandonRebuild(name) {
+				released = append(released, name)
+			}
+		}
+		if len(released) > 0 {
+			if p.logger != nil {
+				p.logger.Info("[storage] Provider.FinalizeUnwind: the cut reaches below what a rebuild covers, so these names come from a peer",
+					"files", released)
+			}
+			p.Orchestrator.ReleasedForRefetch(released...)
+		}
+	}
 	// The cut is done and committed, so what it owes can be asked for. Asking
 	// before this point would run a producer against the files the swap is
 	// still moving.

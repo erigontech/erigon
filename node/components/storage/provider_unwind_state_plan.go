@@ -115,6 +115,11 @@ type stateFileUnwindPlan struct {
 	// splitEmit marks a multi-step straddler of a mid-step target: it is
 	// rewritten as an aligned wide file plus a v4 stub for the target step.
 	splitEmit bool
+	// stepBoundary is the step the unwind lands on, as the classifier read
+	// it. A rebuild starts here and runs forward, so it is also what decides
+	// whether a removed range can be rebuilt at all. Zero for a v4 file,
+	// which lies within one step.
+	stepBoundary uint64
 }
 
 // planStateFileUnwind decides what an unwind to lastTxNum does with one local
@@ -139,9 +144,10 @@ func planStateFileUnwind(e *snapshot.FileEntry, stepSize, lastTxNum, alignedTxNu
 		targetStep = (alignedTxNum + 1) / stepSize
 	}
 	return stateFileUnwindPlan{
-		action:    action,
-		fromTxNum: e.FromStep * stepSize,
-		splitEmit: action == actionRegenTruncate && haveAligned && e.FromStep < targetStep,
+		action:       action,
+		fromTxNum:    e.FromStep * stepSize,
+		stepBoundary: stepBoundary,
+		splitEmit:    action == actionRegenTruncate && haveAligned && e.FromStep < targetStep,
 	}
 }
 
@@ -236,9 +242,22 @@ func planStateFileActions(files []stateFileRange, stepBoundary uint64, boundaryA
 	return out
 }
 
+// spec:Lookup.Reacquisition
+// spec:Lookup.a_wanted_range_below_the_unwind_is_refetched
+// spec:Lookup.a_wanted_range_above_the_unwind_is_rebuilt
+//
+// recoveryOfCutFile says where a removed file's range comes back from, reading
+// the boundary off the plan that classified the file so the routing and the
+// classification cannot come to read a different one. The caller has already
+// established that a producer can reach the type.
+func recoveryOfCutFile(plan stateFileUnwindPlan, fromStep uint64) Reacquisition {
+	return reacquisitionFor(true, fromStep, plan.stepBoundary)
+}
+
 // rangeRefill is one type's range owed after a cut.
 type rangeRefill struct {
 	typ       string
+	name      string
 	fromTxNum uint64
 	toTxNum   uint64
 }
@@ -256,6 +275,9 @@ func coalesceRefills(refills []rangeRefill) (flow.RangeRefillNeeded, bool) {
 	for _, r := range refills {
 		if !slices.Contains(req.Types, r.typ) {
 			req.Types = append(req.Types, r.typ)
+		}
+		if r.name != "" && !slices.Contains(req.Names, r.name) {
+			req.Names = append(req.Names, r.name)
 		}
 		req.FromTxNum = min(req.FromTxNum, r.fromTxNum)
 		req.ToTxNum = max(req.ToTxNum, r.toTxNum)

@@ -130,7 +130,10 @@ type pendingRegenState struct {
 	historyPairs []historyRegenPair
 	removals     []removalEntry
 	refills      []rangeRefill
-	disables     []string
+	// refetches are the names a rebuild cannot reach, so the cut has to
+	// release them for a peer copy instead of leaving them to the producer.
+	refetches []string
+	disables  []string
 }
 
 // regenerateBoundaryStepFiles walks every state domain
@@ -204,6 +207,7 @@ func (p *Provider) regenerateBoundaryStepFiles(
 	historyPairs := make([]historyRegenPair, 0)
 	removals := make([]removalEntry, 0)
 	refills := make([]rangeRefill, 0)
+	refetches := make([]string, 0)
 	var disables []string
 	// On error return, unlink every .regen already written so we don't
 	// leak partial artifacts between Provider.Unwind failures.
@@ -273,11 +277,16 @@ func (p *Provider) regenerateBoundaryStepFiles(
 				disables = append(disables, decision.disable)
 			}
 			if len(decision.refill) > 0 {
-				refills = append(refills, rangeRefill{
-					typ:       string(sd),
-					fromTxNum: plan.fromTxNum,
-					toTxNum:   lastTxNum + 1,
-				})
+				if recoveryOfCutFile(plan, fileEntry.FromStep) == ReacquireRefetch {
+					refetches = append(refetches, fileEntry.Name)
+				} else {
+					refills = append(refills, rangeRefill{
+						typ:       string(sd),
+						name:      fileEntry.Name,
+						fromTxNum: plan.fromTxNum,
+						toTxNum:   lastTxNum + 1,
+					})
+				}
 			}
 			switch action {
 			case actionKeep:
@@ -423,7 +432,10 @@ func (p *Provider) regenerateBoundaryStepFiles(
 	if len(pairs) == 0 && len(historyPairs) == 0 && len(removals) == 0 {
 		return nil, nil
 	}
-	return &pendingRegenState{pairs: pairs, historyPairs: historyPairs, removals: removals, refills: refills, disables: namespacesToDisable(disables)}, nil
+	return &pendingRegenState{
+		pairs: pairs, historyPairs: historyPairs, removals: removals,
+		refills: refills, refetches: refetches, disables: namespacesToDisable(disables),
+	}, nil
 }
 
 // emitPairedHistoryV4 looks up the straddler .v + .ef files paired with

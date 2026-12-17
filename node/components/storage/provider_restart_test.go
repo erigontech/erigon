@@ -114,7 +114,7 @@ func TestRestart_DrainsThenRescansFromDisk(t *testing.T) {
 // TestRestart_ChangeSetSubscriberStaysConnected confirms that an
 // existing inventory.Subscribe() channel keeps receiving events
 // across a Restart — the contract that lets the orchestrator's
-// watchInventoryForPostIndexed avoid reconnection logic.
+// watchInventory avoid reconnection logic.
 func TestRestart_ChangeSetSubscriberStaysConnected(t *testing.T) {
 	p, dir := newRestartTestProvider(t)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "post-restart.seg"), []byte{}, 0o644))

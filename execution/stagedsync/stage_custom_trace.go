@@ -498,6 +498,17 @@ func progressOfDomains(tx kv.TemporalTx, produce Produce) uint64 {
 	return txNum
 }
 
+// RefillFromBlock is the block a refill's replay may start at. The floor it is
+// given is a file coordinate, so it falls wherever a step boundary falls, which
+// is usually inside a block rather than on its first txNum. Replay is
+// whole-block, so the block holding such a floor reads history below it.
+func RefillFromBlock(containing, minTxNumOfContaining, floorTxNum uint64) uint64 {
+	if minTxNumOfContaining >= floorTxNum {
+		return containing
+	}
+	return containing + 1
+}
+
 // BuildFromStep is the step a run's file build starts at. Where the files end
 // is not where a refill starts: a hole below that end has no file and the end is
 // above it, so building from the end alone would leave the run's output in the

@@ -217,7 +217,7 @@ func TestPostIndexed_GateIsRecheckedWithoutAChangeSet(t *testing.T) {
 
 	// A channel that never delivers stands in for the dropped notification.
 	never := make(chan snapshot.ChangeSet)
-	go o.watchInventoryForPostIndexed(ctx, never, func() {})
+	go o.watchInventory(ctx, never, func() {})
 
 	waitUntil(t, func() bool {
 		return postIndexedCalls.Load() >= 1

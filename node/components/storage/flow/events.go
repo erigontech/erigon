@@ -476,6 +476,11 @@ type RangeRefillNeeded struct {
 	Types     []string
 	FromTxNum uint64
 	ToTxNum   uint64
+
+	// Names are the files the cut took. Removing a file locally claims it as
+	// the producer's, so a refill that cannot run has to release them or
+	// nothing fetches a peer's copy either.
+	Names []string
 }
 
 // UnwindCompleted signals that a user-initiated EL unwind has finished

@@ -2605,11 +2605,11 @@ var StorageProviderWithdrawNamespaces = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage.Provider.FinalizeUnwind].
 //
-// Code hash 9bbe30c486d31945; a test runs it.
+// Code hash ca6b18a2ed9a8f95; a test runs it.
 var StorageProviderFinalizeUnwind = Translation{
 	File:     "node/components/storage/provider_unwind_finalize.go",
 	Decl:     "Provider.FinalizeUnwind",
-	Hash:     "9bbe30c486d31945",
+	Hash:     "ca6b18a2ed9a8f95",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Teardown,
@@ -2953,11 +2953,11 @@ var StorageReacquisitionFor = Translation{
 //   - Lookup.reacquire, in spec/lean/Archival/Lookup.lean
 //   - Lookup.retentionFloor, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 57be4d0468d715a9; a test runs it.
+// Code hash c89cb32a957ff883; a test runs it.
 var StorageCoalesceRefills = Translation{
 	File:     "node/components/storage/provider_unwind_state_plan.go",
 	Decl:     "coalesceRefills",
-	Hash:     "57be4d0468d715a9",
+	Hash:     "c89cb32a957ff883",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Reacquisition,
@@ -5337,11 +5337,11 @@ var ValidationContentCheck = Translation{
 //   - Lookup.reacquire, in spec/lean/Archival/Lookup.lean
 //   - Lookup.retentionFloor, in spec/lean/Archival/Lookup.lean
 //
-// Code hash a5151824757a98d3; no test runs it.
+// Code hash 9dd22f575b7027cc; no test runs it.
 var EthEthereumProduceRefillRange = Translation{
 	File:     "node/eth/backend.go",
 	Decl:     "Ethereum.produceRefillRange",
-	Hash:     "a5151824757a98d3",
+	Hash:     "9dd22f575b7027cc",
 	Evidence: "untested",
 	Rules: []Rule{
 		Lookup_Reacquisition,

@@ -142,6 +142,10 @@ type Orchestrator struct {
 	peerFiles map[string]*peerFileClaim
 	pending   map[string]*snapshot.FileEntry
 
+	// releasedNames are names a local decision gave up on rebuilding. They
+	// are the only names reconsiderWants acts on. Guarded by peerMu.
+	releasedNames map[string]struct{}
+
 	// A failed download cannot tell "gone for good" — merged away by
 	// the publisher — from "canonical but not served yet",
 	// so a file a peer still claims is re-requested on a widening
@@ -787,11 +791,9 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 	// confirms via DownloadComplete; the orchestrator deliberately
 	// ignores Local=true that isn't backed by a DownloadComplete it
 	// processed. The watcher exits when ctx is done.
-	if o.postIndexed != nil {
-		if inv := o.storage.Inventory(); inv != nil {
-			sub, unsub := inv.Subscribe()
-			go o.watchInventoryForPostIndexed(ctx, sub, unsub)
-		}
+	if inv := o.storage.Inventory(); inv != nil {
+		sub, unsub := inv.Subscribe()
+		go o.watchInventory(ctx, sub, unsub)
 	}
 
 	// Publish without holding the lock — handlers may re-enter the orchestrator.
@@ -799,7 +801,7 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 	return nil
 }
 
-// watchInventoryForPostIndexed re-evaluates the post-Indexed gate on
+// watchInventory re-evaluates the post-Indexed gate on
 // every inventory ChangeSet. Stops when ctx is done or the subscription
 // closes. The retry-on-error semantics for postIndexed live in
 // tryFireInitialStateReady — the watcher just triggers re-checks.
@@ -808,7 +810,7 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 // orchestrator learns about file arrivals exclusively via the bus
 // `DownloadComplete` path (onDownloadComplete). Disk-scan discoveries
 // in the inventory are not authoritative.
-func (o *Orchestrator) watchInventoryForPostIndexed(ctx context.Context, sub <-chan snapshot.ChangeSet, unsub func()) {
+func (o *Orchestrator) watchInventory(ctx context.Context, sub <-chan snapshot.ChangeSet, unsub func()) {
 	defer unsub()
 	// Inventory.notify drops a ChangeSet to any subscriber whose buffer is
 	// full, so the edge that would re-open the gate can be lost — and losing
@@ -827,11 +829,13 @@ func (o *Orchestrator) watchInventoryForPostIndexed(ctx context.Context, sub <-c
 		case <-ticker.C:
 			o.tryFireInitialStateReady(ctx)
 			o.retryOwedReaderRefresh()
+			o.reconsiderWants()
 		case _, ok := <-sub:
 			if !ok {
 				return
 			}
 			o.tryFireInitialStateReady(ctx)
+			o.reconsiderWants()
 		}
 	}
 }
@@ -1542,6 +1546,100 @@ func (o *Orchestrator) scheduleRedownload(name string) {
 // it from the first manifest. Re-fetching is keyed by the recorded
 // info-hash, so no trust re-check is needed: a peer cannot serve bytes
 // that hash to a different value.
+// ReleasedForRefetch names files a local decision gave up on rebuilding, so a
+// peer's copy is theirs to take again. Only a name this node held and lost
+// belongs here: a name it never held is ordinary gap-fill, which applies the
+// merge-subsumption rules this path deliberately does not.
+func (o *Orchestrator) ReleasedForRefetch(names ...string) {
+	if o == nil || len(names) == 0 {
+		return
+	}
+	o.peerMu.Lock()
+	if o.releasedNames == nil {
+		o.releasedNames = make(map[string]struct{}, len(names))
+	}
+	for _, name := range names {
+		o.releasedNames[name] = struct{}{}
+	}
+	o.peerMu.Unlock()
+	o.reconsiderWants()
+}
+
+// reconsiderWants asks again for the released names. A peer announces what it
+// offers; nothing announces what this node stopped holding, so a file a cut
+// took away is wanted again only if the node asks itself. It also runs on the
+// inventory watcher's tick, because a name released while its range still sat
+// above the recovered frontier is wanted only once the frontier is back.
+func (o *Orchestrator) reconsiderWants() {
+	if o == nil {
+		return
+	}
+	inv := o.storage.Inventory()
+	if inv == nil {
+		return
+	}
+
+	type ask struct {
+		entry *snapshot.FileEntry
+		peers []string
+	}
+	o.peerMu.Lock()
+	if len(o.releasedNames) == 0 {
+		o.peerMu.Unlock()
+		return
+	}
+	entries := make([]*snapshot.FileEntry, 0, len(o.peerFiles))
+	for _, claim := range o.peerFiles {
+		if claim != nil && claim.entry != nil && len(claim.peers) > 0 {
+			entries = append(entries, claim.entry)
+		}
+	}
+	offer := offeredFrom(entries)
+
+	toRequest := make([]ask, 0, len(o.releasedNames))
+	for name := range o.releasedNames {
+		claim, ok := o.peerFiles[name]
+		if !ok || claim == nil || claim.entry == nil || len(claim.peers) == 0 {
+			continue
+		}
+		if _, inFlight := o.pending[name]; inFlight {
+			continue
+		}
+		if o.haveLocally(claim.entry.Domain, name) {
+			delete(o.releasedNames, name)
+			continue
+		}
+		if !o.Wants(claim.entry, offer) || inv.IsProducing(name) {
+			continue
+		}
+		peers := make([]string, 0, len(claim.peers))
+		for p := range claim.peers {
+			if o.trust != nil && !o.trust.Trusted(p) {
+				continue
+			}
+			peers = append(peers, p)
+		}
+		if len(peers) == 0 {
+			continue
+		}
+		delete(o.releasedNames, name)
+		o.pending[name] = claim.entry
+		toRequest = append(toRequest, ask{entry: claim.entry, peers: peers})
+	}
+	o.peerMu.Unlock()
+
+	for _, a := range toRequest {
+		o.log.Info("[flow] asking again for a file the node no longer holds", "file", a.entry.Name)
+		o.bus.Publish(DownloadRequested{
+			FileName:  a.entry.Name,
+			InfoHash:  a.entry.TorrentHash,
+			FromPeers: a.peers,
+			Domain:    a.entry.Domain,
+			Range:     a.entry.Range(),
+		})
+	}
+}
+
 func (o *Orchestrator) RequeueForDownload(name string) bool {
 	if o == nil {
 		return false

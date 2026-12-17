@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
 // The shape the soak hit: a deep unwind to step 379 removed the rcache file
@@ -48,4 +50,21 @@ func TestAnUnwantedRangeIsWithdrawn(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, ReacquireWithdrawn, reacquisitionFor(false, 256, 379))
 	require.Equal(t, ReacquireWithdrawn, reacquisitionFor(false, 384, 379))
+}
+
+// Routing a cut file to the wrong side of the boundary is how a range goes
+// missing: a rebuild starts at the boundary and runs forward, so a file whose
+// range starts below it is one nothing returns. The boundary read here is the
+// classifier's own, so the two sides cannot drift apart.
+func TestAFileCutFromBelowTheBoundaryComesBackFromAPeer(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(1_000)
+
+	below := planStateFileUnwind(&snapshot.FileEntry{FromStep: 384, ToStep: 400}, stepSize, 396*stepSize, 0, false)
+	require.Equal(t, ReacquireRefetch, recoveryOfCutFile(below, 384),
+		"a range starting below the boundary is refetched")
+
+	above := planStateFileUnwind(&snapshot.FileEntry{FromStep: 397, ToStep: 400}, stepSize, 396*stepSize, 0, false)
+	require.Equal(t, ReacquireRebuild, recoveryOfCutFile(above, 397),
+		"a range inside the replayed span is rebuilt")
 }

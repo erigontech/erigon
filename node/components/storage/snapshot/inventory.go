@@ -345,6 +345,27 @@ func (inv *Inventory) ClearProducing(name string) {
 	inv.mu.Unlock()
 }
 
+// AbandonRebuild retracts the intent to rebuild that RemoveFile records. A
+// rebuild that cannot run leaves the name owned by a producer that will never
+// deliver it, and nothing fetches a peer's copy of a name a producer owns. It
+// is refused while a producer is writing the set, and for a set a merge
+// consolidated away, which nothing re-materialises.
+func (inv *Inventory) AbandonRebuild(name string) bool {
+	gone := setOf(name)
+	inv.mu.Lock()
+	s, ok := inv.sets[fluxKeyOf(name)]
+	if !ok || s.producers > 0 || s.state == SetRetiring {
+		inv.mu.Unlock()
+		return false
+	}
+	for _, n := range gone {
+		s.clearInFlux(n)
+	}
+	inv.mu.Unlock()
+	inv.notify(ChangeSet{Files: gone})
+	return true
+}
+
 // RetireFile removes name and marks its set as consolidated away, so the disk
 // scan leaves the remains alone for as long as they survive on disk. A primary
 // retires with the set built from it.
