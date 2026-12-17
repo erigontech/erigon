@@ -627,8 +627,10 @@ func TestFrameTransactionJSON(t *testing.T) {
 func TestFrameJSONRejectsUnknownMode(t *testing.T) {
 	t.Parallel()
 	var frame Frame
-	require.EqualError(t, json.Unmarshal([]byte(`{"mode":"0x4"}`), &frame), "invalid frame mode or flags")
-	require.EqualError(t, json.Unmarshal([]byte(`{"mode":"0x104"}`), &frame), "invalid frame mode or flags")
+	for _, mode := range []string{"0x4", "0x104"} {
+		input := `{"mode":"` + mode + `","flags":"0x0","target":null,"executionGas":"0x0","stateGas":"0x0","value":"0x0","data":"0x"}`
+		require.EqualError(t, json.Unmarshal([]byte(input), &frame), "invalid frame mode or flags", mode)
+	}
 }
 
 func TestFrameTransactionBlobWrapper(t *testing.T) {

@@ -84,11 +84,11 @@ func (r *ReceiptForStorage) decodeFrameStorage(s *rlp.Stream) error {
 type FrameReceipts []FrameReceipt
 
 type frameReceiptJSON struct {
-	Status           hexutil.Uint64  `json:"status"`
+	Status           *hexutil.Uint64 `json:"status"`
 	GasUsed          *hexutil.Uint64 `json:"gasUsed"`
 	ExecutionGasUsed *hexutil.Uint64 `json:"executionGasUsed"`
 	StateGasUsed     *hexutil.Uint64 `json:"stateGasUsed"`
-	Logs             Logs            `json:"logs"`
+	Logs             *Logs           `json:"logs"`
 }
 
 func (r FrameReceipt) MarshalJSON() ([]byte, error) {
@@ -98,11 +98,11 @@ func (r FrameReceipt) MarshalJSON() ([]byte, error) {
 	}
 	total := r.GasUsed.Total()
 	return json.Marshal(frameReceiptJSON{
-		Status:           hexutil.Uint64(r.Status),
+		Status:           (*hexutil.Uint64)(&r.Status),
 		GasUsed:          (*hexutil.Uint64)(&total),
 		ExecutionGasUsed: (*hexutil.Uint64)(&r.GasUsed.Execution),
 		StateGasUsed:     (*hexutil.Uint64)(&r.GasUsed.State),
-		Logs:             logs,
+		Logs:             &logs,
 	})
 }
 
@@ -111,14 +111,14 @@ func (r *FrameReceipt) UnmarshalJSON(input []byte) error {
 	if err := json.Unmarshal(input, &dec); err != nil {
 		return err
 	}
-	if dec.GasUsed == nil || dec.ExecutionGasUsed == nil || dec.StateGasUsed == nil {
-		return errors.New("missing frame receipt gasUsed, executionGasUsed or stateGasUsed")
+	if dec.Status == nil || dec.GasUsed == nil || dec.ExecutionGasUsed == nil || dec.StateGasUsed == nil || dec.Logs == nil {
+		return errors.New("missing required frame receipt field")
 	}
 	gasUsed := mdgas.MdGas{Execution: uint64(*dec.ExecutionGasUsed), State: uint64(*dec.StateGasUsed)}
 	if total := gasUsed.Total(); total < gasUsed.Execution || uint64(*dec.GasUsed) != total {
 		return errors.New("frame receipt gasUsed is not executionGasUsed + stateGasUsed")
 	}
-	*r = FrameReceipt{uint64(dec.Status), gasUsed, dec.Logs}
+	*r = FrameReceipt{uint64(*dec.Status), gasUsed, *dec.Logs}
 	return nil
 }
 

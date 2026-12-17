@@ -82,33 +82,60 @@ func TestFrameJSONFieldNames(t *testing.T) {
 	require.Equal(t, receipt, decodedReceipt)
 }
 
-func TestFrameJSONRejectsMissingGas(t *testing.T) {
+func TestFrameJSONRequiresFields(t *testing.T) {
 	t.Parallel()
-	for name, input := range map[string]string{
-		"legacy names":         `{"mode":"0x2","flags":"0x0","target":null,"gasLimit":"0x64","stateGasLimit":"0x0","value":"0x0","data":"0x"}`,
-		"missing stateGas":     `{"mode":"0x2","flags":"0x0","target":null,"executionGas":"0x64","value":"0x0","data":"0x"}`,
-		"missing executionGas": `{"mode":"0x2","flags":"0x0","target":null,"stateGas":"0x0","value":"0x0","data":"0x"}`,
-	} {
-		var frame Frame
-		require.Error(t, json.Unmarshal([]byte(input), &frame), name)
+	frame := `{"mode":"0x2","flags":"0x0","target":null,"executionGas":"0x0","stateGas":"0x0","value":"0x0","data":"0x"}`
+	for _, field := range []string{"mode", "flags", "executionGas", "stateGas", "value", "data"} {
+		t.Run(field, func(t *testing.T) {
+			var decoded Frame
+			require.Error(t, json.Unmarshal(withoutJSONField(t, frame, field), &decoded))
+		})
+	}
+	t.Run("legacy names", func(t *testing.T) {
+		var decoded Frame
+		require.Error(t, json.Unmarshal([]byte(`{"mode":"0x2","flags":"0x0","target":null,"gasLimit":"0x64","stateGasLimit":"0x0","value":"0x0","data":"0x"}`), &decoded))
+	})
+	t.Run("target is optional", func(t *testing.T) {
+		var decoded Frame
+		require.NoError(t, json.Unmarshal(withoutJSONField(t, frame, "target"), &decoded))
+		require.Nil(t, decoded.Target)
+	})
+}
+
+func TestFrameReceiptJSONRequiresFields(t *testing.T) {
+	t.Parallel()
+	receipt := `{"status":"0x2","gasUsed":"0x0","executionGasUsed":"0x0","stateGasUsed":"0x0","logs":[]}`
+	for _, field := range []string{"status", "gasUsed", "executionGasUsed", "stateGasUsed", "logs"} {
+		t.Run(field, func(t *testing.T) {
+			var decoded FrameReceipt
+			require.Error(t, json.Unmarshal(withoutJSONField(t, receipt, field), &decoded))
+		})
 	}
 }
 
 func TestFrameReceiptJSONRejectsInconsistentGasUsed(t *testing.T) {
 	t.Parallel()
 	for name, input := range map[string]string{
-		"total only":                    `{"status":"0x1","gasUsed":"0x12c","logs":[]}`,
-		"total mismatch":                `{"status":"0x1","gasUsed":"0x12d","executionGasUsed":"0x64","stateGasUsed":"0xc8","logs":[]}`,
-		"legacy array":                  `{"status":"0x1","gasUsed":["0x64","0xc8"],"logs":[]}`,
-		"zero usage without components": `{"status":"0x2","gasUsed":"0x0","logs":[]}`,
-		"zero usage without total":      `{"status":"0x2","executionGasUsed":"0x0","stateGasUsed":"0x0","logs":[]}`,
-		"overflowing total":             `{"status":"0x1","gasUsed":"0x0","executionGasUsed":"0xffffffffffffffff","stateGasUsed":"0x1","logs":[]}`,
+		"total mismatch":    `{"status":"0x1","gasUsed":"0x12d","executionGasUsed":"0x64","stateGasUsed":"0xc8","logs":[]}`,
+		"legacy array":      `{"status":"0x1","gasUsed":["0x64","0xc8"],"logs":[]}`,
+		"overflowing total": `{"status":"0x1","gasUsed":"0x0","executionGasUsed":"0xffffffffffffffff","stateGasUsed":"0x1","logs":[]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			var receipt FrameReceipt
 			require.Error(t, json.Unmarshal([]byte(input), &receipt))
 		})
 	}
+}
+
+func withoutJSONField(t *testing.T, object, field string) []byte {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(object), &fields))
+	require.Contains(t, fields, field)
+	delete(fields, field)
+	out, err := json.Marshal(fields)
+	require.NoError(t, err)
+	return out
 }
 
 func TestFrameJSONStreamsLargeArrays(t *testing.T) {
