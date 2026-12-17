@@ -27,6 +27,8 @@ on:
           - eth_getLogs_latest
           - eth_getBlockReceipts_latest
           - eth_getBlockByNumber_latest
+          - eth_getBalance_latest
+          - eth_getTransactionReceipt_latest
           - eth_getBlockReceipts_gen
           - eth_getBlockByNumber_gen
           - eth_subscribe_newHeads
@@ -383,6 +385,18 @@ jobs:
               --option full=true --counts 1000 --block-tag latest \
               --out "perf/pattern/$CHAIN/stress_test_eth_getBlockByNumber_latest_gen_latest.jsonl"
           fi
+          # One request per tx of the recent blocks: eth_getBalance of its sender at "latest", eth_getTransactionReceipt
+          # of its hash. Unlike the mixed profile, the txs are not filtered by contract.
+          if selected eth_getBalance_latest; then
+            ./build/bin/rpc_pattern_gen eth_getBalance --url http://localhost:8545 \
+              --counts 600000 --block-tag latest --verify --keep ok \
+              --out "perf/pattern/$CHAIN/stress_test_eth_getBalance_latest_gen_latest.jsonl"
+          fi
+          if selected eth_getTransactionReceipt_latest; then
+            ./build/bin/rpc_pattern_gen eth_getTransactionReceipt --url http://localhost:8545 \
+              --counts 600000 --verify --keep ok \
+              --out "perf/pattern/$CHAIN/stress_test_eth_getTransactionReceipt_latest_gen_latest.jsonl"
+          fi
           if selected eth_call_gen; then
             ./build/bin/rpc_pattern_gen eth_call --url http://localhost:8545 \
               --counts 600000 --block-tag latest --verify --keep ok --fees drop \
@@ -464,6 +478,8 @@ jobs:
             ${{ runner.workspace }}/rpc-tests/perf/pattern/${{ env.CHAIN }}/stress_test_eth_getLogs_latest_gen_latest.jsonl
             ${{ runner.workspace }}/rpc-tests/perf/pattern/${{ env.CHAIN }}/stress_test_eth_getBlockReceipts_latest_gen_latest.jsonl
             ${{ runner.workspace }}/rpc-tests/perf/pattern/${{ env.CHAIN }}/stress_test_eth_getBlockByNumber_latest_gen_latest.jsonl
+            ${{ runner.workspace }}/rpc-tests/perf/pattern/${{ env.CHAIN }}/stress_test_eth_getBalance_latest_gen_latest.jsonl
+            ${{ runner.workspace }}/rpc-tests/perf/pattern/${{ env.CHAIN }}/stress_test_eth_getTransactionReceipt_latest_gen_latest.jsonl
             ${{ runner.workspace }}/rpc-tests/perf/pattern/${{ env.CHAIN }}/stress_test_eth_getBlockReceipts_gen_latest.jsonl
             ${{ runner.workspace }}/rpc-tests/perf/pattern/${{ env.CHAIN }}/stress_test_eth_getBlockByNumber_gen_latest.jsonl
             ${{ runner.workspace }}/rpc-tests/perf/pattern/${{ env.CHAIN }}/stress_test_mixed_gen_latest.jsonl
@@ -705,6 +721,32 @@ jobs:
         timeout-minutes: 20
         run: bash .github/workflows/scripts/run_rpc_perf.sh eth_getBlockByNumber stress_test_eth_getBlockByNumber_latest_gen_latest 100:20,1000:20 eth_getBlockByNumber_latest
 
+      - name: Sync clients before eth_getBalance_latest
+        if: needs.setup.outputs.coordinated == 'true' && env.EXCLUDED_AT == '' && (env.RPC_TEST == 'all' || env.RPC_TEST == 'eth_getBalance_latest')
+        continue-on-error: true
+        working-directory: ${{ env.ERIGON_QA_PATH }}/test_system/qa-tests/rpc-tests
+        run: python3 coordinated_start.py --client "$CLIENT" --remote "${ALIGNED_REMOTES:-$REMOTES}" --run-id "$RUN_ID-eth_getBalance_latest" --chain "$NETWORK" --drop-lost-remotes --aligned-remotes-env "$GITHUB_ENV" || { echo "EXCLUDED_AT=eth_getBalance_latest" >> "$GITHUB_ENV"; exit 1; }
+
+      - name: Run eth_getBalance_latest
+        id: perf_eth_getBalance_latest
+        if: env.EXCLUDED_AT == '' && (env.RPC_TEST == 'all' || env.RPC_TEST == 'eth_getBalance_latest')
+        continue-on-error: true
+        timeout-minutes: 20
+        run: bash .github/workflows/scripts/run_rpc_perf.sh eth_getBalance stress_test_eth_getBalance_latest_gen_latest 10000:20,30000:20 eth_getBalance_latest
+
+      - name: Sync clients before eth_getTransactionReceipt_latest
+        if: needs.setup.outputs.coordinated == 'true' && env.EXCLUDED_AT == '' && (env.RPC_TEST == 'all' || env.RPC_TEST == 'eth_getTransactionReceipt_latest')
+        continue-on-error: true
+        working-directory: ${{ env.ERIGON_QA_PATH }}/test_system/qa-tests/rpc-tests
+        run: python3 coordinated_start.py --client "$CLIENT" --remote "${ALIGNED_REMOTES:-$REMOTES}" --run-id "$RUN_ID-eth_getTransactionReceipt_latest" --chain "$NETWORK" --drop-lost-remotes --aligned-remotes-env "$GITHUB_ENV" || { echo "EXCLUDED_AT=eth_getTransactionReceipt_latest" >> "$GITHUB_ENV"; exit 1; }
+
+      - name: Run eth_getTransactionReceipt_latest
+        id: perf_eth_getTransactionReceipt_latest
+        if: env.EXCLUDED_AT == '' && (env.RPC_TEST == 'all' || env.RPC_TEST == 'eth_getTransactionReceipt_latest')
+        continue-on-error: true
+        timeout-minutes: 20
+        run: bash .github/workflows/scripts/run_rpc_perf.sh eth_getTransactionReceipt stress_test_eth_getTransactionReceipt_latest_gen_latest 10000:20,30000:20 eth_getTransactionReceipt_latest
+
       - name: Sync clients before eth_getBlockReceipts_gen
         if: needs.setup.outputs.coordinated == 'true' && env.EXCLUDED_AT == '' && (env.RPC_TEST == 'all' || env.RPC_TEST == 'eth_getBlockReceipts_gen')
         continue-on-error: true
@@ -789,6 +831,8 @@ jobs:
             eth_getLogs_latest=${{ steps.perf_eth_getLogs_latest.outcome }}
             eth_getBlockReceipts_latest=${{ steps.perf_eth_getBlockReceipts_latest.outcome }}
             eth_getBlockByNumber_latest=${{ steps.perf_eth_getBlockByNumber_latest.outcome }}
+            eth_getBalance_latest=${{ steps.perf_eth_getBalance_latest.outcome }}
+            eth_getTransactionReceipt_latest=${{ steps.perf_eth_getTransactionReceipt_latest.outcome }}
             eth_getBlockReceipts_gen=${{ steps.perf_eth_getBlockReceipts_gen.outcome }}
             eth_getBlockByNumber_gen=${{ steps.perf_eth_getBlockByNumber_gen.outcome }}
             eth_subscribe_newHeads=${{ steps.perf_eth_subscribe_newHeads.outcome }}
@@ -916,7 +960,8 @@ jobs:
           for run_id in "$RUN_ID" "$RUN_ID-trace_block_call_tracer" "$RUN_ID-trace_block_struct_log" "$RUN_ID-eth_call_gen" \
             "$RUN_ID-eth_createAccessList_gen" "$RUN_ID-eth_getLogs_gen" "$RUN_ID-eth_getLogs_head" "$RUN_ID-eth_getLogs_topics" \
             "$RUN_ID-eth_getLogs_wide" "$RUN_ID-eth_getLogs_latest" "$RUN_ID-eth_getBlockReceipts_latest" \
-            "$RUN_ID-eth_getBlockByNumber_latest" "$RUN_ID-eth_getBlockReceipts_gen" "$RUN_ID-eth_getBlockByNumber_gen" \
+            "$RUN_ID-eth_getBlockByNumber_latest" "$RUN_ID-eth_getBalance_latest" "$RUN_ID-eth_getTransactionReceipt_latest" \
+            "$RUN_ID-eth_getBlockReceipts_gen" "$RUN_ID-eth_getBlockByNumber_gen" \
             "$RUN_ID-eth_subscribe_newHeads" "$RUN_ID-eth_subscribe_classes"; do
             python3 coordinated_start.py --client "$CLIENT" --remote "$REMOTES" --run-id "$run_id" --chain "$NETWORK" --signal-error "workflow failed"
           done
