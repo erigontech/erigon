@@ -1178,26 +1178,25 @@ func TestReorgBackAndForwardIntoCanonicalChain(t *testing.T) {
 }
 
 func addTwoTxnsToPool(ctx context.Context, startingNonce uint64, t *testing.T, m *execmoduletester.ExecModuleTester, txpool txpoolproto.TxpoolServer, baseFee uint64) {
+	t.Helper()
 	tx2, err := types.SignTx(types.NewTransaction(startingNonce, common.Address{1}, uint256.NewInt(10_000), params.TxGas, uint256.NewInt(baseFee), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
 	require.NoError(t, err)
 	tx3, err := types.SignTx(types.NewTransaction(startingNonce+1, common.Address{1}, uint256.NewInt(10_000), params.TxGas, uint256.NewInt(baseFee), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
 	require.NoError(t, err)
-	rlpTxs := make([][]byte, 2)
-	for i, tx := range []types.Transaction{tx2, tx3} {
-		var buf bytes.Buffer
-		err = tx.EncodeRLP(&buf)
-		require.NoError(t, err)
-		rlpTxs[i] = buf.Bytes()
-	}
-	r, err := txpool.Add(ctx, &txpoolproto.AddRequest{
-		RlpTxs: rlpTxs,
-	})
+	addTxnsToPool(ctx, t, txpool, tx2, tx3)
+}
+
+func addTxnsToPool(ctx context.Context, t *testing.T, txpool txpoolproto.TxpoolServer, txns ...types.Transaction) {
+	t.Helper()
+	raw, err := types.MarshalTransactionsBinary(txns)
 	require.NoError(t, err)
-	require.Len(t, r.Errors, 2)
+	r, err := txpool.Add(ctx, &txpoolproto.AddRequest{RlpTxs: raw})
+	require.NoError(t, err)
+	require.Len(t, r.Errors, len(txns))
 	for _, err := range r.Errors {
 		require.Equal(t, "success", err)
 	}
-	require.Len(t, r.Imported, 2)
+	require.Len(t, r.Imported, len(txns))
 	for _, res := range r.Imported {
 		require.Equal(t, txpoolproto.ImportResult_SUCCESS, res)
 	}
@@ -1370,26 +1369,115 @@ func (p *orderedTxnProvider) ProvideTxns(_ context.Context, opts ...txnprovider.
 	return out, nil
 }
 
-func TestBuildContinuesAfterFilteringFullBatch(t *testing.T) {
-	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
-	parent := m.Genesis
-	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
-	transfer := func(nonce uint64) types.Transaction {
-		t.Helper()
-		tx := types.NewTransaction(nonce, common.Address{1}, new(uint256.Int), params.TxGas, parent.BaseFee(), nil)
-		signed, err := types.SignTx(tx, *signer, m.Key)
-		require.NoError(t, err)
-		signed.SetSender(accounts.InternAddress(m.Address))
-		return signed
+func TestAssembleBlockRetriesAfterReplacement(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	reader := storageReader(512).Bytes()
+	alloc := func() types.GenesisAlloc {
+		return types.GenesisAlloc{
+			sender: {Balance: big.NewInt(common.Ether)},
+			{1}:    {Code: reader},
+			{2}:    {Code: reader},
+		}
 	}
 
-	// One transaction with a nonce gap pushes the last transfer into the
-	// next batch. Leave the gap open so no retry triggers another fetch.
-	const batchSize = 50
-	ordered := []types.Transaction{transfer(batchSize + 1)}
-	for nonce := range uint64(batchSize) {
-		ordered = append(ordered, transfer(nonce))
+	// The pool deducts only intrinsic gas and cannot predict storage reads.
+	// The first call leaves too little gas for the second call's declared
+	// limit, or too little block access list space when the queues are full.
+	for _, tc := range []struct {
+		name    string
+		genesis *types.Genesis
+	}{
+		{"gas limit", &types.Genesis{Config: chain.TestChainOsakaConfig, GasLimit: 10_000_000, Alloc: alloc()}},
+		{"block access list limit", pqRegistrationGenesis(0, 1024, alloc())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			m := execmoduletester.New(t,
+				execmoduletester.WithGenesisSpec(tc.genesis),
+				execmoduletester.WithKey(key),
+				execmoduletester.WithTxPool(),
+			)
+			signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+			sign := func(nonce uint64, to common.Address, gas, price uint64) types.Transaction {
+				return types.MustSignNewTx(key, *signer, types.NewTransaction(nonce, to, new(uint256.Int), gas, uint256.NewInt(price), nil))
+			}
+			first := sign(0, common.Address{1}, 2_000_000, 3*common.GWei)
+			original := sign(1, common.Address{2}, 9_500_000, 3*common.GWei)
+			successor := sign(2, common.Address{3}, params.TxGas, 2*common.GWei)
+			replacement := sign(1, common.Address{4}, params.TxGas, 4*common.GWei)
+			addTxnsToPool(ctx, t, m.TxPoolGrpcServer, first, original, successor)
+
+			provider := &observingTxnProvider{TxnProvider: m.TxPool, txnCounts: make(chan int, 16)}
+			request := &builder.Parameters{
+				ParentHash:            m.Genesis.Hash(),
+				Timestamp:             m.Genesis.Time() + 1,
+				Withdrawals:           []*types.Withdrawal{},
+				ParentBeaconBlockRoot: &common.Hash{},
+				CustomTxnProvider:     provider,
+			}
+			if m.ChainConfig.IsAmsterdam(request.Timestamp) {
+				request.SlotNumber = syntheticSlotNumber(m.Genesis)
+			}
+			id, err := m.AssembleBlock(ctx, request)
+			require.NoError(t, err)
+
+			// Wait for the builder to try the successor before replacing its predecessor.
+			waitForProvidedTxnCount(t, provider.txnCounts, 3)
+			waitForProvidedTxnCount(t, provider.txnCounts, 0)
+			addTxnsToPool(ctx, t, m.TxPoolGrpcServer, replacement)
+			waitForProvidedTxnCount(t, provider.txnCounts, 1)
+			waitForProvidedTxnCount(t, provider.txnCounts, 0)
+
+			block, err := m.GetAssembledBlock(ctx, id)
+			require.NoError(t, err)
+			txns := block.Transactions()
+			require.Len(t, txns, 3)
+			require.Equal(t, first.Hash(), txns[0].Hash())
+			require.Equal(t, replacement.Hash(), txns[1].Hash())
+			require.Equal(t, successor.Hash(), txns[2].Hash())
+			require.NoError(t, m.InsertValidateAndUfc1By1(ctx, []*types.Block{block}))
+		})
 	}
+}
+
+func TestBuildContinuesAfterFilteringFullBatch(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	other, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	genesis := &types.Genesis{
+		Config:   chain.TestChainOsakaConfig,
+		GasLimit: 10_000_000,
+		Alloc: types.GenesisAlloc{
+			crypto.PubkeyToAddress(key.PublicKey):   {Balance: big.NewInt(common.Ether)},
+			crypto.PubkeyToAddress(other.PublicKey): {Balance: big.NewInt(common.Ether)},
+		},
+	}
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(genesis),
+		execmoduletester.WithKey(key),
+		execmoduletester.WithTxPool(),
+	)
+	parent := m.Genesis
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	sign := func(sender *ecdsa.PrivateKey, nonce, gas, price uint64) types.Transaction {
+		return types.MustSignNewTx(sender, *signer, types.NewTransaction(nonce, common.Address{1}, new(uint256.Int), gas, uint256.NewInt(price), nil))
+	}
+
+	// After the highest-priced transfer, the pool skips the large transaction
+	// but offers its successor. Filtering out that successor leaves one more
+	// transfer ready in the next batch.
+	const batchSize = 50
+	transfers := []types.Transaction{sign(key, 0, params.TxGas, 6*common.GWei)}
+	for nonce := uint64(1); nonce < batchSize; nonce++ {
+		transfers = append(transfers, sign(key, nonce, params.TxGas, 2*common.GWei))
+	}
+	addTxnsToPool(t.Context(), t, m.TxPoolGrpcServer, transfers...)
+	addTxnsToPool(t.Context(), t, m.TxPoolGrpcServer,
+		sign(other, 0, genesis.GasLimit, 4*common.GWei),
+		sign(other, 1, params.TxGas, 4*common.GWei))
 
 	var interrupted atomic.Bool
 	interrupted.Store(true)
@@ -1406,13 +1494,13 @@ func TestBuildContinuesAfterFilteringFullBatch(t *testing.T) {
 				Timestamp:             parent.Time() + 1,
 				Withdrawals:           []*types.Withdrawal{},
 				ParentBeaconBlockRoot: &common.Hash{},
-				SlotNumber:            syntheticSlotNumber(parent),
-				CustomTxnProvider:     &orderedTxnProvider{ordered: ordered},
 			}, tc.interrupt)
 			require.NoError(t, err)
 			txns := built.Block.Transactions()
 			require.Len(t, txns, batchSize)
-			require.Equal(t, ordered[batchSize].Hash(), txns[batchSize-1].Hash())
+			for i, transfer := range transfers {
+				require.Equal(t, transfer.Hash(), txns[i].Hash())
+			}
 		})
 	}
 }

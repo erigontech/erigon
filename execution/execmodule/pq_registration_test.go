@@ -67,17 +67,21 @@ func pqBlockParams(m *execmoduletester.ExecModuleTester, txns []types.Transactio
 	}
 }
 
+func storageReader(slots int) *program.Program {
+	reader := program.New()
+	for i := range slots {
+		reader.Push(i).Op(vm.SLOAD, vm.POP)
+	}
+	return reader
+}
+
 func TestPQRegistrationBacklogBAL(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	otherKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	other := crypto.PubkeyToAddress(otherKey.PublicKey)
-	reader := program.New()
-	for i := range 512 {
-		reader.Push(i).Op(vm.SLOAD, vm.POP)
-	}
-	reader.Op(vm.PUSH0, vm.PUSH0, vm.LOG0)
+	reader := storageReader(512).Op(vm.PUSH0, vm.PUSH0, vm.LOG0)
 	// Draining both full queues takes 9,216 data slots out of 10,000 BAL items.
 	// Only one 512-slot contract fits, but a second call to it reuses those slots.
 	for _, tc := range []struct {
@@ -133,10 +137,7 @@ func TestPQRegistrationBacklogBAL(t *testing.T) {
 
 func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
 	// Full queues leave 752 BAL items. The first transaction reads 800 slots.
-	reader := program.New()
-	for i := range 800 {
-		reader.Push(i).Op(vm.SLOAD, vm.POP)
-	}
+	reader := storageReader(800)
 	// The sender can afford the transfer and only one blob transaction.
 	// Rejecting the first must free both its reserved balance and its blob slot.
 	key, err := crypto.GenerateKey()
@@ -211,10 +212,7 @@ func TestPQRegistrationBALOverlap(t *testing.T) {
 
 	// Initialization and full queues use 9,248 of 10,000 items. The sender,
 	// fee recipient, reader and 748 slots leave space for one more address.
-	reader := program.New()
-	for i := range 748 {
-		reader.Push(i).Op(vm.SLOAD, vm.POP)
-	}
+	reader := storageReader(748)
 	for _, tc := range []struct {
 		name       string
 		recipients []common.Address
