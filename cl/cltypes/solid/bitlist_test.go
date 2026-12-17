@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/common/ssz"
 )
 
 func TestBitListStatic(t *testing.T) {
@@ -222,4 +223,21 @@ func TestBitSlice(t *testing.T) {
 
 	require.Equal([]byte{0b00000101}, bytes, "BitSlice AppendBit did not append the bits correctly")
 	require.Equal(4, bs.Length(), "BitSlice AppendBit did not increment the length correctly")
+}
+
+func TestBitListDecodeSSZNamesEachFault(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		encoded []byte
+		want    error
+	}{
+		{name: "empty input", encoded: []byte{}, want: ssz.ErrBitlistEmpty},
+		{name: "no delimiter", encoded: []byte{0x00, 0x00}, want: ssz.ErrBitlistNoDelimiter},
+		{name: "one trailing zero byte", encoded: []byte{0x0d, 0x00}, want: ssz.ErrBitlistTrailingZeros},
+		{name: "two trailing zero bytes", encoded: []byte{0x0d, 0x00, 0x00}, want: ssz.ErrBitlistTrailingZeros},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ErrorIs(t, solid.NewBitList(0, 16).DecodeSSZ(tc.encoded, 0), tc.want)
+		})
+	}
 }

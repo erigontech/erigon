@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -205,58 +204,6 @@ func TestLocalAdmissionDeadline(t *testing.T) {
 	}
 }
 
-func writeFrameNonceSequence(t *testing.T, pool *TxPool, sender common.Address, key, sequence uint256.Int) uint64 {
-	t.Helper()
-	ctx := t.Context()
-	coreDB := pool._chainDB.(kv.TemporalRwDB)
-	var stateVersion uint64
-	require.NoError(t, coreDB.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
-		domains, err := execctx.NewSharedDomains(ctx, tx, pool.logger)
-		require.NoError(t, err)
-		defer domains.Close()
-		slot := types.FrameNonceSlot(sender, key)
-		require.NoError(t, domains.DomainPut(kv.StorageDomain, tx, append(types.FrameNonceManager[:], slot[:]...), sequence.Bytes(), 1, nil))
-		require.NoError(t, domains.Flush(ctx, tx))
-		stateVersion, err = rawdb.GetStateVersion(tx)
-		return err
-	}))
-	return stateVersion
-}
-
-func TestFramePoolReconcilesMinedKeyedNonces(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		nonce    uint64
-		key      uint256.Int
-		sequence uint256.Int
-		consumed bool
-	}{
-		{"unused", 0, uint256.Int{5}, uint256.Int{}, false},
-		{"first key consumed", 0, uint256.Int{5}, uint256.Int{1}, true},
-		{"second key consumed", 0, uint256.Int{7}, uint256.Int{1}, true},
-		{"full width sequence", 0, uint256.Int{5}, uint256.Int{0, 1}, true},
-		{"single-use unused", math.MaxUint64, uint256.Int{5}, uint256.Int{}, false},
-		{"single-use consumed", math.MaxUint64, uint256.Int{5}, uint256.Int{math.MaxUint64}, true},
-		{"single-use previously sequential", math.MaxUint64, uint256.Int{7}, uint256.Int{1}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, pool, sender := keyedFramePoolEnv(t)
-			frame := framePoolSlotWithNonce(t, sender, tc.nonce, 1, 2, uint256.Int{5}, uint256.Int{7})
-			var txns TxnSlots
-			txns.Append(frame, sender[:], true)
-			reasons, err := pool.AddLocalTxns(ctx, txns)
-			require.NoError(t, err)
-			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-			reset := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
-			reset.StateVersionId = writeFrameNonceSequence(t, pool, sender, tc.key, tc.sequence)
-			reset.StateChangesIncomplete = true
-			require.NoError(t, pool.OnNewBlock(ctx, reset, TxnSlots{}, TxnSlots{}, txns))
-			_, present := pool.byHash[string(frame.IDHash[:])]
-			require.Equal(t, !tc.consumed, present)
-		})
-	}
-}
-
 func TestFetchReconcilesRetainedFrameAfterGap(t *testing.T) {
 	for _, withBlobs := range []bool{false, true} {
 		for _, tc := range []struct {
@@ -269,12 +216,12 @@ func TestFetchReconcilesRetainedFrameAfterGap(t *testing.T) {
 			{remoteproto.Direction_FORWARD, true},
 		} {
 			t.Run(fmt.Sprintf("%s/blobs=%t/consumed=%t", tc.direction, withBlobs, tc.consumed), func(t *testing.T) {
-				ctx, pool, sender := keyedFramePoolEnv(t)
+				ctx, pool, sender := framePoolEnv(t)
 				pool.chainID.SetUint64(1)
 				backend := pool.ethBackend.(*frameValidationBackend)
 				backend.balance = common.Ether
 				fetch := NewFetch(ctx, nil, pool, nil, pool.poolDB, pool.chainID, pool.logger)
-				frame := framePoolSlot(t, sender, 1, 2, uint256.Int{5})
+				frame := framePoolSlot(t, sender, 1, 2)
 				if withBlobs {
 					wrapped, err := types.DecodeWrappedTransaction(makeWrappedBlobTxnRlpWithCellProofs(t, &pool.chainID, 1))
 					require.NoError(t, err)
@@ -309,8 +256,8 @@ func TestFetchReconcilesRetainedFrameAfterGap(t *testing.T) {
 					}
 					defer domains.Close()
 					if tc.consumed {
-						slot := types.FrameNonceSlot(sender, uint256.Int{5})
-						if writeErr := domains.DomainPut(kv.StorageDomain, tx, append(types.FrameNonceManager[:], slot[:]...), []byte{1}, 1, nil); writeErr != nil {
+						account := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.EmptyCodeHash}
+						if writeErr := domains.DomainPut(kv.AccountsDomain, tx, sender[:], accounts.SerialiseV3(&account), 1, nil); writeErr != nil {
 							return writeErr
 						}
 					}
@@ -330,7 +277,11 @@ func TestFetchReconcilesRetainedFrameAfterGap(t *testing.T) {
 				require.ErrorIs(t, fetch.handleStateChangesRequest(ctx, stale), errStateViewSuperseded)
 				require.Len(t, fetch.pendingTxnChanges, 1)
 
-				reset := newBlockChangeForAccounts(common.Hash{3}, 0, sender)
+				nonce := uint64(0)
+				if tc.consumed {
+					nonce = 1
+				}
+				reset := newBlockChangeForAccounts(common.Hash{3}, nonce, sender)
 				reset.StateChangesIncomplete = true
 				require.NoError(t, coreDB.View(ctx, func(tx kv.Tx) error {
 					var readErr error
@@ -355,7 +306,7 @@ func TestFetchReconcilesRetainedFrameAfterGap(t *testing.T) {
 
 				backend.err = nil
 				var next TxnSlots
-				next.Append(framePoolSlotWithNonce(t, sender, 1, 1, 2, uint256.Int{5}), sender[:], true)
+				next.Append(framePoolSlotWithNonce(t, sender, 1, 1, 2), sender[:], true)
 				reasons, err = pool.AddLocalTxns(ctx, next)
 				require.NoError(t, err)
 				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
@@ -400,11 +351,10 @@ func TestPoolRepeatedUnwindDoesNotPenalizeSender(t *testing.T) {
 func TestFramePoolParksAroundFailedStateRead(t *testing.T) {
 	for _, incomplete := range []bool{false, true} {
 		t.Run(fmt.Sprintf("incomplete=%t", incomplete), func(t *testing.T) {
-			ctx, pool, sender := keyedFramePoolEnv(t)
+			ctx, pool, sender := framePoolEnv(t)
 			initial := newBlockChangeForAccounts(common.Hash{1}, 0)
-			initial.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 			require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-			frame := recentRootPoolSlot(t, sender, 10, 1)
+			frame := framePoolSlot(t, sender, 1, 1)
 			var txns TxnSlots
 			txns.Append(frame, sender[:], true)
 			successor := newTestTxnSlot(1, 0, 1, 1, 21_000)
@@ -434,7 +384,6 @@ func TestFramePoolParksAroundFailedStateRead(t *testing.T) {
 				return readErr
 			}}
 			change := newBlockChangeForAccounts(common.Hash{2}, 0)
-			change.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 			change.StateChangesIncomplete = incomplete
 			require.Equal(t, initial.ChangeBatch[0].BlockHeight, change.ChangeBatch[0].BlockHeight)
 			require.ErrorIs(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}), readErr)
@@ -459,11 +408,10 @@ func TestFramePoolParksAroundFailedStateRead(t *testing.T) {
 }
 
 func TestFramePoolFailedBlockUpdateBlocksSelection(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	initial := newBlockChangeForAccounts(common.Hash{1}, 0)
-	initial.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 	require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	frame := recentRootPoolSlot(t, sender, 10, 1)
+	frame := framePoolSlot(t, sender, 1, 1)
 	var txns TxnSlots
 	txns.Append(frame, sender[:], true)
 	reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -474,11 +422,10 @@ func TestFramePoolFailedBlockUpdateBlocksSelection(t *testing.T) {
 	reservation := pool.frameReservations[sender]
 
 	change := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
-	change.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 	require.Equal(t, initial.ChangeBatch[0].BlockHeight, change.ChangeBatch[0].BlockHeight)
 	readErr := errors.New("account read failed")
 	// Observe the state at lock release, before OnNewBlock's outer error handler runs.
-	_, err = pool.applyBlockUpdate(change, TxnSlots{}, TxnSlots{}, TxnSlots{}, failingFrameCacheView{err: readErr}, nil)
+	_, err = pool.applyBlockUpdate(change, TxnSlots{}, TxnSlots{}, TxnSlots{}, failingFrameCacheView{err: readErr}, nil, 0)
 	require.ErrorIs(t, err, readErr)
 	require.Equal(t, common.Hash{2}, pool.stateBlockHash)
 
@@ -494,7 +441,7 @@ func TestFramePoolFailedBlockUpdateBlocksSelection(t *testing.T) {
 }
 
 func TestFramePoolAdmissionRejectsDuringStateRecovery(t *testing.T) {
-	_, pool, sender := keyedFramePoolEnv(t)
+	_, pool, sender := framePoolEnv(t)
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
 		change := newBlockChangeForAccounts(common.Hash{1}, 0)
@@ -513,7 +460,7 @@ func TestFramePoolAdmissionRejectsDuringStateRecovery(t *testing.T) {
 		<-reading
 
 		var txns TxnSlots
-		frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+		frame := framePoolSlot(t, sender, 1, 2)
 		txns.Append(frame, sender[:], true)
 		_, err := pool.AddLocalTxns(ctx, txns)
 		require.ErrorIs(t, err, errPoolNotReady)
@@ -528,10 +475,34 @@ func TestFramePoolAdmissionRejectsDuringStateRecovery(t *testing.T) {
 	})
 }
 
-func TestFramePoolRevalidationDefersDuringStateRecovery(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+func TestFramePoolBlockUpdateReturnsRevalidationError(t *testing.T) {
+	ctx, pool, sender := framePoolEnv(t)
+	frame := framePoolSlot(t, sender, 1, 2)
+	var txns TxnSlots
+	txns.Append(frame, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
 	backend := pool.ethBackend.(*frameValidationBackend)
-	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+	updateCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	backend.onValidate = cancel
+	change := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
+	require.ErrorIs(t, pool.OnNewBlock(updateCtx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}), context.Canceled)
+	require.True(t, pool.stateViewStale)
+	require.Zero(t, pool.byHash[string(frame.IDHash[:])].currentSubPool)
+
+	backend.onValidate = nil
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.False(t, pool.stateViewStale)
+	require.Equal(t, PendingSubPool, pool.byHash[string(frame.IDHash[:])].currentSubPool)
+}
+
+func TestFramePoolRevalidationDefersDuringStateRecovery(t *testing.T) {
+	ctx, pool, sender := framePoolEnv(t)
+	backend := pool.ethBackend.(*frameValidationBackend)
+	frame := framePoolSlot(t, sender, 1, 2)
 	var txns TxnSlots
 	txns.Append(frame, sender[:], true)
 	reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -569,11 +540,11 @@ func TestFramePoolRecoveryDuringAdmission(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				_, pool, sender := keyedFramePoolEnv(t)
+				_, pool, sender := framePoolEnv(t)
 				backend := pool.ethBackend.(*frameValidationBackend)
 				backend.onValidate = sync.OnceFunc(pool.MarkStateStale)
 				ctx := t.Context()
-				frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+				frame := framePoolSlot(t, sender, 1, 2)
 				var txns TxnSlots
 				txns.Append(frame, sender[:], local)
 				var reasons []txpoolcfg.DiscardReason

@@ -70,7 +70,7 @@ func TestCreateAfterSameTxRevival(t *testing.T) {
 				{to: factory, value: 1},
 				{to: fundThenCreate},
 			})
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				balance, err := st.GetBalance(accounts.InternAddress(x))
 				require.NoError(t, err)
 				require.Equal(t, *uint256.NewInt(2), balance)

@@ -27,10 +27,12 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
+	blob_storage_mock_services "github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -986,27 +988,29 @@ func TestBlobsFromColumnsCompletesAndCachesTheBuildWhenEveryRequestIsCancelled(t
 }
 
 func TestBlobsFromColumnsEndsABuildThatIsBlockedPastTheOwnerDeadline(t *testing.T) {
-	s := startSharedBuilds(t, 2, 2, withSlotSeconds(1))
-	var blocked atomic.Bool
-	blocked.Store(true)
-	s.seams.setBeforeRead(func(ctx context.Context, column int64) error {
-		if column == 1 && blocked.Load() {
-			<-ctx.Done()
-			return ctx.Err()
-		}
-		return nil
+	synctest.Test(t, func(t *testing.T) {
+		s := startSharedBuilds(t, 2, 2, withSlotSeconds(1))
+		var blocked atomic.Bool
+		blocked.Store(true)
+		s.seams.setBeforeRead(func(ctx context.Context, column int64) error {
+			if column == 1 && blocked.Load() {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		})
+
+		got := awaitBlobs(t, s.startFullRequest(t.Context()))
+
+		require.ErrorIs(t, got.err, ErrReconstructionBusy)
+		require.Nil(t, got.sidecars)
+		s.awaitNoBuildLeft(t, 0)
+		s.requireNothingCached(t)
+		blocked.Store(false)
+		_, sidecars, err := s.blobsFromColumns(nil, true)
+		require.NoError(t, err)
+		require.Len(t, sidecars, 2)
 	})
-
-	got := awaitBlobs(t, s.startFullRequest(t.Context()))
-
-	require.ErrorIs(t, got.err, ErrReconstructionBusy)
-	require.Nil(t, got.sidecars)
-	s.awaitNoBuildLeft(t, 0)
-	s.requireNothingCached(t)
-	blocked.Store(false)
-	_, sidecars, err := s.blobsFromColumns(nil, true)
-	require.NoError(t, err)
-	require.Len(t, sidecars, 2)
 }
 
 func TestBlobsFromColumnsEndsABuildThatWaitsForAPermitPastTheOwnerDeadline(t *testing.T) {
@@ -1468,4 +1472,14 @@ func TestBlobsFromColumnsAcceptsExactlyTheMaximumBlobCount(t *testing.T) {
 	_, sidecars, err := s.blobsFromColumns(nil, true)
 	require.NoError(t, err)
 	require.Len(t, sidecars, 2)
+}
+
+func TestBlobsFromColumnsIgnoresTheAdvertisedSlotInitializedAtStartup(t *testing.T) {
+	g := startGossipRecovery(t, false, atFuluFromGenesis)
+	emptyStore := blob_storage_mock_services.NewMockDataColumnStorage(gomock.NewController(t))
+	emptyStore.EXPECT().EarliestStoredSlot().Return(uint64(0), false, nil)
+	InitEarliestAvailableSlot(g.d.state, emptyStore, g.d.beaconConfig, &clparams.CaplinConfig{}, recoveryTestSlot)
+	require.Equal(t, uint64(recoveryTestSlot+1), g.d.state.GetEarliestAvailableSlot())
+
+	g.requireBlobsRebuilt(t)
 }

@@ -23,6 +23,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -183,9 +184,12 @@ func TestCommitmentConvertWithoutChaindata(t *testing.T) {
 	}{{"v3 off", false}, {"v3 on", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			dirs, stepSize, lastTxNum, roots := legacyDatadirWithoutChaindata(t)
-			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
+			t.Cleanup(statecfg.SetCommitmentV3(statecfg.ExperimentalCommitmentV3))
+			unsetCommitmentV3Env(t)
+			t.Setenv("ERIGON_COMMITMENT_V3", strconv.FormatBool(tc.v3))
 
 			require.NoError(t, runCommitmentConvert(t, dirs, "--v3"))
+			require.Equal(t, tc.v3, statecfg.ExperimentalCommitmentV3)
 
 			require.NoDirExists(t, dirs.Chaindata)
 			requireCommitmentKVPrefix(t, dirs, "v3.")
@@ -225,9 +229,12 @@ func TestStageExecResetAfterConvertWithoutChaindata(t *testing.T) {
 // The rollback of a conversion also runs with v3 on: convert's own errors advise it.
 func TestCommitmentConvertV3RestoreWithV3On(t *testing.T) {
 	dirs, _, _, _ := legacyDatadirWithoutChaindata(t)
-	t.Cleanup(statecfg.SetCommitmentV3(true))
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.ExperimentalCommitmentV3))
+	unsetCommitmentV3Env(t)
+	t.Setenv("ERIGON_COMMITMENT_V3", "true")
 	require.NoError(t, runCommitmentConvert(t, dirs, "--v3"))
 	requireCommitmentKVPrefix(t, dirs, "v3.")
+	require.True(t, statecfg.ExperimentalCommitmentV3)
 
 	require.NoError(t, runCommitmentConvert(t, dirs, "--restore"))
 
@@ -244,6 +251,7 @@ func TestCommitmentConvertModesWithoutChaindata(t *testing.T) {
 		{name: "nibbles.v2", kvPrefix: "v2.2-", flags: []string{"--nibbles.v2=true"}},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
+			unsetCommitmentV3Env(t)
 			dirs, _, _, _ := legacyDatadirWithoutChaindata(t)
 
 			require.NoError(t, runCommitmentConvert(t, dirs, mode.flags...))
@@ -255,6 +263,7 @@ func TestCommitmentConvertModesWithoutChaindata(t *testing.T) {
 }
 
 func TestCommitmentConvertRestoreWithoutChaindata(t *testing.T) {
+	unsetCommitmentV3Env(t)
 	dirs, _, _, _ := legacyDatadirWithoutChaindata(t)
 	require.NoError(t, runCommitmentConvert(t, dirs, "--squeeze=true"))
 	requireCommitmentKVPrefix(t, dirs, "v2.1-")
@@ -266,6 +275,8 @@ func TestCommitmentConvertRestoreWithoutChaindata(t *testing.T) {
 }
 
 func TestCommitmentConvertWithoutChaindataOpensV3FilesAtTheirVersions(t *testing.T) {
+	unsetCommitmentV3Env(t)
+	t.Setenv("ERIGON_COMMITMENT_V3", "false")
 	dirs, _, _, _ := legacyDatadirWithoutChaindata(t)
 	require.NoError(t, runCommitmentConvert(t, dirs, "--v3"))
 	statecfg.SetCommitmentV3(false)

@@ -70,6 +70,7 @@ type PeerDas interface {
 	BackfillCustodyColumns(fromSlot, toSlot uint64)
 	IsDataAvailable(slot uint64, blockRoot common.Hash) (bool, error)
 	ImportColumnsFromBlobs(ctx context.Context, block *cltypes.SignedBeaconBlock, blobs [][]byte, cellProofs [][][]byte, claim func([]*cltypes.DataColumnSidecar)) ([]*cltypes.DataColumnSidecar, error)
+	ImportFuluColumnsFromBlobs(ctx context.Context, column *cltypes.DataColumnSidecar, blobs [][]byte, cellProofs [][][]byte) ([]*cltypes.DataColumnSidecar, error)
 	PruneBelow(slot uint64) error
 	UpdateValidatorsCustody(cgc uint64)
 	TryScheduleRecover(slot uint64, blockRoot common.Hash) error
@@ -594,6 +595,20 @@ func (d *peerdas) UpdateValidatorsCustody(cgc uint64) {
 	}
 }
 
+// InitEarliestAvailableSlot advertises the stored columns before the first prune, which runs
+// only once the node reaches the head; until then the zero value would claim the full history.
+func InitEarliestAvailableSlot(state *peerdasstate.PeerDasState, columnStorage blob_storage.DataColumnStorage, beaconConfig *clparams.BeaconChainConfig, caplinConfig *clparams.CaplinConfig, currentSlot uint64) {
+	stored, found, err := columnStorage.EarliestStoredSlot()
+	if err != nil {
+		log.Warn("[peerdas] failed to read the earliest stored column slot", "err", err)
+	}
+	if err != nil || !found {
+		state.SetEarliestAvailableSlot(currentSlot + 1)
+		return
+	}
+	state.SetEarliestAvailableSlot(max(caplinConfig.ColumnRetentionFloor(beaconConfig, currentSlot), stored))
+}
+
 func (d *peerdas) PruneBelow(slot uint64) error {
 	err := d.columnStorage.PruneBelow(slot)
 	if errors.Is(err, blob_storage.ErrPruneNotStarted) {
@@ -602,14 +617,22 @@ func (d *peerdas) PruneBelow(slot uint64) error {
 	d.pruneBlobRecoveriesBelow(slot)
 	// A partial failure still advances the floor: pruneBelow attempts every bucket, so it
 	// leaves stragglers rather than an untouched store, and the floor only understates them.
-	// The prune floor does not mean the columns above it are stored, so advertise the lowest
-	// stored bucket when it is higher. It drops when a backfill fills lower buckets.
-	stored, storedErr := d.columnStorage.EarliestStoredSlot()
+	// The prune floor does not mean the columns above it are stored, so advertise the earliest
+	// stored column slot when it is higher. It drops when a backfill stores earlier columns.
+	stored, found, storedErr := d.columnStorage.EarliestStoredSlot()
 	if storedErr == nil {
+		d.state.SetLocalReadFloor(max(slot, stored))
+		if !found {
+			// Nothing to serve: never move down to the floor.
+			stored = d.state.GetEarliestAvailableSlot()
+		}
 		d.state.SetEarliestAvailableSlot(max(slot, stored))
 		return err
 	}
 	log.Warn("[peerdas] failed to read the earliest stored column slot", "err", storedErr)
+	if slot == 0 || slot > d.state.GetLocalReadFloor() {
+		d.state.SetLocalReadFloor(slot)
+	}
 	if slot == 0 || slot > d.state.GetEarliestAvailableSlot() {
 		d.state.SetEarliestAvailableSlot(slot)
 	}
@@ -1334,19 +1357,19 @@ func newBlobSidecar(index int, blob *cltypes.Blob, commitments *solid.ListSSZ[*c
 	return cltypes.NewBlobSidecar(uint64(index), blob, kzgCommitment, common.Bytes48(proof), header, inclusionProof), nil
 }
 
-func hasSignedHeaderOfBlock(sidecar *cltypes.DataColumnSidecar, blockRoot common.Hash) bool {
+func VerifyDataColumnSidecarForBlock(sidecar *cltypes.DataColumnSidecar, blockRoot common.Hash) bool {
 	if sidecar.SignedBlockHeader == nil || sidecar.SignedBlockHeader.Header == nil {
 		return false
 	}
 	root, err := sidecar.SignedBlockHeader.Header.HashSSZ()
-	return err == nil && root == blockRoot
+	return err == nil && root == blockRoot && VerifyDataColumnSidecar(sidecar) && VerifyDataColumnSidecarInclusionProof(sidecar)
 }
 
 func isBlockColumn(sidecar *cltypes.DataColumnSidecar, blockRoot common.Hash, isGloas bool, gloasCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) bool {
 	if isGloas {
 		return sidecar.BeaconBlockRoot == blockRoot && VerifyDataColumnSidecarWithCommitments(sidecar, gloasCommitments)
 	}
-	return VerifyDataColumnSidecar(sidecar) && hasSignedHeaderOfBlock(sidecar, blockRoot) && VerifyDataColumnSidecarInclusionProof(sidecar)
+	return VerifyDataColumnSidecarForBlock(sidecar, blockRoot)
 }
 
 func (d *peerdas) blobsRecoverWorker(ctx context.Context) {
@@ -2510,7 +2533,7 @@ func (d *peerdas) slotDuration() time.Duration {
 }
 
 func (d *peerdas) payloadDueMs() uint64 {
-	return d.beaconConfig.SecondsPerSlot * d.beaconConfig.PayloadDueBps / (clparams.BpsFactor / 1000)
+	return d.beaconConfig.BpsToMs(d.beaconConfig.PayloadDueBps)
 }
 
 // deferredColumnSyncDelay is how long gossip gets before missing columns are requested. A

@@ -83,9 +83,9 @@ func runErigon(ctx context.Context, cliCtx *cli.Command) (err error) {
 		return err
 	}
 
-	ethCfg := node.NewEthConfigUrfave(ctx, cliCtx, nodeCfg, logger)
+	ethCfg, downloaderCfg := node.NewEthConfigUrfave(ctx, cliCtx, nodeCfg, logger)
 
-	ethNode, err := node.New(ctx, nodeCfg, ethCfg, logger, tracer)
+	ethNode, err := node.New(ctx, nodeCfg, ethCfg, downloaderCfg, logger, tracer)
 	if err != nil {
 		log.Error("Erigon startup", "err", err)
 		return err

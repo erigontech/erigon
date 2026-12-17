@@ -31,9 +31,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
+	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/beacon/builder/mock_services"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 )
 
 type boundedChunkReader struct {
@@ -130,16 +133,19 @@ func TestPostValidatorBuilderPreferencesAcceptsMaximumJSONList(t *testing.T) {
 	}
 	body = append(body, strings.NewReader("]"))
 	bodySize := (len(encoded)+1)*cltypes.MaxBuilderPreferencesEntries + 1
-	require.Greater(t, bodySize, 32<<20)
+	require.Greater(t, bodySize, defaultRequestBodyLimit)
 	client.EXPECT().SubmitBuilderPreferences(gomock.Any(), url, entry.ProposerPubkey, gomock.Any()).Return(nil).Times(cltypes.MaxBuilderPreferencesEntries)
-	handler := &ApiHandler{builderClient: client}
+	handler := &ApiHandler{
+		builderClient: client,
+		routerCfg:     &beacon_router_configuration.RouterConfiguration{Validator: true},
+	}
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/builder_preferences", io.MultiReader(body...))
 	request.ContentLength = int64(bodySize)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Eth-Consensus-Version", "gloas")
 	recorder := httptest.NewRecorder()
 
-	handler.PostEthV1ValidatorBuilderPreferences(recorder, request)
+	handler.ServeHTTP(recorder, request)
 
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 }
@@ -241,4 +247,31 @@ func TestPostValidatorBuilderPreferencesBoundsSlowEntriesAndContinues(t *testing
 		require.Equal(t, i, failure.Index)
 		require.Equal(t, "slow failure", failure.Message)
 	}
+}
+
+func TestPostBuilderRegisterValidatorRejectsNullElement(t *testing.T) {
+	handler := &ApiHandler{builderClient: mock_services.NewMockBuilderClient(gomock.NewController(t)), logger: log.Root()}
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/register_validator", strings.NewReader("[null]"))
+
+	var err error
+	require.NotPanics(t, func() { _, err = handler.PostEthV1BuilderRegisterValidator(httptest.NewRecorder(), request) })
+
+	var endpointErr *beaconhttp.EndpointError
+	require.ErrorAs(t, err, &endpointErr)
+	require.Equal(t, http.StatusBadRequest, endpointErr.Code)
+	require.ErrorContains(t, err, "element at index 0 is null")
+}
+
+func TestPostValidatorBuilderPreferencesRejectsNullEntry(t *testing.T) {
+	handler := &ApiHandler{builderClient: mock_services.NewMockBuilderClient(gomock.NewController(t))}
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/builder_preferences", strings.NewReader("[null]"))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Eth-Consensus-Version", "gloas")
+	recorder := httptest.NewRecorder()
+
+	handler.PostEthV1ValidatorBuilderPreferences(recorder, request)
+
+	require.Equal(t, http.StatusBadRequest, recorder.Code)
+	require.Contains(t, recorder.Body.String(), "element at index 0 is null")
+	require.NotContains(t, recorder.Body.String(), `"failures"`)
 }

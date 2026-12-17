@@ -93,3 +93,9 @@ func TestSyncReward(t *testing.T) {
 	require.Equal(t, uint64(0x190), partReward)
 	require.Equal(t, uint64(0x39), propReward)
 }
+
+func TestCheckValidatorCountFitsUint32(t *testing.T) {
+	require.NotPanics(t, func() { CheckValidatorCountFitsUint32(0) })
+	require.NotPanics(t, func() { CheckValidatorCountFitsUint32(1 << 32) })
+	require.Panics(t, func() { CheckValidatorCountFitsUint32(1<<32 + 1) })
+}

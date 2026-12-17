@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/ssz"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -769,12 +770,12 @@ func TestSignedBeaconBlockGloasJSONValidatesPayloadAttestationBits(t *testing.T)
 		name    string
 		ptcSize uint64
 		bits    string
-		wantErr string
+		wantErr error
 	}{
 		{name: "configured width", ptcSize: 16, bits: "0x0000"},
-		{name: "short width", ptcSize: 16, bits: "0x00", wantErr: "invalid bitvector byte length"},
+		{name: "short width", ptcSize: 16, bits: "0x00", wantErr: ssz.ErrLowBufferSize},
 		{name: "non-byte-aligned width", ptcSize: 10, bits: "0x0003"},
-		{name: "non-byte-aligned unused bits", ptcSize: 10, bits: "0x0004", wantErr: "invalid bitvector unused bits"},
+		{name: "non-byte-aligned unused bits", ptcSize: 10, bits: "0x0004", wantErr: ssz.ErrBitvectorPadding},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
@@ -783,8 +784,8 @@ func TestSignedBeaconBlockGloasJSONValidatesPayloadAttestationBits(t *testing.T)
 			input := []byte(fmt.Sprintf(`{"message":{"body":{"payload_attestations":[{"aggregation_bits":%q,"data":{}}]}}}`, test.bits))
 
 			err := json.Unmarshal(input, block)
-			if test.wantErr != "" {
-				require.ErrorContains(t, err, test.wantErr)
+			if test.wantErr != nil {
+				require.ErrorIs(t, err, test.wantErr)
 				return
 			}
 			require.NoError(t, err)
@@ -807,6 +808,74 @@ func TestSignedBeaconBlockJSONPayloadAttestationValidationVersionBoundary(t *tes
 			block := NewSignedBeaconBlock(&cfg, test.version)
 
 			require.NoError(t, json.Unmarshal([]byte(test.input), block))
+		})
+	}
+}
+
+func TestBlindedWithHeaderDoesNotReadTheBodyPayload(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	header := &Eth1Header{BlockHash: common.Hash{0x01}}
+
+	body := NewBeaconBody(cfg, clparams.ElectraVersion)
+	blinded, err := body.BlindedWithHeader(header)
+	require.NoError(t, err)
+	require.Same(t, header, blinded.ExecutionPayload)
+
+	_, err = NewBeaconBody(cfg, clparams.GloasVersion).BlindedWithHeader(header)
+	require.ErrorIs(t, err, ErrGloasCannotBlind)
+}
+
+func TestBeaconBodySyncAggregateJSON(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			cfg := &clparams.MainnetBeaconConfig
+			body := NewBeaconBody(cfg, version)
+			blinded := NewBlindedBeaconBody(cfg, version)
+			_, err := body.HashSSZ()
+			require.NoError(t, err)
+			_, err = blinded.HashSSZ()
+			require.NoError(t, err)
+			assert.Equal(t, version == clparams.AltairVersion, body.SyncAggregate != nil)
+			assert.Equal(t, version == clparams.AltairVersion, blinded.SyncAggregate != nil)
+			body.SyncAggregate = NewSyncAggregate()
+			blinded.SyncAggregate = NewSyncAggregate()
+			for _, b := range []any{body, blinded} {
+				data, err := json.Marshal(b)
+				require.NoError(t, err)
+				assert.Equal(t, version == clparams.AltairVersion, strings.Contains(string(data), `"sync_aggregate"`), "%T", b)
+			}
+		})
+	}
+}
+
+func TestBeaconBodyJSONForkFields(t *testing.T) {
+	for _, tc := range []struct {
+		version                clparams.StateVersion
+		wantExecutionChanges   bool
+		wantBlobKzgCommitments bool
+	}{
+		{version: clparams.BellatrixVersion},
+		{version: clparams.CapellaVersion, wantExecutionChanges: true},
+		{version: clparams.DenebVersion, wantExecutionChanges: true, wantBlobKzgCommitments: true},
+	} {
+		t.Run(tc.version.String(), func(t *testing.T) {
+			bodies := map[string]any{
+				"full":    NewBeaconBody(&clparams.MainnetBeaconConfig, tc.version),
+				"blinded": NewBlindedBeaconBody(&clparams.MainnetBeaconConfig, tc.version),
+			}
+			for name, body := range bodies {
+				t.Run(name, func(t *testing.T) {
+					encoded, err := json.Marshal(body)
+					require.NoError(t, err)
+					var fields map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(encoded, &fields))
+
+					_, hasExecutionChanges := fields["bls_to_execution_changes"]
+					_, hasBlobKzgCommitments := fields["blob_kzg_commitments"]
+					assert.Equal(t, tc.wantExecutionChanges, hasExecutionChanges)
+					assert.Equal(t, tc.wantBlobKzgCommitments, hasBlobKzgCommitments)
+				})
+			}
 		})
 	}
 }

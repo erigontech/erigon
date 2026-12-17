@@ -66,3 +66,27 @@ func BenchmarkHexToCompactInto(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkCommonPrefixLen(b *testing.B) {
+	key := make([]byte, 64)
+	for i := range key {
+		key[i] = byte(i*7) & 0x0f
+	}
+	for _, diff := range []int{1, 5, 30, 64} {
+		other := append([]byte(nil), key...)
+		if diff < len(other) {
+			other[diff] ^= 1
+		}
+		b.Run("prefix="+strconv.Itoa(diff), func(b *testing.B) {
+			for b.Loop() {
+				CommonPrefixLen(key, other)
+			}
+		})
+	}
+	short := append([]byte(nil), key[:3]...)
+	b.Run("len=3", func(b *testing.B) {
+		for b.Loop() {
+			CommonPrefixLen(key[:3], short)
+		}
+	})
+}

@@ -574,17 +574,17 @@ func (c *StateCache) getCache(domain kv.Domain) Cache {
 }
 
 // PrintStatsAndReset prints cache statistics for all domains and resets counters.
-func (c *StateCache) PrintStatsAndReset() {
+func (c *StateCache) PrintStatsAndReset(lvl log.Lvl) {
 	if c == nil {
 		return
 	}
 	if acc, ok := c.caches[kv.AccountsDomain].(*DomainCache); ok {
-		acc.PrintStatsAndReset("Account")
+		acc.PrintStatsAndReset("Account", lvl)
 	}
 	if stor, ok := c.caches[kv.StorageDomain].(*DomainCache); ok {
-		stor.PrintStatsAndReset("Storage")
+		stor.PrintStatsAndReset("Storage", lvl)
 	}
 	if code, ok := c.caches[kv.CodeDomain].(*CodeCache); ok {
-		code.PrintStatsAndReset()
+		code.PrintStatsAndReset(lvl)
 	}
 }

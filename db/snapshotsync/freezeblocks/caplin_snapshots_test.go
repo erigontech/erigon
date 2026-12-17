@@ -368,7 +368,12 @@ func slotWord(slot uint64) []byte {
 
 func writeCaplinSegment(t *testing.T, dirs datadir.Dirs, sType snaptype.Type, from, to uint64, withIndex bool, word func(slot uint64) []byte) {
 	t.Helper()
-	segName := sType.FileName(version.ZeroVersion, from, to)
+	writeCaplinSegmentVersion(t, dirs, sType, from, to, version.ZeroVersion, withIndex, word)
+}
+
+func writeCaplinSegmentVersion(t *testing.T, dirs datadir.Dirs, sType snaptype.Type, from, to uint64, v version.Version, withIndex bool, word func(slot uint64) []byte) {
+	t.Helper()
+	segName := sType.FileName(v, from, to)
 	f, _, ok := snaptype.ParseFileName(dirs.Snap, segName)
 	require.True(t, ok)
 

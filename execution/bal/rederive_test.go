@@ -87,14 +87,13 @@ func rederiveCall(t *testing.T, code []byte, storageErr error, getHeader GetHead
 	contractAcc.Nonce = 1
 	contractAcc.Incarnation = state.FirstContractIncarnation
 	contractAcc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
-	ibs := state.New(&rederiveTestReader{
+	ts := state.New(&rederiveTestReader{
 		NoopReader: state.NewNoopReader(),
 		accounts:   map[accounts.Address]accounts.Account{sender: senderAcc, contract: contractAcc},
 		code:       map[accounts.Address][]byte{contract: code},
 		storageErr: storageErr,
 	})
-	defer ibs.Close()
-	ibs.SetVersionMap(state.NewVersionMap(nil))
+	defer ts.Close()
 
 	config := chain.TestChainBerlinConfig
 	header := &types.Header{Number: *uint256.NewInt(5), GasLimit: 10_000_000, Difficulty: *uint256.NewInt(1)}
@@ -104,7 +103,7 @@ func rederiveCall(t *testing.T, code []byte, storageErr error, getHeader GetHead
 	}, *types.MakeSigner(config, 5, 0), key)
 	require.NoError(t, err)
 
-	_, err = RederiveBlockAccessList(context.Background(), config, ethash.NewFaker(), nil, getHeader, header, types.Transactions{txn}, nil, nil, ibs, log.New())
+	_, err = RederiveBlockAccessList(context.Background(), config, ethash.NewFaker(), nil, getHeader, header, types.Transactions{txn}, nil, nil, ts, log.New())
 	return err
 }
 
@@ -181,9 +180,8 @@ func TestRederiveSystemCallBlockHash(t *testing.T) {
 				}, code: map[accounts.Address][]byte{
 					params.WithdrawalRequestAddress: emptyCode, params.ConsolidationRequestAddress: emptyCode, contract: code,
 				}}
-				ibs := state.New(reader)
-				defer ibs.Close()
-				ibs.SetVersionMap(state.NewVersionMap(nil))
+				ts := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
+				defer ts.Close()
 				ancestor := &types.Header{Number: *uint256.NewInt(1)}
 				parent := &types.Header{Number: *uint256.NewInt(2), ParentHash: ancestor.Hash()}
 				header := &types.Header{Number: *uint256.NewInt(3), ParentHash: parent.Hash(), GasLimit: 30_000_000, ParentBeaconBlockRoot: new(common.Hash)}
@@ -197,7 +195,7 @@ func TestRederiveSystemCallBlockHash(t *testing.T) {
 					chainReader = rederiveChainReader{parent: parent}
 					getHeader = nil
 				}
-				vio, err := RederiveBlockAccessList(t.Context(), chain.TestChainOsakaConfig, merge.New(ethash.NewFaker()), chainReader, getHeader, header, nil, nil, nil, ibs, log.New())
+				vio, err := RederiveBlockAccessList(t.Context(), chain.TestChainOsakaConfig, merge.New(ethash.NewFaker()), chainReader, getHeader, header, nil, nil, nil, ts, log.New())
 				require.NoError(t, err)
 				var got *uint256.Int
 				for _, account := range vio.AsBlockAccessList() {

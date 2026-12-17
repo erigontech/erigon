@@ -49,6 +49,8 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/commitment/trie"
+	v2 "github.com/erigontech/erigon/execution/commitment/v2"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
 	v3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
@@ -88,7 +90,7 @@ func newTestBlockResult(blockNum uint64, blockHash common.Hash, lastTxNum uint64
 }
 
 // newRawViewVM builds a raw-view (no-BAL) version map for one block whose base maps
-// the block's first txNum to TxIndex 0, as exec's per-block be.versionMap does.
+// the block's first txNum to TxIndex 0, as exec's per-block be.blockState.VersionMap does.
 func newRawViewVM(firstTxNum uint64) *state.VersionMap {
 	vm := state.NewVersionMap(nil)
 	vm.SetBaseTxNum(firstTxNum - 1)
@@ -111,14 +113,8 @@ func recordTx(vm *state.VersionMap, blockNum uint64, blockHash common.Hash, txNu
 	return &txResult{blockNum: blockNum, blockHash: blockHash, txNum: txNum, rules: rules, writes: writes, versionMap: vm}
 }
 
-// TestHandleMessage_StepBoundaryCheckpointMidBlock pins the parallel-exec
-// step-boundary commitment bug: a block whose txNum range straddles a step
-// edge must leave a commitment checkpoint at that edge, otherwise the step's
-// commitment .kv lags its account/storage domain .kv. The calculator runs in
-// pure batch mode (no per-block compute), so without the step-boundary hook in
-// handleMessage's txResult case NO commitment state is written at the mid-block
-// step edge: the checkpoint never advances to stepEnd and no step-0 branches
-// are produced to verify against the account domain written through that step.
+// A step edge inside an unfinished block must already have a commitment
+// checkpoint matching its account/storage state, regardless of batching mode.
 func TestHandleMessage_StepBoundaryCheckpointMidBlock(t *testing.T) {
 	ctx := context.Background()
 	logger := log.New()
@@ -132,9 +128,8 @@ func TestHandleMessage_StepBoundaryCheckpointMidBlock(t *testing.T) {
 	require.NoError(t, err)
 
 	// Block 1: txNums 1..10, fully before the step-0 edge (txNum 15).
-	// Block 2: txNums 11..20, straddling the edge at txNum 15.
+	// Block 2 reaches the step edge before its block-end result arrives.
 	const block1End = uint64(10)
-	const block2End = uint64(20)
 	const stepEdgeTxNum = stepSize - 1 // 15, where (txNum+1)%stepSize==0
 
 	rnd := rand.New(rand.NewSource(42))
@@ -149,9 +144,7 @@ func TestHandleMessage_StepBoundaryCheckpointMidBlock(t *testing.T) {
 		acc := accounts.Account{Nonce: txNum, Balance: bal, CodeHash: accounts.EmptyCodeHash}
 		buf := accounts.SerialiseV3(&acc)
 		require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, addrBytes, buf, txNum, nil))
-		if txNum <= stepEdgeTxNum {
-			accountValues[string(addrBytes)] = buf
-		}
+		accountValues[string(addrBytes)] = buf
 		blockNum, vm := uint64(1), vm1
 		if txNum > block1End {
 			blockNum, vm = 2, vm2
@@ -164,16 +157,13 @@ func TestHandleMessage_StepBoundaryCheckpointMidBlock(t *testing.T) {
 	}
 	cc.handleMessage(ctx, &blockResult{BlockNum: 1, BlockHash: common.Hash{0x01}, lastTxNum: block1End})
 
-	for txNum := block1End + 1; txNum <= block2End; txNum++ {
+	for txNum := block1End + 1; txNum <= stepEdgeTxNum; txNum++ {
 		writeAccount(txNum)
 	}
-	cc.handleMessage(ctx, &blockResult{BlockNum: 2, BlockHash: common.Hash{0x02}, lastTxNum: block2End})
 
 	cc.Stop()
 
-	// Batch mode computes commitment only on an explicit request, which this
-	// stream never sends; the sole writer of a checkpoint is the step-boundary
-	// hook at txNum 15, so the latest checkpoint must decode to that edge.
+	// Read the step checkpoint before the block end can replace it with a later one.
 	stateBlob, _, err := doms.GetLatest(kv.CommitmentDomain, tx, commitmenttest.StateKey())
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, len(stateBlob), 16,
@@ -398,7 +388,7 @@ func requireBranchesConsistentWithAccounts(t *testing.T, doms *execctx.SharedDom
 		if commitment.IsCommitmentStateKey(k) {
 			continue
 		}
-		require.NoError(t, commitment.VerifyBranchHashes(k, commitment.BranchData(v), accountValues, storageValues),
+		require.NoError(t, v2.VerifyBranchHashes(k, branch.BranchData(v), accountValues, storageValues),
 			"branch %x at the step edge disagrees with the account domain written through that step", k)
 		checked++
 	}
@@ -1787,7 +1777,7 @@ func TestComputeAhead_StepCheckpointExcludesPostEdgeWrite(t *testing.T) {
 		if !ok {
 			continue
 		}
-		require.NoError(t, commitment.VerifyBranchHashes(k, commitment.BranchData(v), accountValues, storageValues),
+		require.NoError(t, v2.VerifyBranchHashes(k, branch.BranchData(v), accountValues, storageValues),
 			"checkpoint branch %x at the step edge must hash the pre-edge value of the rewritten key", k)
 		checked++
 	}
@@ -1931,4 +1921,102 @@ func TestAsOfStateReaderReadsPrevBlockCode(t *testing.T) {
 	code, _, err := reader.Read(kv.CodeDomain, addr[:], doms.StepSize())
 	require.NoError(t, err)
 	require.Equal(t, newCode, code, "code written by an earlier block not yet in the domain")
+}
+
+func TestHandleMessage_ComputeAfterAFailedComputeReportsTheFailure(t *testing.T) {
+	for _, v3 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v3=%t", v3), func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(v3))
+			computeAfterAFailedCompute(t)
+		})
+	}
+}
+
+func computeAfterAFailedCompute(t *testing.T) {
+	ctx := context.Background()
+	db, tx, doms := setupStepTest(t)
+
+	in := make(chan applyResult, 64)
+	out := make(chan commitmentResult, 64)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	require.NoError(t, err)
+	defer cc.Stop()
+
+	rnd := rand.New(rand.NewSource(42))
+	vm := newRawViewVM(1)
+	for txNum := uint64(1); txNum <= 5; txNum++ {
+		addrBytes := make([]byte, length.Addr)
+		rnd.Read(addrBytes)
+		addr := accounts.InternAddress([20]byte(addrBytes))
+		bal := *uint256.NewInt(txNum * 1000)
+		acc := accounts.Account{Nonce: txNum, Balance: bal, CodeHash: accounts.EmptyCodeHash}
+		require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, addrBytes, accounts.SerialiseV3(&acc), txNum, nil))
+		cc.handleMessage(ctx, recordTx(vm, 1, common.Hash{0x01}, txNum, &chain.Rules{}, nonceBalanceWrites(addr, txNum, bal)))
+	}
+
+	failCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	cc.handleMessage(failCtx, &blockResult{BlockNum: 1, BlockHash: common.Hash{0x01}, StateRoot: common.Hash{0x11}, lastTxNum: 5})
+	for len(out) > 0 {
+		<-out
+	}
+
+	cc.handleMessage(ctx, &blockResult{BlockNum: 2, BlockHash: common.Hash{0x02}, StateRoot: common.Hash{0x22}, lastTxNum: 5})
+	require.Len(t, out, 1, "the block after a failed compute must report a result")
+	second := <-out
+	require.NotErrorIs(t, second.err, ErrWrongTrieRoot, "a block after a failed compute was checked against a trie that lost the failed block's updates")
+	require.ErrorIs(t, second.err, context.Canceled)
+}
+
+func TestComputeAhead_FailureStopsLaterRootChecks(t *testing.T) {
+	defer func(p bool) { dbg.BALDrivenCommitment = p }(dbg.BALDrivenCommitment)
+	defer func(p bool) { dbg.IgnoreBAL = p }(dbg.IgnoreBAL)
+	dbg.BALDrivenCommitment = true
+	dbg.IgnoreBAL = false
+	for _, v3 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v3=%t", v3), func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(v3))
+			ctx := context.Background()
+			db, tx, doms := setupStepTest(t)
+
+			in := make(chan applyResult, 64)
+			out := make(chan commitmentResult, 64)
+			cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+			require.NoError(t, err)
+			defer cc.Stop()
+			cc.hasFirstBlock = true
+			cc.firstBlockNum = 2
+
+			rnd := rand.New(rand.NewSource(42))
+			var bList types.BlockAccessList
+			for txNum := uint64(11); txNum <= 15; txNum++ {
+				addrBytes := make([]byte, length.Addr)
+				rnd.Read(addrBytes)
+				bal := *uint256.NewInt(txNum * 1000)
+				acc := accounts.Account{Nonce: txNum, Balance: bal, CodeHash: accounts.EmptyCodeHash}
+				require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, addrBytes, accounts.SerialiseV3(&acc), txNum, nil))
+				bList = append(bList, types.AccountChanges{
+					Address:        [20]byte(addrBytes),
+					BalanceChanges: []*types.BalanceChange{{Index: uint32(txNum - 11), Value: bal}},
+					NonceChanges:   []*types.NonceChange{{Index: uint32(txNum - 11), Value: txNum}},
+				})
+			}
+
+			failCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			cc.handleBlockRequest(failCtx, &blockRequest{blockNum: 2, firstTxNum: 11, lastTxNum: 15, stateRoot: common.Hash{0x22}, bal: bList})
+			pb, ok := cc.pending[2]
+			require.True(t, ok && pb.failed, "block 2 compute-ahead must fail")
+			for len(out) > 0 {
+				<-out
+			}
+
+			cc.handleMessage(ctx, &blockResult{BlockNum: 2, BlockHash: common.Hash{0x02}, StateRoot: common.Hash{0x22}, lastTxNum: 15})
+			cc.handleMessage(ctx, &blockResult{BlockNum: 3, BlockHash: common.Hash{0x03}, StateRoot: common.Hash{0x33}, lastTxNum: 15})
+			require.Len(t, out, 1, "block 3 must report a result")
+			third := <-out
+			require.NotErrorIs(t, third.err, ErrWrongTrieRoot, "block 3 was checked against a trie without block 2")
+			require.ErrorIs(t, third.err, context.Canceled)
+		})
+	}
 }

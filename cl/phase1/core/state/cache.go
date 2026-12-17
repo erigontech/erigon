@@ -45,8 +45,8 @@ type CachingBeaconState struct {
 	// Internals
 	publicKeyIndices pubkeyIndex
 	// Caches
-	activeValidatorsCache *lru.Cache[uint64, []uint64]
-	shuffledSetsCache     *lru.Cache[common.Hash, []uint64]
+	activeValidatorsCache *lru.Cache[uint64, []uint32]
+	shuffledSetsCache     *lru.Cache[common.Hash, []uint32]
 
 	totalActiveBalanceCache     *uint64
 	totalActiveBalanceRootCache uint64
@@ -240,8 +240,7 @@ func (b *CachingBeaconState) _refreshActiveBalancesIfNeeded() {
 	}
 	epoch := Epoch(b)
 	var total uint64
-	for i := 0; i < b.ValidatorSet().Length(); i++ {
-		validator := b.ValidatorSet().Get(i)
+	for _, validator := range b.ValidatorSet().All(0, b.ValidatorSet().Length()) {
 		if validator.Active(epoch) {
 			total += validator.EffectiveBalance()
 		}
@@ -257,10 +256,10 @@ func (b *CachingBeaconState) setTotalActiveBalance(total uint64) {
 
 func (b *CachingBeaconState) initCaches() error {
 	var err error
-	if b.activeValidatorsCache, err = lru.New[uint64, []uint64]("beacon_active_validators_cache", activeValidatorsCacheSize); err != nil {
+	if b.activeValidatorsCache, err = lru.New[uint64, []uint32]("beacon_active_validators_cache", activeValidatorsCacheSize); err != nil {
 		return err
 	}
-	if b.shuffledSetsCache, err = lru.New[common.Hash, []uint64]("beacon_shuffled_sets_cache", shuffledSetsCacheSize); err != nil {
+	if b.shuffledSetsCache, err = lru.New[common.Hash, []uint32]("beacon_shuffled_sets_cache", shuffledSetsCacheSize); err != nil {
 		return err
 	}
 
@@ -270,6 +269,33 @@ func (b *CachingBeaconState) initCaches() error {
 func (b *CachingBeaconState) InitBeaconState() error {
 	b.rebuildPubkeyIndex()
 	return b.reinitCaches(nil)
+}
+
+// InitBeaconStateSharing is InitBeaconState for a state that was decoded with the raw decode.
+// view calls its callback with a reference state that stays unchanged while the callback runs,
+// or does not call it. The state then shares the reference's registry chunks and pubkey index
+// where they match, and returns the number of shared chunks.
+func (b *CachingBeaconState) InitBeaconStateSharing(view func(func(ref *CachingBeaconState))) (int, error) {
+	var (
+		snapshot = solid.NewValidatorSet(0)
+		refBase  *pubkeyIndexBase
+		refLimit int
+	)
+	// The view may hold a lock the caller's writers wait on, so it only snapshots; snapshots are immutable.
+	view(func(ref *CachingBeaconState) {
+		snapshot = ref.ValidatorSet().SharingSnapshot()
+		refBase, refLimit = ref.publicKeyIndices.base, ref.publicKeyIndices.limit
+	})
+	decodedStateSize.Observe(float64(b.EncodingSizeSSZ()))
+	validators := b.ValidatorSet()
+	shared := validators.ShareChunks(snapshot)
+	limit := min(validators.Length(), refLimit)
+	if validators.SamePubkeys(snapshot, limit) {
+		b.publicKeyIndices = pubkeyIndexFromBase(pubkeyIndex{base: refBase, limit: limit}, validators)
+	} else {
+		b.rebuildPubkeyIndex()
+	}
+	return shared, b.reinitCaches(nil)
 }
 
 func (b *CachingBeaconState) rebuildPubkeyIndex() {

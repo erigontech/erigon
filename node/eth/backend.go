@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -57,6 +58,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/downloader"
+	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/kvcache"
@@ -268,6 +270,7 @@ func New(
 	ctx context.Context,
 	stack *node.Node,
 	config *ethconfig.Config,
+	downloaderCfg *downloadercfg.Cfg,
 	logger log.Logger,
 	tracer *tracers.Tracer,
 	opts ...NewOption,
@@ -407,7 +410,7 @@ func New(
 	// are registered inside storage.Provider.Initialize (see BuildStorage
 	// call further below), not in backend.go.
 	backend.components = nodebuilder.New()
-	if err := backend.components.BuildDownloader(ctx, config.Downloader, config.Snapshot, config.Dirs, logger, stack.Config().DebugMux); err != nil {
+	if err := backend.components.BuildDownloader(ctx, downloaderCfg, config.Snapshot, config.Dirs, logger, stack.Config().DebugMux); err != nil {
 		return nil, err
 	}
 	backend.downloaderClient = backend.components.Downloader.Client
@@ -611,7 +614,7 @@ func New(
 		backend.sentryProvider.ExecutionP2PPeerPenalizer,
 		backend.sentryProvider.ExecutionP2PPeerTracker,
 	)
-	bbd := execp2p.NewBackwardBlockDownloader(logger, executionFetcher, backend.sentryProvider.ExecutionP2PPeerTracker, tmpdir, execp2p.WithBALFetcher(balFetcher))
+	bbd := execp2p.NewBackwardBlockDownloader(logger, executionFetcher, backend.sentryProvider.ExecutionP2PPeerTracker, tmpdir, execp2p.WithBALFetcher(balFetcher), execp2p.WithBlockDownloadConfig(config.Sync.BlockDownload))
 
 	// MultiClient is the late-binding half of the Sentry Provider — it needs
 	// construction above.
@@ -754,7 +757,6 @@ func New(
 			blockReader,
 			config.Genesis,
 			config.Sync,
-			config.ExperimentalBAL,
 			backend.readAheader,
 		),
 		backend.notifications.Events,
@@ -843,19 +845,21 @@ func New(
 		}
 	}
 
+	// One worker set for every config that runs ExecV3 over chainDB, blockReader and engine.
+	execWorkers := new(atomic.Pointer[[]*exec.WorkerContext])
 	backend.syncStages = stageloop.NewDefaultStages(backend.sentryCtx, backend.chainDB, config, backend.sentryProvider.Client, backend.notifications, backend.downloaderClient,
-		blockReader, blockRetire, tracer, afterSnapshotDownload, backend.readAheader)
+		blockReader, blockRetire, tracer, afterSnapshotDownload, backend.readAheader, execWorkers)
 	backend.syncUnwindOrder = stagedsync.DefaultUnwindOrder
 	backend.syncPruneOrder = stagedsync.DefaultPruneOrder
 
 	backend.stagedSync = stagedsync.New(config.Sync, backend.syncStages, backend.syncUnwindOrder, backend.syncPruneOrder, logger, stages.ModeApplyingBlocks)
 
-	pipelineStages := stageloop.NewPipelineStages(ctx, backend.chainDB, config, backend.sentryProvider.Client, backend.notifications, backend.downloaderClient, blockReader, blockRetire, tracer, afterSnapshotDownload, backend.readAheader)
+	pipelineStages := stageloop.NewPipelineStages(ctx, backend.chainDB, config, backend.sentryProvider.Client, backend.notifications, backend.downloaderClient, blockReader, blockRetire, tracer, afterSnapshotDownload, backend.readAheader, execWorkers)
 	backend.pipelineStagedSync = stagedsync.New(config.Sync, pipelineStages, stagedsync.PipelineUnwindOrder, stagedsync.PipelinePruneOrder, logger, stages.ModeApplyingBlocks)
 
-	validationNotifications := shards.NewNotifications(nil)
+	validationNotifications := backend.notifications.ForForkValidation()
 	validationSync := stageloop.NewInMemoryExecution(backend.sentryCtx, backend.chainDB, config, backend.sentryProvider.Client,
-		validationNotifications, blockReader, blockWriter, logger, backend.readAheader)
+		validationNotifications, blockReader, blockWriter, logger, backend.readAheader, execWorkers)
 	pipelineExecutor := execmodule.NewPipelineExecutor(backend.pipelineStagedSync, backend.chainDB, blockReader, chainConfig, backend.engine, validationSync, validationNotifications, dispatcher, logger)
 
 	hook := stageloop.NewHook(backend.sentryCtx, backend.notifications, backend.stagedSync, backend.chainConfig, backend.logger, dispatcher, backend.sentryProvider.Client.SetStatus, statusDataProvider, backend.sentryProvider.ExecutionP2PPublisher, blockReader)
@@ -887,6 +891,9 @@ func New(
 		execmodule.WithStateTransitionObserver(options.stateTransitionObserver),
 	)
 	backend.execModule.SetPublishedSD(backend.notifications.Events.LatestSD)
+	if backend.txPool != nil {
+		backend.execModule.SetMempoolWarmup(backend.txPool.WarmupTxns)
+	}
 
 	var executionEngine executionclient.ExecutionEngine
 
@@ -1086,7 +1093,14 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
 		})
 	}
 
+	// Clients take the open RPC port as a sign that the Engine API is ready too.
+	engineListening := make(chan struct{})
 	s.bgComponentsEg.Go(func() error {
+		select {
+		case <-engineListening:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		err := rpcdaemoncli.StartRpcServer(ctx, &httpRpcCfg, s.apiList, s.logger)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			s.logger.Error("cli.StartRpcServer error", "err", err)
@@ -1096,7 +1110,7 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
 
 	s.bgComponentsEg.Go(func() error {
 		defer s.logger.Debug("[EngineServer] goroutine terminated")
-		err := s.engineBackendRPC.Start(ctx, &httpRpcCfg, s.chainDB, s.blockReader, s.rpcFilters, s.rpcDaemonStateCache, s.engine, s.ethRpcClient, s.miningRpcClient, s.notifications.Events)
+		err := s.engineBackendRPC.Start(ctx, &httpRpcCfg, s.chainDB, s.blockReader, s.rpcFilters, s.rpcDaemonStateCache, s.engine, s.ethRpcClient, s.miningRpcClient, s.notifications.Events, engineListening)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			s.logger.Error("[EngineServer] background goroutine failed", "err", err)
 		}
@@ -1309,6 +1323,11 @@ func SetUpBlockReader(ctx context.Context, db kv.RwDB, dirs datadir.Dirs, snConf
 		agg, openErr := aggOpts.Open(ctx)
 		if openErr != nil {
 			return nil, nil, nil, nil, openErr
+		}
+		if err := state.CheckChaindataTrie(ctx, db, dirs); err != nil {
+			agg.Close()
+			allSnapshots.Close()
+			return nil, nil, nil, nil, err
 		}
 		agg.SetSnapshotBuildSema(blockSnapBuildSema)
 		agg.SetProduceMod(snConfig.Snapshot.ProduceE3)
@@ -1526,10 +1545,6 @@ func (s *Ethereum) Stop() error {
 
 	if s.execModule != nil {
 		s.execModule.Close()
-	}
-
-	if s.config.Downloader != nil {
-		_ = s.config.Downloader.CloseTorrentLogFile()
 	}
 
 	return nil

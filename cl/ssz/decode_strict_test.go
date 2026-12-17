@@ -32,7 +32,7 @@ func TestUnmarshalSSZStrictRejectsNonCanonicalOffset(t *testing.T) {
 	malformed := []byte{5, 0, 0, 0, 0, 1}
 
 	require.NoError(t, ssz2.UnmarshalSSZ(malformed, 0, solid.NewByteListSSZ(2)))
-	require.ErrorIs(t, ssz2.UnmarshalSSZStrict(malformed, 0, solid.NewByteListSSZ(2)), commonssz.ErrBadOffset)
+	require.ErrorIs(t, ssz2.UnmarshalSSZStrict(malformed, 0, solid.NewByteListSSZ(2)), commonssz.ErrFirstOffset)
 }
 
 func TestUnmarshalSSZStrictRejectsDescendingOffsets(t *testing.T) {
@@ -41,7 +41,47 @@ func TestUnmarshalSSZStrictRejectsDescendingOffsets(t *testing.T) {
 	require.ErrorIs(
 		t,
 		ssz2.UnmarshalSSZStrict(malformed, 0, solid.NewByteListSSZ(1), solid.NewByteListSSZ(1)),
-		commonssz.ErrBadOffset,
+		commonssz.ErrOffsetOrder,
+	)
+}
+
+func TestUnmarshalSSZRejectsOffsetPastEnd(t *testing.T) {
+	malformed := []byte{8, 0, 0, 0, 9, 0, 0, 0}
+
+	require.ErrorIs(
+		t,
+		ssz2.UnmarshalSSZStrict(malformed, 0, solid.NewByteListSSZ(1), solid.NewByteListSSZ(1)),
+		commonssz.ErrOffsetPastEnd,
+	)
+}
+
+// The fixed part is checked as a whole before any field is decoded.
+func TestUnmarshalSSZChecksFixedPartBeforeFields(t *testing.T) {
+	var flag bool
+	malformed := []byte{2, 0, 0, 0}
+
+	require.ErrorIs(t, ssz2.UnmarshalSSZStrict(malformed, 0, &flag, solid.NewByteListSSZ(1)), commonssz.ErrLowBufferSize)
+}
+
+// The whole offset table is checked before any variable-size field is decoded.
+func TestUnmarshalSSZChecksOffsetTableBeforeBodies(t *testing.T) {
+	malformed := []byte{12, 0, 0, 0, 16, 0, 0, 0, 15, 0, 0, 0, 1, 1, 1, 1}
+
+	require.ErrorIs(
+		t,
+		ssz2.UnmarshalSSZStrict(malformed, 0, solid.NewByteListSSZ(1), solid.NewByteListSSZ(4), solid.NewByteListSSZ(4)),
+		commonssz.ErrOffsetOrder,
+	)
+}
+
+// A table with an order fault and an offset past the end reports the order fault, as ssz-specs does.
+func TestUnmarshalSSZChecksOrderBeforePastEnd(t *testing.T) {
+	malformed := []byte{12, 0, 0, 0, 24, 0, 0, 0, 16, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1}
+
+	require.ErrorIs(
+		t,
+		ssz2.UnmarshalSSZStrict(malformed, 0, solid.NewByteListSSZ(1), solid.NewByteListSSZ(4), solid.NewByteListSSZ(4)),
+		commonssz.ErrOffsetOrder,
 	)
 }
 
@@ -58,7 +98,7 @@ func TestUnmarshalSSZStrictRejectsNonCanonicalBoolean(t *testing.T) {
 		var decoded bool
 		require.NoError(t, ssz2.UnmarshalSSZ([]byte{encoded}, 0, &decoded))
 		require.True(t, decoded)
-		require.Error(t, ssz2.UnmarshalSSZStrict([]byte{encoded}, 0, &decoded))
+		require.ErrorIs(t, ssz2.UnmarshalSSZStrict([]byte{encoded}, 0, &decoded), commonssz.ErrInvalidBool)
 	}
 }
 

@@ -54,9 +54,9 @@ type Config struct {
 	BaseFee     uint256.Int
 	L2Version   uint64
 
-	State *state.IntraBlockState
+	State *state.TransactionState
 
-	ownState  *state.IntraBlockState // the State a run built because the caller gave none
+	ownState  *state.TransactionState // the State a run built because the caller gave none
 	GetHashFn func(n uint64) (common.Hash, error)
 }
 
@@ -109,7 +109,7 @@ func setDefaults(cfg *Config) {
 
 var contractAsAddress = accounts.InternAddress(common.BytesToAddress([]byte("contract")))
 
-func Execute(code, input []byte, cfg *Config) ([]byte, *state.IntraBlockState, error) {
+func Execute(code, input []byte, cfg *Config) ([]byte, *state.TransactionState, error) {
 	if cfg == nil {
 		cfg = new(Config)
 	}

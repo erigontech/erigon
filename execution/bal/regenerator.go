@@ -188,13 +188,13 @@ func (g *Regenerator) historyStartTxNum(ctx context.Context, tx kv.TemporalTx, b
 // the txNum of its init system call, and returns the I/O its access list is
 // built from.
 func RederiveFromHistory(ctx context.Context, cfg *chain.Config, engine rules.Engine, blockReader dbservices.FullBlockReader, tx kv.TemporalTx, block *types.Block, blockStartTxNum uint64, logger log.Logger) (*state.VersionedIO, error) {
-	ibs := state.New(state.NewHistoryReaderV3(tx, blockStartTxNum))
-	defer ibs.Close()
+	ts := state.New(state.NewHistoryReaderV3(tx, blockStartTxNum))
+	defer ts.Close()
 	getHeader := func(hash common.Hash, number uint64) (*types.Header, error) {
 		return blockReader.Header(ctx, tx, hash, number)
 	}
 	chainReader := exec.NewChainReader(cfg, tx, blockReader, logger)
-	return RederiveBlockAccessList(ctx, cfg, engine, chainReader, getHeader, block.HeaderNoCopy(), block.Transactions(), block.Uncles(), block.Withdrawals(), ibs, logger)
+	return RederiveBlockAccessList(ctx, cfg, engine, chainReader, getHeader, block.HeaderNoCopy(), block.Transactions(), block.Uncles(), block.Withdrawals(), ts, logger)
 }
 
 type loaderMutex[K comparable] struct {

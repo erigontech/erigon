@@ -85,7 +85,7 @@ func newBenchEnv(t testing.TB, gasLimit uint64) *vm.EVM {
 // newCommittedBenchEnv commits what seed writes to the DB and returns an env
 // over a fresh versioned state, so reads of it come from the state reader as
 // in eth_call, not from the same tx's writes.
-func newCommittedBenchEnv(t testing.TB, gasLimit uint64, seed func(*state.IntraBlockState)) *vm.EVM {
+func newCommittedBenchEnv(t testing.TB, gasLimit uint64, seed func(*state.TransactionState)) *vm.EVM {
 	t.Helper()
 
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
@@ -105,7 +105,7 @@ func newCommittedBenchEnv(t testing.TB, gasLimit uint64, seed func(*state.IntraB
 	return envFor(statedb, gasLimit)
 }
 
-func envFor(statedb *state.IntraBlockState, gasLimit uint64) *vm.EVM {
+func envFor(statedb *state.TransactionState, gasLimit uint64) *vm.EVM {
 	return runtime.NewEnv(&runtime.Config{
 		ChainConfig: cancunConfig(),
 		Origin:      addrSender,
@@ -119,21 +119,21 @@ func envFor(statedb *state.IntraBlockState, gasLimit uint64) *vm.EVM {
 }
 
 // deployContract deploys code at the given address in the state.
-func deployContract(tb testing.TB, statedb *state.IntraBlockState, addr accounts.Address, code []byte) {
+func deployContract(tb testing.TB, statedb *state.TransactionState, addr accounts.Address, code []byte) {
 	tb.Helper()
 	require.NoError(tb, statedb.CreateAccount(addr, true))
 	require.NoError(tb, statedb.SetCode(addr, code, tracing.CodeChangeUnspecified))
 }
 
 // deployContractWithBalance deploys code and sets an ETH balance.
-func deployContractWithBalance(tb testing.TB, statedb *state.IntraBlockState, addr accounts.Address, code []byte, balance *uint256.Int) {
+func deployContractWithBalance(tb testing.TB, statedb *state.TransactionState, addr accounts.Address, code []byte, balance *uint256.Int) {
 	tb.Helper()
 	deployContract(tb, statedb, addr, code)
 	require.NoError(tb, statedb.SetBalance(addr, *balance, 0))
 }
 
 // setStorage pre-populates storage slots for a contract address.
-func setStorage(tb testing.TB, statedb *state.IntraBlockState, addr accounts.Address, slots map[uint256.Int]uint256.Int) {
+func setStorage(tb testing.TB, statedb *state.TransactionState, addr accounts.Address, slots map[uint256.Int]uint256.Int) {
 	tb.Helper()
 	for k, v := range slots {
 		key := accounts.InternKey(k.Bytes32())
@@ -144,7 +144,7 @@ func setStorage(tb testing.TB, statedb *state.IntraBlockState, addr accounts.Add
 // prepareAndCall sets up EVM access lists and calls the contract.
 func prepareAndCall(vmenv *vm.EVM, addr accounts.Address, input []byte) ([]byte, mdgas.MdGas, error) {
 	rules := vmenv.ChainRules()
-	vmenv.IntraBlockState().Prepare(rules, vmenv.Origin, vmenv.Context.Coinbase, addr, vm.ActivePrecompiles(rules), nil)
+	vmenv.TransactionState().Prepare(rules, vmenv.Origin, vmenv.Context.Coinbase, addr, vm.ActivePrecompiles(rules), nil)
 	gas := mdgas.SplitTxnGasLimit(vmenv.Context.GasLimit, 0, rules, false)
 	ret, left, _, err := vmenv.Call(vmenv.Origin, addr, input, gas, uint256.Int{}, false)
 	return ret, left, err
@@ -155,7 +155,7 @@ func prepareAndCall(vmenv *vm.EVM, addr accounts.Address, input []byte) ([]byte,
 // code returns no error and burns nothing, so the gas assertion — not the error
 // — is what catches a fixture that stopped working.
 func callOOG(b *testing.B, vmenv *vm.EVM, addr accounts.Address) {
-	statedb := vmenv.IntraBlockState()
+	statedb := vmenv.TransactionState()
 	snap := statedb.PushSnapshot()
 	_, left, err := prepareAndCall(vmenv, addr, nil)
 	if !errors.Is(err, vm.ErrOutOfGas) || left.Total() != 0 {
@@ -169,7 +169,7 @@ func callOOG(b *testing.B, vmenv *vm.EVM, addr accounts.Address) {
 // own, and requires that it finished and did work. See callOOG on why the gas
 // check carries the weight.
 func callComplete(b *testing.B, vmenv *vm.EVM, addr accounts.Address, input []byte) {
-	statedb := vmenv.IntraBlockState()
+	statedb := vmenv.TransactionState()
 	snap := statedb.PushSnapshot()
 	_, left, err := prepareAndCall(vmenv, addr, input)
 	if err != nil {

@@ -134,7 +134,7 @@ func (reqGen *requestGenerator) TraceCall(blockRef rpc.BlockReference, args etha
 	}
 
 	if b.Error != nil {
-		return nil, fmt.Errorf("TraceCall rpc failed: %w", b.Error)
+		return nil, fmt.Errorf("TraceCall rpc failed: %w", error(b.Error))
 	}
 
 	return &b.Result, nil

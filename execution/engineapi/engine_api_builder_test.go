@@ -31,6 +31,7 @@ import (
 
 	"github.com/holiman/uint256"
 
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/empty"
@@ -47,21 +48,6 @@ import (
 )
 
 func TestEngineApiClearsFreshTouchedEmptyAccount(t *testing.T) {
-	tests := []struct {
-		name            string
-		experimentalBAL bool
-	}{
-		{name: "serial builder"},
-		{name: "experimental BAL builder", experimentalBAL: true},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			testEngineApiClearsFreshTouchedEmptyAccount(t, test.experimentalBAL)
-		})
-	}
-}
-
-func testEngineApiClearsFreshTouchedEmptyAccount(t *testing.T, experimentalBAL bool) {
 	ctx := t.Context()
 	logger := testlog.Logger(t, log.LvlError)
 	genesis, coinbaseKey, err := engineapitester.DefaultEngineApiTesterGenesis()
@@ -81,9 +67,6 @@ func testEngineApiClearsFreshTouchedEmptyAccount(t *testing.T, experimentalBAL b
 
 	eat, err := engineapitester.InitialiseEngineApiTester(ctx, engineapitester.EngineApiTesterInitArgs{
 		Logger: logger, DataDir: t.TempDir(), Genesis: genesis, CoinbaseKey: coinbaseKey,
-		EthConfigTweaker: func(cfg *ethconfig.Config) {
-			cfg.ExperimentalBAL = experimentalBAL
-		},
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, eat.Close()) })
@@ -255,14 +238,15 @@ func TestEngineApiEmptyBlockProduction(t *testing.T) {
 func TestEngineApiBuiltBlockEmptyRequestsHash(t *testing.T) {
 	ctx := t.Context()
 	logger := testlog.Logger(t, log.LvlDebug)
-	eat, err := engineapitester.DefaultEngineApiTester(ctx, logger, t.TempDir())
+	genesis, key, err := engineapitester.DefaultEngineApiTesterGenesis()
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		err := eat.Close()
-		require.NoError(t, err)
+	genesis.Config.BogotaTime = common.NewUint64(1)
+	eat, err := engineapitester.InitialiseEngineApiTester(ctx, engineapitester.EngineApiTesterInitArgs{
+		Logger: logger, DataDir: t.TempDir(), Genesis: genesis, CoinbaseKey: key,
 	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, eat.Close()) })
 	eat.Run(t, func(ctx context.Context, t *testing.T, eat engineapitester.EngineApiTester) {
-		// An empty block has no deposit/withdrawal/consolidation requests.
 		payload, err := eat.MockCl.BuildCanonicalBlock(ctx)
 		require.NoError(t, err)
 		require.Empty(t, payload.ExecutionPayload.Transactions)
@@ -712,8 +696,7 @@ func TestEngineApiBuiltBlockWithWithdrawalRequest(t *testing.T) {
 			}
 			requestData := []byte(req[1:])
 			// A withdrawal request is: 20-byte source address + 48-byte pubkey + 8-byte LE amount.
-			require.Equal(t, types.WithdrawalRequestDataLen, len(requestData),
-				"withdrawal request should be exactly %d bytes", types.WithdrawalRequestDataLen)
+			require.Len(t, requestData, solid.SizeWithdrawalRequest)
 
 			sourceAddr := common.BytesToAddress(requestData[:20])
 			gotPubkey := requestData[20:68]
@@ -809,7 +792,7 @@ func TestEngineApiBALGlamsterdamCreate2OntoFundedAddress(t *testing.T) {
 // deploys SelfDestructInConstructor, whose constructor self-destructs to
 // itself, so under EIP-8246 the first call leaves a balance-only account and
 // the second re-creates over it with more value. The assembler runs both txs
-// on one shared IntraBlockState, so a stale selfdestructed marker from tx1
+// on one shared TransactionState, so a stale selfdestructed marker from tx1
 // would drop the preserved balance in tx2's CREATE2 and produce an invalid
 // block: newPayload validation (fresh state per tx) computes the preserved sum
 // and rejects the assembled root.

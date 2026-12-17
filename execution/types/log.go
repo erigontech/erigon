@@ -123,6 +123,17 @@ func (l *Log) UnmarshalJSON(input []byte) error {
 
 type Logs []*Log
 
+// Reindex assigns each log its block-wide index, numbering consecutively from first.
+// The per-transaction builders leave logs with transaction-local indices; the block
+// commit renumbers them once their place in the block is known.
+func (logs Logs) Reindex(first uint32) {
+	idx := first
+	for _, l := range logs {
+		l.Index = hexutil.Uint(idx)
+		idx++
+	}
+}
+
 // Copy deep-copies the logs into freshly allocated shared backing arrays.
 // Nil entries stay nil.
 func (logs Logs) Copy() Logs {
@@ -150,7 +161,7 @@ func (logs Logs) Copy() Logs {
 		// Capped so a later append to one copied log cannot bleed into the next.
 		dst.Topics, dst.Data = topics[:nt:nt], data[:nd:nd]
 		topics, data = topics[nt:], data[nd:]
-		l.copyTo(dst)
+		l.CopyTo(dst)
 		out[i] = dst
 	}
 	return out
@@ -415,20 +426,29 @@ func (l *Log) DecodeRLP(s *rlp.Stream) error {
 // buffer rather than one per entry.
 func RlpHashLogs(logs Logs) common.Hash {
 	return rlpPayloadHash(func(w io.Writer, b []byte) error {
-		payloadSize := 0
-		for _, l := range logs {
-			payloadSize += l.encodingSize()
-		}
-		if err := rlp.EncodeListPrefix(payloadSize, w, b); err != nil {
+		return logs.encodeRLP(logs.payloadSize(), w, b)
+	})
+}
+
+func (logs Logs) payloadSize() int {
+	n := 0
+	for _, l := range logs {
+		n += l.encodingSize()
+	}
+	return n
+}
+
+// encodeRLP writes the logs as one RLP list; payloadSize must be logs.payloadSize().
+func (logs Logs) encodeRLP(payloadSize int, w io.Writer, b []byte) error {
+	if err := rlp.EncodeListPrefix(payloadSize, w, b); err != nil {
+		return err
+	}
+	for _, l := range logs {
+		if err := l.encodeRLP(w, b); err != nil {
 			return err
 		}
-		for _, l := range logs {
-			if err := l.encodeRLP(w, b); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // Copy creates a deep copy of the Log. Nil Topics and Data become empty, which
@@ -441,13 +461,13 @@ func (l *Log) Copy() *Log {
 		Topics: make([]common.Hash, len(l.Topics)),
 		Data:   make(hexutil.Bytes, len(l.Data)),
 	}
-	l.copyTo(dst)
+	l.CopyTo(dst)
 	return dst
 }
 
-// copyTo overwrites dst, reusing its Topics/Data buffers. They must already be
+// CopyTo overwrites dst, reusing its Topics/Data buffers. They must already be
 // long enough — anything beyond their length is dropped.
-func (l *Log) copyTo(dst *Log) {
+func (l *Log) CopyTo(dst *Log) {
 	t, d := dst.Topics, dst.Data
 	*dst = *l
 	dst.Topics = t[:copy(t, l.Topics)]

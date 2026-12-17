@@ -82,7 +82,7 @@ func TestCreateInitCodeOverrideCodeHash(t *testing.T) {
 				if !tc.match || !frameHash.IsZero() {
 					require.Equal(t, executedHash, frameHash.Value(), "constructor code hash")
 				}
-				code, err := evm.IntraBlockState().GetCode(target)
+				code, err := evm.TransactionState().GetCode(target)
 				require.NoError(t, err)
 				require.Equal(t, wantRuntime, code)
 			})
@@ -121,7 +121,7 @@ func TestCreateInitCodeOverrideSize(t *testing.T) {
 					}
 					require.NoError(t, err)
 					require.Equal(t, target.Value(), common.BytesToAddress(result))
-					code, err := evm.IntraBlockState().GetCode(target)
+					code, err := evm.TransactionState().GetCode(target)
 					require.NoError(t, err)
 					require.Equal(t, []byte{byte(vm.STOP)}, code)
 				})
@@ -220,7 +220,7 @@ func TestCreate2OverrideErrorBeforeMemoryExpansion(t *testing.T) {
 				},
 			})
 			code := program.New().Mstore(prefix, 0).Push(0).Push(tc.size).Push(tc.offset).Push(0).Op(tc.op)
-			require.NoError(t, evm.IntraBlockState().SetCode(factory, code.Bytes(), tracing.CodeChangeUnspecified))
+			require.NoError(t, evm.TransactionState().SetCode(factory, code.Bytes(), tracing.CodeChangeUnspecified))
 			_, _, _, err := evm.Call(accounts.ZeroAddress, factory, nil, mdgas.MdGas{Execution: tc.gas}, uint256.Int{}, false)
 			require.ErrorIs(t, err, vm.ErrOutOfGas)
 			if tc.wantTarget {

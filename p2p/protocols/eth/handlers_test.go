@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/erigontech/erigon/common"
@@ -537,6 +538,20 @@ func TestAnswerGetBlockHeadersQuery_HashModeSkip(t *testing.T) {
 	for i, h := range headers {
 		if h.Number.Uint64() != expectedNumbers[i] {
 			t.Fatalf("header %d: expected block %d, got %d", i, expectedNumbers[i], h.Number.Uint64())
+		}
+	}
+}
+
+func TestAnswerGetBlockHeadersQuery_HugeAmount(t *testing.T) {
+	reader := newMockHeaderReader(10)
+	for _, amount := range []uint64{1 << 62, 1 << 63, math.MaxUint64} {
+		query := &GetBlockHeadersPacket{Origin: HashOrNumber{Number: 0}, Amount: amount}
+		headers, err := AnswerGetBlockHeadersQuery(nil, query, reader)
+		if err != nil {
+			t.Fatalf("amount %d: %v", amount, err)
+		}
+		if len(headers) != 10 {
+			t.Fatalf("amount %d: expected 10 headers, got %d", amount, len(headers))
 		}
 	}
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
 // ExecutionPayload represents an execution payload (aka block)
@@ -164,10 +165,12 @@ type ExecutionPayloadBodyV2 struct {
 	BlockAccessList *hexutil.Bytes    `json:"blockAccessList" ethjson:"data"`
 }
 
+//go:generate go run github.com/erigontech/erigon/cmd/tools/jsongen -type PayloadStatus
+
 type PayloadStatus struct {
-	Status          EngineStatus      `json:"status"`
-	ValidationError *StringifiedError `json:"validationError"`
-	LatestValidHash *common.Hash      `json:"latestValidHash"`
+	Status          EngineStatus      `json:"status" ethjson:"string"`
+	ValidationError *StringifiedError `json:"validationError" ethjson:"objects"`
+	LatestValidHash *common.Hash      `json:"latestValidHash" ethjson:"data"`
 	CriticalError   error             `json:"-"`
 }
 
@@ -233,6 +236,15 @@ func (e *StringifiedError) MarshalJSON() ([]byte, error) {
 		return json.Marshal(nil)
 	}
 	return json.Marshal(e.err.Error())
+}
+
+func (e *StringifiedError) MarshalFastJSONTo(s *jsonstream.Stream) error {
+	b, err := e.MarshalJSON()
+	if err != nil {
+		return err
+	}
+	s.WriteRawBytes(b)
+	return nil
 }
 
 func (e *StringifiedError) UnmarshalJSON(data []byte) error {

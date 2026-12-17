@@ -35,13 +35,10 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 )
 
-const randaoMixesLength = 65536
-
 // We only keep in memory a fraction of the beacon state when it comes to checkpoint.
 type checkpointState struct {
 	beaconConfig *clparams.BeaconChainConfig
-	randaoMixes  solid.HashVectorSSZ
-	shuffledSet  []uint64 // shuffled set of active validators
+	shuffledSet  []uint32 // shuffled set of active validators
 	// validator data
 	balances []uint64
 	// bitlists of active indexes and slashed indexes
@@ -75,45 +72,43 @@ func readFromBitset(bitset []byte, i int) bool {
 	return (bitset[sliceIndex] & (1 << uint(bitIndex))) > 0
 }
 
-func newCheckpointState(beaconConfig *clparams.BeaconChainConfig, publicKeysRegistry public_keys_registry.PublicKeyRegistry, validatorSet []solid.Validator, randaoMixes solid.HashVectorSSZ,
+func newCheckpointState(beaconConfig *clparams.BeaconChainConfig, publicKeysRegistry public_keys_registry.PublicKeyRegistry, validators *solid.ValidatorSet, randaoMixes solid.HashVectorSSZ,
 	genesisValidatorsRoot common.Hash, fork *cltypes.Fork, unslashedActiveBalance, epoch uint64, checkpoint solid.Checkpoint,
 ) *checkpointState {
-	balances := make([]uint64, len(validatorSet))
+	balances := make([]uint64, validators.Length())
 
-	bitsetSize := (len(validatorSet) + 7) / 8
+	bitsetSize := (validators.Length() + 7) / 8
 	actives := make([]byte, bitsetSize)
 	slasheds := make([]byte, bitsetSize)
-	for i := range validatorSet {
-		balances[i] = validatorSet[i].EffectiveBalance()
-		writeToBitset(actives, i, validatorSet[i].Active(epoch))
-		writeToBitset(slasheds, i, validatorSet[i].Slashed())
+	for i, validator := range validators.All(0, validators.Length()) {
+		balances[i] = validator.EffectiveBalance()
+		writeToBitset(actives, i, validator.Active(epoch))
+		writeToBitset(slasheds, i, validator.Slashed())
 	}
 
-	mixes := solid.NewHashVector(randaoMixesLength)
-	randaoMixes.CopyTo(mixes)
+	mixPosition := (epoch + beaconConfig.EpochsPerHistoricalVector - beaconConfig.MinSeedLookahead - 1) %
+		beaconConfig.EpochsPerHistoricalVector
+	mix := randaoMixes.Get(int(mixPosition))
 
 	// bitsets size
 	c := &checkpointState{
 		beaconConfig:           beaconConfig,
-		randaoMixes:            mixes,
 		balances:               balances,
 		genesisValidatorsRoot:  genesisValidatorsRoot,
 		fork:                   fork,
 		unslashedActiveBalance: unslashedActiveBalance,
 		slasheds:               slasheds,
 		actives:                actives,
-		validatorSetSize:       len(validatorSet),
+		validatorSetSize:       validators.Length(),
 		checkpoint:             checkpoint,
 		epoch:                  epoch,
 		publicKeysRegistry:     publicKeysRegistry,
 	}
-	mixPosition := (epoch + beaconConfig.EpochsPerHistoricalVector - beaconConfig.MinSeedLookahead - 1) %
-		beaconConfig.EpochsPerHistoricalVector
 	activeIndicies := c.getActiveIndicies()
 	monitor.ObserveActiveValidatorsCount(len(activeIndicies))
-	c.shuffledSet = make([]uint64, len(activeIndicies))
+	c.shuffledSet = make([]uint32, len(activeIndicies))
 	start := time.Now()
-	c.shuffledSet = shuffling.ComputeShuffledIndicies(c.beaconConfig, c.randaoMixes.Get(int(mixPosition)), c.shuffledSet, activeIndicies, epoch*beaconConfig.SlotsPerEpoch)
+	c.shuffledSet = shuffling.ComputeShuffledIndicies(c.beaconConfig, mix, c.shuffledSet, activeIndicies, epoch*beaconConfig.SlotsPerEpoch)
 	shuffling_metrics.ObserveComputeShuffledIndiciesTime(start)
 	return c
 }
@@ -150,7 +145,7 @@ func (c *checkpointState) getAttestingIndicies(attestation *solid.Attestation, a
 		for i, member := range committee {
 			bitPosition := committeeOffset + i
 			if aggregationBits[bitPosition/8]&(1<<uint(bitPosition%8)) > 0 {
-				attestingIndices = append(attestingIndices, member)
+				attestingIndices = append(attestingIndices, uint64(member))
 			}
 		}
 		committeeOffset += len(committee)
@@ -158,7 +153,7 @@ func (c *checkpointState) getAttestingIndicies(attestation *solid.Attestation, a
 	return attestingIndices, nil
 }
 
-func (c *checkpointState) beaconCommittee(slot, committeeIndex uint64) ([]uint64, uint64) {
+func (c *checkpointState) beaconCommittee(slot, committeeIndex uint64) ([]uint32, uint64) {
 	validatorCount := uint64(len(c.shuffledSet))
 	committeesPerSlot := c.committeeCount(validatorCount)
 	if committeeIndex >= committeesPerSlot {
@@ -171,12 +166,13 @@ func (c *checkpointState) beaconCommittee(slot, committeeIndex uint64) ([]uint64
 	return c.shuffledSet[start:end], committeesPerSlot
 }
 
-func (c *checkpointState) getActiveIndicies() (activeIndicies []uint64) {
+func (c *checkpointState) getActiveIndicies() (activeIndicies []uint32) {
+	corestate.CheckValidatorCountFitsUint32(c.validatorSetSize)
 	for i := 0; i < c.validatorSetSize; i++ {
 		if !readFromBitset(c.actives, i) {
 			continue
 		}
-		activeIndicies = append(activeIndicies, uint64(i))
+		activeIndicies = append(activeIndicies, uint32(i))
 	}
 	return activeIndicies
 }

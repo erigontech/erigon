@@ -125,12 +125,16 @@ func rlpToText(in *inStream, out io.Writer) error {
 }
 
 func dump(in *inStream, s *rlp.Stream, depth int, out io.Writer) (err error) {
+	var pos string
 	if *showpos {
-		fmt.Fprintf(out, "%s: ", in.posLabel())
+		pos = in.posLabel()
 	}
 	kind, size, err := s.Kind()
 	if err != nil {
 		return err
+	}
+	if *showpos {
+		fmt.Fprintf(out, "%s: ", pos)
 	}
 	switch kind {
 	case rlp.Byte, rlp.String:
@@ -194,12 +198,15 @@ func die(args ...any) {
 // textToRlp converts text into RLP.
 func textToRlp(r io.Reader) ([]byte, error) {
 	var (
-		scanner = bufio.NewScanner(r)
+		reader  = bufio.NewReader(r)
 		obj     []any
 		stack   = list.New()
+		readErr error
 	)
-	for scanner.Scan() {
-		t := strings.TrimSpace(scanner.Text())
+	for readErr == nil {
+		var line string
+		line, readErr = reader.ReadString('\n')
+		t := strings.TrimSpace(line)
 		if len(t) == 0 {
 			continue
 		}
@@ -236,8 +243,8 @@ func textToRlp(r io.Reader) ([]byte, error) {
 			obj = append(obj, data)
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
+	if readErr != io.EOF {
+		return nil, readErr
 	}
 	if stack.Len() != 0 {
 		return nil, errors.New("unclosed list")

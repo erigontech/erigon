@@ -95,7 +95,7 @@ func enable1884(jt *JumpTable) {
 
 func opSelfBalance(pc uint64, evm *EVM, callContext *CallContext) (uint64, []byte, error) {
 	if !callContext.Contract.selfBalanceCached {
-		balance, err := evm.IntraBlockState().GetBalance(callContext.Contract.addr)
+		balance, err := evm.TransactionState().GetBalance(callContext.Contract.addr)
 		if err != nil {
 			return pc, nil, err
 		}
@@ -208,7 +208,7 @@ func enable1153(jt *JumpTable) {
 // opTload implements TLOAD opcode
 func opTload(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	loc := scope.Stack.peek()
-	*loc = evm.IntraBlockState().GetTransientState(scope.Contract.Address(), state.TransientKey(*loc))
+	*loc = evm.TransactionState().GetTransientState(scope.Contract.Address(), state.TransientKey(*loc))
 	return pc, nil, nil
 }
 
@@ -219,7 +219,7 @@ func opTstore(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	}
 	key := scope.Stack.pop()
 	val := scope.Stack.pop()
-	evm.IntraBlockState().SetTransientState(scope.Contract.Address(), (*state.TransientKey)(key), val)
+	evm.TransactionState().SetTransientState(scope.Contract.Address(), (*state.TransientKey)(key), val)
 	return pc, nil, nil
 }
 

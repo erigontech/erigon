@@ -31,9 +31,10 @@ unwound — so the cache can afford to be lazy because something correct sits be
 ## 2. The idea — push the same trick into the DB
 
 Today a domain unwind is **eager changeset replay**, `O(number of changed keys)`:
-per key, delete the current `^step||value` from the values table and `Put` back the
-prior value from the `DomainEntryDiff`, then prune history above the txNum
-(`db/state/domain.go:1231-1314`). The "latest" values table is a *materialized*
+per key, delete every row above the target step from the values table, and the row at the
+target step when the diff came from that step, then prune history above the txNum (`DomainRoTx.unwind` in `db/state/domain.go`). The prior value from the
+`DomainEntryDiff` goes back only for a step that is partly retained, and only when the
+retained value is different. The "latest" values table is a *materialized*
 newest-version overlay; the multi-version store underneath is history
 (`Tbl*HistoryVals`) + the inverted index (`Tbl*Idx`).
 
@@ -42,25 +43,22 @@ entries as a superseded epoch (O(1)) and let reads fall through to history.**
 
 ## 3. Encoding (the corrected version)
 
-The key correction: **`txNum` subsumes `step`.** Today a latest entry carries `^step`
-(8 bytes); `step = txNum/stepSize` is derivable, so store `^txNum` in the slot the
-`^step` occupies instead. Consequences:
+Every values table is `^step + key -> value`, without DupSort. A read does one seek per
+step that MDBX still holds, so `^step` must stay in front of the key: with `^txNum` there,
+a read would need one seek per `txNum`. `txNum` and the epoch go in front of the value:
+`^step + key -> txNum || epoch || value`. Consequences:
 
-- The dupsort "latest-first" ordering is preserved (`^txNum` monotone like `^step`,
-  just finer).
-- The DB-validity check `lastTxNumOfStep(step) >= files.EndTxNum()` collapses to
-  `txNum >= files.EndTxNum()` — more precise, no step conversion.
+- The "latest-first" order of steps is preserved.
 - Unwind comparison is natively tx-precise — the per-key `txNum` is right there (no
   #21752-style "which txN inside the step" reconstruction).
-- Collation's `[txFrom,txTo)` filter works directly on `txNum`.
+- Collation and prune still select a step by its key prefix.
 
-So the **net on-disk add is just the epoch** — `uint16` (~2 bytes) is enough:
-`^txNum || epoch || value` (and `key||^txNum` for the large-value Code domain).
+The net on-disk add is 10 bytes per row: 8 for `txNum` and 2 for a `uint16` epoch.
 
 Durable global state: one metadata key per aggregator holding `(epoch, unwindFloor)`,
 written in the unwind's rwtx so it is crash-consistent.
 
-**Two encoding caveats:**
+**Encoding caveats:**
 
 1. **Epoch order must use RFC 1982 serial-number arithmetic.** The epoch is a
    fixed-width wrapping counter, so "is this entry's epoch older than the current
@@ -77,22 +75,18 @@ written in the unwind's rwtx so it is crash-consistent.
    `epoch→0` (or just advance the floor). That keeps all simultaneously-live epochs
    within RFC 1982's safe half-range, so 2 bytes covers "reorgs between two
    collations." Without the reset, use `uint32`.
-2. **Keep single-slot-overwrite semantics.** Today the values table appears to keep
-   one entry per key *per uncollated step* (collate filters by `v[:8]==stepVal`).
-   Keying by the finer `^txNum` must not turn that into one dup per write for a hot
-   key. The latest table must store **only the newest `txNum||epoch||value` per key**
-   (overwrite), pushing priors to history (which already records every txNum change);
-   collation then sources a step's frozen set from history/inverted-index, not from
-   lingering latest dups. This is the main write/collate-path change to confirm.
+3. **One row per key and step.** A later write in the same step overwrites the row, as
+   today, so a hot key does not get one row per write. History already records every
+   txNum change, except for commitment (§8).
 
 ## 4. Read path
 
-- **Single `GetLatest`** (`domain.go:1621-1662`): after decoding, add
+- **Single `GetLatest`** (`DomainRoTx.getLatest`): after decoding, add
   `if epoch != cur && txNum >= floor` → the latest slot is not the answer → fall
   through to **`GetAsOf(key, floorTxNum)` = a history read** (inverted-index probe +
   history-value fetch). The correct post-unwind value of a non-re-written key is its
   value *as of the unwind target*, which only history holds. Cost: a stale hit
-  degrades a single dupsort seek into a history lookup — concentrated on the
+  degrades a single seek into a history lookup — concentrated on the
   most-recently-written (hottest) keys, until those slots are overwritten or collated.
   Files stay epoch-free: unwind can never go below the frozen boundary
   (`floor >= files.EndTxNum()` always), so stale entries only ever live in MDBX.
@@ -103,7 +97,7 @@ written in the unwind's rwtx so it is crash-consistent.
 
 ## 5. Write path
 
-- `DomainPut` (`domain.go:351-505`) already takes `txNum`; it additionally reads the
+- `DomainPut` already takes `txNum`; it additionally reads the
   current global epoch and stamps `txNum||epoch` into the latest encoding. One
   encode/decode site set, flowing through `DomainBufferedWriter`.
 - **Unwind flips from write-heavy to write-free:** `epoch++; floor = min(floor,txN)`
@@ -141,15 +135,15 @@ retained set is bounded and the exec-side changeset coupling still goes away.
 ## 6. Tables affected
 
 - **Latest-values tables** (`TblAccountVals`, `TblStorageVals`, `TblCodeVals`,
-  `TblCommitmentVals`): value/key encoding extended with the 2-byte epoch and
-  `step→txNum`. Largest blast radius (every read/write/collate/range decode site).
+  `TblCommitmentVals`): value encoding extended with `txNum` and the 2-byte
+  epoch. Largest blast radius (every read/write/collate/range decode site).
 - **New meta key** for durable `(epoch, unwindFloor)`.
 - **History + inverted-index tables**: structurally unchanged (already txNum-keyed);
   retention changes (no prune above floor); they become the read fall-through.
 
 ## 7. Collation = the GC point (no epochs in snapshots)
 
-Collation (`domain.go:647-813`) reads a step's latest entries, strips `^step`, writes
+Collation (`Domain.collate`) reads a step's latest entries, strips `^step`, writes
 `key||value` into `.kv` — no step/txNum/epoch survives (provenance is only the
 filename's txNum range). Under this model:
 
@@ -169,7 +163,7 @@ There is a pre-existing mechanism worth folding into this analysis. The commitme
 domain stores its serialized trie state under the reserved key
 `commitmentdb.KeyCommitmentState` — a regular domain entry that is collated into every
 step's snapshot (special-cased in `merge.go`: "no replacement for state key") and read
-back by `SeekCommitment` (`aggregator.go:2184`) to restore the trie on restart. So
+back by `SeekCommitment` to restore the trie on restart. So
 each frozen step carries a point-in-time commitment-state record: **effectively a
 coarse commitment history already embedded in the snapshots**, by a bespoke path
 separate from the domain's (disabled) history.
@@ -252,16 +246,16 @@ Keccak throws away the web/torrent standardization.
 Commitment is the decisive case. Confirmed mechanics:
 
 - Commitment latest = trie branch nodes keyed by nibble prefix (`TblCommitmentVals`).
-- **`HistoryDisabled: true`** (`statecfg/state_schema.go:274`). This forces
-  `discardHistory` in the domain writer (`domain.go:385`), and `AddPrevValue` returns
+- **`HistoryDisabled: true`** (`statecfg/state_schema.go`). This forces
+  `discardHistory` in the domain writer (`DomainRoTx.newWriter`), and `AddPrevValue` returns
   at `if w.discard { return nil }` *before* touching the inverted index — so
   commitment populates **neither history values nor the inverted index**
   (`TblCommitmentIdx` stays empty). §4's "stale → `GetAsOf(floor)`" does not exist for
   commitment, and the touched set is *not* recoverable from a commitment index.
 - **Commitment unwind today is changeset replay, not recompute.** Domain writes feed
-  `w.diff.DomainUpdate(k, step, preval)` (`domain.go:360-377`), gated only on
+  `w.diff.DomainUpdate(k, step, preval)` (`DomainBufferedWriter.PutWithPrevDiff`), gated only on
   `w.diff != nil` — independent of history. Unwind iterates `domainDiffs` and restores
-  prior branch values (`domain.go:1269`). So commitment already keeps a **bounded,
+  prior branch values. So commitment already keeps a **bounded,
   per-block prior-value store (the `DomainDiff` changeset)** for the unwind window.
   (`RebuildCommitmentFiles` in `squeeze.go` is a separate offline rebuild, not normal
   unwind.)
@@ -359,8 +353,7 @@ domains already keep for their own unwind.
 
 ## 9. Open questions / next steps
 
-1. Confirm and, if needed, change the latest table to **single-slot overwrite** so the
-   `step→txNum` switch costs only the 2-byte epoch (not a dup-per-write blowup) — §3.
+1. Measure the cost of 10 more bytes per row of the latest tables — §3.
 2. Detailed design of the **3-way range merge** (live-latest / history-as-of / files)
    and an audit of every cursor consumer — §4. This is the largest non-commitment cost.
 3. Durable `(epoch, floor)` meta key + crash-consistency + the **epoch reset at

@@ -21,14 +21,20 @@ package vm
 
 import (
 	"bytes"
+	"crypto/elliptic"
 	"fmt"
+	"math/big"
 	"strings"
 	"testing"
 	"time"
 
 	bls "github.com/consensys/gnark-crypto/ecc/bls12-381"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
+	bn254fp "github.com/consensys/gnark-crypto/ecc/bn254/fp"
+	bn254fr "github.com/consensys/gnark-crypto/ecc/bn254/fr"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 )
 
@@ -167,7 +173,7 @@ func benchmarkPrecompiled(b *testing.B, addr string, test precompiledTest) {
 		bench.ResetTimer()
 		for i := 0; i < bench.N; i++ {
 			copy(data, in)
-			res, _, err = RunPrecompiledContract(p, data, mdgas.MdGas{Execution: reqGas}, nil)
+			res, _, err = RunPrecompiledContract(p, data, mdgas.MdGas{Execution: reqGas}, nil, nil)
 		}
 		bench.StopTimer()
 		elapsed := max(uint64(time.Since(start)), 1)
@@ -219,5 +225,36 @@ func BenchmarkBLSRepeatedPoints(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func BenchmarkModExpKnownPrimes(b *testing.B) {
+	inverse := func(p *big.Int, pad int) []byte {
+		mod := append(make([]byte, pad), p.Bytes()...)
+		return modExpInput(bytes.Repeat([]byte{0xa7}, 32), new(big.Int).Sub(p, big.NewInt(2)).Bytes(), mod)
+	}
+	cases := []struct {
+		name  string
+		input []byte
+	}{
+		{"bn254_r", inverse(bn254fr.Modulus(), 0)},
+		{"bn254_r_padded", inverse(bn254fr.Modulus(), 32)},
+		{"bn254_p", inverse(bn254fp.Modulus(), 0)},
+		{"bls12381_r", inverse(fr.Modulus(), 0)},
+		{"secp256k1_p", inverse(crypto.S256().Params().P, 0)},
+		{"secp256k1_n", inverse(crypto.S256().Params().N, 0)},
+		{"p256_p", inverse(elliptic.P256().Params().P, 0)},
+		{"p256_n", inverse(elliptic.P256().Params().N, 0)},
+		{"other_odd_32", modExpInput(bytes.Repeat([]byte{0xa7}, 32), bytes.Repeat([]byte{0x9b}, 32), bytes.Repeat([]byte{0xc5}, 32))},
+	}
+	p := &bigModExp{eip2565: true, osaka: true}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			for b.Loop() {
+				if _, err := p.Run(tc.input); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

@@ -18,6 +18,7 @@ package raw
 
 import (
 	"fmt"
+	"io"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -97,9 +98,11 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 	size += 40 // finalized_checkpoint
 
 	if b.version >= clparams.AltairVersion {
-		size += 4                                     // inactivity_scores offset (List, variable)
-		size += uint32(cfg.SyncCommitteeSize)*48 + 48 // current_sync_committee
-		size += uint32(cfg.SyncCommitteeSize)*48 + 48 // next_sync_committee
+		size += 4 // inactivity_scores offset (List, variable)
+		if b.version.HasSyncCommittee() {
+			size += uint32(cfg.SyncCommitteeSize)*48 + 48 // current_sync_committee
+			size += uint32(cfg.SyncCommitteeSize)*48 + 48 // next_sync_committee
+		}
 	}
 
 	if b.version >= clparams.BellatrixVersion {
@@ -144,6 +147,10 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 		size += uint32((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch) * uint32(cfg.PtcSize) * 8               // ptc_window (Vector[Vector[uint64, PTC_SIZE]])
 	}
 
+	if b.version.IsHezeLineage() {
+		size -= 72 + 4 + 8 + 8 // eth1_data, eth1_data_votes offset, eth1_deposit_index, deposit_requests_start_index
+	}
+
 	return size
 }
 
@@ -155,14 +162,20 @@ func (b *BeaconState) EncodeSSZ(buf []byte) ([]byte, error) {
 func (b *BeaconState) getSchema() []any {
 	s := []any{
 		&b.genesisTime, b.genesisValidatorsRoot[:], &b.slot, b.fork, b.latestBlockHeader, b.blockRoots, b.stateRoots, b.historicalRoots,
-		b.eth1Data, b.eth1DataVotes, &b.eth1DepositIndex, b.validators, b.balances, b.randaoMixes, b.slashings,
 	}
+	if !b.version.IsHezeLineage() {
+		s = append(s, b.eth1Data, b.eth1DataVotes, &b.eth1DepositIndex)
+	}
+	s = append(s, b.validators, b.balances, b.randaoMixes, b.slashings)
 	if b.version == clparams.Phase0Version {
 		return append(s, b.previousEpochAttestations, b.currentEpochAttestations, &b.justificationBits, &b.previousJustifiedCheckpoint, &b.currentJustifiedCheckpoint,
 			&b.finalizedCheckpoint)
 	}
 	s = append(s, b.previousEpochParticipation, b.currentEpochParticipation, &b.justificationBits, &b.previousJustifiedCheckpoint, &b.currentJustifiedCheckpoint,
-		&b.finalizedCheckpoint, b.inactivityScores, b.currentSyncCommittee, b.nextSyncCommittee)
+		&b.finalizedCheckpoint, b.inactivityScores)
+	if b.version.HasSyncCommittee() {
+		s = append(s, b.currentSyncCommittee, b.nextSyncCommittee)
+	}
 	if b.version >= clparams.BellatrixVersion {
 		// Position 24: pre-Gloas holds latestExecutionPayloadHeader; Gloas replaces it with latestBlockHash (consensus-specs #5113)
 		if b.version >= clparams.GloasVersion {
@@ -176,7 +189,10 @@ func (b *BeaconState) getSchema() []any {
 	}
 	if b.version >= clparams.ElectraVersion {
 		// Electra fields
-		s = append(s, &b.depositRequestsStartIndex, &b.depositBalanceToConsume, &b.exitBalanceToConsume, &b.earliestExitEpoch, &b.consolidationBalanceToConsume,
+		if !b.version.IsHezeLineage() {
+			s = append(s, &b.depositRequestsStartIndex)
+		}
+		s = append(s, &b.depositBalanceToConsume, &b.exitBalanceToConsume, &b.earliestExitEpoch, &b.consolidationBalanceToConsume,
 			&b.earliestConsolidationEpoch, b.pendingDeposits, b.pendingPartialWithdrawals, b.pendingConsolidations)
 	}
 	if b.version >= clparams.FuluVersion {
@@ -188,9 +204,11 @@ func (b *BeaconState) getSchema() []any {
 	return s
 }
 
-func (b *BeaconState) DecodeSSZ(buf []byte, version int) error {
+// prepareDecode sets the version and allocates the fields that depend on it, before the body is decoded.
+func (b *BeaconState) prepareDecode(length, version int) error {
 	b.version = clparams.StateVersion(version)
-	if len(buf) < int(b.baseOffsetSSZ()) {
+	b.invalidateTargetBalances()
+	if length < int(b.baseOffsetSSZ()) {
 		return fmt.Errorf("[BeaconState] err: %w", ssz.ErrLowBufferSize)
 	}
 	if version >= int(clparams.BellatrixVersion) {
@@ -215,10 +233,48 @@ func (b *BeaconState) DecodeSSZ(buf []byte, version int) error {
 		b.payloadExpectedWithdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(b.beaconConfig.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ())
 		b.ptcWindow = solid.NewUint64VectorOfVectors(int((2+b.beaconConfig.MinSeedLookahead)*b.beaconConfig.SlotsPerEpoch), int(b.beaconConfig.PtcSize))
 	}
+	progressive := b.version >= clparams.GloasVersion
+	b.validators.SetProgressiveHashing(progressive)
+	setUint64ListProgressiveHashing(b.balances, progressive)
+	setUint64ListProgressiveHashing(b.inactivityScores, progressive)
+	return nil
+}
+
+func (b *BeaconState) DecodeSSZ(buf []byte, version int) error {
+	if err := b.prepareDecode(len(buf), version); err != nil {
+		return err
+	}
 	if err := ssz2.UnmarshalSSZ(buf, version, b.getSchema()...); err != nil {
 		return err
 	}
 	// Capella
+	b.init()
+	return nil
+}
+
+// EncodeSSZTo streams the same bytes as EncodeSSZ and fails if their count differs from EncodingSizeSSZ.
+func (b *BeaconState) EncodeSSZTo(w io.Writer) error {
+	n, err := marshalSSZTo(w, b.getSchema()...)
+	if err != nil {
+		return err
+	}
+	if size := b.EncodingSizeSSZ(); n != size {
+		return fmt.Errorf("[BeaconState] streamed %d bytes, EncodingSizeSSZ is %d", n, size)
+	}
+	return nil
+}
+
+// DecodeCanonicalSSZFrom decodes length bytes of canonical SSZ from r; only the validator registry is decoded without a buffer.
+func (b *BeaconState) DecodeCanonicalSSZFrom(r io.Reader, length, version int) error {
+	if version < 0 || version > int(clparams.HighestStateVersion) {
+		return fmt.Errorf("unknown state version %d", version)
+	}
+	if err := b.prepareDecode(length, version); err != nil {
+		return err
+	}
+	if err := unmarshalSSZFrom(r, length, version, b.getSchema()...); err != nil {
+		return err
+	}
 	b.init()
 	return nil
 }
@@ -229,7 +285,9 @@ func (b *BeaconState) EncodingSizeSSZ() (size int) {
 	size = int(b.baseOffsetSSZ())
 	// Add the variable-size field data (only fields where Static() == false).
 	size += b.historicalRoots.EncodingSizeSSZ()
-	size += b.eth1DataVotes.EncodingSizeSSZ()
+	if !b.version.IsHezeLineage() {
+		size += b.eth1DataVotes.EncodingSizeSSZ()
+	}
 	size += b.validators.EncodingSizeSSZ()
 	size += b.balances.Length() * 8
 	if b.version == clparams.Phase0Version {

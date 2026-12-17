@@ -52,6 +52,8 @@ type syncContributionPoolImpl struct {
 	mu sync.Mutex
 }
 
+var errSyncCommitteeDisabled = errors.New("sync committee is disabled for this slot")
+
 var ErrIsSuperset = errors.New("sync contribution is a superset of existing attestation")
 
 func NewSyncContributionPool(beaconCfg *clparams.BeaconChainConfig) SyncContributionPool {
@@ -68,7 +70,14 @@ func (s *syncContributionPoolImpl) syncAggregationBitsSize() int {
 	return int(s.beaconCfg.SyncCommitteeSize) / int(s.beaconCfg.SyncCommitteeSubnetCount) / 8
 }
 
-func (s *syncContributionPoolImpl) AddSyncContribution(headState *state.CachingBeaconState, contribution *cltypes.Contribution) error {
+func (s *syncContributionPoolImpl) hasSyncCommittee(slot uint64) bool {
+	return s.beaconCfg.GetCurrentStateVersion(slot / s.beaconCfg.SlotsPerEpoch).HasSyncCommittee()
+}
+
+func (s *syncContributionPoolImpl) AddSyncContribution(contribution *cltypes.Contribution) error {
+	if !s.hasSyncCommittee(contribution.Slot) {
+		return errSyncCommitteeDisabled
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -90,7 +99,10 @@ func (s *syncContributionPoolImpl) AddSyncContribution(headState *state.CachingB
 	return nil
 }
 
-func (s *syncContributionPoolImpl) GetSyncContribution(slot, subcommitteeIndex uint64, beaconBlockRoot common.Hash) *cltypes.Contribution {
+func (s *syncContributionPoolImpl) GetSyncContribution(slot, subcommitteeIndex uint64, beaconBlockRoot common.Hash) (*cltypes.Contribution, error) {
+	if !s.hasSyncCommittee(slot) {
+		return nil, errSyncCommitteeDisabled
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -110,9 +122,9 @@ func (s *syncContributionPoolImpl) GetSyncContribution(slot, subcommitteeIndex u
 			BeaconBlockRoot:   beaconBlockRoot,
 			AggregationBits:   make([]byte, s.syncAggregationBitsSize()),
 			Signature:         bls.InfiniteSignature,
-		}
+		}, nil
 	}
-	return aggregate.contribution.Copy()
+	return aggregate.contribution.Copy(), nil
 }
 
 // cleanupOldContributions keeps the contributions from the head's slot to one epoch after it: after
@@ -134,6 +146,9 @@ func (s *syncContributionPoolImpl) cleanupOldContributions(headState *state.Cach
 
 // AddSyncCommitteeMessage aggregates a pre-verified sync committee message without group-checking its signature again.
 func (s *syncContributionPoolImpl) AddSyncCommitteeMessage(headState *state.CachingBeaconState, subCommittee uint64, message *cltypes.SyncCommitteeMessage) error {
+	if !s.hasSyncCommittee(message.Slot) {
+		return errSyncCommitteeDisabled
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -216,6 +231,9 @@ def process_sync_committee_contributions(block: BeaconBlock,
 	block.body.sync_aggregate = sync_aggregate
 */
 func (s *syncContributionPoolImpl) GetSyncAggregate(slot uint64, beaconBlockRoot common.Hash) (*cltypes.SyncAggregate, error) {
+	if !s.hasSyncCommittee(slot + 1) {
+		return nil, errSyncCommitteeDisabled
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// find all contributions for the given beacon block root.

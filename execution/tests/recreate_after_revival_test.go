@@ -169,7 +169,7 @@ type revivalCall struct {
 
 // importInParallel imports the block with parallel execution at several worker
 // counts and checks the resulting state.
-func importInParallel(t *testing.T, gspec *types.Genesis, key *ecdsa.PrivateKey, chainPack *blockgen.ChainPack, check func(t *testing.T, st *state.IntraBlockState)) {
+func importInParallel(t *testing.T, gspec *types.Genesis, key *ecdsa.PrivateKey, chainPack *blockgen.ChainPack, check func(t *testing.T, st *state.TransactionState)) {
 	t.Helper()
 	prevWorkers := ethconfig.Defaults.Sync.ExecWorkerCount
 	t.Cleanup(func() { ethconfig.Defaults.Sync.ExecWorkerCount = prevWorkers })
@@ -230,7 +230,7 @@ func TestCoinbaseRecreatedWithCodeAfterFeeRevival(t *testing.T) {
 				{to: common.HexToAddress("0xbeef")},
 				{to: factory},
 			})
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				code, err := st.GetCode(accounts.InternAddress(coinbase))
 				require.NoError(t, err)
 				require.Equal(t, runtime, code)
@@ -259,7 +259,7 @@ func TestCreate2AfterDestructAndTransferRevival(t *testing.T) {
 		{to: x, value: 1},
 		{to: factory, data: common.LeftPadBytes([]byte{1}, 32)},
 	})
-	importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+	importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 		for slot := range byte(2) {
 			deployed, err := st.GetState(accounts.InternAddress(factory), accounts.InternKey(common.BytesToHash([]byte{slot})))
 			require.NoError(t, err)
@@ -290,7 +290,7 @@ func TestCreate2AfterCoinbaseDestructAndFeeRevival(t *testing.T) {
 		{to: common.HexToAddress("0xbeef")},
 		{to: factory},
 	})
-	importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+	importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 		nonce, err := st.GetNonce(accounts.InternAddress(coinbase))
 		require.NoError(t, err)
 		require.Equal(t, uint64(1), nonce, "the CREATE2 re-creates the revived coinbase")

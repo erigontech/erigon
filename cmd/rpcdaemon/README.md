@@ -69,6 +69,11 @@ block (i.e. to current state) with comparable performance to a local RPC daemon
 (around 2x slower vs 10x slower without state cache). Since there can be multiple such RPC daemons per one Erigon node,
 it may scale well for some workloads that are heavy on the current state queries.
 
+A remote RPC daemon cannot build the commitment trie, so `eth_getProof`, `eth_simulateV1`, `eth_getWitness`,
+`eth_getTxWitness`, `debug_executionWitness`, `debug_intermediateRoots` and the post-state root of pre-Byzantium
+receipts on a node with commitment history return an error asking for `--datadir`. Serve them from the embedded RPC
+or from an RPC daemon with `--datadir` on the Erigon machine.
+
 ### Healthcheck
 
 There are 2 options for running healtchecks: POST request or a GET request with custom headers. Both options are
@@ -89,7 +94,13 @@ Configuration of the health check is sent as POST body of the method.
 }
 ```
 
-Not adding a check disables that.
+Not adding a check disables it. For example, `{}` can return HTTP 200 with both checks
+marked `DISABLED`; this only confirms that the handler is reachable. Configure at
+least one check when using the endpoint as a readiness probe.
+
+If any `X-ERIGON-HEALTHCHECK` header is present, the handler uses the header checks
+and ignores the JSON body, regardless of the request method. Choose one input
+format per probe so that a body check is not silently left out.
 
 **`min_peer_count`** -- checks for minimum of healthy node peers. Requires
 `net` namespace to be listed in `http.api`.
@@ -307,7 +318,7 @@ The following table shows the current implementation status of Erigon's RPC daem
 | eth_uninstallFilter                        | Yes     |                                                       |
 | eth_getLogs                                | Yes     |                                                       |
 |                                            |         |                                                       |
-| eth_accounts                               | No      | deprecated                                            |
+| eth_accounts                               | Yes     | always empty: Erigon holds no keys                    |
 | eth_sendRawTransaction                     | Yes     | `remote`.                                             |
 | eth_sendRawTransactionSync                 | Yes     | `remote`.                                             |
 | eth_sendTransaction                        | -       | not yet implemented                                   |
@@ -372,11 +383,13 @@ The following table shows the current implementation status of Erigon's RPC daem
 | debug_getRawTransaction                    | Yes     |                                                       |
 | debug_storageRangeAt                       | Yes     | see https://github.com/erigontech/erigon/issues/14186 |
 | debug_setHead                              | Yes     |                                                       |
+| debug_traceBlock                           | Yes     | Streaming (can handle huge results)                   |
 | debug_traceBlockByHash                     | Yes     | Streaming (can handle huge results)                   |
 | debug_traceBlockByNumber                   | Yes     | Streaming (can handle huge results)                   |
 | debug_traceTransaction                     | Yes     | Streaming (can handle huge results)                   |
 | debug_traceCall                            | Yes     | Streaming (can handle huge results)                   |
 | debug_traceCallMany                        | Yes     |                                                       |
+| debug_intermediateRoots                    | Yes     | Needs `--prune.include-commitment-history`            |
 | debug_freeOSMemory                         | Yes     |                                                       |
 | debug_setGCPercent                         | Yes     |                                                       |
 | debug_setMemoryLimit                       | Yes     |                                                       |

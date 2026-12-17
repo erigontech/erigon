@@ -25,6 +25,7 @@ import (
 	"hash/maphash"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -101,8 +102,8 @@ type TemporalMemBatch struct {
 	// step entries for the same real key (e.g. a commitment branch that was
 	// written in both step N and N+1 during forward execution). Collapsing
 	// these — as unwindChangeset does — loses every step except the one that
-	// happened to be iterated last, leaving orphan domain entries at steps
-	// above the unwind target.
+	// happened to be iterated last, so the unwind can put back the wrong
+	// value at the target step.
 	unwindChangesetRaw *[kv.DomainLen][]kv.DomainEntryDiff
 
 	metrics *kvmetrics.DomainMetrics
@@ -200,6 +201,10 @@ func (sd *TemporalMemBatch) runlockAllDomains() {
 }
 
 func (sd *TemporalMemBatch) DomainPut(domain kv.Domain, k string, v []byte, txNum uint64, preval []byte) error {
+	return sd.DomainPutOwned(domain, k, bytes.Clone(v), txNum, preval)
+}
+
+func (sd *TemporalMemBatch) DomainPutOwned(domain kv.Domain, k string, v []byte, txNum uint64, preval []byte) error {
 	sameTxNumUpdate := sd.putLatest(domain, k, v, txNum)
 	return sd.putHistory(domain, common.ToBytesZeroCopy(k), v, txNum, preval, sameTxNumUpdate)
 }
@@ -215,7 +220,7 @@ func (sd *TemporalMemBatch) DomainDel(domain kv.Domain, k string, txNum uint64, 
 // calculator, one block at a time), so routing its diff this way needs no
 // lock against SetChangesetAccumulator, unlike DomainPut/DomainDel.
 func (sd *TemporalMemBatch) PutCommitmentBranchDiff(k string, v []byte, txNum uint64, preval []byte, diff *kv.DomainDiff) error {
-	sameTxNumUpdate := sd.putLatest(kv.CommitmentDomain, k, v, txNum)
+	sameTxNumUpdate := sd.putLatest(kv.CommitmentDomain, k, bytes.Clone(v), txNum)
 	kb := common.ToBytesZeroCopy(k)
 	if sameTxNumUpdate {
 		return sd.domainWriters[kv.CommitmentDomain].addValue(kb, v, kv.Step(txNum/sd.stepSize))
@@ -366,10 +371,11 @@ func (sd *TemporalMemBatch) putHistory(domain kv.Domain, k, v []byte, txNum uint
 
 // putLatest reports whether this write is a same-txNum update of the key,
 // replacing the key's last entry in place instead of appending a version.
+// It keeps val, so callers pass bytes the batch owns: a value may alias a .kv mmap
+// (the foreground exec tx's file generation) that a background merge can munmap
+// while a concurrent commitment worker reads sd.mem.
 func (sd *TemporalMemBatch) putLatest(domain kv.Domain, key string, val []byte, txNum uint64) (sameTxNumUpdate bool) {
-	// Own the bytes now: val may alias a .kv mmap (the foreground exec tx's file generation)
-	// that a background merge can munmap while a concurrent commitment worker reads sd.mem.
-	valWithStep := dataWithTxNum{data: bytes.Clone(val), txNum: txNum}
+	valWithStep := dataWithTxNum{data: val, txNum: txNum}
 	sameTxNumUpdate, putKeySize, putValueSize := sd.putLatestLocked(domain, key, valWithStep)
 	sd.addPutMetrics(domain, 1, putKeySize, putValueSize)
 	return sameTxNumUpdate
@@ -575,6 +581,18 @@ func (sd *TemporalMemBatch) IteratePrefix(domain kv.Domain, prefix []byte, roTx 
 		}
 		return it(k, v)
 	}
+	if roTx == nil {
+		if domain != kv.StorageDomain {
+			return fmt.Errorf("IteratePrefix: %s without a tx is not supported", domain)
+		}
+		for ok := ramIter.Seek(string(prefix)); ok && strings.HasPrefix(ramIter.Key(), string(prefix)); ok = ramIter.Next() {
+			vals := ramIter.Value()
+			if cont, err := wrappedIt(common.ToBytesZeroCopy(ramIter.Key()), vals[len(vals)-1].data); err != nil || !cont {
+				return err
+			}
+		}
+		return nil
+	}
 	return AggTx(roTx).d[domain].debugIteratePrefixLatest(prefix, ramIter, wrappedIt, roTx)
 }
 
@@ -668,6 +686,20 @@ func (sd *TemporalMemBatch) GetChangesetByBlockNum(blockNumber uint64) (common.H
 		}
 	}
 	return common.Hash{}, nil
+}
+
+// DiffsetHashes returns the hashes of the saved changesets at blockNumber.
+func (sd *TemporalMemBatch) DiffsetHashes(blockNumber uint64) []common.Hash {
+	sd.pastChangesLock.RLock()
+	defer sd.pastChangesLock.RUnlock()
+	var hashes []common.Hash
+	for key := range sd.pastChangesAccumulator {
+		keyBytes := common.ToBytesZeroCopy(key)
+		if binary.BigEndian.Uint64(keyBytes[:8]) == blockNumber {
+			hashes = append(hashes, common.BytesToHash(keyBytes[8:]))
+		}
+	}
+	return hashes
 }
 
 // GetChangesetByHash returns the changeset saved under the exact (blockNumber,
@@ -770,7 +802,7 @@ func (sd *TemporalMemBatch) Unwind(unwindToTxNum uint64, changeset *[kv.DomainLe
 			}
 
 			// unwindChangesetRaw preserves every (key, step) entry — Flush needs
-			// the full list to delete every orphan step entry from MDBX.
+			// the full list to put back the right value at the target step.
 			unwindChangesetRaw[domain] = append(unwindChangesetRaw[domain][:0], changes...)
 
 			for _, change := range changes {

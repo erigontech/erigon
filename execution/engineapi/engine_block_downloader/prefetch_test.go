@@ -21,7 +21,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -59,42 +59,47 @@ func testBatches(n int) []p2p.BlockBatchResult {
 }
 
 func TestBatchPrefetcher_DownloadsWhileConsumerExecutes(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	feed := &countingFeed{batches: testBatches(10)}
-	p := newBatchPrefetcher(ctx, feed, 1<<30)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		feed := &countingFeed{batches: testBatches(10)}
+		p := newBatchPrefetcher(ctx, feed, 1<<30)
 
-	first, err := p.Next(ctx)
-	require.NoError(t, err)
-	require.Equal(t, uint64(1), first.Blocks[0].NumberU64())
+		first, err := p.Next(ctx)
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), first.Blocks[0].NumberU64())
 
-	require.Eventually(t, func() bool { return feed.pulled.Load() == 11 }, 5*time.Second, time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, int32(11), feed.pulled.Load())
 
-	for i := 2; i <= 10; i++ {
+		for i := 2; i <= 10; i++ {
+			batch, err := p.Next(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(i), batch.Blocks[0].NumberU64())
+		}
 		batch, err := p.Next(ctx)
 		require.NoError(t, err)
-		require.Equal(t, uint64(i), batch.Blocks[0].NumberU64())
-	}
-	batch, err := p.Next(ctx)
-	require.NoError(t, err)
-	require.Empty(t, batch.Blocks)
+		require.Empty(t, batch.Blocks)
+	})
 }
 
 func TestBatchPrefetcher_StopsAtBudget(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	batches := testBatches(10)
-	size := int64(batches[0].Blocks[0].Size())
-	feed := &countingFeed{batches: batches}
-	p := newBatchPrefetcher(ctx, feed, 3*size)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		batches := testBatches(10)
+		size := int64(batches[0].Blocks[0].Size())
+		feed := &countingFeed{batches: batches}
+		p := newBatchPrefetcher(ctx, feed, 3*size)
 
-	require.Eventually(t, func() bool { return feed.pulled.Load() == 4 }, 5*time.Second, time.Millisecond)
-	time.Sleep(50 * time.Millisecond)
-	require.Equal(t, int32(4), feed.pulled.Load())
+		synctest.Wait()
+		require.Equal(t, int32(4), feed.pulled.Load())
 
-	_, err := p.Next(ctx)
-	require.NoError(t, err)
-	require.Eventually(t, func() bool { return feed.pulled.Load() == 5 }, 5*time.Second, time.Millisecond)
+		_, err := p.Next(ctx)
+		require.NoError(t, err)
+		synctest.Wait()
+		require.Equal(t, int32(5), feed.pulled.Load())
+	})
 }
 
 func TestBatchSize_CountsBlockAccessList(t *testing.T) {
@@ -129,15 +134,16 @@ func TestBatchPrefetcher_PassesFeedError(t *testing.T) {
 }
 
 func TestBatchPrefetcher_CancelStopsProducer(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	feed := &countingFeed{batches: testBatches(10)}
-	p := newBatchPrefetcher(ctx, feed, 1)
-	require.Eventually(t, func() bool { return feed.pulled.Load() >= 2 }, 5*time.Second, time.Millisecond)
-	cancel()
-	_, err := p.Next(ctx)
-	require.ErrorIs(t, err, context.Canceled)
-	require.Eventually(t, func() bool {
-		_, open := <-p.ch
-		return !open
-	}, 5*time.Second, time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		feed := &countingFeed{batches: testBatches(10)}
+		p := newBatchPrefetcher(ctx, feed, 1)
+		synctest.Wait()
+		require.Equal(t, int32(2), feed.pulled.Load())
+		cancel()
+		_, err := p.Next(ctx)
+		require.ErrorIs(t, err, context.Canceled)
+		for range p.ch { // ends when the producer closes the channel
+		}
+	})
 }

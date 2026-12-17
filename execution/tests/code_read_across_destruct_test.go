@@ -95,7 +95,7 @@ func TestCodeReadAcrossDestructAndRevival(t *testing.T) {
 					{to: reviver.addr},
 					{to: reader},
 				})
-				importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+				importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 					code, err := st.GetCode(accounts.InternAddress(x))
 					require.NoError(t, err)
 					require.Empty(t, code)

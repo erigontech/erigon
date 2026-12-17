@@ -18,7 +18,6 @@ package state_accessors
 
 import (
 	"encoding/binary"
-	"errors"
 	"io"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -111,30 +110,24 @@ func (m *SlotData) Serialize(w io.Writer) error {
 func (m *SlotData) Deserialize(r io.Reader) error {
 	m.Eth1Data = &cltypes.Eth1Data{}
 	m.Fork = &cltypes.Fork{}
-	var err error
 
-	versionByte := make([]byte, 1)
-	if _, err = r.Read(versionByte); err != nil {
+	var header [9]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return err
 	}
-	m.Version = clparams.StateVersion(versionByte[0])
-
-	lenB := make([]byte, 8)
-	if _, err = r.Read(lenB); err != nil {
+	version := clparams.StateVersion(header[0])
+	if err := validateSlotDataVersion(version); err != nil {
 		return err
 	}
-
-	buf := make([]byte, binary.BigEndian.Uint64(lenB))
-	var n int
-
-	n, err = r.Read(buf)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+	m.Version = version
+	payloadLength := binary.BigEndian.Uint64(header[1:])
+	buf, err := io.ReadAll(io.LimitReader(r, int64(payloadLength)))
+	if err != nil {
 		return err
 	}
-	if n != len(buf) {
+	if uint64(len(buf)) != payloadLength {
 		return io.ErrUnexpectedEOF
 	}
-
 	return ssz2.UnmarshalSSZ(buf, int(m.Version), m.getSchema()...)
 }
 

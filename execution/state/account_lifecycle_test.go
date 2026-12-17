@@ -168,43 +168,43 @@ func TestAccountLifecycleAt(t *testing.T) {
 func TestAccountLifecycle_LayersOwnTxWrites(t *testing.T) {
 	_, tx, domains := NewTestRwTx(t)
 
-	newIBS := func() (*IntraBlockState, *VersionMap) {
+	newIBS := func() (*TransactionState, *VersionMap) {
 		vm := NewVersionMap(nil)
-		ibs := NewWithVersionMap(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), vm)
-		ibs.SetTxContext(0, 5)
-		return ibs, vm
+		ts := NewWithVersionMap(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), vm)
+		ts.WithTxContext(0, 5)
+		return ts, vm
 	}
-	ownSD := func(ibs *IntraBlockState, addr accounts.Address, val bool) {
-		ibs.writes.SetSelfDestruct(addr, &VersionedWrite[bool]{
+	ownSD := func(ts *TransactionState, addr accounts.Address, val bool) {
+		ts.writes.SetSelfDestruct(addr, &VersionedWrite[bool]{
 			WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: Version{TxIndex: 5}}, Val: val,
 		})
-		ibs.journal.dirties[addr] = 1
+		ts.journal.dirties[addr] = 1
 	}
 
 	t.Run("own-tx SD wins over floor", func(t *testing.T) {
-		ibs, _ := newIBS()
+		ts, _ := newIBS()
 		a := getAddress(1)
-		ownSD(ibs, a, true)
-		require.True(t, ibs.accountLifecycle(a))
+		ownSD(ts, a, true)
+		require.True(t, ts.accountLifecycle(a))
 	})
 	t.Run("own-tx recreate (SD=false) wins", func(t *testing.T) {
-		ibs, vm := newIBS()
+		ts, vm := newIBS()
 		a := getAddress(2)
 		writeFor(vm, a, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2}, true, true) // floor says destroyed
-		ownSD(ibs, a, false)                                                                // own recreate
-		require.False(t, ibs.accountLifecycle(a), "own recreate must override the floor destruct")
+		ownSD(ts, a, false)                                                                 // own recreate
+		require.False(t, ts.accountLifecycle(a), "own recreate must override the floor destruct")
 	})
 	t.Run("no own write -> floor destroyed-no-revival", func(t *testing.T) {
-		ibs, vm := newIBS()
+		ts, vm := newIBS()
 		a := getAddress(3)
 		writeFor(vm, a, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2}, true, true)
-		require.True(t, ibs.accountLifecycle(a))
+		require.True(t, ts.accountLifecycle(a))
 	})
 	t.Run("no own write -> floor revived", func(t *testing.T) {
-		ibs, vm := newIBS()
+		ts, vm := newIBS()
 		a := getAddress(4)
 		writeFor(vm, a, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2}, true, true)
 		writeFor(vm, a, BalancePath, accounts.NilKey, Version{TxIndex: 3}, *uint256.NewInt(1), true)
-		require.False(t, ibs.accountLifecycle(a))
+		require.False(t, ts.accountLifecycle(a))
 	})
 }

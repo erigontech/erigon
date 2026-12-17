@@ -19,6 +19,7 @@ package pool
 import (
 	"encoding/binary"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -361,6 +362,48 @@ func TestOperationsPoolPruneFinalizedConcurrentInsert(t *testing.T) {
 	require.False(t, pools.VoluntaryExitsPool.Has(0))
 }
 
+func TestOperationPoolInsertOfKnownKeyDoesNotAllocate(t *testing.T) {
+	pool := NewOperationPool[common.Bytes96, *cltypes.SignedBLSToExecutionChange](8, "test")
+	change := blsChange(1, 1)
+	require.True(t, pool.Insert(change.Signature, change))
+
+	require.Zero(t, testing.AllocsPerRun(100, func() { pool.Insert(change.Signature, change) }))
+}
+
+func TestOperationPoolPruneTimeKeepsMonotonicReading(t *testing.T) {
+	pool := NewOperationPool[uint64, *cltypes.SignedBLSToExecutionChange](8, "test")
+	pool.Insert(1, blsChange(1, 0))
+
+	last := pool.lastPruned.Load()
+	require.NotNil(t, last)
+	// Round(0) strips the monotonic reading, without which a wall-clock step back would stop pruning.
+	require.NotEqual(t, last.Round(0), *last)
+}
+
+func TestOperationPoolConcurrentInsertOfOneKeyStoresOnce(t *testing.T) {
+	const keys = 1000
+	pool := NewOperationPool[uint64, *cltypes.SignedBLSToExecutionChange](keys, "test")
+	start := make(chan struct{})
+	var stored [keys]atomic.Int32
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			<-start
+			for key := range uint64(keys) {
+				if pool.Insert(key, blsChange(key, 0)) {
+					stored[key].Add(1)
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	for key := range stored {
+		require.Equal(t, int32(1), stored[key].Load(), "key %d", key)
+	}
+}
+
 func proposerSlashing(validatorIndex uint64, signatureByte byte) *cltypes.ProposerSlashing {
 	return &cltypes.ProposerSlashing{
 		Header1: &cltypes.SignedBeaconBlockHeader{
@@ -456,7 +499,7 @@ func TestEpbsPoolRetainsLiveEntriesBeyondFormerCapacity(t *testing.T) {
 func TestEpbsPoolRemoveHighestBidRemovesSlotIndexEntry(t *testing.T) {
 	pool := NewEpbsPool()
 	key := HighestBidKey{Slot: 100, ParentBlockRoot: common.Hash{1}}
-	bid := &cltypes.SignedExecutionPayloadBid{}
+	bid := &cltypes.SignedExecutionPayloadBid{Message: &cltypes.ExecutionPayloadBid{}}
 	pool.StoreHighestBid(key, bid)
 
 	require.True(t, pool.RemoveHighestBid(key, bid))

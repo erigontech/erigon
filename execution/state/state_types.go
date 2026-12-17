@@ -26,10 +26,10 @@ import (
 
 type (
 	// CanTransferFunc is the signature of a transfer guard function
-	CanTransferFunc func(*IntraBlockState, common.Address, *uint256.Int) bool
+	CanTransferFunc func(*TransactionState, common.Address, *uint256.Int) bool
 
 	// TransferFunc is the signature of a transfer function
-	TransferFunc func(*IntraBlockState, common.Address, common.Address, *uint256.Int, bool)
+	TransferFunc func(*TransactionState, common.Address, common.Address, *uint256.Int, bool)
 
 	// GetHashFunc returns the nth block hash in the blockchain
 	// and is used by the BLOCKHASH EVM op code.

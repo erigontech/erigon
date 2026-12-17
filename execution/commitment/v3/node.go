@@ -17,7 +17,6 @@
 package v3
 
 import (
-	"bytes"
 	"fmt"
 	"math/bits"
 	"slices"
@@ -129,7 +128,7 @@ func (n *node) appendChildExt(out []byte, nib int) []byte {
 	ext := n.childExtAt(nib)
 	out = append(out, byte(len(ext)))
 	var extScratch [32]byte
-	return append(out, packPath(ext, extScratch[:0])...)
+	return append(out, PackPath(ext, extScratch[:0])...)
 }
 
 func (n *node) leafAt(nib int) (suffix, value []byte) {
@@ -158,7 +157,10 @@ func (n *node) ensureSlot(nib int) *childSlot {
 }
 
 func (n *node) setLeaf(nib int, suffix, value []byte) {
-	n.setLeafShared(nib, bytes.Clone(suffix), bytes.Clone(value))
+	buf := make([]byte, len(suffix)+len(value))
+	copy(buf, suffix)
+	copy(buf[len(suffix):], value)
+	n.setLeafShared(nib, buf[:len(suffix)], buf[len(suffix):])
 }
 
 func (n *node) setLeafShared(nib int, suffix, value []byte) {

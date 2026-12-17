@@ -17,9 +17,10 @@
 package forkchoice
 
 import (
+	"sync"
+
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -30,20 +31,17 @@ func (f *ForkChoiceStore) OnTick(timeMs uint64) {
 	}
 	startSlot := f.Slot()
 	justified, _ := f.justifiedCheckpoint.Load().(solid.Checkpoint)
-	tickSlot := f.slotAtTimeMs(timeMs)
-	for currentSlot := f.Slot(); currentSlot < tickSlot; currentSlot = f.Slot() {
-		nextSlotTimeMs := utils.SecondsToMilliseconds(f.genesisTime + (currentSlot+1)*f.beaconCfg.SecondsPerSlot)
-		f.onTickPerSlot(nextSlotTimeMs)
-	}
-	f.onTickPerSlot(timeMs)
+	f.advanceTime(timeMs)
 	next, _ := f.unrealizedJustifiedCheckpoint.Load().(solid.Checkpoint)
 	if slot := f.Slot(); slot > startSlot && next.Epoch > justified.Epoch && f.nearChainTip(slot) {
 		go func() { _, _ = f.getCheckpointState(next) }()
 	}
 }
 
-// onTickPerSlot implements the spec's on_tick_per_slot (consensus-specs/fork_choice).
-func (f *ForkChoiceStore) onTickPerSlot(timeMs uint64) {
+// advanceTime implements the spec's on_tick_per_slot for each slot start up to timeMs. It sets the final time before
+// the slot-start work, and defers that work to one worker when f.mu is held. The ticker must not wait for f.mu: the
+// store time would stay at the slot start while an import holds it, and a late block would count as timely.
+func (f *ForkChoiceStore) advanceTime(timeMs uint64) {
 	previousTimeMs := f.timeMs.Load()
 	for {
 		if timeMs <= previousTimeMs {
@@ -54,18 +52,122 @@ func (f *ForkChoiceStore) onTickPerSlot(timeMs uint64) {
 		}
 		previousTimeMs = f.timeMs.Load()
 	}
-	currentSlot := f.slotAtTimeMs(timeMs)
-	if currentSlot <= f.slotAtTimeMs(previousTimeMs) {
+	first, last := f.slotAtTimeMs(previousTimeMs)+1, f.slotAtTimeMs(timeMs)
+	if first > last {
 		return
 	}
-	f.mu.Lock()
-	defer f.drainQueuedWork()
-	defer f.mu.Unlock()
+	// Deferred slots run first, so the slot-start work keeps its order.
+	if f.deferredSlotStarts.active() || !f.mu.TryLock() {
+		f.deferSlotStarts()
+		return
+	}
+	f.runSlotStartsLocked(last)
+}
+
+// deferredSlotStarts records that slot-start work waits for f.mu, and whether a worker runs it. The worker runs the
+// slot starts up to the store slot: a tick stores the time before it defers its slot starts.
+type deferredSlotStarts struct {
+	mu      sync.Mutex
+	pending bool
+	running bool
+}
+
+func (d *deferredSlotStarts) active() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.running
+}
+
+// take reports whether slot starts are deferred and marks them taken. With nothing deferred, the worker stops.
+func (d *deferredSlotStarts) take() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.pending {
+		d.running = false
+		return false
+	}
+	d.pending = false
+	return true
+}
+
+// drop discards the deferred slot starts. The caller holds f.mu and runs them itself.
+func (d *deferredSlotStarts) drop() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.pending = false
+}
+
+// deferSlotStarts defers the slot starts up to the store slot and starts the worker if none runs.
+func (f *ForkChoiceStore) deferSlotStarts() {
+	d := &f.deferredSlotStarts
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.pending = true
+	if !d.running {
+		d.running = true
+		go f.runDeferredSlotStarts()
+	}
+}
+
+// runDeferredSlotStarts runs the deferred slot starts in slot order until none is left. It sends the queued events
+// only after it has stopped: an event can wait on a stalled subscriber, and later ticks must then run their own work.
+func (f *ForkChoiceStore) runDeferredSlotStarts() {
+	for {
+		f.mu.Lock()
+		ran := f.deferredSlotStarts.take()
+		if ran {
+			f.runSlotStartsThroughLocked(f.Slot())
+		}
+		f.mu.Unlock()
+		if !ran {
+			break
+		}
+	}
+	f.drainQueuedWork()
+}
+
+// runSlotStartsLocked runs the slot-start work up to through with f.mu held, and releases it. It sends the queued
+// work once, after all slots: a send can wait on a stalled subscriber. It takes that work before it releases f.mu, so
+// the ticker does not wait for f.mu again to send it.
+func (f *ForkChoiceStore) runSlotStartsLocked(through uint64) {
+	f.runSlotStartsThroughLocked(through)
+	work := f.takeQueuedWorkLocked()
+	f.mu.Unlock()
+	f.runQueuedWork(work)
+}
+
+// runSlotStartsToStoreSlotLocked takes over the deferred slot starts, runs the slot starts up to the store slot and
+// returns that slot. The slot is read after the drop, so it covers every dropped slot start.
+func (f *ForkChoiceStore) runSlotStartsToStoreSlotLocked() uint64 {
+	f.deferredSlotStarts.drop()
+	slot := f.Slot()
+	f.runSlotStartsThroughLocked(slot)
+	return slot
+}
+
+// runSlotStartsThroughLocked runs the slot-start work of every slot after slotStartsRunThrough up to through, in slot
+// order. Each slot start runs once: ticks can hand over their slots in any order, and head selection runs them too.
+func (f *ForkChoiceStore) runSlotStartsThroughLocked(through uint64) {
+	for ; f.slotStartsRunThrough < through; f.slotStartsRunThrough++ {
+		f.slotStartWorkLocked(f.slotStartsRunThrough + 1)
+	}
+}
+
+func (f *ForkChoiceStore) slotStartWorkLocked(currentSlot uint64) {
+	if f.fastConfirmation != nil {
+		f.applyPendingVotes(currentSlot)
+	}
 	f.headHash = common.Hash{}
 	f.headPayloadStatus = cltypes.PayloadStatusPending
 	f.proposerBoostRoot.Store(common.Hash{})
-	if f.computeSlotsSinceEpochStart(currentSlot) == 0 {
+	epochStart := f.computeSlotsSinceEpochStart(currentSlot) == 0
+	if epochStart {
 		f.promoteUnrealizedCheckpoints(f.computeEpochAtSlot(currentSlot))
+	}
+	if tracker := f.fastConfirmation; tracker != nil {
+		if result := tracker.result.Load(); result != nil && (epochStart || currentSlot == result.reconfirmBySlot+1) {
+			tracker.notifyChanged()
+		}
 	}
 }
 
@@ -101,5 +203,6 @@ func (f *ForkChoiceStore) SetTimeForSpecTest(timeMs uint64) {
 	f.headHash = common.Hash{}
 	f.headPayloadStatus = cltypes.PayloadStatusPending
 	f.proposerBoostRoot.Store(common.Hash{})
+	f.slotStartsRunThrough = f.slotAtTimeMs(timeMs)
 	f.checkpointPromotionEpoch = f.computeEpochAtSlot(f.slotAtTimeMs(timeMs))
 }

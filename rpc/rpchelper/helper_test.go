@@ -182,3 +182,35 @@ func TestResolveExecutedBlockKeepsReaderError(t *testing.T) {
 	var notExecuted *BlockNotExecutedError
 	require.NotErrorAs(t, err, &notExecuted)
 }
+
+func TestCanonicalBlockNumberByHash(t *testing.T) {
+	tx := newExecutedChainTx(t)
+	aboveHeadHash := common.Hash{0x03, 9}
+	require.NoError(t, rawdb.WriteHeaderNumber(tx, aboveHeadHash, 9))
+
+	for _, tc := range []struct {
+		name             string
+		hash             common.Hash
+		number           uint64
+		known, canonical bool
+	}{
+		{"canonical", hashOf(4), 4, true, true},
+		{"unknown", common.Hash{0x04}, 0, false, false},
+		{"another canonical block at its height", sideHash, 2, true, false},
+		{"no canonical block at its height", aboveHeadHash, 9, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			number, known, canonical, err := CanonicalBlockNumberByHash(t.Context(), tc.hash, tx, rawdbBlockReader{})
+			require.NoError(t, err)
+			require.Equal(t, tc.number, number)
+			require.Equal(t, tc.known, known)
+			require.Equal(t, tc.canonical, canonical)
+		})
+	}
+
+	t.Run("reader error", func(t *testing.T) {
+		readerErr := errors.New("canonical hash read failed")
+		_, _, _, err := CanonicalBlockNumberByHash(t.Context(), hashOf(4), tx, failingBlockReader{err: readerErr})
+		require.ErrorIs(t, err, readerErr)
+	})
+}

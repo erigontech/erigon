@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -267,5 +268,67 @@ func TestPublishedBlockJSONLimitRejectsOverflow(t *testing.T) {
 		mutate(h)
 		_, err := h.publishedBlockBodyLimit(clparams.FuluVersion, false)
 		require.Error(t, err)
+	}
+}
+
+func TestPublishedBlockRejectsTrailingJSON(t *testing.T) {
+	h := &ApiHandler{beaconChainCfg: &clparams.MainnetBeaconConfig}
+	body, err := json.Marshal(cltypes.NewDenebSignedBeaconBlock(h.beaconChainCfg, clparams.ElectraVersion))
+	require.NoError(t, err)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blocks", bytes.NewReader(append(body, "{}"...)))
+	req.Header.Set("Content-Type", "application/json")
+	_, err = h.parseRequestBeaconBlock(clparams.ElectraVersion, req)
+	require.Error(t, err)
+}
+
+func TestReadBoundedBodyReturnsTruncationError(t *testing.T) {
+	truncated := io.MultiReader(bytes.NewReader([]byte("{}")), iotest.ErrReader(io.ErrUnexpectedEOF))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blocks", truncated)
+	_, err := readBoundedBody(req, 1<<20)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+type readRecorder struct {
+	r       io.Reader
+	first   []byte
+	largest int
+}
+
+func (f *readRecorder) Read(p []byte) (int, error) {
+	if f.first == nil {
+		f.first = p
+	}
+	f.largest = max(f.largest, len(p))
+	return f.r.Read(p)
+}
+
+func TestReadBoundedBodyChunkSizes(t *testing.T) {
+	small := []byte("{}")
+	oneChunk := make([]byte, 512)
+	large := make([]byte, 4<<20)
+	for _, tc := range []struct {
+		name          string
+		body          []byte
+		contentLength int64
+	}{
+		{"chunked small", small, -1},
+		{"known small", small, int64(len(small))},
+		{"chunked one chunk", oneChunk, -1},
+		{"chunked large", large, -1},
+		{"known large", large, int64(len(large))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &readRecorder{r: bytes.NewReader(tc.body)}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blocks", rec)
+			req.ContentLength = tc.contentLength
+			out, err := readBoundedBody(req, 10<<20)
+			require.NoError(t, err)
+			require.Equal(t, tc.body, out)
+			require.LessOrEqual(t, len(rec.first), 512)
+			require.LessOrEqual(t, rec.largest, 1<<20)
+			if len(tc.body) <= 512 {
+				require.Same(t, &rec.first[0], &out[0], "a small body must be returned without a copy")
+			}
+		})
 	}
 }
