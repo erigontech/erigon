@@ -146,7 +146,9 @@ class ReorgRecoveryTests(unittest.TestCase):
                 height = latest if params[0] == "latest" else int(params[0], 16)
                 result = block_at(node, height) if height <= latest else None
             elif method == "eth_getBlockReceipts":
-                result = receipts_at(node, int(params[0], 16))
+                selector = params[0]
+                height = int(selector, 16) if selector.startswith("0x") else int(selector.rsplit("-", 1)[1])
+                result = receipts_at(node, height)
             elif method == "eth_getProof":
                 result = ACCOUNT_PROOF
             elif method == "eth_getTransactionReceipt":
@@ -234,8 +236,11 @@ class ReorgRecoveryTests(unittest.TestCase):
             "missing transaction": lambda rows: rows[:1],
             "wrong index": lambda rows: [dict(row, transactionIndex="0x0") for row in rows],
         }.items():
-            with self.subTest(name=name), self.assertRaisesRegex(AssertionError, "receipt"):
-                self.run_recovery(rpc_overrides={"eth_getBlockReceipts": change})
+            for block_hash in ("A-28", "B-28"):
+                with self.subTest(name=name, block=block_hash), self.assertRaisesRegex(AssertionError, "receipt"):
+                    self.run_recovery(rpc_overrides={
+                        "eth_getBlockReceipts": lambda rows: change(rows) if rows[0]["blockHash"] == block_hash else rows,
+                    })
 
     def test_recovery_rejects_wrong_receipt_for_discarded_transaction(self):
         for name, fields in {
@@ -274,6 +279,54 @@ class ReorgRecoveryTests(unittest.TestCase):
             with self.subTest(height=height), self.assertRaisesRegex(AssertionError, error):
                 self.run_recovery(remined_height=height,
                                   witness_overrides={"eth_getTransactionReceipt": lambda row: None})
+
+    def test_witness_reorg_during_receipt_check(self):
+        def simulate(*, enters_chain, missing_receipt=False):
+            mined = not enters_chain
+
+            def witness_block(block):
+                if block["hash"] == "A-110" and not mined:
+                    return dict(block, hash="other-110", transactions=[])
+                return block
+
+            def receipt(row):
+                nonlocal mined
+                if row is None:
+                    return None
+                # Replace the tip just after answering the first lookup.
+                result = row if mined and not missing_receipt else None
+                mined = enters_chain
+                return result
+
+            self.run_recovery(remined_height=110, witness_overrides={
+                "eth_getBlockByNumber": witness_block,
+                "eth_getTransactionReceipt": receipt,
+                "eth_getBlockReceipts": lambda rows: [] if not mined and rows[0]["blockHash"] == "A-110" else rows,
+            })
+
+        simulate(enters_chain=True)
+        simulate(enters_chain=False)
+        with self.assertRaisesRegex(AssertionError, "missing receipt for tx-A-110-1"):
+            simulate(enters_chain=True, missing_receipt=True)
+
+    def test_reference_peer_reorg_during_receipt_check(self):
+        rpc = reorg.rpc
+        changed_peer = None
+
+        def change_tip(url, method, *params):
+            nonlocal changed_peer
+            if changed_peer is None and method == "eth_getBlockReceipts" and params[0] in ("A-110", hex(110)):
+                # The peer replaced the shared tip with an empty block after
+                # returning its header. The old hash is no longer canonical.
+                changed_peer = url
+                return None if params[0] == "A-110" else []
+            result = rpc(url, method, *params)
+            if url == changed_peer and method == "eth_getBlockByNumber" and result and result["hash"] == "A-110":
+                return dict(result, hash="other-110", transactions=[])
+            return result
+
+        with patch.object(reorg, "rpc", change_tip):
+            self.run_recovery(remined_height=110)
 
     def test_witness_may_have_a_different_tip_before_restart(self):
         def other_tip(block):

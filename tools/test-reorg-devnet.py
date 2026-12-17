@@ -56,6 +56,14 @@ def same_block(blocks):
     return all(block is not None for block in blocks) and len({block["hash"] for block in blocks}) == 1
 
 
+def check_block_receipts(header, rows):
+    height = header["number"]
+    assert [r["transactionHash"] for r in rows] == header["transactions"], f"receipt transactions differ at {height}"
+    for i, row in enumerate(rows):
+        location = row["blockHash"], row["blockNumber"], row["transactionIndex"]
+        assert location == (header["hash"], height, hex(i)), f"receipt {i} at {height} points to {location}"
+
+
 def verify_account_proofs(state_root, proofs):
     verifier = os.environ.get("REORG_PROOF_VERIFIER")
     command = [verifier] if verifier else ["go", "run", "./tools/verify-reorg-proofs"]
@@ -133,10 +141,7 @@ def run(enclave):
         assert receipts[0], f"no transaction workload at {height}"
         assert all(rows == receipts[0] for rows in receipts), f"receipt disagreement at {height}"
         for header, rows in zip(blocks, receipts, strict=True):
-            assert [r["transactionHash"] for r in rows] == header["transactions"], f"receipt transactions differ at {height}"
-            for i, row in enumerate(rows):
-                location = row["blockHash"], row["blockNumber"], row["transactionIndex"]
-                assert location == (header["hash"], height, hex(i)), f"receipt {i} at {height} points to {location}"
+            check_block_receipts(header, rows)
 
         addresses = {row["from"] for row in receipts[0]}
         addresses.update(row["to"] for row in receipts[0] if row["to"])
@@ -215,12 +220,13 @@ def run(enclave):
         partition([[branch_a_node, 2, 6], [branch_b_node, 4, witness]])
         wait("witness switches from A to B", lambda: block(witness, height)["hash"] == branch_b_hash)
 
-        def witness_serves_b_receipts():
+        def witness_b_receipts():
             rows = rpc(execution[witness-1], "eth_getBlockReceipts", height)
-            return (rows and rows[0]["blockHash"] == branch_b_hash
-                    and rows == rpc(execution[branch_b_node-1], "eth_getBlockReceipts", height))
+            if rows and rows == rpc(execution[branch_b_node-1], "eth_getBlockReceipts", height):
+                return rows
 
-        wait("witness serves B's receipts", witness_serves_b_receipts)
+        receipts_b = wait("witness serves B's receipts", witness_b_receipts)
+        check_block_receipts(branch_b, receipts_b)
         print(json.dumps({"phase": "A_to_B", "height": height, "old": branch_a_hash, "new": branch_b_hash}), flush=True)
 
         for node in (2, 6):
@@ -240,14 +246,11 @@ def run(enclave):
                 restore.callback(validators, node, True)
             retry("clear network partition", lambda: request(disruptoor + "/v1/state/clear", {}, "POST"))
 
-    def check_discarded_transactions(agreed_height):
-        # A transaction can be mined while we query receipts. Only require receipts
-        # for blocks the witness had already reached when the checks started.
-        witness_head = int(retry("witness head", lambda: block(witness))["number"], 16)
+    def find_receipt_mismatch(agreed_height, witness_head):
         missing_receipts = set()
         receipts_by_block = {}
         for tx_hash in branch_b["transactions"]:
-            receipt = retry(f"receipt for {tx_hash}", lambda: rpc(execution[witness-1], "eth_getTransactionReceipt", tx_hash))
+            receipt = rpc(execution[witness-1], "eth_getTransactionReceipt", tx_hash)
             if receipt is None:
                 missing_receipts.add(tx_hash)
                 continue
@@ -255,43 +258,53 @@ def run(enclave):
             assert receipt_hash == tx_hash, f"receipt for {tx_hash} names {receipt_hash}"
             receipts_by_block.setdefault(receipt["blockNumber"], []).append(receipt)
 
-        def reference_receipts(header):
-            number = header["number"]
+        for number, receipts in receipts_by_block.items():
+            canonical = block(witness, number)
             source = branch_a_node
             # Use A as an independent check whenever it has the same block.
             # Near the tip, A may be behind or on a different fork.
             if int(number, 16) > agreed_height:
                 peer = rpc(execution[branch_a_node-1], "eth_getBlockByNumber", number, False)
-                if not same_block([header, peer]):
+                if not same_block([canonical, peer]):
                     source = witness
-            rows = rpc(execution[source-1], "eth_getBlockReceipts", number)
-            return rows and (source, rows)
-
-        for number, receipts in receipts_by_block.items():
-            canonical = retry(f"witness block {number}", lambda: block(witness, number))
-            source, expected = wait(f"block receipts at {number}", lambda: reference_receipts(canonical), timeout=60)
+            # The peer may switch forks between the header and receipt lookups.
+            expected = rpc(execution[source-1], "eth_getBlockReceipts", canonical["hash"])
+            if expected is None:
+                raise RPCUnavailable(f"node {source}: receipts at {number} are not available")
             source_name = "branch A" if source == branch_a_node else "witness"
             transactions = canonical["transactions"]
             for receipt in receipts:
                 tx_hash = receipt["transactionHash"]
-                assert (receipt["blockHash"], number) == (canonical["hash"], canonical["number"]), (
-                    f"stale receipt for {tx_hash}"
-                )
+                if (receipt["blockHash"], number) != (canonical["hash"], canonical["number"]):
+                    return f"stale receipt for {tx_hash}"
                 index = int(receipt["transactionIndex"], 16)
-                assert 0 <= index < len(transactions) and transactions[index] == tx_hash, (
-                    f"receipt for {tx_hash} points to index {index} in block {canonical['hash']}"
-                )
-                assert index < len(expected) and receipt == expected[index], (
-                    f"receipt for {tx_hash} differs from {source_name} block receipts at {number}[{index}]"
-                )
+                if not 0 <= index < len(transactions) or transactions[index] != tx_hash:
+                    return f"receipt for {tx_hash} points to index {index} in block {canonical['hash']}"
+                if index >= len(expected) or receipt != expected[index]:
+                    return f"receipt for {tx_hash} differs from {source_name} block receipts at {number}[{index}]"
 
         if missing_receipts:
-            # A transaction from B can be mined again at a different height.
+            # A transaction from B can be mined again while we query receipts.
+            # Only require receipts through the height reached before the queries.
             for number in range(start + 1, witness_head + 1):
                 source = branch_a_node if number <= agreed_height else witness
-                canonical = retry(f"canonical block {number}", lambda: block(source, hex(number)))
+                canonical = block(source, hex(number))
                 for tx_hash in canonical["transactions"]:
-                    assert tx_hash not in missing_receipts, f"missing receipt for {tx_hash} in canonical block {number}"
+                    if tx_hash in missing_receipts:
+                        return f"missing receipt for {tx_hash} in canonical block {number}"
+
+    def check_discarded_transactions(agreed_height):
+        def check():
+            head = block(witness)
+            mismatch = find_receipt_mismatch(agreed_height, int(head["number"], 16))
+            # The RPCs can span a reorg. Recheck the original height so a
+            # normal extension of the chain doesn't invalidate the comparison.
+            if not same_block([head, block(witness, head["number"])]):
+                return False
+            assert mismatch is None, mismatch
+            return True
+
+        wait("check discarded transactions on a stable witness chain", check, timeout=60)
 
     def check_restored_branch(agreed_height):
         blocks = retry(f"restored block at {height}", lambda: [block(node, height) for node in node_ids])
