@@ -308,6 +308,9 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 			return false
 		}
 		p.pe.reruns[rerunError].Add(1)
+		if stale, blocker, scanned := be.staleReadSet(tv.TxIndex, result.TxIn); stale && scanned && blocker >= 0 {
+			return pt.rerunAfter(blocker)
+		}
 		return pt.rerunAfterPredecessor()
 	}
 	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)

@@ -539,3 +539,21 @@ func TestPoolLatchedSignalKeepsHighestNamedTarget(t *testing.T) {
 		}
 	}
 }
+
+// A run that failed after a stale read re-runs when the writer of that read validates, like a stale
+// run that succeeded: waiting for tx-1 to commit serializes it behind independent writers.
+func TestPoolErroredStaleRunWaitsForItsWriter(t *testing.T) {
+	pe, be := newPoolUnit(t, 4)
+	be.blockState = state.NewBlockState(nil)
+	pt := newPoolUnitTask(be, 3)
+	pt.tv.Incarnation = 1
+	addr := accounts.InternAddress(common.HexToAddress("0xaa"))
+	reads := state.ReadSet{}
+	reads.SetHeader(addr, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
+	be.blockState.FlushWrites(newWS().bal(addr, state.Version{TxIndex: 1}, *uint256.NewInt(5)).build(), false)
+	res := &exec.TxResult{Err: errors.New("insufficient funds"), Dep: -1, TxIn: reads}
+
+	require.False(t, pt.afterRun(pe.pool, res, false), "the task must wait for its writer")
+	require.Equal(t, []*poolTask{pt}, be.wakeValidated[1])
+	require.Empty(t, be.wakeAt, "a stale read names its writer, so the re-run must not wait for tx-1")
+}
