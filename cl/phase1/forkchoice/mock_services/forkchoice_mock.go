@@ -82,6 +82,7 @@ type ForkChoiceStorageMock struct {
 	JustifiedSlotVal             uint64
 	ProposerBoostRootVal         common.Hash
 	SlotVal                      uint64
+	AttesterSlashingOversizedFn  func(*cltypes.AttesterSlashing, uint64) bool
 	TimeVal                      uint64
 
 	ParticipationVal map[uint64]*solid.ParticipationBitList
@@ -518,6 +519,22 @@ func (f *ForkChoiceStorageMock) OnAttestation(
 ) error {
 	f.Pool.AttestationsPool.Insert(attestation.Signature, attestation)
 	return nil
+}
+
+func (f *ForkChoiceStorageMock) AttesterSlashingOversized(attesterSlashing *cltypes.AttesterSlashing, slot uint64) bool {
+	return f.AttesterSlashingOversizedFn != nil && f.AttesterSlashingOversizedFn(attesterSlashing, slot)
+}
+
+func (f *ForkChoiceStorageMock) BlockAttesterSlashingsOversized(block *cltypes.BeaconBlock) bool {
+	if block == nil || block.Body == nil || block.Body.AttesterSlashings == nil {
+		return false
+	}
+	for i := range block.Body.AttesterSlashings.Len() {
+		if f.AttesterSlashingOversized(block.Body.AttesterSlashings.Get(i), block.Slot) {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *ForkChoiceStorageMock) OnAttesterSlashing(
