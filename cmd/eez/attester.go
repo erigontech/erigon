@@ -20,10 +20,13 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/urfave/cli/v3"
 
@@ -36,6 +39,8 @@ import (
 	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/l1"
+	eezrpc "github.com/erigontech/erigon/eez/rpc"
+	"github.com/erigontech/erigon/rpc"
 )
 
 var attesterFlags = slices.Concat([]cli.Flag{
@@ -65,6 +70,7 @@ var attesterFlags = slices.Concat([]cli.Flag{
 	&cli.StringFlag{Name: "tls.cert", Usage: "PEM certificate the prover serves; required with --tls.key and --tls.cacert to listen beyond loopback"},
 	&cli.StringFlag{Name: "tls.key", Usage: "PEM private key of --tls.cert"},
 	&cli.StringFlag{Name: "tls.cacert", Usage: "PEM file of the authorities signing the clients' certificates, which the prover requires of every client and trusts with its availability"},
+	&cli.StringFlag{Name: "rpc", Usage: "host:port of the JSON-RPC server, over HTTP and WebSocket, serving eez_attesterStatus and the eez event stream; none when empty"},
 }, utils.MetricFlags)
 
 // runAttester serves prove.v1.Prover/ProveStream for the configured rollup
@@ -75,6 +81,10 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 	// After the first signal, a second one kills the process.
 	context.AfterFunc(ctx, stop)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
+	var events *eezrpc.Events
+	if cmd.String("rpc") != "" {
+		events = eezrpc.TapEvents(log.Root())
+	}
 	cfg, err := attesterConfig(cmd)
 	if err != nil {
 		return err
@@ -96,11 +106,47 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 	if cmd.Bool(utils.MetricsEnabledFlag.Name) {
 		metrics.Setup(net.JoinHostPort(cmd.String(utils.MetricsHTTPFlag.Name), fmt.Sprint(cmd.Uint(utils.MetricsPortFlag.Name))), cfg.Logger)
 	}
+	if events != nil {
+		api := eezrpc.NewAPI()
+		api.AttachAttester(svc)
+		api.AttachEvents(events)
+		if err := serveRPC(ctx, cmd.String("rpc"), api, cfg.Logger); err != nil {
+			return err
+		}
+	}
 	lis, err := endpoint.Listen(ctx)
 	if err != nil {
 		return err
 	}
 	return endpoint.Serve(ctx, svc, lis)
+}
+
+// serveRPC serves api over HTTP and WebSocket at addr until ctx ends.
+func serveRPC(ctx context.Context, addr string, api *eezrpc.API, logger log.Logger) error {
+	srv := rpc.NewServer(1, false, false, false, logger, 0)
+	if err := srv.RegisterAPI(api.API()); err != nil {
+		return err
+	}
+	lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+	if err != nil {
+		srv.Stop()
+		return fmt.Errorf("--rpc: %w", err)
+	}
+	ws := srv.WebsocketHandler(nil, nil, false, logger)
+	hs := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			ws.ServeHTTP(w, r)
+			return
+		}
+		srv.ServeHTTP(w, r)
+	})}
+	go func() { _ = hs.Serve(lis) }()
+	context.AfterFunc(ctx, func() {
+		_ = hs.Close()
+		srv.Stop()
+	})
+	logger.Info("[eez] attester JSON-RPC listening", "addr", lis.Addr())
+	return nil
 }
 
 func attesterEndpoint(cmd *cli.Command) attester.EndpointConfig {
