@@ -30,7 +30,7 @@ const (
 )
 
 // benchAggregate returns the i-th validated aggregate: committees get distinct keys and the aggregates of one key
-// carry distinct single bits, so none covers another and every key keeps benchAggregatesPerSlot/benchCommittees entries.
+// carry distinct single bits, so none covers another: keys 0-59 keep 11 entries and keys 60-63 keep 10.
 func benchAggregate(i int) (aggregateCoverageKey, []byte) {
 	var key aggregateCoverageKey
 	binary.BigEndian.PutUint64(key.dataRoot[:], uint64(i%benchCommittees))

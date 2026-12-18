@@ -43,17 +43,11 @@ func newTestSeenAggregators() *seenAggregators {
 	return newSeenAggregators(validatorVoteEpochs(&clparams.MainnetBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}))
 }
 
-func (s *seenAggregators) seed(key seenAggregateIndex, root common.Hash) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if bucket := s.bucketLocked(key.epoch); bucket != nil {
-		if _, ok := bucket.aggregators[key.index]; !ok {
-			bucket.aggregators[key.index] = root
-		}
-	}
-}
-
 func singleBit(length, i int) []byte { return bitlistOf(length, i).Bytes() }
+
+func (s *seenAggregators) admitRoot(key seenAggregateIndex, root common.Hash) error {
+	return s.admit(key, root, aggregateCoverageKey{}, singleBit(8, 0), true)
+}
 
 func TestSeenAggregatorsKeepOnlyMaximalCoverage(t *testing.T) {
 	s := newTestSeenAggregators()
@@ -89,6 +83,10 @@ func TestSeenAggregatorsImmediateCoveredAdmissionKeepsSingleEntry(t *testing.T) 
 	require.NoError(t, s.admit(seenAggregateIndex{epoch: 5, index: 1}, common.Hash{}, key, bitlistOf(8, 0, 1, 2).Bytes(), false))
 	require.NoError(t, s.admit(seenAggregateIndex{epoch: 5, index: 2}, common.Hash{9}, key, bitlistOf(8, 0).Bytes(), true))
 	require.Equal(t, 1, coverageEntries(s, 5))
+	for _, bit := range []int{0, 1, 2} {
+		require.True(t, s.covered(5, key, singleBit(8, bit)))
+	}
+	require.True(t, s.covered(5, key, bitlistOf(8, 0, 1, 2).Bytes()))
 	_, seen := s.peek(seenAggregateIndex{epoch: 5, index: 2})
 	require.True(t, seen)
 }
@@ -156,6 +154,6 @@ func TestSeenAggregatorsImmediateAdmissionIgnoresCoverageButRecords(t *testing.T
 	require.True(t, ok)
 	require.Equal(t, root, recorded)
 
-	err := s.admit(seenAggregateIndex{epoch: 5, index: 2}, root, key, singleBit(8, 1), true)
+	err := s.admit(seenAggregateIndex{epoch: 5, index: 2}, root, key, singleBit(8, 0), true)
 	require.ErrorIs(t, err, ErrAggregatorAlreadySeen)
 }

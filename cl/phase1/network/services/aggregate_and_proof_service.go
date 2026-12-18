@@ -75,11 +75,11 @@ type seenInEpoch struct {
 	coverage    map[aggregateCoverageKey][][]byte
 }
 
-// seenAggregators records, per target epoch, the root of the first valid aggregate of each aggregator and the maximal
-// validated aggregation bitlists per aggregateCoverageKey. It keeps the newest epochs that the gossip slot window can
-// admit; an aggregate for an older epoch is never the first one. Entries are added only by admit, for aggregates whose
-// signatures verified, so an epoch holds at most one aggregate per aggregator and its size is bounded by the number of
-// valid aggregators.
+// seenAggregators records, per target epoch, the first valid aggregate of each aggregator (its signed root for an
+// immediate submission, a zero hash for a gossip one) and the maximal validated aggregation bitlists per
+// aggregateCoverageKey. It keeps the newest epochs that the gossip slot window can admit; an aggregate for an older
+// epoch is never the first one. Entries are added only by admit, for aggregates whose signatures verified, so an epoch
+// holds at most one aggregate per aggregator and its size is bounded by the number of valid aggregators.
 type seenAggregators struct {
 	mu       sync.RWMutex
 	byEpoch  map[uint64]*seenInEpoch
