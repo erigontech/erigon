@@ -59,14 +59,14 @@ func TestNewNamedDomainConcurrentSameName(t *testing.T) {
 	close(release)
 	<-done
 	require.NoError(t, err)
-	defer removeTestDomain(second)
+	t.Cleanup(func() { removeTestDomain(second) })
 	require.NoError(t, firstErr)
 	require.Same(t, second, first)
 	require.Same(t, second, second.Id().Domain())
 }
 
 func TestNewNamedDomainShortNames(t *testing.T) {
-	for _, name := range []string{"", "\x01", "\x08abc"} {
+	for _, name := range []string{"", "\x00", "\x01", "\x01a", "\x01ab", "\x08abc", "\x08abcdefgh", "\x09abc"} {
 		d, err := NewNamedDomain[int](name)
 		require.NoError(t, err)
 		t.Cleanup(func() { removeTestDomain(d) })
@@ -75,4 +75,17 @@ func TestNewNamedDomainShortNames(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, name, string(text))
 	}
+}
+
+func TestNewNamedDomainDistinctFromNumeric(t *testing.T) {
+	numeric, err := NewDomain[int]()
+	require.NoError(t, err)
+	t.Cleanup(func() { removeTestDomain(numeric) })
+
+	named, err := NewNamedDomain[int](string(numeric.Id().asBytes()))
+	require.NoError(t, err)
+	t.Cleanup(func() { removeTestDomain(named) })
+	require.NotEqual(t, numeric.Id(), named.Id())
+	require.Same(t, numeric, numeric.Id().Domain())
+	require.Same(t, named, named.Id().Domain())
 }
