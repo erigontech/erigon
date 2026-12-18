@@ -414,9 +414,9 @@ func (s *ValidatorSafeContract) epochSet(firstInEpoch bool, num uint64, setProof
 		if num == 0 {
 			return *NewSimpleList([]common.Address{proof.Header.Coinbase}), proof.Header.ParentHash, nil
 		}
-		l, ok := s.getListSyscall(call)
-		if !ok {
-			panic(1)
+		l, err := s.getListSyscall(call)
+		if err != nil {
+			return SimpleList{}, common.Hash{}, err
 		}
 
 		//fmt.Printf("aaaa: %x,%x\n", common.HexToAddress("0xe8ddc5c7a2d2f0d7a9798459c0104fdf5e987aca"), params.SokolGenesisHash)
@@ -522,21 +522,21 @@ func (s *ValidatorSafeContract) getList(caller rules.Call) (*SimpleList, bool) {
 	return NewSimpleList(out0), true
 }
 
-func (s *ValidatorSafeContract) getListSyscall(caller rules.SystemCall) (*SimpleList, bool) {
+func (s *ValidatorSafeContract) getListSyscall(caller rules.SystemCall) (*SimpleList, error) {
 	packed, err := s.abi.Pack("getValidators")
 	if err != nil {
 		panic(err)
 	}
 	out, err := caller(accounts.InternAddress(s.contractAddress), packed)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("validator set contract: %w", err)
 	}
 	res, err := s.abi.Unpack("getValidators", out)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("validator set contract: %w", err)
 	}
 	out0 := *abi.ConvertType(res[0], new([]common.Address)).(*[]common.Address)
-	return NewSimpleList(out0), true
+	return NewSimpleList(out0), nil
 }
 
 func (s *ValidatorSafeContract) genesisEpochData(header *types.Header, call rules.SystemCall) ([]byte, error) {

@@ -53,6 +53,7 @@ import (
 	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/merkle_tree"
+	"github.com/erigontech/erigon/cl/monitor"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -1356,6 +1357,8 @@ func (a *ApiHandler) produceBlock(
 			if localErr != nil {
 				return nil, localErr
 			}
+		} else if stateVersion.AfterOrEqual(clparams.BellatrixVersion) {
+			observeLocalWithoutBid(builderErr)
 		}
 
 		block.BeaconBody = beaconBody
@@ -1399,7 +1402,48 @@ func (a *ApiHandler) produceBlock(
 			SetExecutionRequests(builderHeader.Data.Message.ExecutionRequests)
 		block.ExecutionValue = builderValue
 	}
+	observePayloadSelection(useLocalExec, localErr, localExecValue, builderValue)
 	return block, nil
+}
+
+// Keep lookup failures distinct from rejected bids without changing the logged error.
+type builderLookupError struct{ error }
+
+func (e builderLookupError) Unwrap() error { return e.error }
+
+func observeLocalWithoutBid(err error) {
+	_, lookupFailed := errors.AsType[builderLookupError](err)
+	switch {
+	case errors.Is(err, errBuilderNotEnabled):
+		monitor.LocalBuilderDisabled.Inc()
+	case errors.Is(err, builder.ErrNoContent):
+		monitor.LocalNoBid.Inc()
+	case lookupFailed:
+		monitor.LocalBuilderError.Inc()
+	default:
+		monitor.LocalInvalidBid.Inc()
+	}
+}
+
+func observePayloadSelection(useLocalExec bool, localErr error, localValue, builderValue *big.Int) {
+	if localErr != nil {
+		monitor.BuilderLocalUnavailable.Inc()
+		return
+	}
+	// The boost factor only explains the choice when it changed the winner.
+	cmp := localValue.Cmp(builderValue)
+	switch {
+	case useLocalExec && cmp < 0:
+		monitor.LocalByBoost.Inc()
+	case useLocalExec && cmp == 0:
+		monitor.LocalTie.Inc()
+	case useLocalExec:
+		monitor.LocalHigherValue.Inc()
+	case cmp >= 0:
+		monitor.BuilderByBoost.Inc()
+	default:
+		monitor.BuilderHigherValue.Inc()
+	}
 }
 
 func shouldRequestBuilderHeader(stateVersion clparams.StateVersion) bool {
@@ -1754,17 +1798,17 @@ func (a *ApiHandler) getBuilderPayload(
 
 	proposerIndex, err := baseState.GetBeaconProposerIndexForSlot(targetSlot)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, builderLookupError{err}
 	}
 	// pub key of the proposer
 	pubKey, err := baseState.ValidatorPublicKey(int(proposerIndex))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, builderLookupError{err}
 	}
 	parentHash := baseState.LatestExecutionPayloadHeader().BlockHash
 	header, err := a.builderClient.GetHeader(ctx, int64(targetSlot), parentHash, pubKey)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, builderLookupError{err}
 	} else if header == nil {
 		return nil, nil, errors.New("no error but nil header")
 	}
@@ -1815,11 +1859,11 @@ func (a *ApiHandler) getBuilderPayload(
 		// Withdrawals are fixed by the beacon state; the relay cannot choose a different list.
 		expected, err := state.GetExpectedWithdrawals(baseState, targetEpoch)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, builderLookupError{err}
 		}
 		expectedRoot, err := merkle_tree.ListObjectSSZRoot(expected.Withdrawals, a.beaconChainCfg.MaxWithdrawalsPerPayload)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, builderLookupError{err}
 		}
 		if message.Header.WithdrawalsRoot != expectedRoot {
 			return nil, nil, fmt.Errorf("builder payload withdrawals root %s does not match expected %s", message.Header.WithdrawalsRoot, common.Hash(expectedRoot))
@@ -2812,8 +2856,10 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 	// submit and unblind the signedBlindedBlock
 	blockPayload, blobsBundle, executionRequests, err := a.builderClient.SubmitBlindedBlocks(r.Context(), signedBlindedBlock)
 	if err != nil {
+		monitor.BlindedSubmissionError.Inc()
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
+	monitor.BlindedSubmissionSuccess.Inc()
 
 	if signedBlindedBlock.Version().AfterOrEqual(clparams.FuluVersion) {
 		log.Info("Successfully submitted blinded block", "block_num", signedBlindedBlock.Block.Body.ExecutionPayload.BlockNumber, "api_version", apiVersion)

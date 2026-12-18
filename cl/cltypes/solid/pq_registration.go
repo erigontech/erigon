@@ -164,9 +164,13 @@ func (p *BuilderPQRegistration) Static() bool {
 }
 
 func NewValidatorPQRegistrationList(limit uint64) *ListSSZ[*ValidatorPQRegistration] {
-	return NewStaticProgressiveListSSZWithDecodeLimit[*ValidatorPQRegistration](int(limit), SizeValidatorPQRegistration)
+	list := NewStaticProgressiveListSSZWithDecodeLimit[*ValidatorPQRegistration](int(limit), SizeValidatorPQRegistration)
+	list.cacheElementRoots = true
+	return list
 }
 
 func NewBuilderPQRegistrationList(limit uint64) *ListSSZ[*BuilderPQRegistration] {
-	return NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistration](int(limit), SizeBuilderPQRegistration)
+	list := NewStaticProgressiveListSSZWithDecodeLimit[*BuilderPQRegistration](int(limit), SizeBuilderPQRegistration)
+	list.cacheElementRoots = true
+	return list
 }
