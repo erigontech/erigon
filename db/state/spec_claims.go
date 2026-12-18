@@ -51,6 +51,7 @@ var _ = traced.Coordinates_Constituent
 var _ = traced.Coordinates_Declared
 var _ = traced.Coordinates_Held
 var _ = traced.Coordinates_Span
+var _ = traced.Coordinates_a_ceiling_is_not_a_coverage_claim
 var _ = traced.Coordinates_a_mid_step_end_is_strictly_inside_its_step
 var _ = traced.Coordinates_a_mid_step_end_straddles_its_step
 var _ = traced.Coordinates_a_range_exits_type_complete
@@ -76,6 +77,7 @@ var _ = traced.Coordinates_lastFullyCovered
 var _ = traced.Coordinates_lastTxNum
 var _ = traced.Coordinates_lastTxNum_is_before_next_first
 var _ = traced.Coordinates_modes_c_and_d_cut_coverage_into_a_step
+var _ = traced.Coordinates_reachOf
 var _ = traced.Coordinates_retrieved
 var _ = traced.Coordinates_spansOverlap
 var _ = traced.Coordinates_stepOf
@@ -120,6 +122,9 @@ var _ = (*Aggregator).DisableDomain
 // Retention.a_rewind_lowers_the_answer, Retention.a_served_span_is_not_in_the_read_listing, Retention.a_wider_window_lowers_the_answer, Retention.an_unbounded_answer_clears_the_record, Retention.applyFrontier, Retention.holding_is_not_reading, Retention.mayAdmit, Retention.the_record_does_not_follow_the_answer_down
 var _ = (*Aggregator).SetReadFrontier
 
+// Coordinates.a_ceiling_is_not_a_coverage_claim
+var _ = (*Aggregator).dirtyFilesEndTxNumMinimax
+
 // Retention.a_rewind_lowers_the_answer, Retention.a_wider_window_lowers_the_answer, Retention.an_unbounded_answer_clears_the_record, Retention.applyFrontier, Retention.the_record_does_not_follow_the_answer_down
 var _ = (*Aggregator).loadReadFrontiers
 
@@ -131,6 +136,9 @@ var _ = (*CursorItem).advanceDB
 
 // Coordinates.a_mid_step_end_straddles_its_step, Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, Coordinates.coverageOf
 var _ = (*CursorItem).setDBRow
+
+// Coordinates.reachOf
+var _ = (*DirtyFiles).EndTxNumMax
 
 // Coordinates.Span, Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start, Coordinates.endsInsideStep, Coordinates.spansOverlap, Coordinates.tail, Coordinates.the_frontier_test_does_not_look_at_where_a_span_begins
 var _ = (*DirtyFiles).V4FrontierEndTxNForStep

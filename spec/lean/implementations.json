@@ -754,6 +754,18 @@
   },
   {
     "file": "db/state/aggregator.go",
+    "decl": "Aggregator.dirtyFilesEndTxNumMinimax",
+    "rules": [
+      "Coordinates.a_ceiling_is_not_a_coverage_claim"
+    ],
+    "hash": "2fb26c05f365fadc",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.a_ceiling_is_not_a_coverage_claim"
+    ]
+  },
+  {
+    "file": "db/state/aggregator.go",
     "decl": "Aggregator.loadReadFrontiers",
     "rules": [
       "Retention.a_rewind_lowers_the_answer",
@@ -807,6 +819,18 @@
     ],
     "hash": "0ad4c3436291939d",
     "evidence": "exercised"
+  },
+  {
+    "file": "db/state/dirty_files.go",
+    "decl": "DirtyFiles.EndTxNumMax",
+    "rules": [
+      "Coordinates.reachOf"
+    ],
+    "hash": "c86f9d33c6ac3c2a",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.reachOf"
+    ]
   },
   {
     "file": "db/state/dirty_files.go",
@@ -875,7 +899,7 @@
       "Availability.a_gap_is_named_by_the_absent_range",
       "Availability.gapAfter"
     ],
-    "hash": "67706335ff080ef0",
+    "hash": "445059ff6f1c2153",
     "evidence": "exercised"
   },
   {

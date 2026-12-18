@@ -195,14 +195,23 @@ is the right one: a list that cannot answer above a point must not let the
 aggregate cap stand above it.
 
 So the lowering has a different cause than the in-flight range. Before its first
-file arrives, an enabled list holds none, and `dirtyFilesEndTxNumMinimax` exempts
-a list with no files from the ceiling — "end == 0 means the entity has no files,
-it does not lower the ceiling". A list that holds nothing and a list that holds
-one unreadable file answer exactly the same: nothing. One is exempt and the other
-clamps, so the frontier standing before the arrival was an over-claim and the
-arrival is what corrects it. That is `presence_does_not_bound_a_range` again, in
-a second place: the ceiling is derived from whether files are **present** rather
-than from what the list can **cover**.
+file arrives an enabled list holds none, and `dirtyFilesEndTxNumMinimax` passes
+over a list with no files. A list that holds nothing and a list that holds one
+unreadable file answer a reader exactly the same — nothing — yet their **reach**
+differs, so the ceiling moves on the first arrival while coverage stays where it
+was. `a_ceiling_is_not_a_coverage_claim` states that, and it is why the two
+derivations cannot be folded into one: a ceiling bounds the files a view
+considers, coverage is then derived per list underneath it. Making a list that
+holds nothing clamp instead would have every other list read as empty for as long
+as one enabled list is unpopulated, which is a partly populated set answering
+nothing at all. Stopping at an unreadable span's start is the other half, and
+keeps a list from claiming what it cannot answer.
+
+A frontier combining the two is therefore not monotone across a list's first
+arrival, and the non-monotone step is a correction rather than a fault: the
+reader's job is to drop what it holds above the new end. This is not
+`presence_does_not_bound_a_range` — the ceiling bounds no range, only the
+candidates — which leaves `Producible` as that rule's one live instance.
 
 What is not modelled at all is **entry**. `statecfg.Accessors` declares what a
 type's range must carry and `visibilityRefusal` consults it, but no per-range

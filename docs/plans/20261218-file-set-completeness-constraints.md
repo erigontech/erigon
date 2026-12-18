@@ -185,20 +185,27 @@ directly — on a node whose only history above the frontier is the file that ju
 landed, every read until the build finishes would answer as if the chain had
 none.
 
-**The real cause, and the consolidation it asks for.** Before its first file
-arrives an enabled list holds none, and `dirtyFilesEndTxNumMinimax` exempts a
-list with no files from the ceiling. A list holding nothing and a list holding
-one unreadable file answer the same — nothing — yet one is exempt and the other
-clamps. The frontier standing before the arrival was the over-claim; the arrival
-only corrects it. This is `Coordinates.presence_does_not_bound_a_range` in a
-second place, alongside `Producible`: **the ceiling is derived from whether files
-are present rather than from what the list can cover.**
+**The real cause, measured.** Before its first file arrives an enabled list holds
+none, and `dirtyFilesEndTxNumMinimax` passes over a list with no files. A list
+holding nothing and a list holding one unreadable file answer a reader the same —
+nothing — yet their reach differs, so the ceiling moves on the arrival while
+coverage stays put.
 
-Two derivations answer one question and disagree, so the fix is to have one:
-`dirtyFilesEndTxNumMinimax` (dirty side, presence) and `buildVisible`'s
-`lower`/`lowerRetired`/`lowerToFirstFile` (visible side, coverage). Folding them
-onto a single "what does this list cover, and why does it stop" is the work, and
-it carries `presence_does_not_bound_a_range` with it.
+An earlier reading of this called the exemption the defect and the two
+derivations one question answered twice, to be folded onto "what does this list
+cover, and why does it stop". **That is wrong, and removing the exemption shows
+it:** the ceiling collapses to zero wherever one enabled list is unpopulated, and
+the whole visibility contract reads as an empty node. The exemption is what lets
+a partly populated set be read at all.
+
+The two answer separate questions: a ceiling bounds the files a view considers,
+and coverage is derived per list underneath it. So the ceiling bounds no range
+and this is **not** a second instance of
+`Coordinates.presence_does_not_bound_a_range`, which leaves `Producible` as that
+rule's one live instance. `Coordinates.a_ceiling_is_not_a_coverage_claim` records
+the separation, and with it the frontier is not monotone across a list's first
+arrival — which is why the landed fix reports the lowering rather than forbidding
+it, and is the design rather than a stopgap.
 
 **Still owed.** `Coordinates.Retrieval` and `Coordinates.entered` remain
 unclaimed: no per-range record says the whole constituent set was asked for, so

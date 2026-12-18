@@ -134,6 +134,7 @@ func (df *DirtyFiles) EnableReadAhead() {
 	df.Scan(func(f *FilesItem) bool { f.EnableReadAhead(); return true })
 }
 
+// spec:Coordinates.reachOf
 func (df *DirtyFiles) EndTxNumMax() uint64 {
 	if max, ok := df.Max(); ok {
 		return max.endTxNum
@@ -1261,10 +1262,9 @@ func (s stagedAccessors) Discard() { discardStagedAccessors(s...) }
 // one here would name a list with nothing wrong with it.
 func gapReport(files *DirtyFiles, l statecfg.Accessors, checker func(startTxNum, endTxNum uint64) bool, toTxNum uint64, visible visibleFiles) string {
 	from := contiguousEnd(visible)
-	var filesEnd uint64
+	filesEnd := files.EndTxNumMax()
 	refused := make([]string, 0, files.Len())
 	files.Scan(func(item *FilesItem) bool {
-		filesEnd = max(filesEnd, item.endTxNum)
 		if item.endTxNum <= from || item.endTxNum > toTxNum {
 			return true
 		}

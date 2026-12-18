@@ -1419,6 +1419,24 @@ var StateAggregatorSetReadFrontier = Translation{
 	},
 }
 
+// StateAggregatorDirtyFilesEndTxNumMinimax is the recorded translation of
+// one rule into db/state/aggregator.go,
+// Aggregator.dirtyFilesEndTxNumMinimax.
+//
+// Rules carried:
+//   - Coordinates.a_ceiling_is_not_a_coverage_claim, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 2fb26c05f365fadc; a test runs it.
+var StateAggregatorDirtyFilesEndTxNumMinimax = Translation{
+	File:     "db/state/aggregator.go",
+	Decl:     "Aggregator.dirtyFilesEndTxNumMinimax",
+	Hash:     "2fb26c05f365fadc",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_ceiling_is_not_a_coverage_claim,
+	},
+}
+
 // StateAggregatorLoadReadFrontiers is the recorded translation of 5 rules
 // into db/state/aggregator.go, Aggregator.loadReadFrontiers.
 //
@@ -1518,6 +1536,25 @@ var StateLastFullyCoveredStep = Translation{
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_lastFullyCovered,
+	},
+}
+
+// StateDirtyFilesEndTxNumMax is the recorded translation of one rule into
+// db/state/dirty_files.go, DirtyFiles.EndTxNumMax.
+//
+// Rules carried:
+//   - Coordinates.reachOf, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/state.DirtyFiles.EndTxNumMax].
+//
+// Code hash c86f9d33c6ac3c2a; a test runs it.
+var StateDirtyFilesEndTxNumMax = Translation{
+	File:     "db/state/dirty_files.go",
+	Decl:     "DirtyFiles.EndTxNumMax",
+	Hash:     "c86f9d33c6ac3c2a",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_reachOf,
 	},
 }
 
@@ -1623,11 +1660,11 @@ var StateCheckForVisibility = Translation{
 //   - Availability.a_gap_is_named_by_the_absent_range, in spec/lean/Archival/Availability.lean
 //   - Availability.gapAfter, in spec/lean/Archival/Availability.lean
 //
-// Code hash 67706335ff080ef0; a test runs it.
+// Code hash 445059ff6f1c2153; a test runs it.
 var StateGapReport = Translation{
 	File:     "db/state/dirty_files.go",
 	Decl:     "gapReport",
-	Hash:     "67706335ff080ef0",
+	Hash:     "445059ff6f1c2153",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Availability_a_contiguous_listing_names_no_gap,

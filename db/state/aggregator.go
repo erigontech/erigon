@@ -2508,11 +2508,14 @@ func (a *Aggregator) FirstTxNumOfStep(step kv.Step) uint64 { // could have some 
 	return firstTxNumOfStep(step, a.StepSize())
 }
 
+// spec:Coordinates.a_ceiling_is_not_a_coverage_claim
+//
 // dirtyFilesEndTxNumMinimax is the ceiling shared by all visible files: no entity is visible
-// past a range another one misses. Left out: entities with no files at all (a fresh node, or
-// optional indexes never downloaded, would otherwise see nothing) and unaligned ones.
+// past a range another one misses. It bounds the files a view considers and claims no coverage
+// there; each list's coverage is derived under it. Left out: entities with no files at all,
+// which claim no span and would otherwise clamp every other list to zero (a fresh node, or
+// optional indexes never downloaded, would see nothing), and unaligned ones.
 func (a *Aggregator) dirtyFilesEndTxNumMinimax() uint64 {
-	// end == 0 means "entity has no files", it does not lower the ceiling
 	_min := func(ceiling, end uint64) uint64 {
 		if end == 0 {
 			return ceiling

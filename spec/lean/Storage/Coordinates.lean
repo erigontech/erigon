@@ -543,6 +543,27 @@ theorem a_range_exits_type_complete
   intro c hc
   exact hexit c (List.mem_of_elem_eq_true (hentered c hc))
 
+/-- The reach a list lends a ceiling: its highest end, zero when it holds
+    nothing. Presence, as `DirtyFiles.EndTxNumMax` takes it. -/
+def reachOf (fs : List Span) : Coverage := fs.foldl (fun acc f => max acc f.endTxNum) 0
+
+/-- **A ceiling bounds the candidates, not the coverage.** A list holding nothing
+    and a list holding one unreadable span answer a reader alike - nothing - yet
+    their reach differs, so a ceiling taken from reach moves on the first arrival
+    while coverage stays where it was. The two are separate questions and do not
+    fold into one: exempting a list that holds nothing is what lets a partly
+    populated set be read at all, and stopping at an unreadable span's start is
+    what keeps a list from claiming what it cannot answer. A frontier combining
+    them is therefore not monotone across a list's first arrival, so such a
+    lowering is a correction to report, not a fault to forbid. -/
+theorem a_ceiling_is_not_a_coverage_claim
+    (d : Declared) (g : Span) (heldG : Held) (hbad : complete d heldG = false) :
+    visible d [] = visible d [(g, heldG)] ∧ reachOf [] < reachOf [g] := by
+  have hpos : 0 < g.endTxNum := Nat.lt_of_le_of_lt (Nat.zero_le _) g.wf
+  refine ⟨?_, ?_⟩
+  · simp [visible, hbad]
+  · simp [reachOf, hpos]
+
 /-- How far a namespace's files reach. -/
 abbrev Reach := Coverage
 
