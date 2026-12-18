@@ -659,16 +659,21 @@ func TestRootRevertRegionSpan(t *testing.T) {
 
 // TestRevertRegionBelowItsLevel materializes revert regions that cover calls
 // two or more levels below their start; tables the materializer accepts
-// must verify.
+// must verify, and a calling chain's rolling hash that fits neither reading
+// of a span must not.
 func TestRevertRegionBelowItsLevel(t *testing.T) {
-	t.Skip("the verifier rolls back at markers below a region's level; the materializer does not")
 	r := matRollup
 	for name, tc := range map[string]struct {
-		origin uint64
-		calls  []da.SemanticAction
+		origin, regions uint64
+		calls           []da.SemanticAction
 	}{
-		"failed call with descendants": {l1, []da.SemanticAction{act(0, -1, l1, r), withSpans(failed(act(1, 0, r, l1)), 3), act(2, 1, l1, r), act(3, 2, r, l1)}},
-		"ping-pong at an L2 root":      {r, []da.SemanticAction{withSpans(act(0, -1, r, l1), 3), act(1, 0, l1, r), act(2, 1, r, l1)}},
+		"failed call with descendants": {l1, r, []da.SemanticAction{act(0, -1, l1, r), withSpans(failed(act(1, 0, r, l1)), 3), act(2, 1, l1, r), act(3, 2, r, l1)}},
+		"ping-pong at an L2 root":      {r, r, []da.SemanticAction{withSpans(act(0, -1, r, l1), 3), act(1, 0, l1, r), act(2, 1, r, l1)}},
+		// Same L1 tables as the ping-pong: the inner region's span absorbs the
+		// outer one's below its level.
+		"inner region closing a covered array": {r, r, []da.SemanticAction{withSpans(act(0, -1, r, l1), 3), act(1, 0, l1, r), withSpans(act(2, 1, r, l1), 1)}},
+		"inner region then a covered call":     {r, r, []da.SemanticAction{withSpans(act(0, -1, r, l1), 4), act(1, 0, l1, r), withSpans(act(2, 1, r, l1), 1), act(3, 1, r, l1)}},
+		"region on L1 below a callback":        {l1, l1, []da.SemanticAction{act(0, -1, l1, r), act(1, 0, r, l1), withSpans(act(2, 1, l1, r), 4), act(3, 2, r, l1), act(4, 3, l1, r), act(5, 1, l1, r)}},
 	} {
 		for _, version := range []byte{da.SpanVersionV0, da.SpanVersionV1} {
 			t.Run(name+"/v"+string('0'+version), func(t *testing.T) {
@@ -676,12 +681,21 @@ func TestRevertRegionBelowItsLevel(t *testing.T) {
 				require.NoError(t, err)
 				host, source := batches[l1], batches[r]
 				settle(t, host)
-				if tc.origin == r {
-					_, err = outboundFacts(host, source)
-				} else {
-					_, err = VerifyInbound(&host.entries[0], &source.entries[0], r)
+				verify := func() error {
+					if tc.origin == r {
+						_, err := outboundFacts(host, source)
+						return err
+					}
+					_, err := VerifyInbound(&host.entries[0], &source.entries[0], r)
+					return err
 				}
-				require.NoError(t, err)
+				require.NoError(t, verify())
+				regions := &source.entries[0]
+				if tc.regions == l1 {
+					regions = &host.entries[0]
+				}
+				regions.RollingHash[0] ^= 1
+				require.ErrorIs(t, verify(), ErrTables)
 			})
 		}
 	}

@@ -41,6 +41,58 @@ func failTables(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrTables, fmt.Sprintf(format, args...))
 }
 
+// maxSpanReadingRuns bounds the runs spent searching span readings.
+const maxSpanReadingRuns = 1 << 10
+
+// spanReadings decides the revert spans that close a call array inside an
+// enclosing span of the same chain. A region marks every array its calls
+// reach on the other chain, so such a span either covers calls of the
+// enclosing region, and the calling chain runs on, or closes an inner
+// region, and the calling chain reverts with it; the marked chain's tables
+// are the same either way. Each run reads coverage first and the search
+// backtracks depth-first; the calling chain's next row key or rolling hash
+// check tells the readings apart.
+type spanReadings struct {
+	taken []bool
+	n     int
+}
+
+// reverted reports whether the calling chain reverts at the next span read.
+func (r *spanReadings) reverted() bool {
+	if r.n == len(r.taken) {
+		r.taken = append(r.taken, false)
+	}
+	r.n++
+	return r.taken[r.n-1]
+}
+
+// advance moves past the readings of a failed run, reporting whether any are
+// left.
+func (r *spanReadings) advance() bool {
+	r.taken = r.taken[:r.n]
+	for len(r.taken) > 0 && r.taken[len(r.taken)-1] {
+		r.taken = r.taken[:len(r.taken)-1]
+	}
+	if len(r.taken) == 0 {
+		return false
+	}
+	r.taken[len(r.taken)-1], r.n = true, 0
+	return true
+}
+
+// withSpanReadings runs verify until a reading of the spans verifies,
+// returning the first run's error if none does.
+func withSpanReadings(verify func(*spanReadings) (*facts, error)) (*facts, error) {
+	r := &spanReadings{}
+	f, first := verify(r)
+	for runs := 1; first != nil && runs < maxSpanReadingRuns && r.advance(); runs++ {
+		if f, err := verify(r); err == nil {
+			return f, nil
+		}
+	}
+	return f, first
+}
+
 // VerifyInbound checks the settlement entry of an L1 call to rollupID
 // against its delivery entry, both carrying the call's hash, and returns
 // the calls the delivery makes from the rollup to L1, in order, that
@@ -54,6 +106,12 @@ func VerifyInbound(l1Entry, delivery *ExecutionEntry, rollupID uint64) ([]common
 }
 
 func verifyInbound(l1Entry, delivery *ExecutionEntry, rollupID uint64) (*facts, error) {
+	return withSpanReadings(func(r *spanReadings) (*facts, error) {
+		return verifyInboundReading(l1Entry, delivery, rollupID, r)
+	})
+}
+
+func verifyInboundReading(l1Entry, delivery *ExecutionEntry, rollupID uint64, r *spanReadings) (*facts, error) {
 	if rollupID == MainnetRollupID {
 		return nil, failTables("rollup id 0")
 	}
@@ -89,7 +147,7 @@ func verifyInbound(l1Entry, delivery *ExecutionEntry, rollupID uint64) (*facts, 
 	if err := f.value(MainnetRollupID, root.Value); err != nil {
 		return nil, err
 	}
-	if err := verifyCall(l2, l1, root, l1Entry.Success, l1Entry.ReturnData, f, 0); err != nil {
+	if err := verifyCall(l2, l1, root, l1Entry.Success, l1Entry.ReturnData, f, r, 0); err != nil {
 		return nil, err
 	}
 	matches := delivery.Success && ((l1Entry.Success && bytes.Equal(delivery.ReturnData, l1Entry.ReturnData)) || (!l1Entry.Success && len(delivery.ReturnData) == 0))
@@ -120,6 +178,12 @@ func VerifyOutbound(host *ExecutionEntry, mutable []ExecutionEntry, statics []L2
 }
 
 func verifyOutbound(host *ExecutionEntry, mutable []ExecutionEntry, statics []L2StaticExecutionEntry, rollupID uint64) (*facts, error) {
+	return withSpanReadings(func(r *spanReadings) (*facts, error) {
+		return verifyOutboundReading(host, mutable, statics, rollupID, r)
+	})
+}
+
+func verifyOutboundReading(host *ExecutionEntry, mutable []ExecutionEntry, statics []L2StaticExecutionEntry, rollupID uint64, r *spanReadings) (*facts, error) {
 	if rollupID == MainnetRollupID {
 		return nil, failTables("rollup id 0")
 	}
@@ -185,6 +249,7 @@ func verifyOutbound(host *ExecutionEntry, mutable []ExecutionEntry, statics []L2
 		// checkEntryShape kept every span inside its array and nested.
 		if span := int(root.RevertNextNCalls); span != 0 {
 			scopes = append(scopes, scope{end: index + span, cursor: cursor, facts: f.checkpoint()})
+			l1.spans++
 		}
 		h, err := chainCallHash(&root, rollupID, MainnetRollupID)
 		if err != nil {
@@ -236,7 +301,7 @@ func verifyOutbound(host *ExecutionEntry, mutable []ExecutionEntry, statics []L2
 			}
 			f.outbound = append(f.outbound, h)
 			state := newChainState(source, rollupID, L2EntrySeed(source.ProxyEntryHash))
-			if err := verifyCall(l1, state, root, source.Success, source.ReturnData, f, 0); err != nil {
+			if err := verifyCall(l1, state, root, source.Success, source.ReturnData, f, r, 0); err != nil {
 				return nil, err
 			}
 			if err := state.finish(); err != nil {
@@ -251,6 +316,7 @@ func verifyOutbound(host *ExecutionEntry, mutable []ExecutionEntry, statics []L2
 		for len(scopes) > 0 && scopes[len(scopes)-1].end == index+1 {
 			s := scopes[len(scopes)-1]
 			scopes = scopes[:len(scopes)-1]
+			l1.spans--
 			f.restore(&s.facts)
 			cursor = s.cursor
 		}
@@ -322,7 +388,7 @@ func resolveStaticCallbacks(l1 *chainState, s *L2StaticExecutionEntry, statics [
 	return nil
 }
 
-func verifyCall(destination, source *chainState, call CrossChainCall, success bool, returnData []byte, f *facts, depth int) error {
+func verifyCall(destination, source *chainState, call CrossChainCall, success bool, returnData []byte, f *facts, r *spanReadings, depth int) error {
 	if depth > maxNestingDepth {
 		return failTables("nesting deeper than %d", maxNestingDepth)
 	}
@@ -342,6 +408,7 @@ func verifyCall(destination, source *chainState, call CrossChainCall, success bo
 		failed = saved{rolling: destination.rolling, next: destination.next, facts: f.checkpoint()}
 	}
 	slot := source.slot()
+	enclosed := source.spans > 0
 	var scopes []saved
 	for {
 		next, ok := source.peek()
@@ -351,8 +418,9 @@ func verifyCall(destination, source *chainState, call CrossChainCall, success bo
 		// checkEntryShape kept every span inside its array and nested.
 		if span := int(next.RevertNextNCalls); span != 0 {
 			scopes = append(scopes, saved{end: source.cursors[slot] + span, rolling: destination.rolling, next: destination.next, facts: f.checkpoint()})
+			source.spans++
 		}
-		ok, err := verifyNestedCall(destination, source, f, depth)
+		ok, err := verifyNestedCall(destination, source, f, r, depth)
 		if err != nil {
 			return err
 		}
@@ -366,7 +434,10 @@ func verifyCall(destination, source *chainState, call CrossChainCall, success bo
 		for len(scopes) > 0 && scopes[len(scopes)-1].end == source.cursors[slot] {
 			s := scopes[len(scopes)-1]
 			scopes = scopes[:len(scopes)-1]
-			destination.rolling, destination.next = s.rolling, s.next
+			source.spans--
+			if !enclosed || len(scopes) > 0 || r.reverted() {
+				destination.rolling, destination.next = s.rolling, s.next
+			}
 			f.restore(&s.facts)
 		}
 	}
@@ -381,7 +452,7 @@ func verifyCall(destination, source *chainState, call CrossChainCall, success bo
 	return nil
 }
 
-func verifyNestedCall(destination, source *chainState, f *facts, depth int) (bool, error) {
+func verifyNestedCall(destination, source *chainState, f *facts, readings *spanReadings, depth int) (bool, error) {
 	next, ok := source.peek()
 	if !ok {
 		return false, nil
@@ -426,7 +497,7 @@ func verifyNestedCall(destination, source *chainState, f *facts, depth int) (boo
 	if destination.chain != MainnetRollupID {
 		f.outbound = append(f.outbound, h)
 	}
-	if err := verifyCall(source, destination, call, r.Success, r.ReturnData, f, depth+1); err != nil {
+	if err := verifyCall(source, destination, call, r.Success, r.ReturnData, f, readings, depth+1); err != nil {
 		return false, err
 	}
 	if err := destination.closeRow(row, r.Success); err != nil {
@@ -572,6 +643,7 @@ type chainState struct {
 	chain         uint64
 	rolling       RollingHash
 	next          int
+	spans         int // open revert spans in this entry's call arrays
 	frames        []int
 	frameCursors  []int
 	frameHashes   []RollingHash
