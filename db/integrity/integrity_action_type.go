@@ -117,6 +117,8 @@ const (
 	// publishing snapshots for external distribution.
 	Publishable Check = "Publishable"
 
+	AccessorSalt Check = "AccessorSalt"
+
 	// ReceiptRootIntegrity verifies that receipts from RCache domain produce receipt roots
 	// matching block headers. Reads receipts from RCache, computes the receipt root via
 	// DeriveSha, and compares it with block.header.ReceiptHash. Similar to StateRootVerifyByHistory
@@ -161,7 +163,7 @@ const (
 // FastChecks is ordered cheapest → heaviest so time-budgeted runs give unused
 // budget to the heavier checks at the tail.
 var FastChecks = []Check{
-	Publishable, HeaderNoGaps, BlocksTxnID, Blocks, CaplinStateRoots,
+	Publishable, AccessorSalt, HeaderNoGaps, BlocksTxnID, Blocks, CaplinStateRoots,
 	ReceiptsNoDups, RCacheNoDups, ReceiptRootIntegrity, InvertedIndex, CommitmentRoot, CommitmentKvi,
 	HistoryNoSystemTxs, CommitmentHistVal, StateRootVerifyByHistory,
 }
