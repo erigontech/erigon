@@ -48,6 +48,8 @@ import (
 	"github.com/erigontech/erigon/txnprovider"
 )
 
+const txnBatchSize = 50
+
 type BuilderExecCfg struct {
 	builderState           BuilderState
 	notifier               stagedsync.ChainEventNotifier
@@ -101,7 +103,6 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	vmConfig := *cfg.vmConfig
 	vmConfig.NoReceipts = false
 	cfg.vmConfig = &vmConfig
-	chainID := cfg.chainConfig.ChainID
 	current := cfg.builderState.BuiltBlock
 
 	txNum, _, err := sd.SeekCommitment(ctx, tx)
@@ -116,11 +117,13 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	defer ts.Close()
 
 	current.PayloadId = cfg.payloadId
+	retries := make(nonceRetries)
 	ba := exec.NewBlockAssembler(exec.AssemblerCfg{
 		ChainConfig:            cfg.chainConfig,
 		Engine:                 cfg.engine,
 		BlockReader:            cfg.blockReader,
 		RequireAllTransactions: cfg.requireAllTransactions,
+		OnNonceTooHigh:         retries.add,
 	}, current)
 
 	execCfg = execCfg.WithAuthor(accounts.InternAddress(cfg.builderState.BuilderConfig.Etherbase))
@@ -139,17 +142,29 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	coinbase := accounts.InternAddress(cfg.builderState.BuilderConfig.Etherbase)
 
 	yielded := mapset.NewSet[[32]byte]()
-	nonceTooHigh := map[accounts.Address][]nonceTooHighTxn{}
 	// Filtering must see accepted writes without adding reads to the BAL.
 	acceptedState := func() *state.VersionMapView {
 		return ts.VersionMap().ViewAtTxIndex(len(ba.Txns), stateReader)
 	}
 
 	interrupt := cfg.interrupt
-	const amount = 50
 	filtration := &filtrationStats{}
-	for {
-		txns, provided, err := getNextTransactions(ctx, cfg, chainID, current.Header, ba.CumulativeGasUsed(), amount, executionAt, yielded, nonceTooHigh, acceptedState(), logger, filtration)
+	signals := stopSignalsOf(ctx)
+	// The provider's wait limit also bounds polling. A batch already fetched
+	// still gets its chance to execute.
+	direct := signals.parentBlockWaitStopped == nil && interrupt != nil && !cfg.requireAllTransactions
+	var pollStart time.Time
+	for cfg.requireAllTransactions || common.Stopped(signals.parentBlockWaitStopped) == nil {
+		// A direct build only has a flag. Once set, keep the start time of
+		// the interrupted fetch, even if the entire batch was filtered out.
+		if direct {
+			if pollStart.IsZero() || !interrupt.Load() {
+				pollStart = time.Now()
+			} else if time.Since(pollStart) >= parentBlockWaitGrace {
+				break
+			}
+		}
+		txns, provided, err := getNextTransactions(ctx, cfg, ba.CumulativeGasUsed(), txnBatchSize, executionAt, yielded, retries, acceptedState(), logger, filtration)
 		if err != nil {
 			return err
 		}
@@ -164,34 +179,27 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 			if stop {
 				break
 			}
-			retry, err := retryNonceTooHighTransactions(nonceTooHigh, yielded, acceptedState())
+			released, err := retries.releaseReady(yielded, acceptedState())
 			if err != nil {
 				return err
 			}
 			// The pool deducts gas and block space before execution. A BAL rejection
 			// can free room for another transaction even after a short batch.
-			if retry || ba.BALRejectedGas() != rejectedGasBefore {
+			if released || ba.BALRejectedGas() != rejectedGasBefore {
 				continue
 			}
 		}
 
-		// if we yielded less than the count we wanted, assume the txpool has run dry now
-		if len(txns) < amount {
-			if cfg.requireAllTransactions {
-				break
-			}
-			if interrupt != nil && !interrupt.Load() {
-				// if we are in interrupt mode, then keep on poking the txpool until we get interrupted
-				// since there may be new txns that can arrive
-				if provided < amount {
-					select {
-					case <-time.After(50 * time.Millisecond):
-					case <-stopSignalsOf(ctx).stopped:
-					}
-				}
-			} else {
-				break
-			}
+		// Filtering can shrink a full batch even when the provider has more transactions.
+		if provided >= txnBatchSize {
+			continue
+		}
+		if cfg.requireAllTransactions || interrupt == nil || interrupt.Load() {
+			break
+		}
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-signals.stopped:
 		}
 	}
 	logger.Info("Block txn filtration", append([]any{"block", current.Header.Number.Uint64()}, filtration.logArgs()...)...)
@@ -241,13 +249,11 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 func getNextTransactions(
 	ctx context0.Context,
 	cfg BuilderExecCfg,
-	chainID *uint256.Int,
-	header *types.Header,
 	gasUsed protocol.GasUsed,
 	amount int,
 	executionAt uint64,
 	alreadyYielded mapset.Set[[32]byte],
-	nonceTooHigh map[accounts.Address][]nonceTooHighTxn,
+	retries nonceRetries,
 	reader state.StateReader,
 	logger log.Logger,
 	stats *filtrationStats,
@@ -255,7 +261,9 @@ func getNextTransactions(
 	if cfg.txnProvider == nil {
 		return nil, 0, nil
 	}
-	availableRlpSpace := cfg.builderState.BuiltBlock.AvailableRlpSpace(cfg.chainConfig)
+	block := cfg.builderState.BuiltBlock
+	header := block.Header
+	availableRlpSpace := block.AvailableRlpSpace(cfg.chainConfig)
 	remainingBlobGas := uint64(0)
 	if header.BlobGasUsed != nil {
 		maxBlobs := cfg.chainConfig.GetMaxBlobsPerBlock(header.Time)
@@ -292,55 +300,83 @@ func getNextTransactions(
 		return allTxns, len(allTxns), nil
 	}
 
-	blockNum := executionAt + 1
-	txns, nonceTooHighTxns, err := filterBadTransactions(allTxns, chainID, cfg.chainConfig, blockNum, header, reader, logger, stats)
+	txns, err := filterBadTransactions(allTxns, cfg.chainConfig, header, reader, retries, logger, stats)
 	if err != nil {
 		return nil, 0, err
 	}
-
-	for _, txn := range nonceTooHighTxns {
-		sender, _ := txn.GetSender()
-		nonceTooHigh[sender] = append(nonceTooHigh[sender], nonceTooHighTxn{hash: txn.Hash(), nonce: txn.GetNonce()})
-	}
-
 	return txns, len(allTxns), nil
 }
 
-type nonceTooHighTxn struct {
+type deferredTxn struct {
 	hash  [32]byte
 	nonce uint64
 }
 
-// Keep nonce-gapped transactions yielded until execution reaches their nonce.
-// Frame code can advance account nonces through CREATE.
-func retryNonceTooHighTransactions(nonceTooHigh map[accounts.Address][]nonceTooHighTxn, yielded mapset.Set[[32]byte], reader state.StateReader) (bool, error) {
-	var retry bool
-	for sender, txns := range nonceTooHigh {
+// The pool skips hashes in yielded. To retry a deferred transaction,
+// releaseReady removes its hash from yielded. If the nonce is already
+// used, the hash stays in yielded for the rest of the build.
+type nonceRetries map[accounts.Address][]deferredTxn
+
+func (retries nonceRetries) add(txn types.Transaction) {
+	sender, _ := txn.GetSender()
+	retries[sender] = append(retries[sender], deferredTxn{hash: txn.Hash(), nonce: txn.GetNonce()})
+}
+
+// The pool scans from the start on each fetch. To avoid a fetch per nonce,
+// count up to txnBatchSize consecutive nonce values from the sender's next
+// nonce, stopping at the first gap. Deferred transactions can arrive out
+// of order. All alternatives in the counted range become eligible together.
+func readyNonceCount(txns []deferredTxn, start uint64) uint64 {
+	var present [txnBatchSize]bool
+	for _, txn := range txns {
+		if txn.nonce < start {
+			continue
+		}
+		if offset := txn.nonce - start; offset < txnBatchSize {
+			present[offset] = true
+		}
+	}
+	var count uint64
+	for count < txnBatchSize && present[count] {
+		count++
+	}
+	return count
+}
+
+// A rejection can leave the nonce available for an alternative. A frame
+// that calls CREATE can advance the nonce past a waiting transaction.
+func (retries nonceRetries) releaseReady(yielded mapset.Set[[32]byte], reader state.StateReader) (bool, error) {
+	var released bool
+	for sender, txns := range retries {
 		account, err := reader.ReadAccountData(sender)
 		if err != nil {
 			return false, err
 		}
-		var nonce uint64
+		var nextNonce uint64
 		if account != nil {
-			nonce = account.Nonce
+			nextNonce = account.Nonce
 		}
+		readyCount := readyNonceCount(txns, nextNonce)
 		pending := txns[:0]
 		for _, txn := range txns {
-			if txn.nonce <= nonce {
+			switch {
+			case txn.nonce < nextNonce:
+				continue
+			case txn.nonce-nextNonce < readyCount:
 				yielded.Remove(txn.hash)
-				retry = true
-			} else {
+				released = true
+			default:
 				pending = append(pending, txn)
 			}
 		}
 		clear(txns[len(pending):])
 		if len(pending) == 0 {
-			delete(nonceTooHigh, sender)
+			delete(retries, sender)
 		} else {
-			nonceTooHigh[sender] = pending
+			retries[sender] = pending
 		}
 	}
-	return retry, nil
+	return released, nil
 }
 
 // filtrationStats accumulates txpool-filtration outcomes across all batches of a
@@ -381,12 +417,23 @@ func (s *filtrationStats) logArgs() []any {
 	return args
 }
 
-func filterBadTransactions(transactions []types.Transaction, chainID *uint256.Int, config *chain.Config, blockNumber uint64, header *types.Header, reader state.StateReader, logger log.Logger, stats *filtrationStats) ([]types.Transaction, []types.Transaction, error) {
+func filterBadTransactions(
+	transactions []types.Transaction,
+	config *chain.Config,
+	header *types.Header,
+	reader state.StateReader,
+	retries nonceRetries,
+	logger log.Logger,
+	stats *filtrationStats,
+) ([]types.Transaction, error) {
 	initialCnt := len(transactions)
+	isLondon := config.IsLondon(header.Number.Uint64())
 	var filtered []types.Transaction
-	// Selection can overestimate costs or include transactions the assembler
-	// later rejects. Keep predicted balances and nonces local to this batch.
-	senders := make(map[accounts.Address]accounts.Account)
+	// An earlier transaction in this batch may cost less than its maximum
+	// or be rejected. Defer transactions that fail a check based on the
+	// predicted nonce or balance. releaseReady checks only nonces. The filter
+	// rechecks balances when the pool offers the transactions again.
+	predictedAccounts := make(map[accounts.Address]accounts.Account)
 
 	missedTxs := 0
 	badChainId := 0
@@ -402,7 +449,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 		transactions = transactions[1:]
 		frame, isFrame := transaction.Unwrap().(*types.FrameTransaction)
 		transactionChainId := transaction.GetChainID()
-		if !transactionChainId.IsZero() && transactionChainId.Cmp(chainID) != 0 {
+		if !transactionChainId.IsZero() && transactionChainId.Cmp(config.ChainID) != 0 {
 			badChainId++
 			continue
 		}
@@ -411,11 +458,11 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			noSenderCnt++
 			continue
 		}
-		account, known := senders[senderAddress]
-		if !known {
+		account, predicted := predictedAccounts[senderAddress]
+		if !predicted {
 			current, err := reader.ReadAccountData(senderAddress)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			if current == nil && !isFrame {
 				noAccountCnt++
@@ -425,11 +472,16 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 				account = *current
 			}
 		}
-		if account.Nonce > transaction.GetNonce() {
-			nonceTooLowCnt++
+		nonce := transaction.GetNonce()
+		if nonce < account.Nonce {
+			if predicted {
+				retries.add(transaction)
+			} else {
+				nonceTooLowCnt++
+			}
 			continue
 		}
-		if account.Nonce < transaction.GetNonce() {
+		if nonce > account.Nonce {
 			missedTxs++
 			transactions = append(transactions, transaction)
 			continue
@@ -442,11 +494,9 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			if config.IsPrague(header.Time) {
 				code, err := reader.ReadAccountCode(senderAddress)
 				if err != nil {
-					return nil, nil, err
+					return nil, err
 				}
-
-				_, isDelegated := types.ParseDelegation(code)
-				isEoaCodeAllowed = isDelegated // non-empty code allowed for eoa if it points to delegation
+				_, isEoaCodeAllowed = types.ParseECDSAEnabledDelegation(code)
 			}
 
 			if !isEoaCodeAllowed {
@@ -455,7 +505,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 			}
 		}
 
-		if config.IsLondon(blockNumber) {
+		if isLondon {
 			baseFee256 := header.BaseFee
 			var feeErr error
 			if isFrame {
@@ -464,7 +514,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 					var err error
 					blobBaseFee, err = misc.GetBlobGasPrice(config, *header.ExcessBlobGas, header.Time)
 					if err != nil {
-						return nil, nil, err
+						return nil, err
 					}
 				}
 				_, _, feeErr = frame.Fees.RequiredCost(frame.GetGasLimit(), frame.GetBlobGas(), baseFee256, &blobBaseFee)
@@ -489,15 +539,23 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 				continue
 			}
 			if account.Balance.Cmp(want) < 0 {
-				balanceTooLowCnt++
+				if predicted {
+					retries.add(transaction)
+				} else {
+					balanceTooLowCnt++
+				}
 				continue
 			}
 			account.Balance.Sub(&account.Balance, want)
 		}
 		account.Nonce++
-		senders[senderAddress] = account
+		predictedAccounts[senderAddress] = account
 		filtered = append(filtered, transaction)
 	}
+	for _, txn := range transactions {
+		retries.add(txn)
+	}
+
 	logger.Debug("Filtration", "initial", initialCnt, "noSender", noSenderCnt, "noAccount", noAccountCnt, "nonceTooLow", nonceTooLowCnt, "nonceTooHigh", missedTxs, "senderNotEOA", notEOACnt, "feeTooLow", feeTooLowCnt, "overflow", overflowCnt, "balanceTooLow", balanceTooLowCnt, "badChainID", badChainId, "filtered", len(filtered))
 	if stats != nil {
 		stats.filtered += len(filtered)
@@ -510,7 +568,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 		stats.overflow += overflowCnt
 		stats.balanceTooLow += balanceTooLowCnt
 	}
-	return filtered, transactions, nil
+	return filtered, nil
 }
 
 func NotifyPendingLogs(logPrefix string, notifier stagedsync.ChainEventNotifier, logs types.Logs, logger log.Logger) {

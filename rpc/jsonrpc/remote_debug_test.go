@@ -745,6 +745,8 @@ func TestRemoteDBMethodsNeedingDomainsReturnError(t *testing.T) {
 	}{
 		{"eth_getProof", []any{testAddr, []string{}, "latest"}},
 		{"eth_getProof", []any{testAddr, []string{}, "0x1"}},
+		{"eth_getAccount", []any{testAddr, "latest"}},
+		{"eth_getAccount", []any{testAddr, "0x1"}},
 		{"eth_simulateV1", []any{simulate, "latest"}},
 		{"eth_simulateV1", []any{simulate, "0x1"}},
 		{"eth_getWitness", []any{"0x2"}},

@@ -249,7 +249,7 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState,
 	seen := f.allAttesterSlashingIndicesSeen(intersection)
 	var anySlashed bool
 	for _, index := range intersection {
-		if !seen {
+		if !f.isUnequivocating(index) {
 			f.setUnequivocating(index)
 		}
 		if !anySlashed {
@@ -268,6 +268,7 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState,
 	if seen {
 		return ErrIgnore
 	}
+	f.markAttesterSlashingIndicesSeen(intersection)
 	f.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(attesterSlashing), attesterSlashing)
 	f.queueEmit(func() { f.emitters.Operation().SendAttesterSlashing(attesterSlashing) })
 	return nil
@@ -275,8 +276,8 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState,
 
 // onBlockAttesterSlashingLocked applies on_attester_slashing for a slashing of an imported block. Like the spec, it
 // checks the slashing against the justified state, not the block's pre-state; a slashing that fails there changes
-// nothing, and the block stays valid. A slashing that marks a new index is pooled, because the block can leave the
-// canonical chain while its validators are still slashable there. It is not announced: the attester_slashing event is
+// nothing, and the block stays valid. A slashing with an unseen index is marked seen for gossip and pooled, because
+// the block can leave the canonical chain while its validators are still slashable there. It is not announced: the attester_slashing event is
 // for slashings from gossip or the API.
 func (f *ForkChoiceStore) onBlockAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing, blockVersion clparams.StateVersion) error {
 	intersection, err := attesterSlashingIntersection(attesterSlashing)
@@ -294,6 +295,7 @@ func (f *ForkChoiceStore) onBlockAttesterSlashingLocked(attesterSlashing *cltype
 			f.setUnequivocating(index)
 		}
 	}
+	f.markAttesterSlashingIndicesSeen(intersection)
 	f.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(attesterSlashing), attesterSlashing)
 	return nil
 }
@@ -343,11 +345,20 @@ func intersectAttestingIndices(left, right solid.IterableSSZ[uint64]) []uint64 {
 
 func (f *ForkChoiceStore) allAttesterSlashingIndicesSeen(indices []uint64) bool {
 	for _, index := range indices {
-		if !f.isUnequivocating(index) {
+		if !isBitSet(f.seenAttesterSlashingIndices, index) {
 			return false
 		}
 	}
 	return true
+}
+
+func (f *ForkChoiceStore) markAttesterSlashingIndicesSeen(indices []uint64) {
+	for _, index := range indices {
+		if missing := int(index/8) + 1 - len(f.seenAttesterSlashingIndices); missing > 0 {
+			f.seenAttesterSlashingIndices = append(f.seenAttesterSlashingIndices, make([]byte, missing)...)
+		}
+		writeToBitset(f.seenAttesterSlashingIndices, int(index), true)
+	}
 }
 
 func getIndexedAttestationPublicKeys(b *state.CachingBeaconState, att *cltypes.IndexedAttestation, indicesVersion clparams.StateVersion) ([]common.Bytes48, error) {

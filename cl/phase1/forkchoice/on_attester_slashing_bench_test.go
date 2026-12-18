@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
@@ -62,6 +63,7 @@ func BenchmarkAttesterSlashingLock(b *testing.B) {
 
 	for b.Loop() {
 		store.equivocatingIndicies = nil
+		store.seenAttesterSlashingIndices = nil
 		store.operationsPool.AttesterSlashingsPool = pool.NewOperationPool[common.Bytes96, *cltypes.AttesterSlashing](1, "attesterSlashingsPool")
 		require.NoError(b, store.OnAttesterSlashing(slashing, false, false))
 	}
@@ -93,6 +95,7 @@ func BenchmarkAttesterSlashingFinishUnchangedHead(b *testing.B) {
 	for b.Loop() {
 		b.StopTimer()
 		store.equivocatingIndicies = nil
+		store.seenAttesterSlashingIndices = nil
 		store.operationsPool.AttesterSlashingsPool = pool.NewOperationPool[common.Bytes96, *cltypes.AttesterSlashing](1, "attesterSlashingsPool")
 		b.StartTimer()
 		if err := store.finishAttesterSlashing(slashing, intersection, inputs, false); err != nil {
@@ -157,4 +160,47 @@ func signedAttesterSlashingLargeFixture(b testing.TB) (*ForkChoiceStore, *state.
 		att.Signature = aggregator.Compressed()
 	}
 	return store, s, slashing
+}
+
+// BenchmarkOnBlockAttesterSlashingJustifiedState measures the block-slashing check under f.mu. In cold-replay the
+// imported block is the head, so the justified state is neither the current state nor the head and is read from disk.
+func BenchmarkOnBlockAttesterSlashingJustifiedState(b *testing.B) {
+	fixture := blockSlashingFixtures[2]
+	for _, tc := range []struct {
+		name               string
+		publishBlockAsHead bool
+	}{
+		{"cold-replay", true},
+		{"head-copy", false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			for b.Loop() {
+				b.StopTimer()
+				blocks, anchor, _ := fixture.load()
+				block := blocks[0]
+				test := newOverlapTestStore(b, anchor, newReturningEngine(b, execution_client.PayloadStatusValidated, nil), true)
+				tickOverlapStore(test, block)
+				require.NoError(b, test.store.OnBlock(b.Context(), block, fixture.newPayload, false, false))
+				if tc.publishBlockAsHead {
+					root, err := block.Block.HashSSZ()
+					require.NoError(b, err)
+					publishOverlapHead(b, test, root)
+				}
+				store, slashing := test.store, block.Block.Body.AttesterSlashings.Get(0)
+				store.equivocatingIndicies = nil
+				store.seenAttesterSlashingIndices = nil
+				store.operationsPool.AttesterSlashingsPool = pool.NewOperationPool[common.Bytes96, *cltypes.AttesterSlashing](1, "attesterSlashingsPool")
+				b.StartTimer()
+
+				store.mu.Lock()
+				err := store.onBlockAttesterSlashingLocked(slashing, block.Version())
+				store.mu.Unlock()
+
+				b.StopTimer()
+				require.NoError(b, err)
+				require.Equal(b, 1, store.operationsPool.AttesterSlashingsPool.Len())
+				b.StartTimer()
+			}
+		})
+	}
 }

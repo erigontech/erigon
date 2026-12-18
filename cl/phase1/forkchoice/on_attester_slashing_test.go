@@ -356,8 +356,10 @@ func TestOnBlockMarksAttesterSlashingIndicesEquivocating(t *testing.T) {
 					require.True(t, slashings.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 					require.Empty(t, operations)
 					require.Equal(t, test.graph.AnchorRoot(), test.manager.HeadRoot())
-					require.ErrorIs(t, test.store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
-					require.ErrorIs(t, test.store.OnAttesterSlashing(slashing, false, true), ErrIgnore)
+					for _, copy := range []*cltypes.AttesterSlashing{slashing, swappedAttesterSlashing(slashing)} {
+						require.ErrorIs(t, test.store.OnAttesterSlashing(copy, false, false), ErrIgnore)
+						require.ErrorIs(t, test.store.OnAttesterSlashing(copy, false, true), ErrIgnore)
+					}
 					require.Equal(t, 1, slashings.Len())
 				})
 			}
@@ -376,7 +378,24 @@ func TestOnBlockMarksAttesterSlashingIndicesNotYetEquivocating(t *testing.T) {
 	requireEquivocating(t, test.store, intersection, true)
 }
 
-func TestOnBlockDoesNotPoolAttesterSlashingOfMarkedIndices(t *testing.T) {
+func swappedAttesterSlashing(slashing *cltypes.AttesterSlashing) *cltypes.AttesterSlashing {
+	return &cltypes.AttesterSlashing{Attestation_1: slashing.Attestation_2, Attestation_2: slashing.Attestation_1}
+}
+
+func TestOnBlockDoesNotPoolAttesterSlashingOfSeenIndices(t *testing.T) {
+	test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], true)
+	test.store.mu.Lock()
+	test.store.markAttesterSlashingIndicesSeen(intersection)
+	test.store.mu.Unlock()
+
+	importOverlapBlock(t, test, block)
+
+	requireEquivocating(t, test.store, intersection, false)
+	require.Zero(t, test.store.operationsPool.AttesterSlashingsPool.Len())
+}
+
+// A gossip copy rejected on a head that has already slashed the validators marks them equivocating, but not seen.
+func TestOnBlockPoolsAttesterSlashingOfEquivocatingUnseenIndices(t *testing.T) {
 	test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], true)
 	test.store.mu.Lock()
 	for _, index := range intersection {
@@ -386,8 +405,24 @@ func TestOnBlockDoesNotPoolAttesterSlashingOfMarkedIndices(t *testing.T) {
 
 	importOverlapBlock(t, test, block)
 
-	requireEquivocating(t, test.store, intersection, true)
-	require.Zero(t, test.store.operationsPool.AttesterSlashingsPool.Len())
+	slashing := block.Block.Body.AttesterSlashings.Get(0)
+	require.True(t, test.store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+	require.ErrorIs(t, test.store.OnAttesterSlashing(swappedAttesterSlashing(slashing), false, false), ErrIgnore)
+}
+
+// After the block is the head, its slashed validators are no longer slashable, so only the seen set keeps a gossip
+// copy from the "no slashable validators" rejection.
+func TestGossipCopyOfBlockAttesterSlashingIsIgnoredOnSlashedHead(t *testing.T) {
+	for _, fixture := range blockSlashingFixtures {
+		t.Run(fixture.name, func(t *testing.T) {
+			test, block, _ := newBlockSlashingStore(t, fixture, true)
+			root := importBlockSlashingBlock(t, test, fixture, block, true)
+			publishOverlapHead(t, test, root)
+
+			slashing := block.Block.Body.AttesterSlashings.Get(0)
+			require.ErrorIs(t, test.store.OnAttesterSlashing(swappedAttesterSlashing(slashing), false, false), ErrIgnore)
+		})
+	}
 }
 
 // The slashing of the rejected block is valid, so only the order of the block validation and the marking keeps the
@@ -403,6 +438,7 @@ func TestRejectedBlockLeavesAttesterSlashingIndicesUnmarked(t *testing.T) {
 				require.ErrorIs(t, test.store.OnBlock(t.Context(), block, fixture.newPayload, true, false), ErrBlockInvalid)
 
 				requireEquivocating(t, test.store, intersection, false)
+				require.False(t, test.store.allAttesterSlashingIndicesSeen(intersection))
 				require.Zero(t, test.store.operationsPool.AttesterSlashingsPool.Len())
 			})
 		}
@@ -449,6 +485,7 @@ func TestOnBlockSkipsAttesterSlashingInvalidOnJustifiedState(t *testing.T) {
 				require.Positive(t, graph.replays)
 				require.Equal(t, anchorRoot, test.manager.HeadRoot())
 				requireEquivocating(t, test.store, intersection, false)
+				require.False(t, test.store.allAttesterSlashingIndicesSeen(intersection))
 				require.Zero(t, test.store.operationsPool.AttesterSlashingsPool.Len())
 			})
 		}
@@ -481,7 +518,42 @@ func TestBlockAttesterSlashingNotAppliedLeavesStoreUnchanged(t *testing.T) {
 
 			require.ErrorContains(t, err, tc.wantErr)
 			requireEquivocating(t, store, intersection, false)
+			require.False(t, store.allAttesterSlashingIndicesSeen(intersection))
 			require.Zero(t, store.operationsPool.AttesterSlashingsPool.Len())
+		})
+	}
+}
+
+func TestRejectedAttesterSlashingDoesNotSuppressValidOne(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		validateKnown bool
+	}{
+		{"gossip", false},
+		{"api", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, s, slashing := signedAttesterSlashingFixture(t)
+			setSlashed := func(slashed bool) {
+				require.NoError(t, s.SetValidatorSlashed(1, slashed))
+				require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+			}
+
+			events := make(chan *beaconevents.EventStream, 2)
+			defer store.emitters.Operation().Subscribe(events).Unsubscribe()
+
+			setSlashed(true)
+			for range 2 {
+				require.EqualError(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown), "no slashable validators in intersection")
+			}
+			require.True(t, store.isUnequivocating(1))
+			require.Empty(t, events)
+
+			setSlashed(false)
+			require.NoError(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown))
+			require.True(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+			require.Equal(t, beaconevents.OpAttesterSlashing, (<-events).Event)
+			require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown), ErrIgnore)
 		})
 	}
 }
@@ -587,4 +659,22 @@ func TestBlockAndGossipAttesterSlashingsConcurrently(t *testing.T) {
 	}
 	requireEquivocating(t, test.store, intersection, true)
 	require.Equal(t, 1, test.store.operationsPool.AttesterSlashingsPool.Len())
+}
+
+func TestRepeatedRejectedAttesterSlashingKeepsCachedHead(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	require.NoError(t, s.SetValidatorSlashed(1, true))
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+
+	require.Error(t, store.OnAttesterSlashing(slashing, false, false))
+	store.headHash = common.Hash{2}
+	require.Error(t, store.OnAttesterSlashing(slashing, false, false))
+	require.Equal(t, common.Hash{2}, store.headHash)
+}
+
+func TestMarkAttesterSlashingIndicesSeenGrowsSet(t *testing.T) {
+	store := &ForkChoiceStore{}
+	store.markAttesterSlashingIndicesSeen([]uint64{1, 1000})
+	require.True(t, store.allAttesterSlashingIndicesSeen([]uint64{1, 1000}))
+	require.False(t, store.allAttesterSlashingIndicesSeen([]uint64{999}))
 }

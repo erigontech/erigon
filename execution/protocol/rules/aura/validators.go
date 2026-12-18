@@ -18,7 +18,6 @@ package aura
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -38,32 +37,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// nolint
-type CallResults struct {
-	data      []byte
-	proof     [][]byte
-	execError string
-}
-
-// Type alias for a function we can make calls through synchronously.
-// Returns the call result and state proof for each call.
-type Call func(common.Address, []byte) (CallResults, error)
-
-// A system-calling closure. Enacts calls on a block's state from the system address.
-type SystemCall func(common.Address, []byte) (CallResults, error)
-
-type client interface {
-	CallAtBlockHash(common.Hash, common.Address, []byte) (CallResults, error)
-	CallAtLatestBlock(common.Address, []byte) (CallResults, error)
-	SystemCallAtBlockHash(blockHash common.Hash, contract common.Address, data []byte) (CallResults, error)
-}
-
 type ValidatorSet interface {
-	// Get the default "Call" helper, for use in general operation.
-	// TODO [keorn]: this is a hack intended to migrate off of
-	// a strict dependency on state always being available.
-	defaultCaller(blockHash common.Hash) (Call, error)
-
 	// Called for each new block this node is creating.  If this block is
 	// the first block of an epoch, this is called *after* `on_epoch_begin()`,
 	// but with the same parameters.
@@ -83,8 +57,6 @@ type ValidatorSet interface {
 	// Called on the close of every block.
 	onCloseBlock(_header *types.Header, _address common.Address) error
 
-	// Draws an validator nonce modulo number of validators.
-	getWithCaller(parentHash common.Hash, nonce uint, caller rules.Call) (common.Address, error)
 	// Returns the current number of validators.
 	countWithCaller(parentHash common.Hash, caller rules.Call) (uint64, error)
 
@@ -192,22 +164,6 @@ type ValidatorSet interface {
 	*/
 }
 
-func get(s ValidatorSet, h common.Hash, nonce uint, call rules.Call) (common.Address, error) {
-	//d, err := s.defaultCaller(h)
-	//if err != nil {
-	//	return common.Address{}, err
-	//}
-	return s.getWithCaller(h, nonce, call)
-}
-
-func count(s ValidatorSet, h common.Hash, call rules.Call) (uint64, error) {
-	//d, err := s.defaultCaller(h)
-	//if err != nil {
-	//	return 0, err
-	//}
-	return s.countWithCaller(h, call)
-}
-
 // nolint
 type MultiItem struct {
 	num  uint64
@@ -237,18 +193,6 @@ func NewMulti(m map[uint64]ValidatorSet) *Multi {
 	multi := &Multi{sorted: list}
 	multi.Sort()
 	return multi
-}
-
-func (s *Multi) defaultCaller(blockHash common.Hash) (Call, error) {
-	set, ok := s.correctSet(blockHash)
-	if !ok {
-		return nil, fmt.Errorf("no validator set for given blockHash: %x", blockHash)
-	}
-	return set.defaultCaller(blockHash)
-}
-
-func (s *Multi) getWithCaller(parentHash common.Hash, nonce uint, caller rules.Call) (common.Address, error) {
-	panic("not implemented")
 }
 
 func (s *Multi) countWithCaller(parentHash common.Hash, caller rules.Call) (uint64, error) {
@@ -331,17 +275,6 @@ func (s *SimpleList) onCloseBlock(_header *types.Header, _address common.Address
 	return nil
 }
 
-func (s *SimpleList) defaultCaller(blockHash common.Hash) (Call, error) {
-	return nil, nil // simple list doesn't require calls
-}
-
-func (s *SimpleList) getWithCaller(parentHash common.Hash, nonce uint, caller rules.Call) (common.Address, error) {
-	if len(s.validators) == 0 {
-		return common.Address{}, errors.New("cannot operate with an empty validator set")
-	}
-	return s.validators[nonce%uint(len(s.validators))], nil
-}
-
 func (s *SimpleList) countWithCaller(parentHash common.Hash, caller rules.Call) (uint64, error) {
 	return uint64(len(s.validators)), nil
 }
@@ -369,8 +302,7 @@ type ValidatorSafeContract struct {
 	// with POSDAO modifications.
 	posdaoTransition *uint64
 
-	abi    abi.ABI
-	client client
+	abi abi.ABI
 }
 
 func NewValidatorSafeContract(contractAddress common.Address, posdaoTransition *uint64) *ValidatorSafeContract {
@@ -403,9 +335,9 @@ func (s *ValidatorSafeContract) epochSet(firstInEpoch bool, num uint64, setProof
 		if num == 0 {
 			return *NewSimpleList([]common.Address{proof.Header.Coinbase}), proof.Header.ParentHash, nil
 		}
-		l, ok := s.getListSyscall(call)
-		if !ok {
-			panic(1)
+		l, err := s.getListSyscall(call)
+		if err != nil {
+			return SimpleList{}, common.Hash{}, err
 		}
 
 		//fmt.Printf("aaaa: %x,%x\n", common.HexToAddress("0xe8ddc5c7a2d2f0d7a9798459c0104fdf5e987aca"), params.SokolGenesisHash)
@@ -457,41 +389,17 @@ func (s *ValidatorSafeContract) epochSet(firstInEpoch bool, num uint64, setProof
 	*/
 }
 
-// inter-contract proofs are a header and receipts.
-// checking will involve ensuring that the receipts match the header and
-// extracting the validator set from the receipts.
-// nolint
-func (s *ValidatorSafeContract) defaultCaller(blockHash common.Hash) (Call, error) {
-	return func(addr common.Address, data []byte) (CallResults, error) {
-		return s.client.CallAtBlockHash(blockHash, addr, data)
-	}, nil
-}
-
-func (s *ValidatorSafeContract) getWithCaller(blockHash common.Hash, nonce uint, caller rules.Call) (common.Address, error) {
-	set, ok := s.validators.Get(blockHash)
-	if ok {
-		return get(set, blockHash, nonce, caller)
-	}
-
-	list, ok := s.getList(caller)
-	if !ok {
-		return common.Address{}, nil
-	}
-	s.validators.Add(blockHash, list)
-	return get(list, blockHash, nonce, caller)
-}
-
 func (s *ValidatorSafeContract) countWithCaller(parentHash common.Hash, caller rules.Call) (uint64, error) {
 	set, ok := s.validators.Get(parentHash)
 	if ok {
-		return count(set, parentHash, caller)
+		return set.countWithCaller(parentHash, caller)
 	}
 	list, ok := s.getList(caller)
 	if !ok {
 		return math.MaxUint64, nil
 	}
 	s.validators.Add(parentHash, list)
-	return count(list, parentHash, caller)
+	return list.countWithCaller(parentHash, caller)
 }
 
 func (s *ValidatorSafeContract) getList(caller rules.Call) (*SimpleList, bool) {
@@ -511,21 +419,21 @@ func (s *ValidatorSafeContract) getList(caller rules.Call) (*SimpleList, bool) {
 	return NewSimpleList(out0), true
 }
 
-func (s *ValidatorSafeContract) getListSyscall(caller rules.SystemCall) (*SimpleList, bool) {
+func (s *ValidatorSafeContract) getListSyscall(caller rules.SystemCall) (*SimpleList, error) {
 	packed, err := s.abi.Pack("getValidators")
 	if err != nil {
 		panic(err)
 	}
 	out, err := caller(accounts.InternAddress(s.contractAddress), packed)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("validator set contract: %w", err)
 	}
 	res, err := s.abi.Unpack("getValidators", out)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("validator set contract: %w", err)
 	}
 	out0 := *abi.ConvertType(res[0], new([]common.Address)).(*[]common.Address)
-	return NewSimpleList(out0), true
+	return NewSimpleList(out0), nil
 }
 
 func (s *ValidatorSafeContract) genesisEpochData(header *types.Header, call rules.SystemCall) ([]byte, error) {
@@ -702,13 +610,6 @@ func (s *ValidatorSafeContract) onCloseBlock(header *types.Header, ourAddress co
 		log.Trace("Skipping resending of queued malicious behavior reports")
 		return nil
 	}
-	/*
-		err := s.reportQueue.filter(s.abi, s.client, ourAddress, s.contractAddress)
-		if err != nil {
-			return err
-		}
-		s.reportQueue.truncate()
-	*/
 
 	/*
 	   let mut resent_reports_in_block = self.resent_reports_in_block.lock();
@@ -754,14 +655,6 @@ type ValidatorContract struct {
 
 func (s *ValidatorContract) epochSet(firstInEpoch bool, num uint64, proof []byte, call rules.SystemCall) (SimpleList, common.Hash, error) {
 	return s.validators.epochSet(firstInEpoch, num, proof, call)
-}
-
-func (s *ValidatorContract) defaultCaller(blockHash common.Hash) (Call, error) {
-	return s.validators.defaultCaller(blockHash)
-}
-
-func (s *ValidatorContract) getWithCaller(parentHash common.Hash, nonce uint, caller rules.Call) (common.Address, error) {
-	return s.validators.getWithCaller(parentHash, nonce, caller)
 }
 
 func (s *ValidatorContract) countWithCaller(parentHash common.Hash, caller rules.Call) (uint64, error) {

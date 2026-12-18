@@ -90,6 +90,7 @@ func (m *SelectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		m.clampViewOffset()
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "ctrl+c", "q":
