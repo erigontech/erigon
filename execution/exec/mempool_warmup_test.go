@@ -291,6 +291,21 @@ func TestMempoolWarmupWalksV3AccountAndSlot(t *testing.T) {
 	require.False(t, branchCacheUsed)
 }
 
+func TestMempoolWarmupCancelDropsQueuedPaths(t *testing.T) {
+	db, head, txn, _, _ := newMempoolV3Contract(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tracked := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.StorageDomain, onRead: func([]byte, kv.GetLatestOptions) {
+		cancel()
+	}}
+	paths := &mempoolV3Paths{walked: mapset.NewSet[string](), retry: mapset.NewSet[string]()}
+	var stats mempoolWarmupStats
+	err := NewBlockReadAheader().warmMempoolTxns(ctx, tracked, nil, chain.TestChainBerlinConfig, nil, mempoolWarmupChild(head), head.Hash(), types.Transactions{txn}, mapset.NewSet[[32]byte](), paths, &stats)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Positive(t, stats.slots)
+	require.Zero(t, paths.retry.Cardinality())
+}
+
 func TestMempoolWarmupWaitsForV3WalkOnCancel(t *testing.T) {
 	db, head, txn, _, _ := newMempoolV3Contract(t)
 	ctx, cancel := context.WithCancel(t.Context())
