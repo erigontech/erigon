@@ -1,6 +1,6 @@
 # EEZ node operations interface
 
-[openrpc.json](openrpc.json) specifies the status methods and the structured event stream of the EEZ roles a node runs: follower, sequencer, composer, prover client and the cross-chain fronts. Every role process serves its own, in the `eez` namespace.
+[openrpc.json](openrpc.json) specifies the `eez` namespace: the status methods and the structured event stream of the EEZ roles a node runs (follower, sequencer, composer, prover client, attester and the cross-chain fronts), and the follower's and sequencer's queries. Every role process serves its own. [metrics.md](metrics.md) lists the roles' Prometheus metrics.
 
 `x-planned` marks a method or field not served yet.
 

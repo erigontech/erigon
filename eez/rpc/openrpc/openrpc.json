@@ -3,7 +3,7 @@
   "info": {
     "title": "EEZ node operations interface",
     "version": "0.1.0",
-    "description": "Status and structured events of the EEZ roles a node runs: follower, sequencer, composer, prover client and the cross-chain fronts. Every role process serves its own. Fields marked x-planned are not emitted yet. See README.md for the event stream's semantics."
+    "description": "The eez namespace: status and structured events of the EEZ roles a node runs (follower, sequencer, composer, prover client, attester and the cross-chain fronts) and the follower's and sequencer's queries. Every role process serves its own. Methods and fields marked x-planned are not served yet. README.md gives the event stream's semantics, metrics.md the metrics."
   },
   "methods": [
     {
@@ -14,6 +14,40 @@
         "name": "status",
         "schema": {
           "$ref": "#/components/schemas/FollowerStatus"
+        }
+      },
+      "errors": [
+        {
+          "code": -32000,
+          "message": "no EEZ follower runs in this node"
+        }
+      ]
+    },
+    {
+      "name": "eez_settlement",
+      "summary": "The L1 settlement that settled an L2 block.",
+      "description": "Null for genesis, while none has, and when it predates the follower's start or the latest finalized settlement.",
+      "params": [
+        {
+          "name": "number",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "description": "L2 block number."
+        }
+      ],
+      "result": {
+        "name": "settlement",
+        "schema": {
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/Settlement"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "errors": [
@@ -39,6 +73,88 @@
           "message": "no EEZ sequencer runs in this node"
         }
       ]
+    },
+    {
+      "name": "eez_executionWitnessByNumber",
+      "summary": "The execution witness of a produced canonical block.",
+      "description": "Served by a sequencer with the debug namespace enabled. Null when the store holds none for the block.",
+      "params": [
+        {
+          "name": "number",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "description": "L2 block number."
+        }
+      ],
+      "result": {
+        "name": "witness",
+        "schema": {
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/ExecutionWitness"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "errors": [
+        {
+          "code": -32000,
+          "message": "no EEZ witnesses served: they need a sequencer and the debug namespace"
+        }
+      ]
+    },
+    {
+      "name": "eez_getUnsafeBlockAnnouncement",
+      "summary": "The signed announcement of a produced canonical block.",
+      "description": "The envelope the sequencer signed (App. D.6). Null when the node keeps none for the block.",
+      "params": [
+        {
+          "name": "number",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "description": "L2 block number."
+        }
+      ],
+      "result": {
+        "name": "announcement",
+        "schema": {
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/Bytes"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "eez_decodeBatch",
+      "summary": "Decodes the batch a postAndVerifyBatch input posts, with the DA payload its callData carries.",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Bytes"
+          },
+          "description": "The transaction's input."
+        }
+      ],
+      "result": {
+        "name": "batch",
+        "schema": {
+          "$ref": "#/components/schemas/Batch"
+        }
+      }
     },
     {
       "name": "eez_composerStatus",
@@ -84,7 +200,7 @@
       "result": {
         "name": "subscription",
         "schema": {
-          "$ref": "#/components/schemas/Quantity"
+          "$ref": "#/components/schemas/SubscriptionId"
         }
       },
       "x-notification": {
@@ -103,7 +219,7 @@
           "name": "subscription",
           "required": true,
           "schema": {
-            "$ref": "#/components/schemas/Quantity"
+            "$ref": "#/components/schemas/SubscriptionId"
           }
         }
       ],
@@ -132,6 +248,19 @@
         "type": "string",
         "pattern": "^0x(0|[1-9a-f][0-9a-f]*)$",
         "description": "Unsigned integer, hex without leading zeros."
+      },
+      "SignedQuantity": {
+        "type": "string",
+        "pattern": "^-?0x(0|[1-9a-f][0-9a-f]*)$",
+        "description": "Integer, hex without leading zeros."
+      },
+      "Bytes": {
+        "type": "string",
+        "pattern": "^0x([0-9a-fA-F]{2})*$"
+      },
+      "SubscriptionId": {
+        "type": "string",
+        "pattern": "^0x[0-9a-f]+$"
       },
       "Uint": {
         "type": "integer",
@@ -508,6 +637,270 @@
           "offGridSkips"
         ]
       },
+      "ExecutionWitness": {
+        "type": "object",
+        "description": "An execution witness, in the shape of debug_executionWitness.",
+        "properties": {
+          "state": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Bytes"
+            },
+            "description": "RLP-encoded trie nodes, with the nodes a deletion needs."
+          },
+          "codes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Bytes"
+            },
+            "description": "Bytecodes the block read."
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Bytes"
+            },
+            "description": "Preimages of the accounts and storage slots accessed."
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Bytes"
+            },
+            "description": "RLP-encoded headers from the oldest BLOCKHASH ancestor through the parent."
+          }
+        },
+        "required": [
+          "state",
+          "codes"
+        ]
+      },
+      "RollupUpdate": {
+        "type": "object",
+        "description": "A state commitment an entry moves.",
+        "properties": {
+          "rollupId": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "etherDelta": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SignedQuantity"
+              }
+            ],
+            "description": "Change of the rollup's ether, wei."
+          },
+          "currentRoot": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "newRoot": {
+            "$ref": "#/components/schemas/Hash"
+          }
+        },
+        "required": [
+          "rollupId",
+          "etherDelta",
+          "currentRoot",
+          "newRoot"
+        ]
+      },
+      "Entry": {
+        "type": "object",
+        "description": "An execution entry of a batch.",
+        "properties": {
+          "rollupUpdates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RollupUpdate"
+            }
+          },
+          "proxyEntryHash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "l2ToL1Calls": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L2-to-L1 calls."
+          },
+          "expectedL1ToL2Calls": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L1-to-L2 calls expected."
+          },
+          "destinationRollupId": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "rollupUpdates",
+          "proxyEntryHash",
+          "l2ToL1Calls",
+          "expectedL1ToL2Calls",
+          "destinationRollupId",
+          "success"
+        ]
+      },
+      "Action": {
+        "type": "object",
+        "description": "A cross-chain call of a DA payload.",
+        "properties": {
+          "sourceRollupId": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "targetRollupId": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "sourceAddress": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "targetAddress": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "value": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Wei."
+          },
+          "gas": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "data": {
+            "$ref": "#/components/schemas/Bytes"
+          },
+          "success": {
+            "type": "boolean"
+          },
+          "returnData": {
+            "$ref": "#/components/schemas/Bytes"
+          }
+        },
+        "required": [
+          "sourceRollupId",
+          "targetRollupId",
+          "sourceAddress",
+          "targetAddress",
+          "value",
+          "gas",
+          "data",
+          "success",
+          "returnData"
+        ]
+      },
+      "SpanBlock": {
+        "type": "object",
+        "description": "A block of a DA span.",
+        "properties": {
+          "beneficiary": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "extraData": {
+            "$ref": "#/components/schemas/Bytes"
+          },
+          "transactions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Hash"
+            },
+            "description": "Hashes of its pure-L2 transactions."
+          }
+        },
+        "required": [
+          "beneficiary",
+          "extraData",
+          "transactions"
+        ]
+      },
+      "Payload": {
+        "type": "object",
+        "description": "A DA payload: a span of L2 blocks and the action brackets, each the sibling calls of one transaction.",
+        "properties": {
+          "rollupId": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "blocks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpanBlock"
+            }
+          },
+          "brackets": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Action"
+              }
+            }
+          }
+        },
+        "required": [
+          "rollupId",
+          "blocks",
+          "brackets"
+        ]
+      },
+      "Batch": {
+        "type": "object",
+        "description": "A decoded postAndVerifyBatch call.",
+        "properties": {
+          "rollupIds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Quantity"
+            }
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Entry"
+            }
+          },
+          "immediateEntryCount": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "staticEntryCount": {
+            "$ref": "#/components/schemas/Uint"
+          },
+          "blockNumber": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "blobCount": {
+            "$ref": "#/components/schemas/Uint"
+          },
+          "payload": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Payload"
+              }
+            ],
+            "description": "The DA payload a batch carries in callData."
+          },
+          "payloadError": {
+            "type": "string",
+            "description": "Why callData holds no payload the node reads."
+          }
+        },
+        "required": [
+          "rollupIds",
+          "entries",
+          "immediateEntryCount",
+          "staticEntryCount",
+          "blockNumber",
+          "blobCount"
+        ]
+      },
       "HeldDirection": {
         "type": "object",
         "description": "Held transactions of one direction.",
@@ -783,7 +1176,7 @@
           "subscription": {
             "allOf": [
               {
-                "$ref": "#/components/schemas/Quantity"
+                "$ref": "#/components/schemas/SubscriptionId"
               }
             ],
             "description": "Subscription id eez_subscribe returned."
