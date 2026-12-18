@@ -41,8 +41,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
 
-// The Electra fixture has blocks at slots 8258 (epoch 258) and 8290 (epoch 259).
-// Fulu starts at epoch 259, so the second block is a Fulu block in the first Fulu epoch.
+// The last fixture block is a Fulu block in the first Fulu epoch.
 func TestHistoricalStateInFirstFuluEpoch(t *testing.T) {
 	const fuluForkEpoch = 259
 	cfg := clparams.MainnetBeaconConfig
@@ -59,6 +58,7 @@ func TestHistoricalStateInFirstFuluEpoch(t *testing.T) {
 	require.NoError(t, electraPre.CopyInto(preState))
 	last := blocks[len(blocks)-1]
 	require.Greater(t, last.Block.Slot, forkSlot)
+	require.Equal(t, uint64(fuluForkEpoch), last.Block.Slot/cfg.SlotsPerEpoch)
 	encoded, err := last.EncodeSSZ(nil)
 	require.NoError(t, err)
 	fuluBlock := cltypes.NewSignedBeaconBlock(&cfg, clparams.FuluVersion)

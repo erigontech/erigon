@@ -88,8 +88,8 @@ func ReadSlotData(getFn GetValFn, slot uint64) (*SlotData, error) {
 	return sd, err
 }
 
-// ReadEpochData reads the epoch row of slot. ProposerLookahead is nil for a pre-upgrade row; see
-// IsPreUpgradeEpochBoundary.
+// ReadEpochData reads the epoch row stored at slot; callers pass an epoch-start slot.
+// ProposerLookahead is nil for a pre-upgrade row; see IsPreUpgradeEpochBoundary.
 func ReadEpochData(getFn GetValFn, slot uint64, beaconConfig *clparams.BeaconChainConfig) (*EpochData, error) {
 	ed := &EpochData{
 		BeaconConfig: beaconConfig,

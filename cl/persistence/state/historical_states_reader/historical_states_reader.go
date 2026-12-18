@@ -726,16 +726,18 @@ func (r *HistoricalStatesReader) ReconstructUint64ListDump(kvGetter state_access
 		err error
 	)
 	// Try seeking <= to slot
-	for i := slot; i >= r.genesisState.Slot(); i-- {
+	for i := slot; ; i-- {
 		key := base_encoding.Encode64ToBytes4(i)
 		v, err = kvGetter(bkt, key)
 		if err != nil {
 			return err
 		}
-		if len(v) == 0 {
-			continue
+		if len(v) != 0 || i == 0 {
+			break
 		}
-		break
+	}
+	if len(v) == 0 {
+		return fmt.Errorf("%w: no %s row at or below slot %d", state_accessors.ErrHistoryRebuildRequired, bkt, slot)
 	}
 
 	var b bytes.Buffer

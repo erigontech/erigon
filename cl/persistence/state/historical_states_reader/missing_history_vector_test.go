@@ -19,6 +19,7 @@ package historical_states_reader
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -111,4 +112,25 @@ func TestReadHistoryHashVector_CorruptEntryIsHardError(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrMissingHistoryVectorData)
 	require.ErrorContains(t, err, "corrupt")
+}
+
+func TestReconstructUint64ListDump_NoRowIsRebuildRequired(t *testing.T) {
+	genesisState, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
+	require.NoError(t, err)
+	require.Zero(t, genesisState.Slot())
+
+	r := NewHistoricalStatesReader(&clparams.MainnetBeaconConfig, nil, nil, genesisState, nil, nil)
+	noRows := func(string, []byte) ([]byte, error) { return nil, nil }
+	out := solid.NewUint64ListSSZ(8)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- r.ReconstructUint64ListDump(noRows, 5, kv.ValidatorSlashings, 8, out)
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReconstructUint64ListDump did not return")
+	}
 }
