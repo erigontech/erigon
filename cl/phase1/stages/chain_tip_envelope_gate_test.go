@@ -7,16 +7,19 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	das_mock_services "github.com/erigontech/erigon/cl/das/mock_services"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -68,7 +71,12 @@ type envelopeGateFixture struct {
 
 func newEnvelopeGateFixture(t *testing.T, currentState bool) *envelopeGateFixture {
 	t.Helper()
-	cfg, graph, parentRoot, full, empty, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+	return newEnvelopeGateFixtureWithBlob(t, currentState, false)
+}
+
+func newEnvelopeGateFixtureWithBlob(t *testing.T, currentState, withBlob bool) *envelopeGateFixture {
+	t.Helper()
+	cfg, graph, parentRoot, full, empty, _ := newChainTipBatchFixtureWithBlob(t, execution_client.PayloadStatusValidated, false, withBlob)
 	f := &envelopeGateFixture{
 		cfg: cfg, graph: graph, parentRoot: parentRoot, parent: graph.parents[parentRoot],
 		full: full, empty: empty, envelope: graph.envelopes[parentRoot], key: testProposerKey(t),
@@ -211,6 +219,256 @@ func TestChildProposerSignatureChecksExpectedProposer(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, ok)
 	})
+}
+
+func (f *envelopeGateFixture) openGap(fork *cltypes.SignedBeaconBlock) *chainTipGap {
+	slot := fork.Block.Slot
+	clock := &steppedClock{EthereumClock: f.cfg.ethClock, slotsPerEpoch: f.cfg.beaconCfg.SlotsPerEpoch}
+	clock.slot.Store(slot)
+	f.cfg.ethClock = clock
+	gap := &chainTipGap{peer: ancestorPeer, parent: common.Hash{1}, slot: slot + 10, fork: fork, next: slot - 1}
+	f.cfg.chainTipGap = gap
+	return gap
+}
+
+type stalledCheckpoint struct {
+	requests int
+}
+
+func (s *stalledCheckpoint) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.requests++
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+func TestChainTipGapSkipsPreGloasAnchorAfterUpgrade(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, anchor, bid, env, _ := validAnchorEnvelopeFixture(t, 0)
+		cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+		cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
+		cfg.GloasForkEpoch = anchor.Slot() / cfg.SlotsPerEpoch
+		cfg.InitializeForkSchedule()
+		// The upgrade copies the last inline payload into a bid even if the fork slot was skipped.
+		bid.Slot = anchor.Slot() - 1
+		anchor.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: bid.Slot, Root: common.Hash{1}})
+		anchor.SetLatestExecutionPayloadBid(bid)
+		anchor.SetLatestBlockHash(bid.BlockHash)
+		store := newAnchorForkChoiceStore(t, cfg, anchor, nil)
+		client, sentinel := newChainTipBatchEnvelopeRPC(t, cfg, env)
+		sentinel.onRequest = stallEnvelopeRequest
+		f := &envelopeGateFixture{cfg: &Cfg{beaconCfg: cfg, forkChoice: store, rpc: client}}
+		f.cfg.caplinConfig.DisabledCheckpointSync = true
+		child := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+		child.Block.Slot = anchor.Slot() + 1
+		child.Block.ParentRoot = store.AnchorRoot()
+		child.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = bid.BlockHash
+		signTestBlock(t, anchor, testProposerKey(t), child)
+		f.openGap(child)
+		download := chainTipGapPart(t.Context(), log.Root(), f.cfg)
+		gapRequests := sentinel.calls
+		err := ensureAnchorEnvelopeOnce(t.Context(), t.Context(), f.cfg, nil)
+		require.Zero(t, sentinel.calls-gapRequests, "ordinary forward sync")
+		require.NoError(t, err)
+		require.Zero(t, gapRequests, "gap recovery")
+		require.True(t, download)
+	})
+}
+
+func TestChainTipGapReservesTimeForAnchorP2P(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, store, _ := newAnchorGateFixture(t)
+		f.sign(t, f.full)
+		f.openGap(f.full)
+		f.cfg.caplinConfig.DisabledCheckpointSync = false
+		transport := &stalledCheckpoint{}
+		previous, urls := http.DefaultTransport, clparams.ConfigurableCheckpointsURLs
+		defer func() {
+			http.DefaultTransport, clparams.ConfigurableCheckpointsURLs = previous, urls
+		}()
+		http.DefaultTransport = transport
+		clparams.ConfigurableCheckpointsURLs = []string{"http://checkpoint.invalid"}
+		ctx, cancel := context.WithTimeout(t.Context(), 24*time.Second)
+		defer cancel()
+		chainTipGapPart(ctx, log.Root(), f.cfg)
+		require.Equal(t, 1, transport.requests)
+		require.Equal(t, 1, f.sentinel.calls)
+		require.True(t, store.HasEnvelope(f.parentRoot))
+		require.NoError(t, ctx.Err())
+	})
+}
+
+func stallEnvelopeRequest(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestChainTipGapRetriesAfterEmptyAnchorResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, store, _ := newAnchorGateFixture(t)
+		f.sign(t, f.full)
+		f.cfg.caplinConfig.DisabledCheckpointSync = true
+		gap := f.openGap(f.full)
+		f.sentinel.onRequest = stallEnvelopeRequest
+		ctx, cancel := context.WithTimeout(t.Context(), 48*time.Second)
+		defer cancel()
+		download := chainTipGapPart(ctx, log.Root(), f.cfg)
+		require.False(t, download)
+		require.NoError(t, ctx.Err())
+		require.Same(t, gap, f.cfg.chainTipGap)
+		require.Equal(t, 1, gap.envelopeFails)
+		require.False(t, store.HasEnvelope(f.parentRoot))
+
+		f.sentinel.onRequest = nil
+		chainTipGapPart(ctx, log.Root(), f.cfg)
+		require.True(t, store.HasEnvelope(f.parentRoot))
+	})
+}
+
+func TestChainTipGapRetriesHeldAnchorWithoutFetchingAgain(t *testing.T) {
+	f, store, engine := newAnchorGateFixture(t)
+	f.sign(t, f.full)
+	gap := f.openGap(f.full)
+	engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, context.DeadlineExceeded)
+
+	require.False(t, chainTipGapPart(t.Context(), log.Root(), f.cfg))
+	requireNoAnchorVerdict(t, store, f.parentRoot)
+	require.Same(t, gap, f.cfg.chainTipGap)
+	require.Equal(t, 1, f.sentinel.calls)
+
+	engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
+	require.True(t, chainTipGapPart(t.Context(), log.Root(), f.cfg))
+	require.True(t, store.IsPayloadVerified(f.parentRoot))
+	require.Equal(t, 1, f.sentinel.calls)
+}
+
+func TestChainTipGapWaitsForForkParentColumns(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		arrive bool
+	}{{"available on last part", true}, {"unavailable", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newEnvelopeGateFixtureWithBlob(t, true, true)
+				f.sign(t, f.full)
+				gap := f.openGap(f.full)
+				available := false
+				das := das_mock_services.NewMockPeerDas(gomock.NewController(t))
+				das.EXPECT().IsDataAvailable(f.parent.Block.Slot, f.parentRoot).DoAndReturn(func(uint64, common.Hash) (bool, error) { return available, nil }).AnyTimes()
+				das.EXPECT().BackfillCustodyColumns(f.parent.Block.Slot, f.parent.Block.Slot).AnyTimes()
+				das.EXPECT().SyncColumnDataLater(f.parent).Return(nil).MinTimes(1)
+				f.cfg.peerDas = das
+				f.cfg.forkChoice.InitPeerDas(das)
+				for range 2 {
+					start := time.Now()
+					require.False(t, chainTipGapPart(t.Context(), log.Root(), f.cfg))
+					require.False(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
+					require.True(t, f.cfg.forkChoice.HasPendingExecutionPayloadEnvelope(f.parentRoot))
+					require.Same(t, gap, f.cfg.chainTipGap)
+					require.Zero(t, gap.envelopeFails)
+					require.Equal(t, time.Duration(f.cfg.beaconCfg.SecondsPerSlot)*time.Second, time.Since(start))
+				}
+				available = tc.arrive
+				require.Equal(t, tc.arrive, chainTipGapPart(t.Context(), log.Root(), f.cfg))
+				require.Equal(t, tc.arrive, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
+				require.Equal(t, 1, f.sentinel.calls)
+				if tc.arrive {
+					require.Same(t, gap, f.cfg.chainTipGap)
+				} else {
+					require.Nil(t, f.cfg.chainTipGap)
+					require.Equal(t, f.full.Block.Slot+4*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapPeerRetrySlot[ancestorPeer])
+				}
+			})
+		})
+	}
+}
+
+type gapEnvelopeCase struct {
+	name                               string
+	signed, uncheckable, stored, empty bool
+	fetched, invalid                   bool
+}
+
+func (f *envelopeGateFixture) requireGapDownload(t *testing.T, gap *chainTipGap, download bool, tc gapEnvelopeCase) {
+	t.Helper()
+	if tc.invalid {
+		require.False(t, download)
+		require.Nil(t, f.cfg.chainTipGap)
+		require.Equal(t, gap.fork.Block.Slot+4*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapPeerRetrySlot[ancestorPeer])
+		require.Zero(t, f.sentinel.calls)
+		return
+	}
+	require.True(t, download)
+	require.Same(t, gap, f.cfg.chainTipGap)
+	require.Equal(t, !tc.empty, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
+	if !tc.fetched {
+		require.Zero(t, f.sentinel.calls)
+		return
+	}
+	require.Equal(t, 1, f.sentinel.calls)
+	if tc.uncheckable {
+		requireAllDeadlinesAtMost(t, f.sentinel.deadlines, uncheckedEnvelopeFetchBudget(f.cfg))
+	} else {
+		require.Greater(t, f.sentinel.deadlines[0], uncheckedEnvelopeFetchBudget(f.cfg))
+	}
+}
+
+func TestChainTipGapDownloadPartRecoversTheForkParentEnvelope(t *testing.T) {
+	for _, tc := range []gapEnvelopeCase{
+		{name: "signed", signed: true, fetched: true},
+		{name: "signature not checkable", signed: true, uncheckable: true, fetched: true},
+		{name: "unsigned", invalid: true},
+		{name: "stored without a verdict", signed: true, stored: true},
+		{name: "EMPTY parent without an envelope", empty: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEnvelopeGateFixture(t, !tc.uncheckable)
+			if tc.signed {
+				f.sign(t, f.full)
+			}
+			if tc.stored {
+				f.graph.envelopes[f.parentRoot] = f.envelope
+			}
+			fork := f.full
+			if tc.empty {
+				fork = f.empty
+			}
+			gap := f.openGap(fork)
+			if tc.fetched {
+				peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
+				peerDas.EXPECT().BackfillCustodyColumns(f.parent.Block.Slot, f.parent.Block.Slot).Times(1)
+				f.cfg.peerDas = peerDas
+
+				failed, cancel := context.WithCancel(t.Context())
+				cancel()
+				require.NoError(t, forwardSync(failed, log.Root(), f.cfg, Args{}))
+				require.Same(t, gap, f.cfg.chainTipGap, "a part whose fetch failed keeps the gap")
+				require.False(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
+			}
+
+			download := chainTipGapPart(t.Context(), log.Root(), f.cfg)
+
+			f.requireGapDownload(t, gap, download, tc)
+		})
+	}
+}
+
+// A fork block can claim a parent envelope that peers never serve, so the gap ends with the long back-off after
+// chainTipGapEnvelopeFails parts whose fetch failed.
+func TestChainTipGapEndsAfterRepeatedForkParentEnvelopeFailures(t *testing.T) {
+	f := newEnvelopeGateFixture(t, false)
+	f.sign(t, f.full)
+	gap := f.openGap(f.full)
+	failed, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	for range 2 {
+		require.NoError(t, forwardSync(failed, log.Root(), f.cfg, Args{}))
+		require.Same(t, gap, f.cfg.chainTipGap)
+	}
+	require.NoError(t, forwardSync(failed, log.Root(), f.cfg, Args{}))
+
+	require.Nil(t, f.cfg.chainTipGap)
+	require.Equal(t, f.full.Block.Slot+4*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapPeerRetrySlot[ancestorPeer])
 }
 
 func TestChainTipBatchRejectsUnsignedFullChildBeforeFetchingParentEnvelope(t *testing.T) {
@@ -507,7 +765,7 @@ func newAnchorGateFixture(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkC
 
 func newAnchorGateFixtureWithDB(t *testing.T, db kv.RwDB) (*envelopeGateFixture, *forkchoice.ForkChoiceStore, *testExecutionEngine) {
 	t.Helper()
-	cfg, graph, anchorRoot, child, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+	cfg, graph, anchorRoot, child, empty, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
 	graph.insertOnAdd = true
 	anchor := graph.parentState
 	envelope := graph.envelopes[anchorRoot]
@@ -527,7 +785,7 @@ func newAnchorGateFixtureWithDB(t *testing.T, db kv.RwDB) (*envelopeGateFixture,
 	cfg.gloasPayloadValidator = store
 	cfg.chainTipRejections = newChainTipRejections(time.Hour, nil)
 	cfg.chainTipRejections.lastLog = time.Now()
-	f := &envelopeGateFixture{cfg: cfg, graph: graph, parentRoot: anchorRoot, parent: anchorBlock, full: child, envelope: envelope, key: testProposerKey(t)}
+	f := &envelopeGateFixture{cfg: cfg, graph: graph, parentRoot: anchorRoot, parent: anchorBlock, full: child, empty: empty, envelope: envelope, key: testProposerKey(t)}
 	cfg.rpc, f.sentinel = newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, envelope)
 	cfg.caplinConfig.DisabledCheckpointSync = true
 	return f, store, engine
@@ -554,27 +812,54 @@ func TestEnsureAnchorEnvelopeSkipsFetchForUnsignedFullChild(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 
-	err := ensureAnchorEnvelopeOnce(ctx, f.cfg, f.full)
+	err := ensureAnchorEnvelopeOnce(ctx, ctx, f.cfg, f.full)
 
 	require.ErrorIs(t, err, errUnexpectedProposerSignature)
 	require.Zero(t, f.sentinel.calls)
 	require.Zero(t, hits.Load())
 
 	f.cfg.caplinConfig.DisabledCheckpointSync = true
-	require.NoError(t, ensureAnchorEnvelopeOnce(ctx, f.cfg, nil))
+	require.NoError(t, ensureAnchorEnvelopeOnce(ctx, ctx, f.cfg, nil))
 	require.Equal(t, 1, f.sentinel.calls)
 }
 
+func TestChainTipBatchValidatesAnchorUnderImportDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, store, engine := newAnchorGateFixture(t)
+		f.cfg.caplinConfig.DisabledCheckpointSync = true
+		f.sign(t, f.full)
+		engine.newPayloadFn = func(ctx context.Context, _ *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+			if err := common.Sleep(ctx, 2*time.Second); err != nil {
+				return execution_client.PayloadStatusNone, err
+			}
+			return execution_client.PayloadStatusValidated, nil
+		}
+		fetchCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		processChainTipBatch(t.Context(), fetchCtx, f.cfg, Args{targetSlot: f.full.Block.Slot}, []*cltypes.SignedBeaconBlock{f.full}, make(map[common.Hash]struct{}), make(map[common.Hash]error))
+		require.Equal(t, 1, f.sentinel.calls)
+		requireAllDeadlinesAtMost(t, f.sentinel.deadlines, time.Second)
+		require.ErrorIs(t, fetchCtx.Err(), context.DeadlineExceeded)
+		require.True(t, store.IsPayloadVerified(f.parentRoot))
+	})
+}
+
 func TestEnsureAnchorEnvelopeFetchesForUncheckedChild(t *testing.T) {
-	f, _, _ := newAnchorGateFixture(t)
-	f.full.Block.Slot += 2 * f.cfg.beaconCfg.SlotsPerEpoch
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	f, _, engine := newAnchorGateFixture(t)
+	f.full.Block.Slot += 3 * f.cfg.beaconCfg.SlotsPerEpoch
+	ctx, cancel := context.WithTimeout(t.Context(), 24*time.Second)
 	defer cancel()
+	var validationDeadline time.Time
+	engine.newPayloadFn = func(ctx context.Context, _ *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+		validationDeadline, _ = ctx.Deadline()
+		return execution_client.PayloadStatusValidated, nil
+	}
 
-	err := ensureAnchorEnvelopeOnce(ctx, f.cfg, f.full)
-
-	require.NotErrorIs(t, err, errUnexpectedProposerSignature)
+	require.NoError(t, ensureAnchorEnvelopeOnce(ctx, ctx, f.cfg, f.full))
 	require.Equal(t, 1, f.sentinel.calls)
+	requireAllDeadlinesAtMost(t, f.sentinel.deadlines, uncheckedEnvelopeFetchBudget(f.cfg))
+	deadline, _ := ctx.Deadline()
+	require.Equal(t, deadline, validationDeadline)
 }
 
 func TestForwardSyncDoesNotFetchOrBanForUnsignedChildOfAnchor(t *testing.T) {
@@ -583,7 +868,7 @@ func TestForwardSyncDoesNotFetchOrBanForUnsignedChildOfAnchor(t *testing.T) {
 	defer cancel()
 	anchorSlot := store.AnchorSlot()
 
-	frontier, err := processDownloadedBlockBatches(ctx, log.Root(), f.cfg, anchorSlot, false, []*cltypes.SignedBeaconBlock{f.full}, nil)
+	frontier, _, err := processDownloadedBlockBatches(ctx, ctx, log.Root(), f.cfg, anchorSlot, false, []*cltypes.SignedBeaconBlock{f.full}, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, anchorSlot, frontier)
