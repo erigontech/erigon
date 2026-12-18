@@ -156,15 +156,16 @@ func FetchEnvelopeByRoot(
 	blockByRoot func(common.Hash) (*cltypes.SignedBeaconBlock, bool),
 	root common.Hash,
 	validate EnvelopeValidator,
-) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
 	validateBlock := NewEnvelopeBlockValidator(beaconCfg, blockByRoot)
-	envelopes, _, err := RequestEnvelopesFrantically(ctx, r, [][32]byte{root}, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+	ban := BanOnce(r.BanPeerForInvalidData)
+	envelopes, servedBy, err := RequestEnvelopesFrantically(ctx, r, [][32]byte{root}, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
 		if err := validateBlock(envelope); err != nil {
 			return err
 		}
 		return validate(envelope)
-	}, r.BanPeerForInvalidData)
-	return envelopes[root], err
+	}, ban)
+	return envelopes[root], func(ctx context.Context) { ban(ctx, servedBy[root]) }, err
 }
 
 func waitForEnvelopeRetry(ctx context.Context) {

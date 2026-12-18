@@ -605,7 +605,7 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 				envErr := cfg.forkChoice.OnExecutionPayload(importCtx, env, false, canValidateGloasPayloads(cfg) && !wasStored)
 				if envErr != nil {
 					log.Debug("[chainTipSync] failed to apply parent envelope", "slot", block.Block.Slot, "err", envErr)
-					banEnvelopePeerForBadSignature(importCtx, ban, servedBy, parentRoot, envErr)
+					banEnvelopePeerForBadSignature(context.WithoutCancel(importCtx), ban, servedBy, parentRoot, envErr)
 				}
 				parentBlock := parentBlockByRoot(parentRoot)
 				if parentBlock != nil {
@@ -681,7 +681,7 @@ func fetchAndApplyEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte) {
 	for root, env := range envelopes {
 		if err := cfg.forkChoice.OnExecutionPayload(ctx, env, true, canValidateGloasPayloads(cfg)); err != nil {
 			log.Debug("[chainTipSync] failed to apply recovered GLOAS envelope", "beaconBlockRoot", env.Message.BeaconBlockRoot, "err", err)
-			banEnvelopePeerForBadSignature(ctx, ban, servedBy, root, err)
+			banEnvelopePeerForBadSignature(context.WithoutCancel(ctx), ban, servedBy, root, err)
 		}
 	}
 }
@@ -1177,7 +1177,7 @@ func waitForSelectedHeadEnvelope(
 			}
 			if err := store.OnExecutionPayload(pollCtx, envelope, true, validatePayload); err != nil {
 				log.Debug("[chainTipSync] failed to apply selected head envelope", "headRoot", headRoot, "err", err)
-				banEnvelopePeerForBadSignature(pollCtx, hooks.ban, servedBy, headRoot, err)
+				banEnvelopePeerForBadSignature(context.WithoutCancel(pollCtx), hooks.ban, servedBy, headRoot, err)
 			}
 		}()
 	}

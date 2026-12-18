@@ -102,6 +102,42 @@ func TestWaitForSelectedHeadEnvelopeBansPeerServingBadSignature(t *testing.T) {
 	}
 }
 
+type slowBadSignatureStore struct{}
+
+func (slowBadSignatureStore) HasEnvelope(common.Hash) bool        { return false }
+func (slowBadSignatureStore) IsEnvelopeRejected(common.Hash) bool { return false }
+func (slowBadSignatureStore) IsBlockInvalid(common.Hash) bool     { return false }
+func (slowBadSignatureStore) GetRecentExecutionPayloadStatusByRoot(common.Hash) (execution_client.PayloadStatus, bool) {
+	return execution_client.PayloadStatusNone, false
+}
+
+func (slowBadSignatureStore) OnExecutionPayload(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool) error {
+	time.Sleep(200 * time.Millisecond)
+	return fmt.Errorf("%w: wrong key", eth2.ErrInvalidEnvelopeSignature)
+}
+
+func TestWaitForSelectedHeadEnvelopeLateBanUsesLiveContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		headRoot := common.HexToHash("0x1234")
+		envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: headRoot}}
+		var banned bool
+		var banCtxErr error
+		requestDone := make(chan struct{})
+
+		waitForSelectedHeadEnvelope(t.Context(), slowBadSignatureStore{}, func(context.Context, [][32]byte) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, map[common.Hash]string, error) {
+			time.Sleep(1900 * time.Millisecond)
+			return map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{headRoot: envelope}, map[common.Hash]string{headRoot: "envelope-peer"}, nil
+		}, headRoot, 2*time.Second, true, false, selectedHeadEnvelopeRequestHooks{
+			ban:  func(ctx context.Context, _ string) { banned, banCtxErr = true, ctx.Err() },
+			done: func() { close(requestDone) },
+		})
+		<-requestDone
+
+		require.True(t, banned)
+		require.NoError(t, banCtxErr)
+	})
+}
+
 type parentEnvelopeBatch struct {
 	cfg        *Cfg
 	graph      *chainTipBatchForkGraph
@@ -140,6 +176,19 @@ func TestChainTipBatchBansPeerServingBadParentEnvelopeSignature(t *testing.T) {
 			require.Equal(t, []string{"envelope-peer"}, b.sentinel.banCalls())
 		})
 	}
+
+	t.Run("late ban uses live context", func(t *testing.T) {
+		b := newParentEnvelopeBatch(t, func(b *parentEnvelopeBatch) [][]byte {
+			return [][]byte{encodeEnvelopeResponse(t, b.cfg.beaconCfg, withBadSignature(t, b.cfg.beaconCfg, b.graph, b.valid, wrongKeySignature))}
+		})
+		importCtx, cancel := context.WithCancel(t.Context())
+		b.sentinel.onRequest = func(context.Context) error { cancel(); return nil }
+		fetchCtx, cancelFetch := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancelFetch()
+		processChainTipBatch(importCtx, fetchCtx, b.cfg, Args{targetSlot: b.children[0].Block.Slot + 1}, b.children[:1], make(map[common.Hash]struct{}), make(map[common.Hash]error))
+		require.Equal(t, []string{"envelope-peer"}, b.sentinel.banCalls())
+		require.Equal(t, []error{nil}, b.sentinel.banCtxErrs)
+	})
 
 	t.Run("stored envelope", func(t *testing.T) {
 		b := newParentEnvelopeBatch(t, func(b *parentEnvelopeBatch) [][]byte {
@@ -249,6 +298,17 @@ func TestFetchAndApplyEnvelopesBansBadSignaturePeer(t *testing.T) {
 		f.serve(t, []*cltypes.SignedExecutionPayloadEnvelope{withBadSignature(t, f.cfg.beaconCfg, f.graph, f.valid[root], wrongKeySignature)})
 		f.run(t)
 		require.Equal(t, []string{"envelope-peer"}, f.sentinel.banCalls())
+	})
+
+	t.Run("late ban uses live context", func(t *testing.T) {
+		f := newFetchAndApplyFixture(t, 0)
+		root := common.Hash(f.roots[0])
+		f.serve(t, []*cltypes.SignedExecutionPayloadEnvelope{withBadSignature(t, f.cfg.beaconCfg, f.graph, f.valid[root], wrongKeySignature)})
+		ctx, cancel := context.WithCancel(t.Context())
+		f.sentinel.onRequest = func(context.Context) error { cancel(); return nil }
+		fetchAndApplyEnvelopes(ctx, f.cfg, f.roots)
+		require.Equal(t, []string{"envelope-peer"}, f.sentinel.banCalls())
+		require.Equal(t, []error{nil}, f.sentinel.banCtxErrs)
 	})
 
 	for _, tc := range []struct {

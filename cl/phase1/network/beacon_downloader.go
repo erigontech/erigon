@@ -580,7 +580,7 @@ Process:
 
 	var envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
 	var servedBy map[common.Hash]string
-	ban := f.newEnvelopeBan()
+	ban := BanOnce(f.rpc.BanPeerForInvalidData)
 	var nextGloasLookahead *cltypes.SignedBeaconBlock
 	nextGloasCursor := nextSlotAfterRange(resp.rangeStart, resp.rangeCount)
 	if hasGloasBlocks {
@@ -613,7 +613,7 @@ Process:
 
 	var invalidEnvelopePeer string
 	defer func() {
-		if invalidEnvelopePeer != "" && ban != nil {
+		if invalidEnvelopePeer != "" {
 			ban(ctx, invalidEnvelopePeer)
 		}
 	}()
@@ -821,10 +821,6 @@ func (f *ForwardBeaconDownloader) fetchGloasEnvelopes(
 	return envelopes, servedBy
 }
 
-func (f *ForwardBeaconDownloader) newEnvelopeBan() func(context.Context, string) {
-	return BanOnce(f.rpc.BanPeerForInvalidData)
-}
-
 // ImportHeldGloasTip processes the held Gloas block, then passes it to importTip with the envelope that arrives within
 // envelopeTimeout (nil if none) and the time the fetch ended, and reports whether both succeeded. A tip whose fetch
 // or processing is cut short by ctx cancellation is kept with its retry slot. Otherwise a tip that processing rejects is
@@ -855,7 +851,7 @@ func (f *ForwardBeaconDownloader) ImportHeldGloasTip(ctx context.Context, envelo
 		p2pTimeout /= 2
 	}
 	p2pCtx, cancelP2P := context.WithTimeout(envelopeCtx, p2pTimeout)
-	ban := f.newEnvelopeBan()
+	ban := BanOnce(f.rpc.BanPeerForInvalidData)
 	envelopes, servedBy := f.fetchGloasEnvelopes(envelopeCtx, p2pCtx, tipPeer, blocks, [][32]byte{root}, ban)
 	receivedAt := time.Now()
 	cancelP2P()
@@ -866,7 +862,7 @@ func (f *ForwardBeaconDownloader) ImportHeldGloasTip(ctx context.Context, envelo
 
 	var invalidEnvelopePeer string
 	defer func() {
-		if invalidEnvelopePeer != "" && ban != nil {
+		if invalidEnvelopePeer != "" {
 			ban(ctx, invalidEnvelopePeer)
 		}
 	}()

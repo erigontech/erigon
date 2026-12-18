@@ -1679,13 +1679,15 @@ func TestFetchParentEnvelopesKeepsValidEnvelopesWhenAnotherRootStaysInvalid(t *t
 	defer cancel()
 
 	envelopes := make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
-	fetchParentEnvelopes(ctx, stageCfg, [][32]byte{rootA, rootB}, envelopes, make(map[common.Hash]string), network2.NewEnvelopeBlockValidator(cfg, func(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	servedBy := make(map[common.Hash]string)
+	fetchParentEnvelopes(ctx, stageCfg, [][32]byte{rootA, rootB}, envelopes, servedBy, network2.NewEnvelopeBlockValidator(cfg, func(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
 		block, ok := blocks[root]
 		return block, ok
 	}), stageCfg.rpc.BanPeerForInvalidData)
 
 	require.Contains(t, envelopes, common.Hash(rootB))
 	require.NotContains(t, envelopes, common.Hash(rootA))
+	require.Equal(t, map[common.Hash]string{rootB: "envelope-peer"}, servedBy)
 }
 
 func TestAnchorEnvelopeMatches(t *testing.T) {

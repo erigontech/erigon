@@ -1154,7 +1154,7 @@ func TestFetchEnvelopeByRootBansOnlyPeerInvalid(t *testing.T) {
 				sentinel := &envelopeResponseSentinel{response: response.Bytes()}
 				client := rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock)
 
-				got, err := FetchEnvelopeByRoot(t.Context(), client, cfg, blockLookup([]*cltypes.SignedBeaconBlock{block}), root, failWith(tc.validateErr))
+				got, banServer, err := FetchEnvelopeByRoot(t.Context(), client, cfg, blockLookup([]*cltypes.SignedBeaconBlock{block}), root, failWith(tc.validateErr))
 
 				require.NoError(t, err)
 				require.Equal(t, tc.wantEnvelope, got != nil)
@@ -1164,6 +1164,11 @@ func TestFetchEnvelopeByRootBansOnlyPeerInvalid(t *testing.T) {
 					require.Empty(t, sentinel.banned)
 				}
 				require.Empty(t, sentinel.plainBanned)
+				if tc.wantEnvelope {
+					banServer(t.Context())
+					banServer(t.Context())
+					require.Len(t, sentinel.banned, 1)
+				}
 			})
 		})
 	}
@@ -1249,6 +1254,73 @@ func TestRequestEnvelopesFranticallyAttributesFirstAcceptedPeer(t *testing.T) {
 			require.Contains(t, received, blockRoot)
 			require.Equal(t, map[common.Hash]string{blockRoot: "range-peer"}, servedBy)
 		})
+	})
+}
+
+func shortenEnvelopeRequestTimers(t *testing.T) {
+	previousExpiration := requestEnvelopeBatchExpiration
+	previousRetryInterval := requestEnvelopeRetryInterval
+	requestEnvelopeBatchExpiration = 200 * time.Millisecond
+	requestEnvelopeRetryInterval = time.Millisecond
+	t.Cleanup(func() {
+		requestEnvelopeBatchExpiration = previousExpiration
+		requestEnvelopeRetryInterval = previousRetryInterval
+	})
+}
+
+func TestFetchEnvelopeByRootBanServerSharesBanWithFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		shortenEnvelopeRequestTimers(t)
+		cfg := gloasFromGenesisConfig()
+		cfg.InitializeForkSchedule()
+		clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+		digest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
+		require.NoError(t, err)
+		block, envelope, root := makeFullGloasTipAndEnvelope(t, cfg, 10)
+		var response bytes.Buffer
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, envelope, digest[:]...))
+		sentinel := &envelopeResponseSentinel{response: response.Bytes()}
+		client := rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock)
+		calls := 0
+		validate := func(*cltypes.SignedExecutionPayloadEnvelope) error {
+			calls++
+			if calls == 1 {
+				return fmt.Errorf("%w: wrong key", eth2.ErrInvalidEnvelopeSignature)
+			}
+			return nil
+		}
+
+		got, banServer, err := FetchEnvelopeByRoot(t.Context(), client, cfg, blockLookup([]*cltypes.SignedBeaconBlock{block}), root, validate)
+
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		require.Len(t, sentinel.banned, 1)
+		banServer(t.Context())
+		require.Len(t, sentinel.banned, 1)
+	})
+}
+
+func TestRequestEnvelopesFranticallyKeepsServedByWhenBatchExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		shortenEnvelopeRequestTimers(t)
+		cfg := gloasFromGenesisConfig()
+		cfg.InitializeForkSchedule()
+		clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+		digest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
+		require.NoError(t, err)
+		_, envelope, root := makeFullGloasTipAndEnvelope(t, cfg, 10)
+		var response bytes.Buffer
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, envelope, digest[:]...))
+		client := rpc.NewBeaconRpcP2P(t.Context(), &envelopeResponseSentinel{response: response.Bytes()}, cfg, clock)
+		missingRoot := common.Hash{9}
+
+		received, servedBy, err := RequestEnvelopesFrantically(t.Context(), client, [][32]byte{root, missingRoot},
+			func(*cltypes.SignedExecutionPayloadEnvelope) error { return nil }, nil)
+
+		require.NoError(t, err)
+		require.Contains(t, received, root)
+		require.NotContains(t, received, missingRoot)
+		require.Equal(t, map[common.Hash]string{root: "mixed-response-peer"}, servedBy)
 	})
 }
 

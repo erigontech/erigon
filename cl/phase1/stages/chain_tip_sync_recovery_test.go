@@ -113,16 +113,17 @@ func (g *chainTipBatchForkGraph) replayCount(root common.Hash) int {
 
 type chainTipBatchEnvelopeSentinel struct {
 	sentinelproto.SentinelClient
-	response  []byte
-	responses [][]byte
-	calls     int
-	onRequest func(context.Context) error
-	banMu     sync.Mutex
-	banned    []string
-	plainBans []string
-	deadlines []time.Duration
-	requests  []chainTipBatchEnvelopeRequest
-	lastData  []byte
+	response   []byte
+	responses  [][]byte
+	calls      int
+	onRequest  func(context.Context) error
+	banMu      sync.Mutex
+	banned     []string
+	banCtxErrs []error
+	plainBans  []string
+	deadlines  []time.Duration
+	requests   []chainTipBatchEnvelopeRequest
+	lastData   []byte
 }
 
 func (s *chainTipBatchEnvelopeSentinel) banCalls() []string {
@@ -185,10 +186,11 @@ func (s *chainTipBatchEnvelopeSentinel) BanPeer(_ context.Context, peer *sentine
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
-func (s *chainTipBatchEnvelopeSentinel) BanPeerForInvalidData(_ context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+func (s *chainTipBatchEnvelopeSentinel) BanPeerForInvalidData(ctx context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
 	s.banMu.Lock()
 	defer s.banMu.Unlock()
 	s.banned = append(s.banned, peer.Pid)
+	s.banCtxErrs = append(s.banCtxErrs, ctx.Err())
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
