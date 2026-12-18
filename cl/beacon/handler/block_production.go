@@ -1796,6 +1796,9 @@ func (a *ApiHandler) produceBeaconBody(
 	beaconBody.RandaoReveal = randaoReveal
 	beaconBody.Graffiti = graffiti
 	beaconBody.Version = stateVersion
+	if stateVersion.AfterOrEqual(clparams.FuluVersion) {
+		beaconBody.Eth1Data = baseState.Eth1Data().Copy()
+	}
 
 	payloadSource, err := a.resolveExecutionPayloadSource(baseState, baseBlockRoot, targetSlot, stateVersion)
 	if err != nil {
