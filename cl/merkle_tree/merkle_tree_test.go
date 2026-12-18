@@ -2,6 +2,7 @@ package merkle_tree_test
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"testing"
 
@@ -30,6 +31,10 @@ func TestGetDepth(t *testing.T) {
 		17: 5,
 		32: 5,
 		33: 6,
+
+		1 << 63:        63,
+		1<<63 + 1:      64,
+		math.MaxUint64: 64,
 	}
 
 	for v, expectedDepth := range testCases {
