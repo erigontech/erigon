@@ -51,6 +51,43 @@ Prometheus metrics of the EEZ roles, served at the node's metrics endpoint (`--m
 | `eez_sequencer_heads_dropped_total` | counter | | Signed heads the publisher did not take |
 | `eez_sequencer_announcement_failures_total` | counter | | Unsafe-block announcements not signed |
 
+## Answer latency
+
+| Name | Type | Labels | Meaning |
+|---|---|---|---|
+| `eez_sequencer_answer_seconds` | histogram | `kind`: `live`, `future`, `sync_plain`, `sync` | From issuing a ticket to taking a composer's answer |
+
+## Cross-chain fronts
+
+| Name | Type | Labels | Meaning |
+|---|---|---|---|
+| `eez_ingress_held_total` | counter | `direction`: `inbound`, `outbound` | Cross-chain transactions admitted to the held pool |
+| `eez_ingress_refused_total` | counter | `direction`; `reason`, the `reason` of `eez.ingress.refused` | Cross-chain transactions refused |
+
+## Composer
+
+| Name | Type | Labels | Meaning |
+|---|---|---|---|
+| `eez_held_queued` | gauge | `direction` | Held transactions waiting for a Sync slot |
+| `eez_held_in_flight` | gauge | `direction` | Held transactions built into a block, or past their nonce, held until that is final |
+| `eez_held_exits_total` | counter | `reason`: `refused`, `behind_refused`, `attempts`, `exclusions`, `cannot_compose`, `nonce_spent`, `behind_evicted` | Held transactions that left the pool unsettled: the prover refused their batch for them, or for one ahead of them in their sender's nonce chain; their blocks or bundles failed, or their bundles missed their target, too often; they could not compose; their nonce passed outside the composer's blocks and is final; one ahead of them was evicted |
+| `eez_composer_sync_slots_total` | counter | `outcome`: `built`, `nothing`, `late`, `not_ready`, `failed` | Rich Sync tickets answered, as `eez_composerStatus` names the outcome |
+
+## Poster
+
+| Name | Type | Labels | Meaning |
+|---|---|---|---|
+| `eez_poster_sent_total` | counter | `kind`: `effects`, `anchor`, `chunk` | Postings handed to L1 |
+| `eez_poster_send_failures_total` | counter | | Postings not sent |
+| `eez_poster_verdicts_total` | counter | `verdict`: `settled`, `settled_partially`, `failed`, `dropped` | Verdicts on sent postings: landed for `settled` and `settled_partially`, missed for `failed` and `dropped` |
+
+## Prover client
+
+| Name | Type | Labels | Meaning |
+|---|---|---|---|
+| `eez_prover_attest_seconds` | histogram | `attester`: address | From asking for a window's proof to its attestation |
+| `eez_prover_failures_total` | counter | `attester` | Windows the prover did not attest |
+
 ## Attester
 
 | Name | Type | Labels | Meaning |
