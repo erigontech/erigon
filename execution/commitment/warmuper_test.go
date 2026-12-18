@@ -294,7 +294,7 @@ func TestWarmupKeyStopsAtOversizedLength(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := &limitedBranchContext{data: tc.data}
 			w := &Warmuper{maxDepth: WarmupMaxDepth}
-			require.NotPanics(t, func() { w.warmupKey(ctx, tc.key, 0) })
+			w.warmupKey(ctx, tc.key, 0)
 			require.Equal(t, 1, ctx.calls)
 		})
 	}
