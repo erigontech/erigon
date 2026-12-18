@@ -489,9 +489,7 @@ func (tx *Tx) NewMemBatch(ioMetrics any) kv.TemporalMemBatch {
 	return state.NewTemporalMemBatch(tx, tx.db.RwDB, ioMetrics)
 }
 
-// ST1016 is reported here, not on AsyncClone: staticcheck aggregates the
-// finding for the whole RwTx type at one representative method.
-func (tx *RwTx) Apply(ctx context.Context, f func(tx kv.Tx) error) error { //nolint:staticcheck
+func (tx *RwTx) Apply(ctx context.Context, f func(tx kv.Tx) error) error {
 	tx.tx.mu.RLock()
 	applyTx := tx.RwTx
 	tx.tx.mu.RUnlock()
@@ -522,41 +520,6 @@ func (tx *RwTx) Rollback() {
 	rb := tx.RwTx
 	tx.RwTx = nil
 	rb.Rollback()
-}
-
-type asyncClone struct {
-	RwTx
-}
-
-// this is needed to create a clone that can be passed
-// to external go rooutines - they are intended as slaves
-// so should never commit or rollback the master transaction
-//
-// The receiver stays "rwtx", not "tx" like RwTx's other methods: renaming it
-// would make the embedded tx{} composite literal below ambiguous with the receiver.
-func (rwtx *RwTx) AsyncClone(asyncTx kv.RwTx) *asyncClone {
-	return &asyncClone{
-		RwTx{
-			RwTx: asyncTx,
-			tx: tx{
-				db:      rwtx.db,
-				aggtx:   rwtx.aggtx,
-				blocktx: rwtx.blocktx,
-				ctx:     rwtx.ctx,
-			},
-		},
-	}
-}
-
-func (tx *asyncClone) ApplyChan() mdbx.TxApplyChan {
-	return tx.RwTx.RwTx.(mdbx.TxApplySource).ApplyChan()
-}
-
-func (tx *asyncClone) Commit() error {
-	return errors.New("can't commit cloned tx")
-}
-
-func (tx *asyncClone) Rollback() {
 }
 
 func (tx *tx) closeFilesView() {
