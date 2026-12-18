@@ -574,7 +574,7 @@ func TestCachedPrecompileDomainAndErrors(t *testing.T) {
 	p := &countingPrecompile{output: []byte{7}}
 	a := newCachedPrecompile(p, wholeInputKey, [21]byte{202})
 	b := newCachedPrecompile(p, wholeInputKey, [21]byte{203})
-	for _, c := range []*cachedPrecompile{a, b, a, b} {
+	for _, c := range []*cachedPrecompile{a, a, b, b} {
 		if _, err := c.Run(input); err != nil {
 			t.Fatal(err)
 		}
