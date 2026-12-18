@@ -473,6 +473,35 @@
     "evidence": "exercised"
   },
   {
+    "file": "db/snapshotsync/fileset/rules.go",
+    "decl": "StaleNonMaximal",
+    "rules": [
+      "Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset",
+      "Coordinates.pastTip",
+      "Coordinates.properSubsetOf"
+    ],
+    "hash": "cfe9c1ba9796f0b9",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset",
+      "Coordinates.properSubsetOf"
+    ]
+  },
+  {
+    "file": "db/snapshotsync/fileset/rules.go",
+    "decl": "StalePastTip",
+    "rules": [
+      "Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset",
+      "Coordinates.pastTip",
+      "Coordinates.properSubsetOf"
+    ],
+    "hash": "d9f097939ff67efd",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.pastTip"
+    ]
+  },
+  {
     "file": "db/snapshotsync/preverified_filter.go",
     "decl": "NewPruneKeeper",
     "rules": [
@@ -683,6 +712,23 @@
   },
   {
     "file": "db/state/dirty_files.go",
+    "decl": "checkForVisibility",
+    "rules": [
+      "Coordinates.Constituent",
+      "Coordinates.Declared",
+      "Coordinates.Held",
+      "Coordinates.complete",
+      "Coordinates.visible"
+    ],
+    "hash": "b660c6db3587cc13",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.complete",
+      "Coordinates.visible"
+    ]
+  },
+  {
+    "file": "db/state/dirty_files.go",
     "decl": "gapReport",
     "rules": [
       "Availability.a_contiguous_listing_names_no_gap",
@@ -709,6 +755,7 @@
     "rules": [
       "Coordinates.Span",
       "Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start",
+      "Coordinates.an_anchored_tail_preserves_tiling",
       "Coordinates.endsInsideStep",
       "Coordinates.spansOverlap",
       "Coordinates.tail",
@@ -718,6 +765,7 @@
     "evidence": "exercised",
     "tags": [
       "Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start",
+      "Coordinates.an_anchored_tail_preserves_tiling",
       "Coordinates.tail"
     ]
   },
@@ -844,6 +892,7 @@
     "rules": [
       "Coordinates.Span",
       "Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start",
+      "Coordinates.an_anchored_tail_preserves_tiling",
       "Coordinates.endsInsideStep",
       "Coordinates.spansOverlap",
       "Coordinates.tail",
@@ -853,7 +902,23 @@
     "evidence": "exercised",
     "tags": [
       "Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start",
+      "Coordinates.an_anchored_tail_preserves_tiling",
       "Coordinates.tail"
+    ]
+  },
+  {
+    "file": "db/state/history.go",
+    "decl": "coverageEnd",
+    "rules": [
+      "Coordinates.coverageEnd",
+      "Coordinates.coverageEndFrom",
+      "Coordinates.tiles"
+    ],
+    "hash": "9976bf6158b2981d",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.coverageEnd",
+      "Coordinates.tiles"
     ]
   },
   {

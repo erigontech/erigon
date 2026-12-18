@@ -917,6 +917,52 @@ var SnapshotsyncCanonicalName = Translation{
 	},
 }
 
+// FilesetStaleNonMaximal is the recorded translation of 3 rules into
+// db/snapshotsync/fileset/rules.go, StaleNonMaximal.
+//
+// Rules carried:
+//   - Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.pastTip, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.properSubsetOf, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.StaleNonMaximal].
+//
+// Code hash cfe9c1ba9796f0b9; a test runs it.
+var FilesetStaleNonMaximal = Translation{
+	File:     "db/snapshotsync/fileset/rules.go",
+	Decl:     "StaleNonMaximal",
+	Hash:     "cfe9c1ba9796f0b9",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_partial_overlap_is_neither_past_tip_nor_a_proper_subset,
+		Coordinates_pastTip,
+		Coordinates_properSubsetOf,
+	},
+}
+
+// FilesetStalePastTip is the recorded translation of 3 rules into
+// db/snapshotsync/fileset/rules.go, StalePastTip.
+//
+// Rules carried:
+//   - Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.pastTip, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.properSubsetOf, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.StalePastTip].
+//
+// Code hash d9f097939ff67efd; a test runs it.
+var FilesetStalePastTip = Translation{
+	File:     "db/snapshotsync/fileset/rules.go",
+	Decl:     "StalePastTip",
+	Hash:     "d9f097939ff67efd",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_partial_overlap_is_neither_past_tip_nor_a_proper_subset,
+		Coordinates_pastTip,
+		Coordinates_properSubsetOf,
+	},
+}
+
 // SnapshotsyncNewPruneKeeper is the recorded translation of 4 rules into
 // db/snapshotsync/preverified_filter.go, NewPruneKeeper.
 //
@@ -1329,6 +1375,31 @@ var StateFilesItemIsRawTxN = Translation{
 	},
 }
 
+// StateCheckForVisibility is the recorded translation of 5 rules into
+// db/state/dirty_files.go, checkForVisibility.
+//
+// Rules carried:
+//   - Coordinates.Constituent, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.Declared, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.Held, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.complete, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.visible, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash b660c6db3587cc13; a test runs it.
+var StateCheckForVisibility = Translation{
+	File:     "db/state/dirty_files.go",
+	Decl:     "checkForVisibility",
+	Hash:     "b660c6db3587cc13",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_Constituent,
+		Coordinates_Declared,
+		Coordinates_Held,
+		Coordinates_complete,
+		Coordinates_visible,
+	},
+}
+
 // StateGapReport is the recorded translation of 3 rules into
 // db/state/dirty_files.go, gapReport.
 //
@@ -1371,12 +1442,13 @@ var StateVisibilityRefusal = Translation{
 	},
 }
 
-// StateDomainDomainRetireDestPaths is the recorded translation of 6 rules
+// StateDomainDomainRetireDestPaths is the recorded translation of 7 rules
 // into db/state/domain.go, Domain.domainRetireDestPaths.
 //
 // Rules carried:
 //   - Coordinates.Span, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.an_anchored_tail_preserves_tiling, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.endsInsideStep, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.spansOverlap, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.tail, in spec/lean/Storage/Coordinates.lean
@@ -1391,6 +1463,7 @@ var StateDomainDomainRetireDestPaths = Translation{
 	Rules: []Rule{
 		Coordinates_Span,
 		Coordinates_a_tail_must_be_anchored_at_the_frontier_not_the_step_start,
+		Coordinates_an_anchored_tail_preserves_tiling,
 		Coordinates_endsInsideStep,
 		Coordinates_spansOverlap,
 		Coordinates_tail,
@@ -1631,12 +1704,13 @@ var ExecctxSharedDomainsResolvePrevVal = Translation{
 	},
 }
 
-// StateHistoryHistoryRetireDestPaths is the recorded translation of 6 rules
+// StateHistoryHistoryRetireDestPaths is the recorded translation of 7 rules
 // into db/state/history.go, History.historyRetireDestPaths.
 //
 // Rules carried:
 //   - Coordinates.Span, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.an_anchored_tail_preserves_tiling, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.endsInsideStep, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.spansOverlap, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.tail, in spec/lean/Storage/Coordinates.lean
@@ -1651,10 +1725,32 @@ var StateHistoryHistoryRetireDestPaths = Translation{
 	Rules: []Rule{
 		Coordinates_Span,
 		Coordinates_a_tail_must_be_anchored_at_the_frontier_not_the_step_start,
+		Coordinates_an_anchored_tail_preserves_tiling,
 		Coordinates_endsInsideStep,
 		Coordinates_spansOverlap,
 		Coordinates_tail,
 		Coordinates_the_frontier_test_does_not_look_at_where_a_span_begins,
+	},
+}
+
+// StateCoverageEnd is the recorded translation of 3 rules into
+// db/state/history.go, coverageEnd.
+//
+// Rules carried:
+//   - Coordinates.coverageEnd, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.coverageEndFrom, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.tiles, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 9976bf6158b2981d; a test runs it.
+var StateCoverageEnd = Translation{
+	File:     "db/state/history.go",
+	Decl:     "coverageEnd",
+	Hash:     "9976bf6158b2981d",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_coverageEnd,
+		Coordinates_coverageEndFrom,
+		Coordinates_tiles,
 	},
 }
 

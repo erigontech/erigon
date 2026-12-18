@@ -48,6 +48,8 @@ type Tagged struct {
 	Range
 }
 
+// spec:Coordinates.pastTip
+//
 // StalePastTip returns the indices of items violating the tip
 // invariant: item I is stale iff I.To > tip.
 //
@@ -64,6 +66,9 @@ func StalePastTip(items []Tagged, tip uint64) []int {
 	return out
 }
 
+// spec:Coordinates.properSubsetOf
+// spec:Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset
+//
 // StaleNonMaximal returns the indices of items violating the
 // maximality invariant: item I is stale if it is a proper subset of
 // some other item J (J.From ≤ I.From, J.To ≥ I.To, at least one

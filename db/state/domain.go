@@ -489,6 +489,7 @@ func (d *Domain) v4FilesForStep(step kv.Step) []string {
 
 // spec:Coordinates.tail
 // spec:Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start
+// spec:Coordinates.an_anchored_tail_preserves_tiling
 //
 // domainRetireDestPaths returns the .kv path retire's collate should
 // write for this step, plus isV4Tail indicating whether the path is

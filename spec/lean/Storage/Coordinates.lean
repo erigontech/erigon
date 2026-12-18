@@ -118,13 +118,15 @@ inductive Mode where
   | d
   deriving DecidableEq, Repr
 
-/-- The thresholds that cut the four regions. `mergedEnd ≤ filesEnd`: merged
-    multi-step files sit below the per-step ones. -/
+/-- The thresholds that cut the four regions. The nesting is a field rather
+    than a note: merged multi-step files sit below the per-step ones, and a
+    hierarchy that says otherwise cuts the regions in the wrong order. -/
 structure Hierarchy where
   stepSize : Nat
   changesetFloor : TxNum
   filesEnd : Coverage
   mergedEnd : Coverage
+  nested : mergedEnd ≤ filesEnd
 
 /-- Which region a target lands in. -/
 def modeFor (h : Hierarchy) (target : TxNum) : Mode :=
@@ -246,10 +248,13 @@ theorem modes_c_and_d_cut_coverage_into_a_step
   rw [hcov]
   exact ⟨hstrict, a_mid_step_end_straddles_its_step h.stepSize (target + 1) hss hmid⟩
 
-/-- A published file's span, `[startTxNum, endTxNum)`. -/
+/-- A published file's span, `[startTxNum, endTxNum)`. The bound is a field, not
+    a convention: an empty or inverted span is not a file, and every rule below
+    would otherwise have to restate the bound as a hypothesis. -/
 structure Span where
   startTxNum : Nat
   endTxNum : Nat
+  wf : startTxNum < endTxNum
 
 /-- Two spans share at least one txNum. -/
 def spansOverlap (a b : Span) : Bool :=
@@ -261,17 +266,20 @@ def endsInsideStep (ss : Nat) (s : Step) (f : Span) : Bool :=
   decide (firstTxNum ss s < f.endTxNum) && decide (f.endTxNum < firstTxNum ss (s + 1))
 
 /-- The file retire writes for the remainder of step `s`, anchored at
-    `fromTxNum` and running to the step's end. -/
-def tail (ss : Nat) (s : Step) (fromTxNum : Nat) : Span :=
-  { startTxNum := fromTxNum, endTxNum := firstTxNum ss (s + 1) }
+    `fromTxNum` and running to the step's end. The anchor has to sit below the
+    step's end for the result to be a span at all, so the caller supplies that. -/
+def tail (ss : Nat) (s : Step) (fromTxNum : Nat)
+    (h : fromTxNum < firstTxNum ss (s + 1)) : Span :=
+  { startTxNum := fromTxNum, endTxNum := firstTxNum ss (s + 1), wf := h }
 
 /-- **A frontier is where coverage ends, not where a file begins.** A span whose
     end falls inside a step is that step's frontier however far below the step
     it starts, so the test may not ask where it starts — a regeneration emits one
     wide span ending mid-step, and requiring an aligned start hides it. -/
 theorem the_frontier_test_does_not_look_at_where_a_span_begins
-    (ss : Nat) (s : Step) (a b e : Nat) :
-    endsInsideStep ss s ⟨a, e⟩ = endsInsideStep ss s ⟨b, e⟩ := rfl
+    (ss : Nat) (s : Step) (f g : Span) (hend : f.endTxNum = g.endTxNum) :
+    endsInsideStep ss s f = endsInsideStep ss s g := by
+  simp [endsInsideStep, hend]
 
 /-- **A tail must be anchored at the frontier.** Both bounds are in it: anchored
     at the step's first txNum the tail re-declares a range the span ending inside
@@ -280,16 +288,192 @@ theorem the_frontier_test_does_not_look_at_where_a_span_begins
     already dropped the writable store's copy. -/
 theorem a_tail_must_be_anchored_at_the_frontier_not_the_step_start
     (ss : Nat) (s : Step) (f : Span)
-    (hwf : f.startTxNum < f.endTxNum)
-    (hin : endsInsideStep ss s f = true) :
-    spansOverlap (tail ss s (firstTxNum ss s)) f = true ∧
-      spansOverlap (tail ss s f.endTxNum) f = false := by
+    (hin : endsInsideStep ss s f = true)
+    (hstep : firstTxNum ss s < firstTxNum ss (s + 1))
+    (hfront : f.endTxNum < firstTxNum ss (s + 1)) :
+    spansOverlap (tail ss s (firstTxNum ss s) hstep) f = true ∧
+      spansOverlap (tail ss s f.endTxNum hfront) f = false := by
   simp only [endsInsideStep, Bool.and_eq_true, decide_eq_true_eq] at hin
-  obtain ⟨hlo, hhi⟩ := hin
-  have hstart : f.startTxNum < firstTxNum ss (s + 1) := Nat.lt_trans hwf hhi
+  obtain ⟨hlo, _⟩ := hin
+  have hstart : f.startTxNum < firstTxNum ss (s + 1) := Nat.lt_trans f.wf hfront
   refine ⟨?_, ?_⟩
   · simp [tail, spansOverlap, hlo, hstart]
   · simp [tail, spansOverlap]
+
+/-- The end of a span list's contiguous prefix, seeded at `acc`, and whether it
+    stopped short. Mirrors `coverageEnd` in `db/state/history.go`: a span must
+    begin exactly where the previous one ended, so one test refuses a gap and an
+    overlap alike. -/
+def coverageEndFrom : List Span → Coverage → Coverage × Bool
+  | [], acc => (acc, false)
+  | f :: rest, acc =>
+      if f.startTxNum = acc then coverageEndFrom rest f.endTxNum else (acc, true)
+
+/-- The contiguous coverage end of a span list. The first span seeds the walk
+    whatever its start, as the implementation does — a bounded node's oldest
+    file need not begin at zero. -/
+def coverageEnd : List Span → Coverage × Bool
+  | [] => (0, false)
+  | f :: rest => coverageEndFrom rest f.endTxNum
+
+/-- Span completeness: the list tiles up to `frontier` with no gap and no
+    overlap. -/
+def tiles (fs : List Span) (frontier : Coverage) : Bool :=
+  !(coverageEnd fs).2 && decide ((coverageEnd fs).1 = frontier)
+
+/-- The tip rule, as `fileset.StalePastTip` states it. -/
+def pastTip (tip : TxNum) (f : Span) : Bool := decide (tip < f.endTxNum)
+
+/-- The maximality rule, as `fileset.StaleNonMaximal` states it: `f` is stale
+    when some wider `g` contains it, one inequality strict. -/
+def properSubsetOf (f g : Span) : Bool :=
+  decide (g.startTxNum ≤ f.startTxNum) && decide (f.endTxNum ≤ g.endTxNum) &&
+    (decide (g.startTxNum < f.startTxNum) || decide (f.endTxNum < g.endTxNum))
+
+/-- **A partial overlap is neither past tip nor a proper subset.** A staggered
+    pair - one span beginning inside the other and ending above it - overlaps,
+    yet both cull predicates keep it. So the shape survives culling and is
+    refused later by contiguity, which names a gap rather than the overlap that
+    caused it. Stating it here keeps the hole in the cull rules a fact of the
+    model instead of an assumption in the package that does the culling. -/
+theorem a_partial_overlap_is_neither_past_tip_nor_a_proper_subset
+    (f g : Span) (tip : TxNum)
+    (hf : f.endTxNum ≤ tip) (hg : g.endTxNum ≤ tip)
+    (hlo : f.startTxNum < g.startTxNum)
+    (hmid : g.startTxNum < f.endTxNum)
+    (hhi : f.endTxNum < g.endTxNum) :
+    spansOverlap f g = true ∧
+      pastTip tip f = false ∧ pastTip tip g = false ∧
+      properSubsetOf f g = false ∧ properSubsetOf g f = false := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · simp only [spansOverlap, Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨Nat.lt_trans hlo g.wf, hmid⟩
+  · simp [pastTip, Nat.not_lt.mpr hf]
+  · simp [pastTip, Nat.not_lt.mpr hg]
+  · simp [properSubsetOf, Nat.not_le.mpr hlo]
+  · simp [properSubsetOf, Nat.not_le.mpr hhi]
+
+/-- **An anchored tail preserves tiling.** Anchored at the frontier the tail
+    meets the span that ends there, so the pair tiles; anchored at the step's
+    first txNum it does not, and the list is refused where coverage stops rather
+    than where the tail was written. -/
+theorem an_anchored_tail_preserves_tiling
+    (ss : Nat) (s : Step) (f : Span)
+    (hin : endsInsideStep ss s f = true)
+    (hstep : firstTxNum ss s < firstTxNum ss (s + 1))
+    (hfront : f.endTxNum < firstTxNum ss (s + 1)) :
+    (coverageEnd [f, tail ss s f.endTxNum hfront]).2 = false ∧
+      (coverageEnd [f, tail ss s (firstTxNum ss s) hstep]).2 = true := by
+  simp only [endsInsideStep, Bool.and_eq_true, decide_eq_true_eq] at hin
+  obtain ⟨hlo, _⟩ := hin
+  refine ⟨?_, ?_⟩
+  · simp [coverageEnd, coverageEndFrom, tail]
+  · simp [coverageEnd, coverageEndFrom, tail, Nat.ne_of_lt hlo]
+
+/-- The files one span is made of. `data` is the span's own content; the rest
+    mirror the accessor bits a type declares in `statecfg.Accessors`. -/
+inductive Constituent where
+  | data
+  | btree
+  | hashMap
+  | existence
+  deriving DecidableEq, BEq, Repr
+
+/-- What a type requires every one of its spans to carry. -/
+abbrev Declared := List Constituent
+
+/-- What the set holds for one span. -/
+abbrev Held := List Constituent
+
+/-- Type completeness: the span carries everything its type declares. -/
+def complete (d : Declared) (h : Held) : Bool := d.all (fun c => h.contains c)
+
+/-- What the reader is left with: a span missing a declared constituent cannot
+    be read, so it is dropped rather than reported. -/
+def visible (d : Declared) (fs : List (Span × Held)) : List Span :=
+  (fs.filter (fun fh => complete d fh.2)).map (fun fh => fh.1)
+
+/-- **An incomplete span is not an absent one.** A span missing a declared
+    constituent is unusable, so the reader hides it - and a hidden span leaves a
+    list that no longer tiles. The refusal then names where coverage stops
+    rather than the constituent that is missing, putting the report several
+    layers from the cause. The companion to never turning unreadable into
+    absent: incomplete is its own answer, not absence. -/
+theorem an_incomplete_span_is_not_an_absent_one
+    (f g : Span) (d : Declared) (heldF heldG : Held)
+    (hgood : complete d heldF = true)
+    (hbad : complete d heldG = false)
+    (htile : tiles [f, g] g.endTxNum = true) :
+    visible d [(f, heldF), (g, heldG)] = [f] ∧
+      tiles (visible d [(f, heldF), (g, heldG)]) g.endTxNum = false := by
+  have hvis : visible d [(f, heldF), (g, heldG)] = [f] := by
+    simp [visible, hgood, hbad]
+  refine ⟨hvis, ?_⟩
+  rw [hvis]
+  simp only [tiles, coverageEnd, coverageEndFrom, Bool.and_eq_true,
+    Bool.not_eq_true'] at htile ⊢
+  by_cases hst : g.startTxNum = f.endTxNum
+  · simp only [hst] at htile
+    have : f.endTxNum < g.endTxNum := hst ▸ g.wf
+    simp [Nat.ne_of_lt this]
+  · simp [hst] at htile
+
+/-- How far a namespace's files reach. -/
+abbrev Reach := Coverage
+
+/-- Dependency completeness: a derived namespace may claim a range only where
+    every namespace it reads covers it. -/
+def boundedBySources (sources : List Reach) (claim : Coverage) : Bool :=
+  sources.all (fun r => decide (claim ≤ r))
+
+/-- The same question asked of any source rather than every one. Named so the
+    difference can be stated; nothing should use it. -/
+def boundedByAnySource (sources : List Reach) (claim : Coverage) : Bool :=
+  sources.any (fun r => decide (claim ≤ r))
+
+/-- The bound as the implementation states it today - whether the source is held
+    at all, with no coordinate in the question. -/
+def heldAtAll (sources : List Reach) : Bool := sources.all (fun r => decide (0 < r))
+
+/-- **A derived range is bounded by every source, not any.** A namespace reading
+    two sources is bounded by the shorter: one source reaching the claim says
+    nothing about the other, and the range between is derived from data the node
+    does not hold. -/
+theorem a_derived_range_is_bounded_by_every_source
+    (claim : Coverage) (covered short : Reach)
+    (hcov : claim ≤ covered) (hshort : short < claim) :
+    boundedBySources [covered, short] claim = false ∧
+      boundedByAnySource [covered, short] claim = true := by
+  constructor
+  · simp [boundedBySources, Nat.not_le.mpr hshort]
+  · simp [boundedByAnySource, hcov]
+
+/-- **Releasing a source strands what reads it.** The claim that stood while the
+    source reached past it is refused once the source is lowered below it -
+    nothing about the derived files changed, so the strand is a property of the
+    source's reach alone. This is the retention rule approached from the
+    coverage side: withdraw before releasing. -/
+theorem releasing_a_source_strands_what_reads_it
+    (claim : Coverage) (before after : Reach)
+    (hbefore : claim ≤ before) (hafter : after < claim) :
+    boundedBySources [before] claim = true ∧
+      boundedBySources [after] claim = false := by
+  constructor
+  · simp [boundedBySources, hbefore]
+  · simp [boundedBySources, Nat.not_le.mpr hafter]
+
+/-- **Presence does not bound a range.** A source held but reaching short of the
+    claim passes a presence test and fails the coverage one, so a predicate
+    asking only whether a namespace is held cannot refuse a claim that overruns
+    it. `Lookup.a_derived_namespace_cannot_be_produced_past_its_source` asserts
+    the coverage reading; `Producible` takes a `Bool` per namespace and can state
+    only the presence one. -/
+theorem presence_does_not_bound_a_range
+    (claim : Coverage) (r : Reach) (hpos : 0 < r) (hshort : r < claim) :
+    heldAtAll [r] = true ∧ boundedBySources [r] claim = false := by
+  constructor
+  · simp [heldAtAll, hpos]
+  · simp [boundedBySources, Nat.not_le.mpr hshort]
 
 /-- **Alignment must not gate the offer.** Modes C and D are the normal way a
     coverage end stops being step-aligned, so a publisher that emits only

@@ -47,15 +47,22 @@ var _ = traced.Availability_gapAfter
 var _ = traced.Availability_readable
 var _ = traced.Availability_remnants
 var _ = traced.Availability_the_cause_is_the_level_that_lowers_the_starting_cap
+var _ = traced.Coordinates_Constituent
+var _ = traced.Coordinates_Declared
+var _ = traced.Coordinates_Held
 var _ = traced.Coordinates_Span
 var _ = traced.Coordinates_a_mid_step_end_is_strictly_inside_its_step
 var _ = traced.Coordinates_a_mid_step_end_straddles_its_step
 var _ = traced.Coordinates_a_tail_must_be_anchored_at_the_frontier_not_the_step_start
 var _ = traced.Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum
 var _ = traced.Coordinates_aligned
+var _ = traced.Coordinates_an_anchored_tail_preserves_tiling
 var _ = traced.Coordinates_answeredByFiles
 var _ = traced.Coordinates_answeredByWritable
+var _ = traced.Coordinates_complete
 var _ = traced.Coordinates_coverageAfterUnwind
+var _ = traced.Coordinates_coverageEnd
+var _ = traced.Coordinates_coverageEndFrom
 var _ = traced.Coordinates_coverageOf
 var _ = traced.Coordinates_endsInsideStep
 var _ = traced.Coordinates_firstStepNotInFiles
@@ -72,6 +79,8 @@ var _ = traced.Coordinates_straddler_sits_above_the_last_fully_covered_step
 var _ = traced.Coordinates_tail
 var _ = traced.Coordinates_the_frontier_test_does_not_look_at_where_a_span_begins
 var _ = traced.Coordinates_the_handover_is_total_and_disjoint
+var _ = traced.Coordinates_tiles
+var _ = traced.Coordinates_visible
 var _ = traced.Lookup_Near
 var _ = traced.Lookup_Teardown
 var _ = traced.Lookup_a_disposition_never_answers_absent
@@ -124,7 +133,7 @@ var _ = (*DirtyFiles).V4FrontierEndTxNForStep
 // Coordinates.coverageAfterUnwind, Coordinates.modes_c_and_d_cut_coverage_into_a_step
 var _ = (*Domain).dirtyFilesEndTxNumMinimax
 
-// Coordinates.Span, Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start, Coordinates.endsInsideStep, Coordinates.spansOverlap, Coordinates.tail, Coordinates.the_frontier_test_does_not_look_at_where_a_span_begins
+// Coordinates.Span, Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start, Coordinates.an_anchored_tail_preserves_tiling, Coordinates.endsInsideStep, Coordinates.spansOverlap, Coordinates.tail, Coordinates.the_frontier_test_does_not_look_at_where_a_span_begins
 var _ = (*Domain).domainRetireDestPaths
 
 // Coordinates.firstStepNotInFiles, Coordinates.straddler_sits_above_the_last_fully_covered_step
@@ -151,7 +160,7 @@ var _ = (*DomainRoTx).pushDBCursors
 // Coordinates.a_mid_step_end_is_strictly_inside_its_step, Coordinates.aligned
 var _ = (*FilesItem).IsRawTxN
 
-// Coordinates.Span, Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start, Coordinates.endsInsideStep, Coordinates.spansOverlap, Coordinates.tail, Coordinates.the_frontier_test_does_not_look_at_where_a_span_begins
+// Coordinates.Span, Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start, Coordinates.an_anchored_tail_preserves_tiling, Coordinates.endsInsideStep, Coordinates.spansOverlap, Coordinates.tail, Coordinates.the_frontier_test_does_not_look_at_where_a_span_begins
 var _ = (*History).historyRetireDestPaths
 
 // Retention.a_served_span_is_not_in_the_read_listing, Retention.holding_is_not_reading, Retention.mayAdmit
@@ -159,6 +168,12 @@ var _ = (*InvertedIndex).setReadFrontier
 
 // Availability.a_member_below_the_frontier_is_refused, Availability.readable
 var _ = admittedAbove
+
+// Coordinates.Constituent, Coordinates.Declared, Coordinates.Held, Coordinates.complete, Coordinates.visible
+var _ = checkForVisibility
+
+// Coordinates.coverageEnd, Coordinates.coverageEndFrom, Coordinates.tiles
+var _ = coverageEnd
 
 // Availability.a_gap_above_the_frontier_still_holes, Availability.a_gap_below_the_frontier_does_not_stop_the_reader, Availability.a_gap_spanning_the_frontier_is_a_hole, Availability.a_listing_entirely_below_the_frontier_reaches_it, Availability.a_listing_that_never_reached_the_frontier_is_behind, Availability.coverageFrom, Availability.remnants
 var _ = coverageEndFrom

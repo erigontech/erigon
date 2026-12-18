@@ -122,6 +122,59 @@ prune has already dropped the writable store's copy of the range.
 where a span starts, and
 `a_tail_must_be_anchored_at_the_frontier_not_the_step_start` carries both bounds.
 
+## Completeness is three predicates
+
+A coverage end says how far one thing reaches. It does not say whether what
+reaches there is whole. Three predicates do, and each quantifies over something
+the code already declares.
+
+**Span completeness** — the spans of one type tile `[0, frontier)` with no gap
+and no overlap. `coverageEnd` is the test, and it is the implementation's:
+a span must begin exactly where the previous one ended, so one comparison
+refuses a gap and an overlap alike. `tiles` adds that the walk reaches the
+frontier.
+
+The cull rules do not cover this. `pastTip` and `properSubsetOf` are the two
+predicates a file set is culled by, and
+`a_partial_overlap_is_neither_past_tip_nor_a_proper_subset` shows the shape that
+passes both: one span beginning inside another and ending above it. Such a pair
+survives culling and is refused later by contiguity, which names where coverage
+stops rather than the overlap that stopped it.
+`an_anchored_tail_preserves_tiling` is the producer side — a tail anchored at
+the frontier tiles, one anchored at the step's first txNum does not.
+
+**Type completeness** — a span carries every file its type declares. The
+declaration is the accessor set; `complete` is the test. The reader cannot use
+an incomplete span, so `visible` drops it, and
+`an_incomplete_span_is_not_an_absent_one` is what that costs: the remaining list
+no longer tiles, so the refusal reports a coverage gap and the missing
+constituent is never named. This is the companion to never turning unreadable
+into absent — incomplete is its own answer too.
+
+**Dependency completeness** — a derived namespace may claim a range only where
+every namespace it reads covers it. `boundedBySources` is the test;
+`a_derived_range_is_bounded_by_every_source` is why it is `all` and not `any`,
+since a namespace reading two sources is bounded by the shorter of them.
+`releasing_a_source_strands_what_reads_it` states the consequence of lowering a
+source under a standing claim, which is the retention rule read from the
+coverage side.
+
+`presence_does_not_bound_a_range` is the gap between this and the code. A source
+held but reaching short of a claim passes a presence test and fails the coverage
+one. `Producible` takes a `Bool` per namespace, so it can ask only whether a
+source is held — while the rule it claims,
+`a_derived_namespace_cannot_be_produced_past_its_source`, asserts the coverage
+reading. Closing that is a signature change with production callers and is
+tracked separately.
+
+### The constraints are fields, not notes
+
+`Span` carries `start < end` and `Hierarchy` carries `mergedEnd ≤ filesEnd`,
+both as fields. Each had been a sentence in a doc comment, which meant every
+rule about them restated the bound as a hypothesis and any new rule could forget
+to. A constraint the type enforces cannot be forgotten by the next statement
+written against it.
+
 ## What this is for
 
 The point of writing the relations down is to be able to **check** them. The

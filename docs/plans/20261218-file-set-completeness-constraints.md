@@ -1,0 +1,202 @@
+# File-set completeness: constraints, invariants and a fuzz harness
+
+Model: [`spec/lean/Storage/Coordinates.lean`](../../spec/lean/Storage/Coordinates.lean),
+[`COORDINATES.md`](../../spec/lean/COORDINATES.md).
+
+Revises the dependency bound declared in `50e96bc7aa` and the frontier rule
+added in `9d23a67a14`.
+
+Each phase builds, tests and lints on its own. A–C are ordered by dependency: A
+defines what B asserts, and B must be green before C changes a write path. D is
+a design call and does not block A–C.
+
+## What this is for
+
+Seven of the last defects on this branch are one shape: **half-open interval
+arithmetic on a single axis carrying three namings** — txNum, step, block.
+
+| Defect | The overrun |
+|---|---|
+| `9d23a67a14` | containment tested the wrong endpoint of a span |
+| `6909db1ada` | a boundary txNum belongs to the step below |
+| `52cba8a1a6` | a file coordinate landing inside a block |
+| DB cursor stamp | a step's first txNum where its last was needed |
+| `785a18f580` | a max over a wrongly-typed set |
+| v4 coord invariant | three representations of one number that must agree |
+
+Each was found by a soak leg hours after the write that caused it, because the
+symptom surfaces several layers from the cause: a missing accessor hides a span,
+the hidden span becomes a coverage gap, the gap becomes `holed`, `holed` freezes
+the head. The gate that finally speaks blames the wrong thing.
+
+Three facts about the model let that happen.
+
+- **No structure carries its own constraint.** `Hierarchy` documents
+  `mergedEnd ≤ filesEnd` in a comment with no field. `Span` has no
+  `start < end`, so `a_tail_must_be_anchored_at_the_frontier_not_the_step_start`
+  takes well-formedness as a hypothesis instead of getting it from the type.
+- **The model constrains the reader and trusts the writer.** `fileset`'s package
+  header states "regen does not produce overlapping ranges" as an assumption,
+  and `historyRetireDestPaths` — its sole guarantor — is what broke it.
+- **A range question is answered by a non-range predicate.** The live case is
+  `Producible(ns string, holds func(string) bool) bool`: `holds` is a boolean
+  per namespace, so the rule it claims,
+  `a_derived_namespace_cannot_be_produced_past_its_source`, cannot express
+  "past".
+
+## Completeness is three predicates
+
+All three are pure functions of a file set plus declarations that already exist.
+None needs execution, MDBX or a running node.
+
+| Predicate | Quantifies over | Declaration | Today |
+|---|---|---|---|
+| **Span** | spans of one type tile `[0, frontier)` | — | checked at read by `coverageEnd`; never at write. `fileset.CullPlan` culls past-tip and proper-subset only, so a *partial* overlap passes both predicates |
+| **Type** | every constituent of a span exists | `statecfg.Accessors` | per item, and `checkForVisibility` hides an incomplete item rather than naming the missing constituent |
+| **Dependency** | a derived namespace's range ⊆ its sources' ranges | `namespaceSources` | the predicate is boolean, so the question is unaskable |
+
+## A — the constraints
+
+Lean only. No Go changes, no behaviour change.
+
+### A1 — structures carry their invariants
+
+Give `Span` a well-formedness field (`start < end`) and `Hierarchy` the
+`mergedEnd ≤ filesEnd` it documents. Rewrite
+`a_tail_must_be_anchored_at_the_frontier_not_the_step_start` to draw
+well-formedness from the structure rather than take it as a hypothesis.
+
+Constraint: no Mathlib. `omega` is blind through an `abbrev` and through `ite`,
+so structure fields stay `Nat` and the role goes in the doc comment.
+
+### A2 — span completeness
+
+`tiles : List Span → Coverage → Bool` — the spans, sorted, meet end-to-start
+with no gap and no overlap, and reach the frontier. Prove:
+
+- `a_partial_overlap_is_neither_past_tip_nor_a_proper_subset` — the shape
+  `CullPlan` cannot see, stated so the gap is a fact of the model rather than a
+  comment in the package that assumes it away.
+- `an_anchored_tail_preserves_tiling` — the producer rule of `9d23a67a14`
+  preserves `tiles`; the step-anchored one does not.
+
+### A3 — type completeness
+
+A span is complete for a type when the set holds its data file and one file per
+declared constituent. Prove:
+
+- `an_incomplete_span_is_not_an_absent_one` — the companion to
+  *never turn unreadable into absent*. Hiding an incomplete span yields a set
+  that fails `tiles`, so the reported cause is a gap and the real one is a
+  missing constituent.
+
+### A4 — dependency completeness
+
+Lift the source bound from presence to coverage: a derived namespace may claim
+`[a, b)` only where every namespace it reads covers `[a, b)`. Prove:
+
+- `a_derived_range_is_bounded_by_every_source` — all sources, not any.
+- `releasing_a_source_strands_what_reads_it` — lowering a source's coverage
+  below a derived claim leaves that claim unfillable, which is the retention
+  rule approached from the coverage side.
+
+Keep the existing acyclicity results; they are sound and A4 builds on them.
+
+### Verification
+
+`lake build Storage` green. `go test ./spec/...` green after
+`spectrace -retest -record`, then `-godoc`, `-todo`, `-assert`. The ratchet must
+not lose a claim: rule count rises, claimed count rises, backlog does not grow
+by more than the rules A adds without a Go site yet. Rules left unclaimed in
+this phase are listed in **TODO** below and handed on as requirements, not
+carried as work owed.
+
+## B — the pure operation model and the fuzz harness
+
+`db/snapshotsync/fileset` is already dependency-free over `Range{From, To}`.
+Phase B builds the state machine beside it and fuzzes it.
+
+### B1 — operations as pure transitions
+
+A span set per type, and four transitions: `collate(step)`, `unwind(txNum)`,
+`merge(range)`, `prune(floor)`. `collate` and `unwind` must be able to emit
+**both** regen shapes — the step-anchored narrow span and the **wide** span that
+covers several steps and ends mid-step. The wide shape is what the real
+producers emit and what every consumer predicate was written without; a model
+that cannot produce it cannot find `9d23a67a14`.
+
+### B2 — the three assertions
+
+After every transition, assert span, type and dependency completeness, stated as
+in A so the proved statement and the checked one are the same statement.
+
+### B3 — fuzz targets
+
+`FuzzFileSetCompleteness` over a generated operation sequence, plus seeds for
+each defect in the table above. Contrast `Fuzz_AggregatorV3_Merge`, which builds
+a real DB, aggregator and 1000 txs — the reason this class only ever appears in
+a four-hour soak leg.
+
+### Verification
+
+Each seed reproduces its defect against the pre-fix predicate and passes against
+the post-fix one. `9d23a67a14`'s sequence is roughly six operations: collate to
+a step boundary, unwind to a mid-step txNum, regen wide, collate the next step.
+A fuzzer finds that in seconds; the soak took two runs and about six hours.
+
+## C — naming the cause in the running code
+
+Only after B is green.
+
+### C1 — assert well-formedness at the write sites
+
+A debug-mode check (`dbg.*`) that runs the span and type predicates where files
+are published, so an overlap is refused by the producer rather than reported by
+the reader hours later. Not a new rule: the same predicate as A2 and A3.
+
+### C2 — report the constituent, not the gap
+
+`checkForVisibility` hides an incomplete item. Keep the hiding — the item is
+genuinely unusable — and add the missing constituent to the refusal `gapReport`
+already prints, so the message names a missing `.bt` instead of a coverage gap.
+
+### Verification
+
+A unit test per site that the refusal names the constituent. No soak needed for
+either; C is observability over predicates B has already proved.
+
+## D — `Producible` from presence to coverage
+
+A design call, listed here so it is not silently dropped.
+
+`Producible(ns, holds func(string) bool)` must become a coverage question. What
+`holds` becomes is the decision: a range per namespace, a function from
+namespace to coverage end, or the retention frontier already carried elsewhere.
+The rule name already asserts the stronger reading, so by SDD the rule is
+respec'd before any fix.
+
+Do not start D inside A–C. It changes a claimed signature with production
+callers, and A4 gives it the statement it needs first.
+
+## TODO — rules this plan states but does not claim
+
+Per the standing rule that an unclaimed rule is a requirement to hand out, not
+work owed:
+
+- `a_derived_range_is_bounded_by_every_source` and
+  `releasing_a_source_strands_what_reads_it` have no Go site until D. They are
+  the requirement D inherits.
+- `an_incomplete_span_is_not_an_absent_one` is claimed by C2, not by A3.
+- The txNum axis is untyped in Go — `kv.Step` is a type, txNum is bare `uint64`,
+  and `db/state` alone holds 22 hand-rolled multiply/divide sites. Typing it is
+  a mass rename across a surface main is also busy in, so it is out of scope
+  here and belongs with the next top-up from main.
+
+## Not in scope
+
+- The soak campaign itself; A–C need no soak exposure.
+- `V4PairForStep` and `V4FilesForStep`, which carry the same "starts at this
+  step" test that `9d23a67a14` removed from the frontier helper. Neither is
+  reached by that defect — `V4PairForStep` has no production callers and
+  `V4FilesForStep` is bypassed on the tail path — so they are a follow-up, and
+  B will say whether either is reachable at all.

@@ -1029,6 +1029,8 @@ func calcVisibleFiles(files *DirtyFiles, l statecfg.Accessors, checker func(star
 	return newVisibleFiles
 }
 
+// spec:Coordinates.complete
+// spec:Coordinates.visible
 func checkForVisibility(item *FilesItem, l statecfg.Accessors, trace bool) (canBeVisible bool) {
 	refusal := visibilityRefusal(item, l, nil)
 	if refusal == "" {

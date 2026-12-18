@@ -137,6 +137,7 @@ func (h *History) retireSubsumedV4ItemsInRange(rangeStart, rangeEnd uint64) []*F
 
 // spec:Coordinates.tail
 // spec:Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start
+// spec:Coordinates.an_anchored_tail_preserves_tiling
 //
 // historyRetireDestPaths returns the (.v, .ef) paths retire's collate should
 // write for this step, plus the raw fromTxN that goes into the file name AND
@@ -1227,6 +1228,8 @@ func coverageEndFrom(files visibleFiles, frontier uint64) (end uint64, holed boo
 // coverageEnd reports where a list's coverage ends, and whether it ends at a hole: a later file
 // exists that the coverage does not reach. A list that simply runs out of files is behind, which
 // for a list whose files Retire removes, or whose next file spans the cap, is its normal state.
+// spec:Coordinates.coverageEnd
+// spec:Coordinates.tiles
 func coverageEnd(files visibleFiles) (end uint64, holed bool) {
 	for i, f := range files {
 		if i > 0 && f.startTxNum != end {
