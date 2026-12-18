@@ -238,6 +238,8 @@ func TestComputeCellHashLenMatchesLeafHash(t *testing.T) {
 
 	hph := NewHexPatriciaHashed(length.Addr, nil, commitment.TrieConfig{})
 	defer hph.Release()
+	ref := NewHexPatriciaHashed(length.Addr, nil, commitment.TrieConfig{})
+	defer ref.Release()
 
 	var key [65]byte
 	key[64] = terminatorHexByte
@@ -247,10 +249,15 @@ func TestComputeCellHashLenMatchesLeafHash(t *testing.T) {
 			c.StorageLen = int8(size)
 			for _, first := range []byte{0x7f, 0x80} {
 				c.Storage[0] = first
-				got := hph.computeCellHashLen(c, depth)
-				leaf, err := hph.leafHashWithKeyVal(nil, key[depth-64:], c.Storage[:size], depth == 64)
+				path := key[depth-64:]
+				value := rlp.RlpSerializableBytes(c.Storage[:size])
+				want, err := referenceLeafHash(ref, path, value, false, depth == 64)
 				require.NoError(t, err)
-				require.Equal(t, len(leaf), int(got), "depth %d, size %d, first byte %x", depth, size, first)
+				got := hph.computeCellHashLen(c, depth)
+				require.Equal(t, len(want), int(got), "depth %d, size %d, first byte %x", depth, size, first)
+				leaf, err := hph.leafHashWithKeyVal(nil, path, value, depth == 64)
+				require.NoError(t, err)
+				require.Equal(t, want, leaf, "depth %d, size %d, first byte %x", depth, size, first)
 			}
 		}
 	}
