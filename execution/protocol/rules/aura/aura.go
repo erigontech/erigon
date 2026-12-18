@@ -800,7 +800,10 @@ func (c *AuRa) replayEpochs(chain rules.ChainHeaderReader, baseHash common.Hash,
 				return rules.ErrUnknownAncestor
 			}
 			// The engine reads an epoch's validator set when it finalizes the block after the epoch's.
-			finalized := buildFinality(epochs, chain, c.e, c.cfg.Validators, header, c.history.SystemCall(epoch+1))
+			finalized, err := buildFinality(epochs, chain, c.e, c.cfg.Validators, header, c.history.SystemCall(epoch+1))
+			if err != nil {
+				return err
+			}
 			proof, err := isEpochEnd(chain, c.e, finalized, header)
 			if err != nil {
 				return err
@@ -816,7 +819,9 @@ func (c *AuRa) replayEpochs(chain rules.ChainHeaderReader, baseHash common.Hash,
 	}
 	// An epoch at base has its set read by the first simulated block, as the engine reads it in the block after.
 	if epoch < base {
-		c.EpochManager.zoomToAfter(chain, c.e, c.cfg.Validators, baseHash, c.history.SystemCall(epoch+1))
+		if _, _, _, err := c.EpochManager.zoomToAfter(chain, c.e, c.cfg.Validators, baseHash, c.history.SystemCall(epoch+1)); err != nil {
+			return err
+		}
 	}
 	return nil
 }

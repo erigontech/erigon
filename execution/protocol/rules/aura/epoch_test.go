@@ -17,6 +17,7 @@
 package aura
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -29,6 +30,7 @@ import (
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 func TestMemoryEpochReader(t *testing.T) {
@@ -219,4 +221,47 @@ func TestChangesUpToSetAtBlockOne(t *testing.T) {
 func TestAllHeadersUntilSelf(t *testing.T) {
 	header := &types.Header{Number: *uint256.NewInt(5)}
 	require.Empty(t, allHeadersUntil(nil, header, header.Hash()))
+}
+
+// TestReplayEpochsCallError checks that a validator set call that fails while the epochs are rebuilt fails the
+// simulation, both when finalizing a change and when loading the set of the newest epoch for the first simulated block.
+func TestReplayEpochsCallError(t *testing.T) {
+	a, first, second := common.Address{1}, common.Address{0xaa}, common.Address{0xbb}
+	reverted := errors.New("execution reverted")
+	list, err := NewValidatorSafeContract(first, nil).abi.Methods["getValidators"].Outputs.Pack([]common.Address{a})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name string
+		sets map[uint64]*chain.ValidatorSetJson
+		base uint64
+	}{
+		{"finalizing a change", map[uint64]*chain.ValidatorSetJson{0: {List: []common.Address{a}}, 2: {SafeContract: &first}, 4: {SafeContract: &second}}, 5},
+		{"set after the newest epoch", map[uint64]*chain.ValidatorSetJson{0: {List: []common.Address{a}}, 2: {SafeContract: &first}}, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			cfg := *chainspec.Gnosis.Config.Aura
+			cfg.Validators = &chain.ValidatorSetJson{Multi: tc.sets}
+			node, err := NewAuRa(&cfg, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
+			require.NoError(t, err)
+			sim := node.ForSimulation(ChainHistory{
+				Logs: func(common.Address, common.Hash, uint64, uint64) (types.Logs, error) { return nil, nil },
+				// Only the first call fails, so a failure that is dropped lets the rebuild go on and succeed.
+				SystemCall: func(uint64) rules.SystemCall {
+					return func(accounts.Address, []byte) ([]byte, error) {
+						if calls++; calls == 1 {
+							return nil, reverted
+						}
+						return list, nil
+					}
+				},
+			}).(*AuRa)
+			headers := []*types.Header{{Coinbase: a}}
+			for n := uint64(1); n <= tc.base; n++ {
+				headers = append(headers, &types.Header{Number: *uint256.NewInt(n), ParentHash: headers[n-1].Hash(), Coinbase: a})
+			}
+			err = sim.replayEpochs(headerChain{headers: headers}, headers[tc.base].Hash(), tc.base)
+			require.ErrorIs(t, err, reverted)
+		})
+	}
 }
