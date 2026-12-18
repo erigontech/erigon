@@ -1165,7 +1165,10 @@ func (ts *TransactionState) tryDeferCredit(addr accounts.Address, amount uint256
 		}
 	}
 	prev := ts.deferredCredits[addr]
-	next := u256.Add(prev, amount)
+	next, overflow := u256.AddOverflow(prev, amount)
+	if overflow {
+		return false, nil
+	}
 	ts.journal.deferredCredit(addr, prev)
 	if ts.deferredCredits == nil {
 		ts.deferredCredits = make(map[accounts.Address]uint256.Int)
