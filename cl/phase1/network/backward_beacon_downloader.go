@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
 	"github.com/erigontech/erigon/cl/transition"
@@ -147,7 +148,13 @@ const (
 )
 
 // NewGloasSuccessorValidator validates a direct successor from an immutable checkpoint state.
-func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoot common.Hash) func(*cltypes.SignedBeaconBlock) error {
+func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoot common.Hash, limitDisabled bool) func(*cltypes.SignedBeaconBlock) error {
+	return newGloasSuccessorValidator(anchorState, anchorRoot, limitDisabled, func(s *state.CachingBeaconState, b *cltypes.SignedBeaconBlock) error {
+		return transition.TransitionState(s, b, nil, true)
+	})
+}
+
+func newGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoot common.Hash, limitDisabled bool, transitionState func(*state.CachingBeaconState, *cltypes.SignedBeaconBlock) error) func(*cltypes.SignedBeaconBlock) error {
 	return func(block *cltypes.SignedBeaconBlock) error {
 		if anchorState == nil {
 			return errors.New("nil GLOAS anchor state")
@@ -158,11 +165,14 @@ func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoo
 		if block.Block.ParentRoot != anchorRoot {
 			return fmt.Errorf("GLOAS successor parent root mismatch: expected %v, received %v", anchorRoot, block.Block.ParentRoot)
 		}
+		if forkchoice.BlockAttesterSlashingsOversized(anchorState.BeaconConfig(), block.Block, limitDisabled) {
+			return forkchoice.ErrAttesterSlashingOversized
+		}
 		validationState, err := anchorState.Copy()
 		if err != nil {
 			return fmt.Errorf("copy GLOAS anchor state: %w", err)
 		}
-		if err := transition.TransitionState(validationState, block, nil, true); err != nil {
+		if err := transitionState(validationState, block); err != nil {
 			return fmt.Errorf("transition GLOAS successor: %w", err)
 		}
 		return nil

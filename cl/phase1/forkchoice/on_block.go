@@ -197,12 +197,8 @@ func (f *ForkChoiceStore) validateBlockAdmissionLocked(block *cltypes.SignedBeac
 	if ancestorNode := f.getAncestor(ForkChoiceNode{Root: block.Block.ParentRoot, PayloadStatus: cltypes.PayloadStatusPending}, finalizedSlot); ancestorNode.Root != finalizedCheckpoint.Root {
 		return common.Hash{}, 0, invalidBlockError(ErrNotFinalizedDescendant)
 	}
-	if block.Block.Body != nil && block.Block.Body.AttesterSlashings != nil {
-		for i := range block.Block.Body.AttesterSlashings.Len() {
-			if f.AttesterSlashingOversized(block.Block.Body.AttesterSlashings.Get(i), block.Block.Slot) {
-				return common.Hash{}, 0, invalidBlockError(ErrAttesterSlashingOversized)
-			}
-		}
+	if f.BlockAttesterSlashingsOversized(block.Block) {
+		return common.Hash{}, 0, invalidBlockError(ErrAttesterSlashingOversized)
 	}
 	if !f.beaconCfg.ForkSchemaMatchesSlot(block.Block.Slot, block.Version()) {
 		return common.Hash{}, 0, invalidBlockError(ErrForkSchemaSlotMismatch)

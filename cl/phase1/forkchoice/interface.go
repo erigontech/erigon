@@ -40,6 +40,7 @@ type ForkChoiceStorageReader interface {
 	AttestationData(headRoot common.Hash, slot uint64) (solid.AttestationData, bool)
 	AnchorSlot() uint64
 	AttesterSlashingOversized(attesterSlashing *cltypes.AttesterSlashing, slot uint64) bool
+	BlockAttesterSlashingsOversized(block *cltypes.BeaconBlock) bool
 	AnchorRoot() common.Hash
 	AnchorExecutionPayloadBuilderIndex() (uint64, bool)
 	Engine() execution_client.ExecutionEngine
