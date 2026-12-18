@@ -93,6 +93,44 @@ type Client struct {
 	// oldest first: a signed head naming one needs no request.
 	mu    sync.Mutex
 	built []*types.Block
+
+	linkMu sync.Mutex
+	link   Link
+}
+
+// Link is a composer process's subscription to its sequencer.
+type Link struct {
+	Target   string
+	Instance Instance
+	Name     string
+	// State is connecting, connected, disconnected or refused; Since is when
+	// it entered it.
+	State string
+	Since time.Time
+	// Ticket is the latest ticket taken, nil before the first.
+	Ticket *TakenTicket
+}
+
+// TakenTicket is a ticket a composer process took.
+type TakenTicket struct {
+	ID, Parent, Timestamp uint64
+	Kind                  string
+	Taken                 time.Time
+}
+
+// Link returns the state of c's subscription.
+func (c *Client) Link() Link {
+	c.linkMu.Lock()
+	defer c.linkMu.Unlock()
+	return c.link
+}
+
+func (c *Client) setState(state string) {
+	c.linkMu.Lock()
+	defer c.linkMu.Unlock()
+	if c.link.State != state {
+		c.link.State, c.link.Since = state, time.Now()
+	}
 }
 
 // NewClient returns a client of the sequencer at url, http://host:port, or
@@ -135,7 +173,11 @@ func NewLocalClient(server *Server, name string, logger log.Logger) *Client {
 func newClient(target string, rpc composepb.ComposeClient, config Config, sequencer common.Address, name string, logger log.Logger) *Client {
 	secret := make([]byte, length.Hash)
 	_, _ = rand.Read(secret)
-	return &Client{target: target, rpc: rpc, config: config, sequencer: sequencer, secret: secret, instance: InstanceOf(secret), name: name, logger: logger}
+	instance := InstanceOf(secret)
+	return &Client{
+		target: target, rpc: rpc, config: config, sequencer: sequencer, secret: secret, instance: instance, name: name, logger: logger,
+		link: Link{Target: target, Instance: instance, Name: name, State: "connecting", Since: time.Now()},
+	}
 }
 
 // Instance is this composer process as the sequencer knows it.
@@ -163,12 +205,14 @@ func (c *Client) Follow(ctx context.Context, heads chan<- *seqsig.VerifiedHead, 
 			return ctx.Err()
 		}
 		if errors.Is(err, ErrRefused) {
+			c.setState("refused")
 			c.logger.Error("[eez] the sequencer refused this composer", "event", "eez.composer.sequencer.refused", "target", c.target, "err", err)
 			return err
 		}
 		if welcomed {
 			retry = reconnectMin
 		}
+		c.setState("disconnected")
 		c.logger.Warn("[eez] no subscription to the sequencer, retrying", "event", "eez.composer.sequencer.disconnected",
 			"target", c.target, "err", err, "retryIn", retry)
 		select {
@@ -190,6 +234,7 @@ func (c *Client) Follow(ctx context.Context, heads chan<- *seqsig.VerifiedHead, 
 func (c *Client) subscribe(ctx context.Context, heads chan<- *seqsig.VerifiedHead, requests chan<- Request, newest *NewestTicket) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	c.setState("connecting")
 	r := c.config.Request(c.secret)
 	r.Name = c.name
 	stream, err := c.rpc.Subscribe(ctx, r)
@@ -205,6 +250,7 @@ func (c *Client) subscribe(ctx context.Context, heads chan<- *seqsig.VerifiedHea
 		return err
 	}
 	c.welcomed.Store(true)
+	c.setState("connected")
 	c.logger.Info("[eez] subscribed to the sequencer", "event", "eez.composer.sequencer.connected",
 		"target", c.target, "sequencer", c.sequencer, "instance", c.instance)
 	for {
@@ -308,6 +354,9 @@ func (c *Client) handOver(sequencer Instance, t *composepb.Ticket, newest *Newes
 		c.logger.Warn("[eez] malformed ticket dropped", "event", "eez.composer.ticket.malformed", "target", c.target, "id", t.GetId())
 		return
 	}
+	c.linkMu.Lock()
+	c.link.Ticket = &TakenTicket{ID: t.GetId(), Parent: t.GetParent().GetNumber(), Timestamp: t.GetTimestamp(), Kind: kindName(t), Taken: received}
+	c.linkMu.Unlock()
 	in := &ticketIn{Ticket: t, Sequencer: sequencer, Deadline: received.Add(time.Duration(t.GetTimeLeftMs()) * time.Millisecond)}
 	if old := newest.put(in); old != nil {
 		superseded(c.logger, old, t.GetId())

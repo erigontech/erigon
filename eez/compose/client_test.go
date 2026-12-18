@@ -120,6 +120,11 @@ func TestClientFollowsTheSequencer(t *testing.T) {
 	head := receive(t, f.heads)
 	require.Equal(t, chain[0].Hash(), head.Head.BlockHash)
 	require.Equal(t, chain[0].Hash(), head.Block.Hash())
+	link := f.client.Link()
+	require.Equal(t, "connected", link.State)
+	require.Equal(t, h.addr, link.Target)
+	require.Equal(t, f.client.Instance(), link.Instance)
+	require.Nil(t, link.Ticket)
 	h.heads.sign(chain[1])
 	require.Equal(t, chain[1].Hash(), receive(t, f.heads).Head.BlockHash)
 
@@ -136,6 +141,9 @@ func TestClientFollowsTheSequencer(t *testing.T) {
 	require.Equal(t, chain[1].Time()+2, in.Ticket.GetTimestamp())
 	require.WithinDuration(t, issued.Add(time.Second), in.Deadline, 200*time.Millisecond)
 	id := in.Ticket.GetId()
+	taken := f.client.Link().Ticket
+	require.NotNil(t, taken)
+	require.Equal(t, TakenTicket{ID: id, Parent: chain[1].NumberU64(), Timestamp: chain[1].Time() + 2, Kind: "live", Taken: taken.Taken}, *taken)
 	reply, err := f.client.Submit(t.Context(), &composepb.Answer{TicketId: &id, SequencerInstance: in.Sequencer[:], Kind: &composepb.Answer_NotReady{NotReady: "test"}})
 	require.NoError(t, err)
 	require.NotNil(t, reply.GetAccepted())
@@ -180,7 +188,9 @@ func TestClientRefused(t *testing.T) {
 	h := signedHarness(t)
 	other := testConfig
 	other.L2BlockTimeMs++
-	require.ErrorIs(t, receive(t, follow(t, h, other, testSequencer).done), ErrRefused)
+	f := follow(t, h, other, testSequencer)
+	require.ErrorIs(t, receive(t, f.done), ErrRefused)
+	require.Equal(t, "refused", f.client.Link().State)
 	require.ErrorIs(t, receive(t, follow(t, h, testConfig, common.Address{0xba}).done), ErrRefused)
 }
 
@@ -226,6 +236,7 @@ func TestClientReconnectsWithinItsRetryBound(t *testing.T) {
 	go func() {
 		_ = client.Follow(ctx, make(chan *seqsig.VerifiedHead, 8), make(chan Request, 8), NewNewestTicket())
 	}()
+	require.Eventually(t, func() bool { return client.Link().State == "disconnected" }, 10*time.Second, 10*time.Millisecond)
 	time.Sleep(30 * time.Second)
 	back, err := new(net.ListenConfig).Listen(t.Context(), "tcp", addr)
 	require.NoError(t, err)
@@ -235,6 +246,7 @@ func TestClientReconnectsWithinItsRetryBound(t *testing.T) {
 	start := time.Now()
 	require.Eventually(t, client.welcomed.Load, 150*time.Second, 20*time.Millisecond)
 	require.LessOrEqual(t, time.Since(start), reconnectMax+time.Second)
+	require.Eventually(t, func() bool { return client.Link().State == "connected" }, time.Second, 10*time.Millisecond)
 }
 
 // TestClientHandsOverAHeadDroppedAtAFullQueue: a head dropped because the
