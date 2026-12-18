@@ -2003,10 +2003,10 @@
               "underpriced",
               "sender_full",
               "pool_full",
+              "pool",
               "lookup"
             ],
-            "description": "Refusal code: encoding: not an EIP-2718 envelope; too_large: over the held transaction size limit; tx_type: unsupported transaction type; chain_id: missing or wrong source-chain id; gas_cap: gas limit over the transaction gas limit cap; cost_overflow: value + gas limit × max fee overflows; signature: sender not recoverable; no_code: target has no code on the source chain; funds: balance short of the cost of the sender's held transactions; nonce: nonce not the sender's next unreserved one; underpriced: replacement not raising both fees enough; sender_full: the sender holds the most transactions allowed; pool_full: held pool full; lookup: a source-chain read failed.",
-            "x-planned": true
+            "description": "Refusal code: encoding: not an EIP-2718 envelope; too_large: over the held transaction size limit; tx_type: unsupported transaction type; chain_id: missing or wrong source-chain id; gas_cap: gas limit over the transaction gas limit cap; cost_overflow: value + gas limit × max fee overflows; signature: sender not recoverable; no_code: target has no code on the source chain; funds: balance short of the cost of the sender's held transactions; nonce: nonce not the sender's next unreserved one; underpriced: replacement not raising both fees enough; sender_full: the sender holds the most transactions allowed; pool_full: held pool full; pool: another refusal of the held pool; lookup: the source chain could not be read, or is not the front's."
           },
           "hash": {
             "allOf": [
@@ -2014,8 +2014,7 @@
                 "$ref": "#/components/schemas/Hash"
               }
             ],
-            "description": "Transaction hash, when it decoded.",
-            "x-planned": true
+            "description": "Transaction hash."
           },
           "sender": {
             "allOf": [
@@ -2023,13 +2022,14 @@
                 "$ref": "#/components/schemas/Address"
               }
             ],
-            "description": "Sender, when recovered.",
-            "x-planned": true
+            "description": "Sender, once recovered."
           }
         },
         "required": [
           "direction",
-          "err"
+          "err",
+          "reason",
+          "hash"
         ],
         "additionalProperties": true
       },

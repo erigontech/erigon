@@ -273,75 +273,89 @@ func TestFrontRefuses(t *testing.T) {
 		tx    func(h *harness) []byte
 		setup func(h *harness)
 		want  []string
+		// reason is the code eez.ingress.refused names.
+		reason string
 		// reads reports that the refusal needed the source chain.
 		reads bool
 	}{
 		{
-			name: "gas over the cap", tx: func(h *harness) []byte { return h.sign(t, dynamic(0, 16_777_217, ptr(target)), chainID) },
+			name: "gas over the cap", reason: "gas_cap", tx: func(h *harness) []byte { return h.sign(t, dynamic(0, 16_777_217, ptr(target)), chainID) },
 			want: []string{"16777217", "16777216"},
 		},
-		{name: "wrong chain", tx: func(h *harness) []byte {
+		{name: "wrong chain", reason: "chain_id", tx: func(h *harness) []byte {
 			tx := dynamic(0, 100_000, ptr(target))
 			tx.ChainID.SetUint64(1)
 			return h.sign(t, tx, 1)
 		}, want: []string{"wrong source-chain id 1"}},
 		{
-			name: "unprotected legacy", tx: func(h *harness) []byte { return h.sign(t, legacy(0, 100, ptr(target)), 0) },
+			name: "unprotected legacy", reason: "chain_id", tx: func(h *harness) []byte { return h.sign(t, legacy(0, 100, ptr(target)), 0) },
 			want: []string{"missing source-chain id"},
 		},
-		{name: "blob", tx: func(h *harness) []byte {
+		{name: "blob", reason: "tx_type", tx: func(h *harness) []byte {
 			return h.sign(t, &types.BlobTx{DynamicFeeTransaction: *dynamic(0, 100_000, ptr(target)), BlobVersionedHashes: []common.Hash{{1}}}, chainID)
 		}, want: []string{"unsupported transaction type 3"}},
-		{name: "set code", tx: func(h *harness) []byte {
+		{name: "set code", reason: "tx_type", tx: func(h *harness) []byte {
 			return h.sign(t, &types.SetCodeTransaction{DynamicFeeTransaction: *dynamic(0, 100_000, ptr(target)), Authorizations: []types.Authorization{{}}}, chainID)
 		}, want: []string{"unsupported transaction type 4"}},
-		{name: "cost overflow", tx: func(h *harness) []byte {
+		{name: "cost overflow", reason: "cost_overflow", tx: func(h *harness) []byte {
 			tx := dynamic(0, 100_000, ptr(target))
 			tx.Value.SetAllOne()
 			return h.sign(t, tx, chainID)
 		}, want: []string{"overflow"}},
-		{name: "a non-canonical encoding", tx: func(h *harness) []byte {
+		{name: "a non-canonical encoding", reason: "encoding", tx: func(h *harness) []byte {
 			wrapped, err := rlp.EncodeToBytes(h.sign(t, dynamic(0, 100_000, ptr(target)), chainID))
 			require.NoError(t, err)
 			return wrapped
 		}, want: []string{"canonical"}},
-		{name: "an encoding over 128 KiB", tx: func(h *harness) []byte {
+		{name: "an encoding over 128 KiB", reason: "too_large", tx: func(h *harness) []byte {
 			tx := dynamic(0, 16_000_000, ptr(target))
 			tx.Data = make([]byte, composer.MaxHeldTxSize)
 			return h.sign(t, tx, chainID)
 		}, want: []string{"over 131072 bytes"}},
 		{
-			name: "codeless target", tx: func(h *harness) []byte { return h.sign(t, dynamic(0, 100_000, ptr(codeless)), chainID) },
+			name: "codeless target", reason: "no_code", tx: func(h *harness) []byte { return h.sign(t, dynamic(0, 100_000, ptr(codeless)), chainID) },
 			want: []string{"has no code", "createCrossChainProxy"}, reads: true,
 		},
 		{
-			name: "short balance", tx: func(h *harness) []byte { return h.sign(t, dynamic(0, 100_000, ptr(target)), chainID) },
+			name: "short balance", reason: "funds", tx: func(h *harness) []byte { return h.sign(t, dynamic(0, 100_000, ptr(target)), chainID) },
 			setup: func(h *harness) { h.src.balance = 100_000*100 - 1 }, want: []string{"insufficient balance"}, reads: true,
 		},
 		{
-			name: "nonce gap", tx: func(h *harness) []byte { return h.sign(t, dynamic(2, 100_000, ptr(target)), chainID) },
+			name: "nonce gap", reason: "nonce", tx: func(h *harness) []byte { return h.sign(t, dynamic(2, 100_000, ptr(target)), chainID) },
 			want: []string{"invalid nonce 2", "next unreserved nonce 0"}, reads: true,
 		},
 		{
-			name: "source down", tx: func(h *harness) []byte { return h.sign(t, dynamic(0, 100_000, ptr(target)), chainID) },
+			name: "source down", reason: "lookup", tx: func(h *harness) []byte { return h.sign(t, dynamic(0, 100_000, ptr(target)), chainID) },
 			setup: func(h *harness) { h.src.failed = down }, want: []string{"node down"}, reads: true,
 		},
 		{
-			name: "a source on another chain", tx: func(h *harness) []byte { return h.sign(t, dynamic(0, 100_000, ptr(target)), chainID) },
+			name: "a source on another chain", reason: "lookup", tx: func(h *harness) []byte { return h.sign(t, dynamic(0, 100_000, ptr(target)), chainID) },
 			setup: func(h *harness) { h.src.chainID = 99 }, want: []string{"reads chain 99"}, reads: true,
 		},
 		{
-			name: "rules unknown", tx: func(h *harness) []byte { return h.sign(t, dynamic(0, 100_000, ptr(target)), chainID) },
+			name: "rules unknown", reason: "lookup", tx: func(h *harness) []byte { return h.sign(t, dynamic(0, 100_000, ptr(target)), chainID) },
 			setup: func(h *harness) { h.capError = down }, want: []string{"gas limit lookup failed"},
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newFront(t, composer.Inbound)
+			records := make(chan *log.Record, 16)
+			h.front.Logger.SetHandler(log.ChannelHandler(records))
 			if c.setup != nil {
 				c.setup(h)
 			}
-			a := h.send(t, c.tx(h))
+			raw := c.tx(h)
+			a := h.send(t, raw)
 			require.NotNil(t, a.Error)
+			refused := loggedEvent(t, records, "eez.ingress.refused")
+			require.Equal(t, c.reason, refused["reason"])
+			require.Equal(t, composer.Inbound, refused["direction"])
+			if tx, err := types.DecodeTransaction(raw); err == nil {
+				require.Equal(t, tx.Hash(), refused["hash"])
+			}
+			if c.reads {
+				require.Equal(t, crypto.PubkeyToAddress(h.key.PublicKey), refused["sender"])
+			}
 			require.Equal(t, codeServerError, a.Error.Code)
 			for _, w := range c.want {
 				require.Contains(t, a.Error.Message, w)
@@ -355,6 +369,26 @@ func TestFrontRefuses(t *testing.T) {
 	}
 }
 
+// loggedEvent returns the context of the first record of records naming
+// event.
+func loggedEvent(t *testing.T, records <-chan *log.Record, event string) map[string]any {
+	t.Helper()
+	for {
+		select {
+		case r := <-records:
+			ctx := map[string]any{}
+			for i := 0; i+1 < len(r.Ctx); i += 2 {
+				ctx[r.Ctx[i].(string)] = r.Ctx[i+1]
+			}
+			if ctx["event"] == event {
+				return ctx
+			}
+		default:
+			t.Fatalf("no %s logged", event)
+		}
+	}
+}
+
 // TestFrontBoundsASender: a sender's chain holds at most 16 transactions,
 // queued and in flight.
 func TestFrontBoundsASender(t *testing.T) {
@@ -362,9 +396,12 @@ func TestFrontBoundsASender(t *testing.T) {
 	for n := range uint64(16) {
 		require.Nil(t, h.send(t, h.sign(t, dynamic(n, 100_000, ptr(target)), chainID)).Error)
 	}
+	records := make(chan *log.Record, 16)
+	h.front.Logger.SetHandler(log.ChannelHandler(records))
 	a := h.send(t, h.sign(t, dynamic(16, 100_000, ptr(target)), chainID))
 	require.NotNil(t, a.Error)
 	require.Contains(t, a.Error.Message, "holds 16 transactions")
+	require.Equal(t, "sender_full", loggedEvent(t, records, "eez.ingress.refused")["reason"])
 	require.Equal(t, 16, h.front.Pool.Len())
 }
 
