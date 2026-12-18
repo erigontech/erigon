@@ -84,7 +84,7 @@ func (s *Sentinel) evictIdlePeers(now time.Time) {
 	connected := make([]peer.ID, 0, len(peers))
 	candidates := make([]idleCandidate, 0, len(peers))
 	for _, pid := range peers {
-		conns := openConns(s.p2p.Host().Network(), pid)
+		conns := p2p.OpenConns(s.p2p.Host().Network(), pid)
 		if len(conns) == 0 {
 			continue
 		}
@@ -93,7 +93,7 @@ func (s *Sentinel) evictIdlePeers(now time.Time) {
 			continue
 		}
 		if last, ok := s.p2p.PeerLastUseful(pid); ok {
-			candidates = append(candidates, idleCandidate{pid: pid, idleFor: now.Sub(last), inbound: peerIsInbound(conns)})
+			candidates = append(candidates, idleCandidate{pid: pid, idleFor: now.Sub(last), inbound: p2p.PeerIsInbound(conns)})
 		}
 	}
 	_, subnetToPeers := s.getSubnetCoverageWithPeers()
