@@ -299,27 +299,41 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		_, err := pruner.pruneStages(ctx, tx, initialCycle, 0)
 		return err
 	}
-	// From the second batch on, a batch executes over roTx while writer prunes.
+	// From the second batch on, a batch executes over roTx while pruning prunes and commits in its own write tx. The
+	// batch then commits in a new write tx.
 	var roTx kv.TemporalTx
-	var writer *batchWriter
+	var pruning *startupPrune
 	releaseRoTx := func() {
 		if roTx != nil {
 			roTx.Rollback()
 			roTx = nil
 		}
 	}
-	stopWriter := func() {
-		if writer != nil {
-			writer.stop()
-			writer = nil
+	stopPrune := func() {
+		if pruning != nil {
+			pruning.stop()
+			pruning = nil
 		}
 		releaseRoTx()
 	}
-	defer stopWriter()
+	defer stopPrune()
+	commitInNewTx := func(commit func(kv.TemporalRwTx) error) error {
+		err := pruning.wait()
+		pruning = nil
+		if err != nil {
+			return fmt.Errorf("prune: %w", err)
+		}
+		tx, err := pe.db.BeginTemporalRw(ctx) //nolint:gocritic
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		return commit(tx)
+	}
 	tx, doms, err = pe.RunLoop(ctx, doms, tx, RunLoopConfig{
 		InitialCycle: initialCycle,
 		PruneFn: func(ctx context.Context, initialCycle bool, rwtx kv.TemporalRwTx, sd *execctx.SharedDomains) error {
-			if writer != nil {
+			if roTx != nil {
 				return nil
 			}
 			return prune(ctx, rwtx)
@@ -338,11 +352,10 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			}
 			// The spent SD is closed by RunLoop; a fresh one opens for the next cycle.
 			var err error
-			if writer == nil {
+			if roTx == nil {
 				err = commit(tx)
 			} else {
-				writer.commit(commit, hasMore)
-				err = writer.wait()
+				err = commitInNewTx(commit)
 			}
 			releaseRoTx()
 			if err != nil {
@@ -352,7 +365,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			pe.observeStateTransition(ctx, StateTransitionStartupCommitComplete)
 			// Kick file building so snapshot files advance as PFB processes frozen blocks.
 			pe.db.BuildFilesInBackground(collateToTxNum)
-			// Only another execution cycle needs a rollback checkpoint and a new writer.
+			// Only another execution cycle needs a rollback checkpoint and a prune.
 			if !hasMore {
 				return nil, nil, nil
 			}
@@ -370,9 +383,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 				newSD.Close()
 				return nil, nil, err
 			}
-			if writer == nil {
-				writer = startBatchWriter(ctx, pe.db, prune)
-			}
+			pruning = startPrune(ctx, pe.db, prune)
 			tx = newSD.BlockOverlay()
 			hook.NotifySyncState(roTx)
 			return tx, newSD, nil
@@ -389,7 +400,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			return sawZeroBlocksTimes > 2, nil
 		},
 	})
-	stopWriter() // the rejected-tail cleanup needs the write tx
+	stopPrune() // the rejected-tail cleanup needs the write tx
 	if err != nil {
 		bad, ok := errors.AsType[*stagedsync.RejectedBlockError](err)
 		if !ok {

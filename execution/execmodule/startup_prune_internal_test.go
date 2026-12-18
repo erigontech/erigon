@@ -37,7 +37,7 @@ import (
 	"github.com/erigontech/erigon/node/shards"
 )
 
-// gatedWriterDB holds back the second write transaction, which prunes before the second startup batch commits.
+// gatedWriterDB holds back the second write transaction, which prunes while the second startup batch executes.
 type gatedWriterDB struct {
 	kv.TemporalRwDB
 	gate   chan error
@@ -143,7 +143,7 @@ func TestStartupBatchExecutesWhilePruneWaits(t *testing.T) {
 	})
 	require.NoError(t, o.run())
 	require.Equal(t, uint64(last), o.committedBatch(t))
-	require.Equal(t, last, o.db.writes, "one write transaction per batch")
+	require.Equal(t, 1+2*(last-1), o.db.writes, "after the first batch, a prune tx and a commit tx per batch")
 }
 
 func TestStartupKeepsCommittedBatchesWhenABatchFails(t *testing.T) {
@@ -160,7 +160,7 @@ func TestStartupKeepsCommittedBatchesWhenABatchFails(t *testing.T) {
 	require.Equal(t, []uint64{1}, o.pendingChanges())
 }
 
-func TestStartupDropsTheBatchWhenItsWriteTxFailsToOpen(t *testing.T) {
+func TestStartupDropsTheBatchWhenThePruneTxFailsToOpen(t *testing.T) {
 	openErr := errors.New("write tx failed to open")
 	o := newOverlapTest(t, 5, func(o *overlapTest, batch uint64) error {
 		if batch == 2 {
@@ -182,29 +182,30 @@ func stageProgress(t *testing.T, db kv.RoDB, stage stages.SyncStage) (progress u
 	return progress
 }
 
-func TestStartupBatchWriterDropsPruneAndBatchWhenPruneFails(t *testing.T) {
+func TestStartupPruneCommitsInItsOwnTx(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	p := startPrune(t.Context(), db, func(_ context.Context, tx kv.RwTx) error {
+		return stages.SaveStageProgress(tx, stages.Execution, 1)
+	})
+	require.NoError(t, p.wait())
+	require.Equal(t, uint64(1), stageProgress(t, db, stages.Execution))
+}
+
+func TestStartupPruneRollsBackWhenItFails(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	pruneErr := errors.New("prune failed")
-	w := startBatchWriter(t.Context(), db, func(_ context.Context, tx kv.RwTx) error {
+	p := startPrune(t.Context(), db, func(_ context.Context, tx kv.RwTx) error {
 		require.NoError(t, stages.SaveStageProgress(tx, stages.Execution, 1))
 		return pruneErr
 	})
-	defer w.stop()
-	w.commit(func(tx kv.TemporalRwTx) error {
-		if err := stages.SaveStageProgress(tx, stages.Finish, 1); err != nil {
-			return err
-		}
-		return tx.Commit()
-	}, false)
-	require.ErrorIs(t, w.wait(), pruneErr)
+	require.ErrorIs(t, p.wait(), pruneErr)
 	require.Zero(t, stageProgress(t, db, stages.Execution), "prune changes must not be durable")
-	require.Zero(t, stageProgress(t, db, stages.Finish), "the batch must not be durable")
 }
 
-func TestStartupBatchWriterStopCancelsPrune(t *testing.T) {
+func TestStartupPruneStopCancelsIt(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	pruning := make(chan struct{})
-	w := startBatchWriter(t.Context(), db, func(ctx context.Context, _ kv.RwTx) error {
+	p := startPrune(t.Context(), db, func(ctx context.Context, _ kv.RwTx) error {
 		close(pruning)
 		<-ctx.Done()
 		return ctx.Err()
@@ -212,7 +213,7 @@ func TestStartupBatchWriterStopCancelsPrune(t *testing.T) {
 	<-pruning
 	stopped := make(chan struct{})
 	go func() {
-		w.stop()
+		p.stop()
 		close(stopped)
 	}()
 	select {
