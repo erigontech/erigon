@@ -62,6 +62,7 @@ func missedEpochSetupWithReplay(t *testing.T, progress uint64, replay bool) (*Ap
 			return err
 		}
 		require.NoError(t, tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(95)))
+		require.NoError(t, tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(95)))
 		for slot := uint64(128); slot < 160; slot++ {
 			delete(mockBlocks.U, slot)
 			if err := tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(slot)); err != nil {

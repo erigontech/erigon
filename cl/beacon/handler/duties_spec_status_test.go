@@ -891,6 +891,9 @@ func TestHistoricalProposerShortBalanceDump(t *testing.T) {
 					if err := dumpRow.Serialize(&stored); err != nil {
 						return err
 					}
+					if err := tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(tc.slot-1), stored.Bytes()); err != nil {
+						return err
+					}
 					if err := tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(tc.dumpSlot), stored.Bytes()); err != nil {
 						return err
 					}
@@ -1548,6 +1551,7 @@ func testHistoricalProposerDutiesForWholeMissedEpoch(t *testing.T, replay bool) 
 	mockBlocks := h.blockReader.(*tests.MockBlockReader)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		require.NoError(t, tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(95)))
+		require.NoError(t, tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(95)))
 		for slot := uint64(128); slot < 160; slot++ {
 			delete(mockBlocks.U, slot)
 			if err := tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(slot)); err != nil {
@@ -1589,6 +1593,7 @@ func TestHistoricalProposerDutiesForWholeMissedEpochArchiveOff(t *testing.T) {
 	mockBlocks := h.blockReader.(*tests.MockBlockReader)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		require.NoError(t, tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(95)))
+		require.NoError(t, tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(95)))
 		for slot := uint64(128); slot < 160; slot++ {
 			delete(mockBlocks.U, slot)
 			if err := tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(slot)); err != nil {
@@ -1619,6 +1624,9 @@ func TestHistoricalProposerDutiesForWholeMissedEpochMissingDump(t *testing.T) {
 					return err
 				}
 				if err := tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(95)); err != nil {
+					return err
+				}
+				if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(95)); err != nil {
 					return err
 				}
 				if err := tx.Delete(kv.EffectiveBalancesDump, base_encoding.Encode64ToBytes4(0)); err != nil {

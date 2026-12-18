@@ -591,22 +591,32 @@ func (r *HistoricalStatesReader) readUint64ListDump(tx kv.Tx, kvGetter state_acc
 
 func (r *HistoricalStatesReader) validatorLengthAtDump(tx kv.Tx, kvGetter state_accessors.GetValFn, dumpSlot uint64) (uint64, error) {
 	for slot := dumpSlot + 1; slot > r.genesisState.Slot(); slot-- {
-		sd, err := state_accessors.ReadSlotData(kvGetter, slot-1)
+		sd, err := blockSlotData(tx, kvGetter, slot-1)
 		if err != nil {
 			return 0, err
 		}
 		if sd != nil {
 			return sd.ValidatorLength, nil
 		}
-		root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot-1)
-		if err != nil {
-			return 0, err
-		}
-		if root != (common.Hash{}) {
-			return 0, fmt.Errorf("%w: slot %d has a block and no slot data", state_accessors.ErrHistoryRebuildRequired, slot-1)
-		}
 	}
 	return uint64(r.genesisState.ValidatorLength()), nil
+}
+
+// blockSlotData returns nil for a slot without a block and an error wrapping
+// ErrHistoryRebuildRequired for a block slot whose slot data is lost.
+func blockSlotData(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64) (*state_accessors.SlotData, error) {
+	sd, err := state_accessors.ReadSlotData(kvGetter, slot)
+	if err != nil || sd != nil {
+		return sd, err
+	}
+	root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+	if err != nil {
+		return nil, err
+	}
+	if root != (common.Hash{}) {
+		return nil, fmt.Errorf("%w: slot %d has a block and no slot data", state_accessors.ErrHistoryRebuildRequired, slot)
+	}
+	return nil, nil
 }
 
 func replayedList(list []byte, exact bool, validatorSetLength, slot uint64) ([]byte, error) {
@@ -617,8 +627,48 @@ func replayedList(list []byte, exact bool, validatorSetLength, slot uint64) ([]b
 	return list[:want], nil
 }
 
+// requiredEffectiveBalanceDiffs returns the slots in (from, to] where the antiquary always writes an
+// effective balance diff: a block slot whose epoch or validator count differs from the previous block
+// (or the genesis state if there is none).
+func (r *HistoricalStatesReader) requiredEffectiveBalanceDiffs(tx kv.Tx, kvGetter state_accessors.GetValFn, from, to uint64) (map[uint64]bool, error) {
+	prevSlot, prevLength := r.genesisState.Slot(), uint64(r.genesisState.ValidatorLength())
+	for s := from; s > r.genesisState.Slot(); s-- {
+		sd, err := blockSlotData(tx, kvGetter, s)
+		if err != nil {
+			return nil, err
+		}
+		if sd != nil {
+			prevSlot, prevLength = s, sd.ValidatorLength
+			break
+		}
+	}
+	required := map[uint64]bool{}
+	for s := max(from, r.genesisState.Slot()) + 1; s <= to; s++ {
+		sd, err := blockSlotData(tx, kvGetter, s)
+		if err != nil {
+			return nil, err
+		}
+		if sd == nil {
+			continue
+		}
+		if prevSlot/r.cfg.SlotsPerEpoch != s/r.cfg.SlotsPerEpoch || prevLength != sd.ValidatorLength {
+			required[s] = true
+		}
+		prevSlot, prevLength = s, sd.ValidatorLength
+	}
+	return required, nil
+}
+
 func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter state_accessors.GetValFn, validatorSetLength, slot uint64, diffBucket string, dumpBucket string) ([]byte, error) {
 	currentList, forward, freshDumpSlot, err := r.readUint64ListDump(tx, kvGetter, validatorSetLength, slot, dumpBucket)
+	if err != nil {
+		return nil, err
+	}
+	from, to := freshDumpSlot, slot
+	if !forward {
+		from, to = slot, freshDumpSlot+clparams.SlotsPerDump
+	}
+	required, err := r.requiredEffectiveBalanceDiffs(tx, kvGetter, from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -631,6 +681,9 @@ func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter 
 				return nil, err
 			}
 			if len(v) == 0 {
+				if required[currSlot] {
+					return nil, fmt.Errorf("%w: %s row missing at slot %d", state_accessors.ErrHistoryRebuildRequired, diffBucket, currSlot)
+				}
 				continue
 			}
 			currentList, err = base_encoding.ApplyCompressedSerializedUint64ListDiff(currentList, currentList, v, false)
@@ -646,6 +699,9 @@ func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter 
 				return nil, err
 			}
 			if len(v) == 0 {
+				if required[currSlot] {
+					return nil, fmt.Errorf("%w: %s row missing at slot %d", state_accessors.ErrHistoryRebuildRequired, diffBucket, currSlot)
+				}
 				continue
 			}
 			currentList, err = base_encoding.ApplyCompressedSerializedUint64ListDiff(currentList, currentList, v, true)
@@ -725,15 +781,27 @@ func (r *HistoricalStatesReader) ReconstructUint64ListDump(kvGetter state_access
 		v   []byte
 		err error
 	)
-	// Try seeking <= to slot
-	for i := slot; ; i-- {
-		key := base_encoding.Encode64ToBytes4(i)
-		v, err = kvGetter(bkt, key)
+	// The antiquary writes the genesis row first, so no row exists below it. The slashings row is
+	// always written; the inactivity row only when the genesis state is Altair or later.
+	lowestSlot := r.genesisState.Slot()
+	genesisRowWritten := bkt == kv.InactivityScores && r.genesisState.Version() >= clparams.AltairVersion
+	if bkt == kv.ValidatorSlashings {
+		lowestSlot -= lowestSlot % clparams.SlotsPerDump
+		genesisRowWritten = true
+	}
+	if genesisRowWritten {
+		genesisRow, err := kvGetter(bkt, base_encoding.Encode64ToBytes4(lowestSlot))
 		if err != nil {
 			return err
 		}
-		if len(v) != 0 || i == 0 {
-			break
+		if len(genesisRow) == 0 {
+			return fmt.Errorf("%w: no %s row at slot %d", state_accessors.ErrHistoryRebuildRequired, bkt, lowestSlot)
+		}
+	}
+	// Try seeking <= to slot
+	for i := slot + 1; len(v) == 0 && i > lowestSlot; i-- {
+		if v, err = kvGetter(bkt, base_encoding.Encode64ToBytes4(i-1)); err != nil {
+			return err
 		}
 	}
 	if len(v) == 0 {

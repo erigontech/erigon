@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
@@ -182,9 +183,7 @@ func TestReadRandaoMixes_MissingRow(t *testing.T) {
 
 func TestReadRandaoMixBySlotAndIndex_InvalidLengthNamesPosition(t *testing.T) {
 	cfg := smallRandaoCfg()
-	genesisState, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
-	require.NoError(t, err)
-	r := NewHistoricalStatesReader(cfg, nil, nil, genesisState, nil, nil)
+	r := NewHistoricalStatesReader(cfg, nil, nil, state.New(cfg), nil, nil)
 
 	const epoch = 3
 	slot := epoch * cfg.SlotsPerEpoch
@@ -193,7 +192,7 @@ func TestReadRandaoMixBySlotAndIndex_InvalidLengthNamesPosition(t *testing.T) {
 		kv.RandaoMixes:      {string(base_encoding.Encode64ToBytes4((epoch - 1) * cfg.SlotsPerEpoch)): {1}},
 	}
 
-	_, err = r.ReadRandaoMixBySlotAndIndex(mockGetValFn(data), slot, epoch)
+	_, err := r.ReadRandaoMixBySlotAndIndex(mockGetValFn(data), slot, epoch)
 	require.ErrorContains(t, err, "invalid intra randao mix length 1 at slot 24")
 	_, err = r.ReadRandaoMixBySlotAndIndex(mockGetValFn(data), slot, epoch-1)
 	require.ErrorContains(t, err, "invalid mix length 1 at epoch 2")

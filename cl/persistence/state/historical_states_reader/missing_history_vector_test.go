@@ -18,8 +18,8 @@ package historical_states_reader
 
 import (
 	"context"
+	"slices"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
@@ -114,23 +115,60 @@ func TestReadHistoryHashVector_CorruptEntryIsHardError(t *testing.T) {
 	require.ErrorContains(t, err, "corrupt")
 }
 
-func TestReconstructUint64ListDump_NoRowIsRebuildRequired(t *testing.T) {
-	genesisState, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
-	require.NoError(t, err)
-	require.Zero(t, genesisState.Slot())
+func TestReconstructUint64ListDump_ScanStopsAtLowestRowSlot(t *testing.T) {
+	const genesisSlot, readSlot, size = 1600, 3000, 8
+	for _, tc := range []struct {
+		name         string
+		bucket       string
+		version      clparams.StateVersion
+		lowestSlot   uint64
+		genesisRowed bool
+	}{
+		{"slashings", kv.ValidatorSlashings, clparams.Phase0Version, 1536, true},
+		{"inactivity with altair genesis", kv.InactivityScores, clparams.AltairVersion, genesisSlot, true},
+		{"inactivity with phase0 genesis", kv.InactivityScores, clparams.Phase0Version, genesisSlot, false},
+	} {
+		genesisState := state.New(&clparams.MainnetBeaconConfig)
+		genesisState.SetVersion(tc.version)
+		require.NoError(t, genesisState.SetSlot(genesisSlot))
+		r := NewHistoricalStatesReader(&clparams.MainnetBeaconConfig, nil, nil, genesisState, nil, nil)
+		read := func(rows map[uint64][]byte) (keys []uint64, err error) {
+			getter := func(bucket string, key []byte) ([]byte, error) {
+				require.Equal(t, tc.bucket, bucket)
+				slot := base_encoding.Decode64FromBytes4(key)
+				keys = append(keys, slot)
+				return rows[slot], nil
+			}
+			err = r.ReconstructUint64ListDump(getter, readSlot, tc.bucket, size, solid.NewUint64ListSSZ(size))
+			return keys, err
+		}
 
-	r := NewHistoricalStatesReader(&clparams.MainnetBeaconConfig, nil, nil, genesisState, nil, nil)
-	noRows := func(string, []byte) ([]byte, error) { return nil, nil }
-	out := solid.NewUint64ListSSZ(8)
-
-	done := make(chan error, 1)
-	go func() {
-		done <- r.ReconstructUint64ListDump(noRows, 5, kv.ValidatorSlashings, 8, out)
-	}()
-	select {
-	case err := <-done:
-		require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
-	case <-time.After(5 * time.Second):
-		t.Fatal("ReconstructUint64ListDump did not return")
+		t.Run(tc.name+"/no rows", func(t *testing.T) {
+			keys, err := read(nil)
+			require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+			require.GreaterOrEqual(t, slices.Min(keys), tc.lowestSlot)
+			if tc.genesisRowed {
+				require.Equal(t, []uint64{tc.lowestSlot}, keys)
+			}
+		})
+		if tc.genesisRowed {
+			t.Run(tc.name+"/genesis row lost with a later row", func(t *testing.T) {
+				keys, err := read(map[uint64][]byte{tc.lowestSlot + 64: zstdDump(t, size*8)})
+				require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+				require.LessOrEqual(t, len(keys), 2)
+			})
+		}
+		if !tc.genesisRowed && tc.version == clparams.Phase0Version {
+			t.Run(tc.name+"/first row above the genesis slot", func(t *testing.T) {
+				_, err := read(map[uint64][]byte{genesisSlot + 32: zstdDump(t, size*8)})
+				require.NoError(t, err)
+			})
+		}
+		t.Run(tc.name+"/row at the lowest slot", func(t *testing.T) {
+			keys, err := read(map[uint64][]byte{tc.lowestSlot: zstdDump(t, size*8)})
+			require.NoError(t, err)
+			require.Contains(t, keys, uint64(readSlot), "the scan must start at the requested slot")
+			require.GreaterOrEqual(t, slices.Min(keys), tc.lowestSlot)
+		})
 	}
 }

@@ -41,7 +41,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
 
-// The last fixture block is a Fulu block in the first Fulu epoch.
+// The test replaces the last fixture block with a Fulu block in the first Fulu epoch.
 func TestHistoricalStateInFirstFuluEpoch(t *testing.T) {
 	const fuluForkEpoch = 259
 	cfg := clparams.MainnetBeaconConfig

@@ -708,6 +708,7 @@ func seedGloasHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slo
 	require.NoError(t, tx.Put(kv.EpochData, roundedKey, epochDataBuf.Bytes()))
 	require.NoError(t, tx.Put(kv.BalancesDump, dumpKey, compressedBalances))
 	require.NoError(t, tx.Put(kv.EffectiveBalancesDump, dumpKey, compressedEffBalances))
+	require.NoError(t, tx.Put(kv.ValidatorEffectiveBalance, slotKey, listDiff(t, genesisBalances, genesisBalances)))
 	require.NoError(t, tx.Put(kv.IntraRandaoMixes, slotKey, intraRandaoMix))
 	require.NoError(t, tx.Put(kv.ValidatorSlashings, genesisKey, compressedSlashings))
 	require.NoError(t, tx.Put(kv.InactivityScores, genesisKey, compressedInactivity))
@@ -985,19 +986,14 @@ func TestReadHistoricalState_FuluLookaheadWhenGloasStartsInSameEpoch(t *testing.
 	fixture := seedGloasHistoricalState(t, &cfg, slot)
 	genesis := fixture.reader.genesisState
 
-	slashedGenesis, err := genesis.Copy()
-	require.NoError(t, err)
-	n := slashedGenesis.ValidatorLength()
+	n := genesis.ValidatorLength()
+	vt := fixture.reader.validatorTable
+	vt.SetSlot(genesis.Slot())
 	for i := 0; i < n; i += 3 {
-		require.NoError(t, slashedGenesis.SetValidatorSlashed(i, true))
+		require.NoError(t, vt.AddSlashed(uint64(i), genesis.Slot(), true))
 	}
-	vt := state_accessors.NewStaticValidatorTable()
-	slashedGenesis.ForEachValidator(func(v solid.ValidatorView, i, _ int) bool {
-		require.NoError(t, vt.AddValidator(v, uint64(i), slashedGenesis.Slot()))
-		return true
-	})
 	vt.SetSlot(slot)
-	reader := NewHistoricalStatesReader(&cfg, fixture.reader.blockReader, vt, genesis, nil, fixture.reader.syncedData)
+	reader := fixture.reader
 
 	preUpgradeEpochData := &state_accessors.EpochData{
 		TotalActiveBalance:          1_000_000,
@@ -1026,25 +1022,21 @@ func TestReadHistoricalState_FuluLookaheadWhenGloasStartsInSameEpoch(t *testing.
 	require.NoError(t, err)
 	require.Equal(t, clparams.GloasVersion, got.Version())
 	require.NotNil(t, got.GetProposerLookahead())
-
-	// The pre-Gloas selection rule is the one UpgradeToFulu applies.
-	fulu, err := got.Copy()
-	require.NoError(t, err)
-	fulu.SetVersion(clparams.FuluVersion)
-	require.NoError(t, fulu.InitProposerLookahead(forkEpoch))
-	want, err := fulu.GetProposerLookahead().EncodeSSZ(nil)
-	require.NoError(t, err)
-
-	gloas, err := got.Copy()
-	require.NoError(t, err)
-	require.NoError(t, gloas.InitProposerLookahead(forkEpoch))
-	gloasLookahead, err := gloas.GetProposerLookahead().EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.NotEqual(t, want, gloasLookahead, "the setup must tell the Fulu rule from the Gloas rule")
-
 	gotLookahead, err := got.GetProposerLookahead().EncodeSSZ(nil)
 	require.NoError(t, err)
+
+	// The pre-Gloas selection rule is the one UpgradeToFulu applies.
+	got.SetVersion(clparams.FuluVersion)
+	require.NoError(t, got.InitProposerLookahead(forkEpoch))
+	want, err := got.GetProposerLookahead().EncodeSSZ(nil)
+	require.NoError(t, err)
 	require.Equal(t, want, gotLookahead)
+
+	got.SetVersion(clparams.GloasVersion)
+	require.NoError(t, got.InitProposerLookahead(forkEpoch))
+	gloasLookahead, err := got.GetProposerLookahead().EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NotEqual(t, want, gloasLookahead, "the setup must tell the Fulu rule from the Gloas rule")
 }
 
 func TestInitFuluProposerLookaheadWhenGloasStartsInSameEpoch(t *testing.T) {

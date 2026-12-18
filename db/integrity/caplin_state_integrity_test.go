@@ -497,6 +497,16 @@ func TestCheckCaplinStateRandaoMixesEpochStartRows(t *testing.T) {
 			require.ErrorContains(t, err, kv.RandaoMixes)
 			require.ErrorContains(t, err, fmt.Sprintf("slot %d", slotsPerEpoch))
 		})
+
+		t.Run("genesis slot inside an epoch requires that epoch's word", func(t *testing.T) {
+			genesisCfg := cfg
+			genesisCfg.GenesisSlot = slotsPerEpoch + 1
+			mixes := sparse()
+			mixes[slotsPerEpoch] = nil
+			err := checkWith(t, &genesisCfg, mixes)
+			require.ErrorContains(t, err, kv.RandaoMixes)
+			require.ErrorContains(t, err, fmt.Sprintf("slot %d", slotsPerEpoch))
+		})
 	}
 }
 

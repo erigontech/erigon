@@ -74,5 +74,14 @@ func TestDumpRandaoMixes(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, files)
 		})
+
+		t.Run("genesis slot inside an epoch requires that epoch's row", func(t *testing.T) {
+			genesisCfg := cfg
+			genesisCfg.GenesisSlot = slotsPerEpoch + 1
+
+			files, err := dumpEpochRowsTestRange(t, &genesisCfg, kv.RandaoMixes, map[uint64][]byte{0: mix(0)}, to)
+			require.NoError(t, err)
+			require.Empty(t, files)
+		})
 	}
 }

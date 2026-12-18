@@ -130,6 +130,9 @@ func TestUint64ListDumpLength(t *testing.T) {
 				if tc.growthDiff {
 					diffs = map[uint64][]byte{1568: listDiff(t, uint64List(0), uint64List(0, 0))}
 				}
+				if tc.slot == 2560 {
+					diffs = map[uint64][]byte{3072: listDiff(t, uint64List(0, 0), uint64List(0, 0, 0))}
+				}
 				getter := dumpAndDiffGetter(t, r.dump, zstdDump(t, tc.dumpBytes), r.diff, diffs, tc.validatorLengths)
 				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 					values, err := r.read(tx, getter, tc.slot)
@@ -213,4 +216,74 @@ func TestForwardGrowthNeedsDiffAndSlotData(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestEffectiveBalanceReplayNeedsCrossingDiffs(t *testing.T) {
+	zeros := zstdDump(t, 16)
+	crossing := listDiff(t, uint64List(0, 0), uint64List(1, 0))
+	for _, tc := range []struct {
+		name             string
+		slot             uint64
+		validatorLengths map[uint64]uint64
+		diffs            map[uint64][]byte
+		want             []byte
+		wantError        bool
+		canonicalOnly    []uint64
+	}{
+		{"forward epoch crossing", 1568, map[uint64]uint64{1536: 2, 1568: 2}, map[uint64][]byte{1568: crossing}, uint64List(1, 0), false, nil},
+		{"forward epoch crossing diff lost", 1568, map[uint64]uint64{1536: 2, 1568: 2}, nil, nil, true, nil},
+		{"forward crossing after empty slots", 1600, map[uint64]uint64{1536: 2, 1600: 2}, nil, nil, true, nil},
+		{"forward blocks inside one epoch", 1539, map[uint64]uint64{1536: 2, 1537: 2, 1539: 2}, nil, make([]byte, 16), false, nil},
+		{"forward missed dump slot crossing diff lost", 1568, map[uint64]uint64{1530: 2, 1568: 2}, nil, nil, true, nil},
+		{"backward epoch crossing", 2560, map[uint64]uint64{2560: 2, 3072: 2}, map[uint64][]byte{3072: listDiff(t, uint64List(0, 0), uint64List(0, 0))}, make([]byte, 16), false, nil},
+		{"backward epoch crossing diff lost", 2560, map[uint64]uint64{2560: 2, 3072: 2}, nil, nil, true, nil},
+		{"forward validator count change in one epoch", 1537, map[uint64]uint64{1536: 2, 1537: 3}, nil, nil, true, nil},
+		{"backward validator count change in one epoch", 2560, map[uint64]uint64{2560: 2, 2561: 3, 3072: 2}, map[uint64][]byte{3072: listDiff(t, uint64List(0, 0), uint64List(0, 0))}, nil, true, nil},
+		{"backward blocks inside one epoch", 2560, map[uint64]uint64{2560: 2, 2561: 2}, nil, make([]byte, 16), false, nil},
+		{"forward block without slot data", 1600, map[uint64]uint64{1536: 2, 1600: 2}, map[uint64][]byte{1600: crossing}, nil, true, []uint64{1568}},
+		{"backward block without slot data", 3008, map[uint64]uint64{3008: 2, 3072: 2}, map[uint64][]byte{3072: crossing}, nil, true, []uint64{3040}},
+		{"backward previous block without slot data", 3008, map[uint64]uint64{3072: 2}, map[uint64][]byte{3072: crossing}, nil, true, []uint64{3000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				for _, slot := range tc.canonicalOnly {
+					if err := beacon_indicies.MarkRootCanonical(tx, slot, common.Hash{1}); err != nil {
+						return err
+					}
+				}
+				return state_accessors.SetStateProcessingProgress(tx, 3073)
+			}))
+			reader := &HistoricalStatesReader{cfg: &clparams.MainnetBeaconConfig, genesisState: state.New(&clparams.MainnetBeaconConfig)}
+			getter := dumpAndDiffGetter(t, kv.EffectiveBalancesDump, zeros, kv.ValidatorEffectiveBalance, tc.diffs, tc.validatorLengths)
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				values, err := reader.reconstructDiffedUint64List(tx, getter, 2, tc.slot, kv.ValidatorEffectiveBalance, kv.EffectiveBalancesDump)
+				if tc.wantError {
+					require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, tc.want, values)
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func TestEffectiveBalanceReplayIgnoresSlotsBelowGenesis(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.MarkRootCanonical(tx, 63, common.Hash{1}); err != nil {
+			return err
+		}
+		return state_accessors.SetStateProcessingProgress(tx, 3073)
+	}))
+	genesisState := state.New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, genesisState.SetSlot(64))
+	reader := &HistoricalStatesReader{cfg: &clparams.MainnetBeaconConfig, genesisState: genesisState}
+	getter := dumpAndDiffGetter(t, kv.EffectiveBalancesDump, zstdDump(t, 0), kv.ValidatorEffectiveBalance, nil, map[uint64]uint64{64: 0})
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		_, err := reader.reconstructDiffedUint64List(tx, getter, 0, 65, kv.ValidatorEffectiveBalance, kv.EffectiveBalancesDump)
+		return err
+	}))
 }
