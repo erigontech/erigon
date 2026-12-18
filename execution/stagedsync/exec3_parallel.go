@@ -2233,9 +2233,22 @@ func (result *execResult) calcFees(
 		}
 	}
 	if emitBurnt {
-		emitResolvedBalance(addWrites, vm, burntAddr, taskVersion, txIndex,
+		burntAddrAcc := emitResolvedBalance(addWrites, vm, burntAddr, taskVersion, txIndex,
 			newBurntBalance, burntAcc, burntNonce, accounts.EmptyCodeHash,
 			burntNetDestructed, burntSelfdestructed, burntWasContract, false, chainRules.IsAmsterdam)
+		if burntCreatedContract {
+			// Mirror the coinbase branch: the credit resolved the record from the floor (pre-recreate)
+			// account at incarnation 0; the worker recreated the burnt recipient this tx, so re-stamp
+			// its incarnation and create flag so the merge keeps them.
+			if wv, ok := result.TxOut.GetAccountValues(burntAddr); ok {
+				burntAddrAcc.Incarnation = wv.Val.Incarnation()
+			}
+			addWrites.SetAccountValues(burntAddr, state.NewAccountValuesWrite(burntAddr, taskVersion, burntAddrAcc))
+			addWrites.SetCreateContract(burntAddr, &state.VersionedWrite[bool]{
+				WriteHeader: state.WriteHeader{Address: burntAddr, Path: state.CreateContractPath, Version: taskVersion},
+				Val:         true,
+			})
+		}
 	}
 
 	return addWrites, nil
