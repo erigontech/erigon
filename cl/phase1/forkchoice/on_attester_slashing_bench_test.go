@@ -187,6 +187,9 @@ func BenchmarkOnBlockAttesterSlashingJustifiedState(b *testing.B) {
 					publishOverlapHead(b, test, root)
 				}
 				store, slashing := test.store, block.Block.Body.AttesterSlashings.Get(0)
+				justifiedRoot := store.justifiedCheckpoint.Load().(solid.Checkpoint).Root
+				require.Nil(b, test.graph.CurrentStateLocked(justifiedRoot))
+				require.Equal(b, !tc.publishBlockAsHead, test.manager.HeadRoot() == justifiedRoot)
 				store.equivocatingIndicies = nil
 				store.seenAttesterSlashingIndices = nil
 				store.operationsPool.AttesterSlashingsPool = pool.NewOperationPool[common.Bytes96, *cltypes.AttesterSlashing](1, "attesterSlashingsPool")
