@@ -142,7 +142,7 @@ func (id DomainId) Get(context context.Context) (Domain, error) {
 func (id DomainId) String() string {
 	v := unique.Handle[ident](id).Value()
 
-	if v[0] < 9 {
+	if len(v) > 0 && v[0] < 9 {
 		return strconv.Itoa(int(ntoh.UInt([]byte(v), 1, int(v[0]))))
 	}
 
@@ -231,7 +231,10 @@ func newDomain[T comparable](rootId ident, incarnation Incarnation, features ...
 
 	resolvedDomainsLock.Lock()
 	defer resolvedDomainsLock.Unlock()
-	resolvedDomains[d.Id()] = d
+	if existing := resolvedDomains[id]; existing != nil {
+		return existing, nil
+	}
+	resolvedDomains[id] = d
 
 	return d, nil
 }
