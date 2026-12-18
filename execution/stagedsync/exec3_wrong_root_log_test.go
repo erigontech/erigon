@@ -2,6 +2,7 @@ package stagedsync
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -9,10 +10,20 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
-type levelRecorder struct{ levels []log.Lvl }
+type levelRecorder struct{ records []*log.Record }
 
-func (h *levelRecorder) Log(r *log.Record) error               { h.levels = append(h.levels, r.Lvl); return nil }
+func (h *levelRecorder) Log(r *log.Record) error               { h.records = append(h.records, r); return nil }
 func (h *levelRecorder) Enabled(context.Context, log.Lvl) bool { return true }
+
+func (h *levelRecorder) levelsOf(msg string) []log.Lvl {
+	var lvls []log.Lvl
+	for _, r := range h.records {
+		if strings.Contains(r.Msg, msg) {
+			lvls = append(lvls, r.Lvl)
+		}
+	}
+	return lvls
+}
 
 func newRecordingExecutor(isForkValidation bool) (*txExecutor, *levelRecorder) {
 	rec := &levelRecorder{}
@@ -30,8 +41,8 @@ func TestWrongTrieRootIsNotAnErrorDuringForkValidation(t *testing.T) {
 
 	te.logWrongTrieRoot("[5/5 Execution] Wrong trie root of block 25661334")
 
-	require.Len(t, rec.levels, 1)
-	require.Greater(t, rec.levels[0], log.LvlError, "fork-validation wrong root must log below Error")
+	require.Len(t, rec.records, 1)
+	require.Greater(t, rec.records[0].Lvl, log.LvlError, "fork-validation wrong root must log below Error")
 }
 
 func TestWrongTrieRootStaysAnErrorDuringNormalExecution(t *testing.T) {
@@ -39,6 +50,6 @@ func TestWrongTrieRootStaysAnErrorDuringNormalExecution(t *testing.T) {
 
 	te.logWrongTrieRoot("[5/5 Execution] Wrong trie root of block 25661334")
 
-	require.Len(t, rec.levels, 1)
-	require.Equal(t, log.LvlError, rec.levels[0], "a wrong root while applying blocks is a real node error")
+	require.Len(t, rec.records, 1)
+	require.Equal(t, log.LvlError, rec.records[0].Lvl, "a wrong root while applying blocks is a real node error")
 }

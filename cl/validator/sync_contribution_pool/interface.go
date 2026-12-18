@@ -28,13 +28,13 @@ import (
 //go:generate mockgen -typed=true -destination=mock_services/sync_contribution_pool_mock.go -package=mock_services . SyncContributionPool
 type SyncContributionPool interface {
 	// AddSyncContribution adds a sync committee contribution to the pool.
-	AddSyncContribution(headState *state.CachingBeaconState, contribution *cltypes.Contribution) error
+	AddSyncContribution(contribution *cltypes.Contribution) error
 	// AddSyncCommitteeMessage aggregates a sync committee message into a contribution of the pool.
 	// The message signature must already be verified: it is not group-checked again.
 	AddSyncCommitteeMessage(headState *state.CachingBeaconState, subCommitee uint64, message *cltypes.SyncCommitteeMessage) error
 
 	// GetSyncContribution retrieves a sync contribution from the pool.
-	GetSyncContribution(slot, subcommitteeIndex uint64, beaconBlockRoot common.Hash) *cltypes.Contribution
+	GetSyncContribution(slot, subcommitteeIndex uint64, beaconBlockRoot common.Hash) (*cltypes.Contribution, error)
 	// Obtain the sync aggregate for the sync messages pointing to a given beacon block root.
 	GetSyncAggregate(slot uint64, beaconBlockRoot common.Hash) (*cltypes.SyncAggregate, error)
 }

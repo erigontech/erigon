@@ -83,12 +83,13 @@ func (c *MockDataColumnStorageColumnSidecarExistsCall) DoAndReturn(f func(contex
 }
 
 // EarliestStoredSlot mocks base method.
-func (m *MockDataColumnStorage) EarliestStoredSlot() (uint64, error) {
+func (m *MockDataColumnStorage) EarliestStoredSlot() (uint64, bool, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "EarliestStoredSlot")
 	ret0, _ := ret[0].(uint64)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
+	ret1, _ := ret[1].(bool)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
 }
 
 // EarliestStoredSlot indicates an expected call of EarliestStoredSlot.
@@ -104,19 +105,19 @@ type MockDataColumnStorageEarliestStoredSlotCall struct {
 }
 
 // Return rewrite *gomock.Call.Return
-func (c *MockDataColumnStorageEarliestStoredSlotCall) Return(arg0 uint64, arg1 error) *MockDataColumnStorageEarliestStoredSlotCall {
-	c.Call = c.Call.Return(arg0, arg1)
+func (c *MockDataColumnStorageEarliestStoredSlotCall) Return(slot uint64, found bool, err error) *MockDataColumnStorageEarliestStoredSlotCall {
+	c.Call = c.Call.Return(slot, found, err)
 	return c
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockDataColumnStorageEarliestStoredSlotCall) Do(f func() (uint64, error)) *MockDataColumnStorageEarliestStoredSlotCall {
+func (c *MockDataColumnStorageEarliestStoredSlotCall) Do(f func() (uint64, bool, error)) *MockDataColumnStorageEarliestStoredSlotCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockDataColumnStorageEarliestStoredSlotCall) DoAndReturn(f func() (uint64, error)) *MockDataColumnStorageEarliestStoredSlotCall {
+func (c *MockDataColumnStorageEarliestStoredSlotCall) DoAndReturn(f func() (uint64, bool, error)) *MockDataColumnStorageEarliestStoredSlotCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -352,6 +353,44 @@ func (c *MockDataColumnStorageWriteColumnSidecarsBatchCall) Do(f func(context.Co
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockDataColumnStorageWriteColumnSidecarsBatchCall) DoAndReturn(f func(context.Context, common.Hash, []*cltypes.DataColumnSidecar) error) *MockDataColumnStorageWriteColumnSidecarsBatchCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// WriteColumnSidecarsWithoutEvent mocks base method.
+func (m *MockDataColumnStorage) WriteColumnSidecarsWithoutEvent(ctx context.Context, blockRoot common.Hash, columnIndex int64, columnData *cltypes.DataColumnSidecar) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "WriteColumnSidecarsWithoutEvent", ctx, blockRoot, columnIndex, columnData)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// WriteColumnSidecarsWithoutEvent indicates an expected call of WriteColumnSidecarsWithoutEvent.
+func (mr *MockDataColumnStorageMockRecorder) WriteColumnSidecarsWithoutEvent(ctx, blockRoot, columnIndex, columnData any) *MockDataColumnStorageWriteColumnSidecarsWithoutEventCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "WriteColumnSidecarsWithoutEvent", reflect.TypeOf((*MockDataColumnStorage)(nil).WriteColumnSidecarsWithoutEvent), ctx, blockRoot, columnIndex, columnData)
+	return &MockDataColumnStorageWriteColumnSidecarsWithoutEventCall{Call: call}
+}
+
+// MockDataColumnStorageWriteColumnSidecarsWithoutEventCall wrap *gomock.Call
+type MockDataColumnStorageWriteColumnSidecarsWithoutEventCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockDataColumnStorageWriteColumnSidecarsWithoutEventCall) Return(arg0 error) *MockDataColumnStorageWriteColumnSidecarsWithoutEventCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockDataColumnStorageWriteColumnSidecarsWithoutEventCall) Do(f func(context.Context, common.Hash, int64, *cltypes.DataColumnSidecar) error) *MockDataColumnStorageWriteColumnSidecarsWithoutEventCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockDataColumnStorageWriteColumnSidecarsWithoutEventCall) DoAndReturn(f func(context.Context, common.Hash, int64, *cltypes.DataColumnSidecar) error) *MockDataColumnStorageWriteColumnSidecarsWithoutEventCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

@@ -101,7 +101,9 @@ func init() {
 		WithFn("payload_attestation", operationPayloadAttestationHandler).
 		WithFn("parent_execution_payload", operationParentExecutionPayloadHandler).
 		WithFn("builder_deposit_request", operationBuilderDepositRequestHandler).
-		WithFn("builder_exit_request", operationBuilderExitRequestHandler)
+		WithFn("builder_exit_request", operationBuilderExitRequestHandler).
+		WithFn("validator_pq_registration_request", operationValidatorPQRegistrationRequestHandler).
+		WithFn("builder_pq_registration_request", operationBuilderPQRegistrationRequestHandler)
 	TestFormats.Add("random").
 		With("random", SanityBlocks)
 	TestFormats.Add("rewards").
@@ -128,7 +130,7 @@ func init() {
 		With("gossip_beacon_block", spectest.UnimplementedHandler).
 		With("gossip_blob_sidecar", spectest.UnimplementedHandler).
 		With("gossip_data_column_sidecar", spectest.UnimplementedHandler).
-		With("gossip_execution_payload_bid", spectest.UnimplementedHandler).
+		WithFn("gossip_execution_payload_bid", gloasGossipHandler).
 		WithFn("gossip_execution_payload_envelope", gloasGossipHandler).
 		With("gossip_partial_data_column_sidecar", spectest.UnimplementedHandler).
 		WithFn("gossip_payload_attestation_message", gloasGossipHandler).
@@ -265,6 +267,10 @@ func addSszTests() {
 		With("BuilderPendingWithdrawal", sszStaticTestByEmptyObject(&cltypes.BuilderPendingWithdrawal{}, runAfterVersion(clparams.GloasVersion))).
 		With("BuilderDepositRequest", sszStaticTestByEmptyObject(&solid.BuilderDepositRequest{}, runAfterVersion(clparams.GloasVersion))).
 		With("BuilderExitRequest", sszStaticTestByEmptyObject(&solid.BuilderExitRequest{}, runAfterVersion(clparams.GloasVersion))).
+		With("ValidatorPQRegistrationRequest", sszStaticTestByEmptyObject(&solid.ValidatorPQRegistrationRequest{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
+		With("BuilderPQRegistrationRequest", sszStaticTestByEmptyObject(&solid.BuilderPQRegistrationRequest{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
+		With("ValidatorPQRegistration", sszStaticTestByEmptyObject(&solid.ValidatorPQRegistration{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
+		With("BuilderPQRegistration", sszStaticTestByEmptyObject(&solid.BuilderPQRegistration{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
 		With("ExecutionPayloadBid", sszStaticTestByEmptyObject(&cltypes.ExecutionPayloadBid{
 			BlobKzgCommitments: *solid.NewStaticListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48),
 		}, runAfterVersion(clparams.GloasVersion))).

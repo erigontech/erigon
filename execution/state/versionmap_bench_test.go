@@ -204,14 +204,14 @@ func BenchmarkValidateAccountReads(b *testing.B) {
 		{"absent with cells", created},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			ibs := NewWithVersionMap(reader, vm)
-			defer ibs.Close()
-			ibs.SetTxContext(1, 2)
+			ts := NewWithVersionMap(reader, vm)
+			defer ts.Close()
+			ts.WithTxContext(1, 2)
 			for _, addr := range tc.addrs {
-				_, err := ibs.Exist(addr)
+				_, err := ts.Exist(addr)
 				require.NoError(b, err)
 			}
-			rs := ReadSet{address: ibs.Reads().address}
+			rs := ReadSet{address: ts.Reads().address}
 			require.Len(b, rs.address, n)
 			b.ReportAllocs()
 			for b.Loop() {

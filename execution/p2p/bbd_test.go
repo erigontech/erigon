@@ -19,20 +19,32 @@ package p2p
 import (
 	"context"
 	"errors"
+	"maps"
+	"math"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/testlog"
+	"github.com/erigontech/erigon/execution/p2p/p2pcfg"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
+	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
+	"github.com/erigontech/erigon/p2p/protocols/eth"
 )
 
 // stubBbdFetcher serves the initial-header backward fetch and counts calls so tests can assert fail-fast behaviour.
@@ -124,10 +136,12 @@ type countingBALFetcher struct {
 	calls atomic.Int64
 }
 
-func (s *countingBALFetcher) Fetch(_ context.Context, reqs []BALRequest, _ *PeerId, _ []PeerId, _ time.Duration, _ time.Duration) map[common.Hash]*types.BlockAccessListSidecar {
+func (s *countingBALFetcher) Fetch(_ context.Context, reqs []BALRequest, _ *PeerId, _ []PeerId, _ time.Duration, _ time.Duration) (map[common.Hash]*types.BlockAccessListSidecar, []PeerId) {
 	s.calls.Add(1)
-	return nil
+	return nil, nil
 }
+
+func (*countingBALFetcher) Penalize(context.Context, []PeerId) {}
 
 type retryingBbdFetcher struct {
 	bodyServingBbdFetcher
@@ -146,9 +160,11 @@ func (s *retryingBbdFetcher) FetchBodies(ctx context.Context, headers []*types.H
 
 type balFetcherFunc func(context.Context, []BALRequest) map[common.Hash]*types.BlockAccessListSidecar
 
-func (f balFetcherFunc) Fetch(ctx context.Context, reqs []BALRequest, _ *PeerId, _ []PeerId, _ time.Duration, _ time.Duration) map[common.Hash]*types.BlockAccessListSidecar {
-	return f(ctx, reqs)
+func (f balFetcherFunc) Fetch(ctx context.Context, reqs []BALRequest, _ *PeerId, _ []PeerId, _ time.Duration, _ time.Duration) (map[common.Hash]*types.BlockAccessListSidecar, []PeerId) {
+	return f(ctx, reqs), nil
 }
+
+func (balFetcherFunc) Penalize(context.Context, []PeerId) {}
 
 func TestBackwardBlockDownloader_DiscardsBALWithInvalidBlockAccessIndex(t *testing.T) {
 	bal := types.NewBlockAccessListSidecar(types.BlockAccessList{{
@@ -176,12 +192,140 @@ func TestBackwardBlockDownloader_DiscardsBALWithInvalidBlockAccessIndex(t *testi
 	feed := BbdResultFeed{ch: make(chan BlockBatchResult, 1)}
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
-	require.NoError(t, bbd.downloadBlocksForHeaders(t.Context(), []*types.Header{header}, peersContext{}, defaultBbdRequestConfig, ticker, feed))
+	require.NoError(t, bbd.downloadBlocksForHeaders(t.Context(), []*types.Header{header}, peersContext{}, applyBbdOptions(p2pcfg.DefaultBlockDownload), ticker, feed))
 	batch, err := feed.Next(t.Context())
 	require.NoError(t, err)
 	require.Len(t, batch.Blocks, 1)
 	require.Equal(t, header.Hash(), batch.Blocks[0].Hash())
 	require.Nil(t, batch.Blocks[0].BlockAccessListSidecar())
+}
+
+// delayedBodyFetcher serves bodies after a per-peer delay and counts the body
+// fetches that have returned.
+type delayedBodyFetcher struct {
+	bodyServingBbdFetcher
+	delay    map[PeerId]time.Duration
+	returned atomic.Int32
+}
+
+func (s *delayedBodyFetcher) FetchBodies(ctx context.Context, headers []*types.Header, peerId *PeerId, opts ...FetcherOption) (FetcherResponse[[]*types.Body], error) {
+	defer s.returned.Add(1)
+	time.Sleep(s.delay[*peerId])
+	return s.bodyServingBbdFetcher.FetchBodies(ctx, headers, peerId, opts...)
+}
+
+func TestBackwardBlockDownloader_PenalizesBadBALPeersAfterBodyFetches(t *testing.T) {
+	runBALFetcherCase(t, "two peers", func(t *testing.T, test *messageListenerTest) {
+		test.sentryClient.EXPECT().SendMessageById(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, req *sentryproto.SendMessageByIdRequest, _ ...grpc.CallOption) (*sentryproto.SentPeers, error) {
+				var packet eth.GetBlockAccessListsPacket66
+				require.NoError(t, rlp.DecodeBytes(req.Data.Data, &packet))
+				entries := make([]rlp.RawValue, len(packet.GetBlockAccessListsPacket))
+				for i := range entries {
+					entries[i] = rlp.RawValue{0xc0}
+				}
+				test.sendBlockAccessLists(t, PeerIdFromH512(req.PeerId), packet.RequestId, entries)
+				return &sentryproto.SentPeers{Peers: []*typesproto.H512{req.PeerId}}, nil
+			}).
+			AnyTimes()
+		peer1, peer2 := *PeerIdFromUint64(1), *PeerIdFromUint64(2)
+		bodies := &delayedBodyFetcher{delay: map[PeerId]time.Duration{peer1: time.Second, peer2: 2 * time.Second}}
+		var mu sync.Mutex
+		var penalized, early []PeerId
+		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, req *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+				assert.NoError(t, ctx.Err())
+				deadline, hasDeadline := ctx.Deadline()
+				assert.True(t, hasDeadline)
+				assert.Equal(t, p2pcfg.DefaultBlockDownload.BALsRequestTimeout, time.Until(deadline))
+				mu.Lock()
+				defer mu.Unlock()
+				peerId := *PeerIdFromH512(req.PeerId)
+				penalized = append(penalized, peerId)
+				if bodies.returned.Load() < 2 {
+					early = append(early, peerId)
+				}
+				return &emptypb.Empty{}, nil
+			}).
+			AnyTimes()
+		bbd := newTestBbd(t, bodies)
+		bbd.peerTracker.PeerConnected(&peer2)
+		bbd.balFetcher = NewBALFetcher(test.logger, test.messageListener, NewMessageSender(test.sentryClient), test.messageListener.peerPenalizer, NewPeerTracker(test.logger, test.messageListener))
+		balHash := common.HexToHash("0xbb")
+		feed := BbdResultFeed{ch: make(chan BlockBatchResult, 1)}
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		require.NoError(t, bbd.downloadBlocksForHeaders(test.ctx, newTestHeaderChain(2, &balHash), peersContext{}, applyBbdOptions(p2pcfg.DefaultBlockDownload), ticker, feed))
+		batch, err := feed.Next(test.ctx)
+		require.NoError(t, err)
+		require.Len(t, batch.Blocks, 2)
+		require.ElementsMatch(t, []PeerId{peer1, peer2}, penalized)
+		require.Empty(t, early, "peers penalized before every body fetch of the round returned")
+	})
+}
+
+type stalledPenaltyBALFetcher struct{}
+
+func (stalledPenaltyBALFetcher) Fetch(_ context.Context, _ []BALRequest, peerId *PeerId, _ []PeerId, _ time.Duration, _ time.Duration) (map[common.Hash]*types.BlockAccessListSidecar, []PeerId) {
+	return nil, []PeerId{*peerId}
+}
+
+func (stalledPenaltyBALFetcher) Penalize(ctx context.Context, _ []PeerId) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Hour):
+	}
+}
+
+func TestBackwardBlockDownloader_BoundsBALPenaltyWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bbd := newTestBbd(t, &bodyServingBbdFetcher{})
+		bbd.balFetcher = stalledPenaltyBALFetcher{}
+		balHash := common.HexToHash("0xbb")
+		feed := BbdResultFeed{ch: make(chan BlockBatchResult, 1)}
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		config := applyBbdOptions(p2pcfg.DefaultBlockDownload)
+		start := time.Now()
+		require.NoError(t, bbd.downloadBlocksForHeaders(t.Context(), newTestHeaderChain(1, &balHash), peersContext{}, config, ticker, feed))
+		require.LessOrEqual(t, time.Since(start), config.BALsRequestTimeout, "a stalled penalty call holds the round's bodies")
+	})
+}
+
+type badOnceBALFetcher struct {
+	bad       PeerId
+	fetched   chan struct{}
+	penalized []PeerId
+}
+
+func (f *badOnceBALFetcher) Fetch(context.Context, []BALRequest, *PeerId, []PeerId, time.Duration, time.Duration) (map[common.Hash]*types.BlockAccessListSidecar, []PeerId) {
+	select {
+	case <-f.fetched:
+		return nil, nil
+	default:
+		close(f.fetched)
+		return nil, []PeerId{f.bad}
+	}
+}
+
+func (f *badOnceBALFetcher) Penalize(_ context.Context, peerIds []PeerId) {
+	f.penalized = append(f.penalized, peerIds...)
+}
+
+func TestBackwardBlockDownloader_PenalizesBadBALPeersOfFailedBodyBatch(t *testing.T) {
+	peer2 := *PeerIdFromUint64(2)
+	balFetcher := &badOnceBALFetcher{bad: peer2, fetched: make(chan struct{})}
+	bodies := &retryingBbdFetcher{balStarted: balFetcher.fetched}
+	bbd := newTestBbd(t, bodies)
+	bbd.peerTracker.PeerConnected(&peer2)
+	bbd.balFetcher = balFetcher
+	balHash := common.HexToHash("0xbb")
+	feed := BbdResultFeed{ch: make(chan BlockBatchResult, 1)}
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	require.NoError(t, bbd.downloadBlocksForHeaders(t.Context(), newTestHeaderChain(1, &balHash), peersContext{}, applyBbdOptions(p2pcfg.DefaultBlockDownload), ticker, feed))
+	require.Len(t, bodies.peers, 2)
+	require.Equal(t, []PeerId{peer2}, balFetcher.penalized)
 }
 
 func TestBackwardBlockDownloader_CancelsBALFetchOnBodyFailure(t *testing.T) {
@@ -221,7 +365,7 @@ func TestBackwardBlockDownloader_CancelsBALFetchOnBodyFailure(t *testing.T) {
 		defer ticker.Stop()
 		result := make(chan error, 1)
 		go func() {
-			result <- bbd.downloadBlocksForHeaders(ctx, []*types.Header{header}, peersContext{}, defaultBbdRequestConfig, ticker, feed)
+			result <- bbd.downloadBlocksForHeaders(ctx, []*types.Header{header}, peersContext{}, applyBbdOptions(p2pcfg.DefaultBlockDownload), ticker, feed)
 		}()
 		synctest.Wait()
 		select {
@@ -296,6 +440,109 @@ func requireBbdDeliversChain(t *testing.T, fetcher Fetcher, headers []*types.Hea
 	feed, err := bbd.DownloadBlocksBackwards(ctx, headers[len(headers)-1].Hash(), fixedHeaderReader{headers[0]}, WithBlocksBatchSize(10))
 	require.NoError(t, err)
 	require.Equal(t, len(headers)-1, drainBbdFeed(ctx, t, feed))
+}
+
+func TestBackwardBlockDownloader_PartialConfigUsesDefaults(t *testing.T) {
+	t.Run("partial", func(t *testing.T) {
+		headers := newTestHeaderChain(31, nil)
+		logger := testlog.Logger(t, log.LvlCrit)
+		peerTracker := NewPeerTracker(logger, nil)
+		peerTracker.PeerConnected(PeerIdFromUint64(1))
+		bbd := NewBackwardBlockDownloader(
+			logger,
+			&chainServingBbdFetcher{headers: headers},
+			peerTracker,
+			t.TempDir(),
+			WithBlockDownloadConfig(p2pcfg.BlockDownload{BlocksBatchSize: 10}),
+		)
+		want := p2pcfg.DefaultBlockDownload
+		want.BlocksBatchSize = 10
+		require.Equal(t, want, bbd.blockDownload)
+		feed, err := bbd.DownloadBlocksBackwards(t.Context(), headers[len(headers)-1].Hash(), fixedHeaderReader{headers[0]})
+		require.NoError(t, err)
+		require.Equal(t, len(headers)-1, drainBbdFeed(t.Context(), t, feed))
+	})
+
+	t.Run("zero", func(t *testing.T) {
+		logger := testlog.Logger(t, log.LvlCrit)
+		peerTracker := NewPeerTracker(logger, nil)
+		bbd := NewBackwardBlockDownloader(
+			logger,
+			&chainServingBbdFetcher{},
+			peerTracker,
+			t.TempDir(),
+			WithBlockDownloadConfig(p2pcfg.BlockDownload{}),
+		)
+		require.Equal(t, p2pcfg.DefaultBlockDownload, bbd.blockDownload)
+	})
+}
+
+func TestBackwardBlockDownloader_InvalidMaxParallelBodyDownloadsUseDefault(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		value int
+	}{
+		{name: "zero", value: 0},
+		{name: "negative", value: -1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			headers := newTestHeaderChain(31, nil)
+			logger := testlog.Logger(t, log.LvlCrit)
+			peerTracker := NewPeerTracker(logger, nil)
+			peerTracker.PeerConnected(PeerIdFromUint64(1))
+			bbd := NewBackwardBlockDownloader(
+				logger,
+				&chainServingBbdFetcher{headers: headers},
+				peerTracker,
+				t.TempDir(),
+				WithBlockDownloadConfig(p2pcfg.BlockDownload{BlocksBatchSize: 10, MaxParallelBodyDownloads: test.value}),
+			)
+			feed, err := bbd.DownloadBlocksBackwards(t.Context(), headers[len(headers)-1].Hash(), fixedHeaderReader{headers[0]})
+			require.NoError(t, err)
+			require.Equal(t, len(headers)-1, drainBbdFeed(t.Context(), t, feed))
+		})
+	}
+}
+
+func TestBackwardBlockDownloader_InvalidTimeoutsUseDefault(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		set  func(*p2pcfg.BlockDownload)
+	}{
+		{name: "initial header fetch", set: func(cfg *p2pcfg.BlockDownload) { cfg.InitialHeaderFetchTimeout = -time.Second }},
+		{name: "header chain batch fetch", set: func(cfg *p2pcfg.BlockDownload) { cfg.HeaderChainBatchFetchTimeout = -time.Second }},
+		{name: "bodies batch fetch", set: func(cfg *p2pcfg.BlockDownload) { cfg.BodiesBatchFetchTimeout = -time.Second }},
+		{name: "bals batch fetch", set: func(cfg *p2pcfg.BlockDownload) { cfg.BALsBatchFetchTimeout = -time.Second }},
+		{name: "bals request", set: func(cfg *p2pcfg.BlockDownload) { cfg.BALsRequestTimeout = -time.Second }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := p2pcfg.BlockDownload{BlocksBatchSize: 10}
+			test.set(&cfg)
+			logger := testlog.Logger(t, log.LvlCrit)
+			peerTracker := NewPeerTracker(logger, nil)
+			bbd := NewBackwardBlockDownloader(logger, &stubBbdFetcher{}, peerTracker, t.TempDir(), WithBlockDownloadConfig(cfg))
+			want := p2pcfg.DefaultBlockDownload
+			want.BlocksBatchSize = 10
+			require.Equal(t, want, bbd.blockDownload)
+		})
+	}
+}
+
+func TestBackwardBlockDownloader_LargeBlocksBatchSizeDoesNotPanic(t *testing.T) {
+	headers := newTestHeaderChain(31, nil)
+	logger := testlog.Logger(t, log.LvlCrit)
+	peerTracker := NewPeerTracker(logger, nil)
+	peerTracker.PeerConnected(PeerIdFromUint64(1))
+	bbd := NewBackwardBlockDownloader(
+		logger,
+		&chainServingBbdFetcher{headers: headers},
+		peerTracker,
+		t.TempDir(),
+		WithBlockDownloadConfig(p2pcfg.BlockDownload{BlocksBatchSize: math.MaxUint64}),
+	)
+	feed, err := bbd.DownloadBlocksBackwards(t.Context(), headers[len(headers)-1].Hash(), fixedHeaderReader{headers[0]})
+	require.NoError(t, err)
+	require.Equal(t, len(headers)-1, drainBbdFeed(t.Context(), t, feed))
 }
 
 // A persistent full BAL deficit must not fail the download: the blocks are
@@ -476,4 +723,51 @@ func TestBackwardBlockDownloader_LastResortRoundTriesPeersMarkedByOldTimeout(t *
 	for peerId, timedOut := range timedOutOnce {
 		require.True(t, timedOut.Load(), peerId.String())
 	}
+}
+
+type timeoutRecordingBbdFetcher struct {
+	chainServingBbdFetcher
+	mu             sync.Mutex
+	headerTimeouts map[time.Duration]int
+	bodyTimeouts   map[time.Duration]int
+}
+
+func (s *timeoutRecordingBbdFetcher) FetchHeadersBackwards(ctx context.Context, hash common.Hash, amount uint64, peerId *PeerId, opts ...FetcherOption) (FetcherResponse[[]*types.Header], error) {
+	s.mu.Lock()
+	s.headerTimeouts[defaultFetcherConfig.CopyWithOptions(opts...).responseTimeout]++
+	s.mu.Unlock()
+	return s.chainServingBbdFetcher.FetchHeadersBackwards(ctx, hash, amount, peerId, opts...)
+}
+
+func (s *timeoutRecordingBbdFetcher) FetchBodies(ctx context.Context, headers []*types.Header, peerId *PeerId, opts ...FetcherOption) (FetcherResponse[[]*types.Body], error) {
+	s.mu.Lock()
+	s.bodyTimeouts[defaultFetcherConfig.CopyWithOptions(opts...).responseTimeout]++
+	s.mu.Unlock()
+	return s.chainServingBbdFetcher.FetchBodies(ctx, headers, peerId, opts...)
+}
+
+func TestBackwardBlockDownloader_UsesConfiguredTimeouts(t *testing.T) {
+	headers := newTestHeaderChain(31, nil)
+	fetcher := &timeoutRecordingBbdFetcher{
+		chainServingBbdFetcher: chainServingBbdFetcher{headers: headers},
+		headerTimeouts:         map[time.Duration]int{},
+		bodyTimeouts:           map[time.Duration]int{},
+	}
+	cfg := p2pcfg.DefaultBlockDownload
+	cfg.InitialHeaderFetchTimeout = 3 * time.Second
+	cfg.HeaderChainBatchFetchTimeout = 4 * time.Second
+	cfg.BodiesBatchFetchTimeout = 5 * time.Second
+
+	logger := testlog.Logger(t, log.LvlCrit)
+	peerTracker := NewPeerTracker(logger, nil)
+	peerTracker.PeerConnected(PeerIdFromUint64(1))
+	bbd := NewBackwardBlockDownloader(logger, fetcher, peerTracker, t.TempDir(), WithBlockDownloadConfig(cfg))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	feed, err := bbd.DownloadBlocksBackwards(ctx, headers[len(headers)-1].Hash(), fixedHeaderReader{headers[0]}, WithBlocksBatchSize(10))
+	require.NoError(t, err)
+	require.Equal(t, len(headers)-1, drainBbdFeed(ctx, t, feed))
+
+	require.Equal(t, []time.Duration{3 * time.Second, 4 * time.Second}, slices.Sorted(maps.Keys(fetcher.headerTimeouts)))
+	require.Equal(t, []time.Duration{5 * time.Second}, slices.Sorted(maps.Keys(fetcher.bodyTimeouts)))
 }

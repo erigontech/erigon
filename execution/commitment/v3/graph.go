@@ -152,7 +152,13 @@ func (p *deltaParts) add(d recordDelta) {
 	n := len(*p)
 	switch {
 	case n == 0:
-		*p = append(*p, nil)
+		// Most parts hold a single delta: allocate it together with the outer slice.
+		first := new(struct {
+			parts [1][]recordDelta
+			delta [1]recordDelta
+		})
+		first.parts[0] = first.delta[:0]
+		*p = first.parts[:]
 	case len((*p)[n-1]) == deltaChunk:
 		*p = append(*p, make([]recordDelta, 0, deltaChunk))
 	}
@@ -202,7 +208,7 @@ func (g graph) materialize(runCtx context.Context, ctx commitment.PatriciaContex
 	if err != nil {
 		return [32]byte{}, err
 	}
-	key := nodeKey(g.plane, g.addrHash, path, nil)
+	key := NodeKey(g.plane, g.addrHash, path, nil)
 	prev := n.raw
 	if !n.loaded {
 		if err := runCtx.Err(); err != nil {
@@ -223,7 +229,7 @@ func (g graph) materialize(runCtx context.Context, ctx commitment.PatriciaContex
 func (g graph) dropDead(holder *node, dead []*node, acc *deltaParts) {
 	for _, d := range dead {
 		if len(d.raw) != 0 && !hasNodeAt(holder, d.path) {
-			acc.add(recordDelta{Key: nodeKey(g.plane, g.addrHash, d.path, nil), Data: []byte{}, Prev: d.raw})
+			acc.add(recordDelta{Key: NodeKey(g.plane, g.addrHash, d.path, nil), Data: []byte{}, Prev: d.raw})
 		}
 		g.dropDead(holder, d.dead, acc)
 	}

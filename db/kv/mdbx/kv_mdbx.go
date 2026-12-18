@@ -339,7 +339,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		if err = os.MkdirAll(opts.path, 0o744); err != nil {
 			return nil, fmt.Errorf("could not create dir: %s, %w", opts.path, err)
 		}
-	} else if exists {
+	} else if exists && !opts.HasFlag(mdbx.Accede) {
 		if err := env.SetGeometry(-1, -1, int(opts.mapSize), int(opts.growthStep), opts.shrinkThreshold, -1); err != nil {
 			return nil, err
 		}
@@ -1166,111 +1166,6 @@ func (tx *MdbxTx) Apply(_ context.Context, f func(tx kv.Tx) error) (err error) {
 	return f(tx)
 }
 
-func (tx *MdbxTx) ApplyRw(_ context.Context, f func(tx kv.RwTx) error) (err error) {
-	return f(tx)
-}
-
-type TxApplySource interface {
-	ApplyChan() TxApplyChan
-}
-
-type TxApplyChan chan apply
-
-type apply interface {
-	Apply()
-}
-
-type applyTx struct {
-	err chan error
-	tx  kv.Tx
-	f   func(kv.Tx) error
-}
-
-func (a *applyTx) Apply() {
-	defer func() { // Would prefer this not to crash but rather log the error
-		r := recover()
-		if r != nil {
-			a.err <- fmt.Errorf("apply paniced: %s", r)
-		}
-	}()
-	a.err <- a.f(a.tx)
-}
-
-type applyRwTx struct {
-	err chan error
-	tx  kv.RwTx
-	f   func(kv.RwTx) error
-}
-
-func (a *applyRwTx) Apply() {
-	defer func() { // Would prefer this not to crash but rather log the error
-		r := recover()
-		if r != nil {
-			a.err <- fmt.Errorf("apply paniced: %s", r)
-		}
-	}()
-	a.err <- a.f(a.tx)
-}
-
-type asyncTx struct {
-	kv.Tx
-	requests chan apply
-}
-
-func NewAsyncTx(tx kv.Tx, queueSize int) *asyncTx {
-	return &asyncTx{tx, make(chan apply, queueSize)}
-}
-
-func (a *asyncTx) Apply(ctx context.Context, f func(kv.Tx) error) error {
-	rc := make(chan error, 1)
-	a.requests <- &applyTx{rc, a.Tx, f}
-	select {
-	case err := <-rc:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (a *asyncTx) ApplyChan() TxApplyChan {
-	return a.requests
-}
-
-type asyncRwTx struct {
-	kv.RwTx
-	requests chan apply
-}
-
-func NewAsyncRwTx(tx kv.RwTx, queueSize int) *asyncRwTx {
-	return &asyncRwTx{tx, make(chan apply, queueSize)}
-}
-
-func (a *asyncRwTx) Apply(ctx context.Context, f func(kv.Tx) error) error {
-	rc := make(chan error, 1)
-	a.requests <- &applyTx{rc, a.RwTx, f}
-	select {
-	case err := <-rc:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (a *asyncRwTx) ApplyRw(ctx context.Context, f func(kv.RwTx) error) error {
-	rc := make(chan error, 1)
-	a.requests <- &applyRwTx{rc, a.RwTx, f}
-	select {
-	case err := <-rc:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (a *asyncRwTx) ApplyChan() TxApplyChan {
-	return a.requests
-}
-
 func (db *MdbxKV) UpdateNosync(ctx context.Context, f func(tx kv.RwTx) error) (err error) {
 	tx, err := db.BeginRwNosync(ctx)
 	if err != nil {
@@ -1386,10 +1281,26 @@ func (tx *MdbxTx) ClearTable(bucket string) error {
 	return tx.tx.Drop(mdbx.DBI(dbi), false)
 }
 
+// RecreateTable removes all rows and flags of the table. After a rollback the DB must be re-opened.
+func (tx *MdbxTx) RecreateTable(name string) error {
+	if err := tx.ClearTable(name); err != nil {
+		return err
+	}
+	dbi, err := tx.tx.OpenDBISimple(name, mdbx.Create) // mdbx changes the flags of an empty table
+	if err != nil {
+		return fmt.Errorf("recreate table: %s, %w", name, err)
+	}
+	cfg := tx.db.buckets[name]
+	cfg.DBI, cfg.Flags = kv.DBI(dbi), 0
+	tx.db.buckets[name] = cfg
+	return nil
+}
+
 // DeleteRange removes keys in [from, to) using mdbx's native bulk range-delete,
 // which cuts whole pages and branches out of the B-tree at once. to==nil deletes
-// through the last key. Returns the number of keys removed.
-func (tx *MdbxTx) DeleteRange(table string, from, to []byte) (uint64, error) {
+// through the last key. A non-zero limit deletes at most that many keys, the first
+// ones of the range, with all their values. Returns the number of key-value pairs removed.
+func (tx *MdbxTx) DeleteRange(table string, from, to []byte, limit int) (uint64, error) {
 	beginC, err := tx.RwCursor(table)
 	if err != nil {
 		return 0, err
@@ -1401,6 +1312,16 @@ func (tx *MdbxTx) DeleteRange(table string, from, to []byte) (uint64, error) {
 	}
 	if bk == nil {
 		return 0, nil
+	}
+
+	if limit > 0 {
+		k, err := tx.keyAfter(table, bk, limit)
+		if err != nil {
+			return 0, err
+		}
+		if k != nil && (to == nil || bytes.Compare(k, to) < 0) {
+			to = k
+		}
 	}
 
 	begin := rawCursor(beginC)
@@ -1424,6 +1345,30 @@ func (tx *MdbxTx) DeleteRange(table string, from, to []byte) (uint64, error) {
 		}
 	}
 	return begin.DeleteRange(end, endIncluding)
+}
+
+// keyAfter returns the key n keys after k, nil if the table ends before it.
+func (tx *MdbxTx) keyAfter(table string, k []byte, n int) ([]byte, error) {
+	st, err := tx.BucketStat(table)
+	if err != nil {
+		return nil, err
+	}
+	c, err := tx.Cursor(table)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	if _, _, err := c.Seek(k); err != nil {
+		return nil, err
+	}
+	if err := rawCursor(c).Scroll(n, st.Depth-1); err != nil {
+		if mdbx.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	k, _, err = c.Current()
+	return k, err
 }
 
 func (tx *MdbxTx) DropTable(bucket string) error {

@@ -62,12 +62,12 @@ func TestTracingRejectsPendingTag(t *testing.T) {
 	})
 
 	t.Run("trace_call", func(t *testing.T) {
-		_, err := traceAPI.Call(ctx, TraceCallParam{}, []string{TraceTypeTrace}, &pendingNrOrHash, nil)
+		_, err := traceAPI.Call(ctx, TraceCallParam{}, []string{TraceTypeTrace}, &pendingNrOrHash, nil, nil)
 		requirePendingRejected(t, err)
 	})
 
 	t.Run("trace_callMany", func(t *testing.T) {
-		_, err := traceAPI.CallMany(ctx, json.RawMessage("[]"), &pendingNrOrHash, nil)
+		_, err := traceAPI.CallMany(ctx, json.RawMessage("[]"), &pendingNrOrHash, nil, nil)
 		requirePendingRejected(t, err)
 	})
 

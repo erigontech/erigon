@@ -271,7 +271,7 @@ func TestBlockBuilderWindowTakesPreparedPayloadEarly(t *testing.T) {
 		unpreparedAt        time.Duration
 		unpreparedPollUntil time.Duration
 	}{
-		{clparams.ElectraVersion, 2 * time.Second, 899_750 * time.Microsecond, 2_999_250 * time.Microsecond, 2_899_250 * time.Microsecond, 2_999_250 * time.Microsecond},
+		{clparams.ElectraVersion, 2 * time.Second, 900 * time.Millisecond, 3 * time.Second, 4*time.Second/3 - 100*time.Millisecond, 4 * time.Second / 3},
 		{clparams.GloasVersion, 1500 * time.Millisecond, 650 * time.Millisecond, 2250 * time.Millisecond, 900 * time.Millisecond, time.Second},
 	} {
 		t.Run(test.version.String(), func(t *testing.T) {
@@ -303,12 +303,26 @@ func TestBlockBuilderWindowUsesPartialWarmup(t *testing.T) {
 	}
 	slotStart := time.Unix(100, 0)
 
-	window := computeBlockBuilderWindow(slotStart, slotStart, cfg, clparams.ElectraVersion, time.Second)
-
-	// One second of work before production advances collection by one second. It does not have to
-	// cross a minimum-age threshold before it becomes useful.
-	require.Equal(t, slotStart.Add(1_999_250*time.Microsecond).Add(-minPayloadPollingWindow), window.firstGetAt)
-	require.Equal(t, slotStart.Add(2_999_250*time.Microsecond), window.pollUntil)
+	for _, test := range []struct {
+		name      string
+		version   clparams.StateVersion
+		warmup    time.Duration
+		firstPoll time.Duration
+		pollUntil time.Duration
+	}{
+		// Work before production moves the first poll earlier by the same time, once that is earlier
+		// than the unprepared collection point.
+		{"pre-gloas advances the first poll", clparams.ElectraVersion, 1800 * time.Millisecond, 1100 * time.Millisecond, 3 * time.Second},
+		// A shorter warmup is first polled at the unprepared collection point, like an unprepared payload.
+		{"pre-gloas polls no later than unprepared", clparams.ElectraVersion, time.Second, 4*time.Second/3 - 100*time.Millisecond, 3 * time.Second},
+		{"gloas polls no later than unprepared", clparams.GloasVersion, 500 * time.Millisecond, 900 * time.Millisecond, 2250 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			window := computeBlockBuilderWindow(slotStart, slotStart, cfg, test.version, test.warmup)
+			require.Equal(t, slotStart.Add(test.firstPoll), window.firstGetAt)
+			require.Equal(t, slotStart.Add(test.pollUntil), window.pollUntil)
+		})
+	}
 }
 
 func TestPreparedPayloadMatchesOnlyTheSamePrime(t *testing.T) {
@@ -347,7 +361,7 @@ func TestMaximumPreparedAdvancePreservesRecentBuildTime(t *testing.T) {
 		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
 	}
 
-	require.Equal(t, 1_999_500*time.Microsecond, maximumPreparedAdvance(cfg, clparams.ElectraVersion))
+	require.Equal(t, 2*time.Second, maximumPreparedAdvance(cfg, clparams.ElectraVersion))
 	require.Equal(t, 1500*time.Millisecond, maximumPreparedAdvance(cfg, clparams.GloasVersion))
 }
 
@@ -1081,7 +1095,7 @@ func TestExecutionPayloadSourceAtGloasGenesis(t *testing.T) {
 
 			require.Equal(t, genesisHash, source.head)
 			require.Equal(t, gloasPayloadPathEmpty, source.gloasPath)
-			withdrawalsState, err := withdrawalsStateForExecutionPayloadSource(baseState, source)
+			withdrawalsState, err := parentPayloadAppliedState(baseState, source)
 			require.NoError(t, err)
 			require.Nil(t, withdrawalsState, "an EMPTY genesis parent must keep the cached withdrawals")
 		})
@@ -1781,7 +1795,7 @@ func TestFailedBlockGossipKeepsProducedBlockMarker(t *testing.T) {
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
 	blockPublishErr := errors.New("block publish failed")
 	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(blockPublishErr)
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBlobSidecar(0), gomock.Any()).Times(0)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameBlobSidecar(0), gomock.Any()).Times(0)
 	handler.gossipManager = gossipManager
 
 	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.DenebVersion)
@@ -2508,6 +2522,33 @@ func TestFullPayloadSourceReusesDecodedRequests(t *testing.T) {
 		require.Same(t, requests, source.parentExecutionRequests)
 	}
 	require.Equal(t, 1, reads)
+}
+
+func TestFullPayloadSourceConvertsPreHezeParentRequests(t *testing.T) {
+	beaconState, handler, _, store, _ := setupGloasPreparationTest(t)
+	requests := cltypes.NewExecutionRequestsWithVersion(handler.beaconChainCfg, clparams.GloasVersion)
+	requests.BuilderExits.Append(&solid.BuilderExitRequest{PubKey: common.Bytes48{1}})
+	store.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+		return &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{ExecutionRequests: requests}}, nil
+	}
+
+	gloasSource := handler.executionPayloadSourceForGloasPath(beaconState, common.Hash{1}, gloasPayloadPathFull)
+	require.Same(t, requests, gloasSource.parentExecutionRequests)
+
+	beaconState.SetVersion(clparams.HezeVersion)
+	hezeSource := handler.executionPayloadSourceForGloasPath(beaconState, common.Hash{2}, gloasPayloadPathFull)
+	require.Nil(t, hezeSource.fallbackCause)
+	converted := hezeSource.parentExecutionRequests
+	require.Equal(t, clparams.HezeVersion, converted.Version())
+	require.Equal(t, 1, converted.BuilderExits.Len())
+	require.Zero(t, converted.ValidatorPQRegistrations.Len())
+	require.Zero(t, converted.BuilderPQRegistrations.Len())
+
+	oldRoot, err := requests.HashSSZ()
+	require.NoError(t, err)
+	gloasRoot, err := converted.ToGloas().HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, oldRoot, gloasRoot)
 }
 
 func TestFullPayloadSourceCoalescesConcurrentRequestReads(t *testing.T) {
@@ -3739,7 +3780,7 @@ func TestGloasPreparationRechecksParentDuringExecutionRetry(t *testing.T) {
 	}
 }
 
-func TestBlockBuilderWindowGloasLateStartKeepsMinimumBuildTime(t *testing.T) {
+func TestBlockBuilderWindowLateStartKeepsMinimumBuildTime(t *testing.T) {
 	cfg := &clparams.BeaconChainConfig{
 		SecondsPerSlot:         12,
 		IntervalsPerSlot:       3,
@@ -3750,32 +3791,20 @@ func TestBlockBuilderWindowGloasLateStartKeepsMinimumBuildTime(t *testing.T) {
 
 	for _, test := range []struct {
 		name      string
+		version   clparams.StateVersion
 		startedAt time.Duration
 		firstPoll time.Duration
 		pollUntil time.Duration
 	}{
-		{"after the unprepared collection point", 1300 * time.Millisecond, 1700 * time.Millisecond, 1800 * time.Millisecond},
-		{"capped at the prepared collection point", 2 * time.Second, 2150 * time.Millisecond, 2250 * time.Millisecond},
+		{"pre-gloas minimum build time ends after the unprepared collection point", clparams.ElectraVersion, time.Second, 1400 * time.Millisecond, 1500 * time.Millisecond},
+		{"pre-gloas capped at the prepared collection point", clparams.ElectraVersion, 2700 * time.Millisecond, 2900 * time.Millisecond, 3 * time.Second},
+		{"gloas after the unprepared collection point", clparams.GloasVersion, 1300 * time.Millisecond, 1700 * time.Millisecond, 1800 * time.Millisecond},
+		{"gloas capped at the prepared collection point", clparams.GloasVersion, 2 * time.Second, 2150 * time.Millisecond, 2250 * time.Millisecond},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			window := computeBlockBuilderWindow(slotStart.Add(test.startedAt), slotStart, cfg, clparams.GloasVersion, 0)
+			window := computeBlockBuilderWindow(slotStart.Add(test.startedAt), slotStart, cfg, test.version, 0)
 			require.Equal(t, slotStart.Add(test.firstPoll), window.firstGetAt)
 			require.Equal(t, slotStart.Add(test.pollUntil), window.pollUntil)
 		})
 	}
-}
-
-func TestBlockBuilderWindowShortGloasWarmupPollsNoLaterThanUnprepared(t *testing.T) {
-	cfg := &clparams.BeaconChainConfig{
-		SecondsPerSlot:         12,
-		IntervalsPerSlot:       3,
-		AttestationDueBps:      clparams.AttestationDueBps,
-		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
-	}
-	slotStart := time.Unix(100, 0)
-
-	window := computeBlockBuilderWindow(slotStart, slotStart, cfg, clparams.GloasVersion, 500*time.Millisecond)
-
-	require.Equal(t, slotStart.Add(900*time.Millisecond), window.firstGetAt)
-	require.Equal(t, slotStart.Add(2250*time.Millisecond), window.pollUntil)
 }

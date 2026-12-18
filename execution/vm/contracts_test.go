@@ -21,6 +21,7 @@ package vm
 
 import (
 	"bytes"
+	"crypto/elliptic"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -36,10 +37,14 @@ import (
 	"testing"
 
 	bls "github.com/consensys/gnark-crypto/ecc/bls12-381"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
+	bn254fp "github.com/consensys/gnark-crypto/ecc/bn254/fp"
+	bn254fr "github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
@@ -118,7 +123,7 @@ func testPrecompiled(t *testing.T, addr string, test precompiledTest) {
 	gas := p.RequiredGas(in)
 	t.Run(fmt.Sprintf("%s-Gas=%d", test.Name, gas), func(t *testing.T) {
 		t.Parallel()
-		if res, _, err := RunPrecompiledContract(p, in, mdgas.MdGas{Execution: gas}, nil); err != nil {
+		if res, _, err := RunPrecompiledContract(p, in, mdgas.MdGas{Execution: gas}, nil, nil); err != nil {
 			t.Error(err)
 		} else if common.Bytes2Hex(res) != test.Expected {
 			t.Errorf("Expected %v, got %v", test.Expected, common.Bytes2Hex(res))
@@ -142,7 +147,7 @@ func testPrecompiledOOG(t *testing.T, addr string, test precompiledTest) {
 	t.Run(fmt.Sprintf("%s-Gas=%d", test.Name, gas), func(t *testing.T) {
 		t.Parallel()
 		suppliedGas := mdgas.MdGas{Execution: gas, State: 50_000}
-		_, remaining, err := RunPrecompiledContract(p, in, suppliedGas, nil)
+		_, remaining, err := RunPrecompiledContract(p, in, suppliedGas, nil, nil)
 		require.ErrorIs(t, err, ErrOutOfGas)
 		require.Equal(t, suppliedGas, remaining)
 		// Verify that the precompile did not touch the input buffer
@@ -159,7 +164,7 @@ func testPrecompiledFailure(addr string, test precompiledFailureTest, t *testing
 	gas := p.RequiredGas(in)
 	t.Run(test.Name, func(t *testing.T) {
 		t.Parallel()
-		_, _, err := RunPrecompiledContract(p, in, mdgas.MdGas{Execution: gas}, nil)
+		_, _, err := RunPrecompiledContract(p, in, mdgas.MdGas{Execution: gas}, nil, nil)
 		if err == nil || err.Error() != test.ExpectedError {
 			t.Errorf("Expected error [%v], got [%v]", test.ExpectedError, err)
 		}
@@ -197,7 +202,7 @@ func TestPrecompiledModExpPotentialOutOfRange(t *testing.T) {
 	hexString := "0x0000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000ffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000ee"
 	input := hexutil.MustDecode(hexString)
 	maxGas := uint64(math.MaxUint64)
-	_, _, err := RunPrecompiledContract(modExpContract, input, mdgas.MdGas{Execution: maxGas}, nil)
+	_, _, err := RunPrecompiledContract(modExpContract, input, mdgas.MdGas{Execution: maxGas}, nil, nil)
 	require.NoError(t, err)
 }
 
@@ -208,52 +213,52 @@ func TestPrecompiledModExpInputEip7823(t *testing.T) {
 	// length_of_EXPONENT = 1024; everything else is zero
 	in := common.Hex2Bytes("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000")
 	gas := pragueModExp.RequiredGas(in)
-	res, _, err := RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil)
+	res, _, err := RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "", common.Bytes2Hex(res))
 	gas = osakaModExp.RequiredGas(in)
-	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil)
+	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "", common.Bytes2Hex(res))
 
 	// length_of_EXPONENT = 1025; everything else is zero
 	in = common.Hex2Bytes("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004010000000000000000000000000000000000000000000000000000000000000000")
 	gas = pragueModExp.RequiredGas(in)
-	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil)
+	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "", common.Bytes2Hex(res))
 	gas = osakaModExp.RequiredGas(in)
-	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil)
+	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
 	assert.ErrorIs(t, err, errModExpExponentLengthTooLarge)
 
 	// length_of_EXPONENT = 2048; everything else is zero
 	in = common.Hex2Bytes("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000000000")
 	gas = pragueModExp.RequiredGas(in)
-	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil)
+	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "", common.Bytes2Hex(res))
 	gas = osakaModExp.RequiredGas(in)
-	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil)
+	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
 	assert.ErrorIs(t, err, errModExpExponentLengthTooLarge)
 
 	// length_of_EXPONENT = 2^32; everything else is zero
 	in = common.Hex2Bytes("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000")
 	gas = pragueModExp.RequiredGas(in)
-	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil)
+	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "", common.Bytes2Hex(res))
 	gas = osakaModExp.RequiredGas(in)
-	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil)
+	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
 	assert.ErrorIs(t, err, errModExpExponentLengthTooLarge)
 
 	// length_of_EXPONENT = 2^64; everything else is zero
 	in = common.Hex2Bytes("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000")
 	gas = pragueModExp.RequiredGas(in)
-	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil)
+	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "", common.Bytes2Hex(res))
 	gas = osakaModExp.RequiredGas(in)
-	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil)
+	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
 	assert.ErrorIs(t, err, errModExpExponentLengthTooLarge)
 }
 
@@ -359,7 +364,7 @@ var precompileSuccessVectors = map[string]string{
 var precompiledContractSets = []PrecompiledContracts{
 	PrecompiledContractsHomestead, PrecompiledContractsByzantium, PrecompiledContractsIstanbul,
 	PrecompiledContractsBerlin, PrecompiledContractsCancun, PrecompiledContractsPrague,
-	PrecompiledContractsOsaka,
+	PrecompiledContractsOsaka, PrecompiledContractsBogota,
 }
 
 // checkNoAlias runs p against rawInput from a backing array with a spare tail,
@@ -433,7 +438,10 @@ func TestPrecompileOutputDoesNotAliasInput(t *testing.T) {
 	}
 	for _, set := range precompiledContractSets {
 		for addr, p := range set {
-			if cached, ok := p.(*cachedPrecompile); ok {
+			switch cached := p.(type) {
+			case *cachedPrecompile:
+				p = cached.PrecompiledContract
+			case *cachedStatefulPrecompile:
 				p = cached.PrecompiledContract
 			}
 			typ := reflect.TypeOf(p)
@@ -513,21 +521,21 @@ func TestCachedPrecompileOwnershipAndGas(t *testing.T) {
 	p := &countingPrecompile{output: []byte{1, 2, 3}}
 	c := newCachedPrecompile(p, wholeInputKey, [21]byte{201})
 	input := fmt.Appendf(nil, "%s/%d", t.Name(), cacheTestID.Add(1))
-	out, gas, err := RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3050}, nil)
+	out, gas, err := RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3050}, nil, nil)
 	if err != nil || gas.Execution != 50 {
 		t.Fatalf("gas=%v err=%v", gas, err)
 	}
 	out[0] = 9
-	out, gas, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3050}, nil)
+	out, gas, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3050}, nil, nil)
 	if err != nil || gas.Execution != 50 || !bytes.Equal(out, []byte{1, 2, 3}) || p.calls != 1 {
 		t.Fatalf("output=%x gas=%v calls=%d err=%v", out, gas, p.calls, err)
 	}
 	out[1] = 9
-	out, _, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3000}, nil)
+	out, _, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3000}, nil, nil)
 	if err != nil || !bytes.Equal(out, []byte{1, 2, 3}) {
 		t.Fatal("cache output was mutated")
 	}
-	_, _, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 2999}, nil)
+	_, _, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 2999}, nil, nil)
 	if !errors.Is(err, ErrOutOfGas) || p.calls != 1 {
 		t.Fatal("cache hit bypassed gas check")
 	}
@@ -823,25 +831,64 @@ func TestModExpKeySkipsZeroModulus(t *testing.T) {
 	require.True(t, ok)
 }
 
+func modExpInput(base, exp, mod []byte) []byte {
+	in := make([]byte, modExpHeaderLength, modExpHeaderLength+len(base)+len(exp)+len(mod))
+	binary.BigEndian.PutUint64(in[24:32], uint64(len(base)))
+	binary.BigEndian.PutUint64(in[56:64], uint64(len(exp)))
+	binary.BigEndian.PutUint64(in[88:96], uint64(len(mod)))
+	return append(append(append(in, base...), exp...), mod...)
+}
+
+func TestModExpInverseKnownPrimes(t *testing.T) {
+	for _, p := range []*big.Int{
+		bn254fr.Modulus(), bn254fp.Modulus(), fr.Modulus(), crypto.S256().Params().P,
+		crypto.S256().Params().N, elliptic.P256().Params().P, elliptic.P256().Params().N,
+	} {
+		exp := new(big.Int).Sub(p, big.NewInt(2)).Bytes()
+		for _, pad := range []int{0, 1, 32, 992} {
+			require.NotNil(t, modExpInverse(append(make([]byte, pad), exp...), append(make([]byte, pad), p.Bytes()...)), "p %x pad %d", p, pad)
+		}
+	}
+}
+
 // FuzzModExpMatchesBigInt checks every MODEXP backend route against math/big.
 func FuzzModExpMatchesBigInt(f *testing.F) {
 	full := func(n int, b byte) []byte { return bytes.Repeat([]byte{b}, n) }
-	for _, n := range []int{1, 24, 25, 32, 33, 64, 96, 97, 128, 256} {
+	for _, n := range []int{1, 24, 25, 32, 33, 64, 96, 97, 128, 192, 193, 256} {
+		f.Add(full(n, 0xa7), []byte{1}, full(n, 0xc5))
 		f.Add(full(n, 0xa7), []byte{3}, full(n, 0xc5))
 		f.Add(full(n, 0xa7), full(n, 0x9b), full(n, 0xc4))
 		f.Add(full(n, 0xa7), []byte{1, 0, 1}, append([]byte{0x80}, make([]byte, n-1)...))
 	}
+	for _, inv := range modExpInversions {
+		for _, base := range [][]byte{nil, {0}, {1}, {2}, full(32, 0xff), full(33, 0xa7), full(1024, 0xa7), inv.exp, inv.mod} {
+			f.Add(base, inv.exp, inv.mod)
+		}
+		f.Add(full(32, 0xa7), append(full(32, 0), inv.exp...), append(full(32, 0), inv.mod...))
+		p, one := new(big.Int).SetBytes(inv.mod), big.NewInt(1)
+		f.Add(full(32, 0xa7), new(big.Int).Sub(p, one).Bytes(), inv.mod)
+		f.Add(full(32, 0xa7), new(big.Int).Sub(p, big.NewInt(3)).Bytes(), inv.mod)
+		f.Add(full(32, 0xa7), inv.exp, new(big.Int).Add(p, big.NewInt(2)).Bytes())
+		f.Add(full(32, 0xa7), append([]byte{1}, inv.exp...), inv.mod)
+		f.Add(full(32, 0xa7), inv.exp, append([]byte{1}, inv.mod...))
+		high := []byte{1, 0, 0, 0, 0, 0, 0, 0}
+		f.Add([]byte{2}, append(high, inv.exp...), inv.mod)
+		f.Add([]byte{2}, inv.exp, append(high, inv.mod...))
+	}
+	for _, n := range []int{16, 24, 32} {
+		f.Add(full(32, 0xff), []byte{0xa7}, full(n, 0xc4))
+		f.Add(full(32, 0xff), []byte{3}, append([]byte{0x80}, make([]byte, n-1)...))
+	}
+	for _, base := range [][]byte{nil, full(32, 0), full(32, 0xc5), full(33, 0xa7)} {
+		f.Add(base, []byte{3}, full(32, 0xc5))
+		f.Add(base, make([]byte, 40), full(32, 0xc5))
+	}
 	p := &bigModExp{eip2565: true, osaka: true}
 	f.Fuzz(func(t *testing.T, base, exp, mod []byte) {
-		if len(base) > 512 || len(exp) > 512 || len(mod) > 512 {
+		if len(base) > 1024 || len(exp) > 512 || len(mod) > 512 {
 			return
 		}
-		input := make([]byte, 96, 96+len(base)+len(exp)+len(mod))
-		binary.BigEndian.PutUint64(input[24:32], uint64(len(base)))
-		binary.BigEndian.PutUint64(input[56:64], uint64(len(exp)))
-		binary.BigEndian.PutUint64(input[88:96], uint64(len(mod)))
-		input = append(append(append(input, base...), exp...), mod...)
-		got, err := p.Run(input)
+		got, err := p.Run(modExpInput(base, exp, mod))
 		require.NoError(t, err)
 		want := make([]byte, len(mod))
 		if m := new(big.Int).SetBytes(mod); m.Sign() > 0 {

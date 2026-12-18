@@ -480,6 +480,16 @@ func (n *Notifications) ClearSnapshotDownloadPin() bool {
 	return n.snapDownload.CompareAndSwap(s, nil)
 }
 
+// A subscriber that joins later starts from an incomplete batch, so execution
+// may skip recording state changes while nobody subscribes.
+func (n *Notifications) HasStateChangeSubscribers() bool {
+	return n != nil && n.StateChangesConsumer != nil && n.StateChangesConsumer.HasStateChangeSubscribers()
+}
+
+func (n *Notifications) ForForkValidation() *Notifications {
+	return NewNotifications(n.StateChangesConsumer)
+}
+
 func NewNotifications(stateChangesConsumer StateChangeConsumer) *Notifications {
 	return &Notifications{
 		Events:               NewEvents(),

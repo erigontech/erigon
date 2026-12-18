@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -65,16 +64,43 @@ func TestGetSelectedHeadDoesNotTrailTheMemoizedHeadState(t *testing.T) {
 }
 
 func TestDebugBeaconHeadsReportsSelectedHeadOptimistic(t *testing.T) {
-	for _, optimistic := range []bool{false, true} {
-		t.Run(strconv.FormatBool(optimistic), func(t *testing.T) {
+	root, other := common.Hash{0xaa}, common.Hash{0xbb}
+	full := forkchoice.ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}
+	empty := forkchoice.ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}
+	moved := forkchoice.ForkChoiceNode{Root: other, PayloadStatus: cltypes.PayloadStatusFull}
+	for _, tc := range []struct {
+		name           string
+		published      forkchoice.ForkChoiceNode
+		busy           bool
+		wantOptimistic bool
+		wantStatus     int
+	}{
+		{name: "FULL with optimistic payload", published: full, wantOptimistic: true, wantStatus: http.StatusOK},
+		{name: "cached FULL during import", published: full, busy: true, wantOptimistic: true, wantStatus: http.StatusOK},
+		{name: "cached EMPTY during import", published: empty, busy: true, wantStatus: http.StatusOK},
+		{name: "head changed", published: moved, wantStatus: http.StatusServiceUnavailable},
+		{name: "only a Gloas state head", busy: true, wantStatus: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			syncedData := sync_mock_services.NewMockSyncedData(ctrl)
 			syncedData.EXPECT().Syncing().Return(false)
-			syncedData.EXPECT().StateHead().Return(common.Hash{0xbb}, uint64(99), true)
-			syncedData.EXPECT().SelectedHead().Return(common.Hash{0xaa}, uint64(100), true)
+			if tc.published.Root == (common.Hash{}) {
+				syncedData.EXPECT().StateHead().Return(root, uint64(100), true)
+				syncedData.EXPECT().SelectedHead().Return(common.Hash{}, uint64(0), false)
+			} else {
+				syncedData.EXPECT().StateHead().Return(other, uint64(99), true)
+				syncedData.EXPECT().SelectedHead().Return(root, uint64(100), true)
+			}
 
 			fcu := mock_services2.NewForkChoiceStorageMock(t)
-			fcu.IsRootOptimisticVal = optimistic
+			fcu.HeadVal, fcu.HeadPayloadStatusVal = tc.published.Root, tc.published.PayloadStatus
+			fcu.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
+				return tc.published, !tc.busy
+			}
+			fcu.IsNodeOptimisticFn = func(node forkchoice.ForkChoiceNode) bool {
+				return node == full
+			}
 			a := &ApiHandler{
 				enableMemoizedHeadState: true,
 				syncedData:              syncedData,
@@ -82,10 +108,20 @@ func TestDebugBeaconHeadsReportsSelectedHeadOptimistic(t *testing.T) {
 			}
 
 			response, err := a.GetEthV2DebugBeaconHeads(httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v2/debug/beacon/heads", nil))
+			if tc.wantStatus != http.StatusOK {
+				var endpointErr *beaconhttp.EndpointError
+				require.ErrorAs(t, err, &endpointErr)
+				require.Equal(t, tc.wantStatus, endpointErr.Code)
+				return
+			}
 			require.NoError(t, err)
 			heads := response.Data.([]any)
 			require.Len(t, heads, 1)
-			require.Equal(t, optimistic, heads[0].(map[string]any)["execution_optimistic"])
+			require.Equal(t, map[string]any{
+				"root":                 root,
+				"slot":                 "100",
+				"execution_optimistic": tc.wantOptimistic,
+			}, heads[0])
 		})
 	}
 }

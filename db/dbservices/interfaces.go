@@ -72,7 +72,7 @@ type BodyReader interface {
 }
 
 type TxnReader interface {
-	TxnLookup(ctx context.Context, tx kv.Getter, txnHash common.Hash) (blockNum uint64, txNum uint64, ok bool, err error)
+	TxnLookup(ctx context.Context, tx kv.Tx, txnHash common.Hash) (blockNum uint64, txNum uint64, ok bool, err error)
 	TxnByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum uint64, i int) (txn types.Transaction, ok bool, err error)
 	TxnHashByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum, txNum uint64, i int) (hash common.Hash, ok bool, err error)
 	RawTransactions(ctx context.Context, tx kv.Getter, fromBlock, toBlock uint64) (txs [][]byte, err error)
@@ -102,6 +102,12 @@ type FullBlockReader interface {
 	TxnReader
 	CanonicalReader
 
+	// BlockWithSendersAndTxnHashes is BlockWithSenders for callers that read every txn hash.
+	BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (block *types.Block, senders []common.Address, err error)
+	// BlockTxnHashes returns the block without transactions, their IDs in block order
+	// and the encoded size of the whole block. The block is nil when not found.
+	BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (block *types.Block, txnHashes []common.Hash, size uint64, err error)
+
 	FrozenBlocks() uint64
 	// FrozenBlocksObserved reports the count and whether it was observed rather than defaulted.
 	FrozenBlocksObserved() (uint64, bool)
@@ -127,8 +133,7 @@ type BlockRetire interface {
 	PruneAncientBlocks(tx kv.RwTx, limit int, timeout time.Duration) (deleted int, err error)
 	BuildFilesInBackground(
 		ctx context.Context,
-		minBlockNum uint64,
-		finalityCtx kv.FinalityContext,
+		retireToBlock uint64,
 		lvl log.Lvl,
 		seeder SeederClient,
 		onFinishRetire func() error,

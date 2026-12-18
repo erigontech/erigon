@@ -100,9 +100,9 @@ func TestRangeDescWithLimitCountsNonDeletedRows(t *testing.T) {
 
 func TestRangeDupSortKeepsLastDbValue(t *testing.T) {
 	batch := newBatchOverDbDupSort(t)
-	require.NoError(t, batch.Put(kv.TblAccountVals, []byte("key1"), []byte("value1.5")))
+	require.NoError(t, batch.Put(kv.TblAccountHistoryVals, []byte("key1"), []byte("value1.5")))
 
-	it, err := batch.RangeDupSort(kv.TblAccountVals, []byte("key1"), nil, nil, order.Asc, kv.Unlim)
+	it, err := batch.RangeDupSort(kv.TblAccountHistoryVals, []byte("key1"), nil, nil, order.Asc, kv.Unlim)
 	require.NoError(t, err)
 	_, values := collectStream(t, it)
 
@@ -233,9 +233,9 @@ func TestRangeOnReadViewIsSafeAgainstConcurrentDelete(t *testing.T) {
 
 func TestRangeDupSortSkipsDeletedDbKey(t *testing.T) {
 	batch := newBatchOverDbDupSort(t)
-	require.NoError(t, batch.Delete(kv.TblAccountVals, []byte("key1")))
+	require.NoError(t, batch.Delete(kv.TblAccountHistoryVals, []byte("key1")))
 
-	it, err := batch.RangeDupSort(kv.TblAccountVals, []byte("key1"), nil, nil, order.Asc, kv.Unlim)
+	it, err := batch.RangeDupSort(kv.TblAccountHistoryVals, []byte("key1"), nil, nil, order.Asc, kv.Unlim)
 	require.NoError(t, err)
 	_, values := collectStream(t, it)
 
@@ -258,17 +258,17 @@ func TestRangeWithLimitCountsNonDeletedRows(t *testing.T) {
 func TestRangeDupSortWithLimitCountsNonDeletedValues(t *testing.T) {
 	_, rwTx := newTestTx(t)
 	initializeDbDupSort(t, rwTx)
-	require.NoError(t, rwTx.Put(kv.TblAccountVals, []byte("key1"), []byte("value1.5")))
+	require.NoError(t, rwTx.Put(kv.TblAccountHistoryVals, []byte("key1"), []byte("value1.5")))
 	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 
-	c, err := batch.RwCursorDupSort(kv.TblAccountVals)
+	c, err := batch.RwCursorDupSort(kv.TblAccountHistoryVals)
 	require.NoError(t, err)
 	defer c.Close()
 	require.NoError(t, c.DeleteExact([]byte("key1"), []byte("value1.1")))
 
-	it, err := batch.RangeDupSort(kv.TblAccountVals, []byte("key1"), nil, nil, order.Asc, 2)
+	it, err := batch.RangeDupSort(kv.TblAccountHistoryVals, []byte("key1"), nil, nil, order.Asc, 2)
 	require.NoError(t, err)
 	_, values := collectStream(t, it)
 
@@ -278,12 +278,12 @@ func TestRangeDupSortWithLimitCountsNonDeletedValues(t *testing.T) {
 func TestRangeOnDupSortHonorsDeletedDups(t *testing.T) {
 	batch := newBatchOverDbDupSort(t)
 
-	c, err := batch.RwCursorDupSort(kv.TblAccountVals)
+	c, err := batch.RwCursorDupSort(kv.TblAccountHistoryVals)
 	require.NoError(t, err)
 	defer c.Close()
 	require.NoError(t, c.DeleteExact([]byte("key1"), []byte("value1.1")))
 
-	it, err := batch.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+	it, err := batch.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 	require.NoError(t, err)
 	_, values := collectStream(t, it)
 
@@ -292,9 +292,9 @@ func TestRangeOnDupSortHonorsDeletedDups(t *testing.T) {
 
 func TestRangeOnDupSortTableKeepsDbValuesUnderSharedKey(t *testing.T) {
 	batch := newBatchOverDbDupSort(t)
-	require.NoError(t, batch.Put(kv.TblAccountVals, []byte("key1"), []byte("value1.2")))
+	require.NoError(t, batch.Put(kv.TblAccountHistoryVals, []byte("key1"), []byte("value1.2")))
 
-	it, err := batch.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+	it, err := batch.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 	require.NoError(t, err)
 	keys, values := collectStream(t, it)
 
@@ -304,9 +304,9 @@ func TestRangeOnDupSortTableKeepsDbValuesUnderSharedKey(t *testing.T) {
 
 func TestRangeDescOnDupSortTableKeepsDbValuesUnderSharedKey(t *testing.T) {
 	batch := newBatchOverDbDupSort(t)
-	require.NoError(t, batch.Put(kv.TblAccountVals, []byte("key1"), []byte("value1.2")))
+	require.NoError(t, batch.Put(kv.TblAccountHistoryVals, []byte("key1"), []byte("value1.2")))
 
-	it, err := batch.Range(kv.TblAccountVals, nil, nil, order.Desc, kv.Unlim)
+	it, err := batch.Range(kv.TblAccountHistoryVals, nil, nil, order.Desc, kv.Unlim)
 	require.NoError(t, err)
 	_, values := collectStream(t, it)
 
@@ -315,9 +315,9 @@ func TestRangeDescOnDupSortTableKeepsDbValuesUnderSharedKey(t *testing.T) {
 
 func TestRangeOnDupSortTableCollapsesIdenticalValue(t *testing.T) {
 	batch := newBatchOverDbDupSort(t)
-	require.NoError(t, batch.Put(kv.TblAccountVals, []byte("key1"), []byte("value1.1")))
+	require.NoError(t, batch.Put(kv.TblAccountHistoryVals, []byte("key1"), []byte("value1.1")))
 
-	it, err := batch.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+	it, err := batch.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 	require.NoError(t, err)
 	_, values := collectStream(t, it)
 

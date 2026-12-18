@@ -125,7 +125,7 @@ func (b *CachingBeaconState) InitiateValidatorExit(index uint64) error {
 	default:
 		currentEpoch := Epoch(b)
 		exitQueueEpoch = ComputeActivationExitEpoch(b.BeaconConfig(), currentEpoch)
-		b.ForEachValidator(func(v solid.Validator, idx, total int) bool {
+		b.ForEachValidator(func(v solid.ValidatorView, idx, total int) bool {
 			if v.ExitEpoch() != b.BeaconConfig().FarFutureEpoch && v.ExitEpoch() > exitQueueEpoch {
 				exitQueueEpoch = v.ExitEpoch()
 			}
@@ -133,7 +133,7 @@ func (b *CachingBeaconState) InitiateValidatorExit(index uint64) error {
 		})
 
 		exitQueueChurn := 0
-		b.ForEachValidator(func(v solid.Validator, idx, total int) bool {
+		b.ForEachValidator(func(v solid.ValidatorView, idx, total int) bool {
 			if v.ExitEpoch() == exitQueueEpoch {
 				exitQueueChurn += 1
 			}
@@ -152,7 +152,11 @@ func (b *CachingBeaconState) InitiateValidatorExit(index uint64) error {
 	if err := b.SetExitEpochForValidatorAtIndex(int(index), exitQueueEpoch); err != nil {
 		return err
 	}
-	return b.SetWithdrawableEpochForValidatorAtIndex(int(index), newWithdrawableEpoch)
+	if err := b.SetWithdrawableEpochForValidatorAtIndex(int(index), newWithdrawableEpoch); err != nil {
+		return err
+	}
+	b.RemoveValidatorPQRegistration(index)
+	return nil
 }
 
 // def compute_exit_epoch_and_update_churn(state: BeaconState, exit_balance: Gwei) -> Epoch
@@ -193,7 +197,7 @@ func (b *CachingBeaconState) InitiateBuilderExit(builderIndex uint64) {
 		log.Debug("builders is nil")
 		return
 	}
-	if int(builderIndex) >= builders.Len() {
+	if builderIndex >= uint64(builders.Len()) {
 		log.Debug("builder index out of range", "builderIndex", builderIndex, "len", builders.Len())
 		return
 	}
@@ -211,4 +215,5 @@ func (b *CachingBeaconState) InitiateBuilderExit(builderIndex uint64) {
 	newBuilder.WithdrawableEpoch = Epoch(b) + b.BeaconConfig().MinBuilderWithdrawabilityDelay
 	builders.Set(int(builderIndex), &newBuilder)
 	b.SetBuilders(builders)
+	b.RemoveBuilderPQRegistration(builder.Pubkey)
 }

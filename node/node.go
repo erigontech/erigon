@@ -47,7 +47,8 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/diagnostics/diskutils"
-	"github.com/erigontech/erigon/execution/commitment"
+	v2 "github.com/erigontech/erigon/execution/commitment/v2"
+	v3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/node/nodecfg"
 )
 
@@ -335,7 +336,7 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 		roTxsLimiter := semaphore.NewWeighted(httpcfg.RoTxsLimit(
 			config.Http.DBReadConcurrency,
 			execWorkerCount(config),
-			commitment.ParallelCommitmentReadTxs(),
+			v2.ParallelCommitmentReadTxs()+v3.BranchPrefetchWorkers(),
 			dbg.BALCommitmentWarmupReaders(),
 			dbg.ReadAheadWorkerReaders(),
 		))
@@ -344,8 +345,10 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 			GrowthStep(16 * datasize.MB).
 			DBVerbosity(config.DatabaseVerbosity).RoTxsLimiter(roTxsLimiter).
 			WriteMap(config.MdbxWriteMap).
-			Readonly(readonly).
-			Exclusive(exclusive)
+			Readonly(readonly)
+		if exclusive {
+			opts = migrations.ExclusiveOpts(opts)
+		}
 
 		switch label {
 		case dbcfg.ChainDB:
@@ -398,18 +401,22 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 		if err != nil {
 			return nil, err
 		}
-		if has && !dbg.OnlyCreateDB {
+		needsUpgrade, err := migrations.NeedsUpgrade(db)
+		if err != nil {
+			return nil, err
+		}
+		if needsUpgrade || has && !dbg.OnlyCreateDB {
 			logger.Info("Re-Opening DB in exclusive mode to apply migrations")
 			db.Close()
 			db, err = openFunc(true)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("upgrade needs exclusive access, stop rpcdaemon and other users of %s: %w", dbPath, err)
 			}
 			err = migrator.Apply(db, migrationsDB, config.Dirs.DataDir, dbPath, logger)
+			db.Close()
 			if err != nil {
 				return nil, err
 			}
-			db.Close()
 			db, err = openFunc(false)
 			if err != nil {
 				return nil, err

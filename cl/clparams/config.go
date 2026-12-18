@@ -44,6 +44,7 @@ import (
 var LatestFinalizedStateFileName = "finalized.ssz_snappy"
 
 type CaplinConfig struct {
+	EnableFastConfirmation bool
 	// Archive related config
 	ArchiveBlocks             bool
 	ArchiveBlobs              bool
@@ -165,6 +166,17 @@ func (c CaplinConfig) BlobRetentionFloor(beaconCfg *BeaconChainConfig, currentSl
 		return MinBlobRetentionFloor(c.BlobsArchiveFromSlot, serveFloor)
 	}
 	return serveFloor
+}
+
+// ColumnRetentionFloor returns the lowest slot whose data column sidecars are kept at currentSlot.
+func (c CaplinConfig) ColumnRetentionFloor(beaconCfg *BeaconChainConfig, currentSlot uint64) uint64 {
+	if c.ColumnKeepSlots == 0 {
+		return beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot)
+	}
+	if currentSlot <= c.ColumnKeepSlots {
+		return 0
+	}
+	return currentSlot - c.ColumnKeepSlots
 }
 
 type NetworkType int
@@ -587,10 +599,11 @@ type BeaconChainConfig struct {
 	MaxRequestBlobSidecarsElectra    uint64     `yaml:"MAX_REQUEST_BLOB_SIDECARS_ELECTRA" spec:"true" json:"MAX_REQUEST_BLOB_SIDECARS_ELECTRA,string"`         // MaxRequestBlobSidecarsElectra defines the maximum number of blob sidecars to request in Electra.
 	MaxRequestBlocks                 uint64     `yaml:"MAX_REQUEST_BLOCKS" spec:"true" json:"MAX_REQUEST_BLOCKS,string"`                                       // Maximum number of blocks in a single request
 	MaxRequestBlocksDeneb            uint64     `yaml:"MAX_REQUEST_BLOCKS_DENEB" spec:"true" json:"MAX_REQUEST_BLOCKS_DENEB,string"`                           // Maximum number of blocks in a single request
-	MaxRequestPayloads               uint64     `yaml:"MAX_REQUEST_PAYLOADS" spec:"true" json:"MAX_REQUEST_PAYLOADS,string"`                                   // Maximum number of execution payload envelopes in a single request
-	MaxTransactionsPerPayload        uint64     `yaml:"MAX_TRANSACTIONS_PER_PAYLOAD" spec:"true" json:"MAX_TRANSACTIONS_PER_PAYLOAD,string"`                   // MaxTransactionsPerPayload defines the maximum number of transactions in a single payload.
-	SubnetsPerNode                   uint64     `yaml:"SUBNETS_PER_NODE" spec:"true" json:"SUBNETS_PER_NODE,string"`                                           // SubnetsPerNode defines the number of subnets a node can subscribe to.
-	VersionedHashVersionKzg          ConfigByte `yaml:"VERSIONED_HASH_VERSION_KZG" spec:"true" json:"VERSIONED_HASH_VERSION_KZG"`                              // VersionedHashVersionKzg is the version of the versioned hash used in KZG commitments.
+	MinTransactionGas                uint64     `yaml:"MIN_TRANSACTION_GAS" spec:"true" json:"MIN_TRANSACTION_GAS,string"`
+	MaxRequestPayloads               uint64     `yaml:"MAX_REQUEST_PAYLOADS" spec:"true" json:"MAX_REQUEST_PAYLOADS,string"`                 // Maximum number of execution payload envelopes in a single request
+	MaxTransactionsPerPayload        uint64     `yaml:"MAX_TRANSACTIONS_PER_PAYLOAD" spec:"true" json:"MAX_TRANSACTIONS_PER_PAYLOAD,string"` // MaxTransactionsPerPayload defines the maximum number of transactions in a single payload.
+	SubnetsPerNode                   uint64     `yaml:"SUBNETS_PER_NODE" spec:"true" json:"SUBNETS_PER_NODE,string"`                         // SubnetsPerNode defines the number of subnets a node can subscribe to.
+	VersionedHashVersionKzg          ConfigByte `yaml:"VERSIONED_HASH_VERSION_KZG" spec:"true" json:"VERSIONED_HASH_VERSION_KZG"`            // VersionedHashVersionKzg is the version of the versioned hash used in KZG commitments.
 
 	// Gwei value constants.
 	MinDepositAmount           uint64 `yaml:"MIN_DEPOSIT_AMOUNT" spec:"true" json:"MIN_DEPOSIT_AMOUNT,string"`                       // MinDepositAmount is the minimum amount of Gwei a validator can send to the deposit contract at once (lower amounts will be reverted).
@@ -712,6 +725,8 @@ type BeaconChainConfig struct {
 	FuluForkEpoch        uint64            `yaml:"FULU_FORK_EPOCH" spec:"true" json:"FULU_FORK_EPOCH,string"`           // FuluForkEpoch is used to represent the assigned fork epoch for Fulu.
 	GloasForkVersion     ConfigForkVersion `yaml:"GLOAS_FORK_VERSION" spec:"true" json:"GLOAS_FORK_VERSION"`            // GloasForkVersion is used to represent the fork version for Gloas (Glamsterdam).
 	GloasForkEpoch       uint64            `yaml:"GLOAS_FORK_EPOCH" spec:"true" json:"GLOAS_FORK_EPOCH,string"`         // GloasForkEpoch is used to represent the assigned fork epoch for Gloas (Glamsterdam).
+	HezeForkVersion      ConfigForkVersion `yaml:"HEZE_FORK_VERSION" spec:"true" json:"HEZE_FORK_VERSION"`              // HezeForkVersion is used to represent the fork version for Heze.
+	HezeForkEpoch        uint64            `yaml:"HEZE_FORK_EPOCH" spec:"true" json:"HEZE_FORK_EPOCH,string"`           // HezeForkEpoch is used to represent the assigned fork epoch for Heze.
 
 	ForkVersionSchedule map[common.Bytes4]VersionScheduleEntry `json:"-"` // Schedule of fork epochs by version.
 
@@ -782,33 +797,37 @@ type BeaconChainConfig struct {
 	MinEpochsForDataColumnSidecarsRequests uint64 `yaml:"MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS" spec:"true" json:"MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS,string"` // MinEpochsForDataColumnSidecarsRequests defines the minimum number of epochs for data column sidecars requests.
 
 	// Electra
-	MinPerEpochChurnLimitElectra          uint64 `yaml:"MIN_PER_EPOCH_CHURN_LIMIT_ELECTRA" spec:"true" json:"MIN_PER_EPOCH_CHURN_LIMIT_ELECTRA,string"`                   // MinPerEpochChurnLimitElectra defines the minimum per epoch churn limit for Electra.
-	MaxPerEpochActivationExitChurnLimit   uint64 `yaml:"MAX_PER_EPOCH_ACTIVATION_EXIT_CHURN_LIMIT" spec:"true" json:"MAX_PER_EPOCH_ACTIVATION_EXIT_CHURN_LIMIT,string"`   // MaxPerEpochActivationExitChurnLimit defines the maximum per epoch activation exit churn limit for Electra.
-	MaxDepositRequestsPerPayload          uint64 `yaml:"MAX_DEPOSIT_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_DEPOSIT_REQUESTS_PER_PAYLOAD,string"`                     // MaxDepositRequestsPerPayload defines the maximum number of deposit requests in a block.
-	MaxWithdrawalRequestsPerPayload       uint64 `yaml:"MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD,string"`               // MaxWithdrawalRequestsPerPayload defines the maximum number of withdrawal requests in a block.
-	MaxConsolidationRequestsPerPayload    uint64 `yaml:"MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD,string"`         // MaxConsolidationRequestsPerPayload defines the maximum number of consolidation requests in a block.
-	MaxBuilderDepositRequestsPerPayload   uint64 `yaml:"MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,string"`     // MaxBuilderDepositRequestsPerPayload defines the maximum number of builder deposit requests in a block.
-	MaxBuilderExitRequestsPerPayload      uint64 `yaml:"MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD,string"`           // MaxBuilderExitRequestsPerPayload defines the maximum number of builder exit requests in a block.
-	MinSlashingPenaltyQuotientElectra     uint64 `yaml:"MIN_SLASHING_PENALTY_QUOTIENT_ELECTRA" spec:"true" json:"MIN_SLASHING_PENALTY_QUOTIENT_ELECTRA,string"`           // MinSlashingPenaltyQuotientElectra for slashing penalties post Electra hard fork.
-	WhistleBlowerRewardQuotientElectra    uint64 `yaml:"WHISTLEBLOWER_REWARD_QUOTIENT_ELECTRA" spec:"true" json:"WHISTLEBLOWER_REWARD_QUOTIENT_ELECTRA,string"`           // WhistleBlowerRewardQuotientElectra is used to calculate whistle blower reward post Electra hard fork.
-	MaxPendingPartialsPerWithdrawalsSweep uint64 `yaml:"MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP" spec:"true" json:"MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP,string"` // MaxPendingPartialsPerWithdrawalsSweep bounds the size of the sweep searching for pending partials per slot.
-	MaxPendingDepositsPerEpoch            uint64 `yaml:"MAX_PENDING_DEPOSITS_PER_EPOCH" spec:"true" json:"MAX_PENDING_DEPOSITS_PER_EPOCH,string"`                         // MaxPendingDepositsPerEpoch defines the maximum number of pending deposits per epoch.
-	PendingDepositLimits                  uint64 `yaml:"PENDING_DEPOSITS_LIMIT" spec:"true" json:"PENDING_DEPOSITS_LIMIT,string"`
-	PendingPartialWithdrawalsLimit        uint64 `yaml:"PENDING_PARTIAL_WITHDRAWALS_LIMIT" spec:"true" json:"PENDING_PARTIAL_WITHDRAWALS_LIMIT,string"` // PendingPartialWithdrawalsLimit defines the maximum number of pending partial withdrawals.
-	PendingConsolidationsLimit            uint64 `yaml:"PENDING_CONSOLIDATIONS_LIMIT" spec:"true" json:"PENDING_CONSOLIDATIONS_LIMIT,string"`           // PendingConsolidationsLimit defines the maximum number of pending consolidations.
-	MaxBlobsPerBlockElectra               uint64 `yaml:"MAX_BLOBS_PER_BLOCK_ELECTRA" spec:"true" json:"MAX_BLOBS_PER_BLOCK_ELECTRA,string"`             // MaxBlobsPerBlockElectra defines the maximum number of blobs per block for Electra.
-	BlobSidecarSubnetCountElectra         uint64 `yaml:"BLOB_SIDECAR_SUBNET_COUNT_ELECTRA" spec:"true" json:"BLOB_SIDECAR_SUBNET_COUNT_ELECTRA,string"` // BlobSidecarSubnetCountElectra defines the number of sidecars in the blob subnet for Electra.
+	MinPerEpochChurnLimitElectra                 uint64 `yaml:"MIN_PER_EPOCH_CHURN_LIMIT_ELECTRA" spec:"true" json:"MIN_PER_EPOCH_CHURN_LIMIT_ELECTRA,string"`                                   // MinPerEpochChurnLimitElectra defines the minimum per epoch churn limit for Electra.
+	MaxPerEpochActivationExitChurnLimit          uint64 `yaml:"MAX_PER_EPOCH_ACTIVATION_EXIT_CHURN_LIMIT" spec:"true" json:"MAX_PER_EPOCH_ACTIVATION_EXIT_CHURN_LIMIT,string"`                   // MaxPerEpochActivationExitChurnLimit defines the maximum per epoch activation exit churn limit for Electra.
+	MaxDepositRequestsPerPayload                 uint64 `yaml:"MAX_DEPOSIT_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_DEPOSIT_REQUESTS_PER_PAYLOAD,string"`                                     // MaxDepositRequestsPerPayload defines the maximum number of deposit requests in a block.
+	MaxWithdrawalRequestsPerPayload              uint64 `yaml:"MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD,string"`                               // MaxWithdrawalRequestsPerPayload defines the maximum number of withdrawal requests in a block.
+	MaxConsolidationRequestsPerPayload           uint64 `yaml:"MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD,string"`                         // MaxConsolidationRequestsPerPayload defines the maximum number of consolidation requests in a block.
+	MaxBuilderDepositRequestsPerPayload          uint64 `yaml:"MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,string"`                     // MaxBuilderDepositRequestsPerPayload defines the maximum number of builder deposit requests in a block.
+	MaxBuilderExitRequestsPerPayload             uint64 `yaml:"MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD,string"`                           // MaxBuilderExitRequestsPerPayload defines the maximum number of builder exit requests in a block.
+	MaxValidatorPQRegistrationRequestsPerPayload uint64 `yaml:"MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,string"` // MaxValidatorPQRegistrationRequestsPerPayload defines the maximum number of validator PQ registration requests in a block.
+	MaxBuilderPQRegistrationRequestsPerPayload   uint64 `yaml:"MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,string"`     // MaxBuilderPQRegistrationRequestsPerPayload defines the maximum number of builder PQ registration requests in a block.
+	MinSlashingPenaltyQuotientElectra            uint64 `yaml:"MIN_SLASHING_PENALTY_QUOTIENT_ELECTRA" spec:"true" json:"MIN_SLASHING_PENALTY_QUOTIENT_ELECTRA,string"`                           // MinSlashingPenaltyQuotientElectra for slashing penalties post Electra hard fork.
+	WhistleBlowerRewardQuotientElectra           uint64 `yaml:"WHISTLEBLOWER_REWARD_QUOTIENT_ELECTRA" spec:"true" json:"WHISTLEBLOWER_REWARD_QUOTIENT_ELECTRA,string"`                           // WhistleBlowerRewardQuotientElectra is used to calculate whistle blower reward post Electra hard fork.
+	MaxPendingPartialsPerWithdrawalsSweep        uint64 `yaml:"MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP" spec:"true" json:"MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP,string"`                 // MaxPendingPartialsPerWithdrawalsSweep bounds the size of the sweep searching for pending partials per slot.
+	MaxPendingDepositsPerEpoch                   uint64 `yaml:"MAX_PENDING_DEPOSITS_PER_EPOCH" spec:"true" json:"MAX_PENDING_DEPOSITS_PER_EPOCH,string"`                                         // MaxPendingDepositsPerEpoch defines the maximum number of pending deposits per epoch.
+	PendingDepositLimits                         uint64 `yaml:"PENDING_DEPOSITS_LIMIT" spec:"true" json:"PENDING_DEPOSITS_LIMIT,string"`
+	PendingPartialWithdrawalsLimit               uint64 `yaml:"PENDING_PARTIAL_WITHDRAWALS_LIMIT" spec:"true" json:"PENDING_PARTIAL_WITHDRAWALS_LIMIT,string"` // PendingPartialWithdrawalsLimit defines the maximum number of pending partial withdrawals.
+	PendingConsolidationsLimit                   uint64 `yaml:"PENDING_CONSOLIDATIONS_LIMIT" spec:"true" json:"PENDING_CONSOLIDATIONS_LIMIT,string"`           // PendingConsolidationsLimit defines the maximum number of pending consolidations.
+	MaxBlobsPerBlockElectra                      uint64 `yaml:"MAX_BLOBS_PER_BLOCK_ELECTRA" spec:"true" json:"MAX_BLOBS_PER_BLOCK_ELECTRA,string"`             // MaxBlobsPerBlockElectra defines the maximum number of blobs per block for Electra.
+	BlobSidecarSubnetCountElectra                uint64 `yaml:"BLOB_SIDECAR_SUBNET_COUNT_ELECTRA" spec:"true" json:"BLOB_SIDECAR_SUBNET_COUNT_ELECTRA,string"` // BlobSidecarSubnetCountElectra defines the number of sidecars in the blob subnet for Electra.
 
 	// Constants for the Electra fork.
-	UnsetDepositRequestsStartIndex uint64     `yaml:"UNSET_DEPOSIT_REQUESTS_START_INDEX" spec:"true" json:"UNSET_DEPOSIT_REQUESTS_START_INDEX,string"` // UnsetDepositRequestsStartIndex defines the start index for unset deposit requests.
-	FullExitRequestAmount          uint64     `yaml:"FULL_EXIT_REQUEST_AMOUNT" spec:"true" json:"FULL_EXIT_REQUEST_AMOUNT,string"`                     // FullExitRequestAmount defines the amount for a full exit request.
-	CompoundingWithdrawalPrefix    ConfigByte `yaml:"COMPOUNDING_WITHDRAWAL_PREFIX" spec:"true" json:"COMPOUNDING_WITHDRAWAL_PREFIX"`                  // CompoundingWithdrawalPrefix is the prefix for compounding withdrawals.
-	DepositRequestType             ConfigByte `yaml:"DEPOSIT_REQUEST_TYPE" spec:"true" json:"DEPOSIT_REQUEST_TYPE"`                                    // DepositRequestType is the type for deposit requests.
-	WithdrawalRequestType          ConfigByte `yaml:"WITHDRAWAL_REQUEST_TYPE" spec:"true" json:"WITHDRAWAL_REQUEST_TYPE"`                              // WithdrawalRequestType is the type for withdrawal requests.
-	ConsolidationRequestType       ConfigByte `yaml:"CONSOLIDATION_REQUEST_TYPE" spec:"true" json:"CONSOLIDATION_REQUEST_TYPE"`                        // ConsolidationRequestType is the type for consolidation requests.
-	BuilderDepositRequestType      ConfigByte `yaml:"BUILDER_DEPOSIT_REQUEST_TYPE" spec:"true" json:"BUILDER_DEPOSIT_REQUEST_TYPE"`                    // BuilderDepositRequestType is the type for builder deposit requests.
-	BuilderExitRequestType         ConfigByte `yaml:"BUILDER_EXIT_REQUEST_TYPE" spec:"true" json:"BUILDER_EXIT_REQUEST_TYPE"`                          // BuilderExitRequestType is the type for builder exit requests.
-	PayloadBuilderVersion          uint8      `yaml:"PAYLOAD_BUILDER_VERSION" spec:"true" json:"PAYLOAD_BUILDER_VERSION,string"`                       // PayloadBuilderVersion is the version for execution payload builders.
+	UnsetDepositRequestsStartIndex     uint64     `yaml:"UNSET_DEPOSIT_REQUESTS_START_INDEX" spec:"true" json:"UNSET_DEPOSIT_REQUESTS_START_INDEX,string"`  // UnsetDepositRequestsStartIndex defines the start index for unset deposit requests.
+	FullExitRequestAmount              uint64     `yaml:"FULL_EXIT_REQUEST_AMOUNT" spec:"true" json:"FULL_EXIT_REQUEST_AMOUNT,string"`                      // FullExitRequestAmount defines the amount for a full exit request.
+	CompoundingWithdrawalPrefix        ConfigByte `yaml:"COMPOUNDING_WITHDRAWAL_PREFIX" spec:"true" json:"COMPOUNDING_WITHDRAWAL_PREFIX"`                   // CompoundingWithdrawalPrefix is the prefix for compounding withdrawals.
+	DepositRequestType                 ConfigByte `yaml:"DEPOSIT_REQUEST_TYPE" spec:"true" json:"DEPOSIT_REQUEST_TYPE"`                                     // DepositRequestType is the type for deposit requests.
+	WithdrawalRequestType              ConfigByte `yaml:"WITHDRAWAL_REQUEST_TYPE" spec:"true" json:"WITHDRAWAL_REQUEST_TYPE"`                               // WithdrawalRequestType is the type for withdrawal requests.
+	ConsolidationRequestType           ConfigByte `yaml:"CONSOLIDATION_REQUEST_TYPE" spec:"true" json:"CONSOLIDATION_REQUEST_TYPE"`                         // ConsolidationRequestType is the type for consolidation requests.
+	BuilderDepositRequestType          ConfigByte `yaml:"BUILDER_DEPOSIT_REQUEST_TYPE" spec:"true" json:"BUILDER_DEPOSIT_REQUEST_TYPE"`                     // BuilderDepositRequestType is the type for builder deposit requests.
+	BuilderExitRequestType             ConfigByte `yaml:"BUILDER_EXIT_REQUEST_TYPE" spec:"true" json:"BUILDER_EXIT_REQUEST_TYPE"`                           // BuilderExitRequestType is the type for builder exit requests.
+	ValidatorPQRegistrationRequestType ConfigByte `yaml:"VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE" spec:"true" json:"VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE"` // ValidatorPQRegistrationRequestType is the type for validator PQ registration requests.
+	BuilderPQRegistrationRequestType   ConfigByte `yaml:"BUILDER_PQ_REGISTRATION_REQUEST_TYPE" spec:"true" json:"BUILDER_PQ_REGISTRATION_REQUEST_TYPE"`     // BuilderPQRegistrationRequestType is the type for builder PQ registration requests.
+	PayloadBuilderVersion              uint8      `yaml:"PAYLOAD_BUILDER_VERSION" spec:"true" json:"PAYLOAD_BUILDER_VERSION,string"`                        // PayloadBuilderVersion is the version for execution payload builders.
 
 	// EIP7892 - Blob Schedule
 	BlobSchedule []BlobParameters `yaml:"BLOB_SCHEDULE" spec:"true" json:"BLOB_SCHEDULE"` // Schedule of blob limits per epoch
@@ -892,6 +911,8 @@ func (b *BeaconChainConfig) ValidateExecutionRequestTypeConstants() error {
 		{name: "CONSOLIDATION_REQUEST_TYPE", got: b.ConsolidationRequestType, want: executiontypes.ConsolidationRequestType, fork: b.ElectraForkEpoch},
 		{name: "BUILDER_DEPOSIT_REQUEST_TYPE", got: b.BuilderDepositRequestType, want: executiontypes.BuilderDepositRequestType, fork: b.GloasForkEpoch},
 		{name: "BUILDER_EXIT_REQUEST_TYPE", got: b.BuilderExitRequestType, want: executiontypes.BuilderExitRequestType, fork: b.GloasForkEpoch},
+		{name: "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE", got: b.ValidatorPQRegistrationRequestType, want: executiontypes.ValidatorPQRegistrationRequestType, fork: b.HezeForkEpoch},
+		{name: "BUILDER_PQ_REGISTRATION_REQUEST_TYPE", got: b.BuilderPQRegistrationRequestType, want: executiontypes.BuilderPQRegistrationRequestType, fork: b.HezeForkEpoch},
 	}
 	for _, item := range expected {
 		active := item.fork != b.FarFutureEpoch
@@ -922,6 +943,7 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 		b.ElectraForkEpoch,
 		b.FuluForkEpoch,
 		b.GloasForkEpoch,
+		b.HezeForkEpoch,
 	}
 	stateVersion := Phase0Version
 	for _, forkEpoch := range forkEpochList {
@@ -935,11 +957,25 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 
 // ForkSchemaMatchesSlot reports whether an object decoded with decodedVersion is
 // consistent with the fork implied by slot. A peer picks the response fork digest,
-// so the two are independent inputs; Gloas changed which fields BeaconBody and
-// DataColumnSidecar carry, so a disagreement reaches a field left unset.
+// so the two are independent inputs; Gloas and Heze changed which fields BeaconBody
+// and DataColumnSidecar carry, so a disagreement reaches a field left unset.
 func (b *BeaconChainConfig) ForkSchemaMatchesSlot(slot uint64, decodedVersion StateVersion) bool {
-	slotIsGloas := b.GetCurrentStateVersion(slot/b.SlotsPerEpoch) >= GloasVersion
-	return slotIsGloas == (decodedVersion >= GloasVersion)
+	if decodedVersion > HighestStateVersion {
+		return false
+	}
+	return bodySchema(b.GetCurrentStateVersion(slot/b.SlotsPerEpoch)) == bodySchema(decodedVersion)
+}
+
+// bodySchema returns the first fork of the body layout that v uses.
+func bodySchema(v StateVersion) StateVersion {
+	switch {
+	case v.IsHezeLineage():
+		return HezeVersion
+	case v >= GloasVersion:
+		return GloasVersion
+	default:
+		return Phase0Version
+	}
 }
 
 // AttestationDueMs returns the attestation deadline in milliseconds from slot start.
@@ -953,8 +989,10 @@ func (b *BeaconChainConfig) AttestationDueMs(gloas bool) uint64 {
 	return b.BpsToMs(b.AttestationDueBps)
 }
 
+// BpsToMs converts a fraction of a slot in basis points to the nearest millisecond.
+// A half millisecond rounds up.
 func (b *BeaconChainConfig) BpsToMs(bps uint64) uint64 {
-	return b.SecondsPerSlot * bps / (BpsFactor / 1000)
+	return (b.SecondsPerSlot*bps*1000 + BpsFactor/2) / BpsFactor
 }
 
 // PayloadAttestationDueMs returns the Gloas PTC deadline in milliseconds from slot start.
@@ -976,14 +1014,23 @@ func (b *BeaconChainConfig) InitializeForkSchedule() {
 
 func configForkSchedule(b *BeaconChainConfig) map[common.Bytes4]VersionScheduleEntry {
 	fvs := map[common.Bytes4]VersionScheduleEntry{}
-	fvs[utils.Uint32ToBytes4(uint32(b.GenesisForkVersion))] = VersionScheduleEntry{b.GenesisSlot / b.SlotsPerEpoch, Phase0Version}
-	fvs[utils.Uint32ToBytes4(uint32(b.AltairForkVersion))] = VersionScheduleEntry{b.AltairForkEpoch, AltairVersion}
-	fvs[utils.Uint32ToBytes4(uint32(b.BellatrixForkVersion))] = VersionScheduleEntry{b.BellatrixForkEpoch, BellatrixVersion}
-	fvs[utils.Uint32ToBytes4(uint32(b.CapellaForkVersion))] = VersionScheduleEntry{b.CapellaForkEpoch, CapellaVersion}
-	fvs[utils.Uint32ToBytes4(uint32(b.DenebForkVersion))] = VersionScheduleEntry{b.DenebForkEpoch, DenebVersion}
-	fvs[utils.Uint32ToBytes4(uint32(b.ElectraForkVersion))] = VersionScheduleEntry{b.ElectraForkEpoch, ElectraVersion}
-	fvs[utils.Uint32ToBytes4(uint32(b.FuluForkVersion))] = VersionScheduleEntry{b.FuluForkEpoch, FuluVersion}
-	fvs[utils.Uint32ToBytes4(uint32(b.GloasForkVersion))] = VersionScheduleEntry{b.GloasForkEpoch, GloasVersion}
+	add := func(version ConfigForkVersion, epoch uint64, stateVersion StateVersion) {
+		key := utils.Uint32ToBytes4(uint32(version))
+		// An unscheduled fork that reuses a fork version must not hide the fork that uses it.
+		if _, ok := fvs[key]; ok && epoch == b.FarFutureEpoch {
+			return
+		}
+		fvs[key] = VersionScheduleEntry{epoch, stateVersion}
+	}
+	add(b.GenesisForkVersion, b.GenesisSlot/b.SlotsPerEpoch, Phase0Version)
+	add(b.AltairForkVersion, b.AltairForkEpoch, AltairVersion)
+	add(b.BellatrixForkVersion, b.BellatrixForkEpoch, BellatrixVersion)
+	add(b.CapellaForkVersion, b.CapellaForkEpoch, CapellaVersion)
+	add(b.DenebForkVersion, b.DenebForkEpoch, DenebVersion)
+	add(b.ElectraForkVersion, b.ElectraForkEpoch, ElectraVersion)
+	add(b.FuluForkVersion, b.FuluForkEpoch, FuluVersion)
+	add(b.GloasForkVersion, b.GloasForkEpoch, GloasVersion)
+	add(b.HezeForkVersion, b.HezeForkEpoch, HezeVersion)
 	return fvs
 }
 
@@ -1026,6 +1073,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	MaxRequestBlocks:                 1024,
 	MaxRequestBlocksDeneb:            128,
 	MaxRequestPayloads:               128,
+	MinTransactionGas:                4096,
 	MaxTransactionsPerPayload:        MaxTransactionsPerPayloadDefault,
 	SubnetsPerNode:                   2,
 	VersionedHashVersionKzg:          ConfigByte(1),
@@ -1157,6 +1205,8 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	FuluForkEpoch:        411392,
 	GloasForkVersion:     0x07000000,
 	GloasForkEpoch:       math.MaxUint64,
+	HezeForkVersion:      0x08000000,
+	HezeForkEpoch:        math.MaxUint64,
 
 	// New values introduced in Altair hard fork 1.
 	// Participation flag indices.
@@ -1223,32 +1273,36 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	MinEpochsForDataColumnSidecarsRequests: 1 << 12, // 4096 epochs
 
 	// Electra
-	MinPerEpochChurnLimitElectra:          128_000_000_000,
-	MaxPerEpochActivationExitChurnLimit:   256_000_000_000,
-	MaxDepositRequestsPerPayload:          8192,
-	MaxWithdrawalRequestsPerPayload:       16,
-	MaxConsolidationRequestsPerPayload:    2,
-	MaxBuilderDepositRequestsPerPayload:   64,
-	MaxBuilderExitRequestsPerPayload:      16,
-	MinSlashingPenaltyQuotientElectra:     4096,
-	WhistleBlowerRewardQuotientElectra:    4096,
-	MaxPendingPartialsPerWithdrawalsSweep: 8,
-	MaxPendingDepositsPerEpoch:            16,
-	PendingDepositLimits:                  1 << 27,
-	PendingPartialWithdrawalsLimit:        1 << 27,
-	PendingConsolidationsLimit:            1 << 18,
-	MaxBlobsPerBlockElectra:               9,
-	BlobSidecarSubnetCountElectra:         9,
+	MinPerEpochChurnLimitElectra:                 128_000_000_000,
+	MaxPerEpochActivationExitChurnLimit:          256_000_000_000,
+	MaxDepositRequestsPerPayload:                 8192,
+	MaxWithdrawalRequestsPerPayload:              16,
+	MaxConsolidationRequestsPerPayload:           2,
+	MaxBuilderDepositRequestsPerPayload:          64,
+	MaxBuilderExitRequestsPerPayload:             16,
+	MaxValidatorPQRegistrationRequestsPerPayload: 1024,
+	MaxBuilderPQRegistrationRequestsPerPayload:   1024,
+	MinSlashingPenaltyQuotientElectra:            4096,
+	WhistleBlowerRewardQuotientElectra:           4096,
+	MaxPendingPartialsPerWithdrawalsSweep:        8,
+	MaxPendingDepositsPerEpoch:                   16,
+	PendingDepositLimits:                         1 << 27,
+	PendingPartialWithdrawalsLimit:               1 << 27,
+	PendingConsolidationsLimit:                   1 << 18,
+	MaxBlobsPerBlockElectra:                      9,
+	BlobSidecarSubnetCountElectra:                9,
 	// Electra constants.
-	UnsetDepositRequestsStartIndex: ^uint64(0), // 2**64 - 1
-	FullExitRequestAmount:          0,
-	CompoundingWithdrawalPrefix:    0x02,
-	DepositRequestType:             0x00,
-	WithdrawalRequestType:          0x01,
-	ConsolidationRequestType:       0x02,
-	BuilderDepositRequestType:      0x03,
-	BuilderExitRequestType:         0x04,
-	PayloadBuilderVersion:          0,
+	UnsetDepositRequestsStartIndex:     ^uint64(0), // 2**64 - 1
+	FullExitRequestAmount:              0,
+	CompoundingWithdrawalPrefix:        0x02,
+	DepositRequestType:                 0x00,
+	WithdrawalRequestType:              0x01,
+	ConsolidationRequestType:           0x02,
+	BuilderDepositRequestType:          0x03,
+	BuilderExitRequestType:             0x04,
+	ValidatorPQRegistrationRequestType: 0x05,
+	BuilderPQRegistrationRequestType:   0x06,
+	PayloadBuilderVersion:              0,
 
 	// Fulu
 	ValidatorCustodyRequirement:      8,
@@ -1312,19 +1366,47 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	if err := yaml.Unmarshal(b, &rawCfg); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
-	forkEpochs := map[string]*uint64{
-		"ALTAIR_FORK_EPOCH":    &beaconCfg.AltairForkEpoch,
-		"BELLATRIX_FORK_EPOCH": &beaconCfg.BellatrixForkEpoch,
-		"CAPELLA_FORK_EPOCH":   &beaconCfg.CapellaForkEpoch,
-		"DENEB_FORK_EPOCH":     &beaconCfg.DenebForkEpoch,
-		"ELECTRA_FORK_EPOCH":   &beaconCfg.ElectraForkEpoch,
-		"FULU_FORK_EPOCH":      &beaconCfg.FuluForkEpoch,
-		"GLOAS_FORK_EPOCH":     &beaconCfg.GloasForkEpoch,
+	forkEpochs := []struct {
+		key     string
+		epoch   *uint64
+		version ConfigForkVersion
+	}{
+		{"ALTAIR_FORK_EPOCH", &beaconCfg.AltairForkEpoch, beaconCfg.AltairForkVersion},
+		{"BELLATRIX_FORK_EPOCH", &beaconCfg.BellatrixForkEpoch, beaconCfg.BellatrixForkVersion},
+		{"CAPELLA_FORK_EPOCH", &beaconCfg.CapellaForkEpoch, beaconCfg.CapellaForkVersion},
+		{"DENEB_FORK_EPOCH", &beaconCfg.DenebForkEpoch, beaconCfg.DenebForkVersion},
+		{"ELECTRA_FORK_EPOCH", &beaconCfg.ElectraForkEpoch, beaconCfg.ElectraForkVersion},
+		{"FULU_FORK_EPOCH", &beaconCfg.FuluForkEpoch, beaconCfg.FuluForkVersion},
+		{"GLOAS_FORK_EPOCH", &beaconCfg.GloasForkEpoch, beaconCfg.GloasForkVersion},
+		{"HEZE_FORK_EPOCH", &beaconCfg.HezeForkEpoch, beaconCfg.HezeForkVersion},
 	}
-	for key, epoch := range forkEpochs {
-		if _, ok := rawCfg[key]; !ok {
-			*epoch = math.MaxUint64
+	prevKey, prevEpoch, unscheduledKey := "", uint64(0), ""
+	type versionUse struct {
+		key   string
+		epoch uint64
+	}
+	versionUses := map[ConfigForkVersion]versionUse{beaconCfg.GenesisForkVersion: {"genesis", beaconCfg.GenesisSlot / beaconCfg.SlotsPerEpoch}}
+	for _, fork := range forkEpochs {
+		if _, ok := rawCfg[fork.key]; !ok {
+			*fork.epoch = math.MaxUint64
 		}
+		if *fork.epoch == math.MaxUint64 {
+			if unscheduledKey == "" {
+				unscheduledKey = fork.key
+			}
+			continue
+		}
+		if fork.epoch == &beaconCfg.HezeForkEpoch && unscheduledKey != "" {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("HEZE_FORK_EPOCH requires %s", unscheduledKey)
+		}
+		if *fork.epoch < prevEpoch {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s %d is before %s %d", fork.key, *fork.epoch, prevKey, prevEpoch)
+		}
+		prevKey, prevEpoch = fork.key, *fork.epoch
+		if other, ok := versionUses[fork.version]; ok && other.epoch != *fork.epoch {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s and %s use the same fork version %#08x at different epochs", other.key, fork.key, uint32(fork.version))
+		}
+		versionUses[fork.version] = versionUse{fork.key, *fork.epoch}
 	}
 
 	beaconCfg.InitializeForkSchedule()
@@ -1460,6 +1542,8 @@ func hoodiConfig() BeaconChainConfig {
 	cfg.ElectraForkVersion = 0x60000910
 	cfg.FuluForkEpoch = 50688
 	cfg.FuluForkVersion = 0x70000910
+	cfg.GloasForkEpoch = 143616
+	cfg.GloasForkVersion = 0x80000910
 	cfg.TerminalTotalDifficulty = "0"
 	cfg.TerminalBlockHash = [32]byte{}
 	cfg.TerminalBlockHashActivationEpoch = math.MaxUint64
@@ -1479,6 +1563,9 @@ func hoodiConfig() BeaconChainConfig {
 	cfg.BlobSchedule = []BlobParameters{
 		{52480, 15},
 		{54016, 21},
+	}
+	cfg.GasLimitSchedule = []GasLimitScheduleEntry{
+		{Epoch: cfg.GloasForkEpoch, GasLimit: 200_000_000},
 	}
 
 	cfg.InitializeForkSchedule()
@@ -1652,7 +1739,7 @@ func (b *BeaconChainConfig) GetMinSlashingPenaltyQuotient(version StateVersion) 
 		return b.MinSlashingPenaltyQuotientBellatrix
 	case DenebVersion:
 		return b.MinSlashingPenaltyQuotientBellatrix
-	case ElectraVersion, FuluVersion, GloasVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion:
 		return b.MinSlashingPenaltyQuotientElectra
 	default:
 		panic("not implemented")
@@ -1672,7 +1759,7 @@ func (b *BeaconChainConfig) GetProportionalSlashingMultiplier(version StateVersi
 		return b.ProportionalSlashingMultiplier
 	case AltairVersion:
 		return b.ProportionalSlashingMultiplierAltair
-	case BellatrixVersion, CapellaVersion, DenebVersion, ElectraVersion, FuluVersion, GloasVersion:
+	case BellatrixVersion, CapellaVersion, DenebVersion, ElectraVersion, FuluVersion, GloasVersion, HezeVersion:
 		return b.ProportionalSlashingMultiplierBellatrix
 	default:
 		panic("not implemented")
@@ -1691,7 +1778,7 @@ func (b *BeaconChainConfig) GetPenaltyQuotient(version StateVersion) uint64 {
 		return b.InactivityPenaltyQuotientBellatrix
 	case DenebVersion:
 		return b.InactivityPenaltyQuotientBellatrix
-	case ElectraVersion, FuluVersion, GloasVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion:
 		return b.InactivityPenaltyQuotientBellatrix
 	default:
 		panic("not implemented")
@@ -1732,7 +1819,7 @@ func (b *BeaconChainConfig) MaxEffectiveBalanceForVersion(version StateVersion) 
 	switch version {
 	case Phase0Version, AltairVersion, BellatrixVersion, CapellaVersion, DenebVersion:
 		return b.MaxEffectiveBalance
-	case ElectraVersion, FuluVersion, GloasVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion:
 		return b.MaxEffectiveBalanceElectra
 	default:
 		panic("invalid version")
@@ -1743,7 +1830,7 @@ func (b *BeaconChainConfig) MaxBlobsPerBlockByVersion(v StateVersion) uint64 {
 	switch v {
 	case Phase0Version, AltairVersion, BellatrixVersion, CapellaVersion, DenebVersion:
 		return b.MaxBlobsPerBlock
-	case ElectraVersion, FuluVersion, GloasVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion:
 		return b.MaxBlobsPerBlockElectra
 	}
 	panic("invalid version")
@@ -1773,7 +1860,7 @@ func (b *BeaconChainConfig) BlobSidecarSubnetCountByVersion(v StateVersion) uint
 	switch v {
 	case Phase0Version, AltairVersion, BellatrixVersion, CapellaVersion, DenebVersion:
 		return b.BlobSidecarSubnetCount
-	case ElectraVersion, FuluVersion, GloasVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion:
 		return b.BlobSidecarSubnetCountElectra
 	}
 	panic("invalid version")
@@ -1797,6 +1884,8 @@ func (b *BeaconChainConfig) GetForkVersionByVersion(v StateVersion) uint32 {
 		return uint32(b.FuluForkVersion)
 	case GloasVersion:
 		return uint32(b.GloasForkVersion)
+	case HezeVersion:
+		return uint32(b.HezeForkVersion)
 	}
 	panic("invalid version")
 }
@@ -1819,6 +1908,8 @@ func (b *BeaconChainConfig) GetForkEpochByVersion(v StateVersion) uint64 {
 		return b.FuluForkEpoch
 	case GloasVersion:
 		return b.GloasForkEpoch
+	case HezeVersion:
+		return b.HezeForkEpoch
 	}
 	panic("invalid version")
 }
@@ -1847,9 +1938,9 @@ func GetConfigsByNetworkName(net string) (*NetworkConfig, *BeaconChainConfig, Ne
 		networkCfg, beaconCfg := GetConfigsByNetwork(chainspec.HoodiChainID)
 		return networkCfg, beaconCfg, chainspec.HoodiChainID, nil
 	case networkname.Bloatnet:
-		// Bloatnet uses mainnet CL config but on isolated network
-		networkCfg, beaconCfg := GetConfigsByNetwork(chainspec.MainnetChainID)
-		return networkCfg, beaconCfg, chainspec.MainnetChainID, nil
+		// Bloatnet shares mainnet's chain ID but has its own genesis and fork schedule.
+		networkCfg, beaconCfg := GetConfigsByNetwork(chainspec.BloatnetNetworkID)
+		return networkCfg, beaconCfg, chainspec.BloatnetNetworkID, nil
 	default:
 		return nil, nil, chainspec.MainnetChainID, errors.New("chain not found")
 	}

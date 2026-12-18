@@ -23,6 +23,8 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/math"
 )
@@ -70,6 +72,14 @@ func TestBlockNumberJSONUnmarshal(t *testing.T) {
 		if num != test.expected {
 			t.Errorf("Test %d got unexpected value, want %d, got %d", i, test.expected, num)
 		}
+	}
+}
+
+func TestBlockNumberMarshalText(t *testing.T) {
+	for bn, want := range map[BlockNumber]string{EarliestBlockNumber: "earliest", BlockNumber(0): "0x0"} {
+		got, err := bn.MarshalText()
+		require.NoError(t, err)
+		require.Equal(t, want, string(got))
 	}
 }
 
@@ -135,5 +145,25 @@ func TestBlockNumberOrHash_UnmarshalJSON(t *testing.T) {
 			num != expectedNum || numOk != expectedNumOk {
 			t.Errorf("Test %d got unexpected value, want %v, got %v", i, test.expected, bnh)
 		}
+	}
+}
+
+func TestBlockNumberOrHashIsPending(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sel  BlockNumberOrHash
+		want bool
+	}{
+		{"pending", BlockNumberOrHashWithNumber(PendingBlockNumber), true},
+		{"latest", BlockNumberOrHashWithNumber(LatestBlockNumber), false},
+		{"number", BlockNumberOrHashWithNumber(7), false},
+		{"hash", BlockNumberOrHashWithHash(common.Hash{0x01}, false), false},
+		{"empty", BlockNumberOrHash{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.sel.IsPending(); got != tc.want {
+				t.Fatalf("IsPending() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/spf13/afero"
 )
@@ -236,6 +237,13 @@ func newDistinctPhase0States(t *testing.T) (first, second *state.CachingBeaconSt
 	return first, second
 }
 
+func TestDownloadHistoricalBlocksSavesFinalizedState(t *testing.T) {
+	cfg := newGenesisStartCfg(t)
+	require.NoError(t, ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc(t.Context(), log.New(), cfg, Args{}))
+	require.NotEqual(t, common.Hash{}, cfg.savedFinalizedRoot)
+	require.FileExists(t, finalizedStateFilePath(cfg.dirs))
+}
+
 type finalizedCheckpointSequence struct {
 	*mock_services.ForkChoiceStorageMock
 	roots []common.Hash
@@ -362,4 +370,20 @@ func TestSaveFinalizedStateReadsFinalizedRootOnce(t *testing.T) {
 	require.Equal(t, 2, fc.reads)
 	require.Equal(t, second.Slot(), savedFinalizedStateSlot(t, dirs, beaconCfg))
 	require.Equal(t, root2, savedRoot)
+}
+
+// The finalized state file is only a restart aid, so a save that keeps failing (a full disk, say) must
+// not hold the node in DownloadHistoricalBlocks: the stage goes on, and the next save on the cadence retries.
+func TestDownloadHistoricalBlocksContinuesAfterSaveError(t *testing.T) {
+	cfg := newGenesisStartCfg(t)
+	require.NoError(t, dir.RemoveAll(cfg.dirs.CaplinLatest))
+	require.NoError(t, os.WriteFile(cfg.dirs.CaplinLatest, nil, 0o644))
+
+	require.NoError(t, ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc(t.Context(), log.New(), cfg, Args{}))
+	require.True(t, cfg.hasDownloaded, "a failed finalized-state save must not keep the node in this stage")
+	require.Equal(t, common.Hash{}, cfg.savedFinalizedRoot, "a failed save must leave the root unsaved so the next save retries it")
+
+	require.NoError(t, dir.RemoveFile(cfg.dirs.CaplinLatest))
+	require.NoError(t, saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, 0, &cfg.savedFinalizedRoot))
+	require.NotEqual(t, common.Hash{}, cfg.savedFinalizedRoot)
 }

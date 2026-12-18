@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anacrolix/torrent"
@@ -33,6 +34,8 @@ type TorrentPeerManager struct {
 	// knownPeers holds the DevP2P peers with a BT endpoint, reachable or not. Only sync touches it, from Run's one
 	// goroutine, so it needs no lock.
 	knownPeers map[enode.ID]btPeerInfo
+
+	reachablePeers atomic.Pointer[[]torrent.PeerInfo]
 }
 
 const (
@@ -150,6 +153,13 @@ func (m *TorrentPeerManager) sync(ctx context.Context) {
 		}
 		m.knownPeers[id] = p
 	}
+	var reachablePeers []torrent.PeerInfo
+	for _, p := range m.knownPeers {
+		if p.reachable {
+			reachablePeers = append(reachablePeers, p.addr)
+		}
+	}
+	m.reachablePeers.Store(&reachablePeers) // before inject, so a torrent added meanwhile misses no peer
 	for _, pi := range toInject {
 		m.inject(pi)
 	}
@@ -192,6 +202,13 @@ func (m *TorrentPeerManager) dialable(ctx context.Context, addr string) bool {
 func (m *TorrentPeerManager) addPeerToAllTorrents(pi torrent.PeerInfo) {
 	for _, t := range m.client.Torrents() {
 		t.AddPeers([]torrent.PeerInfo{pi})
+	}
+}
+
+// addReachablePeers adds the peers found reachable so far to a new torrent.
+func (m *TorrentPeerManager) addReachablePeers(t *torrent.Torrent) {
+	if peers := m.reachablePeers.Load(); peers != nil {
+		t.AddPeers(*peers)
 	}
 }
 

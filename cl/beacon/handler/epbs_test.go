@@ -23,6 +23,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -38,6 +40,8 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
+	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	builder_mock "github.com/erigontech/erigon/cl/beacon/builder/mock_services"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	sync_mock_services "github.com/erigontech/erigon/cl/beacon/synced_data/mock_services"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -74,7 +78,8 @@ import (
 
 func TestGetPayloadAttestationDataAcceptsCanonicalSlotQuery(t *testing.T) {
 	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	handler.beaconChainCfg.GloasForkEpoch = 2
+	cfg := handler.beaconChainCfg
+	cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = 2, 2, 2, 2, 2
 	fcu.HeadSlotVal = 64
 	fcu.HeadVal = common.HexToHash("0x1234")
 
@@ -85,6 +90,112 @@ func TestGetPayloadAttestationDataAcceptsCanonicalSlotQuery(t *testing.T) {
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	require.Equal(t, "gloas", recorder.Header().Get("Eth-Consensus-Version"))
 	require.Contains(t, recorder.Body.String(), `"slot":"64"`)
+}
+
+func TestPayloadAttestationResponsesUseForkOfSlot(t *testing.T) {
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := *handler.beaconChainCfg
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0, 0, 0, 0
+	cfg.GloasForkEpoch = 1
+	cfg.HezeForkEpoch = 2
+	handler.beaconChainCfg = &cfg
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now()).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(2)).AnyTimes()
+	handler.ethClock = clock
+
+	get := func(path string) string {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody))
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		var body struct {
+			Version string `json:"version"`
+		}
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+		require.Equal(t, recorder.Header().Get("Eth-Consensus-Version"), body.Version)
+		return body.Version
+	}
+	for slot, want := range map[uint64]string{cfg.SlotsPerEpoch*2 - 1: "gloas", cfg.SlotsPerEpoch * 2: "heze"} {
+		fcu.HeadSlotVal = slot
+		require.Equal(t, want, get(fmt.Sprintf("/eth/v1/validator/payload_attestation_data?slot=%d", slot)))
+	}
+
+	const poolPath = "/eth/v1/beacon/pool/payload_attestations"
+	for _, epbsPool := range []*pool.EpbsPool{nil, pool.NewEpbsPool()} {
+		handler.epbsPool = epbsPool
+		require.Equal(t, "heze", get(poolPath))
+		require.Equal(t, "gloas", get(fmt.Sprintf("%s?slot=%d", poolPath, cfg.SlotsPerEpoch*2-1)))
+		require.Equal(t, "gloas", get(poolPath+"?slot=0"))
+	}
+}
+
+func TestPayloadAttestationPoolResponseUsesHezeForkOfAggregatedSlot(t *testing.T) {
+	_, _, _, _, postState, handler, _, syncedData, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	previousPostStateForkEpoch := postState.BeaconConfig().GloasForkEpoch
+	t.Cleanup(func() { postState.BeaconConfig().GloasForkEpoch = previousPostStateForkEpoch })
+	postState.BeaconConfig().GloasForkEpoch = 0
+	postState.SetVersion(clparams.GloasVersion)
+	slotsPerEpoch := handler.beaconChainCfg.SlotsPerEpoch
+	ptcWindow := solid.NewUint64VectorOfVectors(
+		int((2+handler.beaconChainCfg.MinSeedLookahead)*slotsPerEpoch),
+		int(handler.beaconChainCfg.PtcSize),
+	)
+	ptcWindow.Get(int(slotsPerEpoch)).Set(0, 3)
+	postState.SetPtcWindow(ptcWindow)
+	manager, ok := syncedData.(*synced_data.SyncedDataManager)
+	require.True(t, ok)
+	require.NoError(t, manager.OnHeadStateWithBlockRoot(postState, common.Hash{0x42}))
+
+	epoch := state.Epoch(postState)
+	cfg := *handler.beaconChainCfg
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0, 0, 0, 0
+	cfg.GloasForkEpoch = 0
+	cfg.HezeForkEpoch = epoch
+	handler.beaconChainCfg = &cfg
+	handler.epbsPool = pool.NewEpbsPool()
+	slot := epoch * slotsPerEpoch
+	vote := newTestPayloadAttestationMessage(t, 3, common.Hash{0x01})
+	vote.Data.Slot = slot
+	handler.epbsPool.PayloadAttestations.Add(pool.PayloadAttestationKey{Slot: slot, ValidatorIndex: 3}, vote)
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		fmt.Sprintf("/eth/v1/beacon/pool/payload_attestations?slot=%d", slot), http.NoBody))
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var body struct {
+		Version string            `json:"version"`
+		Data    []json.RawMessage `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+	require.Equal(t, "heze", body.Version)
+	require.Len(t, body.Data, 1)
+}
+
+func TestPostGloasRequestsAcceptLaterConsensusVersion(t *testing.T) {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	handler.epbsPool = pool.NewEpbsPool()
+	handler.builderClient = builder_mock.NewMockBuilderClient(gomock.NewController(t))
+	preferences := fmt.Sprintf(`[{"message":{"proposal_slot":"%d"}}]`, handler.ethClock.GetCurrentSlot()+4)
+	for path, body := range map[string]string{
+		"/eth/v1/beacon/pool/payload_attestations": `[]`,
+		"/eth/v1/validator/proposer_preferences":   preferences,
+		"/eth/v1/validator/builder_preferences":    `[]`,
+	} {
+		for version, want := range map[string]int{
+			"": http.StatusBadRequest, "fulu": http.StatusBadRequest, "unknown": http.StatusBadRequest,
+			"gloas": http.StatusOK, "heze": http.StatusOK,
+		} {
+			t.Run(path+"/"+version, func(t *testing.T) {
+				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body))
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("Eth-Consensus-Version", version)
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, request)
+				require.Equal(t, want, recorder.Code, recorder.Body.String())
+			})
+		}
+	}
 }
 
 func TestPostPtcDutiesDeduplicatesRepeatedCommitteeSeats(t *testing.T) {
@@ -562,7 +673,8 @@ func TestGetPayloadAttestationDataUsesEnvelopeReceiptDeadline(t *testing.T) {
 
 func TestGetPayloadAttestationDataSupportsSSZ(t *testing.T) {
 	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	handler.beaconChainCfg.GloasForkEpoch = 2
+	cfg := handler.beaconChainCfg
+	cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = 2, 2, 2, 2, 2
 	fcu.HeadSlotVal = 64
 	fcu.HeadVal = common.HexToHash("0x1234")
 
@@ -702,10 +814,10 @@ type nonNilSentinelClient struct {
 	sentinelproto.SentinelClient
 }
 
-func TestPostPayloadAttestationsRejectsNullMessage(t *testing.T) {
+func TestPostPayloadAttestationsReportsMissingData(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/payload_attestations", strings.NewReader(`[null]`))
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/payload_attestations", strings.NewReader(`[{}]`))
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Eth-Consensus-Version", "gloas")
 	recorder := httptest.NewRecorder()
@@ -715,18 +827,6 @@ func TestPostPayloadAttestationsRejectsNullMessage(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 	require.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
 	require.Contains(t, recorder.Body.String(), "missing payload attestation message data")
-}
-
-func TestPostPayloadAttestationsRequiresGloasVersion(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	for _, version := range []string{"", "fulu"} {
-		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/payload_attestations", strings.NewReader(`[]`))
-		request.Header.Set("Content-Type", "application/json")
-		request.Header.Set("Eth-Consensus-Version", version)
-		recorder := httptest.NewRecorder()
-		handler.ServeHTTP(recorder, request)
-		require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
-	}
 }
 
 func TestPostPayloadAttestationsRejectsOversizedSSZ(t *testing.T) {
@@ -858,7 +958,7 @@ func TestPostPayloadAttestationsCapsJSONCardinality(t *testing.T) {
 		{name: "maximum plus one", count: maxItems + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body := "[" + strings.TrimSuffix(strings.Repeat("null,", tc.count), ",") + "]"
+			body := "[" + strings.TrimSuffix(strings.Repeat("{},", tc.count), ",") + "]"
 			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/payload_attestations", strings.NewReader(body))
 			request.Header.Set("Content-Type", "application/json")
 			request.Header.Set("Eth-Consensus-Version", "gloas")
@@ -1020,8 +1120,8 @@ func TestPostExecutionPayloadEnvelopeRejectsDuplicateAfterBroadcast(t *testing.T
 	handler.gossipManager = gossip_mock.NewMockGossip(ctrl)
 	handler.sentinel = &nonNilSentinelClient{}
 	fcu.OnExecutionPayloadErr = errors.New("integration unavailable")
-	handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().Publish(
-		gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
+	handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().PublishToForkDigest(
+		gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
 	).Return(nil)
 
 	post := func() *httptest.ResponseRecorder {
@@ -1047,8 +1147,8 @@ func TestPostExecutionPayloadEnvelopeRejectsIncompleteEnvelopeBeforeDuplicateChe
 	handler.gossipManager = gossip_mock.NewMockGossip(ctrl)
 	handler.sentinel = &nonNilSentinelClient{}
 	fcu.OnExecutionPayloadErr = errors.New("integration unavailable")
-	handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().Publish(
-		gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
+	handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().PublishToForkDigest(
+		gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
 	).Return(nil)
 
 	post := func(body string) *httptest.ResponseRecorder {
@@ -1351,7 +1451,7 @@ func TestExecutionPayloadEnvelopeP2PStaleMarkerRecoversWithoutREST(t *testing.T)
 	}
 	serviceCtx, cancelService := context.WithCancel(t.Context())
 	cancelService()
-	p2pService := services.NewExecutionPayloadService(serviceCtx, fcu, handler.beaconChainCfg, beaconevents.NewEventEmitter(), nil)
+	p2pService := services.NewExecutionPayloadService(serviceCtx, handler.syncedData, fcu, eth_clock.NewEthereumClockWithNow(0, common.Hash{}, handler.beaconChainCfg, time.Now), handler.beaconChainCfg, beaconevents.NewEventEmitter(), nil)
 
 	err := p2pService.ProcessMessage(t.Context(), nil, envelope)
 	require.NoError(t, err)
@@ -1369,11 +1469,11 @@ func TestPostExecutionPayloadEnvelopeRetriesAfterBroadcastFailure(t *testing.T) 
 	handler.sentinel = &nonNilSentinelClient{}
 	injected := errors.New("gossip unavailable")
 	gomock.InOrder(
-		handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().Publish(
-			gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
+		handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().PublishToForkDigest(
+			gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
 		).Return(injected),
-		handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().Publish(
-			gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
+		handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().PublishToForkDigest(
+			gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
 		).Return(nil),
 	)
 	var integrations atomic.Int32
@@ -1406,11 +1506,11 @@ func TestPostExecutionPayloadEnvelopeKeepsTheRetryRecordWhenARetryIsInterrupted(
 	handler.gossipManager = gossip_mock.NewMockGossip(gomock.NewController(t))
 	handler.sentinel = &nonNilSentinelClient{}
 	gomock.InOrder(
-		handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().Publish(
-			gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
+		handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().PublishToForkDigest(
+			gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
 		).Return(errors.New("gossip unavailable")),
-		handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().Publish(
-			gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
+		handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().PublishToForkDigest(
+			gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
 		).Return(nil).AnyTimes(),
 	)
 	var validationErr error
@@ -1445,8 +1545,8 @@ func TestPostExecutionPayloadEnvelopeBroadcastFailureDoesNotAuthorizeDifferentEn
 	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	handler.gossipManager = gossip_mock.NewMockGossip(gomock.NewController(t))
 	handler.sentinel = &nonNilSentinelClient{}
-	handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().Publish(
-		gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
+	handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().PublishToForkDigest(
+		gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
 	).Return(errors.New("gossip unavailable"))
 
 	envelope := validTestSignedExecutionPayloadEnvelope(handler.beaconChainCfg)
@@ -1480,9 +1580,9 @@ func TestPostExecutionPayloadEnvelopeAllowsOnlyOneRetryInFlight(t *testing.T) {
 	retryEntered := make(chan struct{})
 	releaseRetry := make(chan struct{})
 	gomock.InOrder(
-		gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(errors.New("gossip unavailable")),
-		gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).DoAndReturn(
-			func(context.Context, string, []byte) error {
+		gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(errors.New("gossip unavailable")),
+		gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).DoAndReturn(
+			func(context.Context, common.Bytes4, string, []byte) error {
 				close(retryEntered)
 				<-releaseRetry
 				return nil
@@ -1553,8 +1653,8 @@ func TestPostExecutionPayloadEnvelopeClaimsBeforeConcurrentValidation(t *testing
 	ctrl := gomock.NewController(t)
 	handler.gossipManager = gossip_mock.NewMockGossip(ctrl)
 	handler.sentinel = &nonNilSentinelClient{}
-	handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().Publish(
-		gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
+	handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().PublishToForkDigest(
+		gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
 	).Return(nil)
 
 	validationEntered := make(chan struct{})
@@ -1613,8 +1713,8 @@ func TestPostExecutionPayloadEnvelopeConcurrentWaiterRetriesRejectedOwner(t *tes
 	ctrl := gomock.NewController(t)
 	handler.gossipManager = gossip_mock.NewMockGossip(ctrl)
 	handler.sentinel = &nonNilSentinelClient{}
-	handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().Publish(
-		gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
+	handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().PublishToForkDigest(
+		gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any(),
 	).Return(nil)
 
 	firstValidationEntered := make(chan struct{})
@@ -1947,6 +2047,56 @@ func TestPostExecutionPayloadEnvelopesEmitsImportedAndAvailableEvents(t *testing
 	}
 }
 
+func TestPostExecutionPayloadEnvelopeRecordsPayloadOnlyAfterGossipValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		validation error
+	}{
+		{name: "valid"},
+		{name: "invalid", validation: errors.New("gossip validation failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
+			if tc.validation == nil {
+				gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(nil).Times(1)
+			}
+			handler.gossipManager = gossipManager
+			handler.sentinel = &nonNilSentinelClient{}
+			handler.emitters = beaconevents.NewEventEmitter()
+			fcu.ValidateExecutionPayloadEnvelopeForGossipErr = tc.validation
+
+			root := common.Hash{2}
+			envelope := validTestSignedExecutionPayloadEnvelope(handler.beaconChainCfg)
+			envelope.Message.BeaconBlockRoot = root
+			envelope.Message.BuilderIndex = 4
+			envelope.Message.Payload.BlockHash = common.HexToHash("0xb10c")
+			envelope.Message.Payload.GasLimit = 31_000_000
+			fcu.Blocks = map[common.Hash]*cltypes.SignedBeaconBlock{
+				root: {Block: &cltypes.BeaconBlock{Slot: 13, Body: cltypes.NewBeaconBody(handler.beaconChainCfg, clparams.GloasVersion)}},
+			}
+			fcu.Blocks[root].Block.Body.GetSignedExecutionPayloadBid().Message.BuilderIndex = envelope.Message.BuilderIndex
+			body, err := json.Marshal(envelope)
+			require.NoError(t, err)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelopes", bytes.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Eth-Blob-Data-Included", "false")
+			request.Header.Set("Eth-Consensus-Version", "gloas")
+			recorder := httptest.NewRecorder()
+
+			handler.ServeHTTP(recorder, request)
+
+			if tc.validation == nil {
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				require.Equal(t, map[common.Hash]uint64{envelope.Message.Payload.BlockHash: 31_000_000}, fcu.GossipExecutionPayloadGasLimitMap)
+			} else {
+				require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+				require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
+			}
+		})
+	}
+}
+
 func TestPostExecutionPayloadEnvelopesRejectsStatefulEnvelopeWhenColumnsAreMissing(t *testing.T) {
 	for _, path := range []string{
 		"/eth/v1/beacon/execution_payload_envelopes",
@@ -1955,7 +2105,7 @@ func TestPostExecutionPayloadEnvelopesRejectsStatefulEnvelopeWhenColumnsAreMissi
 		t.Run(path, func(t *testing.T) {
 			_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 			gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
-			gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(nil).Times(1)
+			gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(nil).Times(1)
 			handler.gossipManager = gossipManager
 			handler.sentinel = &nonNilSentinelClient{}
 			handler.emitters = beaconevents.NewEventEmitter()
@@ -2043,6 +2193,7 @@ func TestPostExecutionPayloadEnvelopeConsensusFailureIsNotBroadcast(t *testing.T
 			require.True(t, fcu.ValidateExecutionPayloadEnvelopeForGossipCalled)
 			require.True(t, fcu.ValidateExecutionPayloadEnvelopeForConsensusCalled)
 			require.False(t, fcu.OnExecutionPayloadCalled)
+			require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
 		})
 	}
 }
@@ -2074,6 +2225,7 @@ func TestPostExecutionPayloadEnvelopesRejectsEquivocatingBlockBeforeGossip(t *te
 
 	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 	require.Contains(t, recorder.Body.String(), "equivocation")
+	require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
 }
 
 func TestPostExecutionPayloadEnvelopesReturnsErrorWhenGossipPublishFails(t *testing.T) {
@@ -2085,8 +2237,8 @@ func TestPostExecutionPayloadEnvelopesReturnsErrorWhenGossipPublishFails(t *test
 	ctrl := gomock.NewController(t)
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
 	gomock.InOrder(
-		gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(errors.New("gossip unavailable")),
-		gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(nil),
+		gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(errors.New("gossip unavailable")),
+		gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(nil),
 	)
 	handler.gossipManager = gossipManager
 	root := common.Hash{1}
@@ -2107,6 +2259,7 @@ func TestPostExecutionPayloadEnvelopesReturnsErrorWhenGossipPublishFails(t *test
 
 	require.Equal(t, http.StatusInternalServerError, recorder.Code, recorder.Body.String())
 	require.Contains(t, recorder.Body.String(), "gossip unavailable")
+	require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
 	for range 3 {
 		<-events
 	}
@@ -2119,6 +2272,7 @@ func TestPostExecutionPayloadEnvelopesReturnsErrorWhenGossipPublishFails(t *test
 	recorder = httptest.NewRecorder()
 	handler.PostEthV1BeaconExecutionPayloadEnvelope(recorder, request)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Len(t, fcu.GossipExecutionPayloadGasLimitMap, 1)
 	select {
 	case event := <-events:
 		t.Fatalf("retry emitted duplicate event %s", event.Event)
@@ -2165,7 +2319,7 @@ func TestPostExecutionPayloadEnvelopeConcurrentIdenticalImportDoesNotRepublish(t
 	subscription := handler.emitters.Operation().Subscribe(events)
 	defer subscription.Unsubscribe()
 	gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(nil)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(nil)
 	handler.gossipManager = gossipManager
 	root := common.Hash{7}
 	fcu.Blocks[root] = &cltypes.SignedBeaconBlock{Block: &cltypes.BeaconBlock{Slot: 12, Body: cltypes.NewBeaconBody(handler.beaconChainCfg, clparams.GloasVersion)}}
@@ -2245,7 +2399,7 @@ func TestPostExecutionPayloadEnvelopeMissingBlockRequiresRetry(t *testing.T) {
 	fcu.OnExecutionPayloadErr = forkchoice.ErrIgnore
 	require.Equal(t, http.StatusServiceUnavailable, post().Code)
 	fcu.OnExecutionPayloadErr = nil
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(nil)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(nil)
 	require.Equal(t, http.StatusOK, post().Code)
 }
 
@@ -2579,8 +2733,8 @@ func TestPostExecutionPayloadEnvelopePublishesAfterTheClientGaveUp(t *testing.T)
 				gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
 				// A topic publish gives up on a done context, as the request's is here, and may
 				// otherwise block for as long as its context allows.
-				gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).
-					DoAndReturn(func(ctx context.Context, _ string, _ []byte) error {
+				gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).
+					DoAndReturn(func(ctx context.Context, _ common.Bytes4, _ string, _ []byte) error {
 						if _, bounded := ctx.Deadline(); !bounded {
 							return errors.New("publish without a deadline")
 						}
@@ -2623,46 +2777,61 @@ func TestPostExecutionPayloadEnvelopePublishesAfterTheClientGaveUp(t *testing.T)
 	}
 }
 
-// An interrupted validation parks the envelope without persisting it, so the client's re-POST
-// must be processed again instead of being refused as already seen.
-func TestPostExecutionPayloadEnvelopeAcceptsARepostAfterAnInterruptedValidation(t *testing.T) {
-	for _, path := range []string{
-		"/eth/v1/beacon/execution_payload_envelope",
-		"/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=gossip",
-		"/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=consensus",
+// The envelope can be broadcast while import is pending. Marking it as seen at that
+// point would reject a retry after the EL recovers.
+func TestPostExecutionPayloadEnvelopePublishesAndAllowsRetryWithoutELVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"interrupted", fmt.Errorf("%w: %w", forkchoice.ErrPayloadValidationInterrupted, context.DeadlineExceeded)},
+		{"no status", fmt.Errorf("%w: %w", forkchoice.ErrIgnore, forkchoice.ErrNewPayloadNoStatus)},
 	} {
-		t.Run(path, func(t *testing.T) {
-			_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-			gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
-			gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(nil).AnyTimes()
-			handler.gossipManager = gossipManager
-			handler.sentinel = &nonNilSentinelClient{}
-			validationErr := fmt.Errorf("%w: %w", forkchoice.ErrPayloadValidationInterrupted, context.DeadlineExceeded)
-			fcu.OnExecutionPayloadFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool) error {
-				return validationErr
-			}
-			root := common.Hash{1}
-			fcu.Blocks[root] = &cltypes.SignedBeaconBlock{Block: &cltypes.BeaconBlock{Slot: 12, Body: cltypes.NewBeaconBody(handler.beaconChainCfg, clparams.GloasVersion)}}
-			envelope := validTestSignedExecutionPayloadEnvelope(handler.beaconChainCfg)
-			envelope.Message.BeaconBlockRoot = root
-			body, err := json.Marshal(envelope)
-			require.NoError(t, err)
-			post := func() *httptest.ResponseRecorder {
-				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, bytes.NewReader(body))
-				request.Header.Set("Content-Type", "application/json")
-				request.Header.Set("Eth-Consensus-Version", "gloas")
-				request.Header.Set("Eth-Blob-Data-Included", "false")
-				recorder := httptest.NewRecorder()
-				handler.ServeHTTP(recorder, request)
-				return recorder
-			}
+		for _, path := range []string{
+			"/eth/v1/beacon/execution_payload_envelope",
+			"/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=gossip",
+			"/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=consensus",
+			"/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=consensus_and_equivocation",
+		} {
+			t.Run(tc.name+" "+path, func(t *testing.T) {
+				_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+				gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
+				var publishes int
+				gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).
+					DoAndReturn(func(context.Context, common.Bytes4, string, []byte) error {
+						publishes++
+						return nil
+					}).AnyTimes()
+				handler.gossipManager = gossipManager
+				handler.sentinel = &nonNilSentinelClient{}
+				root := common.Hash{1}
+				fcu.Blocks[root] = &cltypes.SignedBeaconBlock{Block: &cltypes.BeaconBlock{Slot: 12, Body: cltypes.NewBeaconBody(handler.beaconChainCfg, clparams.GloasVersion)}}
+				envelope := validTestSignedExecutionPayloadEnvelope(handler.beaconChainCfg)
+				envelope.Message.BeaconBlockRoot = root
+				body, err := json.Marshal(envelope)
+				require.NoError(t, err)
+				post := func() *httptest.ResponseRecorder {
+					request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, bytes.NewReader(body))
+					request.Header.Set("Content-Type", "application/json")
+					request.Header.Set("Eth-Consensus-Version", "gloas")
+					request.Header.Set("Eth-Blob-Data-Included", "false")
+					recorder := httptest.NewRecorder()
+					handler.ServeHTTP(recorder, request)
+					return recorder
+				}
 
-			first := post()
-			require.Equal(t, http.StatusAccepted, first.Code, first.Body.String())
-			validationErr = nil
-			second := post()
-			require.Equal(t, http.StatusOK, second.Code, second.Body.String())
-		})
+				fcu.OnExecutionPayloadErr = tc.err
+				first := post()
+				require.Equal(t, http.StatusAccepted, first.Code, first.Body.String())
+				require.Equal(t, 1, publishes)
+				require.False(t, fcu.HasEnvelope(root))
+
+				fcu.OnExecutionPayloadErr = nil
+				second := post()
+				require.Equal(t, http.StatusOK, second.Code, second.Body.String())
+				require.True(t, fcu.HasEnvelope(root))
+			})
+		}
 	}
 }
 
@@ -2673,8 +2842,8 @@ func TestPostExecutionPayloadEnvelopePublishesAfterASlowValidation(t *testing.T)
 	slot := time.Duration(handler.beaconChainCfg.SecondsPerSlot) * time.Second
 	const validation = 100 * time.Millisecond
 	gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).
-		DoAndReturn(func(ctx context.Context, _ string, _ []byte) error {
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).
+		DoAndReturn(func(ctx context.Context, _ common.Bytes4, _ string, _ []byte) error {
 			deadline, ok := ctx.Deadline()
 			require.True(t, ok)
 			require.Greater(t, time.Until(deadline), slot-validation/2, "the window must not include the validation")
@@ -2714,11 +2883,12 @@ func TestPostExecutionPayloadEnvelopeGossipsPersistenceFailureBeforeReturningErr
 	body, err := json.Marshal(envelope)
 	require.NoError(t, err)
 	recorder := httptest.NewRecorder()
-	handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().Publish(
+	handler.gossipManager.(*gossip_mock.MockGossip).EXPECT().PublishToForkDigest(
+		gomock.Any(),
 		gomock.Any(),
 		gossip.TopicNameExecutionPayload,
 		gomock.Any(),
-	).DoAndReturn(func(context.Context, string, []byte) error {
+	).DoAndReturn(func(context.Context, common.Bytes4, string, []byte) error {
 		require.Empty(t, recorder.Body.String())
 		return nil
 	})
@@ -2853,8 +3023,50 @@ func TestPostPtcDutiesDoesNotCapValidatorCount(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestPostPtcDutiesCountsTrailingBytesAgainstLimit(t *testing.T) {
+	_, _, _, _, headState, handler, _, syncedData, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	handler.beaconChainCfg.GloasForkEpoch = 0
+	previousHeadForkEpoch := headState.BeaconConfig().GloasForkEpoch
+	t.Cleanup(func() { headState.BeaconConfig().GloasForkEpoch = previousHeadForkEpoch })
+	headState.BeaconConfig().GloasForkEpoch = 0
+	headState.SetVersion(clparams.GloasVersion)
+	publishPtcDutiesHead(t, syncedData, headState, common.Hash{})
+	postBody := func(body string) error {
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/duties/ptc/5", strings.NewReader(body))
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("epoch", "5")
+		request = request.WithContext(context.WithValue(request.Context(), chi.RouteCtxKey, rctx))
+		_, err := handler.PostEthV1ValidatorDutiesPtc(httptest.NewRecorder(), request)
+		return err
+	}
+	post := func(size int) error {
+		const value = `["1"]`
+		return postBody(value + strings.Repeat(" ", size-len(value)))
+	}
+
+	require.NoError(t, post(maxEpbsJSONSize))
+
+	err := post(maxEpbsJSONSize + 1)
+	var endpointErr *beaconhttp.EndpointError
+	require.ErrorAs(t, err, &endpointErr)
+	require.Equal(t, http.StatusBadRequest, endpointErr.Code)
+	require.ErrorContains(t, err, "request body too large")
+
+	err = postBody(`["1"] x`)
+	require.ErrorAs(t, err, &endpointErr)
+	require.Equal(t, http.StatusBadRequest, endpointErr.Code)
+	require.ErrorContains(t, err, "after top-level value")
+}
+
+func scheduleForksThroughGloas(cfg *clparams.BeaconChainConfig) {
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, 0, 0
+	cfg.InitializeForkSchedule()
+}
+
 func TestPostExecutionPayloadBidAcceptsSSZ(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	scheduleForksThroughGloas(handler.beaconChainCfg)
 	bid := &cltypes.SignedExecutionPayloadBid{
 		Message: newTestExecutionPayloadBid(12, 3, 1000),
 	}
@@ -2873,6 +3085,7 @@ func TestPostExecutionPayloadBidAcceptsSSZ(t *testing.T) {
 
 func TestPostExecutionPayloadBidCanonicalPluralRequiresVersionButSingularAliasDoesNot(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	scheduleForksThroughGloas(handler.beaconChainCfg)
 	bid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(12, 3, 1000)}
 	body, err := json.Marshal(bid)
 	require.NoError(t, err)
@@ -2942,6 +3155,7 @@ func TestPostExecutionPayloadBidsRejectsTrailingJSON(t *testing.T) {
 
 func TestPostExecutionPayloadBidRejectsIgnoredBid(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	scheduleForksThroughGloas(handler.beaconChainCfg)
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -2967,6 +3181,7 @@ func TestPostExecutionPayloadBidRejectsIgnoredBid(t *testing.T) {
 
 func TestPostExecutionPayloadBidRejectsHardIgnore(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	scheduleForksThroughGloas(handler.beaconChainCfg)
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -3087,12 +3302,23 @@ func TestPostExecutionPayloadBidRejectsMalformedContentType(t *testing.T) {
 
 func setupExecutionPayloadBidTest(t *testing.T, ctrl *gomock.Controller) (*ApiHandler, *forkchoice_mock.ForkChoiceStorageMock, *cltypes.Eth1Block) {
 	t.Helper()
+	return setupExecutionPayloadBidTestAt(t, ctrl, clparams.GloasVersion)
+}
+
+func setupExecutionPayloadBidTestAt(t *testing.T, ctrl *gomock.Controller, version clparams.StateVersion) (*ApiHandler, *forkchoice_mock.ForkChoiceStorageMock, *cltypes.Eth1Block) {
+	t.Helper()
 	_, _, _, _, postState, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
 	handler.beaconChainCfg.FuluForkEpoch = 0
 	handler.beaconChainCfg.GloasForkEpoch = 0
+	if version >= clparams.HezeVersion {
+		handler.beaconChainCfg.HezeForkEpoch = 0
+	}
 	handler.beaconChainCfg.InitializeForkSchedule()
 	require.NoError(t, postState.UpgradeToFulu())
 	require.NoError(t, postState.UpgradeToGloas())
+	if version >= clparams.HezeVersion {
+		require.NoError(t, postState.UpgradeToHeze())
+	}
 	postState.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: 1})
 	for range 4 {
 		postState.GetBuilders().Append(&cltypes.Builder{
@@ -3130,7 +3356,7 @@ func setupExecutionPayloadBidTest(t *testing.T, ctrl *gomock.Controller) (*ApiHa
 	require.NoError(t, err)
 	forkchoiceStore.HeadVal = baseRoot
 	forkchoiceStore.HeadPayloadStatusVal = cltypes.PayloadStatusEmpty
-	payload := cltypes.NewEth1Block(clparams.GloasVersion, handler.beaconChainCfg)
+	payload := cltypes.NewEth1Block(version, handler.beaconChainCfg)
 	payload.ParentHash = parentBid.ParentBlockHash
 	payload.BlockHash = common.HexToHash("0x1234")
 	payload.SlotNumber = slot
@@ -3140,6 +3366,29 @@ func setupExecutionPayloadBidTest(t *testing.T, ctrl *gomock.Controller) (*ApiHa
 	payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
 	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(handler.beaconChainCfg.MaxWithdrawalsPerPayload), 44)
 	return handler, forkchoiceStore, payload
+}
+
+func TestGetValidatorExecutionPayloadBidLabelsTheSlotFork(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	handler, _, payload := setupExecutionPayloadBidTestAt(t, ctrl, clparams.HezeVersion)
+	engine := execution_client.NewMockExecutionEngine(ctrl)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return([]byte{1}, nil).AnyTimes()
+	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, gomock.Any()).
+		DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
+			built := *payload
+			return &built, &engine_types.BlobsBundle{}, nil, big.NewInt(2_000_000_000), nil
+		}).AnyTimes()
+	handler.engine = engine
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		fmt.Sprintf("/eth/v1/validator/execution_payload_bids/%d/3", payload.SlotNumber), http.NoBody)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Equal(t, "heze", recorder.Header().Get("Eth-Consensus-Version"))
+	require.Contains(t, recorder.Body.String(), `"version":"heze"`)
 }
 
 func TestGetValidatorExecutionPayloadBidBuildsUnsignedBidWithoutGossip(t *testing.T) {
@@ -4364,7 +4613,7 @@ func TestPostValidatorProposerPreferencesCapsJSONCardinality(t *testing.T) {
 		{name: "maximum plus one", count: maxProposerPreferencesRequestItems + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body := "[" + strings.TrimSuffix(strings.Repeat("null,", tc.count), ",") + "]"
+			body := "[" + strings.TrimSuffix(strings.Repeat("{},", tc.count), ",") + "]"
 			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/proposer_preferences", strings.NewReader(body))
 			request.Header.Set("Content-Type", "application/json")
 			request.Header.Set("Eth-Consensus-Version", "gloas")
@@ -4468,6 +4717,44 @@ func TestGetValidatorExecutionPayloadEnvelopeByBlockRoot(t *testing.T) {
 	}
 }
 
+func TestGetValidatorExecutionPayloadEnvelopeByBlockRootVersion(t *testing.T) {
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	handler.beaconChainCfg.GloasForkEpoch = 0
+	handler.beaconChainCfg.AltairForkEpoch = 0
+	handler.beaconChainCfg.BellatrixForkEpoch = 0
+	handler.beaconChainCfg.CapellaForkEpoch = 0
+	handler.beaconChainCfg.DenebForkEpoch = 0
+	handler.beaconChainCfg.ElectraForkEpoch = 0
+	handler.beaconChainCfg.FuluForkEpoch = 0
+	handler.beaconChainCfg.HezeForkEpoch = 2
+	slotsPerEpoch := handler.beaconChainCfg.SlotsPerEpoch
+	for _, tt := range []struct {
+		slot uint64
+		want string
+	}{
+		{slot: slotsPerEpoch, want: "gloas"},
+		{slot: 2 * slotsPerEpoch, want: "heze"},
+	} {
+		t.Run(tt.want, func(t *testing.T) {
+			clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+			clock.EXPECT().GetCurrentSlot().Return(tt.slot).AnyTimes()
+			handler.ethClock = clock
+			root := common.HexToHash("0x1234")
+			fcu.HeadVal = root
+			envelope := cltypes.NewExecutionPayloadEnvelope(handler.beaconChainCfg)
+			envelope.BeaconBlockRoot = root
+			handler.selfBuildEnvelopes.Add(selfBuildEnvelopeKey{Slot: tt.slot, BeaconBlockRoot: root}, envelope)
+
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+				fmt.Sprintf("/eth/v1/validator/execution_payload_envelopes/%d/%s", tt.slot, root), http.NoBody)
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			require.Equal(t, tt.want, recorder.Header().Get("Eth-Consensus-Version"))
+		})
+	}
+}
+
 func newTestExecutionPayloadBid(slot, builderIndex, value uint64) *cltypes.ExecutionPayloadBid {
 	return &cltypes.ExecutionPayloadBid{
 		ParentBlockHash:    common.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111"),
@@ -4485,32 +4772,11 @@ func newTestExecutionPayloadBid(slot, builderIndex, value uint64) *cltypes.Execu
 }
 
 func TestPostPtcDutiesNextEpochWhileHeadIsInPreviousEpoch(t *testing.T) {
-	_, _, _, _, headState, handler, _, syncedData, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	previousStateForkEpoch := headState.BeaconConfig().GloasForkEpoch
-	t.Cleanup(func() { headState.BeaconConfig().GloasForkEpoch = previousStateForkEpoch })
-	handler.beaconChainCfg.GloasForkEpoch = 0
-	headState.BeaconConfig().GloasForkEpoch = 0
-	headState.SetVersion(clparams.GloasVersion)
-	slotsPerEpoch := handler.beaconChainCfg.SlotsPerEpoch
-	headEpoch := state.Epoch(headState)
-	require.NoError(t, headState.SetSlot((headEpoch+1)*slotsPerEpoch-1))
-	// The epoch transition drops the effective balance of the even validators to zero, so they leave the PTC.
-	for i := 0; i < headState.ValidatorLength(); i += 2 {
-		require.NoError(t, headState.SetValidatorBalance(i, 0))
-	}
-	require.NoError(t, headState.InitializePtcWindow())
-	publishPtcDutiesHead(t, syncedData, headState, common.Hash{0x51})
-
-	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	clock.EXPECT().GetCurrentEpoch().Return(headEpoch + 1).AnyTimes()
-	handler.ethClock = clock
-
-	requestedEpoch := headEpoch + 2
-	advanced, err := headState.Copy()
-	require.NoError(t, err)
-	require.NoError(t, transition.DefaultMachine.ProcessSlots(advanced, (headEpoch+1)*slotsPerEpoch))
+	fixture := newPtcNextEpochFixture(t)
+	slotsPerEpoch := fixture.handler.beaconChainCfg.SlotsPerEpoch
+	advanced := advancedCopy(t, fixture.head, fixture.headEpoch+1)
 	want := map[[2]uint64]struct{}{}
-	for slot := requestedEpoch * slotsPerEpoch; slot < (requestedEpoch+1)*slotsPerEpoch; slot++ {
+	for slot := fixture.requested * slotsPerEpoch; slot < (fixture.requested+1)*slotsPerEpoch; slot++ {
 		ptc, err := advanced.GetPTC(slot)
 		require.NoError(t, err)
 		for _, idx := range ptc {
@@ -4518,28 +4784,10 @@ func TestPostPtcDutiesNextEpochWhileHeadIsInPreviousEpoch(t *testing.T) {
 		}
 	}
 	require.NotEmpty(t, want)
-	indices := make([]string, 0, headState.ValidatorLength())
-	for i := range headState.ValidatorLength() {
-		indices = append(indices, fmt.Sprintf(`"%d"`, i))
-	}
 
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
-		fmt.Sprintf("/eth/v1/validator/duties/ptc/%d", requestedEpoch), strings.NewReader("["+strings.Join(indices, ",")+"]"))
-	recorder := httptest.NewRecorder()
-	handler.mux.ServeHTTP(recorder, request)
-
-	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-	var response struct {
-		DependentRoot common.Hash       `json:"dependent_root"`
-		Data          []ptcDutyResponse `json:"data"`
-	}
-	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
-	require.Equal(t, common.Hash{0x51}, response.DependentRoot)
-	got := map[[2]uint64]struct{}{}
-	for _, duty := range response.Data {
-		got[[2]uint64{duty.ValidatorIndex, duty.Slot}] = struct{}{}
-	}
-	require.Equal(t, want, got)
+	got := fixture.post(t)
+	require.Equal(t, fixture.headRoot, got.DependentRoot)
+	require.Equal(t, want, ptcDutySet(got.Data))
 }
 
 func TestPostPtcDutiesUnavailableWhileHeadLagsMoreThanOneEpoch(t *testing.T) {
@@ -4804,4 +5052,377 @@ func validTestExecutionPayloadEnvelopeBody(t *testing.T, cfg *clparams.BeaconCha
 	body, err := json.Marshal(validTestSignedExecutionPayloadEnvelope(cfg))
 	require.NoError(t, err)
 	return body
+}
+
+func TestPostExecutionPayloadBidPublishesOnTheBidSlotFork(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 0, 1
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	hezeDigest := common.Bytes4{0x48}
+	clock.EXPECT().ComputeForkDigest(uint64(1)).Return(hezeDigest, nil)
+	handler := &ApiHandler{beaconChainCfg: &cfg, ethClock: clock, logger: log.Root()}
+
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), hezeDigest, gossip.TopicNameExecutionPayloadBid, gomock.Any()).Return(nil)
+	handler.gossipManager = gossipManager
+	handler.sentinel = &nonNilSentinelClient{}
+
+	bid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(cfg.SlotsPerEpoch, 3, 1000)}
+	body, err := json.Marshal(bid)
+	require.NoError(t, err)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_bid", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+
+	handler.postEthV1BeaconExecutionPayloadBidLegacy(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+}
+
+func TestPostExecutionPayloadBidTakesTheForkFromTheHeader(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 1, 2
+	handler := &ApiHandler{beaconChainCfg: &cfg}
+	fuluBid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(1, 3, 1000)}
+	gloasBid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(cfg.SlotsPerEpoch, 3, 1000)}
+	hezeBid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(2*cfg.SlotsPerEpoch, 3, 1000)}
+	hezeBid.Message.BlobKzgCommitments.Append(&cltypes.KZGCommitment{})
+
+	for name, tc := range map[string]struct {
+		bid      *cltypes.SignedExecutionPayloadBid
+		ssz      bool
+		legacy   bool
+		header   string
+		wantCode int
+		wantErr  string
+	}{
+		"LegacyFuluSlotSSZ":           {bid: fuluBid, ssz: true, legacy: true, wantCode: http.StatusBadRequest, wantErr: "not available before Gloas"},
+		"LegacyHezeSSZWithoutHeader":  {bid: hezeBid, ssz: true, legacy: true, wantCode: http.StatusOK},
+		"LegacyGloasSSZWithoutHeader": {bid: gloasBid, ssz: true, legacy: true, wantCode: http.StatusOK},
+		"LegacyHezeJSONWithoutHeader": {bid: hezeBid, legacy: true, wantCode: http.StatusOK},
+		"FuluSlotWithGloasHeader":     {bid: fuluBid, header: "gloas", wantCode: http.StatusBadRequest},
+		"LegacyFuluSlotWithoutHeader": {bid: fuluBid, legacy: true, wantCode: http.StatusBadRequest},
+		"HezeSSZWithHezeHeader":       {bid: hezeBid, ssz: true, header: "heze", wantCode: http.StatusOK},
+		"HezeJSONWithHezeHeader":      {bid: hezeBid, header: "heze", wantCode: http.StatusOK},
+		"HezeSSZWithGloasHeader":      {bid: hezeBid, ssz: true, header: "gloas", wantCode: http.StatusBadRequest},
+		"HezeJSONWithGloasHeader":     {bid: hezeBid, header: "gloas", wantCode: http.StatusBadRequest},
+		"GloasJSONWithGloasHeader":    {bid: gloasBid, header: "gloas", wantCode: http.StatusOK},
+		"GloasSSZWithHezeHeader":      {bid: gloasBid, ssz: true, header: "heze", wantCode: http.StatusBadRequest},
+		"FuluHeader":                  {bid: gloasBid, header: "fulu", wantCode: http.StatusBadRequest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var body []byte
+			var err error
+			contentType := "application/json"
+			if tc.ssz {
+				body, err = tc.bid.EncodeSSZ(nil)
+				contentType = "application/octet-stream"
+			} else {
+				body, err = json.Marshal(tc.bid)
+			}
+			require.NoError(t, err)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_bids", bytes.NewReader(body))
+			request.Header.Set("Content-Type", contentType)
+			if tc.header != "" {
+				request.Header.Set("Eth-Consensus-Version", tc.header)
+			}
+			recorder := httptest.NewRecorder()
+
+			if tc.legacy {
+				handler.postEthV1BeaconExecutionPayloadBidLegacy(recorder, request)
+			} else {
+				handler.PostEthV1BeaconExecutionPayloadBid(recorder, request)
+			}
+
+			require.Equal(t, tc.wantCode, recorder.Code, recorder.Body.String())
+			if tc.wantErr != "" {
+				require.Contains(t, recorder.Body.String(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestDecodeExecutionPayloadEnvelopeRequestUsesTheRequestVersion(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 0, 0
+	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, &cfg)
+	handler := &ApiHandler{beaconChainCfg: &cfg, ethClock: clock, logger: log.Root()}
+
+	build := func(version clparams.StateVersion) *cltypes.SignedExecutionPayloadEnvelope {
+		message := cltypes.NewExecutionPayloadEnvelopeWithVersion(&cfg, version)
+		message.Payload.Extra = solid.NewExtraData()
+		message.Payload.Transactions = solid.NewProgressiveTransactionsSSZ()
+		message.Payload.Withdrawals = solid.NewStaticProgressiveListSSZWithDecodeLimit[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
+		if version >= clparams.HezeVersion {
+			request := &solid.ValidatorPQRegistrationRequest{SourceAddress: common.Address{1}}
+			request.PQData[0] = 2
+			message.ExecutionRequests.ValidatorPQRegistrations.Append(request)
+		}
+		return &cltypes.SignedExecutionPayloadEnvelope{Message: message}
+	}
+
+	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion} {
+		for _, contentType := range []string{"application/json", "application/octet-stream"} {
+			for _, blobData := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/blobs=%t", version, contentType, blobData), func(t *testing.T) {
+					want := build(version)
+					var payload interface{ EncodeSSZ([]byte) ([]byte, error) } = want
+					if blobData {
+						contents := newSignedExecutionPayloadEnvelopeContentsForDecoding(&cfg, 0, version)
+						contents.SignedExecutionPayloadEnvelope = want
+						payload = contents
+					}
+					body := encodeEnvelope(t, contentType, payload)
+
+					got, _, err := handler.decodeExecutionPayloadEnvelopeRequest(contentType, body, blobData, version)
+					require.NoError(t, err)
+
+					require.Equal(t, version, got.Message.ExecutionRequests.Version())
+					wantRoot, err := want.Message.ExecutionRequests.HashSSZ()
+					require.NoError(t, err)
+					gotRoot, err := got.Message.ExecutionRequests.HashSSZ()
+					require.NoError(t, err)
+					require.Equal(t, wantRoot, gotRoot)
+				})
+			}
+		}
+	}
+
+	t.Run("legacy without header uses the current slot fork", func(t *testing.T) {
+		require.Equal(t, clparams.HezeVersion, handler.unversionedEnvelopeVersion("application/json", nil))
+	})
+}
+
+func newFirstHezeEpochHandler(t *testing.T) *ApiHandler {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 0, 1
+	handler.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-10*cfg.SlotsPerEpoch*cfg.SecondsPerSlot, common.Hash{}, cfg)
+	return handler
+}
+
+func envelopeAtSlot(cfg *clparams.BeaconChainConfig, version clparams.StateVersion, slot uint64) *cltypes.SignedExecutionPayloadEnvelope {
+	message := cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, version)
+	message.Payload.Extra = solid.NewExtraData()
+	message.Payload.Transactions = solid.NewProgressiveTransactionsSSZ()
+	message.Payload.Withdrawals = solid.NewStaticProgressiveListSSZWithDecodeLimit[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
+	message.Payload.SlotNumber = slot
+	message.BeaconBlockRoot = common.Hash{3}
+	return &cltypes.SignedExecutionPayloadEnvelope{Message: message}
+}
+
+func encodeEnvelope(t *testing.T, contentType string, envelope interface{ EncodeSSZ([]byte) ([]byte, error) }) []byte {
+	t.Helper()
+	var body []byte
+	var err error
+	if contentType == "application/json" {
+		body, err = json.Marshal(envelope)
+	} else {
+		body, err = envelope.EncodeSSZ(nil)
+	}
+	require.NoError(t, err)
+	return body
+}
+
+func TestLegacyEnvelopeRequestUsesTheForkOfItsSlot(t *testing.T) {
+	handler := newFirstHezeEpochHandler(t)
+	cfg := handler.beaconChainCfg
+	lastGloasSlot := cfg.SlotsPerEpoch - 1
+
+	for _, tc := range []struct {
+		name     string
+		envelope *cltypes.SignedExecutionPayloadEnvelope
+		want     clparams.StateVersion
+	}{
+		{"last Gloas slot", envelopeAtSlot(cfg, clparams.GloasVersion, lastGloasSlot), clparams.GloasVersion},
+		{"Heze slot", envelopeAtSlot(cfg, clparams.HezeVersion, lastGloasSlot+1), clparams.HezeVersion},
+	} {
+		for _, contentType := range []string{"application/json", "application/octet-stream"} {
+			t.Run(tc.name+" "+contentType, func(t *testing.T) {
+				body := encodeEnvelope(t, contentType, tc.envelope)
+
+				version := handler.unversionedEnvelopeVersion(contentType, body)
+				require.Equal(t, tc.want, version)
+				got, _, err := handler.decodeExecutionPayloadEnvelopeRequest(contentType, body, false, version)
+				require.NoError(t, err)
+				require.Equal(t, tc.envelope.Message.BeaconBlockRoot, got.Message.BeaconBlockRoot)
+			})
+		}
+	}
+}
+
+func TestLegacyEnvelopeRequestFallsBackToTheClockWhenTheSlotIsUnreadable(t *testing.T) {
+	handler := newFirstHezeEpochHandler(t)
+	cfg := handler.beaconChainCfg
+	ssz := encodeEnvelope(t, "application/octet-stream", envelopeAtSlot(cfg, clparams.GloasVersion, 1))
+	hugeOffset := bytes.Clone(ssz)
+	binary.LittleEndian.PutUint32(hugeOffset[:4], math.MaxUint32)
+	hugePayloadOffset := bytes.Clone(ssz)
+	binary.LittleEndian.PutUint32(hugePayloadOffset[binary.LittleEndian.Uint32(ssz[:4]):], math.MaxUint32)
+
+	for name, body := range map[string][]byte{
+		"empty":               nil,
+		"truncated offsets":   ssz[:3],
+		"truncated payload":   ssz[:len(ssz)/2],
+		"huge message offset": hugeOffset,
+		"huge payload offset": hugePayloadOffset,
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, clparams.HezeVersion, handler.unversionedEnvelopeVersion("application/octet-stream", body))
+		})
+	}
+	for name, body := range map[string][]byte{
+		"empty":    nil,
+		"not json": []byte("{"),
+		"no slot":  []byte(`{"message":{"payload":{}}}`),
+		"bad slot": []byte(`{"message":{"payload":{"slot_number":"x"}}}`),
+		"negative": []byte(`{"message":{"payload":{"slot_number":"-1"}}}`),
+	} {
+		t.Run("json "+name, func(t *testing.T) {
+			require.Equal(t, clparams.HezeVersion, handler.unversionedEnvelopeVersion("application/json", body))
+		})
+	}
+}
+
+func TestLegacyEnvelopeRequestForAnUnknownGloasBlockGetsPastDecoding(t *testing.T) {
+	handler := newFirstHezeEpochHandler(t)
+	cfg := handler.beaconChainCfg
+	body := encodeEnvelope(t, "application/octet-stream", envelopeAtSlot(cfg, clparams.GloasVersion, cfg.SlotsPerEpoch-1))
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelope", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/octet-stream")
+	recorder := httptest.NewRecorder()
+
+	handler.postEthV1BeaconExecutionPayloadEnvelopeLegacy(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+}
+
+func TestLegacyEnvelopeRequestRejectsOversizedBody(t *testing.T) {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	body := make([]byte, maxExecutionPayloadEnvelopeRequestSize+1)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelope", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/octet-stream")
+
+	recorder := httptest.NewRecorder()
+	handler.postEthV1BeaconExecutionPayloadEnvelopeLegacy(recorder, request)
+	require.Equal(t, http.StatusBadRequest, recorder.Code)
+	require.Contains(t, recorder.Body.String(), "request body too large")
+}
+
+func TestPostExecutionPayloadEnvelopePublishesOnTheEnvelopeSlotFork(t *testing.T) {
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	lastGloasSlot := cfg.SlotsPerEpoch - 1
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	gloasDigest := common.Bytes4{0x47}
+	clock.EXPECT().ComputeForkDigest(uint64(0)).Return(gloasDigest, nil).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(cfg.SlotsPerEpoch).AnyTimes()
+	handler.ethClock = clock
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gloasDigest, gossip.TopicNameExecutionPayload, gomock.Any()).Return(nil)
+	handler.gossipManager = gossipManager
+	handler.sentinel = &nonNilSentinelClient{}
+	root := common.Hash{1}
+	fcu.Blocks[root] = &cltypes.SignedBeaconBlock{Block: &cltypes.BeaconBlock{Slot: lastGloasSlot, Body: cltypes.NewBeaconBody(cfg, clparams.GloasVersion)}}
+	envelope := validTestSignedExecutionPayloadEnvelope(cfg)
+	envelope.Message.BeaconBlockRoot = root
+	envelope.Message.Payload.SlotNumber = lastGloasSlot
+	body, err := json.Marshal(envelope)
+	require.NoError(t, err)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelope", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Eth-Consensus-Version", "gloas")
+	request.Header.Set("Eth-Blob-Data-Included", "false")
+	recorder := httptest.NewRecorder()
+
+	handler.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+}
+
+func TestPostExecutionPayloadEnvelopeDecodesTheRequestFork(t *testing.T) {
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 0, 1
+	handler.ethClock = eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
+	gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameExecutionPayload, gomock.Any()).Return(nil).AnyTimes()
+	handler.gossipManager = gossipManager
+	handler.sentinel = &nonNilSentinelClient{}
+
+	for _, tc := range []struct {
+		name      string
+		blockSlot uint64
+		header    string
+	}{
+		{"no header uses the block fork", cfg.SlotsPerEpoch, ""},
+		{"header wins over the block fork", cfg.SlotsPerEpoch - 1, "heze"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := common.Hash{byte(tc.blockSlot)}
+			fcu.Blocks[root] = &cltypes.SignedBeaconBlock{Block: &cltypes.BeaconBlock{Slot: tc.blockSlot, Body: cltypes.NewBeaconBody(cfg, clparams.GloasVersion)}}
+			message := cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.HezeVersion)
+			message.Payload = validTestSignedExecutionPayloadEnvelope(cfg).Message.Payload
+			message.Payload.SlotNumber = tc.blockSlot
+			message.BeaconBlockRoot = root
+			message.ExecutionRequests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{})
+			body, err := (&cltypes.SignedExecutionPayloadEnvelope{Message: message}).EncodeSSZ(nil)
+			require.NoError(t, err)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelope", bytes.NewReader(body))
+			request.Header.Set("Content-Type", "application/octet-stream")
+			if tc.header != "" {
+				request.Header.Set("Eth-Consensus-Version", tc.header)
+			}
+			recorder := httptest.NewRecorder()
+
+			handler.postEthV1BeaconExecutionPayloadEnvelopeLegacy(recorder, request)
+
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		})
+	}
+}
+
+type readFailsBody struct{ t *testing.T }
+
+func (b readFailsBody) Read([]byte) (int, error) {
+	b.t.Error("request body was read")
+	return 0, io.EOF
+}
+
+func TestPostExecutionPayloadEnvelopeChecksHeadersBeforeReadingBody(t *testing.T) {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	for _, tc := range []struct {
+		name    string
+		target  string
+		headers map[string]string
+		want    string
+	}{
+		{"missing blob data header", "/eth/v1/beacon/execution_payload_envelopes", nil, "Eth-Blob-Data-Included header is required"},
+		{"invalid blob data header", "/eth/v1/beacon/execution_payload_envelopes", map[string]string{"Eth-Blob-Data-Included": "maybe"}, "invalid Eth-Blob-Data-Included"},
+		{"invalid broadcast validation", "/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=bogus", map[string]string{"Eth-Blob-Data-Included": "false"}, "broadcast_validation"},
+		{"invalid version header", "/eth/v1/beacon/execution_payload_envelopes", map[string]string{"Eth-Blob-Data-Included": "false", "Eth-Consensus-Version": "bogus"}, "invalid Eth-Consensus-Version"},
+		{"version header before Gloas", "/eth/v1/beacon/execution_payload_envelopes", map[string]string{"Eth-Consensus-Version": "fulu"}, "predates Gloas"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.target, readFailsBody{t})
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Eth-Consensus-Version", "gloas")
+			for k, v := range tc.headers {
+				request.Header.Set(k, v)
+			}
+			recorder := httptest.NewRecorder()
+
+			handler.PostEthV1BeaconExecutionPayloadEnvelope(recorder, request)
+
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			require.Contains(t, recorder.Body.String(), tc.want)
+		})
+	}
 }

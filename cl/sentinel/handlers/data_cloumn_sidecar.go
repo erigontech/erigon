@@ -12,6 +12,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -34,6 +35,18 @@ func (c *ConsensusHandlers) renewColumnWriteDeadline(s network.Stream, start tim
 	return s.SetWriteDeadline(deadline)
 }
 
+// columnsByRangeRequestMaxSize is the SSZ size of a request for every column: start slot, count, the offset of
+// the column list and the column indices.
+func columnsByRangeRequestMaxSize(cfg *clparams.BeaconChainConfig) uint64 {
+	return 8 + 8 + 4 + 8*cfg.NumberOfColumns
+}
+
+// columnsByRootRequestMaxSize is the SSZ size of MAX_REQUEST_BLOCKS_DENEB identifiers that each ask for every
+// column: per identifier its list offset, the block root, the offset of the column list and the column indices.
+func columnsByRootRequestMaxSize(cfg *clparams.BeaconChainConfig) uint64 {
+	return cfg.MaxRequestBlocksDeneb * (4 + length.Hash + 4 + 8*cfg.NumberOfColumns)
+}
+
 func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) error {
 	start := c.now()
 	requestCtx, cancel := context.WithTimeout(c.ctx, StreamDeadline)
@@ -43,7 +56,7 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 	// Use current epoch's version for decoding (supports Fulu and GLOAS)
 	version := c.beaconConfig.GetCurrentStateVersion(curEpoch)
 	req := &cltypes.ColumnSidecarsByRangeRequest{}
-	if err := ssz_snappy.DecodeAndReadNoForkDigest(s, req, version); err != nil {
+	if err := ssz_snappy.DecodeAndReadNoForkDigestMax(s, req, version, columnsByRangeRequestMaxSize(c.beaconConfig)); err != nil {
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 	if curEpoch < c.beaconConfig.FuluForkEpoch {
@@ -189,7 +202,7 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 	// Use current epoch's version for decoding (supports Fulu and GLOAS)
 	version := c.beaconConfig.GetCurrentStateVersion(curEpoch)
 	req := solid.NewDynamicListSSZ[*cltypes.DataColumnsByRootIdentifier](int(c.beaconConfig.MaxRequestBlocksDeneb))
-	if err := ssz_snappy.DecodeAndReadNoForkDigest(s, req, version); err != nil {
+	if err := ssz_snappy.DecodeAndReadNoForkDigestMax(s, req, version, columnsByRootRequestMaxSize(c.beaconConfig)); err != nil {
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 	if req.Len() > int(c.beaconConfig.MaxRequestBlocksDeneb) {

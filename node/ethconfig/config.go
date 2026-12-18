@@ -35,13 +35,14 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/execution/builder/buildercfg"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/p2p/p2pcfg"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash/ethashcfg"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc/gasprice/gaspricecfg"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 	"github.com/erigontech/erigon/txnprovider/shutter/shuttercfg"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
@@ -80,15 +81,15 @@ var LightClientGPO = gaspricecfg.Config{
 // Defaults contains default settings for use on the Ethereum main net.
 var Defaults = Config{
 	Sync: Sync{
-		ExecWorkerCount:            dbg.Exec3Workers, // only half of CPU, other half will spend for snapshots build/merge/prune
-		BodyCacheLimit:             256 * 1024 * 1024,
-		BodyDownloadTimeoutSeconds: 2,
+		ExecWorkerCount: dbg.Exec3Workers, // only half of CPU, other half will spend for snapshots build/merge/prune
+		BodyCacheLimit:  256 * 1024 * 1024,
 		// LoopBlockLimit:             100_000,
 		ParallelStateFlushing:    true,
 		ChaosMonkey:              false,
 		AlwaysGenerateChangesets: !dbg.BatchCommitments,
 		MaxReorgDepth:            dbg.MaxReorgDepth,
 		PersistReceiptsCacheV2:   true,
+		BlockDownload:            p2pcfg.DefaultBlockDownload,
 	},
 	Ethash: ethashcfg.Config{
 		CachesInMem:      2,
@@ -100,7 +101,7 @@ var Defaults = Config{
 	NetworkID:   1,
 	Prune:       prune.DefaultMode,
 	TxPool:      txpoolcfg.DefaultConfig,
-	RPCGasCap:   50000000,
+	RPCGasCap:   rpccfg.DefaultGasCap,
 	GPO:         FullNodeGPO,
 	RPCTxFeeCap: 1, // 1 ether
 	Snapshot: BlocksFreezing{
@@ -110,7 +111,6 @@ var Defaults = Config{
 	},
 	FcuTimeout:         1 * time.Second,
 	FcuBackgroundPrune: true,
-	ExperimentalBAL:    false,
 	WarmupKzgCtxOnInit: true,
 }
 
@@ -210,7 +210,6 @@ type Config struct {
 	BadBlockHash common.Hash // hash of the block marked as bad
 
 	Snapshot     BlocksFreezing
-	Downloader   *downloadercfg.Cfg
 	CaplinConfig clparams.CaplinConfig
 
 	Dirs datadir.Dirs
@@ -245,8 +244,6 @@ type Config struct {
 	RPCTxFeeCap float64 `toml:",omitempty"`
 
 	StateStream bool
-
-	ExperimentalBAL bool
 
 	// Ethstats service
 	Ethstats string
@@ -303,11 +300,10 @@ type Sync struct {
 	ExecWorkerCount  int
 	ReconWorkerCount int
 
-	BodyCacheLimit             datasize.ByteSize
-	BodyDownloadTimeoutSeconds int // TODO: change to duration
-	BreakAfterStage            string
-	LoopBlockLimit             uint
-	ParallelStateFlushing      bool
+	BodyCacheLimit        datasize.ByteSize
+	BreakAfterStage       string
+	LoopBlockLimit        uint
+	ParallelStateFlushing bool
 
 	ChaosMonkey              bool
 	AlwaysGenerateChangesets bool
@@ -317,6 +313,8 @@ type Sync struct {
 	SnapshotDownloadToBlock  uint64 // exclusive [0,toBlock)
 
 	SlowBlockThreshold *time.Duration
+
+	BlockDownload p2pcfg.BlockDownload
 
 	// ExecutionPathReporter, when set, is told how each executed block runs.
 	ExecutionPathReporter func(BlockExecutionPath) `toml:"-"`

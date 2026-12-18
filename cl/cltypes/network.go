@@ -61,9 +61,13 @@ func (m *Metadata) EncodingSizeSSZ() (ret int) {
 	return
 }
 
+// DecodeSSZ accepts the 16, 17 and 25 byte encodings of MetaData v1, v2 and v3.
 func (m *Metadata) DecodeSSZ(buf []byte, _ int) error {
-	if len(buf) < 16 {
+	switch {
+	case len(buf) < 16, len(buf) > 17 && len(buf) < 25:
 		return ssz.ErrLowBufferSize
+	case len(buf) > 25:
+		return ssz.ErrTrailingBytes
 	}
 	m.SeqNumber = ssz.UnmarshalUint64SSZ(buf)
 	copy(m.Attnets[:], buf[8:])

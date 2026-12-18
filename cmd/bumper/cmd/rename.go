@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -105,6 +106,14 @@ func renameFiles(domains []string, exts []string, dirs datadir2.Dirs) ([]string,
 				name: uint16(d),
 				ext:  ".vi",
 			}] = statecfg.Schema.GetDomainCfg(d).GetVersions().Hist.AccessorVI.Current
+			renameVerMap[fileSmallMapping{
+				name: uint16(d),
+				ext:  ".ef",
+			}] = statecfg.Schema.GetDomainCfg(d).GetVersions().II.DataEF.Current
+			renameVerMap[fileSmallMapping{
+				name: uint16(d),
+				ext:  ".efi",
+			}] = statecfg.Schema.GetDomainCfg(d).GetVersions().II.AccessorEFI.Current
 		} else {
 			ii, _ := kv.String2InvertedIdx(dString)
 			renameVerMap[fileSmallMapping{
@@ -160,6 +169,12 @@ func renameFiles(domains []string, exts []string, dirs datadir2.Dirs) ([]string,
 		}]
 		if !f.Version.Eq(newVer) {
 			newFileName := version.ReplaceVersion(path, f.Version, newVer)
+			// Lstat also finds a dangling symlink, which os.Rename would replace.
+			if _, err := os.Lstat(newFileName); err == nil {
+				return fmt.Errorf("failed to rename %s to %s: %w", path, newFileName, fs.ErrExist)
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
 			if err := os.Rename(path, newFileName); err != nil {
 				return fmt.Errorf("failed to rename %s: %w", path, err)
 			}

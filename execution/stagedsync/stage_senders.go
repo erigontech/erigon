@@ -154,17 +154,17 @@ func SpawnRecoverSendersStage(cfg SendersCfg, s *StageState, u Unwinder, tx kv.R
 
 	if bad != nil {
 		logger.Error(fmt.Sprintf("[%s] Error recovering senders for block %d %x): %v", logPrefix, bad.number, bad.hash, bad.err))
+		recoveryErr := bad.err
+		unwindReason := OperationalErr(recoveryErr)
+		if errors.Is(recoveryErr, rules.ErrInvalidBlock) {
+			recoveryErr = &RejectedBlockError{Number: bad.number, Hash: bad.hash, Err: recoveryErr}
+			unwindReason = BadBlock(bad.hash, recoveryErr)
+		}
 		if cfg.badBlockHalt {
-			return bad.err
+			return recoveryErr
 		}
 		if to > s.BlockNumber {
-			unwindReason := OperationalErr(bad.err)
-			if errors.Is(bad.err, rules.ErrInvalidBlock) {
-				unwindReason = BadBlock(bad.hash, bad.err)
-			}
-			if err := u.UnwindTo(bad.number-1, unwindReason, tx); err != nil {
-				return err
-			}
+			return u.UnwindTo(bad.number-1, unwindReason, tx)
 		}
 		return nil
 	}
@@ -180,7 +180,7 @@ func SpawnRecoverSendersStage(cfg SendersCfg, s *StageState, u Unwinder, tx kv.R
 	if err := s.Update(tx, to); err != nil {
 		return err
 	}
-	log.Debug(fmt.Sprintf("[%s] Recovery done", logPrefix), "from", startFrom, "to", to, "blocks", to-startFrom+1, "took", time.Since(recoveryStart))
+	logger.Log(execLogLvl(s.SyncMode() == stages.ModeForkValidation, log.LvlDebug), fmt.Sprintf("[%s] Recovery done", logPrefix), "from", startFrom, "to", to, "blocks", to-startFrom+1, "took", time.Since(recoveryStart))
 	return nil
 }
 

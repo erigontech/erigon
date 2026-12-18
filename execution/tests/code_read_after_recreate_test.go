@@ -86,7 +86,7 @@ func TestCodeReadAfterRecreateOverDestructCredit(t *testing.T) {
 				{to: slowFactory},
 				{to: reader},
 			})
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				code, err := st.GetCode(accounts.InternAddress(x))
 				require.NoError(t, err)
 				require.Equal(t, runtime, code)
@@ -155,7 +155,7 @@ func TestCodeReadAfterRecreateOverCallRevival(t *testing.T) {
 				{to: slowFactory},
 				{to: reader},
 			})
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				code, err := st.GetCode(accounts.InternAddress(x))
 				require.NoError(t, err)
 				require.Equal(t, runtime, code)
@@ -226,7 +226,7 @@ func TestCodeHashReadAfterRecreate(t *testing.T) {
 				{to: slowFactory},
 				{to: reader},
 			})
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				code, err := st.GetCode(accounts.InternAddress(x))
 				require.NoError(t, err)
 				require.Equal(t, runtime, code)

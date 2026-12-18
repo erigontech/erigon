@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -646,7 +647,8 @@ func TestBackwardBeaconDownloaderBansInvalidEnvelopePeerAndRecovers(t *testing.T
 					require.Equal(t, uint64(1), downloader.Processed())
 					require.Equal(t, block.Block.ParentRoot, downloader.expectedRoot)
 				}
-				require.Equal(t, []string{"invalid-envelope-peer"}, sentinel.banned)
+				// An excess chunk is also banned by the request itself; a ban is idempotent.
+				require.Equal(t, []string{"invalid-envelope-peer"}, slices.Compact(sentinel.banned))
 				require.Equal(t, 1, validations)
 				require.Zero(t, downloader.consecutiveEnvelopeFailures)
 			})
@@ -817,7 +819,7 @@ func TestAcceptEnvelopeResponsesRejectsInvalidCandidateBeforeProgress(t *testing
 	banPeer := func(pid string) { banned = append(banned, pid) }
 
 	acceptEnvelopeResponsesWithValidator([]*cltypes.SignedExecutionPayloadEnvelope{invalid}, nil, requested, received, validate, "invalid-peer", banPeer)
-	require.Equal(t, [][32]byte{root}, filterReceived([][32]byte{root}, received))
+	require.Equal(t, [][32]byte{root}, FilterReceived([][32]byte{root}, received))
 	require.Equal(t, []string{"invalid-peer"}, banned)
 
 	acceptEnvelopeResponsesWithValidator([]*cltypes.SignedExecutionPayloadEnvelope{valid}, nil, requested, received, validate, "valid-peer", banPeer)

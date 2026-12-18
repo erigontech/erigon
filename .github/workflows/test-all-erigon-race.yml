@@ -84,11 +84,19 @@ jobs:
           ramdisk: true
           cache-namespace: test-all-erigon-race
 
+      - name: Cache ssz_specs tarball
+        if: matrix.test-group == 'consensus'
+        uses: actions/cache@v6
+        with:
+          path: test-fixtures-cache/ssz_specs.tar.gz
+          key: test-fixtures-ssz-${{ runner.os }}-${{ hashFiles('test-fixtures.json') }}
+          restore-keys: |
+            test-fixtures-ssz-${{ runner.os }}-
+
       - name: Run ${{ matrix.test-group }} tests on ${{ matrix.os }} (${{ matrix.commitment_mode }} commitment)
         env:
           SKIP_FLAKY_TESTS: 'true'
           CGO_CFLAGS: -D__BLST_PORTABLE__
-          ERIGON_COMMITMENT_PARALLEL: ${{ matrix.commitment_mode == 'parallel' && 'true' || 'false' }}
           ERIGON_COMMITMENT_V3: ${{ matrix.commitment_mode == 'v3' && 'true' || 'false' }}
           TEST_GROUP: ${{ matrix.test-group }}
         run: make test-group TEST_GROUP="$TEST_GROUP" GO_FLAGS="-race -timeout=60m"

@@ -28,8 +28,8 @@ func (x *callFrame) MarshalFastJSONTo(s *jsonstream.Stream) error {
 func (x *callFrame) writeJSONFields(s *jsonstream.Stream) error {
 	ethjson.Data(s, "from", x.From[:])
 	ethjson.Quantity(s, "gas", x.Gas)
-	if x.StateGas != 0 {
-		ethjson.Quantity(s, "stateGasReservoir", x.StateGas)
+	if x.StateGas != nil {
+		ethjson.Quantity(s, "stateGasReservoir", *x.StateGas)
 	}
 	ethjson.Quantity(s, "gasUsed", x.GasUsed)
 	if x.RegularGasUsed != nil {

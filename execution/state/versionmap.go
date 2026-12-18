@@ -270,7 +270,7 @@ type VersionMap struct {
 	s atomic.Pointer[xsync.Map[accounts.Address, *AddressEntry]]
 	// nonEmpty latches before the first entry is taken: nothing removes entries.
 	nonEmpty atomic.Bool
-	HasBAL   bool // When true, all significant writes are pre-populated from BAL
+	HasBAL   bool // A non-empty block access list is available for seeding.
 	bal      types.BlockAccessList
 	// derivedRemovals holds the account and tx of each removal that SeedEmptyRemovals derives from
 	// bal and the pre-block state, where it seeds a deleted balance. Seeding writes it before
@@ -556,9 +556,7 @@ func (vm *VersionMap) StorageKeys(addr accounts.Address) []accounts.StorageKey {
 	return keys
 }
 
-// WriteChanges pre-populates the version map from a BAL (EIP-7928), routing each
-// per-path change through the typed Write primitive so the value type is enforced at
-// compile time.
+// WriteChanges seeds the version map with values carried in the block access list.
 func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 	for i := range changes {
 		accountChanges := &changes[i]
@@ -622,8 +620,8 @@ func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 			seed(e.Nonce, int(nonceChange.Index)-1)
 		}
 		for _, codeChange := range accountChanges.CodeChanges {
-			// Seed the whole code trio together: a CodePath cell without its
-			// CodeHashPath/CodeSizePath siblings lets a reader see code but no code hash.
+			// Readers look up bytecode, hash and size independently.
+			// Seed all three at the same version so the reads agree.
 			code := accounts.NewCode(codeChange.Bytecode)
 			v := Version{TxIndex: int(codeChange.Index) - 1}
 			vm.WriteCode(addr, v, code, true)
@@ -1433,7 +1431,7 @@ func (vm *VersionMap) destructKeptBalance(addr accounts.Address, destructTxIndex
 	return ok && (!res.resolved() || res.ValStatus() != ValueDeleted && !bal.IsZero())
 }
 
-// netAbsentDestruct reports whether a lower tx left addr net-absent via create+self-destruct with no revival above it, so a base read of it is not stale (see IsNetAbsent).
+// netAbsentDestruct reports whether a lower tx left addr net-absent via self-destruct with no revival above it (see IsNetAbsent).
 func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool {
 	destructed, sdRR, ok := vm.ReadSelfDestruct(addr, txIndex)
 	if !ok || !destructed || (!sdRR.resolved() && sdRR.Status() != MVReadResultDependency) {
@@ -1449,13 +1447,13 @@ func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool
 			return false
 		}
 	}
-	// EIP-8246: a self-destruct may preserve a non-zero balance/nonce, keeping the account
+	// EIP-8246: a self-destruct may preserve a non-zero balance, keeping the account
 	// alive as balance-only. That preserve is written in the destruct tx itself, so the
 	// strictly-above revival checks miss it — the account is not net-absent.
 	if bal, _, ok := vm.ReadBalance(addr, txIndex); ok && !bal.IsZero() {
 		return false
 	}
-	if nonce, _, ok := vm.ReadNonce(addr, txIndex); ok && nonce != 0 {
+	if nonce, rr, ok := vm.ReadNonce(addr, txIndex); ok && nonce != 0 && rr.DepIdx() >= destructTxIndex {
 		return false
 	}
 	return true
@@ -1463,10 +1461,12 @@ func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool
 
 // flushCell keeps the cell's incarnation when a re-execution flushes an equal value at
 // the same txIndex, so readers bound to it stay valid. A reincarnated account always
-// re-versions: across a removal an equal value does not mean an unchanged state.
+// re-versions: across a removal an equal value does not mean an unchanged state. A balance
+// with another status is written as a changed value too, as a deleted balance reads as a
+// removed account.
 func flushCell[T any](vm *VersionMap, e *AddressEntry, cells *btree.Map[int, *WriteCell[T]], addr accounts.Address, path AccountPath, vw *VersionedWrite[T], flag statusFlag, eq func(a, b T) bool, destructed bool) *btree.Map[int, *WriteCell[T]] {
 	if !destructed && cells != nil {
-		if ci, ok := cells.Get(vw.Version.TxIndex); ok && eq(ci.Value, vw.Val) {
+		if ci, ok := cells.Get(vw.Version.TxIndex); ok && eq(ci.Value, vw.Val) && (path != BalancePath || ci.valStatus == vw.valStatus) {
 			ci.setFlagUnlessDone(flag)
 			ci.valStatus = vw.valStatus
 			ci.accSource = AccountFromBase
@@ -1991,8 +1991,9 @@ func (vm *VersionMap) DropWrite(addr accounts.Address, path AccountPath, key acc
 	vm.Delete(addr, path, key, v.TxIndex, false)
 }
 
-// resetToSeed puts the value the access list seeds for addr's path at v.TxIndex, or the deleted balance
-// of a removal that seeding derives there, back into the cell there, and reports whether there is one.
+// resetToSeed restores the BAL value for this path and transaction index and
+// reports whether it found one. This includes balances marked deleted by
+// account removals inferred from the BAL.
 func (vm *VersionMap) resetToSeed(addr accounts.Address, path AccountPath, key accounts.StorageKey, v Version) bool {
 	ac := vm.balAccount(addr)
 	e := vm.load(addr)
@@ -2070,9 +2071,8 @@ func resetCell[T any](vm *VersionMap, cells *btree.Map[int, *WriteCell[T]], v Ve
 	c.setState(inc, FlagDone)
 }
 
-// resetBalance is resetCell for a balance seeded with status. Readers take a deleted balance as a
-// removed account, so the status counts as a change too: a flush of an equal value keeps the cell
-// Done but rewrites its status.
+// resetBalance is resetCell for a balance seeded with status. As in flushCell, a changed status
+// counts as a change.
 func resetBalance(vm *VersionMap, cells *btree.Map[int, *WriteCell[uint256.Int]], v Version, seed uint256.Int, status valueStatus, stamped *bool) {
 	if cells == nil {
 		return
@@ -2103,6 +2103,8 @@ func (v VersionValidity) String() string {
 		return "invalid"
 	case VersionTooEarly:
 		return "too early"
+	case VersionStale:
+		return "stale"
 	default:
 		return "unknown"
 	}
@@ -2112,6 +2114,9 @@ const (
 	VersionValid VersionValidity = iota
 	VersionInvalid
 	VersionTooEarly
+	// VersionStale is an invalid read that does not stop ValidateReadSet. Only a checkVersion that
+	// collects every stale writer returns it; an unresolved Estimate is stale only for such a callback.
+	VersionStale
 )
 
 func wipedByDestruct(path AccountPath) bool {
@@ -2166,7 +2171,7 @@ func eqAccount(a, b *accounts.Account) bool {
 // validateReadImpl is the recursive validation core. Cross-validate probes pass
 // recursive=true: a synthetic probe carries no recorded value of its own and must not
 // invalidate on a bare Done entry.
-func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path AccountPath, key accounts.StorageKey, source ReadSource, version Version,
+func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path AccountPath, key accounts.StorageKey, source ReadSource, version Version, fromRecord bool,
 	rr ReadResult,
 	checkVersion func(readVersion, writeVersion Version) VersionValidity,
 	traceInvalid bool, tracePrefix string, recursive bool,
@@ -2223,7 +2228,7 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 			// destruct cross-checks so a concurrent lower-tx create or SELFDESTRUCT invalidates it.
 			if valid == VersionValid && path == AddressPath && rr.Version().TxIndex == originIndex {
 				valid = vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, StorageRead,
-					version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+					version, false, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
 				if valid == VersionValid {
 					if _, incRR, ok := vm.ReadIncarnation(addr, txIndex); ok && incRR.resolved() {
 						valid = VersionInvalid
@@ -2281,14 +2286,15 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 		}
 	case MVReadResultDependency:
 		valid = VersionInvalid
+		if version != rr.Version() && checkVersion(version, rr.Version()) == VersionStale {
+			valid = VersionStale
+		}
 	case MVReadResultNone:
 		switch {
-		case source == MapRead && !recursive &&
-			(path == BalancePath || path == NoncePath || path == IncarnationPath || path == CodeHashPath):
-			// A sub-field read with no dedicated cell is recorded folded onto AddressPath,
-			// so validate it against AddressPath at that version.
+		case source == MapRead && fromRecord:
+			// The field still has no cell, so the read depends on the record that served it.
 			valid = vm.validateReadImpl(txIndex, addr, AddressPath, accounts.StorageKey{}, source,
-				version, vm.ReadStatus(addr, AddressPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+				version, false, vm.ReadStatus(addr, AddressPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
 		case source != StorageRead:
 			valid = VersionInvalid
 		default:
@@ -2296,20 +2302,19 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 				path != SelfDestructPath && !vm.netAbsentDestruct(addr, txIndex) {
 				// Cross-validate any account-property read against AddressPath and
 				// SelfDestructPath: a prior tx may have created or self-destructed the account.
-				// Skipped for a net-absent create+self-destruct (the account was absent both
-				// at base and after, so the base read is not stale — invalidating it livelocked).
+				// Skipped for a net-absent destruct: invalidating the base read livelocked.
 				if path != AddressPath {
 					if valid = vm.validateReadImpl(txIndex, addr, AddressPath, accounts.StorageKey{}, source,
-						version, vm.ReadStatus(addr, AddressPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true); valid == VersionValid {
+						version, false, vm.ReadStatus(addr, AddressPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true); valid == VersionValid {
 						valid = vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, source,
-							version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+							version, false, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
 					} else {
 						vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, source,
-							version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+							version, false, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
 					}
 				} else {
 					valid = vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, source,
-						version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+						version, false, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
 
 					// A prior tx re-creating this account makes a nil AddressPath read stale;
 					// IncarnationPath is the specific signal (written only by CreateAccount and
@@ -2358,18 +2363,24 @@ func (vm *VersionMap) ValidateVersion(txIdx int, lastIO *VersionedIO, checkVersi
 	return vm.ValidateReadSet(txIdx, lastIO.ReadSet(txIdx), checkVersion, traceInvalid, tracePrefix)
 }
 
-// validateBalanceAtDestruct rejects a stale balance read at a destruct's version. A non-zero balance
-// read at a destruct's version came from the balance cell. A re-run can move that cell to a new
-// incarnation while the seeded destruct keeps its version.
-func (vm *VersionMap) validateBalanceAtDestruct(addr accounts.Address, tr VersionedRead[uint256.Int], txIdx int) VersionValidity {
-	if tr.Val.IsZero() {
+// validateBalanceAtDestruct rejects a stale balance read at a destruct's version. A read that is not
+// the destruct's wipe came from the balance cell, also a zero one: a run at the seed's incarnation
+// can write a live zero there. A re-run can move that cell to a new incarnation while the seeded
+// destruct keeps its version.
+func (vm *VersionMap) validateBalanceAtDestruct(addr accounts.Address, tr VersionedRead[uint256.Int], txIdx int, checkVersion func(readVersion, writeVersion Version) VersionValidity) VersionValidity {
+	// A read of the block's base state is not at a destruct's version.
+	if tr.wiped || tr.Version.TxIndex == originIndex || tr.Version.TxIndex == UnknownDep {
 		return VersionValid
 	}
 	if e := vm.load(addr); e == nil || !e.destructed.Load() {
 		return VersionValid
 	}
 	if rr := vm.ReadStatus(addr, BalancePath, accounts.NilKey, txIdx); rr.DepIdx() == tr.Version.TxIndex && rr.Incarnation() != tr.Version.Incarnation {
-		return VersionInvalid
+		valid := checkVersion(tr.Version, rr.Version())
+		if rr.Status() == MVReadResultDependency && valid != VersionStale {
+			return VersionInvalid
+		}
+		return valid
 	}
 	return VersionValid
 }
@@ -2421,8 +2432,13 @@ func (vm *VersionMap) validateAccountAtSeed(addr accounts.Address, tr VersionedR
 // read-set in parallel, before the exec loop commits.
 func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(readVersion, writeVersion Version) VersionValidity, traceInvalid bool, tracePrefix string) (valid VersionValidity) {
 	valid = VersionValid
-	// ok latches valid and stops the scan on the first invalid result.
-	ok := func(v VersionValidity) bool { valid = v; return v == VersionValid }
+	// ok keeps the last non-valid result and stops the scan unless that result is only stale.
+	ok := func(v VersionValidity) bool {
+		if v != VersionValid {
+			valid = v
+		}
+		return v == VersionValid || v == VersionStale
+	}
 	// validatePath validates any non-storage path on the plain ReadStatus result:
 	// validation never compares the recorded value, so version + status is the
 	// authoritative basis for every path except storage, which needs the wipe-aware
@@ -2431,7 +2447,7 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 		if (hdr.Version.TxIndex == originIndex || hdr.Source == StorageRead && hdr.Version == UnknownVersion) && vm.hasNoCells(addr, path) {
 			return VersionValid
 		}
-		return vm.validateReadImpl(txIdx, addr, path, accounts.NilKey, hdr.Source, hdr.Version,
+		return vm.validateReadImpl(txIdx, addr, path, accounts.NilKey, hdr.Source, hdr.Version, hdr.fromRecord,
 			vm.ReadStatus(addr, path, accounts.NilKey, txIdx), checkVersion, traceInvalid, tracePrefix, false)
 	}
 
@@ -2444,7 +2460,7 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 		}
 	}
 	for a, tr := range rs.balance {
-		if vm.HasBAL && !ok(vm.validateBalanceAtDestruct(a, tr, txIdx)) {
+		if vm.HasBAL && !ok(vm.validateBalanceAtDestruct(a, tr, txIdx, checkVersion)) {
 			return
 		}
 		if !ok(validatePath(a, BalancePath, tr.ReadHeader)) {
@@ -2478,7 +2494,7 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 			if wipe == wipeCreate && rr.resolved() && tr.Version.TxIndex == originIndex && tr.Val.IsZero() {
 				continue
 			}
-			if !ok(vm.validateReadImpl(txIdx, a, StoragePath, k, tr.Source, tr.Version, rr, checkVersion, traceInvalid, tracePrefix, false)) {
+			if !ok(vm.validateReadImpl(txIdx, a, StoragePath, k, tr.Source, tr.Version, false, rr, checkVersion, traceInvalid, tracePrefix, false)) {
 				return
 			}
 		}
@@ -2629,6 +2645,11 @@ type Version struct {
 }
 
 var UnknownVersion = Version{TxIndex: UnknownDep, Incarnation: -1}
+
+// BlockStartTxNum is the global transaction number of this block's initialization task (index -1).
+func (v Version) BlockStartTxNum() uint64 {
+	return v.TxNum - uint64(v.TxIndex+1)
+}
 
 func (v Version) blockAccessIndex() uint32 {
 	return uint32(v.TxIndex + 1)

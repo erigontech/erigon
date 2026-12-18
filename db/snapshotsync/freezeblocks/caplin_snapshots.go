@@ -234,7 +234,10 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 		if i%20_000 == 0 {
 			logger.Log(lvl, "Dumping beacon blocks", "progress", i)
 		}
-		if dump == nil {
+		if len(dump) == 0 && blockRoot != (common.Hash{}) {
+			return fmt.Errorf("canonical block %x at slot %d has no body", blockRoot, i)
+		}
+		if len(dump) == 0 {
 			skippedInARow++
 		} else {
 			prevBlockRoot = blockRoot
@@ -531,17 +534,21 @@ func (s *CaplinSnapshots) ReadFrozenBeaconBlockBodyForIntegrity(slot uint64) (*c
 }
 
 func (s *CaplinSnapshots) ReadHeader(slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
+	view := s.View()
+	defer view.Close()
+	sn, ok := view.BeaconBlocksSegment(slot)
+	if !ok {
+		return nil, 0, common.Hash{}, nil
+	}
+	return s.readHeader(sn, slot, tx)
+}
+
+func (s *CaplinSnapshots) readHeader(sn *snapshotsync.VisibleSegment, slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			panic(fmt.Sprintf("ReadHeader(%d), %s, %s\n", slot, rec, dbg.Stack()))
 		}
 	}()
-
-	sn, ok, closeSegment := s.ViewSingleFile(snaptype.BeaconBlocks, slot)
-	defer closeSegment()
-	if !ok {
-		return nil, 0, common.Hash{}, nil
-	}
 
 	buf, err := sn.Get(slot)
 	if err != nil {

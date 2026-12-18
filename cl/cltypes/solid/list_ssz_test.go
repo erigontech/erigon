@@ -133,7 +133,7 @@ func TestProgressiveListSSZDecodeEnforcesLimit(t *testing.T) {
 	}{
 		{
 			name: "static",
-			list: NewStaticProgressiveListSSZ[Validator](1, validatorSize),
+			list: NewStaticProgressiveListSSZ[Validator](1, ValidatorSize),
 		},
 		{
 			name: "dynamic",
@@ -143,7 +143,7 @@ func TestProgressiveListSSZDecodeEnforcesLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var source *ListSSZ[Validator]
 			if tc.list.static {
-				source = NewStaticListSSZ[Validator](tc.list.limit+1, validatorSize)
+				source = NewStaticListSSZ[Validator](tc.list.limit+1, ValidatorSize)
 			} else {
 				source = NewDynamicListSSZ[Validator](tc.list.limit + 1)
 			}

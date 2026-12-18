@@ -41,10 +41,11 @@ type OpContext interface {
 	CallInput() []byte
 	Code() []byte
 	CodeHash() accounts.CodeHash
+	RefundBeforeOpcode() uint64
 }
 
-// IntraBlockState gives tracers access to the whole state.
-type IntraBlockState interface {
+// TransactionState gives tracers access to the whole state.
+type TransactionState interface {
 	GetBalance(accounts.Address) (uint256.Int, error)
 	GetNonce(accounts.Address) (uint64, error)
 	GetCode(accounts.Address) ([]byte, error)
@@ -62,9 +63,9 @@ type VMContext struct {
 	Time        uint64
 	Random      *common.Hash
 	// Effective txn gas price
-	GasPrice        uint256.Int
-	ChainConfig     *chain.Config
-	IntraBlockState IntraBlockState
+	GasPrice         uint256.Int
+	ChainConfig      *chain.Config
+	TransactionState TransactionState
 
 	// Rules is the resolved rule set the EVM ran under. Tracers classify
 	// precompiles from it rather than rebuilding one, so a chain whose forks or
@@ -149,6 +150,11 @@ type (
 	// BlockEndHook is called after executing a block.
 	BlockEndHook = func(err error)
 
+	// BlockAccessListHook is called after a block is executed with the block access
+	// list built from its execution. It lets a caller observe the BAL on any fork
+	// (the consensus BAL path runs only once Amsterdam is active), without a build flag.
+	BlockAccessListHook = func(blockNum uint64, bal types.BlockAccessList)
+
 	// GenesisBlockHook is called when the genesis block is being processed.
 	GenesisBlockHook = func(genesis *types.Block, alloc types.GenesisAlloc)
 
@@ -171,6 +177,15 @@ type (
 	/*
 		- State events -
 	*/
+
+	// AccountAccessHook reports an account access by a precompile
+	// before its gas charge. The charge can fail, so handlers must leave the
+	// account unread and its warmth unchanged in execution state.
+	AccountAccessHook = func(addr accounts.Address)
+
+	// AccountReadHook runs before a precompile reads the account,
+	// after the access charge succeeds.
+	AccountReadHook = func(addr accounts.Address)
 
 	// BalanceChangeHook is called when the balance of an account changes.
 	BalanceChangeHook = func(addr accounts.Address, prev, new uint256.Int, reason BalanceChangeReason)
@@ -214,11 +229,14 @@ type Hooks struct {
 	OnBlockchainInit    BlockchainInitHook
 	OnBlockStart        BlockStartHook
 	OnBlockEnd          BlockEndHook
+	OnBlockAccessList   BlockAccessListHook
 	OnGenesisBlock      GenesisBlockHook
 	OnSystemCallStart   OnSystemCallStartHook
 	OnSystemCallStartV2 OnSystemCallStartHookV2
 	OnSystemCallEnd     OnSystemCallEndHook
 	// State events
+	OnAccountAccess AccountAccessHook
+	OnAccountRead   AccountReadHook
 	OnBalanceChange BalanceChangeHook
 	OnNonceChange   NonceChangeHook
 	OnNonceChangeV2 NonceChangeHookV2
@@ -439,9 +457,9 @@ const (
 	GasChangeCallPrecompiledContract GasChangeReason = 12
 	// GasChangeCallStorageColdAccess is the amount of gas that will be charged for a cold storage access as controlled by EIP2929 rules.
 	GasChangeCallStorageColdAccess GasChangeReason = 13
-	// GasChangeCallFailedExecution is the burning of the remaining gas when the execution failed without a revert.
+	// GasChangeCallFailedExecution burns the remaining execution gas on an exceptional halt or a rejected proof.
 	GasChangeCallFailedExecution GasChangeReason = 14
-	// GasChangeDelegatedDesignation is the amount of gas that will be charged for resolution of delegated designation.
+	// GasChangeDelegatedDesignation records the gas charged to access the delegate.
 	GasChangeDelegatedDesignation GasChangeReason = 15
 	// GasChangeCallStateGasReturned is EIP-8037 state gas moving out of the reservoir back into gas_left, after a
 	// child frame refilled a slot this frame had spilled gas_left to allocate. This value is always positive. It is
@@ -459,6 +477,10 @@ const (
 	GasChangeRefundAccountCreation GasChangeReason = 21
 	// gas charged to reach the transaction calldata floor.
 	GasChangeTxDataFloor GasChangeReason = 22
+	// GasChangeCallFrameEntry is gas charged on entry to a transaction frame before its code runs.
+	GasChangeCallFrameEntry GasChangeReason = 23
+	// GasChangeCallProof charges the rest of a successful proof frame's execution budget.
+	GasChangeCallProof GasChangeReason = 24
 
 	// GasChangeIgnored is a special value that can be used to indicate that the gas change should be ignored as
 	// it will be "manually" tracked by a direct emit of the gas change event.
@@ -506,7 +528,7 @@ type CodeChangeReason byte
 const (
 	CodeChangeUnspecified CodeChangeReason = 0
 
-	// CodeChangeContractCreation is when a new contract is deployed via CREATE/CREATE2 operations.
+	// CodeChangeContractCreation records code deposited from the initcode's return data.
 	CodeChangeContractCreation CodeChangeReason = 1
 
 	// CodeChangeGenesis is when contract code is set during blockchain genesis or initial setup.
@@ -524,6 +546,10 @@ const (
 	// CodeChangeRevert is emitted when the code is reverted back to a previous value due to call failure.
 	// It is only emitted when the tracer has opted in to use the journaling wrapper (WrapWithJournal).
 	CodeChangeRevert CodeChangeReason = 6
+
+	// CodeChangeSelfDelegation records the ECDSA-disabled delegation indicator
+	// installed by SETSELFDELEGATE or EIP-8141's default setDelegate call.
+	CodeChangeSelfDelegation CodeChangeReason = 7
 )
 
 // OpcodeMask is the set of opcodes a tracer asks to see, one bit per opcode so the
@@ -548,3 +574,16 @@ func (m *OpcodeMask) wants(op byte) bool {
 
 // WantsOpcode reports whether the hooks ask to see op.
 func (h *Hooks) WantsOpcode(op byte) bool { return h.OnOpcodeMask.wants(op) }
+
+// WantsAnyOpcode reports whether the hooks ask to see any op in m.
+func (h *Hooks) WantsAnyOpcode(m *OpcodeMask) bool {
+	if h.OnOpcodeMask == nil {
+		return true
+	}
+	for i, w := range h.OnOpcodeMask.words {
+		if w&m.words[i] != 0 {
+			return true
+		}
+	}
+	return false
+}

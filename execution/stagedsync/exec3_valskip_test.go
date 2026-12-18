@@ -84,13 +84,13 @@ func newArrivalExecutor(t *testing.T) (*blockExecutor, *exec.TxResult) {
 	io := state.NewVersionedIO(arrivalReader + 2)
 	io.RecordReads(state.Version{TxIndex: arrivalReader}, rs)
 	be := &blockExecutor{
-		versionMap: vm,
+		blockState: &state.BlockState{VersionMap: vm},
 		blockIO:    io,
-		tasks:      []*execTask{{Task: &exec.TxTask{TxIndex: -1}, index: 0}},
+		tasks:      []*exec.TxTask{{BlockContext: &exec.BlockContext{}, TxIndex: -1, Index: 0}},
 	}
-	tv := &taskVersion{execTask: &execTask{index: arrivalReader + 1}, version: state.Version{TxIndex: arrivalReader}}
+	tv := &exec.TxTask{BlockContext: &exec.BlockContext{}, Index: arrivalReader + 1, TxIndex: arrivalReader}
 	res := &exec.TxResult{TxIn: rs}
-	valid, _, _ := be.selfLoopEvaluate(tv, res)
+	valid, _, _, _ := be.selfLoopEvaluate(tv, res)
 	require.True(t, valid)
 	require.NotZero(t, res.ValStamp, "the worker stamps before validating")
 	return be, res
@@ -110,7 +110,7 @@ func TestArrivalValidSkipsOnlyWhenNoLowerWrite(t *testing.T) {
 	require.True(t, be.arrivalValid(arrivalReader, res.ValStamp))
 	require.Equal(t, 1, be.cntValidationSkip)
 
-	writeBalanceBelowReader(be.versionMap)
+	writeBalanceBelowReader(be.blockState.VersionMap)
 	require.False(t, be.arrivalValid(arrivalReader, res.ValStamp),
 		"a lower write after the stamp forces re-validation, which sees the stale read")
 	require.Equal(t, 1, be.cntValidationSkip)
@@ -119,7 +119,7 @@ func TestArrivalValidSkipsOnlyWhenNoLowerWrite(t *testing.T) {
 func TestArrivalValidOracleIgnoresLowerWriteAfterSkip(t *testing.T) {
 	armAssert(t)
 	be, res := newArrivalExecutor(t)
-	be.oracleHook = func() { writeBalanceBelowReader(be.versionMap) }
+	be.oracleHook = func() { writeBalanceBelowReader(be.blockState.VersionMap) }
 	require.NotPanics(t, func() { require.True(t, be.arrivalValid(arrivalReader, res.ValStamp)) },
 		"a lower write landing after the skip decision is finalize's to catch, not the oracle's")
 }
@@ -139,7 +139,7 @@ func TestDeliveredStampedResultSkipsArrivalValidation(t *testing.T) {
 func TestArrivalValidOraclePanicsOnStaleSkip(t *testing.T) {
 	armAssert(t)
 	be, _ := newArrivalExecutor(t)
-	writeBalanceBelowReader(be.versionMap)
-	require.Panics(t, func() { be.arrivalValid(arrivalReader, be.versionMap.WriteSeq()) },
+	writeBalanceBelowReader(be.blockState.VersionMap)
+	require.Panics(t, func() { be.arrivalValid(arrivalReader, be.blockState.VersionMap.WriteSeq()) },
 		"a stamp that misses a lower write must not commit a stale read under ERIGON_ASSERT")
 }

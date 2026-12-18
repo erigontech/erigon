@@ -19,6 +19,7 @@ package stagedsync_test
 import (
 	"crypto/ecdsa"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 func TestSenders(t *testing.T) {
@@ -379,6 +381,10 @@ func TestSendersUnwindsToTheBlockBeforeABadSignature(t *testing.T) {
 	require.Equal(t, uint64(3), u.point)
 	require.NotNil(t, u.reason.Block)
 	require.Equal(t, hashes[3], *u.reason.Block)
+	var rejected *stagedsync.RejectedBlockError
+	require.ErrorAs(t, u.reason.ErrBadBlock, &rejected)
+	require.Equal(t, uint64(4), rejected.Number)
+	require.Equal(t, hashes[3], rejected.Hash)
 }
 
 func TestSendersBatchUsesEachBlocksSigner(t *testing.T) {
@@ -517,8 +523,44 @@ func recoverSendersOfBlock(t *testing.T, m *execmoduletester.ExecModuleTester, b
 	}()
 	select {
 	case err := <-done:
-		require.Error(t, err)
+		var rejected *stagedsync.RejectedBlockError
+		require.ErrorAs(t, err, &rejected)
+		require.Equal(t, header.Number.Uint64(), rejected.Number)
+		require.Equal(t, hash, rejected.Hash)
 	case <-time.After(10 * time.Second):
 		t.Fatal("senders stage hung after a sender recovery error")
+	}
+}
+
+func TestSendersRecoveryDoneIsTraceDuringForkValidation(t *testing.T) {
+	for _, tc := range []struct {
+		mode stages.Mode
+		want log.Lvl
+	}{{stages.ModeForkValidation, log.LvlTrace}, {stages.ModeApplyingBlocks, log.LvlDebug}} {
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			m := execmoduletester.New(t)
+			tx, err := m.DB.BeginRw(m.Ctx)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			writeSignedBlock(t, tx, &types.Header{Number: *common.Num1}, key)
+			records := make(chan *log.Record, 64)
+			logger := log.New()
+			logger.SetHandler(log.ChannelHandler(records))
+			stageSync := stagedsync.New(ethconfig.Defaults.Sync, []*stagedsync.Stage{{ID: stages.Senders}}, nil, nil, logger, tc.mode)
+
+			cfg := stagedsync.StageSendersCfg(chain.TestChainBerlinConfig, false, t.TempDir(), m.BlockReader, exec.NewBlockReadAheader())
+			require.NoError(t, stagedsync.SpawnRecoverSendersStage(cfg, &stagedsync.StageState{State: stageSync, ID: stages.Senders}, nil, tx, 1, m.Ctx, logger))
+
+			close(records)
+			var lvls []log.Lvl
+			for r := range records {
+				if strings.Contains(r.Msg, "Recovery done") {
+					lvls = append(lvls, r.Lvl)
+				}
+			}
+			require.Equal(t, []log.Lvl{tc.want}, lvls)
+		})
 	}
 }

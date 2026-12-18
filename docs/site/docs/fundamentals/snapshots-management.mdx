@@ -224,7 +224,7 @@ A non-empty `snapshots/backup/domains/` blocks the next conversion, and pre-flig
 
 **Does it stick?** Only if this datadir is set to write plain. The command flips the referencing flag for the duration of the run and puts it back on exit; it never rewrites `snapshots/erigondb.toml` (an existing one is read verbatim and left alone). So on a datadir whose toml carries `references_in_commitment_branches = true`, the next Erigon start reads that `true` again and later merges re-shorten their output — you pay for the conversion and merging gradually undoes it. Check that field before converting.
 
-**Is the node stopped?** It must be, but nothing enforces it. The command opens the chaindata DB read-write and applies migrations; it opens with `Accede(true)` and takes no datadir lock, and `--restore` runs before the DB opens at all.
+**Is the node stopped?** It must be, but nothing enforces it. The command changes only the snapshot files: it does not open the chaindata DB and takes no datadir lock.
 
 **What does it cost?** Every commitment `.kv` file whose encoding does not already match the target on **both** axes is rewritten and its accessors (`.kvi` / `.bt` / `.kvei`) rebuilt — which includes a file that is already plain but carries V2 keys, since the default target is V1. Sizing this by the referenced files alone understates it. Converted output is written into `snapshots/rebuild/domain/` while the originals are still in place, so at peak you need free space for a second copy of the commitment domain — use the `commitment` row of `erigon seg du --datadir <path> -v` to size it. Plain output is larger than the referenced input.
 

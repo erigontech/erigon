@@ -23,16 +23,19 @@ import (
 	"testing/synctest"
 	"time"
 
+	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/engineapi/engine_block_downloader"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/execmodule"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -344,4 +347,155 @@ func TestWaitForResponseDoesNotCallBackAfterCancellation(t *testing.T) {
 		require.True(t, busy)
 		require.Equal(t, 2, calls, "a callback must not start after cancellation")
 	}
+}
+
+func TestMempoolWarmupFlagOff(t *testing.T) {
+	previous := dbg.MempoolWarmup
+	dbg.MempoolWarmup = false
+	t.Cleanup(func() { dbg.MempoolWarmup = previous })
+	module := execmoduletester.New(t)
+	called := make(chan struct{}, 1)
+	module.ExecModule.SetMempoolWarmup(func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+		called <- struct{}{}
+		return nil, nil
+	})
+	applyMempoolWarmupHead(t, module)
+	module.ExecModule.Drain()
+	require.Empty(t, called)
+}
+
+func TestNewPayloadCancelsMempoolWarmup(t *testing.T) {
+	previous := dbg.MempoolWarmup
+	dbg.MempoolWarmup = true
+	t.Cleanup(func() { dbg.MempoolWarmup = previous })
+
+	for _, tc := range []struct {
+		name    string
+		options []execmoduletester.Option
+	}{
+		{name: "synchronous prune"},
+		{name: "background prune", options: []execmoduletester.Option{execmoduletester.WithFcuBackgroundPrune(), execmoduletester.WithParallelStateFlushing(true)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := execmoduletester.New(t, tc.options...)
+			started := make(chan common.Hash, 1)
+			stopped := make(chan struct{})
+			m.ExecModule.SetMempoolWarmup(func(ctx context.Context, hash common.Hash, _, _ uint64, _ int, _ mapset.Set[[32]byte]) (types.Transactions, error) {
+				started <- hash
+				<-ctx.Done()
+				close(stopped)
+				return nil, ctx.Err()
+			})
+			t.Cleanup(m.ExecModule.Drain)
+			head := applyMempoolWarmupHead(t, m)
+			select {
+			case hash := <-started:
+				require.Equal(t, head.Hash(), hash)
+			case <-time.After(time.Second):
+				t.Fatal("committed forkchoice did not start mempool warmup")
+			}
+
+			repeat, err := m.ExecModule.UpdateForkChoice(t.Context(), head.Hash(), common.Hash{}, common.Hash{})
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, repeat.Status)
+			m.ExecModule.WaitIdle(t.Context())
+			select {
+			case <-stopped:
+				t.Fatal("repeated forkchoice stopped the pass on the same head")
+			default:
+			}
+
+			srv := NewEngineServer(m.Log, m.ChainConfig, m.ExecModule, nil, false, false, false, true, nil, nil, 0, 64)
+			payload, err := engine_types.ExecutionPayloadFromBlock(head)
+			require.NoError(t, err)
+			payload.LogsBloom = nil
+			_, err = srv.NewPayloadV2(t.Context(), payload)
+			require.ErrorContains(t, err, "invalid logsBloom")
+			select {
+			case <-stopped:
+			case <-time.After(time.Second):
+				t.Fatal("newPayload did not stop the mempool pass")
+			}
+		})
+	}
+}
+
+func TestHeadChangeWaitsForMempoolWarmup(t *testing.T) {
+	previous := dbg.MempoolWarmup
+	dbg.MempoolWarmup = true
+	t.Cleanup(func() { dbg.MempoolWarmup = previous })
+
+	for _, tc := range []struct {
+		name   string
+		change func(*execmoduletester.ExecModuleTester, *types.Block) error
+	}{
+		{name: "forkchoice", change: func(m *execmoduletester.ExecModuleTester, head *types.Block) error {
+			pack, err := m.GenerateChainFrom(head, 1, nil)
+			if err != nil {
+				return err
+			}
+			if _, err := m.InsertBlocks(t.Context(), pack.Blocks); err != nil {
+				return err
+			}
+			_, err = m.ExecModule.UpdateForkChoice(t.Context(), pack.TopBlock.Hash(), common.Hash{}, common.Hash{})
+			return err
+		}},
+		{name: "set head", change: func(m *execmoduletester.ExecModuleTester, _ *types.Block) error {
+			return m.ExecModule.SetHead(t.Context(), 0)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := execmoduletester.New(t)
+			started := make(chan struct{}, 1)
+			release := make(chan struct{})
+			m.ExecModule.SetMempoolWarmup(func(ctx context.Context, _ common.Hash, _, _ uint64, _ int, _ mapset.Set[[32]byte]) (types.Transactions, error) {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				<-release
+				return nil, ctx.Err()
+			})
+			t.Cleanup(m.ExecModule.Drain)
+			releasePass := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(releasePass)
+			head := applyMempoolWarmupHead(t, m)
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("committed forkchoice did not start mempool warmup")
+			}
+
+			changed := make(chan error, 1)
+			go func() { changed <- tc.change(m, head) }()
+			select {
+			case err := <-changed:
+				t.Fatalf("the head change did not wait for the mempool pass: %v", err)
+			case <-time.After(200 * time.Millisecond):
+			}
+			releasePass()
+			select {
+			case err := <-changed:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("the head change did not finish after the pass returned")
+			}
+		})
+	}
+}
+
+func applyMempoolWarmupHead(t *testing.T, m *execmoduletester.ExecModuleTester) *types.Block {
+	t.Helper()
+	pack, err := m.GenerateChainFrom(m.Genesis, 1, nil)
+	require.NoError(t, err)
+	head := pack.Blocks[0]
+	status, err := m.InsertBlocks(t.Context(), pack.Blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	result, err := m.ExecModule.UpdateForkChoice(t.Context(), head.Hash(), common.Hash{}, common.Hash{})
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+	m.ExecModule.WaitIdle(t.Context())
+	return head
 }

@@ -90,12 +90,12 @@ type (
 )
 
 const (
+	EarliestBlockNumber       = BlockNumber(-6)
 	LatestExecutedBlockNumber = BlockNumber(-5)
 	FinalizedBlockNumber      = BlockNumber(-4)
 	SafeBlockNumber           = BlockNumber(-3)
 	PendingBlockNumber        = BlockNumber(-2)
 	LatestBlockNumber         = BlockNumber(-1)
-	EarliestBlockNumber       = BlockNumber(0)
 )
 
 var (
@@ -158,7 +158,7 @@ func (bn *BlockNumber) UnmarshalJSON(data []byte) error {
 
 func (bn BlockNumber) MarshalText() ([]byte, error) {
 	switch {
-	case bn < LatestExecutedBlockNumber:
+	case bn < EarliestBlockNumber:
 		return nil, fmt.Errorf("invalid block number %d", bn)
 	case bn < 0:
 		return []byte(bn.String()), nil
@@ -300,6 +300,10 @@ func (bnh *BlockNumberOrHash) Number() (BlockNumber, bool) {
 		return *bnh.BlockNumber, true
 	}
 	return BlockNumber(0), false
+}
+
+func (bnh *BlockNumberOrHash) IsPending() bool {
+	return bnh.BlockNumber != nil && *bnh.BlockNumber == PendingBlockNumber
 }
 
 func (bnh *BlockNumberOrHash) Hash() (common.Hash, bool) {

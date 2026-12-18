@@ -433,8 +433,8 @@ func (tx *Tx) LockDBInRam() error {
 	return nil
 }
 
-// DistributeCursors forwards to the underlying mdbx engine. Like DeleteRange, it
-// fails loud on a non-mdbx inner rather than silently degrading (none exists today).
+// DistributeCursors forwards to the underlying mdbx engine.
+// It fails loud on a non-mdbx inner rather than silently degrading (none exists today).
 func (tx *Tx) DistributeCursors(table string, from []byte, n int) ([][]byte, error) {
 	if s, ok := tx.Tx.(kv.DBWithDistributionSupport); ok {
 		return s.DistributeCursors(table, from, n)
@@ -466,15 +466,6 @@ func (tx *RwTx) WarmupDB(force bool) error {
 	return nil
 }
 
-func (tx *RwTx) DeleteRange(table string, from, to []byte) (uint64, error) {
-	if dr, ok := tx.RwTx.(kv.HasDeleteRange); ok {
-		return dr.DeleteRange(table, from, to)
-	}
-	// No non-mdbx temporal backend exists (mdbx's native range-delete is used
-	// above); fail loud rather than carry an unexercised, DupSort-unsafe emulation.
-	return 0, fmt.Errorf("DeleteRange not supported by %T", tx.RwTx)
-}
-
 func (tx *RwTx) LockDBInRam() error {
 	if mdbxTx, ok := tx.RwTx.(*mdbx.MdbxTx); ok {
 		return mdbxTx.LockDBInRam()
@@ -498,9 +489,7 @@ func (tx *Tx) NewMemBatch(ioMetrics any) kv.TemporalMemBatch {
 	return state.NewTemporalMemBatch(tx, tx.db.RwDB, ioMetrics)
 }
 
-// ST1016 is reported here, not on AsyncClone: staticcheck aggregates the
-// finding for the whole RwTx type at one representative method.
-func (tx *RwTx) Apply(ctx context.Context, f func(tx kv.Tx) error) error { //nolint:staticcheck
+func (tx *RwTx) Apply(ctx context.Context, f func(tx kv.Tx) error) error {
 	tx.tx.mu.RLock()
 	applyTx := tx.RwTx
 	tx.tx.mu.RUnlock()
@@ -508,16 +497,6 @@ func (tx *RwTx) Apply(ctx context.Context, f func(tx kv.Tx) error) error { //nol
 		return errors.New("can't apply: transaction closed")
 	}
 	return applyTx.Apply(ctx, f)
-}
-
-func (tx *RwTx) ApplyRW(ctx context.Context, f func(tx kv.RwTx) error) error {
-	tx.tx.mu.RLock()
-	applyTx := tx.RwTx
-	tx.tx.mu.RUnlock()
-	if applyTx == nil {
-		return errors.New("can't apply: transaction closed")
-	}
-	return applyTx.ApplyRw(ctx, f)
 }
 
 func (tx *RwTx) Rollback() {
@@ -531,41 +510,6 @@ func (tx *RwTx) Rollback() {
 	rb := tx.RwTx
 	tx.RwTx = nil
 	rb.Rollback()
-}
-
-type asyncClone struct {
-	RwTx
-}
-
-// this is needed to create a clone that can be passed
-// to external go rooutines - they are intended as slaves
-// so should never commit or rollback the master transaction
-//
-// The receiver stays "rwtx", not "tx" like RwTx's other methods: renaming it
-// would make the embedded tx{} composite literal below ambiguous with the receiver.
-func (rwtx *RwTx) AsyncClone(asyncTx kv.RwTx) *asyncClone {
-	return &asyncClone{
-		RwTx{
-			RwTx: asyncTx,
-			tx: tx{
-				db:      rwtx.db,
-				aggtx:   rwtx.aggtx,
-				blocktx: rwtx.blocktx,
-				ctx:     rwtx.ctx,
-			},
-		},
-	}
-}
-
-func (tx *asyncClone) ApplyChan() mdbx.TxApplyChan {
-	return tx.RwTx.RwTx.(mdbx.TxApplySource).ApplyChan()
-}
-
-func (tx *asyncClone) Commit() error {
-	return errors.New("can't commit cloned tx")
-}
-
-func (tx *asyncClone) Rollback() {
 }
 
 func (tx *tx) closeFilesView() {
@@ -787,20 +731,20 @@ func (db *DB) MaxPrunableStepsBacklog() uint64 {
 	return db.stateFiles.MaxPrunableStepsBacklog()
 }
 
-func (db *DB) BuildFiles(toTxNum uint64, finalityCtx kv.FinalityContext) error {
-	return db.stateFiles.BuildFiles(db, toTxNum, finalityCtx)
+func (db *DB) BuildFiles(toTxNum, collateToTxNum uint64) error {
+	return db.stateFiles.BuildFiles(db, toTxNum, collateToTxNum)
 }
 
-func (db *DB) BuildFiles2(ctx context.Context, fromStep, toStep kv.Step, finalityCtx kv.FinalityContext, doMerge bool) error {
-	return db.stateFiles.BuildFiles2(ctx, db, fromStep, toStep, finalityCtx, doMerge)
+func (db *DB) BuildFiles2(ctx context.Context, fromStep, toStep kv.Step, collateToTxNum uint64, doMerge bool) error {
+	return db.stateFiles.BuildFiles2(ctx, db, fromStep, toStep, collateToTxNum, doMerge)
 }
 
-func (db *DB) BuildFilesInBackground(finalityCtx kv.FinalityContext) chan struct{} {
+func (db *DB) BuildFilesInBackground(collateToTxNum uint64) chan struct{} {
 	toTxNum := db.stateFiles.EndTxNumMinimax() + db.stateFiles.StepSize()
-	return db.stateFiles.BuildFilesInBackground(db, toTxNum, finalityCtx)
+	return db.stateFiles.BuildFilesInBackground(db, toTxNum, collateToTxNum)
 }
 
-func (db *DB) CollateAndPrune(ctx context.Context, pruneFn func(tx kv.TemporalRwTx) (kv.FinalityContext, error)) (bool, <-chan struct{}, error) {
+func (db *DB) CollateAndPrune(ctx context.Context, pruneFn func(tx kv.TemporalRwTx) (uint64, error)) (bool, <-chan struct{}, error) {
 	return db.stateFiles.CollateAndPrune(ctx, db, pruneFn)
 }
 

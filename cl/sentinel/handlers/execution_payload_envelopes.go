@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
@@ -51,7 +52,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 	version := c.beaconConfig.GetCurrentStateVersion(curEpoch)
 	req := &cltypes.ExecutionPayloadEnvelopesByRangeRequest{}
 	if err := ssz_snappy.DecodeAndReadFixedSizeNoForkDigest(s, req, version); err != nil {
-		return err
+		return replyInvalidRequestOnDecodeErr(s, err)
 	}
 
 	maxPayloads := c.beaconConfig.MaxRequestPayloadsLimit()
@@ -298,8 +299,8 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 	}
 	// Decode request: List[Root, MAX_REQUEST_PAYLOADS]
 	var req solid.HashListSSZ = solid.NewHashList(int(maxPayloads))
-	if err := ssz_snappy.DecodeAndReadNoForkDigest(s, req, clparams.Phase0Version); err != nil {
-		return err
+	if err := ssz_snappy.DecodeAndReadNoForkDigestMax(s, req, clparams.Phase0Version, maxPayloads*length.Hash); err != nil {
+		return replyInvalidRequestOnDecodeErr(s, err)
 	}
 
 	if req.Length() == 0 {

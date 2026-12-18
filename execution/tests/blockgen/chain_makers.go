@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/execution/builder"
@@ -54,7 +55,7 @@ type BlockGen struct {
 	chain       []*types.Block
 	header      *types.Header
 	stateReader state.StateReader
-	ibs         *state.IntraBlockState
+	ts          *state.TransactionState
 	versionMap  *state.VersionMap
 	blockIO     *state.VersionedIO
 	gasPool     *protocol.GasPool
@@ -80,7 +81,7 @@ func (b *BlockGen) SetCoinbase(addr common.Address) {
 		panic("coinbase can only be set once")
 	}
 	b.header.Coinbase = addr
-	b.gasPool = new(protocol.GasPool).AddGas(b.header.GasLimit)
+	b.gasPool = new(protocol.GasPool).AddGas(b.header.GasLimit).AddBlobGas(b.config.GetMaxBlobGasPerBlock(b.header.Time))
 }
 
 // SetExtra sets the extra data field of the generated block.
@@ -133,26 +134,26 @@ func (b *BlockGen) AddTxWithChain(getHeader func(hash common.Hash, number uint64
 	// Clear any stale versioned reads/writes accumulated between transactions
 	// (e.g. from TxNonce calls in the gen callback). These reads were recorded
 	// with the previous tx's txIndex and must not pollute the next tx's read set.
-	b.ibs.ResetIO()
+	b.ts.ResetIO()
 	txVersion := state.Version{BlockNum: b.header.Number.Uint64(), TxIndex: len(b.txs)}
-	b.ibs.SetTxContext(txVersion.BlockNum, txVersion.TxIndex)
+	b.ts.WithTxContext(txVersion.BlockNum, txVersion.TxIndex)
 	if b.gasUsed == nil {
 		b.gasUsed = new(protocol.GasUsed)
 	}
-	receipt, err := protocol.ApplyTransaction(b.config, protocol.GetHashFn(b.header, getHeader), engine, accounts.InternAddress(b.header.Coinbase), b.gasPool, b.ibs, b.header, txn, b.gasUsed, vm.Config{})
+	receipt, err := protocol.ApplyTransaction(b.config, protocol.GetHashFn(b.header, getHeader), engine, accounts.InternAddress(b.header.Coinbase), b.gasPool, b.ts, b.header, txn, b.gasUsed, vm.Config{})
 	protocol.SetGasUsed(b.header, b.gasUsed)
 	if err != nil {
 		panic(err)
 	}
 
-	writes, err := b.ibs.FinalizedWrites(b.blockRules())
+	writes, err := b.ts.FinalizedWrites(b.blockRules())
 	if err != nil {
 		panic(err)
 	}
-	b.blockIO.RecordReads(txVersion, b.ibs.Reads())
+	b.blockIO.RecordReads(txVersion, b.ts.Reads())
 	b.blockIO.RecordWrites(txVersion, writes)
 	b.versionMap.FlushWrites(writes, true)
-	b.ibs.ResetIO()
+	b.ts.ResetIO()
 
 	b.txs = append(b.txs, txn)
 	b.receipts = append(b.receipts, receipt)
@@ -172,27 +173,27 @@ func (b *BlockGen) AddFailedTxWithChain(getHeader func(hash common.Hash, number 
 	if b.gasPool == nil {
 		b.SetCoinbase(common.Address{})
 	}
-	b.ibs.ResetIO()
+	b.ts.ResetIO()
 	txVersion := state.Version{BlockNum: b.header.Number.Uint64(), TxIndex: len(b.txs)}
-	b.ibs.SetTxContext(txVersion.BlockNum, txVersion.TxIndex)
+	b.ts.WithTxContext(txVersion.BlockNum, txVersion.TxIndex)
 	if b.gasUsed == nil {
 		b.gasUsed = new(protocol.GasUsed)
 	}
-	receipt, err := protocol.ApplyTransaction(b.config, protocol.GetHashFn(b.header, getHeader), engine, accounts.InternAddress(b.header.Coinbase), b.gasPool, b.ibs, b.header, txn, b.gasUsed, vm.Config{})
+	receipt, err := protocol.ApplyTransaction(b.config, protocol.GetHashFn(b.header, getHeader), engine, accounts.InternAddress(b.header.Coinbase), b.gasPool, b.ts, b.header, txn, b.gasUsed, vm.Config{})
 	protocol.SetGasUsed(b.header, b.gasUsed)
 	// A reverted transaction (err==nil, status Failed) is still included: its nonce
 	// bump and gas payment survive the revert and must be flushed so a later tx of
 	// the same sender sees the advanced nonce. A truly invalid tx (err!=nil) bumps
 	// nothing, so its versioned writes are not flushed.
 	if err == nil {
-		writes, err := b.ibs.FinalizedWrites(b.blockRules())
+		writes, err := b.ts.FinalizedWrites(b.blockRules())
 		if err != nil {
 			panic(err)
 		}
-		b.blockIO.RecordReads(txVersion, b.ibs.Reads())
+		b.blockIO.RecordReads(txVersion, b.ts.Reads())
 		b.blockIO.RecordWrites(txVersion, writes)
 		b.versionMap.FlushWrites(writes, true)
-		b.ibs.ResetIO()
+		b.ts.ResetIO()
 	}
 	b.txs = append(b.txs, txn)
 	b.receipts = append(b.receipts, receipt)
@@ -230,15 +231,15 @@ func (b *BlockGen) AddUncheckedReceipt(receipt *types.Receipt) {
 func (b *BlockGen) TxNonce(addr common.Address) uint64 {
 	// Read with the "next tx" txIndex so that versionedRead's floor(txIdx-1) sees all
 	// previously completed txs' writes, including the previous tx's nonce write.
-	b.ibs.SetTxContext(b.header.Number.Uint64(), len(b.txs))
-	exist, err := b.ibs.Exist(accounts.InternAddress(addr))
+	b.ts.WithTxContext(b.header.Number.Uint64(), len(b.txs))
+	exist, err := b.ts.Exist(accounts.InternAddress(addr))
 	if err != nil {
 		panic(fmt.Sprintf("can't get account: %s", err))
 	}
 	if !exist {
 		panic("account does not exist")
 	}
-	nonce, err := b.ibs.GetNonce(accounts.InternAddress(addr))
+	nonce, err := b.ts.GetNonce(accounts.InternAddress(addr))
 	if err != nil {
 		panic(fmt.Sprintf("can't get account: %s", err))
 	}
@@ -420,6 +421,14 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 		return nil, err
 	}
 	defer tx.Rollback()
+	chainreader.getHeader = func(hash common.Hash, number uint64) *types.Header {
+		for _, header := range headers {
+			if header != nil && header.Number.Uint64() == number && header.Hash() == hash {
+				return header
+			}
+		}
+		return rawdb.ReadHeader(tx, hash, number)
+	}
 	logger := log.New("generate-chain", config.ChainName)
 
 	domains, err := execctx.NewSharedDomains(ctx, tx, logger)
@@ -441,15 +450,15 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 	txNumIncrement := func() {
 		txNum++
 	}
-	genblock := func(i int, parent *types.Block, timestamp uint64, ibs *state.IntraBlockState, stateReader state.StateReader) (*types.Block, types.Receipts, error) {
+	genblock := func(i int, parent *types.Block, timestamp uint64, ts *state.TransactionState, stateReader state.StateReader) (*types.Block, types.Receipts, error) {
 		txNumIncrement()
-		versionMap := ibs.VersionMap()
+		versionMap := ts.VersionMap()
 
 		b := &BlockGen{
 			i:           i,
 			chain:       blocks,
 			parent:      parent,
-			ibs:         ibs,
+			ts:          ts,
 			versionMap:  versionMap,
 			stateReader: stateReader,
 			config:      config,
@@ -484,22 +493,22 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 		}
 		if b.engine != nil {
 			// Set tx context for system init call (txIndex -1)
-			ibs.ResetIO()
-			ibs.SetTxContext(b.header.Number.Uint64(), -1)
-			err := protocol.InitializeBlockExecution(b.engine, chainreader, b.header, config, ibs, logger, nil)
+			ts.ResetIO()
+			ts.WithTxContext(b.header.Number.Uint64(), -1)
+			err := protocol.InitializeBlockExecution(b.engine, chainreader, b.header, config, ts, logger, nil)
 			if err != nil {
 				return nil, nil, fmt.Errorf("call to InitializeBlockExecution: %w", err)
 			}
 			// Record system call I/O into blockIO for BAL computation
 			initVersion := state.Version{BlockNum: b.header.Number.Uint64(), TxIndex: -1}
-			writes, err := ibs.FinalizedWrites(b.blockRules())
+			writes, err := ts.FinalizedWrites(b.blockRules())
 			if err != nil {
 				return nil, nil, err
 			}
-			b.blockIO.RecordReads(initVersion, ibs.Reads())
+			b.blockIO.RecordReads(initVersion, ts.Reads())
 			b.blockIO.RecordWrites(initVersion, writes)
 			b.versionMap.FlushWrites(writes, true)
-			ibs.ResetIO()
+			ts.ResetIO()
 		}
 		// Execute any user modifications to the block
 		if gen != nil {
@@ -510,28 +519,28 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 			// Advance the txIndex to the end-of-block position so FinalizeAndAssemble (e.g.
 			// the Ethash block reward via AddBalance) reads the last tx's writes; versionedRead
 			// uses floor(txIdx-1).
-			b.ibs.SetTxContext(b.header.Number.Uint64(), len(b.txs))
+			b.ts.WithTxContext(b.header.Number.Uint64(), len(b.txs))
 			// Reset versioned I/O before finalize to capture system call I/O cleanly
-			ibs.ResetIO()
-			ibs.StartAccessRecording()
+			ts.ResetIO()
+			ts.StartAccessRecording()
 			// Finalize and seal the block
 			syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-				return protocol.SysCallContract(contract, data, config, ibs, b.header, b.engine, false /* constCall */, vm.Config{})
+				return protocol.SysCallContract(contract, data, config, ts, b.header, b.engine, false /* constCall */, vm.Config{}, protocol.GetHashFnFromChain(b.header, chainreader))
 			}
-			_, requests, err := b.engine.FinalizeAndAssemble(config, b.header, ibs, b.txs, b.uncles, b.receipts, b.withdrawals, chainreader, syscall, nil, logger)
+			_, requests, err := b.engine.FinalizeAndAssemble(config, b.header, ts, b.txs, b.uncles, b.receipts, b.withdrawals, chainreader, syscall, nil, logger)
 			if err != nil {
 				return nil, nil, fmt.Errorf("call to FinaliseAndAssemble: %w", err)
 			}
 			// Record finalize system call I/O into blockIO for BAL computation
 			finalizeVersion := state.Version{BlockNum: b.header.Number.Uint64(), TxIndex: len(b.txs)}
-			writes, err := ibs.FinalizedWrites(b.blockRules())
+			writes, err := ts.FinalizedWrites(b.blockRules())
 			if err != nil {
 				return nil, nil, err
 			}
-			b.blockIO.RecordReads(finalizeVersion, ibs.Reads())
+			b.blockIO.RecordReads(finalizeVersion, ts.Reads())
 			b.blockIO.RecordWrites(finalizeVersion, writes)
 			b.versionMap.FlushWrites(writes, true)
-			ibs.ResetIO()
+			ts.ResetIO()
 
 			// Apply initialization, transaction, and finalization writes to the overlay
 			// in execution order so the state root matches the one computed at import.
@@ -577,12 +586,12 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 		chainreader.current = parent
 		// Versioned without the stateObject cache, which would let a reused state serve stale account
 		// state across txs and give a header the executor's cache-free run disagrees with.
-		ibs := state.New(stateReader)
+		ts := state.New(stateReader)
 		if dbg.TraceBlock(uint64(i)) {
-			ibs.SetTrace(true)
+			ts.SetTrace(true)
 		}
-		block, receipt, err := genblock(i, parent, timestamp, ibs, stateReader)
-		ibs.SetTrace(false)
+		block, receipt, err := genblock(i, parent, timestamp, ts, stateReader)
+		ts.SetTrace(false)
 		if err != nil {
 			return nil, fmt.Errorf("generating block %d: %w", i, err)
 		}
@@ -618,8 +627,9 @@ func makeHeader(chain rules.ChainReader, parent *types.Header, engine rules.Engi
 }
 
 type FakeChainReader struct {
-	Cfg     *chain.Config
-	current *types.Block
+	Cfg       *chain.Config
+	current   *types.Block
+	getHeader func(common.Hash, uint64) *types.Header
 }
 
 // Config returns the chain configuration.
@@ -640,6 +650,9 @@ func (cr *FakeChainReader) GetHeaderByHash(hash common.Hash) *types.Header { ret
 func (cr *FakeChainReader) GetHeader(hash common.Hash, number uint64) *types.Header {
 	if cr.current != nil && cr.current.NumberU64() == number && cr.current.Hash() == hash {
 		return cr.current.Header()
+	}
+	if cr.getHeader != nil {
+		return cr.getHeader(hash, number)
 	}
 	return nil
 }

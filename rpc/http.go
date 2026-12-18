@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
@@ -243,7 +244,7 @@ type httpServerConn struct {
 	r *http.Request
 }
 
-func newHTTPServerConn(r *http.Request, w http.ResponseWriter, body io.Reader) ServerCodec {
+func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader) ServerCodec {
 	conn := &httpServerConn{Writer: w, r: r}
 	// if the request is a GET request, and the body is empty, we turn the request into fake json rpc request, see below
 	// https://www.jsonrpc.org/historical/json-rpc-over-http.html#encoded-parameters
@@ -279,13 +280,7 @@ func newHTTPServerConn(r *http.Request, w http.ResponseWriter, body io.Reader) S
 		if encodeErr != nil {
 			return nil, nil, encodeErr
 		}
-		// The hint stops at the uncharged size: a declared size costs the peer nothing
-		// until the bytes arrive, so it must not drive an allocation.
-		hint := 0
-		if r.ContentLength > 0 {
-			hint = int(min(r.ContentLength, smallBodyLimit))
-		}
-		frame, err := readAllBody(conn, hint)
+		frame, err := readAllBody(conn, int(max(r.ContentLength, 0)))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -299,15 +294,22 @@ func newHTTPServerConn(r *http.Request, w http.ResponseWriter, body io.Reader) S
 	return newFuncCodec(conn, newJSONEncoder(conn), nil, readFrame)
 }
 
-// readAllBody reads r to the end, sizing the buffer from the hint when there is
-// one so that a large body does not have to be grown into.
-func readAllBody(r io.Reader, hint int) ([]byte, error) {
-	// A byte past the hint, so a body of exactly hint bytes sees EOF without the
-	// buffer doubling right at the end.
-	buf := make([]byte, 0, max(hint+1, 512))
+// readAllBody reads r to the end. size is the declared body size, 0 when unknown.
+// A declared size costs the peer nothing until the bytes arrive, so it sizes the buffer only
+// up to the uncharged smallBodyLimit. Past that each step doubles the bytes already read, or goes
+// straight to size+1 when that is at most 2.5x of them, so an honest body has no small last step.
+// The byte past the size lets a body of exactly size bytes see EOF without one more grow.
+func readAllBody(r io.Reader, size int) ([]byte, error) {
+	buf := make([]byte, 0, max(min(size, int(smallBodyLimit)+1)+1, 512))
 	for {
 		if len(buf) == cap(buf) {
-			buf = append(buf, 0)[:len(buf)]
+			grow := len(buf)
+			if rest := size + 1 - len(buf); rest > 0 && rest <= grow+grow/2 {
+				grow = rest
+			}
+			next := make([]byte, len(buf), len(buf)+grow)
+			copy(next, buf)
+			buf = next
 		}
 		n, err := r.Read(buf[len(buf):cap(buf)])
 		buf = buf[:len(buf)+n]
@@ -331,19 +333,19 @@ func (t *httpServerConn) RemoteAddr() string {
 // SetWriteDeadline does nothing and always returns nil.
 func (t *httpServerConn) SetWriteDeadline(time.Time) error { return nil }
 
-// httpOverloadedKey signals that the inner DB gate (kv.ErrReadTxLimitExceeded) rejected this request.
-// ServeHTTP injects the *bool; runMethod sets it so the correct HTTP 503 status is written before flush.
+// httpOverloadedKey signals that the server rejected this request as overloaded: the inner DB
+// gate (kv.ErrReadTxLimitExceeded) or the ingress byte budget.
 type httpOverloadedKey struct{}
 
-func withOverloadedFlag(ctx context.Context) (context.Context, *bool) {
-	flag := new(bool)
+func withOverloadedFlag(ctx context.Context) (context.Context, *atomic.Bool) {
+	flag := new(atomic.Bool)
 	return context.WithValue(ctx, httpOverloadedKey{}, flag), flag
 }
 
-// SetOverloadedFlag marks the current HTTP request as DB-overloaded.
+// SetOverloadedFlag marks the current HTTP request as overloaded.
 func SetOverloadedFlag(ctx context.Context) {
-	if flag, _ := ctx.Value(httpOverloadedKey{}).(*bool); flag != nil {
-		*flag = true
+	if flag, _ := ctx.Value(httpOverloadedKey{}).(*atomic.Bool); flag != nil {
+		flag.Store(true)
 	}
 }
 
@@ -407,20 +409,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("content-type", contentType)
-	codec := newHTTPServerConn(r, w, body)
+	w.Header().Set("Content-Type", contentType)
+	sent := &sentWriter{w: w}
+	codec := newHTTPServerConn(r, sent, body)
 	defer codec.Close()
 	var stream *jsonstream.Stream
-	var sent *sentWriter
 	if !s.disableStreaming {
-		sent = &sentWriter{w: w}
 		stream = jsonstream.Get(sent)
 		defer jsonstream.Put(stream)
 	}
 
 	errorMsg := s.serveSingleRequest(ctx, codec, stream)
 	if errorMsg != nil {
-		if *overloaded {
+		if overloaded.Load() {
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusServiceUnavailable)
 		} else {
@@ -439,7 +440,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// If the inner DB gate rejected the request, the JSON-RPC error body is already
 		// buffered in the stream. Set 503 before flushing so the status is correct.
-		if *overloaded {
+		if overloaded.Load() && !sent.sent {
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
@@ -472,7 +473,11 @@ func validateRequest(r *http.Request) (int, error) {
 	// GET calls need the content type too: a cross-site page can send a GET without a CORS
 	// preflight, but not one carrying this header.
 	// Check content-type
-	if mt, _, err := mime.ParseMediaType(r.Header.Get("content-type")); err == nil {
+	ct := r.Header.Get("Content-Type")
+	if ct == contentType {
+		return 0, nil
+	}
+	if mt, _, err := mime.ParseMediaType(ct); err == nil {
 		if slices.Contains(acceptedContentTypes, mt) {
 			return 0, nil
 		}
