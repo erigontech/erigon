@@ -30,6 +30,8 @@ type AssemblerCfg struct {
 	Engine                 rules.Engine
 	BlockReader            dbservices.FullBlockReader
 	RequireAllTransactions bool
+	// A transaction can pass the nonce filter but lose its predecessor during execution.
+	OnNonceTooHigh func(types.Transaction)
 }
 
 type AssembledBlock struct {
@@ -294,8 +296,8 @@ func (ba *BlockAssembler) AddTransactions(
 			return nil, true, err
 		}
 
-		// All batches share one grace period after getPayload. Explicit lists
-		// must finish unless the build context is cancelled.
+		// All batches share one execution grace period after getPayload.
+		// The grace period does not apply to explicit transaction lists.
 		if ba.interruptGraceExpired() {
 			return coalescedLogs, true, nil
 		}
@@ -363,6 +365,9 @@ func (ba *BlockAssembler) AddTransactions(
 			case errors.Is(err, protocol.ErrNonceTooLow):
 				logger.Debug(fmt.Sprintf("[%s] Skipping transaction with low nonce", logPrefix), "hash", txn.Hash(), "sender", from, "nonce", txn.GetNonce(), "err", err)
 			case errors.Is(err, protocol.ErrNonceTooHigh):
+				if ba.cfg.OnNonceTooHigh != nil {
+					ba.cfg.OnNonceTooHigh(txn)
+				}
 				logger.Debug(fmt.Sprintf("[%s] Skipping transaction with high nonce", logPrefix), "hash", txn.Hash(), "sender", from, "nonce", txn.GetNonce())
 			default:
 				logger.Debug(fmt.Sprintf("[%s] Skipping transaction", logPrefix), "hash", txn.Hash(), "sender", from, "err", err)

@@ -58,7 +58,8 @@ func TestJournalDirtySymmetry(t *testing.T) {
 		{"balanceChange", kindBalance, func(j *journal) { j.balanceChange(addr, val, false, false) }},
 		{"nonceChange", kindNonce, func(j *journal) { j.nonceChange(addr, 1, false) }},
 		{"storageChange", kindStorage, func(j *journal) { j.storageChange(addr, key, val, false) }},
-		{"codeChange", kindCode, func(j *journal) { j.codeChange(addr, nil, accounts.CodeHash{}, false) }},
+		{"codeChange", kindCode, func(j *journal) { j.codeChange(addr, accounts.Code{}, false) }},
+		{"pendingDelegationChange", kindPendingDelegation, func(j *journal) { j.pendingDelegationChange(addr, accounts.NilAddress) }},
 		{"refundChange", kindRefund, func(j *journal) { j.refundChange(7) }},
 		{"touchAccount", kindTouch, func(j *journal) { j.touchAccount(addr, false, val) }},
 		{"accessListAddAccountChange", kindAccessListAddAccount, func(j *journal) { j.accessListAddAccountChange(addr) }},
@@ -153,8 +154,8 @@ func TestJournalResetDropsEntriesItReslicesPast(t *testing.T) {
 	t.Cleanup(j.release)
 
 	addr := accounts.InternAddress(common.Address{1})
-	j.codeChange(addr, make([]byte, 4096), accounts.EmptyCodeHash, false)
-	j.codeChange(addr, make([]byte, 4096), accounts.EmptyCodeHash, false)
+	j.codeChange(addr, accounts.NewCode(make([]byte, 4096)), false)
+	j.codeChange(addr, accounts.NewCode(make([]byte, 4096)), false)
 	if len(j.entries) != 2 {
 		t.Fatalf("expected 2 entries, got %d", len(j.entries))
 	}
@@ -165,7 +166,7 @@ func TestJournalResetDropsEntriesItReslicesPast(t *testing.T) {
 	for i, e := range tail {
 		if e.extra != nil {
 			t.Fatalf("entry %d still pins a journalExtra after Reset (prevcode %d bytes)",
-				i, len(e.extra.prevcode))
+				i, e.extra.prevCode.Len())
 		}
 	}
 }
@@ -178,7 +179,7 @@ func TestJournalRevertDropsTheEntriesItTruncates(t *testing.T) {
 
 	j := ts.journal
 	for range 4 {
-		j.codeChange(addr, make([]byte, 4096), accounts.EmptyCodeHash, false)
+		j.codeChange(addr, accounts.NewCode(make([]byte, 4096)), false)
 	}
 
 	j.revert(ts, 2)
@@ -187,7 +188,7 @@ func TestJournalRevertDropsTheEntriesItTruncates(t *testing.T) {
 	for i, e := range j.entries[:cap(j.entries)] {
 		if e.extra != nil {
 			t.Fatalf("entry %d still pins a journalExtra after Reset (prevcode %d bytes)",
-				i, len(e.extra.prevcode))
+				i, e.extra.prevCode.Len())
 		}
 	}
 }

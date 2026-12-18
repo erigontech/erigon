@@ -1335,7 +1335,7 @@ func TestVersionedIO_RemovalFlushedDuringCodeHashReadEmptyCodeChangeOmitted(t *t
 			require.Nil(t, vm.fieldMissHook, "the flush must land in the first code-hash read")
 		}
 		if !codeHash.IsEmpty() {
-			_, ok, err := ts.GetDelegatedDesignation(authority)
+			_, ok, err := ts.GetDelegatedDesignation(authority, false)
 			require.NoError(t, err)
 			require.True(t, ok)
 		}

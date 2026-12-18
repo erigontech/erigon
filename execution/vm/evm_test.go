@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
@@ -268,6 +269,38 @@ func TestNestedCallsReuseOneFrameContext(t *testing.T) {
 	require.Nil(t, evm.spareFrame, "the outermost frame returns the spare context to the pool")
 }
 
+func TestCreate2JumpdestCache(t *testing.T) {
+	original := []byte{byte(PUSH1), 3, byte(JUMP), byte(JUMPDEST), byte(STOP)}
+	replacement := []byte{byte(PUSH1), 4, byte(JUMP), byte(STOP), byte(JUMPDEST), byte(PUSH1), 1, byte(PUSH0), byte(RETURN)}
+	key := crypto.Keccak256Hash(original)
+	jumpDestCache.Delete(key[:])
+	t.Cleanup(func() { jumpDestCache.Delete(key[:]) })
+
+	create2 := func(cfg Config) []byte {
+		t.Helper()
+		ts := state.New(state.NewNoopReader())
+		defer ts.Close()
+		evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, cfg)
+		// A pooled frame can reuse its bitmap even when the shared cache is empty.
+		evm.spareFrame = &CallContext{}
+		gas := mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}
+		var salt uint256.Int
+		ret, _, _, _, err := evm.Create(accounts.ZeroAddress, original, gas, uint256.Int{}, &salt, false)
+		require.NoError(t, err)
+		return ret
+	}
+
+	override := Config{OverrideInitCode: func(accounts.Address) ([]byte, bool) { return replacement, true }}
+	require.Equal(t, []byte{0}, create2(override))
+	_, ok := jumpDestCache.Get(key[:])
+	require.False(t, ok, "replacement initcode must not populate the original hash's cache entry")
+
+	require.Empty(t, create2(Config{}))
+	bitmap, ok := jumpDestCache.Get(key[:])
+	require.True(t, ok, "missing bitmap for the original initcode")
+	require.Equal(t, codeBitmap(original), bitmap)
+}
+
 func TestCreateCollisionCheckOfAnAbsentAccountReadsOnlyExistence(t *testing.T) {
 	t.Parallel()
 
@@ -339,4 +372,139 @@ func TestZeroValueCallToCodeReadsNoCalleeBalance(t *testing.T) {
 	reads := ts.Reads()
 	_, balanceRead := reads.GetBalance(callee)
 	require.False(t, balanceRead, "a zero-value call to an account with code depends on no balance")
+}
+
+func TestSetSelfDelegateCommitsAtFrameEnd(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	authority := accounts.InternAddress(common.Address{19: 0x20})
+	wallet := accounts.InternAddress(common.Address{19: 0x21})
+	next := accounts.InternAddress(common.Address{19: 0x22})
+	require.NoError(t, ts.SetCode(authority, types.AddressToDelegation(wallet), tracing.CodeChangeAuthorization))
+	code := []byte{byte(PUSH1), 0x22, byte(SETSELFDELEGATE), byte(INVALID)}
+	require.NoError(t, ts.SetCode(wallet, code, tracing.CodeChangeContractCreation))
+	require.NoError(t, ts.SetCode(next, []byte{byte(PUSH1), 42, byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}, tracing.CodeChangeContractCreation))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{})
+	call := func() []byte {
+		output, _, _, err := evm.Call(accounts.ZeroAddress, authority, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+		return output
+	}
+	require.Empty(t, call())
+	nextAddress := next.Value()
+	indicator := append([]byte{0xef, 0x01, 0x01}, nextAddress[:]...)
+	got, err := ts.GetCode(authority)
+	require.NoError(t, err)
+	require.Equal(t, indicator, got)
+	require.Equal(t, common.Hash{31: 42}, common.BytesToHash(call()))
+}
+
+func TestSelfDelegationBeforeActivation(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = nil
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{})
+	authority := accounts.InternAddress(common.Address{19: 0x20})
+	wallet := accounts.InternAddress(common.Address{19: 0x21})
+	require.NoError(t, ts.SetCode(wallet, []byte{byte(PUSH1), 0x42, 0xa7}, tracing.CodeChangeContractCreation))
+
+	for _, tc := range []struct {
+		name      string
+		indicator []byte
+		delegated bool
+		undefined OpCode
+	}{
+		{"EIP-7702", types.AddressToDelegation(wallet), true, SETSELFDELEGATE},
+		{"EIP-7851", types.AddressToECDSADisabledDelegation(wallet), false, 0xef},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, ts.SetCode(authority, tc.indicator, tracing.CodeChangeUnspecified))
+			_, delegated, err := evm.CallDelegation(authority)
+			require.NoError(t, err)
+			require.Equal(t, tc.delegated, delegated)
+
+			_, _, _, err = evm.Call(accounts.ZeroAddress, authority, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+			var invalid *ErrInvalidOpCode
+			require.ErrorAs(t, err, &invalid)
+			require.True(t, invalid.Undefined())
+			require.Equal(t, tc.undefined, invalid.opcode)
+		})
+	}
+}
+
+func TestSetSelfDelegateRules(t *testing.T) {
+	const readGas = 3 + 100 // PUSH1 and SETSELFDELEGATE
+	const writeGas = readGas + 9000
+	for _, tc := range []struct {
+		name          string
+		ecdsaDisabled bool
+		regular       bool
+		static        bool
+		target        byte
+		gas           uint64
+		wantErr       error
+	}{
+		{name: "disable ECDSA and change delegate", target: 0x42, gas: writeGas},
+		{name: "disable ECDSA and keep delegate", target: 0x21, gas: writeGas},
+		{name: "change delegate with ECDSA disabled", ecdsaDisabled: true, target: 0x42, gas: writeGas},
+		{name: "keep delegate with ECDSA disabled", ecdsaDisabled: true, target: 0x21, gas: readGas},
+		{name: "insufficient write gas", target: 0x42, gas: writeGas - 1, wantErr: ErrOutOfGas},
+		{name: "insufficient read gas", ecdsaDisabled: true, target: 0x21, gas: readGas - 1, wantErr: ErrOutOfGas},
+		{name: "regular code", regular: true, gas: readGas, wantErr: ErrSelfDelegateWithoutDelegation},
+		{name: "static", static: true, gas: readGas, wantErr: ErrWriteProtection},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := chain.AllProtocolChanges.Copy()
+			cfg.BogotaTime = new(uint64)
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			authority := accounts.InternAddress(common.Address{19: 0x20})
+			wallet := accounts.InternAddress(common.Address{19: 0x21})
+			code := []byte{byte(PUSH1), tc.target, byte(SETSELFDELEGATE), byte(STOP)}
+			require.NoError(t, ts.SetCode(wallet, code, tracing.CodeChangeContractCreation))
+			initial := types.AddressToDelegation(wallet)
+			if tc.ecdsaDisabled {
+				initial = types.AddressToECDSADisabledDelegation(wallet)
+			}
+			if tc.regular {
+				initial = code
+			}
+			require.NoError(t, ts.SetCode(authority, initial, tracing.CodeChangeUnspecified))
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, cfg, Config{})
+			var left mdgas.MdGas
+			var err error
+			if tc.static {
+				_, left, _, err = evm.StaticCall(accounts.ZeroAddress, authority, nil, mdgas.MdGas{Execution: tc.gas})
+			} else {
+				_, left, _, err = evm.Call(accounts.ZeroAddress, authority, nil, mdgas.MdGas{Execution: tc.gas}, uint256.Int{}, false)
+			}
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Zero(t, left)
+			want := initial
+			if tc.wantErr == nil {
+				want = types.AddressToECDSADisabledDelegation(accounts.InternAddress(common.Address{19: tc.target}))
+			}
+			got, err := ts.GetCode(authority)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestCreateDoesNotReadRuntimeCode(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{})
+	initcode := []byte{byte(PUSH1), 1, byte(PUSH0), byte(RETURN)}
+	ret, created, _, _, err := evm.Create(accounts.ZeroAddress, initcode, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0}, ret)
+	reads := ts.Reads()
+	_, recorded := reads.GetCode(created)
+	require.False(t, recorded, "depositing runtime code must not depend on a prior bytecode read")
 }

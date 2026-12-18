@@ -3458,6 +3458,275 @@
           ],
           "title": "Average BLS verification time per signature (MS) ",
           "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "description": "Estimated pre-Gloas selections across the selected instances and time range. Each successful choice counts, including repeated requests for a slot. The legend shows counts and percentages.",
+          "fieldConfig": {
+            "defaults": {
+              "decimals": 0,
+              "min": 0,
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 1643,
+            "w": 9,
+            "h": 9
+          },
+          "id": 9205,
+          "options": {
+            "legend": {
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true,
+              "values": [
+                "value",
+                "percent"
+              ]
+            },
+            "pieType": "donut",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "tooltip": {
+              "mode": "single"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "grafanacloud-prom"
+              },
+              "editorMode": "code",
+              "expr": "sum by (source) (increase(caplin_block_production_selections_total{instance=~\"$instance\"}[$__range]))",
+              "instant": true,
+              "legendFormat": "{{source}}",
+              "range": false,
+              "refId": "A"
+            }
+          ],
+          "title": "Payload selections by source",
+          "type": "piechart"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "description": "Each bar estimates selections across the selected instances over a rolling window. Adjacent windows can overlap. A boost factor counts only when it changes the winner. HTTP 204 means no bid.",
+          "fieldConfig": {
+            "defaults": {
+              "decimals": 0,
+              "min": 0,
+              "unit": "short",
+              "custom": {
+                "drawStyle": "bars",
+                "fillOpacity": 85,
+                "lineWidth": 0,
+                "stacking": {
+                  "group": "A",
+                  "mode": "normal"
+                }
+              }
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 9,
+            "y": 1643,
+            "w": 15,
+            "h": 9
+          },
+          "id": 9206,
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "hideZeros": true,
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "grafanacloud-prom"
+              },
+              "editorMode": "code",
+              "expr": "sum by (source, reason) (increase(caplin_block_production_selections_total{instance=~\"$instance\"}[$__rate_interval]))",
+              "instant": false,
+              "legendFormat": "{{source}} · {{reason}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Payload selection reasons",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "description": "Estimated number of higher relay bids declined because of the boost factor in the selected range. Check the validator settings and the bid comparison log.",
+          "fieldConfig": {
+            "defaults": {
+              "decimals": 0,
+              "min": 0,
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 1652,
+            "w": 8,
+            "h": 6
+          },
+          "id": 9207,
+          "options": {
+            "colorMode": "value",
+            "graphMode": "none",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "textMode": "value_and_name"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "grafanacloud-prom"
+              },
+              "editorMode": "code",
+              "expr": "sum by (instance) (increase(caplin_block_production_selections_total{instance=~\"$instance\",source=\"local\",reason=\"boost_factor\"}[$__range]))",
+              "instant": true,
+              "legendFormat": "{{instance}}",
+              "range": false,
+              "refId": "A"
+            }
+          ],
+          "title": "Higher relay bids declined",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "description": "Estimated builder selections when the local execution payload was unavailable in the selected range. Check execution client availability and payload collection times.",
+          "fieldConfig": {
+            "defaults": {
+              "decimals": 0,
+              "min": 0,
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 8,
+            "y": 1652,
+            "w": 8,
+            "h": 6
+          },
+          "id": 9208,
+          "options": {
+            "colorMode": "value",
+            "graphMode": "none",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "textMode": "value_and_name"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "grafanacloud-prom"
+              },
+              "editorMode": "code",
+              "expr": "sum by (instance) (increase(caplin_block_production_selections_total{instance=~\"$instance\",source=\"builder\",reason=\"local_unavailable\"}[$__range]))",
+              "instant": true,
+              "legendFormat": "{{instance}}",
+              "range": false,
+              "refId": "A"
+            }
+          ],
+          "title": "Relay fallbacks",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "description": "Estimated failed builder client calls in the selected range. Check the relay logs and verify inclusion separately. A failed call alone cannot establish a missed slot.",
+          "fieldConfig": {
+            "defaults": {
+              "decimals": 0,
+              "min": 0,
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 16,
+            "y": 1652,
+            "w": 8,
+            "h": 6
+          },
+          "id": 9209,
+          "options": {
+            "colorMode": "value",
+            "graphMode": "none",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "textMode": "value_and_name"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "grafanacloud-prom"
+              },
+              "editorMode": "code",
+              "expr": "sum by (instance) (increase(caplin_block_production_blinded_submissions_total{instance=~\"$instance\",result=\"error\"}[$__range]))",
+              "instant": true,
+              "legendFormat": "{{instance}}",
+              "range": false,
+              "refId": "A"
+            }
+          ],
+          "title": "Blinded block submission failures",
+          "type": "stat"
         }
       ],
       "title": "Caplin",

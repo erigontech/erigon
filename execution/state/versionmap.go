@@ -313,10 +313,9 @@ type VersionMap struct {
 	// Account lookup is lock-free. Each entry's RWMutex guards only its own cells.
 	s atomic.Pointer[xsync.Map[accounts.Address, *AccountEntry]]
 	// nonEmpty latches before the first entry is taken: nothing removes entries.
-	nonEmpty    atomic.Bool
-	HasBAL      bool // A non-empty block access list is available for seeding.
-	bal         types.BlockAccessList
-	adoptedCode map[accounts.CodeHash]*balAdoption
+	nonEmpty atomic.Bool
+	HasBAL   bool // A non-empty block access list is available for seeding.
+	bal      types.BlockAccessList
 	// derivedRemovals holds the account and tx of each removal that SeedEmptyRemovals derives from
 	// bal and the pre-block state, where it seeds a deleted balance. Seeding writes it before
 	// execution, and it is read-only after.
@@ -699,7 +698,6 @@ func (vm *VersionMap) Reset(changes types.BlockAccessList) {
 	vm.baseTxNum.Store(0)
 	vm.writeSeq.Store(0)
 	vm.derivedRemovals = nil
-	vm.adoptedCode = nil
 	vm.stamps = nil
 	vm.seedViolation.Store(nil)
 	vm.fieldMissHook = nil
@@ -768,7 +766,6 @@ func (vm *VersionMap) StorageKeys(addr accounts.Address) []accounts.StorageKey {
 }
 
 // WriteChanges seeds the version map with values carried in the block access list.
-// SeedAdoptedCode fills in adopted bytecode once a pre-block state reader is available.
 func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 	for i := range changes {
 		accountChanges := &changes[i]
@@ -833,118 +830,18 @@ func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 			seed(&e.Nonce, int(nonceChange.Index)-1)
 		}
 		for _, codeChange := range accountChanges.CodeChanges {
+			// Readers look up bytecode, hash and size independently.
+			// Seed all three at the same version so the reads agree.
+			code := accounts.NewCode(codeChange.Bytecode)
 			v := Version{TxIndex: int(codeChange.Index) - 1}
-			hash := codeChange.CodeHash
-			if !codeChange.IsAdoption() {
-				code := accounts.NewCode(codeChange.Bytecode)
-				vm.seedCodeBytes(addr, v, e, code)
-				hash = code.Hash
-			} else {
-				if vm.adoptedCode == nil {
-					vm.adoptedCode = make(map[accounts.CodeHash]*balAdoption)
-				}
-				ref := vm.adoptedCode[hash]
-				if ref == nil {
-					vm.adoptedCode[hash] = &balAdoption{firstAdoptionIndex: codeChange.Index}
-				} else {
-					ref.firstAdoptionIndex = min(ref.firstAdoptionIndex, codeChange.Index)
-				}
-			}
-			vm.WriteCodeHash(addr, v, hash, true)
+			vm.WriteCode(addr, v, code, true)
+			vm.WriteCodeHash(addr, v, code.Hash, true)
+			vm.WriteCodeSize(addr, v, code.Len(), true)
+			seed(&e.Code, v.TxIndex)
 			seed(&e.CodeHash, v.TxIndex)
+			seed(&e.CodeSize, v.TxIndex)
 		}
 	}
-}
-
-type balAdoption struct {
-	firstAdoptionIndex uint32
-	code               accounts.Code
-}
-
-func (vm *VersionMap) seedCodeBytes(addr accounts.Address, v Version, e *AccountEntry, code accounts.Code) {
-	vm.WriteCode(addr, v, code, true)
-	vm.WriteCodeSize(addr, v, code.Len(), true)
-	seed(&e.Code, v.TxIndex)
-	seed(&e.CodeSize, v.TxIndex)
-}
-
-// SeedAdoptedCode fills in bytecode and size so parallel workers can read the
-// new code before the adopting transaction executes. An adoption entry gives
-// only the hash. The bytes must come from an inline change at a lower block
-// access index than the first adoption of that hash, or from pre-block code at
-// an address listed in the BAL.
-func (vm *VersionMap) SeedAdoptedCode(base StateReader) error {
-	missing := 0
-	for _, ref := range vm.adoptedCode {
-		if ref.code.IsEmpty() {
-			missing++
-		}
-	}
-	if missing == 0 {
-		return nil
-	}
-inlineSources:
-	for i := range vm.bal {
-		account := &vm.bal[i]
-		for _, change := range account.CodeChanges {
-			if change.IsAdoption() || len(change.Bytecode) == 0 {
-				continue
-			}
-			addr := accounts.InternAddress(account.Address)
-			balIndex := int(change.Index)
-			// ReadCode can return an older write at the same address if this deposit's cell is missing.
-			code, read, ok := vm.ReadCode(addr, balIndex)
-			if !ok || read.DepIdx() != balIndex-1 {
-				return fmt.Errorf("missing inline code seed for %s at block access index %d", addr, balIndex)
-			}
-			if ref := vm.adoptedCode[code.Hash]; ref != nil && ref.code.IsEmpty() && change.Index < ref.firstAdoptionIndex {
-				ref.code = code
-				missing--
-				if missing == 0 {
-					break inlineSources
-				}
-			}
-		}
-	}
-	for i := range vm.bal {
-		if missing == 0 {
-			break
-		}
-		addr := accounts.InternAddress(vm.bal[i].Address)
-		acc, err := base.ReadAccountData(addr)
-		if err != nil {
-			return fmt.Errorf("read pre-block account %s: %w", addr, err)
-		}
-		if acc == nil || acc.IsEmptyCodeHash() {
-			continue
-		}
-		if ref := vm.adoptedCode[acc.CodeHash]; ref != nil && ref.code.IsEmpty() {
-			raw, err := base.ReadAccountCode(addr)
-			if err != nil {
-				return fmt.Errorf("read pre-block code at %s: %w", addr, err)
-			}
-			// The version map can outlive the transaction that owns the reader's bytes.
-			code := accounts.NewCode(bytes.Clone(raw))
-			if code.IsEmpty() || code.Hash != acc.CodeHash {
-				return fmt.Errorf("pre-block code does not match %s at %s", acc.CodeHash, addr)
-			}
-			ref.code = code
-			missing--
-		}
-	}
-	if missing != 0 {
-		return fmt.Errorf("%w: %d adopted code hashes have no source", types.ErrInvalidBlockAccessList, missing)
-	}
-	for i := range vm.bal {
-		account := &vm.bal[i]
-		for _, change := range account.CodeChanges {
-			if change.IsAdoption() {
-				addr := accounts.InternAddress(account.Address)
-				vm.seedCodeBytes(addr, Version{TxIndex: int(change.Index) - 1}, vm.load(addr), vm.adoptedCode[change.CodeHash].code)
-			}
-		}
-	}
-	return nil
 }
 
 func seed[T any](cells *cellStore[T], txIdx int) {

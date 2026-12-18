@@ -240,10 +240,10 @@ type BlindedBeaconBody struct {
 	// Data related to crosslink records and executing operations on the Ethereum 2.0 chain
 	ExecutionPayload *Eth1Header `json:"execution_payload_header,omitempty"`
 	// Withdrawals Diffs for Execution Layer
-	ExecutionChanges *solid.ListSSZ[*SignedBLSToExecutionChange] `json:"bls_to_execution_changes"`
+	ExecutionChanges *solid.ListSSZ[*SignedBLSToExecutionChange] `json:"bls_to_execution_changes,omitempty"`
 	// The commitments for beacon chain blobs
 	// With a max of 4 per block
-	BlobKzgCommitments *solid.ListSSZ[*KZGCommitment] `json:"blob_kzg_commitments"`
+	BlobKzgCommitments *solid.ListSSZ[*KZGCommitment] `json:"blob_kzg_commitments,omitempty"`
 	ExecutionRequests  *ExecutionRequests             `json:"execution_requests,omitempty"`
 
 	// The version of the beacon chain
@@ -263,6 +263,10 @@ func NewBlindedBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparam
 		executionRequests = NewExecutionRequestsWithVersion(beaconCfg, version)
 	}
 
+	var aggregate *SyncAggregate
+	if version.HasSyncCommittee() {
+		aggregate = newSyncAggregateForConfig(beaconCfg)
+	}
 	return &BlindedBeaconBody{
 		RandaoReveal:       common.Bytes96{},
 		Eth1Data:           NewEth1Data(),
@@ -272,7 +276,7 @@ func NewBlindedBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparam
 		Attestations:       solid.NewDynamicListSSZ[*solid.Attestation](maxAttestation),
 		Deposits:           solid.NewStaticListSSZ[*Deposit](MaxDeposits, 1240),
 		VoluntaryExits:     solid.NewStaticListSSZ[*SignedVoluntaryExit](MaxVoluntaryExits, 112),
-		SyncAggregate:      NewSyncAggregateWithSize(int(beaconCfg.SyncCommitteeSize) / 8),
+		SyncAggregate:      aggregate,
 		ExecutionPayload:   NewEth1Header(version),
 		ExecutionChanges:   solid.NewStaticListSSZ[*SignedBLSToExecutionChange](MaxExecutionChanges, 172),
 		BlobKzgCommitments: solid.NewStaticListSSZ[*KZGCommitment](int(beaconCfg.MaxBlobCommittmentsPerBlock), 48),
@@ -280,6 +284,24 @@ func NewBlindedBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparam
 		Version:            version,
 		beaconCfg:          beaconCfg,
 	}
+}
+
+func (b *BlindedBeaconBody) MarshalJSON() ([]byte, error) {
+	type bodyJSON BlindedBeaconBody
+	body := *b
+	if !body.Version.HasSyncCommittee() {
+		body.SyncAggregate = nil
+	}
+	if body.Version < clparams.BellatrixVersion {
+		body.ExecutionPayload = nil
+	}
+	if body.Version < clparams.CapellaVersion {
+		body.ExecutionChanges = nil
+	}
+	if body.Version < clparams.DenebVersion {
+		body.BlobKzgCommitments = nil
+	}
+	return json.Marshal((*bodyJSON)(&body))
 }
 
 func (b *BlindedBeaconBody) UnmarshalJSON(buf []byte) error {
@@ -294,7 +316,7 @@ func (b *BlindedBeaconBody) UnmarshalJSON(buf []byte) error {
 		requiredBodyField{"attestations", b.Attestations == nil},
 		requiredBodyField{"deposits", b.Deposits == nil},
 		requiredBodyField{"voluntary exits", b.VoluntaryExits == nil},
-		requiredBodyField{"sync aggregate", b.Version >= clparams.AltairVersion && b.SyncAggregate == nil},
+		requiredBodyField{"sync aggregate", b.Version.HasSyncCommittee() && b.SyncAggregate == nil},
 		requiredBodyField{"execution payload header", b.Version >= clparams.BellatrixVersion && b.ExecutionPayload == nil},
 		requiredBodyField{"bls to execution changes", b.Version >= clparams.CapellaVersion && b.ExecutionChanges == nil},
 		requiredBodyField{"blob kzg commitments", b.Version >= clparams.DenebVersion && b.BlobKzgCommitments == nil},
@@ -340,7 +362,7 @@ func (b *BlindedBeaconBody) ensureNilFields() {
 	if b.Eth1Data == nil {
 		b.Eth1Data = &Eth1Data{}
 	}
-	if b.SyncAggregate == nil {
+	if b.Version.HasSyncCommittee() && b.SyncAggregate == nil {
 		b.SyncAggregate = newSyncAggregateForConfig(b.beaconCfg)
 	}
 	if b.ExecutionPayload == nil {
@@ -434,7 +456,7 @@ func (b *BlindedBeaconBody) HashSSZ() ([32]byte, error) {
 
 func (b *BlindedBeaconBody) getSchema(storage bool) []any {
 	s := []any{b.RandaoReveal[:], b.Eth1Data, b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.Deposits, b.VoluntaryExits}
-	if b.Version >= clparams.AltairVersion {
+	if b.Version.HasSyncCommittee() {
 		s = append(s, b.SyncAggregate)
 	}
 	if b.Version >= clparams.BellatrixVersion && !storage {

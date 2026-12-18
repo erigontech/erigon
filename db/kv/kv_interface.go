@@ -217,8 +217,6 @@ type RwTx interface {
 	DeleteRange(table string, from, to []byte, limit int) (uint64, error)
 
 	Commit() error // Commit all the operations of a transaction into the database.
-
-	ApplyRw(ctx context.Context, f func(tx RwTx) error) error
 }
 
 /*
