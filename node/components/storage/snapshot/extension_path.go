@@ -17,6 +17,8 @@
 package snapshot
 
 import (
+	"slices"
+
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
@@ -230,6 +232,53 @@ func validatedSources(src map[string][]string) map[string][]string {
 // spec:Lookup.Source
 func init() {
 	requireEveryExtensionDeclaresASource(extensionNamespaces, namespaceSources)
+	requireCoreReadsCoreOnly(namespaceSources)
+}
+
+// spec:Lookup.releasing_a_source_strands_what_reads_it
+//
+// requireCoreReadsCoreOnly refuses a core namespace that reads an optional one.
+// Core is never disabled, so the strand such a release would leave could not be
+// honoured by turning the reader off.
+func requireCoreReadsCoreOnly(src map[string][]string) {
+	for ns, reads := range src {
+		if !Core(ns) {
+			continue
+		}
+		for _, read := range reads {
+			if !Core(read) {
+				panic("core namespace " + ns + " reads optional namespace " + read)
+			}
+		}
+	}
+}
+
+// spec:Lookup.releasing_a_source_strands_what_reads_it
+//
+// WithReaders adds every namespace that reads one already in the set, and what
+// reads those. A namespace whose source goes keeps files it can no longer
+// rebuild, so releasing a source and releasing what reads it are one decision.
+func WithReaders(ns []string) []string { return withReadersIn(namespaceSources, ns) }
+
+func withReadersIn(src map[string][]string, ns []string) []string {
+	if len(ns) == 0 {
+		return nil
+	}
+	out := slices.Clone(ns)
+	seen := make(map[string]bool, len(out))
+	for _, n := range out {
+		seen[n] = true
+	}
+	for i := 0; i < len(out); i++ {
+		for reader, reads := range src {
+			if !seen[reader] && slices.Contains(reads, out[i]) {
+				seen[reader] = true
+				out = append(out, reader)
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // requireEveryExtensionDeclaresASource refuses an extension that says nothing
@@ -247,37 +296,3 @@ func requireEveryExtensionDeclaresASource(extensions map[string]Qualified, sourc
 // SourcesOf are the namespaces a derived namespace reads its data from, empty
 // for a source.
 func SourcesOf(ns string) []string { return namespaceSources[ns] }
-
-// spec:Lookup.producible
-// spec:Lookup.a_derived_namespace_cannot_be_produced_past_its_source
-// spec:Lookup.a_source_namespace_is_always_producible
-//
-// Producible reports whether this node could build a namespace's files, which
-// it can only do where everything that namespace reads is available to it. A
-// source namespace is not produced at all - it is obtained - so nothing bounds
-// it.
-func Producible(ns string, holds func(string) bool) bool {
-	return producibleIn(namespaceSources, ns, holds)
-}
-
-// producibleIn is Producible against a given declaration. Every source is
-// required, so this is a conjunction: holding some of what a producer reads
-// does not let it run.
-func producibleIn(src map[string][]string, ns string, holds func(string) bool) bool {
-	for _, read := range src[ns] {
-		if !availableFromIn(src, read, holds) {
-			return false
-		}
-	}
-	return true
-}
-
-// availableFromIn reports whether a namespace is there to read, either because
-// it is held or because it could be rebuilt from what is. Terminates because
-// validatedSources refuses a cycle.
-func availableFromIn(src map[string][]string, ns string, holds func(string) bool) bool {
-	if holds(ns) {
-		return true
-	}
-	return len(src[ns]) > 0 && producibleIn(src, ns, holds)
-}

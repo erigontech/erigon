@@ -288,15 +288,14 @@ func coalesceRefills(refills []rangeRefill) (flow.RangeRefillNeeded, bool) {
 // spec:Lookup.Recourse
 // spec:Lookup.recourse
 // spec:Lookup.only_an_optional_namespace_may_be_disabled
+// spec:Lookup.releasing_a_source_strands_what_reads_it
 //
 // namespacesToDisable reduces the per-file decisions to what the unwind acts
 // on. A namespace is the unit: several of its files naming it is one disable,
-// because half a namespace off is not a state it can be in.
+// because half a namespace off is not a state it can be in. Whatever reads a
+// disabled namespace comes with it, or the node keeps files it can no longer
+// rebuild; that set is only ever optional because a core namespace may not
+// declare an optional source.
 func namespacesToDisable(disables []string) []string {
-	if len(disables) == 0 {
-		return nil
-	}
-	out := slices.Clone(disables)
-	slices.Sort(out)
-	return slices.Compact(out)
+	return snapshot.WithReaders(disables)
 }

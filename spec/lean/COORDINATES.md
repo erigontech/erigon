@@ -168,11 +168,12 @@ coverage side.
 
 `presence_does_not_bound_a_range` is the gap between this and the code. A source
 held but reaching short of a claim passes a presence test and fails the coverage
-one. `Producible` takes a `Bool` per namespace, so it can ask only whether a
-source is held — while the rule it claims,
-`a_derived_namespace_cannot_be_produced_past_its_source`, asserts the coverage
-reading. Closing that is a signature change with production callers and is
-tracked separately.
+one. The reader that is wired, `resolveReads`, takes no coordinate: a
+`Conditions` value is the conditions at one range, so asking whether a read is
+met asks only whether the source is held there. That is enough for an unwind,
+which asks at a single target. A namespace claiming a range has nowhere to
+record the bound at all, because `Produce` and `Hold` on a `Disposition` are
+written and never read.
 
 ### Visibility is a transition, not a recomputation
 
@@ -219,8 +220,7 @@ arrival, and the non-monotone step is a correction rather than a fault: the
 reader's job is to drop what it holds above the new end. This is not
 `presence_does_not_bound_a_range` — the ceiling bounds no range, only the
 candidates. That rule is enforced at `unwindConditions`, where `OwnHistory`
-used to restate the residency check with only its lower half; `Producible`
-remains the one place it still cannot be expressed at all.
+used to restate the residency check with only its lower half.
 
 What is not modelled at all is **entry**. `statecfg.Accessors` declares what a
 type's range must carry and `visibilityRefusal` consults it, but no per-range

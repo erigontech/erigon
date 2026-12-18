@@ -231,8 +231,20 @@ func ownRequirementMet(p Producer, typ string, c Conditions) bool {
 // spec:Lookup.readsHeld
 // spec:Lookup.holding_the_values_is_not_holding_the_history
 //
+// spec:Lookup.producible
+// spec:Lookup.every_source_is_required
+// spec:Lookup.a_derived_namespace_cannot_be_produced_past_its_source
+// spec:Lookup.a_source_namespace_is_always_producible
+// spec:Lookup.reproducible
+// spec:Coordinates.boundedBySources
+// spec:Coordinates.a_derived_range_is_bounded_by_every_source
+// spec:Coordinates.releasing_a_source_strands_what_reads_it
+//
 // resolveReads brings about everything a producer reads, before it runs. Every
-// read is required, so one that cannot be brought about fails the producer.
+// read is required, so one that cannot be brought about fails the producer. The
+// coordinate is not a parameter: a Conditions value is the conditions at one
+// range, so asking whether a read is met is asking whether its source covers
+// that range.
 func resolveReads(p Producer, c Conditions, onPath map[string]bool) ([]Step, bool) {
 	var steps []Step
 	for _, read := range p.Reads {

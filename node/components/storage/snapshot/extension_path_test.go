@@ -17,7 +17,6 @@
 package snapshot
 
 import (
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -121,20 +120,6 @@ func TestADerivedNamespaceDeclaresWhatItReadsFrom(t *testing.T) {
 	}
 }
 
-// Producing a derived namespace needs its source held at the coordinate, so a
-// produce depth beyond what is held of the source is not a policy to honour.
-func TestADerivedNamespaceIsNotProducibleWithoutItsSource(t *testing.T) {
-	t.Parallel()
-	holdsBlocks := func(ns string) bool { return ns == NamespaceBlocks }
-	holdsNothing := func(string) bool { return false }
-
-	require.True(t, Producible("logs", holdsBlocks))
-	require.False(t, Producible("logs", holdsNothing),
-		"an index cannot be built from blocks the node does not hold")
-	require.True(t, Producible(NamespaceBlocks, holdsNothing),
-		"a source namespace reaches through to nothing")
-}
-
 // A cycle makes producibility a question with no answer, so it is refused where
 // it is declared rather than discovered by a walk that does not return.
 func TestASourceCycleIsRefused(t *testing.T) {
@@ -148,20 +133,6 @@ func TestASourceCycleIsRefused(t *testing.T) {
 	require.NotPanics(t, func() {
 		validatedSources(map[string][]string{"a": {"b"}, "c": {"b"}})
 	}, "two namespaces sharing one source is not a cycle")
-}
-
-// Holding something other than what a namespace reads does not make it
-// producible: the chain is followed, not guessed at.
-func TestProducibilityFollowsTheChain(t *testing.T) {
-	t.Parallel()
-	holdsOnly := func(want string) func(string) bool {
-		return func(ns string) bool { return ns == want }
-	}
-	require.False(t, Producible("logs", holdsOnly(NamespaceDomains)),
-		"holding state does not let a node build log indices")
-	require.True(t, Producible(NamespaceDomains, holdsOnly(NamespaceBlocks)),
-		"state is rebuilt by re-executing blocks")
-	require.False(t, Producible(NamespaceDomains, holdsOnly(NamespaceConsensus)))
 }
 
 // A namespace absent from the source declaration is taken for a source, which
@@ -181,23 +152,6 @@ func TestAnExtensionNamespaceMustDeclareASource(t *testing.T) {
 			map[string][]string{"newidx": {NamespaceBlocks}},
 		)
 	})
-}
-
-// A producer may read more than one namespace, so what a namespace reads is a
-// set rather than a single entry. Every member is required: holding some of
-// what a producer reads does not let it run.
-func TestANamespaceReadingTwoSourcesNeedsBoth(t *testing.T) {
-	t.Parallel()
-	graph := map[string][]string{"x": {"a", "b"}}
-	holds := func(have ...string) func(string) bool {
-		return func(ns string) bool { return slices.Contains(have, ns) }
-	}
-
-	require.True(t, producibleIn(graph, "x", holds("a", "b")))
-	require.False(t, producibleIn(graph, "x", holds("a")),
-		"a producer reading two namespaces cannot run on one of them")
-	require.False(t, producibleIn(graph, "x", holds("b")),
-		"which one is missing does not matter")
 }
 
 // A source reached by two paths is a diamond, not a cycle. A walk that records
@@ -336,4 +290,32 @@ func TestEveryDomainIsRebuildableFromItsOwnHistory(t *testing.T) {
 	for d := range kv.DomainLen {
 		require.Contains(t, asof.Emits, kv.Domain(d).String())
 	}
+}
+
+// A namespace whose source goes keeps files nothing can rebuild, so releasing
+// one and releasing what reads it are a single decision. The closure is
+// transitive: a reader of a reader is stranded just as surely.
+func TestReleasingASourceTakesWhatReadsItToo(t *testing.T) {
+	t.Parallel()
+	chain := map[string][]string{"mid": {"base"}, "top": {"mid"}, "other": {"base"}}
+
+	require.Equal(t, []string{"base", "mid", "other", "top"}, withReadersIn(chain, []string{"base"}),
+		"everything downstream of the released source goes with it")
+	require.Equal(t, []string{"mid", "top"}, withReadersIn(chain, []string{"mid"}),
+		"and only what is downstream of it")
+	require.Equal(t, []string{"top"}, withReadersIn(chain, []string{"top"}),
+		"a namespace nothing reads strands nothing")
+	require.Empty(t, withReadersIn(chain, nil))
+}
+
+// Core is never disabled, so a core namespace reading an optional one declares a
+// strand the node could never honour. Refused where it is written.
+func TestACoreNamespaceMayNotReadAnOptionalOne(t *testing.T) {
+	t.Parallel()
+	require.Panics(t, func() {
+		requireCoreReadsCoreOnly(map[string][]string{NamespaceDomains: {rcache}})
+	}, "state rebuilt from a cache that may be switched off")
+	require.NotPanics(t, func() {
+		requireCoreReadsCoreOnly(namespaceSources)
+	}, "the declaration the node ships")
 }

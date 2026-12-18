@@ -38,11 +38,11 @@ Three facts about the model let that happen.
 - **The model constrains the reader and trusts the writer.** `fileset`'s package
   header states "regen does not produce overlapping ranges" as an assumption,
   and `historyRetireDestPaths` — its sole guarantor — is what broke it.
-- **A range question is answered by a non-range predicate.** The live case is
-  `Producible(ns string, holds func(string) bool) bool`: `holds` is a boolean
-  per namespace, so the rule it claims,
-  `a_derived_namespace_cannot_be_produced_past_its_source`, cannot express
-  "past".
+- **A range question is answered by a non-range predicate.** A `Read` carries no
+  coordinate, so the resolver asks only whether a source is held, and the rule it
+  claims, `a_derived_namespace_cannot_be_produced_past_its_source`, cannot express
+  "past". A second, unwired restatement of the same walk (`Producible`) asked it
+  the same way and is deleted in D.
 
 ## Completeness is three predicates
 
@@ -201,8 +201,8 @@ a partly populated set be read at all.
 The two answer separate questions: a ceiling bounds the files a view considers,
 and coverage is derived per list underneath it. So the ceiling bounds no range
 and this is **not** a second instance of
-`Coordinates.presence_does_not_bound_a_range`, which leaves `Producible` as that
-rule's one live instance. `Coordinates.a_ceiling_is_not_a_coverage_claim` records
+`Coordinates.presence_does_not_bound_a_range`, whose one live instance is
+`OwnHistory`, fixed in D. `Coordinates.a_ceiling_is_not_a_coverage_claim` records
 the separation, and with it the frontier is not monotone across a list's first
 arrival — which is why the landed fix reports the lowering rather than forbidding
 it, and is the design rather than a stopgap.
@@ -279,12 +279,25 @@ One subtlety the fix had to respect: the upper half cannot be asked per domain.
 A domain with no change in the range records nothing and is still intact, so
 absence of a record is not absence of history — the question belongs to the set.
 
-**Still owed:** the namespace-level half. `Producible(ns, holds func(string)
-bool)` is still a boolean restatement with **zero production callers**, so it
-expresses neither the dependency bound nor anything else; `Conditions` gaining a
-coverage end per namespace is what would let the resolver bound a derived
-namespace by its sources. `a_derived_namespace_cannot_be_produced_past_its_source`
-and `releasing_a_source_strands_what_reads_it` stay unclaimed until then.
+**The namespace-level half, and where it stopped.** `Producible(ns, holds
+func(string) bool)` was a second walk of the same dependency graph as
+`resolveReads`, asking presence the same range-free way and reached by **no
+production caller**. It is deleted, and the five producibility rules now sit on
+`resolveReads`, which does run — one site, the wired one. What the deletion does
+not buy is the bound: `Conditions` gaining a coverage end per namespace is still
+what would let the resolver refuse a derived namespace past its sources, and the
+blocker found while doing this is that there is nothing to attach the answer to.
+Of the three horizons on a `Disposition`, only `Advertise` is ever consulted;
+`Produce` is written to `NoHorizon` and never read, and `Hold` is never read
+either. A bound needs a decision that reads it first.
+
+What did land on the reader side is `WithReaders`: a disable now takes whatever
+declares the disabled namespace as a source, so the node cannot keep files it
+can no longer rebuild, and `requireCoreReadsCoreOnly` refuses at init a core
+namespace declaring an optional source, since turning a core reader off is not a
+state it can be in. Today's declaration has no derived extension, so the closure
+is the identity on it — it is the rule wired at the one place a release happens,
+not a live edge yet.
 
 **Needs a soak.** This makes the unwind path strictly stricter: a shape that
 regenerated in place may now be cut back and refilled.
@@ -295,8 +308,9 @@ Per the standing rule that an unclaimed rule is a requirement to hand out, not
 work owed:
 
 - `a_derived_range_is_bounded_by_every_source` and
-  `releasing_a_source_strands_what_reads_it` have no Go site until D. They are
-  the requirement D inherits.
+  `releasing_a_source_strands_what_reads_it` are claimed in D, on `resolveReads`
+  and on the disable closure. The bound itself is still owed, and waits on a
+  horizon somebody reads.
 - `an_incomplete_span_is_not_an_absent_one` is claimed by C2, not by A3.
 - The txNum axis is untyped in Go — `kv.Step` is a type, txNum is bare `uint64`,
   and `db/state` alone holds 22 hand-rolled multiply/divide sites. Typing it is
