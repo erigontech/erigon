@@ -92,6 +92,15 @@ func CommitGenesisBlockWithOverride(db kv.RwDB, genesis *types.Genesis, chainNam
 		return nil, nil, err
 	}
 	defer tx.Rollback()
+	if genesis != nil && genesis.Config != nil && genesis.Config.ChainName != "" && genesis.Config.ChainName != chainName {
+		hash, err := rawdb.ReadCanonicalHash(tx, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		if hash == (common.Hash{}) {
+			chainName = genesis.Config.ChainName
+		}
+	}
 	c, b, err := WriteGenesisBlock(tx, genesis, chainName, overrideOsakaTime, overrideAmsterdamTime, keepStoredChainConfig, dirs, logger)
 	if err != nil {
 		return c, b, err
@@ -159,8 +168,8 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 			if saved == nil {
 				chainName = chainidentity.New(block.Hash(), chainName).PublicName()
 			}
-			genesis.Config.ChainName = chainName
 		}
+		genesis.Config.ChainName = chainName
 		if err := rawdb.WriteGenesis(tx, genesis); err != nil {
 			return nil, nil, err
 		}
