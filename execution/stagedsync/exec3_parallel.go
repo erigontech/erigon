@@ -3097,9 +3097,9 @@ func (be *blockExecutor) staleReadSet(txIdx int, rs state.ReadSet) (stale bool, 
 	return v != state.VersionValid, blocker, v == state.VersionValid || v == state.VersionStale
 }
 
-func (be *blockExecutor) arrivalValid(txIdx int, valStamp uint64) bool {
+func (be *blockExecutor) arrivalValid(txIdx int, valStamp uint64) (bool, int) {
 	if !be.blockState.VersionMap.QuietBelow(txIdx, valStamp) {
-		return be.validateNow(txIdx)
+		return be.validateWithBlocker(txIdx)
 	}
 	be.cntValidationSkip++
 	if validationSkipHook != nil {
@@ -3113,7 +3113,7 @@ func (be *blockExecutor) arrivalValid(txIdx int, valStamp uint64) bool {
 			panic(fmt.Sprintf("validation skip oracle: tx %d skipped arrival validation but is stale", txIdx))
 		}
 	}
-	return true
+	return true, -1
 }
 
 // runDepOrderValidation is the dependency-ordered validation pass. It finalizes the
@@ -3141,13 +3141,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 			txResult := be.results[tx]
 			txVersion := txResult.TxTask.Version()
 
-			blocker := -1
-			var valid bool
-			if !be.blockState.VersionMap.QuietBelow(txVersion.TxIndex, txResult.ValStamp) {
-				valid, blocker = be.validateWithBlocker(txVersion.TxIndex)
-			} else {
-				valid = be.arrivalValid(txVersion.TxIndex, txResult.ValStamp)
-			}
+			valid, blocker := be.arrivalValid(txVersion.TxIndex, txResult.ValStamp)
 
 			if valid {
 				// A regular OCC tx's writes go Validated here, not Done: a reader

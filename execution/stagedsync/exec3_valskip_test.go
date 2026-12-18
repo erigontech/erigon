@@ -107,11 +107,13 @@ func writeBalanceBelowReader(vm *state.VersionMap) {
 
 func TestArrivalValidSkipsOnlyWhenNoLowerWrite(t *testing.T) {
 	be, res := newArrivalExecutor(t)
-	require.True(t, be.arrivalValid(arrivalReader, res.ValStamp))
+	valid, _ := be.arrivalValid(arrivalReader, res.ValStamp)
+	require.True(t, valid)
 	require.Equal(t, 1, be.cntValidationSkip)
 
 	writeBalanceBelowReader(be.blockState.VersionMap)
-	require.False(t, be.arrivalValid(arrivalReader, res.ValStamp),
+	valid, _ = be.arrivalValid(arrivalReader, res.ValStamp)
+	require.False(t, valid,
 		"a lower write after the stamp forces re-validation, which sees the stale read")
 	require.Equal(t, 1, be.cntValidationSkip)
 }
@@ -120,7 +122,10 @@ func TestArrivalValidOracleIgnoresLowerWriteAfterSkip(t *testing.T) {
 	armAssert(t)
 	be, res := newArrivalExecutor(t)
 	be.oracleHook = func() { writeBalanceBelowReader(be.blockState.VersionMap) }
-	require.NotPanics(t, func() { require.True(t, be.arrivalValid(arrivalReader, res.ValStamp)) },
+	require.NotPanics(t, func() {
+		valid, _ := be.arrivalValid(arrivalReader, res.ValStamp)
+		require.True(t, valid)
+	},
 		"a lower write landing after the skip decision is finalize's to catch, not the oracle's")
 }
 
@@ -140,6 +145,9 @@ func TestArrivalValidOraclePanicsOnStaleSkip(t *testing.T) {
 	armAssert(t)
 	be, _ := newArrivalExecutor(t)
 	writeBalanceBelowReader(be.blockState.VersionMap)
-	require.Panics(t, func() { be.arrivalValid(arrivalReader, be.blockState.VersionMap.WriteSeq()) },
+	require.Panics(t, func() {
+		valid, _ := be.arrivalValid(arrivalReader, be.blockState.VersionMap.WriteSeq())
+		require.True(t, valid)
+	},
 		"a stamp that misses a lower write must not commit a stale read under ERIGON_ASSERT")
 }
