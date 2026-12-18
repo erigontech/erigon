@@ -53,6 +53,7 @@ func TestOwnHistoryAsksWhatTheLevelCoversNotItsFirstRecord(t *testing.T) {
 	probe := stubHistory{
 		coverageStart: map[kv.Domain]uint64{kv.AccountsDomain: target - 1},
 		firstRecord:   map[kv.Domain]uint64{kv.AccountsDomain: target + 50},
+		filesEnd:      target + 1,
 	}
 
 	c := unwindConditions(probe, target-1)
@@ -125,4 +126,33 @@ func TestHistoryHeldOnlyInTheDatabaseMustShowARecordInTheRange(t *testing.T) {
 	inFiles := stubHistory{coverageStart: covered, filesEnd: target + 1}
 	require.True(t, unwindConditions(inFiles, target-1).Resident(stateHistory) != snapshot.NotHeld,
 		"and the files answer without the database being asked")
+}
+
+// OwnHistory restates the residency check with only its lower half, so history
+// that starts below the target but is held nowhere at it passes. Both closures
+// answer one question in the same constructor, and the survivor must be the
+// stricter one: a producer admitted on the loose answer reads a range nothing
+// behind it can serve.
+func TestOwnHistoryNeedsHistoryAtTheTargetNotOnlyBelowIt(t *testing.T) {
+	t.Parallel()
+	const target = 1_000
+	covered := map[kv.Domain]uint64{}
+	for _, d := range kv.StateDomains {
+		covered[d] = target - 1
+	}
+	stateHistory := snapshot.Read{Namespace: snapshot.NamespaceDomains, History: true}
+
+	noFilesNoRecord := unwindConditions(stubHistory{coverageStart: covered}, target-1)
+	require.Equal(t, snapshot.NotHeld, noFilesNoRecord.Resident(stateHistory),
+		"the residency check already refuses this shape")
+	require.False(t, noFilesNoRecord.OwnHistory(kv.AccountsDomain.String()),
+		"history starts below the target and nothing holds it at the target")
+
+	withRecord := stubHistory{coverageStart: covered, recordedInDB: true}
+	require.True(t, unwindConditions(withRecord, target-1).OwnHistory(kv.AccountsDomain.String()),
+		"a record in the range answers it")
+
+	inFiles := stubHistory{coverageStart: covered, filesEnd: target + 1}
+	require.True(t, unwindConditions(inFiles, target-1).OwnHistory(kv.AccountsDomain.String()),
+		"and so do the files, without the database being asked")
 }

@@ -36,6 +36,7 @@ var _ = traced.Availability_Supply
 var _ = traced.Availability_an_unread_catalogue_faults_rather_than_rejects
 var _ = traced.Availability_an_unread_catalogue_is_not_an_empty_one
 var _ = traced.Availability_supplyAnswer
+var _ = traced.Coordinates_presence_does_not_bound_a_range
 var _ = traced.Lookup_Core
 var _ = traced.Lookup_Document
 var _ = traced.Lookup_Near
@@ -173,7 +174,7 @@ var _ = resolveUnwindAction
 // Lookup.StorageHalf, Lookup.a_plan_that_is_not_offered_reads_either_half, Lookup.an_offered_plan_may_not_rest_on_local_data, Lookup.nothing_satisfies_a_read_neither_half_holds, Lookup.satisfies, Lookup.the_archive_half_answers_whether_offered_or_not
 var _ = stateHistoryResidency
 
-// Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
+// Coordinates.presence_does_not_bound_a_range, Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
 var _ = unwindConditions
 
 // Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start

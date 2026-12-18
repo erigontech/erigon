@@ -30,12 +30,22 @@ type historyProbe interface {
 	HistoryCoverageStart(kv.Domain) uint64
 }
 
+// spec:Coordinates.presence_does_not_bound_a_range
+//
 // unwindConditions is what the node can say about itself at an unwind target:
 // what its own history reaches, what a map that re-executes the range could
 // read, and that the range is below the tip.
 func unwindConditions(probe historyProbe, lastTxNum uint64) snapshot.Conditions {
 	target := lastTxNum + 1
-	covers := func(d kv.Domain) bool { return probe.HistoryCoverageStart(d) <= target }
+	// OwnHistory and the residency check answer one question, so they ask it the
+	// same way: a coverage start below the target says nothing about whether
+	// anything holds the history at it. A single domain cannot answer the upper
+	// half on its own, because a domain with no change in the range records
+	// nothing and is still intact.
+	heldAtTarget := state.RequireStateHistory(probe, target, target+1) == nil
+	covers := func(d kv.Domain) bool {
+		return probe.HistoryCoverageStart(d) <= target && heldAtTarget
+	}
 	return snapshot.Conditions{
 		Resident: func(r snapshot.Read) snapshot.StorageHalf {
 			switch {

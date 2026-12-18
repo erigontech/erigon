@@ -1635,6 +1635,7 @@
     "file": "node/components/storage/provider_unwind_conditions.go",
     "decl": "unwindConditions",
     "rules": [
+      "Coordinates.presence_does_not_bound_a_range",
       "Lookup.Near",
       "Lookup.a_record_at_the_start_makes_the_checks_agree",
       "Lookup.descend",
@@ -1643,8 +1644,11 @@
       "Lookup.nearCoversByRecord",
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
-    "hash": "de71bf1c94d7e605",
-    "evidence": "exercised"
+    "hash": "8402f68100ff6ca8",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.presence_does_not_bound_a_range"
+    ]
   },
   {
     "file": "node/components/storage/provider_unwind_disable.go",

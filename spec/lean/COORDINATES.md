@@ -218,7 +218,9 @@ A frontier combining the two is therefore not monotone across a list's first
 arrival, and the non-monotone step is a correction rather than a fault: the
 reader's job is to drop what it holds above the new end. This is not
 `presence_does_not_bound_a_range` — the ceiling bounds no range, only the
-candidates — which leaves `Producible` as that rule's one live instance.
+candidates. That rule is enforced at `unwindConditions`, where `OwnHistory`
+used to restate the residency check with only its lower half; `Producible`
+remains the one place it still cannot be expressed at all.
 
 What is not modelled at all is **entry**. `statecfg.Accessors` declares what a
 type's range must carry and `visibilityRefusal` consults it, but no per-range

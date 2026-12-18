@@ -253,18 +253,41 @@ over predicates B has already proved.
 `dbg.AssertEnabled` check in the tree is inert there. Whether the soak should arm
 it is a campaign decision, not this plan's.
 
-## D — `Producible` from presence to coverage
+## D — from presence to coverage — first half done
 
-A design call, listed here so it is not silently dropped.
+**The rule needed no respec.** `Archival/Lookup.lean` already models coverage:
+`Covers := Section -> Nat -> Bool` asks whether a source is held *at a
+coordinate*, and `a_derived_namespace_cannot_be_produced_past_its_source` is
+stated over it. Only the Go side is looser, so this was never a spec gap.
 
-`Producible(ns, holds func(string) bool)` must become a coverage question. What
-`holds` becomes is the decision: a range per namespace, a function from
-namespace to coverage end, or the retention frontier already carried elsewhere.
-The rule name already asserts the stronger reading, so by SDD the rule is
-respec'd before any fix.
+**And the coordinate is already bound in production.** `unwindConditions(probe,
+lastTxNum)` closes over `target`, and its callbacks compare against it — the
+resolver's range-free `Read` never mattered, because each `Conditions` value
+*is* the conditions at one target.
 
-Do not start D inside A–C. It changes a claimed signature with production
-callers, and A4 gives it the statement it needs first.
+**What was actually wrong, and is fixed.** `OwnHistory` asked only
+`HistoryCoverageStart(d) <= target`: that history *starts* below the target,
+never that anything holds it *at* the target. The residency closure beside it,
+through `RequireStateHistory`, asked both halves. Two tests of one question in
+one constructor, and the looser one gated the regen decision — so a producer
+could be admitted to read a range nothing behind it could serve. `OwnHistory`
+now calls the check that already existed rather than restating it, and
+`Coordinates.presence_does_not_bound_a_range` is claimed there (outstanding 81
+to 80).
+
+One subtlety the fix had to respect: the upper half cannot be asked per domain.
+A domain with no change in the range records nothing and is still intact, so
+absence of a record is not absence of history — the question belongs to the set.
+
+**Still owed:** the namespace-level half. `Producible(ns, holds func(string)
+bool)` is still a boolean restatement with **zero production callers**, so it
+expresses neither the dependency bound nor anything else; `Conditions` gaining a
+coverage end per namespace is what would let the resolver bound a derived
+namespace by its sources. `a_derived_namespace_cannot_be_produced_past_its_source`
+and `releasing_a_source_strands_what_reads_it` stay unclaimed until then.
+
+**Needs a soak.** This makes the unwind path strictly stricter: a shape that
+regenerated in place may now be cut back and refilled.
 
 ## TODO — rules this plan states but does not claim
 

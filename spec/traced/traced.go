@@ -3020,10 +3020,11 @@ var StorageStateHistoryResidency = Translation{
 	},
 }
 
-// StorageUnwindConditions is the recorded translation of 7 rules into
+// StorageUnwindConditions is the recorded translation of 8 rules into
 // node/components/storage/provider_unwind_conditions.go, unwindConditions.
 //
 // Rules carried:
+//   - Coordinates.presence_does_not_bound_a_range, in spec/lean/Storage/Coordinates.lean
 //   - Lookup.Near, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descend, in spec/lean/Archival/Lookup.lean
@@ -3032,13 +3033,14 @@ var StorageStateHistoryResidency = Translation{
 //   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
-// Code hash de71bf1c94d7e605; a test runs it.
+// Code hash 8402f68100ff6ca8; a test runs it.
 var StorageUnwindConditions = Translation{
 	File:     "node/components/storage/provider_unwind_conditions.go",
 	Decl:     "unwindConditions",
-	Hash:     "de71bf1c94d7e605",
+	Hash:     "8402f68100ff6ca8",
 	Evidence: "exercised",
 	Rules: []Rule{
+		Coordinates_presence_does_not_bound_a_range,
 		Lookup_Near,
 		Lookup_a_record_at_the_start_makes_the_checks_agree,
 		Lookup_descend,
