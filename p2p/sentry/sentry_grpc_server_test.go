@@ -2107,3 +2107,54 @@ func TestRunPeer_EveryAssignedCodeIsHandled(t *testing.T) {
 		}
 	}
 }
+
+type blockedFailingWriter struct {
+	countingMsgReadWriter
+	release chan struct{}
+}
+
+func (w *blockedFailingWriter) WriteMsg(p2p.Msg) error {
+	<-w.release
+	return io.ErrClosedPipe
+}
+
+func TestWritePeer_LateWriteErrorKeepsReconnectedPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ss := &GrpcServer{logger: log.New()}
+		ss.peers.Store(NewPeerStore())
+		old, id := newTestPeerInfoWithEth(t)
+		writer := &blockedFailingWriter{release: make(chan struct{})}
+		old.rw = writer
+		ss.peers.Load().peers[id] = old
+		ss.writePeer("", old, eth.BlockHeadersMsg, nil, 0)
+		synctest.Wait()
+
+		ss.removePeer(id, p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscQuitting, nil, "closed"))
+		reconnected, _ := newTestPeerInfoWithEth(t)
+		ss.peers.Load().peers[id] = reconnected
+		close(writer.release)
+		synctest.Wait()
+
+		require.Same(t, reconnected, ss.getPeer(id))
+		require.NoError(t, reconnected.ctx.Err())
+		require.Nil(t, reconnected.RemoveReason())
+	})
+}
+
+func TestWritePeer_WriteErrorRemovesCurrentPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ss := &GrpcServer{logger: log.New()}
+		ss.peers.Store(NewPeerStore())
+		peer, id := newTestPeerInfoWithEth(t)
+		writer := &blockedFailingWriter{release: make(chan struct{})}
+		close(writer.release)
+		peer.rw = writer
+		ss.peers.Load().peers[id] = peer
+		ss.writePeer("", peer, eth.BlockHeadersMsg, nil, 0)
+		synctest.Wait()
+
+		require.Nil(t, ss.getPeer(id))
+		require.Error(t, peer.ctx.Err())
+		require.NotNil(t, peer.RemoveReason())
+	})
+}

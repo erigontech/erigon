@@ -985,6 +985,16 @@ func (ss *GrpcServer) removePeer(peerID [64]byte, reason *p2p.PeerError) {
 	}
 }
 
+func (ss *GrpcServer) removePeerInfo(peerInfo *PeerInfo, reason *p2p.PeerError) {
+	store := ss.peers.Load()
+	store.mu.Lock()
+	if store.peers[peerInfo.ID()] == peerInfo {
+		delete(store.peers, peerInfo.ID())
+	}
+	store.mu.Unlock()
+	peerInfo.Remove(reason)
+}
+
 func (ss *GrpcServer) loadAndDeletePeer(peerID [64]byte) (*PeerInfo, bool) {
 	store := ss.peers.Load()
 	store.mu.Lock()
@@ -1013,7 +1023,7 @@ func (ss *GrpcServer) writePeer(logPrefix string, peerInfo *PeerInfo, msgcode ui
 
 		err := peerInfo.rw.WriteMsg(p2p.Msg{Code: msgcode, Data: data})
 		if err != nil {
-			ss.removePeer(peerInfo.ID(), p2p.NewPeerError(p2p.PeerErrorMessageSend, p2p.DiscNetworkError, err, fmt.Sprintf("%s writePeer msgcode=%d", logPrefix, msgcode)))
+			ss.removePeerInfo(peerInfo, p2p.NewPeerError(p2p.PeerErrorMessageSend, p2p.DiscNetworkError, err, fmt.Sprintf("%s writePeer msgcode=%d", logPrefix, msgcode)))
 		} else if ttl > 0 {
 			peerInfo.AddDeadline(time.Now().Add(ttl))
 		}
