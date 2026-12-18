@@ -1167,76 +1167,8 @@ compares it is the SAME reader-catches-writer relation done redundantly after th
 the authority, and the scaffolding it needs (seeding a resumed block from block-start history) is
 not a correctness requirement of this model.
 
-A code write has two mutually-exclusive operating modes, like a balance cell's absolute/relative
-`Kind`: the mode selects what the single local write records, and therefore what its BAL entry is.
 -/
 namespace BAL
-
-/-- The two operating modes of a code write. `normal` records the bytecode; `adoption`
-    (EIP-8298 SETCODEFROM) records only the HASH — the bytes are not reprovided, the account
-    adopts existing code by reference. A distinct mode, not a special case. -/
-inductive CodeMode where | normal | adoption
-deriving DecidableEq, Repr
-
-/-- One local code write at a version: the mode plus the code identity. Exactly one such write
-    exists per (account, version) — the single authority the BAL is built from and the version map
-    compares and fails. `bytes` is the bytecode (meaningful in `normal`); `hash` is its code hash
-    (always known — the identity `adoption` records). -/
-structure CodeWrite where
-  mode  : CodeMode
-  bytes : Val
-  hash  : Val
-deriving Repr
-
-/-- A BAL code entry: the bytecode OR the hash, never both — the mode selects which. -/
-structure CodeChange where
-  bytecode : Option Val
-  codeHash : Option Val
-deriving Repr, DecidableEq
-
-/-- **The representation rule.** `normal` ⇒ record the bytecode; `adoption` ⇒ record the hash and
-    NOT the bytecode. This is exactly the Go `applyToCode` adoption branch
-    (`w.CodeReason == CodeChangeAdoption ⇒ Bytecode, CodeHash = nil, w.Val.Hash`). -/
-def codeChangeOf (w : CodeWrite) : CodeChange :=
-  match w.mode with
-  | .normal   => { bytecode := some w.bytes, codeHash := none }
-  | .adoption => { bytecode := none, codeHash := some w.hash }
-
-/-- An adoption records the hash, never the bytecode. -/
-theorem adoption_records_hash_only (w : CodeWrite) (h : w.mode = .adoption) :
-    (codeChangeOf w).bytecode = none ∧ (codeChangeOf w).codeHash = some w.hash := by
-  simp [codeChangeOf, h]
-
-/-- A normal write records the bytecode, never a hash. -/
-theorem normal_records_bytecode_only (w : CodeWrite) (h : w.mode = .normal) :
-    (codeChangeOf w).bytecode = some w.bytes ∧ (codeChangeOf w).codeHash = none := by
-  simp [codeChangeOf, h]
-
-/-- The representation is exclusive: an entry never carries both a bytecode and a hash. -/
-theorem representation_is_exclusive (w : CodeWrite) :
-    (codeChangeOf w).bytecode = none ∨ (codeChangeOf w).codeHash = none := by
-  cases h : w.mode <;> simp [codeChangeOf, h]
-
-/-- The net-zero filter: the FIRST code change back to empty, when the pre-block code was already
-    empty, is a net-zero diff and omitted. An ADOPTION is never net-zero — it changes the code
-    identity (by hash) though it carries no bytes — so the filter must NOT drop it. This is the Go
-    filter's `!value.IsAdoption()` guard; without it an adoption into a fresh account vanishes. -/
-def isDropped (initialCodeEmpty : Bool) (w : CodeWrite) : Bool :=
-  match w.mode with
-  | .adoption => false
-  | .normal   => initialCodeEmpty && decide (w.bytes = 0)
-
-/-- **Adoption is never dropped by the net-zero filter.** -/
-theorem adoption_never_dropped (initialCodeEmpty : Bool) (w : CodeWrite)
-    (h : w.mode = .adoption) : isDropped initialCodeEmpty w = false := by
-  simp [isDropped, h]
-
-/-- Coverage: the mode partition is exhaustive — every code write is `normal` or `adoption`, so
-    `codeChangeOf` is total over it (mirrors the `Coverage` namespace's totality discipline). -/
-def allCodeModes : List CodeMode := [.normal, .adoption]
-
-theorem codeMode_exhaustive (m : CodeMode) : m ∈ allCodeModes := by
-  cases m <;> simp [allCodeModes]
 
 /-
   **R8 payload = (value, status); R16 a listed BAL value is immutable.**

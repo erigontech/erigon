@@ -468,9 +468,11 @@ tests only for genuine gaps. Representative existing coverage per rule:
   only the flusher tells "wrote the same value again" from "did not write it", and the re-run's
   omission is itself the retraction (nothing is removed). Without this split the frontier would hide an
   equal-value re-run's write, so a later reader would fall through to base and validation would accept
-  the stale read (sound only because the finalize re-validation (R12a) re-runs it). Formal:
-  `spec/cellstore/CellStore.lean` `AppendOnly` — `hidden`/`readFloor` model `hiddenFromFloor` and the
-  descending scan; `done_never_hidden` (any incarnation), `superseded_invisible` +
+  the stale read (sound only because the finalize re-validation (R12a) re-runs it). Model fidelity
+  (these are definitional — each is a single `simp` of the definitions; they establish that the Lean
+  `hidden`/`readFloor` faithfully mirror the Go `hiddenFromFloor` + descending scan, NOT that the
+  frontier is correct — a mutant with the old `cell.inc < hw` check fails them): `spec/cellstore/CellStore.lean`
+  `AppendOnly` — `done_never_hidden` (any incarnation), `superseded_invisible` +
   `scan_continues_below_hidden`, `equal_value_rerun_visible` + `keep_version_visible_and_valid` (the
   refinement), `flusher_not_version_discriminates` (the abandoned-vs-keep-version contrast),
   `revalidate_clash_on_move` (version-based validation).
@@ -520,11 +522,11 @@ tests only for genuine gaps. Representative existing coverage per rule:
 
 - **R14 the BAL is a read-only input; execution never writes it** — the Block Access List is an
   input to execution, invariant throughout. It seeds the version map **exactly once**, at block
-  setup (`SeedEmptyRemovals`/`SeedAdoptedCode`/BAL pre-population: BAL + pre-block base → origin
+  setup (`SeedEmptyRemovals`/BAL pre-population: BAL + pre-block base → origin
   cells). Thereafter it is a read-only **validation oracle** (`validateAccountAtSeed` compares
   execution output to it per index); no execution-phase path writes BAL-derived values into the
   version map. `resetToSeed` violated this: it ran during execution (from `DropWrite`) and re-read
-  the BAL (balance/nonce/code changes, the derived storage seed, the adopted code)
+  the BAL (balance/nonce/code changes, the derived storage seed)
   to re-inject a per-tx value into a dropped cell — a second, mid-execution
   consumption of the input. This is strictly worse than `deleteCell`: beyond the reader-side
   mutation (R13), it couples the input oracle into the mutable execution path, so execution stops
