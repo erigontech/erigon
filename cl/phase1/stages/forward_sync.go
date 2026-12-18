@@ -230,23 +230,22 @@ func forwardSyncProgress(chainTipSlot, currentSlot, prevProgress uint64, secsPer
 // forwardSync (MAIN ROUTINE FOR ForwardSync) performs the forward synchronization of beacon blocks.
 func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
 	var (
-		shouldInsert  = cfg.executionClient != nil && cfg.executionClient.SupportInsertion() // Check if the execution client supports insertion
-		secsPerLog    = 30                                                                   // Interval in seconds for logging progress
-		logTicker     = time.NewTicker(time.Duration(secsPerLog) * time.Second)              // Ticker for logging progress
-		downloader    = network2.NewForwardBeaconDownloader(ctx, cfg.rpc, cfg.beaconCfg)     // Initialize a new forward beacon downloader
-		currentSlot   atomic.Uint64                                                          // Atomic variable to track the current slot
-		startSlot     = cfg.forkChoice.HighestSeen()
-		maxReorgRange = uint64(300) // if node falls too much out of sync, we allow a maximum reorg range of 300 slots
+		shouldInsert = cfg.executionClient != nil && cfg.executionClient.SupportInsertion() // Check if the execution client supports insertion
+		secsPerLog   = 30                                                                   // Interval in seconds for logging progress
+		logTicker    = time.NewTicker(time.Duration(secsPerLog) * time.Second)              // Ticker for logging progress
+		downloader   = network2.NewForwardBeaconDownloader(ctx, cfg.rpc, cfg.beaconCfg)     // Initialize a new forward beacon downloader
+		currentSlot  atomic.Uint64                                                          // Atomic variable to track the current slot
 	)
-	// Start forwardsync a little bit behind the highest seen slot (account for potential reorgs)
-	if startSlot < maxReorgRange {
-		startSlot = 0
-	} else {
-		startSlot -= maxReorgRange
-	}
-
 	finalizedSlot := cfg.forkChoice.FinalizedCheckpoint().Epoch * cfg.beaconCfg.SlotsPerEpoch
-	startSlot = max(startSlot, finalizedSlot, cfg.forkChoice.AnchorSlot()) // we cap how low we go with the finalized slot and anchor slot
+	backfillStart := max(finalizedSlot, cfg.forkChoice.AnchorSlot())
+	_, headSlot, err := cfg.forkChoice.GetHead(nil)
+	if err != nil {
+		logger.Debug("[Caplin] forward sync: no head, starting at the finalized checkpoint", "err", err)
+		headSlot = 0
+	}
+	// The range starts an epoch below the head: the peers' chain may not contain the head, and the sync can end only
+	// at a held Gloas tip above the start.
+	startSlot := max(headSlot-min(headSlot, cfg.beaconCfg.SlotsPerEpoch), backfillStart)
 
 	// [New in Gloas:EIP7732] Before starting forward sync, try to put the anchor's envelope
 	// on disk if the anchor was a FULL block. Children built on a FULL parent need it for
@@ -360,7 +359,7 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 			// gossip beacon_block messages won't be ignored (Syncing() becomes false).
 			setHeadStateFromForkChoice(cfg, logger)
 			// A failing batch does not advance currentSlot, but its earlier blocks were imported.
-			requestCustodyBackfill(cfg, startSlot, max(currentSlot.Load(), cfg.forkChoice.HighestSeen()))
+			requestCustodyBackfill(cfg, backfillStart, max(currentSlot.Load(), cfg.forkChoice.HighestSeen()))
 			return ErrForwardSyncStale
 		}
 
@@ -394,7 +393,7 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 		cfg.forwardSyncTipRoot = cfg.forkChoice.HighestSeenRoot()
 		cfg.forwardSyncTipSlot = cfg.ethClock.GetCurrentSlot()
 	}
-	requestCustodyBackfill(cfg, startSlot, currentSlot.Load())
+	requestCustodyBackfill(cfg, backfillStart, currentSlot.Load())
 	return nil
 }
 
