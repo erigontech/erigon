@@ -27,6 +27,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
@@ -637,4 +638,109 @@ func TestStateResetKeepsGenesisHashAfterForkOverride(t *testing.T) {
 	db, err := startGenesisFromDisk(t, DiskConfigForTest(dirs))
 	require.NoError(t, err)
 	CheckGenesisForTest(t, db, hash, g)
+}
+
+func TestEmptyDatadirWritesDefaultGenesis(t *testing.T) {
+	for _, emptyDB := range []bool{false, true} {
+		t.Run(fmt.Sprint(emptyDB), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			if emptyDB {
+				db := IdentityDBForTest(t, dirs)
+				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+					h, err := rawdb.ReadCanonicalHash(tx, 0)
+					require.NoError(t, err)
+					require.Zero(t, h)
+					return nil
+				}))
+				db.Close()
+			} else {
+				require.NoFileExists(t, filepath.Join(dirs.Chaindata, "mdbx.dat"))
+			}
+			cfg := DiskConfigForTest(dirs)
+			ParseStartFlagsForTest(t, cfg, "mainnet", false, "--downloader.api.addr=127.0.0.1:1")
+			cfg.KeepStoredChainConfig = true
+			db, err := startGenesisFromDisk(t, cfg)
+			require.NoError(t, err)
+			CheckGenesisForTest(t, db, chainspec.Mainnet.GenesisHash, chainspec.Mainnet.Genesis())
+		})
+	}
+}
+
+func TestExplicitPublicChainRejectsCustomGenesis(t *testing.T) {
+	for i, s := range []chainspec.Spec{chainspec.Mainnet, chainspec.Sepolia} {
+		t.Run(s.Name+"_custom", func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			g := PrivateGenesisForTest(s.Name, uint64(73+i))
+			hash := SeedIdentityForTest(t, dirs, g, 0)
+			require.Empty(t, chainspec.ChainSpecsByGenesisHash(hash))
+			cfg := DiskConfigForTest(dirs)
+			ParseStartFlagsForTest(t, cfg, s.Name, true, "--downloader.api.addr=127.0.0.1:1")
+			cfg.KeepStoredChainConfig = true
+			_, err := startGenesisFromDisk(t, cfg)
+			require.Errorf(t, err, "explicit %s accepted custom genesis %s", s.Name, hash)
+			var mismatch *genesiswrite.GenesisMismatchError
+			require.NotErrorAs(t, err, &mismatch)
+			message := strings.ReplaceAll(err.Error(), dirs.DataDir, "datadir")
+			require.Regexp(t, "(?i)custom|genesis|unrecognized|unrecognised", message)
+		})
+	}
+}
+
+func TestUnnamedGenesisOverridePreservesPrivateNameAfterStateReset(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	spec := chainspec.Mainnet
+	private := NamedGenesisForTest(spec, "private-shadow")
+	require.Equal(t, spec.GenesisHash, SeedIdentityForTest(t, dirs, private, 0))
+	ResetStartupStateForTest(t, dirs, spec.GenesisHash)
+
+	t.Run("override", func(t *testing.T) {
+		cfg := DiskConfigForTest(dirs)
+		file := GenesisFileFlagForTest(t, dirs, NamedGenesisForTest(spec, ""))
+		ParseStartFlagsForTest(t, cfg, spec.Name, false, file, "--downloader.api.addr=127.0.0.1:1")
+		db, err := startGenesisFromDisk(t, cfg)
+		require.NoError(t, err)
+		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+			saved, err := rawdb.ReadGenesis(tx)
+			require.NoError(t, err)
+			require.NotNil(t, saved)
+			require.NotNil(t, saved.Config)
+			assert.Equal(t, private.Config.ChainName, saved.Config.ChainName, "saved genesis name")
+			return nil
+		}))
+		CheckGenesisForTest(t, db, spec.GenesisHash, private)
+	})
+	cfg := DiskConfigForTest(dirs)
+	ParseStartFlagsForTest(t, cfg, spec.Name, true, "--downloader.api.addr=127.0.0.1:1")
+	_, err := startGenesisFromDisk(t, cfg)
+	require.ErrorContains(t, err, `explicit chain "mainnet" does not match custom genesis`)
+}
+
+func TestMissingConfigRestoresSavedMainnet(t *testing.T) {
+	spec := chainspec.Mainnet
+	dirs := datadir.New(t.TempDir())
+	hash := SeedIdentityForTest(t, dirs, spec.Genesis(), 0)
+	db := IdentityDBForTest(t, dirs)
+	err := db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.ConfigTable, hash[:])
+	})
+	db.Close()
+	require.NoError(t, err)
+
+	cfg := DiskConfigForTest(dirs)
+	ParseStartFlagsForTest(t, cfg, spec.Name, false, "--downloader.api.addr=127.0.0.1:1")
+	require.False(t, cfg.ExplicitChain)
+	db = IdentityDBForTest(t, dirs)
+	chainConfig, _, err := setupGenesis(db, cfg, dirs, log.New(), nil)
+	db.Close()
+	require.NoError(t, err)
+	require.Equal(t, spec.Config, chainConfig)
+
+	db = IdentityDBForTest(t, dirs)
+	defer db.Close()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		stored, err := rawdb.ReadChainConfig(tx, spec.GenesisHash)
+		require.NoError(t, err)
+		require.Equal(t, spec.Config, stored)
+		return nil
+	}))
 }
