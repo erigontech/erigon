@@ -268,6 +268,9 @@ type SharedDomains struct {
 	// mem batch before consulting the underlying tx. Used by the block builder
 	// to read from the FCU's published SD without writing to it.
 	parent *SharedDomains
+	// batchParent tells that parent came from WithParent: a finished batch that nothing writes any more, so as-of and
+	// storage prefix reads also resolve through it.
+	batchParent bool
 
 	// stateCache is an optional cache for state data (accounts, storage, code);
 	// cacheApplier is its authoritative writer handle (commit/unwind only).
@@ -366,7 +369,13 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 		baseTxWritable:   kv.UnderlyingTxIsWritable(generationTx),
 		baseStateVersion: stateVersion,
 		localCacheUnwind: o.localCacheUnwind,
+		parent:           o.parent,
+		batchParent:      o.parent != nil,
 		commitmentV3:     trieCfg.Variant == commitment.VariantCommitmentV3,
+	}
+
+	if o.parent != nil {
+		sd.baseStateVersion = o.parent.baseStateVersion + 1
 	}
 
 	if o.mem != nil {
@@ -391,6 +400,10 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 		sd.collector = p.MetricsCollector()
 	}
 	sd.sdCtx = commitmentdb.NewSharedDomainsCommitmentContext(sd, commitment.ModeDirect, tx.Debug().Dirs().Tmp, trieCfg)
+
+	if o.parent != nil {
+		sd.sdCtx.AllowParentCommits()
+	}
 
 	// The pin controller is aggregator-scoped (co-located with branchCache) so pin
 	// residency ages by block-access recency across all SharedDomains, not per-SD.
@@ -1110,6 +1123,10 @@ func (sd *SharedDomains) SetDiscardCommitment(v bool) {
 	sd.discardCommitment = v
 }
 
+type layeredPrefixIterator interface {
+	IteratePrefixOver(parent kv.TemporalMemBatch, prefix []byte, roTx kv.Tx, it func(k []byte, v []byte) (cont bool, err error)) error
+}
+
 func (sd *SharedDomains) IteratePrefix(domain kv.Domain, prefix []byte, roTx kv.Tx, it func(k []byte, v []byte) (cont bool, err error)) error {
 	if domain == kv.StorageDomain && len(sd.wipedStorage) > 0 {
 		if len(prefix) < length.Addr {
@@ -1118,6 +1135,9 @@ func (sd *SharedDomains) IteratePrefix(domain kv.Domain, prefix []byte, roTx kv.
 		if sd.StorageWiped(prefix) {
 			roTx = nil
 		}
+	}
+	if layered, ok := sd.mem.(layeredPrefixIterator); ok && sd.batchParent && sd.parent != nil && domain == kv.StorageDomain {
+		return layered.IteratePrefixOver(sd.parent.mem, prefix, roTx, it)
 	}
 	return sd.mem.IteratePrefix(domain, prefix, roTx, it)
 }
@@ -1915,11 +1935,17 @@ func (sd *SharedDomains) DomainLogMetrics() map[kv.Domain][]any {
 }
 
 func (sd *SharedDomains) GetAsOf(domain kv.Domain, key []byte, ts uint64) (v []byte, ok bool, err error) {
-	return sd.mem.GetAsOf(domain, key, ts)
+	if v, ok, err = sd.mem.GetAsOf(domain, key, ts); err != nil || ok || !sd.batchParent || sd.parent == nil {
+		return v, ok, err
+	}
+	return sd.parent.mem.GetAsOf(domain, key, ts)
 }
 
 func (sd *SharedDomains) HistorySeek(domain kv.Domain, key []byte, ts uint64) (v []byte, ok bool, err error) {
-	return sd.mem.HistorySeek(domain, key, ts)
+	if v, ok, err = sd.mem.HistorySeek(domain, key, ts); err != nil || ok || !sd.batchParent || sd.parent == nil {
+		return v, ok, err
+	}
+	return sd.parent.mem.HistorySeek(domain, key, ts)
 }
 
 // DomainPut

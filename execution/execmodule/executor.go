@@ -139,7 +139,7 @@ func (pe *PipelineExecutor) pruneStages(ctx context.Context, tx kv.RwTx, initial
 
 // CommitCycleFn commits the cycle. If another cycle will run after ShouldBreak,
 // hasMore is true. The callback can return a fresh transaction and shared domains
-// or leave either nil to keep the current one.
+// or leave either nil to keep the current one. With fresh shared domains it takes over the old ones, and must close them.
 type CommitCycleFn func(ctx context.Context, hasMore bool, sd *execctx.SharedDomains) (kv.TemporalRwTx, *execctx.SharedDomains, error)
 
 // PruneFn replaces the in-loop pe.sync.RunPrune call. It is called after
@@ -161,7 +161,7 @@ type RunLoopConfig struct {
 
 // RunLoop runs sync.Run → PruneFn → ShouldBreak → CommitCycle in a hasMore loop.
 // Exits when Run returns hasMore=false, ShouldBreak returns true, or on error.
-// Returns the final tx and operational SD, owned by the caller (commit if CommitCycle didn't, then close). Intermediate SDs are closed here.
+// Returns the final tx and operational SD, owned by the caller (commit if CommitCycle didn't, then close). CommitCycle closes intermediate SDs.
 func (pe *PipelineExecutor) RunLoop(ctx context.Context, sd *execctx.SharedDomains, tx kv.TemporalRwTx, cfg RunLoopConfig) (kv.TemporalRwTx, *execctx.SharedDomains, error) {
 	for hasMore := true; hasMore; {
 		var err error
@@ -189,12 +189,8 @@ func (pe *PipelineExecutor) RunLoop(ctx context.Context, sd *execctx.SharedDomai
 		if newTx != nil {
 			tx = newTx
 		}
-		// CommitCycle committed sd and handed back a fresh one for the next
-		// iteration: close the spent SD and continue on the fresh one. The exit
-		// SD (newSD == nil) is returned for the caller to finalize, never closed
-		// here.
+		// The exit SD (newSD == nil) is returned for the caller to finalize, never closed here.
 		if newSD != nil {
-			sd.Close()
 			sd = newSD
 		}
 	}
@@ -299,96 +295,156 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		_, err := pruner.pruneStages(ctx, tx, initialCycle, 0)
 		return err
 	}
-	// From the second batch on, a batch executes over roTx while pruning prunes and commits in its own write tx. The
-	// batch then commits in a new write tx.
+	// From the second batch on, a batch executes over roTx while writer prunes, and then commits it. Meanwhile the next
+	// batch executes with the batch in commit as its parent.
 	var roTx kv.TemporalTx
-	var pruning *startupPrune
+	var writer *batchWriter
+	var parent *execctx.SharedDomains
+	var committing bool
+	var restoreUncommitted func() // drops the notifications of the batch in commit and of all later ones
 	releaseRoTx := func() {
 		if roTx != nil {
 			roTx.Rollback()
 			roTx = nil
 		}
 	}
-	stopPrune := func() {
-		if pruning != nil {
-			pruning.stop()
-			pruning = nil
+	releaseParent := func(sd *execctx.SharedDomains) {
+		sd.SetParent(nil)
+		if parent != nil {
+			parent.Close()
+			parent = nil
+		}
+	}
+	stopWriter := func() {
+		if writer != nil {
+			writer.stop()
+			writer = nil
+		}
+		if parent != nil {
+			parent.Close()
+			parent = nil
 		}
 		releaseRoTx()
 	}
-	defer stopPrune()
-	commitInNewTx := func(commit func(kv.TemporalRwTx) error) error {
-		err := pruning.wait()
-		pruning = nil
-		if err != nil {
-			return fmt.Errorf("prune: %w", err)
+	defer stopWriter()
+	finishCommit := func() error {
+		if !committing {
+			return nil
 		}
-		// While the batch's read tx is open, MDBX can not reuse the pages that prune freed.
+		committing = false
+		if err := writer.wait(); err != nil {
+			restoreNotifications = restoreUncommitted
+			return fmt.Errorf("ProcessFrozenBlocks: flush+commit: %w", err)
+		}
+		restoreUncommitted = nil
+		pe.observeStateTransition(ctx, StateTransitionStartupCommitComplete)
+		return nil
+	}
+	// nextBatch opens the batch after sd. An uncommitted sd becomes the parent of the next batch, and must not be handed
+	// over to the writer before this call.
+	nextBatch := func(sd *execctx.SharedDomains, committed bool) (kv.TemporalRwTx, *execctx.SharedDomains, error) {
+		newRoTx, err := pe.db.BeginTemporalRo(ctx) //nolint:gocritic
+		if err != nil {
+			return nil, nil, err
+		}
+		var opts []execctx.SharedDomainOption
+		if !committed {
+			// The next batch reads sd's memory, so the last block's deferred commitment updates must be there.
+			if err := sd.FlushPendingUpdates(newRoTx); err != nil {
+				newRoTx.Rollback()
+				return nil, nil, err
+			}
+			opts = append(opts, execctx.WithParent(sd))
+		}
+		newSD, err := execctx.NewSharedDomains(ctx, newRoTx, pe.logger, opts...)
+		if err == nil {
+			err = newSD.InitBlockOverlay(newRoTx)
+		}
+		if err == nil && !committed {
+			err = sd.BlockOverlay().Flush(ctx, newSD.BlockOverlay())
+		}
+		if err != nil {
+			if newSD != nil {
+				newSD.Close()
+			}
+			newRoTx.Rollback()
+			return nil, nil, err
+		}
+		// MDBX can not reuse pages that the previous snapshot still sees.
 		releaseRoTx()
-		tx, err := pe.db.BeginTemporalRw(ctx) //nolint:gocritic
-		if err != nil {
-			return err
+		roTx = newRoTx
+		if committed {
+			sd.Close()
 		}
-		defer tx.Rollback()
-		return commit(tx)
+		tx = newSD.BlockOverlay()
+		return tx, newSD, nil
 	}
 	tx, doms, err = pe.RunLoop(ctx, doms, tx, RunLoopConfig{
 		InitialCycle: initialCycle,
 		PruneFn: func(ctx context.Context, initialCycle bool, rwtx kv.TemporalRwTx, sd *execctx.SharedDomains) error {
-			if roTx != nil {
+			if writer != nil {
 				return nil
 			}
 			return prune(ctx, rwtx)
 		},
 		CommitCycle: func(ctx context.Context, hasMore bool, sd *execctx.SharedDomains) (kv.TemporalRwTx, *execctx.SharedDomains, error) {
-			// The boundary is read after the flush: the batch's own changesets keep their blocks out of the files.
-			var collateToTxNum uint64
 			commit := func(tx kv.TemporalRwTx) error {
-				return sd.Commit(ctx, tx, func(tx kv.RwTx) (err error) {
+				// The boundary is read after the flush: the batch's own changesets keep their blocks out of the files.
+				var collateToTxNum uint64
+				if err := sd.Commit(ctx, tx, func(tx kv.RwTx) (err error) {
 					collateToTxNum, err = execfinality.ResolveTxNum(ctx, tx, pe.sync.Cfg().MaxReorgDepth, initialCycle, pe.blockReader.TxnumReader())
 					return err
 				}, func(kv.RwTx) error {
 					pe.observeStateTransition(ctx, StateTransitionStartupCommitReady)
 					return nil
-				})
+				}); err != nil {
+					return err
+				}
+				// Kick file building so snapshot files advance as PFB processes frozen blocks.
+				pe.db.BuildFilesInBackground(collateToTxNum)
+				return nil
 			}
-			// The spent SD is closed by RunLoop; a fresh one opens for the next cycle.
-			var err error
-			if roTx == nil {
-				err = commit(tx)
-			} else {
-				err = commitInNewTx(commit)
+			if writer == nil {
+				if err := commit(tx); err != nil {
+					return nil, nil, fmt.Errorf("ProcessFrozenBlocks: flush+commit: %w", err)
+				}
+				restoreNotifications = nil
+				pe.observeStateTransition(ctx, StateTransitionStartupCommitComplete)
+				if !hasMore {
+					return nil, nil, nil
+				}
+				nextTx, nextSD, err := nextBatch(sd, true)
+				if err != nil {
+					return nil, nil, err
+				}
+				writer = startBatchWriter(ctx, pe.db, prune)
+				restoreNotifications = hook.CheckpointNotifications()
+				hook.NotifySyncState(roTx)
+				return nextTx, nextSD, nil
 			}
-			releaseRoTx()
-			if err != nil {
-				return nil, nil, fmt.Errorf("ProcessFrozenBlocks: flush+commit: %w", err)
+			// Batches commit in order: the previous one must succeed before sd is handed over.
+			if err := finishCommit(); err != nil {
+				return nil, nil, err
 			}
-			restoreNotifications = nil
-			pe.observeStateTransition(ctx, StateTransitionStartupCommitComplete)
-			// Kick file building so snapshot files advance as PFB processes frozen blocks.
-			pe.db.BuildFilesInBackground(collateToTxNum)
-			// Only another execution cycle needs a rollback checkpoint and a prune.
+			releaseParent(sd)
+			var nextTx kv.TemporalRwTx
+			var nextSD *execctx.SharedDomains
+			if hasMore {
+				var err error
+				if nextTx, nextSD, err = nextBatch(sd, false); err != nil {
+					return nil, nil, err
+				}
+				parent = sd
+			}
+			writer.commit(commit, hasMore)
+			committing = true
+			restoreUncommitted, restoreNotifications = restoreNotifications, nil
 			if !hasMore {
-				return nil, nil, nil
+				return nil, nil, finishCommit()
 			}
 			restoreNotifications = hook.CheckpointNotifications()
-			newRoTx, err := pe.db.BeginTemporalRo(ctx) //nolint:gocritic
-			if err != nil {
-				return nil, nil, err
-			}
-			roTx = newRoTx
-			newSD, err := execctx.NewSharedDomains(ctx, roTx, pe.logger)
-			if err != nil {
-				return nil, nil, err
-			}
-			if err := newSD.InitBlockOverlay(roTx); err != nil {
-				newSD.Close()
-				return nil, nil, err
-			}
-			pruning = startPrune(ctx, pe.db, prune)
-			tx = newSD.BlockOverlay()
 			hook.NotifySyncState(roTx)
-			return tx, newSD, nil
+			return nextTx, nextSD, nil
 		},
 		ShouldBreak: func(curTx kv.TemporalRwTx) (bool, error) {
 			if pe.blockReader.FrozenBlocks() > 0 {
@@ -402,7 +458,11 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			return sawZeroBlocksTimes > 2, nil
 		},
 	})
-	stopPrune() // the rejected-tail cleanup needs the write tx
+	commitErr := finishCommit()
+	stopWriter() // the rejected-tail cleanup needs the write tx
+	if commitErr != nil {
+		return commitErr
+	}
 	if err != nil {
 		bad, ok := errors.AsType[*stagedsync.RejectedBlockError](err)
 		if !ok {

@@ -64,6 +64,7 @@ type sd interface {
 }
 
 type SharedDomainsCommitmentContext struct {
+	parentCommits bool // see AllowParentCommits
 	sharedDomains sd
 	updates       *commitment.Updates
 	feed          *commitment.Feed
@@ -216,6 +217,10 @@ func (sdc *SharedDomainsCommitmentContext) ResetPendingUpdates() {
 		sdc.pendingUpdate = nil
 	}
 }
+
+// AllowParentCommits lets the parent batch commit while this one folds. The parent's memory holds every key that commit
+// writes, so each fold worker reads the same state on any snapshot and needs no shared reader.
+func (sdc *SharedDomainsCommitmentContext) AllowParentCommits() { sdc.parentCommits = true }
 
 // HasPendingUpdate returns true if there is a pending update to flush.
 func (sdc *SharedDomainsCommitmentContext) HasPendingUpdate() bool {
@@ -872,6 +877,10 @@ func (sdc *SharedDomainsCommitmentContext) concurrentTrieContextFactory(foldCtx 
 	// same transaction; only the worker's own view is per-worker.
 	sharedSource := sdc.stateReader != nil && !sdc.stateReader.BindsWorkerTx()
 	caller := resolveCallerView(tx)
+	if sdc.parentCommits {
+		// That commit also prunes steps which only newer files hold, so a worker must open files and DB together.
+		pin, caller = nil, callerView{writer: true}
+	}
 
 	// Workers that cannot read on their own view fall back to this one reader
 	// over the caller's tx, taken in turns. It is built here and not in the

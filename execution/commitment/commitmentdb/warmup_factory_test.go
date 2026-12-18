@@ -275,6 +275,29 @@ func TestConcurrentTrieContextKeepsWorkerTxOnSameSnapshot(t *testing.T) {
 	require.Equal(t, []byte("worker-view"), enc)
 }
 
+// The parent's memory hides the keys that its commit writes, so a commit under the fold must not push the workers onto
+// one shared reader.
+func TestConcurrentTrieContextKeepsWorkerTxAfterParentCommit(t *testing.T) {
+	t.Parallel()
+	caller := &snapshotTx{viewID: 7, val: []byte("caller-snapshot")}
+	db := &snapshotDB{viewID: 8, val: []byte("worker-view")}
+	sdc, _ := newSnapshotSdc(t)
+	sdc.AllowParentCommits()
+
+	factory, drain := sdc.concurrentTrieContextFactory(t.Context(), db, nil, caller, 0, nil)
+	trieCtx, cleanup := factory(t.Context())
+	defer func() {
+		cleanup()
+		for _, c := range drain() {
+			c.Close()
+		}
+	}()
+
+	enc, _, err := trieCtx.Branch([]byte("prefix"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("worker-view"), enc)
+}
+
 func foldConcurrently(t *testing.T, factory commitment.TrieContextFactory) (vals [][]byte, errs []error) {
 	t.Helper()
 	const workers = 8
