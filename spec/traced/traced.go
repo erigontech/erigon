@@ -1279,6 +1279,35 @@ var StateLastFullyCoveredStep = Translation{
 	},
 }
 
+// StateDirtyFilesV4FrontierEndTxNForStep is the recorded translation of 6
+// rules into db/state/dirty_files.go, DirtyFiles.V4FrontierEndTxNForStep.
+//
+// Rules carried:
+//   - Coordinates.Span, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.endsInsideStep, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.spansOverlap, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.tail, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.the_frontier_test_does_not_look_at_where_a_span_begins, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/state.DirtyFiles.V4FrontierEndTxNForStep].
+//
+// Code hash 22f709400a881dfe; a test runs it.
+var StateDirtyFilesV4FrontierEndTxNForStep = Translation{
+	File:     "db/state/dirty_files.go",
+	Decl:     "DirtyFiles.V4FrontierEndTxNForStep",
+	Hash:     "22f709400a881dfe",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_Span,
+		Coordinates_a_tail_must_be_anchored_at_the_frontier_not_the_step_start,
+		Coordinates_endsInsideStep,
+		Coordinates_spansOverlap,
+		Coordinates_tail,
+		Coordinates_the_frontier_test_does_not_look_at_where_a_span_begins,
+	},
+}
+
 // StateFilesItemIsRawTxN is the recorded translation of 2 rules into
 // db/state/dirty_files.go, FilesItem.IsRawTxN.
 //
@@ -1339,6 +1368,33 @@ var StateVisibilityRefusal = Translation{
 		Availability_a_contiguous_listing_names_no_gap,
 		Availability_a_gap_is_named_by_the_absent_range,
 		Availability_gapAfter,
+	},
+}
+
+// StateDomainDomainRetireDestPaths is the recorded translation of 6 rules
+// into db/state/domain.go, Domain.domainRetireDestPaths.
+//
+// Rules carried:
+//   - Coordinates.Span, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.endsInsideStep, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.spansOverlap, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.tail, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.the_frontier_test_does_not_look_at_where_a_span_begins, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash bd6b1157462cc94f; a test runs it.
+var StateDomainDomainRetireDestPaths = Translation{
+	File:     "db/state/domain.go",
+	Decl:     "Domain.domainRetireDestPaths",
+	Hash:     "bd6b1157462cc94f",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_Span,
+		Coordinates_a_tail_must_be_anchored_at_the_frontier_not_the_step_start,
+		Coordinates_endsInsideStep,
+		Coordinates_spansOverlap,
+		Coordinates_tail,
+		Coordinates_the_frontier_test_does_not_look_at_where_a_span_begins,
 	},
 }
 
@@ -1572,6 +1628,33 @@ var ExecctxSharedDomainsResolvePrevVal = Translation{
 		Lookup_a_disposition_never_answers_absent,
 		Lookup_a_private_holding_still_reads,
 		Lookup_readAnswer,
+	},
+}
+
+// StateHistoryHistoryRetireDestPaths is the recorded translation of 6 rules
+// into db/state/history.go, History.historyRetireDestPaths.
+//
+// Rules carried:
+//   - Coordinates.Span, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.endsInsideStep, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.spansOverlap, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.tail, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.the_frontier_test_does_not_look_at_where_a_span_begins, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 8d87f9e5347cd5db; a test runs it.
+var StateHistoryHistoryRetireDestPaths = Translation{
+	File:     "db/state/history.go",
+	Decl:     "History.historyRetireDestPaths",
+	Hash:     "8d87f9e5347cd5db",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_Span,
+		Coordinates_a_tail_must_be_anchored_at_the_frontier_not_the_step_start,
+		Coordinates_endsInsideStep,
+		Coordinates_spansOverlap,
+		Coordinates_tail,
+		Coordinates_the_frontier_test_does_not_look_at_where_a_span_begins,
 	},
 }
 

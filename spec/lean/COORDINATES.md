@@ -67,7 +67,7 @@ which is what makes it an interface rather than a convention.
 The division is per txNum. The names are per step. So when `e` falls inside a
 step — which is every mode C or D unwind — that step holds txNums on **both
 sides of the handover at once**, and no step-granular decision can implement the
-boundary. `a_mid_step_end_straddles_its_step` is the statement, and the four
+boundary. `a_mid_step_end_straddles_its_step` is the statement, and the five
 sections below are the ways it bites.
 
 ### A coverage end is exclusive
@@ -107,6 +107,20 @@ straddled. Any code assuming a monotone frontier assumes those two modes away.
 `Domain.dirtyFilesEndTxNumMinimax` deliberately advances a domain's visible end
 to a mid-step coordinate, and the guard that panics when a visible end falls
 (`ForbidVisibilityLowering`) is the same fact approached from the other side.
+
+### A frontier is where coverage ends, not where a file begins
+
+Retire writes the straddled step's remainder as a tail, and the tail has to start
+at the frontier. Locating that frontier by asking which file *starts* inside the
+step finds the straddler mode C leaves behind and misses what a mode D split emit
+produces — one wide span covering several steps and ending mid-step. Missed, the
+tail is anchored at the step's first txNum instead and re-declares a range the
+wide span already holds; the overlap leaves one of the two invisible, so the
+entity's coverage stops at the frontier while the rest of the step advances, and
+prune has already dropped the writable store's copy of the range.
+`the_frontier_test_does_not_look_at_where_a_span_begins` says the test may not ask
+where a span starts, and
+`a_tail_must_be_anchored_at_the_frontier_not_the_step_start` carries both bounds.
 
 ## What this is for
 

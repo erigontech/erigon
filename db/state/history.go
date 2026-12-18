@@ -135,20 +135,16 @@ func (h *History) retireSubsumedV4ItemsInRange(rangeStart, rangeEnd uint64) []*F
 	return RetireSubsumedV4ItemsInRange(h.dirtyFiles, h.stepSize, h.FilenameBase, h.logger, rangeStart, rangeEnd)
 }
 
-// historyRetireDestPaths returns the (.v, .ef) paths retire's collate
-// should write for this step, plus isV4Tail indicating whether the
-// paths are v4 #2 form (raw-txN, non-aligned start) or standard
-// step-aligned. Under the universal two-v4-then-merge lifecycle,
-// retire produces the tail file [frontier, stepEnd) when v4 files
-// already cover [step*ss, frontier); background merge composes the
-// step's tiles into a standard step-aligned file later.
-// historyRetireDestPaths returns the .v and .ef paths retire's collate
-// should write, plus the raw fromTxN that goes into the file name AND
-// the multiencseq encoding base. isV4Tail reports whether v4 #2 tail
-// naming was chosen. Callers must use the returned fromTxN as the
-// seq/builder base so the reader (which parses fromTxN back from the
-// file name via parseV4VBaseName/parseV4EFBaseName) sees the same base
-// at Reset time — mismatch produces Seek values shifted by
+// spec:Coordinates.tail
+// spec:Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start
+//
+// historyRetireDestPaths returns the (.v, .ef) paths retire's collate should
+// write for this step, plus the raw fromTxN that goes into the file name AND
+// the multiencseq encoding base. isV4Tail reports whether the v4 #2 tail form
+// [frontier, stepEnd) was chosen over the standard step-aligned one. Callers
+// must use the returned fromTxN as the seq/builder base so the reader (which
+// parses fromTxN back from the file name via parseV4VBaseName/parseV4EFBaseName)
+// sees the same base at Reset time — mismatch produces Seek values shifted by
 // (step_start - tail_start).
 func (h *History) historyRetireDestPaths(step kv.Step) (vPath, efPath string, fromTxN uint64, isV4Tail bool) {
 	if endTxN, ok := h.dirtyFiles.V4FrontierEndTxNForStep(h.stepSize, step); ok {

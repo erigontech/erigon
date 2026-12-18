@@ -47,14 +47,17 @@ var _ = traced.Availability_gapAfter
 var _ = traced.Availability_readable
 var _ = traced.Availability_remnants
 var _ = traced.Availability_the_cause_is_the_level_that_lowers_the_starting_cap
+var _ = traced.Coordinates_Span
 var _ = traced.Coordinates_a_mid_step_end_is_strictly_inside_its_step
 var _ = traced.Coordinates_a_mid_step_end_straddles_its_step
+var _ = traced.Coordinates_a_tail_must_be_anchored_at_the_frontier_not_the_step_start
 var _ = traced.Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum
 var _ = traced.Coordinates_aligned
 var _ = traced.Coordinates_answeredByFiles
 var _ = traced.Coordinates_answeredByWritable
 var _ = traced.Coordinates_coverageAfterUnwind
 var _ = traced.Coordinates_coverageOf
+var _ = traced.Coordinates_endsInsideStep
 var _ = traced.Coordinates_firstStepNotInFiles
 var _ = traced.Coordinates_firstTxNum
 var _ = traced.Coordinates_lastCovered
@@ -62,9 +65,12 @@ var _ = traced.Coordinates_lastFullyCovered
 var _ = traced.Coordinates_lastTxNum
 var _ = traced.Coordinates_lastTxNum_is_before_next_first
 var _ = traced.Coordinates_modes_c_and_d_cut_coverage_into_a_step
+var _ = traced.Coordinates_spansOverlap
 var _ = traced.Coordinates_stepOf
 var _ = traced.Coordinates_step_contains_its_txNums
 var _ = traced.Coordinates_straddler_sits_above_the_last_fully_covered_step
+var _ = traced.Coordinates_tail
+var _ = traced.Coordinates_the_frontier_test_does_not_look_at_where_a_span_begins
 var _ = traced.Coordinates_the_handover_is_total_and_disjoint
 var _ = traced.Lookup_Near
 var _ = traced.Lookup_Teardown
@@ -112,8 +118,14 @@ var _ = (*CursorItem).advanceDB
 // Coordinates.a_mid_step_end_straddles_its_step, Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, Coordinates.coverageOf
 var _ = (*CursorItem).setDBRow
 
+// Coordinates.Span, Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start, Coordinates.endsInsideStep, Coordinates.spansOverlap, Coordinates.tail, Coordinates.the_frontier_test_does_not_look_at_where_a_span_begins
+var _ = (*DirtyFiles).V4FrontierEndTxNForStep
+
 // Coordinates.coverageAfterUnwind, Coordinates.modes_c_and_d_cut_coverage_into_a_step
 var _ = (*Domain).dirtyFilesEndTxNumMinimax
+
+// Coordinates.Span, Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start, Coordinates.endsInsideStep, Coordinates.spansOverlap, Coordinates.tail, Coordinates.the_frontier_test_does_not_look_at_where_a_span_begins
+var _ = (*Domain).domainRetireDestPaths
 
 // Coordinates.firstStepNotInFiles, Coordinates.straddler_sits_above_the_last_fully_covered_step
 var _ = (*DomainRoTx).FirstStepNotInFiles
@@ -138,6 +150,9 @@ var _ = (*DomainRoTx).pushDBCursors
 
 // Coordinates.a_mid_step_end_is_strictly_inside_its_step, Coordinates.aligned
 var _ = (*FilesItem).IsRawTxN
+
+// Coordinates.Span, Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start, Coordinates.endsInsideStep, Coordinates.spansOverlap, Coordinates.tail, Coordinates.the_frontier_test_does_not_look_at_where_a_span_begins
+var _ = (*History).historyRetireDestPaths
 
 // Retention.a_served_span_is_not_in_the_read_listing, Retention.holding_is_not_reading, Retention.mayAdmit
 var _ = (*InvertedIndex).setReadFrontier

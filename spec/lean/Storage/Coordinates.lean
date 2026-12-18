@@ -38,7 +38,7 @@
   step, and a step is the unit almost every decision in the code reaches for.
   When `e` falls inside a step — every mode C or D unwind — that step holds
   txNums on both sides of the handover at once, so no step-granular decision can
-  implement the boundary. Four concrete ways that bit:
+  implement the boundary. Five concrete ways that bit:
 
   * A coverage end is **exclusive**. A file named `from-to` answers up to
     `to-1`; a stamp claiming `to` claims a txNum the file does not hold.
@@ -54,6 +54,10 @@
   * **Coverage does not only rise.** Mode C and D lower `e` to a non-aligned
     coordinate, returning a filed step to straddled. Anything assuming a
     monotone frontier assumes those modes away.
+  * **A frontier is where coverage ends, not where a file begins.** The tail
+    retire writes for a straddled step must start at the frontier. Locating it by
+    asking which file *starts* inside the step misses the wide span a mode D split
+    emit produces, and the tail then re-declares a range that span already holds.
 
   What is deliberately not here: which spans a node holds, when files are built
   or merged, and what a read returns once a source is chosen. Those belong to
@@ -241,6 +245,51 @@ theorem modes_c_and_d_cut_coverage_into_a_step
     rcases hcd with hm | hm <;> simp [coverageAfterUnwind, hm]
   rw [hcov]
   exact ⟨hstrict, a_mid_step_end_straddles_its_step h.stepSize (target + 1) hss hmid⟩
+
+/-- A published file's span, `[startTxNum, endTxNum)`. -/
+structure Span where
+  startTxNum : Nat
+  endTxNum : Nat
+
+/-- Two spans share at least one txNum. -/
+def spansOverlap (a b : Span) : Bool :=
+  decide (a.startTxNum < b.endTxNum) && decide (b.startTxNum < a.endTxNum)
+
+/-- Whether a span's coverage end falls strictly inside step `s`. This is the
+    test that locates a straddled step's frontier. -/
+def endsInsideStep (ss : Nat) (s : Step) (f : Span) : Bool :=
+  decide (firstTxNum ss s < f.endTxNum) && decide (f.endTxNum < firstTxNum ss (s + 1))
+
+/-- The file retire writes for the remainder of step `s`, anchored at
+    `fromTxNum` and running to the step's end. -/
+def tail (ss : Nat) (s : Step) (fromTxNum : Nat) : Span :=
+  { startTxNum := fromTxNum, endTxNum := firstTxNum ss (s + 1) }
+
+/-- **A frontier is where coverage ends, not where a file begins.** A span whose
+    end falls inside a step is that step's frontier however far below the step
+    it starts, so the test may not ask where it starts — a regeneration emits one
+    wide span ending mid-step, and requiring an aligned start hides it. -/
+theorem the_frontier_test_does_not_look_at_where_a_span_begins
+    (ss : Nat) (s : Step) (a b e : Nat) :
+    endsInsideStep ss s ⟨a, e⟩ = endsInsideStep ss s ⟨b, e⟩ := rfl
+
+/-- **A tail must be anchored at the frontier.** Both bounds are in it: anchored
+    at the step's first txNum the tail re-declares a range the span ending inside
+    that step already holds, and anchored at that end it does not. Overlap is not
+    merely untidy - the tail supersedes the file holding the range, and prune has
+    already dropped the writable store's copy. -/
+theorem a_tail_must_be_anchored_at_the_frontier_not_the_step_start
+    (ss : Nat) (s : Step) (f : Span)
+    (hwf : f.startTxNum < f.endTxNum)
+    (hin : endsInsideStep ss s f = true) :
+    spansOverlap (tail ss s (firstTxNum ss s)) f = true ∧
+      spansOverlap (tail ss s f.endTxNum) f = false := by
+  simp only [endsInsideStep, Bool.and_eq_true, decide_eq_true_eq] at hin
+  obtain ⟨hlo, hhi⟩ := hin
+  have hstart : f.startTxNum < firstTxNum ss (s + 1) := Nat.lt_trans hwf hhi
+  refine ⟨?_, ?_⟩
+  · simp [tail, spansOverlap, hlo, hstart]
+  · simp [tail, spansOverlap]
 
 /-- **Alignment must not gate the offer.** Modes C and D are the normal way a
     coverage end stops being step-aligned, so a publisher that emits only

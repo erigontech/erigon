@@ -709,3 +709,24 @@ func TestOpenDirtyFilesReopensV4RawTxNFile(t *testing.T) {
 	require.Equal(t, endTxN, opened.endTxNum)
 	require.Equal(t, v4Name, filepath.Base(opened.decompressor.FilePath()))
 }
+
+// TestDirtyFiles_V4FrontierEndTxNForStep_WideRegenFileAnchorsItsOwnStep pins
+// that the frontier is where coverage stops, not where a file begins. A
+// regeneration may emit one v4 #1 spanning several steps and ending mid-step;
+// the step its end falls in must still anchor its tail there, or retire writes
+// a step-aligned file reaching below the frontier and supersedes the file that
+// holds that range.
+func TestDirtyFiles_V4FrontierEndTxNForStep_WideRegenFileAnchorsItsOwnStep(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(1000)
+	df := newDirtyFiles()
+
+	df.Set(&FilesItem{startTxNum: 1000, endTxNum: 3512}) // wide v4 #1, ends inside step 3
+
+	endTxN, ok := df.V4FrontierEndTxNForStep(stepSize, kv.Step(3))
+	require.True(t, ok, "a wide v4 #1 ending inside step 3 must anchor step 3's tail")
+	require.Equal(t, uint64(3512), endTxN)
+
+	_, ok = df.V4FrontierEndTxNForStep(stepSize, kv.Step(1))
+	require.False(t, ok, "a step the wide file covers whole has no mid-step frontier")
+}

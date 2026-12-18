@@ -248,22 +248,26 @@ func (i *FilesItem) IsRawTxN(stepSize uint64) bool {
 	return i.startTxNum%stepSize != 0 || i.endTxNum%stepSize != 0
 }
 
+// spec:Coordinates.endsInsideStep
+// spec:Coordinates.the_frontier_test_does_not_look_at_where_a_span_begins
+//
 // V4FrontierEndTxNForStep returns the txNum at which this step's v4
 // files stop covering it, or (0, false) when the step holds none.
 // Retire's dest-path helpers anchor the next tail there.
 //
-// A mode-B unwind adds its own v4 file above v4 #1, so the frontier is
-// not always v4 #1's end. It must be the highest end, because prune
-// drops MDBX history as soon as a file covers it: a tail reaching
-// below the frontier would declare a range it can no longer fill, and
-// would supersede the file that holds it.
+// The frontier is where coverage stops, not where a file begins: a
+// regeneration may emit one v4 #1 spanning several steps, so only its
+// end is required to fall inside the step. It must be the highest such
+// end, because prune drops MDBX history as soon as a file covers it: a
+// tail reaching below the frontier would declare a range it can no
+// longer fill, and would supersede the file that holds it.
 func (df *DirtyFiles) V4FrontierEndTxNForStep(stepSize uint64, step kv.Step) (uint64, bool) {
 	stepStart := uint64(step) * stepSize
 	stepEnd := stepStart + stepSize
 	var endTxN uint64
 	var found bool
 	df.Scan(func(item *FilesItem) bool {
-		if item.startTxNum >= stepStart && item.endTxNum < stepEnd && item.endTxNum > endTxN {
+		if item.endTxNum > stepStart && item.endTxNum < stepEnd && item.endTxNum > endTxN {
 			endTxN = item.endTxNum
 			found = true
 		}
