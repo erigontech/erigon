@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -448,40 +447,48 @@ func TestChainTipSyncVerifiesStoredGloasPayloadWhileBehind(t *testing.T) {
 	require.False(t, found)
 
 	targetSlot := headBlock.Block.Slot + 1
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	err = chainTipSync(ctx, log.Root(), cfg, Args{seenSlot: targetSlot - 1, targetSlot: targetSlot})
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		err = chainTipSync(ctx, log.Root(), cfg, Args{seenSlot: targetSlot - 1, targetSlot: targetSlot})
 
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
 	require.Equal(t, 1, engine.newPayloadCalls)
 	require.True(t, cfg.forkChoice.IsPayloadVerified(headRoot))
 }
 
-// expiringContext has expired, but the contexts derived from it have not seen that yet.
+// expiringContext is expired, but contexts derived from it are never notified.
 type expiringContext struct {
 	context.Context
-	expired atomic.Bool
+	done chan struct{}
 }
 
+func (c *expiringContext) Done() <-chan struct{} { return c.done }
+
 func (c *expiringContext) Err() error {
-	if c.expired.Load() {
+	select {
+	case <-c.done:
 		return context.DeadlineExceeded
+	default:
+		return nil
 	}
-	return c.Context.Err()
 }
+
+func (c *expiringContext) AfterFunc(func()) func() bool { return func() bool { return false } }
 
 func TestChainTipSyncReportsTimeoutWhenFetchEndsFirst(t *testing.T) {
 	cfg, graph, headRoot, _, _, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
 	targetSlot := graph.parents[headRoot].Block.Slot + 2
 	synctest.Test(t, func(t *testing.T) {
-		ctx := &expiringContext{Context: t.Context()}
+		ctx := &expiringContext{Context: context.Background(), done: make(chan struct{})}
 		fetch := &chainTipFetch{
 			blocks: make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock]),
 			cancel: func() {},
 		}
 		cfg.pendingTipFetch = fetch
 		time.AfterFunc(time.Second, func() {
-			ctx.expired.Store(true)
+			close(ctx.done)
 			close(fetch.blocks)
 		})
 
