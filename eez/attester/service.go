@@ -131,6 +131,7 @@ type Service struct {
 	// retentions orders the sessions retained: a coarse clock gives two
 	// the same time.
 	retentions uint64
+	counts     counts
 }
 
 // New returns the attester service of cfg, whose L1 must be the rollup's.
@@ -203,7 +204,7 @@ func (s *Service) run(ctx context.Context, stream provepb.Prover_ProveStreamServ
 		p := recover()
 		a.detach(p != nil)
 		if p != nil {
-			rejections(codes.Internal).Inc()
+			s.reject(codes.Internal)
 			s.logger.Error("[eez] attester panicked", "event", "eez.proof_signer.panicked", "client", client.name(), "panic", p, "stack", string(debug.Stack()))
 			err = status.Error(codes.Internal, "internal error")
 		}
@@ -508,6 +509,7 @@ func (a *attachment) block(ctx context.Context, f *provepb.ClientFrame, b *prove
 	a.progress++
 	s := a.svc
 	s.metrics.validated.Inc()
+	s.counts.blocks.Add(1)
 	s.logger.Debug("[eez] block validated", "event", "eez.proof_signer.block_validated", "number", n, "hash", c.block.Hash())
 	return a.validated(f, c)
 }
@@ -597,6 +599,8 @@ func (a *attachment) finalize(ctx context.Context, f *provepb.ClientFrame, fin *
 	}
 	if sig == nil {
 		s.metrics.valid.Inc()
+		s.counts.valid.Add(1)
+		s.counts.last.Store(&Window{From: from, To: to, Hash: hash, At: time.Now()})
 		s.logger.Info("[eez] window valid, not signed in shadow mode", "event", "eez.proof_signer.window_validated", "from", from, "to", to, "hash", hash)
 		// UNIMPLEMENTED would ask the composer for the window again, on a
 		// new session (control-RPC SPEC §5). The stream ends as after a
@@ -604,6 +608,8 @@ func (a *attachment) finalize(ctx context.Context, f *provepb.ClientFrame, fin *
 		return a.reject(f, true, expect(codes.PermissionDenied, "the window is valid; a shadow attester signs none")), true
 	}
 	s.metrics.signed.Inc()
+	s.counts.signed.Add(1)
+	s.counts.last.Store(&Window{From: from, To: to, Hash: hash, Signed: true, At: time.Now()})
 	s.logger.Info("[eez] window signed", "event", "eez.proof_signer.window_signed", "from", from, "to", to, "hash", hash)
 	return a.reply(f, &provepb.ServerFrame_Proof{Proof: &provepb.Proof{PublicInputsHash: hash[:], Proof: sig}}), true
 }
@@ -670,7 +676,7 @@ func (a *attachment) reject(f *provepb.ClientFrame, bound bool, err error) *prov
 	}
 	logf := a.svc.logger.Debug
 	if !rf.expected {
-		rejections(rf.code).Inc()
+		a.svc.reject(rf.code)
 		if a.client.warn(time.Now()) {
 			logf = a.svc.logger.Warn
 		}

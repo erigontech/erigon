@@ -498,25 +498,34 @@ func TestSessionLimits(t *testing.T) {
 func TestClientRoundTrip(t *testing.T) {
 	signer := common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
 	for _, name := range []string{"captured-devnet-anchor-402", "native-devnet-inbound-204", "native-devnet-outbound-216", "native-devnet-mixed-210"} {
-		for transport, connect := range map[string]func(*testing.T, *window) *prove.Client{
-			"dialled": func(t *testing.T, w *window) *prove.Client {
-				client, err := prove.Dial("http://"+listen(t, w, DefaultLimits), signer, w.vkey(), nil)
+		for transport, connect := range map[string]func(*testing.T, *window, *Service) *prove.Client{
+			"dialled": func(t *testing.T, w *window, svc *Service) *prove.Client {
+				client, err := prove.Dial("http://"+listenUnder(t, svc, DefaultAdmission), signer, w.vkey(), nil)
 				require.NoError(t, err)
 				return client
 			},
-			"in process": func(t *testing.T, w *window) *prove.Client {
-				return prove.NewInProcess(newService(t, w, DefaultLimits).InProcess(), signer, w.vkey())
+			"in process": func(t *testing.T, w *window, svc *Service) *prove.Client {
+				return prove.NewInProcess(svc.InProcess(), signer, w.vkey())
 			},
 		} {
 			t.Run(name+" "+transport, func(t *testing.T) {
 				w := loadWindow(t, name)
-				client := connect(t, w)
+				svc := newService(t, w, DefaultLimits)
+				client := connect(t, w, svc)
 				defer client.Close()
 				for range 2 {
 					sig, err := client.Prove(t.Context(), w.proved(t))
 					require.NoError(t, err)
 					require.Equal(t, common.Bytes2Hex(w.minedProof), common.Bytes2Hex(sig))
 				}
+				st := svc.Status()
+				require.Equal(t, uint64(len(w.blocks)), st.BlocksValidated, "the second window resumes the first")
+				require.Equal(t, uint64(2), st.WindowsSigned)
+				require.Zero(t, st.WindowsValidated)
+				require.NotNil(t, st.Attester)
+				require.True(t, st.Last.Signed)
+				require.Equal(t, w.terminal().Number.Uint64(), st.Last.To)
+				require.Empty(t, st.Rejections)
 			})
 		}
 	}
@@ -593,7 +602,9 @@ func TestShadow(t *testing.T) {
 	attester := cfg.Attester
 	cfg.Key, cfg.Attester = nil, common.Address{}
 	cfg.L1 = w.l1(t, w.blocks[0].ParentHash(), nil)
-	addr := listenConfig(t, cfg)
+	svc, err := New(t.Context(), cfg)
+	require.NoError(t, err)
+	addr := listenUnder(t, svc, DefaultAdmission)
 	for range 2 {
 		s, err := dialProver(t, addr).ProveStream(t.Context())
 		require.NoError(t, err)
@@ -623,6 +634,13 @@ func TestShadow(t *testing.T) {
 	win.Batch = &b
 	_, err = client.Prove(t.Context(), win)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	st := svc.Status()
+	require.Nil(t, st.Attester)
+	require.Equal(t, uint64(3), st.WindowsValidated, "two settled on raw streams, one proved")
+	require.Zero(t, st.WindowsSigned)
+	require.False(t, st.Last.Signed)
+	require.Equal(t, map[codes.Code]uint64{codes.FailedPrecondition: 1}, st.Rejections)
+	require.Equal(t, 1, st.Bound, "the client's stream")
 }
 
 // newer is f with an operation added after this build: decoded, it has no
