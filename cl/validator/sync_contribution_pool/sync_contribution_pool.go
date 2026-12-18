@@ -102,7 +102,7 @@ func (s *syncContributionPoolImpl) GetSyncContribution(slot, subcommitteeIndex u
 
 	aggregate, ok := s.syncContributionPoolForAggregates[key] // this should be exposed to the outside world. through Beacon API.
 	// Return a copies.
-	if !ok {
+	if !ok || aggregate.contribution.Signature == common.Bytes96(bls.InfiniteSignature) {
 		// if we dont have it return an empty contribution (no aggregation bits).
 		return &cltypes.Contribution{
 			Slot:              slot,
@@ -197,24 +197,7 @@ func (s *syncContributionPoolImpl) AddSyncCommitteeMessage(headState *state.Cach
 }
 
 // GetSyncAggregate computes and returns the sync aggregate for the sync messages pointing to a given beacon block root.
-/*
-def process_sync_committee_contributions(block: BeaconBlock,
-	contributions: Set[SyncCommitteeContribution]) -> None:
-	sync_aggregate = SyncAggregate()
-	signatures = []
-	sync_subcommittee_size = SYNC_COMMITTEE_SIZE // SYNC_COMMITTEE_SUBNET_COUNT
-
-	for contribution in contributions:
-		subcommittee_index = contribution.subcommittee_index
-		for index, participated in enumerate(contribution.aggregation_bits):
-			if participated:
-				participant_index = sync_subcommittee_size * subcommittee_index + index
-				sync_aggregate.sync_committee_bits[participant_index] = True
-		signatures.append(contribution.signature)
-
-	sync_aggregate.sync_committee_signature = bls.Aggregate(signatures)
-	block.body.sync_aggregate = sync_aggregate
-*/
+// An empty aggregate is returned when there are no participants or their signatures aggregate to the point at infinity.
 func (s *syncContributionPoolImpl) GetSyncAggregate(slot uint64, beaconBlockRoot common.Hash) (*cltypes.SyncAggregate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -261,6 +244,9 @@ func (s *syncContributionPoolImpl) GetSyncAggregate(slot uint64, beaconBlockRoot
 	if err != nil {
 		agg := cltypes.NewSyncAggregateWithSize(bitsSize)
 		agg.SyncCommiteeSignature = bls.InfiniteSignature
+		if errors.Is(err, bls.ErrInfiniteAggregate) {
+			return agg, nil
+		}
 		return agg, err
 	}
 	copy(aggregate.SyncCommiteeSignature[:], aggregateSignature)
