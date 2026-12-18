@@ -192,7 +192,9 @@ func TestRemoveValidatorPQRegistrationMatchesSpecAcrossCopies(t *testing.T) {
 				m.state.RemoveValidatorPQRegistration(validators)
 			}
 			for _, model := range models {
-				require.Equal(t, model.spec, validatorPQRegistrationsOf(model.state), "seed %d step %d", seed, step)
+				if got := validatorPQRegistrationsOf(model.state); !slices.Equal(model.spec, got) {
+					require.Equal(t, model.spec, got, "seed %d step %d", seed, step)
+				}
 			}
 		}
 		for _, model := range models {
