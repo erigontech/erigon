@@ -236,8 +236,8 @@ func Test_WitnessTracer_CapturedNodesReconstructRoot(t *testing.T) {
 	require.NoError(t, err)
 	tr, err := trie.RLPDecode(nodeSet)
 	require.NoError(t, err)
-	got := tr.Hash()
-	require.Equal(t, root, got[:], "captured node-set must reconstruct the commitment root")
+	require.Len(t, root, length.Hash)
+	require.Equal(t, common.Hash(root), tr.Hash(), "captured node-set must reconstruct the commitment root")
 }
 
 func witnessResolvesAbsence(n trie.Node, key []byte, pos int) bool {
@@ -340,8 +340,8 @@ func Test_Witnesses_ExclusionAcrossFoldedExtension(t *testing.T) {
 
 	decoded, err := trie.RLPDecode(setB)
 	require.NoError(t, err)
-	got := decoded.Hash()
-	require.Equal(t, root, got[:], "Witnesses set must reconstruct the root")
+	require.Len(t, root, length.Hash)
+	require.Equal(t, common.Hash(root), decoded.Hash(), "Witnesses set must reconstruct the root")
 
 	assertPresentStrict(t, decoded, acctPlain)
 	require.True(t, witnessResolvesAbsence(decoded.RootNode, commitment.KeyToHexNibbleHash(absentStorageKey), 0),

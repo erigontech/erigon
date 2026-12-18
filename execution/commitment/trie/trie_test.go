@@ -487,16 +487,8 @@ func TestShortNode(t *testing.T) {
 	shortNode := &ShortNode{Key: extensionKeyNibbles, Val: valNode}
 	trie := NewTestRLPTrie(common.Hash{})
 	trie.RootNode = shortNode
-	rootHash := trie.Hash()
-
-	expectedHashStr := "fa7297cfa8b2d445e356e9f752e23b018ae8717fdf117cbe4fcef1b16217d3c2"
-	expectedHashBytes, err := hex.DecodeString(expectedHashStr)
-	if err != nil {
-		t.Fatalf("unable to decode expected hash %v", err)
-	}
-	if !bytes.Equal(rootHash[:], expectedHashBytes) {
-		t.Fatalf("rootHash(%x) != expectedHash(%x)", rootHash, expectedHashBytes)
-	}
+	want := common.HexToHash("fa7297cfa8b2d445e356e9f752e23b018ae8717fdf117cbe4fcef1b16217d3c2")
+	require.Equal(t, want, trie.Hash())
 }
 
 func TestRLPEncodeDecodeWithAccountsAndStorage(t *testing.T) {
