@@ -167,14 +167,6 @@ type ValidatorSet interface {
 	*/
 }
 
-func get(s ValidatorSet, h common.Hash, nonce uint, call rules.Call) (common.Address, error) {
-	return s.getWithCaller(h, nonce, call)
-}
-
-func count(s ValidatorSet, h common.Hash, call rules.Call) (uint64, error) {
-	return s.countWithCaller(h, call)
-}
-
 // nolint
 type MultiItem struct {
 	num  uint64
@@ -414,7 +406,7 @@ func (s *ValidatorSafeContract) epochSet(firstInEpoch bool, num uint64, setProof
 func (s *ValidatorSafeContract) getWithCaller(blockHash common.Hash, nonce uint, caller rules.Call) (common.Address, error) {
 	set, ok := s.validators.Get(blockHash)
 	if ok {
-		return get(set, blockHash, nonce, caller)
+		return set.getWithCaller(blockHash, nonce, caller)
 	}
 
 	list, ok := s.getList(caller)
@@ -422,20 +414,20 @@ func (s *ValidatorSafeContract) getWithCaller(blockHash common.Hash, nonce uint,
 		return common.Address{}, nil
 	}
 	s.validators.Add(blockHash, list)
-	return get(list, blockHash, nonce, caller)
+	return list.getWithCaller(blockHash, nonce, caller)
 }
 
 func (s *ValidatorSafeContract) countWithCaller(parentHash common.Hash, caller rules.Call) (uint64, error) {
 	set, ok := s.validators.Get(parentHash)
 	if ok {
-		return count(set, parentHash, caller)
+		return set.countWithCaller(parentHash, caller)
 	}
 	list, ok := s.getList(caller)
 	if !ok {
 		return math.MaxUint64, nil
 	}
 	s.validators.Add(parentHash, list)
-	return count(list, parentHash, caller)
+	return list.countWithCaller(parentHash, caller)
 }
 
 func (s *ValidatorSafeContract) getList(caller rules.Call) (*SimpleList, bool) {

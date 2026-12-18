@@ -463,7 +463,7 @@ func (c *AuRa) verifyFamily(chain rules.ChainHeaderReader, e *NonTransactionalEp
 
 	// Remove hash records older than two full rounds of steps (picked as a reasonable trade-off between
 	// memory consumption and fault-tolerance).
-	cnt, err := count(validators, parent.Hash(), call)
+	cnt, err := validators.countWithCaller(parent.Hash(), call)
 	if err != nil {
 		return err
 	}
