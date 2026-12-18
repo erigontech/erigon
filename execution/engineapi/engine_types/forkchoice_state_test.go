@@ -67,7 +67,12 @@ func TestForkChoiceStateUnmarshalJSON(t *testing.T) {
 		{name: "short hash", input: `{"headBlockHash":` + hash1 + `,"safeBlockHash":"0x22","finalizedBlockHash":` + hash3 + `}`, wantError: "hex string has length 2, want 64"},
 		{name: "long hash", input: `{"headBlockHash":` + hash1 + `,"safeBlockHash":` + long + `,"finalizedBlockHash":` + hash3 + `}`, wantError: "hex string has length 66, want 64"},
 		{name: "number", input: `{"headBlockHash":` + hash1 + `,"safeBlockHash":0,"finalizedBlockHash":` + hash3 + `}`, wantError: "non-string"},
-		{name: "array instead of object", input: `[` + hash1 + `,` + hash2 + `,` + hash3 + `]`, wantError: "cannot unmarshal array into Go value of type engine_types.forkChoiceState"},
+		{name: "head with other case", input: `{"HeadBlockHash":` + hash1 + `,"safeBlockHash":` + hash2 + `,"finalizedBlockHash":` + hash3 + `}`, wantError: "missing required field 'headBlockHash'"},
+		{name: "safe with other case", input: `{"headBlockHash":` + hash1 + `,"SAFEBLOCKHASH":` + hash2 + `,"finalizedBlockHash":` + hash3 + `}`, wantError: "missing required field 'safeBlockHash'"},
+		{name: "finalized with other case", input: `{"headBlockHash":` + hash1 + `,"safeBlockHash":` + hash2 + `,"finalizedblockhash":` + hash3 + `}`, wantError: "missing required field 'finalizedBlockHash'"},
+		{name: "duplicate field ending in null", input: `{"headBlockHash":` + hash1 + `,"safeBlockHash":` + hash2 + `,"finalizedBlockHash":` + hash3 + `,"safeBlockHash":null}`, wantError: "duplicate"},
+		{name: "duplicate field", input: `{"headBlockHash":` + hash1 + `,"safeBlockHash":` + hash2 + `,"finalizedBlockHash":` + hash3 + `,"headBlockHash":` + hash2 + `}`, wantError: "duplicate"},
+		{name: "array instead of object", input: `[` + hash1 + `,` + hash2 + `,` + hash3 + `]`, wantError: "array"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var state ForkChoiceState

@@ -20,6 +20,7 @@ import (
 	"context"
 	"maps"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -34,6 +35,9 @@ import (
 )
 
 func TestIncompleteForkchoiceStateChangesNothing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	eat, err := engineapitester.DefaultEngineApiTester(t.Context(), testlog.Logger(t, log.LvlDebug), t.TempDir())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, eat.Close()) })
@@ -57,24 +61,30 @@ func TestIncompleteForkchoiceStateChangesNothing(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, enginetypes.ValidStatus, status.Status)
 
+		// Non-zero checkpoints, so a handler that applies them before it rejects the request changes the forkchoice.
 		validHead := payload.ExecutionPayload.BlockHash
-		complete := map[string]any{"headBlockHash": validHead, "safeBlockHash": common.Hash{}, "finalizedBlockHash": common.Hash{}}
+		complete := map[string]any{"headBlockHash": validHead, "safeBlockHash": validHead, "finalizedBlockHash": validHead}
 		var response enginetypes.ForkChoiceUpdatedResponse
 		for _, head := range []common.Hash{validHead, {0xde}} {
 			for _, field := range []string{"safeBlockHash", "finalizedBlockHash"} {
-				state := maps.Clone(complete)
-				state["headBlockHash"] = head
-				delete(state, field)
-				err := client.CallContext(ctx, &response, "engine_forkchoiceUpdatedV3", state, nil)
-				var rpcErr rpc.Error
-				require.ErrorAs(t, err, &rpcErr, "head %s, %s missing", head, field)
-				require.Equal(t, -32602, rpcErr.ErrorCode(), "head %s, %s missing", head, field)
+				for _, renamed := range []string{"", strings.ToUpper(field[:1]) + field[1:]} {
+					state := maps.Clone(complete)
+					state["headBlockHash"] = head
+					delete(state, field)
+					if renamed != "" {
+						state[renamed] = complete[field]
+					}
+					err := client.CallContext(ctx, &response, "engine_forkchoiceUpdatedV3", state, nil)
+					var rpcErr rpc.Error
+					require.ErrorAs(t, err, &rpcErr, "head %s, %s missing, key %q", head, field, renamed)
+					require.Equal(t, -32602, rpcErr.ErrorCode(), "head %s, %s missing, key %q", head, field, renamed)
+				}
 			}
 		}
 		require.Equal(t, before, forkchoice())
 
 		require.NoError(t, client.CallContext(ctx, &response, "engine_forkchoiceUpdatedV3", complete, nil))
 		require.Equal(t, enginetypes.ValidStatus, response.PayloadStatus.Status)
-		require.Equal(t, validHead, forkchoice()[0])
+		require.Equal(t, [3]common.Hash{validHead, validHead, validHead}, forkchoice())
 	})
 }
