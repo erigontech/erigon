@@ -184,6 +184,15 @@ func TestNewPayloadRequiredFields(t *testing.T) {
 					t.Run(name+"/missing", requireInvalidParams)
 					object[key] = nil
 					t.Run(name+"/null", requireInvalidParams)
+					wrongCase := strings.ToLower(key)
+					if wrongCase == key {
+						wrongCase = strings.ToUpper(key[:1]) + key[1:]
+					}
+					object[wrongCase] = value
+					t.Run(name+"/nullWithWrongCase", requireInvalidParams)
+					delete(object, key)
+					t.Run(name+"/wrongCase", requireInvalidParams)
+					delete(object, wrongCase)
 					object[key] = value
 				}
 			}

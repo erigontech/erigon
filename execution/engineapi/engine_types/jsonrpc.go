@@ -19,6 +19,7 @@ package engine_types
 import (
 	"encoding/binary"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
@@ -78,7 +79,7 @@ func (p *ExecutionPayload) UnmarshalRPCArgument(input []byte) error {
 		BlockHash    *common.Hash    `json:"blockHash"`
 		Withdrawals  []*withdrawal   `json:"withdrawals"`
 	}
-	if err := json.Unmarshal(input, &dec); err != nil {
+	if err := jsonv2.Unmarshal(input, &dec, json.DefaultOptionsV1(), jsonv2.MatchCaseInsensitiveNames(false)); err != nil {
 		return err
 	}
 	switch {
