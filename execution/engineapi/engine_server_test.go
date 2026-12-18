@@ -147,9 +147,7 @@ func TestNewPayloadRequiredFields(t *testing.T) {
 			if tc.cfg.IsAmsterdam(header.Time) {
 				header.SlotNumber = new(uint64)
 				bal = types.NewBlockAccessListSidecar(types.BlockAccessList{})
-				hash, err := bal.Hash()
-				require.NoError(t, err)
-				header.BlockAccessListHash = &hash
+				header.BlockAccessListHash = new(empty.BlockAccessListHash)
 			}
 			block := types.NewBlock(header, nil, nil, nil, tc.withdrawals, bal)
 			payload, err := engine_types.ExecutionPayloadFromBlock(block)
