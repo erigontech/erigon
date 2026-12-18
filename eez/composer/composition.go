@@ -227,6 +227,7 @@ func (k *composition) wait(h *Held) bool {
 // chain composes in this slot, whether or not the pool let go of it.
 func (k *composition) evict(h *Held, err error) {
 	evicted := k.c.x.Pool.Evict(h.Hash, nil)
+	evictedFor("cannot_compose", "behind_evicted", h.Hash, evicted)
 	k.c.logger.Warn("[eez] held transaction cannot compose, evicted with the later nonces of its chain", "event", "eez.composer.cc_compose.poison_eviction_completed",
 		"hash", h.Hash, "sender", h.Sender, "direction", h.Direction, "nonce", h.Nonce, "evicted", len(evicted), "err", err)
 	behind := func(t *Held) bool { return above(t)(h) }

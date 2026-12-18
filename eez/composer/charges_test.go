@@ -18,6 +18,7 @@ package composer
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -38,6 +39,15 @@ type counted struct {
 	attempts, exclusions uint32
 }
 
+// exits is how many held transactions left for each of reasons so far.
+func exits(reasons ...string) []uint64 {
+	out := make([]uint64, 0, len(reasons))
+	for _, r := range reasons {
+		out = append(out, counterValue(fmt.Sprintf(`eez_held_exits_total{reason=%q}`, r)))
+	}
+	return out
+}
+
 func counts(p *HeldPool) []counted {
 	var out []counted
 	for _, tx := range all(p) {
@@ -54,8 +64,9 @@ func TestChargeAtTheBound(t *testing.T) {
 	for _, exclusion := range []bool{false, true} {
 		p := poolOn()
 		root := held(a, 0, Inbound, 1)
-		one := counted{common.Hash{2}, 1, 0}
+		one, reason := counted{common.Hash{2}, 1, 0}, "attempts"
 		if exclusion {
+			reason = "exclusions"
 			root.Exclusions, one = maxExclusions-1, counted{common.Hash{2}, 0, 1}
 		} else {
 			root.Attempts = maxAttempts - 1
@@ -63,7 +74,9 @@ func TestChargeAtTheBound(t *testing.T) {
 		for _, tx := range []*Held{root, held(b, 0, Inbound, 2), held(a, 1, Inbound, 3), held(a, 0, Outbound, 4), held(a, 2, Inbound, 5)} {
 			push(t, p, tx, 0)
 		}
+		before := exits(reason, "behind_evicted")
 		charged, evicted := charge(p, log.New(), []common.Hash{{2}, {1}, {3}}, at(5, 0x55), exclusion)
+		require.Equal(t, []uint64{before[0] + 1, before[1] + 2}, exits(reason, "behind_evicted"))
 		require.Equal(t, [2]int{1, 3}, [2]int{charged, evicted}, "exclusion %t", exclusion)
 		require.Equal(t, []counted{one, {common.Hash{4}, 0, 0}}, counts(p), "exclusion %t", exclusion)
 	}
@@ -140,8 +153,11 @@ func TestOutcome(t *testing.T) {
 			}
 			p.RecordBlock([]*Held{txs[0], txs[2]}, at(8, 0x88))
 			c.o.Block = framed(8, c.hash)
+			before := exits("refused", "behind_refused")
 			comp.Outcome(c.o)
 			require.Equal(t, c.want, counts(p))
+			gone := uint64(len(txs)-len(c.want)) / 2
+			require.Equal(t, []uint64{before[0] + gone, before[1] + gone}, exits("refused", "behind_refused"))
 		})
 	}
 }

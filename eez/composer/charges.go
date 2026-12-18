@@ -57,7 +57,13 @@ func charge(pool *HeldPool, logger log.Logger, hashes []common.Hash, block seqsi
 			charged++
 			continue
 		}
-		for _, e := range pool.Evict(hash, &block) {
+		gap := pool.Evict(hash, &block)
+		reason := "attempts"
+		if exclusion {
+			reason = "exclusions"
+		}
+		evictedFor(reason, "behind_evicted", hash, gap)
+		for _, e := range gap {
 			event, msg := "eez.composer.recovery.poison_evicted", "[eez] held transaction evicted after failed attempts"
 			switch {
 			case e.Hash != hash:
@@ -102,10 +108,11 @@ func (c *Composer) Outcome(o *composepb.Outcome) {
 		culprit := common.BytesToHash(k.Rejected.GetCulprit())
 		if i := slices.IndexFunc(txs, func(tx *Held) bool { return tx.Hash == culprit }); i >= 0 {
 			all = false
-			for _, e := range c.x.Pool.Evict(culprit, &block) {
+			evicted = c.x.Pool.Evict(culprit, &block)
+			evictedFor("refused", "behind_refused", culprit, evicted)
+			for _, e := range evicted {
 				c.logger.Error("[eez] held transaction evicted: the provers refused its block for it, or it follows that nonce", "event", "eez.composer.prover.poison_evicted",
 					"hash", e.Hash, "sender", e.Sender, "direction", e.Direction, "nonce", e.Nonce, "gapAt", txs[i].Nonce)
-				evicted = append(evicted, e)
 			}
 		}
 	default:

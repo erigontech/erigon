@@ -203,6 +203,10 @@ func TestHeldPoolCount(t *testing.T) {
 	require.Equal(t, [2]int{1, 2}, [2]int{got[Inbound].Queued, got[Inbound].InFlight})
 	require.Equal(t, [2]int{1, 0}, [2]int{got[Outbound].Queued, got[Outbound].InFlight})
 	require.False(t, got[Inbound].Oldest.Before(before) || got[Inbound].Oldest.After(after))
+	g := heldGauges()
+	require.Equal(t, []float64{1, 2, 1, 0}, []float64{g[Inbound].queued.GetValue(), g[Inbound].inFlight.GetValue(), g[Outbound].queued.GetValue(), g[Outbound].inFlight.GetValue()})
+	p.Evict(common.Hash{1}, nil)
+	require.Equal(t, []float64{0, 1}, []float64{g[Inbound].queued.GetValue(), g[Inbound].inFlight.GetValue()})
 }
 
 // TestHeldPoolReplacementKeepsItsPlace: a replacement takes its predecessor's
@@ -421,7 +425,7 @@ func TestHeldPoolDropFinalized(t *testing.T) {
 		}
 		return 0, true
 	})
-	require.Equal(t, Swept{Inbound: 1, Outbound: 1, InFinalBlock: 1}, swept)
+	require.Equal(t, Swept{Inbound: 1, Outbound: 1, InFinalBlock: 1, Unbuilt: 1}, swept)
 	require.Equal(t, []common.Hash{above.Hash, off.Hash, unread.Hash}, hashesOf(all(p)))
 	require.True(t, p.Holds(above.Hash))
 	require.False(t, p.Holds(passed.Hash))

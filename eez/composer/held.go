@@ -247,7 +247,7 @@ func (p *HeldPool) PushFunded(tx *Held, onChain uint64, balance *uint256.Int) er
 
 func (p *HeldPool) push(tx *Held, onChain uint64, balance *uint256.Int) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.unlock()
 	if p.byHash[tx.Hash] != nil {
 		return nil
 	}
@@ -435,7 +435,7 @@ func (p *HeldPool) Drain(stands func(seqsig.BlockID) bool, nonces func([]HeldCha
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.unlock()
 	var d Drained
 	// left are the chains with a nonce, not passed, this drain leaves.
 	left := map[HeldChain]bool{}
@@ -482,7 +482,7 @@ func (p *HeldPool) Drain(stands func(seqsig.BlockID) bool, nonces func([]HeldCha
 // place of any recorded before.
 func (p *HeldPool) RecordBlock(txs []*Held, block seqsig.BlockID) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.unlock()
 	for _, tx := range txs {
 		if e := p.byHash[tx.Hash]; e != nil {
 			e.block, e.waiting = &block, false
@@ -545,7 +545,7 @@ func (p *HeldPool) Charge(hash common.Hash, block seqsig.BlockID, exclusion bool
 // evicts nothing: its nonce leaves no gap.
 func (p *HeldPool) Evict(hash common.Hash, charged *seqsig.BlockID) []*Held {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.unlock()
 	root := p.byHash[hash]
 	if root == nil {
 		return nil
@@ -633,8 +633,10 @@ func (p *HeldPool) anyOutside(stands func(seqsig.BlockID) bool, which func(*held
 // Swept is what a finality sweep dropped.
 type Swept struct {
 	Inbound, Outbound int
-	// InFinalBlock counts those of them a final block holds.
-	InFinalBlock int
+	// InFinalBlock counts those of them a final block holds, Unbuilt those no
+	// block this composer built does: another transaction spent their nonce, or
+	// another composer's block carried them.
+	InFinalBlock, Unbuilt int
 }
 
 // DropFinalized drops each held transaction that has run for good: its
@@ -656,7 +658,7 @@ func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonces func([]HeldChain) ma
 		blocks[b] = p.stands(b)
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.unlock()
 	var s Swept
 	p.entries = slices.DeleteFunc(p.entries, func(e *heldEntry) bool {
 		// A finalized nonce stays past e's, whenever e was admitted.
@@ -672,8 +674,11 @@ func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonces func([]HeldChain) ma
 		} else {
 			s.Outbound++
 		}
-		if final {
+		switch {
+		case final:
 			s.InFinalBlock++
+		case e.block == nil:
+			s.Unbuilt++
 		}
 		return true
 	})
@@ -701,6 +706,21 @@ type HeldCount struct {
 func (p *HeldPool) Count() [2]HeldCount {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.count()
+}
+
+// unlock releases p after a change, publishing its counts.
+func (p *HeldPool) unlock() {
+	c := p.count()
+	p.mu.Unlock()
+	g := heldGauges()
+	for d := range c {
+		g[d].queued.SetInt(c[d].Queued)
+		g[d].inFlight.SetInt(c[d].InFlight)
+	}
+}
+
+func (p *HeldPool) count() [2]HeldCount {
 	var out [2]HeldCount
 	for _, e := range p.entries {
 		c := &out[e.Direction]

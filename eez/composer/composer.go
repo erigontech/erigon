@@ -655,10 +655,12 @@ func (s *Settlement) send(kind emitKind, cursor uint64, terminal *types.Header, 
 		case err != nil:
 			// A bundle the builder refused may be refused for what it holds.
 			s.ledger.Report(to, hash, watch, Failed, !errors.Is(err, post.ErrBundleRefused))
+			postingNotSent()
 			s.logger.Warn("[eez] batch not sent", "event", "eez.composer.bundle.observe_failed", "to", to, "post", hash, "err", err)
 			return
 		default:
 			s.ledger.Sent(to, hash, watch, sent.Block)
+			postingSent(kind)
 			s.logger.Info("[eez] batch posted", "event", dispatched[kind], "from", cursor+1, "to", to, "post", hash,
 				"l1Block", sent.Block, "pinned", sent.Time != 0, "triggers", len(bundle)-1)
 		}
@@ -698,6 +700,7 @@ func (s *Settlement) observe(to uint64, hash common.Hash, watch uint64, batch *p
 	case failed:
 		lvl = log.LvlError
 	}
+	postingJudged(verdict)
 	s.logger.Log(lvl, "[eez] batch verdict", "event", "eez.composer.bundle.observed", "to", to, "post", hash, "verdict", verdict)
 }
 

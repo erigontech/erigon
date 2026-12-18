@@ -90,7 +90,9 @@ func TestSweep(t *testing.T) {
 	require.Equal(t, 6, c.x.Pool.Len(), "no finalized block")
 	require.False(t, c.sweep(t.Context(), 9, 0), "to be swept again")
 	require.Equal(t, 6, c.x.Pool.Len(), "an unread state")
+	before := exits("nonce_spent")[0]
 	require.True(t, c.sweep(t.Context(), 1, 0))
+	require.Equal(t, before+1, exits("nonce_spent")[0])
 	require.Equal(t, []common.Hash{{4}, {2}, {5}, {3}, {6}}, hashesOf(all(c.x.Pool)))
 	require.False(t, c.sweep(t.Context(), 9, 2))
 	require.Equal(t, []common.Hash{{2}, {3}, {6}}, hashesOf(all(c.x.Pool)), "the other direction is swept")

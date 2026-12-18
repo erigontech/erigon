@@ -1426,8 +1426,10 @@ func TestComposeOutboundRefuses(t *testing.T) {
 			var buf bytes.Buffer
 			f.c.logger = log.New()
 			f.c.logger.SetHandler(log.StreamHandler(&buf, log.TerminalFormatNoColor()))
+			before := exits("cannot_compose", "behind_evicted")
 			require.Nil(t, f.compose(t))
 			require.Contains(t, buf.String(), c.err)
+			require.Equal(t, []uint64{before[0] + 1, before[1] + 1}, exits("cannot_compose", "behind_evicted"))
 			require.Equal(t, 1, strings.Count(buf.String(), "event=eez.composer.cc_compose.poison_eviction_completed"), "evicted once, with its chain")
 			require.Zero(t, f.pool.Len())
 		})
@@ -2156,6 +2158,13 @@ func TestTicketAnswers(t *testing.T) {
 	down := func(context.Context) (*l1.Header, error) { return nil, errDown }
 	f.c.x.L1Head = down
 	require.Nil(t, f.c.Status().SyncSlot)
+	outcomes := func() (n [5]uint64) {
+		for i, o := range []string{"built", "nothing", "late", "failed", "not_ready"} {
+			n[i] = counterValue(fmt.Sprintf(`eez_composer_sync_slots_total{outcome=%q}`, o))
+		}
+		return n
+	}
+	before := outcomes()
 	require.NotNil(t, f.c.Ticket(t.Context(), sync()).GetNothing(), "an empty pool")
 	require.Equal(t, "nothing", f.c.Status().SyncSlot.Outcome)
 	late := sync()
@@ -2189,6 +2198,7 @@ func TestTicketAnswers(t *testing.T) {
 	require.NotNil(t, rich, "built into a block that does not stand")
 	answered := blockOf(rich)
 	require.Equal(t, &answered, built(f.pool, trigger))
+	require.Equal(t, [5]uint64{before[0] + 1, before[1] + 2, before[2] + 1, before[3] + 3, before[4] + 1}, outcomes())
 }
 
 // TestTicketPrefixes: with Prefixes an answer names its Sync block's prefixes,
