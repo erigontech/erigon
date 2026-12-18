@@ -657,6 +657,36 @@ func TestRootRevertRegionSpan(t *testing.T) {
 	require.ErrorContains(t, err, "crossing revert span")
 }
 
+// TestRevertRegionBelowItsLevel materializes revert regions that cover calls
+// two or more levels below their start; tables the materializer accepts
+// must verify.
+func TestRevertRegionBelowItsLevel(t *testing.T) {
+	t.Skip("the verifier rolls back at markers below a region's level; the materializer does not")
+	r := matRollup
+	for name, tc := range map[string]struct {
+		origin uint64
+		calls  []da.SemanticAction
+	}{
+		"failed call with descendants": {l1, []da.SemanticAction{act(0, -1, l1, r), withSpans(failed(act(1, 0, r, l1)), 3), act(2, 1, l1, r), act(3, 2, r, l1)}},
+		"ping-pong at an L2 root":      {r, []da.SemanticAction{withSpans(act(0, -1, r, l1), 3), act(1, 0, l1, r), act(2, 1, r, l1)}},
+	} {
+		for _, version := range []byte{da.SpanVersionV0, da.SpanVersionV1} {
+			t.Run(name+"/v"+string('0'+version), func(t *testing.T) {
+				batches, err := materializeBatchesWithVersion(tc.calls, tc.origin, version)
+				require.NoError(t, err)
+				host, source := batches[l1], batches[r]
+				settle(t, host)
+				if tc.origin == r {
+					_, err = outboundFacts(host, source)
+				} else {
+					_, err = VerifyInbound(&host.entries[0], &source.entries[0], r)
+				}
+				require.NoError(t, err)
+			})
+		}
+	}
+}
+
 func TestRootCursorRestoresNestedScopes(t *testing.T) {
 	r := matRollup
 	first := act(0, -1, r, l1)
