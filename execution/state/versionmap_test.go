@@ -2784,3 +2784,14 @@ func TestNetAbsentDestructIgnoresFieldsWrittenBeforeDeletion(t *testing.T) {
 		})
 	}
 }
+
+// createSupersedesField compares the tx index only: a field at the creation's own tx is NOT
+// superseded here (the frontier hides a re-run's abandoned cell; the creation cell re-versions),
+// so an incarnation compare at the same tx would pass a stale read after a re-run (P1).
+func TestCreateSupersedesField_TxIndexOnly(t *testing.T) {
+	life := lifecycleVerdict{createdAt: 5, createInc: 1}
+	require.True(t, createSupersedesField(life, Version{TxIndex: 4, Incarnation: 9}), "a field below the creation tx is superseded")
+	require.False(t, createSupersedesField(life, Version{TxIndex: 5, Incarnation: 0}), "a field at the creation tx is not superseded by an incarnation compare (stale-read guard)")
+	require.False(t, createSupersedesField(life, Version{TxIndex: 6, Incarnation: 0}), "a field above the creation tx is not superseded")
+	require.False(t, createSupersedesField(lifecycleVerdict{createdAt: UnknownDep, createInc: -1}, Version{TxIndex: 1}), "no creation never supersedes")
+}

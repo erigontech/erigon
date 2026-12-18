@@ -2153,7 +2153,10 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 			if vw.Val.selfDestruct {
 				e.destructed.Store(true)
 			}
-			flushCell(vm, e, &e.AccountValues, addr, ValuesPath, vw, flag, eqAccountValues, destructed)
+			// A createContract record must re-version on an equal-value re-run (do not keep its
+			// incarnation): a field cell at the creation's own tx that the re-run abandoned must not
+			// stay version-matched to a reader, or a stale read passes validation (P1).
+			flushCell(vm, e, &e.AccountValues, addr, ValuesPath, vw, flag, eqAccountValues, destructed || vw.Val.createContract)
 		}
 		if vw, ok := writes.balance[addr]; ok {
 			flushCell(vm, e, &e.Balance, addr, BalancePath, vw, flag, eqUint256, destructed)
@@ -2426,16 +2429,16 @@ func storageClearedByCreate(life lifecycleVerdict, ok bool, slotIdx int) bool {
 
 // createSupersedesField reports whether a settled in-block creation sits above a field's floor
 // cell, so the field resolves from the created account record rather than the cell. The comparison
-// is on the full version, not storageClearedByCreate's tx-only one: a BAL seed field cell and the
-// creation can share a tx at different incarnations, and the seed is a Done cell the frontier
-// cannot hide (R16), so only the incarnation distinguishes the superseded seed from the creation.
+// is on the tx index only, like storageClearedByCreate: a field cell at the creation's own tx that
+// the re-run abandoned is hidden by the frontier (the creation cell re-versions — flushCell does
+// not keep an equal-value version for a createContract cell), so an incarnation compare at the same
+// tx would let a field cell the re-run dropped pass version-only validation as a stale read.
 // An in-flight creation is left to the normal read-path dependency tracking.
 func createSupersedesField(life lifecycleVerdict, fieldVer Version) bool {
 	if life.createdAt == UnknownDep || life.createInc < 0 {
 		return false
 	}
-	return fieldVer.TxIndex < life.createdAt ||
-		(fieldVer.TxIndex == life.createdAt && fieldVer.Incarnation < life.createInc)
+	return fieldVer.TxIndex < life.createdAt
 }
 
 func eqUint256(a, b uint256.Int) bool { return a.Eq(&b) }
