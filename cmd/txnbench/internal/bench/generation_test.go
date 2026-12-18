@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"testing/synctest"
-	"time"
 
 	"github.com/erigontech/erigon/cmd/txnbench/internal/rpcclient"
 	"github.com/stretchr/testify/require"
@@ -29,28 +27,45 @@ func TestGenerateBenchDataStopsOnContextError(t *testing.T) {
 	require.Equal(t, BenchData{}, data)
 }
 
-func TestGenerateBenchDataKeepsResultAfterFinalLookup(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
+func TestGenerateBenchDataReportsCancelOverLookupError(t *testing.T) {
+	for name, body := range map[string]string{
+		"no txs in range": `{"jsonrpc":"2.0","id":1,"result":{"transactions":[]}}`,
+		"rpc error":       `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var lookups int
+			client := generationTestClient(t, func() (io.ReadCloser, error) {
+				lookups++
+				if lookups == searchUpLimit+1 {
+					cancel()
+				}
+				return io.NopCloser(strings.NewReader(body)), nil
+			})
 
-		const result = `{"jsonrpc":"2.0","id":1,"result":{"transactions":["0x1234"]}}`
-		var lookups int
-		client := generationTestClient(t, func() (io.ReadCloser, error) {
-			lookups++
-			body := strings.NewReader(result)
-			if lookups == divisionFactor-1 {
-				// Let the deadline expire after the final response has been decoded.
-				return &deadlineBody{Reader: body, done: ctx.Done()}, nil
-			}
-			return io.NopCloser(body), nil
+			_, err := GenerateBenchData(ctx, client)
+			require.ErrorIs(t, err, context.Canceled)
 		})
+	}
+}
 
-		data, err := GenerateBenchData(ctx, client)
-		require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
-		require.NoError(t, err)
-		require.Len(t, data.Blocks, divisionFactor-1)
+func TestGenerateBenchDataKeepsResultAfterFinalLookup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var lookups int
+	client := generationTestClient(t, func() (io.ReadCloser, error) {
+		lookups++
+		if lookups == divisionFactor-1 {
+			cancel()
+		}
+		return io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":{"transactions":["0x1234"]}}`)), nil
 	})
+
+	data, err := GenerateBenchData(ctx, client)
+	require.Error(t, ctx.Err())
+	require.NoError(t, err)
+	require.Len(t, data.Blocks, divisionFactor-1)
 }
 
 func generationTestClient(t *testing.T, transport generationTransport) *rpcclient.Client {
@@ -85,14 +100,4 @@ func (getBlock generationTransport) RoundTrip(req *http.Request) (*http.Response
 		return nil, fmt.Errorf("unexpected RPC method %q", rpc.Method)
 	}
 	return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
-}
-
-type deadlineBody struct {
-	io.Reader
-	done <-chan struct{}
-}
-
-func (b *deadlineBody) Close() error {
-	<-b.done
-	return nil
 }

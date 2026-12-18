@@ -3,7 +3,6 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"os/signal"
 	"time"
 
 	"github.com/erigontech/erigon/cmd/txnbench/internal/bench"
@@ -22,11 +21,8 @@ var genCmd = &cobra.Command{
 			rpcURL = defaultRPC
 		}
 
-		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
-		defer stop()
-
 		client := rpcclient.New(rpcURL, 30*time.Second)
-		data, err := bench.GenerateBenchData(ctx, client)
+		data, err := bench.GenerateBenchData(cmd.Context(), client)
 		if err != nil {
 			return err
 		}
