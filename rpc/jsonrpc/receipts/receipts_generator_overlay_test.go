@@ -94,17 +94,12 @@ func TestGetReceiptLogIndexThroughOverlay(t *testing.T) {
 		"GetReceipt must resolve the log index through the block overlay")
 }
 
-// TestGetReceiptSkipsBloomOfPersistedReceipt pins that a receipt served from the persistent cache
-// keeps an empty Bloom: eth_getLogs reads only the logs, and ethutils.MarshalReceipt derives the
-// bloom for the callers that return it.
-func TestGetReceiptSkipsBloomOfPersistedReceipt(t *testing.T) {
-	defer func(prev bool) { dbg.AssertEnabled = prev }(dbg.AssertEnabled)
-	dbg.AssertEnabled = false // assertions re-execute instead of serving the persistent cache
-
+// mockWithLogTxs builds block 1 with n contract creations that emit one log each.
+func mockWithLogTxs(t *testing.T, n int) *execmoduletester.ExecModuleTester {
 	signer := types.LatestSignerForChainID(nil)
 	logOnCreate := []byte{0x60, 0x00, 0x60, 0x00, 0xa0, 0x00} // PUSH1 0 PUSH1 0 LOG0 STOP
-	m := mockWithGenerator(t, 1, func(i int, block *blockgen.BlockGen) {
-		for range 2 {
+	return mockWithGenerator(t, 1, func(i int, block *blockgen.BlockGen) {
+		for range n {
 			txn, err := types.SignTx(
 				types.NewContractCreation(block.TxNonce(testAddr), uint256.NewInt(0), 100_000, uint256.NewInt(1), logOnCreate),
 				*signer, testKey,
@@ -113,6 +108,16 @@ func TestGetReceiptSkipsBloomOfPersistedReceipt(t *testing.T) {
 			block.AddTx(txn)
 		}
 	}, execmoduletester.WithEnableDomain(kv.RCacheDomain))
+}
+
+// TestGetReceiptSkipsBloomOfPersistedReceipt pins that a receipt served from the persistent cache
+// keeps an empty Bloom: eth_getLogs reads only the logs, and ethutils.MarshalReceipt derives the
+// bloom for the callers that return it.
+func TestGetReceiptSkipsBloomOfPersistedReceipt(t *testing.T) {
+	defer func(prev bool) { dbg.AssertEnabled = prev }(dbg.AssertEnabled)
+	dbg.AssertEnabled = false // assertions re-execute instead of serving the persistent cache
+
+	m := mockWithLogTxs(t, 2)
 
 	tx, err := m.DB.BeginTemporalRo(m.Ctx)
 	require.NoError(t, err)

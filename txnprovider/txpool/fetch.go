@@ -198,6 +198,12 @@ func NewFetch(
 	return f
 }
 
+// ConvertH512ToHash dereferences all four parts, which may be absent in a sentry message.
+func isFullPeerID(id *typesproto.H512) bool {
+	hi, lo := id.GetHi(), id.GetLo()
+	return hi.GetHi() != nil && hi.GetLo() != nil && lo.GetHi() != nil && lo.GetLo() != nil
+}
+
 // peerHash maps a peer's H512 id to the 64-bit hash we use as part of the
 // announcements LRU key and as a sanity check on lookup. The check is
 // probabilistic (64-bit birthday ~4B peers before a collision is likely) —
@@ -969,6 +975,13 @@ func (f *Fetch) receiveMessage(ctx context.Context, sentryClient sentryproto.Sen
 			return nil
 		}
 
+		if !isFullPeerID(req.PeerId) {
+			if f.wg != nil {
+				f.wg.Done()
+			}
+			continue
+		}
+
 		if req.Id == sentryproto.MessageId_POOLED_TRANSACTIONS_66 {
 			if id, err := pooledTransactions66RequestID(req.Data); err == nil {
 				f.releaseRetry(fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)}, id)
@@ -1218,11 +1231,6 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 	return nil
 }
 
-// frameTxnBodyFields is the number of fields in a bare frame transaction body:
-// chain id, nonce keys, nonce, sender, frames, signatures, fees and blob
-// versioned hashes.
-const frameTxnBodyFields = 8
-
 // hasBlobTxn reports whether a Transactions payload contains a blob transaction
 // or a frame transaction that carries blobs, wrapped or bare. Malformed payloads, and payloads
 // over maxTransactionsPerPacket, report false and are left to the regular parser.
@@ -1267,9 +1275,8 @@ func isBlobEnvelope(txBytes []byte) bool {
 		var lastIsList bool
 		fields := 0
 		for pos, end := bodyPos, bodyPos+bodyLen; pos < end; fields++ {
-			// A bare frame body has exactly frameTxnBodyFields fields; leave
-			// anything longer to the regular parser.
-			if fields == frameTxnBodyFields {
+			// Leave oversized lists to the regular parser.
+			if fields == types.FrameTxPayloadFields {
 				return false
 			}
 			dataPos, dataLen, isList, err := rlp.Prefix(txBytes, pos)
@@ -1279,7 +1286,7 @@ func isBlobEnvelope(txBytes []byte) bool {
 			lastLen, lastIsList = dataLen, isList
 			pos = dataPos + dataLen
 		}
-		return lastIsList && lastLen > 0
+		return fields == types.FrameTxPayloadFields && lastIsList && lastLen > 0
 	}
 	return false
 }
@@ -1327,6 +1334,11 @@ func (f *Fetch) receivePeerLoop(sentryClient sentryproto.SentryClient) {
 func (f *Fetch) receivePeer(sentryClient sentryproto.SentryClient) error {
 	streamCtx, cancel := context.WithCancel(f.ctx)
 	defer cancel()
+	defer func() {
+		if f.ctx.Err() == nil { // the stream is opened again
+			f.pool.PeerEventsEnded(sentryClient)
+		}
+	}()
 
 	stream, err := sentryClient.PeerEvents(streamCtx, &sentryproto.PeerEventsRequest{})
 	if err != nil {
@@ -1356,16 +1368,17 @@ func (f *Fetch) receivePeer(sentryClient sentryproto.SentryClient) error {
 }
 
 func (f *Fetch) handleNewPeer(sentryClient sentryproto.SentryClient, req *sentryproto.PeerEvent) error {
-	if req == nil {
+	if !isFullPeerID(req.GetPeerId()) {
 		return nil
 	}
 	switch req.EventId {
 	case sentryproto.PeerEvent_Connect:
-		f.pool.AddNewGoodPeer(req.PeerId)
+		f.pool.AddNewGoodPeer(sentryClient, req.PeerId)
 		f.requestedLock.Lock()
 		delete(f.disconnected, fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)})
 		f.requestedLock.Unlock()
 	case sentryproto.PeerEvent_Disconnect:
+		f.pool.PeerDisconnected(sentryClient, req.PeerId)
 		f.dropAlternate(fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)})
 	}
 	return nil
@@ -1478,10 +1491,11 @@ func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
 		if change.Direction != remoteproto.Direction_FORWARD && change.Direction != remoteproto.Direction_UNWIND {
 			continue
 		}
+		opts := txnParseOptions{mined: change.Direction == remoteproto.Direction_FORWARD}
 		for i, rlp := range change.Txs {
 			parsed := txnChange{txn: &TxnSlot{}, direction: change.Direction}
 			if err := f.threadSafeParseStateChangeTxn(func(parseContext *TxnParseContext) error {
-				_, err := parseContext.ParseTransaction(rlp, 0, parsed.txn, nil, false /* hasEnvelope */, false /* wrappedWithBlobs */, nil)
+				_, err := parseContext.parseTransaction(rlp, 0, parsed.txn, nil, opts)
 				return err
 			}); err != nil {
 				if !errors.Is(err, context.Canceled) {

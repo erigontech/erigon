@@ -444,10 +444,6 @@ func deleteRange(tx kv.RwTx, table string, from, to []byte, limit int) (uint64, 
 
 func (s *memStore) Commit() error { return nil }
 
-func (s *memStore) ApplyRw(_ context.Context, f func(tx kv.RwTx) error) error {
-	return f(s)
-}
-
 // Close is a no-op for the in-memory store.
 func (s *memStore) Close() {}
 

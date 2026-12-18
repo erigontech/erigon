@@ -634,6 +634,7 @@ func TestPostPoolBodyLimits(t *testing.T) {
 		voluntaryExitService:    exitService,
 		proposerSlashingService: slashingService,
 	}
+	setDutiesClockEpoch(handler, cfg.AltairForkEpoch)
 	exit, err := json.Marshal(&cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{}})
 	require.NoError(t, err)
 	slashing, err := json.Marshal(&cltypes.ProposerSlashing{
@@ -797,6 +798,7 @@ func TestPostPoolBatchItemLimits(t *testing.T) {
 	cfg.MaxValidatorsPerCommittee = 3
 	cfg.SyncCommitteeSize = 32
 	handler := &ApiHandler{beaconChainCfg: &cfg}
+	setDutiesClockEpoch(handler, cfg.AltairForkEpoch)
 
 	attestation := &solid.Attestation{
 		AggregationBits: solid.BitlistFromBytes([]byte{0x03}, int(cfg.MaxValidatorsPerCommittee)),
@@ -1891,6 +1893,14 @@ func TestPoolAggregatesAndProofsDoesNotPublishIgnoredAggregate(t *testing.T) {
 }
 
 func TestPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t *testing.T) {
+	for _, known := range []error{services.ErrAggregatorAlreadyKnown, services.ErrAggregateAlreadyCovered} {
+		t.Run(known.Error(), func(t *testing.T) {
+			testPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t, known)
+		})
+	}
+}
+
+func testPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t *testing.T, known error) {
 	ctrl := gomock.NewController(t)
 	service := services_mock.NewMockAggregateAndProofService(ctrl)
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
@@ -1917,7 +1927,7 @@ func TestPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t *testing.T) {
 	require.NoError(t, err)
 
 	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(
-		fmt.Errorf("%w: %w", services.ErrIgnore, services.ErrAggregatorAlreadyKnown),
+		fmt.Errorf("%w: %w", services.ErrIgnore, known),
 	)
 	handler := &ApiHandler{
 		logger:                    log.Root(),
