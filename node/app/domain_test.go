@@ -18,9 +18,16 @@ package app
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func removeTestDomain(d Domain) {
+	resolvedDomainsLock.Lock()
+	defer resolvedDomainsLock.Unlock()
+	delete(resolvedDomains, d.Id())
+}
 
 func TestNewNamedDomainConcurrentSameName(t *testing.T) {
 	name := "overlapping-registration"
@@ -28,7 +35,11 @@ func TestNewNamedDomainConcurrentSameName(t *testing.T) {
 	release := make(chan struct{})
 	blocking := withFeature[domain[int]](func(*domain[int]) {
 		close(started)
-		<-release
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second):
+			t.Error("second registration blocked during feature setup")
+		}
 	})
 
 	var first Domain
@@ -39,26 +50,29 @@ func TestNewNamedDomainConcurrentSameName(t *testing.T) {
 		first, firstErr = NewNamedDomain[int](name, blocking)
 	}()
 
-	<-started
+	select {
+	case <-started:
+	case <-done:
+		t.Fatal("first registration returned before feature setup")
+	}
 	second, err := NewNamedDomain[int](name)
 	close(release)
 	<-done
 	require.NoError(t, err)
+	defer removeTestDomain(second)
 	require.NoError(t, firstErr)
-	t.Cleanup(func() {
-		resolvedDomainsLock.Lock()
-		defer resolvedDomainsLock.Unlock()
-		delete(resolvedDomains, second.Id())
-	})
 	require.Same(t, second, first)
 	require.Same(t, second, second.Id().Domain())
 }
 
-func TestNewNamedDomainEmptyName(t *testing.T) {
-	d, err := NewNamedDomain[int]("")
-	require.NoError(t, err)
-	require.Empty(t, d.Id().String())
-	text, err := d.MarshalText()
-	require.NoError(t, err)
-	require.Empty(t, text)
+func TestNewNamedDomainShortNames(t *testing.T) {
+	for _, name := range []string{"", "\x01", "\x08abc"} {
+		d, err := NewNamedDomain[int](name)
+		require.NoError(t, err)
+		t.Cleanup(func() { removeTestDomain(d) })
+		require.Equal(t, name, d.Id().String())
+		text, err := d.MarshalText()
+		require.NoError(t, err)
+		require.Equal(t, name, string(text))
+	}
 }

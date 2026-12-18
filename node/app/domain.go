@@ -142,7 +142,7 @@ func (id DomainId) Get(context context.Context) (Domain, error) {
 func (id DomainId) String() string {
 	v := unique.Handle[ident](id).Value()
 
-	if len(v) > 0 && v[0] < 9 {
+	if len(v) > 0 && v[0] < 9 && int(v[0]) < len(v) {
 		return strconv.Itoa(int(ntoh.UInt([]byte(v), 1, int(v[0]))))
 	}
 
