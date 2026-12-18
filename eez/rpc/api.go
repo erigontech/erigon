@@ -25,10 +25,13 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/eez/announce"
+	"github.com/erigontech/erigon/eez/compose"
+	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/follower"
 	"github.com/erigontech/erigon/eez/protocol"
@@ -47,6 +50,8 @@ var (
 	ErrNoFollower = errors.New("no EEZ follower runs in this node")
 	// ErrNoSequencer reports a node that runs no sequencer.
 	ErrNoSequencer = errors.New("no EEZ sequencer runs in this node")
+	// ErrNoComposer reports a node that runs no composer.
+	ErrNoComposer = errors.New("no EEZ composer runs in this node")
 	// ErrNoWitnesses reports a node that serves no witnesses: one without a
 	// sequencer or the debug namespace.
 	ErrNoWitnesses = errors.New("no EEZ witnesses served: they need a sequencer and the debug namespace")
@@ -83,6 +88,13 @@ type API struct {
 	witnesses     atomic.Pointer[witness.Store]
 	announcements atomic.Pointer[announce.Store]
 	events        atomic.Pointer[Events]
+	composer      atomic.Pointer[composerSource]
+	settlement    atomic.Pointer[composer.Settlement]
+}
+
+type composerSource struct {
+	c    *composer.Composer
+	link *compose.Client
 }
 
 // NewAPI returns an API with no follower attached.
@@ -103,12 +115,22 @@ func (a *API) AttachAnnouncements(s *announce.Store) { a.announcements.Store(s) 
 // AttachEvents makes the API stream the events of e.
 func (a *API) AttachEvents(e *Events) { a.events.Store(e) }
 
+// AttachComposer makes the API report on c and its compose.v1 link, nil
+// for a composer in the sequencer's process.
+func (a *API) AttachComposer(c *composer.Composer, link *compose.Client) {
+	a.composer.Store(&composerSource{c: c, link: link})
+}
+
+// AttachSettlement makes eez_sequencerStatus report the batches s posts.
+func (a *API) AttachSettlement(s *composer.Settlement) { a.settlement.Store(s) }
+
 // served declares the methods of the namespace; the setters above stay off
 // the wire.
 type served interface {
 	FollowerStatus(context.Context) (*FollowerStatus, error)
 	Settlement(context.Context, hexutil.Uint64) (*Settlement, error)
 	SequencerStatus(context.Context) (*SequencerStatus, error)
+	ComposerStatus(context.Context) (*ComposerStatus, error)
 	ExecutionWitnessByNumber(context.Context, hexutil.Uint64) (json.RawMessage, error)
 	GetUnsafeBlockAnnouncement(context.Context, hexutil.Uint64) (*hexutil.Bytes, error)
 	DecodeBatch(context.Context, hexutil.Bytes) (*Batch, error)
@@ -254,6 +276,31 @@ type SequencerStatus struct {
 	SyncHeight hexutil.Uint64 `json:"syncHeight"`
 	// OffGridSkips counts the consecutive Sync blocks skipped off the grid.
 	OffGridSkips hexutil.Uint64 `json:"offGridSkips"`
+	// Batches are those the sequencer posted, from their sending until L1
+	// finalizes them or recovery takes them; null when it posts none.
+	Batches []BatchStatus `json:"batches"`
+}
+
+// BatchStatus is a batch a sequencer posted.
+type BatchStatus struct {
+	To   hexutil.Uint64 `json:"to"`
+	Post common.Hash    `json:"post"`
+	// L1Block is the L1 block it was sent for, null before it was.
+	L1Block *hexutil.Uint64 `json:"l1Block"`
+	// State is pending, settled, settled_partially or failed.
+	State string `json:"state"`
+}
+
+func batchState(r composer.Resolution) string {
+	switch r {
+	case composer.Settled:
+		return "settled"
+	case composer.SettledPartial:
+		return "settled_partially"
+	case composer.Failed, composer.Dropped:
+		return "failed"
+	}
+	return "pending"
 }
 
 // SequencerStatus is eez_sequencerStatus: what the sequencer produced.
@@ -272,6 +319,107 @@ func (a *API) SequencerStatus(context.Context) (*SequencerStatus, error) {
 	}
 	if st.Last != nil {
 		out.LastProduced = &BlockRef{Number: hexutil.Uint64(st.Last.Number.Uint64()), Hash: st.Last.Hash()}
+	}
+	if settlement := a.settlement.Load(); settlement != nil {
+		out.Batches = []BatchStatus{}
+		for _, b := range settlement.Batches() {
+			bs := BatchStatus{To: hexutil.Uint64(b.Height), Post: b.Post, State: batchState(b.Resolution)}
+			if b.Target != 0 {
+				n := hexutil.Uint64(b.Target)
+				bs.L1Block = &n
+			}
+			out.Batches = append(out.Batches, bs)
+		}
+	}
+	return out, nil
+}
+
+// HeldStatus is what a composer holds of one direction.
+type HeldStatus struct {
+	Queued   hexutil.Uint64 `json:"queued"`
+	InFlight hexutil.Uint64 `json:"inFlight"`
+	// OldestMs is the age of the oldest, null when none is held.
+	OldestMs *hexutil.Uint64 `json:"oldestMs"`
+}
+
+// HeldPool is what a composer holds.
+type HeldPool struct {
+	Inbound  HeldStatus `json:"inbound"`
+	Outbound HeldStatus `json:"outbound"`
+}
+
+// TicketTaken is a ticket a composer process took.
+type TicketTaken struct {
+	ID        hexutil.Uint64 `json:"id"`
+	Kind      string         `json:"kind"`
+	Parent    hexutil.Uint64 `json:"parent"`
+	Timestamp hexutil.Uint64 `json:"timestamp"`
+	AgeMs     hexutil.Uint64 `json:"ageMs"`
+}
+
+// ComposeLink is a composer process's compose.v1 link to its sequencer.
+type ComposeLink struct {
+	Target   string `json:"target"`
+	Instance string `json:"instance"`
+	Name     string `json:"name"`
+	// State is connecting, connected, disconnected or refused, SinceMs the
+	// time since it entered it.
+	State      string         `json:"state"`
+	SinceMs    hexutil.Uint64 `json:"sinceMs"`
+	LastTicket *TicketTaken   `json:"lastTicket"`
+}
+
+// SyncSlotStatus is the latest rich Sync ticket a composer answered.
+type SyncSlotStatus struct {
+	Number    hexutil.Uint64 `json:"number"`
+	Timestamp hexutil.Uint64 `json:"timestamp"`
+	Ticket    hexutil.Uint64 `json:"ticket"`
+	// Outcome is built, nothing, late, not_ready or failed.
+	Outcome string         `json:"outcome"`
+	Held    hexutil.Uint64 `json:"held"`
+	AgeMs   hexutil.Uint64 `json:"ageMs"`
+}
+
+// ComposerStatus is the result of eez_composerStatus. Link is null for a
+// composer in the sequencer's process, LastSyncSlot before its first.
+type ComposerStatus struct {
+	Held         HeldPool        `json:"held"`
+	Link         *ComposeLink    `json:"link"`
+	LastSyncSlot *SyncSlotStatus `json:"lastSyncSlot"`
+}
+
+func ageMs(t time.Time, now time.Time) hexutil.Uint64 {
+	return hexutil.Uint64(max(now.Sub(t), 0).Milliseconds())
+}
+
+func heldStatus(c composer.HeldCount, now time.Time) HeldStatus {
+	s := HeldStatus{Queued: hexutil.Uint64(c.Queued), InFlight: hexutil.Uint64(c.InFlight)}
+	if !c.Oldest.IsZero() {
+		age := ageMs(c.Oldest, now)
+		s.OldestMs = &age
+	}
+	return s
+}
+
+// ComposerStatus is eez_composerStatus: what the composer holds, its link to
+// the sequencer and its latest Sync slot.
+func (a *API) ComposerStatus(context.Context) (*ComposerStatus, error) {
+	src := a.composer.Load()
+	if src == nil {
+		return nil, ErrNoComposer
+	}
+	now := time.Now()
+	st := src.c.Status()
+	out := &ComposerStatus{Held: HeldPool{Inbound: heldStatus(st.Held[composer.Inbound], now), Outbound: heldStatus(st.Held[composer.Outbound], now)}}
+	if src.link != nil {
+		l := src.link.Link()
+		out.Link = &ComposeLink{Target: l.Target, Instance: l.Instance.String(), Name: l.Name, State: l.State, SinceMs: ageMs(l.Since, now)}
+		if tk := l.Ticket; tk != nil {
+			out.Link.LastTicket = &TicketTaken{ID: hexutil.Uint64(tk.ID), Kind: tk.Kind, Parent: hexutil.Uint64(tk.Parent), Timestamp: hexutil.Uint64(tk.Timestamp), AgeMs: ageMs(tk.Taken, now)}
+		}
+	}
+	if s := st.SyncSlot; s != nil {
+		out.LastSyncSlot = &SyncSlotStatus{Number: hexutil.Uint64(s.Number), Timestamp: hexutil.Uint64(s.Time), Ticket: hexutil.Uint64(s.Ticket), Outcome: s.Outcome, Held: hexutil.Uint64(s.Held), AgeMs: ageMs(s.Answered, now)}
 	}
 	return out, nil
 }

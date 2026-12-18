@@ -158,7 +158,7 @@
     },
     {
       "name": "eez_composerStatus",
-      "summary": "The composer's held pool, link, open ticket, batches and latest Sync slot.",
+      "summary": "The composer's held pool, its link to the sequencer and its latest Sync slot.",
       "params": [],
       "result": {
         "name": "status",
@@ -171,8 +171,7 @@
           "code": -32000,
           "message": "no EEZ composer runs in this node"
         }
-      ],
-      "x-planned": true
+      ]
     },
     {
       "name": "eez_subscribe",
@@ -630,6 +629,20 @@
               }
             ],
             "description": "Consecutive Sync blocks skipped off the grid."
+          },
+          "batches": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/BatchInFlight"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Batches posted, from their sending until L1 finalizes them or recovery takes them, by terminal block; null when the sequencer posts none."
           }
         },
         "required": [
@@ -638,7 +651,8 @@
           "sync",
           "lastProduced",
           "syncHeight",
-          "offGridSkips"
+          "offGridSkips",
+          "batches"
         ]
       },
       "ExecutionWitness": {
@@ -909,8 +923,21 @@
         "type": "object",
         "description": "Held transactions of one direction.",
         "properties": {
-          "count": {
-            "$ref": "#/components/schemas/Quantity"
+          "queued": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Waiting for a Sync slot."
+          },
+          "inFlight": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Built into a block, or past its nonce, and held until that is final."
           },
           "oldestMs": {
             "oneOf": [
@@ -925,13 +952,14 @@
           }
         },
         "required": [
-          "count",
+          "queued",
+          "inFlight",
           "oldestMs"
         ]
       },
       "BatchInFlight": {
         "type": "object",
-        "description": "A batch the composer tracks.",
+        "description": "A batch a sequencer posted.",
         "properties": {
           "to": {
             "allOf": [
@@ -950,12 +978,15 @@
             "description": "Hash of the posting L1 transaction."
           },
           "l1Block": {
-            "allOf": [
+            "oneOf": [
               {
                 "$ref": "#/components/schemas/Quantity"
+              },
+              {
+                "type": "null"
               }
             ],
-            "description": "L1 block the posting was for."
+            "description": "L1 block the posting was sent for; null before it was."
           },
           "state": {
             "type": "string",
@@ -975,37 +1006,106 @@
           "state"
         ]
       },
+      "ComposeLink": {
+        "type": "object",
+        "description": "A composer process's compose.v1 link to its sequencer.",
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "The sequencer's host:port."
+          },
+          "instance": {
+            "type": "string",
+            "pattern": "^0x[0-9a-f]{32}$",
+            "description": "This composer process as the sequencer knows it."
+          },
+          "name": {
+            "type": "string",
+            "description": "Configured name; empty for the sequencer to name it after its instance."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "connecting",
+              "connected",
+              "disconnected",
+              "refused"
+            ],
+            "description": "refused: the sequencer refused this composer; no retry follows."
+          },
+          "sinceMs": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Time in that state, milliseconds."
+          },
+          "lastTicket": {
+            "oneOf": [
+              {
+                "type": "object",
+                "description": "The latest ticket taken.",
+                "properties": {
+                  "id": {
+                    "$ref": "#/components/schemas/Quantity"
+                  },
+                  "kind": {
+                    "$ref": "#/components/schemas/TicketKind"
+                  },
+                  "parent": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/Quantity"
+                      }
+                    ],
+                    "description": "Number of the block asked for's parent."
+                  },
+                  "timestamp": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/Quantity"
+                      }
+                    ],
+                    "description": "Timestamp of the block asked for, Unix seconds."
+                  },
+                  "ageMs": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/Quantity"
+                      }
+                    ],
+                    "description": "Time since it was taken, milliseconds."
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind",
+                  "parent",
+                  "timestamp",
+                  "ageMs"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null before the first."
+          }
+        },
+        "required": [
+          "target",
+          "instance",
+          "name",
+          "state",
+          "sinceMs",
+          "lastTicket"
+        ]
+      },
       "ComposerStatus": {
         "type": "object",
         "description": "Result of eez_composerStatus.",
         "properties": {
-          "name": {
-            "type": "string",
-            "description": "Composer name."
-          },
-          "link": {
-            "type": "object",
-            "description": "The compose.v1 link to the sequencer.",
-            "properties": {
-              "state": {
-                "type": "string",
-                "enum": [
-                  "connected",
-                  "connecting",
-                  "disconnected"
-                ]
-              },
-              "since": {
-                "type": "string",
-                "format": "date-time",
-                "description": "When it entered that state."
-              }
-            },
-            "required": [
-              "state",
-              "since"
-            ]
-          },
           "held": {
             "type": "object",
             "description": "The held pool.",
@@ -1022,55 +1122,22 @@
               "outbound"
             ]
           },
-          "ticket": {
+          "link": {
             "oneOf": [
               {
-                "type": "object",
-                "description": "The ticket being answered.",
-                "properties": {
-                  "id": {
-                    "$ref": "#/components/schemas/Quantity"
-                  },
-                  "kind": {
-                    "$ref": "#/components/schemas/TicketKind"
-                  },
-                  "parent": {
-                    "$ref": "#/components/schemas/BlockRef"
-                  },
-                  "timestamp": {
-                    "allOf": [
-                      {
-                        "$ref": "#/components/schemas/Quantity"
-                      }
-                    ],
-                    "description": "Timestamp of the block asked for, Unix seconds."
-                  }
-                },
-                "required": [
-                  "id",
-                  "kind",
-                  "parent",
-                  "timestamp"
-                ]
+                "$ref": "#/components/schemas/ComposeLink"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "Null when none is open."
-          },
-          "batches": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/BatchInFlight"
-            },
-            "description": "Batches from sending until L1 finalizes them or recovery takes them, oldest first."
+            "description": "Null for a composer in the sequencer's process."
           },
           "lastSyncSlot": {
             "oneOf": [
               {
                 "type": "object",
-                "description": "The latest Sync slot.",
+                "description": "The latest rich Sync ticket answered.",
                 "properties": {
                   "number": {
                     "allOf": [
@@ -1088,15 +1155,19 @@
                     ],
                     "description": "Its timestamp, Unix seconds."
                   },
+                  "ticket": {
+                    "$ref": "#/components/schemas/Quantity"
+                  },
                   "outcome": {
                     "type": "string",
                     "enum": [
                       "built",
                       "nothing",
                       "late",
+                      "not_ready",
                       "failed"
                     ],
-                    "description": "built: a rich Sync block was composed; nothing: nothing to compose; late: the composition passed its deadline; failed: no rich Sync block."
+                    "description": "built: a rich Sync block was answered; nothing: nothing composed; late: nothing, answered past the ticket's deadline; not_ready: the ticket's parent is not the composer's canonical block; failed: the ticket could not be answered."
                   },
                   "held": {
                     "allOf": [
@@ -1105,13 +1176,23 @@
                       }
                     ],
                     "description": "Held transactions composed."
+                  },
+                  "ageMs": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/Quantity"
+                      }
+                    ],
+                    "description": "Time since it was answered, milliseconds."
                   }
                 },
                 "required": [
                   "number",
                   "timestamp",
+                  "ticket",
                   "outcome",
-                  "held"
+                  "held",
+                  "ageMs"
                 ]
               },
               {
@@ -1122,11 +1203,8 @@
           }
         },
         "required": [
-          "name",
-          "link",
           "held",
-          "ticket",
-          "batches",
+          "link",
           "lastSyncSlot"
         ]
       },

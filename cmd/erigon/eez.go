@@ -942,9 +942,11 @@ func startFollower(ctx context.Context, n *node.ErigonNode, nodeCfg *nodecfg.Con
 	}
 	if c := cfg.Composer; c != nil {
 		held := newHeldPool(ctx, chain, logger)
-		if fronts, stopComposer, err = buildProcess(ctx, process, chainConfig, engine, c, l1Node, l1RPC, l2Node, backend, held, chain, f, l1Moved, logger); err != nil {
+		var comp *composer.Composer
+		if fronts, comp, stopComposer, err = buildProcess(ctx, process, chainConfig, engine, c, l1Node, l1RPC, l2Node, backend, held, chain, f, l1Moved, logger); err != nil {
 			return nil, err
 		}
+		api.AttachComposer(comp, process.Client())
 		limitPool(backend.TxPool(), processBudget(chainConfig.L2.(*config.L2Config), c), held.Holds, chain.Refusals())
 		logger.Info("[eez] composer process mode", "sequencer", c.Sequencer, "mutualTLS", c.SequencerTLS != nil, "instance", process.Client().Instance(), "name", c.Name,
 			"feeRecipient", c.FeeRecipient, "maxGas", c.MaxGas, "l1Front", c.L1Front, "l2Front", c.L2Front)
@@ -972,6 +974,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, nodeCfg *nodecfg.Con
 				return nil, err
 			}
 			slots = settlement
+			api.AttachSettlement(settlement)
 			capture.OnRecorded(settlement.Prevalidate)
 			settlement.ImportWith(func(ctx context.Context, block *types.Block) error {
 				return f.Import(ctx, block, func(blockTx kv.TemporalTx, parentState kv.TemporalGetter) error {
@@ -994,9 +997,11 @@ func startFollower(ctx context.Context, n *node.ErigonNode, nodeCfg *nodecfg.Con
 					held = pool.Holds
 					process = compose.NewProcess(compose.NewLocalClient(server, "in-process", logger), 0, func(error) { go stop.Close() }, logger)
 					own := &eez.ComposerProcessConfig{Fronts: c.Fronts, FeeRecipient: cfg.Sequencer.FeeRecipient, MaxGas: c.MaxGas}
-					if fronts, stopComposer, err = buildProcess(ctx, process, chainConfig, engine, own, l1Node, l1RPC, l2Node, backend, pool, chain, f, l1Moved, logger); err != nil {
+					var comp *composer.Composer
+					if fronts, comp, stopComposer, err = buildProcess(ctx, process, chainConfig, engine, own, l1Node, l1RPC, l2Node, backend, pool, chain, f, l1Moved, logger); err != nil {
 						return nil, err
 					}
+					api.AttachComposer(comp, nil)
 				}
 			}
 		}

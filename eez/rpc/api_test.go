@@ -36,6 +36,8 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez"
 	"github.com/erigontech/erigon/eez/announce"
+	"github.com/erigontech/erigon/eez/compose"
+	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/deriver/derivertest"
 	"github.com/erigontech/erigon/eez/follower"
 	"github.com/erigontech/erigon/eez/internal/testfixtures"
@@ -401,7 +403,7 @@ func TestSettersNotServed(t *testing.T) {
 func TestServedMethods(t *testing.T) {
 	iface := eezrpc.NewAPI().API().Iface
 	require.NotNil(t, iface)
-	setters := []string{"API", "Attach", "AttachAnnouncements", "AttachEvents", "AttachSequencer", "AttachWitnesses"}
+	setters := []string{"API", "Attach", "AttachAnnouncements", "AttachComposer", "AttachEvents", "AttachSequencer", "AttachSettlement", "AttachWitnesses"}
 	for m := range reflect.TypeFor[*eezrpc.API]().Methods() {
 		_, served := iface.MethodByName(m.Name)
 		require.Equal(t, !slices.Contains(setters, m.Name), served, m.Name)
@@ -444,4 +446,51 @@ func TestSequencerStatus(t *testing.T) {
 	require.NoError(t, err)
 	want := &eezrpc.SequencerStatus{Live: 3, Future: 2, Sync: 1, SyncHeight: 6, LastProduced: &eezrpc.BlockRef{Number: 6, Hash: head.Hash()}}
 	require.Equal(t, want, status)
+
+	settlement := composer.NewSettlement(composer.Config{}, nil, nil, nil, nil, nil, nil, nil, nil, log.New())
+	t.Cleanup(settlement.Close)
+	api.AttachSettlement(settlement)
+	status, err = api.SequencerStatus(t.Context())
+	require.NoError(t, err)
+	want.Batches = []eezrpc.BatchStatus{}
+	require.Equal(t, want, status)
+}
+
+// TestComposerStatus serves eez_composerStatus for a composer in the
+// sequencer's process and for one linked to it.
+func TestComposerStatus(t *testing.T) {
+	api := eezrpc.NewAPI()
+	server := erigonrpc.NewServer(1, false, false, true, log.New(), 0)
+	require.NoError(t, server.RegisterAPI(api.API()))
+	t.Cleanup(server.Stop)
+	hs := httptest.NewServer(server)
+	t.Cleanup(hs.Close)
+	client, err := erigonrpc.DialContext(t.Context(), hs.URL, log.New())
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+	var raw json.RawMessage
+	require.ErrorContains(t, client.CallContext(t.Context(), &raw, "eez_composerStatus"), eezrpc.ErrNoComposer.Error())
+
+	pool := composer.NewHeldPool(nil, log.New())
+	require.NoError(t, pool.Push(&composer.Held{Raw: []byte{1}, Hash: common.Hash{1}, Sender: common.Address{1}, Direction: composer.Outbound}, 0))
+	c := composer.NewComposer(&composer.Batcher{}, nil, &composer.CrossChain{Pool: pool}, log.New())
+	api.AttachComposer(c, nil)
+	var status eezrpc.ComposerStatus
+	require.NoError(t, client.CallContext(t.Context(), &status, "eez_composerStatus"))
+	require.Equal(t, eezrpc.HeldStatus{}, status.Held.Inbound)
+	require.Equal(t, hexutil.Uint64(1), status.Held.Outbound.Queued)
+	require.NotNil(t, status.Held.Outbound.OldestMs)
+	require.Nil(t, status.Link)
+	require.Nil(t, status.LastSyncSlot)
+
+	link, err := compose.NewClient("http://127.0.0.1:1", nil, compose.Config{}, common.Address{}, seqsig.Domain{}, "test", log.New())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = link.Close() })
+	api.AttachComposer(c, link)
+	require.NoError(t, client.CallContext(t.Context(), &status, "eez_composerStatus"))
+	require.Equal(t, "connecting", status.Link.State)
+	require.Equal(t, "127.0.0.1:1", status.Link.Target)
+	require.Equal(t, link.Instance().String(), status.Link.Instance)
+	require.Equal(t, "test", status.Link.Name)
+	require.Nil(t, status.Link.LastTicket)
 }
