@@ -42,13 +42,10 @@ func (evm *EVM) run(contract *Contract, gas mdgas.MdGas, input []byte, readOnly,
 		if err != nil && evm.config.OnInitCodeOverrideError != nil {
 			evm.reportCreateError(callContext, err)
 		}
-		// EIP-8037: snapshot the spilled portion and derive the frame's net
-		// state-gas usage from the reservoir delta before callContext.put()
-		// clears them. A state charge lowers stateGas (or raises stateGasSpill
-		// on spill) and a refill reverses it, so the net used (signed) is
-		// (initialReservoir - stateGas) + stateGasSpill. gasUsed.Execution is
-		// derived uniformly by evm.call/evm.create's defer from the final
-		// gasRemaining (covers precompile/no-code paths and the revert burn).
+		// Under EIP-8037, state gas can spill into execution gas and refills
+		// can make net usage negative. Record both the spill and the net usage
+		// before evm.putCallContext resets the spill counter. The caller computes
+		// execution gas after accounting for any gas burned on failure.
 		gasUsed.StateSpill = callContext.stateGasSpill
 		gasUsed.State = int64(gas.State) - int64(callContext.Gas().State) + int64(callContext.stateGasSpill)
 		evm.putCallContext(callContext)

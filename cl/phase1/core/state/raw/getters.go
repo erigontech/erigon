@@ -462,6 +462,14 @@ func (b *BeaconState) GetPayloadExpectedWithdrawals() *solid.ListSSZ[*cltypes.Wi
 	return b.payloadExpectedWithdrawals
 }
 
+func (b *BeaconState) GetValidatorPQRegistrations() *solid.ListSSZ[*solid.ValidatorPQRegistration] {
+	return b.validatorPQRegistrations
+}
+
+func (b *BeaconState) GetBuilderPQRegistrations() *solid.ListSSZ[*solid.BuilderPQRegistration] {
+	return b.builderPQRegistrations
+}
+
 func (b *BeaconState) GetPtcWindow() *solid.VectorSSZ[solid.Uint64VectorSSZ] {
 	return b.ptcWindow
 }

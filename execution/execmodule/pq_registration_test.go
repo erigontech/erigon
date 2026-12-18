@@ -67,17 +67,21 @@ func pqBlockParams(m *execmoduletester.ExecModuleTester, txns []types.Transactio
 	}
 }
 
+func storageReader(slots int) *program.Program {
+	reader := program.New()
+	for i := range slots {
+		reader.Push(i).Op(vm.SLOAD, vm.POP)
+	}
+	return reader
+}
+
 func TestPQRegistrationBacklogBAL(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	otherKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	other := crypto.PubkeyToAddress(otherKey.PublicKey)
-	reader := program.New()
-	for i := range 512 {
-		reader.Push(i).Op(vm.SLOAD, vm.POP)
-	}
-	reader.Op(vm.PUSH0, vm.PUSH0, vm.LOG0)
+	reader := storageReader(512).Op(vm.PUSH0, vm.PUSH0, vm.LOG0)
 	// Draining both full queues takes 9,216 data slots out of 10,000 BAL items.
 	// Only one 512-slot contract fits, but a second call to it reuses those slots.
 	for _, tc := range []struct {
@@ -132,27 +136,22 @@ func TestPQRegistrationBacklogBAL(t *testing.T) {
 }
 
 func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
-	// Full queues leave 752 BAL items. The first transaction reads 800 slots
-	// and takes the only blob slot in the provider's first batch.
-	reader := program.New()
-	for i := range 800 {
-		reader.Push(i).Op(vm.SLOAD, vm.POP)
-	}
-	// The sender can afford either transaction at nonce zero, but not both.
-	// Rejecting the first must free its balance as well as its blob slot.
+	// Full queues leave 752 BAL items. The first two blob transactions each read 800 slots.
+	reader := storageReader(800)
+	// The sender can afford the transfer and only one blob transaction.
+	// Each rejection must free both the reserved balance and the blob slot.
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 	genesis := pqRegistrationGenesis(0, 1024, types.GenesisAlloc{
 		{1}:    {Code: reader.Bytes()},
+		{2}:    {Code: reader.Bytes()},
 		sender: {Balance: big.NewInt(7_000_000_000_000_000)},
 	})
-	genesis.Config.BlobSchedule = map[string]*params.BlobConfig{
-		"gloas": {Target: 1, Max: 1, BaseFeeUpdateFraction: params.DefaultPragueBlobConfig.BaseFeeUpdateFraction},
-	}
 	signer := types.LatestSignerForChainID(genesis.Config.ChainID)
-	var txns []types.Transaction
-	for i, to := range []common.Address{{1}, {2}} {
+	blobTx := func(id byte) types.Transaction {
+		t.Helper()
+		to := common.Address{id}
 		tx, err := types.SignNewTx(key, *signer, &types.BlobTx{
 			DynamicFeeTransaction: types.DynamicFeeTransaction{
 				CommonTx: types.CommonTx{To: &to, GasLimit: 3_000_000},
@@ -161,28 +160,43 @@ func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
 				FeeCap:   *uint256.NewInt(2_000_000_000),
 			},
 			MaxFeePerBlobGas:    *uint256.NewInt(1),
-			BlobVersionedHashes: []common.Hash{{1, byte(i)}},
+			BlobVersionedHashes: []common.Hash{{1, id}},
 		})
 		require.NoError(t, err)
 		tx.SetSender(accounts.InternAddress(sender))
-		txns = append(txns, tx)
+		return tx
 	}
+	original, alsoRejected, replacement := blobTx(1), blobTx(2), blobTx(3)
+	transfer := types.NewTransaction(1, common.Address{4}, new(uint256.Int), params.TxGas, uint256.NewInt(2_000_000_000), nil)
+	successor, err := types.SignTx(transfer, *signer, key)
+	require.NoError(t, err)
+	successor.SetSender(accounts.InternAddress(sender))
+	txns := []types.Transaction{original, successor, alsoRejected, replacement}
 
 	var interrupted atomic.Bool
 	interrupted.Store(true)
+	// The blob limit determines whether the provider offers the alternatives
+	// together or in separate batches.
 	for _, tc := range []struct {
 		name      string
+		maxBlobs  uint64
 		interrupt *atomic.Bool
 	}{
-		{"no interrupt", nil},
-		{"interrupted", &interrupted},
+		{"next batch", 1, nil},
+		{"next batch interrupted", 1, &interrupted},
+		{"same batch", 3, nil},
+		{"same batch interrupted", 3, &interrupted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			genesis.Config.BlobSchedule = map[string]*params.BlobConfig{
+				"gloas": {Target: 1, Max: tc.maxBlobs, BaseFeeUpdateFraction: params.DefaultPragueBlobConfig.BaseFeeUpdateFraction},
+			}
 			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 			built, err := m.BlockBuilder.Build(t.Context(), pqBlockParams(m, txns), tc.interrupt)
 			require.NoError(t, err)
-			require.Len(t, built.Block.Transactions(), 1)
-			require.Equal(t, txns[1].Hash(), built.Block.Transactions()[0].Hash())
+			require.Len(t, built.Block.Transactions(), 2)
+			require.Equal(t, replacement.Hash(), built.Block.Transactions()[0].Hash())
+			require.Equal(t, successor.Hash(), built.Block.Transactions()[1].Hash())
 			require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), []*types.Block{built.Block}))
 		})
 	}
@@ -197,10 +211,7 @@ func TestPQRegistrationBALOverlap(t *testing.T) {
 
 	// Initialization and full queues use 9,248 of 10,000 items. The sender,
 	// fee recipient, reader and 748 slots leave space for one more address.
-	reader := program.New()
-	for i := range 748 {
-		reader.Push(i).Op(vm.SLOAD, vm.POP)
-	}
+	reader := storageReader(748)
 	for _, tc := range []struct {
 		name       string
 		recipients []common.Address

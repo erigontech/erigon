@@ -347,6 +347,11 @@ func TestCommittedStateMethodsRejectPendingTag(t *testing.T) {
 		require.EqualError(t, err, "pending state is not supported")
 	})
 
+	t.Run("eth_getAccount", func(t *testing.T) {
+		_, err := api.GetAccount(m.Ctx, m.Address, &pending)
+		require.EqualError(t, err, "pending state is not supported")
+	})
+
 	t.Run("eth_getProof", func(t *testing.T) {
 		_, err := api.GetProof(m.Ctx, m.Address, nil, &pending)
 		require.EqualError(t, err, "pending state is not supported")

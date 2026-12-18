@@ -758,6 +758,11 @@ func (s *executionPayloadService) publishPendingEnvelope(envelope *cltypes.Signe
 		log.Debug("Failed to encode pending execution payload envelope", "beaconBlockRoot", envelope.Message.BeaconBlockRoot, "err", err)
 		return
 	}
-	// PublishBackground logs its own admission failures.
-	_ = s.gossipManager.PublishBackground(gossip.TopicNameExecutionPayload, encoded, time.Time{})
+	forkDigest, err := s.ethClock.ComputeForkDigest(envelope.Message.Payload.SlotNumber / s.beaconCfg.SlotsPerEpoch)
+	if err != nil {
+		log.Debug("Failed to compute fork digest for pending execution payload envelope", "beaconBlockRoot", envelope.Message.BeaconBlockRoot, "err", err)
+		return
+	}
+	// RelayBackground logs its own admission failures.
+	_ = s.gossipManager.RelayBackground(forkDigest, gossip.TopicNameExecutionPayload, encoded, time.Time{})
 }

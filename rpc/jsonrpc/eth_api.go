@@ -115,6 +115,7 @@ type EthAPI interface {
 	GetStorageAt(ctx context.Context, address common.Address, index string, blockNrOrHash *rpc.BlockNumberOrHash) (common.Hash, error)
 	GetStorageValues(ctx context.Context, requests map[common.Address]StorageKeys, blockNrOrHash *rpc.BlockNumberOrHash) (StorageValues, error)
 	GetCode(ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash, stream *jsonstream.Stream) error
+	GetAccountInfo(ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (*AccountInfo, error)
 
 	// System related (see ./eth_system.go)
 	BlockNumber(ctx context.Context) (hexutil.Uint64, error)
@@ -141,6 +142,7 @@ type EthAPI interface {
 	SignTransaction(_ context.Context, txObject any) (common.Hash, error)
 	FillTransaction(ctx context.Context, args ethapi.CallArgs) (*ethapi.SignTransactionResult, error)
 	GetProof(ctx context.Context, address common.Address, storageKeys StorageKeys, blockNr *rpc.BlockNumberOrHash) (*accounts.AccProofResult, error)
+	GetAccount(ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (*Account, error)
 	CreateAccessList(ctx context.Context, args ethapi.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, overrides *ethapi.StateOverrides, optimizeGas *bool) (*accessListResult, error)
 
 	// Mining related (see ./eth_mining.go)
@@ -278,7 +280,6 @@ func NewBaseApi(f *rpchelper.Filters, stateCache kvcache.Cache, blockReader dbse
 		blocksLRU:         blocksLRU,
 		headersLRU:        headersLRU,
 		blockTxnHashesLRU: blockTxnHashesLRU,
-		_blockReader:      blockReader,
 		_txnReader:        blockReader,
 		_txNumReader:      blockReader.TxnumReader(),
 		evmCallTimeout:    evmCallTimeout,
@@ -290,6 +291,7 @@ func NewBaseApi(f *rpchelper.Filters, stateCache kvcache.Cache, blockReader dbse
 		getLogsMaxResults: conf.GetLogsMaxResults,
 		logQueryLimit:     conf.LogQueryLimit,
 	}
+	api._blockReader = earliestBlockReader{FullBlockReader: blockReader, api: api}
 	_, api.remoteBlocks = unwrapBlockReader(blockReader).(*freezeblocks.RemoteBlockReader)
 	api._preMergeData.SetTTL(defaultPreMergeDataTTL)
 	api._preMergeUnsettledTTL = defaultUnsettledPreMergeTTL
@@ -342,6 +344,21 @@ func (api *BaseAPI) pendingBlock() *types.Block {
 	return api.filters.LastPendingBlock()
 }
 
+// earliestBlockReader resolves the "earliest" tag to the block boundary that the
+// pruning checks and eth_capabilities report.
+type earliestBlockReader struct {
+	dbservices.FullBlockReader
+	api *BaseAPI
+}
+
+func (r earliestBlockReader) EarliestBlock(ctx context.Context, tx kv.Tx) (uint64, error) {
+	head, err := rpchelper.GetLatestBlockNumber(tx)
+	if err != nil {
+		return 0, err
+	}
+	return r.api.blocksAvailableFrom(ctx, tx, head)
+}
+
 // canonicalViewReader resolves mutable canonical mappings through the state transaction.
 // RemoteBlockReader opens separate backend transactions, so it can see a newer
 // canonical chain even when the caller's ViewID has not changed.
@@ -356,6 +373,12 @@ func (r canonicalViewReader) HeaderNumber(ctx context.Context, tx kv.Getter, has
 		return number, nil
 	}
 	return r.FullBlockReader.HeaderNumber(ctx, tx, hash)
+}
+
+// EarliestBlock forwards the "earliest" resolution of the wrapped reader, which the
+// embedded interface would otherwise hide.
+func (r canonicalViewReader) EarliestBlock(ctx context.Context, tx kv.Tx) (uint64, error) {
+	return rpchelper.ResolveEarliestBlock(ctx, tx, r.FullBlockReader)
 }
 
 func (r canonicalViewReader) CanonicalHash(ctx context.Context, tx kv.Getter, number uint64) (common.Hash, bool, error) {

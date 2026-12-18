@@ -189,6 +189,7 @@ func ReadValidatorsTable(tx kv.Tx, out *StaticValidatorTable) error {
 		return err
 	}
 	out.slot = slot
+	out.repairPending = true
 	return err
 }
 
