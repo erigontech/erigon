@@ -1955,6 +1955,17 @@ func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt}, reasons)
 
+	// A remote copy still needs a sidecar result when simulation is unavailable.
+	pool.ethBackend.(*frameValidationBackend).err = errors.New("simulation unavailable")
+	reasons, err = pool.addNewTxns(ctx, txns, nil)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt}, reasons)
+	replay.BlobBundles[0].Proofs[0] = slot.BlobBundles[0].Proofs[0]
+	reasons, err = pool.addNewTxns(ctx, txns, nil)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash}, reasons)
+	pool.ethBackend.(*frameValidationBackend).err = nil
+
 	wrapped, err := types.DecodeWrappedTransaction(slot.Rlp)
 	require.NoError(t, err)
 	bumped := wrapped.(*types.FrameTxWrapper)

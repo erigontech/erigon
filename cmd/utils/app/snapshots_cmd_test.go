@@ -1765,11 +1765,11 @@ func Test_DeleteBlockSnaps_NoBlockFilesSweepsTmp(t *testing.T) {
 	confirmDoesntExist(t, tmp)
 }
 
-func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
+func accountsDatadirWithAccessors(t *testing.T) (datadir.Dirs, []struct{ key, value []byte }) {
+	t.Helper()
 	ctx := t.Context()
 	dirs := datadir.New(t.TempDir())
 	logger := log.New()
-
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, state.ERIGONDB_SETTINGS_FILE),
 		[]byte("step_size = 1000\nsteps_in_frozen_file = 64\n"), 0o644))
 	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
@@ -1795,29 +1795,36 @@ func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
 	require.NoError(t, compressor.Compress())
 	compressor.Close()
 
+	data, err := seg.NewDecompressor(statePath)
+	require.NoError(t, err)
+	defer data.Close()
+	require.NoError(t, btindex.BuildBtreeIndexWithDecompressor(
+		filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.bt"), filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.kvei"),
+		seg.NewReader(data.MakeGetter(), statecfg.Schema.AccountsDomain.Compression),
+		background.NewProgressSet(), dirs.Tmp, 0x12345678, logger, true,
+		statecfg.Schema.AccountsDomain.Accessors,
+	))
+	return dirs, entries
+}
+
+func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
+	ctx := t.Context()
+	logger := log.New()
+	dirs, entries := accountsDatadirWithAccessors(t)
+
 	oldSalt := []byte{0x12, 0x34, 0x56, 0x78}
 	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), oldSalt, 0o644))
 	}
-
-	oldData, err := seg.NewDecompressor(statePath)
-	require.NoError(t, err)
 	oldBtree := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.bt")
 	oldExistence := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-64.kvei")
-	require.NoError(t, btindex.BuildBtreeIndexWithDecompressor(
-		oldBtree, oldExistence,
-		seg.NewReader(oldData.MakeGetter(), statecfg.Schema.AccountsDomain.Compression),
-		background.NewProgressSet(), dirs.Tmp, 0x12345678, logger, true,
-		statecfg.Schema.AccountsDomain.Accessors,
-	))
-	oldData.Close()
 	require.FileExists(t, oldBtree)
 	require.FileExists(t, oldExistence)
 
 	app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
 	args := []string{"erigon", "seg", "accessor", "--log.dir.disable", "--datadir", dirs.DataDir, "--rebuild", "--new-salt"}
 
-	err = app.Run(ctx, args)
+	err := app.Run(ctx, args)
 	require.ErrorContains(t, err, "requires a completed initial snapshot download")
 	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
 		salt, readErr := os.ReadFile(filepath.Join(dirs.Snap, name))
@@ -1846,7 +1853,7 @@ func TestAccessorCommandRebuildNewSaltRecreatesIndices(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, existenceFilters, 1, "the full command must recreate the state existence filter")
 
-	chainDB = mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
+	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
 	defer chainDB.Close()
 	agg, err := tryOpenAgg(ctx, dirs, chainDB, true, logger)
 	require.NoError(t, err)
@@ -2073,6 +2080,20 @@ func TestIntegrityCacheSkipsLoadWhenTorrentPiecesAreSkipped(t *testing.T) {
 		"--skip-check", "TorrentPieces",
 	})
 	require.NoError(t, err)
+}
+
+func TestIntegrityAccessorSaltReportsAnAccessorBuiltWithAnotherSalt(t *testing.T) {
+	require.Contains(t, integrity.FastChecks, integrity.AccessorSalt)
+
+	dirs, _ := accountsDatadirWithAccessors(t)
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 1}, 0o644))
+	}
+
+	command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
+	err := command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "AccessorSalt", "--skip-check", "TorrentPieces"})
+	require.ErrorIs(t, err, integrity.ErrIntegrity)
+	require.ErrorContains(t, err, "v1.0-accounts.0-64.kvei")
 }
 
 func caplinIntegrityCommandWithGenesis(t *testing.T, chainName string) error {
