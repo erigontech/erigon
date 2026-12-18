@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -33,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	sync_mock_services "github.com/erigontech/erigon/cl/beacon/synced_data/mock_services"
@@ -2746,6 +2748,16 @@ func TestExecutionPayloadSourceRejectsHeadLookupFailure(t *testing.T) {
 	require.Zero(t, source, "a failed head lookup must not yield an EMPTY fallback")
 }
 
+// gloasPreparationState is the Electra fixture post state upgraded to Gloas. The upgrade computes the PTC window,
+// which is slow under the race detector, so it runs once and each test copies the result.
+var gloasPreparationState = sync.OnceValues(func() (*state.CachingBeaconState, error) {
+	_, _, postState := tests.GetElectraRandom()
+	if err := postState.UpgradeToFulu(); err != nil {
+		return nil, err
+	}
+	return postState, postState.UpgradeToGloas()
+})
+
 func setupGloasPreparationTest(t *testing.T) (
 	*state.CachingBeaconState,
 	*ApiHandler,
@@ -2757,8 +2769,9 @@ func setupGloasPreparationTest(t *testing.T) (
 	_, _, _, _, postState, handler, _, syncedData, forkchoiceStore, validatorParams := setupTestingHandler(
 		t, clparams.ElectraVersion, log.Root(), false,
 	)
-	require.NoError(t, postState.UpgradeToFulu())
-	require.NoError(t, postState.UpgradeToGloas())
+	gloas, err := gloasPreparationState()
+	require.NoError(t, err)
+	require.NoError(t, gloas.CopyInto(postState))
 	config := *handler.beaconChainCfg
 	currentEpoch := postState.Slot() / config.SlotsPerEpoch
 	config.FuluForkEpoch = currentEpoch

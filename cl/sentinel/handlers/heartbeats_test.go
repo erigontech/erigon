@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	peerdasstatemock "github.com/erigontech/erigon/cl/das/state/mock_services"
+	"github.com/erigontech/erigon/cl/p2p"
 	forkchoicemock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -400,7 +401,7 @@ func newStatusTestStream(t *testing.T, protocolID protocol.ID) (network.Stream, 
 	ethClock := getEthClock(t)
 	hs := handshake.New(ctx, ethClock, &clparams.MainnetBeaconConfig, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-	}), peerDasStateReader)
+	}), peerDasStateReader, p2p.NewPeerHeads(host.Network()))
 	forkDigest, err := ethClock.CurrentForkDigest()
 	require.NoError(t, err)
 	status := &cltypes.Status{
@@ -410,7 +411,9 @@ func newStatusTestStream(t *testing.T, protocolID protocol.ID) (network.Stream, 
 		FinalizedEpoch: 1,
 		HeadSlot:       1,
 	}
-	hs.SetStatus(status)
+	stale := *status
+	stale.ForkDigest = common.Bytes4{9, 9, 9, 9}
+	hs.SetStatus(&stale)
 	nc := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	_, beaconCfg := clparams.GetConfigsByNetwork(1)
 	c := NewConsensusHandlers(

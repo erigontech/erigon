@@ -2326,9 +2326,9 @@ func (g *getFinalizedExecutionHashForkGraph) GetBlock(blockRoot common.Hash) (*c
 	return block, block != nil
 }
 
-func (g *getFinalizedExecutionHashForkGraph) RangeRetainedBlocks(visit func(*cltypes.BeaconBlock)) {
-	for _, block := range g.blocks {
-		visit(block.Block)
+func (g *getFinalizedExecutionHashForkGraph) RangeRetainedBlocks(visit func(common.Hash, *cltypes.BeaconBlock)) {
+	for root, block := range g.blocks {
+		visit(root, block.Block)
 	}
 }
 

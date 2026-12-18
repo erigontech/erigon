@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -295,7 +296,13 @@ func TestFrameValidationSignerShares(t *testing.T) {
 		{name: "invalid recovery", invalid: true, gas: 6100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			evm, tx := frameTestEnv(t)
+			var evm *vm.EVM
+			var tx *types.FrameTransaction
+			if tc.deploy {
+				evm, tx, _ = frameFactoryTestEnv(t, vm.CREATE2, 0)
+			} else {
+				evm, tx = frameTestEnv(t)
+			}
 			ibs := evm.TransactionState()
 			if tc.sender {
 				tx.SenderAddress = owner
@@ -310,15 +317,13 @@ func TestFrameValidationSignerShares(t *testing.T) {
 				require.NoError(t, ibs.SetBalance(accounts.InternAddress(target), *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
 				require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveExecution).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 			}
-			if tc.deploy || tc.revert {
+			if tc.deploy {
 				target = common.HexToAddress("0x2000")
-				approve := program.New()
-				if tc.deploy {
-					tx.Frames = append([]types.Frame{{Mode: types.FrameDefault, Target: &target, Limits: mdgas.MdGas{Execution: 30_000}}}, tx.Frames...)
-				} else {
-					approve.StaticCall(uint256.NewInt(20_000), target, 0, 0, 0, 0).Op(vm.POP)
-				}
-				approve.Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
+				tx.Frames = append([]types.Frame{{Mode: types.FrameDefault, Target: &target, Limits: mdgas.MdGas{Execution: 70_000, State: 400_000}}}, tx.Frames...)
+			}
+			if tc.revert {
+				target = common.HexToAddress("0x2000")
+				approve := program.New().StaticCall(uint256.NewInt(20_000), target, 0, 0, 0, 0).Op(vm.POP).Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
 				require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), approve.Bytes(), tracing.CodeChangeUnspecified))
 			}
 			digest := crypto.Keccak256Hash([]byte("other digest"))
@@ -338,13 +343,14 @@ func TestFrameValidationSignerShares(t *testing.T) {
 			}
 			switch {
 			case tc.deploy:
-				code.Op(vm.STOP)
+				prependCode(t, ibs, target, code.Bytes())
 			case tc.revert:
 				code.Push0().Push0().Op(vm.REVERT)
+				require.NoError(t, ibs.SetCode(accounts.InternAddress(target), code.Bytes(), tracing.CodeChangeUnspecified))
 			default:
 				code.Push(flags).Push0().Push0().Op(vm.APPROVE)
+				require.NoError(t, ibs.SetCode(accounts.InternAddress(target), code.Bytes(), tracing.CodeChangeUnspecified))
 			}
-			require.NoError(t, ibs.SetCode(accounts.InternAddress(target), code.Bytes(), tracing.CodeChangeUnspecified))
 			result, err := ValidateFrameTransaction(evm, tx)
 			require.NoError(t, err)
 			if tc.sender || tc.invalid || tc.gas < 6100 {
@@ -397,13 +403,8 @@ func TestFrameValidationExpiryHelper(t *testing.T) {
 }
 
 func TestFrameValidationDeploymentTransientWrite(t *testing.T) {
-	evm, tx := frameTestEnv(t)
-	code := []byte{0x60, 0x0a, 0xb0, 0x60, 12, 0x57, 0x60, 1, 0x60, 0, 0x5d, 0, 0x5b, 0x60, 3, 0x5f, 0x5f, 0xaa}
-	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
-	tx.Frames = []types.Frame{
-		{Mode: types.FrameDefault, Limits: mdgas.MdGas{Execution: 1_000}},
-		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
-	}
+	evm, tx, factory := frameFactoryTestEnv(t, vm.CREATE2, 0)
+	prependCode(t, evm.TransactionState(), factory, program.New().Push(1).Push0().Op(vm.TSTORE).Bytes())
 	_, err := ValidateFrameTransaction(evm, tx)
 	require.NoError(t, err)
 }
@@ -441,7 +442,6 @@ func TestFrameValidationExpiryNeedsVerifyMode(t *testing.T) {
 	evm.Context.Time = 1
 	ts := evm.TransactionState()
 	require.NoError(t, ts.SetCode(accounts.InternAddress(types.FrameExpiryVerifier), frameExpiryCode, tracing.CodeChangeUnspecified))
-	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{
 		{Mode: types.FrameDefault, Target: &types.FrameExpiryVerifier, Data: make([]byte, 8), Limits: mdgas.MdGas{Execution: 5_000}},
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
@@ -479,6 +479,14 @@ func frameFactoryTestEnv(t *testing.T, creation vm.OpCode, endowment uint64) (*v
 	return evm, tx, factory
 }
 
+// prependCode runs prefix before the existing code at addr, which must not contain jumps.
+func prependCode(t *testing.T, ts *state.TransactionState, addr common.Address, prefix []byte) {
+	t.Helper()
+	code, err := ts.GetCode(accounts.InternAddress(addr))
+	require.NoError(t, err)
+	require.NoError(t, ts.SetCode(accounts.InternAddress(addr), append(prefix, code...), tracing.CodeChangeUnspecified))
+}
+
 func TestFrameValidationDeploymentEndowment(t *testing.T) {
 	for _, creation := range []vm.OpCode{vm.CREATE, vm.CREATE2} {
 		t.Run(creation.String(), func(t *testing.T) {
@@ -490,6 +498,14 @@ func TestFrameValidationDeploymentEndowment(t *testing.T) {
 			require.NoError(t, result.Err)
 		})
 	}
+}
+
+func TestFrameValidationDeploymentOverExistingCode(t *testing.T) {
+	evm, tx, _ := frameFactoryTestEnv(t, vm.CREATE2, 0)
+	runtime := program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), runtime, tracing.CodeChangeUnspecified))
+	_, err := ValidateFrameTransaction(evm, tx)
+	require.ErrorContains(t, err, "deployment frame sender already has code")
 }
 
 func TestFrameValidationCreationNonces(t *testing.T) {
@@ -510,12 +526,14 @@ func TestFrameValidationCreationNonces(t *testing.T) {
 func TestFrameValidationCreationNonceOverflow(t *testing.T) {
 	evm, tx, factory := frameFactoryTestEnv(t, vm.CREATE2, 0)
 	ts := evm.TransactionState()
-	require.NoError(t, ts.SetNonce(accounts.InternAddress(factory), math.MaxUint64, tracing.NonceChangeUnspecified))
-	// A failed CREATE2 can be ignored when the sender code is already installed.
-	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetNonce(accounts.InternAddress(factory), math.MaxUint64-1, tracing.NonceChangeUnspecified))
+	// The factory installs the sender code, then repeats the CREATE2, which fails on nonce overflow.
+	code, err := ts.GetCode(accounts.InternAddress(factory))
+	require.NoError(t, err)
+	prependCode(t, ts, factory, code[:len(code)-1])
 	result, err := ValidateFrameTransaction(evm, tx)
 	require.NoError(t, err)
-	require.Equal(t, []FrameCreationNonce{{Address: factory, MinNonce: math.MaxUint64, MaxNonce: math.MaxUint64}}, result.CreationNonces)
+	require.Equal(t, []FrameCreationNonce{{Address: factory, MinNonce: math.MaxUint64 - 1, MaxNonce: math.MaxUint64 - 1}}, result.CreationNonces)
 }
 
 // The validation policy rejects the attempt even if the opcode itself would fail.

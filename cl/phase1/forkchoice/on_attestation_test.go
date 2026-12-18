@@ -97,7 +97,7 @@ func TestValidateOnAttestationPayloadPresentVote(t *testing.T) {
 			store.beaconCfg = &cfg
 			graph := payloadVoteForkGraph{
 				hasEnvelope:        test.hasEnvelope,
-				invalidatedHeader:  &common.Hash{},
+				invalidatedRoots:   map[common.Hash]bool{},
 				unavailablePayload: &common.Hash{},
 				acceptedPayloads:   map[common.Hash]bool{},
 			}
