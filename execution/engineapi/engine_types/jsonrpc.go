@@ -55,6 +55,122 @@ type ExecutionPayload struct {
 	SSZVersion      clparams.StateVersion `json:"-"`
 }
 
+// UnmarshalJSON requires the fields that a payload has in every fork. The fork decides about the others, so a missing
+// one stays nil.
+func (p *ExecutionPayload) UnmarshalJSON(input []byte) error {
+	type executionPayload struct {
+		ParentHash      *common.Hash     `json:"parentHash"`
+		FeeRecipient    *common.Address  `json:"feeRecipient"`
+		StateRoot       *common.Hash     `json:"stateRoot"`
+		ReceiptsRoot    *common.Hash     `json:"receiptsRoot"`
+		LogsBloom       *hexutil.Bytes   `json:"logsBloom"`
+		PrevRandao      *common.Hash     `json:"prevRandao"`
+		BlockNumber     *hexutil.Uint64  `json:"blockNumber"`
+		GasLimit        *hexutil.Uint64  `json:"gasLimit"`
+		GasUsed         *hexutil.Uint64  `json:"gasUsed"`
+		Timestamp       *hexutil.Uint64  `json:"timestamp"`
+		ExtraData       *hexutil.Bytes   `json:"extraData"`
+		BaseFeePerGas   *hexutil.U256    `json:"baseFeePerGas"`
+		BlockHash       *common.Hash     `json:"blockHash"`
+		Transactions    []hexutil.Bytes  `json:"transactions"`
+		Withdrawals     []*rpcWithdrawal `json:"withdrawals"`
+		BlobGasUsed     *hexutil.Uint64  `json:"blobGasUsed"`
+		ExcessBlobGas   *hexutil.Uint64  `json:"excessBlobGas"`
+		SlotNumber      *hexutil.Uint64  `json:"slotNumber"`
+		BlockAccessList *hexutil.Bytes   `json:"blockAccessList"`
+	}
+	var dec executionPayload
+	if err := json.Unmarshal(input, &dec); err != nil {
+		return err
+	}
+	for _, field := range [...]struct {
+		name    string
+		missing bool
+	}{
+		{"parentHash", dec.ParentHash == nil},
+		{"feeRecipient", dec.FeeRecipient == nil},
+		{"stateRoot", dec.StateRoot == nil},
+		{"receiptsRoot", dec.ReceiptsRoot == nil},
+		{"logsBloom", dec.LogsBloom == nil},
+		{"prevRandao", dec.PrevRandao == nil},
+		{"blockNumber", dec.BlockNumber == nil},
+		{"gasLimit", dec.GasLimit == nil},
+		{"gasUsed", dec.GasUsed == nil},
+		{"timestamp", dec.Timestamp == nil},
+		{"extraData", dec.ExtraData == nil},
+		{"baseFeePerGas", dec.BaseFeePerGas == nil},
+		{"blockHash", dec.BlockHash == nil},
+		{"transactions", dec.Transactions == nil},
+	} {
+		if field.missing {
+			return fmt.Errorf("missing required field '%s' for ExecutionPayload", field.name)
+		}
+	}
+	withdrawals, err := withdrawalsFromRPC(dec.Withdrawals)
+	if err != nil {
+		return err
+	}
+	*p = ExecutionPayload{
+		ParentHash:      *dec.ParentHash,
+		FeeRecipient:    *dec.FeeRecipient,
+		StateRoot:       *dec.StateRoot,
+		ReceiptsRoot:    *dec.ReceiptsRoot,
+		LogsBloom:       *dec.LogsBloom,
+		PrevRandao:      *dec.PrevRandao,
+		BlockNumber:     *dec.BlockNumber,
+		GasLimit:        *dec.GasLimit,
+		GasUsed:         *dec.GasUsed,
+		Timestamp:       *dec.Timestamp,
+		ExtraData:       *dec.ExtraData,
+		BaseFeePerGas:   dec.BaseFeePerGas,
+		BlockHash:       *dec.BlockHash,
+		Transactions:    dec.Transactions,
+		Withdrawals:     withdrawals,
+		BlobGasUsed:     dec.BlobGasUsed,
+		ExcessBlobGas:   dec.ExcessBlobGas,
+		SlotNumber:      dec.SlotNumber,
+		BlockAccessList: dec.BlockAccessList,
+	}
+	return nil
+}
+
+// rpcWithdrawal tells a missing field from a zero one, which types.Withdrawal cannot.
+type rpcWithdrawal struct {
+	Index     *hexutil.Uint64 `json:"index"`
+	Validator *hexutil.Uint64 `json:"validatorIndex"`
+	Address   *common.Address `json:"address"`
+	Amount    *hexutil.Uint64 `json:"amount"`
+}
+
+// withdrawalsFromRPC keeps a nil list and nil entries, which the server rejects itself.
+func withdrawalsFromRPC(list []*rpcWithdrawal) ([]*types.Withdrawal, error) {
+	if list == nil {
+		return nil, nil
+	}
+	withdrawals := make([]*types.Withdrawal, len(list))
+	for i, w := range list {
+		if w == nil {
+			continue
+		}
+		missing := ""
+		switch {
+		case w.Index == nil:
+			missing = "index"
+		case w.Validator == nil:
+			missing = "validatorIndex"
+		case w.Address == nil:
+			missing = "address"
+		case w.Amount == nil:
+			missing = "amount"
+		}
+		if missing != "" {
+			return nil, fmt.Errorf("withdrawal %d: missing required field '%s' for Withdrawal", i, missing)
+		}
+		withdrawals[i] = &types.Withdrawal{Index: *w.Index, Validator: *w.Validator, Address: *w.Address, Amount: *w.Amount}
+	}
+	return withdrawals, nil
+}
+
 // ForkChoiceState is the head/safe/finalized triple of engine_forkchoiceUpdated.
 type ForkChoiceState struct {
 	HeadHash           common.Hash `json:"headBlockHash"`

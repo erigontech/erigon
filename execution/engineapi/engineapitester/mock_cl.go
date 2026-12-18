@@ -441,7 +441,7 @@ func MockClPayloadToHeader(p *MockClPayload) *types.Header {
 	for i, txn := range elPayload.Transactions {
 		txns[i] = txn
 	}
-	var baseFee *uint256.Int // a null baseFeePerGas stays nil and fails validation
+	var baseFee *uint256.Int // a nil baseFeePerGas fails validation
 	if elPayload.BaseFeePerGas != nil {
 		baseFee = new(uint256.Int).Set((*uint256.Int)(elPayload.BaseFeePerGas))
 	}

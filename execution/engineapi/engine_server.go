@@ -387,7 +387,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	copy(bloom[:], req.LogsBloom)
 
 	var err error
-	var baseFee *uint256.Int // a null baseFeePerGas stays nil and fails validation
+	var baseFee *uint256.Int // a nil baseFeePerGas fails validation
 	if req.BaseFeePerGas != nil {
 		baseFee = new(uint256.Int).Set((*uint256.Int)(req.BaseFeePerGas))
 	}

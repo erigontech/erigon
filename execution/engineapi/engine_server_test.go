@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"runtime"
 	"slices"
@@ -108,6 +109,76 @@ func TestEngineRejectsMissingRequiredObjects(t *testing.T) {
 					require.ErrorAs(t, err, &rpcErr)
 					require.Equal(t, -32602, rpcErr.ErrorCode())
 				})
+			}
+		})
+	}
+}
+
+func TestNewPayloadRejectsIncompletePayload(t *testing.T) {
+	t.Parallel()
+
+	zeroHash := common.Hash{}.Hex()
+	parisConfig := preCancunChainConfig()
+	parisConfig.ShanghaiTime = nil
+	// Every value is zero, so a missing field that is read as zero gives the same block.
+	paris := map[string]any{
+		"parentHash": zeroHash, "feeRecipient": common.Address{}.Hex(), "stateRoot": zeroHash, "receiptsRoot": zeroHash,
+		"logsBloom": hexutil.Bytes(make([]byte, types.BloomByteLength)), "prevRandao": zeroHash, "blockNumber": "0x0",
+		"gasLimit": "0x0", "gasUsed": "0x0", "timestamp": "0x0", "extraData": "0x", "baseFeePerGas": "0x0",
+		"blockHash": zeroHash, "transactions": []any{},
+	}
+	extend := func(base, added map[string]any) map[string]any {
+		fields := maps.Clone(base)
+		maps.Copy(fields, added)
+		return fields
+	}
+	shanghai := extend(paris, map[string]any{"withdrawals": []any{}})
+	cancun := extend(shanghai, map[string]any{"blobGasUsed": "0x0", "excessBlobGas": "0x0"})
+	amsterdam := extend(cancun, map[string]any{"slotNumber": "0x0", "blockAccessList": "0xc0"})
+	blobArgs := []any{[]common.Hash{}, common.Hash{}}
+	requestArgs := []any{[]common.Hash{}, common.Hash{}, []hexutil.Bytes{}}
+
+	for _, test := range []struct {
+		method  string
+		config  *chain.Config
+		payload map[string]any
+		args    []any
+	}{
+		{"engine_newPayloadV1", parisConfig, paris, nil},
+		{"engine_newPayloadV2", preCancunChainConfig(), shanghai, nil},
+		{"engine_newPayloadV3", prePragueChainConfig(), cancun, blobArgs},
+		{"engine_newPayloadV4", preAmsterdamChainConfig(), cancun, requestArgs},
+		{"engine_newPayloadV5", allForksChainConfig(), amsterdam, requestArgs},
+	} {
+		t.Run(test.method, func(t *testing.T) {
+			t.Parallel()
+
+			client := newEngineInProcClient(t, newBlobValidationTestServer(t, test.config, &stubExecutionModule{}))
+			call := func(payload map[string]any) (status engine_types.PayloadStatus, err error) {
+				err = client.CallContext(t.Context(), &status, test.method, append([]any{payload}, test.args...)...)
+				return status, err
+			}
+			status, err := call(test.payload)
+			require.NoError(t, err)
+			require.Equal(t, engine_types.InvalidStatus, status.Status)
+			require.EqualError(t, status.ValidationError.Error(), "invalid block hash")
+
+			for field := range test.payload {
+				payload := maps.Clone(test.payload)
+				for _, name := range []string{"omitted", "null"} {
+					if name == "omitted" {
+						delete(payload, field)
+					} else {
+						payload[field] = nil
+					}
+					_, err := call(payload)
+					var rpcErr rpc.Error
+					require.ErrorAs(t, err, &rpcErr, "%s %s", name, field)
+					require.Equal(t, -32602, rpcErr.ErrorCode(), "%s %s", name, field)
+					if _, required := paris[field]; required {
+						require.ErrorContains(t, err, "missing required field '"+field+"'")
+					}
+				}
 			}
 		})
 	}
@@ -223,17 +294,17 @@ func TestNewPayloadV2WithdrawalsValidation(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			var decoded engine_types.ExecutionPayload
-			require.NoError(t, json.Unmarshal([]byte(`{"withdrawals":`+test.withdrawals+`}`), &decoded))
+			var withdrawals []*types.Withdrawal
+			require.NoError(t, json.Unmarshal([]byte(test.withdrawals), &withdrawals))
 			header := makeParentHeader(1001)
 			header.ParentHash = common.Hash{0x1}
 			header.UncleHash = empty.UncleHash
 			header.TxHash = empty.RootHash
-			if decoded.Withdrawals != nil {
-				root := types.DeriveSha(types.Withdrawals(decoded.Withdrawals))
+			if withdrawals != nil {
+				root := types.DeriveSha(types.Withdrawals(withdrawals))
 				header.WithdrawalsHash = &root
 			}
-			block := types.NewBlockFromStorage(header.Hash(), header, nil, nil, decoded.Withdrawals, nil)
+			block := types.NewBlockFromStorage(header.Hash(), header, nil, nil, withdrawals, nil)
 			payload, err := engine_types.ExecutionPayloadFromBlock(block)
 			require.NoError(t, err)
 

@@ -1731,7 +1731,7 @@ func TestNewPayloadV4RejectsSlotNumber(t *testing.T) {
 	require.Equal(t, -32602, rpcErr.ErrorCode())
 }
 
-// A null baseFeePerGas decodes to nil and must reach validation, not panic while building the header.
+// A nil baseFeePerGas must reach validation, not panic while building the header.
 func TestNewPayloadWithoutBaseFeeDoesNotPanic(t *testing.T) {
 	t.Parallel()
 
