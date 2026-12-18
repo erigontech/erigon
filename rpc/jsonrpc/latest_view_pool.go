@@ -61,6 +61,8 @@ type latestViewPool struct {
 	idle     []*latestView
 	sweeping bool
 
+	number atomic.Pointer[latestNumber]
+
 	hits, misses atomic.Uint64
 }
 
@@ -196,4 +198,30 @@ func (p *latestViewPool) idleCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.idle)
+}
+
+type latestNumber struct {
+	key    latestViewKey
+	number uint64
+}
+
+// blockNumber returns the "latest" block number resolved under the current
+// latestViewKey, calling read only when the head may have moved.
+func (p *latestViewPool) blockNumber(ctx context.Context, db kv.TemporalRoDB, read func(context.Context) (uint64, error)) (uint64, error) {
+	key, keyed := currentLatestViewKey(p.filters, db)
+	if keyed {
+		if last := p.number.Load(); last != nil && last.key == key {
+			p.hits.Add(1)
+			return last.number, nil
+		}
+	}
+	p.misses.Add(1)
+	number, err := read(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if keyed && p.current(key) {
+		p.number.Store(&latestNumber{key: key, number: number})
+	}
+	return number, nil
 }
