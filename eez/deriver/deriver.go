@@ -213,10 +213,15 @@ func (d *Deriver) Reconcile(ctx context.Context, batches []l1.ScannedBatch) (err
 }
 
 // OnFinalized finalizes the block settled by the L1 blocks up to
-// l1Finalized, bounded by the safe block.
-func (d *Deriver) OnFinalized(ctx context.Context, l1Finalized uint64) error {
+// l1Finalized, bounded by the safe block. Short of l1Scanned reaching
+// l1Finalized, a settlement not yet read may resume the latest one, so the
+// block that one ended at stays unfinalized.
+func (d *Deriver) OnFinalized(ctx context.Context, l1Finalized, l1Scanned uint64) error {
 	n, ok := d.index.SettledAt(l1Finalized)
 	d.index.Prune(l1Finalized)
+	if l1Scanned < l1Finalized && n > 0 {
+		n = min(n, d.index.Cursor()-1)
+	}
 	if n = min(n, d.safe); !ok || n <= d.finalized {
 		return nil
 	}

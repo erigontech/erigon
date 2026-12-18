@@ -819,7 +819,7 @@ func (f *Follower) sync(ctx context.Context) error {
 // read once per L1 finalized block, again at the next step after a failed
 // read.
 func (f *Follower) finalize(ctx context.Context) error {
-	if err := f.deriver.OnFinalized(ctx, f.l1Finalized); err != nil {
+	if err := f.deriver.OnFinalized(ctx, f.l1Finalized, f.scanned); err != nil {
 		return err
 	}
 	if f.l2.RollupX != nil || f.l1Finalized == f.rootRead || f.deriver.Settles(f.l1Finalized) {

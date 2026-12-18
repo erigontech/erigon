@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -279,14 +280,17 @@ func (o *observing) Logs(ctx context.Context, from, to uint64, address common.Ad
 }
 
 // TestStatusDuringCatchUp checks that the status and L1 finality follow
-// each scanned range of a catch-up, not only its end.
+// each scanned range of a catch-up, not only its end. Until the scan
+// reaches L1's finalized block, the latest settled block stays unfinalized.
 func TestStatusDuringCatchUp(t *testing.T) {
 	c := derivertest.NewComposer(t)
 	first := c.Compose(nil, derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: transfers(c, 1)})
 	c.Post(derivertest.Posting{Batch: first})
 	second := c.Compose(nil, derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: transfers(c, 1)})
 	l1Second := c.Post(derivertest.Posting{Batch: second}).Header.Number
-	require.NoError(t, c.L1.Finalize(l1Second))
+	third := c.Compose(nil, derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: transfers(c, 1)})
+	l1Third := c.Post(derivertest.Posting{Batch: third}).Header.Number
+	require.NoError(t, c.L1.Finalize(l1Third))
 
 	reader := &observing{ChainReader: c.L1, seen: map[uint64]follower.Status{}}
 	_, chain := derivertest.NewL2(t)
@@ -300,16 +304,19 @@ func TestStatusDuringCatchUp(t *testing.T) {
 	reader.follower = f
 	require.NoError(t, f.Boot(t.Context()))
 
-	during, ok := reader.seen[l1Second]
-	require.True(t, ok)
-	require.Equal(t, l1Second-1, during.L1Scanned)
-	require.Equal(t, uint64(1), during.Cursor)
-	require.Equal(t, l1Second, during.L1Finalized)
-	require.Equal(t, uint64(1), during.Finalized)
-	require.Equal(t, l1Second, f.Status().L1Scanned)
-	require.Equal(t, uint64(2), f.Status().Cursor)
+	for i, want := range []struct{ l1, cursor, finalized uint64 }{{l1Second, 1, 0}, {l1Third, 2, 1}} {
+		during, ok := reader.seen[want.l1]
+		require.True(t, ok, i)
+		require.Equal(t, want.l1-1, during.L1Scanned, i)
+		require.Equal(t, want.cursor, during.Cursor, i)
+		require.Equal(t, l1Third, during.L1Finalized, i)
+		require.Equal(t, want.finalized, during.Finalized, i)
+	}
+	require.Equal(t, l1Third, f.Status().L1Scanned)
+	require.Equal(t, uint64(3), f.Status().Cursor)
+	require.Equal(t, uint64(3), f.Status().Finalized)
 
-	// One range holding both batches: the status follows each L1 block.
+	// One range holding every batch: the status follows each L1 block.
 	_, l2 := derivertest.NewL2(t)
 	watched := &observingChain{Chain: l2}
 	cfg = testConfig
@@ -318,11 +325,47 @@ func TestStatusDuringCatchUp(t *testing.T) {
 	require.NoError(t, err)
 	watched.follower = f
 	require.NoError(t, f.Boot(t.Context()))
-	require.GreaterOrEqual(t, len(watched.seen), 2)
-	during = watched.seen[len(watched.seen)-1]
-	require.Equal(t, uint64(1), during.Cursor)
+	require.GreaterOrEqual(t, len(watched.seen), 3)
+	during := watched.seen[len(watched.seen)-1]
+	require.Equal(t, uint64(2), during.Cursor)
 	require.Less(t, during.L1Scanned, l1Second-1)
-	require.Equal(t, uint64(2), f.Status().Cursor)
+	require.Equal(t, uint64(3), f.Status().Cursor)
+}
+
+// TestCatchUpResumesAcrossRanges: a catch-up that scans a partly applied
+// batch and the batch resuming its Sync block in separate ranges, both in
+// finalized L1 blocks, rewrites that block.
+func TestCatchUpResumesAcrossRanges(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	inbound := func(to common.Address, value uint64) da.Action {
+		return da.Action{
+			SourceRollupID: protocol.MainnetRollupID, TargetRollupID: 1, SourceAddress: common.HexToAddress("0x11"), TargetAddress: to,
+			Value: *uint256.NewInt(value), Data: []byte{}, Success: true, ReturnData: []byte{},
+		}
+	}
+	rival := c.Compose([]da.Action{inbound(alice, 7), inbound(bob, 8)},
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}},
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 2)}},
+	)
+	c.Post(derivertest.Posting{Batch: rival, Applied: []int{0, 1}})
+	resumed := c.Resume(rival, 2, derivertest.Block{Coinbase: bob, Extra: []byte("resumed"), Txs: [][]byte{c.Transfer(alice, 9)}})
+	l1Resumed := c.Post(derivertest.Posting{Batch: resumed, Applied: []int{2}}).Header.Number
+	require.NoError(t, c.L1.Finalize(l1Resumed))
+
+	_, chain := derivertest.NewL2(t)
+	cfg := testConfig
+	cfg.Dir = t.TempDir()
+	cfg.LogChunk = 1
+	logger := log.New()
+	logger.SetHandler(log.DiscardHandler())
+	f, err := follower.New(c.L1, chain, derivertest.Config(), cfg, logger)
+	require.NoError(t, err)
+	require.NoError(t, f.Boot(t.Context()))
+	derivertest.RequireChain(t, chain, rival.Blocks[0], resumed.Syncs[2])
+	require.Equal(t, uint64(2), f.Status().Finalized)
+	fin, err := chain.Finalized(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, resumed.Syncs[2].Hash(), fin)
 }
 
 // observingChain records the follower's status on every block it builds.

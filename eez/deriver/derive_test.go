@@ -546,7 +546,7 @@ func testResumedRoundTrip(t *testing.T, syncTx bool) {
 	}
 	finalized := newFollower(t)
 	require.NoError(t, finalized.deriver.Reconcile(t.Context(), batches[:1]))
-	require.NoError(t, finalized.deriver.OnFinalized(t.Context(), batches[0].L1Block))
+	require.NoError(t, finalized.deriver.OnFinalized(t.Context(), batches[0].L1Block, batches[0].L1Block))
 	require.NoError(t, finalized.deriver.Reconcile(t.Context(), batches[1:]))
 
 	next := c.Compose(nil, derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 3)}})
@@ -588,7 +588,7 @@ func TestResumedBatchBelowFinalized(t *testing.T) {
 
 	f := newFollower(t)
 	require.NoError(t, f.deriver.Reconcile(t.Context(), batches[:1]))
-	require.NoError(t, f.deriver.OnFinalized(t.Context(), batches[0].L1Block))
+	require.NoError(t, f.deriver.OnFinalized(t.Context(), batches[0].L1Block, batches[0].L1Block))
 	require.Equal(t, uint64(1), f.deriver.Finalized())
 	err := f.deriver.Reconcile(t.Context(), batches[1:])
 	require.ErrorIs(t, err, deriver.ErrDiverged)
@@ -617,9 +617,9 @@ func TestSafeAndFinalized(t *testing.T) {
 
 	// Finality of the first L1 block finalizes what it settled and nothing
 	// after.
-	require.NoError(t, f.deriver.OnFinalized(ctx, l1First-1))
+	require.NoError(t, f.deriver.OnFinalized(ctx, l1First-1, l1First+1))
 	require.Zero(t, f.deriver.Finalized())
-	require.NoError(t, f.deriver.OnFinalized(ctx, l1First))
+	require.NoError(t, f.deriver.OnFinalized(ctx, l1First, l1First+1))
 	require.Equal(t, uint64(2), f.deriver.Finalized())
 	f.requireForkChoice(t, second.Blocks[0].Hash(), second.Blocks[0].Hash(), first.Blocks[1].Hash())
 
