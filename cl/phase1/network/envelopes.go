@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/rpc"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -40,7 +41,8 @@ type EnvelopeValidator func(*cltypes.SignedExecutionPayloadEnvelope) error
 // RequestEnvelopesFrantically requests execution payload envelopes from the network for the given beacon block roots.
 // It first tries by-root, then falls back to by-range using the slot range of fullBlocks.
 // Envelopes that fail validation are dropped and requested again within the batch deadline.
-// With banPeer, a peer that serves an invalid response is also banned.
+// With banPeer, a peer is banned for a complete invalid response (rpc.ErrInvalidResponse, not incomplete), or for an envelope
+// that fails the validator with cltypes.ErrEnvelopeBidMismatch or eth2.ErrInvalidEnvelopeSignature. A payload hash mismatch does not ban.
 // EMPTY blocks will not have envelopes on the network, so timeout is non-fatal.
 // Returns a map of beacon block root -> envelope for all received envelopes.
 func RequestEnvelopesFrantically(
@@ -128,6 +130,27 @@ func RequestEnvelopesFrantically(
 	return received, nil
 }
 
+// FetchEnvelopeByRoot requests one envelope by block root. Bans follow RequestEnvelopesFrantically: the block validator checks
+// the bid and the payload hash but not the signature, so a bad signature bans only if the caller's validate returns
+// eth2.ErrInvalidEnvelopeSignature.
+func FetchEnvelopeByRoot(
+	ctx context.Context,
+	r *rpc.BeaconRpcP2P,
+	beaconCfg *clparams.BeaconChainConfig,
+	blockByRoot func(common.Hash) (*cltypes.SignedBeaconBlock, bool),
+	root common.Hash,
+	validate EnvelopeValidator,
+) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	validateBlock := NewEnvelopeBlockValidator(beaconCfg, blockByRoot)
+	envelopes, err := RequestEnvelopesFrantically(ctx, r, [][32]byte{root}, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+		if err := validateBlock(envelope); err != nil {
+			return err
+		}
+		return validate(envelope)
+	}, r.BanPeerForInvalidData)
+	return envelopes[root], err
+}
+
 func waitForEnvelopeRetry(ctx context.Context) {
 	timer := time.NewTimer(requestEnvelopeRetryInterval)
 	defer timer.Stop()
@@ -169,7 +192,7 @@ func acceptEnvelopeResponsesWithValidator(
 	pid string,
 	banPeer func(string),
 ) {
-	rejected := errors.Is(responseErr, rpc.ErrInvalidResponse)
+	rejected := errors.Is(responseErr, rpc.ErrInvalidResponse) && !errors.Is(responseErr, rpc.ErrIncompleteResponse)
 	for _, env := range responses {
 		if env == nil || env.Message == nil {
 			continue
@@ -180,7 +203,9 @@ func acceptEnvelopeResponsesWithValidator(
 		}
 		if err := validate(env); err != nil {
 			log.Debug("RequestEnvelopesFrantically: ignoring invalid envelope", "root", env.Message.BeaconBlockRoot, "err", err)
-			rejected = true
+			if errors.Is(err, cltypes.ErrEnvelopeBidMismatch) || errors.Is(err, eth2.ErrInvalidEnvelopeSignature) {
+				rejected = true
+			}
 			continue
 		}
 		if _, ok := received[env.Message.BeaconBlockRoot]; !ok {

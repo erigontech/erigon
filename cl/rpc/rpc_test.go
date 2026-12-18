@@ -1037,6 +1037,56 @@ func testExecutionPayloadEnvelopeRequestReturnsValidatedPrefixOnFramingError(
 	}
 }
 
+func TestExecutionPayloadEnvelopeRequestsMarkTruncatedResponse(t *testing.T) {
+	cfg := mainnetConfigGloasBeforeHeze()
+	cfg.InitializeForkSchedule()
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
+	gloasDigest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
+	require.NoError(t, err)
+
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&cfg)}
+	var full bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&full, envelope, gloasDigest[:]...))
+	var invalid bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&invalid, rawSSZ{0}, gloasDigest[:]...))
+
+	corrupt := bytes.Clone(full.Bytes())
+	corrupt[len(corrupt)-1] ^= 0xff
+
+	// The chunk declares 1 byte; its frames end exactly at snappy.MaxEncodedLen(1) = 33 bytes
+	// (stream header + 19-byte skippable frame), so the limit reader reports io.EOF while the
+	// response still holds unread bytes.
+	atCap := append(bytes.Clone(gloasDigest[:]), 1)
+	atCap = append(atCap, 0xff, 0x06, 0x00, 0x00, 's', 'N', 'a', 'P', 'p', 'Y', 0xfe, 19, 0, 0)
+	atCap = append(atCap, make([]byte, 19)...)
+	atCap = append(atCap, 0x00)
+
+	for _, test := range []struct {
+		name       string
+		response   []byte
+		incomplete bool
+	}{
+		{"complete chunk with corrupt snappy frame", corrupt, false},
+		{"cut inside chunk", full.Bytes()[:full.Len()-1], true},
+		{"cut inside fork digest", full.Bytes()[:2], true},
+		{"cut after fork digest", full.Bytes()[:4], true},
+		{"complete chunk fails decode", invalid.Bytes(), false},
+		{"compressed bytes exceed the cap", atCap, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := &BeaconRpcP2P{
+				ctx:          context.Background(),
+				sentinel:     &blockResponseSentinel{response: test.response},
+				beaconConfig: &cfg,
+				ethClock:     clock,
+			}
+			_, _, err := client.SendExecutionPayloadEnvelopesByRootReq(context.Background(), [][32]byte{{1}})
+			require.ErrorIs(t, err, ErrInvalidResponse)
+			require.Equal(t, test.incomplete, errors.Is(err, ErrIncompleteResponse))
+		})
+	}
+}
+
 func testExecutionPayloadEnvelopeRequestReturnsValidatedPrefixOnError(
 	t *testing.T,
 	request func(*BeaconRpcP2P) ([]*cltypes.SignedExecutionPayloadEnvelope, string, error),

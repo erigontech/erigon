@@ -140,6 +140,54 @@ func TestProcessExecutionPayloadEnvelopeValidatingMachineRejectsInvalidSignature
 	err = transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
 
 	require.EqualError(t, err, "ProcessExecutionPayloadEnvelope: invalid envelope signature")
+	require.ErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
+}
+
+func TestEnvelopeSignatureErrorsAreClassified(t *testing.T) {
+	var allOnes common.Bytes96
+	for i := range allOnes {
+		allOnes[i] = 0xff
+	}
+	for _, tc := range []struct {
+		name      string
+		signature common.Bytes96
+		wantBLS   error
+	}{
+		{
+			name:      "not decompressible",
+			signature: allOnes,
+			wantBLS:   bls.ErrDeserializeSignature,
+		},
+		{
+			name:      "not in G2 subgroup",
+			signature: common.Bytes96{0: 0x80, 95: 2},
+			wantBLS:   bls.ErrNotGroupSignature,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, envelope := validProcessExecutionPayloadEnvelopeFixture(t)
+			envelope.Signature = tc.signature
+
+			err := transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
+
+			require.ErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
+			require.ErrorIs(t, err, tc.wantBLS)
+		})
+	}
+}
+
+func TestProcessExecutionPayloadEnvelopeValidatingMachineKeepsBuilderPublicKeyError(t *testing.T) {
+	s, envelope := validProcessExecutionPayloadEnvelopeFixture(t)
+	badKey := common.Bytes48{}
+	for i := range badKey {
+		badKey[i] = 0xff
+	}
+	s.GetBuilders().Get(int(envelope.Message.BuilderIndex)).Pubkey = badKey
+
+	err := transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
+
+	require.ErrorIs(t, err, bls.ErrDeserializePublicKey)
+	require.NotErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
 }
 
 func TestProcessExecutionPayloadEnvelopeValidatingMachineRejectsHugeBuilderIndex(t *testing.T) {
@@ -149,6 +197,7 @@ func TestProcessExecutionPayloadEnvelopeValidatingMachineRejectsHugeBuilderIndex
 	err := transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
 
 	require.ErrorContains(t, err, "invalid builder index")
+	require.NotErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
 }
 
 func validProcessExecutionPayloadEnvelopeFixture(t *testing.T) (*state.CachingBeaconState, *cltypes.SignedExecutionPayloadEnvelope) {

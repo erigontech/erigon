@@ -9,15 +9,14 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/checkpoint_sync"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	network2 "github.com/erigontech/erigon/cl/phase1/network"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
-	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -563,7 +562,7 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg, child *cltypes.Sign
 		} else {
 			// Fall back to P2P (root-specific request)
 			log.Info("[Caplin] HTTP anchor envelope unavailable or ahead of local anchor, trying P2P...", "anchorSlot", anchorSlot)
-			envMap, err := network2.RequestEnvelopesFrantically(ctx, cfg.rpc, [][32]byte{anchorRoot}, validate, nil)
+			envMap, err := network2.RequestEnvelopesFrantically(ctx, cfg.rpc, [][32]byte{anchorRoot}, validate, cfg.rpc.BanPeerForInvalidData)
 			if err != nil {
 				if cause := context.Cause(ctx); cause != nil {
 					err = cause
@@ -666,10 +665,13 @@ func recordAnchorPayloadResult(cfg *Cfg, anchorRoot common.Hash, env *cltypes.Si
 }
 
 func validateAndRecordAnchorEnvelope(cfg *Cfg, anchorState *state.CachingBeaconState, anchorRoot common.Hash, bid *cltypes.ExecutionPayloadBid, env *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
-	if err := cltypes.ValidateGloasEnvelopeAgainstBid(cfg.beaconCfg, anchorRoot, bid, env); err != nil {
+	if err := cltypes.ValidateGloasEnvelopeBidCommitment(cfg.beaconCfg, anchorRoot, bid, env); err != nil {
 		return false, err
 	}
 	if err := verifyAnchorEnvelopeSignature(cfg.beaconCfg, anchorState, env, bid.Slot); err != nil {
+		return false, err
+	}
+	if err := cltypes.ValidateGloasEnvelopePayloadHash(cfg.beaconCfg, env); err != nil {
 		return false, err
 	}
 	if err := forkchoice.ValidatePayloadBlobHashes(env.Message.Payload, bid.VersionedHashes()); err != nil {
@@ -708,16 +710,11 @@ func verifyAnchorEnvelopeSignature(beaconCfg *clparams.BeaconChainConfig, anchor
 	if err != nil {
 		return fmt.Errorf("builder domain: %w", err)
 	}
-	signingRoot, err := fork.ComputeSigningRoot(env.Message, domain)
-	if err != nil {
-		return fmt.Errorf("builder signing root: %w", err)
-	}
-	valid, err := bls.Verify(env.Signature[:], signingRoot[:], pk[:])
-	if err != nil {
-		return fmt.Errorf("builder signature: %w", err)
-	}
-	if !valid {
-		return errors.New("invalid builder signature")
+	if err := forkchoice.VerifyEnvelopeSignature(env, domain, pk); err != nil {
+		if errors.Is(err, eth2.ErrInvalidEnvelopeSignature) {
+			return fmt.Errorf("invalid builder signature: %w", err)
+		}
+		return fmt.Errorf("builder signature check: %w", err)
 	}
 	return nil
 }
