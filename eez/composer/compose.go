@@ -143,8 +143,8 @@ type effects struct {
 // for the next slot, in the count. The drain charges against budget, the
 // slot's batch's. Nil when none composes, or when the L1 node's best block is
 // not l1Parent, the block the bundle is built on; an error when the chains
-// cannot be read for the drain.
-func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Header, l1Parent sequencer.L1Ref, ts uint64, budget *composepb.BatchBudget) (*effects, error) {
+// cannot be read for the drain. ticket is the rich Sync ticket it answers.
+func (c *Composer) compose(ctx context.Context, ticket, cursor uint64, parent *types.Header, l1Parent sequencer.L1Ref, ts uint64, budget *composepb.BatchBudget) (*effects, error) {
 	held := c.x.Pool.Len()
 	drained := func(d Drained) {
 		c.logger.Info("[eez] held transactions drained", "event", "eez.composer.sync_slot.drain", "cursor", cursor, "parent", parent.Number.Uint64(),
@@ -246,12 +246,12 @@ func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Hea
 		// Committed past its deadline, the Sync block could not be proven in
 		// time.
 		c.logger.Warn("[eez] composition past its deadline dropped, its transactions wait", "event", "eez.composer.compose.late",
-			"composed", len(fx.held))
+			"ticket", ticket, "composed", len(fx.held))
 		return nil, nil
 	}
 	fx.projected, fx.targetGas = k.gas.projected, k.gas.target
-	c.logger.Info("[eez] Sync block composed", "event", "eez.composer.sync_slot.built", "held", len(fx.held), "outbound", len(fx.outbound),
-		"inbound", len(fx.deliveries), "txs", len(fx.txs), "waiting", waiting, "postingGas", fx.projected)
+	c.logger.Info("[eez] Sync block composed", "event", "eez.composer.sync_slot.built", "ticket", ticket, "held", len(fx.held), "outbound", len(fx.outbound),
+		"inbound", len(fx.deliveries), "txs", len(fx.txs), "waiting", waiting, "postingGas", fx.projected, "heldTxs", hashesOf(fx.held))
 	return fx, nil
 }
 
@@ -412,7 +412,7 @@ func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 	// wait on a block it can no longer prove.
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(t.GetTimeLeftMs())*time.Millisecond)
 	defer cancel()
-	fx, err := c.compose(ctx, s.GetCursor(), parent, l1Parent, s.GetTarget().GetExact().GetTimestamp(), s.GetBudget())
+	fx, err := c.compose(ctx, id, s.GetCursor(), parent, l1Parent, s.GetTarget().GetExact().GetTimestamp(), s.GetBudget())
 	switch {
 	case err != nil:
 		return fail(err)

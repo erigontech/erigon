@@ -2582,6 +2582,14 @@
         "type": "object",
         "description": "The composer composed a Sync block.",
         "properties": {
+          "ticket": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Ticket id, unique within one sequencer process."
+          },
           "held": {
             "allOf": [
               {
@@ -2635,17 +2643,18 @@
             "items": {
               "$ref": "#/components/schemas/Hash"
             },
-            "description": "Hashes of the held transactions composed, in block order.",
-            "x-planned": true
+            "description": "Hashes of the held transactions composed, in the order composed."
           }
         },
         "required": [
+          "ticket",
           "held",
           "outbound",
           "inbound",
           "txs",
           "waiting",
-          "postingGas"
+          "postingGas",
+          "heldTxs"
         ],
         "additionalProperties": true
       },
@@ -2676,6 +2685,14 @@
         "type": "object",
         "description": "A composition passed its deadline and was dropped; its transactions wait for the next slot.",
         "properties": {
+          "ticket": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Ticket id, unique within one sequencer process."
+          },
           "composed": {
             "allOf": [
               {
@@ -2683,18 +2700,10 @@
               }
             ],
             "description": "Held transactions it had composed."
-          },
-          "ticket": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/Uint"
-              }
-            ],
-            "description": "Ticket id, unique within one sequencer process.",
-            "x-planned": true
           }
         },
         "required": [
+          "ticket",
           "composed"
         ],
         "additionalProperties": true
