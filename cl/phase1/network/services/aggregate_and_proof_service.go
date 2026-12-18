@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -386,7 +387,18 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		}
 		// The queue is limited, so only an aggregate that may become valid when its block arrives takes an entry.
 		if !aggregateAndProof.ImmediateProcess && targetMatches && !a.forkchoiceStore.IsBlockInvalid(aggregateData.BeaconBlockRoot) {
-			a.awaitingBlock.add(aggregateData.BeaconBlockRoot, func(ctx context.Context) { _ = a.ProcessMessage(ctx, nil, aggregateAndProof) })
+			a.awaitingBlock.add(aggregateData.BeaconBlockRoot, func(ctx context.Context) {
+				err := a.ProcessMessage(ctx, nil, aggregateAndProof)
+				if err == nil || serviceinterface.IsIgnore(err) {
+					return
+				}
+				// Another aggregate can be claimed for the aggregator, or cover these bits, while the replay runs. The
+				// spec then IGNOREs this aggregate at the seen checks, which come before every REJECT that can fail
+				// only on replay.
+				if a.seenAggreatorIndexes.lookup(seenIndex, seenData, bits, false, common.Hash{}) == nil {
+					a.batchSignatureVerifier.banPeer(aggregateAndProof.Receiver)
+				}
+			})
 		}
 		return fmt.Errorf("%w: %w: %v", ErrIgnore, ErrBlockNotSeen, aggregateData.BeaconBlockRoot)
 	}
@@ -434,6 +446,11 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	}
 
 	if err := checkFinalizedAndPayload(); err != nil {
+		return err
+	}
+	// [IGNORE] Checked again, since another aggregate can be claimed for the aggregator, or cover these bits, during the
+	// committee lookup.
+	if err := a.seenAggreatorIndexes.lookup(seenIndex, seenData, bits, aggregateAndProof.ImmediateProcess, aggregateRoot); err != nil {
 		return err
 	}
 
