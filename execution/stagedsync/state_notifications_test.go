@@ -87,6 +87,34 @@ func TestUnwindCodeNotificationsUseRestoredState(t *testing.T) {
 	}
 }
 
+func TestUnwindStorageNotificationUsesRestoredState(t *testing.T) {
+	ctx, logger := t.Context(), log.New()
+	_, tx := temporaltest.NewTestTx(t)
+	doms, err := execctx.NewSharedDomains(ctx, tx, logger)
+	require.NoError(t, err)
+	defer doms.Close()
+
+	address, slot := common.Address{1}, common.Hash{7}
+	key := dbutils.GenerateStoragePlainKey(address, slot)
+	require.NoError(t, doms.DomainPut(kv.StorageDomain, tx, key, []byte{1}, 0, nil))
+	var diffs [kv.DomainLen][]kv.DomainEntryDiff
+	for step := range uint64(2) {
+		diffs[kv.StorageDomain] = append(diffs[kv.StorageDomain], kv.DomainEntryDiff{
+			Key: string(binary.BigEndian.AppendUint64(key, ^step)), Value: []byte{byte(step + 2)},
+		})
+	}
+	accumulator := shards.NewAccumulator()
+	header := makeHeader(1, common.Hash{})
+	accumulator.StartChange(header, nil, true)
+	require.NoError(t, stateChangesStreamAtUnwind(ctx, doms.AsSnapshotGetter(tx), 1, 0, accumulator, &diffs, logger))
+	changes := accumulator.Batch(header).Changes
+	require.Len(t, changes[0].Changes, 1)
+	storage := changes[0].Changes[0].StorageChanges
+	require.Len(t, storage, 1)
+	require.Equal(t, slot, storage[0].Location)
+	require.Equal(t, []byte{1}, storage[0].Data)
+}
+
 func TestUnwindStateNotificationCompleteness(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
