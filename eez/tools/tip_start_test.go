@@ -32,9 +32,13 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/deriver"
+	"github.com/erigontech/erigon/eez/internal/testfixtures"
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/protocol"
+	eezrules "github.com/erigontech/erigon/eez/rules"
 	"github.com/erigontech/erigon/eez/systemtx"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -119,6 +123,70 @@ func TestSameBlockNativeGas(t *testing.T) {
 	}
 	ref := types.NewBlock(&types.Header{Number: *uint256.NewInt(5), GasLimit: 30_000_000}, []types.Transaction{native(1_000_000, 1)}, nil, nil, nil, nil)
 	in := deriver.HeaderInputs{Number: 5, GasLimit: 30_000_000}
-	require.NoError(t, sameBlock(ref, in, []types.Transaction{native(protocol.NativeTxGasCap, 1)}))
-	require.ErrorContains(t, sameBlock(ref, in, []types.Transaction{native(protocol.NativeTxGasCap, 2)}), "transaction 0")
+	require.NoError(t, sameBlock(ref.HeaderNoCopy(), ref.Transactions(), in, []types.Transaction{native(protocol.NativeTxGasCap, 1)}))
+	require.ErrorContains(t, sameBlock(ref.HeaderNoCopy(), ref.Transactions(), in, []types.Transaction{native(protocol.NativeTxGasCap, 2)}), "transaction 0")
+}
+
+// A resumed settlement appends to the Sync block an earlier one settled: the
+// earlier derivation builds a prefix of the reference's block on its
+// witness, and the later one rebuilds that block on the same parent.
+func TestRefChainInterimBlock(t *testing.T) {
+	systemtx.Register()
+	win, err := testfixtures.LoadWindow("native-devnet-mixed-210")
+	require.NoError(t, err)
+	blocks := make([]*types.Block, len(win.Blocks))
+	for i := range win.Blocks {
+		blocks[i] = new(types.Block)
+		require.NoError(t, rlp.DecodeBytes(win.Blocks[i].RLP, blocks[i]))
+	}
+	last := len(blocks) - 1
+	parent, block := blocks[last-1], blocks[last]
+	cfg := new(chain.Config)
+	require.NoError(t, json.Unmarshal(win.ChainConfig, cfg))
+	interval, l1Time := testfixtures.WindowTiming(win.Name)
+	cfg.L2 = &config.L2Config{RollupID: 1, L1ChainID: 7331, Registry: common.HexToAddress("0x01"), BlockInterval: interval, L1BlockTime: l1Time, BlockGasLimit: block.GasLimit()}
+	engine, err := eezrules.New(cfg)
+	require.NoError(t, err)
+
+	rec := NewRecording()
+	number, err := json.Marshal(hexutil.Uint64(block.NumberU64()))
+	require.NoError(t, err)
+	for method, result := range map[string]any{"debug_getRawBlock": hexutil.Bytes(win.Blocks[last].RLP), "debug_executionWitness": win.Blocks[last].Witness} {
+		answer, err := json.Marshal(map[string]any{"result": result})
+		require.NoError(t, err)
+		rec.RPC["reference "+method+" ["+string(number)+"]"] = []json.RawMessage{answer}
+	}
+	srv := httptest.NewServer(rec.Replay("reference"))
+	defer srv.Close()
+	ref, err := DialReference(t.Context(), srv.URL, log.New())
+	require.NoError(t, err)
+	defer ref.Close()
+	c := &refChain{ref: ref, config: cfg, engine: engine, blocks: map[uint64]*types.Block{parent.NumberU64(): parent}, receipts: map[common.Hash]types.Receipts{}, head: parent.Header()}
+
+	h := block.HeaderNoCopy()
+	in := deriver.HeaderInputs{Number: h.Number.Uint64(), ParentHash: h.ParentHash, Time: h.Time, Coinbase: h.Coinbase, Extra: h.Extra, GasLimit: h.GasLimit, MixDigest: h.MixDigest}
+	txs := block.Transactions()
+	extend := func(txs []types.Transaction) (*types.BlockWithReceipts, error) {
+		return c.Extend(t.Context(), parent.Header(), in, txs, common.Hash{}, common.Hash{})
+	}
+	_, err = extend(txs[1:2])
+	require.ErrorIs(t, err, ErrTipMismatch, "not a prefix")
+
+	for _, n := range []int{2, 4} {
+		interim, err := extend(txs[:n])
+		require.NoError(t, err)
+		require.NotEqual(t, block.Hash(), interim.Block.Hash())
+		require.Len(t, interim.Block.Transactions(), n)
+		at, ok, err := c.CanonicalNumber(t.Context(), interim.Block.Hash())
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, block.NumberU64(), at)
+		_, err = c.Nonce(t.Context(), block.NumberU64(), protocol.SystemAddress)
+		require.ErrorContains(t, err, "interim block")
+	}
+	built, err := extend(txs)
+	require.NoError(t, err)
+	require.Equal(t, block.Hash(), built.Block.Hash())
+	_, err = extend(txs)
+	require.ErrorIs(t, err, ErrTipMismatch, "the reference's block is final")
 }

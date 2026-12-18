@@ -295,6 +295,10 @@ func tip(ctx context.Context, cmd *cli.Command) (err error) {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%s: derived blocks %d to %d after settled block %d, each the reference's; head %x\n", cmd.String("chain"), r.Start+1, r.Head, r.Start, r.HeadHash)
+	var interim string
+	if r.Interim {
+		interim = ", an interim block of a prefix of the reference's transactions"
+	}
+	fmt.Printf("%s: derived blocks %d to %d after settled block %d, each the reference's; head %x%s\n", cmd.String("chain"), r.Start+1, r.Head, r.Start, r.HeadHash, interim)
 	return nil
 }

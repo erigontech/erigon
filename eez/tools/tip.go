@@ -18,6 +18,7 @@ package tools
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -165,13 +166,18 @@ type TipResult struct {
 	// Head is the last block derived.
 	Head     uint64
 	HeadHash common.Hash
+	// Interim reports a head with a prefix of the transactions of the
+	// reference's block: a later settlement appends the rest.
+	Interim bool
 }
 
 // Tip derives the newest settlements of a network with the follower, from
 // the reference's block of the settlement before them, and checks every
 // block it builds against the reference's: same parent, header inputs and
 // transactions, and an execution on the reference's witness that reaches
-// the reference's state root.
+// the reference's state root. A Sync block a later settlement appends to is
+// built first from a prefix of the reference's transactions, on the same
+// witness; derivation requires its hash to be the one L1 settled.
 func Tip(ctx context.Context, cfg TipConfig) (*TipResult, error) {
 	l2, ok := cfg.Chain.L2.(*config.L2Config)
 	if !ok {
@@ -221,7 +227,7 @@ func Tip(ctx context.Context, cfg TipConfig) (*TipResult, error) {
 	if c.built == 0 {
 		return nil, fmt.Errorf("no block derived after settled block %d", start)
 	}
-	return &TipResult{Start: start, Head: c.head.Number.Uint64(), HeadHash: c.head.Hash()}, nil
+	return &TipResult{Start: start, Head: c.head.Number.Uint64(), HeadHash: c.head.Hash(), Interim: c.interim != nil}, nil
 }
 
 // tipStart returns the block the settlement before the newest n of the
@@ -264,7 +270,8 @@ func tipStart(ctx context.Context, reader l1.ChainReader, l2 *config.L2Config, r
 var errTipUnsupported = errors.New("not supported by a tip check")
 
 // refChain is a deriver.Chain whose blocks are the reference's up to its
-// head. Extend accepts only the reference's next block.
+// head, which may be an interim block. Extend accepts only the reference's
+// next block or a prefix of it.
 type refChain struct {
 	ref    *Reference
 	config *chain.Config
@@ -276,6 +283,9 @@ type refChain struct {
 	head     *types.Header
 	final    common.Hash
 	built    int
+	// interim is the head when it holds a prefix of the reference's block;
+	// a resumed settlement rebuilds it on its parent.
+	interim *types.Block
 }
 
 var _ deriver.Chain = (*refChain)(nil)
@@ -302,6 +312,12 @@ func (c *refChain) block(ctx context.Context, number uint64) (*types.Block, erro
 }
 
 func (c *refChain) byHash(ctx context.Context, hash common.Hash) (*types.Block, error) {
+	c.mu.Lock()
+	interim := c.interim
+	c.mu.Unlock()
+	if interim != nil && interim.Hash() == hash {
+		return interim, nil
+	}
 	number, ok, err := c.ref.Number(ctx, hash)
 	if err != nil || !ok {
 		return nil, err
@@ -355,13 +371,17 @@ func (c *refChain) CanonicalNumber(ctx context.Context, hash common.Hash) (uint6
 	return b.NumberU64(), true, nil
 }
 
-// below fails a state read above the head: every block up to it is the
-// reference's, so the reference's state is the chain's.
+// below fails a state read above the head or after an interim block: every
+// other block up to the head is the reference's, so the reference's state is
+// the chain's.
 func (c *refChain) below(number uint64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if number > c.head.Number.Uint64() {
 		return fmt.Errorf("state after block %d, above the head %d", number, c.head.Number.Uint64())
+	}
+	if c.interim != nil && number == c.interim.NumberU64() {
+		return fmt.Errorf("state after interim block %d, which the reference does not hold", number)
 	}
 	return nil
 }
@@ -392,13 +412,15 @@ func (c *refChain) Receipts(ctx context.Context, block *types.Block) (types.Rece
 
 // Extend accepts the reference's block after the head when derivation built
 // the same one: same parent, header inputs and transactions, and an
-// execution of it on the reference's witness reaching its state root.
+// execution of it on the reference's witness reaching its state root. A
+// prefix of the reference's transactions builds an interim block on that
+// witness, which a resumed settlement rebuilds on the same parent.
 func (c *refChain) Extend(ctx context.Context, parent *types.Header, in deriver.HeaderInputs, txs []types.Transaction, _, finalized common.Hash) (*types.BlockWithReceipts, error) {
-	head, err := c.Head(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if parent.Hash() != head.Hash() {
+	c.mu.Lock()
+	head, open := c.head, c.interim
+	c.mu.Unlock()
+	resumes := open != nil && in.Number == open.NumberU64() && parent.Hash() == open.ParentHash()
+	if parent.Hash() != head.Hash() && !resumes {
 		return nil, fmt.Errorf("%w: block %d built on %x, not on the head %d %x", ErrTipMismatch, in.Number, parent.Hash(), head.Number.Uint64(), head.Hash())
 	}
 	ref, err := c.ref.Block(ctx, in.Number)
@@ -408,29 +430,36 @@ func (c *refChain) Extend(ctx context.Context, parent *types.Header, in deriver.
 	if ref == nil {
 		return nil, fmt.Errorf("reference does not serve block %d", in.Number)
 	}
-	if err := sameBlock(ref, in, txs); err != nil {
+	refTxs := ref.Transactions()
+	if err := sameBlock(ref.HeaderNoCopy(), refTxs[:min(len(txs), len(refTxs))], in, txs); err != nil {
 		return nil, fmt.Errorf("%w: block %d: %w", ErrTipMismatch, in.Number, err)
 	}
 	w, err := c.ref.Witness(ctx, in.Number)
 	if err != nil {
 		return nil, err
 	}
-	res, err := stateless.Verify(c.config, c.engine, ref, w)
+	var interim *types.Block
+	var res *stateless.Result
+	if len(txs) < len(refTxs) {
+		interim, res, err = stateless.Prefix(c.config, c.engine, ref, w, len(txs))
+	} else {
+		res, err = stateless.Verify(c.config, c.engine, ref, w)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: block %d: %w", ErrTipMismatch, in.Number, err)
 	}
+	block := cmp.Or(interim, ref)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.blocks[in.Number], c.receipts[ref.Hash()] = ref, res.Receipts
-	c.head, c.final = ref.Header(), finalized
+	c.blocks[in.Number], c.receipts[block.Hash()] = block, res.Receipts
+	c.head, c.final, c.interim = block.Header(), finalized, interim
 	c.built++
-	return &types.BlockWithReceipts{Block: ref, Receipts: res.Receipts}, nil
+	return &types.BlockWithReceipts{Block: block, Receipts: res.Receipts}, nil
 }
 
-// sameBlock names the header inputs and transactions of ref that are not in
-// and txs.
-func sameBlock(ref *types.Block, in deriver.HeaderInputs, txs []types.Transaction) error {
-	h := ref.HeaderNoCopy()
+// sameBlock names the header inputs of h and the transactions refTxs that
+// are not in and txs.
+func sameBlock(h *types.Header, refTxs []types.Transaction, in deriver.HeaderInputs, txs []types.Transaction) error {
 	var diff []string
 	if h.ParentHash != in.ParentHash {
 		diff = append(diff, fmt.Sprintf("parent %x, reference %x", in.ParentHash, h.ParentHash))
@@ -450,7 +479,6 @@ func sameBlock(ref *types.Block, in deriver.HeaderInputs, txs []types.Transactio
 	if h.MixDigest != in.MixDigest {
 		diff = append(diff, fmt.Sprintf("mixHash %x, reference %x", in.MixDigest, h.MixDigest))
 	}
-	refTxs := ref.Transactions()
 	if len(refTxs) != len(txs) {
 		diff = append(diff, fmt.Sprintf("%d transactions, reference %d", len(txs), len(refTxs)))
 	}
