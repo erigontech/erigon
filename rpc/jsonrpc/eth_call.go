@@ -742,7 +742,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, err
 	}
 	if !commitmentHistoryEnabled {
-		return nil, fmt.Errorf("eth_getWitness requires commitment history: restart the node with --prune.experimental.include-commitment-history")
+		return nil, fmt.Errorf("eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history")
 	}
 
 	block, err := api.blockWithSenders(ctx, tx, hash, blockNr)
