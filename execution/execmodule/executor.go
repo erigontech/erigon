@@ -277,11 +277,18 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		return nil
 	}
 
+	// The module's cache is bound only after startup (see processFrozenBlocks), so the batches get their own. The
+	// module already guards the aggregator of this db for a fill-enabled cache.
+	stateCache := newDomainStateCache(0)
+	if stateCache != nil {
+		defer stateCache.Close()
+	}
 	doms, err := execctx.NewSharedDomains(ctx, tx, pe.logger)
 	if err != nil {
 		return err
 	}
 	defer func() { doms.Close() }() // RunLoop rotates doms; close whichever is current at exit
+	doms.SetStateCache(stateCache)
 
 	var finishStageBeforeSync uint64
 	if hook != nil {
@@ -381,6 +388,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			if err != nil {
 				return nil, nil, err
 			}
+			newSD.SetStateCache(stateCache)
 			if err := newSD.InitBlockOverlay(roTx); err != nil {
 				newSD.Close()
 				return nil, nil, err
