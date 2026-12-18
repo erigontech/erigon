@@ -739,103 +739,92 @@ func (b *BeaconBody) activeFields() []bool {
 	return gloasBodyActiveFields
 }
 
+// lazyRoot is a body list root that gloasHashSchema computes only at the positions that a fork has.
+type lazyRoot func() ([32]byte, error)
+
 func (b *BeaconBody) gloasHashSchema() ([]any, error) {
-	proposerSlashings, err := b.ProposerSlashings.HashSSZProgressive(nil)
-	if err != nil {
-		return nil, err
+	if b.Version >= clparams.PQVersion && len(b.VRFProof) != clparams.VRFProofSize {
+		return nil, errVRFProofSize
 	}
-	attesterSlashings, err := b.AttesterSlashings.HashSSZProgressive(func(slashing *AttesterSlashing) ([32]byte, error) {
-		return slashing.HashSSZProgressive()
+	schema := keepActive(b.activeFields(), []any{
+		b.randaoField(), b.Eth1Data, b.Graffiti[:],
+		lazyRoot(func() ([32]byte, error) { return b.ProposerSlashings.HashSSZProgressive(nil) }),
+		lazyRoot(func() ([32]byte, error) {
+			return b.AttesterSlashings.HashSSZProgressive(func(slashing *AttesterSlashing) ([32]byte, error) {
+				return slashing.HashSSZProgressive()
+			})
+		}),
+		lazyRoot(func() ([32]byte, error) {
+			return b.Attestations.HashSSZProgressive(func(att *solid.Attestation) ([32]byte, error) { return att.HashSSZProgressive() })
+		}),
+		lazyRoot(func() ([32]byte, error) { return b.Deposits.HashSSZProgressive(nil) }),
+		lazyRoot(func() ([32]byte, error) { return b.VoluntaryExits.HashSSZProgressive(nil) }),
+		b.SyncAggregate,
+		lazyRoot(func() ([32]byte, error) { return b.ExecutionChanges.HashSSZProgressive(nil) }),
+		b.SignedExecutionPayloadBid,
+		lazyRoot(func() ([32]byte, error) { return b.PayloadAttestations.HashSSZProgressive(nil) }),
+		b.ParentExecutionRequests,
+		b.Proof,
 	})
-	if err != nil {
-		return nil, err
+	for i, field := range schema {
+		if root, ok := field.(lazyRoot); ok {
+			r, err := root()
+			if err != nil {
+				return nil, err
+			}
+			schema[i] = r[:]
+		}
 	}
-	attestations, err := b.Attestations.HashSSZProgressive(func(att *solid.Attestation) ([32]byte, error) {
-		return att.HashSSZProgressive()
-	})
-	if err != nil {
-		return nil, err
+	return schema, nil
+}
+
+// progressiveFields returns the body fields at every position of the progressive container from Gloas on.
+// activeFields selects the positions a fork has.
+func (b *BeaconBody) progressiveFields() []any {
+	return []any{
+		b.randaoField(), b.Eth1Data, b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.Deposits,
+		b.VoluntaryExits, b.SyncAggregate, b.ExecutionChanges, b.SignedExecutionPayloadBid, b.PayloadAttestations, b.ParentExecutionRequests,
+		b.Proof,
 	}
-	deposits, err := b.Deposits.HashSSZProgressive(nil)
-	if err != nil {
-		return nil, err
-	}
+}
+
+// randaoField returns the field at the randao_reveal position: from PQ on, the VRF proof takes it.
+func (b *BeaconBody) randaoField() any {
 	if b.Version >= clparams.PQVersion {
-		if len(b.VRFProof) != clparams.VRFProofSize {
-			return nil, errVRFProofSize
+		return b.VRFProof
+	}
+	return b.RandaoReveal[:]
+}
+
+func keepActive(active []bool, fields []any) []any {
+	s := make([]any, 0, len(active))
+	for i, on := range active {
+		if on {
+			s = append(s, fields[i])
 		}
-		proof, err := b.Proof.HashSSZ()
-		if err != nil {
-			return nil, err
-		}
-		return []any{
-			b.VRFProof,
-			b.Eth1Data,
-			b.Graffiti[:],
-			proposerSlashings[:],
-			attesterSlashings[:],
-			attestations[:],
-			deposits[:],
-			b.SignedExecutionPayloadBid,
-			b.ParentExecutionRequests,
-			proof[:],
-		}, nil
 	}
-	voluntaryExits, err := b.VoluntaryExits.HashSSZProgressive(nil)
-	if err != nil {
-		return nil, err
-	}
-	executionChanges, err := b.ExecutionChanges.HashSSZProgressive(nil)
-	if err != nil {
-		return nil, err
-	}
-	payloadAttestations, err := b.PayloadAttestations.HashSSZProgressive(nil)
-	if err != nil {
-		return nil, err
-	}
-	s := make([]any, 0, len(gloasBodyActiveFields))
-	if b.Version.IsHezeLineage() {
-		s = append(s, b.RandaoReveal[:], b.Graffiti[:], proposerSlashings[:], attesterSlashings[:], attestations[:], voluntaryExits[:])
-	} else {
-		s = append(s, b.RandaoReveal[:], b.Eth1Data, b.Graffiti[:], proposerSlashings[:], attesterSlashings[:], attestations[:], deposits[:], voluntaryExits[:])
-	}
-	return append(s, b.SyncAggregate, executionChanges[:], b.SignedExecutionPayloadBid, payloadAttestations[:], b.ParentExecutionRequests), nil
+	return s
 }
 
 func (b *BeaconBody) getSchema(storage bool) []any {
-	if b.Version >= clparams.PQVersion {
-		return []any{
-			b.VRFProof, b.Eth1Data, b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.Deposits,
-			b.SignedExecutionPayloadBid, b.ParentExecutionRequests, b.Proof,
-		}
+	if b.Version >= clparams.GloasVersion {
+		return keepActive(b.activeFields(), b.progressiveFields())
 	}
-	var s []any
-	if b.Version.IsHezeLineage() {
-		s = []any{b.RandaoReveal[:], b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.VoluntaryExits}
-	} else {
-		s = []any{b.RandaoReveal[:], b.Eth1Data, b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.Deposits, b.VoluntaryExits}
-	}
+	s := []any{b.RandaoReveal[:], b.Eth1Data, b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.Deposits, b.VoluntaryExits}
 	if b.Version.HasSyncCommittee() {
 		s = append(s, b.SyncAggregate)
 	}
-	// [Modified in Gloas:EIP7732] ExecutionPayload removed in GLOAS
-	if b.Version >= clparams.BellatrixVersion && b.Version < clparams.GloasVersion && !storage {
+	if b.Version >= clparams.BellatrixVersion && !storage {
 		s = append(s, b.ExecutionPayload)
 	}
 	if b.Version >= clparams.CapellaVersion {
 		s = append(s, b.ExecutionChanges)
 	}
-	// [Modified in Gloas:EIP7732] BlobKzgCommitments removed in GLOAS
-	if b.Version >= clparams.DenebVersion && b.Version < clparams.GloasVersion {
+	if b.Version >= clparams.DenebVersion {
 		s = append(s, b.BlobKzgCommitments)
 	}
-	// [Modified in Gloas:EIP7732] ExecutionRequests removed in GLOAS
-	if b.Version >= clparams.ElectraVersion && b.Version < clparams.GloasVersion {
+	if b.Version >= clparams.ElectraVersion {
 		s = append(s, b.ExecutionRequests)
-	}
-	// [New in Gloas:EIP7732] SignedExecutionPayloadBid, PayloadAttestations, and ParentExecutionRequests
-	if b.Version >= clparams.GloasVersion {
-		s = append(s, b.SignedExecutionPayloadBid, b.PayloadAttestations, b.ParentExecutionRequests)
 	}
 	return s
 }
