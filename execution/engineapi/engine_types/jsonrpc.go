@@ -59,28 +59,23 @@ type ExecutionPayload struct {
 // UnmarshalJSON requires the fields that a payload has in every fork. The fork decides about the others, so a missing
 // one stays nil.
 func (p *ExecutionPayload) UnmarshalJSON(input []byte) error {
-	type executionPayload struct {
-		ParentHash      *common.Hash     `json:"parentHash"`
-		FeeRecipient    *common.Address  `json:"feeRecipient"`
-		StateRoot       *common.Hash     `json:"stateRoot"`
-		ReceiptsRoot    *common.Hash     `json:"receiptsRoot"`
-		LogsBloom       *hexutil.Bytes   `json:"logsBloom"`
-		PrevRandao      *common.Hash     `json:"prevRandao"`
-		BlockNumber     *hexutil.Uint64  `json:"blockNumber"`
-		GasLimit        *hexutil.Uint64  `json:"gasLimit"`
-		GasUsed         *hexutil.Uint64  `json:"gasUsed"`
-		Timestamp       *hexutil.Uint64  `json:"timestamp"`
-		ExtraData       *hexutil.Bytes   `json:"extraData"`
-		BaseFeePerGas   *hexutil.U256    `json:"baseFeePerGas"`
-		BlockHash       *common.Hash     `json:"blockHash"`
-		Transactions    []hexutil.Bytes  `json:"transactions"`
-		Withdrawals     []*rpcWithdrawal `json:"withdrawals"`
-		BlobGasUsed     *hexutil.Uint64  `json:"blobGasUsed"`
-		ExcessBlobGas   *hexutil.Uint64  `json:"excessBlobGas"`
-		SlotNumber      *hexutil.Uint64  `json:"slotNumber"`
-		BlockAccessList *hexutil.Bytes   `json:"blockAccessList"`
+	type plain ExecutionPayload
+	var dec struct {
+		plain
+		ParentHash   *common.Hash     `json:"parentHash"`
+		FeeRecipient *common.Address  `json:"feeRecipient"`
+		StateRoot    *common.Hash     `json:"stateRoot"`
+		ReceiptsRoot *common.Hash     `json:"receiptsRoot"`
+		LogsBloom    *hexutil.Bytes   `json:"logsBloom"`
+		PrevRandao   *common.Hash     `json:"prevRandao"`
+		BlockNumber  *hexutil.Uint64  `json:"blockNumber"`
+		GasLimit     *hexutil.Uint64  `json:"gasLimit"`
+		GasUsed      *hexutil.Uint64  `json:"gasUsed"`
+		Timestamp    *hexutil.Uint64  `json:"timestamp"`
+		ExtraData    *hexutil.Bytes   `json:"extraData"`
+		BlockHash    *common.Hash     `json:"blockHash"`
+		Withdrawals  []*rpcWithdrawal `json:"withdrawals"`
 	}
-	var dec executionPayload
 	// encoding/json/v2 matches names exactly and rejects duplicates, so only the exact field name counts as present.
 	if err := jsonv2.Unmarshal(input, &dec); err != nil {
 		return err
@@ -112,27 +107,11 @@ func (p *ExecutionPayload) UnmarshalJSON(input []byte) error {
 	if err != nil {
 		return err
 	}
-	*p = ExecutionPayload{
-		ParentHash:      *dec.ParentHash,
-		FeeRecipient:    *dec.FeeRecipient,
-		StateRoot:       *dec.StateRoot,
-		ReceiptsRoot:    *dec.ReceiptsRoot,
-		LogsBloom:       *dec.LogsBloom,
-		PrevRandao:      *dec.PrevRandao,
-		BlockNumber:     *dec.BlockNumber,
-		GasLimit:        *dec.GasLimit,
-		GasUsed:         *dec.GasUsed,
-		Timestamp:       *dec.Timestamp,
-		ExtraData:       *dec.ExtraData,
-		BaseFeePerGas:   dec.BaseFeePerGas,
-		BlockHash:       *dec.BlockHash,
-		Transactions:    dec.Transactions,
-		Withdrawals:     withdrawals,
-		BlobGasUsed:     dec.BlobGasUsed,
-		ExcessBlobGas:   dec.ExcessBlobGas,
-		SlotNumber:      dec.SlotNumber,
-		BlockAccessList: dec.BlockAccessList,
-	}
+	*p = ExecutionPayload(dec.plain)
+	p.ParentHash, p.FeeRecipient, p.StateRoot, p.ReceiptsRoot = *dec.ParentHash, *dec.FeeRecipient, *dec.StateRoot, *dec.ReceiptsRoot
+	p.LogsBloom, p.PrevRandao, p.BlockNumber, p.GasLimit = *dec.LogsBloom, *dec.PrevRandao, *dec.BlockNumber, *dec.GasLimit
+	p.GasUsed, p.Timestamp, p.ExtraData, p.BlockHash = *dec.GasUsed, *dec.Timestamp, *dec.ExtraData, *dec.BlockHash
+	p.Withdrawals = withdrawals
 	return nil
 }
 
