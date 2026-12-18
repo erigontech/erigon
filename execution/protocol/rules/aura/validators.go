@@ -38,16 +38,6 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// nolint
-type CallResults struct {
-	data      []byte
-	proof     [][]byte
-	execError string
-}
-
-// A system-calling closure. Enacts calls on a block's state from the system address.
-type SystemCall func(common.Address, []byte) (CallResults, error)
-
 type ValidatorSet interface {
 	// Called for each new block this node is creating.  If this block is
 	// the first block of an epoch, this is called *after* `on_epoch_begin()`,
@@ -656,13 +646,6 @@ func (s *ValidatorSafeContract) onCloseBlock(header *types.Header, ourAddress co
 		log.Trace("Skipping resending of queued malicious behavior reports")
 		return nil
 	}
-	/*
-		err := s.reportQueue.filter(s.abi, s.client, ourAddress, s.contractAddress)
-		if err != nil {
-			return err
-		}
-		s.reportQueue.truncate()
-	*/
 
 	/*
 	   let mut resent_reports_in_block = self.resent_reports_in_block.lock();
