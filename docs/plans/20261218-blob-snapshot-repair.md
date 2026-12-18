@@ -73,8 +73,8 @@ Out of scope: the lock (task 2), other segment types.
 
 ### Task 2: The local lock follows the repaired files
 
-- [ ] Rewrite the `preverified.toml` entries of repaired files to their new infohashes.
-- [ ] Help text and the operator note in `docs/site` for the command.
+- [x] Rewrite the `preverified.toml` entries of repaired files to their new infohashes.
+- [x] Help text and the operator note in `docs/site` for the command.
 
 Entry point: `BlobSnapshotsRepair.Run` (task 1).
 

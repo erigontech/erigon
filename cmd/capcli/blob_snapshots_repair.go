@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/db/integrity"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync"
@@ -118,7 +119,7 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 	beacons := sn.SegFileNames(0, frozenBlocks)
 	for _, start := range starts {
 		end := start + snaptype.CaplinMergeLimit
-		err := replaceBlobSegment(dirs, start, end, func(name, backup string) (err error) {
+		err := replaceBlobSegment(ctx, dirs, start, end, func(name, backup string) (err error) {
 			staging := dirs
 			staging.CaplinBlobs = filepath.Join(backup, "blobs")
 			defer func() { err = errors.Join(err, dir.RemoveAll(staging.CaplinBlobs)) }()
@@ -178,7 +179,7 @@ func removeRepairedSidecars(ctx context.Context, db kv.RoDB, store blob_storage.
 	})
 }
 
-func replaceBlobSegment(dirs datadir.Dirs, from, to uint64, rebuild func(name, backup string) error) (err error) {
+func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, from, to uint64, rebuild func(name, backup string) error) (err error) {
 	backup := filepath.Join(dirs.DataDir, "blob-repair")
 	if err := os.Mkdir(backup, 0o700); err != nil {
 		return err
@@ -215,8 +216,12 @@ func replaceBlobSegment(dirs datadir.Dirs, from, to uint64, rebuild func(name, b
 		}
 		moved = append(moved, name)
 	}
-	if err := rebuild(seg, backup); err != nil {
-		for _, name := range []string{seg, snaptype.BlobSidecars.IdxFileNames(from, to)[0], seg + ".tmp"} {
+	index := snaptype.BlobSidecars.IdxFileNames(from, to)[0]
+	if err = rebuild(seg, backup); err == nil {
+		err = updateBlobTorrents(ctx, dirs, seg, index)
+	}
+	if err != nil {
+		for _, name := range []string{seg, index, seg + ".tmp", seg + ".torrent", index + ".torrent"} {
 			if removeErr := dir.RemoveFile(filepath.Join(dirs.Snap, name)); !errors.Is(removeErr, os.ErrNotExist) {
 				err = errors.Join(err, removeErr)
 			}
@@ -226,6 +231,51 @@ func replaceBlobSegment(dirs datadir.Dirs, from, to uint64, rebuild func(name, b
 	committed = true
 	if err := dir.RemoveAll(backup); err != nil {
 		return fmt.Errorf("checked segment installed, failed to remove backups: %w", err)
+	}
+	return nil
+}
+
+func updateBlobTorrents(ctx context.Context, dirs datadir.Dirs, names ...string) error {
+	torrents := downloader.NewAtomicTorrentFS(dirs.Snap)
+	for _, name := range names {
+		created, err := downloader.BuildTorrentIfNeed(ctx, name, dirs.Snap, torrents)
+		if err != nil {
+			return err
+		}
+		if !created {
+			return fmt.Errorf("unexpected existing torrent for %s", name)
+		}
+	}
+	path := dirs.PreverifiedPath()
+	pins, err := readPreverified(path)
+	if err != nil || pins == nil {
+		return err
+	}
+	changed := false
+	for _, name := range names {
+		if _, pinned := pins[name]; !pinned {
+			continue
+		}
+		spec, err := torrents.LoadByName(name)
+		if err != nil {
+			return err
+		}
+		pins[name] = spec.InfoHash.HexString()
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	tmp, err := dir.CreateTemp(path)
+	if err != nil {
+		return err
+	}
+	_, err = tmp.Write(downloader.BuildTomlFromMap(pins))
+	if err = errors.Join(err, tmp.Chmod(0o444), tmp.Sync(), tmp.Close()); err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		return errors.Join(err, dir.RemoveFile(tmp.Name()))
 	}
 	return nil
 }

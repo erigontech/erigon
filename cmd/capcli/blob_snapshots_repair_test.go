@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/anacrolix/torrent/metainfo"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
@@ -36,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/db/integrity"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -491,4 +493,157 @@ func TestBlobSnapshotsRepairCommandUsesRepeatedEndpoints(t *testing.T) {
 			f.checkRepaired(f.to)
 		})
 	}
+}
+
+func newBloblessRepairFixture(t *testing.T) *repairFixture {
+	t.Helper()
+	f := &repairFixture{
+		fillFixture: newFillFixture(t),
+		dirs:        datadir.New(t.TempDir()),
+		from:        fillTestSlot,
+		to:          fillTestSlot + repairSpan,
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(f.dirs.Snap, "salt-blocks.txt"), []byte{0, 0, 0, 1}, 0o644))
+	db, err := openCaplinDB(t.Context(), f.dirs.CaplinIndexing, false)
+	require.NoError(t, err)
+	defer db.Close()
+	f.db = db
+	f.addBlock(f.from, 0)
+	f.addBlock(f.to-1, 0)
+	f.writeBeaconSegment(f.from)
+	extra, err := blobSidecarAt(0).EncodeSSZ(nil)
+	require.NoError(t, err)
+	writeCapcliSnapshotSegment(t, f.dirs, snaptype.BlobSidecars, f.from, f.to, func(slot uint64) []byte {
+		if slot == f.from {
+			return extra
+		}
+		return nil
+	})
+	return f
+}
+
+func (f *repairFixture) checkPins(want map[string]string, updated ...string) {
+	t := f.t
+	t.Helper()
+	want = maps.Clone(want)
+	for _, name := range updated {
+		mi, err := metainfo.LoadFromFile(filepath.Join(f.dirs.Snap, name+".torrent"))
+		require.NoError(t, err)
+		want[name] = mi.HashInfoBytes().HexString()
+	}
+	data, err := os.ReadFile(f.dirs.PreverifiedPath())
+	require.NoError(t, err)
+	got, err := downloader.ParseChainToml(data)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+func TestBlobSnapshotsRepairUpdatesOnlyPinnedFiles(t *testing.T) {
+	names := repairFiles(fillTestSlot)
+	for name, pinned := range map[string][]string{
+		"both":    names[:2],
+		"segment": names[:1],
+		"index":   names[1:2],
+		"neither": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newBloblessRepairFixture(t)
+			pins := map[string]string{repairFiles(f.to)[0]: "3fe3c8bedc2c60447ce4080b685f13db2d4b0d53"}
+			for _, name := range pinned {
+				pins[name] = "df22cd298040367bc23b2e8af130f4406bdb6d73"
+			}
+			require.NoError(t, os.WriteFile(f.dirs.PreverifiedPath(), downloader.BuildTomlFromMap(pins), 0o444))
+			require.NoError(t, f.run(t, f.from, f.to, "http://beacon.example"))
+			f.checkPins(pins, pinned...)
+			for _, name := range names[2:] {
+				require.FileExists(t, filepath.Join(f.dirs.Snap, name))
+			}
+			require.NoError(t, integrity.VerifyTorrentFiles(t.Context(), f.dirs.Snap, true, log.New()))
+		})
+	}
+}
+
+func TestBlobSnapshotsRepairBuildsTorrentsWithoutCreatingLock(t *testing.T) {
+	f := newBloblessRepairFixture(t)
+	require.NoError(t, f.run(t, f.from, f.to, "http://beacon.example"))
+	require.NoFileExists(t, f.dirs.PreverifiedPath())
+	for _, name := range repairFiles(f.from)[2:] {
+		require.FileExists(t, filepath.Join(f.dirs.Snap, name))
+	}
+	require.NoError(t, integrity.VerifyTorrentFiles(t.Context(), f.dirs.Snap, true, log.New()))
+}
+
+func TestBlobSnapshotsRepairRollsBackOnInvalidLock(t *testing.T) {
+	f := newBloblessRepairFixture(t)
+	lock := fmt.Appendf(nil, "'%s' = '3fe3c8bedc2c60447ce4080b685f13db2d4b0d53'\nbad TOML =", repairFiles(f.from)[0])
+	require.NoError(t, os.WriteFile(f.dirs.PreverifiedPath(), lock, 0o444))
+	before := repairTree(t, f.dirs.Snap)
+	err := f.run(t, f.from, f.to, "http://beacon.example")
+	require.ErrorContains(t, err, datadir.PreverifiedFileName)
+	require.Equal(t, before, repairTree(t, f.dirs.Snap))
+}
+
+func TestBlobSnapshotsRepairKeepsPinsOfFailedSegment(t *testing.T) {
+	const second = fillTestSlot + repairSpan
+	f := newRepairFixture(t, fillTestSlot, fillTestSlot, second)
+	pins := make(map[string]string)
+	for _, start := range []uint64{f.from, second} {
+		for _, name := range repairFiles(start)[:2] {
+			pins[name] = "3fe3c8bedc2c60447ce4080b685f13db2d4b0d53"
+		}
+	}
+	require.NoError(t, os.WriteFile(f.dirs.PreverifiedPath(), downloader.BuildTomlFromMap(pins), 0o444))
+	before := f.originals(second)
+	delete(f.sidecars, f.roots[second])
+	url, _ := f.endpoint(false)
+	require.ErrorContains(t, f.run(t, f.from, f.to, url), fmt.Sprint(second))
+	f.checkPins(pins, repairFiles(f.from)[:2]...)
+	f.checkOriginals(before)
+}
+
+func TestBlobSnapshotsRepairAllowsOverwriteWithMatchingPins(t *testing.T) {
+	f := newBloblessRepairFixture(t)
+	names := repairFiles(f.from)
+	pins := map[string]string{
+		names[0]: "3fe3c8bedc2c60447ce4080b685f13db2d4b0d53",
+		names[1]: "df22cd298040367bc23b2e8af130f4406bdb6d73",
+	}
+	require.NoError(t, os.WriteFile(f.dirs.PreverifiedPath(), downloader.BuildTomlFromMap(pins), 0o644))
+	dump := &DumpBlobsSnapshots{
+		chainCfg:     chainCfg{Chain: networkname.Mainnet},
+		outputFolder: outputFolder{Datadir: f.dirs.DataDir},
+		From:         f.from,
+		To:           f.to,
+		Overwrite:    true,
+	}
+	require.ErrorContains(t, dump.Run(t.Context()), datadir.PreverifiedFileName)
+	require.NoError(t, f.run(t, f.from, f.to, "http://beacon.example"))
+	before := f.originals(f.from)
+	require.NoError(t, dump.Run(t.Context()))
+	f.checkOriginals(before)
+	for _, name := range names[:2] {
+		path := filepath.Join(f.dirs.Snap, name)
+		damaged := bytes.Clone(before[name])
+		damaged[len(damaged)-1] ^= 1
+		require.NoError(t, os.WriteFile(path, damaged, 0o644))
+		require.ErrorContains(t, dump.Run(t.Context()), datadir.PreverifiedFileName)
+		require.NoError(t, os.WriteFile(path, before[name], 0o644))
+	}
+	require.NoError(t, dir.RemoveFile(f.dirs.PreverifiedPath()))
+	require.NoError(t, os.WriteFile(f.dirs.PreverifiedPath(), downloader.BuildTomlFromMap(pins), 0o444))
+	require.ErrorContains(t, dump.Run(t.Context()), datadir.PreverifiedFileName)
+}
+
+func TestBlobSnapshotsRepairIndexPinDoesNotCoverMissingSegment(t *testing.T) {
+	f := newBloblessRepairFixture(t)
+	names := repairFiles(f.from)
+	pins := map[string]string{names[1]: "3fe3c8bedc2c60447ce4080b685f13db2d4b0d53"}
+	require.NoError(t, os.WriteFile(f.dirs.PreverifiedPath(), downloader.BuildTomlFromMap(pins), 0o444))
+	require.NoError(t, f.run(t, f.from, f.to, "http://beacon.example"))
+	require.NoError(t, dir.RemoveFile(filepath.Join(f.dirs.Snap, names[0])))
+	onDisk, pinned, _, err := frozenBlobSegments(f.dirs)
+	require.NoError(t, err)
+	starts, err := blobDumpPlan(&clparams.MainnetBeaconConfig, f.from, f.to, f.to, onDisk, pinned, false)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{f.from}, starts)
 }

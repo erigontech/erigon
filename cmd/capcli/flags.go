@@ -289,7 +289,7 @@ func (r *BlobSnapshotsRepair) command() *cli.Command {
 	to := &cli.Uint64Flag{Name: blobStoreFillToSlotFlag.Name, Usage: "first slot after the last segment to repair", Required: true}
 	return &cli.Command{
 		Name:  "blob-snapshots-repair",
-		Usage: "rebuild whole frozen blob segments from beacon API endpoints on a stopped node",
+		Usage: "on a stopped node, rebuild whole frozen blob segments from beacon API endpoints and rewrite their pinned entries in preverified.toml",
 		Flags: []cli.Flag{&cliutils.ChainFlag, &cliutils.DataDirFlag, endpoint, blobStoreFillFromSlotFlag, to},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
 			r.chainCfg.fromCmd(cmd)
@@ -320,7 +320,7 @@ func (b *BlobArchiveStoreCheck) command() *cli.Command {
 
 func (c *DumpBlobsSnapshots) command() *cli.Command {
 	from := &cli.Uint64Flag{Name: "from", Usage: "slot to start dumping from, a segment boundary; defaults to the segment holding the Deneb fork"}
-	overwrite := &cli.BoolFlag{Name: "overwrite", Usage: "rewrite current-version segments already on disk; refuse ranges pinned by the preverified lock or covered by other-version segments"}
+	overwrite := &cli.BoolFlag{Name: "overwrite", Usage: "rewrite current-version segments already on disk, keep files that match their pins in preverified.toml and refuse conflicting pins or other segment versions"}
 	return &cli.Command{
 		Name:  "dump-blobs-snapshots",
 		Usage: "dump the blob segments missing from disk and from the preverified lock, up to the frozen beacon-block frontier; existing segments are skipped without verification, even if damaged: run 'erigon snapshots integrity --check=CaplinBlobSidecars' to check them, then use --overwrite to repair eligible segments",
