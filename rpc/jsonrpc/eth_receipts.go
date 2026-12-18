@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/rpc/jsonrpc/receipts"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
@@ -52,6 +53,7 @@ var (
 	errExceedBlockRange                = "query block range exceeds server limit, narrow your filter"
 	errBlockHashWithRange              = "can't specify fromBlock/toBlock with blockHash"
 	errExceedLogResults                = "query returns too many logs, narrow your filter"
+	errExceedLogBytes                  = "query returns too much log data, narrow your filter"
 	errRequestedBlockCountExceedsLimit = "requested blockCount exceeds server limit"
 	errRequestedLogCountExceedsLimit   = "requested logCount exceeds server limit"
 )
@@ -388,6 +390,7 @@ func applyFiltersV3(txNumsReader rawdbv3.TxNumsReader, tx kv.TemporalTx, begin, 
 
 func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end uint64, crit filters.FilterCriteria, rangeLimit int, maxResults int) (types.Logs, error) {
 	logs := types.Logs{}
+	size := logsSize{limit: api.getLogsMaxBytes}
 
 	// Treat range-limit violations as invalid filter input to match eth_getLogs parameter validation.
 	if rangeLimit != 0 && (end-begin) > uint64(rangeLimit) {
@@ -442,7 +445,7 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 		}
 
 		if r, ok := api.receiptsGenerator.TryGetCachedReceipt(header.Hash(), txNum, txIndex); ok {
-			logs, err = appendRPCLogs(logs, r.Logs, filter, header.Time, maxResults)
+			logs, err = appendRPCLogs(logs, r.Logs, filter, header.Time, maxResults, &size)
 			if err != nil {
 				return nil, err
 			}
@@ -470,7 +473,7 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 			}
 		}
 
-		logs, err = appendRPCLogs(logs, r.Logs, filter, header.Time, maxResults)
+		logs, err = appendRPCLogs(logs, r.Logs, filter, header.Time, maxResults, &size)
 		if err != nil {
 			return nil, err
 		}
@@ -479,20 +482,47 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 	return logs, nil
 }
 
-func appendRPCLogs(logs types.Logs, receiptLogs types.Logs, filter *types.LogFilter, blockTime uint64, maxResults int) (types.Logs, error) {
+func appendRPCLogs(logs types.Logs, receiptLogs types.Logs, filter *types.LogFilter, blockTime uint64, maxResults int, size *logsSize) (types.Logs, error) {
 	// One entry past the cap is enough to detect the overflow without converting the rest.
 	// At math.MaxInt there is no such entry, so the append stays unlimited.
 	var limit int
 	if maxResults != 0 && maxResults != math.MaxInt {
 		limit = maxResults + 1
 	}
+	start := len(logs)
 	logs = receiptLogs.AppendFilteredLogs(logs, filter, blockTime, limit)
 	if maxResults != 0 && len(logs) > maxResults {
 		return nil, &rpc.InvalidParamsError{
 			Message: fmt.Sprintf("%s: %d", errExceedLogResults, maxResults),
 		}
 	}
+	if err := size.add(logs[start:]); err != nil {
+		return nil, err
+	}
 	return logs, nil
+}
+
+// logsSize sums a lower bound on the JSON size of the logs a query collects, so add fails before the
+// response is built and never rejects one that fits in limit; limit 0 is unlimited.
+type logsSize struct {
+	limit, total int
+}
+
+// minLogJSONSize is a lower bound on the JSON size of a log without the hex digits of its topics
+// and data: the field names, the address and the block and transaction hashes.
+const minLogJSONSize = 300
+
+func (s *logsSize) add(logs types.Logs) error {
+	if s.limit == 0 {
+		return nil
+	}
+	for _, l := range logs {
+		s.total += minLogJSONSize + 2*(len(l.Topics)*length.Hash+len(l.Data))
+	}
+	if s.total > s.limit {
+		return &rpc.InvalidParamsError{Message: fmt.Sprintf("%s: %d", errExceedLogBytes, s.limit)}
+	}
+	return nil
 }
 
 // logIndexClauses returns the index query clauses of a log filter: one clause per topic position that

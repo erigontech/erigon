@@ -429,7 +429,7 @@ their connection does.
 
 `eth_getLogs` rejects a request whose `toBlock - fromBlock` is above `--rpc.blockrange.limit`
 (default `1000`), whose result would exceed `--rpc.logs.maxresults` (default `20000`
-logs), or with more than `--rpc.logs.querylimit` (default `1000`) addresses or topic
+logs) or `--rpc.logs.maxbytes` (default 160 MiB of JSON), or with more than `--rpc.logs.querylimit` (default `1000`) addresses or topic
 alternatives. See [Configuring Erigon](../fundamentals/configuring-erigon#rpc--api).
 
 ### Subscriptions

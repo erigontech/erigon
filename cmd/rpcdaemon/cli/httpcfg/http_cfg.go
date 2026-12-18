@@ -96,6 +96,7 @@ type HttpCfg struct {
 	Gascap                            uint64
 	BlockRangeLimit                   int
 	GetLogsMaxResults                 int
+	GetLogsMaxBytes                   int
 	LogQueryLimit                     int
 	Feecap                            float64
 	WebsocketPort                     int
