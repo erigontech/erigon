@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -120,10 +119,7 @@ func GetGenesisState(ctx context.Context, network clparams.NetworkType) (*state.
 		if err != nil {
 			return nil, err
 		}
-		if err := raw.ValidateGenesisValidatorsRootSSZ(common.HexToHash(hoodiGenesisValidatorsRoot), encodedState); err != nil {
-			if mismatch, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
-				mismatch.Endpoint = hoodiGenesisURL
-			}
+		if err := raw.ValidateGenesisValidatorsRootSSZ(common.HexToHash(hoodiGenesisValidatorsRoot), encodedState, hoodiGenesisURL); err != nil {
 			return nil, err
 		}
 		if err := returnState.DecodeSSZ(encodedState, int(clparams.DenebVersion)); err != nil {

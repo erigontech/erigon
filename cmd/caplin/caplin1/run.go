@@ -267,13 +267,13 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		}
 
 		// If genesis state is provided and is hardcoded, use it
-		if initial_state.IsGenesisStateSupported(config.NetworkId) && !isGenesisDBInitialized {
-			genesisState, err = initial_state.GetGenesisState(ctx, config.NetworkId)
-			if err != nil {
-				return err
-			}
-		}
 		if initial_state.IsGenesisStateSupported(config.NetworkId) {
+			if !isGenesisDBInitialized {
+				genesisState, err = initial_state.GetGenesisState(ctx, config.NetworkId)
+				if err != nil {
+					return err
+				}
+			}
 			root, err := initial_state.GetGenesisValidatorsRoot(config.NetworkId)
 			if err != nil {
 				return err
@@ -311,7 +311,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		return err
 	}
 	if expectedGenesisValidatorsRoot != nil {
-		if err := raw.ValidateGenesisValidatorsRootSSZ(*expectedGenesisValidatorsRoot, genesisBytes); err != nil {
+		if err := raw.ValidateGenesisValidatorsRootSSZ(*expectedGenesisValidatorsRoot, genesisBytes, ""); err != nil {
 			return err
 		}
 	}

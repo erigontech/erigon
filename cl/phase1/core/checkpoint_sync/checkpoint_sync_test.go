@@ -847,6 +847,8 @@ func TestForeignCheckpointBeforeUnavailableEndpoint(t *testing.T) {
 	dirs, local, genesisState := setupResumeScaffold(t)
 	local.SetGenesisTime(1)
 	writeFinalizedStateForTest(t, dirs, local)
+	want, err := local.Copy()
+	require.NoError(t, err)
 	foreign := local.GenesisValidatorsRoot()
 	foreign[2] ^= 1
 	local.SetGenesisValidatorsRoot(foreign)
@@ -868,14 +870,12 @@ func TestForeignCheckpointBeforeUnavailableEndpoint(t *testing.T) {
 	setCheckpointURLs(t, first.URL, second.URL)
 	cfg := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID}
 	got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, local.BeaconConfig(), cfg, genesisState)
-	if got != nil {
-		t.Fatalf("accepted local slot %d after foreign checkpoint, requests=%d, error=%v", got.Slot(), calls.Load(), err)
-	}
-	require.ErrorContains(t, err, foreign.String())
-	require.NotContains(t, err.Error(), "remove the caplin folder")
+	require.NoError(t, err)
+	require.Equal(t, int32(2), calls.Load())
+	assertSameRoot(t, want, got)
 }
 
-func TestIntactForeignFinalizedStateDiagnosis(t *testing.T) {
+func TestIntactForeignFinalizedStateError(t *testing.T) {
 	genesis, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
 	require.NoError(t, err)
 	foreign, err := initial_state.GetGenesisState(t.Context(), chainspec.SepoliaChainID)
@@ -891,12 +891,12 @@ func TestIntactForeignFinalizedStateDiagnosis(t *testing.T) {
 			require.Equal(t, genesis.GenesisValidatorsRoot(), mismatch.Expected)
 			require.Equal(t, foreign.GenesisValidatorsRoot(), mismatch.Actual)
 			require.ErrorContains(t, err, "remove the caplin folder and resync")
-			require.NotContains(t, err.Error(), "corrupt", "diagnosis for an intact foreign finalized file")
+			require.NotContains(t, err.Error(), "corrupt", "error for an intact foreign finalized file")
 		})
 	}
 }
 
-func TestTruncatedFinalizedPrefixRetainsFileDiagnosis(t *testing.T) {
+func TestTruncatedFinalizedPrefixRetainsFileError(t *testing.T) {
 	dirs, local, genesisState := setupResumeScaffold(t)
 	path := filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName)
 	require.NoError(t, os.WriteFile(path, utils.CompressSnappy(make([]byte, 39)), 0o600))
