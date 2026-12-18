@@ -244,7 +244,8 @@ func (g *GossipManager) Close() error {
 	return nil
 }
 
-func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], conditions ...ConditionFunc) pubsub.ValidatorEx {
+func (g *GossipManager) newPubsubValidator(gossipSrv *GossipService) pubsub.ValidatorEx {
+	service := gossipSrv.Service
 	var selfID peer.ID
 	if h := g.p2p.Host(); h != nil {
 		selfID = h.ID()
@@ -284,12 +285,11 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 			return pubsub.ValidationIgnore
 		}
 
-		// check if the message satisfies the extra conditions
-		for _, condition := range conditions {
-			if !condition(pid, msg, curVersion) {
-				g.stats.addIgnore(name)
-				return pubsub.ValidationIgnore
-			}
+		// Check the later of the current fork and the digest's fork: a message on the next fork's digest that
+		// arrives just before the fork must reach the service, which applies the clock disparity allowance.
+		if !gossipSrv.hasTopic(name, max(curVersion, version)) || !gossipSrv.SatisfiesConditions(pid, msg, curVersion) {
+			g.stats.addIgnore(name)
+			return pubsub.ValidationIgnore
 		}
 
 		// decode the message
@@ -382,7 +382,7 @@ func (g *GossipManager) runPeerBan(ban peerBan) {
 
 func (g *GossipManager) register(gossipSrv GossipService) (subscribed, expired int, err error) {
 	gossipSrv.names = gossipSrv.Service.Names()
-	gossipSrv.validator = g.newPubsubValidator(gossipSrv.Service, gossipSrv.SatisfiesConditions)
+	gossipSrv.validator = g.newPubsubValidator(&gossipSrv)
 	forkDigest, err := g.ethClock.CurrentForkDigest()
 	if err != nil {
 		return
@@ -399,40 +399,45 @@ func (g *GossipManager) addService(gossipSrv GossipService, forkDigest common.By
 	g.servicesMu.Lock()
 	defer g.servicesMu.Unlock()
 	g.registeredServices = append(g.registeredServices, gossipSrv)
-	inRange, err := g.serviceInRange(&gossipSrv, forkDigest)
+	names, err := g.namesAt(&gossipSrv, forkDigest)
 	if err != nil {
 		return
 	}
-	if inRange {
-		for _, name := range gossipSrv.names {
-			var topic string
-			if topic, err = g.joinTopic(forkDigest, name, gossipSrv.validator); err != nil {
-				return
-			}
-			err = g.subscriptions.SubscribeWithExpiry(topic, g.wantedExpiry(name))
-			switch {
-			case err == nil:
-				subscribed++
-			case errors.Is(err, ErrExpiryInThePast):
-				expired++
-			default:
-				return
-			}
-			log.Debug("[GossipManager] registered topic", "topic", topic)
+	for _, name := range names {
+		var topic string
+		if topic, err = g.joinTopic(forkDigest, name, gossipSrv.validator); err != nil {
+			return
 		}
+		err = g.subscriptions.SubscribeWithExpiry(topic, g.wantedExpiry(name))
+		switch {
+		case err == nil:
+			subscribed++
+		case errors.Is(err, ErrExpiryInThePast):
+			expired++
+		default:
+			return
+		}
+		log.Debug("[GossipManager] registered topic", "topic", topic)
 	}
 	return subscribed, expired, nil
 }
 
-func (g *GossipManager) serviceInRange(service *GossipService, digest common.Bytes4) (bool, error) {
-	if service.beginVersion == 0 && service.endVersion == 0 {
-		return true, nil
+// namesAt returns the topic names that the service has at the fork of the digest.
+func (g *GossipManager) namesAt(service *GossipService, digest common.Bytes4) ([]string, error) {
+	if len(service.topicFilters) == 0 {
+		return service.names, nil
 	}
 	version, err := g.ethClock.StateVersionByForkDigest(digest)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return service.inVersionRange(version), nil
+	var names []string
+	for _, name := range service.names {
+		if service.hasTopic(name, version) {
+			names = append(names, name)
+		}
+	}
+	return names, nil
 }
 
 // joinTopic joins the topic of name on the fork digest and adds it to the subscriptions, not yet subscribed.
@@ -771,14 +776,11 @@ func (g *GossipManager) subscribeUpcomingTopics(digest common.Bytes4, names ...s
 	}
 	for i := range g.registeredServices {
 		service := &g.registeredServices[i]
-		inRange, err := g.serviceInRange(service, digest)
+		serviceNames, err := g.namesAt(service, digest)
 		if err != nil {
 			return err
 		}
-		if !inRange {
-			continue
-		}
-		for _, name := range service.names {
+		for _, name := range serviceNames {
 			if len(names) > 0 && !slices.Contains(names, name) {
 				continue
 			}
