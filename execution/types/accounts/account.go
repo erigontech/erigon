@@ -646,14 +646,10 @@ func DeserialiseV3(a *Account, enc []byte) error {
 	return nil
 }
 
-// DeserialiseV3CodeHash extracts just the codeHash field from a
-// SerialiseV3-encoded account, skipping the full decode (balance parse,
-// codeHash interning) that DeserialiseV3 pays. It parses only up to and
-// including the codeHash field — later fields are not validated. Returns a
-// subslice of enc — valid only while enc is — or nil when the record is
-// malformed up to that field or the account has no code (including
-// non-canonical spellings of the empty or zero sentinel, which
-// CodeHash.IsEmpty treats as no-code).
+// DeserialiseV3CodeHash returns the code hash as a subslice of enc.
+// It skips the nonce and balance using their length prefixes and ignores
+// later fields. It returns nil for a missing, truncated, zero or empty code
+// hash, or if the encoded hash length differs from 32 bytes.
 func DeserialiseV3CodeHash(enc []byte) []byte {
 	pos := 0
 	for range 2 { // skip the length-prefixed nonce and balance fields

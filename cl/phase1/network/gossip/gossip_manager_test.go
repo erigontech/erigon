@@ -1938,6 +1938,47 @@ func (s *subscribeUpcomingTopicsTestSuite) TestRelayBackground_DoesNotDelayPubli
 	}
 }
 
+// TestRelayBackground_AdmitsEnvelopeBehindFullColumnPass proves a full pass of
+// column relays queued behind a busy worker leaves room for an envelope relay.
+func (s *subscribeUpcomingTopicsTestSuite) TestRelayBackground_AdmitsEnvelopeBehindFullColumnPass() {
+	digest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
+	columnTopic := gossipnames.TopicNameDataColumnSidecar(0)
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	envelopePublished := make(chan struct{})
+	s.gm.publishHookForTest = func(name string, _ []byte) {
+		switch name {
+		case gossipnames.TopicNameExecutionPayload:
+			close(envelopePublished)
+		case columnTopic:
+			select {
+			case started <- struct{}{}:
+				<-release
+			default:
+			}
+		}
+	}
+
+	s.Require().NoError(s.gm.RelayBackground(digest, columnTopic, nil, time.Time{}))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		s.FailNow("the relay worker never started the relay")
+	}
+	for range RelayQueueSize {
+		s.Require().NoError(s.gm.RelayBackground(digest, columnTopic, nil, time.Time{}))
+	}
+
+	s.Require().NoError(s.gm.RelayBackground(digest, gossipnames.TopicNameExecutionPayload, nil, time.Time{}),
+		"a full column pass must not use up the envelope's queue capacity")
+	close(release)
+	select {
+	case <-envelopePublished:
+	case <-time.After(2 * time.Second):
+		s.FailNow("the queued envelope relay was never published")
+	}
+}
+
 // TestPublishBackground_ChecksShutdownAndExpiryBeforeResolvingForkDigest
 // proves the fork digest is resolved only for a live, unexpired message.
 func TestPublishBackground_ChecksShutdownAndExpiryBeforeResolvingForkDigest(t *testing.T) {

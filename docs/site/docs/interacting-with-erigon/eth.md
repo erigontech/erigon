@@ -34,7 +34,7 @@ these gaps, so this page will change as the two converge.
 
 ### Pending state
 
-Erigon does not support the `pending` block tag for `eth_call`, `eth_callMany`, `eth_createAccessList`, `eth_getProof`, `eth_getWitness`, `eth_getTxWitness`, or `eth_simulateV1`. These methods need a block header and state from the same view, and Erigon cannot currently acquire a matching pending-state view. They return `pending state is not supported` instead of executing against a different block. Other `eth` methods keep their existing pending behavior.
+Erigon does not support the `pending` block tag for `eth_call`, `eth_callMany`, `eth_createAccessList`, `eth_getProof`, `eth_getAccount`, `eth_getWitness`, `eth_getTxWitness`, or `eth_simulateV1`. These methods need a block header and state from the same view, and Erigon cannot currently acquire a matching pending-state view. They return `pending state is not supported` instead of executing against a different block. Other `eth` methods keep their existing pending behavior.
 
 ### Fork-gated call fields
 
@@ -87,7 +87,7 @@ When the base block is not the latest, the `stateRoot` of the simulated blocks i
 
 `eth_getProof` returns Merkle proofs for account state and storage slots, as defined in [EIP-1186](https://eips.ethereum.org/EIPS/eip-1186). It is stable and production-ready as of Erigon v3.4.
 
-Without commitment history, `eth_getProof` serves only the latest executed block. To serve proofs for older blocks, activate commitment history storage at startup:
+Without commitment history, `eth_getProof` serves only the latest executed block. To serve proofs for older blocks, sync the node with:
 
 ```text
 --prune.include-commitment-history=true
@@ -140,7 +140,19 @@ An object mapping each requested address to an array of 32-byte values, in the s
 
 * A single call may request at most 1024 slots in total, counting all addresses together. Larger requests are rejected with `-38026`.
 * A request without any slot, such as an empty `requests` object or one whose addresses all have empty lists, returns error code `-32602` with the message `empty request`.
-* When `blockNumber` is a block hash, the block must be canonical. This holds for every method that reads state, including `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_getTransactionCount` and `eth_getProof`.
+* When `blockNumber` is a block hash, the block must be canonical. This holds for every method that reads state, including `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_getTransactionCount`, `eth_getProof`, `eth_getAccountInfo` and `eth_getAccount`.
+
+### eth\_getAccountInfo and eth\_getAccount
+
+Both methods return an account in one call. Each takes an address and an optional block number, block hash or tag, which defaults to `"latest"`.
+
+`eth_getAccountInfo` returns the `balance`, `nonce` and `code` of the account, the same values as `eth_getBalance`, `eth_getTransactionCount` and `eth_getCode`. For `pending` it returns the latest state, as `eth_getBalance` does, so its nonce does not count transactions in the txpool, unlike `eth_getTransactionCount`. An account that does not exist returns `{"balance":"0x0","nonce":"0x0","code":"0x"}`. It serves every block whose state history the node keeps, like those methods.
+
+`eth_getAccount` returns the `balance`, `nonce`, `codeHash` and `storageRoot` of the account, or `null` if the account does not exist. The storage root is kept only in the commitment trie, so `eth_getAccount` reads the account as `eth_getProof` does and has the same limits: without commitment history it serves only the latest executed block and returns `4444` for older blocks, it does not support `pending`, and a remote RPC daemon needs `--datadir`. On the node's own RPC, `eth_getAccount` reads the state written to the database, as `eth_getProof` does, while `eth_getAccountInfo` also sees blocks executed but not yet written, as `eth_getBalance` does, so right after a new block the two can answer `latest` for different blocks, and `eth_getAccount` can report that block as not executed yet.
+
+```bash
+curl --data '{"jsonrpc":"2.0","method":"eth_getAccount","params":["0xdAC17F958D2ee523a2206206994597C13D831ec7","latest"],"id":1}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
 
 ### eth\_getBlockAccessList
 
@@ -180,21 +192,18 @@ return the empty witness.
 
 **Requirements**
 
-Both methods need commitment history for any block above genesis, so start the node with:
+Both methods need commitment history for any block above genesis, so sync the node with:
 
 ```text
 --prune.include-commitment-history
 ```
 
-The genesis block is the one exception: the empty witness is returned before the
-commitment-history check, so `eth_getWitness` and `eth_getTxWitness` succeed at block `0`
-on a node without commitment history. For every other block, without it the call fails
-with an error starting with `eth_getWitness requires commitment history`; the message
-continues with a restart hint that names the
-`--prune.experimental.include-commitment-history` alias rather than the canonical flag
-above. If the requested block is older than the retained commitment history, the call
-fails with an error starting with `commitment history pruned`, followed by the retained
-range.
+`eth_getWitness requires commitment history` means the node lacks commitment history.
+A node without commitment history that runs the head-capture witness cache
+(`--witness.cache.blocks` with `--witness.cache.head-capture`) reports
+`requested block is outside the head-capture witness cache window` instead, for every
+block above genesis. `commitment history pruned` gives the start of commitment history
+and the first transaction number of the requested block.
 
 ### eth\_fillTransaction
 
@@ -337,7 +346,11 @@ Accepted:
 
 * a `0x`-prefixed hex string without leading zeros — `"0x3"`, `"0x2ed119"`
 * a bare, unquoted JSON integer — `3`
-* the named tags `"earliest"`, `"latest"`, `"safe"`, `"finalized"`, `"pending"`
+* the named tags `"earliest"`, `"latest"`, `"safe"`, `"finalized"`, `"pending"`.
+  `"earliest"` is the lowest block the node keeps: block 0 unless blocks are pruned,
+  the first retained block otherwise. `"0x0"` always names genesis. When history is
+  pruned further than blocks, a method that reads history at that block, such as
+  `eth_getLogs`, `eth_getBlockReceipts` or `eth_call`, returns the pruning error `4444`.
 * `null`, only for an **optional** parameter: the selector is left unset and the
   method's own default applies, `latest` for most. A **required** parameter, of either
   type, rejects `null` with `-32602` (`missing value for required argument N`). This
