@@ -1740,6 +1740,15 @@ func (vm *VersionMap) markWrites(writes *WriteSet, flag statusFlag, isFeeRecipie
 		return
 	}
 	m := cellMarks{vm: vm, flag: flag, fee: isFeeRecipient, stampTx: UnknownDep}
+	defer func() {
+		if m.stampTx != UnknownDep {
+			if m.lifecycle {
+				vm.mutEnd(m.stampTx)
+			} else {
+				vm.mutAbort(m.stampTx)
+			}
+		}
+	}()
 	for addr, vw := range writes.address {
 		markCell(&m, addr, vw)
 	}
@@ -1779,13 +1788,6 @@ func (vm *VersionMap) markWrites(writes *WriteSet, flag statusFlag, isFeeRecipie
 	}
 	for addr := range m.locked {
 		vm.markAccountLocked(addr, writes, flag)
-	}
-	if m.stampTx != UnknownDep {
-		if m.lifecycle {
-			vm.mutEnd(m.stampTx)
-		} else {
-			vm.mutAbort(m.stampTx)
-		}
 	}
 }
 

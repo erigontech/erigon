@@ -121,7 +121,7 @@ func newTracedDepsTest(t *testing.T, txs types.Transactions, hooks *tracing.Hook
 			ExecutionResult: evmtypes.ExecutionResult{ReceiptGasUsed: 21000},
 		}
 		if d.stamp {
-			res.ValStamp = be.versionMap.WriteSeq()
+			res.ValStamp = be.blockState.VersionMap.WriteSeq()
 		}
 		blockRes, err := be.nextResult(context.Background(), pe, res, roTx)
 		require.NoError(t, err)

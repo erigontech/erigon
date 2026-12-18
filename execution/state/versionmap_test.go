@@ -2563,6 +2563,18 @@ func TestMarkWritesValidatedPanicsOnANewerIncarnation(t *testing.T) {
 	require.Equal(t, FlagEstimate, balanceFlag(t, vm, addr, 3))
 }
 
+func TestMarkWritesValidatedPanicClosesStampBracket(t *testing.T) {
+	t.Parallel()
+	vm := NewVersionMap(nil)
+	vm.InitStamps(8)
+	addr := accounts.InternAddress(common.HexToAddress("0x17"))
+	first := balanceWrite(addr, Version{TxIndex: 3}, 1)
+	vm.FlushWrites(first, false)
+	vm.FlushWrites(balanceWrite(addr, Version{TxIndex: 3, Incarnation: 1}, 2), false)
+	require.Panics(t, func() { vm.MarkWritesValidated(first, nil) })
+	require.True(t, vm.QuietBelow(4, vm.WriteSeq()))
+}
+
 func TestMarkWritesMarksAWriteSetMergedBeforeItsFlush(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {

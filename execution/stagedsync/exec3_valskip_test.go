@@ -132,7 +132,7 @@ func TestDeliveredStampedResultSkipsArrivalValidation(t *testing.T) {
 	s := newDepsTest(t, valueTransfers([]accounts.Address{a, b}, []accounts.Address{c, d}))
 	s.stamp = true
 	s.deliverTx(0, 0, state.ReadSet{})
-	require.True(t, s.be.validateTasks.checkComplete(0))
+	require.True(t, s.be.validateTasks.checkComplete(s.tx(0)))
 	require.Equal(t, 1, s.be.cntValidationSkip, "a stamped result with no lower write since must skip arrival validation")
 }
 

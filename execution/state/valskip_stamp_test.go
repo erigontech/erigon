@@ -421,43 +421,7 @@ func TestQuietBelow_StampsSizedForLastIndex(t *testing.T) {
 	require.True(t, vm.QuietBelow(last, stamp), "a write by L does not block reader L")
 }
 
-func TestValSkip_OriginPublishedAfterReadOfCreatedContract(t *testing.T) {
-	t.Parallel()
-	c := accounts.InternAddress(common.HexToAddress("0xc0de"))
-	slot := accounts.InternKey(common.HexToHash("0x01"))
-	vm := newStampedMap(4)
-
-	creator := newNoMaterializeTx(vm, 0)
-	require.NoError(t, creator.CreateAccount(c, false))
-	created := creator.Writes()
-	vm.FlushWrites(created, false)
-
-	late := newNoMaterializeTx(vm, 2)
-	_, err := late.GetState(c, slot)
-	require.NoError(t, err)
-
-	vm.MarkWritesValidated(created, nil)
-
-	reader := newNoMaterializeTx(vm, 1)
-	_, err = reader.GetState(c, slot)
-	require.NoError(t, err)
-	reads := reader.Reads()
-	tr, ok := reads.GetStorage(c, slot)
-	require.True(t, ok)
-	require.Equal(t, StorageRead, tr.Source)
-	require.Equal(t, UnknownVersion, tr.Version)
-	stamp := vm.WriteSeq()
-	require.Equal(t, VersionValid, validateReads(vm, reader, 1))
-
-	late.PublishOrigins()
-	_, ok = vm.LoadOriginStorage(c, slot)
-	require.True(t, ok)
-
-	require.True(t, vm.QuietBelow(1, stamp))
-	require.Equal(t, VersionValid, validateReads(vm, reader, 1))
-}
-
-func TestValSkip_LowerWriteAfterOriginInvalidatesUnknownVersionStorageRead(t *testing.T) {
+func TestValSkip_OriginThenLowerWriteOnCreatedAccount(t *testing.T) {
 	t.Parallel()
 	c := accounts.InternAddress(common.HexToAddress("0xc0df"))
 	slot := accounts.InternKey(common.HexToHash("0x02"))
@@ -468,12 +432,12 @@ func TestValSkip_LowerWriteAfterOriginInvalidatesUnknownVersionStorageRead(t *te
 	created := creator.Writes()
 	vm.FlushWrites(created, false)
 
-	late := newNoMaterializeTx(vm, 2)
-	_, err := late.GetState(c, slot)
+	originPublisher := newNoMaterializeTx(vm, 3)
+	_, err := originPublisher.GetState(c, slot)
 	require.NoError(t, err)
 	vm.MarkWritesValidated(created, nil)
 
-	reader := newNoMaterializeTx(vm, 3)
+	reader := newNoMaterializeTx(vm, 2)
 	_, err = reader.GetState(c, slot)
 	require.NoError(t, err)
 	reads := reader.Reads()
@@ -482,15 +446,15 @@ func TestValSkip_LowerWriteAfterOriginInvalidatesUnknownVersionStorageRead(t *te
 	require.Equal(t, StorageRead, tr.Source)
 	require.Equal(t, UnknownVersion, tr.Version)
 	stamp := vm.WriteSeq()
-	require.Equal(t, VersionValid, validateReads(vm, reader, 3))
+	require.Equal(t, VersionValid, validateReads(vm, reader, 2))
 
-	late.PublishOrigins()
+	originPublisher.PublishOrigins()
 	_, ok = vm.LoadOriginStorage(c, slot)
 	require.True(t, ok)
-	require.True(t, vm.QuietBelow(3, stamp))
-	require.Equal(t, VersionValid, validateReads(vm, reader, 3))
+	require.True(t, vm.QuietBelow(2, stamp))
+	require.Equal(t, VersionValid, validateReads(vm, reader, 2))
 
 	vm.WriteStorage(c, slot, Version{TxIndex: 1}, *uint256.NewInt(9), true)
-	require.False(t, vm.QuietBelow(3, stamp))
-	require.Equal(t, VersionInvalid, validateReads(vm, reader, 3))
+	require.False(t, vm.QuietBelow(2, stamp))
+	require.Equal(t, VersionInvalid, validateReads(vm, reader, 2))
 }
