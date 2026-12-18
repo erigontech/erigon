@@ -2160,23 +2160,26 @@ func TestWritePeer_WriteErrorRemovesCurrentPeer(t *testing.T) {
 }
 
 func TestRun_LateExitKeepsReconnectedPeer(t *testing.T) {
-	ss := NewGrpcServer(t.Context(), func() enode.Iterator { return nil }, nil, &p2p.Config{}, direct.ETH69, log.New(), nil, "")
-	status := createDummyStatusData(1, common.HexToHash("0x111"), big.NewInt(100), common.HexToHash("0xabc"), 1, 100)
-	ss.statusData = status
+	synctest.Test(t, func(t *testing.T) {
+		ss := NewGrpcServer(t.Context(), func() enode.Iterator { return nil }, nil, &p2p.Config{}, direct.ETH69, log.New(), nil, "")
+		status := createDummyStatusData(1, common.HexToHash("0x111"), big.NewInt(100), common.HexToHash("0xabc"), 1, 100)
+		ss.statusData = status
 
-	old, id := newTestPeerInfoWithEth(t)
-	local, remote := p2p.MsgPipe()
-	done := make(chan *p2p.PeerError, 1)
-	go func() { done <- ss.Protocols[0].Run(old.peer, local) }()
-	_, peerErr := handShake[eth.StatusPacket69](t.Context(), status, remote, direct.ETH69, direct.ETH69, encodeStatusPacket69, compatStatusPacket69, handshakeTimeout)
-	require.Nil(t, peerErr)
-	require.Eventually(t, func() bool { return ss.getPeer(id) != nil }, 10*time.Second, time.Millisecond)
+		old, id := newTestPeerInfoWithEth(t)
+		local, remote := p2p.MsgPipe()
+		done := make(chan *p2p.PeerError, 1)
+		go func() { done <- ss.Protocols[0].Run(old.peer, local) }()
+		_, peerErr := handShake[eth.StatusPacket69](t.Context(), status, remote, direct.ETH69, direct.ETH69, encodeStatusPacket69, compatStatusPacket69, handshakeTimeout)
+		require.Nil(t, peerErr)
+		synctest.Wait() // Run is registered and blocked in ReadMsg
+		require.NotNil(t, ss.getPeer(id))
 
-	ss.removePeerInfo(ss.getPeer(id), p2p.NewPeerError(p2p.PeerErrorMessageSend, p2p.DiscNetworkError, io.ErrClosedPipe, "write failed"))
-	reconnected, _ := newTestPeerInfoWithEth(t)
-	ss.peers.Load().peers[id] = reconnected
-	require.NoError(t, remote.Close())
-	<-done
+		ss.removePeerInfo(ss.getPeer(id), p2p.NewPeerError(p2p.PeerErrorMessageSend, p2p.DiscNetworkError, io.ErrClosedPipe, "write failed"))
+		reconnected, _ := newTestPeerInfoWithEth(t)
+		ss.peers.Load().peers[id] = reconnected
+		require.NoError(t, remote.Close())
+		<-done
 
-	require.Same(t, reconnected, ss.getPeer(id))
+		require.Same(t, reconnected, ss.getPeer(id))
+	})
 }
