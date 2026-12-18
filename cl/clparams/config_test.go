@@ -554,8 +554,8 @@ func TestForkSchemaMatchesSlot(t *testing.T) {
 	}
 }
 
-// Mainnet keeps Gloas at FAR_FUTURE_EPOCH, so no slot maps to it and every
-// Gloas-schema object is inconsistent whatever slot it claims.
+// With Gloas at FAR_FUTURE_EPOCH no slot maps to it, so every Gloas-schema
+// object is inconsistent whatever slot it claims.
 func TestForkSchemaMatchesSlotFarFutureGloas(t *testing.T) {
 	cfg := MainnetBeaconConfig
 	cfg.InitializeForkSchedule()
