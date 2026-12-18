@@ -245,8 +245,7 @@ type SharedDomains struct {
 	disableInlineTouchKey bool
 	// wipedStorage maps an address whose storage DomainDelPrefix wiped in memory to the txNum of its last wipe;
 	// nil unless EnableInMemStorageWipes was called.
-	wipedStorage           map[string]uint64
-	deferCommitmentUpdates bool
+	wipedStorage map[string]uint64
 	// discardCommitment mirrors ExecuteBlockCfg.discardCommitment (exec-only mode):
 	// the single source of truth is the cfg, threaded here via SetDiscardCommitment
 	// at exec start, so IsUnfrozenStepEdge does not read dbg.DiscardCommitment()
@@ -2044,9 +2043,6 @@ func (sd *SharedDomains) EnableInMemStorageWipes() error {
 	if sd.sdCtx.HasPendingUpdate() {
 		return errors.New("EnableInMemStorageWipes: commitment update is pending")
 	}
-	if sd.deferCommitmentUpdates {
-		return errors.New("EnableInMemStorageWipes: commitment updates are deferred")
-	}
 	if sd.wipedStorage == nil {
 		sd.wipedStorage = map[string]uint64{}
 	}
@@ -2077,6 +2073,9 @@ func (sd *SharedDomains) DomainDelPrefix(domain kv.Domain, roTx kv.TemporalTx, p
 	if sd.wipedStorage != nil {
 		if len(prefix) != length.Addr {
 			return fmt.Errorf("DomainDelPrefix: a storage wipe needs an address, got %d bytes", len(prefix))
+		}
+		if sd.sdCtx.HasPendingUpdate() {
+			return errors.New("DomainDelPrefix: commitment update is pending")
 		}
 		sd.wipedStorage[string(prefix)] = txNum
 		sd.DeleteStorageSubtree(prefix)
@@ -2164,7 +2163,6 @@ func (sd *SharedDomains) EnableParaTrieDB(db kv.TemporalRoDB) {
 // When enabled, commitment branch updates are stored in the commitment context
 // instead of being applied inline, and must be flushed later via FlushPendingUpdates.
 func (sd *SharedDomains) SetDeferCommitmentUpdates(defer_ bool) {
-	sd.deferCommitmentUpdates = defer_
 	sd.sdCtx.SetDeferCommitmentUpdates(defer_)
 }
 

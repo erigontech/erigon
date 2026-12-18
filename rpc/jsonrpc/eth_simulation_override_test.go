@@ -266,9 +266,9 @@ func runSimulateV1AcrossCommitments(t *testing.T, run func(v3, history bool) map
 	return results
 }
 
-func requireMatchingSimulateV1Results(t *testing.T, legacy, v3 SimulationResult, blocks []SimulatedBlock, want byte) {
+func requireMatchingSimulateV1Results(t *testing.T, legacy, v3 SimulationResult, n int, want byte) {
 	t.Helper()
-	require.Len(t, v3, len(blocks))
+	require.Len(t, v3, n)
 	for i := range legacy {
 		require.NotEqual(t, common.Hash{}, legacy[i].StateRoot, "block %d", i)
 		require.Equal(t, legacy[i].StateRoot, v3[i].StateRoot, "block %d", i)
@@ -281,36 +281,63 @@ func requireMatchingSimulateV1Results(t *testing.T, legacy, v3 SimulationResult,
 	require.Equal(t, common.Hash{31: want}.Hex(), v3[len(v3)-1].Calls[0].ReturnData)
 }
 
+type simulateV1StorageRemoval struct {
+	from     common.Address
+	contract common.Address
+}
+
+func (s simulateV1StorageRemoval) callArgs() []ethapi.CallArgs {
+	from, contract := s.from, s.contract
+	gas := hexutil.Uint64(100_000)
+	return []ethapi.CallArgs{{From: &from, To: &contract, Gas: &gas}}
+}
+
+func (s simulateV1StorageRemoval) code(code ...byte) *hexutil.Bytes {
+	c := hexutil.Bytes(code)
+	return &c
+}
+
+func (s simulateV1StorageRemoval) read(slot byte) SimulatedBlock {
+	return SimulatedBlock{
+		StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(s.contract): {
+			Code: s.code(byte(vm.PUSH1), slot, byte(vm.SLOAD), byte(vm.PUSH1), 0, byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN)),
+		}},
+		Calls: s.callArgs(),
+	}
+}
+
+func (s simulateV1StorageRemoval) run(code *hexutil.Bytes) SimulatedBlock {
+	return SimulatedBlock{
+		StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(s.contract): {Code: code}},
+		Calls:          s.callArgs(),
+	}
+}
+
+func (s simulateV1StorageRemoval) deleted() SimulatedBlock {
+	zero := hexutil.Uint64(0)
+	empty := hexutil.Bytes{}
+	noBalance := hexutil.U256{}
+	noBalancePtr := &noBalance
+	return SimulatedBlock{
+		StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(s.contract): {Nonce: &zero, Code: &empty, Balance: &noBalancePtr}},
+		Calls:          s.callArgs(),
+	}
+}
+
+func (s simulateV1StorageRemoval) written() SimulatedBlock {
+	return s.run(s.code(byte(vm.PUSH1), 7, byte(vm.PUSH1), 2, byte(vm.SSTORE), byte(vm.STOP)))
+}
+
 // The legacy trie removes each stored slot of a removed storage, commitment v3 drops the storage subtree at once:
 // both give the same state roots and reads.
 func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 	contract := types.CreateAddress(testAddr, 0)
 	zero := hexutil.Uint64(0)
 	empty := hexutil.Bytes{}
-	noBalance := hexutil.U256{}
-	noBalancePtr := &noBalance
 	gas := hexutil.Uint64(100_000)
-	code := func(code ...byte) *hexutil.Bytes { c := hexutil.Bytes(code); return &c }
+	removal := simulateV1StorageRemoval{from: testAddr, contract: contract}
 	sstore := func(slot, value byte) *hexutil.Bytes {
-		return code(byte(vm.PUSH1), value, byte(vm.PUSH1), slot, byte(vm.SSTORE), byte(vm.STOP))
-	}
-	read := func(slot byte) SimulatedBlock {
-		return SimulatedBlock{
-			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {
-				Code: code(byte(vm.PUSH1), slot, byte(vm.SLOAD), byte(vm.PUSH1), 0, byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN)),
-			}},
-			Calls: []ethapi.CallArgs{{From: &testAddr, To: &contract, Gas: &gas}},
-		}
-	}
-	run := func(c *hexutil.Bytes) SimulatedBlock {
-		return SimulatedBlock{
-			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: c}},
-			Calls:          []ethapi.CallArgs{{From: &testAddr, To: &contract, Gas: &gas}},
-		}
-	}
-	deleted := SimulatedBlock{
-		StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty, Balance: &noBalancePtr}},
-		Calls:          []ethapi.CallArgs{{From: &testAddr, To: &contract, Gas: &gas}},
+		return removal.code(byte(vm.PUSH1), value, byte(vm.PUSH1), slot, byte(vm.SSTORE), byte(vm.STOP))
 	}
 	createdOver := SimulatedBlock{
 		StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty}, accounts.InternAddress(testAddr): {Nonce: &zero}},
@@ -325,20 +352,20 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 		blocks []SimulatedBlock
 		want   byte // the slot value the last block reads
 	}{
-		{"deleted", []SimulatedBlock{deleted, read(1)}, 0},
-		{"created over", []SimulatedBlock{createdOver, read(1)}, 0},
-		{"state override", []SimulatedBlock{replaced, read(1)}, 0},
-		{"written after the removal", []SimulatedBlock{replaced, run(sstore(2, 7)), read(2)}, 7},
-		{"base value written after the removal", []SimulatedBlock{replaced, run(sstore(1, 1)), read(1)}, 1},
-		{"zero written after the removal", []SimulatedBlock{replaced, run(sstore(1, 0)), read(1)}, 0},
-		{"removed twice", []SimulatedBlock{replaced, run(sstore(2, 7)), deleted, read(2)}, 0},
-		{"state override zeroes a base slot", []SimulatedBlock{zeroed, read(1)}, 0},
-		{"base value kept, then removed", []SimulatedBlock{kept, deleted, read(1)}, 0},
-		{"changed, deleted, then written", []SimulatedBlock{run(sstore(1, 5)), deleted, run(sstore(2, 7)), read(2)}, 7},
-		{"written after a deletion", []SimulatedBlock{deleted, run(sstore(6, 5)), read(6)}, 5},
-		{"deleted, written, created over", []SimulatedBlock{deleted, run(sstore(8, 4)), createdOver, read(8)}, 0},
-		{"written in two blocks after a deletion", []SimulatedBlock{deleted, run(sstore(2, 7)), run(sstore(3, 9)), read(2)}, 7},
-		{"replaced with a value, then written", []SimulatedBlock{replacedWithSlot2, run(sstore(3, 9)), read(2)}, 7},
+		{"deleted", []SimulatedBlock{removal.deleted(), removal.read(1)}, 0},
+		{"created over", []SimulatedBlock{createdOver, removal.read(1)}, 0},
+		{"state override", []SimulatedBlock{replaced, removal.read(1)}, 0},
+		{"written after the removal", []SimulatedBlock{replaced, removal.run(sstore(2, 7)), removal.read(2)}, 7},
+		{"base value written after the removal", []SimulatedBlock{replaced, removal.run(sstore(1, 1)), removal.read(1)}, 1},
+		{"zero written after the removal", []SimulatedBlock{replaced, removal.run(sstore(1, 0)), removal.read(1)}, 0},
+		{"removed twice", []SimulatedBlock{replaced, removal.run(sstore(2, 7)), removal.deleted(), removal.read(2)}, 0},
+		{"state override zeroes a base slot", []SimulatedBlock{zeroed, removal.read(1)}, 0},
+		{"base value kept, then removed", []SimulatedBlock{kept, removal.deleted(), removal.read(1)}, 0},
+		{"changed, deleted, then written", []SimulatedBlock{removal.run(sstore(1, 5)), removal.deleted(), removal.run(sstore(2, 7)), removal.read(2)}, 7},
+		{"written after a deletion", []SimulatedBlock{removal.deleted(), removal.run(sstore(6, 5)), removal.read(6)}, 5},
+		{"deleted, written, created over", []SimulatedBlock{removal.deleted(), removal.run(sstore(8, 4)), createdOver, removal.read(8)}, 0},
+		{"written in two blocks after a deletion", []SimulatedBlock{removal.deleted(), removal.run(sstore(2, 7)), removal.run(sstore(3, 9)), removal.read(2)}, 7},
+		{"replaced with a value, then written", []SimulatedBlock{replacedWithSlot2, removal.run(sstore(3, 9)), removal.read(2)}, 7},
 	}
 	storage := map[common.Hash]common.Hash{{31: 1}: {31: 1}, {31: 2}: {31: 2}, {31: 3}: {31: 3}, {31: 6}: {31: 6}, {31: 8}: {31: 8}}
 	results := runSimulateV1AcrossCommitments(t, func(v3, history bool) map[string]SimulationResult {
@@ -361,7 +388,7 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 			for _, history := range []bool{false, true} {
 				name := fmt.Sprintf("%s/%s/commitment_history_%t", sc.name, base.name, history)
 				t.Run(name, func(t *testing.T) {
-					requireMatchingSimulateV1Results(t, results[false][name], results[true][name], sc.blocks, sc.want)
+					requireMatchingSimulateV1Results(t, results[false][name], results[true][name], len(sc.blocks), sc.want)
 				})
 			}
 		}
@@ -373,32 +400,7 @@ func TestSimulateV1RemovalOnAHistoricalBaseWithoutHeadStorage(t *testing.T) {
 	require.NoError(t, err)
 	bank := crypto.PubkeyToAddress(bankKey.PublicKey)
 	contract := types.CreateAddress(testAddr, 0)
-	zero := hexutil.Uint64(0)
-	empty := hexutil.Bytes{}
-	noBalance := hexutil.U256{}
-	noBalancePtr := &noBalance
-	gas := hexutil.Uint64(100_000)
-	code := func(code ...byte) *hexutil.Bytes { c := hexutil.Bytes(code); return &c }
-	read := func(slot byte) SimulatedBlock {
-		return SimulatedBlock{
-			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {
-				Code: code(byte(vm.PUSH1), slot, byte(vm.SLOAD), byte(vm.PUSH1), 0, byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN)),
-			}},
-			Calls: []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
-		}
-	}
-	deleted := func() SimulatedBlock {
-		return SimulatedBlock{
-			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Nonce: &zero, Code: &empty, Balance: &noBalancePtr}},
-			Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
-		}
-	}
-	written := func() SimulatedBlock {
-		return SimulatedBlock{
-			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: code(byte(vm.PUSH1), 7, byte(vm.PUSH1), 2, byte(vm.SSTORE), byte(vm.STOP))}},
-			Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
-		}
-	}
+	removal := simulateV1StorageRemoval{from: bank, contract: contract}
 	type scenario struct {
 		name   string
 		blocks []SimulatedBlock
@@ -406,8 +408,8 @@ func TestSimulateV1RemovalOnAHistoricalBaseWithoutHeadStorage(t *testing.T) {
 	}
 	scenarios := func() []scenario {
 		return []scenario{
-			{"deleted", []SimulatedBlock{deleted(), read(1)}, 0},
-			{"written after a deletion", []SimulatedBlock{deleted(), written(), read(2)}, 7},
+			{"deleted", []SimulatedBlock{removal.deleted(), removal.read(1)}, 0},
+			{"written after a deletion", []SimulatedBlock{removal.deleted(), removal.written(), removal.read(2)}, 7},
 		}
 	}
 	clearSlots := []byte{byte(vm.PUSH1), 0, byte(vm.PUSH1), 1, byte(vm.SSTORE), byte(vm.PUSH1), 0, byte(vm.PUSH1), 2, byte(vm.SSTORE), byte(vm.STOP)}
@@ -427,7 +429,7 @@ func TestSimulateV1RemovalOnAHistoricalBaseWithoutHeadStorage(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, m.InsertChain(chainPack))
 		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-		head, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{read(1)}}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+		head, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{removal.read(1)}}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
 		require.NoError(t, err)
 		require.Equal(t, common.Hash{}.Hex(), head[0].Calls[0].ReturnData, "the head block clears the storage")
 		results := map[string]SimulationResult{}
@@ -443,7 +445,7 @@ func TestSimulateV1RemovalOnAHistoricalBaseWithoutHeadStorage(t *testing.T) {
 		for _, history := range []bool{false, true} {
 			name := fmt.Sprintf("%s/commitment_history_%t", sc.name, history)
 			t.Run(name, func(t *testing.T) {
-				requireMatchingSimulateV1Results(t, results[false][name], results[true][name], sc.blocks, sc.want)
+				requireMatchingSimulateV1Results(t, results[false][name], results[true][name], len(sc.blocks), sc.want)
 			})
 		}
 	}
