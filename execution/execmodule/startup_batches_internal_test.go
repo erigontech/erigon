@@ -295,3 +295,16 @@ func TestStartupBatchWriterStopCancelsPrune(t *testing.T) {
 		require.FailNow(t, "stop waits for prune to finish")
 	}
 }
+
+func TestStartupBatchWriterKeepsBackgroundWorkRunning(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	var pruneCtxErr func() error
+	w := startBatchWriter(t.Context(), db, func(ctx context.Context, _ kv.RwTx) error {
+		pruneCtxErr = ctx.Err
+		return nil
+	})
+	defer w.stop()
+	w.commit(func(tx kv.TemporalRwTx) error { return tx.Commit() }, false)
+	require.NoError(t, w.wait())
+	require.NoError(t, pruneCtxErr(), "block retirement started by the prune runs on its context")
+}
