@@ -82,6 +82,7 @@ type API struct {
 	sequencer     atomic.Pointer[sequencer.Sequencer]
 	witnesses     atomic.Pointer[witness.Store]
 	announcements atomic.Pointer[announce.Store]
+	events        atomic.Pointer[Events]
 }
 
 // NewAPI returns an API with no follower attached.
@@ -99,6 +100,9 @@ func (a *API) AttachWitnesses(s *witness.Store) { a.witnesses.Store(s) }
 // AttachAnnouncements makes the API serve the announcements of s.
 func (a *API) AttachAnnouncements(s *announce.Store) { a.announcements.Store(s) }
 
+// AttachEvents makes the API stream the events of e.
+func (a *API) AttachEvents(e *Events) { a.events.Store(e) }
+
 // served declares the methods of the namespace; the setters above stay off
 // the wire.
 type served interface {
@@ -108,6 +112,7 @@ type served interface {
 	ExecutionWitnessByNumber(context.Context, hexutil.Uint64) (json.RawMessage, error)
 	GetUnsafeBlockAnnouncement(context.Context, hexutil.Uint64) (*hexutil.Bytes, error)
 	DecodeBatch(context.Context, hexutil.Bytes) (*Batch, error)
+	Events(context.Context, *EventsOptions) (*erigonrpc.Subscription, error)
 }
 
 // API returns the RPC registration of a.
@@ -310,4 +315,14 @@ func (a *API) GetUnsafeBlockAnnouncement(ctx context.Context, number hexutil.Uin
 // posts.
 func (a *API) DecodeBatch(_ context.Context, input hexutil.Bytes) (*Batch, error) {
 	return DecodeBatch(input)
+}
+
+// Events is eez_subscribe("events"): the node's eez.* events, from the one
+// after options.after on, as options filters them.
+func (a *API) Events(ctx context.Context, options *EventsOptions) (*erigonrpc.Subscription, error) {
+	e := a.events.Load()
+	if e == nil {
+		return nil, ErrNoEvents
+	}
+	return e.subscribe(ctx, options)
 }

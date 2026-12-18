@@ -209,7 +209,12 @@
           "$ref": "#/components/schemas/EventNotification"
         }
       },
-      "x-planned": true
+      "errors": [
+        {
+          "code": -32000,
+          "message": "no EEZ event stream in this node"
+        }
+      ]
     },
     {
       "name": "eez_unsubscribe",
@@ -228,8 +233,7 @@
         "schema": {
           "type": "boolean"
         }
-      },
-      "x-planned": true
+      }
     }
   ],
   "components": {
@@ -1906,7 +1910,7 @@
       },
       "StreamOpened": {
         "type": "object",
-        "description": "First notification of every subscription, whatever its filter. Its seq is that of the event before the first one delivered, so resuming after it loses nothing.",
+        "description": "First notification of every subscription whatever its filter, and again when the subscriber fell behind the events the node keeps. Its seq is that of the event before the next one delivered, so resuming after it loses nothing more.",
         "properties": {
           "stream": {
             "type": "string",
@@ -1922,7 +1926,7 @@
           },
           "resumed": {
             "type": "boolean",
-            "description": "Whether delivery continues right after options.after. False with options.after set: events were lost."
+            "description": "Whether delivery continues right after options.after. False with options.after set, or mid-stream: events were lost."
           },
           "version": {
             "type": "string",

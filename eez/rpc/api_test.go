@@ -401,7 +401,7 @@ func TestSettersNotServed(t *testing.T) {
 func TestServedMethods(t *testing.T) {
 	iface := eezrpc.NewAPI().API().Iface
 	require.NotNil(t, iface)
-	setters := []string{"API", "Attach", "AttachAnnouncements", "AttachSequencer", "AttachWitnesses"}
+	setters := []string{"API", "Attach", "AttachAnnouncements", "AttachEvents", "AttachSequencer", "AttachWitnesses"}
 	for m := range reflect.TypeFor[*eezrpc.API]().Methods() {
 		_, served := iface.MethodByName(m.Name)
 		require.Equal(t, !slices.Contains(setters, m.Name), served, m.Name)

@@ -112,6 +112,7 @@ func runErigon(ctx context.Context, cliCtx *cli.Command) (err error) {
 	var l2EthCfg *ethconfig.Config
 	if eezCfg != nil {
 		eezAPI = eezrpc.NewAPI()
+		eezAPI.AttachEvents(eezrpc.TapEvents(log.Root()))
 	}
 	if standalone {
 		ethCfg.ExtraAPIs = append(ethCfg.ExtraAPIs, eezAPI.API())
