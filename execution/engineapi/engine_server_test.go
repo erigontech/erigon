@@ -113,6 +113,89 @@ func TestEngineRejectsMissingRequiredObjects(t *testing.T) {
 	}
 }
 
+func TestNewPayloadRequiredFields(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		method string
+		cfg    *chain.Config
+	}{
+		{"engine_newPayloadV1", preShanghaiChainConfig()},
+		{"engine_newPayloadV2", preShanghaiChainConfig()},
+		{"engine_newPayloadV2", preCancunChainConfig()},
+		{"engine_newPayloadV3", prePragueChainConfig()},
+		{"engine_newPayloadV4", preAmsterdamChainConfig()},
+		{"engine_newPayloadV5", allForksChainConfig()},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			header := makeParentHeader(1)
+			var withdrawals types.Withdrawals
+			var bal *types.BlockAccessListSidecar
+			args := []any{nil}
+			if tc.cfg.IsShanghai(header.Time) {
+				withdrawals = types.Withdrawals{{Index: 0, Validator: 1, Address: common.Address{1}, Amount: 1}}
+			}
+			if tc.cfg.IsCancun(header.Time) {
+				header.BlobGasUsed = new(uint64)
+				header.ExcessBlobGas = new(uint64)
+				header.ParentBeaconBlockRoot = new(common.Hash)
+				args = append(args, []common.Hash{}, header.ParentBeaconBlockRoot)
+			}
+			if tc.cfg.IsPrague(header.Time) {
+				header.RequestsHash = types.FlatRequests{}.Hash()
+				args = append(args, []hexutil.Bytes{})
+			}
+			if tc.cfg.IsAmsterdam(header.Time) {
+				header.SlotNumber = new(uint64)
+				bal = types.NewBlockAccessListSidecar(types.BlockAccessList{})
+				hash, err := bal.Hash()
+				require.NoError(t, err)
+				header.BlockAccessListHash = &hash
+			}
+			block := types.NewBlock(header, nil, nil, nil, withdrawals, bal)
+			payload, err := engine_types.ExecutionPayloadFromBlock(block)
+			require.NoError(t, err)
+			srv := newBlobValidationTestServer(t, tc.cfg, &stubExecutionModule{
+				getHeaderFunc:   getHeaderReturning(block.Hash(), block.Header()),
+				isValidatedFunc: func(hash common.Hash) bool { return hash == block.Hash() },
+			})
+			client := newEngineInProcClient(t, srv)
+			data, err := json.Marshal(payload)
+			require.NoError(t, err)
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal(data, &fields))
+			args[0] = fields
+			var status engine_types.PayloadStatus
+			require.NoError(t, client.CallContext(t.Context(), &status, tc.method, args...))
+			require.Equal(t, engine_types.ValidStatus, status.Status)
+
+			requireInvalidParams := func(t *testing.T) {
+				var result engine_types.PayloadStatus
+				err := client.CallContext(t.Context(), &result, tc.method, args...)
+				var rpcErr rpc.Error
+				require.ErrorAs(t, err, &rpcErr, "payload status %s", result.Status)
+				require.Equal(t, -32602, rpcErr.ErrorCode())
+			}
+			checkFields := func(prefix string, object map[string]any) {
+				for key, value := range object {
+					if value == nil {
+						continue
+					}
+					delete(object, key)
+					t.Run(prefix+key+"/missing", requireInvalidParams)
+					object[key] = nil
+					t.Run(prefix+key+"/null", requireInvalidParams)
+					object[key] = value
+				}
+			}
+			checkFields("", fields)
+			if withdrawals != nil {
+				checkFields("withdrawals[0].", fields["withdrawals"].([]any)[0].(map[string]any))
+			}
+		})
+	}
+}
+
 func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
 	reads := make([]uint64, 100_000)
 	for i := range reads {

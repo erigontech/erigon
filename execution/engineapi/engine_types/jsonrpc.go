@@ -55,6 +55,62 @@ type ExecutionPayload struct {
 	SSZVersion      clparams.StateVersion `json:"-"`
 }
 
+func (p *ExecutionPayload) UnmarshalRPCArgument(input []byte) error {
+	type withdrawal struct {
+		Index     *hexutil.Uint64 `json:"index"`
+		Validator *hexutil.Uint64 `json:"validatorIndex"`
+		Address   *common.Address `json:"address"`
+		Amount    *hexutil.Uint64 `json:"amount"`
+	}
+	var dec struct {
+		ExecutionPayload
+		ParentHash   *common.Hash    `json:"parentHash"`
+		FeeRecipient *common.Address `json:"feeRecipient"`
+		StateRoot    *common.Hash    `json:"stateRoot"`
+		ReceiptsRoot *common.Hash    `json:"receiptsRoot"`
+		PrevRandao   *common.Hash    `json:"prevRandao"`
+		BlockNumber  *hexutil.Uint64 `json:"blockNumber"`
+		GasLimit     *hexutil.Uint64 `json:"gasLimit"`
+		GasUsed      *hexutil.Uint64 `json:"gasUsed"`
+		Timestamp    *hexutil.Uint64 `json:"timestamp"`
+		BlockHash    *common.Hash    `json:"blockHash"`
+		Withdrawals  []*withdrawal   `json:"withdrawals"`
+	}
+	if err := json.Unmarshal(input, &dec); err != nil {
+		return err
+	}
+	if dec.ParentHash == nil || dec.FeeRecipient == nil || dec.StateRoot == nil || dec.ReceiptsRoot == nil ||
+		dec.LogsBloom == nil || dec.PrevRandao == nil || dec.BlockNumber == nil || dec.GasLimit == nil ||
+		dec.GasUsed == nil || dec.Timestamp == nil || dec.ExtraData == nil || dec.BaseFeePerGas == nil ||
+		dec.BlockHash == nil || dec.Transactions == nil {
+		return errors.New("missing required execution payload field")
+	}
+	*p = dec.ExecutionPayload
+	p.ParentHash = *dec.ParentHash
+	p.FeeRecipient = *dec.FeeRecipient
+	p.StateRoot = *dec.StateRoot
+	p.ReceiptsRoot = *dec.ReceiptsRoot
+	p.PrevRandao = *dec.PrevRandao
+	p.BlockNumber = *dec.BlockNumber
+	p.GasLimit = *dec.GasLimit
+	p.GasUsed = *dec.GasUsed
+	p.Timestamp = *dec.Timestamp
+	p.BlockHash = *dec.BlockHash
+	if dec.Withdrawals != nil {
+		p.Withdrawals = make([]*types.Withdrawal, len(dec.Withdrawals))
+		for i, w := range dec.Withdrawals {
+			if w == nil {
+				return fmt.Errorf("null withdrawal at index %d", i)
+			}
+			if w.Index == nil || w.Validator == nil || w.Address == nil || w.Amount == nil {
+				return fmt.Errorf("missing required field in withdrawal at index %d", i)
+			}
+			p.Withdrawals[i] = &types.Withdrawal{Index: *w.Index, Validator: *w.Validator, Address: *w.Address, Amount: *w.Amount}
+		}
+	}
+	return nil
+}
+
 // ForkChoiceState is the head/safe/finalized triple of engine_forkchoiceUpdated.
 type ForkChoiceState struct {
 	HeadHash           common.Hash `json:"headBlockHash"`
