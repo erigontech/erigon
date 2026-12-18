@@ -551,7 +551,9 @@ scenario_test() {
     local last_head=$pre_head stagnation_polls=0
     local STAGNATION_POLL_LIMIT="${STAGNATION_POLL_LIMIT:-6}"
     local last_log_progress=0
-    local soft_wedge_errors=0
+    # Counted per poll, not from the start of the recovery: the gate must ask
+    # whether the signal is still being emitted, not whether it ever was.
+    local soft_wedge_errors=0 wedge_offset=$log_offset
     # The consensus client refetches the unwound gap before the EL can
     # execute any of it, at a rate set by how many CL peers will serve
     # history — 4 blk/s some nights, 68 blk/s others. That is not part of
@@ -679,20 +681,25 @@ scenario_test() {
             # behind, so the CL keeps offering the live tip and the EL
             # keeps answering that it has no total difficulty for a
             # parent it has never executed. That spam accompanies a
-            # healthy recovery, so it only means a spin when the
-            # recovery itself has also stopped advancing.
-            soft_wedge_errors=$(tail -c +"$((log_offset + 1))" "$LOG" 2>/dev/null \
-                | grep -cE "$SOFT_WEDGE_PATTERNS")
+            # healthy recovery, so it means a spin only while it is
+            # still being emitted and the recovery has also stopped
+            # advancing. Both halves are needed: the refetch counter
+            # stops when its phase succeeds, so "not advancing" alone
+            # is what a completed phase looks like.
+            local wedge_now
+            wedge_now=$(stat -c %s "$LOG" 2>/dev/null || echo "$wedge_offset")
+            soft_wedge_errors=$(liveness_wedge_lines_since "$LOG" "$wedge_offset" "$SOFT_WEDGE_PATTERNS")
+            wedge_offset=$wedge_now
             if [[ ${soft_wedge_errors:-0} -gt 0 && $recovery_advancing -eq 0 ]]; then
                 soft_wedge_polls=$((soft_wedge_polls + 1))
                 if [[ $soft_wedge_polls -ge $SOFT_WEDGE_POLL_LIMIT ]]; then
-                    echo "  SOFT-WEDGE: ${soft_wedge_errors} wedge-signal line(s), and neither the gap refetch nor the head moved for $((SOFT_WEDGE_POLL_LIMIT * 30))s (cl_dl=${dl_last} head=${post_head}) — declaring stuck"
+                    echo "  SOFT-WEDGE: ${soft_wedge_errors} new wedge-signal line(s) per poll, and neither the gap refetch nor the head moved for $((SOFT_WEDGE_POLL_LIMIT * 30))s (cl_dl=${dl_last} head=${post_head}) — declaring stuck"
                     break
                 fi
-                echo "  soft-wedge watch ${soft_wedge_polls}/${SOFT_WEDGE_POLL_LIMIT}: ${soft_wedge_errors} forbidden line(s), cl_dl=${dl_last}"
+                echo "  soft-wedge watch ${soft_wedge_polls}/${SOFT_WEDGE_POLL_LIMIT}: ${soft_wedge_errors} new forbidden line(s), cl_dl=${dl_last}"
             elif [[ ${soft_wedge_errors:-0} -gt 0 ]]; then
                 soft_wedge_polls=0
-                echo "  tolerating ${soft_wedge_errors} wedge-signal line(s): recovery advancing (cl_dl=${dl_last} head=${post_head})"
+                echo "  tolerating ${soft_wedge_errors} new wedge-signal line(s): recovery advancing (cl_dl=${dl_last} head=${post_head})"
             else
                 soft_wedge_polls=0
             fi

@@ -77,6 +77,19 @@ liveness_recovery_advancing 140 140 5200 5200 && check stalled advancing "neithe
 liveness_recovery_advancing "" "" 5000 5200 && echo ok >/dev/null || check advancing stalled "a head that advances counts with no refetch counter yet"
 liveness_recovery_advancing 140 100 5000 5000 && check stalled advancing "a refetch counter that falls back is not progress"
 
+# A wedge signal only means a spin while it is still being emitted. Counted from
+# the start of the recovery it latches on a transient and never clears, so a
+# healthy node reads as wedged for the rest of the recovery.
+wedge_log=$(mktemp)
+printf 'no total difficulty for parent\nsomething benign\n' > "$wedge_log"
+check 1 "$(liveness_wedge_lines_since "$wedge_log" 0 'no total difficulty')" "a wedge line past the offset counts"
+latched_offset=$(stat -c %s "$wedge_log")
+printf 'still working, nothing forbidden\n' >> "$wedge_log"
+check 0 "$(liveness_wedge_lines_since "$wedge_log" "$latched_offset" 'no total difficulty')" "a signal that stopped being emitted counts zero"
+printf 'no total difficulty for parent\n' >> "$wedge_log"
+check 1 "$(liveness_wedge_lines_since "$wedge_log" "$latched_offset" 'no total difficulty')" "a signal still being emitted keeps counting"
+rm -f "$wedge_log"
+
 if [[ $fails -gt 0 ]]; then
     echo "$fails failure(s)"
     exit 1

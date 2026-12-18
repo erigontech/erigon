@@ -73,3 +73,13 @@ liveness_recovery_advancing() {
     fi
     [[ "$cur_head" -gt "$prev_head" ]]
 }
+
+# Counts wedge-signal lines written past <offset>, so the caller advances the
+# offset every poll and asks whether the signal is still being emitted. A count
+# taken from the start of the recovery cannot answer that: the spam a healthy
+# deep recovery emits early then latches the gate for the rest of the run.
+# Args: log offset patterns.
+liveness_wedge_lines_since() {
+    local log="$1" offset="$2" patterns="$3"
+    tail -c +"$((offset + 1))" "$log" 2>/dev/null | grep -cE "$patterns" || true
+}
