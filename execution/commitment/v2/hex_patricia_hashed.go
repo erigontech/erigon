@@ -781,25 +781,23 @@ func (cell *cell) accountForHashing(buffer []byte, storageRootHash common.Hash) 
 	return pos
 }
 
-func encodeLeafPrefix(buf []byte, compactLen, valueLen int) (prefixLen, embeddedLen int) {
-	// Compute the total length of binary representation
-	payloadLen := compactLen + valueLen
+func leafKeyLengths(compactLen int) (prefixLen, keyLen int) {
 	if compactLen > 1 {
-		payloadLen++
+		return 1, compactLen
 	}
-	prefixLen = rlp.EncodeListPrefixToBuf(payloadLen, buf)
-	if payloadLen+prefixLen < length.Hash {
-		return prefixLen, payloadLen + prefixLen
-	}
-	return prefixLen, 0
+	return 0, 1
 }
 
 func completeLeafHash[V rlp.RlpSerializable](hph *HexPatriciaHashed, buf []byte, compactLen int, key []byte, compact0 byte, ni int, val V, singleton bool) ([]byte, error) {
+	// Compute the total length of binary representation
+	keyPrefixLen, keyBytes := leafKeyLengths(compactLen)
+	totalLen := keyPrefixLen + keyBytes + val.DoubleRLPLen()
 	// The header (list prefix, key prefix, compact key) is assembled into one scratch
 	// buffer: passing per-write stack arrays to the io.Writer interface heap-allocates them.
 	header := hph.leafRlpBuf[:]
-	n, embeddedLen := encodeLeafPrefix(header, compactLen, val.DoubleRLPLen())
-	if compactLen > 1 {
+	pl := rlp.EncodeListPrefixToBuf(totalLen, header)
+	n := pl
+	if keyPrefixLen > 0 {
 		header[n] = 0x80 + byte(compactLen)
 		n++
 	}
@@ -811,7 +809,7 @@ func completeLeafHash[V rlp.RlpSerializable](hph *HexPatriciaHashed, buf []byte,
 		ni += 2
 	}
 
-	canEmbed := !singleton && embeddedLen > 0
+	canEmbed := !singleton && totalLen+pl < length.Hash
 	var writer io.Writer
 	if canEmbed {
 		hph.auxBuffer.Reset()
@@ -956,10 +954,11 @@ func (hph *HexPatriciaHashed) computeCellHashLen(cell *cell, depth int16) int16 
 
 		keyLen := 128 - depth + 1 // Length of hex key with terminator character
 		compactLen := (keyLen-1)/2 + 1
+		keyPrefixLen, keyBytes := leafKeyLengths(int(compactLen))
 		val := rlp.RlpSerializableBytes(cell.Storage[:cell.StorageLen])
-		_, embeddedLen := encodeLeafPrefix(hph.leafRlpBuf[:], int(compactLen), val.DoubleRLPLen())
-		if embeddedLen > 0 {
-			return int16(embeddedLen)
+		encodedLen := rlp.ListLen(keyPrefixLen + keyBytes + val.DoubleRLPLen())
+		if encodedLen < length.Hash {
+			return int16(encodedLen)
 		}
 	}
 	return length.Hash + 1
