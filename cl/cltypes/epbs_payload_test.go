@@ -200,6 +200,8 @@ func TestExecutionPayloadEnvelopeValidationSeparatesProtocolAndPersistenceBounds
 	progressiveTransactions := validTestExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)
 	progressiveTransactions.Message.Payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}, {2}})
 	require.NoError(t, progressiveTransactions.ValidateForConfig(&cfg))
+	require.Error(t, progressiveTransactions.ValidateForPersistence(&cfg))
+	progressiveTransactions.Message.Payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}})
 	require.NoError(t, progressiveTransactions.ValidateForPersistence(&cfg))
 
 	for _, test := range []struct {
@@ -231,7 +233,7 @@ func TestExecutionPayloadEnvelopeValidateForPersistenceRejectsOversizedEncoding(
 	require.ErrorContains(t, err, "exceeds max")
 }
 
-func TestExecutionPayloadEnvelopeValidateForPersistenceAllowsProgressiveListsPastConfiguredLimit(t *testing.T) {
+func TestExecutionPayloadEnvelopeValidateForPersistenceRejectsProgressiveListsPastConfiguredLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxWithdrawalRequestsPerPayload = 1
 	cfg.MaxConsolidationRequestsPerPayload = 1
@@ -263,7 +265,7 @@ func TestExecutionPayloadEnvelopeValidateForPersistenceAllowsProgressiveListsPas
 			envelope := validTestExecutionPayloadEnvelope(&cfg)
 			test.mutate(envelope)
 
-			require.NoError(t, envelope.ValidateForPersistence(&cfg))
+			require.Error(t, envelope.ValidateForPersistence(&cfg))
 		})
 	}
 }
@@ -371,7 +373,7 @@ func TestBuilderPendingPaymentCloneCopiesFields(t *testing.T) {
 func TestExecutionPayloadBidDecodePreservesProgressiveLimit(t *testing.T) {
 	encoded := encodedExecutionPayloadBidWithCommitments(t, 17)
 	target := &ExecutionPayloadBid{
-		BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](1, 48),
+		BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](2, 48),
 	}
 
 	require.ErrorIs(t, target.DecodeSSZ(encoded, 0), ssz.ErrTooBigList)
@@ -437,7 +439,7 @@ func TestExecutionPayloadBidJSONPreservesPreseededProgressiveLimit(t *testing.T)
 	input, err := json.Marshal(executionPayloadBidWithCommitments(2))
 	require.NoError(t, err)
 	target := &ExecutionPayloadBid{
-		BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](1, 48),
+		BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](2, 48),
 	}
 	require.NoError(t, json.Unmarshal(input, target))
 

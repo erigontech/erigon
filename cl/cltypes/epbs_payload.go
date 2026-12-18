@@ -391,7 +391,7 @@ func (e *ExecutionPayloadBid) DecodeSSZStrict(buf []byte, version int) error {
 }
 
 func (e *ExecutionPayloadBid) decodeSSZ(buf []byte, version int, strict bool) error {
-	e.BlobKzgCommitments.EnsureStaticProgressive(maxBlobCommitmentsForConfig(clparams.GetBeaconConfig()), 48)
+	e.BlobKzgCommitments.EnsureStaticProgressive(MaxBlobCommitmentsForConfig(clparams.GetBeaconConfig()), 48)
 	schema := []any{
 		e.ParentBlockHash[:],
 		e.ParentBlockRoot[:],
@@ -414,7 +414,7 @@ func (e *ExecutionPayloadBid) decodeSSZ(buf []byte, version int, strict bool) er
 
 func (e *ExecutionPayloadBid) Clone() clonable.Clonable {
 	commitments := e.BlobKzgCommitments.Clone().(*solid.ListSSZ[*KZGCommitment])
-	commitments.EnsureStaticProgressive(maxBlobCommitmentsForConfig(clparams.GetBeaconConfig()), 48)
+	commitments.EnsureStaticProgressive(MaxBlobCommitmentsForConfig(clparams.GetBeaconConfig()), 48)
 	return &ExecutionPayloadBid{
 		BlobKzgCommitments: *commitments,
 	}
@@ -429,7 +429,7 @@ func (e *ExecutionPayloadBid) UnmarshalJSON(data []byte) error {
 	if !ok || bytes.Equal(bytes.TrimSpace(commitments), []byte("null")) {
 		return errors.New("execution payload bid contains null blob KZG commitments")
 	}
-	e.BlobKzgCommitments.EnsureStaticProgressive(maxBlobCommitmentsForConfig(clparams.GetBeaconConfig()), 48)
+	e.BlobKzgCommitments.EnsureStaticProgressive(MaxBlobCommitmentsForConfig(clparams.GetBeaconConfig()), 48)
 	type executionPayloadBid ExecutionPayloadBid
 	if err := json.Unmarshal(data, (*executionPayloadBid)(e)); err != nil {
 		return err
@@ -488,7 +488,7 @@ func (s *SignedExecutionPayloadBid) DecodeSSZStrict(buf []byte, version int) err
 func (s *SignedExecutionPayloadBid) decodeSSZ(buf []byte, version int, strict bool) error {
 	if s.Message == nil {
 		s.Message = &ExecutionPayloadBid{
-			BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](maxBlobCommitmentsForConfig(clparams.GetBeaconConfig()), 48),
+			BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](MaxBlobCommitmentsForConfig(clparams.GetBeaconConfig()), 48),
 		}
 	}
 	if strict {
@@ -832,7 +832,7 @@ func (s *SignedExecutionPayloadEnvelope) ValidateForPersistence(cfg *clparams.Be
 	payload := s.Message.Payload
 	var transactionsErr error
 	if payload.Version() >= clparams.GloasVersion {
-		transactionsErr = payload.Transactions.ValidateProgressiveBounds()
+		transactionsErr = payload.Transactions.ValidateProgressiveBounds(cfg.MaxTransactionsPerPayload)
 	} else {
 		transactionsErr = payload.Transactions.ValidateBounds(cfg.MaxTransactionsPerPayload, cfg.MaxBytesPerTransaction)
 	}

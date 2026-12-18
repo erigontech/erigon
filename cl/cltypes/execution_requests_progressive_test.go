@@ -17,6 +17,7 @@
 package cltypes_test
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -24,12 +25,12 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/common/ssz"
 )
 
-// Gloas carries the execution requests as progressive lists, which are
-// semantically unbounded, so a payload holding more than the Electra
-// per-payload maximum must still decode.
-func TestExecutionRequestsGloasDecodesAboveElectraMaxima(t *testing.T) {
+// Gloas deposit requests are unbounded, so a payload may hold more than the
+// Electra per-payload maximum. The other request lists keep their limits.
+func TestExecutionRequestsGloasLimits(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 
 	for _, tc := range []struct {
@@ -37,12 +38,15 @@ func TestExecutionRequestsGloasDecodesAboveElectraMaxima(t *testing.T) {
 		count uint64
 		fill  func(*cltypes.ExecutionRequests, int)
 		got   func(*cltypes.ExecutionRequests) int
+		// unbounded lists have no spec limit, only a decoder resource guard.
+		unbounded bool
 	}{
 		{
-			name:  "deposits",
-			count: cfg.MaxDepositRequestsPerPayload,
-			fill:  func(e *cltypes.ExecutionRequests, n int) { appendN(n, e.Deposits, &solid.DepositRequest{}) },
-			got:   func(e *cltypes.ExecutionRequests) int { return e.Deposits.Len() },
+			name:      "deposits",
+			unbounded: true,
+			count:     cfg.MaxDepositRequestsPerPayload,
+			fill:      func(e *cltypes.ExecutionRequests, n int) { appendN(n, e.Deposits, &solid.DepositRequest{}) },
+			got:       func(e *cltypes.ExecutionRequests) int { return e.Deposits.Len() },
 		},
 		{
 			name:  "withdrawals",
@@ -72,16 +76,22 @@ func TestExecutionRequestsGloasDecodesAboveElectraMaxima(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// The old guard was progressiveDecodeLimit(count), which doubles the
-			// configured limit but floors at 16. Exceed whichever applies.
-			want := max(int(tc.count)*2, 16) + 1
+			want := int(tc.count) + 1
+			if tc.unbounded {
+				want = int(tc.count)*2 + 1
+			}
 			requests := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion)
 			tc.fill(requests, want)
 			encoded, err := requests.EncodeSSZ(nil)
 			require.NoError(t, err)
 
 			decoded := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion)
-			require.NoError(t, decoded.DecodeSSZ(encoded, int(clparams.GloasVersion)))
+			err = decoded.DecodeSSZ(encoded, int(clparams.GloasVersion))
+			if !tc.unbounded {
+				require.ErrorIs(t, err, ssz.ErrTooBigList)
+				return
+			}
+			require.NoError(t, err)
 			require.Equal(t, want, tc.got(decoded))
 		})
 	}
@@ -141,4 +151,18 @@ func TestExecutionRequestsGloasJSONKeepsProgressiveLimits(t *testing.T) {
 
 	require.NoError(t, fromJSON.DecodeSSZ(encoded, int(clparams.GloasVersion)))
 	require.Equal(t, want, fromJSON.Deposits.Len())
+}
+
+func TestGloasJSONDecodeWithUint64MaxLimits(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxWithdrawalRequestsPerPayload = math.MaxUint64
+	cfg.MaxConsolidationRequestsPerPayload = math.MaxUint64
+	cfg.MaxBuilderDepositRequestsPerPayload = math.MaxUint64
+	cfg.MaxBuilderExitRequestsPerPayload = math.MaxUint64
+
+	requests := cltypes.NewExecutionRequestsWithVersion(&cfg, clparams.GloasVersion)
+	require.NotPanics(t, func() {
+		require.NoError(t, requests.UnmarshalJSON([]byte(`{"builder_exits":[],"withdrawals":[]}`)))
+	})
+	require.Zero(t, requests.BuilderExits.Len())
 }

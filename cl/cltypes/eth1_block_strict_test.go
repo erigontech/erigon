@@ -70,7 +70,7 @@ func TestEth1BlockTransactionLimitsChangeAtGloas(t *testing.T) {
 		wantError bool
 	}{
 		{version: clparams.DenebVersion, wantError: true},
-		{version: clparams.GloasVersion},
+		{version: clparams.GloasVersion, wantError: true},
 	} {
 		t.Run(test.version.String(), func(t *testing.T) {
 			block := NewEth1Block(test.version, &clparams.MainnetBeaconConfig)
@@ -90,4 +90,19 @@ func TestEth1BlockTransactionLimitsChangeAtGloas(t *testing.T) {
 			require.Len(t, decoded.Transactions.UnderlyngReference(), 2)
 		})
 	}
+}
+
+func TestEth1BlockGloasTransactionsAtConfiguredLimit(t *testing.T) {
+	decoderCfg := clparams.MainnetBeaconConfig
+	decoderCfg.MaxTransactionsPerPayload = 2
+	block := NewEth1Block(clparams.GloasVersion, &clparams.MainnetBeaconConfig)
+	block.Extra = solid.NewExtraData()
+	block.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}, {2}})
+	block.Withdrawals = solid.NewStaticListSSZ[*Withdrawal](int(clparams.MainnetBeaconConfig.MaxWithdrawalsPerPayload), 44)
+	encoded, err := block.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	decoded := NewEth1Block(clparams.GloasVersion, &decoderCfg)
+	require.NoError(t, decoded.DecodeSSZStrict(encoded, int(clparams.GloasVersion)))
+	require.Len(t, decoded.Transactions.UnderlyngReference(), 2)
 }

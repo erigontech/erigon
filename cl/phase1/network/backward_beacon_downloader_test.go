@@ -3221,7 +3221,7 @@ func TestEnvelopeHTTPFallbackRejectsConfiguredRequestLimit(t *testing.T) {
 
 	downloader := &BackwardBeaconDownloader{httpFallbackURL: server.URL, beaconCfg: &cfg}
 	_, err = downloader.fetchSingleEnvelope(context.Background(), block)
-	require.ErrorContains(t, err, "builder deposits")
+	require.ErrorContains(t, err, "list too big")
 
 	received := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{}
 	require.Zero(t, fetchEnvelopesFromBeaconAPI(context.Background(), server.URL, []*cltypes.SignedBeaconBlock{block}, [][32]byte{root}, received, &cfg))
