@@ -458,12 +458,20 @@ func (p *aggregationPoolImpl) GetAggregatationByRootAndCommittee(root common.Has
 		committeeIndex: committeeIndex,
 	}
 	if entry, exist := p.aggregatesInCommittee[key]; exist {
-		return entry.attestation
+		return nonInfiniteOrNil(entry.attestation)
 	}
 	if entry, exist := p.refused[slotCommittee{slot: slot, committee: committeeIndex}][root]; exist {
-		return entry.attestation
+		return nonInfiniteOrNil(entry.attestation)
 	}
 	return nil
+}
+
+// nonInfiniteOrNil hides an aggregate whose signature is the point at infinity: it cannot verify.
+func nonInfiniteOrNil(att *solid.Attestation) *solid.Attestation {
+	if att.Signature == common.Bytes96(bls.InfiniteSignature) {
+		return nil
+	}
+	return att
 }
 
 func (p *aggregationPoolImpl) Aggregates() []*solid.Attestation {
@@ -471,7 +479,9 @@ func (p *aggregationPoolImpl) Aggregates() []*solid.Attestation {
 	defer p.aggregatesLock.RUnlock()
 	aggregates := make([]*solid.Attestation, 0, len(p.aggregatesInCommittee))
 	for _, entry := range p.aggregatesInCommittee {
-		aggregates = append(aggregates, entry.attestation)
+		if att := nonInfiniteOrNil(entry.attestation); att != nil {
+			aggregates = append(aggregates, att)
+		}
 	}
 	return aggregates
 }
