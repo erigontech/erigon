@@ -337,8 +337,7 @@ type VersionMap struct {
 	// so a global txNum maps to the block-relative TxIndex: txNum = baseTxNum + TxIndex + 1.
 	baseTxNum atomic.Uint64
 
-	writeSeq atomic.Uint64
-	stamps   *writeStamps
+	stamps *writeStamps
 
 	// seedViolation records the first authoritative write whose value diverged from the
 	// access list's listed (seeded) value at the same version — execution did not reproduce
@@ -401,12 +400,10 @@ func (vm *VersionMap) RaiseFrontier(v Version) {
 	}
 }
 
+// writeStamps carries the per-tx incarnation frontier (R12): hw[slot] is the highest incarnation
+// flushed for the tx. A floor cell below it was superseded by a later run and reads skip it.
 type writeStamps struct {
-	n        int
-	inflight []atomic.Int32
-	last     []atomic.Uint64
-	// hw is the per-tx incarnation frontier (R12): the highest incarnation flushed for the tx at
-	// this slot. A floor cell below it was superseded by a later run and reads skip it.
+	n  int
 	hw []atomic.Int32
 }
 
@@ -421,77 +418,14 @@ func (st *writeStamps) bumpHW(txIdx int, inc Incarnation) {
 
 func (vm *VersionMap) InitStamps(lastTxIndex int) {
 	n := lastTxIndex + 2
-	vm.stamps = &writeStamps{n: n, inflight: make([]atomic.Int32, n+1), last: make([]atomic.Uint64, n+1), hw: make([]atomic.Int32, n+1)}
-	vm.writeSeq.Store(1)
+	vm.stamps = &writeStamps{n: n, hw: make([]atomic.Int32, n+1)}
 }
-
-func (vm *VersionMap) WriteSeq() uint64 { return vm.writeSeq.Load() }
 
 func (st *writeStamps) slot(txIdx int) int {
 	if txIdx < -1 || txIdx > st.n-2 {
 		panic(fmt.Sprintf("write stamp: txIdx %d outside [-1, %d]", txIdx, st.n-2))
 	}
 	return txIdx + 1
-}
-
-func (vm *VersionMap) mutBegin(txIdx int) {
-	if st := vm.stamps; st != nil {
-		for k := st.slot(txIdx) + 1; k <= st.n; k += k & -k {
-			st.inflight[k].Add(1)
-		}
-	}
-}
-
-func (vm *VersionMap) mutEnd(txIdx int) {
-	st := vm.stamps
-	if st == nil {
-		return
-	}
-	seq := vm.writeSeq.Add(1)
-	slot := st.slot(txIdx)
-	for k := slot + 1; k <= st.n; k += k & -k {
-		for {
-			old := st.last[k].Load()
-			if old >= seq || st.last[k].CompareAndSwap(old, seq) {
-				break
-			}
-		}
-	}
-	for k := slot + 1; k <= st.n; k += k & -k {
-		st.inflight[k].Add(-1)
-	}
-}
-
-// hasLifecycleCells is checked per entry, not per write set: a read of this account is
-// validated against every lifecycle cell in the entry, so promoting any cell of it can
-// turn a verdict Valid -> Invalid even when the promoting tx wrote only storage. On an
-// entry without lifecycle cells a promotion can only move a verdict Invalid -> Valid.
-func hasLifecycleCells(e *AccountEntry) bool {
-	if e.AccountValues.Len() == 0 {
-		return false
-	}
-	found := false
-	e.AccountValues.Scan(func(_ int, v *WriteCell[accountValues]) bool {
-		if v.Value.selfDestruct || v.Value.createContract {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
-}
-
-func (vm *VersionMap) QuietBelow(txIdx int, stamp uint64) bool {
-	st := vm.stamps
-	if st == nil || stamp == 0 {
-		return false
-	}
-	for k := st.slot(txIdx); k > 0; k -= k & -k {
-		if st.inflight[k].Load() != 0 || st.last[k].Load() > stamp {
-			return false
-		}
-	}
-	return true
 }
 
 // lazyMap returns the map behind p, creating it on first use: a VersionMap is built per RPC call and most stay small.
@@ -696,7 +630,6 @@ func (vm *VersionMap) Reset(changes types.BlockAccessList) {
 	vm.sealed.Store(0)
 	vm.sealedArmed.Store(false)
 	vm.baseTxNum.Store(0)
-	vm.writeSeq.Store(0)
 	vm.derivedRemovals = nil
 	vm.stamps = nil
 	vm.seedViolation.Store(nil)
@@ -853,8 +786,6 @@ func seed[T any](cells *cellStore[T], txIdx int) {
 // wrong-type writes are caught at compile time.
 
 func (vm *VersionMap) WriteAccountValues(addr accounts.Address, v Version, value *accounts.Account, complete bool) {
-	vm.mutBegin(v.TxIndex)
-	defer vm.mutEnd(v.TxIndex)
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -878,8 +809,6 @@ func (vm *VersionMap) WriteAccountValues(addr accounts.Address, v Version, value
 // back to the committed base. Used to seed existence for a BAL-created account
 // (whose field cells, not a ValuesPath, are the real record) without a base lookup.
 func (vm *VersionMap) WriteAddressExists(addr accounts.Address, v Version, value *accounts.Account) {
-	vm.mutBegin(v.TxIndex)
-	defer vm.mutEnd(v.TxIndex)
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -892,8 +821,6 @@ func (vm *VersionMap) WriteAddressExists(addr accounts.Address, v Version, value
 }
 
 func (vm *VersionMap) WriteSelfDestruct(addr accounts.Address, v Version, value bool, complete bool) {
-	vm.mutBegin(v.TxIndex)
-	defer vm.mutEnd(v.TxIndex)
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -909,8 +836,6 @@ func (vm *VersionMap) WriteSelfDestruct(addr accounts.Address, v Version, value 
 }
 
 func (vm *VersionMap) WriteBalance(addr accounts.Address, v Version, value uint256.Int, complete bool) {
-	vm.mutBegin(v.TxIndex)
-	defer vm.mutEnd(v.TxIndex)
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -918,8 +843,6 @@ func (vm *VersionMap) WriteBalance(addr accounts.Address, v Version, value uint2
 }
 
 func (vm *VersionMap) WriteNonce(addr accounts.Address, v Version, value uint64, complete bool) {
-	vm.mutBegin(v.TxIndex)
-	defer vm.mutEnd(v.TxIndex)
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -927,8 +850,6 @@ func (vm *VersionMap) WriteNonce(addr accounts.Address, v Version, value uint64,
 }
 
 func (vm *VersionMap) WriteCode(addr accounts.Address, v Version, value accounts.Code, complete bool) {
-	vm.mutBegin(v.TxIndex)
-	defer vm.mutEnd(v.TxIndex)
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -936,8 +857,6 @@ func (vm *VersionMap) WriteCode(addr accounts.Address, v Version, value accounts
 }
 
 func (vm *VersionMap) WriteCodeHash(addr accounts.Address, v Version, value accounts.CodeHash, complete bool) {
-	vm.mutBegin(v.TxIndex)
-	defer vm.mutEnd(v.TxIndex)
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -945,8 +864,6 @@ func (vm *VersionMap) WriteCodeHash(addr accounts.Address, v Version, value acco
 }
 
 func (vm *VersionMap) WriteCodeSize(addr accounts.Address, v Version, value int, complete bool) {
-	vm.mutBegin(v.TxIndex)
-	defer vm.mutEnd(v.TxIndex)
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -954,8 +871,6 @@ func (vm *VersionMap) WriteCodeSize(addr accounts.Address, v Version, value int,
 }
 
 func (vm *VersionMap) WriteCreateContract(addr accounts.Address, v Version, value bool, complete bool) {
-	vm.mutBegin(v.TxIndex)
-	defer vm.mutEnd(v.TxIndex)
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -968,8 +883,6 @@ func (vm *VersionMap) WriteCreateContract(addr accounts.Address, v Version, valu
 }
 
 func (vm *VersionMap) WriteStorage(addr accounts.Address, key accounts.StorageKey, v Version, value uint256.Int, complete bool) {
-	vm.mutBegin(v.TxIndex)
-	defer vm.mutEnd(v.TxIndex)
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -2105,12 +2018,7 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 	// become visible atomically. Cross-account partial visibility is resolved by
 	// commit-time ValidateVersion.
 	seen := make(map[accounts.Address]struct{})
-	wtx, stamped := 0, false
-	defer func() {
-		if stamped {
-			vm.mutEnd(wtx)
-		}
-	}()
+	stamped := false
 	writes.forEachAddr(func(addr accounts.Address) {
 		if _, dup := seen[addr]; dup {
 			return
@@ -2126,10 +2034,8 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 			}
 		}
 		if !stamped && vm.stamps != nil {
-			var inc Incarnation
-			wtx, inc = writes.version()
+			wtx, inc := writes.version()
 			stamped = true
-			vm.mutBegin(wtx)
 			vm.stamps.bumpHW(wtx, inc)
 		}
 		e := vm.entryOrCreate(addr)
@@ -2282,7 +2188,7 @@ func markCell[T any](m *cellMarks, addr accounts.Address, vw *VersionedWrite[T],
 		return
 	}
 	c, e := vw.cell, vw.entry
-	if c == nil || e.destructed.Load() || m.vm.stamps != nil || (m.flag == FlagDone && dbg.AssertEnabled) {
+	if c == nil || e.destructed.Load() || (m.flag == FlagDone && dbg.AssertEnabled) {
 		m.lock(addr)
 		return
 	}
@@ -2308,17 +2214,12 @@ func (vm *VersionMap) markAccountLocked(addr accounts.Address, writes *WriteSet,
 		panic(fmt.Sprintf("mark: no entry addr=%x", addr.Value()))
 	}
 	e.mu.RLock()
-	if e.destructed.Load() || vm.stamps != nil {
+	if e.destructed.Load() {
 		e.mu.RUnlock()
 		e.mu.Lock()
 		defer e.mu.Unlock()
 	} else {
 		defer e.mu.RUnlock()
-	}
-	if vm.stamps != nil && hasLifecycleCells(e) {
-		wtx := writes.txIndex()
-		vm.mutBegin(wtx)
-		defer vm.mutEnd(wtx)
 	}
 	if vw, ok := writes.accountValues[addr]; ok {
 		markLocked(&e.AccountValues, addr, ValuesPath, accounts.NilKey, vw, flag)

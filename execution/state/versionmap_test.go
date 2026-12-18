@@ -2837,3 +2837,16 @@ func TestValidateReadSetKeepsAnEstimateInvalid(t *testing.T) {
 	require.Equal(t, VersionStale, vm.ValidateReadSet(2, reads, collect, false, ""))
 	require.Equal(t, 1, writer.TxIndex, "a callback that collects stale writers must see the Estimate writer")
 }
+
+func flushPath(vm *VersionMap, addr accounts.Address, tx int, path AccountPath) *WriteSet {
+	h := WriteHeader{Address: addr, Version: Version{TxIndex: tx}, Path: path}
+	var ws *WriteSet
+	switch path {
+	case CreateContractPath, SelfDestructPath:
+		ws = newWriteSet(&VersionedWrite[bool]{WriteHeader: h, Val: true})
+	default:
+		ws = newWriteSet(&VersionedWrite[uint256.Int]{WriteHeader: h, Val: *uint256.NewInt(1)})
+	}
+	vm.FlushWrites(ws, false)
+	return ws
+}

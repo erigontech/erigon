@@ -1715,13 +1715,6 @@ func eachWriteHeaderOf[T any](m map[accounts.Address]*VersionedWrite[T], yield f
 	return true
 }
 
-func (ws *WriteSet) txIndex() int {
-	for h := range ws.AllHeaders() {
-		return h.Version.TxIndex
-	}
-	panic("write stamp: empty write set")
-}
-
 // version returns the tx index and incarnation this write set was produced at; every write in a set
 // shares the one run's version.
 func (ws *WriteSet) version() (int, Incarnation) {
