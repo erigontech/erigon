@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
+	"github.com/erigontech/erigon/execution/vm/program"
 )
 
 var parallelHub = common.HexToAddress("0x00000000000000000000000000000000000000d3")
@@ -58,14 +59,14 @@ type hubCreditCase struct {
 
 func TestParallelHubCreditMatchesSerial(t *testing.T) {
 	for _, tc := range []hubCreditCase{
-		{name: "credit", code: []byte{0x00}, balance: 120, laterReader: true},
-		{name: "top-level", code: []byte{0x60, 0x00, 0x50, 0x00}, balance: 120, direct: true},
-		{name: "observed", code: []byte{0x47, 0x5f, 0x55, 0x00}, balance: 120},
-		{name: "reverted", code: []byte{0x5f, 0x5f, 0xfd}, balance: 100},
-		{name: "coinbase", code: []byte{0x00}, balance: 120, coinbase: true, laterReader: true},
+		{name: "credit", code: program.New().Op(vm.STOP).Bytes(), balance: 120, laterReader: true},
+		{name: "top-level", code: program.New().Push(0).Op(vm.POP, vm.STOP).Bytes(), balance: 120, direct: true},
+		{name: "observed", code: program.New().Op(vm.SELFBALANCE).Push(0).Op(vm.SSTORE, vm.STOP).Bytes(), balance: 120},
+		{name: "reverted", code: program.New().Push(0).Push(0).Op(vm.REVERT).Bytes(), balance: 100},
+		{name: "coinbase", code: program.New().Op(vm.STOP).Bytes(), balance: 120, coinbase: true, laterReader: true},
 		{name: "coinbase-eoa", balance: 120, coinbase: true, nonce: 1},
 		{name: "coinbase-eoa-zero-nonce", balance: 120, coinbase: true},
-		{name: "coinbase-after-fee", code: []byte{0x00}, balance: 119, coinbase: true, feeFirst: true},
+		{name: "coinbase-after-fee", code: program.New().Op(vm.STOP).Bytes(), balance: 119, coinbase: true, feeFirst: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) { checkParallelHubCredit(t, tc) })
 	}
@@ -205,8 +206,7 @@ func TestParallelDeferredCreditsThenPreCancunDestructMatchesSerial(t *testing.T)
 		if i == destructAt {
 			value = 0
 		}
-		code := append([]byte{0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, value, 0x73}, parallelHub[:]...)
-		return append(code, 0x61, 0x75, 0x30, 0xf1, 0x50, 0x00)
+		return append(creditCall(parallelHub, value), byte(vm.STOP))
 	})
 	m, _ := runParallelBlockWith(t, chain.TestChainBerlinConfig, alloc, keys[0], func(b *blockgen.BlockGen, signer *types.Signer) {
 		for i := range n {
@@ -421,17 +421,15 @@ func TestParallelCreditToCoinbaseCreatedInSameTxMatchesSerial(t *testing.T) {
 }
 
 func creditCall(to common.Address, value byte) []byte {
-	code := append([]byte{0x5f, 0x5f, 0x5f, 0x5f, 0x60, value, 0x73}, to[:]...)
-	return append(code, 0x61, 0x75, 0x30, 0xf1, 0x50)
+	return program.New().Call(uint256.NewInt(30_000), to, value, 0, 0, 0, 0).Op(vm.POP).Bytes()
 }
 
 func hubCreditCode() []byte {
-	return append(creditCall(parallelHub, 1), 0x00)
+	return program.New().Append(creditCall(parallelHub, 1)).Op(vm.STOP).Bytes()
 }
 
 func hubBalanceLoggerCode() []byte {
-	code := append([]byte{0x73}, parallelHub[:]...)
-	return append(code, 0x31, 0x80, 0x5f, 0x55, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xa0, 0x00)
+	return program.New().Push(parallelHub).Op(vm.BALANCE, vm.DUP1).Push(0).Op(vm.SSTORE).Push(0).Op(vm.MLOAD).Push(32).Push(0).Op(vm.LOG0).Bytes()
 }
 
 func addParallelSenders(t *testing.T, alloc types.GenesisAlloc, n int, routerCode func(i int) []byte) ([]*ecdsa.PrivateKey, []common.Address) {

@@ -1099,7 +1099,8 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 
 			if ok {
 				pe.lastExecutedBlockNum.Store(int64(blockResult.BlockNum))
-				pe.addBlockIOCounts(blockExecutor)
+				pe.readCount.Add(blockExecutor.blockIO.ReadCount())
+				pe.writeCount.Add(blockExecutor.blockIO.WriteCount())
 
 				pe.recordBlockExecMetrics(blockExecutor)
 				if logNpPhases {
@@ -2521,7 +2522,6 @@ type blockExecutor struct {
 	// execution uses a strictly ascending incarnation. Init -1.
 	runInc            []atomic.Int64
 	noDeferredCredits []atomic.Bool
-	creditReadCount   int64
 	// selfLoopDispatched guards against re-dispatching a task the self-loop worker
 	// already owns: the worker owns all re-execution, so the scheduler dispatches
 	// each task exactly once. Touched only on the exec-loop goroutine.
@@ -2843,12 +2843,12 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				txResult.TxOut = ownedWrites
 			}
 			var credits *state.WriteSet
+			var err error
 			if len(txResult.DeferredCredits) > 0 {
-				applied, err := applyDeferredCredits(txResult.DeferredCredits, txVersion, be.blockState.VersionMap, *stateReader)
+				credits, err = applyDeferredCredits(txResult.DeferredCredits, txVersion, be.blockState.VersionMap, *stateReader)
 				if err != nil {
 					return nil, err
 				}
-				credits = applied
 				if credits == nil {
 					be.noDeferredCredits[tx].Store(true)
 					be.validateTasks.clearComplete(tx)
@@ -2880,12 +2880,6 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				publish(senderWrites)
 			}
 			if credits != nil {
-				reads := be.blockIO.ReadSet(txVersion.TxIndex)
-				for addr := range txResult.DeferredCredits {
-					if _, read := reads.GetBalance(addr); !read {
-						be.creditReadCount++
-					}
-				}
 				publish(credits)
 			}
 			tipWrites, err := txResult.calcFees(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules())
@@ -2920,11 +2914,6 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 		be.signalCommitted(tx)
 	}
 	return nil, nil
-}
-
-func (pe *parallelExecutor) addBlockIOCounts(be *blockExecutor) {
-	pe.readCount.Add(be.blockIO.ReadCount() + be.creditReadCount)
-	pe.writeCount.Add(be.blockIO.WriteCount())
 }
 
 // signalCommitted advances the commit frontier to tx and wakes exactly the tasks

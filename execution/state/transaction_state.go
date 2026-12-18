@@ -1165,10 +1165,7 @@ func (ts *TransactionState) tryDeferCredit(addr accounts.Address, amount uint256
 		}
 	}
 	prev := ts.deferredCredits[addr]
-	next, overflow := u256.AddOverflow(prev, amount)
-	if overflow {
-		return false, nil
-	}
+	next := u256.Add(prev, amount)
 	ts.journal.deferredCredit(addr, prev)
 	if ts.deferredCredits == nil {
 		ts.deferredCredits = make(map[accounts.Address]uint256.Int)
@@ -2405,6 +2402,9 @@ func (ts *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 		}
 		if _, ok := replaced[addr]; ok {
 			continue // withholdCreatedEmptyAccounts settled an absent one, and one that existed keeps a balance
+		}
+		if credit := ts.deferredCredits[addr]; !credit.IsZero() {
+			continue
 		}
 		if empty, known := createdSelfDestructEmpty(writes, realSelfDestruct, addr); known {
 			if empty {
