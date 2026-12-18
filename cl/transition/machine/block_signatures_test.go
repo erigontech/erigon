@@ -18,6 +18,7 @@ package machine_test
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/big"
 	"testing"
@@ -495,6 +496,9 @@ func signPayloadAttestation(t testing.TB, s *state.CachingBeaconState, attestati
 		signatures[i] = key.Sign(signingRoot[:]).Bytes()
 	}
 	aggregate, err := bls.AggregateSignatures(signatures)
+	if errors.Is(err, bls.ErrInfiniteAggregate) {
+		aggregate, err = bls.InfiniteSignature[:], nil
+	}
 	require.NoError(t, err)
 	copy(attestation.Signature[:], aggregate)
 }

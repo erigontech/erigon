@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/suite"
+	blst "github.com/supranational/blst/bindings/go"
 	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -1159,4 +1160,87 @@ func (t *PoolTestSuite) TestAddVerifiedAttestationAggregatesTheDecompressedSigna
 	expected, err := bls.AggregateSignatures(compressed)
 	t.Require().NoError(err)
 	t.Equal(common.Bytes96(expected), pool.GetAggregatationByRootAndCommittee(attData1Root, 1, 10).Signature)
+}
+
+// cancellingSignatures returns a signature, its negation, and an unrelated signature.
+func (t *PoolTestSuite) cancellingSignatures() (sig, negated, other [96]byte) {
+	for _, dst := range []*[96]byte{&sig, &other} {
+		key, err := bls.GenerateKey()
+		t.Require().NoError(err)
+		copy(dst[:], key.Sign([]byte("vote")).Bytes())
+	}
+	affine := new(blst.P2Affine).Uncompress(sig[:])
+	t.Require().NotNil(affine)
+	copy(negated[:], new(blst.P2).Sub(affine).ToAffine().Compress())
+	return sig, negated, other
+}
+
+func (t *PoolTestSuite) TestAddAttestationDenebKeepsAggregateWhenMergeIsInfinite() {
+	blsAggregate = bls.AggregateSignatures
+	t.mockEthClock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(1)).AnyTimes()
+	t.mockEthClock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.DenebVersion).AnyTimes()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
+	sig, negated, _ := t.cancellingSignatures()
+	first := &solid.Attestation{AggregationBits: solid.BitlistFromBytes([]byte{0b00001001}, 2048), Data: attData1, Signature: sig}
+	second := &solid.Attestation{AggregationBits: solid.BitlistFromBytes([]byte{0b00001100}, 2048), Data: attData1, Signature: negated}
+	t.Require().NoError(pool.AddAttestation(first))
+
+	t.ErrorIs(pool.AddAttestation(second), bls.ErrInfiniteAggregate)
+
+	stored := pool.GetAggregatationByRoot(attData1Root)
+	t.Equal(common.Bytes96(sig), stored.Signature)
+	t.Equal(byte(0b00001001), stored.AggregationBits.Bytes()[0])
+}
+
+func (t *PoolTestSuite) TestElectraAggregateIsNotServedWhileItsSignatureIsInfinite() {
+	newSignatureAggregator = func() signatureAggregator { return &bls.SignatureAggregator{} }
+	t.mockEthClock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(1)).AnyTimes()
+	t.mockEthClock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.ElectraVersion).AnyTimes()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
+	sig, negated, other := t.cancellingSignatures()
+	votes := []*solid.Attestation{
+		t.electraAttestation(5, 10, 0b00001001),
+		t.electraAttestation(5, 10, 0b00001100),
+		t.electraAttestation(5, 10, 0b00001010),
+	}
+	votes[0].Signature, votes[1].Signature, votes[2].Signature = sig, negated, other
+	root, err := votes[0].Data.HashSSZ()
+	t.Require().NoError(err)
+	t.Require().NoError(pool.AddAttestation(votes[0]))
+	t.Require().NoError(pool.AddAttestation(votes[1]))
+
+	t.Empty(pool.Aggregates())
+	t.Nil(pool.GetAggregatationByRootAndCommittee(root, 5, 10))
+
+	t.Require().NoError(pool.AddAttestation(votes[2]))
+
+	aggregates := pool.Aggregates()
+	t.Require().Len(aggregates, 1)
+	t.Equal(common.Bytes96(other), aggregates[0].Signature)
+	t.Equal(common.Bytes96(other), pool.GetAggregatationByRootAndCommittee(root, 5, 10).Signature)
+}
+
+func (t *PoolTestSuite) TestElectraRefusedAggregateIsNotServedWhileItsSignatureIsInfinite() {
+	t.mockEthClock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(1)).AnyTimes()
+	t.mockEthClock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.ElectraVersion).AnyTimes()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock).(*aggregationPoolImpl)
+	t.fillCommitteeWithTwoVoteData(pool)
+	newSignatureAggregator = func() signatureAggregator { return &bls.SignatureAggregator{} }
+	sig, negated, _ := t.cancellingSignatures()
+	first, second := t.singleVote(0xaa, 8), t.singleVote(0xaa, 9)
+	first.Signature, second.Signature = sig, negated
+	root, err := first.Data.HashSSZ()
+	t.Require().NoError(err)
+	t.Require().NoError(pool.AddAttestation(first))
+	t.Require().NoError(pool.AddAttestation(second))
+	_, refused := pool.refused[slotCommittee{slot: 5, committee: 1}][root]
+	t.Require().True(refused)
+
+	t.Nil(pool.GetAggregatationByRootAndCommittee(root, 5, 1))
 }

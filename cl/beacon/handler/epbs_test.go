@@ -35,6 +35,7 @@ import (
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/require"
+	blst "github.com/supranational/blst/bindings/go"
 	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -3721,6 +3722,33 @@ func TestAggregatePayloadAttestationMessagesSkipsMalformedSignatureGroup(t *test
 	require.Equal(t, 1, attestations.Len())
 	require.Equal(t, goodRoot, attestations.Get(0).Data.BeaconBlockRoot)
 	require.Equal(t, []int{1}, attestations.Get(0).AggregationBits.GetOnIndices())
+}
+
+func TestAggregatePayloadAttestationMessagesSkipsInfiniteAggregate(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.PtcSize = 3
+	cfg.MaxPayloadAttestations = 2
+	ptc := fixedPTCProvider{ptc: map[uint64][]uint64{12: {10, 11, 12}}}
+	root := common.HexToHash("0x1111")
+	first := newTestPayloadAttestationMessage(t, 10, root)
+	second := newTestPayloadAttestationMessage(t, 11, root)
+	affine := new(blst.P2Affine).Uncompress(first.Signature[:])
+	require.NotNil(t, affine)
+	second.Signature = common.Bytes96(new(blst.P2).Sub(affine).ToAffine().Compress())
+	surviving := newTestPayloadAttestationMessage(t, 12, root)
+	surviving.Data.PayloadPresent = !first.Data.PayloadPresent
+
+	attestations, err := aggregatePayloadAttestationMessages(&cfg, ptc, []*cltypes.PayloadAttestationMessage{
+		first,
+		second,
+		surviving,
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, 1, attestations.Len())
+	require.Equal(t, root, attestations.Get(0).Data.BeaconBlockRoot)
+	require.Equal(t, surviving.Data.PayloadPresent, attestations.Get(0).Data.PayloadPresent)
+	require.Equal(t, []int{2}, attestations.Get(0).AggregationBits.GetOnIndices())
 }
 
 func TestAggregatePayloadAttestationMessagesSkipsUnavailablePTC(t *testing.T) {
