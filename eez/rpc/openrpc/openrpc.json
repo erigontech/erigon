@@ -2281,7 +2281,7 @@
                 "$ref": "#/components/schemas/Millis"
               }
             ],
-            "description": "From issuing the ticket to taking the answer. Not emitted yet for kind sync."
+            "description": "From issuing the ticket to taking the answer."
           },
           "ranToDeadline": {
             "type": "boolean",

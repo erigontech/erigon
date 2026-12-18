@@ -90,7 +90,8 @@ func (r *Remote) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Ans
 	}
 	issued := proto.Clone(t).(*composepb.Ticket)
 	issued.Id, issued.TimeLeftMs = nil, nil
-	deadline := time.Now().Add(left)
+	started := time.Now()
+	deadline := started.Add(left)
 	o, reason := r.issueTicket(issued, true, r.cfg.Inputs(parent), deadline, left)
 	if o == nil {
 		r.unavailable(t, reason)
@@ -103,7 +104,7 @@ func (r *Remote) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Ans
 		r.mu.Unlock()
 		r.logger.Info("[eez] composer's rich Sync block held", "event", "eez.sequencer.ticket.answered", "ticket", issued.GetId(), "kind", "sync",
 			"composer", s.blocks[0].name, "number", s.blocks[0].answer.block.NumberU64(), "hash", s.blocks[0].answer.block.Hash(),
-			"ranToDeadline", s.ranToDeadline, "others", len(s.blocks)-1)
+			"elapsedMs", time.Since(started).Milliseconds(), "ranToDeadline", s.ranToDeadline, "others", len(s.blocks)-1)
 		a.Kind = &composepb.Answer_Rich{Rich: s.blocks[0].answer.rich}
 		return a
 	}
