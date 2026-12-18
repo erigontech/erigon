@@ -104,6 +104,7 @@ type ForkChoiceStore struct {
 	finalizedCheckpoint           atomic.Value
 	unrealizedJustifiedCheckpoint atomic.Value
 	unrealizedFinalizedCheckpoint atomic.Value
+	attesterSlashingLimitDisabled bool
 
 	proposerBoostRoot              atomic.Value
 	headHash                       common.Hash
