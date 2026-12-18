@@ -33,6 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/u256"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -702,4 +703,39 @@ func TestReceiptJSONBlockNumber(t *testing.T) {
 	enc, err = json.Marshal(&Receipt{})
 	require.NoError(t, err)
 	require.NotContains(t, string(enc), "blockNumber")
+}
+
+func TestReceiptsSetBlockTimestamp(t *testing.T) {
+	receipts := Receipts{
+		{Logs: Logs{{}, {}}},
+		{},
+		{Logs: Logs{{}}},
+	}
+	allocs := testing.AllocsPerRun(1, func() {
+		for _, r := range receipts {
+			for _, l := range r.Logs {
+				l.BlockTimestamp = nil
+			}
+		}
+		receipts.SetBlockTimestamp(7)
+	})
+	require.Equal(t, 1.0, allocs, "one allocation for the whole block")
+
+	seven := hexutil.Uint64(7)
+	for _, r := range receipts {
+		for _, l := range r.Logs {
+			require.Equal(t, &seven, l.BlockTimestamp)
+		}
+	}
+	*receipts[0].Logs[0].BlockTimestamp = 0
+	require.Equal(t, &seven, receipts[0].Logs[1].BlockTimestamp, "each log owns its timestamp")
+	require.Equal(t, &seven, receipts[2].Logs[0].BlockTimestamp, "each log owns its timestamp")
+}
+
+func TestReceiptsSetBlockTimestampKeepsStampedLogs(t *testing.T) {
+	stamped := hexutil.Uint64(7)
+	receipts := Receipts{{Logs: Logs{{BlockTimestamp: &stamped}}}}
+	allocs := testing.AllocsPerRun(10, func() { receipts.SetBlockTimestamp(7) })
+	require.Zero(t, allocs)
+	require.Same(t, &stamped, receipts[0].Logs[0].BlockTimestamp)
 }

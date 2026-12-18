@@ -731,6 +731,33 @@ func (rs Receipts) CumulativeGasUsed() uint64 {
 	return rs[rs.Len()-1].CumulativeGasUsed
 }
 
+// SetBlockTimestamp stamps the logs of all receipts in place, like Logs.SetBlockTimestamp, with one
+// allocation for the block.
+func (rs Receipts) SetBlockTimestamp(timestamp uint64) {
+	unstamped := 0
+	for _, r := range rs {
+		for _, l := range r.Logs {
+			if !l.stampedAt(timestamp) {
+				unstamped++
+			}
+		}
+	}
+	if unstamped == 0 {
+		return
+	}
+	at := make([]hexutil.Uint64, unstamped)
+	for _, r := range rs {
+		for _, l := range r.Logs {
+			if l.stampedAt(timestamp) {
+				continue
+			}
+			at[0] = hexutil.Uint64(timestamp)
+			l.BlockTimestamp = &at[0]
+			at = at[1:]
+		}
+	}
+}
+
 // receiptEncoder69 wraps a receipt to delegate to EncodeRLP69 during list encoding.
 type receiptEncoder69 struct{ r *Receipt }
 

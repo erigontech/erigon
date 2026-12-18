@@ -245,12 +245,12 @@ func (g *Generator) canonicalInView(ctx context.Context, view kv.TemporalTx, hea
 	return hash == header.Hash()
 }
 
+// addToCacheReceipts stamps the logs of receipts, which no other goroutine sees yet, so their
+// rendering needs no copy even when they are not cached.
 func (g *Generator) addToCacheReceipts(ctx context.Context, tx kv.TemporalTx, header *types.Header, receipts types.Receipts) {
+	receipts.SetBlockTimestamp(header.Time)
 	if rpcDisableRLRU || !g.canonicalInView(ctx, tx, header) {
 		return
-	}
-	for _, r := range receipts {
-		r.Logs.SetBlockTimestamp(header.Time)
 	}
 	//g.receiptsCache.Add(header.Hash(), receipts.Copy()) // .Copy() helps pprof to attribute memory to cache - instead of evm (where it was allocated). but 5% perf
 	g.receiptsCache.Add(header.Hash(), receipts)
