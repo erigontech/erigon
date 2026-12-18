@@ -222,3 +222,14 @@ func TestStartupPruneStopCancelsIt(t *testing.T) {
 		require.FailNow(t, "stop waits for prune to finish")
 	}
 }
+
+func TestStartupPruneWaitKeepsBackgroundWorkRunning(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	var pruneCtxErr func() error
+	p := startPrune(t.Context(), db, func(ctx context.Context, _ kv.RwTx) error {
+		pruneCtxErr = ctx.Err
+		return nil
+	})
+	require.NoError(t, p.wait())
+	require.NoError(t, pruneCtxErr(), "block retirement started by the prune runs on its context")
+}

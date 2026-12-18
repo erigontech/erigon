@@ -48,9 +48,9 @@ func pruneAndCommit(ctx context.Context, db kv.TemporalRwDB, prune func(context.
 	return tx.Commit()
 }
 
-// wait returns the result of the prune. Call wait or stop once.
+// wait returns the result of the prune. Call wait or stop once. It does not cancel the context: block retirement
+// started by the prune keeps running on it.
 func (p *startupPrune) wait() error {
-	defer p.cancel()
 	return <-p.done
 }
 
