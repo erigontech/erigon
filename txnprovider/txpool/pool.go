@@ -567,9 +567,7 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 	if err := p.removeMined(p.all, minedTxns.Txns); err != nil {
 		return frames, err
 	}
-	if _, err := p.restoreFramesLocked(cacheView, block, unwindFrames); err != nil {
-		return frames, err
-	}
+	p.restoreFramesLocked(cacheView, block, unwindFrames)
 
 	var announcements Announcements
 	announcements, err = p.addTxnsOnNewBlock(block, cacheView, stateChanges, unwindTxns, unwindCells, stateVersion)
@@ -2463,11 +2461,7 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 			txn.frameValidation = a.frame.validation
 		}
 		mt := newMetaTxn(txn, a.local, blockNum)
-		reason, err := p.addLocked(cacheView, mt, &announcements, cells)
-		if err != nil {
-			return announcements, err
-		}
-		if reason != txpoolcfg.NotSet {
+		if reason := p.addLocked(cacheView, mt, &announcements, cells); reason != txpoolcfg.NotSet {
 			if fromDB {
 				mt.TxnSlot = &TxnSlot{IDHash: txn.IDHash, SenderID: txn.SenderID}
 				p.deletedTxns = append(p.deletedTxns, mt)
@@ -2519,11 +2513,7 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 			continue
 		}
 		mt := newMetaTxn(txn, newTxns.IsLocal[i], blockNum)
-		reason, err := p.addLocked(cacheView, mt, &announcements, cells)
-		if err != nil {
-			return announcements, err
-		}
-		if reason != txpoolcfg.NotSet {
+		if reason := p.addLocked(cacheView, mt, &announcements, cells); reason != txpoolcfg.NotSet {
 			p.deletedTxns = append(p.deletedTxns, mt)
 			continue
 		}
@@ -2656,11 +2646,25 @@ func (p *TxPool) authorizationReserves(view kvcache.CacheView, a AuthAndNonce, r
 	return types.EcrecoverCodeAllowed(code), nil
 }
 
-func (p *TxPool) addLocked(view kvcache.CacheView, mt *metaTxn, announcements *Announcements, cells blobCells) (txpoolcfg.DiscardReason, error) {
+// authorityReservedReason rejects only the transaction being admitted when the
+// authority's state cannot be read, so the rest of its batch is still processed.
+func (p *TxPool) authorityReservedReason(view kvcache.CacheView, a AuthAndNonce, replaced *metaTxn) txpoolcfg.DiscardReason {
+	reserved, err := p.authorizationReserves(view, a, replaced)
+	if err != nil {
+		p.logger.Warn("[txpool] authority state", "authority", a.authority, "err", err)
+		return txpoolcfg.ErrGetSenderInfo
+	}
+	if reserved {
+		return txpoolcfg.ErrAuthorityReserved
+	}
+	return txpoolcfg.NotSet
+}
+
+func (p *TxPool) addLocked(view kvcache.CacheView, mt *metaTxn, announcements *Announcements, cells blobCells) txpoolcfg.DiscardReason {
 	found, _ := p.all.tree.Get(mt)
 	if mt.TxnSlot.TxType() == FrameTxnType {
 		if reason := p.checkFrameAdmission(mt.TxnSlot, found); reason != txpoolcfg.NotSet {
-			return reason, nil
+			return reason
 		}
 	}
 	if found != nil {
@@ -2670,25 +2674,23 @@ func (p *TxPool) addLocked(view kvcache.CacheView, mt *metaTxn, announcements *A
 			announcements.Append(found.TxnSlot.TxType(), found.TxnSlot.Size, found.TxnSlot.IDHash[:])
 		}
 		if decision.reason != txpoolcfg.NotSet {
-			return decision.reason, nil
+			return decision.reason
 		}
 	}
 
 	// Don't add blob txn to queued if it's less than current pending blob base fee
 	if mt.TxnSlot.HasBlobs() && mt.TxnSlot.GetBlobFeeCap().LtUint64(p.pendingBlobFee.Load()) {
-		return txpoolcfg.FeeTooLow, nil
+		return txpoolcfg.FeeTooLow
 	}
 
 	// Do not allow transaction from this same (sender + nonce) if sender has existing pooled authorization as authority
 	senderAddr, ok := p.senders.senderID2Addr[mt.TxnSlot.SenderID]
 	if !ok {
 		p.logger.Info("senderID not registered, discarding transaction for safety")
-		return txpoolcfg.InvalidSender, nil
+		return txpoolcfg.InvalidSender
 	}
-	if reserved, err := p.authorizationReserves(view, AuthAndNonce{senderAddr, mt.TxnSlot.Nonce}, found); err != nil {
-		return txpoolcfg.NotSet, err
-	} else if reserved {
-		return txpoolcfg.ErrAuthorityReserved, nil
+	if reason := p.authorityReservedReason(view, AuthAndNonce{senderAddr, mt.TxnSlot.Nonce}, found); reason != txpoolcfg.NotSet {
+		return reason
 	}
 
 	// Check if we have txn with same authorization in the pool
@@ -2700,13 +2702,11 @@ func (p *TxPool) addLocked(view kvcache.CacheView, mt *metaTxn, announcements *A
 				// This pool rule is stricter than execution. Its rejection depends only on
 				// the transaction, so cache it to avoid repeating authorization recovery.
 				p.discardReasonsLRU.Add(string(mt.TxnSlot.IDHash[:]), txpoolcfg.InvalidAuthorizationNonce)
-				return txpoolcfg.InvalidAuthorizationNonce, nil
+				return txpoolcfg.InvalidAuthorizationNonce
 			}
-			if reserved, err := p.authorizationReserves(view, a, found); err != nil {
-				return txpoolcfg.NotSet, err
-			} else if reserved {
+			if reason := p.authorityReservedReason(view, a, found); reason != txpoolcfg.NotSet {
 				p.logger.Debug("setCodeTxn ", "duplicateAuthority", a.authority, "nonce", a.nonce, "txn", fmt.Sprintf("%x", mt.TxnSlot.IDHash))
-				return txpoolcfg.ErrAuthorityReserved, nil
+				return reason
 			}
 		}
 	}
@@ -2757,7 +2757,7 @@ func (p *TxPool) addLocked(view kvcache.CacheView, mt *metaTxn, announcements *A
 
 	// Remove from mined cache as we are now "resurrecting" it to a sub-pool
 	p.deleteMinedBlobTxn(hashStr)
-	return txpoolcfg.NotSet, nil
+	return txpoolcfg.NotSet
 }
 
 func (p *TxPool) addQueued(mt *metaTxn, reason string) {
@@ -3826,10 +3826,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 	}
 
 	immediate, frames := p.splitRestoredTxns(restored)
-	parked, err := p.restoreFramesLocked(cacheView, p.lastSeenBlock.Load(), frames)
-	if err != nil {
-		return frameRevalidationBatch{}, err
-	}
+	parked := p.restoreFramesLocked(cacheView, p.lastSeenBlock.Load(), frames)
 	txns := make([]txnAdmission, 0, len(immediate.Txns))
 	cells := make(blobCells)
 	view := admissionView{state: cacheView}

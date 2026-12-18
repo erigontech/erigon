@@ -720,3 +720,50 @@ func TestReplacementKeepsAuthorizationSharedWithAnotherTransaction(t *testing.T)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 3, auth),
 		"a replacement may keep an authorization of the transaction it replaces")
 }
+
+type failingCodeCache struct {
+	kvcache.Cache
+	addr common.Address
+	err  error
+}
+
+func (c *failingCodeCache) View(ctx context.Context, tx kv.TemporalTx) (kvcache.CacheView, error) {
+	view, err := c.Cache.View(ctx, tx)
+	return &failingCodeView{CacheView: view, cache: c}, err
+}
+
+type failingCodeView struct {
+	kvcache.CacheView
+	cache *failingCodeCache
+}
+
+func (v *failingCodeView) GetCode(address []byte) ([]byte, error) {
+	if common.BytesToAddress(address) == v.cache.addr {
+		return nil, v.cache.err
+	}
+	return v.CacheView.GetCode(address)
+}
+
+func TestAuthorityReadErrorRejectsOnlyItsTransaction(t *testing.T) {
+	ctx, pool, _, _, holder := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	plainSender, setCodeSender := common.Address{3}, common.Address{4}
+	announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, plainSender, 0, nil)
+	announceAccountState(t, pool, 2, remoteproto.Direction_FORWARD, setCodeSender, 0, nil)
+	auth, authority := newTestAuthorization(t, pool, 0)
+	announceAccountState(t, pool, 3, remoteproto.Direction_FORWARD, authority, 0, testDelegation.Bytes)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, holder, 1, auth))
+	pool._stateCache = &failingCodeCache{Cache: pool._stateCache, addr: authority, err: errors.New("code read failed")}
+
+	plain := newTestSenderTxnSlot(t, plainSender, 0)
+	setCode := newTestSetCodeTxnSlot(0, 0, 2, 3, 200_000)
+	setCode.Txn.(*types.SetCodeTransaction).Authorizations = []types.Authorization{auth}
+	var batch TxnSlots
+	batch.Append(plain, plainSender[:], false)
+	batch.Append(encodeRemoteTxn(t, setCode), setCodeSender[:], false)
+	pool.AddRemoteTxns(ctx, batch, nil, nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.ErrGetSenderInfo}, reasons)
+	require.Equal(t, PendingSubPool, pool.byHash[string(plain.IDHash[:])].currentSubPool)
+	require.NotContains(t, pool.byHash, string(setCode.IDHash[:]))
+}
