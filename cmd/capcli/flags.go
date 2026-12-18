@@ -320,7 +320,7 @@ func (b *BlobArchiveStoreCheck) command() *cli.Command {
 
 func (c *DumpBlobsSnapshots) command() *cli.Command {
 	from := &cli.Uint64Flag{Name: "from", Usage: "slot to start dumping from, a segment boundary; defaults to the segment holding the Deneb fork"}
-	overwrite := &cli.BoolFlag{Name: "overwrite", Usage: "rewrite current-version segments already on disk, keep files that match their pins in preverified.toml and refuse conflicting pins or other segment versions"}
+	overwrite := &cli.BoolFlag{Name: "overwrite", Usage: "rewrite current-version segments already on disk; refuse ranges pinned by the preverified lock or covered by other-version segments"}
 	return &cli.Command{
 		Name:  "dump-blobs-snapshots",
 		Usage: "dump the blob segments missing from disk and from the preverified lock, up to the frozen beacon-block frontier; existing segments are skipped without verification, even if damaged: run 'erigon snapshots integrity --check=CaplinBlobSidecars' to check them, then use --overwrite to repair eligible segments",

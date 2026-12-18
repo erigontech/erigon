@@ -17,7 +17,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -28,14 +27,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/anacrolix/torrent/metainfo"
 	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cl/antiquary"
@@ -1299,7 +1296,6 @@ func blobDumpPlan(beaconConfig *clparams.BeaconChainConfig, from, to, frozenBloc
 	to = min(to, frozenBlocks)
 	current := snaptype.BlobSidecars.Versions().Current
 	var starts []uint64
-	var hashes map[string]string
 	for start := from; start < to && to-start >= snaptype.CaplinMergeLimit; start += snaptype.CaplinMergeLimit {
 		end := start + snaptype.CaplinMergeLimit
 		covers := func(f snaptype.FileInfo) bool { return f.From <= start && end <= f.To }
@@ -1307,52 +1303,16 @@ func blobDumpPlan(beaconConfig *clparams.BeaconChainConfig, from, to, frozenBloc
 			if !overwrite {
 				continue
 			}
+			if i := slices.IndexFunc(pinned, covers); i >= 0 {
+				return nil, fmt.Errorf("%s pins slots %d-%d in %s; rebuild it with capcli blob-snapshots-repair", pinned[i].Name(), start, end, datadir.PreverifiedFileName)
+			}
 			if i := slices.IndexFunc(onDisk, func(f snaptype.FileInfo) bool { return covers(f) && f.Version != current }); i >= 0 {
 				return nil, fmt.Errorf("%s covers slots %d-%d at a version other than %s, so overwriting it would leave two segments for one range", onDisk[i].Name(), start, end, current)
-			}
-			if i := slices.IndexFunc(pinned, covers); i >= 0 {
-				pin := &pinned[i]
-				if pin.Name() != snaptype.BlobSidecars.FileName(current, start, end) || slices.ContainsFunc(pinned[i+1:], covers) {
-					return nil, fmt.Errorf("%s pins another segment for slots %d-%d", datadir.PreverifiedFileName, start, end)
-				}
-				if hashes == nil {
-					var err error
-					hashes, err = readPreverified(filepath.Join(pin.Dir(), datadir.PreverifiedFileName))
-					if err != nil {
-						return nil, err
-					}
-				}
-				if !matchesBlobPin(pin.Path, hashes[pin.Name()]) {
-					return nil, fmt.Errorf("%s does not match its pin in %s", pin.Name(), datadir.PreverifiedFileName)
-				}
-				idx := snaptype.BlobSidecars.IdxFileNames(start, end)[0]
-				if hash, ok := hashes[idx]; ok && !matchesBlobPin(filepath.Join(pin.Dir(), idx), hash) {
-					return nil, fmt.Errorf("%s does not match its pin in %s", idx, datadir.PreverifiedFileName)
-				}
-				continue
 			}
 		}
 		starts = append(starts, start)
 	}
 	return starts, nil
-}
-
-func matchesBlobPin(path, hash string) bool {
-	mi, err := metainfo.LoadFromFile(path + ".torrent")
-	if err != nil || mi.HashInfoBytes().HexString() != hash {
-		return false
-	}
-	info, err := mi.UnmarshalInfo()
-	if err != nil || info.Name != filepath.Base(path) || info.PieceLength <= 0 {
-		return false
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	pieces, err := metainfo.GeneratePieces(f, info.PieceLength, nil)
-	return err == nil && bytes.Equal(pieces, info.Pieces)
 }
 
 func readPreverified(path string) (map[string]string, error) {

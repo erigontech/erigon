@@ -20,20 +20,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
-	"github.com/erigontech/erigon/cl/persistence/blob_storage"
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/db/integrity"
-	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -70,8 +67,12 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 	}
 
 	dirs := datadir.Open(r.Datadir)
-	if _, err := os.Stat(filepath.Join(dirs.DataDir, "LOCK")); errors.Is(err, os.ErrNotExist) {
-		if err := r.checkFrozenRange(dirs, cfg); err != nil {
+	backup := filepath.Join(dirs.DataDir, "blob-repair")
+	_, lockErr := os.Stat(filepath.Join(dirs.DataDir, "LOCK"))
+	_, backupErr := os.Stat(backup)
+	_, doneErr := os.Stat(backup + ".done")
+	if errors.Is(lockErr, os.ErrNotExist) && errors.Is(backupErr, os.ErrNotExist) && errors.Is(doneErr, os.ErrNotExist) {
+		if _, err := r.checkFrozenRange(dirs, cfg); err != nil {
 			return err
 		}
 	}
@@ -80,7 +81,14 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 		return fmt.Errorf("stop the node that uses the datadir first: %w", err)
 	}
 	defer unlock()
-	if err := r.checkFrozenRange(dirs, cfg); err != nil {
+	if err := dir.RemoveAll(backup + ".done"); err != nil {
+		return err
+	}
+	if err := restoreBlobSegment(dirs, backup); err != nil {
+		return err
+	}
+	onDisk, err := r.checkFrozenRange(dirs, cfg)
+	if err != nil {
 		return err
 	}
 	sn, frozenBlocks, err := openFrozenBeaconBlocks(cfg, dirs, r.Chain)
@@ -90,10 +98,6 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 	defer sn.Close()
 	if r.ToSlot > frozenBlocks {
 		return fmt.Errorf("--to-slot %d is past the frozen beacon blocks at %d", r.ToSlot, frozenBlocks)
-	}
-	onDisk, err := snapshotsync.AllTypedSegments(dirs.Snap, []snaptype.Type{snaptype.BlobSidecars})
-	if err != nil {
-		return err
 	}
 	starts, err := blobDumpPlan(cfg, r.FromSlot, r.ToSlot, frozenBlocks, onDisk, nil, true)
 	if err != nil {
@@ -109,11 +113,6 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 	}
 	defer db.Close()
 	fill := &BlobArchiveStoreFill{Endpoints: r.Endpoints}
-	hot, closeHot, err := fill.openBlobStore(ctx, dirs)
-	if err != nil {
-		return err
-	}
-	defer closeHot()
 	blocks := freezeblocks.NewBeaconSnapshotReader(sn, nil, cfg)
 	count := freezeblocks.BlobCountFromBlocks(ctx, sn, blocks)
 	beacons := sn.SegFileNames(0, frozenBlocks)
@@ -122,7 +121,7 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 		err := replaceBlobSegment(ctx, dirs, start, end, func(name, backup string) (err error) {
 			staging := dirs
 			staging.CaplinBlobs = filepath.Join(backup, "blobs")
-			defer func() { err = errors.Join(err, dir.RemoveAll(staging.CaplinBlobs)) }()
+			staging.Snap, staging.Tmp = staging.CaplinBlobs, staging.CaplinBlobs
 			store, closeStore, err := fill.openBlobStore(ctx, staging)
 			if err != nil {
 				return err
@@ -132,17 +131,19 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 			if err := fill.fill(ctx, db, blocks, store, 0); err != nil {
 				return err
 			}
-			if err := dumpBlobSegment(ctx, db, store, start, salt, dirs, count); err != nil {
+			if err := dumpBlobSegment(ctx, db, store, start, salt, staging, count); err != nil {
 				return err
+			}
+			for _, file := range []string{name, snaptype.BlobSidecars.IdxFileNames(start, end)[0]} {
+				if err := os.Rename(filepath.Join(staging.Snap, file), filepath.Join(dirs.Snap, file)); err != nil {
+					return err
+				}
 			}
 			defer func() { err = errors.Join(err, sn.OpenList(beacons, false)) }()
 			if err := sn.OpenList(append(beacons, name), false); err != nil {
 				return err
 			}
-			if err := integrity.CheckCaplinBlobSegment(ctx, db, sn, cfg, start, end, log.Root()); err != nil {
-				return err
-			}
-			return removeRepairedSidecars(ctx, db, hot, start, end)
+			return integrity.CheckCaplinBlobSegment(ctx, db, sn, cfg, start, end, log.Root())
 		})
 		if err != nil {
 			return fmt.Errorf("repair blob segment %d-%d: %w", start, end, err)
@@ -151,32 +152,81 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 	return nil
 }
 
-func (r *BlobSnapshotsRepair) checkFrozenRange(dirs datadir.Dirs, cfg *clparams.BeaconChainConfig) error {
+func (r *BlobSnapshotsRepair) checkFrozenRange(dirs datadir.Dirs, cfg *clparams.BeaconChainConfig) ([]snaptype.FileInfo, error) {
+	files, err := snapshotsync.AllTypedSegments(dirs.Snap, []snaptype.Type{snaptype.BlobSidecars})
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(files))
+	for i := range files {
+		f := &files[i]
+		if f.From < r.ToSlot && r.FromSlot < f.To && (f.From%snaptype.CaplinMergeLimit != 0 || f.Len() != snaptype.CaplinMergeLimit) {
+			return nil, fmt.Errorf("%s must cover exactly one aligned segment of %d slots", f.Name(), snaptype.CaplinMergeLimit)
+		}
+		names = append(names, f.Name())
+	}
 	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: r.Chain}, cfg, dirs, log.Root())
 	defer sn.Close()
-	if err := sn.OpenSegments([]snaptype.Type{snaptype.BlobSidecars}, false); err != nil {
-		return err
+	if err := sn.OpenList(names, false); err != nil {
+		return nil, err
 	}
 	if frontier := sn.FrozenBlobs(); r.ToSlot > frontier {
-		return fmt.Errorf("--to-slot %d is past the frozen blob frontier %d", r.ToSlot, frontier)
+		return nil, fmt.Errorf("--to-slot %d is past the frozen blob frontier %d", r.ToSlot, frontier)
 	}
 	view := sn.View()
 	defer view.Close()
 	if first := view.BlobSidecars()[0].From(); r.FromSlot < first {
-		return fmt.Errorf("--from-slot %d is before the first frozen blob segment at %d", r.FromSlot, first)
+		return nil, fmt.Errorf("--from-slot %d is before the first frozen blob segment at %d", r.FromSlot, first)
 	}
-	return nil
+	return files, nil
 }
 
-func removeRepairedSidecars(ctx context.Context, db kv.RoDB, store blob_storage.BlobStorage, from, to uint64) error {
-	return db.View(ctx, func(tx kv.Tx) error {
-		var removeErr error
-		err := beacon_indicies.RangeBlockRoots(tx, from, to-1, func(slot uint64, root common.Hash) bool {
-			removeErr = store.RemoveBlobSidecars(ctx, slot, root)
-			return removeErr == nil
-		})
-		return errors.Join(err, removeErr)
-	})
+func restoreBlobSegment(dirs datadir.Dirs, backup string) error {
+	entries, err := os.ReadDir(backup)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".seg") {
+			continue
+		}
+		seg, _, ok := snaptype.ParseFileName(backup, name)
+		if !ok || seg.Type == nil || seg.Type.Enum() != snaptype.CaplinEnums.BlobSidecars {
+			return fmt.Errorf("unexpected segment in %s: %s", backup, name)
+		}
+		target := filepath.Join(dirs.Snap, name)
+		installed, err := dir.Exist(target)
+		if err != nil {
+			return err
+		}
+		remove := []string{name + ".tmp"}
+		if installed {
+			idx := snaptype.BlobSidecars.IdxFileNames(seg.From, seg.To)[0]
+			remove = append(remove, idx, name+".torrent", idx+".torrent")
+		}
+		for _, file := range remove {
+			if err := dir.RemoveFile(filepath.Join(dirs.Snap, file)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		if err := os.Rename(seg.Path, target); err != nil {
+			return err
+		}
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == "blobs" || strings.HasSuffix(name, ".seg") {
+			continue
+		}
+		if err := os.Rename(filepath.Join(backup, name), filepath.Join(dirs.Snap, name)); err != nil {
+			return err
+		}
+	}
+	return dir.RemoveAll(backup)
 }
 
 func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, from, to uint64, rebuild func(name, backup string) error) (err error) {
@@ -184,14 +234,9 @@ func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, from, to uint64,
 	if err := os.Mkdir(backup, 0o700); err != nil {
 		return err
 	}
-	var moved []string
-	committed := false
 	defer func() {
-		if !committed {
-			for _, name := range moved {
-				err = errors.Join(err, os.Rename(filepath.Join(backup, name), filepath.Join(dirs.Snap, name)))
-			}
-			err = errors.Join(err, dir.RemoveFile(backup))
+		if err != nil {
+			err = errors.Join(err, restoreBlobSegment(dirs, backup))
 		}
 	}()
 	seg := snaptype.BlobSidecars.FileInfo("", from, to).Name()
@@ -205,7 +250,7 @@ func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, from, to uint64,
 		name := entry.Name()
 		index, _ := filepath.Match(idx, strings.TrimSuffix(name, ".torrent"))
 		segTorrent, _ := filepath.Match(torrent, name)
-		if name != seg && name != seg+".tmp" && !index && !segTorrent {
+		if name != seg+".tmp" && !index && !segTorrent {
 			continue
 		}
 		if entry.IsDir() {
@@ -214,29 +259,37 @@ func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, from, to uint64,
 		if err := os.Rename(filepath.Join(dirs.Snap, name), filepath.Join(backup, name)); err != nil {
 			return err
 		}
-		moved = append(moved, name)
 	}
-	index := snaptype.BlobSidecars.IdxFileNames(from, to)[0]
-	if err = rebuild(seg, backup); err == nil {
-		err = updateBlobTorrents(ctx, dirs, seg, index)
-	}
-	if err != nil {
-		for _, name := range []string{seg, index, seg + ".tmp", seg + ".torrent", index + ".torrent"} {
-			if removeErr := dir.RemoveFile(filepath.Join(dirs.Snap, name)); !errors.Is(removeErr, os.ErrNotExist) {
-				err = errors.Join(err, removeErr)
-			}
-		}
+	if err := os.Rename(filepath.Join(dirs.Snap, seg), filepath.Join(backup, seg)); err != nil {
 		return err
 	}
-	committed = true
-	if err := dir.RemoveAll(backup); err != nil {
+	if err := rebuild(seg, backup); err != nil {
+		return err
+	}
+	if err := updateBlobTorrents(ctx, dirs, backup, seg, snaptype.BlobSidecars.IdxFileNames(from, to)[0]); err != nil {
+		return err
+	}
+	if err := os.Rename(backup, backup+".done"); err != nil {
+		return err
+	}
+	if err := dir.RemoveAll(backup + ".done"); err != nil {
 		return fmt.Errorf("checked segment installed, failed to remove backups: %w", err)
 	}
 	return nil
 }
 
-func updateBlobTorrents(ctx context.Context, dirs datadir.Dirs, names ...string) error {
-	torrents := downloader.NewAtomicTorrentFS(dirs.Snap)
+func updateBlobTorrents(ctx context.Context, dirs datadir.Dirs, backup string, names ...string) error {
+	path := dirs.PreverifiedPath()
+	pins, err := readPreverified(path)
+	if err != nil {
+		return err
+	}
+	work := filepath.Join(backup, "blobs")
+	if err := os.MkdirAll(work, 0o700); err != nil {
+		return err
+	}
+	torrents := downloader.NewAtomicTorrentFS(work)
+	changed := false
 	for _, name := range names {
 		created, err := downloader.BuildTorrentIfNeed(ctx, name, dirs.Snap, torrents)
 		if err != nil {
@@ -245,37 +298,43 @@ func updateBlobTorrents(ctx context.Context, dirs datadir.Dirs, names ...string)
 		if !created {
 			return fmt.Errorf("unexpected existing torrent for %s", name)
 		}
-	}
-	path := dirs.PreverifiedPath()
-	pins, err := readPreverified(path)
-	if err != nil || pins == nil {
-		return err
-	}
-	changed := false
-	for _, name := range names {
-		if _, pinned := pins[name]; !pinned {
-			continue
+		if _, pinned := pins[name]; pinned {
+			spec, err := torrents.LoadByName(name)
+			if err != nil {
+				return err
+			}
+			pins[name] = spec.InfoHash.HexString()
+			changed = true
 		}
-		spec, err := torrents.LoadByName(name)
-		if err != nil {
+		if err := os.Rename(filepath.Join(work, name+".torrent"), filepath.Join(dirs.Snap, name+".torrent")); err != nil {
 			return err
 		}
-		pins[name] = spec.InfoHash.HexString()
-		changed = true
 	}
 	if !changed {
 		return nil
 	}
-	tmp, err := dir.CreateTemp(path)
+	data := downloader.BuildTomlFromMap(pins)
+	parsed, err := downloader.ParseChainToml(data)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if !maps.Equal(pins, parsed) {
+		return fmt.Errorf("%s: rewritten pins do not match", path)
+	}
+	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
-	_, err = tmp.Write(downloader.BuildTomlFromMap(pins))
-	if err = errors.Join(err, tmp.Chmod(0o444), tmp.Sync(), tmp.Close()); err == nil {
-		err = os.Rename(tmp.Name(), path)
+	if err := os.Link(path, filepath.Join(backup, datadir.PreverifiedFileName)); err != nil {
+		return err
 	}
+	tmp, err := dir.CreateTemp(filepath.Join(work, datadir.PreverifiedFileName))
 	if err != nil {
-		return errors.Join(err, dir.RemoveFile(tmp.Name()))
+		return err
 	}
-	return nil
+	_, err = tmp.Write(data)
+	if err := errors.Join(err, tmp.Chmod(info.Mode()), tmp.Sync(), tmp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }

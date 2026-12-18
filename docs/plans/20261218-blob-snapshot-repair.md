@@ -27,10 +27,10 @@ Facts behind the design (research `caplin-epic-delivery.org` F29, F30): after th
 
 - **capcli, not `erigon snapshots`.** The blob fill and dump tools live in capcli; this command composes them. Rejected: a new `erigon snapshots` subcommand, which would need the Caplin database and endpoint wiring a second time.
 - **Stopped node only.** The command takes the datadir flock with `TryFlock` and fails with the existing "stop the node" message when it is held.
-- **Whole frozen segments only.** The range is `[FromSlot, ToSlot)`. Both bounds are multiples of the blob segment size (`snaptype.CaplinMergeLimit`), `FromSlot < ToSlot`, and `ToSlot <= FrozenBlobs()`: `FrozenBlobs` is an exclusive end, so the newest frozen segment can be repaired. Unfrozen ranges keep their path: `blob-archive-store-fill` and the antiquary.
-- **Per-segment replacement with rollback.** For each segment: set the original `.seg`, `.idx` and their `.torrent` files aside under `<datadir>/blob-repair/`, fill the blob store for the segment's slots from the endpoints, dump the segment, run the integrity check on it. Any failure restores the originals byte for byte and removes the new files. On success the set-aside originals are deleted. Segments repaired before a failing one stay repaired. A rerun converges. Rejected: a directory exchange or a transaction journal; each file name is always either the original or a checked rebuild.
-- **Hot store rows are temporary.** The rows the fill writes for a repaired range are removed after its dump: the node never reads below the frontier.
-- **The local lock follows the repair.** When `preverified.toml` pins a repaired `.seg` or `.idx`, its entry is rewritten to the new torrent infohash; every other entry stays as it was. Without this, `dump-blobs-snapshots` refuses the range again and `snapshots reset` would delete the repaired file as foreign. Rejected: deleting the entries (the same reset problem) and leaving them stale.
+- **Whole frozen segments only.** The range is `[FromSlot, ToSlot)`. Both bounds are multiples of the blob segment size (`snaptype.CaplinMergeLimit`), `FromSlot < ToSlot`, and `ToSlot <= FrozenBlobs()`. The frontier is exclusive, so the newest frozen segment can be repaired. Before moving files, reject any overlapping blob segment that does not cover exactly one aligned segment of 10000 slots. Unfrozen ranges keep their path: `blob-archive-store-fill` and the antiquary.
+- **Per-segment replacement with rollback.** Set aside the original index and torrents in `<datadir>/blob-repair/`. Move the original segment last. Rebuild and check the segment, then save the original lock before replacing it. Rename the backup directory to `blob-repair.done` to commit. Under the datadir flock, a rerun deletes committed backups and restores uncommitted files before checking the frozen frontier. Earlier committed segments stay repaired.
+- **The node's blob store stays untouched.** The fill writes into a temporary store under `<datadir>/blob-repair/`, removed with the backups; the repair never writes the node's blob store.
+- **The local lock follows the repair.** When `preverified.toml` pins a repaired `.seg` or `.idx`, its entry is rewritten to the new torrent infohash; every other entry stays as it was. Without this, `snapshots reset` would delete the repaired file as foreign. Rejected: deleting the entries (the same reset problem) and leaving them stale.
 
 ## PR 1 — `capcli blob-snapshots-repair`
 
@@ -64,7 +64,7 @@ Promises:
 4. A frozen segment with a damaged word (one slot's sidecars missing or altered) and an endpoint that serves the canonical sidecars: after `Run` returns nil, the segment's words equal the canonical sidecars for every slot, its `.idx` exists and opens, and `CaplinBlobSidecars` passes on it.
 5. When an endpoint cannot serve a slot of the segment, `Run` returns an error naming the slot, and the segment's `.seg`, `.idx` and `.torrent` files are byte-identical to the originals.
 6. A range of two segments where the second cannot be served: the first is repaired (promise 4 holds for it), the second keeps its originals (promise 5 holds for it), and `Run` returns an error.
-7. After a successful repair, the blob store holds no sidecars for the repaired slots, and `<datadir>/blob-repair/` holds nothing.
+7. After a successful repair, the node's blob store is unchanged, and `<datadir>/blob-repair/` does not exist.
 8. Running `Run` again on a repaired range succeeds and leaves the same segment bytes.
 
 Files: `cmd/capcli/blob_snapshots_repair.go` (new), `cmd/capcli/flags.go`, `cmd/capcli/blob_store_fill.go` and `cmd/capcli/cli.go` where the fill and dump paths need a parameter, `db/integrity/caplin_blob_integrity.go` if the check cannot be limited to a range today, tests in `cmd/capcli/blob_snapshots_repair_test.go` (new).
@@ -84,7 +84,7 @@ Promises:
 2. Every other entry of `preverified.toml` keeps its value, and no entry is added for a file the lock did not pin.
 3. Without `preverified.toml`, `Run` creates none.
 4. A failed segment leaves its lock entries unchanged.
-5. After `Run`, `capcli dump-blobs-snapshots --overwrite` for the repaired range no longer refuses it as pinned to another hash.
+5. `capcli dump-blobs-snapshots --overwrite` still refuses a pinned range, and its error names `capcli blob-snapshots-repair`.
 
 Files: `cmd/capcli/blob_snapshots_repair.go`, its test, `docs/site/...` for the operator note, both `llms-full.txt` copies if the docs change (regenerate as the docs job expects).
 
