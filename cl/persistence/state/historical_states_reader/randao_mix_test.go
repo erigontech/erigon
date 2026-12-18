@@ -18,7 +18,6 @@ package historical_states_reader
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"testing"
 
@@ -28,11 +27,8 @@ import (
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
-	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/dbcfg"
-	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -108,8 +104,8 @@ func testMix(tag, n uint64) common.Hash {
 	return h
 }
 
-// readRandaoMixesFixture stores a row for each epoch in rows and the intra mix of the state slot,
-// then reads the vector of that state.
+func mixBytes(h common.Hash) []byte { return h[:] }
+
 func readRandaoMixesFixture(t *testing.T, epoch uint64, rows []uint64) (solid.HashVectorSSZ, error) {
 	t.Helper()
 	cfg := smallRandaoCfg()
@@ -118,37 +114,32 @@ func readRandaoMixesFixture(t *testing.T, epoch uint64, rows []uint64) (solid.Ha
 	for i := range cfg.EpochsPerHistoricalVector {
 		require.NoError(t, genesisState.SetRandaoMixAt(int(i), testMix(1, i)))
 	}
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	tx, err := db.BeginRw(context.Background())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	for _, e := range rows {
-		mix := testMix(2, e)
-		require.NoError(t, tx.Put(kv.RandaoMixes, base_encoding.Encode64ToBytes4(e*cfg.SlotsPerEpoch), mix[:]))
-	}
 	slot := epoch * cfg.SlotsPerEpoch
-	intra := testMix(3, epoch)
-	require.NoError(t, tx.Put(kv.IntraRandaoMixes, base_encoding.Encode64ToBytes4(slot), intra[:]))
+	data := map[string]map[string][]byte{
+		kv.RandaoMixes:      {},
+		kv.IntraRandaoMixes: {string(base_encoding.Encode64ToBytes4(slot)): mixBytes(testMix(3, epoch))},
+	}
+	for _, e := range rows {
+		data[kv.RandaoMixes][string(base_encoding.Encode64ToBytes4(e*cfg.SlotsPerEpoch))] = mixBytes(testMix(2, e))
+	}
 
 	r := NewHistoricalStatesReader(cfg, nil, nil, genesisState, nil, nil)
 	out := solid.NewHashVector(int(cfg.EpochsPerHistoricalVector))
-	err = r.readRandaoMixes(state_accessors.GetValFnTxAndSnapshot(tx, nil), slot, out)
+	err = r.readRandaoMixes(mockGetValFn(data), slot, out)
 	return out, err
 }
 
-func expectedRandaoVector(epoch, size uint64) []common.Hash {
+func expectedRandaoVector(epoch, size uint64, rows []uint64) []common.Hash {
 	want := make([]common.Hash, size)
-	for k := range size {
-		pos := (epoch + size - k) % size
-		switch {
-		case k == 0:
-			want[pos] = testMix(3, epoch)
-		case k > epoch:
-			want[pos] = testMix(1, pos)
-		default:
-			want[pos] = testMix(2, epoch-k)
+	for i := range size {
+		want[i] = testMix(1, i)
+	}
+	for _, e := range rows {
+		if e < epoch {
+			want[e%size] = testMix(2, e)
 		}
 	}
+	want[epoch%size] = testMix(3, epoch)
 	return want
 }
 
@@ -175,7 +166,7 @@ func TestReadRandaoMixes_CompleteRows(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := readRandaoMixesFixture(t, tc.epoch, tc.rows)
 			require.NoError(t, err)
-			want := expectedRandaoVector(tc.epoch, size)
+			want := expectedRandaoVector(tc.epoch, size, tc.rows)
 			for i := range size {
 				require.Equal(t, want[i], out.Get(i), "position %d", i)
 			}
@@ -187,4 +178,23 @@ func TestReadRandaoMixes_MissingRow(t *testing.T) {
 	rows := append(rowEpochs(13, 16), rowEpochs(17, 20)...)
 	_, err := readRandaoMixesFixture(t, 20, rows)
 	require.ErrorIs(t, err, ErrRandaoMixUnavailable)
+}
+
+func TestReadRandaoMixBySlotAndIndex_InvalidLengthNamesPosition(t *testing.T) {
+	cfg := smallRandaoCfg()
+	genesisState, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
+	require.NoError(t, err)
+	r := NewHistoricalStatesReader(cfg, nil, nil, genesisState, nil, nil)
+
+	const epoch = 3
+	slot := epoch * cfg.SlotsPerEpoch
+	data := map[string]map[string][]byte{
+		kv.IntraRandaoMixes: {string(base_encoding.Encode64ToBytes4(slot)): {1}},
+		kv.RandaoMixes:      {string(base_encoding.Encode64ToBytes4((epoch - 1) * cfg.SlotsPerEpoch)): {1}},
+	}
+
+	_, err = r.ReadRandaoMixBySlotAndIndex(mockGetValFn(data), slot, epoch)
+	require.ErrorContains(t, err, "invalid intra randao mix length 1 at slot 24")
+	_, err = r.ReadRandaoMixBySlotAndIndex(mockGetValFn(data), slot, epoch-1)
+	require.ErrorContains(t, err, "invalid mix length 1 at epoch 2")
 }

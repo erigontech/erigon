@@ -95,7 +95,7 @@ func getKvGetterForStateTable(db kv.RoDB, tableName string) KeyValueGetter {
 	}
 }
 
-func requireEpochRows(cfg *clparams.BeaconChainConfig, table string, firstSlot uint64, getter KeyValueGetter) KeyValueGetter {
+func requireEpochRows(cfg *clparams.BeaconChainConfig, table string, firstSlot uint64, wordLen int, getter KeyValueGetter) KeyValueGetter {
 	return func(slot uint64) ([]byte, []byte, error) {
 		key, value, err := getter(slot)
 		if err != nil {
@@ -104,21 +104,25 @@ func requireEpochRows(cfg *clparams.BeaconChainConfig, table string, firstSlot u
 		if cfg != nil && slot%cfg.SlotsPerEpoch == 0 && slot >= firstSlot && len(value) == 0 {
 			return nil, nil, fmt.Errorf("%w: %s slot %d", errIncompleteStateRange, table, slot)
 		}
+		if wordLen != 0 && len(value) != 0 && len(value) != wordLen {
+			return nil, nil, fmt.Errorf("%s slot %d: expected %d bytes, got %d", table, slot, wordLen, len(value))
+		}
 		return key, value, nil
 	}
 }
 
 func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) SnapshotTypes {
-	var gloasForkSlot uint64
+	var gloasForkSlot, randaoMixesFirstSlot uint64
 	if cfg != nil {
+		randaoMixesFirstSlot = cfg.RoundSlotToEpoch(cfg.GenesisSlot)
 		if hi, lo := bits.Mul64(cfg.GloasForkEpoch, cfg.SlotsPerEpoch); hi != 0 {
 			gloasForkSlot = math.MaxUint64
 		} else {
 			gloasForkSlot = lo
 		}
 	}
-	ptcWindowEpochGetter := requireEpochRows(cfg, kv.PtcWindowEpochTable, gloasForkSlot, getKvGetterForStateTable(db, kv.PtcWindowEpochTable))
-	randaoMixesGetter := requireEpochRows(cfg, kv.RandaoMixes, 0, getKvGetterForStateTable(db, kv.RandaoMixes))
+	ptcWindowEpochGetter := requireEpochRows(cfg, kv.PtcWindowEpochTable, gloasForkSlot, 0, getKvGetterForStateTable(db, kv.PtcWindowEpochTable))
+	randaoMixesGetter := requireEpochRows(cfg, kv.RandaoMixes, randaoMixesFirstSlot, length.Hash, getKvGetterForStateTable(db, kv.RandaoMixes))
 	return SnapshotTypes{
 		KeyValueGetters: map[string]KeyValueGetter{
 			kv.ValidatorEffectiveBalance:     getKvGetterForStateTable(db, kv.ValidatorEffectiveBalance),

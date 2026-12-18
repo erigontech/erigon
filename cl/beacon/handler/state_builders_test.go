@@ -157,18 +157,12 @@ func TestPostStateBuildersRejectsPreGloasAndMissingState(t *testing.T) {
 }
 
 func TestPostStateBuildersArchiveStateMissingRandaoMixReturns404(t *testing.T) {
-	handler, _, _ := setupStateBuildersHandler(t)
-	fcu := handler.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)
-	fcu.StateAtBlockRootVal = nil
+	handler, postState, _ := setupStateBuildersHandler(t)
 	slotsPerEpoch := handler.beaconChainCfg.SlotsPerEpoch
-	var slot *uint64
-	require.NoError(t, handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) (err error) {
-		if slot, err = beacon_indicies.ReadBlockSlotByBlockRoot(tx, fcu.HeadVal); err != nil {
-			return err
-		}
-		return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4((*slot/slotsPerEpoch-1)*slotsPerEpoch))
+	require.NoError(t, handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4((postState.Slot()/slotsPerEpoch-1)*slotsPerEpoch))
 	}))
-	resp, _ := postStateBuilders(t, handler, strconv.FormatUint(*slot, 10), `{}`)
+	resp, _ := postStateBuilders(t, handler, strconv.FormatUint(postState.Slot(), 10), `{}`)
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusNotFound, resp.StatusCode)
 }

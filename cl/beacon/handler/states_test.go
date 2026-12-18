@@ -191,30 +191,18 @@ func TestGetStateRoot(t *testing.T) {
 }
 
 func TestGetStateFullMissingRandaoMixReturns404(t *testing.T) {
-	db, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
-	var err error
-	fcu.HeadVal, err = blocks[len(blocks)-1].Block.HashSSZ()
-	require.NoError(t, err)
-	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
-	fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: fcu.HeadSlotVal / 32, Root: fcu.HeadVal}
-
-	epoch := postState.Slot() / handler.beaconChainCfg.SlotsPerEpoch
+	db, _, _, _, postState, handler, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	slotsPerEpoch := handler.beaconChainCfg.SlotsPerEpoch
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4((epoch-1)*handler.beaconChainCfg.SlotsPerEpoch))
+		return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4((postState.Slot()/slotsPerEpoch-1)*slotsPerEpoch))
 	}))
 
-	server := httptest.NewServer(handler.mux)
-	defer server.Close()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/eth/v2/debug/beacon/states/"+strconv.FormatUint(postState.Slot(), 10), nil)
-	require.NoError(t, err)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v2/debug/beacon/states/"+strconv.FormatUint(postState.Slot(), 10), nil)
 	req.Header.Set("Accept", "application/octet-stream")
-	resp, err := http.DefaultClient.Do(req)
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusNotFound, resp.StatusCode, string(body))
-	require.Contains(t, string(body), "randao mix")
+	rec := httptest.NewRecorder()
+	handler.mux.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "randao mix")
 }
 
 func TestGetStateFullHistorical(t *testing.T) {

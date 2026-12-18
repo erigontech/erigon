@@ -17,73 +17,62 @@
 package snapshotsync
 
 import (
-	"context"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/persistence/base_encoding"
-	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/dbcfg"
-	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
-	"github.com/erigontech/erigon/node/ethconfig"
 )
-
-// dumpRandaoMixesTestRange dumps [0, to) of RandaoMixes with the production getter over a DB that holds a row at each slot in rows.
-func dumpRandaoMixesTestRange(t *testing.T, cfg *clparams.BeaconChainConfig, rows []uint64, to uint64) []string {
-	t.Helper()
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
-		for _, slot := range rows {
-			if err := tx.Put(kv.RandaoMixes, base_encoding.Encode64ToBytes4(slot), []byte{byte(slot), 1}); err != nil {
-				return err
-			}
-		}
-		return nil
-	}))
-	types := SnapshotTypes{
-		KeyValueGetters: map[string]KeyValueGetter{kv.RandaoMixes: MakeCaplinStateSnapshotsTypes(db, cfg).KeyValueGetters[kv.RandaoMixes]},
-		Compression:     map[string]bool{},
-	}
-	dirs := datadir.New(t.TempDir())
-	require.NoError(t, os.MkdirAll(dirs.SnapCaplin, 0o755))
-	require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
-	snapshots := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: "test"}, dirs, types, log.New())
-	t.Cleanup(snapshots.Close)
-	require.NoError(t, snapshots.DumpCaplinState(context.Background(), to, to, 0, dirs, 1, log.LvlDebug, log.New()))
-	files, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*.seg"))
-	require.NoError(t, err)
-	return files
-}
 
 func TestDumpRandaoMixes(t *testing.T) {
 	for _, slotsPerEpoch := range []uint64{8, 16} {
 		cfg := clparams.MainnetBeaconConfig
 		cfg.SlotsPerEpoch = slotsPerEpoch
 		to := 2 * slotsPerEpoch
+		mix := func(slot uint64) []byte {
+			return append(make([]byte, 31), byte(slot))
+		}
 
 		t.Run("missing epoch start row freezes nothing", func(t *testing.T) {
-			files := dumpRandaoMixesTestRange(t, &cfg, []uint64{0}, to)
+			files, err := dumpEpochRowsTestRange(t, &cfg, kv.RandaoMixes, map[uint64][]byte{0: mix(0)}, to)
+			require.NoError(t, err)
 			require.Empty(t, files)
 		})
 
 		t.Run("complete rows are written, other slots stay empty", func(t *testing.T) {
-			files := dumpRandaoMixesTestRange(t, &cfg, []uint64{0, slotsPerEpoch}, to)
+			rows := map[uint64][]byte{0: mix(0), slotsPerEpoch: mix(slotsPerEpoch)}
+			files, err := dumpEpochRowsTestRange(t, &cfg, kv.RandaoMixes, rows, to)
+			require.NoError(t, err)
 			require.Len(t, files, 1)
 			words := readSegmentWords(t, files[0])
 			require.Len(t, words, int(to))
 			for slot, word := range words {
 				if uint64(slot)%slotsPerEpoch == 0 {
-					require.Equal(t, []byte{byte(slot), 1}, word)
+					require.Equal(t, mix(uint64(slot)), word)
 				} else {
 					require.Empty(t, word)
 				}
 			}
+		})
+
+		t.Run("row of wrong length is rejected", func(t *testing.T) {
+			rows := map[uint64][]byte{0: mix(0), slotsPerEpoch: {1, 2, 3}}
+			_, err := dumpEpochRowsTestRange(t, &cfg, kv.RandaoMixes, rows, to)
+			require.ErrorContains(t, err, "expected 32 bytes, got 3")
+		})
+
+		t.Run("rows are required from the genesis epoch on", func(t *testing.T) {
+			genesisCfg := cfg
+			genesisCfg.GenesisSlot = slotsPerEpoch
+
+			files, err := dumpEpochRowsTestRange(t, &genesisCfg, kv.RandaoMixes, nil, slotsPerEpoch)
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+
+			files, err = dumpEpochRowsTestRange(t, &genesisCfg, kv.RandaoMixes, map[uint64][]byte{0: mix(0)}, to)
+			require.NoError(t, err)
+			require.Empty(t, files)
 		})
 	}
 }

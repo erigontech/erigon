@@ -1005,7 +1005,7 @@ func (r *HistoricalStatesReader) ReadRandaoMixBySlotAndIndex(kvGetter state_acce
 			return common.Hash{}, fmt.Errorf("%w at slot %d", ErrRandaoMixUnavailable, slot)
 		}
 		if len(intraRandaoMix) != 32 {
-			return common.Hash{}, fmt.Errorf("invalid intra randao mix length %d", len(intraRandaoMix))
+			return common.Hash{}, fmt.Errorf("invalid intra randao mix length %d at slot %d", len(intraRandaoMix), slot)
 		}
 		return common.BytesToHash(intraRandaoMix), nil
 	}
@@ -1022,7 +1022,7 @@ func (r *HistoricalStatesReader) ReadRandaoMixBySlotAndIndex(kvGetter state_acce
 		return common.Hash{}, fmt.Errorf("%w at epoch %d", ErrRandaoMixUnavailable, epochLookup)
 	}
 	if len(mixBytes) != 32 {
-		return common.Hash{}, fmt.Errorf("invalid mix length %d", len(mixBytes))
+		return common.Hash{}, fmt.Errorf("invalid mix length %d at epoch %d", len(mixBytes), epochLookup)
 	}
 	return common.BytesToHash(mixBytes), nil
 }

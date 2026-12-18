@@ -125,6 +125,15 @@ func TestHistoricalProposerDutiesMissedEpochWithoutSeedRandaoMix(t *testing.T) {
 				}))
 				status, body = dutiesSpecStatusRequest(t, h, http.MethodGet, path, "")
 				require.Equal(t, http.StatusBadRequest, status, body)
+
+				h, db, _, _ = missedEpochSetupWithReplay(t, 160, false)
+				fork.apply(h.beaconChainCfg)
+				priorSlot := epoch*cfg.SlotsPerEpoch - 1
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					return tx.Delete(kv.IntraRandaoMixes, base_encoding.Encode64ToBytes4(priorSlot))
+				}))
+				status, body = dutiesSpecStatusRequest(t, h, http.MethodGet, path, "")
+				require.Equal(t, http.StatusBadRequest, status, body)
 			})
 		}
 	}

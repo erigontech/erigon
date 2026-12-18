@@ -180,21 +180,14 @@ func TestGetCommitteesCanonicalAncestor(t *testing.T) {
 		require.Equal(t, committeesOf(t, requested, e, slotsPerEpoch), body.Data, "epoch %d", e)
 	}
 	require.Equal(t, 1, stateReads)
-}
 
-func TestGetCommitteesCanonicalAncestorMissingRandaoMixReturns404(t *testing.T) {
-	db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	slotsPerEpoch := h.beaconChainCfg.SlotsPerEpoch
-	slot := blocks[len(blocks)-1-int(slotsPerEpoch)].Block.Slot
-	lowestAvailable := uint64(0)
-	fcu.LowestAvailableSlotVal = &lowestAvailable
-	fcu.GetStateAtBlockRootFn = func(common.Hash) (*state.CachingBeaconState, error) { return nil, nil }
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4(2*slotsPerEpoch))
-	}))
-
-	rec := requireCommitteeStatus(t, h, strconv.FormatUint(slot, 10), slot/slotsPerEpoch+2, http.StatusNotFound)
-	require.Contains(t, rec.Body.String(), "randao mix")
+	t.Run("missing randao mix", func(t *testing.T) {
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4(2*slotsPerEpoch))
+		}))
+		rec := requireCommitteeStatus(t, h, stateID, epoch+2, http.StatusNotFound)
+		require.Contains(t, rec.Body.String(), "randao mix")
+	})
 }
 
 func TestGetCommitteesCanonicalAncestorWithExpiredHeadSeed(t *testing.T) {

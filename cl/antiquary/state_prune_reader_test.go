@@ -144,7 +144,7 @@ func TestPruneStateHistoricalReadsServedFromSegments(t *testing.T) {
 
 	require.NoError(t, stateSn.DumpCaplinState(ctx, boundary, statePruneTestFileSlots, 0, dirs, 1, log.LvlDebug, log.New()))
 	require.NoError(t, stateSn.OpenFolder())
-	for _, table := range []string{kv.SlotData, kv.BalancesDump, kv.BlockRoot} {
+	for _, table := range []string{kv.SlotData, kv.BalancesDump, kv.BlockRoot, kv.RandaoMixes} {
 		require.Equal(t, boundary, stateSn.ContiguousCoverageEnd(table))
 	}
 
