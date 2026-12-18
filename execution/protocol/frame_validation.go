@@ -40,29 +40,23 @@ import (
 // FrameValidation describes a successful pool simulation at one state snapshot.
 // The execution frames can still fail.
 //
-// Dependencies lists the accounts the pool watches for changes. The pool uses
-// ProxyDependencies to limit how many transactions share each proxy, since a
-// code change can force revalidation across many senders. A scanned target
-// containing DELEGATECALL or CALLCODE counts as a proxy only when reached
-// outside a PROOF frame, which forbids both opcodes.
-//
+// Dependencies lists the accounts the pool watches for changes.
 // MaxCost is the amount debited from the payer at payment approval using the
 // simulated fees. The pool reserves the full signed MaxFee, which can be higher.
 type FrameValidation struct {
-	Payer             common.Address
-	MaxCost           uint256.Int
-	PayerBalance      uint256.Int
-	Paymaster         bool
-	Deadline          uint64
-	Dependencies      []common.Address
-	ProxyDependencies []common.Address
-	Signers           []FrameSignerDependency
-	CreationNonces    []FrameCreationNonce
+	Payer          common.Address
+	MaxCost        uint256.Int
+	PayerBalance   uint256.Int
+	Paymaster      bool
+	Deadline       uint64
+	Dependencies   []common.Address
+	Signers        []FrameSignerDependency
+	CreationNonces []FrameCreationNonce
 }
 
 // FrameSignerDependency records a recovered signer's paid ECRECOVER code read,
 // including reads that reject the signer. CodeAllowed means the raw code is
-// empty or an exact EIP-7702 delegation designator.
+// empty or an EIP-7702 delegation indicator.
 // Canonical means the digest equals TXPARAM(0x08); Paymaster means the recovery
 // occurred in the separate payment frame.
 type FrameSignerDependency struct {
@@ -96,7 +90,6 @@ type frameValidationTracer struct {
 	evm          *vm.EVM
 	err          error
 	dependencies map[common.Address]struct{}
-	codeKinds    map[accounts.CodeHash]validationCodeKind
 	creations    map[common.Address]frameCreationTrace
 	recoveryHash common.Hash
 }
@@ -146,7 +139,6 @@ func ValidateFrameTransaction(evm *vm.EVM, tx *types.FrameTransaction) (*FrameVa
 		FrameValidation: FrameValidation{Deadline: prefix.deadline},
 		framePrefix:     prefix,
 		evm:             evm,
-		codeKinds:       make(map[accounts.CodeHash]validationCodeKind),
 	}
 	config, txContext := evm.Config(), evm.TxContext
 	defer evm.ResetBetweenBlocks(evm.Context, txContext, evm.TransactionState(), config, evm.ChainRules())
@@ -248,10 +240,9 @@ func (v *frameValidationTracer) fail(err error) {
 	}
 }
 
-// checkTarget records the accounts whose code affects prefix validation.
-// Outside PROOF frames, the sender's own top-level code is exempt from the
-// static scan. If the sender delegates under EIP-7702, the pool follows the
-// delegation once, records the target as a dependency and scans its code.
+// During validation, only the sender may be a delegated target, and only at
+// the top level outside PROOF frames. The pool tracks both the sender and
+// its wallet because a code change at either address can affect validation.
 func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) {
 	if v.err != nil {
 		return
@@ -260,81 +251,26 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 	if _, ok := vm.Precompiles(v.evm.ChainRules())[address]; ok {
 		return
 	}
-	ctx := v.evm.FrameContext
-	sender := address.Value() == ctx.Transaction.SenderAddress
-	mode := ctx.Transaction.Frames[ctx.Index].Mode
-	senderCodeExempt := top && sender && mode != types.FrameProof
-	ts := v.evm.TransactionState()
-	code, err := ts.ResolveCode(address, false)
+	code, err := v.evm.TransactionState().GetCode(address)
 	if err != nil {
 		v.fail(err)
 		return
 	}
-	if delegated, ok := types.ParseDelegation(code.Bytes); ok {
-		if !senderCodeExempt {
+	ctx := v.evm.FrameContext
+	mode := ctx.Transaction.Frames[ctx.Index].Mode
+	isSender := address.Value() == ctx.Transaction.SenderAddress
+	allowDelegation := top && isSender && mode != types.FrameProof
+	allowEmptyCode := isSender || (top && mode == types.FrameVerify)
+	if delegate, ok := types.ParseDelegationForExecution(code, true); ok {
+		if !allowDelegation {
 			v.fail(errors.New("delegated validation target"))
 			return
 		}
-		v.dependencies[delegated.Value()] = struct{}{}
-		address = delegated
-		code, err = ts.ResolveCode(delegated, false)
-		if err != nil {
-			v.fail(err)
-			return
-		}
-		if _, nested := types.ParseDelegation(code.Bytes); nested {
-			return
-		}
-	} else if senderCodeExempt {
-		return
+		v.dependencies[delegate.Value()] = struct{}{}
 	}
-	if code.IsEmpty() {
-		if !sender && !(top && mode == types.FrameVerify) {
-			v.fail(errors.New("validation target has no code"))
-		}
-		return
+	if len(code) == 0 && !allowEmptyCode {
+		v.fail(errors.New("validation target has no code"))
 	}
-	kind, known := v.codeKinds[code.Hash]
-	if !known {
-		kind = classifyValidationCode(code.Bytes)
-		v.codeKinds[code.Hash] = kind
-	}
-	if kind == mutableValidationCode {
-		v.fail(errors.New("mutable validation target"))
-	} else if kind == proxyValidationCode && mode != types.FrameProof && !slices.Contains(v.ProxyDependencies, address.Value()) {
-		v.ProxyDependencies = append(v.ProxyDependencies, address.Value())
-	}
-}
-
-type validationCodeKind byte
-
-const (
-	fixedValidationCode validationCodeKind = iota
-	proxyValidationCode
-	mutableValidationCode
-)
-
-// classifyValidationCode considers opcodes even on paths that simulation did not take.
-func classifyValidationCode(code []byte) validationCodeKind {
-	kind := fixedValidationCode
-	for pc := 0; pc < len(code); pc++ {
-		op := vm.OpCode(code[pc])
-		switch {
-		case op == vm.SETCODEFROM:
-			return mutableValidationCode
-		case op == vm.DELEGATECALL || op == vm.CALLCODE:
-			kind = proxyValidationCode
-		case op.IsPushWithImmediateArgs():
-			pc += int(op-vm.PUSH1) + 1
-		case op == vm.DUPN || op == vm.SWAPN || op == vm.EXCHANGE:
-			// PUSH1 through PUSH32 are invalid operands here. Jump destination analysis
-			// treats them as opcodes, so this scan must skip their data the same way.
-			if pc+1 < len(code) && !vm.OpCode(code[pc+1]).IsPushWithImmediateArgs() {
-				pc++
-			}
-		}
-	}
-	return kind
 }
 
 func (v *frameValidationTracer) beforeFrame() error {
@@ -343,6 +279,15 @@ func (v *frameValidationTracer) beforeFrame() error {
 	target := accounts.InternAddress(f.ResolvedTarget(ctx.Transaction.SenderAddress))
 	if f.Mode == types.FrameProof && v.evm.IsProtocolVerifier(target) {
 		return nil
+	}
+	if ctx.Index == v.deploymentFrame {
+		hash, err := v.evm.TransactionState().GetCodeHash(accounts.InternAddress(ctx.Transaction.SenderAddress))
+		if err != nil {
+			return err
+		}
+		if !hash.IsEmpty() {
+			return errors.New("deployment frame sender already has code")
+		}
 	}
 	v.checkTarget(target, true)
 	if ctx.Index == v.paymentFrame {
@@ -389,8 +334,6 @@ func (v *frameValidationTracer) afterFrame() error {
 }
 
 func (v *frameValidationTracer) onAccountRead(addr accounts.Address) {
-	// SETCODEFROM also emits this hook, but any attempt rejects the prefix.
-	// Only ECRECOVER reads can contribute to a successful validation result.
 	ctx := v.evm.FrameContext
 	if addr.Value() == ctx.Transaction.SenderAddress {
 		return
@@ -412,8 +355,8 @@ func (v *frameValidationTracer) onAccountRead(addr accounts.Address) {
 }
 
 func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, opErr error) {
-	// Attempting SETCODEFROM disqualifies the validation prefix even if the opcode faults.
-	if v.err != nil || (opErr != nil && vm.OpCode(op) != vm.SETCODEFROM) {
+	// Attempting SETSELFDELEGATE disqualifies the validation prefix even if the opcode faults.
+	if v.err != nil || (opErr != nil && vm.OpCode(op) != vm.SETSELFDELEGATE) {
 		return
 	}
 	ctx := v.evm.FrameContext
@@ -424,7 +367,7 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 	case vm.BLOCKHASH, vm.COINBASE, vm.NUMBER, vm.SLOTNUM, vm.DIFFICULTY, vm.GASLIMIT,
 		vm.GASPRICE, vm.BASEFEE, vm.BLOBBASEFEE,
 		vm.BALANCE, vm.SELFBALANCE,
-		vm.INVALID, vm.SELFDESTRUCT, vm.SETCODEFROM:
+		vm.INVALID, vm.SELFDESTRUCT, vm.SETSELFDELEGATE:
 		banned = true
 	case vm.TIMESTAMP:
 		frame := &ctx.Transaction.Frames[ctx.Index]

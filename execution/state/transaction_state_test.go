@@ -1388,6 +1388,20 @@ func TestNewPooledHitStartsLikeMiss(t *testing.T) {
 	require.Equal(t, missNoConflictDetection, hit.noConflictDetection)
 }
 
+func TestPooledStateWithoutLogsReadsLikeNew(t *testing.T) {
+	withSlotPool(t)
+	ts := NewPooled(NewNoopReader())
+	require.Nil(t, ts.GetLogs(0, common.Hash{}, 1, common.Hash{}))
+	require.Nil(t, ts.GetRawLogs(0))
+	ts.AllocLog(common.Address{}, 0, 0)
+	ReleasePooled(ts)
+
+	reused := NewPooled(NewNoopReader())
+	require.Same(t, ts, reused)
+	require.Nil(t, reused.GetLogs(0, common.Hash{}, 1, common.Hash{}))
+	require.Nil(t, reused.GetRawLogs(0))
+}
+
 func TestReleasePooledKeepsAnOversizedStateOutOfThePool(t *testing.T) {
 	p := withSlotPool(t)
 	ts := NewPooled(NewNoopReader())

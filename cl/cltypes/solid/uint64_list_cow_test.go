@@ -194,10 +194,14 @@ func (l *liveUint64List) check(t testing.TB, label string) {
 		ranged = append(ranged, v)
 		return i < n
 	})
-	require.Equal(t, append([]uint64{}, l.model...), ranged, label)
+	if !slices.Equal(l.model, ranged) {
+		require.Equal(t, append([]uint64{}, l.model...), ranged, label)
+	}
 	root, err := l.hash()
 	require.NoError(t, err, label)
-	require.Equal(t, uint64ModelRoot(t, l.model, uint64TestLimit, l.progressive), root, label)
+	if want := uint64ModelRoot(t, l.model, uint64TestLimit, l.progressive); want != root {
+		require.Equal(t, want, root, label)
+	}
 }
 
 // uint64EdgeLengths are value counts around leaf, chunk and progressive segment boundaries.

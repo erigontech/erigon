@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -38,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
+	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format/getters"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -391,7 +393,7 @@ func writeCaplinSegmentVersion(t *testing.T, dirs datadir.Dirs, sType snaptype.T
 	require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 1, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
 }
 
-// ReadHeader picks its segment through a pinned single-file view, so the word it decodes
+// ReadHeader picks its segment through a pinned view, so the word it decodes
 // has to be the one stored at the slot asked for - and a slot with no block, or one past
 // the last segment, has to come back empty rather than as a decode error.
 func TestReadHeaderReadsSlotFromSegment(t *testing.T) {
@@ -1443,4 +1445,332 @@ func TestBlobCountFromBlocksRejectsMissingCanonicalChild(t *testing.T) {
 		return countErr
 	})
 	require.ErrorContains(t, err, "canonical block at slot 8 is missing")
+}
+
+func writeGloasGenesis(t *testing.T) (kv.RwDB, *cltypes.SignedBeaconBlock, common.Hash) {
+	t.Helper()
+	cfg := &clparams.MainnetBeaconConfig
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	genesis := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+	genesis.Block.StateRoot = common.Hash{1}
+	root, err := genesis.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, genesis, true)
+	}))
+	return db, genesis, root
+}
+
+func writeGloasGenesisSegment(t *testing.T, dirs datadir.Dirs, genesis *cltypes.SignedBeaconBlock) {
+	t.Helper()
+	writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, 0, snaptype.CaplinMergeLimit, true, func(slot uint64) []byte {
+		if slot == 0 {
+			return blockSnapshotWord(t, genesis)
+		}
+		return nil
+	})
+}
+
+func TestGenesisBlockIsReadFromTheDBWithoutSnapshots(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	db, genesis, root := writeGloasGenesis(t)
+
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	require.Zero(t, snapshots.BlocksAvailable())
+	reader := NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, cfg)
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		header, err := reader.ReadHeaderByRoot(t.Context(), tx, root)
+		require.NoError(t, err)
+		require.NotNil(t, header, "header by root")
+		require.Equal(t, genesis.Block.StateRoot, header.Header.Root)
+
+		bySlot, err := reader.ReadBlockBySlot(t.Context(), tx, 0)
+		require.NoError(t, err)
+		require.NotNil(t, bySlot, "block by slot")
+
+		stored, err := reader.ReadBeaconBlockBodyBySlot(t.Context(), tx, 0)
+		require.NoError(t, err)
+		require.NotNil(t, stored, "stored block by slot")
+
+		byRoot, err := reader.ReadBlockByRoot(t.Context(), tx, root)
+		require.NoError(t, err)
+		require.NotNil(t, byRoot, "block by root")
+		return nil
+	}))
+}
+
+func TestGenesisBlockIsReadFromTheSegmentWhenFrozen(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	genesis := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+	genesis.Block.StateRoot = common.Hash{1}
+	dirs := datadir.New(t.TempDir())
+	writeGloasGenesisSegment(t, dirs, genesis)
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	reader := NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, cfg)
+
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		block, err := reader.ReadBlockBySlot(t.Context(), tx, 0)
+		require.NoError(t, err)
+		require.NotNil(t, block, "the DB is empty, so the block must come from the segment")
+		require.Equal(t, genesis.Block.StateRoot, block.Block.StateRoot)
+		return nil
+	}))
+}
+
+func TestReadBlockBySlotWithoutTransactionReturnsError(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	reader := NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, cfg)
+
+	var err error
+	require.NotPanics(t, func() {
+		_, err = reader.ReadBlockBySlot(t.Context(), nil, 0)
+	})
+	require.EqualError(t, err, "no mdbx transaction provided for slot 0")
+}
+
+type snapshotChangeTx struct {
+	kv.Tx
+	table  string
+	change func() error
+}
+
+func (tx snapshotChangeTx) GetOne(table string, key []byte) ([]byte, error) {
+	if table == tx.table {
+		if err := tx.change(); err != nil {
+			return nil, err
+		}
+	}
+	return tx.Tx.GetOne(table, key)
+}
+
+func TestGenesisReadsKeepPinnedView(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	db, genesis, root := writeGloasGenesis(t)
+
+	dirs := datadir.New(t.TempDir())
+	sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
+	t.Cleanup(sn.Close)
+	require.NoError(t, sn.OpenFolder())
+	writeGloasGenesisSegment(t, dirs, genesis)
+	require.Zero(t, sn.BlocksAvailable())
+	reader := NewBeaconSnapshotReader(sn, unavailableExecutionBlockReader{}, cfg)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		publish := snapshotChangeTx{Tx: tx, table: kv.BlockRootToSlot, change: sn.OpenFolder}
+		block, err := reader.ReadBlockByRoot(t.Context(), publish, root)
+		require.NoError(t, err)
+		require.Positive(t, sn.BlocksAvailable())
+		require.NotNil(t, block, "read genesis from DB after the first segment opens")
+
+		retire := snapshotChangeTx{Tx: tx, table: kv.CanonicalBlockRoots, change: func() error {
+			return sn.OpenList(nil, false)
+		}}
+		header, err := reader.ReadHeaderByRoot(t.Context(), retire, root)
+		require.NoError(t, err)
+		require.Zero(t, sn.BlocksAvailable())
+		require.NotNil(t, header, "read the pinned header after the segment retires")
+		require.Equal(t, genesis.Block.StateRoot, header.Header.Root)
+		return nil
+	}))
+}
+
+var beaconReadMethods = []string{"ReadBlockBySlot", "ReadBeaconBlockBodyBySlot", "ReadBlindedBlockBySlot", "ReadBlockByRoot", "ReadHeaderByRoot"}
+
+func readerWithBeaconSegment(t *testing.T, from uint64, blocks ...*cltypes.SignedBeaconBlock) (BeaconSnapshotReader, kv.RwDB) {
+	t.Helper()
+	cfg := &clparams.MainnetBeaconConfig
+	dirs := datadir.New(t.TempDir())
+	end := from + snaptype.CaplinMergeLimit
+	words := make(map[uint64][]byte, len(blocks))
+	for _, block := range blocks {
+		words[block.Block.Slot] = blockSnapshotWord(t, block)
+	}
+	writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, from, end, true, func(slot uint64) []byte { return words[slot] })
+	sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
+	t.Cleanup(sn.Close)
+	require.NoError(t, sn.OpenFolder())
+	view := sn.View()
+	defer view.Close()
+	segments := view.BeaconBlocks()
+	require.Len(t, segments, 1)
+	require.Equal(t, from, segments[0].From())
+	require.Equal(t, end, segments[0].To())
+	require.Equal(t, end-1, sn.BlocksAvailable())
+	el := getters.NewExecutionEngineReader(t.Context(), nil)
+	el.SetBeaconChainConfig(cfg)
+	return NewBeaconSnapshotReader(sn, el, cfg), mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+}
+
+func rangeBlock(slot uint64) *cltypes.SignedBeaconBlock {
+	b := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+	b.Block.Slot = slot
+	b.Block.ProposerIndex = slot + 17
+	b.Block.StateRoot = common.BytesToHash(dbutils.EncodeBlockNumber(slot + 91))
+	b.Signature = common.Bytes96{0xaa, byte(slot)}
+	return b
+}
+
+func storeRangeBlock(t *testing.T, db kv.RwDB, b *cltypes.SignedBeaconBlock, canonical bool) common.Hash {
+	t.Helper()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, b, canonical)
+	}))
+	root, err := b.Block.HashSSZ()
+	require.NoError(t, err)
+	return root
+}
+
+func checkBeaconRead(t *testing.T, reader BeaconSnapshotReader, db kv.RoDB, method string, slot uint64, root common.Hash, want *cltypes.SignedBeaconBlock) {
+	t.Helper()
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	var header *cltypes.SignedBeaconBlockHeader
+	var block *cltypes.SignedBeaconBlock
+	switch method {
+	case "ReadBlockBySlot":
+		block, err = reader.ReadBlockBySlot(t.Context(), tx, slot)
+	case "ReadBeaconBlockBodyBySlot":
+		block, err = reader.ReadBeaconBlockBodyBySlot(t.Context(), tx, slot)
+	case "ReadBlockByRoot":
+		block, err = reader.ReadBlockByRoot(t.Context(), tx, root)
+	case "ReadHeaderByRoot":
+		header, err = reader.ReadHeaderByRoot(t.Context(), tx, root)
+	case "ReadBlindedBlockBySlot":
+		var blinded *cltypes.SignedBlindedBeaconBlock
+		blinded, err = reader.ReadBlindedBlockBySlot(t.Context(), tx, slot)
+		if err == nil && blinded != nil {
+			header = blinded.SignedBeaconBlockHeader()
+		}
+	default:
+		t.Fatalf("unknown beacon reader %q", method)
+	}
+	require.NoError(t, err)
+	if block != nil {
+		header = block.SignedBeaconBlockHeader()
+	}
+	if want == nil {
+		require.Nilf(t, header, "%s at slot %d for root %s", method, slot, root)
+		return
+	}
+	if header == nil {
+		t.Fatalf("%s at slot %d returned nil", method, slot)
+	}
+	wantRoot, err := want.Block.HashSSZ()
+	require.NoError(t, err)
+	gotRoot, err := header.Header.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, wantRoot, gotRoot, "%s at slot %d", method, slot)
+	require.Equal(t, want.Signature, header.Signature, "%s signature at slot %d", method, slot)
+}
+
+func checkMDBXBeaconReads(t *testing.T, method string, from uint64, slots ...uint64) {
+	t.Helper()
+	reader, db := readerWithBeaconSegment(t, from)
+	for i, slot := range slots {
+		t.Run(fmt.Sprintf("from_%d/slot_%d", from, slot), func(t *testing.T) {
+			block := rangeBlock(slot)
+			if i == 1 {
+				block = blockWithPayload(t, clparams.DenebVersion, slot)
+				payload := block.Block.Body.ExecutionPayload
+				payload.BlockHash = common.BytesToHash(dbutils.EncodeBlockNumber(slot + 113))
+				payload.BlockNumber = slot + 53
+				switch method {
+				case "ReadBlockBySlot", "ReadBlockByRoot":
+					body := payload.Body()
+					reader.CacheBlockBody(payload.BlockNumber, payload.BlockHash, body.Transactions, body.Withdrawals)
+				case "ReadBeaconBlockBodyBySlot":
+					payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
+					payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(clparams.MainnetBeaconConfig.MaxWithdrawalsPerPayload), 44)
+				}
+			}
+			root := storeRangeBlock(t, db, block, true)
+			if method == "ReadHeaderByRoot" && i == 1 {
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					return tx.Delete(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, root))
+				}))
+			}
+			sibling := rangeBlock(slot)
+			sibling.Block.ProposerIndex++
+			siblingRoot := storeRangeBlock(t, db, sibling, false)
+			require.NotEqual(t, root, siblingRoot)
+			checkBeaconRead(t, reader, db, method, slot, root, block)
+			if method == "ReadBlockByRoot" || method == "ReadHeaderByRoot" {
+				checkBeaconRead(t, reader, db, method, slot, siblingRoot, sibling)
+			}
+		})
+	}
+}
+
+func TestBeaconReadersBelowFirstSegment(t *testing.T) {
+	for _, method := range beaconReadMethods {
+		t.Run(method, func(t *testing.T) {
+			const L = snaptype.CaplinMergeLimit
+			for _, from := range []uint64{L, 3 * L} {
+				checkMDBXBeaconReads(t, method, from, from-1, from-L/2-17, 0)
+			}
+		})
+	}
+}
+
+func TestBeaconReadersUseCoveredSegment(t *testing.T) {
+	const L = snaptype.CaplinMergeLimit
+	blocks := []*cltypes.SignedBeaconBlock{rangeBlock(L), rangeBlock(2*L - 1)}
+	reader, db := readerWithBeaconSegment(t, L, blocks...)
+	for i, block := range blocks {
+		stored := *block
+		stored.Signature[0] ^= 0xff
+		root := storeRangeBlock(t, db, &stored, true)
+		if i == 1 {
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				if err := tx.Delete(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, root)); err != nil {
+					return err
+				}
+				return tx.Delete(kv.BeaconBlockHeaders, root[:])
+			}))
+		}
+		sibling := rangeBlock(block.Block.Slot)
+		sibling.Block.ProposerIndex++
+		siblingRoot := storeRangeBlock(t, db, sibling, false)
+		require.NotEqual(t, root, siblingRoot)
+		for _, method := range beaconReadMethods {
+			checkBeaconRead(t, reader, db, method, block.Block.Slot, root, block)
+		}
+		for _, method := range []string{"ReadBlockByRoot", "ReadHeaderByRoot"} {
+			checkBeaconRead(t, reader, db, method, block.Block.Slot, siblingRoot, nil)
+		}
+	}
+	for _, slot := range []uint64{L + 1, 2*L - 2} {
+		root := storeRangeBlock(t, db, rangeBlock(slot), true)
+		for _, method := range beaconReadMethods {
+			checkBeaconRead(t, reader, db, method, slot, root, nil)
+		}
+	}
+}
+
+func TestBeaconReadersOutsideSegmentBounds(t *testing.T) {
+	const L = snaptype.CaplinMergeLimit
+	for _, method := range beaconReadMethods {
+		t.Run(method, func(t *testing.T) {
+			checkMDBXBeaconReads(t, method, L, 2*L, 3*L+53)
+		})
+	}
+	reader, db := readerWithBeaconSegment(t, L)
+	for _, slot := range []uint64{0, L - 1} {
+		root := common.BytesToHash(dbutils.EncodeBlockNumber(slot + 47))
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.WriteHeaderSlot(tx, root, slot)
+		}))
+		for _, method := range beaconReadMethods {
+			checkBeaconRead(t, reader, db, method, slot, root, nil)
+		}
+	}
 }
