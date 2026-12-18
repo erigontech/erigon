@@ -485,6 +485,18 @@ func (f *ForkChoiceStorageMock) AttesterSlashingOversized(attesterSlashing *clty
 	return f.AttesterSlashingOversizedFn != nil && f.AttesterSlashingOversizedFn(attesterSlashing, slot)
 }
 
+func (f *ForkChoiceStorageMock) BlockAttesterSlashingsOversized(block *cltypes.BeaconBlock) bool {
+	if block == nil || block.Body == nil || block.Body.AttesterSlashings == nil {
+		return false
+	}
+	for i := range block.Body.AttesterSlashings.Len() {
+		if f.AttesterSlashingOversized(block.Body.AttesterSlashings.Get(i), block.Slot) {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *ForkChoiceStorageMock) OnAttesterSlashing(
 	attesterSlashing *cltypes.AttesterSlashing,
 	test bool,

@@ -70,6 +70,29 @@ func TestAttesterSlashingOversized(t *testing.T) {
 	}
 }
 
+func TestBlockAttesterSlashingsOversized(t *testing.T) {
+	store := newAttesterSlashingLimitTestStore(t, 2)
+	firstGloasSlot := 2 * store.beaconCfg.SlotsPerEpoch
+
+	for _, test := range []struct {
+		name     string
+		n1, n2   int
+		slot     uint64
+		disabled bool
+		want     bool
+	}{
+		{name: "one index each", n1: 1, n2: 1, slot: firstGloasSlot},
+		{name: "oversized", n1: 2, n2: 1, slot: firstGloasSlot, want: true},
+		{name: "before the activation epoch", n1: 2, n2: 2, slot: firstGloasSlot - 1},
+		{name: "enforcement disabled", n1: 2, n2: 2, slot: firstGloasSlot, disabled: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			block := newAttesterSlashingBlock(store, clparams.GloasVersion, test.slot, test.n1, test.n2)
+			require.Equal(t, test.want, BlockAttesterSlashingsOversized(store.beaconCfg, block.Block, test.disabled))
+		})
+	}
+}
+
 func newAttesterSlashingBlock(store *ForkChoiceStore, version clparams.StateVersion, slot uint64, n1, n2 int) *cltypes.SignedBeaconBlock {
 	block := cltypes.NewSignedBeaconBlock(store.beaconCfg, version)
 	block.Block.Slot = slot
