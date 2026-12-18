@@ -228,7 +228,7 @@ func BuildGenesisState(
 		}
 		genesisBid = &cltypes.ExecutionPayloadBid{
 			ParentBlockHash:       elGenesisHash,
-			BlobKzgCommitments:    *solid.NewStaticProgressiveListSSZ[*cltypes.KZGCommitment](int(cfg.MaxBlobCommittmentsPerBlock), 48),
+			BlobKzgCommitments:    *solid.NewStaticProgressiveListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobCommitmentsForConfig(cfg), 48),
 			ExecutionRequestsRoot: emptyRequestsRoot,
 		}
 		beaconState.SetLatestExecutionPayloadBid(genesisBid)
