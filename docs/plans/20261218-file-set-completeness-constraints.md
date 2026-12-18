@@ -253,7 +253,7 @@ over predicates B has already proved.
 `dbg.AssertEnabled` check in the tree is inert there. Whether the soak should arm
 it is a campaign decision, not this plan's.
 
-## D — from presence to coverage — first half done
+## D — from presence to coverage — done, bar the bound
 
 **The rule needed no respec.** `Archival/Lookup.lean` already models coverage:
 `Covers := Section -> Nat -> Bool` asks whether a source is held *at a

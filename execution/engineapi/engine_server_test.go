@@ -1497,11 +1497,13 @@ func TestGetBlobsV4WithTxPool(t *testing.T) {
 func TestGetBlobsReturnNullWhileSyncing(t *testing.T) {
 	hash, bundle, _ := getBlobsV4Fixture(t, 1)
 	// The download waits in the current header lookup until cleanup, so the
-	// downloader stays in the Syncing state during the test.
+	// downloader stays in the Syncing state during the test. The head it then
+	// reports sits above the chain tip below, making the request a reorg: a tip
+	// past the head is a catch-up and carries no depth cap to end the download.
 	release := make(chan struct{})
 	stub := &stubExecutionModule{currentHeaderFunc: func(context.Context) (*types.Header, error) {
 		<-release
-		return &types.Header{}, nil
+		return &types.Header{Number: *uint256.NewInt(20)}, nil
 	}}
 	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, allForksChainConfig(), ethconfig.Sync{}, nil)
 	srv := &EngineServer{logger: log.New(), blockDownloader: downloader}
