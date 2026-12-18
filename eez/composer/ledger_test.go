@@ -41,6 +41,23 @@ func blocking(t *testing.T, l *Ledger[int], cursor uint64) uint64 {
 	return h
 }
 
+// TestLedgerTracked lists the batches by height with their targets and
+// resolutions.
+func TestLedgerTracked(t *testing.T) {
+	l := NewLedger[int]()
+	require.Empty(t, l.Tracked())
+	l.Begin(Posted[int]{Height: 20, Post: posting(0xb)})
+	watch := l.Begin(Posted[int]{Height: 10, Post: posting(0xa)})
+	l.Sent(10, posting(0xa), watch, 100)
+	l.Sent(10, posting(0xa), watch+1, 102)
+	l.Sent(20, posting(0xb), watch-1, 101)
+	l.MarkSettled(10, posting(0xa))
+	require.Equal(t, []Tracked{
+		{Height: 10, Target: 100, Post: posting(0xa), Resolution: Settled},
+		{Height: 20, Target: 101, Post: posting(0xb), Resolution: Pending},
+	}, l.Tracked())
+}
+
 func TestLedger(t *testing.T) {
 	t.Run("a settlement whose posting left L1 is pending again", func(t *testing.T) {
 		l := NewLedger[int]()

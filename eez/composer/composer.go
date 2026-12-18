@@ -201,6 +201,10 @@ func (s *Settlement) Settlements(settlements func(from, to uint64) []deriver.Rec
 	s.settlements = settlements
 }
 
+// Batches returns the batches s tracks, from their sending until L1
+// finalizes them or recovery takes them, by height.
+func (s *Settlement) Batches() []Tracked { return s.ledger.Tracked() }
+
 // Close stops the observers and prevalidations.
 func (s *Settlement) Close() {
 	s.closeMu.Lock()
@@ -654,6 +658,7 @@ func (s *Settlement) send(kind emitKind, cursor uint64, terminal *types.Header, 
 			s.logger.Warn("[eez] batch not sent", "event", "eez.composer.bundle.observe_failed", "to", to, "post", hash, "err", err)
 			return
 		default:
+			s.ledger.Sent(to, hash, watch, sent.Block)
 			s.logger.Info("[eez] batch posted", "event", dispatched[kind], "from", cursor+1, "to", to, "post", hash,
 				"l1Block", sent.Block, "pinned", sent.Time != 0, "triggers", len(bundle)-1)
 		}

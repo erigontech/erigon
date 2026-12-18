@@ -24,6 +24,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -178,6 +179,30 @@ func TestHeldPoolReplacement(t *testing.T) {
 		push(t, p, bump, 0)
 		require.Equal(t, []common.Hash{{7}}, hashesOf(all(p)))
 	})
+}
+
+// TestHeldPoolCount: each direction counts the transactions queued, those in
+// flight, built into a block or past their nonce, and the arrival of the
+// oldest.
+func TestHeldPoolCount(t *testing.T) {
+	p := poolOn()
+	require.Equal(t, [2]HeldCount{}, p.Count())
+	a, b := addr(7), addr(8)
+	before := time.Now()
+	push(t, p, held(a, 0, Inbound, 1), 0)
+	after := time.Now()
+	push(t, p, held(a, 1, Inbound, 2), 0)
+	push(t, p, held(b, 0, Inbound, 3), 0)
+	push(t, p, held(a, 0, Outbound, 4), 0)
+	p.RecordBlock(all(p)[:1], at(5, 0x55))
+	_, err := p.Drain(func(seqsig.BlockID) bool { return true }, func(chains []HeldChain) (map[HeldChain]uint64, error) {
+		return map[HeldChain]uint64{{a, Inbound}: 1, {b, Inbound}: 1, {a, Outbound}: 0}, nil
+	})
+	require.NoError(t, err)
+	got := p.Count()
+	require.Equal(t, [2]int{1, 2}, [2]int{got[Inbound].Queued, got[Inbound].InFlight})
+	require.Equal(t, [2]int{1, 0}, [2]int{got[Outbound].Queued, got[Outbound].InFlight})
+	require.False(t, got[Inbound].Oldest.Before(before) || got[Inbound].Oldest.After(after))
 }
 
 // TestHeldPoolReplacementKeepsItsPlace: a replacement takes its predecessor's

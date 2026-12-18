@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -97,7 +98,30 @@ type Composer struct {
 	chain   Chain
 	x       *CrossChain
 	logger  log.Logger
+	// last is the latest Sync slot answered.
+	last atomic.Pointer[SyncSlot]
 }
+
+// SyncSlot is a rich Sync ticket a composer answered.
+type SyncSlot struct {
+	// Number and Time are the Sync block's.
+	Number, Time, Ticket uint64
+	// Outcome is built, nothing, late, not_ready or failed.
+	Outcome string
+	// Held counts the held transactions composed.
+	Held     int
+	Answered time.Time
+}
+
+// Status is what a composer holds and its latest Sync slot, nil before the
+// first.
+type Status struct {
+	Held     [2]HeldCount
+	SyncSlot *SyncSlot
+}
+
+// Status returns c's held pool and latest Sync slot.
+func (c *Composer) Status() Status { return Status{Held: c.x.Pool.Count(), SyncSlot: c.last.Load()} }
 
 var _ compose.RichComposer = (*Composer)(nil)
 
@@ -382,6 +406,26 @@ func (c *Composer) AwaitsL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
 // not ready when t's parent is not canonical here; failed when a chain cannot
 // be read or the block fails to assemble, its transactions waiting uncharged.
 func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer {
+	deadline := time.Now().Add(time.Duration(t.GetTimeLeftMs()) * time.Millisecond)
+	a := c.ticket(ctx, t)
+	slot := &SyncSlot{Number: t.GetParent().GetNumber() + 1, Time: t.GetSync().GetTarget().GetExact().GetTimestamp(), Ticket: t.GetId(), Answered: time.Now()}
+	switch {
+	case a.GetRich() != nil:
+		slot.Outcome, slot.Held = "built", len(a.GetRich().GetTxs())
+	case a.GetNothing() != nil && slot.Answered.After(deadline):
+		slot.Outcome = "late"
+	case a.GetNothing() != nil:
+		slot.Outcome = "nothing"
+	case a.GetNotReady() != "":
+		slot.Outcome = "not_ready"
+	default:
+		slot.Outcome = "failed"
+	}
+	c.last.Store(slot)
+	return a
+}
+
+func (c *Composer) ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer {
 	id := t.GetId()
 	a := &composepb.Answer{TicketId: &id}
 	fail := func(err error) *composepb.Answer {

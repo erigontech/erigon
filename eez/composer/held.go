@@ -22,6 +22,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/holiman/uint256"
 
@@ -145,7 +146,13 @@ type heldEntry struct {
 	block *seqsig.BlockID
 	// waiting: the last drain that read its sender's nonce found it passed.
 	waiting bool
+	// received is when the pool took it.
+	received time.Time
 }
+
+// queued reports whether e waits for a block, no block having taken it nor its
+// nonce passed.
+func (e *heldEntry) queued() bool { return e.block == nil && !e.waiting }
 
 // copied returns the transaction as the pool hands it out.
 func (e *heldEntry) copied() *Held {
@@ -273,7 +280,7 @@ func (p *HeldPool) push(tx *Held, onChain uint64, balance *uint256.Int) error {
 			return ErrHeldPoolFull
 		}
 		delete(p.byHash, old.Hash)
-		p.entries[at] = &heldEntry{Held: *tx}
+		p.entries[at] = &heldEntry{Held: *tx, received: time.Now()}
 		p.byHash[tx.Hash] = p.entries[at]
 		return nil
 	}
@@ -288,7 +295,7 @@ func (p *HeldPool) push(tx *Held, onChain uint64, balance *uint256.Int) error {
 	if err := p.funds(k, onChain, nil, tx, balance); err != nil {
 		return err
 	}
-	e := &heldEntry{Held: *tx}
+	e := &heldEntry{Held: *tx, received: time.Now()}
 	p.entries, p.byHash[tx.Hash] = append(p.entries, e), e
 	return nil
 }
@@ -324,7 +331,7 @@ func (p *HeldPool) fits(tx *Held, replaced *heldEntry) bool {
 		}
 		n := slotsOf(e.Raw)
 		all += n
-		if e.block == nil && !e.waiting {
+		if e.queued() {
 			open += n
 		}
 	}
@@ -680,6 +687,33 @@ func (p *HeldPool) Holds(hash common.Hash) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.byHash[hash] != nil
+}
+
+// HeldCount is what the pool holds of one direction: the transactions queued,
+// those in flight, built into a block or past their nonce and waiting for
+// finality, and when the oldest of either arrived, zero for none.
+type HeldCount struct {
+	Queued, InFlight int
+	Oldest           time.Time
+}
+
+// Count returns what the pool holds of each direction.
+func (p *HeldPool) Count() [2]HeldCount {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out [2]HeldCount
+	for _, e := range p.entries {
+		c := &out[e.Direction]
+		if e.queued() {
+			c.Queued++
+		} else {
+			c.InFlight++
+		}
+		if c.Oldest.IsZero() || e.received.Before(c.Oldest) {
+			c.Oldest = e.received
+		}
+	}
+	return out
 }
 
 // Len is the number of held transactions.

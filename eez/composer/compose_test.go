@@ -2133,6 +2133,8 @@ func TestTicketBudgetBoundsTheDrain(t *testing.T) {
 	require.NotNil(t, rich)
 	require.Len(t, rich.GetTxs(), 1)
 	require.Equal(t, first.Hash[:], rich.GetTxs()[0].GetHash())
+	slot := f.c.Status().SyncSlot
+	require.Equal(t, SyncSlot{Number: chain.syncParent(f).Number.Uint64() + 1, Time: ts, Ticket: tk.GetId(), Outcome: "built", Held: 1, Answered: slot.Answered}, *slot)
 	require.NotNil(t, built(f.pool, first))
 	require.Nil(t, built(f.pool, second))
 }
@@ -2153,7 +2155,14 @@ func TestTicketAnswers(t *testing.T) {
 	best := f.c.x.L1Head
 	down := func(context.Context) (*l1.Header, error) { return nil, errDown }
 	f.c.x.L1Head = down
+	require.Nil(t, f.c.Status().SyncSlot)
 	require.NotNil(t, f.c.Ticket(t.Context(), sync()).GetNothing(), "an empty pool")
+	require.Equal(t, "nothing", f.c.Status().SyncSlot.Outcome)
+	late := sync()
+	none := uint64(0)
+	late.TimeLeftMs = &none
+	require.NotNil(t, f.c.Ticket(t.Context(), late).GetNothing())
+	require.Equal(t, "late", f.c.Status().SyncSlot.Outcome)
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 	f.pool.RecordBlock([]*Held{trigger}, seqsig.BlockID{Number: 208, Hash: chain[208].Hash()})
 	require.NotNil(t, f.c.Ticket(t.Context(), sync()).GetNothing(), "its block stands")
@@ -2165,9 +2174,11 @@ func TestTicketAnswers(t *testing.T) {
 	live := sync()
 	live.Kind = &composepb.Ticket_Live{Live: &composepb.Unit{}}
 	require.NotEmpty(t, f.c.Ticket(t.Context(), live).GetFailed())
+	require.Equal(t, "failed", f.c.Status().SyncSlot.Outcome)
 	other := sync()
 	other.Parent.Hash = []byte{0xe}
 	require.NotEmpty(t, f.c.Ticket(t.Context(), other).GetNotReady())
+	require.Equal(t, "not_ready", f.c.Status().SyncSlot.Outcome)
 	require.Contains(t, lines.String(), "event=eez.composer.drain.parent_not_canonical")
 	unread := sync()
 	above := uint64(300)
