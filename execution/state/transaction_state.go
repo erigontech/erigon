@@ -187,7 +187,7 @@ type TransactionState struct {
 	dep                 int
 	cancel              func() // cancels the running EVM once a read dependency voids the run
 	staleStamp          uint64 // version-map write sequence when the run's reads were last known current
-	readsSinceCheck     int
+	mapReads            int    // version-map reads of the run, so only long runs are checked for stale reads
 	stateReadErr        error
 
 	// Per-attempt memo of the shared-versionMap SelfDestruct probe: it reads only
@@ -372,7 +372,7 @@ func (ts *TransactionState) Reset() {
 	ts.codeReadDuration = 0
 	ts.codeReadCount = 0
 	ts.dep = UnknownDep
-	ts.staleStamp, ts.readsSinceCheck = 0, 0
+	ts.staleStamp, ts.mapReads = 0, 0
 	ts.stateReadErr = nil
 }
 
@@ -2966,7 +2966,7 @@ func (ts *TransactionState) ResetIO() {
 	ts.reads = ReadSet{}
 	ts.writes.recycle()
 	ts.dep = UnknownDep
-	ts.staleStamp, ts.readsSinceCheck = 0, 0
+	ts.staleStamp, ts.mapReads = 0, 0
 	ts.recordAccess = false
 	ts.stateReadErr = nil
 }

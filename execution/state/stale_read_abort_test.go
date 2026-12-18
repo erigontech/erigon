@@ -32,8 +32,8 @@ func TestOverwrittenReadCancelsTheRun(t *testing.T) {
 	_, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	flushBalance(vm, addr, 1, 2)
-	for i := range staleCheckEvery {
-		_, err = ts.GetBalance(accounts.InternAddress(common.BytesToAddress([]byte{0xee, byte(i + 1)})))
+	for i := range staleCheckAfter {
+		_, err = ts.GetBalance(accounts.InternAddress(common.BytesToAddress([]byte{0xee, byte(i >> 8), byte(i)})))
 		require.NoError(t, err)
 	}
 	require.Equal(t, 1, ts.DepTxIndex(), "the run names the tx that overwrote its read")
@@ -55,8 +55,31 @@ func TestCurrentReadsKeepTheRun(t *testing.T) {
 	_, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	flushBalance(vm, accounts.InternAddress(common.HexToAddress("0xdd")), 1, 2)
-	for i := range 2 * staleCheckEvery {
-		_, err = ts.GetBalance(accounts.InternAddress(common.BytesToAddress([]byte{0xee, byte(i + 1)})))
+	for i := range 2 * staleCheckAfter {
+		_, err = ts.GetBalance(accounts.InternAddress(common.BytesToAddress([]byte{0xee, byte(i >> 8), byte(i)})))
+		require.NoError(t, err)
+	}
+	require.False(t, ts.HadInvalidRead())
+	require.Zero(t, cancels)
+}
+
+// A short run is not checked: the check costs more than a short doomed run.
+func TestShortRunIsNotChecked(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xce"))
+	vm := NewVersionMap(nil)
+	vm.InitStamps(3)
+	flushBalance(vm, addr, 0, 1)
+	ts := NewWithVersionMap(NewNoopReader(), vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 2)
+	var cancels int
+	ts.SetCancel(func() { cancels++ })
+
+	_, err := ts.GetBalance(addr)
+	require.NoError(t, err)
+	flushBalance(vm, addr, 1, 2)
+	for i := range staleCheckAfter / 4 {
+		_, err = ts.GetBalance(accounts.InternAddress(common.BytesToAddress([]byte{0xef, byte(i >> 8), byte(i)})))
 		require.NoError(t, err)
 	}
 	require.False(t, ts.HadInvalidRead())

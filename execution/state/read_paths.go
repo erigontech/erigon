@@ -1637,10 +1637,14 @@ func (ts *TransactionState) sharedCode(codeHash accounts.CodeHash) ([]byte, bool
 	return ts.codeByHash.GetCodeByHash(h[:])
 }
 
-// staleCheckEvery is how many version-map reads a run makes between checks that its earlier reads are still current.
-const staleCheckEvery = 32
+// A run is checked for stale reads only after staleCheckAfter version-map reads, then every staleCheckEvery reads:
+// only a long doomed run costs more than the check.
+const (
+	staleCheckAfter = 1024
+	staleCheckEvery = 128
+)
 
-// abortIfStale stops the run once a lower tx has overwritten a value it read: such a run cannot validate,
+// abortIfStale stops a long run once a lower tx has overwritten a value it read: such a run cannot validate,
 // and stopping it early lets its re-run start when the writer is done instead of when this run ends.
 func (ts *TransactionState) abortIfStale() {
 	vm := ts.blockState.VersionMap
@@ -1651,10 +1655,10 @@ func (ts *TransactionState) abortIfStale() {
 		ts.staleStamp = vm.WriteSeq()
 		return
 	}
-	if ts.readsSinceCheck++; ts.readsSinceCheck < staleCheckEvery || vm.QuietBelow(ts.txIndex, ts.staleStamp) {
+	if ts.mapReads++; ts.mapReads < staleCheckAfter || ts.mapReads%staleCheckEvery != 0 || vm.QuietBelow(ts.txIndex, ts.staleStamp) {
 		return
 	}
-	ts.staleStamp, ts.readsSinceCheck = vm.WriteSeq(), 0
+	ts.staleStamp = vm.WriteSeq()
 	blocker := -1
 	vm.ValidateReadSet(ts.txIndex, ts.reads, func(rv, wv Version) VersionValidity {
 		if rv == wv {
