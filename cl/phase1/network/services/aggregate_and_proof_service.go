@@ -90,12 +90,6 @@ func newSeenAggregators(epochs uint64) *seenAggregators {
 	return &seenAggregators{byEpoch: make(map[uint64]seenAggregatorEpoch), epochs: epochs}
 }
 
-func (s *seenAggregators) coveredLocked(epoch uint64, data seenAggregateData, bits []byte) bool {
-	return slices.ContainsFunc(s.byEpoch[epoch].bits[data], func(seen []byte) bool {
-		return utils.IsNonStrictSupersetBitlist(seen, bits)
-	})
-}
-
 func (s *seenAggregators) expired(epoch uint64) bool {
 	return s.maxEpoch >= s.epochs && epoch <= s.maxEpoch-s.epochs
 }
@@ -104,7 +98,9 @@ func (s *seenAggregators) checkLocked(key seenAggregateIndex, data seenAggregate
 	if root, ok := s.byEpoch[key.epoch].roots[key.index]; ok {
 		return seenAggregatorError(immediate, root, aggregateRoot)
 	}
-	if s.coveredLocked(key.epoch, data, bits) {
+	if slices.ContainsFunc(s.byEpoch[key.epoch].bits[data], func(seen []byte) bool {
+		return utils.IsNonStrictSupersetBitlist(seen, bits)
+	}) {
 		return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateAlreadyCovered)
 	}
 	return nil
@@ -121,7 +117,7 @@ func (s *seenAggregators) add(key seenAggregateIndex, root common.Hash, data see
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.expired(key.epoch) {
-		return seenAggregatorError(immediate, common.Hash{}, root)
+		return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregatorAlreadyKnown)
 	}
 	if err := s.checkLocked(key, data, bits, immediate, root); err != nil {
 		return err
