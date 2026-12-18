@@ -1,0 +1,3091 @@
+{
+  "openrpc": "1.3.2",
+  "info": {
+    "title": "EEZ node operations interface",
+    "version": "0.1.0",
+    "description": "Status and structured events of the EEZ roles a node runs: follower, sequencer, composer, prover client and the cross-chain fronts. Every role process serves its own. Fields marked x-planned are not emitted yet. See README.md for the event stream's semantics."
+  },
+  "methods": [
+    {
+      "name": "eez_followerStatus",
+      "summary": "How far the follower derived, where it takes its history and head from, and its peers.",
+      "params": [],
+      "result": {
+        "name": "status",
+        "schema": {
+          "$ref": "#/components/schemas/FollowerStatus"
+        }
+      },
+      "errors": [
+        {
+          "code": -32000,
+          "message": "no EEZ follower runs in this node"
+        }
+      ]
+    },
+    {
+      "name": "eez_sequencerStatus",
+      "summary": "What the sequencer produced.",
+      "params": [],
+      "result": {
+        "name": "status",
+        "schema": {
+          "$ref": "#/components/schemas/SequencerStatus"
+        }
+      },
+      "errors": [
+        {
+          "code": -32000,
+          "message": "no EEZ sequencer runs in this node"
+        }
+      ]
+    },
+    {
+      "name": "eez_composerStatus",
+      "summary": "The composer's held pool, link, open ticket, batches and latest Sync slot.",
+      "params": [],
+      "result": {
+        "name": "status",
+        "schema": {
+          "$ref": "#/components/schemas/ComposerStatus"
+        }
+      },
+      "errors": [
+        {
+          "code": -32000,
+          "message": "no EEZ composer runs in this node"
+        }
+      ],
+      "x-planned": true
+    },
+    {
+      "name": "eez_subscribe",
+      "summary": "Subscribes to the node's structured events. WebSocket only.",
+      "description": "Notifications arrive as eez_subscription with EventNotification params. The first carries eez.stream.opened.",
+      "params": [
+        {
+          "name": "subscriptionType",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "events"
+            ]
+          }
+        },
+        {
+          "name": "options",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/EventsOptions"
+          }
+        }
+      ],
+      "result": {
+        "name": "subscription",
+        "schema": {
+          "$ref": "#/components/schemas/Quantity"
+        }
+      },
+      "x-notification": {
+        "method": "eez_subscription",
+        "params": {
+          "$ref": "#/components/schemas/EventNotification"
+        }
+      },
+      "x-planned": true
+    },
+    {
+      "name": "eez_unsubscribe",
+      "summary": "Ends a subscription.",
+      "params": [
+        {
+          "name": "subscription",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Quantity"
+          }
+        }
+      ],
+      "result": {
+        "name": "ended",
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "x-planned": true
+    }
+  ],
+  "components": {
+    "schemas": {
+      "Hash": {
+        "type": "string",
+        "pattern": "^0x[0-9a-fA-F]{64}$",
+        "description": "32 bytes, hex."
+      },
+      "Address": {
+        "type": "string",
+        "pattern": "^0x[0-9a-fA-F]{40}$",
+        "description": "20 bytes, hex; may be EIP-55 checksummed."
+      },
+      "Quantity": {
+        "type": "string",
+        "pattern": "^0x(0|[1-9a-f][0-9a-f]*)$",
+        "description": "Unsigned integer, hex without leading zeros."
+      },
+      "Uint": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "Millis": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Milliseconds."
+      },
+      "Direction": {
+        "type": "string",
+        "enum": [
+          "inbound",
+          "outbound"
+        ],
+        "description": "inbound: an L1 transaction calling into the zone; outbound: a zone transaction calling L1."
+      },
+      "TicketKind": {
+        "type": "string",
+        "enum": [
+          "live",
+          "future",
+          "sync_plain",
+          "sync"
+        ],
+        "description": "sync_plain: a Sync block without cross-chain effects; sync: one with the held transactions a composer can settle."
+      },
+      "BlockKind": {
+        "type": "string",
+        "enum": [
+          "live",
+          "future",
+          "sync"
+        ]
+      },
+      "Level": {
+        "type": "string",
+        "enum": [
+          "crit",
+          "error",
+          "warn",
+          "info",
+          "debug",
+          "trace"
+        ]
+      },
+      "BlockRef": {
+        "type": "object",
+        "description": "A block.",
+        "properties": {
+          "number": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "hash": {
+            "$ref": "#/components/schemas/Hash"
+          }
+        },
+        "required": [
+          "number",
+          "hash"
+        ]
+      },
+      "Settlement": {
+        "type": "object",
+        "description": "A batch settlement on L1 and the L2 block it ended at.",
+        "properties": {
+          "l1Block": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "l1BlockHash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "txHash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "l2Block": {
+            "$ref": "#/components/schemas/Quantity"
+          }
+        },
+        "required": [
+          "l1Block",
+          "l1BlockHash",
+          "txHash",
+          "l2Block"
+        ]
+      },
+      "Anchor": {
+        "type": "object",
+        "description": "L1's finalized block and the zone's root there, as boot read them.",
+        "properties": {
+          "l1Block": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "l1BlockHash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "root": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when the zone is not registered at that block."
+          },
+          "l2Block": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null until the local chain holds the root."
+          }
+        },
+        "required": [
+          "l1Block",
+          "l1BlockHash",
+          "root",
+          "l2Block"
+        ]
+      },
+      "SignedHead": {
+        "type": "object",
+        "description": "Latest head of a signing source.",
+        "properties": {
+          "signer": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "epochMs": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Start of the signing process, Unix milliseconds."
+          },
+          "counter": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "number": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "hash": {
+            "$ref": "#/components/schemas/Hash"
+          }
+        },
+        "required": [
+          "signer",
+          "epochMs",
+          "counter",
+          "number",
+          "hash"
+        ]
+      },
+      "FollowerStatus": {
+        "type": "object",
+        "description": "Result of eez_followerStatus.",
+        "properties": {
+          "l1Scanned": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Last L1 block the follower read."
+          },
+          "l1Finalized": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "L1's finalized block."
+          },
+          "cursor": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Last L2 block derived."
+          },
+          "safe": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Safe L2 head."
+          },
+          "finalized": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Finalized L2 head."
+          },
+          "lastSettlement": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Settlement"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "syncMode": {
+            "type": "string",
+            "enum": [
+              "l1_only",
+              "peers"
+            ],
+            "description": "Where boot takes the history below L1 finality from."
+          },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "booting",
+              "waiting_for_finality",
+              "syncing",
+              "waiting_for_peers",
+              "deriving",
+              "following"
+            ]
+          },
+          "anchor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Anchor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "peers": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "L2 peers."
+          },
+          "overlayPeers": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Signed-head overlay peers; null without the overlay."
+          },
+          "signedHeads": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/SignedHead"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest head of each signing source; null without the overlay."
+          },
+          "headSource": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "derivation",
+                  "history_sync",
+                  "signed_head",
+                  "sequencer_rpc",
+                  "sequencer"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What moved the head last; null while nothing has since boot."
+          }
+        },
+        "required": [
+          "l1Scanned",
+          "l1Finalized",
+          "cursor",
+          "safe",
+          "finalized",
+          "lastSettlement",
+          "syncMode",
+          "phase",
+          "anchor",
+          "peers",
+          "overlayPeers",
+          "signedHeads",
+          "headSource"
+        ]
+      },
+      "SequencerStatus": {
+        "type": "object",
+        "description": "Result of eez_sequencerStatus.",
+        "properties": {
+          "live": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Live blocks produced since start."
+          },
+          "future": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Future blocks produced since start."
+          },
+          "sync": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Sync blocks produced since start."
+          },
+          "lastProduced": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BlockRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest block produced; null before any."
+          },
+          "syncHeight": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Sync block of the latest trigger."
+          },
+          "offGridSkips": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Consecutive Sync blocks skipped off the grid."
+          }
+        },
+        "required": [
+          "live",
+          "future",
+          "sync",
+          "lastProduced",
+          "syncHeight",
+          "offGridSkips"
+        ]
+      },
+      "HeldDirection": {
+        "type": "object",
+        "description": "Held transactions of one direction.",
+        "properties": {
+          "count": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "oldestMs": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Age of the oldest, milliseconds; null when none is held."
+          }
+        },
+        "required": [
+          "count",
+          "oldestMs"
+        ]
+      },
+      "BatchInFlight": {
+        "type": "object",
+        "description": "A batch the composer tracks.",
+        "properties": {
+          "to": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Terminal L2 block."
+          },
+          "post": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Hash of the posting L1 transaction."
+          },
+          "l1Block": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "L1 block the posting was for."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "settled",
+              "settled_partially",
+              "failed"
+            ],
+            "description": "pending: sent, no verdict; settled: settled, until L1 finalizes it; settled_partially: L1 kept part of it; failed: did not land, until recovery takes it."
+          }
+        },
+        "required": [
+          "to",
+          "post",
+          "l1Block",
+          "state"
+        ]
+      },
+      "ComposerStatus": {
+        "type": "object",
+        "description": "Result of eez_composerStatus.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Composer name."
+          },
+          "link": {
+            "type": "object",
+            "description": "The compose.v1 link to the sequencer.",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "connected",
+                  "connecting",
+                  "disconnected"
+                ]
+              },
+              "since": {
+                "type": "string",
+                "format": "date-time",
+                "description": "When it entered that state."
+              }
+            },
+            "required": [
+              "state",
+              "since"
+            ]
+          },
+          "held": {
+            "type": "object",
+            "description": "The held pool.",
+            "properties": {
+              "inbound": {
+                "$ref": "#/components/schemas/HeldDirection"
+              },
+              "outbound": {
+                "$ref": "#/components/schemas/HeldDirection"
+              }
+            },
+            "required": [
+              "inbound",
+              "outbound"
+            ]
+          },
+          "ticket": {
+            "oneOf": [
+              {
+                "type": "object",
+                "description": "The ticket being answered.",
+                "properties": {
+                  "id": {
+                    "$ref": "#/components/schemas/Quantity"
+                  },
+                  "kind": {
+                    "$ref": "#/components/schemas/TicketKind"
+                  },
+                  "parent": {
+                    "$ref": "#/components/schemas/BlockRef"
+                  },
+                  "timestamp": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/Quantity"
+                      }
+                    ],
+                    "description": "Timestamp of the block asked for, Unix seconds."
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind",
+                  "parent",
+                  "timestamp"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when none is open."
+          },
+          "batches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BatchInFlight"
+            },
+            "description": "Batches from sending until L1 finalizes them or recovery takes them, oldest first."
+          },
+          "lastSyncSlot": {
+            "oneOf": [
+              {
+                "type": "object",
+                "description": "The latest Sync slot.",
+                "properties": {
+                  "number": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/Quantity"
+                      }
+                    ],
+                    "description": "Number of the Sync block."
+                  },
+                  "timestamp": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/Quantity"
+                      }
+                    ],
+                    "description": "Its timestamp, Unix seconds."
+                  },
+                  "outcome": {
+                    "type": "string",
+                    "enum": [
+                      "built",
+                      "nothing",
+                      "late",
+                      "failed"
+                    ],
+                    "description": "built: a rich Sync block was composed; nothing: nothing to compose; late: the composition passed its deadline; failed: no rich Sync block."
+                  },
+                  "held": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/Quantity"
+                      }
+                    ],
+                    "description": "Held transactions composed."
+                  }
+                },
+                "required": [
+                  "number",
+                  "timestamp",
+                  "outcome",
+                  "held"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null before the first."
+          }
+        },
+        "required": [
+          "name",
+          "link",
+          "held",
+          "ticket",
+          "batches",
+          "lastSyncSlot"
+        ]
+      },
+      "EventsOptions": {
+        "type": "object",
+        "description": "Options of an events subscription.",
+        "properties": {
+          "after": {
+            "type": "object",
+            "description": "Resume point: delivery starts with the event after it.",
+            "properties": {
+              "stream": {
+                "type": "string",
+                "description": "The stream of the last event received; omitted, the node's current stream."
+              },
+              "seq": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/Uint"
+                  }
+                ],
+                "description": "seq of the last event received; 0 for the oldest the node holds."
+              }
+            },
+            "required": [
+              "seq"
+            ]
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Name prefixes to deliver, such as eez.composer.sync_slot.; omitted, all events."
+          },
+          "level": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Level"
+              }
+            ],
+            "description": "Least severe level delivered; omitted, all."
+          }
+        },
+        "required": []
+      },
+      "EventNotification": {
+        "type": "object",
+        "description": "Params of an eez_subscription notification.",
+        "properties": {
+          "subscription": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Subscription id eez_subscribe returned."
+          },
+          "result": {
+            "$ref": "#/components/schemas/Event"
+          }
+        },
+        "required": [
+          "subscription",
+          "result"
+        ]
+      },
+      "Event": {
+        "type": "object",
+        "description": "One structured event. fields is typed for the events below; any other eez.* event carries its fields untyped, and its name and fields may change.",
+        "properties": {
+          "seq": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Position in the node's event sequence: one more than the previous event's, whatever the subscription's filter."
+          },
+          "time": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the node logged it, RFC 3339 in UTC."
+          },
+          "level": {
+            "$ref": "#/components/schemas/Level"
+          },
+          "event": {
+            "type": "string",
+            "pattern": "^eez\\.[a-z0-9_]+(\\.[a-z0-9_]+)+$"
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable text; not stable."
+          },
+          "fields": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "seq",
+          "time",
+          "level",
+          "event",
+          "fields"
+        ],
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.stream.opened"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/StreamOpened"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.ingress.held"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/IngressHeld"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.ingress.refused"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/IngressRefused"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.sequencer.sync_slot.composition"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/SequencerSyncSlotComposition"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.sequencer.block.produced"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/SequencerBlockProduced"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.sequencer.block.built_without_ticket"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/SequencerBlockBuiltWithoutTicket"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.sequencer.block.fallback"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/SequencerBlockFallback"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.sequencer.ticket.answered"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/SequencerTicketAnswered"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.sequencer.ticket.out_of_time"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/SequencerTicketOutOfTime"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.sequencer.ticket.refused"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/SequencerTicketRefused"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.sequencer.ticket.abandoned"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/SequencerTicketAbandoned"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.sequencer.composer.not_chosen"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/SequencerComposerNotChosen"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.sequencer.rich_block.unanswered"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/SequencerRichBlockUnanswered"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.sync_slot.invoked"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerSyncSlotInvoked"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.sync_slot.drain"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerSyncSlotDrain"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.sync_slot.built"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerSyncSlotBuilt"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.sync_slot.failed"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerSyncSlotFailed"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.compose.late"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerComposeLate"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.block.built"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerBlockBuilt"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.ticket.refused"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerTicketRefused"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.ticket.superseded"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerTicketSuperseded"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.outcome.applied"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerOutcomeApplied"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.bundle.dispatched"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerPostingSent"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.phase1.bundle.dispatched"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerPostingSent"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.emission.historical_chunk"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerPostingSent"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.bundle.observed"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerBundleObserved"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.bundle.observe_failed"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerBundleObserveFailed"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.batch.unsure"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerBatchUnsure"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.batch.confirmed"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerBatchConfirmed"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.batch.failed"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerBatchChanged"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.batch.unsettled"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerBatchChanged"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.batch.rolled_out"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerBatchChanged"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.batch.external"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerBatchExternal"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.anchor.failed"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerEmissionFailed"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.chunk.failed"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerEmissionFailed"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.prover.poison_ejected"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerProverPoisonEjected"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.recovery.rolled_back"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerRecoveryRolledBack"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.recovery.nonce_burned"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerRecoveryNonceBurned"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.recovery.settled_partial"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerRecoverySettledPartial"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.recovery.substituted"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerRecoverySubstituted"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.recovery.nonce_chain_evicted"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerRecoveryNonceChainEvicted"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.prover_client.attested"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ProverClientAttested"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "StreamOpened": {
+        "type": "object",
+        "description": "First notification of every subscription, whatever its filter. Its seq is that of the event before the first one delivered, so resuming after it loses nothing.",
+        "properties": {
+          "stream": {
+            "type": "string",
+            "description": "Identifies the node's event sequence; changes when the node restarts."
+          },
+          "oldest": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Oldest event the node still holds; 0 when it holds none."
+          },
+          "resumed": {
+            "type": "boolean",
+            "description": "Whether delivery continues right after options.after. False with options.after set: events were lost."
+          },
+          "version": {
+            "type": "string",
+            "description": "Version of this interface the node serves (info.version)."
+          }
+        },
+        "required": [
+          "stream",
+          "oldest",
+          "resumed",
+          "version"
+        ],
+        "additionalProperties": true
+      },
+      "IngressHeld": {
+        "type": "object",
+        "description": "A front admitted a cross-chain transaction to the held pool.",
+        "properties": {
+          "hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Transaction hash."
+          },
+          "sender": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/Direction"
+          },
+          "nonce": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "The sender's nonce on the source chain."
+          }
+        },
+        "required": [
+          "hash",
+          "sender",
+          "direction",
+          "nonce"
+        ],
+        "additionalProperties": true
+      },
+      "IngressRefused": {
+        "type": "object",
+        "description": "A front refused a cross-chain transaction.",
+        "properties": {
+          "direction": {
+            "$ref": "#/components/schemas/Direction"
+          },
+          "err": {
+            "type": "string",
+            "description": "The refusal, as returned to the sender."
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "encoding",
+              "too_large",
+              "tx_type",
+              "chain_id",
+              "gas_cap",
+              "cost_overflow",
+              "signature",
+              "no_code",
+              "funds",
+              "nonce",
+              "underpriced",
+              "sender_full",
+              "pool_full",
+              "lookup"
+            ],
+            "description": "Refusal code: encoding: not an EIP-2718 envelope; too_large: over the held transaction size limit; tx_type: unsupported transaction type; chain_id: missing or wrong source-chain id; gas_cap: gas limit over the transaction gas limit cap; cost_overflow: value + gas limit × max fee overflows; signature: sender not recoverable; no_code: target has no code on the source chain; funds: balance short of the cost of the sender's held transactions; nonce: nonce not the sender's next unreserved one; underpriced: replacement not raising both fees enough; sender_full: the sender holds the most transactions allowed; pool_full: held pool full; lookup: a source-chain read failed.",
+            "x-planned": true
+          },
+          "hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Transaction hash, when it decoded.",
+            "x-planned": true
+          },
+          "sender": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Address"
+              }
+            ],
+            "description": "Sender, when recovered.",
+            "x-planned": true
+          }
+        },
+        "required": [
+          "direction",
+          "err"
+        ],
+        "additionalProperties": true
+      },
+      "SequencerSyncSlotComposition": {
+        "type": "object",
+        "description": "The sequencer planned the blocks of a Sync slot.",
+        "properties": {
+          "head": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L2 head number when planned."
+          },
+          "height": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Number of the slot's Sync block."
+          },
+          "time": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Timestamp of the Sync block, Unix seconds."
+          },
+          "l1Head": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L1 head number the slot reads."
+          },
+          "shape": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "slot",
+              "catchup"
+            ],
+            "description": "idle: nothing to produce; slot: Live, then Future blocks, then the Sync block; catchup: Live blocks, then a Sync block on the grid of the target height."
+          },
+          "live": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Live blocks planned."
+          },
+          "future": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Future blocks planned."
+          }
+        },
+        "required": [
+          "head",
+          "height",
+          "time",
+          "l1Head",
+          "shape",
+          "live",
+          "future"
+        ],
+        "additionalProperties": true
+      },
+      "SequencerBlockProduced": {
+        "type": "object",
+        "description": "The sequencer produced a block.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/BlockKind"
+          },
+          "number": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L2 block number."
+          },
+          "hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "L2 block hash."
+          },
+          "time": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Block timestamp, Unix seconds."
+          },
+          "txs": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Transactions in the block."
+          }
+        },
+        "required": [
+          "kind",
+          "number",
+          "hash",
+          "time",
+          "txs"
+        ],
+        "additionalProperties": true
+      },
+      "SequencerBlockBuiltWithoutTicket": {
+        "type": "object",
+        "description": "Too little time was left for a ticket; the sequencer built the block from its pool.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/BlockKind"
+          },
+          "number": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L2 block number."
+          },
+          "hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "L2 block hash."
+          },
+          "givenMs": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Millis"
+              }
+            ],
+            "description": "Time left to build."
+          }
+        },
+        "required": [
+          "kind",
+          "number",
+          "hash",
+          "givenMs"
+        ],
+        "additionalProperties": true
+      },
+      "SequencerBlockFallback": {
+        "type": "object",
+        "description": "The sequencer produced a block without a composer's answer.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/BlockKind"
+          },
+          "number": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L2 block number."
+          },
+          "hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "L2 block hash."
+          },
+          "inARow": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Consecutive blocks produced so."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why no answer was taken."
+          }
+        },
+        "required": [
+          "kind",
+          "number",
+          "hash",
+          "inARow",
+          "reason"
+        ],
+        "additionalProperties": true
+      },
+      "SequencerTicketAnswered": {
+        "type": "object",
+        "description": "The sequencer took a composer's answer to a ticket.",
+        "properties": {
+          "ticket": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Ticket id, unique within one sequencer process."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TicketKind"
+          },
+          "composer": {
+            "type": "string",
+            "description": "Name of the composer whose answer was taken."
+          },
+          "number": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L2 block number."
+          },
+          "hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "L2 block hash."
+          },
+          "elapsedMs": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Millis"
+              }
+            ],
+            "description": "From issuing the ticket to taking the answer. Not emitted yet for kind sync."
+          },
+          "ranToDeadline": {
+            "type": "boolean",
+            "description": "Whether the ticket stayed open until its deadline."
+          },
+          "bytes": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Encoded size of the block."
+          },
+          "others": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Other rich Sync blocks answered to the ticket."
+          },
+          "answer": {
+            "type": "string",
+            "enum": [
+              "nothing"
+            ],
+            "description": "Set when the composer had nothing to compose; number and hash are then absent."
+          }
+        },
+        "required": [
+          "ticket",
+          "kind",
+          "composer"
+        ],
+        "additionalProperties": true
+      },
+      "SequencerTicketOutOfTime": {
+        "type": "object",
+        "description": "A ticket passed its deadline; its answers left are not imported.",
+        "properties": {
+          "ticket": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Ticket id, unique within one sequencer process."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TicketKind"
+          },
+          "left": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Answers not imported."
+          }
+        },
+        "required": [
+          "ticket",
+          "kind",
+          "left"
+        ],
+        "additionalProperties": true
+      },
+      "SequencerTicketRefused": {
+        "type": "object",
+        "description": "The sequencer refused a composer's answer.",
+        "properties": {
+          "ticket": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Ticket id, unique within one sequencer process."
+          },
+          "refusal": {
+            "type": "string",
+            "description": "compose.v1 SubmitRefusal.",
+            "enum": [
+              "SUBMIT_REFUSAL_UNKNOWN_TICKET",
+              "SUBMIT_REFUSAL_LATE",
+              "SUBMIT_REFUSAL_DUPLICATE",
+              "SUBMIT_REFUSAL_MALFORMED",
+              "SUBMIT_REFUSAL_WRONG_SEQUENCER",
+              "SUBMIT_REFUSAL_UNKNOWN_SESSION",
+              "SUBMIT_REFUSAL_INVALID",
+              "SUBMIT_REFUSAL_REFUSED_TXS"
+            ]
+          },
+          "detail": {
+            "type": "string",
+            "description": "The check the answer failed."
+          }
+        },
+        "required": [
+          "ticket",
+          "refusal"
+        ],
+        "additionalProperties": true
+      },
+      "SequencerTicketAbandoned": {
+        "type": "object",
+        "description": "A ticket was still open when the next was issued; it was closed.",
+        "properties": {
+          "ticket": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Ticket id, unique within one sequencer process."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TicketKind"
+          },
+          "next": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Id of the ticket issued."
+          }
+        },
+        "required": [
+          "ticket",
+          "kind",
+          "next"
+        ],
+        "additionalProperties": true
+      },
+      "SequencerComposerNotChosen": {
+        "type": "object",
+        "description": "A composer's rich Sync block was not chosen; its transactions requeue.",
+        "properties": {
+          "composer": {
+            "type": "string",
+            "pattern": "^0x[0-9a-f]{32}$",
+            "description": "Composer instance, 16 bytes."
+          },
+          "name": {
+            "type": "string",
+            "description": "Composer name."
+          },
+          "ticket": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Ticket id, unique within one sequencer process."
+          },
+          "number": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L2 block number."
+          }
+        },
+        "required": [
+          "composer",
+          "name",
+          "ticket",
+          "number"
+        ],
+        "additionalProperties": true
+      },
+      "SequencerRichBlockUnanswered": {
+        "type": "object",
+        "description": "A held rich Sync block got no outcome before the next Sync ticket; it was released.",
+        "properties": {
+          "ticket": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Ticket id, unique within one sequencer process."
+          },
+          "number": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L2 block number."
+          },
+          "composer": {
+            "type": "string",
+            "description": "Composer name."
+          }
+        },
+        "required": [
+          "ticket",
+          "number",
+          "composer"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerSyncSlotInvoked": {
+        "type": "object",
+        "description": "The composer started a Sync slot.",
+        "properties": {
+          "timestamp": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Timestamp of the Sync block, Unix seconds."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "steady",
+              "catchup",
+              "empty"
+            ],
+            "description": "steady: on time, its batch targets the L1 block after the anchor; catchup: behind the schedule, no cross-chain content; empty: too late to prove, nothing posted."
+          },
+          "target": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L1 block the slot's batch targets; 0 for an empty slot."
+          }
+        },
+        "required": [
+          "timestamp",
+          "mode",
+          "target"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerSyncSlotDrain": {
+        "type": "object",
+        "description": "Held transactions were drained from the pool for composition.",
+        "properties": {
+          "cursor": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Settlement cursor: the last L2 block settled or in flight."
+          },
+          "parent": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Parent of the Sync block."
+          },
+          "pool": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions in the pool before the drain."
+          },
+          "drained": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions drained."
+          },
+          "max": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Most user transactions a Sync block takes."
+          }
+        },
+        "required": [
+          "cursor",
+          "parent",
+          "pool",
+          "drained",
+          "max"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerSyncSlotBuilt": {
+        "type": "object",
+        "description": "The composer composed a Sync block.",
+        "properties": {
+          "held": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions composed."
+          },
+          "outbound": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Outbound calls."
+          },
+          "inbound": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Inbound deliveries."
+          },
+          "txs": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Transactions in the Sync block."
+          },
+          "waiting": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions left for the next slot."
+          },
+          "postingGas": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Projected L1 gas of the posting."
+          },
+          "heldTxs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Hash"
+            },
+            "description": "Hashes of the held transactions composed, in block order.",
+            "x-planned": true
+          }
+        },
+        "required": [
+          "held",
+          "outbound",
+          "inbound",
+          "txs",
+          "waiting",
+          "postingGas"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerSyncSlotFailed": {
+        "type": "object",
+        "description": "No rich Sync block was composed; the slot posts nothing.",
+        "properties": {
+          "sync": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Number of the Sync block."
+          },
+          "reason": {
+            "type": "string",
+            "description": "The error, as text."
+          }
+        },
+        "required": [
+          "sync",
+          "reason"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerComposeLate": {
+        "type": "object",
+        "description": "A composition passed its deadline and was dropped; its transactions wait for the next slot.",
+        "properties": {
+          "composed": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions it had composed."
+          },
+          "ticket": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Ticket id, unique within one sequencer process.",
+            "x-planned": true
+          }
+        },
+        "required": [
+          "composed"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerBlockBuilt": {
+        "type": "object",
+        "description": "The composer built the block a ticket asked for.",
+        "properties": {
+          "ticket": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Ticket id, unique within one sequencer process."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TicketKind"
+          },
+          "number": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L2 block number."
+          },
+          "hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "L2 block hash."
+          },
+          "txs": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Transactions in the block; ordinary blocks."
+          },
+          "build": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Millis"
+              }
+            ],
+            "description": "Build time; ordinary blocks."
+          },
+          "held": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions in the block; rich Sync blocks."
+          }
+        },
+        "required": [
+          "ticket",
+          "kind",
+          "number",
+          "hash"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerTicketRefused": {
+        "type": "object",
+        "description": "The sequencer refused this composer's answer.",
+        "properties": {
+          "ticket": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Ticket id, unique within one sequencer process."
+          },
+          "refusal": {
+            "type": "string",
+            "description": "compose.v1 SubmitRefusal.",
+            "enum": [
+              "SUBMIT_REFUSAL_UNKNOWN_TICKET",
+              "SUBMIT_REFUSAL_LATE",
+              "SUBMIT_REFUSAL_DUPLICATE",
+              "SUBMIT_REFUSAL_MALFORMED",
+              "SUBMIT_REFUSAL_WRONG_SEQUENCER",
+              "SUBMIT_REFUSAL_UNKNOWN_SESSION",
+              "SUBMIT_REFUSAL_INVALID",
+              "SUBMIT_REFUSAL_REFUSED_TXS"
+            ]
+          },
+          "detail": {
+            "type": "string",
+            "description": "The check the answer failed."
+          }
+        },
+        "required": [
+          "ticket",
+          "refusal"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerTicketSuperseded": {
+        "type": "object",
+        "description": "A later ticket superseded one not yet answered.",
+        "properties": {
+          "ticket": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Ticket id, unique within one sequencer process."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TicketKind"
+          },
+          "supersededBy": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Id of the later ticket."
+          }
+        },
+        "required": [
+          "ticket",
+          "kind",
+          "supersededBy"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerOutcomeApplied": {
+        "type": "object",
+        "description": "The composer applied the sequencer's outcome for its rich Sync block.",
+        "properties": {
+          "ticket": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Ticket id, unique within one sequencer process."
+          },
+          "number": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L2 block number."
+          },
+          "hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "L2 block hash."
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "staged",
+              "not_posted",
+              "prover_failed",
+              "rejected",
+              "block_refused"
+            ],
+            "description": "staged: its posting is signed and staged; not_posted: no posting was built for it, or another block was taken; prover_failed: the prover did not finish; rejected: the prover rejected it; block_refused: the sequencer's node refused the block."
+          }
+        },
+        "required": [
+          "ticket",
+          "number",
+          "hash",
+          "outcome"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerPostingSent": {
+        "type": "object",
+        "description": "A posting was sent to L1: a Sync block's effects (bundle.dispatched), an anchor batch (phase1.bundle.dispatched) or a historical chunk (emission.historical_chunk).",
+        "properties": {
+          "from": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "First L2 block of the batch."
+          },
+          "to": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "The batch's terminal L2 block."
+          },
+          "post": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Hash of the L1 transaction posting the batch."
+          },
+          "l1Block": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L1 block the bundle is for."
+          },
+          "pinned": {
+            "type": "boolean",
+            "description": "Whether the bundle is pinned to that block's timestamp; a bundle sent through the mempool is not."
+          },
+          "triggers": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Transactions bundled behind the posting."
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "post",
+          "l1Block",
+          "pinned",
+          "triggers"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerBundleObserved": {
+        "type": "object",
+        "description": "The verdict on a sent posting.",
+        "properties": {
+          "to": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "The batch's terminal L2 block."
+          },
+          "post": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Hash of the L1 transaction posting the batch."
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "settled",
+              "failed",
+              "settled partially",
+              "dropped"
+            ],
+            "description": "settled partially: L1 kept part of the batch; dropped: the posting can no longer land."
+          }
+        },
+        "required": [
+          "to",
+          "post",
+          "verdict"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerBundleObserveFailed": {
+        "type": "object",
+        "description": "A posting was not sent.",
+        "properties": {
+          "to": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "The batch's terminal L2 block."
+          },
+          "post": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Hash of the L1 transaction posting the batch."
+          },
+          "err": {
+            "type": "string",
+            "description": "The error, as text."
+          }
+        },
+        "required": [
+          "to",
+          "post",
+          "err"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerBatchUnsure": {
+        "type": "object",
+        "description": "A posting may have been sent; it is watched.",
+        "properties": {
+          "to": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "The batch's terminal L2 block."
+          },
+          "post": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Hash of the L1 transaction posting the batch."
+          },
+          "l1Block": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L1 block the bundle was for."
+          },
+          "err": {
+            "type": "string",
+            "description": "The error, as text."
+          }
+        },
+        "required": [
+          "to",
+          "post",
+          "l1Block",
+          "err"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerBatchConfirmed": {
+        "type": "object",
+        "description": "L1 settled the batch.",
+        "properties": {
+          "to": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "The batch's terminal L2 block."
+          },
+          "post": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Hash of the L1 transaction posting the batch."
+          },
+          "l1Block": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L1 block of the settlement."
+          }
+        },
+        "required": [
+          "to",
+          "post",
+          "l1Block"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerBatchChanged": {
+        "type": "object",
+        "description": "batch.failed: a posting failed on L1 and the next Sync slot posts again; batch.unsettled: a settled batch's posting is on L1 again without the settlement; batch.rolled_out: a settled batch's posting left L1 and is watched again.",
+        "properties": {
+          "to": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "The batch's terminal L2 block."
+          },
+          "post": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Hash of the L1 transaction posting the batch."
+          }
+        },
+        "required": [
+          "to",
+          "post"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerBatchExternal": {
+        "type": "object",
+        "description": "Another poster settled the chain.",
+        "properties": {
+          "to": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "The batch's terminal L2 block."
+          },
+          "post": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Hash of the L1 transaction posting the batch."
+          },
+          "poster": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Address"
+              }
+            ],
+            "description": "Sender of the settling transaction."
+          },
+          "l1Block": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L1 block of the settlement."
+          }
+        },
+        "required": [
+          "to",
+          "post",
+          "poster",
+          "l1Block"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerEmissionFailed": {
+        "type": "object",
+        "description": "anchor.failed: an anchor batch was not posted and a chunk is posted instead; chunk.failed: a historical chunk was not posted.",
+        "properties": {
+          "cursor": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Settlement cursor."
+          },
+          "sync": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Number of the Sync block."
+          },
+          "err": {
+            "type": "string",
+            "description": "The error, as text."
+          }
+        },
+        "required": [
+          "cursor",
+          "sync",
+          "err"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerProverPoisonEjected": {
+        "type": "object",
+        "description": "A held transaction was evicted: the prover refused its batch for it.",
+        "properties": {
+          "hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Transaction hash."
+          },
+          "sender": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/Direction"
+          },
+          "nonce": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "The sender's nonce on the source chain."
+          },
+          "retrying": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions of the batch requeued."
+          }
+        },
+        "required": [
+          "hash",
+          "sender",
+          "direction",
+          "nonce",
+          "retrying"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerRecoveryRolledBack": {
+        "type": "object",
+        "description": "A batch failed on L1; its Sync block is replaced.",
+        "properties": {
+          "to": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "The batch's terminal L2 block."
+          },
+          "post": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Hash of the L1 transaction posting the batch."
+          },
+          "txs": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions of the batch."
+          }
+        },
+        "required": [
+          "to",
+          "post",
+          "txs"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerRecoveryNonceBurned": {
+        "type": "object",
+        "description": "A held transaction's nonce was spent; it is not requeued.",
+        "properties": {
+          "hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Transaction hash."
+          },
+          "sender": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/Direction"
+          },
+          "nonce": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "The sender's nonce on the source chain."
+          }
+        },
+        "required": [
+          "hash",
+          "sender",
+          "direction",
+          "nonce"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerRecoverySettledPartial": {
+        "type": "object",
+        "description": "L1 kept part of a batch; its held transactions were disposed of.",
+        "properties": {
+          "to": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "The batch's terminal L2 block."
+          },
+          "post": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Hash of the L1 transaction posting the batch."
+          },
+          "txs": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions of the batch."
+          },
+          "spent": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions that ran."
+          },
+          "charged": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Held transaction charged an attempt; the zero hash for none."
+          }
+        },
+        "required": [
+          "to",
+          "post",
+          "txs",
+          "spent",
+          "charged"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerRecoverySubstituted": {
+        "type": "object",
+        "description": "A failed Sync block was replaced by its empty sibling.",
+        "properties": {
+          "number": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "L2 block number."
+          },
+          "hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "L2 block hash."
+          }
+        },
+        "required": [
+          "number",
+          "hash"
+        ],
+        "additionalProperties": true
+      },
+      "ComposerRecoveryNonceChainEvicted": {
+        "type": "object",
+        "description": "Held transactions behind a spent nonce were evicted.",
+        "properties": {
+          "sender": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/Direction"
+          },
+          "nonce": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "The spent nonce."
+          },
+          "queued": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions evicted."
+          }
+        },
+        "required": [
+          "sender",
+          "direction",
+          "nonce",
+          "queued"
+        ],
+        "additionalProperties": true
+      },
+      "ProverClientAttested": {
+        "type": "object",
+        "description": "The prover attested a window.",
+        "properties": {
+          "from": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "First L2 block of the window."
+          },
+          "to": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Last L2 block of the window."
+          },
+          "sent": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Blocks sent to the prover for it."
+          },
+          "elapsed": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Millis"
+              }
+            ],
+            "description": "Time to the attestation."
+          },
+          "proofSystem": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Address"
+              }
+            ],
+            "description": "Proof system the attestation is for."
+          },
+          "attester": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Address"
+              }
+            ],
+            "description": "Attester whose prover attested."
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "sent",
+          "elapsed",
+          "proofSystem",
+          "attester"
+        ],
+        "additionalProperties": true
+      }
+    }
+  }
+}
