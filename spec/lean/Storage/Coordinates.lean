@@ -353,6 +353,33 @@ theorem a_partial_overlap_is_neither_past_tip_nor_a_proper_subset
   · simp [properSubsetOf, Nat.not_le.mpr hlo]
   · simp [properSubsetOf, Nat.not_le.mpr hhi]
 
+/-- One span sitting inside another, equal ends allowed - the non-strict reading
+    of `properSubsetOf`. -/
+def containedIn (f g : Span) : Bool :=
+  decide (g.startTxNum ≤ f.startTxNum) && decide (f.endTxNum ≤ g.endTxNum)
+
+/-- Two spans a set may hold at once: disjoint, or one nesting the other. -/
+def comparable (f g : Span) : Bool :=
+  !spansOverlap f g || containedIn f g || containedIn g f
+
+/-- **A staggered pair is refusable only by its producer.** Disjoint spans tile
+    and nested ones cull, so those are the shapes a reader can resolve; a pair
+    that is neither survives every reader rule
+    (`a_partial_overlap_is_neither_past_tip_nor_a_proper_subset`) and is then
+    refused by contiguity, naming a gap rather than the overlap behind it. The
+    one place the shape can still be named for what it is, is where it is
+    published. -/
+theorem a_staggered_pair_is_not_comparable
+    (f g : Span)
+    (hlo : f.startTxNum < g.startTxNum)
+    (hmid : g.startTxNum < f.endTxNum)
+    (hhi : f.endTxNum < g.endTxNum) :
+    comparable f g = false := by
+  have hov : spansOverlap f g = true := by
+    simp only [spansOverlap, Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨Nat.lt_trans hlo g.wf, hmid⟩
+  simp [comparable, hov, containedIn, Nat.not_le.mpr hlo, Nat.not_le.mpr hhi]
+
 /-- **An anchored tail preserves tiling.** Anchored at the frontier the tail
     meets the span that ends there, so the pair tiles; anchored at the step's
     first txNum it does not, and the list is refused where coverage stops rather

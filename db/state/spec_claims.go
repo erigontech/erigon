@@ -55,6 +55,7 @@ var _ = traced.Coordinates_a_ceiling_is_not_a_coverage_claim
 var _ = traced.Coordinates_a_mid_step_end_is_strictly_inside_its_step
 var _ = traced.Coordinates_a_mid_step_end_straddles_its_step
 var _ = traced.Coordinates_a_range_exits_type_complete
+var _ = traced.Coordinates_a_staggered_pair_is_not_comparable
 var _ = traced.Coordinates_a_tail_must_be_anchored_at_the_frontier_not_the_step_start
 var _ = traced.Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum
 var _ = traced.Coordinates_aligned
@@ -63,7 +64,9 @@ var _ = traced.Coordinates_an_in_flight_range_does_not_lower_coverage
 var _ = traced.Coordinates_an_incomplete_span_lowers_the_frontier_to_its_start
 var _ = traced.Coordinates_answeredByFiles
 var _ = traced.Coordinates_answeredByWritable
+var _ = traced.Coordinates_comparable
 var _ = traced.Coordinates_complete
+var _ = traced.Coordinates_containedIn
 var _ = traced.Coordinates_coverageAfterUnwind
 var _ = traced.Coordinates_coverageEnd
 var _ = traced.Coordinates_coverageEndFrom
@@ -142,6 +145,9 @@ var _ = (*DirtyFiles).EndTxNumMax
 
 // Coordinates.Span, Coordinates.a_tail_must_be_anchored_at_the_frontier_not_the_step_start, Coordinates.endsInsideStep, Coordinates.spansOverlap, Coordinates.tail, Coordinates.the_frontier_test_does_not_look_at_where_a_span_begins
 var _ = (*DirtyFiles).V4FrontierEndTxNForStep
+
+// Coordinates.a_staggered_pair_is_not_comparable, Coordinates.comparable, Coordinates.containedIn
+var _ = (*DirtyFiles).reportStaggered
 
 // Coordinates.coverageAfterUnwind, Coordinates.modes_c_and_d_cut_coverage_into_a_step
 var _ = (*Domain).dirtyFilesEndTxNumMinimax

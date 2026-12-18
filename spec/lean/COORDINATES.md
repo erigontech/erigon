@@ -143,6 +143,13 @@ stops rather than the overlap that stopped it.
 `an_anchored_tail_preserves_tiling` is the producer side — a tail anchored at
 the frontier tiles, one anchored at the step's first txNum does not.
 
+Because no reader rule removes the shape, the publish is the last point at which
+either file can still be named. `comparable` is what a set may hold at once —
+disjoint, or one nesting the other — and `a_staggered_pair_is_not_comparable`
+says the staggered pair is exactly what that leaves out. Checking it where a file
+enters the set turns a later report of a gap between two sound files into a
+report of the pair that caused it.
+
 **Type completeness** — a span carries every file its type declares. The
 declaration is the accessor set; `complete` is the test. The reader cannot use
 an incomplete span, so `visible` drops it, and

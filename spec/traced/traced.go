@@ -1032,6 +1032,52 @@ var FilesetRangeContains = Translation{
 	},
 }
 
+// FilesetStaggered is the recorded translation of 3 rules into
+// db/snapshotsync/fileset/completeness.go, Staggered.
+//
+// Rules carried:
+//   - Coordinates.a_staggered_pair_is_not_comparable, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.comparable, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.containedIn, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.Staggered].
+//
+// Code hash adbe1c0702490bb1; a test runs it.
+var FilesetStaggered = Translation{
+	File:     "db/snapshotsync/fileset/completeness.go",
+	Decl:     "Staggered",
+	Hash:     "adbe1c0702490bb1",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_staggered_pair_is_not_comparable,
+		Coordinates_comparable,
+		Coordinates_containedIn,
+	},
+}
+
+// FilesetStaggeredAgainst is the recorded translation of 3 rules into
+// db/snapshotsync/fileset/completeness.go, StaggeredAgainst.
+//
+// Rules carried:
+//   - Coordinates.a_staggered_pair_is_not_comparable, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.comparable, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.containedIn, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.StaggeredAgainst].
+//
+// Code hash 3e6b4118119d4453; a test runs it.
+var FilesetStaggeredAgainst = Translation{
+	File:     "db/snapshotsync/fileset/completeness.go",
+	Decl:     "StaggeredAgainst",
+	Hash:     "3e6b4118119d4453",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_staggered_pair_is_not_comparable,
+		Coordinates_comparable,
+		Coordinates_containedIn,
+	},
+}
+
 // FilesetStaleNonMaximalHeld is the recorded translation of 4 rules into
 // db/snapshotsync/fileset/completeness.go, StaleNonMaximalHeld.
 //
@@ -1104,6 +1150,27 @@ var FilesetVisibleSpans = Translation{
 		Coordinates_Held,
 		Coordinates_complete,
 		Coordinates_visible,
+	},
+}
+
+// FilesetContainedIn is the recorded translation of 3 rules into
+// db/snapshotsync/fileset/completeness.go, containedIn.
+//
+// Rules carried:
+//   - Coordinates.a_staggered_pair_is_not_comparable, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.comparable, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.containedIn, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 847a6147ac009c1f; a test runs it.
+var FilesetContainedIn = Translation{
+	File:     "db/snapshotsync/fileset/completeness.go",
+	Decl:     "containedIn",
+	Hash:     "847a6147ac009c1f",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_staggered_pair_is_not_comparable,
+		Coordinates_comparable,
+		Coordinates_containedIn,
 	},
 }
 
@@ -1584,6 +1651,27 @@ var StateDirtyFilesV4FrontierEndTxNForStep = Translation{
 		Coordinates_spansOverlap,
 		Coordinates_tail,
 		Coordinates_the_frontier_test_does_not_look_at_where_a_span_begins,
+	},
+}
+
+// StateDirtyFilesReportStaggered is the recorded translation of 3 rules
+// into db/state/dirty_files.go, DirtyFiles.reportStaggered.
+//
+// Rules carried:
+//   - Coordinates.a_staggered_pair_is_not_comparable, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.comparable, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.containedIn, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash cda8bfa60f8325eb; a test runs it.
+var StateDirtyFilesReportStaggered = Translation{
+	File:     "db/state/dirty_files.go",
+	Decl:     "DirtyFiles.reportStaggered",
+	Hash:     "cda8bfa60f8325eb",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_staggered_pair_is_not_comparable,
+		Coordinates_comparable,
+		Coordinates_containedIn,
 	},
 }
 

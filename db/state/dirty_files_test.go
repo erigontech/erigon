@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datastruct/btindex"
@@ -729,4 +730,33 @@ func TestDirtyFiles_V4FrontierEndTxNForStep_WideRegenFileAnchorsItsOwnStep(t *te
 
 	_, ok = df.V4FrontierEndTxNForStep(stepSize, kv.Step(1))
 	require.False(t, ok, "a step the wide file covers whole has no mid-step frontier")
+}
+
+// The producer is the last place a staggered pair can be named: past the publish
+// both cull rules keep it and the set is refused for a gap naming neither file.
+func TestReplace_NamesASpanPublishedAcrossAHeldOne(t *testing.T) {
+	was := dbg.AssertEnabled
+	dbg.AssertEnabled = true
+	t.Cleanup(func() { dbg.AssertEnabled = was })
+
+	for _, tc := range []struct {
+		name     string
+		incoming *FilesItem
+		staggers bool
+	}{
+		{"tiling above", newFilesItem(100, 200), false},
+		{"nested inside", newFilesItem(20, 60), false},
+		{"nesting it", newFilesItem(0, 200), false},
+		{"beginning inside", newFilesItem(50, 150), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			df := newDirtyFiles()
+			df.Set(newFilesItem(0, 100))
+			if !tc.staggers {
+				require.NotPanics(t, func() { df.replace(tc.incoming) })
+				return
+			}
+			require.PanicsWithValue(t, "assert: [50-150] published across [0-100]", func() { df.replace(tc.incoming) })
+		})
+	}
 }

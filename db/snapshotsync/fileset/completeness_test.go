@@ -133,3 +133,27 @@ func rangesOf(items []Tagged) []Range {
 	}
 	return out
 }
+
+// A producer publishing a span staggered against one already held writes the one
+// shape no reader rule removes, so the set is refused later for a gap that names
+// neither file.
+func TestStaggeredAgainst_NamesThePairNoReaderRuleRemoves(t *testing.T) {
+	held := []Range{{From: 0, To: 100}, {From: 100, To: 200}}
+
+	for _, tc := range []struct {
+		name     string
+		incoming Range
+		want     int
+	}{
+		{"disjoint above", Range{From: 200, To: 300}, -1},
+		{"exactly tiling a held span", Range{From: 100, To: 200}, -1},
+		{"nested inside a held span", Range{From: 120, To: 160}, -1},
+		{"nesting two held spans", Range{From: 0, To: 200}, -1},
+		{"beginning inside a held span", Range{From: 50, To: 150}, 0},
+		{"ending inside a held span", Range{From: 150, To: 250}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, StaggeredAgainst(tc.incoming, len(held), func(i int) Range { return held[i] }))
+		})
+	}
+}

@@ -214,26 +214,44 @@ about**. That is the detection the transition was supposed to buy, and it needs
 the ask recorded where the visibility decision can see it — the same shape as
 D's signature change, and a candidate to do with it.
 
-## C — naming the cause in the running code
+## C — naming the cause in the running code — done
 
-Only after B is green.
+### C1 — name a malformed span at the write site — done
 
-### C1 — assert well-formedness at the write sites
+`DirtyFiles.replace` is the one choke point every producer passes through,
+collate and merge alike, so the check sits there rather than at six call sites.
+It needed a rule of its own: the existing
+`a_partial_overlap_is_neither_past_tip_nor_a_proper_subset` states the hole from
+the reader's side, and the producer obligation is
+`a_staggered_pair_is_not_comparable` over `comparable` — what a set may hold at
+once is disjoint spans or nested ones, and the staggered pair is exactly what
+that leaves out.
 
-A debug-mode check (`dbg.*`) that runs the span and type predicates where files
-are published, so an overlap is refused by the producer rather than reported by
-the reader hours later. Not a new rule: the same predicate as A2 and A3.
+It reports always and panics under `ERIGON_ASSERT`, because the soak does not
+set that variable and a check only the variable arms would get no exposure at
+all. The first shape took `df.Items()` per publish and cost the package 60% of
+its test time; `fileset.Staggered` as a pair predicate the caller scans with
+costs nothing measurable.
 
-### C2 — report the constituent, not the gap
+### C2 — report the constituent, not the gap — already held
 
-`checkForVisibility` hides an incomplete item. Keep the hiding — the item is
-genuinely unusable — and add the missing constituent to the refusal `gapReport`
-already prints, so the message names a missing `.bt` instead of a coverage gap.
+`visibilityRefusal` already answers with the constituent (`btindex not opened`,
+`recsplit index not opened`, `existence filter not opened`) and `gapReport`
+already prints it per refused file. The soak's own leg-M line is the evidence:
+`coverage stops at 0 while files reach 159375000; v3.1-accounts.407-408.ef:
+recsplit index not opened`. Nothing was owed here.
 
 ### Verification
 
-A unit test per site that the refusal names the constituent. No soak needed for
-either; C is observability over predicates B has already proved.
+`TestStaggeredAgainst_NamesThePairNoReaderRuleRemoves` over the four shapes a
+set may hold and the two it may not, and
+`TestReplace_NamesASpanPublishedAcrossAHeldOne` that the production path trips
+on the staggered one and not on the others. No soak needed; C is observability
+over predicates B has already proved.
+
+**Follow-up handed out:** the soak leaves `ERIGON_ASSERT` unset, so every
+`dbg.AssertEnabled` check in the tree is inert there. Whether the soak should arm
+it is a campaign decision, not this plan's.
 
 ## D — `Producible` from presence to coverage
 

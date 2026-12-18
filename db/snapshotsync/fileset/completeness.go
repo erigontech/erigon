@@ -202,3 +202,33 @@ func BoundedBySources(claim uint64, reaches []uint64) bool {
 	}
 	return true
 }
+
+// spec:Coordinates.containedIn
+func containedIn(f, g Range) bool {
+	return g.From <= f.From && f.To <= g.To
+}
+
+// spec:Coordinates.comparable
+// spec:Coordinates.a_staggered_pair_is_not_comparable
+//
+// Staggered reports a pair that overlaps without either nesting the other.
+// Disjoint spans tile and nested ones cull, so a staggered pair survives both
+// reader rules and is refused later as a gap naming neither file: its producer
+// is the last place it can be named for what it is.
+func Staggered(f, g Range) bool {
+	if f.To <= g.From || g.To <= f.From {
+		return false
+	}
+	return !containedIn(f, g) && !containedIn(g, f)
+}
+
+// StaggeredAgainst reports the index of the first span Staggered against the
+// incoming one, and -1 when every pair is one a reader rule can resolve.
+func StaggeredAgainst(incoming Range, n int, at func(i int) Range) int {
+	for i := range n {
+		if Staggered(incoming, at(i)) {
+			return i
+		}
+	}
+	return -1
+}

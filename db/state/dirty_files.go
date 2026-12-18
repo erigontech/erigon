@@ -32,6 +32,7 @@ import (
 
 	btree2 "github.com/tidwall/btree"
 
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datastruct/btindex"
@@ -94,6 +95,7 @@ func (df *DirtyFiles) replace(item *FilesItem) retiredFiles {
 	if item == nil {
 		return nil
 	}
+	df.reportStaggered(item)
 	previous, replaced := df.Set(item)
 	if !replaced || previous == item {
 		return nil
@@ -132,6 +134,32 @@ func (df *DirtyFiles) DisableReadAhead() {
 
 func (df *DirtyFiles) EnableReadAhead() {
 	df.Scan(func(f *FilesItem) bool { f.EnableReadAhead(); return true })
+}
+
+// spec:Coordinates.comparable
+// spec:Coordinates.a_staggered_pair_is_not_comparable
+//
+// reportStaggered names a span published across one already held, which no
+// reader rule removes: the set is refused later for a gap naming neither file,
+// so this is the last point either can be named.
+func (df *DirtyFiles) reportStaggered(item *FilesItem) {
+	incoming := item.span()
+	var partner *FilesItem
+	df.Scan(func(held *FilesItem) bool {
+		if held == item || !fileset.Staggered(incoming, held.span()) {
+			return true
+		}
+		partner = held
+		return false
+	})
+	if partner == nil {
+		return
+	}
+	detail := fmt.Sprintf("%s published across %s", itemName(item), itemName(partner))
+	if dbg.AssertEnabled {
+		panic("assert: " + detail)
+	}
+	log.Warn("[agg] a staggered pair no cull rule removes", "detail", detail)
 }
 
 // spec:Coordinates.reachOf
@@ -936,6 +964,10 @@ type visibleFile struct {
 
 	i   int
 	src *FilesItem
+}
+
+func (i *FilesItem) span() fileset.Range {
+	return fileset.Range{From: i.startTxNum, To: i.endTxNum}
 }
 
 func (i visibleFile) span() fileset.Range {
