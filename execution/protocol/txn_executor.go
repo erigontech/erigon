@@ -168,7 +168,6 @@ func applyMessage(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailou
 	*evmtypes.ExecutionResult, error,
 ) {
 	st := NewTxnExecutor(evm, msg, gp)
-	// Check for a service transaction only when the fee cap is zero.
 	if msg.FeeCap().IsZero() && !st.isFree && engine != nil {
 		blockContext := evm.Context
 		blockContext.Coinbase = params.SystemAddress
