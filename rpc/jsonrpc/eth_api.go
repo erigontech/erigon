@@ -278,7 +278,6 @@ func NewBaseApi(f *rpchelper.Filters, stateCache kvcache.Cache, blockReader dbse
 		blocksLRU:         blocksLRU,
 		headersLRU:        headersLRU,
 		blockTxnHashesLRU: blockTxnHashesLRU,
-		_blockReader:      blockReader,
 		_txnReader:        blockReader,
 		_txNumReader:      blockReader.TxnumReader(),
 		evmCallTimeout:    evmCallTimeout,
@@ -290,6 +289,7 @@ func NewBaseApi(f *rpchelper.Filters, stateCache kvcache.Cache, blockReader dbse
 		getLogsMaxResults: conf.GetLogsMaxResults,
 		logQueryLimit:     conf.LogQueryLimit,
 	}
+	api._blockReader = earliestBlockReader{FullBlockReader: blockReader, api: api}
 	_, api.remoteBlocks = unwrapBlockReader(blockReader).(*freezeblocks.RemoteBlockReader)
 	api._preMergeData.SetTTL(defaultPreMergeDataTTL)
 	api._preMergeUnsettledTTL = defaultUnsettledPreMergeTTL
@@ -342,6 +342,21 @@ func (api *BaseAPI) pendingBlock() *types.Block {
 	return api.filters.LastPendingBlock()
 }
 
+// earliestBlockReader resolves the "earliest" tag to the block boundary that the
+// pruning checks and eth_capabilities report.
+type earliestBlockReader struct {
+	dbservices.FullBlockReader
+	api *BaseAPI
+}
+
+func (r earliestBlockReader) EarliestBlock(ctx context.Context, tx kv.Tx) (uint64, error) {
+	head, err := rpchelper.GetLatestBlockNumber(tx)
+	if err != nil {
+		return 0, err
+	}
+	return r.api.blocksAvailableFrom(ctx, tx, head)
+}
+
 // canonicalViewReader resolves mutable canonical mappings through the state transaction.
 // RemoteBlockReader opens separate backend transactions, so it can see a newer
 // canonical chain even when the caller's ViewID has not changed.
@@ -356,6 +371,12 @@ func (r canonicalViewReader) HeaderNumber(ctx context.Context, tx kv.Getter, has
 		return number, nil
 	}
 	return r.FullBlockReader.HeaderNumber(ctx, tx, hash)
+}
+
+// EarliestBlock forwards the "earliest" resolution of the wrapped reader, which the
+// embedded interface would otherwise hide.
+func (r canonicalViewReader) EarliestBlock(ctx context.Context, tx kv.Tx) (uint64, error) {
+	return rpchelper.ResolveEarliestBlock(ctx, tx, r.FullBlockReader)
 }
 
 func (r canonicalViewReader) CanonicalHash(ctx context.Context, tx kv.Getter, number uint64) (common.Hash, bool, error) {
