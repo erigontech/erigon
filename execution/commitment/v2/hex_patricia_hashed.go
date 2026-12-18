@@ -962,9 +962,11 @@ func (hph *HexPatriciaHashed) computeCellHashLen(cell *cell, depth int16) int16 
 			kl = 1
 		}
 		val := rlp.RlpSerializableBytes(cell.Storage[:cell.StorageLen])
-		encodedLen := rlp.ListLen(kp + kl + val.DoubleRLPLen())
-		if encodedLen < length.Hash {
-			return int16(encodedLen)
+		totalLen := kp + kl + val.DoubleRLPLen()
+		var lenPrefix [4]byte
+		pt := rlp.EncodeListPrefixToBuf(totalLen, lenPrefix[:])
+		if totalLen+pt < length.Hash {
+			return int16(totalLen + pt)
 		}
 	}
 	return length.Hash + 1
