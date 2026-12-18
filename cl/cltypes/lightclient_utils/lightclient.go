@@ -53,11 +53,11 @@ import (
 // compute_merkle_proof(attested_state, NEXT_SYNC_COMMITTEE_GINDEX))
 // # Indicate finality whenever possible
 // if finalized_block is not None:
-// if finalized_block.message.slot != GENESIS_SLOT:
+// if attested_state.finalized_checkpoint.root != Bytes32():
 // update.finalized_header = block_to_light_client_header(finalized_block)
 // assert hash_tree_root(update.finalized_header.beacon) == attested_state.finalized_checkpoint.root
 // else:
-// assert attested_state.finalized_checkpoint.root == Bytes32()
+// assert finalized_block.message.slot == GENESIS_SLOT
 // update.finality_branch = FinalityBranch(
 // compute_merkle_proof(attested_state, FINALIZED_ROOT_GINDEX))
 
@@ -97,7 +97,7 @@ func CreateLightClientUpdate(cfg *clparams.BeaconChainConfig, block *cltypes.Sig
 		update.NextSyncCommitteeBranch = attestedNextSyncCommitteeBranch
 	}
 	if finalizedBlock != nil {
-		if finalizedBlock.Block.Slot != cfg.GenesisSlot {
+		if attestedFinalizedCheckpoint.Root != (common.Hash{}) {
 			update.FinalizedHeader, err = blockToLightClientHeaderAt(finalizedBlock, attestedBlock.Version())
 			if err != nil {
 				return nil, err
@@ -109,8 +109,8 @@ func CreateLightClientUpdate(cfg *clparams.BeaconChainConfig, block *cltypes.Sig
 			if finalizedBeaconRoot != attestedFinalizedCheckpoint.Root {
 				return nil, fmt.Errorf("finalized beacon root %x is not equal to attested finalized checkpoint root %x", finalizedBeaconRoot, attestedFinalizedCheckpoint.Root)
 			}
-		} else if attestedFinalizedCheckpoint.Root != (common.Hash{}) {
-			return nil, fmt.Errorf("attested finalized checkpoint root %x is not equal to zero hash", attestedFinalizedCheckpoint.Root)
+		} else if finalizedBlock.Block.Slot != cfg.GenesisSlot {
+			return nil, fmt.Errorf("finalized block slot %d is not the genesis slot while the attested finalized checkpoint root is zero", finalizedBlock.Block.Slot)
 		}
 		update.FinalityBranch = attestedFinalityBranch
 	}

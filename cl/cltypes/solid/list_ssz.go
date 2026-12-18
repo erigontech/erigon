@@ -75,11 +75,11 @@ func NewStaticListSSZ[T EncodableHashableSSZ](limit int, bytesPerElement int) *L
 }
 
 func NewDynamicProgressiveListSSZ[T EncodableHashableSSZ](limit int) *ListSSZ[T] {
-	return &ListSSZ[T]{list: make([]T, 0), limit: progressiveDecodeLimit(limit), configured: true, progressive: true}
+	return &ListSSZ[T]{list: make([]T, 0), limit: limit, configured: true, progressive: true}
 }
 
 func NewStaticProgressiveListSSZ[T EncodableHashableSSZ](limit int, bytesPerElement int) *ListSSZ[T] {
-	return &ListSSZ[T]{list: make([]T, 0), limit: progressiveDecodeLimit(limit), configured: true, static: true, bytesPerElement: bytesPerElement, progressive: true}
+	return &ListSSZ[T]{list: make([]T, 0), limit: limit, configured: true, static: true, bytesPerElement: bytesPerElement, progressive: true}
 }
 
 // NewStaticProgressiveListSSZWithDecodeLimit creates a progressive list with an explicit resource guard.
@@ -92,28 +92,13 @@ func (l *ListSSZ[T]) EnsureStaticProgressive(limit int, bytesPerElement int) {
 	if l.progressive && l.static && l.bytesPerElement == bytesPerElement {
 		return
 	}
-	if l.static && l.limit > 0 && l.bytesPerElement == bytesPerElement {
-		l.limit = progressiveDecodeLimit(l.limit)
-	} else {
-		l.limit = progressiveDecodeLimit(limit)
+	if !l.static || l.limit <= 0 || l.bytesPerElement != bytesPerElement {
+		l.limit = limit
 		l.static = true
 		l.bytesPerElement = bytesPerElement
 	}
 	l.progressive = true
 	l.invalidateRoots()
-}
-
-// Progressive lists are semantically unbounded, so decode limits are resource guards rather than protocol maxima.
-func progressiveDecodeLimit(semanticLimit int) int {
-	const minimum = 16
-	if semanticLimit <= minimum/2 {
-		return minimum
-	}
-	maxInt := int(^uint(0) >> 1)
-	if semanticLimit > maxInt/2 {
-		return maxInt
-	}
-	return semanticLimit * 2
 }
 
 func (l ListSSZ[T]) MarshalJSON() ([]byte, error) {
