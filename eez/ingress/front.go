@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/execution/types"
@@ -210,6 +211,7 @@ func (f *Front) intercept(w http.ResponseWriter, ctx context.Context, req reques
 	if err != nil {
 		logged := []any{"event", "eez.ingress.refused", "direction", f.Direction, "hash", tx.Hash()}
 		if r, ok := errors.AsType[*refusal](err); ok {
+			metrics.GetOrCreateCounter(fmt.Sprintf(`eez_ingress_refused_total{direction=%q,reason=%q}`, f.Direction, r.reason)).Inc()
 			logged = append(logged, "reason", r.reason)
 			if r.sender != (common.Address{}) {
 				logged = append(logged, "sender", r.sender)
@@ -314,6 +316,7 @@ func (f *Front) admit(ctx context.Context, raw []byte, tx types.Transaction) (co
 		}
 		return refuse(poolReason(err), fmt.Errorf("for %s nonce %d: %w", sender, h.Nonce, err))
 	}
+	metrics.GetOrCreateCounter(fmt.Sprintf(`eez_ingress_held_total{direction=%q}`, f.Direction)).Inc()
 	f.Logger.Info("[eez] cross-chain transaction held for the next Sync slot", "event", "eez.ingress.held",
 		"hash", h.Hash, "sender", sender, "nonce", h.Nonce, "direction", f.Direction)
 	return h.Hash, nil

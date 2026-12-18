@@ -22,6 +22,7 @@ import (
 	"crypto/ecdsa"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -37,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/seqsig"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -345,8 +347,11 @@ func TestFrontRefuses(t *testing.T) {
 				c.setup(h)
 			}
 			raw := c.tx(h)
+			refusals := metrics.GetOrCreateCounter(fmt.Sprintf(`eez_ingress_refused_total{direction="inbound",reason=%q}`, c.reason))
+			before := refusals.GetValueUint64()
 			a := h.send(t, raw)
 			require.NotNil(t, a.Error)
+			require.Equal(t, before+1, refusals.GetValueUint64())
 			refused := loggedEvent(t, records, "eez.ingress.refused")
 			require.Equal(t, c.reason, refused["reason"])
 			require.Equal(t, composer.Inbound, refused["direction"])
