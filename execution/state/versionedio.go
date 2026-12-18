@@ -126,6 +126,9 @@ type ReadSet struct {
 	// slotMapPeak is the most slots each kept storage map has held: a cleared
 	// map keeps the buckets it grew.
 	slotMapPeak map[accounts.Address]int
+	// flatPeak is the same for the maps flatLens lists, in its order. A pointer
+	// keeps the set small for the executor, which never reuses it.
+	flatPeak *[9]int
 
 	// access carries EIP-7928 "address was accessed" marks (with the
 	// non-revertable "real EVM access" bit) on the read side, so the access set
@@ -133,18 +136,47 @@ type ReadSet struct {
 	access AccessSet
 }
 
+func (s *ReadSet) flatLens() [9]int {
+	return [9]int{
+		len(s.address), len(s.balance), len(s.nonce), len(s.incarnation), len(s.selfDestruct),
+		len(s.createContract), len(s.code), len(s.codeHash), len(s.codeSize),
+	}
+}
+
 func (s *ReadSet) entries() int {
 	n := len(s.address) + len(s.balance) + len(s.nonce) + len(s.incarnation) + len(s.selfDestruct) +
 		len(s.createContract) + len(s.code) + len(s.codeHash) + len(s.codeSize)
-	// Slots, not addresses: one contract's slot map is what a reused set keeps,
-	// and a map never shrinks back.
 	for _, inner := range s.storage {
 		n += len(inner)
 	}
 	return n
 }
 
+// pinned reports the entries the maps of this set have room for, not the
+// entries they hold: a cleared map keeps its buckets.
+func (s *ReadSet) pinned() int {
+	n := 0
+	for i, l := range s.flatLens() {
+		if s.flatPeak != nil {
+			l = max(l, s.flatPeak[i])
+		}
+		n += l
+	}
+	// Slots, not addresses: one contract's slot map is what a reused set keeps,
+	// and a map never shrinks back.
+	for addr, inner := range s.storage {
+		n += max(s.slotMapPeak[addr], len(inner))
+	}
+	return n
+}
+
 func (s *ReadSet) clearForReuse() {
+	if s.flatPeak == nil {
+		s.flatPeak = new([9]int)
+	}
+	for i, l := range s.flatLens() {
+		s.flatPeak[i] = max(s.flatPeak[i], l)
+	}
 	clear(s.address)
 	clear(s.balance)
 	clear(s.nonce)

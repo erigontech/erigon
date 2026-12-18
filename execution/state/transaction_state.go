@@ -470,7 +470,7 @@ const maxPooledEntries = 16 * 1024
 // small enough to pool.
 func (ts *TransactionState) resetForPool(reuseReads bool) bool {
 	reads := ts.reads
-	poolable := ts.accessList.entries()+reads.entries() <= maxPooledEntries
+	poolable := ts.accessList.entries()+reads.pinned() <= maxPooledEntries
 	ts.Reset()
 	if !poolable {
 		return false
@@ -2970,10 +2970,8 @@ func (ts *TransactionState) ResetCallIO() {
 	ts.keepReads(reads)
 }
 
-// keepReads puts back the read set a reset replaced, cleared, unless it grew
-// past the pool bound.
 func (ts *TransactionState) keepReads(reads ReadSet) {
-	if reads.entries() <= maxPooledEntries {
+	if reads.pinned() <= maxPooledEntries {
 		reads.clearForReuse()
 		ts.reads = reads
 	}

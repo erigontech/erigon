@@ -1253,12 +1253,16 @@ func TestResetCallKeepsTheReadMaps(t *testing.T) {
 	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeUnspecified))
 	ts.AddLog(&types.Log{Address: addr.Value()})
 	ts.AddAddressToAccessList(addr)
-	require.NotEmpty(t, ts.reads.storage[addr])
+	slots := ts.reads.storage[addr]
+	require.NotEmpty(t, slots)
 
 	ts.ResetCall()
-	require.Contains(t, ts.reads.storage, addr, "the read set keeps its maps")
 	require.Empty(t, ts.reads.storage[addr])
 	require.False(t, ts.reads.hasAnyReadAt(addr), "a kept empty map is not a read")
+	other := accounts.InternKey(common.HexToHash("0x02"))
+	slots[other] = VersionedRead[uint256.Int]{}
+	require.Contains(t, ts.reads.storage[addr], other, "the read set keeps the same slot map")
+	delete(slots, other)
 
 	balance, err := ts.GetBalance(addr)
 	require.NoError(t, err)
@@ -1275,6 +1279,32 @@ func TestResetCallDropsAnOversizedReadSet(t *testing.T) {
 	}
 	ts.ResetCall()
 	require.Nil(t, ts.reads.codeSize)
+}
+
+// A cleared map keeps its buckets, so a later run that reads less still pins
+// what the earlier runs grew.
+func TestResetCallCountsMapsGrownByEarlierRuns(t *testing.T) {
+	ts := New(NewNoopReader())
+	for i := range maxPooledEntries {
+		ts.reads.SetCodeSize(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), VersionedRead[int]{})
+	}
+	ts.ResetCall()
+	require.NotNil(t, ts.reads.codeSize, "a run at the bound keeps its maps")
+
+	ts.reads.SetBalance(accounts.InternAddress(common.HexToAddress("0xc0de")), VersionedRead[uint256.Int]{})
+	ts.ResetCall()
+	require.Nil(t, ts.reads.codeSize, "the map the first run grew must count")
+}
+
+func TestResetForPoolCountsReadMapsGrownByEarlierRuns(t *testing.T) {
+	ts := New(NewNoopReader())
+	for i := range maxPooledEntries {
+		ts.reads.SetCodeSize(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), VersionedRead[int]{})
+	}
+	ts.ResetCall()
+
+	ts.reads.SetBalance(accounts.InternAddress(common.HexToAddress("0xc0de")), VersionedRead[uint256.Int]{})
+	require.False(t, ts.resetForPool(true), "the map the first run grew must count")
 }
 
 func TestResetForPoolClearsAccessOnlyMarks(t *testing.T) {
