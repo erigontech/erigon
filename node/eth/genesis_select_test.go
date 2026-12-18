@@ -744,3 +744,36 @@ func TestMissingConfigRestoresSavedMainnet(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestGenesisFileAfterStateResetMustMatchSavedIdentity(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	require.Equal(t, chainspec.Sepolia.GenesisHash, SeedIdentityForTest(t, dirs, chainspec.Sepolia.Genesis(), 0))
+	ResetStartupStateForTest(t, dirs, chainspec.Sepolia.GenesisHash)
+	cfg := DiskConfigForTest(dirs)
+	file := GenesisFileFlagForTest(t, dirs, chainspec.Mainnet.Genesis())
+	ParseStartFlagsForTest(t, cfg, chainspec.Mainnet.Name, false, file, "--downloader.api.addr=127.0.0.1:1")
+	_, err := startGenesisFromDisk(t, cfg)
+	var mismatch *genesiswrite.GenesisMismatchError
+	require.ErrorAs(t, err, &mismatch)
+	require.Equal(t, chainspec.Sepolia.GenesisHash, mismatch.Stored)
+}
+
+func TestNamedGenesisFileKeepsPrivateNameAfterStateReset(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	spec := chainspec.Mainnet
+	private := NamedGenesisForTest(spec, "private-shadow")
+	require.Equal(t, spec.GenesisHash, SeedIdentityForTest(t, dirs, private, 0))
+	ResetStartupStateForTest(t, dirs, spec.GenesisHash)
+	cfg := DiskConfigForTest(dirs)
+	file := GenesisFileFlagForTest(t, dirs, NamedGenesisForTest(spec, spec.Name))
+	ParseStartFlagsForTest(t, cfg, spec.Name, false, file, "--downloader.api.addr=127.0.0.1:1")
+	db, err := startGenesisFromDisk(t, cfg)
+	require.NoError(t, err)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		saved, err := rawdb.ReadGenesis(tx)
+		require.NoError(t, err)
+		require.NotNil(t, saved)
+		require.Equal(t, private.Config.ChainName, saved.Config.ChainName, "saved genesis name")
+		return nil
+	}))
+}

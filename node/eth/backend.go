@@ -1246,17 +1246,20 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 		if genesis == nil || genesis.Config == nil {
 			return chainidentity.Identity{}, types.ErrGenesisNoConfig
 		}
+		hash, err := genesiswrite.GenesisHashWithOverrides(genesis, config.OverrideOsakaTime, config.OverrideAmsterdamTime)
+		if err != nil {
+			return chainidentity.Identity{}, err
+		}
 		if identity.Kind == chainidentity.Empty {
-			hash, err := genesiswrite.GenesisHashWithOverrides(genesis, config.OverrideOsakaTime, config.OverrideAmsterdamTime)
-			if err != nil {
-				return chainidentity.Identity{}, err
-			}
 			if !config.GenesisFromFile {
 				if named := chainidentity.New(hash, effective); named.Kind == chainidentity.Known {
 					return named, nil
 				}
 			}
 			return chainidentity.New(hash, genesis.Config.ChainName), nil
+		}
+		if hash != identity.Hash {
+			return chainidentity.Identity{}, &genesiswrite.GenesisMismatchError{Stored: identity.Hash, New: hash}
 		}
 	}
 	if config.ExplicitChain {
