@@ -44,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/recsplit/multiencseq"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapshotsync/fileset"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -1231,13 +1232,7 @@ func coverageEndFrom(files visibleFiles, frontier uint64) (end uint64, holed boo
 // spec:Coordinates.coverageEnd
 // spec:Coordinates.tiles
 func coverageEnd(files visibleFiles) (end uint64, holed bool) {
-	for i, f := range files {
-		if i > 0 && f.startTxNum != end {
-			return end, true
-		}
-		end = f.endTxNum
-	}
-	return end, false
+	return fileset.CoverageEndAt(len(files), func(i int) fileset.Range { return files[i].span() })
 }
 
 func (ht *HistoryRoTx) checkFilesDBGap(tx kv.Tx) error {

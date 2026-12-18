@@ -35,7 +35,14 @@ import "slices"
 // gap and an overlap alike. The first span seeds the walk whatever its start: a
 // bounded node's oldest file need not begin at zero.
 func CoverageEnd(spans []Range) (end uint64, holed bool) {
-	for i, s := range spans {
+	return CoverageEndAt(len(spans), func(i int) Range { return spans[i] })
+}
+
+// CoverageEndAt is CoverageEnd over a list the caller indexes, so a caller
+// holding its spans in another shape asks without copying them.
+func CoverageEndAt(n int, at func(i int) Range) (end uint64, holed bool) {
+	for i := range n {
+		s := at(i)
 		if i > 0 && s.From != end {
 			return end, true
 		}

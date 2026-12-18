@@ -937,6 +937,10 @@ type visibleFile struct {
 	src *FilesItem
 }
 
+func (i visibleFile) span() fileset.Range {
+	return fileset.Range{From: i.startTxNum, To: i.endTxNum}
+}
+
 func (i visibleFile) Fullpath() string {
 	return i.src.decompressor.FilePath()
 }
@@ -953,6 +957,8 @@ func (i visibleFile) EndRootNum() uint64 {
 	return i.endTxNum
 }
 
+// spec:Coordinates.retrieved
+// spec:Coordinates.an_in_flight_range_does_not_lower_coverage
 func calcVisibleFiles(files *DirtyFiles, l statecfg.Accessors, checker func(startTxNum, endTxNum uint64) bool, trace bool, toTxNum uint64) (roItems visibleFiles) {
 	newVisibleFiles := make(visibleFiles, 0, files.Len())
 	// trace = true
@@ -1288,6 +1294,12 @@ func itemName(item *FilesItem) string {
 // visibilityRefusal says why a file on disk cannot be read, or "" when nothing
 // refuses it. The cap is not asked about here: a file above it is not refused, it
 // is simply not reached yet.
+// spec:Coordinates.exited
+// spec:Coordinates.a_range_exits_type_complete
+//
+// visibilityRefusal names why this file cannot be shown, or "" when every
+// constituent its type declares has arrived: the exit test for the state
+// retrieval puts a range in.
 func visibilityRefusal(item *FilesItem, l statecfg.Accessors, checker func(startTxNum, endTxNum uint64) bool) string {
 	switch {
 	case item.canDelete.Load():

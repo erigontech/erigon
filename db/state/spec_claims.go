@@ -53,10 +53,12 @@ var _ = traced.Coordinates_Held
 var _ = traced.Coordinates_Span
 var _ = traced.Coordinates_a_mid_step_end_is_strictly_inside_its_step
 var _ = traced.Coordinates_a_mid_step_end_straddles_its_step
+var _ = traced.Coordinates_a_range_exits_type_complete
 var _ = traced.Coordinates_a_tail_must_be_anchored_at_the_frontier_not_the_step_start
 var _ = traced.Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum
 var _ = traced.Coordinates_aligned
 var _ = traced.Coordinates_an_anchored_tail_preserves_tiling
+var _ = traced.Coordinates_an_in_flight_range_does_not_lower_coverage
 var _ = traced.Coordinates_an_incomplete_span_lowers_the_frontier_to_its_start
 var _ = traced.Coordinates_answeredByFiles
 var _ = traced.Coordinates_answeredByWritable
@@ -66,6 +68,7 @@ var _ = traced.Coordinates_coverageEnd
 var _ = traced.Coordinates_coverageEndFrom
 var _ = traced.Coordinates_coverageOf
 var _ = traced.Coordinates_endsInsideStep
+var _ = traced.Coordinates_exited
 var _ = traced.Coordinates_firstStepNotInFiles
 var _ = traced.Coordinates_firstTxNum
 var _ = traced.Coordinates_lastCovered
@@ -73,6 +76,7 @@ var _ = traced.Coordinates_lastFullyCovered
 var _ = traced.Coordinates_lastTxNum
 var _ = traced.Coordinates_lastTxNum_is_before_next_first
 var _ = traced.Coordinates_modes_c_and_d_cut_coverage_into_a_step
+var _ = traced.Coordinates_retrieved
 var _ = traced.Coordinates_spansOverlap
 var _ = traced.Coordinates_stepOf
 var _ = traced.Coordinates_step_contains_its_txNums
@@ -170,6 +174,9 @@ var _ = (*InvertedIndex).setReadFrontier
 // Availability.a_member_below_the_frontier_is_refused, Availability.readable
 var _ = admittedAbove
 
+// Coordinates.an_in_flight_range_does_not_lower_coverage, Coordinates.retrieved
+var _ = calcVisibleFiles
+
 // Coordinates.Constituent, Coordinates.Declared, Coordinates.Held, Coordinates.complete, Coordinates.visible
 var _ = checkForVisibility
 
@@ -188,5 +195,5 @@ var _ = gapReport
 // Coordinates.lastFullyCovered
 var _ = lastFullyCoveredStep
 
-// Availability.a_contiguous_listing_names_no_gap, Availability.a_gap_is_named_by_the_absent_range, Availability.gapAfter
+// Availability.a_contiguous_listing_names_no_gap, Availability.a_gap_is_named_by_the_absent_range, Availability.gapAfter, Coordinates.a_range_exits_type_complete, Coordinates.exited
 var _ = visibilityRefusal

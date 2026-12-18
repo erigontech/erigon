@@ -185,19 +185,31 @@ delivers an entity's files in whatever order peers supply them, so one can land
 for a range the values already cover; under a transition that is simply a range
 still in flight.
 
-`recalcVisibleFiles` does not work this way. It recomputes coverage over
-everything on disk, so an incomplete range that lands *does* lower the frontier:
-`an_incomplete_span_lowers_the_frontier_to_its_start` states the result — the span
-the cap admits and the reader cannot use is dropped, so coverage ends where that
-span begins rather than where it ends. `lowerRetired` chooses this deliberately,
-because stopping at zero would make every read answer from an empty node until
-the build lands.
+`calcVisibleFiles` already builds coverage from the ranges that have exited:
+`visibilityRefusal` is the exit test and an in-flight range is simply not in the
+list. `lowerRetired` then caps at the **start** of the arriving file — where the
+list's coverage actually ends — rather than at zero, so the in-flight range is
+credited with nothing and charged with nothing.
+`an_incomplete_span_lowers_the_frontier_to_its_start` states that result, and it
+is the right one: a list that cannot answer above a point must not let the
+aggregate cap stand above it.
 
-So the lowering is sound under the current implementation and a non-event under
-the transition. Either way it is not a fault, and anything holding the frontier
-to be monotone must be told rather than assert: the holder drops what it has
-above the new end, which is the remedy an unwind applies by another route. The
-assert remains only for a holder nothing can reach.
+So the lowering has a different cause than the in-flight range. Before its first
+file arrives, an enabled list holds none, and `dirtyFilesEndTxNumMinimax` exempts
+a list with no files from the ceiling — "end == 0 means the entity has no files,
+it does not lower the ceiling". A list that holds nothing and a list that holds
+one unreadable file answer exactly the same: nothing. One is exempt and the other
+clamps, so the frontier standing before the arrival was an over-claim and the
+arrival is what corrects it. That is `presence_does_not_bound_a_range` again, in
+a second place: the ceiling is derived from whether files are **present** rather
+than from what the list can **cover**.
+
+What is not modelled at all is **entry**. `statecfg.Accessors` declares what a
+type's range must carry and `visibilityRefusal` consults it, but no per-range
+record says the whole set was asked for, so an entry that never exits is
+indistinguishable from a range nobody asked about. `Retrieval` and `entered`
+stay unclaimed for that reason, and so does the detection the transition was
+meant to buy.
 
 ### A set may be a subset of what is offered
 

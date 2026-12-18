@@ -162,30 +162,50 @@ The overlap period the three predicates did not cover is in A as well now:
 `an_unheld_span_may_not_supersede_a_held_one`. Both cull sites are local-only
 today, so the rules are stated ahead of the call site that will inherit them.
 
-## B2a — visibility as a transition (handed out, not built here)
+## B2a — visibility as a transition
 
 Retrieval delivers an entity's files in whatever order peers supply them, so the
 index ladder can land behind or ahead of the values ladder for the same range.
 The soak found this as a panic: a downloaded `.ef` for a range the values already
 covered was registered before its accessor existed, the frontier fell to that
 file's start, and the StateCache guard refused the correction — inside
-`BuildMissedIndices`, the very pass that was resolving it.
+`BuildMissedIndices`, the pass that was resolving it.
 
-The fix here is narrow: a lowering is reported to the holder of the
-monotone assumption, which drops what it has above the new end, and the assert
-remains only for a holder nothing can reach.
+**Done.** A lowering is reported to the holder of the monotone assumption, which
+drops what it has above the new end, and the assert remains only for a holder
+nothing can reach.
 
-The model states the end this should converge on, and nothing implements it:
+**Tried and reverted.** Recording the exit per file (`FilesItem.exited`) and
+having `lowerRetired` count only exited ranges. It is wrong: `lowerRetired`
+already caps at the **start** of the arriving file, which is where the list's
+coverage ends, so the in-flight range is credited with nothing already. Skipping
+the cap instead lets a list claim coverage above the point it can answer, and
+`TestVisibleFilesAligned_AnUnreadableListStopsAtThatFilesStart` argues that case
+directly — on a node whose only history above the frontier is the file that just
+landed, every read until the build finishes would answer as if the chain had
+none.
 
-- `Coordinates.Retrieval`, `entered`, `exited`, `retrieved`
-- `Coordinates.an_in_flight_range_does_not_lower_coverage`
-- `Coordinates.a_range_exits_type_complete`
+**The real cause, and the consolidation it asks for.** Before its first file
+arrives an enabled list holds none, and `dirtyFilesEndTxNumMinimax` exempts a
+list with no files from the ceiling. A list holding nothing and a list holding
+one unreadable file answer the same — nothing — yet one is exempt and the other
+clamps. The frontier standing before the arrival was the over-claim; the arrival
+only corrects it. This is `Coordinates.presence_does_not_bound_a_range` in a
+second place, alongside `Producible`: **the ceiling is derived from whether files
+are present rather than from what the list can cover.**
 
-A (type, range) is the unit of download as well as of type completeness, and its
-two conditions are that download's entry and exit. Under a transition an
-incomplete range contributes nothing and so lowers nothing, which makes the
-frontier monotone between unwinds by construction rather than by assert. What
-then needs watching is an entry with no exit, not a lowering.
+Two derivations answer one question and disagree, so the fix is to have one:
+`dirtyFilesEndTxNumMinimax` (dirty side, presence) and `buildVisible`'s
+`lower`/`lowerRetired`/`lowerToFirstFile` (visible side, coverage). Folding them
+onto a single "what does this list cover, and why does it stop" is the work, and
+it carries `presence_does_not_bound_a_range` with it.
+
+**Still owed.** `Coordinates.Retrieval` and `Coordinates.entered` remain
+unclaimed: no per-range record says the whole constituent set was asked for, so
+**an entry that never exits is indistinguishable from a range nobody asked
+about**. That is the detection the transition was supposed to buy, and it needs
+the ask recorded where the visibility decision can see it — the same shape as
+D's signature change, and a candidate to do with it.
 
 ## C — naming the cause in the running code
 

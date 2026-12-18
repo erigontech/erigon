@@ -508,7 +508,7 @@
       "Coordinates.coverageEndFrom",
       "Coordinates.tiles"
     ],
-    "hash": "e575a06666615cbe",
+    "hash": "05d9fd3afad71d93",
     "evidence": "exercised",
     "tags": [
       "Coordinates.coverageEnd",
@@ -781,7 +781,10 @@
       "Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start"
     ],
     "hash": "174449c56d1d9db7",
-    "evidence": "exercised"
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start"
+    ]
   },
   {
     "file": "db/state/aggregator.go",
@@ -835,6 +838,20 @@
   },
   {
     "file": "db/state/dirty_files.go",
+    "decl": "calcVisibleFiles",
+    "rules": [
+      "Coordinates.an_in_flight_range_does_not_lower_coverage",
+      "Coordinates.retrieved"
+    ],
+    "hash": "90cb320bed458a5a",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.an_in_flight_range_does_not_lower_coverage",
+      "Coordinates.retrieved"
+    ]
+  },
+  {
+    "file": "db/state/dirty_files.go",
     "decl": "checkForVisibility",
     "rules": [
       "Coordinates.Constituent",
@@ -867,10 +884,16 @@
     "rules": [
       "Availability.a_contiguous_listing_names_no_gap",
       "Availability.a_gap_is_named_by_the_absent_range",
-      "Availability.gapAfter"
+      "Availability.gapAfter",
+      "Coordinates.a_range_exits_type_complete",
+      "Coordinates.exited"
     ],
     "hash": "1d969ea5d891314b",
-    "evidence": "exercised"
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.a_range_exits_type_complete",
+      "Coordinates.exited"
+    ]
   },
   {
     "file": "db/state/domain.go",
@@ -1049,7 +1072,7 @@
       "Coordinates.coverageEndFrom",
       "Coordinates.tiles"
     ],
-    "hash": "9976bf6158b2981d",
+    "hash": "ca985679384c4b87",
     "evidence": "exercised",
     "tags": [
       "Coordinates.coverageEnd",

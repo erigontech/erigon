@@ -973,11 +973,11 @@ var FilesetComplete = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.CoverageEnd].
 //
-// Code hash e575a06666615cbe; a test runs it.
+// Code hash 05d9fd3afad71d93; a test runs it.
 var FilesetCoverageEnd = Translation{
 	File:     "db/snapshotsync/fileset/completeness.go",
 	Decl:     "CoverageEnd",
-	Hash:     "e575a06666615cbe",
+	Hash:     "05d9fd3afad71d93",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_coverageEnd,
@@ -1571,6 +1571,25 @@ var StateFilesItemIsRawTxN = Translation{
 	},
 }
 
+// StateCalcVisibleFiles is the recorded translation of 2 rules into
+// db/state/dirty_files.go, calcVisibleFiles.
+//
+// Rules carried:
+//   - Coordinates.an_in_flight_range_does_not_lower_coverage, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.retrieved, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 90cb320bed458a5a; a test runs it.
+var StateCalcVisibleFiles = Translation{
+	File:     "db/state/dirty_files.go",
+	Decl:     "calcVisibleFiles",
+	Hash:     "90cb320bed458a5a",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_an_in_flight_range_does_not_lower_coverage,
+		Coordinates_retrieved,
+	},
+}
+
 // StateCheckForVisibility is the recorded translation of 5 rules into
 // db/state/dirty_files.go, checkForVisibility.
 //
@@ -1617,13 +1636,15 @@ var StateGapReport = Translation{
 	},
 }
 
-// StateVisibilityRefusal is the recorded translation of 3 rules into
+// StateVisibilityRefusal is the recorded translation of 5 rules into
 // db/state/dirty_files.go, visibilityRefusal.
 //
 // Rules carried:
 //   - Availability.a_contiguous_listing_names_no_gap, in spec/lean/Archival/Availability.lean
 //   - Availability.a_gap_is_named_by_the_absent_range, in spec/lean/Archival/Availability.lean
 //   - Availability.gapAfter, in spec/lean/Archival/Availability.lean
+//   - Coordinates.a_range_exits_type_complete, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.exited, in spec/lean/Storage/Coordinates.lean
 //
 // Code hash 1d969ea5d891314b; a test runs it.
 var StateVisibilityRefusal = Translation{
@@ -1635,6 +1656,8 @@ var StateVisibilityRefusal = Translation{
 		Availability_a_contiguous_listing_names_no_gap,
 		Availability_a_gap_is_named_by_the_absent_range,
 		Availability_gapAfter,
+		Coordinates_a_range_exits_type_complete,
+		Coordinates_exited,
 	},
 }
 
@@ -1956,11 +1979,11 @@ var StateHistoryHistoryRetireDestPaths = Translation{
 //   - Coordinates.coverageEndFrom, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.tiles, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 9976bf6158b2981d; a test runs it.
+// Code hash ca985679384c4b87; a test runs it.
 var StateCoverageEnd = Translation{
 	File:     "db/state/history.go",
 	Decl:     "coverageEnd",
-	Hash:     "9976bf6158b2981d",
+	Hash:     "ca985679384c4b87",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_coverageEnd,
