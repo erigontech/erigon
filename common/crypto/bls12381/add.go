@@ -31,7 +31,7 @@ func AddG1(a, b *bls12381.G1Affine) (sum bls12381.G1Affine) {
 	var slope, dx fp.Element
 	dx.Sub(&b.X, &a.X)
 	slope.Sub(&b.Y, &a.Y)
-	inverse(&dx, &dx)
+	dx.Inverse(&dx)
 	slope.Mul(&slope, &dx)
 	sum.X.Square(&slope).Sub(&sum.X, &a.X).Sub(&sum.X, &b.X)
 	sum.Y.Sub(&a.X, &sum.X).Mul(&sum.Y, &slope).Sub(&sum.Y, &a.Y)
@@ -51,7 +51,7 @@ func AddG2(a, b *bls12381.G2Affine) (sum bls12381.G2Affine) {
 	norm.Square(&dx.A0)
 	t.Square(&dx.A1)
 	norm.Add(&norm, &t)
-	inverse(&norm, &norm)
+	norm.Inverse(&norm)
 	dx.A0.Mul(&dx.A0, &norm)
 	dx.A1.Mul(&dx.A1, &norm).Neg(&dx.A1)
 	slope.Mul(&slope, &dx)
