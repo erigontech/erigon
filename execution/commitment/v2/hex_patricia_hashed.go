@@ -781,23 +781,25 @@ func (cell *cell) accountForHashing(buffer []byte, storageRootHash common.Hash) 
 	return pos
 }
 
-func completeLeafHash[V rlp.RlpSerializable](hph *HexPatriciaHashed, buf []byte, compactLen int, key []byte, compact0 byte, ni int, val V, singleton bool) ([]byte, error) {
+func encodeLeafPrefix(buf []byte, compactLen, valueLen int) (prefixLen, embeddedLen int) {
 	// Compute the total length of binary representation
-	var kp, kl int
+	payloadLen := compactLen + valueLen
 	if compactLen > 1 {
-		kp = 1
-		kl = compactLen
-	} else {
-		kl = 1
+		payloadLen++
 	}
+	prefixLen = rlp.EncodeListPrefixToBuf(payloadLen, buf)
+	if payloadLen+prefixLen < length.Hash {
+		return prefixLen, payloadLen + prefixLen
+	}
+	return prefixLen, 0
+}
 
-	totalLen := kp + kl + val.DoubleRLPLen()
+func completeLeafHash[V rlp.RlpSerializable](hph *HexPatriciaHashed, buf []byte, compactLen int, key []byte, compact0 byte, ni int, val V, singleton bool) ([]byte, error) {
 	// The header (list prefix, key prefix, compact key) is assembled into one scratch
 	// buffer: passing per-write stack arrays to the io.Writer interface heap-allocates them.
 	header := hph.leafRlpBuf[:]
-	pl := rlp.EncodeListPrefixToBuf(totalLen, header)
-	n := pl
-	if kp > 0 {
+	n, embeddedLen := encodeLeafPrefix(header, compactLen, val.DoubleRLPLen())
+	if compactLen > 1 {
 		header[n] = 0x80 + byte(compactLen)
 		n++
 	}
@@ -809,7 +811,7 @@ func completeLeafHash[V rlp.RlpSerializable](hph *HexPatriciaHashed, buf []byte,
 		ni += 2
 	}
 
-	canEmbed := !singleton && totalLen+pl < length.Hash
+	canEmbed := !singleton && embeddedLen > 0
 	var writer io.Writer
 	if canEmbed {
 		hph.auxBuffer.Reset()
@@ -953,20 +955,11 @@ func (hph *HexPatriciaHashed) computeCellHashLen(cell *cell, depth int16) int16 
 		}
 
 		keyLen := 128 - depth + 1 // Length of hex key with terminator character
-		var kp, kl int
 		compactLen := (keyLen-1)/2 + 1
-		if compactLen > 1 {
-			kp = 1
-			kl = int(compactLen)
-		} else {
-			kl = 1
-		}
 		val := rlp.RlpSerializableBytes(cell.Storage[:cell.StorageLen])
-		totalLen := kp + kl + val.DoubleRLPLen()
-		var lenPrefix [4]byte
-		pt := rlp.EncodeListPrefixToBuf(totalLen, lenPrefix[:])
-		if totalLen+pt < length.Hash {
-			return int16(totalLen + pt)
+		_, embeddedLen := encodeLeafPrefix(hph.leafRlpBuf[:], int(compactLen), val.DoubleRLPLen())
+		if embeddedLen > 0 {
+			return int16(embeddedLen)
 		}
 	}
 	return length.Hash + 1

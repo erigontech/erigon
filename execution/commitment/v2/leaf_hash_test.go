@@ -232,3 +232,26 @@ func compactKeyParams(key []byte, account bool) (compactLen int, compact0 byte, 
 	}
 	return compactLen, 0x20, 0
 }
+
+func TestComputeCellHashLenMatchesLeafHash(t *testing.T) {
+	t.Parallel()
+
+	hph := NewHexPatriciaHashed(length.Addr, nil, commitment.TrieConfig{})
+	defer hph.Release()
+
+	var key [65]byte
+	key[64] = terminatorHexByte
+	c := &cell{storageAddrLen: length.Addr + length.Hash}
+	for depth := int16(64); depth <= 128; depth++ {
+		for size := 0; size <= length.Hash; size++ {
+			c.StorageLen = int8(size)
+			for _, first := range []byte{0x7f, 0x80} {
+				c.Storage[0] = first
+				got := hph.computeCellHashLen(c, depth)
+				leaf, err := hph.leafHashWithKeyVal(nil, key[depth-64:], c.Storage[:size], depth == 64)
+				require.NoError(t, err)
+				require.Equal(t, len(leaf), int(got), "depth %d, size %d, first byte %x", depth, size, first)
+			}
+		}
+	}
+}
