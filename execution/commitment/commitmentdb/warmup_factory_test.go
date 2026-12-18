@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/db/state/kvmetrics"
@@ -323,6 +324,61 @@ func TestConcurrentTrieContextV3ReadsLeaveNoCollectors(t *testing.T) {
 		require.Equal(t, db.val, vals[i])
 	}
 	require.Empty(t, collectors)
+	require.Zero(t, shared.putDels.Load())
+}
+
+func TestConcurrentTrieContextDrainsEveryConcurrentWriter(t *testing.T) {
+	t.Parallel()
+	sdc, shared := newSnapshotSdc(t)
+	cfg := commitment.TrieConfig{Variant: commitment.VariantCommitmentV3}
+	sdc.patriciaTrie, sdc.updates = InitializeTrieAndUpdates(commitment.ModeCollect, sdc.tmpDir, cfg)
+	defer sdc.Close()
+	db := &snapshotDB{viewID: 7, val: []byte("worker-view")}
+	factory, drain := sdc.concurrentTrieContextFactory(t.Context(), db, nil, nil, 0, nil)
+
+	const writers = 8
+	var wg sync.WaitGroup
+	errs := make([]error, writers)
+	start := make(chan struct{})
+	for i := range writers {
+		wg.Go(func() {
+			trieCtx, cleanup := factory(t.Context())
+			defer cleanup()
+			<-start
+			for j := range 4 {
+				if err := trieCtx.PutBranch([]byte{byte(i), byte(j)}, []byte{byte(j), byte(i)}, nil); err != nil {
+					errs[i] = err
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	for i := range errs {
+		require.NoError(t, errs[i])
+	}
+
+	collectors := drain()
+	defer func() {
+		for _, c := range collectors {
+			c.Close()
+		}
+	}()
+	require.Len(t, collectors, writers)
+	got := map[[2]byte][]byte{}
+	for _, c := range collectors {
+		require.NoError(t, c.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
+			got[[2]byte(k)] = append([]byte(nil), v...)
+			return nil
+		}, etl.TransformArgs{}))
+	}
+	require.Len(t, got, writers*4)
+	for i := range writers {
+		for j := range 4 {
+			require.Equal(t, []byte{byte(j), byte(i)}, got[[2]byte{byte(i), byte(j)}])
+		}
+	}
 	require.Zero(t, shared.putDels.Load())
 }
 
