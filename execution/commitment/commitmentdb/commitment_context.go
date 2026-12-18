@@ -368,7 +368,7 @@ func (sdc *SharedDomainsCommitmentContext) TouchKeyFromState(tx kv.TemporalTx, p
 	return sdc.TouchKeyValue(plainKey, val)
 }
 
-// TouchKeyValue records an account or storage update with the supplied value.
+// TouchKeyValue uses the latest value only in ModeUpdate and ModeCollect.
 func (sdc *SharedDomainsCommitmentContext) TouchKeyValue(plainKey, val []byte) error {
 	d, err := plainKeyDomain(plainKey)
 	if err != nil {

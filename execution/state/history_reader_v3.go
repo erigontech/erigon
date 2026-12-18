@@ -49,8 +49,8 @@ func NewHistoryReaderV3(ttx kv.TemporalTx, txNum uint64) *HistoryReaderV3 {
 }
 
 // NewHistoryReaderV3WithSharedDomains lets the parallel executor read earlier
-// writes in the same batch. It checks batch history, the shared state cache,
-// then the supplied transaction.
+// writes in the same batch. With in-memory history enabled it checks batch
+// history, the shared state cache, then the supplied transaction.
 func NewHistoryReaderV3WithSharedDomains(ttx kv.TemporalTx, sd execctx.DomainReader, txNum uint64) *HistoryReaderV3 {
 	return &HistoryReaderV3{ttx: ttx, sd: sd, txNum: txNum}
 }
