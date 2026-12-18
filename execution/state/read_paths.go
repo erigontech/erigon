@@ -1251,6 +1251,10 @@ func (ts *TransactionState) recordedCode(addr accounts.Address, tr VersionedRead
 	if err != nil {
 		return accounts.Code{}, err
 	}
+	// The code is gone since the read: keep the record without bytes, so validation checks whether a lower tx removed it.
+	if code.IsEmpty() {
+		return code, nil
+	}
 	// A write since the segment read can pair new bytes with the old hash.
 	// Rehash for jump bitmap reuse but keep the original version for validation.
 	if _, _, priorWrite := ts.blockState.ReadCode(addr, ts.txIndex); priorWrite {

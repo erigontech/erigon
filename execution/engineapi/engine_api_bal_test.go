@@ -1214,10 +1214,7 @@ func TestEngineApiNewPayloadBALInvalid(t *testing.T) {
 			response.ExecutionPayload = elPayload
 			payloadCopy := *payload
 			payloadCopy.GetPayloadResponse = &response
-			header := engineapitester.MockClPayloadToHeader(&payloadCopy)
-			balHash := crypto.Keccak256Hash(*elPayload.BlockAccessList)
-			header.BlockAccessListHash = &balHash
-			elPayload.BlockHash = header.Hash()
+			elPayload.BlockHash = engineapitester.MockClPayloadToHeader(&payloadCopy).Hash()
 		}
 		sendWithBAL := func(bal hexutil.Bytes) (*enginetypes.PayloadStatus, error) {
 			elPayload := *payload.ExecutionPayload
@@ -1545,10 +1542,7 @@ func newPayloadWithBAL(ctx context.Context, t *testing.T, eat engineapitester.En
 	response.ExecutionPayload = &elPayload
 	payloadCopy := *payload
 	payloadCopy.GetPayloadResponse = &response
-	header := engineapitester.MockClPayloadToHeader(&payloadCopy)
-	balHash := crypto.Keccak256Hash(balBytes)
-	header.BlockAccessListHash = &balHash
-	elPayload.BlockHash = header.Hash()
+	elPayload.BlockHash = engineapitester.MockClPayloadToHeader(&payloadCopy).Hash()
 
 	status, err := engineapitester.RetryEngine(ctx, []enginetypes.EngineStatus{enginetypes.SyncingStatus}, nil,
 		func() (*enginetypes.PayloadStatus, enginetypes.EngineStatus, error) {
