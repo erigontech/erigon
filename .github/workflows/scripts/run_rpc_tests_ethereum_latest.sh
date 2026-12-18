@@ -34,6 +34,7 @@ DISABLED_TEST_LIST=(
    # Re-enable once the reference system runs a version with this fix (new geth release).
    eth_simulateV1/test_37.json
    eth_simulateV1/test_81.json
+   eth_simulateV1/test_114.json
    ots_
    parity_
    trace_
