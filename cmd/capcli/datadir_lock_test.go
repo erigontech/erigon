@@ -51,6 +51,10 @@ func TestCommandsRefuseALockedDatadir(t *testing.T) {
 		"chain": func(o outputFolder) runner {
 			return &Chain{chainCfg: chain, outputFolder: o, withSentinel: withSentinel{Sentinel: "localhost:1"}}
 		},
+		"chain/invalid-sentinel": func(o outputFolder) runner {
+			// An empty target makes grpc.Dial fail synchronously if called before the lock check.
+			return &Chain{chainCfg: chain, outputFolder: o}
+		},
 		"chain-endpoint": func(o outputFolder) runner {
 			return &ChainEndpoint{chainCfg: chain, outputFolder: o, Endpoint: "http://localhost:1"}
 		},
