@@ -296,11 +296,11 @@ func (st *TxnExecutor) preCheck(gasBailout bool, intrinsic mdgas.IntrinsicGasCal
 			// Historically there were transactions with 0 gas price and non-existing sender,
 			// so we have to allow that.
 
-			// eip-7702 allows tx origination from accounts having delegated designation code,
-			// starting at Prague.
+			// From Prague, only the ECDSA-enabled EIP-7702 delegation indicator
+			// exempts a sender with code from EIP-3607.
 			ok := false
 			if rules.IsPrague {
-				_, ok, err = st.state.GetDelegatedDesignation(from)
+				_, ok, err = st.state.GetDelegatedDesignation(from, false)
 				if err != nil {
 					return upfrontTxnFees{}, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
 				}
@@ -770,19 +770,19 @@ func (st *TxnExecutor) verifyAuthorities(auths []types.Authorization, chainID *u
 		st.state.AddAddressToAccessList(authority)
 		st.state.MarkAddressAccess(authority, false)
 
-		// 4. authority code should be empty or already delegated
+		// 4. The authority must have empty code or an ECDSA-enabled delegation indicator.
 		codeHash, err := st.state.GetCodeHash(authority)
 		if err != nil {
 			return gasRemaining, gasUsed, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
 		}
-		hasDelegation := !codeHash.IsEmpty()
-		if hasDelegation {
-			_, ok, err := st.state.GetDelegatedDesignation(authority)
+		hasCode := !codeHash.IsEmpty()
+		if hasCode {
+			_, ok, err := st.state.GetDelegatedDesignation(authority, false)
 			if err != nil {
 				return gasRemaining, gasUsed, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
 			}
 			if !ok {
-				log.Debug("authority code is not empty or not delegated, skipping", "authIndex", i)
+				log.Debug("authority code disallows ECDSA authorization, skipping", "authIndex", i)
 				continue
 			}
 		}
@@ -813,7 +813,7 @@ func (st *TxnExecutor) verifyAuthorities(auths []types.Authorization, chainID *u
 			}
 			preTxDelegated, seen := preTxDelegates[authority]
 			if !seen {
-				preTxDelegated = hasDelegation
+				preTxDelegated = hasCode
 				preTxDelegates[authority] = preTxDelegated
 			}
 			if auth.Address != (common.Address{}) {

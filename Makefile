@@ -107,7 +107,8 @@ default_test_timeout      := 20m
 default_test_race_timeout := 60m
 
 GOTEST_PACKAGES = ./...
-GOTEST = $(GO_BUILD_ENV) GODEBUG=$(GODEBUG) GOTRACEBACK=1 $(GO) test $(GO_FLAGS) $(GOTEST_PACKAGES)
+GOTEST_CMD = $(GO_BUILD_ENV) GODEBUG=$(GODEBUG) GOTRACEBACK=1 $(GO) test
+GOTEST = $(GOTEST_CMD) $(GO_FLAGS) $(GOTEST_PACKAGES)
 
 GOINSTALL = go install -trimpath
 GOLANGCI = $(GO) tool -modfile=golangci-lint.mod golangci-lint
@@ -273,6 +274,20 @@ test-cl-crypto-pq:
 	yq '.linters.settings.gocritic.enabled-checks -= ["ruleguard"] | del(.linters.settings.gocritic.settings.ruleguard)' ../../../.golangci.yml > "$$cfg"; \
 	$(GO) tool -modfile=../../../golangci-lint.mod golangci-lint run --config "$$cfg" ./...; \
 	$(GO) tool -modfile=../../../golangci-lint.mod golangci-lint run --config "$$cfg" --build-tags leanvm ./...
+
+## test-unwind:                       execution suites affected by commitment batching
+.PHONY: test-unwind
+test-unwind: override GOTEST_PACKAGES = ./execution/engineapi ./execution/execmodule ./execution/execmodule/execmoduletester ./execution/stagedsync ./execution/stagedsync/stageloop
+test-unwind: override GO_FLAGS := -timeout=20m -count=1 $(GO_FLAGS)
+test-unwind:
+	$(GOTEST)
+	$(GOTEST_CMD) -run '^TestRecreatedStorageBranchSurvivesNextBlock$$' $(GO_FLAGS) ./execution/tests
+
+.PHONY: test-reorg-schedules
+test-reorg-schedules: override GOTEST_PACKAGES = ./execution/engineapi
+test-reorg-schedules: override GO_FLAGS := -timeout=25m -count=1 -run '^TestEngineApiReorgSchedules$$' -v $(GO_FLAGS)
+test-reorg-schedules:
+	$(GOTEST)
 
 ## test-fixtures:                      download & verify all pinned test fixture tarballs
 .PHONY: test-fixtures

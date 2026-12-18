@@ -1012,7 +1012,7 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 	// History keeps the block-start trie until the block's last txNum, so each root folds only
 	// the keys its transaction wrote into the branches the previous folds wrote in memory.
 	sdCtx := domains.GetCommitmentContext()
-	sdCtx.SetStateReader(newHistoryCommitmentOnlyReader(tx, domains, minTxNum, minTxNum, nil))
+	sdCtx.SetStateReader(newHistoryCommitmentOnlyReader(tx, domains, minTxNum, minTxNum))
 	latestTxNum, seekBlockNum, err := domains.SeekCommitment(ctx, tx)
 	if err != nil {
 		return nil, err
@@ -1065,7 +1065,7 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 			return nil, err
 		}
 		txNum := minTxNum + 1 + uint64(i)
-		sdCtx.SetStateReader(newHistoryCommitmentOnlyReader(tx, domains, minTxNum, txNum+1, nil))
+		sdCtx.SetStateReader(newHistoryCommitmentOnlyReader(tx, domains, minTxNum, txNum+1))
 		for _, addr := range written.created {
 			// The executor clears the old storage of a created contract; fold those slots as well. Deleting an
 			// account deletes its storage, so an address without an account before the transaction has none.

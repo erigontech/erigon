@@ -34,7 +34,8 @@ const (
 	// maxPendingGloasSidecars caps the number of sidecars queued for later processing
 	maxPendingGloasSidecars = 4096
 	// maxPendingGloasVerificationsPerPass bounds the KZG work of one retry pass: the columns of one mainnet block.
-	maxPendingGloasVerificationsPerPass = 128
+	// It equals the relay burst limit, so the relay queue can hold the relays of a whole pass.
+	maxPendingGloasVerificationsPerPass = gossipmgr.RelayQueueSize
 )
 
 var (
@@ -792,6 +793,6 @@ func (s *dataColumnSidecarService) relayDeferredSidecar(sidecar *cltypes.DataCol
 		log.Debug("[dataColumnSidecarService] failed to compute the fork digest of a pending GLOAS sidecar", "slot", sidecar.Slot, "index", sidecar.Index, "err", err)
 		return
 	}
-	_ = s.gossipManager.PublishBackgroundToForkDigest(forkDigest, gossip.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
-		encoded, time.Time{}, "slot", sidecar.Slot, "index", sidecar.Index)
+	_ = s.gossipManager.RelayBackground(forkDigest, gossip.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
+		encoded, time.Now().Add(pendingGloasSidecarExpiry), "slot", sidecar.Slot, "index", sidecar.Index)
 }

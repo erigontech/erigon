@@ -74,7 +74,7 @@ func TestCodeReadParallel_EmptyCodeHashIgnoresStaleCode(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, sz, "empty codehash must yield zero code size")
 
-	_, ok, err := ts.GetDelegatedDesignation(addr)
+	_, ok, err := ts.GetDelegatedDesignation(addr, false)
 	require.NoError(t, err)
 	assert.False(t, ok, "an empty-codehash account must not read as 7702-delegated")
 }
@@ -406,4 +406,22 @@ func TestCodeSegment_VersionedReaderKeepsTheFirstReadCode(t *testing.T) {
 	size, err := vr.ReadAccountCodeSize(addr)
 	require.NoError(t, err)
 	require.Equal(t, len(code), size)
+}
+
+func TestCodeSegment_LowerTxSelfDestructInvalidatesTheFilledRead(t *testing.T) {
+	vm := NewVersionMap(nil)
+	ts, reader, addr, code := newSegmentRead(t, vm)
+	got, err := segmentOf(ts, addr, len(code))
+	require.NoError(t, err)
+	require.Equal(t, code, got)
+
+	ws := &WriteSet{}
+	ws.SetSelfDestruct(addr, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: Version{TxIndex: 1}}, Val: true})
+	vm.FlushWrites(ws, true)
+	reader.account, reader.code = &accounts.Account{}, nil
+
+	resolved, err := ts.ResolveCode(addr, false)
+	require.NoError(t, err)
+	require.Empty(t, resolved.Bytes)
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(ts.TxIndex(), ts.Reads(), validateEqualVersion, false, ""))
 }
