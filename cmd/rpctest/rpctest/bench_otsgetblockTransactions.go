@@ -87,6 +87,9 @@ func BenchOtsGetBlockTransactions(erigonURL, gethURL string, needCompare, visitA
 				if bg.Error != nil {
 					return fmt.Errorf("error retrieving block (geth): %d %s", bg.Error.Code, bg.Error.Message)
 				}
+				if bg.Result == nil || bg.Result.FullBlock == nil {
+					return fmt.Errorf("missing transactions of block (geth) %d", bn)
+				}
 				if !compareBlockTransactions(&b, &bg) {
 					if rec != nil {
 						fmt.Fprintf(rec, "Block difference for block=%d\n", bn)

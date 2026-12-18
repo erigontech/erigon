@@ -85,3 +85,23 @@ func TestBenchOtsGetBlockTransactionsReturnsErigonErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestBenchOtsGetBlockTransactionsReturnsGethErrors(t *testing.T) {
+	erigon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"fullblock":{"transactions":[]}}}`)
+	}))
+	defer erigon.Close()
+	for _, tc := range []struct{ name, body string }{
+		{"null result", `{"jsonrpc":"2.0","id":1,"result":null}`},
+		{"no full block", `{"jsonrpc":"2.0","id":1,"result":{}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			geth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, tc.body)
+			}))
+			defer geth.Close()
+
+			require.ErrorContains(t, BenchOtsGetBlockTransactions(erigon.URL, geth.URL, true, false, 1, 1, "", ""), "missing transactions of block (geth) 1")
+		})
+	}
+}
