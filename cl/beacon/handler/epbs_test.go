@@ -2919,25 +2919,37 @@ func TestPostExecutionPayloadEnvelopeRejectsPreGloasVersion(t *testing.T) {
 	require.Contains(t, recorder.Body.String(), "Eth-Consensus-Version")
 }
 
-func TestPostExecutionPayloadEnvelopeDoesNotApplyLegacyJSONTransactionLimit(t *testing.T) {
-	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	handler.beaconChainCfg.MaxTransactionsPerPayload = 2
-	fcu.OnExecutionPayloadErr = errors.New("reached forkchoice")
-	envelope := validTestSignedExecutionPayloadEnvelope(handler.beaconChainCfg)
-	envelope.Message.BeaconBlockRoot = common.HexToHash("0x1234")
-	envelope.Message.Payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}, {2}, {3}})
-	body, err := json.Marshal(envelope)
-	require.NoError(t, err)
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelope", strings.NewReader(string(body)))
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Eth-Consensus-Version", clparams.GloasVersion.String())
-	request.Header.Set("Eth-Blob-Data-Included", "false")
-	recorder := httptest.NewRecorder()
+func TestPostExecutionPayloadEnvelopeAppliesConfiguredJSONTransactionLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		transactions   [][]byte
+		wantStatus     int
+		wantForkchoice bool
+	}{
+		{"over limit", [][]byte{{1}, {2}, {3}}, http.StatusBadRequest, false},
+		{"at limit", [][]byte{{1}, {2}}, http.StatusAccepted, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			handler.beaconChainCfg.MaxTransactionsPerPayload = 2
+			fcu.OnExecutionPayloadErr = errors.New("reached forkchoice")
+			envelope := validTestSignedExecutionPayloadEnvelope(handler.beaconChainCfg)
+			envelope.Message.BeaconBlockRoot = common.HexToHash("0x1234")
+			envelope.Message.Payload.Transactions = solid.NewTransactionsSSZFromTransactions(tc.transactions)
+			body, err := json.Marshal(envelope)
+			require.NoError(t, err)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelope", strings.NewReader(string(body)))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Eth-Consensus-Version", clparams.GloasVersion.String())
+			request.Header.Set("Eth-Blob-Data-Included", "false")
+			recorder := httptest.NewRecorder()
 
-	handler.PostEthV1BeaconExecutionPayloadEnvelope(recorder, request)
+			handler.PostEthV1BeaconExecutionPayloadEnvelope(recorder, request)
 
-	require.Equal(t, http.StatusAccepted, recorder.Code, recorder.Body.String())
-	require.True(t, fcu.OnExecutionPayloadCalled)
+			require.Equal(t, tc.wantStatus, recorder.Code, recorder.Body.String())
+			require.Equal(t, tc.wantForkchoice, fcu.OnExecutionPayloadCalled)
+		})
+	}
 }
 
 func TestPostExecutionPayloadEnvelopeRejectsSecondJSONValueBeforeForkchoice(t *testing.T) {
@@ -4891,7 +4903,10 @@ func TestPostExecutionPayloadEnvelopesAcceptsBloblessStatelessContents(t *testin
 }
 
 func TestPostExecutionPayloadEnvelopeRejectsTooManyWithdrawalsBeforeAdmission(t *testing.T) {
-	for _, contentType := range []string{"application/json", "application/octet-stream"} {
+	for contentType, wantMessage := range map[string]string{
+		"application/json":         "exceeds decoder resource limit",
+		"application/octet-stream": "list too big",
+	} {
 		t.Run(contentType, func(t *testing.T) {
 			_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 			fcu.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
@@ -4921,7 +4936,7 @@ func TestPostExecutionPayloadEnvelopeRejectsTooManyWithdrawalsBeforeAdmission(t 
 			handler.PostEthV1BeaconExecutionPayloadEnvelope(recorder, request)
 
 			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
-			require.Contains(t, recorder.Body.String(), "invalid execution payload withdrawals")
+			require.Contains(t, recorder.Body.String(), wantMessage)
 			require.False(t, fcu.ValidateExecutionPayloadEnvelopeForGossipCalled)
 		})
 	}
