@@ -18,7 +18,6 @@ package aura
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -58,8 +57,6 @@ type ValidatorSet interface {
 	// Called on the close of every block.
 	onCloseBlock(_header *types.Header, _address common.Address) error
 
-	// Draws an validator nonce modulo number of validators.
-	getWithCaller(parentHash common.Hash, nonce uint, caller rules.Call) (common.Address, error)
 	// Returns the current number of validators.
 	countWithCaller(parentHash common.Hash, caller rules.Call) (uint64, error)
 
@@ -198,10 +195,6 @@ func NewMulti(m map[uint64]ValidatorSet) *Multi {
 	return multi
 }
 
-func (s *Multi) getWithCaller(parentHash common.Hash, nonce uint, caller rules.Call) (common.Address, error) {
-	panic("not implemented")
-}
-
 func (s *Multi) countWithCaller(parentHash common.Hash, caller rules.Call) (uint64, error) {
 	set, ok := s.correctSet(parentHash)
 	if !ok {
@@ -280,13 +273,6 @@ func (s *SimpleList) onEpochBegin(firstInEpoch bool, header *types.Header, calle
 
 func (s *SimpleList) onCloseBlock(_header *types.Header, _address common.Address) error {
 	return nil
-}
-
-func (s *SimpleList) getWithCaller(parentHash common.Hash, nonce uint, caller rules.Call) (common.Address, error) {
-	if len(s.validators) == 0 {
-		return common.Address{}, errors.New("cannot operate with an empty validator set")
-	}
-	return s.validators[nonce%uint(len(s.validators))], nil
 }
 
 func (s *SimpleList) countWithCaller(parentHash common.Hash, caller rules.Call) (uint64, error) {
@@ -401,20 +387,6 @@ func (s *ValidatorSafeContract) epochSet(firstInEpoch bool, num uint64, setProof
 		}
 		_ = setProof
 	*/
-}
-
-func (s *ValidatorSafeContract) getWithCaller(blockHash common.Hash, nonce uint, caller rules.Call) (common.Address, error) {
-	set, ok := s.validators.Get(blockHash)
-	if ok {
-		return set.getWithCaller(blockHash, nonce, caller)
-	}
-
-	list, ok := s.getList(caller)
-	if !ok {
-		return common.Address{}, nil
-	}
-	s.validators.Add(blockHash, list)
-	return list.getWithCaller(blockHash, nonce, caller)
 }
 
 func (s *ValidatorSafeContract) countWithCaller(parentHash common.Hash, caller rules.Call) (uint64, error) {
@@ -683,10 +655,6 @@ type ValidatorContract struct {
 
 func (s *ValidatorContract) epochSet(firstInEpoch bool, num uint64, proof []byte, call rules.SystemCall) (SimpleList, common.Hash, error) {
 	return s.validators.epochSet(firstInEpoch, num, proof, call)
-}
-
-func (s *ValidatorContract) getWithCaller(parentHash common.Hash, nonce uint, caller rules.Call) (common.Address, error) {
-	return s.validators.getWithCaller(parentHash, nonce, caller)
 }
 
 func (s *ValidatorContract) countWithCaller(parentHash common.Hash, caller rules.Call) (uint64, error) {
