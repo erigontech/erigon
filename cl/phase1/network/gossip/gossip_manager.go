@@ -435,14 +435,13 @@ func (g *GossipManager) addService(gossipSrv GossipService, forkDigest common.By
 	g.servicesMu.Lock()
 	defer g.servicesMu.Unlock()
 	g.registeredServices = append(g.registeredServices, gossipSrv)
-	inRange, err := g.serviceInRange(&gossipSrv, forkDigest)
+	inRange, version, err := g.serviceInRange(&gossipSrv, forkDigest)
 	if err != nil {
 		return
 	}
 	if inRange {
-		version := g.beaconConfig.GetCurrentStateVersion(g.ethClock.GetCurrentEpoch())
 		for _, name := range gossipSrv.names {
-			if gossip.IsTopicRemoved(name, version, g.beaconConfig) {
+			if !gossipSrv.hasTopic(name, version) {
 				continue
 			}
 			var topic string
@@ -464,15 +463,15 @@ func (g *GossipManager) addService(gossipSrv GossipService, forkDigest common.By
 	return subscribed, expired, nil
 }
 
-func (g *GossipManager) serviceInRange(service *GossipService, digest common.Bytes4) (bool, error) {
-	if service.beginVersion == 0 && service.endVersion == 0 {
-		return true, nil
+func (g *GossipManager) serviceInRange(service *GossipService, digest common.Bytes4) (bool, clparams.StateVersion, error) {
+	if service.beginVersion == 0 && service.endVersion == 0 && service.topicFilter == nil {
+		return true, 0, nil
 	}
 	version, err := g.ethClock.StateVersionByForkDigest(digest)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
-	return service.inVersionRange(version), nil
+	return service.inVersionRange(version), version, nil
 }
 
 // joinTopic joins the topic of name on the fork digest and adds it to the subscriptions, not yet subscribed.
@@ -774,7 +773,7 @@ func (g *GossipManager) goCheckForkAndResubscribe(ctx context.Context) {
 			}(oldForkDigest)
 			forkDigest = upcomingForkDigest
 		}
-		if err := g.subscribeUpcomingTopics(upcomingForkDigest, g.beaconConfig.GetCurrentStateVersion(epoch)); err != nil {
+		if err := g.subscribeUpcomingTopics(upcomingForkDigest); err != nil {
 			log.Warn("[GossipManager] failed to subscribe upcoming topics", "err", err)
 		}
 	}
@@ -799,14 +798,14 @@ func (g *GossipManager) subscribeUpcomingProposerPreferences() {
 		if err != nil {
 			log.Warn("[GossipManager] failed to compute proposer preferences fork digest", "err", err)
 		} else if preferencesForkDigest != forkDigest {
-			if err := g.subscribeUpcomingTopics(preferencesForkDigest, g.beaconConfig.GetCurrentStateVersion(preferencesEpoch), gossip.TopicNameProposerPreferences); err != nil {
+			if err := g.subscribeUpcomingTopics(preferencesForkDigest, gossip.TopicNameProposerPreferences); err != nil {
 				log.Warn("[GossipManager] failed to subscribe upcoming proposer preferences topic", "err", err)
 			}
 		}
 	}
 }
 
-func (g *GossipManager) subscribeUpcomingTopics(digest common.Bytes4, version clparams.StateVersion, names ...string) error {
+func (g *GossipManager) subscribeUpcomingTopics(digest common.Bytes4, names ...string) error {
 	g.servicesMu.Lock()
 	defer g.servicesMu.Unlock()
 	oldExpiries := make(map[string]time.Time)
@@ -820,7 +819,7 @@ func (g *GossipManager) subscribeUpcomingTopics(digest common.Bytes4, version cl
 	}
 	for i := range g.registeredServices {
 		service := &g.registeredServices[i]
-		inRange, err := g.serviceInRange(service, digest)
+		inRange, version, err := g.serviceInRange(service, digest)
 		if err != nil {
 			return err
 		}
@@ -828,7 +827,7 @@ func (g *GossipManager) subscribeUpcomingTopics(digest common.Bytes4, version cl
 			continue
 		}
 		for _, name := range service.names {
-			if len(names) > 0 && !slices.Contains(names, name) || gossip.IsTopicRemoved(name, version, g.beaconConfig) {
+			if len(names) > 0 && !slices.Contains(names, name) || !service.hasTopic(name, version) {
 				continue
 			}
 			newTopic := composeTopic(digest, name)

@@ -20,10 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
-	"strconv"
 	"strings"
-
-	"github.com/erigontech/erigon/cl/clparams"
 )
 
 const (
@@ -108,22 +105,4 @@ func IsTopicSyncCommittee(d string) bool {
 
 func IsTopicBeaconAttestation(d string) bool {
 	return strings.HasPrefix(d, "beacon_attestation_")
-}
-
-// IsTopicRemoved reports whether a node at version must not subscribe to the topic.
-func IsTopicRemoved(name string, version clparams.StateVersion, beacon *clparams.BeaconChainConfig) bool {
-	if version < clparams.PQVersion {
-		return false
-	}
-	switch {
-	case name == TopicNameVoluntaryExit, name == TopicNameBlsToExecutionChange,
-		name == TopicNameSyncCommitteeContributionAndProof, IsTopicSyncCommittee(name),
-		name == TopicNameLightClientFinalityUpdate, name == TopicNameLightClientOptimisticUpdate:
-		return true
-	case IsTopicBeaconAttestation(name):
-		subnet, err := strconv.ParseUint(strings.TrimPrefix(name, "beacon_attestation_"), 10, 64)
-		return err != nil || subnet >= beacon.AttestationSubnetCountPQ
-	default:
-		return false
-	}
 }

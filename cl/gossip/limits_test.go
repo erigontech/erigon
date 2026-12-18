@@ -93,40 +93,6 @@ func TestMaxUncompressedSizePQ(t *testing.T) {
 	require.Equal(t, uint64(attestation.EncodingSizeSSZ()), gossip.MaxUncompressedSize(gossip.TopicNameBeaconAttestation(3), &mainnet, &net))
 }
 
-func TestIsTopicRemoved(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
-	removedAtPQ := []string{
-		gossip.TopicNameVoluntaryExit,
-		gossip.TopicNameBlsToExecutionChange,
-		gossip.TopicNameSyncCommitteeContributionAndProof,
-		gossip.TopicNameLightClientFinalityUpdate,
-		gossip.TopicNameLightClientOptimisticUpdate,
-		gossip.TopicNameSyncCommittee(0),
-		gossip.TopicNameBeaconAttestation(16),
-		gossip.TopicNameBeaconAttestation(63),
-	}
-	kept := []string{
-		gossip.TopicNameBeaconBlock,
-		gossip.TopicNameBeaconAggregateAndProof,
-		gossip.TopicNameProposerSlashing,
-		gossip.TopicNameAttesterSlashing,
-		gossip.TopicNameExecutionPayload,
-		gossip.TopicNameExecutionPayloadBid,
-		gossip.TopicNamePayloadAttestation,
-		gossip.TopicNameProposerPreferences,
-		gossip.TopicNameDataColumnSidecar(5),
-		gossip.TopicNameBeaconAttestation(0),
-		gossip.TopicNameBeaconAttestation(15),
-	}
-	for _, name := range removedAtPQ {
-		require.True(t, gossip.IsTopicRemoved(name, clparams.PQVersion, cfg), name)
-		require.False(t, gossip.IsTopicRemoved(name, clparams.GloasVersion, cfg), name)
-	}
-	for _, name := range kept {
-		require.False(t, gossip.IsTopicRemoved(name, clparams.PQVersion, cfg), name)
-	}
-}
-
 func TestMaxUncompressedSizeIsCappedByNetworkLimit(t *testing.T) {
 	net := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	net.GossipMaxSize = 1024

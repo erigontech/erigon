@@ -1,12 +1,14 @@
 package registry
 
 import (
+	"fmt"
 	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	clgossip "github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
@@ -52,19 +54,19 @@ func RegisterGossipServices(
 	// register services
 	// For the topics registered without a per-peer limiter, see withRateLimiterByPeer.
 	add(gossip.RegisterGossipService(gm, blockService))
-	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady, gossip.WithBeginVersion(clparams.AltairVersion)))
+	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady, gossip.WithBeginVersion(clparams.AltairVersion), gossip.WithEndVersion(clparams.PQVersion)))
 	add(gossip.RegisterGossipService(gm, aggregateAndProofService, stallWaitReady, withAggregateAndProofRateLimiter(beaconCfg)))
-	add(gossip.RegisterGossipService(gm, syncCommitteeMessagesService, waitReady, gossip.WithBeginVersion(clparams.AltairVersion), withSyncCommitteeMessageRateLimiter(beaconCfg)))
+	add(gossip.RegisterGossipService(gm, syncCommitteeMessagesService, waitReady, gossip.WithBeginVersion(clparams.AltairVersion), gossip.WithEndVersion(clparams.PQVersion), withSyncCommitteeMessageRateLimiter(beaconCfg)))
 	// Attester slashings keep a per-peer limiter: their signatures are verified under the fork-choice write lock.
 	add(gossip.RegisterGossipService(gm, attesterSlashingService, waitReady, withRateLimiterByPeer(2, 8)))
-	add(gossip.RegisterGossipService(gm, voluntaryExitService, waitReady))
-	add(gossip.RegisterGossipService(gm, blsToExecutionChangeService, waitReady, gossip.WithBeginVersion(clparams.CapellaVersion)))
+	add(gossip.RegisterGossipService(gm, voluntaryExitService, waitReady, gossip.WithEndVersion(clparams.PQVersion)))
+	add(gossip.RegisterGossipService(gm, blsToExecutionChangeService, waitReady, gossip.WithBeginVersion(clparams.CapellaVersion), gossip.WithEndVersion(clparams.PQVersion)))
 	add(gossip.RegisterGossipService(gm, proposerSlashingService, waitReady))
 	attestationWindow := 6 * time.Second
-	add(gossip.RegisterGossipService(gm, attestationService, stallWaitReady, withPeerTimeBasedRateLimiter(attestationWindow, func() int {
+	add(gossip.RegisterGossipService(gm, attestationService, stallWaitReady, withAttestationSubnetsOfFork(beaconCfg), withPeerTimeBasedRateLimiter(attestationWindow, func() int {
 		return max(250, int(gm.ExpectedAttestations(attestationWindow, activeValidatorCount())*3/2))
 	})))
-	add(gossip.RegisterGossipService(gm, blobService, gossip.WithBeginVersion(clparams.DenebVersion), gossip.WithEndVersion(clparams.FuluVersion), withGlobalTimeBasedRateLimiter(6*time.Second, func() int { return 32 })))
+	add(gossip.RegisterGossipService(gm, blobService, gossip.WithBeginVersion(clparams.DenebVersion), gossip.WithEndVersion(clparams.FuluVersion), withBlobSidecarSubnetsOfFork(beaconCfg), withGlobalTimeBasedRateLimiter(6*time.Second, func() int { return 32 })))
 	// fulu
 	add(gossip.RegisterGossipService(gm, dataColumnSidecarService, gossip.WithBeginVersion(clparams.FuluVersion)))
 	// gloas
@@ -75,6 +77,22 @@ func RegisterGossipServices(
 	add(gossip.RegisterGossipService(gm, executionPayloadBidService, waitReady, gossip.WithBeginVersion(clparams.GloasVersion), withRateLimiterByPeer(8, 16)))
 
 	log.Info("[GossipManager] Registered services", "subscribed", subscribed, "expired", expired)
+}
+
+func withBlobSidecarSubnetsOfFork(beaconCfg *clparams.BeaconChainConfig) gossip.ServiceOption {
+	return gossip.WithTopicFilter(func(name string, version clparams.StateVersion) bool {
+		var subnet uint64
+		_, err := fmt.Sscanf(name, clgossip.TopicNamePrefixBlobSidecar, &subnet)
+		return err == nil && subnet < beaconCfg.BlobSidecarSubnetCountByVersion(version)
+	})
+}
+
+func withAttestationSubnetsOfFork(beaconCfg *clparams.BeaconChainConfig) gossip.ServiceOption {
+	return gossip.WithTopicFilter(func(name string, version clparams.StateVersion) bool {
+		var subnet uint64
+		_, err := fmt.Sscanf(name, clgossip.TopicNamePrefixBeaconAttestation, &subnet)
+		return err == nil && (version < clparams.PQVersion || subnet < beaconCfg.AttestationSubnetCountPQ)
+	})
 }
 
 func withHeadSlotReady(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethClock eth_clock.EthereumClock) gossip.ConditionFunc {

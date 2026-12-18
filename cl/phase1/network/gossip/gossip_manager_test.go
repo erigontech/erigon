@@ -700,7 +700,7 @@ func (s *subscribeUpcomingTopicsTestSuite) TearDownTest() {
 
 func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_NoTopics() {
 	newForkDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
-	err := s.gm.subscribeUpcomingTopics(newForkDigest, clparams.GloasVersion)
+	err := s.gm.subscribeUpcomingTopics(newForkDigest)
 	s.NoError(err)
 }
 
@@ -784,7 +784,7 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_WithTopic
 	s.Contains(allTopics, oldTopic)
 
 	// Subscribe to upcoming topics with new fork digest
-	err = s.gm.subscribeUpcomingTopics(newForkDigest, clparams.GloasVersion)
+	err = s.gm.subscribeUpcomingTopics(newForkDigest)
 	s.NoError(err)
 
 	// Verify new topic was created
@@ -853,7 +853,7 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_SameForkD
 	s.Require().NoError(err)
 
 	// Try to subscribe with the same fork digest
-	err = s.gm.subscribeUpcomingTopics(forkDigest, clparams.GloasVersion)
+	err = s.gm.subscribeUpcomingTopics(forkDigest)
 	s.NoError(err)
 
 	// Verify topic count hasn't changed (same topic, so no new one added)
@@ -891,7 +891,7 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_MultipleT
 	s.Len(allTopics, len(topicNames))
 
 	// Subscribe to upcoming topics
-	err := s.gm.subscribeUpcomingTopics(newForkDigest, clparams.GloasVersion)
+	err := s.gm.subscribeUpcomingTopics(newForkDigest)
 	s.NoError(err)
 
 	// Verify all new topics were created
@@ -929,7 +929,7 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopicsSubscribes
 	addTopic(composeTopic(newDigest, existingName), false)
 	addTopic(composeTopic(oldDigestA, remainingName), true)
 
-	s.Require().NoError(s.gm.subscribeUpcomingTopics(newDigest, clparams.GloasVersion))
+	s.Require().NoError(s.gm.subscribeUpcomingTopics(newDigest))
 	existing := s.gm.subscriptions.Get(composeTopic(newDigest, existingName))
 	s.Require().NotNil(existing)
 	s.NotNil(existing.sub)
@@ -977,7 +977,7 @@ func TestSubscribeUpcomingTopicsKeepsExpiryRequestedWhileJoining(t *testing.T) {
 			expiry := time.Now().Add(time.Hour)
 			request := func() { require.NoError(t, gm.SubscribeWithExpiry(name, expiry)) }
 			beforeJoin.Store(&request)
-			require.NoError(t, gm.subscribeUpcomingTopics(newDigest, clparams.GloasVersion))
+			require.NoError(t, gm.subscribeUpcomingTopics(newDigest))
 			require.Nil(t, beforeJoin.Load())
 
 			subscription := gm.subscriptions.Get(composeTopic(newDigest, name))
@@ -1038,10 +1038,10 @@ func TestRegisterIsSerializedWithUpcomingTopicJoins(t *testing.T) {
 	runWorker := func() {
 		if gm.servicesMu.TryLock() {
 			gm.servicesMu.Unlock()
-			workerDone <- gm.subscribeUpcomingTopics(digest, clparams.GloasVersion)
+			workerDone <- gm.subscribeUpcomingTopics(digest)
 			return
 		}
-		go func() { workerDone <- gm.subscribeUpcomingTopics(digest, clparams.GloasVersion) }()
+		go func() { workerDone <- gm.subscribeUpcomingTopics(digest) }()
 	}
 	beforeJoin.Store(&runWorker)
 	name := gossipnames.TopicNameBeaconAttestation(5)
@@ -1137,6 +1137,43 @@ func TestVersionBoundsOfTheServiceForks(t *testing.T) {
 			require.Equal(t, tt.want, gm.TopicReceiverForTest(t, "test_topic")(peer.ID("test-peer"), []byte("data")))
 		})
 	}
+}
+
+func TestTopicFilterLimitsJoinedNamesPerFork(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	electraDigest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
+	fuluDigest := common.Bytes4{0xaa, 0xbb, 0xcc, 0xdd}
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().CurrentForkDigest().Return(electraDigest, nil).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(electraDigest, nil).AnyTimes()
+	clock.EXPECT().StateVersionByForkDigest(electraDigest).Return(clparams.ElectraVersion, nil).AnyTimes()
+	clock.EXPECT().StateVersionByForkDigest(fuluDigest).Return(clparams.FuluVersion, nil).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(uint64(320)).AnyTimes()
+	clock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(10)).AnyTimes()
+	gm, _ := newGossipManagerWithPubsubHook(t, ctrl, clock)
+
+	const both, electraOnly, fuluOnly = "both_forks", "electra_only", "fulu_only"
+	service := &mockService{namesFunc: func() []string { return []string{both, electraOnly, fuluOnly} }}
+	RegisterGossipService[any](gm, service, WithTopicFilter(func(name string, version clparams.StateVersion) bool {
+		switch name {
+		case electraOnly:
+			return version < clparams.FuluVersion
+		case fuluOnly:
+			return version >= clparams.FuluVersion
+		}
+		return true
+	}))
+	joined := func(digest common.Bytes4, name string) bool {
+		return gm.subscriptions.Get(composeTopic(digest, name)) != nil
+	}
+	require.True(t, joined(electraDigest, both))
+	require.True(t, joined(electraDigest, electraOnly))
+	require.False(t, joined(electraDigest, fuluOnly))
+
+	require.NoError(t, gm.subscribeUpcomingTopics(fuluDigest))
+	require.True(t, joined(fuluDigest, both))
+	require.False(t, joined(fuluDigest, electraOnly))
+	require.True(t, joined(fuluDigest, fuluOnly))
 }
 
 func TestGossipManagerSubscribesProposerPreferencesOneEpochEarly(t *testing.T) {
