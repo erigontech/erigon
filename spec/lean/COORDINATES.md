@@ -167,6 +167,29 @@ source is held — while the rule it claims,
 reading. Closing that is a signature change with production callers and is
 tracked separately.
 
+### A set may be a subset of what is offered
+
+The three predicates ask whether a set is whole. They do not say *whose* set, and
+the frontier they are asked against decides the answer. After a cut the
+catalogue still offers the merged span while the node holds only the pieces below
+the cut, so local coverage is a strict subset of what is available. `lagsBehind`
+names that state and `a_lagging_set_is_complete_against_its_own_frontier` is why
+it is sound: the held spans tile, each sits inside an offered one, and the only
+thing wrong is the frontier the question was asked against. Asked against the
+advertised frontier the same set reads as holed for as long as the period lasts,
+which is a healthy node refused for being behind.
+
+The period also constrains maximality. A span is retired because a wider one
+takes over its range, and a span the node does not hold takes over nothing:
+`an_unheld_span_may_not_supersede_a_held_one` separates `staleAgainstHeld` from
+`properSubsetOf` asked over everything known. Judging maximality against the
+catalogue would cull the pieces a node has in favour of bytes it has not
+fetched — the overlap period read as a defect and acted on.
+
+Both cull sites are local-only today, so the model is ahead of the code here on
+purpose: the manifest side is what grows, and a rule stated before the call site
+exists is the one the call site inherits.
+
 ### The constraints are fields, not notes
 
 `Span` carries `start < end` and `Hierarchy` carries `mergedEnd ≤ filesEnd`,

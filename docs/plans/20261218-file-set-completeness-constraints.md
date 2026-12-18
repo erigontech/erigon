@@ -55,7 +55,7 @@ None needs execution, MDBX or a running node.
 | **Type** | every constituent of a span exists | `statecfg.Accessors` | per item, and `checkForVisibility` hides an incomplete item rather than naming the missing constituent |
 | **Dependency** | a derived namespace's range ⊆ its sources' ranges | `namespaceSources` | the predicate is boolean, so the question is unaskable |
 
-## A — the constraints
+## A — the constraints — **done** (`bf48bbc754`)
 
 Lean only. No Go changes, no behaviour change.
 
@@ -111,7 +111,7 @@ by more than the rules A adds without a Go site yet. Rules left unclaimed in
 this phase are listed in **TODO** below and handed on as requirements, not
 carried as work owed.
 
-## B — the pure operation model and the fuzz harness
+## B — the pure operation model and the fuzz harness — **done**
 
 `db/snapshotsync/fileset` is already dependency-free over `Range{From, To}`.
 Phase B builds the state machine beside it and fuzzes it.
@@ -143,6 +143,24 @@ Each seed reproduces its defect against the pre-fix predicate and passes against
 the post-fix one. `9d23a67a14`'s sequence is roughly six operations: collate to
 a step boundary, unwind to a mid-step txNum, regen wide, collate the next step.
 A fuzzer finds that in seconds; the soak took two runs and about six hours.
+
+### What B found
+
+The fuzzer finds the defect in **0.04s**, during baseline coverage, before it
+generates an input of its own. Driven with the rule in force it survived 924,038
+executions over 125 corpus entries with no violation.
+
+Two of the model's own transitions were wrong before the invariant held, and both
+are statements about the producers worth keeping: an unwind landing inside the
+first span must leave that span's cut remainder rather than dropping it, and a
+merge names the extent of what it absorbed rather than the range it was asked
+for — a merge combines files that exist and cannot declare coverage past them.
+
+The overlap period the three predicates did not cover is in A as well now:
+`lagsBehind` and `staleAgainstHeld`, with
+`a_lagging_set_is_complete_against_its_own_frontier` and
+`an_unheld_span_may_not_supersede_a_held_one`. Both cull sites are local-only
+today, so the rules are stated ahead of the call site that will inherit them.
 
 ## C — naming the cause in the running code
 

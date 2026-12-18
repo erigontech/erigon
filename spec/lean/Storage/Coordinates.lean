@@ -370,6 +370,66 @@ theorem an_anchored_tail_preserves_tiling
   · simp [coverageEnd, coverageEndFrom, tail]
   · simp [coverageEnd, coverageEndFrom, tail, Nat.ne_of_lt hlo]
 
+/-- `g` covers `f`: the same range, or a wider one. -/
+def covers (g f : Span) : Bool :=
+  decide (g.startTxNum ≤ f.startTxNum) && decide (f.endTxNum ≤ g.endTxNum)
+
+/-- The overlap period, as `fileset.LagsBehind` states it: the node's own spans
+    tile to its own frontier, and every one of them sits inside a span the
+    catalogue offers. -/
+def lagsBehind (held offered : List Span) (heldFrontier : Coverage) : Bool :=
+  tiles held heldFrontier && held.all (fun f => offered.any (fun g => covers g f))
+
+/-- **A lagging set is complete against its own frontier.** After a cut the
+    catalogue still offers the merged span while the node holds only the pieces
+    below the cut, so local coverage is a subset of what is available. That is a
+    sound transient, not a hole: completeness is asked of a held set against the
+    frontier the set reaches, and asking it against the offered frontier refuses
+    a healthy node for being behind. -/
+theorem a_lagging_set_is_complete_against_its_own_frontier
+    (held : List Span) (g : Span) (heldFrontier : Coverage)
+    (htiles : tiles held heldFrontier = true)
+    (hcov : held.all (fun f => covers g f) = true)
+    (hbehind : heldFrontier < g.endTxNum) :
+    lagsBehind held [g] heldFrontier = true ∧ tiles held g.endTxNum = false := by
+  simp only [tiles, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at htiles
+  obtain ⟨hholed, hend⟩ := htiles
+  refine ⟨?_, ?_⟩
+  · simp only [lagsBehind, Bool.and_eq_true]
+    refine ⟨?_, ?_⟩
+    · simp [tiles, hholed, hend]
+    · simpa using hcov
+  · simp [tiles, hholed, hend, Nat.ne_of_lt hbehind]
+
+/-- No span supersedes itself: maximality needs a strictly wider span. -/
+theorem no_span_is_a_proper_subset_of_itself (f : Span) : properSubsetOf f f = false := by
+  simp [properSubsetOf]
+
+/-- A span, paired with whether the node only knows of it. `true` is offer-only:
+    a span the catalogue names and the node does not hold. -/
+abbrev Offered := Span × Bool
+
+def heldOnly (xs : List Offered) : List Span :=
+  (xs.filter (fun x => !x.2)).map (fun x => x.1)
+
+/-- Maximality asked against the held spans alone, as
+    `fileset.StaleNonMaximalHeld` states it. -/
+def staleAgainstHeld (xs : List Offered) (f : Span) : Bool :=
+  (heldOnly xs).any (fun g => properSubsetOf f g)
+
+/-- **An unheld span may not supersede a held one.** A span is retired because a
+    wider one takes over the range; a span the node does not hold takes over
+    nothing, so judging maximality against the catalogue would drop the only copy
+    of a range during the overlap period. The same pair with both spans held
+    retires the narrower one, which is the rule still doing its job. -/
+theorem an_unheld_span_may_not_supersede_a_held_one
+    (f g : Span) (hsub : properSubsetOf f g = true) :
+    staleAgainstHeld [(f, false), (g, true)] f = false ∧
+      staleAgainstHeld [(f, false), (g, false)] f = true := by
+  refine ⟨?_, ?_⟩
+  · simp [staleAgainstHeld, heldOnly, no_span_is_a_proper_subset_of_itself]
+  · simp [staleAgainstHeld, heldOnly, no_span_is_a_proper_subset_of_itself, hsub]
+
 /-- The files one span is made of. `data` is the span's own content; the rest
     mirror the accessor bits a type declares in `statecfg.Accessors`. -/
 inductive Constituent where

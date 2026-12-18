@@ -41,11 +41,20 @@ type Range struct {
 	To   uint64
 }
 
-// Tagged carries a Range for use in the rule predicates. The struct
-// exists so the rules can grow new tiebreaker tags in the future
-// without changing every call site; today there are no tags.
+// Tagged carries a Range for use in the rule predicates, plus the tags a rule
+// needs beyond the range itself.
 type Tagged struct {
 	Range
+
+	// OfferOnly marks a span the node knows of but does not hold. The zero
+	// value is a held span, so a caller passing only what it holds needs no
+	// tag. It matters to maximality: see StaleNonMaximalHeld.
+	OfferOnly bool
+
+	// Missing names the constituents the span's type declares and the span
+	// does not carry. The zero value is a complete span, so the tag costs a
+	// caller nothing until it has one to report. See Complete.
+	Missing Constituents
 }
 
 // spec:Coordinates.pastTip
@@ -67,6 +76,7 @@ func StalePastTip(items []Tagged, tip uint64) []int {
 }
 
 // spec:Coordinates.properSubsetOf
+// spec:Coordinates.no_span_is_a_proper_subset_of_itself
 // spec:Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset
 //
 // StaleNonMaximal returns the indices of items violating the

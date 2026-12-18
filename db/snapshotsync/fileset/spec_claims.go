@@ -32,12 +32,53 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Coordinates_Constituent
+var _ = traced.Coordinates_Declared
+var _ = traced.Coordinates_Held
+var _ = traced.Coordinates_Offered
+var _ = traced.Coordinates_a_lagging_set_is_complete_against_its_own_frontier
 var _ = traced.Coordinates_a_partial_overlap_is_neither_past_tip_nor_a_proper_subset
+var _ = traced.Coordinates_an_unheld_span_may_not_supersede_a_held_one
+var _ = traced.Coordinates_boundedBySources
+var _ = traced.Coordinates_complete
+var _ = traced.Coordinates_coverageEnd
+var _ = traced.Coordinates_coverageEndFrom
+var _ = traced.Coordinates_covers
+var _ = traced.Coordinates_heldOnly
+var _ = traced.Coordinates_lagsBehind
+var _ = traced.Coordinates_no_span_is_a_proper_subset_of_itself
 var _ = traced.Coordinates_pastTip
 var _ = traced.Coordinates_properSubsetOf
+var _ = traced.Coordinates_staleAgainstHeld
+var _ = traced.Coordinates_tiles
+var _ = traced.Coordinates_visible
 
-// Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset, Coordinates.pastTip, Coordinates.properSubsetOf
+// Coordinates.boundedBySources
+var _ = BoundedBySources
+
+// Coordinates.Constituent, Coordinates.Declared, Coordinates.Held, Coordinates.complete, Coordinates.visible
+var _ = Complete
+
+// Coordinates.coverageEnd, Coordinates.coverageEndFrom, Coordinates.tiles
+var _ = CoverageEnd
+
+// Coordinates.a_lagging_set_is_complete_against_its_own_frontier, Coordinates.covers, Coordinates.lagsBehind
+var _ = LagsBehind
+
+// Coordinates.a_lagging_set_is_complete_against_its_own_frontier, Coordinates.covers, Coordinates.lagsBehind
+var _ = Range.Contains
+
+// Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset, Coordinates.no_span_is_a_proper_subset_of_itself, Coordinates.pastTip, Coordinates.properSubsetOf
 var _ = StaleNonMaximal
 
-// Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset, Coordinates.pastTip, Coordinates.properSubsetOf
+// Coordinates.Offered, Coordinates.an_unheld_span_may_not_supersede_a_held_one, Coordinates.heldOnly, Coordinates.staleAgainstHeld
+var _ = StaleNonMaximalHeld
+
+// Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset, Coordinates.no_span_is_a_proper_subset_of_itself, Coordinates.pastTip, Coordinates.properSubsetOf
 var _ = StalePastTip
+
+// Coordinates.coverageEnd, Coordinates.coverageEndFrom, Coordinates.tiles
+var _ = Tiles
+
+// Coordinates.Constituent, Coordinates.Declared, Coordinates.Held, Coordinates.complete, Coordinates.visible
+var _ = VisibleSpans

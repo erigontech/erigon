@@ -917,11 +917,202 @@ var SnapshotsyncCanonicalName = Translation{
 	},
 }
 
-// FilesetStaleNonMaximal is the recorded translation of 3 rules into
+// FilesetBoundedBySources is the recorded translation of one rule into
+// db/snapshotsync/fileset/completeness.go, BoundedBySources.
+//
+// Rules carried:
+//   - Coordinates.boundedBySources, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.BoundedBySources].
+//
+// Code hash e2e6291c6336573f; a test runs it.
+var FilesetBoundedBySources = Translation{
+	File:     "db/snapshotsync/fileset/completeness.go",
+	Decl:     "BoundedBySources",
+	Hash:     "e2e6291c6336573f",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_boundedBySources,
+	},
+}
+
+// FilesetComplete is the recorded translation of 5 rules into
+// db/snapshotsync/fileset/completeness.go, Complete.
+//
+// Rules carried:
+//   - Coordinates.Constituent, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.Declared, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.Held, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.complete, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.visible, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.Complete].
+//
+// Code hash f11f2c7485a91b8e; a test runs it.
+var FilesetComplete = Translation{
+	File:     "db/snapshotsync/fileset/completeness.go",
+	Decl:     "Complete",
+	Hash:     "f11f2c7485a91b8e",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_Constituent,
+		Coordinates_Declared,
+		Coordinates_Held,
+		Coordinates_complete,
+		Coordinates_visible,
+	},
+}
+
+// FilesetCoverageEnd is the recorded translation of 3 rules into
+// db/snapshotsync/fileset/completeness.go, CoverageEnd.
+//
+// Rules carried:
+//   - Coordinates.coverageEnd, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.coverageEndFrom, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.tiles, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.CoverageEnd].
+//
+// Code hash e575a06666615cbe; a test runs it.
+var FilesetCoverageEnd = Translation{
+	File:     "db/snapshotsync/fileset/completeness.go",
+	Decl:     "CoverageEnd",
+	Hash:     "e575a06666615cbe",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_coverageEnd,
+		Coordinates_coverageEndFrom,
+		Coordinates_tiles,
+	},
+}
+
+// FilesetLagsBehind is the recorded translation of 3 rules into
+// db/snapshotsync/fileset/completeness.go, LagsBehind.
+//
+// Rules carried:
+//   - Coordinates.a_lagging_set_is_complete_against_its_own_frontier, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.covers, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.lagsBehind, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.LagsBehind].
+//
+// Code hash 9f8b77080f24ab3f; a test runs it.
+var FilesetLagsBehind = Translation{
+	File:     "db/snapshotsync/fileset/completeness.go",
+	Decl:     "LagsBehind",
+	Hash:     "9f8b77080f24ab3f",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_lagging_set_is_complete_against_its_own_frontier,
+		Coordinates_covers,
+		Coordinates_lagsBehind,
+	},
+}
+
+// FilesetRangeContains is the recorded translation of 3 rules into
+// db/snapshotsync/fileset/completeness.go, Range.Contains.
+//
+// Rules carried:
+//   - Coordinates.a_lagging_set_is_complete_against_its_own_frontier, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.covers, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.lagsBehind, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.Range.Contains].
+//
+// Code hash c2a3077f8ade486b; a test runs it.
+var FilesetRangeContains = Translation{
+	File:     "db/snapshotsync/fileset/completeness.go",
+	Decl:     "Range.Contains",
+	Hash:     "c2a3077f8ade486b",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_lagging_set_is_complete_against_its_own_frontier,
+		Coordinates_covers,
+		Coordinates_lagsBehind,
+	},
+}
+
+// FilesetStaleNonMaximalHeld is the recorded translation of 4 rules into
+// db/snapshotsync/fileset/completeness.go, StaleNonMaximalHeld.
+//
+// Rules carried:
+//   - Coordinates.Offered, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.an_unheld_span_may_not_supersede_a_held_one, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.heldOnly, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.staleAgainstHeld, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.StaleNonMaximalHeld].
+//
+// Code hash d327430c17872edc; a test runs it.
+var FilesetStaleNonMaximalHeld = Translation{
+	File:     "db/snapshotsync/fileset/completeness.go",
+	Decl:     "StaleNonMaximalHeld",
+	Hash:     "d327430c17872edc",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_Offered,
+		Coordinates_an_unheld_span_may_not_supersede_a_held_one,
+		Coordinates_heldOnly,
+		Coordinates_staleAgainstHeld,
+	},
+}
+
+// FilesetTiles is the recorded translation of 3 rules into
+// db/snapshotsync/fileset/completeness.go, Tiles.
+//
+// Rules carried:
+//   - Coordinates.coverageEnd, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.coverageEndFrom, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.tiles, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.Tiles].
+//
+// Code hash 035ae4d9ba29943c; a test runs it.
+var FilesetTiles = Translation{
+	File:     "db/snapshotsync/fileset/completeness.go",
+	Decl:     "Tiles",
+	Hash:     "035ae4d9ba29943c",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_coverageEnd,
+		Coordinates_coverageEndFrom,
+		Coordinates_tiles,
+	},
+}
+
+// FilesetVisibleSpans is the recorded translation of 5 rules into
+// db/snapshotsync/fileset/completeness.go, VisibleSpans.
+//
+// Rules carried:
+//   - Coordinates.Constituent, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.Declared, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.Held, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.complete, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.visible, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.VisibleSpans].
+//
+// Code hash ae3aa3b448abd000; a test runs it.
+var FilesetVisibleSpans = Translation{
+	File:     "db/snapshotsync/fileset/completeness.go",
+	Decl:     "VisibleSpans",
+	Hash:     "ae3aa3b448abd000",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_Constituent,
+		Coordinates_Declared,
+		Coordinates_Held,
+		Coordinates_complete,
+		Coordinates_visible,
+	},
+}
+
+// FilesetStaleNonMaximal is the recorded translation of 4 rules into
 // db/snapshotsync/fileset/rules.go, StaleNonMaximal.
 //
 // Rules carried:
 //   - Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.no_span_is_a_proper_subset_of_itself, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.pastTip, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.properSubsetOf, in spec/lean/Storage/Coordinates.lean
 //
@@ -935,16 +1126,18 @@ var FilesetStaleNonMaximal = Translation{
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_partial_overlap_is_neither_past_tip_nor_a_proper_subset,
+		Coordinates_no_span_is_a_proper_subset_of_itself,
 		Coordinates_pastTip,
 		Coordinates_properSubsetOf,
 	},
 }
 
-// FilesetStalePastTip is the recorded translation of 3 rules into
+// FilesetStalePastTip is the recorded translation of 4 rules into
 // db/snapshotsync/fileset/rules.go, StalePastTip.
 //
 // Rules carried:
 //   - Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.no_span_is_a_proper_subset_of_itself, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.pastTip, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.properSubsetOf, in spec/lean/Storage/Coordinates.lean
 //
@@ -958,6 +1151,7 @@ var FilesetStalePastTip = Translation{
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_partial_overlap_is_neither_past_tip_nor_a_proper_subset,
+		Coordinates_no_span_is_a_proper_subset_of_itself,
 		Coordinates_pastTip,
 		Coordinates_properSubsetOf,
 	},

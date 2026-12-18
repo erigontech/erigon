@@ -473,10 +473,130 @@
     "evidence": "exercised"
   },
   {
+    "file": "db/snapshotsync/fileset/completeness.go",
+    "decl": "BoundedBySources",
+    "rules": [
+      "Coordinates.boundedBySources"
+    ],
+    "hash": "e2e6291c6336573f",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.boundedBySources"
+    ]
+  },
+  {
+    "file": "db/snapshotsync/fileset/completeness.go",
+    "decl": "Complete",
+    "rules": [
+      "Coordinates.Constituent",
+      "Coordinates.Declared",
+      "Coordinates.Held",
+      "Coordinates.complete",
+      "Coordinates.visible"
+    ],
+    "hash": "f11f2c7485a91b8e",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.complete"
+    ]
+  },
+  {
+    "file": "db/snapshotsync/fileset/completeness.go",
+    "decl": "CoverageEnd",
+    "rules": [
+      "Coordinates.coverageEnd",
+      "Coordinates.coverageEndFrom",
+      "Coordinates.tiles"
+    ],
+    "hash": "e575a06666615cbe",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.coverageEnd",
+      "Coordinates.coverageEndFrom"
+    ]
+  },
+  {
+    "file": "db/snapshotsync/fileset/completeness.go",
+    "decl": "LagsBehind",
+    "rules": [
+      "Coordinates.a_lagging_set_is_complete_against_its_own_frontier",
+      "Coordinates.covers",
+      "Coordinates.lagsBehind"
+    ],
+    "hash": "9f8b77080f24ab3f",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.a_lagging_set_is_complete_against_its_own_frontier",
+      "Coordinates.lagsBehind"
+    ]
+  },
+  {
+    "file": "db/snapshotsync/fileset/completeness.go",
+    "decl": "Range.Contains",
+    "rules": [
+      "Coordinates.a_lagging_set_is_complete_against_its_own_frontier",
+      "Coordinates.covers",
+      "Coordinates.lagsBehind"
+    ],
+    "hash": "c2a3077f8ade486b",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.covers"
+    ]
+  },
+  {
+    "file": "db/snapshotsync/fileset/completeness.go",
+    "decl": "StaleNonMaximalHeld",
+    "rules": [
+      "Coordinates.Offered",
+      "Coordinates.an_unheld_span_may_not_supersede_a_held_one",
+      "Coordinates.heldOnly",
+      "Coordinates.staleAgainstHeld"
+    ],
+    "hash": "d327430c17872edc",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.an_unheld_span_may_not_supersede_a_held_one",
+      "Coordinates.heldOnly",
+      "Coordinates.staleAgainstHeld"
+    ]
+  },
+  {
+    "file": "db/snapshotsync/fileset/completeness.go",
+    "decl": "Tiles",
+    "rules": [
+      "Coordinates.coverageEnd",
+      "Coordinates.coverageEndFrom",
+      "Coordinates.tiles"
+    ],
+    "hash": "035ae4d9ba29943c",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.tiles"
+    ]
+  },
+  {
+    "file": "db/snapshotsync/fileset/completeness.go",
+    "decl": "VisibleSpans",
+    "rules": [
+      "Coordinates.Constituent",
+      "Coordinates.Declared",
+      "Coordinates.Held",
+      "Coordinates.complete",
+      "Coordinates.visible"
+    ],
+    "hash": "ae3aa3b448abd000",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.visible"
+    ]
+  },
+  {
     "file": "db/snapshotsync/fileset/rules.go",
     "decl": "StaleNonMaximal",
     "rules": [
       "Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset",
+      "Coordinates.no_span_is_a_proper_subset_of_itself",
       "Coordinates.pastTip",
       "Coordinates.properSubsetOf"
     ],
@@ -484,6 +604,7 @@
     "evidence": "exercised",
     "tags": [
       "Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset",
+      "Coordinates.no_span_is_a_proper_subset_of_itself",
       "Coordinates.properSubsetOf"
     ]
   },
@@ -492,6 +613,7 @@
     "decl": "StalePastTip",
     "rules": [
       "Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset",
+      "Coordinates.no_span_is_a_proper_subset_of_itself",
       "Coordinates.pastTip",
       "Coordinates.properSubsetOf"
     ],
