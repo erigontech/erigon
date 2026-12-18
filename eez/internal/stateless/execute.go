@@ -98,6 +98,35 @@ func Verify(chainConfig *chain.Config, engine rules.Engine, block *types.Block, 
 	return res, nil
 }
 
+// Prefix verifies block on its witness and builds, on the same parent state,
+// the block of its header inputs and first n transactions: the Sync block a
+// settlement left for a later one to append to.
+func Prefix(chainConfig *chain.Config, engine rules.Engine, block *types.Block, w *Witness, n int) (*types.Block, *Result, error) {
+	txs := block.Transactions()
+	if n < 0 || n > len(txs) {
+		return nil, nil, fmt.Errorf("block %d: prefix of %d of %d transactions", block.NumberU64(), n, len(txs))
+	}
+	full, err := Verify(chainConfig, engine, block, w)
+	if err != nil {
+		return nil, nil, err
+	}
+	// The prefix's receipts are the block's first n; its execution refuses
+	// the header otherwise.
+	receipts := full.Receipts[:n]
+	h := types.CopyHeader(block.HeaderNoCopy())
+	h.TxHash, h.ReceiptHash, h.Bloom, h.GasUsed = types.DeriveSha(txs[:n]), types.DeriveSha(receipts), types.CreateBloom(receipts), 0
+	if n > 0 {
+		h.GasUsed = receipts[n-1].CumulativeGasUsed
+	}
+	prefix := types.NewBlockFromNetwork(h, &types.Body{Transactions: txs[:n], Uncles: block.Uncles(), Withdrawals: block.Withdrawals()}, nil)
+	res, err := Execute(chainConfig, engine, prefix, w)
+	if err != nil {
+		return nil, nil, err
+	}
+	h.Root = res.StateRoot
+	return prefix.WithSeal(h), res, nil
+}
+
 // Execute runs block on the parent state its witness proves: header
 // verification, block initialization, the transactions, the post-execution
 // checks and finalization. It returns the post-state root.

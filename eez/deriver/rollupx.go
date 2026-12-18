@@ -38,6 +38,8 @@ import (
 type rollupXPayload struct {
 	Payload
 	rec *protocol.RollupXReconstruction
+	// inboundStart is the index of the batch's first inbound entry.
+	inboundStart int
 	// actions reports cross-chain transactions, which a catch-up candidate
 	// cannot carry.
 	actions bool
@@ -97,7 +99,8 @@ func (d *Deriver) decodeRollupX(ctx context.Context, b *l1.ScannedBatch) (*rollu
 	if err != nil {
 		return nil, d.diverged(b, at, "%w", err)
 	}
-	if err := rec.BindSettlement(b.Batch); err != nil {
+	inboundStart, err := rec.BindSettlement(b.Batch)
+	if err != nil {
 		return nil, d.diverged(b, at, "%w", err)
 	}
 	actions := len(native.Txs) > 0
@@ -106,7 +109,7 @@ func (d *Deriver) decodeRollupX(ctx context.Context, b *l1.ScannedBatch) (*rollu
 		e := b.Batch.Entries
 		actions = actions || len(e) != 1 || len(b.Batch.StaticEntries) > 0 || len(e[0].L2ToL1Calls) > 0 || len(e[0].ExpectedL1ToL2Calls) > 0
 	}
-	return &rollupXPayload{Payload: Payload{Span: span}, rec: rec, actions: actions, history: history}, nil
+	return &rollupXPayload{Payload: Payload{Span: span}, rec: rec, inboundStart: inboundStart, actions: actions, history: history}, nil
 }
 
 // checkPureTx checks a pure L2 transaction of a rollupX span: a canonical
@@ -265,35 +268,40 @@ func (d *Deriver) seedFor(ctx context.Context, n uint64) (common.Hash, error) {
 }
 
 // settlementEffects returns the settlement entries of b that produce L2
-// effects: the outbound hosts before the immediate count, and the inbound
-// entries after it but the lookups.
-func settlementEffects(b *protocol.ProofSystemBatch, rollupID uint64) (hosts, inbound []protocol.ExecutionEntry) {
-	immediate := int(b.ImmediateEntryCount.Uint64())
-	for i := immediate; i < len(b.Entries); i++ {
+// effects, the outbound hosts before inboundStart and the inbound entries
+// from it on but the lookups, and the indexes of both in entry order.
+func settlementEffects(b *protocol.ProofSystemBatch, rollupID uint64, inboundStart int) (hosts, inbound []protocol.ExecutionEntry, effects []int) {
+	for i := 1; i < inboundStart; i++ {
+		effects = append(effects, i)
+	}
+	for i := inboundStart; i < len(b.Entries); i++ {
 		if !protocol.IsLookupOnly(&b.Entries[i], rollupID) {
 			inbound = append(inbound, b.Entries[i])
+			effects = append(effects, i)
 		}
 	}
-	return b.Entries[1:immediate], inbound
+	return b.Entries[1:inboundStart], inbound, effects
 }
 
 // producing returns the effects s applied as (skip, take) over the batch's
-// effects, the nOut outbound ones first.
-func producing(s *protocol.Settlement, nOut int) (skip, take int) {
+// effects, the entries of effects. Positions come from entry indexes: the
+// roles attribution gives follow the batch's immediate count, which may
+// dispatch inbound entries before the outbound boundary.
+func producing(s *protocol.Settlement, effects []int) (skip, take int, err error) {
 	for _, a := range s.Applied {
 		if a.Role == protocol.RoleAnchor {
 			continue
 		}
-		pos := a.Ordinal
-		if a.Role == protocol.RoleInbound {
-			pos += nOut
+		pos, ok := slices.BinarySearch(effects, a.Index)
+		if !ok {
+			return 0, 0, fmt.Errorf("applied entry %d has no L2 effect", a.Index)
 		}
 		if take == 0 {
 			skip = pos
 		}
 		take++
 	}
-	return skip, take
+	return skip, take, nil
 }
 
 // reconcileRollupX derives a rollupX batch: its range, which must be a
@@ -373,13 +381,12 @@ type v01Context struct {
 // reconcileRollupXBlocks rebuilds the range r and returns the hash of the
 // Sync block it built, zero when it built none.
 func (d *Deriver) reconcileRollupXBlocks(ctx context.Context, b *l1.ScannedBatch, p *rollupXPayload, r Range, sched *Schedule, v01 *v01Context) (common.Hash, error) {
-	hosts, inbound := settlementEffects(b.Batch, d.l2.RollupID)
-	hostRoots, err := protocol.OutboundRootCounts(hosts)
+	hosts, inbound, effects := settlementEffects(b.Batch, d.l2.RollupID, p.inboundStart)
+	skip, take, err := producing(&b.Settlement, effects)
 	if err != nil {
 		return common.Hash{}, d.diverged(b, r.To, "%w", err)
 	}
-	skip, take := producing(&b.Settlement, len(hosts))
-	out, in, err := protocol.SelectGroups(skip, take, hostRoots, p.rec.Sources(), len(p.rec.Inbound))
+	out, in, err := protocol.SelectGroups(skip, take, len(hosts), len(p.rec.Inbound))
 	if err != nil {
 		return common.Hash{}, d.diverged(b, r.To, "%w", err)
 	}

@@ -19,13 +19,15 @@ package da
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
 )
 
-// MaxDepth bounds the calls and Snapshots a rollupX transaction keeps open.
+// MaxDepth bounds the contexts a rollupX transaction keeps open, its own
+// included, and separately its open Snapshots.
 const MaxDepth = 64
 
 var (
@@ -43,7 +45,10 @@ type NativePayload struct {
 // SemanticTx is a cross-chain transaction: where it starts, its signed
 // transaction when it starts on L2, and its calls in preorder.
 type SemanticTx struct {
-	Origin uint64
+	// Version is the version of the operations the transaction travels
+	// with, which selects how its tables are built.
+	Version byte
+	Origin  uint64
 	// TxData is the originating signed transaction, empty for an L1 origin.
 	TxData  []byte
 	Actions []SemanticAction
@@ -62,14 +67,15 @@ type SemanticAction struct {
 	Data           []byte
 	Success        bool
 	ReturnData     []byte
-	// RevertSpan is the number of actions from this one that a Snapshot
-	// region reverts, zero outside one.
-	RevertSpan int
+	// RevertSpans are the lengths, in actions from this one, of the Snapshot
+	// regions starting at it, outermost first.
+	RevertSpans []int
 }
 
 // DecodeNative decodes the native stream of a rollupX batch, carried in its
 // blobs alone: the version byte, rollupID's RollupOperation, complete
-// cross-chain transactions, CloseBlobStream, then zero padding.
+// cross-chain transactions, CloseBlobStream, then zero padding. Each
+// transaction takes the version of the operations.
 func DecodeNative(blobs [][]byte, rollupID uint64) (*NativePayload, error) {
 	if len(blobs) == 0 {
 		return nil, fmt.Errorf("%w: no blobs", ErrProfile)
@@ -108,17 +114,28 @@ func DecodeNative(blobs [][]byte, rollupID uint64) (*NativePayload, error) {
 	if msgs[0].RollupID != rollupID {
 		return nil, fmt.Errorf("%w: operations of rollup %d, not %d", ErrProfile, msgs[0].RollupID, rollupID)
 	}
+	operations := msgs[0].Data
+	switch {
+	case len(operations) == 0:
+		return nil, ErrSpanEmpty
+	case operations[0] != SpanVersionV0 && operations[0] != SpanVersionV1:
+		return nil, fmt.Errorf("%w: %#02x", ErrSpanVersion, operations[0])
+	}
 	txs, err := SemanticTxs(msgs[1:])
 	if err != nil {
 		return nil, err
+	}
+	for i := range txs {
+		txs[i].Version = operations[0]
 	}
 	return &NativePayload{Operations: msgs[0].Data, Txs: txs}, nil
 }
 
 // SemanticTxs reads the cross-chain transactions of a decoded stream. Calls
 // carry no gas, a Revert closes a non-empty region at the depth its Snapshot
-// opened it, regions do not overlap, and no transaction keeps more than
-// MaxDepth calls or Snapshots open.
+// opened it, no call returns while a Snapshot opened inside it is open, and
+// no transaction keeps more than MaxDepth contexts, its own included, or
+// MaxDepth Snapshots open.
 func SemanticTxs(msgs []Message) ([]SemanticTx, error) {
 	var txs []SemanticTx
 	var cur *SemanticTx
@@ -143,8 +160,8 @@ func SemanticTxs(msgs []Message) ([]SemanticTx, error) {
 			if m.Gas != 0 {
 				return fail("call gas %d", m.Gas)
 			}
-			if len(open) == MaxDepth {
-				return fail("deeper than %d calls", MaxDepth)
+			if len(open) == MaxDepth-1 {
+				return fail("deeper than %d calls", MaxDepth-1)
 			}
 			parent := -1
 			if len(open) > 0 {
@@ -165,6 +182,9 @@ func SemanticTxs(msgs []Message) ([]SemanticTx, error) {
 			if len(open) == 0 {
 				return fail("return without a call")
 			}
+			if k := len(snapshots); k > 0 && snapshots[k-1].depth >= len(open) {
+				return fail("return crosses an open Snapshot")
+			}
 			a := &cur.Actions[open[len(open)-1]]
 			a.Success, a.ReturnData = m.Type == ReturnSuccess, m.Data
 			open = open[:len(open)-1]
@@ -184,13 +204,16 @@ func SemanticTxs(msgs []Message) ([]SemanticTx, error) {
 				return fail("Revert crosses an open call")
 			case len(cur.Actions) == s.first:
 				return fail("empty Snapshot region")
-			case cur.Actions[s.first].RevertSpan != 0:
-				return fail("overlapping Snapshot regions")
 			}
-			cur.Actions[s.first].RevertSpan = len(cur.Actions) - s.first
+			a := &cur.Actions[s.first]
+			a.RevertSpans = append(a.RevertSpans, len(cur.Actions)-s.first)
 		case FinishCrossRollupTransaction:
 			if len(open) != 0 || len(snapshots) != 0 {
 				return fail("finished with open calls or Snapshots")
+			}
+			// Regions close innermost first.
+			for i := range cur.Actions {
+				slices.Reverse(cur.Actions[i].RevertSpans)
 			}
 			txs = append(txs, *cur)
 			cur = nil

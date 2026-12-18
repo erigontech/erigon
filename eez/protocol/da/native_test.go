@@ -96,27 +96,77 @@ func TestDecodeNativeRejects(t *testing.T) {
 	initiate := Message{Type: InitiateCrossRollupTransaction}
 	finish := Message{Type: FinishCrossRollupTransaction}
 	for name, msgs := range map[string][]Message{
-		"call gas":        {initiate, call(1, 5), ret, finish},
-		"empty region":    {initiate, {Type: Snapshot}, {Type: Revert}, call(1, 0), ret, finish},
-		"revert in call":  {initiate, {Type: Snapshot}, call(1, 0), {Type: Revert}, ret, finish},
-		"open at finish":  {initiate, call(1, 0), finish},
-		"outside":         {call(1, 0), ret},
-		"unfinished":      {initiate, call(1, 0), ret},
-		"overlap regions": {initiate, {Type: Snapshot}, {Type: Snapshot}, call(1, 0), ret, {Type: Revert}, {Type: Revert}, finish},
+		"call gas":       {initiate, call(1, 5), ret, finish},
+		"empty region":   {initiate, {Type: Snapshot}, {Type: Revert}, call(1, 0), ret, finish},
+		"revert in call": {initiate, {Type: Snapshot}, call(1, 0), {Type: Revert}, ret, finish},
+		"open at finish": {initiate, call(1, 0), finish},
+		"outside":        {call(1, 0), ret},
+		"unfinished":     {initiate, call(1, 0), ret},
+		// The region opens inside call 0 and closes inside call 1.
+		"return crosses a Snapshot": {initiate, call(1, 0), {Type: Snapshot}, ret, call(1, 0), {Type: Revert}, ret, finish},
 	} {
 		_, err := SemanticTxs(msgs)
 		require.ErrorIs(t, err, ErrSemantic, name)
 	}
-	deep := []Message{initiate}
-	for range MaxDepth + 1 {
-		deep = append(deep, call(1, 0))
+	// The transaction's own context counts against MaxDepth; Snapshots have their own MaxDepth.
+	nested := func(calls, snapshots int) []Message {
+		msgs := []Message{initiate}
+		for range snapshots {
+			msgs = append(msgs, Message{Type: Snapshot})
+		}
+		for range calls {
+			msgs = append(msgs, call(1, 0))
+		}
+		for range calls {
+			msgs = append(msgs, ret)
+		}
+		for range snapshots {
+			msgs = append(msgs, Message{Type: Revert})
+		}
+		return append(msgs, finish)
 	}
-	_, err = SemanticTxs(deep)
+	_, err = SemanticTxs(nested(MaxDepth-1, 0))
+	require.NoError(t, err)
+	_, err = SemanticTxs(nested(MaxDepth, 0))
+	require.ErrorIs(t, err, ErrSemantic)
+	_, err = SemanticTxs(nested(1, MaxDepth))
+	require.NoError(t, err)
+	_, err = SemanticTxs(nested(1, MaxDepth+1))
 	require.ErrorIs(t, err, ErrSemantic)
 
 	txs, err := SemanticTxs([]Message{initiate, {Type: Snapshot}, call(1, 0), call(0, 0), {Type: ReturnFail}, ret, {Type: Revert}, finish})
 	require.NoError(t, err)
 	require.Equal(t, []int{-1, 0}, []int{txs[0].Actions[0].Parent, txs[0].Actions[1].Parent})
-	require.Equal(t, 2, txs[0].Actions[0].RevertSpan)
+	require.Equal(t, []int{2}, txs[0].Actions[0].RevertSpans)
 	require.False(t, txs[0].Actions[1].Success)
+
+	// Scopes nest and may share their first call; spans list outermost first.
+	txs, err = SemanticTxs([]Message{initiate, {Type: Snapshot}, {Type: Snapshot}, call(1, 0), ret, {Type: Revert}, call(1, 0), ret, {Type: Revert}, finish})
+	require.NoError(t, err)
+	require.Equal(t, []int{2, 1}, txs[0].Actions[0].RevertSpans)
+	require.Empty(t, txs[0].Actions[1].RevertSpans)
+}
+
+// TestDecodeNativeVersion binds each cross-chain transaction to the version
+// of the operations it travels with.
+func TestDecodeNativeVersion(t *testing.T) {
+	span := rollupXSpan(1, []byte{0})
+	for _, version := range []byte{SpanVersionV0, SpanVersionV1, 2} {
+		operations := append([]byte{version}, span[1:]...)
+		stream := append(Encode(
+			Message{Type: RollupOperation, RollupID: 1, Data: operations},
+			Message{Type: InitiateCrossRollupTransaction, RollupID: 0, Data: []byte{}},
+			Message{Type: Call, RollupID: 1, Data: []byte{}},
+			Message{Type: ReturnSuccess, Data: []byte{}},
+			Message{Type: FinishCrossRollupTransaction},
+		), byte(CloseBlobStream))
+		p, err := DecodeNative(packBlobs(stream), 1)
+		if version > SpanVersionV1 {
+			require.ErrorIs(t, err, ErrSpanVersion)
+			continue
+		}
+		require.NoError(t, err)
+		require.Len(t, p.Txs, 1)
+		require.Equal(t, version, p.Txs[0].Version)
+	}
 }

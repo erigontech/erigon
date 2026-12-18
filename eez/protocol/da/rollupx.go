@@ -37,6 +37,11 @@ var (
 	ErrSpanUnsupportedTx = errors.New("system or blob transaction in the span")
 )
 
+// SpanVersionV1 is the RollupX operations version with the columns of
+// version 0, under which a static read may reuse the completed row of an
+// equal earlier read.
+const SpanVersionV1 byte = 0x01
+
 // Transaction types a RollupX span cannot carry.
 const (
 	systemTxType = 0x76
@@ -44,7 +49,8 @@ const (
 )
 
 // DecodeRollupXSpan decodes the operations of an eez-rollupX ChainOperation:
-// a V0 span whose transaction counts are tokens, not one uvarint32 per block.
+// a V0 or V1 span whose transaction counts are tokens, not one uvarint32 per
+// block.
 // A token is 0x00 for one empty block, 0x01–0x7f for that many transactions
 // in one block, 0x80–0xbf and a second byte for 128 to 16,383 transactions in
 // 14 bits, 0xc0–0xfe for 2 to 64 empty blocks, or 0xff and a uvarint32 for at
@@ -54,7 +60,7 @@ func DecodeRollupXSpan(operations []byte) (*Span, error) {
 	if len(operations) == 0 {
 		return nil, ErrSpanEmpty
 	}
-	if operations[0] != SpanVersionV0 {
+	if operations[0] != SpanVersionV0 && operations[0] != SpanVersionV1 {
 		return nil, fmt.Errorf("%w: %#02x", ErrSpanVersion, operations[0])
 	}
 	r := spanReader{buf: operations[1:]}
@@ -68,7 +74,7 @@ func DecodeRollupXSpan(operations []byte) (*Span, error) {
 	case blocks > MaxRollupXSpanBlocks:
 		return nil, fmt.Errorf("%w: %d blocks", ErrSpanTooLong, blocks)
 	}
-	s := &Span{TxCounts: make([]uint32, 0, blocks)}
+	s := &Span{Version: operations[0], TxCounts: make([]uint32, 0, blocks)}
 	var txs uint64
 	var previousEmpty bool
 	for uint32(len(s.TxCounts)) < blocks {
@@ -143,7 +149,7 @@ func (r *spanReader) countToken() (count, run uint32, err error) {
 // EncodeRollupX returns the RollupX encoding of s, the one DecodeRollupXSpan
 // admits.
 func (s *Span) EncodeRollupX() []byte {
-	out := []byte{SpanVersionV0}
+	out := []byte{s.Version}
 	out = binary.AppendUvarint(out, uint64(len(s.TxCounts)))
 	for i := 0; i < len(s.TxCounts); {
 		if n := s.TxCounts[i]; n > 0 {

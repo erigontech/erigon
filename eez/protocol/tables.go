@@ -44,61 +44,48 @@ func nonNil[T any](s []T) []T {
 	return s
 }
 
-// checkEntryShape rejects a failed entry with more than its root call or
-// with rows, a successful row with a reverted rolling hash, a failed row
-// without one or with calls, and call arrays checkCallArrayShape rejects.
+// checkEntryShape checks an entry's call arrays. Whether a row answers a
+// static or a mutable call, and so what its rolling hash commits to, only
+// verification in context tells.
 func checkEntryShape(e *ExecutionEntry) error {
-	if !e.Success && (len(e.L2ToL1Calls) > 1 || len(e.ExpectedL1ToL2Calls) > 0) {
-		return failMaterialize("failed entry with descendants")
-	}
 	if err := checkCallArrayShape(e.L2ToL1Calls); err != nil {
 		return err
 	}
 	for i := range e.ExpectedL1ToL2Calls {
-		row := &e.ExpectedL1ToL2Calls[i]
-		if err := checkCallArrayShape(row.Calls); err != nil {
+		if err := checkCallArrayShape(e.ExpectedL1ToL2Calls[i].Calls); err != nil {
 			return fmt.Errorf("row %d: %w", i, err)
-		}
-		switch {
-		case row.Success && row.RevertedOrStaticRollingHash != (common.Hash{}):
-			return failMaterialize("successful row %d with a reverted rolling hash", i)
-		case !row.Success && row.RevertedOrStaticRollingHash == (common.Hash{}):
-			return failMaterialize("failed row %d without a reverted rolling hash", i)
-		case !row.Success && len(row.Calls) > 0:
-			return failMaterialize("failed row %d with calls", i)
 		}
 	}
 	return nil
 }
 
-// checkCallArrayShape rejects call gas, static calls with value or a revert
-// span, revert spans past the array and spans inside spans. A span's calls
-// are checked like any other: the call hash leaves gas out.
+// checkCallArrayShape rejects call gas, static calls with value, and revert
+// spans past the array or crossing an enclosing span; spans may nest and
+// share a first call. A span's calls are checked like any other: the call
+// hash leaves gas out.
 func checkCallArrayShape(calls []CrossChainCall) error {
+	var ends []int
 	for i := range calls {
 		c := &calls[i]
+		for len(ends) > 0 && ends[len(ends)-1] == i {
+			ends = ends[:len(ends)-1]
+		}
 		switch {
 		case c.Gas != 0:
 			return failMaterialize("call %d with call gas", i)
-		case c.IsStatic && (c.Value.Sign() != 0 || c.RevertNextNCalls != 0):
-			return failMaterialize("static call %d with value or a revert span", i)
+		case c.IsStatic && c.Value.Sign() != 0:
+			return failMaterialize("static call %d with value", i)
 		}
-	}
-	for i := 0; i < len(calls); {
-		span := int(calls[i].RevertNextNCalls)
-		if span == 0 {
-			i++
-			continue
-		}
-		if i+span > len(calls) {
-			return failMaterialize("call %d revert span %d exceeds %d calls", i, span, len(calls))
-		}
-		for j := i + 1; j < i+span; j++ {
-			if calls[j].RevertNextNCalls != 0 {
-				return failMaterialize("call %d starts a nested revert span", j)
+		if span := int(c.RevertNextNCalls); span != 0 {
+			end := i + span
+			switch {
+			case end > len(calls):
+				return failMaterialize("call %d revert span %d exceeds %d calls", i, span, len(calls))
+			case len(ends) > 0 && end > ends[len(ends)-1]:
+				return failMaterialize("call %d starts a crossing revert span", i)
 			}
+			ends = append(ends, end)
 		}
-		i += span
 	}
 	return nil
 }
@@ -120,37 +107,4 @@ func checkL2StaticEntryShape(e *L2StaticExecutionEntry) error {
 		}
 	}
 	return nil
-}
-
-// OutboundRootCounts returns how many source cursor slots each outbound
-// settlement host carries: one per top-level call, a revert window's calls
-// retried in the slots after the window's first.
-func OutboundRootCounts(hosts []ExecutionEntry) ([]int, error) {
-	counts := make([]int, len(hosts))
-	for i := range hosts {
-		h := &hosts[i]
-		if h.ProxyEntryHash != (common.Hash{}) {
-			return nil, fmt.Errorf("%w: outbound host %d with a proxy hash", ErrBinding, i)
-		}
-		if err := checkCallArrayShape(h.L2ToL1Calls); err != nil {
-			return nil, fmt.Errorf("%w: outbound host %d: %w", ErrBinding, i, err)
-		}
-		cursor, slots := 0, 0
-		for j := 0; j < len(h.L2ToL1Calls); {
-			span := int(h.L2ToL1Calls[j].RevertNextNCalls)
-			n := max(span, 1)
-			saved := cursor
-			cursor += n
-			slots = max(slots, cursor)
-			j += n
-			if span != 0 {
-				cursor = saved
-			}
-		}
-		if slots == 0 {
-			return nil, fmt.Errorf("%w: outbound host %d without a root", ErrBinding, i)
-		}
-		counts[i] = slots
-	}
-	return counts, nil
 }

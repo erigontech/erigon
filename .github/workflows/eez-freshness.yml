@@ -1,12 +1,15 @@
 name: EEZ protocol freshness
 
 # T-CI-4: fail when a live EEZ network reports another core protocol commit
-# than the one eez/testdata pins (testfixtures.ProtocolCommit). schedule runs
-# the default branch's copy, which checks out <prefix>/eez.
+# than the one eez/testdata pins (testfixtures.ProtocolCommit), or when
+# eez-rollupX main changed the follower rules after the revision the rollupX
+# rule set implements (testfixtures.RollupXCommit). Run from the default
+# branch, it checks out <prefix>/eez.
 
 on:
   schedule:
     - cron: '41 4 * * 1'
+  workflow_call:
   workflow_dispatch:
 
 permissions: {}
@@ -21,7 +24,7 @@ jobs:
       - name: Check out Erigon
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'schedule' && 'canepat/eez' || '' }}
+          ref: ${{ (github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch) && 'canepat/eez' || '' }}
           persist-credentials: false
 
       - name: Compare protocol commits
@@ -31,7 +34,7 @@ jobs:
           pinned=$(sed -nE 's/^const ProtocolCommit = "([0-9a-f]{40})"$/\1/p' eez/internal/testfixtures/testfixtures.go)
           [ -n "$pinned" ] || { echo "::error::no ProtocolCommit in eez/internal/testfixtures/testfixtures.go"; exit 1; }
           status=0
-          for url in https://eez.dev/dashboard/config.json https://mainnet.eez.dev/dashboard/config.json; do
+          for url in https://eez.dev/dashboard/config.json https://eez.asuscomm.com/dashboard/config.json; do
             live=$(curl -sf --max-time 30 "$url" | jq -r .protocolCommit) || { echo "::error::$url unreachable"; status=1; continue; }
             if [ "$live" = "$pinned" ]; then
               echo "$url: $live"
@@ -41,3 +44,23 @@ jobs:
             fi
           done
           exit "$status"
+
+      - name: Compare the eez-rollupX revision
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pinned=$(sed -nE 's/^const RollupXCommit = "([0-9a-f]{40})"$/\1/p' eez/internal/testfixtures/testfixtures.go)
+          [ -n "$pinned" ] || { echo "::error::no RollupXCommit in eez/internal/testfixtures/testfixtures.go"; exit 1; }
+          files=$(gh api "repos/eez-association/eez-rollupX/compare/$pinned...main" --jq '.files[].filename') \
+            || { echo "::error::eez-rollupX compare $pinned...main failed"; exit 1; }
+          # The crates holding the rules a follower applies, without their tests.
+          rules='^crates/(eez-protocol|eez-payload-codec|eez-blob-codec|eez-deriver|eez-evm|eez-primitives)/src/|^crates/eez-driver/src/derivation/'
+          changed=$(grep -E "$rules" <<< "$files" | grep -vE '(^|/)tests?(/|\.rs$)|_tests?\.rs$' || true)
+          if [ -n "$changed" ]; then
+            echo "::error::eez-rollupX main changed follower rules after $pinned"
+            echo "$changed"
+            exit 1
+          fi
+          echo "eez-rollupX main: no follower rule change after $pinned"

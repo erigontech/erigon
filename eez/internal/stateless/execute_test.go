@@ -141,6 +141,32 @@ func TestBlock13(t *testing.T) {
 	require.ErrorIs(t, err, ErrWitnessHeaders)
 }
 
+// TestPrefix builds the blocks of a recorded block's first transactions:
+// all of them give the block itself. Finalization writes nothing in this
+// window, so a prefix's root is the root after its transactions.
+func TestPrefix(t *testing.T) {
+	w := loadWindow(t, "native-devnet-mixed-210")
+	i := len(w.blocks) - 1
+	block := w.blocks[i]
+	all := len(block.Transactions())
+	full, _, err := Prefix(w.config, w.engine, block, w.witness(i), all)
+	require.NoError(t, err)
+	require.Equal(t, block.Hash(), full.Hash())
+
+	for _, n := range []int{0, 2, 4} {
+		prefix, res, err := Prefix(w.config, w.engine, block, w.witness(i), n)
+		require.NoError(t, err)
+		roots, err := Execute(w.config, w.engine, block, w.witness(i), WithPrefixRoots([]int{n}))
+		require.NoError(t, err)
+		require.Equal(t, roots.PrefixRoots[0], prefix.Root(), "prefix of %d", n)
+		require.Equal(t, block.ParentHash(), prefix.ParentHash())
+		require.Len(t, prefix.Transactions(), n)
+		require.Len(t, res.Receipts, n)
+	}
+	_, _, err = Prefix(w.config, w.engine, block, w.witness(i), all+1)
+	require.Error(t, err)
+}
+
 // TestWitnessReadError covers a read failure the surrounding call swallows:
 // Merge.Initialize only logs a failed history storage call.
 func TestWitnessReadError(t *testing.T) {

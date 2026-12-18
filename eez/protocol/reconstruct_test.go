@@ -51,7 +51,9 @@ func TestRollupXDeposit(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, e.Outbound)
 	require.Len(t, e.Inbound, 1)
-	require.NoError(t, e.BindSettlement(batch))
+	inbound, err := e.BindSettlement(batch)
+	require.NoError(t, err)
+	require.Equal(t, 1, inbound)
 
 	ctx := SyncTxContext{ChainID: 699069, RollupID: 1, EEZL2: RollupXEEZL2Address}
 	txs, err := e.SyncSuffix(ctx, nil, []int{0}, 0)
@@ -67,12 +69,22 @@ func TestRollupXDeposit(t *testing.T) {
 	tampered := *batch
 	tampered.Entries = append([]ExecutionEntry(nil), batch.Entries...)
 	tampered.Entries[1].ReturnData = []byte{1}
-	require.ErrorIs(t, e.BindSettlement(&tampered), ErrBinding)
+	_, err = e.BindSettlement(&tampered)
+	require.ErrorIs(t, err, ErrBinding)
 	tampered.Entries = batch.Entries[:1]
-	require.ErrorIs(t, e.BindSettlement(&tampered), ErrBinding)
+	_, err = e.BindSettlement(&tampered)
+	require.ErrorIs(t, err, ErrBinding)
 	tampered = *batch
-	tampered.ImmediateEntryCount = big.NewInt(2)
-	require.ErrorIs(t, e.BindSettlement(&tampered), ErrBinding)
+	for immediate, ok := range map[int64]bool{0: false, 1: true, 2: true, 3: false} {
+		tampered.ImmediateEntryCount = big.NewInt(immediate)
+		inbound, err := e.BindSettlement(&tampered)
+		if ok {
+			require.NoError(t, err, "immediate count %d", immediate)
+			require.Equal(t, 1, inbound)
+		} else {
+			require.ErrorIs(t, err, ErrBinding, "immediate count %d", immediate)
+		}
+	}
 
 	calls, err := VerifyInbound(&batch.Entries[1], &e.Inbound[0].Entry, 1)
 	require.NoError(t, err)
@@ -83,7 +95,8 @@ func TestRollupXAnchorOnly(t *testing.T) {
 	batch, p := replayBatch(t, 12)
 	e, err := NewRollupXReconstruction(p.Txs, 1, 699069)
 	require.NoError(t, err)
-	require.NoError(t, e.BindSettlement(batch))
+	_, err = e.BindSettlement(batch)
+	require.NoError(t, err)
 	txs, err := e.SyncSuffix(SyncTxContext{ChainID: 699069, RollupID: 1, EEZL2: RollupXEEZL2Address}, nil, nil, 0)
 	require.NoError(t, err)
 	require.Empty(t, txs)
@@ -103,8 +116,75 @@ func TestRollupXSemanticsRejects(t *testing.T) {
 		_, err := NewRollupXReconstruction(txs, 1, 699069)
 		require.ErrorIs(t, err, ErrSemantics, name)
 	}
-	// A failed call cannot have calls under it.
+	// A failed L1 root keeps its callbacks and delivers nothing; a reverted
+	// successful one cannot have any.
 	failed := []da.SemanticTx{{Origin: 0, Actions: []da.SemanticAction{{Parent: -1, SourceRollupID: 0, TargetRollupID: 1}, {Parent: 0, SourceRollupID: 1, Success: true}}}}
-	_, err := NewRollupXReconstruction(failed, 1, 699069)
+	e, err := NewRollupXReconstruction(failed, 1, 699069)
+	require.NoError(t, err)
+	require.Empty(t, e.Inbound)
+	failed[0].Actions[0].Success, failed[0].Actions[0].RevertSpans = true, []int{2}
+	_, err = NewRollupXReconstruction(failed, 1, 699069)
 	require.ErrorIs(t, err, ErrMaterialize)
+}
+
+// boundBatch returns the batch settling txs, a transaction of rollup 1 and
+// chain 1 per entry, with immediate counts at the outbound boundary.
+func boundBatch(t *testing.T, txs []da.SemanticTx) *ProofSystemBatch {
+	t.Helper()
+	update := func(marker byte) []RollupUpdate {
+		return []RollupUpdate{{RollupID: 1, EtherDelta: new(big.Int), CurrentRoot: common.Hash{31: marker}, NewRoot: common.Hash{31: marker + 1}}}
+	}
+	anchor := ExecutionEntry{RollupUpdates: update(1), DestinationRollupID: 1, Success: true}
+	seed := L1EntrySeed(anchor.RollupUpdates, common.Hash{})
+	anchor.RollingHash = seed.Sum()
+	b := &ProofSystemBatch{Entries: []ExecutionEntry{anchor}, ImmediateEntryCount: big.NewInt(1), ImmediateStaticEntryCount: new(big.Int)}
+	for i := range txs {
+		batches, err := materializeBatches(txs[i].Actions, txs[i].Origin)
+		require.NoError(t, err)
+		l1 := batches[MainnetRollupID]
+		for j := range l1.entries {
+			l1.entries[j].RollupUpdates = update(byte(len(b.Entries) + 1))
+		}
+		require.NoError(t, finalizeL1EntryTraces(l1.entries, l1.traces))
+		b.Entries = append(b.Entries, l1.entries...)
+		for j := range l1.staticEntries {
+			l1.staticEntries[j].ExpectedRoots = []ExpectedRootPerRollup{{RollupID: 1, Root: common.Hash{0x42}}}
+		}
+		b.StaticEntries = append(b.StaticEntries, l1.staticEntries...)
+		if txs[i].Origin != MainnetRollupID {
+			b.ImmediateEntryCount.Add(b.ImmediateEntryCount, big.NewInt(1))
+		}
+	}
+	return b
+}
+
+// TestRollupXRetunedDispatch: the cross-chain transactions, not the
+// batch's immediate counts, tell outbound hosts from inbound entries.
+func TestRollupXRetunedDispatch(t *testing.T) {
+	txs := []da.SemanticTx{
+		{Origin: 1, TxData: baselineTx(t), Actions: []da.SemanticAction{rootRetryAction(-1, 1, 0, 1)}},
+		{Origin: 0, Actions: []da.SemanticAction{rootRetryAction(-1, 0, 1, 2), static(rootRetryAction(-1, 0, 1, 3))}},
+	}
+	e, err := NewRollupXReconstruction(txs, 1, 1)
+	require.NoError(t, err)
+	b := boundBatch(t, txs)
+	require.Len(t, b.Entries, 3)
+	require.Len(t, b.StaticEntries, 1)
+	for _, immediate := range []int64{2, 3} {
+		for _, statics := range []int64{0, 1} {
+			b.ImmediateEntryCount, b.ImmediateStaticEntryCount = big.NewInt(immediate), big.NewInt(statics)
+			inbound, err := e.BindSettlement(b)
+			if immediate == 2 && statics != 0 {
+				require.ErrorIs(t, err, ErrBinding)
+				continue
+			}
+			require.NoError(t, err, "immediate %d, static %d", immediate, statics)
+			require.Equal(t, 2, inbound)
+		}
+	}
+	for _, counts := range [][2]int64{{0, 0}, {1, 0}, {4, 0}, {3, 2}} {
+		b.ImmediateEntryCount, b.ImmediateStaticEntryCount = big.NewInt(counts[0]), big.NewInt(counts[1])
+		_, err := e.BindSettlement(b)
+		require.ErrorIs(t, err, ErrBinding, "counts %v", counts)
+	}
 }

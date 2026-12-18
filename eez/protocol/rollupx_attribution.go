@@ -40,19 +40,22 @@ func IsRootOnly(e *ExecutionEntry, rollupID uint64) bool {
 		u.RollupID == rollupID && zeroDelta(u.EtherDelta) && e.RollingHash == seed.Sum()
 }
 
-// IsLookupOnly reports whether e is a rollupX L1-origin lookup, a deferred
-// entry that changes no L2 state: one zero-delta update of rollupID from a
-// root to itself, a proxy entry hash, no calls, and the rolling hash of an
-// entry that runs nothing.
+// IsLookupOnly reports whether e has the shape of a rollupX L1-origin
+// lookup, a deferred entry that changes no L2 state: one zero-delta update
+// of rollupID from a root to itself and a proxy entry hash. A failed lookup
+// may keep the callbacks its root ran on L1, which binding to the DA payload
+// checks; one without calls must have the rolling hash of an entry that runs
+// nothing.
 func IsLookupOnly(e *ExecutionEntry, rollupID uint64) bool {
 	if len(e.RollupUpdates) != 1 {
 		return false
 	}
 	u := &e.RollupUpdates[0]
+	empty := len(e.L2ToL1Calls) == 0 && len(e.ExpectedL1ToL2Calls) == 0
 	seed := L1EntrySeed([]RollupUpdate{{RollupID: rollupID, CurrentRoot: u.CurrentRoot}}, e.ProxyEntryHash)
-	return e.ProxyEntryHash != (common.Hash{}) && len(e.L2ToL1Calls) == 0 && len(e.ExpectedL1ToL2Calls) == 0 &&
-		e.DestinationRollupID == rollupID && u.RollupID == rollupID && u.CurrentRoot == u.NewRoot &&
-		zeroDelta(u.EtherDelta) && e.RollingHash == seed.Sum()
+	return e.ProxyEntryHash != (common.Hash{}) && e.DestinationRollupID == rollupID && u.RollupID == rollupID &&
+		u.CurrentRoot == u.NewRoot && zeroDelta(u.EtherDelta) && (!e.Success || empty) &&
+		checkEntryShape(e) == nil && (!empty || e.RollingHash == seed.Sum())
 }
 
 func zeroDelta(d *big.Int) bool { return d == nil || d.Sign() == 0 }

@@ -31,7 +31,7 @@ import (
 )
 
 // This file ports blob_semantics/reconstruction.rs, entries/inbound.rs and
-// the Sync-group construction of system_tx.rs of eez-rollupX d0130ab9: the
+// the Sync-group construction of system_tx.rs of eez-rollupX 8ca0bf2346: the
 // L2 transactions a rollupX batch's cross-chain transactions settle into,
 // and the binding of their L1 tables to the batch's settlement.
 
@@ -123,7 +123,7 @@ func (r *RollupXReconstruction) add(tx *da.SemanticTx, inbound *bool, chainID ui
 			}
 		}
 	}
-	batches, err := materializeBatches(tx.Actions, tx.Origin)
+	batches, err := materializeBatchesWithVersion(tx.Actions, tx.Origin, tx.Version)
 	if err != nil {
 		return err
 	}
@@ -193,7 +193,7 @@ func (r *RollupXReconstruction) add(tx *da.SemanticTx, inbound *bool, chainID ui
 		return failMaterialize("%d applying roots for %d deliveries", len(applying), len(deliveries))
 	}
 	for k, i := range applying {
-		h, err := destinationCallHash(&tx.Actions[i])
+		h, err := actionHash(&tx.Actions[i])
 		if err != nil {
 			return err
 		}
@@ -251,23 +251,30 @@ func (r *RollupXReconstruction) delivery(e *ExecutionEntry) (RollupXDelivery, er
 }
 
 // BindSettlement checks that b carries exactly the L1 tables of the
-// reconstruction: a root-only anchor, the outbound transactions' hosts
-// before the immediate count, the inbound transactions' entries after it
-// and their static reads in the static pool. Each entry takes its one update
-// of the rollup from b; its rolling hash then follows and it must encode
-// identically.
-func (r *RollupXReconstruction) BindSettlement(b *ProofSystemBatch) error {
-	if b.ImmediateStaticEntryCount != nil && b.ImmediateStaticEntryCount.Sign() != 0 {
-		return fmt.Errorf("%w: immediate static entries", ErrBinding)
+// reconstruction: a root-only anchor, the outbound transactions' hosts, the
+// inbound transactions' entries and their static reads in the static pool.
+// Each entry takes its one update of the rollup from b; its rolling hash
+// then follows and it must encode identically. The hosts end where the
+// outbound transactions do, which b's immediate counts may dispatch past;
+// BindSettlement returns the index of the first inbound entry.
+func (r *RollupXReconstruction) BindSettlement(b *ProofSystemBatch) (int, error) {
+	boundary := 1 + len(r.Outbound)
+	immediateStatic := uint64(0)
+	if b.ImmediateStaticEntryCount != nil {
+		if !b.ImmediateStaticEntryCount.IsUint64() {
+			return 0, fmt.Errorf("%w: immediate static entry count %v", ErrBinding, b.ImmediateStaticEntryCount)
+		}
+		immediateStatic = b.ImmediateStaticEntryCount.Uint64()
 	}
-	if !b.ImmediateEntryCount.IsUint64() || b.ImmediateEntryCount.Uint64() == 0 || b.ImmediateEntryCount.Uint64() > uint64(len(b.Entries)) {
-		return fmt.Errorf("%w: immediate entry count %v of %d entries", ErrBinding, b.ImmediateEntryCount, len(b.Entries))
+	switch {
+	case !b.ImmediateEntryCount.IsUint64() || b.ImmediateEntryCount.Uint64() < uint64(boundary) || b.ImmediateEntryCount.Uint64() > uint64(len(b.Entries)):
+		return 0, fmt.Errorf("%w: immediate entry count %v of %d entries, %d outbound", ErrBinding, b.ImmediateEntryCount, len(b.Entries), boundary-1)
+	case immediateStatic > uint64(len(b.StaticEntries)) || (immediateStatic != 0 && b.ImmediateEntryCount.Uint64() == uint64(boundary)):
+		return 0, fmt.Errorf("%w: immediate static entry count %d", ErrBinding, immediateStatic)
+	case !IsRootOnly(&b.Entries[0], r.rollupID):
+		return 0, fmt.Errorf("%w: entry 0 is no anchor", ErrBinding)
 	}
-	if !IsRootOnly(&b.Entries[0], r.rollupID) {
-		return fmt.Errorf("%w: entry 0 is no anchor", ErrBinding)
-	}
-	immediate := int(b.ImmediateEntryCount.Uint64())
-	out, in, statics := b.Entries[1:immediate], b.Entries[immediate:], b.StaticEntries
+	out, in, statics := b.Entries[1:boundary], b.Entries[boundary:], b.StaticEntries
 	for i := range r.tables {
 		t := &r.tables[i]
 		queue := &in
@@ -275,28 +282,28 @@ func (r *RollupXReconstruction) BindSettlement(b *ProofSystemBatch) error {
 			queue = &out
 		}
 		if err := r.bindEntries(t, queue); err != nil {
-			return fmt.Errorf("%w: transaction %d: %w", ErrBinding, i, err)
+			return 0, fmt.Errorf("%w: transaction %d: %w", ErrBinding, i, err)
 		}
 		for j := range t.statics {
 			if len(statics) == 0 {
-				return fmt.Errorf("%w: transaction %d: static entry %d missing", ErrBinding, i, j)
+				return 0, fmt.Errorf("%w: transaction %d: static entry %d missing", ErrBinding, i, j)
 			}
 			supplied := &statics[0]
 			statics = statics[1:]
 			if len(supplied.ExpectedRoots) != 1 || supplied.ExpectedRoots[0].RollupID != r.rollupID {
-				return fmt.Errorf("%w: transaction %d: static entry %d does not pin rollup %d alone", ErrBinding, i, j, r.rollupID)
+				return 0, fmt.Errorf("%w: transaction %d: static entry %d does not pin rollup %d alone", ErrBinding, i, j, r.rollupID)
 			}
 			want := t.statics[j]
 			want.ExpectedRoots = supplied.ExpectedRoots
 			if !equalStatic(&want, supplied) {
-				return fmt.Errorf("%w: transaction %d: static entry %d differs", ErrBinding, i, j)
+				return 0, fmt.Errorf("%w: transaction %d: static entry %d differs", ErrBinding, i, j)
 			}
 		}
 	}
 	if len(out)+len(in)+len(statics) > 0 {
-		return fmt.Errorf("%w: %d outbound, %d inbound and %d static entries left over", ErrBinding, len(out), len(in), len(statics))
+		return 0, fmt.Errorf("%w: %d outbound, %d inbound and %d static entries left over", ErrBinding, len(out), len(in), len(statics))
 	}
-	return nil
+	return boundary, nil
 }
 
 func (r *RollupXReconstruction) bindEntries(t *l1Tables, queue *[]ExecutionEntry) error {
@@ -422,59 +429,19 @@ func (r *RollupXReconstruction) suffix(out, in []int, system func(group int, val
 	return txs, nil
 }
 
-// Sources returns the source counts of the reconstruction's outbound
-// transactions.
-func (r *RollupXReconstruction) Sources() []int {
-	counts := make([]int, len(r.Outbound))
-	for i := range r.Outbound {
-		counts[i] = len(r.Outbound[i].Mutable) + len(r.Outbound[i].Static)
-	}
-	return counts
-}
-
 // SelectGroups maps the producing run L1 applied, skip and take over the
 // outbound hosts then the deliveries, to the ranges of outbound
-// transactions and deliveries it covers. A host carries hostRoots source
-// roots and a transaction groupRoots; a run must not split a transaction.
-func SelectGroups(skip, take int, hostRoots, groupRoots []int, inbound int) (out, in [2]int, err error) {
-	sum := func(counts []int) int {
-		s := 0
-		for _, c := range counts {
-			s += c
-		}
-		return s
+// transactions and deliveries it covers. Binding pairs each host with one
+// outbound transaction.
+func SelectGroups(skip, take, outbound, inbound int) (out, in [2]int, err error) {
+	if skip < 0 || take < 0 || skip+take > outbound+inbound {
+		return out, in, fmt.Errorf("%w: L1 applied effects %d to %d of %d", ErrBinding, skip, skip+take, outbound+inbound)
 	}
-	if slices.Contains(hostRoots, 0) || slices.Contains(groupRoots, 0) || sum(hostRoots) != sum(groupRoots) {
-		return out, in, fmt.Errorf("%w: outbound hosts and transactions cover different roots", ErrBinding)
-	}
-	if skip < 0 || take < 0 || skip+take > len(hostRoots)+inbound {
-		return out, in, fmt.Errorf("%w: L1 applied effects %d to %d of %d", ErrBinding, skip, skip+take, len(hostRoots)+inbound)
-	}
-	outSkip := min(skip, len(hostRoots))
-	outTake := min(take, len(hostRoots)-outSkip)
+	outSkip := min(skip, outbound)
+	outTake := min(take, outbound-outSkip)
 	inSkip := min(skip-outSkip, inbound)
 	inTake := min(take-outTake, inbound-inSkip)
-	boundary := func(root int) int {
-		position := 0
-		if root == 0 {
-			return 0
-		}
-		for i, size := range groupRoots {
-			position += size
-			if position == root {
-				return i + 1
-			}
-			if position > root {
-				return -1
-			}
-		}
-		return -1
-	}
-	from, to := boundary(sum(hostRoots[:outSkip])), boundary(sum(hostRoots[:outSkip+outTake]))
-	if from < 0 || to < 0 {
-		return out, in, fmt.Errorf("%w: L1 applied part of an outbound transaction", ErrBinding)
-	}
-	return [2]int{from, to}, [2]int{inSkip, inSkip + inTake}, nil
+	return [2]int{outSkip, outSkip + outTake}, [2]int{inSkip, inSkip + inTake}, nil
 }
 
 // committedValue is the value a table's incoming calls carry, its own and

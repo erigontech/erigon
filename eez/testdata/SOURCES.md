@@ -9,7 +9,7 @@ Vectors and recordings consumed by the `eez/...` tests. Every expected value was
 | `rolling_hash_vectors.json` | `eez-association/eez-rollup0` at `a270a06a92131d1987d49903a4174eef04ce959c`, `crates/eez-protocol/tests/fixtures/` | `contracts/test/RollingHashVectors.t.sol` against `eez-core-protocol` `855fe0602484750861b4c31502a1a91355d33ed6` |
 | `public_inputs_hash_vectors.json` | same | `contracts/test/PublicInputsHashVectors.t.sol` against the same revision |
 
-Both files carry `schemaVersion`, `protocolCommit` and `solidityOracle`; the loaders in `eez/internal/testfixtures` reject any other values. The inputs of the rolling-hash vectors are fixed by the Solidity oracle, not by the file: rollup updates `[(1, 0x…11), (2^64-1, 0x…22)]`, proxy entry hash `0x…33`, call hash `0x…44`, return data `0xaabbcc`, static results `(true, 0xaabbcc)` then `(false, 0xdeadbeef)`.
+Both files carry `schemaVersion`, `protocolCommit` and `solidityOracle`; the loaders in `eez/internal/testfixtures` reject any other values. `protocolCommit` is rewritten to `84a5b5207880f192a6a5896cbfe0bac5249db47f`, the revision 699169 and 916969 run: both oracles, and `CallHashVectors.t.sol`, pass unchanged against it (Foundry 1.8.5, solc 0.8.34), so every expected value holds there. The inputs of the rolling-hash vectors are fixed by the Solidity oracle, not by the file: rollup updates `[(1, 0x…11), (2^64-1, 0x…22)]`, proxy entry hash `0x…33`, call hash `0x…44`, return data `0xaabbcc`, static results `(true, 0xaabbcc)` then `(false, 0xdeadbeef)`.
 
 License: `MIT OR Apache-2.0` (eez-rollup0).
 
@@ -96,6 +96,12 @@ License: `LGPL-3.0-only` (nethermind).
 
 `chiado-699169/l1-23731489-23731968.json.gz` and `chiado-916969/l1-23731445-23731589.json.gz` are the L1 side of the first 31 settlements of 699169 and the first 12 of 916969, read on 2026-10-29: every header from the network's L1 reference to its last batch's block and the registry's logs from its first batch on, by `eth_getBlockByNumber` and `eth_getLogs` of an Erigon archive Chiado node; the batches' posting transactions by `eth_getTransactionByHash` of the same node; their blobs, trailing zeros trimmed, from `https://rpc-gbc.chiadochain.net`, each checked against its versioned hash; and the hashes of the L2 blocks up to the last batch's time, by `eth_getBlockByNumber` of the networks' L2 RPCs.
 
+`tables/baseline_static_batch.hex` and `tables/baseline_terminal_source.hex` are `crates/eez-protocol/tests/call_patterns/fixtures/` of `eez-association/eez-rollupX` at `8ca0bf23461123dbf15a6e6b929249bfe71f7e7a`, unchanged: hex `abi.encode` of an `EvmBatch`. Per `historical_static_replay.rs` beside them, the first is frozen from `c702f90da19cc149890d0a17a4ef6c200dcb6a21` (protocol `84a5b5207880f192a6a5896cbfe0bac5249db47f`), the anchor and host of an L2 call to L1 that reads the L2 back twice with equal static calls, which baseline verification and native settlement binding accepted; the second is the L2 source table of an L2 transaction whose two equal calls to L1 both fail, as the baseline built it.
+
+`chiado-699169/tip-v1.json.zst` is what `eez tip --chain=eez-chiado --settlements=1 --record` read on 2026-12-16 from `https://rpc.chiadochain.net` (L1), `https://rpc-gbc.chiadochain.net` (beacon) and `https://eez.dev/rpc/l2` (reth v2.11.0-b9abbcc): the answers by endpoint, method and parameters, zstd-compressed JSON. It holds the newest settlement then, in L1 block 24493535, of L2 blocks 4216086 to 4216235, posted with operations version `0x01`, with the blocks and their execution witnesses; block 4216235's hash is `0x8e1295a9cc3fc4ba8618fb795a9662537c978b20cb4c329a7caabbd7a37c3831`.
+
+License: `MIT` (eez-rollupX).
+
 ## conformance/
 
 `rollup0-transcripts.json.gz` and `rollup0-limits-transcripts.json.gz` are `crates/eez-control-rpc/conformance/rollup0-transcripts.json` and `rollup0-limits-transcripts.json` of `eez-association/eez-rollup0` at `d15778bff8eb65608f0d45385d96c3bd05487c1c`, gzip-compressed with `gzip -9 -n`; decompressed, their SHA-256 are `9933693591b927ed1f9af6e81630d5ffe96a07a0b2b3e35d0ed55a6a73bc2507` and `9acf394f6e1eaa8976b759eb2dea9fc8e7b75a9d29db610a8a352b21a3188d5e`. Per that directory's `README.md` they are `prove.v1.Prover/ProveStream` requests and replies recorded from the reference stateless signer over window `captured-devnet-window-84`: 22 cases, 353 requests and 352 replies, as protobuf payloads without the gRPC length prefix. Their `Finalize` requests carry the mined `postAndVerifyBatch` calldata, proof included.
@@ -114,12 +120,15 @@ License: `MIT` (eez-rollup0, workspace `Cargo.toml`).
 | `chiado/rollup-created-23413747.json` | `986dbf338aa6ed9b8bae098578d5421665aa298caddc72095ce7aa0cca2a953d` |
 | `rollupx/chiado-699169/l1-23731489-23731968.json.gz` | `092105abd787aa955c97acda2aadfeb542b60365a6fbfb2661a946468e8b8eba` |
 | `rollupx/chiado-699169/blocks-0-2600.hex.gz` | `10cbd741d8d5ed0ed77f392829e45c8e4b30a64f1258fe38262266fe3e5102f1` |
+| `rollupx/chiado-699169/tip-v1.json.zst` | `80da998205652fd45c23530967f6a5e98d87a3cfddaf8281f5fc0e992c2d07c1` |
 | `rollupx/chiado-916969/blocks-0-770.hex.gz` | `7baf18765a4e74fe78214f416f9ee8ec31529542980a3d495ba1e2b81104bacd` |
 | `rollupx/chiado-916969/l1-23731445-23731589.json.gz` | `1d14be06abf94ea69220b3c55a8c399774be24d03887e769729304daa4f356d1` |
+| `rollupx/tables/baseline_static_batch.hex` | `76eb708a5e9ff85f602b2d92b9e25d846b8021c44352db7b45cfca5f0be97bf4` |
+| `rollupx/tables/baseline_terminal_source.hex` | `5dc61661988455f2007c1c4eb656c9b077949a5e9ed347d5ea49ff2da0260f78` |
 | `rollupx/eezdev-699069/replay-0-2250.json.gz` | `3beb797895731d8584d44f77b16e30fd0623f82ac01f6a2f5732d74d65c798ff` |
 | `vectors/native-profile-v1.json` | `e34194f2a2cba5151f27fb3964be1c6a22961a3ad7a11ff46d66668e9d966276` |
-| `vectors/public_inputs_hash_vectors.json` | `8a787a8e307089a5be0ec4a56d8bd0e1ef4d8862eb58bb6b5086347ff2745472` |
-| `vectors/rolling_hash_vectors.json` | `bc37e3a369c91dde689c586899a4f2cc49da50770032f24dfa5c313f5368b88d` |
+| `vectors/public_inputs_hash_vectors.json` | `de9db9f53bd2cc5be7547ca6cd8dee15aea2e0d23c074b9aff3954e2245dc38a` |
+| `vectors/rolling_hash_vectors.json` | `b51799b28cb1e2fcfc5c70b3c19168daa5e60dacd08793b57e6cfedcd969d43e` |
 | `vectors/signed_head_p2p_v0.json.gz` | `c4060e5d5801e39d63e4780e95044b1922d1b05da27676f69404132426f67712` |
 | `vectors/unsafe_block_announcement_vectors.go` | `44ece4fa5a64e96efea79314d9517a0e5cdacf64ce00fce9c824c020cd759e27` |
 | `vectors/unsafe_block_announcement_vectors.json.gz` | `e0dfa34a21920562242bdea7788f959f2514ec514303a4fca5b73b2ad6a2f175` |
