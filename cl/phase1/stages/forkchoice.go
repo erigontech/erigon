@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
@@ -390,11 +391,29 @@ func emitHeadEventsIfCurrent(emitter *beaconevents.EventEmitter, headEvent *beac
 }
 
 func emitNextPaylodAttributesEvent(cfg *Cfg, headSlot uint64, headRoot common.Hash, s *state.CachingBeaconState) error {
+	// Without a payload_attributes subscriber the event goes nowhere, so the state copy is skipped.
+	if !cfg.emitter.HasPayloadAttributesSubscribers() {
+		return nil
+	}
 	nextSlot := headSlot + 1
 	epoch := cfg.ethClock.GetEpochAtSlot(nextSlot)
 	version := cfg.beaconCfg.GetCurrentStateVersion(epoch)
 	if version.AfterOrEqual(clparams.GloasVersion) {
 		return nil
+	}
+	// The attributes are those of a block at nextSlot, so they are read from the state at that slot.
+	// Within an epoch, slot processing changes none of the fields read here.
+	// Across an epoch boundary, epoch processing changes the balances, the pending partial
+	// withdrawals and the randao mix of the new epoch, so a copy of the head state is advanced.
+	if state.Epoch(s) != epoch {
+		advanced, err := s.Copy()
+		if err != nil {
+			return err
+		}
+		if err := transition.DefaultMachine.ProcessSlots(advanced, nextSlot); err != nil {
+			return err
+		}
+		s = advanced
 	}
 	headPayloadHeader := s.LatestExecutionPayloadHeader().Copy()
 	randaoMix := s.GetRandaoMixes(epoch)
@@ -749,10 +768,9 @@ func publishHeadBeforeExecution(beaconCfg *clparams.BeaconChainConfig, store for
 var workingPreCacheNextShuffledValidatorSet atomic.Bool
 
 func preCacheNextShuffledValidatorSet(logger log.Logger, cfg *Cfg, b *state.CachingBeaconState) {
-	if workingPreCacheNextShuffledValidatorSet.Load() {
+	if cfg.beaconCfg.MaxSeedLookahead == 0 || !workingPreCacheNextShuffledValidatorSet.CompareAndSwap(false, true) {
 		return
 	}
-	workingPreCacheNextShuffledValidatorSet.Store(true)
 	currentEpoch := state.Epoch(b)
 	beaconConfig := cfg.beaconCfg
 
@@ -772,6 +790,10 @@ func preCacheNextShuffledValidatorSet(logger log.Logger, cfg *Cfg, b *state.Cach
 		if in, ok := shuffleInputForEpoch(logger, beaconConfig, b, epoch); ok {
 			inputs = append(inputs, in)
 		}
+	}
+	if len(inputs) == 0 {
+		workingPreCacheNextShuffledValidatorSet.Store(false)
+		return
 	}
 	go func() {
 		defer workingPreCacheNextShuffledValidatorSet.Store(false)
@@ -795,7 +817,7 @@ func shuffleInputForEpoch(logger log.Logger, beaconConfig *clparams.BeaconChainC
 	if epoch == 0 || refSlot >= b.Slot() {
 		return shuffleInput{}, false
 	}
-	// Get the block root at the beginning of the previous epoch
+	// Get the block root at the last slot before the previous epoch
 	blockRootAtBegginingPrevEpoch, err := b.GetBlockRootAtSlot(refSlot)
 	if err != nil {
 		logger.Warn("failed to get block root at slot for pre-caching shuffled set", "err", err)
@@ -806,6 +828,9 @@ func shuffleInputForEpoch(logger log.Logger, beaconConfig *clparams.BeaconChainC
 
 	// Pre-cache active validators if not already cached
 	preCacheActiveValidatorsForEpoch(b, epoch, blockRootAtBegginingPrevEpoch, stateRoot)
+	if beaconConfig.MinSeedLookahead == 0 {
+		return shuffleInput{}, false
+	}
 
 	// Skip if the shuffled set is already pre-cached
 	if _, ok := caches.ShuffledIndiciesCacheGlobal.Get(epoch, blockRootAtBegginingPrevEpoch); ok {

@@ -28,7 +28,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/hashicorp/golang-lru/v2"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -54,6 +54,9 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/execmodule"
+	"github.com/erigontech/erigon/execution/execmodule/chainreader"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -1220,6 +1223,8 @@ func TestOnExecutionPayloadWithoutEngineMarksPayloadOptimistic(t *testing.T) {
 			gasLimits, err := lru.New[common.Hash, uint64](1)
 			require.NoError(t, err)
 			f.executionPayloadGasLimit = gasLimits
+			f.gossipExecutionPayloadGasLimit, err = lru.New[common.Hash, uint64](1)
+			require.NoError(t, err)
 			f.beaconCfg = cfg
 			f.forkGraph = &persistingEnvelopeForkGraph{dataAvailabilityForkGraph: dataAvailabilityForkGraph{
 				state: blockState,
@@ -1238,6 +1243,8 @@ func TestOnExecutionPayloadWithoutEngineMarksPayloadOptimistic(t *testing.T) {
 			gasLimit, ok := f.GetExecutionPayloadGasLimit(envelope.Message.Payload.BlockHash)
 			require.True(t, ok)
 			require.Equal(t, envelope.Message.Payload.GasLimit, gasLimit)
+			_, ok = f.GetGossipExecutionPayloadGasLimit(envelope.Message.Payload.BlockHash)
+			require.False(t, ok)
 			exits, ok := f.GetCachedParentBuilderExitRequests(root)
 			require.True(t, ok)
 			require.Empty(t, exits)
@@ -2980,6 +2987,23 @@ func TestValidateExecutionPayloadEnvelopeForGossipRejectsBidMismatchBeforePayloa
 	require.False(t, progressiveRootCached(t, envelope.Message.Payload.BlockAccessList))
 }
 
+func TestValidateExecutionPayloadEnvelopeForGossipRejectsTheWrongRequestsLayoutForTheBlockFork(t *testing.T) {
+	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
+	hezeBody := cltypes.NewBeaconBody(cfg, clparams.HezeVersion)
+	hezeBody.SignedExecutionPayloadBid = block.Block.Body.SignedExecutionPayloadBid
+	block.Block.Body = hezeBody
+	require.Equal(t, clparams.GloasVersion, envelope.Message.ExecutionRequests.Version())
+	store := &ForkChoiceStore{
+		beaconCfg: cfg,
+		forkGraph: dataAvailabilityForkGraph{state: blockState, block: block, replayCalls: new(atomic.Int32)},
+	}
+	store.finalizedCheckpoint.Store(solid.Checkpoint{})
+
+	err := store.ValidateExecutionPayloadEnvelopeForGossip(envelope)
+
+	require.ErrorContains(t, err, "execution requests version")
+}
+
 func TestValidateExecutionPayloadEnvelopeForGossipBoundsStateCopiesAndAllowsWriter(t *testing.T) {
 	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
 	secondEnvelope := *envelope
@@ -4310,7 +4334,7 @@ func TestValidatePayloadBlobHashes(t *testing.T) {
 		DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{To: &common.Address{1}}},
 		BlobVersionedHashes:   hashes[:2],
 	}
-	frame := &types.FrameTransaction{NonceKeys: nil, Frames: []types.Frame{{}}, BlobVersionedHashes: hashes[2:]}
+	frame := &types.FrameTransaction{Frames: []types.Frame{{}}, BlobVersionedHashes: hashes[2:]}
 	raw, err := types.MarshalTransactionsBinary(types.Transactions{
 		&types.LegacyTx{}, &types.AccessListTx{}, &types.DynamicFeeTransaction{},
 		&types.SetCodeTransaction{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{To: &common.Address{1}}}},
@@ -4512,6 +4536,76 @@ func TestExecutionPayloadUnauthenticatedBlobMismatchAllowsRetry(t *testing.T) {
 	require.True(t, f.IsPayloadVerified(beaconRoot))
 	require.True(t, graph.HasEnvelope(beaconRoot))
 	require.False(t, graph.invalid.Load())
+}
+
+type blobPurgeRecorder struct {
+	execmodule.ExecutionModule
+	hashes []common.Hash
+}
+
+func (r *blobPurgeRecorder) ScheduleBadBlockPurge(hash common.Hash, _ uint64) {
+	r.hashes = append(r.hashes, hash)
+}
+
+func newBlobPurgeTestClient(t *testing.T) (*execution_client.ExecutionClientDirect, *blobPurgeRecorder) {
+	t.Helper()
+	recorder := new(blobPurgeRecorder)
+	client, err := execution_client.NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, recorder, time.Second), nil)
+	require.NoError(t, err)
+	return client, recorder
+}
+
+func TestGloasBlobMismatchSchedulesPurge(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		blobGas   uint64
+		wrongHash bool
+		wantPurge bool
+	}{
+		{name: "wrong commitments only", blobGas: misc.GetBlobGasUsed(1)},
+		{name: "wrong commitments and blob gas", wantPurge: true},
+		{name: "unverified execution hash", blobGas: misc.GetBlobGasUsed(1), wrongHash: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, blockState, block, envelope := validBlobEnvelopeFixture(t)
+			bid := block.Block.Body.SignedExecutionPayloadBid.Message
+			bid.BlobKzgCommitments.Append(new(cltypes.KZGCommitment))
+			payload := envelope.Message.Payload
+			payload.BlobGasUsed = tc.blobGas
+			rebindAdmissionPayload(t, blockState, block, envelope)
+			if tc.wrongHash {
+				payload.BlobGasUsed = 0
+			}
+			resignAdmissionEnvelope(t, cfg, blockState, envelope)
+			f, _ := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
+			client, purges := newBlobPurgeTestClient(t)
+			f.engine = client
+			checkRejection := func(err error) {
+				t.Helper()
+				if tc.wrongHash {
+					require.ErrorContains(t, err, "mismatching hash")
+				} else {
+					require.ErrorIs(t, err, misc.ErrMismatchBlobHashes)
+				}
+				if tc.wantPurge {
+					require.Equal(t, []common.Hash{payload.BlockHash}, purges.hashes)
+				} else {
+					require.Empty(t, purges.hashes)
+				}
+				purges.hashes = nil
+			}
+
+			requests := cltypes.GetExecutionRequestsList(cfg, envelope.Message.ExecutionRequests)
+			status, err := f.NewPayloadWithAdmission(t.Context(), payload, &block.Block.ParentRoot, bid.VersionedHashes(), requests)
+			require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
+			checkRejection(err)
+
+			err = f.OnExecutionPayload(t.Context(), envelope, false, true)
+			require.ErrorIs(t, err, ErrInvalidExecutionPayloadEnvelope)
+			require.Equal(t, !tc.wrongHash, f.IsEnvelopeRejected(envelope.Message.BeaconBlockRoot))
+			checkRejection(err)
+		})
+	}
 }
 
 func TestExecutionPayloadBlobCommitmentMismatchPreservesVerifiedSibling(t *testing.T) {

@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/ssz"
 )
 
@@ -224,9 +225,7 @@ func captureBlockImportSnapshot(store *ForkChoiceStore, roots []common.Hash, epo
 		snapshot.CurrentStateRoot = &stateRoot
 	}
 
-	store.latestMessages.mu.RLock()
-	latestMessages := slices.Clone(store.latestMessages.latestMessages)
-	store.latestMessages.mu.RUnlock()
+	latestMessages := snapshotLatestMessages(store.latestMessages)
 	latestMessagesJSON, err := json.Marshal(latestMessages)
 	if err != nil {
 		return blockImportSnapshot{}, err
@@ -273,7 +272,7 @@ func captureBlockImportRootSnapshot(store *ForkChoiceStore, root common.Hash) (b
 		snapshot.Children = &blockImportChildren{ParentSlot: children.parentSlot, Roots: childRoots}
 	}
 	if value, ok := store.randaoMixesLists.Peek(root); ok {
-		snapshot.RandaoVector = digestBlockImportBytes(value.Length(), value.Bytes())
+		snapshot.RandaoVector = digestBlockImportBytes(len(value)/length.Hash, value)
 	}
 	if value, ok := store.randaoDeltas.Peek(root); ok {
 		snapshot.RandaoDelta = &blockImportRandaoDelta{Epoch: value.epoch, Delta: value.delta}

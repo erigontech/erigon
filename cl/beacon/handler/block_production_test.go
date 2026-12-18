@@ -411,6 +411,10 @@ func (g *failFirstSidecarGossip) Publish(_ context.Context, topic string, _ []by
 	return nil
 }
 
+func (g *failFirstSidecarGossip) PublishToForkDigest(ctx context.Context, _ common.Bytes4, topic string, data []byte) error {
+	return g.Publish(ctx, topic, data)
+}
+
 type acceptingExecutionPayloadBidService struct{}
 
 func (acceptingExecutionPayloadBidService) Names() []string { return nil }
@@ -926,7 +930,7 @@ func TestDecodeGloasBlockProductionOptionsJSONAndSSZ(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v4/validator/blocks/10?include_payload=true", bytes.NewReader(tc.body))
 			req.Header.Set("Content-Type", tc.contentType)
 			req.Header.Set("Eth-Consensus-Version", "gloas")
-			opts, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10)
+			opts, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, hezeScheduleConfig(), 10)
 			require.NoError(t, err)
 			require.True(t, opts.includePayload)
 			require.Equal(t, config.MinBid, opts.builderConfig.MinBid)
@@ -941,7 +945,7 @@ func TestDecodeGloasBlockProductionOptionsRejectsInvalidBuildersPerEntry(t *test
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Eth-Consensus-Version", "gloas")
 
-	options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10)
+	options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, hezeScheduleConfig(), 10)
 	require.NoError(t, err)
 	require.Len(t, options.builderConfig.Builders, 1)
 	require.Equal(t, "https://builder.example", options.builderConfig.Builders[0].URL)
@@ -966,7 +970,7 @@ func TestDecodeGloasBlockProductionOptionsIsolatesDuplicateEntriesJSON(t *testin
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Eth-Consensus-Version", "gloas")
 
-	options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10)
+	options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, hezeScheduleConfig(), 10)
 	require.NoError(t, err)
 	require.Len(t, options.builderConfig.Builders, 2)
 	require.Equal(t, []byte("auth-one"), []byte(options.builderConfig.Builders[0].Auth.Message.Data))
@@ -1007,7 +1011,7 @@ func TestDecodeGloasBlockProductionOptionsDeduplicatesPoliciesForOneRequest(t *t
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Eth-Consensus-Version", "gloas")
 
-			options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10)
+			options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, hezeScheduleConfig(), 10)
 			require.NoError(t, err)
 			require.Len(t, options.builderConfig.Builders, 1)
 		})
@@ -1037,7 +1041,7 @@ func TestDecodeGloasBlockProductionOptionsIsolatesInvalidAndDuplicateEntriesSSZ(
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Eth-Consensus-Version", "gloas")
 
-	options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10)
+	options, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, hezeScheduleConfig(), 10)
 	require.NoError(t, err)
 	require.Len(t, options.builderConfig.Builders, 2)
 	require.Equal(t, []byte("auth-one-unique"), []byte(options.builderConfig.Builders[0].Auth.Message.Data))
@@ -1064,7 +1068,7 @@ func TestDecodeGloasBlockProductionOptionsRejectsInvalidMetadata(t *testing.T) {
 			if tc.version != "" {
 				req.Header.Set("Eth-Consensus-Version", tc.version)
 			}
-			_, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10)
+			_, err := decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, hezeScheduleConfig(), 10)
 			require.Error(t, err)
 		})
 	}
@@ -1089,7 +1093,7 @@ func TestDecodeGloasBlockProductionOptionsAcceptsMaximumJSONConfig(t *testing.T)
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v4/validator/blocks/10?include_payload=false", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Eth-Consensus-Version", "gloas")
-	_, err = decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, 10)
+	_, err = decodeGloasBlockProductionOptions(httptest.NewRecorder(), req, hezeScheduleConfig(), 10)
 	require.NoError(t, err)
 }
 
@@ -2984,11 +2988,13 @@ func TestBroadcastBlockSchedulesFullRecoveryAfterBlobStorageFailure(t *testing.T
 	}).Times(1)
 	handler.blobStoage = blobStorage
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	blockDigest, err := handler.ethClock.ComputeForkDigest(block.Block.Slot / handler.beaconChainCfg.SlotsPerEpoch)
+	require.NoError(t, err)
 	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(nil)
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBlobSidecar(uint64(0)), gomock.Any()).Return(errors.New("sidecar unavailable"))
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), blockDigest, gossip.TopicNameBlobSidecar(uint64(0)), gomock.Any()).Return(errors.New("sidecar unavailable"))
 	handler.gossipManager = gossipManager
 
-	err := handler.broadcastBlock(t.Context(), block, BlockPublishingValidationGossip)
+	err = handler.broadcastBlock(t.Context(), block, BlockPublishingValidationGossip)
 	require.ErrorContains(t, err, "sidecar unavailable")
 	select {
 	case store := <-scheduledStore:
@@ -3023,8 +3029,10 @@ func TestBroadcastBlockSchedulesRecoveryAfterSidecarsAndForkchoiceSucceed(t *tes
 	})
 	handler.blockService = blockService
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	blockDigest, err := handler.ethClock.ComputeForkDigest(block.Block.Slot / handler.beaconChainCfg.SlotsPerEpoch)
+	require.NoError(t, err)
 	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(nil)
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBlobSidecar(uint64(0)), gomock.Any()).Return(nil)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), blockDigest, gossip.TopicNameBlobSidecar(uint64(0)), gomock.Any()).Return(nil)
 	handler.gossipManager = gossipManager
 
 	require.NoError(t, handler.broadcastBlock(t.Context(), block, BlockPublishingValidationGossip))
@@ -3283,7 +3291,7 @@ func newPublishedColumnsFixture(t *testing.T, version clparams.StateVersion) *pu
 
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
 	var allColumnsGossiped sync.Once
-	gossipManager.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, topic string, data []byte) error {
+	publish := func(ctx context.Context, topic string, data []byte) error {
 		if err := f.published.record(ctx, topic, data); err != nil {
 			return err
 		}
@@ -3291,7 +3299,13 @@ func newPublishedColumnsFixture(t *testing.T, version clparams.StateVersion) *pu
 			allColumnsGossiped.Do(func() { close(f.columnsGossiped) })
 		}
 		return nil
-	}).AnyTimes()
+	}
+	gossipManager.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(publish).AnyTimes()
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, _ common.Bytes4, topic string, data []byte) error {
+			return publish(ctx, topic, data)
+		},
+	).AnyTimes()
 	gossipManager.EXPECT().SubscribeWithExpiry(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	handler.gossipManager = gossipManager
 	blockService := network_services_mock.NewMockBlockService(ctrl)
@@ -3604,6 +3618,7 @@ func TestBroadcastBlockExactReplayCompletesMissingDataSidecars(t *testing.T) {
 			gossipManager := &failFirstSidecarGossip{MockGossip: gossip_mock.NewMockGossip(ctrl)}
 			handler := &ApiHandler{
 				beaconChainCfg: &cfg,
+				ethClock:       eth_clock.NewEthereumClock(0, common.Hash{}, &cfg),
 				blockService:   blockService,
 				blobBundles:    blobBundles,
 				gossipManager:  gossipManager,
@@ -4701,6 +4716,30 @@ func TestProduceBeaconBodyAcceptsMissingWithdrawalsBeforeCapella(t *testing.T) {
 	require.Zero(t, body.ExecutionPayload.Withdrawals.Len())
 }
 
+func TestProduceBeaconBodySkipsSyncAggregateBeforeAltair(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	_, blocks, _, _, postState, h, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	syncPool := sync_pool_mock.NewMockSyncContributionPool(ctrl)
+	syncPool.EXPECT().GetSyncAggregate(gomock.Any(), gomock.Any()).Times(0)
+	h.syncMessagePool = syncPool
+
+	payload := cltypes.NewEth1Block(clparams.Phase0Version, h.beaconChainCfg)
+	payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
+	payload.Extra = solid.NewExtraData()
+	engine := execution_client.NewMockExecutionEngine(ctrl)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), clparams.Phase0Version).Return([]byte{1}, nil)
+	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.Phase0Version).Return(payload, &engine_types.BlobsBundle{}, nil, nil, nil)
+	h.engine = engine
+
+	baseBlock := blocks[len(blocks)-1].Block
+	baseBlockRoot, err := baseBlock.HashSSZ()
+	require.NoError(t, err)
+	body, _, err := h.produceBeaconBody(t.Context(), baseBlock.Slot, baseBlockRoot, postState, baseBlock.Slot+1, common.Bytes96{0xc0}, common.Hash{})
+
+	require.NoError(t, err)
+	require.NotNil(t, body)
+}
+
 func TestSelectHigherGloasP2PBidValueUsesWei(t *testing.T) {
 	t.Run("higher bid", func(t *testing.T) {
 		localValueWei := gweiToWei(big.NewInt(2))
@@ -5092,6 +5131,15 @@ func newGloasProductionHandler(t *testing.T, fixture *gloasBidSelectionFixture, 
 	handler.beaconChainCfg.ElectraForkEpoch = forkEpoch
 	handler.beaconChainCfg.FuluForkEpoch = forkEpoch
 	handler.beaconChainCfg.GloasForkEpoch = forkEpoch
+	version := fixture.productionState.Version()
+	if version >= clparams.HezeVersion {
+		handler.beaconChainCfg.HezeForkEpoch = forkEpoch
+		parentBid := *fixture.productionState.GetLatestExecutionPayloadBid()
+		heze, err := cltypes.NewExecutionRequestsWithVersion(handler.beaconChainCfg, version).HashSSZ()
+		require.NoError(t, err)
+		parentBid.ExecutionRequestsRoot = heze
+		fixture.productionState.SetLatestExecutionPayloadBid(&parentBid)
+	}
 	handler.beaconChainCfg.InitializeForkSchedule()
 	headState, err := fixture.productionState.Copy()
 	require.NoError(t, err)
@@ -5123,7 +5171,7 @@ func newGloasProductionHandler(t *testing.T, fixture *gloasBidSelectionFixture, 
 		Times(builds)
 	handler.syncMessagePool = syncPool
 
-	payload := cltypes.NewEth1Block(clparams.GloasVersion, handler.beaconChainCfg)
+	payload := cltypes.NewEth1Block(version, handler.beaconChainCfg)
 	payload.ParentHash = fixture.externalBid.Message.ParentBlockHash
 	payload.BlockHash = common.Hash{0x66}
 	payload.PrevRandao = fixture.externalBid.Message.PrevRandao
@@ -5135,10 +5183,10 @@ func newGloasProductionHandler(t *testing.T, fixture *gloasBidSelectionFixture, 
 	payload.SlotNumber = fixture.block.Slot
 
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), clparams.GloasVersion).
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), version).
 		Return([]byte{1}, nil).
 		Times(builds)
-	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.GloasVersion).
+	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, version).
 		Return(payload, &engine_types.BlobsBundle{}, nil, localValueWei, nil).
 		Times(builds)
 	handler.engine = engine

@@ -29,6 +29,7 @@ func (b *BeaconState) CopyInto(dst *BeaconState) error {
 	defer b.mu.RUnlock()
 
 	dst.version = b.version
+	dst.targetBalances = b.targetBalances
 	dst.genesisTime = b.genesisTime
 	dst.genesisValidatorsRoot = b.genesisValidatorsRoot
 	dst.slot = b.slot
@@ -119,6 +120,13 @@ func (b *BeaconState) CopyInto(dst *BeaconState) error {
 			b.ptcWindow.Get(i).CopyTo(ptc)
 			dst.ptcWindow.Set(i, ptc)
 		}
+	}
+
+	dst.validatorPQPositions = nil
+	dst.validatorPQRemoved = false
+	if b.version.IsHezeLineage() {
+		dst.validatorPQRegistrations = b.validatorPQRegistrations.ShallowCopy()
+		dst.builderPQRegistrations = b.builderPQRegistrations.ShallowCopy()
 	}
 	// Now sync internals: copy the cached leaf hashes but mark every leaf
 	// dirty so the destination will recompute them on the next HashSSZ().

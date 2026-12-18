@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -36,6 +37,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
@@ -246,6 +248,136 @@ func TestValidateChainWithLastTxNumOfBlockAtStepBoundary(t *testing.T) {
 	root, err := extendingSd.GetCommitmentCtx().Trie().RootHash()
 	require.NoError(t, err)
 	require.Equal(t, chainPack.Headers[0].Root, common.BytesToHash(root))
+}
+
+func TestForkchoiceKeepsPurgedSiblingOffDisk(t *testing.T) {
+	ctx := t.Context()
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
+	blocks, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	head := blocks.TopBlock
+	header := head.Header()
+	header.BlobGasUsed = common.NewUint64(params.GasPerBlob)
+	copied := head.WithSeal(header)
+	header.BlobGasUsed = common.NewUint64(2 * params.GasPerBlob)
+	diskOnly := head.WithSeal(header)
+
+	status, err := m.InsertBlocks(ctx, []*types.Block{head, copied})
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		if err := rawdb.WriteBlock(tx, copied); err != nil {
+			return err
+		}
+		return rawdb.WriteBlock(tx, diskOnly)
+	}))
+	requireValid(t, m, head)
+	require.Equal(t, head.Hash(), m.ForkValidator.ExtendingForkHeadHash())
+
+	m.ExecModule.ScheduleBadBlockPurge(diskOnly.Hash(), diskOnly.NumberU64())
+	m.ExecModule.Drain()
+	require.Equal(t, head.Hash(), m.ForkValidator.ExtendingForkHeadHash(), "a disk-only sibling cannot be restored by the overlay")
+
+	m.ExecModule.ScheduleBadBlockPurge(copied.Hash(), copied.NumberU64())
+	m.ExecModule.Drain()
+	bodies, err := m.ExecModule.GetBodiesByHashes(ctx, []common.Hash{copied.Hash(), diskOnly.Hash()})
+	require.NoError(t, err)
+	require.Equal(t, []*types.RawBody{nil, nil}, bodies)
+
+	fcu, err := m.UpdateForkChoice(ctx, head.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
+	m.ExecModule.Drain()
+	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+		body, err := rawdb.ReadRawBody(tx, copied.Hash(), copied.NumberU64())
+		require.Nil(t, body, "adopting the validated head must keep its purged sibling off disk")
+		return err
+	}))
+}
+
+func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
+	engine := &execmoduletester.RejectingHeaderEngine{Engine: ethash.NewFaker()}
+	m := execmoduletester.New(t, execmoduletester.WithEngine(engine))
+	chain, err := m.GenerateChain(2, nil)
+	require.NoError(t, err)
+	parent, head := chain.Blocks[0], chain.Blocks[1]
+	_, err = m.InsertBlocks(t.Context(), chain.Blocks)
+	require.NoError(t, err)
+	engine.RejectedHash = head.Hash()
+	engine.Err = rules.ErrUnknownAncestor
+	_, err = m.ExecModule.UpdateForkChoice(t.Context(), head.Hash(), common.Hash{}, common.Hash{})
+	m.ExecModule.WaitIdle(t.Context())
+	require.ErrorIs(t, err, rules.ErrUnknownAncestor)
+
+	// Recovery must preserve a canonical head still referenced by accepted forkchoice.
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteBlock(tx, head); err != nil {
+			return err
+		}
+		rawdb.WriteForkchoiceHead(tx, head.Hash())
+		if err := rawdb.WriteCanonicalHash(tx, parent.Hash(), parent.NumberU64()); err != nil {
+			return err
+		}
+		return rawdb.WriteCanonicalHash(tx, head.Hash(), head.NumberU64())
+	}))
+	engine.Err = rules.ErrInvalidBlock
+	result := updateForkChoice(t, m, head.Hash(), common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	require.Equal(t, common.Hash{}, result.LatestValidHash, "the canonical parent has not been executed")
+	require.Contains(t, result.ValidationError, engine.Err.Error())
+	require.Equal(t, head.Hash(), canonicalHashAt(t, m, head.NumberU64()))
+	stored, err := m.ExecModule.GetBody(t.Context(), new(head.Hash()), new(head.NumberU64()))
+	require.NoError(t, err)
+	require.NotNil(t, stored, "the canonical index still references the rejected head")
+
+	parentResult := updateForkChoice(t, m, parent.Hash(), common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusSuccess, parentResult.Status)
+	_, err = m.InsertBlocks(t.Context(), []*types.Block{head})
+	require.NoError(t, err)
+	// The next catch-up batch has published the proposed head. Its parent is the
+	// last accepted checkpoint, so recovery can discard the unexecuted suffix.
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteBlock(tx, head); err != nil {
+			return err
+		}
+		if err := rawdb.WriteCanonicalHash(tx, head.Hash(), head.NumberU64()); err != nil {
+			return err
+		}
+		rawdb.WriteHeadBlockHash(tx, head.Hash())
+		return rawdb.WriteHeadHeaderHash(tx, head.Hash())
+	}))
+	result = updateForkChoice(t, m, head.Hash(), common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	require.Equal(t, parent.Hash(), result.LatestValidHash)
+	require.Equal(t, parent.Hash(), headBlockHash(t, m))
+	require.Equal(t, common.Hash{}, canonicalHashAt(t, m, head.NumberU64()))
+	stored, err = m.ExecModule.GetBody(t.Context(), new(head.Hash()), new(head.NumberU64()))
+	require.NoError(t, err)
+	require.Nil(t, stored)
+}
+
+func TestUpdateForkChoiceRetainsRejectedHeadBeyondCacheCapacity(t *testing.T) {
+	engine := &execmoduletester.RejectingHeaderEngine{Engine: ethash.NewFaker()}
+	m := execmoduletester.New(t, execmoduletester.WithEngine(engine))
+	// Only the failed header and its descendants count toward the cache limit.
+	blocks, err := m.GenerateChain(execmodule.BadHeaderCacheSize+2, nil)
+	require.NoError(t, err)
+	_, err = m.InsertBlocks(t.Context(), blocks.Blocks)
+	require.NoError(t, err)
+	failed, head := blocks.Blocks[1], blocks.TopBlock.Hash()
+	engine.RejectedHash = failed.Hash()
+
+	result := updateForkChoice(t, m, head, common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	stored, err := m.ExecModule.GetHeader(t.Context(), &head, nil)
+	require.NoError(t, err)
+	require.Nil(t, stored)
+
+	retry := updateForkChoice(t, m, head, common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, retry.Status)
+	require.NotNil(t, retry.RejectedHeaders)
+	require.Contains(t, retry.RejectedHeaders.Hashes, failed.Hash())
+	require.Equal(t, failed.ParentHash(), retry.RejectedHeaders.ParentHash)
 }
 
 func TestUpdateForkChoiceRecoversAfterRejectingSiblingHashes(t *testing.T) {
@@ -1046,26 +1178,25 @@ func TestReorgBackAndForwardIntoCanonicalChain(t *testing.T) {
 }
 
 func addTwoTxnsToPool(ctx context.Context, startingNonce uint64, t *testing.T, m *execmoduletester.ExecModuleTester, txpool txpoolproto.TxpoolServer, baseFee uint64) {
+	t.Helper()
 	tx2, err := types.SignTx(types.NewTransaction(startingNonce, common.Address{1}, uint256.NewInt(10_000), params.TxGas, uint256.NewInt(baseFee), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
 	require.NoError(t, err)
 	tx3, err := types.SignTx(types.NewTransaction(startingNonce+1, common.Address{1}, uint256.NewInt(10_000), params.TxGas, uint256.NewInt(baseFee), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
 	require.NoError(t, err)
-	rlpTxs := make([][]byte, 2)
-	for i, tx := range []types.Transaction{tx2, tx3} {
-		var buf bytes.Buffer
-		err = tx.EncodeRLP(&buf)
-		require.NoError(t, err)
-		rlpTxs[i] = buf.Bytes()
-	}
-	r, err := txpool.Add(ctx, &txpoolproto.AddRequest{
-		RlpTxs: rlpTxs,
-	})
+	addTxnsToPool(ctx, t, txpool, tx2, tx3)
+}
+
+func addTxnsToPool(ctx context.Context, t *testing.T, txpool txpoolproto.TxpoolServer, txns ...types.Transaction) {
+	t.Helper()
+	raw, err := types.MarshalTransactionsBinary(txns)
 	require.NoError(t, err)
-	require.Len(t, r.Errors, 2)
+	r, err := txpool.Add(ctx, &txpoolproto.AddRequest{RlpTxs: raw})
+	require.NoError(t, err)
+	require.Len(t, r.Errors, len(txns))
 	for _, err := range r.Errors {
 		require.Equal(t, "success", err)
 	}
-	require.Len(t, r.Imported, 2)
+	require.Len(t, r.Imported, len(txns))
 	for _, res := range r.Imported {
 		require.Equal(t, txpoolproto.ImportResult_SUCCESS, res)
 	}
@@ -1214,18 +1345,23 @@ type orderedTxnProvider struct {
 	ordered []types.Transaction
 	want    types.Transaction
 	served  chan struct{}
+	delay   time.Duration
+	fetches int
 }
 
 func (p *orderedTxnProvider) ProvideTxns(_ context.Context, opts ...txnprovider.ProvideOption) ([]types.Transaction, error) {
+	p.fetches++
+	time.Sleep(p.delay)
 	o := txnprovider.ApplyProvideOptions(opts...)
 	var out []types.Transaction
 	for _, txn := range p.ordered {
 		if len(out) == o.Amount {
 			break
 		}
-		if o.TxnIdsFilter.Contains(txn.Hash()) {
+		if o.TxnIdsFilter.Contains(txn.Hash()) || txn.GetBlobGas() > o.GasTarget.Blob {
 			continue
 		}
+		o.GasTarget.Blob -= txn.GetBlobGas()
 		out = append(out, txn)
 		o.TxnIdsFilter.Add(txn.Hash())
 		if txn == p.want {
@@ -1233,6 +1369,225 @@ func (p *orderedTxnProvider) ProvideTxns(_ context.Context, opts ...txnprovider.
 		}
 	}
 	return out, nil
+}
+
+func genesisBuildRequest(m *execmoduletester.ExecModuleTester, provider txnprovider.TxnProvider) *builder.Parameters {
+	request := &builder.Parameters{
+		ParentHash:            m.Genesis.Hash(),
+		Timestamp:             m.Genesis.Time() + 1,
+		Withdrawals:           []*types.Withdrawal{},
+		ParentBeaconBlockRoot: &common.Hash{},
+		CustomTxnProvider:     provider,
+	}
+	if m.ChainConfig.IsAmsterdam(request.Timestamp) {
+		request.SlotNumber = syntheticSlotNumber(m.Genesis)
+	}
+	return request
+}
+
+func TestAssembleBlockRetriesAfterReplacement(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	reader := storageReader(512).Bytes()
+	alloc := func(balance int64) types.GenesisAlloc {
+		return types.GenesisAlloc{
+			sender: {Balance: big.NewInt(balance)},
+			{1}:    {Code: reader},
+			{2}:    {Code: reader},
+		}
+	}
+
+	// The pool deducts only intrinsic gas and cannot predict storage reads.
+	// The first call leaves too little gas for the second call's declared
+	// limit, or too little block access list space when the queues are full.
+	for _, tc := range []struct {
+		name               string
+		genesis            *types.Genesis
+		replaceFirstInPool bool
+	}{
+		{"gas limit", &types.Genesis{Config: chain.TestChainOsakaConfig, GasLimit: 10_000_000, Alloc: alloc(common.Ether)}, false},
+		{"block access list limit", pqRegistrationGenesis(0, 1024, alloc(common.Ether)), false},
+		{"predicted balance", pqRegistrationGenesis(0, 1024, alloc(0.032*common.Ether)), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			m := execmoduletester.New(t,
+				execmoduletester.WithGenesisSpec(tc.genesis),
+				execmoduletester.WithKey(key),
+				execmoduletester.WithTxPool(),
+			)
+			signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+			sign := func(nonce uint64, to common.Address, gas, price uint64) types.Transaction {
+				return types.MustSignNewTx(key, *signer, types.NewTransaction(nonce, to, new(uint256.Int), gas, uint256.NewInt(price), nil))
+			}
+			firstCall := sign(0, common.Address{1}, 2_000_000, 3*common.GWei)
+			rejectedCall := sign(1, common.Address{2}, 9_500_000, 3*common.GWei)
+			successor := sign(2, common.Address{3}, 1_000_000, 2*common.GWei)
+			replacement := sign(1, common.Address{4}, params.TxGas, 4*common.GWei)
+
+			provider := &observingTxnProvider{TxnProvider: m.TxPool, txnCounts: make(chan int, 16)}
+			id, err := m.AssembleBlock(ctx, genesisBuildRequest(m, provider))
+			require.NoError(t, err)
+
+			submitBatch := func(txns ...types.Transaction) {
+				t.Helper()
+				addTxnsToPool(ctx, t, m.TxPoolGrpcServer, txns...)
+				waitForProvidedTxnCount(t, provider.txnCounts, len(txns))
+				waitForProvidedTxnCount(t, provider.txnCounts, 0)
+			}
+			firstInPool := firstCall
+			if tc.replaceFirstInPool {
+				submitBatch(firstCall)
+				// The block already includes the first call. The pool reserves
+				// less for its replacement, so it can offer a successor that
+				// looks unaffordable to the builder.
+				firstInPool = sign(0, common.Address{5}, params.TxGas, 4*common.GWei)
+			}
+			submitBatch(firstInPool, rejectedCall, successor)
+			submitBatch(replacement)
+
+			block, err := m.GetAssembledBlock(ctx, id)
+			require.NoError(t, err)
+			txns := block.Transactions()
+			require.Len(t, txns, 3)
+			require.Equal(t, firstCall.Hash(), txns[0].Hash())
+			require.Equal(t, replacement.Hash(), txns[1].Hash())
+			require.Equal(t, successor.Hash(), txns[2].Hash())
+			require.NoError(t, m.InsertValidateAndUfc1By1(ctx, []*types.Block{block}))
+		})
+	}
+}
+
+func TestBuildContinuesAfterFilteringFullBatch(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	other, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	genesis := &types.Genesis{
+		Config:   chain.TestChainOsakaConfig,
+		GasLimit: 10_000_000,
+		Alloc: types.GenesisAlloc{
+			crypto.PubkeyToAddress(key.PublicKey):   {Balance: big.NewInt(common.Ether)},
+			crypto.PubkeyToAddress(other.PublicKey): {Balance: big.NewInt(common.Ether)},
+		},
+	}
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(genesis),
+		execmoduletester.WithKey(key),
+		execmoduletester.WithTxPool(),
+	)
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	sign := func(sender *ecdsa.PrivateKey, nonce, gas, price uint64) types.Transaction {
+		return types.MustSignNewTx(sender, *signer, types.NewTransaction(nonce, common.Address{1}, new(uint256.Int), gas, uint256.NewInt(price), nil))
+	}
+
+	// After the highest-priced transfer, the pool skips the large transaction
+	// but offers its successor. Filtering out that successor leaves one more
+	// transfer ready in the next batch.
+	const batchSize = 50
+	transfers := []types.Transaction{sign(key, 0, params.TxGas, 6*common.GWei)}
+	for nonce := uint64(1); nonce < batchSize; nonce++ {
+		transfers = append(transfers, sign(key, nonce, params.TxGas, 2*common.GWei))
+	}
+	addTxnsToPool(t.Context(), t, m.TxPoolGrpcServer, transfers...)
+	addTxnsToPool(t.Context(), t, m.TxPoolGrpcServer,
+		sign(other, 0, genesis.GasLimit, 4*common.GWei),
+		sign(other, 1, params.TxGas, 4*common.GWei))
+
+	var interrupted atomic.Bool
+	interrupted.Store(true)
+	for _, tc := range []struct {
+		name      string
+		interrupt *atomic.Bool
+	}{
+		{"no interrupt", nil},
+		{"interrupted", &interrupted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			built, err := m.BlockBuilder.Build(t.Context(), genesisBuildRequest(m, nil), tc.interrupt)
+			require.NoError(t, err)
+			txns := built.Block.Transactions()
+			require.Len(t, txns, batchSize)
+			for i, transfer := range transfers {
+				require.Equal(t, transfer.Hash(), txns[i].Hash())
+			}
+		})
+	}
+}
+
+func TestBuildInterruptWithSlowFirstFetch(t *testing.T) {
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.TestChainOsakaConfig))
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	// A full batch would normally trigger another fetch.
+	const batchSize = 50
+	txns := make([]types.Transaction, batchSize+1)
+	for i := range txns {
+		tx := types.MustSignNewTx(m.Key, *signer, types.NewTransaction(uint64(i), common.Address{1}, new(uint256.Int), params.TxGas, m.Genesis.BaseFee(), nil))
+		tx.SetSender(accounts.InternAddress(m.Address))
+		txns[i] = tx
+	}
+
+	for _, tc := range []struct {
+		name        string
+		direct      bool
+		stopAfter   time.Duration
+		wantFetches int
+		wantTxns    int
+	}{
+		{"interrupt before fetch", true, 0, 1, batchSize},
+		{"interrupt during fetch", true, time.Millisecond, 1, batchSize},
+		{"stop early in fetch", false, time.Millisecond, 1, batchSize},
+		{"stop near end of fetch", false, 550 * time.Millisecond, 2, batchSize + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				provider := &orderedTxnProvider{ordered: txns, delay: 600 * time.Millisecond}
+				request := genesisBuildRequest(m, provider)
+				var built *types.BlockWithReceipts
+				var err error
+				if tc.direct {
+					var interrupted atomic.Bool
+					if tc.stopAfter == 0 {
+						interrupted.Store(true)
+					} else {
+						time.AfterFunc(tc.stopAfter, func() { interrupted.Store(true) })
+					}
+					built, err = m.BlockBuilder.Build(t.Context(), request, &interrupted)
+				} else {
+					payload := builder.NewBlockBuilder(t.Context(), m.BlockBuilder.Build, request, time.Minute, time.Minute)
+					synctest.Wait()
+					time.Sleep(tc.stopAfter)
+					provider.delay = 0
+					built, err = payload.Stop(t.Context())
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.wantFetches, provider.fetches)
+				require.Len(t, built.Block.Transactions(), tc.wantTxns)
+			})
+		})
+	}
+}
+
+func TestBuildInterruptGraceCoversFilteredBatches(t *testing.T) {
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
+	// Without nonce zero, both full batches are filtered out before execution.
+	provider := &orderedTxnProvider{delay: 250 * time.Millisecond}
+	for nonce := uint64(1); nonce <= 100; nonce++ {
+		tx := types.NewTransaction(nonce, common.Address{1}, new(uint256.Int), params.TxGas, m.Genesis.BaseFee(), nil)
+		tx.SetSender(accounts.InternAddress(m.Address))
+		provider.ordered = append(provider.ordered, tx)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		var interrupted atomic.Bool
+		interrupted.Store(true)
+		started := time.Now()
+		built, err := m.BlockBuilder.Build(t.Context(), genesisBuildRequest(m, provider), &interrupted)
+		require.NoError(t, err)
+		require.Empty(t, built.Block.Transactions())
+		require.Equal(t, 500*time.Millisecond, time.Since(started), "the grace period should end before a third fetch")
+	})
 }
 
 func TestBuildDoesNotWaitBetweenFullBatchesOfNonceTooHighTxns(t *testing.T) {
@@ -2029,7 +2384,7 @@ func TestAssembleBlockWithWithdrawalRequest(t *testing.T) {
 			continue
 		}
 		requestData := req[1:]
-		require.Equal(t, types.WithdrawalRequestDataLen, len(requestData))
+		require.Len(t, requestData, solid.SizeWithdrawalRequest)
 
 		gotPubkey := requestData[20:68]
 		require.Equal(t, pubkey[:], gotPubkey,
@@ -2087,7 +2442,6 @@ func TestAssembleBlockAmsterdamForkTransition(t *testing.T) {
 		t,
 		execmoduletester.WithTxPool(),
 		execmoduletester.WithChainConfig(cfg),
-		execmoduletester.WithExperimentalBAL(),
 	)
 	txpool := m.TxPoolGrpcServer
 
@@ -2718,28 +3072,16 @@ func TestAssembleBlockStateGasLimitSSTORE(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// TestAssembleBlockGasPoolSnapshotRestoreBug exercises the per-tx gas pool
-// snapshot/restore in the block assembler's commitTx path. Under EIP-8037 the
-// pool tracks execution and state gas as separate dimensions, so a restore that
-// only captures the execution dimension and seeds both on restore wrongly
-// inflates the state pool, letting a follow-up tx exceed the block's
-// state-gas limit.
-//
-// The scenario relies on a tx whose runtime state gas exceeds the remaining
-// pool. It reaches the assembler and fails ConsumeState inside
-// ApplyTransaction. The bug then surfaces if a successor tx in the same batch
-// consumes the inflated state pool that the restore wrongly handed back.
-//
-// Fresh senders (each at nonce 0) are required so a failed tx doesn't
-// nonce-block its successors within the batch.
-func TestAssembleBlockGasPoolSnapshotRestoreBug(t *testing.T) {
+// TestAssembleBlockRestoresGasBudgetsAfterRejection checks that the assembler
+// restores the execution and state gas budgets independently after a rejection.
+// Using the remaining execution gas for both could let the next transaction
+// exceed the block's state gas limit.
+func TestAssembleBlockRestoresGasBudgetsAfterRejection(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 
-	// Initcode that deploys a 100-byte runtime (100 zero bytes) via CODECOPY.
-	// Per byte deployed: 1530 state gas (CPSB) + 200 execution gas. So each
-	// CREATE consumes ~153K code-deposit state gas on top of the 183.6K runtime
-	// NEW_ACCOUNT charge — a total of ~337K state per tx.
+	// EIP-8037 charges 183,600 state gas for the new account and 1,530 per
+	// byte of runtime code. Each deployment therefore uses 336,600 state gas.
 	const runtimeLen = 100
 	initHeader := []byte{
 		0x60, byte(runtimeLen), // PUSH1 length
@@ -2754,10 +3096,8 @@ func TestAssembleBlockGasPoolSnapshotRestoreBug(t *testing.T) {
 	deployCode = append(deployCode, initHeader...)
 	deployCode = append(deployCode, make([]byte, runtimeLen)...)
 
-	// With a 1_000_000 block gas limit, two txs (~337K state each) leave
-	// the pool at ~326K; a third needs 337K total and fails ConsumeState
-	// during execution. A fourth tx then succeeds against the wrongly
-	// inflated pool, pushing the block's total state gas past gas_limit.
+	// Separate senders ensure that the next transaction reaches the gas
+	// check after a rejection. A nonce gap could mask an incorrect restore.
 	const numSenders = 4
 	keys := make([]*ecdsa.PrivateKey, numSenders)
 	addrs := make([]common.Address, numSenders)
@@ -2794,6 +3134,9 @@ func TestAssembleBlockGasPoolSnapshotRestoreBug(t *testing.T) {
 	signer := *types.LatestSignerForChainID(m.ChainConfig.ChainID)
 	baseFee := chainPack.TopBlock.BaseFee().Uint64()
 
+	// The declared gas limit must fit in the remaining state budget before
+	// execution. After two deployments, 400,000 still fits the execution
+	// budget but exceeds the remaining 326,800 state gas.
 	rlpTxs := make([][]byte, numSenders)
 	for i, k := range keys {
 		tx, err := types.SignTx(
@@ -3599,7 +3942,6 @@ func TestBALDrivenComputeAheadRemovesTouchedEmptyAccount(t *testing.T) {
 						empty:      tc.account,
 					},
 				}),
-				execmoduletester.WithExperimentalBAL(),
 				execmoduletester.WithAlwaysGenerateChangesets(false),
 				// Blocks 1 and 2 are compute-ahead candidates; block 2 touches the empty account.
 				execmoduletester.WithMaxReorgDepth(1),
@@ -3658,7 +4000,6 @@ func TestBALDrivenComputeAheadWipesStorageOfCreatedAccount(t *testing.T) {
 				target:     {Balance: big.NewInt(1), Storage: map[common.Hash]common.Hash{common.HexToHash("0x01"): common.HexToHash("0x09")}},
 			},
 		}),
-		execmoduletester.WithExperimentalBAL(),
 		execmoduletester.WithAlwaysGenerateChangesets(false),
 		// Blocks 1 and 2 are compute-ahead candidates; block 2 creates the target.
 		execmoduletester.WithMaxReorgDepth(1),
@@ -3726,7 +4067,6 @@ func runBALComputeAheadChangeset(t *testing.T, computeAhead, shadow bool) balCom
 			Config: chain.AllProtocolChanges, // Amsterdam-at-0 → every block carries a BAL
 			Alloc:  types.GenesisAlloc{senderAddr: {Balance: big.NewInt(1 * common.Ether)}},
 		}),
-		execmoduletester.WithExperimentalBAL(),
 		execmoduletester.WithAlwaysGenerateChangesets(false),
 		execmoduletester.WithMaxReorgDepth(maxReorgDepth),
 	)

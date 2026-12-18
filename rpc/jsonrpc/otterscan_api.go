@@ -111,7 +111,7 @@ func (api *OtterscanAPIImpl) GetApiLevel() uint8 {
 // TODO: dedup from eth_txs.go#GetTransactionByHash
 func (api *OtterscanAPIImpl) getTransactionByHash(ctx context.Context, tx kv.Tx, hash common.Hash) (types.Transaction, *types.Block, common.Hash, uint64, uint64, error) {
 	// https://www.quicknode.com/docs/ethereum/eth_getTransactionByHash
-	blockNum, _, ok, err := api.txnLookup(ctx, tx, hash)
+	blockNum, txNum, ok, err := api.txnLookup(ctx, tx, hash)
 	if err != nil {
 		return nil, nil, common.Hash{}, 0, 0, err
 	}
@@ -132,13 +132,13 @@ func (api *OtterscanAPIImpl) getTransactionByHash(ctx context.Context, tx kv.Tx,
 		return nil, nil, common.Hash{}, 0, 0, fmt.Errorf("block not found: %d", blockNum)
 	}
 	blockHash := block.Hash()
-	var txnIndex uint64
-	var txn types.Transaction
-	for i, transaction := range block.Transactions() {
+	transactions := block.Transactions()
+	if txnIndex, err := api.txnIndexInBlock(ctx, tx, blockNum, txNum); err == nil && txnIndex < len(transactions) && transactions[txnIndex].Hash() == hash {
+		return transactions[txnIndex], block, blockHash, blockNum, uint64(txnIndex), nil
+	}
+	for i, transaction := range transactions {
 		if transaction.Hash() == hash {
-			txn = transaction
-			txnIndex = uint64(i)
-			break
+			return transaction, block, blockHash, blockNum, uint64(i), nil
 		}
 	}
 
@@ -148,11 +148,7 @@ func (api *OtterscanAPIImpl) getTransactionByHash(ctx context.Context, tx kv.Tx,
 	// 	baseFee = block.BaseFee()
 	// }
 
-	// if no transaction was found then we return nil
-	if txn == nil {
-		return nil, nil, common.Hash{}, 0, 0, nil
-	}
-	return txn, block, blockHash, blockNum, txnIndex, nil
+	return nil, nil, common.Hash{}, 0, 0, nil
 }
 
 func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, hash common.Hash, tracer *tracers.Tracer) (*evmtypes.ExecutionResult, error) {
@@ -376,7 +372,7 @@ func delegateBlockFees(block *types.Block, chainConfig *chain.Config, receipts t
 
 // getBlock resolves and reads on the view tx exposes; the caller selects it
 // once and uses the same one for everything it derives from the block.
-func (api *OtterscanAPIImpl) getBlock(ctx context.Context, number rpc.BlockNumber, tx kv.TemporalTx) (*types.Block, error) {
+func (api *OtterscanAPIImpl) getBlock(ctx context.Context, number rpc.BlockNumber, tx kv.TemporalTx, txnHashes bool) (*types.Block, error) {
 	if number == rpc.PendingBlockNumber {
 		return api.pendingBlock(), nil
 	}
@@ -391,7 +387,7 @@ func (api *OtterscanAPIImpl) getBlock(ctx context.Context, number rpc.BlockNumbe
 	if err := api.checkBlockReceiptsAvailable(ctx, tx, n); err != nil {
 		return nil, err
 	}
-	return api.blockWithSenders(ctx, tx, hash, n)
+	return api.readBlock(ctx, tx, hash, n, txnHashes)
 }
 
 func (api *OtterscanAPIImpl) GetBlockTransactions(ctx context.Context, number rpc.BlockNumber, pageNumber uint8, pageSize uint8) (map[string]any, error) {
@@ -401,7 +397,7 @@ func (api *OtterscanAPIImpl) GetBlockTransactions(ctx context.Context, number rp
 	}
 	defer tx.Rollback()
 
-	b, err := api.getBlock(ctx, number, tx)
+	b, err := api.getBlock(ctx, number, tx, true)
 	if err != nil {
 		return nil, err
 	}

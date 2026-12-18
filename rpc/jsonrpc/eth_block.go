@@ -210,6 +210,7 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 }
 
 // GetBlockByNumber implements eth_getBlockByNumber. Returns information about a block given the block's number.
+// Per the specification, the result is null for a safe or finalized tag that cannot be resolved to a block.
 func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber, fullTx bool) (*ethapi.RPCBlock, error) {
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
@@ -238,10 +239,13 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 			return head, nil
 		}
 		if latest || number == rpc.LatestBlockNumber {
-			head, err := api.fillHeadBlock(ctx, tx, hash, blockNum, fullTx)
+			head, err := api.fillHeadBlock(ctx, hash, blockNum, fullTx)
 			if head != nil || err != nil {
 				return head, err
 			}
+		}
+		if !fullTx {
+			return api.marshalBlockTxnHashes(ctx, tx, hash, blockNum)
 		}
 		b, err = api.readBlock(ctx, tx, hash, blockNum, true)
 		if err != nil {
@@ -264,21 +268,41 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 	return response, nil
 }
 
+// marshalBlockTxnHashes is the response without full transactions for the block with this hash
+// and number, or nil when there is no such block.
+func (api *BaseAPI) marshalBlockTxnHashes(ctx context.Context, tx kv.Tx, hash common.Hash, number uint64) (*ethapi.RPCBlock, error) {
+	b, err := api.readBlockTxnHashes(ctx, tx, hash, number)
+	if err != nil {
+		return nil, err
+	}
+	if b == nil {
+		return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
+	}
+	return ethapi.RPCMarshalBlockTxnHashes(b.block, b.txnHashes, b.size), nil
+}
+
 // fillHeadBlock builds and caches the head block once for all the concurrent queries that miss it.
 // It returns nil when the block is not found or cannot be cached.
-func (api *APIImpl) fillHeadBlock(ctx context.Context, tx kv.TemporalTx, hash common.Hash, blockNum uint64, fullTx bool) (*ethapi.RPCBlock, error) {
-	v, err, _ := api.headBlockFill.Do(headBlockFillKey(hash, fullTx), func() (any, error) {
+func (api *APIImpl) fillHeadBlock(ctx context.Context, hash common.Hash, blockNum uint64, fullTx bool) (*ethapi.RPCBlock, error) {
+	return sharedFill(ctx, &api.headBlockFill, headBlockFillKey(hash, fullTx), func(ctx context.Context) (*ethapi.RPCBlock, error) {
 		if head := api.cachedHeadBlock(fullTx, hash); head != nil {
 			return head, nil
 		}
-		// Callers that share the fill must not fail because the first one was cancelled.
-		ctx := context.WithoutCancel(ctx)
-		b, err := api.readBlock(ctx, tx, hash, blockNum, true)
-		if err != nil || b == nil || (fullTx && hasFrameTxn(b)) {
-			return (*ethapi.RPCBlock)(nil), err
+		tx, err := api.beginFillTx(ctx)
+		if tx == nil || err != nil {
+			return nil, err
 		}
-		response, err := api.marshalBlock(ctx, tx, b, fullTx, true)
-		if err != nil {
+		defer tx.Rollback()
+		var response *ethapi.RPCBlock
+		if fullTx {
+			b, err := api.readBlock(ctx, tx, hash, blockNum, true)
+			if err != nil || b == nil || hasFrameTxn(b) {
+				return nil, err
+			}
+			if response, err = api.marshalBlock(ctx, tx, b, true, true); err != nil {
+				return nil, err
+			}
+		} else if response, err = api.marshalBlockTxnHashes(ctx, tx, hash, blockNum); err != nil || response == nil {
 			return nil, err
 		}
 		if err := response.PreEncode(); err != nil {
@@ -287,10 +311,6 @@ func (api *APIImpl) fillHeadBlock(ctx context.Context, tx kv.TemporalTx, hash co
 		publishHeadBlock(api.headBlockCache(fullTx), response)
 		return response, nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	return v.(*ethapi.RPCBlock), nil
 }
 
 func headBlockFillKey(hash common.Hash, fullTx bool) string {
@@ -372,9 +392,7 @@ func (api *APIImpl) GetHeaderByNumber(ctx context.Context, blockNumber rpc.Block
 
 	header, err := api.headerByNumber(ctx, blockNumber, tx)
 	if err != nil {
-		var unresolvedTag *rpc.CustomError
-		if errors.As(err, &rpc.BlockNotFoundErr{}) ||
-			(errors.As(err, &unresolvedTag) && unresolvedTag.Code == rpchelper.UnknownBlockCode) {
+		if errors.As(err, &rpc.BlockNotFoundErr{}) {
 			return nil, nil
 		}
 		return nil, err
@@ -434,6 +452,9 @@ func (api *APIImpl) GetBlockByHash(ctx context.Context, numberOrHash rpc.BlockNu
 	}
 	if head := api.cachedHeadBlock(fullTx, hash); head != nil {
 		return head, nil
+	}
+	if !fullTx {
+		return api.marshalBlockTxnHashes(ctx, tx, hash, blockNumber)
 	}
 
 	block, err := api.readBlockByHash(ctx, tx, hash, true)

@@ -68,6 +68,9 @@ type ForkChoiceStorageReader interface {
 	ProposerBoostRoot() common.Hash
 	GetStateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, error)
 	GetOwnedStateAtBlockRoot(blockRoot common.Hash, reuse *state.CachingBeaconState) (*state.CachingBeaconState, error)
+	// GetPooledStateAtBlockRoot returns a copy for a current root, else a replayed state. The caller
+	// calls release once done and keeps nothing from the state after that.
+	GetPooledStateAtBlockRoot(blockRoot common.Hash) (st *state.CachingBeaconState, release func(), err error)
 	// State-view callbacks must not call fork choice, mutate the state or keep it after returning.
 	ViewStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error
 	// ViewNextEpochState calls fn with the precomputed epoch-start state advanced from parentRoot to slot, if any.
@@ -81,7 +84,7 @@ type ForkChoiceStorageReader interface {
 	Slot() uint64
 	Time() uint64
 	Participation(epoch uint64) (*solid.ParticipationBitList, bool)
-	RandaoMixes(blockRoot common.Hash, out solid.HashListSSZ) bool
+	RandaoMix(blockRoot common.Hash, epoch uint64) (common.Hash, bool)
 	BlockRewards(root common.Hash) (*eth2.BlockRewardsCollector, bool)
 	TotalActiveBalance(root common.Hash) (uint64, bool)
 
@@ -156,15 +159,19 @@ type ForkChoiceStorageReader interface {
 	// A hit can carry an optimistic or invalidated status. A miss can mean the entry was
 	// evicted even though fork choice still tracks the payload's ancestry.
 	GetRecentExecutionPayloadStatus(executionBlockHash common.Hash) (execution_client.PayloadStatus, bool)
-	// GetExecutionPayloadGasLimit looks up a cached gas limit by execution hash. Bid gossip
-	// ignores a bid if it lacks the parent gas limit needed to check the proposer's target.
+	// GetExecutionPayloadGasLimit looks up a cached gas limit by execution hash. Used by
+	// block production; bid gossip uses GetGossipExecutionPayloadGasLimit.
 	GetExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool)
+	// GetGossipExecutionPayloadGasLimit returns the gas limit of a pre-Gloas payload imported with its
+	// block, or of a Gloas payload recorded by RecordGossipExecutionPayload after envelope gossip validation.
+	GetGossipExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool)
 }
 
 type ForkChoiceStorageWriter interface {
 	LockExecutionHead(ctx context.Context) (unlock func(), err error)
 	TryLockExecutionHead() (unlock func(), ok bool)
 	RecordExecutionHead(hash common.Hash, fcuErr error)
+	RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64)
 	BeginPayloadImport(uint64) func()
 	BeginPendingPayloadEnvelope(common.Hash) func()
 	OnAttestation(attestation *solid.Attestation, fromBlock, insert bool) error

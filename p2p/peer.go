@@ -117,6 +117,7 @@ type Peer struct {
 	wg       sync.WaitGroup
 	protoErr chan *PeerError
 	closed   chan struct{}
+	dropped  chan struct{} // closed once the Drop event is published
 	pingRecv chan struct{}
 	disc     chan *PeerError
 
@@ -237,6 +238,7 @@ func newPeer(logger log.Logger, conn *conn, protocols []Protocol, pubkey [64]byt
 		disc:           make(chan *PeerError),
 		protoErr:       make(chan *PeerError, len(protomap)+1), // protocols + pingLoop
 		closed:         make(chan struct{}),
+		dropped:        make(chan struct{}),
 		pingRecv:       make(chan struct{}, 16),
 		log:            log,
 		pubkey:         pubkey,

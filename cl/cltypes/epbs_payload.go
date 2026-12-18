@@ -27,7 +27,6 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
-	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
 	"github.com/erigontech/erigon/common/length"
@@ -340,13 +339,8 @@ type ExecutionPayloadBid struct {
 }
 
 // VersionedHashes returns blob versioned hashes in commitment order.
-// The result is non-nil even without commitments because the EL treats nil as missing input.
 func (e *ExecutionPayloadBid) VersionedHashes() []common.Hash {
-	hashes := make([]common.Hash, e.BlobKzgCommitments.Len())
-	for i := range hashes {
-		hashes[i], _ = utils.KzgCommitmentToVersionedHash(common.Bytes48(*e.BlobKzgCommitments.Get(i)))
-	}
-	return hashes
+	return VersionedHashesFromCommitments(&e.BlobKzgCommitments)
 }
 
 func (e *ExecutionPayloadBid) HashSSZ() ([32]byte, error) {
@@ -590,7 +584,7 @@ func ParseExecutionPayloadEnvelopeVersion(header string) (clparams.StateVersion,
 
 // ValidateExecutionPayloadEnvelopeVersion rejects fork schemas unsupported by this build.
 func ValidateExecutionPayloadEnvelopeVersion(version clparams.StateVersion) error {
-	if version < clparams.GloasVersion || version > clparams.HezeVersion {
+	if version < clparams.GloasVersion || version > clparams.HighestStateVersion {
 		return fmt.Errorf("unsupported execution payload envelope consensus version %d", version)
 	}
 	return nil
@@ -675,6 +669,9 @@ func validateExecutionPayloadEnvelopeCommitments(beaconCfg *clparams.BeaconChain
 	}
 	if envelope.ExecutionRequests == nil {
 		return errors.New("execution payload envelope has no execution requests")
+	}
+	if envelope.ExecutionRequests.Version() != block.Version() {
+		return fmt.Errorf("envelope execution requests version %d does not match block version %d", envelope.ExecutionRequests.Version(), block.Version())
 	}
 	requestsRoot, err := envelope.ExecutionRequests.HashSSZ()
 	if err != nil {
@@ -971,6 +968,9 @@ func ValidateGloasEnvelopeAgainstBid(beaconCfg *clparams.BeaconChainConfig, bloc
 	}
 	if envelope.ExecutionRequests == nil {
 		return errors.New("nil execution requests")
+	}
+	if want := beaconCfg.GetCurrentStateVersion(bid.Slot / beaconCfg.SlotsPerEpoch); envelope.ExecutionRequests.Version() != want {
+		return fmt.Errorf("execution requests version %d does not match bid fork version %d", envelope.ExecutionRequests.Version(), want)
 	}
 	requestsRoot, err := envelope.ExecutionRequests.HashSSZ()
 	if err != nil {

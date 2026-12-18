@@ -408,7 +408,7 @@ func (b *BeaconBody) ensureNilFields() {
 	if b.Eth1Data == nil {
 		b.Eth1Data = &Eth1Data{}
 	}
-	if b.SyncAggregate == nil {
+	if b.Version.HasSyncCommittee() && b.SyncAggregate == nil {
 		b.SyncAggregate = newSyncAggregateForConfig(b.beaconCfg)
 	}
 	if b.ProposerSlashings == nil {
@@ -536,7 +536,7 @@ func (b *BeaconBody) decodeSSZ(buf []byte, version int, strict bool) error {
 	if b.Version >= clparams.GloasVersion {
 		b.resetGloasProgressiveLists()
 	}
-	if b.Version >= clparams.HezeVersion {
+	if b.Version.IsHezeLineage() {
 		b.Eth1Data = &Eth1Data{}
 	}
 
@@ -662,7 +662,7 @@ var hezeBodyActiveFields = func() []bool {
 }()
 
 func (b *BeaconBody) activeFields() []bool {
-	if b.Version >= clparams.HezeVersion {
+	if b.Version.IsHezeLineage() {
 		return hezeBodyActiveFields
 	}
 	return gloasBodyActiveFields
@@ -702,7 +702,7 @@ func (b *BeaconBody) gloasHashSchema() ([]any, error) {
 		return nil, err
 	}
 	s := make([]any, 0, len(gloasBodyActiveFields))
-	if b.Version >= clparams.HezeVersion {
+	if b.Version.IsHezeLineage() {
 		s = append(s, b.RandaoReveal[:], b.Graffiti[:], proposerSlashings[:], attesterSlashings[:], attestations[:], voluntaryExits[:])
 	} else {
 		s = append(s, b.RandaoReveal[:], b.Eth1Data, b.Graffiti[:], proposerSlashings[:], attesterSlashings[:], attestations[:], deposits[:], voluntaryExits[:])
@@ -712,12 +712,12 @@ func (b *BeaconBody) gloasHashSchema() ([]any, error) {
 
 func (b *BeaconBody) getSchema(storage bool) []any {
 	var s []any
-	if b.Version >= clparams.HezeVersion {
+	if b.Version.IsHezeLineage() {
 		s = []any{b.RandaoReveal[:], b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.VoluntaryExits}
 	} else {
 		s = []any{b.RandaoReveal[:], b.Eth1Data, b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.Deposits, b.VoluntaryExits}
 	}
-	if b.Version >= clparams.AltairVersion {
+	if b.Version.HasSyncCommittee() {
 		s = append(s, b.SyncAggregate)
 	}
 	// [Modified in Gloas:EIP7732] ExecutionPayload removed in GLOAS
@@ -819,10 +819,24 @@ func rejectNullBodyFields(body string, fields ...requiredBodyField) error {
 	return nil
 }
 
-// MarshalJSON omits the eth1_data and deposits fields removed in Heze.
+// MarshalJSON omits fields unavailable before Bellatrix or removed in Heze.
 func (b *BeaconBody) MarshalJSON() ([]byte, error) {
+	body := *b
+	if !body.Version.HasSyncCommittee() {
+		body.SyncAggregate = nil
+	}
+	if body.Version < clparams.BellatrixVersion {
+		body.ExecutionPayload = nil
+	}
+	if body.Version < clparams.CapellaVersion {
+		body.ExecutionChanges = nil
+	}
+	if body.Version < clparams.DenebVersion {
+		body.BlobKzgCommitments = nil
+	}
+	b = &body
 	type plain BeaconBody
-	if b.Version < clparams.HezeVersion {
+	if !b.Version.IsHezeLineage() {
 		return json.Marshal((*plain)(b))
 	}
 	return json.Marshal(struct {
@@ -859,7 +873,7 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 		ParentExecutionRequests   *ExecutionRequests                  `json:"parent_execution_requests,omitempty"`
 	}
 	tmp.Eth1Data = &Eth1Data{}
-	if b.Version >= clparams.AltairVersion {
+	if b.Version.HasSyncCommittee() {
 		tmp.SyncAggregate = newSyncAggregateForConfig(b.beaconCfg)
 	}
 	tmp.ProposerSlashings = solid.NewStaticListSSZ[*ProposerSlashing](limits.proposerSlashings, 416)
@@ -891,7 +905,7 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 		tmp.ParentExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, b.Version)
 	}
 
-	isHeze := b.Version >= clparams.HezeVersion
+	isHeze := b.Version.IsHezeLineage()
 	if isHeze {
 		// A presence check, because a null value would leave a typed field unchanged.
 		var removed struct {
@@ -916,7 +930,7 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 		requiredBodyField{"attestations", tmp.Attestations == nil},
 		requiredBodyField{"deposits", !isHeze && tmp.Deposits == nil},
 		requiredBodyField{"voluntary exits", tmp.VoluntaryExits == nil},
-		requiredBodyField{"sync aggregate", b.Version >= clparams.AltairVersion && tmp.SyncAggregate == nil},
+		requiredBodyField{"sync aggregate", b.Version.HasSyncCommittee() && tmp.SyncAggregate == nil},
 		requiredBodyField{"execution payload", b.Version >= clparams.BellatrixVersion && b.Version < clparams.GloasVersion && tmp.ExecutionPayload == nil},
 		requiredBodyField{"bls to execution changes", b.Version >= clparams.CapellaVersion && tmp.ExecutionChanges == nil},
 		requiredBodyField{"blob kzg commitments", b.Version >= clparams.DenebVersion && b.Version < clparams.GloasVersion && tmp.BlobKzgCommitments == nil},
@@ -1110,6 +1124,14 @@ func GetExecutionRequestsList(beaconCfg *clparams.BeaconChainConfig, r *Executio
 			return nil
 		}
 		if r.BuilderExits != nil && !appendRequests(byte(beaconCfg.BuilderExitRequestType), r.BuilderExits) {
+			return nil
+		}
+	}
+	if r.isHeze() {
+		if r.ValidatorPQRegistrations != nil && !appendRequests(byte(beaconCfg.ValidatorPQRegistrationRequestType), r.ValidatorPQRegistrations) {
+			return nil
+		}
+		if r.BuilderPQRegistrations != nil && !appendRequests(byte(beaconCfg.BuilderPQRegistrationRequestType), r.BuilderPQRegistrations) {
 			return nil
 		}
 	}

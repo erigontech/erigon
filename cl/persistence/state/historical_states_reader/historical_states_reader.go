@@ -1064,12 +1064,7 @@ func ReadQueueSSZ[T solid.EncodableHashableSSZ](kvGetter state_accessors.GetValF
 	}
 
 	if len(compressed) != 0 {
-		zstdReader, err := base_encoding.GetZstdReader(bytes.NewReader(compressed))
-		if err != nil {
-			return err
-		}
-		sszEnc, err := io.ReadAll(zstdReader)
-		base_encoding.PutZstdReader(zstdReader)
+		sszEnc, err := base_encoding.DecompressZstd(compressed)
 		if err != nil {
 			return err
 		}
@@ -1136,12 +1131,7 @@ func readRequiredDump[T solid.EncodableHashableSSZ](kvGetter state_accessors.Get
 		}
 		firstDiffSlot = freshDumpSlot
 	} else {
-		zstdReader, err := base_encoding.GetZstdReader(bytes.NewReader(compressed))
-		if err != nil {
-			return 0, err
-		}
-		sszEnc, err := io.ReadAll(zstdReader)
-		base_encoding.PutZstdReader(zstdReader)
+		sszEnc, err := base_encoding.DecompressZstd(compressed)
 		if err != nil {
 			return 0, err
 		}
@@ -1222,12 +1212,7 @@ func readCompressedSSZ[T interface {
 		return fmt.Errorf("%w: table %s, slot %d", ErrMissingGloasData, table, slot)
 	}
 
-	zstdReader, err := base_encoding.GetZstdReader(bytes.NewReader(compressed))
-	if err != nil {
-		return err
-	}
-	sszEnc, err := io.ReadAll(zstdReader)
-	base_encoding.PutZstdReader(zstdReader)
+	sszEnc, err := base_encoding.DecompressZstd(compressed)
 	if err != nil {
 		return err
 	}

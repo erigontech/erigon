@@ -46,7 +46,7 @@ type keccakBucket struct {
 
 var (
 	keccakCacheSeed    = maphash.MakeSeed()
-	keccakCacheBuckets = new([1 << 17]keccakBucket)
+	keccakCacheBuckets = new([keccakCacheLen]keccakBucket)
 )
 
 // PrefaultKeccakCache writes every page of the cache once, so the first blocks after a start do not
@@ -54,7 +54,7 @@ var (
 // changing a bucket that is already in use.
 func PrefaultKeccakCache() { prefault(keccakCacheBuckets) }
 
-func prefault(buckets *[1 << 17]keccakBucket) {
+func prefault(buckets *[keccakCacheLen]keccakBucket) {
 	perPage := max(1, os.Getpagesize()/int(unsafe.Sizeof(keccakBucket{})))
 	for i := 0; i < len(buckets); i += perPage {
 		buckets[i].seq.CompareAndSwap(0, 0)

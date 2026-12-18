@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/core/caches"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -343,6 +344,32 @@ func (f *ForkChoiceStore) Ancestor(root common.Hash, slot uint64) ForkChoiceNode
 	return node
 }
 
+// copyDestinationsSize keeps one destination warm for the steady copy of the current state; a
+// concurrent reader copies into a new state. Each parked destination stays resident and keeps the
+// validator chunks it shared at its last copy.
+const copyDestinationsSize = 1
+
+// copyCurrentStatePooledLocked is copyCurrentStateLocked into a destination from
+// copyDestinations. It takes one only for a current root, which the replay path does not use.
+func (f *ForkChoiceStore) copyCurrentStatePooledLocked(blockRoot common.Hash) (*state.CachingBeaconState, bool, error) {
+	if f.forkGraph.CurrentStateLocked(blockRoot) == nil {
+		return nil, false, nil
+	}
+	var reuse *state.CachingBeaconState
+	select {
+	case reuse = <-f.copyDestinations:
+	default:
+	}
+	return f.copyCurrentStateLocked(blockRoot, reuse)
+}
+
+func (f *ForkChoiceStore) putCopyDestination(s *state.CachingBeaconState) {
+	select {
+	case f.copyDestinations <- s:
+	default:
+	}
+}
+
 // getCheckpointState computes and caches checkpoint states.
 func (f *ForkChoiceStore) getCheckpointState(checkpoint solid.Checkpoint) (*checkpointState, error) {
 	if cached, ok := f.checkpointStates.Load(checkpoint); ok {
@@ -363,7 +390,7 @@ func (f *ForkChoiceStore) getCheckpointState(checkpoint solid.Checkpoint) (*chec
 				cached = cs.(*checkpointState)
 				return
 			}
-			baseState, current, err = f.copyCurrentStateLocked(checkpoint.Root, nil)
+			baseState, current, err = f.copyCurrentStatePooledLocked(checkpoint.Root)
 		}()
 		if cached != nil || err != nil {
 			return cached, err
@@ -371,6 +398,7 @@ func (f *ForkChoiceStore) getCheckpointState(checkpoint solid.Checkpoint) (*chec
 		if !current {
 			return f.replayCheckpointStateOnce(checkpoint)
 		}
+		defer f.putCopyDestination(baseState)
 		return f.buildCheckpointState(checkpoint, baseState)
 	})
 }
@@ -382,11 +410,12 @@ func (f *ForkChoiceStore) getCheckpointStateLocked(checkpoint solid.Checkpoint) 
 	if f.forkGraph == nil {
 		return nil, errors.New("getCheckpointState: forkGraph not initialized")
 	}
-	baseState, current, err := f.copyCurrentStateLocked(checkpoint.Root, nil)
+	baseState, current, err := f.copyCurrentStatePooledLocked(checkpoint.Root)
 	if err != nil {
 		return nil, err
 	}
 	if current {
+		defer f.putCopyDestination(baseState)
 		return f.buildCheckpointState(checkpoint, baseState)
 	}
 	return f.replayCheckpointStateOnce(checkpoint)
@@ -428,10 +457,18 @@ func (f *ForkChoiceStore) buildCheckpointState(checkpoint solid.Checkpoint, base
 			return nil, err
 		}
 	}
+	epoch := state.Epoch(baseState.BeaconState)
+	var shuffledSet []uint32
+	if f.beaconCfg.MinSeedLookahead == 1 && f.beaconCfg.MaxSeedLookahead >= 1 {
+		dependentSlot := computeShufflingDependentSlot(epoch, f.beaconCfg.MinSeedLookahead, f.beaconCfg.SlotsPerEpoch)
+		if root, err := baseState.GetBlockRootAtSlot(dependentSlot); err == nil {
+			shuffledSet, _ = caches.ShuffledIndiciesCacheGlobal.Get(epoch, root)
+		}
+	}
 	mixes := baseState.RandaoMixes()
 	f.publicKeysRegistry.AddState(checkpoint, baseState)
 	checkpointState := newCheckpointState(f.beaconCfg, f.publicKeysRegistry, baseState.ValidatorSet(),
-		mixes, baseState.GenesisValidatorsRoot(), baseState.Fork(), getUnslashedActiveBalance(baseState), state.Epoch(baseState.BeaconState), checkpoint)
+		mixes, baseState.GenesisValidatorsRoot(), baseState.Fork(), getUnslashedActiveBalance(baseState), epoch, checkpoint, shuffledSet)
 	if f.belowFinalized(checkpoint) {
 		return checkpointState, nil
 	}

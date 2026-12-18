@@ -53,6 +53,9 @@ import (
 
 var mxFlushTook = metrics.GetOrCreateSummary("domain_flush_took")
 
+// ErrRemoteDB is returned for a transaction of a remote database, which cannot hold uncommitted domain writes.
+var ErrRemoteDB = errors.New("not available without a local datadir: start rpcdaemon with --datadir")
+
 // KvList sort.Interface to sort write list by keys
 type KvList struct {
 	Keys []string
@@ -238,6 +241,9 @@ type SharedDomains struct {
 	// Used when the commitment calculator goroutine owns the Updates buffer
 	// and feeds touches via TouchPlainKeyDirect from the fan-out channel.
 	disableInlineTouchKey bool
+	// wipedStorage maps an address whose storage DomainDelPrefix wiped in memory to the txNum of its last wipe;
+	// nil unless EnableInMemStorageWipes was called.
+	wipedStorage map[string]uint64
 	// discardCommitment mirrors ExecuteBlockCfg.discardCommitment (exec-only mode):
 	// the single source of truth is the cfg, threaded here via SetDiscardCommitment
 	// at exec start, so IsUnfrozenStepEdge does not read dbg.DiscardCommitment()
@@ -367,6 +373,9 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 		sd.mem = o.mem
 	} else {
 		sd.mem = tx.Debug().NewMemBatch(&sd.metrics)
+		if sd.mem == nil {
+			return nil, ErrRemoteDB
+		}
 	}
 	// Fetch the aggregator-scope branch cache (lives on the commitment
 	// Domain, shared across all SharedDomains derived from this
@@ -456,6 +465,9 @@ func (sd *SharedDomains) Merge(ctx context.Context, sdTxNum uint64, other *Share
 		return fmt.Errorf("can't merge backwards: txnum: %d > %d", sdTxNum, otherTxNum)
 	}
 
+	if sd.wipedStorage != nil || other.wipedStorage != nil {
+		return errWipedStorage
+	}
 	if err := sd.mem.Merge(other.mem); err != nil {
 		return err
 	}
@@ -855,6 +867,9 @@ func (sd *SharedDomains) DiffsetHashes(tx kv.Tx, blockNumber uint64) ([]common.H
 
 // Unwind drops [txNumUnwindTo, ∞)
 func (sd *SharedDomains) Unwind(txNumUnwindTo uint64, changeset *[kv.DomainLen][]kv.DomainEntryDiff) {
+	if sd.wipedStorage != nil {
+		panic("assert: SharedDomains.Unwind with in-memory storage wipes enabled")
+	}
 	sd.mem.Unwind(txNumUnwindTo, changeset)
 	sd.unwindCollectedTouches(changeset)
 	if !sd.localCacheUnwind {
@@ -1096,6 +1111,14 @@ func (sd *SharedDomains) SetDiscardCommitment(v bool) {
 }
 
 func (sd *SharedDomains) IteratePrefix(domain kv.Domain, prefix []byte, roTx kv.Tx, it func(k []byte, v []byte) (cont bool, err error)) error {
+	if domain == kv.StorageDomain && len(sd.wipedStorage) > 0 {
+		if len(prefix) < length.Addr {
+			return errors.New("IteratePrefix: a prefix shorter than an address can cover storage wiped in memory")
+		}
+		if sd.StorageWiped(prefix) {
+			roTx = nil
+		}
+	}
 	return sd.mem.IteratePrefix(domain, prefix, roTx, it)
 }
 
@@ -1146,6 +1169,9 @@ func (sd *SharedDomains) Flush(ctx context.Context, tx kv.RwTx) error {
 }
 
 func (sd *SharedDomains) flushMem(ctx context.Context, tx kv.RwTx, opts ...kv.FlushOption) error {
+	if len(sd.wipedStorage) > 0 {
+		return errWipedStorage
+	}
 	defer sd.visibleEnds.reset()
 	if sd.sdCtx.HasPendingUpdate() {
 		if ttx, ok := tx.(kv.TemporalTx); ok {
@@ -1376,6 +1402,9 @@ func (sd *SharedDomains) latestFromMem(domain kv.Domain, key []byte) (v []byte, 
 	v, step, ok = sd.mem.GetLatest(domain, key)
 	if ok {
 		return v, step, maxStep, true
+	}
+	if domain == kv.StorageDomain && sd.StorageWiped(key) {
+		return nil, kv.Step(sd.wipedStorage[common.ToStringZeroCopy(key[:length.Addr])] / sd.StepSize()), maxStep, true
 	}
 	maxStep = min(maxStep, step)
 
@@ -1705,6 +1734,12 @@ func (sd *SharedDomains) codeForSegment(tx kv.TemporalTx, view cache.ReadView, a
 	return v, true, nil
 }
 
+// CodeHashForAddr resolves the latest code hash for addr, reading through
+// the shared domains' cache view.
+func (sd *SharedDomains) CodeHashForAddr(tx kv.TemporalTx, addr []byte, txNum uint64) []byte {
+	return sd.codeHashForAddr(tx, sd.cacheReader(), addr, txNum)
+}
+
 // codeHashForAddr returns the Ethereum codeHash for an account, or nil if the
 // account cannot be resolved or has no code. Reads the account through this
 // SD's normal layered lookup chain so the AccountsDomain cache absorbs the
@@ -1718,12 +1753,6 @@ func (sd *SharedDomains) codeForSegment(tx kv.TemporalTx, view cache.ReadView, a
 // committed account frontier that established the absence of code. The value
 // is passed in by the caller rather than read from sd.txNum, which the parallel
 // execution loop advances concurrently.
-// CodeHashForAddr resolves the code hash for addr as of txNum, reading through
-// the shared domains' cache view.
-func (sd *SharedDomains) CodeHashForAddr(tx kv.TemporalTx, addr []byte, txNum uint64) []byte {
-	return sd.codeHashForAddr(tx, sd.cacheReader(), addr, txNum)
-}
-
 func (sd *SharedDomains) codeHashForAddr(tx kv.TemporalTx, view cache.ReadView, addr []byte, txNum uint64) []byte {
 	if len(addr) == 0 {
 		return nil
@@ -1950,6 +1979,15 @@ func (sd *SharedDomains) resolvePrevVal(domain kv.Domain, roTx kv.TemporalTx, k 
 //   - user can append k2 into k1, then underlying methods will not preform append
 //   - if `val == nil` it will call DomainDel
 func (sd *SharedDomains) DomainDel(domain kv.Domain, tx kv.TemporalTx, k []byte, txNum uint64, prevVal []byte) error {
+	return sd.domainDel(domain, tx, k, txNum, prevVal, true)
+}
+
+// DeleteAccountNoCascade deletes an account without removing its storage and code: the caller removes them.
+func (sd *SharedDomains) DeleteAccountNoCascade(tx kv.TemporalTx, k []byte, txNum uint64, prevVal []byte) error {
+	return sd.domainDel(kv.AccountsDomain, tx, k, txNum, prevVal, false)
+}
+
+func (sd *SharedDomains) domainDel(domain kv.Domain, tx kv.TemporalTx, k []byte, txNum uint64, prevVal []byte, cascade bool) error {
 	ks := string(k)
 	if !sd.disableInlineTouchKey {
 		sd.sdCtx.TouchKey(domain, ks, nil)
@@ -1966,7 +2004,7 @@ func (sd *SharedDomains) DomainDel(domain kv.Domain, tx kv.TemporalTx, k []byte,
 	// Deleting an account cascades to its storage and code — run before the
 	// absent-key skip so leftover storage/code is still wiped even if the
 	// account itself is already gone.
-	if domain == kv.AccountsDomain {
+	if cascade && domain == kv.AccountsDomain {
 		if err := sd.DomainDelPrefix(kv.StorageDomain, tx, k, txNum); err != nil {
 			return err
 		}
@@ -1989,9 +2027,50 @@ func (sd *SharedDomains) DomainDel(domain kv.Domain, tx kv.TemporalTx, k []byte,
 	return sd.mem.DomainDel(domain, ks, txNum, prevVal)
 }
 
+// EnableInMemStorageWipes makes a storage removal cost the slots written in memory, not all stored slots: latest reads of
+// the account then see only the slots written in memory since, and commitment drops its storage subtree. As-of reads do
+// not check the wipe. Such SharedDomains cannot be flushed, merged or unwound, so this is only for state that is thrown
+// away, and it needs commitment that collects updates.
+func (sd *SharedDomains) EnableInMemStorageWipes() error {
+	if sd.sdCtx.GetUpdates().Mode() != commitment.ModeCollect {
+		return errors.New("EnableInMemStorageWipes: commitment does not drop storage subtrees")
+	}
+	if sd.cacheUnwind.pending {
+		return errors.New("EnableInMemStorageWipes: state has a pending unwind")
+	}
+	if sd.wipedStorage == nil {
+		sd.wipedStorage = map[string]uint64{}
+	}
+	return nil
+}
+
+// StorageWiped reports whether storage key k belongs to an account whose storage is wiped in memory: a latest read of k
+// that misses memory must not fall through to the stored state.
+func (sd *SharedDomains) StorageWiped(k []byte) bool {
+	if len(sd.wipedStorage) == 0 || len(k) < length.Addr {
+		return false
+	}
+	_, wiped := sd.wipedStorage[common.ToStringZeroCopy(k[:length.Addr])]
+	return wiped
+}
+
+var errWipedStorage = errors.New("SharedDomains: storage wiped in memory cannot be persisted")
+
+// DeleteStorageSubtree makes the next commitment drop the storage subtree of address.
+func (sd *SharedDomains) DeleteStorageSubtree(address []byte) {
+	sd.sdCtx.GetUpdates().TouchPlainKey(string(address), nil, func(c *commitment.KeyUpdate, _ []byte) { c.Update.DeleteStorageSubtree = true })
+}
+
 func (sd *SharedDomains) DomainDelPrefix(domain kv.Domain, roTx kv.TemporalTx, prefix []byte, txNum uint64) error {
 	if domain != kv.StorageDomain {
 		return errors.New("DomainDelPrefix: not supported")
+	}
+	if sd.wipedStorage != nil {
+		if len(prefix) != length.Addr {
+			return fmt.Errorf("DomainDelPrefix: a storage wipe needs an address, got %d bytes", len(prefix))
+		}
+		sd.wipedStorage[string(prefix)] = txNum
+		sd.DeleteStorageSubtree(prefix)
 	}
 
 	type tuple struct {

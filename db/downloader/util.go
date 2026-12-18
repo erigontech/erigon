@@ -83,7 +83,6 @@ func seedableSegmentFiles(dir string, chainName string, skipSeedableCheck bool) 
 	res := make([]string, 0, len(files))
 	for _, fPath := range files {
 		_, name := filepath.Split(fPath)
-		// A bit hacky but whatever... basically caplin is incompatible with enums.
 		if strings.HasSuffix(filepath.ToSlash(fPath), path.Join(datadir.SnapCaplinDir, name)) {
 			res = append(res, path.Join(datadir.SnapCaplinDir, name))
 			continue
@@ -179,34 +178,41 @@ func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 		return false, nil
 	}
 
-	fPath := filepath.Join(root, fName)
-
-	if !hybrid {
-		info := &metainfo.Info{PieceLength: downloadercfg.DefaultPieceSize}
-		if err = info.BuildFromFilePath(fPath); err != nil {
-			return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
-		}
-		info.Name = fName
-		return torrentFiles.CreateWithMetaInfo(info, nil)
-	}
-
-	fi, err := os.Stat(fPath)
-	if err != nil {
-		return false, err
-	}
-	info := &metainfo.Info{PieceLength: downloadercfg.DefaultPieceSize, Name: fName, Length: fi.Size()}
-	pieceLayers, err := info.GenerateHybrid(func(metainfo.FileInfo) (io.ReadCloser, error) {
-		return os.Open(fPath)
-	})
+	mi, err := newMetaInfoFromFile(filepath.Join(root, fName), fName, hybrid, downloadercfg.PieceSize)
 	if err != nil {
 		return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
 	}
-	mi, err := CreateMetaInfo(info, nil)
+	return torrentFiles.Create(fName, mi)
+}
+
+func newMetaInfoFromFile(fPath, name string, hybrid bool, pieceLength int64) (*metainfo.MetaInfo, error) {
+	fi, err := os.Stat(fPath)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	mi.PieceLayers = pieceLayers
-	return torrentFiles.CreateWithMetaInfo(info, mi)
+	info := metainfo.Info{Name: name, Length: fi.Size(), PieceLength: pieceLength}
+	open := func(metainfo.FileInfo) (io.ReadCloser, error) { return os.Open(fPath) }
+	var pieceLayers map[string]string
+	if hybrid {
+		pieceLayers, err = info.GenerateHybrid(open)
+	} else {
+		err = info.GeneratePieces(open)
+	}
+	if err != nil {
+		return nil, err
+	}
+	infoBytes, err := bencode.Marshal(&info)
+	if err != nil {
+		return nil, err
+	}
+	return &metainfo.MetaInfo{
+		CreationDate: time.Now().Unix(),
+		// TODO: Differentiate direct web source vs generated locally.
+		CreatedBy:    "erigon",
+		InfoBytes:    infoBytes,
+		AnnounceList: Trackers,
+		PieceLayers:  pieceLayers,
+	}, nil
 }
 
 // BuildTorrentFilesIfNeed - create .torrent files from .seg files (big IO) - if .seg files were added manually
@@ -260,25 +266,6 @@ Loop:
 		return int(createdAmount.Load()), err
 	}
 	return int(createdAmount.Load()), nil
-}
-
-func CreateMetaInfo(info *metainfo.Info, mi *metainfo.MetaInfo) (*metainfo.MetaInfo, error) {
-	if mi == nil {
-		infoBytes, err := bencode.Marshal(info)
-		if err != nil {
-			return nil, err
-		}
-		mi = &metainfo.MetaInfo{
-			CreationDate: time.Now().Unix(),
-			// TODO: Differentiate direct web source vs generated locally.
-			CreatedBy:    "erigon",
-			InfoBytes:    infoBytes,
-			AnnounceList: Trackers,
-		}
-	} else {
-		mi.AnnounceList = Trackers
-	}
-	return mi, nil
 }
 
 func AllTorrentPaths(dirs datadir.Dirs) ([]string, error) {
