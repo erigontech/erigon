@@ -116,25 +116,24 @@ func TestEngineRejectsMissingRequiredObjects(t *testing.T) {
 func TestNewPayloadRequiredFields(t *testing.T) {
 	t.Parallel()
 
+	withdrawals := types.Withdrawals{{Index: 0, Validator: 1, Address: common.Address{1}, Amount: 1}}
 	for _, tc := range []struct {
-		method string
-		cfg    *chain.Config
+		method      string
+		cfg         *chain.Config
+		withdrawals types.Withdrawals
 	}{
-		{"engine_newPayloadV1", preShanghaiChainConfig()},
-		{"engine_newPayloadV2", preShanghaiChainConfig()},
-		{"engine_newPayloadV2", preCancunChainConfig()},
-		{"engine_newPayloadV3", prePragueChainConfig()},
-		{"engine_newPayloadV4", preAmsterdamChainConfig()},
-		{"engine_newPayloadV5", allForksChainConfig()},
+		{"engine_newPayloadV1", preShanghaiChainConfig(), nil},
+		{"engine_newPayloadV2", preShanghaiChainConfig(), nil},
+		{"engine_newPayloadV2", preCancunChainConfig(), types.Withdrawals{}},
+		{"engine_newPayloadV2", preCancunChainConfig(), withdrawals},
+		{"engine_newPayloadV3", prePragueChainConfig(), withdrawals},
+		{"engine_newPayloadV4", preAmsterdamChainConfig(), withdrawals},
+		{"engine_newPayloadV5", allForksChainConfig(), withdrawals},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
 			header := makeParentHeader(1)
-			var withdrawals types.Withdrawals
 			var bal *types.BlockAccessListSidecar
 			args := []any{nil}
-			if tc.cfg.IsShanghai(header.Time) {
-				withdrawals = types.Withdrawals{{Index: 0, Validator: 1, Address: common.Address{1}, Amount: 1}}
-			}
 			if tc.cfg.IsCancun(header.Time) {
 				header.BlobGasUsed = new(uint64)
 				header.ExcessBlobGas = new(uint64)
@@ -152,7 +151,7 @@ func TestNewPayloadRequiredFields(t *testing.T) {
 				require.NoError(t, err)
 				header.BlockAccessListHash = &hash
 			}
-			block := types.NewBlock(header, nil, nil, nil, withdrawals, bal)
+			block := types.NewBlock(header, nil, nil, nil, tc.withdrawals, bal)
 			payload, err := engine_types.ExecutionPayloadFromBlock(block)
 			require.NoError(t, err)
 			srv := newBlobValidationTestServer(t, tc.cfg, &stubExecutionModule{
@@ -169,27 +168,29 @@ func TestNewPayloadRequiredFields(t *testing.T) {
 			require.NoError(t, client.CallContext(t.Context(), &status, tc.method, args...))
 			require.Equal(t, engine_types.ValidStatus, status.Status)
 
-			requireInvalidParams := func(t *testing.T) {
-				var result engine_types.PayloadStatus
-				err := client.CallContext(t.Context(), &result, tc.method, args...)
-				var rpcErr rpc.Error
-				require.ErrorAs(t, err, &rpcErr, "payload status %s", result.Status)
-				require.Equal(t, -32602, rpcErr.ErrorCode())
-			}
 			checkFields := func(prefix string, object map[string]any) {
 				for key, value := range object {
 					if value == nil {
 						continue
 					}
+					name := prefix + key
+					requireInvalidParams := func(t *testing.T) {
+						var result engine_types.PayloadStatus
+						err := client.CallContext(t.Context(), &result, tc.method, args...)
+						var rpcErr rpc.Error
+						require.ErrorAs(t, err, &rpcErr, "payload status %s", result.Status)
+						require.Equal(t, -32602, rpcErr.ErrorCode())
+						require.ErrorContains(t, err, name)
+					}
 					delete(object, key)
-					t.Run(prefix+key+"/missing", requireInvalidParams)
+					t.Run(name+"/missing", requireInvalidParams)
 					object[key] = nil
-					t.Run(prefix+key+"/null", requireInvalidParams)
+					t.Run(name+"/null", requireInvalidParams)
 					object[key] = value
 				}
 			}
 			checkFields("", fields)
-			if withdrawals != nil {
+			if len(tc.withdrawals) > 0 {
 				checkFields("withdrawals[0].", fields["withdrawals"].([]any)[0].(map[string]any))
 			}
 		})
