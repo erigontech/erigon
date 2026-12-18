@@ -720,3 +720,29 @@ func TestVoluntaryExit(t *testing.T) {
 	//t.Skip("issue #14997")
 	suite.Run(t, new(voluntaryExitTestSuite))
 }
+
+func (t *voluntaryExitTestSuite) TestSecondExitOfAValidatorInOneBatchIsIgnored() {
+	const validatorIndex = uint64(10)
+	verifier := NewBatchSignatureVerifier(t.T().Context(), nil)
+	service, _ := t.exitAtEpochs(100, 100, 0, 0, math.MaxUint64)
+	service.batchSignatureVerifier = verifier
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	exitAt := func(epoch uint64) *SignedVoluntaryExitForGossip {
+		return &SignedVoluntaryExitForGossip{
+			SignedVoluntaryExit: &cltypes.SignedVoluntaryExit{
+				VoluntaryExit: &cltypes.VoluntaryExit{Epoch: epoch, ValidatorIndex: validatorIndex},
+			},
+		}
+	}
+	first, second := exitAt(1), exitAt(2)
+
+	errs := processInOneBatch(t.T(), verifier, verifier.voluntaryExitVerify,
+		func() error { return service.ProcessMessage(context.Background(), nil, first) },
+		func() error { return service.ProcessMessage(context.Background(), nil, second) },
+	)
+	t.Require().NoError(errs[0])
+	t.Require().ErrorIs(errs[1], ErrIgnore, "a second exit of the validator must not be accepted")
+	exit, ok := t.operationsPool.VoluntaryExitsPool.Get(validatorIndex)
+	t.Require().True(ok)
+	t.Require().Equal(first.SignedVoluntaryExit, exit)
+}
