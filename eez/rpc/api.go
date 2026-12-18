@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/eez/announce"
+	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/compose"
 	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/deriver"
@@ -50,6 +51,8 @@ var (
 	ErrNoFollower = errors.New("no EEZ follower runs in this node")
 	// ErrNoSequencer reports a node that runs no sequencer.
 	ErrNoSequencer = errors.New("no EEZ sequencer runs in this node")
+	// ErrNoAttester reports a process that runs no attester.
+	ErrNoAttester = errors.New("no EEZ attester runs in this process")
 	// ErrNoComposer reports a node that runs no composer.
 	ErrNoComposer = errors.New("no EEZ composer runs in this node")
 	// ErrNoWitnesses reports a node that serves no witnesses: one without a
@@ -90,6 +93,7 @@ type API struct {
 	events        atomic.Pointer[Events]
 	composer      atomic.Pointer[composerSource]
 	settlement    atomic.Pointer[composer.Settlement]
+	attester      atomic.Pointer[attester.Service]
 }
 
 type composerSource struct {
@@ -124,6 +128,9 @@ func (a *API) AttachComposer(c *composer.Composer, link *compose.Client) {
 // AttachSettlement makes eez_sequencerStatus report the batches s posts.
 func (a *API) AttachSettlement(s *composer.Settlement) { a.settlement.Store(s) }
 
+// AttachAttester makes the API report on s.
+func (a *API) AttachAttester(s *attester.Service) { a.attester.Store(s) }
+
 // served declares the methods of the namespace; the setters above stay off
 // the wire.
 type served interface {
@@ -131,6 +138,7 @@ type served interface {
 	Settlement(context.Context, hexutil.Uint64) (*Settlement, error)
 	SequencerStatus(context.Context) (*SequencerStatus, error)
 	ComposerStatus(context.Context) (*ComposerStatus, error)
+	AttesterStatus(context.Context) (*AttesterStatus, error)
 	ExecutionWitnessByNumber(context.Context, hexutil.Uint64) (json.RawMessage, error)
 	GetUnsafeBlockAnnouncement(context.Context, hexutil.Uint64) (*hexutil.Bytes, error)
 	DecodeBatch(context.Context, hexutil.Bytes) (*Batch, error)
@@ -473,4 +481,59 @@ func (a *API) Events(ctx context.Context, options *EventsOptions) (*erigonrpc.Su
 		return nil, ErrNoEvents
 	}
 	return e.subscribe(ctx, options)
+}
+
+// AttesterSessions counts an attester's sessions.
+type AttesterSessions struct {
+	// Bound are bound to a stream, Retained kept for Resume.
+	Bound    hexutil.Uint64 `json:"bound"`
+	Retained hexutil.Uint64 `json:"retained"`
+}
+
+// AttestedWindow is the latest window an attester found valid.
+type AttestedWindow struct {
+	From hexutil.Uint64 `json:"from"`
+	To   hexutil.Uint64 `json:"to"`
+	// Hash is its public-inputs hash.
+	Hash   common.Hash    `json:"hash"`
+	Signed bool           `json:"signed"`
+	AgeMs  hexutil.Uint64 `json:"ageMs"`
+}
+
+// AttesterStatus is the result of eez_attesterStatus. Attester is null in
+// shadow mode, LastWindow before the first.
+type AttesterStatus struct {
+	RollupID         hexutil.Uint64            `json:"rollupId"`
+	ProofSystem      common.Address            `json:"proofSystem"`
+	Attester         *common.Address           `json:"attester"`
+	Shadow           bool                      `json:"shadow"`
+	Sessions         AttesterSessions          `json:"sessions"`
+	BlocksValidated  hexutil.Uint64            `json:"blocksValidated"`
+	WindowsValidated hexutil.Uint64            `json:"windowsValidated"`
+	WindowsSigned    hexutil.Uint64            `json:"windowsSigned"`
+	LastWindow       *AttestedWindow           `json:"lastWindow"`
+	Rejections       map[string]hexutil.Uint64 `json:"rejections"`
+}
+
+// AttesterStatus is eez_attesterStatus: the attester's profile and what it
+// validated, signed and rejected since it started.
+func (a *API) AttesterStatus(context.Context) (*AttesterStatus, error) {
+	s := a.attester.Load()
+	if s == nil {
+		return nil, ErrNoAttester
+	}
+	st := s.Status()
+	out := &AttesterStatus{
+		RollupID: hexutil.Uint64(st.RollupID), ProofSystem: st.ProofSystem, Attester: st.Attester, Shadow: st.Attester == nil,
+		Sessions:        AttesterSessions{Bound: hexutil.Uint64(st.Bound), Retained: hexutil.Uint64(st.Retained)},
+		BlocksValidated: hexutil.Uint64(st.BlocksValidated), WindowsValidated: hexutil.Uint64(st.WindowsValidated), WindowsSigned: hexutil.Uint64(st.WindowsSigned),
+		Rejections: make(map[string]hexutil.Uint64, len(st.Rejections)),
+	}
+	if w := st.Last; w != nil {
+		out.LastWindow = &AttestedWindow{From: hexutil.Uint64(w.From), To: hexutil.Uint64(w.To), Hash: w.Hash, Signed: w.Signed, AgeMs: ageMs(w.At, time.Now())}
+	}
+	for code, n := range st.Rejections {
+		out.Rejections[code.String()] = hexutil.Uint64(n)
+	}
+	return out, nil
 }

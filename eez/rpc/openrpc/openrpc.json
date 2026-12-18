@@ -3,7 +3,7 @@
   "info": {
     "title": "EEZ node operations interface",
     "version": "0.1.0",
-    "description": "The eez namespace: status and structured events of the EEZ roles a node runs (follower, sequencer, composer, prover client, attester and the cross-chain fronts) and the follower's and sequencer's queries. Every role process serves its own. Methods and fields marked x-planned are not served yet. README.md gives the event stream's semantics, metrics.md the metrics."
+    "description": "The eez namespace: status and structured events of the EEZ roles a node runs (follower, sequencer, composer, prover client, attester and the cross-chain fronts) and the follower's and sequencer's queries. Every role process serves its own. README.md gives the event stream's semantics, metrics.md the metrics."
   },
   "methods": [
     {
@@ -170,6 +170,24 @@
         {
           "code": -32000,
           "message": "no EEZ composer runs in this node"
+        }
+      ]
+    },
+    {
+      "name": "eez_attesterStatus",
+      "summary": "The attester's profile and what it validated, signed and rejected since it started.",
+      "description": "Served by the attester process with --rpc.",
+      "params": [],
+      "result": {
+        "name": "status",
+        "schema": {
+          "$ref": "#/components/schemas/AttesterStatus"
+        }
+      },
+      "errors": [
+        {
+          "code": -32000,
+          "message": "no EEZ attester runs in this process"
         }
       ]
     },
@@ -1208,6 +1226,163 @@
           "lastSyncSlot"
         ]
       },
+      "AttesterStatus": {
+        "type": "object",
+        "description": "Result of eez_attesterStatus.",
+        "properties": {
+          "rollupId": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "proofSystem": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Address"
+              }
+            ],
+            "description": "Proof system the attestations are for."
+          },
+          "attester": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Address"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Address of the attester key; null in shadow mode."
+          },
+          "shadow": {
+            "type": "boolean",
+            "description": "Whether windows are validated and logged without being signed."
+          },
+          "sessions": {
+            "type": "object",
+            "description": "Sessions held.",
+            "properties": {
+              "bound": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/Quantity"
+                  }
+                ],
+                "description": "Bound to a stream."
+              },
+              "retained": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/Quantity"
+                  }
+                ],
+                "description": "Kept for Resume after their stream ended."
+              }
+            },
+            "required": [
+              "bound",
+              "retained"
+            ]
+          },
+          "blocksValidated": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Blocks validated since start."
+          },
+          "windowsValidated": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Windows valid in shadow mode since start."
+          },
+          "windowsSigned": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              }
+            ],
+            "description": "Windows signed since start."
+          },
+          "lastWindow": {
+            "oneOf": [
+              {
+                "type": "object",
+                "description": "The latest valid window.",
+                "properties": {
+                  "from": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/Quantity"
+                      }
+                    ],
+                    "description": "First L2 block."
+                  },
+                  "to": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/Quantity"
+                      }
+                    ],
+                    "description": "Last L2 block."
+                  },
+                  "hash": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/Hash"
+                      }
+                    ],
+                    "description": "Public-inputs hash."
+                  },
+                  "signed": {
+                    "type": "boolean"
+                  },
+                  "ageMs": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/Quantity"
+                      }
+                    ],
+                    "description": "Time since, milliseconds."
+                  }
+                },
+                "required": [
+                  "from",
+                  "to",
+                  "hash",
+                  "signed",
+                  "ageMs"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null before the first."
+          },
+          "rejections": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Quantity"
+            },
+            "description": "Requests rejected since start by gRPC status code name, but the refusals of normal operation."
+          }
+        },
+        "required": [
+          "rollupId",
+          "proofSystem",
+          "attester",
+          "shadow",
+          "sessions",
+          "blocksValidated",
+          "windowsValidated",
+          "windowsSigned",
+          "lastWindow",
+          "rejections"
+        ]
+      },
       "EventsOptions": {
         "type": "object",
         "description": "Options of an events subscription.",
@@ -1876,14 +2051,14 @@
             "if": {
               "properties": {
                 "event": {
-                  "const": "eez.composer.prover.poison_ejected"
+                  "const": "eez.composer.prover.poison_evicted"
                 }
               }
             },
             "then": {
               "properties": {
                 "fields": {
-                  "$ref": "#/components/schemas/ComposerProverPoisonEjected"
+                  "$ref": "#/components/schemas/ComposerProverPoisonEvicted"
                 }
               }
             }
@@ -1908,14 +2083,14 @@
             "if": {
               "properties": {
                 "event": {
-                  "const": "eez.composer.recovery.nonce_burned"
+                  "const": "eez.composer.held.waiting"
                 }
               }
             },
             "then": {
               "properties": {
                 "fields": {
-                  "$ref": "#/components/schemas/ComposerRecoveryNonceBurned"
+                  "$ref": "#/components/schemas/ComposerHeldWaiting"
                 }
               }
             }
@@ -1956,6 +2131,38 @@
             "if": {
               "properties": {
                 "event": {
+                  "const": "eez.composer.recovery.poison_evicted"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerRecoveryEvicted"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
+                  "const": "eez.composer.recovery.exclusion_evicted"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "fields": {
+                  "$ref": "#/components/schemas/ComposerRecoveryEvicted"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "event": {
                   "const": "eez.composer.recovery.nonce_chain_evicted"
                 }
               }
@@ -1963,7 +2170,7 @@
             "then": {
               "properties": {
                 "fields": {
-                  "$ref": "#/components/schemas/ComposerRecoveryNonceChainEvicted"
+                  "$ref": "#/components/schemas/ComposerRecoveryEvicted"
                 }
               }
             }
@@ -2497,7 +2704,7 @@
       },
       "SequencerComposerNotChosen": {
         "type": "object",
-        "description": "A composer's rich Sync block was not chosen; its transactions requeue.",
+        "description": "A composer's rich Sync block was not chosen; its transactions stay held.",
         "properties": {
           "composer": {
             "type": "string",
@@ -2604,7 +2811,7 @@
       },
       "ComposerSyncSlotDrain": {
         "type": "object",
-        "description": "Held transactions were drained from the pool for composition.",
+        "description": "The composer drained its held pool for composition.",
         "properties": {
           "cursor": {
             "allOf": [
@@ -2636,7 +2843,31 @@
                 "$ref": "#/components/schemas/Uint"
               }
             ],
-            "description": "Held transactions drained."
+            "description": "Held transactions free to compose."
+          },
+          "standing": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions carried by a block on the parent's chain."
+          },
+          "waiting": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions past their nonce, held until that is final."
+          },
+          "skipped": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions left out: their nonce could not be read."
           },
           "max": {
             "allOf": [
@@ -2652,6 +2883,9 @@
           "parent",
           "pool",
           "drained",
+          "standing",
+          "waiting",
+          "skipped",
           "max"
         ],
         "additionalProperties": true
@@ -2920,7 +3154,7 @@
       },
       "ComposerOutcomeApplied": {
         "type": "object",
-        "description": "The composer applied the sequencer's outcome for its rich Sync block.",
+        "description": "The composer charged a rich Sync block's held transactions for the sequencer's outcome.",
         "properties": {
           "ticket": {
             "allOf": [
@@ -2949,20 +3183,45 @@
           "outcome": {
             "type": "string",
             "enum": [
-              "staged",
-              "not_posted",
               "prover_failed",
               "rejected",
               "block_refused"
             ],
-            "description": "staged: its posting is signed and staged; not_posted: no posting was built for it, or another block was taken; prover_failed: the prover did not finish; rejected: the prover rejected it; block_refused: the sequencer's node refused the block."
+            "description": "prover_failed: the prover did not finish; rejected: the prover rejected the batch; block_refused: the sequencer's node refused the block."
+          },
+          "held": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions built into the block."
+          },
+          "charged": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Those of them charged an attempt."
+          },
+          "evicted": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Held transactions evicted, later nonces of their chains among them."
           }
         },
         "required": [
           "ticket",
           "number",
           "hash",
-          "outcome"
+          "outcome",
+          "held",
+          "charged",
+          "evicted"
         ],
         "additionalProperties": true
       },
@@ -3276,9 +3535,9 @@
         ],
         "additionalProperties": true
       },
-      "ComposerProverPoisonEjected": {
+      "ComposerProverPoisonEvicted": {
         "type": "object",
-        "description": "A held transaction was evicted: the prover refused its batch for it.",
+        "description": "A held transaction was evicted: the prover refused its batch for it, or for an earlier nonce of its chain.",
         "properties": {
           "hash": {
             "allOf": [
@@ -3302,13 +3561,13 @@
             ],
             "description": "The sender's nonce on the source chain."
           },
-          "retrying": {
+          "gapAt": {
             "allOf": [
               {
                 "$ref": "#/components/schemas/Uint"
               }
             ],
-            "description": "Held transactions of the batch requeued."
+            "description": "Nonce of the transaction the eviction is for; those after it in its chain leave with it."
           }
         },
         "required": [
@@ -3316,13 +3575,13 @@
           "sender",
           "direction",
           "nonce",
-          "retrying"
+          "gapAt"
         ],
         "additionalProperties": true
       },
       "ComposerRecoveryRolledBack": {
         "type": "object",
-        "description": "A batch failed on L1; its Sync block is replaced.",
+        "description": "A batch with held transactions failed on L1; its Sync block is replaced.",
         "properties": {
           "to": {
             "allOf": [
@@ -3356,9 +3615,9 @@
         ],
         "additionalProperties": true
       },
-      "ComposerRecoveryNonceBurned": {
+      "ComposerHeldWaiting": {
         "type": "object",
-        "description": "A held transaction's nonce was spent; it is not requeued.",
+        "description": "A held transaction's nonce has passed on the source chain; it is held until that is final.",
         "properties": {
           "hash": {
             "allOf": [
@@ -3381,13 +3640,22 @@
               }
             ],
             "description": "The sender's nonce on the source chain."
+          },
+          "onChain": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "The sender's next nonce on the source chain."
           }
         },
         "required": [
           "hash",
           "sender",
           "direction",
-          "nonce"
+          "nonce",
+          "onChain"
         ],
         "additionalProperties": true
       },
@@ -3419,7 +3687,7 @@
             ],
             "description": "Held transactions of the batch."
           },
-          "spent": {
+          "ran": {
             "allOf": [
               {
                 "$ref": "#/components/schemas/Uint"
@@ -3430,17 +3698,17 @@
           "charged": {
             "allOf": [
               {
-                "$ref": "#/components/schemas/Hash"
+                "$ref": "#/components/schemas/Uint"
               }
             ],
-            "description": "Held transaction charged an attempt; the zero hash for none."
+            "description": "Held transactions charged an attempt."
           }
         },
         "required": [
           "to",
           "post",
           "txs",
-          "spent",
+          "ran",
           "charged"
         ],
         "additionalProperties": true
@@ -3472,10 +3740,18 @@
         ],
         "additionalProperties": true
       },
-      "ComposerRecoveryNonceChainEvicted": {
+      "ComposerRecoveryEvicted": {
         "type": "object",
-        "description": "Held transactions behind a spent nonce were evicted.",
+        "description": "A held transaction was evicted: it failed too often (recovery.poison_evicted), its batches missed their L1 block too often (recovery.exclusion_evicted), or an earlier nonce of its chain was evicted (recovery.nonce_chain_evicted).",
         "properties": {
+          "hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              }
+            ],
+            "description": "Transaction hash."
+          },
           "sender": {
             "$ref": "#/components/schemas/Address"
           },
@@ -3488,22 +3764,41 @@
                 "$ref": "#/components/schemas/Uint"
               }
             ],
-            "description": "The spent nonce."
+            "description": "The sender's nonce on the source chain."
           },
-          "queued": {
+          "gapAt": {
             "allOf": [
               {
                 "$ref": "#/components/schemas/Uint"
               }
             ],
-            "description": "Held transactions evicted."
+            "description": "Nonce of the transaction the eviction is for; those after it in its chain leave with it."
+          },
+          "attempts": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Attempts charged to it."
+          },
+          "exclusions": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Uint"
+              }
+            ],
+            "description": "Exclusions charged to it."
           }
         },
         "required": [
+          "hash",
           "sender",
           "direction",
           "nonce",
-          "queued"
+          "gapAt",
+          "attempts",
+          "exclusions"
         ],
         "additionalProperties": true
       },
