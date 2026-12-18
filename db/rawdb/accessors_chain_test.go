@@ -1699,3 +1699,66 @@ func TestReadBlockWithSendersAndTxnHashes(t *testing.T) {
 		require.Equal(t, txs[i].Hash(), txn.Hash(), "txn %d", i)
 	}
 }
+
+func TestReadBlockReceiptsCacheV2RangeMatchesSeek(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		index func(i int) uint
+		want  int
+	}{
+		{"ordered", func(i int) uint { return uint(i) }, 3},
+		{"bad index", func(int) uint { return 7 }, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := execmoduletester.New(t, execmoduletester.WithEnableDomain(kv.RCacheDomain))
+			tx, err := m.DB.BeginTemporalRw(m.Ctx)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			txNumReader := m.BlockReader.TxnumReader()
+
+			txns := types.Transactions{
+				newTestLegacyTx(1, common.HexToAddress("0x1"), u256.Num1, 1, u256.Num1),
+				newTestLegacyTx(2, common.HexToAddress("0x2"), u256.Num2, 2, u256.Num2),
+				newTestLegacyTx(3, common.HexToAddress("0x3"), u256.Num2, 3, u256.Num2),
+			}
+			header := &types.Header{Number: *common.Num1}
+			hash := header.Hash()
+			body := &types.Body{Transactions: txns}
+			require.NoError(t, rawdb.WriteCanonicalHash(tx, hash, 1))
+			require.NoError(t, rawdb.WriteHeader(tx, header))
+			require.NoError(t, rawdb.WriteBody(tx, hash, 1, body))
+			require.NoError(t, rawdb.AppendCanonicalTxNums(tx, 1))
+
+			sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithParaTrieDB(m.DB))
+			require.NoError(t, err)
+			defer sd.Close()
+			base, err := txNumReader.Min(t.Context(), tx, 1)
+			require.NoError(t, err)
+			require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), nil, base))
+			for i := range txns {
+				r := &types.Receipt{
+					Status:            types.ReceiptStatusSuccessful,
+					CumulativeGasUsed: uint64(i + 1),
+					Logs:              types.Logs{{Address: common.Address{byte(i)}, Data: []byte{byte(i)}}},
+					TransactionIndex:  tc.index(i),
+				}
+				require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), r, base+1+uint64(i)))
+			}
+			end := base + uint64(len(txns)) + 1
+			require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), nil, end))
+			_, err = sd.ComputeCommitment(m.Ctx, tx, true, 1, end, "flush-commitment", nil)
+			require.NoError(t, err)
+			require.NoError(t, sd.Flush(m.Ctx, tx))
+
+			want, err := rawdb.ReadBlockReceiptsCacheV2(m.Ctx, tx, 1, txNumReader)
+			require.NoError(t, err)
+			got, complete, err := rawdb.ReadBlockReceiptsCacheV2Range(m.Ctx, tx, 1, txNumReader)
+			require.NoError(t, err)
+			require.Len(t, want, tc.want)
+			require.Equal(t, want, got)
+			require.Equal(t, tc.want == len(txns), complete)
+		})
+	}
+}
