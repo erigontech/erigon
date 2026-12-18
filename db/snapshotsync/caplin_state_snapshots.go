@@ -95,6 +95,20 @@ func getKvGetterForStateTable(db kv.RoDB, tableName string) KeyValueGetter {
 	}
 }
 
+// PQRegistrationsRowRequired reports whether the PQRegistrations table must have a row at the slot: the Heze fork slot
+// and every dump slot from it, each as a full row. The fork row is the baseline for reads between the fork and the next dump slot.
+func PQRegistrationsRowRequired(cfg *clparams.BeaconChainConfig, slot uint64) bool {
+	hezeForkSlot := forkSlot(cfg, cfg.HezeForkEpoch)
+	return slot == hezeForkSlot || slot%clparams.SlotsPerDump == 0 && slot >= hezeForkSlot
+}
+
+func forkSlot(cfg *clparams.BeaconChainConfig, forkEpoch uint64) uint64 {
+	if hi, lo := bits.Mul64(forkEpoch, cfg.SlotsPerEpoch); hi == 0 {
+		return lo
+	}
+	return math.MaxUint64
+}
+
 func requireEpochRows(cfg *clparams.BeaconChainConfig, table string, firstSlot uint64, wordLen int, getter KeyValueGetter) KeyValueGetter {
 	return func(slot uint64) ([]byte, []byte, error) {
 		key, value, err := getter(slot)
@@ -111,15 +125,44 @@ func requireEpochRows(cfg *clparams.BeaconChainConfig, table string, firstSlot u
 	}
 }
 
+// CheckPQRegistrationsRow verifies that the row is a readable full row if PQRegistrationsRowRequired needs one at the slot,
+// and a readable or empty row otherwise. A nil cfg disables the check.
+func CheckPQRegistrationsRow(cfg *clparams.BeaconChainConfig, slot uint64, row []byte) error {
+	if cfg == nil {
+		return nil
+	}
+	if PQRegistrationsRowRequired(cfg, slot) {
+		if err := base_encoding.CheckFullPQRegistrationsRow(row, cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit); err != nil {
+			return fmt.Errorf("missing readable full row at slot %d: %w", slot, err)
+		}
+		return nil
+	}
+	if err := base_encoding.CheckPQRegistrationsRow(row, cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit); err != nil {
+		return fmt.Errorf("unreadable row at slot %d: %w", slot, err)
+	}
+	return nil
+}
+
+func requirePQRegistrationsRows(cfg *clparams.BeaconChainConfig, getter KeyValueGetter) KeyValueGetter {
+	return func(slot uint64) ([]byte, []byte, error) {
+		key, value, err := getter(slot)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := CheckPQRegistrationsRow(cfg, slot, value); err != nil {
+			return nil, nil, fmt.Errorf("%w: %s: %w", errIncompleteStateRange, kv.PQRegistrations, err)
+		}
+		return key, value, nil
+	}
+}
+
 func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) SnapshotTypes {
-	var gloasForkSlot, randaoMixesFirstSlot uint64
+	pqRegistrationsGetter := requirePQRegistrationsRows(cfg, getKvGetterForStateTable(db, kv.PQRegistrations))
+	var gloasForkSlot, hezeForkSlot, randaoMixesFirstSlot uint64
 	if cfg != nil {
 		randaoMixesFirstSlot = cfg.RoundSlotToEpoch(cfg.GenesisSlot)
-		if hi, lo := bits.Mul64(cfg.GloasForkEpoch, cfg.SlotsPerEpoch); hi != 0 {
-			gloasForkSlot = math.MaxUint64
-		} else {
-			gloasForkSlot = lo
-		}
+		gloasForkSlot = forkSlot(cfg, cfg.GloasForkEpoch)
+		hezeForkSlot = forkSlot(cfg, cfg.HezeForkEpoch)
 	}
 	ptcWindowEpochGetter := requireEpochRows(cfg, kv.PtcWindowEpochTable, gloasForkSlot, 0, getKvGetterForStateTable(db, kv.PtcWindowEpochTable))
 	randaoMixesGetter := requireEpochRows(cfg, kv.RandaoMixes, randaoMixesFirstSlot, length.Hash, getKvGetterForStateTable(db, kv.RandaoMixes))
@@ -159,9 +202,11 @@ func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) 
 			kv.BuilderPendingPaymentsTable:       getKvGetterForStateTable(db, kv.BuilderPendingPaymentsTable),
 			kv.LatestExecutionPayloadBidTable:    getKvGetterForStateTable(db, kv.LatestExecutionPayloadBidTable),
 			kv.PtcWindowEpochTable:               ptcWindowEpochGetter,
+			kv.PQRegistrations:                   pqRegistrationsGetter,
 		},
 		Compression:   map[string]bool{},
 		GloasForkSlot: gloasForkSlot,
+		HezeForkSlot:  hezeForkSlot,
 	}
 }
 
@@ -182,6 +227,7 @@ type SnapshotTypes struct {
 	KeyValueGetters map[string]KeyValueGetter
 	Compression     map[string]bool
 	GloasForkSlot   uint64
+	HezeForkSlot    uint64
 }
 
 // NewCaplinStateSnapshots - opens all snapshots. But to simplify everything:
@@ -228,6 +274,10 @@ func NewCaplinStateSnapshots(cfg ethconfig.BlocksFreezing, dirs datadir.Dirs, sn
 
 func (s *CaplinStateSnapshots) GloasForkSlot() uint64 {
 	return s.snapshotTypes.GloasForkSlot
+}
+
+func (s *CaplinStateSnapshots) HezeForkSlot() uint64 {
+	return s.snapshotTypes.HezeForkSlot
 }
 
 // SegFileNames walks dirty rather than visible segments: its caller announces freshly
@@ -299,8 +349,11 @@ func (s *CaplinStateSnapshots) IndicesMax() uint64 {
 		if len(segs) != 0 {
 			to = segs[len(segs)-1].to
 		}
-		if typ.Enum() == snaptype.PtcWindowEpoch.Enum() {
+		switch typ.Enum() {
+		case snaptype.PtcWindowEpoch.Enum():
 			to = max(to, s.snapshotTypes.GloasForkSlot)
+		case snaptype.PQRegistrations.Enum():
+			to = max(to, s.snapshotTypes.HezeForkSlot)
 		}
 		if to == 0 {
 			return 0
@@ -457,9 +510,10 @@ func CaplinStateWordRule(table string, syncCommitteeSize uint64) (fixedLength in
 	}
 }
 
-// errIncompleteStateRange signals that a mandatory-dense state table (block/state
-// roots) has a missing entry in the range being dumped, so the range must not be
-// frozen yet.
+// errIncompleteStateRange signals that a state table has a missing or unreadable
+// row in the range being dumped: a missing required row (every block/state root, and
+// required slots of sparse tables) or a malformed PQ registrations row. The range must
+// not be frozen yet.
 var errIncompleteStateRange = errors.New("state range not fully reconstructed")
 
 func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot uint64, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool) error {

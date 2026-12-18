@@ -470,7 +470,7 @@ const maxPooledEntries = 16 * 1024
 // small enough to pool.
 func (ts *TransactionState) resetForPool(reuseReads bool) bool {
 	reads := ts.reads
-	poolable := ts.accessList.entries()+reads.entries() <= maxPooledEntries
+	poolable := ts.accessList.entries()+reads.pinned() <= maxPooledEntries
 	ts.Reset()
 	if !poolable {
 		return false
@@ -2967,12 +2967,24 @@ func (ts *TransactionState) ResetIO() {
 	ts.stateReadErr = nil
 }
 
+// ResetCall is Reset for a state whose reads never escape, such as an RPC call
+// run again on the same base: the read set keeps its maps.
+func (ts *TransactionState) ResetCall() {
+	reads := ts.reads
+	ts.Reset()
+	ts.keepReads(reads)
+}
+
 // ResetCallIO is ResetIO for a state whose reads never escape, such as an RPC
 // replay: the read set keeps its maps for the next tx or for ReleasePooled.
 func (ts *TransactionState) ResetCallIO() {
 	reads := ts.reads
 	ts.ResetIO()
-	if reads.entries() <= maxPooledEntries {
+	ts.keepReads(reads)
+}
+
+func (ts *TransactionState) keepReads(reads ReadSet) {
+	if reads.pinned() <= maxPooledEntries {
 		reads.clearForReuse()
 		ts.reads = reads
 	}

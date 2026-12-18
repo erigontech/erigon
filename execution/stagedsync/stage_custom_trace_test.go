@@ -217,3 +217,21 @@ func TestCustomTraceIndexesMatchExec(t *testing.T) {
 
 	require.Equal(byExec, rows())
 }
+
+func TestCustomTraceRCacheWithoutPersistedReceiptsReturnsError(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error {
+		return kvcfg.PersistReceipts.ForceWrite(tx, false)
+	}))
+
+	stageCfg := stagedsync.StageCustomTraceCfg([]string{kv.RCacheDomain.String()}, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
+	require.ErrorContains(t, stagedsync.SpawnCustomTrace(stageCfg, m.Ctx, m.Log), "--prune.include-receipts")
+}
+
+func TestCustomTraceWithoutBlockForProgressReturnsError(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+
+	// With nothing to produce, the start txnum is past every block.
+	stageCfg := stagedsync.StageCustomTraceCfg(nil, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
+	require.Error(t, stagedsync.SpawnCustomTrace(stageCfg, m.Ctx, m.Log))
+}

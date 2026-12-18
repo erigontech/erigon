@@ -174,3 +174,24 @@ func NewBuilderPQRegistrationList(limit uint64) *ListSSZ[*BuilderPQRegistration]
 	list.cacheElementRoots = true
 	return list
 }
+
+// PQRegistrations is the pair of PQ registration lists of a Heze state.
+type PQRegistrations struct {
+	Validators *ListSSZ[*ValidatorPQRegistration]
+	Builders   *ListSSZ[*BuilderPQRegistration]
+}
+
+func NewPQRegistrations(validatorLimit, builderLimit uint64) *PQRegistrations {
+	return &PQRegistrations{
+		Validators: NewValidatorPQRegistrationList(validatorLimit),
+		Builders:   NewBuilderPQRegistrationList(builderLimit),
+	}
+}
+
+func (p *PQRegistrations) EncodeSSZ(buf []byte) ([]byte, error) {
+	return ssz2.MarshalSSZ(buf, p.Validators, p.Builders)
+}
+
+func (p *PQRegistrations) DecodeSSZ(buf []byte, version int) error {
+	return ssz2.UnmarshalSSZStrict(buf, version, p.Validators, p.Builders)
+}

@@ -308,11 +308,11 @@ func (f *ForkChoiceStore) getLatestMessage(validatorIndex uint64) (LatestMessage
 }
 
 func (f *ForkChoiceStore) isUnequivocating(validatorIndex uint64) bool {
-	return isEquivocating(f.equivocatingIndicies, validatorIndex)
+	return isBitSet(f.equivocatingIndicies, validatorIndex)
 }
 
-func isEquivocating(indices []byte, index uint64) bool {
-	return index/8 < uint64(len(indices)) && indices[index/8]&(1<<(index%8)) != 0
+func isBitSet(bitset []byte, i uint64) bool {
+	return i/8 < uint64(len(bitset)) && bitset[i/8]&(1<<(i%8)) != 0
 }
 
 func (f *ForkChoiceStore) setUnequivocating(validatorIndex uint64) {
