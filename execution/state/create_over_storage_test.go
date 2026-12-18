@@ -316,3 +316,69 @@ func TestRevertedSelfdestructUndoesWriteToZero(t *testing.T) {
 	_, ok := writes.GetStorage(x, k5)
 	require.False(t, ok)
 }
+
+func TestCreatingTxPublishesNoOriginForAnOldSlot(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                                       string
+		readFirst, reverted, writesOther, destroys bool
+	}{
+		{name: "the create stays"},
+		{name: "the create frame is reverted", reverted: true},
+		{name: "the slot is read before the create", readFirst: true},
+		{name: "the creating tx also writes another slot", writesOther: true},
+		{name: "the creating tx destroys the contract", destroys: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			x, k1, k5, reader := slotsBeforeTheBlock()
+			preBlock := *uint256.NewInt(3)
+			vm := NewVersionMap(nil)
+
+			creating := NewWithVersionMap(reader, vm)
+			defer creating.Close()
+			creating.WithTxContext(1, 1)
+			if tc.readFirst {
+				v, err := creating.GetState(x, k5)
+				require.NoError(t, err)
+				require.Equal(t, preBlock, v)
+			}
+			snapshot := creating.PushSnapshot()
+			require.NoError(t, creating.CreateAccount(x, true))
+			current, err := creating.GetState(x, k5)
+			require.NoError(t, err)
+			original, err := creating.GetCommittedState(x, k5)
+			require.NoError(t, err)
+			if !tc.readFirst {
+				require.True(t, current.IsZero())
+			}
+			require.True(t, original.IsZero())
+			if tc.reverted {
+				creating.RevertToSnapshot(snapshot, nil)
+			}
+			if tc.writesOther {
+				require.NoError(t, creating.SetState(x, k1, *uint256.NewInt(1)))
+			}
+			if tc.destroys {
+				_, err := creating.Selfdestruct(x, false)
+				require.NoError(t, err)
+			}
+			vm.FlushWrites(finalizedWrites(t, creating, &chain.Rules{IsSpuriousDragon: true}), true)
+			origin, published := vm.LoadOriginStorage(x, k5)
+			require.Equal(t, tc.readFirst, published)
+			if published {
+				require.Equal(t, preBlock, origin)
+			}
+			require.Equal(t, VersionValid, validateReads(vm, creating, 1))
+
+			earlier := NewWithVersionMap(reader, vm)
+			defer earlier.Close()
+			earlier.WithTxContext(1, 0)
+			v, err := earlier.GetState(x, k5)
+			require.NoError(t, err)
+			require.Equal(t, preBlock, v)
+			earlier.PublishOrigins()
+			require.Equal(t, VersionValid, validateReads(vm, creating, 1))
+		})
+	}
+}

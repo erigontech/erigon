@@ -1068,3 +1068,85 @@ func TestSendResultOnClosedChannelPanics(t *testing.T) {
 		_ = be.sendResult(context.Background(), &blockResult{}, true)
 	})
 }
+
+func TestApplyLoopPartialBatchReturnsErrLoopExhausted(t *testing.T) {
+	// Simulate the apply loop's exit-branch decision sequence.
+	// (We cannot run the full apply loop in a unit test — requires the
+	// parallel executor + workers + commitment calculator. Instead this
+	// test covers the same decision tree that exec3_parallel.go runs
+	// after the applyResults channel closes.)
+	type result struct {
+		err         error
+		isExhausted bool
+		isInvalid   bool
+		isOK        bool
+	}
+
+	run := func(txResultBlocks, appliedBlocks map[uint64]struct{}, sc *stopCause, lastBlockResult, maxBlockNum, startBlockNum uint64) result {
+		// The decision tree (mirroring exec3_parallel.go's applyResults-close
+		// branch in execErr's anonymous func — keep these branches in sync with
+		// the production sequence): missing check → stopCause kind → maxBlock
+		// fallback → ErrLoopExhausted.
+		if missing := applyLoopMissingBlocks(txResultBlocks, appliedBlocks); len(missing) > 0 {
+			return result{
+				err:       errors.New("invalid block: missing blocks"),
+				isInvalid: true,
+			}
+		}
+		if sc != nil {
+			switch sc.kind {
+			case stopReachedMax:
+				return result{isOK: true}
+			case stopMoreWork:
+				return result{err: &ErrLoopExhausted{From: startBlockNum, To: lastBlockResult, Reason: "block batch is full"}, isExhausted: true}
+			}
+		}
+		if lastBlockResult >= maxBlockNum {
+			return result{isOK: true}
+		}
+		return result{
+			err:         &ErrLoopExhausted{From: startBlockNum, To: lastBlockResult, Reason: "block batch is full"},
+			isExhausted: true,
+		}
+	}
+
+	mkSet := func(ns ...uint64) map[uint64]struct{} {
+		s := make(map[uint64]struct{}, len(ns))
+		for _, n := range ns {
+			s[n] = struct{}{}
+		}
+		return s
+	}
+
+	t.Run("partial batch, size-limit hit — exhausted (the regression case)", func(t *testing.T) {
+		got := run(mkSet(1, 2, 3, 4, 5), mkSet(1, 2, 3, 4, 5), &stopCause{kind: stopMoreWork}, 5, 200, 1)
+		if !got.isExhausted {
+			t.Fatalf("expected ErrLoopExhausted, got: %+v", got)
+		}
+		if !errors.Is(got.err, &ErrLoopExhausted{}) {
+			t.Errorf("err must wrap *ErrLoopExhausted, got: %v", got.err)
+		}
+	})
+
+	t.Run("full batch, max reached — clean nil", func(t *testing.T) {
+		got := run(mkSet(1, 2, 3), mkSet(1, 2, 3), &stopCause{kind: stopReachedMax}, 3, 3, 1)
+		if !got.isOK {
+			t.Fatalf("expected clean nil, got: %+v", got)
+		}
+	})
+
+	t.Run("genuine silent failure mid-batch — InvalidBlock", func(t *testing.T) {
+		// Block 3 had tx-results but no blockResult. Real bug — must surface.
+		got := run(mkSet(1, 2, 3), mkSet(1, 2), nil, 2, 5, 1)
+		if !got.isInvalid {
+			t.Fatalf("expected InvalidBlock error, got: %+v", got)
+		}
+	})
+
+	t.Run("partial batch with single block — exhausted", func(t *testing.T) {
+		got := run(mkSet(1), mkSet(1), &stopCause{kind: stopMoreWork}, 1, 200, 1)
+		if !got.isExhausted {
+			t.Fatalf("expected ErrLoopExhausted, got: %+v", got)
+		}
+	})
+}

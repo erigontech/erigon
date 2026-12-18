@@ -1753,3 +1753,22 @@ func TestWriteFlushedToIncarnationDecrease(t *testing.T) {
 	require.Contains(t, got.code, c, "the new code survives the account write")
 	require.Equal(t, *uint256.NewInt(5), got.storage[c][slot], "the new storage survives the account write")
 }
+
+func TestAcquireExecHoldsTheBlocksBlockState(t *testing.T) {
+	bs := NewBlockState(nil)
+	ts := AcquireExec(NewNoopReader(), bs, 1, 0)
+	defer ReleaseExec(ts)
+	require.Same(t, bs, ts.blockState)
+}
+
+func TestResetReaderReplacesTransientStorageMap(t *testing.T) {
+	ts := New(NewNoopReader())
+	defer ts.Close()
+	addr := accounts.InternAddress(common.HexToAddress("0xa1"))
+	key := TransientKey(*uint256.NewInt(1))
+	ts.SetTransientState(addr, &key, uint256.NewInt(2))
+	previousMap := ts.transientStorage
+	ts.ResetReader(nil)
+	ts.SetTransientState(addr, &key, uint256.NewInt(3))
+	require.Empty(t, previousMap, "ResetReader keeps the largest tx's transient storage map")
+}

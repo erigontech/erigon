@@ -2795,3 +2795,45 @@ func TestCreateSupersedesField_TxIndexOnly(t *testing.T) {
 	require.False(t, createSupersedesField(life, Version{TxIndex: 6, Incarnation: 0}), "a field above the creation tx is not superseded")
 	require.False(t, createSupersedesField(lifecycleVerdict{createdAt: UnknownDep, createInc: -1}, Version{TxIndex: 1}), "no creation never supersedes")
 }
+
+func TestDependencyReadCancelsTheRun(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xca"))
+	read := func(set bool) (*TransactionState, int) {
+		vm := NewVersionMap(nil)
+		vm.WriteBalance(addr, Version{TxIndex: 1}, *uint256.NewInt(1), false) // tx 1 still runs
+		ts := NewWithVersionMap(NewNoopReader(), vm)
+		t.Cleanup(ts.Close)
+		ts.WithTxContext(1, 2)
+		var cancels int
+		ts.SetCancel(func() { cancels++ })
+		if !set {
+			ts.SetCancel(nil)
+		}
+		_, err := ts.GetBalance(addr)
+		require.NoError(t, err)
+		return ts, cancels
+	}
+
+	ts, cancels := read(true)
+	require.True(t, ts.HadInvalidRead())
+	require.Equal(t, 1, cancels, "a run that records a dependency is cancelled")
+	_, cancels = read(false)
+	require.Zero(t, cancels, "a cleared cancel is not called")
+}
+
+func TestValidateReadSetKeepsAnEstimateInvalid(t *testing.T) {
+	t.Parallel()
+	addr := getAddress(1)
+	vm := NewVersionMap(nil)
+	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: 1}, *uint256.NewInt(5), false)
+	reads := ReadSet{}
+	reads.SetHeader(addr, BalancePath, accounts.NilKey, ReadHeader{Source: MapRead, Version: Version{TxIndex: 0}})
+
+	accept := func(Version, Version) VersionValidity { return VersionValid }
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(2, reads, accept, false, ""), "an unresolved Estimate must stay invalid")
+
+	var writer Version
+	collect := func(_, wv Version) VersionValidity { writer = wv; return VersionStale }
+	require.Equal(t, VersionStale, vm.ValidateReadSet(2, reads, collect, false, ""))
+	require.Equal(t, 1, writer.TxIndex, "a callback that collects stale writers must see the Estimate writer")
+}
