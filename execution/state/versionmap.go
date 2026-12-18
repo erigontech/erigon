@@ -204,9 +204,9 @@ type AccountEntry struct {
 	CodeSize      cellStore[int]
 	Storage       *xsync.Map[accounts.StorageKey, *cellStore[uint256.Int]]
 	// mu serialises writers (putCell / flushCell / Delete) and the locked mark fallback.
-	// Pure reads take no lock: each cellStore publishes an immutable snapshot atomically, so
-	// a reader may observe a torn cross-path mid-flush view, which only costs an extra OCC
-	// re-execution — never a wrong finalized value (finalization reads sealed cells).
+	// Pure reads take no e.mu: each cellStore publishes its cells atomically (a btree path under
+	// its own lock), so a reader may observe a torn cross-path mid-flush view, which only costs an
+	// extra OCC re-execution — never a wrong finalized value (finalization reads sealed cells).
 	mu sync.RWMutex
 	// destructed is set before the first self-destruct cell is published and cleared only when the
 	// entry is reset, so a lifecycle check that reads it false skips the walk over the cells.
