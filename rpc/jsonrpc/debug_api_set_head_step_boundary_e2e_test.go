@@ -28,6 +28,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -83,6 +84,13 @@ func runSetHeadStepBoundaryE2E(t *testing.T, targetInsideFiles bool) {
 // forward exec left behind, so the step ends up covered by several files
 // instead of one. The boundary fold then reads values across that chain.
 func TestSetHead_E2E_TwoUnwindGenerationsInOneStep(t *testing.T) {
+	// The chain only survives a merge window: at age 0 the first generation's
+	// tiles compose into the step-aligned file before the second unwind runs,
+	// leaving nothing to chain onto. The launchers run with 6.
+	oldAge := dbg.MergeMinAgeSteps
+	dbg.MergeMinAgeSteps = 6
+	t.Cleanup(func() { dbg.MergeMinAgeSteps = oldAge })
+
 	f := newStepBoundaryFixture(t)
 	first, second := f.twoTargetsInOneStep(t)
 	stepStart := (first.lastTxNum / f.stepSize) * f.stepSize
