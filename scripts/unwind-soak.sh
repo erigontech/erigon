@@ -39,7 +39,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/sync-liveness.sh"
 
 RECOVERY_TIMEOUT_SEC="${RECOVERY_TIMEOUT_SEC:-1800}"   # default 30 min; scenario 3 (mode_b/c/d) scales by depth via recovery_timeout_for_depth
 DL_CREDIT_MAX_SEC="${DL_CREDIT_MAX_SEC:-3600}"         # ceiling on CL-backfill credit, so the hard ceiling always eventually fires
-SOFT_WEDGE_POLL_LIMIT="${SOFT_WEDGE_POLL_LIMIT:-3}"    # consecutive polls of forbidden lines AND no gap-refetch progress before declaring a spin
+SOFT_WEDGE_POLL_LIMIT="${SOFT_WEDGE_POLL_LIMIT:-3}"    # consecutive polls of wedge-signal lines AND no gap-refetch progress before declaring a spin
 SETHEAD_CALL_TIMEOUT_SEC="${SETHEAD_CALL_TIMEOUT_SEC:-1800}" # 30 min floor on the whole setHead attach loop
 # How long the node holds the unwind without this script asking about it again.
 # It has to outlast the longest gap between asks — the node answers an attach
@@ -88,6 +88,16 @@ FORBIDDEN_PATTERNS="parent's total difficulty not found|Could not start executio
 # soft-wedge heuristic, which exists to tolerate benign spam during a healthy
 # recovery. These are not spam, and one occurrence is a failure.
 SPEC_FATAL_PATTERNS="visibleEnd=0|^panic:|fatal error:|salt retries all collided|duplicate transaction keys|Empty Code|diverge from canonical.*\.kv: own=|diverge from canonical.*\.seg: own="
+
+# WEDGE_ONLY_PATTERNS — lines that mean a wedge only when they persist and
+# nothing is advancing. They feed the soft-wedge gate and NOT the error tally,
+# because one occurrence is normal: the node reports a gap in its visible files
+# while an unwind is still republishing them, and recovers. Sustained, with the
+# head frozen, the same line is a node refusing every forkchoice update — a
+# state the stagnation gate cannot see, because the refusal spam is itself what
+# keeps the log growing.
+WEDGE_ONLY_PATTERNS="a gap in files|Cannot update chain head"
+SOFT_WEDGE_PATTERNS="${FORBIDDEN_PATTERNS}|${WEDGE_ONLY_PATTERNS}"
 
 # SPEC_WATCH_PATTERNS — counted and reported, never fatal. What a run showed:
 # the divergence self-check reports two kinds of thing under one message. An
@@ -672,17 +682,17 @@ scenario_test() {
             # healthy recovery, so it only means a spin when the
             # recovery itself has also stopped advancing.
             soft_wedge_errors=$(tail -c +"$((log_offset + 1))" "$LOG" 2>/dev/null \
-                | grep -cE "$FORBIDDEN_PATTERNS")
+                | grep -cE "$SOFT_WEDGE_PATTERNS")
             if [[ ${soft_wedge_errors:-0} -gt 0 && $recovery_advancing -eq 0 ]]; then
                 soft_wedge_polls=$((soft_wedge_polls + 1))
                 if [[ $soft_wedge_polls -ge $SOFT_WEDGE_POLL_LIMIT ]]; then
-                    echo "  SOFT-WEDGE: ${soft_wedge_errors} forbidden error line(s), and neither the gap refetch nor the head moved for $((SOFT_WEDGE_POLL_LIMIT * 30))s (cl_dl=${dl_last} head=${post_head}) — declaring stuck"
+                    echo "  SOFT-WEDGE: ${soft_wedge_errors} wedge-signal line(s), and neither the gap refetch nor the head moved for $((SOFT_WEDGE_POLL_LIMIT * 30))s (cl_dl=${dl_last} head=${post_head}) — declaring stuck"
                     break
                 fi
                 echo "  soft-wedge watch ${soft_wedge_polls}/${SOFT_WEDGE_POLL_LIMIT}: ${soft_wedge_errors} forbidden line(s), cl_dl=${dl_last}"
             elif [[ ${soft_wedge_errors:-0} -gt 0 ]]; then
                 soft_wedge_polls=0
-                echo "  tolerating ${soft_wedge_errors} forbidden error line(s): recovery advancing (cl_dl=${dl_last} head=${post_head})"
+                echo "  tolerating ${soft_wedge_errors} wedge-signal line(s): recovery advancing (cl_dl=${dl_last} head=${post_head})"
             else
                 soft_wedge_polls=0
             fi
