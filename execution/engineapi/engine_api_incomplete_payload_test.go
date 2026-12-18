@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -36,6 +37,9 @@ import (
 )
 
 func TestIncompletePayloadIsNotInserted(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
 	eat, err := engineapitester.DefaultEngineApiTester(t.Context(), testlog.Logger(t, log.LvlDebug), t.TempDir())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, eat.Close()) })
@@ -55,12 +59,17 @@ func TestIncompletePayloadIsNotInserted(t *testing.T) {
 		require.NoError(t, json.Unmarshal(encoded, &complete))
 
 		for field := range complete {
-			payload := maps.Clone(complete)
-			delete(payload, field)
-			err := client.CallContext(ctx, new(enginetypes.PayloadStatus), "engine_newPayloadV5", payload, []common.Hash{}, built.ParentBeaconBlockRoot, []hexutil.Bytes{})
-			var rpcErr rpc.Error
-			require.ErrorAs(t, err, &rpcErr, field)
-			require.Equal(t, -32602, rpcErr.ErrorCode(), field)
+			for _, renamed := range []string{"", strings.ToUpper(field[:1]) + field[1:]} {
+				payload := maps.Clone(complete)
+				delete(payload, field)
+				if renamed != "" {
+					payload[renamed] = complete[field]
+				}
+				err := client.CallContext(ctx, new(enginetypes.PayloadStatus), "engine_newPayloadV5", payload, []common.Hash{}, built.ParentBeaconBlockRoot, []hexutil.Bytes{})
+				var rpcErr rpc.Error
+				require.ErrorAs(t, err, &rpcErr, "%s missing, key %q", field, renamed)
+				require.Equal(t, -32602, rpcErr.ErrorCode(), "%s missing, key %q", field, renamed)
+			}
 		}
 		var block json.RawMessage
 		require.NoError(t, client.CallContext(ctx, &block, "eth_getBlockByHash", built.ExecutionPayload.BlockHash, false))

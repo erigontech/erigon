@@ -125,6 +125,11 @@ func TestExecutionPayloadRejectsMissingRequiredFields(t *testing.T) {
 			fields[field+"s"] = payloadFields()[field]
 			_, err = decodePayload(t, fields)
 			require.EqualError(t, err, wantError, "misspelled")
+
+			delete(fields, field+"s")
+			fields[strings.ToUpper(field[:1])+field[1:]] = payloadFields()[field]
+			_, err = decodePayload(t, fields)
+			require.EqualError(t, err, wantError, "other case")
 		})
 	}
 
@@ -202,6 +207,11 @@ func TestExecutionPayloadWithdrawalEntries(t *testing.T) {
 			incomplete[field] = nil
 			_, err = decodePayload(t, fields)
 			require.EqualError(t, err, wantError, "null")
+
+			delete(incomplete, field)
+			incomplete[strings.ToUpper(field)] = withdrawalFields()[field]
+			_, err = decodePayload(t, fields)
+			require.EqualError(t, err, wantError, "other case")
 		})
 	}
 
@@ -251,6 +261,11 @@ func TestExecutionPayloadRejectsMalformedValues(t *testing.T) {
 			require.NotContains(t, err.Error(), "missing required field")
 		})
 	}
+
+	encoded, err := json.Marshal(payloadFields())
+	require.NoError(t, err)
+	duplicate := `{"stateRoot":null,` + string(encoded[1:])
+	require.ErrorContains(t, json.Unmarshal([]byte(duplicate), new(ExecutionPayload)), "duplicate")
 
 	require.ErrorContains(t, json.Unmarshal([]byte(`[]`), new(ExecutionPayload)), "cannot unmarshal array")
 	require.Error(t, json.Unmarshal([]byte(`{"parentHash":`), new(ExecutionPayload)))

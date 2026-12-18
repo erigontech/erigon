@@ -19,6 +19,7 @@ package engine_types
 import (
 	"encoding/binary"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
@@ -80,7 +81,8 @@ func (p *ExecutionPayload) UnmarshalJSON(input []byte) error {
 		BlockAccessList *hexutil.Bytes   `json:"blockAccessList"`
 	}
 	var dec executionPayload
-	if err := json.Unmarshal(input, &dec); err != nil {
+	// encoding/json/v2 matches names exactly and rejects duplicates, so only the exact field name counts as present.
+	if err := jsonv2.Unmarshal(input, &dec); err != nil {
 		return err
 	}
 	for _, field := range [...]struct {
