@@ -668,7 +668,10 @@ func TestGetBlockReceiptsByBlockHash(t *testing.T) {
 				return err
 			}
 
-			a, _ := json.Marshal(receiptsFromBlock)
+			a, err := json.Marshal(receiptsFromBlock)
+			if err != nil {
+				return err
+			}
 			assert.JSONEq(t, expect[block.Number.Uint64()], string(a))
 		}
 		return nil
