@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -58,4 +59,23 @@ func TestAttesterSlashingServiceIgnoresDisjointIndices(t *testing.T) {
 			require.Empty(t, opPool.AttesterSlashingsPool.Raw())
 		})
 	}
+}
+
+// Once a block has slashed the validators, a correctly signed copy of its slashing is a late copy, not a fault of
+// the peer that sends it.
+func TestAttesterSlashingServiceIgnoresSlashingOfSlashedValidators(t *testing.T) {
+	blocks, _, post := tests.GetPhase0Random()
+	synced := synced_data.NewSyncedDataManager(post.BeaconConfig(), true)
+	opPool := pool.NewOperationsPool(post.BeaconConfig())
+	store, err := forkchoice.NewForkChoiceStore(nil, post, nil, opPool, nil, nil, synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	root, err := post.BlockRoot()
+	require.NoError(t, err)
+	require.NoError(t, synced.OnHeadStateWithBlockRoot(post, root))
+	slashing := blocks[0].Block.Body.AttesterSlashings.Get(0)
+
+	err = NewAttesterSlashingService(store).ProcessMessage(t.Context(), nil, slashing)
+
+	require.ErrorIs(t, err, ErrIgnore)
+	require.Empty(t, opPool.AttesterSlashingsPool.Raw())
 }

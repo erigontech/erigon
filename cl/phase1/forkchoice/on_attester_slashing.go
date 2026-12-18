@@ -33,7 +33,10 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
-var ErrAttesterSlashingEmptyIntersection = errors.New("attester slashing has an empty attesting indices intersection")
+var (
+	ErrAttesterSlashingEmptyIntersection = errors.New("attester slashing has an empty attesting indices intersection")
+	ErrAttesterSlashingNotSlashable      = errors.New("no slashable validators in intersection")
+)
 
 // OnAttesterSlashing ignores an already known slashing without validating it, unless validateKnown is set.
 func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test, validateKnown bool) error {
@@ -260,7 +263,7 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState,
 		}
 	}
 	if !anySlashed {
-		return errors.New("no slashable validators in intersection")
+		return ErrAttesterSlashingNotSlashable
 	}
 	if seen {
 		return ErrIgnore
@@ -275,18 +278,16 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState,
 // nothing, and the block stays valid. A slashing that marks a new index is pooled, because the block can leave the
 // canonical chain while its validators are still slashable there. It is not announced: the attester_slashing event is
 // for slashings from gossip or the API.
-func (f *ForkChoiceStore) onBlockAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing, blockVersion clparams.StateVersion) {
+func (f *ForkChoiceStore) onBlockAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing, blockVersion clparams.StateVersion) error {
 	intersection, err := attesterSlashingIntersection(attesterSlashing)
 	if err != nil {
-		log.Debug("[OnBlock] block attester slashing not applied", "err", err)
-		return
+		return err
 	}
 	if f.allAttesterSlashingIndicesSeen(intersection) {
-		return
+		return nil
 	}
 	if err := f.verifyOnJustifiedStateLocked(attesterSlashing, blockVersion); err != nil {
-		log.Debug("[OnBlock] block attester slashing not applied", "err", err)
-		return
+		return err
 	}
 	for _, index := range intersection {
 		if !f.isUnequivocating(index) {
@@ -294,6 +295,7 @@ func (f *ForkChoiceStore) onBlockAttesterSlashingLocked(attesterSlashing *cltype
 		}
 	}
 	f.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(attesterSlashing), attesterSlashing)
+	return nil
 }
 
 func (f *ForkChoiceStore) verifyOnJustifiedStateLocked(attesterSlashing *cltypes.AttesterSlashing, slashingVersion clparams.StateVersion) error {

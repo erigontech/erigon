@@ -98,9 +98,8 @@ func countLatestMessages(store *ForkChoiceStore) int {
 }
 
 // OnBlock alone must leave the store as the on_block step of the spec fork choice tests does: on_block followed by
-// on_attestation(is_from_block=True) for every attestation in the body, then on_attester_slashing for every attester
-// slashing. The reference store discards the votes and equivocations its OnBlock applied, applies the votes again
-// through OnAttestation with the block as its head, and then restores the equivocations.
+// on_attestation(is_from_block=True) for every attestation in the body, and only then on_attester_slashing for every
+// attester slashing. So the reference store applies the votes without the equivocations of the block.
 func TestOnBlockAppliesBodyAttestations(t *testing.T) {
 	imports := []struct {
 		name   string

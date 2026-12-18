@@ -285,31 +285,44 @@ func TestAttesterSlashingTestPathTakesWriteLock(t *testing.T) {
 type blockSlashingFixture struct {
 	name string
 	load func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState, *state.CachingBeaconState)
-	// The electra fixture blocks carry transactions the payload checks cannot decode, so they are imported without
-	// them and without full validation.
-	fullValidation bool
+	// The electra fixture payloads carry transactions the blob check of newPayload cannot decode.
+	newPayload bool
+	// The phase0 and capella fixture blocks start an epoch, so they are always imported serially.
+	overlapped bool
 }
 
 var blockSlashingFixtures = []blockSlashingFixture{
-	{name: "phase0", load: tests.GetPhase0Random, fullValidation: true},
-	{name: "capella", load: tests.GetCapellaRandom, fullValidation: true},
-	{name: "electra", load: tests.GetElectraRandom},
+	{name: "phase0", load: tests.GetPhase0Random, newPayload: true},
+	{name: "capella", load: tests.GetCapellaRandom, newPayload: true},
+	{name: "electra", load: tests.GetElectraRandom, overlapped: true},
+}
+
+func (f blockSlashingFixture) serialModes() []bool {
+	if f.overlapped {
+		return []bool{false, true}
+	}
+	return []bool{true}
 }
 
 func newBlockSlashingStore(t *testing.T, fixture blockSlashingFixture, serial bool) (*overlapTestStore, *cltypes.SignedBeaconBlock, []uint64) {
 	t.Helper()
 	blocks, anchor, _ := fixture.load()
 	block := blocks[0]
-	if !fixture.fullValidation {
-		block.Block.Body.ExecutionPayload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
-		block.Block.Body.ExecutionPayload.BlobGasUsed = 0
-		block.Block.Body.BlobKzgCommitments = solid.NewStaticListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48)
-	}
 	require.Positive(t, block.Block.Body.AttesterSlashings.Len())
 	intersection, err := attesterSlashingIntersection(block.Block.Body.AttesterSlashings.Get(0))
 	require.NoError(t, err)
 	test := newOverlapTestStore(t, anchor, newReturningEngine(t, execution_client.PayloadStatusValidated, nil), serial)
 	return test, block, intersection
+}
+
+// importBlockSlashingBlock imports the block without publishing it as the head.
+func importBlockSlashingBlock(t *testing.T, test *overlapTestStore, fixture blockSlashingFixture, block *cltypes.SignedBeaconBlock, fullValidation bool) common.Hash {
+	t.Helper()
+	tickOverlapStore(test, block)
+	require.NoError(t, test.store.OnBlock(t.Context(), block, fixture.newPayload, fullValidation, false))
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	return root
 }
 
 func requireEquivocating(t *testing.T, store *ForkChoiceStore, indices []uint64, want bool) {
@@ -325,8 +338,8 @@ func requireEquivocating(t *testing.T, store *ForkChoiceStore, indices []uint64,
 // slashable on the head state.
 func TestOnBlockMarksAttesterSlashingIndicesEquivocating(t *testing.T) {
 	for _, fixture := range blockSlashingFixtures {
-		for _, fullValidation := range slices.Compact([]bool{false, fixture.fullValidation}) {
-			for _, serial := range []bool{false, true} {
+		for _, fullValidation := range []bool{false, true} {
+			for _, serial := range fixture.serialModes() {
 				t.Run(fmt.Sprintf("%s/fullValidation=%t/serial=%t", fixture.name, fullValidation, serial), func(t *testing.T) {
 					test, block, intersection := newBlockSlashingStore(t, fixture, serial)
 					requireEquivocating(t, test.store, intersection, false)
@@ -334,8 +347,7 @@ func TestOnBlockMarksAttesterSlashingIndicesEquivocating(t *testing.T) {
 					subscription := test.store.emitters.Operation().Subscribe(operations)
 					defer subscription.Unsubscribe()
 
-					tickOverlapStore(test, block)
-					require.NoError(t, test.store.OnBlock(t.Context(), block, true, fullValidation, false))
+					importBlockSlashingBlock(t, test, fixture, block, fullValidation)
 
 					requireEquivocating(t, test.store, intersection, true)
 					slashing := block.Block.Body.AttesterSlashings.Get(0)
@@ -354,7 +366,7 @@ func TestOnBlockMarksAttesterSlashingIndicesEquivocating(t *testing.T) {
 }
 
 func TestOnBlockMarksAttesterSlashingIndicesNotYetEquivocating(t *testing.T) {
-	test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], false)
+	test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], true)
 	test.store.mu.Lock()
 	test.store.setUnequivocating(intersection[0])
 	test.store.mu.Unlock()
@@ -365,7 +377,7 @@ func TestOnBlockMarksAttesterSlashingIndicesNotYetEquivocating(t *testing.T) {
 }
 
 func TestOnBlockDoesNotPoolAttesterSlashingOfMarkedIndices(t *testing.T) {
-	test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], false)
+	test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], true)
 	test.store.mu.Lock()
 	for _, index := range intersection {
 		test.store.setUnequivocating(index)
@@ -378,37 +390,17 @@ func TestOnBlockDoesNotPoolAttesterSlashingOfMarkedIndices(t *testing.T) {
 	require.Zero(t, test.store.operationsPool.AttesterSlashingsPool.Len())
 }
 
+// The slashing of the rejected block is valid, so only the order of the block validation and the marking keeps the
+// store unchanged.
 func TestRejectedBlockLeavesAttesterSlashingIndicesUnmarked(t *testing.T) {
 	for _, fixture := range blockSlashingFixtures {
-		t.Run(fixture.name, func(t *testing.T) {
-			test, block, intersection := newBlockSlashingStore(t, fixture, false)
-			slashing := block.Block.Body.AttesterSlashings.Get(0)
-			slashing.Attestation_2.Data = slashing.Attestation_1.Data
-
-			tickOverlapStore(test, block)
-			require.ErrorIs(t, test.store.OnBlock(t.Context(), block, true, false, false), ErrBlockInvalid)
-
-			requireEquivocating(t, test.store, intersection, false)
-		})
-	}
-}
-
-// The block transition checks the slashing against the block's pre-state, but on_attester_slashing checks it against
-// the justified state. Here the justified state has another fork version, so the signatures do not verify there: the
-// block is still imported, and the slashing leaves the store unchanged.
-func TestOnBlockSkipsAttesterSlashingInvalidOnJustifiedState(t *testing.T) {
-	for _, fixture := range blockSlashingFixtures {
-		for _, serial := range []bool{false, true} {
+		for _, serial := range fixture.serialModes() {
 			t.Run(fmt.Sprintf("%s/serial=%t", fixture.name, serial), func(t *testing.T) {
 				test, block, intersection := newBlockSlashingStore(t, fixture, serial)
-				anchorRoot := test.graph.AnchorRoot()
-				require.Equal(t, anchorRoot, test.store.justifiedCheckpoint.Load().(solid.Checkpoint).Root)
-				justified, err := test.store.GetStateAtBlockRoot(anchorRoot)
-				require.NoError(t, err)
-				justified.SetFork(&cltypes.Fork{PreviousVersion: common.Bytes4{0xde, 0xad}, CurrentVersion: common.Bytes4{0xbe, 0xef}})
-				require.NoError(t, test.manager.OnHeadStateWithBlockRoot(justified, anchorRoot))
+				block.Block.StateRoot = common.Hash{0xff}
 
-				importOverlapBlockWithValidation(t, test, block, fixture.fullValidation)
+				tickOverlapStore(test, block)
+				require.ErrorIs(t, test.store.OnBlock(t.Context(), block, fixture.newPayload, true, false), ErrBlockInvalid)
 
 				requireEquivocating(t, test.store, intersection, false)
 				require.Zero(t, test.store.operationsPool.AttesterSlashingsPool.Len())
@@ -417,40 +409,93 @@ func TestOnBlockSkipsAttesterSlashingInvalidOnJustifiedState(t *testing.T) {
 	}
 }
 
-type failingReplayForkGraph struct {
-	fork_graph.ForkGraph
+type justifiedStateForkGraph struct {
+	productionTestForkGraph
+	root    common.Hash
+	state   *state.CachingBeaconState
+	replays int
 }
 
-func (failingReplayForkGraph) ReplayState(common.Hash) (*state.CachingBeaconState, error) {
-	return nil, errors.New("replay failed")
+func (g *justifiedStateForkGraph) ReplayState(root common.Hash) (*state.CachingBeaconState, error) {
+	if root == g.root {
+		g.replays++
+		return g.state, nil
+	}
+	return g.productionTestForkGraph.ReplayState(root)
+}
+
+// The block transition checks the slashing against the block's pre-state, but on_attester_slashing checks it against
+// the justified state. Here only the justified state has another fork version, so the signatures verify on the head
+// state and not on the justified state: the block is still imported, and the slashing leaves the store unchanged.
+func TestOnBlockSkipsAttesterSlashingInvalidOnJustifiedState(t *testing.T) {
+	for _, fixture := range blockSlashingFixtures {
+		for _, serial := range fixture.serialModes() {
+			t.Run(fmt.Sprintf("%s/serial=%t", fixture.name, serial), func(t *testing.T) {
+				test, block, intersection := newBlockSlashingStore(t, fixture, serial)
+				anchorRoot := test.graph.AnchorRoot()
+				require.Equal(t, anchorRoot, test.store.justifiedCheckpoint.Load().(solid.Checkpoint).Root)
+				justified, err := test.store.GetStateAtBlockRoot(anchorRoot)
+				require.NoError(t, err)
+				slashing := block.Block.Body.AttesterSlashings.Get(0)
+				headInputs, err := attesterSlashingInputs(justified, slashing, block.Version())
+				require.NoError(t, err)
+				require.NoError(t, headInputs.verify(slashing))
+				justified.SetFork(&cltypes.Fork{PreviousVersion: common.Bytes4{0xde, 0xad}, CurrentVersion: common.Bytes4{0xbe, 0xef}})
+				graph := &justifiedStateForkGraph{productionTestForkGraph: test.store.forkGraph.(productionTestForkGraph), root: anchorRoot, state: justified}
+				test.store.forkGraph = graph
+
+				importBlockSlashingBlock(t, test, fixture, block, true)
+
+				require.Positive(t, graph.replays)
+				require.Equal(t, anchorRoot, test.manager.HeadRoot())
+				requireEquivocating(t, test.store, intersection, false)
+				require.Zero(t, test.store.operationsPool.AttesterSlashingsPool.Len())
+			})
+		}
+	}
 }
 
 func TestBlockAttesterSlashingNotAppliedLeavesStoreUnchanged(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		setup func(*ForkChoiceStore, *cltypes.AttesterSlashing)
+		name    string
+		setup   func(*ForkChoiceStore, *cltypes.AttesterSlashing)
+		wantErr string
 	}{
-		{"no justified state", func(*ForkChoiceStore, *cltypes.AttesterSlashing) {}},
+		{"no justified state", func(store *ForkChoiceStore, _ *cltypes.AttesterSlashing) {
+			store.justifiedCheckpoint.Store(solid.Checkpoint{Root: common.Hash{0xff}})
+		}, "no state accessible"},
 		{"justified state fails to load", func(store *ForkChoiceStore, _ *cltypes.AttesterSlashing) {
-			store.forkGraph = failingReplayForkGraph{ForkGraph: store.forkGraph}
-		}},
+			store.forkGraph = &failingCheckpointStateForkGraph{ForkGraph: store.forkGraph}
+		}, "checkpoint state unavailable"},
 		{"empty intersection", func(_ *ForkChoiceStore, slashing *cltypes.AttesterSlashing) {
-			slashing.Attestation_2.AttestingIndices = solid.NewRawUint64List(1, nil)
-		}},
+			slashing.Attestation_2.AttestingIndices = solid.NewRawUint64List(1, []uint64{slashing.Attestation_2.AttestingIndices.Get(0) + 1<<32})
+		}, ErrAttesterSlashingEmptyIntersection.Error()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], false)
+			test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], true)
 			store, slashing := test.store, block.Block.Body.AttesterSlashings.Get(0)
 			store.mu.Lock()
-			store.justifiedCheckpoint.Store(solid.Checkpoint{Root: common.Hash{0xff}})
 			tc.setup(store, slashing)
-			store.onBlockAttesterSlashingLocked(slashing, block.Version())
+			err := store.onBlockAttesterSlashingLocked(slashing, block.Version())
 			store.mu.Unlock()
 
+			require.ErrorContains(t, err, tc.wantErr)
 			requireEquivocating(t, store, intersection, false)
 			require.Zero(t, store.operationsPool.AttesterSlashingsPool.Len())
 		})
 	}
+}
+
+func TestBlockAttesterSlashingAppliedOnJustifiedState(t *testing.T) {
+	test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], true)
+	store, slashing := test.store, block.Block.Body.AttesterSlashings.Get(0)
+	store.mu.Lock()
+	err := store.onBlockAttesterSlashingLocked(slashing, block.Version())
+	store.mu.Unlock()
+
+	require.NoError(t, err)
+	requireEquivocating(t, store, intersection, true)
+	require.Equal(t, 1, store.operationsPool.AttesterSlashingsPool.Len())
 }
 
 // A block slashing checked against a justified state from before Electra keeps the Electra indices limit. The config of
@@ -473,9 +518,9 @@ func TestOnBlockAttesterSlashingIndicesLimitFollowsTheBlockFork(t *testing.T) {
 	require.NoError(t, anchor.CopyInto(justified))
 	justified.SetVersion(clparams.DenebVersion)
 	require.Greater(t, uint64(len(intersection)), state.MaxIndexedAttestationIndices(&justifiedCfg, justified.Version()))
-	require.NoError(t, test.manager.OnHeadStateWithBlockRoot(justified, anchorRoot))
+	require.NoError(t, test.manager.OnOwnedHeadStateWithBlockRoot(justified, anchorRoot))
 
-	importOverlapBlockWithValidation(t, test, block, false)
+	importBlockSlashingBlock(t, test, blockSlashingFixtures[2], block, false)
 
 	requireEquivocating(t, test.store, intersection, true)
 }
@@ -485,8 +530,8 @@ func TestOnBlockAttesterSlashingIndicesLimitFollowsTheBlockFork(t *testing.T) {
 func TestOnBlockAttesterSlashingRemovesVoteWeight(t *testing.T) {
 	for _, fixture := range blockSlashingFixtures {
 		t.Run(fixture.name, func(t *testing.T) {
-			test, block, intersection := newBlockSlashingStore(t, fixture, false)
-			root := importOverlapBlockWithValidation(t, test, block, fixture.fullValidation)
+			test, block, intersection := newBlockSlashingStore(t, fixture, !fixture.overlapped)
+			root := importBlockSlashingBlock(t, test, fixture, block, true)
 			store := test.store
 			justified := store.justifiedCheckpoint.Load().(solid.Checkpoint)
 			cs, err := store.getCheckpointState(justified)
@@ -516,20 +561,30 @@ func TestOnBlockAttesterSlashingRemovesVoteWeight(t *testing.T) {
 }
 
 func TestBlockAndGossipAttesterSlashingsConcurrently(t *testing.T) {
-	test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], false)
+	test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], true)
 	slashing := block.Block.Body.AttesterSlashings.Get(0)
 	tickOverlapStore(test, block)
+	errs := make(chan error, 4*20*2)
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Go(func() {
 			for range 20 {
-				_ = test.store.OnAttesterSlashing(slashing, false, false)
-				_, _, _ = test.store.GetHead(nil)
+				if err := test.store.OnAttesterSlashing(slashing, false, false); !errors.Is(err, ErrIgnore) {
+					errs <- err
+				}
+				if _, _, err := test.store.GetHead(nil); err != nil {
+					errs <- err
+				}
 			}
 		})
 	}
 	require.NoError(t, test.store.OnBlock(t.Context(), block, true, true, false))
 	wg.Wait()
+	close(errs)
 
+	for err := range errs {
+		require.NoError(t, err)
+	}
 	requireEquivocating(t, test.store, intersection, true)
+	require.Equal(t, 1, test.store.operationsPool.AttesterSlashingsPool.Len())
 }
