@@ -1784,7 +1784,7 @@ func TestFetchBoundsQueuedBatch(t *testing.T) {
 					}
 					received++
 					wg.Add(1)
-					return &sentryproto.InboundMessage{Id: sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, Data: make([]byte, tc.bytes)}, nil
+					return &sentryproto.InboundMessage{Id: sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, Data: make([]byte, tc.bytes), PeerId: peerID}, nil
 				}}
 				client.EXPECT().Messages(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
 				require.NoError(t, fetch.receiveMessage(t.Context(), client))
@@ -1909,7 +1909,7 @@ func TestFetchSerializesBatchFlushes(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- fetch.receiveMessage(t.Context(), client) }()
 
-		message := &sentryproto.InboundMessage{Id: sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66}
+		message := &sentryproto.InboundMessage{Id: sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, PeerId: peerID}
 		messages <- message
 		<-started
 		for range 257 {

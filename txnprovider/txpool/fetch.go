@@ -197,6 +197,12 @@ func NewFetch(
 	return f
 }
 
+// ConvertH512ToHash dereferences all four parts, which may be absent in a sentry message.
+func isFullPeerID(id *typesproto.H512) bool {
+	hi, lo := id.GetHi(), id.GetLo()
+	return hi.GetHi() != nil && hi.GetLo() != nil && lo.GetHi() != nil && lo.GetLo() != nil
+}
+
 // peerHash maps a peer's H512 id to the 64-bit hash we use as part of the
 // announcements LRU key and as a sanity check on lookup. The check is
 // probabilistic (64-bit birthday ~4B peers before a collision is likely) —
@@ -968,6 +974,13 @@ func (f *Fetch) receiveMessage(ctx context.Context, sentryClient sentryproto.Sen
 			return nil
 		}
 
+		if !isFullPeerID(req.PeerId) {
+			if f.wg != nil {
+				f.wg.Done()
+			}
+			continue
+		}
+
 		if req.Id == sentryproto.MessageId_POOLED_TRANSACTIONS_66 {
 			if id, err := pooledTransactions66RequestID(req.Data); err == nil {
 				f.releaseRetry(fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)}, id)
@@ -1360,7 +1373,7 @@ func (f *Fetch) receivePeer(sentryClient sentryproto.SentryClient) error {
 }
 
 func (f *Fetch) handleNewPeer(sentryClient sentryproto.SentryClient, req *sentryproto.PeerEvent) error {
-	if req == nil {
+	if !isFullPeerID(req.GetPeerId()) {
 		return nil
 	}
 	switch req.EventId {
