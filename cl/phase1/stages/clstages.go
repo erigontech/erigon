@@ -105,6 +105,7 @@ type Cfg struct {
 	chainTipGap                  *chainTipGap
 	chainTipGapPartPending       bool // ForkChoice selected the next ForwardSync run as a part of chainTipGap
 	chainTipGapRetrySlot         uint64
+	chainTipGapPeerRetrySlot     map[string]uint64
 	// chainTipResumeSlot is the slot after a capped window, so a run of skipped slots longer than one request is crossed.
 	chainTipResumeSlot atomic.Uint64
 	pendingTipFetch    *chainTipFetch

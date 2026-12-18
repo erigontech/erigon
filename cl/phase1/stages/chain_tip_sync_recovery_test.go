@@ -2953,8 +2953,6 @@ func TestChainTipAncestorLookupRecordsNoGapWhenThePeerFails(t *testing.T) {
 	require.Nil(t, f.cfg.chainTipGap)
 }
 
-// A peer can serve unlinked chains at will, so a new gap waits one epoch after a linked gap and four epochs after a
-// gap that ForwardSync did not link. An open gap is kept.
 func TestChainTipAncestorLookupBacksOffAfterAGap(t *testing.T) {
 	for _, tc := range []struct {
 		linked bool
@@ -2979,6 +2977,66 @@ func TestChainTipAncestorLookupBacksOffAfterAGap(t *testing.T) {
 		slot++
 		f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
 		require.NotNil(t, f.cfg.chainTipGap, "linked %v", tc.linked)
+	}
+}
+
+func TestChainTipGapBackoffIsPerPeer(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip, _ := f.gapBelowTheLookupWindow()
+	start, slotsPerEpoch := tip.Block.Slot, f.cfg.beaconCfg.SlotsPerEpoch
+	slot := start
+	f.pinCurrentSlot(&slot)
+	f.tickTo(slot)
+
+	recordChainTipGap(f.cfg, "first", tip, start-ancestorLookupWindow)
+	require.NotNil(t, f.cfg.chainTipGap)
+	endChainTipGap(f.cfg, true)
+
+	slot = start + slotsPerEpoch - 1
+	f.process(slot, make(map[common.Hash]error), tip)
+	require.Nil(t, f.cfg.chainTipGap, "all peers wait one epoch")
+
+	slot++
+	f.process(slot, make(map[common.Hash]error), tip)
+	require.NotNil(t, f.cfg.chainTipGap, "a different peer can start recovery after one epoch")
+	require.Equal(t, ancestorPeer, f.cfg.chainTipGap.peer)
+	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
+	require.NotNil(t, f.cfg.chainTipGap)
+	require.NotNil(t, f.cfg.chainTipGap.fork)
+	endChainTipGap(f.cfg, true)
+
+	slot = start + 4*slotsPerEpoch - 1
+	recordChainTipGap(f.cfg, "first", tip, start-ancestorLookupWindow)
+	require.Nil(t, f.cfg.chainTipGap, "a second failure must preserve the first peer's deadline")
+	slot++
+	recordChainTipGap(f.cfg, ancestorPeer, tip, start-ancestorLookupWindow)
+	require.Nil(t, f.cfg.chainTipGap, "the second peer's deadline is one epoch later")
+	recordChainTipGap(f.cfg, "first", tip, start-ancestorLookupWindow)
+	require.NotNil(t, f.cfg.chainTipGap)
+	endChainTipGap(f.cfg, false)
+	require.NotContains(t, f.cfg.chainTipGapPeerRetrySlot, "first")
+	require.Contains(t, f.cfg.chainTipGapPeerRetrySlot, ancestorPeer)
+
+	slot += slotsPerEpoch
+	f.process(slot, make(map[common.Hash]error), tip)
+	require.NotNil(t, f.cfg.chainTipGap)
+}
+
+func TestChainTipGapBackoffBoundsPeerRotation(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip, _ := f.gapBelowTheLookupWindow()
+	slot := tip.Block.Slot
+	f.pinCurrentSlot(&slot)
+
+	for i, peer := range []string{"a", "b", "c", "d", "e"} {
+		recordChainTipGap(f.cfg, peer, tip, tip.Block.Slot-ancestorLookupWindow)
+		require.NotNil(t, f.cfg.chainTipGap)
+		if i == 1 {
+			slot-- // The local clock moves back during recovery.
+		}
+		endChainTipGap(f.cfg, true)
+		require.Len(t, f.cfg.chainTipGapPeerRetrySlot, min(i+1, 4))
+		slot = f.cfg.chainTipGapRetrySlot
 	}
 }
 
@@ -3123,7 +3181,7 @@ func TestChainTipGapEndsWhenLinkedOrFinalized(t *testing.T) {
 		f.cfg.chainTipGap.slot = f.cfg.forkChoice.FinalizedCheckpoint().Epoch * f.cfg.beaconCfg.SlotsPerEpoch
 		require.False(t, chainTipGapOpen(f.cfg))
 		require.Nil(t, f.cfg.chainTipGap)
-		require.Equal(t, f.cfg.ethClock.GetCurrentSlot()+chainTipGapUnlinkedBackoffEpochs*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
+		require.Equal(t, f.cfg.ethClock.GetCurrentSlot()+chainTipGapUnlinkedBackoffEpochs*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapPeerRetrySlot[ancestorPeer])
 	})
 }
 
@@ -3162,7 +3220,7 @@ func TestChainTipGapEndsWhenAPartPassesItsBlock(t *testing.T) {
 	finishChainTipGapPart(f.cfg, gap, f.parent.Block.Slot, gap.slot, true, false)
 
 	require.Nil(t, f.cfg.chainTipGap)
-	require.Equal(t, slot+chainTipGapUnlinkedBackoffEpochs*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
+	require.Equal(t, slot+chainTipGapUnlinkedBackoffEpochs*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapPeerRetrySlot[ancestorPeer])
 }
 
 // The fork point search follows the gap's branch by parent root, so a peer that serves another branch below the gap's
@@ -3180,7 +3238,7 @@ func TestForwardSyncEndsAGapWhosePeerServesAnotherBranch(t *testing.T) {
 	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, Args{}))
 
 	require.Nil(t, f.cfg.chainTipGap)
-	require.Equal(t, slot+chainTipGapUnlinkedBackoffEpochs*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
+	require.Equal(t, slot+chainTipGapUnlinkedBackoffEpochs*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapPeerRetrySlot[ancestorPeer])
 	_, imported := f.cfg.forkChoice.GetHeader(ancestors[0].Block.ParentRoot)
 	require.True(t, imported)
 	root, err := ancestors[0].Block.HashSSZ()
@@ -3378,7 +3436,7 @@ func TestForwardSyncContinuesAForkPointSearchThroughSlowPartialAnswers(t *testin
 				}
 				require.Nil(t, f.cfg.chainTipGap)
 				require.False(t, gapPartSelected(t, f.cfg))
-				require.Equal(t, slot+4*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
+				require.Equal(t, slot+4*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapPeerRetrySlot[ancestorPeer])
 			})
 		})
 	}
@@ -3649,7 +3707,7 @@ func TestForwardSyncGapPartBoundsFlushRetries(t *testing.T) {
 		p.run(t, p.branch[:2]...)
 		require.Equal(t, 3, p.collector.flushCalls)
 		require.Nil(t, p.cfg.chainTipGap)
-		require.Equal(t, p.cfg.ethClock.GetCurrentSlot()+4*p.cfg.beaconCfg.SlotsPerEpoch, p.cfg.chainTipGapRetrySlot)
+		require.Equal(t, p.cfg.ethClock.GetCurrentSlot()+4*p.cfg.beaconCfg.SlotsPerEpoch, p.cfg.chainTipGapPeerRetrySlot[ancestorPeer])
 	})
 }
 

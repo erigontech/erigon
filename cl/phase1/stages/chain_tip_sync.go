@@ -476,15 +476,13 @@ const chainTipGapEnvelopeFails = 3
 // otherwise keep the gap open indefinitely.
 const chainTipGapFlushFails = 3
 
-// chainTipGapUnlinkedBackoffEpochs is how long the node waits for a new gap after a gap ended because its branch did not
-// link, as the peer can serve the same branch again. A gap that linked, or whose fork point search got no answer, waits
-// one epoch.
 const chainTipGapUnlinkedBackoffEpochs = 4
 
-// recordChainTipGap records a gap that a later ForwardSync part handles. An open gap is kept, and a new one is recorded
-// only from cfg.chainTipGapRetrySlot.
 func recordChainTipGap(cfg *Cfg, peer string, orphan *cltypes.SignedBeaconBlock, windowStart uint64) {
-	if chainTipGapOpen(cfg) || cfg.ethClock.GetCurrentSlot() < cfg.chainTipGapRetrySlot {
+	if chainTipGapOpen(cfg) {
+		return
+	}
+	if cfg.ethClock.GetCurrentSlot() < max(cfg.chainTipGapRetrySlot, cfg.chainTipGapPeerRetrySlot[peer]) {
 		return
 	}
 	log.Info("[chainTipSync] the ancestor lookup window does not link a chain-tip block, recording a gap for forward sync",
@@ -516,15 +514,25 @@ func chainTipGapOpen(cfg *Cfg) bool {
 	return true
 }
 
-// endChainTipGap drops the gap and sets the first slot at which a new one can be recorded: after
-// chainTipGapUnlinkedBackoffEpochs if unlinked, otherwise after one epoch.
+// Only the peer that served an unlinked branch waits longer. Spacing gap
+// completions by at least one epoch bounds the map to four peers.
 func endChainTipGap(cfg *Cfg, unlinked bool) {
-	backoff := uint64(1)
+	// This gap started at or after the previous deadline, even if the clock moved back.
+	slot := max(cfg.ethClock.GetCurrentSlot(), cfg.chainTipGapRetrySlot)
+	slotsPerEpoch := cfg.beaconCfg.SlotsPerEpoch
+	cfg.chainTipGapRetrySlot = slot + slotsPerEpoch
+	for peer, retry := range cfg.chainTipGapPeerRetrySlot {
+		if retry <= slot {
+			delete(cfg.chainTipGapPeerRetrySlot, peer)
+		}
+	}
 	if unlinked {
-		backoff = chainTipGapUnlinkedBackoffEpochs
+		if cfg.chainTipGapPeerRetrySlot == nil {
+			cfg.chainTipGapPeerRetrySlot = make(map[string]uint64)
+		}
+		cfg.chainTipGapPeerRetrySlot[cfg.chainTipGap.peer] = slot + chainTipGapUnlinkedBackoffEpochs*slotsPerEpoch
 	}
 	cfg.chainTipGap = nil
-	cfg.chainTipGapRetrySlot = cfg.ethClock.GetCurrentSlot() + backoff*cfg.beaconCfg.SlotsPerEpoch
 }
 
 var errChainTipGapNotLinked = errors.New("the branch of the chain-tip gap does not link to fork choice")

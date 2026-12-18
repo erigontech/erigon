@@ -113,8 +113,6 @@ func TestForwardSyncStartSlot(t *testing.T) {
 	require.EqualValues(t, 64, forwardSyncStartSlot(1000, 64, 63, &chainTipGap{next: 10}), "not below the finalized slot")
 }
 
-// A ForwardSync part that makes no progress ends the gap without linking it, so the next gap waits for the long
-// back-off.
 func TestForwardSyncEndsAChainTipGapWithoutProgress(t *testing.T) {
 	cfg, _, _, _, _, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
 	anchorSlot := cfg.forkChoice.AnchorSlot()
@@ -126,12 +124,12 @@ func TestForwardSyncEndsAChainTipGapWithoutProgress(t *testing.T) {
 	cfg.ethClock = clock
 	fork := cltypes.NewSignedBeaconBlock(cfg.beaconCfg, clparams.GloasVersion)
 	fork.Block.Slot = anchorSlot + 1
-	cfg.chainTipGap = &chainTipGap{parent: common.Hash{1}, slot: anchorSlot + 10, fork: fork, next: anchorSlot}
+	cfg.chainTipGap = &chainTipGap{peer: ancestorPeer, parent: common.Hash{1}, slot: anchorSlot + 10, fork: fork, next: anchorSlot}
 
 	require.NoError(t, forwardSync(t.Context(), log.Root(), cfg, Args{}))
 
 	require.Nil(t, cfg.chainTipGap)
-	require.Equal(t, anchorSlot+chainTipGapUnlinkedBackoffEpochs*cfg.beaconCfg.SlotsPerEpoch, cfg.chainTipGapRetrySlot)
+	require.Equal(t, anchorSlot+chainTipGapUnlinkedBackoffEpochs*cfg.beaconCfg.SlotsPerEpoch, cfg.chainTipGapPeerRetrySlot[ancestorPeer])
 }
 
 // Forward sync imports blocks without their columns, so it asks for a backfill of the range it

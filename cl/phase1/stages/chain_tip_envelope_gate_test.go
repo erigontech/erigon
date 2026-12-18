@@ -226,7 +226,7 @@ func (f *envelopeGateFixture) openGap(fork *cltypes.SignedBeaconBlock) *chainTip
 	clock := &steppedClock{EthereumClock: f.cfg.ethClock, slotsPerEpoch: f.cfg.beaconCfg.SlotsPerEpoch}
 	clock.slot.Store(slot)
 	f.cfg.ethClock = clock
-	gap := &chainTipGap{parent: common.Hash{1}, slot: slot + 10, fork: fork, next: slot - 1}
+	gap := &chainTipGap{peer: ancestorPeer, parent: common.Hash{1}, slot: slot + 10, fork: fork, next: slot - 1}
 	f.cfg.chainTipGap = gap
 	return gap
 }
@@ -375,7 +375,7 @@ func TestChainTipGapWaitsForForkParentColumns(t *testing.T) {
 					require.Same(t, gap, f.cfg.chainTipGap)
 				} else {
 					require.Nil(t, f.cfg.chainTipGap)
-					require.Equal(t, f.full.Block.Slot+4*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
+					require.Equal(t, f.full.Block.Slot+4*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapPeerRetrySlot[ancestorPeer])
 				}
 			})
 		})
@@ -393,7 +393,7 @@ func (f *envelopeGateFixture) requireGapDownload(t *testing.T, gap *chainTipGap,
 	if tc.invalid {
 		require.False(t, download)
 		require.Nil(t, f.cfg.chainTipGap)
-		require.Equal(t, gap.fork.Block.Slot+4*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
+		require.Equal(t, gap.fork.Block.Slot+4*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapPeerRetrySlot[ancestorPeer])
 		require.Zero(t, f.sentinel.calls)
 		return
 	}
@@ -468,7 +468,7 @@ func TestChainTipGapEndsAfterRepeatedForkParentEnvelopeFailures(t *testing.T) {
 	require.NoError(t, forwardSync(failed, log.Root(), f.cfg, Args{}))
 
 	require.Nil(t, f.cfg.chainTipGap)
-	require.Equal(t, f.full.Block.Slot+4*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
+	require.Equal(t, f.full.Block.Slot+4*f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapPeerRetrySlot[ancestorPeer])
 }
 
 func TestChainTipBatchRejectsUnsignedFullChildBeforeFetchingParentEnvelope(t *testing.T) {
