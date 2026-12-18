@@ -164,14 +164,17 @@ func PersistedReceiptsServed() bool { return !rpcDisableRCache && !dbg.AssertEna
 var rpcDisableRLRU = dbg.EnvBool("RPC_DISABLE_RLRU", false)
 
 // PersistedReceipt returns the receipt from the persistent cache without generating it; ok is false
-// when the receipt is not served from there.
-func (g *Generator) PersistedReceipt(ctx context.Context, tx kv.TemporalTx, header *types.Header, txIndex int, txNum uint64) (*types.Receipt, bool, error) {
+// when the receipt is not served from there. A zero txnHash is read from the block.
+func (g *Generator) PersistedReceipt(ctx context.Context, tx kv.TemporalTx, header *types.Header, txIndex int, txNum uint64, txnHash common.Hash) (*types.Receipt, bool, error) {
 	if !PersistedReceiptsServed() {
 		return nil, false, nil
 	}
-	txnHash, ok, err := g.blockReader.TxnHashByIdxInBlock(ctx, tx, header.Number.Uint64(), txNum, txIndex)
-	if err != nil || !ok {
-		return nil, false, err
+	if txnHash == (common.Hash{}) {
+		h, ok, err := g.blockReader.TxnHashByIdxInBlock(ctx, tx, header.Number.Uint64(), txNum, txIndex)
+		if err != nil || !ok {
+			return nil, false, err
+		}
+		txnHash = h
 	}
 	view := g.filters.WithTemporalOverlay(tx)
 	receipt, ok, err := readPersistedReceipt(view, header.Number.Uint64(), header.Hash(), txnHash, txNum, txIndex)
