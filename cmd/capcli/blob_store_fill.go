@@ -81,6 +81,15 @@ func (r *fillReport) add(slots *[]uint64, slot uint64) {
 	*slots = append(*slots, slot)
 }
 
+func validateBlobEndpoints(endpoints []string) error {
+	for i, endpoint := range endpoints {
+		if !blobfetch.ValidEndpoint(endpoint) {
+			return fmt.Errorf("--endpoint %d is not an http or https URL with a host", i+1)
+		}
+	}
+	return nil
+}
+
 func (b *BlobArchiveStoreFill) Run(ctx context.Context) error {
 	_, beaconConfig, _, err := clparams.GetConfigsByNetworkName(b.Chain)
 	if err != nil {
@@ -93,10 +102,8 @@ func (b *BlobArchiveStoreFill) Run(ctx context.Context) error {
 	if len(b.Endpoints) == 0 && !b.DryRun {
 		return errors.New("--endpoint is required unless --dry-run is set")
 	}
-	for i, endpoint := range b.Endpoints {
-		if !blobfetch.ValidEndpoint(endpoint) {
-			return fmt.Errorf("--endpoint %d is not an http or https URL with a host", i+1)
-		}
+	if err := validateBlobEndpoints(b.Endpoints); err != nil {
+		return err
 	}
 
 	// Open, not New: New creates the datadir's directories, and a dry run writes nothing.

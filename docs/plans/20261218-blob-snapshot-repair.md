@@ -36,9 +36,9 @@ Facts behind the design (research `caplin-epic-delivery.org` F29, F30): after th
 
 ### Task 1: Rebuild whole frozen blob segments from beacon APIs
 
-- [ ] Command `blob-snapshots-repair` with `--chain`, `--datadir`, `--endpoint` (repeatable, required), `--from-slot`, `--to-slot`.
-- [ ] Range and lock checks; per-segment fill, dump, check, rollback.
-- [ ] Follow-up integrity check limited to the repaired segments.
+- [x] Command `blob-snapshots-repair` with `--chain`, `--datadir`, `--endpoint` (repeatable, required), `--from-slot`, `--to-slot`.
+- [x] Range and lock checks; per-segment fill, dump, check, rollback.
+- [x] Follow-up integrity check limited to the repaired segments.
 
 Entry points (new):
 

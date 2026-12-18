@@ -64,6 +64,7 @@ func commands() []*cli.Command {
 		(&BenchmarkNode{}).command(),
 		(&BlobArchiveStoreCheck{}).command(),
 		(&BlobArchiveStoreFill{}).command(),
+		(&BlobSnapshotsRepair{}).command(),
 		(&DumpBlobsSnapshots{}).command(),
 		(&CheckBlobsSnapshots{}).command(),
 		(&CheckBlobsSnapshotsCount{}).command(),
@@ -279,6 +280,26 @@ func (b *BlobArchiveStoreFill) command() *cli.Command {
 				return err
 			}
 			return b.Run(ctx)
+		},
+	}
+}
+
+func (r *BlobSnapshotsRepair) command() *cli.Command {
+	endpoint := &cli.StringSliceFlag{Name: blobStoreFillEndpointFlag.Name, Usage: blobStoreFillEndpointFlag.Usage, Required: true}
+	to := &cli.Uint64Flag{Name: blobStoreFillToSlotFlag.Name, Usage: "first slot after the last segment to repair", Required: true}
+	return &cli.Command{
+		Name:  "blob-snapshots-repair",
+		Usage: "rebuild whole frozen blob segments from beacon API endpoints on a stopped node",
+		Flags: []cli.Flag{&cliutils.ChainFlag, &cliutils.DataDirFlag, endpoint, blobStoreFillFromSlotFlag, to},
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			r.chainCfg.fromCmd(cmd)
+			if err := r.outputFolder.fromCmd(cmd); err != nil {
+				return err
+			}
+			r.Endpoints = cmd.StringSlice(endpoint.Name)
+			r.FromSlot = cmd.Uint64(blobStoreFillFromSlotFlag.Name)
+			r.ToSlot = cmd.Uint64(to.Name)
+			return r.Run(ctx)
 		},
 	}
 }
