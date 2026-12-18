@@ -45,25 +45,10 @@ type CallResults struct {
 	execError string
 }
 
-// Type alias for a function we can make calls through synchronously.
-// Returns the call result and state proof for each call.
-type Call func(common.Address, []byte) (CallResults, error)
-
 // A system-calling closure. Enacts calls on a block's state from the system address.
 type SystemCall func(common.Address, []byte) (CallResults, error)
 
-type client interface {
-	CallAtBlockHash(common.Hash, common.Address, []byte) (CallResults, error)
-	CallAtLatestBlock(common.Address, []byte) (CallResults, error)
-	SystemCallAtBlockHash(blockHash common.Hash, contract common.Address, data []byte) (CallResults, error)
-}
-
 type ValidatorSet interface {
-	// Get the default "Call" helper, for use in general operation.
-	// TODO [keorn]: this is a hack intended to migrate off of
-	// a strict dependency on state always being available.
-	defaultCaller(blockHash common.Hash) (Call, error)
-
 	// Called for each new block this node is creating.  If this block is
 	// the first block of an epoch, this is called *after* `on_epoch_begin()`,
 	// but with the same parameters.
@@ -193,18 +178,10 @@ type ValidatorSet interface {
 }
 
 func get(s ValidatorSet, h common.Hash, nonce uint, call rules.Call) (common.Address, error) {
-	//d, err := s.defaultCaller(h)
-	//if err != nil {
-	//	return common.Address{}, err
-	//}
 	return s.getWithCaller(h, nonce, call)
 }
 
 func count(s ValidatorSet, h common.Hash, call rules.Call) (uint64, error) {
-	//d, err := s.defaultCaller(h)
-	//if err != nil {
-	//	return 0, err
-	//}
 	return s.countWithCaller(h, call)
 }
 
@@ -237,14 +214,6 @@ func NewMulti(m map[uint64]ValidatorSet) *Multi {
 	multi := &Multi{sorted: list}
 	multi.Sort()
 	return multi
-}
-
-func (s *Multi) defaultCaller(blockHash common.Hash) (Call, error) {
-	set, ok := s.correctSet(blockHash)
-	if !ok {
-		return nil, fmt.Errorf("no validator set for given blockHash: %x", blockHash)
-	}
-	return set.defaultCaller(blockHash)
 }
 
 func (s *Multi) getWithCaller(parentHash common.Hash, nonce uint, caller rules.Call) (common.Address, error) {
@@ -331,10 +300,6 @@ func (s *SimpleList) onCloseBlock(_header *types.Header, _address common.Address
 	return nil
 }
 
-func (s *SimpleList) defaultCaller(blockHash common.Hash) (Call, error) {
-	return nil, nil // simple list doesn't require calls
-}
-
 func (s *SimpleList) getWithCaller(parentHash common.Hash, nonce uint, caller rules.Call) (common.Address, error) {
 	if len(s.validators) == 0 {
 		return common.Address{}, errors.New("cannot operate with an empty validator set")
@@ -369,8 +334,7 @@ type ValidatorSafeContract struct {
 	// with POSDAO modifications.
 	posdaoTransition *uint64
 
-	abi    abi.ABI
-	client client
+	abi abi.ABI
 }
 
 func NewValidatorSafeContract(contractAddress common.Address, posdaoTransition *uint64) *ValidatorSafeContract {
@@ -455,16 +419,6 @@ func (s *ValidatorSafeContract) epochSet(firstInEpoch bool, num uint64, setProof
 		}
 		_ = setProof
 	*/
-}
-
-// inter-contract proofs are a header and receipts.
-// checking will involve ensuring that the receipts match the header and
-// extracting the validator set from the receipts.
-// nolint
-func (s *ValidatorSafeContract) defaultCaller(blockHash common.Hash) (Call, error) {
-	return func(addr common.Address, data []byte) (CallResults, error) {
-		return s.client.CallAtBlockHash(blockHash, addr, data)
-	}, nil
 }
 
 func (s *ValidatorSafeContract) getWithCaller(blockHash common.Hash, nonce uint, caller rules.Call) (common.Address, error) {
@@ -754,10 +708,6 @@ type ValidatorContract struct {
 
 func (s *ValidatorContract) epochSet(firstInEpoch bool, num uint64, proof []byte, call rules.SystemCall) (SimpleList, common.Hash, error) {
 	return s.validators.epochSet(firstInEpoch, num, proof, call)
-}
-
-func (s *ValidatorContract) defaultCaller(blockHash common.Hash) (Call, error) {
-	return s.validators.defaultCaller(blockHash)
 }
 
 func (s *ValidatorContract) getWithCaller(parentHash common.Hash, nonce uint, caller rules.Call) (common.Address, error) {
