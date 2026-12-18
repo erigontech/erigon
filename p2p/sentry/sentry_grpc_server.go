@@ -775,7 +775,7 @@ func NewGrpcServer(ctx context.Context, dialCandidates func() enode.Iterator, re
 			defer ss.sendGonePeerToClients(gointerfaces.ConvertHashToH512(peerID))
 			defer peerInfo.Close()
 			// note for consistency we want to delete the peer before send the disconnect event via sendGonePeerToClients
-			defer ss.deletePeer(peerID)
+			defer ss.deletePeerInfo(peerInfo)
 
 			cap := p2p.Cap{Name: eth.ProtocolName, Version: protocol}
 
@@ -986,13 +986,17 @@ func (ss *GrpcServer) removePeer(peerID [64]byte, reason *p2p.PeerError) {
 }
 
 func (ss *GrpcServer) removePeerInfo(peerInfo *PeerInfo, reason *p2p.PeerError) {
+	ss.deletePeerInfo(peerInfo)
+	peerInfo.Remove(reason)
+}
+
+func (ss *GrpcServer) deletePeerInfo(peerInfo *PeerInfo) {
 	store := ss.peers.Load()
 	store.mu.Lock()
+	defer store.mu.Unlock()
 	if store.peers[peerInfo.ID()] == peerInfo {
 		delete(store.peers, peerInfo.ID())
 	}
-	store.mu.Unlock()
-	peerInfo.Remove(reason)
 }
 
 func (ss *GrpcServer) loadAndDeletePeer(peerID [64]byte) (*PeerInfo, bool) {
