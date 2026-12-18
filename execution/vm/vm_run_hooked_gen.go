@@ -51,13 +51,10 @@ func (evm *EVM) runHooked(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		if err != nil && evm.config.OnInitCodeOverrideError != nil {
 			evm.reportCreateError(callContext, err)
 		}
-		// EIP-8037: snapshot the spilled portion and derive the frame's net
-		// state-gas usage from the reservoir delta before callContext.put()
-		// clears them. A state charge lowers stateGas (or raises stateGasSpill
-		// on spill) and a refill reverses it, so the net used (signed) is
-		// (initialReservoir - stateGas) + stateGasSpill. gasUsed.Execution is
-		// derived uniformly by evm.call/evm.create's defer from the final
-		// gasRemaining (covers precompile/no-code paths and the revert burn).
+		// Under EIP-8037, state gas can spill into execution gas and refills
+		// can make net usage negative. Record both the spill and the net usage
+		// before evm.putCallContext resets the spill counter. The caller computes
+		// execution gas after accounting for any gas burned on failure.
 		gasUsed.StateSpill = callContext.stateGasSpill
 		gasUsed.State = int64(gas.State) - int64(callContext.Gas().State) + int64(callContext.stateGasSpill)
 		evm.putCallContext(callContext)
@@ -67,8 +64,8 @@ func (evm *EVM) runHooked(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		evm.depth--
 	}()
 
-	// Registered after the cleanup defer so LIFO runs it first: the tracer needs
-	// the stacks before callContext.put() returns them to the pool.
+	// Register this defer last so the tracer sees the stack and memory
+	// before evm.putCallContext resets them.
 	if anyTrace && debug {
 		defer func() {
 			if err == nil {
@@ -751,6 +748,13 @@ run:
 						pc++
 						continue run
 					}
+				case SLOTNUM:
+					if jt[SLOTNUM].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
+						gasLeft -= GasQuickStep
+						callContext.Stack.pushRef().SetUint64(evm.Context.SlotNumber)
+						pc++
+						continue run
+					}
 				case PC:
 					if sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
@@ -1002,7 +1006,8 @@ run:
 			var dynamicCost mdgas.MdGasCost
 			dynamicCost, err = operation.dynamicGas(evm, callContext, callContext.Gas(), memorySize)
 			if err != nil {
-				if !errors.Is(err, ErrOutOfGas) {
+				// Proof target checks run before the call's gas is calculated.
+				if !errors.Is(err, ErrOutOfGas) && !errors.Is(err, ErrProofStaticCallTarget) {
 					err = fmt.Errorf("%w: %w", ErrOutOfGas, err)
 				}
 				return nil, callContext.Gas(), mdgas.MdGasUsage{}, err
@@ -1053,4 +1058,4 @@ run:
 
 // fastPathMask holds the ops runHooked runs without the opcode hook: the fast-path
 // ops and the STOP past the end of the code.
-var fastPathMask = tracing.NewOpcodeMask(byte(STOP), byte(PUSH1), byte(PUSH2), byte(ADD), byte(POP), byte(JUMPDEST), byte(JUMP), byte(JUMPI), byte(SUB), byte(MUL), byte(DIV), byte(LT), byte(GT), byte(EQ), byte(AND), byte(ISZERO), byte(CALLVALUE), byte(MLOAD), byte(MSTORE), byte(PUSH0), byte(MCOPY), byte(PUSH3), byte(PUSH4), byte(PUSH5), byte(PUSH6), byte(PUSH7), byte(PUSH8), byte(PUSH9), byte(PUSH10), byte(PUSH11), byte(PUSH12), byte(PUSH13), byte(PUSH14), byte(PUSH15), byte(PUSH16), byte(PUSH17), byte(PUSH18), byte(PUSH19), byte(PUSH20), byte(PUSH21), byte(PUSH22), byte(PUSH23), byte(PUSH24), byte(PUSH25), byte(PUSH26), byte(PUSH27), byte(PUSH28), byte(PUSH29), byte(PUSH30), byte(PUSH31), byte(PUSH32), byte(DUP1), byte(DUP2), byte(DUP3), byte(DUP4), byte(DUP5), byte(DUP6), byte(DUP7), byte(DUP8), byte(SWAP1), byte(SWAP2), byte(SWAP3), byte(SWAP4), byte(SWAP5), byte(SWAP6), byte(SWAP7), byte(SWAP8), byte(SWAP9), byte(SWAP10), byte(SWAP11), byte(SWAP12), byte(SWAP13), byte(SWAP14), byte(SWAP15), byte(SWAP16), byte(SIGNEXTEND), byte(SLT), byte(SGT), byte(OR), byte(XOR), byte(NOT), byte(BYTE), byte(SHL), byte(SHR), byte(SAR), byte(ADDRESS), byte(ORIGIN), byte(CALLER), byte(CALLDATASIZE), byte(CALLDATALOAD), byte(CODESIZE), byte(GASPRICE), byte(RETURNDATASIZE), byte(COINBASE), byte(TIMESTAMP), byte(NUMBER), byte(DIFFICULTY), byte(GASLIMIT), byte(CHAINID), byte(BASEFEE), byte(BLOBBASEFEE), byte(PC), byte(MSIZE), byte(MSTORE8), byte(GAS), byte(CALLDATACOPY), byte(CODECOPY), byte(RETURNDATACOPY), byte(BLOBHASH), byte(CLZ), byte(DUPN), byte(SWAPN), byte(EXCHANGE), byte(DUP9), byte(DUP10), byte(DUP11), byte(DUP12), byte(DUP13), byte(DUP14), byte(DUP15), byte(DUP16))
+var fastPathMask = tracing.NewOpcodeMask(byte(STOP), byte(PUSH1), byte(PUSH2), byte(ADD), byte(POP), byte(JUMPDEST), byte(JUMP), byte(JUMPI), byte(SUB), byte(MUL), byte(DIV), byte(LT), byte(GT), byte(EQ), byte(AND), byte(ISZERO), byte(CALLVALUE), byte(MLOAD), byte(MSTORE), byte(PUSH0), byte(MCOPY), byte(PUSH3), byte(PUSH4), byte(PUSH5), byte(PUSH6), byte(PUSH7), byte(PUSH8), byte(PUSH9), byte(PUSH10), byte(PUSH11), byte(PUSH12), byte(PUSH13), byte(PUSH14), byte(PUSH15), byte(PUSH16), byte(PUSH17), byte(PUSH18), byte(PUSH19), byte(PUSH20), byte(PUSH21), byte(PUSH22), byte(PUSH23), byte(PUSH24), byte(PUSH25), byte(PUSH26), byte(PUSH27), byte(PUSH28), byte(PUSH29), byte(PUSH30), byte(PUSH31), byte(PUSH32), byte(DUP1), byte(DUP2), byte(DUP3), byte(DUP4), byte(DUP5), byte(DUP6), byte(DUP7), byte(DUP8), byte(SWAP1), byte(SWAP2), byte(SWAP3), byte(SWAP4), byte(SWAP5), byte(SWAP6), byte(SWAP7), byte(SWAP8), byte(SWAP9), byte(SWAP10), byte(SWAP11), byte(SWAP12), byte(SWAP13), byte(SWAP14), byte(SWAP15), byte(SWAP16), byte(SIGNEXTEND), byte(SLT), byte(SGT), byte(OR), byte(XOR), byte(NOT), byte(BYTE), byte(SHL), byte(SHR), byte(SAR), byte(ADDRESS), byte(ORIGIN), byte(CALLER), byte(CALLDATASIZE), byte(CALLDATALOAD), byte(CODESIZE), byte(GASPRICE), byte(RETURNDATASIZE), byte(COINBASE), byte(TIMESTAMP), byte(NUMBER), byte(DIFFICULTY), byte(GASLIMIT), byte(CHAINID), byte(BASEFEE), byte(BLOBBASEFEE), byte(SLOTNUM), byte(PC), byte(MSIZE), byte(MSTORE8), byte(GAS), byte(CALLDATACOPY), byte(CODECOPY), byte(RETURNDATACOPY), byte(BLOBHASH), byte(CLZ), byte(DUPN), byte(SWAPN), byte(EXCHANGE), byte(DUP9), byte(DUP10), byte(DUP11), byte(DUP12), byte(DUP13), byte(DUP14), byte(DUP15), byte(DUP16))

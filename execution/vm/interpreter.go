@@ -86,6 +86,7 @@ type CallContext struct {
 	stateGasSpill     uint64
 	frameContext      *state.FrameContext
 	newAccountCharged bool
+	hasDelegation     bool // gasSetSelfDelegate found a delegation indicator on the execution account
 	input             []byte
 	Memory            Memory
 
@@ -112,8 +113,6 @@ type CallContext struct {
 	// Stack.data is 32 KB it can skip entirely.
 	Contract        Contract
 	create          createGasPreparation
-	adoption        accounts.Code
-	writeAdoption   bool
 	slots           frameSlots
 	callee          calleeMemo
 	Stack           Stack
@@ -267,7 +266,6 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.newAccountCharged = false
 	ctx.create = createGasPreparation{}
 	ctx.callee = calleeMemo{}
-	ctx.adoption = accounts.Code{}
 	ctx.slots.ok = [2]bool{}                 // the next frame may have another storage address
 	ctx.slots.key = [2]accounts.StorageKey{} // like cachedKey below: release the canon table entries
 	ctx.slots.memoGen = ^uint64(0)
@@ -279,8 +277,12 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.cachedKey = accounts.NilKey
 	ctx.cachedAddr = accounts.NilAddress
 	ctx.input = nil
-	// Keep the code hash and its JUMPDEST analysis: a frame that calls the same code again reuses them.
-	ctx.Contract = Contract{CodeHash: ctx.Contract.CodeHash, analysis: ctx.Contract.analysis}
+	// A later call with the same hash can reuse the verified bitmap.
+	if ctx.Contract.analysisFrameLocal {
+		ctx.Contract = Contract{}
+	} else {
+		ctx.Contract = Contract{CodeHash: ctx.Contract.CodeHash, analysis: ctx.Contract.analysis}
+	}
 	if evm.depth > 1 && evm.spareFrame == nil {
 		evm.spareFrame = ctx
 		return
@@ -569,11 +571,13 @@ func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly b
 	tracer := evm.config.Tracer
 	debug := tracer != nil && (tracer.HasOpcodeHook() || tracer.HasGasChangeHook() || tracer.HasFaultHook())
 	trace := dbg.TraceInstructions && evm.intraBlockState.Trace()
-	if debug && !trace && !dbg.TraceDynamicGas && keepsFastPath(tracer) {
-		return evm.runHooked(&contract, gas, input, readOnly, true, false)
-	}
-	if debug || trace || dbg.TraceDynamicGas {
+	// Contract proofs must consult their restricted jump table for every opcode.
+	// Both generated loops inline some instructions that proofs forbid.
+	if evm.pure || trace || dbg.TraceDynamicGas || (debug && !keepsFastPath(tracer)) {
 		return evm.runTraced(&contract, gas, input, readOnly, debug, trace)
+	}
+	if debug {
+		return evm.runHooked(&contract, gas, input, readOnly, true, false)
 	}
 	return evm.run(&contract, gas, input, readOnly, false, false)
 }
@@ -632,13 +636,10 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		if err != nil && evm.config.OnInitCodeOverrideError != nil {
 			evm.reportCreateError(callContext, err)
 		}
-		// EIP-8037: snapshot the spilled portion and derive the frame's net
-		// state-gas usage from the reservoir delta before callContext.put()
-		// clears them. A state charge lowers stateGas (or raises stateGasSpill
-		// on spill) and a refill reverses it, so the net used (signed) is
-		// (initialReservoir - stateGas) + stateGasSpill. gasUsed.Execution is
-		// derived uniformly by evm.call/evm.create's defer from the final
-		// gasRemaining (covers precompile/no-code paths and the revert burn).
+		// Under EIP-8037, state gas can spill into execution gas and refills
+		// can make net usage negative. Record both the spill and the net usage
+		// before evm.putCallContext resets the spill counter. The caller computes
+		// execution gas after accounting for any gas burned on failure.
 		gasUsed.StateSpill = callContext.stateGasSpill
 		gasUsed.State = int64(gas.State) - int64(callContext.Gas().State) + int64(callContext.stateGasSpill)
 		evm.putCallContext(callContext)
@@ -648,8 +649,8 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 		evm.depth--
 	}()
 
-	// Registered after the cleanup defer so LIFO runs it first: the tracer needs
-	// the stacks before callContext.put() returns them to the pool.
+	// Register this defer last so the tracer sees the stack and memory
+	// before evm.putCallContext resets them.
 	if anyTrace && debug {
 		defer func() {
 			if err == nil {
@@ -742,7 +743,8 @@ run:
 			var dynamicCost mdgas.MdGasCost
 			dynamicCost, err = operation.dynamicGas(evm, callContext, callContext.Gas(), memorySize)
 			if err != nil {
-				if !errors.Is(err, ErrOutOfGas) {
+				// Proof target checks run before the call's gas is calculated.
+				if !errors.Is(err, ErrOutOfGas) && !errors.Is(err, ErrProofStaticCallTarget) {
 					err = fmt.Errorf("%w: %w", ErrOutOfGas, err)
 				}
 				return nil, callContext.Gas(), mdgas.MdGasUsage{}, err

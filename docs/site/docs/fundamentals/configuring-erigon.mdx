@@ -162,7 +162,7 @@ Options for configuring the [transaction pool](/fundamentals/modules/txpool).
   * Default: `10`
 * `--txpool.blobpricebump value`: Sets the price bump percentage for replacing a type-3 blob transaction.
   * Default: `100`
-* `--txpool.accountslots value` sets the minimum number of executable slots guaranteed per account and the maximum number of pooled frame transactions per validation proxy (at least one).
+* `--txpool.accountslots value` sets the spam threshold for each sender. The pool counts all transactions it holds for that sender, including frame transactions. Above the threshold, it rejects new ordinary transactions from peers and may evict some of the sender's pooled transactions. Incoming frame transactions, local submissions and transactions restored after a chain reorganization bypass this check.
   * Default: `16`
 * `--txpool.blobslots value`: Sets the maximum number of blobs per account.
   * Default: `540`
@@ -301,7 +301,7 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
   * Default: `false`
 * `--rpc.accessList value`: Specifies a granular API allowlist.
 * `--rpc.gascap value`: Sets a cap on gas usage for `eth_call`/`estimateGas`.
-  * Default: `50000000`
+  * Default: `200000000`
 * `--rpc.batch.limit value`: Sets the maximum number of requests in a batch.
   * Default: `100`
 * `--rpc.subscription.limit value`: Maximum number of concurrent subscriptions per WebSocket or IPC connection.
