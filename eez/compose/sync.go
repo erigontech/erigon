@@ -102,6 +102,7 @@ func (r *Remote) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Ans
 		r.mu.Lock()
 		r.syncAnswers = &syncAnswers{ticket: issued, deadline: deadline, judged: map[common.Hash]SyncOutcome{}, held: s.blocks[0], rest: s.blocks[1:]}
 		r.mu.Unlock()
+		timeAnswer("sync", started)
 		r.logger.Info("[eez] composer's rich Sync block held", "event", "eez.sequencer.ticket.answered", "ticket", issued.GetId(), "kind", "sync",
 			"composer", s.blocks[0].name, "number", s.blocks[0].answer.block.NumberU64(), "hash", s.blocks[0].answer.block.Hash(),
 			"elapsedMs", time.Since(started).Milliseconds(), "ranToDeadline", s.ranToDeadline, "others", len(s.blocks)-1)
