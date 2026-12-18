@@ -499,16 +499,6 @@ func (tx *RwTx) Apply(ctx context.Context, f func(tx kv.Tx) error) error {
 	return applyTx.Apply(ctx, f)
 }
 
-func (tx *RwTx) ApplyRW(ctx context.Context, f func(tx kv.RwTx) error) error {
-	tx.tx.mu.RLock()
-	applyTx := tx.RwTx
-	tx.tx.mu.RUnlock()
-	if applyTx == nil {
-		return errors.New("can't apply: transaction closed")
-	}
-	return applyTx.ApplyRw(ctx, f)
-}
-
 func (tx *RwTx) Rollback() {
 	if tx == nil {
 		return
