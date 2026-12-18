@@ -1888,3 +1888,49 @@ func TestPoolSyncCommitteesPublishesTheLastSlotOfAPeriodOnTheNextCommitteeSubnet
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Equal(t, []string{clgossip.TopicNameSyncCommittee(1)}, topics)
 }
+
+func TestPoolAttesterSlashingRefusesOversizedSlashing(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		oversizedFromSlot uint64
+		status            int
+		pooled            int
+	}{
+		{name: "oversized", oversizedFromSlot: 50, status: http.StatusBadRequest},
+		{name: "limit starts after the store slot", oversizedFromSlot: 101, status: http.StatusOK, pooled: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			clock := eth_clock.NewMockEthereumClock(ctrl)
+			clock.EXPECT().GetCurrentEpoch().Return(uint64(0))
+			slashing := cltypes.NewAttesterSlashing(clparams.Phase0Version)
+			slashing.Attestation_1.AttestingIndices.Append(1)
+			slashing.Attestation_1.AttestingIndices.Append(2)
+			store := mock_services2.NewForkChoiceStorageMock(t)
+			store.Pool = pool.NewOperationsPool(&clparams.MainnetBeaconConfig)
+			store.SlotVal = 100
+			store.AttesterSlashingOversizedFn = func(_ *cltypes.AttesterSlashing, slot uint64) bool {
+				return slot >= tc.oversizedFromSlot
+			}
+			handler := &ApiHandler{
+				logger:          log.Root(),
+				beaconChainCfg:  &clparams.MainnetBeaconConfig,
+				ethClock:        clock,
+				forkchoiceStore: store,
+				operationsPool:  store.Pool,
+			}
+			body, err := json.Marshal(slashing)
+			require.NoError(t, err)
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/attester_slashings", bytes.NewReader(body))
+
+			handler.PostEthV1BeaconPoolAttesterSlashings(recorder, request)
+
+			require.Equal(t, tc.status, recorder.Code)
+			require.Len(t, store.Pool.AttesterSlashingsPool.Raw(), tc.pooled)
+			if tc.status == http.StatusBadRequest {
+				require.Contains(t, recorder.Body.String(), "more than one attesting index")
+			}
+		})
+	}
+}

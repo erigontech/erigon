@@ -31,6 +31,29 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 )
 
+var ErrAttesterSlashingOversized = errors.New("attester slashing lists more than one attesting index in an attestation")
+
+const maxAttesterSlashingIndices = 1
+
+// DisableAttesterSlashingLimit turns off the EIP-8560 limit. It must be called before the store is used.
+func (f *ForkChoiceStore) DisableAttesterSlashingLimit() {
+	f.attesterSlashingLimitDisabled = true
+}
+
+// AttesterSlashingOversized reports whether the slashing breaks the EIP-8560 limit at slot. A block passes its own
+// slot, a slashing outside a block passes the store slot.
+func (f *ForkChoiceStore) AttesterSlashingOversized(attesterSlashing *cltypes.AttesterSlashing, slot uint64) bool {
+	if attesterSlashing == nil || f.attesterSlashingLimitDisabled || f.computeEpochAtSlot(slot) < f.beaconCfg.GloasForkEpoch {
+		return false
+	}
+	for _, attestation := range []*cltypes.IndexedAttestation{attesterSlashing.Attestation_1, attesterSlashing.Attestation_2} {
+		if attestation != nil && attestation.AttestingIndices != nil && attestation.AttestingIndices.Length() > maxAttesterSlashingIndices {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test bool) error {
 	if attesterSlashing == nil ||
 		attesterSlashing.Attestation_1 == nil ||
