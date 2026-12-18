@@ -1244,6 +1244,10 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 
 func mainnetConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.GloasForkEpoch = 505600
+	cfg.GasLimitSchedule = []GasLimitScheduleEntry{
+		{Epoch: cfg.GloasForkEpoch, GasLimit: 200_000_000},
+	}
 	cfg.InitializeForkSchedule()
 	return cfg
 }
@@ -1268,6 +1272,8 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	}
 
 	// setup beacon chain config
+	beaconCfg.GasLimitSchedule = nil
+	beaconCfg.GloasForkEpoch = math.MaxUint64
 	if err := yaml.Unmarshal(b, &beaconCfg); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
