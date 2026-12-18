@@ -458,6 +458,24 @@ func (d *Domain) minStepInDB(tx kv.Tx) (lstInDb uint64) {
 	return binary.BigEndian.Uint64(lstIdx) / d.stepSize
 }
 
+// Reads and pruning treat everything below the first receipt file's end as frozen.
+// History can outlive an unwound value, and receipt cache values can outlive pruned history.
+func (d *Domain) firstReceiptStepInDB(tx kv.Tx) (kv.Step, error) {
+	value, err := kv.LastKey(tx, d.ValuesTable) // Value keys sort by descending step.
+	if err != nil {
+		return 0, err
+	}
+	first := kv.NoStepBound
+	if value != nil {
+		first = valsKeyStep(value)
+	}
+	history, err := kv.FirstKey(tx, d.History.KeysTable)
+	if err != nil || history == nil {
+		return first, err
+	}
+	return min(first, kv.Step(binary.BigEndian.Uint64(history)/d.stepSize)), nil
+}
+
 func (dt *DomainRoTx) NewWriter(db kv.RoDB) *DomainBufferedWriter {
 	return dt.newWriter(db, dt.d.dirs.Tmp, !dt.d.Enabled)
 }
