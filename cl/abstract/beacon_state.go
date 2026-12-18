@@ -63,6 +63,7 @@ type BeaconStateExtension interface {
 	GetAttestingIndicies(attestation *solid.Attestation, checkBitsLength bool) ([]uint64, error)
 	GetValidatorChurnLimit() uint64
 	ValidatorIndexByPubkey(key [48]byte) (uint64, bool)
+	CurrentSyncCommitteeIndices() ([]uint64, error)
 	PreviousStateRoot() common.Hash
 	SetPreviousStateRoot(root common.Hash)
 	GetValidatorActivationChurnLimit() uint64
@@ -85,6 +86,8 @@ type BeaconStateExtension interface {
 	GetPayloadExpectedWithdrawals() *solid.ListSSZ[*cltypes.Withdrawal]
 	GetIndexedPayloadAttestation(payloadAttestation *cltypes.PayloadAttestation) (*cltypes.IndexedPayloadAttestation, error)
 	GetPtcWindow() *solid.VectorSSZ[solid.Uint64VectorSSZ]
+	GetValidatorPQRegistrations() *solid.ListSSZ[*solid.ValidatorPQRegistration]
+	GetBuilderPQRegistrations() *solid.ListSSZ[*solid.BuilderPQRegistration]
 	GetPTC(slot uint64) ([]uint64, error)
 	ComputePTC(slot uint64) ([]uint64, error)
 }
@@ -134,6 +137,7 @@ type BeaconStateMutator interface {
 	SetValidatorIsPreviousMatchingTargetAttester(index int, value bool) error
 	SetValidatorIsPreviousMatchingHeadAttester(index int, value bool) error
 	SetValidatorBalance(index int, balance uint64) error
+	SetValidatorBalances(indices, balances []uint64) error
 	SetRandaoMixAt(index int, mix common.Hash) error
 	SetSlashingSegmentAt(index int, segment uint64) error
 	SetEpochParticipationForValidatorIndex(isCurrentEpoch bool, index int, flags cltypes.ParticipationFlags)
@@ -170,6 +174,9 @@ type BeaconStateMutator interface {
 	SetBuilders(builders *solid.ListSSZ[*cltypes.Builder])
 	SetLatestExecutionPayloadBid(bid *cltypes.ExecutionPayloadBid)
 	SetPtcWindow(ptcWindow *solid.VectorSSZ[solid.Uint64VectorSSZ])
+	SetValidatorPQRegistrations(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration])
+	SetBuilderPQRegistrations(registrations *solid.ListSSZ[*solid.BuilderPQRegistration])
+	RemoveValidatorPQRegistration(validatorIndex uint64)
 
 	AddEth1DataVote(vote *cltypes.Eth1Data) error
 	AddValidator(validator solid.Validator, balance uint64) error

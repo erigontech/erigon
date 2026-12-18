@@ -176,8 +176,15 @@ func (s *syncContributionService) checkContribution(signedContribution *SignedCo
 	aggregationBits := contributionAndProof.Contribution.AggregationBits
 
 	err := s.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+		if !headState.Version().HasSyncCommittee() {
+			return ErrIgnore
+		}
 		// [IGNORE] The contribution's slot is for the current slot (with a MAXIMUM_GOSSIP_CLOCK_DISPARITY allowance), i.e. contribution.slot == current_slot.
-		if !s.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(contributionAndProof.Contribution.Slot) {
+		slot := contributionAndProof.Contribution.Slot
+		if !s.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(slot) {
+			return ErrIgnore
+		}
+		if !s.beaconCfg.GetCurrentStateVersion(slot / s.beaconCfg.SlotsPerEpoch).HasSyncCommittee() {
 			return ErrIgnore
 		}
 
@@ -209,7 +216,7 @@ func (s *syncContributionService) checkContribution(signedContribution *SignedCo
 		if err != nil {
 			return err
 		}
-		subcommiteePubsKeys, err := s.getSyncSubcommitteePubkeys(headState, contributionAndProof.Contribution.Slot, contributionAndProof.Contribution.SubcommitteeIndex)
+		subcommiteePubsKeys, err := s.getSyncSubcommitteePubkeys(headState, slot, contributionAndProof.Contribution.SubcommitteeIndex)
 		if errors.Is(err, state.ErrSyncCommitteeNotInState) {
 			return fmt.Errorf("%w: %w", ErrIgnore, err)
 		}
