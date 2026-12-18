@@ -734,3 +734,27 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredRelaysOfOnePassFitTheRelay
 	t.Zero(service.pendingGloasSidecars.count.Load())
 	t.Empty(service.relayDeadlines)
 }
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredRelayWaitsAreCappedAtTheRelayQueueSize() {
+	service, _, stored, gossip := t.setupDeferred()
+	waiting := deferredCandidate(1, testBlockRoot, 2, true)
+	for i := range gossipmgr.RelayQueueSize {
+		root := common.Hash{0xee, byte(i)}
+		storePendingJob(t.T(), service.pendingGloasSidecars, root, pendingGloasSidecar{sidecar: waiting}, time.Now().Add(-time.Second))
+		service.relayDeadlines[root] = time.Now().Add(pendingGloasSidecarExpiry)
+	}
+	sidecar := deferredCandidate(0, testBlockRoot, 1, true)
+	unimported := deferredCandidate(0, otherBlockRoot, 2, true)
+	t.admit(service, peerN(1), sidecar)
+	t.admit(service, peerN(1), unimported)
+	t.mockEthClock.EXPECT().ComputeForkDigest(gomock.Any()).Return(common.Bytes4{1, 2, 3, 4}, nil).AnyTimes()
+	gossip.EXPECT().RelayBackground(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(gossipmgr.ErrPublishQueueFull).AnyTimes()
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.Equal([]storedColumn{{testBlockRoot, 0}}, *stored)
+	t.False(t.isQueued(service, sidecar))
+	t.Len(service.relayDeadlines, gossipmgr.RelayQueueSize)
+	t.Equal(1, t.quotaUsed(service, peerN(1), 0))
+}

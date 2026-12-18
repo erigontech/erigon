@@ -801,6 +801,9 @@ func (s *dataColumnSidecarService) tryRelayDeferredSidecar(root common.Hash, pen
 		s.relaysLeft = 0
 	}
 	if !waiting {
+		if len(s.relayDeadlines) >= gossipmgr.RelayQueueSize {
+			return pendingJobRemove
+		}
 		s.relayDeadlines[root] = deadline
 		if pending.source.known() {
 			s.pendingQuota.release(pending.source)
