@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/urfave/cli/v3"
 
@@ -289,7 +291,7 @@ func (r *BlobSnapshotsRepair) command() *cli.Command {
 	to := &cli.Uint64Flag{Name: blobStoreFillToSlotFlag.Name, Usage: "first slot after the last segment to repair", Required: true}
 	return &cli.Command{
 		Name:  "blob-snapshots-repair",
-		Usage: "on a stopped node, rebuild whole frozen blob segments from beacon API endpoints and rewrite their pinned entries in preverified.toml",
+		Usage: "on a stopped node, rebuild whole frozen blob segments from beacon API endpoints and rewrite their pinned entries in preverified.toml. If the command is killed or reports a failed restore, keep the node stopped and run it again so it first restores any originals in <datadir>/blob-repair/.",
 		Flags: []cli.Flag{&cliutils.ChainFlag, &cliutils.DataDirFlag, endpoint, blobStoreFillFromSlotFlag, to},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
 			r.chainCfg.fromCmd(cmd)
@@ -299,6 +301,8 @@ func (r *BlobSnapshotsRepair) command() *cli.Command {
 			r.Endpoints = cmd.StringSlice(endpoint.Name)
 			r.FromSlot = cmd.Uint64(blobStoreFillFromSlotFlag.Name)
 			r.ToSlot = cmd.Uint64(to.Name)
+			ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+			defer stop()
 			return r.Run(ctx)
 		},
 	}

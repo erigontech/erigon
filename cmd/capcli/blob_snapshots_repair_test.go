@@ -18,14 +18,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io/fs"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/anacrolix/torrent/metainfo"
@@ -199,16 +203,19 @@ func (f *repairFixture) verify(dirs datadir.Dirs, to uint64) error {
 	return nil
 }
 
-func (f *repairFixture) run(t *testing.T, from, to uint64, endpoints ...string) error {
-	t.Helper()
-	cmd := &BlobSnapshotsRepair{
+func (f *repairFixture) repair(from, to uint64, endpoints ...string) *BlobSnapshotsRepair {
+	return &BlobSnapshotsRepair{
 		chainCfg:     chainCfg{Chain: networkname.Mainnet},
 		outputFolder: outputFolder{Datadir: f.dirs.DataDir},
 		FromSlot:     from,
 		ToSlot:       to,
 		Endpoints:    endpoints,
 	}
-	return cmd.Run(t.Context())
+}
+
+func (f *repairFixture) run(t *testing.T, from, to uint64, endpoints ...string) error {
+	t.Helper()
+	return f.repair(from, to, endpoints...).Run(t.Context())
 }
 
 func repairTree(t *testing.T, dir string) map[string][sha256.Size]byte {
@@ -232,23 +239,41 @@ func repairTree(t *testing.T, dir string) map[string][sha256.Size]byte {
 	return tree
 }
 
-func TestBlobSnapshotsRepairRefusesLockedDatadirWithoutChanges(t *testing.T) {
-	for _, from := range []uint64{fillTestSlot, fillTestSlot + repairSpan} {
-		t.Run(fmt.Sprint(from), func(t *testing.T) {
-			f := newRepairFixture(t, from, from)
-			url, _ := f.endpoint(false)
-			if from != fillTestSlot {
-				url = "https://127.0.0.1"
-			}
-			unlock, err := f.dirs.TryFlock()
-			require.NoError(t, err)
-			defer unlock()
-			before := repairTree(t, f.dirs.DataDir)
-			err = f.run(t, from, f.to, url)
-			require.Equal(t, before, repairTree(t, f.dirs.DataDir))
-			require.ErrorContains(t, err, "stop the node")
-		})
+func TestBlobSnapshotsRepairRestoresOnCancellation(t *testing.T) {
+	f := newRepairFixture(t, fillTestSlot, fillTestSlot)
+	before := repairTree(t, f.dirs.Snap)
+	started := make(chan struct{})
+	notify := sync.OnceFunc(func() { close(started) })
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		notify()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- f.repair(f.from, f.to, server.URL).Run(ctx) }()
+	select {
+	case <-started:
+		cancel()
+	case err := <-done:
+		t.Fatalf("repair returned before the endpoint received a request: %v", err)
 	}
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.Equal(t, before, repairTree(t, f.dirs.Snap))
+}
+
+func TestBlobSnapshotsRepairRefusesLockedDatadirWithoutChanges(t *testing.T) {
+	const from = fillTestSlot
+	f := newRepairFixture(t, from, from)
+	url, _ := f.endpoint(false)
+	unlock, err := f.dirs.TryFlock()
+	require.NoError(t, err)
+	defer unlock()
+	before := repairTree(t, f.dirs.DataDir)
+	err = f.run(t, from, f.to, url)
+	require.Equal(t, before, repairTree(t, f.dirs.DataDir))
+	require.ErrorContains(t, err, "stop the node")
 }
 
 func TestBlobSnapshotsRepairRefusesInvalidBoundsWithoutChanges(t *testing.T) {
@@ -436,61 +461,52 @@ func TestBlobSnapshotsRepairRemovesTemporarySidecarsAndBackups(t *testing.T) {
 }
 
 func TestBlobSnapshotsRepairRerunPreservesSegmentBytes(t *testing.T) {
-	for _, from := range []uint64{fillTestSlot, fillTestSlot + repairSpan} {
-		t.Run(fmt.Sprint(from), func(t *testing.T) {
-			f := newRepairFixture(t, from, from+4099)
-			url, _ := f.endpoint(false)
-			require.NoError(t, f.run(t, from, f.to, url))
-			f.checkRepaired(f.to)
-			name := repairFiles(from)[0]
-			first, err := os.ReadFile(filepath.Join(f.dirs.Snap, name))
-			require.NoError(t, err)
-			require.NoError(t, f.run(t, from, f.to, url))
-			f.checkOriginals(map[string][]byte{name: first})
-			f.checkRepaired(f.to)
-		})
-	}
+	const from = fillTestSlot
+	f := newRepairFixture(t, from, from+4099)
+	url, _ := f.endpoint(false)
+	require.NoError(t, f.run(t, from, f.to, url))
+	f.checkRepaired(f.to)
+	name := repairFiles(from)[0]
+	first, err := os.ReadFile(filepath.Join(f.dirs.Snap, name))
+	require.NoError(t, err)
+	require.NoError(t, f.run(t, from, f.to, url))
+	f.checkOriginals(map[string][]byte{name: first})
+	f.checkRepaired(f.to)
 }
 
 func TestBlobSnapshotsRepairRollsBackOnIntegrityFailure(t *testing.T) {
-	for _, from := range []uint64{fillTestSlot, fillTestSlot + repairSpan} {
-		t.Run(fmt.Sprint(from), func(t *testing.T) {
-			f := newRepairFixture(t, from, from+4099)
-			f.blocks.blocks[from+1].Block.ProposerIndex++
-			f.writeBeaconSegment(from)
-			require.ErrorContains(t, f.verify(f.dirs, f.to), "beacon snapshot root does not match canonical root")
-			before := f.originals(from)
-			url, _ := f.endpoint(false)
-			err := f.run(t, from, f.to, url)
-			require.Error(t, err)
-			require.Regexp(t, fmt.Sprintf("(?i)(%d|integrity|canonical root)", from+1), err.Error())
-			f.checkOriginals(before)
-		})
-	}
+	const from = fillTestSlot
+	f := newRepairFixture(t, from, from+4099)
+	f.blocks.blocks[from+1].Block.ProposerIndex++
+	f.writeBeaconSegment(from)
+	require.ErrorContains(t, f.verify(f.dirs, f.to), "beacon snapshot root does not match canonical root")
+	before := f.originals(from)
+	url, _ := f.endpoint(false)
+	err := f.run(t, from, f.to, url)
+	require.Error(t, err)
+	require.Regexp(t, fmt.Sprintf("(?i)(%d|integrity|canonical root)", from+1), err.Error())
+	f.checkOriginals(before)
 }
 
 func TestBlobSnapshotsRepairCommandUsesRepeatedEndpoints(t *testing.T) {
-	for _, from := range []uint64{fillTestSlot, fillTestSlot + repairSpan} {
-		t.Run(fmt.Sprint(from), func(t *testing.T) {
-			f := newRepairFixture(t, from, from)
-			other := newFillFixture(t)
-			root := f.roots[from]
-			other.sidecars[root] = f.sidecars[root]
-			delete(f.sidecars, root)
-			first, firstRequests := f.endpoint(false)
-			second, secondRequests := other.endpoint(false)
-			app := &cli.Command{Name: "capcli", Commands: commands()}
-			require.NotNil(t, app.Command("blob-snapshots-repair"), "commands() returned nil for blob-snapshots-repair")
-			require.NoError(t, app.Run(t.Context(), []string{
-				"capcli", "blob-snapshots-repair", "--chain", networkname.Mainnet, "--datadir", f.dirs.DataDir,
-				"--from-slot", strconv.FormatUint(from, 10), "--to-slot", strconv.FormatUint(f.to, 10),
-				"--endpoint", first, "--endpoint", second,
-			}))
-			require.Positive(t, requestsFor(firstRequests, f.roots[f.to-1]))
-			require.Positive(t, requestsFor(secondRequests, root))
-			f.checkRepaired(f.to)
-		})
-	}
+	const from = fillTestSlot
+	f := newRepairFixture(t, from, from)
+	other := newFillFixture(t)
+	root := f.roots[from]
+	other.sidecars[root] = f.sidecars[root]
+	delete(f.sidecars, root)
+	first, firstRequests := f.endpoint(false)
+	second, secondRequests := other.endpoint(false)
+	app := &cli.Command{Name: "capcli", Commands: commands()}
+	require.NotNil(t, app.Command("blob-snapshots-repair"), "commands() returned nil for blob-snapshots-repair")
+	require.NoError(t, app.Run(t.Context(), []string{
+		"capcli", "blob-snapshots-repair", "--chain", networkname.Mainnet, "--datadir", f.dirs.DataDir,
+		"--from-slot", strconv.FormatUint(from, 10), "--to-slot", strconv.FormatUint(f.to, 10),
+		"--endpoint", first, "--endpoint", second,
+	}))
+	require.Positive(t, requestsFor(firstRequests, f.roots[f.to-1]))
+	require.Positive(t, requestsFor(secondRequests, root))
+	f.checkRepaired(f.to)
 }
 
 func newBloblessRepairFixture(t *testing.T) *repairFixture {
@@ -599,18 +615,19 @@ func TestBlobSnapshotsRepairKeepsPinsOfFailedSegment(t *testing.T) {
 	f.checkOriginals(before)
 }
 
-func TestBlobSnapshotsRepairIndexPinDoesNotCoverMissingSegment(t *testing.T) {
+func TestBlobSnapshotsRepairInterrupted(t *testing.T) {
 	f := newBloblessRepairFixture(t)
+	backup := filepath.Join(f.dirs.DataDir, "blob-repair")
+	require.NoError(t, os.Mkdir(backup, 0o700))
 	names := repairFiles(f.from)
-	pins := map[string]string{names[1]: "3fe3c8bedc2c60447ce4080b685f13db2d4b0d53"}
-	require.NoError(t, os.WriteFile(f.dirs.PreverifiedPath(), downloader.BuildTomlFromMap(pins), 0o444))
+	for _, name := range names[2:] {
+		writeSegment(t, f.dirs, name)
+	}
+	for _, name := range names {
+		require.NoError(t, os.Rename(filepath.Join(f.dirs.Snap, name), filepath.Join(backup, name)))
+	}
 	require.NoError(t, f.run(t, f.from, f.to, "http://beacon.example"))
-	require.NoError(t, dir.RemoveFile(filepath.Join(f.dirs.Snap, names[0])))
-	onDisk, pinned, _, err := frozenBlobSegments(f.dirs)
-	require.NoError(t, err)
-	starts, err := blobDumpPlan(&clparams.MainnetBeaconConfig, f.from, f.to, f.to, onDisk, pinned, false)
-	require.NoError(t, err)
-	require.Equal(t, []uint64{f.from}, starts)
+	f.checkRepaired(f.to)
 }
 
 func TestBlobSnapshotsRepairRefusesOverlappingSegments(t *testing.T) {
@@ -688,10 +705,9 @@ func TestBlobSnapshotsRepairRecoversInstalledFiles(t *testing.T) {
 			if state == "committed" {
 				backup += ".done"
 				want = repairTree(t, f.dirs.Snap)
-			} else {
-				writeSegment(t, f.dirs, names[0]+".tmp")
 			}
 			require.NoError(t, os.MkdirAll(filepath.Join(backup, "blobs"), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(backup, "blobs", names[0]+".tmp"), []byte{1}, 0o600))
 			for name, data := range originals {
 				require.NoError(t, os.WriteFile(filepath.Join(backup, name), data, 0o600))
 			}

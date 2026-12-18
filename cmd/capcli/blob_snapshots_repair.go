@@ -46,6 +46,7 @@ type BlobSnapshotsRepair struct {
 }
 
 func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 	_, cfg, _, err := clparams.GetConfigsByNetworkName(r.Chain)
 	if err != nil {
 		return err
@@ -203,14 +204,12 @@ func restoreBlobSegment(dirs datadir.Dirs, backup string) error {
 		if err != nil {
 			return err
 		}
-		remove := []string{name + ".tmp"}
 		if installed {
 			idx := snaptype.BlobSidecars.IdxFileNames(seg.From, seg.To)[0]
-			remove = append(remove, idx, name+".torrent", idx+".torrent")
-		}
-		for _, file := range remove {
-			if err := dir.RemoveFile(filepath.Join(dirs.Snap, file)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
+			for _, file := range []string{idx, name + ".torrent", idx + ".torrent"} {
+				if err := dir.RemoveFile(filepath.Join(dirs.Snap, file)); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
 			}
 		}
 		if err := os.Rename(seg.Path, target); err != nil {
@@ -250,7 +249,7 @@ func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, from, to uint64,
 		name := entry.Name()
 		index, _ := filepath.Match(idx, strings.TrimSuffix(name, ".torrent"))
 		segTorrent, _ := filepath.Match(torrent, name)
-		if name != seg+".tmp" && !index && !segTorrent {
+		if !index && !segTorrent {
 			continue
 		}
 		if entry.IsDir() {
@@ -291,12 +290,8 @@ func updateBlobTorrents(ctx context.Context, dirs datadir.Dirs, backup string, n
 	torrents := downloader.NewAtomicTorrentFS(work)
 	changed := false
 	for _, name := range names {
-		created, err := downloader.BuildTorrentIfNeed(ctx, name, dirs.Snap, torrents)
-		if err != nil {
+		if _, err := downloader.BuildTorrentIfNeed(ctx, name, dirs.Snap, torrents); err != nil {
 			return err
-		}
-		if !created {
-			return fmt.Errorf("unexpected existing torrent for %s", name)
 		}
 		if _, pinned := pins[name]; pinned {
 			spec, err := torrents.LoadByName(name)
