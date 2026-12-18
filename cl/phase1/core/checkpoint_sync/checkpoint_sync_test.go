@@ -847,6 +847,8 @@ func TestForeignCheckpointBeforeUnavailableEndpoint(t *testing.T) {
 	dirs, local, genesisState := setupResumeScaffold(t)
 	local.SetGenesisTime(1)
 	writeFinalizedStateForTest(t, dirs, local)
+	want, err := local.Copy()
+	require.NoError(t, err)
 	foreign := local.GenesisValidatorsRoot()
 	foreign[2] ^= 1
 	local.SetGenesisValidatorsRoot(foreign)
@@ -870,8 +872,7 @@ func TestForeignCheckpointBeforeUnavailableEndpoint(t *testing.T) {
 	got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, local.BeaconConfig(), cfg, genesisState)
 	require.NoError(t, err)
 	require.Equal(t, int32(2), calls.Load())
-	require.Equal(t, genesisState.GenesisValidatorsRoot(), got.GenesisValidatorsRoot())
-	require.Equal(t, local.Slot(), got.Slot())
+	assertSameRoot(t, want, got)
 }
 
 func TestIntactForeignFinalizedStateError(t *testing.T) {
