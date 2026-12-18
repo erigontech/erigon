@@ -942,9 +942,7 @@ func (d *Domain) collateETL(ctx context.Context, stepFrom, stepTo kv.Step, wal *
 	return coll, nil
 }
 
-// collate gathers domain changes over the specified step, using read-only transaction,
-// and returns compressors, elias fano, and bitmaps
-// [txFrom; txTo)
+// collate gathers domain changes for [txFrom, txTo) into a Collation.
 func (d *Domain) collate(ctx context.Context, step kv.Step, txFrom, txTo uint64, roTx kv.Tx) (coll Collation, err error) {
 	if !d.Enabled {
 		return Collation{}, nil

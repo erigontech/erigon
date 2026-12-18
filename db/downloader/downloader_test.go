@@ -145,9 +145,7 @@ func TestAddNewSeedableFileConcurrentWithAllActiveSnapshots(t *testing.T) {
 	}
 }
 
-// Caplin beacon-state snapshots (e.g. NextSyncCommittee) have no registered global
-// snaptype, so ParseFileName returns a nil Type for them. They are still seedable by
-// name, so AddNewSeedableFile must not reject them as malformed.
+// AddNewSeedableFile must accept a registered Caplin state snapshot by name.
 func TestAddNewSeedableFileCaplinStateType(t *testing.T) {
 	test := newDownloaderTest(t)
 	name := filepath.Join("caplin", "v1.1-000000-007150-NextSyncCommittee.seg")
