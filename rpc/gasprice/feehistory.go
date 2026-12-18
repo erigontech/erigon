@@ -156,8 +156,7 @@ func (oracle *Oracle) processBlock(bf *blockFees, chainconfig *chain.Config) {
 			bf.err = err
 			return
 		}
-		nextBlockTime := bf.header.Time + chainconfig.SecondsPerSlot()
-		nextBlobBaseFee256, err := misc.GetBlobGasPrice(chainconfig, misc.CalcExcessBlobGas(chainconfig, bf.header, nextBlockTime), nextBlockTime)
+		nextBlobBaseFee256, err := misc.NextBlobGasPrice(chainconfig, bf.header)
 		if err != nil {
 			bf.err = err
 			return

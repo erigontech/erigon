@@ -161,6 +161,12 @@ func GetBlobGasPrice(config *chain.Config, excessBlobGas uint64, headerTime uint
 	return price, nil
 }
 
+// NextBlobGasPrice returns the blob base fee of the block after header. It uses the blob parameters at header's
+// timestamp, also when a fork changes them at the next block, as eth_blobBaseFee and eth_feeHistory define it.
+func NextBlobGasPrice(config *chain.Config, header *types.Header) (uint256.Int, error) {
+	return GetBlobGasPrice(config, CalcExcessBlobGas(config, header, header.Time), header.Time)
+}
+
 func blobGasPrice(config *chain.Config, excessBlobGas, updateFraction uint64) (uint256.Int, bool) {
 	key := blobGasPriceKey{config.GetMinBlobGasPrice(), updateFraction, excessBlobGas}
 	if last := lastBlobGasPrice.Load(); last != nil && last.key == key {

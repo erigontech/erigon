@@ -515,7 +515,7 @@ func (api *APIImpl) FeeHistory(ctx context.Context, blockCount rpc.DecimalOrHex,
 	}, nil
 }
 
-// BlobBaseFee returns the base fee for blob gas at the current head.
+// BlobBaseFee returns the base fee for blob gas of the next block.
 func (api *APIImpl) BlobBaseFee(ctx context.Context) (*hexutil.U256, error) {
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
@@ -536,7 +536,7 @@ func (api *APIImpl) BlobBaseFee(ctx context.Context) (*hexutil.U256, error) {
 	if config == nil {
 		return nil, nil
 	}
-	ret256, err := misc.GetBlobGasPrice(config, *header.ExcessBlobGas, header.Time)
+	ret256, err := misc.NextBlobGasPrice(config, header)
 	if err != nil {
 		return nil, err
 	}

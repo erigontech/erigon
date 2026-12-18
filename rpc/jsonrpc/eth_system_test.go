@@ -767,17 +767,18 @@ func TestBlobBaseFee(t *testing.T) {
 		require.NotNil(t, result)
 	})
 
-	// The head's own excess blob gas is priced with the blob schedule at the head's timestamp, also when BPO1 starts in
-	// the next slot. The head carries three blobs, so the next block's value differs from these expected values:
-	// fake_exponential(1, 80_000_000, fraction) with the Osaka and the BPO1 update fraction.
+	// The next block's excess blob gas and blob base fee use the blob schedule at the head's timestamp, also when BPO1
+	// starts in the next slot. The head carries three blobs and the EIP-7918 reserve price applies, so the next excess is
+	// 80_000_000 + 3*131_072*(max-target)/max = 80_131_072, priced with the Osaka and the BPO1 update fraction.
+	// The head's own blob base fee is 8_669_718 and 14_547.
 	const headTime, excessBlobGas = 1_000_000, 80_000_000
 	for _, c := range []struct {
 		name     string
 		bpo1Time uint64
 		want     uint64
 	}{
-		{"BPO1 starts in the next slot", headTime + 12, 8_669_718},
-		{"BPO1 starts at the head", headTime, 14_547},
+		{"BPO1 starts in the next slot", headTime + 12, 8_899_635},
+		{"BPO1 starts at the head", headTime, 14_778},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -794,6 +795,10 @@ func TestBlobBaseFee(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.Equal(t, c.want, result.ToInt().Uint64())
+
+			history, err := api.FeeHistory(context.Background(), 1, rpc.LatestBlockNumber, nil)
+			require.NoError(t, err)
+			require.Equal(t, c.want, history.BlobBaseFee[len(history.BlobBaseFee)-1].ToInt().Uint64())
 		})
 	}
 }
