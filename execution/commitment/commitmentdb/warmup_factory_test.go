@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/db/state/kvmetrics"
 	"github.com/erigontech/erigon/execution/commitment"
 	v2 "github.com/erigontech/erigon/execution/commitment/v2"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
 )
 
 type stubSharedDomains struct{ sd }
@@ -210,6 +211,7 @@ func (s *snapshotSD) AsPutDel(kv.TemporalTx) kv.TemporalPutDel {
 	return nil
 }
 func (*snapshotSD) MergeMetrics(kvmetrics.Source, *kvmetrics.DomainMetrics) {}
+func (*snapshotSD) AddCommitmentTime(time.Duration)                         {}
 
 // snapshotDB hands every worker its own read view, as a real backend does.
 type snapshotDB struct {
@@ -300,6 +302,57 @@ func foldConcurrently(t *testing.T, factory commitment.TrieContextFactory) (vals
 	close(start)
 	wg.Wait()
 	return vals, errs
+}
+
+func TestConcurrentTrieContextV3ReadsLeaveNoCollectors(t *testing.T) {
+	t.Parallel()
+	sdc, shared := newSnapshotSdc(t)
+	cfg := commitment.TrieConfig{Variant: commitment.VariantCommitmentV3}
+	sdc.patriciaTrie, sdc.updates = InitializeTrieAndUpdates(commitment.ModeCollect, sdc.tmpDir, cfg)
+	defer sdc.Close()
+	db := &snapshotDB{viewID: 7, val: []byte("worker-view")}
+	factory, drain := sdc.concurrentTrieContextFactory(t.Context(), db, nil, nil, 0, nil)
+
+	vals, errs := foldConcurrently(t, factory)
+	collectors := drain()
+	for _, c := range collectors {
+		c.Close()
+	}
+	for i := range vals {
+		require.NoError(t, errs[i])
+		require.Equal(t, db.val, vals[i])
+	}
+	require.Empty(t, collectors)
+	require.Zero(t, shared.putDels.Load())
+}
+
+func TestConcurrentTrieContextV2DrainsWorkerBranches(t *testing.T) {
+	t.Parallel()
+	sdc, shared := newSnapshotSdc(t)
+	cfg := commitment.DefaultTrieConfig()
+	cfg.Variant = commitment.VariantParallelHexPatricia
+	sdc.patriciaTrie, sdc.updates = InitializeTrieAndUpdates(commitment.ModeParallel, sdc.tmpDir, cfg)
+	defer sdc.Close()
+	db := &snapshotDB{viewID: 7}
+	sdc.EnableParaTrieDB(db)
+	for i := range 2 {
+		var addr [length.Addr]byte
+		addr[length.Addr-1] = byte(i)
+		sdc.updates.TouchPlainKeyDirect(string(addr[:]), &commitment.Update{Flags: commitment.NonceUpdate, Nonce: 1})
+	}
+
+	putter := &fakePutDel{}
+	_, err := sdc.computeCommitment(t.Context(), &snapshotTx{viewID: 7}, false, 0, 42, "", nil, putter)
+	require.NoError(t, err)
+	require.Positive(t, db.opens.Load())
+	require.Len(t, putter.puts, 1)
+	put := putter.puts[0]
+	require.Equal(t, kv.CommitmentDomain, put.domain)
+	require.Equal(t, []byte{0}, put.key)
+	require.Equal(t, 2, branch.BranchData(put.val).ChildCount())
+	require.Equal(t, uint64(42), put.txNum)
+	require.Nil(t, put.prev)
+	require.Zero(t, shared.putDels.Load())
 }
 
 // Workers sharing the caller's tx must not touch it concurrently, and the bytes
@@ -621,13 +674,16 @@ func TestConcurrentTrieContextSkipsPutterWithoutWorkerTx(t *testing.T) {
 	trieCtx, cleanup := factory(t.Context())
 	defer func() {
 		cleanup()
-		for _, c := range drain() {
+		collectors := drain()
+		for _, c := range collectors {
 			c.Close()
 		}
+		require.Len(t, collectors, 1)
 	}()
 
-	require.Zero(t, shared.putDels.Load(), "a worker with no read tx must not bind a putter to a nil one")
 	require.NoError(t, trieCtx.PutBranch([]byte("prefix"), []byte("data"), nil))
+	require.NoError(t, trieCtx.PutBranch([]byte("other"), []byte("value"), nil))
+	require.Zero(t, shared.putDels.Load(), "a worker with no read tx must not bind a putter to a nil one")
 }
 
 func TestConcurrentTrieContextFactoryReportsAFullReadTxLimitAsErrorContext(t *testing.T) {
