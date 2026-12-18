@@ -74,6 +74,9 @@ const (
 	LatestExecutionPayloadBidLeafIndex    StateLeafIndex = 43
 	PayloadExpectedWithdrawalsLeafIndex   StateLeafIndex = 44
 	PtcWindowLeafIndex                    StateLeafIndex = 45
+	// Heze
+	ValidatorPQRegistrationsLeafIndex StateLeafIndex = 46
+	BuilderPQRegistrationsLeafIndex   StateLeafIndex = 47
 )
 
 const (
@@ -81,8 +84,9 @@ const (
 	StateLeafSizeElectra = 37
 	StateLeafSizeFulu    = 38
 	StateLeafSizeGloas   = 46
+	StateLeafSizeHeze    = 48
 
-	StateLeafSizeLatest = StateLeafSizeGloas
+	StateLeafSizeLatest = StateLeafSizeHeze
 
 	LeafInitValue  = 0
 	LeafCleanValue = 1

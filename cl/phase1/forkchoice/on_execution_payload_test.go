@@ -1223,6 +1223,8 @@ func TestOnExecutionPayloadWithoutEngineMarksPayloadOptimistic(t *testing.T) {
 			gasLimits, err := lru.New[common.Hash, uint64](1)
 			require.NoError(t, err)
 			f.executionPayloadGasLimit = gasLimits
+			f.gossipExecutionPayloadGasLimit, err = lru.New[common.Hash, uint64](1)
+			require.NoError(t, err)
 			f.beaconCfg = cfg
 			f.forkGraph = &persistingEnvelopeForkGraph{dataAvailabilityForkGraph: dataAvailabilityForkGraph{
 				state: blockState,
@@ -1241,6 +1243,8 @@ func TestOnExecutionPayloadWithoutEngineMarksPayloadOptimistic(t *testing.T) {
 			gasLimit, ok := f.GetExecutionPayloadGasLimit(envelope.Message.Payload.BlockHash)
 			require.True(t, ok)
 			require.Equal(t, envelope.Message.Payload.GasLimit, gasLimit)
+			_, ok = f.GetGossipExecutionPayloadGasLimit(envelope.Message.Payload.BlockHash)
+			require.False(t, ok)
 			exits, ok := f.GetCachedParentBuilderExitRequests(root)
 			require.True(t, ok)
 			require.Empty(t, exits)
@@ -2981,6 +2985,23 @@ func TestValidateExecutionPayloadEnvelopeForGossipRejectsBidMismatchBeforePayloa
 	require.Zero(t, replayCalls.Load())
 	require.False(t, progressiveRootCached(t, envelope.Message.Payload.Transactions))
 	require.False(t, progressiveRootCached(t, envelope.Message.Payload.BlockAccessList))
+}
+
+func TestValidateExecutionPayloadEnvelopeForGossipRejectsTheWrongRequestsLayoutForTheBlockFork(t *testing.T) {
+	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
+	hezeBody := cltypes.NewBeaconBody(cfg, clparams.HezeVersion)
+	hezeBody.SignedExecutionPayloadBid = block.Block.Body.SignedExecutionPayloadBid
+	block.Block.Body = hezeBody
+	require.Equal(t, clparams.GloasVersion, envelope.Message.ExecutionRequests.Version())
+	store := &ForkChoiceStore{
+		beaconCfg: cfg,
+		forkGraph: dataAvailabilityForkGraph{state: blockState, block: block, replayCalls: new(atomic.Int32)},
+	}
+	store.finalizedCheckpoint.Store(solid.Checkpoint{})
+
+	err := store.ValidateExecutionPayloadEnvelopeForGossip(envelope)
+
+	require.ErrorContains(t, err, "execution requests version")
 }
 
 func TestValidateExecutionPayloadEnvelopeForGossipBoundsStateCopiesAndAllowsWriter(t *testing.T) {
