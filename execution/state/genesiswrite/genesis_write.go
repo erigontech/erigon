@@ -92,13 +92,15 @@ func CommitGenesisBlockWithOverride(db kv.RwDB, genesis *types.Genesis, chainNam
 		return nil, nil, err
 	}
 	defer tx.Rollback()
-	if genesis != nil && genesis.Config != nil && genesis.Config.ChainName != "" && genesis.Config.ChainName != chainName {
+	if genesis != nil && genesis.Config != nil {
 		hash, err := rawdb.ReadCanonicalHash(tx, 0)
 		if err != nil {
 			return nil, nil, err
 		}
 		if hash == (common.Hash{}) {
-			chainName = genesis.Config.ChainName
+			if chainName, err = freshWriteChainName(tx, genesis, chainName, overrideOsakaTime, overrideAmsterdamTime); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	c, b, err := WriteGenesisBlock(tx, genesis, chainName, overrideOsakaTime, overrideAmsterdamTime, keepStoredChainConfig, dirs, logger)
@@ -110,6 +112,32 @@ func CommitGenesisBlockWithOverride(db kv.RwDB, genesis *types.Genesis, chainNam
 		return c, b, err
 	}
 	return c, b, nil
+}
+
+func freshWriteChainName(tx kv.Tx, genesis *types.Genesis, chainName string, overrideOsakaTime, overrideAmsterdamTime *uint64) (string, error) {
+	fileName := chainName
+	if genesis.Config.ChainName != "" {
+		fileName = genesis.Config.ChainName
+	}
+	saved, err := rawdb.ReadGenesis(tx)
+	if err != nil {
+		return "", err
+	}
+	if saved == nil || saved.Config == nil {
+		return fileName, nil
+	}
+	savedHash, err := GenesisHashWithOverrides(saved, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	hash, err := GenesisHashWithOverrides(genesis, overrideOsakaTime, overrideAmsterdamTime)
+	if err != nil {
+		return "", err
+	}
+	if hash != savedHash {
+		return fileName, nil
+	}
+	return chainidentity.New(savedHash, saved.Config.ChainName).WithExplicitName(chainName).Name, nil
 }
 
 func verifiedGenesisConfig(saved *types.Genesis, storedHash common.Hash) (*chain.Config, error) {

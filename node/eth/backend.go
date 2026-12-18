@@ -1003,7 +1003,9 @@ func New(
 			if err := caplin1.RunCaplinService(ctx, executionEngine, config.CaplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
 				if !errors.Is(err, context.Canceled) {
 					logger.Error("could not start caplin", "err", err)
-					backend.caplinErr <- err
+					if ctx.Err() == nil {
+						backend.caplinErr <- err
+					}
 				}
 			}
 			ctxCancel()

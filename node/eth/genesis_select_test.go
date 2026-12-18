@@ -777,3 +777,43 @@ func TestNamedGenesisFileKeepsPrivateNameAfterStateReset(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestInitGenesisFileAfterStateReset(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		seeded    chainspec.Spec
+		savedName string
+		fileName  string
+		chain     string
+		want      string
+	}{
+		{"named_file_keeps_saved_name", chainspec.Mainnet, "private-shadow", chainspec.Mainnet.Name, "", "private-shadow"},
+		{"unnamed_file_keeps_saved_name", chainspec.Mainnet, "private-shadow", "", "", "private-shadow"},
+		{"explicit_chain_keeps_saved_name", chainspec.Mainnet, "private-shadow", "", chainspec.Mainnet.Name, "private-shadow"},
+		{"same_file_name_and_chain_keep_saved_name", chainspec.Mainnet, "private-shadow", chainspec.Mainnet.Name, chainspec.Mainnet.Name, "private-shadow"},
+		{"explicit_chain_names_unnamed_saved_genesis", chainspec.Mainnet, "", "", chainspec.Mainnet.Name, chainspec.Mainnet.Name},
+		{"other_genesis_takes_file_name", chainspec.Sepolia, "private-shadow", chainspec.Mainnet.Name, "", chainspec.Mainnet.Name},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			require.Equal(t, tc.seeded.GenesisHash, SeedIdentityForTest(t, dirs, NamedGenesisForTest(tc.seeded, tc.savedName), 0))
+			ResetStartupStateForTest(t, dirs, tc.seeded.GenesisHash)
+			db := IdentityDBForTest(t, dirs)
+			defer db.Close()
+			_, block, err := genesiswrite.CommitGenesisBlock(db, NamedGenesisForTest(chainspec.Mainnet, tc.fileName), tc.chain, dirs, log.New())
+			require.NoError(t, err)
+			require.Equal(t, chainspec.Mainnet.GenesisHash, block.Hash())
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				saved, err := rawdb.ReadGenesis(tx)
+				require.NoError(t, err)
+				require.NotNil(t, saved)
+				require.Equal(t, tc.want, saved.Config.ChainName, "saved genesis name")
+				cfg, err := rawdb.ReadChainConfig(tx, block.Hash())
+				require.NoError(t, err)
+				require.NotNil(t, cfg)
+				require.Equal(t, tc.want, cfg.ChainName, "chain config name")
+				return nil
+			}))
+		})
+	}
+}
