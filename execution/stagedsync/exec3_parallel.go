@@ -3141,10 +3141,12 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 			txResult := be.results[tx]
 			txVersion := txResult.TxTask.Version()
 
-			valid := be.arrivalValid(txVersion.TxIndex, txResult.ValStamp)
 			blocker := -1
-			if !valid {
-				_, blocker = be.validateWithBlocker(txVersion.TxIndex)
+			var valid bool
+			if !be.blockState.VersionMap.QuietBelow(txVersion.TxIndex, txResult.ValStamp) {
+				valid, blocker = be.validateWithBlocker(txVersion.TxIndex)
+			} else {
+				valid = be.arrivalValid(txVersion.TxIndex, txResult.ValStamp)
 			}
 
 			if valid {
