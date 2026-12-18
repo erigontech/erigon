@@ -5415,18 +5415,18 @@ func TestPostExecutionPayloadEnvelopeChecksHeadersBeforeReadingBody(t *testing.T
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	for _, tc := range []struct {
 		name    string
-		target  string
+		query   string
 		headers map[string]string
 		want    string
 	}{
-		{"missing blob data header", "/eth/v1/beacon/execution_payload_envelopes", nil, "Eth-Blob-Data-Included header is required"},
-		{"invalid blob data header", "/eth/v1/beacon/execution_payload_envelopes", map[string]string{"Eth-Blob-Data-Included": "maybe"}, "invalid Eth-Blob-Data-Included"},
-		{"invalid broadcast validation", "/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=bogus", map[string]string{"Eth-Blob-Data-Included": "false"}, "broadcast_validation"},
-		{"invalid version header", "/eth/v1/beacon/execution_payload_envelopes", map[string]string{"Eth-Blob-Data-Included": "false", "Eth-Consensus-Version": "bogus"}, "invalid Eth-Consensus-Version"},
-		{"version header before Gloas", "/eth/v1/beacon/execution_payload_envelopes", map[string]string{"Eth-Consensus-Version": "fulu"}, "predates Gloas"},
+		{"missing blob data header", "", nil, "Eth-Blob-Data-Included header is required"},
+		{"invalid blob data header", "", map[string]string{"Eth-Blob-Data-Included": "maybe"}, "invalid Eth-Blob-Data-Included"},
+		{"invalid broadcast validation", "?broadcast_validation=bogus", map[string]string{"Eth-Blob-Data-Included": "false"}, "broadcast_validation"},
+		{"invalid version header", "", map[string]string{"Eth-Blob-Data-Included": "false", "Eth-Consensus-Version": "bogus"}, "invalid Eth-Consensus-Version"},
+		{"version header before Gloas", "", map[string]string{"Eth-Consensus-Version": "fulu"}, "predates Gloas"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.target, readFailsBody{t})
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelopes"+tc.query, readFailsBody{t})
 			request.Header.Set("Content-Type", "application/json")
 			request.Header.Set("Eth-Consensus-Version", "gloas")
 			for k, v := range tc.headers {
