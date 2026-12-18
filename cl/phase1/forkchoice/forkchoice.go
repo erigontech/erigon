@@ -17,6 +17,7 @@
 package forkchoice
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
 	"slices"
@@ -45,6 +46,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 
@@ -168,8 +170,11 @@ type ForkChoiceStore struct {
 	envelopeAppliesMu        sync.Mutex
 	envelopeApplies          map[common.Hash]int // envelope applies past the signature check, by block root
 	// [New in Gloas:EIP7732] Track execution payload gas_limit by execution block hash.
-	// Used for the is_gas_limit_target_compatible IGNORE check in bid gossip validation.
+	// Used by block production to request builder bids.
 	executionPayloadGasLimit *lru.Cache[common.Hash, uint64]
+	// Gas limits of payloads that bid gossip accepts as a parent, by execution block hash: pre-Gloas payloads
+	// from their block, Gloas payloads whose envelope passed gossip validation.
+	gossipExecutionPayloadGasLimit *lru.Cache[common.Hash, uint64]
 	// childrens
 	childrens sync.Map
 
@@ -212,7 +217,7 @@ type ForkChoiceStore struct {
 	finalityCheckpoints *lru.Cache[common.Hash, finalityCheckpoints]
 	totalActiveBalances *lru.Cache[common.Hash, uint64]
 	// Randao mixes
-	randaoMixesLists *lru.Cache[common.Hash, solid.HashListSSZ] // limited randao mixes full list (only 16 elements)
+	randaoMixesLists *lru.Cache[common.Hash, []byte]
 	ancestors        *lru.Cache[ancestorKey, ForkChoiceNode]
 	randaoDeltas     *lru.Cache[common.Hash, randaoDelta] // small entry can be lots of elements.
 	// participation tracking
@@ -369,7 +374,7 @@ func NewForkChoiceStore(
 		return nil, err
 	}
 
-	randaoMixesLists, err := lru.New[common.Hash, solid.HashListSSZ](allowedCachedStates)
+	randaoMixesLists, err := lru.New[common.Hash, []byte](allowedCachedStates)
 	if err != nil {
 		return nil, err
 	}
@@ -455,6 +460,10 @@ func NewForkChoiceStore(
 	if err != nil {
 		return nil, err
 	}
+	gossipExecutionPayloadGasLimit, err := lru.New[common.Hash, uint64](checkpointsPerCache)
+	if err != nil {
+		return nil, err
+	}
 	payloadAttestationContexts, err := newPayloadAttestationValidationContexts()
 	if err != nil {
 		return nil, err
@@ -471,9 +480,7 @@ func NewForkChoiceStore(
 		}
 	}
 	totalActiveBalances.Add(anchorRoot, anchorTotalActiveBalance)
-	r := solid.NewHashVector(int(anchorState.BeaconConfig().EpochsPerHistoricalVector))
-	anchorState.RandaoMixes().CopyTo(r)
-	randaoMixesLists.Add(anchorRoot, r)
+	randaoMixesLists.Add(anchorRoot, bytes.Clone(anchorState.RandaoMixes().Bytes()))
 	// Seed the eth2Root→eth1Hash mapping for the anchor block so that
 	// fork choice can resolve the EL genesis hash at startup.
 	var anchorExecutionHash common.Hash
@@ -533,6 +540,7 @@ func NewForkChoiceStore(
 		executionPayloadStatus:         executionPayloadStatus,
 		payloadStatusByRoot:            payloadStatusByRoot,
 		executionPayloadGasLimit:       executionPayloadGasLimit,
+		gossipExecutionPayloadGasLimit: gossipExecutionPayloadGasLimit,
 		payloadAttestationContexts:     payloadAttestationContexts,
 		db:                             db,
 	}
@@ -636,6 +644,14 @@ func (f *ForkChoiceStore) initParentBuilderExitRequests() {
 // GetExecutionPayloadGasLimit looks up the cached gas limit, including for optimistic payloads.
 func (f *ForkChoiceStore) GetExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
 	return f.executionPayloadGasLimit.Get(executionBlockHash)
+}
+
+func (f *ForkChoiceStore) RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64) {
+	f.gossipExecutionPayloadGasLimit.Add(executionBlockHash, gasLimit)
+}
+
+func (f *ForkChoiceStore) GetGossipExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
+	return f.gossipExecutionPayloadGasLimit.Get(executionBlockHash)
 }
 
 // IsBlobDataAvailable returns the local node's assessment of blob data availability
@@ -821,7 +837,7 @@ func (f *ForkChoiceStore) JustifiedCheckpoint() solid.Checkpoint {
 	return f.justifiedCheckpoint.Load().(solid.Checkpoint)
 }
 
-// FinalizedCheckpoint returns justified checkpoint
+// JustifiedSlot returns the start slot of the justified checkpoint epoch.
 func (f *ForkChoiceStore) JustifiedSlot() uint64 {
 	return f.computeStartSlotAtEpoch(f.justifiedCheckpoint.Load().(solid.Checkpoint).Epoch)
 }
@@ -836,7 +852,6 @@ func (f *ForkChoiceStore) getUnrealizedJustification(blockRoot common.Hash) (sol
 	return obj.(solid.Checkpoint), true
 }
 
-// FinalizedCheckpoint returns justified checkpoint
 func (f *ForkChoiceStore) FinalizedCheckpoint() solid.Checkpoint {
 	return f.finalizedCheckpoint.Load().(solid.Checkpoint)
 }
@@ -846,7 +861,6 @@ func (f *ForkChoiceStore) FinalizedSlot() uint64 {
 	return f.computeStartSlotAtEpoch(f.finalizedCheckpoint.Load().(solid.Checkpoint).Epoch)
 }
 
-// FinalizedCheckpoint returns justified checkpoint
 func (f *ForkChoiceStore) Engine() execution_client.ExecutionEngine {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -1080,37 +1094,35 @@ func (f *ForkChoiceStore) LowestAvailableSlot() uint64 {
 	return f.forkGraph.LowestAvailableSlot()
 }
 
-func (f *ForkChoiceStore) RandaoMixes(blockRoot common.Hash, out solid.HashListSSZ) bool {
-	relevantDeltas := map[uint64]randaoDelta{}
-	currentBlockRoot := blockRoot
-	var currentSlot uint64
-	for {
-		h, ok := f.forkGraph.GetHeader(currentBlockRoot)
+func (f *ForkChoiceStore) RandaoMix(blockRoot common.Hash, epoch uint64) (common.Hash, bool) {
+	var candidate common.Hash
+	found := false
+	for root := blockRoot; ; {
+		h, ok := f.forkGraph.GetHeader(root)
 		if !ok {
-			return false
+			return common.Hash{}, false
 		}
-		currentSlot = h.Slot
-		if f.randaoMixesLists.Contains(currentBlockRoot) {
-			break
+		headerEpoch := h.Slot / f.beaconCfg.SlotsPerEpoch
+		if root == blockRoot && (epoch > headerEpoch || headerEpoch-epoch >= f.beaconCfg.EpochsPerHistoricalVector) {
+			return common.Hash{}, false
 		}
-		randaoDelta, ok := f.randaoDeltas.Get(currentBlockRoot)
+		// A delta hit still needs a cached vector further back in the walk, so availability follows the vector cache.
+		if mixes, ok := f.randaoMixesLists.Get(root); ok {
+			if !found {
+				index := min(epoch, headerEpoch) % f.beaconCfg.EpochsPerHistoricalVector
+				candidate = common.Hash(mixes[index*length.Hash:])
+			}
+			return candidate, true
+		}
+		delta, ok := f.randaoDeltas.Get(root)
 		if !ok {
-			return false
+			return common.Hash{}, false
 		}
-		currentBlockRoot = h.ParentRoot
-		if _, ok := relevantDeltas[currentSlot/f.beaconCfg.SlotsPerEpoch]; !ok {
-			relevantDeltas[currentSlot/f.beaconCfg.SlotsPerEpoch] = randaoDelta
+		if !found && delta.epoch <= epoch {
+			candidate, found = delta.delta, true
 		}
+		root = h.ParentRoot
 	}
-	randaoMixes, ok := f.randaoMixesLists.Get(currentBlockRoot)
-	if !ok {
-		return false
-	}
-	randaoMixes.CopyTo(out)
-	for epoch, delta := range relevantDeltas {
-		out.Set(int(epoch%f.beaconCfg.EpochsPerHistoricalVector), delta.delta)
-	}
-	return true
 }
 
 func (f *ForkChoiceStore) Participation(epoch uint64) (*solid.ParticipationBitList, bool) {

@@ -1031,19 +1031,17 @@ func (imp *impl) processSyncAggregate(
 		return nil, err
 	}
 
+	indices, err := s.CurrentSyncCommitteeIndices()
+	if err != nil {
+		return nil, err
+	}
+
 	syncAggregateBits := sync.SyncCommiteeBits
 	earnedProposerReward := uint64(0)
 	currPubKeyIndex := 0
 	for i := range syncAggregateBits {
 		for bit := 1; bit <= 128; bit *= 2 {
-			vIdx, exists := s.ValidatorIndexByPubkey(committeeKeys[currPubKeyIndex])
-			// Impossible scenario.
-			if !exists {
-				return nil, fmt.Errorf(
-					"validator public key does not exist in state: %x",
-					committeeKeys[currPubKeyIndex],
-				)
-			}
+			vIdx := indices[currPubKeyIndex]
 			if syncAggregateBits[i]&byte(bit) > 0 {
 				votedKeys = append(votedKeys, committeeKeys[currPubKeyIndex][:])
 				if err := state.IncreaseBalance(s, vIdx, participantReward); err != nil {

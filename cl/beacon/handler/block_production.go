@@ -2204,6 +2204,9 @@ func (a *ApiHandler) produceBeaconBody(
 	})
 	// process the sync aggregate in parallel
 	wg.Go(func() {
+		if !stateVersion.HasSyncCommittee() {
+			return
+		}
 		start := time.Now()
 		defer func() {
 			log.Info("BlockProduction: GetSyncAggregate took", "duration", time.Since(start))
