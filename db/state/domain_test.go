@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"math"
@@ -325,12 +326,13 @@ type failDomainValuesCursorTx struct {
 
 func (tx failDomainValuesCursorTx) Cursor(table string) (kv.Cursor, error) {
 	if table == tx.table {
-		return nil, fmt.Errorf("injected values cursor error")
+		return nil, errors.New("injected values cursor error")
 	}
 	return tx.Tx.Cursor(table)
 }
 
 func TestDomain_CollateClosesCompressorOnCursorError(t *testing.T) {
+	t.Parallel()
 	db, d := testDbAndDomain(t)
 	tx := beginRo(t, db)
 	_, err := d.collate(t.Context(), 0, 0, 16, failDomainValuesCursorTx{Tx: tx, table: d.ValuesTable})
@@ -341,6 +343,7 @@ func TestDomain_CollateClosesCompressorOnCursorError(t *testing.T) {
 }
 
 func TestDomain_CollateClosesHistoryOnCompressorError(t *testing.T) {
+	t.Parallel()
 	db, d := testDbAndDomain(t)
 	tx := beginRo(t, db)
 	blocked := filepath.Join(d.dirs.Tmp, filepath.Base(d.kvNewFilePath(0, 1))+".idt")
