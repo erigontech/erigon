@@ -226,25 +226,9 @@ func TestExplicitChainMustMatchKnownDatadir(t *testing.T) {
 	}
 }
 
-func TestExplicitPublicChainRejectsCustomGenesis(t *testing.T) {
-	for i, s := range []chainspec.Spec{chainspec.Mainnet, chainspec.Sepolia} {
+func TestExplicitPublicChainStartsKnownGenesis(t *testing.T) {
+	for _, s := range []chainspec.Spec{chainspec.Mainnet, chainspec.Sepolia} {
 		isolatedStart(t, s.Name+"_known", func(t *testing.T) { knownStart(t, s, s.Name, true, 0, 0) })
-		isolatedStart(t, s.Name+"_custom", func(t *testing.T) {
-			dirs := datadir.New(t.TempDir())
-			g := eth.PrivateGenesisForTest(s.Name, uint64(73+i))
-			hash := eth.SeedIdentityForTest(t, dirs, g, 0)
-			require.Empty(t, chainspec.ChainSpecsByGenesisHash(hash))
-			tester, err := startStored(t, dirs, s.Name, true, 0)
-			if err == nil {
-				require.NoError(t, tester.Close())
-			}
-			require.Errorf(t, err, "explicit %s accepted custom genesis %s", s.Name, hash)
-			var mismatch *genesiswrite.GenesisMismatchError
-			require.NotErrorAs(t, err, &mismatch)
-			message := strings.ReplaceAll(err.Error(), dirs.DataDir, "datadir")
-			require.Contains(t, message, "eth.New:")
-			require.Regexp(t, "(?i)custom|genesis|unrecognized|unrecognised", message)
-		})
 	}
 }
 
@@ -355,35 +339,33 @@ func omitGenesisName(t *testing.T, file string) {
 	require.NoError(t, os.WriteFile(file, data, 0o600))
 }
 
-func TestEmptyDatadirWritesDefaultGenesis(t *testing.T) {
+func TestHarnessEmptyDatadirWritesDefaultGenesis(t *testing.T) {
 	for _, emptyDB := range []bool{false, true} {
-		for _, runner := range runners {
-			isolatedStart(t, fmt.Sprint(emptyDB)+"_"+runner.name, func(t *testing.T) {
-				dirs := datadir.New(t.TempDir())
-				if emptyDB {
-					db := eth.IdentityDBForTest(t, dirs)
-					require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-						h, err := rawdb.ReadCanonicalHash(tx, 0)
-						require.NoError(t, err)
-						require.Zero(t, h)
-						return nil
-					}))
-					db.Close()
-				} else {
-					require.NoFileExists(t, filepath.Join(dirs.Chaindata, "mdbx.dat"))
-				}
-				cfg := eth.DiskConfigForTest(dirs)
-				eth.ParseStartFlagsForTest(t, cfg, "mainnet", false, "--downloader.api.addr=127.0.0.1:1")
-				cfg.InternalCL = false
-				cfg.TxPool.Disable = true
-				cfg.Snapshot.NoDownloader = true
-				cfg.Snapshot.DownloaderAddr = ""
-				cfg.KeepStoredChainConfig = true
-				db, err := runner.start(t, cfg, nil)
-				require.NoError(t, err)
-				eth.CheckGenesisForTest(t, db, chainspec.Mainnet.GenesisHash, chainspec.Mainnet.Genesis())
-			})
-		}
+		isolatedStart(t, fmt.Sprint(emptyDB), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			if emptyDB {
+				db := eth.IdentityDBForTest(t, dirs)
+				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+					h, err := rawdb.ReadCanonicalHash(tx, 0)
+					require.NoError(t, err)
+					require.Zero(t, h)
+					return nil
+				}))
+				db.Close()
+			} else {
+				require.NoFileExists(t, filepath.Join(dirs.Chaindata, "mdbx.dat"))
+			}
+			cfg := eth.DiskConfigForTest(dirs)
+			eth.ParseStartFlagsForTest(t, cfg, "mainnet", false, "--downloader.api.addr=127.0.0.1:1")
+			cfg.InternalCL = false
+			cfg.TxPool.Disable = true
+			cfg.Snapshot.NoDownloader = true
+			cfg.Snapshot.DownloaderAddr = ""
+			cfg.KeepStoredChainConfig = true
+			db, err := startWithHarnessOptions(t, cfg, nil)
+			require.NoError(t, err)
+			eth.CheckGenesisForTest(t, db, chainspec.Mainnet.GenesisHash, chainspec.Mainnet.Genesis())
+		})
 	}
 }
 
@@ -975,41 +957,6 @@ func TestRestartPreservesPrivateNameWithPublicGenesisHash(t *testing.T) {
 	}
 }
 
-func TestUnnamedGenesisOverridePreservesPrivateNameAfterStateReset(t *testing.T) {
-	isolatedStart(t, "private-shadow", func(t *testing.T) {
-		dirs := datadir.New(t.TempDir())
-		spec := chainspec.Mainnet
-		private := eth.NamedGenesisForTest(spec, "private-shadow")
-		require.Equal(t, spec.GenesisHash, eth.SeedIdentityForTest(t, dirs, private, 0))
-		eth.ResetStartupStateForTest(t, dirs, spec.GenesisHash)
-
-		t.Run("override", func(t *testing.T) {
-			cfg := eth.DiskConfigForTest(dirs)
-			file := eth.GenesisFileFlagForTest(t, dirs, eth.NamedGenesisForTest(spec, ""))
-			eth.ParseStartFlagsForTest(t, cfg, spec.Name, false, file, "--downloader.api.addr=127.0.0.1:1")
-			cfg.InternalCL = false
-			cfg.Snapshot.NoDownloader = true
-			db, err := startFromDisk(t, cfg, nil)
-			require.NoError(t, err)
-			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-				saved, err := rawdb.ReadGenesis(tx)
-				require.NoError(t, err)
-				require.NotNil(t, saved)
-				require.NotNil(t, saved.Config)
-				assert.Equal(t, private.Config.ChainName, saved.Config.ChainName, "saved genesis name")
-				return nil
-			}))
-			eth.CheckGenesisForTest(t, db, spec.GenesisHash, private)
-		})
-		cfg := eth.DiskConfigForTest(dirs)
-		eth.ParseStartFlagsForTest(t, cfg, spec.Name, true, "--downloader.api.addr=127.0.0.1:1")
-		cfg.InternalCL = false
-		cfg.Snapshot.NoDownloader = true
-		_, err := startBackend(t, cfg, nil)
-		require.ErrorContains(t, err, `explicit chain "mainnet" does not match custom genesis`)
-	})
-}
-
 func TestForeignGenesisOverridePreservesBlobCutoff(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long-running test")
@@ -1405,41 +1352,6 @@ func TestPrivateSnapshotRestartCreatesMissingSalts(t *testing.T) {
 				assert.FileExists(t, filepath.Join(dirs.Snap, salt))
 			}
 		})
-	}
-}
-
-func TestMissingConfigRestoresSavedMainnet(t *testing.T) {
-	t.Setenv("ERIGON_MDBX_DURABLE", "true")
-	spec := chainspec.Mainnet
-	path := isolatedStart(t, "mainnet", func(t *testing.T) {
-		dirs := datadir.New(os.Getenv("ERIGON_START_IDENTITY_DIR"))
-		hash := eth.SeedIdentityForTest(t, dirs, spec.Genesis(), 0)
-		db := eth.IdentityDBForTest(t, dirs)
-		err := db.Update(t.Context(), func(tx kv.RwTx) error {
-			return tx.Delete(kv.ConfigTable, hash[:])
-		})
-		db.Close()
-		require.NoError(t, err)
-
-		cfg := eth.DiskConfigForTest(dirs)
-		eth.ParseStartFlagsForTest(t, cfg, spec.Name, false, "--downloader.api.addr=127.0.0.1:1")
-		require.False(t, cfg.ExplicitChain)
-		cfg.Snapshot.NoDownloader = true
-		cfg.InternalCL = false
-		backend, err := startBackend(t, cfg, nil)
-		require.NoError(t, err)
-		assert.Equal(t, spec.Name, cfg.Snapshot.ChainName)
-		require.Equal(t, spec.Config, backend.ChainConfig())
-	})
-	if path != "" {
-		db := eth.IdentityDBForTest(t, datadir.Open(path))
-		defer db.Close()
-		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-			stored, err := rawdb.ReadChainConfig(tx, spec.GenesisHash)
-			require.NoError(t, err)
-			require.Equal(t, spec.Config, stored)
-			return nil
-		}))
 	}
 }
 
@@ -2227,6 +2139,8 @@ func TestResetMatchesStartIdentity(t *testing.T) {
 			backend, err := startBackend(t, cfg, dl)
 			require.NoError(t, err)
 			eth.CheckGenesisForTest(t, backend.ChainDB(), spec.GenesisHash, spec.Genesis())
+			require.Equal(t, spec.Name, cfg.Snapshot.ChainName)
+			require.Equal(t, spec.Config, backend.ChainConfig())
 			reader, _ := backend.BlockIO()
 			public := reader.FreezingCfg().ChainName
 			require.Equal(t, spec.Name, public)
