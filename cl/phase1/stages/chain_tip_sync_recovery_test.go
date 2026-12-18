@@ -91,19 +91,45 @@ type chainTipBatchForkGraph struct {
 	dumpErr     error
 	current     common.Hash
 	envReadErr  error
+	replayMu    sync.Mutex
+	replayErr   error
+	replayTotal int
+	replayErrAt int
+	replayNil   bool
+	replayCalls map[common.Hash]int
+}
+
+func (g *chainTipBatchForkGraph) failReplayCall(n int, err error) {
+	g.replayMu.Lock()
+	defer g.replayMu.Unlock()
+	g.replayErr, g.replayErrAt = err, n
+}
+
+func (g *chainTipBatchForkGraph) replayCount(root common.Hash) int {
+	g.replayMu.Lock()
+	defer g.replayMu.Unlock()
+	return g.replayCalls[root]
 }
 
 type chainTipBatchEnvelopeSentinel struct {
 	sentinelproto.SentinelClient
-	response  []byte
-	calls     int
-	onRequest func(context.Context) error
-	banMu     sync.Mutex
-	banned    []string
-	plainBans []string
-	deadlines []time.Duration
-	requests  []chainTipBatchEnvelopeRequest
-	lastData  []byte
+	response   []byte
+	responses  [][]byte
+	calls      int
+	onRequest  func(context.Context) error
+	banMu      sync.Mutex
+	banned     []string
+	banCtxErrs []error
+	plainBans  []string
+	deadlines  []time.Duration
+	requests   []chainTipBatchEnvelopeRequest
+	lastData   []byte
+}
+
+func (s *chainTipBatchEnvelopeSentinel) banCalls() []string {
+	s.banMu.Lock()
+	defer s.banMu.Unlock()
+	return slices.Clone(s.banned)
 }
 
 func (s *chainTipBatchEnvelopeSentinel) requireBans(t *testing.T, wantInvalidData ...string) {
@@ -142,7 +168,11 @@ func (s *chainTipBatchEnvelopeSentinel) SendRequest(ctx context.Context, req *se
 			return nil, err
 		}
 	}
-	return &sentinelproto.ResponseData{Data: s.response, Peer: &sentinelproto.Peer{Pid: "envelope-peer"}}, nil
+	response := s.response
+	if len(s.responses) > 0 {
+		response = s.responses[min(s.calls, len(s.responses))-1]
+	}
+	return &sentinelproto.ResponseData{Data: response, Peer: &sentinelproto.Peer{Pid: "envelope-peer"}}, nil
 }
 
 func (*chainTipBatchEnvelopeSentinel) PeersInfo(context.Context, *sentinelproto.PeersInfoRequest, ...grpc.CallOption) (*sentinelproto.PeersInfoResponse, error) {
@@ -156,10 +186,11 @@ func (s *chainTipBatchEnvelopeSentinel) BanPeer(_ context.Context, peer *sentine
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
-func (s *chainTipBatchEnvelopeSentinel) BanPeerForInvalidData(_ context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+func (s *chainTipBatchEnvelopeSentinel) BanPeerForInvalidData(ctx context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
 	s.banMu.Lock()
 	defer s.banMu.Unlock()
 	s.banned = append(s.banned, peer.Pid)
+	s.banCtxErrs = append(s.banCtxErrs, ctx.Err())
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
@@ -205,6 +236,23 @@ func (g *chainTipBatchForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeac
 }
 
 func (g *chainTipBatchForkGraph) ReplayState(root common.Hash) (*state2.CachingBeaconState, error) {
+	g.replayMu.Lock()
+	if g.replayCalls == nil {
+		g.replayCalls = map[common.Hash]int{}
+	}
+	g.replayCalls[root]++
+	g.replayTotal++
+	replayErr, replayNil := g.replayErr, g.replayNil
+	if g.replayErrAt != 0 && g.replayTotal != g.replayErrAt {
+		replayErr = nil
+	}
+	g.replayMu.Unlock()
+	if replayErr != nil {
+		return nil, replayErr
+	}
+	if replayNil {
+		return nil, nil
+	}
 	if _, ok := g.parents[root]; ok {
 		return g.parentState.Copy()
 	}
@@ -900,14 +948,19 @@ func newChainTipBatchEnvelopeRPC(t *testing.T, cfg *clparams.BeaconChainConfig, 
 	return rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock), sentinel
 }
 
-func encodeEnvelopeResponse(t *testing.T, cfg *clparams.BeaconChainConfig, envelope *cltypes.SignedExecutionPayloadEnvelope) []byte {
+func encodeEnvelopeResponse(t *testing.T, cfg *clparams.BeaconChainConfig, envelopes ...*cltypes.SignedExecutionPayloadEnvelope) []byte {
 	t.Helper()
 
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
 	digest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
 	require.NoError(t, err)
 	var response bytes.Buffer
-	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, envelope, digest[:]...))
+	for i, envelope := range envelopes {
+		if i > 0 {
+			require.NoError(t, response.WriteByte(0))
+		}
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, envelope, digest[:]...))
+	}
 	return response.Bytes()
 }
 
@@ -1124,10 +1177,10 @@ func TestChainTipBatchBansPeerServingMismatchedParentEnvelope(t *testing.T) {
 		validateBlock := network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock)
 		var validationErr error
 		fetched := make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
-		fetchParentEnvelopes(fetchCtx, cfg, [][32]byte{unknownRoot}, fetched, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+		fetchParentEnvelopes(fetchCtx, cfg, [][32]byte{unknownRoot}, fetched, make(map[common.Hash]string), func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
 			validationErr = validateBlock(envelope)
 			return validationErr
-		})
+		}, cfg.rpc.BanPeerForInvalidData)
 
 		require.Error(t, validationErr)
 		require.NotContains(t, fetched, unknownRoot)
