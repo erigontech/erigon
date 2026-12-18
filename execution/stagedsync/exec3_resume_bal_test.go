@@ -61,6 +61,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/program"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -138,6 +139,7 @@ func buildResumeFixture(t *testing.T, config *chain.Config, alloc types.GenesisA
 	for _, contract := range []accounts.Address{
 		config.GetWithdrawalRequestContract(), config.GetConsolidationRequestContract(),
 		config.GetBuilderDepositContract(), config.GetBuilderExitContract(),
+		config.GetValidatorPQRegistrationContract(), config.GetBuilderPQRegistrationContract(),
 	} {
 		alloc[contract.Value()] = types.GenesisAccount{Balance: new(big.Int), Nonce: 1, Code: []byte{byte(vm.STOP)}}
 	}
@@ -209,13 +211,8 @@ func (fx *resumeBALFixture) seed(t *testing.T, db kv.TemporalRwDB, point resumeP
 			}
 			return domains.DomainPut(kv.AccountsDomain, tx, addr[:], accounts.SerialiseV3(&acc), txNum, nil)
 		}
-		genesisCode := make(map[accounts.CodeHash][]byte)
 		for addr, ga := range fx.alloc {
-			acc := allocAccount(ga)
-			if len(ga.Code) > 0 {
-				genesisCode[acc.CodeHash] = ga.Code
-			}
-			if err := putAccount(addr, acc, ga.Code, resumeBALGenesisTxNum); err != nil {
+			if err := putAccount(addr, allocAccount(ga), ga.Code, resumeBALGenesisTxNum); err != nil {
 				return err
 			}
 		}
@@ -251,9 +248,8 @@ func (fx *resumeBALFixture) seed(t *testing.T, db kv.TemporalRwDB, point resumeP
 					var code []byte
 					for _, cc := range changes.CodeChanges {
 						if cc.Index == index {
-							code = genesisCode[cc.CodeHash]
-							require.NotEmpty(t, code, "the fixture adopts code from genesis")
-							acc.CodeHash = cc.CodeHash
+							code = cc.Bytecode
+							acc.CodeHash = accounts.NewCode(code).Hash
 							changed = true
 						}
 					}
@@ -513,7 +509,22 @@ func (fx *resumeBALFixture) exec(t *testing.T, block *types.Block, point resumeP
 		require.Nil(t, out.verdict)
 		return nil, err
 	}
-	return out.verdict, nil
+	if out.verdict != nil {
+		return out.verdict, nil
+	}
+	require.Nil(t, out.exhausted)
+
+	// Replaying the block from history can produce the right access list even if execution resumed with stale code.
+	list := fx.block.BlockAccessList()
+	for i := range list {
+		account := &list[i]
+		if n := len(account.CodeChanges); n > 0 {
+			code, _, err := domains.GetLatest(kv.CodeDomain, out.applyTx, account.Address[:])
+			require.NoError(t, err)
+			require.Equal(t, account.CodeChanges[n-1].Bytecode, code, "code at %s after resume point %d", account.Address, point)
+		}
+	}
+	return nil, nil
 }
 
 // TestResumedBlockValidatesBlockAccessList pins that a block resumed after a
@@ -554,6 +565,53 @@ func TestResumedBlockValidatesBlockAccessList(t *testing.T) {
 			}
 			require.NotNil(t, verdict)
 			require.ErrorContains(t, verdict, "block access list mismatch")
+		})
+	}
+}
+
+func TestResumedBlockWithDelegationChangesIsValid(t *testing.T) {
+	config := chain.TestChainOsakaConfig.Copy()
+	config.AmsterdamTime, config.BogotaTime = common.NewUint64(10), common.NewUint64(10)
+	authority, first, second := common.HexToAddress("0xa11"), common.HexToAddress("0xb22"), common.HexToAddress("0xc33")
+	// The wallet code determines the next delegate so a stale read changes the final state.
+	wallet := func(next common.Address) []byte {
+		return program.New().Push(next).Op(vm.SETSELFDELEGATE).Bytes()
+	}
+	alloc := types.GenesisAlloc{
+		senderIsCoinbaseKey.rawAddress: {Balance: big.NewInt(common.Ether)},
+		authority:                      {Balance: new(big.Int), Nonce: 1, Code: types.AddressToDelegation(accounts.InternAddress(first))},
+		first:                          {Balance: new(big.Int), Nonce: 1, Code: wallet(second)},
+		second:                         {Balance: new(big.Int), Nonce: 1, Code: wallet(first)},
+	}
+
+	var txs []*types.LegacyTx
+	var want []*types.CodeChange
+	for nonce, next := range []common.Address{second, first, second} {
+		txs = append(txs, &types.LegacyTx{
+			CommonTx: types.CommonTx{Nonce: uint64(nonce), To: &authority, GasLimit: 1_000_000},
+			GasPrice: *uint256.NewInt(1_000_000_000),
+		})
+		want = append(want, &types.CodeChange{Index: uint32(nonce) + 1, Bytecode: types.AddressToECDSADisabledDelegation(accounts.InternAddress(next))})
+	}
+	fx := buildResumeFixture(t, config, alloc, txs)
+	list := fx.block.BlockAccessList()
+	i := slices.IndexFunc(list, func(account types.AccountChanges) bool { return account.Address == authority })
+	require.NotEqual(t, -1, i)
+	require.Equal(t, want, list[i].CodeChanges)
+
+	for _, tc := range []struct {
+		name  string
+		block *types.Block
+	}{
+		{"with sidecar", fx.block},
+		{"without sidecar", fx.block.WithBlockAccessListSidecar(nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, point := range []resumePoint{fromBlockStart, afterBlockInit, afterTx0, afterTx1, beforeBlockEnd} {
+				verdict, err := fx.exec(t, tc.block, point)
+				require.NoError(t, err, "resume point %d", point)
+				require.Nil(t, verdict, "resume point %d", point)
+			}
 		})
 	}
 }

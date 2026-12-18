@@ -282,6 +282,34 @@ func newValidPayloadServer(t *testing.T) (*EngineServer, *stubExecutionModule, *
 	return srv, stub, payload
 }
 
+func TestNewPayloadRejectsKnownBadParentBeforeCheckingReadiness(t *testing.T) {
+	srv, stub, payload := newValidPayloadServer(t)
+	ancestor := makeParentHeader(998)
+	ancestor.Number.SetUint64(97)
+	latestValidHash := ancestor.Hash()
+	stub.getHeaderFunc = getHeaderReturning(latestValidHash, ancestor)
+
+	// A cached reply can name only the failed header. The downloader must also
+	// remember the rejected forkchoice head, which is this payload's parent.
+	rejection := execmodule.ForkChoiceResult{
+		Status:          execmodule.ExecutionStatusBadBlock,
+		ValidationError: "forkchoice rejected ancestor",
+		LatestValidHash: latestValidHash,
+		RejectedHeaders: &execmodule.RejectedHeaders{Hashes: []common.Hash{{0x22}}, ParentHash: latestValidHash},
+	}
+	_, err := srv.blockDownloader.ReportForkChoiceRejection(t.Context(), rejection, payload.ParentHash, common.Hash{})
+	require.NoError(t, err)
+	stub.readyFunc = func(context.Context) (bool, error) {
+		t.Fatal("newPayload checked execution readiness for a known bad parent")
+		return false, nil
+	}
+
+	status, err := srv.NewPayloadV2(t.Context(), payload)
+	require.NoError(t, err)
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, &latestValidHash, status.LatestValidHash)
+}
+
 // The witness view and onValid run after the engine lock is released, so a slow witness build delays no other
 // engine call.
 func TestNewPayloadBuildsTheWitnessAfterTheEngineLock(t *testing.T) {
@@ -427,7 +455,7 @@ func TestNewPayloadRejectsMoreTransactionsThanGasLimitAllows(t *testing.T) {
 				txs[i] = &types.LegacyTx{CommonTx: types.CommonTx{Nonce: uint64(i), To: &to, GasLimit: cmp.Or(test.txGasLimit, 21_000)}}
 				if test.frame {
 					txs[i] = &types.FrameTransaction{
-						ChainID: *test.cfg.ChainID, NonceKeys: nil, Nonce: uint64(i), SenderAddress: to,
+						ChainID: *test.cfg.ChainID, Nonce: uint64(i), SenderAddress: to,
 						Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000, State: gasLimit}}},
 					}
 				}
@@ -1274,7 +1302,7 @@ func TestGetBlobsV1(t *testing.T) {
 	})
 	t.Cleanup(cancel)
 	eg.Go(func() error {
-		return engineServer.Start(ctx, &httpcfg.HttpCfg{}, mockSentry.DB, mockSentry.BlockReader, ff, nil, mockSentry.Engine, eth, nil, nil)
+		return engineServer.Start(ctx, &httpcfg.HttpCfg{}, mockSentry.DB, mockSentry.BlockReader, ff, nil, mockSentry.Engine, eth, nil, nil, make(chan struct{}))
 	})
 
 	err = wrappedTxn.MarshalBinaryWrapped(buf)
@@ -1329,7 +1357,7 @@ func TestGetBlobsV2(t *testing.T) {
 	})
 	t.Cleanup(cancel)
 	eg.Go(func() error {
-		return engineServer.Start(ctx, &httpcfg.HttpCfg{}, mockSentry.DB, mockSentry.BlockReader, ff, nil, mockSentry.Engine, eth, nil, nil)
+		return engineServer.Start(ctx, &httpcfg.HttpCfg{}, mockSentry.DB, mockSentry.BlockReader, ff, nil, mockSentry.Engine, eth, nil, nil, make(chan struct{}))
 	})
 
 	err = wrappedTxn.MarshalBinaryWrapped(buf)
@@ -1391,7 +1419,7 @@ func newGetBlobsTxPoolFixture(t *testing.T) (context.Context, *EngineServer, *ty
 	})
 	t.Cleanup(cancel)
 	eg.Go(func() error {
-		return engineServer.Start(ctx, &httpcfg.HttpCfg{}, mockSentry.DB, mockSentry.BlockReader, ff, nil, mockSentry.Engine, eth, nil, nil)
+		return engineServer.Start(ctx, &httpcfg.HttpCfg{}, mockSentry.DB, mockSentry.BlockReader, ff, nil, mockSentry.Engine, eth, nil, nil, make(chan struct{}))
 	})
 
 	err = wrappedTxn.MarshalBinaryWrapped(buf)

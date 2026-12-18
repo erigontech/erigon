@@ -420,6 +420,8 @@ func TestTransientStorage(t *testing.T) {
 	addr := accounts.Address{}
 
 	state.SetTransientState(addr, &key, value)
+	require.True(t, state.HasTransientSlots(addr))
+	require.False(t, state.HasTransientSlots(accounts.InternAddress(common.Address{1})))
 	if exp, got := 1, state.journal.length(); exp != got {
 		t.Fatalf("journal length mismatch: have %d, want %d", got, exp)
 	}

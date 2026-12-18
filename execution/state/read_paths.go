@@ -972,14 +972,14 @@ func refreshBalance(s *TransactionState, addr accounts.Address, currentBalance u
 }
 
 // readNonce returns the nonce using the version-aware read pipeline.
-func readNonce(s *TransactionState, addr accounts.Address, committed bool) (uint64, ReadSource, Version, error) {
-	if _, own := s.writes.GetNonce(addr); committed || !own {
+func readNonce(s *TransactionState, addr accounts.Address) (uint64, ReadSource, Version, error) {
+	if _, own := s.writes.GetNonce(addr); !own {
 		if tr, ok := s.reads.GetNonce(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
 	}
 	var r readPathResult
-	readCore(s, addr, NoncePath, accounts.NilKey, committed, false, &r)
+	readCore(s, addr, NoncePath, accounts.NilKey, false, false, &r)
 	if r.err != nil {
 		s.RecordStateReadError(r.err)
 		return 0, r.source, r.version, r.err
@@ -1248,6 +1248,10 @@ func (ts *TransactionState) recordedCode(addr accounts.Address, tr VersionedRead
 	code, err := ts.originCodeDirect(addr)
 	if err != nil {
 		return accounts.Code{}, err
+	}
+	// The code is gone since the read: keep the record without bytes, so validation checks whether a lower tx removed it.
+	if code.IsEmpty() {
+		return code, nil
 	}
 	tr.Val = code
 	ts.reads.SetCode(addr, tr)

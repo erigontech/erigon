@@ -460,9 +460,6 @@ func TestDeferredCredit_AccountChangeMaterializes(t *testing.T) {
 		{"SetCode", func(ts *TransactionState) error {
 			return ts.SetCode(addr, []byte{0x01}, tracing.CodeChangeUnspecified)
 		}, 107},
-		{"AdoptCode", func(ts *TransactionState) error {
-			return ts.AdoptCode(addr, accounts.NewCode([]byte{0x01}))
-		}, 107},
 		{"CreateAccount", func(ts *TransactionState) error {
 			return ts.CreateAccount(addr, true)
 		}, 107},
@@ -504,6 +501,7 @@ var journalKindRevertCoverage = map[entryKind]string{
 	kindNonce:                "TestJournalRevert_Nonce",
 	kindStorage:              "TestJournalRevert_Storage",
 	kindCode:                 "TestJournalRevert_Code",
+	kindPendingDelegation:    "TestPendingDelegationRevertsAndResets",
 	kindRefund:               "TestJournalRevert_Refund",
 	kindAccessListAddAccount: "TestJournalRevert_AccessListAccount",
 	kindAccessListAddSlot:    "TestJournalRevert_AccessListSlot",
