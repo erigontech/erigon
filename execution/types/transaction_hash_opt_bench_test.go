@@ -22,15 +22,15 @@ import (
 
 func BenchmarkTxHash(b *testing.B) {
 	tr := NewTRand()
-	for name, txType := range map[string]int{
-		"legacy":     LegacyTxType,
-		"accesslist": AccessListTxType,
-		"dynamicfee": DynamicFeeTxType,
-		"blob":       BlobTxType,
-		"setcode":    SetCodeTxType,
-		"frame":      FrameTxType,
+	for name, tx := range map[string]Transaction{
+		"legacy":      tr.RandTransaction(LegacyTxType),
+		"accesslist":  tr.RandTransaction(AccessListTxType),
+		"dynamicfee":  tr.RandTransaction(DynamicFeeTxType),
+		"blob":        tr.RandTransaction(BlobTxType),
+		"setcode":     tr.RandTransaction(SetCodeTxType),
+		"frame":       tr.RandFrameTransaction(false),
+		"frame-proof": tr.RandFrameTransaction(true),
 	} {
-		tx := tr.RandTransaction(txType)
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {

@@ -1087,13 +1087,9 @@ func (a *ApiHandler) GetEthV3ValidatorBlock(
 				log.Warn("Failed to compute beacon block root for self-build envelope", "err", err)
 			} else {
 				if cached := gloasOptions.selfBuildPayload; cached != nil {
-					cachedReqs := cached.ExecutionRequests
-					if cachedReqs == nil {
-						cachedReqs = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, clparams.GloasVersion)
-					}
 					envelope := &cltypes.ExecutionPayloadEnvelope{
 						Payload:               cached.Payload,
-						ExecutionRequests:     cachedReqs,
+						ExecutionRequests:     cached.ExecutionRequests,
 						BuilderIndex:          clparams.BuilderIndexSelfBuild,
 						BeaconBlockRoot:       beaconBlockRoot,
 						ParentBeaconBlockRoot: denebBlock.Block.ParentRoot,
@@ -1966,7 +1962,7 @@ func (a *ApiHandler) produceBeaconBody(
 	// Always initialize for GLOAS so EncodeSSZ never sees nil sub-fields.
 	var gloasExecRequests *cltypes.ExecutionRequests
 	if stateVersion.AfterOrEqual(clparams.GloasVersion) {
-		gloasExecRequests = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, clparams.GloasVersion)
+		gloasExecRequests = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, stateVersion)
 	}
 
 	blockRoot := baseBlockRoot
@@ -2208,6 +2204,9 @@ func (a *ApiHandler) produceBeaconBody(
 	})
 	// process the sync aggregate in parallel
 	wg.Go(func() {
+		if !stateVersion.HasSyncCommittee() {
+			return
+		}
 		start := time.Now()
 		defer func() {
 			log.Info("BlockProduction: GetSyncAggregate took", "duration", time.Since(start))
@@ -2290,13 +2289,9 @@ func (a *ApiHandler) produceBeaconBody(
 		beaconBody.SignedExecutionPayloadBid.Signature = common.Bytes96(bls.InfiniteSignature)
 
 		// Retain the payload until the validator publishes its signed envelope.
-		cachedExecReqs := gloasExecRequests
-		if cachedExecReqs == nil {
-			cachedExecReqs = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, clparams.GloasVersion)
-		}
 		cachedPayload := &selfBuildPayload{
 			Payload:           executionPayload,
-			ExecutionRequests: cachedExecReqs,
+			ExecutionRequests: gloasExecRequests,
 			BlobBundles:       gloasBlobBundles,
 		}
 		options := gloasBlockOptionsFromContext(ctx)
@@ -3070,17 +3065,22 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 	if r.ContentLength > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	// Chunks grow like in io.ReadAll but stop at 1 MiB: a large body wastes at most
-	// 1 MiB, and a body over the limit is never joined.
-	body := io.LimitReader(r.Body, limit+1)
+	body, err := readChunked(limitedRequestBody(nil, r, limit))
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
+	}
+	return body, err
+}
+
+// readChunked is io.ReadAll with chunks that stop growing at 1 MiB: a large body wastes at most
+// 1 MiB, and a body that ends in an error is never joined.
+func readChunked(r io.Reader) ([]byte, error) {
 	size := 512
 	var chunks [][]byte
-	var n int64
 	c := make([]byte, 0, size)
 	for {
-		k, err := body.Read(c[len(c):cap(c)])
+		k, err := r.Read(c[len(c):cap(c)])
 		c = c[:len(c)+k]
-		n += int64(k)
 		if err == io.EOF {
 			break
 		}
@@ -3092,9 +3092,6 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 			size = min(size+size/2, 1<<20)
 			c = make([]byte, 0, size)
 		}
-	}
-	if n > limit {
-		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
 	if len(c) > 0 || len(chunks) == 0 {
 		chunks = append(chunks, c)

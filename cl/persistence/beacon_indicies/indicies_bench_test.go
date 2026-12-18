@@ -14,32 +14,37 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-package state
+package beacon_indicies
 
 import (
 	"fmt"
+	"runtime"
 	"testing"
 
-	"github.com/holiman/uint256"
-
-	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
 
-func BenchmarkTransactionTraceEvents(b *testing.B) {
-	for _, count := range []int{0, 1, 100} {
-		b.Run(fmt.Sprintf("logs=%d", count), func(b *testing.B) {
-			ts := New(NewNoopReader())
-			b.Cleanup(ts.Close)
-			ctx := ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{Mode: types.FrameAssert}}}, uint256.Int{})
-			log := &types.Log{Topics: make([]common.Hash, 4), Data: make([]byte, 1024)}
-			for range count {
-				ts.AddLog(log)
-			}
+func BenchmarkWriteBeaconBlock(b *testing.B) {
+	db := mdbxtest.NewTestDB(b, dbcfg.ChainDB)
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+	block.Block.Slot = 42
+	block.EncodingSizeSSZ()
+
+	for _, gc := range []bool{false, true} {
+		b.Run(fmt.Sprintf("gcBetweenWrites=%t", gc), func(b *testing.B) {
+			tx := mdbxtest.BeginRw(b, db)
 			b.ReportAllocs()
 			for b.Loop() {
-				ctx.trace = nil
-				if _, err := ctx.TransactionTrace(ts); err != nil {
+				if gc {
+					b.StopTimer()
+					runtime.GC()
+					runtime.GC()
+					b.StartTimer()
+				}
+				if err := WriteBeaconBlock(tx, block); err != nil {
 					b.Fatal(err)
 				}
 			}

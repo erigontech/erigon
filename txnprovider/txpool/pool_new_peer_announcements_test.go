@@ -30,6 +30,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -45,6 +46,7 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
+	"github.com/erigontech/erigon/p2p/sentry/libsentry"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
@@ -392,11 +394,11 @@ func TestSyncNewPeersKeepsPeersWhileStateIsStale(t *testing.T) {
 	pool.p2pSender = NewSend(ctx, []sentryproto.SentryClient{sentryClient}, log.New(), WithP2PSenderWg(&wg))
 
 	peerID := [64]byte{1}
-	pool.AddNewGoodPeer(gointerfaces.ConvertHashToH512(peerID))
+	pool.AddNewGoodPeer(nil, gointerfaces.ConvertHashToH512(peerID))
 	pool.MarkStateStale()
 	pool.syncNewPeers()
 	require.Len(t, pool.recentlyConnectedPeers.peers, 1, "kept while the state view is stale")
-	pool.AddNewGoodPeer(gointerfaces.ConvertHashToH512(peerID))
+	pool.AddNewGoodPeer(nil, gointerfaces.ConvertHashToH512(peerID))
 	require.Len(t, pool.recentlyConnectedPeers.peers, 1, "a reconnect while waiting")
 
 	require.NoError(t, pool.OnNewBlock(ctx, announcementTestBlock(1, 1_000_000, fundedAccountChange(sender)), TxnSlots{}, TxnSlots{}, TxnSlots{}))
@@ -414,6 +416,104 @@ func TestSyncNewPeersKeepsPeersWhileStateIsStale(t *testing.T) {
 	require.Equal(t, sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68, sent[0].Data.Id)
 	require.True(t, bytes.Contains(sent[0].Data.Data, pending[0][:]))
 	require.Empty(t, pool.recentlyConnectedPeers.peers)
+}
+
+func TestSyncNewPeersDropsDisconnectedPeers(t *testing.T) {
+	_, pool, _ := newAnnouncementTestPool(t, txpoolcfg.DefaultConfig)
+	gone, kept := [64]byte{1}, [64]byte{2}
+	pool.AddNewGoodPeer(nil, gointerfaces.ConvertHashToH512(gone))
+	pool.AddNewGoodPeer(nil, gointerfaces.ConvertHashToH512(kept))
+	pool.MarkStateStale()
+	pool.syncNewPeers()
+
+	pool.PeerDisconnected(nil, gointerfaces.ConvertHashToH512(gone))
+	require.Equal(t, map[fetchPeer]struct{}{{nil, kept}: {}}, pool.recentlyConnectedPeers.peers)
+
+	pool.AddNewGoodPeer(nil, gointerfaces.ConvertHashToH512(gone))
+	require.Len(t, pool.recentlyConnectedPeers.peers, 2, "a peer that connects again waits again")
+}
+
+func waitingPeers(p *TxPool) int {
+	l := p.recentlyConnectedPeers
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	return len(l.peers)
+}
+
+type namedSentry struct {
+	sentryproto.SentryClient
+	_ int
+}
+
+func TestPeerWaitsWhileConnectedThroughAnotherSentry(t *testing.T) {
+	ctx, pool, _ := newAnnouncementTestPool(t, txpoolcfg.DefaultConfig)
+	f := NewFetch(ctx, nil, pool, nil, nil, *uint256.NewInt(1), log.New())
+	a, b := &namedSentry{}, &namedSentry{}
+	id := gointerfaces.ConvertHashToH512([64]byte{1})
+	require.NoError(t, f.handleNewPeer(a, &sentryproto.PeerEvent{PeerId: id, EventId: sentryproto.PeerEvent_Connect}))
+	require.NoError(t, f.handleNewPeer(b, &sentryproto.PeerEvent{PeerId: id, EventId: sentryproto.PeerEvent_Connect}))
+	require.NoError(t, f.handleNewPeer(a, &sentryproto.PeerEvent{PeerId: id, EventId: sentryproto.PeerEvent_Disconnect}))
+	require.Equal(t, 1, waitingPeers(pool))
+	require.NoError(t, f.handleNewPeer(b, &sentryproto.PeerEvent{PeerId: id, EventId: sentryproto.PeerEvent_Disconnect}))
+	require.Zero(t, waitingPeers(pool))
+}
+
+// peerEventsSentry serves events, then ends the PeerEvents stream.
+type peerEventsSentry struct {
+	sentryproto.SentryClient
+	events []*sentryproto.PeerEvent
+}
+
+func (s *peerEventsSentry) PeerEvents(ctx context.Context, _ *sentryproto.PeerEventsRequest, _ ...grpc.CallOption) (sentryproto.Sentry_PeerEventsClient, error) {
+	server, client := libsentry.NewSentryStream[*sentryproto.PeerEvent](ctx)
+	for _, event := range s.events {
+		if err := server.Send(event); err != nil {
+			return nil, err
+		}
+	}
+	server.Err(errors.New("stream ended"))
+	return client, nil
+}
+
+// A disconnect sent while a sentry's PeerEvents stream is down is lost, and the next stream replays only the current
+// connections, so the sentry's waiting peers leave the list when its stream ends.
+func TestWaitingPeersOfASentryLeaveWhenItsPeerEventsStreamEnds(t *testing.T) {
+	ctx, pool, _ := newAnnouncementTestPool(t, txpoolcfg.DefaultConfig)
+	f := NewFetch(ctx, nil, pool, nil, nil, *uint256.NewInt(1), log.New())
+	a := &peerEventsSentry{events: []*sentryproto.PeerEvent{
+		{PeerId: gointerfaces.ConvertHashToH512([64]byte{1}), EventId: sentryproto.PeerEvent_Connect},
+	}}
+	b := &namedSentry{}
+	require.NoError(t, f.handleNewPeer(b, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512([64]byte{2}), EventId: sentryproto.PeerEvent_Connect}))
+
+	require.Error(t, f.receivePeer(a))
+
+	require.Equal(t, 1, waitingPeers(pool), "only the waiting peer of the other sentry stays")
+	_, ok := pool.recentlyConnectedPeers.peers[fetchPeer{b, [64]byte{2}}]
+	require.True(t, ok)
+}
+
+func TestRecentlyConnectedPeersListsAPeerOnce(t *testing.T) {
+	var l recentlyConnectedPeers
+	a, b := &namedSentry{}, &namedSentry{}
+	id := [64]byte{1}
+	l.AddPeer(a, gointerfaces.ConvertHashToH512(id))
+	l.AddPeer(b, gointerfaces.ConvertHashToH512(id))
+	l.AddPeer(a, gointerfaces.ConvertHashToH512(id))
+	taken := l.Take()
+	require.Zero(t, l.Len())
+	l.AddPeer(a, gointerfaces.ConvertHashToH512([64]byte{2}))
+	require.Len(t, taken, 2, "a peer listed after Take waits for the next one")
+	require.Equal(t, 1, l.Len())
+	peers := distinctPeerIDs(taken)
+	require.Len(t, peers, 1, "a peer connected through two sentries is taken once")
+	require.Equal(t, id, gointerfaces.ConvertH512ToHash(peers[0]))
+}
+
+func TestPeersDoNotWaitWithoutGossip(t *testing.T) {
+	pool := &TxPool{cfg: txpoolcfg.Config{NoGossip: true}, recentlyConnectedPeers: &recentlyConnectedPeers{}}
+	pool.AddNewGoodPeer(nil, gointerfaces.ConvertHashToH512([64]byte{1}))
+	require.Zero(t, waitingPeers(pool))
 }
 
 // Restored txns were announced to no peer, so their next entry into pending announces them.

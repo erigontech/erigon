@@ -614,10 +614,10 @@ func TestForkChoiceChainBellatrix(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint64(0x511ad), rewards.Attestations)
 	// test randao mix
-	mixes := solid.NewHashVector(int(clparams.MainnetBeaconConfig.EpochsPerHistoricalVector))
-	require.True(t, store.RandaoMixes(intermediaryBlockRoot, mixes))
-	for i := 0; i < mixes.Length(); i++ {
-		require.Equal(t, mixes.Get(i), intermediaryState.RandaoMixes().Get(i), "mixes mismatch at index %d, have: %x, expected: %x", i, mixes.Get(i), intermediaryState.RandaoMixes().Get(i))
+	for i := 0; i <= int(intermediaryState.Slot()/cfg.SlotsPerEpoch); i++ {
+		mix, ok := store.RandaoMix(intermediaryBlockRoot, uint64(i))
+		require.True(t, ok)
+		require.Equal(t, intermediaryState.RandaoMixes().Get(i), mix, "mixes mismatch at index %d, have: %x, expected: %x", i, mix, intermediaryState.RandaoMixes().Get(i))
 	}
 	currentIntermediarySyncCommittee, nextIntermediarySyncCommittee, ok := store.GetSyncCommittees(cfg.SyncCommitteePeriod(store.HighestSeen()))
 	require.True(t, ok)

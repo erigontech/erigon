@@ -83,7 +83,6 @@ func seedableSegmentFiles(dir string, chainName string, skipSeedableCheck bool) 
 	res := make([]string, 0, len(files))
 	for _, fPath := range files {
 		_, name := filepath.Split(fPath)
-		// A bit hacky but whatever... basically caplin is incompatible with enums.
 		if strings.HasSuffix(filepath.ToSlash(fPath), path.Join(datadir.SnapCaplinDir, name)) {
 			res = append(res, path.Join(datadir.SnapCaplinDir, name))
 			continue
