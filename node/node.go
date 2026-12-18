@@ -272,11 +272,6 @@ func (n *Node) closeDataDir() {
 	}
 }
 
-// Wait blocks until the node is closed.
-func (n *Node) Wait() {
-	<-n.stop
-}
-
 func (n *Node) Done() <-chan struct{} {
 	return n.stop
 }

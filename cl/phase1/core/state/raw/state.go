@@ -57,12 +57,12 @@ func (e *GenesisValidatorsRootMismatchError) Error() string {
 
 func GenesisValidatorsRootFromSSZ(encoded []byte) (common.Hash, error) {
 	if len(encoded) < SlotOffsetSSZ {
-		return common.Hash{}, fmt.Errorf("genesis state is too short: %d", len(encoded))
+		return common.Hash{}, fmt.Errorf("beacon state is too short: %d bytes, need %d for the genesis validators root", len(encoded), SlotOffsetSSZ)
 	}
 	return common.BytesToHash(encoded[8:SlotOffsetSSZ]), nil
 }
 
-func ValidateGenesisValidatorsRootSSZ(expected common.Hash, encoded []byte) error {
+func ValidateGenesisValidatorsRootSSZ(expected common.Hash, encoded []byte, endpoint string) error {
 	actual, err := GenesisValidatorsRootFromSSZ(encoded)
 	if err != nil {
 		return err
@@ -70,7 +70,7 @@ func ValidateGenesisValidatorsRootSSZ(expected common.Hash, encoded []byte) erro
 	if expected == actual {
 		return nil
 	}
-	return &GenesisValidatorsRootMismatchError{Expected: expected, Actual: actual}
+	return &GenesisValidatorsRootMismatchError{Expected: expected, Actual: actual, Endpoint: endpoint}
 }
 
 type BeaconState struct {

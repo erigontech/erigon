@@ -84,10 +84,7 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 			return nil, fmt.Errorf("checkpoint sync read failed: %w", err)
 		}
 		if r.expectedRoot != nil {
-			if err := raw.ValidateGenesisValidatorsRootSSZ(*r.expectedRoot, marshaled); err != nil {
-				if mismatch, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
-					mismatch.Endpoint = uri
-				}
+			if err := raw.ValidateGenesisValidatorsRootSSZ(*r.expectedRoot, marshaled, uri); err != nil {
 				return nil, fmt.Errorf("checkpoint sync read failed: %w", err)
 			}
 		}
