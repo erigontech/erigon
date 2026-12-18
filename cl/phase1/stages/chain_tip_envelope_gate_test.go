@@ -523,6 +523,7 @@ func newAnchorGateFixtureWithDB(t *testing.T, db kv.RwDB) (*envelopeGateFixture,
 	require.NoError(t, err)
 	require.Equal(t, anchorRoot, store.AnchorRoot())
 	store.OnTick((child.Block.Slot + 1) * cfg.beaconCfg.SecondsPerSlot * 1000)
+	cfg.ethClock = clock
 	cfg.forkChoice = store
 	cfg.gloasPayloadValidator = store
 	cfg.chainTipRejections = newChainTipRejections(time.Hour, nil)

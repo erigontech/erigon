@@ -2206,6 +2206,7 @@ func anchorPayloadHeaderHash(t *testing.T, payload *cltypes.Eth1Block, parentRoo
 type testExecutionEngine struct {
 	supportInsertion bool
 	notReady         bool
+	canonical        bool
 	payloadStatus    execution_client.PayloadStatus
 	newPayloadCalls  int
 	newPayloadFn     func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error)
@@ -2265,7 +2266,7 @@ func (t *testExecutionEngine) GetHeaderByHash(context.Context, common.Hash) (*ty
 }
 
 func (t *testExecutionEngine) IsCanonicalHash(context.Context, common.Hash) (bool, error) {
-	return false, nil
+	return t.canonical, nil
 }
 
 func (t *testExecutionEngine) Ready(context.Context) (bool, error) { return !t.notReady, nil }

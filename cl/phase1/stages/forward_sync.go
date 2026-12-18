@@ -33,8 +33,11 @@ var ErrForwardSyncStale = errors.New("forward sync stale")
 func processDownloadedBlockBatches(
 	ctx context.Context, logger log.Logger, cfg *Cfg, initialProgress uint64, shouldInsert bool,
 	blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope,
-) (uint64, error) {
-	progress := initialProgress
+) (progress uint64, err error) {
+	defer func() {
+		forkChoiceUpdateAfterBatch(ctx, logger, cfg, shouldInsert, initialProgress, progress)
+	}()
+	progress = initialProgress
 	for _, block := range blocks {
 		blockRoot, err := block.Block.HashSSZ()
 		if err != nil {
@@ -148,6 +151,27 @@ func processDownloadedBlockBatches(
 		}
 	}
 	return progress, nil
+}
+
+// forkChoiceUpdateAfterBatch moves the head of an execution client that got the batch's payloads by newPayload: it
+// executes them as a side chain and drops their state after a bounded depth. A head the client already has as
+// canonical is skipped, because a batch can bring only known blocks and a forkchoice update to a canonical ancestor
+// rewinds the client.
+func forkChoiceUpdateAfterBatch(ctx context.Context, logger log.Logger, cfg *Cfg, shouldInsert bool, from, to uint64) {
+	if to <= from || ctx.Err() != nil || !shouldValidateForwardSyncPayload(cfg, shouldInsert) ||
+		cfg.beaconCfg.GetCurrentStateVersion(to/cfg.beaconCfg.SlotsPerEpoch) < clparams.GloasVersion {
+		return
+	}
+	head, headSlot, err := selectForkChoiceHead(cfg)
+	if err == nil {
+		var canonical bool
+		if canonical, err = cfg.executionClient.IsCanonicalHash(ctx, cfg.forkChoice.GetHeadExecutionHash(head)); err == nil && !canonical {
+			_, err = notifyServicesOfHead(ctx, logger, cfg, head, headSlot)
+		}
+	}
+	if err != nil {
+		logger.Warn("[Caplin] forward sync: forkchoice update failed", "err", err)
+	}
 }
 
 type gloasBlockCollector interface {
