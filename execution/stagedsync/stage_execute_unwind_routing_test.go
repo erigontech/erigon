@@ -217,5 +217,11 @@ func TestRenderExecOutcome(t *testing.T) {
 		require.NoError(t, got)
 		require.Len(t, u.calls, 1)
 		require.Equal(t, uint64(10), u.calls[0].point, "unwind target = implicated - (implicated-s.BlockNumber)/2")
+		var rejected *RejectedBlockError
+		require.ErrorAs(t, u.calls[0].reason.ErrBadBlock, &rejected,
+			"the bad-block unwind reason must carry a RejectedBlockError so fork choice can identify the rejected canonical tail")
+		require.Equal(t, uint64(15), rejected.Number)
+		require.Equal(t, common.HexToHash("0xf00d"), rejected.Hash)
+		require.ErrorIs(t, rejected.Err, ErrInvalidStateRootHash)
 	})
 }

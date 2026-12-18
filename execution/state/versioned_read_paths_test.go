@@ -748,6 +748,7 @@ func TestVersionedRead_DestructFlushedAfterMemoIsRecorded(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0x9d})
 	vm := NewVersionMap(nil)
+	vm.InitStamps(3)
 	vm.WriteBalance(addr, Version{TxIndex: 0}, *uint256.NewInt(109), true)
 	ts := NewWithVersionMap(newAccountStateReader(addr), vm)
 	defer ts.Close()
@@ -763,9 +764,7 @@ func TestVersionedRead_DestructFlushedAfterMemoIsRecorded(t *testing.T) {
 
 	_, err = ts.Exist(addr)
 	require.NoError(t, err)
-	for _, path := range []AccountPath{SelfDestructPath, BalancePath} {
-		vm.Delete(addr, path, accounts.NilKey, 1, false)
-	}
+	vm.RaiseFrontier(Version{TxIndex: 1, Incarnation: 1})
 	require.Equal(t, VersionInvalid, validateReads(vm, ts, 3))
 }
 
@@ -778,6 +777,7 @@ func TestVersionedRead_KeptBalanceSurvivesWithdrawnRecreation(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0x9e})
 	vm := NewVersionMap(nil)
+	vm.InitStamps(2)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
 	vm.WriteBalance(addr, Version{TxIndex: 0}, *uint256.NewInt(5), true)
 	ts := NewWithVersionMap(&emptyReader{}, vm)
@@ -793,7 +793,7 @@ func TestVersionedRead_KeptBalanceSurvivesWithdrawnRecreation(t *testing.T) {
 	require.NotNil(t, account)
 	require.Equal(t, *uint256.NewInt(5), account.Balance)
 	require.Equal(t, VersionInvalid, validateReads(vm, ts, 2))
-	vm.Delete(addr, ValuesPath, accounts.NilKey, 1, false)
+	vm.RaiseFrontier(Version{TxIndex: 1, Incarnation: 1})
 	require.Equal(t, VersionValid, validateReads(vm, ts, 2))
 }
 

@@ -10,7 +10,6 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/exec"
-	"github.com/erigontech/erigon/execution/state"
 )
 
 const (
@@ -23,10 +22,9 @@ type poolTask struct {
 	be *blockExecutor
 	tv *exec.TxTask
 
-	next       int
-	prevWrites *state.WriteSet
-	result     *exec.TxResult
-	reruns     int
+	next   int
+	result *exec.TxResult
+	reruns int
 
 	mu      sync.Mutex
 	parked  bool
@@ -70,9 +68,10 @@ type taskPool struct {
 
 // Test hooks; nil in production.
 var (
-	poolOnRoTxOpen func()
-	poolOnRun      func(txIndex, runs int)
-	poolOnAbort    func()
+	poolOnRoTxOpen  func()
+	poolOnRun       func(txIndex, runs int)
+	poolOnAbort     func()
+	onFinalizeReval func()
 )
 
 func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
@@ -243,6 +242,10 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	if poolOnRun != nil {
 		poolOnRun(tv.TxIndex, int(tv.Incarnation)+1)
 	}
+	be.cntExec.Add(1)
+	if tv.Incarnation == 0 {
+		be.cntKept.Add(1)
+	}
 	result := wk.w.RunTxTask(pt.tv)
 	// Occupancy accounting sums every incarnation's exec CPU (including aborts);
 	// per-tx stats keep the last successful run.
@@ -280,8 +283,7 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 		}
 		return pt.rerunAfter(tv.Index - 1)
 	}
-	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
-	pt.prevWrites = result.TxOut
+	be.selfLoopFlush(result)
 
 	valid, target, blocker := be.selfLoopEvaluate(tv, result)
 	if !valid {

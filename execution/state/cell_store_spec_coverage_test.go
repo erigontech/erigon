@@ -17,6 +17,9 @@
 package state
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"regexp"
 	"slices"
@@ -74,16 +77,20 @@ func TestSpecCoverage_EveryReadRuleHasATest(t *testing.T) {
 func testFuncNamesInPackage(t *testing.T) []string {
 	entries, err := os.ReadDir(".")
 	require.NoError(t, err)
-	reFunc := regexp.MustCompile(`func (Test[A-Za-z0-9_]+)\(`)
+	fset := token.NewFileSet()
 	var out []string
 	for _, e := range entries {
 		if !strings.HasSuffix(e.Name(), "_test.go") {
 			continue
 		}
-		b, err := os.ReadFile(e.Name())
+		f, err := parser.ParseFile(fset, e.Name(), nil, 0)
 		require.NoError(t, err)
-		for _, m := range reFunc.FindAllStringSubmatch(string(b), -1) {
-			out = append(out, m[1])
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "Test") {
+				continue
+			}
+			out = append(out, fn.Name.Name)
 		}
 	}
 	return out

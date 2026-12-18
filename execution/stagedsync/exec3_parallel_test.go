@@ -1871,7 +1871,9 @@ func TestParallelNextResultDropsUnmaterializedNetZeroWrite(t *testing.T) {
 	require.NotPanics(t, func() { _, _ = be.nextResult(context.Background(), pe, rerun, roTx) })
 }
 
-// nextResult, like selfLoopFlush, puts the seed of a dropped write back at the re-run's incarnation.
+// nextResult, like selfLoopFlush, raises the re-run's incarnation frontier so the dropped write is
+// hidden; the access-list seed it collided with is immutable (R16), so a later tx keeps reading the
+// seed at the seed's own version, not the re-run's.
 func TestParallelNextResultKeepsTheSeedOfADroppedWrite(t *testing.T) {
 	db := newResumeTestDB(t)
 	config := chain.TestChainBerlinConfig
@@ -1914,7 +1916,7 @@ func TestParallelNextResultKeepsTheSeedOfADroppedWrite(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, *uint256.NewInt(7), bal7)
 	require.Equal(t, state.MVReadResultDone, res.Status())
-	require.Equal(t, state.Version{TxIndex: 0, Incarnation: 1}, res.Version())
+	require.Equal(t, state.Version{TxIndex: 0}, res.Version())
 }
 
 // A re-run that drops a write and makes no new one changes the tx's writes: nextResult passes the

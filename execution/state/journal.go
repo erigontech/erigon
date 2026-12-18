@@ -322,11 +322,7 @@ func (je *journalEntry) revert(s *TransactionState) error {
 
 	case kindSelfdestruct:
 		prev := je.flags&flagSelfdestructPrev != 0
-		if je.committed() {
-			s.writes.DelSelfDestruct(je.account)
-		} else if _, ok := s.writes.GetSelfDestruct(je.account); ok {
-			s.writes.updateSelfDestruct(je.account, prev)
-		}
+		s.writes.restoreSelfDestruct(je.account, prev)
 		// The self-destruct records BalancePath=0; restore the pre-destruct
 		// versioned balance write, or drop the cell if the self-destruct created
 		// it. Gating this on committed (which describes SelfDestructPath, not

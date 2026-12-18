@@ -276,7 +276,7 @@ func ExecV3(ctx context.Context,
 		exhausted:             pe.exhausted,
 	}
 
-	// The finalize tail (BAD_BLOCK_HALT, frozen-step commitment guard, tx-pool
+	// The finalize tail (frozen-step commitment guard, tx-pool
 	// notification) runs only for a healthy or resumable batch — an operational
 	// failure or an invalid-block verdict left nothing durable to persist. An
 	// operational failure outranks a recorded verdict, which outranks exhaustion.
@@ -365,6 +365,7 @@ type txExecutor struct {
 
 	execRequests chan *execRequest
 	execCount    atomic.Int64
+	keptCount    atomic.Int64
 	abortCount   atomic.Int64
 	invalidCount atomic.Int64
 	readCount    atomic.Int64
@@ -744,7 +745,11 @@ func handleIncorrectRootHashError(blockNumber uint64, blockHash common.Hash, app
 	}
 	logger.Warn("Unwinding due to incorrect root hash", "to", allowedUnwindTo)
 	if u != nil {
-		if err := u.UnwindTo(allowedUnwindTo, BadBlock(blockHash, ErrInvalidStateRootHash), applyTx); err != nil {
+		// Carry the rejected block's identity in the unwind reason: sync surfaces
+		// reason.ErrBadBlock, and fork choice matches a *RejectedBlockError to find and
+		// discard the rejected canonical tail. A bare error would leave it unidentified.
+		rejected := &RejectedBlockError{Number: blockNumber, Hash: blockHash, Err: ErrInvalidStateRootHash}
+		if err := u.UnwindTo(allowedUnwindTo, BadBlock(blockHash, rejected), applyTx); err != nil {
 			return err
 		}
 	}

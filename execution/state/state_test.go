@@ -86,6 +86,23 @@ func TestWriterAccountAndStorageNotifications(t *testing.T) {
 	}
 }
 
+func TestWriterDeleteAccountNotification(t *testing.T) {
+	_, tx, domains := NewTestRwTx(t)
+	accumulator := notifications.NewAccumulator()
+	accumulator.StartChange(&types.Header{Number: *uint256.NewInt(1)}, nil, false)
+	writer := NewWriter(domains.AsPutDel(tx), accumulator, 1)
+	address := accounts.InternAddress(common.Address{1})
+	original := accounts.NewAccount()
+	original.Nonce = 1
+
+	require.NoError(t, writer.DeleteAccount(address, &original))
+
+	changes := accumulator.Changes()
+	require.Len(t, changes, 1)
+	require.Len(t, changes[0].Changes, 1)
+	require.Equal(t, notifications.ActionRemove, changes[0].Changes[0].Action)
+}
+
 func TestNull(t *testing.T) {
 	t.Parallel()
 	_, tx, domains := NewTestRwTx(t)

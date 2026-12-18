@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -1212,6 +1211,87 @@ func TestComputeAhead_WindowBlockUnsafeModes(t *testing.T) {
 	}
 }
 
+// TestComputeAhead_DeferredInteriorBatchBlockWrongRootReported pins that a BAL-driven
+// block whose root disagrees with its header is reported even as an interior block of a
+// batch. Compute-ahead defers such a block to incremental (it cannot tell a wrong BAL
+// from a wrong header root); its own root must still be checked rather than folded into a
+// later block's passing boundary check, which would silently accept an invalid block.
+func TestComputeAhead_DeferredInteriorBatchBlockWrongRootReported(t *testing.T) {
+	setAheadFlags(t, true)
+	defer func(p bool) { dbg.BatchCommitments = p }(dbg.BatchCommitments)
+
+	ctx := context.Background()
+	hashes := [2]common.Hash{{0x91}, {0x92}}
+	addrs := [2]accounts.Address{accounts.InternAddress([20]byte{0x93}), accounts.InternAddress([20]byte{0x94})}
+	values := [2]uint256.Int{*uint256.NewInt(21), *uint256.NewInt(22)}
+	bals := [2]types.BlockAccessList{}
+	for i := range bals {
+		bals[i] = types.BlockAccessList{{
+			Address:        addrs[i].Value(),
+			BalanceChanges: []*types.BalanceChange{{Index: 0, Value: values[i]}},
+			NonceChanges:   []*types.NonceChange{{Index: 0, Value: uint64(i + 1)}},
+		}}
+	}
+	seed := func(tx kv.TemporalRwTx, doms *execctx.SharedDomains) {
+		for i := range addrs {
+			acc := accounts.Account{Nonce: uint64(i), Balance: *uint256.NewInt(3), CodeHash: accounts.EmptyCodeHash}
+			av := addrs[i].Value()
+			require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, av[:], accounts.SerialiseV3(&acc), uint64(i+1), nil))
+		}
+	}
+
+	// Reference: block 1's own root and the cumulative root after both blocks, read from
+	// an always-mismatching per-block incremental run (empty target root, so each
+	// per-block compute publishes its computed root).
+	roots := func() [2][]byte {
+		prevBatch, prevBAL := dbg.BatchCommitments, dbg.BALDrivenCommitment
+		dbg.BatchCommitments, dbg.BALDrivenCommitment = false, false
+		defer func() { dbg.BatchCommitments, dbg.BALDrivenCommitment = prevBatch, prevBAL }()
+		db, tx, doms := setupStepTest(t)
+		cc, out := newAheadCalculator(t, doms, db, 1<<62)
+		seed(tx, doms)
+		var rs [2][]byte
+		for i := range addrs {
+			cc.handleMessage(ctx, recordTx(newRawViewVM(uint64(i+1)), uint64(i+1), hashes[i], uint64(i+1), &chain.Rules{}, nonceBalanceWrites(addrs[i], uint64(i+1), values[i])))
+			cc.handleMessage(ctx, &blockResult{BlockNum: uint64(i + 1), BlockHash: hashes[i], StateRoot: common.Hash{}, lastTxNum: uint64(i + 1)})
+			res := <-out
+			require.ErrorIs(t, res.err, ErrWrongTrieRoot)
+			rs[i] = res.rootHash
+		}
+		return rs
+	}()
+
+	// Batch run: perBlockFrom=3 keeps blocks 1 and 2 pre-window, with block 2 the batch
+	// boundary. Block 1's header root is corrupted; block 2 carries its correct cumulative
+	// root so the boundary check passes and would, without the fix, hide block 1.
+	dbg.BatchCommitments = true
+	db, tx, doms := setupStepTest(t)
+	cc, out := newAheadCalculator(t, doms, db, 3)
+	seed(tx, doms)
+	wrong := common.Hash{0xba, 0xd0, 0x01}
+
+	cc.handleBlockRequest(ctx, &blockRequest{blockNum: 1, blockHash: hashes[0], firstTxNum: 1, lastTxNum: 1, stateRoot: wrong, bal: bals[0]})
+	require.True(t, cc.pending[1].rootMismatch, "compute-ahead must flag the deferred block's root mismatch")
+	cc.handleMessage(ctx, recordTx(newRawViewVM(1), 1, hashes[0], 1, &chain.Rules{}, nonceBalanceWrites(addrs[0], 1, values[0])))
+	cc.handleMessage(ctx, &blockResult{BlockNum: 1, BlockHash: hashes[0], StateRoot: wrong, lastTxNum: 1})
+
+	cc.handleBlockRequest(ctx, &blockRequest{blockNum: 2, blockHash: hashes[1], firstTxNum: 2, lastTxNum: 2, stateRoot: common.BytesToHash(roots[1]), bal: bals[1]})
+	cc.handleMessage(ctx, recordTx(newRawViewVM(2), 2, hashes[1], 2, &chain.Rules{}, nonceBalanceWrites(addrs[1], 2, values[1])))
+	cc.handleMessage(ctx, &blockResult{BlockNum: 2, BlockHash: hashes[1], StateRoot: common.BytesToHash(roots[1]), lastTxNum: 2})
+
+	var reported []commitmentResult
+	for len(out) > 0 {
+		reported = append(reported, <-out)
+	}
+	found := false
+	for _, r := range reported {
+		if r.blockNum == 1 && errors.Is(r.err, ErrWrongTrieRoot) {
+			found = true
+		}
+	}
+	require.True(t, found, "block 1's wrong root must be reported, not folded into block 2's passing boundary check")
+}
+
 func TestComputeAhead_WindowWrongRootPublishedOnce(t *testing.T) {
 	setAheadFlags(t, true)
 
@@ -1230,14 +1310,16 @@ func TestComputeAhead_WindowWrongRootPublishedOnce(t *testing.T) {
 		bal:       oneAccountBAL(addr, value),
 	})
 	require.Empty(t, out)
+	// Compute-ahead now defers on a root mismatch (it cannot tell a wrong BAL from a
+	// wrong header root), so it publishes nothing; the block carries on in incremental
+	// mode and the block result drives the incremental compute, which reports the wrong
+	// root exactly once.
 	cc.handleMessage(ctx, recordTx(newRawViewVM(1), 1, blockHash, 1, &chain.Rules{IsAmsterdam: true}, nonceBalanceWrites(addr, 1, value)))
-	require.Len(t, out, 1)
-	require.Nil(t, doms.GetCommitmentContext().PeekPendingUpdate())
+	require.Empty(t, out)
 	cc.handleMessage(ctx, recordTx(newRawViewVM(1), 1, blockHash, 1, &chain.Rules{IsAmsterdam: true}, nonceBalanceWrites(addr, 1, value)))
 	cc.handleMessage(ctx, &blockResult{BlockNum: 1, BlockHash: blockHash, StateRoot: common.Hash{0xbe, 0xef}, lastTxNum: 1})
 	require.Len(t, out, 1)
 	require.ErrorIs(t, (<-out).err, ErrWrongTrieRoot)
-	require.Nil(t, doms.GetCommitmentContext().PeekPendingUpdate())
 }
 
 func TestComputeAhead_WindowFailureAtEdgePublishedOnce(t *testing.T) {
@@ -1356,11 +1438,8 @@ func TestLoop_BlockRequestBeatsSameNumberedResult(t *testing.T) {
 	defer func(p bool) { dbg.BatchCommitments = p }(dbg.BatchCommitments)
 	dbg.BALDrivenCommitment = true
 	dbg.IgnoreBAL = false
-	// Per-block mode would publish a second, incremental result per block and
-	// break the single-result assertion below.
 	dbg.BatchCommitments = true
 
-	// Each iteration logs its own expected wrong-root failure.
 	ctx := context.Background()
 	logger := log.New()
 	logger.SetHandler(log.DiscardHandler())
@@ -1397,8 +1476,11 @@ func TestLoop_BlockRequestBeatsSameNumberedResult(t *testing.T) {
 					Address:      [20]byte(addrBytes),
 					NonceChanges: []*types.NonceChange{{Index: 0, Value: 1}},
 				}}
-				// stateRoot is deliberately wrong, so a processed request publishes
-				// ErrWrongTrieRoot and a dropped one publishes nothing at all.
+				// A processed request runs compute-ahead (computeAheadAttempts++); a request
+				// dropped by its own same-numbered result never does. The stateRoot is
+				// deliberately wrong so the attempt defers to incremental and publishes
+				// nothing, leaving no pending commitment state to carry across iterations.
+				before := computeAheadAttempts.Load()
 				send := func() {
 					reqs <- &blockRequest{
 						blockNum:   i,
@@ -1421,16 +1503,12 @@ func TestLoop_BlockRequestBeatsSameNumberedResult(t *testing.T) {
 
 				// Range rather than Stop() first: out closes only after loop() returns,
 				// and Stop()'s close(cc.done) would race an in-flight publish().
-				var results []commitmentResult
-				for res := range out {
-					results = append(results, res)
+				for range out {
 				}
 				cc.Stop()
 
-				require.Len(t, results, 1,
-					"iteration %d: block %d's request was dropped by its own same-numbered result before compute-ahead could run", i, i)
-				require.ErrorIs(t, results[0].err, ErrWrongTrieRoot,
-					"iteration %d: block %d's request must be processed before its own result", i, i)
+				require.Equal(t, before+1, computeAheadAttempts.Load(),
+					"iteration %d: block %d's request must be processed (compute-ahead) before its own same-numbered result drops it", i, i)
 			}
 		})
 	}
@@ -1808,11 +1886,12 @@ func TestComputeAhead_BALDrainedEmptyAccountFoldsAsAbsent(t *testing.T) {
 	require.True(t, cfg.IsEIP161Enabled(2))
 	addrA, addrB := bytes.Repeat([]byte{0xaa}, length.Addr), bytes.Repeat([]byte{0xbb}, length.Addr)
 
-	run := func(withA bool, stateRoot common.Hash) commitmentResult {
+	// balDrivenRoot computes the block's commitment root wholly from its BAL with no
+	// header opinion, so the two runs' roots compare directly — no mismatch-publish needed.
+	run := func(withA bool) []byte {
 		ctx := context.Background()
 		db, tx, doms := setupStepTest(t)
-		out := make(chan commitmentResult, 64)
-		cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &cfg, "test", log.New(), false, 1<<62, make(chan applyResult, 64), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+		cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &cfg, "test", log.New(), false, 1<<62, make(chan applyResult, 64), nil, make(chan commitmentResult, 64), state.NewLayeredDomainReader(doms, nil, nil), nil)
 		require.NoError(t, err)
 		defer cc.Stop()
 		cc.hasFirstBlock = true
@@ -1834,18 +1913,15 @@ func TestComputeAhead_BALDrainedEmptyAccountFoldsAsAbsent(t *testing.T) {
 				BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(0)}},
 			})
 		}
-		cc.handleBlockRequest(ctx, &blockRequest{blockNum: 2, firstTxNum: firstTxNum, lastTxNum: lastTxNum, stateRoot: stateRoot, bal: bList})
-		return <-out
+		req := &blockRequest{blockNum: 2, firstTxNum: firstTxNum, lastTxNum: lastTxNum, bal: bList}
+		rh, _, ambiguous, err := cc.balDrivenRoot(ctx, req, targetOf(&blockResult{BlockNum: 2, lastTxNum: lastTxNum}))
+		require.NoError(t, err)
+		require.False(t, ambiguous, "the BAL fully specifies the base, so compute-ahead must not defer to incremental")
+		return rh
 	}
 
-	ref := run(false, common.Hash{0xde, 0xad})
-	m := regexp.MustCompile(`root ([0-9a-f]{64}) expected`).FindStringSubmatch(fmt.Sprint(ref.err))
-	require.Len(t, m, 2, "reference run must report its root through the mismatch error, got %v", ref.err)
-	want := common.HexToHash(m[1])
-
-	got := run(true, want)
-	require.NoError(t, got.err, "root with the drained empty account must equal the root of a base without it (%x)", want)
-	require.Equal(t, want[:], got.rootHash)
+	require.Equal(t, run(false), run(true),
+		"root with the drained empty account must equal the root of a base without it")
 }
 
 // A fold reads the folding block's accounts through its version map; it must read their code the same way,

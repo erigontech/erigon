@@ -487,12 +487,10 @@ func findAddress(writes *state.WriteSet, addr accounts.Address) (*accounts.Accou
 	// removal) is not a live account record, so it reports absent here — the fold lands the
 	// removal marker and a live record on the same ValuesPath cell.
 	w, ok := writes.GetAccountValues(addr)
-	if _, hasRecord := writes.AccountValuesRecord(addr); !ok || !hasRecord {
+	acc, hasRecord := writes.AccountValuesRecord(addr)
+	if !ok || !hasRecord {
 		return nil, state.Version{}, false
 	}
-	vm := state.NewVersionMap(nil)
-	vm.FlushWrites(writes, true)
-	acc, _, _ := vm.ReadAccountValues(addr, w.WriteHeader.Version.TxIndex+1)
 	return acc, w.WriteHeader.Version, true
 }
 
@@ -1578,10 +1576,11 @@ func TestValidatedFeeRecipientsStayEstimates(t *testing.T) {
 
 		writes, err := r.calcFees(r.TxTask, vm, s.makeReader(), s.rules)
 		require.NoError(t, err)
-		sd, _, ver, ok := writes.AccountValuesLifecycle(s.burntAddr)
+		vw, ok := writes.GetAccountValues(s.burntAddr)
 		require.True(t, ok)
+		_, sd := writes.GetSelfDestruct(s.burntAddr)
 		require.False(t, sd, "the base fee retracts the removal of the recipient it revives")
-		require.Equal(t, 0, ver.TxIndex)
+		require.Equal(t, 0, vw.Version.TxIndex)
 	})
 }
 

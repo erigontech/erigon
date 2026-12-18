@@ -16,6 +16,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/blockreplay"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -131,6 +132,53 @@ func countPool(t *testing.T) *poolCounts {
 	}
 	t.Cleanup(func() { poolOnRoTxOpen, poolOnRun = nil, nil })
 	return c
+}
+
+// sumExecMetric sums a per-mode CounterVec across every sync mode, so a test need
+// not know which mode the replay ran under.
+func sumExecMetric(cv *metrics.CounterVec, labels ...string) float64 {
+	var total float64
+	for _, mode := range []string{"newpayload", "applyingblocks", "other"} {
+		total += cv.WithLabelValues(append([]string{mode}, labels...)...).GetValue()
+	}
+	return total
+}
+
+// TestPoolRepeatMetricsCountInPoolReruns pins that exec_execs_total counts every worker
+// attempt, including in-pool re-runs that reuse the task with no new scheduler dispatch.
+// The counter chain forces the first tx to wait on the last so an earlier tx re-runs.
+func TestPoolRepeatMetricsCountInPoolReruns(t *testing.T) {
+	var runs, reruns atomic.Int64
+	lastStarted := make(chan struct{})
+	poolOnRun = func(tx, run int) {
+		runs.Add(1)
+		if run > 1 {
+			reruns.Add(1)
+		}
+		switch {
+		case tx == poolTestTxs-1 && run == 1:
+			close(lastStarted)
+		case tx == 0 && run == 1:
+			select {
+			case <-lastStarted:
+			case <-time.After(time.Minute):
+				t.Error("the last tx did not start while the first tx waited")
+			}
+		}
+	}
+	t.Cleanup(func() { poolOnRun = nil })
+	execsBefore, repeatsBefore := sumExecMetric(mxExecsTotal), sumExecMetric(mxRepeatsTotal)
+	abortsBefore := sumExecMetric(mxDiscardsTotal, "abort")
+
+	require.NoError(t, runPoolReplay(t, context.Background(), counterChainFixture(t, poolTestTxs), "16", nil))
+
+	require.Equal(t, float64(runs.Load()), sumExecMetric(mxExecsTotal)-execsBefore, "exec_execs_total must count every run")
+	require.Equal(t, float64(reruns.Load()), sumExecMetric(mxRepeatsTotal)-repeatsBefore, "exec_repeats_total must count every in-pool re-run")
+
+	aborts := sumExecMetric(mxDiscardsTotal, "abort") - abortsBefore
+	t.Logf("runs=%d reruns=%d aborts=%v", runs.Load(), reruns.Load(), aborts)
+	require.Positive(t, reruns.Load(), "the counter chain must re-run")
+	require.Positive(t, aborts, "the counter chain must abort on an unfinished write")
 }
 
 func TestPoolReadTxsBoundedByWorkers(t *testing.T) {

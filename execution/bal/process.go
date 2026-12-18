@@ -86,6 +86,12 @@ func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *sta
 	if err := computedBlockBal.ValidateMaxItems(h.GasLimit); err != nil {
 		return nil, fmt.Errorf("%w, block %d: %w", rules.ErrInvalidBlock, blockNum, err)
 	}
+	// A value the access list lists (a seed) that execution did not reproduce is a BAL divergence.
+	// For code (and other paths whose computed BAL resolves from the immutable seed cell) the hash
+	// check below cannot see it, so the version map notices it at flush and surfaces it here.
+	if err := SeedViolationError(vio, blockNum, blockHash, logger); err != nil {
+		return nil, err
+	}
 	if h.BlockAccessListHash == nil {
 		return nil, fmt.Errorf("block %d: EIP-7928 active but BlockAccessListHash is nil in header", blockNum)
 	}
@@ -111,6 +117,29 @@ func Process(blockBal *types.BlockAccessListSidecar, h *types.Header, built *sta
 			rules.ErrInvalidBlock, blockNum, blockHash, computedBlockBalHash, blockBalHash)
 	}
 	return computedBlockBal, nil
+}
+
+// SeedViolationError reports a block access list mismatch when execution diverged from a value the
+// access list lists (a seed). The computed-BAL hash cannot see divergences on paths that resolve
+// from the immutable seed cell (code/codeHash/selfDestruct), so the version map notices them at
+// flush; this surfaces that notice. Returns nil when there is no violation. Callable independently
+// of the hash cross-check so the apply loop can surface it even when a concurrent commit wrong-root
+// finalized the block first.
+func SeedViolationError(vio state.TxIO, blockNum uint64, blockHash common.Hash, logger log.Logger) error {
+	if vio == nil {
+		return nil
+	}
+	vm := vio.VersionMap()
+	if vm == nil {
+		return nil
+	}
+	addr, path, txIdx, violated := vm.SeedViolation()
+	if !violated {
+		return nil
+	}
+	logger.Error("BAL seed violation", "block", blockNum, "addr", fmt.Sprintf("%x", addr.Value()), "path", path, "tx", txIdx)
+	return fmt.Errorf("%w, block=%d (hash=%s): block access list mismatch: account %x %v at tx %d not reproduced by execution",
+		rules.ErrInvalidBlock, blockNum, blockHash, addr.Value(), path, txIdx)
 }
 
 func matchesSidecar(blockBal *types.BlockAccessListSidecar, h *types.Header, built *state.BlockAccessListBuilder, vio state.TxIO) bool {

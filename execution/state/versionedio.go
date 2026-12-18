@@ -71,11 +71,12 @@ const (
 // that produced the value and the tier it came from.  Shared by every
 // per-path read via embedding in VersionedRead.
 type ReadHeader struct {
-	Source    ReadSource
-	Version   Version
-	internal  bool // conflict-detection only; excluded from the block access list
-	wiped     bool // a balance read of the zero a destruct left, at the destruct's version
-	accSource AccountSource
+	Source       ReadSource
+	Version      Version
+	internal     bool // conflict-detection only; excluded from the block access list
+	wiped        bool // a balance read of the zero a destruct left, at the destruct's version
+	recordServed bool // a balance/nonce/code-hash field composed from the ValuesPath record, with no field cell of its own
+	accSource    AccountSource
 }
 
 // VersionedRead is a single versioned read.  The per-path map it lives in fixes
@@ -1141,17 +1142,6 @@ func (ws *WriteSet) AccountValuesRecord(addr accounts.Address) (*accounts.Accoun
 	return vw.Val.toAccount(), true
 }
 
-// AccountValuesLifecycle returns the selfDestruct and createContract facts on addr's single
-// ValuesPath write and the version carrying them, and whether that write exists, for callers
-// outside this package that cannot name the folded cell value.
-func (ws *WriteSet) AccountValuesLifecycle(addr accounts.Address) (selfDestruct, createContract bool, version Version, ok bool) {
-	vw, ok := ws.accountValues[addr]
-	if !ok {
-		return false, false, Version{}, false
-	}
-	return vw.Val.selfDestruct, vw.Val.createContract, vw.Version, true
-}
-
 // NewAccountValuesWrite builds a ValuesPath write carrying the account record, for
 // callers outside this package that cannot name the folded cell value. The lifecycle
 // facts carried alongside the record default off.
@@ -1306,17 +1296,11 @@ func (ws *WriteSet) Snapshot() *WriteSet {
 	// The single accountValues VW carries the record plus the selfDestruct and
 	// createContract markers. Under self-destruct, drop the surviving record but keep
 	// the markers (account = nil): fee finalization and the BAL need the creation
-	// marker, and the destruct marker records the wipe. Self-destructed addresses also
-	// drop their nonce/code/codeHash/codeSize below, so collect them first.
-	var selfDestructed map[accounts.Address]struct{}
+	// marker, and the destruct marker records the wipe.
 	for addr, vw := range ws.accountValues {
 		c := clonePooled(vw, getVWAccountValues)
 		if vw.Val.selfDestruct {
 			c.Val.address = accounts.NilAddress
-			if selfDestructed == nil {
-				selfDestructed = make(map[accounts.Address]struct{})
-			}
-			selfDestructed[addr] = struct{}{}
 		}
 		out.SetAccountValues(addr, c)
 	}
@@ -1328,9 +1312,11 @@ func (ws *WriteSet) Snapshot() *WriteSet {
 			out.SetStorage(addr, k, clonePooled(vw, getVWStorage))
 		}
 	}
+	// Self-destructed addresses drop their nonce/code/codeHash/codeSize below; the
+	// selfDestruct marker lives on the address's accountValues write.
 	isSelfDestructed := func(addr accounts.Address) bool {
-		_, ok := selfDestructed[addr]
-		return ok
+		vw, ok := ws.accountValues[addr]
+		return ok && vw.Val.selfDestruct
 	}
 	for addr, vw := range ws.nonce {
 		if !isSelfDestructed(addr) {
@@ -1740,6 +1726,15 @@ func (ws *WriteSet) txIndex() int {
 	panic("write stamp: empty write set")
 }
 
+// version returns the tx index and incarnation this write set was produced at; every write in a set
+// shares the one run's version.
+func (ws *WriteSet) version() (int, Incarnation) {
+	for h := range ws.AllHeaders() {
+		return h.Version.TxIndex, h.Version.Incarnation
+	}
+	panic("write stamp: empty write set")
+}
+
 // AllHeaders visits the type-agnostic header of every write; the value is read
 // typed-by-path from the per-path maps, so nothing is erased to an interface.
 func (ws *WriteSet) AllHeaders() iter.Seq[WriteHeader] {
@@ -1850,16 +1845,19 @@ func (ws *WriteSet) DelNonce(addr accounts.Address) {
 	delCell(ws, ws.nonce, addr, releaseVWNonce)
 }
 
-func (ws *WriteSet) DelSelfDestruct(addr accounts.Address) {
+// restoreSelfDestruct sets addr's selfDestruct marker back to its pre-destruct value prev on
+// revert, and drops the ValuesPath cell when that leaves it contentless. A self-destruct that
+// allocated the cell only to carry its marker (prev=false) is dropped so the account reads its
+// committed base again; a lingering bare marker (nil address, no record) otherwise reads as a
+// removal, leaving the reverted account absent. A destruct over an already-destructed account
+// (prev=true) keeps the marker — the cell is not contentless — so it is never dropped. One path,
+// so the drop does not depend on how the revert routed here (R10).
+func (ws *WriteSet) restoreSelfDestruct(addr accounts.Address, prev bool) {
 	vw, ok := ws.accountValues[addr]
 	if !ok {
 		return
 	}
-	vw.Val.selfDestruct = false
-	// The destruct allocated this ValuesPath cell only to carry its marker. With the marker
-	// cleared and nothing else on it, drop the cell so the account reads from its committed
-	// base again; a lingering bare marker (nil address) otherwise reads as a removal, which
-	// would leave a reverted self-destruct's account absent.
+	vw.Val.selfDestruct = prev
 	if vw.Val.contentless() {
 		ws.DelAccountValues(addr)
 	}
@@ -1925,12 +1923,6 @@ func (ws *WriteSet) updateStorage(addr accounts.Address, key accounts.StorageKey
 func (ws *WriteSet) updateNonce(addr accounts.Address, val uint64) {
 	if vw, ok := ws.nonce[addr]; ok {
 		vw.Val = val
-	}
-}
-
-func (ws *WriteSet) updateSelfDestruct(addr accounts.Address, val bool) {
-	if vw, ok := ws.accountValues[addr]; ok {
-		vw.Val.selfDestruct = val
 	}
 }
 
@@ -2477,8 +2469,12 @@ func AllTxIO(io TxIO) iter.Seq[TxIOEntry] {
 // BlockAccessListBuilder assembles the block access list one tx index at a time,
 // so a block's list can be built while its txs are published.
 type BlockAccessListBuilder struct {
-	ac   map[accounts.Address]*accountState
-	next int
+	ac    map[accounts.Address]*accountState
+	next  int
+	slots int
+
+	reserved      map[accounts.Address][]slotRange
+	reservedItems uint64
 }
 
 func NewBlockAccessListBuilder() *BlockAccessListBuilder {
@@ -2487,6 +2483,106 @@ func NewBlockAccessListBuilder() *BlockAccessListBuilder {
 
 // Next is the tx index Add expects; indexes start at -1, the pre-block system calls.
 func (b *BlockAccessListBuilder) Next() int { return b.next }
+
+// ItemCount counts distinct addresses and (address, storage key) pairs under EIP-7928.
+func (b *BlockAccessListBuilder) ItemCount() uint64 { return uint64(len(b.ac) + b.slots) }
+
+type slotRange struct {
+	first uint256.Int
+	count uint64
+}
+
+// Reserve sets aside an address and count consecutive slots starting at first.
+// A zero count reserves just the address. Only actual accesses appear in the built list.
+func (b *BlockAccessListBuilder) Reserve(addr accounts.Address, first uint256.Int, count uint64) {
+	if b.reserved == nil {
+		b.reserved = make(map[accounts.Address][]slotRange)
+	}
+	ranges, exists := b.reserved[addr]
+	if !exists {
+		b.reserved[addr] = nil
+		b.reservedItems++
+	}
+	if count == 0 {
+		return
+	}
+
+	// Keep ranges disjoint. Slot arithmetic wraps at 256 bits, as in the EVM.
+	keep := ranges[:0]
+	for _, r := range ranges {
+		var offset uint256.Int
+		switch {
+		case offset.Sub(&first, &r.first).LtUint64(r.count):
+			count = max(r.count, offset.Uint64()+count)
+			first = r.first
+		case offset.Sub(&r.first, &first).LtUint64(count):
+			count = max(count, offset.Uint64()+r.count)
+		default:
+			keep = append(keep, r)
+			continue
+		}
+		b.reservedItems -= r.count
+	}
+	b.reserved[addr] = append(keep, slotRange{first, count})
+	b.reservedItems += count
+}
+
+// ReservedItems counts the distinct addresses and slots reserved for finalization.
+func (b *BlockAccessListBuilder) ReservedItems() uint64 { return b.reservedItems }
+
+// CanAdd reports whether the next transaction and finalization fit without changing the list.
+func (b *BlockAccessListBuilder) CanAdd(rs ReadSet, writes *WriteSet, maxItems uint64) bool {
+	// Each path can add one item, plus the address for each group of storage keys.
+	items := b.ItemCount()
+	upper := rs.Len() + len(rs.storage) + len(rs.access)
+	if writes != nil {
+		upper += writes.Count() + len(writes.storage)
+	}
+	if items+uint64(upper)+b.reservedItems <= maxItems {
+		return true
+	}
+
+	// Near the limit, use Add's inclusion rules to deduplicate just this candidate.
+	candidate := NewBlockAccessListBuilder()
+	candidate.Add(candidate.Next(), rs, writes)
+	for addr, incoming := range candidate.ac {
+		accepted := b.ac[addr]
+		if accepted == nil {
+			items += uint64(1 + incoming.slotCount())
+		} else {
+			for key := range incoming.slots {
+				if !accepted.hasSlot(key) {
+					items++
+				}
+			}
+		}
+		if items > maxItems {
+			return false
+		}
+	}
+	items += b.reservedItems
+	if items <= maxItems {
+		return true
+	}
+
+	// Count shared entries once. Checking the slots already touched against
+	// the reserved ranges avoids enumerating every slot in a long queue.
+	for addr, ranges := range b.reserved {
+		accepted, incoming := b.ac[addr], candidate.ac[addr]
+		if accepted == nil && incoming == nil {
+			continue
+		}
+		items--
+		if len(ranges) != 0 {
+			items -= accepted.reservedSlots(ranges, nil)
+			items -= incoming.reservedSlots(ranges, accepted)
+		}
+		if items <= maxItems {
+			return true
+		}
+	}
+	return false
+}
 
 // AddRemaining adds every index of io from Next on.
 // WriteView returns the tx's writes as a WriteSetView. When the block has a
@@ -2538,12 +2634,18 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes WriteSetVie
 		if addr.IsNil() {
 			continue
 		}
+		account := ac[addr]
+		before := account.slotCount()
 		for key, tr := range inner {
 			if tr.internal {
 				continue
 			}
-			ensureAccountState(ac, addr).updateReadStorage(key, tr.Val)
+			if account == nil {
+				account = ensureAccountState(ac, addr)
+			}
+			account.updateReadStorage(key, tr.Val)
 		}
+		b.slots += account.slotCount() - before
 	}
 	for addr, tr := range rs.accountValues {
 		if addr.IsNil() || tr.internal {
@@ -2645,9 +2747,11 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes WriteSetVie
 				continue
 			}
 			account := ensureAccountState(ac, addr)
+			before := account.slotCount()
 			for key, w := range byKey {
 				account.applyWriteStorage(key, w.Val, w.Version.blockAccessIndex())
 			}
+			b.slots += account.slotCount() - before
 		}
 		// EIP-7928 requires every touched address to appear; these paths carry
 		// no value the loops above record.
@@ -2924,6 +3028,52 @@ func ensureAccountState(accounts map[accounts.Address]*accountState, addr accoun
 	return account
 }
 
+func (account *accountState) slotCount() int {
+	if account == nil {
+		return 0
+	}
+	return len(account.storageReads) + len(account.changes.StorageChanges)
+}
+
+func (account *accountState) slots(yield func(accounts.StorageKey) bool) {
+	if account == nil {
+		return
+	}
+	for _, key := range account.storageReads {
+		if !yield(key) {
+			return
+		}
+	}
+	for _, change := range account.changes.StorageChanges {
+		if !yield(change.Slot) {
+			return
+		}
+	}
+}
+
+func (account *accountState) reservedSlots(ranges []slotRange, alreadyCounted *accountState) uint64 {
+	var count uint64
+	for key := range account.slots {
+		if alreadyCounted != nil && alreadyCounted.hasSlot(key) {
+			continue
+		}
+		slot := key.Value().U256()
+		for _, r := range ranges {
+			var offset uint256.Int
+			if offset.Sub(&slot, &r.first).LtUint64(r.count) {
+				count++
+				break
+			}
+		}
+	}
+	return count
+}
+
+func (account *accountState) hasSlot(key accounts.StorageKey) bool {
+	_, read := account.storageReadValues[key]
+	return read || account.hasStorageWrite(key)
+}
+
 func (account *accountState) applyWriteStorage(key accounts.StorageKey, val uint256.Int, accessIndex uint32) {
 	// Skip intra-tx net-zero storage writes: if this is the first write
 	// to the slot (no prior tx wrote to it) and the written value equals
@@ -3123,23 +3273,6 @@ func HasReadDep(txFrom *WriteSet, txTo ReadSet) bool {
 	}
 	for h := range txFrom.accountHeaders() {
 		if txTo.DependsOn(h) {
-			return true
-		}
-	}
-	return false
-}
-
-// DependsOnAt is HasReadDep for the writes ws makes at addr.
-func (s ReadSet) DependsOnAt(ws *WriteSet, addr accounts.Address) bool {
-	if ws == nil {
-		return false
-	}
-	if anyCommonKey(ws.storage[addr], s.storage[addr]) {
-		return true
-	}
-	for _, p := range [...]AccountPath{ValuesPath, SelfDestructPath, BalancePath, NoncePath, CodePath, CodeHashPath, CodeSizePath, CreateContractPath} {
-		h := WriteHeader{Address: addr, Path: p}
-		if ws.hasHeader(h) && s.DependsOn(h) {
 			return true
 		}
 	}

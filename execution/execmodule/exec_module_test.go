@@ -36,6 +36,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
@@ -293,29 +294,16 @@ func TestForkchoiceKeepsPurgedSiblingOffDisk(t *testing.T) {
 	}))
 }
 
-type headerErrorEngine struct {
-	rules.Engine
-	hash common.Hash
-	err  error
-}
-
-func (e *headerErrorEngine) VerifyHeader(chain rules.ChainHeaderReader, header *types.Header, seal bool) error {
-	if header.Hash() == e.hash {
-		return e.err
-	}
-	return e.Engine.VerifyHeader(chain, header, seal)
-}
-
 func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
-	engine := &headerErrorEngine{Engine: ethash.NewFaker()}
+	engine := &execmoduletester.RejectingHeaderEngine{Engine: ethash.NewFaker()}
 	m := execmoduletester.New(t, execmoduletester.WithEngine(engine))
 	chain, err := m.GenerateChain(2, nil)
 	require.NoError(t, err)
 	parent, head := chain.Blocks[0], chain.Blocks[1]
 	_, err = m.InsertBlocks(t.Context(), chain.Blocks)
 	require.NoError(t, err)
-	engine.hash = head.Hash()
-	engine.err = rules.ErrUnknownAncestor
+	engine.RejectedHash = head.Hash()
+	engine.Err = rules.ErrUnknownAncestor
 	_, err = m.ExecModule.UpdateForkChoice(t.Context(), head.Hash(), common.Hash{}, common.Hash{})
 	m.ExecModule.WaitIdle(t.Context())
 	require.ErrorIs(t, err, rules.ErrUnknownAncestor)
@@ -331,11 +319,11 @@ func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
 		}
 		return rawdb.WriteCanonicalHash(tx, head.Hash(), head.NumberU64())
 	}))
-	engine.err = rules.ErrInvalidBlock
+	engine.Err = rules.ErrInvalidBlock
 	result := updateForkChoice(t, m, head.Hash(), common.Hash{}, common.Hash{})
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
 	require.Equal(t, common.Hash{}, result.LatestValidHash, "the canonical parent has not been executed")
-	require.Contains(t, result.ValidationError, engine.err.Error())
+	require.Contains(t, result.ValidationError, engine.Err.Error())
 	require.Equal(t, head.Hash(), canonicalHashAt(t, m, head.NumberU64()))
 	stored, err := m.ExecModule.GetBody(t.Context(), new(head.Hash()), new(head.NumberU64()))
 	require.NoError(t, err)
@@ -365,6 +353,30 @@ func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
 	stored, err = m.ExecModule.GetBody(t.Context(), new(head.Hash()), new(head.NumberU64()))
 	require.NoError(t, err)
 	require.Nil(t, stored)
+}
+
+func TestUpdateForkChoiceRetainsRejectedHeadBeyondCacheCapacity(t *testing.T) {
+	engine := &execmoduletester.RejectingHeaderEngine{Engine: ethash.NewFaker()}
+	m := execmoduletester.New(t, execmoduletester.WithEngine(engine))
+	// Only the failed header and its descendants count toward the cache limit.
+	blocks, err := m.GenerateChain(execmodule.BadHeaderCacheSize+2, nil)
+	require.NoError(t, err)
+	_, err = m.InsertBlocks(t.Context(), blocks.Blocks)
+	require.NoError(t, err)
+	failed, head := blocks.Blocks[1], blocks.TopBlock.Hash()
+	engine.RejectedHash = failed.Hash()
+
+	result := updateForkChoice(t, m, head, common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	stored, err := m.ExecModule.GetHeader(t.Context(), &head, nil)
+	require.NoError(t, err)
+	require.Nil(t, stored)
+
+	retry := updateForkChoice(t, m, head, common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, retry.Status)
+	require.NotNil(t, retry.RejectedHeaders)
+	require.Contains(t, retry.RejectedHeaders.Hashes, failed.Hash())
+	require.Equal(t, failed.ParentHash(), retry.RejectedHeaders.ParentHash)
 }
 
 func TestUpdateForkChoiceRecoversAfterRejectingSiblingHashes(t *testing.T) {
@@ -1342,9 +1354,10 @@ func (p *orderedTxnProvider) ProvideTxns(_ context.Context, opts ...txnprovider.
 		if len(out) == o.Amount {
 			break
 		}
-		if o.TxnIdsFilter.Contains(txn.Hash()) {
+		if o.TxnIdsFilter.Contains(txn.Hash()) || txn.GetBlobGas() > o.GasTarget.Blob {
 			continue
 		}
+		o.GasTarget.Blob -= txn.GetBlobGas()
 		out = append(out, txn)
 		o.TxnIdsFilter.Add(txn.Hash())
 		if txn == p.want {
@@ -2148,7 +2161,7 @@ func TestAssembleBlockWithWithdrawalRequest(t *testing.T) {
 			continue
 		}
 		requestData := req[1:]
-		require.Equal(t, types.WithdrawalRequestDataLen, len(requestData))
+		require.Len(t, requestData, solid.SizeWithdrawalRequest)
 
 		gotPubkey := requestData[20:68]
 		require.Equal(t, pubkey[:], gotPubkey,
@@ -2836,28 +2849,16 @@ func TestAssembleBlockStateGasLimitSSTORE(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// TestAssembleBlockGasPoolSnapshotRestoreBug exercises the per-tx gas pool
-// snapshot/restore in the block assembler's commitTx path. Under EIP-8037 the
-// pool tracks execution and state gas as separate dimensions, so a restore that
-// only captures the execution dimension and seeds both on restore wrongly
-// inflates the state pool, letting a follow-up tx exceed the block's
-// state-gas limit.
-//
-// The scenario relies on a tx whose runtime state gas exceeds the remaining
-// pool. It reaches the assembler and fails ConsumeState inside
-// ApplyTransaction. The bug then surfaces if a successor tx in the same batch
-// consumes the inflated state pool that the restore wrongly handed back.
-//
-// Fresh senders (each at nonce 0) are required so a failed tx doesn't
-// nonce-block its successors within the batch.
-func TestAssembleBlockGasPoolSnapshotRestoreBug(t *testing.T) {
+// TestAssembleBlockRestoresGasBudgetsAfterRejection checks that the assembler
+// restores the execution and state gas budgets independently after a rejection.
+// Using the remaining execution gas for both could let the next transaction
+// exceed the block's state gas limit.
+func TestAssembleBlockRestoresGasBudgetsAfterRejection(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 
-	// Initcode that deploys a 100-byte runtime (100 zero bytes) via CODECOPY.
-	// Per byte deployed: 1530 state gas (CPSB) + 200 execution gas. So each
-	// CREATE consumes ~153K code-deposit state gas on top of the 183.6K runtime
-	// NEW_ACCOUNT charge — a total of ~337K state per tx.
+	// EIP-8037 charges 183,600 state gas for the new account and 1,530 per
+	// byte of runtime code. Each deployment therefore uses 336,600 state gas.
 	const runtimeLen = 100
 	initHeader := []byte{
 		0x60, byte(runtimeLen), // PUSH1 length
@@ -2872,10 +2873,8 @@ func TestAssembleBlockGasPoolSnapshotRestoreBug(t *testing.T) {
 	deployCode = append(deployCode, initHeader...)
 	deployCode = append(deployCode, make([]byte, runtimeLen)...)
 
-	// With a 1_000_000 block gas limit, two txs (~337K state each) leave
-	// the pool at ~326K; a third needs 337K total and fails ConsumeState
-	// during execution. A fourth tx then succeeds against the wrongly
-	// inflated pool, pushing the block's total state gas past gas_limit.
+	// Separate senders ensure that the next transaction reaches the gas
+	// check after a rejection. A nonce gap could mask an incorrect restore.
 	const numSenders = 4
 	keys := make([]*ecdsa.PrivateKey, numSenders)
 	addrs := make([]common.Address, numSenders)
@@ -2912,6 +2911,9 @@ func TestAssembleBlockGasPoolSnapshotRestoreBug(t *testing.T) {
 	signer := *types.LatestSignerForChainID(m.ChainConfig.ChainID)
 	baseFee := chainPack.TopBlock.BaseFee().Uint64()
 
+	// The declared gas limit must fit in the remaining state budget before
+	// execution. After two deployments, 400,000 still fits the execution
+	// budget but exceeds the remaining 326,800 state gas.
 	rlpTxs := make([][]byte, numSenders)
 	for i, k := range keys {
 		tx, err := types.SignTx(

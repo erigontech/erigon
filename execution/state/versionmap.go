@@ -2,10 +2,8 @@ package state
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"reflect"
-	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -32,8 +30,6 @@ const (
 // reader continues on it (early break) like Done rather than pausing like an Estimate,
 // but it stays revertible until the in-order seal promotes it to Done.
 const FlagValidated statusFlag = 2
-
-const flagDeleted statusFlag = 3
 
 // flagSeeded asks noOpBind for the Done cell WriteChanges seeded, untouched since.
 const flagSeeded statusFlag = 4
@@ -163,9 +159,14 @@ type accountValues struct {
 // IsNil reports a bare marker with no account (a nil address, distinct from the zero-address).
 func (av *accountValues) IsNil() bool { return av.address.IsNil() }
 
+// Incarnation reports the account record's incarnation, so a finalize credit can preserve
+// a same-tx recreate's incarnation rather than overwrite it with a floor-read value.
+func (av accountValues) Incarnation() uint64 { return av.incarnation }
+
 // contentless reports a bare marker carrying nothing: no account record and neither lifecycle
-// flag. Such a ValuesPath cell is indistinguishable from no cell and must be dropped rather than
-// left to read as a removal (see DelSelfDestruct, clearLifecycleCell).
+// flag. Such a ValuesPath cell is indistinguishable from no cell; restoreSelfDestruct drops the
+// self-destruct write from the write set so no such marker is published — nothing drops a
+// published cell (the frontier hides a superseded write; it is never removed).
 func (av *accountValues) contentless() bool {
 	return av.IsNil() && !av.selfDestruct && !av.createContract
 }
@@ -222,8 +223,11 @@ func putCell[T any](vm *VersionMap, cells *cellStore[T], addr accounts.Address, 
 		if have > incarnation {
 			panic(fmt.Errorf("existing transaction value does not have lower incarnation: %x %s, %v", addr, path, txIdx))
 		}
-		// On a BAL block an unsealed Done cell is a seed, which a speculative run may still change.
-		if dbg.AssertEnabled && !vm.HasBAL && haveFlag == FlagDone && flag == FlagEstimate {
+		// spec:R16 — a finalized Done cell is immutable: a non-BAL block has no seeds, so every
+		// Done cell is a validated write, and a seeded BAL value is the access list's listed value.
+		// Downgrading either to a speculative estimate is never legitimate. BAL existence markers
+		// and derived removals are Done but not seeded, and authoritative writes may replace them.
+		if dbg.AssertEnabled && (!vm.HasBAL || ci.seeded()) && haveFlag == FlagDone && flag == FlagEstimate {
 			panic(fmt.Errorf("versionMap: Done->Estimate downgrade addr=%x path=%s txIdx=%d inc %d->%d", addr, path, txIdx, have, incarnation))
 		}
 	}
@@ -247,11 +251,8 @@ func markCellFlag[T any](cells *cellStore[T], addr accounts.Address, path Accoun
 	}
 	// A cell at an EARLIER incarnation than the run is legitimate under the equal-value
 	// write-side no-bump; only a NEWER one means the flip targets a stale version.
-	switch have, outcome := ci.mark(incarnation, flag); outcome {
-	case markStale:
+	if have, outcome := ci.mark(incarnation, flag); outcome == markStale {
 		panic(staleMarkMsg(have, incarnation, addr, path, key, txIdx))
-	case markDeleted:
-		panic(missingCellMsg("markFlag", addr, path, key, txIdx))
 	}
 }
 
@@ -340,6 +341,13 @@ type VersionMap struct {
 	writeSeq atomic.Uint64
 	stamps   *writeStamps
 
+	// seedViolation records the first authoritative write whose value diverged from the
+	// access list's listed (seeded) value at the same version — execution did not reproduce
+	// the BAL (spec:R15/R16). The listed value is immutable and stays the floor, so a path
+	// whose computed BAL resolves from the floor (code, code-hash) could not otherwise surface
+	// the divergence; block validation reads this to reject the block.
+	seedViolation atomic.Pointer[seedViolationInfo]
+
 	// entryFreeList recycles AccountEntry objects across blocks. Reset harvests a
 	// block's entries into it; entryOrCreate draws from it before allocating. It
 	// travels with a pooled version map and is not drained by GC, so entry reuse
@@ -354,15 +362,67 @@ type VersionMap struct {
 	absentAccountHook func()
 }
 
+// hiddenFromFloor reports whether a floor or latest-cell scan must skip v (written by tx txIdx): it
+// is a non-final cell a later run of the tx superseded — its incarnation is below the tx's high-water
+// frontier (R12). A Done cell is immutable, so a re-run never supersedes it; only estimate/validated
+// cells can be abandoned, and only those the frontier hides.
+func hiddenFromFloor[T any](vm *VersionMap, txIdx int, v *WriteCell[T]) bool {
+	_, flag := v.loadState()
+	if flag == FlagDone {
+		return false
+	}
+	return vm.belowFrontier(txIdx, v.frontierInc())
+}
+
+// belowFrontier reports whether incarnation inc of tx txIdx is under the tx's high-water frontier —
+// a later run has since flushed a higher incarnation (R12). The frontier is the per-tx high-water
+// incarnation (writeStamps.hw), maintained at flush: R13, only flush mutates the map. With no stamps
+// installed (RPC single-shot, tests) nothing is below the frontier.
+func (vm *VersionMap) belowFrontier(txIdx int, inc Incarnation) bool {
+	if vm == nil {
+		return false
+	}
+	st := vm.stamps
+	if st == nil {
+		return false
+	}
+	s := txIdx + 1
+	if s < 0 || s >= len(st.hw) {
+		return false
+	}
+	return inc < Incarnation(st.hw[s].Load())
+}
+
+// RaiseFrontier advances the tx's high-water incarnation to v's, independent of what v writes
+// (R12). A re-run that abandons every write flushes nothing, so the in-flush bump cannot carry the
+// frontier past the abandoned run; the executor raises it here so a reader still skips those cells.
+func (vm *VersionMap) RaiseFrontier(v Version) {
+	if st := vm.stamps; st != nil {
+		st.bumpHW(v.TxIndex, v.Incarnation)
+	}
+}
+
 type writeStamps struct {
 	n        int
 	inflight []atomic.Int32
 	last     []atomic.Uint64
+	// hw is the per-tx incarnation frontier (R12): the highest incarnation flushed for the tx at
+	// this slot. A floor cell below it was superseded by a later run and reads skip it.
+	hw []atomic.Int32
+}
+
+// bumpHW raises the tx's incarnation frontier to inc. A tx re-runs at a strictly higher incarnation,
+// so this only ever advances; a single run flushes under one goroutine, so the slot has one writer.
+func (st *writeStamps) bumpHW(txIdx int, inc Incarnation) {
+	s := st.slot(txIdx)
+	if cur := st.hw[s].Load(); int32(inc) > cur {
+		st.hw[s].Store(int32(inc))
+	}
 }
 
 func (vm *VersionMap) InitStamps(lastTxIndex int) {
 	n := lastTxIndex + 2
-	vm.stamps = &writeStamps{n: n, inflight: make([]atomic.Int32, n+1), last: make([]atomic.Uint64, n+1)}
+	vm.stamps = &writeStamps{n: n, inflight: make([]atomic.Int32, n+1), last: make([]atomic.Uint64, n+1), hw: make([]atomic.Int32, n+1)}
 	vm.writeSeq.Store(1)
 }
 
@@ -413,9 +473,6 @@ func hasLifecycleCells(e *AccountEntry) bool {
 	}
 	found := false
 	e.AccountValues.Scan(func(_ int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
-			return true
-		}
 		if v.Value.selfDestruct || v.Value.createContract {
 			found = true
 			return false
@@ -607,8 +664,8 @@ func AcquireVersionMap(changes types.BlockAccessList) *VersionMap {
 	return vm
 }
 
-// Reset returns vm to the empty state NewVersionMap produces for changes, reusing
-// its maps so a pooled version map can serve the next block.
+// Reset returns vm to the empty state NewVersionMap produces for changes, reusing its backing
+// maps in place rather than reallocating.
 func (vm *VersionMap) Reset(changes types.BlockAccessList) {
 	if m := vm.s.Load(); m != nil {
 		size := m.Size()
@@ -644,50 +701,12 @@ func (vm *VersionMap) Reset(changes types.BlockAccessList) {
 	vm.derivedRemovals = nil
 	vm.adoptedCode = nil
 	vm.stamps = nil
+	vm.seedViolation.Store(nil)
 	vm.fieldMissHook = nil
 	vm.absentAccountHook = nil
 	vm.HasBAL = len(changes) > 0
 	vm.bal = changes
 	vm.WriteChanges(changes)
-}
-
-// balAccount returns the access list's changes of addr. The access list is validated, so its
-// accounts, slots and changes are in increasing order.
-func (vm *VersionMap) balAccount(addr accounts.Address) *types.AccountChanges {
-	address := addr.Value()
-	i := sort.Search(len(vm.bal), func(i int) bool { return bytes.Compare(vm.bal[i].Address[:], address[:]) >= 0 })
-	if i == len(vm.bal) || vm.bal[i].Address != address {
-		return nil
-	}
-	return &vm.bal[i]
-}
-
-// balChangeAt returns the change in changes that the access list seeds at txIdx.
-func balChangeAt[C any](changes []*C, index func(*C) uint32, txIdx int) (*C, bool) {
-	want := uint32(txIdx + 1)
-	k := sort.Search(len(changes), func(k int) bool { return index(changes[k]) >= want })
-	if k == len(changes) || index(changes[k]) != want {
-		return nil, false
-	}
-	return changes[k], true
-}
-
-// seededStorage returns the value the access list seeds for addr's slot key at txIdx.
-func (vm *VersionMap) seededStorage(addr accounts.Address, key accounts.StorageKey, txIdx int) (uint256.Int, bool) {
-	ac := vm.balAccount(addr)
-	if ac == nil {
-		return uint256.Int{}, false
-	}
-	slots := ac.StorageChanges
-	j := sort.Search(len(slots), func(j int) bool { return slots[j].Slot.Cmp(key) >= 0 })
-	if j == len(slots) || slots[j].Slot.Cmp(key) != 0 {
-		return uint256.Int{}, false
-	}
-	c, ok := balChangeAt(slots[j].Changes, func(c *types.StorageChange) uint32 { return c.Index }, txIdx)
-	if !ok {
-		return uint256.Int{}, false
-	}
-	return c.Value, true
 }
 
 // hasNoCells reports whether no tx wrote a cell of path, a lifecycle cell or an address cell of addr.
@@ -696,7 +715,7 @@ func (vm *VersionMap) hasNoCells(addr accounts.Address, path AccountPath) bool {
 	if e == nil {
 		return true
 	}
-	if hasLifecycleCells(e) || e.AccountValues.Len() > 0 {
+	if e.AccountValues.Len() > 0 {
 		return false
 	}
 	switch path {
@@ -1142,6 +1161,40 @@ func flagFor(complete bool) statusFlag {
 	return FlagEstimate
 }
 
+type seedViolationInfo struct {
+	addr  accounts.Address
+	path  AccountPath
+	txIdx int
+}
+
+// markSeedViolation records the first authoritative seed divergence (spec:R15/R16). Write-once,
+// lock-free: later divergences keep the first for a deterministic error.
+func (vm *VersionMap) markSeedViolation(addr accounts.Address, path AccountPath, txIdx int) {
+	if vm.seedViolation.Load() == nil {
+		vm.seedViolation.CompareAndSwap(nil, &seedViolationInfo{addr: addr, path: path, txIdx: txIdx})
+	}
+}
+
+// recordSeedDivergence marks a seed violation (spec:R16/P2b) when an authoritative write's value
+// diverges from the BAL seed cell it bound to. A seed-bound write reaches its authoritative state
+// by two routes: a finalize Done flushCell, or — when an estimate flush bound it to the seed and
+// dropped its value — the Done seal in markCell. Both call here so the divergence is caught on the
+// route the write actually takes, not only the one the flush happens to use.
+func recordSeedDivergence[T any](vm *VersionMap, addr accounts.Address, path AccountPath, txIdx int, cell *WriteCell[T], writeVal T, eq func(a, b T) bool) {
+	if cell != nil && cell.seeded() && !eq(cell.Value, writeVal) {
+		vm.markSeedViolation(addr, path, txIdx)
+	}
+}
+
+// SeedViolation reports whether an authoritative write diverged from a listed access-list value,
+// returning the implicated address, path and tx index.
+func (vm *VersionMap) SeedViolation() (accounts.Address, AccountPath, int, bool) {
+	if v := vm.seedViolation.Load(); v != nil {
+		return v.addr, v.path, v.txIdx, true
+	}
+	return accounts.Address{}, 0, 0, false
+}
+
 // Typed Read primitives. Each returns the typed value, a ReadResult holding the
 // conflict-detection metadata (depIdx, incarnation), and ok=true when a cell exists.
 
@@ -1165,7 +1218,7 @@ func readFloor[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel func
 	fk := UnknownDep
 	var fv *WriteCell[T]
 	cells.Descend(txIdx-1, func(k int, v *WriteCell[T]) bool {
-		if v.deleted() {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		fk, fv = k, v
@@ -1195,14 +1248,14 @@ func readFloor[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel func
 
 // floorCell returns the highest write strictly below txIdx and its index, or
 // (UnknownDep, nil) when none. Caller must hold the address entry's read lock.
-func floorCell[T any](cells *cellStore[T], txIdx int) (int, *WriteCell[T]) {
+func floorCell[T any](vm *VersionMap, cells *cellStore[T], txIdx int) (int, *WriteCell[T]) {
 	if cells == nil {
 		return UnknownDep, nil
 	}
 	fk := UnknownDep
 	var fv *WriteCell[T]
 	cells.Descend(txIdx-1, func(k int, v *WriteCell[T]) bool {
-		if v.deleted() {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		fk, fv = k, v
@@ -1214,14 +1267,14 @@ func floorCell[T any](cells *cellStore[T], txIdx int) (int, *WriteCell[T]) {
 // floorRecordCell is floorCell over the account-values cells: the base the commitment/view composes
 // nonce/incarnation/code-hash from (marker, account record or committed origin). The balance is read
 // from the balance cell.
-func floorRecordCell(cells *cellStore[accountValues], txIdx int) (int, *WriteCell[accountValues]) {
+func floorRecordCell(vm *VersionMap, cells *cellStore[accountValues], txIdx int) (int, *WriteCell[accountValues]) {
 	if cells == nil {
 		return UnknownDep, nil
 	}
 	fk := UnknownDep
 	var fv *WriteCell[accountValues]
 	cells.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		fk, fv = k, v
@@ -1256,13 +1309,13 @@ func (vm *VersionMap) accountFloorsAt(addr accounts.Address, txIdx int) (f accou
 
 	// Resolve the self-destruct/revival lifecycle once: it is the single authority
 	// for how the field cells and the committed base are interpreted below.
-	state, _, destroyedAt, _ := accountLifecycleLocked(e, txIdx, false)
+	state, _, destroyedAt, _ := accountLifecycleLocked(vm, e, txIdx, false)
 	destructed := state != LifecycleLive
 	absent := state == LifecycleAbsent
 	f.wasDeleted = destructed
 	f.absent = absent
 
-	if k, c := floorCell(&e.Balance, txIdx); c != nil {
+	if k, c := floorCell(vm, &e.Balance, txIdx); c != nil {
 		switch {
 		case !destructed || k > destroyedAt:
 			f.balance, f.hasBalance, f.balanceDeleted = c.Value, true, c.valStatus == ValueDeleted
@@ -1285,17 +1338,17 @@ func (vm *VersionMap) accountFloorsAt(addr accounts.Address, txIdx int) (f accou
 	// revival that only credited balance (Revived) restores the committed base, so a
 	// stale lower cell and the base both fall through (hasX stays false). No destruct
 	// (Live) is a plain cell-over-base read.
-	if k, c := floorCell(&e.Nonce, txIdx); c != nil && (!destructed || k > destroyedAt) {
+	if k, c := floorCell(vm, &e.Nonce, txIdx); c != nil && (!destructed || k > destroyedAt) {
 		f.nonce, f.hasNonce = c.Value, true
 	} else if absent {
 		f.nonce, f.hasNonce = 0, true
 	}
-	if k, c := floorCell(&e.CodeHash, txIdx); c != nil && (!destructed || k > destroyedAt) {
+	if k, c := floorCell(vm, &e.CodeHash, txIdx); c != nil && (!destructed || k > destroyedAt) {
 		f.codeHash, f.hasCodeHash = c.Value, true
 	} else if absent {
 		f.codeHash, f.hasCodeHash = accounts.EmptyCodeHash, true
 	}
-	if k, c := floorRecordCell(&e.AccountValues, txIdx); c != nil {
+	if k, c := floorRecordCell(vm, &e.AccountValues, txIdx); c != nil {
 		f.address, f.hasAddress, f.addressFromBAL = c.Value.toAccount(), true, c.accSource == AccountFromBAL
 		// Incarnation is carried on the account record, not a separate cell. A real record
 		// (not a BAL existence marker, whose fields are meaningless) at or above the destruct
@@ -1362,10 +1415,10 @@ func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel 
 	if e == nil {
 		return val, res, false, life
 	}
-	life.state, life.canonicalVer, life.destroyedAt, life.wipeInc = accountLifecycleLocked(e, txIdx, false)
+	life.state, life.canonicalVer, life.destroyedAt, life.wipeInc = accountLifecycleLocked(vm, e, txIdx, false)
 	if e.AccountValues.Len() > 0 {
 		e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-			if v.deleted() {
+			if hiddenFromFloor(vm, k, v) {
 				return true
 			}
 			if !v.Value.createContract {
@@ -1385,7 +1438,7 @@ func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel 
 	fk := UnknownDep
 	var fv *WriteCell[T]
 	cells.Descend(txIdx-1, func(k int, v *WriteCell[T]) bool {
-		if v.deleted() {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		fk, fv = k, v
@@ -1479,7 +1532,7 @@ func readFloorRecord(vm *VersionMap, addr accounts.Address, txIdx int) (val acco
 	fk := UnknownDep
 	var fv *WriteCell[accountValues]
 	e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		// Skip a pure lifecycle marker (a destruct / create-contract fact with no record),
@@ -1533,7 +1586,7 @@ func readFloorLifecycle(vm *VersionMap, addr accounts.Address, txIdx int) (val a
 	fk := UnknownDep
 	var fv *WriteCell[accountValues]
 	e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		fk, fv = k, v
@@ -1607,7 +1660,7 @@ func (vm *VersionMap) ReadCreateContract(addr accounts.Address, txIdx int) (bool
 	fk := UnknownDep
 	var fv *WriteCell[accountValues]
 	e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		if !v.Value.createContract {
@@ -1690,108 +1743,42 @@ func (vm *VersionMap) LatestTxIndex(addr accounts.Address, path AccountPath, key
 		return 0, false
 	}
 
-	fk := UnknownDep
 	switch path {
-	case ValuesPath:
-		if e.AccountValues.Len() > 0 {
-			e.AccountValues.Descend(txIdxLimit, func(k int, v *WriteCell[accountValues]) bool {
-				if v.deleted() {
-					return true
-				}
-				fk = k
-				return false
-			})
-		}
-	case SelfDestructPath:
-		if e.AccountValues.Len() > 0 {
-			e.AccountValues.Descend(txIdxLimit, func(k int, v *WriteCell[accountValues]) bool {
-				if v.deleted() {
-					return true
-				}
-				fk = k
-				return false
-			})
-		}
+	case ValuesPath, SelfDestructPath:
+		return highestBelow(vm, &e.AccountValues, txIdxLimit, false)
 	case BalancePath:
-		if e.Balance.Len() > 0 {
-			e.Balance.Descend(txIdxLimit, func(k int, v *WriteCell[uint256.Int]) bool {
-				if v.deleted() {
-					return true
-				}
-				fk = k
-				return false
-			})
-		}
+		return highestBelow(vm, &e.Balance, txIdxLimit, false)
 	case NoncePath:
-		if e.Nonce.Len() > 0 {
-			e.Nonce.Descend(txIdxLimit, func(k int, v *WriteCell[uint64]) bool {
-				if v.deleted() {
-					return true
-				}
-				fk = k
-				return false
-			})
-		}
+		return highestBelow(vm, &e.Nonce, txIdxLimit, false)
 	case CodePath:
-		if e.Code.Len() > 0 {
-			e.Code.Descend(txIdxLimit, func(k int, v *WriteCell[accounts.Code]) bool {
-				if v.deleted() {
-					return true
-				}
-				fk = k
-				return false
-			})
-		}
+		return highestBelow(vm, &e.Code, txIdxLimit, false)
 	case CodeHashPath:
-		if e.CodeHash.Len() > 0 {
-			e.CodeHash.Descend(txIdxLimit, func(k int, v *WriteCell[accounts.CodeHash]) bool {
-				if v.deleted() {
-					return true
-				}
-				fk = k
-				return false
-			})
-		}
+		return highestBelow(vm, &e.CodeHash, txIdxLimit, false)
 	case CodeSizePath:
-		if e.CodeSize.Len() > 0 {
-			e.CodeSize.Descend(txIdxLimit, func(k int, v *WriteCell[int]) bool {
-				if v.deleted() {
-					return true
-				}
-				fk = k
-				return false
-			})
-		}
+		return highestBelow(vm, &e.CodeSize, txIdxLimit, false)
 	case CreateContractPath:
-		if e.AccountValues.Len() > 0 {
-			e.AccountValues.Descend(txIdxLimit, func(k int, v *WriteCell[accountValues]) bool {
-				if v.deleted() {
-					return true
-				}
-				if !v.Value.createContract {
-					return true
-				}
-				fk = k
-				return false
-			})
+		// Only a creation cell counts here, so this path keeps its own predicate
+		// rather than the shared highestBelow scan.
+		fk := UnknownDep
+		e.AccountValues.Descend(txIdxLimit, func(k int, v *WriteCell[accountValues]) bool {
+			if hiddenFromFloor(vm, k, v) || !v.Value.createContract {
+				return true
+			}
+			fk = k
+			return false
+		})
+		if fk == UnknownDep {
+			return 0, false
 		}
+		return fk, true
 	case StoragePath:
 		if cells, ok := e.Storage.Load(key); ok {
-			cells.Descend(txIdxLimit, func(k int, v *WriteCell[uint256.Int]) bool {
-				if v.deleted() {
-					return true
-				}
-				fk = k
-				return false
-			})
+			return highestBelow(vm, cells, txIdxLimit, false)
 		}
+		return 0, false
 	default:
 		return 0, false
 	}
-	if fk == UnknownDep {
-		return 0, false
-	}
-	return fk, true
 }
 
 // AccountLifecycleState enumerates an account's existence at a txIdx, resolved once so
@@ -1831,13 +1818,13 @@ func (vm *VersionMap) accountLifecycleAt(addr accounts.Address, txIdx int, resol
 		return LifecycleLive, Version{}, 0, 0
 	}
 	// One lock-free pass for the whole verdict; a mid-flush torn view only costs an OCC re-exec.
-	return accountLifecycleLocked(e, txIdx, resolvedRevivalsOnly)
+	return accountLifecycleLocked(vm, e, txIdx, resolvedRevivalsOnly)
 }
 
 // accountLifecycleLocked computes the lifecycle verdict for an already-loaded
 // entry; reads it lock-free via the published cell snapshots. Lets a floor read fold the lifecycle
 // check into its own lock instead of taking e.mu a second time.
-func accountLifecycleLocked(e *AccountEntry, txIdx int, resolvedRevivalsOnly bool) (state AccountLifecycleState, canonicalVer Version, destroyedAt int, wipeInc Incarnation) {
+func accountLifecycleLocked(vm *VersionMap, e *AccountEntry, txIdx int, resolvedRevivalsOnly bool) (state AccountLifecycleState, canonicalVer Version, destroyedAt int, wipeInc Incarnation) {
 	if !e.destructed.Load() || e.AccountValues.Len() == 0 {
 		return LifecycleLive, Version{}, 0, 0
 	}
@@ -1853,7 +1840,7 @@ func accountLifecycleLocked(e *AccountEntry, txIdx int, resolvedRevivalsOnly boo
 	haveLatest := false
 	wiped := false
 	e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		if !haveLatest {
@@ -1879,18 +1866,18 @@ func accountLifecycleLocked(e *AccountEntry, txIdx int, resolvedRevivalsOnly boo
 	}
 
 	revivalLimit := txIdx - 1
-	if hi, ok := highestBelowRecord(&e.AccountValues, revivalLimit, resolvedRevivalsOnly); ok && hi >= destroyedAt {
-		if c, _ := e.AccountValues.Get(hi); hi > destroyedAt || c.accSource != AccountFromBAL {
+	if hi, ok := highestBelowRecord(vm, &e.AccountValues, revivalLimit, resolvedRevivalsOnly); ok && hi >= destroyedAt {
+		if c, ok := e.AccountValues.Get(hi); hi > destroyedAt || (ok && c.accSource != AccountFromBAL) {
 			return LifecycleRevived, canonicalVer, destroyedAt, wipeInc
 		}
 	}
-	if hi, ok := highestBelow(&e.Balance, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
+	if hi, ok := highestBelow(vm, &e.Balance, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
 		return LifecycleRevived, canonicalVer, destroyedAt, wipeInc
 	}
-	if hi, ok := highestBelow(&e.Nonce, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
+	if hi, ok := highestBelow(vm, &e.Nonce, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
 		return LifecycleRevived, canonicalVer, destroyedAt, wipeInc
 	}
-	if hi, ok := highestBelow(&e.CodeHash, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
+	if hi, ok := highestBelow(vm, &e.CodeHash, revivalLimit, resolvedRevivalsOnly); ok && hi > destroyedAt {
 		return LifecycleRevived, canonicalVer, destroyedAt, wipeInc
 	}
 	return LifecycleAbsent, canonicalVer, destroyedAt, wipeInc
@@ -1898,13 +1885,13 @@ func accountLifecycleLocked(e *AccountEntry, txIdx int, resolvedRevivalsOnly boo
 
 // highestBelow returns the largest TxIndex ≤ limit present in cells, if any. The
 // caller must hold the owning AccountEntry's lock.
-func highestBelow[T any](cells *cellStore[T], limit int, resolvedOnly bool) (int, bool) {
+func highestBelow[T any](vm *VersionMap, cells *cellStore[T], limit int, resolvedOnly bool) (int, bool) {
 	if cells == nil {
 		return 0, false
 	}
 	hi, ok := 0, false
 	cells.Descend(limit, func(k int, v *WriteCell[T]) bool {
-		if v.deleted() {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		// Only Done proves a lasting revival: a Validated cell is still revertible
@@ -1922,13 +1909,13 @@ func highestBelow[T any](cells *cellStore[T], limit int, resolvedOnly bool) (int
 // highestBelowRecord is highestBelow restricted to ValuesPath cells that hold an actual
 // account record (account != nil). A destruct marker (account == nil) is skipped, so a
 // revival check is not fooled by the destruct's own marker cell.
-func highestBelowRecord(cells *cellStore[accountValues], limit int, resolvedOnly bool) (int, bool) {
+func highestBelowRecord(vm *VersionMap, cells *cellStore[accountValues], limit int, resolvedOnly bool) (int, bool) {
 	if cells == nil {
 		return 0, false
 	}
 	hi, ok := 0, false
 	cells.Descend(limit, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		if v.Value.IsNil() {
@@ -1955,7 +1942,7 @@ func (vm *VersionMap) FindDoneSelfDestructInRange(addr accounts.Address, lo, hi 
 	if e == nil {
 		return Version{}, false
 	}
-	return findDoneSelfDestructLocked(e, lo, hi, target)
+	return findDoneSelfDestructLocked(vm, e, lo, hi, target)
 }
 
 // selfDestructInRange is FindDoneSelfDestructInRange but also counts a Validated
@@ -1978,7 +1965,7 @@ func (vm *VersionMap) selfDestructInRange(addr accounts.Address, lo, hi int, tar
 	var ver Version
 	found := false
 	e.AccountValues.Descend(hi-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		if k < lo {
@@ -1998,14 +1985,14 @@ func (vm *VersionMap) selfDestructInRange(addr accounts.Address, lo, hi int, tar
 // callers already holding e.mu. Estimate cells do not count: a verdict drawn from
 // one is published before the round that retracts it, and the reconstruction
 // readers consume it there without recording a read.
-func findDoneSelfDestructLocked(e *AccountEntry, lo, hi int, target bool) (Version, bool) {
+func findDoneSelfDestructLocked(vm *VersionMap, e *AccountEntry, lo, hi int, target bool) (Version, bool) {
 	if e.AccountValues.Len() == 0 || hi <= lo {
 		return Version{}, false
 	}
 	var ver Version
 	found := false
 	e.AccountValues.Descend(hi-1, func(k int, v *WriteCell[accountValues]) bool {
-		if v.deleted() {
+		if hiddenFromFloor(vm, k, v) {
 			return true
 		}
 		if k < lo {
@@ -2038,11 +2025,11 @@ func (vm *VersionMap) AccountLifecycleWithDestructDep(addr accounts.Address, txI
 	if e == nil {
 		return LifecycleLive, UnknownDep
 	}
-	state, _, _, _ = accountLifecycleLocked(e, txIdx, false)
+	state, _, _, _ = accountLifecycleLocked(vm, e, txIdx, false)
 	if state == LifecycleAbsent {
 		return state, UnknownDep
 	}
-	fk, fv := floorCell(&e.AccountValues, txIdx)
+	fk, fv := floorCell(vm, &e.AccountValues, txIdx)
 	// A settled destruct that a live verdict did not count was still in flight when the verdict ran.
 	if fv != nil && (!fv.settled() || state == LifecycleLive && fv.Value.selfDestruct) {
 		return state, fk
@@ -2058,7 +2045,7 @@ func (vm *VersionMap) destructKeptBalance(addr accounts.Address, destructTxIndex
 	return ok && (!res.resolved() || res.ValStatus() != ValueDeleted && !bal.IsZero())
 }
 
-// netAbsentDestruct reports whether a lower tx left addr net-absent via create+self-destruct with no revival above it, so a base read of it is not stale (see IsNetAbsent).
+// netAbsentDestruct reports whether a lower tx left addr net-absent via self-destruct with no revival above it (see IsNetAbsent).
 func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool {
 	destructed, sdRR, ok := vm.ReadSelfDestruct(addr, txIndex)
 	if !ok || !destructed || (!sdRR.resolved() && sdRR.Status() != MVReadResultDependency) {
@@ -2074,7 +2061,7 @@ func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool
 			return false
 		}
 	}
-	// EIP-8246: a self-destruct may preserve a non-zero balance/nonce, keeping the account
+	// EIP-8246: a self-destruct may preserve a non-zero balance, keeping the account
 	// alive as balance-only. That preserve is written in the destruct tx itself, so the
 	// strictly-above revival checks miss it — the account is not net-absent.
 	if bal, _, ok := vm.ReadBalance(addr, txIndex); ok && !bal.IsZero() {
@@ -2098,15 +2085,33 @@ func flushCell[T any](vm *VersionMap, e *AccountEntry, cells *cellStore[T], addr
 			// Equal-value re-execution: keep the value and incarnation (version-identical, so
 			// readers bound to it stay valid), update only status/source and apply the flag.
 			// Publish a fresh cell rather than mutate the live one so a lock-free reader never
-			// observes a torn payload.
+			// observes a torn payload. Record this run as the flushing incarnation so the frontier
+			// it raised does not hide the cell — the latest run did write this value.
 			nc := cells.newCell()
 			nc.Value, nc.valStatus, nc.accSource = ci.Value, vw.valStatus, AccountFromBase
 			nc.state.Store(ci.state.Load())
 			nc.setFlagUnlessDone(flag)
+			nc.flushInc.Store(int32(vw.Version.Incarnation))
 			cells.Set(vw.Version.TxIndex, nc)
 			vw.bind(e, nc)
 			return
 		}
+	}
+	// spec:R16 (cell_store_rules.md) — ci is a value the access list lists at this tx (the
+	// seededCell bit, set only in WriteChanges, not on existence markers or derived removals).
+	// A run whose output differs is a BAL divergence, not a re-run (R15), and the listed value
+	// must not be overwritten. The computed-BAL hash catches divergences on the paths it rebuilds
+	// from TxOut (balance/nonce/storage); code/codeHash/selfDestruct resolve from this floor cell,
+	// so the hash cannot see them. An authoritative (Done) divergence is therefore recorded as a
+	// seed violation for block validation to reject; an intermediate estimate may carry a not-yet-
+	// final value, so only the complete flush marks a violation. A seed-bound write that an estimate
+	// flush dropped here reaches Done through markCell, which records the same divergence.
+	if ci, ok := cells.Get(vw.Version.TxIndex); ok && ci.seeded() && !eq(ci.Value, vw.Val) {
+		if flag == FlagDone {
+			vm.markSeedViolation(addr, path, vw.Version.TxIndex)
+		}
+		vw.bind(e, ci)
+		return
 	}
 	cell := putCell(vm, cells, addr, path, vw.Version.TxIndex, vw.Version.Incarnation, flag, vw.Val, vw.valStatus)
 	vw.bind(e, cell)
@@ -2224,8 +2229,11 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 			}
 		}
 		if !stamped && vm.stamps != nil {
-			wtx, stamped = writes.txIndex(), true
+			var inc Incarnation
+			wtx, inc = writes.version()
+			stamped = true
 			vm.mutBegin(wtx)
+			vm.stamps.bumpHW(wtx, inc)
 		}
 		e := vm.entryOrCreate(addr)
 		e.mu.Lock()
@@ -2242,7 +2250,7 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 				reseeded := vm.HasBAL && doneDestruct(&e.AccountValues, vw.Version.TxIndex)
 				destructed = !reseeded
 			} else {
-				state, _, _, _ := accountLifecycleLocked(e, vw.Version.TxIndex, false)
+				state, _, _, _ := accountLifecycleLocked(vm, e, vw.Version.TxIndex, false)
 				destructed = state != LifecycleLive
 			}
 			if vw.Val.selfDestruct {
@@ -2267,21 +2275,12 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 		}
 		if inner, ok := writes.storage[addr]; ok {
 			for key, vw := range inner {
-				// On a BAL block a net-zero write is omitted from the BAL and folded away by
-				// StorageChanges, so it is never materialized here (nor sealed below). The slot
-				// must read as the access list seeds it, so a cell an earlier run of the tx left
-				// goes back to the seed or away. Before the seal a Done cell holds the seed.
+				// A net-zero write is folded out of the BAL and publishes no cell: a cell an
+				// earlier run of this tx left is below the incarnation frontier (its inc under
+				// this flush's, which bumped the tx's high-water), so a reader skips it and falls
+				// through to the seed or base. A seed at this very tx stays Done and immutable
+				// (R16), so there is always a cell to fall to.
 				if vm.HasBAL && vw.valStatus == ValueUnchanged {
-					if cells, ok := e.Storage.Load(key); ok {
-						if c, ok := cells.Get(vw.Version.TxIndex); ok && c.loadFlag() != FlagDone {
-							if seed, seeded := vm.seededStorage(addr, key, vw.Version.TxIndex); seeded {
-								stamped := true // the flush is stamped already
-								resetCell(vm, cells, vw.Version, seed, eqUint256, &stamped)
-							} else if c.setFlagUnlessDone(flagDeleted) {
-								cells.Delete(vw.Version.TxIndex)
-							}
-						}
-					}
 					continue
 				}
 				flushCell(vm, e, e.storageSlot(key), addr, StoragePath, vw, flag, eqUint256, destructed)
@@ -2343,22 +2342,22 @@ func (vm *VersionMap) markWrites(writes *WriteSet, flag statusFlag, isFeeRecipie
 	}
 	m := cellMarks{vm: vm, flag: flag, fee: isFeeRecipient}
 	for addr, vw := range writes.accountValues {
-		markCell(&m, addr, vw)
+		markCell(&m, addr, vw, eqAccountValues)
 	}
 	for addr, vw := range writes.balance {
-		markCell(&m, addr, vw)
+		markCell(&m, addr, vw, eqUint256)
 	}
 	for addr, vw := range writes.nonce {
-		markCell(&m, addr, vw)
+		markCell(&m, addr, vw, eqUint64)
 	}
 	for addr, vw := range writes.code {
-		markCell(&m, addr, vw)
+		markCell(&m, addr, vw, eqCode)
 	}
 	for addr, vw := range writes.codeHash {
-		markCell(&m, addr, vw)
+		markCell(&m, addr, vw, eqCodeHash)
 	}
 	for addr, vw := range writes.codeSize {
-		markCell(&m, addr, vw)
+		markCell(&m, addr, vw, eqInt)
 	}
 	for addr, inner := range writes.storage {
 		for _, vw := range inner {
@@ -2367,7 +2366,7 @@ func (vm *VersionMap) markWrites(writes *WriteSet, flag statusFlag, isFeeRecipie
 			if vm.HasBAL && vw.valStatus == ValueUnchanged {
 				continue
 			}
-			markCell(&m, addr, vw)
+			markCell(&m, addr, vw, eqUint256)
 		}
 	}
 	for addr := range m.locked {
@@ -2375,7 +2374,10 @@ func (vm *VersionMap) markWrites(writes *WriteSet, flag statusFlag, isFeeRecipie
 	}
 }
 
-func markCell[T any](m *cellMarks, addr accounts.Address, vw *VersionedWrite[T]) {
+func markCell[T any](m *cellMarks, addr accounts.Address, vw *VersionedWrite[T], eq func(a, b T) bool) {
+	if m.flag == FlagDone {
+		recordSeedDivergence(m.vm, addr, vw.Path, vw.Version.TxIndex, vw.cell, vw.Val, eq)
+	}
 	if m.fee != nil && m.fee(addr) {
 		return
 	}
@@ -2388,11 +2390,8 @@ func markCell[T any](m *cellMarks, addr accounts.Address, vw *VersionedWrite[T])
 	if m.flag == FlagDone {
 		want = -1
 	}
-	switch have, outcome := c.mark(want, m.flag); outcome {
-	case markStale:
+	if have, outcome := c.mark(want, m.flag); outcome == markStale {
 		panic(staleMarkMsg(have, want, addr, vw.Path, vw.Key, vw.Version.TxIndex))
-	case markDeleted:
-		m.lock(addr)
 	}
 }
 
@@ -2456,239 +2455,6 @@ func markLocked[T any](cells *cellStore[T], addr accounts.Address, path AccountP
 		return
 	}
 	markCellFlag(cells, addr, path, key, vw.Version.TxIndex, vw.Version.Incarnation, flag)
-}
-
-func deleteCell[T any](vm *VersionMap, m *cellStore[T], txIdx int, stamped *bool) {
-	c, ok := m.Get(txIdx)
-	if !ok {
-		return
-	}
-	if !*stamped {
-		vm.mutBegin(txIdx)
-		*stamped = true
-	}
-	m.Delete(txIdx)
-	c.mark(-1, flagDeleted)
-}
-
-func (vm *VersionMap) endDeleteStamp(txIdx int, stamped *bool) {
-	if *stamped {
-		vm.mutEnd(txIdx)
-	}
-}
-
-// clearLifecycleCell drops a self-destruct / create-contract fact from the merged
-// ValuesPath cell at txIdx (the per-path Delete of a folded lifecycle fact). When the
-// cell is left a bare marker (no record and no remaining lifecycle fact) the whole cell
-// is deleted; otherwise the fact is cleared in place. Reports whether a cell was present.
-func (vm *VersionMap) clearLifecycleCell(e *AccountEntry, txIdx int, clear func(*accountValues), stamped *bool) bool {
-	if e.AccountValues.Len() == 0 {
-		return false
-	}
-	c, ok := e.AccountValues.Get(txIdx)
-	if !ok {
-		return false
-	}
-	v := c.Value
-	clear(&v)
-	if v.contentless() {
-		deleteCell(vm, &e.AccountValues, txIdx, stamped)
-		return true
-	}
-	if !*stamped {
-		vm.mutBegin(txIdx)
-		*stamped = true
-	}
-	// Publish a fresh cell rather than mutate the live one so a lock-free reader never tears.
-	nc := e.AccountValues.newCell()
-	nc.Value, nc.valStatus, nc.accSource = v, c.valStatus, c.accSource
-	nc.state.Store(c.state.Load())
-	e.AccountValues.Set(txIdx, nc)
-	return true
-}
-
-func (vm *VersionMap) Delete(addr accounts.Address, path AccountPath, key accounts.StorageKey, txIdx int, checkExists bool) {
-	vm.assertUnsealed(txIdx, addr, path, key)
-	e := vm.load(addr)
-	if e == nil {
-		if !checkExists {
-			return
-		}
-		panic(errors.New("path must already exist"))
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	var stamped bool
-	defer vm.endDeleteStamp(txIdx, &stamped)
-	var hasField bool
-	switch path {
-	case ValuesPath:
-		if e.AccountValues.Len() > 0 {
-			hasField = true
-			deleteCell(vm, &e.AccountValues, txIdx, &stamped)
-		}
-	case SelfDestructPath:
-		hasField = vm.clearLifecycleCell(e, txIdx, func(av *accountValues) { av.selfDestruct = false }, &stamped)
-	case BalancePath:
-		if e.Balance.Len() > 0 {
-			hasField = true
-			deleteCell(vm, &e.Balance, txIdx, &stamped)
-		}
-	case NoncePath:
-		if e.Nonce.Len() > 0 {
-			hasField = true
-			deleteCell(vm, &e.Nonce, txIdx, &stamped)
-		}
-	case CodePath:
-		if e.Code.Len() > 0 {
-			hasField = true
-			deleteCell(vm, &e.Code, txIdx, &stamped)
-		}
-	case CodeHashPath:
-		if e.CodeHash.Len() > 0 {
-			hasField = true
-			deleteCell(vm, &e.CodeHash, txIdx, &stamped)
-		}
-	case CodeSizePath:
-		if e.CodeSize.Len() > 0 {
-			hasField = true
-			deleteCell(vm, &e.CodeSize, txIdx, &stamped)
-		}
-	case CreateContractPath:
-		hasField = vm.clearLifecycleCell(e, txIdx, func(av *accountValues) { av.createContract = false }, &stamped)
-	case StoragePath:
-		if cells, ok := e.Storage.Load(key); ok {
-			hasField = true
-			deleteCell(vm, cells, txIdx, &stamped)
-		}
-	default:
-		panic(fmt.Errorf("Delete: unknown path %v", path))
-	}
-	if !hasField && checkExists {
-		panic(errors.New("path must already exist"))
-	}
-}
-
-// DropWrite removes the cell of a write that an earlier run of the tx at v.TxIndex made and its run at v
-// does not make. A value the access list seeds there, or the deleted balance of a removal that seeding
-// derives from it, is put back as Done instead: before the seal, a reader takes a seeded cell as the
-// tx's final write and validation trusts it.
-func (vm *VersionMap) DropWrite(addr accounts.Address, path AccountPath, key accounts.StorageKey, v Version) {
-	if vm.HasBAL && vm.resetToSeed(addr, path, key, v) {
-		return
-	}
-	vm.Delete(addr, path, key, v.TxIndex, false)
-}
-
-// resetToSeed restores the BAL value for this path and transaction index and
-// reports whether it found one. This includes balances marked deleted by
-// account removals inferred from the BAL.
-func (vm *VersionMap) resetToSeed(addr accounts.Address, path AccountPath, key accounts.StorageKey, v Version) bool {
-	ac := vm.balAccount(addr)
-	e := vm.load(addr)
-	if ac == nil || e == nil {
-		return false
-	}
-	vm.assertUnsealed(v.TxIndex, addr, path, key)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	var stamped bool
-	defer vm.endDeleteStamp(v.TxIndex, &stamped)
-	switch path {
-	case BalancePath:
-		if _, ok := vm.derivedRemovals[derivedRemovalKey{addr, v.TxIndex}]; ok {
-			resetBalance(vm, &e.Balance, v, uint256.Int{}, ValueDeleted, &stamped)
-			break
-		}
-		c, ok := balChangeAt(ac.BalanceChanges, func(c *types.BalanceChange) uint32 { return c.Index }, v.TxIndex)
-		if !ok {
-			return false
-		}
-		resetBalance(vm, &e.Balance, v, c.Value, ValueChanged, &stamped)
-	case NoncePath:
-		c, ok := balChangeAt(ac.NonceChanges, func(c *types.NonceChange) uint32 { return c.Index }, v.TxIndex)
-		if !ok {
-			return false
-		}
-		resetCell(vm, &e.Nonce, v, c.Value, eqUint64, &stamped)
-	case CodePath, CodeHashPath, CodeSizePath:
-		c, ok := balChangeAt(ac.CodeChanges, func(c *types.CodeChange) uint32 { return c.Index }, v.TxIndex)
-		if !ok {
-			return false
-		}
-		code := accounts.NewCode(c.Bytecode)
-		if c.IsAdoption() {
-			code = vm.adoptedCode[c.CodeHash].code
-		}
-		switch path {
-		case CodePath:
-			resetCell(vm, &e.Code, v, code, eqCode, &stamped)
-		case CodeHashPath:
-			resetCell(vm, &e.CodeHash, v, code.Hash, eqCodeHash, &stamped)
-		default:
-			resetCell(vm, &e.CodeSize, v, code.Len(), eqInt, &stamped)
-		}
-	case StoragePath:
-		seed, ok := vm.seededStorage(addr, key, v.TxIndex)
-		if !ok {
-			return false
-		}
-		slot, _ := e.Storage.Load(key)
-		resetCell(vm, slot, v, seed, eqUint256, &stamped)
-	default:
-		return false
-	}
-	return true
-}
-
-// resetCell sets the cell at v.TxIndex back to seed as Done. Before the seal, a Done cell already
-// holds the seed. As in flushCell, a changed value takes v's incarnation, so that a reader of the
-// earlier value is invalid.
-func resetCell[T any](vm *VersionMap, cells *cellStore[T], v Version, seed T, eq func(a, b T) bool, stamped *bool) {
-	if cells == nil {
-		return
-	}
-	c, ok := cells.Get(v.TxIndex)
-	if !ok || c.loadFlag() == FlagDone {
-		return
-	}
-	if !*stamped {
-		vm.mutBegin(v.TxIndex)
-		*stamped = true
-	}
-	inc := c.loadInc()
-	if !eq(c.Value, seed) {
-		inc = v.Incarnation
-	}
-	nc := cells.newCell()
-	nc.Value, nc.valStatus = seed, ValueChanged
-	nc.setState(inc, FlagDone)
-	cells.Set(v.TxIndex, nc)
-}
-
-// resetBalance is resetCell for a balance seeded with status. Readers take a deleted balance as a
-// removed account, so the status counts as a change too: a flush of an equal value keeps the cell
-// Done but rewrites its status.
-func resetBalance(vm *VersionMap, cells *cellStore[uint256.Int], v Version, seed uint256.Int, status valueStatus, stamped *bool) {
-	if cells == nil {
-		return
-	}
-	c, ok := cells.Get(v.TxIndex)
-	if !ok || c.loadFlag() == FlagDone && c.valStatus == status {
-		return
-	}
-	if !*stamped {
-		vm.mutBegin(v.TxIndex)
-		*stamped = true
-	}
-	inc := c.loadInc()
-	if !eqUint256(c.Value, seed) || c.valStatus != status {
-		inc = v.Incarnation
-	}
-	nc := cells.newCell()
-	nc.Value, nc.valStatus = seed, status
-	nc.setState(inc, FlagDone)
-	cells.Set(v.TxIndex, nc)
 }
 
 type VersionValidity int
@@ -2761,6 +2527,20 @@ func storageClearedByCreate(life lifecycleVerdict, ok bool, slotIdx int) bool {
 	return life.createdAt != UnknownDep && (!ok || slotIdx < life.createdAt)
 }
 
+// createSupersedesField reports whether a settled in-block creation sits above a field's floor
+// cell, so the field resolves from the created account record rather than the cell. The comparison
+// is on the full version, not storageClearedByCreate's tx-only one: a BAL seed field cell and the
+// creation can share a tx at different incarnations, and the seed is a Done cell the frontier
+// cannot hide (R16), so only the incarnation distinguishes the superseded seed from the creation.
+// An in-flight creation is left to the normal read-path dependency tracking.
+func createSupersedesField(life lifecycleVerdict, fieldVer Version) bool {
+	if life.createdAt == UnknownDep || life.createInc < 0 {
+		return false
+	}
+	return fieldVer.TxIndex < life.createdAt ||
+		(fieldVer.TxIndex == life.createdAt && fieldVer.Incarnation < life.createInc)
+}
+
 func eqUint256(a, b uint256.Int) bool { return a.Eq(&b) }
 func eqUint64(a, b uint64) bool       { return a == b }
 func eqCodeHash(a, b accounts.CodeHash) bool {
@@ -2787,7 +2567,7 @@ func eqAccountValues(a, b accountValues) bool {
 func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path AccountPath, key accounts.StorageKey, source ReadSource, version Version,
 	rr ReadResult,
 	checkVersion func(readVersion, writeVersion Version) VersionValidity,
-	traceInvalid bool, tracePrefix string, recursive bool,
+	traceInvalid bool, tracePrefix string, recordServed, recursive bool,
 ) VersionValidity {
 	if !recursive && source == MapRead && wipedByDestruct(path) {
 		// A field read wiped by a destruct is recorded at the destruct's version. It
@@ -2830,13 +2610,23 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 			if !balTrusted {
 				valid = VersionInvalid
 			}
+		case source == MapRead && recordOverride(path) &&
+			(version.TxIndex > rr.Version().TxIndex ||
+				(version.TxIndex == rr.Version().TxIndex && version.Incarnation > rr.Version().Incarnation)):
+			// A field read served by an in-block creation that superseded a lower BAL-seed field
+			// cell is recorded above the cell the floor re-read returns (R4a). Validate it against
+			// the ValuesPath record, as the cell-less record-override read is: the creation is the
+			// field's writer. A creation a later run dropped falls below the recorded version, so
+			// the read invalidates — the immutable seed it sits above never moves.
+			valid = vm.validateReadImpl(txIndex, addr, ValuesPath, accounts.StorageKey{}, source,
+				version, vm.ReadStatus(addr, ValuesPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, false, true)
 		default:
 			valid = checkVersion(version, rr.Version())
 			// An origin ValuesPath read is the committed baseline; re-run the create/
 			// destruct cross-checks so a concurrent lower-tx create or SELFDESTRUCT invalidates it.
 			if valid == VersionValid && path == ValuesPath && rr.Version().TxIndex == originIndex {
 				valid = vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, StorageRead,
-					version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+					version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, false, true)
 			}
 			// A lower tx that re-creates the account (createContract) over a seeded
 			// empty-removal keeps it present: the floor record advances past the origin
@@ -2903,16 +2693,20 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 		}
 	case MVReadResultNone:
 		switch {
-		case source == MapRead && recordOverride(path):
-			// A balance/nonce/code-hash field with no cell of its own: validate it against the
-			// account record (ValuesPath) at the read's recorded version. One value per version
-			// (R8) makes the field value a function of that version regardless of which carrier
-			// served the read, so no "served by the record" flag is needed; the field-path guard
-			// is the one-level recursion terminator (ValuesPath is not a record-servable field).
-			// If ValuesPath does not resolve to the recorded version — a since-dropped field cell
-			// — the recursive call returns invalid.
+		case source == MapRead && recordOverride(path) && recordServed:
+			// A balance/nonce/code-hash field the ValuesPath record served, with no field
+			// cell of its own (R5): validate it against the record at the recorded version
+			// (R7). The field-path guard is the one-level recursion terminator (ValuesPath is
+			// not a record-servable field). A record a later run dropped resolves to a
+			// different version and the recursive call returns invalid.
 			valid = vm.validateReadImpl(txIndex, addr, ValuesPath, accounts.StorageKey{}, source,
-				version, vm.ReadStatus(addr, ValuesPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+				version, vm.ReadStatus(addr, ValuesPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, false, true)
+		case source == MapRead && recordOverride(path):
+			// The read was served by a dedicated field cell the frontier now hides or a
+			// write replaced. R8 binds a value to a version per source, not across sources, so
+			// the surviving record may hold a different value at the same version — the
+			// cell-sourced read is stale.
+			valid = VersionInvalid
 		case source != StorageRead:
 			valid = VersionInvalid
 		default:
@@ -2924,16 +2718,16 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 				// at base and after, so the base read is not stale — invalidating it livelocked).
 				if path != ValuesPath {
 					if valid = vm.validateReadImpl(txIndex, addr, ValuesPath, accounts.StorageKey{}, source,
-						version, vm.ReadStatus(addr, ValuesPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true); valid == VersionValid {
+						version, vm.ReadStatus(addr, ValuesPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, false, true); valid == VersionValid {
 						valid = vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, source,
-							version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+							version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, false, true)
 					} else {
 						vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, source,
-							version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+							version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, false, true)
 					}
 				} else {
 					valid = vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, source,
-						version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+						version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, false, true)
 				}
 			}
 		}
@@ -3057,7 +2851,7 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 			return VersionValid
 		}
 		return vm.validateReadImpl(txIdx, addr, path, accounts.NilKey, hdr.Source, hdr.Version,
-			vm.ReadStatus(addr, path, accounts.NilKey, txIdx), checkVersion, traceInvalid, tracePrefix, false)
+			vm.ReadStatus(addr, path, accounts.NilKey, txIdx), checkVersion, traceInvalid, tracePrefix, hdr.recordServed, false)
 	}
 
 	for a, tr := range rs.accountValues {
@@ -3098,7 +2892,7 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 			if wipe == wipeCreate && rr.resolved() && tr.Version.TxIndex == originIndex && tr.Val.IsZero() {
 				continue
 			}
-			if !ok(vm.validateReadImpl(txIdx, a, StoragePath, k, tr.Source, tr.Version, rr, checkVersion, traceInvalid, tracePrefix, false)) {
+			if !ok(vm.validateReadImpl(txIdx, a, StoragePath, k, tr.Source, tr.Version, rr, checkVersion, traceInvalid, tracePrefix, false, false)) {
 				return
 			}
 		}
@@ -3148,7 +2942,13 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 type WriteCell[T any] struct {
 	// state is atomic so the exec loop can mark a cell without the entry lock: readers
 	// of the same address do not wait for the commit.
-	state     atomic.Uint32
+	state atomic.Uint32
+	// flushInc is the incarnation of the run that last flushed this cell, which the
+	// frontier check uses instead of state's version incarnation. They differ only for a
+	// keep-version flush (an equal-value re-run keeps the earlier incarnation for
+	// validation): the frontier the re-run raised must not then hide the cell. -1 means
+	// unset — the cell sits at its own version incarnation.
+	flushInc  atomic.Int32
 	valStatus valueStatus
 	accSource AccountSource
 	Value     T
@@ -3164,11 +2964,6 @@ const seededCell uint32 = 1 << 24
 const supersededCell uint32 = 1 << 25
 
 func (c *WriteCell[T]) superseded() bool { return c.state.Load()&supersededCell != 0 }
-
-// deleted reports a cell a writer removed from the store and marked flagDeleted on the orphan.
-// It no longer exists in the live published snapshot, but a lock-free reader holding an earlier
-// snapshot still sees it and must treat it as absent.
-func (c *WriteCell[T]) deleted() bool { return c.loadFlag() == flagDeleted }
 
 func packCellState(inc Incarnation, flag statusFlag) uint32 {
 	return uint32(uint16(inc))<<8 | uint32(flag)
@@ -3190,6 +2985,16 @@ func (c *WriteCell[T]) loadFlag() statusFlag {
 func (c *WriteCell[T]) loadInc() Incarnation {
 	inc, _ := c.loadState()
 	return inc
+}
+
+// frontierInc is the incarnation the frontier check compares against: the run that last
+// flushed the cell. It equals the version incarnation unless a keep-version flush recorded
+// a higher one (an equal-value re-run keeps its predecessor's version for validation).
+func (c *WriteCell[T]) frontierInc() Incarnation {
+	if fi := c.flushInc.Load(); fi >= 0 {
+		return Incarnation(fi)
+	}
+	return c.loadInc()
 }
 
 func (c *WriteCell[T]) setState(inc Incarnation, flag statusFlag) {
@@ -3218,16 +3023,12 @@ type markOutcome uint8
 const (
 	marked markOutcome = iota
 	markStale
-	markDeleted
 )
 
 func (c *WriteCell[T]) mark(want Incarnation, flag statusFlag) (Incarnation, markOutcome) {
 	for {
 		old := c.state.Load()
 		inc, f := unpackCellState(old)
-		if f == flagDeleted {
-			return inc, markDeleted
-		}
 		// A mark targeting a specific incarnation (want >= 0) is stale if the cell moved past it
 		// OR was superseded: a higher-incarnation write at the same txIdx orphaned this cell
 		// (readers holding an earlier snapshot keep seeing it), the check an in-place incarnation
