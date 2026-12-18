@@ -23,28 +23,28 @@ import (
 	"github.com/erigontech/erigon/common/length"
 )
 
-var bytes36T = reflect.TypeFor[Bytes36]()
+var bytes40T = reflect.TypeFor[Bytes40]()
 
-type Bytes36 [length.Bytes36]byte
+type Bytes40 [length.Bytes40]byte
 
 // Hex converts the value to a hex string.
-func (b Bytes36) Hex() string { return hexutil.Encode(b[:]) }
+func (b Bytes40) Hex() string { return hexutil.Encode(b[:]) }
 
 // String implements the stringer interface.
-func (b Bytes36) String() string { return b.Hex() }
+func (b Bytes40) String() string { return b.Hex() }
 
 // UnmarshalJSON parses the value in hex syntax.
-func (b *Bytes36) UnmarshalJSON(input []byte) error {
-	return hexutil.UnmarshalFixedJSON(bytes36T, input, b[:])
+func (b *Bytes40) UnmarshalJSON(input []byte) error {
+	return hexutil.UnmarshalFixedJSON(bytes40T, input, b[:])
 }
 
 // UnmarshalText parses the value in hex syntax.
-func (b *Bytes36) UnmarshalText(input []byte) error {
-	return hexutil.UnmarshalFixedText("Bytes36", input, b[:])
+func (b *Bytes40) UnmarshalText(input []byte) error {
+	return hexutil.UnmarshalFixedText("Bytes40", input, b[:])
 }
 
 // MarshalText returns the hex representation of b.
-func (b Bytes36) MarshalText() ([]byte, error) { return hexutil.Bytes(b[:]).MarshalText() }
+func (b Bytes40) MarshalText() ([]byte, error) { return hexutil.Bytes(b[:]).MarshalText() }
 
 // AppendText implements encoding.TextAppender (alloc-free MarshalText).
-func (b Bytes36) AppendText(dst []byte) ([]byte, error) { return hexutil.Bytes(b[:]).AppendText(dst) }
+func (b Bytes40) AppendText(dst []byte) ([]byte, error) { return hexutil.Bytes(b[:]).AppendText(dst) }
