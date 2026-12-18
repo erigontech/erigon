@@ -10,4 +10,6 @@ type GenesisDB interface {
 
 	// ReadGenesisState returns the genesis state.
 	ReadGenesisState() (*state.CachingBeaconState, error)
+
+	ReadGenesisStateBytes() ([]byte, error)
 }

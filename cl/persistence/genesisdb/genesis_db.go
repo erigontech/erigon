@@ -52,26 +52,30 @@ func (g *genesisDB) Initialize(state *state.CachingBeaconState) error {
 }
 
 func (g *genesisDB) ReadGenesisState() (*state.CachingBeaconState, error) {
-	enc, err := afero.ReadFile(g.fs, genesisStateFileName)
+	decompressedEnc, err := g.ReadGenesisStateBytes()
 	if err != nil {
 		return nil, err
 	}
+	return DecodeGenesisState(g.beaconConfig, decompressedEnc)
+}
 
-	decompressedEnc, err := utils.DecompressSnappy(enc, false)
-	if err != nil {
-		return nil, err
-	}
-
-	// Ensure decompressedEnc has enough bytes to safely slice
+func DecodeGenesisState(beaconConfig *clparams.BeaconChainConfig, decompressedEnc []byte) (*state.CachingBeaconState, error) {
 	if len(decompressedEnc) < raw.SlotOffsetSSZ+8 {
 		return nil, fmt.Errorf("decompressedEnc is too short: expected at least %d bytes, got %d", raw.SlotOffsetSSZ+8, len(decompressedEnc))
 	}
-	// get slot from the state
 	slot := ssz.Uint64SSZDecode(decompressedEnc[raw.SlotOffsetSSZ : raw.SlotOffsetSSZ+8])
-	version := g.beaconConfig.GetCurrentStateVersion(slot / g.beaconConfig.SlotsPerEpoch)
-	st := state.New(g.beaconConfig)
+	version := beaconConfig.GetCurrentStateVersion(slot / beaconConfig.SlotsPerEpoch)
+	st := state.New(beaconConfig)
 	if err := st.DecodeSSZ(decompressedEnc, int(version)); err != nil {
 		return nil, fmt.Errorf("could not deserialize state: %w", err)
 	}
 	return st, nil
+}
+
+func (g *genesisDB) ReadGenesisStateBytes() ([]byte, error) {
+	enc, err := afero.ReadFile(g.fs, genesisStateFileName)
+	if err != nil {
+		return nil, err
+	}
+	return utils.DecompressSnappy(enc, false)
 }
