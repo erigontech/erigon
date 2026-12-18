@@ -1043,11 +1043,11 @@ var FilesetRangeContains = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.StaleNonMaximalHeld].
 //
-// Code hash d327430c17872edc; a test runs it.
+// Code hash 486bd55548eea73d; a test runs it.
 var FilesetStaleNonMaximalHeld = Translation{
 	File:     "db/snapshotsync/fileset/completeness.go",
 	Decl:     "StaleNonMaximalHeld",
-	Hash:     "d327430c17872edc",
+	Hash:     "486bd55548eea73d",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_Offered,
@@ -1444,7 +1444,7 @@ var StateAggregatorLoadReadFrontiers = Translation{
 	},
 }
 
-// StateAggregatorRecalcVisibleFiles is the recorded translation of 9 rules
+// StateAggregatorRecalcVisibleFiles is the recorded translation of 10 rules
 // into db/state/aggregator.go, Aggregator.recalcVisibleFiles.
 //
 // Rules carried:
@@ -1457,12 +1457,13 @@ var StateAggregatorLoadReadFrontiers = Translation{
 //   - Availability.coverageFrom, in spec/lean/Archival/Availability.lean
 //   - Availability.remnants, in spec/lean/Archival/Availability.lean
 //   - Availability.the_cause_is_the_level_that_lowers_the_starting_cap, in spec/lean/Archival/Availability.lean
+//   - Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash e85ea83742dd9ad0; a test runs it.
+// Code hash 174449c56d1d9db7; a test runs it.
 var StateAggregatorRecalcVisibleFiles = Translation{
 	File:     "db/state/aggregator.go",
 	Decl:     "Aggregator.recalcVisibleFiles",
-	Hash:     "e85ea83742dd9ad0",
+	Hash:     "174449c56d1d9db7",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Availability_a_gap_above_the_frontier_still_holes,
@@ -1474,6 +1475,7 @@ var StateAggregatorRecalcVisibleFiles = Translation{
 		Availability_coverageFrom,
 		Availability_remnants,
 		Availability_the_cause_is_the_level_that_lowers_the_starting_cap,
+		Coordinates_an_incomplete_span_lowers_the_frontier_to_its_start,
 	},
 }
 
@@ -1874,6 +1876,25 @@ var StateDomainRoTxPushDBCursors = Translation{
 		Coordinates_a_mid_step_end_straddles_its_step,
 		Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
 		Coordinates_coverageOf,
+	},
+}
+
+// ExecctxGuardAggregatorForCache is the recorded translation of one rule
+// into db/state/execctx/domain_shared.go, GuardAggregatorForCache.
+//
+// Rules carried:
+//   - Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/state/execctx.GuardAggregatorForCache].
+//
+// Code hash 1344b78a3c6c95c2; a test runs it.
+var ExecctxGuardAggregatorForCache = Translation{
+	File:     "db/state/execctx/domain_shared.go",
+	Decl:     "GuardAggregatorForCache",
+	Hash:     "1344b78a3c6c95c2",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_an_incomplete_span_lowers_the_frontier_to_its_start,
 	},
 }
 

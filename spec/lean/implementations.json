@@ -553,7 +553,7 @@
       "Coordinates.heldOnly",
       "Coordinates.staleAgainstHeld"
     ],
-    "hash": "d327430c17872edc",
+    "hash": "486bd55548eea73d",
     "evidence": "exercised",
     "tags": [
       "Coordinates.an_unheld_span_may_not_supersede_a_held_one",
@@ -777,9 +777,10 @@
       "Availability.a_listing_that_never_reached_the_frontier_is_behind",
       "Availability.coverageFrom",
       "Availability.remnants",
-      "Availability.the_cause_is_the_level_that_lowers_the_starting_cap"
+      "Availability.the_cause_is_the_level_that_lowers_the_starting_cap",
+      "Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start"
     ],
-    "hash": "e85ea83742dd9ad0",
+    "hash": "174449c56d1d9db7",
     "evidence": "exercised"
   },
   {
@@ -996,6 +997,18 @@
     ],
     "hash": "c124a36dec84d049",
     "evidence": "exercised"
+  },
+  {
+    "file": "db/state/execctx/domain_shared.go",
+    "decl": "GuardAggregatorForCache",
+    "rules": [
+      "Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start"
+    ],
+    "hash": "1344b78a3c6c95c2",
+    "evidence": "exercised",
+    "tags": [
+      "Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start"
+    ]
   },
   {
     "file": "db/state/execctx/domain_shared.go",

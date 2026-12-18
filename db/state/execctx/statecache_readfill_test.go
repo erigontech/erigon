@@ -844,9 +844,14 @@ func TestReadFill_NegativeUsesLastVisibleTxNum(t *testing.T) {
 	require.False(t, ok, "an unwind of the view's last included txNum must invalidate the negative")
 }
 
-type fakeForbidder struct{ called bool }
+type fakeForbidder struct {
+	called  bool
+	handler func(uint64)
+}
 
 func (f *fakeForbidder) ForbidVisibilityLowering() { f.called = true }
+
+func (f *fakeForbidder) OnVisibilityLowering(handle func(uint64)) { f.handler = handle }
 
 type fakeHasAgg struct{ f *fakeForbidder }
 
@@ -865,7 +870,8 @@ func TestGuardAggregatorForCache(t *testing.T) {
 
 	f := &fakeForbidder{}
 	execctx.GuardAggregatorForCache(fakeHasAgg{f}, sc)
-	require.True(t, f.called)
+	require.True(t, f.called, "the invariant is raised")
+	require.NotNil(t, f.handler, "and a lowering has somewhere to be reported")
 
 	require.NotPanics(t, func() { execctx.GuardAggregatorForCache(struct{}{}, nil) },
 		"no cache, no invariant to bind — shape is irrelevant")

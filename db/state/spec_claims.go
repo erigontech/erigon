@@ -57,6 +57,7 @@ var _ = traced.Coordinates_a_tail_must_be_anchored_at_the_frontier_not_the_step_
 var _ = traced.Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum
 var _ = traced.Coordinates_aligned
 var _ = traced.Coordinates_an_anchored_tail_preserves_tiling
+var _ = traced.Coordinates_an_incomplete_span_lowers_the_frontier_to_its_start
 var _ = traced.Coordinates_answeredByFiles
 var _ = traced.Coordinates_answeredByWritable
 var _ = traced.Coordinates_complete
@@ -118,7 +119,7 @@ var _ = (*Aggregator).SetReadFrontier
 // Retention.a_rewind_lowers_the_answer, Retention.a_wider_window_lowers_the_answer, Retention.an_unbounded_answer_clears_the_record, Retention.applyFrontier, Retention.the_record_does_not_follow_the_answer_down
 var _ = (*Aggregator).loadReadFrontiers
 
-// Availability.a_gap_above_the_frontier_still_holes, Availability.a_gap_below_the_frontier_does_not_stop_the_reader, Availability.a_gap_spanning_the_frontier_is_a_hole, Availability.a_level_answers_below_the_span_it_cannot_show, Availability.a_listing_entirely_below_the_frontier_reaches_it, Availability.a_listing_that_never_reached_the_frontier_is_behind, Availability.coverageFrom, Availability.remnants, Availability.the_cause_is_the_level_that_lowers_the_starting_cap
+// Availability.a_gap_above_the_frontier_still_holes, Availability.a_gap_below_the_frontier_does_not_stop_the_reader, Availability.a_gap_spanning_the_frontier_is_a_hole, Availability.a_level_answers_below_the_span_it_cannot_show, Availability.a_listing_entirely_below_the_frontier_reaches_it, Availability.a_listing_that_never_reached_the_frontier_is_behind, Availability.coverageFrom, Availability.remnants, Availability.the_cause_is_the_level_that_lowers_the_starting_cap, Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start
 var _ = (*Aggregator).recalcVisibleFiles
 
 // Coordinates.a_mid_step_end_straddles_its_step, Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, Coordinates.coverageOf

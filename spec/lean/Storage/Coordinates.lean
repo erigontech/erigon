@@ -437,7 +437,7 @@ inductive Constituent where
   | btree
   | hashMap
   | existence
-  deriving DecidableEq, BEq, Repr
+  deriving DecidableEq, Repr
 
 /-- What a type requires every one of its spans to carry. -/
 abbrev Declared := List Constituent
@@ -477,6 +477,71 @@ theorem an_incomplete_span_is_not_an_absent_one
     have : f.endTxNum < g.endTxNum := hst ▸ g.wf
     simp [Nat.ne_of_lt this]
   · simp [hst] at htile
+
+/-- **An incomplete span lowers the frontier to its own start.** A span the cap
+    admits and the reader cannot use is dropped, so coverage ends where the span
+    begins rather than where it ends. A file being fetched or indexed is in
+    exactly that state, so the frontier falls for as long as the window lasts.
+    It is a sound lowering and a distinct one from an unwind's: anything holding
+    the frontier to be monotone must either permit it or hold nothing yet. -/
+theorem an_incomplete_span_lowers_the_frontier_to_its_start
+    (d : Declared) (f g : Span) (hf : Held) (hg : Held)
+    (hjoin : g.startTxNum = f.endTxNum)
+    (hgood : complete d hf = true) (hbad : complete d hg = false) :
+    visible d [(f, hf), (g, hg)] = [f] ∧
+      (coverageEnd (visible d [(f, hf), (g, hg)])).1 = g.startTxNum := by
+  have hvis : visible d [(f, hf), (g, hg)] = [f] := by
+    simp [visible, hgood, hbad]
+  refine ⟨hvis, ?_⟩
+  rw [hvis]
+  simp only [coverageEnd, coverageEndFrom]
+  exact hjoin.symm
+
+/-- A (type, range) being retrieved: the constituents it asked for, and the ones
+    that have arrived. The pair is the unit of download as well as the unit of
+    type completeness. -/
+structure Retrieval where
+  span : Span
+  asked : Declared
+  arrived : Held
+
+/-- Entry: the retrieval asked for the whole constituent set its type declares.
+    An entry short of that can never exit complete. -/
+def entered (d : Declared) (r : Retrieval) : Bool := d.all (fun c => r.asked.contains c)
+
+/-- Exit: everything asked for has arrived. -/
+def exited (r : Retrieval) : Bool := r.asked.all (fun c => r.arrived.contains c)
+
+/-- Coverage counts the ranges that have exited, and nothing else. -/
+def retrieved (rs : List Retrieval) : List Span := (rs.filter exited).map (fun r => r.span)
+
+/-- **A range in flight does not lower coverage.** Between entry and exit a
+    (type, range) contributes nothing, so its arrival cannot move a frontier
+    computed over the ranges that have exited. Visibility is reached by this
+    transition, which is what makes the frontier monotone between unwinds: an
+    implementation that instead recomputes coverage over everything on disk
+    lowers it whenever an incomplete range lands, and then has to treat a sound
+    transient as a fault. -/
+theorem an_in_flight_range_does_not_lower_coverage
+    (rs : List Retrieval) (r : Retrieval) (hin : exited r = false) :
+    retrieved (rs ++ [r]) = retrieved rs := by
+  simp [retrieved, List.filter_append, hin]
+
+/-- **A range exits type-complete, or it does not exit.** Entry fixes what must
+    arrive and exit waits for all of it, so the two conditions together are
+    exactly the type-completeness predicate - the span needs no separate check
+    once it has exited. What does need watching is an entry with no exit: a
+    download or a build that never finishes leaves the range in flight forever,
+    and the frontier simply never advances over it. -/
+theorem a_range_exits_type_complete
+    (d : Declared) (r : Retrieval)
+    (hentered : entered d r = true) (hexit : exited r = true) :
+    complete d r.arrived = true := by
+  simp only [entered, List.all_eq_true] at hentered
+  simp only [exited, List.all_eq_true] at hexit
+  simp only [complete, List.all_eq_true]
+  intro c hc
+  exact hexit c (List.mem_of_elem_eq_true (hentered c hc))
 
 /-- How far a namespace's files reach. -/
 abbrev Reach := Coverage

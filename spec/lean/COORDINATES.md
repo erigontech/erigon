@@ -167,6 +167,38 @@ source is held — while the rule it claims,
 reading. Closing that is a signature change with production callers and is
 tracked separately.
 
+### Visibility is a transition, not a recomputation
+
+A (type, range) has two conditions, and they are the entry and the exit of its
+download. **Entry** is asking for every constituent the type declares; **exit** is
+all of them having arrived. Between the two the range is in flight.
+`a_range_exits_type_complete` is why no separate check is needed at the end: entry
+fixes what must arrive and exit waits for all of it, so the two conditions
+together *are* the type-completeness predicate. What needs watching instead is an
+entry with no exit — a download or an accessor build that never finishes leaves
+the range in flight and the frontier simply never advances over it.
+
+`an_in_flight_range_does_not_lower_coverage` is what makes the frontier monotone
+between unwinds. A range contributes nothing until it exits, so its arrival
+cannot move a frontier computed over the ranges that have exited. Retrieval
+delivers an entity's files in whatever order peers supply them, so one can land
+for a range the values already cover; under a transition that is simply a range
+still in flight.
+
+`recalcVisibleFiles` does not work this way. It recomputes coverage over
+everything on disk, so an incomplete range that lands *does* lower the frontier:
+`an_incomplete_span_lowers_the_frontier_to_its_start` states the result — the span
+the cap admits and the reader cannot use is dropped, so coverage ends where that
+span begins rather than where it ends. `lowerRetired` chooses this deliberately,
+because stopping at zero would make every read answer from an empty node until
+the build lands.
+
+So the lowering is sound under the current implementation and a non-event under
+the transition. Either way it is not a fault, and anything holding the frontier
+to be monotone must be told rather than assert: the holder drops what it has
+above the new end, which is the remedy an unwind applies by another route. The
+assert remains only for a holder nothing can reach.
+
 ### A set may be a subset of what is offered
 
 The three predicates ask whether a set is whole. They do not say *whose* set, and

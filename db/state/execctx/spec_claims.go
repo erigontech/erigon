@@ -32,9 +32,13 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Coordinates_an_incomplete_span_lowers_the_frontier_to_its_start
 var _ = traced.Lookup_a_disposition_never_answers_absent
 var _ = traced.Lookup_a_private_holding_still_reads
 var _ = traced.Lookup_readAnswer
 
 // Lookup.a_disposition_never_answers_absent, Lookup.a_private_holding_still_reads, Lookup.readAnswer
 var _ = (*SharedDomains).resolvePrevVal
+
+// Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start
+var _ = GuardAggregatorForCache

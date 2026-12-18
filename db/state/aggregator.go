@@ -96,6 +96,14 @@ type Aggregator struct {
 	// domains' visible ends while set; Close clears it (shutdown is not a
 	// fill window).
 	visibilityLoweringForbidden atomic.Bool
+	// visibilityLoweringHandler: what to do about a lowering instead of
+	// asserting. A download delivers an entity's index files in whatever order
+	// peers supply them, so one can land for a range the values already cover
+	// and be unreadable until its accessor is built; the frontier then falls
+	// until the build lands. The holder of the monotone assumption drops what
+	// it holds above the new end, which is what an unwind does by another
+	// route. Nil keeps the assert, for a holder that cannot be reached.
+	visibilityLoweringHandler atomic.Pointer[func(uint64)]
 	// visibilityLoweringPermits: open unwind windows. An unwind lowers the
 	// frontier in phases - the trim stages it, finalisation makes it visible -
 	// so the permit is counted and spans them all.
@@ -676,6 +684,15 @@ func (a *Aggregator) ForbidVisibilityLowering() {
 	a.dirtyFilesLock.Lock()
 	defer a.dirtyFilesLock.Unlock()
 	a.visibilityLoweringForbidden.Store(true)
+}
+
+// OnVisibilityLowering registers what to do about a lowering the forbid would
+// otherwise assert on, called with the lowest new visible end before the view
+// is published so no reader sees the new frontier over stale content.
+func (a *Aggregator) OnVisibilityLowering(handle func(uint64)) {
+	a.dirtyFilesLock.Lock()
+	defer a.dirtyFilesLock.Unlock()
+	a.visibilityLoweringHandler.Store(&handle)
 }
 
 // PermitVisibilityLowering lifts the forbid assert until the returned function
@@ -2551,6 +2568,8 @@ type aggregatorVisible struct {
 	next    *aggregatorVisible // oldest→newest linked-list link (set under dirtyFilesLock)
 }
 
+// spec:Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start
+//
 // recalcVisibleFiles must be called with dirtyFilesLock held (writers are
 // serialized by it; readers take no lock and instead load a.visible). It builds
 // a fresh immutable aggregatorVisible bundle via the per-entity calcVisibleFiles
@@ -2711,23 +2730,34 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 
 	if a.visibilityLoweringForbidden.Load() && a.visibilityLoweringPermits.Load() == 0 {
 		prev := a.visible.Load()
+		lowered, lowestNew := "", uint64(math.MaxUint64)
+		note := func(what string, prevEnd, nextEnd uint64) {
+			if nextEnd >= prevEnd {
+				return
+			}
+			if nextEnd < lowestNew {
+				lowered, lowestNew = fmt.Sprintf("%s %d -> %d", what, prevEnd, nextEnd), nextEnd
+			}
+		}
 		for _, d := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain} {
 			if prev.d[d] == nil || next.d[d] == nil {
 				continue
 			}
-			prevEnd := visibleFiles(prev.d[d].files).EndTxNum()
-			nextEnd := visibleFiles(next.d[d].files).EndTxNum()
-			if nextEnd < prevEnd {
-				panic(fmt.Sprintf("assert: %s visible end lowered %d -> %d while a fill-enabled StateCache is wired — fill admission relies on view frontiers never decreasing", d, prevEnd, nextEnd))
-			}
+			note(d.String()+" visible end",
+				visibleFiles(prev.d[d].files).EndTxNum(), visibleFiles(next.d[d].files).EndTxNum())
 			if prev.dhii[d] == nil || next.dhii[d] == nil {
 				continue
 			}
-			prevII := prev.dhii[d].files.EndTxNum()
-			nextII := next.dhii[d].files.EndTxNum()
-			if nextII < prevII {
-				panic(fmt.Sprintf("assert: %s history-II visible end lowered %d -> %d while a fill-enabled StateCache is wired — DomainVisibleEnd derives view frontiers from it", d, prevII, nextII))
+			note(d.String()+" history-II visible end",
+				prev.dhii[d].files.EndTxNum(), next.dhii[d].files.EndTxNum())
+		}
+		if lowered != "" {
+			handle := a.visibilityLoweringHandler.Load()
+			if handle == nil {
+				panic(fmt.Sprintf("assert: %s while a fill-enabled StateCache is wired and nothing can be told — fill admission relies on view frontiers never decreasing", lowered))
 			}
+			a.logger.Debug("[agg] visible end lowered, invalidating what reads above it", "lowered", lowered, "stoppedBy", stoppedBy)
+			(*handle)(lowestNew)
 		}
 	}
 

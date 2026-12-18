@@ -1034,6 +1034,8 @@ func (sd *SharedDomains) BindStateCache(stateCache *cache.StateCache) {
 	sd.cacheApplier.Initialize(sd.baseStateVersion)
 }
 
+// spec:Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start
+//
 // GuardAggregatorForCache forbids visibility lowering on db's aggregator when
 // sc is a fill-enabled StateCache: fill admission relies on view frontiers
 // never decreasing. This is the one place that binds the invariant — call it
@@ -1041,6 +1043,13 @@ func (sd *SharedDomains) BindStateCache(stateCache *cache.StateCache) {
 // layer need not know the cache type (and vice versa) — but load-bearing, so
 // a db that cannot produce its aggregator fails loudly instead of silently
 // dropping the guard. A nil or apply-only cache needs no guard.
+//
+// Retrieval delivers an entity's index files in whatever order peers supply
+// them, so one can land for a range the values already cover and be unreadable
+// until its accessor is built. The frontier falls for that window and rises when
+// the build lands, so the lowering is handled rather than refused: the cache
+// drops what it holds above the new end, the same remedy an unwind applies by
+// another route.
 func GuardAggregatorForCache(db any, sc *cache.StateCache) {
 	if sc == nil || !sc.FillsEnabled() {
 		return
@@ -1050,10 +1059,14 @@ func GuardAggregatorForCache(db any, sc *cache.StateCache) {
 		panic(fmt.Sprintf("assert: fill-enabled StateCache wired over %T, which cannot produce its aggregator — the visibility-lowering guard would be silently dropped", db))
 	}
 	agg := h.Agg()
-	f, ok := agg.(interface{ ForbidVisibilityLowering() })
+	f, ok := agg.(interface {
+		ForbidVisibilityLowering()
+		OnVisibilityLowering(func(uint64))
+	})
 	if !ok {
 		panic(fmt.Sprintf("assert: aggregator %T lacks ForbidVisibilityLowering — the visibility-lowering guard would be silently dropped", agg))
 	}
+	f.OnVisibilityLowering(func(newEnd uint64) { sc.Applier().Unwind(newEnd) })
 	f.ForbidVisibilityLowering()
 }
 

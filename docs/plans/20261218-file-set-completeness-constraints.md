@@ -162,6 +162,31 @@ The overlap period the three predicates did not cover is in A as well now:
 `an_unheld_span_may_not_supersede_a_held_one`. Both cull sites are local-only
 today, so the rules are stated ahead of the call site that will inherit them.
 
+## B2a — visibility as a transition (handed out, not built here)
+
+Retrieval delivers an entity's files in whatever order peers supply them, so the
+index ladder can land behind or ahead of the values ladder for the same range.
+The soak found this as a panic: a downloaded `.ef` for a range the values already
+covered was registered before its accessor existed, the frontier fell to that
+file's start, and the StateCache guard refused the correction — inside
+`BuildMissedIndices`, the very pass that was resolving it.
+
+The fix here is narrow: a lowering is reported to the holder of the
+monotone assumption, which drops what it has above the new end, and the assert
+remains only for a holder nothing can reach.
+
+The model states the end this should converge on, and nothing implements it:
+
+- `Coordinates.Retrieval`, `entered`, `exited`, `retrieved`
+- `Coordinates.an_in_flight_range_does_not_lower_coverage`
+- `Coordinates.a_range_exits_type_complete`
+
+A (type, range) is the unit of download as well as of type completeness, and its
+two conditions are that download's entry and exit. Under a transition an
+incomplete range contributes nothing and so lowers nothing, which makes the
+frontier monotone between unwinds by construction rather than by assert. What
+then needs watching is an entry with no exit, not a lowering.
+
 ## C — naming the cause in the running code
 
 Only after B is green.

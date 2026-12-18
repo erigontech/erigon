@@ -660,6 +660,33 @@ func TestVisibilityLowering_ForbiddenAggregatorPanicsOnLoweringOnly(t *testing.T
 	require.Panics(t, func() { realign() }, "realigning a still-lagging receipt lowers the state domains' ends")
 }
 
+// Retrieval delivers an entity's index files in whatever order peers supply
+// them, so one can land for a range the values already cover and be unreadable
+// until its accessor is built. With somewhere to report it the lowering is
+// handled rather than asserted, and the holder of the monotone assumption is
+// told the new end so it can drop what it holds above it.
+func TestVisibilityLowering_AHandlerTakesItInsteadOfTheAssert(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	generateStateFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
+	generateCommitmentFile(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
+	generateStandaloneIIFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
+	generateDomainFiles(t, "receipt", agg.Dirs(), []testFileRange{{0, 1}})
+	require.NoError(t, agg.OpenFolder(db))
+
+	var reported []uint64
+	agg.OnVisibilityLowering(func(newEnd uint64) { reported = append(reported, newEnd) })
+	agg.ForbidVisibilityLowering()
+
+	realign := agg.Unalign(kv.ReceiptDomain) // raises the ceiling: allowed
+	prevEnd := visibleFiles(agg.visible.Load().d[kv.AccountsDomain].files).EndTxNum()
+	require.NotPanics(t, func() { realign() },
+		"a lowering with somewhere to report it is a transient, not an assert")
+	require.Len(t, reported, 1, "reported once for the whole recalculation")
+	require.Less(t, reported[0], prevEnd, "reported with the new end, not the old one")
+}
+
 // craftedClampedVisible replaces the current visible bundle with one where
 // every state domain's values files end one segment below its history-II end
 // — the divergence a dependency checker produces when a dependent file is
