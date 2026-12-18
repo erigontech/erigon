@@ -1358,6 +1358,7 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 
 	// setup beacon chain config
 	beaconCfg.GasLimitSchedule = nil
+	beaconCfg.GloasForkEpoch = math.MaxUint64
 	if err := yaml.Unmarshal(b, &beaconCfg); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
