@@ -1263,6 +1263,7 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 			if !ok {
 				executor = newBlockExec(blockNum, execRequest.blockHash, execRequest.gasPool, execRequest.accessList, execRequest.consumers, execRequest.profile, execRequest.exhausted)
 				executor.balSidecar = execRequest.balSidecar
+				executor.blockState.InitStamps(txCount)
 				// Set the coinbase once, before any worker runs, so self-loop workers
 				// can read it during validation without racing the exec loop.
 				if h := t.BlockHeader(); h != nil {

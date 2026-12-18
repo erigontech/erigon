@@ -370,6 +370,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 	// Typed ReadX returns T directly plus a ReadResult, never an any-boxed value (a
 	// heap alloc per non-storage read). On a miss it returns a pre-seeded (UnknownDep,
 	// -1) result, so res is always valid.
+	s.abortIfStale()
 	var res ReadResult
 	switch path {
 	case AddressPath:
@@ -1634,4 +1635,35 @@ func (ts *TransactionState) sharedCode(codeHash accounts.CodeHash) ([]byte, bool
 	}
 	h := codeHash.Value()
 	return ts.codeByHash.GetCodeByHash(h[:])
+}
+
+// staleCheckEvery is how many version-map reads a run makes between checks that its earlier reads are still current.
+const staleCheckEvery = 32
+
+// abortIfStale stops the run once a lower tx has overwritten a value it read: such a run cannot validate,
+// and stopping it early lets its re-run start when the writer is done instead of when this run ends.
+func (ts *TransactionState) abortIfStale() {
+	vm := ts.blockState.VersionMap
+	if vm.stamps == nil || ts.cancel == nil || ts.dep >= 0 {
+		return
+	}
+	if ts.staleStamp == 0 {
+		ts.staleStamp = vm.WriteSeq()
+		return
+	}
+	if ts.readsSinceCheck++; ts.readsSinceCheck < staleCheckEvery || vm.QuietBelow(ts.txIndex, ts.staleStamp) {
+		return
+	}
+	ts.staleStamp, ts.readsSinceCheck = vm.WriteSeq(), 0
+	blocker := -1
+	vm.ValidateReadSet(ts.txIndex, ts.reads, func(rv, wv Version) VersionValidity {
+		if rv == wv {
+			return VersionValid
+		}
+		blocker = max(blocker, rv.TxIndex, wv.TxIndex)
+		return VersionStale
+	}, false, "")
+	if blocker >= 0 && blocker < ts.txIndex {
+		ts.recordDep(blocker)
+	}
 }
