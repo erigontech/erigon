@@ -24,7 +24,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 )
 
-func BenchmarkApplyPQRegistrationsDiffs(b *testing.B) {
+func BenchmarkApplyPQRegistrationsRows(b *testing.B) {
 	const entries, diffCount = 1_000_000, 1000
 	cur := solid.NewPQRegistrations(2*entries, 1024)
 	for i := range entries {
@@ -46,14 +46,14 @@ func BenchmarkApplyPQRegistrationsDiffs(b *testing.B) {
 		}
 		entry, err := v.EncodeSSZ(nil)
 		require.NoError(b, err)
-		diffs[i].Payload = append(pqListPart(uint32(cur.Validators.Len()), []uint32{uint32(pos)}, entry), noBuilders...)
+		diffs[i].Payload = pqStoredRow(append(pqListPart(uint32(cur.Validators.Len()), []uint32{uint32(pos)}, entry), noBuilders...))
 	}
 	want, err := cur.EncodeSSZ(nil)
 	require.NoError(b, err)
 
 	out := solid.NewPQRegistrations(2*entries, 1024)
 	for b.Loop() {
-		require.NoError(b, ApplyPQRegistrationsDiffs(full, diffs, out))
+		require.NoError(b, ApplyPQRegistrationsRows(full, diffs, out))
 	}
 	got, err := out.EncodeSSZ(nil)
 	require.NoError(b, err)

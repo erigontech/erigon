@@ -19,8 +19,10 @@ package antiquary
 import (
 	"context"
 	"encoding/binary"
+	"runtime"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
@@ -413,7 +415,7 @@ func TestSeededCollectorWritesDiffForChangeAfterRotation(t *testing.T) {
 
 	second := newBeaconStatesCollector(cfg, t.TempDir(), log.New())
 	defer second.close()
-	second.seedPQRegistrations(st)
+	require.NoError(t, second.seedPQRegistrationsFromState(st))
 	require.NoError(t, second.collectPQRegistrations(dump+1, st, false))
 	st.GetValidatorPQRegistrations().Set(50, &solid.ValidatorPQRegistration{ValidatorIndex: 50, PQData: common.Bytes72{0xff}})
 	require.NoError(t, second.collectPQRegistrations(dump+2, st, false))
@@ -524,4 +526,106 @@ func TestAntiquaryWritesPQRegistrationsDiffAfterFreshRestart(t *testing.T) {
 	liveRoot, err := live.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, common.Hash(liveRoot), common.Hash(gotRoot))
+}
+
+func TestBeaconStatesCollectorBaselineKeepsStateElementRootsPrivate(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	collector := newBeaconStatesCollector(cfg, t.TempDir(), log.New())
+	defer collector.close()
+
+	st := state.New(cfg)
+	st.SetVersion(clparams.HezeVersion)
+	const entries = 100_000
+	for i := range uint64(entries) {
+		st.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: i})
+	}
+	_, err := st.GetValidatorPQRegistrations().HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, collector.collectPQRegistrations(clparams.SlotsPerDump, st, true))
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	st.GetValidatorPQRegistrations().Set(0, &solid.ValidatorPQRegistration{ValidatorIndex: 1})
+	runtime.ReadMemStats(&after)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(entries*32/2), "the state's element roots must not be cloned")
+
+	require.NoError(t, collector.collectPQRegistrations(clparams.SlotsPerDump+1, st, false))
+}
+
+func missedForkSlotFixture(t *testing.T) (fixture tests.GloasFixture, forkSlot, firstSlot, secondSlot uint64) {
+	fixture = tests.GetGloasFixture("builder_payment_after_missed_epochs", false, 0)
+	cfg := fixture.Config
+	live, err := fixture.PreState.Copy()
+	require.NoError(t, err)
+	cfg.HezeForkEpoch = 5
+	forkSlot = cfg.HezeForkEpoch * cfg.SlotsPerEpoch
+	first, second := fixture.Blocks[0].Block, fixture.Blocks[1].Block
+	require.Less(t, first.Slot, forkSlot)
+	require.Greater(t, second.Slot, forkSlot+1)
+
+	requests := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion)
+	requestsRoot, err := requests.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, transition.TransitionStateForReplay(live, fixture.Blocks[0], &eth2.BlockRewardsCollector{}))
+	parentRoot, err := live.BlockRoot()
+	require.NoError(t, err)
+	second.ParentRoot = parentRoot
+	second.Body.Version = clparams.HezeVersion
+	second.Body.ParentExecutionRequests = requests
+	bid := second.Body.SignedExecutionPayloadBid.Message
+	bid.ParentBlockHash = live.GetLatestBlockHash()
+	bid.BlockHash = common.Hash{9}
+	bid.ParentBlockRoot = parentRoot
+	bid.ExecutionRequestsRoot = requestsRoot
+	require.NoError(t, transition.TransitionStateForReplay(live, fixture.Blocks[1], &eth2.BlockRewardsCollector{}))
+	require.Zero(t, live.GetValidatorPQRegistrations().Len())
+	fixture.PostState = live
+	return fixture, forkSlot, first.Slot, second.Slot
+}
+
+func TestAntiquaryDoesNotRewriteUnchangedPQRegistrationsAfterMissedForkSlotBatch(t *testing.T) {
+	fixture, forkSlot, first, second := missedForkSlotFixture(t)
+	env := newGloasAntiquaryEnv(t, fixture)
+	a := env.newAntiquary(nil)
+	a.maxSlotsPerCommit = forkSlot + 1 - first
+	require.NoError(t, a.IncrementBeaconState(context.Background(), second+1))
+
+	require.Equal(t, []uint64{forkSlot}, tableSlots(t, env.db, kv.PQRegistrations), "the full row of the missed fork slot, none after the batch commit")
+}
+
+func TestAntiquaryDoesNotRewriteUnchangedPQRegistrationsAfterIncrementEndsAtMissedForkSlot(t *testing.T) {
+	fixture, forkSlot, _, second := missedForkSlotFixture(t)
+	env := newGloasAntiquaryEnv(t, fixture)
+	a := env.newAntiquary(nil)
+	require.NoError(t, a.IncrementBeaconState(context.Background(), forkSlot+1))
+	require.NoError(t, a.IncrementBeaconState(context.Background(), second+1))
+
+	require.Equal(t, []uint64{forkSlot}, tableSlots(t, env.db, kv.PQRegistrations), "the full row of the missed fork slot, none after the increment ends")
+}
+
+func TestAntiquarySeedsPQRegistrationsFromStateWithoutReadingTable(t *testing.T) {
+	fixture := unchangedPQRegistrationsFixture(t)
+	env := newGloasAntiquaryEnv(t, fixture)
+	a := env.newAntiquary(nil)
+	require.NoError(t, a.IncrementBeaconState(context.Background(), fixture.Blocks[0].Block.Slot+1))
+	slots := tableSlots(t, env.db, kv.PQRegistrations)
+	require.NotEmpty(t, slots)
+
+	other := solid.NewPQRegistrations(a.cfg.ValidatorRegistryLimit, a.cfg.BuilderRegistryLimit)
+	other.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 4})
+	payload, err := other.EncodeSSZ(nil)
+	require.NoError(t, err)
+	enc, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	otherRow := append([]byte{base_encoding.PQRegistrationsRowFull}, enc.EncodeAll(payload, nil)...)
+	require.NoError(t, env.db.Update(context.Background(), func(tx kv.RwTx) error {
+		return tx.Put(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slots[0]), otherRow)
+	}))
+
+	collector := newBeaconStatesCollector(a.cfg, t.TempDir(), log.New())
+	defer collector.close()
+	require.NoError(t, a.seedPQRegistrations(collector))
+	want, err := pqRegistrationsRoots(a.currentState)
+	require.NoError(t, err)
+	require.Equal(t, want, collector.lastPQRoots, "a state of the Heze lineage is the baseline, the table is not read")
 }

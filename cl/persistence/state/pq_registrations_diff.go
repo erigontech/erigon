@@ -63,26 +63,31 @@ func encodePQListDiff[E comparable, T interface {
 	return append(out, writes...), nil
 }
 
-// PQRegistrationsDiff is a decompressed diff row. The slot only names the row in errors.
+// PQRegistrationsDiff is a stored PQ registrations row. The slot only names the row in errors.
 type PQRegistrationsDiff struct {
 	Slot    uint64
 	Payload []byte
 }
 
-// ApplyPQRegistrationsDiffs applies the diffs, in order, to the SSZ of solid.PQRegistrations and decodes the result
-// into out. The entries stay encoded until the end, so the lists are decoded once, not once per diff. out is
-// unchanged on a diff error.
-func ApplyPQRegistrationsDiffs(full []byte, diffs []PQRegistrationsDiff, out *solid.PQRegistrations) error {
+// ApplyPQRegistrationsRows applies the stored rows, in order, to the SSZ of solid.PQRegistrations and decodes the
+// result into out. Each row is decompressed only when it is applied, so a bad row fails before the later rows are
+// decompressed. The entries stay encoded until the end, so the lists are decoded once, not once per row. out is
+// unchanged on a row error.
+func ApplyPQRegistrationsRows(full []byte, rows []PQRegistrationsDiff, out *solid.PQRegistrations) error {
 	validators, builders, err := base_encoding.SplitPQRegistrations(full, uint64(out.Validators.Cap()), uint64(out.Builders.Cap()))
 	if err != nil {
 		return rebuildRequired("invalid full PQ registrations: %v", err)
 	}
-	if len(diffs) > 0 {
+	if len(rows) > 0 {
 		validators, builders = bytes.Clone(validators), bytes.Clone(builders)
 	}
-	for _, diff := range diffs {
-		if validators, builders, err = applyPQDiffPayload(validators, builders, diff.Payload, out); err != nil {
-			return fmt.Errorf("PQ registrations diff row at slot %d: %w", diff.Slot, err)
+	for _, row := range rows {
+		payload, err := base_encoding.DecompressPQRegistrationsRow(row.Payload)
+		if err != nil {
+			return fmt.Errorf("%w: PQ registrations diff row at slot %d: %w", ErrHistoryRebuildRequired, row.Slot, err)
+		}
+		if validators, builders, err = applyPQDiffPayload(validators, builders, payload, out); err != nil {
+			return fmt.Errorf("PQ registrations diff row at slot %d: %w", row.Slot, err)
 		}
 	}
 	if err := out.Validators.DecodeSSZStrict(validators, 0); err != nil {

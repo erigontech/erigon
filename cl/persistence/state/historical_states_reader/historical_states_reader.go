@@ -432,12 +432,7 @@ func ReadPQRegistrations(kvGetter state_accessors.GetValFn, slot uint64, out *so
 					return fmt.Errorf("%w: full PQ registrations row at slot %d: %w", state_accessors.ErrHistoryRebuildRequired, currSlot, err)
 				}
 				slices.Reverse(diffs)
-				for i := range diffs {
-					if diffs[i].Payload, err = base_encoding.DecompressPQRegistrationsRow(diffs[i].Payload); err != nil {
-						return fmt.Errorf("%w: PQ registrations diff row at slot %d: %w", state_accessors.ErrHistoryRebuildRequired, diffs[i].Slot, err)
-					}
-				}
-				if err := state_accessors.ApplyPQRegistrationsDiffs(sszEnc, diffs, out); err != nil {
+				if err := state_accessors.ApplyPQRegistrationsRows(sszEnc, diffs, out); err != nil {
 					return fmt.Errorf("PQ registrations from the full row at slot %d: %w", currSlot, err)
 				}
 				return nil

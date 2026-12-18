@@ -1021,6 +1021,25 @@ func TestReadPQRegistrationsRejectsNonCanonicalOffsets(t *testing.T) {
 	require.Error(t, ReadPQRegistrations(getter, 0, out))
 }
 
+func TestReadPQRegistrationsFailsOnOldestBadDiffBeforeDecompressingLater(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	base := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
+	base.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1})
+	growsWithoutWrites := make([]byte, 16)
+	binary.LittleEndian.PutUint32(growsWithoutWrites, 5)
+	getter := mockGetValFn(map[string]map[string][]byte{
+		kv.PQRegistrations: {
+			string(base_encoding.Encode64ToBytes4(0)): pqRow(t, base_encoding.PQRegistrationsRowFull, base),
+			string(base_encoding.Encode64ToBytes4(1)): pqRawRow(t, base_encoding.PQRegistrationsRowDiff, growsWithoutWrites),
+			string(base_encoding.Encode64ToBytes4(2)): {base_encoding.PQRegistrationsRowDiff, 0xff, 0xff},
+		},
+	})
+	err := ReadPQRegistrations(getter, 2, solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit))
+	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+	require.ErrorContains(t, err, "diff row at slot 1")
+	require.NotContains(t, err.Error(), "slot 2")
+}
+
 func pqRawRow(t *testing.T, kind byte, payload []byte) []byte {
 	t.Helper()
 	return append([]byte{kind}, compressRawSSZ(t, payload)...)

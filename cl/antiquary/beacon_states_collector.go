@@ -32,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/common/ssz"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 )
@@ -85,6 +84,7 @@ type beaconStatesCollector struct {
 	// heze -- collectors
 	pqRegistrationsCollector *etl.Collector
 	lastPQRegistrations      *solid.PQRegistrations
+	lastPQRoots              [2]common.Hash
 	// gloas -- diffs data structures
 	buildersWriter                   *state_accessors.BuildersDiffWriter
 	builderPendingWithdrawalsWriter  *base_encoding.SSZQueueEncoder[*cltypes.BuilderPendingWithdrawal]
@@ -496,16 +496,16 @@ func (i *beaconStatesCollector) collectLatestExecutionPayloadBid(slot uint64, bi
 // lists.
 func (i *beaconStatesCollector) collectPQRegistrations(slot uint64, st *state.CachingBeaconState, dump bool) error {
 	last := i.lastPQRegistrations
-	if !dump && last != nil {
-		unchanged, err := samePQRegistrations(last, st)
-		if err != nil || unchanged {
-			return err
-		}
+	roots, err := pqRegistrationsRoots(st)
+	if err != nil {
+		return err
+	}
+	if !dump && last != nil && roots == i.lastPQRoots {
+		return nil
 	}
 	post := copyPQRegistrations(st)
 	var kind byte
 	var payload []byte
-	var err error
 	if dump || last == nil {
 		kind = base_encoding.PQRegistrationsRowFull
 		payload, err = post.EncodeSSZ(nil)
@@ -525,37 +525,32 @@ func (i *beaconStatesCollector) collectPQRegistrations(slot uint64, st *state.Ca
 	if err := i.compressor.Close(); err != nil {
 		return err
 	}
-	i.lastPQRegistrations = post
+	i.lastPQRegistrations, i.lastPQRoots = post, roots
 	return i.pqRegistrationsCollector.Collect(base_encoding.Encode64ToBytes4(slot), i.buf.Bytes())
 }
 
-func samePQRegistrations(last *solid.PQRegistrations, st *state.CachingBeaconState) (bool, error) {
-	for _, pair := range [][2]ssz.HashableSSZ{
-		{last.Validators, st.GetValidatorPQRegistrations()},
-		{last.Builders, st.GetBuilderPQRegistrations()},
-	} {
-		lastRoot, err := pair[0].HashSSZ()
-		if err != nil {
-			return false, err
-		}
-		root, err := pair[1].HashSSZ()
-		if err != nil || root != lastRoot {
-			return false, err
-		}
+func pqRegistrationsRoots(st *state.CachingBeaconState) (roots [2]common.Hash, err error) {
+	if roots[0], err = st.GetValidatorPQRegistrations().HashSSZ(); err != nil {
+		return roots, err
 	}
-	return true, nil
+	roots[1], err = st.GetBuilderPQRegistrations().HashSSZ()
+	return roots, err
 }
 
 func copyPQRegistrations(st *state.CachingBeaconState) *solid.PQRegistrations {
-	return &solid.PQRegistrations{Validators: st.GetValidatorPQRegistrations().ShallowCopy(), Builders: st.GetBuilderPQRegistrations().ShallowCopy()}
+	return &solid.PQRegistrations{
+		Validators: st.GetValidatorPQRegistrations().CopyWithoutRoots(),
+		Builders:   st.GetBuilderPQRegistrations().CopyWithoutRoots(),
+	}
 }
 
-// seedPQRegistrations makes the lists of st the baseline of the next diff, so a collector that replaces one whose rows
-// are already committed does not repeat a full row for unchanged lists.
-func (i *beaconStatesCollector) seedPQRegistrations(st *state.CachingBeaconState) {
-	if st != nil && st.Version().IsHezeLineage() {
-		i.lastPQRegistrations = copyPQRegistrations(st)
+func (i *beaconStatesCollector) seedPQRegistrationsFromState(st *state.CachingBeaconState) error {
+	roots, err := pqRegistrationsRoots(st)
+	if err != nil {
+		return err
 	}
+	i.lastPQRegistrations, i.lastPQRoots = copyPQRegistrations(st), roots
+	return nil
 }
 
 func (i *beaconStatesCollector) collectIntraEpochRandaoMix(slot uint64, randao common.Hash) error {

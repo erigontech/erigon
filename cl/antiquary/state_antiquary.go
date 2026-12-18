@@ -190,6 +190,17 @@ func FillStaticValidatorsTableIfNeeded(logger log.Logger, stateSn *snapshotsync.
 
 const stateAntiquaryMaxSlotsPerCommit uint64 = 4 * clparams.SlotsPerDump
 
+// seedPQRegistrations makes the lists of the state the baseline of the collector, so the first row does not repeat
+// unchanged lists. It applies to a Heze lineage state, and to a state still before Heze whose scanned slot is past the
+// fork slot: the row at the missed fork slot was written from this same state.
+func (s *Antiquary) seedPQRegistrations(collector *beaconStatesCollector) error {
+	scanned := max(s.currentState.Slot(), s.stateScannedThrough)
+	if s.currentState.Version().IsHezeLineage() || scanned/s.cfg.SlotsPerEpoch >= s.cfg.HezeForkEpoch {
+		return collector.seedPQRegistrationsFromState(s.currentState)
+	}
+	return nil
+}
+
 func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	// Check if you need to fill the static validators table
 	refilledStaticValidators, err := FillStaticValidatorsTableIfNeeded(s.logger, s.stateSn, s.validatorsTable)
@@ -220,7 +231,9 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	if err := s.initializeStateAntiquaryIfNeeded(ctx, tx); err != nil {
 		return err
 	}
-	stateAntiquaryCollector.seedPQRegistrations(s.currentState)
+	if err := s.seedPQRegistrations(stateAntiquaryCollector); err != nil {
+		return err
+	}
 	if freshState {
 		// A reconstruction resumed with backoff can re-flush rows the prune
 		// marker already passed; floor the markers so those rows stay prunable.
@@ -411,9 +424,10 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 			if err := commitBatch(); err != nil {
 				return err
 			}
+			last, lastRoots := stateAntiquaryCollector.lastPQRegistrations, stateAntiquaryCollector.lastPQRoots
 			stateAntiquaryCollector.close()
 			stateAntiquaryCollector = newBeaconStatesCollector(s.cfg, s.dirs.Tmp, s.logger)
-			stateAntiquaryCollector.seedPQRegistrations(s.currentState)
+			stateAntiquaryCollector.lastPQRegistrations, stateAntiquaryCollector.lastPQRoots = last, lastRoots
 			changedValidators = &sync.Map{}
 			lastCommitSlot = slot
 			s.pruneFrozenStateTables(ctx, s.currentState.Slot())

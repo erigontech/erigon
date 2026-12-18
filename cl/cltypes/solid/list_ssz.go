@@ -395,7 +395,8 @@ func (l *ListSSZ[T]) Len() int {
 	return len(l.list)
 }
 
-// Cap returns the configured limit. For a progressive list this is only a decode limit, so Len can exceed it.
+// Cap returns the configured limit. A progressive list is not bounded by it when hashed or grown, so Len can exceed it,
+// but ElementProof sizes its leaves by it and panics on a longer list.
 func (l *ListSSZ[T]) Cap() int {
 	return l.limit
 }
@@ -514,6 +515,14 @@ func (l *ListSSZ[T]) ElementProof(i int) [][32]byte {
 func (l *ListSSZ[T]) ShallowCopy() *ListSSZ[T] {
 	cpy := new(ListSSZ[T])
 	l.ShallowCopyTo(cpy)
+	return cpy
+}
+
+// CopyWithoutRoots returns a list with the same elements and no cached roots. Unlike ShallowCopy it does not mark the
+// element roots of l as shared, so the next change of l does not clone them.
+func (l *ListSSZ[T]) CopyWithoutRoots() *ListSSZ[T] {
+	cpy := l.Clone().(*ListSSZ[T])
+	cpy.list = slices.Clone(l.list)
 	return cpy
 }
 
