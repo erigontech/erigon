@@ -14,7 +14,6 @@ import (
 )
 
 func TestGetDepth(t *testing.T) {
-	// Test cases with expected depths
 	testCases := map[uint64]uint8{
 		0:  0,
 		1:  0,
