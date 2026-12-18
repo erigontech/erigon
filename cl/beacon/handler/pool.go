@@ -25,6 +25,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
@@ -520,12 +521,15 @@ func (a *ApiHandler) PostEthV1BeaconPoolProposerSlashings(w http.ResponseWriter,
 	}
 	err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, req)
 	if errors.Is(err, services.ErrIgnore) {
-		pooled, ok := a.operationsPool.ProposerSlashingsPool.Get(pool.ComputeKeyForProposerSlashing(req))
-		if !ok {
+		pooled := a.operationsPool.ProposerSlashingsPool.Raw()
+		i := slices.IndexFunc(pooled, func(s *cltypes.ProposerSlashing) bool {
+			return s.Header1.Header.ProposerIndex == req.Header1.Header.ProposerIndex
+		})
+		if i < 0 {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		req = pooled
+		req = pooled[i]
 	} else if err != nil {
 		poolSubmissionError(err).WriteTo(w)
 		return
