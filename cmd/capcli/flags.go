@@ -301,7 +301,11 @@ func (r *BlobSnapshotsRepair) command() *cli.Command {
 			r.Endpoints = cmd.StringSlice(endpoint.Name)
 			r.FromSlot = cmd.Uint64(blobStoreFillFromSlotFlag.Name)
 			r.ToSlot = cmd.Uint64(to.Name)
-			ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+			signals := []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE}
+			if !signal.Ignored(syscall.SIGHUP) {
+				signals = append(signals, syscall.SIGHUP)
+			}
+			ctx, stop := signal.NotifyContext(ctx, signals...)
 			defer stop()
 			return r.Run(ctx)
 		},
