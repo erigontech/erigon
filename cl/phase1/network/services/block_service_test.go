@@ -2341,8 +2341,19 @@ func newGloasGossipValidationFixture(t *testing.T, childParentHash func(parentEx
 	return newGloasGossipValidationFixtureWithBlobs(t, childParentHash, 0)
 }
 
+func newGloasGossipValidationFixtureWithBody(t *testing.T, mutate func(*cltypes.SignedBeaconBlock)) (BlockService, *cltypes.SignedBeaconBlock, *mock_services.ForkChoiceStorageMock, common.Hash, common.Hash) {
+	t.Helper()
+	return newGloasGossipValidationFixtureWithBlobsAndBody(t, nil, 0, mutate)
+}
+
 // newGloasGossipValidationFixtureWithBlobs gives the child's bid that many blob commitments before the block is signed.
 func newGloasGossipValidationFixtureWithBlobs(t *testing.T, childParentHash func(parentExecutionHead, parentBlockHash common.Hash) common.Hash, blobs int) (BlockService, *cltypes.SignedBeaconBlock, *mock_services.ForkChoiceStorageMock, common.Hash, common.Hash) {
+	t.Helper()
+	return newGloasGossipValidationFixtureWithBlobsAndBody(t, childParentHash, blobs, nil)
+}
+
+// mutate changes the child before it is signed.
+func newGloasGossipValidationFixtureWithBlobsAndBody(t *testing.T, childParentHash func(parentExecutionHead, parentBlockHash common.Hash) common.Hash, blobs int, mutate func(*cltypes.SignedBeaconBlock)) (BlockService, *cltypes.SignedBeaconBlock, *mock_services.ForkChoiceStorageMock, common.Hash, common.Hash) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	cfg := clparams.MainnetBeaconConfig
@@ -2403,6 +2414,9 @@ func newGloasGossipValidationFixtureWithBlobs(t *testing.T, childParentHash func
 		}
 	}
 	child.Block.Body.SignedExecutionPayloadBid = &cltypes.SignedExecutionPayloadBid{Message: childBid}
+	if mutate != nil {
+		mutate(child)
+	}
 	domain, err := parentState.GetDomain(cfg.DomainBeaconProposer, childSlot/cfg.SlotsPerEpoch)
 	require.NoError(t, err)
 	signingRoot, err := fork.ComputeSigningRoot(child.Block, domain)
@@ -2908,4 +2922,64 @@ func serviceJob(t *testing.T, service *blockService, root [32]byte) *blockJob {
 	job, ok := service.blocksScheduledForLaterExecution.Load(root)
 	require.True(t, ok)
 	return job.(*blockJob)
+}
+
+func oversizedGossipSlashing(n1, n2 int) *cltypes.AttesterSlashing {
+	slashing := cltypes.NewAttesterSlashing(clparams.ElectraVersion)
+	for i := range n1 {
+		slashing.Attestation_1.AttestingIndices.Append(uint64(i))
+	}
+	for i := range n2 {
+		slashing.Attestation_2.AttestingIndices.Append(uint64(i))
+	}
+	return slashing
+}
+
+func limitAtEveryEpoch(slashing *cltypes.AttesterSlashing, _ uint64) bool {
+	return slashing.Attestation_1.AttestingIndices.Length() > 1 || slashing.Attestation_2.AttestingIndices.Length() > 1
+}
+
+func TestBlockServiceGossipAttesterSlashingLimit(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		n1, n2 int
+		limit  func(*cltypes.AttesterSlashing, uint64) bool
+		reject bool
+	}{
+		{name: "oversized", n1: 2, n2: 1, limit: limitAtEveryEpoch, reject: true},
+		{name: "one index each", n1: 1, n2: 1, limit: limitAtEveryEpoch},
+		{name: "not subject", n1: 2, n2: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service, child, fcu, parentRoot, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
+				block.Block.Body.AttesterSlashings.Append(oversizedGossipSlashing(test.n1, test.n2))
+			})
+			fcu.AttesterSlashingOversizedFn = func(slashing *cltypes.AttesterSlashing, slot uint64) bool {
+				return test.limit != nil && slot == child.Block.Slot && test.limit(slashing, slot)
+			}
+			fcu.SlotVal = child.Block.Slot + 1000
+			fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusValidated
+
+			err := service.ValidateGossip(t.Context(), child)
+
+			if test.reject {
+				require.ErrorContains(t, err, "attesting index")
+				require.NotErrorIs(t, err, ErrIgnore)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestBlockServiceGossipIgnoreWinsOverOversizedAttesterSlashing(t *testing.T) {
+	service, child, fcu, _, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
+		block.Block.Body.AttesterSlashings.Append(oversizedGossipSlashing(2, 2))
+	})
+	fcu.AttesterSlashingOversizedFn = limitAtEveryEpoch
+
+	err := service.ValidateGossip(t.Context(), child)
+
+	require.ErrorIs(t, err, ErrIgnore)
+	require.ErrorContains(t, err, "parent payload is not verified")
 }
