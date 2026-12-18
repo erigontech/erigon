@@ -305,12 +305,9 @@ func foldConcurrently(t *testing.T, factory commitment.TrieContextFactory) (vals
 	return vals, errs
 }
 
-func TestConcurrentTrieContextV3ReadsLeaveNoCollectors(t *testing.T) {
+func TestConcurrentTrieContextReadsLeaveNoCollectors(t *testing.T) {
 	t.Parallel()
 	sdc, shared := newSnapshotSdc(t)
-	cfg := commitment.TrieConfig{Variant: commitment.VariantCommitmentV3}
-	sdc.patriciaTrie, sdc.updates = InitializeTrieAndUpdates(commitment.ModeCollect, sdc.tmpDir, cfg)
-	defer sdc.Close()
 	db := &snapshotDB{viewID: 7, val: []byte("worker-view")}
 	factory, drain := sdc.concurrentTrieContextFactory(t.Context(), db, nil, nil, 0, nil)
 
@@ -330,9 +327,6 @@ func TestConcurrentTrieContextV3ReadsLeaveNoCollectors(t *testing.T) {
 func TestConcurrentTrieContextDrainsEveryConcurrentWriter(t *testing.T) {
 	t.Parallel()
 	sdc, shared := newSnapshotSdc(t)
-	cfg := commitment.TrieConfig{Variant: commitment.VariantCommitmentV3}
-	sdc.patriciaTrie, sdc.updates = InitializeTrieAndUpdates(commitment.ModeCollect, sdc.tmpDir, cfg)
-	defer sdc.Close()
 	db := &snapshotDB{viewID: 7, val: []byte("worker-view")}
 	factory, drain := sdc.concurrentTrieContextFactory(t.Context(), db, nil, nil, 0, nil)
 
