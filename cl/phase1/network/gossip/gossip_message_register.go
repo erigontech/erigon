@@ -33,46 +33,66 @@ func (c ConditionFunc) apply(s *GossipService) {
 	s.conditions = append(s.conditions, c)
 }
 
-// topicFilter reports whether the service has the topic name at the fork version.
+type versionBound struct {
+	begin, end clparams.StateVersion
+}
+
+func (b versionBound) apply(s *GossipService) {
+	if b.begin != 0 {
+		s.beginVersion = b.begin
+	}
+	if b.end != 0 {
+		s.endVersion = b.end
+	}
+}
+
+// WithBeginVersion limits the service to the fork digests from begin on.
+func WithBeginVersion(begin clparams.StateVersion) ServiceOption {
+	return versionBound{begin: begin}
+}
+
+// WithEndVersion limits the service to forks before end: both its messages and its subscriptions.
+func WithEndVersion(end clparams.StateVersion) ServiceOption {
+	return versionBound{end: end}
+}
+
 type topicFilter func(name string, version clparams.StateVersion) bool
 
 func (f topicFilter) apply(s *GossipService) {
-	s.topicFilters = append(s.topicFilters, f)
+	s.topicFilter = f
 }
 
-// WithBeginVersion limits the service to forks from begin on.
-func WithBeginVersion(begin clparams.StateVersion) ServiceOption {
-	return topicFilter(func(_ string, version clparams.StateVersion) bool { return version >= begin })
-}
-
-// WithEndVersion limits the service to forks before end.
-func WithEndVersion(end clparams.StateVersion) ServiceOption {
-	return topicFilter(func(_ string, version clparams.StateVersion) bool { return version < end })
-}
-
-// WithTopicFilter limits the topic names of the service per fork.
+// WithTopicFilter limits which topic names of the service are joined at each fork.
 func WithTopicFilter(filter func(name string, version clparams.StateVersion) bool) ServiceOption {
 	return topicFilter(filter)
 }
 
 type GossipService struct {
-	Service      serviceintf.Service[any]
-	conditions   []ConditionFunc
-	topicFilters []topicFilter
-	names        []string
-	validator    pubsub.ValidatorEx
+	Service    serviceintf.Service[any]
+	conditions []ConditionFunc
+	names      []string
+	validator  pubsub.ValidatorEx
+	// beginVersion only limits which fork digests are joined: a message on a joined digest that arrives just
+	// before its fork must reach the service, which applies the clock disparity allowance.
+	beginVersion clparams.StateVersion
+	// endVersion is zero when the service has no end.
+	endVersion clparams.StateVersion
+	// topicFilter, like beginVersion, only limits which topics are joined.
+	topicFilter topicFilter
 }
 
 func (s *GossipService) hasTopic(name string, version clparams.StateVersion) bool {
-	for _, filter := range s.topicFilters {
-		if !filter(name, version) {
-			return false
-		}
-	}
-	return true
+	return s.topicFilter == nil || s.topicFilter(name, version)
+}
+
+func (s *GossipService) inVersionRange(version clparams.StateVersion) bool {
+	return version >= s.beginVersion && (s.endVersion == 0 || version < s.endVersion)
 }
 
 func (s *GossipService) SatisfiesConditions(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
+	if s.endVersion != 0 && curVersion >= s.endVersion {
+		return false
+	}
 	for _, condition := range s.conditions {
 		if !condition(pid, msg, curVersion) {
 			return false

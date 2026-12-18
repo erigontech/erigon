@@ -209,7 +209,7 @@ func (s *newPubsubValidatorTestSuite) TearDownTest() {
 
 func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_EmptyTopic() {
 	service := &mockService{}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 
 	ctx := context.Background()
 	pid := peer.ID("test-peer")
@@ -221,7 +221,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_EmptyTopic() {
 
 func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_InvalidTopicName() {
 	service := &mockService{}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 
 	ctx := context.Background()
 	pid := peer.ID("test-peer")
@@ -234,7 +234,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_InvalidTopicName() 
 
 func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_ValidTopicFormat() {
 	service := &mockService{}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 
 	ctx := context.Background()
 	pid := peer.ID("test-peer")
@@ -253,7 +253,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_ConditionFails() {
 	condition := func(pid peer.ID, msg *pubsub.Message, version clparams.StateVersion) bool {
 		return false // Condition fails
 	}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service, conditions: []ConditionFunc{condition}})
+	validator := s.gm.newPubsubValidator(service, condition)
 
 	ctx := context.Background()
 	pid := peer.ID("test-peer")
@@ -271,7 +271,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_ConditionPasses() {
 	condition := func(pid peer.ID, msg *pubsub.Message, version clparams.StateVersion) bool {
 		return true // Condition passes
 	}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service, conditions: []ConditionFunc{condition}})
+	validator := s.gm.newPubsubValidator(service, condition)
 
 	ctx := context.Background()
 	pid := peer.ID("test-peer")
@@ -286,7 +286,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_ConditionPasses() {
 
 func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_NilMessageData() {
 	service := &mockService{}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 
 	ctx := context.Background()
 	pid := peer.ID("test-peer")
@@ -299,7 +299,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_NilMessageData() {
 
 func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_DecompressionError() {
 	service := &mockService{}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 
 	ctx := context.Background()
 	pid := peer.ID("test-peer")
@@ -318,7 +318,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_DecodeError() {
 			return nil, errors.New("decode error")
 		},
 	}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 
 	ctx := context.Background()
 	pid := peer.ID("test-peer")
@@ -337,7 +337,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_ProcessMessageError
 			return errors.New("process error")
 		},
 	}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 
 	ctx := context.Background()
 	pid := peer.ID("test-peer")
@@ -359,7 +359,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidatorPassesForwardingPeer
 			return nil
 		},
 	}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 	msg := createMockMessage("/eth2/abcd1234/beacon_block/ssz_snappy", utils.CompressSnappy([]byte("test data")))
 
 	s.Equal(pubsub.ValidationAccept, validator(context.Background(), peer.ID("forwarder"), msg))
@@ -381,7 +381,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidatorBansEncodedPeerID() 
 			return errors.New("invalid signature")
 		},
 	}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 	msg := createMockMessage(
 		"/eth2/abcd1234/beacon_block/ssz_snappy",
 		utils.CompressSnappy([]byte("test data")),
@@ -408,7 +408,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidatorRejectsWhilePeerBanB
 			return errors.New("invalid signature")
 		},
 	}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 	msg := createMockMessage(
 		"/eth2/abcd1234/beacon_block/ssz_snappy",
 		utils.CompressSnappy([]byte("test data")),
@@ -446,7 +446,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidatorContinuesAfterPeerBa
 			return errors.New("invalid signature")
 		},
 	}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 	msg := createMockMessage(
 		"/eth2/abcd1234/beacon_block/ssz_snappy",
 		utils.CompressSnappy([]byte("test data")),
@@ -473,7 +473,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_ProcessMessageErrNo
 			return synced_data.ErrNotSynced
 		},
 	}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 
 	ctx := context.Background()
 	pid := peer.ID("test-peer")
@@ -492,7 +492,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_ProcessMessageErrIg
 			return errors.New("ignore this message")
 		},
 	}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 
 	ctx := context.Background()
 	pid := peer.ID("test-peer")
@@ -508,7 +508,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_ProcessMessageErrIg
 
 func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_WithSubnet() {
 	service := &mockService{}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 
 	ctx := context.Background()
 	pid := peer.ID("test-peer")
@@ -524,7 +524,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_WithSubnet() {
 
 func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_WithInvalidSubnet() {
 	service := &mockService{}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 
 	ctx := context.Background()
 	pid := peer.ID("test-peer")
@@ -547,7 +547,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_Success() {
 			return nil
 		},
 	}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 
 	ctx := context.Background()
 	pid := peer.ID("test-peer")
@@ -569,7 +569,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_DecodesWithTopicFor
 			return "decoded_message", nil
 		},
 	}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 	msg := createMockMessage(
 		"/eth2/abcd1234/beacon_block/ssz_snappy",
 		utils.CompressSnappy([]byte("test data")),
@@ -588,7 +588,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_UnknownForkDigestIg
 			return nil
 		},
 	}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 	msg := createMockMessage(
 		"/eth2/deadbeef/beacon_block/ssz_snappy",
 		utils.CompressSnappy([]byte("test data")),
@@ -613,7 +613,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidatorCarriesExactTopicFor
 			return nil
 		},
 	}
-	validator := s.gm.newPubsubValidator(&GossipService{Service: service})
+	validator := s.gm.newPubsubValidator(service)
 	msg := createMockMessage(
 		"/eth2/abcd1234/beacon_block/ssz_snappy",
 		utils.CompressSnappy([]byte("test data")),
@@ -1113,10 +1113,6 @@ func TestVersionBoundsOfTheServiceForks(t *testing.T) {
 		{"gloas topic from the fork", WithBeginVersion(clparams.GloasVersion), clparams.GloasVersion, gloasEpoch, pubsub.ValidationAccept},
 		{"electra topic before fulu", WithEndVersion(clparams.FuluVersion), clparams.ElectraVersion, fuluEpoch - 1, pubsub.ValidationAccept},
 		{"electra topic from fulu", WithEndVersion(clparams.FuluVersion), clparams.ElectraVersion, fuluEpoch, pubsub.ValidationIgnore},
-		{"name added at gloas before the fork", WithTopicFilter(testTopicFrom(clparams.GloasVersion)), clparams.GloasVersion, gloasEpoch - 1, pubsub.ValidationAccept},
-		{"name removed at fulu before the fork", WithTopicFilter(testTopicBefore(clparams.FuluVersion)), clparams.ElectraVersion, fuluEpoch - 1, pubsub.ValidationAccept},
-		{"name removed at fulu from the fork", WithTopicFilter(testTopicBefore(clparams.FuluVersion)), clparams.ElectraVersion, fuluEpoch, pubsub.ValidationIgnore},
-		{"other name removed at fulu from the fork", WithTopicFilter(otherTopicBefore(clparams.FuluVersion)), clparams.ElectraVersion, fuluEpoch, pubsub.ValidationAccept},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1139,18 +1135,6 @@ func TestVersionBoundsOfTheServiceForks(t *testing.T) {
 			require.Equal(t, tt.want, gm.TopicReceiverForTest(t, "test_topic")(peer.ID("test-peer"), []byte("data")))
 		})
 	}
-}
-
-func testTopicFrom(begin clparams.StateVersion) func(string, clparams.StateVersion) bool {
-	return func(name string, version clparams.StateVersion) bool { return name != "test_topic" || version >= begin }
-}
-
-func testTopicBefore(end clparams.StateVersion) func(string, clparams.StateVersion) bool {
-	return func(name string, version clparams.StateVersion) bool { return name != "test_topic" || version < end }
-}
-
-func otherTopicBefore(end clparams.StateVersion) func(string, clparams.StateVersion) bool {
-	return func(name string, version clparams.StateVersion) bool { return name == "test_topic" || version < end }
 }
 
 func TestTopicFilterLimitsJoinedNamesPerFork(t *testing.T) {
@@ -2128,7 +2112,7 @@ func TestRelayBackground_ForwardsAfterIgnore(t *testing.T) {
 			return errors.New("ignore: block not yet known")
 		},
 	}
-	validator := gm.newPubsubValidator(&GossipService{Service: service})
+	validator := gm.newPubsubValidator(service)
 	require.NoError(t, psA.RegisterTopicValidator(topic, validator))
 	require.NoError(t, gm.subscriptions.Add(topic, topicA, validator))
 
@@ -2308,7 +2292,7 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_RejectsPayloadAbove
 		decoded++
 		return "decoded_message", nil
 	}}
-	validator := gm.newPubsubValidator(&GossipService{Service: service})
+	validator := gm.newPubsubValidator(service)
 	pid := peer.ID("test-peer")
 
 	s.Equal(pubsub.ValidationAccept, validator(ctx, pid, createMockMessage(topic, utils.CompressSnappy(make([]byte, bound)))))
@@ -2375,9 +2359,7 @@ func TestForkResubscribeCopiesOldDigestTopicsAfterActivation(t *testing.T) {
 
 	const name = "registered_before_activation"
 	service := &mockService{namesFunc: func() []string { return []string{name} }}
-	gossipSrv := GossipService{Service: service, names: service.Names()}
-	gossipSrv.validator = gm.newPubsubValidator(&gossipSrv)
-	subscribed, _, err := gm.addService(gossipSrv, oldDigest)
+	subscribed, _, err := gm.addService(GossipService{Service: service, names: service.Names(), validator: gm.newPubsubValidator(service)}, oldDigest)
 	require.NoError(t, err)
 	require.Equal(t, 1, subscribed)
 
