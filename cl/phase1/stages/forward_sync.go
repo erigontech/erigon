@@ -15,6 +15,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	network2 "github.com/erigontech/erigon/cl/phase1/network"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -560,7 +561,10 @@ func verifyAnchorEnvelopeSignature(beaconCfg *clparams.BeaconChainConfig, anchor
 		return fmt.Errorf("builder domain: %w", err)
 	}
 	if err := forkchoice.VerifyEnvelopeSignature(env, domain, pk); err != nil {
-		return fmt.Errorf("invalid builder signature: %w", err)
+		if errors.Is(err, eth2.ErrInvalidEnvelopeSignature) {
+			return fmt.Errorf("invalid builder signature: %w", err)
+		}
+		return fmt.Errorf("builder signature check: %w", err)
 	}
 	return nil
 }

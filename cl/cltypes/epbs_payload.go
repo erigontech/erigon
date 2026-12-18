@@ -956,12 +956,6 @@ func ValidateGloasEnvelopeBidCommitment(beaconCfg *clparams.BeaconChainConfig, b
 }
 
 func ValidateGloasEnvelopePayloadHash(beaconCfg *clparams.BeaconChainConfig, env *SignedExecutionPayloadEnvelope) error {
-	if beaconCfg == nil {
-		return errors.New("nil beacon chain config")
-	}
-	if env == nil || env.Message == nil || env.Message.Payload == nil {
-		return errors.New("nil execution payload envelope")
-	}
 	requestsHash := ComputeExecutionRequestHash(GetExecutionRequestsList(beaconCfg, env.Message.ExecutionRequests))
 	if _, err := env.Message.Payload.RlpHeader(&env.Message.ParentBeaconBlockRoot, requestsHash, nil); err != nil {
 		return fmt.Errorf("payload header: %w", err)

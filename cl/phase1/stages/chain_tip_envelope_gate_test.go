@@ -111,8 +111,7 @@ func (f *envelopeGateFixture) run(t *testing.T, ctxTimeout time.Duration, blocks
 	rejected = make(map[common.Hash]error)
 	last := blocks[len(blocks)-1]
 	processChainTipBatch(ctx, ctx, f.cfg, Args{targetSlot: last.Block.Slot + 1}, blocks, seen, rejected)
-	require.Empty(t, f.sentinel.bannedPeers())
-	require.Empty(t, f.sentinel.plainBannedPeers())
+	f.sentinel.requireNoBans(t)
 	return seen, rejected
 }
 
@@ -483,8 +482,7 @@ func TestChainTipBatchUncheckedRootNotStarvedByMissingCheckedRoot(t *testing.T) 
 	defer cancel()
 	rejected := make(map[common.Hash]error)
 	processChainTipBatch(t.Context(), fetchCtx, f.cfg, Args{targetSlot: slot + 2}, []*cltypes.SignedBeaconBlock{uncheckedParent, checkedChild}, make(map[common.Hash]struct{}), rejected)
-	require.Empty(t, f.sentinel.bannedPeers())
-	require.Empty(t, f.sentinel.plainBannedPeers())
+	f.sentinel.requireNoBans(t)
 
 	first := f.sentinel.requests[0]
 	require.Equal(t, 2, first.roots)
@@ -584,8 +582,7 @@ func TestForwardSyncDoesNotFetchOrBanForUnsignedChildOfAnchor(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, anchorSlot, frontier)
 	require.Zero(t, f.sentinel.calls)
-	require.Empty(t, f.sentinel.bannedPeers())
-	require.Empty(t, f.sentinel.plainBannedPeers())
+	f.sentinel.requireNoBans(t)
 }
 
 func TestChainTipBatchRejectsUnsignedChildOfUnresolvedAnchor(t *testing.T) {

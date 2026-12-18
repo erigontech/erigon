@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
@@ -249,7 +250,10 @@ func validateBackfilledGloasEnvelopeSignature(anchorState *state.CachingBeaconSt
 		return fmt.Errorf("compute builder domain: %w", err)
 	}
 	if err := forkchoice.VerifyEnvelopeSignature(envelope, domain, publicKey); err != nil {
-		return fmt.Errorf("invalid signature on GLOAS execution payload envelope: %w", err)
+		if errors.Is(err, eth2.ErrInvalidEnvelopeSignature) {
+			return fmt.Errorf("invalid signature on GLOAS execution payload envelope: %w", err)
+		}
+		return fmt.Errorf("GLOAS execution payload envelope signature check: %w", err)
 	}
 	return nil
 }

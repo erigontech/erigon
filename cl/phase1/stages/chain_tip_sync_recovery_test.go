@@ -106,16 +106,22 @@ type chainTipBatchEnvelopeSentinel struct {
 	lastData  []byte
 }
 
-func (s *chainTipBatchEnvelopeSentinel) bannedPeers() []string {
+func (s *chainTipBatchEnvelopeSentinel) requireBans(t *testing.T, wantInvalidData ...string) {
+	t.Helper()
 	s.banMu.Lock()
-	defer s.banMu.Unlock()
-	return slices.Compact(slices.Clone(s.banned))
+	invalidData, plain := slices.Compact(slices.Clone(s.banned)), slices.Clone(s.plainBans)
+	s.banMu.Unlock()
+	if len(wantInvalidData) == 0 {
+		require.Empty(t, invalidData, "invalid-data bans")
+	} else {
+		require.Equal(t, wantInvalidData, invalidData, "invalid-data bans")
+	}
+	require.Empty(t, plain, "plain bans")
 }
 
-func (s *chainTipBatchEnvelopeSentinel) plainBannedPeers() []string {
-	s.banMu.Lock()
-	defer s.banMu.Unlock()
-	return slices.Clone(s.plainBans)
+func (s *chainTipBatchEnvelopeSentinel) requireNoBans(t *testing.T) {
+	t.Helper()
+	s.requireBans(t)
 }
 
 type chainTipBatchEnvelopeRequest struct {
@@ -880,8 +886,7 @@ func TestSelectedHeadAndFetchAndApplyBanBidMismatch(t *testing.T) {
 				tc.run(ctx, cfg, headRoot, headBlock)
 
 				synctest.Wait()
-				require.Equal(t, []string{"envelope-peer"}, sentinel.bannedPeers())
-				require.Empty(t, sentinel.plainBannedPeers())
+				sentinel.requireBans(t, "envelope-peer")
 			})
 		})
 	}
@@ -1101,8 +1106,7 @@ func TestChainTipBatchBansPeerServingMismatchedParentEnvelope(t *testing.T) {
 
 		processChainTipBatch(t.Context(), fetchCtx, cfg, Args{targetSlot: fullChild.Block.Slot + 1}, []*cltypes.SignedBeaconBlock{fullChild}, make(map[common.Hash]struct{}), make(map[common.Hash]error))
 
-		require.Equal(t, []string{"envelope-peer"}, sentinel.bannedPeers())
-		require.Empty(t, sentinel.plainBannedPeers())
+		sentinel.requireBans(t, "envelope-peer")
 	})
 
 	t.Run("unknown block", func(t *testing.T) {
@@ -1127,8 +1131,7 @@ func TestChainTipBatchBansPeerServingMismatchedParentEnvelope(t *testing.T) {
 
 		require.Error(t, validationErr)
 		require.NotContains(t, fetched, unknownRoot)
-		require.Empty(t, sentinel.bannedPeers())
-		require.Empty(t, sentinel.plainBannedPeers())
+		sentinel.requireNoBans(t)
 	})
 }
 

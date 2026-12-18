@@ -35,6 +35,8 @@ import (
 var ErrInvalidBlockSignature = errors.New("invalid block signature")
 
 // ErrInvalidEnvelopeSignature reports an envelope signature that is malformed or does not verify.
+// Peers are banned for it. A wrong signing root or domain for a new fork would ban honest peers;
+// spec tests pin both, unlike the payload hash derivation, whose mismatch is not banned.
 var ErrInvalidEnvelopeSignature = errors.New("invalid envelope signature")
 
 // EnvelopeSignatureFault returns ErrInvalidEnvelopeSignature when the result of bls.Verify

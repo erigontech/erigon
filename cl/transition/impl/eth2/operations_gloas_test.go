@@ -167,12 +167,11 @@ func TestEnvelopeSignatureErrorsAreClassified(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, envelope := validProcessExecutionPayloadEnvelopeFixture(t)
 			envelope.Signature = tc.signature
-			_, err := bls.NewSignatureFromBytes(envelope.Signature[:])
-			require.ErrorIs(t, err, tc.wantBLS)
 
-			err = transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
+			err := transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
 
 			require.ErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
+			require.ErrorIs(t, err, tc.wantBLS)
 		})
 	}
 }

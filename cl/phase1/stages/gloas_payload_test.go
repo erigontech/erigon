@@ -1188,6 +1188,7 @@ func TestEnsureAnchorEnvelopeRejectsBlobMismatchBeforeStorage(t *testing.T) {
 			require.Equal(t, bid.ParentBlockHash, store.GetFinalizedExecutionHash(root))
 			require.Zero(t, engine.newPayloadCalls)
 			require.Equal(t, 1, sentinel.calls)
+			sentinel.requireNoBans(t)
 			require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg, nil), forkchoice.ErrInvalidExecutionPayloadEnvelope)
 			require.Equal(t, 1, sentinel.calls)
 		})
@@ -1197,8 +1198,7 @@ func TestEnsureAnchorEnvelopeRejectsBlobMismatchBeforeStorage(t *testing.T) {
 func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		blob     bool
-		corrupt  func(*testing.T, *clparams.BeaconChainConfig, *state2.CachingBeaconState, *cltypes.ExecutionPayloadBid, *cltypes.SignedExecutionPayloadEnvelope)
+		corrupt  func(*testing.T, *state2.CachingBeaconState, *cltypes.ExecutionPayloadBid, *cltypes.SignedExecutionPayloadEnvelope)
 		fromP2P  bool
 		fromHTTP bool
 		wantBan  bool
@@ -1208,7 +1208,7 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 			name:    "bid mismatch",
 			fromP2P: true,
 			wantBan: true,
-			corrupt: func(_ *testing.T, _ *clparams.BeaconChainConfig, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+			corrupt: func(_ *testing.T, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
 				e.Message.Payload.BlockHash[0]++
 			},
 		},
@@ -1216,7 +1216,7 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 			name:    "bad signature",
 			fromP2P: true,
 			wantBan: true,
-			corrupt: func(t *testing.T, _ *clparams.BeaconChainConfig, anchor *state2.CachingBeaconState, bid *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+			corrupt: func(t *testing.T, anchor *state2.CachingBeaconState, bid *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
 				wrongKey, err := bls.NewPrivateKeyFromIKM([]byte("11234567890123456789012345678901"))
 				require.NoError(t, err)
 				signAnchorEnvelope(t, anchor, wrongKey, e, bid.Slot)
@@ -1226,33 +1226,32 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 			name:    "derived payload mismatch",
 			fromP2P: true,
 			wantBan: true,
-			corrupt: func(_ *testing.T, _ *clparams.BeaconChainConfig, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+			corrupt: func(_ *testing.T, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
 				e.Message.Payload.GasUsed++
 			},
 		},
 		{
 			name:    "validly signed derived payload mismatch",
 			fromP2P: true,
-			corrupt: func(t *testing.T, _ *clparams.BeaconChainConfig, anchor *state2.CachingBeaconState, bid *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+			corrupt: func(t *testing.T, anchor *state2.CachingBeaconState, bid *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
 				key, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
 				require.NoError(t, err)
 				e.Message.Payload.GasUsed++
 				signAnchorEnvelope(t, anchor, key, e, bid.Slot)
 			},
 		},
-		{name: "blob hash mismatch", blob: true, fromP2P: true, wantErr: misc.ErrMismatchBlobHashes},
 		{
 			name:     "http served invalid envelope",
 			fromHTTP: true,
 			wantErr:  cltypes.ErrEnvelopeBidMismatch,
-			corrupt: func(_ *testing.T, _ *clparams.BeaconChainConfig, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+			corrupt: func(_ *testing.T, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
 				e.Message.Payload.BlockHash[0]++
 			},
 		},
 		{
 			name:    "stored invalid envelope",
 			wantErr: cltypes.ErrEnvelopeBidMismatch,
-			corrupt: func(_ *testing.T, _ *clparams.BeaconChainConfig, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+			corrupt: func(_ *testing.T, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
 				e.Message.Payload.BlockHash[0]++
 			},
 		},
@@ -1262,9 +1261,6 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 			cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
 			cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
 			cfg.InitializeForkSchedule()
-			if tc.blob {
-				bid.BlobKzgCommitments.Append(&cltypes.KZGCommitment{1})
-			}
 			anchor.SetLatestExecutionPayloadBid(bid)
 			anchor.SetLatestBlockHash(bid.ParentBlockHash)
 			root, err := anchor.BlockRoot()
@@ -1274,7 +1270,7 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 			require.NoError(t, err)
 			signAnchorEnvelope(t, anchor, key, envelope, bid.Slot)
 			if tc.corrupt != nil {
-				tc.corrupt(t, cfg, anchor, bid, envelope)
+				tc.corrupt(t, anchor, bid, envelope)
 			}
 			clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
 			sentinel := &chainTipBatchEnvelopeSentinel{}
@@ -1324,11 +1320,10 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 			}
 
 			if tc.wantBan {
-				require.Equal(t, []string{"envelope-peer"}, sentinel.bannedPeers())
+				sentinel.requireBans(t, "envelope-peer")
 			} else {
-				require.Empty(t, sentinel.bannedPeers())
+				sentinel.requireNoBans(t)
 			}
-			require.Empty(t, sentinel.plainBannedPeers())
 			if !tc.fromP2P {
 				require.Zero(t, sentinel.calls)
 			}

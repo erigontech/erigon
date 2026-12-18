@@ -41,7 +41,8 @@ type EnvelopeValidator func(*cltypes.SignedExecutionPayloadEnvelope) error
 // RequestEnvelopesFrantically requests execution payload envelopes from the network for the given beacon block roots.
 // It first tries by-root, then falls back to by-range using the slot range of fullBlocks.
 // Envelopes that fail validation are dropped and requested again within the batch deadline.
-// With banPeer, a peer that serves a malformed response, or an envelope that contradicts its block's bid or carries a bad signature, is also banned.
+// With banPeer, a peer is banned for a complete invalid response (rpc.ErrInvalidResponse, not incomplete), or for an envelope
+// that fails the validator with cltypes.ErrEnvelopeBidMismatch or eth2.ErrInvalidEnvelopeSignature. A payload hash mismatch does not ban.
 // EMPTY blocks will not have envelopes on the network, so timeout is non-fatal.
 // Returns a map of beacon block root -> envelope for all received envelopes.
 func RequestEnvelopesFrantically(
@@ -129,8 +130,9 @@ func RequestEnvelopesFrantically(
 	return received, nil
 }
 
-// FetchEnvelopeByRoot requests one envelope by block root. A peer serving an envelope
-// that contradicts the block's bid or carries a bad signature is banned.
+// FetchEnvelopeByRoot requests one envelope by block root. Bans follow RequestEnvelopesFrantically: the block validator checks
+// the bid and the payload hash but not the signature, so a bad signature bans only if the caller's validate returns
+// eth2.ErrInvalidEnvelopeSignature.
 func FetchEnvelopeByRoot(
 	ctx context.Context,
 	r *rpc.BeaconRpcP2P,

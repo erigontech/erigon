@@ -897,6 +897,59 @@ func TestRequestEnvelopesByRootRetainsValidatedPrefixOnError(t *testing.T) {
 	require.Equal(t, requestedRoot, received[requestedRoot].Message.BeaconBlockRoot)
 }
 
+func TestEnvelopeRequestsBanBidMismatchBeforeTruncatedChunk(t *testing.T) {
+	cfg := gloasFromGenesisConfig()
+	cfg.InitializeForkSchedule()
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+	digest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
+	require.NoError(t, err)
+	_, block, valid := backfilledGloasEnvelopeFixture(t, cfg, 1, clparams.BuilderIndexSelfBuild, 0, backfillProposerKey)
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	_, nextBlock, _ := backfilledGloasEnvelopeFixture(t, cfg, 2, clparams.BuilderIndexSelfBuild, 0, backfillProposerKey)
+	nextRoot, err := nextBlock.Block.HashSSZ()
+	require.NoError(t, err)
+	blocks := []*cltypes.SignedBeaconBlock{block, nextBlock}
+	requested := map[common.Hash]struct{}{root: {}, nextRoot: {}}
+	validBytes, err := valid.EncodeSSZ(nil)
+	require.NoError(t, err)
+	mismatched := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(cfg)}
+	require.NoError(t, mismatched.DecodeSSZ(validBytes, int(clparams.GloasVersion)))
+	mismatched.Message.Payload.BlockHash[0] ^= 0xff
+
+	var response, tail bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, mismatched, digest[:]...))
+	require.NoError(t, response.WriteByte(0))
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&tail, valid, digest[:]...))
+	response.Write(tail.Bytes()[:tail.Len()-4])
+	validate := NewEnvelopeBlockValidator(cfg, blockLookup(blocks))
+
+	for _, tc := range []struct {
+		name    string
+		request func(*rpc.BeaconRpcP2P, func(string)) error
+	}{
+		{"by root", func(c *rpc.BeaconRpcP2P, ban func(string)) error {
+			return requestEnvelopesByRoot(t.Context(), c, [][32]byte{root, nextRoot}, requested, map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{}, validate, ban)
+		}},
+		{"by range", func(c *rpc.BeaconRpcP2P, ban func(string)) error {
+			requestEnvelopesByRangeWithValidator(t.Context(), c, blocks, requested, map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{}, validate, ban)
+			return nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := rpc.NewBeaconRpcP2P(t.Context(), &envelopeResponseSentinel{response: response.Bytes()}, cfg, clock)
+			var banned []string
+
+			err := tc.request(client, func(pid string) { banned = append(banned, pid) })
+
+			if tc.name == "by root" {
+				require.ErrorIs(t, err, rpc.ErrIncompleteResponse)
+			}
+			require.Equal(t, []string{"mixed-response-peer"}, banned)
+		})
+	}
+}
+
 func TestAcceptEnvelopeResponsesRejectsInvalidCandidateBeforeProgress(t *testing.T) {
 	root := common.Hash{1}
 	invalid := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}

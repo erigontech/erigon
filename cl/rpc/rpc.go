@@ -497,10 +497,6 @@ func (t *eofTracker) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func isEOF(err error) bool {
-	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
-}
-
 func invalidResponseReadError(msg string, err error, truncated bool) error {
 	if truncated {
 		return fmt.Errorf("%w: %w: %s: %w", ErrInvalidResponse, ErrIncompleteResponse, msg, err)
@@ -533,7 +529,7 @@ func (b *BeaconRpcP2P) parseResponseData(ctx context.Context, message *sentinelp
 			if err == io.EOF && !expectChunk {
 				break
 			}
-			return responsePacket, message.Peer.Pid, invalidResponseReadError("incomplete response fork digest", err, isEOF(err))
+			return responsePacket, message.Peer.Pid, invalidResponseReadError("incomplete response fork digest", err, true)
 		}
 		if uint64(len(responsePacket)) >= maxChunks {
 			b.banPeer(ctx, message.Peer.Pid)
@@ -542,7 +538,7 @@ func (b *BeaconRpcP2P) parseResponseData(ctx context.Context, message *sentinelp
 		// Read varint for length of message.
 		encodedLn, err := ssz_snappy.ReadUvarint(r)
 		if err != nil {
-			return responsePacket, message.Peer.Pid, invalidResponseReadError("unable to read varint from message prefix", err, isEOF(err))
+			return responsePacket, message.Peer.Pid, invalidResponseReadError("unable to read varint from message prefix", err, errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF))
 		}
 		if encodedLn > min(uint64(itemBytes), clparams.MaxPayloadSize) {
 			b.banPeer(ctx, message.Peer.Pid)
