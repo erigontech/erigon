@@ -53,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove/provepb"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -236,6 +237,11 @@ func (c *Client) acquire(ctx context.Context) error {
 
 func (c *Client) release() { <-c.lock }
 
+// failed counts a window the prover did not attest.
+func (c *Client) failed() {
+	metrics.GetOrCreateCounter(fmt.Sprintf(`eez_prover_failures_total{attester=%q}`, c.attester)).Inc()
+}
+
 func (c *Client) log() log.Logger {
 	l := c.Logger
 	if l == nil {
@@ -294,15 +300,19 @@ func (c *Client) attempt(ctx context.Context, w *Window, start time.Time) ([]byt
 	proof, sent, err := c.proveOnSession(ctx, w, settlement, start)
 	c.release()
 	if err != nil {
+		c.failed()
 		return nil, err
 	}
 	got, err := attest(proof.Proof, proof.PublicInputsHash, c.attester)
 	if err != nil {
+		c.failed()
 		return nil, err
 	}
 	if got != want {
+		c.failed()
 		return nil, fmt.Errorf("%w: signed %x, the batch's public inputs hash is %x", ErrAttestation, got, want)
 	}
+	metrics.GetOrCreateHistogram(fmt.Sprintf(`eez_prover_attest_seconds{attester=%q}`, c.attester)).ObserveDuration(began)
 	c.log().Info("[eez] prover attested the window", "event", "eez.prover_client.attested", "from", w.From, "to", w.To, "sent", sent, "elapsed", time.Since(began))
 	return proof.Proof, nil
 }
