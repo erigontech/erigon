@@ -131,13 +131,12 @@ func TestBlsToExecutionChangeProcessMessage(t *testing.T) {
 		wantInPool    bool
 	}{
 		{
-			name: "gossip signature already exists in pool",
+			name: "gossip validator is already seen",
 			prepare: func(t *testing.T, testCtx *blsToExecutionChangeTestContext, _ *state.CachingBeaconState, msg *SignedBLSToExecutionChangeForGossip) {
 				msg.ImmediateVerification = false
-				testCtx.operationsPool.BLSToExecutionChangesPool.Insert(msg.SignedBLSToExecutionChange.Signature, msg.SignedBLSToExecutionChange)
+				testCtx.service.(*blsToExecutionChangeService).seen.claim(validatorIndex)
 			},
-			wantErr:    ErrIgnore,
-			wantInPool: true,
+			wantErr: ErrIgnore,
 		},
 		{
 			name: "immediate verification checks a signature already in pool",
@@ -334,6 +333,23 @@ func TestBlsToExecutionChangeIgnoresVerifiedChangeThePoolSkips(t *testing.T) {
 
 	require.ErrorIs(t, testCtx.service.ProcessMessage(context.Background(), nil, msg), ErrIgnore)
 	require.False(t, testCtx.operationsPool.BLSToExecutionChangesPool.Has(msg.SignedBLSToExecutionChange.Signature))
+	require.True(t, testCtx.gomockCtrl.Satisfied())
+}
+
+func TestBlsToExecutionChangeGossipVerifiesSignatureAlreadyInPool(t *testing.T) {
+	const validatorIndex = uint64(1)
+	testCtx, st := setupBLSToExecutionChangeTest(t)
+	msg := newSignedBLSToExecutionChangeForGossip(validatorIndex)
+	msg.ImmediateVerification = false
+	pooled := newSignedBLSToExecutionChangeForGossip(2).SignedBLSToExecutionChange
+	require.True(t, testCtx.operationsPool.BLSToExecutionChangesPool.Insert(pooled.Signature, pooled))
+	st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(int(validatorIndex), matchingWithdrawalCredentials(testCtx.beaconCfg, msg.SignedBLSToExecutionChange.Message.From))
+	syncHeadState(t, testCtx.syncedData, st)
+	testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "ComputeSigningRoot", msg.SignedBLSToExecutionChange.Message, gomock.Any()).Return([32]byte{}, nil).Times(1)
+	testCtx.gomockCtrl.RecordCall(testCtx.mockFuncs, "BlsVerifyMultipleSignatures", gomock.Any(), gomock.Any(), gomock.Any()).Return(false, nil).Times(2)
+
+	require.ErrorIs(t, testCtx.service.ProcessMessage(context.Background(), nil, msg), ErrInvalidBlsSignature)
+	require.True(t, testCtx.operationsPool.BLSToExecutionChangesPool.Has(msg.SignedBLSToExecutionChange.Signature))
 	require.True(t, testCtx.gomockCtrl.Satisfied())
 }
 

@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 
 	"github.com/libp2p/go-libp2p/core/peer"
 
@@ -55,7 +54,6 @@ type blsToExecutionChangeService struct {
 	ethClock               eth_clock.EthereumClock
 	batchSignatureVerifier *BatchSignatureVerifier
 	seen                   seenValidators
-	immediateMu            sync.Mutex
 }
 
 func NewBLSToExecutionChangeService(
@@ -108,10 +106,8 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 	// [IGNORE] The signed_bls_to_execution_change is the first valid signed bls to execution change received
 	// for the validator with index signed_bls_to_execution_change.message.validator_index.
 	change := msg.SignedBLSToExecutionChange.Message
-	if !msg.ImmediateVerification {
-		if s.seen.contains(change.ValidatorIndex) || s.operationsPool.BLSToExecutionChangesPool.Has(msg.SignedBLSToExecutionChange.Signature) {
-			return ErrIgnore
-		}
+	if !msg.ImmediateVerification && s.seen.contains(change.ValidatorIndex) {
+		return ErrIgnore
 	}
 
 	var wc, genesisValidatorRoot common.Hash
@@ -170,8 +166,6 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 	}
 	store := func() bool { return s.storeVerifiedChange(msg.SignedBLSToExecutionChange, restore) }
 	if msg.ImmediateVerification {
-		s.immediateMu.Lock()
-		defer s.immediateMu.Unlock()
 		return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, store)
 	}
 	aggregateVerificationData.F = func() { store() }
@@ -180,16 +174,14 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 
 func (s *blsToExecutionChangeService) storeVerifiedChange(change *cltypes.SignedBLSToExecutionChange, restore bool) bool {
 	p := s.operationsPool.BLSToExecutionChangesPool
+	insert := p.Insert
 	if restore {
-		if !p.InsertAfterEviction(change.Signature, change) {
-			return false
-		}
-	} else {
-		if !p.Insert(change.Signature, change) {
-			return false
-		}
-		s.seen.remember(change.Message.ValidatorIndex, change.Signature)
+		insert = p.InsertAfterEviction
 	}
+	if !insert(change.Signature, change) {
+		return false
+	}
+	s.seen.remember(change.Message.ValidatorIndex, change.Signature)
 	s.emitters.Operation().SendBlsToExecution(change)
 	return true
 }

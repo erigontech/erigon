@@ -35,7 +35,7 @@ func TestBitset(t *testing.T) {
 	require.Len(t, bits, 3)
 }
 
-func TestSeenValidatorsRememberHighIndexSparsely(t *testing.T) {
+func TestSeenValidatorsRememberHighIndexStoresOneEntry(t *testing.T) {
 	var seen seenValidators
 	var signature common.Bytes96
 	signature[0] = 1

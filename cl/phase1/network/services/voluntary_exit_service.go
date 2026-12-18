@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -47,7 +46,6 @@ type voluntaryExitService struct {
 	ethClock               eth_clock.EthereumClock
 	batchSignatureVerifier *BatchSignatureVerifier
 	seen                   seenValidators
-	immediateMu            sync.Mutex
 	now                    func() time.Time
 }
 
@@ -208,8 +206,6 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 	}
 	store := func() bool { return s.storeVerifiedExit(msg.SignedVoluntaryExit, restore) }
 	if msg.ImmediateVerification {
-		s.immediateMu.Lock()
-		defer s.immediateMu.Unlock()
 		return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, store)
 	}
 	aggregateVerificationData.F = func() { store() }
@@ -218,16 +214,14 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 
 func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit, restore bool) bool {
 	p := s.operationsPool.VoluntaryExitsPool
+	insert := p.Insert
 	if restore {
-		if !p.InsertAfterEviction(exit.VoluntaryExit.ValidatorIndex, exit) {
-			return false
-		}
-	} else {
-		if !p.Insert(exit.VoluntaryExit.ValidatorIndex, exit) {
-			return false
-		}
-		s.seen.remember(exit.VoluntaryExit.ValidatorIndex, exit.Signature)
+		insert = p.InsertAfterEviction
 	}
+	if !insert(exit.VoluntaryExit.ValidatorIndex, exit) {
+		return false
+	}
+	s.seen.remember(exit.VoluntaryExit.ValidatorIndex, exit.Signature)
 	s.emitters.Operation().SendVoluntaryExit(exit)
 	return true
 }

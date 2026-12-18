@@ -374,10 +374,10 @@ func TestOperationPoolPruneTimeKeepsMonotonicReading(t *testing.T) {
 	pool := NewOperationPool[uint64, *cltypes.SignedBLSToExecutionChange](8, "test")
 	pool.Insert(1, blsChange(1, 0))
 
-	last := pool.lastPruned.Load()
-	require.NotNil(t, last)
+	last := pool.lastPruned
+	require.NotZero(t, last)
 	// Round(0) strips the monotonic reading, without which a wall-clock step back would stop pruning.
-	require.NotEqual(t, last.Round(0), *last)
+	require.NotEqual(t, last.Round(0), last)
 }
 
 func TestOperationPoolConcurrentInsertOfOneKeyStoresOnce(t *testing.T) {

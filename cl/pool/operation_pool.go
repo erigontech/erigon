@@ -18,7 +18,6 @@ package pool
 
 import (
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
@@ -28,8 +27,8 @@ const lifeSpan = 30 * time.Minute
 
 type OperationPool[K comparable, T any] struct {
 	pool         *lru.Cache[K, T] // Map the Signature to the underlying object
-	recentlySeen sync.Map         // map from K to time.Time
-	lastPruned   atomic.Pointer[time.Time]
+	recentlySeen map[K]time.Time
+	lastPruned   time.Time
 	mu           sync.Mutex
 }
 
@@ -40,7 +39,7 @@ func NewOperationPool[K comparable, T any](capacity int, matricName string) *Ope
 	}
 	return &OperationPool[K, T]{
 		pool:         pool,
-		recentlySeen: sync.Map{},
+		recentlySeen: make(map[K]time.Time),
 	}
 }
 
@@ -52,25 +51,19 @@ func (o *OperationPool[K, T]) Insert(k K, operation T) (stored bool) {
 }
 
 func (o *OperationPool[K, T]) insert(k K, operation T) (stored bool) {
-	// LoadOrStore boxes the key and the value even when the key is present; Load does not.
-	if _, ok := o.recentlySeen.Load(k); ok {
+	if _, ok := o.recentlySeen[k]; ok {
 		return false
 	}
 	now := time.Now()
-	if _, loaded := o.recentlySeen.LoadOrStore(k, now); loaded {
-		return false
-	}
+	o.recentlySeen[k] = now
 	o.pool.Add(k, operation)
-	if last := o.lastPruned.Load(); last == nil || now.Sub(*last) > lifeSpan {
-		pruned := now // a copy, so only a due prune allocates: &now would move now to the heap on every insert
-		if o.lastPruned.CompareAndSwap(last, &pruned) {
-			o.recentlySeen.Range(func(k, v any) bool {
-				if now.Sub(v.(time.Time)) > lifeSpan {
-					o.recentlySeen.Delete(k)
-				}
-				return true
-			})
+	if o.lastPruned.IsZero() || now.Sub(o.lastPruned) > lifeSpan {
+		for seenKey, seenAt := range o.recentlySeen {
+			if now.Sub(seenAt) > lifeSpan {
+				delete(o.recentlySeen, seenKey)
+			}
 		}
+		o.lastPruned = now
 	}
 	return true
 }
@@ -81,7 +74,7 @@ func (o *OperationPool[K, T]) InsertAfterEviction(k K, operation T) bool {
 	if o.pool.Contains(k) {
 		return false
 	}
-	o.recentlySeen.Delete(k)
+	delete(o.recentlySeen, k)
 	return o.insert(k, operation)
 }
 
