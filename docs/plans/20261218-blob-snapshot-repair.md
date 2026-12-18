@@ -27,7 +27,7 @@ Facts behind the design (research `caplin-epic-delivery.org` F29, F30): after th
 
 - **capcli, not `erigon snapshots`.** The blob fill and dump tools live in capcli; this command composes them. Rejected: a new `erigon snapshots` subcommand, which would need the Caplin database and endpoint wiring a second time.
 - **Stopped node only.** The command takes the datadir flock with `TryFlock` and fails with the existing "stop the node" message when it is held.
-- **Whole frozen segments only.** `--from-slot` and `--to-slot` are multiples of the blob segment size (`snaptype.CaplinMergeLimit`), with `from < to`, and the range is below the frozen blob frontier. Unfrozen ranges keep their path: `blob-archive-store-fill` and the antiquary.
+- **Whole frozen segments only.** The range is `[FromSlot, ToSlot)`. Both bounds are multiples of the blob segment size (`snaptype.CaplinMergeLimit`), `FromSlot < ToSlot`, and `ToSlot <= FrozenBlobs()`: `FrozenBlobs` is an exclusive end, so the newest frozen segment can be repaired. Unfrozen ranges keep their path: `blob-archive-store-fill` and the antiquary.
 - **Per-segment replacement with rollback.** For each segment: set the original `.seg`, `.idx` and their `.torrent` files aside under `<datadir>/blob-repair/`, fill the blob store for the segment's slots from the endpoints, dump the segment, run the integrity check on it. Any failure restores the originals byte for byte and removes the new files. On success the set-aside originals are deleted. Segments repaired before a failing one stay repaired. A rerun converges. Rejected: a directory exchange or a transaction journal; each file name is always either the original or a checked rebuild.
 - **Hot store rows are temporary.** The rows the fill writes for a repaired range are removed after its dump: the node never reads below the frontier.
 - **The local lock follows the repair.** When `preverified.toml` pins a repaired `.seg` or `.idx`, its entry is rewritten to the new torrent infohash; every other entry stays as it was. Without this, `dump-blobs-snapshots` refuses the range again and `snapshots reset` would delete the repaired file as foreign. Rejected: deleting the entries (the same reset problem) and leaving them stale.
@@ -59,7 +59,7 @@ Tests call `Run` on a datadir built by the test, with fake endpoints in the shap
 Promises:
 
 1. With the datadir flock held by another holder, `Run` returns an error that says to stop the node, and no file under the datadir changes.
-2. A range that is not whole blob segments, is empty or reversed, or reaches the frozen blob frontier is refused before any file changes; the error names the bound.
+2. A range that is not whole blob segments, is empty or reversed, or ends past the frozen blob frontier (`ToSlot > FrozenBlobs()`) is refused before any file changes; the error names the bound. `ToSlot == FrozenBlobs()` is accepted.
 3. No `--endpoint`, or an endpoint that is not an http or https URL, is refused before any file changes.
 4. A frozen segment with a damaged word (one slot's sidecars missing or altered) and an endpoint that serves the canonical sidecars: after `Run` returns nil, the segment's words equal the canonical sidecars for every slot, its `.idx` exists and opens, and `CaplinBlobSidecars` passes on it.
 5. When an endpoint cannot serve a slot of the segment, `Run` returns an error naming the slot, and the segment's `.seg`, `.idx` and `.torrent` files are byte-identical to the originals.
