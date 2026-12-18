@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -268,16 +269,42 @@ func TestParallelBalanceDeltaRerunReadsNoDeferredCredits(t *testing.T) {
 func TestParallelBalanceDeltaFinalizeKeepsStorageAfterSpeculativeDestruct(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 	coinbase := senderIsCoinbaseKey.address
+	sender := accounts.InternAddress(common.HexToAddress("0x01"))
 	slot := accounts.InternKey(common.HexToHash("0x01"))
 	account := accounts.NewAccount()
 	account.Balance.SetUint64(100)
 	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+
+	be := newDetExecutor(t, 4)
+	be.gasPool = new(protocol.GasPool).AddGas(1_000_000)
+	be.coinbaseFlushedUpTo = 2
+	base := newMapStateReader()
+	base.accounts[addr] = &account
+	base.accounts[coinbase] = &account
+	base.code[addr] = []byte{0x00}
+	ts := state.NewWithVersionMap(base, be.blockState.VersionMap)
+	defer ts.Close()
+	ts.WithTxContext(1, 3)
+	ts.EnableDeferredCredits(sender, coinbase)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	_, err := ts.ResolveCode(addr, true)
+	require.NoError(t, err)
+	require.NoError(t, ts.SetState(addr, slot, *uint256.NewInt(9)))
+
+	predecessor := &state.WriteSet{}
+	predecessor.SetEmptyRemoval(addr, state.Version{TxIndex: 1})
+	be.blockState.FlushWrites(predecessor, false)
+	writes, err := ts.FinalizedWrites(&chain.Rules{IsSpuriousDragon: true, IsBerlin: true, IsLondon: true})
+	require.NoError(t, err)
+	credits := ts.DeferredCredits()
+	be.blockState.VersionMap.DropWrite(addr, state.SelfDestructPath, accounts.NilKey, state.Version{TxIndex: 1})
+	be.blockState.VersionMap.DropWrite(addr, state.BalancePath, accounts.NilKey, state.Version{TxIndex: 1})
+
 	tx := signSelfSendTx(t, 0, 0, 1, 21_000, chain.TestChainBerlinConfig, 0)
 	txs := make(types.Transactions, 4)
 	txs[3] = tx
 	header := &types.Header{Number: *uint256.NewInt(1), Coinbase: coinbase.Value(), GasLimit: 1_000_000}
 	result := (&testFinalizeScenario{
-		accts:    map[accounts.Address]*accounts.Account{addr: &account, coinbase: &account},
 		coinbase: coinbase,
 		config:   chain.TestChainBerlinConfig,
 		header:   header,
@@ -285,16 +312,8 @@ func TestParallelBalanceDeltaFinalizeKeepsStorageAfterSpeculativeDestruct(t *tes
 	}).buildExecResult()
 	result.TxTask.TxIndex = 3
 	result.TxTask.TxNum = 4
-	result.TxOut = &state.WriteSet{}
-	result.TxOut.SetStorage(addr, slot, &state.VersionedWrite[uint256.Int]{
-		WriteHeader: state.WriteHeader{Address: addr, Path: state.StoragePath, Key: slot, Version: result.TxTask.Version()},
-		Val:         *uint256.NewInt(9),
-	})
-	result.DeferredCredits = map[accounts.Address]uint256.Int{addr: *uint256.NewInt(7)}
-
-	be := newDetExecutor(t, 4)
-	be.gasPool = new(protocol.GasPool).AddGas(1_000_000)
-	be.coinbaseFlushedUpTo = 2
+	result.TxOut = writes
+	result.DeferredCredits = credits
 	be.tasks[3] = result.TxTask
 	be.finalizedResults[2] = &execResult{TxResult: &exec.TxResult{Receipt: &types.Receipt{}}}
 	be.finalizedResults[3] = result
@@ -304,15 +323,6 @@ func TestParallelBalanceDeltaFinalizeKeepsStorageAfterSpeculativeDestruct(t *tes
 		markValidated(be, i)
 	}
 
-	predecessor := &state.WriteSet{}
-	predecessor.SetEmptyRemoval(addr, state.Version{TxIndex: 1})
-	be.blockState.FlushWrites(predecessor, false)
-	be.blockState.VersionMap.DropWrite(addr, state.SelfDestructPath, accounts.NilKey, state.Version{TxIndex: 1})
-	be.blockState.VersionMap.DropWrite(addr, state.BalancePath, accounts.NilKey, state.Version{TxIndex: 1})
-
-	base := newMapStateReader()
-	base.accounts[addr] = &account
-	base.accounts[coinbase] = &account
 	var stateReader state.StateReader = base
 	blockResult, err := be.advanceCoinbaseAndFinalize(&parallelExecutor{}, nil, &stateReader)
 	require.NoError(t, err)

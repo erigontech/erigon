@@ -429,7 +429,7 @@ func hubCreditCode() []byte {
 }
 
 func hubBalanceLoggerCode() []byte {
-	return program.New().Push(parallelHub).Op(vm.BALANCE, vm.DUP1).Push(0).Op(vm.SSTORE).Push(0).Op(vm.MLOAD).Push(32).Push(0).Op(vm.LOG0).Bytes()
+	return program.New().Push(parallelHub).Op(vm.BALANCE, vm.DUP1).Push(0).Op(vm.SSTORE).Push(0).Op(vm.MSTORE).Push(32).Push(0).Op(vm.LOG0).Bytes()
 }
 
 func addParallelSenders(t *testing.T, alloc types.GenesisAlloc, n int, routerCode func(i int) []byte) ([]*ecdsa.PrivateKey, []common.Address) {
