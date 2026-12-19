@@ -107,6 +107,7 @@ type Window struct {
 // Client asks a prover for the attestation of a window, on a session it
 // keeps across proofs while the prover retains it.
 type Client struct {
+	// conn is nil for a prover in this process.
 	conn     *grpc.ClientConn
 	prover   provepb.ProverClient
 	attester common.Address
@@ -154,8 +155,14 @@ func Dial(rawURL string, attester common.Address, vkey common.Hash, config *tls.
 	if err != nil {
 		return nil, fmt.Errorf("prover %s: %w", target, err)
 	}
+	c := newClient(provepb.NewProverClient(conn), attester, vkey)
+	c.conn = conn
+	return c, nil
+}
+
+func newClient(prover provepb.ProverClient, attester common.Address, vkey common.Hash) *Client {
 	life, stop := context.WithCancel(context.Background())
-	return &Client{conn: conn, prover: provepb.NewProverClient(conn), attester: attester, vkey: vkey, life: life, stop: stop, lock: make(chan struct{}, 1)}, nil
+	return &Client{prover: prover, attester: attester, vkey: vkey, life: life, stop: stop, lock: make(chan struct{}, 1)}
 }
 
 // ClientTLS returns the configuration of a connection to a prover whose
@@ -212,6 +219,9 @@ func (c *Client) Close() error {
 		c.release()
 	}
 	c.stop()
+	if c.conn == nil {
+		return nil
+	}
 	return c.conn.Close()
 }
 

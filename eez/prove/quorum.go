@@ -49,6 +49,8 @@ var ErrQuorumUnreachable = errors.New("attesters cannot reach the manager's thre
 type Member struct {
 	ProofSystem, Attester common.Address
 	Client                *Client
+	// Own marks the attester of the node that composes the batches.
+	Own bool
 	// prevalidating is set while a block is sent to the member ahead of
 	// its proof.
 	prevalidating atomic.Bool
@@ -73,6 +75,9 @@ type Quorum struct {
 	Grace    time.Duration
 	// Logger, when set, takes the members left out of a batch.
 	Logger log.Logger
+	// ownSuffices is whether the node's own members met the last threshold
+	// read.
+	ownSuffices atomic.Bool
 }
 
 // ProveBy returns the attestations of w's batch by the members the manager
@@ -111,6 +116,7 @@ func (q *Quorum) ProveBy(ctx context.Context, w *Window, start time.Time, per ti
 	if uint64(len(usable)) < threshold {
 		return nil, fmt.Errorf("%w: %d usable of %d, threshold %d", ErrQuorumUnreachable, len(usable), len(q.Members), threshold)
 	}
+	q.warnOwn(usable, threshold)
 	type answer struct {
 		m     *Member
 		proof []byte
@@ -213,7 +219,6 @@ func (e *QuorumError) Error() string {
 	return msg
 }
 
-// skipped logs m, left out of a batch for reason.
 // Prevalidate offers block number to each member's session ahead of its
 // proof, one block in flight per member at most: a member still busy with
 // an earlier one skips it, and its proof backfills it. load reads the
@@ -255,6 +260,24 @@ func (q *Quorum) Prevalidate(ctx context.Context, rollupID, number uint64, load 
 	wg.Wait()
 }
 
+// warnOwn warns, once while it holds, that the node's own members among
+// usable meet threshold: no other attester then checks what the node settles.
+func (q *Quorum) warnOwn(usable []*Member, threshold uint64) {
+	var own uint64
+	for _, m := range usable {
+		if m.Own {
+			own++
+		}
+	}
+	suffices := own >= threshold
+	if q.ownSuffices.Swap(suffices) || !suffices || q.Logger == nil {
+		return
+	}
+	q.Logger.Warn("[eez] this node's own attester meets the rollup manager's threshold alone: no independent attester has to check its batches",
+		"event", "eez.composer.attestation.own_quorum", "threshold", threshold)
+}
+
+// skipped logs m, left out of a batch for reason.
 func (q *Quorum) skipped(m *Member, reason string, kv ...any) {
 	if q.Logger == nil {
 		return

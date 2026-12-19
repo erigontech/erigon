@@ -20,6 +20,10 @@
 # T-CMP-9 with ALL_IN_ONE=1: the single process also runs the L1 it settles
 # on, joining the enclave's as an execution and consensus peer, and reads it,
 # takes the fronts' transactions and forwards their requests in process.
+# T-ATT-7: it also attests for the second proof system itself, without eez
+# attester. The outage is then the reference signer's, and lowering the
+# manager's threshold to 1 ends it: the node settles under its own proof alone
+# and warns of it, until the threshold is back at 2.
 #
 #   ROLLUP0           eez-rollup0 checkout, for its devnet args
 #   ERIGON, EEZ       erigon and eez binaries under test
@@ -31,7 +35,8 @@
 #   COMPOSER_SEQUENCER_SPLIT
 #                     1 runs two composer processes beside the sequencer,
 #                     over compose.v1
-#   ALL_IN_ONE        1 runs the L1 in the sequencer's process
+#   ALL_IN_ONE        1 runs the L1 and the second proof system's attester in
+#                     the sequencer's process
 #
 # Requires kurtosis, docker, cast, jq, curl and openssl, and the images
 # eez-deploy:ci, eez-proof-signer:ci and eez-node:ci.
@@ -120,8 +125,10 @@ ATTESTER_PID=
 COMPOSER_PID=
 COMPOSER2_PID=
 NODE_PID=
+SIGNER_CONTAINER=
 cleanup() {
 	local pid
+	[ -z "$SIGNER_CONTAINER" ] || docker unpause "$SIGNER_CONTAINER" > /dev/null 2>&1 || true
 	for pid in $NODE_PID $COMPOSER_PID $COMPOSER2_PID $ERIGON_PID $ATTESTER_PID; do
 		kill -CONT "$pid" 2> /dev/null || true
 		kill "$pid" 2> /dev/null || true
@@ -201,23 +208,30 @@ log "manager $manager, threshold 2: $ps1 by $att1, $ps2 by $att2"
 
 printf '%s' "${attester_key#0x}" > "$OUT/attester.key"
 chmod 600 "$OUT/attester.key"
-"$EEZ" attester --listen "$ATTESTER" --chain "$OUT/deployments/l2-genesis.json" \
-	--eez.l1.rpc "$L1" --eez.l1.chainid "$l1_chain" --eez.registry "$registry" --eez.rollupid "$rollup_id" \
-	--eez.l1.blocktime "${l1_ms}ms" --eez.l2.blocktime "${l2_ms}ms" \
-	--proofsystem "$ps2" --vkey "$vkey2" --keyfile "$OUT/attester.key" --attester.address "$att2" \
-	> "$OUT/attester.log" 2>&1 &
-ATTESTER_PID=$!
-attester_up() {
-	kill -0 "$ATTESTER_PID" 2> /dev/null || { tail -20 "$OUT/attester.log"; fail "eez attester exited"; }
-	grep -q 'event=eez.proof_signer.listening' "$OUT/attester.log"
-}
-until_true 30 attester_up || fail "eez attester does not listen"
+if [ "$ALL_IN_ONE" = 1 ]; then
+	attester_name="erigon's own attester" attester_log=$OUT/erigon.log
+	attesting=(--eez.attesters "$SIGNER=$att1=$ps1,local=$att2=$ps2" --eez.attester.keyfile "$OUT/attester.key" --eez.attester.vkey "$vkey2")
+else
+	attester_name="eez attester" attester_log=$OUT/attester.log
+	attesting=(--eez.attesters "$SIGNER=$att1=$ps1,http://$ATTESTER=$att2=$ps2")
+	"$EEZ" attester --listen "$ATTESTER" --chain "$OUT/deployments/l2-genesis.json" \
+		--eez.l1.rpc "$L1" --eez.l1.chainid "$l1_chain" --eez.registry "$registry" --eez.rollupid "$rollup_id" \
+		--eez.l1.blocktime "${l1_ms}ms" --eez.l2.blocktime "${l2_ms}ms" \
+		--proofsystem "$ps2" --vkey "$vkey2" --keyfile "$OUT/attester.key" --attester.address "$att2" \
+		> "$attester_log" 2>&1 &
+	ATTESTER_PID=$!
+	attester_up() {
+		kill -0 "$ATTESTER_PID" 2> /dev/null || { tail -20 "$attester_log"; fail "eez attester exited"; }
+		grep -q 'event=eez.proof_signer.listening' "$attester_log"
+	}
+	until_true 30 attester_up || fail "eez attester does not listen"
+fi
 
 # The windows each attester signed since it started.
 signed_reference() {
 	kurtosis service logs -a "$ENCLAVE" eez-proof-signer 2> /dev/null | grep -c 'eez.proof_signer.window_signed' || true
 }
-signed_erigon() { grep -c 'event=eez.proof_signer.window_signed' "$OUT/attester.log" || true; }
+signed_erigon() { grep -c 'event=eez.proof_signer.window_signed' "$attester_log" || true; }
 reference_before=$(signed_reference)
 
 log "erigon init: registry $registry from L1 block $deploy_block, rollup $rollup_id"
@@ -292,7 +306,7 @@ start_erigon() {
 	start_node erigon "$ERIGON_RPC" --datadir "$DATADIR" "${l1_side[@]}" "${PORTS[@]}" \
 		--eez.sequencer --eez.proof.time="${proof_ms}ms" --eez.submission.slack="${slack_ms}ms" \
 		--eez.composer --eez.poster.keyfile "$OUT/poster.key" --eez.l1.builder "$BUILDER" \
-		--eez.attesters "$SIGNER=$att1=$ps1,http://$ATTESTER=$att2=$ps2" "${composing[@]}"
+		"${attesting[@]}" "${composing[@]}"
 	ERIGON_PID=$NODE_PID
 }
 
@@ -313,6 +327,11 @@ relay_has_duties() { curl -sf --max-time 10 "$RELAY/relay/v1/builder/validators"
 log "waiting for the relay's proposer duties"
 until_true 1800 relay_has_duties || fail "the relay has no proposer duties"
 
+if [ "$ALL_IN_ONE" = 1 ]; then
+	# The poster's nonces are erigon's from here on.
+	cast send --rpc-url "$L1" --private-key "$poster_key" "$manager" 'transferOwnership(address)' "$(cast wallet address --private-key "$user_key")" > /dev/null \
+		|| fail "the manager's ownership not transferred"
+fi
 start_erigon
 [ "$(block "$ERIGON_RPC" 0x0)" = "$(block "$FOLLOWER" 0x0)" ] || fail "genesis differs from the reference follower's"
 log "erigon up"
@@ -413,21 +432,44 @@ target=$(head_number)
 until_true 300 settled_past "$target" || fail "effects up to $target not settled"
 log "effects settled past $target"
 
-# Stopped, eez attester keeps its port without answering. A batch proven
+# Stopped, an attester keeps its port without answering. A batch proven
 # before the stop may still settle, up to the head at the stop; none past it
 # can.
-log "attester outage: stopping eez attester"
+set_threshold() { cast send --rpc-url "$L1" --private-key "$user_key" "$manager" 'setThreshold(uint256)' "$1" > /dev/null || fail "manager threshold not set to $1"; }
 mark=$(wc -l < "$OUT/erigon.log")
-kill -STOP "$ATTESTER_PID"
+if [ "$ALL_IN_ONE" = 1 ]; then
+	log "attester outage: stopping eez-proof-signer"
+	SIGNER_CONTAINER=eez-proof-signer--$(awk '$2 == "eez-proof-signer" {print $1}' <<< "$services")
+	docker pause "$SIGNER_CONTAINER" > /dev/null || fail "$SIGNER_CONTAINER not paused"
+	down=$ps1
+else
+	log "attester outage: stopping eez attester"
+	kill -STOP "$ATTESTER_PID"
+	down=$ps2
+fi
 stopped_at=$(head_number)
 for _ in $(seq $((2 * l1_s))); do
 	settled=$(settled_number) || fail "L1's commitment is no block Erigon knows"
 	[ "$settled" -le "$stopped_at" ] || fail "L1 settled block $settled, past $stopped_at, with one attester of a threshold-2 manager"
 	sleep 2
 done
-grep -q "quorum of 2 not reached: .*$(lower <<< "${ps2#0x}"):" < <(tail -n +$((mark + 1)) "$OUT/erigon.log") \
-	|| fail "no quorum failure naming $ps2 logged during the outage"
-kill -CONT "$ATTESTER_PID"
+grep -q "quorum of 2 not reached: .*$(lower <<< "${down#0x}"):" < <(tail -n +$((mark + 1)) "$OUT/erigon.log") \
+	|| fail "no quorum failure naming $down logged during the outage"
+if [ "$ALL_IN_ONE" = 1 ]; then
+	own_quorum() { grep -c 'event=eez.composer.attestation.own_quorum' "$OUT/erigon.log" || true; }
+	grep -q 'event=eez.composer.attestation.own_member' "$OUT/erigon.log" || fail "erigon does not warn that it attests its own batches"
+	[ "$(own_quorum)" = 0 ] || fail "erigon's own attester met a threshold of 2 alone"
+	set_threshold 1
+	target=$(head_number)
+	until_true 300 settled_past "$target" || fail "settlement did not resume under erigon's own proof"
+	[ "$(own_quorum)" = 1 ] || fail "erigon warned $(own_quorum) times, not once, that its own attester settles alone"
+	log "settled past $target under a threshold of 1, by erigon's own attester alone"
+	set_threshold 2
+	docker unpause "$SIGNER_CONTAINER" > /dev/null || fail "$SIGNER_CONTAINER not resumed"
+	SIGNER_CONTAINER=
+else
+	kill -CONT "$ATTESTER_PID"
+fi
 target=$(head_number)
 until_true 300 settled_past "$target" || fail "settlement did not resume after the outage"
 log "settlement resumed past $target"
@@ -440,14 +482,14 @@ grep -qx "no difference" "$OUT/diff.txt" || { cat "$OUT/diff.txt"; fail "blocks 
 
 reference=$(($(signed_reference) - reference_before))
 erigon=$(signed_erigon)
-[ "$reference" -gt 0 ] && [ "$erigon" -gt 0 ] || fail "eez-proof-signer signed $reference windows, eez attester $erigon"
-log "eez-proof-signer signed $reference windows, eez attester $erigon"
+[ "$reference" -gt 0 ] && [ "$erigon" -gt 0 ] || fail "eez-proof-signer signed $reference windows, $attester_name $erigon"
+log "eez-proof-signer signed $reference windows, $attester_name $erigon"
 # The composer's session events, at debug, are in the node's log file.
 sessions() { grep -i "attester=$att2" "$DATADIR/logs/erigon.log" | grep -c "event=eez.prover_client.session.$1" || true; }
 begun=$(sessions begun) resumed=$(sessions resumed) fallbacks=$(sessions fallback)
 [ "$begun" = 1 ] && [ "$resumed" -gt 0 ] && [ "$fallbacks" = 0 ] \
-	|| fail "eez attester sessions: $begun begun, $resumed resumed, $fallbacks fallbacks"
-log "eez attester sessions: 1 begun, $resumed resumed, no fallback"
+	|| fail "$attester_name's sessions: $begun begun, $resumed resumed, $fallbacks fallbacks"
+log "$attester_name's sessions: 1 begun, $resumed resumed, no fallback"
 # count prints the lines of log $1.log matching $2.
 count() { grep -cE "$2" "$OUT/$1.log" || true; }
 # built_by checks the blocks the composer named $2 built, logged to $1.log,

@@ -9,7 +9,8 @@ name: EEZ devnet
 # requiring a reference attester and eez attester (eez/tools/devnet/quorum.sh);
 # T-CMP-10 runs the same with the composing in two Erigon composer processes
 # of their own, over compose.v1 (COMPOSER_SEQUENCER_SPLIT=1), T-CMP-9 with the
-# enclave's L1 joined by the composing node itself (ALL_IN_ONE=1).
+# enclave's L1 joined by the composing node itself, which also attests in place
+# of eez attester (T-ATT-7, ALL_IN_ONE=1).
 #
 # eez-ci-gate.yml calls it: on pushes to <prefix>/eez and on request on any
 # branch. main carries no copy, so it takes no trigger of its own.
@@ -176,7 +177,7 @@ jobs:
       fail-fast: false
       matrix:
         # split: the composing in two Erigon composer processes of their own;
-        # all-in-one: in the process that also runs its L1.
+        # all-in-one: in the process that also runs its L1 and an attester.
         composing: [in-process, split, all-in-one]
     steps:
       - name: Check out Erigon

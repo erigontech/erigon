@@ -394,12 +394,20 @@ func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.
 	}()
 	for _, a := range c.Attesters {
 		// The key each attestation is checked under is the manager's, read per batch.
-		client, err := prove.Dial(a.URL, a.Address, common.Hash{}, c.AttestersTLS)
-		if err != nil {
+		var client *prove.Client
+		if a.Own() {
+			service, err := newAttester(ctx, chainConfig, c.OwnAttester, node, logger)
+			if err != nil {
+				return nil, nil, err
+			}
+			client = prove.NewInProcess(service.InProcess(), a.Address, common.Hash{})
+			logger.Warn("[eez] this node attests the batches it composes: its attester replays and checks them, but is not independent of it",
+				"event", "eez.composer.attestation.own_member", "attester", a.Address, "proofSystem", a.ProofSystem)
+		} else if client, err = prove.Dial(a.URL, a.Address, common.Hash{}, c.AttestersTLS); err != nil {
 			return nil, nil, fmt.Errorf("%w: %w", eez.ErrConfig, err)
 		}
 		client.Logger = logger.New("proofSystem", a.ProofSystem)
-		prover.Members = append(prover.Members, &prove.Member{ProofSystem: a.ProofSystem, Attester: a.Address, Client: client})
+		prover.Members = append(prover.Members, &prove.Member{ProofSystem: a.ProofSystem, Attester: a.Address, Client: client, Own: a.Own()})
 		proofSystems = append(proofSystems, a.ProofSystem)
 	}
 	slices.SortFunc(proofSystems, func(x, y common.Address) int { return x.Cmp(y) })
@@ -1041,6 +1049,11 @@ func startFollower(ctx context.Context, n *node.ErigonNode, nodeCfg *nodecfg.Con
 	if composeSrv != nil {
 		// Stops before the settlement, whose blocks its composers answer.
 		n.RegisterLifecycle(composeSrv)
+	}
+	if cfg.Sequencer != nil && cfg.Sequencer.Composer != nil {
+		if c := cfg.Sequencer.Composer; c.OwnAttester != nil && c.OwnAttester.Endpoint != nil {
+			n.RegisterLifecycle(newAttesterServer(ctx, chainConfig, c, side.node, logger))
+		}
 	}
 	if signer != nil {
 		// Stops after the follower, the writer of the heads it signs, and

@@ -824,6 +824,80 @@ func TestComposerFlags(t *testing.T) {
 	}
 }
 
+// TestOwnAttesterFlags: a local entry of --eez.attesters is the attester in
+// this node, which needs its key and its proof system's verification key and
+// can serve other composers, beyond loopback over mutual TLS only. Its flags
+// need that entry, of which there is one at most.
+func TestOwnAttesterFlags(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string) (file string, address string) {
+		key, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		file = filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(file, []byte(hex.EncodeToString(crypto.FromECDSA(key))), 0o600))
+		return file, crypto.PubkeyToAddress(key.PublicKey).Hex()
+	}
+	posterKey, poster := write("poster")
+	attesterKey, attester := write("attester")
+	const proofSystem, vkey = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512", "0x00000000000000000000000000000000000000000000000000000000000000ab"
+	base := []string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.sequencer", "--eez.proof.time=5s", "--eez.composer", "--eez.poster.keyfile=" + posterKey}
+	alone := []string{"--eez.attesters=local", "--eez.attester.address=" + attester, "--eez.proofsystem=" + proofSystem}
+	remote := "http://127.0.0.1:50061=0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC=0x0000000000000000000000000000000000000042"
+	beside := []string{"--eez.attesters=" + remote + ", local = " + attester + " = " + proofSystem}
+	keys := []string{"--eez.attester.keyfile=" + attesterKey, "--eez.attester.vkey=" + vkey}
+	for name, c := range map[string]struct{ args, of []string }{"alone": {alone, nil}, "beside a remote one": {beside, []string{"http://127.0.0.1:50061"}}} {
+		cfg, err := parse(t, slices.Concat(base, c.args, keys)...)
+		require.NoError(t, err, name)
+		composer := cfg.Sequencer.Composer
+		own := composer.OwnAttester
+		require.NotNil(t, own, name)
+		require.True(t, own.Own())
+		require.Equal(t, attester, own.Address.Hex())
+		require.Equal(t, proofSystem, own.ProofSystem.Hex())
+		require.Equal(t, vkey, own.VKey.Hex())
+		require.Equal(t, attester, crypto.PubkeyToAddress(own.Key.PublicKey).Hex())
+		require.Nil(t, own.Endpoint)
+		require.Len(t, composer.Attesters, len(c.of)+1)
+		require.Equal(t, own.Attester, composer.Attesters[len(c.of)])
+		for i, url := range c.of {
+			require.Equal(t, url, composer.Attesters[i].URL)
+			require.False(t, composer.Attesters[i].Own())
+		}
+	}
+	cfg, err := parse(t, slices.Concat(base, alone, keys, []string{"--eez.attester.listen=127.0.0.1:50061"})...)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Sequencer.Composer.OwnAttester.Endpoint)
+	cfg, err = parse(t, slices.Concat(base, []string{"--eez.attesters=" + remote})...)
+	require.NoError(t, err)
+	require.Nil(t, cfg.Sequencer.Composer.OwnAttester)
+
+	for name, c := range map[string]struct {
+		args []string
+		want string
+	}{
+		"no key":                  {slices.Concat(base, alone, keys[1:]), "requires --eez.attester.keyfile"},
+		"no verification key":     {slices.Concat(base, alone, keys[:1]), "requires --eez.attester.vkey"},
+		"no local entry":          {slices.Concat(base, []string{"--eez.attesters=" + remote}, keys), "--eez.attester.keyfile without a local attester"},
+		"listener without entry":  {slices.Concat(base, []string{"--eez.attesters=" + remote, "--eez.attester.listen=127.0.0.1:0"}), "--eez.attester.listen without a local attester"},
+		"no composer":             {slices.Concat(base[:4], keys), "--eez.attester.keyfile requires --eez.composer"},
+		"two local entries":       {slices.Concat(base, []string{beside[0] + ",local=" + attester + "=0x0000000000000000000000000000000000000043"}, keys), "more than one attester in this node"},
+		"missing key file":        {slices.Concat(base, alone, keys[1:], []string{"--eez.attester.keyfile=" + attesterKey + ".none"}), "--eez.attester.keyfile"},
+		"another attester's key":  {slices.Concat(base, []string{alone[0], "--eez.attester.address=0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC", alone[2]}, keys), "not of the attester"},
+		"the poster's key":        {slices.Concat(base, []string{alone[0], "--eez.attester.address=" + poster, alone[2], "--eez.attester.keyfile=" + posterKey}, keys[1:]), "separate authorities"},
+		"short verification key":  {slices.Concat(base, alone, keys[:1], []string{"--eez.attester.vkey=0xab"}), "--eez.attester.vkey is not 32 bytes hex"},
+		"bare verification key":   {slices.Concat(base, alone, keys[:1], []string{"--eez.attester.vkey=" + vkey[2:]}), "--eez.attester.vkey is not 32 bytes hex"},
+		"bad listen address":      {slices.Concat(base, alone, keys, []string{"--eez.attester.listen=50061"}), "--eez.attester.listen"},
+		"plaintext past loopback": {slices.Concat(base, alone, keys, []string{"--eez.attester.listen=0.0.0.0:50061"}), "not a loopback address"},
+		"partial TLS":             {slices.Concat(base, alone, keys, []string{"--eez.attester.listen=0.0.0.0:50061", "--eez.attester.tls.cert=" + posterKey}), "--eez.attester.tls.cacert and --eez.attester.tls.key not set"},
+		"TLS without a listener":  {slices.Concat(base, alone, keys, []string{"--eez.attester.tls.cacert=a", "--eez.attester.tls.cert=b", "--eez.attester.tls.key=c"}), "requires --eez.attester.listen"},
+		"unreadable certificates": {slices.Concat(base, alone, keys, []string{"--eez.attester.listen=0.0.0.0:50061", "--eez.attester.tls.cacert=a", "--eez.attester.tls.cert=b", "--eez.attester.tls.key=c"}), "TLS"},
+	} {
+		_, err := parse(t, c.args...)
+		require.ErrorIs(t, err, ErrConfig, name)
+		require.ErrorContains(t, err, c.want, name)
+	}
+}
+
 // TestComposerProcessFlags: --eez.composer.sequencer makes the node a
 // composer process of that sequencer, following the heads of
 // --eez.sequencer.address; it takes the fronts and the sequencer's

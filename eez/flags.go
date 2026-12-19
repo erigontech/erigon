@@ -36,6 +36,9 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/l1"
@@ -176,7 +179,7 @@ var (
 	}
 	AttestersFlag = cli.StringFlag{
 		Name:  "eez.attesters",
-		Usage: "Provers attesting the batches: one http(s)://host:port with --eez.attester.address and --eez.proofsystem, or up to 16 comma-separated url=attester=proofsystem",
+		Usage: "Provers attesting the batches: one http(s)://host:port with --eez.attester.address and --eez.proofsystem, or up to 16 comma-separated url=attester=proofsystem; local in place of a URL is the attester in this node (--eez.attester.keyfile)",
 	}
 	AttestersCACertFlag = cli.StringFlag{
 		Name:  "eez.attesters.tls.cacert",
@@ -193,6 +196,30 @@ var (
 	AttesterAddressFlag = cli.StringFlag{
 		Name:  "eez.attester.address",
 		Usage: "Address whose signature attests the batches",
+	}
+	AttesterKeyFileFlag = cli.StringFlag{
+		Name:  "eez.attester.keyfile",
+		Usage: "File holding the private key of the attester in this node, 64 hex characters, accessible to its owner only. It replays and checks the batches, but is not independent of the node that composes them",
+	}
+	AttesterVKeyFlag = cli.StringFlag{
+		Name:  "eez.attester.vkey",
+		Usage: "Verification key, in the rollup manager, of the proof system the attester in this node attests for, 32 bytes hex",
+	}
+	AttesterListenFlag = cli.StringFlag{
+		Name:  "eez.attester.listen",
+		Usage: "host:port where the attester in this node also serves other composers; beyond loopback it requires the --eez.attester.tls flags",
+	}
+	AttesterTLSCACertFlag = cli.StringFlag{
+		Name:  "eez.attester.tls.cacert",
+		Usage: "PEM file of the authorities signing the certificates --eez.attester.listen requires of composers",
+	}
+	AttesterTLSCertFlag = cli.StringFlag{
+		Name:  "eez.attester.tls.cert",
+		Usage: "PEM certificate --eez.attester.listen serves",
+	}
+	AttesterTLSKeyFlag = cli.StringFlag{
+		Name:  "eez.attester.tls.key",
+		Usage: "PEM private key of --eez.attester.tls.cert",
 	}
 	ProofSystemFlag = cli.StringFlag{
 		Name:  "eez.proofsystem",
@@ -318,7 +345,8 @@ var Flags = []cli.Flag{
 	&P2PListenFlag, &P2PPeersFlag, &SequencerAddressFlag,
 	&ChainFlag, &HTTPPortFlag, &HTTPAPIFlag, &PortFlag, &BootnodesFlag, &StaticPeersFlag, &TrustedPeersFlag,
 	&SequencerFlag, &ProofTimeFlag, &SubmissionSlackFlag, &ComposeTimeFlag, &SequencerMaxDepthFlag, &SequencerFeeRecipientFlag, &SequencerKeyFileFlag,
-	&ComposerFlag, &PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag, &L1BuilderFlag, &L1PriorityFeeFlag,
+	&ComposerFlag, &PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag,
+	&AttesterKeyFileFlag, &AttesterVKeyFlag, &AttesterListenFlag, &AttesterTLSCACertFlag, &AttesterTLSCertFlag, &AttesterTLSKeyFlag, &L1BuilderFlag, &L1PriorityFeeFlag,
 	&BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag,
 	&ComposeListenFlag, &ComposeTicketTimeoutFlag, &ComposeTLSCACertFlag, &ComposeTLSCertFlag, &ComposeTLSKeyFlag,
 	&ComposerSequencerFlag, &ComposerSequencerTLSCACertFlag, &ComposerSequencerTLSCertFlag, &ComposerSequencerTLSKeyFlag, &ComposerNameFlag, &ComposerFeeRecipientFlag,
@@ -386,6 +414,8 @@ type ComposerConfig struct {
 	Attesters []Attester
 	// AttestersTLS reaches the https attesters.
 	AttestersTLS *tls.Config
+	// OwnAttester is the one of Attesters in this node, if any.
+	OwnAttester *OwnAttester
 	// Builder takes the bundles; PriorityFee is a posting's tip in wei.
 	Builder     string
 	PriorityFee uint64
@@ -452,6 +482,22 @@ type Attester struct {
 	Address, ProofSystem common.Address
 }
 
+// local is the URL of the attester in this node.
+const local = "local"
+
+// Own reports the attester in this node.
+func (a Attester) Own() bool { return a.URL == local }
+
+// OwnAttester is the configuration of the attester in this node.
+type OwnAttester struct {
+	Attester
+	Key *ecdsa.PrivateKey
+	// VKey is the proof system's verification key in the rollup manager.
+	VKey common.Hash
+	// Endpoint, when set, serves other composers too.
+	Endpoint *attester.Endpoint
+}
+
 // maxAttesters bounds a batch's proof systems.
 const maxAttesters = 16
 
@@ -487,10 +533,14 @@ func attesters(cmd *cli.Command) ([]Attester, error) {
 		for i := range parts {
 			parts[i] = strings.TrimSpace(parts[i])
 		}
-		if _, _, err := prove.Target(parts[0]); err != nil {
-			return nil, fmt.Errorf("%w: --%s: %w", ErrConfig, AttestersFlag.Name, err)
-		}
 		a := Attester{URL: parts[0]}
+		if !a.Own() {
+			if _, _, err := prove.Target(a.URL); err != nil {
+				return nil, fmt.Errorf("%w: --%s: %w", ErrConfig, AttestersFlag.Name, err)
+			}
+		} else if slices.ContainsFunc(out, Attester.Own) {
+			return nil, fmt.Errorf("%w: --%s: more than one attester in this node", ErrConfig, AttestersFlag.Name)
+		}
 		for _, x := range []struct {
 			flag *cli.StringFlag
 			v    string
@@ -511,6 +561,58 @@ func attesters(cmd *cli.Command) ([]Attester, error) {
 		out = append(out, a)
 	}
 	return out, nil
+}
+
+var ownAttesterFlags = []*cli.StringFlag{&AttesterKeyFileFlag, &AttesterVKeyFlag, &AttesterListenFlag, &AttesterTLSCACertFlag, &AttesterTLSCertFlag, &AttesterTLSKeyFlag}
+
+// ownAttester reads the flags of the attester in this node, nil when none of
+// attesters is.
+func ownAttester(cmd *cli.Command, attesters []Attester) (*OwnAttester, error) {
+	i := slices.IndexFunc(attesters, Attester.Own)
+	if i < 0 {
+		for _, f := range ownAttesterFlags {
+			if cmd.IsSet(f.Name) {
+				return nil, fmt.Errorf("%w: --%s without a %s attester in --%s", ErrConfig, f.Name, local, AttestersFlag.Name)
+			}
+		}
+		return nil, nil
+	}
+	for _, f := range ownAttesterFlags[:2] {
+		if !cmd.IsSet(f.Name) {
+			return nil, fmt.Errorf("%w: the %s attester of --%s requires --%s", ErrConfig, local, AttestersFlag.Name, f.Name)
+		}
+	}
+	a := &OwnAttester{Attester: attesters[i]}
+	var err error
+	if a.Key, err = loadKey(cmd.String(AttesterKeyFileFlag.Name)); err != nil {
+		return nil, fmt.Errorf("%w: --%s: %w", ErrConfig, AttesterKeyFileFlag.Name, err)
+	}
+	if address := crypto.PubkeyToAddress(a.Key.PublicKey); address != a.Address {
+		return nil, fmt.Errorf("%w: --%s holds the key of %x, not of the attester %x", ErrConfig, AttesterKeyFileFlag.Name, address, a.Address)
+	}
+	vkey, err := hexutil.Decode(cmd.String(AttesterVKeyFlag.Name))
+	if err != nil || len(vkey) != length.Hash {
+		return nil, fmt.Errorf("%w: --%s is not 32 bytes hex", ErrConfig, AttesterVKeyFlag.Name)
+	}
+	a.VKey = common.BytesToHash(vkey)
+	files, err := tlsFiles(cmd, &AttesterTLSCACertFlag, &AttesterTLSCertFlag, &AttesterTLSKeyFlag)
+	listen := cmd.String(AttesterListenFlag.Name)
+	switch {
+	case err != nil:
+		return nil, err
+	case files != nil && listen == "":
+		return nil, fmt.Errorf("%w: --%s requires --%s", ErrConfig, AttesterTLSCertFlag.Name, AttesterListenFlag.Name)
+	case listen == "":
+		return a, nil
+	}
+	endpoint := attester.EndpointConfig{Listen: listen, Admission: attester.DefaultAdmission}
+	if files != nil {
+		endpoint.CACert, endpoint.Cert, endpoint.Key = files[0], files[1], files[2]
+	}
+	if a.Endpoint, err = attester.NewEndpoint(endpoint); err != nil {
+		return nil, fmt.Errorf("%w: --%s: %w", ErrConfig, AttesterListenFlag.Name, err)
+	}
+	return a, nil
 }
 
 // attestersTLS reads the --eez.attesters.tls flags, which concern an https
@@ -750,7 +852,7 @@ func sequencerConfig(cmd *cli.Command) (*SequencerConfig, error) {
 	return s, nil
 }
 
-var composerFlags = []cli.Flag{&PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag, &L1BuilderFlag, &L1PriorityFeeFlag, &BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag, &ComposeListenFlag, &ComposeTicketTimeoutFlag, &ComposeTLSCACertFlag, &ComposeTLSCertFlag, &ComposeTLSKeyFlag}
+var composerFlags = []cli.Flag{&PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag, &AttesterKeyFileFlag, &AttesterVKeyFlag, &AttesterListenFlag, &AttesterTLSCACertFlag, &AttesterTLSCertFlag, &AttesterTLSKeyFlag, &L1BuilderFlag, &L1PriorityFeeFlag, &BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag, &ComposeListenFlag, &ComposeTicketTimeoutFlag, &ComposeTLSCACertFlag, &ComposeTLSCertFlag, &ComposeTLSKeyFlag}
 
 // composerConfig reads the composer flags, nil without --eez.composer.
 func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
@@ -814,6 +916,9 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 		}
 	}
 	if c.Attesters, err = attesters(cmd); err != nil {
+		return nil, err
+	}
+	if c.OwnAttester, err = ownAttester(cmd, c.Attesters); err != nil {
 		return nil, err
 	}
 	key, err := loadKey(cmd.String(PosterKeyFileFlag.Name))

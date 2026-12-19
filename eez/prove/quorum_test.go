@@ -197,6 +197,41 @@ func TestQuorumThreshold(t *testing.T) {
 	}
 }
 
+// TestQuorumWarnsOfItsOwnThreshold: a threshold the node's own attester
+// meets alone is logged when a registration read first shows it, and again
+// once it has needed another attester in between.
+func TestQuorumWarnsOfItsOwnThreshold(t *testing.T) {
+	own, other := newAttester(t, 0xa, 0, nil), newAttester(t, 0xb, 0, nil)
+	own.member.Own = true
+	records := make(chan *log.Record, 64)
+	logger := log.New()
+	logger.SetHandler(log.ChannelHandler(records))
+	warned := 0
+	q := &Quorum{Members: members(own, other), Grace: time.Second, Logger: logger}
+	for i, c := range []struct {
+		threshold uint64
+		keyed     []*attester
+		want      int
+	}{
+		{2, []*attester{own, other}, 0},
+		{1, []*attester{other}, 0},
+		{1, []*attester{own, other}, 1},
+		{0, []*attester{own}, 1},
+		{2, []*attester{own, other}, 1},
+		{1, []*attester{own}, 2},
+	} {
+		q.Register = registered(c.threshold, c.keyed...)
+		_, err := q.ProveBy(t.Context(), quorumWindow(t, own.ps, other.ps), time.Now().Add(5*time.Second), 0)
+		require.NoError(t, err)
+		for len(records) > 0 {
+			if r := <-records; r.Lvl == log.LvlWarn && slices.Contains(r.Ctx, any("eez.composer.attestation.own_quorum")) {
+				warned++
+			}
+		}
+		require.Equal(t, c.want, warned, "batch %d", i)
+	}
+}
+
 // TestQuorumStopsWithItsContext: a request cancelled mid-quorum ends it at
 // once, waiting for no member, as a cancellation no prover is charged for.
 func TestQuorumStopsWithItsContext(t *testing.T) {

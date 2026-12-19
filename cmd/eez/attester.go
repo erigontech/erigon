@@ -96,7 +96,11 @@ func runAttester(ctx context.Context, cmd *cli.Command) error {
 	if cmd.Bool(utils.MetricsEnabledFlag.Name) {
 		metrics.Setup(net.JoinHostPort(cmd.String(utils.MetricsHTTPFlag.Name), fmt.Sprint(cmd.Uint(utils.MetricsPortFlag.Name))), cfg.Logger)
 	}
-	return endpoint.Serve(ctx, svc)
+	lis, err := endpoint.Listen(ctx)
+	if err != nil {
+		return err
+	}
+	return endpoint.Serve(ctx, svc, lis)
 }
 
 func attesterEndpoint(cmd *cli.Command) attester.EndpointConfig {
