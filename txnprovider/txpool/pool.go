@@ -724,15 +724,32 @@ func (p *TxPool) kickKZGOffenders(ctx context.Context, txns []txnAdmission) {
 // GetRlp returns the wire encoding for hash, or nil if it is unavailable.
 // Callers can keep or modify the returned bytes after tx ends.
 func (p *TxPool) GetRlp(tx kv.Tx, hash []byte) ([]byte, error) {
-	var slot *TxnSlot
-	var raw []byte
 	p.lock.Lock()
-	if mt := p.byHash[string(hash)]; mt != nil {
-		slot = mt.TxnSlot
-		raw = slot.Rlp
-	}
+	slot, raw := p.txnRlpLocked(hash)
 	p.lock.Unlock()
 	return readTxnRlp(tx, hash, slot, raw)
+}
+
+func (p *TxPool) txnRlpLocked(hash []byte) (*TxnSlot, []byte) {
+	if mt := p.byHash[string(hash)]; mt != nil {
+		return mt.TxnSlot, mt.TxnSlot.Rlp
+	}
+	return nil, nil
+}
+
+func (p *TxPool) capturePooledReply(hashes []byte, slots []*TxnSlot, raw [][]byte) int {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	size := 0
+	for i := range slots {
+		hash := hashes[i*length.Hash : (i+1)*length.Hash]
+		slots[i], raw[i] = p.txnRlpLocked(hash)
+		size += len(raw[i])
+		if size >= p2pTxPacketLimit {
+			return i + 1
+		}
+	}
+	return len(slots)
 }
 
 // readTxnRlp returns caller-owned wire bytes. Capture raw with slot under the pool lock

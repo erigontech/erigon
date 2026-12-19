@@ -118,7 +118,7 @@ func newMinedBlockBenchmark(b *testing.B) (*TxPool, *Fetch, *remoteproto.StateCh
 }
 
 func BenchmarkGetPooledTransactions(b *testing.B) {
-	for _, n := range []int{1, 16, 256} {
+	for _, n := range []int{1, 64, 256} {
 		b.Run(fmt.Sprintf("hashes=%d", n), func(b *testing.B) {
 			_, pool, _, _ := newTestPool(b)
 			var hashes []byte

@@ -3223,14 +3223,58 @@ func TestGetPooledTransactionsReply(t *testing.T) {
 	}))
 
 	var missing common.Hash
-	hashes := bytes.Repeat(missing[:], 12)
+	hashes := bytes.Repeat(missing[:], 59)
 	for _, slot := range []*TxnSlot{mem, flushed, mem, disk, mem} {
 		hashes = append(hashes, slot.IDHash[:]...)
 	}
+	want := EncodePooledTransactions66([][]byte{mem.Rlp, flushedBytes, mem.Rlp, disk.Rlp}, 127, nil)
+	for _, source := range []string{"disk", "memory"} {
+		t.Run(source, func(t *testing.T) {
+			if source == "memory" {
+				pool.byHash[string(disk.IDHash[:])] = &metaTxn{TxnSlot: disk}
+			}
+			recorder, request := newPooledReplyRequest(t, pool, hashes)
+			require.NoError(t, db.View(ctx, request))
+			require.NotNil(t, recorder.reply)
+			require.Equal(t, sentryproto.MessageId_POOLED_TRANSACTIONS_66, recorder.reply.Id)
+			require.Equal(t, want, recorder.reply.Data)
+		})
+	}
+}
+
+type pooledReplyReadTx struct {
+	kv.Tx
+	onRead func([]byte)
+}
+
+func (tx pooledReplyReadTx) GetOne(table string, key []byte) ([]byte, error) {
+	tx.onRead(key)
+	return tx.Tx.GetOne(table, key)
+}
+
+func TestGetPooledTransactionsReplyAcrossFlush(t *testing.T) {
+	ctx, pool, db, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	slot := newTestSenderTxnSlot(t, sender, 0)
+	var slots TxnSlots
+	slots.Append(slot, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, slots)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	var missing common.Hash
+	hashes := slices.Concat(missing[:], bytes.Repeat(slot.IDHash[:], 256))
+	want := EncodePooledTransactions66(slices.Repeat([][]byte{slot.Rlp}, 255), 127, nil)
 	recorder, request := newPooledReplyRequest(t, pool, hashes)
-	require.NoError(t, db.View(ctx, request))
-	require.NotNil(t, recorder.reply)
-	require.Equal(t, sentryproto.MessageId_POOLED_TRANSACTIONS_66, recorder.reply.Id)
-	want := [][]byte{mem.Rlp, flushedBytes, mem.Rlp, disk.Rlp}
-	require.Equal(t, EncodePooledTransactions66(want, 127, nil), recorder.reply.Data)
+	tx, err := db.BeginRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NoError(t, request(pooledReplyReadTx{Tx: tx, onRead: func(key []byte) {
+		require.Equal(t, missing[:], key)
+		require.True(t, pool.lock.TryLock())
+		pool.lock.Unlock()
+		_, err := pool.flushNoFsync(ctx)
+		require.NoError(t, err)
+	}}))
+	require.Nil(t, slot.Rlp)
+	require.Equal(t, want, recorder.reply.Data)
 }
