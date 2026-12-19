@@ -356,13 +356,19 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			gapStart := time.Now()
 			gapPruneWait = 0
 			var gapFlushDone, gapCommitDone time.Time
+			var flushCPU time.Duration
+			var flushMajflt int64
 			defer func() {
 				pe.logger.Info("[exec0 gap]", "total", time.Since(gapStart), "pruneWait", gapPruneWait,
-					"toFlushDone", gapFlushDone.Sub(gapStart), "toCommitDone", gapCommitDone.Sub(gapStart))
+					"toFlushDone", gapFlushDone.Sub(gapStart), "toCommitDone", gapCommitDone.Sub(gapStart),
+					"flushThreadCPU", flushCPU, "flushThreadMajflt", flushMajflt)
 			}()
 			commit := func(tx kv.TemporalRwTx) error {
+				cpu0, mf0 := exec0ThreadUsage()
 				return sd.Commit(ctx, tx, func(tx kv.RwTx) (err error) {
 					gapFlushDone = time.Now()
+					cpu1, mf1 := exec0ThreadUsage()
+					flushCPU, flushMajflt = cpu1-cpu0, mf1-mf0
 					collateToTxNum, err = execfinality.ResolveTxNum(ctx, tx, pe.sync.Cfg().MaxReorgDepth, initialCycle, pe.blockReader.TxnumReader())
 					return err
 				}, func(kv.RwTx) error {

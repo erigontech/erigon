@@ -27,12 +27,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	btree2 "github.com/tidwall/btree"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/changeset"
@@ -1093,12 +1095,20 @@ func flushWriterLists(ctx context.Context, tx kv.RwTx, ds *[kv.DomainLen][]*Doma
 		if w == nil {
 			continue
 		}
+		t := time.Now()
 		if err := w.Flush(ctx, tx); err != nil {
 			return err
 		}
+		exec0FlushLog(w.filenameBase, t)
 		w.close()
 	}
 	return nil
+}
+
+func exec0FlushLog(name string, t time.Time) {
+	if d := time.Since(t); d > 50*time.Millisecond {
+		log.Info("[exec0 flush]", "w", name, "d", d)
+	}
 }
 
 func flushDomainWriters(ctx context.Context, tx kv.RwTx, ws []*DomainBufferedWriter, keepHistoryBelowTxNum uint64) error {
@@ -1107,15 +1117,19 @@ func flushDomainWriters(ctx context.Context, tx kv.RwTx, ws []*DomainBufferedWri
 		if w.discard {
 			continue
 		}
+		t := time.Now()
 		if err := w.h.flush(ctx, tx, keep); err != nil {
 			return err
 		}
+		exec0FlushLog(w.name.String()+".hist", t)
 	}
 	for _, w := range ws {
 		if !w.discard {
+			t := time.Now()
 			if err := w.flushValues(ctx, tx); err != nil {
 				return err
 			}
+			exec0FlushLog(w.name.String()+".vals", t)
 		}
 		w.Close()
 	}
