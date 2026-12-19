@@ -487,7 +487,7 @@ func canonicalTransactions(db kv.Getter, txnID uint64, amount uint32, txnHashes 
 			return err
 		}
 		if txnHashes {
-			if err := encodings.Add(v); err != nil {
+			if err := encodings.Add(v, txs[i]); err != nil {
 				return err
 			}
 		}
@@ -920,9 +920,8 @@ func HasBlock(db kv.Getter, hash common.Hash, number uint64) bool {
 	return len(body) > 0
 }
 
-// ReadBlockWithSenders reads a block and its senders. With txnHashes set, every txn gets the hash
-// of its stored encoding, cached so Hash() does not re-encode it (see types.TxnEncodings): for
-// callers that read every txn hash.
+// ReadBlockWithSenders reads a block and its senders. Set txnHashes to precompute the
+// transaction IDs for callers that read them all.
 func ReadBlockWithSenders(db kv.Getter, hash common.Hash, number uint64, txnHashes bool) (*types.Block, []common.Address, error) {
 	block := readBlock(db, hash, number, txnHashes)
 	if block == nil {
@@ -1214,35 +1213,6 @@ func PruneTable(tx kv.RwTx, table string, pruneTo uint64, ctx context.Context, l
 	return nil
 }
 
-func PruneTableDupSort(tx kv.RwTx, table string, logPrefix string, pruneTo uint64, logEvery *time.Ticker, ctx context.Context) error {
-	c, err := tx.RwCursorDupSort(table)
-	if err != nil {
-		return fmt.Errorf("failed to create cursor for pruning %w", err)
-	}
-	defer c.Close()
-
-	for k, _, err := c.First(); k != nil; k, _, err = c.NextNoDup() {
-		if err != nil {
-			return fmt.Errorf("failed to move %s cleanup cursor: %w", table, err)
-		}
-		blockNum := binary.BigEndian.Uint64(k)
-		if blockNum >= pruneTo {
-			break
-		}
-		select {
-		case <-logEvery.C:
-			log.Info(fmt.Sprintf("[%s]", logPrefix), "table", table, "block", blockNum)
-		case <-ctx.Done():
-			return common.ErrStopped
-		default:
-		}
-		if err = tx.Delete(table, k); err != nil {
-			return fmt.Errorf("failed to remove for block %d: %w", blockNum, err)
-		}
-	}
-	return nil
-}
-
 func WriteDBSchemaVersion(tx kv.RwTx) error {
 	var version [12]byte
 	binary.BigEndian.PutUint32(version[:], kv.DBSchemaVersion.Major)
@@ -1450,8 +1420,8 @@ func WriteReceiptCacheV2(tx kv.TemporalPutDel, receipt *types.Receipt, txNum uin
 	return w.Append(tx, receipt, txNum)
 }
 
-// ReadBlockReceiptsCacheV2 reads and decodes the RCacheV2 receipts of blockNum, with their blooms,
-// without the block. A gap returns nil, and a missing tail returns a shorter list.
+// ReadBlockReceiptsCacheV2 reads and decodes the RCacheV2 receipts of blockNum without the block.
+// Their Bloom stays unset: LogsBloom derives it on demand. A gap returns nil, and a missing tail returns a shorter list.
 func ReadBlockReceiptsCacheV2(ctx context.Context, tx kv.TemporalTx, blockNum uint64, txNumReader rawdbv3.TxNumsReader) (res types.Receipts, err error) {
 	minTxNum, err := txNumReader.Min(ctx, tx, blockNum)
 	if err != nil {
@@ -1480,7 +1450,6 @@ func ReadBlockReceiptsCacheV2(ctx context.Context, tx kv.TemporalTx, blockNum ui
 		if int(x.TransactionIndex) != len(res) {
 			return nil, nil
 		}
-		x.Bloom = types.CreateBloom(types.Receipts{x})
 		res = append(res, x)
 	}
 	return res, nil

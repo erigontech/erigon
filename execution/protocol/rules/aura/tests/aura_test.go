@@ -18,6 +18,7 @@ package auratests
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"strings"
 	"testing"
@@ -54,13 +55,30 @@ import (
 // Check that the first block of Gnosis Chain, which doesn't have any transactions,
 // does not change the state root.
 func TestEmptyBlock(t *testing.T) {
-	require := require.New(t)
 	genesis := chainspec.GnosisGenesisBlock()
-	genesisBlock, ibs, err := genesiswrite.GenesisToBlock(genesis)
-	require.NoError(err)
-	defer ibs.Close()
-
 	genesis.Config.TerminalTotalDifficultyPassed = false
+	require.NoError(t, insertFirstBlock(t, genesis))
+}
+
+// A block whose reward contract call fails is rejected as a bad block.
+func TestRewardContractFailureRejectsBlock(t *testing.T) {
+	genesis := chainspec.GnosisGenesisBlock()
+	config, auraConfig := *genesis.Config, *genesis.Config.Aura
+	auraConfig.BlockRewardContractTransition = new(uint64(1))
+	config.Aura, config.TerminalTotalDifficultyPassed = &auraConfig, false
+	genesis.Config = &config
+	genesis.Alloc[*auraConfig.BlockRewardContractAddress] = types.GenesisAccount{Code: common.FromHex("0x60006000fd"), Balance: new(big.Int)}
+	err := insertFirstBlock(t, genesis)
+	require.ErrorContains(t, err, "code: BadBlock")
+	require.ErrorContains(t, err, "block reward contract: execution reverted")
+}
+
+// insertFirstBlock inserts an empty block 1 on top of the genesis.
+func insertFirstBlock(t *testing.T, genesis *types.Genesis) error {
+	require := require.New(t)
+	genesisBlock, ts, err := genesiswrite.GenesisToBlock(genesis)
+	require.NoError(err)
+	defer ts.Close()
 
 	chainConfig := genesis.Config
 	auraDB := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
@@ -91,8 +109,7 @@ func TestEmptyBlock(t *testing.T) {
 	blocks[0] = block
 
 	chain := &blockgen.ChainPack{Headers: headers, Blocks: blocks, Receipts: receipts, TopBlock: block}
-	err = m.InsertChain(chain)
-	require.NoError(err)
+	return m.InsertChain(chain)
 }
 
 func TestAuRaSkipGasLimit(t *testing.T) {
@@ -142,6 +159,16 @@ func TestAuRaSkipGasLimit(t *testing.T) {
 	invalidPreMergeHeader.GasLimit = 12_123456 // a different, wrong gasLimit
 	require.Error(m.Engine.Initialize(chainConfig, &blockgen.FakeChainReader{}, invalidPreMergeHeader, nil, syscallCustom, nil, nil))
 
+	// A contract that fails or returns undecodable output sets no limit, so any gas limit passes.
+	failing := func(accounts.Address, []byte, *state.TransactionState, *types.Header, bool) ([]byte, error) {
+		return nil, errors.New("execution reverted")
+	}
+	require.NoError(m.Engine.Initialize(chainConfig, &blockgen.FakeChainReader{}, invalidPreMergeHeader, nil, failing, nil, nil))
+	undecodable := func(accounts.Address, []byte, *state.TransactionState, *types.Header, bool) ([]byte, error) {
+		return []byte{1}, nil
+	}
+	require.NoError(m.Engine.Initialize(chainConfig, &blockgen.FakeChainReader{}, invalidPreMergeHeader, nil, undecodable, nil, nil))
+
 	invalidPostMergeHeader := invalidPreMergeHeader
 	invalidPostMergeHeader.Difficulty.Clear() // zero difficulty detected as PoS
 	require.NoError(m.Engine.Initialize(chainConfig, &blockgen.FakeChainReader{}, invalidPostMergeHeader, nil, syscallCustom, nil, nil))
@@ -157,10 +184,10 @@ func TestEmptySystemAccountCreation(t *testing.T) {
 	tx, domains := temporaltest.NewTestTxSD(t, db)
 
 	// Apply genesis the way exec3 does: the write set of the genesis IBS goes into the shared domains.
-	genesisBlock, genesisIbs, err := genesiswrite.GenesisToBlock(genesis)
+	genesisBlock, genesisTs, err := genesiswrite.GenesisToBlock(genesis)
 	require.NoError(err)
-	defer genesisIbs.Close()
-	genesisWrites, err := genesisIbs.FinalizedWrites(&chain.Rules{})
+	defer genesisTs.Close()
+	genesisWrites, err := genesisTs.FinalizedWrites(&chain.Rules{})
 	require.NoError(err)
 	err = state.ApplyWrites(genesisWrites, domains, tx, 0, 1, false)
 	require.NoError(err)
@@ -190,15 +217,15 @@ func TestEmptySystemAccountCreation(t *testing.T) {
 	// engine.Initialize via InitializeBlockExecution.
 	rs := state.NewStateV3Buffered(state.NewStateV3(domains, false, logger))
 	reader := state.NewBufferedReader(rs, state.NewReaderV3(rs.Domains().AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-	ibs := state.New(reader)
-	defer ibs.Close()
-	err = protocol.InitializeBlockExecution(engine, chainRdr, header, config, ibs, logger, nil)
+	ts := state.New(reader)
+	defer ts.Close()
+	err = protocol.InitializeBlockExecution(engine, chainRdr, header, config, ts, logger, nil)
 	require.NoError(err)
 
 	// Finalize the init writes into the version map and publish them into the
 	// shared domains the way exec3 does for TxIndex == -1.
 	blockContext := protocol.NewEVMBlockContext(header, protocol.GetHashFn(header, nil), engine, accounts.NilAddress, config)
-	writes, err := ibs.FinalizedWrites(blockContext.Rules(config))
+	writes, err := ts.FinalizedWrites(blockContext.Rules(config))
 	require.NoError(err)
 	err = state.ApplyWrites(writes, domains, tx, header.Number.Uint64(), 2, false)
 	require.NoError(err)

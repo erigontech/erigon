@@ -120,7 +120,7 @@ func executeStoredBlocks(t *testing.T, m *execmoduletester.ExecModuleTester, eng
 	syncCfg := m.Cfg().Sync
 	syncCfg.ChaosMonkey = false
 	cfg := stagedsync.StageExecuteBlocksCfg(m.DB, m.Cfg().Prune, m.Cfg().BatchSize, m.ChainConfig, engine, &vm.Config{},
-		m.Notifications, m.Cfg().StateStream, false, m.Dirs, m.BlockReader, m.Cfg().Genesis, syncCfg, false, exec.NewBlockReadAheader())
+		m.Notifications, m.Cfg().StateStream, false, m.Dirs, m.BlockReader, m.Cfg().Genesis, syncCfg, exec.NewBlockReadAheader())
 	require.NoError(t, stages.SaveStageProgress(tx, stages.Senders, toBlock))
 	doms, err := execctx.NewSharedDomains(ctx, tx, m.Log)
 	require.NoError(t, err)
@@ -150,15 +150,15 @@ type creditingEngine struct {
 	beneficiary common.Address
 }
 
-func (e creditingEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
+func (e creditingEngine) Finalize(config *chain.Config, header *types.Header, ts *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chainReader rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
-	requests, err := e.Engine.Finalize(config, header, ibs, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger)
+	requests, err := e.Engine.Finalize(config, header, ts, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger)
 	if err != nil || header.Number.Uint64() != 2 {
 		return requests, err
 	}
-	return requests, ibs.AddBalance(accounts.InternAddress(e.beneficiary), *uint256.NewInt(1), tracing.BalanceIncreaseWithdrawal)
+	return requests, ts.AddBalance(accounts.InternAddress(e.beneficiary), *uint256.NewInt(1), tracing.BalanceIncreaseWithdrawal)
 }
 
 // A state read that fails says nothing about the block: execution must stop
@@ -170,7 +170,7 @@ func TestStateReadErrorIsNotInvalidBlock(t *testing.T) {
 		storeUnexecutedBlocks(t, m, transferInBlock2(t, m, to))
 		corruptAccountRecord(t, m, to)
 		err := executeStoredBlocks(t, m, m.Engine, 2)
-		require.ErrorContains(t, err, "deserialse2")
+		require.ErrorContains(t, err, "invalid account encoding at byte 3")
 		require.NotErrorIs(t, err, rules.ErrInvalidBlock)
 	})
 	t.Run("finalize", func(t *testing.T) {
@@ -179,7 +179,7 @@ func TestStateReadErrorIsNotInvalidBlock(t *testing.T) {
 		beneficiary := common.Address{19: 0x42}
 		corruptAccountRecord(t, m, beneficiary)
 		err := executeStoredBlocks(t, m, creditingEngine{Engine: m.Engine, beneficiary: beneficiary}, 2)
-		require.ErrorContains(t, err, "deserialse2")
+		require.ErrorContains(t, err, "invalid account encoding at byte 3")
 		require.NotErrorIs(t, err, rules.ErrInvalidBlock)
 	})
 }
@@ -247,6 +247,6 @@ func TestStateReadErrorInCallIsNotInvalidBlock(t *testing.T) {
 	storeUnexecutedBlocks(t, m, chainPack)
 	corruptAccountRecord(t, m, corrupt)
 	err = executeStoredBlocks(t, m, m.Engine, 2)
-	require.ErrorContains(t, err, "deserialse2")
+	require.ErrorContains(t, err, "invalid account encoding at byte 3")
 	require.NotErrorIs(t, err, rules.ErrInvalidBlock)
 }

@@ -309,7 +309,7 @@ func (t *jsTracer) OnSystemCallStartV2(env *tracing.VMContext) {
 func (t *jsTracer) onExecutionStart(env *tracing.VMContext, gasLimit uint64) {
 	t.env = env
 
-	db := &dbObj{ibs: env.TransactionState, vm: t.vm, toBig: t.toBig, toBuf: t.toBuf, fromBuf: t.fromBuf}
+	db := &dbObj{ts: env.TransactionState, vm: t.vm, toBig: t.toBig, toBuf: t.toBuf, fromBuf: t.fromBuf}
 	t.dbValue = db.setupObject()
 	t.activePrecompiles = vm.ActivePrecompiles(env.Rules)
 	t.ctx["block"] = t.vm.ToValue(t.env.BlockNumber)
@@ -873,7 +873,7 @@ func (s *stackObj) setupObject() *goja.Object {
 }
 
 type dbObj struct {
-	ibs     tracing.TransactionState
+	ts      tracing.TransactionState
 	vm      *goja.Runtime
 	toBig   toBigFn
 	toBuf   toBufFn
@@ -887,7 +887,7 @@ func (do *dbObj) GetBalance(addrSlice goja.Value) goja.Value {
 		return nil
 	}
 	addr := accounts.InternAddress(common.BytesToAddress(a))
-	value, err := do.ibs.GetBalance(addr)
+	value, err := do.ts.GetBalance(addr)
 	if err != nil {
 		do.vm.Interrupt(err)
 		return nil
@@ -907,7 +907,7 @@ func (do *dbObj) GetNonce(addrSlice goja.Value) uint64 {
 		return 0
 	}
 	addr := accounts.InternAddress(common.BytesToAddress(a))
-	nonce, err := do.ibs.GetNonce(addr)
+	nonce, err := do.ts.GetNonce(addr)
 	if err != nil {
 		do.vm.Interrupt(err)
 		return 0
@@ -922,7 +922,7 @@ func (do *dbObj) GetCode(addrSlice goja.Value) goja.Value {
 		return nil
 	}
 	addr := accounts.InternAddress(common.BytesToAddress(a))
-	code, err := do.ibs.GetCode(addr)
+	code, err := do.ts.GetCode(addr)
 	if err != nil {
 		do.vm.Interrupt(err)
 		return nil
@@ -949,7 +949,7 @@ func (do *dbObj) GetState(addrSlice goja.Value, hashSlice goja.Value) goja.Value
 		return nil
 	}
 	hash := accounts.InternKey(common.BytesToHash(h))
-	outValue, _ := do.ibs.GetState(addr, hash)
+	outValue, _ := do.ts.GetState(addr, hash)
 	res, err := do.toBuf(do.vm, outValue.PaddedBytes(32))
 	if err != nil {
 		do.vm.Interrupt(err)
@@ -965,7 +965,7 @@ func (do *dbObj) Exists(addrSlice goja.Value) bool {
 		return false
 	}
 	addr := accounts.InternAddress(common.BytesToAddress(a))
-	exists, err := do.ibs.Exist(addr)
+	exists, err := do.ts.Exist(addr)
 	if err != nil {
 		do.vm.Interrupt(err)
 		return false

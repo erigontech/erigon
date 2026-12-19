@@ -756,12 +756,24 @@ func incompleteOperationsJSON(version clparams.StateVersion) []incompleteOperati
 }
 
 func TestBeaconBodyGloasProgressiveLimitsUseConfig(t *testing.T) {
-	for _, limit := range []uint64{32, math.MaxUint64} {
+	for _, test := range []struct {
+		limit   uint64
+		wantErr bool
+	}{
+		{limit: 32, wantErr: true},
+		{limit: 33},
+		{limit: math.MaxUint64},
+	} {
 		cfg := clparams.MainnetBeaconConfig
-		cfg.MaxProposerSlashings = limit
+		cfg.MaxProposerSlashings = test.limit
 		body := NewBeaconBody(&cfg, clparams.GloasVersion)
 
-		require.NoError(t, body.ProposerSlashings.DecodeSSZ(make([]byte, 33*416), int(clparams.GloasVersion)))
+		err := body.ProposerSlashings.DecodeSSZ(make([]byte, 33*416), int(clparams.GloasVersion))
+		if test.wantErr {
+			require.ErrorIs(t, err, ssz.ErrTooBigList)
+		} else {
+			require.NoError(t, err)
+		}
 	}
 }
 
@@ -808,6 +820,124 @@ func TestSignedBeaconBlockJSONPayloadAttestationValidationVersionBoundary(t *tes
 			block := NewSignedBeaconBlock(&cfg, test.version)
 
 			require.NoError(t, json.Unmarshal([]byte(test.input), block))
+		})
+	}
+}
+
+func TestBlindedWithHeaderDoesNotReadTheBodyPayload(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	header := &Eth1Header{BlockHash: common.Hash{0x01}}
+
+	body := NewBeaconBody(cfg, clparams.ElectraVersion)
+	blinded, err := body.BlindedWithHeader(header)
+	require.NoError(t, err)
+	require.Same(t, header, blinded.ExecutionPayload)
+
+	_, err = NewBeaconBody(cfg, clparams.GloasVersion).BlindedWithHeader(header)
+	require.ErrorIs(t, err, ErrGloasCannotBlind)
+}
+
+func TestBeaconBodySyncAggregateJSON(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			cfg := &clparams.MainnetBeaconConfig
+			body := NewBeaconBody(cfg, version)
+			blinded := NewBlindedBeaconBody(cfg, version)
+			_, err := body.HashSSZ()
+			require.NoError(t, err)
+			_, err = blinded.HashSSZ()
+			require.NoError(t, err)
+			assert.Equal(t, version == clparams.AltairVersion, body.SyncAggregate != nil)
+			assert.Equal(t, version == clparams.AltairVersion, blinded.SyncAggregate != nil)
+			body.SyncAggregate = NewSyncAggregate()
+			blinded.SyncAggregate = NewSyncAggregate()
+			for _, b := range []any{body, blinded} {
+				data, err := json.Marshal(b)
+				require.NoError(t, err)
+				assert.Equal(t, version == clparams.AltairVersion, strings.Contains(string(data), `"sync_aggregate"`), "%T", b)
+			}
+		})
+	}
+}
+
+func TestBeaconBodyJSONForkFields(t *testing.T) {
+	for _, tc := range []struct {
+		version                clparams.StateVersion
+		wantExecutionChanges   bool
+		wantBlobKzgCommitments bool
+	}{
+		{version: clparams.BellatrixVersion},
+		{version: clparams.CapellaVersion, wantExecutionChanges: true},
+		{version: clparams.DenebVersion, wantExecutionChanges: true, wantBlobKzgCommitments: true},
+	} {
+		t.Run(tc.version.String(), func(t *testing.T) {
+			bodies := map[string]any{
+				"full":    NewBeaconBody(&clparams.MainnetBeaconConfig, tc.version),
+				"blinded": NewBlindedBeaconBody(&clparams.MainnetBeaconConfig, tc.version),
+			}
+			for name, body := range bodies {
+				t.Run(name, func(t *testing.T) {
+					encoded, err := json.Marshal(body)
+					require.NoError(t, err)
+					var fields map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(encoded, &fields))
+
+					_, hasExecutionChanges := fields["bls_to_execution_changes"]
+					_, hasBlobKzgCommitments := fields["blob_kzg_commitments"]
+					assert.Equal(t, tc.wantExecutionChanges, hasExecutionChanges)
+					assert.Equal(t, tc.wantBlobKzgCommitments, hasBlobKzgCommitments)
+				})
+			}
+		})
+	}
+}
+
+func TestBeaconBodyDepositsLimit(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	newDeposit := func() *Deposit {
+		return &Deposit{Proof: solid.NewHashVector(DepositProofLength), Data: &DepositData{}}
+	}
+	for _, tc := range []struct {
+		version  clparams.StateVersion
+		deposits int
+		wantErr  bool
+	}{
+		{clparams.FuluVersion, 1, false},
+		{clparams.GloasVersion, 0, false},
+		{clparams.GloasVersion, 1, true},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", tc.version, tc.deposits), func(t *testing.T) {
+			body := NewBeaconBody(cfg, tc.version)
+			for range tc.deposits {
+				body.Deposits.Append(newDeposit())
+			}
+			encoded, err := body.EncodeSSZ(nil)
+			require.NoError(t, err)
+			err = NewBeaconBody(cfg, tc.version).DecodeSSZ(encoded, int(tc.version))
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestBeaconBodyReusedGloasReceiverDecodesFuluDeposits(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	fulu := NewBeaconBody(cfg, clparams.FuluVersion)
+	fulu.Deposits.Append(&Deposit{Proof: solid.NewHashVector(DepositProofLength), Data: &DepositData{}})
+	encoded, err := fulu.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	for name, decode := range map[string]func(*BeaconBody) error{
+		"ordinary": func(b *BeaconBody) error { return b.DecodeSSZ(encoded, int(clparams.FuluVersion)) },
+		"strict":   func(b *BeaconBody) error { return b.DecodeSSZStrict(encoded, int(clparams.FuluVersion)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			receiver := NewBeaconBody(cfg, clparams.GloasVersion)
+			require.NoError(t, decode(receiver))
+			require.Equal(t, 1, receiver.Deposits.Len())
 		})
 	}
 }

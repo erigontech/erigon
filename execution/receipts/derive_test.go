@@ -144,10 +144,10 @@ func counterCalls(t *testing.T) (*chain.Config, types.Transactions, *types.Heade
 func TestDeriveForRangeVersionedSeesEarlierTxs(t *testing.T) {
 	t.Parallel()
 	cfg, txns, header, reader := counterCalls(t)
-	derive := func(ibs *state.TransactionState, fromIdx int) types.Receipts {
-		defer ibs.Close()
+	derive := func(ts *state.TransactionState, fromIdx int) types.Receipts {
+		defer ts.Close()
 		gp := new(protocol.GasPool).AddGas(header.GasLimit)
-		receipts, err := DeriveForRange(context.Background(), cfg, ethash.NewFaker(), header, txns, fromIdx, len(txns), ibs, gp, nil)
+		receipts, err := DeriveForRange(context.Background(), cfg, ethash.NewFaker(), header, txns, fromIdx, len(txns), ts, gp, nil)
 		require.NoError(t, err)
 		return receipts
 	}
@@ -192,10 +192,10 @@ func TestDerivePriorReceiptsChecksCachedIndex(t *testing.T) {
 			require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), nil, blockStartTxNum+2))
 			require.NoError(t, sd.Flush(t.Context(), tx))
 
-			ibs := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
-			defer ibs.Close()
+			ts := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
+			defer ts.Close()
 			gp := new(protocol.GasPool).AddGas(header.GasLimit)
-			got, err := DerivePriorReceipts(t.Context(), cfg, ethash.NewFaker(), header, txns, 2, blockStartTxNum, tx, ibs, gp, nil)
+			got, err := DerivePriorReceipts(t.Context(), cfg, ethash.NewFaker(), header, txns, 2, blockStartTxNum, tx, ts, gp, nil)
 			require.NoError(t, err)
 			require.Len(t, got, 2)
 			for i, r := range got {
@@ -222,10 +222,10 @@ func TestDerivePriorReceiptsReturnsCacheReadError(t *testing.T) {
 	require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), nil, blockStartTxNum+1))
 	require.NoError(t, sd.Flush(t.Context(), tx))
 
-	ibs := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
-	defer ibs.Close()
+	ts := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
+	defer ts.Close()
 	gp := new(protocol.GasPool).AddGas(header.GasLimit)
-	_, err := DerivePriorReceipts(t.Context(), cfg, ethash.NewFaker(), header, txns, 1, blockStartTxNum, tx, ibs, gp, nil)
+	_, err := DerivePriorReceipts(t.Context(), cfg, ethash.NewFaker(), header, txns, 1, blockStartTxNum, tx, ts, gp, nil)
 	require.ErrorIs(t, err, rlp.ErrValueTooLarge)
 }
 
@@ -247,10 +247,10 @@ func TestDeriveForRangeLogIndexIsBlockWide(t *testing.T) {
 	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 1_000_000}
 	reader := fundedReader{NoopReader: state.NewNoopReader(), funded: sender, counter: accounts.InternAddress(counter)}
 
-	ibs := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
-	defer ibs.Close()
+	ts := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
+	defer ts.Close()
 	gp := new(protocol.GasPool).AddGas(header.GasLimit)
-	got, err := DeriveForRange(context.Background(), cfg, ethash.NewFaker(), header, txns, 0, len(txns), ibs, gp, nil)
+	got, err := DeriveForRange(context.Background(), cfg, ethash.NewFaker(), header, txns, 0, len(txns), ts, gp, nil)
 	require.NoError(t, err)
 	for i, r := range got {
 		require.Len(t, r.Logs, 1)

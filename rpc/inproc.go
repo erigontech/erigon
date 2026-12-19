@@ -37,7 +37,7 @@ func DialInProc(handler *Server, logger log.Logger) *Client {
 func DialInProcWithContext(connCtx context.Context, handler *Server, logger log.Logger) *Client {
 	c, _ := newClient(connCtx, func(context.Context) (ServerCodec, error) {
 		p1, p2 := net.Pipe()
-		go handler.ServeCodecWithContext(connCtx, NewCodec(p1), 0)
+		go handler.ServeCodecWithContext(connCtx, NewCodec(p1))
 		return NewCodec(p2), nil
 	}, logger)
 	return c

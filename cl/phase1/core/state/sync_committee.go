@@ -17,7 +17,9 @@
 package state
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 )
@@ -25,10 +27,16 @@ import (
 // ErrSyncCommitteeNotInState reports a slot whose sync committee is neither the current nor the next one of the state.
 var ErrSyncCommitteeNotInState = errors.New("sync committee of the slot is not in the state")
 
+// ErrNoActiveValidators reports an epoch the state has no active validators for.
+var ErrNoActiveValidators = errors.New("no active validators")
+
 // SyncCommitteeForMessageSlot returns the committee whose members sign sync committee messages and
 // contributions for slot. Members assigned to slot + 1 sign for slot, so the period of slot + 1 decides,
 // not the period of the state's slot: the head may still be one slot behind at the last slot of a period.
 func SyncCommitteeForMessageSlot(s *CachingBeaconState, slot uint64) (*solid.SyncCommittee, error) {
+	if !s.Version().HasSyncCommittee() {
+		return nil, ErrSyncCommitteeNotInState
+	}
 	cfg := s.BeaconConfig()
 	statePeriod := cfg.SyncCommitteePeriod(s.Slot())
 	switch cfg.SyncCommitteePeriod(slot + 1) {
@@ -38,4 +46,26 @@ func SyncCommitteeForMessageSlot(s *CachingBeaconState, slot uint64) (*solid.Syn
 		return s.NextSyncCommittee(), nil
 	}
 	return nil, ErrSyncCommitteeNotInState
+}
+
+func (b *CachingBeaconState) CurrentSyncCommitteeIndices() ([]uint64, error) {
+	committee := b.CurrentSyncCommittee()
+	if committee == nil {
+		return nil, errors.New("nil current sync committee in s")
+	}
+	data := committee.Bytes()
+	if m := b.publicKeyIndices.syncCommittee; m != nil && bytes.Equal(m.committee, data) {
+		return m.indices, nil
+	}
+	indices := make([]uint64, committee.CommitteeSize())
+	for i := range indices {
+		key := committee.PublicKeyAt(i)
+		index, ok := b.ValidatorIndexByPubkey(key)
+		if !ok {
+			return nil, fmt.Errorf("validator public key does not exist in state: %x", key)
+		}
+		indices[i] = index
+	}
+	b.publicKeyIndices.syncCommittee = &syncCommitteeIndices{committee: bytes.Clone(data), indices: indices}
+	return indices, nil
 }

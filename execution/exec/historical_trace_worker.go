@@ -39,8 +39,6 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
-	"github.com/erigontech/erigon/execution/tracing"
-	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -65,8 +63,6 @@ type HistoricalTraceWorker struct {
 	execArgs *ExecArgs
 
 	taskGasPool *protocol.GasPool
-
-	vmCfg *vm.Config
 }
 
 type TraceConsumer interface {
@@ -102,9 +98,8 @@ func NewHistoricalTraceWorker(
 		stateReader: state.NewHistoryReaderV3(nil, 0),
 
 		taskGasPool: new(protocol.GasPool),
-		vmCfg:       &vm.Config{},
 	}
-	ie.evm = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, execArgs.ChainConfig, *ie.vmCfg)
+	ie.evm = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, execArgs.ChainConfig, vm.Config{})
 	return ie
 }
 
@@ -118,7 +113,7 @@ func (rw *HistoricalTraceWorker) Run() (err error) {
 	}()
 	defer rw.LogStats()
 	for txTask, ok := rw.in.Next(rw.ctx); ok; txTask, ok = rw.in.Next(rw.ctx) {
-		result := rw.RunTxTask(txTask.(*TxTask))
+		result := rw.RunTxTask(txTask)
 		if err := rw.out.Add(rw.ctx, result); err != nil {
 			return err
 		}
@@ -128,7 +123,7 @@ func (rw *HistoricalTraceWorker) Run() (err error) {
 
 func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 	result := TxResult{
-		Task: txTask,
+		TxTask: txTask,
 	}
 
 	if rw.background && rw.chainTx == nil {
@@ -143,23 +138,16 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 	result.Err = nil
 	rw.stateReader.SetTxNum(txTask.TxNum)
 	rw.stateWriter = state.NewNoopWriter()
-	rw.vmCfg.Tracer = nil
 
-	ibs, cc := state.NewPooled(rw.stateReader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex), rw.execArgs.ChainConfig
-	defer state.ReleasePooled(ibs)
-	ibs.SetNoConflictDetection()
+	ts, cc := state.NewPooled(rw.stateReader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex), rw.execArgs.ChainConfig
+	defer state.ReleasePooled(ts)
+	ts.SetNoConflictDetection()
 
-	ibs.SetTrace(txTask.Trace)
+	ts.SetTrace(txTask.Trace)
 	rw.stateReader.SetTrace(txTask.Trace, "")
 
 	rules := txTask.Rules()
 	header := txTask.Header
-
-	var hooks *tracing.Hooks
-	if tracer := txTask.Tracer; tracer != nil {
-		hooks = tracer.Tracer().Hooks
-		ibs.SetHooks(hooks)
-	}
 
 	var err error
 
@@ -167,15 +155,15 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 	case txTask.TxIndex == -1:
 		if txTask.BlockNumber() == 0 {
 			// Genesis block
-			var genesisIbs *state.TransactionState
-			_, genesisIbs, err = genesiswrite.GenesisToBlock(rw.execArgs.Genesis)
+			var genesisTs *state.TransactionState
+			_, genesisTs, err = genesiswrite.GenesisToBlock(rw.execArgs.Genesis)
 			if err != nil {
 				panic(fmt.Errorf("GenesisToBlock: %w", err))
 			}
 			// The genesis task runs on its own state, which owns its close; the
 			// per-run pooled state acquired above is released unused.
-			defer genesisIbs.Close()
-			ibs = genesisIbs
+			defer genesisTs.Close()
+			ts = genesisTs
 			// For Genesis, rules should be empty, so that empty accounts can be included
 			rules = &chain.Rules{} //nolint
 			break
@@ -184,16 +172,16 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 		getHash := protocol.GetHashFnFromChain(header, rw.chain)
 		// Block initialisation
 		// fmt.Printf("txNum=%d, blockNum=%d, initialisation of the block\n", txTask.TxNum, txTask.BlockNum)
-		syscall := func(contract accounts.Address, data []byte, ibs *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
-			ret, err := protocol.SysCallContract(contract, data, cc, ibs, header, rw.execArgs.Engine, constCall /* constCall */, *rw.vmCfg, getHash)
+		syscall := func(contract accounts.Address, data []byte, ts *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
+			ret, err := protocol.SysCallContract(contract, data, cc, ts, header, rw.execArgs.Engine, constCall /* constCall */, vm.Config{}, getHash)
 			return ret, err
 		}
-		result.Err = rw.execArgs.Engine.Initialize(cc, rw.chain, header, ibs, syscall, rw.logger, hooks)
+		result.Err = rw.execArgs.Engine.Initialize(cc, rw.chain, header, ts, syscall, rw.logger, nil)
 		if result.Err == nil {
-			result.Err = ibs.StateReadError()
+			result.Err = ts.StateReadError()
 		}
 		if result.Err == nil {
-			ibs.EndTransaction()
+			ts.EndTransaction()
 		}
 	case txTask.IsBlockEnd():
 		if txTask.BlockNumber() == 0 {
@@ -205,21 +193,16 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 			result.TraceTos[accounts.InternAddress(uncle.Coinbase)] = struct{}{}
 		}
 	default:
-		tracer := calltracer.NewCallTracer(nil)
 		result.Err = func() error {
 			rw.taskGasPool.Reset(txTask.Tx().GetGasLimit(), txTask.Tx().GetBlobGas())
-			rw.vmCfg.Tracer = tracer.Tracer().Hooks
-			txn := txTask.Tx()
 
 			msg, err := txTask.TxMessage()
 			if err != nil {
 				return err
 			}
 			txContext := protocol.NewEVMTxContext(msg)
-			rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, txContext, ibs, *rw.vmCfg, rules)
-			if hooks != nil && hooks.OnTxStart != nil {
-				hooks.OnTxStart(rw.evm.GetVMContext(), txn, msg.From())
-			}
+			rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, txContext, ts, vm.Config{}, rules)
+			rw.evm.RecordTraceAddresses()
 
 			// MA applytx
 			applyRes, err := protocol.ApplyMessage(rw.evm, msg, rw.taskGasPool, true /* refunds */, false /* gasBailout */, rw.execArgs.Engine)
@@ -228,16 +211,14 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 			} else {
 				result.ExecutionResult = *applyRes
 				// End the tx, clearing the journal for the next one.
-				ibs.EndTransaction()
+				ts.EndTransaction()
 
-				result.Logs = ibs.GetRawLogs(txTask.TxIndex)
-				result.TraceFroms = tracer.Froms()
-				result.TraceTos = tracer.Tos()
+				result.Logs = ts.GetRawLogs(txTask.TxIndex)
+				result.TraceFroms, result.TraceTos = rw.evm.TakeTraceAddresses()
 			}
 			return nil
 		}()
 	}
-	rw.vmCfg.Tracer = nil
 	return &result
 }
 
@@ -362,7 +343,7 @@ func (p *historicalResultProcessor) processResults(consumer TraceConsumer, cfg *
 	outputTxNum = outputTxNumIn
 	for rwsIt.Has(outputTxNum) {
 		result := rwsIt.PopNext()
-		txTask := result.Task.(*TxTask)
+		txTask := result.TxTask
 		outputTxNum++
 
 		hooks := result.TracingHooks()
@@ -399,24 +380,23 @@ func (p *historicalResultProcessor) processResults(consumer TraceConsumer, cfg *
 					// (outputTxNum was already advanced past it). AuRa reward
 					// contracts must see post-tx state, not their own prior writes.
 					reader := state.NewHistoryReaderV3(tx, result.Version().TxNum)
-					ibs := state.New(reader)
-					defer ibs.Close()
-					ibs.SetNoConflictDetection()
-					ibs.SetTxContext(txTask.BlockNumber(), txTask.TxIndex)
+					ts := state.New(reader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex)
+					defer ts.Close()
+					ts.SetNoConflictDetection()
 					getHash := protocol.GetHashFnFromChain(txTask.Header, chainReader)
 					syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-						return protocol.SysCallContract(contract, data, cfg.ChainConfig, ibs, txTask.Header, cfg.Engine, false /* constCall */, vm.Config{}, getHash)
+						return protocol.SysCallContract(contract, data, cfg.ChainConfig, ts, txTask.Header, cfg.Engine, false /* constCall */, vm.Config{}, getHash)
 					}
 
-					_, err := cfg.Engine.Finalize(cfg.ChainConfig, types.CopyHeader(txTask.Header), ibs, txTask.Uncles, p.blockResult.Receipts, txTask.Withdrawals, chainReader, syscall, true /* skipReceiptsEval */, logger)
-					if stateErr = ibs.StateReadError(); stateErr != nil {
+					_, err := cfg.Engine.Finalize(cfg.ChainConfig, types.CopyHeader(txTask.Header), ts, txTask.Uncles, p.blockResult.Receipts, txTask.Withdrawals, chainReader, syscall, true /* skipReceiptsEval */, logger)
+					if stateErr = ts.StateReadError(); stateErr != nil {
 						return
 					}
 					if err != nil {
 						result.Err = err
 						return
 					}
-					result.Logs = append(result.Logs, ibs.GetRawLogs(txTask.TxIndex)...)
+					result.Logs = append(result.Logs, ts.GetRawLogs(txTask.TxIndex)...)
 				}()
 				if stateErr != nil {
 					return outputTxNum, false, fmt.Errorf("bn=%d, tn=%d: %w", result.BlockNumber(), result.Version().TxNum, stateErr)
@@ -549,23 +529,19 @@ func CustomTraceMapReduce(ctx context.Context, fromBlock, toBlock uint64, consum
 			return f(n)
 		}
 		blockContext := protocol.NewEVMBlockContext(header, getHashFn, cfg.Engine, accounts.NilAddress /* author */, chainConfig)
+		bc := &BlockContext{
+			Header:          header,
+			Uncles:          b.Uncles(),
+			Txs:             txs,
+			EvmBlockContext: blockContext,
+			Withdrawals:     b.Withdrawals(),
+			Config:          cfg.ChainConfig,
+			// use history reader instead of state reader to catch up to the tx where we left off
+			HistoryExecution: true,
+		}
 		for txIndex := -1; txIndex <= len(txs); txIndex++ {
 			// Do not oversend, wait for the result heap to go under certain size
-			txTask := &TxTask{
-				Header:          header,
-				Uncles:          b.Uncles(),
-				Txs:             txs,
-				TxNum:           inputTxNum,
-				TxIndex:         txIndex,
-				EvmBlockContext: blockContext,
-				Withdrawals:     b.Withdrawals(),
-				Config:          cfg.ChainConfig,
-				// use history reader instead of state reader to catch up to the tx where we left off
-				HistoryExecution: true,
-				// Trace:            true,
-			}
-
-			in.Add(ctx, txTask)
+			in.Add(ctx, bc.NewTask(inputTxNum, txIndex))
 			inputTxNum++
 		}
 

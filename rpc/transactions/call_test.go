@@ -82,10 +82,10 @@ func (r slotReader) callArgs() ethapi.CallArgs {
 	return ethapi.CallArgs{To: &to, Gas: &gas}
 }
 
-// slotOriginPublished publishes the origins ibs collected and reports whether the slot is among them.
-func (r slotReader) slotOriginPublished(ibs *state.TransactionState) bool {
-	ibs.PublishOrigins()
-	_, ok := ibs.VersionMap().LoadOriginStorage(r.addr, r.slot)
+// slotOriginPublished publishes the origins ts collected and reports whether the slot is among them.
+func (r slotReader) slotOriginPublished(ts *state.TransactionState) bool {
+	ts.PublishOrigins()
+	_, ok := ts.VersionMap().LoadOriginStorage(r.addr, r.slot)
 	return ok
 }
 
@@ -129,16 +129,16 @@ func TestApplyCallMessageCollectsNoOrigins(t *testing.T) {
 			args := reader.callArgs()
 			msg, err := args.ToMessage(50_000_000, nil)
 			require.NoError(t, err)
-			ibs := state.New(reader)
-			defer ibs.Close()
-			VersionedCallState(ibs)
+			ts := state.New(reader)
+			defer ts.Close()
+			VersionedCallState(ts)
 			blockCtx := protocol.NewEVMBlockContext(&types.Header{GasLimit: 30_000_000}, nil, engine, accounts.NilAddress, chain.AllProtocolChanges)
 			vmConfig := vm.Config{NoBaseFee: true}
 			txCtx := protocol.NewEVMTxContext(msg)
-			evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, vmConfig), txCtx, ibs, chain.AllProtocolChanges, vmConfig)
+			evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, vmConfig), txCtx, ts, chain.AllProtocolChanges, vmConfig)
 
 			require.NoError(t, tc.apply(evm, msg, engine))
-			require.Equal(t, tc.wantOrigin, reader.slotOriginPublished(ibs))
+			require.Equal(t, tc.wantOrigin, reader.slotOriginPublished(ts))
 		})
 	}
 }

@@ -78,6 +78,7 @@ type pendingEnvelopeLookupRetry struct {
 
 const (
 	seenEnvelopeCacheSize              = 1000
+	duplicateReplayFailedCacheSize     = 16
 	pendingEnvelopeExpiry              = 30 * time.Second
 	pendingEnvelopeCheckInterval       = 100 * time.Millisecond
 	pendingEnvelopeLookupRetryInterval = 5 * time.Second
@@ -105,11 +106,15 @@ type executionPayloadService struct {
 	// Cache to track seen envelopes: (beaconBlockRoot, builderIndex) -> struct{}
 	seenEnvelopesCache *lru.Cache[seenEnvelopeKey, struct{}]
 
+	// Payload block hashes whose duplicate is being validated. A copy for a hash in it is dropped, never waited on.
+	duplicateInFlight sync.Map
+	// Beacon block roots whose state replay failed for a duplicate; copies are ignored for a slot.
+	duplicateReplayFailed *lru.CacheWithTTL[common.Hash, struct{}]
+
 	// Pending envelopes waiting for block to arrive
 	pending               *pendingJobQueue[pendingEnvelopeKey, *pendingEnvelopeJob]
 	pendingBytes          atomic.Uint64
 	pendingMu             sync.Mutex
-	pendingBySigner       map[envelopeSigner]signerPending
 	pendingLookupRetryAt  sync.Map
 	backgroundImportBytes *semaphore.Weighted
 	now                   func() time.Time
@@ -138,8 +143,8 @@ func NewExecutionPayloadService(
 		emitters:              emitters,
 		gossipManager:         gossipManager,
 		seenEnvelopesCache:    seenEnvelopesCache,
+		duplicateReplayFailed: lru.NewWithTTL[common.Hash, struct{}]("duplicate_envelope_replay_failed", duplicateReplayFailedCacheSize, time.Duration(beaconCfg.SecondsPerSlot)*time.Second),
 		backgroundImportBytes: semaphore.NewWeighted(int64(maxBackgroundImportBytes)),
-		pendingBySigner:       make(map[envelopeSigner]signerPending),
 		now:                   time.Now,
 	}
 	s.pending = s.newPendingQueue(ctx)
@@ -310,6 +315,9 @@ func (s *executionPayloadService) processMessage(
 		builderIndex:    builderIndex,
 	}
 	if s.seenEnvelopesCache.Contains(seenKey) {
+		if err := s.validateDuplicate(block, signedEnvelope); err != nil {
+			return err
+		}
 		return fmt.Errorf("%w: already seen envelope for block %v from builder %d", ErrIgnore, beaconBlockRoot, builderIndex)
 	}
 
@@ -319,6 +327,9 @@ func (s *executionPayloadService) processMessage(
 		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 			persisted, readErr := s.forkchoiceStore.ReadEnvelopeFromDisk(beaconBlockRoot)
 			if readErr == nil && persisted != nil && persisted.Message != nil {
+				if validationErr := s.validateDuplicate(block, signedEnvelope); validationErr != nil {
+					return validationErr
+				}
 				return fmt.Errorf("%w: %w", ErrIgnore, err)
 			}
 			s.forkchoiceStore.ForgetExecutionPayloadEnvelopeForGossip(beaconBlockRoot, builderIndex)
@@ -326,17 +337,14 @@ func (s *executionPayloadService) processMessage(
 		}
 		if err != nil {
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
-				queued, queueErr := s.queuePendingEnvelope(beaconBlockRoot, signedEnvelope, receivedAt, false)
-				if queueErr != nil {
-					return fmt.Errorf("%w: %w", ErrIgnore, queueErr)
-				}
-				if !queued {
-					return fmt.Errorf("%w: execution payload envelope already queued", forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)
-				}
 				return err
 			}
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 				s.forkchoiceStore.ForgetExecutionPayloadEnvelopeForGossip(beaconBlockRoot, builderIndex)
+			} else if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen) {
+				if validationErr := s.validateDuplicate(block, signedEnvelope); validationErr != nil {
+					return validationErr
+				}
 			}
 			return fmt.Errorf("%w: %w", ErrIgnore, err)
 		}
@@ -352,13 +360,14 @@ func (s *executionPayloadService) processMessage(
 		}
 		return fmt.Errorf("%w: %w", forkchoice.ErrInvalidExecutionPayloadEnvelope, err)
 	}
+	s.forkchoiceStore.RecordGossipExecutionPayload(envelope.Payload.BlockHash, envelope.Payload.GasLimit)
 	s.forkchoiceStore.RecordExecutionPayloadArrival(beaconBlockRoot, envelope.Payload.SlotNumber, receivedAt)
 	s.emitters.NotifyEnvelopeArrived(beaconBlockRoot)
 	var importBytes int64
 	if preclaimedAdmission == nil {
 		importBytes = int64(signedEnvelope.EncodingSizeSSZ())
 		if !s.backgroundImportBytes.TryAcquire(importBytes) {
-			queued, queueErr := s.queuePendingEnvelope(beaconBlockRoot, signedEnvelope, receivedAt, true)
+			queued, queueErr := s.queuePendingEnvelope(beaconBlockRoot, signedEnvelope, receivedAt)
 			if queueErr != nil {
 				return fmt.Errorf("%w: %w", ErrIgnore, queueErr)
 			}
@@ -396,6 +405,39 @@ func (s *executionPayloadService) processMessage(
 		_ = s.importEnvelope(signedEnvelope, receivedAt, seenKey, admissionToken, finishPendingEnvelope)
 	}()
 
+	return nil
+}
+
+// validateDuplicate validates a gossip copy of an envelope this node already holds and records its payload.
+// It only returns an error for an invalid copy; fork choice never imports a duplicate.
+func (s *executionPayloadService) validateDuplicate(block *cltypes.SignedBeaconBlock, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
+	blockRoot, payload := signedEnvelope.Message.BeaconBlockRoot, signedEnvelope.Message.Payload
+	if payload.BlockHash != block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash {
+		return nil
+	}
+	if _, ok := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(payload.BlockHash); ok {
+		return nil
+	}
+	if _, busy := s.duplicateInFlight.LoadOrStore(payload.BlockHash, struct{}{}); busy {
+		return nil
+	}
+	defer s.duplicateInFlight.Delete(payload.BlockHash)
+	if _, failed := s.duplicateReplayFailed.Get(blockRoot); failed {
+		return nil
+	}
+	if _, ok := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(payload.BlockHash); ok {
+		return nil
+	}
+	err := s.forkchoiceStore.ValidateExecutionPayloadEnvelopeForGossip(signedEnvelope)
+	switch {
+	case err == nil:
+		s.forkchoiceStore.RecordGossipExecutionPayload(payload.BlockHash, payload.GasLimit)
+	case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed),
+		errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable):
+		s.duplicateReplayFailed.Add(blockRoot, struct{}{})
+	case !errors.Is(err, forkchoice.ErrIgnore):
+		return fmt.Errorf("%w: %w", forkchoice.ErrInvalidExecutionPayloadEnvelope, err)
+	}
 	return nil
 }
 
@@ -490,13 +532,16 @@ func (s *executionPayloadService) queueUnknownBlockEnvelope(blockRoot common.Has
 	if err != nil {
 		return false, fmt.Errorf("%w: cannot resolve envelope signer: %w", ErrIgnore, err)
 	}
-	if err := s.signerPendingAdmit(signer, uint64(envelope.EncodingSizeSSZ())); err != nil {
+	s.pendingMu.Lock()
+	err = s.signerPendingAdmit(signer, uint64(envelope.EncodingSizeSSZ()))
+	s.pendingMu.Unlock()
+	if err != nil {
 		return false, fmt.Errorf("%w: %w", ErrIgnore, err)
 	}
 	if err := forkchoice.VerifyEnvelopeSignature(envelope, domain, pk); err != nil {
 		return false, fmt.Errorf("%w: envelope for unknown block: %w", ErrIgnore, err)
 	}
-	queued, err := s.queuePendingEnvelopeWithKey(key, envelope, receivedAt, true, &signer)
+	queued, err := s.queuePendingEnvelopeWithKey(key, envelope, receivedAt, &signer)
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", errEnvelopeBlockUnavailable, err)
 	}
@@ -528,46 +573,41 @@ func (s *executionPayloadService) resolveEnvelopeSigner(envelope *cltypes.Execut
 	return signer, pk, domain, err
 }
 
-// signerPending is the load one signer puts on the pending queue. The byte limit keeps the
-// global byte budget from being filled by a few signers.
-type signerPending struct {
-	entries int
-	bytes   uint64
-}
-
 var (
 	errSignerEntryCap  = errors.New("pending envelope entry cap of the signer reached")
 	errSignerByteLimit = errors.New("pending envelope byte limit of the signer reached")
 )
 
-func (p signerPending) admit(addBytes uint64) error {
-	if p.entries >= maxPendingEnvelopesPerSigner {
-		return errSignerEntryCap
-	}
-	if addBytes > maxPendingEnvelopeBytesPerSigner || p.bytes > maxPendingEnvelopeBytesPerSigner-addBytes {
-		return errSignerByteLimit
-	}
-	return nil
-}
-
+// signerPendingAdmit checks the load the signer puts on the pending queue. The byte limit keeps
+// the global byte budget from being filled by a few signers. The caller holds pendingMu, which
+// every insertion of a signer's job holds, so the scan never counts a job inserted after it began.
 func (s *executionPayloadService) signerPendingAdmit(signer envelopeSigner, addBytes uint64) error {
-	s.pendingMu.Lock()
-	defer s.pendingMu.Unlock()
-	if err := s.pendingBySigner[signer].admit(addBytes); err != nil {
-		return fmt.Errorf("%w: signer %+v", err, signer)
+	entries, bytes := 0, uint64(0)
+	s.pending.jobs.Range(func(_, value any) bool {
+		if job := value.(*pendingJob[*pendingEnvelopeJob]).msg; job.signer != nil && *job.signer == signer {
+			entries++
+			bytes += job.ownedBytes
+		}
+		return true
+	})
+	if entries >= maxPendingEnvelopesPerSigner {
+		return fmt.Errorf("%w: signer %+v", errSignerEntryCap, signer)
+	}
+	if addBytes > maxPendingEnvelopeBytesPerSigner || bytes > maxPendingEnvelopeBytesPerSigner-addBytes {
+		return fmt.Errorf("%w: signer %+v", errSignerByteLimit, signer)
 	}
 	return nil
 }
 
-func (s *executionPayloadService) queuePendingEnvelope(blockRoot common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, holdPreparation bool) (bool, error) {
+func (s *executionPayloadService) queuePendingEnvelope(blockRoot common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) (bool, error) {
 	key, err := newPendingEnvelopeKey(blockRoot, envelope)
 	if err != nil {
 		return false, err
 	}
-	return s.queuePendingEnvelopeWithKey(key, envelope, receivedAt, holdPreparation, nil)
+	return s.queuePendingEnvelopeWithKey(key, envelope, receivedAt, nil)
 }
 
-func (s *executionPayloadService) queuePendingEnvelopeWithKey(key pendingEnvelopeKey, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, holdPreparation bool, signer *envelopeSigner) (bool, error) {
+func (s *executionPayloadService) queuePendingEnvelopeWithKey(key pendingEnvelopeKey, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, signer *envelopeSigner) (bool, error) {
 	ownedBytes := envelope.EncodingSizeSSZ()
 	if ownedBytes <= 0 {
 		return false, errors.New("invalid pending execution payload envelope size")
@@ -580,8 +620,8 @@ func (s *executionPayloadService) queuePendingEnvelopeWithKey(key pendingEnvelop
 		return false, nil
 	}
 	if signer != nil {
-		if err := s.pendingBySigner[*signer].admit(ownedBytes64); err != nil {
-			return false, fmt.Errorf("%w: signer %+v", err, *signer)
+		if err := s.signerPendingAdmit(*signer, ownedBytes64); err != nil {
+			return false, err
 		}
 	}
 	currentBytes := s.pendingBytes.Load()
@@ -592,19 +632,13 @@ func (s *executionPayloadService) queuePendingEnvelopeWithKey(key pendingEnvelop
 		return false, fmt.Errorf("pending execution payload envelope capacity reached: %w", errPendingJobQueueFull)
 	}
 	s.pendingBytes.Store(currentBytes + ownedBytes64)
-	if signer != nil {
-		pending := s.pendingBySigner[*signer]
-		s.pendingBySigner[*signer] = signerPending{entries: pending.entries + 1, bytes: pending.bytes + ownedBytes64}
-	}
 	job := &pendingEnvelopeJob{
 		signer:     signer,
 		envelope:   envelope,
 		ownedBytes: ownedBytes64,
 		receivedAt: receivedAt,
 	}
-	if holdPreparation {
-		job.finishPendingEnvelope = s.forkchoiceStore.BeginPendingPayloadEnvelope(key.blockRoot)
-	}
+	job.finishPendingEnvelope = s.forkchoiceStore.BeginPendingPayloadEnvelope(key.blockRoot)
 	s.pending.storeReserved(key, job)
 	return true, nil
 }
@@ -633,14 +667,6 @@ func (s *executionPayloadService) releasePendingEnvelopeAccounting(job *pendingE
 	} else {
 		s.pendingBytes.Store(currentBytes - job.ownedBytes)
 	}
-	if job.signer != nil {
-		pending := s.pendingBySigner[*job.signer]
-		if pending.entries <= 1 {
-			delete(s.pendingBySigner, *job.signer)
-		} else {
-			s.pendingBySigner[*job.signer] = signerPending{entries: pending.entries - 1, bytes: pending.bytes - min(pending.bytes, job.ownedBytes)}
-		}
-	}
 }
 
 // tryProcessPendingEnvelope retains queue ownership until validation finishes or forkchoice takes over.
@@ -660,6 +686,7 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 	}
 	seenKey := seenEnvelopeKey{key.blockRoot, job.envelope.Message.BuilderIndex}
 	if s.seenEnvelopesCache.Contains(seenKey) {
+		_ = s.validateDuplicate(block, job.envelope)
 		s.pendingLookupRetryAt.Delete(seenKey)
 		return pendingJobRemoveThenProcess
 	}
@@ -683,6 +710,7 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 			persisted, readErr := s.forkchoiceStore.ReadEnvelopeFromDisk(key.blockRoot)
 			if readErr == nil && persisted != nil && persisted.Message != nil {
+				_ = s.validateDuplicate(block, job.envelope)
 				s.pendingLookupRetryAt.Delete(seenKey)
 				s.seenEnvelopesCache.Add(seenKey, struct{}{})
 				return pendingJobRemoveThenProcess
@@ -694,6 +722,7 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 			job.processing.Store(false)
 			return pendingJobKeep
 		}
+		_ = s.validateDuplicate(block, job.envelope)
 		return pendingJobRemoveThenProcess
 	}
 	err = s.processMessage(ctx, job.envelope, job.receivedAt, &admissionToken)
@@ -729,6 +758,11 @@ func (s *executionPayloadService) publishPendingEnvelope(envelope *cltypes.Signe
 		log.Debug("Failed to encode pending execution payload envelope", "beaconBlockRoot", envelope.Message.BeaconBlockRoot, "err", err)
 		return
 	}
-	// PublishBackground logs its own admission failures.
-	_ = s.gossipManager.PublishBackground(gossip.TopicNameExecutionPayload, encoded, time.Time{})
+	forkDigest, err := s.ethClock.ComputeForkDigest(envelope.Message.Payload.SlotNumber / s.beaconCfg.SlotsPerEpoch)
+	if err != nil {
+		log.Debug("Failed to compute fork digest for pending execution payload envelope", "beaconBlockRoot", envelope.Message.BeaconBlockRoot, "err", err)
+		return
+	}
+	// RelayBackground logs its own admission failures.
+	_ = s.gossipManager.RelayBackground(forkDigest, gossip.TopicNameExecutionPayload, encoded, time.Time{})
 }

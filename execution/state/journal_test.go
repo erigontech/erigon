@@ -59,6 +59,7 @@ func TestJournalDirtySymmetry(t *testing.T) {
 		{"nonceChange", kindNonce, func(j *journal) { j.nonceChange(addr, 1, false) }},
 		{"storageChange", kindStorage, func(j *journal) { j.storageChange(addr, key, val, false) }},
 		{"codeChange", kindCode, func(j *journal) { j.codeChange(addr, accounts.Code{}, false) }},
+		{"pendingDelegationChange", kindPendingDelegation, func(j *journal) { j.pendingDelegationChange(addr, accounts.NilAddress) }},
 		{"refundChange", kindRefund, func(j *journal) { j.refundChange(7) }},
 		{"touchAccount", kindTouch, func(j *journal) { j.touchAccount(addr, false, val) }},
 		{"accessListAddAccountChange", kindAccessListAddAccount, func(j *journal) { j.accessListAddAccountChange(addr) }},
@@ -77,8 +78,8 @@ func TestJournalDirtySymmetry(t *testing.T) {
 			ctx.RecordStorageCharge(addr, key)
 		}},
 		{"frameTransient", kindFrameTransient, func(j *journal) {
-			ibs := &TransactionState{journal: j, transientStorage: transientStorage{addr: &transientSlots{}}}
-			ibs.ResetFrameTransientStorage()
+			ts := &TransactionState{journal: j, transientStorage: transientStorage{addr: &transientSlots{}}}
+			ts.ResetFrameTransientStorage()
 		}},
 	}
 
@@ -173,15 +174,15 @@ func TestJournalResetDropsEntriesItReslicesPast(t *testing.T) {
 // TestJournalRevertDropsTheEntriesItTruncates pins the same for revert: the entries a
 // revert truncates must not keep their journalExtra pinned after a following Reset.
 func TestJournalRevertDropsTheEntriesItTruncates(t *testing.T) {
-	ibs := New(NewVersionedStateReader(0, ReadSet{}, nil, nil))
+	ts := New(NewVersionedStateReader(0, ReadSet{}, nil, nil))
 	addr := accounts.InternAddress(common.Address{1})
 
-	j := ibs.journal
+	j := ts.journal
 	for range 4 {
 		j.codeChange(addr, accounts.NewCode(make([]byte, 4096)), false)
 	}
 
-	j.revert(ibs, 2)
+	j.revert(ts, 2)
 	j.Reset()
 
 	for i, e := range j.entries[:cap(j.entries)] {

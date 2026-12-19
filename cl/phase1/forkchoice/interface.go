@@ -48,12 +48,17 @@ type ForkChoiceStorageReader interface {
 	GetEth1Hash(eth2Root common.Hash) common.Hash
 	// GetFinalizedExecutionHash returns the EL block hash for finalized/justified checkpoints.
 	GetFinalizedExecutionHash(eth2Root common.Hash) common.Hash
+	GetExecutionFinalityHashes(head, finalizedFallback, safeFallback common.Hash) (common.Hash, common.Hash)
 	GetHead(auxilliaryState *state.CachingBeaconState) (common.Hash, uint64, error)
 	GetHeadNode() (ForkChoiceNode, uint64, error)
+	GetHeadExecutionHash(head ForkChoiceNode) common.Hash
+	LastExecutionHead() common.Hash
 	TryGetHeadNode() (ForkChoiceNode, bool)
 	HeadStateHasTargetShuffling(headState *state.CachingBeaconState, headRoot common.Hash, target solid.Checkpoint) bool
 	TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error)
+	ResolveTargetCommittees(target solid.Checkpoint, claimBuild func() bool) (TargetCommitteeView, error)
 	HighestSeen() uint64
+	StallObserved(currentSlot uint64) bool
 	HasImportedDescendantAfter(root common.Hash, slot uint64) bool
 	BlockProcessing() bool
 	PayloadImportInProgress(slot uint64) bool
@@ -63,8 +68,14 @@ type ForkChoiceStorageReader interface {
 	ProposerBoostRoot() common.Hash
 	GetStateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, error)
 	GetOwnedStateAtBlockRoot(blockRoot common.Hash, reuse *state.CachingBeaconState) (*state.CachingBeaconState, error)
+	// GetPooledStateAtBlockRoot returns a copy for a current root, else a replayed state. The caller
+	// calls release once done and keeps nothing from the state after that.
+	GetPooledStateAtBlockRoot(blockRoot common.Hash) (st *state.CachingBeaconState, release func(), err error)
 	// State-view callbacks must not call fork choice, mutate the state or keep it after returning.
 	ViewStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error
+	// ViewNextEpochState calls fn with the precomputed epoch-start state advanced from parentRoot to slot, if any.
+	// It must not be called inside a synced-data head view: the fork graph takes the head lock under its own lock.
+	ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error)
 	ViewCurrentStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error
 	GetFinalityCheckpoints(
 		blockRoot common.Hash,
@@ -73,7 +84,7 @@ type ForkChoiceStorageReader interface {
 	Slot() uint64
 	Time() uint64
 	Participation(epoch uint64) (*solid.ParticipationBitList, bool)
-	RandaoMixes(blockRoot common.Hash, out solid.HashListSSZ) bool
+	RandaoMix(blockRoot common.Hash, epoch uint64) (common.Hash, bool)
 	BlockRewards(root common.Hash) (*eth2.BlockRewardsCollector, bool)
 	TotalActiveBalance(root common.Hash) (uint64, bool)
 
@@ -148,16 +159,24 @@ type ForkChoiceStorageReader interface {
 	// A hit can carry an optimistic or invalidated status. A miss can mean the entry was
 	// evicted even though fork choice still tracks the payload's ancestry.
 	GetRecentExecutionPayloadStatus(executionBlockHash common.Hash) (execution_client.PayloadStatus, bool)
-	// GetExecutionPayloadGasLimit looks up a cached gas limit by execution hash. Bid gossip
-	// ignores a bid if it lacks the parent gas limit needed to check the proposer's target.
+	// GetExecutionPayloadGasLimit looks up a cached gas limit by execution hash. Used by
+	// block production; bid gossip uses GetGossipExecutionPayloadGasLimit.
 	GetExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool)
+	// GetGossipExecutionPayloadGasLimit returns the gas limit of a pre-Gloas payload imported with its
+	// block, or of a Gloas payload recorded by RecordGossipExecutionPayload after envelope gossip validation.
+	GetGossipExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool)
 }
 
 type ForkChoiceStorageWriter interface {
+	LockExecutionHead(ctx context.Context) (unlock func(), err error)
+	TryLockExecutionHead() (unlock func(), ok bool)
+	RecordExecutionHead(hash common.Hash, fcuErr error)
+	RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64)
 	BeginPayloadImport(uint64) func()
 	BeginPendingPayloadEnvelope(common.Hash) func()
 	OnAttestation(attestation *solid.Attestation, fromBlock, insert bool) error
-	OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test bool) error
+	OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test, validateKnown bool) error
+	OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error
 	// OnBlock and OnBlockWithEquivocationCheck can return nil for old blocks they ignore.
 	// Confirm initial acceptance through GetHeader before writing indices: an unvalidated
 	// state root can overwrite another block's mapping. GetBlock can expose blocks before

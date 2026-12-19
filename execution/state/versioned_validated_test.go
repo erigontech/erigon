@@ -157,13 +157,13 @@ func TestValidated_DestructedFeeRecipientHidesItsWrites(t *testing.T) {
 
 	reader := NewWithVersionMap(base, vm)
 	defer reader.Close()
-	reader.SetTxContext(1, 10)
+	reader.WithTxContext(1, 10)
 	_, err := reader.GetBalance(fee)
 	require.NoError(t, err)
 
 	writer := NewWithVersionMap(base, vm)
 	defer writer.Close()
-	writer.SetTxContext(1, 3)
+	writer.WithTxContext(1, 3)
 	require.NoError(t, writer.SetState(fee, slot, *uint256.NewInt(7)))
 	destroyed, err := writer.Selfdestruct(fee, false)
 	require.NoError(t, err)

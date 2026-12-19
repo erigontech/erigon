@@ -20,6 +20,7 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/binary"
+	"encoding/json"
 	"testing"
 	"testing/iotest"
 
@@ -82,6 +83,7 @@ func TestBlockSnapshotEncoding(t *testing.T) {
 		blk2, err := snapshot_format.ReadBlockFromSnapshot(&b, &br, &clparams.MainnetBeaconConfig)
 		require.NoError(t, err)
 
+		require.Equal(t, blk.Version().HasSyncCommittee(), blk2.Block.Body.SyncAggregate != nil)
 		hash1, err := blk.HashSSZ()
 		require.NoError(t, err)
 		hash2, err := blk2.HashSSZ()
@@ -119,6 +121,41 @@ func TestBlockSnapshotEncoding(t *testing.T) {
 			require.Equal(t, bHash, blk.Block.Body.ExecutionPayload.BlockHash)
 		}
 		require.Equal(t, hash3, hash2)
+	}
+}
+
+func TestSnapshotBlockJSONBeforeBellatrix(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			var buf bytes.Buffer
+			_, err := snapshot_format.WriteBlockForSnapshot(&buf, cltypes.NewSignedBeaconBlock(cfg, version), nil)
+			require.NoError(t, err)
+			block, err := snapshot_format.ReadBlockFromSnapshot(&buf, nil, cfg)
+			require.NoError(t, err)
+
+			if version == clparams.Phase0Version {
+				block.Block.Body.SyncAggregate = cltypes.NewSyncAggregate()
+			}
+			blinded, err := block.Blinded()
+			require.NoError(t, err)
+			for _, value := range []any{block.Block.Body, blinded.Block.Body} {
+				data, err := json.Marshal(value)
+				require.NoError(t, err)
+				var body map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(data, &body))
+				require.Contains(t, body, "eth1_data")
+				_, hasAggregate := body["sync_aggregate"]
+				if hasAggregate != (version == clparams.AltairVersion) {
+					t.Errorf("%T: sync_aggregate present = %t", value, hasAggregate)
+				}
+				for _, field := range []string{"execution_payload", "execution_payload_header", "bls_to_execution_changes", "blob_kzg_commitments"} {
+					if _, ok := body[field]; ok {
+						t.Errorf("%T: unexpected field %s", value, field)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -177,6 +214,20 @@ func TestPreMergeBellatrixBlockSkipsExecutionLookup(t *testing.T) {
 	// Execution payload should preserve zero values
 	require.Equal(t, uint64(0), readBack.Block.Body.ExecutionPayload.BlockNumber)
 	require.Equal(t, common.Hash{}, readBack.Block.Body.ExecutionPayload.BlockHash)
+}
+
+func TestBlockReadersRejectUnsupportedVersion(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+	frame := writeBlockFrame(t, block)
+	frame[0] = byte(clparams.HighestStateVersion + 1)
+
+	_, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), nil, cfg)
+	require.ErrorContains(t, err, "unsupported snapshot block version")
+	_, _, _, err = snapshot_format.ReadBlockHeaderFromSnapshotWithExecutionData(bytes.NewReader(frame), cfg)
+	require.ErrorContains(t, err, "unsupported snapshot block version")
+	_, err = snapshot_format.ReadBeaconBlockBodyFromSnapshotForIntegrity(bytes.NewReader(frame), cfg)
+	require.ErrorContains(t, err, "unsupported snapshot block version")
 }
 
 func TestIntegrityBlockReadersRejectNonCanonicalSSZ(t *testing.T) {

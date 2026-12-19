@@ -1011,11 +1011,13 @@ func TestUnpackIntegerOutOfRange(t *testing.T) {
 	}
 }
 
-// TestReadIntegerRejectsWrongWordLength checks that ReadInteger accepts only a
-// single 32-byte ABI word: a shorter input must return an error rather than
-// panic on the derived padding index, and a longer input must be rejected
-// rather than decoded as an out-of-range value.
-func TestReadIntegerRejectsWrongWordLength(t *testing.T) {
+// TestReadIntegerRejectsMalformedInput checks that ReadInteger derives the
+// padding index only after validating both the word length and the integer
+// width. A word that is not exactly 32 bytes, and a Type whose Size is not a
+// multiple of 8 in [8, 256] (reachable because Type has exported fields), must
+// return an error rather than panic on the derived index or decode a value of
+// an unintended width.
+func TestReadIntegerRejectsMalformedInput(t *testing.T) {
 	t.Parallel()
 	int256, err := NewType("int256", "", nil)
 	if err != nil {
@@ -1025,6 +1027,7 @@ func TestReadIntegerRejectsWrongWordLength(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	word := make([]byte, 32)
 	cases := []struct {
 		name string
 		typ  Type
@@ -1034,6 +1037,11 @@ func TestReadIntegerRejectsWrongWordLength(t *testing.T) {
 		{"empty uint64", uint64Ty, nil},
 		{"long int256", int256, append(make([]byte, 32), 0x7f)},
 		{"long uint64", uint64Ty, make([]byte, 33)},
+		{"int width 0", Type{T: IntTy, Size: 0}, word},
+		{"int width 264", Type{T: IntTy, Size: 264}, word},
+		{"uint width 264", Type{T: UintTy, Size: 264}, word},
+		{"uint width 9", Type{T: UintTy, Size: 9}, word},
+		{"int width 7", Type{T: IntTy, Size: 7}, word},
 	}
 	for _, tc := range cases {
 		func() {

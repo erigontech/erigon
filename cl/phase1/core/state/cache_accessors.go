@@ -47,18 +47,10 @@ func (b *CachingBeaconState) GetActiveValidatorsIndices(epoch uint64) []uint32 {
 		return cachedIndicies
 	}
 
-	decisionRoot, lookaheadRoot, ok := b.shufflingDecisionRoots(epoch)
+	cachedIndicies, lookaheadRoot, ok := caches.GetActiveValidators(b.BeaconConfig(), epoch, b.shufflingDecisionRootsAtSlot)
 	if ok {
-		if cachedIndicies, hit := caches.ActiveValidatorsCacheGlobal.Get(epoch, decisionRoot); hit && len(cachedIndicies) > 0 {
-			b.activeValidatorsCache.Add(epoch, cachedIndicies)
-			return cachedIndicies
-		}
-		if lookaheadRoot != (common.Hash{}) {
-			if cachedIndicies, hit := caches.LookaheadActiveValidatorsCacheGlobal.Get(epoch, lookaheadRoot); hit && len(cachedIndicies) > 0 {
-				b.activeValidatorsCache.Add(epoch, cachedIndicies)
-				return cachedIndicies
-			}
-		}
+		b.activeValidatorsCache.Add(epoch, cachedIndicies)
+		return cachedIndicies
 	}
 
 	// Compute active validators
@@ -81,12 +73,7 @@ func (b *CachingBeaconState) GetActiveValidatorsIndices(epoch uint64) []uint32 {
 	return indicies
 }
 
-func (b *CachingBeaconState) shufflingDecisionRoots(epoch uint64) (common.Hash, common.Hash, bool) {
-	if epoch < 2 {
-		return common.Hash{}, common.Hash{}, false
-	}
-	slotsPerEpoch := b.BeaconConfig().SlotsPerEpoch
-	decisionSlot := (epoch-1)*slotsPerEpoch - 1
+func (b *CachingBeaconState) shufflingDecisionRootsAtSlot(decisionSlot uint64) (common.Hash, common.Hash, bool) {
 	if decisionSlot > b.Slot() {
 		return common.Hash{}, common.Hash{}, false
 	}
@@ -139,16 +126,8 @@ func (b *CachingBeaconState) ComputeCommittee(
 	if shuffledIndicesInterface, ok := b.shuffledSetsCache.Get(seed); ok {
 		shuffledIndicies = shuffledIndicesInterface
 	} else {
-		decisionRoot, lookaheadRoot, ok := b.shufflingDecisionRoots(epoch)
-		if ok {
-			if cachedIndicies, hit := caches.ShuffledIndiciesCacheGlobal.Get(epoch, decisionRoot); hit {
-				shuffledIndicies = cachedIndicies
-			} else if lookaheadRoot != (common.Hash{}) {
-				if cachedIndicies, hit := caches.LookaheadShuffledIndiciesCacheGlobal.Get(epoch, lookaheadRoot); hit {
-					shuffledIndicies = cachedIndicies
-				}
-			}
-		}
+		var lookaheadRoot common.Hash
+		shuffledIndicies, lookaheadRoot, _ = caches.GetShuffledIndicies(beaconConfig, epoch, b.shufflingDecisionRootsAtSlot)
 		if shuffledIndicies == nil {
 			shuffledIndicies = make([]uint32, lenIndicies)
 			start := time.Now()
@@ -424,7 +403,7 @@ func (b *CachingBeaconState) ComputeNextSyncCommittee() (*solid.SyncCommittee, e
 	activeValidatorIndicies := b.GetActiveValidatorsIndices(epoch)
 	activeValidatorCount := uint64(len(activeValidatorIndicies))
 	if activeValidatorCount == 0 {
-		return nil, fmt.Errorf("cannot compute next sync committee: no active validators at epoch %d", epoch)
+		return nil, fmt.Errorf("cannot compute next sync committee: %w at epoch %d", ErrNoActiveValidators, epoch)
 	}
 	mixPosition := (epoch + beaconConfig.EpochsPerHistoricalVector - beaconConfig.MinSeedLookahead - 1) %
 		beaconConfig.EpochsPerHistoricalVector
@@ -682,6 +661,10 @@ func (b *CachingBeaconState) ComputePTC(slot uint64) ([]uint64, error) {
 			return nil, err
 		}
 		indices = append(indices, committee...)
+	}
+
+	if len(indices) == 0 && len(b.GetActiveValidatorsIndices(epoch)) == 0 {
+		return nil, fmt.Errorf("ComputePTC: %w at epoch %d", ErrNoActiveValidators, epoch)
 	}
 
 	// compute_balance_weighted_selection with shuffle_indices=false

@@ -472,12 +472,20 @@ func (p *aggregationPoolImpl) GetAggregatationByRootAndCommittee(root common.Has
 		committeeIndex: committeeIndex,
 	}
 	if entry, exist := p.aggregatesInCommittee[key]; exist {
-		return entry.attestation
+		return nonInfiniteOrNil(entry.attestation)
 	}
 	if entry, exist := p.refused[slotCommittee{slot: slot, committee: committeeIndex}][root]; exist {
-		return entry.attestation
+		return nonInfiniteOrNil(entry.attestation)
 	}
 	return nil
+}
+
+// nonInfiniteOrNil hides an aggregate whose signature is the point at infinity: it cannot verify.
+func nonInfiniteOrNil(att *solid.Attestation) *solid.Attestation {
+	if att.Signature == common.Bytes96(bls.InfiniteSignature) {
+		return nil
+	}
+	return att
 }
 
 func (p *aggregationPoolImpl) Aggregates() []*solid.Attestation {
@@ -485,7 +493,9 @@ func (p *aggregationPoolImpl) Aggregates() []*solid.Attestation {
 	defer p.aggregatesLock.RUnlock()
 	aggregates := make([]*solid.Attestation, 0, len(p.aggregatesInCommittee))
 	for _, entry := range p.aggregatesInCommittee {
-		aggregates = append(aggregates, entry.attestation)
+		if att := nonInfiniteOrNil(entry.attestation); att != nil {
+			aggregates = append(aggregates, att)
+		}
 	}
 	return aggregates
 }
@@ -585,11 +595,8 @@ func (p *aggregationPoolImpl) maxCommitteeAggregates() int {
 	return 2 * int(p.beaconConfig.SlotsPerEpoch*p.beaconConfig.MaxCommitteesPerSlot) * maxDataPerCommittee
 }
 
+// slotIsStale reports whether gossip no longer accepts attestations for targetSlot, so that the pool keeps an
+// aggregate for as long as gossip can still add votes to it.
 func (p *aggregationPoolImpl) slotIsStale(targetSlot uint64) bool {
-	curSlot := p.ethClock.GetCurrentSlot()
-	if curSlot <= targetSlot {
-		// Avoid subtracting unsigned integers
-		return false
-	}
-	return curSlot-targetSlot > p.netConfig.AttestationPropagationSlotRange
+	return eth_clock.AttestationGossipWindowEnded(p.beaconConfig, p.netConfig, p.ethClock, p.ethClock.Now(), targetSlot)
 }

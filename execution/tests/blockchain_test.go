@@ -2411,11 +2411,11 @@ type blockEndLogEngine struct {
 	calls    int
 }
 
-func (e *blockEndLogEngine) Finalize(config *libchain.Config, header *types.Header, ibs *state.TransactionState,
+func (e *blockEndLogEngine) Finalize(config *libchain.Config, header *types.Header, ts *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader rules.ChainReader,
 	syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
-	if _, err := e.FakeEthash.Finalize(config, header, ibs, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger); err != nil {
+	if _, err := e.FakeEthash.Finalize(config, header, ts, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger); err != nil {
 		return nil, err
 	}
 	for range e.calls {
@@ -2426,11 +2426,11 @@ func (e *blockEndLogEngine) Finalize(config *libchain.Config, header *types.Head
 	return nil, nil
 }
 
-func (e *blockEndLogEngine) FinalizeAndAssemble(chainConfig *libchain.Config, header *types.Header, ibs *state.TransactionState,
+func (e *blockEndLogEngine) FinalizeAndAssemble(chainConfig *libchain.Config, header *types.Header, ts *state.TransactionState,
 	txs types.Transactions, uncles []*types.Header, r types.Receipts, withdrawals []*types.Withdrawal,
 	chainReader rules.ChainReader, syscall rules.SystemCall, call rules.Call, logger log.Logger,
 ) (*types.Block, types.FlatRequests, error) {
-	if _, err := e.Finalize(chainConfig, header, ibs, uncles, r, withdrawals, chainReader, syscall, false, logger); err != nil {
+	if _, err := e.Finalize(chainConfig, header, ts, uncles, r, withdrawals, chainReader, syscall, false, logger); err != nil {
 		return nil, nil, err
 	}
 	return types.NewBlock(header, txs, uncles, r, withdrawals, nil), nil, nil
@@ -2524,7 +2524,7 @@ func TestParallelStepEdgeFoldsMatchSerial(t *testing.T) {
 			ethconfig.Defaults.Sync.ExecWorkerCount = 4
 			m := execmoduletester.New(t, execmoduletester.WithKey(keys[0]),
 				execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 60_000_000}),
-				execmoduletester.WithExperimentalBAL(), execmoduletester.WithStepSize(8))
+				execmoduletester.WithStepSize(8))
 			signer := types.LatestSignerForChainID(config.ChainID)
 			nonces := make([]uint64, len(keys))
 			var deployed []common.Address
@@ -2594,7 +2594,7 @@ func TestParallelStepEdgeKeepsRevivedStorage(t *testing.T) {
 	ethconfig.Defaults.Sync.ExecWorkerCount = 4
 	m := execmoduletester.New(t, execmoduletester.WithKey(key),
 		execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 60_000_000}),
-		execmoduletester.WithExperimentalBAL(), execmoduletester.WithStepSize(8))
+		execmoduletester.WithStepSize(8))
 	signer := types.LatestSignerForChainID(config.ChainID)
 	gasPrice := uint256.NewInt(10_000_000_000)
 	chainPack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
@@ -2647,7 +2647,7 @@ func TestParallelSameBlockDeployCallFuzz(t *testing.T) {
 				alloc[crypto.PubkeyToAddress(key.PublicKey)] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
 			}
 			ethconfig.Defaults.Sync.ExecWorkerCount = 4
-			m := execmoduletester.New(t, execmoduletester.WithKey(keys[0]), execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc}), execmoduletester.WithExperimentalBAL())
+			m := execmoduletester.New(t, execmoduletester.WithKey(keys[0]), execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc}))
 			signer := types.LatestSignerForChainID(config.ChainID)
 			nonces := make([]uint64, len(keys))
 			var deployed []common.Address

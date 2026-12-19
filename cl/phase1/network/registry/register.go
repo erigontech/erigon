@@ -19,6 +19,7 @@ import (
 func RegisterGossipServices(
 	gm *gossip.GossipManager,
 	forkChoiceReader forkchoice.ForkChoiceStorageReader,
+	publishedHeadMatches func() bool,
 	ethClock eth_clock.EthereumClock,
 	beaconCfg *clparams.BeaconChainConfig,
 	activeValidatorCount func() uint64,
@@ -40,6 +41,7 @@ func RegisterGossipServices(
 	executionPayloadBidService services.ExecutionPayloadBidService,
 ) {
 	waitReady := withHeadSlotReady(forkChoiceReader, ethClock)
+	stallWaitReady := withHeadSlotReadyOrStall(forkChoiceReader, ethClock, publishedHeadMatches)
 
 	var subscribed, expired int
 	add := func(s, e int) {
@@ -50,47 +52,42 @@ func RegisterGossipServices(
 	// register services
 	// For the topics registered without a per-peer limiter, see withRateLimiterByPeer.
 	add(gossip.RegisterGossipService(gm, blockService))
-	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady))
-	add(gossip.RegisterGossipService(gm, aggregateAndProofService, waitReady, withAggregateAndProofRateLimiter(beaconCfg)))
-	add(gossip.RegisterGossipService(gm, syncCommitteeMessagesService, waitReady, withSyncCommitteeMessageRateLimiter(beaconCfg)))
-	add(gossip.RegisterGossipService(gm, attesterSlashingService, waitReady))
+	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady, gossip.WithBeginVersion(clparams.AltairVersion)))
+	add(gossip.RegisterGossipService(gm, aggregateAndProofService, stallWaitReady, withAggregateAndProofRateLimiter(beaconCfg)))
+	add(gossip.RegisterGossipService(gm, syncCommitteeMessagesService, waitReady, gossip.WithBeginVersion(clparams.AltairVersion), withSyncCommitteeMessageRateLimiter(beaconCfg)))
+	// Attester slashings keep a per-peer limiter: their signatures are verified under the fork-choice write lock.
+	add(gossip.RegisterGossipService(gm, attesterSlashingService, waitReady, withRateLimiterByPeer(2, 8)))
 	add(gossip.RegisterGossipService(gm, voluntaryExitService, waitReady))
-	add(gossip.RegisterGossipService(gm, blsToExecutionChangeService, waitReady))
+	add(gossip.RegisterGossipService(gm, blsToExecutionChangeService, waitReady, gossip.WithBeginVersion(clparams.CapellaVersion)))
 	add(gossip.RegisterGossipService(gm, proposerSlashingService, waitReady))
 	attestationWindow := 6 * time.Second
-	add(gossip.RegisterGossipService(gm, attestationService, waitReady, withPeerTimeBasedRateLimiter(attestationWindow, func() int {
+	add(gossip.RegisterGossipService(gm, attestationService, stallWaitReady, withPeerTimeBasedRateLimiter(attestationWindow, func() int {
 		return max(250, int(gm.ExpectedAttestations(attestationWindow, activeValidatorCount())*3/2))
 	})))
-	add(gossip.RegisterGossipService(gm, blobService, withEndVersion(clparams.FuluVersion), withGlobalTimeBasedRateLimiter(6*time.Second, func() int { return 32 })))
+	add(gossip.RegisterGossipService(gm, blobService, gossip.WithBeginVersion(clparams.DenebVersion), gossip.WithEndVersion(clparams.FuluVersion), withGlobalTimeBasedRateLimiter(6*time.Second, func() int { return 32 })))
 	// fulu
-	add(gossip.RegisterGossipService(gm, dataColumnSidecarService, withBeginVersion(clparams.FuluVersion)))
+	add(gossip.RegisterGossipService(gm, dataColumnSidecarService, gossip.WithBeginVersion(clparams.FuluVersion)))
 	// gloas
-	add(gossip.RegisterGossipService(gm, executionPayloadService, waitReady, withBeginVersion(clparams.GloasVersion), withRateLimiterByPeer(2, 4)))
-	add(gossip.RegisterGossipService(gm, payloadAttestationService, waitReady, withBeginVersion(clparams.GloasVersion), withPayloadAttestationRateLimiter()))
+	add(gossip.RegisterGossipService(gm, executionPayloadService, waitReady, gossip.WithBeginVersion(clparams.GloasVersion), withRateLimiterByPeer(2, 4)))
+	add(gossip.RegisterGossipService(gm, payloadAttestationService, waitReady, gossip.WithBeginVersion(clparams.GloasVersion), withPayloadAttestationRateLimiter()))
 	add(gossip.RegisterGossipService(gm, proposerPreferencesService, waitReady, withProposerPreferencesRateLimiter(beaconCfg)))
 	// Bids keep a per-peer limiter: a local proposer decodes and verifies bids past the forwarding limit.
-	add(gossip.RegisterGossipService(gm, executionPayloadBidService, waitReady, withBeginVersion(clparams.GloasVersion), withRateLimiterByPeer(8, 16)))
+	add(gossip.RegisterGossipService(gm, executionPayloadBidService, waitReady, gossip.WithBeginVersion(clparams.GloasVersion), withRateLimiterByPeer(8, 16)))
 
 	log.Info("[GossipManager] Registered services", "subscribed", subscribed, "expired", expired)
 }
 
 func withHeadSlotReady(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethClock eth_clock.EthereumClock) gossip.ConditionFunc {
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
-		return forkChoiceReader.HighestSeen()+8 >= ethClock.GetCurrentSlot()
+		return forkchoice.HeadSlotReady(forkChoiceReader.HighestSeen(), ethClock.GetCurrentSlot())
 	}
 }
 
-// withBeginVersion returns a condition that checks if the current version is greater than or equal to the begin version
-func withBeginVersion(beginVersion clparams.StateVersion) gossip.ConditionFunc {
+func withHeadSlotReadyOrStall(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethClock eth_clock.EthereumClock, publishedHeadMatches func() bool) gossip.ConditionFunc {
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
-		return curVersion >= beginVersion
-	}
-}
-
-// withEndVersion returns a condition that checks if the current version is less than the end version
-func withEndVersion(endVersion clparams.StateVersion) gossip.ConditionFunc {
-	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
-		return curVersion < endVersion
+		currentSlot := ethClock.GetCurrentSlot()
+		return forkchoice.HeadSlotReady(forkChoiceReader.HighestSeen(), currentSlot) ||
+			(forkChoiceReader.StallObserved(currentSlot) && publishedHeadMatches())
 	}
 }
 

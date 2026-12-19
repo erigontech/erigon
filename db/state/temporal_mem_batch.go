@@ -25,6 +25,7 @@ import (
 	"hash/maphash"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -101,8 +102,8 @@ type TemporalMemBatch struct {
 	// step entries for the same real key (e.g. a commitment branch that was
 	// written in both step N and N+1 during forward execution). Collapsing
 	// these — as unwindChangeset does — loses every step except the one that
-	// happened to be iterated last, leaving orphan domain entries at steps
-	// above the unwind target.
+	// happened to be iterated last, so the unwind can put back the wrong
+	// value at the target step.
 	unwindChangesetRaw *[kv.DomainLen][]kv.DomainEntryDiff
 
 	metrics *kvmetrics.DomainMetrics
@@ -580,6 +581,18 @@ func (sd *TemporalMemBatch) IteratePrefix(domain kv.Domain, prefix []byte, roTx 
 		}
 		return it(k, v)
 	}
+	if roTx == nil {
+		if domain != kv.StorageDomain {
+			return fmt.Errorf("IteratePrefix: %s without a tx is not supported", domain)
+		}
+		for ok := ramIter.Seek(string(prefix)); ok && strings.HasPrefix(ramIter.Key(), string(prefix)); ok = ramIter.Next() {
+			vals := ramIter.Value()
+			if cont, err := wrappedIt(common.ToBytesZeroCopy(ramIter.Key()), vals[len(vals)-1].data); err != nil || !cont {
+				return err
+			}
+		}
+		return nil
+	}
 	return AggTx(roTx).d[domain].debugIteratePrefixLatest(prefix, ramIter, wrappedIt, roTx)
 }
 
@@ -789,7 +802,7 @@ func (sd *TemporalMemBatch) Unwind(unwindToTxNum uint64, changeset *[kv.DomainLe
 			}
 
 			// unwindChangesetRaw preserves every (key, step) entry — Flush needs
-			// the full list to delete every orphan step entry from MDBX.
+			// the full list to put back the right value at the target step.
 			unwindChangesetRaw[domain] = append(unwindChangesetRaw[domain][:0], changes...)
 
 			for _, change := range changes {

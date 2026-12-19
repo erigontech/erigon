@@ -35,9 +35,11 @@ const (
 	// that doesn't validate block content, just that snapshots aren't corrupted.
 	Blocks Check = "Blocks"
 
-	// HeaderNoGaps verifies canonical block header chain has no gaps. Ensures every block
-	// number from 1 to the tip has a header and body in the database. Detects missing blocks
-	// or orphaned blocks in the canonical chain.
+	// HeaderNoGaps checks the header numbers the block reader returns for the first and last block of
+	// each visible frozen header segment, then verifies the canonical chain in the database, from the
+	// first block above the frozen files to the block below the Headers stage progress: each block
+	// has a header and a body whose txns are stored under consecutive ids and match the header's
+	// TxHash. A sender row may be absent or empty; otherwise it holds one sender per txn.
 	HeaderNoGaps Check = "HeaderNoGaps"
 
 	// BlocksTxnID verifies transaction ID consistency in block snapshots. Checks that
@@ -115,6 +117,8 @@ const (
 	// publishing snapshots for external distribution.
 	Publishable Check = "Publishable"
 
+	AccessorSalt Check = "AccessorSalt"
+
 	// ReceiptRootIntegrity verifies that receipts from RCache domain produce receipt roots
 	// matching block headers. Reads receipts from RCache, computes the receipt root via
 	// DeriveSha, and compares it with block.header.ReceiptHash. Similar to StateRootVerifyByHistory
@@ -140,9 +144,9 @@ const (
 
 	CaplinState Check = "CaplinState"
 
-	// TorrentPieces re-hashes data files against their .torrent piece hashes. It runs as a
-	// pre-pass rather than from the check loop, because only --file-integrity-cache enables
-	// it, but it is named so --skip-check can turn it off like any other check.
+	// TorrentPieces re-hashes data files against their .torrent piece hashes. With
+	// --file-integrity-cache it runs as a pre-pass, otherwise from the check loop when
+	// --check names it. --skip-check turns it off like any other check.
 	TorrentPieces Check = "TorrentPieces"
 
 	// CodeHash verifies that the code domain holds the code of each account's code hash: in the
@@ -159,7 +163,7 @@ const (
 // FastChecks is ordered cheapest → heaviest so time-budgeted runs give unused
 // budget to the heavier checks at the tail.
 var FastChecks = []Check{
-	Publishable, HeaderNoGaps, BlocksTxnID, Blocks, CaplinStateRoots,
+	Publishable, AccessorSalt, HeaderNoGaps, BlocksTxnID, Blocks, CaplinStateRoots,
 	ReceiptsNoDups, RCacheNoDups, ReceiptRootIntegrity, InvertedIndex, CommitmentRoot, CommitmentKvi,
 	HistoryNoSystemTxs, CommitmentHistVal, StateRootVerifyByHistory,
 }

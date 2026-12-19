@@ -253,7 +253,18 @@ func CheckMixedCommitmentFiles(d datadir.Dirs) error {
 	return nil
 }
 
+// CheckChaindataSchema refuses a chaindata whose domain values still have the old keys.
+func CheckChaindataSchema(db kv.RoDB) error {
+	if !kv.HasLegacyDomainVals(db) {
+		return nil
+	}
+	return fmt.Errorf("%s has an older DB schema: start Erigon once to upgrade it to %d.%d", db.Path(), kv.DBSchemaVersion.Major, kv.DBSchemaVersion.Minor)
+}
+
 func CheckChaindataTrie(ctx context.Context, db kv.RoDB, d datadir.Dirs) error {
+	if err := CheckChaindataSchema(db); err != nil {
+		return err
+	}
 	v3 := statecfg.ExperimentalCommitmentV3
 	ownKey, otherKey := commitment.KeyCommitmentState, commitment.KeyCommitmentV3State
 	if v3 {
@@ -261,10 +272,15 @@ func CheckChaindataTrie(ctx context.Context, db kv.RoDB, d datadir.Dirs) error {
 	}
 	var ownFound, otherFound bool
 	if err := db.View(ctx, func(tx kv.Tx) (err error) {
-		if otherFound, err = tx.Has(kv.TblCommitmentVals, otherKey); err != nil || !otherFound {
+		c, err := tx.Cursor(kv.TblCommitmentVals)
+		if err != nil {
 			return err
 		}
-		ownFound, err = tx.Has(kv.TblCommitmentVals, ownKey)
+		defer c.Close()
+		if _, _, otherFound, err = seekVals(c, nil, otherKey, 0, kv.NoStepBound); err != nil || !otherFound {
+			return err
+		}
+		_, _, ownFound, err = seekVals(c, nil, ownKey, 0, kv.NoStepBound)
 		return err
 	}); err != nil || !otherFound {
 		return err

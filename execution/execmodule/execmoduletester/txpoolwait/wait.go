@@ -27,6 +27,22 @@ import (
 	"github.com/erigontech/erigon/txnprovider/txpool"
 )
 
+// WaitForStartup waits for an enabled pool to finish restoring persisted transactions.
+// The pool can already have processed the first block while restoration is still in progress.
+func WaitForStartup(ctx context.Context, pool *txpool.TxPool, timeout time.Duration) error {
+	if pool == nil {
+		return nil
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for !pool.Started() {
+		if err := common.Sleep(waitCtx, time.Millisecond); err != nil {
+			return fmt.Errorf("transaction pool did not finish startup: %w", err)
+		}
+	}
+	return nil
+}
+
 func WaitForParent(ctx context.Context, db kv.RoDB, blockReader dbservices.FullBlockReader, pool *txpool.TxPool, parentHash common.Hash) error {
 	if pool == nil {
 		return nil

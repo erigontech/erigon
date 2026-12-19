@@ -41,6 +41,7 @@ import (
 )
 
 func TestTorrentHashesReturnsErrorOnUnreadableTorrent(t *testing.T) {
+	includeAllTorrentPaths(t)
 	dataDir := t.TempDir()
 	dirs := datadir.New(dataDir)
 	corrupt := filepath.Join(dirs.SnapDomain, "v1.1-accounts.0-64.kv.torrent")
@@ -136,7 +137,7 @@ func TestDownloaderRefusesChaindataOfTheOtherTrie(t *testing.T) {
 		if err := rawdb.WriteChainConfig(tx, spec.GenesisHash, spec.Config); err != nil {
 			return err
 		}
-		return tx.Put(kv.TblCommitmentVals, commitment.KeyCommitmentState, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1})
+		return tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, commitment.KeyCommitmentState...), []byte{1})
 	}))
 	db.Close()
 

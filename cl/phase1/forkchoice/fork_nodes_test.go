@@ -91,7 +91,7 @@ func TestForkNodesSwitchesWeightsAtGloasBoundary(t *testing.T) {
 		{name: "last pre-Gloas slot", slot: 31, weight: 17},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f.timeMs.Store(test.slot * f.beaconCfg.SecondsPerSlot * 1000)
+			f.setTimeWithSlotStartsRun(test.slot * f.beaconCfg.SecondsPerSlot * 1000)
 
 			require.Equal(t, []ForkNode{{
 				Slot: 11, BlockRoot: root, Weight: test.weight, Validity: "valid",
@@ -120,7 +120,7 @@ func TestForkNodesUsesStoreCheckpointsForAnchor(t *testing.T) {
 	f.justifiedCheckpoint.Store(justified)
 	f.finalizedCheckpoint.Store(finalized)
 	f.checkpointStates.Store(justified, cs)
-	f.timeMs.Store(98 * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun(98 * f.beaconCfg.SecondsPerSlot * 1000)
 
 	want := []ForkNode{
 		{Slot: 11, BlockRoot: anchorRoot, JustifiedEpoch: 3, FinalizedEpoch: 2, Weight: 32, Validity: "valid"},
@@ -138,7 +138,7 @@ func TestForkNodesDoesNotUseStoreCheckpointsForAncestorAnchor(t *testing.T) {
 	graph.anchorRoot = anchorRoot
 	f.beaconCfg.GloasForkEpoch = 100
 	f.beaconCfg.InitializeForkSchedule()
-	f.timeMs.Store(65 * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun(65 * f.beaconCfg.SecondsPerSlot * 1000)
 
 	justifiedRoot := common.Hash{0xbb}
 	addForkNodesTestBlock(f, graph, justifiedRoot, anchorRoot, 64)
@@ -203,13 +203,13 @@ func TestForkNodesGloasRefreshesWeightWhenFilteredTreeBecomesEmpty(t *testing.T)
 		balances: []uint64{32, 16}, actives: []byte{3}, slasheds: []byte{0},
 	})
 	f.unrealizedJustifications.Store(root, solid.Checkpoint{Epoch: 2, Root: root})
-	f.timeMs.Store(4 * f.beaconCfg.SlotsPerEpoch * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun(4 * f.beaconCfg.SlotsPerEpoch * f.beaconCfg.SecondsPerSlot * 1000)
 
 	_, _, err := f.GetHeadNode()
 	require.NoError(t, err)
 
 	f.setLatestMessage(1, LatestMessage{Slot: 12, Root: root})
-	f.timeMs.Store(5 * f.beaconCfg.SlotsPerEpoch * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun(5 * f.beaconCfg.SlotsPerEpoch * f.beaconCfg.SecondsPerSlot * 1000)
 	f.headHash = common.Hash{}
 
 	require.Equal(t, []ForkNode{{
@@ -224,7 +224,7 @@ func TestForkNodesGloasIncludesProposerBoost(t *testing.T) {
 		addForkNodesTestBlock(f, graph, childRoot, root, 13)
 		f.updateChildren(11, root, childRoot)
 	}
-	f.timeMs.Store(13 * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun(13 * f.beaconCfg.SecondsPerSlot * 1000)
 	f.checkpointStates.Store(f.JustifiedCheckpoint(), &checkpointState{
 		beaconConfig: f.beaconCfg, validatorSetSize: 3,
 		balances: []uint64{100, 90, 3010}, actives: []byte{7}, slasheds: []byte{0},
@@ -281,7 +281,7 @@ func TestForkNodesGloasBoostArrivesAfterPreparation(t *testing.T) {
 	childRoot := common.Hash{0xbb}
 	addForkNodesTestBlock(f, graph, childRoot, root, 13)
 	f.updateChildren(11, root, childRoot)
-	f.timeMs.Store(13 * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun(13 * f.beaconCfg.SecondsPerSlot * 1000)
 	f.proposerBoostRoot.Store(childRoot)
 
 	require.Equal(t, []ForkNode{{
@@ -304,7 +304,7 @@ func TestForkNodesGloasIgnoresBoostOutsideSubtree(t *testing.T) {
 	}
 	graph.blocks[root].Block.ParentRoot = commonRoot
 	graph.headers[root].ParentRoot = commonRoot
-	f.timeMs.Store(11 * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun(11 * f.beaconCfg.SecondsPerSlot * 1000)
 	balances := make([]uint64, 16)
 	for i := range balances {
 		balances[i] = 32
@@ -337,7 +337,7 @@ func TestForkNodesGloasBoostRequiresBlockAncestry(t *testing.T) {
 
 	boostRoot := common.Hash{0xbb}
 	graph.headers[boostRoot] = &cltypes.BeaconBlockHeader{Slot: 13, ParentRoot: root}
-	f.timeMs.Store(13 * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun(13 * f.beaconCfg.SecondsPerSlot * 1000)
 	f.proposerBoostRoot.Store(boostRoot)
 	require.False(t, f.isAncestor(
 		ForkChoiceNode{Root: boostRoot, PayloadStatus: cltypes.PayloadStatusPending},

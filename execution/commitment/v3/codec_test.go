@@ -18,6 +18,7 @@ package v3
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"math/rand"
 	randv2 "math/rand/v2"
 	"slices"
@@ -873,4 +874,193 @@ func TestComputeLeafRefsRejectsOversizedStorageValue(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Nil(t, refs)
+}
+
+type leafRefFixture struct {
+	key, data []byte
+	mask      uint16
+	hashes    [][32]byte
+}
+
+func leafRefFixtures(t *testing.T) []leafRefFixture {
+	t.Helper()
+	var fixtures []leafRefFixture
+	add := func(key, data []byte, n *node) {
+		t.Helper()
+		depth := int(key[len(key)-1])
+		require.NoError(t, Validate(data, depth))
+		f := leafRefFixture{key: key, data: data}
+		for nib := range 16 {
+			if depth == 0 || n.leafMask&(1<<nib) == 0 {
+				continue
+			}
+			ref, err := foldLeaf(n, nib, false, nil)
+			require.NoError(t, err)
+			if len(ref) == 32 {
+				f.mask |= 1 << nib
+				f.hashes = append(f.hashes, [32]byte(ref))
+			}
+		}
+		fixtures = append(fixtures, f)
+	}
+
+	for _, seed := range []commitmenttest.Seed{19, 83} {
+		ctx := newMockContext()
+		accounts := commitmenttest.Generate(seed, commitmenttest.SequenceSpec{Kind: "one-slot", BatchSizes: []int{192}})
+		slots := commitmenttest.Generate(seed+1, commitmenttest.SequenceSpec{Kind: "whale", Count: 240})
+		runV3(t, ctx, v3Config{workers: 1, feed: true}, append(accounts.Rounds[0], slots.Rounds[0]...))
+		var h RecordHasher
+		for _, key := range slices.Sorted(maps.Keys(ctx.branches)) {
+			tag, addr, err := h.parseKey([]byte(key))
+			require.NoError(t, err)
+			n, err := unfold(ctx, h.path, tag, addr)
+			require.NoError(t, err)
+			add([]byte(key), ctx.branches[key], n)
+		}
+	}
+
+	for count := 0; count <= 16; count++ {
+		n := newNode(PlaneStorage, bytes.Repeat([]byte{6}, 63)...)
+		for nib := range 16 {
+			size := 27
+			if (nib*7)%16 < count {
+				size = 28 + nib%5
+			}
+			n.addLeaf(nib, 0, bytes.Repeat([]byte{byte(1 + nib%5)}, size)...)
+		}
+		add(StorageNodeKey([32]byte{9}, n.path, nil), encodeRecord(n, 63, nil), n)
+		require.Len(t, fixtures[len(fixtures)-1].hashes, count)
+	}
+
+	n := newNode(PlaneAccount, 7)
+	for nib := range 16 {
+		update := commitment.Update{Nonce: ^uint64(nib), CodeHash: common.Hash{byte(nib + 1)}}
+		update.Balance.SetAllOne()
+		value := EncodeAccountLeaf(&update, empty.RootHash[:], nil)
+		n.addLeaf(nib, byte(nib), value...)
+	}
+	data := encodeRecord(n, 1, nil)
+	add(AccountNodeKey(n.path, nil), data, n)
+	add([]byte{PlaneAccount, 1}, data, n)
+	return fixtures
+}
+
+func TestComputeLeafRefsPreservesMaskAndFoldedRefs(t *testing.T) {
+	for _, f := range leafRefFixtures(t) {
+		refs, err := ComputeLeafRefs(f.key, f.data)
+		require.NoError(t, err, "key %x", f.key)
+		if len(f.hashes) == 0 {
+			require.Nil(t, refs, "key %x", f.key)
+			continue
+		}
+		require.Equal(t, &commitment.LeafRefs{Mask: f.mask, Refs: f.hashes}, refs, "key %x", f.key)
+	}
+}
+
+// Two batches over the two halves of the fixtures, the first with a record that fails in the middle, give the same
+// refs as ComputeLeafRefs, and the second Hash leaves the refs of the first one as they were.
+func TestLeafRefBatchMatchesComputeLeafRefs(t *testing.T) {
+	bad := newNode(PlaneAccount, 3)
+	bad.addLeaf(2, 5, 0)
+	bad.addLeaf(11, 9, 0xff)
+	badKey, badData := AccountNodeKey(bad.path, nil), encodeRecord(bad, 1, nil)
+	fixtures := leafRefFixtures(t)
+	got := make([]*commitment.LeafRefs, len(fixtures))
+	var b LeafRefBatch
+	half := len(fixtures) / 2
+	for _, r := range [][2]int{{0, half}, {half, len(fixtures)}} {
+		for i := r[0]; i < r[1]; i++ {
+			var err error
+			got[i], err = b.Add(fixtures[i].key, fixtures[i].data)
+			require.NoError(t, err, "key %x", fixtures[i].key)
+			if i == half/2 {
+				refs, err := b.Add(badKey, badData)
+				require.Nil(t, refs)
+				require.ErrorIs(t, err, errAccountLeafFlags)
+			}
+		}
+		b.Hash()
+	}
+	for i, f := range fixtures {
+		if len(f.hashes) == 0 {
+			require.Nil(t, got[i], "key %x", f.key)
+			continue
+		}
+		require.Equal(t, &commitment.LeafRefs{Mask: f.mask, Refs: f.hashes}, got[i], "key %x", f.key)
+	}
+}
+
+func TestComputeLeafRefsPreservesNilAndErrors(t *testing.T) {
+	n := newNode(PlaneAccount, 3)
+	n.addLeaf(2, 5, 0)
+	n.addLeaf(11, 9, 0)
+	key := AccountNodeKey(n.path, nil)
+	data := encodeRecord(n, 1, nil)
+	branch := commitmenttest.Record(&commitmenttest.RecordSpec{ChildMask: 3})
+	root := newNode(PlaneAccount)
+	root.addLeaf(1, 1, 0)
+	root.addLeaf(2, 2, 0)
+	for _, tc := range []struct {
+		name      string
+		key, data []byte
+	}{
+		{"empty key", nil, data},
+		{"one byte key", key[:1], data},
+		{"empty data", key, nil},
+		{"root branch", AccountNodeKey(nil, nil), encodeRecord(root, 0, nil)},
+		{"depth 64", AccountNodeKey(make([]byte, 64), nil), data},
+		{"wrong plane", NodeKey(0xff, nil, n.path, nil), data},
+		{"truncated record", key, data[:len(data)-1]},
+		{"trailing byte", key, append(bytes.Clone(data), 0)},
+		{"branch without leaves", key, branch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refs, err := ComputeLeafRefs(tc.key, tc.data)
+			require.NoError(t, err)
+			require.Nil(t, refs)
+		})
+	}
+	for _, tc := range []struct {
+		name  string
+		plane byte
+		bad   []byte
+		cause error
+		want  string
+	}{
+		{"invalid account flags", PlaneAccount, []byte{0xff}, errAccountLeafFlags, "commitment v3: invalid fold node: account leaf 11: commitment v3: invalid account leaf flags: 0xff"},
+		{"truncated account", PlaneAccount, []byte{accountHasNonce}, errAccountLeafTruncated, "commitment v3: invalid fold node: account leaf 11: commitment v3: truncated account leaf: nonce"},
+		{"empty account", PlaneAccount, nil, errAccountLeafEmpty, "commitment v3: invalid fold node: account leaf 11: commitment v3: empty account leaf"},
+		{"oversized storage", PlaneStorage, make([]byte, 33), errFoldNode, "commitment v3: invalid fold node: storage leaf 11 payload length 33"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := newNode(tc.plane, 3)
+			n.addLeaf(2, 5, 0)
+			n.addLeaf(11, 9, tc.bad...)
+			data := encodeRecord(n, 1, nil)
+			require.NoError(t, Validate(data, 1))
+			key := AccountNodeKey(n.path, nil)
+			if tc.plane == PlaneStorage {
+				key = StorageNodeKey([32]byte{1}, n.path, nil)
+			}
+			refs, err := ComputeLeafRefs(key, data)
+			require.Nil(t, refs)
+			require.ErrorIs(t, err, errFoldNode)
+			require.ErrorIs(t, err, tc.cause)
+			require.EqualError(t, err, tc.want)
+		})
+	}
+}
+
+func TestComputeLeafRefsAllocations(t *testing.T) {
+	for _, f := range leafRefFixtures(t) {
+		want := 2.0
+		if len(f.hashes) == 0 {
+			want = 0
+		}
+		if want != 0 && race.Enabled {
+			continue
+		}
+		allocs := testing.AllocsPerRun(10, func() { _, _ = ComputeLeafRefs(f.key, f.data) })
+		require.Equal(t, want, allocs, "key %x", f.key)
+	}
 }
