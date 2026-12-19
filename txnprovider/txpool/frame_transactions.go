@@ -535,11 +535,12 @@ func (p *TxPool) enforceTotalCapacity(pendingBaseFee uint64) {
 		}
 	}
 	fee := *uint256.NewInt(pendingBaseFee)
-	sort.Slice(parked, func(i, j int) bool { return parked[i].worse(parked[j], fee) })
+	horizon := p.pending.worst.expiryHorizon
+	sort.Slice(parked, func(i, j int) bool { return parked[i].worse(parked[j], fee, horizon) })
 	for excess > 0 && len(parked) > 0 {
 		worst := parked[0]
 		for _, candidate := range []*metaTxn{p.pending.Worst(), p.baseFee.Worst(), p.queued.Worst()} {
-			if candidate != nil && candidate.worse(worst, fee) {
+			if candidate != nil && candidate.worse(worst, fee, horizon) {
 				worst = candidate
 			}
 		}

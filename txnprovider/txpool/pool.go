@@ -576,6 +576,9 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 	}
 	frames.parked = p.invalidateFrames(stateChanges)
 
+	headTime := stateChanges.ChangeBatch[len(stateChanges.ChangeBatch)-1].BlockTime
+	horizon := protocol.FrameValidationTime(p.chainConfig, headTime) + frameExpiryWindowSlots*p.chainConfig.SecondsPerSlot()
+	p.pending.worst.expiryHorizon, p.baseFee.worst.expiryHorizon, p.queued.worst.expiryHorizon = horizon, horizon, horizon
 	p.pending.EnforceWorstInvariants()
 	p.baseFee.EnforceInvariants()
 	p.queued.EnforceInvariants()
@@ -3120,6 +3123,7 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 	minFeeCap := uint256.NewInt(0).SetAllOne()
 	minBlobFeeCap := uint64(math.MaxUint64)
 	minTip := uint64(math.MaxUint64)
+	minExpiry := uint64(math.MaxUint64)
 	followsRemote := false
 	senderHasCode := !senderCodeHash.IsEmpty()
 	senderTxnKept := false
@@ -3180,6 +3184,8 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 			minTip = min(minTip, mt.TxnSlot.GetTipCap().Uint64())
 		}
 		mt.minTip = minTip
+		minExpiry = min(minExpiry, frameExpiry(mt.TxnSlot))
+		mt.minExpiry = minExpiry
 		mt.followsRemote = followsRemote
 		followsRemote = followsRemote || mt.subPool&IsLocal == 0
 
