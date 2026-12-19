@@ -38,7 +38,7 @@ func TestReferenceVectors(t *testing.T) {
 		Signature hexutil.Bytes
 	}
 	require.NoError(t, json.Unmarshal(data, &vectors))
-	require.Len(t, vectors, 35)
+	require.Len(t, vectors, 37)
 	for _, v := range vectors {
 		t.Run(v.Name, func(t *testing.T) {
 			// The invalid cases must reach the root or digit sum check.
@@ -51,8 +51,8 @@ func TestReferenceVectors(t *testing.T) {
 }
 
 func TestTopLeaf(t *testing.T) {
-	// This uses the same key and last leaf as top_leaf_3ffff. The signature
-	// covers the 32-byte frame message padded with four zero bytes for EIP-8141.
+	// top-leaf.bin is a frame-style proof: a 32-byte sighash right-padded with
+	// eight zero bytes, signed by the reference signer (see testdata/README.md).
 	input, err := os.ReadFile("testdata/top-leaf.bin")
 	require.NoError(t, err)
 	const keyEnd = MessageSize + PublicKeySize
