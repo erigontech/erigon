@@ -166,6 +166,16 @@ func NewPruneKeeper(mode prune.Mode, cc *chain.Config, blockTip, frontierStep ui
 // cannot reach it without inverting the dependency.
 var resumeReadDomains = []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain}
 
+// ResumeStep is the step the block straddling a values frontier begins in.
+// A frontier is a step boundary and a block is far shorter than a step, so the
+// block always begins in the step below.
+func ResumeStep(frontierStep uint64) uint64 {
+	if frontierStep == 0 {
+		return 0
+	}
+	return frontierStep - 1
+}
+
 // resumeReachesAbove reports whether a state-history file reaches above the
 // read frontier of a node resuming at frontierStep. Replaying the block the
 // state ends inside reads the step below that point, so the frontier these

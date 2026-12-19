@@ -1277,14 +1277,7 @@ func (p *Provider) InitialStateGateReport() string {
 	if p == nil || p.Orchestrator == nil {
 		return "storage provider not initialised"
 	}
-	report := p.Orchestrator.InitialStateGateReport()
-	if report == "" {
-		return ""
-	}
-	if step, gap := startabilityGapOnDisk(p.snapDir); gap {
-		return fmt.Sprintf("%s; held files cannot resume: state history of step %d absent", report, step)
-	}
-	return report
+	return p.Orchestrator.InitialStateGateReport()
 }
 
 // BootstrapFromPreverified seeds the orchestrator with a synthetic

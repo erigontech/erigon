@@ -49,6 +49,15 @@
   stage loop or a datadir, and should not grow to — a spec that followed its
   inputs to their owners would end up specifying the system.
 
+  One read obligation is not a range at all. A node resuming execution from
+  published values resumes **inside** the block its values frontier lands in and
+  replays that block's prefix from history, so it owes the one step below the
+  frontier whatever its window is. That step is a coordinate, not a width, and
+  it is the population's to hold: a supplier whose own retention left it no
+  history advertises values and owes nothing, and the node asks whoever serves
+  the step. A node missing it has an unmet need, not a bad set — which is why
+  nothing here judges a file list startable.
+
   What is deliberately not here: how a class is chosen, when a node moves
   between classes, and which spans a node is asked to serve. This states what
   the two retentions oblige once they are known.
@@ -260,5 +269,51 @@ theorem refusing_one_member_of_a_run_holes_it (s t u : Span)
   constructor
   · simp [coverage, reaches, hmeet, hnext]
   · simp [coverage, reaches, hgap]
+
+/-- The step the block straddling a values frontier begins in. A frontier is a
+    boundary and a block is far shorter than the span between two, so the block
+    always begins in the step below. -/
+def resumeStep (f : Frontier) : Boundary := f - 1
+
+/-- **Asking at the frontier refuses every listing.** The off-by-one that looks
+    like the rule: a member named `start-stop` covers to `stop - 1`, and no
+    member reaches above the frontier, so nothing covers the frontier itself. A
+    reader written one step high does not mis-handle an edge, it fails closed on
+    every listing in existence. -/
+theorem asking_at_the_frontier_refuses_every_listing (f : Frontier) (l : Listing)
+    (hbounded : ∀ s ∈ l, s.stop ≤ f) :
+    l.any (fun s => covers s f) = false := by
+  simp only [List.any_eq_false, covers, Bool.and_eq_true, decide_eq_true_eq, not_and]
+  intro s hs _
+  exact Nat.not_lt.mpr (hbounded s hs)
+
+/-- **The obligation is a step, not a window.** One step of the right history
+    answers it and a window four times as wide stopping one step short does not,
+    so a retention phrased as a width cannot express it whatever width is
+    chosen. -/
+theorem the_obligation_is_a_step_not_a_window :
+    ∃ (f : Frontier) (near wide : Span),
+      covers near (resumeStep f) = true ∧ covers wide (resumeStep f) = false ∧
+        wide.stop - wide.start > near.stop - near.start :=
+  ⟨7, ⟨6, 7⟩, ⟨2, 6⟩, by decide, by decide, by decide⟩
+
+/-- **A moved frontier owes a different step.** The obligation dates itself: once
+    the values reach further the old step is owed by nobody, so when it may be
+    released is readable from the frontier and needs no execution state. -/
+theorem a_moved_frontier_owes_a_different_step :
+    ∃ (f f' : Frontier) (s : Span),
+      f < f' ∧ covers s (resumeStep f) = true ∧ covers s (resumeStep f') = false :=
+  ⟨7, 8, ⟨6, 7⟩, by decide, by decide, by decide⟩
+
+/-- **An unreadable resume step is a fetch, not a verdict on a set.** The member
+    carrying it reaches above the read frontier of any node that must read it, so
+    `mayAdmit` already opens the door. What a node lacks it may ask for, and no
+    property of the list it was offered decides that — which is what a predicate
+    judging a list unstartable got wrong. -/
+theorem the_resume_step_is_always_fetchable (r : Retention) (f : Frontier) (s : Span)
+    (hcovers : covers s (resumeStep f) = true) (hreads : r.readFrom ≤ resumeStep f) :
+    mayFetch r s = true := by
+  simp only [covers, Bool.and_eq_true, decide_eq_true_eq] at hcovers
+  exact by simp [mayFetch, mayAdmit, Nat.lt_of_le_of_lt hreads hcovers.2]
 
 end Archival
