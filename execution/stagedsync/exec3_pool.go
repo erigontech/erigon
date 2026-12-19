@@ -26,10 +26,11 @@ type poolTask struct {
 	result *exec.TxResult
 	reruns int
 
-	mu      sync.Mutex
-	parked  bool
-	pending bool
-	fin     bool
+	mu            sync.Mutex
+	parked        bool
+	pending       bool
+	pendingTarget int
+	fin           bool
 }
 
 type poolWorker struct {
@@ -174,18 +175,32 @@ func (pt *poolTask) bumpInc(p *taskPool) bool {
 
 func (pt *poolTask) waitThen(t, next int) bool {
 	pt.next = next
-	return !pt.be.requeueAt(pt.tv.Index, t, pt)
+	return !pt.be.requeueAt(pt.tv.Index, t, pt, pt.be.wakeAt)
 }
 
 const poolNamedReruns = 3
 
 func (pt *poolTask) rerunAfter(named int) bool {
-	t := pt.tv.Index - 1
-	if pt.reruns < poolNamedReruns {
-		t = named
+	if t, ok := pt.rerunTarget(named); ok {
+		pt.next = psReexec
+		return !pt.be.requeueAt(pt.tv.Index, t, pt, pt.be.wakeValidated)
 	}
-	pt.reruns++
+	return pt.waitThen(pt.tv.Index-1, psReexec)
+}
+
+// rerunAfterPredecessor re-runs the task once its predecessor commits: the predecessor's deferred sender charge
+// (pre-Amsterdam) lands only at commit, so waking on its validation could repeat the same failure.
+func (pt *poolTask) rerunAfterPredecessor() bool {
+	t, _ := pt.rerunTarget(pt.tv.Index - 1)
 	return pt.waitThen(t, psReexec)
+}
+
+func (pt *poolTask) rerunTarget(t int) (int, bool) {
+	pt.reruns++
+	if pt.reruns > poolNamedReruns {
+		return pt.tv.Index - 1, false
+	}
+	return t, true
 }
 
 func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
@@ -274,14 +289,14 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	}
 	if tv.ChargesSenderAtValidation(int(tv.Incarnation)) &&
 		(result.Err != nil || touchedSenderAccount(tv, result)) {
-		return pt.rerunAfter(tv.Index - 1)
+		return pt.rerunAfterPredecessor()
 	}
 	if result.Err != nil {
 		if finalExec {
 			pt.send(p, result)
 			return false
 		}
-		return pt.rerunAfter(tv.Index - 1)
+		return pt.rerunAfterPredecessor()
 	}
 	be.selfLoopFlush(result)
 
@@ -307,8 +322,9 @@ func (pt *poolTask) publish(p *taskPool) bool {
 	pt.mu.Lock()
 	if pt.pending {
 		pt.pending = false
+		target, _ := pt.rerunTarget(pt.pendingTarget)
 		pt.mu.Unlock()
-		return pt.rerunAfter(pt.tv.Index - 1)
+		return pt.waitThen(target, psReexec)
 	}
 	pt.parked = true
 	pt.mu.Unlock()
