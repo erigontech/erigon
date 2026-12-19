@@ -42,7 +42,7 @@ func TestValidateRead_DroppedNonceCellStillValidatesViaRecord(t *testing.T) {
 	recordWS := &WriteSet{}
 	recordWS.SetAccountValues(addr, &VersionedWrite[accountValues]{
 		WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 0, Incarnation: 0}},
-		Val:         avRecord(record),
+		Val:         avRecord(record, BalanceAbsolute),
 	})
 	vm.FlushWrites(recordWS, true)
 	vm.MarkWritesComplete(recordWS)
@@ -72,7 +72,7 @@ func TestValidateRead_DroppedNonceCellStillValidatesViaRecord(t *testing.T) {
 	run1 := &WriteSet{}
 	run1.SetAccountValues(addr, &VersionedWrite[accountValues]{
 		WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 0, Incarnation: 1}},
-		Val:         avRecord(record),
+		Val:         avRecord(record, BalanceAbsolute),
 	})
 	vm.FlushWrites(run1, true)
 	vm.MarkWritesComplete(run1)

@@ -279,6 +279,7 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 		WriteHeader: state.WriteHeader{Address: created, Path: state.NoncePath, Version: regular.Version()},
 		Val:         1,
 	})
+	workerWrites.AddRelativeBalanceCredit(accounts.InternAddress(coinbase), *uint256.NewInt(21_000), regular.Version())
 	be.blockState.FlushWrites(workerWrites, false)
 
 	be.execTasks.setInProgress(0)
@@ -289,7 +290,6 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 		Coinbase: accounts.InternAddress(coinbase),
 		ExecutionResult: evmtypes.ExecutionResult{
 			ReceiptGasUsed: 21_000,
-			FeeTipped:      *uint256.NewInt(21_000),
 			TxnGasUsage:    mdgas.TxnGasUsage{BlockExecutionGasUsed: 21_000},
 		},
 	}, rwTx)
@@ -307,5 +307,5 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 	require.True(t, tipped, "the tip must be recorded")
 	_, kept := recorded.GetNonce(created)
 	require.True(t, kept, "the worker's writes must be recorded")
-	require.Equal(t, 1, workerWrites.Count(), "the worker's write-set must stay as the worker left it")
+	require.Equal(t, 2, workerWrites.Count(), "the worker's write-set (nonce + inline fee credit) must stay as the worker left it")
 }
