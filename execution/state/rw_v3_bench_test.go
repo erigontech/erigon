@@ -17,9 +17,14 @@
 package state
 
 import (
+	"fmt"
 	"testing"
 
+	"github.com/holiman/uint256"
+
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/notifications"
+	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 func BenchmarkNotifyAccumulatorEmptyWriteSets(b *testing.B) {
@@ -35,5 +40,33 @@ func BenchmarkNotifyAccumulatorEmptyWriteSets(b *testing.B) {
 		if err := rs.NotifyAccumulator(accumulator, nil, writes); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func BenchmarkApplyWritesAccounts(b *testing.B) {
+	for _, n := range []int{1, 8, 32, 1024, 1025} {
+		b.Run(fmt.Sprintf("accounts%d", n), func(b *testing.B) {
+			_, tx, domains := NewTestRwTx(b)
+			var views [2]WriteSetView
+			for j := range views {
+				ws := &WriteSet{}
+				for i := range n {
+					addr := accounts.InternAddress(common.Address{18: byte(i >> 8), 19: byte(i)})
+					ws.SetBalance(addr, &VersionedWrite[uint256.Int]{
+						WriteHeader: WriteHeader{Address: addr, Path: BalancePath},
+						Val:         *uint256.NewInt(uint64(i + j + 1)),
+					})
+				}
+				views[j] = NewVersionMapWriteView(ws, NewVersionMap(nil), 0)
+			}
+			b.ReportAllocs()
+			var txNum uint64
+			for b.Loop() {
+				txNum++
+				if err := ApplyWrites(views[txNum%2], domains, tx, 1, txNum, false); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
