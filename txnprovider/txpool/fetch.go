@@ -192,6 +192,8 @@ func NewFetch(
 	if pool != nil {
 		f.pooledTxnsParseCtx.RejectPrefix(pool.RejectFramePrefix)
 	}
+	f.pooledTxnsParseCtx.senderCache = options.senderCache
+	f.stateChangesParseCtx.senderCache = options.senderCache
 	f.stateChangesParseCtx.WithSender(false)
 	f.stateChangesParseCtx.ValidateRLP(ValidateSerializedTxn)
 
