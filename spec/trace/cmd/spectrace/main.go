@@ -39,6 +39,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -61,6 +62,10 @@ func main() {
 	assert := flag.Bool("assert", false, "write each claimed package's compile-time "+trace.AssertionsFile)
 	flag.Parse()
 
+	if err := requireMeasurement(*cover, *retest); err != nil {
+		fail(err)
+	}
+
 	cov := readCoverage(*cover)
 	claims, structural, err := trace.TableClaims(*root, cov)
 	if err != nil {
@@ -69,7 +74,7 @@ func main() {
 	recorded := readLedger(*ledger)
 	drifted, advisory := trace.Drift(recorded, claims)
 
-	if *retest && len(drifted) > 0 {
+	if shouldRetest(*retest, len(drifted)) {
 		fresh, failures, retestErr := trace.Retest(claims, trace.GoTest(context.Background(), *root))
 		if retestErr != nil {
 			fail(retestErr)
@@ -86,15 +91,15 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
+	uncalled, err := trace.Uncalled(*root, claims)
+	if err != nil {
+		fail(err)
+	}
 
 	fmt.Printf("rules %d  claims %d  outstanding %d\n", len(rep.Rules), len(claims), len(trace.Outstanding(rep, claims)))
 	for _, c := range claims {
 		fmt.Printf("  %-64s %s %s\n", c.File+" "+c.Decl, c.Hash, evidence(c.Evidence))
 	}
-	if *cover == "" && !*retest {
-		fmt.Println("\nno coverage profile given: the exercise check did not run")
-	}
-
 	sections := []struct {
 		title    string
 		findings []string
@@ -104,6 +109,7 @@ func main() {
 		{"tags naming a rule that does not exist", rep.Dangling},
 		{"tags marking no declaration", rep.Unresolved},
 		{"claimed implementations no test reaches", rep.Unexercised},
+		{"claimed implementations no production code calls", uncalled},
 		{"implementations this profile cannot speak for", rep.Unmeasured},
 	}
 	if *tags {
@@ -174,18 +180,34 @@ func main() {
 		return
 	}
 
-	if fatal := check(structural, drifted, rep); len(fatal) > 0 {
+	if fatal := check(structural, drifted, uncalled, rep); len(fatal) > 0 {
 		fmt.Fprintf(os.Stderr, "\n%d traceability violations\n", len(fatal))
 		os.Exit(1)
 	}
 }
 
+// requireMeasurement refuses a run that cannot speak for coverage. An exercise
+// check that did not run reports nothing, and nothing is indistinguishable
+// from a clean result.
+func requireMeasurement(cover string, retest bool) error {
+	if cover == "" && !retest {
+		return errors.New("nothing would be measured: pass -cover with a profile, or -retest to run the tests")
+	}
+	return nil
+}
+
+// shouldRetest reports whether this run measures the claims itself. Claims that
+// did not drift carry the oldest evidence, so waiting for drift leaves the
+// quiet packages unmeasured for as long as they stay quiet.
+func shouldRetest(retest bool, drifted int) bool { return retest }
+
 // check is every finding that must fail the run: the ones measured against the
 // ledger, plus the report's own.
-func check(structural, drifted []string, rep trace.Report) []string {
-	out := make([]string, 0, len(structural)+len(drifted))
+func check(structural, drifted, uncalled []string, rep trace.Report) []string {
+	out := make([]string, 0, len(structural)+len(drifted)+len(uncalled))
 	out = append(out, structural...)
 	out = append(out, drifted...)
+	out = append(out, uncalled...)
 	return append(out, rep.Violations()...)
 }
 
