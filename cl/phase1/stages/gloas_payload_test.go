@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1189,8 +1192,148 @@ func TestEnsureAnchorEnvelopeRejectsBlobMismatchBeforeStorage(t *testing.T) {
 			require.Equal(t, bid.ParentBlockHash, store.GetFinalizedExecutionHash(root))
 			require.Zero(t, engine.newPayloadCalls)
 			require.Equal(t, 1, sentinel.calls)
+			sentinel.requireNoBans(t)
 			require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg, nil), forkchoice.ErrInvalidExecutionPayloadEnvelope)
 			require.Equal(t, 1, sentinel.calls)
+		})
+	}
+}
+
+func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		corrupt  func(*testing.T, *state2.CachingBeaconState, *cltypes.ExecutionPayloadBid, *cltypes.SignedExecutionPayloadEnvelope)
+		fromP2P  bool
+		fromHTTP bool
+		wantBan  bool
+		wantErr  error
+	}{
+		{
+			name:    "bid mismatch",
+			fromP2P: true,
+			wantBan: true,
+			corrupt: func(_ *testing.T, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+				e.Message.Payload.BlockHash[0]++
+			},
+		},
+		{
+			name:    "bad signature",
+			fromP2P: true,
+			wantBan: true,
+			corrupt: func(t *testing.T, anchor *state2.CachingBeaconState, bid *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+				wrongKey, err := bls.NewPrivateKeyFromIKM([]byte("11234567890123456789012345678901"))
+				require.NoError(t, err)
+				signAnchorEnvelope(t, anchor, wrongKey, e, bid.Slot)
+			},
+		},
+		{
+			name:    "derived payload mismatch",
+			fromP2P: true,
+			wantBan: true,
+			corrupt: func(_ *testing.T, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+				e.Message.Payload.GasUsed++
+			},
+		},
+		{
+			name:    "validly signed derived payload mismatch",
+			fromP2P: true,
+			corrupt: func(t *testing.T, anchor *state2.CachingBeaconState, bid *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+				key, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
+				require.NoError(t, err)
+				e.Message.Payload.GasUsed++
+				signAnchorEnvelope(t, anchor, key, e, bid.Slot)
+			},
+		},
+		{
+			name:     "http served invalid envelope",
+			fromHTTP: true,
+			wantErr:  cltypes.ErrEnvelopeBidMismatch,
+			corrupt: func(_ *testing.T, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+				e.Message.Payload.BlockHash[0]++
+			},
+		},
+		{
+			name:    "stored invalid envelope",
+			wantErr: cltypes.ErrEnvelopeBidMismatch,
+			corrupt: func(_ *testing.T, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+				e.Message.Payload.BlockHash[0]++
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, anchor, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
+			cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+			cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
+			cfg.InitializeForkSchedule()
+			anchor.SetLatestExecutionPayloadBid(bid)
+			anchor.SetLatestBlockHash(bid.ParentBlockHash)
+			root, err := anchor.BlockRoot()
+			require.NoError(t, err)
+			envelope.Message.BeaconBlockRoot = root
+			key, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
+			require.NoError(t, err)
+			signAnchorEnvelope(t, anchor, key, envelope, bid.Slot)
+			if tc.corrupt != nil {
+				tc.corrupt(t, anchor, bid, envelope)
+			}
+			clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+			sentinel := &chainTipBatchEnvelopeSentinel{}
+			var store *forkchoice.ForkChoiceStore
+			switch {
+			case tc.fromP2P:
+				sentinel.response = encodeEnvelopeResponse(t, cfg, envelope)
+				store = newAnchorForkChoiceStore(t, cfg, anchor, nil)
+			case tc.fromHTTP:
+				store = newAnchorForkChoiceStore(t, cfg, anchor, nil)
+			default:
+				fs := afero.NewMemMapFs()
+				graph, err := fork_graph.NewForkGraphDisk(anchor, nil, fs, beacon_router_configuration.RouterConfiguration{})
+				require.NoError(t, err)
+				require.NoError(t, graph.DumpEnvelopeOnDisk(root, envelope))
+				store, err = forkchoice.NewForkChoiceStore(nil, anchor, nil, pool.NewOperationsPool(cfg), graph, beaconevents.NewEventEmitter(), nil, nil,
+					public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil)
+				require.NoError(t, err)
+			}
+			var httpHits atomic.Int64
+			if tc.fromHTTP {
+				envelopeBytes, err := envelope.EncodeSSZ(nil)
+				require.NoError(t, err)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					httpHits.Add(1)
+					w.Header().Set("Eth-Consensus-Version", "gloas")
+					_, _ = w.Write(envelopeBytes)
+				}))
+				t.Cleanup(server.Close)
+				previousURLs := clparams.ConfigurableCheckpointsURLs
+				clparams.ConfigurableCheckpointsURLs = []string{server.URL}
+				t.Cleanup(func() { clparams.ConfigurableCheckpointsURLs = previousURLs })
+			}
+			stageCfg := &Cfg{
+				beaconCfg: cfg, forkChoice: store, gloasPayloadValidator: store,
+				caplinConfig: clparams.CaplinConfig{DisabledCheckpointSync: !tc.fromHTTP},
+				rpc:          rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock),
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer cancel()
+
+			err = ensureAnchorEnvelopeOnce(ctx, stageCfg, nil)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.Error(t, err)
+			}
+
+			if tc.wantBan {
+				sentinel.requireBans(t, "envelope-peer")
+			} else {
+				sentinel.requireNoBans(t)
+			}
+			if !tc.fromP2P {
+				require.Zero(t, sentinel.calls)
+			}
+			if tc.fromHTTP {
+				require.Positive(t, httpHits.Load())
+			}
 		})
 	}
 }
@@ -1368,6 +1511,18 @@ func TestValidateAndRecordAnchorEnvelope(t *testing.T) {
 		require.False(t, terminal)
 	})
 
+	t.Run("validly signed derived payload mismatch", func(t *testing.T) {
+		cfg, st, bid, env, anchorRoot := validAnchorEnvelopeFixture(t, 1)
+		env.Message.Payload.GasUsed++
+		privKey, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
+		require.NoError(t, err)
+		signAnchorEnvelope(t, st, privKey, env, bid.Slot)
+
+		terminal, err := validateAndRecordAnchorEnvelope(&Cfg{beaconCfg: cfg}, st, anchorRoot, bid, env)
+		require.ErrorContains(t, err, "payload header: cannot derive rlp header: mismatching hash")
+		require.False(t, terminal)
+	})
+
 	tests := []struct {
 		name    string
 		mutate  func(*cltypes.ExecutionPayloadBid, *cltypes.SignedExecutionPayloadEnvelope)
@@ -1420,7 +1575,7 @@ func TestValidateAndRecordAnchorEnvelope(t *testing.T) {
 			mutate: func(_ *cltypes.ExecutionPayloadBid, env *cltypes.SignedExecutionPayloadEnvelope) {
 				env.Message.Payload.FeeRecipient = common.HexToAddress("0x0000000000000000000000000000000000000094")
 			},
-			wantErr: "payload header: cannot derive rlp header: mismatching hash",
+			wantErr: "invalid builder signature",
 		},
 		{
 			name: "gas limit mismatch",
