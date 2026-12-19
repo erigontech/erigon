@@ -46,7 +46,6 @@ type HandShaker struct {
 	ctx context.Context
 	// Status object to send over.
 	status             *cltypes.Status // Contains status object for handshakes
-	set                bool
 	handler            http.Handler
 	beaconConfig       *clparams.BeaconChainConfig
 	ethClock           eth_clock.EthereumClock
@@ -68,14 +67,13 @@ func New(ctx context.Context, ethClock eth_clock.EthereumClock, beaconConfig *cl
 	}
 }
 
-// SetStatus sets the current network status against which we can validate peers.
+// SetStatus sets the status we advertise to peers.
 func (h *HandShaker) SetStatus(status *cltypes.Status) {
 	if status == nil {
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.set = true
 
 	if status.FinalizedRoot != [32]byte{} {
 		h.status.FinalizedRoot = status.FinalizedRoot
@@ -118,13 +116,6 @@ func (h *HandShaker) statusAt(epoch uint64) (*cltypes.Status, error) {
 		status.EarliestAvailableSlot = &earliestAvailableSlot
 	}
 	return &status, nil
-}
-
-// Set returns the underlying status (only for giving out responses)
-func (h *HandShaker) IsSet() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.set
 }
 
 // ValidatePeer sends our status to the peer and checks its reply. The reply updates the peer's head sample.

@@ -17,11 +17,9 @@
 package p2p
 
 import (
+	"slices"
 	"testing"
-	"time"
 
-	"github.com/libp2p/go-libp2p"
-	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
@@ -123,26 +121,21 @@ func TestPeerHeadsIgnoresSamplesOfPeersThatAreNoLongerConnected(t *testing.T) {
 }
 
 func TestPeerHeadsCountsOnlyDialedPeers(t *testing.T) {
-	newHost := func() host.Host {
-		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = h.Close() })
-		return h
+	conns := map[peer.ID][]network.Conn{}
+	for _, pid := range []peer.ID{"a", "b", "c"} {
+		conns[pid] = []network.Conn{dialedConn(pid)}
 	}
-	local := newHost()
-	heads := NewPeerHeads(local.Network())
-	for range 3 {
-		dialed := newHost()
-		require.NoError(t, local.Connect(t.Context(), peer.AddrInfo{ID: dialed.ID(), Addrs: dialed.Addrs()}))
-		heads.Observe(dialed.ID(), heads.StartRequest(dialed.ID()), 1000, true)
+	inboundPeers := []peer.ID{"i1", "i2", "i3", "i4"}
+	for _, pid := range inboundPeers {
+		conns[pid] = []network.Conn{&fakeConn{remote: pid, dir: network.DirInbound}}
 	}
-	inboundPeers := make([]peer.ID, 4)
-	for i := range inboundPeers {
-		inbound := newHost()
-		inboundPeers[i] = inbound.ID()
-		require.NoError(t, inbound.Connect(t.Context(), peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()}))
-		require.Eventually(t, func() bool { return len(local.Network().ConnsToPeer(inbound.ID())) > 0 }, 5*time.Second, time.Millisecond)
-		heads.Observe(inbound.ID(), heads.StartRequest(inbound.ID()), 2000, true)
+	heads := NewPeerHeads(overlapNetwork{conns: conns})
+	for pid := range conns {
+		slot := uint64(1000)
+		if slices.Contains(inboundPeers, pid) {
+			slot = 2000
+		}
+		heads.Observe(pid, heads.StartRequest(pid), slot, true)
 	}
 	require.False(t, heads.MostPeersAheadOf(1032), "inbound peers have no vote")
 
