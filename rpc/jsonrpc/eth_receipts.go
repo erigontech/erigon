@@ -161,7 +161,8 @@ func (api *BaseAPI) resolveLogsRange(ctx context.Context, tx kv.Tx, crit filters
 		if err != nil {
 			return 0, 0, 0, err
 		}
-		return number, number, 0, nil
+		latest, err := rpchelper.GetLatestExecutedBlockNumber(tx)
+		return number, number, latest, err
 	}
 
 	latest, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(rpc.LatestExecutedBlockNumber), tx, api._blockReader)
@@ -252,12 +253,6 @@ func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (L
 
 	// Check if the requested blocks have been executed.
 	// This prevents returning empty results when blocks exist but haven't been executed yet.
-	if crit.BlockHash != nil {
-		latestExecuted, err = rpchelper.GetLatestExecutedBlockNumber(tx)
-		if err != nil {
-			return LogsResult{}, err
-		}
-	}
 	if begin > latestExecuted || end > latestExecuted {
 		return LogsResult{}, fmt.Errorf("requested block range [%d, %d] is beyond latest executed block %d (node is still syncing)", begin, end, latestExecuted)
 	}
@@ -397,9 +392,12 @@ func (api *BaseAPI) logHeader(ctx context.Context, tx kv.TemporalTx, number uint
 	if err != nil || !ok {
 		return nil, nil, err
 	}
-	block, err := api.blockWithSenders(ctx, tx, hash, number)
+	block, _, err := api._blockReader.BlockWithSenders(ctx, tx, hash, number)
 	if err != nil || block == nil {
 		return nil, nil, err
+	}
+	if block.Hash() != hash {
+		return nil, nil, fmt.Errorf("block hash mismatch at height %d", number)
 	}
 	header := block.HeaderNoCopy()
 	return header, block, nil

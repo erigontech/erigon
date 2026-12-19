@@ -554,9 +554,6 @@ func (api *BaseAPI) readBlock(ctx context.Context, tx kv.Tx, hash common.Hash, n
 	if block == nil { // don't save nil's to cache
 		return nil, nil
 	}
-	if api.remoteBlocks && block.Hash() != hash {
-		return nil, fmt.Errorf("block hash mismatch at height %d", number)
-	}
 	// don't save empty blocks to cache, because in Erigon
 	// if block become non-canonical - we remove it's transactions, but block can become canonical in future
 	if block.Transactions().Len() == 0 {

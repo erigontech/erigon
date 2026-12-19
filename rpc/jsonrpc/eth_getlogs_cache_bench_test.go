@@ -100,14 +100,14 @@ func BenchmarkRemoteLogsBelowHead(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				b.StopTimer()
-				query := remoteLogQuery(m, db, client, method)
+				query := remoteLogQuery(m, db, client, method, singleBlock(1))
 				b.StartTimer()
 				logs, err := query()
 				if err != nil || len(logs) != benchLogsPerBlock {
 					b.Fatalf("got %d logs, err %v", len(logs), err)
 				}
 			}
-			b.ReportMetric(float64(client.calls)/float64(b.N), "blocks/op")
+			b.ReportMetric(float64(client.total)/float64(b.N), "blocks/op")
 		})
 	}
 }
