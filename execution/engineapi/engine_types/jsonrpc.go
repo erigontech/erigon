@@ -56,7 +56,8 @@ type ExecutionPayload struct {
 	SSZVersion      clparams.StateVersion `json:"-"`
 }
 
-func (p *ExecutionPayload) UnmarshalRPCArgument(input []byte) error {
+func (p *ExecutionPayload) UnmarshalJSON(input []byte) error {
+	type plain ExecutionPayload
 	type withdrawal struct {
 		Index     *hexutil.Uint64 `json:"index"`
 		Validator *hexutil.Uint64 `json:"validatorIndex"`
@@ -64,7 +65,7 @@ func (p *ExecutionPayload) UnmarshalRPCArgument(input []byte) error {
 		Amount    *hexutil.Uint64 `json:"amount"`
 	}
 	var dec struct {
-		ExecutionPayload
+		plain
 		ParentHash   *common.Hash    `json:"parentHash"`
 		FeeRecipient *common.Address `json:"feeRecipient"`
 		StateRoot    *common.Hash    `json:"stateRoot"`
@@ -79,40 +80,40 @@ func (p *ExecutionPayload) UnmarshalRPCArgument(input []byte) error {
 		BlockHash    *common.Hash    `json:"blockHash"`
 		Withdrawals  []*withdrawal   `json:"withdrawals"`
 	}
-	if err := jsonv2.Unmarshal(input, &dec, json.DefaultOptionsV1(), jsonv2.MatchCaseInsensitiveNames(false)); err != nil {
+	if err := jsonv2.Unmarshal(input, &dec); err != nil {
 		return err
 	}
 	switch {
 	case dec.ParentHash == nil:
-		return errors.New("missing parentHash")
+		return errors.New("missing required field 'parentHash' for ExecutionPayload")
 	case dec.FeeRecipient == nil:
-		return errors.New("missing feeRecipient")
+		return errors.New("missing required field 'feeRecipient' for ExecutionPayload")
 	case dec.StateRoot == nil:
-		return errors.New("missing stateRoot")
+		return errors.New("missing required field 'stateRoot' for ExecutionPayload")
 	case dec.ReceiptsRoot == nil:
-		return errors.New("missing receiptsRoot")
+		return errors.New("missing required field 'receiptsRoot' for ExecutionPayload")
 	case dec.LogsBloom == nil:
-		return errors.New("missing logsBloom")
+		return errors.New("missing required field 'logsBloom' for ExecutionPayload")
 	case dec.PrevRandao == nil:
-		return errors.New("missing prevRandao")
+		return errors.New("missing required field 'prevRandao' for ExecutionPayload")
 	case dec.BlockNumber == nil:
-		return errors.New("missing blockNumber")
+		return errors.New("missing required field 'blockNumber' for ExecutionPayload")
 	case dec.GasLimit == nil:
-		return errors.New("missing gasLimit")
+		return errors.New("missing required field 'gasLimit' for ExecutionPayload")
 	case dec.GasUsed == nil:
-		return errors.New("missing gasUsed")
+		return errors.New("missing required field 'gasUsed' for ExecutionPayload")
 	case dec.Timestamp == nil:
-		return errors.New("missing timestamp")
+		return errors.New("missing required field 'timestamp' for ExecutionPayload")
 	case dec.ExtraData == nil:
-		return errors.New("missing extraData")
+		return errors.New("missing required field 'extraData' for ExecutionPayload")
 	case dec.BaseFeePerGas == nil:
-		return errors.New("missing baseFeePerGas")
+		return errors.New("missing required field 'baseFeePerGas' for ExecutionPayload")
 	case dec.BlockHash == nil:
-		return errors.New("missing blockHash")
+		return errors.New("missing required field 'blockHash' for ExecutionPayload")
 	case dec.Transactions == nil:
-		return errors.New("missing transactions")
+		return errors.New("missing required field 'transactions' for ExecutionPayload")
 	}
-	*p = dec.ExecutionPayload
+	*p = ExecutionPayload(dec.plain)
 	p.ParentHash = *dec.ParentHash
 	p.FeeRecipient = *dec.FeeRecipient
 	p.StateRoot = *dec.StateRoot
@@ -130,15 +131,15 @@ func (p *ExecutionPayload) UnmarshalRPCArgument(input []byte) error {
 		for i, w := range dec.Withdrawals {
 			switch {
 			case w == nil:
-				return fmt.Errorf("null withdrawal at index %d", i)
+				continue
 			case w.Index == nil:
-				return fmt.Errorf("missing withdrawals[%d].index", i)
+				return fmt.Errorf("missing required field 'withdrawals[%d].index' for ExecutionPayload", i)
 			case w.Validator == nil:
-				return fmt.Errorf("missing withdrawals[%d].validatorIndex", i)
+				return fmt.Errorf("missing required field 'withdrawals[%d].validatorIndex' for ExecutionPayload", i)
 			case w.Address == nil:
-				return fmt.Errorf("missing withdrawals[%d].address", i)
+				return fmt.Errorf("missing required field 'withdrawals[%d].address' for ExecutionPayload", i)
 			case w.Amount == nil:
-				return fmt.Errorf("missing withdrawals[%d].amount", i)
+				return fmt.Errorf("missing required field 'withdrawals[%d].amount' for ExecutionPayload", i)
 			}
 			p.Withdrawals[i] = &types.Withdrawal{Index: *w.Index, Validator: *w.Validator, Address: *w.Address, Amount: *w.Amount}
 		}

@@ -654,10 +654,6 @@ func parseArgumentArray(rawArgs json.RawMessage, types []reflect.Type) ([]reflec
 	return args, scanErr
 }
 
-type argumentUnmarshaler interface {
-	UnmarshalRPCArgument([]byte) error
-}
-
 // decodeArgument decodes one already syntax-checked argument value into arg,
 // a pointer to the argument.
 func decodeArgument(elem []byte, arg reflect.Value) error {
@@ -672,9 +668,6 @@ func decodeArgument(elem []byte, arg reflect.Value) error {
 	}
 	// A type that unmarshals itself is called directly, which skips the
 	// validation pass json.Unmarshal runs first.
-	if u, ok := reflect.TypeAssert[argumentUnmarshaler](arg); ok {
-		return u.UnmarshalRPCArgument(elem)
-	}
 	if u, ok := reflect.TypeAssert[json.Unmarshaler](arg); ok {
 		return u.UnmarshalJSON(elem)
 	}

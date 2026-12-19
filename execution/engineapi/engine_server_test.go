@@ -113,97 +113,6 @@ func TestEngineRejectsMissingRequiredObjects(t *testing.T) {
 	}
 }
 
-func TestNewPayloadRequiredFields(t *testing.T) {
-	t.Parallel()
-
-	withdrawals := types.Withdrawals{{Index: 0, Validator: 1, Address: common.Address{1}, Amount: 1}}
-	for _, tc := range []struct {
-		method      string
-		cfg         *chain.Config
-		withdrawals types.Withdrawals
-	}{
-		{"engine_newPayloadV1", preShanghaiChainConfig(), nil},
-		{"engine_newPayloadV2", preShanghaiChainConfig(), nil},
-		{"engine_newPayloadV2", preCancunChainConfig(), types.Withdrawals{}},
-		{"engine_newPayloadV2", preCancunChainConfig(), withdrawals},
-		{"engine_newPayloadV3", prePragueChainConfig(), withdrawals},
-		{"engine_newPayloadV4", preAmsterdamChainConfig(), withdrawals},
-		{"engine_newPayloadV5", allForksChainConfig(), withdrawals},
-	} {
-		t.Run(tc.method, func(t *testing.T) {
-			header := makeParentHeader(1)
-			var bal *types.BlockAccessListSidecar
-			args := []any{nil}
-			if tc.cfg.IsCancun(header.Time) {
-				header.BlobGasUsed = new(uint64)
-				header.ExcessBlobGas = new(uint64)
-				header.ParentBeaconBlockRoot = new(common.Hash)
-				args = append(args, []common.Hash{}, header.ParentBeaconBlockRoot)
-			}
-			if tc.cfg.IsPrague(header.Time) {
-				header.RequestsHash = types.FlatRequests{}.Hash()
-				args = append(args, []hexutil.Bytes{})
-			}
-			if tc.cfg.IsAmsterdam(header.Time) {
-				header.SlotNumber = new(uint64)
-				bal = types.NewBlockAccessListSidecar(types.BlockAccessList{})
-				header.BlockAccessListHash = new(empty.BlockAccessListHash)
-			}
-			block := types.NewBlock(header, nil, nil, nil, tc.withdrawals, bal)
-			payload, err := engine_types.ExecutionPayloadFromBlock(block)
-			require.NoError(t, err)
-			srv := newBlobValidationTestServer(t, tc.cfg, &stubExecutionModule{
-				getHeaderFunc:   getHeaderReturning(block.Hash(), block.Header()),
-				isValidatedFunc: func(hash common.Hash) bool { return hash == block.Hash() },
-			})
-			client := newEngineInProcClient(t, srv)
-			data, err := json.Marshal(payload)
-			require.NoError(t, err)
-			var fields map[string]any
-			require.NoError(t, json.Unmarshal(data, &fields))
-			args[0] = fields
-			var status engine_types.PayloadStatus
-			require.NoError(t, client.CallContext(t.Context(), &status, tc.method, args...))
-			require.Equal(t, engine_types.ValidStatus, status.Status)
-
-			checkFields := func(prefix string, object map[string]any) {
-				for key, value := range object {
-					if value == nil {
-						continue
-					}
-					name := prefix + key
-					requireInvalidParams := func(t *testing.T) {
-						var result engine_types.PayloadStatus
-						err := client.CallContext(t.Context(), &result, tc.method, args...)
-						var rpcErr rpc.Error
-						require.ErrorAs(t, err, &rpcErr, "payload status %s", result.Status)
-						require.Equal(t, -32602, rpcErr.ErrorCode())
-						require.ErrorContains(t, err, name)
-					}
-					delete(object, key)
-					t.Run(name+"/missing", requireInvalidParams)
-					object[key] = nil
-					t.Run(name+"/null", requireInvalidParams)
-					wrongCase := strings.ToLower(key)
-					if wrongCase == key {
-						wrongCase = strings.ToUpper(key[:1]) + key[1:]
-					}
-					object[wrongCase] = value
-					t.Run(name+"/nullWithWrongCase", requireInvalidParams)
-					delete(object, key)
-					t.Run(name+"/wrongCase", requireInvalidParams)
-					delete(object, wrongCase)
-					object[key] = value
-				}
-			}
-			checkFields("", fields)
-			if len(tc.withdrawals) > 0 {
-				checkFields("withdrawals[0].", fields["withdrawals"].([]any)[0].(map[string]any))
-			}
-		})
-	}
-}
-
 func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
 	reads := make([]uint64, 100_000)
 	for i := range reads {
@@ -314,7 +223,9 @@ func TestNewPayloadV2WithdrawalsValidation(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			var decoded engine_types.ExecutionPayload
+			var decoded struct {
+				Withdrawals []*types.Withdrawal `json:"withdrawals"`
+			}
 			require.NoError(t, json.Unmarshal([]byte(`{"withdrawals":`+test.withdrawals+`}`), &decoded))
 			header := makeParentHeader(1001)
 			header.ParentHash = common.Hash{0x1}
@@ -345,6 +256,97 @@ func TestNewPayloadV2WithdrawalsValidation(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, engine_types.SyncingStatus, status.Status)
+		})
+	}
+}
+
+func TestNewPayloadRequiredFields(t *testing.T) {
+	t.Parallel()
+
+	withdrawals := types.Withdrawals{{Index: 0, Validator: 1, Address: common.Address{1}, Amount: 1}}
+	for _, tc := range []struct {
+		method      string
+		cfg         *chain.Config
+		withdrawals types.Withdrawals
+	}{
+		{"engine_newPayloadV1", preShanghaiChainConfig(), nil},
+		{"engine_newPayloadV2", preShanghaiChainConfig(), nil},
+		{"engine_newPayloadV2", preCancunChainConfig(), types.Withdrawals{}},
+		{"engine_newPayloadV2", preCancunChainConfig(), withdrawals},
+		{"engine_newPayloadV3", prePragueChainConfig(), withdrawals},
+		{"engine_newPayloadV4", preAmsterdamChainConfig(), withdrawals},
+		{"engine_newPayloadV5", allForksChainConfig(), withdrawals},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			header := makeParentHeader(1)
+			var bal *types.BlockAccessListSidecar
+			args := []any{nil}
+			if tc.cfg.IsCancun(header.Time) {
+				header.BlobGasUsed = new(uint64)
+				header.ExcessBlobGas = new(uint64)
+				header.ParentBeaconBlockRoot = new(common.Hash)
+				args = append(args, []common.Hash{}, header.ParentBeaconBlockRoot)
+			}
+			if tc.cfg.IsPrague(header.Time) {
+				header.RequestsHash = types.FlatRequests{}.Hash()
+				args = append(args, []hexutil.Bytes{})
+			}
+			if tc.cfg.IsAmsterdam(header.Time) {
+				header.SlotNumber = new(uint64)
+				bal = types.NewBlockAccessListSidecar(types.BlockAccessList{})
+				header.BlockAccessListHash = new(empty.BlockAccessListHash)
+			}
+			block := types.NewBlock(header, nil, nil, nil, tc.withdrawals, bal)
+			payload, err := engine_types.ExecutionPayloadFromBlock(block)
+			require.NoError(t, err)
+			srv := newBlobValidationTestServer(t, tc.cfg, &stubExecutionModule{
+				getHeaderFunc:   getHeaderReturning(block.Hash(), block.Header()),
+				isValidatedFunc: func(hash common.Hash) bool { return hash == block.Hash() },
+			})
+			client := newEngineInProcClient(t, srv)
+			data, err := json.Marshal(payload)
+			require.NoError(t, err)
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal(data, &fields))
+			args[0] = fields
+			var status engine_types.PayloadStatus
+			require.NoError(t, client.CallContext(t.Context(), &status, tc.method, args...))
+			require.Equal(t, engine_types.ValidStatus, status.Status)
+
+			checkFields := func(prefix string, object map[string]any) {
+				for key, value := range object {
+					if value == nil {
+						continue
+					}
+					name := prefix + key
+					requireInvalidParams := func(t *testing.T) {
+						var result engine_types.PayloadStatus
+						err := client.CallContext(t.Context(), &result, tc.method, args...)
+						var rpcErr rpc.Error
+						require.ErrorAs(t, err, &rpcErr, "payload status %s", result.Status)
+						require.Equal(t, -32602, rpcErr.ErrorCode())
+						require.ErrorContains(t, err, name)
+					}
+					delete(object, key)
+					t.Run(name+"/missing", requireInvalidParams)
+					object[key] = nil
+					t.Run(name+"/null", requireInvalidParams)
+					wrongCase := strings.ToLower(key)
+					if wrongCase == key {
+						wrongCase = strings.ToUpper(key[:1]) + key[1:]
+					}
+					object[wrongCase] = value
+					t.Run(name+"/nullWithWrongCase", requireInvalidParams)
+					delete(object, key)
+					t.Run(name+"/wrongCase", requireInvalidParams)
+					delete(object, wrongCase)
+					object[key] = value
+				}
+			}
+			checkFields("", fields)
+			if len(tc.withdrawals) > 0 {
+				checkFields("withdrawals[0].", fields["withdrawals"].([]any)[0].(map[string]any))
+			}
 		})
 	}
 }
