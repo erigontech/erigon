@@ -604,7 +604,7 @@ func TestPrefetchBALCommitmentV3BatchesAllKeysWhenTheSampleIsCold(t *testing.T) 
 		hashed = append(hashed, commitment.KeyToHexNibbleHash(addr))
 	}
 	tx := &prefetchRecordingTx{coldPagesPerCall: 1 << 20}
-	prefetchBALCommitmentV3(t.Context(), &singleTxRoDB{tx: tx}, hashed)
+	PrefetchCommitmentV3(t.Context(), &singleTxRoDB{tx: tx}, hashed)
 
 	got := map[string]bool{}
 	for _, k := range tx.commitmentKeys {
@@ -623,7 +623,7 @@ func TestPrefetchBALCommitmentV3SkipsAWarmTrie(t *testing.T) {
 		hashed = append(hashed, commitment.KeyToHexNibbleHash(addr))
 	}
 	tx := &prefetchRecordingTx{}
-	prefetchBALCommitmentV3(t.Context(), &singleTxRoDB{tx: tx}, hashed)
+	PrefetchCommitmentV3(t.Context(), &singleTxRoDB{tx: tx}, hashed)
 	require.Less(t, len(tx.commitmentKeys), len(v3TrieKeys(hashed)), "a warm sample stops before the full batch")
 }
 

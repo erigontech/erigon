@@ -526,7 +526,7 @@ func (bra *BlockReadAheader) warmBAL(ctx context.Context, db kv.RoDB, bal types.
 	if mmap.NewProbe() != nil {
 		prefetchTrie := prefetchBALCommitment
 		if !hexWarmups {
-			prefetchTrie = prefetchBALCommitmentV3
+			prefetchTrie = PrefetchCommitmentV3
 		}
 		group.Go(func() error {
 			prefetchTrie(ctx, db, trieKeys())

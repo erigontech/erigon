@@ -26,7 +26,9 @@ import (
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/nibbles"
 	v3 "github.com/erigontech/erigon/execution/commitment/v3"
+	"github.com/erigontech/erigon/execution/exec"
 )
 
 const (
@@ -207,13 +209,21 @@ func (b *pathLeafRefs) set(p *branchPrefetcher) {
 
 func (p *branchPrefetcher) run(ctx context.Context, db kv.TemporalRoDB) {
 	var refs pathLeafRefs
+	chunk := make([]prefetchItem, 0, branchPrefetchPerTx)
+	hashedKeys := make([][]byte, 0, branchPrefetchPerTx)
 	for {
-		var it prefetchItem
 		select {
-		case it = <-p.work:
+		case it := <-p.work:
+			chunk = append(chunk[:0], it)
 		case <-p.stop:
 			return
 		}
+		chunk = p.drain(chunk)
+		hashedKeys = hashedKeys[:0]
+		for i := range chunk {
+			hashedKeys = append(hashedKeys, chunk[i].hashedKey())
+		}
+		exec.PrefetchCommitmentV3(ctx, db, hashedKeys)
 		tx, err := db.BeginTemporalRo(ctx) //nolint:gocritic
 		if err != nil {
 			continue
@@ -228,23 +238,40 @@ func (p *branchPrefetcher) run(ctx context.Context, db kv.TemporalRoDB) {
 			}
 			return p.put(key, data, step, &refs)
 		}
-		p.walkChunk(it, read, &refs)
+		p.walkChunk(chunk, read, &refs)
 		tx.Rollback()
 	}
 }
 
-func (p *branchPrefetcher) walkChunk(it prefetchItem, read func(key []byte) []byte, refs *pathLeafRefs) {
-	it.touch(read)
-	refs.set(p)
-	for range branchPrefetchPerTx - 1 {
+// drain takes only this worker's share of the queue, so the other workers walk the rest in parallel.
+func (p *branchPrefetcher) drain(chunk []prefetchItem) []prefetchItem {
+	share := min(branchPrefetchPerTx, len(chunk)+len(p.work)/v3.BranchPrefetchWorkers())
+	for len(chunk) < share {
 		select {
-		case next := <-p.work:
-			next.touch(read)
-			refs.set(p)
+		case it := <-p.work:
+			chunk = append(chunk, it)
 		default:
-			return
+			return chunk
 		}
 	}
+	return chunk
+}
+
+func (p *branchPrefetcher) walkChunk(chunk []prefetchItem, read func(key []byte) []byte, refs *pathLeafRefs) {
+	for i := range chunk {
+		chunk[i].touch(read)
+		refs.set(p)
+	}
+}
+
+func (it *prefetchItem) hashedKey() []byte {
+	key := make([]byte, 64, 128)
+	nibbles.Expand(it.account[:], key)
+	if it.storage {
+		key = key[:128]
+		nibbles.Expand(it.slot[:], key[64:])
+	}
+	return key
 }
 
 func (it *prefetchItem) touch(read func(key []byte) []byte) {
