@@ -72,6 +72,11 @@ type withdrawalBalanceDiff struct {
 // Transaction implements trace_transaction
 func (api *TraceAPIImpl) Transaction(ctx context.Context, txHash common.Hash, traceConfig *config.TraceConfig) (_ ParityTraces, err error) {
 	defer func() { err = wrapPrunedHistory(err) }()
+	release, err := api.acquireTraceSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	tx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -111,7 +116,7 @@ func (api *TraceAPIImpl) Transaction(ctx context.Context, txHash common.Hash, tr
 	bn := hexutil.Uint64(blockNumber)
 	hash := header.Hash()
 	// Returns an array of trace arrays, one trace array for each transaction
-	trace, err := api.callTransaction(ctx, tx, header, []string{TraceTypeTrace}, txIndex, chainConfig, traceConfig)
+	trace, err := api.callTransaction(ctx, tx, header, []string{TraceTypeTrace}, true /* located */, txIndex, chainConfig, traceConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -183,6 +188,11 @@ func (api *TraceAPIImpl) Block(ctx context.Context, blockNr rpc.BlockNumber, tra
 	if err := rejectPendingNumber(blockNr); err != nil {
 		return nil, err
 	}
+	release, err := api.acquireTraceSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	tx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -220,7 +230,7 @@ func (api *TraceAPIImpl) Block(ctx context.Context, blockNr rpc.BlockNumber, tra
 	// Rewards are those of the canonical block: overridden header fields would break the uncle
 	// distances, the PoW/PoS choice and the trace_filter address index.
 	var rewards []protocolrules.Reward
-	traces, wdiffs, err := api.callBlock(ctx, tx, block, []string{TraceTypeTrace}, cfg, traceConfig,
+	traces, wdiffs, err := api.callBlock(ctx, tx, block, []string{TraceTypeTrace}, true /* located */, cfg, traceConfig,
 		func(syscall protocolrules.SystemCall) error {
 			var err error
 			rewards, err = api.engine().CalculateRewards(cfg, block.Header(), block.Uncles(), syscall)
@@ -315,6 +325,11 @@ func (api *TraceAPIImpl) Filter(ctx context.Context, req TraceFilterRequest, tra
 			return err
 		}
 	}
+	release, err := api.acquireTraceSlot(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	dbtx, err1 := api.kv.BeginTemporalRo(ctx)
 	if err1 != nil {
 		return fmt.Errorf("traceFilter cannot open tx: %w", err1)
@@ -471,6 +486,10 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 	// The result array opens on the first exported trace so that an error
 	// before it yields an error-only response instead of "result" plus "error".
 	first := true
+	// Where the answer is held until it is complete, the traces already written count too.
+	budget := newTraceBudget(ctx, api.traceLimit)
+	_, _, _, buffered := rpc.BufferedAnswer(ctx)
+	var written int64
 	// exportTrace returns done=true once count traces were exported: the array
 	// is sealed and the scan must stop, so a later failure in traces the client
 	// never asked for cannot invalidate a complete response.
@@ -482,6 +501,10 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		if err := tr.checkKinds(); err != nil {
 			return false, err
 		}
+		// The tracer counted the frames of a transaction; nothing counted a reward trace.
+		if buffered && tr.Type == rewardTraceType && !budget.reserve(tr.keptBytes()) {
+			return false, budget.err()
+		}
 		if first {
 			stream.WriteArrayStart()
 			first = false
@@ -489,6 +512,9 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		tr.marshalFastJSONTo(stream)
 		if err := stream.Flush(); err != nil { // Client can use result of 1 tx-trace
 			return false, err
+		}
+		if buffered {
+			written += int64(tr.keptBytes())
 		}
 		nExported++
 		if nExported == count {
@@ -512,8 +538,12 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		var ot OeTracer
 		ot.config = oeConfig
 		ot.compat = api.compatibility
+		// A streamed answer writes each trace out with its block and transaction fields; a held one keeps them.
+		ot.located = buffered
 		ot.r = traceResult
 		ot.traceAddr = []int{}
+		budget.hold(written)
+		ot.budget = budget
 		vmConfig.Tracer = ot.Tracer().Hooks
 
 		blockCtx := transactions.NewEVMBlockContext(engine, lastHeader, true /* requireCanonical */, dbtx, api._blockReader, chainConfig)
@@ -557,6 +587,9 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		}
 		if ot.Tracer() != nil && ot.Tracer().Hooks.HasTxEndHook() {
 			ot.Tracer().EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
+		}
+		if budget.exceeded() {
+			return nil, budget.err()
 		}
 		traceResult.Output = bytes.Clone(execResult.ReturnData)
 		if err := ethapi.FinalizeCallTx(ts, evm.ChainRules()); err != nil {
@@ -722,6 +755,7 @@ func (api *TraceAPIImpl) callBlock(
 	dbtx kv.TemporalTx,
 	block *types.Block,
 	traceTypes []string,
+	located bool,
 	cfg *chain.Config,
 	traceConfig *config.TraceConfig,
 	// withSyscall, when non-nil, runs against the block's state before it is
@@ -774,6 +808,7 @@ func (api *TraceAPIImpl) callBlock(
 		callParams = append(callParams, TraceCallParam{
 			txHash:     &txnHash,
 			traceTypes: traceTypes,
+			located:    located,
 		})
 
 		msgs[i] = msg
@@ -941,6 +976,7 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 	defer cancel()
 
 	results := make([]*TraceCallResult, len(txns))
+	budget := newTraceBudget(ctx, api.traceLimit)
 
 	replay, err := replayTxnsParallel(ctx, api.kv, dbtx, header.Number.Uint64(), baseTxNum, len(txns), replayWorkerCount(runtime.GOMAXPROCS(0), len(txns)), len(txns), func(_ context.Context, workerTx kv.TemporalTx) (func(int) error, error) {
 		// blockCtx captures workerTx in its GetHash closure, so it cannot
@@ -965,7 +1001,9 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 			var ot OeTracer
 			ot.config = oeConfig
 			ot.compat = api.compatibility
+			ot.located = callParams[txIndex].located
 			ot.r = traceResult
+			ot.budget = budget
 			// TraceTypeTrace is always active here; initialise traceAddr unconditionally.
 			ot.traceAddr = []int{}
 
@@ -991,6 +1029,9 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 			if tracer.Hooks.HasTxEndHook() {
 				tracer.Hooks.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 			}
+			if budget.exceeded() {
+				return budget.err()
+			}
 
 			if err := ethapi.FinalizeCallTx(workerTs, chainRules); err != nil {
 				return err
@@ -1015,6 +1056,7 @@ func (api *TraceAPIImpl) callTransaction(
 	dbtx kv.TemporalTx,
 	header *types.Header,
 	traceTypes []string,
+	located bool,
 	txIndex int,
 	cfg *chain.Config,
 	traceConfig *config.TraceConfig,
@@ -1056,6 +1098,7 @@ func (api *TraceAPIImpl) callTransaction(
 	callParam := TraceCallParam{
 		txHash:     &txnHash,
 		traceTypes: traceTypes,
+		located:    located,
 	}
 
 	return api.doCall(ctx, dbtx, stateReader, stateCache, state.NewCachedWriter(state.NewNoopWriter(), stateCache), txn, callParam,

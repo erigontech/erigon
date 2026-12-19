@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -257,4 +258,83 @@ type peerInfoContextKey struct{}
 func PeerInfoFromContext(ctx context.Context) PeerInfo {
 	info, _ := ctx.Value(peerInfoContextKey{}).(PeerInfo)
 	return info
+}
+
+// bufferedAnswerKey marks a trace call whose answer is held in memory until it is complete.
+type bufferedAnswerKey struct{}
+
+// bufferedAnswer holds a batch's counters, nil for a single message: held counts what its trace calls reserved and
+// answered, reserved is one call's part of held, and refused keeps the limit error once they pass it together.
+type bufferedAnswer struct {
+	held, reserved *atomic.Int64
+	refused        *atomic.Value
+}
+
+// BufferedAnswer reports whether the trace call's answer is held in memory until it is complete (all but a single
+// streamed HTTP call) and, in a batch, returns the batch's counters.
+func BufferedAnswer(ctx context.Context) (held, reserved *atomic.Int64, refused *atomic.Value, buffered bool) {
+	answer, buffered := ctx.Value(bufferedAnswerKey{}).(bufferedAnswer)
+	if answer.reserved == nil {
+		return nil, nil, nil, buffered
+	}
+	return answer.held, answer.reserved, answer.refused, buffered
+}
+
+// heldKey carries the *heldToken of the message being answered.
+type heldKey struct{}
+
+// heldToken is the token the trace calls of one message share; once one waited out the wait, the others do not wait.
+type heldToken struct {
+	mu        sync.Mutex
+	sem       chan struct{}
+	waitedOut bool
+}
+
+// ErrTokenTimeout is the error of TakeUntilAnswered when sem stayed full for the whole wait.
+var ErrTokenTimeout = errors.New("no token came free within the wait")
+
+// TakeUntilAnswered takes a token of sem, waiting at most wait, and keeps it until the message's answer is written,
+// so the token also covers encoding and writing the answer. A call outside a message gives it back with release.
+func TakeUntilAnswered(ctx context.Context, sem chan struct{}, wait time.Duration) (release func(), err error) {
+	if sem == nil {
+		return func() {}, nil
+	}
+	held, ok := ctx.Value(heldKey{}).(*heldToken)
+	if !ok {
+		held = new(heldToken)
+	}
+	held.mu.Lock()
+	defer held.mu.Unlock()
+	if held.sem != nil {
+		return func() {}, nil
+	}
+	select {
+	case sem <- struct{}{}:
+	default:
+		if held.waitedOut {
+			return nil, ErrTokenTimeout
+		}
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case sem <- struct{}{}:
+		case <-timer.C:
+			held.waitedOut = true
+			return nil, ErrTokenTimeout
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	held.sem = sem
+	if !ok {
+		return held.release, nil
+	}
+	return func() {}, nil
+}
+
+// release gives back the token of a message once its answer is written.
+func (held *heldToken) release() {
+	if held.sem != nil {
+		<-held.sem
+	}
 }

@@ -18,6 +18,7 @@ package cli
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -26,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 
 	"github.com/erigontech/erigon/node/nodecfg"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 )
 
 func TestRpcServerFlags_Defaults(t *testing.T) {
@@ -82,4 +84,10 @@ func TestJWTSecretPath_EphemeralDatadir(t *testing.T) {
 	}}
 	require.NoError(t, app.Run(context.Background(), []string{"erigon"}))
 	require.Equal(t, "jwt.hex", got)
+}
+
+func TestTraceConcurrencyFollowsTraceLimit(t *testing.T) {
+	const limit = 1 << 50
+	require.Equal(t, rpccfg.DefaultTraceConcurrency(limit), buildHttpCfg(t, []string{"--rpc.trace.limit", strconv.Itoa(limit)}).Http.TraceConcurrency)
+	require.Equal(t, 7, buildHttpCfg(t, []string{"--rpc.trace.limit", strconv.Itoa(limit), "--rpc.trace.concurrency", "7"}).Http.TraceConcurrency)
 }

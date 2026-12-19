@@ -492,6 +492,8 @@ func setEmbeddedRpcDaemon(ctx *cli.Command, cfg *nodecfg.Config, logger log.Logg
 		BatchLimit:              ctx.Int(utils.RpcBatchLimit.Name),
 		SubscriptionLimit:       ctx.Int(utils.RpcSubscriptionLimit.Name),
 		ReturnDataLimit:         ctx.Int(utils.RpcReturnDataLimit.Name),
+		TraceLimit:              ctx.Int(utils.RpcTraceLimit.Name),
+		TraceConcurrency:        ctx.Int(utils.RpcTraceConcurrency.Name),
 		AllowUnprotectedTxs:     ctx.Bool(utils.AllowUnprotectedTxs.Name),
 
 		OtsMaxPageSize: ctx.Uint64(utils.OtsSearchMaxCapFlag.Name),
@@ -509,6 +511,9 @@ func setEmbeddedRpcDaemon(ctx *cli.Command, cfg *nodecfg.Config, logger log.Logg
 		c.WebsocketSubscribeLogsChannelSize = ctx.Int(utils.WSSubscribeLogsChannelSize.Name)
 	} else {
 		c.WebsocketSubscribeLogsChannelSize = 8192
+	}
+	if !ctx.IsSet(utils.RpcTraceConcurrency.Name) {
+		c.TraceConcurrency = rpccfg.DefaultTraceConcurrency(c.TraceLimit)
 	}
 
 	if c.Enabled {

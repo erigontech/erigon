@@ -203,7 +203,7 @@ func TestCallTransactionNilTxnReturnsError(t *testing.T) {
 	// finds the body but no matching entry in kv.EthTx and returns ok=false.
 	unresolvedTxIndex := len(block.Transactions()) + 1_000_000
 
-	_, err = api.callTransaction(ctx, tx, block.Header(), []string{TraceTypeTrace}, unresolvedTxIndex, chainConfig, nil)
+	_, err = api.callTransaction(ctx, tx, block.Header(), []string{TraceTypeTrace}, false /* located */, unresolvedTxIndex, chainConfig, nil)
 	require.Error(t, err)
 }
 
@@ -746,7 +746,7 @@ func TestCallBlockRewardSystemCallHashError(t *testing.T) {
 	readErr := errors.New("ancestor lookup failed")
 	api._blockReader = failHeaderReadBlockReader{FullBlockReader: m.BlockReader, hash: generated.Blocks[2].ParentHash(), err: readErr}
 	called := false
-	_, _, err = api.callBlock(t.Context(), tx, generated.Blocks[2], nil, m.ChainConfig, nil, func(syscall protocolrules.SystemCall) error {
+	_, _, err = api.callBlock(t.Context(), tx, generated.Blocks[2], nil, false /* located */, m.ChainConfig, nil, func(syscall protocolrules.SystemCall) error {
 		called = true
 		_, _ = syscall(accounts.InternAddress(contract), nil)
 		return nil
@@ -770,7 +770,7 @@ func TestCallBlockRewardSystemCallParentHash(t *testing.T) {
 	block := generated.Blocks[2]
 	api._blockReader = hideHeaderBlockReader{FullBlockReader: m.BlockReader, blockNumber: block.NumberU64() - 1}
 	var result []byte
-	_, _, err = api.callBlock(t.Context(), tx, block, nil, m.ChainConfig, nil, func(syscall protocolrules.SystemCall) error {
+	_, _, err = api.callBlock(t.Context(), tx, block, nil, false /* located */, m.ChainConfig, nil, func(syscall protocolrules.SystemCall) error {
 		var err error
 		result, err = syscall(accounts.InternAddress(contract), nil)
 		return err
