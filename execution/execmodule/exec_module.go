@@ -268,6 +268,7 @@ type ExecModule struct {
 	stateCache    *cache.StateCache
 	readAheader   *exec.BlockReadAheader
 	mempoolWarmup *mempoolWarmup
+	blockRetire   dbservices.BlockRetire
 
 	stopNode func() error
 }
@@ -282,6 +283,12 @@ type ExecModuleOption func(*ExecModule)
 func WithStateTransitionObserver(observer StateTransitionObserver) ExecModuleOption {
 	return func(module *ExecModule) {
 		module.pipelineExecutor.stateTransitionObserver = observer
+	}
+}
+
+func WithBlockRetire(blockRetire dbservices.BlockRetire) ExecModuleOption {
+	return func(module *ExecModule) {
+		module.blockRetire = blockRetire
 	}
 }
 

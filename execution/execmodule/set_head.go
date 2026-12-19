@@ -65,6 +65,14 @@ func (e *ExecModule) SetHead(ctx context.Context, targetBlock uint64) error {
 	}
 	defer resumeReadAhead()
 
+	if e.blockRetire != nil {
+		resumeRetire, err := e.blockRetire.SuspendRetire(ctx)
+		if err != nil {
+			return fmt.Errorf("suspend block retire: %w", err)
+		}
+		defer resumeRetire()
+	}
+
 	tx, err := e.db.BeginTemporalRw(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin rw transaction: %w", err)
@@ -95,6 +103,9 @@ func (e *ExecModule) SetHead(ctx context.Context, targetBlock uint64) error {
 	}
 	if targetBlock < minUnwindableBlock {
 		return fmt.Errorf("cannot unwind to block %d: minimum unwindable block is %d", targetBlock, minUnwindableBlock)
+	}
+	if frozen := e.blockReader.FrozenBlocks(); targetBlock < frozen {
+		return fmt.Errorf("cannot unwind to block %d: blocks up to %d are in files", targetBlock, frozen)
 	}
 
 	// Verify the target block exists in the canonical chain
