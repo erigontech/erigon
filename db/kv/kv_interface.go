@@ -591,6 +591,11 @@ type TemporalFilesPin interface {
 type TemporalDebugTx interface {
 	RangeLatest(domain Domain, from, to []byte, limit int) (stream.KV, error)
 	GetLatestFromDB(domain Domain, k []byte) (v []byte, step Step, found bool, err error)
+	// GetLatestFromDBUpToStep is the step-bounded variant of
+	// GetLatestFromDB. A row's step is the step it completes, so its bound
+	// sits one below the bound a file entry's end step carries for the same
+	// horizon - the two stores key by different things.
+	GetLatestFromDBUpToStep(domain Domain, k []byte, maxStep Step) (v []byte, step Step, found bool, err error)
 	GetLatestFromFiles(domain Domain, k []byte, maxTxNum uint64) (v []byte, found bool, fileStartTxNum uint64, fileEndTxNum uint64, err error)
 	// GetLatestFromFilesUpToStep is the step-bounded variant of
 	// GetLatestFromFiles: returns the latest file-side value whose

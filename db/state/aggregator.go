@@ -3929,6 +3929,13 @@ func (at *AggregatorRoTx) DebugGetLatestFromDB(domain kv.Domain, key []byte, tx 
 	return at.d[domain].getLatestFromDb(key, tx, kv.NoStepBound)
 }
 
+// DebugGetLatestFromDBUpToStep is the step-bounded variant of
+// DebugGetLatestFromDB: the newest values-table row of key whose step is
+// ≤ maxStep.
+func (at *AggregatorRoTx) DebugGetLatestFromDBUpToStep(domain kv.Domain, key []byte, maxStep kv.Step, tx kv.Tx) ([]byte, kv.Step, bool, error) {
+	return at.d[domain].getLatestFromDb(key, tx, maxStep)
+}
+
 func (at *AggregatorRoTx) DebugDBRows(domain kv.Domain, key []byte, tx kv.Tx) ([]DomainDBRow, error) {
 	return at.d[domain].DebugDBRows(tx, key)
 }

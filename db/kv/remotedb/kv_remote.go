@@ -368,6 +368,10 @@ func (tx *tx) GetLatestFromDB(domain kv.Domain, k []byte) (v []byte, step kv.Ste
 	panic("not implemented")
 }
 
+func (tx *tx) GetLatestFromDBUpToStep(domain kv.Domain, k []byte, maxStep kv.Step) (v []byte, step kv.Step, found bool, err error) {
+	panic("not implemented")
+}
+
 func (tx *tx) GetLatestFromFiles(domain kv.Domain, k []byte, maxTxNum uint64) (v []byte, found bool, fileStartTxNum uint64, fileEndTxNum uint64, err error) {
 	panic("not implemented")
 }

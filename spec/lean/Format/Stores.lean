@@ -19,6 +19,13 @@
   by the rows; after it, by the entry and a raised floor. Those two have to say
   the same thing, and the case that breaks it is a delete: a tombstone left out
   of the file lets the layer beneath answer, which is the deletion undone.
+
+  **A refill measures against a stack the wipe has changed.** Deleting a whole
+  step and writing back what the target state holds is the same no-op test as a
+  publish, asked after the rows that step shadowed have been uncovered. The
+  layer a read will consult next is no longer the one that was consulted before
+  the wipe, so a baseline taken from the files alone drops exactly the records
+  whose step was hiding an older row.
 -/
 
 import Format.Layers
@@ -121,5 +128,56 @@ theorem an_unwind_cannot_reach_a_published_range
     answer (step + 1) (unwind target rows) ((step, said) :: entries) = said := by
   have hnone := unwound_rows_inside_a_published_range_answer_nothing target (step + 1) rows hinside
   cases said <;> simp_all [answer, stack, resolve]
+
+/-- The whole-step wipe an unwind performs where per-key replay is not
+    possible: every row of the boundary step goes, and the caller puts back
+    what the target state holds. -/
+def wipe (boundary : Nat) (rows : Rows) : Rows :=
+  rows.filter (fun row => decide (row.1 ≠ boundary))
+
+/-- One record written back into the wiped step, carried only where it differs
+    from the baseline it was measured against. -/
+def refill (boundary : Nat) (baseline atTarget : Said) (rows : Rows) : Rows :=
+  (boundary, emit atTarget baseline) :: wipe boundary rows
+
+/-- A baseline read from the files and nothing else. -/
+def filesBaseline (entries : Entries) : Said := resolve (entries.map Prod.snd)
+
+/-- A baseline read from the stack the wipe leaves: the rows that still
+    answer, then the files. -/
+def postWipeBaseline (floor boundary : Nat) (rows : Rows) (entries : Entries) : Said :=
+  answer floor (wipe boundary rows) entries
+
+/-- **A refill measured against the files answers a row the wipe uncovered.**
+    Where the boundary step held the same value as the file beneath it, the
+    no-op test drops the write, and the read falls to whatever row that step
+    was shadowing - a tombstone, in the case that breaks a parent's claim. The
+    same refill measured against the post-wipe stack carries the record. -/
+theorem a_no_op_against_the_files_answers_a_row_the_wipe_uncovered :
+    ∃ (floor boundary : Nat) (rows : Rows) (entries : Entries) (atTarget : Said),
+      answer floor (refill boundary (filesBaseline entries) atTarget rows) entries ≠ atTarget ∧
+      answer floor (refill boundary (postWipeBaseline floor boundary rows entries) atTarget rows)
+        entries = atTarget := by
+  exact ⟨0, 2, [(2, Said.record), (1, Said.tombstone)], [(0, Said.record)], Said.record,
+    by decide, by decide⟩
+
+/-- **A refill measured against the post-wipe stack answers the target.** The
+    converse, so the fix is the baseline and not a special case: whether the
+    write is carried or dropped, the stack answers what the target state holds.
+    The floor hypothesis is what makes the boundary step writable at all. -/
+theorem measuring_a_refill_against_the_post_wipe_stack_answers_the_target
+    (floor boundary : Nat) (rows : Rows) (entries : Entries) (atTarget : Said)
+    (hwritable : floor ≤ boundary) (hheld : atTarget ≠ Said.nothing) :
+    answer floor (refill boundary (postWipeBaseline floor boundary rows entries) atTarget rows)
+      entries = atTarget := by
+  by_cases hsame : atTarget = postWipeBaseline floor boundary rows entries
+  · have : emit atTarget (postWipeBaseline floor boundary rows entries) = Said.nothing := by
+      simp [emit, hsame]
+    simp [refill, answer, stack, answering, hwritable, this, resolve]
+    simpa [postWipeBaseline, answer, stack, answering] using hsame.symm
+  · have : emit atTarget (postWipeBaseline floor boundary rows entries) = atTarget := by
+      simp [emit, hsame]
+    cases atTarget <;>
+      simp_all [refill, answer, stack, answering, resolve]
 
 end Format

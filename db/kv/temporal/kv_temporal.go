@@ -781,6 +781,18 @@ func (tx *tx) getLatestFromDB(domain kv.Domain, dbTx kv.Tx, k []byte) (v []byte,
 	return tx.aggtx.DebugGetLatestFromDB(domain, k, dbTx)
 }
 
+func (tx *Tx) GetLatestFromDBUpToStep(domain kv.Domain, k []byte, maxStep kv.Step) (v []byte, step kv.Step, found bool, err error) {
+	return tx.getLatestFromDBUpToStep(domain, tx.Tx, k, maxStep)
+}
+
+func (tx *RwTx) GetLatestFromDBUpToStep(domain kv.Domain, k []byte, maxStep kv.Step) (v []byte, step kv.Step, found bool, err error) {
+	return tx.getLatestFromDBUpToStep(domain, tx.RwTx, k, maxStep)
+}
+
+func (tx *tx) getLatestFromDBUpToStep(domain kv.Domain, dbTx kv.Tx, k []byte, maxStep kv.Step) (v []byte, step kv.Step, found bool, err error) {
+	return tx.aggtx.DebugGetLatestFromDBUpToStep(domain, k, maxStep, dbTx)
+}
+
 func (tx *tx) GetLatestFromFiles(domain kv.Domain, k []byte, maxTxNum uint64) (v []byte, found bool, fileStartTxNum uint64, fileEndTxNum uint64, err error) {
 	return tx.aggtx.DebugGetLatestFromFiles(domain, k, maxTxNum)
 }

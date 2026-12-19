@@ -56,7 +56,7 @@ import (
 //  5. Encodes the resulting trie state through the same codec.
 //
 // State reader: SplitStateReader with the commitment branch reads
-// going through StepBoundedFilesStateReader (so the over-step file's
+// going through StepBoundedStateReader (so the over-step file's
 // commitment branches don't pollute the in-progress trie hashing)
 // and the plain-state reads going through HistoryStateReader at
 // toTxNum (accounts/storage/code's GetAsOf works correctly because
@@ -170,20 +170,20 @@ func recomputeAtTxNumWithoutSDInternal(
 	// so passing toTxNum+1 reads inclusively of writes at
 	// txnum=toTxNum.
 	//
-	// Commitment branches: StepBoundedFilesStateReader at maxStep.
+	// Commitment branches: StepBoundedStateReader at maxStep.
 	// Commitment domain is HistoryDisabled, so we cannot time-travel
-	// via GetAsOf. The writable shadow may hold commitment branches
-	// for post-toBlock state during mode-B unwind, so we read from
-	// files only (bounded to maxStep = the file containing toBlock's
-	// baseline) and rely on the trie's in-memory state (restored from
-	// baseline via SetState + folded by Process) for everything else.
+	// via GetAsOf; the bound is a step boundary instead. The writable
+	// shadow may hold commitment branches for post-toBlock state
+	// during mode-B unwind, and the step bound is what excludes them:
+	// the rows below the boundary step are the compute's only source
+	// for their records once that step is wiped.
 	var plainReader StateReader
 	if boundedPlainReader {
 		plainReader = NewHistoryStateReaderBounded(tx, toTxNum+1)
 	} else {
 		plainReader = NewHistoryStateReader(tx, toTxNum+1)
 	}
-	commitmentReader := NewStepBoundedFilesStateReader(tx, maxStep)
+	commitmentReader := NewStepBoundedStateReader(tx, maxStep)
 	stateReader := NewCommitmentSplitStateReader(commitmentReader, plainReader, true /* withHistory */)
 
 	// Branch collector — captures every commitment branch Process

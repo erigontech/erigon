@@ -293,26 +293,40 @@ func (r *FilesOnlyStateReader) CloneForWorker(_ context.Context, tx kv.TemporalT
 	return NewFilesOnlyStateReader(tx, r.limitTxNum)
 }
 
-// StepBoundedFilesStateReader reads from .kv files only, capped at the file's
-// end step (not an arbitrary txnum). Used by admin SetHead mode B for
-// commitment-domain Branch reads: commitment domain has HistoryDisabled=true,
-// so a txnum bound via GetAsOf doesn't time-travel.
-type StepBoundedFilesStateReader struct {
+// StepBoundedStateReader reads the state at a step boundary rather than at a
+// txnum, for domains with HistoryDisabled=true where GetAsOf cannot
+// time-travel. Rows first, then files, each bounded to what it can say about
+// that boundary.
+//
+// The two bounds differ by one and have to: a file entry's bound is on the step
+// its range ends at, a row's on the step it completes, so a row at maxStep
+// carries state from past the boundary where a file ending there does not.
+// See spec/lean/Format/Stores.lean.
+type StepBoundedStateReader struct {
 	roTx    kv.TemporalTx
 	maxStep kv.Step
 }
 
-func NewStepBoundedFilesStateReader(roTx kv.TemporalTx, maxStep kv.Step) *StepBoundedFilesStateReader {
-	return &StepBoundedFilesStateReader{roTx: roTx, maxStep: maxStep}
+func NewStepBoundedStateReader(roTx kv.TemporalTx, maxStep kv.Step) *StepBoundedStateReader {
+	return &StepBoundedStateReader{roTx: roTx, maxStep: maxStep}
 }
 
-func (r *StepBoundedFilesStateReader) WithHistory() bool                           { return false }
-func (r *StepBoundedFilesStateReader) CheckDataAvailable(kv.Domain, kv.Step) error { return nil }
+func (r *StepBoundedStateReader) WithHistory() bool                           { return false }
+func (r *StepBoundedStateReader) CheckDataAvailable(kv.Domain, kv.Step) error { return nil }
 
-func (r *StepBoundedFilesStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint64) (enc []byte, step kv.Step, err error) {
+func (r *StepBoundedStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint64) (enc []byte, step kv.Step, err error) {
+	if r.maxStep > 0 {
+		enc, rowStep, found, err := r.roTx.Debug().GetLatestFromDBUpToStep(d, plainKey, r.maxStep-1)
+		if err != nil {
+			return nil, 0, fmt.Errorf("StepBoundedStateReader %q db (maxStep=%d): %w", d, r.maxStep-1, err)
+		}
+		if found {
+			return enc, rowStep, nil
+		}
+	}
 	enc, fileEndStep, found, err := r.roTx.Debug().GetLatestFromFilesUpToStep(d, plainKey, r.maxStep)
 	if err != nil {
-		return nil, 0, fmt.Errorf("StepBoundedFilesStateReader %q (maxStep=%d): %w", d, r.maxStep, err)
+		return nil, 0, fmt.Errorf("StepBoundedStateReader %q files (maxStep=%d): %w", d, r.maxStep, err)
 	}
 	if !found {
 		return nil, 0, nil
@@ -320,12 +334,12 @@ func (r *StepBoundedFilesStateReader) Read(d kv.Domain, plainKey []byte, stepSiz
 	return enc, fileEndStep, nil
 }
 
-func (r *StepBoundedFilesStateReader) Clone(tx kv.TemporalTx) StateReader {
-	return NewStepBoundedFilesStateReader(tx, r.maxStep)
+func (r *StepBoundedStateReader) Clone(tx kv.TemporalTx) StateReader {
+	return NewStepBoundedStateReader(tx, r.maxStep)
 }
 
-func (r *StepBoundedFilesStateReader) CloneForWorker(_ context.Context, tx kv.TemporalTx) StateReader {
-	return NewStepBoundedFilesStateReader(tx, r.maxStep)
+func (r *StepBoundedStateReader) CloneForWorker(_ context.Context, tx kv.TemporalTx) StateReader {
+	return NewStepBoundedStateReader(tx, r.maxStep)
 }
 func (r *FilesOnlyStateReader) BindsWorkerTx() bool { return true }
 
@@ -333,7 +347,7 @@ func (r *FilesOnlyStateReader) BindsWorkerTx() bool { return true }
 // tx's view is, so a newer view cannot change the answer.
 func (r *HistoryStateReaderBounded) BindsWorkerTx() bool { return true }
 
-func (r *StepBoundedFilesStateReader) BindsWorkerTx() bool { return true }
+func (r *StepBoundedStateReader) BindsWorkerTx() bool { return true }
 
 // SplitStateReader implements commitmentdb.StateReader using (potentially) different state readers for commitment
 // data and account/storage/code data.
