@@ -67,17 +67,35 @@ func JoinIndexRanges(q IndexQuery, indexRange func(name InvertedIdx, k []byte, f
 			unions[i] = stream.Union[uint64](unions[i], it, q.Asc, Unlim)
 		}
 	}
+	joined := &joinedIndexRanges{U64: stream.EmptyU64, opened: opened}
+	var first uint64
+	var found bool
 	for i := 2; i < len(unions); i++ {
 		it := unions[i]
 		if _, paginated := it.(*stream.Paginated[uint64]); !paginated && !it.HasNext() {
-			return &joinedIndexRanges{U64: stream.EmptyU64, opened: opened}, nil
+			return joined, nil
+		}
+		if p, ok := it.(interface{ PeekTxNum() (uint64, bool) }); ok {
+			n, ok := p.PeekTxNum()
+			if ok && (!found || (bool(q.Asc) && n > first) || (!bool(q.Asc) && n < first)) {
+				first, found = n, true
+			}
+		}
+	}
+	if found {
+		if seek, ok := unions[0].(stream.Seeker[uint64]); ok && seek.CanSeek() {
+			if err := seek.Seek(first); err != nil {
+				joined.Close()
+				return nil, err
+			}
 		}
 	}
 	res := unions[0]
 	for _, it := range unions[1:] {
 		res = stream.Intersect[uint64](res, it, q.Asc, Unlim)
 	}
-	return &joinedIndexRanges{U64: res, opened: opened}, nil
+	joined.U64 = res
+	return joined, nil
 }
 
 // joinedIndexRanges closes every opened stream: Union and Intersect drop empty inputs without closing them.
