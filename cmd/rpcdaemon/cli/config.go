@@ -173,6 +173,7 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 	rootCmd.PersistentFlags().IntVar(&cfg.RpcFiltersConfig.RpcSubscriptionFiltersMaxSubscriptions, "rpc.subscription.filters.maxsubscriptions", rpchelper.DefaultFiltersConfig.RpcSubscriptionFiltersMaxSubscriptions, "Maximum number of live filters and subscriptions across all clients. Set to 0 to disable the limit.")
 	rootCmd.PersistentFlags().IntVar(&cfg.BlockRangeLimit, utils.RpcBlockRangeLimit.Name, utils.RpcBlockRangeLimit.Value, utils.RpcBlockRangeLimit.Usage)
 	rootCmd.PersistentFlags().IntVar(&cfg.GetLogsMaxResults, utils.RpcGetLogsMaxResults.Name, utils.RpcGetLogsMaxResults.Value, utils.RpcGetLogsMaxResults.Usage)
+	rootCmd.PersistentFlags().IntVar(&cfg.GetLogsMaxBytes, utils.RpcGetLogsMaxBytes.Name, utils.RpcGetLogsMaxBytes.Value, utils.RpcGetLogsMaxBytes.Usage)
 	rootCmd.PersistentFlags().IntVar(&cfg.LogQueryLimit, utils.RpcLogQueryLimit.Name, utils.RpcLogQueryLimit.Value, utils.RpcLogQueryLimit.Usage)
 	rootCmd.PersistentFlags().IntVar(&cfg.BatchLimit, utils.RpcBatchLimit.Name, utils.RpcBatchLimit.Value, utils.RpcBatchLimit.Usage)
 	rootCmd.PersistentFlags().IntVar(&cfg.SubscriptionLimit, utils.RpcSubscriptionLimit.Name, utils.RpcSubscriptionLimit.Value, utils.RpcSubscriptionLimit.Usage)
@@ -687,6 +688,7 @@ func startRegularRpcServer(ctx context.Context, cfg *httpcfg.HttpCfg, rpcAPI []r
 		"ws", cfg.WebsocketEnabled,
 		"rpc.blockrange.limit", cfg.BlockRangeLimit,
 		"rpc.logs.maxresults", cfg.GetLogsMaxResults,
+		"rpc.logs.maxbytes", cfg.GetLogsMaxBytes,
 		"rpc.logs.querylimit", cfg.LogQueryLimit,
 	}
 

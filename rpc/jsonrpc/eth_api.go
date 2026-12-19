@@ -191,6 +191,7 @@ type BaseAPI struct {
 	evmCallTimeout    time.Duration
 	blockRangeLimit   int
 	getLogsMaxResults int
+	getLogsMaxBytes   int
 	logQueryLimit     int
 	dirs              datadir.Dirs
 	receiptsGenerator *receipts.Generator
@@ -289,6 +290,7 @@ func NewBaseApi(f *rpchelper.Filters, stateCache kvcache.Cache, blockReader dbse
 		dirs:              conf.Dirs,
 		blockRangeLimit:   conf.BlockRangeLimit,
 		getLogsMaxResults: conf.GetLogsMaxResults,
+		getLogsMaxBytes:   conf.GetLogsMaxBytes,
 		logQueryLimit:     conf.LogQueryLimit,
 	}
 	api._blockReader = earliestBlockReader{FullBlockReader: blockReader, api: api}

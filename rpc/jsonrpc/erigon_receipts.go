@@ -212,6 +212,7 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 	tx = rpchelper.PinToOverlay(tx, nil)
 
 	rpcLogs := types.Logs{}
+	size := logsSize{limit: api.getLogsMaxBytes}
 
 	var err error
 	var begin, end uint64 // Filter range: begin-end(from-to). Two limits are included in the filter
@@ -372,6 +373,9 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 
 		if len(rpcLogs) == 0 || uint64(rpcLogs[len(rpcLogs)-1].BlockNumber) != blockNum {
 			blockCount++
+		}
+		if err := size.add(filtered); err != nil {
+			return nil, err
 		}
 
 		for _, log := range filtered {
