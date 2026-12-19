@@ -1404,6 +1404,7 @@ func TestResetReaderReleasesWhatATransactionGrew(t *testing.T) {
 	ts.readSelfDestructMemo(addr)
 	_, err := ts.committedAccount(addr)
 	require.NoError(t, err)
+	ts.deferredCredits = map[accounts.Address]uint256.Int{addr: *uint256.NewInt(7)}
 	ts.Reset()
 	require.NotZero(t, ts.accessList.entries(), "Reset keeps the access list's peak")
 
@@ -1412,6 +1413,7 @@ func TestResetReaderReleasesWhatATransactionGrew(t *testing.T) {
 	require.Zero(t, ts.accessList.entries())
 	require.Nil(t, ts.sdProbe)
 	require.Nil(t, ts.committedBase)
+	require.Nil(t, ts.deferredCredits)
 	ts.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(1))))
 	require.True(t, ts.AddressInAccessList(addr))
 }
@@ -1882,6 +1884,48 @@ func TestWriteFlushedToIncarnationDecrease(t *testing.T) {
 	require.Equal(t, *uint256.NewInt(5), got.storage[c][slot], "the new storage survives the account write")
 }
 
+func TestFinalizedWritesKeepsStorageForDeferredCreditAfterSpeculativeDestruct(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	sender := accounts.InternAddress(common.HexToAddress("0x01"))
+	coinbase := accounts.InternAddress(common.HexToAddress("0xcb"))
+	slot := accounts.InternKey(common.HexToHash("0x01"))
+	account := accounts.NewAccount()
+	account.Balance = *uint256.NewInt(100)
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+	vm := NewVersionMap(nil)
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 3)
+	ts.EnableDeferredCredits(sender, coinbase)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	_, err := ts.ResolveCode(addr, true)
+	require.NoError(t, err)
+	require.NoError(t, ts.SetState(addr, slot, *uint256.NewInt(9)))
+
+	predecessor := &WriteSet{}
+	predecessor.SetSelfDestruct(addr, &VersionedWrite[bool]{
+		WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: Version{TxIndex: 1}},
+		Val:         true,
+	})
+	predecessor.SetBalance(addr, &VersionedWrite[uint256.Int]{
+		WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1}, valStatus: ValueDeleted},
+	})
+	vm.FlushWrites(predecessor, false)
+
+	writes, err := ts.FinalizedWrites(&chain.Rules{IsSpuriousDragon: true, IsBerlin: true, IsLondon: true})
+	require.NoError(t, err)
+	_, hasSelfDestruct := writes.GetSelfDestruct(addr)
+	require.False(t, hasSelfDestruct)
+	_, hasStorage := writes.GetStorage(addr, slot)
+	require.True(t, hasStorage)
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(ts.TxIndex(), ts.Reads(), validateEqualVersion, false, ""))
+
+	vm.DropWrite(addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 1})
+	vm.DropWrite(addr, BalancePath, accounts.NilKey, Version{TxIndex: 1})
+	require.Equal(t, VersionValid, vm.ValidateReadSet(ts.TxIndex(), ts.Reads(), validateEqualVersion, false, ""))
+}
+
 func TestResetReaderReplacesTransientStorageMap(t *testing.T) {
 	ts := New(NewNoopReader())
 	defer ts.Close()
@@ -1892,4 +1936,31 @@ func TestResetReaderReplacesTransientStorageMap(t *testing.T) {
 	ts.ResetReader(nil)
 	ts.SetTransientState(addr, &key, uint256.NewInt(3))
 	require.Empty(t, previousMap, "ResetReader keeps the largest tx's transient storage map")
+}
+
+// The executor and the RPC calls share one pool, so a state that the executor released
+// must not defer the credits of the next call: nothing would apply them.
+func TestReleaseExecTurnsCreditDeferralOff(t *testing.T) {
+	withSlotPool(t)
+	hub := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	account := accounts.NewAccount()
+	account.Balance = *uint256.NewInt(100)
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{hub: &account}}
+
+	run := AcquireExec(reader, nil, 1, 0)
+	run.EnableDeferredCredits(accounts.InternAddress(common.HexToAddress("0x5e")), accounts.InternAddress(common.HexToAddress("0xcb")))
+	require.NoError(t, run.AddBalance(hub, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.Equal(t, *uint256.NewInt(7), run.DeferredCredits()[hub])
+	ReleaseExec(run)
+
+	call := NewPooled(reader)
+	defer ReleasePooled(call)
+	require.Same(t, run, call, "the call reuses the executor's state")
+	require.NoError(t, call.AddBalance(hub, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.Nil(t, call.DeferredCredits())
+	balance, err := call.GetBalance(hub)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(107), balance)
+	require.True(t, call.hasWrite(hub, BalancePath, accounts.NilKey))
 }
