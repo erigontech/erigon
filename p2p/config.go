@@ -79,9 +79,9 @@ type Config struct {
 	// If ListenAddr is set to a non-nil address, the server
 	// will listen for incoming connections.
 	//
-	// If the port is zero, the operating system will pick a port. The
-	// ListenAddr field will be updated with the actual address when
-	// the server is started.
+	// If the port is zero, the operating system will pick a port, and
+	// another one for UDP discovery. The ListenAddr field will be updated
+	// with the actual TCP address when the server is started.
 	ListenAddr string
 
 	// eth/66, eth/67, etc

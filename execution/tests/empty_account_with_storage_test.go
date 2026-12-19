@@ -37,7 +37,7 @@ import (
 	"github.com/erigontech/erigon/execution/vm/program"
 )
 
-func storageAt(t *testing.T, st *state.IntraBlockState, addr common.Address, slot byte) uint256.Int {
+func storageAt(t *testing.T, st *state.TransactionState, addr common.Address, slot byte) uint256.Int {
 	t.Helper()
 	v, err := st.GetState(accounts.InternAddress(addr), accounts.InternKey(common.BytesToHash([]byte{slot})))
 	require.NoError(t, err)
@@ -146,7 +146,7 @@ func TestCreate2OverStorageOnlyAccountReplacesItsStorage(t *testing.T) {
 				b.AddTx(txn)
 			})
 			requireGeneratedBlock(t, chainPack)
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				nonce, err := st.GetNonce(accounts.InternAddress(target))
 				require.NoError(t, err)
 				require.Equal(t, uint64(1), nonce, "the CREATE2 succeeds")
@@ -184,7 +184,7 @@ func TestTxAfterCreate2OverStorageOnlyAccountSeesNewStorage(t *testing.T) {
 				}
 			})
 			requireGeneratedBlock(t, chainPack)
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				require.Equal(t, uint256.Int{}, storageAt(t, st, target, 1))
 				require.Equal(t, *uint256.NewInt(1), storageAt(t, st, target, 2))
 				require.Equal(t, *uint256.NewInt(1), storageAt(t, st, target, 3), "slot 1 reads as zero")
@@ -222,7 +222,7 @@ func TestCreate2OverStorageOnlyAccountInitCodeReadsOldSlotAsZero(t *testing.T) {
 				}
 			})
 			requireGeneratedBlock(t, chainPack)
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				require.Equal(t, uint256.Int{}, storageAt(t, st, target, 5), "the creation replaced the storage")
 				require.Equal(t, uint256.Int{}, storageAt(t, st, target, 6), "the init code reads slot 5 as zero")
 				require.Equal(t, uint256.Int{}, storageAt(t, st, target, 7))
@@ -260,7 +260,7 @@ func TestCreate2DestructOverAnAccountWithStorageKeepsOnlyTheBalance(t *testing.T
 			})
 			requireGeneratedBlock(t, chainPack)
 			kept := fork.config.AmsterdamTime != nil
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				require.Equal(t, uint256.Int{}, storageAt(t, st, target, 1), "the old slot is gone")
 				wantBalance, wantCodeHash := uint256.Int{}, uint256.Int{}
 				if kept {

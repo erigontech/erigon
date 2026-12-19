@@ -23,29 +23,31 @@ import (
 )
 
 // validatorVotes records, per target epoch, the validators that already have a valid attestation on gossip. It keeps
-// the newest epochs that the propagation range can still admit; a vote for an older epoch is never new.
+// the newest epochs that the gossip slot window can still admit; a vote for an older epoch is never new.
 type validatorVotes struct {
 	mu       sync.RWMutex
-	byEpoch  map[uint64][]uint64 // target epoch -> bitset by validator index
+	byEpoch  map[uint64]bitset // target epoch -> bitset by validator index
 	maxEpoch uint64
 	epochs   uint64
 }
 
-// validatorVoteEpochs is the most target epochs that the slots of the propagation range can span.
+// validatorVoteEpochs is the most target epochs that the gossip window can admit at one instant. Before Deneb that is
+// the slots of the propagation range plus one slot for MAXIMUM_GOSSIP_CLOCK_DISPARITY; the disparity is shorter than
+// half a slot, so it widens the window at one end or the other, never both. From Deneb the window is the previous and
+// the current epoch, and the disparity at an epoch boundary adds a third, whatever the range.
 func validatorVoteEpochs(beaconCfg *clparams.BeaconChainConfig, netCfg *clparams.NetworkConfig) uint64 {
-	return (netCfg.AttestationPropagationSlotRange+beaconCfg.SlotsPerEpoch-1)/beaconCfg.SlotsPerEpoch + 1
+	return max(3, (netCfg.AttestationPropagationSlotRange+beaconCfg.SlotsPerEpoch)/beaconCfg.SlotsPerEpoch+1)
 }
 
 func newValidatorVotes(epochs uint64) *validatorVotes {
-	return &validatorVotes{byEpoch: make(map[uint64][]uint64), epochs: epochs}
+	return &validatorVotes{byEpoch: make(map[uint64]bitset), epochs: epochs}
 }
 
 func (v *validatorVotes) seen(validatorIndex, epoch uint64) bool {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	bits := v.byEpoch[epoch]
-	word := validatorIndex / 64
-	return word < uint64(len(bits)) && bits[word]&(1<<(validatorIndex%64)) != 0
+	return bits.contains(validatorIndex)
 }
 
 // claim records the vote and reports whether it is the validator's first one for the epoch.
@@ -64,14 +66,7 @@ func (v *validatorVotes) claim(validatorIndex, epoch uint64) bool {
 		}
 	}
 	bits := v.byEpoch[epoch]
-	word, mask := validatorIndex/64, uint64(1)<<(validatorIndex%64)
-	if word >= uint64(len(bits)) {
-		bits = append(bits, make([]uint64, word+1-uint64(len(bits)))...)
-		v.byEpoch[epoch] = bits
-	}
-	if bits[word]&mask != 0 {
-		return false
-	}
-	bits[word] |= mask
-	return true
+	claimed := bits.claim(validatorIndex)
+	v.byEpoch[epoch] = bits
+	return claimed
 }

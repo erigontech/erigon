@@ -130,7 +130,7 @@ func BenchmarkStateRecoveryLock(b *testing.B) {
 					}
 					b.StartTimer()
 					start := time.Now()
-					_, err = pool.applyBlockUpdate(batch, TxnSlots{}, TxnSlots{}, TxnSlots{}, view, nil)
+					_, err = pool.applyBlockUpdate(batch, TxnSlots{}, TxnSlots{}, TxnSlots{}, view, nil, 0)
 					elapsed := time.Since(start)
 					b.StopTimer()
 					longest = max(longest, elapsed)

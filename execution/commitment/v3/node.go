@@ -17,7 +17,6 @@
 package v3
 
 import (
-	"bytes"
 	"fmt"
 	"math/bits"
 	"slices"
@@ -158,7 +157,10 @@ func (n *node) ensureSlot(nib int) *childSlot {
 }
 
 func (n *node) setLeaf(nib int, suffix, value []byte) {
-	n.setLeafShared(nib, bytes.Clone(suffix), bytes.Clone(value))
+	buf := make([]byte, len(suffix)+len(value))
+	copy(buf, suffix)
+	copy(buf[len(suffix):], value)
+	n.setLeafShared(nib, buf[:len(suffix)], buf[len(suffix):])
 }
 
 func (n *node) setLeafShared(nib int, suffix, value []byte) {

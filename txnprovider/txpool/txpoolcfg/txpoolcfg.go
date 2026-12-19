@@ -31,7 +31,7 @@ type Config struct {
 	BaseFeeSubPoolLimit int
 	QueuedSubPoolLimit  int
 	MinFeeCap           uint64
-	AccountSlots        uint64 // Number of executable transaction slots guaranteed per account
+	AccountSlots        uint64 // Per-sender spam threshold for ordinary transactions from peers. The count includes frame transactions.
 	BlobSlots           uint64 // Total number of blobs (not txns) allowed per account
 	TotalBlobPoolLimit  uint64 // Total number of blobs (not txns) allowed within the txpool
 	PriceBump           uint64 // Price bump percentage to replace an already existing transaction
@@ -40,11 +40,14 @@ type Config struct {
 	// Transactions beyond this limit are evicted. Zero disables this eviction. Default is 64.
 	MaxNonceGap uint64
 
-	// QueuedDormancyDuration is the duration after which queued transactions from a sender with no
-	// on-chain state changes (nonce or balance) are proactively evicted. A value of 0 disables
-	// dormancy eviction. Resetting happens only on real on-chain activity — not on new transaction
-	// submissions — so senders cannot game the timer by re-submitting transactions. Default: 3h.
+	// QueuedDormancyDuration controls how long a sender's queued transactions can stay idle.
+	// Account or code change notifications and transactions restored after an unwind restart
+	// the timer. Submitting more transactions leaves it running. The default is three hours.
+	// Zero disables dormancy eviction.
 	QueuedDormancyDuration time.Duration
+
+	// NewPeerAnnouncementsLimit caps the hashes announced to a newly connected peer. Zero disables the limit.
+	NewPeerAnnouncementsLimit uint64
 
 	// regular batch tasks processing
 	SyncToNewPeersEvery    time.Duration
@@ -69,7 +72,7 @@ var DefaultConfig = Config{
 
 	PendingSubPoolLimit: 10_000,
 	BaseFeeSubPoolLimit: 30_000,
-	QueuedSubPoolLimit:  30_000,
+	QueuedSubPoolLimit:  10_000,
 
 	MinFeeCap:          1,
 	AccountSlots:       16,   // TODO: to choose right value (16 to be compatible with Geth)
@@ -80,7 +83,9 @@ var DefaultConfig = Config{
 
 	MaxNonceGap: 64,
 
-	QueuedDormancyDuration: 3 * time.Hour, // Evict queued senders with no on-chain activity for 3h
+	QueuedDormancyDuration: 3 * time.Hour,
+
+	NewPeerAnnouncementsLimit: 4096, // go-ethereum queues at most this many announced hashes per peer
 
 	NoGossip:     false,
 	MdbxWriteMap: false,
@@ -128,7 +133,7 @@ const (
 	FrameValidationUnavailable // No usable validation result; the transaction may be retried
 	FrameStateChanged          // Revalidation or payer reservation failed after admission; the transaction may be retried
 	NonceTooDistant            // Gap exceeds MaxNonceGap; the transaction can be retried after the gap shrinks
-	QueuedDormant              // Sender had no on-chain state change for longer than QueuedDormancyDuration
+	QueuedDormant              // The sender's queued transactions exceeded the dormancy threshold.
 	ErrGetSenderInfo           // Error getting sender nonce/balance from state during validation
 	TipAboveFeeCap             // EIP-1559: max priority fee per gas cannot exceed max fee per gas
 	DelegatedNonceGap          // Delegated account transaction nonce is not currently executable
@@ -136,10 +141,13 @@ const (
 	BlobSlotsOverflow
 	BlobReplacementTypeMismatch
 	SkippedAfterKZGFailure // an earlier remote blob proof failed in this batch
+	FrameSignerLimit
 )
 
 func (r DiscardReason) String() string {
 	switch r {
+	case FrameSignerLimit:
+		return "frame signer dependency limit reached"
 	case NotSet:
 		return "not set"
 	case Success:

@@ -867,15 +867,13 @@ func TestAggregator_PruneKeepsDomainWithoutFiles(t *testing.T) {
 	db, agg := testAggregatorWithStateFilesOnly(t)
 	tbl := agg.d[kv.ReceiptDomain].ValuesTable
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		v := make([]byte, 8, 9)
-		binary.BigEndian.PutUint64(v, ^uint64(1)) // step 1
-		return tx.Put(tbl, []byte("receiptKey"), append(v, 0x42))
+		return tx.Put(tbl, valsKey(nil, []byte("receiptKey"), 1), []byte{0x42})
 	}))
 
 	testAggregatorPrune(t, db, agg)
 
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		v, err := tx.GetOne(tbl, []byte("receiptKey"))
+		v, err := tx.GetOne(tbl, valsKey(nil, []byte("receiptKey"), 1))
 		require.NoError(t, err)
 		require.NotEmpty(t, v)
 		return nil

@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
 )
@@ -218,6 +219,12 @@ func TestCheckExecResetDoneRecognizesLegacyMarker(t *testing.T) {
 	require.NoDirExists(t, backupRoot)
 }
 
+func TestCheckChaindataTrieRefusesOlderSchema(t *testing.T) {
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen()
+	t.Cleanup(db.Close)
+	require.ErrorContains(t, CheckChaindataTrie(t.Context(), db, datadir.New(t.TempDir())), "start Erigon once to upgrade it")
+}
+
 func TestCheckChaindataTrie(t *testing.T) {
 	const (
 		selectLegacy = "select the legacy commitment trie with --experimental.commitment-v3=false (erigon seg and the other tools: ERIGON_COMMITMENT_V3=false, or COMMITMENT_V3=false where it is set)"
@@ -238,23 +245,23 @@ func TestCheckChaindataTrie(t *testing.T) {
 		{name: "legacy state under legacy", keys: [][]byte{commitment.KeyCommitmentState}},
 		{
 			name: "legacy state under v3", v3: true, keys: [][]byte{commitment.KeyCommitmentState},
-			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf {db}`); or " + selectLegacy,
+			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '{db}'`); or " + selectLegacy,
 		},
 		{
 			name: "v3 state under legacy", keys: [][]byte{commitment.KeyCommitmentV3State},
-			wantErr: "chaindata {db} holds commitment v3 state, but the legacy commitment trie is selected: to run with the legacy commitment trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf {db}`); or " + selectV3,
+			wantErr: "chaindata {db} holds commitment v3 state, but the legacy commitment trie is selected: to run with the legacy commitment trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '{db}'`); or " + selectV3,
 		},
 		{
 			name: "both states under v3", v3: true, keys: [][]byte{commitment.KeyCommitmentState, commitment.KeyCommitmentV3State},
-			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf {db}`)",
+			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '{db}'`)",
 		},
 		{
 			name: "both states under legacy", keys: [][]byte{commitment.KeyCommitmentState, commitment.KeyCommitmentV3State},
-			wantErr: "chaindata {db} holds commitment v3 state, but the legacy commitment trie is selected: to run with the legacy commitment trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf {db}`)",
+			wantErr: "chaindata {db} holds commitment v3 state, but the legacy commitment trie is selected: to run with the legacy commitment trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '{db}'`)",
 		},
 		{
 			name: "legacy state under v3 with v3 files", v3: true, keys: [][]byte{commitment.KeyCommitmentState}, file: "v3.0-commitment.0-1.kv",
-			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf {db}`)",
+			wantErr: "chaindata {db} holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '{db}'`)",
 		},
 		{
 			name: "legacy state under v3 with legacy files", v3: true, keys: [][]byte{commitment.KeyCommitmentState}, file: "v2.0-commitment.0-1.kv",
@@ -284,7 +291,7 @@ func TestCheckChaindataTrie(t *testing.T) {
 			t.Cleanup(db.Close)
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 				for _, key := range tc.keys {
-					if err := tx.Put(kv.TblCommitmentVals, key, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1}); err != nil {
+					if err := tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, key...), []byte{1}); err != nil {
 						return err
 					}
 				}

@@ -3,7 +3,7 @@
 ## Release branches
 
 - `release/3.7` — Stable 3.7.x (previous stable line)
-- `release/3.8` — Stable 3.8.x (current stable line — v3.8.2 is the Latest release)
+- `release/3.8` — Stable 3.8.x (current stable line — v3.8.3 is the Latest release)
 - `release/3.9` — Upcoming 3.9.x (freshly forked from `main`, no tagged release yet; becomes the current stable line when v3.9.0 ships)
 - `main` — Next feature release (3.10)
 

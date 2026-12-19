@@ -38,6 +38,19 @@ import (
 )
 
 func TestNodeMutations(t *testing.T) {
+	t.Run("SetLeafCopiesSuffixAndValueInOneAllocation", func(t *testing.T) {
+		n := fork(nil)
+		suffix, value := []byte{1, 2}, []byte{3, 4, 5}
+		n.setLeaf(7, suffix, value)
+		suffix[0], value[0] = 0xff, 0xff
+		gotSuffix, gotValue := n.leafAt(7)
+		require.Equal(t, []byte{1, 2}, gotSuffix)
+		require.Equal(t, []byte{3, 4, 5}, gotValue)
+		_ = append(gotSuffix, 9)
+		_, gotValue = n.leafAt(7)
+		require.Equal(t, []byte{3, 4, 5}, gotValue)
+		require.Equal(t, 1.0, testing.AllocsPerRun(100, func() { n.setLeaf(7, suffix, value) }))
+	})
 	t.Run("E9/NodeMutationsKeepMasksConsistent", func(t *testing.T) {
 		n := fork([]byte{1, 2})
 		require.Equal(t, []byte{1, 2}, n.path)

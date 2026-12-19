@@ -20,11 +20,14 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
+
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 )
 
 var zstdWriterPool = sync.Pool{
@@ -51,12 +54,44 @@ func putZstdWriter(v *zstd.Encoder) {
 
 var zstdReaderPool = sync.Pool{
 	New: func() any {
-		decompressor, err := zstd.NewReader(nil)
+		decompressor, err := zstd.NewReader(nil,
+			zstd.WithDecoderMaxMemory(maxDecodedValueSize),
+			// By default Reset decodes a small bytes.Buffer as a whole, before the caller can bound it.
+			zstd.WithDecodeBuffersBelow(0),
+		)
 		if err != nil {
 			panic(err)
 		}
 		return decompressor
 	},
+}
+
+// maxDecodedValueSize bounds a stored value that is decoded as a whole. State lists hold at
+// most ~200 bytes per entry, so 1 GiB leaves room for millions of entries. A reader from
+// GetZstdReader can stream past it, so its caller must bound what it reads.
+const maxDecodedValueSize = 1 << 30
+
+// DecompressZstd decodes a whole zstd value. It returns an error when the decoded size
+// would pass maxDecodedValueSize.
+func DecompressZstd(compressed []byte) ([]byte, error) {
+	return decompressZstd(compressed, maxDecodedValueSize)
+}
+
+func decompressZstd(compressed []byte, limit int64) ([]byte, error) {
+	decompressor, err := GetZstdReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	defer PutZstdReader(decompressor)
+	// DecodeAll checks the total only after each frame, so it can pass the limit by a whole frame.
+	decoded, err := io.ReadAll(io.LimitReader(decompressor, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(decoded)) > limit {
+		return nil, zstd.ErrDecoderSizeExceeded
+	}
+	return decoded, nil
 }
 
 // GetZstdReader returns a pooled decoder reading r. Release with PutZstdReader, not
@@ -144,18 +179,11 @@ func ComputeCompressedSerializedUint64ListDiff(w io.Writer, oldVal, newVal []byt
 	return compressor.Close()
 }
 
-const (
-	validatorSSZSize       = 121
-	effectiveBalanceOffset = 80
-)
-
 // AppendEffectiveBalances appends each validator's 8-byte effective balance, tightly packed, to dst.
-func AppendEffectiveBalances(dst, validatorSetSSZ []byte) []byte {
-	validators := len(validatorSetSSZ) / validatorSSZSize
-	dst = slices.Grow(dst, validators*8)
-	for i := range validators {
-		off := i*validatorSSZSize + effectiveBalanceOffset
-		dst = append(dst, validatorSetSSZ[off:off+8]...)
+func AppendEffectiveBalances(dst []byte, validators *solid.ValidatorSet) []byte {
+	dst = slices.Grow(dst, validators.Length()*8)
+	for _, v := range validators.All(0, validators.Length()) {
+		dst = binary.LittleEndian.AppendUint64(dst, v.EffectiveBalance())
 	}
 	return dst
 }
@@ -197,6 +225,9 @@ func ApplyCompressedSerializedUint64ListDiff(in, out []byte, diff []byte, revers
 			return nil, io.EOF
 		}
 		entry.val = binary.BigEndian.Uint64(temp)
+		if uint64(len(out))+uint64(entry.count)*8 > maxDecodedValueSize {
+			return nil, fmt.Errorf("uint64 list diff: run of %d entries exceeds the %d byte limit", entry.count, maxDecodedValueSize)
+		}
 		for j := 0; j < int(entry.count); j++ {
 			if currIndex+8 > len(in) {
 				// Append the remaining new bytes that were not in the old slice

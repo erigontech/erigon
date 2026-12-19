@@ -38,6 +38,7 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
+	"github.com/erigontech/erigon/common/freeport"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -75,7 +76,7 @@ func TestRpcdaemonRefusesChaindataOfTheOtherTrie(t *testing.T) {
 			defer cancel()
 			require.NoError(t, checkDbCompatibility(ctx, db, dirs))
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				return tx.Put(kv.TblCommitmentVals, tc.key, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1})
+				return tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, tc.key...), []byte{1})
 			}))
 			require.ErrorContains(t, checkDbCompatibility(ctx, db, dirs), "chaindata "+dirs.Chaindata+" "+tc.wantErr)
 		})
@@ -426,4 +427,47 @@ func TestRootCommandRejectsInvalidCommitmentV3Env(t *testing.T) {
 	t.Setenv("ERIGON_COMMITMENT_V3", "0")
 	cmd, _ := RootCommand()
 	require.ErrorContains(t, cmd.PersistentPreRunE(cmd, nil), "accepted values are true or false")
+}
+
+func TestStartRpcServerWithJwtAuthenticationSignalsListening(t *testing.T) {
+	port, err := freeport.NextFreePort()
+	require.NoError(t, err)
+	cfg := &httpcfg.HttpCfg{
+		AuthRpcHTTPListenAddress: "127.0.0.1",
+		AuthRpcPort:              port,
+		JWTSecretPath:            filepath.Join(t.TempDir(), "jwt.hex"),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	listening := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- StartRpcServerWithJwtAuthentication(ctx, cfg, []rpc.API{{Namespace: "test", Service: subscribingService{}}}, listening, log.New())
+	}()
+	t.Cleanup(func() {
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
+
+	select {
+	case <-listening:
+	case <-time.After(10 * time.Second):
+		t.Fatal("listening was not signalled")
+	}
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+}
+
+func TestStartRpcServerWithJwtAuthenticationSignalsListeningOnFailure(t *testing.T) {
+	busy, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = busy.Close() })
+	cfg := &httpcfg.HttpCfg{
+		AuthRpcHTTPListenAddress: "127.0.0.1",
+		AuthRpcPort:              busy.Addr().(*net.TCPAddr).Port,
+		JWTSecretPath:            filepath.Join(t.TempDir(), "jwt.hex"),
+	}
+	listening := make(chan struct{})
+	require.Error(t, StartRpcServerWithJwtAuthentication(t.Context(), cfg, []rpc.API{{Namespace: "test", Service: subscribingService{}}}, listening, log.New()))
+	<-listening
 }

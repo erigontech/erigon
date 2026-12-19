@@ -59,7 +59,7 @@ func TestZeroFeeCreatesCoinbaseBeforeSpuriousDragon(t *testing.T) {
 	require.Equal(t, uint64(21_720), chainPack.Receipts[0][1].GasUsed)
 	require.NoError(t, m.InsertChain(chainPack))
 
-	importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+	importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 		exist, err := st.Exist(accounts.InternAddress(coinbase))
 		require.NoError(t, err)
 		require.True(t, exist)

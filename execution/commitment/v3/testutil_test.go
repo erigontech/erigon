@@ -283,7 +283,9 @@ func exactLeaves(t *testing.T, ctx commitment.PatriciaContext, plane byte, addr 
 			}
 			suffix, value := r.leafAt(l, nib)
 			child = append(child, unpackPath(suffix, 64-depth-1, nil)...)
-			require.NotContains(t, out, string(child), "duplicate leaf %x", child)
+			if _, dup := out[string(child)]; dup {
+				t.Fatalf("duplicate leaf %x", child)
+			}
 			out[string(child)] = bytes.Clone(value)
 		}
 	}

@@ -747,14 +747,16 @@ func TestBlobArchiveStoreFillMovesPastABadEndpoint(t *testing.T) {
 func failOnce(t *testing.T, good string, fail http.HandlerFunc) (string, *atomic.Int64) {
 	var calls atomic.Int32
 	var failedAt, retryGap atomic.Int64
+	// Offsets from start keep the monotonic clock; wall-clock readings move when the system clock is stepped.
+	start := time.Now()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch calls.Add(1) {
 		case 1:
-			failedAt.Store(time.Now().UnixNano())
+			failedAt.Store(int64(time.Since(start)))
 			fail(w, r)
 			return
 		case 2:
-			retryGap.Store(time.Now().UnixNano() - failedAt.Load())
+			retryGap.Store(int64(time.Since(start)) - failedAt.Load())
 		}
 		http.Redirect(w, r, good+r.URL.Path, http.StatusTemporaryRedirect)
 	}))

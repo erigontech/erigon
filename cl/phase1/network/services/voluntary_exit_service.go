@@ -29,7 +29,6 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
@@ -46,7 +45,7 @@ type voluntaryExitService struct {
 	beaconCfg              *clparams.BeaconChainConfig
 	ethClock               eth_clock.EthereumClock
 	batchSignatureVerifier *BatchSignatureVerifier
-	seen                   *lru.Cache[uint64, struct{}]
+	seen                   seenValidators
 	now                    func() time.Time
 }
 
@@ -65,10 +64,6 @@ func NewVoluntaryExitService(
 	ethClock eth_clock.EthereumClock,
 	batchSignatureVerifier *BatchSignatureVerifier,
 ) VoluntaryExitService {
-	seen, err := lru.New[uint64, struct{}]("voluntary_exit_seen", operationSeenCacheSize)
-	if err != nil {
-		panic(err)
-	}
 	return &voluntaryExitService{
 		operationsPool:         operationsPool,
 		emitters:               emitters,
@@ -76,7 +71,6 @@ func NewVoluntaryExitService(
 		beaconCfg:              beaconCfg,
 		ethClock:               ethClock,
 		batchSignatureVerifier: batchSignatureVerifier,
-		seen:                   seen,
 		now:                    time.Now,
 	}
 }
@@ -106,21 +100,9 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 	}
 	// ref: https://github.com/ethereum/consensus-specs/blob/dev/specs/phase0/p2p-interface.md#voluntary_exit
 	voluntaryExit := msg.SignedVoluntaryExit.VoluntaryExit
-	checkPendingWithdrawals := func(state *state.CachingBeaconState) error {
-		if state.Version() >= clparams.ElectraVersion && eth2.GetPendingBalanceToWithdraw(state, voluntaryExit.ValidatorIndex) != 0 {
-			return errors.New("validator has pending withdrawals in the queue")
-		}
-		return nil
-	}
 
 	// [IGNORE] The voluntary exit is the first valid voluntary exit received for the validator with index signed_voluntary_exit.message.validator_index.
-	_, seen := s.seen.Get(voluntaryExit.ValidatorIndex)
-	if seen || s.operationsPool.VoluntaryExitsPool.Has(voluntaryExit.ValidatorIndex) {
-		if msg.ImmediateVerification {
-			if err := s.syncedDataManager.ViewHeadState(checkPendingWithdrawals); err != nil {
-				return err
-			}
-		}
+	if !msg.ImmediateVerification && s.seen.contains(voluntaryExit.ValidatorIndex) {
 		return ErrIgnore
 	}
 
@@ -179,9 +161,9 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 			return errors.New("verify the validator has been active long enough")
 		}
 
-		if err := checkPendingWithdrawals(state); err != nil {
+		if state.Version() >= clparams.ElectraVersion && eth2.GetPendingBalanceToWithdraw(state, voluntaryExit.ValidatorIndex) != 0 {
 			if msg.ImmediateVerification {
-				return err
+				return errors.New("validator has pending withdrawals in the queue")
 			}
 			return ErrIgnore
 		}
@@ -209,28 +191,37 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 	if err != nil {
 		return err
 	}
+	restore := false
 
 	aggregateVerificationData := &AggregateVerificationData{
 		Signatures:  [][]byte{msg.SignedVoluntaryExit.Signature[:]},
 		SignRoots:   [][]byte{signingRoot[:]},
 		Pks:         [][]byte{pk[:]},
 		SendingPeer: msg.Receiver,
-		F: func() {
-			s.storeVerifiedExit(msg.SignedVoluntaryExit)
+		Claim: func() error {
+			var err error
+			restore, err = s.seen.claimOrRestore(voluntaryExit.ValidatorIndex, msg.SignedVoluntaryExit.Signature, msg.ImmediateVerification)
+			return err
 		},
 	}
-
+	store := func() bool { return s.storeVerifiedExit(msg.SignedVoluntaryExit, restore) }
 	if msg.ImmediateVerification {
-		return s.batchSignatureVerifier.ImmediateVerification(aggregateVerificationData)
+		return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, store)
 	}
-
+	aggregateVerificationData.F = func() { store() }
 	return s.batchSignatureVerifier.VerifyVoluntaryExit(ctx, aggregateVerificationData)
 }
 
-func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit) {
-	if seen, _ := s.seen.ContainsOrAdd(exit.VoluntaryExit.ValidatorIndex, struct{}{}); seen {
-		return
+func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit, restore bool) bool {
+	p := s.operationsPool.VoluntaryExitsPool
+	insert := p.Insert
+	if restore {
+		insert = p.InsertAfterEviction
 	}
-	s.operationsPool.VoluntaryExitsPool.Insert(exit.VoluntaryExit.ValidatorIndex, exit)
+	if !insert(exit.VoluntaryExit.ValidatorIndex, exit) {
+		return false
+	}
+	s.seen.remember(exit.VoluntaryExit.ValidatorIndex, exit.Signature)
 	s.emitters.Operation().SendVoluntaryExit(exit)
+	return true
 }

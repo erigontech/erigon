@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/p2p"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	blob_storage_mock "github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
@@ -85,7 +86,23 @@ func testNetworkConfig() *clparams.NetworkConfig {
 	return &clparams.NetworkConfig{GossipMaxSize: clparams.NetworkConfigs[chainspec.MainnetChainID].GossipMaxSize}
 }
 
+// selectCurrentHead publishes the memoized head state as the selected head, as fork choice does
+// after choosing it. The stall gates fail closed without a matching selection.
+func selectCurrentHead(syncedData synced_data.SyncedData) {
+	manager, ok := syncedData.(*synced_data.SyncedDataManager)
+	if !ok {
+		return
+	}
+	if root, slot, ok := manager.StateHead(); ok {
+		manager.OnSelectedHead(root, slot)
+	}
+}
+
 func setupTestingHandler(t *testing.T, v clparams.StateVersion, logger log.Logger, useRealSyncDataMgr bool) (db kv.RwDB, blocks []*cltypes.SignedBeaconBlock, f afero.Fs, preState, postState *state.CachingBeaconState, h *ApiHandler, opPool pool.OperationsPool, syncedData synced_data.SyncedData, fcu *mock_services2.ForkChoiceStorageMock, vp *validator_params.ValidatorParams) {
+	return setupTestingHandlerWithPeerHeads(t, v, logger, useRealSyncDataMgr, nil)
+}
+
+func setupTestingHandlerWithPeerHeads(t *testing.T, v clparams.StateVersion, logger log.Logger, useRealSyncDataMgr bool, peerHeads *p2p.PeerHeads) (db kv.RwDB, blocks []*cltypes.SignedBeaconBlock, f afero.Fs, preState, postState *state.CachingBeaconState, h *ApiHandler, opPool pool.OperationsPool, syncedData synced_data.SyncedData, fcu *mock_services2.ForkChoiceStorageMock, vp *validator_params.ValidatorParams) {
 	ctrl := gomock.NewController(t)
 	bcfg := clparams.MainnetBeaconConfig
 	switch v {
@@ -121,8 +138,10 @@ func setupTestingHandler(t *testing.T, v clparams.StateVersion, logger log.Logge
 	bcfg.InitializeForkSchedule()
 
 	if useRealSyncDataMgr {
-		syncedData = synced_data.NewSyncedDataManager(&bcfg, true)
-		require.NoError(t, syncedData.OnHeadState(postState))
+		manager := synced_data.NewSyncedDataManager(&bcfg, true)
+		require.NoError(t, manager.OnHeadState(postState))
+		selectCurrentHead(manager)
+		syncedData = manager
 	} else {
 		syncedData = sync_mock_services.NewMockSyncedData(ctrl)
 	}
@@ -296,6 +315,7 @@ func setupTestingHandler(t *testing.T, v clparams.StateVersion, logger log.Logge
 		nil,
 		nil,
 		nil,
+		peerHeads,
 	) // TODO: add tests
 	h.o.Do(h.init)
 	return

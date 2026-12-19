@@ -180,6 +180,24 @@ func setupPayloadAttestationService(t *testing.T, ctrl *gomock.Controller) (*pay
 	return service, forkchoiceMock, ethClockMock
 }
 
+func TestPayloadAttestationServiceEventUsesForkOfSlot(t *testing.T) {
+	service, _, _ := setupPayloadAttestationService(t, gomock.NewController(t))
+	cfg := clparams.MainnetBeaconConfig
+	cfg.GloasForkEpoch, cfg.HezeForkEpoch = cfg.FuluForkEpoch+1, cfg.FuluForkEpoch+2
+	cfg.InitializeForkSchedule()
+	service.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
+	events := make(chan *beaconevents.EventStream, 1)
+	subscription := service.emitters.Operation().Subscribe(events)
+	defer subscription.Unsubscribe()
+
+	hezeSlot := cfg.HezeForkEpoch * cfg.SlotsPerEpoch
+	for slot, version := range map[uint64]string{hezeSlot - 1: "gloas", hezeSlot: "heze"} {
+		msg := newTestPayloadAttestationMessage(slot, 42, common.Hash{1})
+		service.commitPayloadAttestation(seenPayloadAttestationKey{slot: slot, validatorIndex: 42}, msg)
+		require.Equal(t, &beaconevents.VersionedPayloadAttestationMessage{Version: version, Data: msg}, (<-events).Data)
+	}
+}
+
 func TestPayloadAttestationServiceSelectsSignatureVerifierByIngress(t *testing.T) {
 	saveSignatureGlobals(t)
 	var batchCalls atomic.Int32

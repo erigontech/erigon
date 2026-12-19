@@ -48,13 +48,16 @@ var (
 	ErrInvalidCode              = errors.New("invalid code")
 	ErrNonceUintOverflow        = errors.New("nonce uint64 overflow")
 
+	ErrSelfDelegateWithoutDelegation = errors.New("SETSELFDELEGATE requires a delegated account")
+	ErrSelfDelegateToZeroAddress     = errors.New("SETSELFDELEGATE requires a nonzero delegate address")
+
 	// errStopToken is an internal token indicating interpreter loop termination,
 	// never returned to outside callers.
 	errStopToken = errors.New("stop token")
 	//
-	// ErrIntraBlockStateFailed indicates a fatal error when processing IBS
+	// ErrTransactionStateFailed indicates a fatal error when processing IBS
 	// requests
-	ErrIntraBlockStateFailed = errors.New("ibs fatal error")
+	ErrTransactionStateFailed = errors.New("ts fatal error")
 )
 
 // ErrStackUnderflow wraps an evm error when the items on the stack less
@@ -172,6 +175,8 @@ const (
 	VMErrorInvalidSubroutineEntry
 	VMErrorInvalidRetsub
 	VMErrorReturnStackExceeded
+	VMErrorCodeSelfDelegateWithoutDelegation
+	VMErrorCodeSelfDelegateToZeroAddress
 
 	// VMErrorCodeUnknown explicitly marks an error as unknown, this is useful when error is converted
 	// from an actual `error` in which case if the mapping is not known, we can use this value to indicate that.
@@ -205,6 +210,10 @@ func vmErrorCodeFromErr(err error) int {
 		return VMErrorCodeReturnDataOutOfBounds
 	case errors.Is(err, ErrGasUintOverflow):
 		return VMErrorCodeGasUintOverflow
+	case errors.Is(err, ErrSelfDelegateWithoutDelegation):
+		return VMErrorCodeSelfDelegateWithoutDelegation
+	case errors.Is(err, ErrSelfDelegateToZeroAddress):
+		return VMErrorCodeSelfDelegateToZeroAddress
 	case errors.Is(err, ErrInvalidCode):
 		return VMErrorCodeInvalidCode
 	case errors.Is(err, ErrNonceUintOverflow):

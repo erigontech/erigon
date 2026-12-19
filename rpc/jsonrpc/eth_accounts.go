@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
@@ -68,6 +69,11 @@ func (api *BaseAPI) stateReaderAt(ctx context.Context, db kv.TemporalRoDB, block
 	}
 	ok = true
 	return tx, reader, nil
+}
+
+// Accounts implements eth_accounts. Erigon holds no keys, so the list is always empty.
+func (api *APIImpl) Accounts(_ context.Context) ([]common.Address, error) {
+	return []common.Address{}, nil
 }
 
 // GetBalance implements eth_getBalance. Returns the balance of an account for a given address.
@@ -122,9 +128,57 @@ func (api *APIImpl) GetTransactionCount(ctx context.Context, address common.Addr
 }
 
 // GetCode implements eth_getCode. Returns the byte code at a given address (if it's a smart contract).
-func (api *APIImpl) GetCode(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
+func (api *APIImpl) GetCode(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash, stream *jsonstream.Stream) error {
+	return api.code(ctx, address, blockNrOrHashArg, stream.WriteHex)
+}
+
+// CodeBytes is eth_getCode for Go callers: it returns a copy of the code.
+func CodeBytes(api *APIImpl, ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (code []byte, err error) {
+	err = api.code(ctx, address, blockNrOrHash, func(b []byte) { code = bytes.Clone(b) })
+	return code, err
+}
+
+// code passes the code to use before the read tx ends: it may reference tx-scoped mmap memory.
+func (api *APIImpl) code(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash, use func([]byte)) error {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	addr := accounts.InternAddress(address)
+	acc, err := reader.ReadAccountData(addr)
+	if err != nil {
+		return err
+	}
+	res, err := readCode(reader, addr, acc)
+	if err != nil {
+		return err
+	}
+	use(res)
+	return nil
+}
+
+// readCode reads the code of acc, read before from reader; nil for a missing account or one without code.
+func readCode(reader state.StateReader, addr accounts.Address, acc *accounts.Account) ([]byte, error) {
+	if acc == nil || acc.IsEmptyCodeHash() {
+		return nil, nil
+	}
+	return reader.ReadAccountCode(addr)
+}
+
+// AccountInfo is eth_getAccountInfo's answer.
+type AccountInfo struct {
+	Balance hexutil.U256   `json:"balance"`
+	Nonce   hexutil.Uint64 `json:"nonce"`
+	Code    hexutil.Bytes  `json:"code"`
+}
+
+// GetAccountInfo implements eth_getAccountInfo. Returns the balance, nonce and code of an account, which are zero for an
+// account that does not exist.
+func (api *APIImpl) GetAccountInfo(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*AccountInfo, error) {
+	tx, reader, err := api.stateReaderAt(ctx, api.db, blockOrLatest(blockNrOrHashArg))
 	if err != nil {
 		return nil, err
 	}
@@ -135,23 +189,20 @@ func (api *APIImpl) GetCode(ctx context.Context, address common.Address, blockNr
 	if err != nil {
 		return nil, err
 	}
-	if acc == nil || acc.IsEmptyCodeHash() {
-		return hexutil.Bytes(""), nil
+	if acc == nil {
+		return &AccountInfo{}, nil
 	}
-	res, err := reader.ReadAccountCode(addr)
+	code, err := readCode(reader, addr, acc)
 	if err != nil {
 		return nil, err
 	}
-	if res == nil {
-		return hexutil.Bytes(""), nil
-	}
 	// The code may reference transaction-scoped mmap memory, so detach before rollback.
-	return bytes.Clone(res), nil
+	return &AccountInfo{Balance: hexutil.U256(acc.Balance), Nonce: hexutil.Uint64(acc.Nonce), Code: bytes.Clone(code)}, nil
 }
 
 // GetStorageValues implements eth_getStorageValues. Returns the values of multiple
 // storage slots for multiple accounts in a single request.
-func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Address][]common.Hash, blockNrOrHashArg *rpc.BlockNumberOrHash) (StorageValues, error) {
+func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Address]StorageKeys, blockNrOrHashArg *rpc.BlockNumberOrHash) (StorageValues, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	var totalSlots int
 
@@ -176,7 +227,7 @@ func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Ad
 		vals := make([]hexutil.Bytes, len(keys))
 		address := accounts.InternAddress(addr)
 		for i, key := range keys {
-			location := accounts.InternKey(key)
+			location := accounts.InternKey(common.BytesToHash(key))
 			res, _, err := reader.ReadAccountStorage(address, location)
 			if err != nil {
 				return nil, err

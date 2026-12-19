@@ -27,12 +27,14 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/dbg"
 	dir2 "github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
@@ -1150,6 +1152,183 @@ func TestRemoveOverlapsKeepsSecondIdxTheSurvivorResolvesTo(t *testing.T) {
 	require.Equal(t, oldToBlock, survivor.Index(snaptype2.Indexes.TxnHash2BlockNum).FilePath())
 }
 
+func openPinnedHeaders(t *testing.T) (*BaseRoSnapshots, *View, string, string) {
+	t.Helper()
+	logger := log.New()
+	dir := t.TempDir()
+	createTestSegmentFile(t, 0, 500_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+	t.Cleanup(s.Close)
+	require.NoError(t, s.OpenFolder())
+	pin := s.View()
+	t.Cleanup(pin.Close)
+	seg, ok := pin.Segment(snaptype2.Headers, 0)
+	require.True(t, ok)
+	idx := seg.Src().Index().FilePath()
+	require.NoError(t, os.WriteFile(idx+".torrent", nil, 0o644))
+	return s, pin, seg.Src().FilePath(), idx
+}
+
+func openHeaderSurvivor(t *testing.T, s *BaseRoSnapshots, wantIdx string) (*View, *DirtySegment) {
+	t.Helper()
+	require.NoError(t, s.RemoveOverlaps(nil))
+	require.NoError(t, s.OpenFolder())
+	view := s.View()
+	t.Cleanup(view.Close)
+	survivor, ok := view.Segment(snaptype2.Headers, 0)
+	require.True(t, ok)
+	require.Equal(t, version.V1_2, survivor.Src().Version())
+	require.Equal(t, wantIdx, survivor.Src().Index().FilePath())
+	return view, survivor.Src()
+}
+
+func TestReclaimKeepsIndexAdoptedBySameRangeSegment(t *testing.T) {
+	s, pin, oldSeg, idx := openPinnedHeaders(t)
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_2, s.logger)
+	openHeaderSurvivor(t, s, idx)
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+}
+
+func closePinnedHeaderSurvivor(t *testing.T) (*BaseRoSnapshots, *View, string, string) {
+	t.Helper()
+	logger := log.New()
+	dir := t.TempDir()
+	headers := snaptype2.Enums.Headers
+	createTestSegmentFile(t, 0, 500_000, headers, dir, version.V1_1, logger)
+	createTestSegmentOnlyFile(t, 0, 500_000, headers, dir, version.V1_2, logger)
+	oldSeg := filepath.Join(dir, snaptype.SegmentFileName(version.V1_1, 0, 500_000, headers))
+	idx := filepath.Join(dir, snaptype.IdxFileName(version.V1_1, 0, 500_000, headers.String()))
+	require.NoError(t, os.WriteFile(idx+".torrent", nil, 0o644))
+
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+	t.Cleanup(s.Close)
+	require.NoError(t, s.OpenFolder())
+	pin := s.View()
+	t.Cleanup(pin.Close)
+	survivor, ok := pin.Segment(snaptype2.Headers, 0)
+	require.True(t, ok)
+	require.Equal(t, version.V1_2, survivor.Src().Version())
+	require.Equal(t, idx, survivor.Src().Index().FilePath())
+	require.NoError(t, s.RemoveOverlaps(nil))
+	s.Close()
+	return s, pin, oldSeg, idx
+}
+
+func TestReclaimKeepsAdoptedIndexAfterClose(t *testing.T) {
+	s, pin, oldSeg, idx := closePinnedHeaderSurvivor(t)
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+	require.NoError(t, s.OpenFolder())
+	view := s.View()
+	defer view.Close()
+	survivor, ok := view.Segment(snaptype2.Headers, 0)
+	require.True(t, ok)
+	require.Equal(t, version.V1_2, survivor.Src().Version())
+	require.Equal(t, idx, survivor.Src().Index().FilePath())
+}
+
+func TestReclaimDropsSupersededIndexAfterReopen(t *testing.T) {
+	s, pin, oldSeg, idx := closePinnedHeaderSurvivor(t)
+	newIdx := filepath.Join(s.Dir(), snaptype.IdxFileName(version.V1_2, 0, 500_000, snaptype2.Enums.Headers.String()))
+	data, err := os.ReadFile(idx)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(newIdx, data, 0o644))
+	require.NoError(t, s.OpenFolder())
+	view := s.View()
+	defer view.Close()
+	survivor, ok := view.Segment(snaptype2.Headers, 0)
+	require.True(t, ok)
+	require.Equal(t, newIdx, survivor.Src().Index().FilePath())
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.NoFileExists(t, idx)
+	require.NoFileExists(t, idx+".torrent")
+	require.FileExists(t, newIdx)
+}
+
+func TestReclaimDeletesIndexSupersededBySameRangeSegment(t *testing.T) {
+	s, pin, oldSeg, oldIdx := openPinnedHeaders(t)
+	headers := snaptype2.Enums.Headers
+	createTestSegmentFile(t, 0, 500_000, headers, s.Dir(), version.V1_2, s.logger)
+	newIdx := filepath.Join(s.Dir(), snaptype.IdxFileName(version.V1_2, 0, 500_000, headers.String()))
+	openHeaderSurvivor(t, s, newIdx)
+	require.FileExists(t, oldIdx)
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.NoFileExists(t, oldIdx)
+	require.NoFileExists(t, oldIdx+".torrent")
+	require.FileExists(t, newIdx)
+}
+
+func TestReclaimDeletesIndexSharedByCloseOnlyAndDeletableHandles(t *testing.T) {
+	s, pin, seg, idx := openPinnedHeaders(t)
+	require.NoError(t, s.OpenList(nil, false))
+	require.NoError(t, s.OpenFolder())
+	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+	pin.Close()
+
+	require.NoFileExists(t, seg)
+	require.NoFileExists(t, idx)
+	require.NoFileExists(t, idx+".torrent")
+}
+
+func TestReclaimDeletesIndexSharedByPinnedCloseOnlyHandle(t *testing.T) {
+	s, pin, oldSeg, idx := openPinnedHeaders(t)
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_2, s.logger)
+	later, survivor := openHeaderSurvivor(t, s, idx)
+	newSeg := survivor.FilePath()
+	if runtime.GOOS == "windows" {
+		survivor.Decompressor.Close()
+		survivor.Index().Close()
+	}
+	require.NoError(t, dir2.RemoveFile(newSeg))
+	require.NoError(t, s.OpenFolder())
+	pin.Close()
+	require.NoFileExists(t, oldSeg)
+	later.Close()
+
+	require.NoFileExists(t, newSeg)
+	require.NoFileExists(t, idx)
+	require.NoFileExists(t, idx+".torrent")
+}
+
+func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {
+	s, pin, _, idx := openPinnedHeaders(t)
+	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+
+	trace, handler := dbg.TraceDeletion, log.Root().GetHandler()
+	defer func() {
+		dbg.TraceDeletion = trace
+		log.Root().SetHandler(handler)
+	}()
+	dbg.TraceDeletion = true
+	var observed, unlocked bool
+	log.Root().SetHandler(log.FilterHandler(func(r *log.Record) bool {
+		if r.Msg == "[removing] removing file" && slices.Contains(r.Ctx, any(idx)) {
+			observed = true
+			unlocked = s.dirtyLock.TryLock()
+			if unlocked {
+				s.dirtyLock.Unlock()
+			}
+		}
+		return true
+	}, handler))
+	pin.Close()
+
+	require.True(t, observed)
+	require.False(t, unlocked, "OpenFolder could take dirtyLock before index removal")
+	require.NoFileExists(t, idx)
+}
+
 func TestRemoveOverlapsLeavesAnotherCollectionsIdxAlone(t *testing.T) {
 	logger := log.New()
 	dir := t.TempDir()
@@ -2025,19 +2204,54 @@ func readFirstWord(sn *DirtySegment) ([]byte, bool) {
 	return word, true
 }
 
-func TestOpenListToleratesDuplicateNames(t *testing.T) {
+type countingIndexType struct {
+	snaptype.Type
+	calls atomic.Int32
+}
+
+func (typ *countingIndexType) IdxFileNames(from, to uint64) []string {
+	typ.calls.Add(1)
+	return typ.Type.IdxFileNames(from, to)
+}
+
+func TestOpenListDeduplicatesSegmentAndIndexJobs(t *testing.T) {
+	segmentName := snaptype.SegmentFileName(version.V1_0, 0, 10_000, snaptype2.Enums.Headers)
+	indexName := snaptype.IdxFileName(version.V1_0, 0, 10_000, snaptype2.Enums.Headers.String())
 	logger := log.New()
-	dir, require := t.TempDir(), require.New(t)
+	dir := t.TempDir()
 	createTestSegmentFile(t, 0, 10_000, snaptype2.Enums.Headers, dir, version.V1_0, logger)
-	name := snaptype.SegmentFileName(version.V1_0, 0, 10_000, snaptype2.Enums.Headers)
 
-	cfg := ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}
-	s := NewBaseRoSnapshots(cfg, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, false, logger)
+	typ := &countingIndexType{Type: snaptype2.Headers}
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, false, logger)
 	defer s.Close()
+	sn := &DirtySegment{segType: typ, version: version.V1_0, Range: NewRange(0, 10_000)}
+	require.NoError(t, sn.Open(dir))
+	s.dirty[typ.Enum()].Set(sn)
 
-	require.NoError(s.OpenList([]string{name, name}, false))
-	require.Equal(1, s.dirty[snaptype2.Enums.Headers].Len())
-	require.True(visibleHas(s, snaptype2.Enums.Headers, 0, 10_000))
+	require.NoError(t, s.OpenList([]string{segmentName}, false))
+	single := typ.calls.Swap(0)
+	require.NotZero(t, single, "the segment must have scheduled an index open")
+
+	for _, tc := range []struct {
+		name  string
+		files []string
+	}{
+		{
+			name:  "duplicate names",
+			files: []string{segmentName, segmentName},
+		},
+		{
+			name:  "segment and index",
+			files: []string{segmentName, indexName},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, s.OpenList(tc.files, false))
+			require.Equal(t, single, typ.calls.Swap(0), "one index job per real segment")
+			require.Equal(t, 1, s.dirty[snaptype2.Enums.Headers].Len())
+			require.True(t, visibleHas(s, snaptype2.Enums.Headers, 0, 10_000))
+		})
+	}
 }
 
 func TestViewSegmentsOfUnmanagedType(t *testing.T) {

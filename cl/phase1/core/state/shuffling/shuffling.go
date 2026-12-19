@@ -106,6 +106,8 @@ func computeProposerIndexElectra[T uint32 | uint64](b *raw.BeaconState, indices 
 	}
 }
 
+var ErrNoUnslashedProposers = errors.New("ComputeProposerIndices: no unslashed validators")
+
 func ComputeProposerIndices[T uint32 | uint64](b *raw.BeaconState, epoch uint64, seed [32]byte, indices []T) ([]uint64, error) {
 	startSlot := epoch * b.BeaconConfig().SlotsPerEpoch
 	proposerIndices := make([]uint64, b.BeaconConfig().SlotsPerEpoch)
@@ -118,7 +120,7 @@ func ComputeProposerIndices[T uint32 | uint64](b *raw.BeaconState, epoch uint64,
 			return nil, err
 		}
 		if len(indices) == 0 {
-			return nil, errors.New("ComputeProposerIndices: no unslashed validators")
+			return nil, ErrNoUnslashedProposers
 		}
 	}
 	// Generate seed for each slot

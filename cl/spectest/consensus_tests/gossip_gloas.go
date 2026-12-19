@@ -38,7 +38,6 @@ import (
 	peerdasstate "github.com/erigontech/erigon/cl/das/state"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
@@ -103,12 +102,9 @@ func (n *gossipFixtureNow) Set(now time.Time) {
 type gossipFixtureStore struct {
 	*forkchoice.ForkChoiceStore
 	admissions forkchoice.ExecutionPayloadEnvelopeAdmissions
-	// The gossip spec recognizes a bid's parent payload only after its envelope passes
-	// gossip validation. Caplin's production lookup also includes payloads imported during sync.
-	seenPayloadGasLimits map[common.Hash]uint64
-	finalized            *solid.Checkpoint
-	config               *clparams.BeaconChainConfig
-	timeMs               uint64
+	finalized  *solid.Checkpoint
+	config     *clparams.BeaconChainConfig
+	timeMs     uint64
 	// minTimeMs keeps fork-choice time at or after the slot of the newest imported block, which
 	// Caplin requires even though fixture message times may be earlier.
 	minTimeMs uint64
@@ -130,16 +126,6 @@ func (s *gossipFixtureStore) FinishExecutionPayloadEnvelopeForGossip(token forkc
 	s.admissions.Finish(token, seen)
 }
 
-func (s *gossipFixtureStore) GetExecutionPayloadGasLimit(hash common.Hash) (uint64, bool) {
-	limit, ok := s.seenPayloadGasLimits[hash]
-	return limit, ok
-}
-
-func (s *gossipFixtureStore) GetRecentExecutionPayloadStatus(hash common.Hash) (execution_client.PayloadStatus, bool) {
-	_, seen := s.seenPayloadGasLimits[hash]
-	return execution_client.PayloadStatusNotValidated, seen
-}
-
 func (s *gossipFixtureStore) ViewStateAtBlockRoot(root common.Hash, fn func(*state.CachingBeaconState) error) error {
 	return s.ForkChoiceStore.ViewStateAtBlockRoot(root, func(st *state.CachingBeaconState) error {
 		if s.finalized == nil {
@@ -155,7 +141,6 @@ func (s *gossipFixtureStore) ViewStateAtBlockRoot(root common.Hash, fn func(*sta
 }
 
 type gloasGossipServices struct {
-	store       *gossipFixtureStore
 	bid         services.ExecutionPayloadBidService
 	envelope    services.ExecutionPayloadService
 	attestation services.PayloadAttestationService
@@ -176,6 +161,9 @@ func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	// configured fork epoch.
 	gossipCfg := *cfg
 	cfg.GloasForkEpoch = 0
+	if c.Version().IsHezeLineage() {
+		cfg.HezeForkEpoch = 0
+	}
 
 	now := &gossipFixtureNow{now: time.Unix(int64(anchorState.GenesisTime()), 0)}
 	clock := eth_clock.NewEthereumClockWithNow(anchorState.GenesisTime(), anchorState.GenesisValidatorsRoot(), &gossipCfg, now.Get)
@@ -203,7 +191,7 @@ func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	}
 	forkStore.SetSynced(true)
 	forkStore.InitPeerDas(peerDas)
-	store := &gossipFixtureStore{ForkChoiceStore: forkStore, config: cfg, seenPayloadGasLimits: make(map[common.Hash]uint64)}
+	store := &gossipFixtureStore{ForkChoiceStore: forkStore, config: cfg}
 	store.timeMs = (anchorState.GenesisTime() + anchorState.Slot()*cfg.SecondsPerSlot) * 1000
 	store.minTimeMs = store.timeMs
 	if err := store.setFinalizedCheckpoint(root, c, meta.FinalizedCheckpoint); err != nil {
@@ -230,9 +218,8 @@ func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 
 	epbsPool := pool.NewEpbsPool()
 	fixtureServices := gloasGossipServices{
-		store:       store,
 		bid:         services.NewExecutionPayloadBidService(ctx, syncedData, store, clock, &gossipCfg, epbsPool, emitters, nil),
-		envelope:    services.NewExecutionPayloadService(ctx, store, &gossipCfg, emitters, nil),
+		envelope:    services.NewExecutionPayloadService(ctx, syncedData, store, clock, &gossipCfg, emitters, nil),
 		attestation: services.NewPayloadAttestationService(ctx, store, clock, networkCfg, epbsPool, emitters, nil),
 		preferences: services.NewProposerPreferencesService(syncedData, store, clock, &gossipCfg, epbsPool, emitters),
 	}
@@ -368,14 +355,7 @@ func (s gloasGossipServices) process(ctx context.Context, root fs.FS, version cl
 	case strings.HasPrefix(name, "execution_payload_bid_"):
 		return processGossip(ctx, s.bid, data, version), nil
 	case strings.HasPrefix(name, "execution_payload_envelope_"):
-		msg, err := s.envelope.DecodeGossipMessage("", data, version)
-		if err == nil {
-			err = s.envelope.ProcessMessage(ctx, nil, msg)
-			if err == nil {
-				s.store.seenPayloadGasLimits[msg.Message.Payload.BlockHash] = msg.Message.Payload.GasLimit
-			}
-		}
-		return err, nil
+		return processGossip(ctx, s.envelope, data, version), nil
 	case strings.HasPrefix(name, "payload_attestation_message_"):
 		return processGossip(ctx, s.attestation, data, version), nil
 	case strings.HasPrefix(name, "proposer_preferences_"):

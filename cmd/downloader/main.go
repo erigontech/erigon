@@ -282,12 +282,6 @@ func Downloader(cmd *cobra.Command, logger log.Logger) error {
 	if known, ok := snapcfg.Webseeds(ctx, chain); ok {
 		webseedsList = append(webseedsList, known...)
 	}
-	if seedbox {
-		err = downloadercfg.LoadSnapshotsHashes(ctx, dirs, chain, strings.TrimSpace(cobraFlagValues.chainTomlURL))
-		if err != nil {
-			return err
-		}
-	}
 	cfg, err := downloadercfg.New(
 		ctx,
 		dirs,
@@ -316,7 +310,13 @@ func Downloader(cmd *cobra.Command, logger log.Logger) error {
 	if err != nil {
 		return fmt.Errorf("invalid nat option %s: %w", natSetting, err)
 	}
-	downloadernat.DoNat(natif, cfg.ClientConfig, logger)
+	cfg.WaitPublicIp = downloadernat.DoNat(natif, cfg.ClientConfig, logger)
+	if seedbox {
+		err = downloadercfg.LoadSnapshotsHashes(ctx, dirs, chain, strings.TrimSpace(cobraFlagValues.chainTomlURL))
+		if err != nil {
+			return err
+		}
+	}
 
 	manualDataVerification := verify || verifyFailfast || len(verifyFiles) > 0
 	cfg.ManualDataVerification = manualDataVerification
@@ -606,13 +606,22 @@ func manifest() error {
 		//".ef", ".efi", //e3 idx
 		".txt", // salt-state.txt, salt-blocks.txt, manifest.txt
 	}
-	for _, sub := range []struct{ path, prefix string }{
-		{dirs.Snap, ""},
-		{dirs.SnapDomain, "domain/"},
-		{dirs.SnapHistory, "history/"},
-		{dirs.SnapIdx, "idx/"},
+	torrentsOnly := []string{".torrent"} // SeedableFiles already lists the caplin .txt files
+	for _, sub := range []struct {
+		path, prefix string
+		exts         []string
+	}{
+		{dirs.Snap, "", extList},
+		{dirs.SnapDomain, "domain/", extList},
+		{dirs.SnapHistory, "history/", extList},
+		{dirs.SnapIdx, "idx/", extList},
+		{dirs.SnapAccessors, "accessor/", torrentsOnly},
+		{dirs.SnapCaplin, "caplin/", torrentsOnly},
 	} {
-		l, err := dir.ListFiles(sub.path, extList...)
+		l, err := dir.ListFiles(sub.path, sub.exts...)
+		if errors.Is(err, fs.ErrNotExist) && sub.path == dirs.SnapCaplin {
+			continue // optional, as in SeedableFiles
+		}
 		if err != nil {
 			return err
 		}
@@ -661,7 +670,18 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 	}
 
 	for _, t := range torrents {
-		res[t.DisplayName] = t.InfoHash.String()
+		key, err := snapshotTorrentKey(t.InfoBytes)
+		if err != nil {
+			return fmt.Errorf("torrent %q (%s): %w", t.DisplayName, t.InfoHash, err)
+		}
+		if t.InfoHash.IsZero() {
+			return fmt.Errorf("torrent %q has no v1 info hash", key)
+		}
+		hash := t.InfoHash.String()
+		if prev, dup := res[key]; dup && prev != hash {
+			return fmt.Errorf("duplicate torrent key %q: %s and %s", key, prev, hash)
+		}
+		res[key] = hash
 	}
 	if diffMode {
 		return doDiffTorrentHashes(ctx, res)
@@ -693,6 +713,25 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 		return err
 	}
 	return nil
+}
+
+// snapshotTorrentKey returns the slash-separated path of the only file in the torrent, relative to
+// the snapshots dir. It is the same for v1, hybrid and v2-only torrents of that file.
+func snapshotTorrentKey(infoBytes []byte) (string, error) {
+	info, err := (&metainfo.MetaInfo{InfoBytes: infoBytes}).UnmarshalInfo()
+	if err != nil {
+		return "", err
+	}
+	if info.HasV2() {
+		if err := info.FileTree.Validate(); err != nil {
+			return "", err
+		}
+	}
+	files := info.UpvertedFiles()
+	if len(files) != 1 {
+		return "", fmt.Errorf("expected exactly one file, got %d", len(files))
+	}
+	return strings.Join(files[0].PathComponents(&info), "/"), nil
 }
 
 type hashChange struct{ name, released, local string }

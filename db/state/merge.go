@@ -782,6 +782,9 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 	if !r.any() {
 		return nil, nil, nil
 	}
+	if r.history.needMerge && !r.index.needMerge {
+		r.index = r.history
+	}
 	var indexIn, historyIn *FilesItem
 	var comp *seg.Compressor
 	var datPath, idxPath string
@@ -981,22 +984,15 @@ func (dt *DomainRoTx) cleanAfterMerge(mergedValues, mergedIndex, mergedHistory *
 	return deleted, retired
 }
 
-// cleanAfterMerge - sometime inverted_index may be already merged, but history not yet. and power-off happening.
-// in this case we need keep small files, but when history already merged to `frozen` state - then we can cleanup
-// all earlier small files, by mark tem as `canDelete=true`
+// Retire covered history inputs first so the index check sees which ranges still need their inputs.
 func (ht *HistoryRoTx) cleanAfterMerge(mergedIndex, mergedHistory *FilesItem) (deleted []string, retired []*FilesItem) {
-	iNames, iRetired := ht.iit.cleanAfterMerge(mergedIndex)
-	deleted = append(deleted, iNames...)
-	retired = append(retired, iRetired...)
-	if mergedHistory != nil && mergedHistory.endTxNum == 0 {
-		return deleted, retired
-	}
 	outs := ht.garbage(mergedHistory)
 	for _, out := range outs { // collect file names before files descriptors closed
 		deleted = append(deleted, out.FilePaths(ht.h.dirs.Snap)...)
 	}
 	retired = append(retired, retire(mvcc.RetireReasonMerged, ht.h.dirtyFiles, outs, ht.h.FilenameBase, ht.h.logger)...)
-	return deleted, retired
+	iNames, iRetired := ht.iit.cleanAfterMerge(mergedIndex)
+	return append(deleted, iNames...), append(retired, iRetired...)
 }
 
 // cleanAfterMerge - mark all small files before `f` as `canDelete=true`

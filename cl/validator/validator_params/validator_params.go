@@ -33,11 +33,10 @@ type ValidatorParams struct {
 	feeRecipients      sync.Map
 	attachedValidators sync.Map // validator index -> time.Time of the last request that attached it
 	generation         atomic.Uint64
-	now                func() time.Time
 }
 
 func NewValidatorParams() *ValidatorParams {
-	return &ValidatorParams{now: time.Now}
+	return &ValidatorParams{}
 }
 
 func (vp *ValidatorParams) SetFeeRecipient(validatorIndex uint64, feeRecipient common.Address) {
@@ -50,7 +49,7 @@ func (vp *ValidatorParams) SetFeeRecipient(validatorIndex uint64, feeRecipient c
 }
 
 func (vp *ValidatorParams) AddAttachedValidator(validatorIndex uint64) {
-	vp.attachedValidators.Store(validatorIndex, vp.now())
+	vp.attachedValidators.Store(validatorIndex, time.Now())
 }
 
 func isAttached(attachedAt any, now time.Time) bool {
@@ -74,13 +73,13 @@ func (vp *ValidatorParams) GetFeeRecipient(validatorIndex uint64) (common.Addres
 
 func (vp *ValidatorParams) HasAttachedValidator(validatorIndex uint64) bool {
 	attachedAt, ok := vp.attachedValidators.Load(validatorIndex)
-	return ok && isAttached(attachedAt, vp.now())
+	return ok && isAttached(attachedAt, time.Now())
 }
 
 // GetValidators returns the attached validators and drops the expired ones.
 func (vp *ValidatorParams) GetValidators() []uint64 {
 	validators := []uint64{}
-	now := vp.now()
+	now := time.Now()
 	vp.attachedValidators.Range(func(key, attachedAt any) bool {
 		if isAttached(attachedAt, now) {
 			validators = append(validators, key.(uint64))

@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -33,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	sync_mock_services "github.com/erigontech/erigon/cl/beacon/synced_data/mock_services"
@@ -1095,7 +1097,7 @@ func TestExecutionPayloadSourceAtGloasGenesis(t *testing.T) {
 
 			require.Equal(t, genesisHash, source.head)
 			require.Equal(t, gloasPayloadPathEmpty, source.gloasPath)
-			withdrawalsState, err := withdrawalsStateForExecutionPayloadSource(baseState, source)
+			withdrawalsState, err := parentPayloadAppliedState(baseState, source)
 			require.NoError(t, err)
 			require.Nil(t, withdrawalsState, "an EMPTY genesis parent must keep the cached withdrawals")
 		})
@@ -1795,7 +1797,7 @@ func TestFailedBlockGossipKeepsProducedBlockMarker(t *testing.T) {
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
 	blockPublishErr := errors.New("block publish failed")
 	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(blockPublishErr)
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBlobSidecar(0), gomock.Any()).Times(0)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameBlobSidecar(0), gomock.Any()).Times(0)
 	handler.gossipManager = gossipManager
 
 	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.DenebVersion)
@@ -2524,6 +2526,33 @@ func TestFullPayloadSourceReusesDecodedRequests(t *testing.T) {
 	require.Equal(t, 1, reads)
 }
 
+func TestFullPayloadSourceConvertsPreHezeParentRequests(t *testing.T) {
+	beaconState, handler, _, store, _ := setupGloasPreparationTest(t)
+	requests := cltypes.NewExecutionRequestsWithVersion(handler.beaconChainCfg, clparams.GloasVersion)
+	requests.BuilderExits.Append(&solid.BuilderExitRequest{PubKey: common.Bytes48{1}})
+	store.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+		return &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{ExecutionRequests: requests}}, nil
+	}
+
+	gloasSource := handler.executionPayloadSourceForGloasPath(beaconState, common.Hash{1}, gloasPayloadPathFull)
+	require.Same(t, requests, gloasSource.parentExecutionRequests)
+
+	beaconState.SetVersion(clparams.HezeVersion)
+	hezeSource := handler.executionPayloadSourceForGloasPath(beaconState, common.Hash{2}, gloasPayloadPathFull)
+	require.Nil(t, hezeSource.fallbackCause)
+	converted := hezeSource.parentExecutionRequests
+	require.Equal(t, clparams.HezeVersion, converted.Version())
+	require.Equal(t, 1, converted.BuilderExits.Len())
+	require.Zero(t, converted.ValidatorPQRegistrations.Len())
+	require.Zero(t, converted.BuilderPQRegistrations.Len())
+
+	oldRoot, err := requests.HashSSZ()
+	require.NoError(t, err)
+	gloasRoot, err := converted.ToGloas().HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, oldRoot, gloasRoot)
+}
+
 func TestFullPayloadSourceCoalescesConcurrentRequestReads(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_, handler, _, store, _ := setupGloasPreparationTest(t)
@@ -2719,6 +2748,16 @@ func TestExecutionPayloadSourceRejectsHeadLookupFailure(t *testing.T) {
 	require.Zero(t, source, "a failed head lookup must not yield an EMPTY fallback")
 }
 
+// gloasPreparationState is the Electra fixture post state upgraded to Gloas. The upgrade computes the PTC window,
+// which is slow under the race detector, so it runs once and each test copies the result.
+var gloasPreparationState = sync.OnceValues(func() (*state.CachingBeaconState, error) {
+	_, _, postState := tests.GetElectraRandom()
+	if err := postState.UpgradeToFulu(); err != nil {
+		return nil, err
+	}
+	return postState, postState.UpgradeToGloas()
+})
+
 func setupGloasPreparationTest(t *testing.T) (
 	*state.CachingBeaconState,
 	*ApiHandler,
@@ -2730,8 +2769,9 @@ func setupGloasPreparationTest(t *testing.T) (
 	_, _, _, _, postState, handler, _, syncedData, forkchoiceStore, validatorParams := setupTestingHandler(
 		t, clparams.ElectraVersion, log.Root(), false,
 	)
-	require.NoError(t, postState.UpgradeToFulu())
-	require.NoError(t, postState.UpgradeToGloas())
+	gloas, err := gloasPreparationState()
+	require.NoError(t, err)
+	require.NoError(t, gloas.CopyInto(postState))
 	config := *handler.beaconChainCfg
 	currentEpoch := postState.Slot() / config.SlotsPerEpoch
 	config.FuluForkEpoch = currentEpoch

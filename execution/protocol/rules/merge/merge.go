@@ -154,7 +154,7 @@ func (s *Merge) CalculateRewards(config *chain.Config, header *types.Header, unc
 	return []rules.Reward{}, nil
 }
 
-func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *state.IntraBlockState,
+func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chain rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
@@ -198,11 +198,16 @@ func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *stat
 
 	var rs types.FlatRequests
 	if config.IsPrague(header.Time) && !skipReceiptsEval {
-		reqCap := 3
-		if config.IsAmsterdam(header.Time) {
-			reqCap = 5
+		amsterdam := config.IsAmsterdam(header.Time)
+		bogota := config.IsBogota(header.Time)
+		reqCap := 3 // Deposits, withdrawals, and consolidations.
+		if amsterdam {
+			reqCap += 2 // Builder deposits and exits.
 		}
-		rs = make(types.FlatRequests, 0, reqCap) // deposit, withdrawal, consolidation, plus builder_deposit, builder_exit if Amsterdam is active
+		if bogota {
+			reqCap += 2 // Validator and builder PQ registrations.
+		}
+		rs = make(types.FlatRequests, 0, reqCap)
 
 		// Try to reuse buffer, fall back to allocation if concurrent access
 		var allLogs types.Logs
@@ -234,38 +239,43 @@ func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *stat
 		if depositReqs != nil {
 			rs = append(rs, *depositReqs)
 		}
-		withdrawalReq, err := misc.DequeueWithdrawalRequests7002(syscall, state, config.GetWithdrawalRequestContract())
-		if err != nil {
+		appendRequest := func(req *types.FlatRequest, err error) error {
+			if err == nil && req != nil {
+				rs = append(rs, *req)
+			}
+			return err
+		}
+		if err := appendRequest(misc.DequeueWithdrawalRequests7002(syscall, state, config.GetWithdrawalRequestContract())); err != nil {
 			return nil, err
 		}
-		if withdrawalReq != nil {
-			rs = append(rs, *withdrawalReq)
-		}
-		consolidations, err := misc.DequeueConsolidationRequests7251(syscall, state, config.GetConsolidationRequestContract())
-		if err != nil {
+		if err := appendRequest(misc.DequeueConsolidationRequests7251(syscall, state, config.GetConsolidationRequestContract())); err != nil {
 			return nil, err
-		}
-		if consolidations != nil {
-			rs = append(rs, *consolidations)
 		}
 
-		if config.IsAmsterdam(header.Time) {
+		if amsterdam {
 			// EIP-8282
-			builderDepositReq, err := misc.DequeueBuilderDepositRequests(syscall, state, config.GetBuilderDepositContract())
-			if err != nil {
+			if err := appendRequest(misc.DequeueBuilderDepositRequests(syscall, state, config.GetBuilderDepositContract())); err != nil {
 				return nil, err
-			}
-			if builderDepositReq != nil {
-				rs = append(rs, *builderDepositReq)
 			}
 
 			// EIP-8282
-			builderExitReq, err := misc.DequeueBuilderExitRequests(syscall, state, config.GetBuilderExitContract())
-			if err != nil {
+			if err := appendRequest(misc.DequeueBuilderExitRequests(syscall, state, config.GetBuilderExitContract())); err != nil {
 				return nil, err
 			}
-			if builderExitReq != nil {
-				rs = append(rs, *builderExitReq)
+		}
+		if bogota {
+			// EIP-8483 requires the validator call (request type 0x05) before the builder call (0x06).
+			if err := appendRequest(misc.DequeuePQRegistrationRequests(
+				syscall, state,
+				config.GetValidatorPQRegistrationContract(), types.ValidatorPQRegistrationRequestType,
+			)); err != nil {
+				return nil, err
+			}
+			if err := appendRequest(misc.DequeuePQRegistrationRequests(
+				syscall, state,
+				config.GetBuilderPQRegistrationContract(), types.BuilderPQRegistrationRequestType,
+			)); err != nil {
+				return nil, err
 			}
 		}
 		if header.RequestsHash != nil {
@@ -279,7 +289,7 @@ func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *stat
 	return rs, nil
 }
 
-func (s *Merge) FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.IntraBlockState,
+func (s *Merge) FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.TransactionState,
 	txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader, syscall rules.SystemCall, call rules.Call, logger log.Logger,
 ) (*types.Block, types.FlatRequests, error) {
 	if !misc.IsPoSHeader(header) {
@@ -371,12 +381,8 @@ func VerifyHeaderWithParent(config *chain.Config, header, parent *types.Header) 
 	if !config.IsCancun(header.Time) {
 		return misc.VerifyAbsenceOfCancunHeaderFields(header)
 	}
-	if err := misc.VerifyPresenceOfCancunHeaderFields(header); err != nil {
+	if err := misc.VerifyCancunHeaderFields(config, parent, header); err != nil {
 		return err
-	}
-	expectedExcessBlobGas := misc.CalcExcessBlobGas(config, parent, header.Time)
-	if *header.ExcessBlobGas != expectedExcessBlobGas {
-		return fmt.Errorf("invalid excessBlobGas: have %d, want %d", *header.ExcessBlobGas, expectedExcessBlobGas)
 	}
 
 	// Verify existence / non-existence of requestsHash
@@ -436,24 +442,10 @@ func (s *Merge) IsServiceTransaction(sender accounts.Address, syscall rules.Syst
 }
 
 func (s *Merge) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header,
-	state *state.IntraBlockState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
+	state *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
 ) error {
 	if !misc.IsPoSHeader(header) {
 		return s.eth1Engine.Initialize(config, chain, header, state, syscall, logger, tracer)
-	}
-
-	if len(config.ZeroNonceStorageAccounts) > 0 && config.IsBogota(header.Time) && header.Number.Sign() != 0 {
-		parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
-		if parent == nil {
-			return rules.ErrUnknownAncestor
-		}
-		if !config.IsBogota(parent.Time) {
-			for _, address := range config.ZeroNonceStorageAccounts {
-				if err := state.SetNonce(accounts.InternAddress(address), 1, tracing.NonceChangeUnspecified); err != nil {
-					return err
-				}
-			}
-		}
 	}
 
 	// See https://hackmd.io/@filoozom/rycoQITlWl
@@ -479,13 +471,13 @@ func (s *Merge) Initialize(config *chain.Config, chain rules.ChainHeaderReader, 
 		execCtx := evmtypes.BlockContext{BlockNumber: header.Number.Uint64(), Time: header.Time}
 		// GasPrice is intentionally zero — system calls have no gas price.
 		vmContext = &tracing.VMContext{
-			Coinbase:        accounts.InternAddress(header.Coinbase),
-			BlockNumber:     header.Number.Uint64(),
-			Time:            header.Time,
-			Random:          &random,
-			ChainConfig:     config,
-			IntraBlockState: state,
-			Rules:           execCtx.Rules(config),
+			Coinbase:         accounts.InternAddress(header.Coinbase),
+			BlockNumber:      header.Number.Uint64(),
+			Time:             header.Time,
+			Random:           &random,
+			ChainConfig:      config,
+			TransactionState: state,
+			Rules:            execCtx.Rules(config),
 		}
 	}
 	if config.IsCancun(header.Time) && header.ParentBeaconBlockRoot != nil {

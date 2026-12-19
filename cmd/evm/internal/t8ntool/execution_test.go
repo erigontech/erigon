@@ -50,28 +50,28 @@ func TestMakePreStateWritesAlloc(t *testing.T) {
 	}
 	reader, _ := MakePreState(&chain.Rules{IsSpuriousDragon: true}, tx, sd, alloc, 0)
 	// A fresh IBS proves the alloc reached the domains, not only the IBS that wrote it.
-	ibs := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
+	ts := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
 
 	eoaAddr := accounts.InternAddress(eoa)
-	bal, err := ibs.GetBalance(eoaAddr)
+	bal, err := ts.GetBalance(eoaAddr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(100), bal.Uint64())
-	nonce, err := ibs.GetNonce(eoaAddr)
+	nonce, err := ts.GetNonce(eoaAddr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(3), nonce)
 
-	exists, err := ibs.Exist(accounts.InternAddress(empty))
+	exists, err := ts.Exist(accounts.InternAddress(empty))
 	require.NoError(t, err)
 	require.True(t, exists)
 
 	contractAddr := accounts.InternAddress(contract)
-	code, err := ibs.GetCode(contractAddr)
+	code, err := ts.GetCode(contractAddr)
 	require.NoError(t, err)
 	require.Equal(t, []byte{0x60, 0x00}, code)
-	val, err := ibs.GetState(contractAddr, accounts.InternKey(slot))
+	val, err := ts.GetState(contractAddr, accounts.InternKey(slot))
 	require.NoError(t, err)
 	require.Equal(t, slotVal, common.Hash(val.Bytes32()))
-	inc, err := ibs.GetIncarnation(contractAddr)
+	inc, err := ts.GetIncarnation(contractAddr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(state.FirstContractIncarnation), inc)
 }

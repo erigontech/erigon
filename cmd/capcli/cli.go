@@ -87,6 +87,27 @@ type outputFolder struct {
 	Datadir string
 }
 
+// lockDatadir takes the lock that a running node holds on the datadir, then creates the datadir's
+// directories. Call unlock only after every database in the datadir is closed.
+func (o outputFolder) lockDatadir() (dirs datadir.Dirs, unlock func(), err error) {
+	unlock, err = tryLockDatadir(datadir.Open(o.Datadir))
+	if err != nil {
+		return dirs, nil, err
+	}
+	return datadir.New(o.Datadir), unlock, nil
+}
+
+func tryLockDatadir(dirs datadir.Dirs) (unlock func(), err error) {
+	unlock, err = dirs.TryFlock()
+	if errors.Is(err, datadir.ErrDataDirLocked) {
+		return nil, fmt.Errorf("stop the node that uses the datadir first: %w", err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock the datadir: %w", err)
+	}
+	return unlock, nil
+}
+
 type withSentinel struct {
 	Sentinel string
 }
@@ -117,19 +138,22 @@ type Chain struct {
 }
 
 func (c *Chain) Run(ctx context.Context) error {
-	s, err := c.withSentinel.connectSentinel()
+	_, beaconConfig, networkType, err := clparams.GetConfigsByNetworkName(c.Chain)
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
-	_, beaconConfig, networkType, err := clparams.GetConfigsByNetworkName(c.Chain)
+	s, err := c.withSentinel.connectSentinel()
 	if err != nil {
 		return err
 	}
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 	log.Info("Started chain download", "chain", c.Chain)
-
-	dirs := datadir.New(c.Datadir)
 
 	freezingCfg := ethconfig.Defaults.Snapshot
 	freezingCfg.ChainName = c.Chain
@@ -206,7 +230,7 @@ func retrieveAndSanitizeBlockFromRemoteEndpoint(ctx context.Context, beaconConfi
 	if r.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("checkpoint sync failed, bad status code %d", r.StatusCode)
 	}
-	marshaled, err := io.ReadAll(r.Body)
+	marshaled, err := io.ReadAll(blobfetch.RedactBody(r.Body))
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint sync read failed %w", err)
 	}
@@ -243,7 +267,11 @@ func (c *ChainEndpoint) Run(ctx context.Context) error {
 	}
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
-	dirs := datadir.New(c.Datadir)
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	db, blobDB, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
 		return err
@@ -405,10 +433,14 @@ func (c *DumpSnapshots) Run(ctx context.Context) error {
 	if _, _, _, err := clparams.GetConfigsByNetworkName(c.Chain); err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started chain download", "chain", c.Chain)
-
-	dirs := datadir.New(c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -447,12 +479,16 @@ func (c *CheckSnapshots) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	c.withProfile()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started the checking process", "chain", c.Chain, "datadir", c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
-
-	dirs := datadir.New(c.Datadir)
 
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
@@ -531,16 +567,19 @@ type LoopSnapshots struct {
 }
 
 func (c *LoopSnapshots) Run(ctx context.Context) error {
-	c.withProfile()
-
 	_, beaconConfig, _, err := clparams.GetConfigsByNetworkName(c.Chain)
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	c.withProfile()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started the checking process", "chain", c.Chain)
-
-	dirs := datadir.New(c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -597,7 +636,11 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	dirs := datadir.New(r.Datadir)
+	dirs, unlock, err := r.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, _, _, err := cliutils.SetCommitmentV3FromFiles(dirs); err != nil {
 		return err
 	}
@@ -743,32 +786,32 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 	if hRoot != wRoot {
 		haveState.PrintLeaves()
 		wantState.PrintLeaves()
-		for i := 0; i < haveState.ValidatorLength(); i++ {
-			haveState.ValidatorSet().Get(i)
+		for i := range min(haveState.ValidatorLength(), wantState.ValidatorLength()) {
+			have, want := haveState.ValidatorSet().Get(i), wantState.ValidatorSet().Get(i)
 			// Compare each field
-			if haveState.ValidatorSet().Get(i).PublicKey() != wantState.ValidatorSet().Get(i).PublicKey() {
-				log.Error("PublicKey mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).PublicKey(), "want", wantState.ValidatorSet().Get(i).PublicKey())
+			if have.PublicKey() != want.PublicKey() {
+				log.Error("PublicKey mismatch", "index", i, "have", have.PublicKey(), "want", want.PublicKey())
 			}
-			if haveState.ValidatorSet().Get(i).WithdrawalCredentials() != wantState.ValidatorSet().Get(i).WithdrawalCredentials() {
-				log.Error("WithdrawalCredentials mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).WithdrawalCredentials(), "want", wantState.ValidatorSet().Get(i).WithdrawalCredentials())
+			if have.WithdrawalCredentials() != want.WithdrawalCredentials() {
+				log.Error("WithdrawalCredentials mismatch", "index", i, "have", have.WithdrawalCredentials(), "want", want.WithdrawalCredentials())
 			}
-			if haveState.ValidatorSet().Get(i).EffectiveBalance() != wantState.ValidatorSet().Get(i).EffectiveBalance() {
-				log.Error("EffectiveBalance mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).EffectiveBalance(), "want", wantState.ValidatorSet().Get(i).EffectiveBalance())
+			if have.EffectiveBalance() != want.EffectiveBalance() {
+				log.Error("EffectiveBalance mismatch", "index", i, "have", have.EffectiveBalance(), "want", want.EffectiveBalance())
 			}
-			if haveState.ValidatorSet().Get(i).Slashed() != wantState.ValidatorSet().Get(i).Slashed() {
-				log.Error("Slashed mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).Slashed(), "want", wantState.ValidatorSet().Get(i).Slashed())
+			if have.Slashed() != want.Slashed() {
+				log.Error("Slashed mismatch", "index", i, "have", have.Slashed(), "want", want.Slashed())
 			}
-			if haveState.ValidatorSet().Get(i).ActivationEligibilityEpoch() != wantState.ValidatorSet().Get(i).ActivationEligibilityEpoch() {
-				log.Error("ActivationEligibilityEpoch mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).ActivationEligibilityEpoch(), "want", wantState.ValidatorSet().Get(i).ActivationEligibilityEpoch())
+			if have.ActivationEligibilityEpoch() != want.ActivationEligibilityEpoch() {
+				log.Error("ActivationEligibilityEpoch mismatch", "index", i, "have", have.ActivationEligibilityEpoch(), "want", want.ActivationEligibilityEpoch())
 			}
-			if haveState.ValidatorSet().Get(i).ActivationEpoch() != wantState.ValidatorSet().Get(i).ActivationEpoch() {
-				log.Error("ActivationEpoch mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).ActivationEpoch(), "want", wantState.ValidatorSet().Get(i).ActivationEpoch())
+			if have.ActivationEpoch() != want.ActivationEpoch() {
+				log.Error("ActivationEpoch mismatch", "index", i, "have", have.ActivationEpoch(), "want", want.ActivationEpoch())
 			}
-			if haveState.ValidatorSet().Get(i).ExitEpoch() != wantState.ValidatorSet().Get(i).ExitEpoch() {
-				log.Error("ExitEpoch mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).ExitEpoch(), "want", wantState.ValidatorSet().Get(i).ExitEpoch())
+			if have.ExitEpoch() != want.ExitEpoch() {
+				log.Error("ExitEpoch mismatch", "index", i, "have", have.ExitEpoch(), "want", want.ExitEpoch())
 			}
-			if haveState.ValidatorSet().Get(i).WithdrawableEpoch() != wantState.ValidatorSet().Get(i).WithdrawableEpoch() {
-				log.Error("WithdrawableEpoch mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).WithdrawableEpoch(), "want", wantState.ValidatorSet().Get(i).WithdrawableEpoch())
+			if have.WithdrawableEpoch() != want.WithdrawableEpoch() {
+				log.Error("WithdrawableEpoch mismatch", "index", i, "have", have.WithdrawableEpoch(), "want", want.WithdrawableEpoch())
 			}
 		}
 		return fmt.Errorf("state mismatch: got %s, want %s", common.Hash(hRoot), common.Hash(wRoot))
@@ -796,17 +839,13 @@ func getBeaconJSON(ctx context.Context, beaconApiURL, path string, out any) (int
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		err = blobfetch.RedactURLError(err)
-		if urlErr, ok := errors.AsType[*url.Error](err); ok {
-			err = urlErr.Err
-		}
-		return 0, fmt.Errorf("beacon %s: %w", path, err)
+		return 0, fmt.Errorf("beacon %s: %w", path, blobfetch.RedactURLError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return resp.StatusCode, fmt.Errorf("beacon %s: bad status code %d", path, resp.StatusCode)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	if err := json.NewDecoder(blobfetch.RedactBody(resp.Body)).Decode(out); err != nil {
 		return resp.StatusCode, fmt.Errorf("beacon %s: %w", path, err)
 	}
 	return resp.StatusCode, nil
@@ -892,7 +931,7 @@ func getBeaconState(ctx context.Context, beaconConfig *clparams.BeaconChainConfi
 	if r.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("checkpoint sync failed, bad status code %d", r.StatusCode)
 	}
-	marshaled, err := io.ReadAll(r.Body)
+	marshaled, err := io.ReadAll(blobfetch.RedactBody(r.Body))
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint sync read failed %w", err)
 	}
@@ -1053,7 +1092,7 @@ func timeRequest(ctx context.Context, uri, accept, method, body string) (time.Du
 	if r.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("bad status code %d", r.StatusCode)
 	}
-	_, err = io.ReadAll(r.Body) // we wait for the body to be read
+	_, err = io.ReadAll(blobfetch.RedactBody(r.Body)) // we wait for the body to be read
 	if err != nil {
 		return 0, err
 	}
@@ -1075,10 +1114,14 @@ func (b *BlobArchiveStoreCheck) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := b.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 	log.Info("Started archive node checking", "chain", b.Chain)
-
-	dirs := datadir.New(b.Datadir)
 
 	db, blobStorage, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
@@ -1212,10 +1255,14 @@ func (c *DumpBlobsSnapshots) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started chain download", "chain", c.Chain)
-
-	dirs := datadir.New(c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, blobStorage, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -1355,10 +1402,15 @@ func (c *CheckBlobsSnapshots) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	c.withProfile()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started the checking process", "chain", c.Chain)
-	dirs := datadir.New(c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, blobStorage, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -1420,10 +1472,15 @@ func (c *CheckBlobsSnapshotsCount) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	c.withProfile()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started the checking process", "chain", c.Chain)
-	dirs := datadir.New(c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -1505,10 +1562,15 @@ func (c *DumpBlobsSnapshotsToStore) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	c.withProfile()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started the dumping process", "chain", c.Chain)
-	dirs := datadir.New(c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, blobStore, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -1566,10 +1628,14 @@ func (c *DumpStateSnapshots) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started chain download", "chain", c.Chain)
-
-	dirs := datadir.New(c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
