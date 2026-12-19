@@ -11,6 +11,14 @@ Two Ponytail skills are vendored in `.claude/skills/` (upstream v4.10.0, MIT) to
 
 Explicit task requirements and Erigon's guidelines take precedence, including TDD, test coverage, and comment rules.
 
+## Lean
+
+Lean proofs live in `spec/`. `lean-verify` is vendored in `.claude/skills/` (hirosassa/lean-verify at 36f0776, MIT); use it to write or review a proof. A proof is only as good as its match with the Go it describes, so check that too:
+
+- `lean <file>` exits 0 even with `sorry`: run `#print axioms` on every theorem and reject `sorryAx`.
+- Change each hypothesis and definition; a theorem that still proves did not use it.
+- Compare every Lean type with the Go struct it models (fields, version keys such as incarnation) and every rule with the Go function it names.
+
 ## Build & Test
 
 Build: `make erigon`. Regenerate code: `make gen`.
