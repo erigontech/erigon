@@ -27,35 +27,59 @@ import (
 	"strings"
 )
 
-// Uncalled reports claimed declarations that no production code reaches.
+// Uncalled reports claimed declarations that no production code reaches,
+// separating a rule a test reaches from one nothing reaches at all.
 //
 // A rule translated into code nothing calls has no effect on the running node,
-// so the translation is not finished however well the code is tested. Tests and
-// the generated assertions file are not callers: the assertions reference every
-// claim by construction, so counting them would answer the question with its
-// own premise.
+// so the translation is not finished however well the code is tested. Test
+// wiring and no wiring are both unfinished, but they are different states: the
+// first runs the rule only where the test stands in for the node, the second
+// runs it nowhere. The generated assertions file is not a caller either, since
+// it references every claim by construction and would answer the question with
+// its own premise.
 //
 // A bare mention counts only inside the declaring package; elsewhere a
 // reference must be qualified by an import of that package, so an unrelated
 // identifier of the same name does not answer for a claim. A method is matched
 // by its selector alone, since resolving the receiver's type would need the
 // type checker and the looser reading errs towards called.
-func Uncalled(root string, claims []Claim) ([]string, error) {
-	refs, err := productionRefs(root)
+func Uncalled(root string, claims []Claim) (CallSites, error) {
+	var sites CallSites
+	prod, tests, err := callers(root)
 	if err != nil {
-		return nil, err
+		return sites, err
 	}
 
-	var out []string
 	for _, c := range claims {
-		if refs.reaches(c) {
+		if prod.reaches(c) {
 			continue
 		}
-		out = append(out, fmt.Sprintf("%s: %s carries %s and no production code calls it",
-			c.File, c.Decl, strings.Join(c.Rules, ", ")))
+		finding := fmt.Sprintf("%s: %s carries %s", c.File, c.Decl, strings.Join(c.Rules, ", "))
+		if tests.reaches(c) {
+			sites.TestOnly = append(sites.TestOnly, finding+" and only tests call it")
+			continue
+		}
+		sites.Unreached = append(sites.Unreached, finding+" and nothing calls it")
 	}
-	sort.Strings(out)
-	return out, nil
+	sort.Strings(sites.TestOnly)
+	sort.Strings(sites.Unreached)
+	return sites, nil
+}
+
+// CallSites splits claimed declarations by what reaches them. Both states are
+// unfinished; they differ in what finishing them takes.
+type CallSites struct {
+	// TestOnly is reached by tests and by no production code: the rule runs
+	// where a test stands in for the node and nowhere else, so it needs
+	// wiring into the path the test fakes.
+	TestOnly []string
+	// Unreached is reached by nothing at all, so it needs a caller or a
+	// retraction.
+	Unreached []string
+}
+
+func (c CallSites) All() []string {
+	return append(append([]string{}, c.Unreached...), c.TestOnly...)
 }
 
 // references is what production code mentions, kept apart by how a reader of
@@ -90,15 +114,21 @@ func (r references) reaches(c Claim) bool {
 	return ok
 }
 
-func productionRefs(root string) (references, error) {
-	refs := references{
+func newReferences() references {
+	return references{
 		inPackage: map[string]map[string]struct{}{},
 		qualified: map[string]map[string]struct{}{},
 		selectors: map[string]struct{}{},
 	}
+}
+
+// callers walks the tree once and keeps what production code mentions apart
+// from what tests mention.
+func callers(root string) (prod, tests references, err error) {
+	prod, tests = newReferences(), newReferences()
 	modulePath, err := moduleOf(root)
 	if err != nil {
-		return refs, err
+		return prod, tests, err
 	}
 
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -112,8 +142,12 @@ func productionRefs(root string) (references, error) {
 			return nil
 		}
 		name := d.Name()
-		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") || name == AssertionsFile {
+		if !strings.HasSuffix(name, ".go") || name == AssertionsFile {
 			return nil
+		}
+		refs := prod
+		if strings.HasSuffix(name, "_test.go") {
+			refs = tests
 		}
 		body, readErr := os.ReadFile(p)
 		if readErr != nil {
@@ -130,7 +164,7 @@ func productionRefs(root string) (references, error) {
 		refs.collect(path.Dir(filepath.ToSlash(rel)), file, modulePath)
 		return nil
 	})
-	return refs, err
+	return prod, tests, err
 }
 
 // collect records one file's mentions. dir is the file's own directory, which

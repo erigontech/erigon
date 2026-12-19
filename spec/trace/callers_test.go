@@ -53,11 +53,11 @@ func TestStranded() { Stranded() }
 		{File: "pkg/code.go", Decl: "Stranded", Rules: []string{"M.stranded"}},
 	}
 
-	uncalled, err := Uncalled(root, claims)
+	sites, err := Uncalled(root, claims)
 	require.NoError(t, err)
-	require.Len(t, uncalled, 1)
-	require.Contains(t, uncalled[0], "Stranded")
-	require.Contains(t, uncalled[0], "M.stranded")
+	require.Len(t, sites.All(), 1)
+	require.Contains(t, sites.All()[0], "Stranded")
+	require.Contains(t, sites.All()[0], "M.stranded")
 }
 
 // A method reached through the interface it satisfies is called: the selector
@@ -77,11 +77,11 @@ func use(a attester) bool { return a.Attests() }
 `,
 	})
 
-	uncalled, err := Uncalled(root, []Claim{
+	sites, err := Uncalled(root, []Claim{
 		{File: "pkg/code.go", Decl: "Impl.Attests", Rules: []string{"M.attests"}},
 	})
 	require.NoError(t, err)
-	require.Empty(t, uncalled)
+	require.Empty(t, sites.All())
 }
 
 // An identifier that merely shares a name answers for nothing: a bare mention
@@ -102,11 +102,11 @@ func use() bool { var t thing; return t.Complete }
 `,
 	})
 
-	uncalled, err := Uncalled(root, []Claim{
+	sites, err := Uncalled(root, []Claim{
 		{File: "pkg/code.go", Decl: "Complete", Rules: []string{"M.complete"}},
 	})
 	require.NoError(t, err)
-	require.Len(t, uncalled, 1, "a field in another package is not a call to pkg.Complete")
+	require.Len(t, sites.All(), 1, "a field in another package is not a call to pkg.Complete")
 }
 
 // A cross-package call names the package it comes from, under whatever alias
@@ -124,9 +124,42 @@ func use() { fs.Wired() }
 `,
 	})
 
-	uncalled, err := Uncalled(root, []Claim{
+	sites, err := Uncalled(root, []Claim{
 		{File: "pkg/code.go", Decl: "Wired", Rules: []string{"M.wired"}},
 	})
 	require.NoError(t, err)
-	require.Empty(t, uncalled)
+	require.Empty(t, sites.All())
+}
+
+// Test wiring and no wiring at all are different states with different
+// remedies: one rule is verified but never runs, the other is dead code. A
+// single verdict for both hides which of the two a claim is in.
+func TestUncalled_TestWiringIsReportedApartFromNoWiringAtAll(t *testing.T) {
+	t.Parallel()
+	root := fixture(t, map[string]string{
+		"pkg/code.go": `package pkg
+
+func Verified() {}
+
+func Dead() {}
+`,
+		"pkg/code_test.go": `package pkg
+
+func TestVerified() { Verified() }
+`,
+	})
+
+	claims := []Claim{
+		{File: "pkg/code.go", Decl: "Verified", Rules: []string{"M.verified"}},
+		{File: "pkg/code.go", Decl: "Dead", Rules: []string{"M.dead"}},
+	}
+
+	sites, err := Uncalled(root, claims)
+	require.NoError(t, err)
+
+	require.Len(t, sites.TestOnly, 1, "a test-only claim still has no production caller")
+	require.Contains(t, sites.TestOnly[0], "Verified")
+	require.Len(t, sites.Unreached, 1)
+	require.Contains(t, sites.Unreached[0], "Dead")
+	require.Len(t, sites.All(), 2, "both states fail the run")
 }

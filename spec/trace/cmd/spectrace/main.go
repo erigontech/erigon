@@ -91,7 +91,7 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
-	uncalled, err := trace.Uncalled(*root, claims)
+	sites, err := trace.Uncalled(*root, claims)
 	if err != nil {
 		fail(err)
 	}
@@ -109,7 +109,8 @@ func main() {
 		{"tags naming a rule that does not exist", rep.Dangling},
 		{"tags marking no declaration", rep.Unresolved},
 		{"claimed implementations no test reaches", rep.Unexercised},
-		{"claimed implementations no production code calls", uncalled},
+		{"claimed implementations nothing calls at all", sites.Unreached},
+		{"claimed implementations only tests call", sites.TestOnly},
 		{"implementations this profile cannot speak for", rep.Unmeasured},
 	}
 	if *tags {
@@ -180,7 +181,7 @@ func main() {
 		return
 	}
 
-	if fatal := check(structural, drifted, uncalled, rep); len(fatal) > 0 {
+	if fatal := check(structural, drifted, sites, rep); len(fatal) > 0 {
 		fmt.Fprintf(os.Stderr, "\n%d traceability violations\n", len(fatal))
 		os.Exit(1)
 	}
@@ -203,7 +204,8 @@ func shouldRetest(retest bool, drifted int) bool { return retest }
 
 // check is every finding that must fail the run: the ones measured against the
 // ledger, plus the report's own.
-func check(structural, drifted, uncalled []string, rep trace.Report) []string {
+func check(structural, drifted []string, sites trace.CallSites, rep trace.Report) []string {
+	uncalled := sites.All()
 	out := make([]string, 0, len(structural)+len(drifted)+len(uncalled))
 	out = append(out, structural...)
 	out = append(out, drifted...)

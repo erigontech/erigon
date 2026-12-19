@@ -73,10 +73,24 @@ rule set each one reaches and union them, so:
 
 The suite installs an in-process `TracerProvider` that records span names and
 discards everything else. No exporter, no collector, no network. The node under
-test runs with `SPEC_TRACE_COMPONENTS` naming the components in scope, which is
-the switch that already exists.
+test runs with the components in scope named by `SPEC_TRACE_COMPONENTS` or
+`--spec.trace`, the switch that already exists.
 
-### 4. The assertion is a ratchet, not a threshold
+### 4. Test wiring is not production wiring
+
+The recorder makes any call under it look exercised, including a test that calls
+the claimed function directly. That is the same state `trace.Uncalled` reports
+as *only tests call it* — the rule runs where the test stands in for the node and
+nowhere else — and a runtime check built on direct calls would launder it into a
+pass.
+
+So a scenario earns a rule only by **driving the node**: starting the component,
+feeding it the input the production path feeds it, and observing the span the
+production call site opens. The two checks then ask different questions and
+compose — `Uncalled` that production code calls the declaration at all,
+`ruletrace` that a running node took that call.
+
+### 5. The assertion is a ratchet, not a threshold
 
 Consistent with `traceability-is-a-forward-ratchet`: a rule that *was* exercised
 and no longer is fails; a rule never yet exercised is backlog. Recording the

@@ -33,19 +33,19 @@ func TestCheck_AnUnexercisedImplementationFailsTheRun(t *testing.T) {
 		Unexercised: []string{"Lookup.lean:12: Lookup.readWith is implemented by resolveReads, which no test reaches"},
 	}
 	require.NotEmpty(t, rep.Violations(), "the report already calls this a violation")
-	require.NotEmpty(t, check(nil, nil, nil, rep), "an unexercised implementation must fail the run")
+	require.NotEmpty(t, check(nil, nil, trace.CallSites{}, rep), "an unexercised implementation must fail the run")
 }
 
 // A rule the spec declares and no code claims is a TODO: the spec is allowed to
 // run ahead of the code, so the backlog must not fail the run.
 func TestCheck_AnUntaggedRuleDoesNotFailTheRun(t *testing.T) {
 	rep := trace.Report{Untagged: []string{"Coordinates.step_window"}}
-	require.Empty(t, check(nil, nil, nil, rep))
+	require.Empty(t, check(nil, nil, trace.CallSites{}, rep))
 }
 
 func TestCheck_CarriesTheLedgerFindings(t *testing.T) {
 	rep := trace.Report{Dangling: []string{"d"}, Unresolved: []string{"u"}}
-	require.Len(t, check([]string{"s"}, []string{"x"}, nil, rep), 4)
+	require.Len(t, check([]string{"s"}, []string{"x"}, trace.CallSites{}, rep), 4)
 }
 
 // An exercise check that did not run is silence, and silence must not read as a
@@ -65,7 +65,13 @@ func TestShouldRetest_DoesNotWaitForDrift(t *testing.T) {
 }
 
 // A rule translated into code nothing calls has no effect on the running node,
-// so the translation is not a finished one however well it is tested.
+// so the translation is not a finished one however well it is tested. Test
+// wiring reads differently from no wiring, but it fails the run just the same.
 func TestCheck_AnUncalledClaimFailsTheRun(t *testing.T) {
-	require.NotEmpty(t, check(nil, nil, []string{"pkg/x.go: Stranded carries M.r and no production code calls it"}, trace.Report{}))
+	require.NotEmpty(t, check(nil, nil, trace.CallSites{
+		Unreached: []string{"pkg/x.go: Stranded carries M.r and nothing calls it"},
+	}, trace.Report{}))
+	require.NotEmpty(t, check(nil, nil, trace.CallSites{
+		TestOnly: []string{"pkg/x.go: Verified carries M.r and only tests call it"},
+	}, trace.Report{}))
 }
