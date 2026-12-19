@@ -42,8 +42,22 @@ const maxGetStorageSlots = 1024
 // stateReaderAt resolves the selector and builds its state reader on one
 // overlay-aware transaction, so the block a request resolves and the state it
 // reads back cannot come from different overlay generations.
-// The caller must defer tx.Rollback() on the returned tx.
-func (api *BaseAPI) stateReaderAt(ctx context.Context, db kv.TemporalRoDB, blockNrOrHash rpc.BlockNumberOrHash) (kv.TemporalTx, state.StateReader, error) {
+// The caller must call release once it no longer uses the reader.
+func (api *BaseAPI) stateReaderAt(ctx context.Context, db kv.TemporalRoDB, blockNrOrHash rpc.BlockNumberOrHash) (reader state.StateReader, release func(), err error) {
+	open := func(ctx context.Context) (kv.TemporalTx, state.StateReader, error) {
+		return api.openStateReaderAt(ctx, db, blockNrOrHash)
+	}
+	if number, ok := blockNrOrHash.Number(); ok && number == rpc.LatestBlockNumber {
+		return api.latestViews.lease(ctx, db, open)
+	}
+	tx, reader, err := open(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return reader, tx.Rollback, nil
+}
+
+func (api *BaseAPI) openStateReaderAt(ctx context.Context, db kv.TemporalRoDB, blockNrOrHash rpc.BlockNumberOrHash) (kv.TemporalTx, state.StateReader, error) {
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, db)
 	if err != nil {
 		return nil, nil, err
@@ -79,11 +93,11 @@ func (api *APIImpl) Accounts(_ context.Context) ([]common.Address, error) {
 // GetBalance implements eth_getBalance. Returns the balance of an account for a given address.
 func (api *APIImpl) GetBalance(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*hexutil.U256, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
-	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
+	reader, release, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer release()
 
 	acc, err := reader.ReadAccountByPlainAddr(address)
 	if err != nil {
@@ -113,11 +127,11 @@ func (api *APIImpl) GetTransactionCount(ctx context.Context, address common.Addr
 		}
 		// txpool doesn't know about this address yet: fall through to DB lookup
 	}
-	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
+	reader, release, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer release()
 
 	nonce := hexutil.Uint64(0)
 	acc, err := reader.ReadAccountByPlainAddr(address)
@@ -141,11 +155,11 @@ func CodeBytes(api *APIImpl, ctx context.Context, address common.Address, blockN
 // code passes the code to use before the read tx ends: it may reference tx-scoped mmap memory.
 func (api *APIImpl) code(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash, use func([]byte)) error {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
-	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
+	reader, release, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer release()
 
 	addr := accounts.InternAddress(address)
 	acc, err := reader.ReadAccountData(addr)
@@ -178,11 +192,11 @@ type AccountInfo struct {
 // GetAccountInfo implements eth_getAccountInfo. Returns the balance, nonce and code of an account, which are zero for an
 // account that does not exist.
 func (api *APIImpl) GetAccountInfo(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*AccountInfo, error) {
-	tx, reader, err := api.stateReaderAt(ctx, api.db, blockOrLatest(blockNrOrHashArg))
+	reader, release, err := api.stateReaderAt(ctx, api.db, blockOrLatest(blockNrOrHashArg))
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer release()
 
 	addr := accounts.InternAddress(address)
 	acc, err := reader.ReadAccountData(addr)
@@ -216,11 +230,11 @@ func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Ad
 		return nil, &rpc.InvalidParamsError{Message: "empty request"}
 	}
 
-	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
+	reader, release, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer release()
 
 	result := make(map[common.Address][]hexutil.Bytes, len(requests))
 	for addr, keys := range requests {
@@ -253,11 +267,11 @@ func (api *APIImpl) GetStorageAt(ctx context.Context, address common.Address, in
 	if len(indexBytes) > 32 {
 		return common.Hash{}, &rpc.InvalidParamsError{Message: hexutil.ErrTooBigHexString.Error()}
 	}
-	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
+	reader, release, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
 		return common.Hash{}, err
 	}
-	defer tx.Rollback()
+	defer release()
 
 	exists, err := reader.HasAccount(address)
 	if !exists || err != nil {
@@ -274,11 +288,11 @@ func (api *APIImpl) GetStorageAt(ctx context.Context, address common.Address, in
 
 // Exist returns whether an account for a given address exists in the database.
 func (api *APIImpl) Exist(ctx context.Context, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (bool, error) {
-	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
+	reader, release, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
+	defer release()
 
 	return reader.HasAccount(address)
 }

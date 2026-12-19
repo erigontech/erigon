@@ -105,6 +105,16 @@ func (db *DB) beginBlockFilesRo() *blocksnapshots.View {
 	return db.blockFiles.View()
 }
 
+// CommitGeneration reports the commit generation of the underlying database,
+// or ok=false when it cannot see every commit.
+func (db *DB) CommitGeneration() (gen uint64, ok bool) {
+	g, ok := db.RwDB.(interface{ CommitGeneration() (uint64, bool) })
+	if !ok {
+		return 0, false
+	}
+	return g.CommitGeneration()
+}
+
 func (db *DB) InternalDB() kv.RwDB {
 	return db.RwDB
 }
