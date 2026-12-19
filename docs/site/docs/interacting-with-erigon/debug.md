@@ -549,7 +549,7 @@ With `--witness.cache.blocks`, `debug_subscribe("executionWitnesses")` pushes th
 
 ### debug\_intermediateRoots
 
-Returns the state root after each transaction of a canonical block. Every root includes the block's initial system calls (EIP-4788 and EIP-2935); withdrawals and requests processed after the last transaction are not included. The node needs commitment history, so start it with:
+Returns the state root after each transaction of a canonical block. Every root includes the block's initial system calls (EIP-4788 and EIP-2935); withdrawals and requests processed after the last transaction are not included. The node needs commitment history, so sync it with:
 
 ```bash
 --prune.include-commitment-history

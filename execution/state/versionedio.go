@@ -135,8 +135,6 @@ type ReadSet struct {
 func (s *ReadSet) entries() int {
 	n := len(s.accountValues) + len(s.balance) + len(s.nonce) + len(s.selfDestruct) +
 		len(s.createContract) + len(s.code) + len(s.codeHash) + len(s.codeSize)
-	// Slots, not addresses: one contract's slot map is what a reused set keeps,
-	// and a map never shrinks back.
 	for _, inner := range s.storage {
 		n += len(inner)
 	}

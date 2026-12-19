@@ -742,7 +742,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, err
 	}
 	if !commitmentHistoryEnabled {
-		return nil, fmt.Errorf("eth_getWitness requires commitment history: restart the node with --prune.experimental.include-commitment-history")
+		return nil, fmt.Errorf("eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history")
 	}
 
 	block, err := api.blockWithSenders(ctx, tx, hash, blockNr)
@@ -1113,14 +1113,13 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 	}
 
 	// Convergence re-runs the whole message, so the state is reset per iteration
-	// rather than rebuilt: Reset keeps the reader and the pooled maps behind it.
+	// rather than rebuilt: ResetCall keeps the reader and the read-set maps.
 	ts := state.NewPooled(reader)
 	defer state.ReleasePooled(ts)
 
 	// One convergence iteration: a non-nil result means the access list converged,
 	// otherwise the returned tracer seeds the next iteration.
 	step := func(prevTracer *logger.AccessListTracer) (*accessListResult, *logger.AccessListTracer, error) {
-		ts.Reset()
 		transactions.VersionedCallState(ts)
 
 		// The message needs the list; the next tracer is seeded from the maps.
@@ -1194,6 +1193,7 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 			return result, nil
 		}
 		prevTracer = tracer
+		ts.Reset()
 	}
 }
 

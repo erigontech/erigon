@@ -330,6 +330,8 @@ func (g dataAvailabilityForkGraph) ReplayState(common.Hash) (*state2.CachingBeac
 
 func (dataAvailabilityForkGraph) IsBlockInvalid(common.Hash) bool { return false }
 
+func (dataAvailabilityForkGraph) RangeRetainedBlocks(func(common.Hash, *cltypes.BeaconBlock)) {}
+
 func (g dataAvailabilityForkGraph) GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool) {
 	return g.block, g.block != nil
 }
@@ -3497,11 +3499,11 @@ func TestValidatePayloadWithELDoesNotRelockForkChoiceMu(t *testing.T) {
 
 			blockRoot := common.HexToHash("0x1234")
 			executionBlockHash := common.HexToHash("0xabcd")
-			invalidatedHeader := common.Hash{}
+			invalidatedRoots := map[common.Hash]bool{}
 			f := &ForkChoiceStore{
 				beaconCfg:                cfg,
 				engine:                   engine,
-				forkGraph:                payloadVoteForkGraph{invalidatedHeader: &invalidatedHeader},
+				forkGraph:                payloadVoteForkGraph{invalidatedRoots: invalidatedRoots},
 				verifiedExecutionPayload: verifiedExecutionPayload,
 				executionPayloadStatus:   executionPayloadStatus,
 				payloadStatusByRoot:      payloadStatusByRoot,
@@ -3543,7 +3545,7 @@ func TestValidatePayloadWithELDoesNotRelockForkChoiceMu(t *testing.T) {
 			}
 			require.Equal(t, tt.wantVerify, f.IsPayloadVerified(blockRoot))
 			if tt.status == execution_client.PayloadStatusInvalidated {
-				require.Equal(t, common.Hash{}, invalidatedHeader)
+				require.Empty(t, invalidatedRoots)
 			}
 		})
 	}

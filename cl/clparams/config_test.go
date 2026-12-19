@@ -105,6 +105,31 @@ func TestCustomConfigReadsMaxPayloadSize(t *testing.T) {
 	require.Equal(t, uint64(20_971_520), networkCfg.GossipMaxSize)
 }
 
+func TestCustomConfigBlankGloasEpochIsUnscheduled(t *testing.T) {
+	const earlierForks = "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nFULU_FORK_EPOCH: 0\n"
+	for _, preset := range []string{"mainnet", "minimal"} {
+		for _, test := range []struct {
+			gloas string
+			want  uint64
+		}{
+			{gloas: "GLOAS_FORK_EPOCH:\n", want: math.MaxUint64},
+			{gloas: "GLOAS_FORK_EPOCH: null\n", want: math.MaxUint64},
+			{gloas: "GLOAS_FORK_EPOCH: 0\n", want: 0},
+			{gloas: "GLOAS_FORK_EPOCH: 7\n", want: 7},
+		} {
+			t.Run(preset+"/"+test.gloas, func(t *testing.T) {
+				configPath := filepath.Join(t.TempDir(), "config.yaml")
+				config := "PRESET_BASE: " + preset + "\n" + earlierForks + test.gloas
+				require.NoError(t, os.WriteFile(configPath, []byte(config), 0o644))
+
+				beaconCfg, _, err := CustomConfig(configPath)
+				require.NoError(t, err)
+				require.Equal(t, test.want, beaconCfg.GloasForkEpoch)
+			})
+		}
+	}
+}
+
 func TestBlockRequestWindowFallsBackToSpecFormula(t *testing.T) {
 	cfg := BeaconChainConfig{MinValidatorWithdrawabilityDelay: 256, ChurnLimitQuotient: 65_536}
 	require.Equal(t, uint64(33_024), cfg.MinEpochsForBlockRequests())
@@ -554,8 +579,8 @@ func TestForkSchemaMatchesSlot(t *testing.T) {
 	}
 }
 
-// Mainnet keeps Gloas at FAR_FUTURE_EPOCH, so no slot maps to it and every
-// Gloas-schema object is inconsistent whatever slot it claims.
+// With Gloas at FAR_FUTURE_EPOCH no slot maps to it, so every Gloas-schema
+// object is inconsistent whatever slot it claims.
 func TestForkSchemaMatchesSlotFarFutureGloas(t *testing.T) {
 	cfg := MainnetBeaconConfig
 	cfg.InitializeForkSchedule()
