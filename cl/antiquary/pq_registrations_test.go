@@ -17,6 +17,7 @@
 package antiquary
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"runtime"
@@ -499,9 +500,16 @@ func TestAntiquaryWritesPQRegistrationsDiffAfterFreshRestart(t *testing.T) {
 	fixture.PreState, fixture.PostState = genesis, live
 	env := newGloasAntiquaryEnv(t, fixture)
 	require.NoError(t, env.newAntiquary(nil).IncrementBeaconState(context.Background(), changeSlot))
-	const marker = uint64(1)
+	// A replay from genesis rewrites the slot data at the marker slot; the restart read does not use this field.
+	const markerSlot, markerDepositIndex = uint64(1), uint64(1 << 40)
 	require.NoError(t, env.db.Update(context.Background(), func(tx kv.RwTx) error {
-		require.NoError(t, tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(marker)))
+		sd, err := state_accessors.ReadSlotData(state_accessors.GetValFnTxAndSnapshot(tx, nil), markerSlot)
+		require.NoError(t, err)
+		require.NotNil(t, sd)
+		sd.Eth1DepositIndex = markerDepositIndex
+		var buf bytes.Buffer
+		require.NoError(t, sd.Serialize(&buf))
+		require.NoError(t, tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(markerSlot), buf.Bytes()))
 		return state_accessors.SetStateProcessingProgress(tx, restartSlot+10*clparams.SlotsPerDump)
 	}))
 
@@ -510,7 +518,12 @@ func TestAntiquaryWritesPQRegistrationsDiffAfterFreshRestart(t *testing.T) {
 		return state_accessors.ReadValidatorsTable(tx, restarted.validatorsTable)
 	}))
 	require.NoError(t, restarted.IncrementBeaconState(context.Background(), changeSlot+1))
-	require.NotContains(t, tableSlots(t, env.db, kv.SlotData), marker, "the antiquary replayed from genesis instead of resuming")
+	require.NoError(t, env.db.View(context.Background(), func(tx kv.Tx) error {
+		sd, err := state_accessors.ReadSlotData(state_accessors.GetValFnTxAndSnapshot(tx, nil), markerSlot)
+		require.NoError(t, err)
+		require.Equal(t, markerDepositIndex, sd.Eth1DepositIndex, "the antiquary replayed from genesis instead of resuming")
+		return nil
+	}))
 
 	require.NoError(t, env.db.View(context.Background(), func(tx kv.Tx) error {
 		row, err := tx.GetOne(kv.PQRegistrations, base_encoding.Encode64ToBytes4(changeSlot))

@@ -215,7 +215,7 @@ func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.E
 		return checkPQRegistrationsWord(cfg, fileName, slot, word)
 	}
 	if len(word) == 0 {
-		if dense {
+		if dense || (table == snaptype.RandaoMixes.Enum() && slot%cfg.SlotsPerEpoch == 0 && slot >= cfg.RoundSlotToEpoch(cfg.GenesisSlot)) {
 			return fmt.Errorf("state table %s slot %d: expected %d bytes, got 0", table.String(), slot, wordLength)
 		}
 		return nil
@@ -229,7 +229,7 @@ func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.E
 	case snaptype.EpochData.Enum():
 		version := cfg.GetCurrentStateVersion(slot / cfg.SlotsPerEpoch)
 		err := state_accessors.ValidateEpochDataWord(word, version, cfg)
-		if err != nil && caplinPreUpgradeEpochBoundary(cfg, slot) {
+		if err != nil && state_accessors.IsPreUpgradeEpochBoundary(cfg, slot) {
 			err = state_accessors.ValidateEpochDataWord(word, clparams.ElectraVersion, cfg)
 		}
 		if err != nil {
@@ -242,13 +242,6 @@ func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.E
 		}
 		return nil
 	}
-}
-
-// caplinPreUpgradeEpochBoundary reports whether slot is the exact positive Fulu fork slot.
-// ProcessSlots runs SetSlot, and with it the antiquary's epoch-boundary hook, before
-// UpgradeToFulu, so the hook serializes the pre-Fulu frame at this slot.
-func caplinPreUpgradeEpochBoundary(cfg *clparams.BeaconChainConfig, slot uint64) bool {
-	return cfg.FuluForkEpoch != 0 && slot%cfg.SlotsPerEpoch == 0 && slot/cfg.SlotsPerEpoch == cfg.FuluForkEpoch
 }
 
 type caplinStateRootSegmentResult struct {

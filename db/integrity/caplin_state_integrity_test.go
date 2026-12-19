@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -446,6 +447,69 @@ func TestCheckCaplinStateRejectsMissingPtcWindowEpochAfterGloas(t *testing.T) {
 
 	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
 	require.EqualError(t, err, "CaplinState: table PtcWindowEpoch is missing; expected it to end at slot 8 after Gloas slot 4")
+}
+
+func TestCheckCaplinStateRandaoMixesEpochStartRows(t *testing.T) {
+	for _, slotsPerEpoch := range []uint64{8, 16} {
+		cfg := clparams.MainnetBeaconConfig
+		cfg.SlotsPerEpoch = slotsPerEpoch
+		to := 2 * slotsPerEpoch
+		checkWith := func(t *testing.T, cfg *clparams.BeaconChainConfig, mixes [][]byte) error {
+			t.Helper()
+			dirs := datadir.New(t.TempDir())
+			writeRootSeg(t, dirs, kv.BlockRoot, 0, to, stateWords(int(to), length.Hash))
+			writeRootSeg(t, dirs, kv.RandaoMixes, 0, to, mixes)
+			snapshots := openCaplinStateSnapshotsWithNames(t, dirs, cfg, []string{kv.BlockRoot, kv.RandaoMixes}, true)
+			return CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, cfg, nil, nil, true, log.New())
+		}
+		check := func(t *testing.T, mixes [][]byte) error {
+			t.Helper()
+			return checkWith(t, &cfg, mixes)
+		}
+		sparse := func() [][]byte {
+			mixes := make([][]byte, to)
+			for slot := uint64(0); slot < to; slot += slotsPerEpoch {
+				mixes[slot] = make([]byte, length.Hash)
+			}
+			return mixes
+		}
+
+		t.Run("empty words at other slots pass", func(t *testing.T) {
+			require.NoError(t, check(t, sparse()))
+		})
+
+		t.Run("empty epoch start word is reported", func(t *testing.T) {
+			mixes := sparse()
+			mixes[slotsPerEpoch] = nil
+			err := check(t, mixes)
+			require.ErrorContains(t, err, kv.RandaoMixes)
+			require.ErrorContains(t, err, fmt.Sprintf("slot %d", slotsPerEpoch))
+		})
+
+		t.Run("empty epoch start words before the genesis epoch pass", func(t *testing.T) {
+			genesisCfg := cfg
+			genesisCfg.GenesisSlot = slotsPerEpoch
+			mixes := sparse()
+			mixes[0] = nil
+			require.NoError(t, checkWith(t, &genesisCfg, mixes))
+
+			mixes = sparse()
+			mixes[slotsPerEpoch] = nil
+			err := checkWith(t, &genesisCfg, mixes)
+			require.ErrorContains(t, err, kv.RandaoMixes)
+			require.ErrorContains(t, err, fmt.Sprintf("slot %d", slotsPerEpoch))
+		})
+
+		t.Run("genesis slot inside an epoch requires that epoch's word", func(t *testing.T) {
+			genesisCfg := cfg
+			genesisCfg.GenesisSlot = slotsPerEpoch + 1
+			mixes := sparse()
+			mixes[slotsPerEpoch] = nil
+			err := checkWith(t, &genesisCfg, mixes)
+			require.ErrorContains(t, err, kv.RandaoMixes)
+			require.ErrorContains(t, err, fmt.Sprintf("slot %d", slotsPerEpoch))
+		})
+	}
 }
 
 func TestCheckCaplinStateRejectsMissingRequiredTable(t *testing.T) {
