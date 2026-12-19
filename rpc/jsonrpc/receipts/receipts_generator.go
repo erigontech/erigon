@@ -394,6 +394,7 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 		evm = protocol.CreateEVM(cfg, protocol.GetHashFn(genEnv.header, genEnv.getHeader), g.engine, accounts.NilAddress, genEnv.ts, genEnv.header, vm.Config{})
 		ctx, cancel := context.WithTimeout(ctx, g.evmTimeout)
 		defer cancel()
+		defer context.AfterFunc(ctx, evm.Cancel)()
 
 		// re-run previous txs of the block, each on its own state over the shared store
 		for txnIndex := range index {
@@ -408,14 +409,13 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 			currTxn := postState.Txns[txnIndex]
 
 			cur := state.AcquireExec(reader, bs, blockNum, txnIndex)
-			_, err := applyCancellable(ctx, evm, func() (*types.Receipt, error) {
-				return protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, cur, genEnv.header, currTxn, genEnv.gasUsed, vm.Config{}, evm)
-			})
+			_, err := protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, cur, genEnv.header, currTxn, genEnv.gasUsed, vm.Config{}, evm)
 			if err != nil {
 				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("ReceiptGen.GetReceipts: bn=%d, txnIdx=%d, %w", blockNum, txnIndex, err)
 			}
-			if evm.Cancelled() {
+			// EVM.Reset clears a cancellation that fired before it, so check the context too
+			if evm.Cancelled() || ctx.Err() != nil {
 				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("execution aborted (timeout = %v)", g.evmTimeout)
 			}
