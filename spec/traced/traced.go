@@ -896,7 +896,7 @@ var FilesetBoundedBySources = Translation{
 	},
 }
 
-// FilesetComplete is the recorded translation of 5 rules into
+// FilesetComplete is the recorded translation of 4 rules into
 // db/snapshotsync/fileset/completeness.go, Complete.
 //
 // Rules carried:
@@ -904,7 +904,6 @@ var FilesetBoundedBySources = Translation{
 //   - Coordinates.Declared, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.Held, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.complete, in spec/lean/Storage/Coordinates.lean
-//   - Coordinates.visible, in spec/lean/Storage/Coordinates.lean
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.Complete].
 //
@@ -919,7 +918,6 @@ var FilesetComplete = Translation{
 		Coordinates_Declared,
 		Coordinates_Held,
 		Coordinates_complete,
-		Coordinates_visible,
 	},
 }
 
@@ -943,6 +941,25 @@ var FilesetCoverageEnd = Translation{
 		Coordinates_coverageEnd,
 		Coordinates_coverageEndFrom,
 		Coordinates_tiles,
+	},
+}
+
+// FilesetIncompleteSpans is the recorded translation of one rule into
+// db/snapshotsync/fileset/completeness.go, IncompleteSpans.
+//
+// Rules carried:
+//   - Coordinates.visible, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.IncompleteSpans].
+//
+// Code hash b571a3dbf7e35402; a test runs it.
+var FilesetIncompleteSpans = Translation{
+	File:     "db/snapshotsync/fileset/completeness.go",
+	Decl:     "IncompleteSpans",
+	Hash:     "b571a3dbf7e35402",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_visible,
 	},
 }
 
@@ -1015,29 +1032,6 @@ var FilesetStaggered = Translation{
 	},
 }
 
-// FilesetStaggeredAgainst is the recorded translation of 3 rules into
-// db/snapshotsync/fileset/completeness.go, StaggeredAgainst.
-//
-// Rules carried:
-//   - Coordinates.a_staggered_pair_is_not_comparable, in spec/lean/Storage/Coordinates.lean
-//   - Coordinates.comparable, in spec/lean/Storage/Coordinates.lean
-//   - Coordinates.containedIn, in spec/lean/Storage/Coordinates.lean
-//
-// The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.StaggeredAgainst].
-//
-// Code hash 3e6b4118119d4453; a test runs it.
-var FilesetStaggeredAgainst = Translation{
-	File:     "db/snapshotsync/fileset/completeness.go",
-	Decl:     "StaggeredAgainst",
-	Hash:     "3e6b4118119d4453",
-	Evidence: "exercised",
-	Rules: []Rule{
-		Coordinates_a_staggered_pair_is_not_comparable,
-		Coordinates_comparable,
-		Coordinates_containedIn,
-	},
-}
-
 // FilesetStaleNonMaximalHeld is the recorded translation of 4 rules into
 // db/snapshotsync/fileset/completeness.go, StaleNonMaximalHeld.
 //
@@ -1086,14 +1080,10 @@ var FilesetTiles = Translation{
 	},
 }
 
-// FilesetVisibleSpans is the recorded translation of 5 rules into
+// FilesetVisibleSpans is the recorded translation of one rule into
 // db/snapshotsync/fileset/completeness.go, VisibleSpans.
 //
 // Rules carried:
-//   - Coordinates.Constituent, in spec/lean/Storage/Coordinates.lean
-//   - Coordinates.Declared, in spec/lean/Storage/Coordinates.lean
-//   - Coordinates.Held, in spec/lean/Storage/Coordinates.lean
-//   - Coordinates.complete, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.visible, in spec/lean/Storage/Coordinates.lean
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.VisibleSpans].
@@ -1105,10 +1095,6 @@ var FilesetVisibleSpans = Translation{
 	Hash:     "ae3aa3b448abd000",
 	Evidence: "exercised",
 	Rules: []Rule{
-		Coordinates_Constituent,
-		Coordinates_Declared,
-		Coordinates_Held,
-		Coordinates_complete,
 		Coordinates_visible,
 	},
 }
@@ -1675,7 +1661,7 @@ var StateCalcVisibleFiles = Translation{
 	},
 }
 
-// StateCheckForVisibility is the recorded translation of 5 rules into
+// StateCheckForVisibility is the recorded translation of 4 rules into
 // db/state/dirty_files.go, checkForVisibility.
 //
 // Rules carried:
@@ -1683,7 +1669,6 @@ var StateCalcVisibleFiles = Translation{
 //   - Coordinates.Declared, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.Held, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.complete, in spec/lean/Storage/Coordinates.lean
-//   - Coordinates.visible, in spec/lean/Storage/Coordinates.lean
 //
 // Code hash b660c6db3587cc13; a test runs it.
 var StateCheckForVisibility = Translation{
@@ -1696,7 +1681,6 @@ var StateCheckForVisibility = Translation{
 		Coordinates_Declared,
 		Coordinates_Held,
 		Coordinates_complete,
-		Coordinates_visible,
 	},
 }
 
@@ -1721,6 +1705,29 @@ var StateGapReport = Translation{
 	},
 }
 
+// StateMissingConstituents is the recorded translation of 4 rules into
+// db/state/dirty_files.go, missingConstituents.
+//
+// Rules carried:
+//   - Coordinates.Constituent, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.Declared, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.Held, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.complete, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 653d19c807c3161b; a test runs it.
+var StateMissingConstituents = Translation{
+	File:     "db/state/dirty_files.go",
+	Decl:     "missingConstituents",
+	Hash:     "653d19c807c3161b",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_Constituent,
+		Coordinates_Declared,
+		Coordinates_Held,
+		Coordinates_complete,
+	},
+}
+
 // StateVisibilityRefusal is the recorded translation of 6 rules into
 // db/state/dirty_files.go, visibilityRefusal.
 //
@@ -1732,11 +1739,11 @@ var StateGapReport = Translation{
 //   - Coordinates.an_incomplete_span_is_not_an_absent_one, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.exited, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 1d969ea5d891314b; a test runs it.
+// Code hash a2bad164341ce778; a test runs it.
 var StateVisibilityRefusal = Translation{
 	File:     "db/state/dirty_files.go",
 	Decl:     "visibilityRefusal",
-	Hash:     "1d969ea5d891314b",
+	Hash:     "a2bad164341ce778",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Availability_a_contiguous_listing_names_no_gap,

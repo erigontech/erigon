@@ -59,11 +59,14 @@ var _ = traced.Coordinates_visible
 // Coordinates.boundedBySources
 var _ = BoundedBySources
 
-// Coordinates.Constituent, Coordinates.Declared, Coordinates.Held, Coordinates.complete, Coordinates.visible
+// Coordinates.Constituent, Coordinates.Declared, Coordinates.Held, Coordinates.complete
 var _ = Complete
 
 // Coordinates.coverageEnd, Coordinates.coverageEndFrom, Coordinates.tiles
 var _ = CoverageEnd
+
+// Coordinates.visible
+var _ = IncompleteSpans
 
 // Coordinates.a_lagging_set_is_complete_against_its_own_frontier, Coordinates.covers, Coordinates.lagsBehind
 var _ = LagsBehind
@@ -73,9 +76,6 @@ var _ = Range.Contains
 
 // Coordinates.a_staggered_pair_is_not_comparable, Coordinates.comparable, Coordinates.containedIn
 var _ = Staggered
-
-// Coordinates.a_staggered_pair_is_not_comparable, Coordinates.comparable, Coordinates.containedIn
-var _ = StaggeredAgainst
 
 // Coordinates.a_partial_overlap_is_neither_past_tip_nor_a_proper_subset, Coordinates.no_span_is_a_proper_subset_of_itself, Coordinates.pastTip, Coordinates.properSubsetOf
 var _ = StaleNonMaximal
@@ -89,7 +89,7 @@ var _ = StalePastTip
 // Coordinates.coverageEnd, Coordinates.coverageEndFrom, Coordinates.tiles
 var _ = Tiles
 
-// Coordinates.Constituent, Coordinates.Declared, Coordinates.Held, Coordinates.complete, Coordinates.visible
+// Coordinates.visible
 var _ = VisibleSpans
 
 // Coordinates.a_staggered_pair_is_not_comparable, Coordinates.comparable, Coordinates.containedIn

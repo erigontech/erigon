@@ -471,8 +471,7 @@
       "Coordinates.Constituent",
       "Coordinates.Declared",
       "Coordinates.Held",
-      "Coordinates.complete",
-      "Coordinates.visible"
+      "Coordinates.complete"
     ],
     "hash": "f11f2c7485a91b8e",
     "evidence": "exercised",
@@ -494,6 +493,15 @@
       "Coordinates.coverageEnd",
       "Coordinates.coverageEndFrom"
     ]
+  },
+  {
+    "file": "db/snapshotsync/fileset/completeness.go",
+    "decl": "IncompleteSpans",
+    "rules": [
+      "Coordinates.visible"
+    ],
+    "hash": "b571a3dbf7e35402",
+    "evidence": "exercised"
   },
   {
     "file": "db/snapshotsync/fileset/completeness.go",
@@ -541,17 +549,6 @@
   },
   {
     "file": "db/snapshotsync/fileset/completeness.go",
-    "decl": "StaggeredAgainst",
-    "rules": [
-      "Coordinates.a_staggered_pair_is_not_comparable",
-      "Coordinates.comparable",
-      "Coordinates.containedIn"
-    ],
-    "hash": "3e6b4118119d4453",
-    "evidence": "exercised"
-  },
-  {
-    "file": "db/snapshotsync/fileset/completeness.go",
     "decl": "StaleNonMaximalHeld",
     "rules": [
       "Coordinates.Offered",
@@ -585,10 +582,6 @@
     "file": "db/snapshotsync/fileset/completeness.go",
     "decl": "VisibleSpans",
     "rules": [
-      "Coordinates.Constituent",
-      "Coordinates.Declared",
-      "Coordinates.Held",
-      "Coordinates.complete",
       "Coordinates.visible"
     ],
     "hash": "ae3aa3b448abd000",
@@ -916,8 +909,7 @@
       "Coordinates.Constituent",
       "Coordinates.Declared",
       "Coordinates.Held",
-      "Coordinates.complete",
-      "Coordinates.visible"
+      "Coordinates.complete"
     ],
     "hash": "b660c6db3587cc13",
     "evidence": "exercised",
@@ -939,6 +931,18 @@
   },
   {
     "file": "db/state/dirty_files.go",
+    "decl": "missingConstituents",
+    "rules": [
+      "Coordinates.Constituent",
+      "Coordinates.Declared",
+      "Coordinates.Held",
+      "Coordinates.complete"
+    ],
+    "hash": "653d19c807c3161b",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/dirty_files.go",
     "decl": "visibilityRefusal",
     "rules": [
       "Availability.a_contiguous_listing_names_no_gap",
@@ -948,7 +952,7 @@
       "Coordinates.an_incomplete_span_is_not_an_absent_one",
       "Coordinates.exited"
     ],
-    "hash": "1d969ea5d891314b",
+    "hash": "a2bad164341ce778",
     "evidence": "exercised",
     "tags": [
       "Coordinates.a_range_exits_type_complete",

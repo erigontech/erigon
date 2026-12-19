@@ -91,7 +91,6 @@ var _ = traced.Coordinates_tail
 var _ = traced.Coordinates_the_frontier_test_does_not_look_at_where_a_span_begins
 var _ = traced.Coordinates_the_handover_is_total_and_disjoint
 var _ = traced.Coordinates_tiles
-var _ = traced.Coordinates_visible
 var _ = traced.Lookup_Near
 var _ = traced.Lookup_Teardown
 var _ = traced.Lookup_a_disposition_never_answers_absent
@@ -192,7 +191,7 @@ var _ = admittedAbove
 // Coordinates.an_in_flight_range_does_not_lower_coverage, Coordinates.retrieved
 var _ = calcVisibleFiles
 
-// Coordinates.Constituent, Coordinates.Declared, Coordinates.Held, Coordinates.complete, Coordinates.visible
+// Coordinates.Constituent, Coordinates.Declared, Coordinates.Held, Coordinates.complete
 var _ = checkForVisibility
 
 // Coordinates.coverageEnd, Coordinates.coverageEndFrom, Coordinates.tiles
@@ -209,6 +208,9 @@ var _ = gapReport
 
 // Coordinates.lastFullyCovered
 var _ = lastFullyCoveredStep
+
+// Coordinates.Constituent, Coordinates.Declared, Coordinates.Held, Coordinates.complete
+var _ = missingConstituents
 
 // Availability.a_contiguous_listing_names_no_gap, Availability.a_gap_is_named_by_the_absent_range, Availability.gapAfter, Coordinates.a_range_exits_type_complete, Coordinates.an_incomplete_span_is_not_an_absent_one, Coordinates.exited
 var _ = visibilityRefusal

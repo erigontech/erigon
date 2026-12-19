@@ -1337,17 +1337,62 @@ func visibilityRefusal(item *FilesItem, l statecfg.Accessors, checker func(start
 	switch {
 	case item.canDelete.Load():
 		return "scheduled for deletion"
-	case item.decompressor == nil:
-		return "data file not opened"
-	case l.Has(statecfg.AccessorBTree) && item.bindex == nil:
-		return "btindex not opened"
-	case l.Has(statecfg.AccessorHashMap) && item.index == nil && item.vAccessor == nil:
-		return "recsplit index not opened"
-	case l.Has(statecfg.AccessorExistence) && item.existence == nil:
-		return "existence filter not opened"
+	case !fileset.Complete(taggedFor(item, l)):
+		return constituentRefusals[firstMissing(missingConstituents(item, l))]
 	case checker != nil && !checker(item.startTxNum, item.endTxNum):
 		return "a dependent entity's file is gone"
 	default:
 		return ""
 	}
+}
+
+// taggedFor is the file in the completeness model's terms, which is what lets
+// one predicate decide visibility here and in the proof.
+func taggedFor(item *FilesItem, l statecfg.Accessors) fileset.Tagged {
+	return fileset.Tagged{
+		Range:   fileset.Range{From: item.startTxNum, To: item.endTxNum},
+		Missing: missingConstituents(item, l),
+	}
+}
+
+// missingConstituents maps the schema's accessors and the file's open handles
+// onto the constituents the model names, so the two vocabularies meet in one
+// place.
+func missingConstituents(item *FilesItem, l statecfg.Accessors) fileset.Constituents {
+	declared, held := fileset.ConstituentData, fileset.Constituents(0)
+	if item.decompressor != nil {
+		held |= fileset.ConstituentData
+	}
+	for _, c := range []struct {
+		accessor statecfg.Accessors
+		bit      fileset.Constituents
+		open     bool
+	}{
+		{statecfg.AccessorBTree, fileset.ConstituentBTree, item.bindex != nil},
+		{statecfg.AccessorHashMap, fileset.ConstituentHashMap, item.index != nil || item.vAccessor != nil},
+		{statecfg.AccessorExistence, fileset.ConstituentExistence, item.existence != nil},
+	} {
+		if !l.Has(c.accessor) {
+			continue
+		}
+		declared |= c.bit
+		if c.open {
+			held |= c.bit
+		}
+	}
+	return fileset.MissingOf(declared, held)
+}
+
+// constituentRefusals names each constituent as a reader meets its absence.
+var constituentRefusals = map[fileset.Constituents]string{
+	fileset.ConstituentData:      "data file not opened",
+	fileset.ConstituentBTree:     "btindex not opened",
+	fileset.ConstituentHashMap:   "recsplit index not opened",
+	fileset.ConstituentExistence: "existence filter not opened",
+}
+
+// firstMissing is the lowest constituent absent, which keeps one refusal per
+// file and reports the data file ahead of the accessors built over it.
+func firstMissing(missing fileset.Constituents) fileset.Constituents {
+	return missing & -missing
 }
