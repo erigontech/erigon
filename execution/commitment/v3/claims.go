@@ -130,17 +130,9 @@ func CheckClaims(parentKey, parentValue []byte, parentLayer string, read Layered
 		return nil
 	}
 
-	if selfExt := record.SelfExt(); len(selfExt) != 0 {
-		if err := claim(bits.TrailingZeros16(l.child), decodeExtensionInto(selfExt, nil)); err != nil {
-			return nil, err
-		}
-		return broken, nil
-	}
-	childPath := make([]byte, 0, 64)
 	for m := l.tree(); m != 0; m &= m - 1 {
 		nib := bits.TrailingZeros16(m)
-		childPath = append(append(append(childPath[:0], parentPath...), byte(nib)), decodeExtensionInto(record.extAt(l, nib), nil)...)
-		if err := claim(nib, childPath); err != nil {
+		if err := claim(nib, childRecordPath(record, l, parentPath, nib)); err != nil {
 			return nil, err
 		}
 	}
