@@ -245,6 +245,65 @@ func TestLargeInnerOutputsReuseOneBuffer(t *testing.T) {
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(3*size))
 }
 
+// A large nested output handed to the caller stays intact while the caller reads it, does not
+// leak into the next frame's fresh memory, and is not handed over when a tracer may keep it.
+func TestCRLentOutputCopyThenCall(t *testing.T) {
+	const size, marker = 300 << 10, uint64(0xc0ffee)
+	offsets := []int{0, 128 << 10, size - 32}
+	a := program.New()
+	for _, off := range offsets {
+		a.Push(marker).Push(off).Op(vm.MSTORE)
+	}
+	a.Return(0, size)
+	b := program.New().Push(offsets[0]).Op(vm.MLOAD)
+	for _, off := range offsets[1:] {
+		b.Push(off).Op(vm.MLOAD).Op(vm.OR)
+	}
+	b.Push0().Op(vm.MSTORE).Return(0, 32)
+	addrA := accounts.InternAddress(common.HexToAddress("0xa1"))
+	addrB := accounts.InternAddress(common.HexToAddress("0xb1"))
+	c := program.New().StaticCall(nil, addrA.Value(), 0, 0, 0, 0).Op(vm.POP).
+		Push(32).Push(offsets[1]).Push(32).Op(vm.RETURNDATACOPY).
+		StaticCall(nil, addrB.Value(), 0, 0, 0, 32).Op(vm.POP).
+		Return(0, 64)
+	markerWord := uint256.NewInt(marker).Bytes32()
+	want := append(make([]byte, 32), markerWord[:]...)
+
+	var kept []byte
+	keepOutput := &tracing.Hooks{OnExit: func(_ int, output []byte, _ uint64, _ error, _ bool) {
+		if len(output) == size {
+			kept = output
+		}
+	}}
+	for _, tc := range []struct {
+		name  string
+		hooks *tracing.Hooks
+	}{
+		{"no tracer", nil},
+		{"exit hook keeps output", keepOutput},
+		{"struct logger", logger.NewStructLogger(&logger.LogConfig{}).Hooks()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statedb := state.New(state.NewNoopReader())
+			defer statedb.Close()
+			caller := accounts.InternAddress(common.HexToAddress("0xc1"))
+			for addr, code := range map[accounts.Address][]byte{addrA: a.Bytes(), addrB: b.Bytes(), caller: c.Bytes()} {
+				require.NoError(t, statedb.SetCode(addr, code, tracing.CodeChangeUnspecified))
+			}
+			kept = nil
+			out, _, err := Call(caller, nil, &Config{State: statedb, EVMConfig: vm.Config{Tracer: tc.hooks}})
+			require.NoError(t, err)
+			require.Equal(t, want, out)
+			if tc.hooks == keepOutput {
+				require.Len(t, kept, size)
+				for _, off := range offsets {
+					require.Equal(t, markerWord[:], kept[off:off+32], "kept output at %d", off)
+				}
+			}
+		})
+	}
+}
+
 // A system call runs without Prepare and keeps its output, as the EIP-7002 requests do.
 func TestCallWithoutPrepareGetsItsOwnOutput(t *testing.T) {
 	t.Parallel()
