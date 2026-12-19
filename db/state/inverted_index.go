@@ -1373,8 +1373,8 @@ func (iit *InvertedIndexRoTx) stepsRangeInDB(tx kv.Tx) (from, to float64) {
 // HasTxNumsInDB reports whether the DB holds index records for any txNum in
 // [fromTxNum, toTxNum). It seeks the txNum-ordered keys table, so the cost does
 // not grow with the number of keys the index holds.
-func (iit *InvertedIndexRoTx) HasTxNumsInDB(fromTxNum, toTxNum uint64, tx kv.Tx) (bool, error) {
-	c, err := tx.CursorDupSort(iit.ii.KeysTable)
+func (ii *InvertedIndex) HasTxNumsInDB(fromTxNum, toTxNum uint64, tx kv.Tx) (bool, error) {
+	c, err := tx.CursorDupSort(ii.KeysTable)
 	if err != nil {
 		return false, err
 	}
@@ -1386,6 +1386,18 @@ func (iit *InvertedIndexRoTx) HasTxNumsInDB(fromTxNum, toTxNum uint64, tx kv.Tx)
 		return false, err
 	}
 	return binary.BigEndian.Uint64(k) < toTxNum, nil
+}
+
+// Reads ignore DB rows before files.EndTxNum(), see getLatestFromDb.
+func (ii *InvertedIndex) hasRowsNotInVisibleFiles(ctx context.Context, db kv.RoDB, visibleFilesEnd, buildFrom uint64) (has bool, err error) {
+	err = db.View(ctx, func(tx kv.Tx) (err error) {
+		has, err = ii.HasTxNumsInDB(visibleFilesEnd, buildFrom, tx)
+		return err
+	})
+	if has {
+		ii.logger.Warn("[snapshots] file not built: DB has older rows that are not in visible files", "name", ii.FilenameBase, "visibleFilesEnd", visibleFilesEnd, "buildFrom", buildFrom)
+	}
+	return has, err
 }
 
 func (ii *InvertedIndex) minTxNumInDB(tx kv.Tx) (uint64, error) {
