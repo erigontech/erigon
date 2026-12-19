@@ -2266,6 +2266,16 @@ func (ts *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 			}
 			continue
 		}
+		// A field this tx left non-empty decides the verdict without reading the pre-tx account.
+		if w, ok := writes.GetNonce(addr); ok && w.Val != 0 {
+			continue
+		}
+		if w, ok := writes.GetBalance(addr); ok && !w.Val.IsZero() {
+			continue
+		}
+		if w, ok := writes.GetCodeHash(addr); ok && !w.Val.IsEmpty() {
+			continue
+		}
 		view := NewVersionedAccountView(addr, ts.txIndex, ts.blockState.VersionMap, ts.stateReader)
 		if err := view.Err(); err != nil {
 			// A failed base read zeroes the composed fields, which would read as
