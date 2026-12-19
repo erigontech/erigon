@@ -966,6 +966,9 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 			}
 		}
 	}
+	if b.forkchoiceStore.BlockAttesterSlashingsOversized(msg.Block) {
+		return forkchoice.ErrAttesterSlashingOversized
+	}
 	if msg.Block.ProposerIndex != validationContext.expectedProposer {
 		return fmt.Errorf("block proposer index %d does not match expected proposer %d", msg.Block.ProposerIndex, validationContext.expectedProposer)
 	}
