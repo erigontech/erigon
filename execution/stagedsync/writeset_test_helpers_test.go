@@ -28,11 +28,11 @@ func selfDestructBurnWrites(t *testing.T, addr accounts.Address, balance uint256
 	return finalizedWrites(t, ts, &chain.Rules{})
 }
 
-// countViewPath counts the writes a read-only WriteSetView yields for the given
+// countViewPath counts the writes a view yields for the given
 // path. The view exposes no AddressPath/CodeSizePath accessor, so those paths
 // are structurally absent (count 0) — the field-level exclusion the old
 // Normalize did explicitly.
-func countViewPath(v state.WriteSetView, path state.AccountPath) int {
+func countViewPath(v state.VersionMapWriteView, path state.AccountPath) int {
 	n := 0
 	switch path {
 	case state.BalancePath:
@@ -71,7 +71,7 @@ func countViewPath(v state.WriteSetView, path state.AccountPath) int {
 	return n
 }
 
-func viewStorageVal(v state.WriteSetView, addr accounts.Address, key accounts.StorageKey) (uint256.Int, bool) {
+func viewStorageVal(v state.VersionMapWriteView, addr accounts.Address, key accounts.StorageKey) (uint256.Int, bool) {
 	for a, inner := range v.Storages() {
 		if a != addr {
 			continue
@@ -83,7 +83,7 @@ func viewStorageVal(v state.WriteSetView, addr accounts.Address, key accounts.St
 	return uint256.Int{}, false
 }
 
-func viewCodeVal(v state.WriteSetView, addr accounts.Address) (accounts.Code, bool) {
+func viewCodeVal(v state.VersionMapWriteView, addr accounts.Address) (accounts.Code, bool) {
 	for a, w := range v.Codes() {
 		if a == addr {
 			return w.Val, true
@@ -92,7 +92,7 @@ func viewCodeVal(v state.WriteSetView, addr accounts.Address) (accounts.Code, bo
 	return accounts.Code{}, false
 }
 
-func viewCodeHashVal(v state.WriteSetView, addr accounts.Address) (accounts.CodeHash, bool) {
+func viewCodeHashVal(v state.VersionMapWriteView, addr accounts.Address) (accounts.CodeHash, bool) {
 	for a, w := range v.CodeHashes() {
 		if a == addr {
 			return w.Val, true

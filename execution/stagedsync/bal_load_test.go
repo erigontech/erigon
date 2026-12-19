@@ -41,7 +41,7 @@ func balFoldUpdates(t *testing.T, blockBAL types.BlockAccessList, eip161Enabled,
 	const foldTxNum = 1 << 20 // above every BAL change index → GetAccount reads the block-end floor
 	vm := state.NewVersionMap(blockBAL)
 	require.NoError(t, vm.SeedEmptyRemovals(eip161Enabled, isAura, base))
-	return emitTouchedUpdates(t, vm, foldTxNum, base, bal.ToWriteSet(blockBAL, math.MaxUint32))
+	return emitTouchedUpdates(t, vm, foldTxNum, base, state.NewVersionMapWriteView(bal.ToWriteSet(blockBAL, math.MaxUint32), nil, 0))
 }
 
 func acctPlainKey(addr accounts.Address) string { v := addr.Value(); return string(v[:]) }
