@@ -229,10 +229,13 @@ func TestInboundCost(t *testing.T) {
 	}
 	sidecar, err := protocol.NewInboundSidecar(in)
 	require.NoError(t, err)
-	deferred := &protocol.ExecutionEntry{ProxyEntryHash: sidecar.ProxyEntryHash, ReturnData: output, Success: true}
+	deferred := &protocol.ExecutionEntry{
+		ProxyEntryHash: sidecar.ProxyEntryHash, DestinationRollupID: call.RollupID, ReturnData: output, Success: true,
+	}
 	mined := w.batch.Entries[3]
 	require.Equal(t, mined.ProxyEntryHash, deferred.ProxyEntryHash)
 	require.Equal(t, mined.ReturnData, deferred.ReturnData)
+	require.Equal(t, mined.DestinationRollupID, deferred.DestinationRollupID)
 	require.Empty(t, mined.L2ToL1Calls)
 	encSidecar, err := protocol.EncodeExecutionEntry(sidecar)
 	require.NoError(t, err)

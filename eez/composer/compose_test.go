@@ -312,7 +312,9 @@ func (f *crossFixture) deliveryCost(t *testing.T) uint64 {
 	require.NoError(t, err)
 	encSidecar, err := protocol.EncodeExecutionEntry(sidecar)
 	require.NoError(t, err)
-	encDeferred, err := protocol.EncodeExecutionEntry(&protocol.ExecutionEntry{ProxyEntryHash: sidecar.ProxyEntryHash, ReturnData: f.output, Success: true})
+	encDeferred, err := protocol.EncodeExecutionEntry(&protocol.ExecutionEntry{
+		ProxyEntryHash: sidecar.ProxyEntryHash, DestinationRollupID: f.call.RollupID, ReturnData: f.output, Success: true,
+	})
 	require.NoError(t, err)
 	return postBatchEntryGas + calldataGas(encSidecar) + calldataGas(encDeferred)
 }
@@ -1262,7 +1264,10 @@ func TestComposeTheWindow(t *testing.T) {
 		base += 2*calldataGas(enc) + calldataGas(fx.held[i].Raw)
 	}
 	sidecar := fx.deliveries[0].Sidecar
-	for _, e := range []*protocol.ExecutionEntry{sidecar, {ProxyEntryHash: sidecar.ProxyEntryHash, ReturnData: sidecar.ReturnData, Success: true}} {
+	for _, e := range []*protocol.ExecutionEntry{
+		sidecar,
+		{ProxyEntryHash: sidecar.ProxyEntryHash, DestinationRollupID: 1, ReturnData: sidecar.ReturnData, Success: true},
+	} {
 		enc, err := protocol.EncodeExecutionEntry(e)
 		require.NoError(t, err)
 		base += calldataGas(enc)
