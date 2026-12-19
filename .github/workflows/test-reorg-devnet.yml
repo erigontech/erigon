@@ -51,7 +51,7 @@ jobs:
         timeout-minutes: 20
         uses: docker/build-push-action@v6
         with: *erigon-image
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: false
