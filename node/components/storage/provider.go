@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -42,6 +43,7 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/downloader"
@@ -64,6 +66,7 @@ import (
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/components/storage/validation"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/spec/ruletrace"
 )
 
 // Provider holds the storage component runtime state.
@@ -250,6 +253,11 @@ type Provider struct {
 	pendingRegen *pendingRegenState
 
 	logger log.Logger
+
+	// spec reports which rules this component exercises. Held on the
+	// Provider rather than read from a context, because the contexts an
+	// unwind arrives on come from an admin RPC and carry none.
+	spec *ruletrace.Tracer
 }
 
 // storageRestartDeps holds the Initialize inputs SetChainConfig
@@ -385,6 +393,9 @@ func (p *Provider) Initialize(deps Deps) error {
 	config := deps.Config
 	logger := deps.Logger
 	p.logger = logger
+	// Named as the component framework names a provider, so the switch spells
+	// this component the same way whichever built it.
+	p.spec = ruletrace.ForComponent(reflect.TypeFor[Provider]().String(), dbg.SpecTraceComponents)
 
 	// Store direct references.
 	p.ChainDB = deps.ChainDB

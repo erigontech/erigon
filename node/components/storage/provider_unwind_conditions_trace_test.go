@@ -17,6 +17,8 @@
 package storage
 
 import (
+	"context"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -28,8 +30,7 @@ import (
 
 // The report sits at the caller, not at unwindConditions itself: the rule is
 // about what the unwind decides, and the predicate is reused by tests that
-// decide nothing. The call is direct, so this speaks for the instrumentation,
-// not for what a node run reaches.
+// decide nothing.
 func TestAskingTheUnwindConditionsReportsTheRangeRule(t *testing.T) {
 	rec := ruletracetest.Record(t)
 
@@ -48,4 +49,37 @@ func TestAskingTheUnwindConditionsReportsNothingWhenUntraced(t *testing.T) {
 	reportUnwindConditions(t.Context())
 
 	require.Empty(t, rec.Seen())
+}
+
+// An admin RPC's context is the request's and carries no tracer, so an unwind
+// entered that way reports nothing unless the component re-attaches its own -
+// the entry being the one place that knows which component this is.
+func TestAnUnwindEnteredFromOutsideTheComponentStillReports(t *testing.T) {
+	rec := ruletracetest.Record(t)
+
+	p := &Provider{spec: ruletrace.ForComponent("storage.Provider", []string{"storage"})}
+	reportUnwindConditions(p.specCtx(context.Background()))
+
+	require.True(t, rec.Exercised(traced.Coordinates_presence_does_not_bound_a_range),
+		"an unwind reports under the component that runs it, not under its caller")
+}
+
+// A Provider built without a component - a tool or a test - has no tracer, and
+// must not be made to look like one that reports.
+func TestAProviderWithNoTracerReportsNothing(t *testing.T) {
+	rec := ruletracetest.Record(t)
+
+	p := &Provider{}
+	reportUnwindConditions(p.specCtx(context.Background()))
+
+	require.Empty(t, rec.Seen())
+}
+
+// The Provider names itself for the switch, so what a user types has to reach
+// it. Moving the type to another package would change that token silently.
+func TestTheProviderAnswersToThePackageTokenTheSwitchTakes(t *testing.T) {
+	name := reflect.TypeFor[Provider]().String()
+
+	require.True(t, ruletrace.ForComponent(name, []string{"storage"}).Enabled())
+	require.False(t, ruletrace.ForComponent(name, []string{"downloader"}).Enabled())
 }

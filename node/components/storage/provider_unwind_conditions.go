@@ -88,3 +88,13 @@ func stateHistoryResidency(probe historyProbe, target uint64) snapshot.StorageHa
 	}
 	return snapshot.LocalOnly
 }
+
+// specCtx re-attaches this component's rule tracer to a context that came from
+// outside the component. An admin RPC's context is the request's, so an unwind
+// entered that way reports nothing however the switch is configured.
+func (p *Provider) specCtx(ctx context.Context) context.Context {
+	if p == nil || !p.spec.Enabled() {
+		return ctx
+	}
+	return ruletrace.WithTracer(ctx, p.spec)
+}

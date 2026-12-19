@@ -68,6 +68,7 @@ func (p *Provider) Unwind(ctx context.Context, toBlock uint64, opts UnwindOpts) 
 	if opts.Tx == nil {
 		return fmt.Errorf("storage.Provider.Unwind: opts.Tx is nil")
 	}
+	ctx = p.specCtx(ctx)
 
 	// Pre-condition: every block-snapshot .seg file on disk past
 	// toBlock MUST be known to Inventory so the trim pass catches it.
