@@ -33,6 +33,8 @@ DISABLED_TEST_LIST=(
    # Geth does the same since ethereum/go-ethereum#36337, merged after v1.17.11 and not released yet.
    # Re-enable once the reference system runs a version with this fix (new geth release).
    eth_simulateV1/test_37.json
+   eth_simulateV1/test_81.json
+   eth_simulateV1/test_114.json
    ots_
    parity_
    trace_
