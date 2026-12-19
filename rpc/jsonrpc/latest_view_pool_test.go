@@ -17,6 +17,7 @@
 package jsonrpc
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc"
@@ -46,6 +48,15 @@ func newTransfersChain(t *testing.T, n int) (*execmoduletester.ExecModuleTester,
 	})
 	require.NoError(t, err)
 	return m, chainPack, to
+}
+
+// leaseReader returns the reader a request at blockNrOrHash gets, released at once.
+func leaseReader(t *testing.T, api *APIImpl, blockNrOrHash rpc.BlockNumberOrHash) state.StateReader {
+	t.Helper()
+	reader, release, err := api.stateReaderAt(t.Context(), api.db, blockNrOrHash)
+	require.NoError(t, err)
+	release()
+	return reader
 }
 
 func TestLatestViewPoolFollowsNewHead(t *testing.T) {
@@ -75,27 +86,18 @@ func TestLatestViewPoolReusesTheViewUntilACommit(t *testing.T) {
 	m, chainPack, to := newTransfersChain(t, 2)
 	require.NoError(t, m.InsertChain(chainPack.Slice(0, 1)))
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-	pool := api.latestViews
-	ctx := t.Context()
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 
-	for range 3 {
-		_, err := api.GetBalance(ctx, to, &latest)
-		require.NoError(t, err)
-	}
-	require.Equal(t, uint64(1), pool.misses.Load(), "the first read opens the view")
-	require.Equal(t, uint64(2), pool.hits.Load(), "later reads on the same view reuse it")
-
-	byNumber := rpc.BlockNumberOrHashWithNumber(1)
-	_, err := api.GetBalance(ctx, to, &byNumber)
-	require.NoError(t, err)
-	require.Equal(t, uint64(3), pool.hits.Load()+pool.misses.Load(), "a read by number does not use the pool")
+	first := leaseReader(t, api, latest)
+	require.Same(t, first, leaseReader(t, api, latest), "a later read on the same head reuses the view")
+	require.NotSame(t, first, leaseReader(t, api, rpc.BlockNumberOrHashWithNumber(1)), "a read by number does not use the pool")
+	require.Equal(t, 1, api.latestViews.idleCount())
 
 	require.NoError(t, m.InsertChain(chainPack.Slice(1, 2)))
-	balance, err := api.GetBalance(ctx, to, &latest)
+	require.NotSame(t, first, leaseReader(t, api, latest), "a commit moves the view")
+	balance, err := api.GetBalance(t.Context(), to, &latest)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), balance.ToInt().Uint64())
-	require.Equal(t, uint64(2), pool.misses.Load(), "a commit moves the view")
 }
 
 func TestLatestViewPoolReleasesIdleViews(t *testing.T) {
@@ -117,19 +119,14 @@ func TestLatestViewPoolReleasesIdleViews(t *testing.T) {
 func TestLatestViewPoolKeepsTheViewWhileTheHeadStays(t *testing.T) {
 	t.Parallel()
 
-	m, chainPack, to := newTransfersChain(t, 1)
+	m, chainPack, _ := newTransfersChain(t, 1)
 	require.NoError(t, m.InsertChain(chainPack))
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-	pool := api.latestViews
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 
-	_, err := api.GetBalance(t.Context(), to, &latest)
-	require.NoError(t, err)
+	first := leaseReader(t, api, latest)
 	time.Sleep(1500 * time.Millisecond)
-	_, err = api.GetBalance(t.Context(), to, &latest)
-	require.NoError(t, err)
-	require.Equal(t, uint64(1), pool.misses.Load(), "the head did not move, so the view is still valid")
-	require.Equal(t, uint64(1), pool.hits.Load())
+	require.Same(t, first, leaseReader(t, api, latest), "the head did not move, so the view is still valid")
 }
 
 func TestLatestViewPoolClosesViewsWhenTheHeadMoves(t *testing.T) {
@@ -148,6 +145,47 @@ func TestLatestViewPoolClosesViewsWhenTheHeadMoves(t *testing.T) {
 	require.NoError(t, m.InsertChain(chainPack.Slice(1, 2)))
 	require.Eventually(t, func() bool { return pool.idleCount() == 0 }, 5*time.Second, 10*time.Millisecond,
 		"a view on the old head is closed without waiting for another request")
+}
+
+func TestLatestViewPoolDropsOldViewsWhenAViewOnTheOldHeadIsReleased(t *testing.T) {
+	t.Parallel()
+
+	m, chainPack, _ := newTransfersChain(t, 2)
+	require.NoError(t, m.InsertChain(chainPack.Slice(0, 1)))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+
+	_, releaseA, err := api.stateReaderAt(t.Context(), api.db, latest)
+	require.NoError(t, err)
+	_, releaseB, err := api.stateReaderAt(t.Context(), api.db, latest)
+	require.NoError(t, err)
+	releaseA()
+	require.Equal(t, 1, api.latestViews.idleCount())
+
+	require.NoError(t, m.InsertChain(chainPack.Slice(1, 2)))
+	releaseB()
+	require.Zero(t, api.latestViews.idleCount(), "views on the old head do not wait for the sweep")
+}
+
+func TestLatestViewPoolHonoursACancelledRequest(t *testing.T) {
+	t.Parallel()
+
+	m, chainPack, to := newTransfersChain(t, 1)
+	require.NoError(t, m.InsertChain(chainPack))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := api.GetBalance(cancelled, to, &latest)
+	require.ErrorIs(t, err, context.Canceled, "on an empty pool")
+	require.Zero(t, api.latestViews.idleCount())
+
+	_, err = api.GetBalance(t.Context(), to, &latest)
+	require.NoError(t, err)
+	_, err = api.GetBalance(cancelled, to, &latest)
+	require.ErrorIs(t, err, context.Canceled, "with an idle view")
+	require.Equal(t, 1, api.latestViews.idleCount(), "the idle view stays for the next request")
 }
 
 func TestLatestViewPoolDoesNotHoldUpDatabaseClose(t *testing.T) {

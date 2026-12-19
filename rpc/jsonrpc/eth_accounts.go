@@ -210,7 +210,7 @@ func (api *APIImpl) GetAccountInfo(ctx context.Context, address common.Address, 
 	if err != nil {
 		return nil, err
 	}
-	// The code may reference transaction-scoped mmap memory, so detach before rollback.
+	// The code may reference transaction-scoped mmap memory, so detach before release.
 	return &AccountInfo{Balance: hexutil.U256(acc.Balance), Nonce: hexutil.Uint64(acc.Nonce), Code: bytes.Clone(code)}, nil
 }
 

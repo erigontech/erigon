@@ -19,7 +19,6 @@ package jsonrpc
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/db/kv"
@@ -60,8 +59,6 @@ type latestViewPool struct {
 	mu       sync.Mutex
 	idle     []*latestView
 	sweeping bool
-
-	hits, misses atomic.Uint64
 }
 
 type commitGenerator interface {
@@ -87,6 +84,9 @@ func (p *latestViewPool) lease(
 	ctx context.Context, db kv.TemporalRoDB,
 	open func(context.Context) (kv.TemporalTx, state.StateReader, error),
 ) (state.StateReader, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	key, keyed := currentLatestViewKey(p.filters, db)
 	if !keyed {
 		tx, reader, err := open(ctx)
@@ -96,13 +96,20 @@ func (p *latestViewPool) lease(
 		return reader, tx.Rollback, nil
 	}
 	if v := p.take(key); v != nil {
-		p.hits.Add(1)
 		return v.reader, func() { p.put(v) }, nil
 	}
-	p.misses.Add(1)
 
-	// The tx may serve later requests, so it must not end with this one.
-	tx, reader, err := open(context.WithoutCancel(ctx))
+	// The tx may serve later requests, so the context it keeps must not end
+	// with this one; only the open itself follows the request.
+	openCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, cancel)
+	tx, reader, err := open(openCtx)
+	if !stop() {
+		if err == nil {
+			tx.Rollback()
+		}
+		return nil, nil, ctx.Err()
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -144,20 +151,27 @@ func (p *latestViewPool) take(key latestViewKey) *latestView {
 	return found
 }
 
+// put returns a released view to the pool. A view that is no longer usable
+// means the head moved, so the other views on the old head are closed too
+// rather than left to the sweep: they keep old pages from being reused.
 func (p *latestViewPool) put(v *latestView) {
-	if p.usable(v, time.Now()) {
-		p.mu.Lock()
-		if len(p.idle) < latestViewPoolMaxIdle {
-			p.idle = append(p.idle, v)
-			if !p.sweeping {
-				p.sweeping = true
-				go p.sweep()
-			}
-			p.mu.Unlock()
-			return
+	now := time.Now()
+	if !p.usable(v, now) {
+		v.tx.Rollback()
+		p.closeUnusable(now, false)
+		return
+	}
+	p.mu.Lock()
+	if len(p.idle) < latestViewPoolMaxIdle {
+		p.idle = append(p.idle, v)
+		if !p.sweeping {
+			p.sweeping = true
+			go p.sweep()
 		}
 		p.mu.Unlock()
+		return
 	}
+	p.mu.Unlock()
 	v.tx.Rollback()
 }
 
@@ -166,30 +180,36 @@ func (p *latestViewPool) sweep() {
 	ticker := time.NewTicker(latestViewSweepInterval)
 	defer ticker.Stop()
 	for now := range ticker.C {
-		var old []*latestView
-		p.mu.Lock()
-		kept := p.idle[:0]
-		for _, v := range p.idle {
-			if p.usable(v, now) {
-				kept = append(kept, v)
-			} else {
-				old = append(old, v)
-			}
-		}
-		clear(p.idle[len(kept):])
-		p.idle = kept
-		empty := len(p.idle) == 0
-		if empty {
-			p.sweeping = false
-		}
-		p.mu.Unlock()
-		for _, v := range old {
-			v.tx.Rollback()
-		}
-		if empty {
+		if p.closeUnusable(now, true) {
 			return
 		}
 	}
+}
+
+// closeUnusable closes the idle views that are no longer usable and reports
+// whether the pool is empty; for the sweeper an empty pool also ends the sweep.
+func (p *latestViewPool) closeUnusable(now time.Time, sweeper bool) (empty bool) {
+	var old []*latestView
+	p.mu.Lock()
+	kept := p.idle[:0]
+	for _, v := range p.idle {
+		if p.usable(v, now) {
+			kept = append(kept, v)
+		} else {
+			old = append(old, v)
+		}
+	}
+	clear(p.idle[len(kept):])
+	p.idle = kept
+	empty = len(p.idle) == 0
+	if empty && sweeper {
+		p.sweeping = false
+	}
+	p.mu.Unlock()
+	for _, v := range old {
+		v.tx.Rollback()
+	}
+	return empty
 }
 
 func (p *latestViewPool) idleCount() int {
