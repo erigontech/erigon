@@ -73,7 +73,8 @@ type Request struct {
 // sequencer's signed heads, tickets and frames; Submit answers a ticket, and
 // Blocks reads the blocks under a head.
 type Client struct {
-	target    string
+	target string
+	// conn is nil for a sequencer in the same process.
 	conn      *grpc.ClientConn
 	rpc       composepb.ComposeClient
 	config    Config
@@ -117,26 +118,38 @@ func NewClient(url string, tlsConfig *tls.Config, config Config, sequencer commo
 	if err != nil {
 		return nil, fmt.Errorf("sequencer %s: %w", target, err)
 	}
+	c := newClient(target, composepb.NewComposeClient(conn), config, sequencer, name, logger)
+	c.conn, c.domain = conn, domain
+	return c, nil
+}
+
+// NewLocalClient returns the client of the sequencer server serves in the
+// same process, subscribing as name. The two share one chain: the client
+// follows no heads and reads no blocks.
+func NewLocalClient(server *Server, name string, logger log.Logger) *Client {
+	return newClient(inProcess, NewDirectClient(server), server.config, server.sequencer, name, logger)
+}
+
+func newClient(target string, rpc composepb.ComposeClient, config Config, sequencer common.Address, name string, logger log.Logger) *Client {
 	secret := make([]byte, length.Hash)
-	if _, err := rand.Read(secret); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return &Client{
-		target: target, conn: conn, rpc: composepb.NewComposeClient(conn), config: config, sequencer: sequencer, domain: domain,
-		secret: secret, instance: InstanceOf(secret), name: name, logger: logger,
-	}, nil
+	_, _ = rand.Read(secret)
+	return &Client{target: target, rpc: rpc, config: config, sequencer: sequencer, secret: secret, instance: InstanceOf(secret), name: name, logger: logger}
 }
 
 // Instance is this composer process as the sequencer knows it.
 func (c *Client) Instance() Instance { return c.instance }
 
 // Close closes the connection.
-func (c *Client) Close() error { return c.conn.Close() }
+func (c *Client) Close() error {
+	if c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
+}
 
-// Follow feeds the sequencer's verified heads to heads, its tickets to
-// newest, each in place of the one not taken, and its outcome and dispose
-// frames to requests, and subscribes again after every lost
+// Follow feeds the sequencer's verified heads to heads, unless nil, its
+// tickets to newest, each in place of the one not taken, and its outcome and
+// dispose frames to requests, and subscribes again after every lost
 // subscription. It returns once ctx ends, and ErrRefused once the sequencer
 // refuses this composer.
 func (c *Client) Follow(ctx context.Context, heads chan<- *seqsig.VerifiedHead, requests chan<- Request, newest *NewestTicket) error {
@@ -162,9 +175,11 @@ func (c *Client) Follow(ctx context.Context, heads chan<- *seqsig.VerifiedHead, 
 		case <-time.After(retry):
 		}
 		retry = min(2*retry, reconnectMax)
-		// A connection in its own backoff fails the next subscription without
-		// dialling: this retry schedule is the link's.
-		c.conn.ResetConnectBackoff()
+		if c.conn != nil {
+			// A connection in its own backoff fails the next subscription
+			// without dialling: this retry schedule is the link's.
+			c.conn.ResetConnectBackoff()
+		}
 	}
 }
 
@@ -188,7 +203,7 @@ func (c *Client) subscribe(ctx context.Context, heads chan<- *seqsig.VerifiedHea
 		return err
 	}
 	c.welcomed.Store(true)
-	c.logger.Info("[eez] subscribed to the sequencer's signed heads", "event", "eez.composer.sequencer.connected",
+	c.logger.Info("[eez] subscribed to the sequencer", "event", "eez.composer.sequencer.connected",
 		"target", c.target, "sequencer", c.sequencer, "instance", c.instance)
 	for {
 		f, err := stream.Recv()
@@ -200,7 +215,9 @@ func (c *Client) subscribe(ctx context.Context, heads chan<- *seqsig.VerifiedHea
 		}
 		switch k := f.GetKind().(type) {
 		case *composepb.Frame_Head:
-			c.head(k.Head, heads)
+			if heads != nil {
+				c.head(k.Head, heads)
+			}
 		case *composepb.Frame_Ticket:
 			c.handOver(sequencer, k.Ticket, newest)
 		case *composepb.Frame_Outcome, *composepb.Frame_Dispose:

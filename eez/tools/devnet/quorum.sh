@@ -5,7 +5,8 @@
 # transactions must settle with both proofs; an outage of eez attester must
 # stall settlement until it ends; eez attester must keep Erigon's session, each
 # later window resuming it; the reference follower must derive Erigon's chain
-# up to safe.
+# up to safe. Erigon's composer answers the sequencer in process, over
+# compose.v1's direct client, for every block.
 #
 # T-CMP-10 with COMPOSER_SEQUENCER_SPLIT=1: two Erigon composer processes of
 # their own, subscribed to the sequencer over compose.v1, build the blocks and
@@ -419,16 +420,27 @@ begun=$(sessions begun) resumed=$(sessions resumed) fallbacks=$(sessions fallbac
 [ "$begun" = 1 ] && [ "$resumed" -gt 0 ] && [ "$fallbacks" = 0 ] \
 	|| fail "eez attester sessions: $begun begun, $resumed resumed, $fallbacks fallbacks"
 log "eez attester sessions: 1 begun, $resumed resumed, no fallback"
+# count prints the lines of log $1.log matching $2.
+count() { grep -cE "$2" "$OUT/$1.log" || true; }
+# built_by checks the blocks the composer named $2 built, logged to $1.log,
+# and the rich Sync blocks the sequencer took from it.
+built_by() {
+	local built rich taken
+	built=$(count "$1" 'event=eez.composer.block.built')
+	rich=$(count "$1" 'event=eez.composer.block.built .*kind=sync ')
+	taken=$(count erigon "event=eez.sequencer.ticket.answered .*kind=sync composer=$2 number=")
+	[ "$built" -gt "$rich" ] && [ "$rich" -gt 0 ] && [ "$taken" -gt 0 ] || fail "composer $2: $built blocks built, $rich rich Sync, $taken taken"
+	log "composer $2: $built blocks built, $rich rich Sync, $taken taken"
+}
 if [ "$COMPOSER_SEQUENCER_SPLIT" = 1 ]; then
-	built=$(grep -c 'event=eez.composer.block.built' "$OUT/composer.log" || true)
-	rich=$(grep -c 'event=eez.composer.block.built .*kind=sync ' "$OUT/composer.log" || true)
-	staged=$(grep -c 'event=eez.composer.outcome.applied .*outcome=staged' "$OUT/composer.log" || true)
-	[ "$built" -gt "$rich" ] && [ "$rich" -gt 0 ] && [ "$staged" -gt 0 ] || fail "composer process: $built blocks built, $rich rich Sync, $staged staged"
-	log "composer process: $built blocks built, $rich rich Sync, $staged staged"
-	# The withdrawal's Sync block is the second process's.
-	staged2=$(grep -c 'event=eez.composer.outcome.applied .*outcome=staged' "$OUT/composer2.log" || true)
-	[ "$staged2" -gt 0 ] || fail "second composer process: no Sync block of its staged"
-	log "second composer process: $staged2 staged"
+	# The deposit's Sync block is the first process's, the withdrawal's the
+	# second's.
+	built_by composer composer
+	built_by composer2 composer2
+else
+	built_by erigon in-process
+	own=$(count erigon 'event=eez.sequencer.block.fallback')
+	[ "$own" = 0 ] || fail "$own blocks built without the composer"
 fi
 failed=$(grep -cE 'event=eez.composer.bundle.observed .*verdict=(failed|dropped)' "$OUT/erigon.log" || true)
 posted=$(grep -c 'event=eez.composer.bundle.observed' "$OUT/erigon.log" || true)

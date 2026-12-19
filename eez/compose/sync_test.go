@@ -142,8 +142,9 @@ func rich(c *testComposer, t *testing.T, tk *composepb.Ticket, r *composepb.Rich
 // every composer; the best rich block is answered and held. Staged records
 // its composer as the batch's builder. No composer gets an outcome: the next
 // frame each gets is the next ticket.
-func TestRichTicketHoldsTheBest(t *testing.T) {
-	h := newHarness(t)
+func TestRichTicketHoldsTheBest(t *testing.T) { overEachTransport(t, testRichTicketHoldsTheBest) }
+
+func testRichTicketHoldsTheBest(t *testing.T, h *harness) {
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	a, b := h.composer(t, 1), h.composer(t, 2)
@@ -169,8 +170,9 @@ func TestRichTicketHoldsTheBest(t *testing.T) {
 // TestRichOutcomeOffersTheNext: a refused block strikes its composer, which
 // hears so, and the next answer takes its place; one judged alike would
 // not.
-func TestRichOutcomeOffersTheNext(t *testing.T) {
-	h := newHarness(t)
+func TestRichOutcomeOffersTheNext(t *testing.T) { overEachTransport(t, testRichOutcomeOffersTheNext) }
+
+func testRichOutcomeOffersTheNext(t *testing.T, h *harness) {
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	a, b := h.composer(t, 1), h.composer(t, 2)
@@ -192,8 +194,9 @@ func TestRichOutcomeOffersTheNext(t *testing.T) {
 // TestRichJudgedAlike: a rejection's verdict, its culprit named, goes to an
 // identical answer of another composer too, which is struck, whether its turn
 // came or the slot ended first.
-func TestRichJudgedAlike(t *testing.T) {
-	h := newHarness(t)
+func TestRichJudgedAlike(t *testing.T) { overEachTransport(t, testRichJudgedAlike) }
+
+func testRichJudgedAlike(t *testing.T, h *harness) {
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	a, b, c := h.composer(t, 1), h.composer(t, 2), h.composer(t, 3)
@@ -217,8 +220,9 @@ func TestRichJudgedAlike(t *testing.T) {
 // TestRichNotPostedStrikes: NotPosted, the held block's batch not posted,
 // strikes its composer, so a block that fails alone does not win every
 // slot; the other answer is released unstruck. Neither gets an outcome.
-func TestRichNotPostedStrikes(t *testing.T) {
-	h := newHarness(t)
+func TestRichNotPostedStrikes(t *testing.T) { overEachTransport(t, testRichNotPostedStrikes) }
+
+func testRichNotPostedStrikes(t *testing.T, h *harness) {
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	a, b := h.composer(t, 1), h.composer(t, 2)
@@ -241,8 +245,9 @@ func TestRichNotPostedStrikes(t *testing.T) {
 // TestRichTicketWithoutABlock: "nothing to compose" answers nothing; with
 // none of those, a failure or a refused answer fails the ticket, and no
 // answer at all answers nothing.
-func TestRichTicketWithoutABlock(t *testing.T) {
-	h := newHarness(t)
+func TestRichTicketWithoutABlock(t *testing.T) { overEachTransport(t, testRichTicketWithoutABlock) }
+
+func testRichTicketWithoutABlock(t *testing.T, h *harness) {
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	c := h.composer(t, 1)
@@ -271,8 +276,9 @@ func TestRichTicketWithoutABlock(t *testing.T) {
 
 // TestCheckRichRefuses: a rich Sync block whose transactions do not match
 // what it says of them is refused INVALID, naming why.
-func TestCheckRichRefuses(t *testing.T) {
-	h := newHarness(t)
+func TestCheckRichRefuses(t *testing.T) { overEachTransport(t, testCheckRichRefuses) }
+
+func testCheckRichRefuses(t *testing.T, h *harness) {
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	c := h.composer(t, 1)
@@ -297,8 +303,9 @@ func TestCheckRichRefuses(t *testing.T) {
 // builder; one that charges a transaction goes to it and strikes it, when it
 // is still in the session it answered in. That of a batch with no builder is
 // dropped.
-func TestDisposeGoesToTheBuilder(t *testing.T) {
-	h := newHarness(t)
+func TestDisposeGoesToTheBuilder(t *testing.T) { overEachTransport(t, testDisposeGoesToTheBuilder) }
+
+func testDisposeGoesToTheBuilder(t *testing.T, h *harness) {
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	c := h.composer(t, 1)

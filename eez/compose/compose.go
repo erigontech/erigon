@@ -26,8 +26,8 @@ import (
 	"github.com/erigontech/erigon/eez/seqsig"
 )
 
-// Composer answers a settlement's rich Sync tickets, by itself or through
-// remote composers.
+// Composer is the sequencer's side of the link as its settlement uses it:
+// Remote, which asks the composers connected.
 type Composer interface {
 	// Ticket answers t within its time left.
 	Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer
@@ -103,18 +103,4 @@ func (o SyncOutcome) Frame(ticket uint64) *composepb.Outcome {
 		return nil
 	}
 	return f
-}
-
-// InProcess is the composer of the settlement's own process.
-type InProcess struct{ RichComposer }
-
-var _ Composer = InProcess{}
-
-// Outcome passes o on when it charges transactions; no other block takes its
-// place.
-func (c InProcess) Outcome(o SyncOutcome) *composepb.RichSyncBlock {
-	if f := o.Frame(0); f != nil {
-		c.RichComposer.Outcome(f)
-	}
-	return nil
 }

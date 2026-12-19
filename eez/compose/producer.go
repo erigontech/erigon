@@ -42,7 +42,7 @@ const (
 	l1ParentPoll = 25 * time.Millisecond
 )
 
-// RichComposer composes a composer process's rich Sync blocks.
+// RichComposer composes a composer's rich Sync blocks.
 type RichComposer interface {
 	// Ticket answers t, a rich Sync ticket, within its time left.
 	Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer

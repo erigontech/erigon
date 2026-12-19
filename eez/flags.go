@@ -231,7 +231,7 @@ var (
 	}
 	ComposeListenFlag = cli.StringFlag{
 		Name:  "eez.compose.listen",
-		Usage: "host:port where composer processes subscribe over compose.v1 and build the sequencer's blocks; requires --eez.sequencer.keyfile, whose heads they follow, and leaves out --eez.composer.l1front and --eez.composer.l2front",
+		Usage: "host:port where composer processes subscribe over compose.v1 and build the sequencer's blocks; requires --eez.sequencer.keyfile, whose heads they follow, beside its own composer, when that has a front",
 	}
 	ComposeTicketTimeoutFlag = cli.DurationFlag{
 		Name:  "eez.compose.tickettimeout",
@@ -396,12 +396,17 @@ type ComposerConfig struct {
 	// MaxTxs bounds the held transactions one Sync block takes.
 	MaxTxs int
 	// ComposeListen, when set, is where composer processes subscribe over
-	// compose.v1; TicketTimeout bounds the wait for a block's answers.
+	// compose.v1; TicketTimeout bounds the wait for a block's answers, this
+	// node's own composer's included.
 	ComposeListen string
 	TicketTimeout time.Duration
 	// ComposeTLS, when set, secures compose.v1 with mutual TLS.
 	ComposeTLS credentials.TransportCredentials
 }
+
+// Composes reports whether composers build the sequencer's blocks: its own,
+// which needs a front, or the composer processes it serves.
+func (c *ComposerConfig) Composes() bool { return c.Takes() || c.ComposeListen != "" }
 
 // Fronts is where a composer reads L1 and takes cross-chain transactions.
 type Fronts struct {
@@ -413,6 +418,9 @@ type Fronts struct {
 	// forwards to the chain's JSON-RPC at L2RPC.
 	L2Front, L2RPC string
 }
+
+// Takes reports whether f takes cross-chain transactions, on either side.
+func (f Fronts) Takes() bool { return f.L1Front != "" || f.L2Front != "" }
 
 // fronts reads the fronts' flags, reading L1 at node.
 func fronts(cmd *cli.Command, node string) Fronts {
@@ -778,11 +786,8 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 		return nil, err
 	}
 	switch {
-	case c.ComposeListen == "" && cmd.IsSet(ComposeTicketTimeoutFlag.Name):
-		return nil, fmt.Errorf("%w: --%s requires --%s", ErrConfig, ComposeTicketTimeoutFlag.Name, ComposeListenFlag.Name)
-	case c.ComposeListen != "" && (c.L1Front != "" || c.L2Front != ""):
-		// The sequencer's own composer joins its link with the direct client.
-		return nil, fmt.Errorf("%w: --%s leaves the composing to the composer processes, not --%s or --%s", ErrConfig, ComposeListenFlag.Name, ComposerL1FrontFlag.Name, ComposerL2FrontFlag.Name)
+	case !c.Composes() && cmd.IsSet(ComposeTicketTimeoutFlag.Name):
+		return nil, fmt.Errorf("%w: --%s requires a composer to wait for: --%s, --%s or --%s", ErrConfig, ComposeTicketTimeoutFlag.Name, ComposeListenFlag.Name, ComposerL1FrontFlag.Name, ComposerL2FrontFlag.Name)
 	case c.TicketTimeout < 100*time.Millisecond:
 		return nil, fmt.Errorf("%w: --%s %s is under 100ms, the least time a ticket gets", ErrConfig, ComposeTicketTimeoutFlag.Name, c.TicketTimeout)
 	}

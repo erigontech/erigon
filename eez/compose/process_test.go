@@ -17,11 +17,18 @@
 package compose
 
 import (
+	"bytes"
+	"context"
 	"testing"
+	"time"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/sequencer"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 // TestProcessHaltsOnRefusal: a sequencer that refuses the composer halts
@@ -39,4 +46,38 @@ func TestProcessHaltsOnRefusal(t *testing.T) {
 	require.ErrorIs(t, receive(t, halted), ErrRefused)
 	require.ErrorIs(t, p.Err(), ErrRefused)
 	require.NoError(t, p.Stop())
+}
+
+// TestLocalComposerBuildsTheSequencersBlock: the composer in the sequencer's
+// process answers its tickets with no head to follow: once the node reports
+// the parent as its head and the sequencer has signed it. Stopped, it leaves
+// the sequencer without a composer.
+func TestLocalComposerBuildsTheSequencersBlock(t *testing.T) {
+	h := signedHarness(t)
+	parent := sealedChain(1)[0]
+	var lines bytes.Buffer
+	logger := log.New()
+	logger.SetHandler(log.LvlFilterHandler(log.LvlWarn, log.StreamHandler(&lines, log.LogfmtFormat())))
+	h.server.logger = logger
+	p := NewProcess(NewLocalClient(h.server, "own", logger), 0, func(err error) { t.Error(err) }, log.New())
+	require.Nil(t, p.Heads())
+	p.Produce(ProducerConfig{
+		Header: func(context.Context, common.Hash) (*types.Header, error) { return parent.Header(), nil },
+		Propose: func(_ context.Context, parent *types.Header, ts uint64) (*types.Block, error) {
+			in := inputs(parent)
+			return types.NewBlock(&types.Header{Number: *uint256.NewInt(in.Number), ParentHash: in.ParentHash, Time: ts, GasLimit: in.GasLimit}, nil, nil, nil, nil, nil), nil
+		},
+		Composer: &fakeComposer{},
+	})
+	require.NoError(t, p.Start())
+	require.Eventually(t, func() bool { return p.Client().Peers() == 1 }, 5*time.Second, time.Millisecond)
+	p.Moved(parent.Hash())
+	h.heads.sign(parent)
+	b, err := h.remote.Build(t.Context(), sequencer.Live, parent.Header(), parent.Time()+2, 2*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, []common.Hash{b.Hash()}, h.imported)
+	require.NoError(t, p.Stop())
+	require.Empty(t, lines.String(), "neither a head it does not follow nor its stop is remarked")
+	_, err = h.remote.Build(t.Context(), sequencer.Live, parent.Header(), parent.Time()+2, 2*time.Second)
+	require.ErrorContains(t, err, "no composer is connected")
 }

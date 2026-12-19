@@ -37,7 +37,6 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/eez/compose"
 	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/follower"
@@ -341,7 +340,7 @@ func newHarness(t *testing.T, chain *testChain, maxBlocks uint64, node Receipts)
 // composer answering no ticket, and replace a failed Sync block with
 // substitute.
 func (h *harness) recover(pool *HeldPool, substitute func(context.Context, *types.Header) (*types.Header, error)) {
-	h.composer = &disposer{InProcess: compose.InProcess{RichComposer: NewComposer(&Batcher{}, nil, &CrossChain{Pool: pool}, h.c.logger)}}
+	h.composer = &disposer{direct: direct{NewComposer(&Batcher{}, nil, &CrossChain{Pool: pool}, h.c.logger)}}
 	h.c.ComposeWith(h.composer)
 	h.c.Recover(substitute)
 }
@@ -352,13 +351,13 @@ func replaced(context.Context, *types.Header) (*types.Header, error) { return ni
 // disposer is a composer of no transaction: it only takes dispositions, and
 // records them.
 type disposer struct {
-	compose.InProcess
+	direct
 	disposed []*composepb.BatchDisposition
 }
 
 func (d *disposer) Dispose(x *composepb.Dispose) {
 	d.disposed = append(d.disposed, x.GetDispositions()...)
-	d.InProcess.Dispose(x)
+	d.direct.Dispose(x)
 }
 
 // requireDisposed checks that the batches of posts, in order, were each
@@ -378,7 +377,7 @@ func (h *harness) requireDisposed(t *testing.T, posts ...common.Hash) {
 // its held transactions.
 func (h *harness) begin(p Posted[*Held]) uint64 {
 	if h.composer != nil && len(p.Txs) > 0 {
-		h.composer.RichComposer.(*Composer).x.Pool.RecordBlock(p.Txs, seqsig.BlockID{Number: p.Height, Hash: p.Terminal.Hash()})
+		h.composer.x.Pool.RecordBlock(p.Txs, seqsig.BlockID{Number: p.Height, Hash: p.Terminal.Hash()})
 	}
 	return h.c.ledger.Begin(Posted[BatchTx]{Height: p.Height, Post: p.Post, Terminal: p.Terminal, Batch: p.Batch, Txs: asBatchTxs(p.Txs...)})
 }

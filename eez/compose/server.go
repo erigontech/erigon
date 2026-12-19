@@ -49,6 +49,9 @@ const (
 	blockFieldOverhead = 16
 	// subscriberQueue bounds the frames queued for one subscriber.
 	subscriberQueue = 64
+	// inProcess names the composer in the sequencer's own process in the
+	// logs, where the address of another is.
+	inProcess = "in-process"
 	// sendWait is how long a writer waits for room in its subscriber's
 	// queue before it ends the subscription.
 	sendWait = 5 * time.Second
@@ -114,7 +117,7 @@ func (s *Server) GRPC(creds credentials.TransportCredentials) *grpc.Server {
 // config that differs from the sequencer's, aborted when the same process
 // subscribes again, its frames overflow, or its queue stays full.
 func (s *Server) Subscribe(r *composepb.SubscribeRequest, stream grpc.ServerStreamingServer[composepb.Frame]) error {
-	remote := "unknown"
+	remote := inProcess
 	if p, ok := peer.FromContext(stream.Context()); ok {
 		remote = p.Addr.String()
 	}
@@ -140,7 +143,7 @@ func (s *Server) Subscribe(r *composepb.SubscribeRequest, stream grpc.ServerStre
 		return refuse(err)
 	}
 	defer s.remote.unsubscribe(j.id)
-	s.logger.Info("[eez] composer subscribed to the signed heads", "event", "eez.sequencer.composer.connected",
+	s.logger.Info("[eez] composer subscribed", "event", "eez.sequencer.composer.connected",
 		"remote", remote, "instance", instance, "name", j.name, "session", j.session)
 	version := uint32(Version)
 	welcome := &composepb.Frame{RollupId: &s.config.RollupID, Kind: &composepb.Frame_Welcome{Welcome: &composepb.Welcome{
@@ -416,9 +419,10 @@ func (w *writer) withheld(out ticketOut) {
 		"parent", t.GetParent().GetNumber(), "parentHash", common.BytesToHash(t.GetParent().GetHash()), "lastHead", last)
 }
 
-// disconnected logs a subscription the subscriber closed.
+// disconnected logs a subscription the subscriber closed; the composer in
+// this process closes its own only as the node stops.
 func (w *writer) disconnected() {
-	if w.server.remote.isCurrent(w.joined.id) {
+	if w.remote != inProcess && w.server.remote.isCurrent(w.joined.id) {
 		w.server.logger.Warn("[eez] composer closed its subscription", "event", "eez.sequencer.composer.disconnected", "remote", w.remote)
 	}
 }

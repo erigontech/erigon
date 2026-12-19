@@ -1659,6 +1659,19 @@ func (f *crossFixture) assembled(t *testing.T, txs []types.Transaction) (*types.
 	return types.NewBlockFromStorage(sealed.Hash(), sealed, txs, nil, f.w.sync.Withdrawals(), nil), receipts
 }
 
+// direct hands a settlement's tickets, outcomes and dispositions to a
+// composer, as the link does to the one composer connected.
+type direct struct{ *Composer }
+
+// Outcome passes o on when it charges transactions; no other block takes its
+// place.
+func (d direct) Outcome(o compose.SyncOutcome) *composepb.RichSyncBlock {
+	if f := o.Frame(0); f != nil {
+		d.Composer.Outcome(f)
+	}
+	return nil
+}
+
 // poster returns a settlement of the window's chain, cursor at its first
 // block's parent, with sync as its Sync block when set.
 func (f *crossFixture) poster(t *testing.T, sync *types.Block) (*Settlement, *testProver, *testPoster, windowChain) {
@@ -1704,7 +1717,7 @@ func (f *crossFixture) poster(t *testing.T, sync *types.Block) (*Settlement, *te
 	// The window's slot is a minute away.
 	c.now = func() time.Time { return time.Unix(int64(f.w.sync.Time())-60, 0) }
 	f.c.chain, f.chain = chain, chain
-	c.ComposeWith(compose.InProcess{RichComposer: f.c})
+	c.ComposeWith(direct{f.c})
 	c.ImportWith(func(context.Context, *types.Block) error { return f.importErr })
 	return c, prover, poster, chain
 }
@@ -1821,7 +1834,7 @@ func TestStagedBlockNotCommittedWithholdsBundle(t *testing.T) {
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 	c, _, poster, chain := f.poster(t, nil)
 	require.NotNil(t, c.ComposeSyncSlot(t.Context(), chain.syncParent(f), f.w.sync.Time(), l1Parent, sequencer.ModeSteady).Block)
-	asked := &disposer{InProcess: compose.InProcess{RichComposer: f.c}}
+	asked := &disposer{direct: direct{f.c}}
 	c.ComposeWith(asked)
 	staged := c.pending.bundle[0].Hash()
 	c.abandon()
@@ -1884,7 +1897,7 @@ func TestRichSyncBlockOfferedInPlace(t *testing.T) {
 	f := newCrossFixture(t)
 	f.hold(t, 0, f.call.Source, f.call.Data)
 	c, prover, _, chain := f.poster(t, nil)
-	offer := &offering{Composer: compose.InProcess{RichComposer: f.c}}
+	offer := &offering{Composer: direct{f.c}}
 	c.ComposeWith(offer)
 	imports := 0
 	c.ImportWith(func(context.Context, *types.Block) error {
@@ -1966,7 +1979,7 @@ func (r *ticketed) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 func TestTicketCarriesTheSlot(t *testing.T) {
 	f := newCrossFixture(t)
 	c, _, _, chain := f.poster(t, nil)
-	asked := &ticketed{Composer: compose.InProcess{RichComposer: f.c}}
+	asked := &ticketed{Composer: direct{f.c}}
 	c.ComposeWith(asked)
 	ts := f.w.sync.Time()
 	parent := chain.syncParent(f)
@@ -1993,7 +2006,7 @@ func TestTicketCarriesTheSlot(t *testing.T) {
 func TestNoTicketUnderMinTicket(t *testing.T) {
 	f := newCrossFixture(t)
 	c, _, _, chain := f.poster(t, nil)
-	asked := &ticketed{Composer: compose.InProcess{RichComposer: f.c}}
+	asked := &ticketed{Composer: direct{f.c}}
 	c.ComposeWith(asked)
 	lines := captureLogs(&c.logger)
 	ts := f.w.sync.Time()
