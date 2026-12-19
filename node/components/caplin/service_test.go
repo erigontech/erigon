@@ -18,6 +18,7 @@ package caplin
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -246,4 +247,71 @@ func TestCaplinService_HungTeardownEscalatesAndDoesNotDoubleSpawn(t *testing.T) 
 		"no second Caplin may run while the first is still inside its stage")
 
 	close(wedged)
+}
+
+// A relaunch whose runtime cannot anchor - a checkpoint-sync endpoint
+// answering 500, say - must be retried rather than taken as a reason to
+// shut the node down: the execution layer is serving, and the restart was
+// our own.
+func TestCaplinService_RelaunchRetriesInsteadOfCascading(t *testing.T) {
+	var calls atomic.Int32
+	running := make(chan struct{}, 8)
+	launch := func(ctx context.Context) error {
+		if calls.Add(1) == 2 {
+			return errors.New("remote checkpoint sync failed: bad status code 500")
+		}
+		select {
+		case running <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	unexpected := make(chan struct{}, 1)
+	s := NewCaplinService(context.Background(), datadir.Dirs{}, launch, func() {
+		select {
+		case unexpected <- struct{}{}:
+		default:
+		}
+	}, log.New())
+	s.relaunchBackoff = time.Millisecond
+	require.NoError(t, s.Start(context.Background()))
+	<-running
+
+	require.NoError(t, s.Restart())
+
+	select {
+	case <-running:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the failed relaunch must be retried")
+	}
+	select {
+	case <-unexpected:
+		t.Fatal("a relaunch failure must not cascade into a node shutdown")
+	case <-time.After(100 * time.Millisecond):
+	}
+	s.Close()
+}
+
+// The first start is a different contract: a node whose consensus layer never
+// came up has nothing to serve and no operator has been told, so that failure
+// still cascades immediately.
+func TestCaplinService_FirstStartFailureStillCascades(t *testing.T) {
+	launch := func(ctx context.Context) error {
+		return errors.New("remote checkpoint sync failed: bad status code 500")
+	}
+	unexpected := make(chan struct{}, 1)
+	s := NewCaplinService(context.Background(), datadir.Dirs{}, launch, func() {
+		select {
+		case unexpected <- struct{}{}:
+		default:
+		}
+	}, log.New())
+	require.NoError(t, s.Start(context.Background()))
+
+	select {
+	case <-unexpected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a consensus layer that never came up must still cascade")
+	}
 }

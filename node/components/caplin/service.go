@@ -40,6 +40,16 @@ const defaultTeardownTimeout = 60 * time.Second
 // goroutine that has not exited is treated as hung rather than slow.
 const hardTeardownMultiple = 10
 
+// A relaunch re-runs checkpoint sync, which depends on a remote endpoint, so
+// it is retried before the failure is allowed to reach the node. The bound
+// covers an endpoint restarting behind a load balancer; a longer outage is a
+// fault the operator has to see.
+const (
+	relaunchAttempts       = 5
+	defaultRelaunchBackoff = 5 * time.Second
+	maxRelaunchBackoff     = 60 * time.Second
+)
+
 // LaunchFn is the runtime closure that runs Caplin to completion. The
 // service supplies the context; the closure returns when ctx is
 // cancelled or Caplin exits on its own.
@@ -66,6 +76,7 @@ type CaplinService struct {
 	closed   bool
 
 	teardownTimeout time.Duration
+	relaunchBackoff time.Duration
 }
 
 // NewCaplinService constructs the service. parentCtx is typically
@@ -83,6 +94,7 @@ func NewCaplinService(parentCtx context.Context, dirs datadir.Dirs, launch Launc
 		logger:           logger,
 		onUnexpectedExit: onUnexpectedExit,
 		teardownTimeout:  defaultTeardownTimeout,
+		relaunchBackoff:  defaultRelaunchBackoff,
 	}
 }
 
@@ -97,7 +109,7 @@ func (s *CaplinService) Start(ctx context.Context) error {
 		return nil
 	}
 	s.parentCtx = ctx
-	s.spawnLocked()
+	s.spawnLocked(false)
 	return nil
 }
 
@@ -205,7 +217,7 @@ func (s *CaplinService) relaunchLocked() {
 	}
 
 	s.stopping.Store(false)
-	s.spawnLocked()
+	s.spawnLocked(true)
 	s.logger.Info("[caplin-service] new Caplin goroutine spawned")
 }
 
@@ -256,7 +268,7 @@ func (s *CaplinService) Stop() error {
 }
 
 // spawnLocked launches a fresh goroutine. Caller must hold s.mu.
-func (s *CaplinService) spawnLocked() {
+func (s *CaplinService) spawnLocked(relaunch bool) {
 	ctx, cancel := context.WithCancel(s.parentCtx)
 	done := make(chan struct{})
 	s.cancel = cancel
@@ -271,6 +283,9 @@ func (s *CaplinService) spawnLocked() {
 			}
 		}()
 		err := s.launch(ctx)
+		if relaunch && err != nil && !errors.Is(err, context.Canceled) {
+			err = s.retryLaunch(ctx, err)
+		}
 		if err != nil && !errors.Is(err, context.Canceled) {
 			s.logger.Error("[caplin-service] Caplin goroutine returned error", "err", err)
 		}
@@ -279,4 +294,25 @@ func (s *CaplinService) spawnLocked() {
 			s.onUnexpectedExit()
 		}
 	}()
+}
+
+// retryLaunch re-runs a relaunch that failed to come up, since the anchor it
+// re-fetches comes from a remote endpoint. It returns the last error once the
+// attempts are spent, which cascades as before.
+func (s *CaplinService) retryLaunch(ctx context.Context, err error) error {
+	backoff := s.relaunchBackoff
+	for attempt := 1; attempt <= relaunchAttempts; attempt++ {
+		s.logger.Warn("[caplin-service] relaunch did not come up; retrying",
+			"attempt", attempt, "of", relaunchAttempts, "in", backoff, "err", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		if err = s.launch(ctx); err == nil || errors.Is(err, context.Canceled) {
+			return err
+		}
+		backoff = min(backoff*2, maxRelaunchBackoff)
+	}
+	return err
 }
