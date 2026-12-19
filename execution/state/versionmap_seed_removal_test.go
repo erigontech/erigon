@@ -932,7 +932,7 @@ func TestVersionedReaderServesBALMarkedAccountFromOrigin(t *testing.T) {
 	bal := types.BlockAccessList{{Address: a.Value(), BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(50)}}}}
 	vm := NewVersionMap(bal)
 	vm.SeedAddresses()
-	SeedOrigin(vm, a, &acc)
+	SeedOrigin(vm, a, &acc, 0)
 
 	for txIndex := 1; txIndex <= 3; txIndex++ {
 		got, err := NewVersionedStateReader(txIndex, ReadSet{}, vm, reader).ReadAccountData(a)

@@ -793,12 +793,17 @@ func readAccountInternal(s *TransactionState, addr accounts.Address) (*accounts.
 	}
 }
 
-// SeedOrigin publishes acc as addr's committed origin (at originIndex) for the one
-// write path that obtains a committed account outside the read path: calcFees credits
+// SeedOrigin publishes acc, read at txIdx, as addr's committed origin (at originIndex) for
+// the one write path that obtains a committed account outside the read path: calcFees credits
 // the fee recipients' Balance via a versionedStateReader with no seeding read, so
 // without this their whole-account base is absent and the apply compose wipes it.
-func SeedOrigin(vm *VersionMap, addr accounts.Address, acc *accounts.Account) {
+// When a tx below txIdx wrote addr, acc is a mid-block value, not the block-start record,
+// so it is not seeded: an account absent at block start has no origin.
+func SeedOrigin(vm *VersionMap, addr accounts.Address, acc *accounts.Account, txIdx int) {
 	if vm == nil || acc == nil {
+		return
+	}
+	if _, seeded := vm.LoadOriginAccount(addr); seeded || vm.writtenBelow(addr, txIdx) {
 		return
 	}
 	origin := *acc

@@ -1227,6 +1227,8 @@ func (ws *WriteSet) IsEmpty() bool {
 		len(ws.code) == 0 && len(ws.codeHash) == 0 && len(ws.codeSize) == 0 && len(ws.storage) == 0
 }
 
+func (ws *WriteSet) originAccount(accounts.Address) (*accounts.Account, bool) { return nil, false }
+
 func (ws *WriteSet) hasPath(path AccountPath) bool {
 	if ws == nil {
 		return false

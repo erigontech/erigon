@@ -833,6 +833,23 @@ func floorCell[T any](cells *btree.Map[int, *WriteCell[T]], txIdx int) (int, *Wr
 	return fk, fv
 }
 
+// writtenBelow reports whether a tx below txIdx has a cell for one of addr's account fields.
+func (vm *VersionMap) writtenBelow(addr accounts.Address, txIdx int) bool {
+	e := vm.load(addr)
+	if e == nil {
+		return false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return hasFloorCell(e.Address, txIdx) || hasFloorCell(e.SelfDestruct, txIdx) || hasFloorCell(e.Balance, txIdx) ||
+		hasFloorCell(e.Nonce, txIdx) || hasFloorCell(e.Incarnation, txIdx) || hasFloorCell(e.CodeHash, txIdx)
+}
+
+func hasFloorCell[T any](cells *btree.Map[int, *WriteCell[T]], txIdx int) bool {
+	_, c := floorCell(cells, txIdx)
+	return c != nil
+}
+
 // accountFloors is addr's raw field and address floor cells at txIdx.
 type accountFloors struct {
 	balance                                                       uint256.Int

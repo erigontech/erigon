@@ -163,7 +163,7 @@ func TestVersionMapViewServesAccountWithoutAddressCellFromOrigin(t *testing.T) {
 	acc.Balance = *uint256.NewInt(100)
 	reader := &countingAccountReader{staticAccountReader: staticAccountReader{addr: a, acc: &acc}}
 	vm := NewVersionMap(nil)
-	SeedOrigin(vm, a, &acc)
+	SeedOrigin(vm, a, &acc, 0)
 
 	got, ok, _ := vm.View(2, reader).GetAccount(a)
 	require.True(t, ok)

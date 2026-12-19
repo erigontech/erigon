@@ -31,6 +31,8 @@ type WriteSetView interface {
 	// hasPath is false only when the set holds no write of path, so a caller can skip
 	// ranging that iterator: a range-over-func loop allocates even when nothing is yielded.
 	hasPath(path AccountPath) bool
+	// originAccount is the account's block-start record as a tx of this block read it, if one did.
+	originAccount(addr accounts.Address) (*accounts.Account, bool)
 }
 
 var _ WriteSetView = (*WriteSet)(nil)

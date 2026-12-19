@@ -114,6 +114,14 @@ func (v *versionMapWriteView) IsEmpty() bool {
 	return v.keys.IsEmpty()
 }
 
+func (v *versionMapWriteView) originAccount(addr accounts.Address) (*accounts.Account, bool) {
+	if v.vm == nil {
+		return nil, false
+	}
+	acc, ok := v.vm.LoadOriginAccount(addr)
+	return acc, ok && acc != nil
+}
+
 func (v *versionMapWriteView) hasPath(path AccountPath) bool {
 	return v.keys.hasPath(path)
 }

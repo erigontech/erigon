@@ -74,6 +74,31 @@ func (rs *StateV3) SetTxNum(txNum uint64) {
 	rs.txNum = txNum
 }
 
+// accountBase returns the stored record of an account that a write overlays, which is also
+// the prev value its history keeps. A record this batch has not changed yet is the block-start
+// record, which the version map already holds as the origin a tx of this block read, so the
+// apply loop does not read the state for it a second time.
+func accountBase(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.TemporalTx, addr accounts.Address, key []byte) ([]byte, error) {
+	if v, _, ok := domains.GetLatestFromMemory(kv.AccountsDomain, key); ok {
+		return v, nil
+	}
+	if origin, ok := writes.originAccount(addr); ok {
+		v := accounts.SerialiseV3(origin)
+		if dbg.AssertEnabled {
+			stored, _, err := domains.GetLatest(kv.AccountsDomain, roTx, key)
+			if err != nil {
+				return nil, err
+			}
+			if !bytes.Equal(v, stored) {
+				panic(fmt.Sprintf("apply: origin of %x is %x, stored record is %x", key, v, stored))
+			}
+		}
+		return v, nil
+	}
+	v, _, err := domains.GetLatest(kv.AccountsDomain, roTx, key)
+	return v, err
+}
+
 // ApplyWrites writes a finalized write-set directly to the shared
 // domains — the single write-set commit path shared by the parallel executor and
 // block production. Writes carry complete account state, so no domain reads are
@@ -258,7 +283,7 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 				acc := accounts.NewAccount()
 				var prev []byte
 				if !d.selfDestruct {
-					v, _, err := domains.GetLatest(kv.AccountsDomain, roTx, address[:])
+					v, err := accountBase(writes, domains, roTx, addr, address[:])
 					if err != nil {
 						return err
 					}
