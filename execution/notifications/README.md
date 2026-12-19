@@ -93,20 +93,16 @@ When the batch is incomplete or the pool's state view is stale, the pool waits f
 committed state matching the announced version before refreshing all pooled senders
 and revalidating frames. If that version has been superseded, transaction membership
 changes are retained for a newer batch; obsolete account values are not applied.
-Complete batches retain the pre-commit path. The embedded pool's latest-batch cache
-overlays announced account records and bytecode on its database read. The default
+Complete batches retain the pre-commit path. The pool's latest-batch cache
+overlays announced account records and bytecode on its database read. The
 standalone rpcdaemon cache uses a batch only when its version matches the request's
-database snapshot. The standalone pool's coherent cache can still select an older
-committed view, delaying sender updates or losing an unwound transaction. Matching
-those reads to the announced view is tracked in
-[issue 26013](https://github.com/erigontech/erigon/issues/26013).
+database snapshot.
 
 ### Consumer Summary
 
 | Consumer | Reads |
 |----------|-------|
 | TxPool | Head, state version, transactions, fees, account/storage/code changes, completeness |
-| kvcache.Coherent | State version, account/storage/code changes, completeness |
 
 ---
 

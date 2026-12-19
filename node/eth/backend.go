@@ -687,7 +687,7 @@ func New(
 		rpcStateCache = options.rpcStateCacheDecorator(rpcStateCache)
 	}
 	httpRpcCfg := stack.Config().Http
-	httpRpcCfg.StateCache.LocalCache = rpcStateCache
+	httpRpcCfg.StateCache = rpcStateCache
 	ethRpcClient, txPoolRpcClient, miningRpcClient, rpcDaemonStateCache, rpcFilters := rpcdaemoncli.EmbeddedServices(
 		ctx,
 		backend.chainDB,

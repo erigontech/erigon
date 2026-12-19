@@ -104,7 +104,7 @@ var stateCacheStr string
 func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 	utils.CobraFlags(rootCmd, debug.Flags, utils.MetricFlags, logging.Flags)
 
-	cfg := &httpcfg.HttpCfg{Sync: ethconfig.Defaults.Sync, Enabled: true, StateCache: kvcache.DefaultCoherentConfig}
+	cfg := &httpcfg.HttpCfg{Sync: ethconfig.Defaults.Sync, Enabled: true}
 	rootCmd.PersistentFlags().StringVar(&cfg.PrivateApiAddr, "private.api.addr", "127.0.0.1:9090", "Erigon's components (txpool, rpcdaemon, sentry, downloader, ...) can be deployed as independent Processes on same/another server. Then components will connect to erigon by this internal grpc API. Example: 127.0.0.1:9090")
 	flags.DirVar(rootCmd.PersistentFlags(), &cfg.DataDir, "datadir", "", "path to Erigon working directory")
 	rootCmd.PersistentFlags().BoolVar(&cfg.GraphQLEnabled, "graphql", false, "enables graphql endpoint (disabled by default)")
@@ -124,7 +124,8 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 	rootCmd.PersistentFlags().UintVar(&cfg.WitnessCacheMaxMB, utils.WitnessCacheMaxMBFlag.Name, utils.WitnessCacheMaxMBFlag.Value, utils.WitnessCacheMaxMBFlag.Usage)
 	rootCmd.PersistentFlags().StringVar(&cfg.TxPoolApiAddr, "txpool.api.addr", "", "txpool api network address, for example: 127.0.0.1:9090 (default: use value of --private.api.addr)")
 
-	rootCmd.PersistentFlags().StringVar(&stateCacheStr, "state.cache", "0MB", "Amount of data to store in StateCache (enabled if no --datadir set). Set 0 to disable StateCache. Defaults to 0MB RAM")
+	rootCmd.PersistentFlags().StringVar(&stateCacheStr, utils.StateCacheFlag.Name, utils.StateCacheFlag.Value, utils.StateCacheFlag.Usage)
+	_ = rootCmd.PersistentFlags().MarkHidden(utils.StateCacheFlag.Name)
 	rootCmd.PersistentFlags().BoolVar(&cfg.GRPCServerEnabled, "grpc", false, "Enable GRPC server")
 	rootCmd.PersistentFlags().StringVar(&cfg.GRPCListenAddress, "grpc.addr", nodecfg.DefaultGRPCHost, "GRPC server listening interface")
 	rootCmd.PersistentFlags().IntVar(&cfg.GRPCPort, "grpc.port", nodecfg.DefaultGRPCPort, "GRPC server listening port")
@@ -195,16 +196,9 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 		if err := utils.CheckCommitmentV3Env(); err != nil {
 			return err
 		}
-		err := cfg.StateCache.CacheSize.UnmarshalText([]byte(stateCacheStr))
-		if err != nil {
-			return fmt.Errorf("state.cache value of %v is not valid", stateCacheStr)
+		if stateCacheStr != utils.StateCacheFlag.Value {
+			log.Warn("[DEPRECATED] --state.cache flag is deprecated and has no effect", "flag", "state.cache", "provided_value", stateCacheStr)
 		}
-
-		err = cfg.StateCache.CodeCacheSize.UnmarshalText([]byte(stateCacheStr))
-		if err != nil {
-			return fmt.Errorf("state.cache value of %v is not valid", stateCacheStr)
-		}
-
 		cfg.WithDatadir = cfg.DataDir != ""
 		if cfg.WithDatadir {
 			cfg.Dirs = datadir.New(cfg.DataDir)
@@ -218,8 +212,6 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 		debug.Exit()
 		return nil
 	}
-
-	cfg.StateCache.MetricsLabel = "rpc"
 
 	return rootCmd, cfg
 }
@@ -300,24 +292,14 @@ func checkDbCompatibility(ctx context.Context, db kv.RoDB, dirs datadir.Dirs) er
 }
 
 func EmbeddedServices(ctx context.Context,
-	erigonDB kv.RoDB, stateCacheCfg kvcache.CoherentConfig,
+	erigonDB kv.RoDB, localCache kvcache.Cache,
 	rpcFiltersConfig rpchelper.FiltersConfig,
 	blockReader dbservices.FullBlockReader, ethBackendServer remoteproto.ETHBACKENDServer, txPoolServer txpoolproto.TxpoolServer,
 	miningServer txpoolproto.MiningServer, stateDiffClient StateChangesClient,
 	logger log.Logger, events *shards.Events,
 ) (eth rpchelper.ApiBackend, txPool txpoolproto.TxpoolClient, mining txpoolproto.MiningClient, stateCache kvcache.Cache, ff *rpchelper.Filters) {
-	switch {
-	case stateCacheCfg.LocalCache != nil:
-		// In-process: read state directly from SharedDomains overlay.
-		// This replaces the coherent cache (kvcache) for embedded mode —
-		// the overlay is always current, has zero memory overhead, and
-		// doesn't need the StateChanges gRPC stream to stay coherent.
-		stateCache = stateCacheCfg.LocalCache
-	case stateCacheCfg.CacheSize > 0:
-		// Remote RPCDaemon: use coherent cache fed by StateChanges stream.
-		stateCache = kvcache.New(stateCacheCfg)
-		subscribeToStateChangesLoop(ctx, stateDiffClient, stateCache)
-	default:
+	stateCache = localCache
+	if stateCache == nil {
 		stateCache = kvcache.NewSnapshotBatchCache()
 		subscribeToStateChangesLoop(ctx, stateDiffClient, stateCache)
 	}
@@ -489,20 +471,14 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 			})
 		}
 		onNewSnapshot()
-
-		stateCache = kvcache.NewSnapshotBatchCache()
 	}
 	// If DB can't be configured - used PrivateApiAddr as remote DB
 	if db == nil {
 		db = remoteKv
 	}
 
+	stateCache = kvcache.NewSnapshotBatchCache()
 	if !cfg.WithDatadir {
-		if cfg.StateCache.CacheSize > 0 {
-			stateCache = kvcache.New(cfg.StateCache)
-		} else {
-			stateCache = kvcache.NewSnapshotBatchCache()
-		}
 		logger.Info("if you run RPCDaemon on same machine with Erigon add --datadir option")
 	}
 

@@ -34,7 +34,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/diagnostics/mem"
 	nodecli "github.com/erigontech/erigon/node/cli"
 	"github.com/erigontech/erigon/node/debug"
@@ -259,7 +258,6 @@ func runDatadirMode(ctx context.Context, logger log.Logger, dataDir, privAPI, lo
 	cfg := &httpcfg.HttpCfg{
 		Sync:                ethconfig.Defaults.Sync,
 		Enabled:             true,
-		StateCache:          kvcache.DefaultCoherentConfig,
 		RpcBatchConcurrency: 2,
 		API:                 []string{"eth", "erigon", "ots", "txpool", "net", "admin", "debug", "trace"}, // APIs needed by MCP tools
 
