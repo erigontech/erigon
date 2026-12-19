@@ -590,6 +590,12 @@ func KnownCfg(networkName string) (*Cfg, bool) {
 	return registry.Get(networkName)
 }
 
+// HasPublishedSnapshots reports whether the chain has a published snapshot source.
+func HasPublishedSnapshots(networkName string) bool {
+	_, ok := knownChains[networkName]
+	return ok
+}
+
 // KnownCfgOrDevnet returns the known config for networkName, falling back to
 // the Mainnet config when the network is not recognised.
 func KnownCfgOrDevnet(networkName string) *Cfg {
@@ -770,6 +776,9 @@ func SetToml(networkName string, toml []byte, local bool) error {
 func GetToml(networkName string) []byte {
 	registry.mu.RLock()
 	defer registry.mu.RUnlock()
+	if len(registry.data[networkName].Items) == 0 {
+		return nil
+	}
 	return registry.raw[networkName]
 }
 

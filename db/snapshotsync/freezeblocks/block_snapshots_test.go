@@ -19,6 +19,8 @@ package freezeblocks
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -27,9 +29,11 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/datastruct/posidx"
+	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -37,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -310,4 +315,87 @@ func TestRemoveIncompatibleIndicesSkipsPositionalVi(t *testing.T) {
 
 	require.NoError(t, RemoveIncompatibleIndices(dirs))
 	require.FileExists(t, path)
+}
+
+func withRetirementManifests(t *testing.T, check func(*testing.T, *BlockRetire, uint64)) {
+	t.Helper()
+	const key = "ERIGON_RETIREMENT_MANIFEST_TEST"
+	if os.Getenv(key) != t.Name() {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=90s")
+		cmd.Env = append(os.Environ(), key+"="+t.Name(), "TMPDIR="+t.TempDir())
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		return
+	}
+	const large = "'v1.1-000000-000500-headers.seg' = 'fc55d608bd9dc67a24caa738dfb6622b63786509'"
+	const small = "'v1.1-000000-000100-headers.seg' = 'fd6ad20d2076c16f7bbf75e8e88fb8346bb34fa9'"
+	require.NoError(t, snapcfg.SetToml(networkname.Mainnet, []byte(large), false))
+	require.NoError(t, snapcfg.SetToml(networkname.Bloatnet, []byte(small), false))
+	require.NoError(t, snapcfg.SetToml(networkname.Sepolia, []byte(large), false))
+	for _, tc := range []struct {
+		public string
+		config *chain.Config
+		limit  uint64
+	}{
+		{networkname.Mainnet, chainspec.Mainnet.Config, 500_000},
+		{networkname.Mainnet, chainspec.Bloatnet.Config, 500_000},
+		{networkname.Bloatnet, chainspec.Mainnet.Config, 100_000},
+		{networkname.Sepolia, chainspec.Bloatnet.Config, 500_000},
+		{"", chainspec.Mainnet.Config, 100_000},
+		{"", chainspec.Sepolia.Config, 100_000},
+	} {
+		t.Run(tc.config.ChainName+"/public="+tc.public, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			cfg := ethconfig.Defaults
+			freezing := cfg.Snapshot
+			freezing.ChainName = tc.public
+			blocks := blocksnapshots.NewRoSnapshots(freezing, dirs.Snap, log.New())
+			defer blocks.Close()
+			db := mdbxtest.NewChainDB(t, dirs.Chaindata)
+			defer db.Close()
+			cc := tc.config.Copy()
+			br := NewBlockRetire(t.Context(), 1, dirs, NewBlockReader(blocks), nil, db, cc, &cfg, nil, nil, log.New())
+			defer br.Close()
+			check(t, br, tc.limit)
+			require.Equal(t, tc.config.ChainName, cc.ChainName)
+		})
+	}
+}
+
+func requireRetirementLimit(t *testing.T, br *BlockRetire, limit uint64) {
+	t.Helper()
+	from, to, ok := br.canRetire(0, 499_999, snaptype2.Enums.Headers)
+	require.True(t, ok)
+	require.Zero(t, from)
+	require.Equal(t, limit, to, "retirement end for public name %q = %d", br.blockReader.FreezingCfg().ChainName, to)
+}
+
+func TestMergeBlocksUsesPublicSegmentLimit(t *testing.T) {
+	withRetirementManifests(t, func(t *testing.T, br *BlockRetire, limit uint64) {
+		blocks := br.snapshots()
+		for from := uint64(0); from < 500_000; from += 100_000 {
+			for _, typ := range blocks.Types() {
+				createTestSegmentFile(t, from, from+100_000, typ.Enum(), blocks.Dir(), version.V1_0, log.New())
+			}
+		}
+		require.NoError(t, blocks.OpenFolder())
+		require.Len(t, blocks.Ranges(true), 5)
+		require.True(t, blocks.TryAcquireRange(snaptype2.Enums.Headers, 0, 500_000))
+		defer blocks.ReleaseRange(snaptype2.Enums.Headers, 0, 500_000)
+		merged, err := br.MergeBlocks(t.Context(), log.LvlDebug, dbservices.NoopSeederClient{})
+		require.NoError(t, err)
+		require.Equal(t, limit == 500_000, merged, "selected 500k merge for public name %q = %t", br.blockReader.FreezingCfg().ChainName, merged)
+	})
+}
+
+func TestBlockRetireUsesManifestLoadedAfterStartup(t *testing.T) {
+	withRetirementManifests(t, func(t *testing.T, br *BlockRetire, limit uint64) {
+		name := br.blockReader.FreezingCfg().ChainName
+		requireRetirementLimit(t, br, limit)
+
+		original := snapcfg.GetToml(name)
+		t.Cleanup(func() { require.NoError(t, snapcfg.SetToml(name, original, false)) })
+		require.NoError(t, snapcfg.SetToml(name, snapcfg.GetToml(networkname.Bloatnet), false))
+		requireRetirementLimit(t, br, 100_000)
+	})
 }

@@ -57,7 +57,6 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
 	"github.com/erigontech/erigon/node/shards"
 	"github.com/erigontech/erigon/p2p"
-	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/protocols/eth"
 	"github.com/erigontech/erigon/p2p/sentry"
 	"github.com/erigontech/erigon/p2p/sentry/libsentry"
@@ -118,9 +117,7 @@ type Config struct {
 	// any chain-specific bootnodes. Not used in external-sentry mode.
 	EthDiscoveryURLs []string
 
-	// ChainName (e.g. "mainnet", "hoodi") selects the chainspec used
-	// to look up bootnodes and DNS network. Sourced from
-	// config.Snapshot.ChainName. Not used in external-sentry mode.
+	// ChainName is the public name for discovery, empty for custom chains or an unmapped --networkid without --chain.
 	ChainName string
 
 	// NodesDir is the node database directory; the Provider appends a
@@ -311,16 +308,10 @@ func (p *Provider) startSharedP2PServer(cfg *p2p.Config, chainBootnodes []string
 		return errors.New("sentry provider: no GrpcServers to back with a shared p2p.Server")
 	}
 
-	// Chain-specific bootnodes — only seeded when the caller hasn't supplied
-	// any (matches the legacy makeP2PServer behaviour). An explicit empty
-	// slice from --bootnodes= is preserved.
-	if cfg.BootstrapNodes == nil && len(chainBootnodes) > 0 {
-		bootstrapNodes, err := enode.ParseNodesFromURLs(chainBootnodes)
-		if err != nil {
-			return fmt.Errorf("sentry provider: parse chain bootnodes: %w", err)
-		}
-		cfg.BootstrapNodes = bootstrapNodes
-		cfg.BootstrapNodesV5 = bootstrapNodes
+	// Seed each missing bootnode list from the chain spec. Preserve an
+	// explicit empty slice from --bootnodes=.
+	if err := sentry.SetDefaultBootnodes(cfg, chainBootnodes); err != nil {
+		return fmt.Errorf("sentry provider: parse chain bootnodes: %w", err)
 	}
 
 	// Apply DNS discovery to each Protocol's DialCandidates, then merge.

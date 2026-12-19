@@ -28,6 +28,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -36,7 +37,10 @@ import (
 	kv2 "github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	chain2 "github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -221,4 +225,34 @@ func TestCompareStatesReturnsDBOpenError(t *testing.T) {
 
 	require.Error(t, compareStates(t.Context(), notDir, notDir))
 	require.Error(t, compareBucketBetweenDatabases(t.Context(), notDir, notDir, kv.TxLookup))
+}
+
+func TestNewSyncLeavesKnownChainSaltForDownloader(t *testing.T) {
+	for _, name := range []string{"sepolia", "mainnet"} {
+		t.Run(name, func(t *testing.T) {
+			dirs := datadir.New(useTestDatadir(t))
+			db := temporaltest.NewTestDB(t, dirs)
+			previousChain, previousSync := chain, syncCfg
+			t.Cleanup(func() { chain, syncCfg = previousChain, previousSync })
+			chain = name
+			_, _, err := genesiswrite.CommitGenesisBlock(db, readGenesis(name), name, dirs, log.New())
+			require.NoError(t, err)
+			salt := filepath.Join(dirs.Snap, "salt-blocks.txt")
+			if err := dir.RemoveFile(salt); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			retire, closeRetire, engine, _, _ := newSync(t.Context(), db, nil, log.New())
+			defer closeRetire()
+			defer engine.Close()
+			reader, _ := retire.(*freezeblocks.BlockRetire).IO()
+			sn := reader.Snapshots().(*blocksnapshots.RoSnapshots)
+			defer sn.Close()
+			if got := sn.Cfg().ChainName; got != name {
+				t.Errorf("newSync snapshot name = %q, want %q", got, name)
+			}
+			if data, err := os.ReadFile(salt); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("newSync on %s created salt-blocks.txt: bytes=%d err=%v", name, len(data), err)
+			}
+		})
+	}
 }

@@ -5,25 +5,26 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
-	g "github.com/anacrolix/generics"
 	"github.com/urfave/cli/v3"
 
+	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/datadir/reset"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
-	"github.com/erigontech/erigon/db/rawdb"
-	"github.com/erigontech/erigon/execution/chain"
-
-	"github.com/erigontech/erigon/cmd/utils"
-	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/snapcfg"
+	chainidentity "github.com/erigontech/erigon/execution/chain/identity"
+	"github.com/erigontech/erigon/execution/state/genesiswrite"
 )
 
 var (
+	errChainDataMissing = errors.New("chaindata does not exist")
+
 	removeLocalFlag = cli.BoolFlag{
 		Name:     "local",
 		Usage:    "(DEPRECATED: use --keep-local-snapshots) --local=false keeps files not described in snapshot set. Chaindata is removed either way.",
@@ -92,35 +93,49 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 
 	dirs := datadir.Open(dataDirPath)
 
-	configChainName, chainNameErr := getChainNameFromChainData(ctx, logger, dirs.Chaindata)
-
-	chainName := cliCtx.String(utils.ChainFlag.Name)
-	// Check the lineage, we don't want to use the mainnet default, but due to how urfave/cli@v2
-	// works we shouldn't randomly re-add the chain flag in the current command context.
-	if isSetLineage(cliCtx, utils.ChainFlag.Name) {
-		if configChainName.Ok && configChainName.Value != chainName {
-			// Pedantic but interesting.
-			logger.Warn("chain name flag and chain config do not match", "flag", chainName, "config", configChainName.Value)
-		}
-		logger.Info("using chain name from flag", "chain", chainName)
-	} else {
-		if chainNameErr != nil {
-			logger.Warn("error getting chain name from chaindata", "err", chainNameErr)
-		}
-		if !configChainName.Ok {
-			return errors.New(
-				"chain flag not set and chain name not found in chaindata. datadir is ready for sync, invalid, or requires chain flag to reset",
-			)
-		}
-		chainName = configChainName.Unwrap()
-		logger.Info("read chain name from config", "chain", chainName)
-	}
-
 	unlock, err := dirs.TryFlock()
 	if err != nil {
 		return fmt.Errorf("failed to lock data dir %v: %w", dirs.DataDir, err)
 	}
 	defer unlock()
+
+	identity, chainNameErr := getChainNameFromChainData(ctx, logger, dirs.Chaindata)
+	if chainNameErr != nil {
+		logger.Warn("error getting chain name from chaindata", "err", chainNameErr)
+		if !errors.Is(chainNameErr, errChainDataMissing) {
+			return fmt.Errorf("cannot read chaindata; remove %s and run snapshots reset again with --chain: %w", dirs.Chaindata, chainNameErr)
+		}
+	}
+
+	// Check the lineage, we don't want to use the mainnet default, but due to how urfave/cli@v2
+	// works we shouldn't randomly re-add the chain flag in the current command context.
+	explicit := isSetLineage(cliCtx, utils.ChainFlag.Name)
+	requested := cliCtx.String(utils.ChainFlag.Name)
+	if explicit {
+		identity = identity.WithExplicitName(requested)
+	}
+	if identity.Kind == chainidentity.Custom {
+		return fmt.Errorf("chaindata contains a custom or unrecognized genesis %s for stored chain %q", identity.Hash, identity.Name)
+	}
+	chainName := identity.PublicName()
+	if explicit {
+		if identity.Kind == chainidentity.Known && chainName != requested {
+			return fmt.Errorf("chain name flag %q does not match stored chain %q", requested, chainName)
+		}
+		chainName = requested
+		logger.Info("using chain name from flag", "chain", chainName)
+	} else {
+		if identity.Kind == chainidentity.Empty {
+			return errors.New(
+				"chain flag not set and chain name not found in chaindata. datadir is ready for sync, invalid, or requires chain flag to reset",
+			)
+		}
+		logger.Info("read chain name from config", "chain", chainName)
+	}
+
+	if !snapcfg.HasPublishedSnapshots(chainName) {
+		return fmt.Errorf("chain %q has no published snapshot source", chainName)
+	}
 
 	err = snapcfg.LoadPreverified(ctx, cliCtx.String(PreverifiedFlag.Name), &dirs, chainName, "")
 	if err != nil {
@@ -176,48 +191,56 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 	return
 }
 
-func getChainNameFromChainData(ctx context.Context, logger log.Logger, chainDataDir string) (_ g.Option[string], err error) {
-	_, err = os.Stat(chainDataDir)
+func getChainNameFromChainData(ctx context.Context, logger log.Logger, chainDataDir string) (chainidentity.Identity, error) {
+	chainDataInfo, err := os.Lstat(chainDataDir)
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			return chainidentity.Identity{}, fmt.Errorf("%w: %s", errChainDataMissing, chainDataDir)
+		}
+		return chainidentity.Identity{}, err
 	}
-	var db kv.RoDB
+	if chainDataInfo.Mode()&os.ModeSymlink != 0 {
+		chainDataInfo, err = os.Stat(chainDataDir)
+		if err != nil {
+			return chainidentity.Identity{}, fmt.Errorf("stat chaindata target: %w", err)
+		}
+	}
+	if !chainDataInfo.IsDir() {
+		return chainidentity.Identity{}, fmt.Errorf("chaindata path is not a directory: %s", chainDataDir)
+	}
+	databasePath := filepath.Join(chainDataDir, "mdbx.dat")
+	databaseInfo, err := os.Lstat(databasePath)
+	if os.IsNotExist(err) {
+		return chainidentity.Identity{}, nil
+	} else if err != nil {
+		return chainidentity.Identity{}, fmt.Errorf("stat chaindata database: %w", err)
+	}
+	if databaseInfo.Mode()&os.ModeSymlink != 0 {
+		if _, err = os.Stat(databasePath); err != nil {
+			return chainidentity.Identity{}, fmt.Errorf("stat chaindata database target: %w", err)
+		}
+	}
 	// Open with only the tables we actually need. Using the full ChaindataTablesCfg
 	// would fail in Accede+Readonly mode if the database was created by an older version
 	// that is missing tables added since then (e.g. GLOAS/ePBS tables added in v3.5.0).
-	db, err = mdbx.New(dbcfg.ChainDB, logger).Path(chainDataDir).
+	db, err := mdbx.New(dbcfg.ChainDB, logger).Path(chainDataDir).
 		Accede(true).
 		WithTableCfg(ChaindataSchemaForGenesis).
 		Open(ctx)
 	if err != nil {
-		err = fmt.Errorf("opening chaindata database: %w", err)
-		return
+		return chainidentity.Identity{}, fmt.Errorf("opening chaindata database: %w", err)
 	}
 	defer db.Close()
-	var chainCfg *chain.Config
 	// See tool.ChainConfigFromDB for another example, but that panics on errors.
+	var result chainidentity.Identity
 	err = db.View(ctx, func(tx kv.Tx) (err error) {
-		genesis, err := rawdb.ReadCanonicalHash(tx, 0)
-		if err != nil {
-			err = fmt.Errorf("reading genesis block hash: %w", err)
-			return
-		}
-		// Do we need genesis block hash here?
-		chainCfg, err = rawdb.ReadChainConfig(tx, genesis)
-		if err != nil {
-			err = fmt.Errorf("reading chain config: %w", err)
-			return
-		}
-		return
+		result, _, err = genesiswrite.ReadGenesisIdentity(tx, nil, nil, true)
+		return err
 	})
 	if err != nil {
-		err = fmt.Errorf("reading chaindata db: %w", err)
-		return
+		return chainidentity.Identity{}, fmt.Errorf("reading chaindata db: %w", err)
 	}
-	if chainCfg == nil {
-		return
-	}
-	return g.Some(chainCfg.ChainName), nil
+	return result, nil
 }
 
 func ChaindataSchemaForGenesis(_ kv.TableCfg) kv.TableCfg {

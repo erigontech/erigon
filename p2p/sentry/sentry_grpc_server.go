@@ -402,21 +402,32 @@ func ConvertH512ToPeerID(h512 *typesproto.H512) [64]byte {
 	return gointerfaces.ConvertH512ToHash(h512)
 }
 
+func SetDefaultBootnodes(cfg *p2p.Config, bootnodes []string) error {
+	// Only fall back to chain-default bootnodes for a nil list.
+	// An empty non-nil slice signals explicit opt-out (e.g., --bootnodes= on the CLI).
+	if len(bootnodes) == 0 || (cfg.BootstrapNodes != nil && cfg.BootstrapNodesV5 != nil) {
+		return nil
+	}
+	nodes, err := enode.ParseNodesFromURLs(bootnodes)
+	if err != nil {
+		return err
+	}
+	if cfg.BootstrapNodes == nil {
+		cfg.BootstrapNodes = nodes
+	}
+	if cfg.BootstrapNodesV5 == nil {
+		cfg.BootstrapNodesV5 = nodes
+	}
+	return nil
+}
+
 func makeP2PServer(
 	p2pConfig p2p.Config,
 	bootnodes []string,
 	protocols []p2p.Protocol,
 ) (*p2p.Server, error) {
-	// Only fall back to chain-default bootnodes when the caller didn't configure
-	// BootstrapNodes at all (nil slice). An empty non-nil slice signals explicit
-	// opt-out (e.g., --bootnodes= on the CLI) and must be preserved.
-	if p2pConfig.BootstrapNodes == nil && len(bootnodes) > 0 {
-		bootstrapNodes, err := enode.ParseNodesFromURLs(bootnodes)
-		if err != nil {
-			return nil, fmt.Errorf("bad bootnodes option: %w", err)
-		}
-		p2pConfig.BootstrapNodes = bootstrapNodes
-		p2pConfig.BootstrapNodesV5 = bootstrapNodes
+	if err := SetDefaultBootnodes(&p2pConfig, bootnodes); err != nil {
+		return nil, fmt.Errorf("bad bootnodes option: %w", err)
 	}
 	p2pConfig.Protocols = protocols
 	return &p2p.Server{Config: p2pConfig}, nil
