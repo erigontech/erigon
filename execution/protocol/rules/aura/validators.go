@@ -223,6 +223,17 @@ func (s *Multi) correctSetByNumber(parentNumber uint64) (uint64, ValidatorSet) {
 	panic("constructor validation ensures that there is at least one validator set for block 0; block 0 is less than any uint; qed")
 }
 
+// contractAddress returns the address of a validator set that is a contract.
+func contractAddress(set ValidatorSet) (common.Address, bool) {
+	switch set := set.(type) {
+	case *ValidatorSafeContract:
+		return set.contractAddress, true
+	case *ValidatorContract:
+		return set.contractAddress, true
+	}
+	return common.Address{}, false
+}
+
 func (s *Multi) get(num uint64) (firstInEpoch bool, set ValidatorSet) {
 	block, set := s.correctSetByNumber(num)
 	firstInEpoch = block == num

@@ -52,6 +52,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/protocol/rules/aura"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -59,6 +60,7 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
+	"github.com/erigontech/erigon/rpc/filters"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 	"github.com/erigontech/erigon/rpc/transactions"
 )
@@ -251,7 +253,26 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 	}
 
 	// Create a simulator instance to help with input sanitisation and execution of the simulated blocks.
-	sim := newSimulator(&req, header, chainConfig, api.dirs, api.engine(), api._txNumReader, api._blockReader, api.logger, api.GasCap, api.ReturnDataLimit, api.evmCallTimeout, commitmentHistory)
+	engine := api.engine()
+	if e, ok := engine.(interface {
+		ForSimulation(history aura.ChainHistory) protocolrules.Engine
+	}); ok {
+		engine = e.ForSimulation(aura.ChainHistory{
+			Logs: func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
+				crit := filters.FilterCriteria{Addresses: []common.Address{contract}, Topics: [][]common.Hash{{topic}}}
+				if err := api.checkLogsAvailable(ctx, tx, from, to, crit); err != nil {
+					return nil, err
+				}
+				return api.getLogsV3(ctx, tx, from, to, crit, 0, 0)
+			},
+			SystemCall: func(number uint64) protocolrules.SystemCall {
+				return func(contract accounts.Address, data []byte) ([]byte, error) {
+					return api.systemCallAfter(ctx, tx, chainConfig, number, contract, data)
+				}
+			},
+		})
+	}
+	sim := newSimulator(&req, header, chainConfig, api.dirs, engine, api._txNumReader, api._blockReader, api.logger, api.GasCap, api.ReturnDataLimit, api.evmCallTimeout, commitmentHistory)
 	simulatedBlocks, err := sim.sanitizeSimulatedBlocks(req.BlockStateCalls)
 	if err != nil {
 		return nil, err
@@ -286,7 +307,8 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 		}
 		blockHashOverrides[current.NumberU64()] = current.Hash()
 		simulatedBlockResults = append(simulatedBlockResults, blockResult)
-		headers[index] = current.Header()
+		// The sealed copy caches its hash for the engine's lookups by hash in the later blocks.
+		headers[index] = current.WithSeal(current.HeaderNoCopy()).HeaderNoCopy()
 		parent = current.Header()
 	}
 
@@ -868,8 +890,8 @@ func (s *simulator) simulateBlock(
 		return protocol.SysCallContractWithBlockContext(contract, data, s.chainConfig, ts, blockCtx, constCall, vmConfig)
 	}
 	chainReader := &simulatedChainReader{
-		Reader: consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger),
-		parent: parent,
+		Reader:  consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger),
+		headers: ancestors,
 	}
 	startState := state.AcquireExec(stateReader, bs, blockNumber, -1)
 	if s.traceTransfers {
@@ -937,7 +959,11 @@ func (s *simulator) simulateBlock(
 		return systemCallCustom(contract, data, endState, header, false)
 	}
 	block, _, err := engine.FinalizeAndAssemble(s.chainConfig, header, endState, txnList, nil,
-		receiptList, withdrawals, nil, systemCall, nil, s.logger)
+		receiptList, withdrawals, chainReader, systemCall, nil, s.logger)
+	// The flag stays set for the block, so this also covers a miss in Initialize.
+	if err == nil && chainReader.missing {
+		err = protocolrules.ErrUnknownAncestor
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1201,18 +1227,45 @@ func (s *simulator) simulateCall(
 	return &callResult, txn, receipt, nil
 }
 
-// simulatedChainReader lets block initialization read the timestamp of a parent
-// built earlier in the same simulation, even when it exists only in memory.
+// simulatedChainReader lets the rules engine read the blocks built earlier in the
+// same simulation, even when they exist only in memory.
 type simulatedChainReader struct {
 	*consensuschain.Reader
-	parent *types.Header
+	headers []*types.Header
+	// missing records a header that was asked for and not found: the AuRa engine reads a missing ancestor as nothing
+	// finalized, or as an epoch without a validator set, so the block would get another root without an error.
+	missing bool
 }
 
 func (s *simulatedChainReader) GetHeader(hash common.Hash, number uint64) *types.Header {
-	if parent := matchingParent(s.parent, hash, number); parent != nil {
-		return parent
+	for _, header := range s.headers {
+		if header := matchingParent(header, hash, number); header != nil {
+			return header
+		}
 	}
 	return s.Reader.GetHeader(hash, number)
+}
+
+func (s *simulatedChainReader) GetHeaderByNumber(number uint64) *types.Header {
+	for _, header := range s.headers {
+		if header.Number.Uint64() == number {
+			return header
+		}
+	}
+	header := s.Reader.GetHeaderByNumber(number)
+	s.missing = s.missing || header == nil
+	return header
+}
+
+func (s *simulatedChainReader) GetHeaderByHash(hash common.Hash) *types.Header {
+	for _, header := range s.headers {
+		if header.Hash() == hash {
+			return header
+		}
+	}
+	header := s.Reader.GetHeaderByHash(hash)
+	s.missing = s.missing || header == nil
+	return header
 }
 
 type simulatedCanonicalReader struct {
@@ -1635,4 +1688,31 @@ func (s *simulator) computeCommitmentFromStateHistory(
 // every call, so used stays within limit; the floor at zero is only a guard.
 func gasLeft(limit, used uint64) uint64 {
 	return limit - min(used, limit)
+}
+
+// systemCallAfter runs a read-only system call on the state after the canonical block number.
+func (api *APIImpl) systemCallAfter(ctx context.Context, tx kv.TemporalTx, chainConfig *chain.Config, number uint64, contract accounts.Address, data []byte) ([]byte, error) {
+	header, err := api._blockReader.HeaderByNumber(ctx, tx, number)
+	if err != nil {
+		return nil, err
+	}
+	if header == nil {
+		return nil, fmt.Errorf("header not found: %d", number)
+	}
+	txNum, err := api._txNumReader.Min(ctx, tx, number+1)
+	if err != nil {
+		return nil, err
+	}
+	reader, err := rpchelper.CreateHistoryStateReaderAtTxNum(ctx, tx, number, txNum, api._txNumReader)
+	if err != nil {
+		return nil, err
+	}
+	getHash := func(n uint64) (common.Hash, error) {
+		hash, ok, err := api._blockReader.CanonicalHash(ctx, tx, n)
+		if err == nil && !ok {
+			err = fmt.Errorf("canonical hash of block %d: %w", n, protocolrules.ErrUnknownAncestor)
+		}
+		return hash, err
+	}
+	return protocol.SysCallContract(contract, data, chainConfig, state.New(reader), header, api.engine(), true, vm.Config{}, getHash)
 }
