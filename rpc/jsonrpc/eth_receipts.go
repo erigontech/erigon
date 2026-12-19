@@ -383,24 +383,24 @@ func applyFiltersV3(txNumsReader rawdbv3.TxNumsReader, tx kv.TemporalTx, begin, 
 	return tx.IndexJoin(q)
 }
 
-func (api *BaseAPI) logHeader(ctx context.Context, tx kv.TemporalTx, number uint64) (*types.Header, *types.Block, error) {
+func (api *BaseAPI) logHeader(ctx context.Context, tx kv.TemporalTx, number uint64) (header *types.Header, block *types.Block, err error) {
 	if !api.remoteBlocks {
-		header, err := api._blockReader.HeaderByNumber(ctx, tx, number)
-		return header, nil, err
+		header, err = api._blockReader.HeaderByNumber(ctx, tx, number)
+	} else if hash, ok, lookupErr := api.logReader().CanonicalHash(ctx, tx, number); lookupErr != nil {
+		return nil, nil, lookupErr
+	} else if ok {
+		block, _, err = api._blockReader.BlockWithSenders(ctx, tx, hash, number)
+		if err == nil && block != nil {
+			if block.Hash() != hash {
+				return nil, nil, fmt.Errorf("block hash mismatch at height %d", number)
+			}
+			header = block.HeaderNoCopy()
+		}
 	}
-	hash, ok, err := api.logReader().CanonicalHash(ctx, tx, number)
-	if err != nil || !ok {
-		return nil, nil, err
+	if err == nil && header == nil {
+		err = fmt.Errorf("header not found: %d", number)
 	}
-	block, _, err := api._blockReader.BlockWithSenders(ctx, tx, hash, number)
-	if err != nil || block == nil {
-		return nil, nil, err
-	}
-	if block.Hash() != hash {
-		return nil, nil, fmt.Errorf("block hash mismatch at height %d", number)
-	}
-	header := block.HeaderNoCopy()
-	return header, block, nil
+	return header, block, err
 }
 
 func (api *BaseAPI) logTxn(ctx context.Context, tx kv.TemporalTx, number uint64, index int, block *types.Block) (types.Transaction, error) {
@@ -457,9 +457,6 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 		if blockNumChanged {
 			if header, block, err = api.logHeader(ctx, tx, blockNum); err != nil {
 				return nil, err
-			}
-			if header == nil {
-				return nil, fmt.Errorf("header not found: %d", blockNum)
 			}
 			txnHashes = nil
 			if b, ok := api.blockTxnHashesLRU.Get(header.Hash()); ok {

@@ -331,9 +331,6 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 			if header, block, err = api.logHeader(ctx, tx, blockNum); err != nil {
 				return nil, err
 			}
-			if header == nil {
-				return nil, fmt.Errorf("header not found: %d", blockNum)
-			}
 			blockHash = header.Hash()
 			timestamp = header.Time
 		}
