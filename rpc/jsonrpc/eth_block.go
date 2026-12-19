@@ -241,7 +241,7 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 			return head, nil
 		}
 		if latest || number == rpc.LatestBlockNumber {
-			head, err := api.fillHeadBlock(ctx, tx, hash, blockNum, fullTx)
+			head, err := api.fillHeadBlock(ctx, hash, blockNum, fullTx)
 			if head != nil || err != nil {
 				return head, err
 			}
@@ -285,27 +285,27 @@ func (api *BaseAPI) marshalBlockTxnHashes(ctx context.Context, tx kv.Tx, hash co
 
 // fillHeadBlock builds and caches the head block once for all the concurrent queries that miss it.
 // It returns nil when the block is not found or cannot be cached.
-func (api *APIImpl) fillHeadBlock(ctx context.Context, tx kv.TemporalTx, hash common.Hash, blockNum uint64, fullTx bool) (*ethapi.RPCBlock, error) {
-	v, err, _ := api.headBlockFill.Do(headBlockFillKey(hash, fullTx), func() (any, error) {
+func (api *APIImpl) fillHeadBlock(ctx context.Context, hash common.Hash, blockNum uint64, fullTx bool) (*ethapi.RPCBlock, error) {
+	return sharedFill(ctx, &api.headBlockFill, headBlockFillKey(hash, fullTx), func(ctx context.Context) (*ethapi.RPCBlock, error) {
 		if head := api.cachedHeadBlock(fullTx, hash); head != nil {
 			return head, nil
 		}
-		// Callers that share the fill must not fail because the first one was cancelled.
-		ctx := context.WithoutCancel(ctx)
+		tx, err := api.beginFillTx(ctx)
+		if tx == nil || err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
 		var response *ethapi.RPCBlock
 		if fullTx {
 			b, err := api.readBlock(ctx, tx, hash, blockNum, true)
 			if err != nil || b == nil || hasFrameTxn(b) {
-				return (*ethapi.RPCBlock)(nil), err
+				return nil, err
 			}
 			if response, err = api.marshalBlock(ctx, tx, b, true, true); err != nil {
 				return nil, err
 			}
-		} else {
-			var err error
-			if response, err = api.marshalBlockTxnHashes(ctx, tx, hash, blockNum); err != nil || response == nil {
-				return response, err
-			}
+		} else if response, err = api.marshalBlockTxnHashes(ctx, tx, hash, blockNum); err != nil || response == nil {
+			return nil, err
 		}
 		if err := response.PreEncode(); err != nil {
 			return nil, err
@@ -313,10 +313,6 @@ func (api *APIImpl) fillHeadBlock(ctx context.Context, tx kv.TemporalTx, hash co
 		publishHeadBlock(api.headBlockCache(fullTx), response)
 		return response, nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	return v.(*ethapi.RPCBlock), nil
 }
 
 func headBlockFillKey(hash common.Hash, fullTx bool) string {

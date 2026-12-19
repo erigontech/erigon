@@ -54,6 +54,7 @@ import (
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/filters"
 	"github.com/erigontech/erigon/rpc/jsonrpc/receipts"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
@@ -150,7 +151,7 @@ func TestPersistedReceiptWithTxNumAsIndex(t *testing.T) {
 			require.NoError(t, err)
 			defer tx.Rollback()
 			for i := range 3 {
-				r, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, i, minTxNum+1+uint64(i))
+				r, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, i, minTxNum+1+uint64(i), common.Hash{})
 				require.NoError(t, err)
 				require.Equal(t, i != 1 || tc.served, ok, "transaction %d", i)
 				if ok {
@@ -1055,6 +1056,49 @@ func TestErigonGetLatestLogsBlockLogIndex(t *testing.T) {
 	}
 }
 
+func TestGetLogsTakesTxnHashesFromBlockTxnHashesCache(t *testing.T) {
+	enableHistoricalRCache(t)
+	m := newLatestLogsTestChain(t)
+	crit := filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(1)}
+	want, err := logsOf(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetLogs(m.Ctx, crit))
+	require.NoError(t, err)
+	require.Len(t, want, 3)
+	requirePersistedReceipt(t, m, newBaseApiForTest(m))
+
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cached=%t", cached), func(t *testing.T) {
+			var hashCalls int
+			reader := countingTxnHashReader{m.BlockReader, &hashCalls}
+			base := NewBaseApi(nil, m.StateCache, reader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
+			if cached {
+				tx, err := m.DB.BeginTemporalRo(m.Ctx)
+				require.NoError(t, err)
+				defer tx.Rollback()
+				_, err = base.readBlockTxnHashes(m.Ctx, tx, want[0].BlockHash, 1)
+				require.NoError(t, err)
+			}
+			got, err := logsOf(newEthApiForTest(base, m.DB, nil, nil).GetLogs(m.Ctx, crit))
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+			if cached {
+				require.Zero(t, hashCalls)
+			} else {
+				require.Equal(t, 3, hashCalls)
+			}
+		})
+	}
+}
+
+type countingTxnHashReader struct {
+	dbservices.FullBlockReader
+	calls *int
+}
+
+func (r countingTxnHashReader) TxnHashByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum, txNum uint64, txIndex int) (common.Hash, bool, error) {
+	*r.calls++
+	return r.FullBlockReader.TxnHashByIdxInBlock(ctx, tx, blockNum, txNum, txIndex)
+}
+
 func enableHistoricalRCache(t *testing.T) {
 	saved, assertEnabled := statecfg.Schema.RCacheDomain, dbg.AssertEnabled
 	statecfg.EnableHistoricalRCache()
@@ -1072,7 +1116,7 @@ func requirePersistedReceipt(t *testing.T, m *execmoduletester.ExecModuleTester,
 	require.NoError(t, err)
 	txNum, err := base._txNumReader.Min(m.Ctx, tx, 1)
 	require.NoError(t, err)
-	_, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, 0, txNum+1)
+	_, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, 0, txNum+1, common.Hash{})
 	require.NoError(t, err)
 	require.True(t, ok)
 }
@@ -1180,7 +1224,7 @@ func TestPersistedReceiptDoesNotCacheReceiptReadFromAnotherFork(t *testing.T) {
 	txNum++
 	require.NoError(t, rawdb.WriteCanonicalHash(doms.BlockOverlay(), common.Hash{0xf0}, 1))
 
-	_, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, 0, txNum)
+	_, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, 0, txNum, common.Hash{})
 	require.NoError(t, err)
 	require.True(t, ok)
 	_, cached := base.receiptsGenerator.TryGetCachedReceipt(header.Hash(), txNum, 0)
