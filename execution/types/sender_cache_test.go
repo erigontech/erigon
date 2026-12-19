@@ -17,6 +17,7 @@
 package types
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -36,6 +37,13 @@ func signedSenderCacheTx(t *testing.T, signer *Signer, nonce uint64) (Transactio
 	txn, err := SignTx(NewEIP1559Transaction(*chainID, nonce, common.Address{1}, new(uint256.Int), 21_000, new(uint256.Int), new(uint256.Int), nil), *signer, key)
 	require.NoError(t, err)
 	return txn, accounts.InternAddress(crypto.PubkeyToAddress(key.PublicKey))
+}
+
+// withHash returns a copy of txn with the given cached hash and a junk signature.
+func withHash(txn Transaction, hash common.Hash) Transaction {
+	forged := withForeignSignature(txn, 0).(*DynamicFeeTransaction)
+	forged.setCachedHash(&hash)
+	return forged
 }
 
 // withForeignSignature keeps txn's hash but swaps in a junk signature, so recovering it would not give txn's sender.
@@ -105,4 +113,55 @@ func TestSenderCacheKeepsSignerChecks(t *testing.T) {
 
 	_, err = c.Sender(secp256k1.DefaultContext, LatestSignerForChainID(uint256.NewInt(2)), txn)
 	require.ErrorIs(t, err, ErrInvalidChainId, "a cache hit still runs the block signer's checks")
+}
+
+func TestSenderCacheSlotCollision(t *testing.T) {
+	signer := LatestSignerForChainID(uint256.NewInt(1))
+	a, aSender := signedSenderCacheTx(t, signer, 0)
+	b, bSender := signedSenderCacheTx(t, signer, 1)
+	c := NewSenderCache()
+	_, err := c.Recover(signer, a)
+	require.NoError(t, err)
+
+	sameSlot := a.Hash()
+	sameSlot[31] ^= 1
+	from, _ := c.Sender(secp256k1.DefaultContext, signer, withHash(a, sameSlot))
+	require.NotEqual(t, aSender, from, "another hash in the same slot does not get the cached sender")
+
+	bInSlot := b.(*DynamicFeeTransaction).copy()
+	bInSlot.setCachedHash(&sameSlot)
+	from, err = c.Recover(signer, bInSlot)
+	require.NoError(t, err)
+	require.Equal(t, bSender, from)
+	from, _ = c.Sender(secp256k1.DefaultContext, signer, withForeignSignature(a, 0))
+	require.NotEqual(t, aSender, from, "a colliding entry replaced a's entry")
+}
+
+func TestSenderCacheConcurrentFillAndRead(t *testing.T) {
+	signer := LatestSignerForChainID(uint256.NewInt(1))
+	const n = 64
+	txns := make([]Transaction, n)
+	senders := make([]accounts.Address, n)
+	for i := range txns {
+		txns[i], senders[i] = signedSenderCacheTx(t, signer, uint64(i))
+	}
+	c := NewSenderCache()
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range txns {
+				var from accounts.Address
+				var err error
+				if (i+g)%2 == 0 {
+					from, err = c.Recover(signer, txns[i])
+				} else {
+					from, err = c.Sender(secp256k1.DefaultContext, signer, txns[i])
+				}
+				if err != nil || from != senders[i] {
+					t.Errorf("tx %d: got %v, %v; want %v", i, from, err, senders[i])
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

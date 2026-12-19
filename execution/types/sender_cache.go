@@ -17,7 +17,8 @@
 package types
 
 import (
-	lru "github.com/hashicorp/golang-lru/v2"
+	"encoding/binary"
+
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
@@ -30,15 +31,11 @@ const senderCacheSize = 131_072
 // SenderCache maps a tx hash to the sender recovered from that tx's signature.
 // A nil *SenderCache recovers every sender.
 type SenderCache struct {
-	senders *lru.Cache[common.Hash, accounts.Address]
+	senders *common.DirectMapped[common.Hash, accounts.Address]
 }
 
 func NewSenderCache() *SenderCache {
-	senders, err := lru.New[common.Hash, accounts.Address](senderCacheSize)
-	if err != nil {
-		panic(err)
-	}
-	return &SenderCache{senders: senders}
+	return &SenderCache{senders: common.NewDirectMapped[common.Hash, accounts.Address](senderCacheSize)}
 }
 
 // Sender is Signer.SenderWithContext that skips ecrecover for a tx whose sender Recover already recovered.
@@ -60,12 +57,13 @@ func (c *SenderCache) recoverPlain(context *secp256k1.Context, txn Transaction, 
 	}
 	// The tx hash covers the signature, so a hit means the same signature and the same sender.
 	hash := txn.Hash()
-	if sender, ok := c.senders.Get(hash); ok {
+	slot := binary.BigEndian.Uint64(hash[:8])
+	if sender, ok := c.senders.Get(slot, hash); ok {
 		return sender, nil
 	}
 	sender, err := recoverPlain(context, txn.SigningHash(chainID), r, s, v, homestead)
 	if err == nil && fill {
-		c.senders.Add(hash, sender)
+		c.senders.Put(slot, hash, sender)
 	}
 	return sender, err
 }
