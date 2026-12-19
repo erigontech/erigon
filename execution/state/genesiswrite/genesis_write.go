@@ -80,16 +80,16 @@ func (e *GenesisMismatchError) Error() string {
 // Above block 0, conflicting configuration changes return *chain.ConfigCompatError
 // and the rejected configuration. Other errors may return a nil configuration.
 func CommitGenesisBlock(db kv.RwDB, genesis *types.Genesis, chainName string, dirs datadir.Dirs, logger log.Logger) (*chain.Config, *types.Block, error) {
-	return CommitGenesisBlockWithOverride(db, genesis, chainName, nil, nil, false, dirs, logger)
+	return CommitGenesisBlockWithOverride(db, genesis, chainName, nil, nil, nil, false, dirs, logger)
 }
 
-func CommitGenesisBlockWithOverride(db kv.RwDB, genesis *types.Genesis, chainName string, overrideOsakaTime, overrideAmsterdamTime *uint64, keepStoredChainConfig bool, dirs datadir.Dirs, logger log.Logger) (*chain.Config, *types.Block, error) {
+func CommitGenesisBlockWithOverride(db kv.RwDB, genesis *types.Genesis, chainName string, overrideOsakaTime, overrideAmsterdamTime, overrideBogotaTime *uint64, keepStoredChainConfig bool, dirs datadir.Dirs, logger log.Logger) (*chain.Config, *types.Block, error) {
 	tx, err := db.BeginRw(context.Background())
 	if err != nil {
 		return nil, nil, err
 	}
 	defer tx.Rollback()
-	c, b, err := WriteGenesisBlock(tx, genesis, chainName, overrideOsakaTime, overrideAmsterdamTime, keepStoredChainConfig, dirs, logger)
+	c, b, err := WriteGenesisBlock(tx, genesis, chainName, overrideOsakaTime, overrideAmsterdamTime, overrideBogotaTime, keepStoredChainConfig, dirs, logger)
 	if err != nil {
 		return c, b, err
 	}
@@ -113,7 +113,7 @@ func configOrDefault(g *types.Genesis, chainName string, genesisHash common.Hash
 	return chain.AllProtocolChanges
 }
 
-func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, overrideOsakaTime, overrideAmsterdamTime *uint64, keepStoredChainConfig bool, dirs datadir.Dirs, logger log.Logger) (*chain.Config, *types.Block, error) {
+func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, overrideOsakaTime, overrideAmsterdamTime, overrideBogotaTime *uint64, keepStoredChainConfig bool, dirs datadir.Dirs, logger log.Logger) (*chain.Config, *types.Block, error) {
 	if err := rawdb.WriteGenesisIfNotExist(tx, genesis); err != nil {
 		return nil, nil, err
 	}
@@ -138,6 +138,9 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		}
 		if overrideAmsterdamTime != nil {
 			config.AmsterdamTime = overrideAmsterdamTime
+		}
+		if overrideBogotaTime != nil {
+			config.BogotaTime = overrideBogotaTime
 		}
 	}
 
@@ -243,7 +246,7 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		// Changes to timestamp-based rules require the head's time, not its number.
 		// An unreadable head header does not prevent startup when those rules are unchanged.
 		var headTime uint64
-		if !storedCfg.SameTimestampForks(newCfg) {
+		if !storedCfg.SameTimestampRules(newCfg) {
 			var err error
 			if headTime, err = headTimestamp(tx, headHash, *height, chainName, dirs, logger); err != nil {
 				return newCfg, storedGenesis, err

@@ -18,6 +18,7 @@ package chain
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -279,6 +280,31 @@ func TestBlobParameterDencunAndPectraAtGenesis(t *testing.T) {
 	assert.Equal(t, uint64(6), c.GetTargetBlobsPerBlock(0))
 	assert.Equal(t, uint64(9), c.GetMaxBlobsPerBlock(0))
 	assert.Equal(t, uint64(5007716), c.GetBlobGasPriceUpdateFraction(0))
+}
+
+func TestPQRegistrationContractConflictMessage(t *testing.T) {
+	defaults := &Config{BogotaTime: common.NewUint64(100)}
+	zero := common.Address{}
+
+	t.Run("validator override", func(t *testing.T) {
+		next := defaults.Copy()
+		next.ValidatorPQRegistrationContract = &zero
+		err := defaults.CheckCompatible(next, 1, 100)
+		want := fmt.Sprintf("mismatching EIP-8483 validator PQ registration contract in database (have %s, want %s, rewindto timestamp 99)",
+			params.ValidatorPQRegistrationAddress, zero)
+		require.EqualError(t, err, want)
+	})
+
+	t.Run("builder reset alongside a block conflict", func(t *testing.T) {
+		stored := defaults.Copy()
+		stored.BuilderPQRegistrationContract = &zero
+		stored.HomesteadBlock = common.NewUint64(1)
+		err := stored.CheckCompatible(defaults, 1, 100)
+		want := fmt.Sprintf("mismatching EIP-8483 builder PQ registration contract in database (have %s, want %s, rewindto timestamp 99)",
+			zero, params.BuilderPQRegistrationAddress)
+		require.ErrorContains(t, err, "mismatching Homestead fork block")
+		require.ErrorContains(t, err, want)
+	})
 }
 
 func TestCheckConfigForkOrder(t *testing.T) {
