@@ -63,8 +63,8 @@ func dialSequencer(ctx context.Context, chainConfig *chain.Config, chain *derive
 // compose the effects of the transactions held under engine, for the
 // sequencer of c, this node's own when c names none. It returns the fronts of
 // c taking the cross-chain transactions, and the release of the composer's L1
-// node.
-func buildProcess(ctx context.Context, p *compose.Process, chainConfig *chain.Config, engine rules.Engine, c *eez.ComposerProcessConfig, backend *eth.Ethereum, held *composer.HeldPool, chain *deriver.ExecChain, f *follower.Follower, l1Moved <-chan struct{}, logger log.Logger) ([]front, func(), error) {
+// node. l1Node and l2Node are newComposer's.
+func buildProcess(ctx context.Context, p *compose.Process, chainConfig *chain.Config, engine rules.Engine, c *eez.ComposerProcessConfig, l1Node, l2Node localNode, backend *eth.Ethereum, held *composer.HeldPool, chain *deriver.ExecChain, f *follower.Follower, l1Moved <-chan struct{}, logger log.Logger) ([]front, func(), error) {
 	pool := backend.TxPool()
 	if pool == nil {
 		return nil, nil, errors.New("the composer needs the txpool")
@@ -75,7 +75,7 @@ func buildProcess(ctx context.Context, p *compose.Process, chainConfig *chain.Co
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", eez.ErrConfig, err)
 	}
-	comp, fronts, closeL1, err := newComposer(ctx, chainConfig, engine, c.Fronts, proposer.Inputs, f, chain, held, l1Moved, c.Sequencer != "", logger)
+	comp, fronts, closeL1, err := newComposer(ctx, chainConfig, engine, c.Fronts, l1Node, l2Node, proposer.Inputs, f, chain, held, l1Moved, c.Sequencer != "", logger)
 	if err != nil {
 		return nil, nil, err
 	}

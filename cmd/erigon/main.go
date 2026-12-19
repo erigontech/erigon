@@ -137,9 +137,9 @@ func runErigon(ctx context.Context, cliCtx *cli.Command) (err error) {
 	}
 	var followerSvc interface{ Err() error }
 	if standalone {
-		followerSvc, err = startStandalone(ctx, ethNode, eezCfg, eezAPI, nodeCfg.Dirs, ethCfg.Sync.LoopBlockLimit, slices.Contains(nodeCfg.Http.API, "debug"), logger)
+		followerSvc, err = startStandalone(ctx, ethNode, nodeCfg, eezCfg, eezAPI, ethCfg.Sync.LoopBlockLimit, logger)
 	} else if eezCfg != nil {
-		followerSvc, err = startAllInOne(ctx, ethNode, nodeCfg.Dirs, l2NodeCfg, l2EthCfg, eezCfg, eezAPI, logger, cliCtx)
+		followerSvc, err = startAllInOne(ctx, ethNode, nodeCfg, l2NodeCfg, l2EthCfg, eezCfg, eezAPI, logger, cliCtx)
 	}
 	if err != nil {
 		ethNode.Close()

@@ -200,7 +200,7 @@ var (
 	}
 	L1BuilderFlag = cli.StringFlag{
 		Name:  "eez.l1.builder",
-		Usage: "eth_sendBundle endpoint the batches are sent to; --eez.l1.rpc when unset, whose pool takes them when it has no bundles",
+		Usage: "eth_sendBundle endpoint the batches are sent to; --eez.l1.rpc when unset, or with --eez.chain the L1 chain of this node. An L1 node without bundles takes them in its pool, for development only",
 	}
 	L1PriorityFeeFlag = cli.Uint64Flag{
 		Name:  "eez.l1.priorityfee",
@@ -219,7 +219,7 @@ var (
 	}
 	ComposerL1FrontFlag = cli.StringFlag{
 		Name:  "eez.composer.l1front",
-		Usage: "host:port of the L1 front, where wallets send the L1 transactions that call into the chain; set, steady Sync blocks carry their effects. Forwards other requests to an http(s) --eez.l1.rpc",
+		Usage: "host:port of the L1 front, where wallets send the L1 transactions that call into the chain; set, steady Sync blocks carry their effects. Forwards other requests to an http(s) --eez.l1.rpc, or with --eez.chain to the L1 chain of this node",
 	}
 	ComposerExpectExternalFlag = cli.BoolFlag{
 		Name:  "eez.composer.expectexternal",
@@ -227,7 +227,7 @@ var (
 	}
 	ComposerL2FrontFlag = cli.StringFlag{
 		Name:  "eez.composer.l2front",
-		Usage: "host:port of the L2 front, where wallets send the chain's transactions that call L1, with --eez.composer.l2rpc; rollup0 chains only",
+		Usage: "host:port of the L2 front, where wallets send the chain's transactions that call L1; rollup0 chains only",
 	}
 	ComposeListenFlag = cli.StringFlag{
 		Name:  "eez.compose.listen",
@@ -276,7 +276,7 @@ var (
 	}
 	ComposerL2RPCFlag = cli.StringFlag{
 		Name:  "eez.composer.l2rpc",
-		Usage: "http(s) URL of the chain's JSON-RPC, which the L2 front reads and forwards to",
+		Usage: "http(s) URL of the chain's JSON-RPC, which the L2 front reads and forwards to; this node's own eth API when unset",
 	}
 	BatchMaxGasFlag = cli.Uint64Flag{
 		Name:  "eez.batch.maxgas",
@@ -410,12 +410,13 @@ func (c *ComposerConfig) Composes() bool { return c.Takes() || c.ComposeListen !
 
 // Fronts is where a composer reads L1 and takes cross-chain transactions.
 type Fronts struct {
-	// L1 is the URL of the L1 node the composer reads.
+	// L1 is the URL of the L1 node the composer reads, empty for the L1 chain
+	// of an all-in-one node.
 	L1 string
 	// L1Front, when set, is where the L1 front listens.
 	L1Front string
 	// L2Front, when set, is where the L2 front listens; it reads and
-	// forwards to the chain's JSON-RPC at L2RPC.
+	// forwards to the chain's JSON-RPC at L2RPC, or to this node's own.
 	L2Front, L2RPC string
 }
 
@@ -761,11 +762,9 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 		}
 		return nil, nil
 	}
-	if cmd.String(ChainFlag.Name) != "" {
-		return nil, fmt.Errorf("%w: --%s runs on a node of its own, not beside its L1 (--%s)", ErrConfig, ComposerFlag.Name, ChainFlag.Name)
-	}
+	// Beside its L1, the composer posts through that chain.
 	node := cmd.String(L1RPCFlag.Name)
-	if node == "" {
+	if node == "" && cmd.String(ChainFlag.Name) == "" {
 		return nil, fmt.Errorf("%w: --%s posts through the L1 node of --%s", ErrConfig, ComposerFlag.Name, L1RPCFlag.Name)
 	}
 	c := &ComposerConfig{
@@ -806,7 +805,7 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 		c.Builder = node
 	}
 	// eth_sendBundle goes over HTTP.
-	if !isHTTP(c.Builder) {
+	if c.Builder != "" && !isHTTP(c.Builder) {
 		return nil, fmt.Errorf("%w: --%s %q is not an http(s) URL; set it beside a websocket --%s", ErrConfig, L1BuilderFlag.Name, l1.RedactURL(c.Builder), L1RPCFlag.Name)
 	}
 	for _, f := range []*cli.StringFlag{&PosterKeyFileFlag, &AttestersFlag} {
@@ -843,7 +842,8 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 }
 
 // check checks the fronts' addresses and upstreams: the L1 front forwards
-// to L1, the L2 front reads and forwards to L2RPC.
+// to L1, the L2 front reads and forwards to L2RPC, each to the chain in this
+// process when unset.
 func (f Fronts) check() error {
 	for _, a := range []struct {
 		flag *cli.StringFlag
@@ -854,13 +854,11 @@ func (f Fronts) check() error {
 		}
 	}
 	switch {
-	case f.L2Front != "" && f.L2RPC == "":
-		return fmt.Errorf("%w: --%s reads the chain through --%s", ErrConfig, ComposerL2FrontFlag.Name, ComposerL2RPCFlag.Name)
 	case f.L2RPC != "" && f.L2Front == "":
 		return fmt.Errorf("%w: --%s serves --%s", ErrConfig, ComposerL2RPCFlag.Name, ComposerL2FrontFlag.Name)
 	case f.L2RPC != "" && !isHTTP(f.L2RPC):
 		return fmt.Errorf("%w: --%s %q is not an http(s) URL", ErrConfig, ComposerL2RPCFlag.Name, l1.RedactURL(f.L2RPC))
-	case f.L1Front != "" && !isHTTP(f.L1):
+	case f.L1Front != "" && f.L1 != "" && !isHTTP(f.L1):
 		// The front forwards over HTTP.
 		return fmt.Errorf("%w: --%s forwards to --%s over http(s), not %s", ErrConfig, ComposerL1FrontFlag.Name, L1RPCFlag.Name, l1.RedactURL(f.L1))
 	}
@@ -888,11 +886,9 @@ func composerProcessConfig(cmd *cli.Command) (*ComposerProcessConfig, error) {
 		return nil, fmt.Errorf("%w: --%s requires --%s", ErrConfig, ComposerSequencerFlag.Name, ComposerFlag.Name)
 	case cmd.Bool(SequencerFlag.Name):
 		return nil, fmt.Errorf("%w: --%s names a remote sequencer; with --%s the composer runs in the sequencer's process", ErrConfig, ComposerSequencerFlag.Name, SequencerFlag.Name)
-	case cmd.String(ChainFlag.Name) != "":
-		return nil, fmt.Errorf("%w: --%s runs on a node of its own, not beside its L1 (--%s)", ErrConfig, ComposerSequencerFlag.Name, ChainFlag.Name)
 	case !cmd.IsSet(SequencerAddressFlag.Name):
 		return nil, fmt.Errorf("%w: --%s requires --%s: the composer follows only the heads the sequencer signs", ErrConfig, ComposerSequencerFlag.Name, SequencerAddressFlag.Name)
-	case node == "":
+	case node == "" && cmd.String(ChainFlag.Name) == "":
 		return nil, fmt.Errorf("%w: --%s composes against the L1 node of --%s", ErrConfig, ComposerSequencerFlag.Name, L1RPCFlag.Name)
 	}
 	for _, f := range append(slices.Clone(composerFlags), &P2PListenFlag, &P2PPeersFlag, &SequencerRPCFlag) {

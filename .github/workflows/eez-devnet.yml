@@ -8,7 +8,8 @@ name: EEZ devnet
 # never gates. T-CMP-6 composes the chain with Erigon against a manager
 # requiring a reference attester and eez attester (eez/tools/devnet/quorum.sh);
 # T-CMP-10 runs the same with the composing in two Erigon composer processes
-# of their own, over compose.v1 (COMPOSER_SEQUENCER_SPLIT=1).
+# of their own, over compose.v1 (COMPOSER_SEQUENCER_SPLIT=1), T-CMP-9 with the
+# enclave's L1 joined by the composing node itself (ALL_IN_ONE=1).
 #
 # eez-ci-gate.yml calls it: on pushes to <prefix>/eez and on request on any
 # branch. main carries no copy, so it takes no trigger of its own.
@@ -174,8 +175,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # split: the composing in two Erigon composer processes of their own.
-        composing: [in-process, split]
+        # split: the composing in two Erigon composer processes of their own;
+        # all-in-one: in the process that also runs its L1.
+        composing: [in-process, split, all-in-one]
     steps:
       - name: Check out Erigon
         uses: actions/checkout@v7
@@ -231,6 +233,7 @@ jobs:
           EEZ: ${{ github.workspace }}/build/bin/eez
           OUT: ${{ github.workspace }}/quorum
           COMPOSER_SEQUENCER_SPLIT: ${{ matrix.composing == 'split' && '1' || '0' }}
+          ALL_IN_ONE: ${{ matrix.composing == 'all-in-one' && '1' || '0' }}
         run: bash eez/tools/devnet/quorum.sh
 
       # The script dumps the enclave on exit; a job timeout skips that.

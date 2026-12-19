@@ -130,10 +130,8 @@ func newFront(t *testing.T, direction composer.Direction) *harness {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	h := &harness{src: &source{chainID: chainID, balance: math.MaxUint64}, up: &upstream{}, key: key, cap: 16_777_216, capped: true}
-	up := httptest.NewServer(h.up)
-	t.Cleanup(up.Close)
 	h.front = &Front{
-		Direction: direction, ChainID: chainID, Pool: composer.NewHeldPool(noBlock, log.New()), Source: h.src, Upstream: up.URL,
+		Direction: direction, ChainID: chainID, Pool: composer.NewHeldPool(noBlock, log.New()), Source: h.src, Upstream: h.up,
 		GasCap: func() (uint64, bool, error) { return h.cap, h.capped, h.capError },
 		Info:   json.RawMessage(`{"version":"test"}`), Logger: log.New(),
 	}
@@ -492,13 +490,14 @@ func TestFrontRouting(t *testing.T) {
 	})
 }
 
-// TestFrontAnswersCrossOrigin: an answer the front gives itself is
-// readable cross-origin, as a forwarded one is.
+// TestFrontAnswersCrossOrigin: an answer, the front's or forwarded, is
+// readable cross-origin.
 func TestFrontAnswersCrossOrigin(t *testing.T) {
 	h := newFront(t, composer.Inbound)
 	for _, body := range []string{
 		`{"jsonrpc":"2.0","id":1,"method":"eez_composerInfo"}`,
 		`{"jsonrpc":"2.0","id":1,"method":"net_version"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}`,
 		`[]`,
 	} {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, h.url, strings.NewReader(body))
@@ -513,14 +512,39 @@ func TestFrontAnswersCrossOrigin(t *testing.T) {
 	require.Equal(t, -32600, a.Error.Code)
 }
 
+// TestRemote: a remote source chain gets the request as it came and its
+// answer goes back as it is, its status included.
+func TestRemote(t *testing.T) {
+	const body = `{"jsonrpc":"2.0","id":3,"method":"eth_blockNumber","params":[]}`
+	var got *http.Request
+	var raw []byte
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r
+		raw, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"busy":true}`)
+	}))
+	t.Cleanup(up.Close)
+	h := newFront(t, composer.Inbound)
+	h.front.Upstream = Remote(up.URL+"/v1", log.New())
+	status, _, answer := h.post(t, body)
+	require.Equal(t, http.StatusServiceUnavailable, status)
+	require.JSONEq(t, `{"busy":true}`, answer)
+	require.Equal(t, body, string(raw))
+	require.Equal(t, http.MethodPost, got.Method)
+	require.Equal(t, "/v1", got.URL.Path)
+	require.Equal(t, int64(len(body)), got.ContentLength)
+	require.Equal(t, "application/json", got.Header.Get("Content-Type"))
+}
+
 // TestFrontRedactsItsUpstream: a failed forward logs no part of the
 // upstream's URL past its host.
 func TestFrontRedactsItsUpstream(t *testing.T) {
 	h := newFront(t, composer.Inbound)
 	var logs bytes.Buffer
-	h.front.Logger = log.New()
-	h.front.Logger.SetHandler(log.StreamHandler(&logs, log.TerminalFormatNoColor()))
-	h.front.Upstream = "http://127.0.0.1:1/v1/secret-key"
+	logger := log.New()
+	logger.SetHandler(log.StreamHandler(&logs, log.TerminalFormatNoColor()))
+	h.front.Upstream = Remote("http://127.0.0.1:1/v1/secret-key", logger)
 	status, _, _ := h.post(t, `{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"}`)
 	require.Equal(t, http.StatusBadGateway, status)
 	require.Contains(t, logs.String(), "eez.ingress.upstream")

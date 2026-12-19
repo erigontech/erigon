@@ -17,6 +17,10 @@
 # nodes peer over devp2p: a transfer sent to the sequencer, whose pool only
 # its fallback blocks draw on, must reach a composer's block by gossip.
 #
+# T-CMP-9 with ALL_IN_ONE=1: the single process also runs the L1 it settles
+# on, joining the enclave's as an execution and consensus peer, and reads it,
+# takes the fronts' transactions and forwards their requests in process.
+#
 #   ROLLUP0           eez-rollup0 checkout, for its devnet args
 #   ERIGON, EEZ       erigon and eez binaries under test
 #   OUT               directory for the logs and the report
@@ -27,6 +31,7 @@
 #   COMPOSER_SEQUENCER_SPLIT
 #                     1 runs two composer processes beside the sequencer,
 #                     over compose.v1
+#   ALL_IN_ONE        1 runs the L1 in the sequencer's process
 #
 # Requires kurtosis, docker, cast, jq, curl and openssl, and the images
 # eez-deploy:ci, eez-proof-signer:ci and eez-node:ci.
@@ -43,6 +48,9 @@ L1_FRONT=http://$L1_FRONT_ADDR
 L2_FRONT=http://$L2_FRONT_ADDR
 ATTESTER=127.0.0.1:15061
 COMPOSER_SEQUENCER_SPLIT="${COMPOSER_SEQUENCER_SPLIT:-0}"
+ALL_IN_ONE="${ALL_IN_ONE:-0}"
+# The L1 of an all-in-one node.
+OWN_L1=http://127.0.0.1:18645
 COMPOSER_DATADIR="$OUT/composer"
 COMPOSER_RPC=http://127.0.0.1:18645
 COMPOSER2_DATADIR="$OUT/composer2"
@@ -56,6 +64,7 @@ WITHDRAWAL_FRONT=$L2_FRONT
 # Pure-L2 transactions go to the node that builds the blocks.
 USER_RPC=$ERIGON_RPC
 [ "$COMPOSER_SEQUENCER_SPLIT" = 1 ] && USER_RPC=$COMPOSER_RPC
+[ "$ALL_IN_ONE" = 1 ] && [ "$COMPOSER_SEQUENCER_SPLIT" = 1 ] && { echo "ALL_IN_ONE and COMPOSER_SEQUENCER_SPLIT exclude each other" >&2; exit 2; }
 mkdir -p "$OUT"
 
 log() { echo "==> $(date -u +%T) $*"; }
@@ -212,21 +221,34 @@ signed_erigon() { grep -c 'event=eez.proof_signer.window_signed' "$OUT/attester.
 reference_before=$(signed_reference)
 
 log "erigon init: registry $registry from L1 block $deploy_block, rollup $rollup_id"
-# init initialises the datadir of node $1, $2, logging to init-$1.log.
+# init initialises the datadir of node $1, $2, logging to init-$1.log, with
+# the L1 of an all-in-one node.
 init() {
 	rm -rf "$2"
+	[ "$ALL_IN_ONE" = 0 ] || "$ERIGON" init --datadir "$2" "$OUT/l1-genesis/genesis.json" > "$OUT/init-l1.log" 2>&1 \
+		|| { tail -20 "$OUT/init-l1.log"; fail "$1 init of the L1"; }
 	"$ERIGON" init --eez.enabled --datadir "$2" --eez.l1.chainid="$l1_chain" \
 		--eez.registry="$registry" --eez.registry.deployblock="$deploy_block" --eez.rollupid="$rollup_id" \
 		--eez.l1.blocktime="${l1_ms}ms" --eez.l2.blocktime="${l2_ms}ms" \
 		"$OUT/deployments/l2-genesis.json" > "$OUT/init-$1.log" 2>&1 || { tail -20 "$OUT/init-$1.log"; fail "$1 init"; }
 }
+# How erigon reaches the L1 and serves the EEZ chain's JSON-RPC.
+l1_side=(--eez.l1.rpc "$L1" --http.port 18545 "--http.api=eth,debug,eez")
+if [ "$ALL_IN_ONE" = 1 ]; then
+	rm -rf "$OUT/l1-genesis"
+	kurtosis files download "$ENCLAVE" el_cl_genesis_data "$OUT/l1-genesis" > /dev/null
+	l1_enode=$(rpc "$L1" admin_nodeInfo '[]' | jq -r '.result.enode')
+	cl_peer=$(curl -sf "$(url cl-1-lighthouse-reth http)/eth/v1/node/identity" | jq -r '.data.p2p_addresses[0]')
+	[ -n "$l1_enode" ] && [ "$l1_enode" != null ] && [ -n "$cl_peer" ] && [ "$cl_peer" != null ] \
+		|| fail "no L1 peers: enode '$l1_enode', beacon '$cl_peer'"
+	l1_side=(--networkid "$l1_chain" --staticpeers "$l1_enode" --sentinel.staticpeers "$cl_peer" --caplin.local-discovery
+		--caplin.custom-config "$OUT/l1-genesis/config.yaml" --caplin.custom-genesis "$OUT/l1-genesis/genesis.ssz"
+		--http.port "${OWN_L1##*:}" --http.api=eth --eez.chain=eez-devnet --eez.http.port 18545 "--eez.http.api=eth,debug,eez" --eez.port 30499)
+fi
 init erigon "$DATADIR"
 printf '%s' "${poster_key#0x}" > "$OUT/poster.key"
 chmod 600 "$OUT/poster.key"
-# fronts are the cross-chain fronts at $2 (L1) and $3 (L2) of the node
-# serving JSON-RPC at $1.
-fronts() { echo --eez.composer.l1front "$2" --eez.composer.l2front "$3" --eez.composer.l2rpc "$1"; }
-read -ra composing <<< "$(fronts "$ERIGON_RPC" "$L1_FRONT_ADDR" "$L2_FRONT_ADDR")"
+composing=(--eez.composer.l1front "$L1_FRONT_ADDR" --eez.composer.l2front "$L2_FRONT_ADDR")
 if [ "$COMPOSER_SEQUENCER_SPLIT" = 1 ]; then
 	init composer "$COMPOSER_DATADIR"
 	init composer2 "$COMPOSER2_DATADIR"
@@ -255,8 +277,8 @@ start_node() {
 	local name=$1 url=$2
 	shift 2
 	! rpc "$url" eth_blockNumber '[]' > /dev/null 2>&1 || fail "another node answers on $url"
-	"$ERIGON" "$@" --eez.enabled --eez.l1.rpc "$L1" --eez.l1.poll=1s --eez.sync.l1only=true \
-		"--http.api=eth,debug,eez" --nodiscover --log.console.verbosity=info > "$OUT/$name.log" 2>&1 &
+	"$ERIGON" "$@" --eez.enabled --eez.l1.poll=1s --eez.sync.l1only=true --nodiscover \
+		--log.console.verbosity=info > "$OUT/$name.log" 2>&1 &
 	NODE_PID=$!
 	for _ in $(seq 120); do
 		kill -0 "$NODE_PID" 2> /dev/null || { tail -30 "$OUT/$name.log"; fail "$name exited"; }
@@ -267,7 +289,7 @@ start_node() {
 }
 
 start_erigon() {
-	start_node erigon "$ERIGON_RPC" --datadir "$DATADIR" --http.port 18545 "${PORTS[@]}" \
+	start_node erigon "$ERIGON_RPC" --datadir "$DATADIR" "${l1_side[@]}" "${PORTS[@]}" \
 		--eez.sequencer --eez.proof.time="${proof_ms}ms" --eez.submission.slack="${slack_ms}ms" \
 		--eez.composer --eez.poster.keyfile "$OUT/poster.key" --eez.l1.builder "$BUILDER" \
 		--eez.attesters "$SIGNER=$att1=$ps1,http://$ATTESTER=$att2=$ps2" "${composing[@]}"
@@ -278,13 +300,11 @@ start_erigon() {
 # $3 on port $4, fronts $5 (L1) and $6 (L2), node key $7 and static peers
 # $8, with erigon's port arguments after them.
 start_composer() {
-	local name=$1 datadir=$2 url=$3 port=$4 fronts_args
-	read -ra fronts_args <<< "$(fronts "$url" "$5" "$6")"
-	local key=$7 peers=$8
+	local name=$1 datadir=$2 url=$3 port=$4 l1_front=$5 l2_front=$6 key=$7 peers=$8
 	shift 8
-	start_node "$name" "$url" --datadir "$datadir" --http.port "$port" "$@" --nodekeyhex "$key" --staticpeers "$peers" \
+	start_node "$name" "$url" --datadir "$datadir" --eez.l1.rpc "$L1" --http.port "$port" "--http.api=eth,debug,eez" "$@" --nodekeyhex "$key" --staticpeers "$peers" \
 		--eez.composer --eez.composer.sequencer "http://$COMPOSE_LISTEN" --eez.sequencer.address "$sequencer_address" --eez.composer.name "$name" \
-		"${fronts_args[@]}"
+		--eez.composer.l1front "$l1_front" --eez.composer.l2front "$l2_front"
 }
 
 # The builder discards its blocks until the relay has proposer duties, some
@@ -296,6 +316,14 @@ until_true 1800 relay_has_duties || fail "the relay has no proposer duties"
 start_erigon
 [ "$(block "$ERIGON_RPC" 0x0)" = "$(block "$FOLLOWER" 0x0)" ] || fail "genesis differs from the reference follower's"
 log "erigon up"
+if [ "$ALL_IN_ONE" = 1 ]; then
+	l1_synced() {
+		local own head
+		own=$(cast block-number --rpc-url "$OWN_L1") && head=$(cast block-number --rpc-url "$L1") && [ "$own" -ge $((head - 1)) ]
+	}
+	until_true 600 l1_synced 2> /dev/null || fail "erigon's L1 does not reach the enclave's head"
+	log "erigon's L1 is at the enclave's head"
+fi
 if [ "$COMPOSER_SEQUENCER_SPLIT" = 1 ]; then
 	grep -q 'event=eez.sequencer.timing.ticket_timeout_over_compose_time' "$OUT/erigon.log" \
 		&& fail "the sequencer warns that its ticket timeout leaves a rich Sync ticket no time"

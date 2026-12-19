@@ -135,8 +135,8 @@ func configureFollowerEth(cfg *ethconfig.Config, builds bool) {
 // an all-in-one node runs beside the L1 chain of l1Node and l1Eth: the L1's
 // settings under eez.AllInOneDirs, with its own devp2p network
 // (configureAllInOneNetwork) and HTTP-RPC port, driven as a follower or a
-// sequencer (configureFollowerEth), whose txpool is a standalone pool with no
-// --txpool.* flag set, without private API, downloader or MCP server, and with
+// block builder (configureFollowerEth), whose txpool is a standalone pool with
+// no --txpool.* flag set, without private API, downloader or MCP server, and with
 // none of the L1's chain-specific settings.
 func allInOneConfigs(ctx context.Context, l1Node *nodecfg.Config, l1Eth *ethconfig.Config, cfg *eez.Config, logger log.Logger) (*nodecfg.Config, *ethconfig.Config, error) {
 	if slices.Contains(cfg.HTTPAPI, "testing") {
@@ -182,7 +182,7 @@ func allInOneConfigs(ctx context.Context, l1Node *nodecfg.Config, l1Eth *ethconf
 	e.OverrideOsakaTime, e.OverrideAmsterdamTime = nil, nil
 	e.TxPool = utils.TxPoolBase(n.Dirs.TxPool, txpoolcfg.DefaultConfig.CommitEvery)
 	e.TxPool.MdbxWriteMap = l1Eth.TxPool.MdbxWriteMap
-	configureFollowerEth(&e, cfg.Sequencer != nil)
+	configureFollowerEth(&e, cfg.Sequencer != nil || cfg.Composer != nil)
 	e.Shutter.Enabled = false
 	e.Ethstats, e.MCPAddress = "", ""
 	e.ExtraAPIs = nil
@@ -194,15 +194,15 @@ func allInOneConfigs(ctx context.Context, l1Node *nodecfg.Config, l1Eth *ethconf
 	return &n, &e, nil
 }
 
-// startStandalone registers on n, the node of an EEZ chain, its follower,
-// which reads the L1 node of cfg and syncs from L2 peers loopBlockLimit
-// blocks at a time; debug serves the debug-only eez methods.
-func startStandalone(ctx context.Context, n *node.ErigonNode, cfg *eez.Config, api *eezrpc.API, dirs datadir.Dirs, loopBlockLimit uint, debug bool, logger log.Logger) (halting, error) {
-	reader, err := dialL1(ctx, cfg, dirs, logger)
+// startStandalone registers on n, the node of nodeCfg running an EEZ chain,
+// its follower, which reads the L1 node of cfg and syncs from L2 peers
+// loopBlockLimit blocks at a time.
+func startStandalone(ctx context.Context, n *node.ErigonNode, nodeCfg *nodecfg.Config, cfg *eez.Config, api *eezrpc.API, loopBlockLimit uint, logger log.Logger) (halting, error) {
+	reader, err := dialL1(ctx, cfg, nodeCfg.Dirs, logger)
 	if err != nil {
 		return nil, err
 	}
-	return startFollower(ctx, n, n, reader, nil, cfg, api, dirs, eez.Dir(dirs), loopBlockLimit, debug, logger)
+	return startFollower(ctx, n, nodeCfg, n, l1Side{reader: reader}, cfg, api, eez.Dir(nodeCfg.Dirs), loopBlockLimit, logger)
 }
 
 // allInOneTracer returns the EEZ chain's own instance of the --vmtrace tracer
@@ -213,12 +213,11 @@ func allInOneTracer(cmd *cli.Command) (*tracers.Tracer, error) {
 }
 
 // startAllInOne creates the EEZ chain of nodeCfg and ethCfg with its
-// follower, which reads the L1 chain of l1Node and the blobs its consensus
-// layer stores in place, and its own --vmtrace tracer of cmd, and registers
-// it on l1Node, which then starts it after and stops it before the L1
-// services. The debug namespace of nodeCfg's HTTP API serves the debug-only
-// eez methods.
-func startAllInOne(ctx context.Context, l1Node *node.ErigonNode, l1Dirs datadir.Dirs, nodeCfg *nodecfg.Config, ethCfg *ethconfig.Config, cfg *eez.Config, api *eezrpc.API, logger log.Logger, cmd *cli.Command) (halting, error) {
+// follower, which reads the L1 chain of l1Node, the node of l1Cfg, and the
+// blobs its consensus layer stores in place, and its own --vmtrace tracer of
+// cmd, and registers it on l1Node, which then starts it after and stops it
+// before the L1 services.
+func startAllInOne(ctx context.Context, l1Node *node.ErigonNode, l1Cfg, nodeCfg *nodecfg.Config, ethCfg *ethconfig.Config, cfg *eez.Config, api *eezrpc.API, logger log.Logger, cmd *cli.Command) (halting, error) {
 	tracer, err := allInOneTracer(cmd)
 	if err != nil {
 		return nil, err
@@ -228,10 +227,16 @@ func startAllInOne(ctx context.Context, l1Node *node.ErigonNode, l1Dirs datadir.
 		return nil, err
 	}
 	var svc halting
-	reader, err := localL1(ctx, l1Node.Backend(), l1Dirs, logger)
+	reader, err := localL1(ctx, l1Node.Backend(), l1Cfg.Dirs, logger)
 	if err == nil {
-		svc, err = startFollower(ctx, l2Node, l1Node, reader, caplinBlobs(l1Node.Backend()), cfg, api, nodeCfg.Dirs, nodeCfg.Dirs.DataDir, ethCfg.Sync.LoopBlockLimit,
-			slices.Contains(nodeCfg.Http.API, "debug"), logger)
+		side := l1Side{reader: reader, blobs: caplinBlobs(l1Node.Backend()), node: func() (l1.Node, http.Handler, error) {
+			server, forward, err := serveEth(l1Node.Backend().APIs(), &l1Cfg.Http, utils.HTTPApiFlag.Name, logger)
+			if err != nil {
+				return nil, nil, err
+			}
+			return l1.NewInProcess(ctx, reader, server, logger), forward, nil
+		}}
+		svc, err = startFollower(ctx, l2Node, nodeCfg, l1Node, side, cfg, api, nodeCfg.Dirs.DataDir, ethCfg.Sync.LoopBlockLimit, logger)
 	}
 	if err != nil {
 		l2Node.Close()
@@ -348,8 +353,9 @@ const registrationTimeout = 5 * time.Second
 
 // newSettlement returns the settlement of the blocks of chain, whose
 // witnesses are in witnesses, from the derivation state of f, under the
-// rollup's engine; stop releases it once the sequencer has stopped.
-func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.Engine, cfg *eez.SequencerConfig, chain *deriver.ExecChain, witnesses *witness.Store, f *follower.Follower, logger log.Logger) (s *composer.Settlement, stop func(), err error) {
+// rollup's engine, through the L1 node of cfg, l1Node without one; stop
+// releases it once the sequencer has stopped.
+func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.Engine, cfg *eez.SequencerConfig, l1Node localNode, chain *deriver.ExecChain, witnesses *witness.Store, f *follower.Follower, logger log.Logger) (s *composer.Settlement, stop func(), err error) {
 	c := cfg.Composer
 	l2 := chainConfig.L2.(*config.L2Config)
 	timing := sequencerTiming(l2, cfg)
@@ -359,7 +365,7 @@ func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.
 			return nil, nil, fmt.Errorf("%w: --%s, --%s and --%s: %w", eez.ErrConfig, eez.ProofTimeFlag.Name, eez.SubmissionSlackFlag.Name, eez.ComposeTimeFlag.Name, err)
 		}
 	}
-	node, err := l1.DialRPC(ctx, c.L1, logger)
+	node, _, err := l1Node.dial(ctx, c.L1, logger)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -373,7 +379,7 @@ func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.
 		return nil, nil, err
 	}
 	if id := poster.ChainID(); id != l2.L1ChainID {
-		return nil, nil, fmt.Errorf("%w: --%s is chain %d, not the L1 %d", eez.ErrConfig, eez.L1RPCFlag.Name, id, l2.L1ChainID)
+		return nil, nil, fmt.Errorf("%w: --%s posts to chain %d, not to the L1 %d", eez.ErrConfig, eez.ComposerFlag.Name, id, l2.L1ChainID)
 	}
 	prover, proofSystems := &prove.Quorum{Grace: prove.DefaultGrace, Logger: logger}, make([]common.Address, 0, len(c.Attesters))
 	closeProvers := func() {
@@ -547,14 +553,15 @@ func newHeldPool(ctx context.Context, chain *deriver.ExecChain, logger log.Logge
 // newComposer returns the composer of the transactions pool holds on the
 // Sync blocks of the header inputs inputs gives, under the rollup's engine,
 // and the fronts of c taking them: the L1 front, whose transactions call
-// into the chain, and the L2 front, whose call L1. It drops from pool what
+// into the chain, and the L2 front, whose call L1; l1Node and l2Node are the
+// chains of this process, where c names no node of theirs. It drops from pool what
 // settled for good after each value on l1Moved, sent once L1 has a new block;
 // stop ends that and releases its L1 node once nothing composes any more.
 // prefixes is composer.CrossChain's.
-func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.Engine, c eez.Fronts, inputs func(*types.Header) deriver.HeaderInputs, f *follower.Follower, l2chain *deriver.ExecChain, pool *composer.HeldPool, l1Moved <-chan struct{}, prefixes bool, logger log.Logger) (comp *composer.Composer, fronts []front, stop func(), err error) {
+func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.Engine, c eez.Fronts, l1Node, l2Node localNode, inputs func(*types.Header) deriver.HeaderInputs, f *follower.Follower, l2chain *deriver.ExecChain, pool *composer.HeldPool, l1Moved <-chan struct{}, prefixes bool, logger log.Logger) (comp *composer.Composer, fronts []front, stop func(), err error) {
 	l2 := chainConfig.L2.(*config.L2Config)
 	l1Config := l1.ChainConfig(l2.L1ChainID)
-	node, err := l1.DialRPC(ctx, c.L1, logger)
+	node, l1RPC, err := l1Node.dial(ctx, c.L1, logger)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -600,18 +607,18 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.En
 	}
 	if c.L1Front != "" {
 		fronts = append(fronts, front{name: "L1", addr: c.L1Front, Front: &ingress.Front{
-			Direction: composer.Inbound, ChainID: l2.L1ChainID, Pool: pool, Source: node, Upstream: c.L1, Info: info, Logger: logger,
+			Direction: composer.Inbound, ChainID: l2.L1ChainID, Pool: pool, Source: node, Upstream: l1RPC, Info: info, Logger: logger,
 			GasCap: gasCap(ctx, node, l1Config),
 		}})
 	}
 	if c.L2Front != "" {
-		l2rpc, err := l1.DialRPC(ctx, c.L2RPC, logger)
+		node, l2RPC, err := l2Node.dial(ctx, c.L2RPC, logger)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		fronts = append(fronts, front{name: "L2", addr: c.L2Front, close: l2rpc.Close, Front: &ingress.Front{
-			Direction: composer.Outbound, ChainID: chainConfig.ChainID.Uint64(), Pool: pool, Source: l2rpc, Upstream: c.L2RPC, Info: info, Logger: logger,
-			GasCap: gasCap(ctx, l2rpc, chainConfig),
+		fronts = append(fronts, front{name: "L2", addr: c.L2Front, close: node.Close, Front: &ingress.Front{
+			Direction: composer.Outbound, ChainID: chainConfig.ChainID.Uint64(), Pool: pool, Source: node, Upstream: l2RPC, Info: info, Logger: logger,
+			GasCap: gasCap(ctx, node, chainConfig),
 		}})
 	}
 	sctx, cancel := context.WithCancel(ctx)
@@ -631,7 +638,7 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.En
 
 // gasCap returns the EIP-7825 transaction gas limit of the chain of config,
 // whose head node reads.
-func gasCap(ctx context.Context, node *l1.RPC, config *chain.Config) func() (uint64, bool, error) {
+func gasCap(ctx context.Context, node l1.ChainReader, config *chain.Config) func() (uint64, bool, error) {
 	return func() (uint64, bool, error) {
 		head, err := node.Head(ctx)
 		if err != nil {
@@ -778,15 +785,15 @@ func caplinBlobs(backend *eth.Ethereum) l1.BeaconStore {
 	return nil
 }
 
-// startFollower registers on n the follower of its EEZ chain, reading L1
-// from reader, blobs also from local when not nil, and keeping its stores in
-// dir, and its sequencer when cfg has one, whose witnesses api serves with
-// debug. Where the rule set has App. D.6 announcements, api serves those the
+// startFollower registers on n, the node of nodeCfg, the follower of its EEZ
+// chain, reading L1 through side and keeping its stores in dir, and its
+// sequencer when cfg has one, whose witnesses api serves where nodeCfg's
+// HTTP-RPC has the debug API. Where the rule set has App. D.6 announcements, api serves those the
 // sequencer signs, or those the follower takes from the sequencer it follows.
 // When the follower or the sequencer halts on its own it closes stop, the node
 // whose exit ends the process.
-func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Close() }, reader l1.ChainReader, local l1.BeaconStore, cfg *eez.Config, api *eezrpc.API, dirs datadir.Dirs, dir string, loopBlockLimit uint, debug bool, logger log.Logger) (_ halting, err error) {
-	backend := n.Backend()
+func startFollower(ctx context.Context, n *node.ErigonNode, nodeCfg *nodecfg.Config, stop interface{ Close() }, side l1Side, cfg *eez.Config, api *eezrpc.API, dir string, loopBlockLimit uint, logger log.Logger) (_ halting, err error) {
+	backend, dirs := n.Backend(), nodeCfg.Dirs
 	chainConfig := backend.ChainConfig()
 	if err := cfg.L2.Check(chainConfig); err != nil {
 		return nil, err
@@ -811,7 +818,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 		receipts.NewGenerator(dirs, blockReader, engine, nil, time.Minute), chainConfig)
 	fc := follower.DefaultConfig
 	fc.Dir, fc.Poll, fc.ReorgDepth, fc.LogChunk = dir, cfg.L1Poll, cfg.L1ReorgDepth, cfg.L1LogChunk
-	fc.Blobs = blobSources(cfg, local)
+	fc.Blobs = blobSources(cfg, side.blobs)
 	if cfg.SequencerRPC != "" {
 		if fc.Sequencer, err = follower.DialSequencer(ctx, cfg.SequencerRPC, logger); err != nil {
 			return nil, err
@@ -822,6 +829,17 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 	if !l1Only {
 		fc.Peers = fetcher
 		fc.LoopBlockLimit = uint64(loopBlockLimit)
+	}
+	l2Node := func() (l1.Node, http.Handler, error) {
+		flag := utils.HTTPApiFlag.Name
+		if cfg.AllInOne() {
+			flag = eez.HTTPAPIFlag.Name
+		}
+		server, forward, err := serveEth(backend.APIs(), &nodeCfg.Http, flag, logger)
+		if err != nil {
+			return nil, nil, err
+		}
+		return l1.DialInProc(ctx, server, logger), forward, nil
 	}
 	// process is the composer of another node's sequencer, or of this one's.
 	var process *compose.Process
@@ -918,13 +936,13 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 		}
 		fc.Announcements = announcements
 	}
-	f, err := follower.New(reader, chain, chainConfig, fc, logger)
+	f, err := follower.New(side.reader, chain, chainConfig, fc, logger)
 	if err != nil {
 		return nil, err
 	}
 	if c := cfg.Composer; c != nil {
 		held := newHeldPool(ctx, chain, logger)
-		if fronts, stopComposer, err = buildProcess(ctx, process, chainConfig, engine, c, backend, held, chain, f, l1Moved, logger); err != nil {
+		if fronts, stopComposer, err = buildProcess(ctx, process, chainConfig, engine, c, side.node, l2Node, backend, held, chain, f, l1Moved, logger); err != nil {
 			return nil, err
 		}
 		limitPool(backend.TxPool(), processBudget(chainConfig.L2.(*config.L2Config), c), held.Holds, chain.Refusals())
@@ -950,7 +968,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 		var builder sequencer.BlockBuilder
 		var held func(common.Hash) bool
 		if c := cfg.Sequencer.Composer; c != nil {
-			if settlement, stopSettlement, err = newSettlement(ctx, chainConfig, engine, cfg.Sequencer, chain, witnesses, f, logger); err != nil {
+			if settlement, stopSettlement, err = newSettlement(ctx, chainConfig, engine, cfg.Sequencer, side.node, chain, witnesses, f, logger); err != nil {
 				return nil, err
 			}
 			slots = settlement
@@ -976,7 +994,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 					held = pool.Holds
 					process = compose.NewProcess(compose.NewLocalClient(server, "in-process", logger), 0, func(error) { go stop.Close() }, logger)
 					own := &eez.ComposerProcessConfig{Fronts: c.Fronts, FeeRecipient: cfg.Sequencer.FeeRecipient, MaxGas: c.MaxGas}
-					if fronts, stopComposer, err = buildProcess(ctx, process, chainConfig, engine, own, backend, pool, chain, f, l1Moved, logger); err != nil {
+					if fronts, stopComposer, err = buildProcess(ctx, process, chainConfig, engine, own, side.node, l2Node, backend, pool, chain, f, l1Moved, logger); err != nil {
 						return nil, err
 					}
 				}
@@ -988,7 +1006,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 		if builder != nil {
 			settlement.Recover(seq.Sequencer().Substitute)
 		}
-		if debug {
+		if slices.Contains(nodeCfg.Http.API, "debug") {
 			api.AttachWitnesses(witnesses)
 		}
 	}

@@ -205,6 +205,14 @@ func TestAllInOneConfigs(t *testing.T) {
 	require.Less(t, e.TxPool.CommitEvery, txpoolcfg.DefaultConfig.CommitEvery+time.Second)
 	require.True(t, e.TxPool.MdbxWriteMap, "the process's --db.writemap")
 
+	// So does a composer process, whose blocks hold its transactions.
+	process := *cfg
+	process.Composer = &eez.ComposerProcessConfig{}
+	l1Node, l1Eth = l1Configs(t, l2.L1ChainID)
+	_, e, err = allInOneConfigs(t.Context(), l1Node, l1Eth, &process, log.New())
+	require.NoError(t, err)
+	require.False(t, e.TxPool.Disable)
+
 	for name, mutate := range map[string]func(*eez.Config, *ethconfig.Config){
 		"testing API":   func(c *eez.Config, _ *ethconfig.Config) { c.HTTPAPI = []string{"eth", "testing"} },
 		"unknown chain": func(c *eez.Config, _ *ethconfig.Config) { c.Chain = "eez-nowhere" },
@@ -323,20 +331,20 @@ func TestSettlementRefusesNoComposeTime(t *testing.T) {
 		ProofTime: 5 * time.Second, SubmissionSlack: 900 * time.Millisecond,
 		Composer: &eez.ComposerConfig{Fronts: eez.Fronts{L1: "http://127.0.0.1:1", L1Front: "127.0.0.1:0"}},
 	}
-	_, _, err := newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, log.New())
+	_, _, err := newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, nil, log.New())
 	require.ErrorIs(t, err, eez.ErrConfig)
 	require.ErrorIs(t, err, sequencer.ErrTiming)
 	require.ErrorContains(t, err, eez.SubmissionSlackFlag.Name)
 	require.ErrorContains(t, err, eez.ComposeTimeFlag.Name)
 	require.ErrorContains(t, err, "set the compose time to at least 300ms")
 	cfg.Composer.L1Front, cfg.Composer.ComposeListen = "", "127.0.0.1:0"
-	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, log.New())
+	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, nil, log.New())
 	require.ErrorIs(t, err, sequencer.ErrTiming, "the composer processes it serves would get no ticket either")
 	cfg.ComposeTime = 300 * time.Millisecond
-	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, log.New())
+	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, nil, log.New())
 	require.NotErrorIs(t, err, sequencer.ErrTiming)
 	cfg.ComposeTime, cfg.Composer.ComposeListen = 0, ""
-	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, log.New())
+	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, nil, log.New())
 	require.NotErrorIs(t, err, sequencer.ErrTiming)
 }
 

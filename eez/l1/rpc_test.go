@@ -336,7 +336,12 @@ func (p *posting) SendRawTransaction(_ context.Context, raw hexutil.Bytes) (comm
 
 func TestRPCPosting(t *testing.T) {
 	p := &posting{baseFee: (*hexutil.Big)(big.NewInt(1_000_000_007))}
-	r := serveRPC(t, p)
+	postsThrough(t, serveRPC(t, p), p)
+}
+
+// postsThrough checks what r, reading the node p, answers a poster.
+func postsThrough(t *testing.T, r l1.Node, p *posting) {
+	t.Helper()
 	ctx := t.Context()
 	code, err := r.Code(ctx, poster)
 	require.NoError(t, err)
