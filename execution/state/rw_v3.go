@@ -236,12 +236,15 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 			}
 
 			// Contract creation: clear stale storage before writing new account.
+			// The account record it reads is also the prev of the account write below.
+			var committed []byte
 			if d.createContract && !d.selfDestruct {
-				committed, err := committedAccount(domains, roTx, address[:])
-				if err != nil {
+				var err error
+				if committed, err = committedAccount(domains, roTx, address[:]); err != nil {
 					return err
 				}
 				if len(committed) == 0 {
+					committed = []byte{}
 					if err := assertNoCommittedStorage(domains, roTx, address[:], "createContract"); err != nil {
 						return err
 					}
@@ -258,9 +261,12 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 				acc := accounts.NewAccount()
 				var prev []byte
 				if !d.selfDestruct {
-					v, _, err := domains.GetLatest(kv.AccountsDomain, roTx, address[:])
-					if err != nil {
-						return err
+					v := committed
+					if v == nil {
+						var err error
+						if v, _, err = domains.GetLatest(kv.AccountsDomain, roTx, address[:]); err != nil {
+							return err
+						}
 					}
 					prev = v
 					if len(v) > 0 {
