@@ -677,10 +677,11 @@ func executeParallelWithCheck(tb testing.TB, pe *parallelExecutor, tasks []*test
 func TestParallelExecutorWorkerPoolSize(t *testing.T) {
 	for _, tc := range []struct {
 		workerCount int
-		poolSize    int
+		contexts    int
+		loopRuns    bool
 	}{
-		{workerCount: 1, poolSize: 1},
-		{workerCount: 4, poolSize: 5},
+		{workerCount: 1, contexts: 1},
+		{workerCount: 4, contexts: 6, loopRuns: true},
 	} {
 		t.Run(fmt.Sprintf("workers=%d", tc.workerCount), func(t *testing.T) {
 			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
@@ -705,7 +706,8 @@ func TestParallelExecutorWorkerPoolSize(t *testing.T) {
 			require.NoError(t, err)
 			defer executorCancel(nil)
 
-			require.Len(t, pe.execWorkers, tc.poolSize)
+			require.Len(t, pe.execWorkers, tc.contexts)
+			require.Equal(t, tc.loopRuns, pe.pool.loop != nil, "only a pool that may run txs side by side lets the exec loop run one")
 		})
 	}
 }
