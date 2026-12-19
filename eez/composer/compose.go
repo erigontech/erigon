@@ -75,6 +75,10 @@ type CrossChain struct {
 	// Assemble seals the Sync block of exactly txs on parent, the head,
 	// without committing it, with its receipts.
 	Assemble func(ctx context.Context, parent *types.Header, txs []types.Transaction) (*types.BlockWithReceipts, error)
+	// Prefixes has an answer name the blocks of its Sync block's prefixes,
+	// each assembled, for a sequencer that takes them from its composer; an
+	// Erigon one reads them from the block's witness.
+	Prefixes bool
 	L2Config *chain.Config
 	Engine   rules.Engine
 	Sync     protocol.SyncTxContext
@@ -431,7 +435,9 @@ func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 			c.evictFailed(built.Block, fx, culprit)
 			return nothing()
 		}
-		rich, err = fx.richBlock(built.Block, c.batcher.RollupID)
+		if rich, err = fx.richBlock(built.Block, c.batcher.RollupID); err == nil && c.x.Prefixes {
+			err = c.prefixes(ctx, rich, parent, fx.txs, built.Block)
+		}
 	}
 	if err != nil {
 		c.logger.Warn("[eez] composed Sync block not assembled, its transactions wait", "event", "eez.composer.sync.unassembled",

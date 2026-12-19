@@ -85,6 +85,24 @@ func TestRichBlockRoundTrip(t *testing.T) {
 	require.Equal(t, encode(direct), encode(re.fx))
 }
 
+// TestPrefixesOfNativeWindow: the prefixes named for window 210's Sync block
+// are the blocks its recorded batch's entries settle, the block itself last
+// and not assembled again.
+func TestPrefixesOfNativeWindow(t *testing.T) {
+	f := newCrossFixture(t)
+	sync := f.w.sync
+	assembled := 0
+	f.onAssemble = func() { assembled++ }
+	r := &composepb.RichSyncBlock{}
+	require.NoError(t, f.c.prefixes(t.Context(), r, nil, sync.Transactions(), sync))
+	var roots [][]byte
+	for _, e := range f.w.batch.Entries {
+		roots = append(roots, e.RollupUpdates[0].NewRoot[:])
+	}
+	require.Equal(t, roots, append([][]byte{r.Anchor}, r.PerEffect...))
+	require.Equal(t, len(roots)-1, assembled)
+}
+
 // TestRichHash: a rich Sync block's block is named by its header alone,
 // whether or not the rest reads; a block holding no item names none.
 func TestRichHash(t *testing.T) {

@@ -52,6 +52,7 @@ import (
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/seqsig"
 	"github.com/erigontech/erigon/eez/sequencer"
+	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -2070,6 +2071,54 @@ func TestTicketAnswers(t *testing.T) {
 	rich := f.c.Ticket(t.Context(), sync()).GetRich()
 	require.NotNil(t, rich, "built into a block that does not stand")
 	require.Equal(t, &seqsig.BlockID{Number: 210, Hash: richHash(rich)}, built(f.pool, trigger))
+}
+
+// TestTicketPrefixes: with Prefixes an answer names its Sync block's prefixes,
+// without them it leaves both fields empty and assembles once; a prefix that
+// does not assemble fails the ticket, its transactions waiting uncharged.
+func TestTicketPrefixes(t *testing.T) {
+	f := newCrossFixture(t)
+	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	c, _, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	ticket := func() *composepb.Answer {
+		return f.c.Ticket(t.Context(), c.syncTicket(&emission{cursor: 204, target: post.Target{Block: 101, Time: ts}}, chain.syncParent(f), ts, l1Parent, time.Minute))
+	}
+	assemble, assembled := f.c.x.Assemble, 0
+	f.onAssemble = func() { assembled++ }
+	rich := ticket().GetRich()
+	require.NotNil(t, rich)
+	require.Empty(t, rich.GetAnchor())
+	require.Empty(t, rich.GetPerEffect())
+	require.Equal(t, 1, assembled)
+
+	f.c.x.Prefixes = true
+	prefixErr := errDown
+	f.c.x.Assemble = func(ctx context.Context, parent *types.Header, txs []types.Transaction) (*types.BlockWithReceipts, error) {
+		if len(txs) == 0 && prefixErr != nil {
+			return nil, prefixErr
+		}
+		return assemble(ctx, parent, txs)
+	}
+	require.Contains(t, ticket().GetFailed(), errDown.Error())
+	require.Equal(t, []*Held{trigger}, all(f.pool), "waits uncharged")
+
+	prefixErr = nil
+	rich = ticket().GetRich()
+	require.NotNil(t, rich)
+	var block types.Block
+	require.NoError(t, rlp.DecodeBytes(rich.GetBlock(), &block))
+	hash := func(n int) []byte {
+		h := f.sealed(t, block.Transactions()[:n]).Hash()
+		return h[:]
+	}
+	require.Equal(t, hash(0), rich.GetAnchor())
+	ends := systemtx.GroupEnds(block.Transactions())
+	require.NotEmpty(t, ends)
+	require.Len(t, rich.GetPerEffect(), len(ends))
+	for i, n := range ends {
+		require.Equal(t, hash(n), rich.GetPerEffect()[i], "effect %d", i)
+	}
 }
 
 // TestTicketBoundsTheAssembly: a ticket's assembly ends with its time left,

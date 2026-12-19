@@ -18,6 +18,7 @@ package composer
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math/big"
@@ -35,8 +36,7 @@ import (
 // richBlock returns fx sealed as block in compose.v1's rich Sync block. Each
 // held inbound transaction's deliveries form one composition: on L1, the
 // deferred entries its trigger consumes; on the rollup, their sidecars.
-// anchor and per_effect are left empty: the settlement derives the roots
-// from the block's witness.
+// anchor and per_effect are left to prefixes.
 func (fx *effects) richBlock(block *types.Block, rollupID uint64) (*composepb.RichSyncBlock, error) {
 	enc, err := rlp.EncodeToBytes(block)
 	if err != nil {
@@ -95,6 +95,28 @@ func (fx *effects) richBlock(block *types.Block, rollupID uint64) (*composepb.Ri
 		r.Txs = append(r.Txs, &composepb.BatchTx{Hash: h.Hash[:], Sender: h.Sender[:], Direction: direction, Nonce: &nonce})
 	}
 	return r, nil
+}
+
+// prefixes fills r's anchor and per_effect: the hashes of the siblings of
+// sync, the Sync block of txs on parent, that carry no transaction and each
+// prefix ending an effect, the blocks a batch's entries settle.
+func (c *Composer) prefixes(ctx context.Context, r *composepb.RichSyncBlock, parent *types.Header, txs []types.Transaction, sync *types.Block) error {
+	for _, n := range append([]int{0}, systemtx.GroupEnds(txs)...) {
+		hash := sync.Hash()
+		if n < len(txs) {
+			b, err := c.x.Assemble(ctx, parent, txs[:n])
+			if err != nil {
+				return fmt.Errorf("prefix of %d transactions: %w", n, err)
+			}
+			hash = b.Block.Hash()
+		}
+		if n == 0 {
+			r.Anchor = hash[:]
+		} else {
+			r.PerEffect = append(r.PerEffect, hash[:])
+		}
+	}
+	return nil
 }
 
 // entriesBatch is a batch of entries alone, as a composition carries them.

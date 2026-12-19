@@ -556,7 +556,8 @@ func newHeldPool(ctx context.Context, chain *deriver.ExecChain, logger log.Logge
 // into the chain, and the L2 front, whose call L1. It drops from pool what
 // settled for good after each value on l1Moved, sent once L1 has a new block;
 // stop ends that and releases its L1 node once nothing composes any more.
-func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.Engine, c eez.Fronts, inputs func(*types.Header) deriver.HeaderInputs, f *follower.Follower, l2chain *deriver.ExecChain, pool *composer.HeldPool, l1Moved <-chan struct{}, logger log.Logger) (comp *composer.Composer, fronts []front, stop func(), err error) {
+// prefixes is composer.CrossChain's.
+func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.Engine, c eez.Fronts, inputs func(*types.Header) deriver.HeaderInputs, f *follower.Follower, l2chain *deriver.ExecChain, pool *composer.HeldPool, l1Moved <-chan struct{}, prefixes bool, logger log.Logger) (comp *composer.Composer, fronts []front, stop func(), err error) {
 	l2 := chainConfig.L2.(*config.L2Config)
 	l1Config := l1.ChainConfig(l2.L1ChainID)
 	node, err := l1.DialRPC(ctx, c.L1, logger)
@@ -592,6 +593,7 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.En
 		Assemble: func(ctx context.Context, parent *types.Header, txs []types.Transaction) (*types.BlockWithReceipts, error) {
 			return f.Assemble(ctx, inputs(parent), txs)
 		},
+		Prefixes: prefixes,
 		L2Config: chainConfig, Engine: engine,
 		Sync: protocol.SyncTxContext{ChainID: chainConfig.ChainID.Uint64(), RollupID: l2.RollupID, EEZL2: protocol.EEZL2Address},
 		Escrow: func(ctx context.Context, block common.Hash) (*uint256.Int, error) {
@@ -942,7 +944,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 				pool := newHeldPool(ctx, chain, logger)
 				held = pool.Holds
 				cross = func(seq *sequencer.Sequencer) ([]front, error) {
-					cc, fronts, stop, err := newComposer(ctx, chainConfig, engine, c.Fronts, seq.Inputs, f, chain, pool, l1Moved, logger)
+					cc, fronts, stop, err := newComposer(ctx, chainConfig, engine, c.Fronts, seq.Inputs, f, chain, pool, l1Moved, false, logger)
 					if err != nil {
 						return nil, err
 					}
