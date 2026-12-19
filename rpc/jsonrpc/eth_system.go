@@ -868,10 +868,7 @@ func (b *GasPriceOracleBackend) FeeHistoryHeaders(ctx context.Context, from uint
 				if err := types.DecodeHeader(v, h); err != nil {
 					return err
 				}
-				if h.Hash() != hashes[i] {
-					return fmt.Errorf("wrong header hash at block %d", from+uint64(i))
-				}
-				headers[i] = h
+				headers[i] = types.NewHeaderFromStorage(hashes[i], h)
 			}
 			i++
 			if i == len(hashes) {

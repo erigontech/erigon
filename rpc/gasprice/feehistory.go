@@ -479,10 +479,7 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLast
 			oracle.log.Debug("fee history: falling back to individual header reads", "err", err)
 		} else if len(headers) == blocks {
 			for i, header := range headers {
-				if header == nil {
-					continue
-				}
-				key := cacheKey{number: hotFrom + uint64(i), hash: hotHashes[i]}
+				key, _, _ := cacheKeyOf(hotFrom + uint64(i))
 				fees := &blockFees{blockNumber: key.number, header: header}
 				oracle.processBlock(fees, chainconfig)
 				if fees.err != nil {
@@ -490,8 +487,8 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLast
 				}
 				blockResults[i] = blockResult{processed: fees.results, hasResult: true}
 				oracle.historyCache.add(key, fees.results)
-				misses--
 			}
+			misses = 0
 		}
 		if err := ctx.Err(); err != nil {
 			return common.Big0, nil, nil, nil, nil, nil, err

@@ -884,14 +884,28 @@ func TestFeeHistoryRemoteHeaderRange(t *testing.T) {
 	again, err := api.FeeHistory(t.Context(), 1, 2, nil)
 	require.NoError(t, err)
 	require.Equal(t, want.GasUsedRatio[1:2], again.GasUsedRatio)
-	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
-		sibling := chain.Blocks[0].Header()
-		sibling.Extra = []byte("sibling")
-		return rawdb.WriteHeader(tx, sibling)
-	}))
+	writeSibling := func(extra byte) common.Hash {
+		t.Helper()
+		h := chain.Blocks[0].Header()
+		h.Extra = []byte{extra}
+		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+			return rawdb.WriteHeader(tx, h)
+		}))
+		return h.Hash()
+	}
+	writeSibling(1)
 	got, err = newEthApiForTest(base, db, nil, nil).FeeHistory(t.Context(), 3, 3, nil)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+	extra := []common.Hash{writeSibling(2), writeSibling(3), writeSibling(4)}
+	_, err = newEthApiForTest(base, db, nil, nil).FeeHistory(t.Context(), 3, 3, nil)
+	require.ErrorIs(t, err, perBlock)
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, h := range extra {
+			rawdb.DeleteHeader(tx, h, 1)
+		}
+		return nil
+	}))
 
 	base._blockReader = reader
 	for _, body := range [][]byte{{0xff}, nil} {
