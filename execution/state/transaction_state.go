@@ -2159,8 +2159,8 @@ func (ts *TransactionState) BurnSelfDestructs() {
 // so it returns the IBS state read error, which ResetIO would clear.
 func (ts *TransactionState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet, error) {
 	// Publish this tx's cold-read committed origins to the versionMap before EIP-161
-	// composition below reads it (encodeExistingEmptyRemovals builds a versionMap-backed
-	// account view). Every FinalizedWrites caller is covered here, so no read path needs
+	// composition below reads it (encodeExistingEmptyRemovals reads the pre-tx account
+	// fields). Every FinalizedWrites caller is covered here, so no read path needs
 	// to remember to publish separately.
 	if ts.noOrigins {
 		return nil, errors.New("FinalizedWrites: SetNoOrigins marked this run as never finalized, so it collected no origins")
@@ -2232,7 +2232,7 @@ func (ts *TransactionState) publishCreateDestructAsBalances(writes *WriteSet) ma
 	return replaced
 }
 
-// createdSelfDestructEmpty decides emptiness without an account view for an account this tx created as a contract
+// createdSelfDestructEmpty decides emptiness without a state read for an account this tx created as a contract
 // and really self-destructed: the create collision rule means it had nonce 0 and no code before the tx, so its
 // balance write is the only field left to check.
 func createdSelfDestructEmpty(writes *WriteSet, realSelfDestruct map[accounts.Address]struct{}, addr accounts.Address) (empty, known bool) {
@@ -2266,25 +2266,7 @@ func (ts *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 			}
 			continue
 		}
-		view := NewVersionedAccountView(addr, ts.txIndex, ts.blockState.VersionMap, ts.stateReader)
-		if err := view.Err(); err != nil {
-			// A failed base read zeroes the composed fields, which would read as
-			// an EIP-161 empty and delete a live account. Surface the error and
-			// leave the account's writes intact instead.
-			ts.RecordStateReadError(err)
-			continue
-		}
-		bal, nonce, codeHash := view.GetBalance(), view.GetNonce(), view.GetCodeHash()
-		if w, ok := writes.GetBalance(addr); ok {
-			bal = w.Val
-		}
-		if w, ok := writes.GetNonce(addr); ok {
-			nonce = w.Val
-		}
-		if w, ok := writes.GetCodeHash(addr); ok {
-			codeHash = w.Val
-		}
-		if !bal.IsZero() || nonce != 0 || !codeHash.IsEmpty() {
+		if !ts.endsEmpty(addr, writes) {
 			continue
 		}
 		// Clear the whole account footprint, not just the fields: a surviving AddressPath
@@ -2299,6 +2281,31 @@ func (ts *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 			writes.SetEmptyRemoval(addr, ts.Version())
 		}
 	}
+}
+
+func (ts *TransactionState) endsEmpty(addr accounts.Address, writes *WriteSet) bool {
+	bal, hasBal := writes.GetBalance(addr)
+	nonce, hasNonce := writes.GetNonce(addr)
+	codeHash, hasCodeHash := writes.GetCodeHash(addr)
+	if (hasBal && !bal.Val.IsZero()) || (hasNonce && nonce.Val != 0) || (hasCodeHash && !codeHash.Val.IsEmpty()) {
+		return false
+	}
+	if !hasCodeHash {
+		if h, _, _, err := readCodeHash(ts, addr, false); err != nil || !h.IsEmpty() {
+			return false
+		}
+	}
+	if !hasNonce {
+		if n, _, _, err := readNonce(ts, addr); err != nil || n != 0 {
+			return false
+		}
+	}
+	if !hasBal {
+		if b, _, _, err := readBalance(ts, addr); err != nil || !b.IsZero() {
+			return false
+		}
+	}
+	return true
 }
 
 // withholdCreatedEmptyAccounts drops the writes of accounts the tx observed as absent
