@@ -239,6 +239,9 @@ func (evm *EVM) getCallContext(contract *Contract, input []byte, gas mdgas.MdGas
 		}
 	}
 
+	if o := evm.outputs; o != nil && cap(o.lent) > cap(ctx.Memory.store) {
+		ctx.Memory.store, o.lent = o.lent, nil
+	}
 	ctx.gas = gas.Execution
 	ctx.stateGas = gas.State
 	ctx.stateGasSpill = 0

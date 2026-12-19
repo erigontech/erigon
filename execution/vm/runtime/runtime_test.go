@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/big"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"unsafe"
@@ -215,6 +216,33 @@ func TestCallDropsAnOversizedOutputBuffer(t *testing.T) {
 	small, _, err := Call(address, size(32), cfg)
 	require.NoError(t, err)
 	require.NotSame(t, unsafe.SliceData(large), unsafe.SliceData(small))
+}
+
+// Inner frames that return more than a kept output buffer hand their memory to the caller, and the
+// next frame reuses it, so a run of 1 MiB returns allocates about one buffer, not one per call.
+func TestLargeInnerOutputsReuseOneBuffer(t *testing.T) {
+	statedb := state.New(state.NewNoopReader())
+	defer statedb.Close()
+	const size, calls = 1 << 20, 6
+	callee := accounts.InternAddress(common.HexToAddress("0xbb"))
+	calleeCode := program.New().Push(size).Push0().Push0().Op(vm.CODECOPY).Push(size).Push0().Op(vm.RETURN).Bytes()
+	require.NoError(t, statedb.SetCode(callee, calleeCode, tracing.CodeChangeUnspecified))
+	p := program.New()
+	for range calls {
+		p.StaticCall(nil, callee.Value(), 0, 0, 0, 0).Op(vm.POP)
+	}
+	p.Push(32).Push0().Push0().Op(vm.RETURNDATACOPY).Return(0, 32)
+	caller := accounts.InternAddress(common.HexToAddress("0xaa"))
+	require.NoError(t, statedb.SetCode(caller, p.Bytes(), tracing.CodeChangeUnspecified))
+	cfg := &Config{State: statedb}
+
+	var before, after goruntime.MemStats
+	goruntime.ReadMemStats(&before)
+	out, _, err := Call(caller, nil, cfg)
+	goruntime.ReadMemStats(&after)
+	require.NoError(t, err)
+	require.Equal(t, calleeCode, out[:len(calleeCode)])
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(3*size))
 }
 
 // A system call runs without Prepare and keeps its output, as the EIP-7002 requests do.

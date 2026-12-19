@@ -1428,6 +1428,11 @@ func (evm *EVM) output(mem *Memory, offset, size uint64) []byte {
 		*buf = append((*buf)[:0], mem.GetPtr(offset, size)...)
 		return slices.Clip(*buf)
 	}
+	if t := evm.config.Tracer; size > maxKeptCallOutput && evm.depth > 1 && !t.HasExitHook() && !t.HasOpcodeHook() {
+		ret := mem.store[offset : offset+size : offset+size]
+		evm.callOutputs().lent, mem.store = mem.store[:0], nil
+		return ret
+	}
 	return mem.GetCopy(offset, size)
 }
 
@@ -1441,13 +1446,17 @@ func (evm *EVM) outputBuffer(depth int, size uint64) *[]byte {
 		return evm.txOutput
 	}
 	t := evm.config.Tracer
-	if depth >= len(evm.outputs) || size > maxKeptCallOutput || t.HasExitHook() || t.HasOpcodeHook() {
+	if depth >= len(callOutputs{}.byDepth) || size > maxKeptCallOutput || t.HasExitHook() || t.HasOpcodeHook() {
 		return nil
 	}
+	return &evm.callOutputs().byDepth[depth]
+}
+
+func (evm *EVM) callOutputs() *callOutputs {
 	if evm.outputs == nil {
-		evm.outputs = new([16][]byte)
+		evm.outputs = new(callOutputs)
 	}
-	return &evm.outputs[depth]
+	return evm.outputs
 }
 
 func opReturn(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
