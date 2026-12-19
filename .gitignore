@@ -154,3 +154,6 @@ test-fixtures-cache
 
 # build artifact from `make integration`
 /integration
+
+# golangci-lint cache, when GOLANGCI_LINT_CACHE points inside the worktree
+/.golangci-cache/
