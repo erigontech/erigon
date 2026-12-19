@@ -565,22 +565,24 @@ func (c *ExecChain) ForkChoice(ctx context.Context, head, safe, finalized common
 	if err != nil {
 		return fmt.Errorf("fork choice %x: %w", head, err)
 	}
+	// The module tells the pool of the blocks dropped before it answers.
+	withdraw := c.refused.refuse(dropped, last)
 	r, err := retryBusy(ctx, func() (execmodule.ForkChoiceResult, bool, error) {
 		r, err := c.exec.UpdateForkChoice(ctx, head, safe, finalized)
 		return r, r.Status == execmodule.ExecutionStatusBusy, err
 	})
 	if err != nil {
+		// The fork choice may still apply: the refusal stands.
 		return fmt.Errorf("fork choice %x: %w", head, err)
 	}
 	switch r.Status {
 	case execmodule.ExecutionStatusSuccess:
 	case execmodule.ExecutionStatusBadBlock:
+		withdraw()
 		return fmt.Errorf("%w: %w: fork choice %x: %s", ErrForkChoiceRefused, ErrBadBlock, head, r.ValidationError)
 	default:
+		withdraw()
 		return fmt.Errorf("%w: fork choice %x: %s %s", ErrForkChoiceRefused, head, r.Status, r.ValidationError)
-	}
-	if len(dropped) > 0 {
-		c.refused.Refuse(dropped, last)
 	}
 	if h != nil {
 		c.refused.Advance(h.Number.Uint64())
