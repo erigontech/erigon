@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -206,7 +207,14 @@ func TestSetHeadRefusesTargetBelowFrozenBlocks(t *testing.T) {
 	hashes := writeSetHeadChain(t, db, 4)
 	module := newSetHeadTestModule(db, 3)
 
-	require.Error(t, module.SetHead(t.Context(), 2))
+	module.blockRetire = setHeadBlockRetire{suspend: func(ctx context.Context) (func(), error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	require.ErrorContains(t, module.SetHead(ctx, 2), "are in files", "a target in files must fail without waiting for the running retire")
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 		require.Equal(t, hashes[4], rawdb.ReadHeadBlockHash(tx))
 		canonical, err := rawdb.ReadCanonicalHash(tx, 3)
@@ -217,10 +225,10 @@ func TestSetHeadRefusesTargetBelowFrozenBlocks(t *testing.T) {
 
 type setHeadBlockRetire struct {
 	dbservices.BlockRetire
-	suspend func() func()
+	suspend func(context.Context) (func(), error)
 }
 
-func (r setHeadBlockRetire) SuspendRetire(context.Context) (func(), error) { return r.suspend(), nil }
+func (r setHeadBlockRetire) SuspendRetire(ctx context.Context) (func(), error) { return r.suspend(ctx) }
 
 func TestSetHeadSuspendsBlockRetireAcrossCommit(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
@@ -234,12 +242,44 @@ func TestSetHeadSuspendsBlockRetireAcrossCommit(t *testing.T) {
 		}))
 		return head
 	}
-	module.blockRetire = setHeadBlockRetire{suspend: func() func() {
+	module.blockRetire = setHeadBlockRetire{suspend: func(context.Context) (func(), error) {
 		headAtSuspend = readHead()
-		return func() { headAtResume = readHead() }
+		return func() { headAtResume = readHead() }, nil
 	}}
 
 	require.NoError(t, module.SetHead(t.Context(), 2))
 	require.Equal(t, hashes[4], headAtSuspend, "the retire must be suspended before the rewind")
 	require.Equal(t, hashes[2], headAtResume, "the retire must resume only after the commit")
+}
+
+func TestSetHeadWaitsForRetireOutsideExecSemaphore(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	writeSetHeadChain(t, db, 4)
+	module := newSetHeadTestModule(db, 0)
+	var semaphoreFree bool
+	module.blockRetire = setHeadBlockRetire{suspend: func(context.Context) (func(), error) {
+		if semaphoreFree = module.semaphore.TryAcquire(1); semaphoreFree {
+			module.semaphore.Release(1)
+		}
+		return func() {}, nil
+	}}
+
+	require.NoError(t, module.SetHead(t.Context(), 2))
+	require.True(t, semaphoreFree, "forkchoice updates must not get Busy while SetHead waits for a retire")
+}
+
+func TestSetHeadRefusesTargetFrozenDuringRetireWait(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	hashes := writeSetHeadChain(t, db, 4)
+	module := newSetHeadTestModule(db, 0)
+	module.blockRetire = setHeadBlockRetire{suspend: func(context.Context) (func(), error) {
+		module.blockReader = setHeadBlockReader{frozen: 3}
+		return func() {}, nil
+	}}
+
+	require.ErrorContains(t, module.SetHead(t.Context(), 2), "are in files")
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		require.Equal(t, hashes[4], rawdb.ReadHeadBlockHash(tx))
+		return nil
+	}))
 }

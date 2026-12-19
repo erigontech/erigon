@@ -51,6 +51,17 @@ func getLatestBlockNumber(tx kv.Tx) (uint64, error) {
 // SetHead rewinds the local chain to the specified block number by unwinding
 // all staged sync stages. This is the core implementation used by debug_setHead.
 func (e *ExecModule) SetHead(ctx context.Context, targetBlock uint64) error {
+	if err := e.refuseFrozenTarget(targetBlock); err != nil {
+		return err
+	}
+	if e.blockRetire != nil {
+		resumeRetire, err := e.blockRetire.SuspendRetire(ctx)
+		if err != nil {
+			return fmt.Errorf("suspend block retire: %w", err)
+		}
+		defer resumeRetire()
+	}
+
 	acquireCtx, acquireCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer acquireCancel()
 	if err := e.semaphore.Acquire(acquireCtx, 1); err != nil {
@@ -64,14 +75,6 @@ func (e *ExecModule) SetHead(ctx context.Context, targetBlock uint64) error {
 		return fmt.Errorf("suspend read-ahead: %w", err)
 	}
 	defer resumeReadAhead()
-
-	if e.blockRetire != nil {
-		resumeRetire, err := e.blockRetire.SuspendRetire(ctx)
-		if err != nil {
-			return fmt.Errorf("suspend block retire: %w", err)
-		}
-		defer resumeRetire()
-	}
 
 	tx, err := e.db.BeginTemporalRw(ctx)
 	if err != nil {
@@ -104,8 +107,9 @@ func (e *ExecModule) SetHead(ctx context.Context, targetBlock uint64) error {
 	if targetBlock < minUnwindableBlock {
 		return fmt.Errorf("cannot unwind to block %d: minimum unwindable block is %d", targetBlock, minUnwindableBlock)
 	}
-	if frozen := e.blockReader.FrozenBlocks(); targetBlock < frozen {
-		return fmt.Errorf("cannot unwind to block %d: blocks up to %d are in files", targetBlock, frozen)
+	// The retire that SuspendRetire waited for may have frozen the target.
+	if err := e.refuseFrozenTarget(targetBlock); err != nil {
+		return err
 	}
 
 	// Verify the target block exists in the canonical chain
@@ -193,6 +197,13 @@ func (e *ExecModule) SetHead(ctx context.Context, targetBlock uint64) error {
 	}
 
 	e.logger.Info("SetHead: successfully rewound chain", "targetBlock", targetBlock, "previousHead", currentHead)
+	return nil
+}
+
+func (e *ExecModule) refuseFrozenTarget(targetBlock uint64) error {
+	if frozen := e.blockReader.FrozenBlocks(); targetBlock < frozen {
+		return fmt.Errorf("cannot unwind to block %d: blocks up to %d are in files", targetBlock, frozen)
+	}
 	return nil
 }
 
