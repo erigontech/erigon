@@ -259,6 +259,9 @@ type Orchestrator struct {
 	// ChangeSet. Zero means defaultPostIndexedRecheck; tests shorten it.
 	postIndexedRecheck time.Duration
 
+	watchCancel context.CancelFunc
+	watchDone   chan struct{}
+
 	// refreshOwedFor names the late-arrived file whose reader refresh failed,
 	// or is empty when none is owed.
 	refreshOwedFor string
@@ -300,6 +303,11 @@ const defaultOfferedDebounce = 3 * time.Second
 // defaultPostIndexedRecheck bounds how long a dropped inventory ChangeSet can
 // delay the post-Indexed gate.
 const defaultPostIndexedRecheck = 5 * time.Second
+
+// watchExitBound caps how long Close waits for the inventory watcher; a
+// watcher past it is reported rather than waited on, since Close is on the
+// node's shutdown path.
+const watchExitBound = 5 * time.Second
 
 // SetOfferedDebounce overrides the default recompute debounce. Must be
 // called before Start. Tests use tiny values (tens of milliseconds) for
@@ -790,10 +798,19 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 	// discoveries are "in an unknown state" until the downloader
 	// confirms via DownloadComplete; the orchestrator deliberately
 	// ignores Local=true that isn't backed by a DownloadComplete it
-	// processed. The watcher exits when ctx is done.
+	// processed. The watcher runs on a context Close owns, because the one
+	// Start is given outlives the orchestrator in production.
 	if inv := o.storage.Inventory(); inv != nil {
 		sub, unsub := inv.Subscribe()
-		go o.watchInventory(ctx, sub, unsub)
+		watchCtx, watchCancel := context.WithCancel(ctx)
+		watchDone := make(chan struct{})
+		o.mu.Lock()
+		o.watchCancel, o.watchDone = watchCancel, watchDone
+		o.mu.Unlock()
+		go func() {
+			defer close(watchDone)
+			o.watchInventory(watchCtx, sub, unsub)
+		}()
 	}
 
 	// Publish without holding the lock — handlers may re-enter the orchestrator.
@@ -849,7 +866,18 @@ func (o *Orchestrator) Close() error {
 		return nil
 	}
 	o.started = false
+	watchCancel, watchDone := o.watchCancel, o.watchDone
+	o.watchCancel, o.watchDone = nil, nil
 	o.mu.Unlock()
+
+	if watchCancel != nil {
+		watchCancel()
+		select {
+		case <-watchDone:
+		case <-time.After(watchExitBound):
+			o.log.Warn("[flow] inventory watcher did not exit", "bound", watchExitBound)
+		}
+	}
 
 	o.peerMu.Lock()
 	for name, t := range o.redownloadTimers {
