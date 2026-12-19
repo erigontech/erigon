@@ -1661,10 +1661,7 @@
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
     "hash": "8402f68100ff6ca8",
-    "evidence": "exercised",
-    "tags": [
-      "Coordinates.presence_does_not_bound_a_range"
-    ]
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_disable.go",

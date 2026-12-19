@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/urfave/cli/v3"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/cmd/erigon/node"
 	erigonapp "github.com/erigontech/erigon/cmd/utils/app"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv/backup"
 	"github.com/erigontech/erigon/db/version"
@@ -36,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/diagnostics/syscheck"
 	erigoncli "github.com/erigontech/erigon/node/cli"
 	"github.com/erigontech/erigon/node/debug"
+	"github.com/erigontech/erigon/spec/ruletrace"
 )
 
 func main() {
@@ -84,6 +87,15 @@ func runErigon(ctx context.Context, cliCtx *cli.Command) (err error) {
 	}
 
 	ethCfg, downloaderCfg := node.NewEthConfigUrfave(ctx, cliCtx, nodeCfg, logger)
+
+	// After the flags are applied, so --spec.trace and SPEC_TRACE_COMPONENTS
+	// decide this together. Components resolve the provider when they report,
+	// not when they are built, so installing it here still reaches them.
+	if len(dbg.SpecTraceComponents) > 0 {
+		ruletrace.ReportExercised(logger)
+		logger.Info("[spec] reporting the rules these components exercise",
+			"components", strings.Join(dbg.SpecTraceComponents, ","))
+	}
 
 	ethNode, err := node.New(ctx, nodeCfg, ethCfg, downloaderCfg, logger, tracer)
 	if err != nil {

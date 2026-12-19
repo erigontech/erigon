@@ -17,9 +17,13 @@
 package storage
 
 import (
+	"context"
+
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
+	"github.com/erigontech/erigon/spec/ruletrace"
+	"github.com/erigontech/erigon/spec/traced"
 )
 
 // historyProbe answers what a domain's history covers. A prune floor sits on a
@@ -35,6 +39,14 @@ type historyProbe interface {
 // unwindConditions is what the node can say about itself at an unwind target:
 // what its own history reaches, what a map that re-executes the range could
 // read, and that the range is below the tip.
+// reportUnwindConditions reports the rule the unwind is about to apply. It sits
+// here rather than in unwindConditions because the rule is about what an unwind
+// decides, and the predicate is reused by callers that decide nothing.
+func reportUnwindConditions(ctx context.Context) {
+	_, span := ruletrace.Exercise(ctx, traced.Coordinates_presence_does_not_bound_a_range)
+	span.End()
+}
+
 func unwindConditions(probe historyProbe, lastTxNum uint64) snapshot.Conditions {
 	target := lastTxNum + 1
 	// OwnHistory and the residency check answer one question, so they ask it the

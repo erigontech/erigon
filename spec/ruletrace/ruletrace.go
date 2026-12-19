@@ -38,6 +38,13 @@ import (
 
 const scope = "github.com/erigontech/erigon/spec"
 
+// ruleAttr and componentAttr name the two facts a report carries. A reader of
+// the trace and the filter that selects it must agree on these keys.
+const (
+	ruleAttr      = attribute.Key("spec.rule")
+	componentAttr = attribute.Key("spec.component")
+)
+
 // Tracer reports the rules one component exercises. A nil Tracer reports
 // nothing, so a component that was never given one is still safe to call.
 type Tracer struct {
@@ -123,8 +130,8 @@ func (t *Tracer) Exercise(ctx context.Context, rule traced.Rule) (context.Contex
 		provider = otel.GetTracerProvider()
 	}
 	return provider.Tracer(scope).Start(ctx, string(rule), trace.WithAttributes(
-		attribute.String("spec.rule", string(rule)),
-		attribute.String("spec.component", t.component),
+		ruleAttr.String(string(rule)),
+		componentAttr.String(t.component),
 	))
 }
 

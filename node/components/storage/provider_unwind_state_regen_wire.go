@@ -258,6 +258,7 @@ func (p *Provider) regenerateBoundaryStepFiles(
 		// record sits: a prune floor lands on a step boundary and the txNum
 		// of that record belongs to the step below, so no domain records a
 		// change on the floor itself.
+		reportUnwindConditions(ctx)
 		conditions := unwindConditions(tx.Debug(), lastTxNum)
 		if !conditions.OwnHistory(string(sd)) {
 			p.logger.Warn("mode-B unwind: domain history does not cover target",
