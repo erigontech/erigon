@@ -401,12 +401,12 @@ outer:
 				}
 				// Assign the new match
 				prw := &protoRW{Protocol: proto, offset: offset, in: make(chan Msg), w: rw, logger: logger}
-				prw.meters = make([]metrics.Gauge, proto.Length)
-				prw.meterPackets = make([]metrics.Gauge, proto.Length)
+				prw.meters = make([]metrics.Counter, proto.Length)
+				prw.meterPackets = make([]metrics.Counter, proto.Length)
 				for code := uint64(0); code < proto.Length; code++ {
 					m := fmt.Sprintf("%s_%s_%d_%#02x", ingressMeterName, proto.Name, proto.Version, code)
-					prw.meters[code] = metrics.GetOrCreateGauge(m)
-					prw.meterPackets[code] = metrics.GetOrCreateGauge(m + "_packets")
+					prw.meters[code] = metrics.GetOrCreateCounter(m)
+					prw.meterPackets[code] = metrics.GetOrCreateCounter(m + "_packets")
 				}
 				result[cap.Name] = prw
 				offset += proto.Length
@@ -461,24 +461,24 @@ type protoRW struct {
 	w      MsgWriter
 	logger log.Logger
 
-	meters       []metrics.Gauge
-	meterPackets []metrics.Gauge
+	meters       []metrics.Counter
+	meterPackets []metrics.Counter
 }
 
 func (rw *protoRW) meterIngress(code uint64, size uint32) {
 	if rw.meters == nil {
-		rw.meters = make([]metrics.Gauge, rw.Length)
-		rw.meterPackets = make([]metrics.Gauge, rw.Length)
+		rw.meters = make([]metrics.Counter, rw.Length)
+		rw.meterPackets = make([]metrics.Counter, rw.Length)
 	}
-	g := rw.meters[code]
-	if g == nil {
+	c := rw.meters[code]
+	if c == nil {
 		name := fmt.Sprintf("%s_%s_%d_%#02x", ingressMeterName, rw.Name, rw.Version, code)
-		g = metrics.GetOrCreateGauge(name)
-		rw.meters[code] = g
-		rw.meterPackets[code] = metrics.GetOrCreateGauge(name + "_packets")
+		c = metrics.GetOrCreateCounter(name)
+		rw.meters[code] = c
+		rw.meterPackets[code] = metrics.GetOrCreateCounter(name + "_packets")
 	}
-	g.SetUint32(size)
-	rw.meterPackets[code].Set(1)
+	c.AddUint64(uint64(size))
+	rw.meterPackets[code].Inc()
 }
 
 var traceMsg = false
