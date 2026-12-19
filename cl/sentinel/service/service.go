@@ -35,7 +35,6 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/httpreqresp"
-	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
@@ -412,7 +411,6 @@ func (s *SentinelServer) Identity(ctx context.Context, in *sentinelproto.EmptyMe
 func (s *SentinelServer) SetStatus(_ context.Context, req *sentinelproto.Status) (*sentinelproto.EmptyMessage, error) {
 	// Send the request and get the data if we get an answer.
 	s.sentinel.SetStatus(&cltypes.Status{
-		ForkDigest:     utils.Uint32ToBytes4(req.ForkDigest),
 		FinalizedRoot:  gointerfaces.ConvertH256ToHash(req.FinalizedRoot),
 		HeadRoot:       gointerfaces.ConvertH256ToHash(req.HeadRoot),
 		FinalizedEpoch: req.FinalizedEpoch,

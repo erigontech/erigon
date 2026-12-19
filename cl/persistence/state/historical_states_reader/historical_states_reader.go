@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
@@ -397,7 +398,53 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	}
 	ret.SetPtcWindow(ptcWindow)
 
+	if !ret.Version().IsHezeLineage() {
+		return ret, nil
+	}
+	pqRegistrations := solid.NewPQRegistrations(r.cfg.ValidatorRegistryLimit, r.cfg.BuilderRegistryLimit)
+	if err := ReadPQRegistrations(kvGetter, slot, pqRegistrations); err != nil {
+		return nil, fmt.Errorf("failed to read PQ registrations: %w", err)
+	}
+	ret.SetValidatorPQRegistrations(pqRegistrations.Validators)
+	ret.SetBuilderPQRegistrations(pqRegistrations.Builders)
+
 	return ret, nil
+}
+
+// ReadPQRegistrations loads the PQ registration lists at the slot: the last full row at or before the slot, searching
+// back to its dump slot, with the diff rows after it applied in slot order. At a slot without a block the lists are the
+// ones after the last block before it, without the epoch processing of the slots in between.
+func ReadPQRegistrations(kvGetter state_accessors.GetValFn, slot uint64, out *solid.PQRegistrations) error {
+	dumpSlot := slot - slot%clparams.SlotsPerDump
+	var diffs []state_accessors.PQRegistrationsDiff
+	for currSlot := slot; ; currSlot-- {
+		row, err := kvGetter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(currSlot))
+		if err != nil {
+			return err
+		}
+		if len(row) != 0 {
+			switch row[0] {
+			case base_encoding.PQRegistrationsRowDiff:
+				diffs = append(diffs, state_accessors.PQRegistrationsDiff{Slot: currSlot, Payload: row})
+			case base_encoding.PQRegistrationsRowFull:
+				sszEnc, err := base_encoding.DecompressPQRegistrationsRow(row)
+				if err != nil {
+					return fmt.Errorf("%w: full PQ registrations row at slot %d: %w", state_accessors.ErrHistoryRebuildRequired, currSlot, err)
+				}
+				slices.Reverse(diffs)
+				if err := state_accessors.ApplyPQRegistrationsRows(sszEnc, diffs, out); err != nil {
+					return fmt.Errorf("PQ registrations from the full row at slot %d: %w", currSlot, err)
+				}
+				return nil
+			default:
+				return fmt.Errorf("%w: unknown row kind %d in table %s at slot %d", state_accessors.ErrHistoryRebuildRequired, row[0], kv.PQRegistrations, currSlot)
+			}
+		}
+		if currSlot == dumpSlot {
+			break
+		}
+	}
+	return fmt.Errorf("%w: missing full row from table %s at slot %d", state_accessors.ErrHistoryRebuildRequired, kv.PQRegistrations, dumpSlot)
 }
 
 func (r *HistoricalStatesReader) readHistoryHashVector(tx kv.Tx, kvGetter state_accessors.GetValFn, genesisVector solid.HashVectorSSZ, slot, size uint64, table string, out solid.HashVectorSSZ) (err error) {

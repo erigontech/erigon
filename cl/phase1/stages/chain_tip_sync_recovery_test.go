@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -89,6 +90,7 @@ type chainTipBatchForkGraph struct {
 	dumpErr     error
 	current     common.Hash
 	envReadErr  error
+	onState     func()
 }
 
 type chainTipBatchEnvelopeSentinel struct {
@@ -151,6 +153,9 @@ func (g *chainTipBatchForkGraph) AddChainSegment(block *cltypes.SignedBeaconBloc
 }
 
 func (g *chainTipBatchForkGraph) CurrentStateLocked(root common.Hash) *state2.CachingBeaconState {
+	if g.onState != nil {
+		g.onState()
+	}
 	if g.current != (common.Hash{}) && root == g.current {
 		return g.parentState
 	}
@@ -450,6 +455,42 @@ func TestChainTipSyncVerifiesStoredGloasPayloadWhileBehind(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Equal(t, 1, engine.newPayloadCalls)
 	require.True(t, cfg.forkChoice.IsPayloadVerified(headRoot))
+}
+
+// expiringContext has expired, but the contexts derived from it have not seen that yet.
+type expiringContext struct {
+	context.Context
+	expired atomic.Bool
+}
+
+func (c *expiringContext) Err() error {
+	if c.expired.Load() {
+		return context.DeadlineExceeded
+	}
+	return c.Context.Err()
+}
+
+func TestChainTipSyncReportsTimeoutWhenFetchEndsFirst(t *testing.T) {
+	cfg, graph, headRoot, _, _, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+	targetSlot := graph.parents[headRoot].Block.Slot + 2
+	synctest.Test(t, func(t *testing.T) {
+		ctx := &expiringContext{Context: t.Context()}
+		fetch := &chainTipFetch{
+			blocks: make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock]),
+			cancel: func() {},
+		}
+		cfg.pendingTipFetch = fetch
+		time.AfterFunc(time.Second, func() {
+			ctx.expired.Store(true)
+			close(fetch.blocks)
+		})
+
+		started := time.Now()
+		err := chainTipSync(ctx, log.Root(), cfg, Args{seenSlot: targetSlot - 1, targetSlot: targetSlot})
+
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Less(t, time.Since(started), chainTipTimeout)
+	})
 }
 
 func TestChainTipSyncRecoversExecutionWhileSafeUpdatePending(t *testing.T) {

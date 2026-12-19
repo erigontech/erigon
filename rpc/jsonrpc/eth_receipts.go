@@ -404,6 +404,7 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 	}
 
 	var header *types.Header
+	var txnHashes []common.Hash
 
 	txNumbers, err := applyFiltersV3(api._txNumReader, tx, begin, end, crit, order.Asc)
 	if err != nil {
@@ -430,6 +431,10 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 			if header == nil {
 				return nil, fmt.Errorf("header not found: %d", blockNum)
 			}
+			txnHashes = nil
+			if b, ok := api.blockTxnHashesLRU.Get(header.Hash()); ok {
+				txnHashes = b.txnHashes
+			}
 		}
 
 		if isSystemTxn {
@@ -444,7 +449,11 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 			continue
 		}
 
-		r, ok, err := api.receiptsGenerator.PersistedReceipt(ctx, tx, header, txIndex, txNum)
+		var txnHash common.Hash
+		if txIndex < len(txnHashes) {
+			txnHash = txnHashes[txIndex]
+		}
+		r, ok, err := api.receiptsGenerator.PersistedReceipt(ctx, tx, header, txIndex, txNum, txnHash)
 		if err != nil {
 			return nil, err
 		}
