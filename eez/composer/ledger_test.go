@@ -92,6 +92,30 @@ func TestLedger(t *testing.T) {
 		_, ok = l.TakeFailed(5)
 		require.True(t, ok)
 	})
+	t.Run("a rollout frees the batches posted on it", func(t *testing.T) {
+		for _, c := range []struct {
+			name  string
+			judge func(l *Ledger[int])
+		}{
+			{"judged before", func(l *Ledger[int]) { l.MarkFailed(14, posting(0xb), false) }},
+			{"judged after", func(*Ledger[int]) {}},
+		} {
+			l := NewLedger[int]()
+			begin(l, 10, 0xa)
+			l.MarkSettled(10, posting(0xa))
+			l.ResolveBelowCursor(10)
+			watch := l.Begin(Posted[int]{Height: 14, Post: posting(0xb), Txs: []int{1}})
+			c.judge(l)
+			_, ok := l.Repend(10, posting(0xa))
+			require.True(t, ok)
+			l.Report(14, posting(0xb), watch, Dropped, false)
+			failed, ok := l.TakeFailed(5)
+			require.True(t, ok, c.name)
+			require.Equal(t, uint64(14), failed.Height)
+			require.True(t, failed.SlotSkipped, c.name)
+			require.False(t, failed.Excluded, c.name)
+		}
+	})
 	t.Run("a batch leaves at finality once confirmed", func(t *testing.T) {
 		l := NewLedger[int]()
 		begin(l, 10, 0xa)

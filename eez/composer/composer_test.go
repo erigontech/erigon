@@ -1009,6 +1009,47 @@ func TestComposerRolledOutTransactionsAreFree(t *testing.T) {
 	}
 }
 
+// TestComposerRolloutFreesTheNextBatch: a batch posted on a settlement an L1
+// reorg rolls out fails for that, not for what it holds: recovery charges
+// none of its transactions, whether it failed before the rollout was seen.
+func TestComposerRolloutFreesTheNextBatch(t *testing.T) {
+	first, next := common.Hash{0xf}, common.Hash{0xe}
+	for _, before := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed before %t", before), func(t *testing.T) {
+			node := &rolling{}
+			node.head.Store(1)
+			node.has.Store(true)
+			h := newHarness(t, newTestChain(t, 16), 16, node)
+			pool := poolOn()
+			// Derivation moved the head below both Sync blocks.
+			h.recover(pool, func(context.Context, *types.Header) (*types.Header, error) { return nil, follower.ErrNotCanonical })
+			settled := held(addr(0xa), 0, Outbound, 1)
+			behind, other := held(addr(0xa), 1, Outbound, 2), held(addr(0xb), 0, Inbound, 3)
+			for _, tx := range []*Held{settled, behind, other} {
+				push(t, pool, tx, 0)
+			}
+			h.begin(Posted[*Held]{Height: 8, Post: first, Terminal: h.chain.header(8), Txs: []*Held{settled}})
+			h.c.ledger.MarkSettled(8, first)
+			h.cursor.Store(8)
+			h.c.RecoverFailed(t.Context())
+			h.requireDisposed(t, first)
+			h.begin(Posted[*Held]{Height: 12, Post: next, Terminal: h.chain.header(12), Txs: []*Held{behind, other}})
+			fail := func() { h.c.ledger.MarkFailed(12, next, false) }
+			if before {
+				fail()
+			}
+			h.cursor.Store(4)
+			h.c.RecoverFailed(t.Context())
+			if !before {
+				fail()
+				h.c.RecoverFailed(t.Context())
+			}
+			h.requireDisposed(t, next)
+			require.Equal(t, []*Held{settled, behind, other}, all(pool))
+		})
+	}
+}
+
 // TestComposerDisposesOfPartialTransactions: once derivation passes a batch
 // L1 kept part of, only the transaction where L1 stopped is charged, and only
 // when the composer's own posting settled the height; those that ran stay

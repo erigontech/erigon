@@ -246,7 +246,7 @@ func (e *entry[T]) mark(r Resolution, slotSkipped bool) {
 		}
 	case Failed, Dropped:
 		if e.resolution == Pending {
-			e.resolution, e.SlotSkipped = Failed, slotSkipped
+			e.resolution, e.SlotSkipped = Failed, e.SlotSkipped || slotSkipped
 			e.Excluded = r == Dropped && !e.SlotSkipped
 		}
 	}
@@ -324,12 +324,19 @@ func (l *Ledger[T]) Unsettle(height uint64, post common.Hash) bool {
 
 // Repend turns post's Settled or SettledPartial batch back to Pending and
 // returns its new watch: L1 dropped the block that settled it, the posting
-// may land again, and what settled the height is unknown again.
+// may land again, and what settled the height is unknown again. A batch above
+// it was posted on that settlement: its failure is not owed to its
+// transactions.
 func (l *Ledger[T]) Repend(height uint64, post common.Hash) (uint64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if e := l.find(height, post); e != nil && (e.resolution == Settled || e.resolution == SettledPartial) {
 		e.resolution, e.confirmed = Pending, false
+		for _, h := range l.heights(height+1, ^uint64(0)) {
+			if above := l.entries[h]; above.resolution == Pending || above.resolution == Failed {
+				above.SlotSkipped, above.Excluded = true, false
+			}
+		}
 		l.watches++
 		e.watch = l.watches
 		return e.watch, true
