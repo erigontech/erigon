@@ -117,7 +117,7 @@ func (s *Schedule) gridAfter(t time.Time) time.Time {
 	if t.Before(genesis) {
 		return genesis
 	}
-	return genesis.Add((t.Sub(genesis)/s.timing.L2 + 1) * s.timing.L2)
+	return genesis.Add(t.Sub(genesis).Truncate(s.timing.L2) + s.timing.L2)
 }
 
 // Run feeds the L1 heads of heads to s and sends its triggers to out until
