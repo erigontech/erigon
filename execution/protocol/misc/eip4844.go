@@ -161,6 +161,12 @@ func GetBlobGasPrice(config *chain.Config, excessBlobGas uint64, headerTime uint
 	return price, nil
 }
 
+// NextBlobGasPrice returns the blob gas price of the block after header, with the blob schedule at the header's timestamp,
+// also when a fork changes the schedule at the next block.
+func NextBlobGasPrice(config *chain.Config, header *types.Header) (uint256.Int, error) {
+	return GetBlobGasPrice(config, CalcExcessBlobGas(config, header, header.Time), header.Time)
+}
+
 func blobGasPrice(config *chain.Config, excessBlobGas, updateFraction uint64) (uint256.Int, bool) {
 	key := blobGasPriceKey{config.GetMinBlobGasPrice(), updateFraction, excessBlobGas}
 	if last := lastBlobGasPrice.Load(); last != nil && last.key == key {
