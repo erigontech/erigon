@@ -4366,7 +4366,7 @@ func TestPostValidatorProposerPreferencesGloasForkBoundary(t *testing.T) {
 			key, err := bls.GenerateKey()
 			require.NoError(t, err)
 			pubkey := common.Bytes48(bls.CompressPublicKey(key.PublicKey()))
-			require.NoError(t, depState.AddValidator(solid.NewValidatorFromParameters(pubkey, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), cfg.MaxEffectiveBalance))
+			require.NoError(t, depState.AddValidator(solid.NewValidatorFromParameters(pubkey, common.Hash{}, cfg.MaxEffectiveBalanceElectra, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), cfg.MaxEffectiveBalanceElectra))
 			depState.SetProposerLookahead(solid.NewUint64VectorSSZ(int((cfg.MinSeedLookahead + 1) * cfg.SlotsPerEpoch)))
 			fc.StateAtBlockRootVal[root] = depState
 			fc.Headers[root] = &cltypes.BeaconBlockHeader{Slot: 63}

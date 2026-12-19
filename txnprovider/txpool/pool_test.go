@@ -2454,8 +2454,12 @@ type blobCellProofs struct {
 // Computing cell proofs is slow under the race detector.
 var testBlobCellProofs sync.Map
 
-func cellProofsForTestBlob(blob *goethkzg.Blob) (blobCellProofs, error) {
-	compute, _ := testBlobCellProofs.LoadOrStore(blob[0], sync.OnceValues(func() (blobCellProofs, error) {
+func cellProofsForTestBlob(fill byte) (blobCellProofs, error) {
+	compute, _ := testBlobCellProofs.LoadOrStore(fill, sync.OnceValues(func() (blobCellProofs, error) {
+		blob := new(goethkzg.Blob)
+		for i := range blob {
+			blob[i] = fill
+		}
 		kzgCtx := kzg.Ctx()
 		commitment, err := kzgCtx.BlobToKZGCommitment(blob, 0)
 		if err != nil {
@@ -2501,7 +2505,7 @@ func makeWrappedBlobTxnRlpWithCellProofs(t testing.TB, chainID *uint256.Int, blo
 		for j := range wrapper.Blobs[i] {
 			wrapper.Blobs[i][j] = byte(i + 1)
 		}
-		cached, err := cellProofsForTestBlob((*goethkzg.Blob)(&wrapper.Blobs[i]))
+		cached, err := cellProofsForTestBlob(byte(i + 1))
 		require.NoError(err)
 
 		copy(wrapper.Commitments[i][:], cached.commitment[:])
