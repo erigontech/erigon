@@ -863,12 +863,21 @@ func (sdc *SharedDomainsCommitmentContext) warmupTrieContextFactory(db kv.Tempor
 }
 
 // concurrentTrieContextFactory is like warmupTrieContextFactory but blocking, and also creates a per-goroutine
-// etl.Collector for each context so that PutBranch writes are isolated (no shared writer race).
+// etl.Collector on the first PutBranch so that writes are isolated (no shared writer race).
 // Returns the factory and a drain function that collects all created collectors.
 func (sdc *SharedDomainsCommitmentContext) concurrentTrieContextFactory(foldCtx context.Context, db kv.TemporalRoDB, pin kv.TemporalFilesPin, tx kv.TemporalTx, txNum uint64, main *TrieContext) (commitment.TrieContextFactory, func() []*etl.Collector) {
 	stepSize := sdc.sharedDomains.StepSize()
 	var mu sync.Mutex
 	var collectors []*etl.Collector
+	newCollector := func() *etl.Collector {
+		collector := etl.NewCollector("[concurrent_branch]", sdc.tmpDir, etl.NewSortableBuffer(etl.BufferOptimalSize/16), log.Root()) //nolint:gocritic
+		collector.LogLvl(log.LvlDebug)
+
+		mu.Lock()
+		collectors = append(collectors, collector)
+		mu.Unlock()
+		return collector
+	}
 
 	// A custom reader whose clones keep their own source hands every worker the
 	// same transaction; only the worker's own view is per-worker.
@@ -909,26 +918,16 @@ func (sdc *SharedDomainsCommitmentContext) concurrentTrieContextFactory(foldCtx 
 			}
 		}
 
-		collector := etl.NewCollector("[concurrent_branch]", sdc.tmpDir, etl.NewSortableBuffer(etl.BufferOptimalSize/16), log.Root()) //nolint:gocritic
-		collector.LogLvl(log.LvlDebug)
-
-		mu.Lock()
-		collectors = append(collectors, collector)
-		mu.Unlock()
-
 		// Concurrent mounts run in parallel; each gets its own lock-free metrics
 		// accumulator via a per-worker context so they don't share metrics state
 		// (a race) or take the global metrics lock. Folded in at teardown.
 		wm := kvmetrics.NewDomainMetrics()
 		workerCtx := kvmetrics.ContextWithMetrics(ctx, wm)
 		warmupCtx := &TrieContext{
-			stepSize:       stepSize,
-			txNum:          txNum,
-			localCollector: collector,
-			traceW:         sdc.traceW,
-		}
-		if roTx != nil {
-			warmupCtx.putter = sdc.sharedDomains.AsPutDel(roTx)
+			stepSize:     stepSize,
+			txNum:        txNum,
+			newCollector: newCollector,
+			traceW:       sdc.traceW,
 		}
 		switch {
 		case pinned != nil && caller.mayDrift(roTx):
@@ -1216,6 +1215,7 @@ type TrieContext struct {
 	stepSize       uint64
 	traceW         io.Writer // nil = disabled; traces branch reads/writes (see [SDC] lines)
 	stateReader    StateReader
+	newCollector   func() *etl.Collector
 	localCollector *etl.Collector // per-goroutine collector for concurrent PutBranch
 
 	branchBuf []byte // reused across Branch calls; see the ownership note on Branch
@@ -1293,10 +1293,13 @@ func (sdc *TrieContext) PutBranch(prefix []byte, data []byte, prevData []byte) e
 	if sdc.traceW != nil {
 		fmt.Fprintf(sdc.traceW, "[SDC] PutBranch %x: %x\n", prefix, data)
 	}
-	if sdc.localCollector != nil {
-		return sdc.localCollector.Collect(prefix, data)
+	if sdc.newCollector == nil {
+		return sdc.putter.DomainPut(kv.CommitmentDomain, prefix, data, sdc.txNum, prevData)
 	}
-	return sdc.putter.DomainPut(kv.CommitmentDomain, prefix, data, sdc.txNum, prevData)
+	if sdc.localCollector == nil {
+		sdc.localCollector = sdc.newCollector()
+	}
+	return sdc.localCollector.Collect(prefix, data)
 }
 
 // readDomain reads data from domain, dereferences key and returns encoded value and step.
