@@ -363,3 +363,33 @@ func TestGetBeaconCommiteeSharedActiveSetCacheGate(t *testing.T) {
 		})
 	}
 }
+
+func TestMaxCommitteeCount(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.SlotsPerEpoch = 2
+	cfg.TargetCommitteeSize = 2
+	cfg.MaxCommitteesPerSlot = 3
+	for _, tc := range []struct {
+		validators, active int
+		count, maxCount    uint64
+	}{
+		{validators: 0, active: 0, count: 1, maxCount: 1},
+		{validators: 7, active: 7, count: 1, maxCount: 1},
+		{validators: 8, active: 8, count: 2, maxCount: 2},
+		{validators: 8, active: 7, count: 1, maxCount: 2},
+		{validators: 12, active: 0, count: 1, maxCount: 3},
+		{validators: 40, active: 40, count: 3, maxCount: 3},
+	} {
+		s := state.New(&cfg)
+		for i := range tc.validators {
+			exitEpoch := cfg.FarFutureEpoch
+			if i >= tc.active {
+				exitEpoch = 0
+			}
+			v := solid.NewValidatorFromParameters(common.Bytes48{byte(i)}, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, exitEpoch, exitEpoch)
+			require.NoError(t, s.AddValidator(v, cfg.MaxEffectiveBalance))
+		}
+		require.Equal(t, tc.count, s.CommitteeCount(0), "%+v", tc)
+		require.Equal(t, tc.maxCount, s.MaxCommitteeCount(), "%+v", tc)
+	}
+}

@@ -320,11 +320,6 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		}
 		committeeIndex = uint64(indices[0])
 	}
-	// Checked after the stateless REJECTs above, which come first in the spec's order, and before the epoch range and
-	// the committee.
-	if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot) {
-		return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
-	}
 	dataRoot, err := aggregate.Data.HashSSZ()
 	if err != nil {
 		return err
@@ -337,8 +332,18 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		return seenErr
 	}
 
+	blockHeader, blockHeaderOK := a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
 	currentSlot := a.ethClock.GetCurrentSlot()
 	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
+		// [REJECT] The committee index is within the expected range. The spec checks it after the seen block and before
+		// the slot window. The sender chooses the target epoch, so only the bound for every epoch is checked here; the
+		// exact count is checked once the epoch is known to be in range.
+		if blockHeaderOK && committeeIndex >= headState.MaxCommitteeCount() {
+			return errCommitteeIndexOutOfRange
+		}
+		if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot) {
+			return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
+		}
 		// If our head state is too far from the aggregate's epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
 		// Note: uses epoch (from slot), not target.Epoch, so malformed messages
@@ -359,7 +364,6 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	}
 	// [IGNORE] The block being voted for (aggregate.data.beacon_block_root) has been seen (via both gossip and non-gossip sources) (a client MAY queue aggregates for processing once block is retrieved).
 	// Checked before the finalized ancestor, which an unknown block always fails.
-	blockHeader, blockHeaderOK := a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
 	if !blockHeaderOK {
 		if !aggregateAndProof.ImmediateProcess {
 			a.awaitingBlock.add(aggregateData.BeaconBlockRoot, func(ctx context.Context) { _ = a.ProcessMessage(ctx, nil, aggregateAndProof) })
@@ -406,7 +410,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	}
 	// [REJECT] The committee index is within the expected range -- i.e. index < get_committee_count_per_slot(state, aggregate.data.target.epoch).
 	if committeeIndex >= committeesPerSlot {
-		return errors.New("invalid committee index in aggregate and proof")
+		return errCommitteeIndexOutOfRange
 	}
 
 	if err := checkFinalizedAndPayload(); err != nil {

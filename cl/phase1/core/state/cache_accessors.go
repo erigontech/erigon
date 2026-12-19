@@ -264,10 +264,18 @@ func (b *CachingBeaconState) SyncRewards() (proposerReward, participantReward ui
 
 // CommitteeCount returns current number of committee for epoch.
 func (b *CachingBeaconState) CommitteeCount(epoch uint64) uint64 {
-	committeCount := max(min(b.BeaconConfig().MaxCommitteesPerSlot, uint64(
-		len(b.GetActiveValidatorsIndices(epoch)),
-	)/b.BeaconConfig().SlotsPerEpoch/b.BeaconConfig().TargetCommitteeSize), 1)
-	return committeCount
+	return b.committeeCount(len(b.GetActiveValidatorsIndices(epoch)))
+}
+
+// MaxCommitteeCount is the committee count per slot if every validator in the registry is active. No epoch has more
+// committees, and unlike CommitteeCount it never scans the registry.
+func (b *CachingBeaconState) MaxCommitteeCount() uint64 {
+	return b.committeeCount(b.ValidatorLength())
+}
+
+func (b *CachingBeaconState) committeeCount(activeValidators int) uint64 {
+	cfg := b.BeaconConfig()
+	return max(min(cfg.MaxCommitteesPerSlot, uint64(activeValidators)/cfg.SlotsPerEpoch/cfg.TargetCommitteeSize), 1)
 }
 
 func (b *CachingBeaconState) GetAttestationParticipationFlagIndicies(

@@ -44,6 +44,7 @@ const (
 var (
 	ErrIgnore                          = errors.New("ignore") // ErrIgnore is used to indicate that the message should be ignored.
 	ErrAggregatorAlreadyKnown          = errors.New("aggregator already known")
+	errCommitteeIndexOutOfRange        = errors.New("invalid committee index in aggregate and proof")
 	ErrAggregateAlreadyCovered         = errors.New("aggregate bits already covered")
 	ErrAggregatorAlreadySeen           = errors.New("aggregator already seen")
 	ErrProposerPreferenceAlreadySeen   = errors.New("already seen proposer preferences")
