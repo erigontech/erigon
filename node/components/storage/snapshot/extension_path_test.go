@@ -308,6 +308,21 @@ func TestReleasingASourceTakesWhatReadsItToo(t *testing.T) {
 	require.Empty(t, withReadersIn(chain, nil))
 }
 
+// The exported form binds the real source graph, which the injected-graph test
+// above cannot speak for: a wrapper reaching the wrong map reads the same.
+func TestWithReadersClosesOverTheDeclaredSources(t *testing.T) {
+	t.Parallel()
+	got := WithReaders([]string{NamespaceDomains})
+	require.Contains(t, got, NamespaceDomains)
+	for _, reader := range []string{"logs", "traces", rcache, receipt} {
+		require.Contains(t, got, reader, "%s reads domains, so releasing domains strands it", reader)
+	}
+
+	require.Equal(t, []string{"logs"}, WithReaders([]string{"logs"}),
+		"a namespace nothing reads strands nothing")
+	require.Empty(t, WithReaders(nil))
+}
+
 // Core is never disabled, so a core namespace reading an optional one declares a
 // strand the node could never honour. Refused where it is written.
 func TestACoreNamespaceMayNotReadAnOptionalOne(t *testing.T) {

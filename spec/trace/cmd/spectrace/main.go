@@ -103,6 +103,7 @@ func main() {
 		{"claims the ledger no longer covers", drifted},
 		{"tags naming a rule that does not exist", rep.Dangling},
 		{"tags marking no declaration", rep.Unresolved},
+		{"claimed implementations no test reaches", rep.Unexercised},
 		{"implementations this profile cannot speak for", rep.Unmeasured},
 	}
 	if *tags {
@@ -173,11 +174,19 @@ func main() {
 		return
 	}
 
-	fatal := len(structural) + len(drifted) + len(rep.Dangling) + len(rep.Unresolved)
-	if fatal > 0 {
-		fmt.Fprintf(os.Stderr, "\n%d traceability violations\n", fatal)
+	if fatal := check(structural, drifted, rep); len(fatal) > 0 {
+		fmt.Fprintf(os.Stderr, "\n%d traceability violations\n", len(fatal))
 		os.Exit(1)
 	}
+}
+
+// check is every finding that must fail the run: the ones measured against the
+// ledger, plus the report's own.
+func check(structural, drifted []string, rep trace.Report) []string {
+	out := make([]string, 0, len(structural)+len(drifted))
+	out = append(out, structural...)
+	out = append(out, drifted...)
+	return append(out, rep.Violations()...)
 }
 
 // writeAssertions puts the references beside the code they name, which is what
