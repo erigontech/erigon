@@ -243,14 +243,8 @@ func ExtractCommitmentRecord(ctx context.Context, tx kv.TemporalTx, startTxNum, 
 	if !ok {
 		return info, fmt.Errorf("%w: commitment root not found", ErrCommitmentRecordInvalid)
 	}
-	// Containment, not strict equality: merged commitment files
-	// keep only the LATEST state, so the file's data range narrows
-	// while the merged-name range stays wide.
-	if start < startTxNum {
-		return info, fmt.Errorf("%w: commitment file startTxNum %d below step start %d", ErrCommitmentRangeMismatch, start, startTxNum)
-	}
-	if end > endTxNum {
-		return info, fmt.Errorf("%w: commitment file endTxNum %d past step end %d", ErrCommitmentRangeMismatch, end, endTxNum)
+	if err := commitmentRangeRefusal(start, end, startTxNum, endTxNum); err != nil {
+		return info, err
 	}
 	rootHashBytes, blockNum, txNum, err := extractCommitmentStateRoot(stateKey, v)
 	if err != nil {
@@ -470,6 +464,26 @@ func VerifyCommitmentForwardReplay(ctx context.Context, tx kv.TemporalTx, br dbs
 	if got != h.Root {
 		return fmt.Errorf("%w: file=%s block=%d cs.TxNum=%d -> recomputed=%s header.Root=%s",
 			ErrCommitmentReplayMismatch, filepath.Base(f.Fullpath()), info.BlockNum, info.TxNum, got, h.Root)
+	}
+	return nil
+}
+
+// commitmentRangeRefusal says why the record a lookup returned cannot answer for
+// the step asked about, or nil when it can.
+//
+// Containment, not strict equality: merged commitment files keep only the
+// LATEST state, so the file's data range narrows while the merged-name range
+// stays wide. A record that does not reach the step at all is the opposite
+// case and carries its own error, because only a merge makes a step obsolete.
+func commitmentRangeRefusal(start, end, startTxNum, endTxNum uint64) error {
+	if end <= startTxNum {
+		return fmt.Errorf("%w: lookup fell back to [%d, %d) below step start %d", ErrCommitmentDataAbsent, start, end, startTxNum)
+	}
+	if start < startTxNum {
+		return fmt.Errorf("%w: commitment file startTxNum %d below step start %d", ErrCommitmentRangeMismatch, start, startTxNum)
+	}
+	if end > endTxNum {
+		return fmt.Errorf("%w: commitment file endTxNum %d past step end %d", ErrCommitmentRangeMismatch, end, endTxNum)
 	}
 	return nil
 }

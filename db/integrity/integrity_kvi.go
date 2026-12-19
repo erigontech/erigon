@@ -89,6 +89,14 @@ var (
 	// dropped by the next disk-reconcile sweep.
 	ErrCommitmentRangeMismatch = fmt.Errorf("%w: commitment file range mismatch", ErrIntegrity)
 
+	// ErrCommitmentDataAbsent: GetLatestFromFiles fell back to a file
+	// BELOW the queried step, so the step's own data is not readable.
+	// The opposite of a merge: nothing supersedes this step, its data
+	// file is missing while its accessors may be present. Skipping it
+	// leaves a hole every reader stops at, so callers must not treat
+	// it as obsolete.
+	ErrCommitmentDataAbsent = fmt.Errorf("%w: commitment step data absent", ErrIntegrity)
+
 	// ErrAnchorHeaderMissing: header for the recorded AtBlock isn't
 	// in the local BlockReader yet. Transient (the EL hasn't opened
 	// the segment containing it) — caller should pause and retry.
