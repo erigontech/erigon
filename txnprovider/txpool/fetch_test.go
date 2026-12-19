@@ -3180,3 +3180,57 @@ func TestAnnouncerOfAQueuedBodyIsKeptAsAlternate(t *testing.T) {
 	a.timeoutSweep()
 	require.Equal(t, [][64]byte{peerA, peerB}, a.requestedFrom, "the peer that announced while the body was queued is asked")
 }
+
+type pooledReplyRecorder struct {
+	sentryproto.UnimplementedSentryServer
+	reply *sentryproto.OutboundMessageData
+}
+
+func (r *pooledReplyRecorder) SendMessageById(_ context.Context, req *sentryproto.SendMessageByIdRequest) (*sentryproto.SentPeers, error) {
+	r.reply = req.Data
+	return &sentryproto.SentPeers{}, nil
+}
+
+func newPooledReplyRequest(t testing.TB, pool *TxPool, hashes []byte) (*pooledReplyRecorder, func(kv.Tx) error) {
+	t.Helper()
+	ctx := t.Context()
+	pool.started.Store(true)
+	recorder := &pooledReplyRecorder{}
+	client, err := direct.NewSentryClientDirect(direct.ETH68, recorder)
+	require.NoError(t, err)
+	fetch := NewFetch(ctx, []sentryproto.SentryClient{client}, pool, nil, nil, u256.N1, log.New())
+	data, err := EncodeGetPooledTransactions66(hashes, 127, nil)
+	require.NoError(t, err)
+	req := &sentryproto.InboundMessage{Id: sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, Data: data, PeerId: peerID}
+	return recorder, func(tx kv.Tx) error {
+		return fetch.handleInboundMessageWithTx(ctx, tx, req, client)
+	}
+}
+
+func TestGetPooledTransactionsReply(t *testing.T) {
+	ctx, pool, db, _ := newTestPool(t)
+	mem := encodeRemoteTxn(t, newTestTxnSlot(1, 0, 1, 2, 21000))
+	flushed := encodeRemoteTxn(t, newTestTxnSlot(2, 0, 1, 2, 21000))
+	disk := newTestTxnSlot(3, 0, 1, 2, 21000)
+	disk.Txn.(*types.DynamicFeeTransaction).Data = make([]byte, p2pTxPacketLimit)
+	encodeRemoteTxn(t, disk)
+	pool.byHash[string(mem.IDHash[:])] = &metaTxn{TxnSlot: mem}
+	pool.byHash[string(flushed.IDHash[:])] = &metaTxn{TxnSlot: flushed}
+	flushedBytes := flushed.Rlp
+	flushed.Rlp = nil
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Put(kv.PoolTransaction, disk.IDHash[:], append(make([]byte, len(common.Address{})), disk.Rlp...))
+	}))
+
+	var missing common.Hash
+	hashes := bytes.Repeat(missing[:], 12)
+	for _, slot := range []*TxnSlot{mem, flushed, mem, disk, mem} {
+		hashes = append(hashes, slot.IDHash[:]...)
+	}
+	recorder, request := newPooledReplyRequest(t, pool, hashes)
+	require.NoError(t, db.View(ctx, request))
+	require.NotNil(t, recorder.reply)
+	require.Equal(t, sentryproto.MessageId_POOLED_TRANSACTIONS_66, recorder.reply.Id)
+	want := [][]byte{mem.Rlp, flushedBytes, mem.Rlp, disk.Rlp}
+	require.Equal(t, EncodePooledTransactions66(want, 127, nil), recorder.reply.Data)
+}

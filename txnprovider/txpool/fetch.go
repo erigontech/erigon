@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	libkzg "github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/maphash"
 	"github.com/erigontech/erigon/db/kv"
@@ -1023,6 +1024,59 @@ func (f *Fetch) receiveMessage(ctx context.Context, sentryClient sentryproto.Sen
 	}
 }
 
+const maxReplyTxns = 256
+
+func (f *Fetch) encodePooledReply(tx kv.Tx, hashes []byte, requestID uint64) ([]byte, int, error) {
+	const minBatchHashes = 16
+	var slots []*TxnSlot
+	var raw [][]byte
+	if pool, ok := f.pool.(*TxPool); ok && len(hashes) >= minBatchHashes*length.Hash {
+		n := len(hashes) / length.Hash
+		slots = make([]*TxnSlot, n, maxReplyTxns)
+		raw = make([][]byte, n, maxReplyTxns)
+		inMemorySize := 0
+		pool.lock.Lock()
+		for i := range n {
+			hash := hashes[i*length.Hash : (i+1)*length.Hash]
+			if mt := pool.byHash[string(hash)]; mt != nil {
+				slots[i] = mt.TxnSlot
+				raw[i] = mt.TxnSlot.Rlp
+				inMemorySize += len(raw[i])
+				if inMemorySize >= p2pTxPacketLimit {
+					break
+				}
+			}
+		}
+		pool.lock.Unlock()
+	}
+
+	txns := raw[:0]
+	size, processed := 0, 0
+	for processed < len(hashes) && size < p2pTxPacketLimit {
+		i := processed / length.Hash
+		hash := hashes[processed : processed+length.Hash]
+		processed += length.Hash
+		var data []byte
+		var err error
+		switch {
+		case raw == nil:
+			data, err = f.pool.GetRlp(tx, hash)
+		case raw[i] != nil:
+			data = raw[i]
+		default:
+			data, err = readTxnRlp(tx, hash, slots[i], nil)
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		if data != nil {
+			txns = append(txns, data)
+			size += len(data)
+		}
+	}
+	return EncodePooledTransactions66(txns, requestID, nil), processed, nil
+}
+
 func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *sentryproto.InboundMessage, sentryClient sentryproto.SentryClient) (err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -1097,9 +1151,6 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 		}
 	case sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66:
 		// TODO: handleInboundMessage is single-threaded - means it can accept as argument couple buffers (or analog of txParseContext). Protobuf encoding will copy data anyway, but DirectClient doesn't
-		var encodedRequest []byte
-		var messageID sentryproto.MessageId
-		messageID = sentryproto.MessageId_POOLED_TRANSACTIONS_66
 		requestID, hashes, _, err := ParseGetPooledTransactions66(req.Data, 0, nil)
 		if err != nil {
 			f.logger.Debug("[txpool] penalizing peer for malformed GetPooledTransactions66", "peer", req.PeerId, "err", err)
@@ -1108,40 +1159,20 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 		}
 
 		// limit to max 256 transactions in a reply
-		const hashSize = 32
-		hashes = hashes[:min(len(hashes), 256*hashSize)]
-
-		var txns [][]byte
-		responseSize := 0
-		processed := len(hashes)
-
-		for i := 0; i < len(hashes); i += hashSize {
-			if responseSize >= p2pTxPacketLimit {
-				processed = i
-				log.Trace("txpool.Fetch.handleInboundMessage PooledTransactions reply truncated to fit p2pTxPacketLimit", "requested", len(hashes), "processed", processed)
-				break
-			}
-
-			txnHash := hashes[i:min(i+hashSize, len(hashes))]
-			txn, err := f.pool.GetRlp(tx, txnHash)
-			if err != nil {
-				return err
-			}
-			if txn == nil {
-				continue
-			}
-
-			txns = append(txns, txn)
-			responseSize += len(txn)
+		hashes = hashes[:min(len(hashes), maxReplyTxns*length.Hash)]
+		encodedRequest, processed, err := f.encodePooledReply(tx, hashes, requestID)
+		if err != nil {
+			return err
 		}
-
-		encodedRequest = EncodePooledTransactions66(txns, requestID, nil)
+		if processed < len(hashes) {
+			log.Trace("txpool.Fetch.handleInboundMessage PooledTransactions reply truncated to fit p2pTxPacketLimit", "requested", len(hashes), "processed", processed)
+		}
 		if len(encodedRequest) > p2pTxPacketLimit {
 			log.Trace("txpool.Fetch.handleInboundMessage PooledTransactions reply exceeds p2pTxPacketLimit", "requested", len(hashes), "processed", processed)
 		}
 
 		if _, err := sentryClient.SendMessageById(f.ctx, &sentryproto.SendMessageByIdRequest{
-			Data:   &sentryproto.OutboundMessageData{Id: messageID, Data: encodedRequest},
+			Data:   &sentryproto.OutboundMessageData{Id: sentryproto.MessageId_POOLED_TRANSACTIONS_66, Data: encodedRequest},
 			PeerId: req.PeerId,
 		}, &grpc.EmptyCallOption{}); err != nil {
 			return err

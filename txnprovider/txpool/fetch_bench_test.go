@@ -116,3 +116,27 @@ func newMinedBlockBenchmark(b *testing.B) (*TxPool, *Fetch, *remoteproto.StateCh
 
 	return pool, pool.p2pFetcher, batch, txns, senders
 }
+
+func BenchmarkGetPooledTransactions(b *testing.B) {
+	for _, n := range []int{1, 16, 256} {
+		b.Run(fmt.Sprintf("hashes=%d", n), func(b *testing.B) {
+			_, pool, _, _ := newTestPool(b)
+			var hashes []byte
+			var want [][]byte
+			for i := range n {
+				slot := encodeRemoteTxn(b, newTestTxnSlot(uint64(i), 0, 1, 2, 21000))
+				pool.byHash[string(slot.IDHash[:])] = &metaTxn{TxnSlot: slot}
+				hashes = append(hashes, slot.IDHash[:]...)
+				want = append(want, slot.Rlp)
+			}
+			recorder, request := newPooledReplyRequest(b, pool, hashes)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := request(nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+			require.Equal(b, EncodePooledTransactions66(want, 127, nil), recorder.reply.Data)
+		})
+	}
+}
