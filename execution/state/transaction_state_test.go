@@ -1931,6 +1931,7 @@ func TestFinalizedWritesRemovalVerdictIgnoresSpeculativeDestruct(t *testing.T) {
 	stored, ok := writes.GetStorage(target, slot)
 	require.True(t, ok)
 	require.Equal(t, *uint256.NewInt(9), stored.Val)
+	require.Equal(t, 1, ts.DepTxIndex(), "the verdict read tx 1's in-flight destruct")
 }
 
 func TestFinalizedWritesRemovalVerdictIgnoresSpeculativeNonce(t *testing.T) {

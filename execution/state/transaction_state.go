@@ -2232,7 +2232,7 @@ func (ts *TransactionState) publishCreateDestructAsBalances(writes *WriteSet) ma
 	return replaced
 }
 
-// createdSelfDestructEmpty decides emptiness without an account view for an account this tx created as a contract
+// createdSelfDestructEmpty decides emptiness without a state read for an account this tx created as a contract
 // and really self-destructed: the create collision rule means it had nonce 0 and no code before the tx, so its
 // balance write is the only field left to check.
 func createdSelfDestructEmpty(writes *WriteSet, realSelfDestruct map[accounts.Address]struct{}, addr accounts.Address) (empty, known bool) {
@@ -2266,15 +2266,7 @@ func (ts *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 			}
 			continue
 		}
-		empty, err := ts.endsEmpty(addr, writes)
-		if err != nil {
-			// A failed base read zeroes the composed fields, which would read as
-			// an EIP-161 empty and delete a live account. Surface the error and
-			// leave the account's writes intact instead.
-			ts.RecordStateReadError(err)
-			continue
-		}
-		if !empty {
+		if !ts.endsEmpty(addr, writes) {
 			continue
 		}
 		// Clear the whole account footprint, not just the fields: a surviving AddressPath
@@ -2291,28 +2283,29 @@ func (ts *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 	}
 }
 
-func (ts *TransactionState) endsEmpty(addr accounts.Address, writes *WriteSet) (bool, error) {
+func (ts *TransactionState) endsEmpty(addr accounts.Address, writes *WriteSet) bool {
 	bal, hasBal := writes.GetBalance(addr)
 	nonce, hasNonce := writes.GetNonce(addr)
 	codeHash, hasCodeHash := writes.GetCodeHash(addr)
 	if (hasBal && !bal.Val.IsZero()) || (hasNonce && nonce.Val != 0) || (hasCodeHash && !codeHash.Val.IsEmpty()) {
-		return false, nil
+		return false
 	}
 	if !hasCodeHash {
 		if h, _, _, err := readCodeHash(ts, addr, false); err != nil || !h.IsEmpty() {
-			return false, err
+			return false
 		}
 	}
 	if !hasNonce {
 		if n, _, _, err := readNonce(ts, addr); err != nil || n != 0 {
-			return false, err
+			return false
 		}
 	}
 	if !hasBal {
-		b, _, _, err := readBalance(ts, addr)
-		return err == nil && b.IsZero(), err
+		if b, _, _, err := readBalance(ts, addr); err != nil || !b.IsZero() {
+			return false
+		}
 	}
-	return true, nil
+	return true
 }
 
 // withholdCreatedEmptyAccounts drops the writes of accounts the tx observed as absent
