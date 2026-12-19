@@ -63,6 +63,7 @@ type TxnParseContext struct {
 	chainIDRequired bool
 	poolRules       bool
 	rejectPrefix    func(common.Hash)
+	senderCache     *types.SenderCache
 }
 
 func NewTxnParseContext(chainID uint256.Int) *TxnParseContext {
@@ -99,10 +100,11 @@ func (ctx *TxnParseContext) recoverSender(txn types.Transaction, sender []byte) 
 	if ctx.allowPreEip2s && txn.Type() == types.LegacyTxType {
 		signer = ctx.malleableSigner
 	}
-	addr, err := txn.Sender(*signer)
+	addr, err := ctx.senderCache.Recover(signer, txn)
 	if err != nil {
 		return fmt.Errorf("%w: %w: recovering sender from signature: %w", ErrRejected, ErrParseTxn, err)
 	}
+	txn.SetSender(addr)
 	addrBytes := addr.Value()
 	copy(sender, addrBytes[:])
 	return nil

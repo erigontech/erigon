@@ -36,8 +36,8 @@ type BlockReadAheader struct {
 	bodies  *lru.Cache[common.Hash, *types.Body]
 	bals    *lru.Cache[common.Hash, *types.BlockAccessListSidecar]
 
-	recoveries     *lru.Cache[common.Hash, *SendersRecovery]
-	mempoolSenders *lru.Cache[common.Hash, accounts.Address]
+	recoveries *lru.Cache[common.Hash, *SendersRecovery]
+	senders    *types.SenderCache
 
 	// The single permit belongs either to one warmup or to the code suspending
 	// warmup across an unwind. Warmups never wait for it: read-ahead is
@@ -73,17 +73,13 @@ func NewBlockReadAheader() *BlockReadAheader {
 	if err != nil {
 		panic(err)
 	}
-	mempoolSenders, err := lru.New[common.Hash, accounts.Address](2 * mempoolWarmupMaxTxs)
-	if err != nil {
-		panic(err)
-	}
 	return &BlockReadAheader{
-		recoveries:     recoveries,
-		mempoolSenders: mempoolSenders,
-		headers:        headers,
-		bodies:         bodies,
-		bals:           bals,
-		warmupGate:     semaphore.NewWeighted(1),
+		recoveries: recoveries,
+		senders:    types.NewSenderCache(),
+		headers:    headers,
+		bodies:     bodies,
+		bals:       bals,
+		warmupGate: semaphore.NewWeighted(1),
 	}
 }
 
@@ -300,15 +296,15 @@ type senderError struct {
 func (e *senderError) Error() string { return e.err.Error() }
 func (e *senderError) Unwrap() error { return e.err }
 
-func StartSendersRecovery(ctx context.Context, signer *types.Signer, txns types.Transactions) *SendersRecovery {
-	return startSendersRecovery(ctx, func(int) *types.Signer { return signer }, txns)
+func StartSendersRecovery(ctx context.Context, senders *types.SenderCache, signer *types.Signer, txns types.Transactions) *SendersRecovery {
+	return startSendersRecovery(ctx, senders, func(int) *types.Signer { return signer }, txns)
 }
 
-func StartBatchSendersRecovery(ctx context.Context, signers []*types.Signer, txns types.Transactions) *SendersRecovery {
-	return startSendersRecovery(ctx, func(i int) *types.Signer { return signers[i] }, txns)
+func StartBatchSendersRecovery(ctx context.Context, senders *types.SenderCache, signers []*types.Signer, txns types.Transactions) *SendersRecovery {
+	return startSendersRecovery(ctx, senders, func(i int) *types.Signer { return signers[i] }, txns)
 }
 
-func startSendersRecovery(ctx context.Context, signerOf func(int) *types.Signer, txns types.Transactions) *SendersRecovery {
+func startSendersRecovery(ctx context.Context, senders *types.SenderCache, signerOf func(int) *types.Signer, txns types.Transactions) *SendersRecovery {
 	r := &SendersRecovery{done: make(chan struct{}), senders: make([]accounts.Address, len(txns)), failedTx: -1}
 	go func() {
 		defer close(r.done)
@@ -321,11 +317,7 @@ func startSendersRecovery(ctx context.Context, signerOf func(int) *types.Signer,
 					if err := groupCtx.Err(); err != nil {
 						return err
 					}
-					if from, ok := txns[i].GetSender(); ok {
-						r.senders[i] = from
-						continue
-					}
-					from, err := signerOf(i).SenderWithContext(cryptoContext, txns[i])
+					from, err := senders.Sender(cryptoContext, signerOf(i), txns[i])
 					if err != nil {
 						return &senderError{txIndex: i, err: fmt.Errorf("%w: error recovering sender for tx=%x, %w", rules.ErrInvalidBlock, txns[i].Hash(), err)}
 					}
@@ -354,6 +346,8 @@ func (r *SendersRecovery) Wait(ctx context.Context) ([]accounts.Address, error) 
 func (r *SendersRecovery) FailedTx() int {
 	return r.failedTx
 }
+
+func (bra *BlockReadAheader) SenderCache() *types.SenderCache { return bra.senders }
 
 func (bra *BlockReadAheader) AddSendersRecovery(blockHash common.Hash, r *SendersRecovery) {
 	bra.recoveries.Add(blockHash, r)

@@ -314,7 +314,7 @@ type getPayloadStubModule struct {
 
 func (s *getPayloadStubModule) AddSendersRecovery(common.Hash, *exec.SendersRecovery) {}
 
-func (s *getPayloadStubModule) SetMempoolSenders(types.Transactions) {}
+func (s *getPayloadStubModule) SenderCache() *types.SenderCache { return nil }
 
 func (s *getPayloadStubModule) GetAssembledBlock(ctx context.Context, payloadID uint64) (execmodule.AssembledBlockResult, error) {
 	return s.getAssembledBlockFunc(ctx, payloadID)

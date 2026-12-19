@@ -157,8 +157,7 @@ type ExecutionModule interface {
 
 	AddSendersRecovery(blockHash common.Hash, recovery *exec.SendersRecovery)
 
-	// SetMempoolSenders gives payload txs the senders the pool already recovered.
-	SetMempoolSenders(txns types.Transactions)
+	SenderCache() *types.SenderCache
 
 	// --- Chain validation -------------------------------------------------
 

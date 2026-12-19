@@ -671,6 +671,7 @@ func New(
 			blockBuilderNotifyNewTxns,
 			logger,
 			direct.NewEthBackendClientDirect(backend.ethBackendRPC),
+			txpool.WithSenderCache(backend.readAheader.SenderCache()),
 		)
 		if err != nil {
 			return nil, err
