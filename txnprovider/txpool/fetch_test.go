@@ -3194,16 +3194,14 @@ func (r *pooledReplyRecorder) SendMessageById(_ context.Context, req *sentryprot
 func newPooledReplyRequest(t testing.TB, pool *TxPool, hashes []byte) (*pooledReplyRecorder, func(kv.Tx) error) {
 	t.Helper()
 	ctx := t.Context()
-	pool.started.Store(true)
 	recorder := &pooledReplyRecorder{}
 	client, err := direct.NewSentryClientDirect(direct.ETH68, recorder)
 	require.NoError(t, err)
-	fetch := NewFetch(ctx, []sentryproto.SentryClient{client}, pool, nil, nil, u256.N1, log.New())
 	data, err := EncodeGetPooledTransactions66(hashes, 127, nil)
 	require.NoError(t, err)
 	req := &sentryproto.InboundMessage{Id: sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, Data: data, PeerId: peerID}
 	return recorder, func(tx kv.Tx) error {
-		return fetch.handleInboundMessageWithTx(ctx, tx, req, client)
+		return pool.p2pFetcher.handleInboundMessageWithTx(ctx, tx, req, client)
 	}
 }
 
@@ -3265,16 +3263,15 @@ func TestGetPooledTransactionsReplyAcrossFlush(t *testing.T) {
 	hashes := slices.Concat(missing[:], bytes.Repeat(slot.IDHash[:], 256))
 	want := EncodePooledTransactions66(slices.Repeat([][]byte{slot.Rlp}, 255), 127, nil)
 	recorder, request := newPooledReplyRequest(t, pool, hashes)
-	tx, err := db.BeginRo(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
-	require.NoError(t, request(pooledReplyReadTx{Tx: tx, onRead: func(key []byte) {
-		require.Equal(t, missing[:], key)
-		require.True(t, pool.lock.TryLock())
-		pool.lock.Unlock()
-		_, err := pool.flushNoFsync(ctx)
-		require.NoError(t, err)
-	}}))
+	require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+		return request(pooledReplyReadTx{Tx: tx, onRead: func(key []byte) {
+			require.Equal(t, missing[:], key)
+			require.True(t, pool.lock.TryLock())
+			pool.lock.Unlock()
+			_, err := pool.flushNoFsync(ctx)
+			require.NoError(t, err)
+		}})
+	}))
 	require.Nil(t, slot.Rlp)
 	require.Equal(t, want, recorder.reply.Data)
 }

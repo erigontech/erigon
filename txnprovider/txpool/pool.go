@@ -737,13 +737,12 @@ func (p *TxPool) txnRlpLocked(hash []byte) (*TxnSlot, []byte) {
 	return nil, nil
 }
 
-func (p *TxPool) capturePooledReply(hashes []byte, slots []*TxnSlot, raw [][]byte) int {
+func (p *TxPool) capturePooledReply(hashes Hashes, slots []*TxnSlot, raw [][]byte) int {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 	size := 0
 	for i := range slots {
-		hash := hashes[i*length.Hash : (i+1)*length.Hash]
-		slots[i], raw[i] = p.txnRlpLocked(hash)
+		slots[i], raw[i] = p.txnRlpLocked(hashes.At(i))
 		size += len(raw[i])
 		if size >= p2pTxPacketLimit {
 			return i + 1

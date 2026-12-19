@@ -1024,12 +1024,12 @@ func (f *Fetch) receiveMessage(ctx context.Context, sentryClient sentryproto.Sen
 	}
 }
 
-func (f *Fetch) encodePooledReply(tx kv.Tx, hashes []byte, requestID uint64) ([]byte, error) {
+func (f *Fetch) encodePooledReply(tx kv.Tx, hashes Hashes, requestID uint64) ([]byte, error) {
 	const minBatchHashes = 64
 	// limit to max 256 transactions in a reply
 	const maxReplyTxns = 256
 	hashes = hashes[:min(len(hashes), maxReplyTxns*length.Hash)]
-	n := len(hashes) / length.Hash
+	n := hashes.Len()
 	var slots []*TxnSlot
 	var raw [][]byte
 	if pool, ok := f.pool.(*TxPool); ok && n >= minBatchHashes {
@@ -1039,22 +1039,17 @@ func (f *Fetch) encodePooledReply(tx kv.Tx, hashes []byte, requestID uint64) ([]
 	}
 
 	txns := raw[:0]
-	size, processed := 0, 0
-	for i := range n {
-		if size >= p2pTxPacketLimit {
-			break
-		}
-		processed += length.Hash
-		hash := hashes[i*length.Hash : processed]
+	size, i := 0, 0
+	for ; i < n && size < p2pTxPacketLimit; i++ {
 		var data []byte
 		var err error
 		switch {
 		case raw == nil:
-			data, err = f.pool.GetRlp(tx, hash)
+			data, err = f.pool.GetRlp(tx, hashes.At(i))
 		case raw[i] != nil:
 			data = raw[i]
 		default:
-			data, err = readTxnRlp(tx, hash, slots[i], nil)
+			data, err = readTxnRlp(tx, hashes.At(i), slots[i], nil)
 		}
 		if err != nil {
 			return nil, err
@@ -1064,6 +1059,7 @@ func (f *Fetch) encodePooledReply(tx kv.Tx, hashes []byte, requestID uint64) ([]
 			size += len(data)
 		}
 	}
+	processed := i * length.Hash
 	encodedRequest := EncodePooledTransactions66(txns, requestID, nil)
 	if processed < len(hashes) {
 		log.Trace("txpool.Fetch.handleInboundMessage PooledTransactions reply truncated to fit p2pTxPacketLimit", "requested", len(hashes), "processed", processed)
