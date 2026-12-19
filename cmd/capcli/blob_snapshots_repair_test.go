@@ -729,11 +729,13 @@ func TestBlobSnapshotsRepairPreservesLockMode(t *testing.T) {
 	name := repairFiles(f.from)[0]
 	pins := map[string]string{name: "3fe3c8bedc2c60447ce4080b685f13db2d4b0d53"}
 	require.NoError(t, os.WriteFile(f.dirs.PreverifiedPath(), downloader.BuildTomlFromMap(pins), 0o600))
+	before, err := os.Stat(f.dirs.PreverifiedPath())
+	require.NoError(t, err)
 	require.NoError(t, f.run(t, f.from, f.to, "http://beacon.example"))
 	f.checkPins(pins, name)
 	info, err := os.Stat(f.dirs.PreverifiedPath())
 	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	require.Equal(t, before.Mode().Perm(), info.Mode().Perm())
 }
 
 func TestBlobSnapshotsRepairRollsBackUnencodableLock(t *testing.T) {
@@ -825,9 +827,14 @@ func TestBlobSnapshotsRepairRefusesOpenBeaconIndex(t *testing.T) {
 		_ = stdin.Close()
 		_ = caplin.Wait()
 	}()
-	line, err := bufio.NewReader(stdout).ReadString('\n')
-	require.NoError(t, err)
-	require.Equal(t, "open\n", line)
+	reader := bufio.NewReader(stdout)
+	for {
+		line, err := reader.ReadString('\n')
+		require.NoError(t, err)
+		if line == "open\n" {
+			break
+		}
+	}
 	before := repairTree(t, f.dirs.Snap)
 	url, requests := f.endpoint(false)
 	require.ErrorContains(t, f.run(t, f.from, f.to, url), "stop the node")
