@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/c2h5oh/datasize"
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/stretchr/testify/require"
 
@@ -917,7 +918,8 @@ func TestRetrieveHistoricalStateRefusesChaindataOfTheOtherTrie(t *testing.T) {
 	}
 	t.Cleanup(statecfg.SetCommitmentV3(true))
 	dirs := datadir.New(t.TempDir())
-	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	// The command opens this DB in accede mode, so it keeps this small geometry: the default 2 TB map exhausts the Windows paging file.
+	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MapSize(datasize.GB).GrowthStep(16 * datasize.MB).MustOpen()
 	require.NoError(t, chainDB.Update(t.Context(), func(tx kv.RwTx) error {
 		return tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, commitment.KeyCommitmentState...), []byte{1})
 	}))

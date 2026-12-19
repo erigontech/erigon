@@ -25,7 +25,6 @@ import (
 )
 
 const (
-	operationSeenCacheSize      = 16_384
 	seenBlockCacheSize          = 1000 // SeenBlockCacheSize is the size of the cache for seen blocks.
 	blockJobsIntervalTick       = 50 * time.Millisecond
 	publishedBlockWakeBuffer    = 16
@@ -36,11 +35,16 @@ const (
 	maximumGossipClockDisparity = 500 * time.Millisecond
 	// One mainnet slot of single attestations (~1M active validators / 32 slots), as seen on all subnets.
 	maxAttestationsAwaitingBlock = 1 << 15
+	// About 13 times the blocks of one blockJobExpiry window with 12 s slots, and 5 times with 5 s slots.
+	maxQueuedGossipBlocks = 32
+	// An honest proposer signs one block for each of its slots and rarely has two slots in one blockJobExpiry window.
+	maxQueuedGossipBlocksPerProposer = 2
 )
 
 var (
 	ErrIgnore                          = errors.New("ignore") // ErrIgnore is used to indicate that the message should be ignored.
 	ErrAggregatorAlreadyKnown          = errors.New("aggregator already known")
+	ErrAggregateAlreadyCovered         = errors.New("aggregate bits already covered")
 	ErrAggregatorAlreadySeen           = errors.New("aggregator already seen")
 	ErrProposerPreferenceAlreadySeen   = errors.New("already seen proposer preferences")
 	ErrAttestationQueued               = errors.New("attestation queued")

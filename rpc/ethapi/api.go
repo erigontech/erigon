@@ -328,8 +328,7 @@ func (args *CallArgs) ToMessage(globalGasCap uint64, baseFee *uint256.Int) (*typ
 			// Backfill the legacy gasPrice for EVM execution, unless we're all zeroes
 			gasPrice = new(uint256.Int)
 			if !gasFeeCap.IsZero() || !gasTipCap.IsZero() {
-				min := u256.Min(*new(uint256.Int).Add(gasTipCap, baseFee), *gasFeeCap)
-				gasPrice = &min
+				setEffectiveGasPrice(gasPrice, gasTipCap, baseFee, gasFeeCap)
 			}
 		}
 		if args.MaxFeePerBlobGas != nil {
@@ -1007,6 +1006,16 @@ func newRPCTransaction(txn types.Transaction, baseFee, blobBaseFee *uint256.Int,
 	return result
 }
 
+// setEffectiveGasPrice sets z to min(tip + baseFee, feeCap) and returns z. A sum
+// that overflows 256 bits is above any fee cap, so z becomes the fee cap. z must
+// not alias feeCap.
+func setEffectiveGasPrice(z, tip, baseFee, feeCap *uint256.Int) *uint256.Int {
+	if _, overflow := z.AddOverflow(tip, baseFee); overflow || z.Gt(feeCap) {
+		z.Set(feeCap)
+	}
+	return z
+}
+
 // In a block with a base fee, a frame's settled price can exceed its GASPRICE
 // estimate. Use receipt gas usage when available. Leave the price unset if the
 // budget cannot cover base fees or a blob-carrying frame's blob base fee is unknown.
@@ -1037,7 +1046,7 @@ func (r *RPCTransaction) setGasPrice(txn types.Transaction, baseFee, blobBaseFee
 			r.computedGasPrice = hexutil.U256(budget.GasPrice)
 		}
 	} else {
-		r.computedGasPrice = hexutil.U256(u256.Min(u256.Add(*txn.GetTipCap(), *baseFee), *txn.GetFeeCap()))
+		setEffectiveGasPrice((*uint256.Int)(&r.computedGasPrice), txn.GetTipCap(), baseFee, txn.GetFeeCap())
 	}
 	r.GasPrice = &r.computedGasPrice
 }
