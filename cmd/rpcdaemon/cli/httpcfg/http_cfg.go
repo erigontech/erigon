@@ -159,3 +159,16 @@ type HttpCfg struct {
 	HttpListener    net.Listener
 	AuthRpcListener net.Listener
 }
+
+// RpcConcurrencyLimit returns how many RPC requests the HTTP server admits at once, 0 for any number:
+// RpcMaxConcurrentRequests, or DBReadConcurrency when it is 0.
+func (c *HttpCfg) RpcConcurrencyLimit() int64 {
+	switch {
+	case c.RpcMaxConcurrentRequests == -1:
+		return 0
+	case c.RpcMaxConcurrentRequests > 0:
+		return int64(c.RpcMaxConcurrentRequests)
+	default:
+		return int64(c.DBReadConcurrency)
+	}
+}
