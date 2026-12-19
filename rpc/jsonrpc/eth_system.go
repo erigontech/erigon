@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/vm"
@@ -830,44 +831,62 @@ func (b *GasPriceOracleBackend) FrozenBlocks() uint64 {
 	return b.baseApi._blockReader.FrozenBlocks()
 }
 
-func (b *GasPriceOracleBackend) FeeHistoryHeaders(ctx context.Context, from uint64, hashes []common.Hash) []*types.Header {
+func (b *GasPriceOracleBackend) FeeHistoryHeaders(ctx context.Context, from uint64, hashes []common.Hash) ([]*types.Header, error) {
 	if !b.baseApi.remoteBlocks {
-		return nil
+		return nil, nil
 	}
 	start, end := hexutil.EncodeTs(from), hexutil.EncodeTs(from+uint64(len(hashes)))
 	headers := make([]*types.Header, len(hashes))
-	read := func(table string) bool {
-		it, err := b.tx.Range(table, start, end, order.Asc, len(hashes))
+	read := func(table string) error {
+		it, err := b.tx.Range(table, start, end, order.Asc, 2*len(hashes))
 		if err != nil {
-			return false
+			return err
 		}
 		defer it.Close()
-		for i, hash := range hashes {
-			if ctx.Err() != nil || !it.HasNext() {
-				return false
+		i := 0
+		for it.HasNext() {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			k, v, err := it.Next()
-			number := from + uint64(i)
-			if err != nil || len(v) == 0 || len(k) != 8+length.Hash {
-				return false
+			if err != nil {
+				return err
 			}
-			if hash == (common.Hash{}) || binary.BigEndian.Uint64(k) != number || common.BytesToHash(k[8:]) != hash {
-				return false
+			if len(k) != 8+length.Hash || binary.BigEndian.Uint64(k) != from+uint64(i) || common.BytesToHash(k[8:]) != hashes[i] {
+				continue
 			}
-			if table == kv.Headers {
+			if table == kv.BlockBody {
+				var body types.BodyForStorage
+				if err := rlp.DecodeBytes(v, &body); err != nil {
+					return err
+				}
+				if body.TxCount < 2 {
+					return fmt.Errorf("invalid body transaction count %d", body.TxCount)
+				}
+			} else {
 				h := new(types.Header)
-				if types.DecodeHeader(v, h) != nil || h.Hash() != hash {
-					return false
+				if err := types.DecodeHeader(v, h); err != nil {
+					return err
+				}
+				if h.Hash() != hashes[i] {
+					return fmt.Errorf("wrong header hash at block %d", from+uint64(i))
 				}
 				headers[i] = h
 			}
+			i++
+			if i == len(hashes) {
+				return nil
+			}
 		}
-		return true
+		return fmt.Errorf("missing %s at block %d", table, from+uint64(i))
 	}
-	if !read(kv.BlockBody) || !read(kv.Headers) {
-		return nil
+	if err := read(kv.BlockBody); err != nil {
+		return nil, err
 	}
-	return headers
+	if err := read(kv.Headers); err != nil {
+		return nil, err
+	}
+	return headers, nil
 }
 
 func (b *GasPriceOracleBackend) HeaderByHashNumber(ctx context.Context, hash common.Hash, number uint64) (*types.Header, error) {

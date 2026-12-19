@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -868,7 +869,10 @@ func TestFeeHistoryRemoteHeaderRange(t *testing.T) {
 	base := NewBaseApi(nil, m.StateCache, rpcdaemonBlockReader(t, m, true), m.Engine, nil)
 	hash := chain.Blocks[1].Hash()
 	perBlock := fmt.Errorf("unexpected per-block header read")
-	base._blockReader = failHeaderReadBlockReader{FullBlockReader: base._blockReader, blockNumber: 2, hash: hash, err: perBlock}
+	reader := base._blockReader
+	for i, block := range chain.Blocks {
+		base._blockReader = failHeaderReadBlockReader{FullBlockReader: base._blockReader, blockNumber: uint64(i + 1), hash: block.Hash(), err: perBlock}
+	}
 	local := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 	want, err := local.FeeHistory(t.Context(), 3, 3, nil)
 	require.NoError(t, err)
@@ -877,13 +881,31 @@ func TestFeeHistoryRemoteHeaderRange(t *testing.T) {
 	got, err := api.FeeHistory(t.Context(), 3, 3, nil)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+	again, err := api.FeeHistory(t.Context(), 1, 2, nil)
+	require.NoError(t, err)
+	require.Equal(t, want.GasUsedRatio[1:2], again.GasUsedRatio)
 	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
-		rawdb.DeleteBody(tx, hash, 2)
-		return nil
+		sibling := chain.Blocks[0].Header()
+		sibling.Extra = []byte("sibling")
+		return rawdb.WriteHeader(tx, sibling)
 	}))
-	api = newEthApiForTest(base, db, nil, nil)
-	_, err = api.FeeHistory(t.Context(), 3, 3, nil)
-	require.ErrorIs(t, err, perBlock)
+	got, err = newEthApiForTest(base, db, nil, nil).FeeHistory(t.Context(), 3, 3, nil)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	base._blockReader = reader
+	for _, body := range [][]byte{{0xff}, nil} {
+		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+			if body == nil {
+				rawdb.DeleteBody(tx, hash, 2)
+				return nil
+			}
+			return tx.Put(kv.BlockBody, dbutils.BlockBodyKey(2, hash), body)
+		}))
+		got, err = newEthApiForTest(base, db, nil, nil).FeeHistory(t.Context(), 3, 3, nil)
+		require.NoError(t, err)
+		require.Equal(t, want.GasUsedRatio[:1], got.GasUsedRatio)
+	}
 }
 
 func TestFeeHistoryHugeBlockCount(t *testing.T) {

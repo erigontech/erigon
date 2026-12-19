@@ -72,7 +72,7 @@ type cacheKey struct {
 }
 
 type feeHistoryHeaderReader interface {
-	FeeHistoryHeaders(context.Context, uint64, []common.Hash) []*types.Header
+	FeeHistoryHeaders(context.Context, uint64, []common.Hash) ([]*types.Header, error)
 }
 
 // processedFees holds the computed fee data for a single block.
@@ -473,20 +473,28 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLast
 		return common.Big0, nil, nil, nil, nil, nil, err
 	}
 
-	if reader, ok := oracle.backend.(feeHistoryHeaderReader); ok && len(rewardPercentiles) == 0 && misses > 1 && misses == blocks && len(hotHashes) == blocks {
-		for i, header := range reader.FeeHistoryHeaders(ctx, hotFrom, hotHashes) {
-			if err := ctx.Err(); err != nil {
-				return common.Big0, nil, nil, nil, nil, nil, err
+	if reader, ok := oracle.backend.(feeHistoryHeaderReader); ok && len(rewardPercentiles) == 0 && misses > 1 && misses == blocks && len(hotHashes) == blocks && !slices.Contains(hotHashes, common.Hash{}) {
+		headers, err := reader.FeeHistoryHeaders(ctx, hotFrom, hotHashes)
+		if err != nil {
+			oracle.log.Debug("fee history: falling back to individual header reads", "err", err)
+		} else if len(headers) == blocks {
+			for i, header := range headers {
+				if header == nil {
+					continue
+				}
+				key := cacheKey{number: hotFrom + uint64(i), hash: hotHashes[i]}
+				fees := &blockFees{blockNumber: key.number, header: header}
+				oracle.processBlock(fees, chainconfig)
+				if fees.err != nil {
+					return common.Big0, nil, nil, nil, nil, nil, fees.err
+				}
+				blockResults[i] = blockResult{processed: fees.results, hasResult: true}
+				oracle.historyCache.add(key, fees.results)
+				misses--
 			}
-			key := cacheKey{number: hotFrom + uint64(i), hash: hotHashes[i]}
-			fees := &blockFees{blockNumber: key.number, header: header}
-			oracle.processBlock(fees, chainconfig)
-			if fees.err != nil {
-				return common.Big0, nil, nil, nil, nil, nil, fees.err
-			}
-			blockResults[i] = blockResult{processed: fees.results, hasResult: true}
-			oracle.historyCache.add(key, fees.results)
-			misses--
+		}
+		if err := ctx.Err(); err != nil {
+			return common.Big0, nil, nil, nil, nil, nil, err
 		}
 	}
 
