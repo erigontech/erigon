@@ -7254,18 +7254,20 @@ func TestGetEthV1ValidatorAttestationDataWaitCapIsMemoized(t *testing.T) {
 	finishNextImport := fcu.BeginPayloadImport(attestationSlot + 1)
 	defer finishNextImport()
 
-	request := func(slot uint64) time.Duration {
-		start := time.Now()
-		status, data := requestAttestationData(t, handler, t.Context(), slot)
-		require.Equal(t, http.StatusOK, status)
-		require.Equal(t, root, data.BeaconBlockRoot)
-		return time.Since(start)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		request := func(slot uint64) time.Duration {
+			start := time.Now()
+			status, data := requestAttestationData(t, handler, t.Context(), slot)
+			require.Equal(t, http.StatusOK, status)
+			require.Equal(t, root, data.BeaconBlockRoot)
+			return time.Since(start)
+		}
 
-	require.GreaterOrEqual(t, request(attestationSlot), waitCap)
-	require.Less(t, request(attestationSlot), waitCap)
-	require.GreaterOrEqual(t, request(attestationSlot+1), waitCap)
-	require.Zero(t, calls)
+		require.GreaterOrEqual(t, request(attestationSlot), waitCap)
+		require.Less(t, request(attestationSlot), waitCap)
+		require.GreaterOrEqual(t, request(attestationSlot+1), waitCap)
+		require.Zero(t, calls)
+	})
 }
 
 func TestGetEthV1ValidatorAttestationDataConcurrentWaitReusesMemo(t *testing.T) {

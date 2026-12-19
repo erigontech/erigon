@@ -851,11 +851,12 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	// Initialise a new contract and set the code that is to be used by the EVM.
 	// The contract is a scoped environment for this execution context only.
 	contract := Contract{
-		caller:   caller,
-		addr:     address,
-		value:    value,
-		Code:     codeAndHash.code,
-		CodeHash: codeAndHash.hash,
+		caller:     caller,
+		addr:       address,
+		value:      value,
+		Code:       codeAndHash.code,
+		CodeHash:   codeAndHash.hash,
+		isInitCode: true,
 	}
 
 	if evm.config.NoRecursion && depth > 0 {

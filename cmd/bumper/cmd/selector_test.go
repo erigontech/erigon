@@ -1,11 +1,33 @@
 package cmd
 
 import (
+	"strings"
 	"testing"
+
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
+
+func TestSelectorResize(t *testing.T) {
+	m := &SelectorModel{domains: []string{"accounts", "storage", "code", "receipts"}}
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 10})
+	for range 3 {
+		m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	}
+
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 9})
+	if view := m.View().Content; !strings.Contains(view, ">  [ ] receipts") {
+		t.Errorf("expected the cursor on receipts after shrinking, got:\n%s", view)
+	}
+
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 11})
+	view := m.View().Content
+	if !strings.Contains(view, "[ ] accounts") || !strings.Contains(view, ">  [ ] receipts") {
+		t.Errorf("expected accounts and the cursor on receipts after growing, got:\n%s", view)
+	}
+}
 
 func TestInitialSelection(t *testing.T) {
 	domains := []string{"accounts", "storage", "logaddr"}

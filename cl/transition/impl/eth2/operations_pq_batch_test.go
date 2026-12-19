@@ -35,13 +35,20 @@ func newPQRequests(cfg *clparams.BeaconChainConfig) *cltypes.ExecutionRequests {
 }
 
 func validatorPQRequest(pubkey, addr, first, last byte) *solid.ValidatorPQRegistrationRequest {
-	req := &solid.ValidatorPQRegistrationRequest{ValidatorPubkey: [48]byte{pubkey}, PQData: pqData72(first, last)}
+	req := &solid.ValidatorPQRegistrationRequest{ValidatorPubkey: [48]byte{pubkey}, PQData: pqData80(first, last)}
+	req.SourceAddress[0] = addr
+	return req
+}
+
+func consolidationPQRequest(pubkey, addr, targetPubkey byte) *solid.ValidatorPQRegistrationRequest {
+	req := &solid.ValidatorPQRegistrationRequest{ValidatorPubkey: [48]byte{pubkey}}
+	req.PQData[32] = targetPubkey
 	req.SourceAddress[0] = addr
 	return req
 }
 
 func builderPQRequest(pubkey, addr, data byte) *solid.BuilderPQRegistrationRequest {
-	req := &solid.BuilderPQRegistrationRequest{BuilderPubkey: common.Bytes48{pubkey}, PQData: pqData36(data)}
+	req := &solid.BuilderPQRegistrationRequest{BuilderPubkey: common.Bytes48{pubkey}, PQData: pqData40(data)}
 	req.SourceAddress[0] = addr
 	return req
 }
@@ -103,8 +110,8 @@ func TestValidatorPQRegistrationBatchFreesTheOverwrittenPrefix(t *testing.T) {
 	require.NoError(t, ProcessValidatorPQRegistrations(s, requests.ValidatorPQRegistrations))
 
 	require.Equal(t, []solid.ValidatorPQRegistration{
-		{ValidatorIndex: 1, PQData: pqData72(2, 1)},
-		{ValidatorIndex: 2, PQData: pqData72(1, 2)},
+		{ValidatorIndex: 1, PQData: pqData80(2, 1), TargetIndex: 1, Slot: s.Slot()},
+		{ValidatorIndex: 2, PQData: pqData80(1, 2), TargetIndex: 2, Slot: s.Slot()},
 	}, validatorRegistrations(s))
 }
 
@@ -119,8 +126,8 @@ func TestBuilderPQRegistrationBatchFreesTheOverwrittenData(t *testing.T) {
 	require.NoError(t, ProcessBuilderPQRegistrations(s, requests.BuilderPQRegistrations))
 
 	require.Equal(t, []solid.BuilderPQRegistration{
-		{BuilderPubkey: common.Bytes48{1}, PQData: pqData36(2)},
-		{BuilderPubkey: common.Bytes48{2}, PQData: pqData36(1)},
+		{BuilderPubkey: common.Bytes48{1}, PQData: pqData40(2), Slot: s.Slot()},
+		{BuilderPubkey: common.Bytes48{2}, PQData: pqData40(1), Slot: s.Slot()},
 	}, builderRegistrations(s))
 }
 
@@ -141,23 +148,59 @@ func referenceValidatorPQRegistration(t *testing.T, s *state.CachingBeaconState,
 		return
 	}
 	registrations := s.GetValidatorPQRegistrations()
-	overwrite := -1
-	duplicate := false
-	registrations.Range(func(i int, registration *solid.ValidatorPQRegistration, _ int) bool {
-		if registration.ValidatorIndex == validatorIndex {
-			overwrite = i
+	targetIndex := validatorIndex
+	pqData := req.PQData
+	if common.Hash(req.PQData[:32]) != (common.Hash{}) {
+		duplicate := false
+		registrations.Range(func(_ int, registration *solid.ValidatorPQRegistration, _ int) bool {
+			if registration.ValidatorIndex != validatorIndex && bytes.Equal(registration.PQData[:40], req.PQData[:40]) {
+				duplicate = true
+				return false
+			}
 			return true
+		})
+		if duplicate {
+			return
 		}
-		if bytes.Equal(registration.PQData[:36], req.PQData[:36]) {
-			duplicate = true
+	} else {
+		var exist bool
+		targetIndex, exist = s.ValidatorIndexByPubkey(common.Bytes48(req.PQData[32:]))
+		if !exist || targetIndex == validatorIndex || req.SweepThreshold != 0 {
+			return
+		}
+		target, err := s.ValidatorForValidatorIndex(int(targetIndex))
+		require.NoError(t, err)
+		if !target.Active(state.Epoch(s)) {
+			return
+		}
+		registered := false
+		registrations.Range(func(_ int, registration *solid.ValidatorPQRegistration, _ int) bool {
+			if registration.ValidatorIndex == targetIndex && registration.TargetIndex == targetIndex {
+				registered = true
+				return false
+			}
+			return true
+		})
+		if !registered {
+			return
+		}
+		pqData = common.Bytes80{}
+	}
+	registration := &solid.ValidatorPQRegistration{
+		ValidatorIndex: validatorIndex,
+		PQData:         pqData,
+		TargetIndex:    targetIndex,
+		SweepThreshold: req.SweepThreshold,
+		Slot:           s.Slot(),
+	}
+	overwrite := -1
+	registrations.Range(func(i int, r *solid.ValidatorPQRegistration, _ int) bool {
+		if r.ValidatorIndex == validatorIndex {
+			overwrite = i
 			return false
 		}
 		return true
 	})
-	if duplicate {
-		return
-	}
-	registration := &solid.ValidatorPQRegistration{ValidatorIndex: validatorIndex, PQData: req.PQData}
 	if overwrite >= 0 {
 		registrations.Set(overwrite, registration)
 	} else {
@@ -191,7 +234,7 @@ func referenceBuilderPQRegistration(s *state.CachingBeaconState, req *solid.Buil
 	if duplicate {
 		return
 	}
-	registration := &solid.BuilderPQRegistration{BuilderPubkey: req.BuilderPubkey, PQData: req.PQData}
+	registration := &solid.BuilderPQRegistration{BuilderPubkey: req.BuilderPubkey, PQData: req.PQData, Slot: s.Slot()}
 	if overwrite >= 0 {
 		registrations.Set(overwrite, registration)
 	} else {
@@ -214,6 +257,13 @@ func TestPQRegistrationBatchMatchesSpecReference(t *testing.T) {
 			return 0xaa
 		}
 		validatorRequest := func() *solid.ValidatorPQRegistrationRequest {
+			if rng.Intn(3) == 0 {
+				req := consolidationPQRequest(byte(rng.Intn(10)), address(), byte(rng.Intn(10)))
+				if rng.Intn(8) == 0 {
+					req.SweepThreshold = 1
+				}
+				return req
+			}
 			return validatorPQRequest(byte(rng.Intn(10)), address(), byte(rng.Intn(5)), byte(rng.Intn(2)))
 		}
 		builderRequest := func() *solid.BuilderPQRegistrationRequest {
@@ -262,7 +312,7 @@ func TestPQRegistrationBatchMatchesSpecReference(t *testing.T) {
 	}
 }
 
-func TestValidatorPQRegistrationBatchDuplicateCheckCoversFirst36Bytes(t *testing.T) {
+func TestValidatorPQRegistrationBatchDuplicateCheckCoversFirst40Bytes(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	request := func(pubkey byte, pqIndex int) *solid.ValidatorPQRegistrationRequest {
 		req := validatorPQRequest(pubkey, 0xaa, 1, 0)
@@ -274,8 +324,8 @@ func TestValidatorPQRegistrationBatchDuplicateCheckCoversFirst36Bytes(t *testing
 		pqIndex int
 		want    int
 	}{
-		{"differs after byte 36", 36, 1},
-		{"differs inside bytes 32 to 35", 35, 2},
+		{"differs after byte 40", 40, 1},
+		{"differs inside bytes 32 to 39", 39, 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -313,7 +363,7 @@ func TestPQRegistrationBatchInvalidatesCachedRoot(t *testing.T) {
 		require.NoError(t, err)
 
 		require.NoError(t, ProcessValidatorPQRegistrations(s, validatorPQBatch(&cfg, validatorPQRequest(1, 0xaa, 2, 1))))
-		require.Equal(t, []solid.ValidatorPQRegistration{{ValidatorIndex: 1, PQData: pqData72(2, 1)}}, validatorRegistrations(s))
+		require.Equal(t, []solid.ValidatorPQRegistration{{ValidatorIndex: 1, PQData: pqData80(2, 1), TargetIndex: 1, Slot: s.Slot()}}, validatorRegistrations(s))
 		requireRootMatches(t, s)
 
 		require.NoError(t, ProcessValidatorPQRegistrations(s, validatorPQBatch(&cfg, validatorPQRequest(2, 0xaa, 3, 1))))
@@ -328,11 +378,63 @@ func TestPQRegistrationBatchInvalidatesCachedRoot(t *testing.T) {
 		require.NoError(t, err)
 
 		require.NoError(t, ProcessBuilderPQRegistrations(s, builderPQBatch(&cfg, builderPQRequest(1, 0xaa, 2))))
-		require.Equal(t, []solid.BuilderPQRegistration{{BuilderPubkey: common.Bytes48{1}, PQData: pqData36(2)}}, builderRegistrations(s))
+		require.Equal(t, []solid.BuilderPQRegistration{{BuilderPubkey: common.Bytes48{1}, PQData: pqData40(2), Slot: s.Slot()}}, builderRegistrations(s))
 		requireRootMatches(t, s)
 
 		require.NoError(t, ProcessBuilderPQRegistrations(s, builderPQBatch(&cfg, builderPQRequest(2, 0xaa, 3))))
 		require.Len(t, builderRegistrations(s), 2)
 		requireRootMatches(t, s)
 	})
+}
+
+func TestValidatorPQRegistrationBatchConsolidatesIntoTargetRegisteredEarlierInThePayload(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	tests := []struct {
+		name     string
+		requests []*solid.ValidatorPQRegistrationRequest
+		want     []uint64
+	}{
+		{"target registers first", []*solid.ValidatorPQRegistrationRequest{validatorPQRequest(2, 0xaa, 1, 1), consolidationPQRequest(1, 0xaa, 2)}, []uint64{2, 1}},
+		{"target registers after", []*solid.ValidatorPQRegistrationRequest{consolidationPQRequest(1, 0xaa, 2), validatorPQRequest(2, 0xaa, 1, 1)}, []uint64{2}},
+		{"target consolidated away first", []*solid.ValidatorPQRegistrationRequest{
+			validatorPQRequest(2, 0xaa, 1, 1), consolidationPQRequest(3, 0xaa, 2), consolidationPQRequest(2, 0xaa, 3),
+		}, []uint64{2, 3}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := hezeStateWith(t, &cfg, pqBatchValidators(&cfg)...)
+			require.NoError(t, ProcessValidatorPQRegistrations(s, validatorPQBatch(&cfg, tt.requests...)))
+			var got []uint64
+			for _, r := range validatorRegistrations(s) {
+				got = append(got, r.ValidatorIndex)
+			}
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+type pqSetterCounter struct {
+	*state.CachingBeaconState
+	sets int
+}
+
+func (c *pqSetterCounter) SetValidatorPQRegistrations(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration]) {
+	c.sets++
+	c.CachingBeaconState.SetValidatorPQRegistrations(registrations)
+}
+
+func TestValidatorPQRegistrationBatchWritesNothingWhenEveryRequestIsRejected(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	s := &pqSetterCounter{CachingBeaconState: hezeStateWith(t, &cfg, pqBatchValidators(&cfg)...)}
+	require.NoError(t, ProcessValidatorPQRegistrations(s, validatorPQBatch(&cfg, validatorPQRequest(1, 0xaa, 1, 1))))
+	require.Equal(t, 1, s.sets)
+
+	rejected := validatorPQBatch(&cfg,
+		validatorPQRequest(2, 0xaa, 1, 1),
+		consolidationPQRequest(2, 0xaa, 4),
+	)
+	require.NoError(t, ProcessValidatorPQRegistrations(s, rejected))
+
+	require.Equal(t, 1, s.sets)
+	require.Len(t, validatorRegistrations(s.CachingBeaconState), 1)
 }

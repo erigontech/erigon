@@ -160,7 +160,7 @@ func (b *BatchSignatureVerifier) ImmediateVerification(data *AggregateVerificati
 	return cmp.Or(err, data.claimErr)
 }
 
-// immediateVerificationAndStore verifies data now and runs store if the signature is valid. It
+// immediateVerificationAndStore verifies data now and runs store if the signature is valid and the claim succeeds. It
 // returns ErrIgnore when store reports that nothing was stored, so the caller does not publish it.
 func (b *BatchSignatureVerifier) immediateVerificationAndStore(data *AggregateVerificationData, store func() bool) error {
 	stored := false

@@ -1241,6 +1241,72 @@ func TestResetCallIOKeepsTheReadMaps(t *testing.T) {
 	require.False(t, ts.reads.hasAnyReadAt(addr), "a kept empty slot map is not a read")
 }
 
+// A call re-run on the same base starts from nothing of the previous run, while
+// the read set keeps its maps.
+func TestResetCallKeepsTheReadMaps(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	key := accounts.InternKey(common.HexToHash("0x01"))
+	ts, vm := newNoMaterializeIBS(NewNoopReader())
+	startNoMaterializeTx(ts, vm, 0)
+	_, err := ts.GetState(addr, key)
+	require.NoError(t, err)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeUnspecified))
+	ts.AddLog(&types.Log{Address: addr.Value()})
+	ts.AddAddressToAccessList(addr)
+	slots := ts.reads.storage[addr]
+	require.NotEmpty(t, slots)
+
+	ts.ResetCall()
+	require.Empty(t, ts.reads.storage[addr])
+	require.False(t, ts.reads.hasAnyReadAt(addr), "a kept empty map is not a read")
+	other := accounts.InternKey(common.HexToHash("0x02"))
+	slots[other] = VersionedRead[uint256.Int]{}
+	require.Contains(t, ts.reads.storage[addr], other, "the read set keeps the same slot map")
+	delete(slots, other)
+
+	balance, err := ts.GetBalance(addr)
+	require.NoError(t, err)
+	require.True(t, balance.IsZero())
+	require.Empty(t, ts.GetRawLogs(0))
+	require.False(t, ts.AddressInAccessList(addr))
+}
+
+// Maps never shrink, so a run that grew the read set past the bound does not keep it.
+func TestResetCallDropsAnOversizedReadSet(t *testing.T) {
+	ts := New(NewNoopReader())
+	for i := range maxPooledEntries + 1 {
+		ts.reads.SetCodeSize(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), VersionedRead[int]{})
+	}
+	ts.ResetCall()
+	require.Nil(t, ts.reads.codeSize)
+}
+
+// A cleared map keeps its buckets, so a later run that reads less still pins
+// what the earlier runs grew.
+func TestResetCallCountsMapsGrownByEarlierRuns(t *testing.T) {
+	ts := New(NewNoopReader())
+	for i := range maxPooledEntries {
+		ts.reads.SetCodeSize(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), VersionedRead[int]{})
+	}
+	ts.ResetCall()
+	require.NotNil(t, ts.reads.codeSize, "a run at the bound keeps its maps")
+
+	ts.reads.SetBalance(accounts.InternAddress(common.HexToAddress("0xc0de")), VersionedRead[uint256.Int]{})
+	ts.ResetCall()
+	require.Nil(t, ts.reads.codeSize, "the map the first run grew must count")
+}
+
+func TestResetForPoolCountsReadMapsGrownByEarlierRuns(t *testing.T) {
+	ts := New(NewNoopReader())
+	for i := range maxPooledEntries {
+		ts.reads.SetCodeSize(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), VersionedRead[int]{})
+	}
+	ts.ResetCall()
+
+	ts.reads.SetBalance(accounts.InternAddress(common.HexToAddress("0xc0de")), VersionedRead[uint256.Int]{})
+	require.False(t, ts.resetForPool(true), "the map the first run grew must count")
+}
+
 func TestResetForPoolClearsAccessOnlyMarks(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 	ts := New(NewNoopReader())
@@ -1388,6 +1454,20 @@ func TestNewPooledHitStartsLikeMiss(t *testing.T) {
 	hit := NewPooled(NewNoopReader())
 	require.Same(t, miss, hit)
 	require.Equal(t, missNoConflictDetection, hit.noConflictDetection)
+}
+
+func TestPooledStateWithoutLogsReadsLikeNew(t *testing.T) {
+	withSlotPool(t)
+	ts := NewPooled(NewNoopReader())
+	require.Nil(t, ts.GetLogs(0, common.Hash{}, 1, common.Hash{}))
+	require.Nil(t, ts.GetRawLogs(0))
+	ts.AllocLog(common.Address{}, 0, 0)
+	ReleasePooled(ts)
+
+	reused := NewPooled(NewNoopReader())
+	require.Same(t, ts, reused)
+	require.Nil(t, reused.GetLogs(0, common.Hash{}, 1, common.Hash{}))
+	require.Nil(t, reused.GetRawLogs(0))
 }
 
 func TestReleasePooledKeepsAnOversizedStateOutOfThePool(t *testing.T) {
@@ -1883,4 +1963,65 @@ func TestReleaseExecTurnsCreditDeferralOff(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(107), balance)
 	require.True(t, call.hasWrite(hub, BalancePath, accounts.NilKey))
+}
+
+func TestFinalizedWritesRemovalVerdictIgnoresSpeculativeDestruct(t *testing.T) {
+	t.Parallel()
+	target := accounts.InternAddress(common.HexToAddress("0xe2"))
+	slot := accounts.InternKey(common.HexToHash("0x01"))
+	contract := accounts.NewAccount()
+	contract.Nonce = 1
+	contract.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{target: &contract}}
+	rules := &chain.Rules{IsSpuriousDragon: true}
+	vm := NewVersionMap(nil)
+
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 2)
+	_, err := ts.ResolveCode(target, true)
+	require.NoError(t, err)
+	exists, err := ts.Exist(target)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.NoError(t, ts.SetState(target, slot, *uint256.NewInt(9)))
+
+	destructor := NewWithVersionMap(reader, vm)
+	defer destructor.Close()
+	destructor.WithTxContext(1, 1)
+	_, err = destructor.Selfdestruct(target, false)
+	require.NoError(t, err)
+	vm.FlushWrites(finalizedWrites(t, destructor, rules), false)
+
+	writes := finalizedWrites(t, ts, rules)
+	_, removed := writes.GetSelfDestruct(target)
+	require.False(t, removed, "tx 2 only wrote the storage of a contract its reads saw live")
+	stored, ok := writes.GetStorage(target, slot)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(9), stored.Val)
+	require.Equal(t, 1, ts.DepTxIndex(), "the verdict read tx 1's in-flight destruct")
+}
+
+func TestFinalizedWritesRemovalVerdictIgnoresSpeculativeNonce(t *testing.T) {
+	t.Parallel()
+	target := accounts.InternAddress(common.HexToAddress("0xe5"))
+	empty := accounts.NewAccount()
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{target: &empty}}
+	rules := &chain.Rules{IsSpuriousDragon: true}
+	vm := NewVersionMap(nil)
+
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 2)
+	require.NoError(t, ts.AddBalance(target, uint256.Int{}, tracing.BalanceChangeTransfer))
+
+	speculative := NewWithVersionMap(reader, vm)
+	defer speculative.Close()
+	speculative.WithTxContext(1, 1)
+	require.NoError(t, speculative.SetNonce(target, 1, tracing.NonceChangeEoACall))
+	vm.FlushWrites(finalizedWrites(t, speculative, rules), false)
+
+	writes := finalizedWrites(t, ts, rules)
+	_, removed := writes.GetSelfDestruct(target)
+	require.True(t, removed, "tx 2 touched an account its reads saw empty")
 }
