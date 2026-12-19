@@ -29,6 +29,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/abi"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -105,10 +106,9 @@ func (f *callFrame) failed() bool {
 	return len(f.Error) > 0
 }
 
-func (f *callFrame) processOutput(output []byte, err error) {
-	output = bytes.Clone(output)
+func (f *callFrame) processOutput(output []byte, err error, decodeReason bool) {
 	if err == nil {
-		f.Output = output
+		f.Output = bytes.Clone(output)
 		return
 	}
 	f.Error = err.Error()
@@ -118,14 +118,41 @@ func (f *callFrame) processOutput(output []byte, err error) {
 	if !errors.Is(err, vm.ErrExecutionReverted) || len(output) == 0 {
 		return
 	}
-	f.Output = output
-	if len(output) < 4 {
+	f.Output = bytes.Clone(output)
+	if len(output) < 4 || !decodeReason {
 		return
 	}
 	if unpacked, err := abi.UnpackRevert(output); err == nil {
 		f.Revertal = unpacked
 	}
 }
+
+// outputSize is what a call's output adds to the size of the trace: two bytes of hex for every byte on success or a
+// revert, eight on a revert with the Error(string) or Panic(uint256) selector, whose frame can also keep the reason
+// decoded from it, which the callTracer result holds escaped, and nothing on any other failure, whose frame keeps no
+// output.
+func (t *callTracer) outputSize(output []byte, err error) int {
+	switch {
+	case err == nil:
+		return 2 * len(output)
+	case errors.Is(err, vm.ErrExecutionReverted):
+		if !t.flat && abi.HasRevertReason(output) {
+			return 8 * len(output)
+		}
+		return 2 * len(output)
+	}
+	return 0
+}
+
+// frameOverhead is what a call frame adds to the size of the trace besides its input, two bytes for every byte, and its
+// output: about 300 bytes in memory and 180 in the callTracer result. flatCallTracer writes 340 to 500 bytes for a frame
+// besides its trace address, which it counts as well, so its result at the limit can reach about 100 MB. Every frame
+// clones its data, and many cheap calls can pass the same large memory area, or none at all.
+const frameOverhead = 320
+
+// logOverhead is what a log adds to the size of the trace besides its data, two bytes for every byte, and its topics:
+// about 90 bytes in memory and 110 to 120 in the result.
+const logOverhead = 128
 
 type callTracer struct {
 	callstack   []callFrame
@@ -135,6 +162,8 @@ type callTracer struct {
 	frameTx     *types.FrameTransaction
 	topDepth    int
 	depth       int
+	tracedBytes int                   // Size of the trace so far, as maxTraceBytes counts it
+	flat        bool                  // Inner tracer of flatCallTracer, whose result has no revertReason
 	interrupt   atomic.Bool           // Atomic flag to signal execution interruption
 	reason      atomic.Pointer[error] // Reason for the interruption, populated by Stop
 	precompiles []bool                // keep track of whether scopes are for pre-compiles or not
@@ -188,7 +217,7 @@ func (t *callTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to ac
 		return
 	}
 	// Skip if tracing was interrupted
-	if t.interrupt.Load() {
+	if !t.reserve(frameOverhead + 2*len(input)) {
 		return
 	}
 
@@ -247,17 +276,27 @@ func (t *callTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage
 	call := t.callstack[size-1]
 	t.callstack = t.callstack[:size-1]
 	size -= 1
+	// Skip if tracing was interrupted
+	if !t.reserve(t.outputSize(output, err)) {
+		return
+	}
 
 	call.GasUsed = hexutil.Uint64(gasUsed.Execution + gasUsed.StateSpill)
-	call.processOutput(output, err)
+	call.processOutput(output, err, !t.flat)
 	t.callstack[size-1].Calls = append(t.callstack[size-1].Calls, call)
 }
 
+// reserve adds n bytes the trace is about to grow by to its size. It returns false when the tracer has stopped, or
+// stops it when they do not fit, so the trace never grows past maxTraceBytes.
+func (t *callTracer) reserve(n int) bool {
+	return !t.interrupt.Load() && reserveTraceBytes(&t.tracedBytes, n, t.Stop)
+}
+
 func (t *callTracer) captureEnd(output []byte, err error) {
-	if len(t.callstack) != 1 {
+	if len(t.callstack) != 1 || !t.reserve(t.outputSize(output, err)) {
 		return
 	}
-	t.callstack[0].processOutput(output, err)
+	t.callstack[0].processOutput(output, err, !t.flat)
 }
 
 func (t *callTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from accounts.Address) {
@@ -323,7 +362,7 @@ func (t *callTracer) OnLog(log *types.Log) {
 		return
 	}
 	// Skip if tracing was interrupted
-	if t.interrupt.Load() {
+	if !t.reserve(logOverhead + 2*len(log.Data) + len(log.Topics)*(hexutil.QuotedLen(length.Hash)+1)) {
 		return
 	}
 	frame := &t.callstack[len(t.callstack)-1]
@@ -336,6 +375,9 @@ func (t *callTracer) OnLog(log *types.Log) {
 // GetResult returns the json-encoded nested list of call traces, and any
 // error arising from the encoding or forceful termination (via `Stop`).
 func (t *callTracer) GetResult() (json.RawMessage, error) {
+	if p := t.reason.Load(); p != nil {
+		return nil, *p
+	}
 	root, err := t.root()
 	if root == nil || err != nil {
 		return nil, err
@@ -344,13 +386,17 @@ func (t *callTracer) GetResult() (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The request can time out while the result is encoded.
 	if p := t.reason.Load(); p != nil {
-		return res, *p
+		return nil, *p
 	}
 	return res, nil
 }
 
 func (t *callTracer) MarshalFastJSONTo(s *jsonstream.Stream) error {
+	if p := t.reason.Load(); p != nil {
+		return *p
+	}
 	root, err := t.root()
 	if err != nil {
 		return err
@@ -358,9 +404,6 @@ func (t *callTracer) MarshalFastJSONTo(s *jsonstream.Stream) error {
 	if root == nil {
 		s.WriteNil()
 		return nil
-	}
-	if p := t.reason.Load(); p != nil {
-		return *p
 	}
 	return root.MarshalFastJSONTo(s)
 }
@@ -376,9 +419,10 @@ func (t *callTracer) root() (*callFrame, error) {
 	return &t.callstack[0], nil
 }
 
-// Stop terminates execution of the tracer at the first opportune moment.
+// Stop terminates execution of the tracer at the first opportune moment. The EVM runs on after the tracer stops
+// itself, so a later stop, such as the request deadline, keeps the first reason.
 func (t *callTracer) Stop(err error) {
-	t.reason.Store(&err)
+	t.reason.CompareAndSwap(nil, &err)
 	t.interrupt.Store(true)
 }
 

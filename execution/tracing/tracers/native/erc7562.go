@@ -207,7 +207,7 @@ func (t *erc7562Tracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUs
 	}
 	if depth == 0 {
 		if len(t.callstack) == 1 && t.reserve(keptOutputSize(output, err)) {
-			t.callstack[0].processOutput(output, err)
+			t.callstack[0].processOutput(output, err, true)
 		}
 		return
 	}
@@ -223,7 +223,7 @@ func (t *erc7562Tracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUs
 	}
 	call.OutOfGas = outOfGas
 	call.GasUsed = hexutil.Uint64(gasUsed.Execution + gasUsed.StateSpill)
-	call.processOutput(output, err)
+	call.processOutput(output, err, true)
 	t.callstack[size-1].Calls = append(t.callstack[size-1].Calls, call)
 }
 
