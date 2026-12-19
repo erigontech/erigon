@@ -17,7 +17,9 @@
 package forkchoice
 
 import (
+	"bytes"
 	"errors"
+	"slices"
 	"testing"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -36,11 +38,23 @@ type invalidTrackingGraph struct {
 	invalid  map[common.Hash]bool
 	accepted map[common.Hash]bool
 	scans    int
+	// descending reverses the visit order, which is ascending by root.
+	descending bool
 }
 
 func (g *invalidTrackingGraph) RangeRetainedBlocks(visit func(common.Hash, *cltypes.BeaconBlock)) {
 	g.scans++
-	g.getFinalizedExecutionHashForkGraph.RangeRetainedBlocks(visit)
+	roots := make([]common.Hash, 0, len(g.blocks))
+	for root := range g.blocks {
+		roots = append(roots, root)
+	}
+	slices.SortFunc(roots, func(a, b common.Hash) int { return bytes.Compare(a[:], b[:]) })
+	if g.descending {
+		slices.Reverse(roots)
+	}
+	for _, root := range roots {
+		visit(root, g.blocks[root].Block)
+	}
 }
 
 func (g *invalidTrackingGraph) MarkHeaderAsInvalid(root common.Hash) { g.invalid[root] = true }
@@ -66,18 +80,23 @@ func invalidAncestorsFixture(t *testing.T) (*ForkChoiceStore, *invalidTrackingGr
 	store.finalizedCheckpoint.Store(solid.Checkpoint{})
 	store.justifiedCheckpoint.Store(solid.Checkpoint{})
 	for n := byte(1); n <= 3; n++ {
-		block := cltypes.NewSignedBeaconBlock(cfg, clparams.BellatrixVersion)
-		block.Block.Slot = uint64(n)
-		block.Block.ParentRoot = common.Hash{n - 1}
-		block.Block.Body.ExecutionPayload.ParentHash = common.Hash{0xe, n - 1}
-		block.Block.Body.ExecutionPayload.BlockHash = common.Hash{0xe, n}
-		block.Block.Body.ExecutionPayload.BlockNumber = uint64(n)
+		block := newInvalidAncestorsBlock(cfg, n)
 		addInvalidAncestorsBlock(graph, common.Hash{n}, block)
 		if n > 1 {
 			require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{n}, block.Block))
 		}
 	}
 	return store, graph
+}
+
+func newInvalidAncestorsBlock(cfg *clparams.BeaconChainConfig, n byte) *cltypes.SignedBeaconBlock {
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.BellatrixVersion)
+	block.Block.Slot = uint64(n)
+	block.Block.ParentRoot = common.Hash{n - 1}
+	block.Block.Body.ExecutionPayload.ParentHash = common.Hash{0xe, n - 1}
+	block.Block.Body.ExecutionPayload.BlockHash = common.Hash{0xe, n}
+	block.Block.Body.ExecutionPayload.BlockNumber = uint64(n)
+	return block
 }
 
 func addInvalidAncestorsBlock(graph *invalidTrackingGraph, root common.Hash, block *cltypes.SignedBeaconBlock) {
@@ -108,11 +127,7 @@ func TestInvalidPayloadInvalidatesOptimisticAncestorsAfterLatestValidHash(t *tes
 }
 
 func addJustifiedTwinOfBlock2(store *ForkChoiceStore, graph *invalidTrackingGraph, root common.Hash) {
-	twin := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.BellatrixVersion)
-	twin.Block.Slot = 2
-	twin.Block.ParentRoot = common.Hash{1}
-	*twin.Block.Body.ExecutionPayload = *graph.blocks[common.Hash{2}].Block.Body.ExecutionPayload
-	addInvalidAncestorsBlock(graph, root, twin)
+	addInvalidAncestorsBlock(graph, root, graph.blocks[common.Hash{2}])
 	store.justifiedCheckpoint.Store(solid.Checkpoint{Root: root})
 }
 
@@ -128,7 +143,16 @@ func TestRetainedScanKeepsJustifiedBlockValid(t *testing.T) {
 }
 
 func TestRetainedScanKeepsAncestorOfJustifiedBlockValid(t *testing.T) {
+	for _, descending := range []bool{false, true} {
+		t.Run(map[bool]string{false: "ascending", true: "descending"}[descending], func(t *testing.T) {
+			testRetainedScanKeepsAncestorOfJustifiedBlockValid(t, descending)
+		})
+	}
+}
+
+func testRetainedScanKeepsAncestorOfJustifiedBlockValid(t *testing.T, descending bool) {
 	store, graph := invalidAncestorsFixture(t)
+	graph.descending = descending
 	ancestor, justified := common.Hash{0x20}, common.Hash{0x21}
 	addJustifiedTwinOfBlock2(store, graph, ancestor)
 	child := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.BellatrixVersion)
@@ -154,9 +178,6 @@ func TestInvalidAncestorKeepsSelectedHeadValid(t *testing.T) {
 	store, graph := invalidAncestorsFixture(t)
 	justified := common.Hash{0x20}
 	addJustifiedTwinOfBlock2(store, graph, justified)
-	store.updateChildren(1, common.Hash{1}, justified)
-	store.updateChildren(1, common.Hash{1}, common.Hash{2})
-	store.updateChildren(2, common.Hash{2}, common.Hash{3})
 	verdict := &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{0xe, 1}}
 	require.NoError(t, store.invalidatePreGloasPayloadLocked(verdict, invalidChildOf3(store)))
 	require.True(t, graph.invalid[common.Hash{2}])
@@ -205,12 +226,7 @@ func TestInvalidPayloadChainWithFullHashCacheScansRetainedBlocksOnce(t *testing.
 	const lastRoot = 6
 	store, graph := invalidAncestorsFixture(t)
 	for n := byte(4); n <= lastRoot; n++ {
-		block := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.BellatrixVersion)
-		block.Block.Slot = uint64(n)
-		block.Block.ParentRoot = common.Hash{n - 1}
-		block.Block.Body.ExecutionPayload.ParentHash = common.Hash{0xe, n - 1}
-		block.Block.Body.ExecutionPayload.BlockHash = common.Hash{0xe, n}
-		addInvalidAncestorsBlock(graph, common.Hash{n}, block)
+		addInvalidAncestorsBlock(graph, common.Hash{n}, newInvalidAncestorsBlock(store.beaconCfg, n))
 	}
 	var err error
 	store.verifiedExecutionPayload, err = lru.New[common.Hash, struct{}](lastRoot)

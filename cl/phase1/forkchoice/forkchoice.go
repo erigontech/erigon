@@ -182,9 +182,13 @@ type ForkChoiceStore struct {
 
 	// Use go map because this is actually an unordered set
 	equivocatingIndicies []byte
-	forkGraph            fork_graph.ForkGraph
-	blobStorage          blob_storage.BlobStorage
-	peerDas              das.PeerDas
+	// Bit set of the indices in attester slashings that passed validation. It differs from equivocatingIndicies, which
+	// also gets the indices of a slashing with no slashable validator.
+	seenAttesterSlashingIndices []byte
+
+	forkGraph   fork_graph.ForkGraph
+	blobStorage blob_storage.BlobStorage
+	peerDas     das.PeerDas
 	// Per-block unrealized checkpoints (spec: store.unrealized_justifications)
 	unrealizedJustifications sync.Map // blockRoot -> solid.Checkpoint
 	unrealizedFinalizations  sync.Map // blockRoot -> solid.Checkpoint
@@ -204,7 +208,12 @@ type ForkChoiceStore struct {
 	targetStateBuildsMu sync.Mutex
 	targetStateBuilds   map[solid.Checkpoint]*targetStateBuild
 
-	latestMessages    *latestMessagesStore
+	latestMessages *latestMessagesStore
+	// pendingVotes holds, per slot and validator, the votes whose slot has not passed. The start of the next slot
+	// applies them. Guarded by mu.
+	pendingVotes map[uint64]map[uint64]LatestMessage
+	// drainedVotes is the cleared map of the last applied slot, reused for the next queued slot. Guarded by mu.
+	drainedVotes      map[uint64]LatestMessage
 	voteTally         voteTally
 	syncedDataManager *synced_data.SyncedDataManager
 	// We keep track of them so that we can forkchoice with EL.

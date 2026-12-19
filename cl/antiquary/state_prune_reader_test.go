@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
@@ -413,5 +414,106 @@ func TestPruneStateBuildersReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 
 	for _, target := range targets {
 		require.Equal(t, expected[target], readBuilders(stateSn, target), "slot %d", target)
+	}
+}
+
+func TestPrunePQRegistrationsReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
+	ctx := context.Background()
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.HezeForkEpoch = 0
+	const snapshotBoundary = uint64(2_000)
+	dump := uint64(clparams.SlotsPerDump)
+	targets := []uint64{dump, 1_700, 1_999, 2_050}
+	compressor, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	defer compressor.Close()
+
+	newLists := func() *solid.PQRegistrations {
+		return solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
+	}
+	encode := func(l *solid.PQRegistrations) []byte {
+		encoded, err := l.EncodeSSZ(nil)
+		require.NoError(t, err)
+		return encoded
+	}
+	steps := []struct {
+		slot uint64
+		edit func(l *solid.PQRegistrations)
+	}{
+		{slot: 0},
+		{1_000, func(l *solid.PQRegistrations) {
+			l.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 7, PQData: common.Bytes80{1}})
+		}},
+		{slot: dump},
+		{1_700, func(l *solid.PQRegistrations) {
+			l.Validators.Set(0, &solid.ValidatorPQRegistration{ValidatorIndex: 1, PQData: common.Bytes80{2}})
+			l.Builders.Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{3}})
+		}},
+		{2_050, func(l *solid.PQRegistrations) {
+			l.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 9, PQData: common.Bytes80{4}})
+		}},
+	}
+	expected := make(map[uint64][]byte, len(targets))
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		cur := newLists()
+		cur.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1, PQData: common.Bytes80{1}})
+		for _, step := range steps {
+			slot := step.slot
+			prev := &solid.PQRegistrations{Validators: cur.Validators.ShallowCopy(), Builders: cur.Builders.ShallowCopy()}
+			if step.edit != nil {
+				step.edit(cur)
+			}
+			post := encode(cur)
+			for _, target := range targets {
+				if target >= slot {
+					expected[target] = post
+				}
+			}
+			var row []byte
+			if slot == 0 || slot == dump {
+				row = append([]byte{base_encoding.PQRegistrationsRowFull}, compressor.EncodeAll(post, nil)...)
+			} else {
+				diff, err := state_accessors.EncodePQRegistrationsDiff(prev, cur)
+				require.NoError(t, err)
+				row = append([]byte{base_encoding.PQRegistrationsRowDiff}, compressor.EncodeAll(diff, nil)...)
+			}
+			if err := tx.Put(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slot), row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	readLists := func(snapshot *snapshotsync.CaplinStateSnapshots, slot uint64) []byte {
+		tx, err := db.BeginRo(ctx)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		var view *snapshotsync.CaplinStateView
+		if snapshot != nil {
+			view = snapshot.View()
+			defer view.Close()
+		}
+		lists := newLists()
+		require.NoError(t, historical_states_reader.ReadPQRegistrations(state_accessors.GetValFnTxAndSnapshot(tx, view), slot, lists), "slot %d", slot)
+		return encode(lists)
+	}
+	for _, target := range targets {
+		require.Equal(t, expected[target], readLists(nil, target), "slot %d", target)
+	}
+
+	dirs := datadir.New(t.TempDir())
+	stateSn := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(db, &cfg), log.New())
+	t.Cleanup(stateSn.Close)
+	require.NoError(t, stateSn.DumpCaplinState(ctx, snapshotBoundary, statePruneTestFileSlots, 0, dirs, 1, log.LvlDebug, log.New()))
+	require.NoError(t, stateSn.OpenFolder())
+	require.Equal(t, snapshotBoundary, stateSn.ContiguousCoverageEnd(kv.PQRegistrations))
+
+	_, err = pruneStateTables(ctx, db, stateSn.TypeNames(), stateSn.ContiguousCoverageEnd, 0, 1000, log.New())
+	require.NoError(t, err)
+	require.Equal(t, []uint64{2_050}, tableSlots(t, db, kv.PQRegistrations))
+
+	for _, target := range targets {
+		require.Equal(t, expected[target], readLists(stateSn, target), "slot %d", target)
 	}
 }

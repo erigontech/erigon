@@ -111,6 +111,12 @@ func TestMostPeersAheadMakesTheNodeSyncing(t *testing.T) {
 	require.NotEqual(t, http.StatusServiceUnavailable, get(t, handler, "/eth/v1/validator/duties/proposer/0").Code)
 }
 
+func TestPeerHeadsGivenToTheConstructorAreConsulted(t *testing.T) {
+	const farAhead = 1 << 32
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandlerWithPeerHeads(t, clparams.BellatrixVersion, log.Root(), true, peerHeadsAt(t, farAhead, farAhead, farAhead))
+	require.True(t, isSyncing(t, handler))
+}
+
 func TestNoPeerHeadsKeepsTheNodeSynced(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	handler.peerHeads, _ = dialedPeers(t, 5)

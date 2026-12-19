@@ -17,9 +17,11 @@
 package services
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,6 +58,11 @@ var (
 )
 
 var publishedBlockJobSequence atomic.Uint64
+
+var (
+	gossipBlockQueueRejected         = pendingJobQueueRejectedCounter.WithLabelValues("gossip_block")
+	gossipBlockProposerLimitRejected = pendingJobQueueRejectedCounter.WithLabelValues("gossip_block_proposer")
+)
 
 const (
 	maxConcurrentBlockValidationContexts = 4
@@ -103,7 +110,24 @@ type blockJob struct {
 	// Block roots exclude the block signature, so different signed copies can share a job.
 	// Retain the accepted copy to preserve its validated signature on retries.
 	pendingBlockWrite *cltypes.SignedBeaconBlock
+	// gossip marks a job that queueGossipBlock bounds: added by queueGossipBlock and not yet reused by a published or
+	// accepted block. prioritized marks one whose proposer the parent state confirmed. cannotImport marks a
+	// proposerCannotImport block, which the head lookahead never protects.
+	gossip       bool
+	prioritized  bool
+	cannotImport bool
 }
+
+// proposerCheck is what gossip validation learned about the proposer of a block it could not validate fully.
+type proposerCheck uint8
+
+const (
+	// proposerUnchecked: the parent state is not available; the head lookahead may give the block priority.
+	proposerUnchecked proposerCheck = iota
+	proposerConfirmed
+	// proposerCannotImport: the parent state confirmed the proposer, but the parent payload is invalid or rejected.
+	proposerCannotImport
+)
 
 type blockJobAttempt struct {
 	done       chan struct{}
@@ -251,6 +275,7 @@ type blockService struct {
 	// blocks that should be scheduled for later execution (e.g missing blobs).
 	emitter                          *beaconevents.EventEmitter
 	blocksScheduledForLaterExecution sync.Map
+	gossipQueueMu                    sync.Mutex
 	blockJobsLifecycleMu             sync.RWMutex
 	blockJobsStopped                 bool
 	publishedBlockScheduled          chan common.Hash
@@ -410,9 +435,9 @@ func (b *blockService) ProcessMessage(ctx context.Context, _ *uint64, msg *cltyp
 	log.Trace("Received block via gossip", "slot", msg.Block.Slot)
 
 	// [IGNORE] The block is the first block with valid signature received for the proposer for the slot, signed_beacon_block.message.slot.
-	if err := b.validateFirstGossip(ctx, msg, func() {
+	if err := b.validateFirstGossip(ctx, msg, func(check proposerCheck) {
 		b.timelines.seen(msg, arrived)
-		b.scheduleBlockForLaterProcessing(msg, nil, false, false)
+		b.queueGossipBlock(msg, check)
 	}, true); err != nil {
 		return err
 	}
@@ -689,7 +714,7 @@ func (b *blockService) ReleaseGossipReservation(msg *cltypes.SignedBeaconBlock) 
 	b.releaseGossipKey(blockGossipKey(msg), common.Hash(root))
 }
 
-func (b *blockService) validateFirstGossip(ctx context.Context, msg *cltypes.SignedBeaconBlock, schedule func(), waitForPending bool) error {
+func (b *blockService) validateFirstGossip(ctx context.Context, msg *cltypes.SignedBeaconBlock, schedule func(proposerCheck), waitForPending bool) error {
 	key := blockGossipKey(msg)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -844,7 +869,7 @@ func blockGossipKey(msg *cltypes.SignedBeaconBlock) proposerIndexAndSlot {
 	return proposerIndexAndSlot{proposerIndex: msg.Block.ProposerIndex, slot: msg.Block.Slot}
 }
 
-func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBeaconBlock, schedule func()) error {
+func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBeaconBlock, schedule func(proposerCheck)) error {
 	if msg == nil || msg.Block == nil || msg.Block.Body == nil {
 		return errors.New("missing beacon block")
 	}
@@ -899,7 +924,7 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 	parentHeader, ok := b.forkchoiceStore.GetHeader(msg.Block.ParentRoot)
 	if !ok {
 		if schedule != nil {
-			schedule()
+			schedule(proposerUnchecked)
 		}
 		return fmt.Errorf("%w: parent header not found: %v", ErrIgnore, msg.Block.ParentRoot)
 	}
@@ -928,7 +953,7 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 	validationContext, err := b.blockValidationContext(ctx, msg.Block.ParentRoot, msg.Block.Slot)
 	if err != nil {
 		if schedule != nil {
-			schedule()
+			schedule(proposerUnchecked)
 		}
 		return err
 	}
@@ -954,13 +979,20 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 		if parentIsFull {
 			status, seen := b.forkchoiceStore.GetRecentExecutionPayloadStatusByRoot(msg.Block.ParentRoot)
 			if !seen || (status != execution_client.PayloadStatusValidated && status != execution_client.PayloadStatusNotValidated) {
-				if schedule != nil {
-					schedule()
-				}
-				if parentBlockKnown && msg.Block.ProposerIndex == validationContext.expectedProposer &&
-					!(seen && status == execution_client.PayloadStatusInvalidated) &&
-					!b.forkchoiceStore.IsEnvelopeRejected(msg.Block.ParentRoot) {
-					b.fetchParentEnvelopeAsync(msg.Block.ParentRoot)
+				// The expected proposer is checked after this IGNORE, so a block of another proposer is ignored unqueued.
+				if msg.Block.ProposerIndex == validationContext.expectedProposer {
+					payloadCanArrive := !(seen && status == execution_client.PayloadStatusInvalidated) &&
+						!b.forkchoiceStore.IsEnvelopeRejected(msg.Block.ParentRoot)
+					if schedule != nil {
+						check := proposerCannotImport
+						if payloadCanArrive {
+							check = proposerConfirmed
+						}
+						schedule(check)
+					}
+					if parentBlockKnown && payloadCanArrive {
+						b.fetchParentEnvelopeAsync(msg.Block.ParentRoot)
+					}
 				}
 				return fmt.Errorf("%w: parent payload is not verified", ErrIgnore)
 			}
@@ -1227,6 +1259,121 @@ func (b *blockService) publishBlockGossipEvent(block *cltypes.SignedBeaconBlock)
 	})
 }
 
+// queueGossipBlock queues a gossip block that cannot be validated yet: its parent, the parent's state or the parent's
+// payload is not available. Any validator key can sign many such blocks, so the queue is bounded, and one proposer can
+// take only a part of it. When the queue is full, a block of the expected proposer replaces the oldest block whose
+// proposer is not confirmed, and a block of the head lookahead proposer replaces the oldest block without priority.
+func (b *blockService) queueGossipBlock(block *cltypes.SignedBeaconBlock, check proposerCheck) {
+	root, err := block.Block.HashSSZ()
+	if err != nil {
+		log.Debug("Failed to hash gossip block", "slot", block.Block.Slot, "error", err)
+		return
+	}
+	b.gossipQueueMu.Lock()
+	defer b.gossipQueueMu.Unlock()
+	if value, ok := b.blocksScheduledForLaterExecution.Load(root); ok {
+		value.(*blockJob).applyProposerCheck(check)
+		return
+	}
+	var candidates []gossipEvictionCandidate
+	queued, fromProposer := 0, 0
+	b.blocksScheduledForLaterExecution.Range(func(key, value any) bool {
+		job := value.(*blockJob)
+		job.mu.Lock()
+		gossip, evictable, sequence, cannotImport := job.gossip, job.gossip && !job.prioritized && !job.running, job.scheduleSequence, job.cannotImport
+		job.mu.Unlock()
+		if !gossip {
+			return true
+		}
+		queued++
+		if job.block.Block.ProposerIndex == block.Block.ProposerIndex {
+			fromProposer++
+		}
+		if evictable {
+			candidates = append(candidates, gossipEvictionCandidate{key: key.([32]byte), job: job, sequence: sequence, cannotImport: cannotImport})
+		}
+		return true
+	})
+	if fromProposer >= maxQueuedGossipBlocksPerProposer {
+		gossipBlockProposerLimitRejected.Inc()
+		log.Debug("Gossip block not queued: proposer limit reached", "slot", block.Block.Slot, "proposer", block.Block.ProposerIndex, "fromProposer", fromProposer)
+		return
+	}
+	if queued >= maxQueuedGossipBlocks {
+		prioritized := check == proposerConfirmed
+		if check == proposerUnchecked {
+			// The lookahead gives only a priority, never a REJECT: the parent can be on a fork with another lookahead.
+			_ = b.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
+				if !isLookaheadProposer(headState, block.Block) {
+					return nil
+				}
+				prioritized = true
+				for i := range candidates {
+					candidates[i].lookahead = !candidates[i].cannotImport && isLookaheadProposer(headState, candidates[i].job.block.Block)
+				}
+				return nil
+			})
+		}
+		if !prioritized || !b.evictOldestGossipBlock(candidates) {
+			gossipBlockQueueRejected.Inc()
+			log.Debug("Gossip block not queued: queue full", "slot", block.Block.Slot, "proposer", block.Block.ProposerIndex, "queued", queued, "prioritized", prioritized)
+			return
+		}
+	}
+	job, _ := b.scheduleBlockRootForLaterProcessing(block, root, nil, false, false)
+	job.applyProposerCheck(check)
+}
+
+func (job *blockJob) applyProposerCheck(check proposerCheck) {
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	switch check {
+	case proposerConfirmed:
+		job.prioritized = true
+	case proposerCannotImport:
+		job.cannotImport = true
+	}
+}
+
+type gossipEvictionCandidate struct {
+	key          [32]byte
+	job          *blockJob
+	sequence     uint64
+	cannotImport bool
+	lookahead    bool
+}
+
+// evictOldestGossipBlock replaces the oldest candidate whose proposer is not the lookahead proposer. A candidate that got
+// priority or started processing after the scan is skipped.
+func (b *blockService) evictOldestGossipBlock(candidates []gossipEvictionCandidate) bool {
+	slices.SortFunc(candidates, func(x, y gossipEvictionCandidate) int { return cmp.Compare(x.sequence, y.sequence) })
+	for _, c := range candidates {
+		if !c.lookahead && b.evictGossipBlock(c.key, c.job) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLookaheadProposer(headState *state.CachingBeaconState, block *cltypes.BeaconBlock) bool {
+	proposer, ok := headState.ProposerIndexFromLookahead(block.Slot)
+	return ok && proposer == block.ProposerIndex
+}
+
+func (b *blockService) evictGossipBlock(key [32]byte, job *blockJob) bool {
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	if job.terminal || !job.gossip {
+		return true
+	}
+	if job.prioritized || job.running {
+		return false
+	}
+	job.terminateLocked(ErrPublishedBlockJobExpired)
+	b.removeScheduledBlock(key, job)
+	return true
+}
+
 // ScheduleBlockForLaterProcessing schedules a block for later processing.
 func (b *blockService) ScheduleBlockForLaterProcessing(block *cltypes.SignedBeaconBlock) {
 	b.scheduleBlockForLaterProcessing(block, nil, true, false)
@@ -1238,20 +1385,24 @@ func (b *blockService) SchedulePublishedBlockForLaterProcessing(block *cltypes.S
 }
 
 func (b *blockService) scheduleBlockForLaterProcessing(block *cltypes.SignedBeaconBlock, store func(context.Context) error, holdImport, accepted bool) (*blockJob, uint64) {
-	// [Modified in Gloas:EIP7732] ExecutionPayload is not in block.body for GLOAS
-	var blockNum uint64
-	if block.Block.Body.ExecutionPayload != nil {
-		blockNum = block.Block.Body.ExecutionPayload.BlockNumber
-	}
-	log.Trace("Block scheduled for later processing", "slot", block.Block.Slot, "block", blockNum)
 	blockRoot, err := block.Block.HashSSZ()
 	if err != nil {
 		log.Debug("Failed to hash block", "block", block, "error", err)
 		job := newFailedBlockJob(block, store, err)
 		return job, job.storeGeneration
 	}
+	return b.scheduleBlockRootForLaterProcessing(block, blockRoot, store, holdImport, accepted)
+}
 
+func (b *blockService) scheduleBlockRootForLaterProcessing(block *cltypes.SignedBeaconBlock, blockRoot [32]byte, store func(context.Context) error, holdImport, accepted bool) (*blockJob, uint64) {
+	// [Modified in Gloas:EIP7732] ExecutionPayload is not in block.body for GLOAS
+	var blockNum uint64
+	if block.Block.Body.ExecutionPayload != nil {
+		blockNum = block.Block.Body.ExecutionPayload.BlockNumber
+	}
+	log.Trace("Block scheduled for later processing", "slot", block.Block.Slot, "block", blockNum)
 	job := newBlockJob(block, store)
+	job.gossip = !holdImport
 	if accepted {
 		job.pendingBlockWrite = block
 	}
@@ -1310,6 +1461,7 @@ func (b *blockService) reuseScheduledBlockJob(key [32]byte, existing, job *block
 	if job.pendingBlockWrite != nil {
 		existing.pendingBlockWrite = job.pendingBlockWrite
 	}
+	existing.gossip = existing.gossip && job.gossip
 	if store == nil {
 		return existing, existing.storeGeneration
 	}
@@ -1408,7 +1560,7 @@ func (b *blockService) importBlockOperations(block *cltypes.SignedBeaconBlock) {
 	}()
 	start := time.Now()
 	block.Block.Body.AttesterSlashings.Range(func(idx int, a *cltypes.AttesterSlashing, total int) bool {
-		if err := b.forkchoiceStore.OnAttesterSlashing(a, false, false); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
+		if err := b.forkchoiceStore.OnBlockAttesterSlashing(a); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
 			log.Debug("bad attester slashing received", "err", err)
 		}
 		return true
@@ -1624,11 +1776,13 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 	job.mu.Lock()
 	job.running = false
 	job.waitsForColumns = errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable)
+	job.prioritized = job.prioritized || authenticated
 	if job.terminal && job.completedGeneration >= generation {
 		job.mu.Unlock()
 		return attempt
 	}
 	if accepted {
+		job.gossip = false
 		if blockErr == nil {
 			job.pendingBlockWrite = nil
 		} else if job.pendingBlockWrite == nil {

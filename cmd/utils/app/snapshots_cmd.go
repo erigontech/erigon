@@ -2102,7 +2102,7 @@ func checkIfCaplinSnapshotsPublishable(dirs datadir.Dirs, emptyOk bool, beaconCo
 
 	to := int64(-1)
 	for table := range stateSnapTypes.KeyValueGetters {
-		if table == kv.PtcWindowEpochTable {
+		if table == kv.PtcWindowEpochTable || table == kv.PQRegistrations {
 			continue
 		}
 		uto, empty, err := CheckFilesForSchema(caplinSchema.GetState(table), CheckFilesParams{
@@ -2118,16 +2118,21 @@ func checkIfCaplinSnapshotsPublishable(dirs datadir.Dirs, emptyOk bool, beaconCo
 		to = int64(uto)
 	}
 
-	ptcWindowEpochRequired := to >= 0 && uint64(to) > stateSnapTypes.GloasForkSlot
-	ptcWindowEpochTo := int64(-1)
-	if ptcWindowEpochRequired {
-		ptcWindowEpochTo = to
-	}
-	if _, _, err := CheckFilesForSchema(caplinSchema.GetState(kv.PtcWindowEpochTable), CheckFilesParams{
-		checkLastFileTo: ptcWindowEpochTo,
-		emptyOk:         !ptcWindowEpochRequired,
-	}); err != nil {
-		return err
+	for table, forkSlot := range map[string]uint64{
+		kv.PtcWindowEpochTable: stateSnapTypes.GloasForkSlot,
+		kv.PQRegistrations:     stateSnapTypes.HezeForkSlot,
+	} {
+		required := to >= 0 && uint64(to) > forkSlot
+		requiredTo := int64(-1)
+		if required {
+			requiredTo = to
+		}
+		if _, _, err := CheckFilesForSchema(caplinSchema.GetState(table), CheckFilesParams{
+			checkLastFileTo: requiredTo,
+			emptyOk:         !required,
+		}); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -2674,11 +2679,11 @@ func doPublishable(ctx context.Context, dat datadir.Dirs, chainDB kv.RoDB) error
 
 	var beaconConfig *clparams.BeaconChainConfig
 	if chainName == "" {
-		log.Warn("[publishable] PtcWindowEpoch content check skipped", "reason", "chain config is missing")
+		log.Warn("[publishable] sparse Caplin state table content check skipped", "reason", "chain config is missing")
 	} else {
 		_, resolvedBeaconConfig, _, err := clparams.GetConfigsByNetworkName(chainName)
 		if err != nil {
-			log.Warn("[publishable] PtcWindowEpoch content check skipped", "chain", chainName, "err", err)
+			log.Warn("[publishable] sparse Caplin state table content check skipped", "chain", chainName, "err", err)
 		} else {
 			beaconConfig = resolvedBeaconConfig
 		}
@@ -2692,6 +2697,9 @@ func doPublishable(ctx context.Context, dat datadir.Dirs, chainDB kv.RoDB) error
 	}
 	if beaconConfig != nil {
 		if err := integrity.CheckPtcWindowEpoch(ctx, dat, beaconConfig); err != nil {
+			return err
+		}
+		if err := integrity.CheckPQRegistrations(ctx, dat, beaconConfig); err != nil {
 			return err
 		}
 	}
@@ -2848,7 +2856,7 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 	if strings.HasSuffix(fname, ".seg") || strings.HasSuffix(fname, ".kv") || strings.HasSuffix(fname, ".v") || strings.HasSuffix(fname, ".ef") {
 		src, err := seg.NewDecompressor(fname)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		defer src.Close()
 		var keysSize, valsSize datasize.ByteSize
@@ -2866,7 +2874,7 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 		kvFPath := before + ".kv"
 		src, err := seg.NewDecompressor(kvFPath)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		defer src.Close()
 		bt, err := btindex.OpenBtreeIndexWithDecompressor(fname, seg.NewReader(src.MakeGetter(), seg.CompressNone))
@@ -2899,7 +2907,7 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 	} else if strings.HasSuffix(fname, ".kvi") || strings.HasSuffix(fname, ".idx") || strings.HasSuffix(fname, ".efi") || strings.HasSuffix(fname, ".vi") {
 		idx, err := recsplit.OpenIndex(fname)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		defer idx.Close()
 		total, offsets, ef, golombRice, existence, layer1 := idx.Sizes()
