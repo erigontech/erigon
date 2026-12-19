@@ -53,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/eez/seqsig"
 	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
@@ -553,18 +554,22 @@ func TestComposeDropsALateComposition(t *testing.T) {
 
 // TestComposeRunsInTheTargetBlock: a held transaction runs on the anchor's
 // state in the context of the block its bundle aims at: that block's number,
-// time and base fee, not the anchor's.
+// time and base fee, not the anchor's, and the writes it starts with.
 func TestComposeRunsInTheTargetBlock(t *testing.T) {
 	f := newCrossFixture(t)
 	// A full anchor at base fee 1 has its child at base fee 2.
 	f.l1.gasUsed = 30_000_000
-	// Calls the proxy only at block 101, time targetTime and base fee 2.
+	f.l1.m.deploy(params.BeaconRootsAddress.Value(), beaconRootsCode)
+	// Calls the proxy only at block 101, time targetTime and base fee 2, when
+	// that time has a beacon root.
 	guard := []byte{
 		byte(vm.NUMBER), byte(vm.PUSH1), 101, byte(vm.EQ), byte(vm.PUSH1), 8, byte(vm.JUMPI), byte(vm.STOP),
 		byte(vm.JUMPDEST), byte(vm.TIMESTAMP), byte(vm.PUSH4), 0, 0, 0, 0, byte(vm.EQ), byte(vm.PUSH1), 20, byte(vm.JUMPI), byte(vm.STOP),
 		byte(vm.JUMPDEST), byte(vm.BASEFEE), byte(vm.PUSH1), 2, byte(vm.EQ), byte(vm.PUSH1), 29, byte(vm.JUMPI), byte(vm.STOP),
-		byte(vm.JUMPDEST),
+		byte(vm.JUMPDEST), byte(vm.TIMESTAMP), byte(vm.PUSH0), byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.PUSH1), 32, byte(vm.PUSH0),
 	}
+	guard = append(guard, push20(params.BeaconRootsAddress.Value())...)
+	guard = append(guard, byte(vm.GAS), byte(vm.STATICCALL), byte(vm.PUSH1), 66, byte(vm.JUMPI), byte(vm.STOP), byte(vm.JUMPDEST))
 	binary.BigEndian.PutUint32(guard[11:15], targetTime)
 	f.l1.m.deploy(f.call.Source, append(guard, forward(crossProxy, false)...))
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)

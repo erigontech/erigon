@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/execution/chain"
 	core "github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
@@ -110,6 +111,31 @@ func NewSource(config *chain.Config, header *types.Header, reader state.StateRea
 	ibs := state.New(r)
 	ibs.SetTxContext(header.Number.Uint64(), 0)
 	return &Source{config: config, header: header, ibs: ibs, reads: r, blockHash: r.blockHash(blockHash), manager: accounts.InternAddress(manager), rollup: rollup, rules: rules}
+}
+
+// startBlock makes the writes the block starts with: its parent beacon root
+// (EIP-4788) and its parent's hash (EIP-2935). The root is not known before
+// the block exists: it reads as zero.
+func (s *Source) startBlock() error {
+	ctx := core.NewEVMBlockContext(s.header, s.blockHash, nil, accounts.InternAddress(s.header.Coinbase), s.config)
+	for _, w := range []struct {
+		forked   bool
+		contract accounts.Address
+		word     common.Hash
+	}{
+		{s.rules.IsCancun, params.BeaconRootsAddress, common.Hash{}},
+		{s.rules.IsPrague, params.HistoryStorageAddress, s.header.ParentHash},
+	} {
+		if !w.forked {
+			continue
+		}
+		// A block is valid whether or not the call fails.
+		_, _ = core.SysCallContractWithBlockContext(w.contract, w.word[:], s.config, s.ibs, ctx, false, vm.Config{})
+		if err := s.reads.failed(); err != nil {
+			return err
+		}
+	}
+	return s.finalize()
 }
 
 // proxyAt returns the manager's record of addr, ok when addr is a

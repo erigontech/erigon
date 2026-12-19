@@ -171,6 +171,9 @@ func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Hea
 		return c.x.L1.ViewState(ctx, fx.anchor, func(anchor *types.Header, reader state.StateReader) error {
 			blockHash := func(n uint64) (common.Hash, error) { return c.x.L1Hash(ctx, n) }
 			k.src = NewSource(c.x.L1Config, child(c.x.L1Config, anchor, ts), reader, blockHash, c.x.Manager, protocol.MainnetRollupID)
+			if err := k.src.startBlock(); err != nil {
+				return err
+			}
 			k.src.Posting(maxGas)
 			return c.x.L2(ctx, parent, func(pre PreState) error {
 				d := c.x.Pool.Drain(stands, func(sender common.Address, direction Direction) (uint64, error) {
