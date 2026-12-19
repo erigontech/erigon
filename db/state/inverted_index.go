@@ -362,6 +362,9 @@ type InvertedIndexBufferedWriter struct {
 
 // loadFunc - is analog of etl.Identity, but it signaling to etl - use .Put instead of .AppendDup - to allow duplicates
 // maybe in future we will improve etl, to sort dupSort values in the way that allow use .AppendDup
+// exec0NoIdx is a dbg bound: drop the key->txNum index writes, keep the txNum->key table that collation reads.
+var exec0NoIdx = dbg.EnvBool("EXEC0_NOIDX", false)
+
 func loadFunc(k, v []byte, table etl.CurrentTableReader, next etl.LoadNextFunc) error {
 	return next(k, k, v)
 }
@@ -399,7 +402,7 @@ func (w *InvertedIndexBufferedWriter) Flush(ctx context.Context, tx kv.RwTx) err
 			return err
 		}
 	}
-	if w.index != nil {
+	if w.index != nil && !exec0NoIdx {
 		if err := w.flushIndex(ctx, tx); err != nil {
 			return err
 		}

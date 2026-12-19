@@ -148,13 +148,15 @@ func (w *InvertedIndexBufferedWriter) flushGroup(ctx context.Context, tx kv.RwTx
 	}
 	slices.SortFunc(order, func(a, b int32) int { return bytes.Compare(g.keys[a], g.keys[b]) })
 
-	c, err := tx.RwCursorDupSort(w.indexTable)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	if err := w.putGroupIndex(ctx, &iiChunkWriter{c: c}, order); err != nil {
-		return err
+	if !exec0NoIdx {
+		c, err := tx.RwCursorDupSort(w.indexTable)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		if err := w.putGroupIndex(ctx, &iiChunkWriter{c: c}, order); err != nil {
+			return err
+		}
 	}
 	if err := w.putGroupKeys(ctx, tx); err != nil {
 		return err
