@@ -967,10 +967,9 @@ func TestPostPayloadAttestationsCapsJSONCardinality(t *testing.T) {
 			handler.ServeHTTP(recorder, request)
 			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 			if tc.wantIndexed {
-				require.Contains(t, recorder.Body.String(), `"failures"`)
+				require.Contains(t, recorder.Body.String(), `"index":0`)
 			} else {
-				require.NotContains(t, recorder.Body.String(), `"failures"`)
-				require.Contains(t, recorder.Body.String(), "exceeds")
+				require.Contains(t, requireIndexedRequestError(t, recorder), "exceeds")
 			}
 		})
 	}
@@ -4661,10 +4660,9 @@ func TestPostValidatorProposerPreferencesCapsJSONCardinality(t *testing.T) {
 			handler.ServeHTTP(recorder, request)
 			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 			if tc.wantIndexed {
-				require.Contains(t, recorder.Body.String(), `"failures"`)
+				require.Contains(t, recorder.Body.String(), `"index":0`)
 			} else {
-				require.NotContains(t, recorder.Body.String(), `"failures"`)
-				require.Contains(t, recorder.Body.String(), "exceeds")
+				require.Contains(t, requireIndexedRequestError(t, recorder), "exceeds")
 			}
 		})
 	}

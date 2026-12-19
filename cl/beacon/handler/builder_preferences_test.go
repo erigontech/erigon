@@ -161,8 +161,7 @@ func TestPostValidatorBuilderPreferencesRejectsExcessEntriesBeforeReadingTheirBo
 
 	handler.PostEthV1ValidatorBuilderPreferences(recorder, request)
 
-	require.Equal(t, http.StatusBadRequest, recorder.Code)
-	require.Contains(t, recorder.Body.String(), "entry count 4097 exceeds 4096")
+	require.Contains(t, requireIndexedRequestError(t, recorder), "entry count 4097 exceeds 4096")
 }
 
 func TestPostValidatorBuilderPreferencesReportsMalformedJSONEntryAndContinues(t *testing.T) {
@@ -196,8 +195,7 @@ func TestPostValidatorBuilderPreferencesRejectsStructurallyInvalidJSON(t *testin
 
 	handler.PostEthV1ValidatorBuilderPreferences(recorder, request)
 
-	require.Equal(t, http.StatusBadRequest, recorder.Code)
-	require.NotContains(t, recorder.Body.String(), `"failures"`)
+	requireIndexedRequestError(t, recorder)
 }
 
 func TestPostValidatorBuilderPreferencesBoundsSlowEntriesAndContinues(t *testing.T) {
@@ -271,7 +269,5 @@ func TestPostValidatorBuilderPreferencesRejectsNullEntry(t *testing.T) {
 
 	handler.PostEthV1ValidatorBuilderPreferences(recorder, request)
 
-	require.Equal(t, http.StatusBadRequest, recorder.Code)
-	require.Contains(t, recorder.Body.String(), "element at index 0 is null")
-	require.NotContains(t, recorder.Body.String(), `"failures"`)
+	require.Contains(t, requireIndexedRequestError(t, recorder), "element at index 0 is null")
 }
