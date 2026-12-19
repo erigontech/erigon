@@ -1721,7 +1721,7 @@ var StateGapReport = Translation{
 	},
 }
 
-// StateVisibilityRefusal is the recorded translation of 5 rules into
+// StateVisibilityRefusal is the recorded translation of 6 rules into
 // db/state/dirty_files.go, visibilityRefusal.
 //
 // Rules carried:
@@ -1729,6 +1729,7 @@ var StateGapReport = Translation{
 //   - Availability.a_gap_is_named_by_the_absent_range, in spec/lean/Archival/Availability.lean
 //   - Availability.gapAfter, in spec/lean/Archival/Availability.lean
 //   - Coordinates.a_range_exits_type_complete, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.an_incomplete_span_is_not_an_absent_one, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.exited, in spec/lean/Storage/Coordinates.lean
 //
 // Code hash 1d969ea5d891314b; a test runs it.
@@ -1742,6 +1743,7 @@ var StateVisibilityRefusal = Translation{
 		Availability_a_gap_is_named_by_the_absent_range,
 		Availability_gapAfter,
 		Coordinates_a_range_exits_type_complete,
+		Coordinates_an_incomplete_span_is_not_an_absent_one,
 		Coordinates_exited,
 	},
 }

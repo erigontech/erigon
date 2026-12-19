@@ -61,6 +61,7 @@ var _ = traced.Coordinates_a_writable_row_outranks_the_file_only_when_stamped_wi
 var _ = traced.Coordinates_aligned
 var _ = traced.Coordinates_an_anchored_tail_preserves_tiling
 var _ = traced.Coordinates_an_in_flight_range_does_not_lower_coverage
+var _ = traced.Coordinates_an_incomplete_span_is_not_an_absent_one
 var _ = traced.Coordinates_an_incomplete_span_lowers_the_frontier_to_its_start
 var _ = traced.Coordinates_answeredByFiles
 var _ = traced.Coordinates_answeredByWritable
@@ -209,5 +210,5 @@ var _ = gapReport
 // Coordinates.lastFullyCovered
 var _ = lastFullyCoveredStep
 
-// Availability.a_contiguous_listing_names_no_gap, Availability.a_gap_is_named_by_the_absent_range, Availability.gapAfter, Coordinates.a_range_exits_type_complete, Coordinates.exited
+// Availability.a_contiguous_listing_names_no_gap, Availability.a_gap_is_named_by_the_absent_range, Availability.gapAfter, Coordinates.a_range_exits_type_complete, Coordinates.an_incomplete_span_is_not_an_absent_one, Coordinates.exited
 var _ = visibilityRefusal

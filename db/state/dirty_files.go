@@ -1328,6 +1328,7 @@ func itemName(item *FilesItem) string {
 // is simply not reached yet.
 // spec:Coordinates.exited
 // spec:Coordinates.a_range_exits_type_complete
+// spec:Coordinates.an_incomplete_span_is_not_an_absent_one
 //
 // visibilityRefusal names why this file cannot be shown, or "" when every
 // constituent its type declares has arrived: the exit test for the state

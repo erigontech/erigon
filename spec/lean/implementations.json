@@ -945,12 +945,14 @@
       "Availability.a_gap_is_named_by_the_absent_range",
       "Availability.gapAfter",
       "Coordinates.a_range_exits_type_complete",
+      "Coordinates.an_incomplete_span_is_not_an_absent_one",
       "Coordinates.exited"
     ],
     "hash": "1d969ea5d891314b",
     "evidence": "exercised",
     "tags": [
       "Coordinates.a_range_exits_type_complete",
+      "Coordinates.an_incomplete_span_is_not_an_absent_one",
       "Coordinates.exited"
     ]
   },

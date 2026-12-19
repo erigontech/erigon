@@ -311,7 +311,9 @@ work owed:
   `releasing_a_source_strands_what_reads_it` are claimed in D, on `resolveReads`
   and on the disable closure. The bound itself is still owed, and waits on a
   horizon somebody reads.
-- `an_incomplete_span_is_not_an_absent_one` is claimed by C2, not by A3.
+- `an_incomplete_span_is_not_an_absent_one` is claimed on `visibilityRefusal`,
+  which already answered with the constituent; C2 found the behaviour held and
+  left the claim off, so the rule sat in the backlog saying otherwise.
 - The txNum axis is untyped in Go — `kv.Step` is a type, txNum is bare `uint64`,
   and `db/state` alone holds 22 hand-rolled multiply/divide sites. Typing it is
   a mass rename across a surface main is also busy in, so it is out of scope
