@@ -352,9 +352,9 @@ loop:
 
 		case node := <-d.addStaticCh:
 			id := node.ID()
-			_, exists := d.static[id]
+			known, exists := d.static[id]
 			d.log.Trace("[p2p] Adding static node", "id", id, "ip", node.IP(), "added", !exists)
-			if exists {
+			if exists && !d.staticMoved(known, node) {
 				continue loop
 			}
 			task := newDialTask(node, staticDialedConn)
@@ -485,6 +485,15 @@ func (d *dialScheduler) checkDial(n *enode.Node) error {
 	return nil
 }
 
+// staticMoved reports whether adding n again gives the static node a new endpoint that
+// may be dialed. It compares with the added record, not with dest, so that repeating
+// the same request does not discard an endpoint found by discovery.
+func (d *dialScheduler) staticMoved(task *dialTask, n *enode.Node) bool {
+	_, hasEndpoint := n.TCPEndpoint()
+	allowed := d.netRestrict == nil || d.netRestrict.ContainsAddr(n.IPAddr())
+	return hasEndpoint && allowed && n.String() != task.added.String()
+}
+
 // startStaticDials starts n static dial tasks.
 func (d *dialScheduler) startStaticDials() {
 	for len(d.staticPool) > 0 {
@@ -541,6 +550,7 @@ func (d *dialScheduler) startDial(task *dialTask) {
 type dialTask struct {
 	staticPoolIndex int
 	flags           connFlag
+	added           *enode.Node // destination the task was created with
 	// These fields are private to the task and should not be
 	// accessed by dialScheduler while the task is running.
 	destPtr      atomic.Pointer[enode.Node]
@@ -549,7 +559,7 @@ type dialTask struct {
 }
 
 func newDialTask(dest *enode.Node, flags connFlag) *dialTask {
-	t := &dialTask{flags: flags, staticPoolIndex: -1}
+	t := &dialTask{flags: flags, staticPoolIndex: -1, added: dest}
 	t.destPtr.Store(dest)
 	return t
 }

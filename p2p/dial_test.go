@@ -303,6 +303,116 @@ func TestDialSchedRemoveStatic(t *testing.T) {
 	})
 }
 
+// This test checks that adding a static node again with a changed record moves the
+// following dials to the new endpoint.
+func TestDialSchedStaticReAdd(t *testing.T) {
+	t.Parallel()
+
+	var (
+		id       = uintID(0x01)
+		noAddr   = newNode(id, "")
+		noPort   = newNode(id, "127.0.0.1:0")
+		old      = newNode(id, "127.0.0.1:30303")
+		moved    = newNode(id, "127.0.0.2:30303")
+		newPort  = newNode(id, "127.0.0.1:30304")
+		found    = newNode(id, "127.0.0.3:30303")
+		add      = func(n *enode.Node) func(*dialScheduler) { return func(d *dialScheduler) { d.addStatic(n) } }
+		dials    = func(n *enode.Node) []*enode.Node { return []*enode.Node{n} }
+		resolves = func(n *enode.Node) map[enode.ID]*enode.Node { return map[enode.ID]*enode.Node{id: n} }
+		ids      = []enode.ID{id}
+	)
+	// A round takes 16s, so the dial history blocks a node for the two rounds after its dial.
+	tests := []struct {
+		name   string
+		rounds []dialTestRound
+	}{
+		{"after failed dial", []dialTestRound{
+			{update: add(old), wantNewDials: dials(old)},
+			{failed: ids, wantResolves: resolves(nil)},
+			{update: add(moved)},
+			{wantNewDials: dials(moved)},
+		}},
+		{"only port changed", []dialTestRound{
+			{update: add(old), wantNewDials: dials(old)},
+			{failed: ids, wantResolves: resolves(nil)},
+			{update: add(newPort)},
+			{wantNewDials: dials(newPort)},
+		}},
+		{"while dialing", []dialTestRound{
+			{update: add(old), wantNewDials: dials(old)},
+			{update: add(moved)},
+			{failed: ids, wantResolves: resolves(found), wantNewDials: dials(found)},
+			{failed: ids, wantNewDials: dials(moved)},
+		}},
+		{"while connected", []dialTestRound{
+			{update: add(old), wantNewDials: dials(old)},
+			{succeeded: ids},
+			{update: add(moved)},
+			{},
+			{peersRemoved: ids, wantNewDials: dials(moved)},
+		}},
+		{"endpoint was missing a port", []dialTestRound{
+			{update: add(noPort)},
+			{update: add(old), wantNewDials: dials(old)},
+		}},
+		{"unchanged record keeps resolved endpoint", []dialTestRound{
+			{update: add(old), wantNewDials: dials(old)},
+			{failed: ids, wantResolves: resolves(found), wantNewDials: dials(found)},
+			{failed: ids, update: add(old)},
+			{wantNewDials: dials(found)},
+		}},
+		{"record without address keeps known endpoint", []dialTestRound{
+			{update: add(old), wantNewDials: dials(old)},
+			{failed: ids, wantResolves: resolves(nil)},
+			{update: add(noAddr)},
+			{wantNewDials: dials(old)},
+		}},
+		{"record without port keeps known endpoint", []dialTestRound{
+			{update: add(old), wantNewDials: dials(old)},
+			{failed: ids, wantResolves: resolves(nil)},
+			{update: add(noPort)},
+			{wantNewDials: dials(old)},
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			runDialTest(t, dialConfig{maxActiveDials: 1, maxDialPeers: 1}, test.rounds)
+		})
+	}
+}
+
+// This test checks that a static node keeps its endpoint when it is added again with one
+// that netRestrict forbids.
+func TestDialSchedStaticReAddNetRestrict(t *testing.T) {
+	t.Parallel()
+
+	id := uintID(0x01)
+	allowed, forbidden := newNode(id, "127.0.2.1:30303"), newNode(id, "127.0.0.1:30303")
+	config := dialConfig{
+		netRestrict:    new(netutil.Netlist),
+		maxActiveDials: 1,
+		maxDialPeers:   1,
+	}
+	config.netRestrict.Add("127.0.2.0/24")
+	runDialTest(t, config, []dialTestRound{
+		{
+			update:       func(d *dialScheduler) { d.addStatic(allowed) },
+			wantNewDials: []*enode.Node{allowed},
+		},
+		{
+			failed:       []enode.ID{id},
+			wantResolves: map[enode.ID]*enode.Node{id: nil},
+		},
+		{
+			update: func(d *dialScheduler) { d.addStatic(forbidden) },
+		},
+		{
+			wantNewDials: []*enode.Node{allowed},
+		},
+	})
+}
+
 // This test checks that past dials are not retried for some time.
 func TestDialSchedHistory(t *testing.T) {
 	if testing.Short() {

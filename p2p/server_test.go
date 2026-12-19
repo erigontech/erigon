@@ -39,6 +39,7 @@ import (
 
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/mclock"
 	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
 	"github.com/erigontech/erigon/p2p/rlpx"
@@ -845,4 +846,40 @@ func TestServerStartFailureWaitsForNAT(t *testing.T) {
 	}}
 	require.ErrorContains(t, srv.TestStart(log.New()), "bad bootstrap node")
 	require.True(t, slow.answered.Load(), "Start returned before its NAT goroutine")
+}
+
+type failingDialer struct{ dialed chan *enode.Node }
+
+func (d failingDialer) Dial(_ context.Context, n *enode.Node) (net.Conn, error) {
+	d.dialed <- n
+	return nil, errors.New("dial failed")
+}
+
+// When a node is listed more than once in StaticNodes, the first entry is dialed.
+func TestServerDuplicateStaticNodes(t *testing.T) {
+	t.Parallel()
+
+	key := &newkey().PublicKey
+	first := enode.NewV4(key, net.IP{127, 0, 0, 1}, 30303, 30303)
+	second := enode.NewV4(key, net.IP{127, 0, 0, 2}, 30303, 30303)
+	clock := new(mclock.Simulated)
+	dialer := failingDialer{dialed: make(chan *enode.Node)}
+	srv := &Server{Config: Config{
+		PrivateKey:      newkey(),
+		MaxPeers:        10,
+		MaxPendingPeers: 10,
+		NoDiscovery:     true,
+		Protocols:       []Protocol{discard},
+		StaticNodes:     []*enode.Node{first, second},
+		Dialer:          dialer,
+		TmpDir:          t.TempDir(),
+		clock:           clock,
+	}}
+	require.NoError(t, srv.Start(t.Context(), log.New()))
+	defer srv.Stop()
+
+	require.Equal(t, first, <-dialer.dialed)
+	clock.WaitForTimers(1)
+	clock.Run(dialHistoryExpiration + time.Second)
+	require.Equal(t, first, <-dialer.dialed)
 }
