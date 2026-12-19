@@ -225,7 +225,8 @@ func repairTree(t *testing.T, dir string) map[string][sha256.Size]byte {
 		if err != nil {
 			return err
 		}
-		if entry.IsDir() {
+		// A held flock makes LOCK unreadable on Windows, so only its presence is compared.
+		if entry.IsDir() || path == filepath.Join(dir, "LOCK") {
 			tree[path] = [sha256.Size]byte{}
 			return nil
 		}

@@ -331,5 +331,9 @@ func updateBlobTorrents(ctx context.Context, dirs datadir.Dirs, backup string, n
 	if err := errors.Join(err, tmp.Chmod(info.Mode()), tmp.Sync(), tmp.Close()); err != nil {
 		return err
 	}
+	// Windows cannot rename over a read-only file, and the downloader writes preverified.toml read-only.
+	if err := os.Chmod(path, info.Mode()|0o200); err != nil {
+		return err
+	}
 	return os.Rename(tmp.Name(), path)
 }
