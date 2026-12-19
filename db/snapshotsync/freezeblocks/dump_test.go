@@ -371,7 +371,7 @@ func TestDumpBlocks_DefersToAFileComingByDownload(t *testing.T) {
 		m.Dirs.Snap, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, log.New())
 	t.Cleanup(s.Close)
 	var asked []string
-	s.SetExpectedByDownload(func(name string) bool {
+	s.SetDownloadable(func(name string) bool {
 		asked = append(asked, name)
 		return strings.HasSuffix(name, "-headers.seg")
 	})
@@ -381,7 +381,7 @@ func TestDumpBlocks_DefersToAFileComingByDownload(t *testing.T) {
 		m.ChainConfig, m.Dirs.Tmp, m.Dirs.Snap, m.DB,
 		1, log.LvlInfo, log.New(), m.BlockReader, snConfig, s,
 	)
-	require.ErrorIs(t, err, freezeblocks.ErrRangeComingByDownload)
+	require.ErrorIs(t, err, freezeblocks.ErrRangeOwnedByDownloader)
 
 	var askedSeg bool
 	for _, n := range asked {

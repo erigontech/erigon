@@ -8,7 +8,7 @@ mislead you.
 
 | Layer | Artefacts | Answers |
 | --- | --- | --- |
-| 1. Informal spec | `LOOKUP.md`, `CACHING.md`, `AVAILABILITY.md`, `ANCHORING.md`, `RETENTION.md`, `SOUNDNESS.md`, `MAPPING.md`, `VOCABULARY.md` | what the system must do, in prose, arguable without reading code |
+| 1. Informal spec | `LOOKUP.md`, `CACHING.md`, `AVAILABILITY.md`, `ANCHORING.md`, `RETENTION.md`, `OWNERSHIP.md`, `SOUNDNESS.md`, `MAPPING.md`, `VOCABULARY.md` | what the system must do, in prose, arguable without reading code |
 | 2. Formal spec | `Archival/*.lean` | the same rules as propositions, each citing a section of layer 1 |
 | 3. Traceability | `TRACEABILITY.md`, `implementations.json`, `spec/traced/`, `spec/trace/` | which declaration carries which rule, its code hash, and whether a test runs it |
 | 4. Notes | this file | how to read the set, and what is not what it looks like |

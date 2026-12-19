@@ -107,6 +107,7 @@ var _ = traced.Lookup_the_offer_is_withdrawn_before_the_files_go
 var _ = traced.Lookup_the_refusal_is_recorded_before_the_files_go
 var _ = traced.Lookup_the_refusal_is_recorded_before_the_offer_comes_off
 var _ = traced.Lookup_writing_stops_before_the_files_go
+var _ = traced.Ownership_builder_may_not_establish_published
 var _ = traced.Retention_a_rewind_lowers_the_answer
 var _ = traced.Retention_a_served_span_is_not_in_the_read_listing
 var _ = traced.Retention_a_wider_window_lowers_the_answer
@@ -130,6 +131,9 @@ var _ = (*Aggregator).dirtyFilesEndTxNumMinimax
 
 // Retention.a_rewind_lowers_the_answer, Retention.a_wider_window_lowers_the_answer, Retention.an_unbounded_answer_clears_the_record, Retention.applyFrontier, Retention.the_record_does_not_follow_the_answer_down
 var _ = (*Aggregator).loadReadFrontiers
+
+// Ownership.builder_may_not_establish_published
+var _ = (*Aggregator).ownedByDownloader
 
 // Availability.a_gap_above_the_frontier_still_holes, Availability.a_gap_below_the_frontier_does_not_stop_the_reader, Availability.a_gap_spanning_the_frontier_is_a_hole, Availability.a_level_answers_below_the_span_it_cannot_show, Availability.a_listing_entirely_below_the_frontier_reaches_it, Availability.a_listing_that_never_reached_the_frontier_is_behind, Availability.coverageFrom, Availability.remnants, Availability.the_cause_is_the_level_that_lowers_the_starting_cap, Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start
 var _ = (*Aggregator).recalcVisibleFiles

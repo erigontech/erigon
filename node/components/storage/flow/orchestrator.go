@@ -376,6 +376,30 @@ func (o *Orchestrator) Offered() map[string]*snapshot.FileEntry {
 	return maps.Clone(o.offered)
 }
 
+// IsPublished reports whether the swarm has already agreed which bytes this
+// name carries, so that a producer fetches it rather than answering a settled
+// question a second time. The ledger naming it is enough: an agreed name stays
+// the downloader's while no peer serves it, which is a stall rather than a
+// licence to produce it.
+func (o *Orchestrator) IsPublished(name string) bool {
+	o.peerMu.RLock()
+	_, offered := o.offered[name]
+	catalogue := o.catalogue
+	o.peerMu.RUnlock()
+	if offered {
+		return true
+	}
+	if catalogue == nil {
+		return false
+	}
+	for _, item := range catalogue() {
+		if item.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // scheduleOfferedRecomputeLocked (re)arms the debounce timer. On fire it
 // runs recomputeOffered. Timer is reset on each subsequent call so a
 // burst of peer manifests batches into one recompute. Must be called

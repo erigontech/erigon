@@ -1170,6 +1170,23 @@ var FilesetStalePastTip = Translation{
 	},
 }
 
+// FreezeblocksDumpRange is the recorded translation of one rule into
+// db/snapshotsync/freezeblocks/block_snapshots.go, dumpRange.
+//
+// Rules carried:
+//   - Ownership.builder_may_not_establish_published, in spec/lean/Archival/Ownership.lean
+//
+// Code hash b7f19946b5b79d5a; a test runs it.
+var FreezeblocksDumpRange = Translation{
+	File:     "db/snapshotsync/freezeblocks/block_snapshots.go",
+	Decl:     "dumpRange",
+	Hash:     "b7f19946b5b79d5a",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Ownership_builder_may_not_establish_published,
+	},
+}
+
 // SnapshotsyncNewPruneKeeper is the recorded translation of 4 rules into
 // db/snapshotsync/preverified_filter.go, NewPruneKeeper.
 //
@@ -1472,6 +1489,23 @@ var StateAggregatorLoadReadFrontiers = Translation{
 		Retention_an_unbounded_answer_clears_the_record,
 		Retention_applyFrontier,
 		Retention_the_record_does_not_follow_the_answer_down,
+	},
+}
+
+// StateAggregatorOwnedByDownloader is the recorded translation of one rule
+// into db/state/aggregator.go, Aggregator.ownedByDownloader.
+//
+// Rules carried:
+//   - Ownership.builder_may_not_establish_published, in spec/lean/Archival/Ownership.lean
+//
+// Code hash 1aefa8973bf8ab12; a test runs it.
+var StateAggregatorOwnedByDownloader = Translation{
+	File:     "db/state/aggregator.go",
+	Decl:     "Aggregator.ownedByDownloader",
+	Hash:     "1aefa8973bf8ab12",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Ownership_builder_may_not_establish_published,
 	},
 }
 
@@ -2777,6 +2811,31 @@ var FlowOrchestratorCatalogueEntries = Translation{
 		Lookup_absent_means_the_catalogue_does_not_name_it,
 		Lookup_acquisition,
 		Lookup_unreachability_never_answers_absent,
+	},
+}
+
+// FlowOrchestratorIsPublished is the recorded translation of 4 rules into
+// node/components/storage/flow/orchestrator.go, Orchestrator.IsPublished.
+//
+// Rules carried:
+//   - Ownership.owner, in spec/lean/Archival/Ownership.lean
+//   - Ownership.owner_exists, in spec/lean/Archival/Ownership.lean
+//   - Ownership.owner_unique, in spec/lean/Archival/Ownership.lean
+//   - Ownership.published_is_the_downloaders, in spec/lean/Archival/Ownership.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/flow.Orchestrator.IsPublished].
+//
+// Code hash ec42d7f4d2451efc; a test runs it.
+var FlowOrchestratorIsPublished = Translation{
+	File:     "node/components/storage/flow/orchestrator.go",
+	Decl:     "Orchestrator.IsPublished",
+	Hash:     "ec42d7f4d2451efc",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Ownership_owner,
+		Ownership_owner_exists,
+		Ownership_owner_unique,
+		Ownership_published_is_the_downloaders,
 	},
 }
 

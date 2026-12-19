@@ -195,7 +195,7 @@ and its use, and some vocabulary. The toolchain is pinned to the same version,
 `v4.36.0`, which keeps the option of alignment open and stops `stable` drifting
 under the proofs.
 
-## The model, in seven documents
+## The model, in eight documents
 
 | Document | Covers |
 | --- | --- |
@@ -205,6 +205,7 @@ under the proofs.
 | [`ANCHORING.md`](ANCHORING.md) | how a decision becomes a permanent verifiable record: a postbox at the cost of a write |
 | [`RETENTION.md`](RETENTION.md) | what a node keeps: read retention against serve retention, the retirement pipeline that moves the frontier, and reclamation as node-local config |
 | [`COORDINATES.md`](COORDINATES.md) | below the archive: txNum against step, the handover the files and the writable store divide, and what each setHead mode does to coverage |
+| [`OWNERSHIP.md`](OWNERSHIP.md) | who may establish a coordinate: ownership as a function of the manifest rather than a race, why publication and not a live transfer is the question, and the stall single ownership accepts |
 | [`OPERATIONS.md`](OPERATIONS.md) | above the archive: what a node owes a caller for work that outlives the request asking for it — why a connection is not interest, and why the wait is a floor on the lease |
 
 The contract the whole thing rests on is one rule, in `LOOKUP.md`: *a lookup

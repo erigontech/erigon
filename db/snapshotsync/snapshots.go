@@ -601,9 +601,9 @@ type BaseRoSnapshots struct {
 	downloadReady atomic.Bool
 	segmentsReady atomic.Bool
 
-	// expectedByDownload answers whether a file is already on its way.
-	// A view with no downloader behind it knows of nothing in flight.
-	expectedByDownload atomic.Pointer[func(name string) bool]
+	// downloadable answers whether a name is the downloader's. A view with
+	// no downloader behind it owns every name itself.
+	downloadable atomic.Pointer[func(name string) bool]
 
 	// indexWait bounds how long a build defers to a download. Waiting
 	// on one that never produces a file is a stall, not patience.
@@ -2216,19 +2216,20 @@ func snapshotDirEntries(dir string) ([]string, error) {
 	return names, nil
 }
 
-// SetExpectedByDownload installs the predicate that answers whether a file
-// has already been asked for from the downloader.
+// SetDownloadable installs the predicate that answers whether a name is the
+// downloader's.
 //
-// Index building decides what is missing by looking at the disk, which cannot
-// see that a canonical copy is in flight. Without this, a build races that
-// download and the node ends up holding a file under a name whose agreed
-// bytes are something else — whichever of the two lands second wins.
-func (s *BaseRoSnapshots) SetExpectedByDownload(fn func(name string) bool) {
+// A producer decides what is missing by looking at the disk, which cannot see
+// that the name it is about to write is one the swarm has already agreed.
+// Without this, a build races that download and the node ends up holding a
+// file under a name whose agreed bytes are something else — whichever of the
+// two lands second wins.
+func (s *BaseRoSnapshots) SetDownloadable(fn func(name string) bool) {
 	if fn == nil {
-		s.expectedByDownload.Store(nil)
+		s.downloadable.Store(nil)
 		return
 	}
-	s.expectedByDownload.Store(&fn)
+	s.downloadable.Store(&fn)
 }
 
 // IndexWaitBound is how long a download owns a name before the wait is
@@ -2276,18 +2277,22 @@ func (s *BaseRoSnapshots) overdue(name string) bool {
 	return true
 }
 
-// ComingByDownload reports whether this file is already on its way. A producer
-// asks before writing a name the downloader owns: the copy that lands second
-// sits beside the other's accessor, and an accessor's offsets mean nothing
-// against bytes it was not built from.
-func (s *BaseRoSnapshots) ComingByDownload(name string) bool {
-	_, ok := s.comingByDownload([]string{name})
+// IsDownloadable reports whether the downloader owns this name. A producer
+// asks before writing it: the copy that lands second sits beside the other's
+// accessor, and an accessor's offsets mean nothing against bytes it was not
+// built from.
+//
+// Publication, not a live transfer, is the question. A name is the
+// downloader's from the moment it is published, so the answer does not change
+// while a fetch starts, stalls or is retried.
+func (s *BaseRoSnapshots) IsDownloadable(name string) bool {
+	_, ok := s.anyDownloadable([]string{name})
 	return ok
 }
 
-// comingByDownload reports the first of these names already on its way.
-func (s *BaseRoSnapshots) comingByDownload(names []string) (string, bool) {
-	fn := s.expectedByDownload.Load()
+// anyDownloadable reports the first of these names the downloader owns.
+func (s *BaseRoSnapshots) anyDownloadable(names []string) (string, bool) {
+	fn := s.downloadable.Load()
 	if fn == nil {
 		return "", false
 	}
@@ -2369,9 +2374,9 @@ func (s *BaseRoSnapshots) indexJobsToBuild(jobs []indexJob, logPrefix string, lo
 			s.ReleaseRange(job.t, job.from, job.to)
 			continue
 		}
-		// Missing on disk is not the same as needed: an index the downloader has
-		// been asked for is in flight, not absent.
-		if coming, ok := s.comingByDownload(job.idxNames); ok {
+		// Missing on disk is not the same as needed: an index whose name the
+		// downloader owns is awaited, not absent.
+		if coming, ok := s.anyDownloadable(job.idxNames); ok {
 			if s.overdue(coming) {
 				logger.Warn(fmt.Sprintf("[%s] index has been coming for longer than %s, still waiting", logPrefix, IndexWaitBound),
 					"seg", job.info.Name(), "index", coming)

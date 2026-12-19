@@ -62,11 +62,14 @@ import (
 )
 
 type Aggregator struct {
-	d                 [kv.DomainLen]*Domain
-	iis               [kv.StandaloneIdxLen]*InvertedIndex
-	iisCount          int
-	dirs              datadir.Dirs
-	stepSize          atomic.Uint64
+	d        [kv.DomainLen]*Domain
+	iis      [kv.StandaloneIdxLen]*InvertedIndex
+	iisCount int
+	dirs     datadir.Dirs
+	stepSize atomic.Uint64
+	// downloadable answers whether a name is one the downloader owns, so a
+	// local build defers to the copy whose bytes the name already names.
+	downloadable      atomic.Pointer[func(name string) bool]
 	stepsInFrozenFile atomic.Uint64
 	// erigondbDomainStepsInFrozenFile overrides stepsInFrozenFile for the domain merge cap only
 	// (history/II keep using stepsInFrozenFile). Set once at construction via AggOpts. Semantics:
@@ -1452,6 +1455,45 @@ func relPath(filePath, basePath string) string {
 
 var errStepNotReady = errors.New("step not ready")
 
+// errStepOwnedByDownloader defers a step the manifest publishes. It wraps
+// errStepNotReady so the build loops already wait for it: the owner delivering
+// is what lets the loop past this step, and nothing else may establish it.
+var errStepOwnedByDownloader = fmt.Errorf("%w: coming by download", errStepNotReady)
+
+// SetDownloadable installs the predicate that answers whether a name is one
+// the downloader owns. Until it is installed every coordinate is the builder's,
+// which is what a node with no manifest should assume.
+func (a *Aggregator) SetDownloadable(fn func(name string) bool) {
+	if fn == nil {
+		a.downloadable.Store(nil)
+		return
+	}
+	a.downloadable.Store(&fn)
+}
+
+// ownedByDownloader names the first member of this step the downloader owns.
+//
+// A step's domains are published together, so one published member makes the
+// whole step the downloader's: building the rest locally would leave a set that
+// is half fetched and half produced, under names whose agreed bytes are the
+// fetched ones.
+func (a *Aggregator) ownedByDownloader(step kv.Step) (string, bool) {
+	fn := a.downloadable.Load()
+	if fn == nil {
+		return "", false
+	}
+	for _, d := range a.d {
+		if d == nil || !d.Enabled {
+			continue
+		}
+		name := filepath.ToSlash(relPath(d.kvNewFilePath(step, step+1), a.dirs.Snap))
+		if (*fn)(name) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
 func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, collateToTxNum uint64, filesDone <-chan struct{}) error {
 	// Pin worker counts while collation and building read compressor settings.
 	a.LockWorkersEditing()
@@ -1463,6 +1505,12 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 			"lastStepInDB", lastIdInDB(db, a.d[kv.AccountsDomain]))
 		return errStepNotReady
 	}
+	if name, owned := a.ownedByDownloader(step); owned {
+		a.logger.Debug("[snapshots] deferring a step the downloader owns",
+			"step", step, "published", name)
+		return errStepOwnedByDownloader
+	}
+
 	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenanceBuildStarted, FilesDone: filesDone})
 
 	var (

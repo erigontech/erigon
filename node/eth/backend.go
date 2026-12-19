@@ -888,13 +888,27 @@ func New(
 			return nil
 		})
 
-		// Index building decides what is missing from the disk, which
-		// cannot see that a canonical copy is in flight. Without this
-		// the build races the download and the node keeps whichever
-		// landed second, under a name whose agreed bytes are the other.
-		if dl := backend.components.Downloader.Downloader; dl != nil && allSnapshots != nil {
-			allSnapshots.SetExpectedByDownload(dl.ComingByName)
-			logger.Info("[snapshot-flow] index builds will defer to files the downloader manages")
+		// A producer deciding what is missing from the disk cannot see that
+		// the name it is about to write is one the swarm has already agreed.
+		// Without this the build races the download and the node keeps
+		// whichever landed second, under a name whose agreed bytes are the
+		// other. Publication answers it; a live transfer is only one way a
+		// published name reaches the disk.
+		if dl := backend.components.Downloader.Downloader; dl != nil {
+			ownedByDownloader := dl.ComingByName
+			if st := backend.components.Storage; st != nil && st.Orchestrator != nil {
+				orchestrator := st.Orchestrator
+				ownedByDownloader = func(name string) bool {
+					return orchestrator.IsPublished(name) || dl.ComingByName(name)
+				}
+			}
+			if allSnapshots != nil {
+				allSnapshots.SetDownloadable(ownedByDownloader)
+			}
+			if agg != nil {
+				agg.SetDownloadable(ownedByDownloader)
+			}
+			logger.Info("[snapshot-flow] producers will defer to names the downloader owns")
 		}
 
 		// The node's own identity, and the proof bundle it publishes under.

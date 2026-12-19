@@ -737,7 +737,7 @@ func (br *BlockRetire) BuildFilesInBackground(
 			br.logger.Debug("[snapshots] retire blocks: the manifest publishes this range; waiting for the fetch", "err", err)
 			return
 		}
-		if errors.Is(err, ErrRangeComingByDownload) {
+		if errors.Is(err, ErrRangeOwnedByDownloader) {
 			br.logger.Debug("[snapshots] retire blocks: deferred to a download in flight; will retry", "err", err)
 			return
 		}
@@ -865,9 +865,9 @@ func (br *BlockRetire) DisableReadAhead() {
 // forward exec catches up.
 var ErrRangeAheadOfHead = errors.New("dumpblocks: requested range extends past bodies stage progress")
 
-// ErrRangeComingByDownload is returned by DumpBlocks when the downloader
+// ErrRangeOwnedByDownloader is returned by DumpBlocks when the downloader
 // already has the range's data file in flight. Retire treats it as retriable.
-var ErrRangeComingByDownload = errors.New("dumpblocks: the range's file is coming by download")
+var ErrRangeOwnedByDownloader = errors.New("dumpblocks: the range's file is coming by download")
 
 // ErrRangePublished is returned by DumpBlocks when the manifest already
 // publishes the range. Retire treats it as retriable.
@@ -1153,9 +1153,9 @@ func dumpRange(ctx context.Context, f snaptype.FileInfo, enc seg.Encoding, salt 
 	// .seg before its index is built and race our BuildIndexes below.
 	if inProgress != nil {
 		// TryAcquireRange serialises local producers; it says nothing about a
-		// canonical copy already in flight, which owns this name.
-		if inProgress.ComingByDownload(f.Name()) {
-			return 0, fmt.Errorf("dump %s: %w", f.Name(), ErrRangeComingByDownload)
+		// name the swarm has already published, which is the downloader's.
+		if inProgress.IsDownloadable(f.Name()) {
+			return 0, fmt.Errorf("dump %s: %w", f.Name(), ErrRangeOwnedByDownloader)
 		}
 		if !inProgress.TryAcquireRange(f.Type.Enum(), f.From, f.To) {
 			return 0, fmt.Errorf("dump %s: %w", f.Name(), snapshotsync.ErrRangeBuildInProgress)

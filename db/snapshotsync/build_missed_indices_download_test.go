@@ -40,7 +40,7 @@ func TestBuildMissedIndices_DoesNotBuildWhatIsAlreadyComing(t *testing.T) {
 
 	s, idxPath := openUnindexedSegment(t, dirs, logger)
 	var asked []string
-	s.SetExpectedByDownload(func(name string) bool {
+	s.SetDownloadable(func(name string) bool {
 		asked = append(asked, name)
 		return true
 	})
@@ -61,7 +61,7 @@ func TestBuildMissedIndices_BuildsWhenNothingIsComing(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 
 	s, idxPath := openUnindexedSegment(t, dirs, logger)
-	s.SetExpectedByDownload(func(string) bool { return false })
+	s.SetDownloadable(func(string) bool { return false })
 
 	require.NoError(t, s.IndexMissed(t.Context(), "test", dirs.Tmp, nil, logger))
 	require.FileExists(t, idxPath)
@@ -93,7 +93,7 @@ func TestBuildMissedIndices_NeverBuildsWhatTheDownloaderOwns(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 
 	s, idxPath := openUnindexedSegment(t, dirs, logger)
-	s.SetExpectedByDownload(func(string) bool { return true })
+	s.SetDownloadable(func(string) bool { return true })
 
 	now := time.Unix(1764600000, 0).UTC()
 	s.SetIndexWaitClock(func() time.Time { return now })

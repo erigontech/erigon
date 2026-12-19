@@ -39,6 +39,10 @@ var _ = traced.Lookup_absent_means_the_catalogue_does_not_name_it
 var _ = traced.Lookup_acquisition
 var _ = traced.Lookup_coveredNow
 var _ = traced.Lookup_unreachability_never_answers_absent
+var _ = traced.Ownership_owner
+var _ = traced.Ownership_owner_exists
+var _ = traced.Ownership_owner_unique
+var _ = traced.Ownership_published_is_the_downloaders
 var _ = traced.Retention_a_consumer_fetches_nothing_below_its_frontier
 var _ = traced.Retention_an_offer_does_not_widen_read_retention
 var _ = traced.Retention_fetchable
@@ -46,6 +50,9 @@ var _ = traced.Retention_narrowing_the_fetch_keeps_every_readable_member
 
 // Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable, Lookup.absent_means_the_catalogue_does_not_name_it, Lookup.acquisition, Lookup.unreachability_never_answers_absent
 var _ = (*Orchestrator).CatalogueEntries
+
+// Ownership.owner, Ownership.owner_exists, Ownership.owner_unique, Ownership.published_is_the_downloaders
+var _ = (*Orchestrator).IsPublished
 
 // Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable, Lookup.absent_means_the_catalogue_does_not_name_it, Lookup.acquisition, Lookup.unreachability_never_answers_absent
 var _ = (*Orchestrator).SetCatalogue

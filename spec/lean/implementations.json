@@ -637,6 +637,15 @@
     ]
   },
   {
+    "file": "db/snapshotsync/freezeblocks/block_snapshots.go",
+    "decl": "dumpRange",
+    "rules": [
+      "Ownership.builder_may_not_establish_published"
+    ],
+    "hash": "b7f19946b5b79d5a",
+    "evidence": "exercised"
+  },
+  {
     "file": "db/snapshotsync/preverified_filter.go",
     "decl": "NewPruneKeeper",
     "rules": [
@@ -788,6 +797,15 @@
       "Retention.the_record_does_not_follow_the_answer_down"
     ],
     "hash": "bc0ce582fe0c3d7e",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/aggregator.go",
+    "decl": "Aggregator.ownedByDownloader",
+    "rules": [
+      "Ownership.builder_may_not_establish_published"
+    ],
+    "hash": "1aefa8973bf8ab12",
     "evidence": "exercised"
   },
   {
@@ -1511,6 +1529,18 @@
       "Lookup.unreachability_never_answers_absent"
     ],
     "hash": "091b2e740a3ea18c",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/flow/orchestrator.go",
+    "decl": "Orchestrator.IsPublished",
+    "rules": [
+      "Ownership.owner",
+      "Ownership.owner_exists",
+      "Ownership.owner_unique",
+      "Ownership.published_is_the_downloaders"
+    ],
+    "hash": "ec42d7f4d2451efc",
     "evidence": "exercised"
   },
   {

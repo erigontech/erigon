@@ -187,7 +187,7 @@ func TestTheCheckedInTodoListIsCurrent(t *testing.T) {
 	}
 	if string(got) != want {
 		t.Fatalf("%s is stale; regenerate with\n"+
-			"  go run ./spec/trace/cmd/spectrace -root . -todo spec/lean/TODO.md", path)
+			"  go run ./spec/trace/cmd/spectrace -root . -retest -todo spec/lean/TODO.md", path)
 	}
 }
 
