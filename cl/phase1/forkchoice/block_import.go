@@ -214,5 +214,11 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 		}
 		return true
 	})
+	block.Body.AttesterSlashings.Range(func(_ int, slashing *cltypes.AttesterSlashing, _ int) bool {
+		if err := f.onBlockAttesterSlashingLocked(slashing, blockVersion); err != nil {
+			log.Debug("[OnBlock] block attester slashing not applied", "slot", block.Slot, "err", err)
+		}
+		return true
+	})
 	return pendingEnvelopeFound, nil
 }

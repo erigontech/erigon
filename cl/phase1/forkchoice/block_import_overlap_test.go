@@ -174,7 +174,7 @@ func tickOverlapStore(test *overlapTestStore, block *cltypes.SignedBeaconBlock) 
 	test.store.OnTick((test.store.genesisTime+block.Block.Slot*cfg.SecondsPerSlot)*1000 + 100)
 }
 
-func publishOverlapHead(t *testing.T, test *overlapTestStore, root common.Hash) {
+func publishOverlapHead(t testing.TB, test *overlapTestStore, root common.Hash) {
 	t.Helper()
 	test.store.mu.RLock()
 	current := test.graph.CurrentStateLocked(root)
