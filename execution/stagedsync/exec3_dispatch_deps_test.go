@@ -26,6 +26,7 @@ type depsTest struct {
 	pe           *parallelExecutor
 	be           *blockExecutor
 	deliverTx    func(tx, inc int, reads state.ReadSet)
+	stamp        bool
 	accountReads map[common.Address]int
 }
 
@@ -118,6 +119,9 @@ func newTracedDepsTest(t *testing.T, txs types.Transactions, hooks *tracing.Hook
 			TxIn:            reads,
 			TxOut:           &state.WriteSet{},
 			ExecutionResult: evmtypes.ExecutionResult{ReceiptGasUsed: 21000},
+		}
+		if d.stamp {
+			res.ValStamp = be.blockState.VersionMap.WriteSeq()
 		}
 		blockRes, err := be.nextResult(context.Background(), pe, res, roTx)
 		require.NoError(t, err)

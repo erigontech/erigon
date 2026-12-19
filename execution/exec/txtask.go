@@ -69,6 +69,10 @@ type TxResult struct {
 	// means every read was settled.
 	Dep int
 
+	// ValStamp is the versionMap write sequence loaded before the worker's read-set
+	// validation; 0 means not validated.
+	ValStamp uint64
+
 	// Duration is the wall-clock time the worker spent in Execute, for the
 	// parallel executor's occupancy accounting and per-tx profiling.
 	Duration time.Duration
