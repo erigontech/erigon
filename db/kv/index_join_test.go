@@ -213,3 +213,26 @@ func TestJoinIndexRangesCloseClosesEveryOpenedStreamOnce(t *testing.T) {
 		require.Equal(t, 1, *c, "stream %d", i)
 	}
 }
+
+func TestJoinIndexRangesEmptyLastClause(t *testing.T) {
+	for _, asc := range []order.By{order.Asc, order.Desc} {
+		m := testIndexes()
+		var inputs []stream.U64
+		open := func(name kv.InvertedIdx, k []byte, from, to int, dir order.By, limit int) (stream.U64, error) {
+			it, err := m.indexRange(name, k, from, to, dir, limit)
+			inputs = append(inputs, it)
+			return it, err
+		}
+		q := kv.IndexQuery{Clauses: [][]kv.IndexKey{
+			{{Idx: kv.LogAddrIdx, Key: addrA}},
+			{{Idx: kv.LogAddrIdx, Key: addrC}},
+			{{Idx: kv.LogTopicIdx, Key: []byte("missing")}},
+		}, FromTs: -1, ToTs: -1, Asc: asc}
+		joined, err := kv.JoinIndexRanges(q, open)
+		require.NoError(t, err)
+		require.False(t, joined.HasNext())
+		require.True(t, inputs[0].HasNext())
+		require.True(t, inputs[1].HasNext())
+		joined.Close()
+	}
+}
