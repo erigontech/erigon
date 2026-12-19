@@ -294,3 +294,9 @@ func gloasListSSZStatic[T unmarshalerMarshalerHashable](newList func(*clparams.B
 		return newList(&clparams.MainnetBeaconConfig)
 	}, runAfterVersion(clparams.GloasVersion))
 }
+
+func hezeListSSZStatic[T unmarshalerMarshalerHashable](newList func(*clparams.BeaconChainConfig) T) spectest.Handler {
+	return sszStaticTestNewObjectByFunc(func(clparams.StateVersion) T {
+		return newList(&clparams.MainnetBeaconConfig)
+	}, runAfterVersion(clparams.HezeVersion))
+}

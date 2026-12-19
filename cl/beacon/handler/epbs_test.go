@@ -37,6 +37,7 @@ import (
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/require"
+	blst "github.com/supranational/blst/bindings/go"
 	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -3915,6 +3916,33 @@ func TestAggregatePayloadAttestationMessagesSkipsMalformedSignatureGroup(t *test
 	require.Equal(t, []int{1}, attestations.Get(0).AggregationBits.GetOnIndices())
 }
 
+func TestAggregatePayloadAttestationMessagesSkipsInfiniteAggregate(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.PtcSize = 3
+	cfg.MaxPayloadAttestations = 2
+	ptc := fixedPTCProvider{ptc: map[uint64][]uint64{12: {10, 11, 12}}}
+	root := common.HexToHash("0x1111")
+	first := newTestPayloadAttestationMessage(t, 10, root)
+	second := newTestPayloadAttestationMessage(t, 11, root)
+	affine := new(blst.P2Affine).Uncompress(first.Signature[:])
+	require.NotNil(t, affine)
+	second.Signature = common.Bytes96(new(blst.P2).Sub(affine).ToAffine().Compress())
+	surviving := newTestPayloadAttestationMessage(t, 12, root)
+	surviving.Data.PayloadPresent = !first.Data.PayloadPresent
+
+	attestations, err := aggregatePayloadAttestationMessages(&cfg, ptc, []*cltypes.PayloadAttestationMessage{
+		first,
+		second,
+		surviving,
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, 1, attestations.Len())
+	require.Equal(t, root, attestations.Get(0).Data.BeaconBlockRoot)
+	require.Equal(t, surviving.Data.PayloadPresent, attestations.Get(0).Data.PayloadPresent)
+	require.Equal(t, []int{2}, attestations.Get(0).AggregationBits.GetOnIndices())
+}
+
 func TestAggregatePayloadAttestationMessagesSkipsUnavailablePTC(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.PtcSize = 2
@@ -5415,18 +5443,18 @@ func TestPostExecutionPayloadEnvelopeChecksHeadersBeforeReadingBody(t *testing.T
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	for _, tc := range []struct {
 		name    string
-		target  string
+		query   string
 		headers map[string]string
 		want    string
 	}{
-		{"missing blob data header", "/eth/v1/beacon/execution_payload_envelopes", nil, "Eth-Blob-Data-Included header is required"},
-		{"invalid blob data header", "/eth/v1/beacon/execution_payload_envelopes", map[string]string{"Eth-Blob-Data-Included": "maybe"}, "invalid Eth-Blob-Data-Included"},
-		{"invalid broadcast validation", "/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=bogus", map[string]string{"Eth-Blob-Data-Included": "false"}, "broadcast_validation"},
-		{"invalid version header", "/eth/v1/beacon/execution_payload_envelopes", map[string]string{"Eth-Blob-Data-Included": "false", "Eth-Consensus-Version": "bogus"}, "invalid Eth-Consensus-Version"},
-		{"version header before Gloas", "/eth/v1/beacon/execution_payload_envelopes", map[string]string{"Eth-Consensus-Version": "fulu"}, "predates Gloas"},
+		{"missing blob data header", "", nil, "Eth-Blob-Data-Included header is required"},
+		{"invalid blob data header", "", map[string]string{"Eth-Blob-Data-Included": "maybe"}, "invalid Eth-Blob-Data-Included"},
+		{"invalid broadcast validation", "?broadcast_validation=bogus", map[string]string{"Eth-Blob-Data-Included": "false"}, "broadcast_validation"},
+		{"invalid version header", "", map[string]string{"Eth-Blob-Data-Included": "false", "Eth-Consensus-Version": "bogus"}, "invalid Eth-Consensus-Version"},
+		{"version header before Gloas", "", map[string]string{"Eth-Consensus-Version": "fulu"}, "predates Gloas"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.target, readFailsBody{t})
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelopes"+tc.query, readFailsBody{t})
 			request.Header.Set("Content-Type", "application/json")
 			request.Header.Set("Eth-Consensus-Version", "gloas")
 			for k, v := range tc.headers {
