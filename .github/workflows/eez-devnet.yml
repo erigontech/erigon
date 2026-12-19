@@ -24,7 +24,7 @@ on:
         default: false
 
 env:
-  ROLLUP0_REF: d15778bff8eb65608f0d45385d96c3bd05487c1c
+  ROLLUP0_REF: 4c29db49863ae78eafc10e741ac1a763a3f06bc0
   KURTOSIS_VERSION: 1.22.1
   FOUNDRY_VERSION: v1.7.1
   KURTOSIS_ENCLAVE: eez-erigon
