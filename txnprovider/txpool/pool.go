@@ -889,6 +889,10 @@ func (p *TxPool) IdHashKnown(tx kv.Tx, hash []byte) (bool, error) {
 	return p.idHashKnown(tx, hash, hashS)
 }
 
+func cachedRejectionDependsOnlyOnTxn(reason txpoolcfg.DiscardReason) bool {
+	return reason == txpoolcfg.InvalidAuthorizationNonce
+}
+
 // KnownTxnReason returns AlreadyKnown only for transactions currently in the pool.
 // Otherwise it returns a cached rejection that still applies,
 // or NotSet if admission is needed.
@@ -899,11 +903,11 @@ func (p *TxPool) KnownTxnReason(hash []byte) txpoolcfg.DiscardReason {
 	if _, ok := p.byHash[hashS]; ok {
 		return txpoolcfg.AlreadyKnown
 	}
-	if reason, ok := p.discardReasonsLRU.Get(hashS); ok && reason == txpoolcfg.InvalidAuthorizationNonce {
+	if reason, ok := p.discardReasonsLRU.Get(hashS); ok && cachedRejectionDependsOnlyOnTxn(reason) {
 		return reason
 	}
 	// Sender-policy rejections still need admission's current account-nonce check.
-	if rejection, ok := p.frameRejections.Get(hashS); ok && rejection.blocker == (common.Hash{}) && rejection.applies(p, p.stateGeneration) {
+	if rejection, ok := p.frameRejections.Get(hashS); ok && rejection.appliesToHead(p.stateGeneration) {
 		return rejection.reason
 	}
 	return txpoolcfg.NotSet
@@ -2318,8 +2322,8 @@ const localAdmissionTimeout = 30 * time.Second
 //
 // When the error is nil, AddLocalTxns returns one result per input in order.
 // Success means the entry added by that input was still pooled after promotion.
-// For a local input, DuplicateHash means it passed validation and its hash
-// was already pooled at insertion.
+// For a local input, DuplicateHash means the hash was still pooled at that
+// input's turn, even if the copy failed validation.
 func (p *TxPool) AddLocalTxns(ctx context.Context, newTxns TxnSlots) ([]txpoolcfg.DiscardReason, error) {
 	ctx, cancel := context.WithTimeout(ctx, localAdmissionTimeout)
 	defer cancel()
@@ -2446,9 +2450,10 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 	for i := range txns {
 		a := &txns[i]
 		txn := a.txn
-		// Earlier inputs can replace the original. For a verified remote copy,
-		// current membership takes precedence over policy, but never a peer skip.
-		if a.reason == txpoolcfg.NotSet || (!a.local && a.canReuseSidecarCheck && a.reason != txpoolcfg.SkippedAfterKZGFailure) {
+		// Earlier inputs can replace the original. Check membership at this
+		// input's turn for every local copy. A verified remote copy also takes
+		// precedence over policy, but never over a peer skip.
+		if a.local || a.reason == txpoolcfg.NotSet || (a.canReuseSidecarCheck && a.reason != txpoolcfg.SkippedAfterKZGFailure) {
 			if found := p.byHash[string(txn.IDHash[:])]; found != nil {
 				a.reason = txpoolcfg.DuplicateHash
 				// A local resubmission can help the pooled transaction propagate again.
@@ -2459,6 +2464,14 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 			}
 		}
 		if a.reason != txpoolcfg.NotSet {
+			if a.reason == txpoolcfg.FrameValidationUnavailable {
+				// Earlier inputs can create or clear a conflict with the sender's frame.
+				if reason := p.checkFrameSender(txn, p.all.senderIDFrameTxn[txn.SenderID]); reason != txpoolcfg.Success {
+					a.reason = reason
+				} else {
+					p.discardReasonsLRU.Add(string(txn.IDHash[:]), a.reason)
+				}
+			}
 			for _, mt := range a.evictions {
 				// The sender index deletes by nonce, so a second discard can remove the replacement.
 				if mt.discardReason == txpoolcfg.NotSet {
