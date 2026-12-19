@@ -80,7 +80,8 @@ func newProposerPreferencesState(cfg *clparams.BeaconChainConfig, proposers map[
 	for i := range 100 {
 		var pk common.Bytes48
 		pk[0] = byte(i)
-		if err := s.AddValidator(solid.NewValidatorFromParameters(pk, common.Hash{}, cfg.MaxEffectiveBalanceElectra, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), cfg.MaxEffectiveBalanceElectra); err != nil {
+		balance := cfg.MaxEffectiveBalanceForVersion(s.Version())
+		if err := s.AddValidator(solid.NewValidatorFromParameters(pk, common.Hash{}, balance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), balance); err != nil {
 			panic(err)
 		}
 	}
