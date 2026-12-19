@@ -444,6 +444,13 @@ func (api *BaseAPI) resolveCommittedBlockNumber(ctx context.Context, tx kv.Tx, b
 	return 0, fmt.Errorf("block %s is not available in the committed view", blockNrOrHash.String())
 }
 
+func (api *BaseAPI) logReader() dbservices.FullBlockReader {
+	if api.remoteBlocks {
+		return canonicalViewReader{api._blockReader}
+	}
+	return api._blockReader
+}
+
 func (api *BaseAPI) engine() rules.EngineReader {
 	return api._engine
 }
@@ -546,6 +553,9 @@ func (api *BaseAPI) readBlock(ctx context.Context, tx kv.Tx, hash common.Hash, n
 	}
 	if block == nil { // don't save nil's to cache
 		return nil, nil
+	}
+	if api.remoteBlocks && block.Hash() != hash {
+		return nil, fmt.Errorf("block hash mismatch at height %d", number)
 	}
 	// don't save empty blocks to cache, because in Erigon
 	// if block become non-canonical - we remove it's transactions, but block can become canonical in future

@@ -23,9 +23,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
+	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/rpc/filters"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 )
@@ -86,4 +88,26 @@ func BenchmarkGetLogsHeadDistinctFilters(b *testing.B) {
 func BenchmarkGetLogsBelowHead(b *testing.B) {
 	api, m := newGetLogsBenchAPI(b)
 	benchGetLogs(b, api, m, func(uint64) filters.FilterCriteria { return singleBlock(1) })
+}
+
+func BenchmarkRemoteLogsBelowHead(b *testing.B) {
+	_, m := newGetLogsBenchAPI(b)
+	_, conn := rpcdaemontest.CreateTestGrpcConn(b, m)
+	db, _ := remoteHistoryDB(b, m.DB)
+	for _, method := range []string{"eth_getLogs", "erigon_getLatestLogs"} {
+		b.Run(method, func(b *testing.B) {
+			client := &logBlockClient{ETHBACKENDClient: remoteproto.NewETHBACKENDClient(conn)}
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				query := remoteLogQuery(m, db, client, method)
+				b.StartTimer()
+				logs, err := query()
+				if err != nil || len(logs) != benchLogsPerBlock {
+					b.Fatalf("got %d logs, err %v", len(logs), err)
+				}
+			}
+			b.ReportMetric(float64(client.calls)/float64(b.N), "blocks/op")
+		})
+	}
 }
