@@ -165,3 +165,15 @@ func TestSenderCacheConcurrentFillAndRead(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSenderCachePrefaultKeepsEntries(t *testing.T) {
+	signer := LatestSignerForChainID(uint256.NewInt(1))
+	txn, sender := signedSenderCacheTx(t, signer, 0)
+	c := NewSenderCache()
+	_, err := c.Recover(signer, txn)
+	require.NoError(t, err)
+	c.prefault()
+	from, err := c.Sender(secp256k1.DefaultContext, signer, withForeignSignature(txn, 0))
+	require.NoError(t, err)
+	require.Equal(t, sender, from)
+}

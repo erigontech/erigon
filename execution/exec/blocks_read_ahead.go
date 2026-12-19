@@ -75,7 +75,7 @@ func NewBlockReadAheader() *BlockReadAheader {
 	}
 	return &BlockReadAheader{
 		recoveries: recoveries,
-		senders:    types.NewSenderCache(),
+		senders:    types.NodeSenderCache(),
 		headers:    headers,
 		bodies:     bodies,
 		bals:       bals,
