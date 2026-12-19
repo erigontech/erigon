@@ -162,7 +162,7 @@ Options for configuring the [transaction pool](/fundamentals/modules/txpool).
   * Default: `10`
 * `--txpool.blobpricebump value`: Sets the price bump percentage for replacing a type-3 blob transaction.
   * Default: `100`
-* `--txpool.accountslots value` sets the minimum number of executable slots guaranteed per account and the maximum number of pooled frame transactions per validation proxy (at least one).
+* `--txpool.accountslots value` sets the spam threshold for each sender. The pool counts all transactions it holds for that sender, including frame transactions. Above the threshold, it rejects new ordinary transactions from peers and may evict some of the sender's pooled transactions. Incoming frame transactions, local submissions and transactions restored after a chain reorganization bypass this check.
   * Default: `16`
 * `--txpool.blobslots value`: Sets the maximum number of blobs per account.
   * Default: `540`
@@ -369,7 +369,7 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
   * Default: `2m0s`
 * `--healthcheck`: Enables gRPC health checks.
   * Default: `false`
-* `--witness.cache.blocks value` *(New in v3.6)*: Number of recent blocks whose legacy `debug_executionWitness` result is eagerly cached in memory, keyed by block hash in a least recently used (LRU) cache. Each witness is held as serialized JSON and served verbatim on a hit, so memory use is roughly this count multiplied by the per-block witness size. Embedded RPC only, and requires `--prune.include-commitment-history` (runtime errors from `debug_executionWitness` and `eth_getWitness` name its `--prune.experimental.include-commitment-history` alias instead). This flag also gates `debug_subscribe("executionWitnesses")`, which pushes each witness over WebSocket as the cache builds it. That stream is best-effort rather than contiguous — catch-up bursts, skipped or failed builds, and slow subscribers all leave gaps — so a client that needs every height re-requests the missing ones with `debug_executionWitness`.
+* `--witness.cache.blocks value` *(New in v3.6)*: Number of recent blocks whose legacy `debug_executionWitness` result is eagerly cached in memory, keyed by block hash in a least recently used (LRU) cache. Each witness is held as serialized JSON and served verbatim on a hit, so memory use is roughly this count multiplied by the per-block witness size. Embedded RPC only, and requires `--prune.include-commitment-history` or `--witness.cache.head-capture`. This flag also gates `debug_subscribe("executionWitnesses")`, which pushes each witness over WebSocket as the cache builds it. That stream is best-effort rather than contiguous — catch-up bursts, skipped or failed builds, and slow subscribers all leave gaps — so a client that needs every height re-requests the missing ones with `debug_executionWitness`.
   * Default: `0` (cache disabled); values above the cap of `96` are clamped
 * `--witness.cache.head-capture`: Serves recent-block `debug_executionWitness` on a minimal node without commitment-history by building each head block from a pinned parent commitment snapshot and the account/storage/code history the node keeps. Cache-only serving: out-of-window requests miss, and no history recompute is attempted. Embedded RPC only.
   * Default: `false`

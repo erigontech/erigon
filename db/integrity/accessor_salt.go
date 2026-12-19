@@ -1,4 +1,4 @@
-// Copyright 2024 The Erigon Authors
+// Copyright 2026 The Erigon Authors
 // This file is part of Erigon.
 //
 // Erigon is free software: you can redistribute it and/or modify
@@ -14,37 +14,30 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-package solid_test
+package integrity
 
 import (
-	"testing"
+	"context"
+	"fmt"
+	"time"
 
-	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/stretchr/testify/require"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/state"
 )
 
-func TestGetDepth(t *testing.T) {
-	// Test cases with expected depths
-	testCases := map[uint64]uint8{
-		0:  0,
-		1:  0,
-		2:  1,
-		3:  2,
-		4:  2,
-		5:  3,
-		6:  3,
-		7:  3,
-		8:  3,
-		9:  4,
-		10: 4,
-		16: 4,
-		17: 5,
-		32: 5,
-		33: 6,
-	}
+func CheckAccessorSalt(ctx context.Context, db kv.TemporalRoDB, failFast bool, fromStep uint64, logger log.Logger) error {
+	start := time.Now()
+	defer func() { logger.Info("[integrity] AccessorSalt done", "dur", time.Since(start)) }()
 
-	for v, expectedDepth := range testCases {
-		actualDepth := solid.GetDepth(v)
-		require.Equal(t, expectedDepth, actualDepth)
+	tx, err := db.BeginTemporalRo(ctx)
+	if err != nil {
+		return err
 	}
+	defer tx.Rollback()
+	err = state.AggTx(tx).IntegrityAccessorSalt(ctx, failFast, fromStep)
+	if err != nil && ctx.Err() == nil {
+		return fmt.Errorf("%w: %w", ErrIntegrity, err)
+	}
+	return err
 }

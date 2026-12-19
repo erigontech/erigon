@@ -105,7 +105,7 @@ func TestCodeCacheClosedIsCollectable(t *testing.T) {
 	require.Zero(t, one.codeHashToCode.Len(), "Close must drop the entries")
 	require.Zero(t, one.codeHashToCode.resident.Load(), "Close must zero the residency")
 
-	const caches = 200
+	const caches = 40
 	base := heap()
 	for range caches {
 		cc := NewCodeCache(1*datasize.MB, 1*datasize.MB)

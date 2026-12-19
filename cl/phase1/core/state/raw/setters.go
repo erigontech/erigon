@@ -756,6 +756,95 @@ func (b *BeaconState) SetPayloadExpectedWithdrawals(withdrawals *solid.ListSSZ[*
 	b.markLeaf(PayloadExpectedWithdrawalsLeafIndex)
 }
 
+func (b *BeaconState) SetValidatorPQRegistrations(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration]) {
+	b.validatorPQRegistrations = registrations
+	b.validatorPQPositions = nil
+	b.validatorPQRemoved = false
+	b.markLeaf(ValidatorPQRegistrationsLeafIndex)
+}
+
+// RemoveValidatorPQRegistration drops the PQ registration of the validator, if any, by moving the
+// last entry into its place.
+func (b *BeaconState) RemoveValidatorPQRegistration(validatorIndex uint64) {
+	registrations := b.validatorPQRegistrations
+	if !b.version.IsHezeLineage() || registrations.Len() == 0 {
+		return
+	}
+	if b.validatorPQPositions == nil {
+		if !b.validatorPQRemoved {
+			b.validatorPQRemoved = true
+			b.removeValidatorPQRegistrationByScan(validatorIndex)
+			return
+		}
+		b.buildValidatorPQPositions()
+	}
+	if validatorIndex >= uint64(len(b.validatorPQPositions)) || b.validatorPQPositions[validatorIndex] < 0 {
+		return
+	}
+	i := int(b.validatorPQPositions[validatorIndex])
+	b.validatorPQPositions[validatorIndex] = -1
+	last := registrations.Len() - 1
+	moved := registrations.Get(last)
+	registrations.Set(i, moved)
+	registrations.Truncate(last)
+	b.markLeaf(ValidatorPQRegistrationsLeafIndex)
+	if moved.ValidatorIndex < uint64(len(b.validatorPQPositions)) && b.validatorPQPositions[moved.ValidatorIndex] == int32(last) {
+		b.validatorPQPositions[moved.ValidatorIndex] = int32(i)
+	}
+}
+
+func (b *BeaconState) removeValidatorPQRegistrationByScan(validatorIndex uint64) {
+	registrations := b.validatorPQRegistrations
+	for i := range registrations.Len() {
+		if registrations.Get(i).ValidatorIndex == validatorIndex {
+			last := registrations.Len() - 1
+			registrations.Set(i, registrations.Get(last))
+			registrations.Truncate(last)
+			b.markLeaf(ValidatorPQRegistrationsLeafIndex)
+			return
+		}
+	}
+}
+
+// buildValidatorPQPositions indexes the list by validator index, sized by the validator registry.
+// Registrations that name a validator outside the registry are not indexed.
+func (b *BeaconState) buildValidatorPQPositions() {
+	positions := make([]int32, b.ValidatorLength())
+	for i := range positions {
+		positions[i] = -1
+	}
+	b.validatorPQRegistrations.Range(func(i int, r *solid.ValidatorPQRegistration, _ int) bool {
+		if r.ValidatorIndex < uint64(len(positions)) {
+			positions[r.ValidatorIndex] = int32(i)
+		}
+		return true
+	})
+	b.validatorPQPositions = positions
+}
+
+func (b *BeaconState) SetBuilderPQRegistrations(registrations *solid.ListSSZ[*solid.BuilderPQRegistration]) {
+	b.builderPQRegistrations = registrations
+	b.markLeaf(BuilderPQRegistrationsLeafIndex)
+}
+
+// RemoveBuilderPQRegistration drops the PQ registration of the builder, if any, by moving the
+// last entry into its place.
+func (b *BeaconState) RemoveBuilderPQRegistration(builderPubkey common.Bytes48) {
+	if !b.version.IsHezeLineage() {
+		return
+	}
+	registrations := b.builderPQRegistrations
+	for i := range registrations.Len() {
+		if registrations.Get(i).BuilderPubkey == builderPubkey {
+			last := registrations.Len() - 1
+			registrations.Set(i, registrations.Get(last))
+			registrations.Truncate(last)
+			b.SetBuilderPQRegistrations(registrations)
+			return
+		}
+	}
+}
+
 func (b *BeaconState) SetPtcWindow(ptcWindow *solid.VectorSSZ[solid.Uint64VectorSSZ]) {
 	b.ptcWindow = ptcWindow
 	b.markLeaf(PtcWindowLeafIndex)

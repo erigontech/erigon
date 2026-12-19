@@ -69,8 +69,17 @@ func setupSyncCommitteesServiceTest(t *testing.T, ctrl *gomock.Controller) (Sync
 	return s, syncedDataManager, ethClock
 }
 
+func syncCommitteeTestHead() *state.CachingBeaconState {
+	_, _, head := tests.GetBellatrixRandom()
+	cfg := head.BeaconConfig()
+	if err := head.SetSlot(cfg.BellatrixForkEpoch*cfg.SlotsPerEpoch + head.Slot()); err != nil {
+		panic(err)
+	}
+	return head
+}
+
 func getObjectsForSyncCommitteesServiceTest() (*state.CachingBeaconState, *SyncCommitteeMessageForGossip) {
-	_, _, state := tests.GetBellatrixRandom()
+	state := syncCommitteeTestHead()
 	br, _ := state.BlockRoot()
 	msg := &SyncCommitteeMessageForGossip{
 		SyncCommitteeMessage: &cltypes.SyncCommitteeMessage{
@@ -112,6 +121,56 @@ func TestSyncCommitteesServiceUnsynced(t *testing.T) {
 
 	s, _, _ := setupSyncCommitteesServiceTest(t, ctrl)
 	require.Error(t, s.ProcessMessage(context.TODO(), nil, nil))
+}
+
+func TestSyncCommitteesIgnorePhase0(t *testing.T) {
+	s, synced, clock := setupSyncCommitteesServiceTest(t, gomock.NewController(t))
+	require.NoError(t, synced.OnOwnedHeadStateWithBlockRoot(state.New(&clparams.MainnetBeaconConfig), common.Hash{}))
+	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(uint64(0)).Return(true).AnyTimes()
+	msg := &SyncCommitteeMessageForGossip{SyncCommitteeMessage: &cltypes.SyncCommitteeMessage{}}
+	require.ErrorIs(t, s.ProcessMessage(t.Context(), new(uint64), msg), ErrIgnore)
+}
+
+func altairSyncCommitteeTestHead(t *testing.T) (*state.CachingBeaconState, eth_clock.EthereumClock) {
+	t.Helper()
+	_, _, head := tests.GetBellatrixRandom()
+	cfg := head.BeaconConfig()
+	altair := cfg.AltairForkEpoch * cfg.SlotsPerEpoch
+	head.SetVersion(clparams.AltairVersion)
+	require.NoError(t, head.SetSlot(altair))
+	clock := clockAtSlot(cfg, altair, time.Millisecond)
+	require.True(t, clock.IsSlotCurrentSlotWithMaximumClockDisparity(altair-1))
+	return head, clock
+}
+
+func TestSyncCommitteesIgnorePhase0SlotAtAltair(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	for _, mode := range []string{"batched", "immediate"} {
+		t.Run(mode, func(t *testing.T) {
+			head, clock := altairSyncCommitteeTestHead(t)
+			altair := head.Slot()
+			msg := &SyncCommitteeMessageForGossip{SyncCommitteeMessage: &cltypes.SyncCommitteeMessage{}}
+			pool := syncpoolmock.NewMockSyncContributionPool(gomock.NewController(t))
+			pool.EXPECT().AddSyncCommitteeMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+			s, synced := newSyncCommitteesServiceWithPool(t, clock, pool)
+			require.NoError(t, synced.OnOwnedHeadStateWithBlockRoot(head, common.Hash{}))
+			msg.ImmediateVerification = mode == "immediate"
+			msg.SyncCommitteeMessage.Slot = altair - 1
+			require.ErrorIs(t, s.ProcessMessage(t.Context(), new(uint64), msg), ErrIgnore)
+			msg.SyncCommitteeMessage.Slot = altair
+			require.NoError(t, s.ProcessMessage(t.Context(), new(uint64), msg))
+		})
+	}
+}
+
+func TestSyncCommitteesIgnoreVerifiedMessageWithoutCommittee(t *testing.T) {
+	s, synced, _ := setupSyncCommitteesServiceTest(t, gomock.NewController(t))
+	head := state.New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, head.SetSlot(1))
+	require.NoError(t, synced.OnOwnedHeadStateWithBlockRoot(head, common.Hash{}))
+	err := s.(*syncCommitteeMessagesService).storeVerifiedMessage(0, &cltypes.SyncCommitteeMessage{Slot: 0})
+	require.ErrorIs(t, err, ErrIgnore)
 }
 
 func TestSyncCommitteesBadTiming(t *testing.T) {
@@ -354,7 +413,7 @@ func TestSyncCommitteesRejectsSignatureOutsideG2BeforeThePool(t *testing.T) {
 		for range 200 {
 			require.ErrorIs(t, f.service.ProcessMessage(t.Context(), new(uint64), f.forged), ErrInvalidBlsSignature)
 		}
-		require.Zero(t, utils.BitsOnCount(f.contribution().AggregationBits))
+		require.Zero(t, utils.BitsOnCount(f.contribution(t).AggregationBits))
 	})
 
 	t.Run("batched", func(t *testing.T) {
@@ -384,7 +443,7 @@ func TestSyncCommitteesRejectsSignatureOutsideG2BeforeThePool(t *testing.T) {
 		require.NoError(t, <-validResult)
 		require.ElementsMatch(t, [][]byte{f.forged.SyncCommitteeMessage.Signature[:], f.valid.SyncCommitteeMessage.Signature[:]}, <-firstBatch)
 
-		contribution := f.contribution()
+		contribution := f.contribution(t)
 		wantBits := make([]byte, len(contribution.AggregationBits))
 		for _, position := range f.validPositions {
 			utils.FlipBitOn(wantBits, position)
@@ -407,9 +466,12 @@ type outsideG2SyncCommitteeFixture struct {
 	validPositions []int
 }
 
-func (f *outsideG2SyncCommitteeFixture) contribution() *cltypes.Contribution {
+func (f *outsideG2SyncCommitteeFixture) contribution(t *testing.T) *cltypes.Contribution {
+	t.Helper()
 	msg := f.valid.SyncCommitteeMessage
-	return f.pool.GetSyncContribution(msg.Slot, 0, msg.BeaconBlockRoot)
+	contribution, err := f.pool.GetSyncContribution(msg.Slot, 0, msg.BeaconBlockRoot)
+	require.NoError(t, err)
+	return contribution
 }
 
 func newOutsideG2SyncCommitteeFixture(t *testing.T) *outsideG2SyncCommitteeFixture {
@@ -459,7 +521,9 @@ func newOutsideG2SyncCommitteeFixture(t *testing.T) *outsideG2SyncCommitteeFixtu
 	ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
 	synced := synced_data.NewSyncedDataManager(cfg, true)
 	require.NoError(t, synced.OnHeadState(head))
-	pool := sync_contribution_pool.NewSyncContributionPool(cfg)
+	poolCfg := *cfg
+	poolCfg.AltairForkEpoch = 0
+	pool := sync_contribution_pool.NewSyncContributionPool(&poolCfg)
 	verifier := NewBatchSignatureVerifier(t.Context(), nil)
 	return &outsideG2SyncCommitteeFixture{
 		service:        NewSyncCommitteeMessagesService(cfg, ethClock, synced, pool, verifier, false),

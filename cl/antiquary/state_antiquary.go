@@ -190,6 +190,17 @@ func FillStaticValidatorsTableIfNeeded(logger log.Logger, stateSn *snapshotsync.
 
 const stateAntiquaryMaxSlotsPerCommit uint64 = 4 * clparams.SlotsPerDump
 
+// seedPQRegistrations makes the lists of the state the baseline of the collector, so the first row does not repeat
+// unchanged lists. It applies to a Heze lineage state, and to a state still before Heze whose scanned slot is past the
+// fork slot: the row at the missed fork slot was written from this same state.
+func (s *Antiquary) seedPQRegistrations(collector *beaconStatesCollector) error {
+	scanned := max(s.currentState.Slot(), s.stateScannedThrough)
+	if s.currentState.Version().IsHezeLineage() || scanned/s.cfg.SlotsPerEpoch >= s.cfg.HezeForkEpoch {
+		return collector.seedPQRegistrationsFromState(s.currentState)
+	}
+	return nil
+}
+
 func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	// Check if you need to fill the static validators table
 	refilledStaticValidators, err := FillStaticValidatorsTableIfNeeded(s.logger, s.stateSn, s.validatorsTable)
@@ -218,6 +229,9 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 
 	freshState := s.currentState == nil
 	if err := s.initializeStateAntiquaryIfNeeded(ctx, tx); err != nil {
+		return err
+	}
+	if err := s.seedPQRegistrations(stateAntiquaryCollector); err != nil {
 		return err
 	}
 	if freshState {
@@ -410,8 +424,10 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 			if err := commitBatch(); err != nil {
 				return err
 			}
+			last, lastRoots := stateAntiquaryCollector.lastPQRegistrations, stateAntiquaryCollector.lastPQRoots
 			stateAntiquaryCollector.close()
 			stateAntiquaryCollector = newBeaconStatesCollector(s.cfg, s.dirs.Tmp, s.logger)
+			stateAntiquaryCollector.lastPQRegistrations, stateAntiquaryCollector.lastPQRoots = last, lastRoots
 			changedValidators = &sync.Map{}
 			lastCommitSlot = slot
 			s.pruneFrozenStateTables(ctx, s.currentState.Slot())
@@ -456,6 +472,11 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 					if err := stateAntiquaryCollector.collectPayloadExpectedWithdrawalsDump(slot, s.currentState.GetPayloadExpectedWithdrawals()); err != nil {
 						return err
 					}
+				}
+			}
+			if snapshotsync.PQRegistrationsRowRequired(s.cfg, slot) {
+				if err := stateAntiquaryCollector.collectPQRegistrations(slot, s.currentState, true); err != nil {
+					return err
 				}
 			}
 			if slot%s.cfg.SlotsPerEpoch == 0 {
@@ -576,6 +597,11 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 				return err
 			}
 			if err := stateAntiquaryCollector.collectLatestExecutionPayloadBid(slot, s.currentState.GetLatestExecutionPayloadBid()); err != nil {
+				return err
+			}
+		}
+		if s.currentState.Version().IsHezeLineage() {
+			if err := stateAntiquaryCollector.collectPQRegistrations(slot, s.currentState, snapshotsync.PQRegistrationsRowRequired(s.cfg, slot)); err != nil {
 				return err
 			}
 		}

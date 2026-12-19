@@ -265,10 +265,12 @@ const (
 	MaxTransactionsBytesPerInclusionListEIP7805 uint64 = 8192 // MAX_TRANSACTIONS_BYTES_PER_INCLUSION_LIST
 )
 
-// EIP-7702: Set EOA account code
+// Both delegation indicators point to the code to execute. EIP-7702 keeps
+// ECDSA authorization enabled, while EIP-7851 disables it.
 var (
-	DelegatedDesignationPrefix = []byte{0xef, 0x01, 0x00}
-	DelegatedCodeHash          = common.HexToHash("0xeadcdba66a79ab5dce91622d1d75c8cff5cff0b96944c3bf1072cd08ce018329")
+	DelegatedDesignationPrefix    = []byte{0xef, 0x01, 0x00}
+	ECDSADisabledDelegationPrefix = []byte{0xef, 0x01, 0x01}
+	DelegatedCodeHash             = common.HexToHash("0xeadcdba66a79ab5dce91622d1d75c8cff5cff0b96944c3bf1072cd08ce018329")
 )
 
 // SystemAddress is where the system-transaction is sent from as per EIP-4788
