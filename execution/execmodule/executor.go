@@ -324,8 +324,11 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		releaseRoTx()
 	}
 	defer stopPrune()
+	var gapPruneWait time.Duration
 	commitInNewTx := func(commit func(kv.TemporalRwTx) error) error {
+		pw := time.Now()
 		err := pruning.wait()
+		gapPruneWait = time.Since(pw)
 		pruning = nil
 		if err != nil {
 			return fmt.Errorf("prune: %w", err)
@@ -350,8 +353,16 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		CommitCycle: func(ctx context.Context, hasMore bool, sd *execctx.SharedDomains) (kv.TemporalRwTx, *execctx.SharedDomains, error) {
 			// The boundary is read after the flush: the batch's own changesets keep their blocks out of the files.
 			var collateToTxNum uint64
+			gapStart := time.Now()
+			gapPruneWait = 0
+			var gapFlushDone, gapCommitDone time.Time
+			defer func() {
+				pe.logger.Info("[exec0 gap]", "total", time.Since(gapStart), "pruneWait", gapPruneWait,
+					"toFlushDone", gapFlushDone.Sub(gapStart), "toCommitDone", gapCommitDone.Sub(gapStart))
+			}()
 			commit := func(tx kv.TemporalRwTx) error {
 				return sd.Commit(ctx, tx, func(tx kv.RwTx) (err error) {
+					gapFlushDone = time.Now()
 					collateToTxNum, err = execfinality.ResolveTxNum(ctx, tx, pe.sync.Cfg().MaxReorgDepth, initialCycle, pe.blockReader.TxnumReader())
 					return err
 				}, func(kv.RwTx) error {
@@ -366,6 +377,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			} else {
 				err = commitInNewTx(commit)
 			}
+			gapCommitDone = time.Now()
 			releaseRoTx()
 			if err != nil {
 				return nil, nil, fmt.Errorf("ProcessFrozenBlocks: flush+commit: %w", err)
