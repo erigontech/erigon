@@ -140,8 +140,8 @@ func rich(c *testComposer, t *testing.T, tk *composepb.Ticket, r *composepb.Rich
 
 // TestRichTicketHoldsTheBest: the settlement's rich Sync ticket goes to
 // every composer; the best rich block is answered and held. Staged records
-// its composer as the batch's builder and tells it so; the other answer is
-// released NotPosted.
+// its composer as the batch's builder. No composer gets an outcome: the next
+// frame each gets is the next ticket.
 func TestRichTicketHoldsTheBest(t *testing.T) {
 	h := newHarness(t)
 	parent := testChain(1)[0]
@@ -156,12 +156,14 @@ func TestRichTicketHoldsTheBest(t *testing.T) {
 	require.Empty(t, h.imported, "the settlement imports it")
 
 	post := common.Hash{0x9}
-	require.Nil(t, h.remote.Outcome(&composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: post[:]}}))
-	require.Equal(t, post[:], b.outcome(t).GetStaged())
-	require.NotNil(t, a.outcome(t).GetNotPosted())
+	require.Nil(t, h.remote.Outcome(SyncOutcome{Kind: Staged, Batch: post}))
 	h.remote.mu.Lock()
-	defer h.remote.mu.Unlock()
 	require.Equal(t, InstanceOf(b.secret), h.remote.batchBuilders[post].composer)
+	h.remote.mu.Unlock()
+	h.asked(t, parent)
+	for _, c := range []*testComposer{a, b} {
+		require.NotNil(t, next(t, c.stream).GetTicket())
+	}
 }
 
 // TestRichOutcomeOffersTheNext: a refused block strikes its composer, which
@@ -177,19 +179,44 @@ func TestRichOutcomeOffersTheNext(t *testing.T) {
 	rich(a, t, a.ticket(t), first)
 	rich(b, t, b.ticket(t), second)
 	require.Equal(t, first.GetBlock(), answered(t, out).GetRich().GetBlock())
-	offered := h.remote.Outcome(&composepb.Outcome{Kind: &composepb.Outcome_BlockRefused{BlockRefused: &composepb.Unit{}}})
+	offered := h.remote.Outcome(SyncOutcome{Kind: BlockRefused})
 	require.Equal(t, second.GetBlock(), offered.GetBlock())
 	require.NotNil(t, a.outcome(t).GetBlockRefused())
 	h.remote.mu.Lock()
 	require.Equal(t, Struck, h.remote.sessions.standing(InstanceOf(a.secret), h.remote.lastTicket+1))
 	h.remote.mu.Unlock()
-	require.Nil(t, h.remote.Outcome(&composepb.Outcome{Kind: &composepb.Outcome_ProverFailed{ProverFailed: &composepb.ProverFailed{}}}))
-	require.NotNil(t, b.outcome(t).GetProverFailed())
+	require.Nil(t, h.remote.Outcome(SyncOutcome{Kind: ProverFailed, Charge: true}))
+	require.True(t, b.outcome(t).GetProverFailed().GetChargeAttempt())
+}
+
+// TestRichJudgedAlike: a rejection's verdict, its culprit named, goes to an
+// identical answer of another composer too, which is struck, whether its turn
+// came or the slot ended first.
+func TestRichJudgedAlike(t *testing.T) {
+	h := newHarness(t)
+	parent := testChain(1)[0]
+	h.heads.sign(parent)
+	a, b, c := h.composer(t, 1), h.composer(t, 2), h.composer(t, 3)
+	out := h.asked(t, parent)
+	same, other := richOf(t, parent, 900, 1), richOf(t, parent, 100, 2)
+	rich(a, t, a.ticket(t), same)
+	rich(b, t, b.ticket(t), same)
+	rich(c, t, c.ticket(t), other)
+	answered(t, out)
+	culprit := common.BytesToHash(same.Txs[0].Hash)
+	offered := h.remote.Outcome(SyncOutcome{Kind: Rejected, Culprit: culprit})
+	require.Equal(t, other.GetBlock(), offered.GetBlock())
+	for _, c := range []*testComposer{a, b} {
+		require.Equal(t, culprit[:], c.outcome(t).GetRejected().GetCulprit())
+		h.remote.mu.Lock()
+		require.Equal(t, Struck, h.remote.sessions.standing(InstanceOf(c.secret), h.remote.lastTicket+1))
+		h.remote.mu.Unlock()
+	}
 }
 
 // TestRichNotPostedStrikes: NotPosted, the held block's batch not posted,
 // strikes its composer, so a block that fails alone does not win every
-// slot; the other answer is released unstruck.
+// slot; the other answer is released unstruck. Neither gets an outcome.
 func TestRichNotPostedStrikes(t *testing.T) {
 	h := newHarness(t)
 	parent := testChain(1)[0]
@@ -199,14 +226,16 @@ func TestRichNotPostedStrikes(t *testing.T) {
 	rich(a, t, a.ticket(t), richOf(t, parent, 900, 1))
 	rich(b, t, b.ticket(t), richOf(t, parent, 100, 2))
 	answered(t, out)
-	require.Nil(t, h.remote.Outcome(&composepb.Outcome{Kind: &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}}}))
-	require.NotNil(t, a.outcome(t).GetNotPosted())
-	require.NotNil(t, b.outcome(t).GetNotPosted())
+	require.Nil(t, h.remote.Outcome(SyncOutcome{Kind: NotPosted}))
 	h.remote.mu.Lock()
-	defer h.remote.mu.Unlock()
-	next := h.remote.lastTicket + 1
-	require.Equal(t, Struck, h.remote.sessions.standing(InstanceOf(a.secret), next))
-	require.NotEqual(t, Struck, h.remote.sessions.standing(InstanceOf(b.secret), next))
+	later := h.remote.lastTicket + 1
+	require.Equal(t, Struck, h.remote.sessions.standing(InstanceOf(a.secret), later))
+	require.NotEqual(t, Struck, h.remote.sessions.standing(InstanceOf(b.secret), later))
+	h.remote.mu.Unlock()
+	h.asked(t, parent)
+	for _, c := range []*testComposer{a, b} {
+		require.NotNil(t, next(t, c.stream).GetTicket())
+	}
 }
 
 // TestRichTicketWithoutABlock: "nothing to compose" answers nothing; with
@@ -264,45 +293,56 @@ func TestCheckRichRefuses(t *testing.T) {
 	}
 }
 
-// TestDisposeGoesToTheBuilder: a staged batch's dispositions go to its
-// builder; one that charges a transaction strikes it once, and the builder
-// is forgotten with the batch's last disposition. Those of a batch with no
-// builder are dropped.
+// TestDisposeGoesToTheBuilder: a staged batch's disposition forgets its
+// builder; one that charges a transaction goes to it and strikes it, when it
+// is still in the session it answered in. That of a batch with no builder is
+// dropped.
 func TestDisposeGoesToTheBuilder(t *testing.T) {
 	h := newHarness(t)
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	c := h.composer(t, 1)
-	out := h.asked(t, parent)
-	r := richOf(t, parent, 1, 1)
-	rich(c, t, c.ticket(t), r)
-	answered(t, out)
-	post := common.Hash{0x9}
-	h.remote.Outcome(&composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: post[:]}})
-	c.outcome(t)
-	keep := true
-	charge := func(keepReleased bool) *composepb.Dispose {
-		return &composepb.Dispose{Dispositions: []*composepb.BatchDisposition{{
-			BatchId: post[:], KeepReleased: &keepReleased,
-			Txs: []*composepb.DisposedTx{{Hash: r.Txs[0].Hash, Disposition: composepb.TxDisposition_TX_DISPOSITION_CHARGE}},
-		}}}
+	composer := InstanceOf(c.secret)
+	staged := func(post common.Hash) *composepb.RichSyncBlock {
+		out := h.asked(t, parent)
+		r := richOf(t, parent, 1, 1)
+		rich(c, t, c.ticket(t), r)
+		answered(t, out)
+		h.remote.Outcome(SyncOutcome{Kind: Staged, Batch: post})
+		return r
 	}
-	h.remote.Dispose(charge(keep))
+	dispose := func(post common.Hash, txs ...*composepb.DisposedTx) {
+		h.remote.Dispose(&composepb.Dispose{Dispositions: []*composepb.BatchDisposition{{BatchId: post[:], Txs: txs}}})
+		h.remote.mu.Lock()
+		defer h.remote.mu.Unlock()
+		require.Empty(t, h.remote.batchBuilders)
+	}
+	struckUntil := func() uint64 {
+		h.remote.mu.Lock()
+		defer h.remote.mu.Unlock()
+		return h.remote.sessions.get(composer).strikeUntil
+	}
+	settled, failed, lost := common.Hash{0x9}, common.Hash{0xa}, common.Hash{0xb}
+	r := staged(settled)
+	charge := &composepb.DisposedTx{Hash: r.Txs[0].Hash, Disposition: composepb.TxDisposition_TX_DISPOSITION_CHARGE}
+	dispose(settled)
+	dispose(settled, charge)
+	require.Zero(t, struckUntil())
+
+	staged(failed)
+	dispose(failed, charge)
 	var d *composepb.Dispose
 	for d == nil {
 		d = next(t, c.stream).GetDispose()
 	}
-	require.Equal(t, post[:], d.GetDispositions()[0].GetBatchId())
+	require.Equal(t, failed[:], d.GetDispositions()[0].GetBatchId(), "the settled batch's went nowhere")
+	require.Equal(t, uint64(StrikeTickets)+h.remote.lastTicket, struckUntil())
+
+	staged(lost)
 	h.remote.mu.Lock()
-	until := h.remote.sessions.get(InstanceOf(c.secret)).strikeUntil
+	s := h.remote.sessions.get(composer)
+	s.id, s.strikeUntil = s.id+1, 0
 	h.remote.mu.Unlock()
-	require.Equal(t, uint64(StrikeTickets)+h.remote.lastTicket, until)
-	h.remote.mu.Lock()
-	h.remote.lastTicket += 10
-	h.remote.mu.Unlock()
-	h.remote.Dispose(charge(false))
-	h.remote.mu.Lock()
-	require.Equal(t, until, h.remote.sessions.get(InstanceOf(c.secret)).strikeUntil, "struck once a batch")
-	require.Empty(t, h.remote.batchBuilders)
-	h.remote.mu.Unlock()
+	dispose(lost, charge)
+	require.Zero(t, struckUntil(), "the process came back in another session")
 }

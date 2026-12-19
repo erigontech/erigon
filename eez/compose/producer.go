@@ -44,26 +44,20 @@ const (
 
 // RichComposer composes a composer process's rich Sync blocks.
 type RichComposer interface {
-	// Ticket answers a rich Sync ticket, releasing first the block answered
-	// before and still awaiting its outcome. Outcome and Dispose apply the
-	// sequencer's frames; an outcome for a block not awaiting one is
-	// logged and left alone.
-	Composer
+	// Ticket answers t, a rich Sync ticket, within its time left.
+	Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer
+	// Outcome and Dispose charge held transactions as the sequencer's frames
+	// say. They may run while a ticket is answered.
+	Outcome(o *composepb.Outcome)
+	Dispose(d *composepb.Dispose)
 	// AwaitsL1Parent reports whether a rich Sync ticket on p should wait for
 	// the L1 node to reach it.
 	AwaitsL1Parent(ctx context.Context, p sequencer.L1Ref) bool
-	// Release returns the transactions of rich, whose answer the sequencer
-	// refused, to the pool uncharged.
-	Release(rich *composepb.RichSyncBlock)
-	// Requeue returns every held transaction in flight to the pool,
-	// uncharged, and counts those of batches L1 settled as spent.
-	Requeue() (blocks, txs, spent int)
 }
 
 // link is the client side of compose.v1 the producer answers through.
 type link interface {
 	Submit(ctx context.Context, a *composepb.Answer) (*composepb.SubmitReply, error)
-	Acknowledge(ctx context.Context, n FrameNumber)
 	// Remember keeps a block the sequencer accepted, which a signed head may
 	// name next.
 	Remember(b *types.Block)
@@ -99,8 +93,6 @@ type Producer struct {
 	heads    *HeadWatch
 	logger   log.Logger
 
-	// acks holds the newest frame applied, for the acknowledging goroutine.
-	acks chan FrameNumber
 	// waiting are the frames taken while a ticket waited, oldest first.
 	waiting []Request
 	// life bounds the answers' round trips, which outlive their tickets.
@@ -112,24 +104,12 @@ type Producer struct {
 // requests and newest, answering through l, on the chain whose head heads
 // watches.
 func NewProducer(cfg ProducerConfig, l link, requests <-chan Request, newest *NewestTicket, heads *HeadWatch, logger log.Logger) *Producer {
-	return &Producer{cfg: cfg, link: l, requests: requests, newest: newest, heads: heads, logger: logger, acks: make(chan FrameNumber, 1)}
+	return &Producer{cfg: cfg, link: l, requests: requests, newest: newest, heads: heads, logger: logger}
 }
 
 // Run serves the requests until ctx ends.
 func (p *Producer) Run(ctx context.Context) {
 	p.life = ctx
-	var acking sync.WaitGroup
-	acking.Go(func() {
-		for {
-			select {
-			case n := <-p.acks:
-				p.link.Acknowledge(ctx, n)
-			case <-ctx.Done():
-				return
-			}
-		}
-	})
-	defer acking.Wait()
 	defer p.answers.Wait()
 	for {
 		// The client passes a frame on before it puts the ticket after it:
@@ -168,26 +148,14 @@ func (p *Producer) drain() {
 	}
 }
 
-// apply applies one request and acknowledges its frame.
+// apply applies one frame.
 func (p *Producer) apply(r Request) {
 	switch {
-	case r.Restarted != "":
-		blocks, txs, spent := p.cfg.Composer.Requeue()
-		p.logger.Warn("[eez] nothing the sequencer sends says what became of the transactions in flight, requeued uncharged", "event", "eez.composer.sequencer.restarted",
-			"reason", r.Restarted, "blocks", blocks, "txs", txs, "spent", spent)
-		return
 	case r.Outcome != nil:
 		p.cfg.Composer.Outcome(r.Outcome)
 	case r.Dispose != nil:
 		p.cfg.Composer.Dispose(r.Dispose)
 	}
-	// Of frames applied while an acknowledgement is in flight, only the
-	// newest goes: it covers those before it.
-	select {
-	case <-p.acks:
-	default:
-	}
-	p.acks <- r.Frame
 }
 
 // produce builds or composes in's block, unless a later ticket arrives
@@ -350,8 +318,6 @@ func (p *Producer) compose(ctx context.Context, in *ticketIn, ready <-chan time.
 	}
 	p.answer(in, a, func(reply *composepb.SubmitReply) {
 		if reply.GetAccepted() == nil {
-			// A refused answer gets no outcome.
-			p.cfg.Composer.Release(rich)
 			return
 		}
 		var b types.Block

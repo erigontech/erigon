@@ -82,7 +82,7 @@ func (r Resolution) String() string {
 	return "pending"
 }
 
-// Posted is a ledger entry handed out for recovery, disposal or audit.
+// Posted is a ledger entry handed out for recovery or disposal.
 type Posted[T any] struct {
 	// Height is the batch's terminal block.
 	Height uint64
@@ -100,29 +100,22 @@ type Posted[T any] struct {
 	// Excluded reports a failure owed to Txs as an exclusion: the bundle was
 	// sent and missed its target, not landing.
 	Excluded bool
-	// Landed reports a posting whose receipt showed it settling.
-	Landed bool
-	// Superseded reports a batch another posting settled: no posting of it
-	// is looked for at finality.
-	Superseded bool
-	// AuditAt, on a batch audited before L1 finalized the receipt of one of
-	// its triggers, is the L1 block whose finality its next audit awaits.
-	AuditAt uint64
 }
 
 type entry[T any] struct {
 	Posted[T]
 	resolution Resolution
-	// confirmed reports that derivation passed the height; it releases Txs
-	// once, whichever verdict came first.
+	// confirmed reports that derivation passed the height, or that its
+	// partial settlement was disposed of.
 	confirmed bool
 	// watch is the latest watch of the posting, Begin's or Repend's: only
 	// its verdict holds.
 	watch uint64
 }
 
-// Ledger tracks the posted batches of a rollup from their sending to L1
-// finality, keyed by terminal height. Every verdict names its posting: a
+// Ledger tracks the posted batches of a rollup from their sending to their
+// height's finality, until when an L1 reorg may take their posting back,
+// keyed by terminal height. Every verdict names its posting: a
 // height rebuilt while an old observer runs must not take the old verdict.
 type Ledger[T any] struct {
 	mu      sync.Mutex
@@ -152,7 +145,7 @@ func (l *Ledger[T]) heights(from, to uint64) []uint64 {
 func (l *Ledger[T]) Begin(p Posted[T]) uint64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	p.SlotSkipped, p.Excluded, p.Landed = false, false, false
+	p.SlotSkipped, p.Excluded = false, false
 	l.watches++
 	l.entries[p.Height] = &entry[T]{Posted: p, watch: l.watches}
 	return l.watches
@@ -172,7 +165,7 @@ func (l *Ledger[T]) Blocking(cursor uint64) (uint64, bool) {
 // ResolveBelowCursor applies derivation's cursor, which outranks any
 // verdict: a batch at or below it is Settled when L1 settled it, else
 // SettledPartial, as the cursor confirms the height and not which
-// transactions ran. It returns the Settled batches it confirms first.
+// transactions ran. It returns the Settled batches it confirms.
 func (l *Ledger[T]) ResolveBelowCursor(cursor uint64) []Posted[T] {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -246,15 +239,15 @@ func (l *Ledger[T]) Report(height uint64, post common.Hash, watch uint64, r Reso
 func (e *entry[T]) mark(r Resolution, slotSkipped bool) {
 	switch r {
 	case Settled:
-		e.resolution, e.Landed = Settled, true
+		e.resolution = Settled
 	case SettledPartial:
-		e.Landed = true
 		if e.resolution == Pending {
 			e.resolution = SettledPartial
 		}
 	case Failed, Dropped:
 		if e.resolution == Pending {
-			e.resolution, e.SlotSkipped, e.Excluded = Failed, slotSkipped, r == Dropped && !slotSkipped
+			e.resolution, e.SlotSkipped = Failed, slotSkipped
+			e.Excluded = r == Dropped && !e.SlotSkipped
 		}
 	}
 }
@@ -276,18 +269,16 @@ func (l *Ledger[T]) PartialToDispose(cursor uint64) (Posted[T], bool) {
 	return Posted[T]{}, false
 }
 
-// ClaimPartial settles post's partial batch, keeping spent, the
-// transactions that ran, and whether another posting settled it; false
-// when a reorg, a rebuild or a verdict settling it whole took it first. The
-// disposal dealt with its culprit: a later roll-out recovers spent alone.
-func (l *Ledger[T]) ClaimPartial(height uint64, post common.Hash, spent []T, superseded bool) bool {
+// ClaimPartial settles post's partial batch, whose disposal is the caller's;
+// false when a reorg, a rebuild or a verdict settling it whole took it first.
+func (l *Ledger[T]) ClaimPartial(height uint64, post common.Hash) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	e := l.find(height, post)
 	if e == nil || e.resolution != SettledPartial {
 		return false
 	}
-	e.Txs, e.resolution, e.confirmed, e.Superseded = spent, Settled, true, superseded
+	e.resolution, e.confirmed = Settled, true
 	return true
 }
 
@@ -325,7 +316,7 @@ func (l *Ledger[T]) Unsettle(height uint64, post common.Hash) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if e := l.find(height, post); e != nil && e.resolution == Settled && !e.confirmed {
-		e.resolution, e.Landed, e.SlotSkipped = Failed, false, true
+		e.resolution, e.SlotSkipped = Failed, true
 		return true
 	}
 	return false
@@ -338,7 +329,7 @@ func (l *Ledger[T]) Repend(height uint64, post common.Hash) (uint64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if e := l.find(height, post); e != nil && (e.resolution == Settled || e.resolution == SettledPartial) {
-		e.resolution, e.confirmed, e.Landed, e.Superseded = Pending, false, false, false
+		e.resolution, e.confirmed = Pending, false
 		l.watches++
 		e.watch = l.watches
 		return e.watch, true
@@ -367,44 +358,14 @@ func (l *Ledger[T]) ReinsertFailed(p Posted[T]) {
 	l.entries[p.Height] = &entry[T]{Posted: p, resolution: Failed}
 }
 
-// ReinsertFinalized puts back p, a batch TakeFinalized returned, for an
-// audit once L1 finalizes block p.AuditAt.
-func (l *Ledger[T]) ReinsertFinalized(p Posted[T]) {
+// DropFinalized removes the Settled batches at or below finalized that
+// derivation confirmed: no reorg takes their postings back.
+func (l *Ledger[T]) DropFinalized(finalized uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.entries[p.Height] = &entry[T]{Posted: p, resolution: Settled, confirmed: true}
-}
-
-// TakeRolledOut removes the Settled and SettledPartial batches above
-// cursor, which an L1 reorg moved back, and returns their transactions.
-// Pending and Failed batches keep their own paths.
-func (l *Ledger[T]) TakeRolledOut(cursor uint64) []T {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var txs []T
-	for _, h := range l.heights(cursor+1, ^uint64(0)) {
-		if e := l.entries[h]; e.resolution == Settled || e.resolution == SettledPartial {
-			delete(l.entries, h)
-			txs = append(txs, e.Txs...)
-		}
-	}
-	return txs
-}
-
-// TakeFinalized removes and returns the Settled batches at or below
-// finalized for an audit of the postings that landed. One derivation has
-// yet to confirm stays for the cursor to release its transactions: the
-// audit does not. One whose audit awaits an L1 block above l1Finalized
-// stays as well.
-func (l *Ledger[T]) TakeFinalized(finalized, l1Finalized uint64) []Posted[T] {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var out []Posted[T]
 	for _, h := range l.heights(0, finalized) {
-		if e := l.entries[h]; e.resolution == Settled && e.confirmed && e.AuditAt <= l1Finalized {
+		if e := l.entries[h]; e.resolution == Settled && e.confirmed {
 			delete(l.entries, h)
-			out = append(out, e.Posted)
 		}
 	}
-	return out
 }

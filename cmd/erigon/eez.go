@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -428,7 +429,7 @@ func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.
 		L2Config:       chainConfig,
 		Engine:         engine,
 	}, chain, witnesses, prover, poster, observer,
-		f.Settled, func() uint64 { return f.Status().Finalized }, func() uint64 { return f.Status().L1Finalized }, f.HeadTo, logger)
+		f.Settled, func() uint64 { return f.Status().Finalized }, f.HeadTo, logger)
 	s.Settlements(f.Deriver().Settling)
 	logger.Info("[eez] composer mode", "poster", poster.From(), "attesters", len(c.Attesters), "proofSystems", proofSystems,
 		"maxBlocks", composer.GridCap(c.MaxBlocks, k), "maxGas", c.MaxGas, "priorityFee", c.PriorityFee, "maxTxs", c.MaxTxs, "expectExternal", c.ExpectExternal)
@@ -544,12 +545,18 @@ func (s *composeServer) Stop() error {
 	return nil
 }
 
+// newHeldPool returns an empty pool of cross-chain transactions on chain.
+func newHeldPool(ctx context.Context, chain *deriver.ExecChain, logger log.Logger) *composer.HeldPool {
+	return composer.NewHeldPool(func(n uint64) (common.Hash, bool, error) { return chain.CanonicalHash(ctx, n) }, logger)
+}
+
 // newComposer returns the composer of the transactions pool holds on the
 // Sync blocks of the header inputs inputs gives, under the rollup's engine,
 // and the fronts of c taking them: the L1 front, whose transactions call
-// into the chain, and the L2 front, whose call L1. stop releases its L1 node
-// once nothing composes any more.
-func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.Engine, c eez.Fronts, inputs func(*types.Header) deriver.HeaderInputs, f *follower.Follower, l2chain *deriver.ExecChain, pool *composer.HeldPool, logger log.Logger) (comp *composer.Composer, fronts []front, stop func(), err error) {
+// into the chain, and the L2 front, whose call L1. It drops from pool what
+// settled for good after each value on l1Moved, sent once L1 has a new block;
+// stop ends that and releases its L1 node once nothing composes any more.
+func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.Engine, c eez.Fronts, inputs func(*types.Header) deriver.HeaderInputs, f *follower.Follower, l2chain *deriver.ExecChain, pool *composer.HeldPool, l1Moved <-chan struct{}, logger log.Logger) (comp *composer.Composer, fronts []front, stop func(), err error) {
 	l2 := chainConfig.L2.(*config.L2Config)
 	l1Config := l1.ChainConfig(l2.L1ChainID)
 	node, err := l1.DialRPC(ctx, c.L1, logger)
@@ -563,7 +570,7 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.En
 	}()
 	// A ticket's budget names the proof systems a window is priced for.
 	batcher := &composer.Batcher{RollupID: l2.RollupID, Signer: types.LatestSignerForChainID(chainConfig.ChainID)}
-	comp = composer.NewComposer(batcher, l2chain, func() uint64 { return f.Status().Finalized }, &composer.CrossChain{
+	comp = composer.NewComposer(batcher, l2chain, &composer.CrossChain{
 		Pool: pool, L1: node, L1Config: l1Config, Manager: l2.Registry,
 		L1Head: node.Head,
 		L1Hash: func(ctx context.Context, n uint64) (common.Hash, error) {
@@ -578,6 +585,7 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.En
 				return read(composer.PreState{Reader: r, Headers: headers, BlockHash: blockHash})
 			})
 		},
+		L2Nonce: l2chain.Nonce,
 		Header: func(parent *types.Header, headers rules.ChainHeaderReader) (*types.Header, error) {
 			return composer.SyncHeader(chainConfig, engine, headers, parent, inputs(parent))
 		},
@@ -610,7 +618,19 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.En
 			GasCap: gasCap(ctx, l2rpc, chainConfig),
 		}})
 	}
-	return comp, fronts, node.Close, nil
+	sctx, cancel := context.WithCancel(ctx)
+	var sweeping sync.WaitGroup
+	sweeping.Go(func() {
+		comp.SweepFinal(sctx, l1Moved, func() (uint64, uint64) {
+			st := f.Status()
+			return st.L1Finalized, st.Finalized
+		})
+	})
+	return comp, fronts, func() {
+		cancel()
+		sweeping.Wait()
+		node.Close()
+	}, nil
 }
 
 // gasCap returns the EIP-7825 transaction gas limit of the chain of config,
@@ -812,12 +832,17 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 	var seq *sequencer.Service
 	var signer *sequencer.HeadSigner
 	var fronts []front
+	l1Moved := make(chan struct{}, 1)
 	if cfg.Sequencer != nil || process != nil {
 		// Run hands heads only once started, after seq is set.
 		fc.OnHead = func(h l1.Header) {
 			// Boot is over: the fronts may hold transactions for the slots.
 			for _, f := range fronts {
 				f.Ready()
+			}
+			select {
+			case l1Moved <- struct{}{}:
+			default:
 			}
 			if seq != nil {
 				seq.Head(h)
@@ -856,7 +881,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 	}
 	f, err := follower.New(reader, chain, chainConfig, fc, logger)
 	if err == nil && process != nil {
-		fronts, stopComposer, err = buildProcess(ctx, process, chainConfig, engine, cfg.Composer, backend, chain, f, logger)
+		fronts, stopComposer, err = buildProcess(ctx, process, chainConfig, engine, cfg.Composer, backend, chain, f, l1Moved, logger)
 	}
 	if err != nil {
 		if process != nil {
@@ -914,15 +939,15 @@ func startFollower(ctx context.Context, n *node.ErigonNode, stop interface{ Clos
 				}
 			}
 			if composes(c) {
-				pool := composer.NewHeldPool()
+				pool := newHeldPool(ctx, chain, logger)
 				held = pool.Holds
 				cross = func(seq *sequencer.Sequencer) ([]front, error) {
-					cc, fronts, stop, err := newComposer(ctx, chainConfig, engine, c.Fronts, seq.Inputs, f, chain, pool, logger)
+					cc, fronts, stop, err := newComposer(ctx, chainConfig, engine, c.Fronts, seq.Inputs, f, chain, pool, l1Moved, logger)
 					if err != nil {
 						return nil, err
 					}
 					stopComposer = stop
-					s.ComposeWith(cc)
+					s.ComposeWith(compose.InProcess{RichComposer: cc})
 					s.Recover(seq.Substitute)
 					return fronts, nil
 				}

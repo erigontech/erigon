@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/composer"
+	"github.com/erigontech/erigon/eez/seqsig"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -115,6 +116,15 @@ type harness struct {
 	capError error
 }
 
+// noBlock is the canonical chain of a rollup without a block.
+func noBlock(uint64) (common.Hash, bool, error) { return common.Hash{}, false, nil }
+
+// held returns the transactions the pool holds, on a source whose nonces are
+// zero.
+func (h *harness) held() []*composer.Held {
+	return h.front.Pool.Drain(func(seqsig.BlockID) bool { return false }, func(common.Address, composer.Direction) (uint64, error) { return 0, nil }).Usable
+}
+
 func newFront(t *testing.T, direction composer.Direction) *harness {
 	t.Helper()
 	key, err := crypto.GenerateKey()
@@ -123,7 +133,7 @@ func newFront(t *testing.T, direction composer.Direction) *harness {
 	up := httptest.NewServer(h.up)
 	t.Cleanup(up.Close)
 	h.front = &Front{
-		Direction: direction, ChainID: chainID, Pool: composer.NewHeldPool(), Source: h.src, Upstream: up.URL,
+		Direction: direction, ChainID: chainID, Pool: composer.NewHeldPool(noBlock, log.New()), Source: h.src, Upstream: up.URL,
 		GasCap: func() (uint64, bool, error) { return h.cap, h.capped, h.capError },
 		Info:   json.RawMessage(`{"version":"test"}`), Logger: log.New(),
 	}
@@ -213,7 +223,7 @@ func TestFrontHolds(t *testing.T) {
 				var hash common.Hash
 				require.NoError(t, json.Unmarshal(a.Result, &hash))
 				require.Equal(t, crypto.Keccak256Hash(raw), hash)
-				held := h.front.Pool.PopN(math.MaxInt)
+				held := h.held()
 				require.Len(t, held, 1)
 				require.Equal(t, raw, held[0].Raw)
 				require.Equal(t, crypto.PubkeyToAddress(h.key.PublicKey), held[0].Sender)
@@ -244,7 +254,7 @@ func TestFrontHolds(t *testing.T) {
 		require.NotNil(t, a.Error)
 		require.Contains(t, a.Error.Message, "underpriced")
 		require.Nil(t, h.send(t, h.sign(t, legacy(0, 110, ptr(target)), chainID)).Error)
-		held := h.front.Pool.PopN(math.MaxInt)
+		held := h.held()
 		require.Len(t, held, 1)
 		require.Equal(t, uint256.NewInt(110), &held[0].MaxFee)
 		require.Equal(t, uint256.NewInt(110), &held[0].Tip)
@@ -366,8 +376,6 @@ func TestFrontFundsTheChain(t *testing.T) {
 	require.Equal(t, 1, h.front.Pool.Len())
 }
 
-// TestFrontReservations: a nonce drained for a batch is not taken again, and
-// the chain continues above it.
 // TestFrontBindsOnce: the source's chain id is read for the first
 // transaction held, not for the next.
 func TestFrontBindsOnce(t *testing.T) {
@@ -377,10 +385,13 @@ func TestFrontBindsOnce(t *testing.T) {
 	require.Equal(t, 1, h.src.ids)
 }
 
+// TestFrontReservations: the nonce of a transaction built into a Sync block
+// is not taken again while no other block stands at its height, and the chain
+// continues above it.
 func TestFrontReservations(t *testing.T) {
 	h := newFront(t, composer.Inbound)
 	require.Nil(t, h.send(t, h.sign(t, dynamic(0, 100_000, ptr(target)), chainID)).Error)
-	require.Len(t, h.front.Pool.PopN(math.MaxInt), 1)
+	h.front.Pool.RecordBlock(h.held(), seqsig.BlockID{Number: 8, Hash: common.Hash{8}})
 	a := h.send(t, h.sign(t, func() types.Transaction {
 		tx := dynamic(0, 100_000, ptr(target))
 		tx.FeeCap.SetUint64(200)

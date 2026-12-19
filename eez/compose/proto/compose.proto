@@ -22,9 +22,6 @@ service Compose {
   // The answer to a ticket. Every connected composer gets each ticket; the
   // sequencer takes the best block among the answers.
   rpc Submit(Answer) returns (SubmitReply);
-  // The composer has applied every outcome and dispose frame up to a
-  // sequence number.
-  rpc Acknowledge(Acknowledgement) returns (Unit);
   // The blocks under a head the composer cannot place on its chain.
   rpc Blocks(BlocksRequest) returns (BlocksReply);
 }
@@ -54,7 +51,7 @@ message SubscribeRequest {
   string name = 11;
   // 32 random bytes the composer process chose when it started; their
   // keccak256's first 16 bytes are its instance, which keys its session.
-  // Submit and Acknowledge carry it too. Neither side logs it.
+  // Submit carries it too. Neither side logs it.
   bytes secret = 12;
   // Optional: the feeCollector of the L2 genesis config, which neither the
   // genesis hash nor the chain spec digest covers. Empty when the config has
@@ -65,7 +62,10 @@ message SubscribeRequest {
 
 // The first frame is the welcome; every later one is a head, a ticket, an
 // outcome or a dispose frame. A ticket comes after the head of its parent and
-// after every outcome and dispose frame issued before it.
+// after every outcome and dispose frame issued before it. An outcome or
+// dispose frame is sent once, when it is issued, and is lost when it cannot
+// be sent then: it only charges held txs, and the composer reads everything
+// else from the chains.
 message Frame {
   optional uint64 rollup_id = 1;
   oneof kind {
@@ -77,11 +77,6 @@ message Frame {
     Outcome outcome = 5;
     Dispose dispose = 6;
   }
-  // Outcome and dispose frames only: the frame's place in the welcome's
-  // numbering, from 1. A frame is known by the welcome's instance and
-  // numbering with this number. Each is kept until acknowledged and sent
-  // again, in order, when the same process subscribes again.
-  optional uint64 seq = 7;
 }
 
 message Welcome {
@@ -90,15 +85,6 @@ message Welcome {
   bytes sequencer = 2;
   // 16 random bytes the sequencer process chose when it started.
   bytes instance = 3;
-  // The numbering of this process's outcome and dispose frames, one per
-  // session; each sequencer process counts its numberings from 1 again. A
-  // process whose session was dropped gets a new numbering, and the frames it
-  // had not acknowledged are lost. On a welcome with another instance or
-  // another numbering than the last, the composer drops the rich Sync block
-  // awaiting an outcome and re-queues, uncharged, every tx it holds in flight,
-  // that block's and those of the batches it built: no later frame says what
-  // became of them.
-  optional uint64 numbering = 4;
 }
 
 message Unit {}
@@ -277,41 +263,40 @@ enum Direction {
 }
 
 // What became of a Sync block with cross-chain effects that the sequencer
-// accepted. A refused answer gets none: its composer releases the block.
+// took and did not stage, as far as it charges the txs built into it. A
+// block that was staged, not taken or refused at Submit gets none, nor does
+// one whose postBatch could not be built or that missed the proof-start
+// cutoff: the composer reads from the chain whether it joined.
 message Outcome {
   optional uint64 ticket_id = 1;
   // The block the answer carried.
   BlockRef block = 2;
   oneof kind {
-    // Its postBatch is signed and staged: the postBatch's hash.
-    bytes staged = 3;
-    // No postBatch was built for it, or another block was taken: its txs
-    // re-queue uncharged.
-    Unit not_posted = 4;
     ProverFailed prover_failed = 5;
     Rejected rejected = 6;
     // The sequencer's reth refused the block when it imported it: each tx is
-    // charged an attempt and re-queues.
+    // charged an attempt.
     Unit block_refused = 7;
   }
 }
 
 // The prover could not finish its proof: it was unavailable, ran out of time
-// or aborted. Its txs re-queue.
+// or aborted.
 message ProverFailed {
   // Whether each tx is charged an attempt.
   optional bool charge_attempt = 1;
 }
 
 // The prover rejected it. With a culprit, the composer evicts that held tx's
-// nonce suffix and re-queues the rest uncharged for the next Sync slot;
-// without one, each tx is charged an attempt.
+// nonce suffix and charges the rest nothing; without one, each tx is charged
+// an attempt.
 message Rejected {
   // Optional: the held tx the rejection names.
   bytes culprit = 1;
 }
 
-// Recovery's decisions on the held txs of settled or failed batches.
+// Recovery's charges on the held txs of batches that failed on L1 or were
+// not included.
 message Dispose {
   repeated BatchDisposition dispositions = 1;
 }
@@ -319,14 +304,11 @@ message Dispose {
 message BatchDisposition {
   // The batch's postBatch hash.
   bytes batch_id = 1;
-  // Optional: the Sync block height the txs come back from; the composer
-  // refuses them there.
-  optional uint64 refuse_at = 2;
-  // Each tx's disposition, in batch order.
+  // The batch's Sync block, which the charges are about. The composer
+  // charges a held tx unless it is built into another block since.
+  BlockRef block = 5;
+  // Each charged tx, in batch order.
   repeated DisposedTx txs = 3;
-  // The ledger still holds the released txs, so the composer keeps their
-  // bodies.
-  optional bool keep_released = 4;
 }
 
 message DisposedTx {
@@ -336,30 +318,10 @@ message DisposedTx {
 
 enum TxDisposition {
   TX_DISPOSITION_UNSPECIFIED = 0;
-  // Its nonce is spent: free its reservation.
-  TX_DISPOSITION_RELEASE = 1;
-  // Back to the pool, no attempt counted.
-  TX_DISPOSITION_REQUEUE = 2;
-  // Back to the pool, one failed attempt counted.
+  // One failed attempt counted.
   TX_DISPOSITION_CHARGE = 3;
-  // The ledger no longer holds it: drop its body, leave the pool.
-  TX_DISPOSITION_FORGET = 4;
-  // Back to the pool, one exclusion counted: its bundle was accepted and
-  // missed its target.
+  // One exclusion counted: its bundle was accepted and missed its target.
   TX_DISPOSITION_EXCLUDE = 5;
-}
-
-message Acknowledgement {
-  // Every outcome and dispose frame up to and including this sequence number
-  // is applied.
-  optional uint64 through = 1;
-  // The sequencer process that sent the frames, as its welcome's instance
-  // named it.
-  bytes sequencer_instance = 2;
-  // The numbering the frames belong to, as the welcome named it.
-  optional uint64 numbering = 3;
-  // The composer process's secret, as in its SubscribeRequest.
-  bytes secret = 4;
 }
 
 enum SubmitRefusal {

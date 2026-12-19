@@ -34,7 +34,7 @@ import (
 
 // composition is a Sync block being composed: its draft, the L1 state its
 // held transactions run on, the posting's gas, and the held transactions
-// popped for it.
+// drained for it.
 type composition struct {
 	c     *Composer
 	ctx   context.Context
@@ -47,9 +47,12 @@ type composition struct {
 	// escrow is the rollup's ether outbound calls not yet composed can
 	// carry; nil until read.
 	escrow *uint256.Int
-	// rest are the popped transactions not yet tried; deferred, those that
-	// wait for the next slot.
-	rest, deferred []*Held
+	// usable are the transactions the drain found usable and not popped, in
+	// admission order; rest, those popped and not yet tried; deferred, those
+	// that wait for the next slot. None left here leaves the pool.
+	usable, rest, deferred []*Held
+	// counted are the transactions whose counts changed.
+	counted []*Held
 	// popped counts the transactions popped; unroomed, those deferred after
 	// a simulation or behind a trigger: they take from the drain as the
 	// others do. maxTxs bounds the drain.
@@ -65,11 +68,12 @@ func above(h *Held) func(root *Held) bool {
 	return func(root *Held) bool { return root.chainKey() == h.chainKey() && h.Nonce > root.Nonce }
 }
 
-// pop takes up to n held transactions from the pool, outbound first: a Sync
+// pop takes up to n of the usable transactions, outbound first: a Sync
 // block's outbound entries precede its inbound ones. It reports whether any
 // came.
 func (k *composition) pop(n int) bool {
-	k.rest = k.c.x.Pool.PopN(n)
+	n = min(max(n, 0), len(k.usable))
+	k.rest, k.usable = slices.Clone(k.usable[:n]), k.usable[n:]
 	slices.SortStableFunc(k.rest, func(a, b *Held) int { return cmp.Compare(outboundFirst(a), outboundFirst(b)) })
 	k.popped += len(k.rest)
 	return len(k.rest) > 0
@@ -82,8 +86,7 @@ func outboundFirst(h *Held) int {
 	return 1
 }
 
-// drain composes the popped transactions, popping more while the drain has
-// room.
+// drain composes the usable transactions while it has room.
 func (k *composition) drain() error {
 	for {
 		if len(k.rest) == 0 {
@@ -104,9 +107,9 @@ func (k *composition) drain() error {
 	}
 }
 
-// add composes h, or settles why it cannot: it leaves the pool, waits, or
-// is evicted with the rest of its nonce chain. An error stops the
-// composition with h untried.
+// add composes h, or settles why it cannot: it waits, held, or is evicted
+// with the rest of its nonce chain. An error stops the composition with h
+// untried.
 func (k *composition) add(h *Held) error {
 	c := k.c
 	switch {
@@ -130,14 +133,13 @@ func (k *composition) add(h *Held) error {
 	}
 	switch {
 	case h.Nonce < onChain:
-		c.logger.Warn("[eez] held transaction dropped: its nonce is spent", "event", "eez.composer.cc_compose.stale_nonce_evicted",
-			"hash", h.Hash, "sender", h.Sender, "direction", h.Direction, "nonce", h.Nonce, "onChain", onChain)
-		c.x.Pool.Drop([]*Held{h})
+		// One composed ahead of it spent its nonce: the next drain reads whether
+		// that stood.
 		return nil
 	case h.Nonce > onChain:
 		// Admitted on a pending nonce: a predecessor sent elsewhere has yet
 		// to land.
-		if h.Deferred++; h.Deferred >= maxDeferrals {
+		if k.wait(h) {
 			k.evict(h, Poison(fmt.Errorf("nonce %d still ahead of the sender's %d", h.Nonce, onChain)))
 			return nil
 		}
@@ -162,7 +164,10 @@ func (k *composition) add(h *Held) error {
 	}
 	switch {
 	case err == nil:
-		h.Deferred = 0
+		if h.Deferred != 0 {
+			h.Deferred = 0
+			k.counted = append(k.counted, h)
+		}
 		k.fx.held = append(k.fx.held, h)
 		k.fx.txs = k.draft.Txs()
 		return nil
@@ -177,10 +182,11 @@ func (k *composition) add(h *Held) error {
 		k.evict(h, err)
 		return nil
 	case errors.Is(err, ErrFunding):
-		if len(charge(c.x.Pool, c.logger, []*Held{h})) == 0 {
-			k.drop(h)
+		if h.Attempts++; h.Attempts >= maxAttempts {
+			k.evict(h, err)
 			return nil
 		}
+		k.counted = append(k.counted, h)
 		c.logger.Info("[eez] held transaction waits: the manager cannot pay its value", "event", "eez.composer.cc_compose.funding_retry",
 			"hash", h.Hash, "sender", h.Sender, "nonce", h.Nonce, "attempts", h.Attempts, "err", err)
 		k.deferred = append(k.deferred, h)
@@ -203,25 +209,28 @@ func (k *composition) room(h *Held, cost l1Cost) error {
 	case len(k.fx.held) > 0:
 		return errOverBudget
 	}
-	if h.Deferred++; h.Deferred >= maxDeferrals {
+	if k.wait(h) {
 		return Poison(fmt.Errorf("no window left room in %d compositions: %w", maxDeferrals, errOverBudget))
 	}
 	return errNoRoom
 }
 
-// evict evicts h with the rest of its nonce chain, err why.
-func (k *composition) evict(h *Held, err error) {
-	k.c.logger.Warn("[eez] held transaction evicted: it cannot compose", "event", "eez.composer.cc_compose.poison_eviction_completed",
-		"hash", h.Hash, "sender", h.Sender, "direction", h.Direction, "nonce", h.Nonce, "err", err)
-	k.c.x.Pool.Evict(h.Sender, h.Direction, h.Nonce)
-	k.drop(h)
+// wait counts a composition h waits out, and reports whether it was the last
+// it may.
+func (k *composition) wait(h *Held) bool {
+	h.Deferred++
+	k.counted = append(k.counted, h)
+	return h.Deferred >= maxDeferrals
 }
 
-// drop forgets those popped above h, evicted, in its chain: Evict ended
-// their reservations, and one the front admits after it is a new chain.
-func (k *composition) drop(h *Held) {
+// evict evicts h with the rest of its nonce chain, err why. None of that
+// chain composes in this slot, whether or not the pool let go of it.
+func (k *composition) evict(h *Held, err error) {
+	evicted := k.c.x.Pool.Evict(h.Hash, nil)
+	k.c.logger.Warn("[eez] held transaction cannot compose, evicted with the later nonces of its chain", "event", "eez.composer.cc_compose.poison_eviction_completed",
+		"hash", h.Hash, "sender", h.Sender, "direction", h.Direction, "nonce", h.Nonce, "evicted", len(evicted), "err", err)
 	behind := func(t *Held) bool { return above(t)(h) }
-	k.rest, k.deferred = slices.DeleteFunc(k.rest, behind), slices.DeleteFunc(k.deferred, behind)
+	k.usable, k.rest, k.deferred = slices.DeleteFunc(k.usable, behind), slices.DeleteFunc(k.rest, behind), slices.DeleteFunc(k.deferred, behind)
 }
 
 // inbound delivers the calls tx, h's L1 transaction, makes into the rollup.

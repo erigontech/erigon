@@ -43,8 +43,8 @@ const (
 	NewlyJoinedTickets = 32
 	// ticketQueue bounds the tickets queued for one subscriber's writer.
 	ticketQueue = 4
-	// refusedRemembered bounds the refused composer processes remembered.
-	refusedRemembered = 64
+	// frameQueue bounds the outcome and dispose frames queued for it.
+	frameQueue = 16
 	// maxNameChars bounds a composer's name in the logs.
 	maxNameChars = 64
 )
@@ -101,6 +101,8 @@ type pace struct {
 type subscription struct {
 	id      uint64
 	tickets chan ticketOut
+	// frames are the outcome and dispose frames to write once, in order.
+	frames chan *composepb.Frame
 	// end takes the reason the subscription ends for, once.
 	end chan string
 }
@@ -116,12 +118,14 @@ func (s *subscription) close(reason string) {
 // session is one composer process the sequencer serves, known by its
 // instance.
 type session struct {
+	// id is unique within the sequencer process: a composer process whose
+	// session was dropped comes back under another.
+	id       uint64
 	instance Instance
 	// name is for the logs.
 	name string
 	// sub is the latest subscription, while it is open.
-	sub    *subscription
-	outbox outbox
+	sub *subscription
 	// strikeUntil is the last ticket for which a strike ranks its blocks
 	// last.
 	strikeUntil uint64
@@ -147,6 +151,20 @@ func (s *session) queue(out ticketOut) string {
 	}
 }
 
+// queueFrame queues f for the session's writer, which sends it once, and says
+// why when it cannot.
+func (s *session) queueFrame(f *composepb.Frame) string {
+	if s.sub == nil {
+		return "the composer is disconnected"
+	}
+	select {
+	case s.sub.frames <- f:
+		return ""
+	default:
+		return "the composer's frame queue is full"
+	}
+}
+
 // end ends its subscription, if one is open, with reason.
 func (s *session) end(reason string) {
 	if s.sub != nil {
@@ -158,22 +176,20 @@ func (s *session) end(reason string) {
 // sessions are the composer processes served, oldest first, at most
 // MaxComposers. The caller serializes access.
 type sessions struct {
-	table []*session
-	// refused are the latest refusedRemembered composer processes that left
-	// MaxUnacknowledged frames unacknowledged.
-	refused          []Instance
+	table            []*session
 	nextSubscription uint64
-	// lastNumbering is the numbering of the last session's frames.
-	lastNumbering uint64
+	// lastSession is the id of the last session created.
+	lastSession uint64
 }
 
 // joined is a subscription subscribe took.
 type joined struct {
-	id                     uint64
-	name                   string
-	numbering, firstTicket uint64
-	tickets                <-chan ticketOut
-	ended                  <-chan string
+	id                   uint64
+	name                 string
+	session, firstTicket uint64
+	tickets              <-chan ticketOut
+	frames               <-chan *composepb.Frame
+	ended                <-chan string
 	// fresh: the process got a new session.
 	fresh bool
 	// replaced is its older subscription, which this one ends; evicted the
@@ -183,17 +199,11 @@ type joined struct {
 }
 
 // subscribe serves composer process instance, named name, on a new
-// subscription in its own session, which keeps its frames, numbering and
-// first ticket, or in a new one whose first ticket is nextTicket, taking the
-// place of the oldest disconnected one when the table is full. It fails
-// FAILED_PRECONDITION for a process that left too many frames
-// unacknowledged, RESOURCE_EXHAUSTED while MaxComposers sessions are
-// connected.
+// subscription in its own session, which keeps its id and first ticket, or in
+// a new one whose first ticket is nextTicket, taking the place of the oldest
+// disconnected one when the table is full. It fails RESOURCE_EXHAUSTED while
+// MaxComposers sessions are connected.
 func (s *sessions) subscribe(instance Instance, name string, nextTicket uint64) (joined, error) {
-	if slices.Contains(s.refused, instance) {
-		return joined{}, status.Errorf(codes.FailedPrecondition,
-			"composer process %s left %d outcome and dispose frames unacknowledged and missed the ones after; restart it", instance, MaxUnacknowledged)
-	}
 	existing := s.get(instance)
 	var evicted *session
 	if existing == nil && len(s.table) >= MaxComposers {
@@ -204,18 +214,18 @@ func (s *sessions) subscribe(instance Instance, name string, nextTicket uint64) 
 		evicted = s.table[i]
 		s.table = slices.Delete(s.table, i, i+1)
 	}
-	sub := &subscription{id: s.nextSubscription, tickets: make(chan ticketOut, ticketQueue), end: make(chan string, 1)}
+	sub := &subscription{id: s.nextSubscription, tickets: make(chan ticketOut, ticketQueue), frames: make(chan *composepb.Frame, frameQueue), end: make(chan string, 1)}
 	s.nextSubscription++
-	j := joined{id: sub.id, tickets: sub.tickets, ended: sub.end, fresh: existing == nil, evicted: evicted}
+	j := joined{id: sub.id, tickets: sub.tickets, frames: sub.frames, ended: sub.end, fresh: existing == nil, evicted: evicted}
 	if existing != nil {
 		existing.name = logName(name, instance)
 		j.replaced, existing.sub = existing.sub, sub
 	} else {
-		s.lastNumbering++
-		existing = &session{instance: instance, name: logName(name, instance), sub: sub, outbox: outbox{numbering: s.lastNumbering}, firstTicket: nextTicket}
+		s.lastSession++
+		existing = &session{id: s.lastSession, instance: instance, name: logName(name, instance), sub: sub, firstTicket: nextTicket}
 		s.table = append(s.table, existing)
 	}
-	j.name, j.numbering, j.firstTicket = existing.name, existing.outbox.numbering, existing.firstTicket
+	j.name, j.session, j.firstTicket = existing.name, existing.id, existing.firstTicket
 	return j, nil
 }
 
@@ -224,6 +234,15 @@ func (s *sessions) get(instance Instance) *session {
 		if t.instance == instance {
 			return t
 		}
+	}
+	return nil
+}
+
+// in returns the session id of instance, nil once it is gone, also when the
+// process came back in a new session.
+func (s *sessions) in(instance Instance, id uint64) *session {
+	if t := s.get(instance); t != nil && t.id == id {
+		return t
 	}
 	return nil
 }
@@ -243,26 +262,6 @@ func (s *sessions) unsubscribe(id uint64) {
 	if t := s.current(id); t != nil {
 		t.sub = nil
 	}
-}
-
-// remove drops the session of instance, with its frames.
-func (s *sessions) remove(instance Instance) *session {
-	i := slices.IndexFunc(s.table, func(t *session) bool { return t.instance == instance })
-	if i < 0 {
-		return nil
-	}
-	t := s.table[i]
-	s.table = slices.Delete(s.table, i, i+1)
-	return t
-}
-
-// refuse drops the session of instance and refuses that process from now on.
-func (s *sessions) refuse(instance Instance) *session {
-	if len(s.refused) >= refusedRemembered {
-		s.refused = s.refused[1:]
-	}
-	s.refused = append(s.refused, instance)
-	return s.remove(instance)
 }
 
 // connected returns the connected sessions, oldest first.

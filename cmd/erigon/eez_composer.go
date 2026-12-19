@@ -26,7 +26,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez"
 	"github.com/erigontech/erigon/eez/compose"
-	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/follower"
@@ -62,14 +61,14 @@ func dialSequencer(ctx context.Context, chainConfig *chain.Config, chain *derive
 // buildProcess has p build its blocks on f from the pool of backend and
 // compose their effects under engine, and returns the fronts of c taking the
 // cross-chain transactions, and the release of the composer's L1 node.
-func buildProcess(ctx context.Context, p *compose.Process, chainConfig *chain.Config, engine rules.Engine, c *eez.ComposerProcessConfig, backend *eth.Ethereum, chain *deriver.ExecChain, f *follower.Follower, logger log.Logger) ([]front, func(), error) {
+func buildProcess(ctx context.Context, p *compose.Process, chainConfig *chain.Config, engine rules.Engine, c *eez.ComposerProcessConfig, backend *eth.Ethereum, chain *deriver.ExecChain, f *follower.Follower, l1Moved <-chan struct{}, logger log.Logger) ([]front, func(), error) {
 	pool := backend.TxPool()
 	if pool == nil {
 		return nil, nil, errors.New("the composer process needs the txpool")
 	}
 	l2 := chainConfig.L2.(*config.L2Config)
 	budget := processBudget(l2, c)
-	held := composer.NewHeldPool()
+	held := newHeldPool(ctx, chain, logger)
 	proposer, err := sequencer.NewProposer(chainConfig, sequencer.ProposerConfig{FeeRecipient: c.FeeRecipient, DABudget: budget, Held: held.Holds, Refused: chain.Refusals().Refuses}, f, pool, logger)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", eez.ErrConfig, err)
@@ -78,7 +77,7 @@ func buildProcess(ctx context.Context, p *compose.Process, chainConfig *chain.Co
 	// transactions it reloads too.
 	pool.SetMaxTxnSize(sequencer.MaxTxnSize(budget))
 	refuseInPool(pool, held.Holds, chain.Refusals())
-	comp, fronts, closeL1, err := newComposer(ctx, chainConfig, engine, c.Fronts, proposer.Inputs, f, chain, held, logger)
+	comp, fronts, closeL1, err := newComposer(ctx, chainConfig, engine, c.Fronts, proposer.Inputs, f, chain, held, l1Moved, logger)
 	if err != nil {
 		return nil, nil, err
 	}

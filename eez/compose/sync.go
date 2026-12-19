@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/eez/compose/composepb"
+	"github.com/erigontech/erigon/eez/seqsig"
 	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -44,20 +45,17 @@ type syncAnswers struct {
 	deadline time.Time
 	// judged is the fault of each block the settlement turned down, by its
 	// hash, and of each answer the provers rejected, by its digest.
-	judged map[common.Hash]string
+	judged map[common.Hash]SyncOutcome
 	held   received
 	rest   []received
 }
 
 // batchBuilder is the composer process that built a staged batch.
 type batchBuilder struct {
-	composer  Instance
-	numbering uint64
-	name      string
-	ticket    uint64
-	block     *composepb.BlockRef
-	// struck: a disposition of the batch struck it.
-	struck bool
+	composer Instance
+	session  uint64
+	name     string
+	number   uint64
 }
 
 // Ticket asks every connected composer for the rich Sync block of t, within
@@ -100,7 +98,7 @@ func (r *Remote) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Ans
 	s := r.sort(issued.GetId(), r.gather(o))
 	if len(s.blocks) > 0 {
 		r.mu.Lock()
-		r.syncAnswers = &syncAnswers{ticket: issued, deadline: deadline, judged: map[common.Hash]string{}, held: s.blocks[0], rest: s.blocks[1:]}
+		r.syncAnswers = &syncAnswers{ticket: issued, deadline: deadline, judged: map[common.Hash]SyncOutcome{}, held: s.blocks[0], rest: s.blocks[1:]}
 		r.mu.Unlock()
 		r.logger.Info("[eez] composer's rich Sync block held", "event", "eez.sequencer.ticket.answered", "ticket", issued.GetId(), "kind", "sync",
 			"composer", s.blocks[0].name, "number", s.blocks[0].answer.block.NumberU64(), "hash", s.blocks[0].answer.block.Hash(),
@@ -131,44 +129,40 @@ func (r *Remote) unavailable(t *composepb.Ticket, reason string) {
 		"parent", t.GetParent().GetNumber(), "timestamp", t.GetTimestamp(), "reason", reason)
 }
 
-// Outcome sends o, what became of the held rich Sync block, to its composer.
-// Staged records it as the batch's builder; it, NotPosted, or the provers'
-// failure ends the slot, the other answers released. NotPosted strikes the
-// composer: were it not the block's fault, every block would fail alike and
-// the strike only ranks its composer's blocks last for a while. A refused
-// block or a rejection strikes its composer, and the next answer, unless
-// judged alike, takes its place before the ticket's deadline: a rejection
-// turns down an identical answer, a refused block every answer carrying it.
-func (r *Remote) Outcome(o *composepb.Outcome) *composepb.RichSyncBlock {
+// Outcome takes what became of the held rich Sync block. Staged records its
+// composer as the batch's builder; it, NotPosted or the provers' failure ends
+// the slot. NotPosted strikes the composer: were it not the block's fault,
+// every block would fail alike and the strike only ranks its composer's
+// blocks last for a while. A refused block or a rejection strikes it too, and
+// the next answer, unless judged alike, takes its place before the ticket's
+// deadline: a rejection turns down an identical answer, a refused block every
+// answer carrying it. Only what charges transactions is sent.
+func (r *Remote) Outcome(o SyncOutcome) *composepb.RichSyncBlock {
 	r.mu.Lock()
 	a := r.syncAnswers
 	r.syncAnswers = nil
+	if a != nil && o.Kind == Staged {
+		held := &a.held
+		r.batchBuilders[o.Batch] = &batchBuilder{composer: held.composer, session: held.session, name: held.name, number: held.answer.block.NumberU64()}
+	}
 	r.mu.Unlock()
 	if a == nil {
-		r.logger.Error("[eez] no rich Sync block awaits this outcome", "event", "eez.sequencer.rich_block.missing", "outcome", fmt.Sprintf("%T", o.GetKind()))
+		r.logger.Error("[eez] no rich Sync block awaits this outcome", "event", "eez.sequencer.rich_block.missing", "outcome", o.Kind)
 		return nil
 	}
-	held := &a.held
-	switch k := o.GetKind().(type) {
-	case *composepb.Outcome_Staged:
-		r.mu.Lock()
-		r.batchBuilders[common.BytesToHash(k.Staged)] = &batchBuilder{composer: held.composer, numbering: held.numbering, name: held.name, ticket: a.ticket.GetId(), block: blockRefOf(held.answer.block)}
-		r.mu.Unlock()
-		r.sendOutcome(a.ticket, held, o)
-	case *composepb.Outcome_NotPosted:
+	switch held := &a.held; o.Kind {
+	case NotPosted:
 		r.judge(a.ticket, held, o, "the settlement could not post its batch")
-	case *composepb.Outcome_ProverFailed:
+	case ProverFailed:
 		r.sendOutcome(a.ticket, held, o)
-	case *composepb.Outcome_BlockRefused, *composepb.Outcome_Rejected:
+	case BlockRefused:
 		r.judge(a.ticket, held, o, "the settlement could not stage it")
-		judgedAs := held.answer.block.Hash()
-		if _, rejected := k.(*composepb.Outcome_Rejected); rejected {
-			judgedAs = held.answer.digest
-		}
-		a.judged[judgedAs] = verdict(o)
+		a.judged[held.answer.block.Hash()] = o
 		return r.next(a)
-	default:
-		r.sendOutcome(a.ticket, held, o)
+	case Rejected:
+		r.judge(a.ticket, held, o, "the settlement could not stage it")
+		a.judged[held.answer.digest] = o
+		return r.next(a)
 	}
 	r.release(a.ticket, a.rest, a.judged)
 	return nil
@@ -185,8 +179,7 @@ func (r *Remote) next(a *syncAnswers) *composepb.RichSyncBlock {
 			r.release(a.ticket, a.rest[i:], a.judged)
 			return nil
 		}
-		if fault, ok := judgedOf(a.judged, n); ok {
-			r.judge(a.ticket, n, faultOutcome(fault), "it carries a block or answer already turned down")
+		if r.judgedAlike(a.ticket, n, a.judged) {
 			continue
 		}
 		r.mu.Lock()
@@ -197,35 +190,21 @@ func (r *Remote) next(a *syncAnswers) *composepb.RichSyncBlock {
 	return nil
 }
 
-// verdict names the fault o states.
-func verdict(o *composepb.Outcome) string {
-	if o.GetRejected() != nil {
-		return "rejected"
+// judgedAlike judges n, an answer to ticket, as judged has its block or an
+// identical answer; false when it has neither.
+func (r *Remote) judgedAlike(ticket *composepb.Ticket, n *received, judged map[common.Hash]SyncOutcome) bool {
+	o, ok := judged[n.answer.block.Hash()]
+	if !ok {
+		o, ok = judged[n.answer.digest]
 	}
-	return "block_refused"
-}
-
-// faultOutcome is the outcome of a fault verdict names.
-func faultOutcome(v string) *composepb.Outcome {
-	if v == "rejected" {
-		return &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{}}}
+	if ok {
+		r.judge(ticket, n, o, "it carries a block or answer already turned down")
 	}
-	return &composepb.Outcome{Kind: &composepb.Outcome_BlockRefused{BlockRefused: &composepb.Unit{}}}
-}
-
-// judgedOf returns the fault judged of n's block, or of an identical answer.
-func judgedOf(judged map[common.Hash]string, n *received) (string, bool) {
-	if v, ok := judged[n.answer.block.Hash()]; ok {
-		return v, true
-	}
-	v, ok := judged[n.answer.digest]
-	return v, ok
+	return ok
 }
 
 // releaseUnanswered releases the rich Sync answers the settlement left
-// undecided: the held block's composer hears NotPosted, as every other does.
-// Done before the next Sync ticket, so each composer hears it while it still
-// holds the block.
+// undecided.
 func (r *Remote) releaseUnanswered() {
 	r.mu.Lock()
 	a := r.syncAnswers
@@ -236,103 +215,67 @@ func (r *Remote) releaseUnanswered() {
 	}
 	r.logger.Warn("[eez] rich Sync block got no outcome before the next Sync ticket; released", "event", "eez.sequencer.rich_block.unanswered",
 		"ticket", a.ticket.GetId(), "number", a.held.answer.block.NumberU64(), "composer", a.held.name)
-	r.release(a.ticket, append([]received{a.held}, a.rest...), a.judged)
+	r.release(a.ticket, a.rest, a.judged)
 }
 
-// release tells the composer of each of answers to ticket that its block was
-// not taken, NotPosted, or the fault judged of it, with a strike.
-func (r *Remote) release(ticket *composepb.Ticket, answers []received, judged map[common.Hash]string) {
+// release leaves answers to ticket untaken. One judged alike gets its fault;
+// the composer of another reads from the chain that its block did not join.
+func (r *Remote) release(ticket *composepb.Ticket, answers []received, judged map[common.Hash]SyncOutcome) {
 	for i := range answers {
 		n := &answers[i]
-		if fault, ok := judgedOf(judged, n); ok {
-			r.judge(ticket, n, faultOutcome(fault), "it carries a block or answer already turned down")
+		if r.judgedAlike(ticket, n, judged) {
 			continue
 		}
-		r.logger.Debug("[eez] composer's rich Sync block not chosen; it requeues its transactions", "event", "eez.sequencer.composer.not_chosen",
+		r.logger.Debug("[eez] composer's rich Sync block not chosen", "event", "eez.sequencer.composer.not_chosen",
 			"composer", n.composer, "name", n.name, "ticket", ticket.GetId(), "number", n.answer.block.NumberU64())
-		r.sendOutcome(ticket, n, &composepb.Outcome{Kind: &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}}})
 	}
 }
 
 // judge strikes the composer of n, its answer to ticket, and sends it o.
-func (r *Remote) judge(ticket *composepb.Ticket, n *received, o *composepb.Outcome, reason string) {
+func (r *Remote) judge(ticket *composepb.Ticket, n *received, o SyncOutcome, reason string) {
 	r.sendOutcome(ticket, n, o)
-	r.strike(ticket.GetId(), n.composer, n.name, n.answer.block, fmt.Sprintf("%T", o.GetKind()), reason)
+	r.strike(ticket.GetId(), n.composer, n.name, n.answer.block, o.Kind.String(), reason)
 }
 
-// sendOutcome sends the composer of n, in the session it answered in, o:
-// what became of its block answering ticket.
-func (r *Remote) sendOutcome(ticket *composepb.Ticket, n *received, o *composepb.Outcome) {
-	id := ticket.GetId()
-	out := &composepb.Outcome{TicketId: &id, Block: blockRefOf(n.answer.block), Kind: o.GetKind()}
-	r.pushFrame(n.composer, n.numbering, &composepb.Frame{Kind: &composepb.Frame_Outcome{Outcome: out}})
+// sendOutcome sends the composer of n, in the session it answered in, o, if
+// it charges the transactions of its block answering ticket.
+func (r *Remote) sendOutcome(ticket *composepb.Ticket, n *received, o SyncOutcome) {
+	b := n.answer.block
+	o.Block = seqsig.BlockID{Number: b.NumberU64(), Hash: b.Hash()}
+	if f := o.Frame(ticket.GetId()); f != nil {
+		r.sendFrame(n.composer, n.session, &composepb.Frame{Kind: &composepb.Frame_Outcome{Outcome: f}})
+	}
 }
 
-func blockRefOf(b *types.Block) *composepb.BlockRef {
-	n, hash := b.NumberU64(), b.Hash()
-	return &composepb.BlockRef{Number: &n, Hash: hash[:]}
-}
-
-// Dispose sends each disposition naming a transaction to the composer that
-// built its batch, in the session it answered in; the builder is forgotten
-// with the batch's last disposition. One that charges or excludes a
-// transaction says the batch failed on L1 or was not included: it strikes
-// the builder, once a batch.
+// Dispose sends each disposition that charges a transaction to the composer
+// that built its batch, in the session it answered in, and strikes that
+// composer; either way the builder is forgotten.
 func (r *Remote) Dispose(d *composepb.Dispose) {
-	type frame struct {
-		composer  Instance
-		numbering uint64
-		disposed  []*composepb.BatchDisposition
-	}
-	var frames []*frame
-	var unknown []common.Hash
-	type strike struct {
-		b      batchBuilder
-		reason string
-	}
-	var struck []strike
-	r.mu.Lock()
 	for _, b := range d.GetDispositions() {
 		id := common.BytesToHash(b.GetBatchId())
+		reason, failed := failureOnL1(b)
+		r.mu.Lock()
 		builder := r.batchBuilders[id]
-		if builder == nil {
-			if len(b.GetTxs()) > 0 {
-				unknown = append(unknown, id)
-			}
+		delete(r.batchBuilders, id)
+		ticket, struck := r.lastTicket, false
+		if builder != nil && failed && r.sessions.in(builder.composer, builder.session) != nil {
+			r.sessions.strike(builder.composer, ticket)
+			struck = true
+		}
+		r.mu.Unlock()
+		switch {
+		case !failed:
 			continue
-		}
-		if reason, failed := failureOnL1(b); failed && !builder.struck {
-			builder.struck = true
-			if s := r.sessions.get(builder.composer); s != nil && s.outbox.numbering == builder.numbering {
-				r.sessions.strike(builder.composer, r.lastTicket)
-				struck = append(struck, strike{*builder, reason})
-			}
-		}
-		if !b.GetKeepReleased() {
-			delete(r.batchBuilders, id)
-		}
-		if len(b.GetTxs()) == 0 {
+		case builder == nil:
+			r.logger.Warn("[eez] charges dropped: no composer is recorded as their batch's builder", "event", "eez.sequencer.composer.dispose_dropped",
+				"batch", id)
 			continue
+		case struck:
+			r.logger.Warn("[eez] composer's batch failed on L1; its blocks rank last", "event", "eez.sequencer.composer.strike",
+				"composer", builder.composer, "name", builder.name, "ticket", ticket, "number", builder.number, "outcome", "failed_on_l1",
+				"strikeTickets", StrikeTickets, "reason", reason)
 		}
-		i := slices.IndexFunc(frames, func(f *frame) bool { return f.composer == builder.composer && f.numbering == builder.numbering })
-		if i < 0 {
-			frames, i = append(frames, &frame{composer: builder.composer, numbering: builder.numbering}), len(frames)
-		}
-		frames[i].disposed = append(frames[i].disposed, b)
-	}
-	ticket := r.lastTicket
-	r.mu.Unlock()
-	for _, s := range struck {
-		r.logger.Warn("[eez] composer's batch failed on L1; its blocks rank last", "event", "eez.sequencer.composer.strike",
-			"composer", s.b.composer, "name", s.b.name, "ticket", ticket, "number", s.b.block.GetNumber(), "outcome", "failed_on_l1",
-			"strikeTickets", StrikeTickets, "reason", s.reason)
-	}
-	if len(unknown) > 0 {
-		r.logger.Warn("[eez] dispositions dropped: no composer is recorded as their batches' builder", "event", "eez.sequencer.composer.dispose_dropped",
-			"batches", unknown)
-	}
-	for _, f := range frames {
-		r.pushFrame(f.composer, f.numbering, &composepb.Frame{Kind: &composepb.Frame_Dispose{Dispose: &composepb.Dispose{Dispositions: f.disposed}}})
+		r.sendFrame(builder.composer, builder.session, &composepb.Frame{Kind: &composepb.Frame_Dispose{Dispose: &composepb.Dispose{Dispositions: []*composepb.BatchDisposition{b}}}})
 	}
 }
 

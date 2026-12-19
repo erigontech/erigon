@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove"
+	"github.com/erigontech/erigon/eez/seqsig"
 	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/eez/systemtx"
 	"github.com/erigontech/erigon/execution/chain"
@@ -77,41 +78,30 @@ type CrossChain struct {
 	L2Config *chain.Config
 	Engine   rules.Engine
 	Sync     protocol.SyncTxContext
+	// L2Nonce returns the rollup's nonce of addr after canonical block n.
+	L2Nonce func(ctx context.Context, n uint64, addr common.Address) (uint64, error)
 	// Escrow returns the rollup's ether held by the manager at an L1 block,
 	// what its outbound calls can carry.
 	Escrow func(ctx context.Context, block common.Hash) (*uint256.Int, error)
 }
 
 // Composer composes the cross-chain effects of held transactions into rich
-// Sync blocks on a settlement's tickets, and applies its outcomes and
-// dispositions to the held pool.
+// Sync blocks on a sequencer's tickets, and charges the held pool for what
+// the sequencer says became of them.
 type Composer struct {
 	batcher *Batcher
 	chain   Chain
-	// finalized is derivation's last final block.
-	finalized func() uint64
-	x         *CrossChain
-	local     *Local
-	logger    log.Logger
+	x       *CrossChain
+	logger  log.Logger
 }
 
-var _ compose.Composer = (*Composer)(nil)
+var _ compose.RichComposer = (*Composer)(nil)
 
 // NewComposer returns the composer of x's held transactions on chain;
 // batcher prices the postings of the windows it composes for.
-func NewComposer(batcher *Batcher, chain Chain, finalized func() uint64, x *CrossChain, logger log.Logger) *Composer {
-	return &Composer{batcher: batcher, chain: chain, finalized: finalized, x: x, local: NewLocal(x.Pool, logger), logger: logger}
+func NewComposer(batcher *Batcher, chain Chain, x *CrossChain, logger log.Logger) *Composer {
+	return &Composer{batcher: batcher, chain: chain, x: x, logger: logger}
 }
-
-// Outcome applies o to the held transactions of the block it names; no
-// other block takes its place.
-func (c *Composer) Outcome(o *composepb.Outcome) *composepb.RichSyncBlock {
-	c.local.Outcome(o)
-	return nil
-}
-
-// Dispose applies d to the held transactions of staged batches.
-func (c *Composer) Dispose(d *composepb.Dispose) { c.local.Dispose(d) }
 
 // effects is a Sync block's composition: the held transactions it settles,
 // their deliveries and its transactions.
@@ -133,51 +123,67 @@ type effects struct {
 	projected, targetGas uint64
 }
 
-// compose simulates held transactions on L1 state at block target-1, in the
-// context of block target at ts, and composes their effects into a draft of
-// the Sync block on parent, outbound before inbound, while the block and the
-// gas of the posting settling the window from cursor hold them. A poison
-// transaction, or one an empty block or a posting of the Sync block alone
-// cannot hold, is evicted with the rest of its nonce chain; one whose nonce
-// is spent is dropped; one whose value the manager cannot pay waits with the
-// rest of its chain until its attempts run out. A transient failure or a
-// full block or posting returns the rest to the pool. Up to maxDeferrals
-// compositions, a transaction whose nonce is ahead of its sender's waits
-// with the rest of its chain, out of the drain's count, and so does one only
-// a lighter window has room for, in the count, while others behind it
-// compose. An outbound transaction popped after a trigger ran waits for the
-// next slot, in the count. The drain charges against budget, the slot's
-// batch's. Nil when none composes, or when the L1 node's best block is not
-// l1Parent, the block the bundle is built on.
-func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Header, l1Parent sequencer.L1Ref, ts uint64, budget *composepb.BatchBudget) *effects {
-	if !c.onL1Parent(ctx, l1Parent) {
-		return nil
+// compose simulates held transactions on L1 state at l1Parent, in the
+// context of its child at ts, and composes their effects into a draft of the
+// Sync block on parent, outbound before inbound, while the block and the gas
+// of the posting settling the window from cursor hold them. It drains those
+// no block on parent's chain carries and whose nonce their network has not
+// passed; none leaves the pool but by an eviction. A poison transaction, or
+// one an empty block or a posting of the Sync block alone cannot hold, is
+// evicted with the rest of its nonce chain; one whose value the manager
+// cannot pay waits with the rest of its chain until its attempts run out. Up
+// to maxDeferrals compositions, a transaction whose nonce is ahead of its
+// sender's waits with the rest of its chain, out of the drain's count, and so
+// does one only a lighter window has room for, in the count, while others
+// behind it compose. An outbound transaction popped after a trigger ran waits
+// for the next slot, in the count. The drain charges against budget, the
+// slot's batch's. Nil when none composes, or when the L1 node's best block is
+// not l1Parent, the block the bundle is built on; an error when the chains
+// cannot be read for the drain.
+func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Header, l1Parent sequencer.L1Ref, ts uint64, budget *composepb.BatchBudget) (*effects, error) {
+	held := c.x.Pool.Len()
+	drained := func(d Drained) {
+		c.logger.Info("[eez] held transactions drained", "event", "eez.composer.sync_slot.drain", "cursor", cursor, "parent", parent.Number.Uint64(),
+			"pool", held, "drained", len(d.Usable), "standing", d.Standing, "waiting", d.Waiting, "skipped", d.Skipped, "max", budget.GetMaxUserTxs())
+	}
+	// Read ahead of the state views, which hold the chain's read transactions.
+	stands := c.standing(ctx, parent)
+	if !c.x.Pool.OutsideStanding(stands) {
+		drained(Drained{Standing: held})
+		return nil, nil
+	}
+	switch at, err := c.onL1Parent(ctx, l1Parent); {
+	case err != nil:
+		return nil, err
+	case !at:
+		return nil, nil
 	}
 	maxGas, attesters := budget.GetMaxGas(), int(budget.GetAttesters())
-	k := &composition{c: c, ctx: ctx, fx: &effects{}, maxTxs: int(budget.GetMaxUserTxs())}
-	queued := c.x.Pool.Len()
-	k.pop(k.maxTxs)
-	c.logger.Info("[eez] held transactions drained", "event", "eez.composer.sync_slot.drain",
-		"cursor", cursor, "parent", parent.Number.Uint64(), "pool", queued, "drained", len(k.rest), "max", k.maxTxs)
-	if len(k.rest) == 0 {
-		return nil
-	}
-	fx := k.fx
+	k := &composition{c: c, ctx: ctx, fx: &effects{anchor: l1Parent.Hash}, maxTxs: int(budget.GetMaxUserTxs())}
+	fx, composing := k.fx, false
 	err := func() error {
-		// Read ahead of the state views, which hold the chain's read
-		// transactions.
 		window, err := blockRange(ctx, cursor, parent.Number.Uint64(), func(ctx context.Context, n uint64) (*types.Block, error) {
 			return canonical(ctx, c.chain, n)
 		})
 		if err != nil {
 			return err
 		}
-		fx.anchor = l1Parent.Hash
 		return c.x.L1.ViewState(ctx, fx.anchor, func(anchor *types.Header, reader state.StateReader) error {
 			blockHash := func(n uint64) (common.Hash, error) { return c.x.L1Hash(ctx, n) }
 			k.src = NewSource(c.x.L1Config, child(c.x.L1Config, anchor, ts), reader, blockHash, c.x.Manager, protocol.MainnetRollupID)
 			k.src.Posting(maxGas)
 			return c.x.L2(ctx, parent, func(pre PreState) error {
+				d := c.x.Pool.Drain(stands, func(sender common.Address, direction Direction) (uint64, error) {
+					if direction == Outbound {
+						return nonceIn(pre.Reader, sender)
+					}
+					return nonceIn(reader, sender)
+				})
+				drained(d)
+				composing, k.usable = true, d.Usable
+				if len(k.usable) == 0 {
+					return nil
+				}
 				header, err := c.x.Header(parent, pre.Headers)
 				if err != nil {
 					return err
@@ -186,9 +192,6 @@ func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Hea
 					return err
 				}
 				k.draft.ctx = ctx
-				if err := c.x.Pool.Prune(k.draft.Nonce, c.finalized()); err != nil {
-					return err
-				}
 				// The posting carries the window's blocks before any effect; the
 				// bundle's block may have 1/1024 less gas than the anchor.
 				block := anchor.GasLimit - anchor.GasLimit/1024
@@ -208,9 +211,12 @@ func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Hea
 			})
 		})
 	}()
-	waiting := len(k.deferred) + len(k.rest)
+	c.x.Pool.KeepCounts(k.counted)
+	waiting := len(k.deferred) + len(k.rest) + len(k.usable)
 	switch {
 	case err == nil:
+	case !composing:
+		return nil, fmt.Errorf("read the chains for the drain: %w", err)
 	case full(err):
 		event := "eez.composer.sync_slot.gas_budget_cut"
 		if errors.Is(err, ErrFull) {
@@ -222,22 +228,41 @@ func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Hea
 		c.logger.Warn("[eez] composition stopped, the rest waits for the next slot", "event", "eez.composer.phase2.transient",
 			"composed", len(fx.held), "waiting", waiting, "err", err)
 	}
-	deferred := k.deferred
-	if len(fx.held) > 0 && ctx.Err() != nil {
+	if len(fx.held) == 0 {
+		return nil, nil
+	}
+	if ctx.Err() != nil {
 		// Committed past its deadline, the Sync block could not be proven in
-		// time; each chain keeps its nonce order with the composed first.
+		// time.
 		c.logger.Warn("[eez] composition past its deadline dropped, its transactions wait", "event", "eez.composer.compose.late",
 			"composed", len(fx.held))
-		deferred, fx.held = append(fx.held, deferred...), nil
-	}
-	c.x.Pool.PushFront(append(deferred, k.rest...))
-	if len(fx.held) == 0 {
-		return nil
+		return nil, nil
 	}
 	fx.projected, fx.targetGas = k.gas.projected, k.gas.target
 	c.logger.Info("[eez] Sync block composed", "event", "eez.composer.sync_slot.built", "held", len(fx.held), "outbound", len(fx.outbound),
 		"inbound", len(fx.deliveries), "txs", len(fx.txs), "waiting", waiting, "postingGas", fx.projected)
-	return fx
+	return fx, nil
+}
+
+// standing reads which of the blocks held transactions are built into are on
+// the chain of parent, canonical. One it cannot read is taken to stand: its
+// transactions wait for the next slot.
+func (c *Composer) standing(ctx context.Context, parent *types.Header) func(seqsig.BlockID) bool {
+	left := map[seqsig.BlockID]bool{}
+	for _, b := range c.x.Pool.Blocks() {
+		if b.Number > parent.Number.Uint64() {
+			left[b] = true
+			continue
+		}
+		h, err := c.chain.HeaderByNumber(ctx, b.Number)
+		if err != nil {
+			c.logger.Warn("[eez] canonical block not read, the held transactions built at its height wait", "event", "eez.composer.drain.canonical_unread",
+				"number", b.Number, "hash", b.Hash, "err", err)
+			continue
+		}
+		left[b] = h == nil || h.Hash() != b.Hash
+	}
+	return func(b seqsig.BlockID) bool { return !left[b] }
 }
 
 // child returns the context of the block on parent at time as far as it is
@@ -276,23 +301,23 @@ func (e *proverFailure) Unwrap() error { return e.err }
 // err: a refusal naming a culprit, or naming none when charged, as for a
 // batch that cannot be built; a block the node refused to import; the
 // provers' failure, charged when owed; else not posted, uncharged.
-func failed(err error) *composepb.Outcome {
+func failed(err error) compose.SyncOutcome {
 	if r, ok := errors.AsType[*refusal](err); ok {
-		return &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{Culprit: r.culprit[:]}}}
+		return compose.SyncOutcome{Kind: compose.Rejected, Culprit: r.culprit}
 	}
 	if _, ok := errors.AsType[*unbuildable](err); ok {
-		return &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{}}}
+		return compose.SyncOutcome{Kind: compose.Rejected}
 	}
 	if errors.Is(err, deriver.ErrRejected) {
-		return &composepb.Outcome{Kind: &composepb.Outcome_BlockRefused{BlockRefused: &composepb.Unit{}}}
+		return compose.SyncOutcome{Kind: compose.BlockRefused}
 	}
 	if f, ok := errors.AsType[*proverFailure](err); ok {
 		if _, refused := prove.Refusal(err); refused && f.charged {
-			return &composepb.Outcome{Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{}}}
+			return compose.SyncOutcome{Kind: compose.Rejected}
 		}
-		return &composepb.Outcome{Kind: &composepb.Outcome_ProverFailed{ProverFailed: &composepb.ProverFailed{ChargeAttempt: &f.charged}}}
+		return compose.SyncOutcome{Kind: compose.ProverFailed, Charge: f.charged}
 	}
-	return &composepb.Outcome{Kind: &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}}}
+	return compose.SyncOutcome{Kind: compose.NotPosted}
 }
 
 // blockRef names Sync block hash at height n.
@@ -329,48 +354,35 @@ func (c *Composer) l1Relative(ctx context.Context, p sequencer.L1Ref) (l1Positio
 
 // onL1Parent reports whether the L1 node's best block is p: composed on
 // another, the bundle would not land on its target.
-func (c *Composer) onL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
+func (c *Composer) onL1Parent(ctx context.Context, p sequencer.L1Ref) (bool, error) {
 	at, head, err := c.l1Relative(ctx, p)
-	if at == l1AtParent {
-		return true
+	switch {
+	case err != nil:
+		return false, fmt.Errorf("read the L1 node's best block: %w", err)
+	case at != l1AtParent:
+		c.logger.Warn("[eez] L1 parent is not the L1 node's best block, nothing drained", "event", "eez.composer.l1_parent.unavailable",
+			"number", p.Number, "hash", p.Hash, "head", head.Number, "headHash", head.Hash)
+		return false, nil
 	}
-	args := []any{"event", "eez.composer.l1_parent.unavailable", "number", p.Number, "hash", p.Hash}
-	if err != nil {
-		args = append(args, "err", err)
-	} else {
-		args = append(args, "head", head.Number, "headHash", head.Hash)
-	}
-	c.logger.Warn("[eez] L1 parent is not the L1 node's best block, nothing drained", args...)
-	return false
+	return true, nil
 }
 
 // AwaitsL1Parent reports whether a rich Sync ticket on p should wait for
-// the L1 node: the composer holds transactions to compose, queued or in a
-// block awaiting its outcome, and the node's best block is below p.
+// the L1 node: the composer holds a transaction a drain may take, and the
+// node's best block is below p.
 func (c *Composer) AwaitsL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
-	if c.x.Pool.Len() == 0 && !c.local.pending() {
+	if !c.x.Pool.Drainable() {
 		return false
 	}
 	at, _, _ := c.l1Relative(ctx, p)
 	return at == l1Behind
 }
 
-// Release returns the transactions of rich, a rich Sync block whose answer
-// the sequencer refused, to the pool uncharged while it awaits its outcome:
-// a refused answer gets none.
-func (c *Composer) Release(rich *composepb.RichSyncBlock) { c.local.release(rich) }
-
-// Requeue returns the held transactions every block answered, staged or not,
-// still reserves to the pool uncharged, and forgets those of batches L1
-// settled: a sequencer that restarted, or numbers this composer's frames
-// afresh, says nothing more of them.
-func (c *Composer) Requeue() (blocks, txs, spent int) { return c.local.requeue() }
-
 // Ticket answers t, a rich Sync ticket, within its time left: the Sync block
 // of the held transactions that compose, sealed and answered rich; nothing
 // when none does, a transaction's effect failing at assembly evicting it;
-// failed when the block fails to assemble, its transactions waiting
-// uncharged.
+// not ready when t's parent is not canonical here; failed when a chain cannot
+// be read or the block fails to assemble, its transactions waiting uncharged.
 func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer {
 	id := t.GetId()
 	a := &composepb.Answer{TicketId: &id}
@@ -386,31 +398,34 @@ func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 	if s == nil {
 		return fail(errors.New("only rich Sync tickets are composed"))
 	}
-	parent, err := canonicalHeader(ctx, c.chain, t.GetParent().GetNumber())
+	parent, err := c.chain.HeaderByNumber(ctx, t.GetParent().GetNumber())
 	if err != nil {
 		return fail(err)
 	}
-	if want := common.BytesToHash(t.GetParent().GetHash()); parent.Hash() != want {
-		return fail(fmt.Errorf("block %d is %x, not the parent %x", parent.Number.Uint64(), parent.Hash(), want))
+	if want := common.BytesToHash(t.GetParent().GetHash()); parent == nil || parent.Hash() != want {
+		c.logger.Warn("[eez] ticket's parent is not canonical here, nothing drained", "event", "eez.composer.drain.parent_not_canonical",
+			"number", t.GetParent().GetNumber(), "hash", want)
+		a.Kind = &composepb.Answer_NotReady{NotReady: fmt.Sprintf("the parent %d %x is not this composer's canonical block", t.GetParent().GetNumber(), want)}
+		return a
 	}
-	// A block answered before and awaiting its outcome got none: an
-	// outcome comes before the next slot's ticket.
-	c.local.releaseUnstaged()
 	l1 := s.GetL1Parent()
 	l1Parent := sequencer.L1Ref{Number: l1.GetNumber(), Hash: common.BytesToHash(l1.GetHash()), Time: l1.GetTimestamp()}
 	// The ticket's time bounds the assembly too: past it the sequencer would
 	// wait on a block it can no longer prove.
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(t.GetTimeLeftMs())*time.Millisecond)
 	defer cancel()
-	fx := c.compose(ctx, s.GetCursor(), parent, l1Parent, s.GetTarget().GetExact().GetTimestamp(), s.GetBudget())
-	if fx == nil {
+	fx, err := c.compose(ctx, s.GetCursor(), parent, l1Parent, s.GetTarget().GetExact().GetTimestamp(), s.GetBudget())
+	switch {
+	case err != nil:
+		return fail(err)
+	case fx == nil:
 		return nothing()
 	}
 	built, err := c.x.Assemble(ctx, parent, fx.txs)
 	var rich *composepb.RichSyncBlock
 	if err == nil {
 		if culprit, failed := fx.failedEffect(built.Receipts); failed {
-			c.evictFailed(parent.Number.Uint64()+1, fx, culprit)
+			c.evictFailed(built.Block, fx, culprit)
 			return nothing()
 		}
 		rich, err = fx.richBlock(built.Block, c.batcher.RollupID)
@@ -418,28 +433,26 @@ func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 	if err != nil {
 		c.logger.Warn("[eez] composed Sync block not assembled, its transactions wait", "event", "eez.composer.sync.unassembled",
 			"sync", parent.Number.Uint64()+1, "held", len(fx.held), "err", err)
-		c.x.Pool.PushFront(fx.held)
 		return fail(err)
 	}
-	c.local.answer(built.Block, fx.held, rich)
+	c.x.Pool.RecordBlock(fx.held, seqsig.BlockID{Number: built.Block.NumberU64(), Hash: built.Block.Hash()})
 	a.Kind = &composepb.Answer_Rich{Rich: rich}
 	return a
 }
 
 // evictFailed evicts culprit, the held transaction whose effect failed in
-// the Sync block sync assembled of fx, with the rest of its nonce chain,
-// and returns fx's others to the pool uncharged; all are charged when the
-// failed transaction carries none of them.
-func (c *Composer) evictFailed(sync uint64, fx *effects, culprit *Held) {
-	c.logger.Error("[eez] composed Sync block has a failed effect, not answered", "event", "eez.composer.sync.effect_failed",
-		"sync", sync, "held", len(fx.held), "culprit", culprit != nil)
-	rest := slices.Clone(fx.held)
+// sync, the Sync block assembled of fx, with the rest of its nonce chain; all
+// of fx's are charged when the failed transaction carries none of them.
+func (c *Composer) evictFailed(sync *types.Block, fx *effects, culprit *Held) {
+	block := seqsig.BlockID{Number: sync.NumberU64(), Hash: sync.Hash()}
+	var charged, evicted int
 	if culprit != nil {
-		rest = eject(c.x.Pool, c.logger, rest, culprit)
+		evicted = len(c.x.Pool.Evict(culprit.Hash, nil))
 	} else {
-		rest = charge(c.x.Pool, c.logger, rest)
+		charged, evicted = charge(c.x.Pool, c.logger, hashesOf(fx.held), block, false)
 	}
-	c.x.Pool.PushFront(rest)
+	c.logger.Error("[eez] composed Sync block has a failed effect, not answered", "event", "eez.composer.sync.effect_failed",
+		"sync", block.Number, "held", len(fx.held), "culprit", culprit != nil, "charged", charged, "evicted", evicted)
 }
 
 // unbuildable is a composition the settlement cannot build a batch of,

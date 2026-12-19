@@ -18,7 +18,7 @@ package composer
 
 import (
 	"bytes"
-	"fmt"
+	"errors"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -29,7 +29,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/seqsig"
 )
+
+// The held pool tests are ported from eez-rollup0
+// crates/eez-composer/src/held_pool.rs at 4c29db4, with those of the size,
+// chain, pool and funds limits added.
 
 func addr(b byte) common.Address { return common.BytesToAddress([]byte{b, b, b, b}) }
 
@@ -41,44 +47,80 @@ func held(sender common.Address, nonce uint64, direction Direction, h byte) *Hel
 	return tx
 }
 
-func hashes(txs []*Held) []common.Hash {
-	out := make([]common.Hash, len(txs))
-	for i, tx := range txs {
-		out[i] = tx.Hash
-	}
-	return out
-}
-
 func push(t *testing.T, p *HeldPool, tx *Held, onChain uint64) {
 	t.Helper()
 	require.NoError(t, p.Push(tx, onChain))
 }
 
-func TestHeldPoolFIFO(t *testing.T) {
-	p := NewHeldPool()
-	for i := byte(1); i <= 3; i++ {
-		push(t, p, held(addr(i), uint64(i), Inbound, i), uint64(i))
-	}
-	require.Equal(t, []common.Hash{{1}, {2}, {3}}, hashes(p.PopN(math.MaxInt)))
-	require.Zero(t, p.Len())
+func at(number uint64, b byte) seqsig.BlockID {
+	return seqsig.BlockID{Number: number, Hash: common.Hash{b}}
 }
 
-func TestHeldPoolDedupes(t *testing.T) {
-	p := NewHeldPool()
-	tx := held(addr(1), 1, Inbound, 1)
-	push(t, p, tx, 1)
-	push(t, p, tx, 1)
-	require.Equal(t, 1, p.Len())
-	drained := p.PopN(math.MaxInt)
-	push(t, p, tx, 1)
-	require.Zero(t, p.Len(), "in flight")
-	other := held(addr(1), 1, Inbound, 9)
-	require.Equal(t, &NonceError{Expected: 2, OnChain: 1}, p.Push(other, 1))
-	p.Release(drained)
+// poolOn returns a pool whose canonical chain holds blocks, one per height.
+func poolOn(blocks ...seqsig.BlockID) *HeldPool {
+	return NewHeldPool(func(n uint64) (common.Hash, bool, error) {
+		for _, b := range blocks {
+			if b.Number == n {
+				return b.Hash, true, nil
+			}
+		}
+		return common.Hash{}, false, nil
+	}, log.New())
+}
+
+// all returns copies of the transactions p holds, in order.
+func all(p *HeldPool) []*Held {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	txs := make([]*Held, len(p.entries))
+	for i, e := range p.entries {
+		txs[i] = e.copied()
+	}
+	return txs
+}
+
+// built returns the block p records tx as built into, nil for none.
+func built(p *HeldPool, tx *Held) *seqsig.BlockID {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.byHash[tx.Hash].block
+}
+
+// on reports blocks as standing.
+func on(blocks ...seqsig.BlockID) func(seqsig.BlockID) bool {
+	return func(b seqsig.BlockID) bool { return slices.Contains(blocks, b) }
+}
+
+// nonces reads every sender's next nonce as n.
+func nonces(n uint64) func(common.Address, Direction) (uint64, error) {
+	return func(common.Address, Direction) (uint64, error) { return n, nil }
+}
+
+// TestHeldPoolAdmission: duplicates are admitted without effect; each sender
+// and direction keeps its own contiguous chain from the source nonce,
+// counting held transactions in any state at or above it; a spent or gapped
+// nonce is refused.
+func TestHeldPoolAdmission(t *testing.T) {
+	p := poolOn()
+	a, b := addr(0xa), addr(0xb)
+	push(t, p, held(a, 0, Inbound, 1), 0)
+	push(t, p, held(a, 0, Inbound, 1), 0)
+	push(t, p, held(a, 0, Outbound, 2), 0)
+	// Nonce 0 landed: the source nonce is 1.
+	push(t, p, held(a, 1, Inbound, 3), 1)
+	require.Equal(t, &NonceError{Expected: 2, OnChain: 1}, p.Push(held(a, 3, Inbound, 4), 1))
+	require.Equal(t, &NonceError{Expected: 2, OnChain: 1}, p.Push(held(a, 0, Inbound, 5), 1), "a spent nonce")
+	// The highest nonce has no next one, and its transaction can still be
+	// replaced.
+	push(t, p, held(b, math.MaxUint64, Inbound, 6), math.MaxUint64)
+	push(t, p, held(b, math.MaxUint64, Inbound, 7), math.MaxUint64)
+	require.Equal(t, []common.Hash{{1}, {2}, {3}, {7}}, hashesOf(all(p)))
+	push(t, p, held(a, 0, Inbound, 1), 2)
+	require.Equal(t, 4, p.Len(), "held, its spent nonce is not refused")
 }
 
 func TestHeldPoolReplacement(t *testing.T) {
-	p := NewHeldPool()
+	p := poolOn()
 	tx := held(addr(1), 1, Inbound, 1)
 	tx.MaxFee.SetUint64(100)
 	tx.Tip.SetUint64(10)
@@ -93,9 +135,10 @@ func TestHeldPoolReplacement(t *testing.T) {
 	require.Error(t, p.Push(replacement, 1))
 	replacement.MaxFee.SetUint64(110)
 	push(t, p, replacement, 1)
-	require.Equal(t, []common.Hash{{9}}, hashes(p.PopN(math.MaxInt)))
+	require.Equal(t, []common.Hash{{9}}, hashesOf(all(p)))
+	require.False(t, p.Holds(tx.Hash))
 	t.Run("a zero fee rises by one", func(t *testing.T) {
-		p := NewHeldPool()
+		p := poolOn()
 		push(t, p, held(addr(2), 0, Inbound, 0), 0)
 		bump := held(addr(2), 0, Inbound, 7)
 		bump.MaxFee.Clear()
@@ -104,149 +147,254 @@ func TestHeldPoolReplacement(t *testing.T) {
 		bump.MaxFee.SetUint64(1)
 		bump.Tip.SetUint64(1)
 		push(t, p, bump, 0)
-		require.Equal(t, []common.Hash{{7}}, hashes(p.PopN(math.MaxInt)))
+		require.Equal(t, []common.Hash{{7}}, hashesOf(all(p)))
 	})
-}
-
-func TestHeldPoolDirections(t *testing.T) {
-	p := NewHeldPool()
-	sender := addr(7)
-	push(t, p, held(sender, 0, Inbound, 1), 0)
-	push(t, p, held(sender, 1, Inbound, 2), 0)
-	push(t, p, held(sender, 0, Outbound, 3), 0)
-	push(t, p, held(sender, 1, Outbound, 4), 0)
-	evicted := p.Evict(sender, Outbound, 1)
-	require.Equal(t, []common.Hash{{4}}, hashes(evicted))
-	require.Equal(t, []common.Hash{{1}, {2}, {3}}, hashes(p.PopN(math.MaxInt)))
 }
 
 // TestHeldPoolReplacementKeepsItsPlace: a replacement takes its predecessor's
-// place in arrival order.
+// place in admission order.
 func TestHeldPoolReplacementKeepsItsPlace(t *testing.T) {
-	p := NewHeldPool()
-	sender, other := addr(9), addr(8)
-	push(t, p, held(sender, 0, Inbound, 1), 0)
-	push(t, p, held(other, 0, Inbound, 10), 0)
-	push(t, p, held(sender, 1, Inbound, 2), 0)
-	push(t, p, held(sender, 0, Outbound, 20), 0)
-	push(t, p, held(sender, 2, Inbound, 3), 0)
-	push(t, p, held(other, 1, Inbound, 11), 0)
-	push(t, p, held(sender, 1, Outbound, 21), 0)
-	push(t, p, held(sender, 1, Inbound, 9), 0)
-	require.Equal(t, []common.Hash{{1}, {10}, {9}, {20}, {3}, {11}, {21}}, hashes(p.PopN(math.MaxInt)))
+	p := poolOn()
+	a, b := addr(9), addr(8)
+	push(t, p, held(a, 0, Inbound, 1), 0)
+	push(t, p, held(b, 0, Inbound, 10), 0)
+	push(t, p, held(a, 1, Inbound, 2), 0)
+	push(t, p, held(a, 0, Outbound, 20), 0)
+	push(t, p, held(a, 2, Inbound, 3), 0)
+	push(t, p, held(a, 1, Inbound, 9), 0)
+	require.Equal(t, []common.Hash{{1}, {10}, {9}, {20}, {3}}, hashesOf(all(p)))
 }
 
-// TestHeldPoolInFlight: a nonce in flight cannot be replaced; one queued
-// above it can.
-func TestHeldPoolInFlight(t *testing.T) {
-	p := NewHeldPool()
-	sender := addr(9)
-	for n := range uint64(3) {
-		push(t, p, held(sender, n, Inbound, byte(n+1)), 0)
-	}
-	require.Equal(t, []common.Hash{{1}}, hashes(p.PopN(1)))
-	push(t, p, held(sender, 1, Inbound, 9), 0)
-	require.Equal(t, &NonceError{Expected: 3, OnChain: 0}, p.Push(held(sender, 0, Inbound, 8), 0))
-	push(t, p, held(sender, 2, Inbound, 7), 0)
-	require.Equal(t, []common.Hash{{9}, {7}}, hashes(p.PopN(math.MaxInt)))
-}
-
-// TestHeldPoolLandedReservation: a reservation L1 included but derivation has
-// yet to see still extends its chain.
-func TestHeldPoolLandedReservation(t *testing.T) {
-	p := NewHeldPool()
-	sender := addr(0xa)
-	push(t, p, held(sender, 0, Inbound, 1), 0)
-	drained := p.PopN(1)
-	require.Zero(t, p.Len())
-	push(t, p, held(sender, 1, Inbound, 2), 0)
-	push(t, p, held(sender, 2, Inbound, 3), 1)
-	require.Equal(t, &NonceError{Expected: 3, OnChain: 1}, p.Push(held(sender, 4, Inbound, 4), 1))
-	p.Release(drained)
-}
-
-// TestHeldPoolSpentNonce: a nonce the chain has used cannot be replaced.
-func TestHeldPoolSpentNonce(t *testing.T) {
-	p := NewHeldPool()
-	sender := addr(0xc)
-	push(t, p, held(sender, 0, Inbound, 1), 0)
-	require.Equal(t, &NonceError{Expected: 1, OnChain: 1}, p.Push(held(sender, 0, Inbound, 9), 1))
-	require.Equal(t, []common.Hash{{1}}, hashes(p.PopN(math.MaxInt)))
-}
-
-func TestHeldPoolLastNonce(t *testing.T) {
-	p := NewHeldPool()
-	sender := addr(0xd)
-	push(t, p, held(sender, math.MaxUint64, Inbound, 1), math.MaxUint64)
-	push(t, p, held(sender, math.MaxUint64, Inbound, 2), math.MaxUint64)
-	require.Equal(t, []common.Hash{{2}}, hashes(p.PopN(math.MaxInt)))
-	require.Equal(t, &NonceError{Expected: math.MaxUint64, OnChain: math.MaxUint64}, p.Push(held(sender, math.MaxUint64, Inbound, 3), math.MaxUint64))
-}
-
-func TestHeldPoolEvictsQueuedAndInFlight(t *testing.T) {
-	p := NewHeldPool()
-	sender := addr(0xe)
+// TestHeldPoolReplacesOnlyTheUsable: a replacement takes the place of one
+// built into no block, or into one another block replaced at its height. Its
+// block standing, or above the head, refuses it.
+func TestHeldPoolReplacesOnlyTheUsable(t *testing.T) {
+	p := poolOn(at(5, 0x55), at(6, 0x66))
+	a := addr(0xa)
 	for n := range uint64(4) {
-		push(t, p, held(sender, n, Inbound, byte(n+1)), 0)
+		push(t, p, held(a, n, Inbound, byte(n+1)), 0)
 	}
-	require.Equal(t, []common.Hash{{1}, {2}, {3}}, hashes(p.PopN(3)))
-	require.Equal(t, []common.Hash{{4}}, hashes(p.Evict(sender, Inbound, 1)))
-	// The reservations from nonce 1 on went with the eviction.
-	push(t, p, held(sender, 1, Inbound, 5), 0)
+	txs := all(p)
+	p.RecordBlock(txs[:1], at(5, 0x55))
+	p.RecordBlock(txs[1:2], at(6, 0xee))
+	p.RecordBlock(txs[2:3], at(7, 0x77))
+	refused := &NonceError{Expected: 4, OnChain: 0}
+	require.Equal(t, refused, p.Push(held(a, 0, Inbound, 0x91), 0), "its block stands")
+	require.Equal(t, refused, p.Push(held(a, 2, Inbound, 0x93), 0), "above the head")
+	push(t, p, held(a, 1, Inbound, 0x92), 0)
+	push(t, p, held(a, 3, Inbound, 0x94), 0)
+	require.Equal(t, []common.Hash{{1}, {0x92}, {3}, {0x94}}, hashesOf(all(p)))
 }
 
-func TestHeldPoolRecovery(t *testing.T) {
-	t.Run("a newer replacement wins over the recovered chain", func(t *testing.T) {
-		p := NewHeldPool()
-		sender := addr(0xf)
-		push(t, p, held(sender, 0, Inbound, 1), 0)
-		push(t, p, held(sender, 1, Inbound, 2), 0)
-		old := p.PopN(2)
-		p.Release(old)
-		push(t, p, held(sender, 0, Inbound, 9), 0)
-		p.PushFront(old)
-		require.Equal(t, 1, p.Len())
-		require.Empty(t, p.inFlight)
-		require.Equal(t, []common.Hash{{9}}, hashes(p.PopN(math.MaxInt)))
-	})
-	t.Run("a replacement in flight wins over the recovered chain", func(t *testing.T) {
-		p := NewHeldPool()
-		sender := addr(0xf)
-		push(t, p, held(sender, 0, Inbound, 1), 0)
-		push(t, p, held(sender, 1, Inbound, 2), 0)
-		old := p.PopN(2)
-		p.Release(old)
-		push(t, p, held(sender, 0, Inbound, 9), 0)
-		require.Equal(t, []common.Hash{{9}}, hashes(p.PopN(1)))
-		p.PushFront(old)
-		require.Zero(t, p.Len())
-		require.Len(t, p.inFlight, 1)
-		require.Contains(t, p.inFlight, common.Hash{9})
-	})
-	t.Run("recovery is idempotent", func(t *testing.T) {
-		p := NewHeldPool()
-		push(t, p, held(addr(1), 1, Inbound, 1), 1)
-		drained := p.PopN(1)
-		p.PushFront(drained)
-		p.PushFront(drained)
-		require.Equal(t, 1, p.Len())
-		require.Empty(t, p.inFlight)
-	})
-	t.Run("recovered transactions go first, in order", func(t *testing.T) {
-		p := NewHeldPool()
-		for i := byte(1); i <= 3; i++ {
-			push(t, p, held(addr(i), 0, Inbound, i), 0)
+// TestHeldPoolEviction: a chain loses the evicted nonce and those after it,
+// apart from a transaction whose block stands or cannot be read; other chains
+// are untouched. One replaced at its nonce evicts nothing.
+func TestHeldPoolEviction(t *testing.T) {
+	a, b := addr(0xa), addr(0xb)
+	t.Run("a standing block is spared", func(t *testing.T) {
+		p := poolOn(at(5, 0x55))
+		for _, tx := range []*Held{
+			held(a, 0, Inbound, 1), held(a, 1, Inbound, 2), held(a, 0, Outbound, 3), held(b, 0, Inbound, 4), held(a, 2, Inbound, 5), held(a, 3, Inbound, 6),
+		} {
+			push(t, p, tx, 0)
 		}
-		drained := p.PopN(2)
-		push(t, p, held(addr(4), 0, Inbound, 4), 0)
-		p.PushFront(drained)
-		require.Equal(t, []common.Hash{{1}, {2}, {3}, {4}}, hashes(p.PopN(math.MaxInt)))
+		p.RecordBlock([]*Held{{Hash: common.Hash{5}}}, at(5, 0x55))
+		p.RecordBlock([]*Held{{Hash: common.Hash{2}}}, at(6, 0x66))
+		require.Equal(t, []common.Hash{{2}, {6}}, hashesOf(p.Evict(common.Hash{2}, nil)))
+		require.Equal(t, []common.Hash{{1}, {3}, {4}, {5}}, hashesOf(all(p)))
+		push(t, p, held(b, 1, Inbound, 7), 0)
+		push(t, p, held(b, 0, Inbound, 8), 0)
+		require.Empty(t, p.Evict(common.Hash{4}, nil), "replaced")
+		require.Equal(t, []common.Hash{{1}, {3}, {8}, {5}, {7}}, hashesOf(all(p)))
+	})
+	t.Run("an unread block is spared", func(t *testing.T) {
+		p := NewHeldPool(func(uint64) (common.Hash, bool, error) { return common.Hash{}, false, errDown }, log.New())
+		push(t, p, held(a, 0, Inbound, 1), 0)
+		push(t, p, held(a, 1, Inbound, 2), 0)
+		p.RecordBlock([]*Held{{Hash: common.Hash{2}}}, at(6, 0x66))
+		require.Equal(t, []common.Hash{{1}}, hashesOf(p.Evict(common.Hash{1}, nil)))
+		require.Equal(t, []common.Hash{{2}}, hashesOf(all(p)))
+	})
+	t.Run("one spared keeps its later nonces", func(t *testing.T) {
+		p := poolOn(at(5, 0x55))
+		push(t, p, held(a, 0, Inbound, 1), 0)
+		push(t, p, held(a, 1, Inbound, 2), 0)
+		p.RecordBlock([]*Held{{Hash: common.Hash{1}}}, at(5, 0x55))
+		require.Empty(t, p.Evict(common.Hash{1}, nil))
+		require.Equal(t, 2, p.Len())
+		block := at(5, 0x55)
+		require.Len(t, p.Evict(common.Hash{1}, &block), 2, "the block charged")
 	})
 }
 
-// TestHeldPoolLimits: a transaction over MaxHeldTxSize, one past the most
-// a sender's chain holds, queued and in flight, and one past the pool's
-// slots are refused; recovery returns what it drained whatever the room.
+// TestHeldPoolDrain: a transaction whose block stands is not usable; another
+// reads its sender's nonce: not passed is usable, passed waits, and a failed
+// read skips the sender. Usable ones come in admission order, a block that
+// left the chain is forgotten, and nothing leaves the pool.
+func TestHeldPoolDrain(t *testing.T) {
+	a, b, c := addr(0xa), addr(0xb), addr(0xc)
+	p := poolOn()
+	carried, returned, spent, unread := held(a, 0, Inbound, 1), held(a, 4, Outbound, 2), held(b, 2, Inbound, 3), held(c, 0, Inbound, 4)
+	next, unreadNext, fresh := held(b, 3, Inbound, 5), held(c, 1, Inbound, 6), held(b, 0, Outbound, 7)
+	for _, tx := range []*Held{carried, returned, spent, unread, next, unreadNext, fresh} {
+		push(t, p, tx, tx.Nonce)
+	}
+	standing, left := at(5, 0x55), at(6, 0x66)
+	p.RecordBlock([]*Held{carried}, standing)
+	p.RecordBlock([]*Held{returned}, left)
+	d := p.Drain(on(standing), func(sender common.Address, direction Direction) (uint64, error) {
+		switch {
+		case sender == a && direction == Outbound:
+			return 4, nil
+		case sender == b && direction == Inbound:
+			return 3, nil
+		case sender == b:
+			return 0, nil
+		}
+		return 0, errDown
+	})
+	require.Equal(t, []common.Hash{returned.Hash, next.Hash, fresh.Hash}, hashesOf(d.Usable))
+	require.Equal(t, [3]int{1, 1, 2}, [3]int{d.Standing, d.Waiting, d.Skipped})
+	require.Equal(t, 7, p.Len(), "a drain removes nothing")
+	require.Equal(t, []common.Hash{carried.Hash}, hashesOf(p.BuiltInto(standing)))
+	require.Empty(t, p.BuiltInto(left), "the left block is forgotten")
+
+	// Every block off the chain, every source nonce at 1: the spent nonce went
+	// back, so its transaction is usable again.
+	d = p.Drain(on(), nonces(1))
+	require.Equal(t, []common.Hash{returned.Hash, spent.Hash, next.Hash, unreadNext.Hash}, hashesOf(d.Usable))
+	require.Equal(t, 3, d.Waiting)
+}
+
+// TestHeldPoolDrainAppliesWhatItRead: a drain reads the chains without the
+// pool's lock, and what it found applies only to a transaction still held
+// with the block it had: a replaced one, its replacement, its later nonce and
+// one built into another block meanwhile wait for the next drain.
+func TestHeldPoolDrainAppliesWhatItRead(t *testing.T) {
+	a, b := addr(0xa), addr(0xb)
+	p := poolOn()
+	rebuilt, later, replacement := held(b, 0, Outbound, 2), held(a, 1, Inbound, 3), held(a, 0, Inbound, 9)
+	push(t, p, held(a, 0, Inbound, 1), 0)
+	push(t, p, rebuilt, 0)
+	push(t, p, later, 0)
+	p.RecordBlock([]*Held{rebuilt}, at(5, 0x55))
+	d := p.Drain(on(), func(sender common.Address, _ Direction) (uint64, error) {
+		if sender == a {
+			push(t, p, replacement, 0)
+			p.RecordBlock([]*Held{rebuilt}, at(6, 0x66))
+		}
+		return 0, nil
+	})
+	require.Empty(t, d.Usable)
+	require.Equal(t, []common.Hash{rebuilt.Hash}, hashesOf(p.BuiltInto(at(6, 0x66))))
+	require.Equal(t, []common.Hash{replacement.Hash, rebuilt.Hash, later.Hash}, hashesOf(p.Drain(on(), nonces(0)).Usable))
+}
+
+// TestHeldPoolDrainKeepsNonceOrder: a usable transaction above a nonce not
+// passed whose block stands is not taken, and is once that nonce has passed.
+func TestHeldPoolDrainKeepsNonceOrder(t *testing.T) {
+	p := poolOn()
+	a := addr(0xa)
+	standing, next := held(a, 0, Inbound, 1), held(a, 1, Inbound, 2)
+	push(t, p, standing, 0)
+	push(t, p, next, 0)
+	p.RecordBlock([]*Held{standing}, at(5, 0x55))
+	require.Empty(t, p.Drain(on(at(5, 0x55)), nonces(0)).Usable)
+	require.Equal(t, []common.Hash{next.Hash}, hashesOf(p.Drain(on(at(5, 0x55)), nonces(1)).Usable))
+}
+
+// TestHeldPoolHandsOutCopies: a drained transaction is the caller's; what it
+// counts reaches the pool through KeepCounts alone.
+func TestHeldPoolHandsOutCopies(t *testing.T) {
+	p := poolOn()
+	push(t, p, held(addr(0xa), 0, Inbound, 1), 0)
+	tx := p.Drain(on(), nonces(0)).Usable[0]
+	tx.Attempts, tx.Exclusions, tx.Deferred = 1, 2, 3
+	require.Zero(t, all(p)[0].Attempts)
+	p.KeepCounts([]*Held{tx, held(addr(0xb), 0, Inbound, 2)})
+	got := all(p)
+	require.Len(t, got, 1)
+	require.Equal(t, [3]uint32{1, 2, 3}, [3]uint32{got[0].Attempts, got[0].Exclusions, got[0].Deferred})
+}
+
+// TestHeldPoolCharge: a failure about a block counts against a transaction
+// built into that block or into none, not one built into another since.
+func TestHeldPoolCharge(t *testing.T) {
+	p := poolOn()
+	in, free, other := held(addr(1), 0, Inbound, 1), held(addr(2), 0, Inbound, 2), held(addr(3), 0, Inbound, 3)
+	for _, tx := range []*Held{in, free, other} {
+		push(t, p, tx, 0)
+	}
+	p.RecordBlock([]*Held{in}, at(5, 0x55))
+	p.RecordBlock([]*Held{other}, at(6, 0x66))
+	tx, elsewhere := p.Charge(in.Hash, at(5, 0x55), false)
+	require.Equal(t, uint32(1), tx.Attempts)
+	require.Nil(t, elsewhere)
+	tx, elsewhere = p.Charge(free.Hash, at(5, 0x55), true)
+	require.Equal(t, [2]uint32{0, 1}, [2]uint32{tx.Attempts, tx.Exclusions})
+	require.Nil(t, elsewhere)
+	tx, elsewhere = p.Charge(other.Hash, at(5, 0x55), false)
+	require.Zero(t, tx.Attempts)
+	require.Equal(t, at(6, 0x66), *elsewhere)
+	tx, _ = p.Charge(common.Hash{0xff}, at(5, 0x55), false)
+	require.Nil(t, tx)
+}
+
+// TestHeldPoolDropFinalized: the sweep drops a transaction whose block stands
+// at or below the finalized block though its nonce has not passed, and one
+// whose finalized nonce has; it keeps one whose block stands above it, one
+// whose height holds another block and one whose nonce cannot be read.
+func TestHeldPoolDropFinalized(t *testing.T) {
+	p := poolOn(at(5, 0x55), at(6, 0x66))
+	final, above, off, passed, unread := held(addr(1), 0, Inbound, 1), held(addr(2), 0, Outbound, 2), held(addr(3), 0, Inbound, 3), held(addr(4), 0, Outbound, 4), held(addr(5), 0, Inbound, 5)
+	for _, tx := range []*Held{final, above, off, passed, unread} {
+		push(t, p, tx, 0)
+	}
+	p.RecordBlock([]*Held{final}, at(5, 0x55))
+	p.RecordBlock([]*Held{above}, at(6, 0x66))
+	p.RecordBlock([]*Held{off}, at(5, 0xee))
+	swept := p.DropFinalized(5, func(sender common.Address, _ Direction) (uint64, bool) {
+		switch sender {
+		case passed.Sender:
+			return 1, true
+		case unread.Sender:
+			return 0, false
+		}
+		return 0, true
+	})
+	require.Equal(t, Swept{Inbound: 1, Outbound: 1, InFinalBlock: 1}, swept)
+	require.Equal(t, []common.Hash{above.Hash, off.Hash, unread.Hash}, hashesOf(all(p)))
+	require.True(t, p.Holds(above.Hash))
+	require.False(t, p.Holds(passed.Hash))
+}
+
+// TestHeldPoolDrainable: a transaction of either direction outside a standing
+// block has a composition wait for the L1 parent and a drain run; one whose
+// block stands does neither; one waiting for its passed nonce has a drain run
+// alone.
+func TestHeldPoolDrainable(t *testing.T) {
+	p := poolOn(at(5, 0x55))
+	stands := on(at(5, 0x55))
+	expect := func(drainable, outside bool, msg string) {
+		t.Helper()
+		require.Equal(t, [2]bool{drainable, outside}, [2]bool{p.Drainable(), p.OutsideStanding(stands)}, msg)
+	}
+	expect(false, false, "empty")
+	tx := held(addr(0xa), 0, Outbound, 1)
+	push(t, p, tx, 0)
+	expect(true, true, "fresh")
+	p.RecordBlock([]*Held{tx}, at(5, 0x55))
+	expect(false, false, "its block stands")
+	require.Equal(t, []seqsig.BlockID{at(5, 0x55)}, p.Blocks())
+	p.RecordBlock([]*Held{tx}, at(5, 0xee))
+	expect(true, true, "its block left")
+	require.Equal(t, 1, p.Drain(stands, nonces(1)).Waiting)
+	expect(false, true, "it waits")
+}
+
+// TestHeldPoolLimits: a transaction over MaxHeldTxSize, one past the most a
+// sender's chain holds from its source nonce on, and one past the pool's slots
+// are refused. Built into a block, or its nonce passed, one takes no slot.
 func TestHeldPoolLimits(t *testing.T) {
 	sized := func(sender common.Address, nonce uint64, h byte, size int) *Held {
 		tx := held(sender, nonce, Inbound, h)
@@ -254,42 +402,46 @@ func TestHeldPoolLimits(t *testing.T) {
 		return tx
 	}
 	t.Run("a transaction too large", func(t *testing.T) {
-		p := NewHeldPool()
+		p := poolOn()
 		require.ErrorIs(t, p.Push(sized(addr(1), 0, 1, MaxHeldTxSize+1), 0), ErrHeldTooLarge)
 		push(t, p, sized(addr(1), 0, 2, MaxHeldTxSize), 0)
 	})
 	t.Run("a sender's chain", func(t *testing.T) {
-		p := NewHeldPool()
+		p := poolOn()
 		sender := addr(2)
 		for n := range uint64(maxHeldPerChain) {
 			push(t, p, held(sender, n, Inbound, byte(n+1)), 0)
 		}
-		drained := p.PopN(1)
-		require.ErrorIs(t, p.Push(held(sender, maxHeldPerChain, Inbound, 0xf0), 0), ErrHeldChainFull, "in flight counts")
+		p.RecordBlock(all(p)[:1], at(5, 0x55))
+		require.ErrorIs(t, p.Push(held(sender, maxHeldPerChain, Inbound, 0xf0), 0), ErrHeldChainFull, "one in a block counts")
 		push(t, p, held(sender, 1, Inbound, 0xf1), 0)
 		push(t, p, held(addr(3), 0, Inbound, 0xf2), 0)
 		push(t, p, held(sender, 0, Outbound, 0xf3), 0)
-		p.Release(drained)
 		push(t, p, held(sender, maxHeldPerChain, Inbound, 0xf4), 1)
 	})
 	t.Run("the pool's slots", func(t *testing.T) {
-		p := NewHeldPool()
+		p := poolOn()
 		p.slots = 3
-		push(t, p, sized(addr(4), 0, 1, heldSlotSize+1), 0)
-		push(t, p, sized(addr(5), 0, 2, heldSlotSize), 0)
+		big, small := sized(addr(4), 0, 1, heldSlotSize+1), sized(addr(5), 0, 2, heldSlotSize)
+		push(t, p, big, 0)
+		push(t, p, small, 0)
 		require.ErrorIs(t, p.Push(sized(addr(6), 0, 3, 1), 0), ErrHeldPoolFull)
 		require.ErrorIs(t, p.Push(sized(addr(5), 0, 4, heldSlotSize+1), 0), ErrHeldPoolFull, "a replacement that grows")
-		drained := p.PopN(math.MaxInt)
-		require.ErrorIs(t, p.Push(sized(addr(6), 0, 3, 1), 0), ErrHeldPoolFull, "in flight counts")
-		p.Release(drained[:1])
-		push(t, p, sized(addr(6), 0, 3, heldSlotSize), 0)
-		p.PushFront(drained[:1])
-		require.Equal(t, 2, p.Len(), "recovery is never refused")
+		p.RecordBlock([]*Held{big}, at(5, 0x55))
+		push(t, p, sized(addr(6), 0, 3, 2*heldSlotSize), 0)
+		require.ErrorIs(t, p.Push(sized(addr(7), 0, 4, 1), 0), ErrHeldPoolFull)
+		p.Drain(on(at(5, 0x55)), func(sender common.Address, _ Direction) (uint64, error) {
+			if sender == small.Sender {
+				return 1, nil
+			}
+			return 0, nil
+		})
+		push(t, p, sized(addr(7), 0, 4, 1), 0)
 	})
 }
 
 // TestHeldPoolFunds: a sender's balance covers the upfront cost of its held
-// chain, queued and in flight, a replaced transaction's aside.
+// chain from its source nonce on, a replaced transaction's aside.
 func TestHeldPoolFunds(t *testing.T) {
 	costing := func(nonce uint64, h byte, cost uint64) *Held {
 		tx := held(addr(0xa), nonce, Inbound, h)
@@ -297,491 +449,152 @@ func TestHeldPoolFunds(t *testing.T) {
 		return tx
 	}
 	balance := uint256.NewInt(10)
-	p := NewHeldPool()
+	p := poolOn()
 	require.NoError(t, p.PushFunded(costing(0, 1, 5), 0, balance))
 	require.NoError(t, p.PushFunded(costing(1, 2, 5), 0, balance))
+	p.RecordBlock(all(p)[:1], at(5, 0x55))
 	var funds *FundsError
-	require.ErrorAs(t, p.PushFunded(costing(2, 3, 1), 0, balance), &funds)
+	require.ErrorAs(t, p.PushFunded(costing(2, 3, 1), 0, balance), &funds, "one in a block counts")
 	require.Equal(t, uint64(11), funds.Need.Uint64())
-	drained := p.PopN(1)
-	require.ErrorAs(t, p.PushFunded(costing(2, 3, 1), 0, balance), &funds, "in flight counts")
 	require.ErrorAs(t, p.PushFunded(costing(1, 9, 6), 0, balance), &funds, "a replacement costing more")
 	require.NoError(t, p.PushFunded(costing(1, 9, 4), 0, balance), "a replacement costing less")
 	require.NoError(t, p.PushFunded(costing(2, 3, 1), 0, balance))
-	p.Release(drained)
 	// Spent on L1, the first no longer counts: 4 and 1 held of 5.
 	require.NoError(t, p.PushFunded(costing(3, 4, 0), 1, uint256.NewInt(5)))
 	require.ErrorAs(t, p.PushFunded(costing(4, 5, 1), 1, uint256.NewInt(5)), &funds)
+	over := costing(4, 6, 0)
+	over.Cost.SetAllOne()
+	require.ErrorAs(t, p.PushFunded(over, 1, uint256.NewInt(0).SetAllOne()), &funds, "a sum past 256 bits")
 }
 
-func TestHeldPoolPopN(t *testing.T) {
-	p := NewHeldPool()
-	a, b := addr(0xa), addr(0xb)
-	push(t, p, held(a, 0, Inbound, 1), 0)
-	push(t, p, held(a, 1, Inbound, 2), 0)
-	push(t, p, held(a, 2, Inbound, 3), 0)
-	push(t, p, held(b, 0, Inbound, 4), 0)
-	require.Equal(t, []common.Hash{{1}, {2}, {3}}, hashes(p.PopN(3)))
-	require.Equal(t, []common.Hash{{4}}, hashes(p.PopN(math.MaxInt)))
-}
-
-// TestHeldPoolPushFrontKeepsChainOrder: a batch recovered after a later one
-// of its chain, or a later batch recovered behind a replacement of its
-// chain's first nonce taken while both were released, queues in nonce
-// order; other chains keep their places.
-func TestHeldPoolPushFrontKeepsChainOrder(t *testing.T) {
-	a, b := addr(0xa), addr(0xb)
-	t.Run("an earlier batch recovered first", func(t *testing.T) {
-		p := NewHeldPool()
-		push(t, p, held(a, 0, Inbound, 1), 0)
-		push(t, p, held(a, 1, Inbound, 2), 0)
-		push(t, p, held(a, 2, Inbound, 3), 0)
-		first, later := p.PopN(2), p.PopN(1)
-		push(t, p, held(b, 0, Inbound, 4), 0)
-		p.PushFront(first)
-		p.PushFront(later)
-		require.Equal(t, []common.Hash{{1}, {2}, {3}, {4}}, hashes(p.PopN(math.MaxInt)))
-	})
-	t.Run("behind a replacement", func(t *testing.T) {
-		p := NewHeldPool()
-		push(t, p, held(a, 0, Inbound, 1), 0)
-		first := p.PopN(1)
-		push(t, p, held(a, 1, Inbound, 2), 0)
-		push(t, p, held(a, 2, Inbound, 3), 0)
-		later := p.PopN(2)
-		p.Release(first)
-		p.Release(later)
-		push(t, p, held(a, 0, Inbound, 9), 0)
-		p.PushFront(later)
-		p.PushFront(first)
-		require.Equal(t, []common.Hash{{9}, {2}, {3}}, hashes(p.PopN(math.MaxInt)))
-	})
-}
-
-// TestHeldPoolInvariants drives random sequences: no transaction is in two
-// states, none is lost or duplicated, and each chain stays in nonce order.
+// TestHeldPoolInvariants drives random sequences of everything that changes a
+// held transaction: none is lost or duplicated but by an eviction or a sweep,
+// each chain stays in nonce order, and a drain takes each chain without a gap
+// above its source nonce.
 func TestHeldPoolInvariants(t *testing.T) {
 	for seed := range uint64(192) {
 		r := rand.New(rand.NewPCG(seed, 1))
-		p := NewHeldPool()
-		next := byte(1)
-		var drained []*Held
-		// released are the batches released, each requeued on its own.
-		var released [][]*Held
-		live, composed := map[common.Hash]bool{}, map[common.Hash]bool{}
+		canonical := map[uint64]common.Hash{}
+		p := NewHeldPool(func(n uint64) (common.Hash, bool, error) {
+			h, ok := canonical[n]
+			return h, ok, nil
+		}, log.New())
+		stands := func(b seqsig.BlockID) bool { return canonical[b.Number] == b.Hash }
+		source := map[chainKey]uint64{}
+		next, number := uint16(1), uint64(0)
+		live := map[common.Hash]bool{}
 		for range 1 + r.IntN(159) {
+			k := chainKey{addr(byte(1 + r.IntN(4))), Direction(r.IntN(2))}
 			switch r.IntN(6) {
-			case 0:
-				sender := addr(byte(1 + r.IntN(4)))
-				direction := Direction(r.IntN(2))
+			case 0, 1:
 				p.mu.Lock()
-				nonce, ok := p.nextNonce(chainKey{sender, direction}, 0)
+				nonce, _ := p.nextNonce(k, source[k])
 				p.mu.Unlock()
-				if !ok {
-					nonce = math.MaxUint64
+				if r.IntN(4) == 0 && nonce > source[k] {
+					nonce--
 				}
-				tx := &Held{Hash: common.Hash{31: next}, Sender: sender, Nonce: nonce, Direction: direction}
-				tx.MaxFee.SetUint64(1000)
-				tx.Tip.SetUint64(100)
+				tx := &Held{Hash: common.Hash{byte(next >> 8), byte(next)}, Sender: k.sender, Nonce: nonce, Direction: k.direction}
+				tx.MaxFee.SetUint64(1000 + 200*uint64(next))
+				tx.Tip.SetUint64(100 + 20*uint64(next))
 				next++
-				if p.Push(tx, 0) == nil {
+				before := all(p)
+				if p.Push(tx, source[k]) == nil {
+					for _, old := range before {
+						if old.chainKey() == k && old.Nonce == nonce {
+							delete(live, old.Hash)
+						}
+					}
 					live[tx.Hash] = true
 				}
-			case 1:
-				popped := p.PopN(r.IntN(8))
-				if r.IntN(2) == 0 {
-					p.Composed(popped, uint64(1+r.IntN(4)))
-					for _, tx := range popped {
-						composed[tx.Hash] = true
-					}
-				}
-				drained = append(drained, popped...)
 			case 2:
-				p.PushFront(drained)
-				drained = nil
-			case 3:
-				p.Release(drained)
-				for _, tx := range drained {
-					delete(live, tx.Hash)
+				d := p.Drain(stands, func(s common.Address, d Direction) (uint64, error) { return source[chainKey{s, d}], nil })
+				want := map[chainKey]uint64{}
+				for _, tx := range d.Usable {
+					k := tx.chainKey()
+					n, ok := want[k]
+					if !ok {
+						n = tx.Nonce
+					}
+					require.Equal(t, n, tx.Nonce, "seed %d", seed)
+					want[k] = n + 1
 				}
-				released = append(released, drained)
-				drained = nil
+				require.Equal(t, p.Len(), d.Standing+d.Waiting+d.Skipped+len(d.Usable)+leftBehind(p, d), "seed %d", seed)
+				if len(d.Usable) == 0 {
+					break
+				}
+				number++
+				b := seqsig.BlockID{Number: number, Hash: common.Hash{0xb, byte(next >> 8), byte(next), byte(number)}}
+				p.RecordBlock(d.Usable[:1+r.IntN(len(d.Usable))], b)
+				if r.IntN(2) == 0 {
+					canonical[number] = b.Hash
+				}
+			case 3:
+				// A block joins or leaves the chain.
+				if number > 0 {
+					delete(canonical, 1+uint64(r.IntN(int(number))))
+				}
 			case 4:
-				k := chainKey{addr(byte(1 + r.IntN(4))), Direction(r.IntN(2))}
-				p.mu.Lock()
-				for _, tx := range p.txs {
-					if tx.chainKey() == k {
+				source[k] += uint64(r.IntN(2))
+			case 5:
+				txs := all(p)
+				if len(txs) == 0 {
+					break
+				}
+				tx := txs[r.IntN(len(txs))]
+				if r.IntN(3) > 0 {
+					for _, e := range p.Evict(tx.Hash, built(p, tx)) {
+						delete(live, e.Hash)
+					}
+					break
+				}
+				p.DropFinalized(0, func(s common.Address, d Direction) (uint64, bool) { return source[chainKey{s, d}], true })
+				for _, tx := range txs {
+					if tx.Nonce < source[tx.chainKey()] {
 						delete(live, tx.Hash)
 					}
 				}
-				for h, res := range p.inFlight {
-					if res.chainKey == k {
-						delete(live, h)
-					}
-				}
-				p.mu.Unlock()
-				p.Evict(k.sender, k.direction, 0)
-				// Recovery never returns an evicted transaction.
-				ofK := func(tx *Held) bool { return tx.chainKey() == k }
-				drained = slices.DeleteFunc(drained, ofK)
-				for i := range released {
-					released[i] = slices.DeleteFunc(released[i], ofK)
-				}
-			default:
-				// Settlements rolled out whose postings did not land again.
-				for _, batch := range released {
-					p.PushFront(batch)
-				}
-				p.mu.Lock()
-				for _, tx := range slices.Concat(released...) {
-					if p.byHash[tx.Hash] {
-						live[tx.Hash] = true
-					}
-				}
-				p.mu.Unlock()
-				released = nil
 			}
-			p.mu.Lock()
 			seen := map[common.Hash]bool{}
-			for _, tx := range p.txs {
+			chains := map[chainKey][]uint64{}
+			for _, tx := range all(p) {
 				require.False(t, seen[tx.Hash], "seed %d", seed)
+				require.True(t, p.Holds(tx.Hash), "seed %d", seed)
 				seen[tx.Hash] = true
-			}
-			for h := range p.inFlight {
-				require.False(t, seen[h], "seed %d: %x queued and in flight", seed, h)
-				seen[h] = true
+				chains[tx.chainKey()] = append(chains[tx.chainKey()], tx.Nonce)
 			}
 			require.Equal(t, live, seen, "seed %d", seed)
-			for h, tb := range p.discarded {
-				require.True(t, composed[h], "seed %d: %x discarded, never composed", seed, h)
-				require.NotZero(t, tb.sync, "seed %d", seed)
-			}
-			chains := map[chainKey][]uint64{}
-			for _, tx := range p.txs {
-				k := chainKey{tx.Sender, tx.Direction}
-				chains[k] = append(chains[k], tx.Nonce)
-			}
 			for k, nonces := range chains {
-				require.True(t, slices.IsSorted(nonces) && !hasDup(nonces), "seed %d: %v %v", seed, k, nonces)
+				require.True(t, slices.IsSorted(nonces) && len(slices.Compact(slices.Clone(nonces))) == len(nonces), "seed %d: %v %v", seed, k, nonces)
 			}
-			p.mu.Unlock()
 		}
 	}
 }
 
-func hasDup(s []uint64) bool {
-	for i := 1; i < len(s); i++ {
-		if s[i] == s[i-1] {
-			return true
+// leftBehind counts the transactions d neither took nor counted: usable, above
+// a nonce it leaves.
+func leftBehind(p *HeldPool, d Drained) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, e := range p.entries {
+		if e.block == nil && !e.waiting && !slices.Contains(hashesOf(d.Usable), e.Hash) {
+			n++
 		}
 	}
-	return false
+	return n
 }
 
-// TestHeldPoolHolds: a transaction is held while queued or in flight, and
-// an outbound one a committed Sync block held once evicted.
-func TestHeldPoolHolds(t *testing.T) {
-	p := NewHeldPool()
-	a, b := held(addr(0xa), 0, Outbound, 1), held(addr(0xa), 1, Outbound, 2)
-	require.False(t, p.Holds(a.Hash))
-	require.NoError(t, p.Push(a, 0))
-	require.NoError(t, p.Push(b, 0))
-	require.True(t, p.Holds(a.Hash))
-	p.PopN(1)
-	require.True(t, p.Holds(a.Hash), "in flight")
-	p.Release([]*Held{a})
-	require.True(t, p.Holds(a.Hash), "settled, not final")
-	p.Forget([]*Held{a})
-	require.False(t, p.Holds(a.Hash))
-	in := held(addr(0xb), 0, Inbound, 3)
-	require.NoError(t, p.Push(in, 0))
-	p.Evict(in.Sender, in.Direction, in.Nonce)
-	require.False(t, p.Holds(in.Hash))
-}
-
-// TestHeldPoolKeepsDiscardedComposed: an outbound transaction a committed
-// Sync block held stays the composer's on every path that discards it; one
-// never composed leaves nothing behind.
-func TestHeldPoolKeepsDiscardedComposed(t *testing.T) {
-	sender := addr(0xa)
-	replace := func(t *testing.T, p *HeldPool) { push(t, p, held(sender, 0, Outbound, 9), 0) }
-	for name, c := range map[string]struct {
-		// settled: a batch carried it, so a Sync block held it.
-		settled bool
-		discard func(t *testing.T, p *HeldPool, drained []*Held)
-	}{
-		"evicted while queued": {discard: func(t *testing.T, p *HeldPool, drained []*Held) {
-			p.PushFront(drained)
-			p.Evict(sender, Outbound, 0)
-		}},
-		"evicted in flight": {discard: func(t *testing.T, p *HeldPool, _ []*Held) {
-			p.Evict(sender, Outbound, 0)
-		}},
-		"replaced while queued": {discard: func(t *testing.T, p *HeldPool, drained []*Held) {
-			p.PushFront(drained)
-			replace(t, p)
-		}},
-		"recovered behind a replacement": {settled: true, discard: func(t *testing.T, p *HeldPool, drained []*Held) {
-			replace(t, p)
-			p.PushFront(drained)
-			require.Equal(t, []common.Hash{{9}}, hashes(p.PopN(math.MaxInt)))
-		}},
-		// Sent again while out of the pool, it is queued as a new object.
-		"resubmitted, recovered, evicted": {settled: true, discard: func(t *testing.T, p *HeldPool, drained []*Held) {
-			again := held(sender, 0, Outbound, 1)
-			push(t, p, again, 0)
-			drained[0].Attempts = 2
-			p.PushFront(drained)
-			require.Equal(t, uint32(2), again.Attempts, "its charges carried")
-			p.Evict(sender, Outbound, 0)
-		}},
-	} {
-		for _, composed := range []bool{true, false} {
-			if c.settled && !composed {
-				continue
-			}
-			t.Run(fmt.Sprintf("%s/composed=%t", name, composed), func(t *testing.T) {
-				p := NewHeldPool()
-				push(t, p, held(sender, 0, Outbound, 1), 0)
-				drained := p.PopN(1)
-				if composed {
-					p.Composed(drained, 1)
-				}
-				if c.settled {
-					p.Release(drained)
-				}
-				c.discard(t, p, drained)
-				require.Equal(t, composed, p.Holds(common.Hash{1}))
-			})
-		}
-	}
-}
-
-// TestHeldPoolPrune: a discarded outbound transaction is let go once the
-// Sync block that last held it is final and the rollup spent its nonce,
-// past which the rollup's pool drops it; held again, it leaves no tomb.
-func TestHeldPoolPrune(t *testing.T) {
-	p := NewHeldPool()
-	a, b, c := held(addr(0xa), 0, Outbound, 1), held(addr(0xa), 1, Outbound, 2), held(addr(0xc), 0, Outbound, 3)
-	for _, tx := range []*Held{a, b, c} {
-		push(t, p, tx, 0)
-	}
-	p.Composed(p.PopN(3), 5)
-	p.Evict(a.Sender, Outbound, 0)
-	p.Evict(c.Sender, Outbound, 0)
-	nonces := map[common.Address]uint64{a.Sender: 1}
-	nonce := func(s common.Address) (uint64, error) { return nonces[s], nil }
-	require.ErrorIs(t, p.Prune(func(common.Address) (uint64, error) { return 0, errDown }, 5), errDown)
-	require.True(t, p.Holds(a.Hash), "a failed read lets nothing go")
-	require.NoError(t, p.Prune(nonce, 4))
-	require.True(t, p.Holds(a.Hash), "its Sync block not final")
-	require.NoError(t, p.Prune(nonce, 5))
-	require.False(t, p.Holds(a.Hash))
-	require.True(t, p.Holds(b.Hash))
-	require.True(t, p.Holds(c.Hash))
-	// Composed again in Sync block 7, it is the composer's while held, and
-	// its tomb names block 7 once discarded again.
-	push(t, p, c, 0)
-	p.Composed(p.PopN(1), 7)
-	p.PushFront([]*Held{c})
-	p.Evict(c.Sender, Outbound, 0)
-	nonces[c.Sender] = 1
-	require.NoError(t, p.Prune(nonce, 6))
-	require.True(t, p.Holds(c.Hash))
-	require.NoError(t, p.Prune(nonce, 7))
-	require.False(t, p.Holds(c.Hash))
-}
-
-// TestHeldPoolKeepsComposedOutbound: an outbound transaction composed once
-// stays held when a queued replacement takes its nonce, and a stale one,
-// whose nonce is spent, is let go; an inbound one is not held once released.
-func TestHeldPoolKeepsComposedOutbound(t *testing.T) {
-	p := NewHeldPool()
-	x := held(addr(0xa), 0, Outbound, 1)
-	require.NoError(t, p.Push(x, 0))
-	settled := p.PopN(1)
-	p.Composed(settled, 1)
-	p.Release(settled)
-	y := held(addr(0xa), 0, Outbound, 2)
-	y.MaxFee.SetUint64(100)
-	y.Tip.SetUint64(100)
-	require.NoError(t, p.Push(y, 0))
-	p.PushFront([]*Held{x})
-	require.True(t, p.Holds(x.Hash), "dropped for the replacement, still composed")
-	require.Equal(t, []*Held{y}, p.PopN(math.MaxInt))
-	p.mu.Lock()
-	_, discarded := p.discarded[x.Hash]
-	require.True(t, discarded, "tombstoned")
-	require.Nil(t, p.settled[x.Hash], "no ledger entry is left to forget it")
-	p.mu.Unlock()
-
-	stale := held(addr(0xb), 0, Outbound, 3)
-	require.NoError(t, p.Push(stale, 0))
-	p.Drop(p.PopN(1))
-	require.False(t, p.Holds(stale.Hash))
-
-	in := held(addr(0xc), 0, Inbound, 4)
-	require.NoError(t, p.Push(in, 0))
-	p.Release(p.PopN(1))
-	require.False(t, p.Holds(in.Hash))
-}
-
-// TestHeldPoolPushFrontLeavesALaterCopy: a transaction drained earlier
-// returns to the front unless a copy sent again since owns its hash, in
-// flight or settled; its own reservation, still in flight, is released; a
-// queued copy takes what it counted.
-func TestHeldPoolPushFrontLeavesALaterCopy(t *testing.T) {
-	a := addr(0xa)
-	for _, c := range []struct {
-		name string
-		// later puts a copy of old's hash in the state it names.
-		later  func(p *HeldPool, copy *Held)
-		queued func(old, copy *Held) []*Held
-		holder func(old, copy *Held) *Held // the owner of the hold after
-	}{
-		{name: "released", queued: func(old, _ *Held) []*Held { return []*Held{old} }},
-		{name: "a later copy in flight", later: func(p *HeldPool, copy *Held) {
-			require.NoError(t, p.Push(copy, 0))
-			p.PopN(1)
-		}, holder: func(_, copy *Held) *Held { return copy }},
-		{name: "a later copy settled", later: func(p *HeldPool, copy *Held) {
-			require.NoError(t, p.Push(copy, 0))
-			p.Release(p.PopN(1))
-		}, holder: func(_, copy *Held) *Held { return copy }},
-		{
-			name: "a later copy queued", later: func(p *HeldPool, copy *Held) { require.NoError(t, p.Push(copy, 0)) },
-			queued: func(_, copy *Held) []*Held { return []*Held{copy} },
-		},
-		{name: "its own reservation", later: func(p *HeldPool, _ *Held) {}, queued: func(old, _ *Held) []*Held { return []*Held{old} }},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			p := NewHeldPool()
-			old := held(a, 0, Outbound, 1)
-			old.Attempts, old.sync = 2, 7
-			require.NoError(t, p.Push(old, 0))
-			p.PopN(1)
-			if c.name != "its own reservation" {
-				p.Release([]*Held{old})
-			}
-			copy := held(a, 0, Outbound, 1)
-			if c.later != nil {
-				c.later(p, copy)
-			}
-			p.PushFront([]*Held{old})
-			var want []*Held
-			if c.queued != nil {
-				want = c.queued(old, copy)
-			}
-			got := p.PopN(math.MaxInt)
-			if len(want) == 0 {
-				require.Empty(t, got)
-			} else {
-				require.Equal(t, want, got)
-			}
-			if c.name == "a later copy queued" {
-				require.Equal(t, uint32(2), copy.Attempts, "the queued copy takes the attempts counted")
-				require.Equal(t, uint64(7), copy.sync)
-			}
-			if c.holder != nil {
-				p.mu.Lock()
-				r, inFlight := p.inFlight[old.Hash]
-				s := p.settled[old.Hash]
-				p.mu.Unlock()
-				require.True(t, (inFlight && r.owner == c.holder(old, copy)) || s == c.holder(old, copy), "the later copy keeps its hold")
-				p.Drop([]*Held{old})
-				require.True(t, p.Holds(old.Hash), "dropping the old copy leaves the later one's")
-				p.Drop([]*Held{copy})
-				p.Forget([]*Held{copy})
-				require.False(t, p.Holds(old.Hash), "the old copy holds nothing")
-			}
-		})
-	}
-}
-
-// TestHeldPoolRecoveryLeavesALaterCopy: recovering a settlement an L1 reorg
-// rolled out leaves the hold of a copy sent again since; releasing the old
-// copy keeps the later one's hold.
-func TestHeldPoolRecoveryLeavesALaterCopy(t *testing.T) {
-	p := NewHeldPool()
-	old := held(addr(0xa), 0, Outbound, 1)
-	require.NoError(t, p.Push(old, 0))
-	p.Release(p.PopN(1))
-	later := held(addr(0xa), 0, Outbound, 1)
-	require.NoError(t, p.Push(later, 0))
-	p.PopN(1)
-	p.PushFront([]*Held{old})
-	require.Zero(t, p.Len(), "the old copy is not queued beside the later one")
-	p.mu.Lock()
-	require.Same(t, later, p.inFlight[old.Hash].owner)
-	p.mu.Unlock()
-	p.Release([]*Held{later})
-	p.Release([]*Held{old})
-	p.mu.Lock()
-	require.Same(t, later, p.settled[old.Hash])
-	p.mu.Unlock()
-	p.Forget([]*Held{old})
-	require.True(t, p.Holds(old.Hash), "the later copy is held until its own finality")
-	p.Forget([]*Held{later})
-	require.False(t, p.Holds(old.Hash))
-}
-
-// TestHeldPoolYieldsToALaterCopy: a transaction whose hash a copy sent
-// again since holds is left to that copy: the copy takes the Sync block it
-// composed in, tombed when the copy is evicted in flight or queued; a
-// replacement of its nonce drops the rest of its chain.
-func TestHeldPoolYieldsToALaterCopy(t *testing.T) {
-	a := addr(0xa)
-	for _, requeued := range []bool{false, true} {
-		t.Run(fmt.Sprintf("the copy takes the Sync block, requeued=%v", requeued), func(t *testing.T) {
-			p := NewHeldPool()
-			old := held(a, 0, Outbound, 1)
-			push(t, p, old, 0)
-			p.Composed(p.PopN(1), 7)
-			p.Release([]*Held{old})
-			later := held(a, 0, Outbound, 1)
-			push(t, p, later, 0)
-			p.PopN(1)
-			p.PushFront([]*Held{old})
-			if requeued {
-				p.PushFront([]*Held{later})
-			}
-			p.Evict(a, Outbound, 0)
-			require.True(t, p.Holds(old.Hash), "Sync block 7 held it")
-		})
-	}
-	t.Run("a replacement drops the chain behind it", func(t *testing.T) {
-		p := NewHeldPool()
-		x, y := held(a, 0, Outbound, 1), held(a, 1, Outbound, 2)
-		push(t, p, x, 0)
-		push(t, p, y, 0)
-		p.Release(p.PopN(2))
-		push(t, p, held(a, 0, Outbound, 1), 0)
-		p.Release(p.PopN(1))
-		// Admitted on a nonce read before the settlement.
-		push(t, p, held(a, 0, Outbound, 9), 0)
-		p.PushFront([]*Held{x, y})
-		require.Equal(t, []common.Hash{{9}}, hashes(p.PopN(math.MaxInt)))
-	})
-}
-
-// TestHeldPoolPushesConcurrently: the fronts push at once; each admitted
-// copy gets its own place in the pool's order.
+// TestHeldPoolPushesConcurrently: the fronts push while a drain runs; each
+// transaction admitted has its place.
 func TestHeldPoolPushesConcurrently(t *testing.T) {
-	p := NewHeldPool()
+	p := poolOn()
 	var wg sync.WaitGroup
-	txs, errs := make([]*Held, 8), make([]error, 8)
-	for i := range txs {
-		txs[i] = held(addr(byte(0x10+i)), 0, Outbound, byte(0x10+i))
-		wg.Go(func() { errs[i] = p.Push(txs[i], 0) })
+	errs := make([]error, 8)
+	for i := range errs {
+		wg.Go(func() { errs[i] = p.Push(held(addr(byte(0x10+i)), 0, Outbound, byte(0x10+i)), 0) })
+		wg.Go(func() { p.Drain(on(), nonces(0)) })
 	}
 	wg.Wait()
-	for _, err := range errs {
-		require.NoError(t, err)
-	}
-	seen := map[uint64]bool{}
-	for _, tx := range txs {
-		require.NotZero(t, tx.seq)
-		require.False(t, seen[tx.seq], "seq %d twice", tx.seq)
-		seen[tx.seq] = true
-	}
+	require.NoError(t, errors.Join(errs...))
+	require.Len(t, p.Drain(on(), nonces(0)).Usable, len(errs))
 }

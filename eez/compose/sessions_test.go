@@ -23,12 +23,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-
-	"github.com/erigontech/erigon/eez/compose/composepb"
 )
 
 // The session tests are ported from eez-rollup0
-// crates/eez-compose-rpc/src/sessions.rs and outbox.rs at 4e99732.
+// crates/eez-compose-rpc/src/sessions.rs at 4c29db4.
 
 func instance(b byte) Instance {
 	var i Instance
@@ -51,12 +49,12 @@ func TestStrikeRanksLastForTheNextTickets(t *testing.T) {
 }
 
 // TestReconnectKeepsItsSessionsFirstTicket: a session ranks as newly joined
-// for its first tickets. Its process reconnecting keeps its first ticket; a
-// new process starts its own, and one without a session ranks as newly
-// joined.
+// for its first tickets. Its process reconnecting keeps its id and first
+// ticket; a new process starts its own, and one without a session ranks as
+// newly joined.
 func TestReconnectKeepsItsSessionsFirstTicket(t *testing.T) {
 	var s sessions
-	_, err := s.subscribe(instance(1), "", 5)
+	first, err := s.subscribe(instance(1), "", 5)
 	require.NoError(t, err)
 	lastNew := uint64(5 + NewlyJoinedTickets - 1)
 	require.Equal(t, NewlyJoined, s.standing(instance(1), lastNew))
@@ -65,8 +63,10 @@ func TestReconnectKeepsItsSessionsFirstTicket(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, again.fresh)
 	require.NotNil(t, again.replaced, "the older subscription is ended")
-	_, err = s.subscribe(instance(2), "", 50)
+	require.Equal(t, first.session, again.session)
+	other, err := s.subscribe(instance(2), "", 50)
 	require.NoError(t, err)
+	require.NotEqual(t, first.session, other.session)
 	require.Equal(t, Established, s.standing(instance(1), 50))
 	require.Equal(t, NewlyJoined, s.standing(instance(2), 50))
 	require.Equal(t, Established, s.standing(instance(2), 50+NewlyJoinedTickets))
@@ -113,21 +113,12 @@ func TestSessionsTableFull(t *testing.T) {
 	require.Len(t, s.table, MaxComposers)
 	require.Nil(t, s.get(instance(3)))
 	require.NotNil(t, s.get(instance(6)))
-}
-
-// TestRefusedProcessStaysRefused: a process refused for its unacknowledged
-// frames is refused FAILED_PRECONDITION when it subscribes again; a new
-// process gets a new numbering.
-func TestRefusedProcessStaysRefused(t *testing.T) {
-	var s sessions
-	first, err := s.subscribe(instance(1), "", 0)
+	s.unsubscribe(ids[0])
+	back, err := s.subscribe(instance(3), "", 0)
 	require.NoError(t, err)
-	require.NotNil(t, s.refuse(instance(1)))
-	_, err = s.subscribe(instance(1), "", 0)
-	require.Equal(t, codes.FailedPrecondition, status.Code(err))
-	other, err := s.subscribe(instance(2), "", 0)
-	require.NoError(t, err)
-	require.Greater(t, other.numbering, first.numbering)
+	require.NotEqual(t, j.evicted.id, back.session, "the process came back in a new session")
+	require.Nil(t, s.in(instance(3), j.evicted.id))
+	require.NotNil(t, s.in(instance(3), back.session))
 }
 
 // TestLogName: a composer is logged by its name, capped and with control
@@ -138,26 +129,19 @@ func TestLogName(t *testing.T) {
 	require.Len(t, []rune(logName(strings.Repeat("é", 100), instance(1))), maxNameChars)
 }
 
-// TestOutbox: frames are numbered from 1 and kept until acknowledged in their
-// numbering; an acknowledgement in another numbering drops nothing, and one
-// past MaxUnacknowledged is refused.
-func TestOutbox(t *testing.T) {
-	o := outbox{numbering: 3}
-	for range 3 {
-		_, ok := o.push(1, &composepb.Frame{Kind: &composepb.Frame_Dispose{Dispose: &composepb.Dispose{}}})
-		require.True(t, ok)
+// TestQueueFrame: frames queue in order for a connected session's writer, up
+// to frameQueue; one for a full queue or a disconnected session is dropped.
+func TestQueueFrame(t *testing.T) {
+	var s sessions
+	j, err := s.subscribe(instance(1), "", 0)
+	require.NoError(t, err)
+	for b := range byte(frameQueue) {
+		require.Empty(t, s.get(instance(1)).queueFrame(disposing(b)))
 	}
-	require.False(t, o.acknowledge(2, 1))
-	require.Len(t, o.frames, 3)
-	require.True(t, o.acknowledge(3, 1))
-	after := o.after(2)
-	require.Len(t, after, 1)
-	require.Equal(t, uint64(3), after[0].GetSeq())
-	require.Equal(t, uint64(1), after[0].GetRollupId())
-	for len(o.frames) < MaxUnacknowledged {
-		_, ok := o.push(1, &composepb.Frame{})
-		require.True(t, ok)
+	require.Contains(t, s.get(instance(1)).queueFrame(disposing(0xff)), "full")
+	for b := range byte(frameQueue) {
+		require.Equal(t, disposing(b), <-j.frames)
 	}
-	_, ok := o.push(1, &composepb.Frame{})
-	require.False(t, ok)
+	s.unsubscribe(j.id)
+	require.Contains(t, s.get(instance(1)).queueFrame(disposing(1)), "disconnected")
 }
