@@ -972,7 +972,7 @@ func listenHostPort(host string, port int) string {
 
 // engineBodyLimit is above the user RPC limit: a newPayload carries the block access list,
 // which can outgrow it.
-const engineBodyLimit = 128 * datasize.MB
+const engineBodyLimit = int64(128 * datasize.MB)
 
 func createEngineListener(cfg *httpcfg.HttpCfg, engineApi []rpc.API, logger log.Logger) (*http.Server, *rpc.Server, string, error) {
 	engineHttpEndpoint := "tcp://" + listenHostPort(cfg.AuthRpcHTTPListenAddress, cfg.AuthRpcPort)
@@ -980,7 +980,7 @@ func createEngineListener(cfg *httpcfg.HttpCfg, engineApi []rpc.API, logger log.
 	engineSrv := rpc.NewServer(cfg.RpcBatchConcurrency, cfg.TraceRequests, cfg.DebugSingleRequest, true, logger, cfg.RPCSlowLogThreshold)
 	engineSrv.SetBatchLimit(cfg.BatchLimit)
 	engineSrv.SetSubscriptionLimit(cfg.SubscriptionLimit)
-	engineSrv.SetBodyLimit(int64(engineBodyLimit.Bytes()))
+	engineSrv.SetBodyLimit(engineBodyLimit)
 
 	if err := node.RegisterApisFromWhitelist(engineApi, nil, engineSrv, true, logger); err != nil {
 		return nil, nil, "", fmt.Errorf("could not start register RPC engine api: %w", err)
