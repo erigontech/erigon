@@ -161,6 +161,13 @@ const (
 	// a code write or delete dropped while the account's code hash changed.
 	CodeHash Check = "CodeHash"
 
+	// CommitmentClaims asks the store for every child record a commitment record names.
+	// A non-leaf child nibble carries a hash, and that hash asserts a record at the child's
+	// path, so a delete marker there, or nothing at all, is a disagreement the trie cannot
+	// be folded over. Reads records as the store resolves them, newest layer first, so a
+	// parent a newer file or an unwind replaced makes no claim.
+	CommitmentClaims Check = "CommitmentClaims"
+
 	// StorageOfAbsentAccount verifies that an account absent before a txNum of the accounts
 	// history files has no storage as of that txNum. Catches a destroyed account whose storage
 	// history misses the wipe in the destroying tx.
@@ -176,7 +183,7 @@ var FastChecks = []Check{
 }
 
 var (
-	SlowChecks       = []Check{CaplinBlocks, CaplinState, CaplinBlobSidecars, StateVerify, HistoryVi, CodeHash, StorageOfAbsentAccount}
+	SlowChecks       = []Check{CaplinBlocks, CaplinState, CaplinBlobSidecars, StateVerify, HistoryVi, CodeHash, StorageOfAbsentAccount, CommitmentClaims}
 	DeprecatedChecks = []Check{
 		CommitmentKvDeref, // StateVerify - will overcome
 		StateProgress,

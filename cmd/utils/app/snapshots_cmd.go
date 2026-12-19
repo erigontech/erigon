@@ -1797,6 +1797,8 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 			return integrity.CheckCommitmentKvi(ctx, scCopy, db, cache, failFast, logger)
 		case integrity.CommitmentKvDeref:
 			return integrity.CheckCommitmentKvDeref(ctx, db, cache, failFast, logger)
+		case integrity.CommitmentClaims:
+			return integrity.CheckCommitmentClaims(ctx, db, failFast, logger)
 		case integrity.CommitmentHistVal:
 			if !commitmentHistoryEnabled {
 				return fmt.Errorf("%w: commitment history is not enabled on this datadir", integrity.ErrSkipped)
