@@ -209,12 +209,12 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 		// buffered into a sorted BTree, so iteration order is not load-bearing.
 		if dbg.TraceApply {
 			slices.SortFunc(entries, func(a, b *addrState) int {
-				av, bv := a.addr.Value(), b.addr.Value()
-				return bytes.Compare(av[:], bv[:])
+				return a.addr.Value().Cmp(b.addr.Value())
 			})
 		}
 		for _, d := range entries {
 			addr := d.addr
+			address := addr.Value()
 			// A balance write stamped ValueDeleted is the removal verdict (a burning
 			// self-destruct or an EIP-161 empty): drop the address's other field/storage
 			// writes so it reaches the pure-delete branch below (a raw versionMap view
@@ -230,17 +230,12 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 				d.code = nil
 				d.codeWritten = false
 				d.storage = nil
-			}
-			address := addr.Value()
-
-			if d.selfDestruct || d.balanceDeleted {
 				if dbg.TraceApply && (trace || dbg.TraceAccount(addr.Value())) {
 					fmt.Printf("%d apply:del code+storage: %x\n", blockNum, addr)
 				}
 				// An EIP-8246 self-destruct keeps its balance write; the record
 				// survives only when a non-zero balance is left to preserve.
-				sdPreservedBalance := d.balance.Ok && !d.balance.Value.IsZero()
-				pureDelete := !sdPreservedBalance && !d.nonce.Ok && !d.incarnation.Ok && !d.codeHash.Ok
+				pureDelete := !d.balance.Ok || d.balance.Value.IsZero()
 				committed, err := committedAccount(domains, roTx, address[:])
 				if err != nil {
 					return err

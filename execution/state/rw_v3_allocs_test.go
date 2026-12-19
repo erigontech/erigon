@@ -649,7 +649,7 @@ func TestApplyGroupReset(t *testing.T) {
 	group := applyGroups.Get().(*applyGroup)
 	for _, n := range []int{2, 2 * vwMaxCells, 1} {
 		for i := range n {
-			addr := accounts.InternAddress(common.Address{18: byte(i >> 8), 19: byte(i)})
+			addr := toAddr([]byte{byte(i >> 8), byte(i)})
 			entry := group.ensure(addr)
 			require.Equal(t, addrState{addr: addr}, *entry)
 			entry.code = []byte{1}

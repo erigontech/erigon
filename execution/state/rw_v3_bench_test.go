@@ -21,7 +21,6 @@ import (
 
 	"github.com/holiman/uint256"
 
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/notifications"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -65,15 +64,14 @@ func BenchmarkApplyWritesAccounts(b *testing.B) {
 			for j := range views {
 				ws := &WriteSet{}
 				for i := range tc.n {
-					addr := accounts.InternAddress(common.Address{18: byte(i >> 8), 19: byte(i)})
+					addr := toAddr([]byte{byte(i >> 8), byte(i)})
 					ws.SetBalance(addr, &VersionedWrite[uint256.Int]{
 						WriteHeader: WriteHeader{Address: addr, Path: BalancePath},
 						Val:         *uint256.NewInt(uint64(i + j + 1)),
 					})
 					if tc.storage {
-						key := accounts.InternKey(common.Hash{})
-						ws.SetStorage(addr, key, &VersionedWrite[uint256.Int]{
-							WriteHeader: WriteHeader{Address: addr, Path: StoragePath, Key: key},
+						ws.SetStorage(addr, accounts.ZeroKey, &VersionedWrite[uint256.Int]{
+							WriteHeader: WriteHeader{Address: addr, Path: StoragePath, Key: accounts.ZeroKey},
 							Val:         *uint256.NewInt(uint64(j + 1)),
 						})
 					}
