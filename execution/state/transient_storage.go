@@ -76,9 +76,9 @@ func (t transientStorage) restore(addr accounts.Address, slot int, value uint256
 }
 
 // Get gets the transient storage for `key` at the given `addr`.
-func (t transientStorage) Get(addr accounts.Address, key TransientKey) uint256.Int {
+func (t transientStorage) Get(addr accounts.Address, key *TransientKey) uint256.Int {
 	if s := t[addr]; s != nil {
-		if i := s.find(&key); i >= 0 {
+		if i := s.find(key); i >= 0 {
 			return s.values[i]
 		}
 	}

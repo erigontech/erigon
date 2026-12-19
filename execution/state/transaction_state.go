@@ -1865,7 +1865,7 @@ func (ts *TransactionState) HasTransientSlots(addr accounts.Address) bool {
 }
 
 // GetTransientState gets transient storage for a given account.
-func (ts *TransactionState) GetTransientState(addr accounts.Address, key TransientKey) uint256.Int {
+func (ts *TransactionState) GetTransientState(addr accounts.Address, key *TransientKey) uint256.Int {
 	return ts.transientStorage.Get(addr, key)
 }
 
