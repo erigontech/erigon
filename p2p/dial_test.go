@@ -30,6 +30,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/mclock"
 	"github.com/erigontech/erigon/common/testlog"
@@ -411,6 +413,33 @@ func TestDialSchedStaticReAddNetRestrict(t *testing.T) {
 			wantNewDials: []*enode.Node{allowed},
 		},
 	})
+}
+
+// This test checks that inbound connections and dials use the same record of a static
+// node after it is added again.
+func TestDialSchedLookupStaticAfterReAdd(t *testing.T) {
+	t.Parallel()
+
+	id := uintID(0x01)
+	known := newNode(id, "127.0.2.1:30303")
+	config := dialConfig{netRestrict: new(netutil.Netlist), dialer: newDialTestDialer()}
+	config.netRestrict.Add("127.0.2.0/24")
+	for name, test := range map[string]struct{ added, want *enode.Node }{
+		"moved":      {newNode(id, "127.0.2.2:30303"), newNode(id, "127.0.2.2:30303")},
+		"no address": {newNode(id, ""), known},
+		"no port":    {newNode(id, "127.0.2.2:0"), known},
+		"forbidden":  {newNode(id, "127.0.0.1:30303"), known},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := newDialScheduler(config, newDialTestIterator(), nil, 66)
+			defer d.stop()
+
+			d.addStatic(known)
+			d.addStatic(test.added)
+			require.Equal(t, test.want.String(), d.lookupStatic(id).String())
+		})
+	}
 }
 
 // This test checks that past dials are not retried for some time.

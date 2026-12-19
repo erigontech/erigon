@@ -210,9 +210,14 @@ func (d *dialScheduler) stop() {
 	d.wg.Wait()
 }
 
-// addStatic adds a static dial candidate.
+// addStatic adds a static dial candidate. A known one is updated, unless n has no
+// endpoint that may be dialed.
 func (d *dialScheduler) addStatic(n *enode.Node) {
 	d.staticByIDMu.Lock()
+	if d.staticByID[n.ID()] != nil && !d.hasAllowedEndpoint(n) {
+		d.staticByIDMu.Unlock()
+		return
+	}
 	if d.staticByID == nil {
 		d.staticByID = make(map[enode.ID]*enode.Node)
 	}
@@ -354,7 +359,9 @@ loop:
 			id := node.ID()
 			known, exists := d.static[id]
 			d.log.Trace("[p2p] Adding static node", "id", id, "ip", node.IP(), "added", !exists)
-			if exists && !d.staticMoved(known, node) {
+			// Compare with the added record, not with dest, so that repeating the same
+			// request does not discard an endpoint found by discovery.
+			if exists && node.String() == known.added.String() {
 				continue loop
 			}
 			task := newDialTask(node, staticDialedConn)
@@ -485,13 +492,10 @@ func (d *dialScheduler) checkDial(n *enode.Node) error {
 	return nil
 }
 
-// staticMoved reports whether adding n again gives the static node a new endpoint that
-// may be dialed. It compares with the added record, not with dest, so that repeating
-// the same request does not discard an endpoint found by discovery.
-func (d *dialScheduler) staticMoved(task *dialTask, n *enode.Node) bool {
-	_, hasEndpoint := n.TCPEndpoint()
-	allowed := d.netRestrict == nil || d.netRestrict.ContainsAddr(n.IPAddr())
-	return hasEndpoint && allowed && n.String() != task.added.String()
+// hasAllowedEndpoint reports whether n has a TCP endpoint that netRestrict allows.
+func (d *dialScheduler) hasAllowedEndpoint(n *enode.Node) bool {
+	_, ok := n.TCPEndpoint()
+	return ok && (d.netRestrict == nil || d.netRestrict.ContainsAddr(n.IPAddr()))
 }
 
 // startStaticDials starts n static dial tasks.
