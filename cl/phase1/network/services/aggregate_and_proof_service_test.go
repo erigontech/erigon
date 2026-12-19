@@ -2263,6 +2263,28 @@ func TestAggregateAndProofCommitteeIndexOutOfRangeOrder(t *testing.T) {
 	}
 }
 
+func TestAggregateAndProofCommitteeIndexBetweenExactCountAndBound(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	cfg := s.BeaconConfig()
+	exited := solid.NewValidatorFromParameters(common.Bytes48{}, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, 0, 0)
+	for s.ValidatorLength() < int(2*cfg.SlotsPerEpoch*cfg.TargetCommitteeSize) {
+		require.NoError(t, s.AddValidator(exited, 0))
+	}
+	data.CommitteeIndex = s.CommitteeCount(data.Target.Epoch)
+	require.Less(t, data.CommitteeIndex, s.MaxCommitteeCount())
+
+	aggService, sd, fcu := setupAggregateAndProofTest(t)
+	impl := aggService.(*aggregateAndProofServiceImpl)
+	require.NoError(t, sd.OnHeadState(s))
+	fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+
+	impl.ethClock = clockAtSlot(cfg, data.Slot, 0)
+	require.ErrorIs(t, aggService.ProcessMessage(t.Context(), nil, agg), errCommitteeIndexOutOfRange)
+	impl.ethClock = clockAtSlot(cfg, data.Slot+3*cfg.SlotsPerEpoch, 0)
+	require.ErrorIs(t, aggService.ProcessMessage(t.Context(), nil, agg), ErrIgnore)
+}
+
 func TestAggregateAndProofSecondAggregateOfAnAggregatorInOneBatchIsIgnored(t *testing.T) {
 	saveSignatureGlobals(t)
 	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
