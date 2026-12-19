@@ -331,6 +331,12 @@ func addSszTests() {
 		With("BuilderExitRequests", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.BuilderExitRequest] {
 			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion).BuilderExits
 		})).
+		With("BuilderPQRegistrationRequests", hezeListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.BuilderPQRegistrationRequest] {
+			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion).BuilderPQRegistrations
+		})).
+		With("ValidatorPQRegistrationRequests", hezeListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest] {
+			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion).ValidatorPQRegistrations
+		})).
 		With("CellsBitList", gloasListSSZStatic(func(*clparams.BeaconChainConfig) progressiveBitList {
 			return progressiveBitList{cltypes.NewPartialDataColumnSidecar(clparams.GloasVersion).CellsPresentBitmap}
 		})).

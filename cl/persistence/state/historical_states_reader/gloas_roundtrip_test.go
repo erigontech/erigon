@@ -967,8 +967,8 @@ func TestReadHistoricalState_HezePQRegistrations(t *testing.T) {
 	fixture := seedHistoricalState(t, &cfg, slot, clparams.HezeVersion)
 
 	expected := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
-	expected.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 3, PQData: common.Bytes72{1}})
-	expected.Builders.Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{2}, PQData: common.Bytes36{3}})
+	expected.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 3, PQData: common.Bytes80{1}})
+	expected.Builders.Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{2}, PQData: common.Bytes40{3}})
 
 	tx, err := fixture.db.BeginRw(context.Background())
 	require.NoError(t, err)
@@ -1079,7 +1079,7 @@ func TestReadPQRegistrationsAppliesDiffsOnFullRow(t *testing.T) {
 		return r
 	}
 	builder := func(pubkey byte) *solid.BuilderPQRegistration {
-		return &solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{pubkey}, PQData: common.Bytes36{1}}
+		return &solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{pubkey}, PQData: common.Bytes40{1}}
 	}
 
 	// slot -> lists live at that slot; the row stored at the slot is a full row for slot 0 and a diff otherwise.

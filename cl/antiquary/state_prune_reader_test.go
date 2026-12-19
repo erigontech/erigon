@@ -443,21 +443,21 @@ func TestPrunePQRegistrationsReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 	}{
 		{slot: 0},
 		{1_000, func(l *solid.PQRegistrations) {
-			l.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 7, PQData: common.Bytes72{1}})
+			l.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 7, PQData: common.Bytes80{1}})
 		}},
 		{slot: dump},
 		{1_700, func(l *solid.PQRegistrations) {
-			l.Validators.Set(0, &solid.ValidatorPQRegistration{ValidatorIndex: 1, PQData: common.Bytes72{2}})
+			l.Validators.Set(0, &solid.ValidatorPQRegistration{ValidatorIndex: 1, PQData: common.Bytes80{2}})
 			l.Builders.Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{3}})
 		}},
 		{2_050, func(l *solid.PQRegistrations) {
-			l.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 9, PQData: common.Bytes72{4}})
+			l.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 9, PQData: common.Bytes80{4}})
 		}},
 	}
 	expected := make(map[uint64][]byte, len(targets))
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 		cur := newLists()
-		cur.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1, PQData: common.Bytes72{1}})
+		cur.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1, PQData: common.Bytes80{1}})
 		for _, step := range steps {
 			slot := step.slot
 			prev := &solid.PQRegistrations{Validators: cur.Validators.ShallowCopy(), Builders: cur.Builders.ShallowCopy()}

@@ -17,6 +17,8 @@
 package solid
 
 import (
+	"encoding/binary"
+
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
@@ -39,16 +41,22 @@ var (
 )
 
 const (
-	SizeValidatorPQRegistrationRequest = length.Addr + length.Bytes48 + length.Bytes72
-	SizeBuilderPQRegistrationRequest   = length.Addr + length.Bytes48 + length.Bytes36
-	SizeValidatorPQRegistration        = 8 + length.Bytes72
-	SizeBuilderPQRegistration          = length.Bytes48 + length.Bytes36
+	SizeValidatorPQRegistrationRequest = length.Addr + length.Bytes48 + length.Bytes80 + 2
+	SizeBuilderPQRegistrationRequest   = length.Addr + length.Bytes48 + length.Bytes40
+	SizeValidatorPQRegistration        = 8 + length.Bytes80 + 8 + 2 + 8
+	SizeBuilderPQRegistration          = length.Bytes48 + length.Bytes40 + 8
 )
+
+func sweepThresholdBytes(v uint16) (b [2]byte) {
+	binary.LittleEndian.PutUint16(b[:], v)
+	return b
+}
 
 type ValidatorPQRegistrationRequest struct {
 	SourceAddress   common.Address `json:"source_address"`
 	ValidatorPubkey common.Bytes48 `json:"validator_pubkey"`
-	PQData          common.Bytes72 `json:"pq_data"`
+	PQData          common.Bytes80 `json:"pq_data"`
+	SweepThreshold  uint16         `json:"sweep_threshold,string"`
 }
 
 func (p *ValidatorPQRegistrationRequest) EncodingSizeSSZ() int {
@@ -56,11 +64,17 @@ func (p *ValidatorPQRegistrationRequest) EncodingSizeSSZ() int {
 }
 
 func (p *ValidatorPQRegistrationRequest) EncodeSSZ(buf []byte) ([]byte, error) {
-	return ssz2.MarshalSSZ(buf, p.SourceAddress[:], p.ValidatorPubkey[:], p.PQData[:])
+	threshold := sweepThresholdBytes(p.SweepThreshold)
+	return ssz2.MarshalSSZ(buf, p.SourceAddress[:], p.ValidatorPubkey[:], p.PQData[:], threshold[:])
 }
 
 func (p *ValidatorPQRegistrationRequest) DecodeSSZ(buf []byte, version int) error {
-	return ssz2.UnmarshalSSZ(buf, version, p.SourceAddress[:], p.ValidatorPubkey[:], p.PQData[:])
+	var threshold [2]byte
+	if err := ssz2.UnmarshalSSZ(buf, version, p.SourceAddress[:], p.ValidatorPubkey[:], p.PQData[:], threshold[:]); err != nil {
+		return err
+	}
+	p.SweepThreshold = binary.LittleEndian.Uint16(threshold[:])
+	return nil
 }
 
 func (p *ValidatorPQRegistrationRequest) Clone() clonable.Clonable {
@@ -68,7 +82,8 @@ func (p *ValidatorPQRegistrationRequest) Clone() clonable.Clonable {
 }
 
 func (p *ValidatorPQRegistrationRequest) HashSSZ() ([32]byte, error) {
-	return merkle_tree.HashTreeRoot(p.SourceAddress[:], p.ValidatorPubkey[:], p.PQData[:])
+	threshold := sweepThresholdBytes(p.SweepThreshold)
+	return merkle_tree.HashTreeRoot(p.SourceAddress[:], p.ValidatorPubkey[:], p.PQData[:], threshold[:])
 }
 
 func (p *ValidatorPQRegistrationRequest) Static() bool {
@@ -78,7 +93,7 @@ func (p *ValidatorPQRegistrationRequest) Static() bool {
 type BuilderPQRegistrationRequest struct {
 	SourceAddress common.Address `json:"source_address"`
 	BuilderPubkey common.Bytes48 `json:"builder_pubkey"`
-	PQData        common.Bytes36 `json:"pq_data"`
+	PQData        common.Bytes40 `json:"pq_data"`
 }
 
 func (p *BuilderPQRegistrationRequest) EncodingSizeSSZ() int {
@@ -107,7 +122,10 @@ func (p *BuilderPQRegistrationRequest) Static() bool {
 
 type ValidatorPQRegistration struct {
 	ValidatorIndex uint64         `json:"validator_index,string"`
-	PQData         common.Bytes72 `json:"pq_data"`
+	PQData         common.Bytes80 `json:"pq_data"`
+	TargetIndex    uint64         `json:"target_index,string"`
+	SweepThreshold uint16         `json:"sweep_threshold,string"`
+	Slot           uint64         `json:"slot,string"`
 }
 
 func (p *ValidatorPQRegistration) EncodingSizeSSZ() int {
@@ -115,11 +133,17 @@ func (p *ValidatorPQRegistration) EncodingSizeSSZ() int {
 }
 
 func (p *ValidatorPQRegistration) EncodeSSZ(buf []byte) ([]byte, error) {
-	return ssz2.MarshalSSZ(buf, &p.ValidatorIndex, p.PQData[:])
+	threshold := sweepThresholdBytes(p.SweepThreshold)
+	return ssz2.MarshalSSZ(buf, &p.ValidatorIndex, p.PQData[:], &p.TargetIndex, threshold[:], &p.Slot)
 }
 
 func (p *ValidatorPQRegistration) DecodeSSZ(buf []byte, version int) error {
-	return ssz2.UnmarshalSSZ(buf, version, &p.ValidatorIndex, p.PQData[:])
+	var threshold [2]byte
+	if err := ssz2.UnmarshalSSZ(buf, version, &p.ValidatorIndex, p.PQData[:], &p.TargetIndex, threshold[:], &p.Slot); err != nil {
+		return err
+	}
+	p.SweepThreshold = binary.LittleEndian.Uint16(threshold[:])
+	return nil
 }
 
 func (p *ValidatorPQRegistration) Clone() clonable.Clonable {
@@ -127,7 +151,8 @@ func (p *ValidatorPQRegistration) Clone() clonable.Clonable {
 }
 
 func (p *ValidatorPQRegistration) HashSSZ() ([32]byte, error) {
-	return merkle_tree.HashTreeRoot(&p.ValidatorIndex, p.PQData[:])
+	threshold := sweepThresholdBytes(p.SweepThreshold)
+	return merkle_tree.HashTreeRoot(&p.ValidatorIndex, p.PQData[:], &p.TargetIndex, threshold[:], &p.Slot)
 }
 
 func (p *ValidatorPQRegistration) Static() bool {
@@ -136,7 +161,8 @@ func (p *ValidatorPQRegistration) Static() bool {
 
 type BuilderPQRegistration struct {
 	BuilderPubkey common.Bytes48 `json:"builder_pubkey"`
-	PQData        common.Bytes36 `json:"pq_data"`
+	PQData        common.Bytes40 `json:"pq_data"`
+	Slot          uint64         `json:"slot,string"`
 }
 
 func (p *BuilderPQRegistration) EncodingSizeSSZ() int {
@@ -144,11 +170,11 @@ func (p *BuilderPQRegistration) EncodingSizeSSZ() int {
 }
 
 func (p *BuilderPQRegistration) EncodeSSZ(buf []byte) ([]byte, error) {
-	return ssz2.MarshalSSZ(buf, p.BuilderPubkey[:], p.PQData[:])
+	return ssz2.MarshalSSZ(buf, p.BuilderPubkey[:], p.PQData[:], &p.Slot)
 }
 
 func (p *BuilderPQRegistration) DecodeSSZ(buf []byte, version int) error {
-	return ssz2.UnmarshalSSZ(buf, version, p.BuilderPubkey[:], p.PQData[:])
+	return ssz2.UnmarshalSSZ(buf, version, p.BuilderPubkey[:], p.PQData[:], &p.Slot)
 }
 
 func (p *BuilderPQRegistration) Clone() clonable.Clonable {
@@ -156,7 +182,7 @@ func (p *BuilderPQRegistration) Clone() clonable.Clonable {
 }
 
 func (p *BuilderPQRegistration) HashSSZ() ([32]byte, error) {
-	return merkle_tree.HashTreeRoot(p.BuilderPubkey[:], p.PQData[:])
+	return merkle_tree.HashTreeRoot(p.BuilderPubkey[:], p.PQData[:], &p.Slot)
 }
 
 func (p *BuilderPQRegistration) Static() bool {
