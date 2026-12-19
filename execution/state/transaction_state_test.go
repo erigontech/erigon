@@ -468,6 +468,39 @@ func TestTransientStorageManySlots(t *testing.T) {
 	check(transientScanLimit / 2)
 }
 
+// A slot is journalled once per snapshot: a revert needs only its value when the snapshot was taken.
+func TestTransientStorageJournalsSlotOncePerSnapshot(t *testing.T) {
+	t.Parallel()
+	state := New(nil)
+	defer state.Close()
+
+	addr := accounts.Address{}
+	key := TransientKey(*uint256.NewInt(1))
+	set := func(v uint64) { state.SetTransientState(addr, &key, uint256.NewInt(v)) }
+	get := func() uint64 { v := state.GetTransientState(addr, key); return v.Uint64() }
+
+	set(1)
+	outer := state.PushSnapshot()
+	for v := range uint64(1000) {
+		set(v + 2)
+	}
+	require.Equal(t, 2, state.journal.length())
+
+	inner := state.PushSnapshot()
+	set(5000)
+	set(5001)
+	state.PopSnapshot(inner)
+	set(5002)
+	inner = state.PushSnapshot()
+	set(6000)
+	state.RevertToSnapshot(inner, nil)
+	require.Equal(t, uint64(5002), get())
+
+	set(7000)
+	state.RevertToSnapshot(outer, nil)
+	require.Equal(t, uint64(1), get())
+}
+
 func TestTransientStorageRevertAcrossClear(t *testing.T) {
 	t.Parallel()
 	for _, clearLast := range []bool{false, true} {

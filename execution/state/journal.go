@@ -32,7 +32,8 @@ import (
 var journalPool = sync.Pool{
 	New: func() any {
 		return &journal{
-			dirties: make(map[accounts.Address]int),
+			dirties:     make(map[accounts.Address]int),
+			tstoreEpoch: 1,
 		}
 	},
 }
@@ -102,6 +103,10 @@ type journal struct {
 	entries []journalEntry           // Current changes tracked by the journal
 	epoch   uint64                   // Moves on every revert, reset and unjournalled state change
 
+	// tstoreEpoch moves on every snapshot, revert and reset. A transient slot already journalled in the
+	// current epoch has an entry newer than the latest snapshot, so it needs no other entry until then.
+	tstoreEpoch uint64
+
 	pendingDelegations map[accounts.Address]accounts.Address
 }
 
@@ -118,6 +123,7 @@ func (j *journal) release() {
 
 func (j *journal) Reset() {
 	j.epoch++
+	j.tstoreEpoch++
 	clear(j.entries)
 	j.entries = j.entries[:0]
 	clear(j.dirties)
@@ -158,6 +164,7 @@ func (j *journal) revert(statedb *TransactionState, snapshot int) {
 	clear(j.entries[snapshot:])
 	j.entries = j.entries[:snapshot]
 	j.epoch++
+	j.tstoreEpoch++
 }
 
 // dirty explicitly sets an address to dirty, even if the change entries would
