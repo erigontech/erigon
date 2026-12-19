@@ -1021,15 +1021,15 @@ func TestBoundedContextFactoryNeverDeadlocks(t *testing.T) {
 
 type failingSplitContext struct {
 	commitment.PatriciaContext
-	err error
+	storageErr error
 }
 
 func (c failingSplitContext) Branch(key []byte) ([]byte, kv.Step, error) {
 	if bytes.Equal(key, AccountNodeKey([]byte{2, 1}, nil)) {
-		return nil, 0, c.err
+		return nil, 0, errors.New("split read failed")
 	}
 	if key[0] == tagStorageNode {
-		return nil, 0, errors.New("storage read failed")
+		return nil, 0, c.storageErr
 	}
 	return c.PatriciaContext.Branch(key)
 }
@@ -1078,16 +1078,50 @@ func TestFoldWithCallerHoldingReadSlot(t *testing.T) {
 			require.Len(t, f.slots, 1)
 		})
 	}
-	t.Run("account_error_before_storage_error", func(t *testing.T) {
-		wantErr := errors.New("split read failed")
-		tr.ResetContext(failingSplitContext{PatriciaContext: caller, err: wantErr})
-		f := &slotFactory{slots: make(chan struct{}, 1)}
-		f.slots <- struct{}{}
-		tr.SetTrieContextFactory(f.factory)
+	f := &slotFactory{ctx: caller, slots: make(chan struct{}, 1)}
+	f.slots <- struct{}{}
+	tr.SetTrieContextFactory(f.factory)
+	t.Run("resume_after_stored_child", func(t *testing.T) {
+		feed := commitment.Feed{Keys: 3, Accounts: []commitment.FeedAccount{
+			{Hash: [32]byte{0x10, 0x20}, Update: nonce},
+			{Hash: [32]byte{0x11, 0x10}, Update: nonce},
+			{Hash: [32]byte{0x22}, Update: nonce},
+		}}
+		serial := newFactoryTrie(1, caller, nil)
+		defer serial.Release()
+		serial.SetDeferCommitmentUpdates(true)
+		want, err := serial.ProcessFeed(t.Context(), &feed, nil)
+		require.NoError(t, err)
+		deltas := slices.Concat(serial.TakeDeferredDeltas()...)
+		require.Len(t, deltas, 5)
+		require.Equal(t, AccountNodeKey([]byte{1, 0}, nil), deltas[0].Key)
+		require.NotEmpty(t, deltas[0].Prev)
+		require.Equal(t, AccountNodeKey([]byte{1, 1}, nil), deltas[1].Key)
+		require.Empty(t, deltas[1].Prev)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		root, err := tr.ProcessFeed(ctx, &feed, nil)
+		require.NoError(t, ctx.Err())
+		require.NoError(t, err)
+		require.Equal(t, want, root)
+		require.Equal(t, deltas, slices.Concat(tr.TakeDeferredDeltas()...))
+	})
+	t.Run("zero_slots_match_serial_error", func(t *testing.T) {
+		failing := failingSplitContext{PatriciaContext: caller, storageErr: errors.New("storage read failed")}
+		serial := newFactoryTrie(1, failing, nil)
+		defer serial.Release()
+		serial.SetDeferCommitmentUpdates(true)
+		_, serialErr := serial.ProcessFeed(t.Context(), &feed, nil)
+		require.ErrorIs(t, serialErr, failing.storageErr)
+		require.Empty(t, serial.TakeDeferredDeltas())
+
+		tr.ResetContext(failing)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		_, err := tr.ProcessFeed(ctx, &feed, nil)
-		require.ErrorIs(t, err, wantErr)
+		require.NoError(t, ctx.Err())
+		require.ErrorIs(t, err, serialErr)
 		require.Empty(t, tr.TakeDeferredDeltas())
 	})
 }

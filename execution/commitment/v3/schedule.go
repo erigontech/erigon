@@ -276,6 +276,9 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 	if err := eg.Wait(); err != nil {
 		return [32]byte{}, nil, err
 	}
+	if storageErr != nil {
+		return [32]byte{}, nil, storageErr
+	}
 	for nib, resume := range unfinished {
 		if !resume {
 			continue
@@ -283,9 +286,6 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 		if err := materialize(rawCtx, nib); err != nil {
 			return [32]byte{}, nil, err
 		}
-	}
-	if storageErr != nil {
-		return [32]byte{}, nil, storageErr
 	}
 
 	remaining := make([]int, 0, len(plans))
