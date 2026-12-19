@@ -17,12 +17,12 @@
 package state
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/notifications"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -44,18 +44,39 @@ func BenchmarkNotifyAccumulatorEmptyWriteSets(b *testing.B) {
 }
 
 func BenchmarkApplyWritesAccounts(b *testing.B) {
-	for _, n := range []int{1, 8, 32, 1024, 1025} {
-		b.Run(fmt.Sprintf("accounts%d", n), func(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		n       int
+		storage bool
+	}{
+		{"accounts1", 1, false},
+		{"accounts8", 8, false},
+		{"accounts32", 32, false},
+		{"accounts1024", 1024, false},
+		{"accounts1025", 1025, false},
+		{"storage8", 8, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
 			_, tx, domains := NewTestRwTx(b)
+			domains.DiscardWrites(kv.AccountsDomain)
+			domains.DiscardWrites(kv.StorageDomain)
+			domains.SetInMemHistoryReads(false)
 			var views [2]WriteSetView
 			for j := range views {
 				ws := &WriteSet{}
-				for i := range n {
+				for i := range tc.n {
 					addr := accounts.InternAddress(common.Address{18: byte(i >> 8), 19: byte(i)})
 					ws.SetBalance(addr, &VersionedWrite[uint256.Int]{
 						WriteHeader: WriteHeader{Address: addr, Path: BalancePath},
 						Val:         *uint256.NewInt(uint64(i + j + 1)),
 					})
+					if tc.storage {
+						key := accounts.InternKey(common.Hash{})
+						ws.SetStorage(addr, key, &VersionedWrite[uint256.Int]{
+							WriteHeader: WriteHeader{Address: addr, Path: StoragePath, Key: key},
+							Val:         *uint256.NewInt(uint64(j + 1)),
+						})
+					}
 				}
 				views[j] = NewVersionMapWriteView(ws, NewVersionMap(nil), 0)
 			}

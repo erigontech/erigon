@@ -647,18 +647,23 @@ func TestApplyWritesFoldPrevAfterCreationInUncommittedPriorBlock(t *testing.T) {
 
 func TestApplyGroupReset(t *testing.T) {
 	group := applyGroups.Get().(*applyGroup)
-	for _, n := range []int{2, vwMaxCells + 1, 1} {
+	for _, n := range []int{2, 2 * vwMaxCells, 1} {
 		for i := range n {
 			addr := accounts.InternAddress(common.Address{18: byte(i >> 8), 19: byte(i)})
 			entry := group.ensure(addr)
-			require.Same(t, entry, group.ensure(addr))
 			require.Equal(t, addrState{addr: addr}, *entry)
 			entry.code = []byte{1}
 			entry.storage = []foldedSlot{{prev: []byte{2}}}
 			entry.selfDestruct = true
 		}
 		require.Len(t, group.byAddr, n)
+		for _, entry := range group.entries[:n] {
+			require.Same(t, entry, group.ensure(entry.addr))
+		}
 		group.reset()
+		if n > vwMaxCells {
+			require.Less(t, cap(group.entries), n)
+		}
 		require.Empty(t, group.byAddr)
 		require.LessOrEqual(t, len(group.entries), vwMaxCells)
 		for _, entry := range group.entries {
