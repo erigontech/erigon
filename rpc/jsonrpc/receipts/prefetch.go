@@ -21,6 +21,8 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/types"
@@ -58,12 +60,14 @@ func (g *Generator) PrefetchReceipts(ctx context.Context, cfg *chain.Config, db 
 		if err != nil || !ok || canonical != blockHash {
 			return
 		}
-		if receipts, err := rawdb.ReadBlockReceiptsCacheV2(ctx, view, blockNum, g.txNumReader); err == nil {
+		if receipts, err := readBlockReceipts(ctx, prefetchTx, view, blockNum, g.txNumReader); err == nil {
 			// eth_getBlockReceipts renders every bloom: derive them here, off the request path.
 			// No other goroutine sees the receipts before close(p.done), so Bloom can be written.
-			for _, r := range receipts {
-				r.Bloom = types.CreateBloom(types.Receipts{r})
-			}
+			common.ParallelChunks(len(receipts), 32, func(lo, hi int) {
+				for _, r := range receipts[lo:hi] {
+					r.Bloom = types.CreateBloom(types.Receipts{r})
+				}
+			})
 			p.receipts = receipts
 		}
 	}()
@@ -91,4 +95,16 @@ func (p *ReceiptsPrefetch) Close() {
 	}
 	p.cancel()
 	<-p.done
+}
+
+// readBlockReceipts reads the receipts with one range read when tx is local, and through view
+// when that read misses some: view's overlay holds the receipts of the blocks not yet flushed.
+func readBlockReceipts(ctx context.Context, tx, view kv.TemporalTx, blockNum uint64, txNumReader rawdbv3.TxNumsReader) (types.Receipts, error) {
+	if _, local := tx.(*temporal.Tx); local {
+		receipts, complete, err := rawdb.ReadBlockReceiptsCacheV2Range(ctx, tx, blockNum, txNumReader)
+		if err != nil || complete {
+			return receipts, err
+		}
+	}
+	return rawdb.ReadBlockReceiptsCacheV2(ctx, view, blockNum, txNumReader)
 }
