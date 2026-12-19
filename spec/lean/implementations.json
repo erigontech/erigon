@@ -1643,7 +1643,7 @@
       "Lookup.the_refusal_is_recorded_before_the_offer_comes_off",
       "Lookup.writing_stops_before_the_files_go"
     ],
-    "hash": "bb3afb3c90e73393",
+    "hash": "3b1d60c922f952e5",
     "evidence": "exercised",
     "tags": [
       "Lookup.Recourse",
@@ -2544,7 +2544,7 @@
       "Lookup.types_of_one_namespace_share_a_document"
     ],
     "hash": "8ba2b4c658fdaf77",
-    "evidence": "untested",
+    "evidence": "exercised",
     "tags": [
       "Lookup.releasing_a_source_strands_what_reads_it"
     ]

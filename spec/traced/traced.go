@@ -3025,11 +3025,11 @@ var StorageUnwindConditions = Translation{
 //   - Lookup.the_refusal_is_recorded_before_the_offer_comes_off, in spec/lean/Archival/Lookup.lean
 //   - Lookup.writing_stops_before_the_files_go, in spec/lean/Archival/Lookup.lean
 //
-// Code hash bb3afb3c90e73393; a test runs it.
+// Code hash 3b1d60c922f952e5; a test runs it.
 var StorageProviderPersistNamespacesOff = Translation{
 	File:     "node/components/storage/provider_unwind_disable.go",
 	Decl:     "Provider.persistNamespacesOff",
-	Hash:     "bb3afb3c90e73393",
+	Hash:     "3b1d60c922f952e5",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Teardown,
@@ -4640,12 +4640,12 @@ var SnapshotSourcesOf = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/snapshot.WithReaders].
 //
-// Code hash 8ba2b4c658fdaf77; no test runs it.
+// Code hash 8ba2b4c658fdaf77; a test runs it.
 var SnapshotWithReaders = Translation{
 	File:     "node/components/storage/snapshot/extension_path.go",
 	Decl:     "WithReaders",
 	Hash:     "8ba2b4c658fdaf77",
-	Evidence: "untested",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Core,
 		Lookup_Document,

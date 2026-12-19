@@ -23,6 +23,8 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
+	"github.com/erigontech/erigon/spec/ruletrace"
+	"github.com/erigontech/erigon/spec/traced"
 )
 
 // spec:Lookup.Recourse
@@ -80,6 +82,10 @@ func (p *Provider) persistNamespacesOff(ctx context.Context, namespaces []string
 	if len(namespaces) == 0 || p.ChainDB == nil {
 		return nil
 	}
+	ctx, span := ruletrace.Exercise(ctx, traced.Lookup_Recourse)
+	defer span.End()
+	ctx, recourse := ruletrace.Exercise(ctx, traced.Lookup_recourse)
+	defer recourse.End()
 	return p.ChainDB.Update(ctx, func(tx kv.RwTx) error {
 		for _, ns := range namespaces {
 			if err := kvcfg.SnapNamespaceOff(ns).ForceWrite(tx, true); err != nil {
