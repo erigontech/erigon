@@ -695,8 +695,8 @@ func TestFeeHistoryRejectsUnknownNegativeBlockNumber(t *testing.T) {
 		IgnorePrice: gaspricecfg.DefaultIgnorePrice,
 	}, jsonrpc.NewGasPriceCache(), gasprice.NewFeeHistoryCache(), log.New())
 
-	_, _, _, _, _, _, err := oracle.FeeHistory(t.Context(), 4, rpc.BlockNumber(-6), nil)
-	require.EqualError(t, err, "invalid block number -6")
+	_, _, _, _, _, _, err := oracle.FeeHistory(t.Context(), 4, rpc.EarliestBlockNumber-1, nil)
+	require.EqualError(t, err, "invalid block number -7")
 }
 
 // TestSuggestTipCap_EmptyBlocksFallbackMatchesGeth verifies that on a chain

@@ -17,6 +17,7 @@
 package aura
 
 import (
+	"fmt"
 	"math/big"
 
 	"github.com/holiman/uint256"
@@ -30,7 +31,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-func callBlockRewardAbi(contractAddr common.Address, syscall rules.SystemCall, beneficiaries []common.Address, rewardKind []rules.RewardKind) ([]common.Address, []*uint256.Int) {
+func callBlockRewardAbi(contractAddr common.Address, syscall rules.SystemCall, beneficiaries []common.Address, rewardKind []rules.RewardKind) ([]common.Address, []*uint256.Int, error) {
 	castedKind := make([]uint16, len(rewardKind))
 	for i := range rewardKind {
 		castedKind[i] = uint16(rewardKind[i])
@@ -41,17 +42,20 @@ func callBlockRewardAbi(contractAddr common.Address, syscall rules.SystemCall, b
 	}
 	out, err := syscall(accounts.InternAddress(contractAddr), packed)
 	if err != nil {
-		panic(err)
+		return nil, nil, fmt.Errorf("block reward contract: %w", err)
 	}
 	if len(out) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	res, err := blockRewardAbi().Unpack("reward", out)
 	if err != nil {
-		panic(err)
+		return nil, nil, fmt.Errorf("block reward contract: %w", err)
 	}
 	beneficiariesRes := res[0].([]common.Address)
 	rewardsBig := res[1].([]*big.Int)
+	if len(beneficiariesRes) != len(rewardsBig) {
+		return nil, nil, fmt.Errorf("block reward contract: %d beneficiaries but %d rewards", len(beneficiariesRes), len(rewardsBig))
+	}
 	rewardsU256 := make([]*uint256.Int, len(rewardsBig))
 	for i := range rewardsBig {
 		var overflow bool
@@ -60,31 +64,31 @@ func callBlockRewardAbi(contractAddr common.Address, syscall rules.SystemCall, b
 			panic("Overflow in callBlockRewardAbi")
 		}
 	}
-	return beneficiariesRes, rewardsU256
+	return beneficiariesRes, rewardsU256, nil
 }
 
-func callBlockGasLimitAbi(contractAddr common.Address, syscall rules.SystemCall) *uint256.Int {
+func callBlockGasLimitAbi(contractAddr common.Address, syscall rules.SystemCall) (*uint256.Int, error) {
 	packed, err := blockGasLimitAbi().Pack("blockGasLimit")
 	if err != nil {
 		panic(err)
 	}
 	out, err := syscall(accounts.InternAddress(contractAddr), packed)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("block gas limit contract: %w", err)
 	}
 	if len(out) == 0 {
-		return uint256.NewInt(0)
+		return uint256.NewInt(0), nil
 	}
 	res, err := blockGasLimitAbi().Unpack("blockGasLimit", out)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("block gas limit contract: %w", err)
 	}
 
 	val, overflow := uint256.FromBig(res[0].(*big.Int))
 	if overflow {
 		panic("Overflow casting bigInt value to uint256")
 	}
-	return val
+	return val, nil
 }
 
 func blockGasLimitAbi() abi.ABI { return contracts.BlockGasLimitABI }

@@ -62,6 +62,7 @@ func BenchmarkAttesterSlashingLock(b *testing.B) {
 
 	for b.Loop() {
 		store.equivocatingIndicies = nil
+		store.seenAttesterSlashingIndices = nil
 		store.operationsPool.AttesterSlashingsPool = pool.NewOperationPool[common.Bytes96, *cltypes.AttesterSlashing](1, "attesterSlashingsPool")
 		require.NoError(b, store.OnAttesterSlashing(slashing, false, false))
 	}
@@ -93,9 +94,10 @@ func BenchmarkAttesterSlashingFinishUnchangedHead(b *testing.B) {
 	for b.Loop() {
 		b.StopTimer()
 		store.equivocatingIndicies = nil
+		store.seenAttesterSlashingIndices = nil
 		store.operationsPool.AttesterSlashingsPool = pool.NewOperationPool[common.Bytes96, *cltypes.AttesterSlashing](1, "attesterSlashingsPool")
 		b.StartTimer()
-		if err := store.finishAttesterSlashing(slashing, intersection, inputs, false); err != nil {
+		if err := store.finishAttesterSlashing(slashing, intersection, inputs, false, false); err != nil {
 			b.Fatal(err)
 		}
 		if !store.operationsPool.AttesterSlashingsPool.Has(key) {

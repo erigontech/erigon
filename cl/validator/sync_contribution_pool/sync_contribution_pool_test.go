@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	blst "github.com/supranational/blst/bindings/go"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -294,5 +295,46 @@ func TestFirstAltairSyncAggregate(t *testing.T) {
 	require.ErrorIs(t, err, errSyncCommitteeDisabled)
 	aggregate, err := pool.GetSyncAggregate(slot, testHash)
 	require.NoError(t, err)
+	require.Equal(t, common.Bytes96(bls.InfiniteSignature), aggregate.SyncCommiteeSignature)
+}
+
+func negativeSignature(t *testing.T, signature common.Bytes96) common.Bytes96 {
+	t.Helper()
+	affine := new(blst.P2Affine).Uncompress(signature[:])
+	require.NotNil(t, affine)
+	return common.Bytes96(new(blst.P2).Sub(affine).ToAffine().Compress())
+}
+
+func TestSyncContributionPoolTreatsInfiniteContributionAsMissing(t *testing.T) {
+	_, msgs, s := getTestCommitteesMessages(2)
+	msgs[1].Signature = negativeSignature(t, msgs[0].Signature)
+	pool := NewSyncContributionPool(s.BeaconConfig())
+	require.NoError(t, pool.AddSyncCommitteeMessage(s, 0, &msgs[0]))
+	require.NoError(t, pool.AddSyncCommitteeMessage(s, 0, &msgs[1]))
+
+	contribution := readContribution(t, pool, 0)
+	require.Len(t, contribution.AggregationBits, pool.(*syncContributionPoolImpl).syncAggregationBitsSize())
+	require.Zero(t, utils.BitsOnCount(contribution.AggregationBits))
+	require.Equal(t, common.Bytes96(bls.InfiniteSignature), contribution.Signature)
+}
+
+func TestSyncAggregateIsEmptyWhenContributionsCancel(t *testing.T) {
+	_, msgs, s := getTestCommitteesMessages(2)
+	pool := NewSyncContributionPool(s.BeaconConfig())
+	bits := make([]byte, 16)
+	utils.FlipBitOn(bits, 0)
+	for subcommittee, signature := range []common.Bytes96{msgs[0].Signature, negativeSignature(t, msgs[0].Signature)} {
+		require.NoError(t, pool.AddSyncContribution(&cltypes.Contribution{
+			SubcommitteeIndex: uint64(subcommittee),
+			BeaconBlockRoot:   testHash,
+			AggregationBits:   bits,
+			Signature:         signature,
+		}))
+	}
+
+	aggregate, err := pool.GetSyncAggregate(0, testHash)
+	require.NoError(t, err)
+	require.Len(t, aggregate.SyncCommiteeBits, int(s.BeaconConfig().SyncCommitteeSize)/8)
+	require.Zero(t, utils.BitsOnCount(aggregate.SyncCommiteeBits))
 	require.Equal(t, common.Bytes96(bls.InfiniteSignature), aggregate.SyncCommiteeSignature)
 }

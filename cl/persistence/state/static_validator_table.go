@@ -278,6 +278,9 @@ type StaticValidatorTable struct {
 	replayDisabled        bool
 	archiveStatesDisabled bool
 	sync                  sync.RWMutex // Mutex for safe concurrent access.
+	// repairPending is set by the startup load, whose slot comes from the persisted progress rather than
+	// from a replay, and cleared once the replay moves the table.
+	repairPending bool
 }
 
 // NewStaticValidatorTable creates a new instance of StaticValidatorTable.
@@ -398,6 +401,9 @@ var (
 	// ErrValidatorTableTruncated reports a table shorter than the canonical validator
 	// set for a slot it claims to cover.
 	ErrValidatorTableTruncated = errors.New("static validator table is truncated")
+	// ErrValidatorTableRepairPending accompanies ErrValidatorTableTruncated while the replay
+	// has not yet moved the table set by the startup load.
+	ErrValidatorTableRepairPending = errors.New("static validator table repair is pending")
 )
 
 func (s *StaticValidatorTable) CopyValidatorsAtSlot(slot, length uint64, limit int, progressive bool) (*solid.ValidatorSet, error) {
@@ -410,7 +416,11 @@ func (s *StaticValidatorTable) CopyValidatorsAtSlot(slot, length uint64, limit i
 		return nil, fmt.Errorf("static validator table does not yet cover slot %d: %w", slot, ErrValidatorTableBehind)
 	}
 	if uint64(len(s.validatorTable)) < length {
-		return nil, fmt.Errorf("%w at slot %d: have %d validators, want %d", ErrValidatorTableTruncated, slot, len(s.validatorTable), length)
+		err := fmt.Errorf("%w at slot %d: have %d validators, want %d", ErrValidatorTableTruncated, slot, len(s.validatorTable), length)
+		if s.repairPending && !s.replayDisabled {
+			err = fmt.Errorf("%w: %w", err, ErrValidatorTableRepairPending)
+		}
+		return nil, err
 	}
 	out := solid.NewValidatorSetWithLength(limit, int(length), progressive)
 	scratch := solid.NewValidator()
@@ -437,6 +447,7 @@ func (s *StaticValidatorTable) SetSlot(slot uint64) {
 	defer s.sync.Unlock()
 	s.resetTable(slot)
 	s.slot = slot
+	s.repairPending = false
 }
 
 func (s *StaticValidatorTable) resetTable(slot uint64) {
