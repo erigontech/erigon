@@ -17,6 +17,7 @@
 package vm
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 
@@ -298,6 +299,51 @@ func TestEcrecoverAccountAccess(t *testing.T) {
 				want = append(want, types.AccountChanges{Address: signer.Value()})
 			}
 			require.Equal(t, want, io.AsBlockAccessList())
+		})
+	}
+}
+
+// A nested call without a tracer takes the stateful path too: a signer with code gives an empty result after
+// the code read, and the cold check costs 6,100 gas in all.
+func TestNestedEcrecoverRejectsSignerWithCode(t *testing.T) {
+	fixtures, err := loadJson("ecRecover")
+	require.NoError(t, err)
+	index := slices.IndexFunc(fixtures, func(f precompiledTest) bool { return f.Name == "ValidKey" })
+	require.NotEqual(t, -1, index)
+	input := common.FromHex(fixtures[index].Input)
+	signer := accounts.InternAddress(common.BytesToAddress(common.FromHex(fixtures[index].Expected)))
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = new(uint64)
+
+	for _, tc := range []struct {
+		gas     uint64
+		success byte
+	}{{gas: 6099}, {gas: 6100, success: 1}} {
+		t.Run(fmt.Sprint(tc.gas), func(t *testing.T) {
+			// STATICCALL(gas, 0x01, 0, 128, 0, 0), then return the status and RETURNDATASIZE
+			code := []byte{
+				byte(CALLDATASIZE), byte(PUSH0), byte(PUSH0), byte(CALLDATACOPY),
+				byte(PUSH0), byte(PUSH0), byte(PUSH1), 128, byte(PUSH0), byte(PUSH1), 1, byte(PUSH2), byte(tc.gas >> 8), byte(tc.gas), byte(STATICCALL),
+				byte(PUSH0), byte(MSTORE), byte(RETURNDATASIZE), byte(PUSH1), 32, byte(MSTORE),
+				byte(PUSH1), 64, byte(PUSH0), byte(RETURN),
+			}
+			reader := &ecrecoverAccessReader{
+				code:         map[accounts.Address][]byte{signer: {byte(STOP)}, caller: code},
+				accountReads: make(map[accounts.Address]int),
+				codeReads:    make(map[accounts.Address]int),
+			}
+			ts := state.New(reader)
+			defer ts.Close()
+			ts.WithTxContext(1, 0)
+			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, config, Config{})
+			prepareTx(evm, ts, caller)
+
+			out, _, _, err := evm.Call(accounts.ZeroAddress, caller, input, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.success, out[31], "status")
+			require.Zero(t, out[63], "return data size")
+			require.Equal(t, tc.success == 1, reader.codeReads[signer] > 0, "signer code read")
 		})
 	}
 }

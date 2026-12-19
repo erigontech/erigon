@@ -17,7 +17,13 @@
 package vm
 
 import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"fmt"
 	"math"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -233,6 +239,291 @@ func TestIdentityReusesOutputBufferUnderPrecompileGasCap(t *testing.T) {
 		require.NoError(t, err)
 	})
 	require.Less(t, allocs, float64(calls))
+}
+
+func TestCachedPrecompileSharedResultIsNotTheOutputBuffer(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	hash := make([]byte, 32)
+	_, err = rand.Read(hash)
+	require.NoError(t, err)
+	r, s, err := ecdsa.Sign(rand.Reader, key, hash)
+	require.NoError(t, err)
+	input := slices.Concat(hash, r.FillBytes(make([]byte, 32)), s.FillBytes(make([]byte, 32)),
+		key.X.FillBytes(make([]byte, 32)), key.Y.FillBytes(make([]byte, 32)), slices.Repeat([]byte{0xaa}, 32))
+
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	code := []byte{
+		byte(CALLDATASIZE), byte(PUSH0), byte(PUSH0), byte(CALLDATACOPY),
+		// STATICCALL(gas, 0x100, 0, 160, 0, 32): a valid P256VERIFY returns a shared 32-byte result
+		byte(PUSH1), 32, byte(PUSH0), byte(PUSH1), 160, byte(PUSH0), byte(PUSH2), 1, 0, byte(GAS), byte(STATICCALL), byte(POP),
+		// STATICCALL(gas, 0x04, 160, 32, 0, 0) at the same depth
+		byte(PUSH0), byte(PUSH0), byte(PUSH1), 32, byte(PUSH1), 160, byte(PUSH1), 4, byte(GAS), byte(STATICCALL), byte(POP),
+		byte(PUSH1), 32, byte(PUSH0), byte(RETURN),
+	}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	// The wrapper runs also when the precompile cache is off.
+	p256 := &p256Verify{eip7951: true}
+	precompiles := ActivePrecompiledContracts(evm.ChainRules())
+	precompiles[accounts.InternAddress(common.BytesToAddress([]byte{1, 0}))] = newCachedPrecompile(p256, precompileCacheKey(p256), [21]byte{210})
+	evm.SetPrecompiles(precompiles)
+	// A miss, then hits
+	for range 3 {
+		out, _, _, err := evm.Call(accounts.ZeroAddress, caller, input, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+		require.Equal(t, common.LeftPadBytes([]byte{1}, 32), out, "P256VERIFY accepts the signature")
+		require.Equal(t, common.LeftPadBytes([]byte{1}, 32), true32Byte)
+	}
+}
+
+// The transaction output buffer has its own, larger bound than a nested call output buffer.
+func TestTopLevelPrecompileKeepsALargeTxOutput(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	identity := accounts.InternAddress(common.BytesToAddress([]byte{4}))
+	input := make([]byte, maxKeptCallOutput+1)
+	var outputs [2]*byte
+	for i := range outputs {
+		prepareTx(evm, ts, identity)
+		out, _, _, err := evm.Call(accounts.ZeroAddress, identity, input, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+		require.Len(t, out, len(input))
+		outputs[i] = &out[0]
+	}
+	require.Same(t, outputs[0], outputs[1])
+}
+
+func TestPrecompilesWriteIntoTheOutputBuffer(t *testing.T) {
+	for _, tc := range []struct{ addr, size byte }{{0x02, 213}, {0x03, 213}, {0x09, 213}, {0x02, 0}, {0x03, 0}} {
+		t.Run(fmt.Sprintf("%#x/%d", tc.addr, tc.size), func(t *testing.T) {
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+			const calls = 100
+			// BLAKE2F input: rounds = 1 at bytes 0..3, final flag at byte 212
+			code := []byte{byte(PUSH1), 1, byte(PUSH1), 3, byte(MSTORE8), byte(PUSH1), 1, byte(PUSH1), 212, byte(MSTORE8)}
+			for range calls {
+				// STATICCALL(gas, addr, 0, size, 256, 64): the output must not overwrite the input
+				code = append(code, byte(PUSH1), 64, byte(PUSH2), 1, 0, byte(PUSH1), tc.size, byte(PUSH1), 0, byte(PUSH1), tc.addr, byte(GAS), byte(STATICCALL), byte(POP))
+			}
+			require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+
+			allocs := testing.AllocsPerRun(3, func() {
+				_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 10_000_000}, uint256.Int{}, false)
+				require.NoError(t, err)
+			})
+			require.Less(t, allocs, float64(calls))
+		})
+	}
+}
+
+func prepareTx(evm *EVM, ts *state.TransactionState, to accounts.Address) {
+	ts.Prepare(evm.ChainRules(), accounts.ZeroAddress, accounts.ZeroAddress, to, ActivePrecompiles(evm.ChainRules()), nil)
+}
+
+func TestTopLevelPrecompileOutputSurvivesLaterEntriesInOneTx(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	addr := accounts.InternAddress(common.BytesToAddress([]byte{4}))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	prepareTx(evm, ts, addr)
+	gas := mdgas.MdGas{Execution: 100_000}
+	first, _, _, err := evm.Call(accounts.ZeroAddress, addr, []byte("one"), gas, uint256.Int{}, false)
+	require.NoError(t, err)
+	_, _, _, err = evm.StaticCall(accounts.ZeroAddress, addr, []byte("two"), gas)
+	require.NoError(t, err)
+	require.Equal(t, []byte("one"), first)
+}
+
+func TestRunAfterTopLevelPrecompileKeepsItsOutput(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	addr := accounts.InternAddress(common.BytesToAddress([]byte{4}))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	prepareTx(evm, ts, addr)
+	gas := mdgas.MdGas{Execution: 100_000}
+	first, _, _, err := evm.Call(accounts.ZeroAddress, addr, []byte("one"), gas, uint256.Int{}, false)
+	require.NoError(t, err)
+	_, _, _, err = evm.Run(Contract{Code: []byte{byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}}, gas, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, []byte("one"), first)
+}
+
+// A top-level frame that writes no output does not leave the transaction output buffer to a later direct Run.
+func TestRunAfterTopLevelFrameWithoutOutput(t *testing.T) {
+	stop := accounts.InternAddress(common.HexToAddress("0x1000"))
+	identity := accounts.InternAddress(common.BytesToAddress([]byte{4}))
+	gas := mdgas.MdGas{Execution: 100_000}
+	for _, tc := range []struct {
+		name  string
+		enter func(evm *EVM) error
+	}{
+		{"call", func(evm *EVM) error {
+			_, _, _, err := evm.Call(accounts.ZeroAddress, stop, nil, gas, uint256.Int{}, false)
+			return err
+		}},
+		{"staticcall", func(evm *EVM) error { _, _, _, err := evm.StaticCall(accounts.ZeroAddress, stop, nil, gas); return err }},
+		{"callcode", func(evm *EVM) error {
+			_, _, _, err := evm.CallCode(accounts.ZeroAddress, stop, nil, gas, uint256.Int{})
+			return err
+		}},
+		{"delegatecall", func(evm *EVM) error {
+			_, _, _, err := evm.DelegateCall(accounts.ZeroAddress, accounts.ZeroAddress, stop, nil, uint256.Int{}, gas)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			require.NoError(t, ts.SetCode(stop, []byte{byte(STOP)}, tracing.CodeChangeUnspecified))
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+			prepareTx(evm, ts, stop)
+			require.NoError(t, tc.enter(evm))
+
+			prepareTx(evm, ts, identity)
+			kept, _, _, err := evm.Run(Contract{Code: []byte{byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}}, gas, nil, false)
+			require.NoError(t, err)
+			_, _, _, err = evm.Call(accounts.ZeroAddress, identity, bytes.Repeat([]byte{1}, 32), gas, uint256.Int{}, false)
+			require.NoError(t, err)
+			require.Equal(t, make([]byte, 32), kept)
+		})
+	}
+}
+
+// A top-level identity call with empty input leaves the transaction output buffer unused.
+func TestTxOutputBufferServesOneResult(t *testing.T) {
+	returnZeros := Contract{Code: []byte{byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}}
+	gas := mdgas.MdGas{Execution: 100_000}
+	to := accounts.InternAddress(common.BytesToAddress([]byte{4}))
+	for _, sameEVM := range []bool{true, false} {
+		t.Run(fmt.Sprintf("sameEVM=%t", sameEVM), func(t *testing.T) {
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			first := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+			prepareTx(first, ts, to)
+			_, _, _, err := first.Call(accounts.ZeroAddress, to, nil, gas, uint256.Int{}, false)
+			require.NoError(t, err)
+
+			second := first
+			if !sameEVM {
+				second = NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+			}
+			first.Reset(evmtypes.TxContext{}, ts)
+			prepareTx(first, ts, to)
+			kept, _, _, err := first.Run(returnZeros, gas, nil, false)
+			require.NoError(t, err)
+			_, _, _, err = second.Call(accounts.ZeroAddress, to, bytes.Repeat([]byte{1}, 32), gas, uint256.Int{}, false)
+			require.NoError(t, err)
+			require.Equal(t, make([]byte, 32), kept)
+		})
+	}
+}
+
+func TestRunWithoutStateReturnsAFreshOutput(t *testing.T) {
+	for _, tc := range []struct {
+		op  OpCode
+		err error
+	}{{RETURN, nil}, {REVERT, ErrExecutionReverted}} {
+		t.Run(tc.op.String(), func(t *testing.T) {
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
+			contract := Contract{Code: []byte{byte(PUSH1), 32, byte(PUSH0), byte(tc.op)}}
+			first, _, _, err := evm.Run(contract, mdgas.MdGas{Execution: 100_000}, nil, false)
+			require.ErrorIs(t, err, tc.err)
+			first[0] = 1
+			second, _, _, err := evm.Run(contract, mdgas.MdGas{Execution: 100_000}, nil, false)
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, make([]byte, 32), second)
+		})
+	}
+}
+
+// A call without Prepare, such as a system call, must not take the buffer of a transaction that wrote no output.
+func TestCallWithoutPrepareAfterAnEmptyOutput(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	stop := accounts.InternAddress(common.HexToAddress("0x1000"))
+	echo := accounts.InternAddress(common.HexToAddress("0x2000"))
+	identity := accounts.InternAddress(common.BytesToAddress([]byte{4}))
+	require.NoError(t, ts.SetCode(stop, []byte{byte(STOP)}, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(echo, []byte{byte(CALLDATASIZE), byte(PUSH0), byte(PUSH0), byte(CALLDATACOPY), byte(CALLDATASIZE), byte(PUSH0), byte(RETURN)}, tracing.CodeChangeUnspecified))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	gas := mdgas.MdGas{Execution: 100_000}
+
+	prepareTx(evm, ts, stop)
+	_, _, _, err := evm.Call(accounts.ZeroAddress, stop, nil, gas, uint256.Int{}, false)
+	require.NoError(t, err)
+	kept, _, _, err := evm.Call(accounts.ZeroAddress, echo, []byte("system"), gas, uint256.Int{}, false)
+	require.NoError(t, err)
+	prepareTx(evm, ts, identity)
+	_, _, _, err = evm.Call(accounts.ZeroAddress, identity, []byte("next tx"), gas, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.Equal(t, []byte("system"), kept)
+}
+
+func TestNestedIdentityKeepsGrownOutputBuffer(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	const calls = 20
+	// STATICCALL(gas, 0x04, 0, size, 0, 0): a 240 KiB result, then 250 KiB results
+	identity := func(size int) []byte {
+		return []byte{byte(PUSH0), byte(PUSH0), byte(PUSH3), byte(size >> 16), byte(size >> 8), byte(size), byte(PUSH0), byte(PUSH1), 4, byte(GAS), byte(STATICCALL), byte(POP)}
+	}
+	code := identity(240 << 10)
+	for range calls {
+		code = append(code, identity(250<<10)...)
+	}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+
+	allocs := testing.AllocsPerRun(3, func() {
+		_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 10_000_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+	})
+	require.Less(t, allocs, float64(calls))
+}
+
+func TestExitHookKeepsTopLevelPrecompileOutput(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	addr := accounts.InternAddress(common.BytesToAddress([]byte{4}))
+	var outputs [][]byte
+	hooks := &tracing.Hooks{OnExit: func(depth int, output []byte, _ uint64, _ error, _ bool) {
+		outputs = append(outputs, output)
+	}}
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
+	for _, input := range []string{"one", "two"} {
+		prepareTx(evm, ts, addr)
+		_, _, _, err := evm.Call(accounts.ZeroAddress, addr, []byte(input), mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+	}
+	require.Equal(t, [][]byte{[]byte("one"), []byte("two")}, outputs)
+}
+
+type appendingPrecompile struct{ countingPrecompile }
+
+func (p *appendingPrecompile) RunAppend(dst, _ []byte) ([]byte, error) {
+	return append(dst, p.output...), p.err
+}
+
+func TestAppendingPrecompileReturnsRevertPayload(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	addr := accounts.InternAddress(common.BytesToAddress([]byte{0xff}))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	p := &appendingPrecompile{countingPrecompile{output: []byte("reason"), err: ErrExecutionReverted}}
+	evm.SetPrecompiles(PrecompiledContracts{addr: p})
+	prepareTx(evm, ts, addr)
+	evm.depth = 1 // only a nested call appends to the output buffer
+	out, _, _, err := evm.Call(accounts.ZeroAddress, addr, []byte{1}, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+	require.ErrorIs(t, err, ErrExecutionReverted)
+	require.Equal(t, []byte("reason"), out)
+	require.Zero(t, p.calls)
 }
 
 func TestNestedCallsReuseOneFrameContext(t *testing.T) {
