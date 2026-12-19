@@ -1959,6 +1959,7 @@ func TestChainTipBatchSwitchesHeadToTheHeavierFetchedBranch(t *testing.T) {
 	head, _, err := f.cfg.forkChoice.GetHead(nil)
 	require.NoError(t, err)
 	require.Equal(t, ownRoot, head, "the fetched branch has no votes yet")
+	f.tickTo(tip.Block.Slot + 1)
 	require.Equal(t, tipRoot, vote(tipRoot, tip.Block.Slot))
 }
 

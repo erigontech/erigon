@@ -1377,6 +1377,73 @@ func TestPoolVoluntaryExitRepublishesPooledExitWhenIgnored(t *testing.T) {
 	require.Equal(t, http.StatusOK, recorder.Code)
 }
 
+func TestPoolVoluntaryExitRepublishesAfterPoolEviction(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.ShardCommitteePeriod = 0
+	_, st, _ := tests.GetBellatrixRandom()
+	key, err := bls.GenerateKey()
+	require.NoError(t, err)
+	var pubkey common.Bytes48
+	copy(pubkey[:], bls.CompressPublicKey(key.PublicKey()))
+	validator := solid.NewValidatorFromParameters(pubkey, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+	st.ValidatorSet().Set(0, validator)
+	require.NoError(t, st.SetSlot(100*cfg.SlotsPerEpoch))
+
+	domain, err := st.GetDomain(cfg.DomainVoluntaryExit, 1)
+	require.NoError(t, err)
+	exit := &cltypes.VoluntaryExit{Epoch: 1, ValidatorIndex: 0}
+	root, err := fork.ComputeSigningRoot(exit, domain)
+	require.NoError(t, err)
+	signed := &cltypes.SignedVoluntaryExit{VoluntaryExit: exit, Signature: common.Bytes96(key.Sign(root[:]).Bytes())}
+	body, err := json.Marshal(signed)
+	require.NoError(t, err)
+
+	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, syncedData.OnHeadState(st))
+	opPool := &pool.OperationsPool{
+		VoluntaryExitsPool: pool.NewOperationPool[uint64, *cltypes.SignedVoluntaryExit](1, "voluntaryExitsPool"),
+	}
+	verifier := services.NewBatchSignatureVerifier(t.Context(), nil)
+	service := services.NewVoluntaryExitService(
+		*opPool,
+		beaconevents.NewEventEmitter(),
+		syncedData,
+		&cfg,
+		eth_clock.NewEthereumClockWithNow(0, st.GenesisValidatorsRoot(), &cfg, func() time.Time {
+			return time.Unix(int64(100*cfg.SlotsPerEpoch*cfg.SecondsPerSlot), 0)
+		}),
+		verifier,
+	)
+	ctrl := gomock.NewController(t)
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	encoded, err := signed.EncodeSSZ(nil)
+	require.NoError(t, err)
+	gossipManager.EXPECT().Publish(gomock.Any(), clgossip.TopicNameVoluntaryExit, encoded).Return(nil).Times(2)
+	handler := &ApiHandler{
+		logger:               log.Root(),
+		operationsPool:       *opPool,
+		voluntaryExitService: service,
+		gossipManager:        gossipManager,
+	}
+	post := func() int {
+		recorder := httptest.NewRecorder()
+		handler.PostEthV1BeaconPoolVoluntaryExits(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/voluntary_exits", bytes.NewReader(body)))
+		return recorder.Code
+	}
+
+	require.Equal(t, http.StatusOK, post())
+	require.True(t, opPool.VoluntaryExitsPool.Has(0))
+	require.True(t, opPool.VoluntaryExitsPool.Insert(1, &cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{ValidatorIndex: 1}}))
+	require.False(t, opPool.VoluntaryExitsPool.Has(0))
+
+	require.Equal(t, http.StatusOK, post())
+	require.True(t, opPool.VoluntaryExitsPool.Has(0))
+	require.True(t, opPool.VoluntaryExitsPool.Insert(2, &cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{ValidatorIndex: 2}}))
+	require.False(t, opPool.VoluntaryExitsPool.Has(0))
+	gossipMsg := &services.SignedVoluntaryExitForGossip{SignedVoluntaryExit: signed}
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, gossipMsg), services.ErrIgnore)
+}
+
 func TestPoolVoluntaryExits(t *testing.T) {
 	voluntaryExit := &cltypes.SignedVoluntaryExit{
 		VoluntaryExit: &cltypes.VoluntaryExit{
@@ -1578,6 +1645,66 @@ func TestPoolBlsToExecutionChangesValidatesKnownChanges(t *testing.T) {
 			require.Equal(t, []*cltypes.SignedBLSToExecutionChange{pooled}, opPool.BLSToExecutionChangesPool.Raw())
 		})
 	}
+}
+
+func TestPoolBlsToExecutionChangesRepublishesAfterPoolEviction(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	_, st, _ := tests.GetCapellaRandom()
+	key, err := bls.GenerateKey()
+	require.NoError(t, err)
+	var pubkey common.Bytes48
+	copy(pubkey[:], bls.CompressPublicKey(key.PublicKey()))
+	hashed := crypto.Sha256(pubkey[:])
+	credentials := common.Hash{byte(cfg.BLSWithdrawalPrefixByte)}
+	copy(credentials[1:], hashed[1:])
+	st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(0, credentials)
+	domain, err := fork.ComputeDomain(cfg.DomainBLSToExecutionChange[:], utils.Uint32ToBytes4(uint32(cfg.GenesisForkVersion)), st.GenesisValidatorsRoot())
+	require.NoError(t, err)
+	message := &cltypes.BLSToExecutionChange{ValidatorIndex: 0, From: pubkey, To: common.Address{0xab}}
+	root, err := fork.ComputeSigningRoot(message, domain)
+	require.NoError(t, err)
+	change := &cltypes.SignedBLSToExecutionChange{Message: message, Signature: common.Bytes96(key.Sign(root[:]).Bytes())}
+	body, err := json.Marshal([]*cltypes.SignedBLSToExecutionChange{change})
+	require.NoError(t, err)
+
+	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, syncedData.OnHeadState(st))
+	opPool := &pool.OperationsPool{
+		BLSToExecutionChangesPool: pool.NewOperationPool[common.Bytes96, *cltypes.SignedBLSToExecutionChange](1, "blsToExecutionChangesPool"),
+	}
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().GetCurrentEpoch().Return(cfg.CapellaForkEpoch).AnyTimes()
+	verifier := services.NewBatchSignatureVerifier(t.Context(), nil)
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	encoded, err := change.EncodeSSZ(nil)
+	require.NoError(t, err)
+	gossipManager.EXPECT().Publish(gomock.Any(), clgossip.TopicNameBlsToExecutionChange, encoded).Return(nil).Times(2)
+	service := services.NewBLSToExecutionChangeService(*opPool, beaconevents.NewEventEmitter(), syncedData, &cfg, clock, verifier)
+	handler := &ApiHandler{
+		operationsPool:              *opPool,
+		blsToExecutionChangeService: service,
+		gossipManager:               gossipManager,
+	}
+	post := func() int {
+		recorder := httptest.NewRecorder()
+		handler.PostEthV1BeaconPoolBlsToExecutionChanges(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/bls_to_execution_changes", bytes.NewReader(body)))
+		return recorder.Code
+	}
+
+	require.Equal(t, http.StatusOK, post())
+	require.True(t, opPool.BLSToExecutionChangesPool.Has(change.Signature))
+	otherKey := common.Bytes96{99}
+	require.True(t, opPool.BLSToExecutionChangesPool.Insert(otherKey, &cltypes.SignedBLSToExecutionChange{Signature: otherKey}))
+	require.False(t, opPool.BLSToExecutionChangesPool.Has(change.Signature))
+
+	require.Equal(t, http.StatusOK, post())
+	require.True(t, opPool.BLSToExecutionChangesPool.Has(change.Signature))
+	thirdKey := common.Bytes96{100}
+	require.True(t, opPool.BLSToExecutionChangesPool.Insert(thirdKey, &cltypes.SignedBLSToExecutionChange{Signature: thirdKey}))
+	require.False(t, opPool.BLSToExecutionChangesPool.Has(change.Signature))
+	gossipMsg := &services.SignedBLSToExecutionChangeForGossip{SignedBLSToExecutionChange: change}
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, gossipMsg), services.ErrIgnore)
 }
 
 func TestPoolBlsToExecutionChangesWithBellatrixHead(t *testing.T) {

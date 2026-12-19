@@ -129,8 +129,8 @@ func TestAntiquaryStoresPQRegistrationsAtDumpSlots(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, genesis.UpgradeToHeze())
 	cfg := fixture.Config
-	genesis.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: 3, PQData: common.Bytes72{1}})
-	genesis.GetBuilderPQRegistrations().Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{2}, PQData: common.Bytes36{3}})
+	genesis.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: 3, PQData: common.Bytes80{1}})
+	genesis.GetBuilderPQRegistrations().Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{2}, PQData: common.Bytes40{3}})
 	fixture.PreState, fixture.Blocks = genesis, nil
 
 	env := newGloasAntiquaryEnv(t, fixture)
@@ -193,7 +193,7 @@ func TestAntiquaryStoresPQRegistrationsChangedByBlock(t *testing.T) {
 	require.NoError(t, genesis.UpgradeToHeze())
 
 	builder := genesis.GetBuilders().Get(0)
-	request := &solid.BuilderPQRegistrationRequest{SourceAddress: builder.ExecutionAddress, BuilderPubkey: builder.Pubkey, PQData: common.Bytes36{7}}
+	request := &solid.BuilderPQRegistrationRequest{SourceAddress: builder.ExecutionAddress, BuilderPubkey: builder.Pubkey, PQData: common.Bytes40{7}}
 	requests := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion)
 	requests.BuilderPQRegistrations.Append(request)
 	requestsRoot, err := requests.HashSSZ()
@@ -326,7 +326,7 @@ func unchangedPQRegistrationsFixture(t *testing.T) tests.GloasFixture {
 	genesis, err := fixture.PreState.Copy()
 	require.NoError(t, err)
 	require.NoError(t, genesis.UpgradeToHeze())
-	genesis.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: 3, PQData: common.Bytes72{1}})
+	genesis.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: 3, PQData: common.Bytes80{1}})
 
 	requests := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion)
 	requestsRoot, err := requests.HashSSZ()
@@ -398,7 +398,7 @@ func TestSeededCollectorWritesDiffForChangeAfterRotation(t *testing.T) {
 	st := state.New(cfg)
 	st.SetVersion(clparams.HezeVersion)
 	for i := range uint64(100) {
-		st.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: i, PQData: common.Bytes72{byte(i)}})
+		st.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: i, PQData: common.Bytes80{byte(i)}})
 	}
 
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
@@ -417,7 +417,7 @@ func TestSeededCollectorWritesDiffForChangeAfterRotation(t *testing.T) {
 	defer second.close()
 	require.NoError(t, second.seedPQRegistrationsFromState(st))
 	require.NoError(t, second.collectPQRegistrations(dump+1, st, false))
-	st.GetValidatorPQRegistrations().Set(50, &solid.ValidatorPQRegistration{ValidatorIndex: 50, PQData: common.Bytes72{0xff}})
+	st.GetValidatorPQRegistrations().Set(50, &solid.ValidatorPQRegistration{ValidatorIndex: 50, PQData: common.Bytes80{0xff}})
 	require.NoError(t, second.collectPQRegistrations(dump+2, st, false))
 	flush(second)
 
@@ -452,7 +452,7 @@ func TestAntiquaryWritesPQRegistrationsDiffAfterFreshRestart(t *testing.T) {
 	genesis, err := fixture.PreState.Copy()
 	require.NoError(t, err)
 	require.NoError(t, genesis.UpgradeToHeze())
-	genesis.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: 3, PQData: common.Bytes72{1}})
+	genesis.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: 3, PQData: common.Bytes80{1}})
 	fixture.Blocks = fixture.Blocks[:changeSlot]
 
 	empty := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion)
@@ -460,7 +460,7 @@ func TestAntiquaryWritesPQRegistrationsDiffAfterFreshRestart(t *testing.T) {
 	require.NoError(t, err)
 	builder := genesis.GetBuilders().Get(0)
 	requests := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion)
-	requests.BuilderPQRegistrations.Append(&solid.BuilderPQRegistrationRequest{SourceAddress: builder.ExecutionAddress, BuilderPubkey: builder.Pubkey, PQData: common.Bytes36{7}})
+	requests.BuilderPQRegistrations.Append(&solid.BuilderPQRegistrationRequest{SourceAddress: builder.ExecutionAddress, BuilderPubkey: builder.Pubkey, PQData: common.Bytes40{7}})
 	requestsRoot, err := requests.HashSSZ()
 	require.NoError(t, err)
 	parentBid := genesis.GetLatestExecutionPayloadBid()
