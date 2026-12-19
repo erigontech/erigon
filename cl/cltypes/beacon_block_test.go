@@ -756,12 +756,24 @@ func incompleteOperationsJSON(version clparams.StateVersion) []incompleteOperati
 }
 
 func TestBeaconBodyGloasProgressiveLimitsUseConfig(t *testing.T) {
-	for _, limit := range []uint64{32, math.MaxUint64} {
+	for _, test := range []struct {
+		limit   uint64
+		wantErr bool
+	}{
+		{limit: 32, wantErr: true},
+		{limit: 33},
+		{limit: math.MaxUint64},
+	} {
 		cfg := clparams.MainnetBeaconConfig
-		cfg.MaxProposerSlashings = limit
+		cfg.MaxProposerSlashings = test.limit
 		body := NewBeaconBody(&cfg, clparams.GloasVersion)
 
-		require.NoError(t, body.ProposerSlashings.DecodeSSZ(make([]byte, 33*416), int(clparams.GloasVersion)))
+		err := body.ProposerSlashings.DecodeSSZ(make([]byte, 33*416), int(clparams.GloasVersion))
+		if test.wantErr {
+			require.ErrorIs(t, err, ssz.ErrTooBigList)
+		} else {
+			require.NoError(t, err)
+		}
 	}
 }
 
@@ -876,6 +888,56 @@ func TestBeaconBodyJSONForkFields(t *testing.T) {
 					assert.Equal(t, tc.wantBlobKzgCommitments, hasBlobKzgCommitments)
 				})
 			}
+		})
+	}
+}
+
+func TestBeaconBodyDepositsLimit(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	newDeposit := func() *Deposit {
+		return &Deposit{Proof: solid.NewHashVector(DepositProofLength), Data: &DepositData{}}
+	}
+	for _, tc := range []struct {
+		version  clparams.StateVersion
+		deposits int
+		wantErr  bool
+	}{
+		{clparams.FuluVersion, 1, false},
+		{clparams.GloasVersion, 0, false},
+		{clparams.GloasVersion, 1, true},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", tc.version, tc.deposits), func(t *testing.T) {
+			body := NewBeaconBody(cfg, tc.version)
+			for range tc.deposits {
+				body.Deposits.Append(newDeposit())
+			}
+			encoded, err := body.EncodeSSZ(nil)
+			require.NoError(t, err)
+			err = NewBeaconBody(cfg, tc.version).DecodeSSZ(encoded, int(tc.version))
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestBeaconBodyReusedGloasReceiverDecodesFuluDeposits(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	fulu := NewBeaconBody(cfg, clparams.FuluVersion)
+	fulu.Deposits.Append(&Deposit{Proof: solid.NewHashVector(DepositProofLength), Data: &DepositData{}})
+	encoded, err := fulu.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	for name, decode := range map[string]func(*BeaconBody) error{
+		"ordinary": func(b *BeaconBody) error { return b.DecodeSSZ(encoded, int(clparams.FuluVersion)) },
+		"strict":   func(b *BeaconBody) error { return b.DecodeSSZStrict(encoded, int(clparams.FuluVersion)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			receiver := NewBeaconBody(cfg, clparams.GloasVersion)
+			require.NoError(t, decode(receiver))
+			require.Equal(t, 1, receiver.Deposits.Len())
 		})
 	}
 }

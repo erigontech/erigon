@@ -1901,7 +1901,9 @@ func requireIIChunks(t *testing.T, tx kv.Tx, table string, m iiChunkModel) {
 						got, err := stream.ToArrayU64(s)
 						s.Close()
 						require.NoError(t, err)
-						require.Equal(t, exp, got, "key=%x from=%d to=%d asc=%t limit=%d", k, from, to, asc, limit)
+						if !slices.Equal(exp, got) {
+							require.Equal(t, exp, got, "key=%x from=%d to=%d asc=%t limit=%d", k, from, to, asc, limit)
+						}
 					}
 				}
 			}
@@ -1924,7 +1926,9 @@ func requireIIChunks(t *testing.T, tx kv.Tx, table string, m iiChunkModel) {
 				if !asc {
 					slices.Reverse(exp)
 				}
-				require.Equal(t, exp, got, "key=%x seek=%d asc=%t", k, target, asc)
+				if !slices.Equal(exp, got) {
+					require.Equal(t, exp, got, "key=%x seek=%d asc=%t", k, target, asc)
+				}
 				s.Close()
 			}
 		}
