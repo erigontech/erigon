@@ -93,7 +93,7 @@ func TestExecV3ReusesWorkersOverARewoundState(t *testing.T) {
 	r, fx := newReuseReplay(t)
 	require.NoError(t, runOnParent(t, r, fx))
 	workers := idleWorkers(r)
-	require.Len(t, workers, 5)
+	require.Len(t, workers, 6)
 
 	ranOnCached := takenDuringCall(t, r, nil)
 	require.ErrorContains(t, runWithoutFunds(t, r, fx), "insufficient funds", "a reused worker read the first run's sender balance")
@@ -180,7 +180,7 @@ func TestExecV3ConfigsSharingACacheReuseOneWorkerSet(t *testing.T) {
 
 	require.NoError(t, runOnParent(t, r, fx))
 	workers := idleWorkers(r)
-	require.Len(t, workers, 5)
+	require.Len(t, workers, 6)
 
 	r.cfg = other
 	ranOnCached := takenDuringCall(t, r, nil)

@@ -192,7 +192,7 @@ func TestPoolReadTxsBoundedByWorkers(t *testing.T) {
 	require.NoError(t, runPoolReplay(t, context.Background(), fx, "4", nil))
 	opens := c.opens.Load()
 	require.Positive(t, opens, "no pool worker opened a read tx: the run measured nothing")
-	require.LessOrEqual(t, opens, int64(workers+1), "pool opened more read txs than it has workers (%d txs in the block)", len(b.Transactions()))
+	require.LessOrEqual(t, opens, int64(workers+2), "pool and exec loop opened more read txs than they have worker contexts (%d txs in the block)", len(b.Transactions()))
 }
 
 // A task's first poolNamedReruns re-runs wait for their named writer; every later re-run
@@ -508,4 +508,56 @@ func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 			require.Equal(t, []*poolTask{pt}, be.wakeAt[0], "a non-BAL block must wait for the read target to commit")
 		}
 	}
+}
+
+func TestPoolExecLoopRunsOnlyTheLowestUncommittedTask(t *testing.T) {
+	for _, tx := range []int{1, 2} {
+		pe, be := newPoolUnit(t, 3)
+		pe.pool.loop = &poolWorker{}
+		be.committedFrontier.Store(0)
+		pt := newPoolUnitTask(be, tx)
+		pt.next = psRecheck
+		pt.result = &exec.TxResult{TxTask: pt.tv}
+		be.pool.push(pt)
+
+		ran := pe.pool.runLowest()
+
+		if tx == 1 {
+			require.True(t, ran, "the exec loop left the lowest uncommitted task to a worker")
+			require.Equal(t, 0, pe.pool.queue.Len())
+			require.Len(t, pe.results, 1, "the exec loop lost the result of the task it ran")
+			require.False(t, pt.inline, "a parked task keeps the exec loop's result path")
+		} else {
+			require.False(t, ran, "the exec loop ran a task above the lowest uncommitted one")
+			require.Equal(t, 1, pe.pool.queue.Len())
+		}
+	}
+}
+
+// The exec loop is the only reader of the results channel, so its own send must never block on a full one.
+func TestPoolExecLoopKeepsResultsItCannotSend(t *testing.T) {
+	pe, be := newPoolUnit(t, 2)
+	pe.pool.loop = &poolWorker{}
+	pt := newPoolUnitTask(be, 0)
+	pt.next = psRecheck
+	pt.result = &exec.TxResult{TxTask: pt.tv}
+	be.pool.push(pt)
+	for len(pe.results) < cap(pe.results) {
+		pe.results <- &exec.TxResult{}
+	}
+
+	pt.inline = true
+	pt.send(pe.pool, &exec.TxResult{})
+	pt.inline = false
+	require.Len(t, pe.pool.loopResults, 1, "the exec loop dropped a result it could not send")
+
+	require.False(t, pe.pool.runLowest(), "the exec loop ran a task while results wait for it")
+	<-pe.results
+	require.False(t, pe.pool.runLowest(), "the exec loop ran a task before its earlier result was processed")
+	require.Empty(t, pe.pool.loopResults, "the exec loop kept a result although the channel had room")
+	for len(pe.results) > 0 {
+		<-pe.results
+	}
+	require.True(t, pe.pool.runLowest())
+	require.Len(t, pe.results, 1)
 }
