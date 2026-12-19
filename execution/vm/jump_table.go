@@ -105,6 +105,7 @@ func validateAndFillMaxStack(jt *JumpTable) {
 
 func newBogotaInstructionSet() JumpTable {
 	instructionSet := newAmsterdamInstructionSet()
+	instructionSet[VOUCH] = operation{execute: opVouch, constantGas: params.WarmStorageReadCostEIP2929, numPop: 2}
 	instructionSet[SETSELFDELEGATE] = operation{execute: opSetSelfDelegate, constantGas: params.WarmStorageReadCostEIP2929, dynamicGas: gasSetSelfDelegate, numPop: 1}
 	instructionSet[APPROVE] = operation{execute: opApprove, dynamicGas: gasReturn, memorySize: memoryReturn, numPop: 3}
 	instructionSet[TXPARAM] = operation{execute: opTxParam, constantGas: 2, numPop: 1, numPush: 1}

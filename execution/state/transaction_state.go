@@ -154,6 +154,9 @@ type TransactionState struct {
 	// Transient storage
 	transientStorage transientStorage
 
+	// EIP-8565 vouch store: written only by VOUCH, read only by the ecRecover precompile.
+	vouchStore transientStorage
+
 	// Journal of state modifications. This is the backbone of
 	// Snapshot and RevertToSnapshot.
 	journal      *journal
@@ -223,6 +226,7 @@ func New(stateReader StateReader) *TransactionState {
 		journal:          newJournal(),
 		accessList:       accessList{addresses: make(map[accounts.Address]int)},
 		transientStorage: newTransientStorage(),
+		vouchStore:       newTransientStorage(),
 		recordAccess:     false,
 		txIndex:          0,
 		trace:            false,
@@ -385,6 +389,7 @@ func (ts *TransactionState) ResetReader(stateReader StateReader) {
 	ts.committedBase = nil
 	ts.journal.dirties = make(map[accounts.Address]int)
 	ts.transientStorage = newTransientStorage()
+	ts.vouchStore = newTransientStorage()
 	if cap(ts.journal.entries) > maxKeptJournalEntries {
 		ts.journal.entries = nil
 	}
@@ -1868,17 +1873,35 @@ func (ts *TransactionState) GetTransientState(addr accounts.Address, key Transie
 	return ts.transientStorage.Get(addr, key)
 }
 
-// ClearTransientStorage empties transient storage, as at the start of a transaction.
-func (ts *TransactionState) ClearTransientStorage() {
-	clear(ts.transientStorage)
+// SetVouch writes the EIP-8565 vouch store, journaled for rollback. Only the
+// ecRecover precompile reads it; no instruction can.
+func (ts *TransactionState) SetVouch(addr accounts.Address, key *TransientKey, value *uint256.Int) {
+	ts.vouchStore.SetVouch(ts.journal, addr, key, value)
 }
 
-// IsolateTransientStorage gives ts an empty transient storage and returns a function
-// that puts the previous one back, so a read-only call cannot change it.
+// HasVouchSlots reports whether addr has any allocated vouch slots.
+func (ts *TransactionState) HasVouchSlots(addr accounts.Address) bool {
+	return ts.vouchStore[addr] != nil
+}
+
+// GetVouch reads the EIP-8565 vouch store.
+func (ts *TransactionState) GetVouch(addr accounts.Address, key TransientKey) uint256.Int {
+	return ts.vouchStore.Get(addr, key)
+}
+
+// ClearTransientStorage empties transient and vouch storage, as at the start of a transaction.
+func (ts *TransactionState) ClearTransientStorage() {
+	clear(ts.transientStorage)
+	clear(ts.vouchStore)
+}
+
+// IsolateTransientStorage gives ts empty transient and vouch storage and returns a
+// function that puts the previous ones back, so a read-only call cannot change them.
 func (ts *TransactionState) IsolateTransientStorage() (restore func()) {
-	prev := ts.transientStorage
+	prevTransient, prevVouch := ts.transientStorage, ts.vouchStore
 	ts.transientStorage = newTransientStorage()
-	return func() { ts.transientStorage = prev }
+	ts.vouchStore = newTransientStorage()
+	return func() { ts.transientStorage = prevTransient; ts.vouchStore = prevVouch }
 }
 
 // create records the creation of addr into the version map and journal.

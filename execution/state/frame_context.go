@@ -85,14 +85,18 @@ func (ctx *FrameContext) HasSecp256k1TransactionSignature(address common.Address
 	return ctx.HasClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: address.Hash(), Message: ctx.SigningHash()})
 }
 
-// ResetFrameTransientStorage isolates transient storage between transaction frames.
-// The reset is journaled so an enclosing batch or transaction rollback can undo it.
+// ResetFrameTransientStorage isolates transient and vouch storage between transaction
+// frames (EIP-8565 gives the vouch store the same per-frame lifetime as transient
+// storage). The reset is journaled so an enclosing batch or transaction rollback can undo it.
 func (ts *TransactionState) ResetFrameTransientStorage() {
-	if len(ts.transientStorage) == 0 {
-		return
+	if len(ts.transientStorage) > 0 {
+		ts.journal.push(journalEntry{kind: kindFrameTransient, extra: &journalExtra{prevTransient: ts.transientStorage}})
+		ts.transientStorage = newTransientStorage()
 	}
-	ts.journal.push(journalEntry{kind: kindFrameTransient, extra: &journalExtra{prevTransient: ts.transientStorage}})
-	ts.transientStorage = newTransientStorage()
+	if len(ts.vouchStore) > 0 {
+		ts.journal.push(journalEntry{kind: kindFrameVouch, extra: &journalExtra{prevTransient: ts.vouchStore}})
+		ts.vouchStore = newTransientStorage()
+	}
 }
 
 func (ctx *FrameContext) StateGasLeft() uint64 {

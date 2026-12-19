@@ -54,10 +54,12 @@ const (
 	kindAccessListAddAccount
 	kindAccessListAddSlot
 	kindTransientStorage
+	kindVouchStorage
 	kindFrameApproval
 	kindFrameStateGas
 	kindFrameStorageOwner
 	kindFrameTransient
+	kindFrameVouch
 	kindEnd // not a kind; bounds the range TestJournalDirtySymmetry must cover
 )
 
@@ -277,15 +279,19 @@ func (j *journal) transientStorageChange(account accounts.Address, slot int, pre
 	j.push(journalEntry{kind: kindTransientStorage, account: account, value: prevalue, aux: uint64(slot)})
 }
 
+func (j *journal) vouchStorageChange(account accounts.Address, slot int, prevalue uint256.Int) {
+	j.push(journalEntry{kind: kindVouchStorage, account: account, value: prevalue, aux: uint64(slot)})
+}
+
 // dirtied returns the address modified by this entry, or (NilAddress, false) for
 // entries that don't imply a dirty account. kindCreateObject and kindResetObject
 // must both stay dirty: they place a stateObject at the same address, and
 // dropping either loses a recreated account from dirties, diverging the state root.
 func (je *journalEntry) dirtied() (accounts.Address, bool) {
 	switch je.kind {
-	case kindPendingDelegation, kindTransientStorage, kindRefund, kindAccessListAddAccount, kindAccessListAddSlot:
+	case kindPendingDelegation, kindTransientStorage, kindVouchStorage, kindRefund, kindAccessListAddAccount, kindAccessListAddSlot:
 		return accounts.NilAddress, false
-	case kindFrameApproval, kindFrameStateGas, kindFrameStorageOwner, kindFrameTransient:
+	case kindFrameApproval, kindFrameStateGas, kindFrameStorageOwner, kindFrameTransient, kindFrameVouch:
 		return accounts.NilAddress, false
 	case kindCreateObject, kindResetObject, kindSelfdestruct, kindBalance, kindNonce, kindStorage, kindCode, kindTouch:
 		return je.account, true
@@ -307,6 +313,9 @@ func (je *journalEntry) revert(s *TransactionState) error {
 		return nil
 	case kindFrameTransient:
 		s.transientStorage = je.extra.prevTransient
+		return nil
+	case kindFrameVouch:
+		s.vouchStore = je.extra.prevTransient
 		return nil
 	case kindFrameApproval:
 		je.extra.frame.Payer = je.account
@@ -404,6 +413,10 @@ func (je *journalEntry) revert(s *TransactionState) error {
 
 	case kindTransientStorage:
 		s.transientStorage.restore(je.account, int(je.aux), je.value)
+		return nil
+
+	case kindVouchStorage:
+		s.vouchStore.restore(je.account, int(je.aux), je.value)
 		return nil
 
 	case kindRefund:
