@@ -356,6 +356,10 @@ type ecrecoverAccountCode struct {
 	ecrecover
 }
 
+func (*ecrecoverAccountCode) RequiredGas(input []byte) uint64 {
+	return params.EcrecoverGasEIP8151
+}
+
 func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, input, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if len(output) == 0 {
 		return nil, gas, nil
