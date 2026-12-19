@@ -2146,6 +2146,52 @@ func (dt *DomainRoTx) valsCursor(tx kv.Tx) (c kv.Cursor, err error) {
 	return dt.valsC, nil
 }
 
+// DomainDBRow is one row a domain's values table holds for a key.
+type DomainDBRow struct {
+	Step  kv.Step
+	Value []byte
+}
+
+// DebugDBRows returns every row the values table holds for key, newest step
+// first. Unlike a read, it keeps the rows a file already supersedes: what a
+// read answers is one of these, and a diagnostic needs to see the rest.
+func (dt *DomainRoTx) DebugDBRows(roTx kv.Tx, key []byte) ([]DomainDBRow, error) {
+	if dt == nil {
+		return nil, nil
+	}
+	c, err := dt.valsCursor(roTx)
+	if err != nil {
+		return nil, err
+	}
+	first, _, err := c.First()
+	if err != nil || first == nil {
+		return nil, err
+	}
+	var rows []DomainDBRow
+	buf := make([]byte, 0, 8+len(key))
+	for step := valsKeyStep(first); ; {
+		k, v, err := c.SeekExact(valsKey(buf, key, step))
+		if err != nil {
+			return nil, err
+		}
+		if k != nil {
+			rows = append(rows, DomainDBRow{Step: step, Value: append([]byte{}, v...)})
+		}
+		if step == 0 {
+			return rows, nil
+		}
+		// Jump to the first row of the next step the table actually holds.
+		next, _, err := c.Seek(valsKey(buf, nil, step-1))
+		if err != nil {
+			return nil, err
+		}
+		if next == nil {
+			return rows, nil
+		}
+		step = valsKeyStep(next)
+	}
+}
+
 func (dt *DomainRoTx) getLatestFromDb(key []byte, roTx kv.Tx, maxStep kv.Step) ([]byte, kv.Step, bool, error) {
 	if dt == nil {
 		return nil, 0, false, nil

@@ -17,7 +17,6 @@
 package commands
 
 import (
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -31,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/debug"
 )
@@ -256,48 +256,23 @@ diverge, the divergence localises the bug.`,
 // are (key -> invStep||value) DupSort. For diagnostic purposes we
 // probe both by opening the raw table cursor.
 func printMDBXStepsForKey(tx kv.TemporalTx, domain kv.Domain, key []byte) error {
-	valsTable := domainValsTable(domain)
-	if valsTable == "" {
-		return fmt.Errorf("no values table known for domain %s", domain)
-	}
-	// LargeValues probe: iterate all rows whose prefix matches `key`.
-	c, err := tx.Cursor(valsTable)
+	rows, err := state.AggTx(tx).DebugDBRows(domain, key, tx)
 	if err != nil {
-		return fmt.Errorf("open cursor(%s): %w", valsTable, err)
+		return err
 	}
-	defer c.Close()
-	rows := 0
-	for k, v, err := c.Seek(key); k != nil; k, v, err = c.Next() {
-		if err != nil {
-			return err
-		}
-		if len(k) < len(key) || !hexEq(k[:len(key)], key) {
-			break
-		}
-		var step uint64
-		var val []byte
-		switch {
-		case len(k) == len(key)+8: // LargeValues layout
-			step = ^binary.BigEndian.Uint64(k[len(key):])
-			val = v
-		case len(k) == len(key) && len(v) >= 8: // DupSort layout
-			step = ^binary.BigEndian.Uint64(v[:8])
-			val = v[8:]
-		default:
+	if len(rows) == 0 {
+		fmt.Println("  (no MDBX rows for this key)")
+		return nil
+	}
+	for _, row := range rows {
+		fmt.Printf("  step=%d len=%d v=0x%x\n", row.Step, len(row.Value), row.Value)
+		if domain != kv.AccountsDomain || len(row.Value) == 0 {
 			continue
 		}
-		rows++
-		fmt.Printf("  step=%d len=%d v=0x%x\n", step, len(val), val)
-		if domain == kv.AccountsDomain && len(val) > 0 {
-			acc := accounts.Account{}
-			if derr := accounts.DeserialiseV3(&acc, val); derr == nil {
-				fmt.Printf("    -> nonce=%d balance=%s codeHash=0x%x\n",
-					acc.Nonce, acc.Balance.String(), acc.CodeHash)
-			}
+		acc := accounts.Account{}
+		if derr := accounts.DeserialiseV3(&acc, row.Value); derr == nil {
+			fmt.Printf("    -> nonce=%d balance=%s codeHash=0x%x\n", acc.Nonce, acc.Balance.String(), acc.CodeHash)
 		}
-	}
-	if rows == 0 {
-		fmt.Println("  (no MDBX rows for this key)")
 	}
 	return nil
 }
@@ -331,38 +306,6 @@ func printTraceKeyTrajectory(ctx interface{ Done() <-chan struct{} }, tx kv.Temp
 		fmt.Println("  (no history changes recorded)")
 	}
 	return nil
-}
-
-// hexEq reports whether two byte slices are equal without importing
-// bytes just for one use.
-func hexEq(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// domainValsTable returns the raw ValuesTable name for a domain. The
-// mapping is stable per Erigon 3 schema.
-func domainValsTable(d kv.Domain) string {
-	switch d {
-	case kv.AccountsDomain:
-		return kv.TblAccountVals
-	case kv.StorageDomain:
-		return kv.TblStorageVals
-	case kv.CodeDomain:
-		return kv.TblCodeVals
-	case kv.CommitmentDomain:
-		return kv.TblCommitmentVals
-	case kv.ReceiptDomain:
-		return kv.TblReceiptVals
-	}
-	return ""
 }
 
 func parseDomainName(s string) (kv.Domain, bool) {

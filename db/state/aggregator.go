@@ -3929,6 +3929,10 @@ func (at *AggregatorRoTx) DebugGetLatestFromDB(domain kv.Domain, key []byte, tx 
 	return at.d[domain].getLatestFromDb(key, tx, kv.NoStepBound)
 }
 
+func (at *AggregatorRoTx) DebugDBRows(domain kv.Domain, key []byte, tx kv.Tx) ([]DomainDBRow, error) {
+	return at.d[domain].DebugDBRows(tx, key)
+}
+
 func (at *AggregatorRoTx) DebugGetLatestFromFiles(domain kv.Domain, k []byte, maxTxNum uint64) (v []byte, found bool, fileStartTxNum uint64, fileEndTxNum uint64, err error) {
 	v, found, fileStartTxNum, fileEndTxNum, err = at.d[domain].debugGetLatestFromFiles(k, maxTxNum)
 	if domain == kv.CommitmentDomain && found {
