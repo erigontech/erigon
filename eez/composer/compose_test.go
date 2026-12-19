@@ -1807,6 +1807,9 @@ func TestRichSyncBlockProvenBeforeCommit(t *testing.T) {
 		return poster.sends == 1
 	}, 5*time.Second, time.Millisecond)
 	require.True(t, c.ledger.Posts(210, post))
+	require.True(t, c.AwaitsVerdict())
+	c.cursor = func() uint64 { return 210 }
+	require.False(t, c.AwaitsVerdict(), "derivation passed it")
 }
 
 // TestStagedBlockNotCommittedWithholdsBundle: a staged Sync block the next

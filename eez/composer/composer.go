@@ -798,6 +798,9 @@ func (s *Settlement) RecoverFailed(ctx context.Context) {
 	s.ledger.DropFinalized(s.finalized())
 }
 
+// AwaitsVerdict implements sequencer.SyncSlotComposer.
+func (s *Settlement) AwaitsVerdict() bool { return s.ledger.AwaitsVerdict(s.cursor()) }
+
 // recoverHeld undoes p, a failed batch carrying held transactions: its Sync
 // block is replaced by an empty one, and the transactions that did not land
 // are charged when the failure is owed to them.

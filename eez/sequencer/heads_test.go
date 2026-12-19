@@ -591,7 +591,7 @@ func TestSignedHeads(t *testing.T) {
 	s, err := sequencer.New(derivertest.Config(), sequencer.Config{Timing: devnet()}, rc, sg.pool, log.New())
 	require.NoError(t, err)
 	for n := uint64(3); n <= 4; n++ {
-		require.NoError(t, s.Handle(ctx, sequencer.LiveTick{SyncHeight: 12}))
+		require.NoError(t, s.LiveBlock(ctx))
 		sg.expect(t, hash(n))
 	}
 	emptyFour := hash(4)
@@ -620,7 +620,7 @@ func TestSignedHeads(t *testing.T) {
 	c.Rewind(rebuilt.Header())
 
 	for n := uint64(5); n <= 6; n++ {
-		require.NoError(t, s.Handle(ctx, sequencer.LiveTick{SyncHeight: 12}))
+		require.NoError(t, s.LiveBlock(ctx))
 		sg.expect(t, hash(n))
 	}
 	sg.settle(t, 5, 5)
@@ -657,7 +657,7 @@ func TestStalledOverlay(t *testing.T) {
 	s := sg.sequencer(t, 0)
 	for n := uint64(1); n <= 6; n++ {
 		start := time.Now()
-		require.NoError(t, s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 12}))
+		require.NoError(t, s.LiveBlock(t.Context()))
 		require.Less(t, time.Since(start), time.Second, "block %d", n)
 		sg.expect(t, sg.block(t, n).Hash())
 	}

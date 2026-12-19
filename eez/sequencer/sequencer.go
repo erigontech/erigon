@@ -85,8 +85,9 @@ const (
 	// ModeCatchup is a slot of a head behind the schedule: its Sync block
 	// carries no cross-chain content.
 	ModeCatchup
-	// ModeEmpty is a slot too late for its proof to reach the next L1 block:
-	// its Sync block is empty and nothing is posted.
+	// ModeEmpty is a slot too late for its proof to reach the next L1 block,
+	// or a Sync height whose timestamp came before its trigger: its Sync block
+	// is empty and settles in a later batch.
 	ModeEmpty
 )
 
@@ -125,6 +126,10 @@ type SyncSlotComposer interface {
 	// failed Sync block through Sequencer.Substitute. It runs before every
 	// trigger reads the head, which it may move.
 	RecoverFailed(ctx context.Context)
+	// AwaitsVerdict reports whether a posted batch that L1 may yet fail, or
+	// settle in part, would then have its Sync block replaced, with the blocks
+	// above it.
+	AwaitsVerdict() bool
 }
 
 // Committer is the follower seen by the sequencer.
@@ -196,6 +201,8 @@ type Config struct {
 	// choice dropped, which no block on parent, of that number, carries
 	// within its window (deriver.RefusedBlocks).
 	Refused func(hash common.Hash, parent uint64) bool
+	// Now, when set, is the clock.
+	Now func() time.Time
 }
 
 // Sequencer produces an EEZ chain's blocks from the pool on the triggers of
@@ -208,6 +215,8 @@ type Sequencer struct {
 	pool        txnprovider.TxnProvider
 	logger      log.Logger
 	now         func() time.Time
+	// latest is the latest trigger; nil before the first.
+	latest *SyncSlot
 	// offGrid counts consecutive Sync blocks skipped off the grid.
 	offGrid int
 	// fallbacks counts the blocks built since a composer's last.
@@ -251,7 +260,10 @@ func New(cc *chain.Config, cfg Config, committer Committer, pool txnprovider.Txn
 	if cfg.DABudget == 0 {
 		cfg.DABudget = DABudget(cfg.Timing.K(), MaxBatchGas)
 	}
-	return &Sequencer{cfg: cfg, l2: l2, beneficiary: beneficiaryOf(cc, cfg.FeeRecipient), committer: committer, pool: pool, logger: logger, now: time.Now}, nil
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	return &Sequencer{cfg: cfg, l2: l2, beneficiary: beneficiaryOf(cc, cfg.FeeRecipient), committer: committer, pool: pool, logger: logger, now: cfg.Now}, nil
 }
 
 // Status returns the sequencer's production so far. It is safe to call
@@ -274,7 +286,7 @@ func (s *Sequencer) Run(ctx context.Context, events <-chan Event) {
 				s.logger.Error("[eez] sequencer schedule closed, sequencer stops", "event", "eez.sequencer.schedule_rx.closed")
 				return
 			}
-			if err := s.Handle(ctx, e); err != nil && ctx.Err() == nil {
+			if err := s.handle(ctx, e, func() bool { return len(events) > 0 }); err != nil && ctx.Err() == nil {
 				loadMetrics().triggerFailed.Inc()
 				s.logger.Error("[eez] sequencer trigger failed", "event", "eez.sequencer.advance.failed", "err", err)
 			}
@@ -284,6 +296,11 @@ func (s *Sequencer) Run(ctx context.Context, events <-chan Event) {
 
 // Handle produces what e asks for.
 func (s *Sequencer) Handle(ctx context.Context, e Event) error {
+	return s.handle(ctx, e, func() bool { return false })
+}
+
+// handle produces what e asks for; waiting reports an event behind it.
+func (s *Sequencer) handle(ctx context.Context, e Event, waiting func() bool) error {
 	if c := s.cfg.Composer; c != nil {
 		c.RecoverFailed(ctx)
 	}
@@ -293,7 +310,7 @@ func (s *Sequencer) Handle(ctx context.Context, e Event) error {
 	var err error
 	switch e := e.(type) {
 	case LiveTick:
-		err = s.liveTick(ctx, e)
+		err = s.liveTick(ctx, waiting)
 	case SyncSlot:
 		err = s.syncSlot(ctx, e)
 	}
@@ -306,24 +323,53 @@ func (s *Sequencer) Handle(ctx context.Context, e Event) error {
 	return err
 }
 
-// liveTick produces one Live block while the head is below the Live blocks'
-// end of the slot.
-func (s *Sequencer) liveTick(ctx context.Context, tick LiveTick) error {
-	head, err := s.committer.Head(ctx)
-	if err != nil {
-		return err
-	}
-	future := s.cfg.Timing.Future()
-	if liveEnd := tick.SyncHeight - min(tick.SyncHeight, future+1); head.Number.Uint64() >= liveEnd || s.paused(head) {
+// liveTick builds every block whose timestamp has arrived, returning after
+// one when an event waits. It builds none before the first trigger, whose
+// Sync height gives the grid, nor on a block L1's verdict may replace.
+func (s *Sequencer) liveTick(ctx context.Context, waiting func() bool) error {
+	if s.latest == nil {
 		return nil
 	}
-	_, err = s.fill(ctx, Live, head, tick.SyncHeight)
-	return err
+	if c := s.cfg.Composer; c != nil && c.AwaitsVerdict() {
+		s.logger.Debug("[eez] batch awaits its L1 verdict, Live tick builds nothing", "event", "eez.sequencer.live_tick.awaits_l1_verdict")
+		return nil
+	}
+	for {
+		head, err := s.dueChild(ctx)
+		if err != nil || head == nil {
+			return err
+		}
+		if waiting() {
+			s.logger.Debug("[eez] Live tick yields to the next event", "event", "eez.sequencer.live_tick.yielded", "head", head.Number.Uint64())
+			return nil
+		}
+	}
+}
+
+// dueChild commits the head's child once its timestamp has arrived and
+// returns it: a Live block, or on a Sync height no trigger built, the empty
+// block a batch can end at. Nil when none is due or the depth pauses it.
+func (s *Sequencer) dueChild(ctx context.Context) (*types.Header, error) {
+	head, err := s.committer.Head(ctx)
+	if err != nil {
+		return nil, err
+	}
+	height, ts := head.Number.Uint64()+1, head.Time+s.l2.BlockInterval
+	if time.Unix(int64(ts), 0).After(s.now()) || s.paused(head) {
+		return nil, nil
+	}
+	if !s.cfg.Timing.OnSyncGrid(height, s.latest.Height) {
+		return s.produce(ctx, Live, head)
+	}
+	s.logger.Info("[eez] no trigger built the Sync height by its timestamp, its block is empty", "event", "eez.sequencer.live_tick.empty_sync_height",
+		"height", height, "time", ts, "latestSyncHeight", s.latest.Height)
+	return s.syncBlock(ctx, head, ts, s.latest.L1Head, ModeEmpty)
 }
 
 // syncSlot produces the rest of the slot: its Live, Future and Sync blocks,
 // or a Catchup toward it whose Sync block keeps its grid.
 func (s *Sequencer) syncSlot(ctx context.Context, slot SyncSlot) error {
+	s.latest = &slot
 	head, err := s.committer.Head(ctx)
 	if err != nil {
 		return err
@@ -341,7 +387,10 @@ func (s *Sequencer) syncSlot(ctx context.Context, slot SyncSlot) error {
 		if head, err = s.catchup(ctx, head, c.Live); err != nil {
 			return err
 		}
-		return s.syncBlock(ctx, head, head.Time+s.l2.BlockInterval, slot.L1Head, ModeCatchup)
+		if _, err = s.syncBlock(ctx, head, head.Time+s.l2.BlockInterval, slot.L1Head, ModeCatchup); err != nil {
+			return err
+		}
+		s.setOffGrid(0)
 	case Slot:
 		// Each block may wait its share of the time left to the Sync block's
 		// compose deadline.
@@ -366,7 +415,10 @@ func (s *Sequencer) syncSlot(ctx context.Context, slot SyncSlot) error {
 			s.logger.Warn("[eez] Sync slot too late for the next L1 block", "event", "eez.sequencer.sync_slot.deferred_late",
 				"height", slot.Height, "time", slot.Time, "l1Head", slot.L1Head.Number)
 		}
-		return s.syncBlock(ctx, head, slot.Time, slot.L1Head, mode)
+		if _, err = s.syncBlock(ctx, head, slot.Time, slot.L1Head, mode); err != nil {
+			return err
+		}
+		s.setOffGrid(0)
 	}
 	return nil
 }
@@ -447,9 +499,9 @@ func (s *Sequencer) late(ts uint64) bool {
 }
 
 // syncBlock commits the Sync block on parent: the composer's, else one from
-// the pool, empty when the composer asks or for a slot too late, and hands it
-// to the composer.
-func (s *Sequencer) syncBlock(ctx context.Context, parent *types.Header, ts uint64, l1Parent L1Ref, mode Mode) error {
+// the pool, empty when the composer asks or in ModeEmpty, and hands it to the
+// composer.
+func (s *Sequencer) syncBlock(ctx context.Context, parent *types.Header, ts uint64, l1Parent L1Ref, mode Mode) (*types.Header, error) {
 	var answer Composed
 	c := s.cfg.Composer
 	if c != nil {
@@ -468,13 +520,12 @@ func (s *Sequencer) syncBlock(ctx context.Context, parent *types.Header, ts uint
 		sync, err = s.produce(ctx, Sync, parent)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	s.setOffGrid(0)
 	if c != nil {
 		c.SyncCommitted(ctx, sync)
 	}
-	return nil
+	return sync, nil
 }
 
 // catchup produces the n Live blocks of a Catchup on head.
@@ -494,7 +545,7 @@ func (s *Sequencer) catchup(ctx context.Context, head *types.Header, n uint64) (
 // over one posting's limits settles in chunks, each ending at an empty grid
 // block.
 func (s *Sequencer) fill(ctx context.Context, kind Kind, parent *types.Header, sync uint64) (*types.Header, error) {
-	if s.cfg.Composer != nil && (sync-parent.Number.Uint64()-1)%s.cfg.Timing.K() == 0 {
+	if s.cfg.Composer != nil && s.cfg.Timing.OnSyncGrid(parent.Number.Uint64()+1, sync) {
 		return s.build(ctx, kind, parent, noTxns{})
 	}
 	return s.produce(ctx, kind, parent)

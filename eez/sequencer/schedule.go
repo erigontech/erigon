@@ -43,11 +43,9 @@ type L1Ref struct {
 	Time   uint64
 }
 
-// LiveTick asks for one Live block while the head is below the Live blocks'
-// end of the slot whose Sync block is at SyncHeight.
-type LiveTick struct {
-	SyncHeight uint64
-}
+// LiveTick is an instant of the L2 block grid: it asks for every block whose
+// timestamp has arrived.
+type LiveTick struct{}
 
 func (SyncSlot) isEvent() {}
 func (LiveTick) isEvent() {}
@@ -55,16 +53,19 @@ func (LiveTick) isEvent() {}
 // Schedule turns L1 heads into Sync-slot triggers. Each head anchors the
 // slot whose Sync block has the timestamp of the next L1 block, and arms its
 // trigger at the head's timestamp plus ProofWindowOpen; a newer head
-// supersedes an armed trigger.
+// supersedes an armed trigger. From the first trigger on, a Live tick falls on
+// each L2 block timestamp but a trigger's own instant, whose Live block the
+// trigger makes.
 type Schedule struct {
 	timing Timing
 	// genesis is the timestamp of the L2 genesis block.
 	genesis uint64
 	pending *SyncSlot
 	at      time.Time
-	// height is the Sync height of the latest anchor, valid once anchored.
-	height   uint64
-	anchored bool
+	// fired reports that a trigger has fired.
+	fired bool
+	// tick is the next Live tick's instant; zero before the first Tick or Fire.
+	tick time.Time
 }
 
 // NewSchedule returns the schedule of a chain whose genesis has timestamp
@@ -79,7 +80,6 @@ func (s *Schedule) Head(h l1.Header) (superseded *SyncSlot) {
 	slot := &SyncSlot{Height: (ts - min(ts, s.genesis)) / uint64(s.timing.L2/time.Second), Time: ts, L1Head: L1Ref{Number: h.Number, Hash: h.Hash, Time: h.Time}}
 	superseded, s.pending = s.pending, slot
 	s.at = time.Unix(int64(h.Time), 0).Add(s.timing.ProofWindowOpen())
-	s.height, s.anchored = slot.Height, true
 	return superseded
 }
 
@@ -89,31 +89,53 @@ func (s *Schedule) Next() (time.Time, bool) { return s.at, s.pending != nil }
 // Fire disarms the trigger and returns it.
 func (s *Schedule) Fire() SyncSlot {
 	slot := *s.pending
-	s.pending = nil
+	s.pending, s.fired = nil, true
+	if next := s.gridAfter(s.at); next.After(s.tick) {
+		s.tick = next
+	}
 	return slot
 }
 
-// Tick returns the Live tick of the latest anchor; there is none before the
-// first, so ticks cannot outrun it.
-func (s *Schedule) Tick() (LiveTick, bool) { return LiveTick{SyncHeight: s.height}, s.anchored }
+// NextTick returns the instant Tick next has an answer at.
+func (s *Schedule) NextTick() time.Time { return s.tick }
+
+// Tick reports whether a Live tick is due at now. One answer covers every
+// grid instant up to now, the latest standing for them: none is due before
+// the first trigger fires, nor when the armed one is due by that instant.
+func (s *Schedule) Tick(now time.Time) bool {
+	if now.Before(s.tick) {
+		return false
+	}
+	s.tick = s.gridAfter(now)
+	latest := s.tick.Add(-s.timing.L2)
+	return s.fired && (s.pending == nil || s.at.After(latest))
+}
+
+// gridAfter returns the first L2 block timestamp after t.
+func (s *Schedule) gridAfter(t time.Time) time.Time {
+	genesis := time.Unix(int64(s.genesis), 0)
+	if t.Before(genesis) {
+		return genesis
+	}
+	return genesis.Add((t.Sub(genesis)/s.timing.L2 + 1) * s.timing.L2)
+}
 
 // Run feeds the L1 heads of heads to s and sends its triggers to out until
-// ctx ends or heads closes: each Sync slot when its instant passes, and a
-// Live tick every L2 interval once anchored. A Live tick is dropped while
-// out is full; the next one nudges again. A head off the slot grid of the
-// genesis stops it with ErrTiming.
+// ctx ends or heads closes: each Sync slot when its instant passes, and the
+// Live ticks. A Live tick is dropped while out is full; the next one builds
+// its block. A head off the slot grid of the genesis stops it with ErrTiming.
 func (s *Schedule) Run(ctx context.Context, heads <-chan l1.Header, out chan<- Event, logger log.Logger) error {
-	ticker := time.NewTicker(s.timing.L2)
-	defer ticker.Stop()
-	timer := time.NewTimer(0)
-	defer timer.Stop()
+	trigger, tick := time.NewTimer(0), time.NewTimer(0)
+	defer trigger.Stop()
+	defer tick.Stop()
 	for {
-		timer.Stop()
+		trigger.Stop()
 		var fire <-chan time.Time
 		if at, ok := s.Next(); ok {
-			timer.Reset(time.Until(at))
-			fire = timer.C
+			trigger.Reset(time.Until(at))
+			fire = trigger.C
 		}
+		tick.Reset(time.Until(s.NextTick()))
 		select {
 		case <-ctx.Done():
 			return nil
@@ -137,15 +159,14 @@ func (s *Schedule) Run(ctx context.Context, heads <-chan l1.Header, out chan<- E
 			case <-ctx.Done():
 				return nil
 			}
-		case <-ticker.C:
-			tick, ok := s.Tick()
-			if !ok {
+		case <-tick.C:
+			if !s.Tick(time.Now()) {
 				continue
 			}
 			select {
-			case out <- tick:
+			case out <- LiveTick{}:
 			default:
-				logger.Debug("[eez] sequencer busy, Live tick skipped", "event", "eez.slot.l1_anchored.live_tick_skipped", "syncHeight", tick.SyncHeight)
+				logger.Debug("[eez] sequencer busy, Live tick skipped", "event", "eez.slot.l1_anchored.live_tick_skipped")
 			}
 		}
 	}

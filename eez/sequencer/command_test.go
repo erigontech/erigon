@@ -115,12 +115,12 @@ func TestStalePoolLeavesTheFollowerFree(t *testing.T) {
 
 	// The pool has seen genesis, the parent of block 1.
 	pool.see(0, h.genesis.Hash())
-	require.NoError(t, s.Handle(ctx, sequencer.LiveTick{SyncHeight: 12}))
+	require.NoError(t, s.LiveBlock(ctx))
 	head := h.head(t)
 	require.Equal(t, uint64(1), head.Number.Uint64())
 
 	done := make(chan error, 1)
-	go func() { done <- s.Handle(ctx, sequencer.LiveTick{SyncHeight: 12}) }()
+	go func() { done <- s.LiveBlock(ctx) }()
 	select {
 	case n := <-pool.waiting:
 		require.Equal(t, uint64(1), n)
@@ -148,14 +148,14 @@ func TestBuildWaitsForThePoolOnTheParent(t *testing.T) {
 	ctx := t.Context()
 
 	pool.see(0, h.genesis.Hash())
-	require.NoError(t, s.Handle(ctx, sequencer.LiveTick{SyncHeight: 12}))
+	require.NoError(t, s.LiveBlock(ctx))
 	first := h.head(t)
 	require.Equal(t, uint64(1), first.Number.Uint64())
 	pool.see(1, first.Hash())
 	require.NoError(t, h.follower.HeadTo(ctx, h.genesis.Hash()))
 
 	done := make(chan error, 1)
-	go func() { done <- s.Handle(ctx, sequencer.LiveTick{SyncHeight: 12}) }()
+	go func() { done <- s.LiveBlock(ctx) }()
 	select {
 	case n := <-pool.waiting:
 		require.Equal(t, uint64(0), n)
@@ -289,7 +289,7 @@ func TestWitnessPinWaitsForTheCommand(t *testing.T) {
 
 	other, free := holdFollower(t, h, errHeld)
 	done := make(chan error, 1)
-	go func() { done <- s.Handle(ctx, sequencer.LiveTick{SyncHeight: 12}) }()
+	go func() { done <- s.LiveBlock(ctx) }()
 	q.wait(t)
 	require.Never(t, func() bool { return w.opened() > 0 }, 300*time.Millisecond, 10*time.Millisecond, "a pin is open while the build waits")
 
@@ -314,7 +314,7 @@ func TestWitnessPinNeedsTheParent(t *testing.T) {
 
 	other, free := holdFollower(t, h, nil)
 	done := make(chan error, 1)
-	go func() { done <- s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 12}) }()
+	go func() { done <- s.LiveBlock(t.Context()) }()
 	// The trigger read genesis as the head.
 	q.wait(t)
 	free()

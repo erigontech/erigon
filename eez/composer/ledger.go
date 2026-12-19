@@ -162,6 +162,20 @@ func (l *Ledger[T]) Blocking(cursor uint64) (uint64, bool) {
 	return 0, false
 }
 
+// AwaitsVerdict reports whether a batch above cursor may still have its Sync
+// block replaced: one carrying transactions, by an empty block once failed or
+// by derivation's once settled in part.
+func (l *Ledger[T]) AwaitsVerdict(cursor uint64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for h, e := range l.entries {
+		if h > cursor && len(e.Txs) > 0 && e.resolution != Settled {
+			return true
+		}
+	}
+	return false
+}
+
 // ResolveBelowCursor applies derivation's cursor, which outranks any
 // verdict: a batch at or below it is Settled when L1 settled it, else
 // SettledPartial, as the cursor confirms the height and not which

@@ -17,6 +17,7 @@
 package sequencer
 
 import (
+	"context"
 	"time"
 
 	"github.com/erigontech/erigon/eez/l1"
@@ -31,3 +32,19 @@ func (s *HeadSigner) Dropped() uint64 { return s.dropped.Load() }
 
 // SetClock makes now the sequencer's clock.
 func (s *Sequencer) SetClock(now func() time.Time) { s.now = now }
+
+// LiveBlock handles the Live tick at the timestamp of the head's child, which
+// alone is due. A sequencer yet to have a trigger takes one at genesis.
+func (s *Sequencer) LiveBlock(ctx context.Context) error {
+	head, err := s.committer.Head(ctx)
+	if err != nil {
+		return err
+	}
+	if s.latest == nil {
+		s.latest = &SyncSlot{}
+	}
+	now := s.now
+	defer func() { s.now = now }()
+	s.now = func() time.Time { return time.Unix(int64(head.Time+s.l2.BlockInterval), 0) }
+	return s.Handle(ctx, LiveTick{})
+}

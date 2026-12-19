@@ -57,7 +57,7 @@ func TestRetreatOnTheNodesPool(t *testing.T) {
 
 	s, err := sequencer.New(derivertest.Config(), sequencer.Config{Timing: devnet()}, f, m.TxPool, log.New())
 	require.NoError(t, err)
-	require.NoError(t, s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 12}))
+	require.NoError(t, s.LiveBlock(t.Context()))
 	first, err := chain.BlockByNumber(t.Context(), 1)
 	require.NoError(t, err)
 	require.Len(t, first.Transactions(), 1)
@@ -69,7 +69,7 @@ func TestRetreatOnTheNodesPool(t *testing.T) {
 
 	require.NoError(t, f.HeadTo(t.Context(), genesis.Hash()))
 	start := time.Now()
-	require.NoError(t, s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 12}))
+	require.NoError(t, s.LiveBlock(t.Context()))
 	require.Less(t, time.Since(start), 5*time.Second, "the build waited out its bound")
 	again, err := chain.BlockByNumber(t.Context(), 1)
 	require.NoError(t, err)

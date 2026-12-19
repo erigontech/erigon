@@ -65,6 +65,8 @@ type node struct {
 	chainID   *uint256.Int
 	genesis   *types.Header
 	finalized uint64
+	// now is the clock of its sequencers.
+	now uint64
 }
 
 func newNode(t *testing.T) *node {
@@ -104,15 +106,19 @@ func (n *node) signer() *announce.Signer {
 func (n *node) sequencer(cfg sequencer.Config, c sequencer.Committer) *sequencer.Sequencer {
 	n.t.Helper()
 	cfg.Timing = timing
+	cfg.Now = func() time.Time { return time.Unix(int64(n.now), 0) }
 	s, err := sequencer.New(derivertest.Config(), cfg, c, noTxns{}, log.New())
 	require.NoError(n.t, err)
+	// Live ticks start with the first trigger; this one has no block to build.
+	require.NoError(n.t, s.Handle(n.t.Context(), sequencer.SyncSlot{}))
 	return s
 }
 
 // tick has s produce one Live block.
 func (n *node) tick(s *sequencer.Sequencer) {
 	n.t.Helper()
-	require.NoError(n.t, s.Handle(n.t.Context(), sequencer.LiveTick{SyncHeight: 1_000}))
+	n.now = n.head().Time + uint64(timing.L2/time.Second)
+	require.NoError(n.t, s.Handle(n.t.Context(), sequencer.LiveTick{}))
 }
 
 func (n *node) head() *types.Header {
@@ -205,6 +211,8 @@ func (c *composer) ComposeSyncSlot(ctx context.Context, parent *types.Header, ts
 func (c *composer) SyncCommitted(context.Context, *types.Header) {}
 
 func (*composer) RecoverFailed(context.Context) {}
+
+func (*composer) AwaitsVerdict() bool { return false }
 
 // insertSpy is a committer that records, for each block inserted, whether
 // its announcement was kept already, and which canonical blocks below it had
