@@ -1266,10 +1266,10 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 			return chainidentity.Identity{}, &genesiswrite.GenesisMismatchError{Stored: identity.Hash, New: hash}
 		}
 	}
-	if config.ExplicitChain {
+	checkName := config.ExplicitChain || (!config.GenesisFromFile && effective != "")
+	if checkName {
 		identity = identity.WithExplicitName(effective)
 	}
-	checkName := config.ExplicitChain || (!config.GenesisFromFile && effective != "")
 	if identity.Kind == chainidentity.Known && checkName && identity.Name != effective {
 		return identity, fmt.Errorf("stored chain %q does not match effective chain %q", identity.Name, effective)
 	}

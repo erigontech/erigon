@@ -548,6 +548,20 @@ func TestStateResetKeepsPrivateGenesis(t *testing.T) {
 	CheckGenesisForTest(t, restarted, hash, g)
 }
 
+func TestUnnamedMainnetInitStartsAsMainnetWithoutChainFlag(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := IdentityDBForTest(t, dirs)
+	_, _, err := genesiswrite.CommitGenesisBlock(db, NamedGenesisForTest(chainspec.Mainnet, ""), "", dirs, log.New())
+	require.NoError(t, err)
+	db.Close()
+
+	cfg := DiskConfigForTest(dirs)
+	ParseStartFlagsForTest(t, cfg, chainspec.Mainnet.Name, false, "--downloader.api.addr=127.0.0.1:1")
+	_, err = startGenesisFromDisk(t, cfg)
+	require.NoError(t, err)
+	require.Equal(t, chainspec.Mainnet.Name, cfg.Snapshot.ChainName)
+}
+
 func TestStartUsesStoredSpecWithoutCanonicalGenesis(t *testing.T) {
 	t.Run("sepolia", func(t *testing.T) {
 		dirs := datadir.New(t.TempDir())
