@@ -31,37 +31,42 @@ import (
 // raw DNS messages so that the actual record TTL can be extracted and honored
 // by the caller's cache.
 type systemTTLResolver struct {
-	ns *dnsutil.NameserverConfig
+	nameservers func() []string
 }
 
 func newSystemTTLResolver() *systemTTLResolver {
-	return &systemTTLResolver{ns: dnsutil.NewNameserverConfig()}
+	return &systemTTLResolver{nameservers: dnsutil.NewNameserverConfig().Get}
 }
 
 // LookupTXT queries TXT records for the given domain and returns the records
 // together with the minimum TTL found in the DNS answer section.  The TTL
 // allows callers to honour the authoritative caching lifetime instead of using
 // a hard-coded interval.
-func (r *systemTTLResolver) LookupTXT(ctx context.Context, domain string) ([]string, time.Duration, error) {
-	if !dns.IsFqdn(domain) {
-		domain += "."
+//
+// Nameservers are tried in order until one gives a definitive answer: either
+// the records, or that there are none.
+func (r *systemTTLResolver) LookupTXT(ctx context.Context, domain string) (txts []string, ttl time.Duration, err error) {
+	servers := r.nameservers()
+	for i, ns := range servers {
+		txts, ttl, err = lookupTXT(ctx, dns.Fqdn(domain), ns, nameserverTimeout(ctx, len(servers)-i))
+		if err == nil || isNXDomain(err) {
+			break
+		}
 	}
+	return txts, ttl, err
+}
+
+// lookupTXT queries a single nameserver.
+func lookupTXT(ctx context.Context, domain, ns string, timeout time.Duration) ([]string, time.Duration, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	msg := new(dns.Msg)
 	msg.SetQuestion(domain, dns.TypeTXT)
-	msg.RecursionDesired = true
 
-	udp := &dns.Client{Timeout: resolveTimeout(ctx)}
-
-	var (
-		resp *dns.Msg
-		err  error
-	)
-	for _, ns := range r.ns.Get() {
-		resp, _, err = udp.ExchangeContext(ctx, msg, ns)
-		if err == nil {
-			break
-		}
+	resp, _, err := (&dns.Client{Timeout: timeout}).ExchangeContext(ctx, msg, ns)
+	if err == nil && resp.Truncated {
+		resp, _, err = (&dns.Client{Net: "tcp", Timeout: timeout}).ExchangeContext(ctx, msg, ns)
 	}
 	if err != nil {
 		return nil, 0, err
@@ -80,20 +85,6 @@ func (r *systemTTLResolver) LookupTXT(ctx context.Context, domain string) ([]str
 		return nil, 0, &net.DNSError{
 			Err:  dns.RcodeToString[resp.Rcode],
 			Name: domain,
-		}
-	}
-
-	// TCP fallback when the UDP response was truncated.
-	if resp.Truncated {
-		tcp := &dns.Client{Net: "tcp", Timeout: resolveTimeout(ctx)}
-		for _, ns := range r.ns.Get() {
-			resp, _, err = tcp.ExchangeContext(ctx, msg, ns)
-			if err == nil {
-				break
-			}
-		}
-		if err != nil {
-			return nil, 0, err
 		}
 	}
 
@@ -126,14 +117,13 @@ func (r *systemTTLResolver) LookupTXT(ctx context.Context, domain string) ([]str
 	return txts, minTTL, nil
 }
 
-// resolveTimeout returns a deadline-aware timeout for an individual DNS
-// exchange, capped at 5 s so we never block for too long on a single query.
-func resolveTimeout(ctx context.Context) time.Duration {
+// nameserverTimeout returns the time the next nameserver may take to answer. It
+// leaves an equal share of the time until the deadline of ctx to each of the
+// remaining servers, so that a silent one can't use up all of it.
+func nameserverTimeout(ctx context.Context, remaining int) time.Duration {
 	const maxTimeout = 5 * time.Second
 	if dl, ok := ctx.Deadline(); ok {
-		if rem := time.Until(dl); rem < maxTimeout {
-			return rem
-		}
+		return min(time.Until(dl)/time.Duration(remaining), maxTimeout)
 	}
 	return maxTimeout
 }
