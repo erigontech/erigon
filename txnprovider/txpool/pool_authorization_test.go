@@ -767,3 +767,66 @@ func TestAuthorityReadErrorRejectsOnlyItsTransaction(t *testing.T) {
 	require.Equal(t, PendingSubPool, pool.byHash[string(plain.IDHash[:])].currentSubPool)
 	require.NotContains(t, pool.byHash, string(setCode.IDHash[:]))
 }
+
+func TestFromDBKeepsRowWhenAuthorityReadFails(t *testing.T) {
+	ctx, pool, poolDB, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	other := common.Address{3}
+	announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, other, 0, nil)
+	auth, authority := newTestAuthorization(t, pool, 0)
+	announceAccountState(t, pool, 2, remoteproto.Direction_FORWARD, authority, 0, testDelegation.Bytes)
+
+	hashes := map[common.Address]common.Hash{}
+	require.NoError(t, poolDB.Update(ctx, func(tx kv.RwTx) error {
+		for tip, from := range []common.Address{sender, other} {
+			txn := newTestSetCodeTxnSlot(0, 0, uint64(tip+1), uint64(tip+2), 200_000)
+			txn.Txn.(*types.SetCodeTransaction).Authorizations = []types.Authorization{auth}
+			encodeRemoteTxn(t, txn)
+			hashes[from] = txn.IDHash
+			if err := tx.Put(kv.PoolTransaction, txn.IDHash[:], append(from[:], txn.Rlp...)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	pool._stateCache = &failingCodeCache{Cache: pool._stateCache, addr: authority, err: errors.New("code read failed")}
+
+	require.NoError(t, pool.fromDB(ctx))
+	require.Len(t, pool.byHash, 1, "the second holder of the authorization needs the authority's code")
+	_, err := pool.flush(ctx)
+	require.NoError(t, err)
+
+	require.NoError(t, poolDB.View(ctx, func(tx kv.Tx) error {
+		for from, hash := range hashes {
+			has, err := tx.Has(kv.PoolTransaction, hash[:])
+			require.NoError(t, err)
+			require.True(t, has, "row of sender %x", from)
+		}
+		return nil
+	}))
+}
+
+func TestFromDBKeepsFrameRowWhenAuthorityReadFails(t *testing.T) {
+	ctx, pool, sender := framePoolEnv(t)
+	pool.chainID.SetUint64(1)
+	auth, authority := newTestAuthorization(t, pool, 0)
+	announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, authority, 0, testDelegation.Bytes)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 1, auth))
+
+	frame := framePoolSlot(t, authority, 1, 2)
+	require.NoError(t, pool.poolDB.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Put(kv.PoolTransaction, frame.IDHash[:], append(authority[:], frame.Rlp...))
+	}))
+	pool._stateCache = &failingCodeCache{Cache: pool._stateCache, addr: authority, err: errors.New("code read failed")}
+
+	require.NoError(t, pool.fromDB(ctx))
+	require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
+	_, err := pool.flush(ctx)
+	require.NoError(t, err)
+
+	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
+		has, err := tx.Has(kv.PoolTransaction, frame.IDHash[:])
+		require.NoError(t, err)
+		require.True(t, has)
+		return nil
+	}))
+}

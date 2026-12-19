@@ -2462,7 +2462,7 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 		}
 		mt := newMetaTxn(txn, a.local, blockNum)
 		if reason := p.addLocked(cacheView, mt, &announcements, cells); reason != txpoolcfg.NotSet {
-			if fromDB {
+			if fromDB && reason != txpoolcfg.ErrGetSenderInfo {
 				mt.TxnSlot = &TxnSlot{IDHash: txn.IDHash, SenderID: txn.SenderID}
 				p.deletedTxns = append(p.deletedTxns, mt)
 			}

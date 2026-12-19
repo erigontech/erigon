@@ -116,9 +116,10 @@ func (p *TxPool) splitRestoredTxns(txns TxnSlots) (ordinary, frames TxnSlots) {
 }
 
 // restoreFramesLocked queues rows that fail local admission checks for deletion
-// on the next flush. Frames that pass stay indexed and unselectable while awaiting
-// simulation, even if the backend is unavailable. Payer funds are reserved only
-// after successful validation. The caller holds the pool lock.
+// on the next flush, except a row whose check could not read state: that says
+// nothing about the row. Frames that pass stay indexed and unselectable while
+// awaiting simulation, even if the backend is unavailable. Payer funds are
+// reserved only after successful validation. The caller holds the pool lock.
 func (p *TxPool) restoreFramesLocked(view kvcache.CacheView, blockNum uint64, txns TxnSlots) (parked []*metaTxn) {
 	var announcements Announcements
 	cells := make(blobCells)
@@ -145,7 +146,9 @@ func (p *TxPool) restoreFramesLocked(view kvcache.CacheView, blockNum uint64, tx
 				continue
 			}
 		}
-		p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: txn.IDHash, SenderID: txn.SenderID}, false, 0))
+		if reason != txpoolcfg.ErrGetSenderInfo {
+			p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: txn.IDHash, SenderID: txn.SenderID}, false, 0))
+		}
 	}
 	return parked
 }
