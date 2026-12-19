@@ -1704,11 +1704,19 @@ func TestReadBlockReceiptsCacheV2RangeMatchesSeek(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name  string
+		txns  int
 		index func(i int) uint
 		want  int
 	}{
-		{"ordered", func(i int) uint { return uint(i) }, 3},
-		{"bad index", func(int) uint { return 7 }, 0},
+		{"ordered", 3, func(i int) uint { return uint(i) }, 3},
+		{"bad index", 3, func(int) uint { return 7 }, 0},
+		{"ordered large block", 300, func(i int) uint { return uint(i) }, 300},
+		{"gap in the last receipt", 300, func(i int) uint {
+			if i == 299 {
+				return 0
+			}
+			return uint(i)
+		}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1718,10 +1726,9 @@ func TestReadBlockReceiptsCacheV2RangeMatchesSeek(t *testing.T) {
 			defer tx.Rollback()
 			txNumReader := m.BlockReader.TxnumReader()
 
-			txns := types.Transactions{
-				newTestLegacyTx(1, common.HexToAddress("0x1"), u256.Num1, 1, u256.Num1),
-				newTestLegacyTx(2, common.HexToAddress("0x2"), u256.Num2, 2, u256.Num2),
-				newTestLegacyTx(3, common.HexToAddress("0x3"), u256.Num2, 3, u256.Num2),
+			txns := make(types.Transactions, tc.txns)
+			for i := range txns {
+				txns[i] = newTestLegacyTx(uint64(i), common.Address{byte(i), byte(i >> 8)}, u256.Num1, 1, u256.Num1)
 			}
 			header := &types.Header{Number: *common.Num1}
 			hash := header.Hash()

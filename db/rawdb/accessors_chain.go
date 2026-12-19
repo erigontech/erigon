@@ -1467,6 +1467,9 @@ func ReadBlockReceiptsCacheV2Range(ctx context.Context, tx kv.TemporalTx, blockN
 		return nil, false, err
 	}
 	defer it.Close()
+	// The iterator reuses its buffers: copy the values, then decode them in parallel.
+	var buf []byte
+	var ends []int
 	for it.HasNext() {
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
@@ -1475,9 +1478,36 @@ func ReadBlockReceiptsCacheV2Range(ctx context.Context, tx kv.TemporalTx, blockN
 		if err != nil {
 			return nil, false, err
 		}
-		var ok bool
-		if res, ok, err = appendCachedReceipt(res, v, blockNum); err != nil || !ok {
-			return nil, false, err
+		if len(v) > 0 {
+			buf = append(buf, v...)
+			ends = append(ends, len(buf))
+		}
+	}
+	if len(ends) == 0 {
+		return nil, maxTxNum-minTxNum+1 == 2, nil
+	}
+	res = make(types.Receipts, len(ends))
+	errs := make([]error, len(ends))
+	common.ParallelChunks(len(ends), 32, func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			start := 0
+			if i > 0 {
+				start = ends[i-1]
+			}
+			receipt := &types.ReceiptForStorage{}
+			if err := rlp.DecodeBytes(buf[start:ends[i]], receipt); err != nil {
+				errs[i] = fmt.Errorf("ReadBlockReceiptsCacheV2: deserialize %d, len(v)=%d, %w", blockNum, ends[i]-start, err)
+				return
+			}
+			res[i] = (*types.Receipt)(receipt)
+		}
+	})
+	if err := errors.Join(errs...); err != nil {
+		return nil, false, err
+	}
+	for i, r := range res {
+		if int(r.TransactionIndex) != i {
+			return nil, false, nil
 		}
 	}
 	return res, uint64(len(res))+2 == maxTxNum-minTxNum+1, nil

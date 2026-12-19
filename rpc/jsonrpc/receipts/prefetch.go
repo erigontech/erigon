@@ -63,9 +63,11 @@ func (g *Generator) PrefetchReceipts(ctx context.Context, cfg *chain.Config, db 
 		if receipts, err := readBlockReceipts(ctx, prefetchTx, view, blockNum, g.txNumReader); err == nil {
 			// eth_getBlockReceipts renders every bloom: derive them here, off the request path.
 			// No other goroutine sees the receipts before close(p.done), so Bloom can be written.
-			for _, r := range receipts {
-				r.Bloom = types.CreateBloom(types.Receipts{r})
-			}
+			common.ParallelChunks(len(receipts), 32, func(lo, hi int) {
+				for _, r := range receipts[lo:hi] {
+					r.Bloom = types.CreateBloom(types.Receipts{r})
+				}
+			})
 			p.receipts = receipts
 		}
 	}()
