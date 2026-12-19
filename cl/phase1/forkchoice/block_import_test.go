@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -608,17 +609,25 @@ func TestEpochTickDuringAdmissionRunsThePromotionFirst(t *testing.T) {
 
 func TestOnBlockRecordsPreGloasPayloadGasLimitForGossipOnlyWhenEngineAcceptsBlock(t *testing.T) {
 	cases := map[string]struct {
-		status execution_client.PayloadStatus
-		err    error
+		status       execution_client.PayloadStatus
+		err          error
+		badSignature bool
 	}{
-		"validated": {execution_client.PayloadStatusValidated, nil},
-		"invalid":   {execution_client.PayloadStatusInvalidated, errors.New("invalid payload")},
-		"no status": {execution_client.PayloadStatusNone, errors.New("EL unavailable")},
+		"validated": {status: execution_client.PayloadStatusValidated},
+		"invalid":   {status: execution_client.PayloadStatusInvalidated, err: errors.New("invalid payload")},
+		"no status": {status: execution_client.PayloadStatusNone, err: errors.New("EL unavailable")},
+		"bad signature": {
+			status:       execution_client.PayloadStatusValidated,
+			badSignature: true,
+		},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			blocks, anchor, _ := tests.GetBellatrixRandom()
 			block := blocks[0]
+			if c.badSignature {
+				block.Signature[0] ^= 0xff
+			}
 			store := newBlockTestStore(t, anchor)
 			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 			engine.EXPECT().
@@ -631,8 +640,11 @@ func TestOnBlockRecordsPreGloasPayloadGasLimitForGossipOnlyWhenEngineAcceptsBloc
 
 			payload := block.Block.Body.ExecutionPayload
 			gasLimit, ok := store.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
-			if c.err != nil {
+			if c.err != nil || c.badSignature {
 				require.Error(t, err)
+				if c.badSignature {
+					require.ErrorIs(t, err, eth2.ErrInvalidBlockSignature)
+				}
 				require.False(t, ok)
 				return
 			}
@@ -641,4 +653,26 @@ func TestOnBlockRecordsPreGloasPayloadGasLimitForGossipOnlyWhenEngineAcceptsBloc
 			require.Equal(t, payload.GasLimit, gasLimit)
 		})
 	}
+}
+
+func TestOnBlockRecordsGossipPayloadGasLimitForPreValidatedBlock(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	block := blocks[0]
+	store := newBlockTestStore(t, anchor)
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().
+		NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(execution_client.PayloadStatusValidated, nil).MinTimes(1)
+	store.engine = engine
+	store.OnTick(slotStartTimeMs(store, block.Block.Slot))
+	payload := block.Block.Body.ExecutionPayload
+
+	require.NoError(t, store.OnBlock(t.Context(), block, false, true, false))
+	_, ok := store.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
+	require.False(t, ok)
+
+	require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+	gasLimit, ok := store.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
+	require.True(t, ok)
+	require.Equal(t, payload.GasLimit, gasLimit)
 }
