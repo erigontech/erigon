@@ -260,20 +260,16 @@ func (api *APIImpl) Capabilities(ctx context.Context) (*CapabilitiesResult, erro
 
 // BlockNumber implements eth_blockNumber. Returns the block number of most recent block.
 func (api *APIImpl) BlockNumber(ctx context.Context) (hexutil.Uint64, error) {
-	blockNum, err := api.latestViews.blockNumber(ctx, api.db, api.readLatestBlockNumber)
-	if err != nil {
-		return 0, err
-	}
-	return hexutil.Uint64(blockNum), nil
-}
-
-func (api *APIImpl) readLatestBlockNumber(ctx context.Context) (uint64, error) {
 	tx, err := api.filters.BeginRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
-	return rpchelper.GetLatestBlockNumber(tx)
+	blockNum, err := rpchelper.GetLatestBlockNumber(tx)
+	if err != nil {
+		return 0, err
+	}
+	return hexutil.Uint64(blockNum), nil
 }
 
 // Syncing implements eth_syncing. Returns a data object detailing the status of the sync process or false if not syncing.

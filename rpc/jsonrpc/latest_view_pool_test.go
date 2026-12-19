@@ -194,27 +194,3 @@ func TestLatestViewPoolConcurrentReads(t *testing.T) {
 	wg.Wait()
 	require.LessOrEqual(t, api.latestViews.idleCount(), latestViewPoolMaxIdle)
 }
-
-func TestBlockNumberReusesTheAnswerUntilACommit(t *testing.T) {
-	t.Parallel()
-
-	m, chainPack, _ := newTransfersChain(t, 2)
-	require.NoError(t, m.InsertChain(chainPack.Slice(0, 1)))
-	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-	pool := api.latestViews
-	ctx := t.Context()
-
-	for range 3 {
-		number, err := api.BlockNumber(ctx)
-		require.NoError(t, err)
-		require.Equal(t, uint64(1), uint64(number))
-	}
-	require.Equal(t, uint64(1), pool.misses.Load(), "the first call reads the head")
-	require.Equal(t, uint64(2), pool.hits.Load(), "later calls on the same view reuse it")
-
-	require.NoError(t, m.InsertChain(chainPack.Slice(1, 2)))
-	number, err := api.BlockNumber(ctx)
-	require.NoError(t, err)
-	require.Equal(t, uint64(2), uint64(number), "a commit moves the head")
-	require.Equal(t, uint64(2), pool.misses.Load())
-}
