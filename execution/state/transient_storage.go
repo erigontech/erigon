@@ -39,7 +39,7 @@ const transientScanLimit = 32
 // the transaction ends.
 type transientSlots struct {
 	values    []uint256.Int
-	journaled []uint64             // journal.tstoreEpoch of each slot's latest entry
+	journaled []uint64             // journal.slotEpoch of each slot's latest entry
 	keys      []TransientKey       // scanned while small; nil once index is built
 	index     map[TransientKey]int // nil until len(values) > transientScanLimit
 }
@@ -59,9 +59,9 @@ func (t transientStorage) Set(j *journal, addr accounts.Address, key *TransientK
 		s, i = t.add(addr, key)
 	}
 	if prev := s.values[i]; prev != *value {
-		if s.journaled[i] != j.tstoreEpoch {
+		if s.journaled[i] != j.slotEpoch {
 			j.transientStorageChange(addr, i, prev)
-			s.journaled[i] = j.tstoreEpoch
+			s.journaled[i] = j.slotEpoch
 		}
 		s.values[i] = *value
 	}

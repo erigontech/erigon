@@ -70,7 +70,7 @@ func (r *revisions) snapshot(journal *journal, logCount int) int {
 	id := r.nextId
 	r.nextId++
 	r.valid = append(r.valid, revision{id, journal.length(), logCount})
-	journal.tstoreEpoch++
+	journal.slotEpoch++
 	return id
 }
 
