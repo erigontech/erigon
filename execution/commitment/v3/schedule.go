@@ -46,36 +46,9 @@ const (
 	accountPlaneFanout   = 16
 )
 
-func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, factory commitment.TrieContextFactory, storage []storageTask, roots [][32]byte, parts []deltaParts, workers, fanOutMin int, done func(i int)) error {
-	if len(storage) == 0 {
-		return nil
-	}
-	if factory == nil || workers <= 1 {
-		for i, task := range storage {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			root, taskParts, err := runStorageTaskWithPlan(ctx, rawCtx, task, foldPlan{})
-			if err != nil {
-				return err
-			}
-			roots[i], parts[i] = root, taskParts
-			done(i)
-		}
-		return nil
-	}
-
-	return startStorageWorkers(ctx, rawCtx, factory, storage, roots, parts, workers, fanOutMin, done)()
-}
-
-func startStorageWorkers(ctx context.Context, caller commitment.PatriciaContext, factory commitment.TrieContextFactory, storage []storageTask, roots [][32]byte, parts []deltaParts, workers, fanOutMin int, done func(i int)) func() error {
+func runStoragePhase(ctx context.Context, caller commitment.PatriciaContext, factory commitment.TrieContextFactory, storage []storageTask, roots [][32]byte, parts []deltaParts, workers, fanOutMin int, done func(i int)) func() error {
 	var next atomic.Int64
-	g, gCtx := errgroup.WithContext(ctx)
-	if fanOutMin <= 0 {
-		fanOutMin = defaultStorageFanOutMin
-	}
-	run := func(runCtx context.Context, reader commitment.PatriciaContext) error {
-		taskPlan := foldPlan{ctx: runCtx, factory: factory, workers: accountPlaneFanout, fanOutMin: fanOutMin}
+	run := func(runCtx context.Context, reader commitment.PatriciaContext, plan foldPlan) error {
 		for {
 			if err := runCtx.Err(); err != nil {
 				return err
@@ -84,13 +57,25 @@ func startStorageWorkers(ctx context.Context, caller commitment.PatriciaContext,
 			if i >= len(storage) {
 				return nil
 			}
-			root, taskParts, err := runStorageTaskWithPlan(runCtx, reader, storage[i], taskPlan)
+			root, taskParts, err := runStorageTaskWithPlan(runCtx, reader, storage[i], plan)
 			if err != nil {
 				return err
 			}
 			roots[i], parts[i] = root, taskParts
 			done(i)
 		}
+	}
+	if len(storage) == 0 {
+		return func() error { return nil }
+	}
+	if factory == nil || workers <= 1 {
+		err := run(ctx, caller, foldPlan{})
+		return func() error { return err }
+	}
+
+	g, gCtx := errgroup.WithContext(ctx)
+	if fanOutMin <= 0 {
+		fanOutMin = defaultStorageFanOutMin
 	}
 	for range min(workers, len(storage)) {
 		g.Go(func() error {
@@ -100,14 +85,14 @@ func startStorageWorkers(ctx context.Context, caller commitment.PatriciaContext,
 			if workerCtx == nil {
 				return gCtx.Err()
 			}
-			return run(gCtx, workerCtx)
+			return run(gCtx, workerCtx, foldPlan{ctx: gCtx, factory: factory, workers: accountPlaneFanout, fanOutMin: fanOutMin})
 		})
 	}
 	return func() error {
 		if err := g.Wait(); err != nil || next.Load() != 0 {
 			return err
 		}
-		return run(ctx, caller)
+		return run(ctx, caller, foldPlan{ctx: ctx, factory: factory, workers: accountPlaneFanout, fanOutMin: fanOutMin})
 	}
 }
 
@@ -157,13 +142,7 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	eg, egCtx := errgroup.WithContext(workCtx)
-	var waitStorage func() error
-	if factory != nil && storageWorkers > 1 && len(storage) != 0 {
-		waitStorage = startStorageWorkers(egCtx, rawCtx, factory, storage, storageRoots, storageParts, storageWorkers, fanOutMin, taskDone)
-	} else {
-		err := runStoragePhase(egCtx, rawCtx, factory, storage, storageRoots, storageParts, storageWorkers, fanOutMin, taskDone)
-		waitStorage = func() error { return err }
-	}
+	waitStorage := runStoragePhase(egCtx, rawCtx, factory, storage, storageRoots, storageParts, storageWorkers, fanOutMin, taskDone)
 	root, err := g.loadRoot(rawCtx)
 	if err != nil {
 		cancel()

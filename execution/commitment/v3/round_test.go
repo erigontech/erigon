@@ -519,7 +519,7 @@ func TestScheduling(t *testing.T) {
 				calls.Add(1)
 				return newMockContext(), nil
 			}
-			require.NoError(t, runStoragePhase(context.Background(), newMockContext(), factory, tasks, make([][32]byte, len(tasks)), make([]deltaParts, len(tasks)), workers, fanOutMin, func(int) {}))
+			require.NoError(t, runStoragePhase(context.Background(), newMockContext(), factory, tasks, make([][32]byte, len(tasks)), make([]deltaParts, len(tasks)), workers, fanOutMin, func(int) {})())
 			return calls.Load()
 		}
 		wipes := make([]storageTask, 64)
@@ -558,7 +558,7 @@ func TestScheduling(t *testing.T) {
 		want, _, err := runStorageTaskWithPlan(t.Context(), serial, task, foldPlan{})
 		require.NoError(t, err)
 		roots, parts := make([][32]byte, 1), make([]deltaParts, 1)
-		require.NoError(t, runStoragePhase(context.Background(), parallel, parallel.factory, []storageTask{task}, roots, parts, 2, defaultStorageFanOutMin, func(int) {}))
+		require.NoError(t, runStoragePhase(context.Background(), parallel, parallel.factory, []storageTask{task}, roots, parts, 2, defaultStorageFanOutMin, func(int) {})())
 		require.Equal(t, want, roots[0])
 	})
 
@@ -995,7 +995,7 @@ func TestBoundedContextFactoryNeverDeadlocks(t *testing.T) {
 	tasks := []storageTask{storageTaskFor([32]byte{1}, storageOps(paths)), storageTaskFor([32]byte{2}, storageOps(paths))}
 	wantRoots, wantParts := make([][32]byte, len(tasks)), make([]deltaParts, len(tasks))
 	unbounded := newShardedContext()
-	require.NoError(t, runStoragePhase(context.Background(), unbounded, unbounded.factory, tasks, wantRoots, wantParts, 2, 16, func(int) {}))
+	require.NoError(t, runStoragePhase(context.Background(), unbounded, unbounded.factory, tasks, wantRoots, wantParts, 2, 16, func(int) {})())
 	flatten := func(parts deltaParts) map[string]recordDelta {
 		out := make(map[string]recordDelta)
 		for _, part := range parts {
@@ -1010,7 +1010,7 @@ func TestBoundedContextFactoryNeverDeadlocks(t *testing.T) {
 		f := &slotFactory{ctx: c, slots: make(chan struct{}, 2)}
 		roots, parts := make([][32]byte, len(tasks)), make([]deltaParts, len(tasks))
 		requireFinishes(t, fmt.Sprintf("storage phase run %d", i), func() error {
-			return runStoragePhase(context.Background(), c, f.factory, tasks, roots, parts, 2, 16, func(int) {})
+			return runStoragePhase(context.Background(), c, f.factory, tasks, roots, parts, 2, 16, func(int) {})()
 		})
 		require.Equal(t, wantRoots, roots)
 		for j := range parts {
@@ -1032,6 +1032,18 @@ func (c failingSplitContext) Branch(key []byte) ([]byte, kv.Step, error) {
 		return nil, 0, c.storageErr
 	}
 	return c.PatriciaContext.Branch(key)
+}
+
+func requireFoldHoldingSlot(t *testing.T, tr *Trie, f *slotFactory, feed *commitment.Feed, want []byte, deltas []commitment.BranchDelta) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root, err := tr.ProcessFeed(ctx, feed, nil)
+	require.NoError(t, ctx.Err(), "fold waited for the caller's read slot")
+	require.NoError(t, err)
+	require.Equal(t, want, root)
+	require.Equal(t, deltas, slices.Concat(tr.TakeDeferredDeltas()...))
+	require.Len(t, f.slots, 1)
 }
 
 func TestFoldWithCallerHoldingReadSlot(t *testing.T) {
@@ -1068,14 +1080,7 @@ func TestFoldWithCallerHoldingReadSlot(t *testing.T) {
 			f := &slotFactory{ctx: &mockContext{branches: caller.branches}, slots: make(chan struct{}, free+1)}
 			f.slots <- struct{}{}
 			tr.SetTrieContextFactory(f.factory)
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			root, err := tr.ProcessFeed(ctx, &feed, nil)
-			require.NoError(t, ctx.Err(), "fold waited for the caller's read slot")
-			require.NoError(t, err)
-			require.Equal(t, want, root)
-			require.Equal(t, deltas, slices.Concat(tr.TakeDeferredDeltas()...))
-			require.Len(t, f.slots, 1)
+			requireFoldHoldingSlot(t, tr, f, &feed, want, deltas)
 		})
 	}
 	f := &slotFactory{ctx: caller, slots: make(chan struct{}, 1)}
@@ -1099,13 +1104,7 @@ func TestFoldWithCallerHoldingReadSlot(t *testing.T) {
 		require.Equal(t, AccountNodeKey([]byte{1, 1}, nil), deltas[1].Key)
 		require.Empty(t, deltas[1].Prev)
 
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		root, err := tr.ProcessFeed(ctx, &feed, nil)
-		require.NoError(t, ctx.Err())
-		require.NoError(t, err)
-		require.Equal(t, want, root)
-		require.Equal(t, deltas, slices.Concat(tr.TakeDeferredDeltas()...))
+		requireFoldHoldingSlot(t, tr, f, &feed, want, deltas)
 	})
 	t.Run("zero_slots_match_serial_error", func(t *testing.T) {
 		failing := failingSplitContext{PatriciaContext: caller, storageErr: errors.New("storage read failed")}
@@ -1153,13 +1152,7 @@ func TestStorageFallbackDeltaOrder(t *testing.T) {
 	f := &slotFactory{ctx: mem, slots: make(chan struct{}, 1)}
 	f.slots <- struct{}{}
 	tr.SetTrieContextFactory(f.factory)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	root, err := tr.ProcessFeed(ctx, &feed, nil)
-	require.NoError(t, ctx.Err())
-	require.NoError(t, err)
-	require.Equal(t, want, root)
-	require.Equal(t, deltas, slices.Concat(tr.TakeDeferredDeltas()...))
+	requireFoldHoldingSlot(t, tr, f, &feed, want, deltas)
 }
 
 func TestWipeRebuildKeepsRecordsEqualToTheWipedOnes(t *testing.T) {
@@ -1222,7 +1215,7 @@ func TestStorageTaskStopsOnCancel(t *testing.T) {
 			ctx.branchCalls = nil
 			runCtx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			err := runStoragePhase(runCtx, cancelAfterReads{ctx, cancel, 32}, nil, []storageTask{tc.task()}, make([][32]byte, 1), make([]deltaParts, 1), 1, 0, func(int) {})
+			err := runStoragePhase(runCtx, cancelAfterReads{ctx, cancel, 32}, nil, []storageTask{tc.task()}, make([][32]byte, 1), make([]deltaParts, 1), 1, 0, func(int) {})()
 			require.ErrorIs(t, err, context.Canceled)
 			require.Less(t, len(ctx.branchCalls), records/4, "reads after cancellation")
 		})
@@ -1248,7 +1241,7 @@ func TestStorageTaskStopsOnCancel(t *testing.T) {
 				c, cleanup := mem.Open(ctx)
 				return counted(c), cleanup
 			}
-			err := runStoragePhase(runCtx, counted(mem), factory, []storageTask{tc.task}, make([][32]byte, 1), make([]deltaParts, 1), 2, 1, func(int) {})
+			err := runStoragePhase(runCtx, counted(mem), factory, []storageTask{tc.task}, make([][32]byte, 1), make([]deltaParts, 1), 2, 1, func(int) {})()
 			require.ErrorIs(t, err, context.Canceled)
 			require.Less(t, reads.Load(), records/4, "reads after cancellation")
 		})
