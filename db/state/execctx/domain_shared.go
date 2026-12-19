@@ -999,6 +999,8 @@ func (sd *SharedDomains) Logger() log.Logger { return sd.logger }
 // Commit applies committed updates after a successful DB commit, Unwind
 // invalidates them, and the SD's reads populate it through admission-gated
 // fills. No-op when USE_STATE_CACHE is off or the cache is nil.
+func (sd *SharedDomains) StateCache() *cache.StateCache { return sd.stateCache }
+
 func (sd *SharedDomains) SetStateCache(stateCache *cache.StateCache) {
 	if !dbg.UseStateCache || stateCache == nil {
 		return

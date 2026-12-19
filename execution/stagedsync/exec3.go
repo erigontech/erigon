@@ -230,6 +230,17 @@ func ExecV3(ctx context.Context,
 		readAhead, clean = exec.BlocksReadAhead(ctx, 2, cfg.db, cfg.engine, cfg.blockReader)
 		defer clean()
 	}
+	if initialCycle && exec.StartupRA {
+		var clean func()
+		readAhead, clean = exec.BlocksReadAhead(ctx, 2, cfg.db, cfg.engine, cfg.blockReader)
+		defer clean()
+	}
+	var preExec chan<- uint64
+	if initialCycle && exec.PreExecAhead > 0 {
+		var stop func()
+		preExec, stop = exec.StartPreExec(ctx, cfg.db, cfg.blockReader, cfg.chainConfig, cfg.engine, doms.StateCache(), logger)
+		defer stop()
+	}
 
 	pe := &parallelExecutor{
 		txExecutor: txExecutor{
@@ -244,6 +255,7 @@ func ExecV3(ctx context.Context,
 			enableChaosMonkey: initialCycle,
 			hooks:             hooks,
 			blockSrc:          blockSrc,
+			preExec:           preExec,
 		},
 		workerCount: cfg.syncCfg.ExecWorkerCount,
 	}
@@ -331,6 +343,7 @@ func execV3Finalize(ctx context.Context, cfg ExecuteBlockCfg, doms *execctx.Shar
 
 type txExecutor struct {
 	sync.RWMutex
+	preExec          chan<- uint64
 	cfg              ExecuteBlockCfg
 	rs               *state.StateV3Buffered
 	doms             *execctx.SharedDomains
@@ -615,6 +628,12 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			select {
 			case readAhead <- blockNum:
 			default:
+			}
+			if te.preExec != nil {
+				select {
+				case te.preExec <- blockNum:
+				default:
+				}
 			}
 			go warmTxsHashes(b, te.cfg.chainConfig.ChainID)
 
