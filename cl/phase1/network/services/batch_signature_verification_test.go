@@ -930,3 +930,32 @@ func TestBatchSignatureVerifierQueuesPeerAgainAfterItsBan(t *testing.T) {
 		}
 	}, time.Second, time.Millisecond)
 }
+
+func flushVerifier(verifier *BatchSignatureVerifier, queue chan *AggregateVerificationData) error {
+	verifier.startVerifier(queue, time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return verifier.flush(ctx, queue)
+}
+
+func requireFlushVerifier(t *testing.T, verifier *BatchSignatureVerifier, queue chan *AggregateVerificationData, queued int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(queue) == queued }, 5*time.Second, time.Millisecond)
+	require.NoError(t, flushVerifier(verifier, queue))
+}
+
+func processInOneBatch(t *testing.T, verifier *BatchSignatureVerifier, queue chan *AggregateVerificationData, calls ...func() error) []error {
+	t.Helper()
+	results := make([]chan error, len(calls))
+	for i, call := range calls {
+		results[i] = make(chan error, 1)
+		go func() { results[i] <- call() }()
+		require.Eventually(t, func() bool { return len(queue) == i+1 }, 5*time.Second, time.Millisecond)
+	}
+	requireFlushVerifier(t, verifier, queue, len(calls))
+	errs := make([]error, len(calls))
+	for i := range results {
+		errs[i] = <-results[i]
+	}
+	return errs
+}
