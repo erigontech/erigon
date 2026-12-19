@@ -3327,8 +3327,7 @@ func setupExecutionPayloadBidTestAt(t *testing.T, ctrl *gomock.Controller, versi
 		handler.beaconChainCfg.HezeForkEpoch = 0
 	}
 	handler.beaconChainCfg.InitializeForkSchedule()
-	require.NoError(t, postState.UpgradeToFulu())
-	require.NoError(t, postState.UpgradeToGloas())
+	copyUpgradedFixture(t, gloasPreparationState, postState)
 	if version >= clparams.HezeVersion {
 		require.NoError(t, postState.UpgradeToHeze())
 	}
@@ -4367,7 +4366,7 @@ func TestPostValidatorProposerPreferencesGloasForkBoundary(t *testing.T) {
 			key, err := bls.GenerateKey()
 			require.NoError(t, err)
 			pubkey := common.Bytes48(bls.CompressPublicKey(key.PublicKey()))
-			require.NoError(t, depState.AddValidator(solid.NewValidatorFromParameters(pubkey, common.Hash{}, 0, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), 0))
+			require.NoError(t, depState.AddValidator(solid.NewValidatorFromParameters(pubkey, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), cfg.MaxEffectiveBalance))
 			depState.SetProposerLookahead(solid.NewUint64VectorSSZ(int((cfg.MinSeedLookahead + 1) * cfg.SlotsPerEpoch)))
 			fc.StateAtBlockRootVal[root] = depState
 			fc.Headers[root] = &cltypes.BeaconBlockHeader{Slot: 63}

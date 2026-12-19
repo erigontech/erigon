@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 	"testing"
 
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
@@ -2444,6 +2445,28 @@ func makeBlobTxn() TxnSlot {
 	return blobTxn
 }
 
+type blobCellProofs struct {
+	commitment goethkzg.KZGCommitment
+	proofs     [goethkzg.CellsPerExtBlob]goethkzg.KZGProof
+}
+
+// testBlobCellProofs memoizes the commitment and cell proofs of a test blob filled with one byte value.
+// Computing cell proofs is slow under the race detector.
+var testBlobCellProofs sync.Map
+
+func cellProofsForTestBlob(blob *goethkzg.Blob) (blobCellProofs, error) {
+	compute, _ := testBlobCellProofs.LoadOrStore(blob[0], sync.OnceValues(func() (blobCellProofs, error) {
+		kzgCtx := kzg.Ctx()
+		commitment, err := kzgCtx.BlobToKZGCommitment(blob, 0)
+		if err != nil {
+			return blobCellProofs{}, err
+		}
+		_, proofs, err := kzgCtx.ComputeCellsAndKZGProofs(blob, 4)
+		return blobCellProofs{commitment: commitment, proofs: proofs}, err
+	}))
+	return compute.(func() (blobCellProofs, error))()
+}
+
 func makeWrappedBlobTxnRlpWithCellProofs(t testing.TB, chainID *uint256.Int, blobCount int) []byte {
 	t.Helper()
 
@@ -2474,24 +2497,21 @@ func makeWrappedBlobTxnRlpWithCellProofs(t testing.TB, chainID *uint256.Int, blo
 		Proofs:         make(types.KZGProofs, 0, blobCount*int(params.CellsPerExtBlob)),
 	}
 
-	kzgCtx := kzg.Ctx()
 	for i := range blobCount {
 		for j := range wrapper.Blobs[i] {
 			wrapper.Blobs[i][j] = byte(i + 1)
 		}
-		commitment, err := kzgCtx.BlobToKZGCommitment((*goethkzg.Blob)(&wrapper.Blobs[i]), 0)
-		require.NoError(err)
-		_, cellProofs, err := kzgCtx.ComputeCellsAndKZGProofs((*goethkzg.Blob)(&wrapper.Blobs[i]), 4)
+		cached, err := cellProofsForTestBlob((*goethkzg.Blob)(&wrapper.Blobs[i]))
 		require.NoError(err)
 
-		copy(wrapper.Commitments[i][:], commitment[:])
-		for _, proof := range &cellProofs {
+		copy(wrapper.Commitments[i][:], cached.commitment[:])
+		for _, proof := range &cached.proofs {
 			var proofBytes types.KZGProof
 			copy(proofBytes[:], proof[:])
 			wrapper.Proofs = append(wrapper.Proofs, proofBytes)
 		}
 
-		wrapper.Tx.BlobVersionedHashes = append(wrapper.Tx.BlobVersionedHashes, common.Hash(kzg.KZGToVersionedHash(commitment)))
+		wrapper.Tx.BlobVersionedHashes = append(wrapper.Tx.BlobVersionedHashes, common.Hash(kzg.KZGToVersionedHash(cached.commitment)))
 	}
 
 	key, err := crypto.GenerateKey()
