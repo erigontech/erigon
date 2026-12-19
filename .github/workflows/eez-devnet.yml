@@ -10,7 +10,9 @@ name: EEZ devnet
 # T-CMP-10 runs the same with the composing in two Erigon composer processes
 # of their own, over compose.v1 (COMPOSER_SEQUENCER_SPLIT=1), T-CMP-9 with the
 # enclave's L1 joined by the composing node itself, which also attests in place
-# of eez attester (T-ATT-7, ALL_IN_ONE=1).
+# of eez attester (T-ATT-7, ALL_IN_ONE=1), and T-SEQ-10 with the reference's
+# composer beside Erigon's own (REFERENCE_COMPOSER=1). reference-sequencer.sh
+# runs an Erigon composer process on the reference's sequencer.
 #
 # eez-ci-gate.yml calls it: on pushes to <prefix>/eez and on request on any
 # branch. main carries no copy, so it takes no trigger of its own.
@@ -177,8 +179,11 @@ jobs:
       fail-fast: false
       matrix:
         # split: the composing in two Erigon composer processes of their own;
-        # all-in-one: in the process that also runs its L1 and an attester.
-        composing: [in-process, split, all-in-one]
+        # all-in-one: in the process that also runs its L1 and an attester;
+        # reference-composer: also in the reference's eez-composer;
+        # reference-sequencer: in an Erigon process on the reference's
+        # sequencer, under a threshold of 1.
+        composing: [in-process, split, all-in-one, reference-composer, reference-sequencer]
     steps:
       - name: Check out Erigon
         uses: actions/checkout@v7
@@ -235,7 +240,9 @@ jobs:
           OUT: ${{ github.workspace }}/quorum
           COMPOSER_SEQUENCER_SPLIT: ${{ matrix.composing == 'split' && '1' || '0' }}
           ALL_IN_ONE: ${{ matrix.composing == 'all-in-one' && '1' || '0' }}
-        run: bash eez/tools/devnet/quorum.sh
+          REFERENCE_COMPOSER: ${{ matrix.composing == 'reference-composer' && '1' || '0' }}
+          SCRIPT: ${{ matrix.composing == 'reference-sequencer' && 'reference-sequencer' || 'quorum' }}
+        run: bash "eez/tools/devnet/$SCRIPT.sh"
 
       # The script dumps the enclave on exit; a job timeout skips that.
       - name: Dump the enclave
