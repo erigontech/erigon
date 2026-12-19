@@ -79,3 +79,28 @@ func TestAttesterSlashingServiceIgnoresSlashingOfSlashedValidators(t *testing.T)
 	require.ErrorIs(t, err, ErrIgnore)
 	require.Empty(t, opPool.AttesterSlashingsPool.Raw())
 }
+
+// The spec rejects a slashing that fails process_attester_slashing. Only a late copy, whose validators are all slashed,
+// is not the fault of the peer.
+func TestAttesterSlashingServiceRejectsSlashingOfWithdrawnValidators(t *testing.T) {
+	blocks, pre, _ := tests.GetPhase0Random()
+	slashing := blocks[0].Block.Body.AttesterSlashings.Get(0)
+	for i := range slashing.Attestation_1.AttestingIndices.Length() {
+		require.NoError(t, pre.SetWithdrawableEpochForValidatorAtIndex(int(slashing.Attestation_1.AttestingIndices.Get(i)), 0))
+	}
+	synced := synced_data.NewSyncedDataManager(pre.BeaconConfig(), true)
+	opPool := pool.NewOperationsPool(pre.BeaconConfig())
+	store, err := forkchoice.NewForkChoiceStore(nil, pre, nil, opPool, nil, nil, synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	root, err := pre.BlockRoot()
+	require.NoError(t, err)
+	require.NoError(t, synced.OnHeadStateWithBlockRoot(pre, root))
+
+	for range 2 {
+		err = NewAttesterSlashingService(store).ProcessMessage(t.Context(), nil, slashing)
+
+		require.EqualError(t, err, "no slashable validators in intersection")
+		require.NotErrorIs(t, err, ErrIgnore)
+	}
+	require.Empty(t, opPool.AttesterSlashingsPool.Raw())
+}

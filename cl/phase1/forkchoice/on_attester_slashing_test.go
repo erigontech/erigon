@@ -156,9 +156,9 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 			validator.SetPublicKey([48]byte(bls.CompressPublicKey(key.PublicKey())))
 			s.SetValidatorAtIndex(1, validator)
 		}, "invalid aggregate signature"},
-		{"not slashable", func(t *testing.T, s *state.CachingBeaconState) {
+		{"already slashed", func(t *testing.T, s *state.CachingBeaconState) {
 			require.NoError(t, s.SetValidatorSlashed(1, true))
-		}, "no slashable validators in intersection"},
+		}, ErrAttesterSlashingAlreadySlashed.Error()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, s, slashing := signedAttesterSlashingFixture(t)
@@ -411,7 +411,7 @@ func TestOnBlockPoolsAttesterSlashingOfEquivocatingUnseenIndices(t *testing.T) {
 }
 
 // After the block is the head, its slashed validators are no longer slashable, so only the seen set keeps a gossip
-// copy from the "no slashable validators" rejection.
+// copy from the signature check.
 func TestGossipCopyOfBlockAttesterSlashingIsIgnoredOnSlashedHead(t *testing.T) {
 	for _, fixture := range blockSlashingFixtures {
 		t.Run(fixture.name, func(t *testing.T) {
@@ -528,9 +528,10 @@ func TestRejectedAttesterSlashingDoesNotSuppressValidOne(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		validateKnown bool
+		repeated      error
 	}{
-		{"gossip", false},
-		{"api", true},
+		{"gossip", false, ErrIgnore},
+		{"api", true, ErrAttesterSlashingAlreadySlashed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, s, slashing := signedAttesterSlashingFixture(t)
@@ -543,9 +544,8 @@ func TestRejectedAttesterSlashingDoesNotSuppressValidOne(t *testing.T) {
 			defer store.emitters.Operation().Subscribe(events).Unsubscribe()
 
 			setSlashed(true)
-			for range 2 {
-				require.EqualError(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown), "no slashable validators in intersection")
-			}
+			require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown), ErrAttesterSlashingAlreadySlashed)
+			require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown), tc.repeated)
 			require.True(t, store.isUnequivocating(1))
 			require.Empty(t, events)
 
@@ -554,6 +554,77 @@ func TestRejectedAttesterSlashingDoesNotSuppressValidOne(t *testing.T) {
 			require.True(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 			require.Equal(t, beaconevents.OpAttesterSlashing, (<-events).Event)
 			require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown), ErrIgnore)
+		})
+	}
+}
+
+func TestAttesterSlashingOfNotSlashableValidators(t *testing.T) {
+	withdrawn := func(t *testing.T, s *state.CachingBeaconState, index int) {
+		require.NoError(t, s.SetWithdrawableEpochForValidatorAtIndex(index, 0))
+	}
+	notActivated := func(t *testing.T, s *state.CachingBeaconState, index int) {
+		require.NoError(t, s.SetActivationEpochForValidatorAtIndex(index, s.BeaconConfig().FarFutureEpoch))
+	}
+	slashed := func(t *testing.T, s *state.CachingBeaconState, index int) {
+		require.NoError(t, s.SetValidatorSlashed(index, true))
+	}
+	for _, tc := range []struct {
+		name          string
+		first, second func(*testing.T, *state.CachingBeaconState, int)
+		want          error
+	}{
+		{"all slashed", slashed, slashed, ErrAttesterSlashingAlreadySlashed},
+		{"withdrawn", withdrawn, withdrawn, errAttesterSlashingNotSlashable},
+		{"not activated", notActivated, notActivated, errAttesterSlashingNotSlashable},
+		{"slashed and withdrawn", slashed, withdrawn, errAttesterSlashingNotSlashable},
+		{"withdrawn and slashed", withdrawn, slashed, errAttesterSlashingNotSlashable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, s, slashing := attesterSlashingFixture(t, false)
+			require.NoError(t, s.SetValidatorSlashed(0, false))
+			tc.first(t, s, 0)
+			tc.second(t, s, 1)
+			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+
+			for range 2 {
+				require.ErrorIs(t, store.OnAttesterSlashing(slashing, true, true), tc.want)
+			}
+			require.Zero(t, store.operationsPool.AttesterSlashingsPool.Len())
+		})
+	}
+}
+
+// A corrupted signature shows whether a copy reaches the signature check: the check would reject it.
+func TestGossipAttesterSlashingOfSlashedValidatorIsVerifiedOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		syncing bool
+	}{
+		{"synced", false},
+		{"syncing", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, s, slashing := signedAttesterSlashingFixture(t)
+			publish := func(slashed bool) {
+				require.NoError(t, s.SetValidatorSlashed(1, slashed))
+				if !tc.syncing {
+					require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+				}
+			}
+			corrupted := swappedAttesterSlashing(slashing)
+			first := *corrupted.Attestation_1
+			first.Signature = corrupted.Attestation_2.Signature
+			corrupted.Attestation_1 = &first
+
+			publish(true)
+			require.EqualError(t, store.OnAttesterSlashing(corrupted, false, false), "invalid aggregate signature")
+			require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), ErrAttesterSlashingAlreadySlashed)
+			require.ErrorIs(t, store.OnAttesterSlashing(corrupted, false, false), ErrIgnore)
+			require.EqualError(t, store.OnAttesterSlashing(corrupted, false, true), "invalid aggregate signature")
+
+			publish(false)
+			require.EqualError(t, store.OnAttesterSlashing(corrupted, false, false), "invalid aggregate signature")
+			require.NoError(t, store.OnAttesterSlashing(slashing, false, false))
 		})
 	}
 }
@@ -666,9 +737,9 @@ func TestRepeatedRejectedAttesterSlashingKeepsCachedHead(t *testing.T) {
 	require.NoError(t, s.SetValidatorSlashed(1, true))
 	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
 
-	require.Error(t, store.OnAttesterSlashing(slashing, false, false))
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, true), ErrAttesterSlashingAlreadySlashed)
 	store.headHash = common.Hash{2}
-	require.Error(t, store.OnAttesterSlashing(slashing, false, false))
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, true), ErrAttesterSlashingAlreadySlashed)
 	require.Equal(t, common.Hash{2}, store.headHash)
 }
 
