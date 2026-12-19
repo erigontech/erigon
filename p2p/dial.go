@@ -352,10 +352,18 @@ loop:
 
 		case node := <-d.addStaticCh:
 			id := node.ID()
-			_, exists := d.static[id]
+			prev, exists := d.static[id]
 			d.log.Trace("[p2p] Adding static node", "id", id, "ip", node.IP(), "added", !exists)
 			if exists {
-				continue loop
+				prevDest := prev.dest()
+				sameEndpoint := prevDest.IP().Equal(node.IP()) && prevDest.TCP() == node.TCP()
+				hasEndpoint := node.IP() != nil && node.TCP() != 0
+				if sameEndpoint || !hasEndpoint {
+					continue loop
+				}
+				if prev.staticPoolIndex >= 0 {
+					d.removeFromStaticPool(prev.staticPoolIndex)
+				}
 			}
 			task := newDialTask(node, staticDialedConn)
 			d.static[id] = task

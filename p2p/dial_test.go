@@ -745,3 +745,39 @@ func (t *dialTestResolver) Resolve(n *enode.Node) *enode.Node {
 	t.calls = append(t.calls, n.ID())
 	return t.answers[n.ID()]
 }
+
+func TestDialSchedStaticUpdateEndpoint(t *testing.T) {
+	t.Parallel()
+
+	config := dialConfig{
+		maxActiveDials: 5,
+		maxDialPeers:   4,
+	}
+	runDialTest(t, config, []dialTestRound{
+		{
+			update: func(d *dialScheduler) {
+				d.addStatic(newNode(uintID(0x01), "127.0.0.1:30303"))
+			},
+			wantNewDials: []*enode.Node{
+				newNode(uintID(0x01), "127.0.0.1:30303"),
+			},
+		},
+		{
+			failed:       []enode.ID{uintID(0x01)},
+			wantResolves: map[enode.ID]*enode.Node{uintID(0x01): nil},
+			update: func(d *dialScheduler) {
+				// Re-adding the same node with a new endpoint replaces the dial task.
+				d.addStatic(newNode(uintID(0x01), "127.0.0.2:30304"))
+			},
+		},
+		{
+			wantResolves: map[enode.ID]*enode.Node{uintID(0x01): nil},
+		},
+		{
+			wantResolves: map[enode.ID]*enode.Node{uintID(0x01): nil},
+			wantNewDials: []*enode.Node{
+				newNode(uintID(0x01), "127.0.0.2:30304"),
+			},
+		},
+	})
+}
