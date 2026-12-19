@@ -41,8 +41,11 @@ const (
 	TxGasContractCreation uint64 = 53000 // Per transaction that creates a contract. NOTE: Not payable on data of calls between transactions.
 	TxDataZeroGas         uint64 = 4     // Per byte of data attached to a transaction that equals zero. NOTE: Not payable on data of calls between transactions.
 
-	FrameIntrinsicGas uint64 = 12_000
+	FrameIntrinsicGas uint64 = 9_000
 	FrameOverheadGas  uint64 = 475
+	// EIP-8141 signature floor: a protocol verifier's proof bytes are priced below
+	// FLOOR_GAS_PER_BYTE (provisional until EIP-8288 aggregates signatures).
+	SignatureFloorGasPerByte uint64 = 48
 
 	QuadCoeffDiv uint64 = 512  // Divisor for the quadratic particle of the memory cost equation.
 	LogDataGas   uint64 = 8    // Per byte in a LOG* operation's data.
@@ -207,7 +210,7 @@ const (
 	// EIP-8141 prices native proof verification independently of precompiles.
 	// The warm account access at frame entry is charged separately.
 	Secp256k1VerifyGasEIP8141 uint64 = 3_000
-	LeanSphincsVerifyGas      uint64 = 21_200
+	LeanSphincsVerifyGas      uint64 = 23_500
 
 	// EIP-2935: Historical block hashes in state
 	BlockHashOldWindow uint64 = 256

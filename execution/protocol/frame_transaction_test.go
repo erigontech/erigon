@@ -393,7 +393,7 @@ func TestLeanSphincsProof(t *testing.T) {
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), authorize, tracing.CodeChangeUnspecified))
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(types.FrameExpiryVerifier), frameExpiryCode, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{
-		claim.ProofFrame(witness, 21_300),
+		claim.ProofFrame(witness, 23_600),
 		{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Limits: mdgas.MdGas{Execution: 5000}, Data: []byte{0, 0, 0, 0, 0, 0, 0, 42}},
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
 	}
@@ -421,10 +421,10 @@ func TestLeanSphincsProof(t *testing.T) {
 	}
 	// A cached proof must not authorize a shorter or longer witness.
 	for _, changed := range [][]byte{witness[:len(witness)-1], append(witness, 0)} {
-		tx.Frames[0] = claim.ProofFrame(changed, 21_300)
+		tx.Frames[0] = claim.ProofFrame(changed, 23_600)
 		require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof", "witness length %d", len(changed))
 	}
-	tx.Frames[0] = claim.ProofFrame(witness, 21_300)
+	tx.Frames[0] = claim.ProofFrame(witness, 23_600)
 	require.NoError(t, tx.Validate())
 }
 
@@ -1328,8 +1328,8 @@ func TestFrameBlockGasLimits(t *testing.T) {
 	tx := &types.FrameTransaction{Frames: []types.Frame{{Limits: mdgas.MdGas{Execution: 10_000, State: 50_000}}}}
 	limits, err := TransactionGasLimits(tx, true)
 	require.NoError(t, err)
-	require.Equal(t, mdgas.MdGas{Execution: 22_475, State: 50_000}, limits)
-	require.NoError(t, CheckBlockGasInclusion(NewBlockGasPool(22_475, 50_000, 0), limits.Execution, limits.State, 0))
+	require.Equal(t, mdgas.MdGas{Execution: 19_475, State: 50_000}, limits)
+	require.NoError(t, CheckBlockGasInclusion(NewBlockGasPool(19_475, 50_000, 0), limits.Execution, limits.State, 0))
 }
 
 func TestFrameTransactionStateFailureIsFatal(t *testing.T) {
@@ -1358,7 +1358,7 @@ func TestFrameTransactionCancellation(t *testing.T) {
 
 func TestFrameTransactionFeeSettlement(t *testing.T) {
 	t.Parallel()
-	// With three frames and empty calldata, intrinsic gas is 12,000 + 3*475 = 13,425.
+	// With three frames and empty calldata, intrinsic gas is 9,000 + 3*475 = 10,425.
 	// The approvals use 107 and 3,007 gas. Each Sstore emits two PUSH1s.
 	for _, test := range []struct {
 		name                       string
@@ -1374,25 +1374,25 @@ func TestFrameTransactionFeeSettlement(t *testing.T) {
 	}{
 		{
 			name: "unused budgets", code: program.New().Op(vm.STOP).Bytes(),
-			wantBlockGas: mdgas.MdGas{Execution: 19_539}, wantReceiptGas: 19_539,
-			wantPayerBalance: 9_902_305, wantCoinbaseBalance: 58_617, wantBurnBalance: 39_078,
+			wantBlockGas: mdgas.MdGas{Execution: 16_539}, wantReceiptGas: 16_539,
+			wantPayerBalance: 9_917_305, wantCoinbaseBalance: 49_617, wantBurnBalance: 33_078,
 		},
 		{
 			name: "capped storage refund", code: program.New().Sstore(0, 1).Sstore(0, 0).Op(vm.STOP).Bytes(),
-			wantBlockGas: mdgas.MdGas{Execution: 31_751}, wantReceiptGas: 25_401, wantRefund: 6_350,
-			wantPayerBalance: 9_872_995, wantCoinbaseBalance: 76_203, wantBurnBalance: 50_802,
+			wantBlockGas: mdgas.MdGas{Execution: 28_751}, wantReceiptGas: 23_001, wantRefund: 5_750,
+			wantPayerBalance: 9_884_995, wantCoinbaseBalance: 69_003, wantBurnBalance: 46_002,
 		},
 		{
 			name: "encoded frame floor plus state gas", dataLen: 512,
 			code:         program.New().Sstore(0, 1).Sstore(0, 0).Sstore(1, 1).Op(vm.STOP).Bytes(),
-			wantBlockGas: mdgas.MdGas{Execution: 49_952, State: 97_920}, wantReceiptGas: 147_872, wantRefund: 10_000,
-			wantPayerBalance: 9_260_640, wantCoinbaseBalance: 443_616, wantBurnBalance: 295_744,
+			wantBlockGas: mdgas.MdGas{Execution: 46_952, State: 97_920}, wantReceiptGas: 144_872, wantRefund: 10_000,
+			wantPayerBalance: 9_275_640, wantCoinbaseBalance: 434_616, wantBurnBalance: 289_744,
 		},
 		{
 			name: "blob fee survives storage refund", blob: true,
 			code:         program.New().Sstore(0, 1).Sstore(0, 0).Op(vm.STOP).Bytes(),
-			wantBlockGas: mdgas.MdGas{Execution: 31_751}, wantReceiptGas: 25_401, wantRefund: 6_350,
-			wantPayerBalance: 8_955_491, wantCoinbaseBalance: 76_203, wantBurnBalance: 50_802, wantBlobGas: 131_072,
+			wantBlockGas: mdgas.MdGas{Execution: 28_751}, wantReceiptGas: 23_001, wantRefund: 5_750,
+			wantPayerBalance: 8_967_491, wantCoinbaseBalance: 69_003, wantBurnBalance: 46_002, wantBlobGas: 131_072,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
