@@ -391,7 +391,7 @@ func hasEcrecoverVouch(ts *state.TransactionState, signer accounts.Address, inpu
 	copy(preimage[:], ecrecoverVouchPrefix[:])
 	copy(preimage[len(ecrecoverVouchPrefix):], input)
 	key := state.TransientKey(crypto.Keccak256Hash(preimage[:]).U256())
-	vouch := ts.GetTransientState(signer, key)
+	vouch := ts.GetTransientState(signer, &key)
 	return !vouch.IsZero()
 }
 
