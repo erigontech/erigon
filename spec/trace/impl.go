@@ -25,7 +25,6 @@ import (
 	"go/printer"
 	"go/token"
 	"slices"
-	"sort"
 	"strings"
 )
 
@@ -51,16 +50,6 @@ type Decl struct {
 	RefImports []string
 }
 
-// Impl is a tag resolved to the declaration it marks. Decl is empty when the
-// tag names no declaration - a tag inside a function body, or trailing at the
-// end of a file - which is a defect rather than a detail: a rule whose
-// implementation cannot be located cannot be shown to be exercised either.
-type Impl struct {
-	Rule Tag
-	Decl string
-	Code Decl
-}
-
 // Declarations indexes one Go file's top-level declarations by the name a
 // reader would use: a method under its receiver, a member of a grouped const
 // or type block under its own name.
@@ -69,48 +58,7 @@ func Declarations(path, src string) (map[string]Decl, error) {
 	if err != nil {
 		return nil, err
 	}
-	byName, _ := index(fset, file)
-	return byName, nil
-}
-
-// Implementations resolves every tag in one Go file to the declaration it
-// marks. Several tags may mark one declaration: grouping rules into a single
-// function is allowed, so long as each rule's result is observable.
-//
-// Resolution asks the AST which declaration a comment group is the doc of,
-// rather than comparing line numbers. A comment carries no structure of its
-// own, so the only defensible reading of "this tag marks that code" is the one
-// the language itself makes, and a tag in a comment that is nobody's doc marks
-// nothing.
-func Implementations(path, src string) ([]Impl, error) {
-	fset, file, err := parse(path, src)
-	if err != nil {
-		return nil, err
-	}
-	_, byDoc := index(fset, file)
-
-	var out []Impl
-	for _, group := range file.Comments {
-		for _, line := range group.List {
-			m := tagPattern.FindStringSubmatch(line.Text)
-			if m == nil {
-				continue
-			}
-			impl := Impl{Rule: Tag{
-				File:       path,
-				Line:       fset.Position(line.Slash).Line,
-				Module:     m[2],
-				Decl:       m[3],
-				Deprecated: m[1] != "",
-			}}
-			if d, ok := byDoc[group]; ok {
-				impl.Decl, impl.Code = d.Name, d
-			}
-			out = append(out, impl)
-		}
-	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Rule.Line < out[j].Rule.Line })
-	return out, nil
+	return index(fset, file), nil
 }
 
 func parse(path, src string) (*token.FileSet, *ast.File, error) {
@@ -122,19 +70,12 @@ func parse(path, src string) (*token.FileSet, *ast.File, error) {
 	return fset, file, nil
 }
 
-// index reads one file's declarations twice over: by the name the table uses
-// to assert a claim, and by the comment group that marks each one, which is
-// how an advisory tag is attributed to code.
-func index(fset *token.FileSet, file *ast.File) (map[string]Decl, map[*ast.CommentGroup]Decl) {
+// index reads one file's declarations by the name the table uses to assert a
+// claim about them.
+func index(fset *token.FileSet, file *ast.File) map[string]Decl {
 	refs := newReferencer(fset, file)
 	byName := map[string]Decl{}
-	byDoc := map[*ast.CommentGroup]Decl{}
-	remember := func(d Decl, doc *ast.CommentGroup) {
-		byName[d.Name] = d
-		if doc != nil {
-			byDoc[doc] = d
-		}
-	}
+	remember := func(d Decl) { byName[d.Name] = d }
 	for _, top := range file.Decls {
 		switch decl := top.(type) {
 		case *ast.FuncDecl:
@@ -150,7 +91,7 @@ func index(fset *token.FileSet, file *ast.File) (map[string]Decl, map[*ast.Comme
 				Hash:       hashNode(fset, strippedDecl(decl)),
 				Ref:        refs.forFunc(decl),
 				RefImports: refs.taken,
-			}, decl.Doc)
+			})
 		case *ast.GenDecl:
 			if name := genDeclName(decl); name != "" {
 				remember(Decl{
@@ -160,13 +101,13 @@ func index(fset *token.FileSet, file *ast.File) (map[string]Decl, map[*ast.Comme
 					Hash:       hashNode(fset, strippedDecl(decl)),
 					Ref:        refs.forBlock(decl),
 					RefImports: refs.taken,
-				}, decl.Doc)
+				})
 			}
-			// A member of a grouped declaration is nameable and taggable in
-			// its own right, so a claim about one member is about that member
-			// and not about the block.
+			// A member of a grouped declaration is nameable in its own
+			// right, so a claim about one member is about that member and
+			// not about the block.
 			for _, spec := range decl.Specs {
-				name, doc := specName(spec)
+				name := specName(spec)
 				if name == "" {
 					continue
 				}
@@ -177,11 +118,11 @@ func index(fset *token.FileSet, file *ast.File) (map[string]Decl, map[*ast.Comme
 					Hash:       hashNode(fset, strippedSpec(spec)),
 					Ref:        refs.forSpec(spec),
 					RefImports: refs.taken,
-				}, doc)
+				})
 			}
 		}
 	}
-	return byName, byDoc
+	return byName
 }
 
 // hashNode identifies a declaration by its code alone. Whitespace is
@@ -229,18 +170,18 @@ func strippedSpec(spec ast.Spec) ast.Spec {
 	return spec
 }
 
-// specName names one spec of a grouped declaration and returns its own doc
-// comment, which is what attributes a tag to it.
-func specName(spec ast.Spec) (name string, doc *ast.CommentGroup) {
+// specName names one member of a grouped declaration, which the table may
+// claim in its own right.
+func specName(spec ast.Spec) string {
 	switch s := spec.(type) {
 	case *ast.TypeSpec:
-		return s.Name.Name, s.Doc
+		return s.Name.Name
 	case *ast.ValueSpec:
 		if len(s.Names) > 0 {
-			return s.Names[0].Name, s.Doc
+			return s.Names[0].Name
 		}
 	}
-	return "", nil
+	return ""
 }
 
 // referencer writes, for each declaration, a declaration that references it

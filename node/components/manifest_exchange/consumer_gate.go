@@ -85,8 +85,6 @@ func TrustConfigFor(chain, spec, identityLogDir, ratchetPath, documentDir string
 	}, nil
 }
 
-// spec:Quorum.the_catalogue_must_not_narrow_the_offer
-//
 // transitionalOffer is the entries an advertisement holds out of the quorum
 // count: what the fetch surface names minus what the counting surface does.
 // They stay out of the count so the swarm does not latch onto a shape a retire
@@ -106,7 +104,6 @@ func transitionalOffer(adv *downloader.ChainTomlV2) snapcfg.PreverifiedItems {
 	return out
 }
 
-// spec:Quorum.offer_does_not_confer_quorum
 // CanonicalValidator filters each peer manifest to its entries the ledger holds canonical, after
 // counting it as a vote when its issuer was verified. A manifest with nothing canonical is
 // rejected whole.

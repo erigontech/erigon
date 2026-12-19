@@ -53,16 +53,12 @@ const (
 var errPolicyUnmet = errors.New("policy not satisfied")
 
 // AdmitArgs are the arguments an exercise of an admission grant presents.
-//
-// spec:Admission.KeyRef
 func AdmitArgs(keyID string) map[string]any {
 	return map[string]any{admitKeyArg: keyID}
 }
 
 // AdmitKeyPolicy returns the policy pinning an admission grant to one key of
 // its audience. A grant minted without it is the identity default.
-//
-// spec:Admission.exercises
 func AdmitKeyPolicy(keyID string) ([]any, error) {
 	if !scid.ValidKeyID(keyID) {
 		return nil, fmt.Errorf("admit key policy: %q is not a key id", keyID)
@@ -77,8 +73,6 @@ func AdmitKeyPolicy(keyID string) ([]any, error) {
 //
 // Resolving keyID to the material that signed is the DID document's job, and
 // the caller's: this answers only whether the grant names that id.
-//
-// spec:Admission.exercises
 func AdmitPermitsKey(policy []any, keyID string) bool {
 	return EvaluatePolicy(policy, AdmitArgs(keyID)) == nil
 }

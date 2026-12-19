@@ -27,11 +27,6 @@ import (
 	"github.com/erigontech/erigon/spec/traced"
 )
 
-// spec:Lookup.Recourse
-// spec:Lookup.recourse
-// spec:Lookup.only_an_optional_namespace_may_be_disabled
-// spec:Lookup.a_private_holding_is_an_advertise_horizon_of_zero
-//
 // withdrawNamespaces takes a namespace out of the offer and out of production.
 // It runs before the files go, so a consumer is never left holding a name whose
 // supplier has already dropped it.
@@ -51,9 +46,6 @@ func (p *Provider) withdrawNamespaces(namespaces []string) {
 	}
 }
 
-// spec:Lookup.Recourse
-// spec:Lookup.recourse
-//
 // stopProducing turns off the domains a disabled namespace carries. Withdrawing
 // the offer stops peers asking; this stops the node writing, without which it
 // would go on filling above the cut and rebuild the shape the cut left.
@@ -72,9 +64,6 @@ func (p *Provider) stopProducing(namespaces []string) {
 	}
 }
 
-// spec:Lookup.Recourse
-// spec:Lookup.recourse
-//
 // persistNamespacesOff records the refusal in the datadir, before the files it
 // refuses go. A restart finds the range no more recoverable than this one did,
 // so the configuration that asked for the namespace must not get it back.

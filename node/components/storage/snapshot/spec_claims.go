@@ -134,12 +134,16 @@ var _ = traced.Lookup_two_types_with_one_producer_make_one_run
 var _ = traced.Lookup_types_of_one_namespace_share_a_document
 var _ = traced.Lookup_usable
 var _ = traced.Lookup_writes
+var _ = traced.Ownership_rewrite_needs_no_reader
 
 // Lookup.Core, Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Recourse, Lookup.Section, Lookup.Source, Lookup.Window, Lookup.Windows, Lookup.a_core_document_reads_without_the_extension, Lookup.a_core_namespace_fails_rather_than_narrowing, Lookup.a_cycle_in_one_branch_never_reaches_a_source, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_lapse_that_reaches_the_catalogue_answers_absent, Lookup.a_lapsed_window_withdraws_the_supplier_not_the_catalogue, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_reached_by_two_paths_still_reaches, Lookup.a_window_stands_exactly_until_its_deadline, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_offer_without_a_window_never_lapses, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.offerStands, Lookup.one_window_is_a_legal_disposition, Lookup.only_an_optional_namespace_may_be_disabled, Lookup.reachesSource, Lookup.readWith, Lookup.recourse, Lookup.releasing_a_source_strands_what_reads_it, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
 var _ = (*Inventory).Advertises
 
 // Lookup.Windows, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.one_window_is_a_legal_disposition
 var _ = (*Inventory).AdvertisesNamespace
+
+// Ownership.rewrite_needs_no_reader
+var _ = (*Inventory).RewriteMember
 
 // Lookup.AcceptPolicy, Lookup.Attestation, Lookup.ContentOffer, Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one, Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask, Lookup.isVouched, Lookup.no_policy_accepts_broken_integrity, Lookup.requiring_a_vouching_refuses_an_unvouched_offer, Lookup.usable
 var _ = Attestation.IsVouched

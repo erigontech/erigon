@@ -24,8 +24,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// spec:Lookup.an_extension_in_the_core_document_breaks_the_core_reader
-//
 // An extension's files travel in their own document, named by the capability
 // segment that grants them. The core document carries core only: a reader
 // validates strictly, so a section it does not know rejects the document it
@@ -101,7 +99,6 @@ func TestExtensionDocumentNeedsAVersionAndANamespace(t *testing.T) {
 	require.Error(t, err, "an extension document is decoded as strictly as the core manifest")
 }
 
-// spec:Lookup.two_extensions_do_not_share_a_document
 func TestExtensionFileNameCarriesTheNamespace(t *testing.T) {
 	t.Parallel()
 

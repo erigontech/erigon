@@ -3175,8 +3175,6 @@ func (s *Ethereum) releaseCutNames(names []string, logger log.Logger) {
 	}
 }
 
-// spec:Lookup.a_wanted_range_above_the_unwind_is_rebuilt
-//
 // produceRefillRange runs the map over a range an unwind cut back. It is the
 // production caller of the backfill producer: everything else asks it for
 // progress-to-head, which cannot name a hole below the tip.

@@ -46,9 +46,6 @@ var namespaceRE = regexp.MustCompile(`^` + namespacePattern + `$`)
 // ExtensionTomlVersion is the only version this build writes or accepts.
 const ExtensionTomlVersion = 1
 
-// spec:Lookup.the_namespace_names_the_document
-// spec:Lookup.two_namespaces_do_not_share_a_document
-//
 // ExtensionToml is one namespace's carriage. One document per namespace: a
 // reader that knows one namespace is never handed another's schema to
 // understand, and a reader that knows none still reads the core manifest.
@@ -73,11 +70,6 @@ type ExtensionToml struct {
 	Files []ExtensionFileEntry `toml:"files,omitempty"`
 }
 
-// spec:Lookup.Window
-// spec:Lookup.offerStands
-// spec:Lookup.an_offer_without_a_window_never_lapses
-// spec:Lookup.a_window_stands_exactly_until_its_deadline
-//
 // OfferStands reports whether this document's offer still stands. A lapsed
 // window withdraws the offer and says nothing about whether the coordinates
 // exist, so a read past it answers unreadable rather than absent.

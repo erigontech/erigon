@@ -11,15 +11,9 @@ A rule is named `<Module>.<declaration>` — `Quorum.mayAdvertise`,
 `Ownership.owner`. No separate numbering, because a hand-kept ID space drifts
 from the thing it names, and the end state reads these out of the Lean AST.
 
-In Go, the implementing site carries a tag:
-
-- `// spec:Quorum.demote` — implements the rule.
-- `// spec:deprecated:Quorum.demote` — knowingly does not. The tag names the
-  rule it breaks, so divergence is recorded rather than silent.
-
-The tags are seeded by hand and meant to be consumed by a generator, not read as
-prose. They are the one exception to the repo's comment policy: a machine marker,
-not narration.
+In Go, nothing is written beside the code. A row here names the declaration,
+and the generator turns that row into a `<pkg>/spec_claims.go` declaration in the
+implementing package, so a claim that stops resolving is a compile error.
 
 ## The column that is not in the upstream process
 
@@ -28,7 +22,7 @@ node, not in a test. It is here because of a defect this table was written in
 response to: the content-root and residency producers were implemented,
 correct, and covered by passing tests, yet ran on no real node, because their
 only caller was a test-harness binding. The live manifest carried roots on 0 of
-517 entries. A `// spec:` tag on the function would have been truthful and still
+517 entries. A row naming the function would have been truthful and still
 missed it.
 
 So the lint this is heading for is two checks, not one: *is the rule
@@ -60,10 +54,9 @@ which is a visible edit to a Lean file rather than a silent one to a table.
 
 ## An unclaimed rule is an output, not only a shortfall
 
-`TODO.md` counts a rule outstanding only when **neither** structure claims it:
-no row in the table, and no `// spec:` comment. The row is the claim and the
-comment is the note beside the code, so counting the comments alone listed 61
-rules that already had rows.
+`TODO.md` counts a rule outstanding when no row in this table claims it. The
+row is the claim, which is why it is the only thing counted: a second
+mechanism, however convenient, means two answers to one question.
 
 Read as a backlog, that count is work owed. But a rule holds as a
 statement of intended behaviour whether or not any code satisfies it, so the
@@ -97,29 +90,28 @@ carries the check that the names still resolve.
 
 ## The check that runs
 
-`spec/trace` asserts that every `// spec:<Module>.<decl>` tag in the Go tree
-names a declaration the Lean spec actually makes. Rename or delete a theorem
-and the test fails with the file and line of the stale tag — verified by
-renaming `leaseEnd` and watching it point at
-`db/downloader/residency_publish.go:45`.
+`spec/trace` asserts that every rule this table names is a declaration the Lean
+spec actually makes, and that every declaration a row names is in the tree.
+Rename a theorem and the row stops resolving; rename the Go declaration and the
+generated `<pkg>/spec_claims.go` stops compiling.
 
-That was the first iteration, and it mistook the tag for the record. A comment
-is advisory: it has no structural standing, and nothing stops one from drifting
-away from the code it sits beside. The structure is this table and the ledger
-beside it, which is what the driver below works from; the tag checks stay
-because a tag naming nothing misleads a reader whatever its standing.
+The first iteration put the claim in a comment beside the code instead. A
+comment has no structural standing: nothing stops one drifting from the code it
+sits beside, and a claim that compiles, passes every check and records nothing
+is worse than no claim at all. The structure is this table and the ledger beside
+it.
 
-What neither catches is code that drifted from a rule while the mapping stayed
-put. That is what the hash is for - and even then, exercised is not correct.
+What resolving does not catch is code that drifted from a rule while the mapping
+stayed put. That is what the hash is for - and even then, exercised is not
+correct.
 
 ### What the check now covers
 
-Three things fail a test rather than rotting: a `// spec:` tag naming a rule no
-Lean module declares, a path or design-section citation that does not resolve,
-and - newly - **a rule this table names that does not exist**. The third was the
-hole: the header says rule IDs are the Lean declarations, and nothing enforced
-it here, so twelve rows named a rule by its bare declaration where no
-mechanical reader could resolve it. Those are qualified now, and
+Two things fail a test rather than rotting: a path or design-section citation
+that does not resolve, and **a rule this table names that does not exist**. The
+second was the hole: the header says rule IDs are the Lean declarations, and
+nothing enforced it here, so twelve rows named a rule by its bare declaration
+where no mechanical reader could resolve it. Those are qualified now, and
 `TestEveryRuleTheTableNamesExists` keeps them that way.
 
 Rule coverage as measured, not recalled: 33 of the 54 rules are named by this
@@ -135,16 +127,12 @@ defect the admission design resolves.
 
 **The table is the structure.** Each row names the Go declaration that carries
 its rules, and the driver resolves that name against the AST: a row naming code
-that is not there fails. A `// spec:` comment beside the code is advisory - a
-note to whoever reads the function next - so a comment that moved or went is
-reported only under `-tags` and fails nothing. The tag checks that came first
-still run, because a tag naming a rule that does not exist is cheap to catch
-and misleads a reader either way.
+that is not there fails.
 
 **Change detection.** Each claim records the hash of its declaration's code,
 taken from the printed AST with comments stripped and whitespace normalised. A
 reworded doc comment or a reflow is not a change; a rewritten body is. That
-closes the gap the tag check could not: code can be rewritten under a standing
+closes the gap resolving alone could not: code can be rewritten under a standing
 claim without anyone re-reading the rule, and from then on the row is folklore.
 A changed hash voids the evidence recorded beside it.
 
@@ -161,10 +149,10 @@ it pass - and that is cheaper to answer than to ask.
 | tests fail | yes | from `-retest`, for a package whose claim drifted |
 | drifted | yes | hash, rules or evidence differ from the ledger |
 | untested | yes | no test runs the code the row claims |
-| dangling / unresolved tag | yes | a tag names no rule, or marks no declaration |
+| dangling reference | yes | a row names a rule no Lean module declares |
 | unmeasured | no | the profile cannot speak for it |
 | unclaimed rule | no | no row names it; written to `TODO.md` by `-todo` |
-| moved or deleted tag | no | advisory, under `-tags` |
+| moved claim | no | advisory: the rule is claimed by another declaration now |
 
 ## Names are a build failure; evidence is a test failure
 
@@ -196,7 +184,7 @@ second copy of the name half, so they are generated, never hand-edited; a test
 fails when the checked-in copy drifts from what the driver would write.
 
 `spec/lean/implementations.json` is the ledger: one entry per claimed
-declaration, with its rules, hash, evidence and tags. `-record` rewrites it,
+declaration, with its rules, hash and evidence. `-record` rewrites it,
 which is the act of saying the translations still hold - so it is a deliberate
 step, not something the driver does on its own. A test fails while the
 checked-in ledger and the tree disagree.
@@ -224,7 +212,7 @@ which generates the profile as it runs, is what settles the question.
 
 ### What the structural check found on its first run
 
-Three rows that the tag check had passed for weeks:
+Three rows that nothing had checked for weeks:
 
 * `db/downloader/residency_view.go` `Holders` - the declaration is a method,
   `ResidencyView.Holders`, and the row named it unqualified. Nothing resolved
@@ -241,9 +229,9 @@ longer existed. Both rows are corrected.
 
 Three, with what we did about each:
 
-* **A tag is worth what CI checks about it.** Hand-maintained traceability
-  tables rot silently. Taken: the three resolution tests plus the driver's
-  non-zero exit, so a rename breaks a build rather than a reader's trust.
+* **A claim is worth what CI checks about it.** Hand-maintained traceability
+  tables rot silently. Taken: the resolution tests plus the driver's non-zero
+  exit, so a rename breaks a build rather than a reader's trust.
 * **Share the inputs, not just the statements.** The strong version of this is a
   differential test where one side enumerates the cases and the other runs
   them, so drift fails. `spec/scenario` is half of it: the matrix and the
@@ -900,6 +888,7 @@ existed, scattered, and nothing said which spelling a site owed.
 | `Coordinates.presence_does_not_bound_a_range` | `COORDINATES.md` § Completeness is three predicates | `node/components/storage/provider_unwind_conditions.go` `unwindConditions` | `resolveUnwindAction` ← `Provider.Unwind` | **full** |
 | `Lookup.producible`, `Lookup.every_source_is_required`, `Lookup.a_derived_namespace_cannot_be_produced_past_its_source`, `Lookup.a_source_namespace_is_always_producible`, `Lookup.reproducible`, `Coordinates.a_derived_range_is_bounded_by_every_source`, `Coordinates.releasing_a_source_strands_what_reads_it` | `LOOKUP.md` § Extension disposition | `node/components/storage/snapshot/resolve.go` `resolveReads` | `Resolve` ← `resolveUnwindAction` ← `Provider.Unwind` | **partial** |
 | `Ownership.owner`, `Ownership.owner_exists`, `Ownership.owner_unique`, `Ownership.published_is_the_downloaders` | `OWNERSHIP.md` § A published name is the downloader's | `node/components/storage/flow/orchestrator.go` `Orchestrator.IsPublished` | `Aggregator.buildFiles` ← staged sync, `dumpRange` ← block retire | **full** |
+| `Ownership.rewrite_needs_no_reader` | `OWNERSHIP.md` § A member may not be rewritten under a reader | `node/components/storage/snapshot/set.go` `Inventory.RewriteMember` | — | **unwired** |
 | `Ownership.builder_may_not_establish_published` | `OWNERSHIP.md` § Where it is enforced | `db/state/aggregator.go` `Aggregator.ownedByDownloader`, `db/snapshotsync/freezeblocks/block_snapshots.go` `dumpRange` | `Aggregator.buildFiles` ← staged sync, `dumpRange` ← block retire | **full** |
 | `Coordinates.an_anchored_tail_preserves_tiling` | `COORDINATES.md` § Completeness is three predicates | `db/state/domain.go` `Domain.domainRetireDestPaths`, `db/state/history.go` `History.historyRetireDestPaths` | `Aggregator.buildFiles` ← staged sync | **full** |
 | `Coordinates.Constituent`, `Coordinates.Declared`, `Coordinates.Held`, `Coordinates.complete` | `COORDINATES.md` § Completeness is three predicates | `db/state/dirty_files.go` `checkForVisibility`, `missingConstituents`, `db/snapshotsync/fileset/completeness.go` `Complete` | `calcVisibleFiles` ← every file-change notification | **full** |

@@ -1034,8 +1034,6 @@ func (sd *SharedDomains) BindStateCache(stateCache *cache.StateCache) {
 	sd.cacheApplier.Initialize(sd.baseStateVersion)
 }
 
-// spec:Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start
-//
 // GuardAggregatorForCache forbids visibility lowering on db's aggregator when
 // sc is a fill-enabled StateCache: fill admission relies on view frontiers
 // never decreasing. This is the one place that binds the invariant — call it

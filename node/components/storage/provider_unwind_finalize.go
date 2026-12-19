@@ -50,12 +50,6 @@ import (
 // refresh the view stays stale until the next process restart, and
 // reads of the rebuilt range can hit the old file's mmap (which
 // Linux keeps live across unlink) and return stale data.
-// spec:Lookup.Teardown
-// spec:Lookup.teardownAt
-// spec:Lookup.the_refusal_is_recorded_before_the_files_go
-// spec:Lookup.the_offer_is_withdrawn_before_the_files_go
-// spec:Lookup.writing_stops_before_the_files_go
-// spec:Lookup.the_refusal_is_recorded_before_the_offer_comes_off
 func (p *Provider) FinalizeUnwind() error {
 	p.pendingTrimLock.Lock()
 	staged := p.pendingTrim

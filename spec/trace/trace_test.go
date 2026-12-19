@@ -26,13 +26,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestParseTagsReadsBothForms(t *testing.T) {
-	tags := ParseTags("x.go", "// spec:Quorum.demote\nfunc a() {}\n// spec:deprecated:Residency.available\nfunc b() {}\n")
-	require.Len(t, tags, 2)
-	require.Equal(t, Tag{File: "x.go", Line: 1, Module: "Quorum", Decl: "demote"}, tags[0])
-	require.Equal(t, Tag{File: "x.go", Line: 3, Module: "Residency", Decl: "available", Deprecated: true}, tags[1])
-}
-
 func TestParseDeclsReadsEveryDeclarationKind(t *testing.T) {
 	decls := ParseDecls("def leaseEnd (p : Nat) : Nat := p\ntheorem foo : True := trivial\nstructure Holding where\n  x : Nat\nabbrev Piece := Nat\ninductive Actor\n  | builder\n")
 	for _, want := range []string{"leaseEnd", "foo", "Holding", "Piece", "Actor"} {
@@ -40,65 +33,18 @@ func TestParseDeclsReadsEveryDeclarationKind(t *testing.T) {
 	}
 }
 
-// The point of the checker: a tag that names nothing must be reported, and a
-// renamed theorem is exactly that case.
-func TestDanglingReportsATagNamingNothing(t *testing.T) {
+// The point of the checker: a reference that names nothing must be reported,
+// and a renamed theorem is exactly that case.
+func TestDanglingReportsAReferenceNamingNothing(t *testing.T) {
 	decls := map[string]map[string]struct{}{"Quorum": {"demote": {}}}
-	bad := Dangling([]Tag{
-		{File: "a.go", Line: 7, Module: "Quorum", Decl: "demote"},
-		{File: "b.go", Line: 9, Module: "Quorum", Decl: "renamed_away"},
-		{File: "c.go", Line: 1, Module: "Nonesuch", Decl: "whatever"},
+	bad := Dangling([]RuleRef{
+		{File: "TRACEABILITY.md", Line: 7, Module: "Quorum", Decl: "demote"},
+		{File: "TRACEABILITY.md", Line: 9, Module: "Quorum", Decl: "renamed_away"},
+		{File: "OWNERSHIP.md", Line: 1, Module: "Nonesuch", Decl: "whatever"},
 	}, decls)
 	require.Len(t, bad, 2)
-	require.Contains(t, strings.Join(bad, "\n"), `b.go:9: Quorum declares no "renamed_away"`)
-	require.Contains(t, strings.Join(bad, "\n"), `c.go:1: no Lean module "Nonesuch"`)
-}
-
-// The repo-wide check. Every spec tag in the tree must name a rule the Lean
-// spec declares — the first step of making divergence a build failure rather
-// than a stale comment.
-//
-// This reads every .go file in the tree, so Go will not cache its result
-// across any source change. That is the honest cost of a tree-wide claim:
-// restricting the walk to make it cacheable would mean a tag outside the
-// chosen directories goes unchecked, which is the defect this exists to find.
-func TestEverySpecTagNamesARealRule(t *testing.T) {
-	root := repoRoot(t)
-
-	decls, err := leanDeclarations(root, ParseDecls)
-	require.NoError(t, err, "the Lean spec must be readable for the tags to mean anything")
-	require.NotEmpty(t, decls)
-
-	var tags []Tag
-	require.NoError(t, filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "build", ".lake", "node_modules", "tests":
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		// A tag belongs on production code. In a test file the same text is
-		// fixture material, so reading it as a claim turns a driver test's own
-		// strings into findings.
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		body, readErr := os.ReadFile(path)
-		if readErr != nil {
-			return nil
-		}
-		rel, _ := filepath.Rel(root, path)
-		tags = append(tags, ParseTags(rel, string(body))...)
-		return nil
-	}))
-
-	require.NotEmpty(t, tags, "no spec tags found: the walk is broken, not the tree clean")
-	require.Empty(t, Dangling(tags, decls))
-	t.Logf("%d spec tags, all naming declared rules", len(tags))
+	require.Contains(t, strings.Join(bad, "\n"), `TRACEABILITY.md:9: Quorum declares no "renamed_away"`)
+	require.Contains(t, strings.Join(bad, "\n"), `OWNERSHIP.md:1: no Lean module "Nonesuch"`)
 }
 
 func repoRoot(t *testing.T) string {

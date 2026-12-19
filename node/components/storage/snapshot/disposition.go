@@ -32,9 +32,6 @@ const (
 	FullHorizon Horizon = math.MaxUint64
 )
 
-// spec:Lookup.Windows
-// spec:Lookup.a_node_may_hold_past_what_it_offers
-//
 // Disposition is what this node decides about one namespace. Produce, Hold
 // and Advertise are separate depths: a node may keep what it does not offer, offer
 // what it fetched rather than built, and build what it offers to nobody.
@@ -52,8 +49,6 @@ type Disposition struct {
 	RequireAttested bool
 }
 
-// spec:Lookup.one_window_is_a_legal_disposition
-//
 // DefaultDisposition produces, holds and offers everything, which is what
 // every namespace did before a disposition could be expressed.
 func DefaultDisposition() Disposition {
@@ -89,8 +84,6 @@ func (inv *Inventory) SetDisposition(ns string, d Disposition) {
 	inv.dispositions[ns] = d
 }
 
-// spec:Lookup.a_private_holding_is_an_advertise_horizon_of_zero
-//
 // AdvertisesNamespace reports whether a namespace is offered to peers at all.
 // Publication consults it so that a held namespace with an advertise horizon of
 // zero stays private.
@@ -98,8 +91,6 @@ func (inv *Inventory) AdvertisesNamespace(ns string) bool {
 	return inv.Disposition(ns).Advertise != NoHorizon
 }
 
-// spec:Lookup.types_of_one_namespace_share_a_document
-//
 // Advertises answers AdvertisesNamespace for the namespace a file's name
 // belongs to, so withholding a namespace withholds every type in it.
 func (inv *Inventory) Advertises(name string) bool {

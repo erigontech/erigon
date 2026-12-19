@@ -75,13 +75,12 @@ func unclaimed(rules []string, claimed map[string]struct{}) []string {
 	return out
 }
 
-// Outstanding are the rules claimed by neither structure: no row in the
-// traceability table, and no `// spec:` comment. This is the backlog, and the
-// one number that is allowed to stay large.
+// Outstanding are the rules no row in the traceability table claims. This is
+// the backlog, and the one number that is allowed to stay large.
 func Outstanding(rep Report, claims []Claim) []string {
 	claimed := rulesClaimed(claims)
-	out := make([]string, 0, len(rep.Untagged))
-	for _, id := range rep.Untagged {
+	out := make([]string, 0, len(rep.Rules))
+	for _, id := range rep.Rules {
 		if _, ok := claimed[id]; !ok {
 			out = append(out, id)
 		}

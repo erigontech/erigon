@@ -47,6 +47,19 @@ behind it. That cost is inherent to single ownership rather than to being
 published, and it is accepted deliberately: a stall is recoverable by delivering
 the file, and two answers under one name are not.
 
+## A member may not be rewritten under a reader
+
+Ownership says who may establish a set. It does not by itself say when the
+bytes of a member already on disk may change, and R7 answers that: nothing may
+rewrite a member anything holds open, and a peer serving the file counts as
+holding it.
+
+The two rules meet at the same failure. A local rebuild of a published name is
+refused because the name is the downloader's; a rebuild of a name this node is
+serving is refused because a reader holds it. An accessor built from one
+generation and a primary from another is the same corruption either way, so the
+refusal is worth stating twice rather than inferring one from the other.
+
 ## Where it is enforced
 
 Every producer that writes a set under a name asks the question before

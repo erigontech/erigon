@@ -734,8 +734,6 @@ func GenerateV2(inv *snapshotinv.Inventory) *ChainTomlV2 {
 	return manifest
 }
 
-// spec:Coordinates.alignment_must_not_gate_the_offer
-//
 // isCanonicalFile reports whether a file sits at a power-of-two aligned step
 // boundary. It marks a transitional entry; it does not gate publication.
 func isCanonicalFile(r snapshotinv.StepRange) bool {
@@ -1356,8 +1354,6 @@ func ChainTomlV2ToCanonicalItems(m *ChainTomlV2) snapcfg.PreverifiedItems {
 	return chainTomlV2ToItems(m, true)
 }
 
-// spec:Lookup.AcceptPolicy
-//
 // RefuseUnattested removes every entry whose type requires a vouching and that
 // does not declare one, and reports the names it removed. A consumer runs it
 // over a peer's manifest before planning any fetch, so an offer silent about

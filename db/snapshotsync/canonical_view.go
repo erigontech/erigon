@@ -129,7 +129,6 @@ func (v *CanonicalView) SetGCWindow(d time.Duration) {
 	v.gcWindow = d
 }
 
-// spec:Quorum.floorFor
 // quorum computes Q = max(QFloor, ceil(F*N)) under the held lock.
 func (v *CanonicalView) quorum() int {
 	n := len(v.issuers)
@@ -156,7 +155,6 @@ func (v *CanonicalView) Quorum() (issuers, required int) {
 	return len(v.issuers), v.quorum()
 }
 
-// spec:Quorum.learn
 // Observe records that the trust-verified publisher identified by
 // issuer (its UCAN issuer pubkey) advertised items at time now. It
 // returns true if the observation promoted at least one new entry —
@@ -271,7 +269,6 @@ func (v *CanonicalView) GC(now time.Time) int {
 // distinct hashes — that is a merge transition, and both forms are
 // canonical.
 
-// spec:Quorum.hasQuorum
 // IsCanonical reports whether this exact (name, hash) binding is canonical —
 // pinned in genesis or promoted by quorum. The download gate asks per entry,
 // so this avoids materialising the whole set for one lookup. A canonical name
@@ -354,7 +351,6 @@ func (v *CanonicalView) CanonicalBySlot() map[string]snapcfg.PreverifiedItems {
 	return out
 }
 
-// spec:Quorum.demote
 // Demote drops every promoted (and observed) entry whose name shouldDrop
 // reports true, returning the number of canonical entries removed. It is
 // the consensus-driven rewind path: a chain reorg orphaned the blocks

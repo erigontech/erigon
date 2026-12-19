@@ -34,8 +34,6 @@ type historyProbe interface {
 	HistoryCoverageStart(kv.Domain) uint64
 }
 
-// spec:Coordinates.presence_does_not_bound_a_range
-//
 // unwindConditions is what the node can say about itself at an unwind target:
 // what its own history reaches, what a map that re-executes the range could
 // read, and that the range is below the tip.

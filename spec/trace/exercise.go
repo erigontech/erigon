@@ -18,7 +18,6 @@ package trace
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 )
 
@@ -31,7 +30,7 @@ type Covered struct {
 }
 
 // Coverage is a parsed Go coverage profile, keyed by the file suffix the
-// profile names. Profiles carry import paths while tags carry repo-relative
+// profile names. Profiles carry import paths while the table carries repo-relative
 // paths, so lookup is by suffix rather than by equality.
 type Coverage map[string][]Covered
 
@@ -61,43 +60,6 @@ func ParseCoverage(profile string) (Coverage, error) {
 	return out, nil
 }
 
-// Exercise splits the resolved implementations by what coverage can say about
-// them.
-//
-// unexercised is the answerable, failing case: a function in the profile's
-// scope that no test reached. unmeasured is the unanswerable one, and must not
-// be read as failure - either the declaration has no statements to count (a
-// constant, a type), or its file is outside the profile's -coverpkg scope, in
-// which case the profile is silent about it rather than damning.
-//
-// Collapsing the two is how a narrow profile makes correct code look untested.
-func Exercise(impls map[string][]Impl, cov Coverage) (unexercised, unmeasured []string) {
-	for file, forFile := range impls {
-		blocks, inScope := cov.blocksFor(file)
-		for i := range forFile {
-			impl := &forFile[i]
-			if impl.Decl == "" {
-				continue
-			}
-			where := fmt.Sprintf("%s:%d: %s.%s is implemented by %s",
-				impl.Rule.File, impl.Rule.Line, impl.Rule.Module, impl.Rule.Decl, impl.Decl)
-			switch {
-			case !impl.Code.IsFunc:
-				unmeasured = append(unmeasured, where+", which has no statements to count")
-			case !inScope:
-				unmeasured = append(unmeasured, where+", whose file this profile does not cover")
-			case !describes(blocks, impl.Code):
-				unmeasured = append(unmeasured, where+", which this profile does not describe")
-			case !reached(blocks, impl.Code):
-				unexercised = append(unexercised, where+", which no test runs")
-			}
-		}
-	}
-	sort.Strings(unexercised)
-	sort.Strings(unmeasured)
-	return unexercised, unmeasured
-}
-
 // describes reports whether the profile has anything to say about this
 // declaration at all. A profile is read by line, so one taken from a different
 // state of the file describes nothing here - and that is unmeasured, not
@@ -121,7 +83,7 @@ func reached(blocks []Covered, d Decl) bool {
 }
 
 // blocksFor finds the profile entry whose path ends with this file's, so a
-// repo-relative tag path matches an import-path-qualified profile entry. The
+// repo-relative table path matches an import-path-qualified profile entry. The
 // second return distinguishes a file the profile covers with no hits from one
 // it never mentions.
 func (c Coverage) blocksFor(file string) ([]Covered, bool) {

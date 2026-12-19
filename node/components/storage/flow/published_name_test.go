@@ -25,9 +25,6 @@ import (
 	"github.com/erigontech/erigon/db/snapcfg"
 )
 
-// spec:Ownership.owner
-// spec:Ownership.published_is_the_downloaders
-//
 // Publication, not a live offer, settles who owns a name. No peer has to be
 // serving it right now for its bytes to be agreed, and whether one is changes
 // as peers come and go.

@@ -58,12 +58,6 @@ type SetMember struct {
 	Of string
 }
 
-// spec:Lookup.Constituents
-// spec:Lookup.complete
-// spec:Lookup.a_set_missing_one_constituent_is_not_complete
-// spec:Lookup.an_undeclared_constituent_is_not_missing
-// spec:Lookup.a_present_constituent_does_not_make_the_set_held
-//
 // Members returns the files the set whose primary this is declares.
 //
 // The declaration comes from the schema that produces the set, never from what

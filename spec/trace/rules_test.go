@@ -75,7 +75,7 @@ func TestTheRulesFileDeclaresATypeAndEveryRule(t *testing.T) {
 func TestTheCheckedInRulesFileIsCurrent(t *testing.T) {
 	root := repoRoot(t)
 
-	rep, err := Audit(root, nil)
+	rep, err := Audit(root)
 	require.NoError(t, err)
 	body, err := MarshalRules(rep.Declared)
 	require.NoError(t, err)

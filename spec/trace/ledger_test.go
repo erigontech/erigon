@@ -53,7 +53,6 @@ func Good(a int) int {
 	annotated := hashOf(t, `package p
 
 // Good adds one, as the rule says.
-// spec:Demo.rule
 func Good(a int) int {
 	// an interior remark
 	return a + 1
@@ -160,26 +159,12 @@ func TestDriftReportsARecordTheTableDropped(t *testing.T) {
 	require.Contains(t, findings[0], "nothing claims now")
 }
 
-// A spec comment is advisory, so moving or deleting one is reported where it
-// can be read and ignored, not where it fails a build.
-func TestAMovedOrDeletedSpecCommentIsAdvisoryOnly(t *testing.T) {
-	t.Parallel()
-
-	recorded := []Claim{{File: "x.go", Decl: "Good", Rules: []string{"Demo.rule"}, Hash: "h", Tags: []string{"Demo.rule"}}}
-	current := []Claim{{File: "x.go", Decl: "Good", Rules: []string{"Demo.rule"}, Hash: "h"}}
-
-	findings, advisory := Drift(recorded, current)
-	require.Empty(t, findings)
-	require.Len(t, advisory, 1)
-	require.Contains(t, advisory[0], "nothing")
-}
-
 func TestALedgerSurvivesARoundTrip(t *testing.T) {
 	t.Parallel()
 
 	claims := []Claim{
 		{File: "x.go", Decl: "Good", Rules: []string{"Demo.rule"}, Hash: "h1", Evidence: EvidenceExercised},
-		{File: "y.go", Decl: "Other", Rules: []string{"Demo.other"}, Hash: "h2", Tags: []string{"Demo.other"}},
+		{File: "y.go", Decl: "Other", Rules: []string{"Demo.other"}, Hash: "h2", Evidence: EvidenceUntested},
 	}
 	body, err := MarshalLedger(claims)
 	require.NoError(t, err)

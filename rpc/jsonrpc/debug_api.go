@@ -151,9 +151,6 @@ func (api *DebugAPIImpl) GetRawBlockAccessList(ctx context.Context, numberOrHash
 // before telling the caller to ask again. The operation is unaffected either way.
 const longOpAttachWait = 2 * time.Minute
 
-// spec:LongOperation.a_lease_without_a_name_is_refused
-// spec:LongOperation.a_lease_with_a_name_is_admitted
-//
 // leaseAttachment turns the caller's declared lease into the terms the
 // operation is held under. A lease is what the caller promises to renew, so it
 // needs an id to renew it with; without one the caller's connection is the only

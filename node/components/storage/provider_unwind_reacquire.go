@@ -44,12 +44,6 @@ func (r Reacquisition) String() string {
 	}
 }
 
-// spec:Lookup.Reacquisition
-// spec:Lookup.reacquire
-// spec:Lookup.a_wanted_range_below_the_unwind_is_refetched
-// spec:Lookup.a_wanted_range_above_the_unwind_is_rebuilt
-// spec:Lookup.an_unwanted_range_is_withdrawn
-//
 // reacquisitionFor says where a removed file's range comes back from. A file
 // removed because the history it would be regenerated from is gone still
 // covered a range the node wants, and which side of the unwind boundary that

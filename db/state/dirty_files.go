@@ -136,9 +136,6 @@ func (df *DirtyFiles) EnableReadAhead() {
 	df.Scan(func(f *FilesItem) bool { f.EnableReadAhead(); return true })
 }
 
-// spec:Coordinates.comparable
-// spec:Coordinates.a_staggered_pair_is_not_comparable
-//
 // reportStaggered names a span published across one already held, which no
 // reader rule removes: the set is refused later for a gap naming neither file,
 // so this is the last point either can be named.
@@ -162,7 +159,6 @@ func (df *DirtyFiles) reportStaggered(item *FilesItem) {
 	log.Warn("[agg] a staggered pair no cull rule removes", "detail", detail)
 }
 
-// spec:Coordinates.reachOf
 func (df *DirtyFiles) EndTxNumMax() uint64 {
 	if max, ok := df.Max(); ok {
 		return max.endTxNum
@@ -277,9 +273,6 @@ func (i *FilesItem) IsRawTxN(stepSize uint64) bool {
 	return i.startTxNum%stepSize != 0 || i.endTxNum%stepSize != 0
 }
 
-// spec:Coordinates.endsInsideStep
-// spec:Coordinates.the_frontier_test_does_not_look_at_where_a_span_begins
-//
 // V4FrontierEndTxNForStep returns the txNum at which this step's v4
 // files stop covering it, or (0, false) when the step holds none.
 // Retire's dest-path helpers anchor the next tail there.
@@ -990,8 +983,6 @@ func (i visibleFile) EndRootNum() uint64 {
 	return i.endTxNum
 }
 
-// spec:Coordinates.retrieved
-// spec:Coordinates.an_in_flight_range_does_not_lower_coverage
 func calcVisibleFiles(files *DirtyFiles, l statecfg.Accessors, checker func(startTxNum, endTxNum uint64) bool, trace bool, toTxNum uint64) (roItems visibleFiles) {
 	newVisibleFiles := make(visibleFiles, 0, files.Len())
 	// trace = true
@@ -1068,8 +1059,6 @@ func calcVisibleFiles(files *DirtyFiles, l statecfg.Accessors, checker func(star
 	return newVisibleFiles
 }
 
-// spec:Coordinates.complete
-// spec:Coordinates.visible
 func checkForVisibility(item *FilesItem, l statecfg.Accessors, trace bool) (canBeVisible bool) {
 	refusal := visibilityRefusal(item, l, nil)
 	if refusal == "" {
@@ -1346,9 +1335,6 @@ func itemName(item *FilesItem) string {
 // visibilityRefusal says why a file on disk cannot be read, or "" when nothing
 // refuses it. The cap is not asked about here: a file above it is not refused, it
 // is simply not reached yet.
-// spec:Coordinates.exited
-// spec:Coordinates.a_range_exits_type_complete
-// spec:Coordinates.an_incomplete_span_is_not_an_absent_one
 //
 // visibilityRefusal names why this file cannot be shown, or "" when every
 // constituent its type declares has arrived: the exit test for the state

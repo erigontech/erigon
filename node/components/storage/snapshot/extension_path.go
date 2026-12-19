@@ -33,9 +33,6 @@ const (
 	NamespaceConsensus = "consensus"
 )
 
-// spec:Lookup.Qualified
-// spec:Lookup.the_namespace_names_the_document
-//
 // Qualified is a type token read as the two names it carries.
 type Qualified struct {
 	// Namespace is the group: the unit that travels in one document, is
@@ -83,10 +80,6 @@ var coreNamespaces = map[string]struct{}{
 	NamespaceConsensus: {},
 }
 
-// spec:Lookup.Core
-// spec:Lookup.a_core_namespace_fails_rather_than_narrowing
-// spec:Lookup.only_an_optional_namespace_may_be_disabled
-//
 // Core reports whether execution needs this namespace. Everything else is
 // optional, however badly a node without it answers queries.
 func Core(ns string) bool {
@@ -152,8 +145,6 @@ func buildRegistry() map[string]Registration {
 	return out
 }
 
-// spec:Lookup.types_of_one_namespace_share_a_document
-//
 // QualifyType reads a type token as its namespace and type. A token that groups
 // with nothing names a namespace of one, so both names are always present and
 // the ungrouped case is not a second kind of answer. A type this build does not
@@ -173,8 +164,6 @@ func QualifyType(typ string) Qualified {
 	return Qualified{Namespace: typ, Type: typ}
 }
 
-// spec:Lookup.documentFor
-//
 // NamespaceForName is the namespace a snapshot file belongs to, which is what
 // every decision about it is keyed by.
 func NamespaceForName(name string) string {
@@ -195,10 +184,6 @@ var namespaceSources = validatedSources(map[string][]string{
 	receipt:          {NamespaceBlocks, NamespaceDomains},
 })
 
-// spec:Lookup.reachesSource
-// spec:Lookup.a_namespace_that_reads_itself_never_reaches_a_source
-// spec:Lookup.a_cycle_of_two_never_reaches_a_source
-//
 // validatedSources refuses a declaration whose walks do not end. A cycle makes
 // producibility a question with no answer and a walk that does not return, so
 // it is refused here, where it is written, rather than guarded at every use.
@@ -229,14 +214,11 @@ func validatedSources(src map[string][]string) map[string][]string {
 	return src
 }
 
-// spec:Lookup.Source
 func init() {
 	requireEveryExtensionDeclaresASource(extensionNamespaces, namespaceSources)
 	requireCoreReadsCoreOnly(namespaceSources)
 }
 
-// spec:Lookup.releasing_a_source_strands_what_reads_it
-//
 // requireCoreReadsCoreOnly refuses a core namespace that reads an optional one.
 // Core is never disabled, so the strand such a release would leave could not be
 // honoured by turning the reader off.
@@ -253,8 +235,6 @@ func requireCoreReadsCoreOnly(src map[string][]string) {
 	}
 }
 
-// spec:Lookup.releasing_a_source_strands_what_reads_it
-//
 // WithReaders adds every namespace that reads one already in the set, and what
 // reads those. A namespace whose source goes keeps files it can no longer
 // rebuild, so releasing a source and releasing what reads it are one decision.

@@ -56,8 +56,6 @@ func ValidKeyID(s string) bool {
 // Fragments are what let an authority be a key *within* a rotating identity.
 // Without them the only spelling that pins a key is did:key, whose identity
 // can never rotate.
-//
-// spec:Admission.KeyRef
 func ParseDIDURL(didURL string) (id, keyID string, ok bool) {
 	did, frag, hasFragment := strings.Cut(didURL, "#")
 	id, ok = ParseDID(did)

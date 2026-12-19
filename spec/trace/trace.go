@@ -14,13 +14,13 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-// Package trace checks that the Go tree's spec tags name rules the Lean spec
-// actually declares.
+// Package trace checks that the traceability table's claims resolve: that each
+// rule it names is one the Lean spec declares, and each Go declaration it names
+// is in the tree.
 //
-// A tag is a claim that some code implements a proven rule. The claim is only
-// worth making if it can be falsified, which it cannot be while the rule name
-// is prose: a renamed or deleted theorem leaves the tag behind, pointing at
-// nothing, and reads exactly like a tag that is still true.
+// A claim is only worth making if it can be falsified, which it cannot be while
+// both halves are prose: a renamed or deleted theorem leaves the row behind,
+// pointing at nothing, and reads exactly like a row that is still true.
 package trace
 
 import (
@@ -30,17 +30,7 @@ import (
 	"strings"
 )
 
-// Tag is one `// spec:` marker found in the Go tree.
-type Tag struct {
-	File       string
-	Line       int
-	Module     string
-	Decl       string
-	Deprecated bool
-}
-
 var (
-	tagPattern     = regexp.MustCompile(`//\s*spec:(deprecated:)?([A-Z][A-Za-z0-9_]*)\.([A-Za-z0-9_']+)`)
 	ruleRefPattern = regexp.MustCompile("`([A-Z][A-Za-z0-9_]*)\\.([a-zA-Z0-9_']+)`")
 	declPattern    = regexp.MustCompile(`(?m)^\s*(?:theorem|def|abbrev|structure|inductive)\s+([A-Za-z0-9_']+)`)
 	theoremPattern = regexp.MustCompile(`(?m)^\s*theorem\s+([A-Za-z0-9_']+)`)
@@ -48,6 +38,17 @@ var (
 	citePattern    = regexp.MustCompile("`([A-Za-z0-9_.-]+\\.md)`\\s*§\\s*([^|\n]+)")
 	headPattern    = regexp.MustCompile(`(?m)^(?:#+\s+(.+)|\*\*(.+?)\*\*)`)
 )
+
+// RuleRef is one `Module.decl` reference a prose document makes. The table is
+// where a claim lives, so a reference that no longer resolves breaks the chain
+// at the table rather than beside the code.
+type RuleRef struct {
+	File       string
+	Line       int
+	Module     string
+	Decl       string
+	Deprecated bool
+}
 
 // Citation is a reference from the traceability table to a design document's
 // section. A rule's chain starts at prose, so a citation that no longer
@@ -123,33 +124,13 @@ func UnresolvedCitations(cites []Citation, headings map[string][]string) []strin
 	return out
 }
 
-// ParseTags finds every spec tag in one file's contents.
-func ParseTags(path, contents string) []Tag {
-	var out []Tag
-	for i, line := range strings.Split(contents, "\n") {
-		m := tagPattern.FindStringSubmatch(line)
-		if m == nil {
-			continue
-		}
-		out = append(out, Tag{
-			File:       path,
-			Line:       i + 1,
-			Module:     m[2],
-			Decl:       m[3],
-			Deprecated: m[1] != "",
-		})
-	}
-	return out
-}
-
 // RuleRefs finds every `Module.decl` rule reference in a prose document, such
 // as a row of the traceability table. The table's rule IDs are the Lean
-// declarations, so a reference that resolves to nothing is the same defect as
-// a dangling tag - and the one nothing checked until now, which let twelve
-// rows name a rule by its bare declaration where no mechanical reader could
-// resolve it.
-func RuleRefs(contents string) []Tag {
-	var out []Tag
+// declarations, so a reference that resolves to nothing names no rule - which
+// is what let twelve rows cite a rule by its bare declaration where no
+// mechanical reader could resolve it.
+func RuleRefs(contents string) []RuleRef {
+	var out []RuleRef
 	for i, line := range strings.Split(contents, "\n") {
 		for _, m := range ruleRefPattern.FindAllStringSubmatch(line, -1) {
 			// `Residency.lean` is a filename, not a rule named lean.
@@ -157,7 +138,7 @@ func RuleRefs(contents string) []Tag {
 			case "lean", "md", "go", "yml", "toml":
 				continue
 			}
-			out = append(out, Tag{Line: i + 1, Module: m[1], Decl: m[2]})
+			out = append(out, RuleRef{Line: i + 1, Module: m[1], Decl: m[2]})
 		}
 	}
 	return out
@@ -174,7 +155,7 @@ func ParseDecls(contents string) map[string]struct{} {
 
 // ParseTheorems finds the rules one Lean module proves. A rule is a theorem:
 // the structures and abbreviations beside it are the vocabulary the rules are
-// written in, and a tag may name one, but no code owes a type an
+// written in, and a row may cite one, but no code owes a type an
 // implementation.
 func ParseTheorems(contents string) map[string]struct{} {
 	out := map[string]struct{}{}
@@ -184,12 +165,12 @@ func ParseTheorems(contents string) map[string]struct{} {
 	return out
 }
 
-// Dangling reports the tags naming a rule its module does not declare. A
-// module with no entry in decls is itself reported, because a tag against a
+// Dangling reports the references naming a rule its module does not declare. A
+// module with no entry in decls is itself reported, because a reference to a
 // module that does not exist is the same defect one level up.
-func Dangling(tags []Tag, decls map[string]map[string]struct{}) []string {
+func Dangling(refs []RuleRef, decls map[string]map[string]struct{}) []string {
 	var out []string
-	for _, t := range tags {
+	for _, t := range refs {
 		known, ok := decls[t.Module]
 		if !ok {
 			out = append(out, fmt.Sprintf("%s:%d: no Lean module %q", t.File, t.Line, t.Module))

@@ -18,8 +18,6 @@ package snapshot
 
 import "fmt"
 
-// spec:Lookup.Attestation
-//
 // Attestation is what an offer declares about the type-specific content check.
 // TrustLevel answers whether the bytes are the ones the name binds; this
 // answers whether anyone checked that they mean what the type says. Unlike
@@ -62,14 +60,10 @@ func ParseAttestation(s string) (Attestation, error) {
 	return AttestationUndeclared, fmt.Errorf("unknown attestation: %q (expected vouched, unvouched, or undeclared)", s)
 }
 
-// spec:Lookup.isVouched
-//
 // IsVouched reports whether the offer declares a vouching. Only a declared one
 // counts.
 func (a Attestation) IsVouched() bool { return a == AttestationVouched }
 
-// spec:Lookup.ContentOffer
-//
 // ContentOffer is what a supplier offers about one file. Integrity is the
 // consumer's own finding - the bytes match the name's binding - while
 // Attestation is the supplier's declaration.
@@ -78,12 +72,6 @@ type ContentOffer struct {
 	Attestation Attestation
 }
 
-// spec:Lookup.usable
-// spec:Lookup.an_unvouched_offer_serves_a_consumer_that_did_not_ask
-// spec:Lookup.requiring_a_vouching_refuses_an_unvouched_offer
-// spec:Lookup.an_undeclared_attestation_is_refused_like_an_unvouched_one
-// spec:Lookup.no_policy_accepts_broken_integrity
-//
 // Accepts reports whether this node may use an offer for the type. Requiring a
 // vouching is the whole of the policy: what a consumer does when it does not
 // require one is its own business.

@@ -61,8 +61,6 @@ type Validator interface {
 	Validate(file *snapshot.FileEntry, content ContentSource) error
 }
 
-// spec:Lookup.Attestation
-//
 // ContentCheck marks a validator - per-file or per-step - that checks what the
 // bytes mean rather than how they are shaped. Integrity, the bytes being the
 // ones the name binds, is established without one; whether the contents are

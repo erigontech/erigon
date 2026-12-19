@@ -203,8 +203,7 @@ const godocPackageDoc = `// Package traced is the traceability record rendered f
 //
 // The table in spec/lean/TRACEABILITY.md is the structure this is generated
 // from, and spec/lean/implementations.json is the record it is generated from.
-// Neither is edited here. A ` + "`// spec:`" + ` comment beside the code is advisory,
-// so its absence from an entry means nothing.
+// Neither is edited here.
 //
 // Regenerate with:
 //

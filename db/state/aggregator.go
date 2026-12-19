@@ -2556,8 +2556,6 @@ func (a *Aggregator) FirstTxNumOfStep(step kv.Step) uint64 { // could have some 
 	return firstTxNumOfStep(step, a.StepSize())
 }
 
-// spec:Coordinates.a_ceiling_is_not_a_coverage_claim
-//
 // dirtyFilesEndTxNumMinimax is the ceiling shared by all visible files: no entity is visible
 // past a range another one misses. It bounds the files a view considers and claims no coverage
 // there; each list's coverage is derived under it. Left out: entities with no files at all,
@@ -2619,8 +2617,6 @@ type aggregatorVisible struct {
 	next    *aggregatorVisible // oldest→newest linked-list link (set under dirtyFilesLock)
 }
 
-// spec:Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start
-//
 // recalcVisibleFiles must be called with dirtyFilesLock held (writers are
 // serialized by it; readers take no lock and instead load a.visible). It builds
 // a fresh immutable aggregatorVisible bundle via the per-entity calcVisibleFiles

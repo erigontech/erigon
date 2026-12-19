@@ -26,10 +26,6 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 )
 
-// spec:Ownership.owner
-// spec:Ownership.published_is_the_downloaders
-// spec:Ownership.builder_may_not_establish_published
-//
 // A coordinate the manifest publishes is the downloader's, so the builder must
 // fetch it rather than produce it: the copy that lands second sits beside the
 // other's accessor, and an accessor's offsets mean nothing against bytes it was

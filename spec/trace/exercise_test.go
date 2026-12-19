@@ -22,35 +22,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A tag says code implements a rule. Coverage is what says the code ran: an
-// implementation no test reaches is a claim nothing checks, which is the same
-// hole as a tag naming a rule that does not exist.
-func TestUnexercisedFindsTaggedCodeNoTestRuns(t *testing.T) {
+// A table row says code implements a rule. Coverage is what says the code ran:
+// an implementation no test reaches is a claim nothing checks.
+func TestEvidenceSeparatesCodeThatRanFromCodeThatDidNot(t *testing.T) {
 	t.Parallel()
 
-	profile := `mode: set
+	cov, err := ParseCoverage(`mode: set
 github.com/x/p/run.go:5.30,7.2 1 1
 github.com/x/p/skip.go:5.30,7.2 1 0
-`
-	cov, err := ParseCoverage(profile)
+`)
 	require.NoError(t, err)
 
-	impls := map[string][]Impl{
-		"p/run.go": {{
-			Rule: Tag{File: "p/run.go", Line: 4, Module: "Quorum", Decl: "hasQuorum"},
-			Decl: "Ran", Code: Decl{Name: "Ran", StartLine: 5, EndLine: 7, IsFunc: true},
-		}},
-		"p/skip.go": {{
-			Rule: Tag{File: "p/skip.go", Line: 4, Module: "Quorum", Decl: "learn"},
-			Decl: "NeverRan", Code: Decl{Name: "NeverRan", StartLine: 5, EndLine: 7, IsFunc: true},
-		}},
-	}
+	ran := Decl{Name: "Ran", StartLine: 5, EndLine: 7, IsFunc: true}
+	require.Equal(t, EvidenceExercised, cov.Evidence("p/run.go", ran))
 
-	unexercised, unmeasured := Exercise(impls, cov)
-	require.Empty(t, unmeasured)
-	require.Len(t, unexercised, 1)
-	require.Contains(t, unexercised[0], "Quorum.learn")
-	require.Contains(t, unexercised[0], "NeverRan")
+	never := Decl{Name: "NeverRan", StartLine: 5, EndLine: 7, IsFunc: true}
+	require.Equal(t, EvidenceUntested, cov.Evidence("p/skip.go", never))
 }
 
 // A profile covering a different part of the same file says nothing about this
@@ -59,54 +46,24 @@ github.com/x/p/skip.go:5.30,7.2 1 0
 func TestAProfileDescribingAnotherPartOfTheFileIsUnmeasured(t *testing.T) {
 	t.Parallel()
 
-	cov, err := ParseCoverage(`mode: set
-github.com/x/p/run.go:40.1,42.2 1 1
-`)
+	cov, err := ParseCoverage("mode: set\ngithub.com/x/p/run.go:40.1,42.2 1 1\n")
 	require.NoError(t, err)
 
-	impls := map[string][]Impl{"p/run.go": {{
-		Rule: Tag{File: "p/run.go", Module: "Quorum", Decl: "hasQuorum"},
-		Decl: "Ran", Code: Decl{Name: "Ran", StartLine: 5, EndLine: 7, IsFunc: true},
-	}}}
-	unexercised, unmeasured := Exercise(impls, cov)
-	require.Empty(t, unexercised)
-	require.Len(t, unmeasured, 1)
-	require.Contains(t, unmeasured[0], "does not describe")
-}
-
-// A rule whose implementation could not be located cannot be reported as
-// unexercised on coverage grounds - the resolver already reports it, and
-// saying it twice in different words would read as two defects.
-func TestUnexercisedIgnoresUnresolvedTags(t *testing.T) {
-	t.Parallel()
-
-	cov, err := ParseCoverage("mode: set\n")
-	require.NoError(t, err)
-	impls := map[string][]Impl{"p/run.go": {{
-		Rule: Tag{File: "p/run.go", Module: "Quorum", Decl: "hasQuorum"},
-	}}}
-	unexercised, unmeasured := Exercise(impls, cov)
-	require.Empty(t, unexercised)
-	require.Empty(t, unmeasured)
+	d := Decl{Name: "Ran", StartLine: 5, EndLine: 7, IsFunc: true}
+	require.Equal(t, EvidenceUnmeasured, cov.Evidence("p/run.go", d))
 }
 
 // A file the profile never mentions is outside its -coverpkg scope, so the
 // profile is silent about it rather than damning. Reading that silence as
-// failure is how a narrow profile makes correct code look untested - which it
-// did, against node/components/storage, on this check's first real run.
-func TestAFileOutsideTheProfileIsUnmeasuredNotUnexercised(t *testing.T) {
+// failure is how a narrow profile makes correct code look untested.
+func TestAFileOutsideTheProfileIsUnmeasuredNotUntested(t *testing.T) {
 	t.Parallel()
 
 	cov, err := ParseCoverage("mode: set\ngithub.com/x/p/other.go:1.1,2.2 1 1\n")
 	require.NoError(t, err)
-	impls := map[string][]Impl{"p/run.go": {{
-		Rule: Tag{File: "p/run.go", Module: "Quorum", Decl: "hasQuorum"},
-		Decl: "Ran", Code: Decl{Name: "Ran", StartLine: 5, EndLine: 7, IsFunc: true},
-	}}}
-	unexercised, unmeasured := Exercise(impls, cov)
-	require.Empty(t, unexercised)
-	require.Len(t, unmeasured, 1)
-	require.Contains(t, unmeasured[0], "does not cover")
+
+	d := Decl{Name: "Ran", StartLine: 5, EndLine: 7, IsFunc: true}
+	require.Equal(t, EvidenceUnmeasured, cov.Evidence("p/run.go", d))
 }
 
 // Coverage counts statements, so a constant carrying a rule can never be
@@ -116,14 +73,19 @@ func TestADeclarationWithoutStatementsIsUnmeasured(t *testing.T) {
 
 	cov, err := ParseCoverage("mode: set\ngithub.com/x/p/caps.go:1.1,2.2 1 1\n")
 	require.NoError(t, err)
-	impls := map[string][]Impl{"p/caps.go": {{
-		Rule: Tag{File: "p/caps.go", Module: "Admission", Decl: "Grant"},
-		Decl: "CapAdmit", Code: Decl{Name: "CapAdmit", StartLine: 9, EndLine: 9},
-	}}}
-	unexercised, unmeasured := Exercise(impls, cov)
-	require.Empty(t, unexercised)
-	require.Len(t, unmeasured, 1)
-	require.Contains(t, unmeasured[0], "no statements to count")
+
+	d := Decl{Name: "CapAdmit", StartLine: 9, EndLine: 9}
+	require.Equal(t, EvidenceUnmeasured, cov.Evidence("p/caps.go", d))
+}
+
+// A run that measured nothing is not a run that found nothing: without a
+// profile every claim is unknown, so the ratchet has no grounds to move.
+func TestWithoutAProfileTheEvidenceIsUnknown(t *testing.T) {
+	t.Parallel()
+
+	var cov Coverage
+	d := Decl{Name: "Ran", StartLine: 5, EndLine: 7, IsFunc: true}
+	require.Equal(t, EvidenceUnknown, cov.Evidence("p/run.go", d))
 }
 
 func TestParseCoverageRejectsAMalformedProfile(t *testing.T) {

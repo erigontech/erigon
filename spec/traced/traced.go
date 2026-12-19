@@ -23,8 +23,7 @@
 //
 // The table in spec/lean/TRACEABILITY.md is the structure this is generated
 // from, and spec/lean/implementations.json is the record it is generated from.
-// Neither is edited here. A `// spec:` comment beside the code is advisory,
-// so its absence from an entry means nothing.
+// Neither is edited here.
 //
 // Regenerate with:
 //
@@ -5716,6 +5715,25 @@ var SnapshotShareRuns = Translation{
 		Lookup_two_types_with_different_producers_make_two_runs,
 		Lookup_two_types_with_one_producer_make_one_run,
 		Lookup_writes,
+	},
+}
+
+// SnapshotInventoryRewriteMember is the recorded translation of one rule
+// into node/components/storage/snapshot/set.go, Inventory.RewriteMember.
+//
+// Rules carried:
+//   - Ownership.rewrite_needs_no_reader, in spec/lean/Archival/Ownership.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Inventory.RewriteMember].
+//
+// Code hash 4cfe62a92136e969; a test runs it.
+var SnapshotInventoryRewriteMember = Translation{
+	File:     "node/components/storage/snapshot/set.go",
+	Decl:     "Inventory.RewriteMember",
+	Hash:     "4cfe62a92136e969",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Ownership_rewrite_needs_no_reader,
 	},
 }
 

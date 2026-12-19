@@ -87,11 +87,9 @@ const (
 	ReqAtomicEstablish    = "atomic-establish"
 	ReqAtomicDestroy      = "atomic-destroy"
 	ReqNoBirthDuringDeath = "no-birth-during-death"
-	// spec:Ownership.rewrite_needs_no_reader
 	ReqNoRewriteUnderRead = "no-rewrite-under-reader"
 	ReqGenerationBinding  = "generation-binding"
-	// spec:Ownership.owner_unique
-	ReqActorOwnsVerb = "actor-owns-the-verb"
+	ReqActorOwnsVerb      = "actor-owns-the-verb"
 )
 
 // SetViolation reports a refused transition and the requirement it breaks.

@@ -100,6 +100,6 @@ and editing the file is pointless because the next `-godoc` run overwrites it.
 `spectrace -record` refuses without a measurement, because recording with
 nothing measured replaces every verdict with silence.
 
-A `// spec:` comment beside the code is **advisory**. The table is the
-structure. Moving or deleting a comment is reported only under `-tags` and
-fails nothing.
+Nothing is written beside the code. The table is the structure, and the
+generated `<pkg>/spec_claims.go` is how a row reaches the package it claims — a claim
+that stops resolving is a compile error rather than a comment to re-read.

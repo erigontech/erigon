@@ -24,10 +24,6 @@ import (
 	"github.com/erigontech/erigon/node/components/snapshotauth/ucan"
 )
 
-// spec:Lookup.the_unnarrowed_grant_confers_every_extension
-// spec:Lookup.an_extension_grant_does_not_confer_the_core
-// spec:Lookup.a_grant_of_one_extension_does_not_confer_another
-//
 // An extension is a narrowing of the one grant rather than a namespace beside
 // it, so the direction the narrowing runs is what keeps a grant over one app's
 // dataset from speaking for the chain.

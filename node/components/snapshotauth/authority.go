@@ -49,10 +49,6 @@ const (
 	CommandActivateTrack = "/activate/track"
 )
 
-// spec:Lookup.the_unnarrowed_grant_confers_every_extension
-// spec:Lookup.an_extension_grant_does_not_confer_the_core
-// spec:Lookup.a_grant_cannot_name_one_type_of_a_namespace
-//
 // CommandAdvertiseNamespace narrows the advertise grant to one namespace. An
 // extension is a narrowing of the one grant and not a second vocabulary beside
 // it, so the unnarrowed grant confers every extension while a grant over one

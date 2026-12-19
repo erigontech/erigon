@@ -242,10 +242,6 @@ func planStateFileActions(files []stateFileRange, stepBoundary uint64, boundaryA
 	return out
 }
 
-// spec:Lookup.Reacquisition
-// spec:Lookup.a_wanted_range_below_the_unwind_is_refetched
-// spec:Lookup.a_wanted_range_above_the_unwind_is_rebuilt
-//
 // recoveryOfCutFile says where a removed file's range comes back from, reading
 // the boundary off the plan that classified the file so the routing and the
 // classification cannot come to read a different one. The caller has already
@@ -262,8 +258,6 @@ type rangeRefill struct {
 	toTxNum   uint64
 }
 
-// spec:Lookup.a_wanted_range_above_the_unwind_is_rebuilt
-//
 // coalesceRefills turns the cuts of one unwind into a single ask. The run is
 // shared because one pass emits every type, and it has to start at the lowest
 // cut or the types cut deeper stay short.
@@ -285,11 +279,6 @@ func coalesceRefills(refills []rangeRefill) (flow.RangeRefillNeeded, bool) {
 	return req, true
 }
 
-// spec:Lookup.Recourse
-// spec:Lookup.recourse
-// spec:Lookup.only_an_optional_namespace_may_be_disabled
-// spec:Lookup.releasing_a_source_strands_what_reads_it
-//
 // namespacesToDisable reduces the per-file decisions to what the unwind acts
 // on. A namespace is the unit: several of its files naming it is one disable,
 // because half a namespace off is not a state it can be in. Whatever reads a

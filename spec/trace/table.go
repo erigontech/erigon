@@ -24,8 +24,7 @@ import (
 
 // Assertion is one row of the traceability table read as structure: the Lean
 // declarations the row names, and one Go declaration it names as carrying
-// them. The table is where the mapping lives; a `// spec:` comment beside the
-// code is advisory, a note to whoever reads the function next.
+// them. The table is where the mapping lives, and the only place it lives.
 type Assertion struct {
 	Line  int
 	Rules []string

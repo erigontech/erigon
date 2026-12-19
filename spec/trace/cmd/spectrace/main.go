@@ -23,9 +23,6 @@
 // coverage profile it also records whether a test runs the code, and with
 // -retest it runs the tests itself.
 //
-// A `// spec:` comment beside the code is advisory - a note to the next reader
-// - so a comment that moved or went is reported only under -tags.
-//
 // A rule no row names is a TODO, not a failure: the spec is meant to run ahead
 // of the code, and on the current estimate will for about a year. The check is
 // a forward ratchet rather than a gate - what it refuses is a rule losing its
@@ -57,7 +54,6 @@ func main() {
 	ledger := flag.String("ledger", ledgerPath, "recorded claims")
 	record := flag.Bool("record", false, "rewrite the ledger from the tree, affirming every claim")
 	retest := flag.Bool("retest", false, "run the tests of the packages whose claims drifted")
-	tags := flag.Bool("tags", false, "also report spec comments that moved or went")
 	godoc := flag.Bool("godoc", false, "render the recorded ledger as "+trace.GodocPath)
 	assert := flag.Bool("assert", false, "write each claimed package's compile-time "+trace.AssertionsFile)
 	flag.Parse()
@@ -87,7 +83,7 @@ func main() {
 		drifted, advisory = trace.Drift(recorded, claims)
 	}
 
-	rep, err := trace.Audit(*root, cov)
+	rep, err := trace.Audit(*root)
 	if err != nil {
 		fail(err)
 	}
@@ -106,18 +102,9 @@ func main() {
 	}{
 		{"the table names code that is not there, or whose tests fail", structural},
 		{"claims the ledger no longer covers", drifted},
-		{"tags naming a rule that does not exist", rep.Dangling},
-		{"tags marking no declaration", rep.Unresolved},
-		{"claimed implementations no test reaches", rep.Unexercised},
 		{"claimed implementations nothing calls at all", sites.Unreached},
 		{"claimed implementations only tests call", sites.TestOnly},
-		{"implementations this profile cannot speak for", rep.Unmeasured},
-	}
-	if *tags {
-		sections = append(sections, struct {
-			title    string
-			findings []string
-		}{"spec comments that moved or went (advisory)", advisory})
+		{"claims that moved but are still claimed (advisory)", advisory},
 	}
 	for _, section := range sections {
 		if len(section.findings) == 0 {
@@ -181,7 +168,7 @@ func main() {
 		return
 	}
 
-	if fatal := check(structural, drifted, sites, rep); len(fatal) > 0 {
+	if fatal := check(structural, drifted, sites); len(fatal) > 0 {
 		fmt.Fprintf(os.Stderr, "\n%d traceability violations\n", len(fatal))
 		os.Exit(1)
 	}
@@ -204,13 +191,12 @@ func shouldRetest(retest bool, drifted int) bool { return retest }
 
 // check is every finding that must fail the run: the ones measured against the
 // ledger, plus the report's own.
-func check(structural, drifted []string, sites trace.CallSites, rep trace.Report) []string {
+func check(structural, drifted []string, sites trace.CallSites) []string {
 	uncalled := sites.All()
 	out := make([]string, 0, len(structural)+len(drifted)+len(uncalled))
 	out = append(out, structural...)
 	out = append(out, drifted...)
-	out = append(out, uncalled...)
-	return append(out, rep.Violations()...)
+	return append(out, uncalled...)
 }
 
 // writeAssertions puts the references beside the code they name, which is what

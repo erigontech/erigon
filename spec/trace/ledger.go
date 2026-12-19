@@ -48,16 +48,12 @@ type Claim struct {
 	Rules    []string `json:"rules"`
 	Hash     string   `json:"hash"`
 	Evidence string   `json:"evidence"`
-	// Tags are the `// spec:` comments found on the declaration. They are
-	// advisory - a note to the next reader - so a difference here is reported
-	// apart from the structural findings and does not fail a build.
-	Tags []string `json:"tags,omitempty"`
 }
 
 func (c Claim) key() string { return c.File + "\x00" + c.Decl }
 
 // Resolve reads the declarations the table asserts and records what is true of
-// them now: their code hash, the tags beside them, and the coverage evidence.
+// them now: their code hash and the coverage evidence.
 // A row naming code that does not exist is a finding, not a silent omission.
 func Resolve(root string, assertions []Assertion, cov Coverage) ([]Claim, []string, error) {
 	byFile := map[string][]Assertion{}
@@ -78,10 +74,6 @@ func Resolve(root string, assertions []Assertion, cov Coverage) ([]Claim, []stri
 		if err != nil {
 			return nil, nil, err
 		}
-		tags, err := Implementations(file, string(body))
-		if err != nil {
-			return nil, nil, err
-		}
 		for _, a := range forFile {
 			decl, ok := decls[a.Decl]
 			if !ok {
@@ -96,7 +88,6 @@ func Resolve(root string, assertions []Assertion, cov Coverage) ([]Claim, []stri
 					Decl:     a.Decl,
 					Hash:     decl.Hash,
 					Evidence: cov.Evidence(file, decl),
-					Tags:     tagsOn(tags, a.Decl),
 				}
 				claims[claim.key()] = claim
 			}
@@ -117,17 +108,6 @@ func Resolve(root string, assertions []Assertion, cov Coverage) ([]Claim, []stri
 	})
 	sort.Strings(findings)
 	return out, findings, nil
-}
-
-func tagsOn(impls []Impl, decl string) []string {
-	var out []string
-	for i := range impls {
-		impl := &impls[i]
-		if impl.Decl == decl {
-			out = append(out, impl.Rule.Module+"."+impl.Rule.Decl)
-		}
-	}
-	return unique(out)
 }
 
 func unique(in []string) []string {
@@ -195,8 +175,9 @@ func TableClaims(root string, cov Coverage) ([]Claim, []string, error) {
 //
 // findings are the reasons the recorded translation can no longer be trusted
 // without someone reading the rule against the code again. advisory are the
-// `// spec:` comments having moved or gone: the comment is a courtesy to the
-// next reader, so its loss is worth reporting and not worth failing over.
+// claims that moved to another declaration while the rule stayed claimed:
+// which declaration carries a rule may change, so that is worth reporting and
+// not worth failing over.
 func Drift(recorded, current []Claim) (findings, advisory []string) {
 	index := func(claims []Claim) map[string]Claim {
 		out := make(map[string]Claim, len(claims))
@@ -227,10 +208,6 @@ func Drift(recorded, current []Claim) (findings, advisory []string) {
 			findings = append(findings, fmt.Sprintf(
 				"%s carries %s and no test runs it; if the profile predates the code, re-run with -retest",
 				where, strings.Join(c.Rules, ", ")))
-		}
-		if !sameSet(old.Tags, c.Tags) {
-			advisory = append(advisory, fmt.Sprintf("%s: the spec comments read %s where the ledger records %s",
-				where, listOrNone(c.Tags), listOrNone(old.Tags)))
 		}
 	}
 	claimedNow := rulesClaimed(current)
@@ -264,13 +241,6 @@ func sameSet(a, b []string) bool {
 		}
 	}
 	return true
-}
-
-func listOrNone(in []string) string {
-	if len(in) == 0 {
-		return "nothing"
-	}
-	return strings.Join(in, ", ")
 }
 
 // nowReads says what a fresh measurement found, so the reader knows whether

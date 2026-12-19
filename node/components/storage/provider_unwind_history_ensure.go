@@ -350,8 +350,6 @@ func walkNeedsHistoryFiles(walkStartTxNum, historyStartTxNum uint64) bool {
 	return walkStartTxNum < historyStartTxNum
 }
 
-// spec:Lookup.the_first_record_is_not_the_coverage_start
-//
 // walkDomainHistoryStart is the lowest txNum the walk can read. A domain
 // answers for a range, and the first txNum it holds a record at sits above
 // that range's start whenever its opening transactions changed nothing —
@@ -665,8 +663,6 @@ func (p *Provider) availableFiles() map[string]*snapshot.FileEntry {
 	return out
 }
 
-// spec:Availability.an_unread_catalogue_is_not_an_empty_one
-//
 // historyGapError says what a gap the fetch could not fill means. An empty
 // supply view is ambiguous: a catalogue nobody has read yet and one that names
 // nothing are the same emptiness from here, and only the second is evidence

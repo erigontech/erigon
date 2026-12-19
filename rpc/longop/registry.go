@@ -36,10 +36,6 @@ type Attachment struct {
 	Lease time.Duration
 }
 
-// spec:LongOperation.a_lease_outlasts_the_wait_it_answers
-// spec:LongOperation.a_declared_lease_is_honoured
-// spec:LongOperation.no_declared_lease_falls_back
-//
 // lease is the held-for duration this attachment implies. A lease no longer
 // than the wait would drop the operation between telling the caller to ask
 // again and it asking, so the wait sets the floor.
@@ -158,9 +154,6 @@ func (r *Registry) await(ctx context.Context, id, op string, at Attachment, fn f
 	}
 }
 
-// spec:LongOperation.asking_again_is_not_a_second_operation
-// spec:LongOperation.a_name_in_use_by_other_work_is_rejected
-// spec:LongOperation.a_free_name_starts_one_operation
 func (r *Registry) attach(callerCtx context.Context, id, op string, at Attachment, fn func(context.Context) (any, error)) (*job, error) {
 	if id == "" {
 		// Nothing can ask about an unnamed operation again, so its caller's
@@ -189,8 +182,6 @@ func (r *Registry) attach(callerCtx context.Context, id, op string, at Attachmen
 	return j, nil
 }
 
-// spec:LongOperation.only_a_named_operation_outlives_its_caller
-//
 // start runs fn under the caller's context values but not its cancellation, so
 // a caller that goes away loses its reply and not the work. The registry's own
 // context still stops the operation, which is how shutdown reaches it.
@@ -221,10 +212,6 @@ func (r *Registry) run(base context.Context, op string, fn func(context.Context)
 	return j
 }
 
-// spec:LongOperation.a_standing_lease_keeps_the_operation
-// spec:LongOperation.a_lapsed_lease_drops_the_operation
-// spec:LongOperation.a_finished_operation_keeps_its_answer
-// spec:LongOperation.a_lease_does_not_expire_an_answer
 func (r *Registry) sweepLocked() {
 	now := time.Now()
 	for id, j := range r.jobs {

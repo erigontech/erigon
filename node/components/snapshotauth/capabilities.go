@@ -50,7 +50,6 @@ const (
 	// vocabulary and the narrowings live in the other.
 	CapAuxServe Capability = "aux:serve"
 
-	// spec:Admission.Grant
 	// CapAdmit names an identity that may admit content to the archive, and
 	// so counts towards a quorum denominator: admission is a granted role, so
 	// an identity the trust anchor never delegated to is in no population

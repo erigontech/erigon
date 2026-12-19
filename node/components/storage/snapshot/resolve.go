@@ -49,7 +49,6 @@ type Step struct {
 // archive, and the halves differ in what may be done with the answer: the
 // archive carries names, so what one node holds another can verify, fetch and
 // be offered, while the local half carries none and nobody else can supply it.
-// spec:Lookup.StorageHalf
 type StorageHalf int
 
 const (
@@ -97,11 +96,6 @@ type Conditions struct {
 	Offered bool
 }
 
-// spec:Lookup.StorageHalf
-// spec:Lookup.satisfies
-// spec:Lookup.an_offered_plan_may_not_rest_on_local_data
-// spec:Lookup.a_plan_that_is_not_offered_reads_either_half
-//
 // satisfies answers whether a read is already met. An offered result must rest
 // on the archive half throughout: an offer the node cannot honour from named,
 // verifiable bytes is not an offer, and nobody else can supply the local half
@@ -125,12 +119,6 @@ func Resolve(typ string, c Conditions) ([]Step, bool) {
 	return resolveType(typ, c, map[string]bool{})
 }
 
-// spec:Lookup.ProducerOf
-// spec:Lookup.Holds
-// spec:Lookup.writes
-// spec:Lookup.a_held_output_is_not_written
-// spec:Lookup.a_missing_output_is_written
-//
 // ResolveAll answers for several types at once. Types wanting the same producer
 // share one run: re-executing a range yields every output of that pass, so a
 // loop that ran it per type would pay for the same result several times.
@@ -146,11 +134,6 @@ func ResolveAll(types []string, c Conditions) ([]Step, bool) {
 	return shareRuns(steps), true
 }
 
-// spec:Lookup.runsFor
-// spec:Lookup.two_types_with_one_producer_make_one_run
-// spec:Lookup.two_types_with_different_producers_make_two_runs
-// spec:Lookup.sharing_a_run_does_not_share_the_write
-//
 // shareRuns merges the steps that do the same work, keeping each the first time
 // it is asked for: a producer is already ordered after everything it reads, so
 // merging a later ask into the earlier one cannot move work above its sources.
@@ -183,11 +166,6 @@ func resolveType(typ string, c Conditions, onPath map[string]bool) ([]Step, bool
 
 // produceVia takes the first producer that can run, which is the disjunction
 // over a type's producers.
-//
-// spec:Lookup.coverageAdmits
-// spec:Lookup.a_partial_producer_is_refused_for_an_offered_range
-// spec:Lookup.a_partial_producer_may_fill_what_is_only_read
-// spec:Lookup.an_offered_range_needs_some_whole_producer
 func produceVia(ps []Producer, typ string, c Conditions, onPath map[string]bool) ([]Step, bool) {
 	for _, p := range ps {
 		if !ownRequirementMet(p, typ, c) {
@@ -205,12 +183,6 @@ func produceVia(ps []Producer, typ string, c Conditions, onPath map[string]bool)
 	return nil, false
 }
 
-// spec:Lookup.Own
-// spec:Lookup.canReach
-// spec:Lookup.a_forward_producer_cannot_fill_below_its_frontier
-// spec:Lookup.a_forward_producer_fills_at_its_frontier
-// spec:Lookup.a_producer_without_a_frontier_requirement_reaches_any_range
-//
 // ownRequirementMet answers whether a producer can be aimed at the range at all,
 // which its own-set requirement decides: one that extends its frontier reaches
 // only the range above where it stands.
@@ -225,21 +197,6 @@ func ownRequirementMet(p Producer, typ string, c Conditions) bool {
 	}
 }
 
-// spec:Lookup.Form
-// spec:Lookup.Read
-// spec:Lookup.HoldsForm
-// spec:Lookup.readsHeld
-// spec:Lookup.holding_the_values_is_not_holding_the_history
-//
-// spec:Lookup.producible
-// spec:Lookup.every_source_is_required
-// spec:Lookup.a_derived_namespace_cannot_be_produced_past_its_source
-// spec:Lookup.a_source_namespace_is_always_producible
-// spec:Lookup.reproducible
-// spec:Coordinates.boundedBySources
-// spec:Coordinates.a_derived_range_is_bounded_by_every_source
-// spec:Coordinates.releasing_a_source_strands_what_reads_it
-//
 // resolveReads brings about everything a producer reads, before it runs. Every
 // read is required, so one that cannot be brought about fails the producer. The
 // coordinate is not a parameter: a Conditions value is the conditions at one
@@ -257,9 +214,6 @@ func resolveReads(p Producer, c Conditions, onPath map[string]bool) ([]Step, boo
 	return steps, true
 }
 
-// spec:Lookup.Carries
-// spec:Lookup.namespaceProducible
-// spec:Lookup.every_type_in_the_namespace_is_required
 func resolveRead(r Read, c Conditions, onPath map[string]bool) ([]Step, bool) {
 	if c.satisfies(r) {
 		return nil, true

@@ -26,9 +26,6 @@ import "slices"
 // Each is the Go side of a rule in spec/lean/Storage/Coordinates.lean, written
 // to mirror it so a proof and a check are the same statement.
 
-// spec:Coordinates.coverageEnd
-// spec:Coordinates.coverageEndFrom
-//
 // CoverageEnd walks the contiguous prefix of an ascending span list and reports
 // where it stops, and whether it stopped short of the list's own extent. A span
 // must begin exactly where the previous one ended, so one comparison refuses a
@@ -51,8 +48,6 @@ func CoverageEndAt(n int, at func(i int) Range) (end uint64, holed bool) {
 	return end, false
 }
 
-// spec:Coordinates.tiles
-//
 // Tiles reports span completeness: the spans tile up to frontier with no gap
 // and no overlap.
 func Tiles(spans []Range, frontier uint64) bool {
@@ -71,16 +66,11 @@ func SortSpans(spans []Range) {
 	})
 }
 
-// spec:Coordinates.covers
-//
 // Contains reports whether r covers the whole of inner.
 func (r Range) Contains(inner Range) bool {
 	return r.From <= inner.From && inner.To <= r.To
 }
 
-// spec:Coordinates.lagsBehind
-// spec:Coordinates.a_lagging_set_is_complete_against_its_own_frontier
-//
 // LagsBehind reports the overlap period: the node holds a sound subset of what
 // it has been offered. Every held span sits inside an offered one and the held
 // spans tile up to heldFrontier, which is where the node has got to rather than
@@ -108,10 +98,6 @@ func LagsBehind(held, offered []Range, heldFrontier uint64) bool {
 	return true
 }
 
-// spec:Coordinates.staleAgainstHeld
-// spec:Coordinates.heldOnly
-// spec:Coordinates.an_unheld_span_may_not_supersede_a_held_one
-//
 // StaleNonMaximalHeld is StaleNonMaximal restricted to superseding spans the
 // node holds. Containment alone is not enough to remove a span: a wider span
 // that is only offered would cull the pieces the node has in favour of bytes it
@@ -150,14 +136,10 @@ const (
 // MissingOf is the declared constituents a span does not hold.
 func MissingOf(declared, held Constituents) Constituents { return declared &^ held }
 
-// spec:Coordinates.complete
-//
 // Complete reports type completeness: the span carries every constituent its
 // type declares.
 func Complete(t Tagged) bool { return t.Missing == 0 }
 
-// spec:Coordinates.visible
-//
 // VisibleSpans is what a reader is left with. A span missing a constituent
 // cannot be read and a span only offered is not there, so both are dropped —
 // and dropping is why an incomplete span is reported as a coverage gap several
@@ -185,8 +167,6 @@ func IncompleteSpans(items []Tagged) []Tagged {
 	return out
 }
 
-// spec:Coordinates.boundedBySources
-//
 // BoundedBySources reports dependency completeness: a derived namespace may
 // claim a range only where every namespace it reads covers it. Every source,
 // not any — a namespace reading two is bounded by the shorter of them, and the
@@ -203,14 +183,10 @@ func BoundedBySources(claim uint64, reaches []uint64) bool {
 	return true
 }
 
-// spec:Coordinates.containedIn
 func containedIn(f, g Range) bool {
 	return g.From <= f.From && f.To <= g.To
 }
 
-// spec:Coordinates.comparable
-// spec:Coordinates.a_staggered_pair_is_not_comparable
-//
 // Staggered reports a pair that overlaps without either nesting the other.
 // Disjoint spans tile and nested ones cull, so a staggered pair survives both
 // reader rules and is refused later as a gap naming neither file: its producer
