@@ -2206,3 +2206,14 @@ func TestStatePublishableRejectsDuplicateIndexVersions(t *testing.T) {
 	require.ErrorContains(t, checkIfCaplinSnapshotsPublishable(dirs, true, &cfg), "more than one version")
 	require.NoError(t, reviewStateCheck(t, dirs, &cfg, kv.BlockRoot), "state integrity accepts a superseded index version; publication rejects it")
 }
+
+func TestSegMetaMissingFileReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"v1.0-accounts.0-64.kv", "v1.0-accounts.0-64.bt", "v1.0-accounts.0-64.kvi"} {
+		t.Run(name, func(t *testing.T) {
+			app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+			err := app.Run(t.Context(), []string{"erigon", "seg", "meta", "--log.dir.disable", filepath.Join(dir, name)})
+			require.Error(t, err)
+		})
+	}
+}

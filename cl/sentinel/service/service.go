@@ -409,7 +409,6 @@ func (s *SentinelServer) Identity(ctx context.Context, in *sentinelproto.EmptyMe
 }
 
 func (s *SentinelServer) SetStatus(_ context.Context, req *sentinelproto.Status) (*sentinelproto.EmptyMessage, error) {
-	// Send the request and get the data if we get an answer.
 	s.sentinel.SetStatus(&cltypes.Status{
 		FinalizedRoot:  gointerfaces.ConvertH256ToHash(req.FinalizedRoot),
 		HeadRoot:       gointerfaces.ConvertH256ToHash(req.HeadRoot),
