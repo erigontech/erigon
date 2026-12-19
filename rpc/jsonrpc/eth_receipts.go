@@ -130,7 +130,7 @@ var errBlockHashNotFound = errors.New("block not found")
 // told; elsewhere a missing body is what it says it is, and answering with an empty log
 // array would hide it.
 func (api *BaseAPI) resolveLogsBlockHash(ctx context.Context, tx kv.Tx, hash common.Hash) (uint64, error) {
-	number, _, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, hash, tx, api._blockReader)
+	number, _, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, hash, tx, api.logReader())
 	if err != nil {
 		return 0, err
 	}
@@ -155,18 +155,19 @@ func (api *BaseAPI) resolveLogsBlockHash(ctx context.Context, tx kv.Tx, hash com
 // latest executed block. With checkFuture, ranges past the latest executed block are
 // rejected as they are resolved. Tags resolve on the view tx exposes, since
 // callers scan logs through that same tx.
-func (api *BaseAPI) resolveLogsRange(ctx context.Context, tx kv.Tx, crit filters.FilterCriteria, checkFuture bool) (begin, end uint64, err error) {
+func (api *BaseAPI) resolveLogsRange(ctx context.Context, tx kv.Tx, crit filters.FilterCriteria, checkFuture bool) (begin, end, latestExecuted uint64, err error) {
 	if crit.BlockHash != nil {
 		number, err := api.resolveLogsBlockHash(ctx, tx, *crit.BlockHash)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
-		return number, number, nil
+		latest, err := rpchelper.GetLatestExecutedBlockNumber(tx)
+		return number, number, latest, err
 	}
 
 	latest, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(rpc.LatestExecutedBlockNumber), tx, api._blockReader)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 
 	begin = latest
@@ -178,12 +179,12 @@ func (api *BaseAPI) resolveLogsRange(ctx context.Context, tx kv.Tx, crit filters
 			blockNum := rpc.BlockNumber(fromBlock)
 			begin, _, _, err = rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(blockNum), tx, api._blockReader)
 			if err != nil {
-				return 0, 0, err
+				return 0, 0, 0, err
 			}
 		}
 
 		if checkFuture && begin > latest {
-			return 0, 0, errBlockRangeIntoFuture
+			return 0, 0, 0, errBlockRangeIntoFuture
 		}
 	}
 	end = latest
@@ -198,15 +199,15 @@ func (api *BaseAPI) resolveLogsRange(ctx context.Context, tx kv.Tx, crit filters
 			blockNum := rpc.BlockNumber(toBlock)
 			end, _, _, err = rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(blockNum), tx, api._blockReader)
 			if err != nil {
-				return 0, 0, err
+				return 0, 0, 0, err
 			}
 		}
 
 		if checkFuture && end > latest {
-			return 0, 0, errBlockRangeIntoFuture
+			return 0, 0, 0, errBlockRangeIntoFuture
 		}
 	}
-	return begin, end, nil
+	return begin, end, latest, nil
 }
 
 // GetLogs implements eth_getLogs. Returns an array of logs matching a given filter object.
@@ -231,7 +232,7 @@ func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (L
 		return LogsResult{}, &rpc.CustomError{Message: errBlockHashWithRange, Code: rpc.ErrCodeInvalidParams}
 	}
 
-	begin, end, err := api.resolveLogsRange(ctx, tx, crit, true)
+	begin, end, latestExecuted, err := api.resolveLogsRange(ctx, tx, crit, true)
 	if err != nil {
 		return LogsResult{}, err
 	}
@@ -252,10 +253,6 @@ func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (L
 
 	// Check if the requested blocks have been executed.
 	// This prevents returning empty results when blocks exist but haven't been executed yet.
-	latestExecuted, err := rpchelper.GetLatestExecutedBlockNumber(tx)
-	if err != nil {
-		return LogsResult{}, err
-	}
 	if begin > latestExecuted || end > latestExecuted {
 		return LogsResult{}, fmt.Errorf("requested block range [%d, %d] is beyond latest executed block %d (node is still syncing)", begin, end, latestExecuted)
 	}
@@ -281,7 +278,7 @@ func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (L
 // keyed by its canonical hash: the logs of a block hash never change, and clients polling the head
 // repeat queries on it.
 func (api *APIImpl) headLogsResult(ctx context.Context, tx kv.TemporalTx, blockNum uint64, crit filters.FilterCriteria) (LogsResult, error) {
-	hash, ok, err := api._blockReader.CanonicalHash(ctx, tx, blockNum)
+	hash, ok, err := api.logReader().CanonicalHash(ctx, tx, blockNum)
 	if err != nil {
 		return LogsResult{}, err
 	}
@@ -316,7 +313,7 @@ func (api *APIImpl) loadHeadLogs(ctx context.Context, blockNum uint64, hash comm
 			return nil, err
 		}
 		defer tx.Rollback()
-		if canonical, ok, err := api._blockReader.CanonicalHash(ctx, tx, blockNum); err != nil || !ok || canonical != hash {
+		if canonical, ok, err := api.logReader().CanonicalHash(ctx, tx, blockNum); err != nil || !ok || canonical != hash {
 			return nil, err
 		}
 		logs, err := api.getLogsV3(ctx, tx, blockNum, blockNum, filters.FilterCriteria{}, 0, api.BaseAPI.getLogsMaxResults)
@@ -386,6 +383,38 @@ func applyFiltersV3(txNumsReader rawdbv3.TxNumsReader, tx kv.TemporalTx, begin, 
 	return tx.IndexJoin(q)
 }
 
+func (api *BaseAPI) logHeader(ctx context.Context, tx kv.TemporalTx, number uint64) (header *types.Header, block *types.Block, err error) {
+	if !api.remoteBlocks {
+		header, err = api._blockReader.HeaderByNumber(ctx, tx, number)
+	} else if hash, ok, lookupErr := api.logReader().CanonicalHash(ctx, tx, number); lookupErr != nil {
+		return nil, nil, lookupErr
+	} else if ok {
+		block, _, err = api._blockReader.BlockWithSenders(ctx, tx, hash, number)
+		if err == nil && block != nil {
+			if block.Hash() != hash {
+				return nil, nil, fmt.Errorf("block hash mismatch at height %d", number)
+			}
+			header = block.HeaderNoCopy()
+		}
+	}
+	if err == nil && header == nil {
+		err = fmt.Errorf("header not found: %d", number)
+	}
+	return header, block, err
+}
+
+func (api *BaseAPI) logTxn(ctx context.Context, tx kv.TemporalTx, number uint64, index int, block *types.Block) (types.Transaction, error) {
+	if block == nil {
+		txn, ok, err := api._txnReader.TxnByIdxInBlock(ctx, tx, number, index)
+		if err != nil || ok {
+			return txn, err
+		}
+	} else if index >= 0 && index < len(block.Transactions()) {
+		return block.Transactions()[index], nil
+	}
+	return nil, fmt.Errorf("transaction not found at block %d, index %d", number, index)
+}
+
 func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end uint64, crit filters.FilterCriteria, rangeLimit int, maxResults int) (types.Logs, error) {
 	logs := types.Logs{}
 
@@ -404,6 +433,7 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 	}
 
 	var header *types.Header
+	var block *types.Block
 	var txnHashes []common.Hash
 
 	txNumbers, err := applyFiltersV3(api._txNumReader, tx, begin, end, crit, order.Asc)
@@ -425,11 +455,8 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 
 		// if block number changed, calculate all related field
 		if blockNumChanged {
-			if header, err = api._blockReader.HeaderByNumber(ctx, tx, blockNum); err != nil {
+			if header, block, err = api.logHeader(ctx, tx, blockNum); err != nil {
 				return nil, err
-			}
-			if header == nil {
-				return nil, fmt.Errorf("header not found: %d", blockNum)
 			}
 			txnHashes = nil
 			if b, ok := api.blockTxnHashesLRU.Get(header.Hash()); ok {
@@ -449,8 +476,15 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 			continue
 		}
 
+		var txn types.Transaction
 		var txnHash common.Hash
-		if txIndex < len(txnHashes) {
+		if block != nil {
+			txn, err = api.logTxn(ctx, tx, blockNum, txIndex, block)
+			if err != nil {
+				return nil, err
+			}
+			txnHash = txn.Hash()
+		} else if txIndex >= 0 && txIndex < len(txnHashes) {
 			txnHash = txnHashes[txIndex]
 		}
 		r, ok, err := api.receiptsGenerator.PersistedReceipt(ctx, tx, header, txIndex, txNum, txnHash)
@@ -458,12 +492,11 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 			return nil, err
 		}
 		if !ok {
-			var txn types.Transaction
-			if txn, ok, err = api._txnReader.TxnByIdxInBlock(ctx, tx, blockNum, txIndex); err != nil {
-				return nil, err
-			}
-			if !ok {
-				return nil, fmt.Errorf("transaction not found at block %d, index %d", blockNum, txIndex)
+			if txn == nil {
+				txn, err = api.logTxn(ctx, tx, blockNum, txIndex, block)
+				if err != nil {
+					return nil, err
+				}
 			}
 			if r, err = api.receiptsGenerator.GetReceipt(ctx, chainConfig, tx, header, txn, txIndex, txNum, nil); err != nil {
 				return nil, err
