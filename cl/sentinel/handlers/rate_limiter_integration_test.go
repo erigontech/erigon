@@ -170,6 +170,11 @@ func TestBlocksByRangeRateLimit(t *testing.T) {
 	resp = sendBlocksByRange(100, 96)
 	require.Equal(t, byte(InvalidRequestPrefix), resp,
 		"second blocks-by-range should be rate-limited (per-item cost)")
+
+	// The rejected batch does not punish the peer: a request that fits the remaining tokens is served.
+	resp = sendBlocksByRange(100, 16)
+	require.Equal(t, byte(SuccessfulResponsePrefix), resp,
+		"a smaller blocks-by-range should succeed after a rejected batch")
 }
 
 // A Count above MaxInt64 must still be charged, so a second request from the same peer is rate-limited.
