@@ -54,10 +54,10 @@ func (s *Sentinel) refreshPeerStatuses() {
 	group.SetLimit(statusRefreshWorkers)
 	net := s.p2p.Host().Network()
 	for _, pid := range net.Peers() {
-		if !p2p.IsDialedPeer(net, pid) {
-			continue
-		}
 		group.Go(func() error {
+			if !p2p.IsDialedPeer(net, pid) {
+				return nil
+			}
 			ctx, cancel := context.WithTimeout(network.WithNoDial(s.ctx, "status refresh"), statusRefreshTimeout)
 			defer cancel()
 			_, _ = s.handshaker.ValidatePeer(ctx, pid)

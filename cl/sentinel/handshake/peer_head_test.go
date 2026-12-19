@@ -244,11 +244,11 @@ func TestStatusRequestCarriesTheForkDigestOfTheCurrentEpoch(t *testing.T) {
 	fuluEpoch := clparams.MainnetBeaconConfig.FuluForkEpoch
 	var v2Body, v1Body []byte
 	var v2Err, v1Err error
+	reply := statusReplyHandler(t, communication2.StatusProtocolV2, &cltypes.Status{ForkDigest: headTestDigest, HeadSlot: 900, EarliestAvailableSlot: new(uint64)})
 	capture := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		v2Body, v2Err = io.ReadAll(r.Body)
 		v1Body, v1Err = hex.DecodeString(r.Header.Get("REQRESP-FALLBACK-BODY"))
-		reply := &cltypes.Status{ForkDigest: headTestDigest, HeadSlot: 900, EarliestAvailableSlot: new(uint64)}
-		statusReplyHandler(t, communication2.StatusProtocolV2, reply).ServeHTTP(w, r)
+		reply.ServeHTTP(w, r)
 	})
 	env := newHeadTestEnv(t, fuluEpoch-1, capture)
 	env.forkDigest = func(epoch uint64) common.Bytes4 {
@@ -274,9 +274,10 @@ func TestStatusRequestCarriesTheForkDigestOfTheCurrentEpoch(t *testing.T) {
 
 func TestValidatePeerAcceptsAReplyFromAfterTheFork(t *testing.T) {
 	var env *headTestEnv
+	reply := statusReplyHandler(t, communication2.StatusProtocolV1, &cltypes.Status{ForkDigest: headTestDigest, HeadSlot: 900})
 	env = newHeadTestEnv(t, 0, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		env.epoch.Store(1)
-		statusReplyHandler(t, communication2.StatusProtocolV1, &cltypes.Status{ForkDigest: headTestDigest, HeadSlot: 900}).ServeHTTP(w, r)
+		reply.ServeHTTP(w, r)
 	}))
 	env.forkDigest = func(epoch uint64) common.Bytes4 {
 		if epoch == 0 {
