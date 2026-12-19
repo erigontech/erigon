@@ -119,6 +119,9 @@ func processDownloadedBlockBatches(
 			}
 			if ok {
 				if err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, block.Block, blockRoot, env, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), false); err != nil {
+					if errors.Is(err, eth2.ErrInvalidEnvelopeSignature) {
+						err = &network2.InvalidEnvelopeError{Root: blockRoot, Err: err}
+					}
 					return initialProgress, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, err)
 				}
 			}
@@ -281,12 +284,12 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 	lastProgressTime := time.Now()
 	lastProgressSlot := currentSlot.Load()
 	endedAtTip := false
-	importTip := func(tip *cltypes.SignedBeaconBlock, root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) bool {
+	importTip := func(tip *cltypes.SignedBeaconBlock, root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) (bool, error) {
 		if _, known := cfg.forkChoice.GetHeader(root); !known {
-			return false
+			return false, nil
 		}
 		if envelope == nil {
-			return true
+			return true, nil
 		}
 		// The apply checks data availability before the signature, and may not check the signature at all.
 		err := cfg.forkChoice.ValidateExecutionPayloadEnvelopeForGossip(envelope)
@@ -295,7 +298,7 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 		}
 		if err != nil {
 			logger.Debug("[Caplin] forward sync: tip envelope failed validation", "slot", tip.Block.Slot, "root", root, "err", err)
-			return false
+			return false, err
 		}
 		cfg.forkChoice.RecordExecutionPayloadArrival(root, tip.Block.Slot, receivedAt)
 		err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, tip.Block, root, envelope, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), true)
@@ -307,9 +310,9 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 					logger.Warn("[Caplin] forward sync: failed to schedule the tip's column download", "slot", tip.Block.Slot, "root", root, "err", err)
 				}
 			}
-			return true
+			return true, nil
 		}
-		return err == nil
+		return err == nil, err
 	}
 
 	// Run the log loop until the highest processed slot reaches the chain tip slot
@@ -560,7 +563,7 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg, child *cltypes.Sign
 		} else {
 			// Fall back to P2P (root-specific request)
 			log.Info("[Caplin] HTTP anchor envelope unavailable or ahead of local anchor, trying P2P...", "anchorSlot", anchorSlot)
-			envMap, err := network2.RequestEnvelopesFrantically(ctx, cfg.rpc, [][32]byte{anchorRoot}, validate, cfg.rpc.BanPeerForInvalidData)
+			envMap, _, err := network2.RequestEnvelopesFrantically(ctx, cfg.rpc, [][32]byte{anchorRoot}, validate, cfg.rpc.BanPeerForInvalidData)
 			if err != nil {
 				if cause := context.Cause(ctx); cause != nil {
 					err = cause
