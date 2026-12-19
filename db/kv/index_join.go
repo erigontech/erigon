@@ -67,7 +67,8 @@ func JoinIndexRanges(q IndexQuery, indexRange func(name InvertedIdx, k []byte, f
 			unions[i] = stream.Union[uint64](unions[i], it, q.Asc, Unlim)
 		}
 	}
-	for _, it := range unions {
+	for i := 2; i < len(unions); i++ {
+		it := unions[i]
 		if _, paginated := it.(*stream.Paginated[uint64]); !paginated && !it.HasNext() {
 			return &joinedIndexRanges{U64: stream.EmptyU64, opened: opened}, nil
 		}

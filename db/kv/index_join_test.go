@@ -216,19 +216,12 @@ func TestJoinIndexRangesCloseClosesEveryOpenedStreamOnce(t *testing.T) {
 
 func TestJoinIndexRangesEmptyLastClause(t *testing.T) {
 	for _, asc := range []order.By{order.Asc, order.Desc} {
-		m := testIndexes()
-		var inputs []stream.U64
+		inputs := [3]stream.U64{stream.Array([]uint64{1}), stream.Array([]uint64{2}), stream.Array[uint64](nil)}
 		var closes [3]int
-		open := func(name kv.InvertedIdx, k []byte, from, to int, dir order.By, limit int) (stream.U64, error) {
-			it, err := m.indexRange(name, k, from, to, dir, limit)
-			inputs = append(inputs, it)
-			return closeTracker{it, &closes[len(inputs)-1]}, err
+		open := func(_ kv.InvertedIdx, k []byte, _, _ int, _ order.By, _ int) (stream.U64, error) {
+			return closeTracker{inputs[k[0]], &closes[k[0]]}, nil
 		}
-		q := kv.IndexQuery{Clauses: [][]kv.IndexKey{
-			{{Idx: kv.LogAddrIdx, Key: addrA}},
-			{{Idx: kv.LogAddrIdx, Key: addrC}},
-			{{Idx: kv.LogTopicIdx, Key: []byte("missing")}},
-		}, FromTs: -1, ToTs: -1, Asc: asc}
+		q := kv.IndexQuery{Clauses: [][]kv.IndexKey{{{Key: []byte{0}}}, {{Key: []byte{1}}}, {{Key: []byte{2}}}}, FromTs: -1, ToTs: -1, Asc: asc}
 		joined, err := kv.JoinIndexRanges(q, open)
 		require.NoError(t, err)
 		require.False(t, joined.HasNext())
@@ -241,12 +234,10 @@ func TestJoinIndexRangesEmptyLastClause(t *testing.T) {
 
 func TestJoinIndexRangesLeavesUnusedPagesUnread(t *testing.T) {
 	for _, first := range [][]uint64{nil, {1, 3}} {
-		pages := [][]uint64{first, {2, 4}, {5}}
-		var calls [3]int
 		open := func(_ kv.InvertedIdx, k []byte, _, _ int, _ order.By, _ int) (stream.U64, error) {
 			return stream.PaginateU64(func(string) ([]uint64, string, error) {
-				calls[k[0]]++
-				return pages[k[0]], "", nil
+				require.Less(t, k[0], byte(2))
+				return [][]uint64{first, {2, 4}}[k[0]], "", nil
 			}), nil
 		}
 		q := kv.IndexQuery{Clauses: [][]kv.IndexKey{{{Key: []byte{0}}}, {{Key: []byte{1}}}, {{Key: []byte{2}}}}, Asc: order.Asc}
@@ -254,6 +245,5 @@ func TestJoinIndexRangesLeavesUnusedPagesUnread(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, joined.HasNext())
 		joined.Close()
-		require.Zero(t, calls[2])
 	}
 }
