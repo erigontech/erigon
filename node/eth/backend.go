@@ -1100,6 +1100,11 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
 	// Clients take the open RPC port as a sign that the Engine API is ready too.
 	engineListening := make(chan struct{})
 	s.bgComponentsEg.Go(func() error {
+		watchDeletedMappings(ctx, config.Dirs, s.logger)
+		return nil
+	})
+
+	s.bgComponentsEg.Go(func() error {
 		select {
 		case <-engineListening:
 		case <-ctx.Done():
