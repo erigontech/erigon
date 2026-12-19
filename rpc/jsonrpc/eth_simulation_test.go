@@ -1240,6 +1240,59 @@ func TestSimulateV1BlobFeeChargedWithoutValidation(t *testing.T) {
 	assert.Equal(t, fmt.Sprintf("0x%064x", (*uint256.Int)(balance).Uint64()-blobFee), calls[1].ReturnData)
 }
 
+// On an AuRa chain from Prague the blob fee goes to the burnt contract. Without validation
+// the burnt contract gets the blob fee the sender pays, and never a gas fee the sender does not pay.
+func TestSimulateV1BlobFeeFundsBurntContractWithoutValidation(t *testing.T) {
+	burntAddr := common.HexToAddress("0x00000000000000000000000000000000b0b0b0b0")
+	chainConfig := chain.AllProtocolChanges.Copy()
+	chainConfig.Aura = &chain.AuRaConfig{}
+	chainConfig.BurntContract = map[string]common.Address{"0": burntAddr}
+
+	m, _, bankAddr := fundedBankGenesis(t, chainConfig)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+	sender := common.HexToAddress("0x000000000000000000000000000000000000aaaa")
+	to := common.HexToAddress("0x000000000000000000000000000000000000cccc")
+	balanceCode := hexutil.Bytes(runtimeReturningOpcode(byte(vm.SELFBALANCE)))
+	balance := (*hexutil.U256)(uint256.NewInt(1_000_000_000_000_000_000))
+	gas := hexutil.Uint64(100_000)
+	// One blob at the minimum blob base fee of 1.
+	blobFee := params.GasPerBlob * 1
+
+	for _, tc := range []struct {
+		name    string
+		baseFee *hexutil.U256
+		want    uint64
+	}{
+		{name: "default base fee", want: blobFee},
+		// The base fee is not zero, but the call has a zero gas fee cap and pays no gas fee.
+		{name: "base fee override", baseFee: (*hexutil.U256)(uint256.NewInt(7)), want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := api.SimulateV1(context.Background(), SimulationRequest{
+				BlockStateCalls: []SimulatedBlock{{
+					BlockOverrides: &ethapi.BlockOverrides{BaseFeePerGas: tc.baseFee},
+					StateOverrides: &ethapi.StateOverrides{
+						accounts.InternAddress(sender):    {Balance: &balance},
+						accounts.InternAddress(burntAddr): {Code: &balanceCode},
+					},
+					Calls: []ethapi.CallArgs{
+						{From: &sender, To: &to, Gas: &gas, MaxFeePerBlobGas: (*hexutil.U256)(uint256.NewInt(10)), BlobVersionedHashes: []common.Hash{{0x01}}},
+						{From: &bankAddr, To: &burntAddr, Gas: &gas},
+					},
+				}},
+			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			require.NoError(t, err)
+			require.Len(t, result, 1)
+			calls := result[0].Calls
+			require.Len(t, calls, 2)
+			require.Nil(t, calls[0].Error)
+			require.Nil(t, calls[1].Error)
+			assert.Equal(t, fmt.Sprintf("0x%064x", tc.want), calls[1].ReturnData)
+		})
+	}
+}
+
 func TestSimulateV1TraceTransfersWithEIP7708(t *testing.T) {
 	m, _, bankAddr := fundedBankGenesis(t, chain.AllProtocolChanges)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
