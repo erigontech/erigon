@@ -1241,6 +1241,10 @@ func (ibs *IntraBlockState) recordedCode(addr accounts.Address, tr VersionedRead
 	if err != nil {
 		return accounts.Code{}, err
 	}
+	// The code is gone since the read: keep the record without bytes, so validation checks whether a lower tx removed it.
+	if code.IsEmpty() {
+		return code, nil
+	}
 	tr.Val = code
 	ibs.reads.SetCode(addr, tr)
 	return code, nil
