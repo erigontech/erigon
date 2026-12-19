@@ -17,18 +17,22 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -756,4 +760,77 @@ func TestBlobSnapshotsRepairRollsBackFailedCommit(t *testing.T) {
 	require.ErrorContains(t, err, "blob-repair.done")
 	require.Equal(t, before, repairTree(t, f.dirs.Snap))
 	require.NoDirExists(t, filepath.Join(f.dirs.DataDir, "blob-repair"))
+}
+
+func olderVersionName(name string) string {
+	return "v1.0" + name[strings.IndexByte(name, '-'):]
+}
+
+func (f *repairFixture) renameToOlderVersion(names ...string) {
+	f.t.Helper()
+	for _, name := range names {
+		require.NoError(f.t, os.Rename(filepath.Join(f.dirs.Snap, name), filepath.Join(f.dirs.Snap, olderVersionName(name))))
+	}
+}
+
+func TestBlobSnapshotsRepairReplacesOlderSegmentVersion(t *testing.T) {
+	f := newBloblessRepairFixture(t)
+	names := repairFiles(f.from)[:2]
+	f.renameToOlderVersion(names...)
+	other := map[string]string{repairFiles(f.to)[0]: "3fe3c8bedc2c60447ce4080b685f13db2d4b0d53"}
+	pins := maps.Clone(other)
+	for _, name := range names {
+		pins[olderVersionName(name)] = "df22cd298040367bc23b2e8af130f4406bdb6d73"
+	}
+	require.NoError(t, os.WriteFile(f.dirs.PreverifiedPath(), downloader.BuildTomlFromMap(pins), 0o444))
+	require.NoError(t, f.run(t, f.from, f.to, "http://beacon.example"))
+	for _, name := range names {
+		require.FileExists(t, filepath.Join(f.dirs.Snap, name))
+		require.NoFileExists(t, filepath.Join(f.dirs.Snap, olderVersionName(name)))
+	}
+	f.checkPins(other, names...)
+	f.checkRepaired(f.to)
+}
+
+func TestBlobSnapshotsRepairRestoresOlderSegmentVersionOnFailure(t *testing.T) {
+	const from = fillTestSlot
+	f := newRepairFixture(t, from, from+4099)
+	f.blocks.blocks[from+1].Block.ProposerIndex++
+	f.writeBeaconSegment(from)
+	f.renameToOlderVersion(repairFiles(from)...)
+	before := repairTree(t, f.dirs.Snap)
+	url, _ := f.endpoint(false)
+	require.Error(t, f.run(t, from, f.to, url))
+	require.Equal(t, before, repairTree(t, f.dirs.Snap))
+}
+
+func TestBlobSnapshotsRepairRefusesOpenBeaconIndex(t *testing.T) {
+	if path := os.Getenv("CAPCLI_TEST_HOLD_BEACON_INDEX"); path != "" {
+		db, err := openCaplinDB(context.Background(), path, false)
+		require.NoError(t, err)
+		defer db.Close()
+		fmt.Println("open")
+		_, _ = io.Copy(io.Discard, os.Stdin) // hold the index like a running caplin until the parent closes stdin
+		return
+	}
+	f := newRepairFixture(t, fillTestSlot, fillTestSlot)
+	caplin := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBlobSnapshotsRepairRefusesOpenBeaconIndex$")
+	caplin.Env = append(os.Environ(), "CAPCLI_TEST_HOLD_BEACON_INDEX="+f.dirs.CaplinIndexing)
+	stdin, err := caplin.StdinPipe()
+	require.NoError(t, err)
+	stdout, err := caplin.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, caplin.Start())
+	defer func() {
+		_ = stdin.Close()
+		_ = caplin.Wait()
+	}()
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "open\n", line)
+	before := repairTree(t, f.dirs.Snap)
+	url, requests := f.endpoint(false)
+	require.ErrorContains(t, f.run(t, f.from, f.to, url), "stop the node")
+	require.Zero(t, requestsFor(requests, f.roots[f.from]))
+	require.Equal(t, before, repairTree(t, f.dirs.Snap))
 }

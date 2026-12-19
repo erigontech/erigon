@@ -82,14 +82,19 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 		return fmt.Errorf("stop the node that uses the datadir first: %w", err)
 	}
 	defer unlock()
+	// A standalone caplin takes no datadir flock, but it keeps the beacon index open.
+	db, err := caplinDB(dirs.CaplinIndexing).Readonly(true).Exclusive(true).Open(ctx)
+	if err != nil {
+		return fmt.Errorf("stop the node that uses the datadir first: open the beacon index: %w", err)
+	}
+	defer db.Close()
 	if err := dir.RemoveAll(backup + ".done"); err != nil {
 		return err
 	}
 	if err := restoreBlobSegment(dirs, backup); err != nil {
 		return err
 	}
-	onDisk, err := r.checkFrozenRange(dirs, cfg)
-	if err != nil {
+	if _, err := r.checkFrozenRange(dirs, cfg); err != nil {
 		return err
 	}
 	sn, frozenBlocks, err := openFrozenBeaconBlocks(cfg, dirs, r.Chain)
@@ -100,7 +105,8 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 	if r.ToSlot > frozenBlocks {
 		return fmt.Errorf("--to-slot %d is past the frozen beacon blocks at %d", r.ToSlot, frozenBlocks)
 	}
-	starts, err := blobDumpPlan(cfg, r.FromSlot, r.ToSlot, frozenBlocks, onDisk, nil, true)
+	// replaceBlobSegment moves aside a segment of any version, so the plan needs no on-disk segments.
+	starts, err := blobDumpPlan(cfg, r.FromSlot, r.ToSlot, frozenBlocks, nil, nil, true)
 	if err != nil {
 		return err
 	}
@@ -108,11 +114,6 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	db, err := openCaplinDB(ctx, dirs.CaplinIndexing, true)
-	if err != nil {
-		return fmt.Errorf("open the beacon index: %w", err)
-	}
-	defer db.Close()
 	fill := &BlobArchiveStoreFill{Endpoints: r.Endpoints}
 	blocks := freezeblocks.NewBeaconSnapshotReader(sn, nil, cfg)
 	count := freezeblocks.BlobCountFromBlocks(ctx, sn, blocks)
@@ -190,6 +191,7 @@ func restoreBlobSegment(dirs datadir.Dirs, backup string) error {
 	if err != nil {
 		return err
 	}
+	var segs []snaptype.FileInfo
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasSuffix(name, ".seg") {
@@ -199,20 +201,28 @@ func restoreBlobSegment(dirs datadir.Dirs, backup string) error {
 		if !ok || seg.Type == nil || seg.Type.Enum() != snaptype.CaplinEnums.BlobSidecars {
 			return fmt.Errorf("unexpected segment in %s: %s", backup, name)
 		}
-		target := filepath.Join(dirs.Snap, name)
-		installed, err := dir.Exist(target)
+		segs = append(segs, seg)
+	}
+	// A segment of the range in snapshots, at any version, is a rebuilt one, so the files of that range there are new.
+	for i := range segs {
+		seg := &segs[i]
+		segMask := snaptype.BlobSidecars.FileMask(seg.From, seg.To)
+		installed, err := dir.Glob(filepath.Join(dirs.Snap, segMask))
 		if err != nil {
 			return err
 		}
-		if installed {
-			idx := snaptype.BlobSidecars.IdxFileNames(seg.From, seg.To)[0]
-			for _, file := range []string{idx, name + ".torrent", idx + ".torrent"} {
-				if err := dir.RemoveFile(filepath.Join(dirs.Snap, file)); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
+		if len(installed) == 0 {
+			continue
+		}
+		idx := snaptype.IdxFileMask(seg.From, seg.To, snaptype.CaplinIndexes.BlobSidecarSlot.Name)
+		for _, mask := range []string{segMask, segMask + ".torrent", idx, idx + ".torrent"} {
+			if err := dir.RemoveFilesByMask(filepath.Join(dirs.Snap, mask)); err != nil {
+				return err
 			}
 		}
-		if err := os.Rename(seg.Path, target); err != nil {
+	}
+	for i := range segs {
+		if err := os.Rename(segs[i].Path, filepath.Join(dirs.Snap, filepath.Base(segs[i].Path))); err != nil {
 			return err
 		}
 	}
@@ -239,33 +249,44 @@ func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, from, to uint64,
 		}
 	}()
 	seg := snaptype.BlobSidecars.FileInfo("", from, to).Name()
+	segMask := snaptype.BlobSidecars.FileMask(from, to)
 	idx := snaptype.IdxFileMask(from, to, snaptype.CaplinIndexes.BlobSidecarSlot.Name)
-	torrent := snaptype.BlobSidecars.FileMask(from, to) + ".torrent"
 	entries, err := os.ReadDir(dirs.Snap)
 	if err != nil {
 		return err
 	}
+	var segs []string
 	for _, entry := range entries {
 		name := entry.Name()
+		isSeg, _ := filepath.Match(segMask, name)
 		index, _ := filepath.Match(idx, strings.TrimSuffix(name, ".torrent"))
-		segTorrent, _ := filepath.Match(torrent, name)
-		if !index && !segTorrent {
+		segTorrent, _ := filepath.Match(segMask+".torrent", name)
+		if !isSeg && !index && !segTorrent {
 			continue
 		}
 		if entry.IsDir() {
 			return fmt.Errorf("expected a snapshot file, got directory %s", name)
 		}
+		if isSeg {
+			segs = append(segs, name)
+			continue
+		}
 		if err := os.Rename(filepath.Join(dirs.Snap, name), filepath.Join(backup, name)); err != nil {
 			return err
 		}
 	}
-	if err := os.Rename(filepath.Join(dirs.Snap, seg), filepath.Join(backup, seg)); err != nil {
-		return err
+	if len(segs) == 0 {
+		return fmt.Errorf("no blob segment for slots %d-%d in %s", from, to, dirs.Snap)
+	}
+	for _, name := range segs {
+		if err := os.Rename(filepath.Join(dirs.Snap, name), filepath.Join(backup, name)); err != nil {
+			return err
+		}
 	}
 	if err := rebuild(seg, backup); err != nil {
 		return err
 	}
-	if err := updateBlobTorrents(ctx, dirs, backup, seg, snaptype.BlobSidecars.IdxFileNames(from, to)[0]); err != nil {
+	if err := updateBlobTorrents(ctx, dirs, backup, map[string]string{seg: segMask, snaptype.BlobSidecars.IdxFileNames(from, to)[0]: idx}); err != nil {
 		return err
 	}
 	if err := os.Rename(backup, backup+".done"); err != nil {
@@ -277,7 +298,9 @@ func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, from, to uint64,
 	return nil
 }
 
-func updateBlobTorrents(ctx context.Context, dirs datadir.Dirs, backup string, names ...string) error {
+// updateBlobTorrents builds the torrents of the new files and moves each pin that matches a file's mask, at any
+// version, to the file's name.
+func updateBlobTorrents(ctx context.Context, dirs datadir.Dirs, backup string, masks map[string]string) error {
 	path := dirs.PreverifiedPath()
 	pins, err := readPreverified(path)
 	if err != nil {
@@ -289,11 +312,18 @@ func updateBlobTorrents(ctx context.Context, dirs datadir.Dirs, backup string, n
 	}
 	torrents := downloader.NewAtomicTorrentFS(work)
 	changed := false
-	for _, name := range names {
+	for name, mask := range masks {
 		if _, err := downloader.BuildTorrentIfNeed(ctx, name, dirs.Snap, torrents); err != nil {
 			return err
 		}
-		if _, pinned := pins[name]; pinned {
+		pinned := false
+		for old := range pins {
+			if match, _ := filepath.Match(mask, old); match {
+				delete(pins, old)
+				pinned = true
+			}
+		}
+		if pinned {
 			spec, err := torrents.LoadByName(name)
 			if err != nil {
 				return err

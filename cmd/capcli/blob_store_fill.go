@@ -136,9 +136,13 @@ func (b *BlobArchiveStoreFill) Run(ctx context.Context) error {
 	return b.fill(ctx, db, freezeblocks.NewBeaconSnapshotReader(csn, nil, beaconConfig), blobStore, csn.FrozenBlobs())
 }
 
+func caplinDB(path string) mdbx.MdbxOpts {
+	return mdbx.New(dbcfg.CaplinDB, log.New()).Path(path).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg })
+}
+
 func openCaplinDB(ctx context.Context, path string, readonly bool) (kv.RwDB, error) {
-	return mdbx.New(dbcfg.CaplinDB, log.New()).Path(path).Readonly(readonly).
-		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).Open(ctx)
+	return caplinDB(path).Readonly(readonly).Open(ctx)
 }
 
 // openBlobStore opens the blob store for writing, or read-only for a dry run, where a missing
