@@ -45,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -106,7 +107,7 @@ func TestNewGloasSuccessorValidatorRejectsMalformedSuccessor(t *testing.T) {
 	anchorRoot, err := anchorState.BlockRoot()
 	require.NoError(t, err)
 
-	validator := NewGloasSuccessorValidator(anchorState, anchorRoot)
+	validator := NewGloasSuccessorValidator(anchorState, anchorRoot, false)
 	require.ErrorContains(t, validator(nil), "missing GLOAS successor")
 
 	wrongParent := makeGloasBlock(11, hash(0xaa), hash(0xbb))
@@ -116,6 +117,149 @@ func TestNewGloasSuccessorValidatorRejectsMalformedSuccessor(t *testing.T) {
 	malformed.Block.ParentRoot = anchorRoot
 	require.ErrorContains(t, validator(malformed), "transition GLOAS successor")
 	require.Equal(t, uint64(10), anchorState.Slot())
+}
+
+func oversizedSuccessorSlashing() *cltypes.AttesterSlashing {
+	slashing := cltypes.NewAttesterSlashing(clparams.ElectraVersion)
+	slashing.Attestation_1.AttestingIndices.Append(1)
+	slashing.Attestation_1.AttestingIndices.Append(2)
+	slashing.Attestation_2.AttestingIndices.Append(1)
+	return slashing
+}
+
+func TestNewGloasSuccessorValidatorAttesterSlashingLimit(t *testing.T) {
+	cfg := gloasFromGenesisConfig()
+	anchorState := state.New(cfg)
+	anchorState.SetVersion(clparams.GloasVersion)
+	require.NoError(t, anchorState.SetSlot(10))
+	anchorRoot, err := anchorState.BlockRoot()
+	require.NoError(t, err)
+
+	for _, disabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disabled=%v", disabled), func(t *testing.T) {
+			var transitions int
+			validator := newGloasSuccessorValidator(anchorState, anchorRoot, disabled, func(*state.CachingBeaconState, *cltypes.SignedBeaconBlock) error {
+				transitions++
+				return nil
+			})
+			successor := makeGloasBlock(11, hash(0xaa), hash(0xbb))
+			successor.Block.ParentRoot = anchorRoot
+			successor.Block.Body.AttesterSlashings.Append(oversizedSuccessorSlashing())
+
+			err := validator(successor)
+
+			if disabled {
+				require.NoError(t, err)
+				require.Equal(t, 1, transitions)
+				return
+			}
+			require.ErrorIs(t, err, forkchoice.ErrAttesterSlashingOversized)
+			require.Zero(t, transitions)
+		})
+	}
+}
+
+func TestExportedGloasSuccessorValidatorForwardsAttesterSlashingLimit(t *testing.T) {
+	cfg := gloasFromGenesisConfig()
+	anchorState := state.New(cfg)
+	anchorState.SetVersion(clparams.GloasVersion)
+	require.NoError(t, anchorState.SetSlot(10))
+	anchorRoot, err := anchorState.BlockRoot()
+	require.NoError(t, err)
+
+	successor := makeGloasBlock(11, hash(0xaa), hash(0xbb))
+	successor.Block.ParentRoot = anchorRoot
+	successor.Block.Body.AttesterSlashings.Append(oversizedSuccessorSlashing())
+
+	err = NewGloasSuccessorValidator(anchorState, anchorRoot, false)(successor)
+	require.ErrorIs(t, err, forkchoice.ErrAttesterSlashingOversized)
+
+	err = NewGloasSuccessorValidator(anchorState, anchorRoot, true)(successor)
+	require.ErrorContains(t, err, "transition GLOAS successor")
+	require.NotErrorIs(t, err, forkchoice.ErrAttesterSlashingOversized)
+}
+
+func TestBackwardBeaconDownloaderInitialCheckpointOversizedSuccessor(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		for _, disabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("full=%v/disabled=%v", full, disabled), func(t *testing.T) {
+				cfg := gloasFromGenesisConfig()
+				target := makeGloasBlock(10, hash(0xaa), common.Hash{0x42})
+				parentBlockHash := hash(0xcc)
+				if full {
+					parentBlockHash = hash(0xaa)
+				}
+				successor := makeGloasBlock(12, hash(0xbb), parentBlockHash)
+				successor.Block.Body.AttesterSlashings.Append(oversizedSuccessorSlashing())
+				linkBeaconBlocks(t, target, successor)
+				targetRoot, err := target.Block.HashSSZ()
+				require.NoError(t, err)
+				successorEncoded, err := successor.EncodeSSZ(nil)
+				require.NoError(t, err)
+				envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(cfg)}
+				envelope.Message.BeaconBlockRoot = targetRoot
+				envelopeEncoded, err := envelope.EncodeSSZ(nil)
+				require.NoError(t, err)
+
+				var envelopeRequests atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.URL.Path == "/eth/v2/beacon/blocks/12":
+						w.Header().Set("Eth-Consensus-Version", "gloas")
+						_, _ = w.Write(successorEncoded)
+					case strings.HasSuffix(r.URL.Path, common.Hash(targetRoot).Hex()):
+						envelopeRequests.Add(1)
+						if !full {
+							http.NotFound(w, r)
+							return
+						}
+						w.Header().Set("Eth-Consensus-Version", "gloas")
+						_, _ = w.Write(envelopeEncoded)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				t.Cleanup(server.Close)
+
+				anchorState := state.New(cfg)
+				anchorState.SetVersion(clparams.GloasVersion)
+				downloader := &BackwardBeaconDownloader{
+					expectedRoot:    targetRoot,
+					httpFallbackURL: server.URL,
+					beaconCfg:       cfg,
+					validateGloasSuccessor: newGloasSuccessorValidator(anchorState, targetRoot, disabled, func(*state.CachingBeaconState, *cltypes.SignedBeaconBlock) error {
+						return nil
+					}),
+				}
+				downloader.SetCurrentSlotSampler(func() uint64 { return 13 })
+				downloader.httpPreferred.Store(true)
+				downloader.slotToDownload.Store(target.Block.Slot)
+				processed := 0
+				downloader.SetOnNewBlock(func(_ *cltypes.SignedBeaconBlock, got *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
+					processed++
+					require.Equal(t, full, got != nil)
+					return true, nil
+				})
+
+				err = downloader.processResponses(t.Context(), []*cltypes.SignedBeaconBlock{target})
+
+				if disabled {
+					require.NoError(t, err)
+					require.Equal(t, 1, processed)
+					expectedEnvelopeRequests := int32(0)
+					if full {
+						expectedEnvelopeRequests = 1
+					}
+					require.Equal(t, expectedEnvelopeRequests, envelopeRequests.Load())
+					return
+				}
+				require.ErrorIs(t, err, errInvalidCanonicalGloasSuccessor)
+				require.ErrorIs(t, err, forkchoice.ErrAttesterSlashingOversized)
+				require.Zero(t, processed)
+				require.Zero(t, envelopeRequests.Load())
+			})
+		}
+	}
 }
 
 func TestValidateBackfilledGloasEnvelopeSignature(t *testing.T) {

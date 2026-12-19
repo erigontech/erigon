@@ -392,6 +392,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		logger.Error("Could not create forkchoice", "err", err)
 		return err
 	}
+	if config.DisableAttesterSlashingLimit {
+		forkChoice.DisableAttesterSlashingLimit()
+	}
 	go forkChoice.RunNextEpochPrecompute(ctx)
 	bls.SetEnabledCaching(true)
 
