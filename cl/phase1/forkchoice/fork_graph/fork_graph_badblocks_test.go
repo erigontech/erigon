@@ -98,6 +98,9 @@ func TestForkGraphPrunesInvalidBlockBadBlocks(t *testing.T) {
 	_, status, _ = graph.AddChainSegment(blockC, true)
 	require.Equal(t, InvalidBlock, status)
 	require.Equal(t, 1, countSyncMap(&disk.badBlocks))
+	rootC, err := blockC.Block.HashSSZ()
+	require.NoError(t, err)
+	require.False(t, graph.IsPayloadProcessed(rootC), "a failed state transition is not a verdict on the payload")
 
 	require.NoError(t, graph.Prune(blockC.Block.Slot))
 	require.Equal(t, 1, countSyncMap(&disk.badBlocks),
@@ -179,4 +182,24 @@ func TestForkGraphDoesNotMarkRootInvalidForBadProposerSignature(t *testing.T) {
 	_, status, err = graph.AddChainSegment(blockB, true)
 	require.NoError(t, err)
 	require.Equal(t, Success, status)
+}
+
+func TestForkGraphIsPayloadProcessed(t *testing.T) {
+	anchorState := state.New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, utils.DecodeSSZSnappy(anchorState, anchor, int(clparams.Phase0Version)))
+	graph, err := NewForkGraphDisk(anchorState, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	require.NoError(t, err)
+
+	unknown, invalidated, verified, notVerified := common.Hash{1}, common.Hash{2}, common.Hash{3}, common.Hash{4}
+	graph.MarkHeaderAsInvalid(invalidated)
+	graph.MarkPayloadAccepted(verified, true)
+	graph.MarkPayloadAccepted(notVerified, false)
+
+	require.False(t, graph.IsPayloadProcessed(unknown))
+	require.True(t, graph.IsPayloadProcessed(invalidated))
+	require.True(t, graph.IsPayloadProcessed(verified))
+	require.False(t, graph.IsPayloadProcessed(notVerified))
+
+	require.NoError(t, graph.Prune(anchorState.Slot()+clparams.MainnetBeaconConfig.SlotsPerEpoch))
+	require.True(t, graph.IsPayloadProcessed(invalidated))
 }

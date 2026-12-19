@@ -105,6 +105,7 @@ type ForkChoiceStorageReader interface {
 	HasEnvelope(blockRoot common.Hash) bool
 	IsEnvelopeRejected(blockRoot common.Hash) bool
 	IsBlockInvalid(blockRoot common.Hash) bool
+	IsPayloadProcessed(blockRoot common.Hash) bool
 	// [New in Gloas:EIP7732] HasPendingExecutionPayloadEnvelope reports an envelope that is
 	// waiting for its block or its data columns.
 	HasPendingExecutionPayloadEnvelope(blockRoot common.Hash) bool

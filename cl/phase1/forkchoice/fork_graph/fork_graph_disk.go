@@ -657,6 +657,16 @@ func (f *forkGraphDisk) IsBlockInvalid(blockRoot common.Hash) bool {
 	return invalid
 }
 
+// IsPayloadProcessed reports an EL verdict on the payload: VALID, or INVALIDATED
+// (a bad block with an unknown slot is only ever stored for an invalidated payload).
+func (f *forkGraphDisk) IsPayloadProcessed(blockRoot common.Hash) bool {
+	if slot, bad := f.badBlocks.Load(blockRoot); bad && slot.(uint64) == slotUnknown {
+		return true
+	}
+	verified, _ := f.PayloadAccepted(blockRoot)
+	return verified
+}
+
 func (f *forkGraphDisk) MarkPayloadUnavailable(blockRoot common.Hash) {
 	f.unavailablePayloads.Store(blockRoot, struct{}{})
 }
