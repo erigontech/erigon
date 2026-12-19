@@ -83,8 +83,8 @@ func TestPoolAttesterSlashingPublication(t *testing.T) {
 		tampered     bool
 	}{
 		{name: "validated", status: http.StatusOK, publishCalls: 1},
-		{name: "ignored", err: forkchoice.ErrIgnore, status: http.StatusOK},
-		{name: "wrapped ignore", err: fmt.Errorf("already seen: %w", forkchoice.ErrIgnore), status: http.StatusOK},
+		{name: "ignored", err: forkchoice.ErrIgnore, status: http.StatusOK, publishCalls: 1},
+		{name: "wrapped ignore", err: fmt.Errorf("already seen: %w", forkchoice.ErrIgnore), status: http.StatusOK, publishCalls: 1},
 		{name: "invalid", err: errors.New("invalid attester slashing"), status: http.StatusBadRequest},
 		{name: "pooled ignore", err: forkchoice.ErrIgnore, status: http.StatusOK, publishCalls: 1, pooled: true},
 		{name: "pooled wrapped ignore", err: fmt.Errorf("already seen: %w", forkchoice.ErrIgnore), status: http.StatusOK, publishCalls: 1, pooled: true},
@@ -390,7 +390,8 @@ func TestPoolAttesterSlashingValidatesKnownSlashings(t *testing.T) {
 			request: func(t *testing.T, s *state.CachingBeaconState, key *bls.PrivateKey, pooled *cltypes.AttesterSlashing) *cltypes.AttesterSlashing {
 				return newSlashing(t, s, key, common.Hash{3}, common.Hash{4})
 			},
-			status: http.StatusOK,
+			status:  http.StatusOK,
+			publish: true,
 		},
 		{
 			name: "seen indices with invalid signature",
@@ -464,10 +465,13 @@ func TestPoolAttesterSlashingValidatesKnownSlashings(t *testing.T) {
 				require.NoError(t, anchor.SetValidatorSlashed(0, true))
 				require.NoError(t, synced.OnHeadState(anchor))
 			}
-			require.Equal(t, tc.status, submit(tc.request(t, anchor, key, pooled)))
+			req := tc.request(t, anchor, key, pooled)
+			require.Equal(t, tc.status, submit(req))
 			require.Len(t, opPool.AttesterSlashingsPool.Raw(), 1)
 			if tc.publish {
-				require.Equal(t, [][]byte{pooledSSZ}, published)
+				reqSSZ, err := req.EncodeSSZ(nil)
+				require.NoError(t, err)
+				require.Equal(t, [][]byte{reqSSZ}, published)
 			} else {
 				require.Empty(t, published)
 			}
@@ -1189,7 +1193,7 @@ func TestPoolProposerSlashingRejectsNullHeadersDuringDecode(t *testing.T) {
 	}
 }
 
-func TestPoolProposerSlashingDoesNotPublishIgnored(t *testing.T) {
+func TestPoolProposerSlashingPublishesIgnoredWithoutPooledCopy(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	service := services_mock.NewMockProposerSlashingService(ctrl)
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
@@ -1199,8 +1203,10 @@ func TestPoolProposerSlashingDoesNotPublishIgnored(t *testing.T) {
 	}
 	requestBody, err := json.Marshal(proposerSlashing)
 	require.NoError(t, err)
+	encoded, err := proposerSlashing.EncodeSSZ(nil)
+	require.NoError(t, err)
 	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(services.ErrIgnore).Times(1)
-	gossipManager.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	gossipManager.EXPECT().Publish(gomock.Any(), clgossip.TopicNameProposerSlashing, encoded).Return(nil).Times(1)
 	opPool := pool.NewOperationsPool(&clparams.MainnetBeaconConfig)
 	otherProposer := &cltypes.ProposerSlashing{
 		Header1: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{ProposerIndex: 1}},
@@ -1278,6 +1284,26 @@ func TestPoolProposerSlashingRetryOfSameProposerRepublishesPooled(t *testing.T) 
 		require.Equal(t, tc.want, recorder.Code, recorder.Body.String())
 	}
 	require.Equal(t, [][]byte{pooledSSZ, pooledSSZ, pooledSSZ, pooledSSZ}, published)
+
+	published = published[:1]
+	opPool.ProposerSlashingsPool.DeleteIfExist(pool.ComputeKeyForProposerSlashing(pooled))
+	unstored := &cltypes.ProposerSlashing{Header1: h1, Header2: h3}
+	unstoredSSZ, err := unstored.EncodeSSZ(nil)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		slashing *cltypes.ProposerSlashing
+		want     int
+	}{
+		{slashing: unstored, want: http.StatusOK},
+		{slashing: &cltypes.ProposerSlashing{Header1: h1, Header2: &cltypes.SignedBeaconBlockHeader{Header: h3.Header, Signature: h2.Signature}}, want: http.StatusBadRequest},
+	} {
+		body, err := json.Marshal(tc.slashing)
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		handler.PostEthV1BeaconPoolProposerSlashings(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/proposer_slashings", bytes.NewReader(body)))
+		require.Equal(t, tc.want, recorder.Code, recorder.Body.String())
+	}
+	require.Equal(t, [][]byte{pooledSSZ, unstoredSSZ}, published, "only the validated slashing is published")
 }
 
 func TestPoolOperationsReportUnavailableWithoutState(t *testing.T) {

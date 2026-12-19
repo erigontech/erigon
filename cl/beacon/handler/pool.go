@@ -486,12 +486,10 @@ func (a *ApiHandler) readAttesterSlashing(w http.ResponseWriter, r *http.Request
 
 func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Request, req *cltypes.AttesterSlashing) {
 	if err := a.forkchoiceStore.OnAttesterSlashing(req, false, true); errors.Is(err, forkchoice.ErrIgnore) {
-		pooled, ok := a.operationsPool.AttesterSlashingsPool.Get(pool.ComputeKeyForAttesterSlashing(req))
-		if !ok {
-			w.WriteHeader(http.StatusOK)
-			return
+		// An API submission is validated before it is ignored, so without a pooled copy the request itself is broadcast.
+		if pooled, ok := a.operationsPool.AttesterSlashingsPool.Get(pool.ComputeKeyForAttesterSlashing(req)); ok {
+			req = pooled
 		}
-		req = pooled
 	} else if err != nil {
 		poolSubmissionError(err).WriteTo(w)
 		return
@@ -522,14 +520,11 @@ func (a *ApiHandler) PostEthV1BeaconPoolProposerSlashings(w http.ResponseWriter,
 	err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, req)
 	if errors.Is(err, services.ErrIgnore) {
 		pooled := a.operationsPool.ProposerSlashingsPool.Raw()
-		i := slices.IndexFunc(pooled, func(s *cltypes.ProposerSlashing) bool {
+		if i := slices.IndexFunc(pooled, func(s *cltypes.ProposerSlashing) bool {
 			return s.Header1.Header.ProposerIndex == req.Header1.Header.ProposerIndex
-		})
-		if i < 0 {
-			w.WriteHeader(http.StatusOK)
-			return
+		}); i >= 0 {
+			req = pooled[i]
 		}
-		req = pooled[i]
 	} else if err != nil {
 		poolSubmissionError(err).WriteTo(w)
 		return
