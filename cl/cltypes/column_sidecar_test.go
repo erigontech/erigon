@@ -17,6 +17,7 @@
 package cltypes_test
 
 import (
+	"math"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -173,4 +174,21 @@ func TestDataColumnSidecarHashSSZ(t *testing.T) {
 
 	// Different versions should produce different hashes
 	assert.NotEqual(t, fuluHash, gloasHash)
+}
+
+func TestGloasColumnSidecarsJSONDecodeWithUint64MaxLimit(t *testing.T) {
+	cfg := clparams.GetBeaconConfig()
+	orig := cfg.MaxBlobCommittmentsPerBlock
+	cfg.MaxBlobCommittmentsPerBlock = math.MaxUint64
+	t.Cleanup(func() { cfg.MaxBlobCommittmentsPerBlock = orig })
+
+	require.NotPanics(t, func() {
+		sidecar := cltypes.NewDataColumnSidecarWithVersion(clparams.GloasVersion)
+		require.NoError(t, sidecar.Column.UnmarshalJSON([]byte(`[]`)))
+		require.NoError(t, sidecar.KzgProofs.UnmarshalJSON([]byte(`[]`)))
+
+		partial := cltypes.NewPartialDataColumnSidecar(clparams.GloasVersion)
+		require.NoError(t, partial.PartialColumn.UnmarshalJSON([]byte(`[]`)))
+		require.NoError(t, partial.KzgProofs.UnmarshalJSON([]byte(`[]`)))
+	})
 }

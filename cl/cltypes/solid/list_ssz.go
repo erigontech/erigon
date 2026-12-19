@@ -92,11 +92,11 @@ func NewStaticListSSZ[T EncodableHashableSSZ](limit int, bytesPerElement int) *L
 }
 
 func NewDynamicProgressiveListSSZ[T EncodableHashableSSZ](limit int) *ListSSZ[T] {
-	return &ListSSZ[T]{list: make([]T, 0), limit: progressiveDecodeLimit(limit), configured: true, progressive: true}
+	return &ListSSZ[T]{list: make([]T, 0), limit: limit, configured: true, progressive: true}
 }
 
 func NewStaticProgressiveListSSZ[T EncodableHashableSSZ](limit int, bytesPerElement int) *ListSSZ[T] {
-	return &ListSSZ[T]{list: make([]T, 0), limit: progressiveDecodeLimit(limit), configured: true, static: true, bytesPerElement: bytesPerElement, progressive: true}
+	return &ListSSZ[T]{list: make([]T, 0), limit: limit, configured: true, static: true, bytesPerElement: bytesPerElement, progressive: true}
 }
 
 // NewStaticProgressiveListSSZWithDecodeLimit creates a progressive list with an explicit resource guard.
@@ -109,28 +109,13 @@ func (l *ListSSZ[T]) EnsureStaticProgressive(limit int, bytesPerElement int) {
 	if l.progressive && l.static && l.bytesPerElement == bytesPerElement {
 		return
 	}
-	if l.static && l.limit > 0 && l.bytesPerElement == bytesPerElement {
-		l.limit = progressiveDecodeLimit(l.limit)
-	} else {
-		l.limit = progressiveDecodeLimit(limit)
+	if !l.static || l.limit <= 0 || l.bytesPerElement != bytesPerElement {
+		l.limit = limit
 		l.static = true
 		l.bytesPerElement = bytesPerElement
 	}
 	l.progressive = true
 	l.invalidateRoots()
-}
-
-// Progressive lists are semantically unbounded, so decode limits are resource guards rather than protocol maxima.
-func progressiveDecodeLimit(semanticLimit int) int {
-	const minimum = 16
-	if semanticLimit <= minimum/2 {
-		return minimum
-	}
-	maxInt := int(^uint(0) >> 1)
-	if semanticLimit > maxInt/2 {
-		return maxInt
-	}
-	return semanticLimit * 2
 }
 
 func (l ListSSZ[T]) MarshalJSON() ([]byte, error) {
@@ -395,6 +380,12 @@ func (l *ListSSZ[T]) Len() int {
 	return len(l.list)
 }
 
+// Cap returns the configured limit. A progressive list is not bounded by it when hashed or grown, so Len can exceed it,
+// but ElementProof sizes its leaves by it and panics on a longer list.
+func (l *ListSSZ[T]) Cap() int {
+	return l.limit
+}
+
 // ValidateBounds checks that the list does not exceed the configured limit.
 func (l *ListSSZ[T]) ValidateBounds(limit int) error {
 	if len(l.list) > limit {
@@ -498,7 +489,7 @@ func (l *ListSSZ[T]) ElementProof(i int) [][32]byte {
 		}
 		leaves[i] = root[:]
 	}
-	d := GetDepth(uint64(l.limit))
+	d := merkle_tree.GetDepth(uint64(l.limit))
 	branch, err := merkle_tree.MerkleProof(int(d), i, leaves...)
 	if err != nil {
 		panic(err)
@@ -509,6 +500,14 @@ func (l *ListSSZ[T]) ElementProof(i int) [][32]byte {
 func (l *ListSSZ[T]) ShallowCopy() *ListSSZ[T] {
 	cpy := new(ListSSZ[T])
 	l.ShallowCopyTo(cpy)
+	return cpy
+}
+
+// CopyWithoutRoots returns a list with the same elements and no cached roots. Unlike ShallowCopy it does not mark the
+// element roots of l as shared, so the next change of l does not clone them.
+func (l *ListSSZ[T]) CopyWithoutRoots() *ListSSZ[T] {
+	cpy := l.Clone().(*ListSSZ[T])
+	cpy.list = slices.Clone(l.list)
 	return cpy
 }
 

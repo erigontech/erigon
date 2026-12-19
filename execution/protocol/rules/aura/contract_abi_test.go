@@ -18,13 +18,20 @@ package aura
 
 import (
 	"errors"
+	"fmt"
+	"math/big"
 	"testing"
 	"time"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/rlp"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -81,4 +88,58 @@ func TestIsServiceTransactionSyscallDoesNotHoldCertifierLock(t *testing.T) {
 		return certified, nil
 	}
 	assert.True(t, c.IsServiceTransaction(accounts.InternAddress(common.Address{1}), outer))
+}
+
+// A failing call to the block reward, block gas limit or validator set contract returns an error rather than panic.
+func TestSystemContractCallErrors(t *testing.T) {
+	contract := common.Address{0xaa}
+	reverted := errors.New("execution reverted")
+	header := &types.Header{Number: *uint256.NewInt(2)}
+	setProof, err := rlp.EncodeToBytes(&FirstValidatorSetProof{ContractAddress: contract, Header: header})
+	require.NoError(t, err)
+	validators := newValidatorSetFromJson(&chain.ValidatorSetJson{Multi: map[uint64]*chain.ValidatorSetJson{
+		0: {List: []common.Address{{1}}},
+		2: {SafeContract: &contract},
+	}}, nil)
+	calls := []struct {
+		name string
+		call func(rules.SystemCall) error
+	}{
+		{"block reward", func(syscall rules.SystemCall) error {
+			c := &AuRa{cfg: AuthorityRoundParams{BlockRewardContractTransitions: BlockRewardContractList{{blockNum: 1, address: contract}}}}
+			_, err := c.CalculateRewards(nil, header, nil, syscall)
+			return err
+		}},
+		{"block gas limit", func(syscall rules.SystemCall) error {
+			c := &AuRa{cfg: AuthorityRoundParams{BlockGasLimitContractTransitions: map[uint64]common.Address{0: contract}}}
+			_, err := c.GetBlockGasLimitFromContract(nil, syscall)
+			return err
+		}},
+		{"validator set", func(syscall rules.SystemCall) error {
+			_, _, err := validators.epochSet(false, 2, setProof, syscall)
+			return err
+		}},
+	}
+	for _, c := range calls {
+		t.Run(c.name+"/call fails", func(t *testing.T) {
+			err := c.call(func(accounts.Address, []byte) ([]byte, error) { return nil, reverted })
+			require.ErrorIs(t, err, reverted)
+		})
+		t.Run(c.name+"/output does not decode", func(t *testing.T) {
+			err := c.call(func(accounts.Address, []byte) ([]byte, error) { return []byte{1}, nil })
+			require.ErrorContains(t, err, "contract: abi: ")
+		})
+	}
+	for _, n := range [][2]int{{1, 2}, {2, 1}} {
+		t.Run(fmt.Sprintf("block reward/%d beneficiaries and %d rewards", n[0], n[1]), func(t *testing.T) {
+			rewards := make([]*big.Int, n[1])
+			for i := range rewards {
+				rewards[i] = big.NewInt(1)
+			}
+			out, err := blockRewardAbi().Methods["reward"].Outputs.Pack(make([]common.Address, n[0]), rewards)
+			require.NoError(t, err)
+			err = calls[0].call(func(accounts.Address, []byte) ([]byte, error) { return out, nil })
+			require.ErrorContains(t, err, fmt.Sprintf("block reward contract: %d beneficiaries but %d rewards", n[0], n[1]))
+		})
+	}
 }

@@ -160,7 +160,7 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, headRoot))
 			intersection, err := attesterSlashingIntersection(slashing)
 			require.NoError(t, err)
-			inputs, done, err := store.prepareAttesterSlashing(slashing, intersection, false, false)
+			inputs, done, err := store.prepareAttesterSlashing(slashing, intersection, false, false, false)
 			require.NoError(t, err)
 			require.False(t, done)
 			require.NotNil(t, inputs)
@@ -168,7 +168,7 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 
 			tc.change(t, s)
 			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, headRoot))
-			require.EqualError(t, store.finishAttesterSlashing(slashing, intersection, inputs, false), tc.want)
+			require.EqualError(t, store.finishAttesterSlashing(slashing, intersection, inputs, false, false), tc.want)
 			require.False(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 		})
 	}
@@ -180,7 +180,7 @@ func TestAttesterSlashingSkipsReverifyOnUnchangedInputs(t *testing.T) {
 	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, headRoot))
 	intersection, err := attesterSlashingIntersection(slashing)
 	require.NoError(t, err)
-	inputs, done, err := store.prepareAttesterSlashing(slashing, intersection, false, false)
+	inputs, done, err := store.prepareAttesterSlashing(slashing, intersection, false, false, false)
 	require.NoError(t, err)
 	require.False(t, done)
 	require.NoError(t, inputs.verify(slashing))
@@ -189,7 +189,7 @@ func TestAttesterSlashingSkipsReverifyOnUnchangedInputs(t *testing.T) {
 	// only a repeated BLS pass would see the corrupted signature.
 	slashing.Attestation_1.Signature = slashing.Attestation_2.Signature
 	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, headRoot))
-	require.NoError(t, store.finishAttesterSlashing(slashing, intersection, inputs, false))
+	require.NoError(t, store.finishAttesterSlashing(slashing, intersection, inputs, false, false))
 	require.True(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 }
 
@@ -274,4 +274,129 @@ func TestAttesterSlashingTestPathTakesWriteLock(t *testing.T) {
 	require.LessOrEqual(t, accepted, 1, "at most one call may process the slashing")
 	require.True(t, store.isUnequivocating(1))
 	require.Len(t, store.operationsPool.AttesterSlashingsPool.Raw(), 1)
+}
+
+func TestRejectedAttesterSlashingDoesNotSuppressValidOne(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		validateKnown bool
+	}{
+		{"gossip", false},
+		{"api", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, s, slashing := signedAttesterSlashingFixture(t)
+			setSlashed := func(slashed bool) {
+				require.NoError(t, s.SetValidatorSlashed(1, slashed))
+				require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+			}
+
+			setSlashed(true)
+			for range 2 {
+				require.EqualError(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown), "no slashable validators in intersection")
+			}
+			require.True(t, store.isUnequivocating(1))
+
+			setSlashed(false)
+			require.NoError(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown))
+			require.True(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+			require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown), ErrIgnore)
+		})
+	}
+}
+
+func TestRepeatedRejectedAttesterSlashingKeepsCachedHead(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	require.NoError(t, s.SetValidatorSlashed(1, true))
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+
+	require.Error(t, store.OnAttesterSlashing(slashing, false, false))
+	store.headHash = common.Hash{2}
+	require.Error(t, store.OnAttesterSlashing(slashing, false, false))
+	require.Equal(t, common.Hash{2}, store.headHash)
+}
+
+func TestBlockAttesterSlashingIsSeenWhenHeadAlreadySlashed(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	require.NoError(t, s.SetValidatorSlashed(1, true))
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+
+	events := make(chan *beaconevents.EventStream, 1)
+	defer store.emitters.Operation().Subscribe(events).Unsubscribe()
+
+	require.NoError(t, store.OnBlockAttesterSlashing(slashing))
+	require.True(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+	require.Empty(t, events)
+	require.True(t, store.isUnequivocating(1))
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
+
+	require.NoError(t, s.SetValidatorSlashed(1, false))
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{2}))
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, true), ErrIgnore)
+}
+
+func TestBlockAttesterSlashingOnSlashableHead(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+	events := make(chan *beaconevents.EventStream, 1)
+	defer store.emitters.Operation().Subscribe(events).Unsubscribe()
+
+	require.NoError(t, store.OnBlockAttesterSlashing(slashing))
+	require.True(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+	require.Equal(t, beaconevents.OpAttesterSlashing, (<-events).Event)
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
+}
+
+func TestGossipAttesterSlashingRightAfterBlockCopyIsIgnored(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	require.NoError(t, s.SetValidatorSlashed(1, true))
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+
+	// The block call drains queued work once it has released its locks, so the gossip copy runs right after the
+	// block copy is processed.
+	var gossipErr error
+	store.queueEmit(func() { gossipErr = store.OnAttesterSlashing(slashing, false, false) })
+	require.NoError(t, store.OnBlockAttesterSlashing(slashing))
+	require.ErrorIs(t, gossipErr, ErrIgnore)
+}
+
+func TestMarkAttesterSlashingIndicesSeenGrowsSet(t *testing.T) {
+	store := &ForkChoiceStore{}
+	store.markAttesterSlashingIndicesSeen([]uint64{1, 1000})
+	require.True(t, store.allAttesterSlashingIndicesSeen([]uint64{1, 1000}))
+	require.False(t, store.allAttesterSlashingIndicesSeen([]uint64{999}))
+}
+
+func TestBlockAttesterSlashingIsSeenWhileSyncing(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	require.NoError(t, s.SetValidatorSlashed(1, true))
+	require.True(t, store.syncedDataManager.Syncing())
+
+	require.NoError(t, store.OnBlockAttesterSlashing(slashing))
+	require.True(t, store.isUnequivocating(1))
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
+}
+
+func TestBlockAndGossipAttesterSlashingConcurrently(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	require.NoError(t, s.SetValidatorSlashed(1, true))
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+
+	gossip := make(chan error, 1)
+	go func() { gossip <- store.OnAttesterSlashing(slashing, false, false) }()
+	require.NoError(t, store.OnBlockAttesterSlashing(slashing))
+	if err := <-gossip; !errors.Is(err, ErrIgnore) {
+		require.EqualError(t, err, "no slashable validators in intersection")
+	}
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
+}
+
+func TestInvalidBlockAttesterSlashingIsNotSeen(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	slashing.Attestation_1.Data.BeaconBlockRoot = common.Hash{3}
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+
+	for range 2 {
+		require.EqualError(t, store.OnBlockAttesterSlashing(slashing), "invalid aggregate signature")
+	}
 }

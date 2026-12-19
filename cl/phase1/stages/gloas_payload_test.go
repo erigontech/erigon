@@ -1013,15 +1013,19 @@ func TestWaitForSelectedHeadEnvelopeDoesNotRequestUnclaimedHead(t *testing.T) {
 }
 
 func TestWaitForSelectedHeadEnvelopeBoundsEmptyPeerResponse(t *testing.T) {
-	store := &selectedHeadEnvelopeTestStore{envelopes: make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)}
-	requests := make(chan struct{}, 1)
-	waitForSelectedHeadEnvelope(context.Background(), store, func(requestCtx context.Context, _ [][32]byte) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
-		requests <- struct{}{}
-		<-requestCtx.Done()
-		return nil, requestCtx.Err()
-	}, common.HexToHash("0x1234"), 10*time.Millisecond, true, false, selectedHeadEnvelopeRequestHooks{})
+	synctest.Test(t, func(t *testing.T) {
+		store := &selectedHeadEnvelopeTestStore{envelopes: make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)}
+		requests := make(chan struct{}, 1)
+		start := time.Now()
+		waitForSelectedHeadEnvelope(context.Background(), store, func(requestCtx context.Context, _ [][32]byte) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
+			requests <- struct{}{}
+			<-requestCtx.Done()
+			return nil, requestCtx.Err()
+		}, common.HexToHash("0x1234"), 10*time.Millisecond, true, false, selectedHeadEnvelopeRequestHooks{})
 
-	require.Len(t, requests, 1)
+		require.Equal(t, 10*time.Millisecond, time.Since(start))
+		require.Len(t, requests, 1)
+	})
 }
 
 func TestWaitForSelectedHeadEnvelopeDoesNotJoinLateRequester(t *testing.T) {
