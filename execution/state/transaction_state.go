@@ -1699,7 +1699,7 @@ func (ts *TransactionState) SetState(addr accounts.Address, key accounts.Storage
 		ts.tracingHooks.OnStorageChange(addr, key, prev, value)
 	}
 	// A revert needs only the slot's value at the latest snapshot, so one entry per slot per snapshot is enough.
-	if vw, rewrite := ts.recordWriteStorage(addr, key, value, prev); rewrite && vw.journaled == ts.journal.slotEpoch {
+	if vw := ts.recordWriteStorage(addr, key, value, prev); vw.journaled == ts.journal.slotEpoch {
 		ts.journal.epoch++ // an unjournalled change still moves the frame slot cache stamp
 	} else {
 		ts.journal.storageChange(addr, key, prev, commited)
@@ -2799,14 +2799,14 @@ func storageValueStatus(prev, val uint256.Int) valueStatus {
 // first write it is that committed origin and is captured, so a later re-write (an
 // intra-tx oscillation) still classifies against the origin rather than the prior step.
 // It returns the slot's write and whether the tx had already written the slot.
-func (ts *TransactionState) recordWriteStorage(addr accounts.Address, key accounts.StorageKey, val uint256.Int, prev uint256.Int) (*VersionedWrite[uint256.Int], bool) {
+func (ts *TransactionState) recordWriteStorage(addr accounts.Address, key accounts.StorageKey, val uint256.Int, prev uint256.Int) *VersionedWrite[uint256.Int] {
 	ts.MarkAddressAccess(addr, true)
 	if vw, ok := ts.writes.GetStorage(addr, key); ok {
 		vw.Version = ts.Version()
 		vw.Val = val
 		vw.valStatus = storageValueStatus(vw.orig, val)
 		traceWrite(ts, vw)
-		return vw, true
+		return vw
 	}
 	vw := ts.writes.newVWStorage()
 	vw.WriteHeader = WriteHeader{Address: addr, Path: StoragePath, Key: key, Version: ts.Version(), valStatus: storageValueStatus(prev, val)}
@@ -2815,7 +2815,7 @@ func (ts *TransactionState) recordWriteStorage(addr accounts.Address, key accoun
 	vw.journaled = 0
 	ts.writes.SetStorage(addr, key, vw)
 	traceWrite(ts, vw)
-	return vw, false
+	return vw
 }
 
 func traceWrite[T any](ts *TransactionState, vw *VersionedWrite[T]) {
