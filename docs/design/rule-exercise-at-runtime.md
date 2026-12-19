@@ -38,13 +38,22 @@ one in `ruletrace`'s own test), and **an assertion** over the set observed.
 
 ## Design
 
-### 1. A call site sits where the decision is
+### 1. A call site sits at the caller, not at the claimed declaration
 
-`Exercise` goes at the declaration the traceability table already names for that
-rule, not at its callers. The table is then the index of where to instrument,
-and the correspondence is one to one: a claimed declaration without a call site
-is visible as such, and a call site for an unclaimed rule is a table row that
-should exist.
+Measured over the 183 recorded claims: **7 declarations take a `context.Context`,
+156 do not, and 20 are not functions at all.** The tracer is carried in a
+component's context, so instrumenting the claimed declaration would mean
+threading a ctx into 156 pure predicates — `VisibleSpans(items []Tagged) []Range`,
+`WithReaders(ns []string) []string` — making them impure so they can report.
+
+So `Exercise` wraps the **call** to the predicate, in the component code that
+already holds a ctx. The table says where a rule is *implemented*; the trace
+says where it is *exercised*, and those are different places by construction.
+
+The two readings compose rather than conflict: a rule implemented in a pure
+function that no ctx-bearing path ever calls is exactly what `trace.Uncalled`
+reports, so a rule with an implementation but no reachable call site is already
+a finding before any tracing runs.
 
 A rule whose declaration is a type or a constant has no decision to report;
 those are vocabulary, not rules, and are excluded in the same way
@@ -93,6 +102,14 @@ declarations, added incrementally rather than in one pass.
 3. The gap list published the way `-todo` publishes the claim backlog.
 4. Instrumentation widened by package, highest-claim-count first.
 5. The ratchet turned on once the observed set is stable across runs.
+
+## What the component switch accepts
+
+`--spec.trace` (process level) and `SPEC_TRACE_COMPONENTS` (env) take a
+comma-separated list of component names, packages, or `*`. An entry prefixed
+with `-` excludes what it names and **wins wherever it appears**, so
+`*,-caplin` and `-caplin,*` read the same: order is not a silent part of the
+configuration.
 
 ## Open questions
 

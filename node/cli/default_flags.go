@@ -303,6 +303,7 @@ var DefaultFlags = []cli.Flag{
 
 	&utils.ExperimentalParallelCommitmentFlag,
 	&utils.ExperimentalCommitmentV3Flag,
+	&utils.SpecTraceFlag,
 
 	&utils.MCPDisableFlag,
 	&utils.MCPAddrFlag,

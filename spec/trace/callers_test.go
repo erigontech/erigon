@@ -83,3 +83,50 @@ func use(a attester) bool { return a.Attests() }
 	require.NoError(t, err)
 	require.Empty(t, uncalled)
 }
+
+// An identifier that merely shares a name answers for nothing: a bare mention
+// counts only inside the declaring package, and elsewhere only when qualified
+// by an import of it.
+func TestUncalled_ASameNamedIdentifierElsewhereIsNotACaller(t *testing.T) {
+	t.Parallel()
+	root := fixture(t, map[string]string{
+		"pkg/code.go": `package pkg
+
+func Complete() {}
+`,
+		"other/other.go": `package other
+
+type thing struct{ Complete bool }
+
+func use() bool { var t thing; return t.Complete }
+`,
+	})
+
+	uncalled, err := Uncalled(root, []Claim{
+		{File: "pkg/code.go", Decl: "Complete", Rules: []string{"M.complete"}},
+	})
+	require.NoError(t, err)
+	require.Len(t, uncalled, 1, "a field in another package is not a call to pkg.Complete")
+}
+
+// A cross-package call names the package it comes from, under whatever alias
+// the importing file chose.
+func TestUncalled_AQualifiedCallUnderAnAliasIsACaller(t *testing.T) {
+	t.Parallel()
+	root := fixture(t, map[string]string{
+		"go.mod":      "module example.test\n\ngo 1.26\n",
+		"pkg/code.go": "package pkg\n\nfunc Wired() {}\n",
+		"other/other.go": `package other
+
+import fs "example.test/pkg"
+
+func use() { fs.Wired() }
+`,
+	})
+
+	uncalled, err := Uncalled(root, []Claim{
+		{File: "pkg/code.go", Decl: "Wired", Rules: []string{"M.wired"}},
+	})
+	require.NoError(t, err)
+	require.Empty(t, uncalled)
+}

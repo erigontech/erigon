@@ -1294,6 +1294,13 @@ var (
 		Value:  true,
 		Hidden: true,
 	}
+	SpecTraceFlag = cli.StringFlag{
+		Name: "spec.trace",
+		Usage: "Report the spec rules each named app component exercises: a component name, " +
+			"the package it lives in, or \"*\" for all, comma-separated. An entry prefixed " +
+			"with \"-\" excludes what it names and wins wherever it appears, so " +
+			"\"*,-caplin\" traces every component but caplin.",
+	}
 	ExperimentalCommitmentV3Flag = cli.BoolFlag{
 		Name:  "experimental.commitment-v3",
 		Usage: "Compute commitment on the v3 trie.",
@@ -2422,6 +2429,9 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	if ctx.IsSet(ExecSerialFlag.Name) && ctx.Bool(ExecSerialFlag.Name) {
 		dbg.SetExec3Workers(1)
 		cfg.ExecWorkerCount = 1
+	}
+	if spec := ctx.String(SpecTraceFlag.Name); spec != "" {
+		dbg.SpecTraceComponents = strings.Split(spec, ",")
 	}
 	// Disable io_uring experiments at startup when their reads cannot run.
 	if (dbg.FilesBlockingAsyncIO || dbg.FilesBlockingAsyncIOMultiPage) && runtime.GOOS == "linux" && !iouring.Available() {

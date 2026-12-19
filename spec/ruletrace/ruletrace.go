@@ -67,18 +67,36 @@ func forComponent(component string, enabled []string, provider trace.TracerProvi
 }
 
 // enabledFor reports whether any entry names the component, by its full name
-// or by the package it lives in. "*" names every component.
+// or by the package it lives in. "*" names every component, and an entry
+// prefixed with "-" excludes what it names.
+//
+// An exclusion wins wherever it appears, so "*,-storage" reads the same as
+// "-storage,*": order would otherwise be a silent part of the configuration.
 func enabledFor(enabled []string, component string) bool {
 	component = strings.ToLower(component)
 	pkg, _, _ := strings.Cut(component, ".")
-	for _, entry := range enabled {
-		switch entry = strings.ToLower(strings.TrimSpace(entry)); entry {
-		case "":
+	names := func(entry string) bool {
+		switch entry {
 		case "*", component, pkg:
 			return true
 		}
+		return false
 	}
-	return false
+
+	included := false
+	for _, entry := range enabled {
+		entry = strings.ToLower(strings.TrimSpace(entry))
+		if excluded, isExclusion := strings.CutPrefix(entry, "-"); isExclusion {
+			if names(strings.TrimSpace(excluded)) {
+				return false
+			}
+			continue
+		}
+		if entry != "" && names(entry) {
+			included = true
+		}
+	}
+	return included
 }
 
 // Component names the component this tracer reports for.

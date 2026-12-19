@@ -64,6 +64,13 @@ func TestEnabledForMatchesTheNameOrItsPackage(t *testing.T) {
 		{name: "another component is not matched", enabledFor: []string{"caplin"}, component: "storage.Provider", want: false},
 		{name: "a package is not matched by a prefix of itself", enabledFor: []string{"stor"}, component: "storage.Provider", want: false},
 		{name: "one entry of several", enabledFor: []string{"caplin", "storage"}, component: "storage.Provider", want: true},
+
+		{name: "an exclusion takes a component out of the wildcard", enabledFor: []string{"*", "-storage.Provider"}, component: "storage.Provider", want: false},
+		{name: "an exclusion by package takes its components out", enabledFor: []string{"*", "-storage"}, component: "storage.Provider", want: false},
+		{name: "an exclusion of another component leaves this one in", enabledFor: []string{"*", "-caplin"}, component: "storage.Provider", want: true},
+		{name: "an exclusion beats an inclusion whatever the order", enabledFor: []string{"-storage", "storage.Provider"}, component: "storage.Provider", want: false},
+		{name: "an exclusion alone includes nothing", enabledFor: []string{"-caplin"}, component: "storage.Provider", want: false},
+		{name: "a component may be kept while its package is excluded", enabledFor: []string{"-storage", "*"}, component: "caplin.Service", want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, enabledFor(tc.enabledFor, tc.component))
