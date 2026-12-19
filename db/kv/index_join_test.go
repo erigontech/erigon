@@ -218,10 +218,11 @@ func TestJoinIndexRangesEmptyLastClause(t *testing.T) {
 	for _, asc := range []order.By{order.Asc, order.Desc} {
 		m := testIndexes()
 		var inputs []stream.U64
+		var closes [3]int
 		open := func(name kv.InvertedIdx, k []byte, from, to int, dir order.By, limit int) (stream.U64, error) {
 			it, err := m.indexRange(name, k, from, to, dir, limit)
 			inputs = append(inputs, it)
-			return it, err
+			return closeTracker{it, &closes[len(inputs)-1]}, err
 		}
 		q := kv.IndexQuery{Clauses: [][]kv.IndexKey{
 			{{Idx: kv.LogAddrIdx, Key: addrA}},
@@ -234,5 +235,25 @@ func TestJoinIndexRangesEmptyLastClause(t *testing.T) {
 		require.True(t, inputs[0].HasNext())
 		require.True(t, inputs[1].HasNext())
 		joined.Close()
+		require.Equal(t, [3]int{1, 1, 1}, closes)
+	}
+}
+
+func TestJoinIndexRangesLeavesUnusedPagesUnread(t *testing.T) {
+	for _, first := range [][]uint64{nil, {1, 3}} {
+		pages := [][]uint64{first, {2, 4}, {5}}
+		var calls [3]int
+		open := func(_ kv.InvertedIdx, k []byte, _, _ int, _ order.By, _ int) (stream.U64, error) {
+			return stream.PaginateU64(func(string) ([]uint64, string, error) {
+				calls[k[0]]++
+				return pages[k[0]], "", nil
+			}), nil
+		}
+		q := kv.IndexQuery{Clauses: [][]kv.IndexKey{{{Key: []byte{0}}}, {{Key: []byte{1}}}, {{Key: []byte{2}}}}, Asc: order.Asc}
+		joined, err := kv.JoinIndexRanges(q, open)
+		require.NoError(t, err)
+		require.False(t, joined.HasNext())
+		joined.Close()
+		require.Zero(t, calls[2])
 	}
 }
