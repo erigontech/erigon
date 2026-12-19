@@ -302,6 +302,15 @@ func (v CommitmentDomainValidator) ValidateStep(ctx context.Context, files []*sn
 				return fmt.Errorf("commitment step [%d, %d): %w; pausing: %w",
 					fromStep, toStep, loadErr, validation.ErrPause)
 			}
+		case errors.Is(loadErr, integrity.ErrCommitmentDataAbsent):
+			// The lookup fell back below this step, so nothing
+			// supersedes it and its own data is unreadable. Skipping
+			// it would publish a step every reader stops at, and the
+			// hole hides the dependent domains' files for the same
+			// range as well. Pause: the data file is expected to
+			// arrive, and until it does this entry must not advance.
+			return fmt.Errorf("commitment step [%d, %d): %w; pausing: %w",
+				fromStep, toStep, loadErr, validation.ErrPause)
 		case errors.Is(loadErr, integrity.ErrCommitmentRangeMismatch):
 			// The aggregator has merged this commitment file into a
 			// wider file: GetLatestFromFiles for this txnum range now
@@ -323,7 +332,7 @@ func (v CommitmentDomainValidator) ValidateStep(ctx context.Context, files []*sn
 			// registers the (step, block) binding for this range.
 			if v.Logger != nil {
 				v.Logger.Debug("[storage] commitment file superseded by merge — obsolete step entry, skipping validation",
-					"file", files[0].Name, "step", fmt.Sprintf("[%d, %d)", fromStep, toStep))
+					"file", files[0].Name, "step", fmt.Sprintf("[%d, %d)", fromStep, toStep), "err", loadErr)
 			}
 			return nil
 		default:
