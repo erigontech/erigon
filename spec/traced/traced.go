@@ -1694,11 +1694,11 @@ var StateCheckForVisibility = Translation{
 //   - Availability.a_gap_is_named_by_the_absent_range, in spec/lean/Archival/Availability.lean
 //   - Availability.gapAfter, in spec/lean/Archival/Availability.lean
 //
-// Code hash 445059ff6f1c2153; a test runs it.
+// Code hash 6c823adb6ebecaeb; a test runs it.
 var StateGapReport = Translation{
 	File:     "db/state/dirty_files.go",
 	Decl:     "gapReport",
-	Hash:     "445059ff6f1c2153",
+	Hash:     "6c823adb6ebecaeb",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Availability_a_contiguous_listing_names_no_gap,

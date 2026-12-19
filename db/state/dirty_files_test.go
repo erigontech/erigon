@@ -760,3 +760,22 @@ func TestReplace_NamesASpanPublishedAcrossAHeldOne(t *testing.T) {
 		})
 	}
 }
+
+// Nothing refuses a file stranded above a hole, so the gap report used to call
+// it subsumed — asserting a wider file that need not exist. The distinction is
+// the whole diagnosis: subsumed is expected, stranded names the hole below.
+func TestGapRefusalFallback_StrandedIsNotSubsumed(t *testing.T) {
+	t.Parallel()
+	const step = uint64(1000)
+	df := newDirtyFiles()
+	wide := newFilesItem(0, 3*step)
+	narrow := newFilesItem(step, 2*step)
+	stranded := newFilesItem(4*step, 5*step)
+	for _, it := range []*FilesItem{wide, narrow, stranded} {
+		df.Set(it)
+	}
+
+	require.Equal(t, "subsumed by a wider file", gapRefusalFallback(narrow, df))
+	require.Equal(t, "stranded above the gap", gapRefusalFallback(stranded, df))
+	require.Equal(t, "stranded above the gap", gapRefusalFallback(wide, df))
+}

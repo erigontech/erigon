@@ -1302,7 +1302,7 @@ func gapReport(files *DirtyFiles, l statecfg.Accessors, checker func(startTxNum,
 		}
 		refusal := visibilityRefusal(item, l, checker)
 		if refusal == "" {
-			refusal = "subsumed by a wider file"
+			refusal = gapRefusalFallback(item, files)
 		}
 		refused = append(refused, fmt.Sprintf("%s: %s", itemName(item), refusal))
 		return true
@@ -1312,6 +1312,26 @@ func gapReport(files *DirtyFiles, l statecfg.Accessors, checker func(startTxNum,
 	}
 	return fmt.Sprintf("coverage stops at %d while files reach %d; %s",
 		from, filesEnd, strings.Join(refused, "; "))
+}
+
+// gapRefusalFallback says why a file nothing refuses is still not visible. A
+// cull removed it only if a wider file holds its range; otherwise it sits above
+// a hole, which names where to look rather than asserting a file that need not
+// exist.
+func gapRefusalFallback(item *FilesItem, files *DirtyFiles) string {
+	span := item.span()
+	subsumed := false
+	files.Scan(func(other *FilesItem) bool {
+		if other == item || !other.span().Contains(span) || other.span() == span {
+			return true
+		}
+		subsumed = true
+		return false
+	})
+	if subsumed {
+		return "subsumed by a wider file"
+	}
+	return "stranded above the gap"
 }
 
 // itemName is the file's name, or its range when the data file is not open to
