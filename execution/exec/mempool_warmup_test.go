@@ -910,3 +910,30 @@ func TestMempoolWarmupRetriesV3PathAtCap(t *testing.T) {
 	require.Equal(t, uint64(1), stats.branchPathsWalked, "the next round must walk the failed path, although the cap admits no new path")
 	require.Zero(t, paths.retry.Cardinality())
 }
+
+func TestWarmTxnsWalksV3SenderAndAccessListSlot(t *testing.T) {
+	db, _, legacy, accountNode, storageNode := newMempoolV3Contract(t)
+	to := *legacy.GetTo()
+	txn := &types.AccessListTx{
+		LegacyTx:   types.LegacyTx{CommonTx: types.CommonTx{To: &to}},
+		AccessList: types.AccessList{{Address: to, StorageKeys: []common.Hash{{}}}},
+	}
+	sender, _ := legacy.GetSender()
+	senders := &SendersRecovery{done: make(chan struct{}), senders: []accounts.Address{sender}, failedTx: -1}
+	close(senders.done)
+	reads := make(map[string]int)
+	var mu sync.Mutex
+	counted := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.CommitmentDomain, onRead: func(key []byte, _ kv.GetLatestOptions) {
+		mu.Lock()
+		defer mu.Unlock()
+		reads[string(key)]++
+	}}
+
+	tx, err := counted.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	require.NoError(t, NewBlockReadAheader().warmTxns(t.Context(), &singleTxRoDB{RoDB: db, tx: tx}, types.Transactions{txn}, senders, 1))
+	require.Positive(t, reads[string(accountNode)], "the sender's v3 branch must be read")
+	require.Positive(t, reads[string(storageNode)], "the access-list slot's v3 branch must be read")
+}

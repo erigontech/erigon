@@ -420,7 +420,7 @@ func TestWarmTxnsContinuesAfterReadError(t *testing.T) {
 		types.NewTransaction(0, common.Address{19: 1}, nil, 0, nil, nil),
 		types.NewTransaction(1, common.Address{19: 2}, nil, 0, nil, nil),
 	}
-	require.NoError(t, NewBlockReadAheader().warmTxns(ctx, readDB, txns, 1))
+	require.NoError(t, NewBlockReadAheader().warmTxns(ctx, readDB, txns, nil, 1))
 	require.Equal(t, 2, tx.accountReads)
 }
 
@@ -438,7 +438,7 @@ func TestWarmTxnsStopsWithinAccessListStorage(t *testing.T) {
 	}
 	txns := types.Transactions{&types.AccessListTx{AccessList: accessList}}
 
-	err = NewBlockReadAheader().warmTxns(ctx, &singleTxRoDB{tx: counted}, txns, 1)
+	err = NewBlockReadAheader().warmTxns(ctx, &singleTxRoDB{tx: counted}, txns, nil, 1)
 	require.Equal(t, 1, counted.reads, "cancellation must stop before the next storage read")
 	require.ErrorIs(t, err, context.Canceled)
 }
@@ -454,7 +454,7 @@ func TestWarmTxnsStopsWithinAccessListAccounts(t *testing.T) {
 	accessList := types.AccessList{{Address: common.Address{19: 1}}, {Address: common.Address{19: 2}}}
 	txns := types.Transactions{&types.AccessListTx{AccessList: accessList}}
 
-	err = NewBlockReadAheader().warmTxns(ctx, &singleTxRoDB{tx: counted}, txns, 1)
+	err = NewBlockReadAheader().warmTxns(ctx, &singleTxRoDB{tx: counted}, txns, nil, 1)
 	require.Equal(t, 1, counted.reads, "cancellation must stop before the next account read")
 	require.ErrorIs(t, err, context.Canceled)
 }

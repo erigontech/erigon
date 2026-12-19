@@ -484,7 +484,8 @@ func (bra *BlockReadAheader) warmBody(ctx context.Context, db kv.RoDB, header *t
 		}
 		return
 	}
-	if err := bra.warmTxns(ctx, db, body.Transactions, workers); err != nil && !errors.Is(err, context.Canceled) {
+	senders, _ := bra.recoveries.Peek(header.Hash())
+	if err := bra.warmTxns(ctx, db, body.Transactions, senders, workers); err != nil && !errors.Is(err, context.Canceled) {
 		log.Warn("[warmTxns] failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
 	}
 }
@@ -611,7 +612,7 @@ func (bra *BlockReadAheader) warmBALState(ctx context.Context, db kv.RoDB, bal t
 	return wg.Wait()
 }
 
-func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns types.Transactions, workers int) error {
+func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns types.Transactions, senders *SendersRecovery, workers int) error {
 	if len(txns) == 0 {
 		return nil
 	}
@@ -621,6 +622,7 @@ func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns type
 	}
 	// Pre-divide work: each worker gets a dedicated range of transactions
 	txnsPerWorker := (txnLen + workers - 1) / workers
+	v3 := execctx.PickTrieVariant() == commitment.VariantCommitmentV3
 	wg, workerCtx := errgroup.WithContext(ctx)
 	for w := 0; w < workers; w++ {
 		start := w * txnsPerWorker
@@ -640,6 +642,20 @@ func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns type
 				return errors.New("transaction warmup requires a temporal read transaction")
 			}
 			stateReader := state.NewReaderV3(readAheadGetter(ttx, bra.stateCache, true))
+			walked := make(map[string]struct{})
+			walkV3 := func(plainKey []byte) error {
+				if _, ok := walked[string(plainKey)]; !v3 || ok {
+					return nil
+				}
+				walked[string(plainKey)] = struct{}{}
+				if _, err := prefetchV3Path(workerCtx, ttx, plainKey); err != nil {
+					if ctxErr := workerCtx.Err(); ctxErr != nil {
+						return ctxErr
+					}
+					log.Warn("[warmTxns] v3 branch read failed", "worker", w, "key", plainKey, "err", err)
+				}
+				return nil
+			}
 			for txIdx := start; txIdx < end; txIdx++ {
 				select {
 				case <-workerCtx.Done():
@@ -649,6 +665,9 @@ func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns type
 				txn := txns[txIdx]
 				// Warm To account and its code if it has one
 				if toAddr := txn.GetTo(); toAddr != nil {
+					if err := walkV3(toAddr[:]); err != nil {
+						return err
+					}
 					to := accounts.InternAddress(*toAddr)
 					acct, err := stateReader.ReadAccountData(to)
 					if err != nil {
@@ -664,6 +683,9 @@ func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns type
 					if err := workerCtx.Err(); err != nil {
 						return err
 					}
+					if err := walkV3(entry.Address[:]); err != nil {
+						return err
+					}
 					addr := accounts.InternAddress(entry.Address)
 					acct, err := stateReader.ReadAccountData(addr)
 					if err != nil {
@@ -677,8 +699,21 @@ func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns type
 						if err := workerCtx.Err(); err != nil {
 							return err
 						}
+						if err := walkV3(append(entry.Address[:], slot[:]...)); err != nil {
+							return err
+						}
 						if _, _, err := stateReader.ReadAccountStorageByPlainKey(addr, slot); err != nil {
 							log.Warn("[warmTxns] access-list storage read failed", "worker", w, "tx", txIdx, "address", addr, "slot", slot, "err", err)
+						}
+					}
+				}
+			}
+			if v3 && senders != nil {
+				if from, err := senders.Wait(workerCtx); err == nil {
+					for _, sender := range from[start:end] {
+						addr := sender.Value()
+						if err := walkV3(addr[:]); err != nil {
+							return err
 						}
 					}
 				}

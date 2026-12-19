@@ -276,29 +276,10 @@ func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempool
 	if paths == nil {
 		return nil
 	}
-	var readErr error
-	read := func(key []byte) []byte {
-		if ctx.Err() != nil {
-			return nil
-		}
-		stats.branchReads++
-		data, _, err := tx.GetLatest(kv.CommitmentDomain, key, kv.GetLatestOptions{})
-		if err != nil {
-			readErr = err
-			return nil
-		}
-		return data
-	}
 	walk := func(plainKey string) error {
-		key := []byte(plainKey)
-		account := crypto.Keccak256Hash(key[:length.Addr])
-		var slotHash []byte
-		if len(key) > length.Addr {
-			slot := crypto.Keccak256Hash(key[length.Addr:])
-			slotHash = slot[:]
-		}
-		commitmentv3.PrefetchPath(read, account[:], slotHash)
-		if err := cmp.Or(readErr, ctx.Err()); err != nil {
+		reads, err := prefetchV3Path(ctx, tx, []byte(plainKey))
+		stats.branchReads += reads
+		if err != nil {
 			paths.retry.Add(plainKey)
 			return err
 		}
@@ -322,4 +303,27 @@ func walkMempoolV3Branches(ctx context.Context, tx kv.TemporalTx, stats *mempool
 		}
 	}
 	return nil
+}
+
+func prefetchV3Path(ctx context.Context, tx kv.TemporalTx, plainKey []byte) (reads uint64, err error) {
+	read := func(key []byte) []byte {
+		if ctx.Err() != nil {
+			return nil
+		}
+		reads++
+		data, _, readErr := tx.GetLatest(kv.CommitmentDomain, key, kv.GetLatestOptions{})
+		if readErr != nil {
+			err = readErr
+			return nil
+		}
+		return data
+	}
+	account := crypto.Keccak256Hash(plainKey[:length.Addr])
+	var slotHash []byte
+	if len(plainKey) > length.Addr {
+		slot := crypto.Keccak256Hash(plainKey[length.Addr:])
+		slotHash = slot[:]
+	}
+	commitmentv3.PrefetchPath(read, account[:], slotHash)
+	return reads, cmp.Or(err, ctx.Err())
 }
