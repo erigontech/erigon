@@ -31,18 +31,33 @@ import (
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/rpc"
 )
 
 // TestEngineListenerAppliesBatchLimit pins that --rpc.batch.limit also bounds batches on
 // the engine port.
 func TestEngineListenerAppliesBatchLimit(t *testing.T) {
+	call := `{"jsonrpc":"2.0","id":1,"method":"rpc_modules"}`
+	batch := "[" + strings.Repeat(call+",", 2) + call + "]"
+	require.Contains(t, engineCall(t, 2, batch), "batch limit 2 exceeded")
+}
+
+// TestEngineListenerTakesPayloadAboveRPCBodyLimit pins that the engine port accepts a body
+// larger than the user RPC limit: a newPayload with a large block access list is one.
+func TestEngineListenerTakesPayloadAboveRPCBodyLimit(t *testing.T) {
+	pad := strings.Repeat("0", rpc.MaxRequestContentLength)
+	got := engineCall(t, 0, `{"jsonrpc":"2.0","id":1,"method":"rpc_modules","params":[],"pad":"`+pad+`"}`)
+	require.Contains(t, got, `"result"`)
+}
+
+func engineCall(t *testing.T, batchLimit int, body string) string {
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	cfg := &httpcfg.HttpCfg{
 		AuthRpcListener:    ln,
 		AuthRpcVirtualHost: []string{"localhost"},
 		JWTSecretPath:      filepath.Join(t.TempDir(), "jwt.hex"),
-		BatchLimit:         2,
+		BatchLimit:         batchLimit,
 	}
 	server, engine, _, err := createEngineListener(cfg, nil, log.New())
 	require.NoError(t, err)
@@ -55,9 +70,7 @@ func TestEngineListenerAppliesBatchLimit(t *testing.T) {
 	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"iat": time.Now().Unix()}).SignedString(secret)
 	require.NoError(t, err)
 
-	call := `{"jsonrpc":"2.0","id":1,"method":"rpc_modules"}`
-	batch := "[" + strings.Repeat(call+",", 2) + call + "]"
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://localhost/", strings.NewReader(batch))
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://localhost/", strings.NewReader(body))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -72,5 +85,5 @@ func TestEngineListenerAppliesBatchLimit(t *testing.T) {
 	got, err := io.ReadAll(resp.Body)
 	require.NoError(t, resp.Body.Close())
 	require.NoError(t, err)
-	require.Contains(t, string(got), "batch limit 2 exceeded")
+	return string(got)
 }
