@@ -8,41 +8,71 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// versionMapWriteView is a read-only WriteSetView over a tx's versionMap slice.
-// The key-set (which cells the tx wrote) comes from keys. Incarnation, code hash,
-// code and self-destruct values are read from the versionMap floor at the tx's
-// txIndex, and fall back to keys when the map has no resolved value. Balance, nonce
-// and storage values come from keys: the cell at txIndex was flushed from the same
-// finalized key-set, and reading it back would take the address entry's mutex on
-// every publish. A net-zero storage write on a BAL block has no cell. Values read
-// from the map are yielded in a reused VersionedWrite, never as pointers into the
-// map, so a consumer cannot mutate the map through the view.
+// versionMapWriteView is a read-only WriteSetView over a tx's writes. The set of
+// cells the tx wrote comes from writeSet; the published value for each is resolved
+// from the versionMap floor at txIdx+1 — the in-order finalized value, authoritative
+// because a speculative writeSet entry can be stale — falling back to the writeSet
+// value only when the map has no resolved cell. Storage and createContract come
+// straight from the writeSet (a net-zero storage write on a BAL block has no cell).
+// The versionMap reads are lock-free: they descend the cellStore's immutable snapshot
+// and never take the address entry mutex, so even the hottest account (the coinbase)
+// does not contend with the workers. Values resolved from the map are yielded in a
+// reused VersionedWrite, never as pointers into it, so a consumer cannot mutate it.
 type versionMapWriteView struct {
-	keys  WriteSetView
-	vm    *VersionMap
-	txIdx int
+	writeSet WriteSetView
+	vm       *VersionMap
+	txIdx    int
 }
 
 // NewVersionMapWriteView wraps the tx's key-set + versionMap as a read-only
 // WriteSetView. Reads use floor at txIdx+1 so they
 // include the tx's OWN write at txIdx (the reader convention at txIdx would yield
 // the pre-tx state; this publication view wants the tx's produced values).
-func NewVersionMapWriteView(keys WriteSetView, vm *VersionMap, txIdx int) WriteSetView {
-	return &versionMapWriteView{keys: keys, vm: vm, txIdx: txIdx}
+func NewVersionMapWriteView(writeSet WriteSetView, vm *VersionMap, txIdx int) WriteSetView {
+	return &versionMapWriteView{writeSet: writeSet, vm: vm, txIdx: txIdx}
 }
 
+// Balance and nonce are resolved from the versionMap at publish, not taken from the
+// write-set: the write-set entry was produced during speculative execution and its
+// value can be stale, so the versionMap floor at txIdx+1 (the in-order finalized value)
+// is authoritative. The read is lock-free — it descends the cellStore's immutable
+// snapshot and never takes the address entry mutex — so resolving even the hottest
+// account (the coinbase, now a relative credit) does not contend with the workers.
 func (v *versionMapWriteView) Balances() iter.Seq2[accounts.Address, *VersionedWrite[uint256.Int]] {
-	return v.keys.Balances()
+	return func(yield func(accounts.Address, *VersionedWrite[uint256.Int]) bool) {
+		var vw VersionedWrite[uint256.Int]
+		for addr, kw := range v.writeSet.Balances() {
+			vw = VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: kw.Version, valStatus: kw.valStatus}, Val: kw.Val}
+			if val, res, ok := v.vm.ReadBalance(addr, v.txIdx+1); ok && res.Status() != MVReadResultNone {
+				vw.Val, vw.valStatus = val, res.ValStatus()
+			}
+			if !yield(addr, &vw) {
+				return
+			}
+		}
+	}
 }
 
 func (v *versionMapWriteView) Nonces() iter.Seq2[accounts.Address, *VersionedWrite[uint64]] {
-	return v.keys.Nonces()
+	return func(yield func(accounts.Address, *VersionedWrite[uint64]) bool) {
+		var vw VersionedWrite[uint64]
+		for addr, kw := range v.writeSet.Nonces() {
+			val, ok := versionedUpdateNonce(v.vm, addr, v.txIdx+1)
+			if !ok {
+				val = kw.Val
+			}
+			vw = VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: kw.Version}, Val: val}
+			if !yield(addr, &vw) {
+				return
+			}
+		}
+	}
 }
 
 func (v *versionMapWriteView) AccountValues() iter.Seq2[accounts.Address, *VersionedWrite[accountValues]] {
 	return func(yield func(accounts.Address, *VersionedWrite[accountValues]) bool) {
 		var vw VersionedWrite[accountValues]
-		for addr, kw := range v.keys.AccountValues() {
+		for addr, kw := range v.writeSet.AccountValues() {
 			val := kw.Val
 			if acc, res, ok := v.vm.ReadAccountValues(addr, v.txIdx+1); ok && res.resolved() {
 				if acc != nil {
@@ -60,7 +90,7 @@ func (v *versionMapWriteView) AccountValues() iter.Seq2[accounts.Address, *Versi
 func (v *versionMapWriteView) CodeHashes() iter.Seq2[accounts.Address, *VersionedWrite[accounts.CodeHash]] {
 	return func(yield func(accounts.Address, *VersionedWrite[accounts.CodeHash]) bool) {
 		var vw VersionedWrite[accounts.CodeHash]
-		for addr, kw := range v.keys.CodeHashes() {
+		for addr, kw := range v.writeSet.CodeHashes() {
 			val, ok := versionedUpdateCodeHash(v.vm, addr, v.txIdx+1)
 			if !ok {
 				val = kw.Val
@@ -76,7 +106,7 @@ func (v *versionMapWriteView) CodeHashes() iter.Seq2[accounts.Address, *Versione
 func (v *versionMapWriteView) CodeSizes() iter.Seq2[accounts.Address, *VersionedWrite[int]] {
 	return func(yield func(accounts.Address, *VersionedWrite[int]) bool) {
 		var vw VersionedWrite[int]
-		for addr, kw := range v.keys.CodeSizes() {
+		for addr, kw := range v.writeSet.CodeSizes() {
 			val := kw.Val
 			if sz, res, ok := v.vm.ReadCodeSize(addr, v.txIdx+1); ok && res.resolved() {
 				val = sz
@@ -92,7 +122,7 @@ func (v *versionMapWriteView) CodeSizes() iter.Seq2[accounts.Address, *Versioned
 func (v *versionMapWriteView) Codes() iter.Seq2[accounts.Address, *VersionedWrite[accounts.Code]] {
 	return func(yield func(accounts.Address, *VersionedWrite[accounts.Code]) bool) {
 		var vw VersionedWrite[accounts.Code]
-		for addr, kw := range v.keys.Codes() {
+		for addr, kw := range v.writeSet.Codes() {
 			code := kw.Val
 			if val, ok := versionedUpdateCode(v.vm, addr, v.txIdx+1); ok {
 				code = val
@@ -108,7 +138,7 @@ func (v *versionMapWriteView) Codes() iter.Seq2[accounts.Address, *VersionedWrit
 func (v *versionMapWriteView) SelfDestructs() iter.Seq2[accounts.Address, *VersionedWrite[bool]] {
 	return func(yield func(accounts.Address, *VersionedWrite[bool]) bool) {
 		var vw VersionedWrite[bool]
-		for addr, kw := range v.keys.SelfDestructs() {
+		for addr, kw := range v.writeSet.SelfDestructs() {
 			val := kw.Val
 			if sd, res, ok := v.vm.ReadSelfDestruct(addr, v.txIdx+1); ok && res.resolved() {
 				val = sd
@@ -122,19 +152,19 @@ func (v *versionMapWriteView) SelfDestructs() iter.Seq2[accounts.Address, *Versi
 }
 
 func (v *versionMapWriteView) CreateContracts() iter.Seq2[accounts.Address, *VersionedWrite[bool]] {
-	return v.keys.CreateContracts()
+	return v.writeSet.CreateContracts()
 }
 
 func (v *versionMapWriteView) IsEmpty() bool {
-	return v.keys.IsEmpty()
+	return v.writeSet.IsEmpty()
 }
 
 func (v *versionMapWriteView) Count() int {
-	return v.keys.Count()
+	return v.writeSet.Count()
 }
 
 func (v *versionMapWriteView) hasPath(path AccountPath) bool {
-	return v.keys.hasPath(path)
+	return v.writeSet.hasPath(path)
 }
 
 func (v *versionMapWriteView) Storages() iter.Seq2[accounts.Address, map[accounts.StorageKey]*VersionedWrite[uint256.Int]] {
@@ -144,7 +174,7 @@ func (v *versionMapWriteView) Storages() iter.Seq2[accounts.Address, map[account
 		// Allocating per address made this the hot path of storage-heavy blocks.
 		out := map[accounts.StorageKey]*VersionedWrite[uint256.Int]{}
 		var scratch []VersionedWrite[uint256.Int]
-		for addr, inner := range v.keys.Storages() {
+		for addr, inner := range v.writeSet.Storages() {
 			clear(out)
 			if cap(scratch) < len(inner) {
 				scratch = make([]VersionedWrite[uint256.Int], len(inner))
@@ -173,7 +203,7 @@ func (v *versionMapWriteView) StorageChanges() iter.Seq2[accounts.Address, map[a
 	return func(yield func(accounts.Address, map[accounts.StorageKey]*VersionedWrite[uint256.Int]) bool) {
 		out := map[accounts.StorageKey]*VersionedWrite[uint256.Int]{}
 		var scratch []VersionedWrite[uint256.Int]
-		for addr, inner := range v.keys.Storages() {
+		for addr, inner := range v.writeSet.Storages() {
 			clear(out)
 			// A creation earlier in the block clears storage without writing its slots, so a
 			// later tx's read can predate the clear and its origin is not the slot's prev value.
@@ -206,7 +236,7 @@ func (v *versionMapWriteView) StorageChanges() iter.Seq2[accounts.Address, map[a
 }
 
 func (v *versionMapWriteView) AccountChanges() iter.Seq[accounts.Address] {
-	return v.keys.AccountChanges()
+	return v.writeSet.AccountChanges()
 }
 
 var _ WriteSetView = (*versionMapWriteView)(nil)

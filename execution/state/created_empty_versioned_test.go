@@ -378,7 +378,7 @@ func TestCreatedEmptyRequiresNoOtherWrites(t *testing.T) {
 	newWrites := func() *WriteSet {
 		account := accounts.NewAccount()
 		writes := &WriteSet{}
-		writes.SetAccountValues(addr, &VersionedWrite[accountValues]{Val: avRecord(&account)})
+		writes.SetAccountValues(addr, &VersionedWrite[accountValues]{Val: avRecord(&account, BalanceAbsolute)})
 		return writes
 	}
 	tests := []struct {
