@@ -217,7 +217,7 @@ func (rl *peerRateLimiter) finishEnvelopeRebuild(bucket *tokenBucket, elapsed ti
 
 // allowRequest checks whether a request from peerID on the given protocol should be allowed.
 // cost is the number of tokens to consume (typically 1 for the initial admission check).
-// Returns true if the request is allowed, false if it should be rejected.
+// Returns true if the request is allowed. Otherwise it punishes the peer, unless noPunishment is set, and returns false.
 func (rl *peerRateLimiter) allowRequest(peerID string, protocol string, cost int) bool {
 	key := peerProtocolKey{peerID: peerID, protocol: protocol}
 
@@ -229,12 +229,36 @@ func (rl *peerRateLimiter) allowRequest(peerID string, protocol string, cost int
 		rl.punished.Delete(key)
 	}
 
-	return rl.consumeTokens(peerID, protocol, cost)
+	if rl.consumeTokens(peerID, protocol, cost) {
+		return true
+	}
+	if cfg := rl.protocolLimits[protocol]; !cfg.noPunishment {
+		rl.punish(key, cfg)
+	}
+	return false
+}
+
+func (rl *peerRateLimiter) punish(key peerProtocolKey, cfg protocolRateConfig) {
+	// Drain the bucket and suppress refill during punishment. Advance
+	// lastRefill so only tokens accumulated *after* the punishment
+	// expires are available. We leave a small grace window (enough for
+	// 1 token) so the peer's first admission check can succeed rather
+	// than triggering an infinite punishment loop.
+	if bucketI, ok := rl.buckets.Load(key); ok {
+		bucket := bucketI.(*tokenBucket)
+		grace := time.Duration(float64(time.Second) / cfg.refillRate)
+		bucket.mu.Lock()
+		bucket.tokens = 0
+		bucket.lastRefill = time.Now().Add(punishmentDuration - grace)
+		bucket.mu.Unlock()
+	}
+	rl.punished.Store(key, time.Now().Add(punishmentDuration))
 }
 
 // consumeTokens charges cost tokens for the given peer and protocol.
-// If there are too few tokens, it returns false and punishes the peer unless
-// noPunishment is set. Zero costs succeed and negative costs are rejected.
+// If there are too few tokens, it returns false and charges nothing. It does not punish the peer:
+// a batch can cost more than a recovering bucket holds, so punishing here would never let the peer recover.
+// Zero costs succeed and negative costs are rejected.
 func (rl *peerRateLimiter) consumeTokens(peerID string, protocol string, cost int) bool {
 	// Negative costs may be caused by overflow and must never bypass charging.
 	if cost <= 0 {
@@ -250,25 +274,7 @@ func (rl *peerRateLimiter) consumeTokens(peerID string, protocol string, cost in
 		bucketI, _ = rl.buckets.LoadOrStore(key, newTokenBucket(cfg.maxTokens, cfg.refillRate))
 	}
 	bucket := bucketI.(*tokenBucket)
-	if !bucket.tryConsume(cost) {
-		if cfg.noPunishment {
-			return false
-		}
-		// Drain the bucket and suppress refill during punishment. Advance
-		// lastRefill so only tokens accumulated *after* the punishment
-		// expires are available. We leave a small grace window (enough for
-		// 1 token) so the peer's first admission check can succeed rather
-		// than triggering an infinite punishment loop.
-		grace := time.Duration(float64(time.Second) / cfg.refillRate)
-		bucket.mu.Lock()
-		bucket.tokens = 0
-		bucket.lastRefill = time.Now().Add(punishmentDuration - grace)
-		bucket.mu.Unlock()
-
-		rl.punished.Store(key, time.Now().Add(punishmentDuration))
-		return false
-	}
-	return true
+	return bucket.tryConsume(cost)
 }
 
 // acquireConcurrency tries to increment the in-flight count for a peer.

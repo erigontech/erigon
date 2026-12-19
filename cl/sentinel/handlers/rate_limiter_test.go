@@ -18,6 +18,7 @@ package handlers
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/erigontech/erigon/cl/sentinel/communication"
@@ -233,12 +234,73 @@ func TestRateLimiter_PerItemCost(t *testing.T) {
 	require.True(t, rl.consumeTokens(peer, proto, 95)) // handler: 95 more (96 total)
 	// 128 - 96 = 32 tokens remaining.
 
+	key := peerProtocolKey{peerID: peer, protocol: proto}
+	setRateLimiterLastRefill(t, rl, key, time.Now().Add(time.Hour)) // no refill below
+
 	// Another request for 96 blocks should fail (only 32 tokens left).
 	require.True(t, rl.allowRequest(peer, proto, 1))    // admission: 1 token (31 left)
-	require.False(t, rl.consumeTokens(peer, proto, 95)) // 95 > 31, rejected + punished
+	require.False(t, rl.consumeTokens(peer, proto, 95)) // 95 > 31, rejected
 
-	// Peer is now punished — even a single-token request is rejected.
+	// The rejected batch costs only its admission token, so a smaller one still fits.
+	require.True(t, rl.allowRequest(peer, proto, 1))
+	require.True(t, rl.consumeTokens(peer, proto, 15))
+
+	// Every rejected batch costs an admission token, so a peer that keeps sending them is punished in the end.
+	for range 15 {
+		require.True(t, rl.allowRequest(peer, proto, 1))
+		require.False(t, rl.consumeTokens(peer, proto, 95))
+	}
 	require.False(t, rl.allowRequest(peer, proto, 1))
+	_, punished := rl.punished.Load(key)
+	require.True(t, punished)
+}
+
+// A punished peer that keeps retrying the largest batch must be served once the bucket has refilled.
+func TestRateLimiter_PunishedPeerRecoversWithBatchRequests(t *testing.T) {
+	for _, protocolName := range []string{
+		communication.BeaconBlocksByRangeProtocolV2,
+		communication.BeaconBlocksByRootProtocolV2,
+		communication.BeaconBlocksByHeadProtocolV1,
+		communication.BlobSidecarByRangeProtocolV1,
+		communication.BlobSidecarByRootProtocolV1,
+		communication.DataColumnSidecarsByRangeProtocolV1,
+		communication.DataColumnSidecarsByRootProtocolV1,
+		communication.LightClientUpdatesByRangeProtocolV1,
+	} {
+		t.Run(protocolName, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rl := newPeerRateLimiter()
+				peerID := "16Uiu2peer1"
+				burst := int(rl.protocolLimits[protocolName].maxTokens)
+
+				require.True(t, rl.allowRequest(peerID, protocolName, burst))
+				require.False(t, rl.allowRequest(peerID, protocolName, 1))
+				punishedAt := time.Now()
+
+				for !rl.allowRequest(peerID, protocolName, 1) || !rl.consumeTokens(peerID, protocolName, burst-1) {
+					require.Less(t, time.Since(punishedAt), punishmentDuration+20*time.Second, "the peer never recovered")
+					time.Sleep(700 * time.Millisecond) // not a divisor of punishmentDuration: the grace window is rounded down to whole nanoseconds
+				}
+				require.GreaterOrEqual(t, time.Since(punishedAt), punishmentDuration)
+			})
+		})
+	}
+}
+
+// A request admitted before the punishment can charge its batch during it.
+func TestRateLimiter_BatchChargeDoesNotExtendPunishment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rl := newPeerRateLimiter()
+		peerID := "16Uiu2peer1"
+		protocolName := communication.BeaconBlocksByRangeProtocolV2
+
+		require.True(t, rl.allowRequest(peerID, protocolName, blockRateBurst))
+		require.False(t, rl.allowRequest(peerID, protocolName, 1))
+		time.Sleep(punishmentDuration / 2)
+		require.False(t, rl.consumeTokens(peerID, protocolName, 31))
+		time.Sleep(punishmentDuration / 2)
+		require.True(t, rl.allowRequest(peerID, protocolName, 1))
+	})
 }
 
 func TestRateLimiter_ConsumeTokensNonPositiveCost(t *testing.T) {
