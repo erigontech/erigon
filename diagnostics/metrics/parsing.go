@@ -74,39 +74,47 @@ func parseTags(s string) (prometheus.Labels, error) {
 		if len(s) == 0 || s[0] != '"' {
 			return nil, fmt.Errorf("missing starting `\"` for %q value; tail=%q", ident, s)
 		}
-		s = s[1:]
-
-		var valueBuilder strings.Builder
-
-		for {
-			n = strings.IndexByte(s, '"')
-			if n < 0 {
-				return nil, fmt.Errorf("missing trailing `\"` for %q value; tail=%q", ident, s)
-			}
-			m := n
-			for m > 0 && s[m-1] == '\\' {
-				m--
-			}
-			if (n-m)%2 == 1 {
-				valueBuilder.WriteString(s[:n])
-				s = s[n+1:]
-				continue
-			}
-			valueBuilder.WriteString(s[:n])
-			if labels == nil {
-				labels = prometheus.Labels{}
-			}
-			labels[ident] = valueBuilder.String()
-			s = s[n+1:]
-			if len(s) == 0 {
-				return labels, nil
-			}
-			if !strings.HasPrefix(s, ",") {
-				return nil, fmt.Errorf("missing `,` after %q value; tail=%q", ident, s)
-			}
-			s = skipSpace(s[1:])
-			break
+		value, rest, ok := parseLabelValue(s[1:])
+		if !ok {
+			return nil, fmt.Errorf("missing trailing `\"` for %q value; tail=%q", ident, s[1:])
 		}
+		if labels == nil {
+			labels = prometheus.Labels{}
+		}
+		labels[ident] = value
+		if len(rest) == 0 {
+			return labels, nil
+		}
+		if rest[0] != ',' {
+			return nil, fmt.Errorf("missing `,` after %q value; tail=%q", ident, rest)
+		}
+		s = skipSpace(rest[1:])
+	}
+}
+
+func parseLabelValue(s string) (string, string, bool) {
+	var value strings.Builder
+	for {
+		n := strings.IndexAny(s, "\"\\")
+		if n < 0 {
+			return "", "", false
+		}
+		value.WriteString(s[:n])
+		if s[n] == '"' {
+			return value.String(), s[n+1:], true
+		}
+		if n+1 == len(s) {
+			return "", "", false
+		}
+		switch s[n+1] {
+		case '"', '\\':
+			value.WriteByte(s[n+1])
+		case 'n':
+			value.WriteByte('\n')
+		default:
+			value.WriteString(s[n : n+2])
+		}
+		s = s[n+2:]
 	}
 }
 
