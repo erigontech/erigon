@@ -18,6 +18,7 @@ package v3
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"slices"
@@ -64,37 +65,50 @@ func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, fac
 		return nil
 	}
 
-	workers = min(workers, len(storage))
+	return startStorageWorkers(ctx, rawCtx, factory, storage, roots, parts, workers, fanOutMin, done)()
+}
+
+func startStorageWorkers(ctx context.Context, caller commitment.PatriciaContext, factory commitment.TrieContextFactory, storage []storageTask, roots [][32]byte, parts []deltaParts, workers, fanOutMin int, done func(i int)) func() error {
 	var next atomic.Int64
 	g, gCtx := errgroup.WithContext(ctx)
 	if fanOutMin <= 0 {
 		fanOutMin = defaultStorageFanOutMin
 	}
-	taskPlan := foldPlan{ctx: gCtx, factory: factory, workers: accountPlaneFanout, fanOutMin: fanOutMin, tryAcquire: true}
-	for range workers {
+	run := func(runCtx context.Context, reader commitment.PatriciaContext) error {
+		taskPlan := foldPlan{ctx: runCtx, factory: factory, workers: accountPlaneFanout, fanOutMin: fanOutMin}
+		for {
+			if err := runCtx.Err(); err != nil {
+				return err
+			}
+			i := int(next.Add(1)) - 1
+			if i >= len(storage) {
+				return nil
+			}
+			root, taskParts, err := runStorageTaskWithPlan(runCtx, reader, storage[i], taskPlan)
+			if err != nil {
+				return err
+			}
+			roots[i], parts[i] = root, taskParts
+			done(i)
+		}
+	}
+	for range min(workers, len(storage)) {
 		g.Go(func() error {
-			workerCtx, cleanup := factory(gCtx)
-			if cleanup != nil {
-				defer cleanup()
+			worker := foldWorker{ctx: gCtx, factory: factory}
+			defer worker.close()
+			workerCtx := worker.acquire()
+			if workerCtx == nil {
+				return gCtx.Err()
 			}
-			for {
-				if err := gCtx.Err(); err != nil {
-					return err
-				}
-				i := int(next.Add(1)) - 1
-				if i >= len(storage) {
-					return nil
-				}
-				root, taskParts, err := runStorageTaskWithPlan(gCtx, workerCtx, storage[i], taskPlan)
-				if err != nil {
-					return err
-				}
-				roots[i], parts[i] = root, taskParts
-				done(i)
-			}
+			return run(gCtx, workerCtx)
 		})
 	}
-	return g.Wait()
+	return func() error {
+		if err := g.Wait(); err != nil || next.Load() != 0 {
+			return err
+		}
+		return run(ctx, caller)
+	}
 }
 
 // storageWorkerCount is the storage phase's worker count: workers when set, else procs oversubscribed, at most maxWorkers when set.
@@ -118,7 +132,6 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 	storageRoots := make([][32]byte, len(storage))
 	storageParts := make([]deltaParts, len(storage))
 	accountFold := foldPlan{ctx: ctx, factory: factory, workers: accountWorkers}
-	storageAsync := factory != nil && storageWorkers > 1
 	g := graph{plane: PlaneAccount}
 	var hasAccounts [16]bool
 	for i := range accounts {
@@ -141,24 +154,20 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 			ready <- int(nib)
 		}
 	}
-	storageCtx, cancelStorage := context.WithCancel(ctx)
-	defer cancelStorage()
-	storageReady := make(chan struct{})
-	var storageErr error
-	collectStorage := func() {
-		defer close(storageReady)
-		defer close(ready)
-		storageErr = runStoragePhase(storageCtx, rawCtx, factory, storage, storageRoots, storageParts, storageWorkers, fanOutMin, taskDone)
-	}
-	if storageAsync {
-		go collectStorage()
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	eg, egCtx := errgroup.WithContext(workCtx)
+	var waitStorage func() error
+	if factory != nil && storageWorkers > 1 && len(storage) != 0 {
+		waitStorage = startStorageWorkers(egCtx, rawCtx, factory, storage, storageRoots, storageParts, storageWorkers, fanOutMin, taskDone)
 	} else {
-		collectStorage()
+		err := runStoragePhase(egCtx, rawCtx, factory, storage, storageRoots, storageParts, storageWorkers, fanOutMin, taskDone)
+		waitStorage = func() error { return err }
 	}
 	root, err := g.loadRoot(rawCtx)
 	if err != nil {
-		cancelStorage()
-		<-storageReady
+		cancel()
+		_ = waitStorage()
 		return [32]byte{}, nil, err
 	}
 	plans := make([]accountPlan, len(accounts))
@@ -197,6 +206,15 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 	var groupHashes [16][32]byte
 	var groupParts [16]deltaParts
 	var pending [16]*pendingRemoval
+	var unfinished [16]bool
+	materialize := func(reader brancher, nib int) error {
+		hash, err := g.materialize(ctx, reader, root.child(nib), root, &groupParts[nib])
+		if err != nil {
+			return err
+		}
+		groupHashes[nib], pipelined[nib] = hash, true
+		return nil
+	}
 	pipeline := func(workerCtx brancher, nib int, group []int) error {
 		child := root.child(nib)
 		if len(root.path) != 0 || child == nil || len(child.path) != 1 {
@@ -225,19 +243,47 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 				}
 			}
 		}
-		hash, err := g.materialize(ctx, workerCtx, child, root, &groupParts[nib])
-		if err != nil {
+		if err := materialize(workerCtx, nib); !errors.Is(err, errNoWorker) {
 			return err
 		}
-		groupHashes[nib], pipelined[nib] = hash, true
+		unfinished[nib] = true
 		return nil
 	}
-	if err := g.planAccounts(rawCtx, root, accounts, plans, accountFold, ready, pipeline); err != nil {
-		cancelStorage()
-		<-storageReady
+	startPipeline := func(groups [16][]int, workers int) {
+		for range workers {
+			eg.Go(func() error {
+				worker := foldWorker{ctx: egCtx, factory: factory}
+				defer worker.close()
+				for {
+					nib, ok := worker.nextReady(ready)
+					if err := egCtx.Err(); !ok || err != nil {
+						return err
+					}
+					if err := pipeline(&worker, nib, groups[nib]); err != nil {
+						return err
+					}
+				}
+			})
+		}
+	}
+	if err := g.planAccounts(rawCtx, root, accounts, plans, accountFold, startPipeline); err != nil {
+		cancel()
+		_ = waitStorage()
 		return [32]byte{}, nil, err
 	}
-	<-storageReady
+	storageErr := waitStorage()
+	close(ready)
+	if err := eg.Wait(); err != nil {
+		return [32]byte{}, nil, err
+	}
+	for nib, resume := range unfinished {
+		if !resume {
+			continue
+		}
+		if err := materialize(rawCtx, nib); err != nil {
+			return [32]byte{}, nil, err
+		}
+	}
 	if storageErr != nil {
 		return [32]byte{}, nil, storageErr
 	}
@@ -314,13 +360,13 @@ type pendingRemoval struct {
 	rest  []int
 }
 
-func (g graph) planAccounts(ctx commitment.PatriciaContext, root *node, accounts []accountEntry, plans []accountPlan, plan foldPlan, ready <-chan int, after func(ctx brancher, nib int, group []int) error) error {
+func (g graph) planAccounts(ctx commitment.PatriciaContext, root *node, accounts []accountEntry, plans []accountPlan, plan foldPlan, startPipeline func([16][]int, int)) error {
 	planOne := func(ctx commitment.PatriciaContext, i int) error {
 		p, err := g.accountPlanFor(ctx, root, accounts[i])
 		plans[i] = p
 		return err
 	}
-	fanned, err := g.fanOutRoot(ctx, root, len(accounts), func(i int) byte { return accounts[i].hashedKey[0] }, plan, planOne, ready, after)
+	fanned, err := g.fanOutRoot(ctx, root, len(accounts), func(i int) byte { return accounts[i].hashedKey[0] }, plan, planOne, startPipeline)
 	if err != nil || fanned {
 		return err
 	}
@@ -395,7 +441,7 @@ func (g graph) ensureRootChildren(ctx commitment.PatriciaContext, root *node, ni
 	return nil
 }
 
-func (g graph) fanOutRoot(ctx commitment.PatriciaContext, root *node, n int, nibOf func(i int) byte, plan foldPlan, fn func(ctx commitment.PatriciaContext, i int) error, ready <-chan int, after func(ctx brancher, nib int, group []int) error) (bool, error) {
+func (g graph) fanOutRoot(ctx commitment.PatriciaContext, root *node, n int, nibOf func(i int) byte, plan foldPlan, fn func(ctx commitment.PatriciaContext, i int) error, startPipeline func([16][]int, int)) (bool, error) {
 	if !plan.parallel() || len(root.path) != 0 {
 		return false, nil
 	}
@@ -423,26 +469,13 @@ func (g graph) fanOutRoot(ctx commitment.PatriciaContext, root *node, n int, nib
 			}
 		}
 		return nil
-	}); err != nil || after == nil {
+	}); err != nil {
 		return true, err
 	}
-	eg, egCtx := errgroup.WithContext(plan.ctx)
-	for range min(plan.workers, len(nibs)) {
-		eg.Go(func() error {
-			worker := foldWorker{ctx: egCtx, factory: plan.factory}
-			defer worker.close()
-			for {
-				nib, ok := worker.nextReady(ready)
-				if err := egCtx.Err(); !ok || err != nil {
-					return err
-				}
-				if err := after(&worker, nib, groups[nib]); err != nil {
-					return err
-				}
-			}
-		})
+	if startPipeline != nil {
+		startPipeline(groups, min(plan.workers, len(nibs)))
 	}
-	return true, eg.Wait()
+	return true, nil
 }
 
 func (w *foldWorker) nextReady(ready <-chan int) (int, bool) {

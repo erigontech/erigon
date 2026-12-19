@@ -1019,6 +1019,115 @@ func TestBoundedContextFactoryNeverDeadlocks(t *testing.T) {
 	}
 }
 
+type failingSplitContext struct {
+	commitment.PatriciaContext
+	err error
+}
+
+func (c failingSplitContext) Branch(key []byte) ([]byte, kv.Step, error) {
+	if bytes.Equal(key, AccountNodeKey([]byte{2, 1}, nil)) {
+		return nil, 0, c.err
+	}
+	if key[0] == tagStorageNode {
+		return nil, 0, errors.New("storage read failed")
+	}
+	return c.PatriciaContext.Branch(key)
+}
+
+func TestFoldWithCallerHoldingReadSlot(t *testing.T) {
+	caller := newMockContext()
+	tr := newFactoryTrie(1, caller, nil)
+	defer tr.Release()
+	nonce := &commitment.Update{Flags: commitment.NonceUpdate, Nonce: 1}
+	seed := commitment.Feed{Keys: 6, Accounts: []commitment.FeedAccount{
+		{Hash: [32]byte{0x10}, Update: nonce},
+		{Hash: [32]byte{0x10, 0x10}, Update: nonce, Slots: []commitment.FeedSlot{{Value: []byte{1}}}},
+		{Hash: [32]byte{0x11}, Update: nonce},
+		{Hash: [32]byte{0x20}, Update: nonce},
+		{Hash: [32]byte{0x21}, Update: nonce},
+	}}
+	_, err := tr.ProcessFeed(t.Context(), &seed, nil)
+	require.NoError(t, err)
+
+	feed := commitment.Feed{Keys: 4, Accounts: []commitment.FeedAccount{
+		{Hash: [32]byte{0x10, 0x10}, Update: &commitment.Update{Flags: commitment.DeleteUpdate}},
+		{Hash: [32]byte{0x11, 0x10}, Update: nonce, Slots: []commitment.FeedSlot{{Value: []byte{2}}}},
+		{Hash: [32]byte{0x21, 0x10}, Update: nonce},
+	}}
+	tr.SetDeferCommitmentUpdates(true)
+	want, err := tr.ProcessFeed(t.Context(), &feed, nil)
+	require.NoError(t, err)
+	deltas := slices.Concat(tr.TakeDeferredDeltas()...)
+	require.NotEmpty(t, deltas)
+	require.NotEmpty(t, deltas[0].Prev)
+	require.Empty(t, deltas[0].Data)
+
+	tr.scheduleWorkers = 2
+	for _, free := range []int{0, 1} {
+		t.Run(fmt.Sprintf("free=%d", free), func(t *testing.T) {
+			f := &slotFactory{ctx: &mockContext{branches: caller.branches}, slots: make(chan struct{}, free+1)}
+			f.slots <- struct{}{}
+			tr.SetTrieContextFactory(f.factory)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			root, err := tr.ProcessFeed(ctx, &feed, nil)
+			require.NoError(t, ctx.Err(), "fold waited for the caller's read slot")
+			require.NoError(t, err)
+			require.Equal(t, want, root)
+			require.Equal(t, deltas, slices.Concat(tr.TakeDeferredDeltas()...))
+			require.Len(t, f.slots, 1)
+		})
+	}
+	t.Run("account_error_before_storage_error", func(t *testing.T) {
+		wantErr := errors.New("split read failed")
+		tr.ResetContext(failingSplitContext{PatriciaContext: caller, err: wantErr})
+		f := &slotFactory{slots: make(chan struct{}, 1)}
+		f.slots <- struct{}{}
+		tr.SetTrieContextFactory(f.factory)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		_, err := tr.ProcessFeed(ctx, &feed, nil)
+		require.ErrorIs(t, err, wantErr)
+		require.Empty(t, tr.TakeDeferredDeltas())
+	})
+}
+
+func TestStorageFallbackDeltaOrder(t *testing.T) {
+	mem := runner.NewMemory(runner.ContextSpec{Borrowed: true, CheckPrevious: true})
+	tr := newFactoryTrie(2, mem, mem.Open)
+	defer tr.Release()
+	tr.SetStorageFanOutMin(1)
+	addr := [32]byte{0x10}
+	prefixes := []byte{0x10, 0x11, 0x20, 0x21, 0x30, 0x31}
+	slots := make([]commitment.FeedSlot, len(prefixes))
+	for i, first := range prefixes {
+		slots[i] = commitment.FeedSlot{Hash: [32]byte{first}, Value: []byte{1}}
+	}
+	seed := commitment.Feed{Keys: len(slots), Accounts: []commitment.FeedAccount{{Hash: addr, Slots: slots}}}
+	_, err := tr.ProcessFeed(t.Context(), &seed, nil)
+	require.NoError(t, err)
+
+	feed := commitment.Feed{Keys: 3, Accounts: []commitment.FeedAccount{{Hash: addr, Slots: []commitment.FeedSlot{
+		{Hash: [32]byte{0x10}},
+		{Hash: [32]byte{0x20}, Value: []byte{2}},
+		{Hash: [32]byte{0x30}, Value: []byte{3}},
+	}}}}
+	tr.SetDeferCommitmentUpdates(true)
+	want, err := tr.ProcessFeed(t.Context(), &feed, nil)
+	require.NoError(t, err)
+	deltas := slices.Concat(tr.TakeDeferredDeltas()...)
+	f := &slotFactory{ctx: mem, slots: make(chan struct{}, 1)}
+	f.slots <- struct{}{}
+	tr.SetTrieContextFactory(f.factory)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root, err := tr.ProcessFeed(ctx, &feed, nil)
+	require.NoError(t, ctx.Err())
+	require.NoError(t, err)
+	require.Equal(t, want, root)
+	require.Equal(t, deltas, slices.Concat(tr.TakeDeferredDeltas()...))
+}
+
 func TestWipeRebuildKeepsRecordsEqualToTheWipedOnes(t *testing.T) {
 	ctx := newMockContext()
 	var addr [32]byte
