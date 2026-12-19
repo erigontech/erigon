@@ -116,10 +116,11 @@ func (p *TxPool) splitRestoredTxns(txns TxnSlots) (ordinary, frames TxnSlots) {
 }
 
 // restoreFramesLocked queues rows that fail local admission checks for deletion
-// on the next flush. Frames that pass stay indexed and unselectable while awaiting
-// simulation, even if the backend is unavailable. Payer funds are reserved only
-// after successful validation. The caller holds the pool lock.
-func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots) (parked []*metaTxn) {
+// on the next flush, except a row whose check could not read state: that says
+// nothing about the row. Frames that pass stay indexed and unselectable while
+// awaiting simulation, even if the backend is unavailable. Payer funds are
+// reserved only after successful validation. The caller holds the pool lock.
+func (p *TxPool) restoreFramesLocked(view kvcache.CacheView, blockNum uint64, txns TxnSlots) (parked []*metaTxn) {
 	var announcements Announcements
 	cells := make(blobCells)
 	for i, txn := range txns.Txns {
@@ -138,14 +139,16 @@ func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots) (parked []*
 		if reason == txpoolcfg.Success {
 			txn.frameValidation = nil
 			mt := newMetaTxn(txn, isLocal, blockNum)
-			if reason = p.addLocked(mt, &announcements, cells); reason == txpoolcfg.NotSet {
+			if reason = p.addLocked(view, mt, &announcements, cells); reason == txpoolcfg.NotSet {
 				p.senderLastActivity[txn.SenderID] = blockNum
 				p.frameAccountsToRefresh[sender] = struct{}{}
 				parked = append(parked, mt)
 				continue
 			}
 		}
-		p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: txn.IDHash, SenderID: txn.SenderID}, false, 0))
+		if reason != txpoolcfg.ErrGetSenderInfo {
+			p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: txn.IDHash, SenderID: txn.SenderID}, false, 0))
+		}
 	}
 	return parked
 }
