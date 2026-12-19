@@ -426,14 +426,14 @@ func TestTransientStorage(t *testing.T) {
 		t.Fatalf("journal length mismatch: have %d, want %d", got, exp)
 	}
 	// the retrieved value should equal what was set
-	if got := state.GetTransientState(addr, key); got != *value {
+	if got := state.GetTransientState(addr, &key); got != *value {
 		t.Fatalf("transient storage mismatch: have %x, want %x", got, value)
 	}
 
 	// revert the transient state being set and then check that the
 	// value is now the empty hash
 	state.journal.revert(state, 0)
-	if got, exp := state.GetTransientState(addr, key), (uint256.Int{}); exp != got {
+	if got, exp := state.GetTransientState(addr, &key), (uint256.Int{}); exp != got {
 		t.Fatalf("transient storage mismatch: have %x, want %x", got, exp)
 	}
 }
@@ -458,7 +458,8 @@ func TestTransientStorageManySlots(t *testing.T) {
 			if i < set {
 				want = uint64(i + 1)
 			}
-			if got := state.GetTransientState(addr, key(i)); got.Uint64() != want {
+			k := key(i)
+			if got := state.GetTransientState(addr, &k); got.Uint64() != want {
 				t.Fatalf("slot %d: have %d, want %d", i, got.Uint64(), want)
 			}
 		}
@@ -491,7 +492,7 @@ func TestTransientStorageRevertAcrossClear(t *testing.T) {
 			state.RevertToSnapshot(snapshot, nil)
 			for i := range 3 * slots {
 				key := TransientKey(*uint256.NewInt(uint64(i)))
-				require.Equal(t, uint256.Int{}, state.GetTransientState(addr, key), "slot %d", i)
+				require.Equal(t, uint256.Int{}, state.GetTransientState(addr, &key), "slot %d", i)
 			}
 		})
 	}
