@@ -893,6 +893,7 @@ func New(
 		backend.readAheader,
 		backend.stopNode,
 		execmodule.WithStateTransitionObserver(options.stateTransitionObserver),
+		execmodule.WithBlockRetire(blockRetire),
 	)
 	backend.execModule.SetPublishedSD(backend.notifications.Events.LatestSD)
 	if backend.txPool != nil {

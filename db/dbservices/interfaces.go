@@ -142,6 +142,7 @@ type BlockRetire interface {
 	RetireTransactionFiles(blockTo uint64, onDelete func(l []string) error) (bool, error)
 	SetWorkers(workers int)
 	GetWorkers() int
+	SuspendRetire(ctx context.Context) (resume func(), err error)
 	Close()
 }
 

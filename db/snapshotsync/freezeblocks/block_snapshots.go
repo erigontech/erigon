@@ -93,6 +93,8 @@ type BlockRetire struct {
 
 	// shared semaphore with AggregatorV3 to allow only one type of snapshot building at a time
 	snBuildAllowed *semaphore.Weighted
+	// building is held by a running background retire and by SuspendRetire.
+	building *semaphore.Weighted
 
 	workers atomic.Int32
 	tmpDir  string
@@ -144,6 +146,7 @@ func NewBlockRetire(
 		blockWriter:    blockWriter,
 		db:             db,
 		snBuildAllowed: snBuildAllowed,
+		building:       semaphore.NewWeighted(1),
 		chainConfig:    chainConfig,
 		config:         config,
 		snCfg:          snCfg,
@@ -363,7 +366,12 @@ func (br *BlockRetire) BuildFilesInBackground(
 			defer br.snBuildAllowed.Release(1)
 		}
 
-		err := br.BuildFiles(ctx, 0, retireToBlock, lvl, seeder, onFinishRetire)
+		if err := br.building.Acquire(ctx, 1); err != nil {
+			return
+		}
+		defer br.building.Release(1)
+
+		err := br.buildScheduledFiles(ctx, lvl, seeder, onFinishRetire)
 		if errors.Is(err, snapshotsync.ErrRangeBuildInProgress) {
 			br.logger.Debug("[snapshots] retire blocks: deferred to in-flight build", "err", err)
 			return
@@ -397,6 +405,18 @@ func (br *BlockRetire) scheduleRetire(request *blockRetireRequest) {
 	}
 }
 
+// SuspendRetire waits for the running background retire and keeps new ones from building until resume.
+// Resume drops the scheduled cutoff, so the next retire builds only to a cutoff scheduled after it.
+func (br *BlockRetire) SuspendRetire(ctx context.Context) (resume func(), err error) {
+	if err := br.building.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	return func() {
+		br.retireRequest.Store(nil)
+		br.building.Release(1)
+	}, nil
+}
+
 // Close cancels the in-flight background retire and waits for it, so the DB and
 // snapshots can be torn down safely afterwards. Idempotent.
 func (br *BlockRetire) Close() {
@@ -416,6 +436,10 @@ func (br *BlockRetire) BuildFiles(
 	onFinish func() error,
 ) error {
 	br.scheduleRetire(&blockRetireRequest{minBlockNum: requestedMinBlockNum, retireToBlock: retireToBlock})
+	return br.buildScheduledFiles(ctx, lvl, seeder, onFinish)
+}
+
+func (br *BlockRetire) buildScheduledFiles(ctx context.Context, lvl log.Lvl, seeder dbservices.SeederClient, onFinish func() error) error {
 	if err := br.BuildMissedIndicesIfNeed(ctx, "BuildFiles", br.notifier); err != nil {
 		return err
 	}
@@ -424,6 +448,9 @@ func (br *BlockRetire) BuildFiles(
 	for {
 		var ok bool
 		current := br.retireRequest.Load()
+		if current == nil {
+			return nil
+		}
 		minBlockNum := max(br.blockReader.FrozenBlocks(), current.minBlockNum)
 		ok, err = br.buildFiles(ctx, minBlockNum, current.retireToBlock, lvl, seeder)
 		if err != nil {
