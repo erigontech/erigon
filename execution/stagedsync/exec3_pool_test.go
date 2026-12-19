@@ -42,7 +42,7 @@ var counterAddr = common.HexToAddress("0x00000000000000000000000000000000000000d
 // counterChainFixture rewrites the committed mainnet block into n calls from
 // distinct senders to a contract that increments storage slot 0, so every tx
 // reads the value its predecessor writes. Each call costs counterTxGas.
-func counterChainFixture(t *testing.T, n int) *blockreplay.Fixture {
+func counterChainFixture(t *testing.T, n int, edits ...func(*blockreplay.Fixture, *types.Header, []types.Transaction)) *blockreplay.Fixture {
 	t.Helper()
 	fx := loadPoolFixture(t)
 	orig, err := fx.Block()
@@ -81,12 +81,15 @@ func counterChainFixture(t *testing.T, n int) *blockreplay.Fixture {
 	h.GasUsed = uint64(n) * counterTxGas
 	zero := uint64(0)
 	h.BlobGasUsed = &zero
+	fx.Senders = senders
+	for _, edit := range edits {
+		edit(fx, h, txs)
+	}
 	block := types.NewBlock(h, txs, nil, receipts, orig.Withdrawals(), nil)
 
 	var buf bytes.Buffer
 	require.NoError(t, block.EncodeRLP(&buf))
 	fx.BlockRLP = buf.Bytes()
-	fx.Senders = senders
 	fx.Outputs = nil
 	return fx
 }
