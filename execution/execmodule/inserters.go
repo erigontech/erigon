@@ -156,8 +156,11 @@ func (e *ExecModule) insertBlocks(ctx context.Context, blocks []*types.Block, ch
 		if height > 0 {
 			// Parent's total difficulty — reads from overlay first, then base RO tx.
 			parentTd, err = rawdb.ReadTd(blockOverlay, header.ParentHash, height-1)
-			if err != nil || parentTd == nil {
+			if err != nil {
 				return 0, fmt.Errorf("parent's total difficulty not found with hash %x and height %d: %w", header.ParentHash, height-1, err)
+			}
+			if parentTd == nil {
+				return 0, fmt.Errorf("parent's total difficulty not found with hash %x and height %d: not stored", header.ParentHash, height-1)
 			}
 		} else {
 			parentTd = new(uint256.Int)
