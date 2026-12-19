@@ -31,7 +31,6 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -54,7 +53,7 @@ type blsToExecutionChangeService struct {
 	beaconCfg              *clparams.BeaconChainConfig
 	ethClock               eth_clock.EthereumClock
 	batchSignatureVerifier *BatchSignatureVerifier
-	seen                   *lru.Cache[uint64, struct{}]
+	seen                   seenValidators
 }
 
 func NewBLSToExecutionChangeService(
@@ -65,10 +64,6 @@ func NewBLSToExecutionChangeService(
 	ethClock eth_clock.EthereumClock,
 	batchSignatureVerifier *BatchSignatureVerifier,
 ) BLSToExecutionChangeService {
-	seen, err := lru.New[uint64, struct{}]("bls_to_execution_change_seen", operationSeenCacheSize)
-	if err != nil {
-		panic(err)
-	}
 	return &blsToExecutionChangeService{
 		operationsPool:         operationsPool,
 		emitters:               emitters,
@@ -76,7 +71,6 @@ func NewBLSToExecutionChangeService(
 		beaconCfg:              beaconCfg,
 		ethClock:               ethClock,
 		batchSignatureVerifier: batchSignatureVerifier,
-		seen:                   seen,
 	}
 }
 
@@ -112,10 +106,8 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 	// [IGNORE] The signed_bls_to_execution_change is the first valid signed bls to execution change received
 	// for the validator with index signed_bls_to_execution_change.message.validator_index.
 	change := msg.SignedBLSToExecutionChange.Message
-	if !msg.ImmediateVerification {
-		if _, seen := s.seen.Get(change.ValidatorIndex); seen || s.operationsPool.BLSToExecutionChangesPool.Has(msg.SignedBLSToExecutionChange.Signature) {
-			return ErrIgnore
-		}
+	if !msg.ImmediateVerification && s.seen.contains(change.ValidatorIndex) {
+		return ErrIgnore
 	}
 
 	var wc, genesisValidatorRoot common.Hash
@@ -159,6 +151,7 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 	if err != nil {
 		return err
 	}
+	restore := false
 
 	aggregateVerificationData := &AggregateVerificationData{
 		Signatures:  [][]byte{msg.SignedBLSToExecutionChange.Signature[:]},
@@ -166,13 +159,12 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 		Pks:         [][]byte{change.From[:]},
 		SendingPeer: msg.Receiver,
 		Claim: func() error {
-			if seen, _ := s.seen.ContainsOrAdd(change.ValidatorIndex, struct{}{}); seen {
-				return ErrIgnore
-			}
-			return nil
+			var err error
+			restore, err = s.seen.claimOrRestore(change.ValidatorIndex, msg.SignedBLSToExecutionChange.Signature, msg.ImmediateVerification)
+			return err
 		},
 	}
-	store := func() bool { return s.storeVerifiedChange(msg.SignedBLSToExecutionChange) }
+	store := func() bool { return s.storeVerifiedChange(msg.SignedBLSToExecutionChange, restore) }
 	if msg.ImmediateVerification {
 		return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, store)
 	}
@@ -180,10 +172,16 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 	return s.batchSignatureVerifier.VerifyBlsToExecutionChange(ctx, aggregateVerificationData)
 }
 
-func (s *blsToExecutionChangeService) storeVerifiedChange(change *cltypes.SignedBLSToExecutionChange) bool {
-	if !s.operationsPool.BLSToExecutionChangesPool.Insert(change.Signature, change) {
+func (s *blsToExecutionChangeService) storeVerifiedChange(change *cltypes.SignedBLSToExecutionChange, restore bool) bool {
+	p := s.operationsPool.BLSToExecutionChangesPool
+	insert := p.Insert
+	if restore {
+		insert = p.InsertAfterEviction
+	}
+	if !insert(change.Signature, change) {
 		return false
 	}
+	s.seen.remember(change.Message.ValidatorIndex, change.Signature)
 	s.emitters.Operation().SendBlsToExecution(change)
 	return true
 }
