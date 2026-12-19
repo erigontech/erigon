@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -856,6 +857,33 @@ func TestFeeHistoryEmpty(t *testing.T) {
 	got, err := jsonstream.Marshal(result)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"oldestBlock":"0x0","baseFeePerGas":[],"gasUsedRatio":[]}`, string(got))
+}
+
+func TestFeeHistoryRemoteHeaderRange(t *testing.T) {
+	m := newLogsTestModule(t)
+	chain, err := m.GenerateChain(3, logTopicAt(t, 1, common.Hash{1}))
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain))
+	db, _ := remoteHistoryDB(t, m.DB)
+	base := NewBaseApi(nil, m.StateCache, rpcdaemonBlockReader(t, m, true), m.Engine, nil)
+	hash := chain.Blocks[1].Hash()
+	perBlock := fmt.Errorf("unexpected per-block header read")
+	base._blockReader = failHeaderReadBlockReader{FullBlockReader: base._blockReader, blockNumber: 2, hash: hash, err: perBlock}
+	local := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	want, err := local.FeeHistory(t.Context(), 3, 3, nil)
+	require.NoError(t, err)
+	require.Len(t, want.GasUsedRatio, 3)
+	api := newEthApiForTest(base, db, nil, nil)
+	got, err := api.FeeHistory(t.Context(), 3, 3, nil)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		rawdb.DeleteBody(tx, hash, 2)
+		return nil
+	}))
+	api = newEthApiForTest(base, db, nil, nil)
+	_, err = api.FeeHistory(t.Context(), 3, 3, nil)
+	require.ErrorIs(t, err, perBlock)
 }
 
 func TestFeeHistoryHugeBlockCount(t *testing.T) {

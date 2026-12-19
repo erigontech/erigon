@@ -830,6 +830,46 @@ func (b *GasPriceOracleBackend) FrozenBlocks() uint64 {
 	return b.baseApi._blockReader.FrozenBlocks()
 }
 
+func (b *GasPriceOracleBackend) FeeHistoryHeaders(ctx context.Context, from uint64, hashes []common.Hash) []*types.Header {
+	if !b.baseApi.remoteBlocks {
+		return nil
+	}
+	start, end := hexutil.EncodeTs(from), hexutil.EncodeTs(from+uint64(len(hashes)))
+	headers := make([]*types.Header, len(hashes))
+	read := func(table string) bool {
+		it, err := b.tx.Range(table, start, end, order.Asc, len(hashes))
+		if err != nil {
+			return false
+		}
+		defer it.Close()
+		for i, hash := range hashes {
+			if ctx.Err() != nil || !it.HasNext() {
+				return false
+			}
+			k, v, err := it.Next()
+			number := from + uint64(i)
+			if err != nil || len(v) == 0 || len(k) != 8+length.Hash {
+				return false
+			}
+			if hash == (common.Hash{}) || binary.BigEndian.Uint64(k) != number || common.BytesToHash(k[8:]) != hash {
+				return false
+			}
+			if table == kv.Headers {
+				h := new(types.Header)
+				if types.DecodeHeader(v, h) != nil || h.Hash() != hash {
+					return false
+				}
+				headers[i] = h
+			}
+		}
+		return true
+	}
+	if !read(kv.BlockBody) || !read(kv.Headers) {
+		return nil
+	}
+	return headers
+}
+
 func (b *GasPriceOracleBackend) HeaderByHashNumber(ctx context.Context, hash common.Hash, number uint64) (*types.Header, error) {
 	return b.baseApi._blockReader.Header(ctx, b.tx, hash, number)
 }

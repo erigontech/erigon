@@ -71,6 +71,10 @@ type cacheKey struct {
 	number uint64
 }
 
+type feeHistoryHeaderReader interface {
+	FeeHistoryHeaders(context.Context, uint64, []common.Hash) []*types.Header
+}
+
 // processedFees holds the computed fee data for a single block.
 // This is what gets stored in the LRU cache.
 type processedFees struct {
@@ -467,6 +471,23 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLast
 	}
 	if err := ctx.Err(); err != nil {
 		return common.Big0, nil, nil, nil, nil, nil, err
+	}
+
+	if reader, ok := oracle.backend.(feeHistoryHeaderReader); ok && len(rewardPercentiles) == 0 && misses > 1 && misses == blocks && len(hotHashes) == blocks {
+		for i, header := range reader.FeeHistoryHeaders(ctx, hotFrom, hotHashes) {
+			if err := ctx.Err(); err != nil {
+				return common.Big0, nil, nil, nil, nil, nil, err
+			}
+			key := cacheKey{number: hotFrom + uint64(i), hash: hotHashes[i]}
+			fees := &blockFees{blockNumber: key.number, header: header}
+			oracle.processBlock(fees, chainconfig)
+			if fees.err != nil {
+				return common.Big0, nil, nil, nil, nil, nil, fees.err
+			}
+			blockResults[i] = blockResult{processed: fees.results, hasResult: true}
+			oracle.historyCache.add(key, fees.results)
+			misses--
+		}
 	}
 
 	// Launch up to maxBlockFetchers goroutines. Each goroutine opens its own
