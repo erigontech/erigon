@@ -29,8 +29,8 @@
 #
 # T-SEQ-10 with REFERENCE_COMPOSER=1: the sequencer keeps its own composer and
 # also serves the reference's eez-composer over compose.v1. The withdrawal, then
-# one more once the reference composer has restarted, go to its front, and the
-# sequencer must take the Sync blocks it composes.
+# one more and a deposit once the reference composer has restarted, go to its
+# fronts, and the sequencer must take the Sync blocks it composes.
 #
 #   ROLLUP0           eez-rollup0 checkout, for its devnet args
 #   ERIGON, EEZ       erigon and eez binaries under test
@@ -352,6 +352,8 @@ if [ "$REFERENCE_COMPOSER" = 1 ]; then
 	until_true 300 answering || fail "the reference composer's front does not answer after its restart"
 	withdraw_through "$(url eez-composer l2-xchain)"
 	log "a withdrawal through the restarted reference composer is paid"
+	deposit_through "$(url eez-composer l1-xchain)"
+	log "a deposit through its L1 front is credited"
 fi
 
 # Stopped, an attester keeps its port without answering. A batch proven
