@@ -456,7 +456,6 @@
     "file": "db/snapshotsync/fileset/completeness.go",
     "decl": "BoundedBySources",
     "rules": [
-      "Coordinates.a_derived_range_is_bounded_by_every_source",
       "Coordinates.boundedBySources"
     ],
     "hash": "e2e6291c6336573f",
@@ -3060,6 +3059,7 @@
     "file": "node/components/storage/snapshot/resolve.go",
     "decl": "resolveReads",
     "rules": [
+      "Coordinates.a_derived_range_is_bounded_by_every_source",
       "Coordinates.releasing_a_source_strands_what_reads_it",
       "Lookup.Form",
       "Lookup.HoldsForm",

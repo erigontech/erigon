@@ -32,6 +32,7 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
+var _ = traced.Coordinates_a_derived_range_is_bounded_by_every_source
 var _ = traced.Coordinates_releasing_a_source_strands_what_reads_it
 var _ = traced.Lookup_AcceptPolicy
 var _ = traced.Lookup_Attestation
@@ -227,7 +228,7 @@ var _ = requireEveryExtensionDeclaresASource
 // Lookup.Carries, Lookup.every_type_in_the_namespace_is_required, Lookup.namespaceProducible
 var _ = resolveRead
 
-// Coordinates.releasing_a_source_strands_what_reads_it, Lookup.Form, Lookup.HoldsForm, Lookup.Own, Lookup.Read, Lookup.a_derived_namespace_cannot_be_produced_past_its_source, Lookup.a_forward_producer_cannot_fill_below_its_frontier, Lookup.a_forward_producer_fills_at_its_frontier, Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, Lookup.a_source_namespace_is_always_producible, Lookup.canReach, Lookup.every_source_is_required, Lookup.holding_the_values_is_not_holding_the_history, Lookup.producible, Lookup.readsHeld, Lookup.reproducible
+// Coordinates.a_derived_range_is_bounded_by_every_source, Coordinates.releasing_a_source_strands_what_reads_it, Lookup.Form, Lookup.HoldsForm, Lookup.Own, Lookup.Read, Lookup.a_derived_namespace_cannot_be_produced_past_its_source, Lookup.a_forward_producer_cannot_fill_below_its_frontier, Lookup.a_forward_producer_fills_at_its_frontier, Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, Lookup.a_source_namespace_is_always_producible, Lookup.canReach, Lookup.every_source_is_required, Lookup.holding_the_values_is_not_holding_the_history, Lookup.producible, Lookup.readsHeld, Lookup.reproducible
 var _ = resolveReads
 
 // Lookup.Holds, Lookup.ProducerOf, Lookup.a_held_output_is_not_written, Lookup.a_missing_output_is_written, Lookup.runsFor, Lookup.sharing_a_run_does_not_share_the_write, Lookup.two_types_with_different_producers_make_two_runs, Lookup.two_types_with_one_producer_make_one_run, Lookup.writes

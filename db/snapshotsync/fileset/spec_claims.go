@@ -36,7 +36,6 @@ var _ = traced.Coordinates_Constituent
 var _ = traced.Coordinates_Declared
 var _ = traced.Coordinates_Held
 var _ = traced.Coordinates_Offered
-var _ = traced.Coordinates_a_derived_range_is_bounded_by_every_source
 var _ = traced.Coordinates_a_lagging_set_is_complete_against_its_own_frontier
 var _ = traced.Coordinates_a_partial_overlap_is_neither_past_tip_nor_a_proper_subset
 var _ = traced.Coordinates_a_staggered_pair_is_not_comparable
@@ -57,7 +56,7 @@ var _ = traced.Coordinates_staleAgainstHeld
 var _ = traced.Coordinates_tiles
 var _ = traced.Coordinates_visible
 
-// Coordinates.a_derived_range_is_bounded_by_every_source, Coordinates.boundedBySources
+// Coordinates.boundedBySources
 var _ = BoundedBySources
 
 // Coordinates.Constituent, Coordinates.Declared, Coordinates.Held, Coordinates.complete

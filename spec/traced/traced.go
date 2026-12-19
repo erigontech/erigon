@@ -877,11 +877,10 @@ var SnapshotsyncCanonicalName = Translation{
 	},
 }
 
-// FilesetBoundedBySources is the recorded translation of 2 rules into
+// FilesetBoundedBySources is the recorded translation of one rule into
 // db/snapshotsync/fileset/completeness.go, BoundedBySources.
 //
 // Rules carried:
-//   - Coordinates.a_derived_range_is_bounded_by_every_source, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.boundedBySources, in spec/lean/Storage/Coordinates.lean
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync/fileset.BoundedBySources].
@@ -893,7 +892,6 @@ var FilesetBoundedBySources = Translation{
 	Hash:     "e2e6291c6336573f",
 	Evidence: "exercised",
 	Rules: []Rule{
-		Coordinates_a_derived_range_is_bounded_by_every_source,
 		Coordinates_boundedBySources,
 	},
 }
@@ -5580,10 +5578,11 @@ var SnapshotResolveRead = Translation{
 	},
 }
 
-// SnapshotResolveReads is the recorded translation of 16 rules into
+// SnapshotResolveReads is the recorded translation of 17 rules into
 // node/components/storage/snapshot/resolve.go, resolveReads.
 //
 // Rules carried:
+//   - Coordinates.a_derived_range_is_bounded_by_every_source, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.releasing_a_source_strands_what_reads_it, in spec/lean/Storage/Coordinates.lean
 //   - Lookup.Form, in spec/lean/Archival/Lookup.lean
 //   - Lookup.HoldsForm, in spec/lean/Archival/Lookup.lean
@@ -5608,6 +5607,7 @@ var SnapshotResolveReads = Translation{
 	Hash:     "908a15e935942e69",
 	Evidence: "exercised",
 	Rules: []Rule{
+		Coordinates_a_derived_range_is_bounded_by_every_source,
 		Coordinates_releasing_a_source_strands_what_reads_it,
 		Lookup_Form,
 		Lookup_HoldsForm,
