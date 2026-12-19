@@ -147,18 +147,8 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 	var storageErr error
 	collectStorage := func() {
 		defer close(storageReady)
+		defer close(ready)
 		storageErr = runStoragePhase(storageCtx, rawCtx, factory, storage, storageRoots, storageParts, storageWorkers, fanOutMin, taskDone)
-	}
-	nextReady := func() int {
-		select {
-		case nib := <-ready:
-			return nib
-		case <-storageReady:
-			if storageErr != nil {
-				return -1
-			}
-			return <-ready
-		}
 	}
 	if storageAsync {
 		go collectStorage()
@@ -207,7 +197,7 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 	var groupHashes [16][32]byte
 	var groupParts [16]deltaParts
 	var pending [16]*pendingRemoval
-	pipeline := func(workerCtx commitment.PatriciaContext, nib int, group []int) error {
+	pipeline := func(workerCtx brancher, nib int, group []int) error {
 		child := root.child(nib)
 		if len(root.path) != 0 || child == nil || len(child.path) != 1 {
 			return nil
@@ -242,7 +232,7 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 		groupHashes[nib], pipelined[nib] = hash, true
 		return nil
 	}
-	if err := g.planAccounts(rawCtx, root, accounts, plans, accountFold, nextReady, pipeline); err != nil {
+	if err := g.planAccounts(rawCtx, root, accounts, plans, accountFold, ready, pipeline); err != nil {
 		cancelStorage()
 		<-storageReady
 		return [32]byte{}, nil, err
@@ -324,13 +314,13 @@ type pendingRemoval struct {
 	rest  []int
 }
 
-func (g graph) planAccounts(ctx commitment.PatriciaContext, root *node, accounts []accountEntry, plans []accountPlan, plan foldPlan, next func() int, after func(ctx commitment.PatriciaContext, nib int, group []int) error) error {
+func (g graph) planAccounts(ctx commitment.PatriciaContext, root *node, accounts []accountEntry, plans []accountPlan, plan foldPlan, ready <-chan int, after func(ctx brancher, nib int, group []int) error) error {
 	planOne := func(ctx commitment.PatriciaContext, i int) error {
 		p, err := g.accountPlanFor(ctx, root, accounts[i])
 		plans[i] = p
 		return err
 	}
-	fanned, err := g.fanOutRoot(ctx, root, len(accounts), func(i int) byte { return accounts[i].hashedKey[0] }, plan, planOne, next, after)
+	fanned, err := g.fanOutRoot(ctx, root, len(accounts), func(i int) byte { return accounts[i].hashedKey[0] }, plan, planOne, ready, after)
 	if err != nil || fanned {
 		return err
 	}
@@ -405,7 +395,7 @@ func (g graph) ensureRootChildren(ctx commitment.PatriciaContext, root *node, ni
 	return nil
 }
 
-func (g graph) fanOutRoot(ctx commitment.PatriciaContext, root *node, n int, nibOf func(i int) byte, plan foldPlan, fn func(ctx commitment.PatriciaContext, i int) error, next func() int, after func(ctx commitment.PatriciaContext, nib int, group []int) error) (bool, error) {
+func (g graph) fanOutRoot(ctx commitment.PatriciaContext, root *node, n int, nibOf func(i int) byte, plan foldPlan, fn func(ctx commitment.PatriciaContext, i int) error, ready <-chan int, after func(ctx brancher, nib int, group []int) error) (bool, error) {
 	if !plan.parallel() || len(root.path) != 0 {
 		return false, nil
 	}
@@ -436,7 +426,36 @@ func (g graph) fanOutRoot(ctx commitment.PatriciaContext, root *node, n int, nib
 	}); err != nil || after == nil {
 		return true, err
 	}
-	return true, plan.runEach(ctx, len(nibs), func(int) int { return next() }, func(workerCtx commitment.PatriciaContext, _, nib int) error {
-		return after(workerCtx, nib, groups[nib])
-	})
+	eg, egCtx := errgroup.WithContext(plan.ctx)
+	for range min(plan.workers, len(nibs)) {
+		eg.Go(func() error {
+			worker := foldWorker{ctx: egCtx, factory: plan.factory}
+			defer worker.close()
+			for {
+				nib, ok := worker.nextReady(ready)
+				if err := egCtx.Err(); !ok || err != nil {
+					return err
+				}
+				if err := after(&worker, nib, groups[nib]); err != nil {
+					return err
+				}
+			}
+		})
+	}
+	return true, eg.Wait()
+}
+
+func (w *foldWorker) nextReady(ready <-chan int) (int, bool) {
+	select {
+	case nib, ok := <-ready:
+		return nib, ok
+	default:
+		w.close()
+	}
+	select {
+	case nib, ok := <-ready:
+		return nib, ok
+	case <-w.ctx.Done():
+		return 0, false
+	}
 }
