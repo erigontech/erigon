@@ -31,11 +31,19 @@ import (
 // raw DNS messages so that the actual record TTL can be extracted and honored
 // by the caller's cache.
 type systemTTLResolver struct {
-	ns *dnsutil.NameserverConfig
+	ns         *dnsutil.NameserverConfig
+	getServers func() []string
 }
 
 func newSystemTTLResolver() *systemTTLResolver {
 	return &systemTTLResolver{ns: dnsutil.NewNameserverConfig()}
+}
+
+func (r *systemTTLResolver) servers() []string {
+	if r.getServers != nil {
+		return r.getServers()
+	}
+	return r.ns.Get()
 }
 
 // LookupTXT queries TXT records for the given domain and returns the records
@@ -51,20 +59,18 @@ func (r *systemTTLResolver) LookupTXT(ctx context.Context, domain string) ([]str
 	msg.SetQuestion(domain, dns.TypeTXT)
 	msg.RecursionDesired = true
 
-	udp := &dns.Client{Timeout: resolveTimeout(ctx)}
-
-	var (
-		resp *dns.Msg
-		err  error
-	)
-	for _, ns := range r.ns.Get() {
-		resp, _, err = udp.ExchangeContext(ctx, msg, ns)
-		if err == nil {
-			break
-		}
-	}
+	servers := r.servers()
+	resp, err := exchangeWithFallback(ctx, "", msg, servers)
 	if err != nil {
 		return nil, 0, err
+	}
+
+	// TCP fallback when the UDP response was truncated.
+	if resp.Truncated {
+		resp, err = exchangeWithFallback(ctx, "tcp", msg, servers)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 
 	switch resp.Rcode {
@@ -80,20 +86,6 @@ func (r *systemTTLResolver) LookupTXT(ctx context.Context, domain string) ([]str
 		return nil, 0, &net.DNSError{
 			Err:  dns.RcodeToString[resp.Rcode],
 			Name: domain,
-		}
-	}
-
-	// TCP fallback when the UDP response was truncated.
-	if resp.Truncated {
-		tcp := &dns.Client{Net: "tcp", Timeout: resolveTimeout(ctx)}
-		for _, ns := range r.ns.Get() {
-			resp, _, err = tcp.ExchangeContext(ctx, msg, ns)
-			if err == nil {
-				break
-			}
-		}
-		if err != nil {
-			return nil, 0, err
 		}
 	}
 
@@ -126,14 +118,64 @@ func (r *systemTTLResolver) LookupTXT(ctx context.Context, domain string) ([]str
 	return txts, minTTL, nil
 }
 
+// exchangeWithFallback queries nameservers in order until one returns a
+// definitive response (NOERROR or NXDOMAIN), dividing any remaining deadline
+// across the servers that have not been asked yet.
+func exchangeWithFallback(ctx context.Context, netProto string, msg *dns.Msg, servers []string) (*dns.Msg, error) {
+	if len(servers) == 0 {
+		return nil, &net.DNSError{Err: "no nameservers configured", Name: msg.Question[0].Name}
+	}
+	var (
+		lastResp *dns.Msg
+		lastErr  error
+	)
+	for i, ns := range servers {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
+		}
+		client := &dns.Client{
+			Net:     netProto,
+			Timeout: resolveTimeout(ctx, len(servers)-i),
+		}
+		resp, _, err := client.ExchangeContext(ctx, msg, ns)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError {
+			return resp, nil
+		}
+		lastResp = resp
+		lastErr = nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	if lastResp != nil {
+		return lastResp, nil
+	}
+	return nil, ctx.Err()
+}
+
 // resolveTimeout returns a deadline-aware timeout for an individual DNS
-// exchange, capped at 5 s so we never block for too long on a single query.
-func resolveTimeout(ctx context.Context) time.Duration {
+// exchange, capped at 5 s and split across remainingServers so a silent server
+// does not consume the whole budget.
+func resolveTimeout(ctx context.Context, remainingServers int) time.Duration {
 	const maxTimeout = 5 * time.Second
+	timeout := maxTimeout
 	if dl, ok := ctx.Deadline(); ok {
-		if rem := time.Until(dl); rem < maxTimeout {
-			return rem
+		if rem := time.Until(dl); rem < timeout {
+			timeout = rem
 		}
 	}
-	return maxTimeout
+	if timeout <= 0 {
+		return 0
+	}
+	if remainingServers > 1 {
+		timeout /= time.Duration(remainingServers)
+	}
+	return timeout
 }
