@@ -830,3 +830,30 @@ func TestFromDBKeepsFrameRowWhenAuthorityReadFails(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestUnwindFailsWhenAuthorityReadFails(t *testing.T) {
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	auth, authority := newTestAuthorization(t, pool, 0)
+	announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, authority, 0, testDelegation.Bytes)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 1, auth))
+	pool._stateCache = &failingCodeCache{Cache: pool._stateCache, addr: authority, err: errors.New("code read failed")}
+
+	var unwound TxnSlots
+	unwound.Append(newTestSenderTxnSlot(t, authority, 0), authority[:], false)
+	change := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
+	change.ChangeBatch[0].BlockHeight = 2
+	require.Error(t, pool.OnNewBlock(ctx, change, unwound, TxnSlots{}, TxnSlots{}),
+		"the block update must be retried instead of dropping the unwound transaction")
+}
+
+func TestAuthorityWithMissingCodeRejectsOnlyItsTransaction(t *testing.T) {
+	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	other := common.Address{3}
+	announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, other, 0, nil)
+	auth, authority := newTestAuthorization(t, pool, 0)
+	announceAccountState(t, pool, 2, remoteproto.Direction_FORWARD, authority, 0, testDelegation.Bytes)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 1, auth))
+	pool._stateCache = &failingCodeCache{Cache: pool._stateCache, addr: authority}
+
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrGetSenderInfo}, submitSetCode(t, pool, other, 2, auth))
+}

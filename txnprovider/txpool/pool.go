@@ -2514,6 +2514,9 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 		}
 		mt := newMetaTxn(txn, newTxns.IsLocal[i], blockNum)
 		if reason := p.addLocked(cacheView, mt, &announcements, cells); reason != txpoolcfg.NotSet {
+			if reason == txpoolcfg.ErrGetSenderInfo {
+				return announcements, fmt.Errorf("restoring unwound txn %x: %s", txn.IDHash, reason)
+			}
 			p.deletedTxns = append(p.deletedTxns, mt)
 			continue
 		}
@@ -2643,6 +2646,9 @@ func (p *TxPool) authorizationReserves(view kvcache.CacheView, a AuthAndNonce, r
 	if err != nil {
 		return false, err
 	}
+	if len(code) == 0 {
+		return false, fmt.Errorf("missing authority code %s at %x", codeHash, a.authority)
+	}
 	return types.EcrecoverCodeAllowed(code), nil
 }
 
@@ -2651,7 +2657,7 @@ func (p *TxPool) authorizationReserves(view kvcache.CacheView, a AuthAndNonce, r
 func (p *TxPool) authorityReservedReason(view kvcache.CacheView, a AuthAndNonce, replaced *metaTxn) txpoolcfg.DiscardReason {
 	reserved, err := p.authorizationReserves(view, a, replaced)
 	if err != nil {
-		p.logger.Warn("[txpool] authority state", "authority", a.authority, "err", err)
+		p.logger.Debug("[txpool] authority state", "authority", a.authority, "err", err)
 		return txpoolcfg.ErrGetSenderInfo
 	}
 	if reserved {
@@ -2705,7 +2711,9 @@ func (p *TxPool) addLocked(view kvcache.CacheView, mt *metaTxn, announcements *A
 				return txpoolcfg.InvalidAuthorizationNonce
 			}
 			if reason := p.authorityReservedReason(view, a, found); reason != txpoolcfg.NotSet {
-				p.logger.Debug("setCodeTxn ", "duplicateAuthority", a.authority, "nonce", a.nonce, "txn", fmt.Sprintf("%x", mt.TxnSlot.IDHash))
+				if reason == txpoolcfg.ErrAuthorityReserved {
+					p.logger.Debug("setCodeTxn ", "duplicateAuthority", a.authority, "nonce", a.nonce, "txn", fmt.Sprintf("%x", mt.TxnSlot.IDHash))
+				}
 				return reason
 			}
 		}
