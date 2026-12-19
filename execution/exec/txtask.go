@@ -123,12 +123,12 @@ func (r *TxResult) CreateReceipt(txIndex int, cumulativeGasUsed uint64, firstLog
 		FirstLogIndexWithinBlock: firstLogIndex,
 	}
 	receipt.SetLogs(r.Logs)
-
 	for _, l := range receipt.Logs {
 		l.TxHash = receipt.TxHash
 		l.BlockNumber = hexutil.Uint64(blockNum)
 		l.BlockHash = receipt.BlockHash
 	}
+	receipt.Bloom = types.CreateBloom(types.Receipts{receipt})
 	if r.ExecutionResult.Failed() {
 		receipt.Status = types.ReceiptStatusFailed
 	} else {
@@ -565,7 +565,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		}()
 
 		if result.Err == nil {
-			result.Logs = ts.GetLogs(t.TxIndex, t.TxHash(), t.BlockNumber(), t.BlockHash())
+			result.Logs = ts.GetRawLogs(t.TxIndex)
 		}
 
 	}

@@ -178,7 +178,7 @@ func DeriveBlockReceipts(
 // DeriveFields populates BlockHash, FirstLogIndexWithinBlock, and (when
 // missing) Bloom on each receipt. ApplyTransactionWithEVM sets most receipt
 // fields, but the first-log-index needs a second pass once all receipts are
-// known, and finalize-produced or cache-read receipts arrive without a bloom.
+// known, and cache-read receipts arrive without a bloom.
 func DeriveFields(receipts types.Receipts, blockHash common.Hash) {
 	for i, receipt := range receipts {
 		receipt.BlockHash = blockHash
