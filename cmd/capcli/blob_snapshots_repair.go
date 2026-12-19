@@ -203,23 +203,27 @@ func restoreBlobSegment(dirs datadir.Dirs, backup string) error {
 		}
 		segs = append(segs, seg)
 	}
-	// A segment of the range in snapshots, at any version, is a rebuilt one, so the files of that range there are new.
-	for i := range segs {
-		seg := &segs[i]
-		segMask := snaptype.BlobSidecars.FileMask(seg.From, seg.To)
-		installed, err := dir.Glob(filepath.Join(dirs.Snap, segMask))
-		if err != nil {
-			return err
-		}
-		if len(installed) == 0 {
-			continue
-		}
-		idx := snaptype.IdxFileMask(seg.From, seg.To, snaptype.CaplinIndexes.BlobSidecarSlot.Name)
-		for _, mask := range []string{segMask, segMask + ".torrent", idx, idx + ".torrent"} {
-			if err := dir.RemoveFilesByMask(filepath.Join(dirs.Snap, mask)); err != nil {
-				return err
+	// The work dir exists only once every original is in the backup, so the files of these ranges in snapshots are new.
+	work := filepath.Join(backup, "blobs")
+	if _, err := os.Stat(work); err == nil {
+		for i := range segs {
+			seg := &segs[i]
+			segMask := snaptype.BlobSidecars.FileMask(seg.From, seg.To)
+			idx := snaptype.IdxFileMask(seg.From, seg.To, snaptype.CaplinIndexes.BlobSidecarSlot.Name)
+			for _, mask := range []string{segMask, segMask + ".torrent", idx, idx + ".torrent"} {
+				if err := dir.RemoveFilesByMask(filepath.Join(dirs.Snap, mask)); err != nil {
+					return err
+				}
 			}
 		}
+		if err := dir.FsyncDir(dirs.Snap); err != nil {
+			return err
+		}
+		if err := errors.Join(dir.RemoveAll(work), dir.FsyncDir(backup)); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	for i := range segs {
 		if err := os.Rename(segs[i].Path, filepath.Join(dirs.Snap, filepath.Base(segs[i].Path))); err != nil {
@@ -231,11 +235,23 @@ func restoreBlobSegment(dirs datadir.Dirs, backup string) error {
 		if name == "blobs" || strings.HasSuffix(name, ".seg") {
 			continue
 		}
-		if err := os.Rename(filepath.Join(backup, name), filepath.Join(dirs.Snap, name)); err != nil {
+		if err := renameOverReadOnly(filepath.Join(backup, name), filepath.Join(dirs.Snap, name)); err != nil {
 			return err
 		}
 	}
+	if err := dir.FsyncDir(dirs.Snap); err != nil {
+		return err
+	}
 	return dir.RemoveAll(backup)
+}
+
+func renameOverReadOnly(from, to string) error {
+	if info, err := os.Stat(to); err == nil && info.Mode().Perm()&0o200 == 0 {
+		if err := os.Chmod(to, info.Mode()|0o200); err != nil {
+			return err
+		}
+	}
+	return os.Rename(from, to)
 }
 
 func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, from, to uint64, rebuild func(name, backup string) error) (err error) {
@@ -283,13 +299,25 @@ func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, from, to uint64,
 			return err
 		}
 	}
+	if err := os.Mkdir(filepath.Join(backup, "blobs"), 0o700); err != nil {
+		return err
+	}
+	if err := errors.Join(dir.FsyncDir(backup), dir.FsyncDir(dirs.Snap), dir.FsyncDir(dirs.DataDir)); err != nil {
+		return err
+	}
 	if err := rebuild(seg, backup); err != nil {
 		return err
 	}
 	if err := updateBlobTorrents(ctx, dirs, backup, map[string]string{seg: segMask, snaptype.BlobSidecars.IdxFileNames(from, to)[0]: idx}); err != nil {
 		return err
 	}
+	if err := dir.FsyncDir(dirs.Snap); err != nil {
+		return err
+	}
 	if err := os.Rename(backup, backup+".done"); err != nil {
+		return err
+	}
+	if err := dir.FsyncDir(dirs.DataDir); err != nil {
 		return err
 	}
 	if err := dir.RemoveAll(backup + ".done"); err != nil {
@@ -350,7 +378,11 @@ func updateBlobTorrents(ctx context.Context, dirs datadir.Dirs, backup string, m
 	if err != nil {
 		return err
 	}
-	if err := os.Link(path, filepath.Join(backup, datadir.PreverifiedFileName)); err != nil {
+	saved := filepath.Join(backup, datadir.PreverifiedFileName)
+	if err := os.Link(path, saved); err != nil {
+		return err
+	}
+	if err := dir.FsyncDir(backup); err != nil {
 		return err
 	}
 	tmp, err := dir.CreateTemp(filepath.Join(work, datadir.PreverifiedFileName))
@@ -365,5 +397,8 @@ func updateBlobTorrents(ctx context.Context, dirs datadir.Dirs, backup string, m
 	if err := os.Chmod(path, info.Mode()|0o200); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	return os.Chmod(saved, info.Mode())
 }

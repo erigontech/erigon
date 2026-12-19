@@ -750,18 +750,74 @@ func TestBlobSnapshotsRepairRollsBackUnencodableLock(t *testing.T) {
 }
 
 func TestBlobSnapshotsRepairRollsBackFailedCommit(t *testing.T) {
+	for _, mode := range []os.FileMode{0o600, 0o444} {
+		t.Run(mode.String(), func(t *testing.T) {
+			f := newBloblessRepairFixture(t)
+			names := repairFiles(f.from)
+			pins := map[string]string{names[0]: "3fe3c8bedc2c60447ce4080b685f13db2d4b0d53"}
+			require.NoError(t, os.WriteFile(f.dirs.PreverifiedPath(), downloader.BuildTomlFromMap(pins), mode))
+			lock, err := os.Stat(f.dirs.PreverifiedPath())
+			require.NoError(t, err)
+			before := repairTree(t, f.dirs.Snap)
+			err = replaceBlobSegment(t.Context(), f.dirs, f.from, f.to, func(name, backup string) error {
+				writeCapcliSnapshotSegment(t, f.dirs, snaptype.BlobSidecars, f.from, f.to, func(uint64) []byte { return nil })
+				return os.MkdirAll(backup+".done/blocked", 0o700)
+			})
+			require.ErrorContains(t, err, "blob-repair.done")
+			require.Equal(t, before, repairTree(t, f.dirs.Snap))
+			require.NoDirExists(t, filepath.Join(f.dirs.DataDir, "blob-repair"))
+			restored, err := os.Stat(f.dirs.PreverifiedPath())
+			require.NoError(t, err)
+			require.Equal(t, lock.Mode().Perm(), restored.Mode().Perm())
+		})
+	}
+}
+
+func TestBlobSnapshotsRepairRecoversTwoSegmentVersions(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		moved int
+	}{
+		{"backup interrupted", 0},
+		{"restore interrupted", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBloblessRepairFixture(t)
+			names := repairFiles(f.from)[:2]
+			for _, name := range names {
+				data, err := os.ReadFile(filepath.Join(f.dirs.Snap, name))
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(filepath.Join(f.dirs.Snap, olderVersionName(name)), data, 0o644))
+			}
+			before := repairTree(t, f.dirs.Snap)
+			backup := filepath.Join(f.dirs.DataDir, "blob-repair")
+			require.NoError(t, os.Mkdir(backup, 0o700))
+			segs := []string{olderVersionName(names[0]), names[0]}
+			for _, name := range []string{olderVersionName(names[1]), names[1], segs[tc.moved]} {
+				require.NoError(t, os.Rename(filepath.Join(f.dirs.Snap, name), filepath.Join(backup, name)))
+			}
+			require.Error(t, f.run(t, f.from, f.to+2*repairSpan, "http://beacon.example"))
+			require.NoDirExists(t, backup)
+			require.Equal(t, before, repairTree(t, f.dirs.Snap))
+		})
+	}
+}
+
+func TestBlobSnapshotsRepairRemovesInstalledTorrentsAfterInterruptedCleanup(t *testing.T) {
 	f := newBloblessRepairFixture(t)
 	names := repairFiles(f.from)
-	pins := map[string]string{names[0]: "3fe3c8bedc2c60447ce4080b685f13db2d4b0d53"}
-	require.NoError(t, os.WriteFile(f.dirs.PreverifiedPath(), downloader.BuildTomlFromMap(pins), 0o600))
 	before := repairTree(t, f.dirs.Snap)
-	err := replaceBlobSegment(t.Context(), f.dirs, f.from, f.to, func(name, backup string) error {
-		writeCapcliSnapshotSegment(t, f.dirs, snaptype.BlobSidecars, f.from, f.to, func(uint64) []byte { return nil })
-		return os.MkdirAll(backup+".done/blocked", 0o700)
-	})
-	require.ErrorContains(t, err, "blob-repair.done")
+	backup := filepath.Join(f.dirs.DataDir, "blob-repair")
+	require.NoError(t, os.MkdirAll(filepath.Join(backup, "blobs"), 0o700))
+	for _, name := range names[:2] {
+		require.NoError(t, os.Rename(filepath.Join(f.dirs.Snap, name), filepath.Join(backup, name)))
+	}
+	for _, name := range names[2:] {
+		writeSegment(t, f.dirs, name)
+	}
+	require.Error(t, f.run(t, f.from, f.to+2*repairSpan, "http://beacon.example"))
+	require.NoDirExists(t, backup)
 	require.Equal(t, before, repairTree(t, f.dirs.Snap))
-	require.NoDirExists(t, filepath.Join(f.dirs.DataDir, "blob-repair"))
 }
 
 func olderVersionName(name string) string {
