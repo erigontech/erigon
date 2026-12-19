@@ -1902,7 +1902,7 @@ func TestFinalizedWritesRemovalVerdictIgnoresSpeculativeDestruct(t *testing.T) {
 	contract.Nonce = 1
 	contract.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
 	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{target: &contract}}
-	rules := &chain.Rules{IsSpuriousDragon: true, IsByzantium: true, IsBerlin: true, IsLondon: true}
+	rules := &chain.Rules{IsSpuriousDragon: true}
 	vm := NewVersionMap(nil)
 
 	ts := NewWithVersionMap(reader, vm)
@@ -1920,12 +1920,9 @@ func TestFinalizedWritesRemovalVerdictIgnoresSpeculativeDestruct(t *testing.T) {
 	destructor.WithTxContext(1, 1)
 	_, err = destructor.Selfdestruct(target, false)
 	require.NoError(t, err)
-	speculative, err := destructor.FinalizedWrites(rules)
-	require.NoError(t, err)
-	vm.FlushWrites(speculative, false)
+	vm.FlushWrites(finalizedWrites(t, destructor, rules), false)
 
-	writes, err := ts.FinalizedWrites(rules)
-	require.NoError(t, err)
+	writes := finalizedWrites(t, ts, rules)
 	_, removed := writes.GetSelfDestruct(target)
 	require.False(t, removed, "tx 2 only wrote the storage of a contract its reads saw live")
 	stored, ok := writes.GetStorage(target, slot)
@@ -1939,7 +1936,7 @@ func TestFinalizedWritesRemovalVerdictIgnoresSpeculativeNonce(t *testing.T) {
 	target := accounts.InternAddress(common.HexToAddress("0xe5"))
 	empty := accounts.NewAccount()
 	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{target: &empty}}
-	rules := &chain.Rules{IsSpuriousDragon: true, IsByzantium: true, IsBerlin: true, IsLondon: true}
+	rules := &chain.Rules{IsSpuriousDragon: true}
 	vm := NewVersionMap(nil)
 
 	ts := NewWithVersionMap(reader, vm)
@@ -1951,12 +1948,9 @@ func TestFinalizedWritesRemovalVerdictIgnoresSpeculativeNonce(t *testing.T) {
 	defer speculative.Close()
 	speculative.WithTxContext(1, 1)
 	require.NoError(t, speculative.SetNonce(target, 1, tracing.NonceChangeEoACall))
-	speculativeWrites, err := speculative.FinalizedWrites(rules)
-	require.NoError(t, err)
-	vm.FlushWrites(speculativeWrites, false)
+	vm.FlushWrites(finalizedWrites(t, speculative, rules), false)
 
-	writes, err := ts.FinalizedWrites(rules)
-	require.NoError(t, err)
+	writes := finalizedWrites(t, ts, rules)
 	_, removed := writes.GetSelfDestruct(target)
 	require.True(t, removed, "tx 2 touched an account its reads saw empty")
 }
