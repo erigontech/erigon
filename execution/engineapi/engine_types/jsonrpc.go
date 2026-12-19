@@ -19,6 +19,7 @@ package engine_types
 import (
 	"encoding/binary"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
@@ -53,6 +54,96 @@ type ExecutionPayload struct {
 	SlotNumber      *hexutil.Uint64       `json:"slotNumber,omitempty"`
 	BlockAccessList *hexutil.Bytes        `json:"blockAccessList,omitempty"`
 	SSZVersion      clparams.StateVersion `json:"-"`
+}
+
+func (p *ExecutionPayload) UnmarshalRPCArgument(input []byte) error {
+	type withdrawal struct {
+		Index     *hexutil.Uint64 `json:"index"`
+		Validator *hexutil.Uint64 `json:"validatorIndex"`
+		Address   *common.Address `json:"address"`
+		Amount    *hexutil.Uint64 `json:"amount"`
+	}
+	var dec struct {
+		ExecutionPayload
+		ParentHash   *common.Hash    `json:"parentHash"`
+		FeeRecipient *common.Address `json:"feeRecipient"`
+		StateRoot    *common.Hash    `json:"stateRoot"`
+		ReceiptsRoot *common.Hash    `json:"receiptsRoot"`
+		LogsBloom    *hexutil.Bytes  `json:"logsBloom"`
+		PrevRandao   *common.Hash    `json:"prevRandao"`
+		BlockNumber  *hexutil.Uint64 `json:"blockNumber"`
+		GasLimit     *hexutil.Uint64 `json:"gasLimit"`
+		GasUsed      *hexutil.Uint64 `json:"gasUsed"`
+		Timestamp    *hexutil.Uint64 `json:"timestamp"`
+		ExtraData    *hexutil.Bytes  `json:"extraData"`
+		BlockHash    *common.Hash    `json:"blockHash"`
+		Withdrawals  []*withdrawal   `json:"withdrawals"`
+	}
+	if err := jsonv2.Unmarshal(input, &dec, json.DefaultOptionsV1(), jsonv2.MatchCaseInsensitiveNames(false)); err != nil {
+		return err
+	}
+	switch {
+	case dec.ParentHash == nil:
+		return errors.New("missing parentHash")
+	case dec.FeeRecipient == nil:
+		return errors.New("missing feeRecipient")
+	case dec.StateRoot == nil:
+		return errors.New("missing stateRoot")
+	case dec.ReceiptsRoot == nil:
+		return errors.New("missing receiptsRoot")
+	case dec.LogsBloom == nil:
+		return errors.New("missing logsBloom")
+	case dec.PrevRandao == nil:
+		return errors.New("missing prevRandao")
+	case dec.BlockNumber == nil:
+		return errors.New("missing blockNumber")
+	case dec.GasLimit == nil:
+		return errors.New("missing gasLimit")
+	case dec.GasUsed == nil:
+		return errors.New("missing gasUsed")
+	case dec.Timestamp == nil:
+		return errors.New("missing timestamp")
+	case dec.ExtraData == nil:
+		return errors.New("missing extraData")
+	case dec.BaseFeePerGas == nil:
+		return errors.New("missing baseFeePerGas")
+	case dec.BlockHash == nil:
+		return errors.New("missing blockHash")
+	case dec.Transactions == nil:
+		return errors.New("missing transactions")
+	}
+	*p = dec.ExecutionPayload
+	p.ParentHash = *dec.ParentHash
+	p.FeeRecipient = *dec.FeeRecipient
+	p.StateRoot = *dec.StateRoot
+	p.ReceiptsRoot = *dec.ReceiptsRoot
+	p.LogsBloom = *dec.LogsBloom
+	p.PrevRandao = *dec.PrevRandao
+	p.BlockNumber = *dec.BlockNumber
+	p.GasLimit = *dec.GasLimit
+	p.GasUsed = *dec.GasUsed
+	p.Timestamp = *dec.Timestamp
+	p.ExtraData = *dec.ExtraData
+	p.BlockHash = *dec.BlockHash
+	if dec.Withdrawals != nil {
+		p.Withdrawals = make([]*types.Withdrawal, len(dec.Withdrawals))
+		for i, w := range dec.Withdrawals {
+			switch {
+			case w == nil:
+				return fmt.Errorf("null withdrawal at index %d", i)
+			case w.Index == nil:
+				return fmt.Errorf("missing withdrawals[%d].index", i)
+			case w.Validator == nil:
+				return fmt.Errorf("missing withdrawals[%d].validatorIndex", i)
+			case w.Address == nil:
+				return fmt.Errorf("missing withdrawals[%d].address", i)
+			case w.Amount == nil:
+				return fmt.Errorf("missing withdrawals[%d].amount", i)
+			}
+			p.Withdrawals[i] = &types.Withdrawal{Index: *w.Index, Validator: *w.Validator, Address: *w.Address, Amount: *w.Amount}
+		}
+	}
+	return nil
 }
 
 // ForkChoiceState is the head/safe/finalized triple of engine_forkchoiceUpdated.
