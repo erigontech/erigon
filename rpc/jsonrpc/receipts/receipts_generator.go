@@ -394,14 +394,23 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 		evm = protocol.CreateEVM(cfg, protocol.GetHashFn(genEnv.header, genEnv.getHeader), g.engine, accounts.NilAddress, genEnv.ts, genEnv.header, vm.Config{})
 		ctx, cancel := context.WithTimeout(ctx, g.evmTimeout)
 		defer cancel()
-		defer context.AfterFunc(ctx, evm.Cancel)()
 
 		// re-run previous txs of the block, each on its own state over the shared store
 		for txnIndex := range index {
+			if testHookBeforeReplayTx != nil {
+				testHookBeforeReplayTx(txnIndex)
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			default:
+			}
 			currTxn := postState.Txns[txnIndex]
 
 			cur := state.AcquireExec(reader, bs, blockNum, txnIndex)
-			_, err := protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, cur, genEnv.header, currTxn, genEnv.gasUsed, vm.Config{}, evm)
+			_, err := applyCancellable(ctx, evm, func() (*types.Receipt, error) {
+				return protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, cur, genEnv.header, currTxn, genEnv.gasUsed, vm.Config{}, evm)
+			})
 			if err != nil {
 				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("ReceiptGen.GetReceipts: bn=%d, txnIdx=%d, %w", blockNum, txnIndex, err)
@@ -1027,6 +1036,10 @@ func (w *blockWrites) touchAll() error {
 // applyCancellable runs apply with the EVM wired to ctx: a cancelled context aborts it
 // mid-opcode, so a gas-heavy transaction does not run on after the caller has given up. The
 // callback is deregistered when apply returns, which a defer in the caller's loop would not do.
+// testHookBeforeReplayTx, when set by a test, runs before each transaction of the
+// commitment-history replay in GetReceipt.
+var testHookBeforeReplayTx func(txnIndex int)
+
 func applyCancellable(ctx context.Context, evm *vm.EVM, apply func() (*types.Receipt, error)) (*types.Receipt, error) {
 	defer context.AfterFunc(ctx, evm.Cancel)()
 	return apply()
