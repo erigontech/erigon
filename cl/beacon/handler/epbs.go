@@ -564,7 +564,7 @@ func payloadAttestationPTCPositions(ptc []uint64) map[uint64][]int {
 // [New in Gloas:EIP7732]
 func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWriter, r *http.Request) {
 	if _, err := gloasOrLaterVersionHeader(r); err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
 		return
 	}
 	var req []*cltypes.PayloadAttestationMessage
@@ -579,7 +579,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 	case "application/octet-stream":
 		octets, err := io.ReadAll(limitedRequestBody(w, r, maxPayloadAttestationMessagesSSZSize(a.beaconChainCfg)))
 		if err != nil {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
 			return
 		}
 		// Each PayloadAttestationMessage is fixed-size SSZ.
@@ -588,8 +588,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 			Data: new(cltypes.PayloadAttestationData),
 		}).EncodingSizeSSZ()
 		if len(octets)%msgSize != 0 {
-			beaconhttp.NewEndpointError(http.StatusBadRequest,
-				fmt.Errorf("SSZ body length %d is not a multiple of PayloadAttestationMessage size %d", len(octets), msgSize)).WriteTo(w)
+			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest,
+				fmt.Errorf("SSZ body length %d is not a multiple of PayloadAttestationMessage size %d", len(octets), msgSize)))
 			return
 		}
 		count := len(octets) / msgSize
@@ -597,8 +597,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 		for i := range count {
 			msg := &cltypes.PayloadAttestationMessage{}
 			if err := msg.DecodeSSZStrict(octets[i*msgSize:(i+1)*msgSize], int(clparams.GloasVersion)); err != nil {
-				beaconhttp.NewEndpointError(http.StatusBadRequest,
-					fmt.Errorf("failed to decode SSZ PayloadAttestationMessage at index %d: %w", i, err)).WriteTo(w)
+				writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest,
+					fmt.Errorf("failed to decode SSZ PayloadAttestationMessage at index %d: %w", i, err)))
 				return
 			}
 			req = append(req, msg)
@@ -606,20 +606,20 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 	case "application/json":
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEpbsJSONSize))
 		if err := decoder.Decode(&req); err != nil {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
 			return
 		}
 		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("request body contains trailing data")).WriteTo(w)
+			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("request body contains trailing data")))
 			return
 		}
 		if err := checkNoNullElements(req); err != nil {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
 			return
 		}
 		if uint64(len(req)) > a.beaconChainCfg.PtcSize {
-			beaconhttp.NewEndpointError(http.StatusBadRequest,
-				fmt.Errorf("payload attestation count %d exceeds %d", len(req), a.beaconChainCfg.PtcSize)).WriteTo(w)
+			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest,
+				fmt.Errorf("payload attestation count %d exceeds %d", len(req), a.beaconChainCfg.PtcSize)))
 			return
 		}
 	default:
@@ -725,7 +725,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolProposerPreferences(w http.ResponseWrite
 // [New in Gloas:EIP7732]
 func (a *ApiHandler) PostEthV1ValidatorProposerPreferences(w http.ResponseWriter, r *http.Request) {
 	if _, err := gloasOrLaterVersionHeader(r); err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
 		return
 	}
 	reqs, ok := decodeProposerPreferencesRequest(w, r, true)
@@ -749,20 +749,20 @@ func decodeProposerPreferencesRequest(w http.ResponseWriter, r *http.Request, ca
 	case "application/octet-stream":
 		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(maxProposerPreferencesRequestItems*msgSize)))
 		if err != nil {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
 			return nil, false
 		}
 		if len(octets) == 0 || len(octets)%msgSize != 0 {
-			beaconhttp.NewEndpointError(http.StatusBadRequest,
-				fmt.Errorf("SSZ body length %d is not a multiple of SignedProposerPreferences size %d", len(octets), msgSize)).WriteTo(w)
+			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest,
+				fmt.Errorf("SSZ body length %d is not a multiple of SignedProposerPreferences size %d", len(octets), msgSize)))
 			return nil, false
 		}
 		reqs := make([]*cltypes.SignedProposerPreferences, 0, len(octets)/msgSize)
 		for i := 0; i < len(octets)/msgSize; i++ {
 			req := &cltypes.SignedProposerPreferences{}
 			if err := req.DecodeSSZ(octets[i*msgSize:(i+1)*msgSize], int(clparams.GloasVersion)); err != nil {
-				beaconhttp.NewEndpointError(http.StatusBadRequest,
-					fmt.Errorf("failed to decode SSZ SignedProposerPreferences at index %d: %w", i, err)).WriteTo(w)
+				writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest,
+					fmt.Errorf("failed to decode SSZ SignedProposerPreferences at index %d: %w", i, err)))
 				return nil, false
 			}
 			reqs = append(reqs, req)
@@ -771,29 +771,29 @@ func decodeProposerPreferencesRequest(w http.ResponseWriter, r *http.Request, ca
 	case "application/json":
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
 		if err != nil {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
 			return nil, false
 		}
 		var reqs []*cltypes.SignedProposerPreferences
 		if err := json.Unmarshal(body, &reqs); err == nil {
 			if err := checkNoNullElements(reqs); err != nil {
-				beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+				writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
 				return nil, false
 			}
 			if len(reqs) > maxProposerPreferencesRequestItems {
-				beaconhttp.NewEndpointError(http.StatusBadRequest,
-					fmt.Errorf("proposer preferences count %d exceeds %d", len(reqs), maxProposerPreferencesRequestItems)).WriteTo(w)
+				writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest,
+					fmt.Errorf("proposer preferences count %d exceeds %d", len(reqs), maxProposerPreferencesRequestItems)))
 				return nil, false
 			}
 			return reqs, true
 		}
 		if canonical {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("proposer preferences request must be a JSON array")).WriteTo(w)
+			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("proposer preferences request must be a JSON array")))
 			return nil, false
 		}
 		req := &cltypes.SignedProposerPreferences{}
 		if err := json.Unmarshal(body, req); err != nil {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
 			return nil, false
 		}
 		return []*cltypes.SignedProposerPreferences{req}, true
@@ -831,7 +831,7 @@ func (a *ApiHandler) recordPreferredFeeRecipients(reqs []*cltypes.SignedProposer
 
 func (a *ApiHandler) postProposerPreferences(w http.ResponseWriter, r *http.Request, reqs []*cltypes.SignedProposerPreferences) {
 	if len(reqs) == 0 {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("empty proposer preferences request")).WriteTo(w)
+		writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("empty proposer preferences request")))
 		return
 	}
 	failures := make([]poolingFailure, 0)
