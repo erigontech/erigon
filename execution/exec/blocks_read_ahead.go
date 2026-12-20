@@ -654,13 +654,17 @@ func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns type
 				// Warm To account and its code if it has one
 				if toAddr := txn.GetTo(); toAddr != nil {
 					to := accounts.InternAddress(*toAddr)
-					acct, err := stateReader.ReadAccountData(to)
-					if err != nil {
-						log.Warn("[warmTxns] account read failed", "worker", w, "tx", txIdx, "address", to, "err", err)
-					} else if acct != nil && !acct.CodeHash.IsEmpty() {
-						if _, err := stateReader.ReadAccountCode(to); err != nil {
-							log.Warn("[warmTxns] code read failed", "worker", w, "tx", txIdx, "address", to, "err", err)
-						}
+					if err := warmAccountAndCode(stateReader, to); err != nil {
+						log.Warn("[warmTxns] read failed", "worker", w, "tx", txIdx, "address", to, "err", err)
+					}
+				}
+				for _, a := range calldataAddresses(txn.GetData()) {
+					if err := workerCtx.Err(); err != nil {
+						return err
+					}
+					addr := accounts.InternAddress(a)
+					if err := warmAccountAndCode(stateReader, addr); err != nil {
+						log.Warn("[warmTxns] calldata read failed", "worker", w, "tx", txIdx, "address", addr, "err", err)
 					}
 				}
 				// Warm transaction access list accounts and their code
@@ -669,13 +673,8 @@ func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns type
 						return err
 					}
 					addr := accounts.InternAddress(entry.Address)
-					acct, err := stateReader.ReadAccountData(addr)
-					if err != nil {
-						log.Warn("[warmTxns] access-list account read failed", "worker", w, "tx", txIdx, "address", addr, "err", err)
-					} else if acct != nil && !acct.CodeHash.IsEmpty() {
-						if _, err := stateReader.ReadAccountCode(addr); err != nil {
-							log.Warn("[warmTxns] access-list code read failed", "worker", w, "tx", txIdx, "address", addr, "err", err)
-						}
+					if err := warmAccountAndCode(stateReader, addr); err != nil {
+						log.Warn("[warmTxns] access-list read failed", "worker", w, "tx", txIdx, "address", addr, "err", err)
 					}
 					for _, slot := range entry.StorageKeys {
 						if err := workerCtx.Err(); err != nil {
@@ -692,6 +691,36 @@ func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns type
 		})
 	}
 	return wg.Wait()
+}
+
+func warmAccountAndCode(r *state.ReaderV3, addr accounts.Address) error {
+	acct, err := r.ReadAccountData(addr)
+	if err != nil {
+		return fmt.Errorf("account: %w", err)
+	}
+	if acct != nil && !acct.CodeHash.IsEmpty() {
+		if _, err := r.ReadAccountCode(addr); err != nil {
+			return fmt.Errorf("code: %w", err)
+		}
+	}
+	return nil
+}
+
+// maxCalldataAddresses bounds the reads one transaction's arguments can add to the warmup.
+const maxCalldataAddresses = 16
+
+// calldataAddresses returns the ABI argument words of data that hold an address. Words below 2^128 are
+// skipped: they are amounts, indices or offsets far more often than addresses.
+func calldataAddresses(data []byte) []common.Address {
+	var addrs []common.Address
+	for i := 4; i+32 <= len(data) && len(addrs) < maxCalldataAddresses; i += 32 {
+		w := data[i : i+32]
+		if [12]byte(w[:12]) != [12]byte{} || [4]byte(w[12:16]) == [4]byte{} {
+			continue
+		}
+		addrs = append(addrs, common.BytesToAddress(w[12:]))
+	}
+	return addrs
 }
 
 func (bra *BlockReadAheader) ReadBodyWithTransactions(blockHash common.Hash) (*types.Body, bool) {

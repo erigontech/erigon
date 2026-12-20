@@ -17,6 +17,7 @@
 package exec
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -422,6 +423,34 @@ func TestWarmTxnsContinuesAfterReadError(t *testing.T) {
 	}
 	require.NoError(t, NewBlockReadAheader().warmTxns(ctx, readDB, txns, 1))
 	require.Equal(t, 2, tx.accountReads)
+}
+
+type accountKeysTx struct {
+	kv.TemporalTx
+	keys [][]byte
+}
+
+func (tx *accountKeysTx) GetLatest(domain kv.Domain, k []byte, _ kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	if domain == kv.AccountsDomain {
+		tx.keys = append(tx.keys, bytes.Clone(k))
+	}
+	return nil, 0, nil
+}
+
+func TestWarmTxnsReadsCalldataAddresses(t *testing.T) {
+	ctx := t.Context()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	baseTx, err := db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer baseTx.Rollback()
+	tx := &accountKeysTx{TemporalTx: baseTx}
+	to, arg := common.Address{19: 1}, common.HexToAddress("0xdAC17F958D2ee523a2206206994597C13D831ec7")
+	data := append([]byte{0xa9, 0x05, 0x9c, 0xbb}, common.LeftPadBytes(arg[:], 32)...)
+	data = append(data, common.LeftPadBytes([]byte{0x01, 0x00}, 32)...)
+	txns := types.Transactions{types.NewTransaction(0, to, nil, 0, nil, data)}
+
+	require.NoError(t, NewBlockReadAheader().warmTxns(ctx, &singleTxRoDB{RoDB: db, tx: tx}, txns, 1))
+	require.Equal(t, [][]byte{to[:], arg[:]}, tx.keys)
 }
 
 func TestWarmTxnsStopsWithinAccessListStorage(t *testing.T) {
