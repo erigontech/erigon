@@ -1864,6 +1864,7 @@ func TestSimulatedBlockUnmarshalOverrideKeys(t *testing.T) {
 		{input: `{"stateOverrides":{"0xc100000000000000000000000000000000000000":{"balance":"0x1","bogusField":"0x1"}}}`, err: `unknown field "bogusField" in state override for 0xc100000000000000000000000000000000000000`},
 		{input: `{"stateOverrides":{"0xc000000000000000000000000000000000000000":{"Code":"0x00"}}}`},
 		{input: `{"stateOverrides":{"0xc000000000000000000000000000000000000000":{"code":"0x00","Code":"0x01"}}}`, err: `keys "Code" and "code" in state override for 0xC000000000000000000000000000000000000000 name the same field`},
+		{input: `{"stateOverrides":{"0xc000000000000000000000000000000000000000":{"state":{},"stateDiff":{}}}}`, err: `account 0xC000000000000000000000000000000000000000 has both 'state' and 'stateDiff'`},
 	} {
 		var b SimulatedBlock
 		err := json.Unmarshal([]byte(tc.input), &b)

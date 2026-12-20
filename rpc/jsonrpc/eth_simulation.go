@@ -119,6 +119,9 @@ func (b *SimulatedBlock) UnmarshalJSON(input []byte) error {
 			if err := json.Unmarshal(raw, &account); err != nil {
 				return err
 			}
+			if account.State != nil && account.StateDiff != nil {
+				return &rpc.InvalidParamsError{Message: fmt.Sprintf("account %s has both 'state' and 'stateDiff'", addr)}
+			}
 			overrides[accounts.InternAddress(addr)] = account
 		}
 		res.StateOverrides = &overrides
