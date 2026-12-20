@@ -295,6 +295,9 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 		contextPool.Put(evm.spareFrame)
 		evm.spareFrame = nil
 	}
+	if evm.depth == 1 && evm.outputs != nil {
+		evm.outputs.lent = nil
+	}
 }
 
 func (ctx *CallContext) useMdGas(gas uint64, t mdgas.MdGasType, tracer *tracing.Hooks, reason tracing.GasChangeReason) (ok bool) {
