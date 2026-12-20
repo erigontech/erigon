@@ -39,7 +39,6 @@ import (
 	"github.com/erigontech/erigon/eez/l1/post"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove"
-	"github.com/erigontech/erigon/eez/seqsig"
 	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -262,10 +261,9 @@ type emission struct {
 	cursor, sync uint64
 	// target is the L1 block of the bundle; time pins a steady slot's.
 	target post.Target
-	// block, with emitEffects, is the Sync block's hash and re the rich Sync
-	// block as the settlement read it; batch, proven, and bundle, its signed
-	// posting then its triggers, are staged for the block's commit.
-	block  common.Hash
+	// re, with emitEffects, is the rich Sync block as the settlement read it;
+	// batch, proven, and bundle, its signed posting then its triggers, are
+	// staged for the block's commit.
 	re     *richEffects
 	batch  *protocol.ProofSystemBatch
 	bundle []types.Transaction
@@ -375,16 +373,16 @@ func syncBudget(maxTxs int, maxGas uint64, attesters int) *composepb.BatchBudget
 // is taken next; with none, the slot answers an empty Sync block.
 func (s *Settlement) takeAnswer(ctx context.Context, e *emission, rich *composepb.RichSyncBlock, ts uint64) sequencer.Composed {
 	for rich != nil {
-		answered := emission{kind: emitEffects, cursor: e.cursor, sync: e.sync, target: e.target, block: richHash(rich)}
+		answered := emission{kind: emitEffects, cursor: e.cursor, sync: e.sync, target: e.target}
 		err := s.stage(ctx, &answered, rich, ts)
 		if err == nil {
-			s.outcome(answered, compose.SyncOutcome{Kind: compose.Staged, Batch: answered.bundle[0].Hash()})
+			s.composer.Outcome(compose.SyncOutcome{Kind: compose.Staged, Batch: answered.bundle[0].Hash()})
 			*e = answered
 			return sequencer.Composed{Block: answered.re.block}
 		}
 		s.logger.Warn("[eez] composed Sync block not posted", "event", "eez.composer.effects.failed",
 			"sync", e.sync, "held", len(rich.GetTxs()), "err", err)
-		rich = s.outcome(answered, failed(err))
+		rich = s.composer.Outcome(failed(err))
 	}
 	return sequencer.Composed{Empty: true}
 }
@@ -432,8 +430,8 @@ func (s *Settlement) SyncCommitted(ctx context.Context, sync *types.Header) {
 		return
 	}
 	if e.kind == emitEffects {
-		if sync.Hash() != e.block {
-			s.logger.Warn("[eez] committed Sync block is not the staged one", "event", "eez.composer.sync.mismatch", "number", e.sync, "hash", sync.Hash(), "staged", e.block)
+		if staged := e.re.block.Hash(); sync.Hash() != staged {
+			s.logger.Warn("[eez] committed Sync block is not the staged one", "event", "eez.composer.sync.mismatch", "number", e.sync, "hash", sync.Hash(), "staged", staged)
 			s.pending = e
 			s.abandon()
 			return
@@ -482,13 +480,6 @@ func (s *Settlement) abandon() {
 	s.logger.Warn("[eez] staged Sync block not committed, its transactions wait", "event", "eez.composer.sync.uncommitted",
 		"sync", e.sync, "held", len(e.re.txs))
 	s.dispose(Posted[BatchTx]{Height: e.sync, Post: e.bundle[0].Hash(), Terminal: e.re.block.Header(), Txs: batchTxs(e.re.txs)}, nil, 0)
-}
-
-// outcome sends o, what became of e's Sync block, and returns the rich
-// Sync block the composer offers in its place.
-func (s *Settlement) outcome(e emission, o compose.SyncOutcome) *composepb.RichSyncBlock {
-	o.Block = seqsig.BlockID{Number: e.sync, Hash: e.block}
-	return s.composer.Outcome(o)
 }
 
 // missingWitness reports a block whose witness the store lacks.
@@ -847,7 +838,7 @@ func (s *Settlement) dispose(p Posted[BatchTx], owed []BatchTx, how composepb.Tx
 	for _, tx := range owed {
 		d.Txs = append(d.Txs, &composepb.DisposedTx{Hash: tx.Hash[:], Disposition: how})
 	}
-	s.composer.Dispose(&composepb.Dispose{Dispositions: []*composepb.BatchDisposition{d}})
+	s.composer.Dispose(d)
 }
 
 // settle applies derivation's cursor to the ledger and returns it. A

@@ -35,9 +35,8 @@ type Composer interface {
 	// answered last, and returns another to take in its place, nil for none.
 	Outcome(o SyncOutcome) *composepb.RichSyncBlock
 	// Dispose applies recovery's charges on the held transactions of the
-	// batches it names, each named once. It may run while a ticket is
-	// answered.
-	Dispose(d *composepb.Dispose)
+	// batch it names, named once. It may run while a ticket is answered.
+	Dispose(b *composepb.BatchDisposition)
 }
 
 // OutcomeKind is what became of a rich Sync block the settlement took.
@@ -70,10 +69,9 @@ func (k OutcomeKind) String() string {
 	return "not_posted"
 }
 
-// SyncOutcome is what became of the rich Sync block Block.
+// SyncOutcome is what became of a rich Sync block.
 type SyncOutcome struct {
-	Block seqsig.BlockID
-	Kind  OutcomeKind
+	Kind OutcomeKind
 	// Batch is the staged batch, by its posting's hash.
 	Batch common.Hash
 	// Charge reports a provers' failure each of the block's transactions is
@@ -83,11 +81,11 @@ type SyncOutcome struct {
 	Culprit common.Hash
 }
 
-// Frame returns the outcome frame of o for its composer's ticket, nil when o
-// charges none of the block's transactions: the composer reads from the
+// Frame returns the outcome frame of o, block's, for its composer's ticket, nil
+// when o charges none of the block's transactions: the composer reads from the
 // chain whether the block joined it.
-func (o SyncOutcome) Frame(ticket uint64) *composepb.Outcome {
-	f := &composepb.Outcome{TicketId: &ticket, Block: &composepb.BlockRef{Number: &o.Block.Number, Hash: o.Block.Hash[:]}}
+func (o SyncOutcome) Frame(ticket uint64, block seqsig.BlockID) *composepb.Outcome {
+	f := &composepb.Outcome{TicketId: &ticket, Block: &composepb.BlockRef{Number: &block.Number, Hash: block.Hash[:]}}
 	switch o.Kind {
 	case ProverFailed:
 		f.Kind = &composepb.Outcome_ProverFailed{ProverFailed: &composepb.ProverFailed{ChargeAttempt: &o.Charge}}

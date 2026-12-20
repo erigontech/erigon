@@ -142,25 +142,6 @@ func TestPrefixesOfNativeWindow(t *testing.T) {
 	require.Equal(t, len(roots)-1, assembled)
 }
 
-// TestRichHash: a rich Sync block's block is named by its header alone,
-// whether or not the rest reads; a block holding no item names none.
-func TestRichHash(t *testing.T) {
-	f := newCrossFixture(t)
-	f.hold(t, 0, f.call.Source, f.call.Data)
-	fx := f.compose(t)
-	require.NotNil(t, fx)
-	sync := f.sealed(t, fx.txs)
-	rich, err := fx.richBlock(sync, 1)
-	require.NoError(t, err)
-	require.Equal(t, sync.Hash(), richHash(rich))
-	rich.L1Context = nil
-	require.Equal(t, sync.Hash(), richHash(rich))
-	for _, block := range [][]byte{nil, {0x80}, {0xc0}} {
-		rich.Block = block
-		require.Zero(t, richHash(rich), "%x", block)
-	}
-}
-
 // TestReadRichRefuses: a rich Sync block missing what the settlement reads
 // is refused.
 func TestReadRichRefuses(t *testing.T) {

@@ -27,13 +27,10 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
-// BatchTx is a held transaction as the settlement's ledger keeps it: what
-// compose.v1's BatchTx carries.
+// BatchTx is a held transaction as the settlement's ledger keeps it.
 type BatchTx struct {
 	Hash      common.Hash
-	Sender    common.Address
 	Direction Direction
-	Nonce     uint64
 }
 
 // batchTxs returns txs, a rich Sync block's, as the ledger keeps them.
@@ -44,7 +41,7 @@ func batchTxs(txs []*composepb.BatchTx) []BatchTx {
 		if tx.GetDirection() == composepb.Direction_DIRECTION_INBOUND {
 			d = Inbound
 		}
-		out[i] = BatchTx{Hash: common.BytesToHash(tx.GetHash()), Sender: common.BytesToAddress(tx.GetSender()), Direction: d, Nonce: tx.GetNonce()}
+		out[i] = BatchTx{Hash: common.BytesToHash(tx.GetHash()), Direction: d}
 	}
 	return out
 }

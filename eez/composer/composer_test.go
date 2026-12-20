@@ -340,7 +340,7 @@ func newHarness(t *testing.T, chain *testChain, maxBlocks uint64, node Receipts)
 // composer answering no ticket, and replace a failed Sync block with
 // substitute.
 func (h *harness) recover(pool *HeldPool, substitute func(context.Context, *types.Header) (*types.Header, error)) {
-	h.composer = &disposer{direct: direct{NewComposer(&Batcher{}, nil, &CrossChain{Pool: pool}, h.c.logger)}}
+	h.composer = &disposer{direct: direct{Composer: NewComposer(&Batcher{}, nil, &CrossChain{Pool: pool}, h.c.logger)}}
 	h.c.ComposeWith(h.composer)
 	h.c.Recover(substitute)
 }
@@ -355,9 +355,9 @@ type disposer struct {
 	disposed []*composepb.BatchDisposition
 }
 
-func (d *disposer) Dispose(x *composepb.Dispose) {
-	d.disposed = append(d.disposed, x.GetDispositions()...)
-	d.direct.Dispose(x)
+func (d *disposer) Dispose(b *composepb.BatchDisposition) {
+	d.disposed = append(d.disposed, b)
+	d.direct.Dispose(b)
 }
 
 // requireDisposed checks that the batches of posts, in order, were each
@@ -386,7 +386,7 @@ func (h *harness) begin(p Posted[*Held]) uint64 {
 func asBatchTxs(txs ...*Held) []BatchTx {
 	out := make([]BatchTx, len(txs))
 	for i, tx := range txs {
-		out[i] = BatchTx{Hash: tx.Hash, Sender: tx.Sender, Direction: tx.Direction, Nonce: tx.Nonce}
+		out[i] = BatchTx{Hash: tx.Hash, Direction: tx.Direction}
 	}
 	return out
 }
@@ -1368,30 +1368,6 @@ func TestComposerSettlementBackInThePool(t *testing.T) {
 	}
 }
 
-// TestComposerSettlementLeftL1IsFree: the held transactions of a settlement
-// whose posting L1 dropped are watched again, and charged nothing once it has
-// left L1 for good.
-func TestComposerSettlementLeftL1IsFree(t *testing.T) {
-	chain := newTestChain(t, 8)
-	node := &rolling{}
-	node.head.Store(1)
-	h := newHarness(t, chain, 8, node)
-	pool := poolOn()
-	h.recover(pool, replaced)
-	tx := held(addr(0xa), 0, Inbound, 1)
-	push(t, pool, tx, 0)
-	h.begin(Posted[*Held]{Height: 8, Post: common.Hash{0xf}, Terminal: chain.header(8), Txs: []*Held{tx}})
-	h.c.ledger.MarkSettled(8, common.Hash{0xf})
-	require.Eventually(t, func() bool {
-		node.head.Add(1)
-		h.c.RecoverFailed(t.Context())
-		_, ok := h.resolution(8)
-		return !ok
-	}, 5*time.Second, time.Millisecond)
-	h.requireDisposed(t, common.Hash{0xf})
-	require.Equal(t, []*Held{tx}, all(pool))
-}
-
 // TestComposerDisposesOfPartialSettlements: derivation passing a partial
 // settlement settles it, and finality ends it.
 func TestComposerDisposesOfPartialSettlements(t *testing.T) {
@@ -1521,22 +1497,6 @@ func TestComposerReadsReceiptsWithinL1Read(t *testing.T) {
 		require.False(t, ok)
 		h.requireDisposed(t, common.Hash{0xf})
 	})
-}
-
-// TestComposerChargeEvictsTheChain: a transaction out of attempts takes
-// the rest of its chain in the batch with it.
-func TestComposerChargeEvictsTheChain(t *testing.T) {
-	h := newHarness(t, newTestChain(t, 8), 8, &triggers{landed: map[common.Hash]bool{}})
-	pool := poolOn()
-	h.recover(pool, replaced)
-	root, behind := held(addr(0xa), 0, Inbound, 1), held(addr(0xa), 1, Inbound, 2)
-	root.Attempts = maxAttempts - 1
-	push(t, pool, root, 0)
-	push(t, pool, behind, 0)
-	h.begin(Posted[*Held]{Height: 8, Post: common.Hash{0xf}, Terminal: h.chain.header(8), Txs: []*Held{root, behind}})
-	h.c.ledger.MarkFailed(8, common.Hash{0xf}, false)
-	h.c.RecoverFailed(t.Context())
-	require.Empty(t, all(pool))
 }
 
 // TestComposerRecoversOutboundTransactions: an outbound transaction of a

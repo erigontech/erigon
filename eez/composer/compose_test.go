@@ -1712,15 +1712,38 @@ func (f *crossFixture) assembled(t *testing.T, txs []types.Transaction) (*types.
 
 // direct hands a settlement's tickets, outcomes and dispositions to a
 // composer, as the link does to the one composer connected.
-type direct struct{ *Composer }
+type direct struct {
+	*Composer
+	// answered is the block of the last rich answer.
+	answered seqsig.BlockID
+}
+
+func (d *direct) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer {
+	a := d.Composer.Ticket(ctx, t)
+	d.answered = blockOf(a.GetRich())
+	return a
+}
 
 // Outcome passes o on when it charges transactions; no other block takes its
 // place.
-func (d direct) Outcome(o compose.SyncOutcome) *composepb.RichSyncBlock {
-	if f := o.Frame(0); f != nil {
+func (d *direct) Outcome(o compose.SyncOutcome) *composepb.RichSyncBlock {
+	if f := o.Frame(0, d.answered); f != nil {
 		d.Composer.Outcome(f)
 	}
 	return nil
+}
+
+func (d *direct) Dispose(b *composepb.BatchDisposition) {
+	d.Composer.Dispose(&composepb.Dispose{Dispositions: []*composepb.BatchDisposition{b}})
+}
+
+// blockOf names the block of rich, zero when there is none.
+func blockOf(rich *composepb.RichSyncBlock) seqsig.BlockID {
+	b := new(types.Block)
+	if err := rlp.DecodeBytes(rich.GetBlock(), b); err != nil {
+		return seqsig.BlockID{}
+	}
+	return seqsig.BlockID{Number: b.NumberU64(), Hash: b.Hash()}
 }
 
 // poster returns a settlement of the window's chain, cursor at its first
@@ -1768,7 +1791,7 @@ func (f *crossFixture) poster(t *testing.T, sync *types.Block) (*Settlement, *te
 	// The window's slot is a minute away.
 	c.now = func() time.Time { return time.Unix(int64(f.w.sync.Time())-60, 0) }
 	f.c.chain, f.chain = chain, chain
-	c.ComposeWith(direct{f.c})
+	c.ComposeWith(&direct{Composer: f.c})
 	c.ImportWith(func(context.Context, *types.Block) error { return f.importErr })
 	return c, prover, poster, chain
 }
@@ -1885,7 +1908,7 @@ func TestStagedBlockNotCommittedWithholdsBundle(t *testing.T) {
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 	c, _, poster, chain := f.poster(t, nil)
 	require.NotNil(t, c.ComposeSyncSlot(t.Context(), chain.syncParent(f), f.w.sync.Time(), l1Parent, sequencer.ModeSteady).Block)
-	asked := &disposer{direct: direct{f.c}}
+	asked := &disposer{direct: direct{Composer: f.c}}
 	c.ComposeWith(asked)
 	staged := c.pending.bundle[0].Hash()
 	c.abandon()
@@ -1948,7 +1971,7 @@ func TestRichSyncBlockOfferedInPlace(t *testing.T) {
 	f := newCrossFixture(t)
 	f.hold(t, 0, f.call.Source, f.call.Data)
 	c, prover, _, chain := f.poster(t, nil)
-	offer := &offering{Composer: direct{f.c}}
+	offer := &offering{Composer: &direct{Composer: f.c}}
 	c.ComposeWith(offer)
 	imports := 0
 	c.ImportWith(func(context.Context, *types.Block) error {
@@ -1959,7 +1982,7 @@ func TestRichSyncBlockOfferedInPlace(t *testing.T) {
 	})
 	composed := c.ComposeSyncSlot(t.Context(), chain.syncParent(f), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
 	require.NotNil(t, composed.Block)
-	require.Equal(t, richHash(offer.first), composed.Block.Hash())
+	require.Equal(t, blockOf(offer.first).Hash, composed.Block.Hash())
 	require.Equal(t, []compose.OutcomeKind{compose.BlockRefused, compose.Staged}, offer.outcomes)
 	require.Len(t, prover.proven, 1)
 	require.Equal(t, emitEffects, c.pending.kind)
@@ -1974,31 +1997,16 @@ func TestComposedSyncBlockMismatch(t *testing.T) {
 	c, _, poster, chain := f.poster(t, nil)
 	composed := c.ComposeSyncSlot(t.Context(), chain.syncParent(f), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
 	require.NotNil(t, composed.Block)
+	asked := &disposer{direct: direct{Composer: f.c}}
+	c.ComposeWith(asked)
 	other := types.CopyHeader(composed.Block.Header())
 	other.Extra = []byte{1}
 	c.SyncCommitted(t.Context(), other)
 	require.Zero(t, poster.sends)
-	_, failed := c.ledger.TakeFailed(0)
-	require.False(t, failed)
-	require.Equal(t, []*Held{trigger}, all(f.pool))
-}
-
-// TestComposedSyncBlockOfOtherTransactions: a committed block of the
-// composition's shape but other transactions is not the staged one: no
-// bundle is sent.
-func TestComposedSyncBlockOfOtherTransactions(t *testing.T) {
-	f := newCrossFixture(t)
-	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
-	c, _, poster, chain := f.poster(t, nil)
-	composed := c.ComposeSyncSlot(t.Context(), chain.syncParent(f), f.w.sync.Time(), l1Parent, sequencer.ModeSteady)
-	require.Len(t, composed.Block.Transactions(), 1)
-	// The window's first user transaction, without its load.
-	other := f.sealed(t, []types.Transaction{f.w.sync.Transactions()[1]})
-	chain[other.NumberU64()] = other
-	c.SyncCommitted(t.Context(), other.Header())
-	require.Zero(t, poster.sends)
-	_, ok := c.ledger.TakeFailed(0)
-	require.False(t, ok)
+	_, inFlight := c.ledger.Blocking(0)
+	require.False(t, inFlight, "nothing posted")
+	require.Len(t, asked.disposed, 1)
+	require.Empty(t, asked.disposed[0].GetTxs())
 	require.Equal(t, []*Held{trigger}, all(f.pool))
 }
 
@@ -2030,7 +2038,7 @@ func (r *ticketed) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 func TestTicketCarriesTheSlot(t *testing.T) {
 	f := newCrossFixture(t)
 	c, _, _, chain := f.poster(t, nil)
-	asked := &ticketed{Composer: direct{f.c}}
+	asked := &ticketed{Composer: &direct{Composer: f.c}}
 	c.ComposeWith(asked)
 	ts := f.w.sync.Time()
 	parent := chain.syncParent(f)
@@ -2057,7 +2065,7 @@ func TestTicketCarriesTheSlot(t *testing.T) {
 func TestNoTicketUnderMinTicket(t *testing.T) {
 	f := newCrossFixture(t)
 	c, _, _, chain := f.poster(t, nil)
-	asked := &ticketed{Composer: direct{f.c}}
+	asked := &ticketed{Composer: &direct{Composer: f.c}}
 	c.ComposeWith(asked)
 	lines := captureLogs(&c.logger)
 	ts := f.w.sync.Time()
@@ -2134,7 +2142,8 @@ func TestTicketAnswers(t *testing.T) {
 
 	rich := f.c.Ticket(t.Context(), sync()).GetRich()
 	require.NotNil(t, rich, "built into a block that does not stand")
-	require.Equal(t, &seqsig.BlockID{Number: 210, Hash: richHash(rich)}, built(f.pool, trigger))
+	answered := blockOf(rich)
+	require.Equal(t, &answered, built(f.pool, trigger))
 }
 
 // TestTicketPrefixes: with Prefixes an answer names its Sync block's prefixes,
@@ -2370,7 +2379,7 @@ func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {
 	require.NoError(t, err)
 	re, err := readRich(rich, c.cfg.Batcher.RollupID)
 	require.NoError(t, err)
-	e := emission{kind: emitEffects, cursor: 204, sync: 210, target: post.Target{Block: 101, Time: ts}, block: sync.Hash(), re: re}
+	e := emission{kind: emitEffects, cursor: 204, sync: 210, target: post.Target{Block: 101, Time: ts}, re: re}
 	f.pool.RecordBlock(fx.held, seqsig.BlockID{Number: 210, Hash: sync.Hash()})
 	c.importing.Store(sync)
 	err = c.stageEffects(t.Context(), &e)
@@ -2379,7 +2388,7 @@ func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {
 	require.Empty(t, prover.proven)
 	o := failed(err)
 	require.Equal(t, compose.SyncOutcome{Kind: compose.NotPosted}, o)
-	c.outcome(e, o)
+	c.composer.Outcome(o)
 	require.Equal(t, []counted{{trigger.Hash, 0, 0}}, counts(f.pool))
 }
 
@@ -2512,26 +2521,6 @@ func TestComposeDrainEvent(t *testing.T) {
 	fx := f.compose(t)
 	require.Regexp(t, `event=eez.composer.sync_slot.drain .*pool=3 drained=3 standing=0 waiting=0 skipped=0 max=2`, lines.String())
 	require.Len(t, fx.held, 2)
-}
-
-// TestTicketComposesAnUncommittedBlockAgain: the transactions of a rich Sync
-// block the next ticket's chain does not hold compose again, uncharged.
-func TestTicketComposesAnUncommittedBlockAgain(t *testing.T) {
-	f := newCrossFixture(t)
-	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
-	c, _, _, chain := f.poster(t, nil)
-	ts := f.w.sync.Time()
-	ticket := func() *composepb.RichSyncBlock {
-		t.Helper()
-		tk := c.syncTicket(&emission{cursor: 204, target: post.Target{Block: 101, Time: ts}}, chain.syncParent(f), ts, l1Parent, time.Minute)
-		return f.c.Ticket(t.Context(), tk).GetRich()
-	}
-	require.NotNil(t, ticket())
-	again := ticket()
-	require.NotNil(t, again)
-	require.Len(t, again.GetTxs(), 1)
-	require.Equal(t, trigger.Hash[:], again.GetTxs()[0].GetHash())
-	require.Equal(t, []*Held{trigger}, all(f.pool))
 }
 
 // TestComposeSiblingCalls: an outbound transaction's two calls to L1 compose

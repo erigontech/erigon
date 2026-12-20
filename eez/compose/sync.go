@@ -242,42 +242,39 @@ func (r *Remote) judge(ticket *composepb.Ticket, n *received, o SyncOutcome, rea
 // it charges the transactions of its block answering ticket.
 func (r *Remote) sendOutcome(ticket *composepb.Ticket, n *received, o SyncOutcome) {
 	b := n.answer.block
-	o.Block = seqsig.BlockID{Number: b.NumberU64(), Hash: b.Hash()}
-	if f := o.Frame(ticket.GetId()); f != nil {
+	if f := o.Frame(ticket.GetId(), seqsig.BlockID{Number: b.NumberU64(), Hash: b.Hash()}); f != nil {
 		r.sendFrame(n.composer, n.session, &composepb.Frame{Kind: &composepb.Frame_Outcome{Outcome: f}})
 	}
 }
 
-// Dispose sends each disposition that charges a transaction to the composer
-// that built its batch, in the session it answered in, and strikes that
-// composer; either way the builder is forgotten.
-func (r *Remote) Dispose(d *composepb.Dispose) {
-	for _, b := range d.GetDispositions() {
-		id := common.BytesToHash(b.GetBatchId())
-		reason, failed := failureOnL1(b)
-		r.mu.Lock()
-		builder := r.batchBuilders[id]
-		delete(r.batchBuilders, id)
-		ticket, struck := r.lastTicket, false
-		if builder != nil && failed && r.sessions.in(builder.composer, builder.session) != nil {
-			r.sessions.strike(builder.composer, ticket)
-			struck = true
-		}
-		r.mu.Unlock()
-		switch {
-		case !failed:
-			continue
-		case builder == nil:
-			r.logger.Warn("[eez] charges dropped: no composer is recorded as their batch's builder", "event", "eez.sequencer.composer.dispose_dropped",
-				"batch", id)
-			continue
-		case struck:
-			r.logger.Warn("[eez] composer's batch failed on L1; its blocks rank last", "event", "eez.sequencer.composer.strike",
-				"composer", builder.composer, "name", builder.name, "ticket", ticket, "number", builder.number, "outcome", "failed_on_l1",
-				"strikeTickets", StrikeTickets, "reason", reason)
-		}
-		r.sendFrame(builder.composer, builder.session, &composepb.Frame{Kind: &composepb.Frame_Dispose{Dispose: &composepb.Dispose{Dispositions: []*composepb.BatchDisposition{b}}}})
+// Dispose sends b, if it charges a transaction, to the composer that built its
+// batch, in the session it answered in, and strikes that composer; either way
+// the builder is forgotten.
+func (r *Remote) Dispose(b *composepb.BatchDisposition) {
+	id := common.BytesToHash(b.GetBatchId())
+	reason, failed := failureOnL1(b)
+	r.mu.Lock()
+	builder := r.batchBuilders[id]
+	delete(r.batchBuilders, id)
+	ticket, struck := r.lastTicket, false
+	if builder != nil && failed && r.sessions.in(builder.composer, builder.session) != nil {
+		r.sessions.strike(builder.composer, ticket)
+		struck = true
 	}
+	r.mu.Unlock()
+	switch {
+	case !failed:
+		return
+	case builder == nil:
+		r.logger.Warn("[eez] charges dropped: no composer is recorded as their batch's builder", "event", "eez.sequencer.composer.dispose_dropped",
+			"batch", id)
+		return
+	case struck:
+		r.logger.Warn("[eez] composer's batch failed on L1; its blocks rank last", "event", "eez.sequencer.composer.strike",
+			"composer", builder.composer, "name", builder.name, "ticket", ticket, "number", builder.number, "outcome", "failed_on_l1",
+			"strikeTickets", StrikeTickets, "reason", reason)
+	}
+	r.sendFrame(builder.composer, builder.session, &composepb.Frame{Kind: &composepb.Frame_Dispose{Dispose: &composepb.Dispose{Dispositions: []*composepb.BatchDisposition{b}}}})
 }
 
 // failureOnL1 says why b's batch failed when b charges or excludes a

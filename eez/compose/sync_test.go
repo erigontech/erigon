@@ -183,7 +183,12 @@ func testRichOutcomeOffersTheNext(t *testing.T, h *harness) {
 	require.Equal(t, first.GetBlock(), answered(t, out).GetRich().GetBlock())
 	offered := h.remote.Outcome(SyncOutcome{Kind: BlockRefused})
 	require.Equal(t, second.GetBlock(), offered.GetBlock())
-	require.NotNil(t, a.outcome(t).GetBlockRefused())
+	refused := a.outcome(t)
+	require.NotNil(t, refused.GetBlockRefused())
+	block := new(types.Block)
+	require.NoError(t, rlp.DecodeBytes(first.GetBlock(), block))
+	require.Equal(t, block.NumberU64(), refused.GetBlock().GetNumber())
+	require.Equal(t, block.Hash(), common.BytesToHash(refused.GetBlock().GetHash()))
 	h.remote.mu.Lock()
 	require.Equal(t, Struck, h.remote.sessions.standing(InstanceOf(a.secret), h.remote.lastTicket+1))
 	h.remote.mu.Unlock()
@@ -319,7 +324,7 @@ func testDisposeGoesToTheBuilder(t *testing.T, h *harness) {
 		return r
 	}
 	dispose := func(post common.Hash, txs ...*composepb.DisposedTx) {
-		h.remote.Dispose(&composepb.Dispose{Dispositions: []*composepb.BatchDisposition{{BatchId: post[:], Txs: txs}}})
+		h.remote.Dispose(&composepb.BatchDisposition{BatchId: post[:], Txs: txs})
 		h.remote.mu.Lock()
 		defer h.remote.mu.Unlock()
 		require.Empty(t, h.remote.batchBuilders)
