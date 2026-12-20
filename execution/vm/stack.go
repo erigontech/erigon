@@ -60,6 +60,14 @@ func (st *Stack) pushRef() *uint256.Int {
 }
 
 // drop discards the top item without reading it.
+// pushRefAt is pushRef for a stack the caller has read as top items high and
+// checked below stackLimit: no reload of the height, no bounds check.
+func (st *Stack) pushRefAt(top int) *uint256.Int {
+	ref := &st.data[top]
+	st.top = top + 1
+	return ref
+}
+
 func (st *Stack) drop() {
 	st.top--
 }
