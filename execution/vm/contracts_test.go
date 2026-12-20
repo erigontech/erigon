@@ -620,7 +620,7 @@ func TestCachedPrecompileDomainAndErrors(t *testing.T) {
 	p := &countingPrecompile{output: []byte{7}}
 	a := newCachedPrecompile(p, wholeInputKey, [21]byte{202})
 	b := newCachedPrecompile(p, wholeInputKey, [21]byte{203})
-	for _, c := range []*cachedPrecompile{a, b, a, b} {
+	for _, c := range []*cachedPrecompile{a, a, b, b} {
 		if _, err := c.Run(input); err != nil {
 			t.Fatal(err)
 		}
@@ -653,7 +653,7 @@ func TestCachedPrecompileDomainAndErrors(t *testing.T) {
 	}
 	p = &countingPrecompile{output: []byte{7}}
 	c = newCachedPrecompile(p, wholeInputKey, [21]byte{207})
-	precompileResults.Add(maphash.Bytes(precompileSeed, input)^c.domainHash, precompileResult{domain: c.domain, check: maphash.Bytes(precompileCheckSeed, []byte("other")), output: []byte{9}})
+	storePrecompileResult(&precompileResult{key: maphash.Bytes(precompileSeed, input) ^ c.domainHash, check: maphash.Bytes(precompileCheckSeed, []byte("other")), domain: c.domain, output: []byte{9}})
 	if out, err := c.Run(input); err != nil || !bytes.Equal(out, []byte{7}) || p.calls != 1 {
 		t.Fatalf("hash collision returned another input's result: %x", out)
 	}
@@ -785,8 +785,8 @@ func TestCachedPrecompileMatchesNativeVectors(t *testing.T) {
 
 func cachedPrecompileHit(c *cachedPrecompile, input []byte) bool {
 	in, _ := c.normalize(input)
-	r, ok := precompileResults.Get(maphash.Bytes(precompileSeed, in) ^ c.domainHash)
-	return ok && r.domain == c.domain && r.check == maphash.Bytes(precompileCheckSeed, in)
+	_, ok := lookupPrecompileResult(maphash.Bytes(precompileSeed, in)^c.domainHash, maphash.Bytes(precompileCheckSeed, in), &c.domain)
+	return ok
 }
 
 // Every byte a key drops must be one the native precompile ignores. Dropped bytes come in
@@ -943,4 +943,25 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		}
 		require.Equal(t, want, got, "base %x exp %x mod %x", base, exp, mod)
 	})
+}
+
+// Writers whose keys share one slot replace each other's results while they read them back: a hit
+// must return the output stored with its own key, never a mix of two entries.
+func TestPrecompileTableConcurrentSlot(t *testing.T) {
+	domain := [21]byte{222}
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			key := uint64(g+1) << 32 // every key maps to slot 0 of both tables
+			output := bytes.Repeat([]byte{byte(g)}, 32+g*20)
+			for range 100_000 {
+				storePrecompileResult(&precompileResult{key: key, check: key, domain: domain, output: output})
+				if out, ok := lookupPrecompileResult(key, key, &domain); ok && !bytes.Equal(out, output) {
+					t.Errorf("key %x returned another entry's output %x", key, out)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
