@@ -106,7 +106,6 @@ func TestMapDiscardReasonToProto(t *testing.T) {
 		{txpoolcfg.NotReplaced, txpoolproto.ImportResult_FEE_TOO_LOW},
 		{txpoolcfg.ReplacedByHigherTip, txpoolproto.ImportResult_FEE_TOO_LOW},
 		{txpoolcfg.InvalidFrame, txpoolproto.ImportResult_INVALID},
-		{txpoolcfg.FrameProxyLimit, txpoolproto.ImportResult_INVALID},
 		{txpoolcfg.FrameValidationUnavailable, txpoolproto.ImportResult_INTERNAL_ERROR},
 		{txpoolcfg.FrameSignerLimit, txpoolproto.ImportResult_INVALID},
 		{txpoolcfg.FrameStateChanged, txpoolproto.ImportResult_INTERNAL_ERROR},

@@ -1586,7 +1586,8 @@ func TestProposerStallAfterLastValidatorExit(t *testing.T) {
 func TestProposerStallAfterLastValidatorExitAcrossSyncCommitteeRollover(t *testing.T) {
 	_, _, _, _, postState, handler, _, manager, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	cfg := handler.beaconChainCfg
-	rolloverEpoch := cfg.EpochsPerSyncCommitteePeriod
+	cfg.EpochsPerSyncCommitteePeriod = 8 // a short period puts the rollover a few epochs after the fixture head
+	rolloverEpoch := (state.Epoch(postState)/cfg.EpochsPerSyncCommitteePeriod + 2) * cfg.EpochsPerSyncCommitteePeriod
 	head, err := handler.copyHeadStateForDuties(postState)
 	require.NoError(t, err)
 	require.NoError(t, transition.DefaultMachine.ProcessSlots(head, (rolloverEpoch-1-cfg.MaxSeedLookahead)*cfg.SlotsPerEpoch))
