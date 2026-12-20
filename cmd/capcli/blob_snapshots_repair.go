@@ -220,13 +220,22 @@ func restoreBlobSegment(dirs datadir.Dirs, backup string) error {
 	// The work dir exists only once every original is in the backup, so the files of these ranges in snapshots are new.
 	work := filepath.Join(backup, "blobs")
 	if _, err := os.Stat(work); err == nil {
+		installed, err := os.ReadDir(dirs.Snap)
+		if err != nil {
+			return err
+		}
 		for i := range segs {
 			seg := &segs[i]
 			segMask := snaptype.BlobSidecars.FileMask(seg.From, seg.To)
 			idx := snaptype.IdxFileMask(seg.From, seg.To, snaptype.CaplinIndexes.BlobSidecarSlot.Name)
-			for _, mask := range []string{segMask, segMask + ".torrent", idx, idx + ".torrent"} {
-				if err := dir.RemoveFilesByMask(filepath.Join(dirs.Snap, mask)); err != nil {
-					return err
+			for _, entry := range installed {
+				for _, mask := range []string{segMask, segMask + ".torrent", idx, idx + ".torrent"} {
+					if match, _ := filepath.Match(mask, entry.Name()); match {
+						if err := dir.RemoveFile(filepath.Join(dirs.Snap, entry.Name())); err != nil {
+							return err
+						}
+						break
+					}
 				}
 			}
 		}
@@ -286,13 +295,31 @@ func isCrossDevice(err error) bool {
 	return errors.Is(err, syscall.EXDEV)
 }
 
+// Windows cannot rename over a read-only file, and the downloader writes preverified.toml read-only.
 func renameOverReadOnly(from, to string) error {
-	if info, err := os.Stat(to); err == nil && info.Mode().Perm()&0o200 == 0 {
-		if err := os.Chmod(to, info.Mode()|0o200); err != nil {
-			return err
-		}
+	info, err := os.Stat(to)
+	if err != nil || info.Mode().Perm()&0o200 != 0 {
+		return os.Rename(from, to)
 	}
-	return os.Rename(from, to)
+	if err := os.Chmod(to, info.Mode()|0o200); err != nil {
+		return err
+	}
+	if err := os.Rename(from, to); err != nil {
+		return errors.Join(err, os.Chmod(to, info.Mode()))
+	}
+	return nil
+}
+
+func writeFileSynced(pattern, target string, data []byte, mode os.FileMode) error {
+	tmp, err := dir.CreateTemp(pattern)
+	if err != nil {
+		return err
+	}
+	_, err = tmp.Write(data)
+	if err := errors.Join(err, tmp.Chmod(mode), tmp.Sync(), tmp.Close()); err != nil {
+		return errors.Join(err, dir.RemoveFile(tmp.Name()))
+	}
+	return renameOverReadOnly(tmp.Name(), target)
 }
 
 func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, backup string, from, to uint64, rebuild func(name, backup string) error) (err error) {
@@ -418,27 +445,16 @@ func updateBlobTorrents(ctx context.Context, dirs datadir.Dirs, backup string, m
 	if err != nil {
 		return err
 	}
-	saved := filepath.Join(backup, datadir.PreverifiedFileName)
-	if err := os.Link(path, saved); err != nil {
+	original, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	pattern := filepath.Join(work, datadir.PreverifiedFileName)
+	if err := writeFileSynced(pattern, filepath.Join(backup, datadir.PreverifiedFileName), original, info.Mode()); err != nil {
 		return err
 	}
 	if err := dir.FsyncDir(backup); err != nil {
 		return err
 	}
-	tmp, err := dir.CreateTemp(filepath.Join(work, datadir.PreverifiedFileName))
-	if err != nil {
-		return err
-	}
-	_, err = tmp.Write(data)
-	if err := errors.Join(err, tmp.Chmod(info.Mode()), tmp.Sync(), tmp.Close()); err != nil {
-		return err
-	}
-	// Windows cannot rename over a read-only file, and the downloader writes preverified.toml read-only.
-	if err := os.Chmod(path, info.Mode()|0o200); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
-		return err
-	}
-	return os.Chmod(saved, info.Mode())
+	return writeFileSynced(pattern, path, data, info.Mode())
 }
