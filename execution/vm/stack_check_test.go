@@ -545,6 +545,46 @@ func TestRunTakesCopyFastPath(t *testing.T) {
 	}
 }
 
+// TestZeroLengthCopyNeedsNoMemory pins that a zero-length copy runs on the fast path and succeeds at any
+// memory offset without expanding memory, while RETURNDATACOPY still checks its data range.
+func TestZeroLengthCopyNeedsNoMemory(t *testing.T) {
+	t.Parallel()
+	memOffsets := map[string][]byte{
+		"above memory size": {byte(PUSH2), 0x10, 0x00},
+		"above 2^64":        {byte(PUSH9), 1, 0, 0, 0, 0, 0, 0, 0, 1},
+	}
+	for name, memOffset := range memOffsets {
+		for _, op := range []OpCode{CALLDATACOPY, CODECOPY, RETURNDATACOPY} {
+			for _, traced := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/traced=%v", op, name, traced), func(t *testing.T) {
+					ts := state.New(state.NewNoopReader())
+					defer ts.Close()
+					evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+					c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+					// length 0, data offset 1, then the memory offset; return MSIZE
+					c.Code = slices.Concat([]byte{byte(PUSH0), byte(PUSH1), 1}, memOffset,
+						[]byte{byte(op), byte(MSIZE), byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN)})
+					f := evm.runTraced
+					if !traced {
+						jt := *evm.jt
+						jt[op].execute = func(uint64, *EVM, *CallContext) (uint64, []byte, error) {
+							return 0, nil, errors.New("jump table copy")
+						}
+						evm.jt, f = &jt, evm.run
+					}
+					ret, _, _, err := f(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+					if op == RETURNDATACOPY {
+						require.ErrorIs(t, err, ErrReturnDataOutOfBounds)
+						return
+					}
+					require.NoError(t, err)
+					require.Equal(t, make([]byte, 32), ret, "memory size after the copy")
+				})
+			}
+		}
+	}
+}
+
 // TestRunTakesMstore8FastPath fails when MSTORE8 into allocated memory falls
 // back to the jump table.
 func TestRunTakesMstore8FastPath(t *testing.T) {
