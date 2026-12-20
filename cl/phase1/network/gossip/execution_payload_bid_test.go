@@ -33,7 +33,6 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 	clgossip "github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
@@ -86,8 +85,7 @@ func TestExecutionPayloadBidPeerLimitOnLocalProposer(t *testing.T) {
 	fc.StateAtBlockRootVal[parentRoot] = parent
 	fc.ShouldBuildOnFullVal = new(false)
 	fc.Ancestors[2*cfg.SlotsPerEpoch-1] = forkchoice.ForkChoiceNode{Root: dependentRoot}
-	fc.ExecutionPayloadStatusMap[parentHash] = execution_client.PayloadStatusValidated
-	fc.ExecutionPayloadGasLimitMap[parentHash] = gasLimit
+	fc.RecordGossipExecutionPayload(parentHash, gasLimit)
 	bids := pool.NewEpbsPool()
 	bids.ProposerPreferences.Add(pool.ProposerPreferencesKey{Slot: slot, DependentRoot: dependentRoot},
 		&cltypes.SignedProposerPreferences{Message: &cltypes.ProposerPreferences{
@@ -187,6 +185,6 @@ func registerBidTopic(ctrl *gomock.Controller, gm *gossip.GossipManager, fc fork
 	payloads.EXPECT().Names().Return(nil)
 	payloadAttestations.EXPECT().Names().Return(nil)
 	preferences.EXPECT().Names().Return(nil)
-	registry.RegisterGossipServices(gm, fc, clock, cfg, func() uint64 { return 0 }, blocks, attesterSlashings, blobs, columns,
+	registry.RegisterGossipServices(gm, fc, func() bool { return true }, clock, cfg, func() uint64 { return 0 }, blocks, attesterSlashings, blobs, columns,
 		syncMessages, contributions, aggregates, attestations, exits, changes, proposerSlashings, payloads, payloadAttestations, preferences, bids)
 }

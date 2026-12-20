@@ -51,7 +51,7 @@
   no-ramdisk: true
 - shard: transactiontests-devnet-race
   workers: 12
-  max-allowed-failures: 2 # Upstream keyed-nonce intrinsic-gas expectations: https://github.com/erigontech/erigon/issues/25241
+  max-allowed-failures: 0
   no-ramdisk: true
 - shard: statetests-legacy-parallel
   workers: 12

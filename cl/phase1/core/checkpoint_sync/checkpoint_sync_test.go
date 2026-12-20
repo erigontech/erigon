@@ -61,7 +61,7 @@ func TestCheckpointEnvelopeRejectsConfiguredRequestLimit(t *testing.T) {
 
 	syncer := &RemoteCheckpointSync{beaconConfig: &cfg, net: chainspec.MainnetChainID, timeout: CheckpointHttpTimeout}
 	_, err = syncer.fetchEnvelope(context.Background(), server.URL+"/eth/v2/debug/beacon/states/finalized")
-	require.ErrorContains(t, err, "builder deposits")
+	require.ErrorContains(t, err, "list too big")
 }
 
 // newMockFailingHttpServer creates a mock HTTP server that always fails with 500 so remote
@@ -600,4 +600,13 @@ func TestLocalCheckpointSyncFallsBackToGenesisWhenAbsent(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, wantRoot, haveRoot)
+}
+
+func TestCycleDetectVersion(t *testing.T) {
+	version, ok := cycleDetectVersion("Heze")
+	require.True(t, ok)
+	require.Equal(t, clparams.HezeVersion, version)
+
+	_, ok = cycleDetectVersion("unknown-fork")
+	require.False(t, ok)
 }

@@ -296,18 +296,102 @@ func TestGetBlockByNumberWithPendingTag(t *testing.T) {
 	assert.Equal(t, expectedNum, b.Number)
 }
 
-func TestGetBlockByNumber_WithFinalizedTag_NoFinalizedBlockInDb(t *testing.T) {
-	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
-	ctx := context.Background()
-	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-	_, err := api.GetBlockByNumber(ctx, rpc.FinalizedBlockNumber, false)
-	if err != nil {
-		var customErr *rpc.CustomError
-		if assert.ErrorAs(t, err, &customErr) {
-			assert.Equal(t, rpchelper.UnknownBlockCode, customErr.Code)
-			assert.Contains(t, customErr.Message, "finalized")
+// A safe or finalized tag that cannot be resolved to a block is answered as an unknown block:
+// the getters that return null for an unknown block return null for it too,
+// and the methods that report an unknown block as an error keep code -39001.
+func TestGetters_UnresolvedSafeOrFinalizedTag(t *testing.T) {
+	forkchoices := []struct {
+		name string
+		hash common.Hash
+	}{
+		{"no block named", common.Hash{}},
+		{"block not stored", common.HexToHash("0xdead")},
+	}
+	for _, fc := range forkchoices {
+		m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+		ctx := context.Background()
+		tx, err := m.DB.BeginRw(ctx)
+		require.NoError(t, err)
+		t.Cleanup(tx.Rollback)
+		rawdb.WriteForkchoiceSafe(tx, fc.hash)
+		rawdb.WriteForkchoiceFinalized(tx, fc.hash)
+		require.NoError(t, tx.Commit())
+
+		base := newBaseApiForTest(m)
+		eth := newEthApiForTest(base, m.DB, nil, nil)
+		debugAPI := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
+		ots := NewOtterscanAPI(base, m.DB, 25)
+		for _, number := range []rpc.BlockNumber{rpc.SafeBlockNumber, rpc.FinalizedBlockNumber} {
+			sel := rpc.BlockNumberOrHashWithNumber(number)
+			prefix := fc.name + "/" + number.String() + "/"
+			nullCalls := []struct {
+				name string
+				call func() (any, error)
+			}{
+				{"eth_getHeaderByNumber", func() (any, error) { return eth.GetHeaderByNumber(ctx, number) }},
+				{"eth_getBlockByNumber", func() (any, error) { return eth.GetBlockByNumber(ctx, number, false) }},
+				{"eth_getBlockReceipts", func() (any, error) { return eth.GetBlockReceipts(ctx, sel) }},
+				{"eth_getBlockTransactionCountByNumber", func() (any, error) { return eth.GetBlockTransactionCountByNumber(ctx, number) }},
+				{"eth_getTransactionByBlockNumberAndIndex", func() (any, error) {
+					return eth.GetTransactionByBlockNumberAndIndex(ctx, number, 0)
+				}},
+				{"eth_getRawTransactionByBlockNumberAndIndex", func() (any, error) {
+					return eth.GetRawTransactionByBlockNumberAndIndex(ctx, number, 0)
+				}},
+				{"eth_getUncleByBlockNumberAndIndex", func() (any, error) { return eth.GetUncleByBlockNumberAndIndex(ctx, number, 0) }},
+				{"eth_getUncleCountByBlockNumber", func() (any, error) { return eth.GetUncleCountByBlockNumber(ctx, number) }},
+				{"eth_getBlockAccessList", func() (any, error) { return eth.GetBlockAccessList(ctx, sel) }},
+				{"debug_getRawHeader", func() (any, error) { return debugAPI.GetRawHeader(ctx, sel) }},
+				{"debug_getRawBlock", func() (any, error) { return debugAPI.GetRawBlock(ctx, sel) }},
+				{"debug_getRawReceipts", func() (any, error) { return debugAPI.GetRawReceipts(ctx, sel) }},
+				{"ots_getBlockDetails", func() (any, error) { return ots.GetBlockDetails(ctx, number) }},
+			}
+			for _, c := range nullCalls {
+				t.Run(prefix+c.name, func(t *testing.T) {
+					res, err := c.call()
+					require.NoError(t, err)
+					require.Nil(t, res)
+				})
+			}
+			errorCalls := []struct {
+				name string
+				code int
+				call func() error
+			}{
+				{"eth_getBalance", -39001, func() error {
+					_, err := eth.GetBalance(ctx, common.Address{}, &sel)
+					return err
+				}},
+				{"eth_getAccountInfo", -39001, func() error {
+					_, err := eth.GetAccountInfo(ctx, common.Address{}, &sel)
+					return err
+				}},
+				{"eth_getAccount", -39001, func() error {
+					_, err := eth.GetAccount(ctx, common.Address{}, &sel)
+					return err
+				}},
+				{"debug_getRawBlockAccessList", -32001, func() error {
+					_, err := debugAPI.GetRawBlockAccessList(ctx, sel)
+					return err
+				}},
+			}
+			for _, c := range errorCalls {
+				t.Run(prefix+c.name, func(t *testing.T) {
+					var coded rpc.Error
+					require.ErrorAs(t, c.call(), &coded)
+					require.Equal(t, c.code, coded.ErrorCode())
+				})
+			}
 		}
 	}
+}
+
+func TestUncleCount_UnknownBlockNumber(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	eth := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	n, err := eth.GetUncleCountByBlockNumber(context.Background(), 1000)
+	require.NoError(t, err)
+	require.Nil(t, n)
 }
 
 func TestGetBlockByNumber_WithFinalizedTag_WithFinalizedBlockInDb(t *testing.T) {
@@ -338,20 +422,6 @@ func TestGetBlockByNumber_WithFinalizedTag_WithFinalizedBlockInDb(t *testing.T) 
 	}
 	expectedHash := common.HexToHash("0x71b89b6ca7b65debfd2fbb01e4f07de7bba343e6617559fa81df19b605f84662")
 	assert.Equal(t, expectedHash, *block.Hash)
-}
-
-func TestGetBlockByNumber_WithSafeTag_NoSafeBlockInDb(t *testing.T) {
-	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
-	ctx := context.Background()
-	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-	_, err := api.GetBlockByNumber(ctx, rpc.SafeBlockNumber, false)
-	if err != nil {
-		var customErr *rpc.CustomError
-		if assert.ErrorAs(t, err, &customErr) {
-			assert.Equal(t, rpchelper.UnknownBlockCode, customErr.Code)
-			assert.Contains(t, customErr.Message, "safe")
-		}
-	}
 }
 
 func TestGetBlockByNumber_WithSafeTag_WithSafeBlockInDb(t *testing.T) {
@@ -682,4 +752,80 @@ func TestRemoteBackendBlockWithSendersAndTxnHashes(t *testing.T) {
 			require.Equal(t, want.Transactions()[i].Hash(), txn.Hash(), "block %d txn %d", num, i)
 		}
 	}
+}
+
+// Without full transactions a block is served from its txn hashes, which are cached apart from the
+// decoded blocks: the response does not change, and the read does not put the decoded block in
+// blocksLRU, so it does not take the room of the callers that need the txns.
+func TestGetBlockWithoutFullTxnsUsesTxnHashesCache(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	ctx := t.Context()
+	tx, err := m.DB.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	head, err := m.BlockReader.CurrentBlock(tx)
+	require.NoError(t, err)
+
+	marshal := func(b *ethapi.RPCBlock) string {
+		enc, err := json.Marshal(b)
+		require.NoError(t, err)
+		return string(enc)
+	}
+	emptyBlocks := 0
+	for num := uint64(1); num <= head.NumberU64(); num++ {
+		block, err := m.BlockReader.BlockByNumber(ctx, tx, num)
+		require.NoError(t, err)
+		want := marshal(ethapi.RPCMarshalBlock(block, true, false))
+
+		byNumber, err := api.GetBlockByNumber(ctx, rpc.BlockNumber(num), false)
+		require.NoError(t, err)
+		require.Equal(t, want, marshal(byNumber), "block %d by number", num)
+		byHash, err := api.GetBlockByHash(ctx, rpc.BlockNumberOrHashWithHash(block.Hash(), false), false)
+		require.NoError(t, err)
+		require.Equal(t, want, marshal(byHash), "block %d by hash", num)
+
+		_, inBlocks := api.blocksLRU.Get(block.Hash())
+		require.False(t, inBlocks, "block %d in blocksLRU", num)
+		// an empty block can be a non-canonical one whose txns were removed, see readBlock
+		_, inHashes := api.blockTxnHashesLRU.Get(block.Hash())
+		require.Equal(t, len(block.Transactions()) > 0, inHashes, "block %d in blockTxnHashesLRU", num)
+		if len(block.Transactions()) == 0 {
+			emptyBlocks++
+		}
+	}
+	require.NotZero(t, emptyBlocks)
+}
+
+// Without full transactions a block found in blocksLRU is served from there and fills the txn
+// hashes cache; without blocksLRU the block is read.
+func TestGetBlockWithoutFullTxnsReadsBlocksLRU(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	ctx := t.Context()
+	tx, err := m.DB.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	block1, err := m.BlockReader.BlockByNumber(ctx, tx, 1)
+	require.NoError(t, err)
+	block2, err := m.BlockReader.BlockByNumber(ctx, tx, 2)
+	require.NoError(t, err)
+	marshal := func(b *ethapi.RPCBlock) string {
+		enc, err := json.Marshal(b)
+		require.NoError(t, err)
+		return string(enc)
+	}
+
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	api.blocksLRU.Add(block1.Hash(), block2) // a block blocksLRU holds is not read again
+	got, err := api.GetBlockByHash(ctx, rpc.BlockNumberOrHashWithHash(block1.Hash(), false), false)
+	require.NoError(t, err)
+	require.Equal(t, marshal(ethapi.RPCMarshalBlock(block2, true, false)), marshal(got))
+	_, inHashes := api.blockTxnHashesLRU.Get(block1.Hash())
+	require.True(t, inHashes)
+
+	api = newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	api.blocksLRU = nil
+	got, err = api.GetBlockByNumber(ctx, 1, false)
+	require.NoError(t, err)
+	require.Equal(t, marshal(ethapi.RPCMarshalBlock(block1, true, false)), marshal(got))
 }

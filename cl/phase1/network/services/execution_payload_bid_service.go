@@ -289,12 +289,9 @@ func (s *executionPayloadBidService) ProcessMessage(ctx context.Context, _ *uint
 		return fmt.Errorf("%w: bid fee_recipient %v does not match proposer preferences %v",
 			ErrIgnore, bid.FeeRecipient, prefs.FeeRecipient)
 	}
-	if _, ok := s.forkchoiceStore.GetRecentExecutionPayloadStatus(bid.ParentBlockHash); !ok {
-		return fmt.Errorf("%w: parent_block_hash %v not known in fork choice", ErrIgnore, bid.ParentBlockHash)
-	}
-	parentGasLimit, ok := s.forkchoiceStore.GetExecutionPayloadGasLimit(bid.ParentBlockHash)
+	parentGasLimit, ok := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(bid.ParentBlockHash)
 	if !ok {
-		return fmt.Errorf("%w: gas limit for parent_block_hash %v not available", ErrIgnore, bid.ParentBlockHash)
+		return fmt.Errorf("%w: parent_block_hash %v not seen on execution payload gossip", ErrIgnore, bid.ParentBlockHash)
 	}
 	if !IsGasLimitTargetCompatible(parentGasLimit, bid.GasLimit, prefs.TargetGasLimit) {
 		return fmt.Errorf("%w: bid gas_limit %d not compatible with target %d (parent %d)",
@@ -329,7 +326,10 @@ func (s *executionPayloadBidService) ProcessMessage(ctx context.Context, _ *uint
 	if err := s.storeValidBidAt(msg, now, builder.maxForwardedBids, localProposer); err != nil {
 		return err
 	}
-	s.emitters.Operation().SendExecutionPayloadBid(msg)
+	s.emitters.Operation().SendExecutionPayloadBid(&beaconevents.VersionedSignedExecutionPayloadBid{
+		Version: s.beaconCfg.GetCurrentStateVersion(slot / s.beaconCfg.SlotsPerEpoch).String(),
+		Data:    msg,
+	})
 	log.Trace("Processed execution payload bid via gossip", "slot", slot, "builderIndex", builderIndex,
 		"value", bid.Value, "parentBlockHash", bid.ParentBlockHash)
 	return nil
@@ -682,22 +682,34 @@ func (s *executionPayloadBidService) isBidCompatibleWithHead(bid *cltypes.Execut
 			return bid.ParentBlockRoot == headRoot && bid.ParentBlockHash == headPayload.BlockHash, nil
 		}
 	}
-	headState, err := s.forkchoiceStore.GetStateAtBlockRoot(headRoot)
-	if err != nil || headState == nil {
+	var (
+		gloas           bool
+		headBid         *cltypes.ExecutionPayloadBid
+		headPayloadHash *common.Hash
+	)
+	if err := s.forkchoiceStore.ViewStateAtBlockRoot(headRoot, func(headState *state.CachingBeaconState) error {
+		if gloas = headState.Version() >= clparams.GloasVersion; gloas {
+			if b := headState.GetLatestExecutionPayloadBid(); b != nil {
+				headBid = b.Copy()
+			}
+		} else if h := headState.LatestExecutionPayloadHeader(); h != nil {
+			hash := h.BlockHash
+			headPayloadHash = &hash
+		}
+		return nil
+	}); err != nil {
 		return false, fmt.Errorf("%w: head state unavailable", errBidDependencyUnavailable)
 	}
-	if headState.Version() >= clparams.GloasVersion {
-		headBid := headState.GetLatestExecutionPayloadBid()
+	if gloas {
 		if headBid == nil {
 			return false, fmt.Errorf("%w: head bid unavailable", errBidDependencyUnavailable)
 		}
 		return s.bidCompatibleWithHead(bid, headRoot, headHeader, headBid, s.forkchoiceStore.ShouldBuildOnFull(headNode, bid.Slot)), nil
 	}
-	headPayload := headState.LatestExecutionPayloadHeader()
-	if headPayload == nil {
+	if headPayloadHash == nil {
 		return false, fmt.Errorf("%w: head execution payload unavailable", errBidDependencyUnavailable)
 	}
-	return bid.ParentBlockRoot == headRoot && bid.ParentBlockHash == headPayload.BlockHash, nil
+	return bid.ParentBlockRoot == headRoot && bid.ParentBlockHash == *headPayloadHash, nil
 }
 
 func (s *executionPayloadBidService) bidCompatibleWithHead(bid *cltypes.ExecutionPayloadBid, headRoot common.Hash, headHeader *cltypes.BeaconBlockHeader, headBid *cltypes.ExecutionPayloadBid, buildOnFull bool) bool {

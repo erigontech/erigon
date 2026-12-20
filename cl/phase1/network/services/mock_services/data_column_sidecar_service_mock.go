@@ -231,3 +231,39 @@ func (c *MockDataColumnSidecarServicePublishColumnsCall) DoAndReturn(f func(cont
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
+
+// SetELColumnsImport mocks base method.
+func (m *MockDataColumnSidecarService) SetELColumnsImport(start func(context.Context, *cltypes.DataColumnSidecar)) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetELColumnsImport", start)
+}
+
+// SetELColumnsImport indicates an expected call of SetELColumnsImport.
+func (mr *MockDataColumnSidecarServiceMockRecorder) SetELColumnsImport(start any) *MockDataColumnSidecarServiceSetELColumnsImportCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetELColumnsImport", reflect.TypeOf((*MockDataColumnSidecarService)(nil).SetELColumnsImport), start)
+	return &MockDataColumnSidecarServiceSetELColumnsImportCall{Call: call}
+}
+
+// MockDataColumnSidecarServiceSetELColumnsImportCall wrap *gomock.Call
+type MockDataColumnSidecarServiceSetELColumnsImportCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockDataColumnSidecarServiceSetELColumnsImportCall) Return() *MockDataColumnSidecarServiceSetELColumnsImportCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockDataColumnSidecarServiceSetELColumnsImportCall) Do(f func(func(context.Context, *cltypes.DataColumnSidecar))) *MockDataColumnSidecarServiceSetELColumnsImportCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockDataColumnSidecarServiceSetELColumnsImportCall) DoAndReturn(f func(func(context.Context, *cltypes.DataColumnSidecar))) *MockDataColumnSidecarServiceSetELColumnsImportCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}

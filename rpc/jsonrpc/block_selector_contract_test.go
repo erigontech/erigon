@@ -87,6 +87,18 @@ func TestBlockHashSelectorContracts(t *testing.T) {
 			sel := rpc.BlockNumberOrHashWithHash(hash, false)
 			return eth.GetProof(m.Ctx, m.Address, nil, &sel)
 		}, blockNotFound, nonCanonical},
+		{"eth_getAccount", func(hash common.Hash) (any, error) {
+			sel := rpc.BlockNumberOrHashWithHash(hash, false)
+			return eth.GetAccount(m.Ctx, m.Address, &sel)
+		}, blockNotFound, nonCanonical},
+		{"eth_getAccountInfo", func(hash common.Hash) (any, error) {
+			sel := rpc.BlockNumberOrHashWithHash(hash, false)
+			return eth.GetAccountInfo(m.Ctx, m.Address, &sel)
+		}, blockNotFound, nonCanonical},
+		{"eth_getBalance", func(hash common.Hash) (any, error) {
+			sel := rpc.BlockNumberOrHashWithHash(hash, false)
+			return eth.GetBalance(m.Ctx, m.Address, &sel)
+		}, blockNotFound, nonCanonical},
 		{"eth_getWitness", func(hash common.Hash) (any, error) {
 			return eth.GetWitness(m.Ctx, rpc.BlockNumberOrHashWithHash(hash, false))
 		}, blockNotFound, nonCanonical},
@@ -100,6 +112,9 @@ func TestBlockHashSelectorContracts(t *testing.T) {
 		}, blockNotFound, nonCanonical},
 		{"eth_simulateV1", func(hash common.Hash) (any, error) {
 			return eth.SimulateV1(m.Ctx, SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}, rpc.BlockNumberOrHashWithHash(hash, false))
+		}, blockNotFound, nonCanonical},
+		{"debug_intermediateRoots", func(hash common.Hash) (any, error) {
+			return debugAPI.IntermediateRoots(m.Ctx, hash, nil)
 		}, blockNotFound, nonCanonical},
 	}
 

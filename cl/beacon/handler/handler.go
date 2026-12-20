@@ -19,6 +19,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -35,8 +36,8 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/das"
+	"github.com/erigontech/erigon/cl/p2p"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
@@ -212,6 +213,7 @@ type ApiHandler struct {
 
 	blockReader          freezeblocks.BeaconSnapshotReader
 	envelopeRebuilder    envelopeRebuilder
+	peerHeads            *p2p.PeerHeads
 	indiciesDB           kv.RwDB
 	netConfig            *clparams.NetworkConfig
 	ethClock             eth_clock.EthereumClock
@@ -225,12 +227,10 @@ type ApiHandler struct {
 	columnStorage        blob_storage.DataColumnStorage
 	caplinSnapshots      caplinBlobSnapshotReader
 	caplinStateSnapshots *snapshotsync.CaplinStateSnapshots
+	emptySlotStates      *emptySlotStateCache
 
 	peerDas das.PeerDas
 	version string // Node's version
-
-	// pools
-	randaoMixesPool sync.Pool
 
 	// caches
 	lighthouseInclusionCache sync.Map
@@ -248,6 +248,7 @@ type ApiHandler struct {
 	validatorParams *validator_params.ValidatorParams
 	// Bounded cache for fee-recipient warnings; eviction permits a later warning for a proposer.
 	unregisteredProposers     *lru.Cache[uint64, struct{}]
+	stallProposerDuties       *lru.Cache[stallDutiesKey, []proposerDuties]
 	blobBundles               blobBundleCache // Keep recent bundled blobs from the execution layer.
 	engine                    execution_client.ExecutionEngine
 	elClientVersion           atomic.Pointer[engine_types.ClientVersionV1] // Cached execution client version for default graffiti.
@@ -345,8 +346,13 @@ func NewApiHandler(
 	payloadAttestationService services.PayloadAttestationService,
 	proposerPreferencesService services.ProposerPreferencesService,
 	rebuilder envelopeRebuilder,
+	peerHeads *p2p.PeerHeads,
 ) *ApiHandler {
 	blobBundles, err := lru.New[common.Bytes48, BlobBundle]("blobs", blobBundleCacheSize(beaconChainConfig))
+	if err != nil {
+		panic(err)
+	}
+	stallProposerDuties, err := lru.New[stallDutiesKey, []proposerDuties]("stallProposerDuties", stallProposerDutiesCacheSize)
 	if err != nil {
 		panic(err)
 	}
@@ -378,25 +384,24 @@ func NewApiHandler(
 	builderRoutes := newBuilderRouteStore(builderRouteCapacity, builderRouteTTL, time.Now)
 	parentExecutionRequests := commonlru.NewCache[common.Hash, *cltypes.ExecutionRequests](maxCachedParentExecutionRequests)
 	return &ApiHandler{
-		logger:                logger,
-		validatorParams:       validatorParams,
-		o:                     sync.Once{},
-		netConfig:             netConfig,
-		ethClock:              ethClock,
-		beaconChainCfg:        beaconChainConfig,
-		indiciesDB:            indiciesDB,
-		forkchoiceStore:       forkchoiceStore,
-		operationsPool:        operationsPool,
-		blockReader:           rcsn,
-		envelopeRebuilder:     rebuilder,
-		syncedData:            syncedData,
-		stateReader:           stateReader,
-		caplinStateSnapshots:  caplinStateSnapshots,
-		peerDas:               peerDas,
-		unregisteredProposers: unregisteredProposers,
-		randaoMixesPool: sync.Pool{New: func() any {
-			return solid.NewHashVector(int(beaconChainConfig.EpochsPerHistoricalVector))
-		}},
+		logger:                             logger,
+		validatorParams:                    validatorParams,
+		o:                                  sync.Once{},
+		netConfig:                          netConfig,
+		ethClock:                           ethClock,
+		beaconChainCfg:                     beaconChainConfig,
+		indiciesDB:                         indiciesDB,
+		forkchoiceStore:                    forkchoiceStore,
+		operationsPool:                     operationsPool,
+		blockReader:                        rcsn,
+		envelopeRebuilder:                  rebuilder,
+		peerHeads:                          peerHeads,
+		syncedData:                         syncedData,
+		stateReader:                        stateReader,
+		caplinStateSnapshots:               caplinStateSnapshots,
+		emptySlotStates:                    newEmptySlotStateCache(),
+		peerDas:                            peerDas,
+		unregisteredProposers:              unregisteredProposers,
 		sentinel:                           sentinel,
 		version:                            version,
 		routerCfg:                          routerCfg,
@@ -407,6 +412,7 @@ func NewApiHandler(
 		attestationProducer:                attestationProducer,
 		importWait:                         defaultImportWait,
 		blobBundles:                        blobBundles,
+		stallProposerDuties:                stallProposerDuties,
 		engine:                             engine,
 		syncMessagePool:                    syncMessagePool,
 		committeeSub:                       committeeSub,
@@ -505,8 +511,41 @@ func (a *ApiHandler) clearExecutionPayloadEnvelopeRetry(key executionPayloadEnve
 	a.executionPayloadEnvelopeRetries.Remove(key)
 }
 
+const defaultRequestBodyLimit = 32 << 20
+
+type defaultLimitedBody struct {
+	io.ReadCloser
+	original io.ReadCloser
+}
+
+func withDefaultBodyLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil && r.Body != http.NoBody {
+			r.Body = defaultLimitedBody{
+				ReadCloser: http.MaxBytesReader(w, r.Body, defaultRequestBodyLimit),
+				original:   r.Body,
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// bodyForExplicitLimit unwraps only the router's default body reader, preserving any limit set by an outer server.
+// Wrapping r.Body directly keeps the router limit in force even when an endpoint allows a larger body.
+func bodyForExplicitLimit(r *http.Request) io.ReadCloser {
+	if body, ok := r.Body.(defaultLimitedBody); ok {
+		return body.original
+	}
+	return r.Body
+}
+
+func limitedRequestBody(w http.ResponseWriter, r *http.Request, limit int64) io.ReadCloser {
+	return http.MaxBytesReader(w, bodyForExplicitLimit(r), limit)
+}
+
 func (a *ApiHandler) init() {
 	r := chi.NewRouter()
+	r.Use(withDefaultBodyLimit)
 	a.mux = r
 
 	r.Get("/", a.GetEthV1NodeHealth)

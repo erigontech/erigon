@@ -277,11 +277,18 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		return nil
 	}
 
+	// The module's cache is bound only after startup (see processFrozenBlocks), so the batches get their own. The
+	// module already guards the aggregator of this db for a fill-enabled cache.
+	stateCache := newDomainStateCache(0)
+	if stateCache != nil {
+		defer stateCache.Close()
+	}
 	doms, err := execctx.NewSharedDomains(ctx, tx, pe.logger)
 	if err != nil {
 		return err
 	}
 	defer func() { doms.Close() }() // RunLoop rotates doms; close whichever is current at exit
+	doms.SetStateCache(stateCache)
 
 	var finishStageBeforeSync uint64
 	if hook != nil {
@@ -307,7 +314,10 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 				return err
 			}
 			// The spent SD is closed by RunLoop; a fresh one opens for the next cycle.
-			if err := sd.Commit(ctx, tx, resolve); err != nil {
+			if err := sd.Commit(ctx, tx, resolve, func(kv.RwTx) error {
+				pe.observeStateTransition(ctx, StateTransitionStartupCommitReady)
+				return nil
+			}); err != nil {
 				return nil, nil, fmt.Errorf("ProcessFrozenBlocks: flush+commit: %w", err)
 			}
 			restoreNotifications = nil
@@ -329,6 +339,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			if err != nil {
 				return nil, nil, err
 			}
+			newSD.SetStateCache(stateCache)
 			hook.NotifySyncState(newTx)
 			return newTx, newSD, nil
 		},
@@ -353,7 +364,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		// cycles still have committed notifications to publish below.
 		doms.Close()
 		tx.Rollback()
-		checkpoint, cleanupErr := pe.discardRejectedCanonicalTail(ctx, bad)
+		checkpoint, cleanupErr := pe.discardRejectedCanonicalTail(ctx, bad.Number, bad.Hash)
 		if cleanupErr != nil {
 			return fmt.Errorf("ProcessFrozenBlocks: %w", cleanupErr)
 		}
@@ -392,14 +403,14 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 
 // A committed batch records the proposed chain beyond Finish. Return the checkpoint
 // only after the transaction that discards the rejected suffix commits.
-func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, bad *stagedsync.RejectedBlockError) (*canonicalEntry, error) {
+func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, number uint64, rejected common.Hash) (*canonicalEntry, error) {
 	var checkpoint *canonicalEntry
 	err := pe.db.Update(ctx, func(tx kv.RwTx) error {
-		hash, err := rawdb.ReadCanonicalHash(tx, bad.Number)
+		hash, err := rawdb.ReadCanonicalHash(tx, number)
 		if err != nil {
 			return err
 		}
-		if hash == (common.Hash{}) || hash != bad.Hash {
+		if hash == (common.Hash{}) || hash != rejected {
 			return nil
 		}
 
@@ -407,11 +418,11 @@ func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, ba
 		if err != nil {
 			return err
 		}
-		if !aligned || bad.Number <= finish || finish < pe.blockReader.FrozenBlocksInView(tx) {
+		if !aligned || number <= finish || finish < pe.blockReader.FrozenBlocksInView(tx) {
 			return nil
 		}
 
-		safe, err := pe.preservesAcceptedChain(ctx, tx, finish, bad.Number)
+		safe, err := pe.preservesAcceptedChain(ctx, tx, finish, number)
 		if err != nil {
 			return err
 		}

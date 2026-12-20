@@ -112,6 +112,20 @@ func TestNewBaseApiEvmCallTimeout(t *testing.T) {
 	})
 }
 
+func TestAccountsIsEmptyList(t *testing.T) {
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	require.NoError(t, server.RegisterName("eth", EthAPI(&APIImpl{})))
+	client := rpc.DialInProc(server, log.New())
+	t.Cleanup(func() {
+		client.Close()
+		server.Stop()
+	})
+
+	var got json.RawMessage
+	require.NoError(t, client.CallContext(t.Context(), &got, "eth_accounts"))
+	require.Equal(t, "[]", string(got))
+}
+
 func TestGetBalanceChangesInBlock(t *testing.T) {
 	assert := assert.New(t)
 	myBlockNum := rpc.BlockNumberOrHashWithNumber(0)
@@ -303,7 +317,7 @@ func TestCall_ByBlockHash_WithRequireCanonicalDefault_NonCanonicalBlock(t *testi
 	blockNumberOrHash := rpc.BlockNumberOrHashWithHash(orphanedBlock.Hash(), false)
 	blockNumberOrHashRef := &blockNumberOrHash
 
-	if _, err := api.Call(context.Background(), ethapi.CallArgs{
+	if _, err := ethCall(api, context.Background(), ethapi.CallArgs{
 		From: &from,
 		To:   &to,
 	}, blockNumberOrHashRef, nil, nil); err != nil {
@@ -328,7 +342,7 @@ func TestCall_ByBlockHash_WithRequireCanonicalTrue_NonCanonicalBlock(t *testing.
 	blockNumberOrHash := rpc.BlockNumberOrHashWithHash(orphanedBlock.Hash(), true)
 	blockNumberOrHashRef := &blockNumberOrHash
 
-	if _, err := api.Call(context.Background(), ethapi.CallArgs{
+	if _, err := ethCall(api, context.Background(), ethapi.CallArgs{
 		From: &from,
 		To:   &to,
 	}, blockNumberOrHashRef, nil, nil); err != nil {
@@ -345,12 +359,12 @@ func TestGetStorageValues_HappyPath(t *testing.T) {
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 
 	addr1 := common.HexToAddress("0x71562b71999873db5b286df957af199ec94617f7")
-	slot0 := common.Hash{}
-	slot1 := common.BigToHash(big.NewInt(1))
+	slot0 := hexutil.Bytes{}
+	slot1 := hexutil.Bytes{1}
 
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 
-	result, err := api.GetStorageValues(context.Background(), map[common.Address][]common.Hash{
+	result, err := api.GetStorageValues(context.Background(), map[common.Address]StorageKeys{
 		addr1: {slot0, slot1},
 	}, &latest)
 	if err != nil {
@@ -370,11 +384,11 @@ func TestGetStorageValues_MultipleAddresses(t *testing.T) {
 	addr1 := common.HexToAddress("0x71562b71999873db5b286df957af199ec94617f7")
 	addr2 := common.HexToAddress("0x1000000000000000000000000000000000000001")
 	addr3 := common.HexToAddress("0x2000000000000000000000000000000000000002")
-	slot0 := common.Hash{}
-	slot1 := common.BigToHash(big.NewInt(1))
-	slot2 := common.BigToHash(big.NewInt(2))
+	slot0 := hexutil.Bytes{}
+	slot1 := hexutil.Bytes{1}
+	slot2 := hexutil.Bytes{2}
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
-	request := map[common.Address][]common.Hash{
+	request := map[common.Address]StorageKeys{
 		addr1: {slot0, slot1},
 		addr2: {slot1, slot2},
 		addr3: {slot0, slot2},
@@ -404,8 +418,8 @@ func TestGetStorageValues_MissingSlotReturnsZero(t *testing.T) {
 	addr1 := common.HexToAddress("0x71562b71999873db5b286df957af199ec94617f7")
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 
-	result, err := api.GetStorageValues(context.Background(), map[common.Address][]common.Hash{
-		addr1: {common.HexToHash("0xff")},
+	result, err := api.GetStorageValues(context.Background(), map[common.Address]StorageKeys{
+		addr1: {{0xff}},
 	}, &latest)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -421,7 +435,7 @@ func TestGetStorageValues_EmptyRequestReturnsError(t *testing.T) {
 
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 
-	_, err := api.GetStorageValues(context.Background(), map[common.Address][]common.Hash{}, &latest)
+	_, err := api.GetStorageValues(context.Background(), map[common.Address]StorageKeys{}, &latest)
 	if err == nil {
 		t.Fatal("expected error for empty request")
 	}
@@ -437,12 +451,12 @@ func TestGetStorageValues_ExceedingSlotLimitReturnsError(t *testing.T) {
 	addr1 := common.HexToAddress("0x71562b71999873db5b286df957af199ec94617f7")
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 
-	tooMany := make([]common.Hash, maxGetStorageSlots+1)
+	tooMany := make(StorageKeys, maxGetStorageSlots+1)
 	for i := range tooMany {
-		tooMany[i] = common.BigToHash(big.NewInt(int64(i)))
+		tooMany[i] = big.NewInt(int64(i)).Bytes()
 	}
 
-	_, err := api.GetStorageValues(context.Background(), map[common.Address][]common.Hash{
+	_, err := api.GetStorageValues(context.Background(), map[common.Address]StorageKeys{
 		addr1: tooMany,
 	}, &latest)
 	if err == nil {
@@ -459,8 +473,8 @@ func TestGetStorageValues_ByBlockHash_NonCanonicalBlock(t *testing.T) {
 
 	blockNumberOrHash := rpc.BlockNumberOrHashWithHash(orphanedBlock.Hash(), false)
 
-	_, err := api.GetStorageValues(context.Background(), map[common.Address][]common.Hash{
-		addr1: {common.Hash{}},
+	_, err := api.GetStorageValues(context.Background(), map[common.Address]StorageKeys{
+		addr1: {{}},
 	}, &blockNumberOrHash)
 	if err != nil {
 		if fmt.Sprintf("%v", err) != fmt.Sprintf("hash %s is not currently canonical", orphanedBlock.Hash().String()[2:]) {
@@ -480,8 +494,8 @@ func TestGetStorageValues_ByBlockHash_WithRequireCanonicalTrue_NonCanonicalBlock
 
 	blockNumberOrHash := rpc.BlockNumberOrHashWithHash(orphanedBlock.Hash(), true)
 
-	_, err := api.GetStorageValues(context.Background(), map[common.Address][]common.Hash{
-		addr1: {common.Hash{}},
+	_, err := api.GetStorageValues(context.Background(), map[common.Address]StorageKeys{
+		addr1: {{}},
 	}, &blockNumberOrHash)
 	if err != nil {
 		if fmt.Sprintf("%v", err) != fmt.Sprintf("hash %s is not currently canonical", orphanedBlock.Hash().String()[2:]) {
@@ -501,11 +515,46 @@ func TestGetStorageValues_PrunedBlockReturnsError(t *testing.T) {
 	// Block 0 may be pruned depending on prune config — adjust block number as needed
 	blockNumberOrHash := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(0))
 
-	_, err := api.GetStorageValues(context.Background(), map[common.Address][]common.Hash{
-		addr1: {common.Hash{}},
+	_, err := api.GetStorageValues(context.Background(), map[common.Address]StorageKeys{
+		addr1: {{}},
 	}, &blockNumberOrHash)
 	if err != nil {
 		t.Logf("got expected prune error: %v", err)
+	}
+}
+
+// Storage keys are hex strings of up to 32 bytes, read as left-padded slots, as in eth_getStorageAt.
+func TestGetStorageValues_ShortKeys(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	require.NoError(t, server.RegisterName("eth", EthAPI(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil))))
+	client := rpc.DialInProc(server, log.New())
+	t.Cleanup(func() {
+		client.Close()
+		server.Stop()
+	})
+
+	token := types.CreateAddress(m.Address, 2)
+	keys := []string{"0x", "0x0", "0x2", "0x02", "0x0000000000000000000000000000000000000000000000000000000000000002"}
+	var values StorageValues
+	require.NoError(t, client.Call(&values, "eth_getStorageValues", map[common.Address][]string{token: keys}, "latest"))
+	require.Len(t, values[token], len(keys))
+	for i, key := range keys {
+		var want common.Hash
+		require.NoError(t, client.Call(&want, "eth_getStorageAt", token, key, "latest"))
+		require.Equal(t, want, common.BytesToHash(values[token][i]), "key %s", key)
+	}
+	require.NotEqual(t, common.Hash{}, common.BytesToHash(values[token][2]))
+
+	// A key must be a 0x-prefixed hex string: anything else is rejected before the block is resolved,
+	// even when the block is unknown.
+	for _, key := range []any{"0xzz", "0x" + strings.Repeat("00", 33), "2", nil, 2} {
+		for _, block := range []string{"latest", "0xffffff"} {
+			err := client.Call(&values, "eth_getStorageValues", map[common.Address][]any{token: {key}}, block)
+			var rpcErr rpc.Error
+			require.ErrorAs(t, err, &rpcErr, "key %v, block %s", key, block)
+			require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode(), "key %v, block %s", key, block)
+		}
 	}
 }
 
@@ -531,9 +580,9 @@ func TestStateMethods_OmittedBlockDefaultsToLatest(t *testing.T) {
 	a.NoError(err)
 	a.Equal(balLatest, balNil)
 
-	codeNil, err := api.GetCode(ctx, addr, nil)
+	codeNil, err := ethGetCode(api, ctx, addr, nil)
 	a.NoError(err)
-	codeLatest, err := api.GetCode(ctx, addr, &latest)
+	codeLatest, err := ethGetCode(api, ctx, addr, &latest)
 	a.NoError(err)
 	a.Equal(codeLatest, codeNil)
 
@@ -555,7 +604,7 @@ func TestStateMethods_OmittedBlockDefaultsToLatest(t *testing.T) {
 	a.NoError(err)
 	a.Equal(proofLatest, proofNil)
 
-	req := map[common.Address][]common.Hash{addr: {{}}}
+	req := map[common.Address]StorageKeys{addr: {{}}}
 	svNil, err := api.GetStorageValues(ctx, req, nil)
 	a.NoError(err)
 	svLatest, err := api.GetStorageValues(ctx, req, &latest)
@@ -602,14 +651,20 @@ func TestGetCodeKeepsBytesAfterLaterWrites(t *testing.T) {
 	require.NotEmpty(t, want)
 
 	latest, deployBlock := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), rpc.BlockNumberOrHashWithNumber(1)
-	latestCode, err := api.GetCode(m.Ctx, contractAddr, &latest)
+	latestCode, err := ethGetCode(api, m.Ctx, contractAddr, &latest)
 	require.NoError(t, err)
-	deployBlockCode, err := api.GetCode(m.Ctx, contractAddr, &deployBlock)
+	deployBlockCode, err := ethGetCode(api, m.Ctx, contractAddr, &deployBlock)
+	require.NoError(t, err)
+	latestInfo, err := api.GetAccountInfo(m.Ctx, contractAddr, &latest)
+	require.NoError(t, err)
+	deployBlockInfo, err := api.GetAccountInfo(m.Ctx, contractAddr, &deployBlock)
 	require.NoError(t, err)
 
 	overwriteFreedCodePages(t, m)
 	require.Equal(t, want, []byte(latestCode), "latest")
 	require.Equal(t, want, []byte(deployBlockCode), "deploy block")
+	require.Equal(t, want, []byte(latestInfo.Code), "eth_getAccountInfo latest")
+	require.Equal(t, want, []byte(deployBlockInfo.Code), "eth_getAccountInfo deploy block")
 }
 
 func TestGetCodeAtCommittedTipIgnoresNextBatch(t *testing.T) {
@@ -641,7 +696,7 @@ func TestGetCodeAtCommittedTipIgnoresNextBatch(t *testing.T) {
 		})
 		return nil
 	}))
-	got, err := api.GetCode(m.Ctx, addr, &selector)
+	got, err := ethGetCode(api, m.Ctx, addr, &selector)
 	require.NoError(t, err)
 	require.Equal(t, original, []byte(got))
 	nonce, err := api.GetTransactionCount(m.Ctx, addr, &selector)
@@ -749,7 +804,7 @@ func TestGetCodeReturnsReadErrors(t *testing.T) {
 	base := NewBaseApi(nil, &execmodule.Cache{}, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
 	code := func(db kv.TemporalRoDB, block rpc.BlockNumber) (hexutil.Bytes, string, error, error) {
 		blockNrOrHash := rpc.BlockNumberOrHashWithNumber(block)
-		rpcCode, rpcErr := newEthApiForTest(base, db, nil, nil).GetCode(m.Ctx, contractAddr, &blockNrOrHash)
+		rpcCode, rpcErr := ethGetCode(newEthApiForTest(base, db, nil, nil), m.Ctx, contractAddr, &blockNrOrHash)
 		_, _, gqlCode, gqlErr := NewGraphQLAPI(base, db, nil, nil, &rpccfg.GraphQLApiConfig{}).GetAccountInfo(m.Ctx, contractAddr, block)
 		return rpcCode, gqlCode, rpcErr, gqlErr
 	}
@@ -763,14 +818,78 @@ func TestGetCodeReturnsReadErrors(t *testing.T) {
 
 		for _, domain := range []kv.Domain{kv.AccountsDomain, kv.CodeDomain} {
 			t.Run(fmt.Sprintf("%s/%s", block, domain), func(t *testing.T) {
-				got, gotGql, err, gqlErr := code(domainReadFailingDB{TemporalRoDB: m.DB, domain: domain}, block)
+				failing := domainReadFailingDB{TemporalRoDB: m.DB, domain: domain}
+				got, gotGql, err, gqlErr := code(failing, block)
 				require.ErrorIs(t, err, errDomainRead)
 				require.Nil(t, got)
 				require.ErrorIs(t, gqlErr, errDomainRead)
 				require.Empty(t, gotGql)
+				blockNrOrHash := rpc.BlockNumberOrHashWithNumber(block)
+				info, err := newEthApiForTest(base, failing, nil, nil).GetAccountInfo(m.Ctx, contractAddr, &blockNrOrHash)
+				require.ErrorIs(t, err, errDomainRead)
+				require.Nil(t, info)
 			})
 		}
 	}
+}
+
+// TestGetAccountInfo checks eth_getAccountInfo against eth_getBalance, eth_getTransactionCount and eth_getCode for
+// accounts that are created, changed and never exist, at every block and by hash.
+func TestGetAccountInfo(t *testing.T) {
+	m, bankAddr, contractAddr, receiverAddr := chainWithDeployedContract(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	missing := common.HexToAddress("0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddead0")
+	head := m.Genesis.NumberU64() + 6
+
+	var selectors []rpc.BlockNumberOrHash
+	require.NoError(t, m.DB.View(m.Ctx, func(tx kv.Tx) error {
+		for n := range head + 1 {
+			hash, err := rawdb.ReadCanonicalHash(tx, n)
+			if err != nil {
+				return err
+			}
+			selectors = append(selectors, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(n)), rpc.BlockNumberOrHashWithHash(hash, true))
+		}
+		return nil
+	}))
+	selectors = append(selectors, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	for _, selector := range selectors {
+		for _, addr := range []common.Address{bankAddr, contractAddr, receiverAddr, missing} {
+			info, err := api.GetAccountInfo(m.Ctx, addr, &selector)
+			require.NoError(t, err)
+			balance, err := api.GetBalance(m.Ctx, addr, &selector)
+			require.NoError(t, err)
+			nonce, err := api.GetTransactionCount(m.Ctx, addr, &selector)
+			require.NoError(t, err)
+			code, err := ethGetCode(api, m.Ctx, addr, &selector)
+			require.NoError(t, err)
+			want, err := json.Marshal(AccountInfo{Balance: *balance, Nonce: *nonce, Code: code})
+			require.NoError(t, err)
+			got, err := json.Marshal(info)
+			require.NoError(t, err)
+			require.JSONEq(t, string(want), string(got), "%s at %s", addr, selector)
+		}
+	}
+
+	// An account that does not exist reads as zero values, and an omitted block means latest.
+	info, err := api.GetAccountInfo(m.Ctx, missing, nil)
+	require.NoError(t, err)
+	encoded, err := json.Marshal(info)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"balance":"0x0","nonce":"0x0","code":"0x"}`, string(encoded))
+
+	// A block after the head is an error and pending is served, both as for eth_getBalance.
+	future := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(head + 1))
+	_, balanceErr := api.GetBalance(m.Ctx, bankAddr, &future)
+	require.Error(t, balanceErr)
+	_, infoErr := api.GetAccountInfo(m.Ctx, bankAddr, &future)
+	require.EqualError(t, infoErr, balanceErr.Error())
+	pending := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
+	balance, err := api.GetBalance(m.Ctx, bankAddr, &pending)
+	require.NoError(t, err)
+	info, err = api.GetAccountInfo(m.Ctx, bankAddr, &pending)
+	require.NoError(t, err)
+	require.Equal(t, *balance, info.Balance)
 }
 
 // A pooled transaction is priced at its fee cap, and carries no location.
@@ -813,7 +932,7 @@ func TestGetStorageAtExcludesNextBlockSystemCall(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, common.Hash{}, notYetWritten, "slot %d is written by block %d", bn, bn+1)
 
-	values, err := api.GetStorageValues(context.Background(), map[common.Address][]common.Hash{historyAddr: {common.BigToHash(big.NewInt(bn))}}, at)
+	values, err := api.GetStorageValues(context.Background(), map[common.Address]StorageKeys{historyAddr: {big.NewInt(bn).Bytes()}}, at)
 	require.NoError(t, err)
 	require.Equal(t, common.Hash{}, common.BytesToHash(values[historyAddr][0]))
 
@@ -998,4 +1117,24 @@ func TestBlockReadDoesNotFillHeaderCache(t *testing.T) {
 	require.NotNil(t, block)
 	_, cached := api.headersLRU.Get(hash)
 	require.False(t, cached)
+}
+
+func ethGetCode(api EthAPI, ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
+	return streamedHex(func(s *jsonstream.Stream) error { return api.GetCode(ctx, address, blockNrOrHash, s) })
+}
+
+func ethCall(api EthAPI, ctx context.Context, args ethapi.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, overrides *ethapi.StateOverrides, blockOverrides *ethapi.BlockOverrides) (hexutil.Bytes, error) {
+	return streamedHex(func(s *jsonstream.Stream) error {
+		return api.Call(ctx, args, blockNrOrHash, overrides, blockOverrides, s)
+	})
+}
+
+func streamedHex(write func(*jsonstream.Stream) error) (hexutil.Bytes, error) {
+	out, err := streamedResult(write)
+	if err != nil {
+		return nil, err
+	}
+	var b hexutil.Bytes
+	err = b.UnmarshalJSON(out.([]byte))
+	return b, err
 }

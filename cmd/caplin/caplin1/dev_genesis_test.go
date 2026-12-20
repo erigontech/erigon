@@ -90,3 +90,20 @@ func TestDevGenesisBeaconBodyUsesGloasStateBidWhenDefaultBodyMatchesHeader(t *te
 	require.Equal(t, bid, body.SignedExecutionPayloadBid.Message)
 	require.NotEqual(t, expectedRoot, bodyRoot)
 }
+
+func TestUpgradeGenesisStateToHeze(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	genesisState := state.New(&cfg)
+	genesisState.SetVersion(clparams.GloasVersion)
+
+	require.NoError(t, upgradeGenesisState(genesisState, clparams.GloasVersion, clparams.HezeVersion))
+	require.Equal(t, clparams.HezeVersion, genesisState.Version())
+}
+
+func TestUpgradeGenesisStateRejectsUnknownVersion(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	genesisState := state.New(&cfg)
+	genesisState.SetVersion(clparams.HighestStateVersion)
+
+	require.Error(t, upgradeGenesisState(genesisState, clparams.HighestStateVersion, clparams.HighestStateVersion+1))
+}

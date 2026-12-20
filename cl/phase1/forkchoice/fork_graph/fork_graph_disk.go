@@ -274,6 +274,15 @@ func (f *forkGraphDisk) SetNextEpochState(parentRoot common.Hash, state *state.C
 	f.nextEpochState = state
 }
 
+func (f *forkGraphDisk) ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error) {
+	f.addPruneMu.Lock()
+	defer f.addPruneMu.Unlock()
+	if f.nextEpochState == nil || f.nextEpochParentRoot != parentRoot || f.nextEpochState.Slot() != slot {
+		return false, nil
+	}
+	return true, fn(f.nextEpochState)
+}
+
 func recordNextEpochStateOutcome(outcome string, slot uint64) {
 	nextEpochStateOutcomes.WithLabelValues(outcome).Inc()
 	log.Debug("Precomputed epoch state", "outcome", outcome, "slot", slot)
@@ -343,12 +352,12 @@ func (f *forkGraphDisk) GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBl
 	return block, true
 }
 
-func (f *forkGraphDisk) RangeRetainedBlocks(visit func(*cltypes.BeaconBlock)) {
+func (f *forkGraphDisk) RangeRetainedBlocks(visit func(common.Hash, *cltypes.BeaconBlock)) {
 	lowest := f.lowestAvailableBlock.Load()
-	f.blocks.Range(func(_, value any) bool {
+	f.blocks.Range(func(key, value any) bool {
 		block := value.(*cltypes.SignedBeaconBlock).Block
 		if !isBelowPrunedBoundary(block.Slot, lowest) {
-			visit(block)
+			visit(key.(common.Hash), block)
 		}
 		return true
 	})

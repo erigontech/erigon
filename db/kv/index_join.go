@@ -50,26 +50,50 @@ func JoinIndexRanges(q IndexQuery, indexRange func(name InvertedIdx, k []byte, f
 			return nil, ErrEmptyIndexQuery
 		}
 	}
-	var res stream.U64
-	for _, clause := range q.Clauses {
-		var union stream.U64
+	unions := make([]stream.U64, len(q.Clauses))
+	closeUnions := func() {
+		for _, u := range unions {
+			if u != nil {
+				u.Close()
+			}
+		}
+	}
+	for i, clause := range q.Clauses {
 		for _, k := range clause {
 			it, err := indexRange(k.Idx, k.Key, q.FromTs, q.ToTs, q.Asc, Unlim)
 			if err != nil {
-				for _, s := range []stream.U64{res, union} {
-					if s != nil {
-						s.Close()
-					}
-				}
+				closeUnions()
 				return nil, err
 			}
-			union = stream.Union[uint64](union, it, q.Asc, Unlim)
+			unions[i] = stream.Union[uint64](unions[i], it, q.Asc, Unlim)
 		}
-		if res == nil {
-			res = union
-			continue
+	}
+	var first uint64
+	var found bool
+	for i := 2; i < len(unions); i++ {
+		it := unions[i]
+		if _, paginated := it.(*stream.Paginated[uint64]); !paginated && !it.HasNext() {
+			closeUnions()
+			return stream.EmptyU64, nil
 		}
-		res = stream.Intersect[uint64](res, union, q.Asc, Unlim)
+		if p, ok := it.(interface{ PeekTxNum() (uint64, bool) }); ok {
+			n, ok := p.PeekTxNum()
+			if ok && (!found || (bool(q.Asc) && n > first) || (!bool(q.Asc) && n < first)) {
+				first, found = n, true
+			}
+		}
+	}
+	if found {
+		if seek, ok := unions[0].(stream.Seeker[uint64]); ok && seek.CanSeek() {
+			if err := seek.Seek(first); err != nil {
+				closeUnions()
+				return nil, err
+			}
+		}
+	}
+	res := unions[0]
+	for _, it := range unions[1:] {
+		res = stream.Intersect[uint64](res, it, q.Asc, Unlim)
 	}
 	return res, nil
 }
