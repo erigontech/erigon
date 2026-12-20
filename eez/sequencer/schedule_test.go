@@ -123,13 +123,14 @@ func TestLiveTicks(t *testing.T) {
 
 // TestScheduleRun: the trigger and the Live ticks after it are sent on time.
 // A tick the sequencer is too busy for is dropped, the trigger is not.
+// Nothing is sent for the heads before L1 and derivation caught up.
 func TestScheduleRun(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const genesis = 1_000
 		start := time.Unix(time.Now().Unix()/12*12+genesis%12, 0).Add(12 * time.Second)
 		time.Sleep(time.Until(start.Add(500 * time.Millisecond)))
 		ts := uint64(start.Unix())
-		heads := make(chan l1.Header, 1)
+		heads := make(chan sequencer.L1Head, 2)
 		out := make(chan sequencer.Event)
 		done := make(chan error, 1)
 		ctx, cancel := context.WithCancel(t.Context())
@@ -146,12 +147,16 @@ func TestScheduleRun(t *testing.T) {
 		trigger := func(number, time uint64) sequencer.SyncSlot {
 			return sequencer.SyncSlot{Height: (time + 12 - genesis) / 2, Time: time + 12, L1Head: sequencer.L1Ref{Number: number, Time: time}}
 		}
-		heads <- l1.Header{Number: 9, Time: ts}
+		// Neither of these is the head of an L1 that has caught up, derived.
+		heads <- sequencer.DerivedHead(l1.Header{Number: 7, Time: ts - 24})
+		heads <- sequencer.L1Head{Header: l1.Header{Number: 8, Time: ts - 12}}
+		synctest.Wait()
+		heads <- sequencer.DerivedHead(l1.Header{Number: 9, Time: ts})
 		require.Equal(t, sent{6 * time.Second, trigger(9, ts)}, next())
 		require.Equal(t, sent{8 * time.Second, sequencer.LiveTick{}}, next())
 		require.Equal(t, sent{10 * time.Second, sequencer.LiveTick{}}, next())
 
-		heads <- l1.Header{Number: 10, Time: ts + 12}
+		heads <- sequencer.DerivedHead(l1.Header{Number: 10, Time: ts + 12})
 		// Busy from 10 s to 19 s: the ticks at 12, 14 and 16 s are dropped, the
 		// trigger at 18 s waits.
 		time.Sleep(9 * time.Second)
@@ -172,11 +177,13 @@ func TestScheduleRefusesGenesisOffTheL1Grid(t *testing.T) {
 		ok   bool
 	}{{genesis + 120, true}, {genesis + 122, false}} {
 		ctx, cancel := context.WithCancel(t.Context())
-		heads := make(chan l1.Header, 1)
-		heads <- l1.Header{Number: 7, Time: c.time}
+		heads := make(chan sequencer.L1Head, 1)
+		heads <- sequencer.DerivedHead(l1.Header{Number: 7, Time: c.time})
 		out := make(chan sequencer.Event, 4)
 		done := make(chan error, 1)
-		go func() { done <- sequencer.NewSchedule(mainnet(), genesis).Run(ctx, heads, out, log.New()) }()
+		s := sequencer.NewSchedule(mainnet(), genesis)
+		s.SetClock(func() time.Time { return time.Unix(genesis+130, 0) })
+		go func() { done <- s.Run(ctx, heads, out, log.New()) }()
 		if c.ok {
 			select {
 			case e := <-out:

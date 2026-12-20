@@ -24,6 +24,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -102,6 +103,8 @@ type harness struct {
 	follower *follower.Follower
 	pool     *queue
 	genesis  *types.Header
+	// l1, when set, is the follower's L1 in place of c's.
+	l1 l1.ChainReader
 	// mirror builds the blocks a composer hands over.
 	mirror *deriver.ExecChain
 	// stop stops the follower and waits for it.
@@ -122,7 +125,7 @@ func newHarness(t *testing.T) *harness {
 
 // newFollower returns a follower of the chain that hands its L1 heads to
 // onHead.
-func (h *harness) newFollower(t *testing.T, onHead func(l1.Header)) *follower.Follower {
+func (h *harness) newFollower(t *testing.T, onHead func(l1.Header, bool)) *follower.Follower {
 	t.Helper()
 	return h.followerOf(t, func(cfg *follower.Config) { cfg.OnHead = onHead })
 }
@@ -133,7 +136,11 @@ func (h *harness) followerOf(t *testing.T, set func(*follower.Config)) *follower
 	cfg := follower.DefaultConfig
 	cfg.Poll, cfg.Retry, cfg.MaxRetry, cfg.BootAttempts = 5*time.Millisecond, 5*time.Millisecond, 20*time.Millisecond, 3
 	set(&cfg)
-	f, err := follower.New(h.c.L1, h.chain, derivertest.Config(), cfg, log.New())
+	reader := h.l1
+	if reader == nil {
+		reader = h.c.L1
+	}
+	f, err := follower.New(reader, h.chain, derivertest.Config(), cfg, log.New())
 	require.NoError(t, err)
 	return f
 }
@@ -771,6 +778,13 @@ func TestL1Reorg(t *testing.T) {
 	require.Equal(t, head.Hash(), h.head(t).Hash())
 }
 
+// scheduleAt returns the devnet schedule of genesis whose clock stands at now.
+func scheduleAt(genesis, now uint64) *sequencer.Schedule {
+	s := sequencer.NewSchedule(devnet(), genesis)
+	s.SetClock(func() time.Time { return time.Unix(int64(now), 0) })
+	return s
+}
+
 // TestRestart is T-SEQ-5 for a restart with an unsettled suffix: boot takes
 // L1's settlement of the first blocks without rebuilding them, the rest stay
 // the head, and the schedule resumes on them from the L1 head boot caught up
@@ -799,10 +813,10 @@ func TestRestart(t *testing.T) {
 	require.NoError(t, h.c.L1.Append(&recording.Block{Header: l1.Header{Number: l1Head.Number + 1, Hash: common.Hash{0xa1}, ParentHash: l1Head.Hash, Time: g + 12}}))
 
 	var svc *sequencer.Service
-	f := h.newFollower(t, func(head l1.Header) { svc.Head(head) })
+	f := h.newFollower(t, func(head l1.Header, derived bool) { svc.Head(head, derived) })
 	restarted, err := sequencer.New(derivertest.Config(), sequencer.Config{Timing: devnet()}, f, h.pool, log.New())
 	require.NoError(t, err)
-	svc = sequencer.NewService(restarted, sequencer.NewSchedule(devnet(), g), func(err error) { t.Errorf("sequencer halted: %v", err) }, log.New())
+	svc = sequencer.NewService(restarted, scheduleAt(g, g+30), func(err error) { t.Errorf("sequencer halted: %v", err) }, log.New())
 	require.NoError(t, svc.Start())
 	t.Cleanup(func() { _ = svc.Stop() })
 	h.start(t, f)
@@ -844,7 +858,7 @@ func TestRestartDropsTheTail(t *testing.T) {
 	heads := make(chan seen, 1)
 	f = h.followerOf(t, func(cfg *follower.Config) {
 		cfg.DropUnsettledTail = true
-		cfg.OnHead = func(head l1.Header) {
+		cfg.OnHead = func(head l1.Header, derived bool) {
 			var s seen
 			l2, err := f.Head(context.Background())
 			if s.err = err; err == nil {
@@ -854,12 +868,12 @@ func TestRestartDropsTheTail(t *testing.T) {
 			case heads <- s:
 			default:
 			}
-			svc.Head(head)
+			svc.Head(head, derived)
 		}
 	})
 	restarted, err := sequencer.New(derivertest.Config(), sequencer.Config{Timing: devnet()}, f, h.pool, log.New())
 	require.NoError(t, err)
-	svc = sequencer.NewService(restarted, sequencer.NewSchedule(devnet(), g), func(err error) { t.Errorf("sequencer halted: %v", err) }, log.New())
+	svc = sequencer.NewService(restarted, scheduleAt(g, g+30), func(err error) { t.Errorf("sequencer halted: %v", err) }, log.New())
 	require.NoError(t, svc.Start())
 	t.Cleanup(func() { _ = svc.Stop() })
 	h.start(t, f)
@@ -873,6 +887,68 @@ func TestRestartDropsTheTail(t *testing.T) {
 	}
 	require.Eventually(t, func() bool { return h.head(t).Number.Uint64() == 12 }, 10*time.Second, 5*time.Millisecond)
 	require.Equal(t, uint64(6), f.Status().Safe)
+}
+
+// laggingL1 is an L1 node whose head is the block at.
+type laggingL1 struct {
+	l1.ChainReader
+	at atomic.Uint64
+}
+
+func (b *laggingL1) Head(ctx context.Context) (*l1.Header, error) {
+	return b.HeaderByNumber(ctx, b.at.Load())
+}
+
+// TestRestartBesideAnL1Behind: a node that composes, restarted beside an L1
+// node behind on the block that settled its first slot, builds nothing before
+// that L1 has caught up, and then on the settled block.
+func TestRestartBesideAnL1Behind(t *testing.T) {
+	h := newHarness(t)
+	s := h.sequencer(t, 0)
+	ctx := t.Context()
+	g := h.genesis.Time
+	h.pool.add(t, h.c.Transfer(common.HexToAddress("0xb0b"), 1))
+	require.NoError(t, s.Handle(ctx, sequencer.SyncSlot{Height: 6, Time: g + 12, L1Head: sequencer.L1Ref{Number: 1}}))
+	settled := h.block(t, 6)
+	batch := h.compose(t, 1, 6)
+	h.stop()
+	extend := func(hash byte, ts uint64) uint64 {
+		t.Helper()
+		head, err := h.c.L1.Head(ctx)
+		require.NoError(t, err)
+		require.NoError(t, h.c.L1.Append(&recording.Block{Header: l1.Header{Number: head.Number + 1, Hash: common.Hash{hash}, ParentHash: head.Hash, Time: ts}}))
+		return head.Number + 1
+	}
+	node := &laggingL1{ChainReader: h.c.L1}
+	node.at.Store(extend(0xa1, g))
+	h.c.Post(derivertest.Posting{Batch: batch})
+	caughtUp, next := extend(0xa2, g+24), extend(0xa3, g+36)
+	h.l1 = node
+
+	var svc *sequencer.Service
+	booted := make(chan struct{})
+	boot := sync.OnceFunc(func() { close(booted) })
+	f := h.followerOf(t, func(cfg *follower.Config) {
+		cfg.DropUnsettledTail = true
+		cfg.OnHead = func(head l1.Header, derived bool) {
+			svc.Head(head, derived)
+			boot()
+		}
+	})
+	restarted, err := sequencer.New(derivertest.Config(), sequencer.Config{Timing: devnet()}, f, h.pool, log.New())
+	require.NoError(t, err)
+	svc = sequencer.NewService(restarted, scheduleAt(g, g+47), func(err error) { t.Errorf("sequencer halted: %v", err) }, log.New())
+	require.NoError(t, svc.Start())
+	t.Cleanup(func() { _ = svc.Stop() })
+	h.start(t, f)
+	<-booted
+	require.Never(t, func() bool { return h.head(t).Number.Uint64() > 0 }, 500*time.Millisecond, 5*time.Millisecond)
+
+	node.at.Store(caughtUp)
+	require.Eventually(t, func() bool { return f.Status().Safe == 6 }, 10*time.Second, 5*time.Millisecond)
+	node.at.Store(next)
+	require.Eventually(t, func() bool { return h.head(t).Number.Uint64() >= 24 }, 10*time.Second, 5*time.Millisecond)
+	require.Equal(t, settled.Hash(), h.block(t, 7).ParentHash())
 }
 
 // TestComposerBlock: a composer's Sync block, assembled on the head, is
@@ -1031,8 +1107,8 @@ func TestSequencerRejects(t *testing.T) {
 // taken.
 func TestServiceHead(t *testing.T) {
 	svc := sequencer.NewService(nil, nil, nil, log.New())
-	svc.Head(l1.Header{Number: 1})
-	svc.Head(l1.Header{Number: 2})
+	svc.Head(l1.Header{Number: 1}, true)
+	svc.Head(l1.Header{Number: 2}, true)
 	require.Equal(t, uint64(2), svc.PendingHead().Number)
 }
 
@@ -1453,7 +1529,7 @@ func TestServiceHaltsOffTheL1Grid(t *testing.T) {
 	svc := sequencer.NewService(h.sequencer(t, 0), sequencer.NewSchedule(devnet(), h.genesis.Time), func(err error) { halted <- err }, log.New())
 	require.NoError(t, svc.Start())
 	defer func() { _ = svc.Stop() }()
-	svc.Head(l1.Header{Number: 1, Time: h.genesis.Time + 13})
+	svc.Head(l1.Header{Number: 1, Time: h.genesis.Time + 13}, true)
 	select {
 	case err := <-halted:
 		require.ErrorIs(t, err, sequencer.ErrTiming)

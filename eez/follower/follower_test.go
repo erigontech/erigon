@@ -594,15 +594,16 @@ func TestOnHeadAfterBoot(t *testing.T) {
 	l1Head := c.Post(derivertest.Posting{Batch: first}).Header
 
 	type seen struct {
-		head   l1.Header
-		cursor uint64
+		head    l1.Header
+		derived bool
+		cursor  uint64
 	}
 	heads := make(chan seen, 1)
 	var f *follower.Follower
 	cfg := testConfig
-	cfg.OnHead = func(h l1.Header) {
+	cfg.OnHead = func(h l1.Header, derived bool) {
 		select {
-		case heads <- seen{head: h, cursor: f.Status().Cursor}:
+		case heads <- seen{head: h, derived: derived, cursor: f.Status().Cursor}:
 		default:
 		}
 	}
@@ -623,10 +624,44 @@ func TestOnHeadAfterBoot(t *testing.T) {
 	select {
 	case s := <-heads:
 		require.Equal(t, l1Head, s.head)
+		require.True(t, s.derived)
 		require.Equal(t, uint64(1), s.cursor)
 	case <-time.After(10 * time.Second):
 		t.Fatal("no L1 head after boot")
 	}
+}
+
+// TestOnHeadBelowDerivation: a head is not derived while the L1 blocks between
+// derivation and it are not.
+func TestOnHeadBelowDerivation(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	type seen struct {
+		number  uint64
+		derived bool
+	}
+	var heads []seen
+	cfg := testConfig
+	cfg.OnHead = func(h l1.Header, derived bool) { heads = append(heads, seen{h.Number, derived}) }
+	_, chain := derivertest.NewL2(t)
+	f, err := follower.New(c.L1, chain, derivertest.Config(), cfg, log.New())
+	require.NoError(t, err)
+	require.NoError(t, f.Boot(t.Context()))
+	boot, err := c.L1.Head(t.Context())
+	require.NoError(t, err)
+	head := *boot
+	extend := func() {
+		next := l1.Header{Number: head.Number + 1, Hash: common.Hash{0xa1, byte(head.Number)}, ParentHash: head.Hash, Time: head.Time + 12}
+		require.NoError(t, c.L1.Append(&recording.Block{Header: next}))
+		head = next
+	}
+	extend()
+	require.NoError(t, f.Handle(t.Context(), l1.NewHead{Head: head}))
+	extend()
+	extend()
+	require.NoError(t, f.Handle(t.Context(), l1.NewHead{Head: head}))
+	extend()
+	require.NoError(t, f.Handle(t.Context(), l1.NewHead{Head: head}))
+	require.Equal(t, []seen{{boot.Number + 1, true}, {boot.Number + 3, false}, {boot.Number + 4, true}}, heads)
 }
 
 // TestWrongL1 refuses an L1 source on another chain.

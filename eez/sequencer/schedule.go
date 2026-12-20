@@ -62,16 +62,32 @@ type Schedule struct {
 	genesis uint64
 	pending *SyncSlot
 	at      time.Time
+	// caughtUp: L1 has shown a current head, derivation at its parent.
+	caughtUp bool
 	// fired reports that a trigger has fired.
 	fired bool
 	// tick is the next Live tick's instant; zero before the first Tick or Fire.
 	tick time.Time
+	now  func() time.Time
 }
 
 // NewSchedule returns the schedule of a chain whose genesis has timestamp
 // genesis.
 func NewSchedule(t Timing, genesis uint64) *Schedule {
-	return &Schedule{timing: t, genesis: genesis}
+	return &Schedule{timing: t, genesis: genesis, now: time.Now}
+}
+
+// l1Head is an L1 head; derived reports that the chain holds what the L1
+// blocks below it settled.
+type l1Head struct {
+	l1.Header
+	derived bool
+}
+
+// current reports whether h is the head of an L1 node that has caught up: the
+// block after it is less than a slot overdue.
+func (s *Schedule) current(h l1.Header) bool {
+	return s.now().Sub(time.Unix(int64(h.Time), 0)) < 2*s.timing.L1
 }
 
 // Head anchors a slot to h and returns the trigger it supersedes, if any.
@@ -122,20 +138,23 @@ func (s *Schedule) gridAfter(t time.Time) time.Time {
 
 // Run feeds the L1 heads of heads to s and sends its triggers to out until
 // ctx ends or heads closes: each Sync slot when its instant passes, and the
-// Live ticks. A Live tick is dropped while out is full; the next one builds
-// its block. A head off the slot grid of the genesis stops it with ErrTiming.
-func (s *Schedule) Run(ctx context.Context, heads <-chan l1.Header, out chan<- Event, logger log.Logger) error {
+// Live ticks. The first slot is anchored to a current head with derivation at
+// its parent: before it, L1 may have settled the blocks the sequencer would
+// build. A Live tick is dropped while out is full; the next one builds its
+// block. A head off the slot grid of the genesis stops it with ErrTiming.
+func (s *Schedule) Run(ctx context.Context, heads <-chan l1Head, out chan<- Event, logger log.Logger) error {
 	trigger, tick := time.NewTimer(0), time.NewTimer(0)
 	defer trigger.Stop()
 	defer tick.Stop()
+	behind := false
 	for {
 		trigger.Stop()
 		var fire <-chan time.Time
 		if at, ok := s.Next(); ok {
-			trigger.Reset(time.Until(at))
+			trigger.Reset(at.Sub(s.now()))
 			fire = trigger.C
 		}
-		tick.Reset(time.Until(s.NextTick()))
+		tick.Reset(s.NextTick().Sub(s.now()))
 		select {
 		case <-ctx.Done():
 			return nil
@@ -147,7 +166,19 @@ func (s *Schedule) Run(ctx context.Context, heads <-chan l1.Header, out chan<- E
 			if err := s.timing.CheckGenesis(s.genesis, h.Time); err != nil {
 				return err
 			}
-			if stale := s.Head(h); stale != nil {
+			if s.caughtUp = s.caughtUp || h.derived && s.current(h.Header); !s.caughtUp {
+				if !behind {
+					logger.Warn("[eez] L1 or its derivation has yet to catch up, no block is built before", "event", "eez.slot.l1_anchored.l1_behind",
+						"l1Head", h.Number, "l1Time", h.Time, "derived", h.derived)
+				}
+				behind = true
+				continue
+			}
+			if behind {
+				logger.Info("[eez] L1 caught up, building", "event", "eez.slot.l1_anchored.l1_caught_up", "l1Head", h.Number)
+				behind = false
+			}
+			if stale := s.Head(h.Header); stale != nil {
 				logger.Warn("[eez] L1 head before the armed Sync slot fired, superseding it", "event", "eez.slot.l1_anchored.trigger_superseded",
 					"staleHeight", stale.Height, "height", s.pending.Height, "l1Head", h.Number)
 			}
@@ -160,7 +191,7 @@ func (s *Schedule) Run(ctx context.Context, heads <-chan l1.Header, out chan<- E
 				return nil
 			}
 		case <-tick.C:
-			if !s.Tick(time.Now()) {
+			if !s.Tick(s.now()) {
 				continue
 			}
 			select {

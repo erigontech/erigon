@@ -28,7 +28,7 @@ import (
 type Service struct {
 	seq      *Sequencer
 	schedule *Schedule
-	heads    chan l1.Header
+	heads    chan l1Head
 	halt     func(error)
 	mu       sync.Mutex
 	err      error
@@ -41,15 +41,17 @@ type Service struct {
 // schedule, which the L1 heads given to Head drive. halt takes the error that
 // stops the schedule.
 func NewService(seq *Sequencer, schedule *Schedule, halt func(error), logger log.Logger) *Service {
-	return &Service{seq: seq, schedule: schedule, heads: make(chan l1.Header, 1), halt: halt, logger: logger}
+	return &Service{seq: seq, schedule: schedule, heads: make(chan l1Head, 1), halt: halt, logger: logger}
 }
 
 // Sequencer is the service's sequencer.
 func (s *Service) Sequencer() *Sequencer { return s.seq }
 
-// Head hands L1 head h to the schedule; it replaces a head not yet taken. It
-// must have a single caller at a time.
-func (s *Service) Head(h l1.Header) {
+// Head hands L1 head header to the schedule, derived when the chain holds what
+// the L1 blocks below it settled; it replaces a head not yet taken. It must
+// have a single caller at a time.
+func (s *Service) Head(header l1.Header, derived bool) {
+	h := l1Head{header, derived}
 	select {
 	case s.heads <- h:
 	default:

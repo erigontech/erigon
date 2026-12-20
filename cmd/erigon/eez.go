@@ -902,7 +902,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, nodeCfg *nodecfg.Con
 	l1Moved := make(chan struct{}, 1)
 	if cfg.Sequencer != nil || process != nil {
 		// Run hands heads only once started, after seq is set.
-		fc.OnHead = func(h l1.Header) {
+		fc.OnHead = func(h l1.Header, derived bool) {
 			// Boot is over: the fronts may hold transactions for the slots.
 			for _, f := range fronts {
 				f.Ready()
@@ -912,7 +912,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, nodeCfg *nodecfg.Con
 			default:
 			}
 			if seq != nil {
-				seq.Head(h)
+				seq.Head(h, derived)
 			}
 		}
 	}
