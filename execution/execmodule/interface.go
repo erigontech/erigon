@@ -157,6 +157,8 @@ type ExecutionModule interface {
 
 	AddSendersRecovery(blockHash common.Hash, recovery *exec.SendersRecovery)
 
+	SenderCache() *types.SenderCache
+
 	// --- Chain validation -------------------------------------------------
 
 	// ScheduleBadBlockPurge queues removal of a single noncanonical block. Call it only after

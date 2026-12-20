@@ -262,7 +262,7 @@ func (b *BeaconState) DecodeSSZ(buf []byte, version int) error {
 	return nil
 }
 
-// EncodeSSZTo streams the same bytes as EncodeSSZ and fails if their count differs from EncodingSizeSSZ.
+// EncodeSSZTo checks the SSZ size including any validator bytes that w accepts via WriteValidators.
 func (b *BeaconState) EncodeSSZTo(w io.Writer) error {
 	n, err := marshalSSZTo(w, b.getSchema()...)
 	if err != nil {

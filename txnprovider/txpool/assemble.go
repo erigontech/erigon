@@ -80,7 +80,7 @@ func Assemble(
 		return nil, nil, err
 	}
 
-	grpcServer := NewGrpcServer(ctx, pool, poolDB, newSlotsStreams, *chainID, logger)
+	grpcServer := NewGrpcServer(ctx, pool, poolDB, newSlotsStreams, *chainID, logger, opts...)
 	return pool, grpcServer, nil
 }
 
