@@ -21,7 +21,9 @@
 #
 # T-CMP-9 with ALL_IN_ONE=1: the single process also runs the L1 it settles
 # on, joining the enclave's as an execution and consensus peer, and reads it,
-# takes the fronts' transactions and forwards their requests in process.
+# takes the fronts' transactions and forwards their requests in process. Its
+# last restart takes the builder away: the batches then settle through its own
+# L1's pool.
 # T-ATT-7: it also attests for the second proof system itself, without eez
 # attester. The outage is then the reference signer's, and lowering the
 # manager's threshold to 1 ends it: the node settles under its own proof alone
@@ -189,6 +191,7 @@ printf '%s' "${poster_key#0x}" > "$OUT/poster.key"
 chmod 600 "$OUT/poster.key"
 printf '%s' "${sequencer_key#0x}" > "$OUT/sequencer.key"
 chmod 600 "$OUT/sequencer.key"
+posting=(--eez.poster.keyfile "$OUT/poster.key" --eez.l1.builder "$BUILDER")
 composing=(--eez.composer.l1front "$L1_FRONT_ADDR" --eez.composer.l2front "$L2_FRONT_ADDR")
 # On the devnet's timing a block ticket's whole timeout would leave a rich Sync
 # ticket none: serving a composer process takes a compose time.
@@ -211,8 +214,7 @@ fi
 start_erigon() {
 	start_node erigon "$ERIGON_RPC" --datadir "$DATADIR" "${L1_SIDE[@]}" "${PORTS[@]}" \
 		--eez.sequencer --eez.proof.time="${proof_ms}ms" --eez.submission.slack="${slack_ms}ms" \
-		--eez.composer --eez.poster.keyfile "$OUT/poster.key" --eez.l1.builder "$BUILDER" \
-		"${attesting[@]}" "${composing[@]}"
+		--eez.composer "${posting[@]}" "${attesting[@]}" "${composing[@]}"
 	ERIGON_PID=$NODE_PID
 }
 
@@ -244,11 +246,13 @@ fi
 start_erigon
 [ "$(block "$ERIGON_RPC" 0x0)" = "$(block "$FOLLOWER" 0x0)" ] || fail "genesis differs from the reference follower's"
 log "erigon up"
+! grep -q 'event=eez.sequencer.timing.ticket_timeout_over_compose_time' "$OUT/erigon.log" \
+	|| fail "the sequencer warns that its ticket timeout leaves a rich Sync ticket no time"
+l1_synced() {
+	local own head
+	own=$(cast block-number --rpc-url "$OWN_L1") && head=$(cast block-number --rpc-url "$L1") && [ "$own" -ge $((head - 1)) ]
+}
 if [ "$ALL_IN_ONE" = 1 ]; then
-	l1_synced() {
-		local own head
-		own=$(cast block-number --rpc-url "$OWN_L1") && head=$(cast block-number --rpc-url "$L1") && [ "$own" -ge $((head - 1)) ]
-	}
 	until_true 600 l1_synced 2> /dev/null || fail "erigon's L1 does not reach the enclave's head"
 	log "erigon's L1 is at the enclave's head"
 fi
@@ -262,8 +266,6 @@ if [ "$REFERENCE_COMPOSER" = 1 ]; then
 	log "the reference composer subscribed"
 fi
 if [ "$COMPOSER_SEQUENCER_SPLIT" = 1 ]; then
-	grep -q 'event=eez.sequencer.timing.ticket_timeout_over_compose_time' "$OUT/erigon.log" \
-		&& fail "the sequencer warns that its ticket timeout leaves a rich Sync ticket no time"
 	start_composer composer "$COMPOSER_DATADIR" "$COMPOSER_RPC" 18645 "$L1_FRONT_ADDR" "$L2_FRONT_ADDR" \
 		"$composer_key" "$node_enode,$composer2_enode" "${COMPOSER_PORTS[@]}"
 	COMPOSER_PID=$NODE_PID
@@ -297,6 +299,15 @@ until_true 1800 steady || fail "the sequencer never reached a steady slot"
 target=$(head_number)
 until_true 600 settled_past "$target" || fail "pure-L2 blocks up to $target not settled"
 log "settled past $target: $(block "$ERIGON_RPC" safe)"
+
+# forwards checks that front $1 answers a read as the node at $2 does.
+forwards() {
+	local got want
+	got=$(block "$1" 0x1) want=$(block "$2" 0x1)
+	[ "$want" != "0 null" ] && [ "$got" = "$want" ] || fail "front $1 reads block 1 as '$got', $2 as '$want'"
+}
+forwards "$L1_FRONT" "$L1"
+forwards "$L2_FRONT" "$ERIGON_RPC"
 
 log "inbound: bridge deposit through the L1 front"
 deposit_through "$L1_FRONT"
@@ -380,6 +391,20 @@ fi
 target=$(head_number)
 until_true 300 settled_past "$target" || fail "settlement did not resume after the outage"
 log "settlement resumed past $target"
+if [ "$ALL_IN_ONE" = 1 ]; then
+	log "restarting erigon without a builder"
+	posting=(--eez.poster.keyfile "$OUT/poster.key")
+	pooled() { count erigon 'event=eez.poster.mempool '; }
+	[ "$(pooled)" = 0 ] || fail "erigon posted through a pool beside its builder"
+	stop_node "$ERIGON_PID"
+	start_erigon
+	starts=2
+	until_true 600 l1_synced 2> /dev/null || fail "erigon's L1 does not reach the enclave's head after the restart"
+	target=$(head_number)
+	until_true 600 settled_past "$((target + 1))" || fail "blocks past $target not settled without a builder"
+	[ "$(pooled)" -gt 0 ] || fail "erigon posted nothing through its L1's pool"
+	log "settled past $target through its own L1's pool"
+fi
 
 log "reference follower"
 same_as_follower
@@ -419,6 +444,7 @@ else
 	built_by erigon in-process
 	own=$(count erigon 'event=eez.sequencer.block.fallback')
 	[ "$own" = 0 ] || fail "$own blocks built without the composer"
+	log "$(count erigon 'event=eez.sequencer.block.built_without_ticket') more blocks built with too little time for a ticket"
 fi
 failed=$(grep -cE 'event=eez.composer.bundle.observed .*verdict=(failed|dropped)' "$OUT/erigon.log" || true)
 posted=$(grep -c 'event=eez.composer.bundle.observed' "$OUT/erigon.log" || true)
