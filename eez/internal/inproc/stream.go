@@ -22,6 +22,7 @@ import (
 	"io"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -86,11 +87,14 @@ func (s *Server[Req, Res]) Send(m *Res) error {
 	}
 }
 
-// Client is the client end of a stream.
+// Client is the client end of a stream. As on a gRPC stream, Send and
+// CloseSend may not run at once.
 type Client[Req, Res any] struct {
 	grpc.ClientStream
 	stream *stream[Req, Res]
 	ctx    context.Context
+	// halfClosed is set once CloseSend has closed the requests.
+	halfClosed bool
 }
 
 func (c *Client[Req, Res]) Context() context.Context { return c.ctx }
@@ -100,6 +104,9 @@ func (c *Client[Req, Res]) Trailer() metadata.MD { return nil }
 
 // Send returns io.EOF once the stream has ended; Recv tells how.
 func (c *Client[Req, Res]) Send(m *Req) error {
+	if c.halfClosed {
+		return status.Error(codes.Internal, "Send called after CloseSend")
+	}
 	select {
 	case c.stream.requests <- m:
 		return nil
@@ -110,7 +117,10 @@ func (c *Client[Req, Res]) Send(m *Req) error {
 }
 
 func (c *Client[Req, Res]) CloseSend() error {
-	close(c.stream.requests)
+	if !c.halfClosed {
+		c.halfClosed = true
+		close(c.stream.requests)
+	}
 	return nil
 }
 
