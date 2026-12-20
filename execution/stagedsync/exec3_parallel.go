@@ -626,9 +626,12 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						return context.Cause(executorContext)
 					}
 					if missing := applyLoopMissingBlocks(txResultBlocks, appliedBlocks); len(missing) > 0 {
-						pe.verdict = &blockVerdict{blockNum: lastBlockResult.BlockNum, err: fmt.Errorf("%w: apply loop exited (lastBlockResult=%d maxBlockNum=%d) but %d block(s) had tx-results without a blockResult: %v",
-							rules.ErrInvalidBlock, lastBlockResult.BlockNum, pe.maxBlockNum, len(missing), missing)}
-						return nil
+						// Blocks produced tx-results but the loop exited before their final
+						// result: an incomplete run, not a block verdict. Return it raw
+						// (retryable, no unwind, not ErrInvalidBlock) so forkchoice re-executes;
+						// a genuinely invalid block surfaces its real verdict on the re-run.
+						return fmt.Errorf("apply loop exited (lastBlockResult=%d maxBlockNum=%d) but %d block(s) had tx-results without a blockResult: %v",
+							lastBlockResult.BlockNum, pe.maxBlockNum, len(missing), missing)
 					}
 					// The stop kind rides in the shared context's cause: stopReachedMax
 					// is a clean batch end (nil), stopMoreWork a partial batch to resume

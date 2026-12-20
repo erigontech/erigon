@@ -1078,7 +1078,7 @@ func TestApplyLoopPartialBatchReturnsErrLoopExhausted(t *testing.T) {
 	type result struct {
 		err         error
 		isExhausted bool
-		isInvalid   bool
+		isRetryable bool
 		isOK        bool
 	}
 
@@ -1089,8 +1089,8 @@ func TestApplyLoopPartialBatchReturnsErrLoopExhausted(t *testing.T) {
 		// fallback → ErrLoopExhausted.
 		if missing := applyLoopMissingBlocks(txResultBlocks, appliedBlocks); len(missing) > 0 {
 			return result{
-				err:       errors.New("invalid block: missing blocks"),
-				isInvalid: true,
+				err:         fmt.Errorf("apply loop exited but %d block(s) had tx-results without a blockResult: %v", len(missing), missing),
+				isRetryable: true,
 			}
 		}
 		if sc != nil {
@@ -1135,11 +1135,16 @@ func TestApplyLoopPartialBatchReturnsErrLoopExhausted(t *testing.T) {
 		}
 	})
 
-	t.Run("genuine silent failure mid-batch — InvalidBlock", func(t *testing.T) {
-		// Block 3 had tx-results but no blockResult. Real bug — must surface.
+	t.Run("incomplete execution mid-batch — retryable, not InvalidBlock", func(t *testing.T) {
+		// Block 3 had tx-results but no blockResult: an incomplete run, not a block
+		// verdict. Forkchoice re-executes (TestForkchoiceRetriesAfterIncompleteExecution);
+		// a genuinely invalid block surfaces its real verdict on the re-run.
 		got := run(mkSet(1, 2, 3), mkSet(1, 2), nil, 2, 5, 1)
-		if !got.isInvalid {
-			t.Fatalf("expected InvalidBlock error, got: %+v", got)
+		if !got.isRetryable {
+			t.Fatalf("expected retryable incomplete-execution error, got: %+v", got)
+		}
+		if errors.Is(got.err, &ErrLoopExhausted{}) {
+			t.Errorf("incomplete execution must not be ErrLoopExhausted, got: %v", got.err)
 		}
 	})
 
