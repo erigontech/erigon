@@ -347,6 +347,21 @@ func TestNewPayloadRequiredFields(t *testing.T) {
 			if len(tc.withdrawals) > 0 {
 				checkFields("withdrawals[0].", fields["withdrawals"].([]any)[0].(map[string]any))
 			}
+
+			duplicates := map[string][]byte{"blockHash": append(data[:len(data)-1:len(data)-1], `,"blockHash":"`+block.Hash().Hex()+`"}`...)}
+			if len(tc.withdrawals) > 0 {
+				duplicates["withdrawals[0].amount"] = bytes.Replace(data, []byte(`"amount":"0x1"`), []byte(`"amount":"0x1","amount":"0x1"`), 1)
+			}
+			for name, input := range duplicates {
+				t.Run(name+"/duplicate", func(t *testing.T) {
+					var result engine_types.PayloadStatus
+					err := client.CallContext(t.Context(), &result, tc.method, append([]any{json.RawMessage(input)}, args[1:]...)...)
+					var rpcErr rpc.Error
+					require.ErrorAs(t, err, &rpcErr, "payload status %s", result.Status)
+					require.Equal(t, -32602, rpcErr.ErrorCode())
+					require.ErrorContains(t, err, "duplicate")
+				})
+			}
 		})
 	}
 }

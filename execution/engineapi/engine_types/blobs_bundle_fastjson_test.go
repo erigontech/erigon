@@ -153,8 +153,9 @@ func TestGetPayloadResponseQuantitiesJSON(t *testing.T) {
 
 		var r GetPayloadResponse
 		if q == `null` {
-			require.ErrorContains(t, json.Unmarshal(enc, &r), "missing required field 'baseFeePerGas'")
-			continue
+			require.ErrorContains(t, json.Unmarshal(enc, &r), "missing required field 'baseFeePerGas' for ExecutionPayload")
+			enc, err = json.Marshal(getPayloadResponse(t, `"0x0"`, q, 2))
+			require.NoError(t, err)
 		}
 		require.NoError(t, json.Unmarshal(enc, &r))
 		again, err := json.Marshal(&r)
