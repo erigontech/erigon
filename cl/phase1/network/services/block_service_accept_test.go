@@ -755,3 +755,35 @@ func TestPanicAfterForkChoiceStoresHeaderKeepsTheWrite(t *testing.T) {
 		})
 	}
 }
+
+func TestAcceptedImportRetryCountsItsOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		accepted bool
+	}{{name: "accepted gossip block", accepted: true}, {name: "other scheduled block"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, block, store, root := newAcceptFixture(t)
+			service.forkchoiceStore = store.onBlockErrorStore
+			invalid := gossipBlockImportAfterAcceptCounter.WithLabelValues(string(gossipImportInvalid))
+			if tc.accepted {
+				store.onBlockErrorStore.err = forkchoice.ErrMissingSegment
+				require.NoError(t, service.ProcessMessage(t.Context(), nil, block))
+				waitForGossipImports(t, service)
+			} else {
+				service.scheduleBlockForLaterProcessing(block, nil, true, false)
+			}
+			value, queued := service.blocksScheduledForLaterExecution.Load([32]byte(root))
+			require.True(t, queued)
+			store.onBlockErrorStore.err = fmt.Errorf("%w: bad block", forkchoice.ErrBlockInvalid)
+			before := invalid.GetValue()
+
+			service.processScheduledBlock(t.Context(), root, value.(*blockJob), time.Now().Add(2*blockRetryMaxDelay))
+
+			want := before
+			if tc.accepted {
+				want++
+			}
+			require.Equal(t, want, invalid.GetValue())
+		})
+	}
+}

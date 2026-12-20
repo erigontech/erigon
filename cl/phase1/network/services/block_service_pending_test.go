@@ -283,7 +283,7 @@ func TestPendingGossipWriteKeepsAcceptedBlockOnJobReuse(t *testing.T) {
 	service.db = db
 	deferred := *block
 	deferred.Signature[0] ^= 1
-	job, _ := service.scheduleBlockForLaterProcessing(&deferred, nil, false, false)
+	job := scheduleOrphan(t, service, &deferred)
 
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, block))
 	root, err := block.Block.HashSSZ()
@@ -1293,7 +1293,7 @@ func TestGossipQueueLimitCountsOnlyGossipBlocks(t *testing.T) {
 func TestEvictingGossipBlockThatLeftTheQueueFreesItsPlace(t *testing.T) {
 	service := newWakeTestService(t)
 	block, root := wakeTestBlock(t, 1)
-	job, _ := service.scheduleBlockForLaterProcessing(block, nil, false, false)
+	job := scheduleOrphan(t, service, block)
 	service.ScheduleBlockForLaterProcessing(block)
 
 	require.True(t, service.evictGossipBlock(root, job), "a block reused outside the gossip queue no longer takes a place")
@@ -1311,7 +1311,7 @@ func TestEvictingGossipBlockThatChangedAfterTheScanKeepsIt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			service := newWakeTestService(t)
 			block, root := wakeTestBlock(t, 1)
-			job, _ := service.scheduleBlockForLaterProcessing(block, nil, false, false)
+			job := scheduleOrphan(t, service, block)
 			tc.change(job)
 
 			require.False(t, service.evictGossipBlock(root, job))
@@ -1329,7 +1329,7 @@ func TestEvictingOldestGossipBlockTriesTheNextCandidate(t *testing.T) {
 		block := signOrphan(template.Block.Slot, proposer, 0)
 		root, err := block.Block.HashSSZ()
 		require.NoError(t, err)
-		job, _ := service.scheduleBlockForLaterProcessing(block, nil, false, false)
+		job := scheduleOrphan(t, service, block)
 		blocks = append(blocks, block)
 		candidates = append(candidates, gossipEvictionCandidate{key: root, job: job, sequence: job.scheduleSequence})
 	}
@@ -1689,4 +1689,30 @@ func TestPreFuluHeadStateGivesNoLookaheadPriority(t *testing.T) {
 			require.Equal(t, !tc.evicts, isScheduled(t, service, queued[0]))
 		})
 	}
+}
+
+func TestFullGossipQueueKeepsRetryOfValidatedBlock(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	service, template, signOrphan, expect := newGossipOrphanFixture(t, proposers+1)
+	slot := template.Block.Slot
+	root, err := template.Block.HashSSZ()
+	require.NoError(t, err)
+	// A validated block whose import failed locally is retried without the payload-import claim.
+	service.scheduleBlockForLaterProcessing(template, nil, false, true)
+	expect(slot+1, proposers+1)
+	fillGossipQueue(t, service, slot, signOrphan)
+
+	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, signOrphan(slot+1, proposers+1, 0)))
+
+	value, queued := service.blocksScheduledForLaterExecution.Load([32]byte(root))
+	require.True(t, queued, "the orphan queue must not evict the retry of a validated block")
+	require.NotNil(t, value.(*blockJob).pendingBlockWrite)
+}
+
+func scheduleOrphan(t *testing.T, service *blockService, block *cltypes.SignedBeaconBlock) *blockJob {
+	t.Helper()
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	job, _ := service.scheduleBlockRootForLaterProcessing(block, root, nil, false, false, true)
+	return job
 }

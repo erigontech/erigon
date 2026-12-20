@@ -76,7 +76,7 @@ const (
 var gossipBlockImportAfterAcceptCounter = metrics.GetOrCreateCounterVec(
 	"caplin_gossip_block_import_after_accept_total",
 	[]string{"result"},
-	"Total outcomes of pre-Gloas gossip block imports that run after the block was accepted",
+	"Total outcomes of pre-Gloas gossip block imports that run after the block was accepted, with the final outcome of their retries",
 )
 
 var gossipBlockImportInlineCounter = metrics.GetOrCreateCounter("caplin_gossip_block_import_inline_total")
@@ -131,6 +131,8 @@ type blockJob struct {
 	gossip       bool
 	prioritized  bool
 	cannotImport bool
+	// afterAccept marks a retry of a pre-Gloas gossip block imported after its accept, whose final outcome is counted.
+	afterAccept bool
 }
 
 // proposerCheck is what gossip validation learned about the proposer of a block it could not validate fully.
@@ -475,7 +477,7 @@ func (b *blockService) ProcessMessage(ctx context.Context, _ *uint64, msg *cltyp
 		b.importAfterAccept(msg)
 		return nil
 	}
-	_, err := b.importGossipBlock(ctx, msg)
+	_, err := b.importGossipBlock(ctx, msg, false)
 	return err
 }
 
@@ -514,13 +516,14 @@ func (b *blockService) runAcceptedImport(msg *cltypes.SignedBeaconBlock, finishP
 			log.Error("Panic while importing an accepted gossip block", "slot", msg.Block.Slot, "proposer", msg.Block.ProposerIndex, "panic", r, "stack", string(debug.Stack()))
 			if root, err := msg.Block.HashSSZ(); err == nil {
 				_, accepted := b.forkchoiceStore.GetHeader(root)
-				b.scheduleBlockForLaterProcessing(msg, nil, false, accepted)
+				job, _ := b.scheduleBlockForLaterProcessing(msg, nil, false, accepted)
+				job.markAfterAccept()
 			}
 		}
 	}()
 	ctx, cancel := context.WithTimeout(b.ctx, b.gossipImportTimeout)
 	defer cancel()
-	result, err := b.importGossipBlock(ctx, msg)
+	result, err := b.importGossipBlock(ctx, msg, true)
 	gossipBlockImportAfterAcceptCounter.WithLabelValues(string(result)).Inc()
 	if result == gossipImportInvalid {
 		root, _ := msg.Block.HashSSZ()
@@ -530,7 +533,7 @@ func (b *blockService) runAcceptedImport(msg *cltypes.SignedBeaconBlock, finishP
 	}
 }
 
-func (b *blockService) importGossipBlock(ctx context.Context, msg *cltypes.SignedBeaconBlock) (gossipImportResult, error) {
+func (b *blockService) importGossipBlock(ctx context.Context, msg *cltypes.SignedBeaconBlock, afterAccept bool) (gossipImportResult, error) {
 	accepted, err := b.processAndStoreBlock(ctx, msg, false)
 	if accepted && startsELColumnsImportAfterAdmission(msg) {
 		b.startELColumnsImportOnce(ctx, msg)
@@ -538,6 +541,9 @@ func (b *blockService) importGossipBlock(ctx context.Context, msg *cltypes.Signe
 	if err != nil {
 		if waitsForBlockDependency(err) {
 			job, _ := b.scheduleBlockForLaterProcessing(msg, nil, true, false)
+			if afterAccept {
+				job.markAfterAccept()
+			}
 			if errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) {
 				job.mu.Lock()
 				job.waitsForColumns = true
@@ -554,6 +560,9 @@ func (b *blockService) importGossipBlock(ctx context.Context, msg *cltypes.Signe
 		}
 		// Gossip validation has already marked the block as seen, so any other failure is retried.
 		job, _ := b.scheduleBlockForLaterProcessing(msg, nil, shouldRetainBlockImportClaim(err), accepted)
+		if afterAccept {
+			job.markAfterAccept()
+		}
 		job.logStorageErrorOnce(err)
 		if accepted {
 			return gossipImportRetry, nil
@@ -1502,8 +1511,14 @@ func (b *blockService) queueGossipBlock(block *cltypes.SignedBeaconBlock, check 
 			return
 		}
 	}
-	job, _ := b.scheduleBlockRootForLaterProcessing(block, root, nil, false, false)
+	job, _ := b.scheduleBlockRootForLaterProcessing(block, root, nil, false, false, true)
 	job.applyProposerCheck(check)
+}
+
+func (job *blockJob) markAfterAccept() {
+	job.mu.Lock()
+	job.afterAccept = true
+	job.mu.Unlock()
 }
 
 func (job *blockJob) applyProposerCheck(check proposerCheck) {
@@ -1573,10 +1588,10 @@ func (b *blockService) scheduleBlockForLaterProcessing(block *cltypes.SignedBeac
 		job := newFailedBlockJob(block, store, err)
 		return job, job.storeGeneration
 	}
-	return b.scheduleBlockRootForLaterProcessing(block, blockRoot, store, holdImport, accepted)
+	return b.scheduleBlockRootForLaterProcessing(block, blockRoot, store, holdImport, accepted, false)
 }
 
-func (b *blockService) scheduleBlockRootForLaterProcessing(block *cltypes.SignedBeaconBlock, blockRoot [32]byte, store func(context.Context) error, holdImport, accepted bool) (*blockJob, uint64) {
+func (b *blockService) scheduleBlockRootForLaterProcessing(block *cltypes.SignedBeaconBlock, blockRoot [32]byte, store func(context.Context) error, holdImport, accepted, orphan bool) (*blockJob, uint64) {
 	// [Modified in Gloas:EIP7732] ExecutionPayload is not in block.body for GLOAS
 	var blockNum uint64
 	if block.Block.Body.ExecutionPayload != nil {
@@ -1584,7 +1599,7 @@ func (b *blockService) scheduleBlockRootForLaterProcessing(block *cltypes.Signed
 	}
 	log.Trace("Block scheduled for later processing", "slot", block.Block.Slot, "block", blockNum)
 	job := newBlockJob(block, store)
-	job.gossip = !holdImport
+	job.gossip = orphan
 	if accepted {
 		job.pendingBlockWrite = block
 	}
@@ -2079,8 +2094,22 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 	if terminal {
 		b.removeScheduledBlock(key, job)
 	}
+	countOutcome := terminal && job.afterAccept
 	job.mu.Unlock()
-	if gossipImport && errors.Is(blockErr, forkchoice.ErrBlockInvalid) && !shouldBackOffBlockRetry(blockErr) && !isCallerCancellation(ctx, blockErr) {
+	failedAsInvalid := gossipImport && errors.Is(blockErr, forkchoice.ErrBlockInvalid) && !shouldBackOffBlockRetry(blockErr) && !isCallerCancellation(ctx, blockErr)
+	if countOutcome {
+		result := gossipImportSkipped
+		switch {
+		case errors.Is(blockErr, errGossipImportPanicked):
+			result = gossipImportPanic
+		case errors.Is(err, forkchoice.ErrBlockInvalid):
+			result = gossipImportInvalid
+		case accepted:
+			result = gossipImportImported
+		}
+		gossipBlockImportAfterAcceptCounter.WithLabelValues(string(result)).Inc()
+	}
+	if failedAsInvalid {
 		log.Warn("Gossip block retry failed import", "slot", job.block.Block.Slot, "root", common.Hash(key), "proposer", job.block.Block.ProposerIndex, "err", blockErr)
 	} else if err != nil {
 		log.Trace("Failed to process and store block", "block", job.block, "error", err)
