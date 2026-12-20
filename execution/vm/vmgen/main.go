@@ -169,7 +169,7 @@ const (
 
 // copyOp is a copy into memory from outside it, which writes length bytes at the stack top.
 func copyOp(name, execute, memorySize, dynamicGas string) fastOp {
-	allocated := "callContext.Memory.allocatedCopy(stack.peek(), stack.peek(), stack.back(2))"
+	allocated := "callContext.Memory.allocatedWrite(stack.peek(), stack.back(2))"
 	if name == "RETURNDATACOPY" {
 		// RETURNDATACOPY is in the jump table only from Byzantium on.
 		allocated = "jt[RETURNDATACOPY].memorySize != nil && " + allocated
