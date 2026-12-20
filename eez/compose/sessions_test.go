@@ -121,6 +121,35 @@ func TestSessionsTableFull(t *testing.T) {
 	require.NotNil(t, s.in(instance(3), back.session))
 }
 
+// TestSessionsKeepTheOwnComposersPlace: the composer in the sequencer's
+// process joins a full table, takes no other's place, and keeps its own while
+// disconnected.
+func TestSessionsKeepTheOwnComposersPlace(t *testing.T) {
+	own := instance(200)
+	s := sessions{own: &own}
+	for i := range MaxComposers {
+		_, err := s.subscribe(instance(byte(i+1)), "", 0)
+		require.NoError(t, err)
+	}
+	j, err := s.subscribe(own, "", 0)
+	require.NoError(t, err)
+	require.Nil(t, j.evicted)
+	require.Len(t, s.connected(), MaxComposers+1)
+	s.unsubscribe(j.id)
+	_, err = s.subscribe(instance(100), "", 0)
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	back, err := s.subscribe(own, "", 0)
+	require.NoError(t, err)
+	require.Equal(t, j.session, back.session)
+	require.False(t, back.fresh)
+
+	s = sessions{own: &own}
+	for _, i := range []byte{200, 1, 2, 3, 4, 5, 6, 7, 8} {
+		_, err := s.subscribe(instance(i), "", 0)
+		require.NoError(t, err, "composer %d", i)
+	}
+}
+
 // TestLogName: a composer is logged by its name, capped and with control
 // characters replaced, or by its instance's first four bytes.
 func TestLogName(t *testing.T) {

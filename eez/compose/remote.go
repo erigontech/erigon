@@ -96,6 +96,13 @@ func NewRemote(cfg RemoteConfig, logger log.Logger) *Remote {
 // Instance returns the sequencer process, as its welcome names it.
 func (r *Remote) Instance() Instance { return r.instance }
 
+// reserve keeps a place for instance, the composer in the sequencer's process.
+func (r *Remote) reserve(instance Instance) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sessions.own = &instance
+}
+
 // subscribe serves composer process instance, named name, on a new
 // subscription in its own session, ending its older one.
 func (r *Remote) subscribe(instance Instance, name string) (joined, error) {

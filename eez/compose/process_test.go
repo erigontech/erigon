@@ -48,6 +48,20 @@ func TestProcessHaltsOnRefusal(t *testing.T) {
 	require.NoError(t, p.Stop())
 }
 
+// TestLocalComposerJoinsAFullTable: MaxComposers others leave the composer in
+// the sequencer's process its place.
+func TestLocalComposerJoinsAFullTable(t *testing.T) {
+	h := signedHarness(t)
+	for i := range MaxComposers {
+		require.NotNil(t, next(t, h.subscribe(t, testConfig, secretOf(byte(i+1)))).GetWelcome())
+	}
+	p := NewProcess(NewLocalClient(h.server, "own", log.New()), 0, func(err error) { t.Error(err) }, log.New())
+	p.Produce(ProducerConfig{Composer: &fakeComposer{}})
+	require.NoError(t, p.Start())
+	require.Eventually(t, func() bool { return p.Client().Peers() == 1 }, 5*time.Second, time.Millisecond)
+	require.NoError(t, p.Stop())
+}
+
 // TestLocalComposerBuildsTheSequencersBlock: the composer in the sequencer's
 // process answers its tickets with no head to follow: once the node reports
 // the parent as its head and the sequencer has signed it. Stopped, it leaves

@@ -124,10 +124,12 @@ func NewClient(url string, tlsConfig *tls.Config, config Config, sequencer commo
 }
 
 // NewLocalClient returns the client of the sequencer server serves in the
-// same process, subscribing as name. The two share one chain: the client
-// follows no heads and reads no blocks.
+// same process, subscribing as name, with a place kept for it. The two share
+// one chain: the client follows no heads and reads no blocks.
 func NewLocalClient(server *Server, name string, logger log.Logger) *Client {
-	return newClient(inProcess, NewDirectClient(server), server.config, server.sequencer, name, logger)
+	c := newClient(inProcess, NewDirectClient(server), server.config, server.sequencer, name, logger)
+	server.remote.reserve(c.instance)
+	return c
 }
 
 func newClient(target string, rpc composepb.ComposeClient, config Config, sequencer common.Address, name string, logger log.Logger) *Client {

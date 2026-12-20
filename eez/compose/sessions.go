@@ -32,7 +32,8 @@ import (
 )
 
 const (
-	// MaxComposers bounds the composer processes served at once.
+	// MaxComposers bounds the composer processes served at once, the
+	// sequencer's own aside.
 	MaxComposers = 8
 	// StrikeTickets is the number of tickets after a strike for which its
 	// composer's blocks rank last.
@@ -174,9 +175,12 @@ func (s *session) end(reason string) {
 }
 
 // sessions are the composer processes served, oldest first, at most
-// MaxComposers. The caller serializes access.
+// MaxComposers and own. The caller serializes access.
 type sessions struct {
-	table            []*session
+	table []*session
+	// own is the composer in the sequencer's process, which always has a
+	// place; nil for none.
+	own              *Instance
 	nextSubscription uint64
 	// lastSession is the id of the last session created.
 	lastSession uint64
@@ -202,12 +206,16 @@ type joined struct {
 // subscription in its own session, which keeps its id and first ticket, or in
 // a new one whose first ticket is nextTicket, taking the place of the oldest
 // disconnected one when the table is full. It fails RESOURCE_EXHAUSTED while
-// MaxComposers sessions are connected.
+// MaxComposers sessions are connected; own neither counts nor leaves.
 func (s *sessions) subscribe(instance Instance, name string, nextTicket uint64) (joined, error) {
 	existing := s.get(instance)
 	var evicted *session
-	if existing == nil && len(s.table) >= MaxComposers {
-		i := slices.IndexFunc(s.table, func(t *session) bool { return !t.connected() })
+	others := len(s.table)
+	if s.own != nil && s.get(*s.own) != nil {
+		others--
+	}
+	if existing == nil && !s.isOwn(instance) && others >= MaxComposers {
+		i := slices.IndexFunc(s.table, func(t *session) bool { return !t.connected() && !s.isOwn(t.instance) })
 		if i < 0 {
 			return joined{}, status.Errorf(codes.ResourceExhausted, "the table of composers is full: %d are connected", MaxComposers)
 		}
@@ -228,6 +236,8 @@ func (s *sessions) subscribe(instance Instance, name string, nextTicket uint64) 
 	j.name, j.session, j.firstTicket = existing.name, existing.id, existing.firstTicket
 	return j, nil
 }
+
+func (s *sessions) isOwn(instance Instance) bool { return s.own != nil && *s.own == instance }
 
 func (s *sessions) get(instance Instance) *session {
 	for _, t := range s.table {
