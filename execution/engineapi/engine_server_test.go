@@ -113,6 +113,41 @@ func TestEngineRejectsMissingRequiredObjects(t *testing.T) {
 	}
 }
 
+func TestForkchoiceUpdatedRejectsIncompleteForkchoiceState(t *testing.T) {
+	t.Parallel()
+
+	srv := NewEngineServer(log.New(), &chain.Config{}, nil, nil, false, false, false, true, nil, nil, 0, 0)
+	client := newEngineInProcClient(t, srv)
+
+	hash := common.Hash{1}.Hex()
+	call := func(t *testing.T, method string, state map[string]any) rpc.Error {
+		t.Helper()
+		err := client.CallContext(t.Context(), new(any), method, state, nil)
+		var rpcErr rpc.Error
+		require.ErrorAs(t, err, &rpcErr)
+		return rpcErr
+	}
+	for _, method := range []string{"engine_forkchoiceUpdatedV1", "engine_forkchoiceUpdatedV2", "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4"} {
+		t.Run(method, func(t *testing.T) {
+			for _, field := range []string{"headBlockHash", "safeBlockHash", "finalizedBlockHash"} {
+				state := map[string]any{"headBlockHash": hash, "safeBlockHash": hash, "finalizedBlockHash": hash}
+				state[field] = common.Hash{}
+				require.NotEqual(t, -32602, call(t, method, state).ErrorCode(), "zero %s", field)
+
+				delete(state, field)
+				rpcErr := call(t, method, state)
+				require.Equal(t, -32602, rpcErr.ErrorCode(), "omitted %s", field)
+				require.ErrorContains(t, rpcErr, "missing required field '"+field+"'")
+
+				state[field] = nil
+				rpcErr = call(t, method, state)
+				require.Equal(t, -32602, rpcErr.ErrorCode(), "null %s", field)
+				require.ErrorContains(t, rpcErr, "missing required field '"+field+"'")
+			}
+		})
+	}
+}
+
 func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
 	reads := make([]uint64, 100_000)
 	for i := range reads {

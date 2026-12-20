@@ -794,10 +794,6 @@ func (s *simulator) simulateBlock(
 	if err != nil {
 		return nil, nil, err
 	}
-	// In non-validation mode the blob base fee is set to 0 if not overridden, as the base fee is.
-	if !s.validation && (bsc.BlockOverrides == nil || bsc.BlockOverrides.BlobBaseFee == nil) {
-		blockCtx.BlobBaseFee = uint256.Int{}
-	}
 	rules := blockCtx.Rules(s.chainConfig)
 
 	// Determine the active precompiled contracts for this block.
@@ -1125,8 +1121,10 @@ func (s *simulator) simulateCall(
 	msg.SetCheckNonce(s.validation)
 	// Without validation the whole gas limit is available for execution, like eth_call.
 	msg.SetSkipExecutionGasCap(!s.validation)
-	// A call that pays no fee must not fund the burnt contract of a chain that has one.
-	if !s.validation && msg.FeeCap().IsZero() {
+	// A call that pays no gas fee must not fund the burnt contract of a chain that has one.
+	// With a zero base fee there is no gas fee to burn, so a paid blob fee still funds it.
+	blobFeeCap := msg.MaxFeePerBlobGas()
+	if !s.validation && msg.FeeCap().IsZero() && (!blockCtx.BaseFee.IsZero() || blobFeeCap == nil || blobFeeCap.IsZero()) {
 		msg.SetIsFree(true)
 	}
 	txCtx := protocol.NewEVMTxContext(msg)
