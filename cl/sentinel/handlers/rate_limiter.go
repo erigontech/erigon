@@ -217,7 +217,8 @@ func (rl *peerRateLimiter) finishEnvelopeRebuild(bucket *tokenBucket, elapsed ti
 
 // allowRequest checks whether a request from peerID on the given protocol should be allowed.
 // cost is the number of tokens to consume (typically 1 for the initial admission check).
-// Returns true if the request is allowed. Otherwise it punishes the peer, unless noPunishment is set, and returns false.
+// Returns true if the request is allowed, false if it should be rejected. Running out of tokens punishes the peer, unless
+// noPunishment is set. A request during a punishment is rejected without extending it.
 func (rl *peerRateLimiter) allowRequest(peerID string, protocol string, cost int) bool {
 	key := peerProtocolKey{peerID: peerID, protocol: protocol}
 

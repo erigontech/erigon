@@ -225,34 +225,36 @@ func TestRateLimiter_UnknownProtocolAllowed(t *testing.T) {
 }
 
 func TestRateLimiter_PerItemCost(t *testing.T) {
-	rl := newPeerRateLimiter()
-	peer := "16Uiu2peer1"
-	proto := communication.BeaconBlocksByRangeProtocolV2 // burst = 128
+	// The clock does not move, so the bucket does not refill.
+	synctest.Test(t, func(t *testing.T) {
+		rl := newPeerRateLimiter()
+		peer := "16Uiu2peer1"
+		proto := communication.BeaconBlocksByRangeProtocolV2 // burst = 128
 
-	// A single request consuming 96 tokens should succeed.
-	require.True(t, rl.allowRequest(peer, proto, 1))   // wrapper admission: 1 token
-	require.True(t, rl.consumeTokens(peer, proto, 95)) // handler: 95 more (96 total)
-	// 128 - 96 = 32 tokens remaining.
+		// A single request consuming 96 tokens should succeed.
+		require.True(t, rl.allowRequest(peer, proto, 1))   // wrapper admission: 1 token
+		require.True(t, rl.consumeTokens(peer, proto, 95)) // handler: 95 more (96 total)
+		// 128 - 96 = 32 tokens remaining.
 
-	key := peerProtocolKey{peerID: peer, protocol: proto}
-	setRateLimiterLastRefill(t, rl, key, time.Now().Add(time.Hour)) // no refill below
+		key := peerProtocolKey{peerID: peer, protocol: proto}
 
-	// Another request for 96 blocks should fail (only 32 tokens left).
-	require.True(t, rl.allowRequest(peer, proto, 1))    // admission: 1 token (31 left)
-	require.False(t, rl.consumeTokens(peer, proto, 95)) // 95 > 31, rejected
+		// Another request for 96 blocks should fail (only 32 tokens left).
+		require.True(t, rl.allowRequest(peer, proto, 1))    // admission: 1 token (31 left)
+		require.False(t, rl.consumeTokens(peer, proto, 95)) // 95 > 31, rejected
 
-	// The rejected batch costs only its admission token, so a smaller one still fits.
-	require.True(t, rl.allowRequest(peer, proto, 1))
-	require.True(t, rl.consumeTokens(peer, proto, 15))
-
-	// Every rejected batch costs an admission token, so a peer that keeps sending them is punished in the end.
-	for range 15 {
+		// The rejected batch costs only its admission token, so a smaller one still fits.
 		require.True(t, rl.allowRequest(peer, proto, 1))
-		require.False(t, rl.consumeTokens(peer, proto, 95))
-	}
-	require.False(t, rl.allowRequest(peer, proto, 1))
-	_, punished := rl.punished.Load(key)
-	require.True(t, punished)
+		require.True(t, rl.consumeTokens(peer, proto, 15))
+
+		// Every rejected batch costs an admission token, so a peer that keeps sending them is punished in the end.
+		for range 15 {
+			require.True(t, rl.allowRequest(peer, proto, 1))
+			require.False(t, rl.consumeTokens(peer, proto, 95))
+		}
+		require.False(t, rl.allowRequest(peer, proto, 1))
+		_, punished := rl.punished.Load(key)
+		require.True(t, punished)
+	})
 }
 
 // A punished peer that keeps retrying the largest batch must be served once the bucket has refilled.
@@ -287,7 +289,8 @@ func TestRateLimiter_PunishedPeerRecoversWithBatchRequests(t *testing.T) {
 	}
 }
 
-// A request admitted before the punishment can charge its batch during it.
+// A request admitted before the punishment can try to charge its batch during it. The refused charge must not extend the
+// punishment.
 func TestRateLimiter_BatchChargeDoesNotExtendPunishment(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rl := newPeerRateLimiter()
