@@ -1271,11 +1271,11 @@ func newLanding(t *testing.T, terminal common.Hash) *landing {
 	return l
 }
 
-// TestComposerSettlementLeftL1: a settlement whose posting an L1 reorg
-// dropped, or included again without settling, before derivation saw it
-// fails, and the next slot posts again, though the cursor never moved.
+// TestComposerSettlementLeftL1: a settlement, whole or partial, whose posting
+// an L1 reorg dropped, or included again without settling, before derivation
+// saw it fails, and the next slot posts again, though the cursor never moved.
 func TestComposerSettlementLeftL1(t *testing.T) {
-	for name, leave := range map[string]func(l *landing){
+	for left, leave := range map[string]func(l *landing){
 		"dropped": func(l *landing) { l.gone.Store(true) },
 		"reverted": func(l *landing) {
 			again := func() *l1.Receipt { return receipt(0) }
@@ -1286,26 +1286,32 @@ func TestComposerSettlementLeftL1(t *testing.T) {
 			l.again.Store(&again)
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			chain := newTestChain(t, 12)
-			node := newLanding(t, chain.blocks[8].Hash())
-			h := newHarness(t, chain, 12, node)
-			h.slot(t, 8, 50, sequencer.ModeSteady)
-			require.Eventually(t, func() bool { r, _ := h.resolution(8); return r == Settled }, 5*time.Second, time.Millisecond)
-			h.slot(t, 12, 52, sequencer.ModeSteady)
-			require.Len(t, h.targets(t), 1, "the settlement holds the gate while on L1")
-			leave(node)
-			require.Eventually(t, func() bool {
-				h.c.RecoverFailed(t.Context())
-				node.head.Add(1)
-				_, ok := h.resolution(8)
-				return !ok
-			}, 5*time.Second, time.Millisecond, "dropped")
-			h.c.ComposeSyncSlot(t.Context(), h.chain.header(11), h.chain.header(12).Time, sequencer.L1Ref{Number: 51}, sequencer.ModeSteady)
-			h.c.SyncCommitted(t.Context(), h.chain.header(12))
-			require.Len(t, h.targets(t), 2)
-			h.requireWindow(t, 1, 1, 12, post.Target{Block: 52, Time: h.chain.header(12).Time})
-		})
+		for _, was := range []Resolution{Settled, SettledPartial} {
+			t.Run(was.String()+", "+left, func(t *testing.T) {
+				chain := newTestChain(t, 12)
+				terminal := chain.blocks[8].Hash()
+				if was == SettledPartial {
+					terminal = common.Hash{0xba}
+				}
+				node := newLanding(t, terminal)
+				h := newHarness(t, chain, 12, node)
+				h.slot(t, 8, 50, sequencer.ModeSteady)
+				require.Eventually(t, func() bool { r, _ := h.resolution(8); return r == was }, 5*time.Second, time.Millisecond)
+				h.slot(t, 12, 52, sequencer.ModeSteady)
+				require.Len(t, h.targets(t), 1, "the settlement holds the gate while on L1")
+				leave(node)
+				require.Eventually(t, func() bool {
+					h.c.RecoverFailed(t.Context())
+					node.head.Add(1)
+					_, ok := h.resolution(8)
+					return !ok
+				}, 5*time.Second, time.Millisecond, "dropped")
+				h.c.ComposeSyncSlot(t.Context(), h.chain.header(11), h.chain.header(12).Time, sequencer.L1Ref{Number: 51}, sequencer.ModeSteady)
+				h.c.SyncCommitted(t.Context(), h.chain.header(12))
+				require.Len(t, h.targets(t), 2)
+				h.requireWindow(t, 1, 1, 12, post.Target{Block: 52, Time: h.chain.header(12).Time})
+			})
+		}
 	}
 }
 

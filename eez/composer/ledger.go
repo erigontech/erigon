@@ -250,6 +250,9 @@ func (l *Ledger[T]) Report(height uint64, post common.Hash, watch uint64, r Reso
 	}
 }
 
+// settled reports a batch L1 settled, whole or in part.
+func (e *entry[T]) settled() bool { return e.resolution == Settled || e.resolution == SettledPartial }
+
 func (e *entry[T]) mark(r Resolution, slotSkipped bool) {
 	switch r {
 	case Settled:
@@ -309,27 +312,27 @@ func (l *Ledger[T]) TakeFailed(cursor uint64) (Posted[T], bool) {
 	return Posted[T]{}, false
 }
 
-// SettledAbove returns the Settled batches above cursor, whose settlement
-// derivation has yet to see.
+// SettledAbove returns the batches above cursor that L1 settled, whole or in
+// part, and whose settlement derivation has yet to see.
 func (l *Ledger[T]) SettledAbove(cursor uint64) []Posted[T] {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var out []Posted[T]
 	for _, h := range l.heights(cursor+1, ^uint64(0)) {
-		if e := l.entries[h]; e.resolution == Settled && !e.confirmed {
+		if e := l.entries[h]; e.settled() && !e.confirmed {
 			out = append(out, e.Posted)
 		}
 	}
 	return out
 }
 
-// Unsettle turns post's Settled batch, unconfirmed by derivation, to
-// Failed, not owing to its transactions: L1 includes its posting again
-// without the settlement.
+// Unsettle turns post's batch, which L1 settled whole or in part and
+// derivation did not confirm, to Failed, not owing to its transactions: L1
+// includes its posting again without the settlement.
 func (l *Ledger[T]) Unsettle(height uint64, post common.Hash) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if e := l.find(height, post); e != nil && e.resolution == Settled && !e.confirmed {
+	if e := l.find(height, post); e != nil && e.settled() && !e.confirmed {
 		e.resolution, e.SlotSkipped = Failed, true
 		return true
 	}
@@ -344,7 +347,7 @@ func (l *Ledger[T]) Unsettle(height uint64, post common.Hash) bool {
 func (l *Ledger[T]) Repend(height uint64, post common.Hash) (uint64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if e := l.find(height, post); e != nil && (e.resolution == Settled || e.resolution == SettledPartial) {
+	if e := l.find(height, post); e != nil && e.settled() {
 		e.resolution, e.confirmed = Pending, false
 		for _, h := range l.heights(height+1, ^uint64(0)) {
 			if above := l.entries[h]; above.resolution == Pending || above.resolution == Failed {
@@ -365,7 +368,7 @@ func (l *Ledger[T]) RolledOut(cursor uint64) []Posted[T] {
 	defer l.mu.Unlock()
 	var out []Posted[T]
 	for _, h := range l.heights(cursor+1, ^uint64(0)) {
-		if e := l.entries[h]; e.resolution == Settled || e.resolution == SettledPartial {
+		if e := l.entries[h]; e.settled() {
 			out = append(out, e.Posted)
 		}
 	}
