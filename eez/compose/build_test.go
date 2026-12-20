@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/eez/systemtx"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -316,6 +317,33 @@ func testSubmitRefusesABlockOverTheDABudget(t *testing.T, h *harness) {
 	require.Equal(t, composepb.SubmitRefusal_SUBMIT_REFUSAL_INVALID, reply.GetRefused())
 	require.Contains(t, reply.GetDetail(), "DA bytes")
 	require.ErrorIs(t, wait(t, done).err, sequencer.ErrComposerUnavailable)
+}
+
+// TestOversizedBlockRefused: a block over the size one may have is refused,
+// plain or rich.
+func TestOversizedBlockRefused(t *testing.T) { overEachTransport(t, testOversizedBlockRefused) }
+
+func testOversizedBlockRefused(t *testing.T, h *harness) {
+	parent := testChain(1)[0]
+	h.heads.sign(parent)
+	c := h.composer(t, 1)
+	header := child(parent, 1, 1).Header()
+	header.Extra = make([]byte, params.MaxRlpBlockSize)
+	big := types.NewBlockWithHeader(header, nil)
+	done := h.build(t, parent, 10*time.Second)
+	replies := []*composepb.SubmitReply{c.answerBlock(t, c.ticket(t), big)}
+	require.ErrorIs(t, wait(t, done).err, sequencer.ErrComposerUnavailable)
+
+	enc, err := rlp.EncodeToBytes(big)
+	require.NoError(t, err)
+	out := h.asked(t, parent)
+	replies = append(replies, rich(c, t, c.ticket(t), &composepb.RichSyncBlock{Block: enc}))
+	require.NotEmpty(t, answered(t, out).GetFailed())
+	for _, reply := range replies {
+		require.Equal(t, composepb.SubmitRefusal_SUBMIT_REFUSAL_INVALID, reply.GetRefused())
+		require.Contains(t, reply.GetDetail(), "bytes, over the")
+	}
+	require.Empty(t, h.imported)
 }
 
 // TestSubmitLate: an answer to a ticket that closed early, on another

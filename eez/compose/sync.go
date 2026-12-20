@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/eez/seqsig"
 	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/eez/systemtx"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -413,7 +414,9 @@ func (r *Remote) checkTxs(rich *composepb.RichSyncBlock, b *types.Block) error {
 
 // decodeBlock decodes enc, a block answering the ticket that arrived as in,
 // and checks it against the header rule: MALFORMED when it does not decode
-// with a body that matches its header, INVALID off the header rule.
+// with a body that matches its header, INVALID over the size a block may
+// have, which fails its import as a fault of this node, or off the header
+// rule.
 func (r *Remote) decodeBlock(enc []byte, in arrived) (*types.Block, *composepb.SubmitReply) {
 	b := new(types.Block)
 	if err := rlp.DecodeBytes(enc, b); err != nil {
@@ -421,6 +424,9 @@ func (r *Remote) decodeBlock(enc []byte, in arrived) (*types.Block, *composepb.S
 	}
 	if err := b.Body().MatchesHeader(b.Header()); err != nil {
 		return nil, refusal(composepb.SubmitRefusal_SUBMIT_REFUSAL_MALFORMED, "the block: "+err.Error())
+	}
+	if len(enc) > params.MaxRlpBlockSize {
+		return nil, refusal(composepb.SubmitRefusal_SUBMIT_REFUSAL_INVALID, fmt.Sprintf("the block takes %d bytes, over the %d one may", len(enc), params.MaxRlpBlockSize))
 	}
 	h, want := b.Header(), in.inputs
 	for _, f := range []struct {
