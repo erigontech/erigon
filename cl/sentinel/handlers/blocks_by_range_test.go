@@ -49,6 +49,35 @@ import (
 	"github.com/erigontech/erigon/common/ssz"
 )
 
+func TestBeaconBlocksByRangeResponseBytes(t *testing.T) {
+	_, db := setupStore(t)
+	store := tests.NewMockBlockReader()
+	cfg := clparams.MainnetBeaconConfig
+	c := &ConsensusHandlers{
+		ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
+		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
+	}
+	start := cfg.FuluForkEpoch * cfg.SlotsPerEpoch
+	var want bytes.Buffer
+	for i, size := range []int{64, 128 << 10, 32} {
+		slot := start + uint64(i)
+		block := cltypes.NewSignedBeaconBlock(&cfg, clparams.FuluVersion)
+		block.Block.Slot = slot
+		tx := bytes.Repeat([]byte{byte(i + 1)}, size)
+		block.Block.Body.ExecutionPayload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{tx})
+		store.U[slot] = block
+		digest, err := c.ethClock.ComputeForkDigest(slot / cfg.SlotsPerEpoch)
+		require.NoError(t, err)
+		want.WriteByte(0)
+		want.Write(digest[:])
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&want, block))
+	}
+	stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,
+		&cltypes.BeaconBlocksByRangeRequest{StartSlot: start, Count: 3, Step: 1})
+	require.NoError(t, c.beaconBlocksByRangeHandler(stream))
+	require.Equal(t, want.Bytes(), stream.response.Bytes())
+}
+
 func TestBeaconBlocksByRangeRequestCost(t *testing.T) {
 	for _, tc := range []struct {
 		count uint64
