@@ -174,10 +174,17 @@ func (rw *WorkerContext) runWithDepCancel(txTask *TxTask, ts *state.TransactionS
 type tsReadCounters struct {
 	readDuration, accountDuration, storageDuration, codeDuration time.Duration
 	readCount, accountCount, storageCount, codeCount             int64
+	slow                                                         [3]int64
 }
 
 // LastReadNanos is the state-read time of the last run (KV_READ_METRICS=true), for the critical-path probe.
 func (rw *WorkerContext) LastReadNanos() int64 { return int64(rw.tsRead.readDuration) }
+
+// LastReadSplit is the last run's read time (ns), read count and slow-read count per kind: account, storage, code.
+func (rw *WorkerContext) LastReadSplit() (ns, n, slow [3]int64) {
+	c := rw.tsRead
+	return [3]int64{int64(c.accountDuration), int64(c.storageDuration), int64(c.codeDuration)}, [3]int64{c.accountCount, c.storageCount, c.codeCount}, c.slow
+}
 
 func readCountersOf(ts *state.TransactionState) tsReadCounters {
 	return tsReadCounters{
@@ -189,6 +196,7 @@ func readCountersOf(ts *state.TransactionState) tsReadCounters {
 		accountCount:    ts.AccountReadCount(),
 		storageCount:    ts.StorageReadCount(),
 		codeCount:       ts.CodeReadCount(),
+		slow:            ts.SlowReads,
 	}
 }
 

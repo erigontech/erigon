@@ -183,6 +183,7 @@ type TransactionState struct {
 	storageReadCount    int64
 	codeReadDuration    time.Duration
 	codeReadCount       int64
+	SlowReads           [3]int64 // dbg probe: account, storage, code reads over 10us
 	version             Incarnation
 	dep                 int
 	cancel              func() // cancels the running EVM once a read dependency voids the run
@@ -369,6 +370,7 @@ func (ts *TransactionState) Reset() {
 	ts.storageReadCount = 0
 	ts.codeReadDuration = 0
 	ts.codeReadCount = 0
+	ts.SlowReads = [3]int64{}
 	ts.dep = UnknownDep
 	ts.stateReadErr = nil
 }
@@ -1339,8 +1341,12 @@ func (ts *TransactionState) committedAccount(addr accounts.Address) (*accounts.A
 	}
 	acc, err := ts.stateReader.ReadAccountData(addr)
 	if dbg.KVReadLevelledMetrics {
-		ts.accountReadDuration += time.Since(readStart)
+		d := time.Since(readStart)
+		ts.accountReadDuration += d
 		ts.accountReadCount++
+		if d > 10*time.Microsecond {
+			ts.SlowReads[0]++
+		}
 	}
 	ts.stateReader.SetTrace(false, "")
 	if err != nil {

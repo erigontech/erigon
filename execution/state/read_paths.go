@@ -40,7 +40,11 @@ func (ts *TransactionState) originStorageDirect(addr accounts.Address, key accou
 	}
 	res, ok, err := ts.stateReader.ReadAccountStorage(addr, key)
 	if dbg.KVReadLevelledMetrics {
-		ts.storageReadDuration += time.Since(readStart)
+		d := time.Since(readStart)
+		ts.storageReadDuration += d
+		if d > 10*time.Microsecond {
+			ts.SlowReads[1]++
+		}
 	}
 	ts.storageReadCount++
 	ts.stateReader.SetTrace(false, "")
@@ -149,6 +153,9 @@ func (ts *TransactionState) originCodeSizeDirect(addr accounts.Address) (int, er
 	}
 	size, err := ts.stateReader.ReadAccountCodeSize(addr)
 	if dbg.KVReadLevelledMetrics {
+		if d := time.Since(readStart); d > 10*time.Microsecond {
+			ts.SlowReads[2]++
+		}
 		ts.codeReadDuration += time.Since(readStart)
 		ts.codeReadCount++
 	}
@@ -1277,6 +1284,9 @@ func (ts *TransactionState) measureCodeRead(addr accounts.Address, read func() (
 	}
 	counted, err := read()
 	if dbg.KVReadLevelledMetrics && counted {
+		if d := time.Since(readStart); d > 10*time.Microsecond {
+			ts.SlowReads[2]++
+		}
 		ts.codeReadDuration += time.Since(readStart)
 		ts.codeReadCount++
 	}
