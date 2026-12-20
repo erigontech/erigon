@@ -672,12 +672,16 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 	for _, t := range torrents {
 		key, err := snapshotTorrentKey(t.InfoBytes)
 		if err != nil {
-			return fmt.Errorf("torrent %s: %w", t.InfoHash, err)
+			return fmt.Errorf("torrent %q (%s): %w", t.DisplayName, t.InfoHash, err)
 		}
-		if prev, dup := res[key]; dup {
-			panic(fmt.Sprintf("duplicate torrent key %q: %s and %s", key, prev, t.InfoHash))
+		if t.InfoHash.IsZero() {
+			return fmt.Errorf("torrent %q has no v1 info hash", key)
 		}
-		res[key] = t.InfoHash.String()
+		hash := t.InfoHash.String()
+		if prev, dup := res[key]; dup && prev != hash {
+			return fmt.Errorf("duplicate torrent key %q: %s and %s", key, prev, hash)
+		}
+		res[key] = hash
 	}
 	if diffMode {
 		return doDiffTorrentHashes(ctx, res)
@@ -717,6 +721,11 @@ func snapshotTorrentKey(infoBytes []byte) (string, error) {
 	info, err := (&metainfo.MetaInfo{InfoBytes: infoBytes}).UnmarshalInfo()
 	if err != nil {
 		return "", err
+	}
+	if info.HasV2() {
+		if err := info.FileTree.Validate(); err != nil {
+			return "", err
+		}
 	}
 	files := info.UpvertedFiles()
 	if len(files) != 1 {

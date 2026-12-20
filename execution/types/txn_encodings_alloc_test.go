@@ -52,8 +52,8 @@ func storedTxns(t *testing.T, n int, dataLen func(i int) int) ([][]byte, []Trans
 
 func cacheHashes(t *testing.T, e *TxnEncodings, stored [][]byte, txs []Transaction) {
 	t.Helper()
-	for _, s := range stored {
-		require.NoError(t, e.Add(s))
+	for i, s := range stored {
+		require.NoError(t, e.Add(s, txs[i]))
 	}
 	e.CacheHashes(txs)
 }

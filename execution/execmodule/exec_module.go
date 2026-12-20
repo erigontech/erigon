@@ -36,6 +36,7 @@ import (
 	commonerrors "github.com/erigontech/erigon/common/errors"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/lru"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
@@ -225,6 +226,7 @@ type ExecModule struct {
 	semaphore        *semaphore.Weighted
 	forkValidator    *ForkValidator
 	pipelineExecutor *PipelineExecutor
+	rejectedHeaders  lru.BasicLRU[common.Hash, headerRejection]
 
 	badBlockPurges struct {
 		mu      sync.Mutex
@@ -314,6 +316,7 @@ func NewExecModule(
 		db:                      db,
 		logger:                  logger,
 		forkValidator:           forkValidator,
+		rejectedHeaders:         lru.NewBasicLRU[common.Hash, headerRejection](BadHeaderCacheSize),
 		pipelineExecutor:        pipelineExecutor,
 		builders:                make(map[uint64]*builderEntry),
 		buildersByTimestamp:     make(map[uint64]uint64),
@@ -1202,6 +1205,8 @@ func (e *ExecModule) Ready(ctx context.Context) (bool, error) {
 func (e *ExecModule) AddSendersRecovery(blockHash common.Hash, recovery *exec.SendersRecovery) {
 	e.readAheader.AddSendersRecovery(blockHash, recovery)
 }
+
+func (e *ExecModule) SenderCache() *types.SenderCache { return e.readAheader.SenderCache() }
 
 func (e *ExecModule) HasBlock(ctx context.Context, blockHash *common.Hash, _ *uint64) (bool, error) {
 	if blockHash == nil {

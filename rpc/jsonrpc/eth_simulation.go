@@ -72,9 +72,6 @@ const (
 
 	// maxSimulateTotalCalls is the maximum total number of calls allowed across all simulated blocks in a single request.
 	maxSimulateTotalCalls = 10000
-
-	// timestampIncrement is the default increment between block timestamps.
-	timestampIncrement = 12
 )
 
 // SimulationRequest represents the parameters for an eth_simulateV1 request.
@@ -121,6 +118,9 @@ func (b *SimulatedBlock) UnmarshalJSON(input []byte) error {
 			var account ethapi.Account
 			if err := json.Unmarshal(raw, &account); err != nil {
 				return err
+			}
+			if account.State != nil && account.StateDiff != nil {
+				return &rpc.InvalidParamsError{Message: fmt.Sprintf("account %s has both 'state' and 'stateDiff'", addr)}
 			}
 			overrides[accounts.InternAddress(addr)] = account
 		}
@@ -203,7 +203,7 @@ type SimulationResult = ethapi.RPCBlocks
 // SimulateV1 implements the eth_simulateV1 JSON-RPC method.
 func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, blockParameter rpc.BlockNumberOrHash) (SimulationResult, error) {
 	if len(req.BlockStateCalls) == 0 {
-		return nil, errors.New("empty input")
+		return nil, &rpc.InvalidParamsError{Message: "empty input"}
 	}
 	if err := validateSimulationRequest(req.BlockStateCalls); err != nil {
 		return nil, err
@@ -391,6 +391,7 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 	sanitizedBlocks := make([]SimulatedBlock, 0, len(blocks))
 	prevNumber := s.base.Number.Uint64()
 	prevTimestamp := s.base.Time
+	timestampIncrement := s.chainConfig.SecondsPerSlot()
 	for _, block := range blocks {
 		if block.BlockOverrides == nil {
 			block.BlockOverrides = &ethapi.BlockOverrides{}
@@ -416,7 +417,7 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 			// Assign block number to the empty blocks.
 			for i := range gap {
 				n := prevNumber + i + 1
-				t, err := nextTimestamp(prevTimestamp)
+				t, err := nextTimestamp(prevTimestamp, timestampIncrement)
 				if err != nil {
 					return nil, err
 				}
@@ -435,7 +436,7 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 		var timestamp uint64
 		if block.BlockOverrides.Time == nil {
 			var err error
-			if timestamp, err = nextTimestamp(prevTimestamp); err != nil {
+			if timestamp, err = nextTimestamp(prevTimestamp, timestampIncrement); err != nil {
 				return nil, err
 			}
 			block.BlockOverrides.Time = (*hexutil.Uint64)(&timestamp)
@@ -451,8 +452,8 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 	return sanitizedBlocks, nil
 }
 
-func nextTimestamp(prev uint64) (uint64, error) {
-	t, overflow := math.SafeAdd(prev, timestampIncrement)
+func nextTimestamp(prev, increment uint64) (uint64, error) {
+	t, overflow := math.SafeAdd(prev, increment)
 	if overflow {
 		return 0, invalidBlockTimestampError(fmt.Sprintf("block timestamp overflows after %d", prev))
 	}
@@ -796,10 +797,6 @@ func (s *simulator) simulateBlock(
 	if err != nil {
 		return nil, nil, err
 	}
-	// In non-validation mode the blob base fee is set to 0 if not overridden, as the base fee is.
-	if !s.validation && (bsc.BlockOverrides == nil || bsc.BlockOverrides.BlobBaseFee == nil) {
-		blockCtx.BlobBaseFee = uint256.Int{}
-	}
 	rules := blockCtx.Rules(s.chainConfig)
 
 	// Determine the active precompiled contracts for this block.
@@ -1127,8 +1124,10 @@ func (s *simulator) simulateCall(
 	msg.SetCheckNonce(s.validation)
 	// Without validation the whole gas limit is available for execution, like eth_call.
 	msg.SetSkipExecutionGasCap(!s.validation)
-	// A call that pays no fee must not fund the burnt contract of a chain that has one.
-	if !s.validation && msg.FeeCap().IsZero() {
+	// A call that pays no gas fee must not fund the burnt contract of a chain that has one.
+	// With a zero base fee there is no gas fee to burn, so a paid blob fee still funds it.
+	blobFeeCap := msg.MaxFeePerBlobGas()
+	if !s.validation && msg.FeeCap().IsZero() && (!blockCtx.BaseFee.IsZero() || blobFeeCap == nil || blobFeeCap.IsZero()) {
 		msg.SetIsFree(true)
 	}
 	txCtx := protocol.NewEVMTxContext(msg)

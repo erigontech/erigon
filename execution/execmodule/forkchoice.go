@@ -50,6 +50,44 @@ type forkchoiceOutcome struct {
 	err    error
 }
 
+type headerRejection struct {
+	failedHash      common.Hash
+	parentHash      common.Hash
+	latestValidHash common.Hash
+	reason          string
+}
+
+func (e *ExecModule) replyForMissingHeader(blockHash common.Hash, outcomeCh chan forkchoiceOutcome) error {
+	if rejection, ok := e.rejectedHeaders.Get(blockHash); ok {
+		result := ForkChoiceResult{
+			Status:          ExecutionStatusBadBlock,
+			ValidationError: rejection.reason,
+			LatestValidHash: rejection.latestValidHash,
+			RejectedHeaders: &RejectedHeaders{Hashes: []common.Hash{rejection.failedHash}, ParentHash: rejection.parentHash},
+		}
+		sendForkchoiceResultWithoutWaiting(outcomeCh, result, false)
+		return nil
+	}
+	return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, fmt.Errorf("forkchoice: block %x not found or was marked invalid", blockHash), false)
+}
+
+func (e *ExecModule) rememberRejectedBranch(result *ForkChoiceResult) {
+	// A caller may time out before seeing the rejection. For retries after cleanup,
+	// each cache entry on this branch records the hashes of the failed header and its parent.
+	hashes := result.RejectedHeaders.Hashes
+	cached := headerRejection{
+		failedHash:      hashes[len(hashes)-1],
+		parentHash:      result.RejectedHeaders.ParentHash,
+		latestValidHash: result.LatestValidHash,
+		reason:          result.ValidationError,
+	}
+	// Keep the hashes closest to the requested head and insert the head last so it is the most recent entry.
+	recent := hashes[:min(len(hashes), BadHeaderCacheSize)]
+	for _, hash := range slices.Backward(recent) {
+		e.rejectedHeaders.Add(hash, cached)
+	}
+}
+
 func sendForkchoiceResultWithoutWaiting(ch chan forkchoiceOutcome, result ForkChoiceResult, alreadySent bool) {
 	if alreadySent {
 		return
@@ -355,7 +393,6 @@ func (e *ExecModule) unwindIfNeeded(
 			if currentHeader == nil && currentParentNumber <= finalisedBlockNum {
 				// A side block at or below the finalized height means this reorg unwinds the finalized block, so it
 				// is refused whatever the missing blocks are: nothing to download (old side blocks may be retired).
-				// The fork point lies below and is unknown, so requested blocks below this one may be ancestors.
 				return e.refuseReorg(ctx, tx, newCanonicals, false, safeHash, finalizedHash,
 					"reorg below finalized block through a missing side block", "missingBlock", currentParentNumber, "finalisedBlock", finalisedBlockNum)
 			}
@@ -367,9 +404,6 @@ func (e *ExecModule) unwindIfNeeded(
 				}, nil, nil
 			}
 			currentParentHash = currentHeader.ParentHash
-			if currentHeader.Number.Sign() == 0 {
-				panic("assert:uint64 underflow") //uint-underflow
-			}
 			currentParentNumber = currentHeader.Number.Uint64() - 1
 			isCanonicalHash, err = e.blockReader.IsCanonical(ctx, tx, currentParentHash, currentParentNumber)
 			if err != nil {
@@ -493,6 +527,7 @@ func (e *ExecModule) unwindIfNeeded(
 	return nil, unwindPoint, nil
 }
 
+// Keep rejection handling in helpers so calls for valid heads use a smaller stack frame.
 func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, safeHash, finalizedHash common.Hash, outcomeCh chan forkchoiceOutcome, reportRejected ...func(ForkChoiceResult)) (err error) {
 	shouldReleaseSema := true
 	defer func() {
@@ -616,7 +651,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
 	}
 	if fcuHeader == nil {
-		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, fmt.Errorf("forkchoice: block %x not found or was marked invalid", blockHash), false)
+		return e.replyForMissingHeader(blockHash, outcomeCh)
 	}
 
 	e.hook.LastNewBlockSeen(fcuHeader.Number.Uint64()) // used by eth_syncing
@@ -709,6 +744,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	}()
 	result, fcuUnwindPoint, err := e.unwindIfNeeded(ctx, tx, currentContext, fcuHeader, blockHash, canonicalHash, safeHash, finalizedHash, *finalisedBlockNum, isDomainAheadOfBlocks)
 	if result != nil && result.RejectedHeaders != nil {
+		e.rememberRejectedBranch(result)
 		// The caller can use the returned hash slice while cleanup is still running.
 		hashesToPurge := slices.Clone(result.RejectedHeaders.Hashes)
 		for _, report := range reportRejected {

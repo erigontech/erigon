@@ -217,8 +217,6 @@ type RwTx interface {
 	DeleteRange(table string, from, to []byte, limit int) (uint64, error)
 
 	Commit() error // Commit all the operations of a transaction into the database.
-
-	ApplyRw(ctx context.Context, f func(tx RwTx) error) error
 }
 
 /*
@@ -625,6 +623,7 @@ type TemporalDebugTx interface {
 	Retire(ctx context.Context, cutoffs RetireCutoffs) (retiredCount int, err error)
 	Dirs() datadir.Dirs
 
+	// NewMemBatch returns nil when the transaction reads a remote database.
 	NewMemBatch(ioMetrics any) TemporalMemBatch
 }
 

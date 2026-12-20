@@ -73,8 +73,12 @@ func fixedPartSize(schema []any) (size int, err error) {
 	return size, nil
 }
 
-// marshalSSZTo writes the same bytes as ssz2.MarshalSSZ and returns how many it wrote.
-// Each dynamic field must write exactly EncodingSizeSSZ bytes.
+type validatorWriter interface {
+	WriteValidators(*solid.ValidatorSet) error
+}
+
+// marshalSSZTo counts accepted bytes. A validatorWriter borrows the set in place of its bytes.
+// It must write EncodingSizeSSZ bytes in order before the set changes.
 func marshalSSZTo(w io.Writer, schema ...any) (written int, err error) {
 	cw := &countingWriter{w: w}
 	fixedSize, err := fixedPartSize(schema)
@@ -120,14 +124,18 @@ func marshalSSZTo(w io.Writer, schema ...any) (written int, err error) {
 	}
 
 	var scratch []byte
+	dst, _ := w.(validatorWriter)
 	for i, obj := range dynamic {
 		before := cw.n
-		if validators, ok := obj.(*solid.ValidatorSet); ok {
-			err = validators.EncodeSSZTo(cw)
-		} else {
-			if scratch, err = encodeSSZ(obj, scratch[:0]); err == nil {
-				_, err = cw.Write(scratch)
+		validators, ok := obj.(*solid.ValidatorSet)
+		if ok && dst != nil {
+			if err = dst.WriteValidators(validators); err == nil {
+				cw.n += validators.EncodingSizeSSZ()
 			}
+		} else if ok {
+			err = validators.EncodeSSZTo(cw)
+		} else if scratch, err = encodeSSZ(obj, scratch[:0]); err == nil {
+			_, err = cw.Write(scratch)
 		}
 		if err != nil {
 			return cw.n, fmt.Errorf("dynamic element %d/%T: %w", i, obj, err)

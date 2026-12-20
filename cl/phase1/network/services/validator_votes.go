@@ -26,7 +26,7 @@ import (
 // the newest epochs that the gossip slot window can still admit; a vote for an older epoch is never new.
 type validatorVotes struct {
 	mu       sync.RWMutex
-	byEpoch  map[uint64][]uint64 // target epoch -> bitset by validator index
+	byEpoch  map[uint64]bitset // target epoch -> bitset by validator index
 	maxEpoch uint64
 	epochs   uint64
 }
@@ -40,15 +40,14 @@ func validatorVoteEpochs(beaconCfg *clparams.BeaconChainConfig, netCfg *clparams
 }
 
 func newValidatorVotes(epochs uint64) *validatorVotes {
-	return &validatorVotes{byEpoch: make(map[uint64][]uint64), epochs: epochs}
+	return &validatorVotes{byEpoch: make(map[uint64]bitset), epochs: epochs}
 }
 
 func (v *validatorVotes) seen(validatorIndex, epoch uint64) bool {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	bits := v.byEpoch[epoch]
-	word := validatorIndex / 64
-	return word < uint64(len(bits)) && bits[word]&(1<<(validatorIndex%64)) != 0
+	return bits.contains(validatorIndex)
 }
 
 // claim records the vote and reports whether it is the validator's first one for the epoch.
@@ -67,14 +66,7 @@ func (v *validatorVotes) claim(validatorIndex, epoch uint64) bool {
 		}
 	}
 	bits := v.byEpoch[epoch]
-	word, mask := validatorIndex/64, uint64(1)<<(validatorIndex%64)
-	if word >= uint64(len(bits)) {
-		bits = append(bits, make([]uint64, word+1-uint64(len(bits)))...)
-		v.byEpoch[epoch] = bits
-	}
-	if bits[word]&mask != 0 {
-		return false
-	}
-	bits[word] |= mask
-	return true
+	claimed := bits.claim(validatorIndex)
+	v.byEpoch[epoch] = bits
+	return claimed
 }

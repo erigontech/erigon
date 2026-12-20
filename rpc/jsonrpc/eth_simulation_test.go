@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -245,7 +246,7 @@ func TestSimulateSanitizeBlockOrder(t *testing.T) {
 			err:           "block timestamp overflows after 18446744073709551604",
 		},
 	} {
-		sim := &simulator{base: &types.Header{Number: *uint256.NewInt(tc.baseNumber), Time: tc.baseTimestamp}}
+		sim := &simulator{base: &types.Header{Number: *uint256.NewInt(tc.baseNumber), Time: tc.baseTimestamp}, chainConfig: chainspec.Mainnet.Config}
 		res, err := sim.sanitizeSimulatedBlocks(tc.blocks)
 		if err != nil {
 			if err.Error() == tc.err {
@@ -281,10 +282,37 @@ func TestSimulateSanitizeBlockOrder(t *testing.T) {
 	}
 }
 
+func TestSimulateV1DefaultTimestampIsChainBlockTime(t *testing.T) {
+	for name, tc := range map[string]struct {
+		config    *chain.Config
+		blockTime uint64
+	}{
+		"mainnet": {chainspec.Mainnet.Config, 12},
+		"gnosis":  {chainspec.Gnosis.Config, 5},
+		"chiado":  {chainspec.Chiado.Config, 5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, _, _ := fundedBankGenesis(t, tc.config)
+			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+			result, err := api.SimulateV1(context.Background(), SimulationRequest{
+				BlockStateCalls: []SimulatedBlock{{}, {BlockOverrides: &ethapi.BlockOverrides{Number: newBig(3)}}},
+			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			require.NoError(t, err)
+			require.Len(t, result, 3)
+			genesisTime := m.Genesis.Time()
+			for i, block := range result {
+				assert.Equal(t, uint64(i+1), block.Number.Uint64())
+				assert.Equal(t, genesisTime+uint64(i+1)*tc.blockTime, uint64(block.Timestamp), "block %d", i+1)
+			}
+		})
+	}
+}
+
 func TestSimulateSanitizeBlockNumberAbove64Bits(t *testing.T) {
 	n := new(uint256.Int).Lsh(uint256.NewInt(1), 64)
 	n.AddUint64(n, 11)
-	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(10), Time: 50}}
+	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(10), Time: 50}, chainConfig: chainspec.Mainnet.Config}
 	_, err := sim.sanitizeSimulatedBlocks([]SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Number: (*hexutil.U256)(n)}}})
 	if err == nil {
 		t.Fatal("block number 2^64+11 accepted")
@@ -379,7 +407,7 @@ func TestMakeHeadersDifficultyOverride(t *testing.T) {
 
 // TestSanitizeBlocksTooMany verifies the maxSimulateBlocks limit.
 func TestSanitizeBlocksTooMany(t *testing.T) {
-	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(0), Time: 0}}
+	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(0), Time: 0}, chainConfig: chainspec.Mainnet.Config}
 	// Requesting block 257 (gap from 0) exceeds the 256-block limit.
 	blocks := []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Number: newBig(maxSimulateBlocks + 1)}}}
 	_, err := sim.sanitizeSimulatedBlocks(blocks)
@@ -394,7 +422,7 @@ func TestSanitizeBlocksTooMany(t *testing.T) {
 
 // TestSanitizeBlocksSameNumber verifies that duplicate block numbers are rejected.
 func TestSanitizeBlocksSameNumber(t *testing.T) {
-	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(5), Time: 100}}
+	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(5), Time: 100}, chainConfig: chainspec.Mainnet.Config}
 	blocks := []SimulatedBlock{
 		{BlockOverrides: &ethapi.BlockOverrides{Number: newBig(7)}},
 		{BlockOverrides: &ethapi.BlockOverrides{Number: newBig(7)}},
@@ -406,7 +434,7 @@ func TestSanitizeBlocksSameNumber(t *testing.T) {
 
 // TestSanitizeBlocksEqualToBase verifies that a block number equal to base is rejected.
 func TestSanitizeBlocksEqualToBase(t *testing.T) {
-	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(10), Time: 100}}
+	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(10), Time: 100}, chainConfig: chainspec.Mainnet.Config}
 	blocks := []SimulatedBlock{
 		{BlockOverrides: &ethapi.BlockOverrides{Number: newBig(10)}},
 	}
@@ -821,6 +849,16 @@ func TestRepairLogsEmpty(t *testing.T) {
 	repairLogs([]ethapi.CallResult{}, common.Hash{})
 }
 
+func TestSimulateV1EmptyBlockStateCallsIsInvalidParams(t *testing.T) {
+	api := &APIImpl{}
+	latest := rpc.LatestBlockNumber
+	_, err := api.SimulateV1(context.Background(), SimulationRequest{}, rpc.BlockNumberOrHash{BlockNumber: &latest})
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	assert.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+	assert.Equal(t, "empty input", err.Error())
+}
+
 // ─── newSimulator tests ──────────────────────────────────────────────────────
 
 func TestNewSimulatorGasPool(t *testing.T) {
@@ -1093,8 +1131,8 @@ func TestSimulateV1UnpricedBlobFeeWithoutValidation(t *testing.T) {
 	}
 }
 
-// Without validation BLOBBASEFEE reads 0 unless the block overrides it; with
-// validation it reads the EIP-4844 blob base fee.
+// BLOBBASEFEE reads the EIP-4844 blob base fee with and without validation,
+// unless the block overrides it.
 func TestSimulateV1BlobBaseFee(t *testing.T) {
 	m, _, bankAddr := fundedBankGenesis(t, chain.AllProtocolChanges)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
@@ -1110,7 +1148,7 @@ func TestSimulateV1BlobBaseFee(t *testing.T) {
 		blobBaseFee *hexutil.U256
 		want        uint64
 	}{
-		{name: "no validation", want: 0},
+		{name: "no validation", want: 1},
 		{name: "no validation with override", blobBaseFee: (*hexutil.U256)(uint256.NewInt(2)), want: 2},
 		{name: "validation", validation: true, want: 1},
 	} {
@@ -1156,7 +1194,7 @@ func TestSimulateV1BlobBaseFeeInSystemCall(t *testing.T) {
 		blobBaseFee *hexutil.U256
 		want        uint64
 	}{
-		{name: "no validation", want: 0},
+		{name: "no validation", want: 1},
 		{name: "no validation with override", blobBaseFee: (*hexutil.U256)(uint256.NewInt(2)), want: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1176,8 +1214,9 @@ func TestSimulateV1BlobBaseFeeInSystemCall(t *testing.T) {
 	}
 }
 
-// Without validation a blob call pays no blob fee: the sender's balance is unchanged.
-func TestSimulateV1BlobFeeNotChargedWithoutValidation(t *testing.T) {
+// Without validation a blob call with a non-zero blob fee cap pays the blob fee at the
+// computed blob base fee.
+func TestSimulateV1BlobFeeChargedWithoutValidation(t *testing.T) {
 	m, _, bankAddr := fundedBankGenesis(t, chain.AllProtocolChanges)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 
@@ -1206,7 +1245,62 @@ func TestSimulateV1BlobFeeNotChargedWithoutValidation(t *testing.T) {
 	require.Len(t, calls, 2)
 	require.Nil(t, calls[0].Error)
 	require.Nil(t, calls[1].Error)
-	assert.Equal(t, fmt.Sprintf("0x%064x", (*uint256.Int)(balance).Uint64()), calls[1].ReturnData)
+	// One blob at the minimum blob base fee of 1; the gas price is 0.
+	blobFee := params.GasPerBlob * 1
+	assert.Equal(t, fmt.Sprintf("0x%064x", (*uint256.Int)(balance).Uint64()-blobFee), calls[1].ReturnData)
+}
+
+// On an AuRa chain from Prague the blob fee goes to the burnt contract. Without validation
+// the burnt contract gets the blob fee the sender pays, and never a gas fee the sender does not pay.
+func TestSimulateV1BlobFeeFundsBurntContractWithoutValidation(t *testing.T) {
+	burntAddr := common.HexToAddress("0x00000000000000000000000000000000b0b0b0b0")
+	chainConfig := chain.AllProtocolChanges.Copy()
+	chainConfig.Aura = &chain.AuRaConfig{}
+	chainConfig.BurntContract = map[string]common.Address{"0": burntAddr}
+
+	m, _, bankAddr := fundedBankGenesis(t, chainConfig)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+	sender := common.HexToAddress("0x000000000000000000000000000000000000aaaa")
+	to := common.HexToAddress("0x000000000000000000000000000000000000cccc")
+	balanceCode := hexutil.Bytes(runtimeReturningOpcode(byte(vm.SELFBALANCE)))
+	balance := (*hexutil.U256)(uint256.NewInt(1_000_000_000_000_000_000))
+	gas := hexutil.Uint64(100_000)
+	// One blob at the minimum blob base fee of 1.
+	blobFee := params.GasPerBlob * 1
+
+	for _, tc := range []struct {
+		name    string
+		baseFee *hexutil.U256
+		want    uint64
+	}{
+		{name: "default base fee", want: blobFee},
+		// The base fee is not zero, but the call has a zero gas fee cap and pays no gas fee.
+		{name: "base fee override", baseFee: (*hexutil.U256)(uint256.NewInt(7)), want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := api.SimulateV1(context.Background(), SimulationRequest{
+				BlockStateCalls: []SimulatedBlock{{
+					BlockOverrides: &ethapi.BlockOverrides{BaseFeePerGas: tc.baseFee},
+					StateOverrides: &ethapi.StateOverrides{
+						accounts.InternAddress(sender):    {Balance: &balance},
+						accounts.InternAddress(burntAddr): {Code: &balanceCode},
+					},
+					Calls: []ethapi.CallArgs{
+						{From: &sender, To: &to, Gas: &gas, MaxFeePerBlobGas: (*hexutil.U256)(uint256.NewInt(10)), BlobVersionedHashes: []common.Hash{{0x01}}},
+						{From: &bankAddr, To: &burntAddr, Gas: &gas},
+					},
+				}},
+			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			require.NoError(t, err)
+			require.Len(t, result, 1)
+			calls := result[0].Calls
+			require.Len(t, calls, 2)
+			require.Nil(t, calls[0].Error)
+			require.Nil(t, calls[1].Error)
+			assert.Equal(t, fmt.Sprintf("0x%064x", tc.want), calls[1].ReturnData)
+		})
+	}
 }
 
 func TestSimulateV1TraceTransfersWithEIP7708(t *testing.T) {
@@ -1836,6 +1930,7 @@ func TestSimulatedBlockUnmarshalOverrideKeys(t *testing.T) {
 		{input: `{"stateOverrides":{"0xc100000000000000000000000000000000000000":{"balance":"0x1","bogusField":"0x1"}}}`, err: `unknown field "bogusField" in state override for 0xc100000000000000000000000000000000000000`},
 		{input: `{"stateOverrides":{"0xc000000000000000000000000000000000000000":{"Code":"0x00"}}}`},
 		{input: `{"stateOverrides":{"0xc000000000000000000000000000000000000000":{"code":"0x00","Code":"0x01"}}}`, err: `keys "Code" and "code" in state override for 0xC000000000000000000000000000000000000000 name the same field`},
+		{input: `{"stateOverrides":{"0xc000000000000000000000000000000000000000":{"state":{},"stateDiff":{}}}}`, err: `account 0xC000000000000000000000000000000000000000 has both 'state' and 'stateDiff'`},
 	} {
 		var b SimulatedBlock
 		err := json.Unmarshal([]byte(tc.input), &b)

@@ -23,6 +23,8 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/math"
 )
@@ -70,6 +72,14 @@ func TestBlockNumberJSONUnmarshal(t *testing.T) {
 		if num != test.expected {
 			t.Errorf("Test %d got unexpected value, want %d, got %d", i, test.expected, num)
 		}
+	}
+}
+
+func TestBlockNumberMarshalText(t *testing.T) {
+	for bn, want := range map[BlockNumber]string{EarliestBlockNumber: "earliest", BlockNumber(0): "0x0"} {
+		got, err := bn.MarshalText()
+		require.NoError(t, err)
+		require.Equal(t, want, string(got))
 	}
 }
 

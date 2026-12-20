@@ -7,6 +7,7 @@ import (
 	"maps"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -467,11 +468,8 @@ func TestCodeChangeRLP(t *testing.T) {
 	}{
 		{"32 bytes of code", []any{uint64(1), hash[:]}, &CodeChange{Index: 1, Bytecode: hash[:]}},
 		{"clear code", []any{uint64(1), []byte{}}, &CodeChange{Index: 1}},
-		{"adopted hash", []any{uint64(1), []byte{}, hash[:]}, &CodeChange{Index: 1, CodeHash: accounts.InternCodeHash(hash)}},
-		{"all-zero adoption hash", []any{uint64(1), []byte{}, common.Hash{}}, &CodeChange{Index: 1, CodeHash: accounts.ZeroCodeHash}},
+		{"hash only", []any{uint64(1), []byte{}, hash[:]}, nil},
 		{"code and hash", []any{uint64(1), []byte{1}, hash[:]}, nil},
-		{"short hash", []any{uint64(1), []byte{}, hash[:31]}, nil},
-		{"extra field", []any{uint64(1), []byte{}, hash[:], []byte{}}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, err := rlp.EncodeToBytes(tc.fields)
@@ -484,12 +482,9 @@ func TestCodeChangeRLP(t *testing.T) {
 				if err == nil {
 					t.Fatal("invalid code change decoded successfully")
 				}
-				if tc.name == "code and hash" && !errors.Is(err, ErrInvalidBlockAccessList) {
-					t.Fatalf("want an invalid BAL, got %v", err)
-				}
 				return
 			}
-			if err != nil || got.Index != tc.want.Index || got.CodeHash != tc.want.CodeHash || !bytes.Equal(got.Bytecode, tc.want.Bytecode) {
+			if err != nil || got.Index != tc.want.Index || !bytes.Equal(got.Bytecode, tc.want.Bytecode) {
 				t.Fatalf("decoded %+v, error %v", got, err)
 			}
 			encoded, err := rlp.EncodeToBytes(tc.want)
@@ -497,21 +492,6 @@ func TestCodeChangeRLP(t *testing.T) {
 				t.Fatalf("encoded %x, want %x, error %v", encoded, raw, err)
 			}
 		})
-	}
-}
-
-func TestCodeChangeRejectsEmptyAdoptionHash(t *testing.T) {
-	raw, err := rlp.EncodeToBytes([]any{uint64(1), []byte{}, empty.CodeHash})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var decoded CodeChange
-	if err := rlp.DecodeBytes(raw, &decoded); !errors.Is(err, ErrInvalidBlockAccessList) {
-		t.Errorf("decode empty adoption hash: got %v, want ErrInvalidBlockAccessList", err)
-	}
-	change := CodeChange{Index: 1, CodeHash: accounts.EmptyCodeHash}
-	if _, err := rlp.EncodeToBytes(&change); !errors.Is(err, ErrInvalidBlockAccessList) {
-		t.Errorf("encode empty adoption hash: got %v, want ErrInvalidBlockAccessList", err)
 	}
 }
 
@@ -630,7 +610,7 @@ func TestBlockAccessListLargeLists(t *testing.T) {
 			if err := decoded.ValidateForHeader(10_000_000_000); err != nil {
 				t.Fatalf("validate BAL: %v", err)
 			}
-			if !reflect.DeepEqual(decoded, bal) {
+			if !slices.EqualFunc(decoded, bal, func(a, b AccountChanges) bool { return a.Equal(&b) }) {
 				t.Fatal("decoded BAL differs")
 			}
 		})

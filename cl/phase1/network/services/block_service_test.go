@@ -130,7 +130,7 @@ func (c *doneObservedContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
-func (s attesterSlashingErrorStore) OnAttesterSlashing(*cltypes.AttesterSlashing, bool, bool) error {
+func (s attesterSlashingErrorStore) OnBlockAttesterSlashing(*cltypes.AttesterSlashing) error {
 	return s.err
 }
 
@@ -1421,6 +1421,10 @@ func TestBlockServiceDoesNotFetchParentEnvelopeForUnexpectedProposer(t *testing.
 	parentState.GetProposerLookahead().Set(1, 7)
 
 	require.ErrorContains(t, service.ValidateGossip(t.Context(), child), "parent payload is not verified")
+	err := service.ProcessMessage(t.Context(), nil, child)
+	require.ErrorIs(t, err, ErrIgnore, "the spec checks the parent payload before the proposer, so the result is IGNORE")
+	require.ErrorContains(t, err, "parent payload is not verified")
+	require.Zero(t, scheduledBlockCount(t, service), "a block of another proposer must not be queued")
 
 	requireNoParentEnvelopeFetch(t, service, calls)
 }
@@ -1914,7 +1918,7 @@ func TestBlockServiceRevalidatesP2PAfterReservationRelease(t *testing.T) {
 	resultCh := make(chan result, 1)
 	go func() {
 		scheduled := false
-		err := service.(*blockService).validateFirstGossip(t.Context(), child, func() { scheduled = true }, true)
+		err := service.(*blockService).validateFirstGossip(t.Context(), child, func(proposerCheck) { scheduled = true }, true)
 		resultCh <- result{err: err, scheduled: scheduled}
 	}()
 	select {
@@ -1999,10 +2003,12 @@ func TestBlockServiceCanceledHandoffDoesNotClaimSeen(t *testing.T) {
 func TestBlockServiceGossipIgnoresInvalidatedFullParentPayload(t *testing.T) {
 	service, child, fcu, parentRoot, _ := newGloasGossipValidationFixture(t, nil)
 	fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusInvalidated
+	var check proposerCheck
 	scheduled := false
-	err := service.(*blockService).validateFirstGossip(t.Context(), child, func() { scheduled = true }, false)
+	err := service.(*blockService).validateFirstGossip(t.Context(), child, func(c proposerCheck) { scheduled, check = true, c }, false)
 	require.ErrorIs(t, err, ErrIgnore)
 	require.True(t, scheduled)
+	require.Equal(t, proposerCannotImport, check, "a block on an invalid parent payload cannot be imported, so it gets no priority")
 }
 
 func TestBlockServiceGossipRejectsWrongPayloadTimestamp(t *testing.T) {
@@ -2054,7 +2060,7 @@ func TestBlockServiceGossipIgnoresUnavailableParentState(t *testing.T) {
 	}
 	scheduled := false
 
-	err := service.(*blockService).validateFirstGossip(t.Context(), child, func() { scheduled = true }, false)
+	err := service.(*blockService).validateFirstGossip(t.Context(), child, func(proposerCheck) { scheduled = true }, false)
 	require.ErrorIs(t, err, ErrIgnore)
 	require.True(t, scheduled)
 }
