@@ -122,7 +122,14 @@ func noBlock(uint64) (common.Hash, bool, error) { return common.Hash{}, false, n
 // held returns the transactions the pool holds, on a source whose nonces are
 // zero.
 func (h *harness) held() []*composer.Held {
-	return h.front.Pool.Drain(func(seqsig.BlockID) bool { return false }, func(common.Address, composer.Direction) (uint64, error) { return 0, nil }).Usable
+	d, _ := h.front.Pool.Drain(func(seqsig.BlockID) bool { return false }, func(chains []composer.HeldChain) (map[composer.HeldChain]uint64, error) {
+		nonces := map[composer.HeldChain]uint64{}
+		for _, k := range chains {
+			nonces[k] = 0
+		}
+		return nonces, nil
+	})
+	return d.Usable
 }
 
 func newFront(t *testing.T, direction composer.Direction) *harness {

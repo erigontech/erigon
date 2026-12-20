@@ -246,8 +246,16 @@ func (c *ExecChain) CanonicalBlock(ctx context.Context, hash common.Hash) (b *ty
 	return b, err
 }
 
-func (c *ExecChain) Nonce(ctx context.Context, number uint64, addr common.Address) (nonce uint64, err error) {
-	err = c.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+func (c *ExecChain) Nonce(ctx context.Context, number uint64, addr common.Address) (uint64, error) {
+	nonces, err := c.Nonces(ctx, number, []common.Address{addr})
+	return nonces[addr], err
+}
+
+// Nonces returns the nonces of addrs in the state after canonical block
+// number.
+func (c *ExecChain) Nonces(ctx context.Context, number uint64, addrs []common.Address) (map[common.Address]uint64, error) {
+	nonces := make(map[common.Address]uint64, len(addrs))
+	err := c.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
 		executed, err := stages.GetStageProgress(tx, stages.Execution)
 		if err != nil {
 			return err
@@ -260,14 +268,22 @@ func (c *ExecChain) Nonce(ctx context.Context, number uint64, addr common.Addres
 		if err != nil {
 			return err
 		}
-		a, err := r.ReadAccountData(accounts.InternAddress(addr))
-		if err != nil || a == nil {
-			return err
+		for _, addr := range addrs {
+			a, err := r.ReadAccountData(accounts.InternAddress(addr))
+			if err != nil {
+				return err
+			}
+			nonces[addr] = 0
+			if a != nil {
+				nonces[addr] = a.Nonce
+			}
 		}
-		nonce = a.Nonce
 		return nil
 	})
-	return nonce, err
+	if err != nil {
+		return nil, err
+	}
+	return nonces, nil
 }
 
 func (c *ExecChain) Storage(ctx context.Context, number uint64, addr common.Address, slot common.Hash) (value common.Hash, err error) {

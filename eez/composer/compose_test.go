@@ -18,6 +18,7 @@ package composer
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"encoding/binary"
@@ -66,16 +67,20 @@ import (
 // memL1 is an L1 whose every block has state m, and gas limit gasLimit,
 // 30,000,000 when zero.
 type memL1 struct {
-	m        *memState
-	failed   error
-	gasLimit uint64
+	m *memState
+	// failed fails every read, unviewed those of a whole state.
+	failed, unviewed error
+	gasLimit         uint64
 	// gasUsed is every block's gas used.
 	gasUsed uint64
+	// views counts the views of a block's state.
+	views int
 }
 
 func (l *memL1) ViewState(_ context.Context, hash common.Hash, read func(*types.Header, state.StateReader) error) error {
-	if l.failed != nil {
-		return l.failed
+	l.views++
+	if err := cmp.Or(l.failed, l.unviewed); err != nil {
+		return err
 	}
 	gas := l.gasLimit
 	if gas == 0 {
@@ -83,6 +88,29 @@ func (l *memL1) ViewState(_ context.Context, hash common.Hash, read func(*types.
 	}
 	h := &types.Header{Number: *uint256.NewInt(100), Time: 1_800_000_000, GasLimit: gas, GasUsed: l.gasUsed, BaseFee: uint256.NewInt(1), Extra: []byte{}}
 	return read(h, l.m)
+}
+
+func (l *memL1) Nonces(_ context.Context, _ common.Hash, addrs []common.Address) (map[common.Address]uint64, error) {
+	if l.failed != nil {
+		return nil, l.failed
+	}
+	return memNonces(l.m, addrs)
+}
+
+// memNonces returns the nonces of addrs in m.
+func memNonces(m state.StateReader, addrs []common.Address) (map[common.Address]uint64, error) {
+	nonces := map[common.Address]uint64{}
+	for _, addr := range addrs {
+		a, err := m.ReadAccountData(accounts.InternAddress(addr))
+		if err != nil {
+			return nil, err
+		}
+		nonces[addr] = 0
+		if a != nil {
+			nonces[addr] = a.Nonce
+		}
+	}
+	return nonces, nil
 }
 
 var (
@@ -225,6 +253,9 @@ func newCrossFixture(t *testing.T) *crossFixture {
 			return common.Hash{0x1, byte(n)}, nil
 		},
 		L2: func(_ context.Context, _ *types.Header, read func(PreState) error) error { return read(pre) },
+		L2Nonces: func(_ context.Context, _ uint64, addrs []common.Address) (map[common.Address]uint64, error) {
+			return memNonces(pre.Reader, addrs)
+		},
 		Header: func(*types.Header, rules.ChainHeaderReader) (*types.Header, error) {
 			return types.CopyHeader(w.sync.Header()), nil
 		},
@@ -456,13 +487,28 @@ func TestComposeRefuses(t *testing.T) {
 	t.Run("an L1 failure waits for the next slot", func(t *testing.T) {
 		f := newCrossFixture(t)
 		trigger := f.hold(t, 0, f.call.Source, f.call.Data)
-		f.l1.failed = errors.New("L1 node down")
+		down := errors.New("L1 node down")
 		sync := f.w.sync.Header()
-		fx, err := f.c.compose(t.Context(), sync.Number.Uint64(), sync, l1Parent, targetTime, f.budget())
-		require.ErrorIs(t, err, f.l1.failed)
-		require.Nil(t, fx)
-		require.Equal(t, []*Held{trigger}, all(f.pool))
+		for name, fail := range map[string]*error{"its nonces": &f.l1.failed, "its state": &f.l1.unviewed} {
+			*fail = down
+			fx, err := f.c.compose(t.Context(), sync.Number.Uint64(), sync, l1Parent, targetTime, f.budget())
+			require.ErrorIs(t, err, down, name)
+			require.Nil(t, fx, name)
+			require.Equal(t, []*Held{trigger}, all(f.pool), name)
+			*fail = nil
+		}
 	})
+}
+
+// TestComposeWithNothingUsable: transactions that wait for finality alone
+// cost a slot their senders' nonces, no state of L1.
+func TestComposeWithNothingUsable(t *testing.T) {
+	f := newCrossFixture(t)
+	f.hold(t, 0, f.call.Source, f.call.Data)
+	f.l1.m.accounts[crypto.PubkeyToAddress(f.key.PublicKey)].Nonce = 1
+	require.Nil(t, f.compose(t))
+	require.Equal(t, 1, f.pool.Len())
+	require.Zero(t, f.l1.views)
 }
 
 // TestComposeWaitsOnANonceGap: a held transaction whose nonce is ahead of
@@ -1100,7 +1146,7 @@ func TestComposedSyncBlockRefusedForOne(t *testing.T) {
 				switch {
 				case want == nil:
 					left = append(left, counted{tx.Hash, 1, 0})
-				case tx.chainKey() != want.chainKey() || tx.Nonce < want.Nonce:
+				case tx.chain() != want.chain() || tx.Nonce < want.Nonce:
 					left = append(left, counted{tx.Hash, 0, 0})
 				}
 			}

@@ -19,6 +19,7 @@ package composer
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 
@@ -94,9 +95,11 @@ func (e *UnderpricedError) Error() string {
 	return fmt.Sprintf("replacement underpriced: max fee %s, %s required; tip %s, %s required", &e.MaxFee, &e.RequiredMaxFee, &e.Tip, &e.RequiredTip)
 }
 
-type chainKey struct {
-	sender    common.Address
-	direction Direction
+// HeldChain names the held transactions of a sender in a direction, whose
+// nonces are contiguous.
+type HeldChain struct {
+	Sender    common.Address
+	Direction Direction
 }
 
 const (
@@ -204,6 +207,10 @@ func (p *HeldPool) stands(b seqsig.BlockID) bool {
 // mayStand reports whether b is canonical or its height cannot be read.
 func (p *HeldPool) mayStand(b seqsig.BlockID) bool {
 	hash, ok, err := p.canonical(b.Number)
+	if err != nil {
+		p.logger.Warn("[eez] canonical block not read, the held transactions built at its height stay as they are", "event", "eez.composer.drain.canonical_unread",
+			"number", b.Number, "hash", b.Hash, "err", err)
+	}
 	return err != nil || ok && hash == b.Hash
 }
 
@@ -240,7 +247,7 @@ func (p *HeldPool) push(tx *Held, onChain uint64, balance *uint256.Int) error {
 	if len(tx.Raw) > MaxHeldTxSize {
 		return ErrHeldTooLarge
 	}
-	k := tx.chainKey()
+	k := tx.chain()
 	next, ok := p.nextNonce(k, onChain)
 	refused := &NonceError{Expected: next, OnChain: onChain}
 	if !ok {
@@ -249,7 +256,7 @@ func (p *HeldPool) push(tx *Held, onChain uint64, balance *uint256.Int) error {
 	if tx.Nonce < onChain {
 		return refused
 	}
-	at := slices.IndexFunc(p.entries, func(e *heldEntry) bool { return e.chainKey() == k && e.Nonce == tx.Nonce })
+	at := slices.IndexFunc(p.entries, func(e *heldEntry) bool { return e.chain() == k && e.Nonce == tx.Nonce })
 	if at >= 0 {
 		old := p.entries[at]
 		if !p.replaceable(old) {
@@ -288,13 +295,13 @@ func (p *HeldPool) push(tx *Held, onChain uint64, balance *uint256.Int) error {
 
 // funds checks that balance, when set, covers the upfront cost of k's chain
 // from onChain with tx, replaced aside.
-func (p *HeldPool) funds(k chainKey, onChain uint64, replaced *heldEntry, tx *Held, balance *uint256.Int) error {
+func (p *HeldPool) funds(k HeldChain, onChain uint64, replaced *heldEntry, tx *Held, balance *uint256.Int) error {
 	if balance == nil {
 		return nil
 	}
 	need, overflow := tx.Cost, false
 	for _, e := range p.entries {
-		if e.chainKey() == k && e.Nonce >= onChain && e != replaced && !overflow {
+		if e.chain() == k && e.Nonce >= onChain && e != replaced && !overflow {
 			_, overflow = need.AddOverflow(&need, &e.Cost)
 		}
 	}
@@ -325,25 +332,25 @@ func (p *HeldPool) fits(tx *Held, replaced *heldEntry) bool {
 }
 
 // unpassed returns how many transactions k's chain holds from onChain on.
-func (p *HeldPool) unpassed(k chainKey, onChain uint64) int {
+func (p *HeldPool) unpassed(k HeldChain, onChain uint64) int {
 	n := 0
 	for _, e := range p.entries {
-		if e.chainKey() == k && e.Nonce >= onChain {
+		if e.chain() == k && e.Nonce >= onChain {
 			n++
 		}
 	}
 	return n
 }
 
-func (tx *Held) chainKey() chainKey { return chainKey{tx.Sender, tx.Direction} }
+func (tx *Held) chain() HeldChain { return HeldChain{Sender: tx.Sender, Direction: tx.Direction} }
 
 // nextNonce is the nonce that extends k's chain on onChain: one past its
 // highest held nonce at or above onChain, else onChain; false past the last
 // nonce.
-func (p *HeldPool) nextNonce(k chainKey, onChain uint64) (uint64, bool) {
+func (p *HeldPool) nextNonce(k HeldChain, onChain uint64) (uint64, bool) {
 	next, ok := onChain, true
 	for _, e := range p.entries {
-		if e.chainKey() == k && e.Nonce >= onChain && e.Nonce >= next {
+		if e.chain() == k && e.Nonce >= onChain && e.Nonce >= next {
 			next, ok = e.Nonce+1, e.Nonce != ^uint64(0)
 			if !ok {
 				return 0, false
@@ -374,50 +381,47 @@ const (
 )
 
 // Drain classifies every held transaction for a Sync ticket. One whose block
-// stands on the ticket's parent's chain is not usable. Of the others, nonce
-// reads the sender's next nonce on its network at the ticket's parent: one
-// passed waits, held, and an unread one is skipped. A usable transaction
-// above a lower nonce of its chain that is neither passed nor usable is not
-// taken: it cannot run without it. Nothing leaves the pool.
-func (p *HeldPool) Drain(stands func(seqsig.BlockID) bool, nonce func(common.Address, Direction) (uint64, error)) Drained {
-	type read struct {
-		next uint64
-		ok   bool
-	}
+// stands on the ticket's parent's chain is not usable. Of the others, nonces
+// reads the senders' next nonces on their networks at the ticket's parent: one
+// passed waits, held, and one nonces leaves out is skipped. A usable
+// transaction above a lower nonce of its chain that is neither passed nor
+// usable is not taken: it cannot run without it. Nothing leaves the pool, and
+// nothing changes in it when nonces fails.
+func (p *HeldPool) Drain(stands func(seqsig.BlockID) bool, nonces func([]HeldChain) (map[HeldChain]uint64, error)) (Drained, error) {
 	p.mu.Lock()
 	held := make([]heldEntry, len(p.entries))
 	for i, e := range p.entries {
 		held[i] = *e
 	}
 	p.mu.Unlock()
-	nonces := map[chainKey]read{}
 	type class struct {
 		block *seqsig.BlockID
 		found found
 	}
 	classes := make(map[common.Hash]class, len(held))
+	asked := map[HeldChain]struct{}{}
 	for i := range held {
 		e := &held[i]
 		if e.block != nil && stands(*e.block) {
 			classes[e.Hash] = class{e.block, foundStanding}
+		} else {
+			asked[e.chain()] = struct{}{}
+		}
+	}
+	next, err := nonces(slices.Collect(maps.Keys(asked)))
+	if err != nil {
+		return Drained{}, err
+	}
+	for i := range held {
+		e := &held[i]
+		if _, ok := classes[e.Hash]; ok {
 			continue
 		}
-		k := e.chainKey()
-		r, ok := nonces[k]
-		if !ok {
-			next, err := nonce(k.sender, k.direction)
-			if err != nil {
-				p.logger.Warn("[eez] held transactions skipped this slot: their sender's nonce cannot be read", "event", "eez.composer.held.nonce_unread",
-					"sender", k.sender, "direction", k.direction, "err", err)
-			}
-			r = read{next, err == nil}
-			nonces[k] = r
-		}
 		c := class{e.block, foundUsable}
-		switch {
-		case !r.ok:
+		switch n, ok := next[e.chain()]; {
+		case !ok:
 			c.found = foundUnread
-		case r.next > e.Nonce:
+		case n > e.Nonce:
 			c.found = foundWaiting
 		}
 		classes[e.Hash] = c
@@ -427,15 +431,15 @@ func (p *HeldPool) Drain(stands func(seqsig.BlockID) bool, nonce func(common.Add
 	defer p.mu.Unlock()
 	var d Drained
 	// left are the chains with a nonce, not passed, this drain leaves.
-	left := map[chainKey]bool{}
+	left := map[HeldChain]bool{}
 	for _, e := range p.entries {
-		k := e.chainKey()
+		k := e.chain()
 		c, ok := classes[e.Hash]
 		// Admitted, replaced or built into another block meanwhile, it waits for
 		// the next drain.
 		known := ok && c.block == e.block
 		taken := known && c.found == foundUsable && !left[k]
-		if r := nonces[k]; !taken && r.ok && r.next <= e.Nonce {
+		if n, ok := next[k]; !taken && ok && n <= e.Nonce {
 			left[k] = true
 		}
 		if !known {
@@ -449,7 +453,7 @@ func (p *HeldPool) Drain(stands func(seqsig.BlockID) bool, nonce func(common.Add
 		case foundWaiting:
 			if !e.waiting {
 				p.logger.Info("[eez] held transaction's nonce has passed, held until that is final", "event", "eez.composer.held.waiting",
-					"hash", e.Hash, "sender", e.Sender, "direction", e.Direction, "nonce", e.Nonce, "onChain", nonces[k].next)
+					"hash", e.Hash, "sender", e.Sender, "direction", e.Direction, "nonce", e.Nonce, "onChain", next[k])
 			}
 			e.block, e.waiting = nil, true
 			d.Waiting++
@@ -464,7 +468,7 @@ func (p *HeldPool) Drain(stands func(seqsig.BlockID) bool, nonce func(common.Add
 			}
 		}
 	}
-	return d
+	return d, nil
 }
 
 // RecordBlock records block as the one this composer built txs into, in
@@ -560,7 +564,7 @@ func (p *HeldPool) Evict(hash common.Hash, charged *seqsig.BlockID) []*Held {
 	}
 	var evicted []*Held
 	p.entries = slices.DeleteFunc(p.entries, func(e *heldEntry) bool {
-		if e.chainKey() != root.chainKey() || e.Nonce < root.Nonce || e != root && spared(e) {
+		if e.chain() != root.chain() || e.Nonce < root.Nonce || e != root && spared(e) {
 			return false
 		}
 		delete(p.byHash, e.Hash)
@@ -627,28 +631,20 @@ type Swept struct {
 }
 
 // DropFinalized drops each held transaction that has run for good: its
-// sender's nonce at the finalized block of its network, as nonce reads it,
+// sender's nonce at the finalized block of its network, as nonces reads it,
 // has passed it, or the block it is built into is canonical at or below
-// finalizedL2. nonce returns false for a nonce it cannot read, which drops
-// nothing.
-func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonce func(common.Address, Direction) (uint64, bool)) Swept {
-	chains, blocks := map[chainKey]uint64{}, map[seqsig.BlockID]bool{}
+// finalizedL2. One nonces leaves out drops nothing.
+func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonces func([]HeldChain) map[HeldChain]uint64) Swept {
+	asked, blocks := map[HeldChain]struct{}{}, map[seqsig.BlockID]bool{}
 	p.mu.Lock()
 	for _, e := range p.entries {
-		chains[e.chainKey()] = 0
+		asked[e.chain()] = struct{}{}
 		if e.block != nil && e.block.Number <= finalizedL2 {
 			blocks[*e.block] = false
 		}
 	}
 	p.mu.Unlock()
-	for k := range chains {
-		next, ok := nonce(k.sender, k.direction)
-		if !ok {
-			delete(chains, k)
-			continue
-		}
-		chains[k] = next
-	}
+	next := nonces(slices.Collect(maps.Keys(asked)))
 	for b := range blocks {
 		blocks[b] = p.stands(b)
 	}
@@ -658,7 +654,7 @@ func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonce func(common.Address, 
 	p.entries = slices.DeleteFunc(p.entries, func(e *heldEntry) bool {
 		// A finalized nonce stays past e's, whenever e was admitted.
 		final := e.block != nil && blocks[*e.block]
-		if !final && chains[e.chainKey()] <= e.Nonce {
+		if !final && next[e.chain()] <= e.Nonce {
 			return false
 		}
 		p.logger.Debug("[eez] held transaction dropped: its nonce or its block is final", "event", "eez.composer.held.dropped",

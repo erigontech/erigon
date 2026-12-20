@@ -82,8 +82,8 @@ type CrossChain struct {
 	L2Config *chain.Config
 	Engine   rules.Engine
 	Sync     protocol.SyncTxContext
-	// L2Nonce returns the rollup's nonce of addr after canonical block n.
-	L2Nonce func(ctx context.Context, n uint64, addr common.Address) (uint64, error)
+	// L2Nonces returns the rollup's nonces of addrs after canonical block n.
+	L2Nonces func(ctx context.Context, n uint64, addrs []common.Address) (map[common.Address]uint64, error)
 	// Escrow returns the rollup's ether held by the manager at an L1 block,
 	// what its outbound calls can carry.
 	Escrow func(ctx context.Context, block common.Hash) (*uint256.Int, error)
@@ -151,7 +151,7 @@ func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Hea
 			"pool", held, "drained", len(d.Usable), "standing", d.Standing, "waiting", d.Waiting, "skipped", d.Skipped, "max", budget.GetMaxUserTxs())
 	}
 	// Read ahead of the state views, which hold the chain's read transactions.
-	stands := c.standing(ctx, parent)
+	stands := c.standing(parent)
 	if !c.x.Pool.OutsideStanding(stands) {
 		drained(Drained{Standing: held})
 		return nil, nil
@@ -162,10 +162,24 @@ func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Hea
 	case !at:
 		return nil, nil
 	}
+	// Before anything is prepared: transactions that wait for finality alone
+	// have every slot drain.
+	d, err := c.x.Pool.Drain(stands, func(chains []HeldChain) (map[HeldChain]uint64, error) {
+		return c.nonces(ctx, chains, parent.Number.Uint64(), func(senders []common.Address) (map[common.Address]uint64, error) {
+			return c.x.L1.Nonces(ctx, l1Parent.Hash, senders)
+		})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read the chains for the drain: %w", err)
+	}
+	drained(d)
+	if len(d.Usable) == 0 {
+		return nil, nil
+	}
 	maxGas, attesters := budget.GetMaxGas(), int(budget.GetAttesters())
-	k := &composition{c: c, ctx: ctx, fx: &effects{anchor: l1Parent.Hash}, maxTxs: int(budget.GetMaxUserTxs())}
+	k := &composition{c: c, ctx: ctx, fx: &effects{anchor: l1Parent.Hash}, maxTxs: int(budget.GetMaxUserTxs()), usable: d.Usable}
 	fx, composing := k.fx, false
-	err := func() error {
+	err = func() error {
 		window, err := blockRange(ctx, cursor, parent.Number.Uint64(), func(ctx context.Context, n uint64) (*types.Block, error) {
 			return canonical(ctx, c.chain, n)
 		})
@@ -180,17 +194,7 @@ func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Hea
 			}
 			k.src.Posting(maxGas)
 			return c.x.L2(ctx, parent, func(pre PreState) error {
-				d := c.x.Pool.Drain(stands, func(sender common.Address, direction Direction) (uint64, error) {
-					if direction == Outbound {
-						return nonceIn(pre.Reader, sender)
-					}
-					return nonceIn(reader, sender)
-				})
-				drained(d)
-				composing, k.usable = true, d.Usable
-				if len(k.usable) == 0 {
-					return nil
-				}
+				composing = true
 				header, err := c.x.Header(parent, pre.Headers)
 				if err != nil {
 					return err
@@ -223,7 +227,7 @@ func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Hea
 	switch {
 	case err == nil:
 	case !composing:
-		return nil, fmt.Errorf("read the chains for the drain: %w", err)
+		return nil, fmt.Errorf("read the chains for the composition: %w", err)
 	case full(err):
 		event := "eez.composer.sync_slot.gas_budget_cut"
 		if errors.Is(err, ErrFull) {
@@ -254,20 +258,10 @@ func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Hea
 // standing reads which of the blocks held transactions are built into are on
 // the chain of parent, canonical. One it cannot read is taken to stand: its
 // transactions wait for the next slot.
-func (c *Composer) standing(ctx context.Context, parent *types.Header) func(seqsig.BlockID) bool {
+func (c *Composer) standing(parent *types.Header) func(seqsig.BlockID) bool {
 	left := map[seqsig.BlockID]bool{}
 	for _, b := range c.x.Pool.Blocks() {
-		if b.Number > parent.Number.Uint64() {
-			left[b] = true
-			continue
-		}
-		h, err := c.chain.HeaderByNumber(ctx, b.Number)
-		if err != nil {
-			c.logger.Warn("[eez] canonical block not read, the held transactions built at its height wait", "event", "eez.composer.drain.canonical_unread",
-				"number", b.Number, "hash", b.Hash, "err", err)
-			continue
-		}
-		left[b] = h == nil || h.Hash() != b.Hash
+		left[b] = b.Number > parent.Number.Uint64() || !c.x.Pool.mayStand(b)
 	}
 	return func(b seqsig.BlockID) bool { return !left[b] }
 }

@@ -595,7 +595,7 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, engine rules.En
 				return read(composer.PreState{Reader: r, Headers: headers, BlockHash: blockHash})
 			})
 		},
-		L2Nonce: l2chain.Nonce,
+		L2Nonces: l2chain.Nonces,
 		Header: func(parent *types.Header, headers rules.ChainHeaderReader) (*types.Header, error) {
 			return composer.SyncHeader(chainConfig, engine, headers, parent, inputs(parent))
 		},

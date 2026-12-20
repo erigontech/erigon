@@ -92,8 +92,37 @@ func on(blocks ...seqsig.BlockID) func(seqsig.BlockID) bool {
 }
 
 // nonces reads every sender's next nonce as n.
-func nonces(n uint64) func(common.Address, Direction) (uint64, error) {
-	return func(common.Address, Direction) (uint64, error) { return n, nil }
+func nonces(n uint64) func([]HeldChain) (map[HeldChain]uint64, error) {
+	return each(func(HeldChain) (uint64, bool) { return n, true })
+}
+
+// each reads the next nonce of every chain as next does, without those it
+// answers false for.
+func each(next func(HeldChain) (uint64, bool)) func([]HeldChain) (map[HeldChain]uint64, error) {
+	return func(chains []HeldChain) (map[HeldChain]uint64, error) {
+		read := map[HeldChain]uint64{}
+		for _, k := range chains {
+			if n, ok := next(k); ok {
+				read[k] = n
+			}
+		}
+		return read, nil
+	}
+}
+
+func drain(t *testing.T, p *HeldPool, stands func(seqsig.BlockID) bool, nonces func([]HeldChain) (map[HeldChain]uint64, error)) Drained {
+	t.Helper()
+	d, err := p.Drain(stands, nonces)
+	require.NoError(t, err)
+	return d
+}
+
+// dropFinalized sweeps p at finalizedL2 with the nonces each reads.
+func dropFinalized(p *HeldPool, finalizedL2 uint64, next func(HeldChain) (uint64, bool)) Swept {
+	return p.DropFinalized(finalizedL2, func(chains []HeldChain) map[HeldChain]uint64 {
+		read, _ := each(next)(chains)
+		return read
+	})
 }
 
 // TestHeldPoolAdmission: duplicates are admitted without effect; each sender
@@ -242,17 +271,24 @@ func TestHeldPoolDrain(t *testing.T) {
 	standing, left := at(5, 0x55), at(6, 0x66)
 	p.RecordBlock([]*Held{carried}, standing)
 	p.RecordBlock([]*Held{returned}, left)
-	d := p.Drain(on(standing), func(sender common.Address, direction Direction) (uint64, error) {
-		switch {
-		case sender == a && direction == Outbound:
-			return 4, nil
-		case sender == b && direction == Inbound:
-			return 3, nil
-		case sender == b:
-			return 0, nil
+	before := all(p)
+	_, err := p.Drain(on(), func([]HeldChain) (map[HeldChain]uint64, error) { return nil, errDown })
+	require.ErrorIs(t, err, errDown)
+	require.Equal(t, before, all(p))
+	require.Equal(t, []common.Hash{returned.Hash}, hashesOf(p.BuiltInto(left)), "a failed drain changes nothing")
+
+	d := drain(t, p, on(standing), each(func(k HeldChain) (uint64, bool) {
+		require.NotEqual(t, HeldChain{a, Inbound}, k, "its block stands")
+		switch k {
+		case HeldChain{a, Outbound}:
+			return 4, true
+		case HeldChain{b, Inbound}:
+			return 3, true
+		case HeldChain{b, Outbound}:
+			return 0, true
 		}
-		return 0, errDown
-	})
+		return 0, false
+	}))
 	require.Equal(t, []common.Hash{returned.Hash, next.Hash, fresh.Hash}, hashesOf(d.Usable))
 	require.Equal(t, [3]int{1, 1, 2}, [3]int{d.Standing, d.Waiting, d.Skipped})
 	require.Equal(t, 7, p.Len(), "a drain removes nothing")
@@ -261,7 +297,7 @@ func TestHeldPoolDrain(t *testing.T) {
 
 	// Every block off the chain, every source nonce at 1: the spent nonce went
 	// back, so its transaction is usable again.
-	d = p.Drain(on(), nonces(1))
+	d = drain(t, p, on(), nonces(1))
 	require.Equal(t, []common.Hash{returned.Hash, spent.Hash, next.Hash, unreadNext.Hash}, hashesOf(d.Usable))
 	require.Equal(t, 3, d.Waiting)
 }
@@ -278,16 +314,14 @@ func TestHeldPoolDrainAppliesWhatItRead(t *testing.T) {
 	push(t, p, rebuilt, 0)
 	push(t, p, later, 0)
 	p.RecordBlock([]*Held{rebuilt}, at(5, 0x55))
-	d := p.Drain(on(), func(sender common.Address, _ Direction) (uint64, error) {
-		if sender == a {
-			push(t, p, replacement, 0)
-			p.RecordBlock([]*Held{rebuilt}, at(6, 0x66))
-		}
-		return 0, nil
+	d := drain(t, p, on(), func(chains []HeldChain) (map[HeldChain]uint64, error) {
+		push(t, p, replacement, 0)
+		p.RecordBlock([]*Held{rebuilt}, at(6, 0x66))
+		return nonces(0)(chains)
 	})
 	require.Empty(t, d.Usable)
 	require.Equal(t, []common.Hash{rebuilt.Hash}, hashesOf(p.BuiltInto(at(6, 0x66))))
-	require.Equal(t, []common.Hash{replacement.Hash, rebuilt.Hash, later.Hash}, hashesOf(p.Drain(on(), nonces(0)).Usable))
+	require.Equal(t, []common.Hash{replacement.Hash, rebuilt.Hash, later.Hash}, hashesOf(drain(t, p, on(), nonces(0)).Usable))
 }
 
 // TestHeldPoolDrainKeepsNonceOrder: a usable transaction above a nonce not
@@ -299,8 +333,8 @@ func TestHeldPoolDrainKeepsNonceOrder(t *testing.T) {
 	push(t, p, standing, 0)
 	push(t, p, next, 0)
 	p.RecordBlock([]*Held{standing}, at(5, 0x55))
-	require.Empty(t, p.Drain(on(at(5, 0x55)), nonces(0)).Usable)
-	require.Equal(t, []common.Hash{next.Hash}, hashesOf(p.Drain(on(at(5, 0x55)), nonces(1)).Usable))
+	require.Empty(t, drain(t, p, on(at(5, 0x55)), nonces(0)).Usable)
+	require.Equal(t, []common.Hash{next.Hash}, hashesOf(drain(t, p, on(at(5, 0x55)), nonces(1)).Usable))
 }
 
 // TestHeldPoolHandsOutCopies: a drained transaction is the caller's; what it
@@ -308,7 +342,7 @@ func TestHeldPoolDrainKeepsNonceOrder(t *testing.T) {
 func TestHeldPoolHandsOutCopies(t *testing.T) {
 	p := poolOn()
 	push(t, p, held(addr(0xa), 0, Inbound, 1), 0)
-	tx := p.Drain(on(), nonces(0)).Usable[0]
+	tx := drain(t, p, on(), nonces(0)).Usable[0]
 	tx.Attempts, tx.Exclusions, tx.Deferred = 1, 2, 3
 	require.Zero(t, all(p)[0].Attempts)
 	p.KeepCounts([]*Held{tx, held(addr(0xb), 0, Inbound, 2)})
@@ -353,8 +387,8 @@ func TestHeldPoolDropFinalized(t *testing.T) {
 	p.RecordBlock([]*Held{final}, at(5, 0x55))
 	p.RecordBlock([]*Held{above}, at(6, 0x66))
 	p.RecordBlock([]*Held{off}, at(5, 0xee))
-	swept := p.DropFinalized(5, func(sender common.Address, _ Direction) (uint64, bool) {
-		switch sender {
+	swept := dropFinalized(p, 5, func(k HeldChain) (uint64, bool) {
+		switch k.Sender {
 		case passed.Sender:
 			return 1, true
 		case unread.Sender:
@@ -388,7 +422,7 @@ func TestHeldPoolDrainable(t *testing.T) {
 	require.Equal(t, []seqsig.BlockID{at(5, 0x55)}, p.Blocks())
 	p.RecordBlock([]*Held{tx}, at(5, 0xee))
 	expect(true, true, "its block left")
-	require.Equal(t, 1, p.Drain(stands, nonces(1)).Waiting)
+	require.Equal(t, 1, drain(t, p, stands, nonces(1)).Waiting)
 	expect(false, true, "it waits")
 }
 
@@ -432,12 +466,12 @@ func TestHeldPoolLimits(t *testing.T) {
 		p.RecordBlock([]*Held{big}, at(5, 0x55))
 		push(t, p, sized(addr(6), 0, 3, 2*heldSlotSize), 0)
 		require.ErrorIs(t, p.Push(sized(addr(7), 0, 4, 1), 0), ErrHeldPoolFull)
-		p.Drain(on(at(5, 0x55)), func(sender common.Address, _ Direction) (uint64, error) {
-			if sender == small.Sender {
-				return 1, nil
+		drain(t, p, on(at(5, 0x55)), each(func(k HeldChain) (uint64, bool) {
+			if k.Sender == small.Sender {
+				return 1, true
 			}
-			return 0, nil
-		})
+			return 0, true
+		}))
 		push(t, p, sized(addr(7), 0, 4, 1), 0)
 	})
 	t.Run("those waiting for finality", func(t *testing.T) {
@@ -447,9 +481,9 @@ func TestHeldPoolLimits(t *testing.T) {
 		push(t, p, inBlock, 0)
 		p.RecordBlock([]*Held{inBlock}, at(5, 0x55))
 		push(t, p, passed, 0)
-		p.Drain(on(at(5, 0x55)), nonces(1))
+		drain(t, p, on(at(5, 0x55)), nonces(1))
 		require.ErrorIs(t, p.Push(sized(addr(3), 0, 3, 1), 0), ErrHeldPoolFull, "twice the slots are taken")
-		p.DropFinalized(5, func(common.Address, Direction) (uint64, bool) { return 0, true })
+		dropFinalized(p, 5, func(HeldChain) (uint64, bool) { return 0, true })
 		push(t, p, sized(addr(3), 0, 3, 2*heldSlotSize), 0)
 	})
 }
@@ -494,11 +528,11 @@ func TestHeldPoolInvariants(t *testing.T) {
 			return h, ok, nil
 		}, log.New())
 		stands := func(b seqsig.BlockID) bool { return canonical[b.Number] == b.Hash }
-		source := map[chainKey]uint64{}
+		source := map[HeldChain]uint64{}
 		next, number := uint16(1), uint64(0)
 		live := map[common.Hash]bool{}
 		for range 1 + r.IntN(159) {
-			k := chainKey{addr(byte(1 + r.IntN(4))), Direction(r.IntN(2))}
+			k := HeldChain{addr(byte(1 + r.IntN(4))), Direction(r.IntN(2))}
 			switch r.IntN(6) {
 			case 0, 1:
 				p.mu.Lock()
@@ -507,24 +541,24 @@ func TestHeldPoolInvariants(t *testing.T) {
 				if r.IntN(4) == 0 && nonce > source[k] {
 					nonce--
 				}
-				tx := &Held{Hash: common.Hash{byte(next >> 8), byte(next)}, Sender: k.sender, Nonce: nonce, Direction: k.direction}
+				tx := &Held{Hash: common.Hash{byte(next >> 8), byte(next)}, Sender: k.Sender, Nonce: nonce, Direction: k.Direction}
 				tx.MaxFee.SetUint64(1000 + 200*uint64(next))
 				tx.Tip.SetUint64(100 + 20*uint64(next))
 				next++
 				before := all(p)
 				if p.Push(tx, source[k]) == nil {
 					for _, old := range before {
-						if old.chainKey() == k && old.Nonce == nonce {
+						if old.chain() == k && old.Nonce == nonce {
 							delete(live, old.Hash)
 						}
 					}
 					live[tx.Hash] = true
 				}
 			case 2:
-				d := p.Drain(stands, func(s common.Address, d Direction) (uint64, error) { return source[chainKey{s, d}], nil })
-				want := map[chainKey]uint64{}
+				d := drain(t, p, stands, each(func(k HeldChain) (uint64, bool) { return source[k], true }))
+				want := map[HeldChain]uint64{}
 				for _, tx := range d.Usable {
-					k := tx.chainKey()
+					k := tx.chain()
 					n, ok := want[k]
 					if !ok {
 						n = tx.Nonce
@@ -561,20 +595,20 @@ func TestHeldPoolInvariants(t *testing.T) {
 					}
 					break
 				}
-				p.DropFinalized(0, func(s common.Address, d Direction) (uint64, bool) { return source[chainKey{s, d}], true })
+				dropFinalized(p, 0, func(k HeldChain) (uint64, bool) { return source[k], true })
 				for _, tx := range txs {
-					if tx.Nonce < source[tx.chainKey()] {
+					if tx.Nonce < source[tx.chain()] {
 						delete(live, tx.Hash)
 					}
 				}
 			}
 			seen := map[common.Hash]bool{}
-			chains := map[chainKey][]uint64{}
+			chains := map[HeldChain][]uint64{}
 			for _, tx := range all(p) {
 				require.False(t, seen[tx.Hash], "seed %d", seed)
 				require.True(t, p.Holds(tx.Hash), "seed %d", seed)
 				seen[tx.Hash] = true
-				chains[tx.chainKey()] = append(chains[tx.chainKey()], tx.Nonce)
+				chains[tx.chain()] = append(chains[tx.chain()], tx.Nonce)
 			}
 			require.Equal(t, live, seen, "seed %d", seed)
 			for k, nonces := range chains {
@@ -606,9 +640,9 @@ func TestHeldPoolPushesConcurrently(t *testing.T) {
 	errs := make([]error, 8)
 	for i := range errs {
 		wg.Go(func() { errs[i] = p.Push(held(addr(byte(0x10+i)), 0, Outbound, byte(0x10+i)), 0) })
-		wg.Go(func() { p.Drain(on(), nonces(0)) })
+		wg.Go(func() { _, _ = p.Drain(on(), nonces(0)) })
 	}
 	wg.Wait()
 	require.NoError(t, errors.Join(errs...))
-	require.Len(t, p.Drain(on(), nonces(0)).Usable, len(errs))
+	require.Len(t, drain(t, p, on(), nonces(0)).Usable, len(errs))
 }

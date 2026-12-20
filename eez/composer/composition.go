@@ -65,7 +65,7 @@ var errSimulated = errors.New("simulated")
 
 // above reports whether h is above root in root's nonce chain.
 func above(h *Held) func(root *Held) bool {
-	return func(root *Held) bool { return root.chainKey() == h.chainKey() && h.Nonce > root.Nonce }
+	return func(root *Held) bool { return root.chain() == h.chain() && h.Nonce > root.Nonce }
 }
 
 // pop takes up to n of the usable transactions, outbound first: a Sync

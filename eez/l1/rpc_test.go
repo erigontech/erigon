@@ -65,6 +65,7 @@ func serveRPC(t *testing.T, service any) *l1.RPC {
 	t.Helper()
 	logger := log.New()
 	server := rpc.NewServer(50, false, false, true, logger, 100)
+	server.SetBatchLimit(100)
 	require.NoError(t, server.RegisterName("eth", service))
 	t.Cleanup(server.Stop)
 	httpServer := httptest.NewServer(server)
