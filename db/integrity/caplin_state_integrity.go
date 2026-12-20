@@ -18,10 +18,12 @@ package integrity
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
@@ -763,15 +765,22 @@ func CheckPQRegistrations(ctx context.Context, dirs datadir.Dirs, cfg *clparams.
 }
 
 func checkSparseTableRows(ctx context.Context, dirs datadir.Dirs, typ snaptype.Type, cfg *clparams.BeaconChainConfig, checkWord func(*clparams.BeaconChainConfig, string, uint64, []byte) error) error {
-	files, err := caplinSnapshotFiles(dirs.SnapCaplin, typ.Enum(), ".seg")
+	paths, err := caplinSnapshotFiles(dirs.SnapCaplin, typ.Enum(), ".seg")
 	if err != nil {
 		return err
 	}
-	for _, path := range files {
+	files := make([]snaptype.FileInfo, 0, len(paths))
+	for _, path := range paths {
 		info, _, ok := snaptype.ParseFileName(filepath.Dir(path), filepath.Base(path))
 		if !ok {
 			return fmt.Errorf("invalid %s snapshot filename %s", typ.Name(), filepath.Base(path))
 		}
+		files = append(files, info)
+	}
+	slices.SortFunc(files, func(a, b snaptype.FileInfo) int { return cmp.Compare(a.From, b.From) })
+	for i := range files {
+		info := &files[i]
+		path := info.Path
 		d, err := seg.NewDecompressor(path)
 		if err != nil {
 			return err

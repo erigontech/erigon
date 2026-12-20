@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/compress"
 	"github.com/erigontech/erigon/db/datadir"
@@ -552,4 +553,37 @@ func TestDumpPQRegistrationsReadsSuccessorFromFrozenSegmentBeforeTable(t *testin
 		rows[3_072] = pqFullRowOf(t, 2_500, pqListsOf(1))
 	})
 	require.Equal(t, 2, files, "the frozen successor names the last row of the range")
+}
+
+func TestDumpPQRegistrationsRejectsUnreadableSuccessorInFrozenSegment(t *testing.T) {
+	cfg := hezeAtSlot4Config()
+	empty, one := pqListsOf(), pqListsOf(1)
+	rows := map[uint64][]byte{
+		4:     pqFullRowOf(t, base_encoding.PQRegistrationsNoPreviousRow, empty),
+		1_536: pqFullRowOf(t, 4, empty),
+		2_000: pqDiffRowOf(t, 1_536, empty, one),
+		3_072: pqDiffRowOf(t, 2_000, one, one),
+		4_608: pqFullRowOf(t, 3_072, one),
+	}
+	unchecked, dirs := newPQRegistrationsTestSnapshots(t, nil, rows)
+	require.NoError(t, unchecked.DumpCaplinState(context.Background(), 6_000, 3_000, 0, dirs, 1, log.LvlDebug, log.New()))
+	firstRange, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*-000000-000003-*"))
+	require.NoError(t, err)
+	require.NotEmpty(t, firstRange)
+	for _, file := range firstRange {
+		require.NoError(t, dir.RemoveFile(file))
+	}
+	unchecked.Close()
+
+	getter := func(slot uint64) ([]byte, []byte, error) { return nil, rows[slot], nil }
+	types := SnapshotTypes{
+		KeyValueGetters: map[string]KeyValueGetter{kv.PQRegistrations: requirePQRegistrationsRows(cfg, getter)},
+		Compression:     map[string]bool{},
+		Config:          cfg,
+	}
+	snapshots := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: "test"}, dirs, types, log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	require.NoError(t, snapshots.DumpCaplinState(context.Background(), 6_000, 3_000, 0, dirs, 1, log.LvlDebug, log.New()))
+	require.Len(t, pqRegistrationsSegmentFiles(t, dirs), 1, "the frozen successor is a diff at a slot that requires a full row")
 }

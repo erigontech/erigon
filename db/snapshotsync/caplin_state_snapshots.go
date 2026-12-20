@@ -146,14 +146,21 @@ func requirePQRegistrationsRows(cfg *clparams.BeaconChainConfig, getter KeyValue
 		if err != nil {
 			return nil, nil, err
 		}
-		if len(value) == 0 && cfg != nil && PQRegistrationsRowRequired(cfg, slot) {
-			return nil, nil, fmt.Errorf("%w: %w: %s slot %d", errIncompleteStateRange, errMissingPQRegistrationsRow, kv.PQRegistrations, slot)
-		}
-		if err := CheckPQRegistrationsRow(cfg, slot, value); err != nil {
-			return nil, nil, fmt.Errorf("%w: %s: %w", errIncompleteStateRange, kv.PQRegistrations, err)
+		if err := checkStoredPQRegistrationsRow(cfg, slot, value); err != nil {
+			return nil, nil, err
 		}
 		return key, value, nil
 	}
+}
+
+func checkStoredPQRegistrationsRow(cfg *clparams.BeaconChainConfig, slot uint64, row []byte) error {
+	if len(row) == 0 && cfg != nil && PQRegistrationsRowRequired(cfg, slot) {
+		return fmt.Errorf("%w: %w: %s slot %d", errIncompleteStateRange, errMissingPQRegistrationsRow, kv.PQRegistrations, slot)
+	}
+	if err := CheckPQRegistrationsRow(cfg, slot, row); err != nil {
+		return fmt.Errorf("%w: %s: %w", errIncompleteStateRange, kv.PQRegistrations, err)
+	}
+	return nil
 }
 
 func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) SnapshotTypes {
@@ -697,7 +704,7 @@ func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job capli
 	if job.name == kv.PQRegistrations && s.snapshotTypes.Config != nil {
 		view := s.View()
 		defer view.Close()
-		rows := segmentFirstPQRegistrationsRows(view, getter)
+		rows := segmentFirstPQRegistrationsRows(s.snapshotTypes.Config, view, getter)
 		replay := NewPQRegistrationsReplay(s.snapshotTypes.Config)
 		if err := replay.Prime(func(slot uint64) ([]byte, error) {
 			_, row, err := rows(slot)
@@ -711,14 +718,21 @@ func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job capli
 }
 
 // segmentFirstPQRegistrationsRows reads a slot from the visible snapshot segment that covers it, and from the table
-// where no segment does.
-func segmentFirstPQRegistrationsRows(view *CaplinStateView, tableRows KeyValueGetter) KeyValueGetter {
+// where no segment does. Segment rows get the same checks as table rows.
+func segmentFirstPQRegistrationsRows(cfg *clparams.BeaconChainConfig, view *CaplinStateView, tableRows KeyValueGetter) KeyValueGetter {
 	return func(slot uint64) ([]byte, []byte, error) {
-		if segment, ok := view.VisibleSegment(slot, kv.PQRegistrations); ok {
-			row, err := segment.Get(slot)
-			return nil, row, err
+		segment, ok := view.VisibleSegment(slot, kv.PQRegistrations)
+		if !ok {
+			return tableRows(slot)
 		}
-		return tableRows(slot)
+		row, err := segment.Get(slot)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := checkStoredPQRegistrationsRow(cfg, slot, row); err != nil {
+			return nil, nil, err
+		}
+		return nil, row, nil
 	}
 }
 

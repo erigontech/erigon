@@ -1966,3 +1966,23 @@ func TestCheckPQRegistrationsReplaysRowsAcrossFiles(t *testing.T) {
 	err = check(misses, nil)
 	require.ErrorContains(t, err, "diff row at slot 10", "the diff is computed against a base with additions that the chain lacks")
 }
+
+func TestCheckPQRegistrationsReplaysFilesInSlotOrder(t *testing.T) {
+	empty, one := pqListsOf(), pqListsOf(1)
+	dirs := datadir.New(t.TempDir())
+	first := make([][]byte, pqFileEnd)
+	first[4] = pqFullRowOf(t, base_encoding.PQRegistrationsNoPreviousRow, empty)
+	first[clparams.SlotsPerDump] = pqFullRowOf(t, 4, empty)
+	first[2_000] = pqDiffRowOf(t, clparams.SlotsPerDump, empty, one)
+	second := make([][]byte, pqFileEnd)
+	second[2*clparams.SlotsPerDump-pqFileEnd] = pqFullRowOf(t, 2_000, one)
+	second[3*clparams.SlotsPerDump-pqFileEnd] = pqFullRowOf(t, 2*clparams.SlotsPerDump, one)
+	firstInfo := writeRootSeg(t, dirs, kv.PQRegistrations, 0, pqFileEnd, first)
+	writeRootSeg(t, dirs, kv.PQRegistrations, pqFileEnd, 2*pqFileEnd, second)
+	_, rest, ok := strings.Cut(filepath.Base(firstInfo.Path), "-")
+	require.True(t, ok)
+	newerVersion := filepath.Join(filepath.Dir(firstInfo.Path), "v2.0-"+rest)
+	require.NoError(t, os.Rename(firstInfo.Path, newerVersion))
+
+	require.NoError(t, CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config()), "files are replayed by slot, not by file name")
+}
