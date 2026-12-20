@@ -849,6 +849,16 @@ func TestRepairLogsEmpty(t *testing.T) {
 	repairLogs([]ethapi.CallResult{}, common.Hash{})
 }
 
+func TestSimulateV1EmptyBlockStateCallsIsInvalidParams(t *testing.T) {
+	api := &APIImpl{}
+	latest := rpc.LatestBlockNumber
+	_, err := api.SimulateV1(context.Background(), SimulationRequest{}, rpc.BlockNumberOrHash{BlockNumber: &latest})
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	assert.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+	assert.Equal(t, "empty input", err.Error())
+}
+
 // ─── newSimulator tests ──────────────────────────────────────────────────────
 
 func TestNewSimulatorGasPool(t *testing.T) {
