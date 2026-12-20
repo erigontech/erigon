@@ -961,23 +961,21 @@ func TestBranchPrefetchLeafWithoutValue(t *testing.T) {
 }
 
 func TestV3TrieKeysMatchIndependentPaths(t *testing.T) {
-	addr := make([]byte, 64)
 	slot := make([]byte, 128)
 	for _, depth := range []int{0, 1, prefetchFlatDepth - 1, prefetchFlatDepth, 63} {
-		account := slices.Clone(addr)
-		account[depth] = 1
+		other := slices.Clone(slot)
+		other[depth] = 1
 		storage := slices.Clone(slot)
 		storage[64+depth] = 1
-		other := slices.Concat(account, slot[64:])
-		hashes := [][]byte{slot, storage, storage, addr, account, other, slot}
-		for range 2 {
-			var want [][]byte
-			for _, h := range hashes {
-				want = commitmentv3.PathNodeKeys(want, h, prefetchFlatDepth)
-			}
-			slices.SortFunc(want, bytes.Compare)
-			require.Equal(t, slices.CompactFunc(want, bytes.Equal), v3TrieKeys(hashes))
-			slices.SortFunc(hashes, bytes.Compare)
+		hashes := [][]byte{slot, storage, storage, slot[:64], other[:64], other, slot}
+		var want [][]byte
+		for _, h := range hashes {
+			want = commitmentv3.PathNodeKeys(want, h, prefetchFlatDepth)
 		}
+		slices.SortFunc(want, bytes.Compare)
+		want = slices.CompactFunc(want, bytes.Equal)
+		require.Equal(t, want, v3TrieKeys(hashes))
+		slices.SortFunc(hashes, bytes.Compare)
+		require.Equal(t, want, v3TrieKeys(hashes))
 	}
 }
