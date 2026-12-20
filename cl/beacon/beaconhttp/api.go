@@ -196,7 +196,7 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 					return
 				}
 			}
-			// TODO: we should probably figure out some way to stream this in the future :)
+			// Other SSZ responses still use the buffered encoder.
 			encoded, err := sizeMarshaller.EncodeSSZ(nil)
 			if err != nil {
 				WrapEndpointError(err).WriteTo(w)
@@ -226,12 +226,17 @@ func (s *stateSSZ) WriteValidators(v *solid.ValidatorSet) error {
 
 func (s *stateSSZ) prepare(st *state.CachingBeaconState) (ok bool) {
 	defer func() {
-		if recover() != nil {
+		if r := recover(); r != nil {
+			log.Debug("beaconapi failed to prepare SSZ state", "panic", r)
 			ok = false
 		}
 	}()
 	s.Grow(st.EncodingSizeSSZ() - st.Validators().EncodingSizeSSZ())
-	return st.EncodeSSZTo(s) == nil && s.validators != nil
+	if err := st.EncodeSSZTo(s); err != nil {
+		log.Debug("beaconapi failed to prepare SSZ state", "err", err)
+		return false
+	}
+	return s.validators != nil
 }
 
 func (s *stateSSZ) write(w io.Writer) error {

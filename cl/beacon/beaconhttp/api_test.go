@@ -221,6 +221,10 @@ func TestHandleEndpointStateSSZ(t *testing.T) {
 			require.True(t, bytes.Equal(want, w.Body.Bytes()))
 			require.Greater(t, w.writes, 1)
 			require.Equal(t, strconv.Itoa(len(want)), w.Header().Get("Content-Length"))
+			w = &stateResponseWriter{ResponseRecorder: httptest.NewRecorder(), failAt: 1}
+			h(w, req)
+			require.Equal(t, 1, w.writes)
+			require.Empty(t, w.Body.Bytes())
 			w = &stateResponseWriter{ResponseRecorder: httptest.NewRecorder(), failAt: 2}
 			h(w, req)
 			require.Equal(t, 2, w.writes)
