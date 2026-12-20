@@ -298,7 +298,11 @@ func TestTopLevelPrecompileKeepsALargeTxOutput(t *testing.T) {
 }
 
 func TestPrecompilesWriteIntoTheOutputBuffer(t *testing.T) {
-	for _, tc := range []struct{ addr, size byte }{{0x02, 213}, {0x03, 213}, {0x09, 213}, {0x02, 0}, {0x03, 0}} {
+	const large = 256*1024 + 1
+	for _, tc := range []struct {
+		addr byte
+		size uint32
+	}{{0x02, 213}, {0x03, 213}, {0x09, 213}, {0x02, 0}, {0x03, 0}, {0x02, large}, {0x03, large}} {
 		t.Run(fmt.Sprintf("%#x/%d", tc.addr, tc.size), func(t *testing.T) {
 			ts := state.New(state.NewNoopReader())
 			defer ts.Close()
@@ -308,13 +312,13 @@ func TestPrecompilesWriteIntoTheOutputBuffer(t *testing.T) {
 			code := []byte{byte(PUSH1), 1, byte(PUSH1), 3, byte(MSTORE8), byte(PUSH1), 1, byte(PUSH1), 212, byte(MSTORE8)}
 			for range calls {
 				// STATICCALL(gas, addr, 0, size, 256, 64): the output must not overwrite the input
-				code = append(code, byte(PUSH1), 64, byte(PUSH2), 1, 0, byte(PUSH1), tc.size, byte(PUSH1), 0, byte(PUSH1), tc.addr, byte(GAS), byte(STATICCALL), byte(POP))
+				code = append(code, byte(PUSH1), 64, byte(PUSH2), 1, 0, byte(PUSH3), byte(tc.size>>16), byte(tc.size>>8), byte(tc.size), byte(PUSH1), 0, byte(PUSH1), tc.addr, byte(GAS), byte(STATICCALL), byte(POP))
 			}
 			require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
 			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 
 			allocs := testing.AllocsPerRun(3, func() {
-				_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 10_000_000}, uint256.Int{}, false)
+				_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000_000}, uint256.Int{}, false)
 				require.NoError(t, err)
 			})
 			require.Less(t, allocs, float64(calls))
@@ -438,6 +442,7 @@ func TestRunWithoutStateReturnsAFreshOutput(t *testing.T) {
 			second, _, _, err := evm.Run(contract, mdgas.MdGas{Execution: 100_000}, nil, false)
 			require.ErrorIs(t, err, tc.err)
 			require.Equal(t, make([]byte, 32), second)
+			require.Equal(t, byte(1), first[0])
 		})
 	}
 }

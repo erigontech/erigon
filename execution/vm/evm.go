@@ -97,7 +97,11 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 	if identity && len(input) == 0 || !identity && appender == nil {
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
-	buf := evm.outputBuffer(evm.depth+1, uint64(len(input)))
+	var size uint64 // an appender's output size is known only after it runs; the cap is checked then
+	if identity {
+		size = uint64(len(input))
+	}
+	buf := evm.outputBuffer(evm.depth+1, size)
 	if buf == nil {
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
