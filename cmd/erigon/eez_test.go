@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/eez"
 	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/config"
+	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/execution/chain"
@@ -323,7 +324,7 @@ func TestDABudgetFollowsTheComposer(t *testing.T) {
 
 // TestSettlementRefusesNoComposeTime: a composing settlement whose timing
 // leaves a rich Sync ticket under 100 ms refuses to start, naming the flags
-// and the compose time that clears it, before it dials L1; one without
+// and the compose time that clears it, before it reads L1; one without
 // fronts issues no ticket and starts, as one with that compose time does.
 func TestSettlementRefusesNoComposeTime(t *testing.T) {
 	eez.Register()
@@ -331,20 +332,23 @@ func TestSettlementRefusesNoComposeTime(t *testing.T) {
 		ProofTime: 5 * time.Second, SubmissionSlack: 900 * time.Millisecond,
 		Composer: &eez.ComposerConfig{Fronts: eez.Fronts{L1: "http://127.0.0.1:1", L1Front: "127.0.0.1:0"}},
 	}
-	_, _, err := newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, nil, log.New())
+	node, err := l1.DialRPC(t.Context(), cfg.Composer.L1, log.New())
+	require.NoError(t, err)
+	defer node.Close()
+	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, node, nil, nil, nil, log.New())
 	require.ErrorIs(t, err, eez.ErrConfig)
 	require.ErrorIs(t, err, sequencer.ErrTiming)
 	require.ErrorContains(t, err, eez.SubmissionSlackFlag.Name)
 	require.ErrorContains(t, err, eez.ComposeTimeFlag.Name)
 	require.ErrorContains(t, err, "set the compose time to at least 300ms")
 	cfg.Composer.L1Front, cfg.Composer.ComposeListen = "", "127.0.0.1:0"
-	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, nil, log.New())
+	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, node, nil, nil, nil, log.New())
 	require.ErrorIs(t, err, sequencer.ErrTiming, "the composer processes it serves would get no ticket either")
 	cfg.ComposeTime = 300 * time.Millisecond
-	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, nil, log.New())
+	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, node, nil, nil, nil, log.New())
 	require.NotErrorIs(t, err, sequencer.ErrTiming)
 	cfg.ComposeTime, cfg.Composer.ComposeListen = 0, ""
-	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, nil, nil, nil, nil, log.New())
+	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, node, nil, nil, nil, log.New())
 	require.NotErrorIs(t, err, sequencer.ErrTiming)
 }
 

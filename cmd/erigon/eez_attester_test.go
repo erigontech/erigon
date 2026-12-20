@@ -18,7 +18,6 @@ package main
 
 import (
 	"net"
-	"net/http"
 	"testing"
 	"time"
 
@@ -54,12 +53,12 @@ func TestAttesterServer(t *testing.T) {
 	endpoint, err := attester.NewEndpoint(attester.EndpointConfig{Listen: addr, Admission: attester.DefaultAdmission})
 	require.NoError(t, err)
 	server := func(l1ChainID uint64, address common.Address) *attesterServer {
-		node := localNode(func() (l1.Node, http.Handler, error) {
-			server, forward, err := serveEth([]rpc.API{{Namespace: "eth", Service: &chainService{id: l1ChainID}}}, &httpcfg.HttpCfg{}, "http.api", log.New())
-			return l1.DialInProc(t.Context(), server, log.New()), forward, err
-		})
+		server, _, err := serveEth([]rpc.API{{Namespace: "eth", Service: &chainService{id: l1ChainID}}}, &httpcfg.HttpCfg{}, "http.api", log.New())
+		require.NoError(t, err)
+		node := l1.DialInProc(t.Context(), server, log.New())
+		t.Cleanup(node.Close)
 		own := &eez.OwnAttester{Attester: eez.Attester{Address: address, ProofSystem: common.Address{1}}, Key: key, VKey: common.Hash{2}, Endpoint: endpoint}
-		return newAttesterServer(t.Context(), chainConfig, &eez.ComposerConfig{OwnAttester: own}, node, log.New())
+		return newAttesterServer(t.Context(), chainConfig, own, node, log.New())
 	}
 	signer := crypto.PubkeyToAddress(key.PublicKey)
 	require.ErrorContains(t, server(l2.L1ChainID, signer).Start(), addr, "in use")

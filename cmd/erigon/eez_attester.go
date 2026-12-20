@@ -47,44 +47,32 @@ type attesterServer struct {
 	ctx      context.Context
 	stop     context.CancelFunc
 	endpoint *attester.Endpoint
-	// service returns the attester served and the L1 node it reads.
-	service func(ctx context.Context) (*attester.Service, l1.Node, error)
-	node    l1.Node
+	// service returns the attester served.
+	service func(ctx context.Context) (*attester.Service, error)
 	done    chan struct{}
 	logger  log.Logger
 }
 
-// newAttesterServer returns the server of c's own attester, which reads the
-// L1 node of c, l1Node without one.
-func newAttesterServer(ctx context.Context, chainConfig *chain.Config, c *eez.ComposerConfig, l1Node localNode, logger log.Logger) *attesterServer {
-	s := &attesterServer{endpoint: c.OwnAttester.Endpoint, done: make(chan struct{}), logger: logger}
+// newAttesterServer returns the server of the attester a configures, which
+// reads L1 from node.
+func newAttesterServer(ctx context.Context, chainConfig *chain.Config, a *eez.OwnAttester, node l1.Node, logger log.Logger) *attesterServer {
+	s := &attesterServer{endpoint: a.Endpoint, done: make(chan struct{}), logger: logger}
 	s.ctx, s.stop = context.WithCancel(ctx)
-	s.service = func(ctx context.Context) (*attester.Service, l1.Node, error) {
-		node, _, err := l1Node.dial(ctx, c.L1, logger)
-		if err != nil {
-			return nil, nil, err
-		}
-		service, err := newAttester(ctx, chainConfig, c.OwnAttester, node, logger)
-		if err != nil {
-			node.Close()
-			return nil, nil, err
-		}
-		return service, node, nil
+	s.service = func(ctx context.Context) (*attester.Service, error) {
+		return newAttester(ctx, chainConfig, a, node, logger)
 	}
 	return s
 }
 
 func (s *attesterServer) Start() error {
-	service, node, err := s.service(s.ctx)
+	service, err := s.service(s.ctx)
 	if err != nil {
 		return err
 	}
 	ln, err := s.endpoint.Listen(s.ctx)
 	if err != nil {
-		node.Close()
 		return err
 	}
-	s.node = node
 	go func() {
 		defer close(s.done)
 		if err := s.endpoint.Serve(s.ctx, service, ln); err != nil {
@@ -97,6 +85,5 @@ func (s *attesterServer) Start() error {
 func (s *attesterServer) Stop() error {
 	s.stop()
 	<-s.done
-	s.node.Close()
 	return nil
 }
