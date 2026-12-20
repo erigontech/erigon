@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/filters"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
@@ -304,4 +305,74 @@ func TestGetLogsHeadFillOutlivesCancelledRemoteCaller(t *testing.T) {
 		head := api.headLogs.Load()
 		return head != nil && head.hash == hash
 	}, 10*time.Second, 10*time.Millisecond)
+}
+
+func latestToLatest() filters.FilterCriteria {
+	latest := big.NewInt(int64(rpc.LatestBlockNumber))
+	return filters.FilterCriteria{FromBlock: latest, ToBlock: new(big.Int).Set(latest)}
+}
+
+// TestGetLogsLatestFollowsNewHead pins that a latest-to-latest query answered without a read tx
+// moves to the new head once a block is committed.
+func TestGetLogsLatestFollowsNewHead(t *testing.T) {
+	t.Parallel()
+	m := newLogsTestModule(t)
+	c, err := m.GenerateChain(2, func(j int, block *blockgen.BlockGen) {
+		logTopicAt(t, j, common.Hash{byte(0x11 * (j + 1))})(j, block)
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(c.Slice(0, 1)))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+	for range 2 {
+		res, err := api.GetLogs(m.Ctx, latestToLatest())
+		require.NoError(t, err)
+		require.Len(t, res.Logs, 1)
+		require.Equal(t, common.Hash{0x11}, res.Logs[0].Topics[0])
+	}
+	slot, ok := latestToLatestSlot(latestToLatest())
+	require.True(t, ok)
+	cached := api.latestLogs[slot].last.Load()
+	require.NotNil(t, cached, "the query keeps the head logs under the current key")
+	empty, err := newHeadBlockLogs(cached.value.hash, cached.value.num, nil)
+	require.NoError(t, err)
+	api.latestLogs[slot].last.Store(&latestEntry[*headBlockLogs]{key: cached.key, value: empty})
+	res, err := api.GetLogs(m.Ctx, latestToLatest())
+	require.NoError(t, err)
+	require.Empty(t, res.Logs, "a query on the same head is answered from the cached value, without reading the block")
+
+	require.NoError(t, m.InsertChain(c.Slice(1, 2)))
+
+	res, err = api.GetLogs(m.Ctx, latestToLatest())
+	require.NoError(t, err)
+	require.Len(t, res.Logs, 1)
+	require.Equal(t, common.Hash{0x22}, res.Logs[0].Topics[0])
+	require.Equal(t, c.Blocks[1].Hash(), res.Logs[0].BlockHash)
+}
+
+// TestGetLogsLatestAfterReorg pins that a latest-to-latest query answered without a read tx is not
+// served for the block that a reorg replaced at the same height.
+func TestGetLogsLatestAfterReorg(t *testing.T) {
+	t.Parallel()
+	m := newLogsTestModule(t)
+	orig, err := m.GenerateChain(2, logTopicAt(t, -1, common.Hash{0x11}))
+	require.NoError(t, err)
+	fork, err := m.GenerateChain(2, logTopicAt(t, -1, common.Hash{0x22}))
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(orig))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+	for range 2 {
+		res, err := api.GetLogs(m.Ctx, latestToLatest())
+		require.NoError(t, err)
+		require.Len(t, res.Logs, 1)
+		require.Equal(t, common.Hash{0x11}, res.Logs[0].Topics[0])
+	}
+
+	require.NoError(t, m.InsertChain(fork))
+
+	res, err := api.GetLogs(m.Ctx, latestToLatest())
+	require.NoError(t, err)
+	require.Len(t, res.Logs, 1)
+	require.Equal(t, fork.Blocks[1].Hash(), res.Logs[0].BlockHash)
 }

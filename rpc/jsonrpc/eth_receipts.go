@@ -215,55 +215,37 @@ func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (L
 	if err := crit.ValidateTopicPositions(); err != nil {
 		return LogsResult{}, err
 	}
+	if exceedsLogQueryLimit(crit, api.logQueryLimit) {
+		return LogsResult{}, &rpc.CustomError{Message: fmt.Sprintf(errExceedLogQueryLimit, api.logQueryLimit), Code: rpc.ErrCodeInvalidParams}
+	}
+	if crit.BlockHash != nil && (crit.FromBlock != nil || crit.ToBlock != nil) {
+		return LogsResult{}, &rpc.CustomError{Message: errBlockHashWithRange, Code: rpc.ErrCodeInvalidParams}
+	}
 
-	tx, beginErr := api.db.BeginTemporalRo(ctx)
-	if beginErr != nil {
-		return LogsResult{}, beginErr
+	if slot, ok := latestToLatestSlot(crit); ok {
+		head, err := api.latestLogs[slot].get(ctx, api.db, func(ctx context.Context) (*headBlockLogs, error) {
+			return api.readLatestHeadLogs(ctx, crit)
+		})
+		if err != nil {
+			return LogsResult{}, err
+		}
+		if head != nil {
+			return head.filter(crit.Addresses, types.NewLogFilter(crit.Addresses, crit.Topics)), nil
+		}
+	}
+
+	tx, err := api.db.BeginTemporalRo(ctx)
+	if err != nil {
+		return LogsResult{}, err
 	}
 	defer tx.Rollback()
 	// Committed view only: GetReceipt must not wrap this tx in a newer overlay.
 	tx = rpchelper.PinToOverlay(tx, nil)
 
-	if exceedsLogQueryLimit(crit, api.logQueryLimit) {
-		return LogsResult{}, &rpc.CustomError{Message: fmt.Sprintf(errExceedLogQueryLimit, api.logQueryLimit), Code: rpc.ErrCodeInvalidParams}
-	}
-
-	if crit.BlockHash != nil && (crit.FromBlock != nil || crit.ToBlock != nil) {
-		return LogsResult{}, &rpc.CustomError{Message: errBlockHashWithRange, Code: rpc.ErrCodeInvalidParams}
-	}
-
-	begin, end, latestExecuted, err := api.resolveLogsRange(ctx, tx, crit, true)
+	begin, end, latestExecuted, err := api.resolveLogsQuery(ctx, tx, crit)
 	if err != nil {
 		return LogsResult{}, err
 	}
-
-	if end < begin {
-		return LogsResult{}, &rpc.CustomError{Message: errInvalidBlockRange, Code: rpc.ErrCodeInvalidParams}
-	}
-	if end > roaring.MaxUint32 {
-		latest, err := rpchelper.GetLatestBlockNumber(tx)
-		if err != nil {
-			return LogsResult{}, err
-		}
-		if begin > latest {
-			return LogsResult{}, fmt.Errorf("begin (%d) > latest (%d)", begin, latest)
-		}
-		end = latest
-	}
-
-	// Check if the requested blocks have been executed.
-	// This prevents returning empty results when blocks exist but haven't been executed yet.
-	if begin > latestExecuted || end > latestExecuted {
-		return LogsResult{}, fmt.Errorf("requested block range [%d, %d] is beyond latest executed block %d (node is still syncing)", begin, end, latestExecuted)
-	}
-	if begin == 0 && end == 0 && latestExecuted == 0 {
-		return LogsResult{}, fmt.Errorf("node is still initializing")
-	}
-
-	if err := api.BaseAPI.checkLogsAvailable(ctx, tx, begin, end, crit); err != nil {
-		return LogsResult{}, err
-	}
-
 	if begin == latestExecuted && end == latestExecuted {
 		return api.headLogsResult(ctx, tx, begin, crit)
 	}
@@ -272,6 +254,82 @@ func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (L
 		return LogsResult{}, err
 	}
 	return LogsResult{Logs: logs}, nil
+}
+
+// resolveLogsQuery resolves the block range of crit and checks that its logs can be served.
+func (api *APIImpl) resolveLogsQuery(ctx context.Context, tx kv.TemporalTx, crit filters.FilterCriteria) (begin, end, latestExecuted uint64, err error) {
+	begin, end, latestExecuted, err = api.resolveLogsRange(ctx, tx, crit, true)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	if end < begin {
+		return 0, 0, 0, &rpc.CustomError{Message: errInvalidBlockRange, Code: rpc.ErrCodeInvalidParams}
+	}
+	if end > roaring.MaxUint32 {
+		latest, err := rpchelper.GetLatestBlockNumber(tx)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if begin > latest {
+			return 0, 0, 0, fmt.Errorf("begin (%d) > latest (%d)", begin, latest)
+		}
+		end = latest
+	}
+
+	// Check if the requested blocks have been executed.
+	// This prevents returning empty results when blocks exist but haven't been executed yet.
+	if begin > latestExecuted || end > latestExecuted {
+		return 0, 0, 0, fmt.Errorf("requested block range [%d, %d] is beyond latest executed block %d (node is still syncing)", begin, end, latestExecuted)
+	}
+	if begin == 0 && end == 0 && latestExecuted == 0 {
+		return 0, 0, 0, fmt.Errorf("node is still initializing")
+	}
+
+	if err := api.BaseAPI.checkLogsAvailable(ctx, tx, begin, end, crit); err != nil {
+		return 0, 0, 0, err
+	}
+	return begin, end, latestExecuted, nil
+}
+
+// readLatestHeadLogs returns the cached logs of the head block when crit, a latest-to-latest
+// query, resolves to it and passes the checks. It returns nil when the query must take the
+// full path, which also reports any error of the resolution.
+func (api *APIImpl) readLatestHeadLogs(ctx context.Context, crit filters.FilterCriteria) (*headBlockLogs, error) {
+	tx, err := api.db.BeginTemporalRo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	tx = rpchelper.PinToOverlay(tx, nil)
+
+	begin, end, latestExecuted, err := api.resolveLogsQuery(ctx, tx, crit)
+	if err != nil || begin != latestExecuted || end != latestExecuted {
+		return nil, nil //nolint:nilerr
+	}
+	hash, ok, err := api.logReader().CanonicalHash(ctx, tx, begin)
+	if err != nil || !ok {
+		return nil, err
+	}
+	head, err := api.loadHeadLogs(ctx, begin, hash)
+	if err != nil || head == nil || head.tooMany {
+		return nil, err
+	}
+	return head, nil
+}
+
+// latestToLatestSlot reports whether crit asks for the logs of "latest" only, and its slot in
+// APIImpl.latestLogs.
+func latestToLatestSlot(crit filters.FilterCriteria) (slot int, ok bool) {
+	latest := int64(rpc.LatestBlockNumber)
+	if crit.BlockHash != nil || crit.FromBlock == nil || crit.ToBlock == nil ||
+		crit.FromBlock.Int64() != latest || crit.ToBlock.Int64() != latest {
+		return 0, false
+	}
+	if usesLogIndex(crit) {
+		return 1, true
+	}
+	return 0, true
 }
 
 // headLogsResult answers a query on the latest executed block from the cached logs of that block,
