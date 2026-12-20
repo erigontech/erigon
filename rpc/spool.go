@@ -126,13 +126,13 @@ func (a *spooledAnswer) writeTo(w io.Writer) error {
 	return err
 }
 
-// close gives the answer's room back and drops its file.
+// close drops the answer's file and then gives its room back, so the room never counts a file that is still on disk.
 func (a *spooledAnswer) close() {
 	if a.f != nil {
-		a.spool.left.Add(a.size)
 		_ = a.f.Close()
 		if a.named {
 			_ = dir.RemoveFile(a.f.Name())
 		}
+		a.spool.left.Add(a.size)
 	}
 }
