@@ -558,6 +558,19 @@ func TestLocalCheckpointSyncFallsBackToGenesisWhenAbsent(t *testing.T) {
 	assert.Equal(t, wantRoot, haveRoot)
 }
 
+type unreadableFs struct{ afero.Fs }
+
+func (unreadableFs) Open(name string) (afero.File, error) {
+	return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrPermission}
+}
+
+func TestLocalCheckpointSyncReturnsUnreadableFinalizedFileError(t *testing.T) {
+	_, st, _ := tests.GetPhase0Random()
+	got, err := NewLocalCheckpointSyncer(st, unreadableFs{afero.NewMemMapFs()}).GetLatestBeaconState(context.Background())
+	require.ErrorIs(t, err, os.ErrPermission)
+	require.Nil(t, got)
+}
+
 func TestCycleDetectVersion(t *testing.T) {
 	version, ok := cycleDetectVersion("Heze")
 	require.True(t, ok)
