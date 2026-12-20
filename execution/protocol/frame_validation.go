@@ -280,6 +280,15 @@ func (v *frameValidationTracer) beforeFrame() error {
 	if f.Mode == types.FrameProof && v.evm.IsProtocolVerifier(target) {
 		return nil
 	}
+	if ctx.Index == v.deploymentFrame {
+		hash, err := v.evm.TransactionState().GetCodeHash(accounts.InternAddress(ctx.Transaction.SenderAddress))
+		if err != nil {
+			return err
+		}
+		if !hash.IsEmpty() {
+			return errors.New("deployment frame sender already has code")
+		}
+	}
 	v.checkTarget(target, true)
 	if ctx.Index == v.paymentFrame {
 		// APPROVE debits MaxCost. Reservations need the payer's balance before

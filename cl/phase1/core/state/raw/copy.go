@@ -121,6 +121,13 @@ func (b *BeaconState) CopyInto(dst *BeaconState) error {
 			dst.ptcWindow.Set(i, ptc)
 		}
 	}
+
+	dst.validatorPQPositions = nil
+	dst.validatorPQRemoved = false
+	if b.version.IsHezeLineage() {
+		dst.validatorPQRegistrations = b.validatorPQRegistrations.ShallowCopy()
+		dst.builderPQRegistrations = b.builderPQRegistrations.ShallowCopy()
+	}
 	// Now sync internals: copy the cached leaf hashes but mark every leaf
 	// dirty so the destination will recompute them on the next HashSSZ().
 	// This avoids propagating stale cache entries when the source state is

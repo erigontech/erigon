@@ -23,7 +23,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 
-	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/cache"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -47,6 +47,8 @@ type Contract struct {
 
 	// jumpsWithoutAnalysis counts the jumps validJumpdest checked without an analysis.
 	jumpsWithoutAnalysis uint8
+	analysisFrameLocal   bool // the bitmap has no verified code hash
+	isInitCode           bool
 }
 
 // around 64MB cache in the worst case.
@@ -105,25 +107,22 @@ func (c *Contract) analysedJumpdest(dest *uint256.Int) bool {
 
 // jumpdestAnalysis returns the cached JUMPDEST analysis of the code or computes it.
 func (c *Contract) jumpdestAnalysis() bitvec {
-	var codeHash common.Hash
-	isCodeHashZero := c.CodeHash.IsZero()
-	if !isCodeHashZero {
-		codeHash = c.CodeHash.Value()
+	if c.CodeHash.IsZero() {
+		c.analysisFrameLocal = true
+		return codeBitmap(c.Code)
 	}
-
-	if !isCodeHashZero {
-		if analysis, ok := jumpDestCache.Get(codeHash[:]); ok {
-			return analysis
-		}
+	codeHash := c.CodeHash.Value()
+	if analysis, ok := jumpDestCache.Get(codeHash[:]); ok {
+		return analysis
 	}
 
 	analysis := codeBitmap(c.Code)
-
-	if !isCodeHashZero {
-		// content-addressed by codeHash and never unwound, so txNum is irrelevant
+	// CREATE2 hashes the initcode itself. A speculative state read can pair
+	// bytecode with a hash from a different version.
+	c.analysisFrameLocal = !c.isInitCode && crypto.Keccak256Hash(c.Code) != codeHash
+	if !c.analysisFrameLocal {
 		jumpDestCache.Put(codeHash[:], analysis, 0)
 	}
-
 	return analysis
 }
 

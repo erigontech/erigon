@@ -1,4 +1,4 @@
-// Copyright 2024 The Erigon Authors
+// Copyright 2026 The Erigon Authors
 // This file is part of Erigon.
 //
 // Erigon is free software: you can redistribute it and/or modify
@@ -14,37 +14,34 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-package solid_test
+package services
 
 import (
 	"testing"
 
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
 )
 
-func TestGetDepth(t *testing.T) {
-	// Test cases with expected depths
-	testCases := map[uint64]uint8{
-		0:  0,
-		1:  0,
-		2:  1,
-		3:  2,
-		4:  2,
-		5:  3,
-		6:  3,
-		7:  3,
-		8:  3,
-		9:  4,
-		10: 4,
-		16: 4,
-		17: 5,
-		32: 5,
-		33: 6,
+func TestBitset(t *testing.T) {
+	var bits bitset
+	for _, index := range []uint64{0, 63, 64, 130} {
+		require.False(t, bits.contains(index))
+		require.True(t, bits.claim(index))
+		require.True(t, bits.contains(index))
+		require.False(t, bits.claim(index))
 	}
+	require.Len(t, bits, 3)
+}
 
-	for v, expectedDepth := range testCases {
-		actualDepth := solid.GetDepth(v)
-		require.Equal(t, expectedDepth, actualDepth)
-	}
+func TestSeenValidatorsRememberHighIndexStoresOneEntry(t *testing.T) {
+	var seen seenValidators
+	var signature common.Bytes96
+	signature[0] = 1
+
+	seen.remember(2_000_000, signature)
+
+	require.Equal(t, 1, len(seen.signatures))
+	require.True(t, seen.signatureMatches(2_000_000, signature))
 }
