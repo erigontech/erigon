@@ -840,6 +840,28 @@ func TestBlobRepairCrossDeviceError(t *testing.T) {
 	require.False(t, isCrossDevice(&os.LinkError{Op: "rename", Old: "a", New: "b", Err: syscall.ENOENT}))
 }
 
+func TestBlobSnapshotsRepairRemovesInstalledRangeOnceForTwoBackedUpVersions(t *testing.T) {
+	f := newBloblessRepairFixture(t)
+	names := repairFiles(f.from)
+	for _, name := range names[:2] {
+		data, err := os.ReadFile(filepath.Join(f.dirs.Snap, name))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(f.dirs.Snap, olderVersionName(name)), data, 0o644))
+	}
+	before := repairTree(t, f.dirs.Snap)
+	backup := filepath.Join(f.dirs.DataDir, "blob-repair")
+	require.NoError(t, os.MkdirAll(filepath.Join(backup, "blobs"), 0o700))
+	for _, name := range append(names[:2:2], olderVersionName(names[0]), olderVersionName(names[1])) {
+		require.NoError(t, os.Rename(filepath.Join(f.dirs.Snap, name), filepath.Join(backup, name)))
+	}
+	for _, name := range names {
+		writeSegment(t, f.dirs, name)
+	}
+	require.Error(t, f.run(t, f.from, f.to+2*repairSpan, "http://beacon.example"))
+	require.NoDirExists(t, backup)
+	require.Equal(t, before, repairTree(t, f.dirs.Snap))
+}
+
 func TestBlobSnapshotsRepairRecoversTwoSegmentVersions(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

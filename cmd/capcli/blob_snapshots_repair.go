@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -224,18 +225,19 @@ func restoreBlobSegment(dirs datadir.Dirs, backup string) error {
 		if err != nil {
 			return err
 		}
+		var masks []string
 		for i := range segs {
-			seg := &segs[i]
-			segMask := snaptype.BlobSidecars.FileMask(seg.From, seg.To)
-			idx := snaptype.IdxFileMask(seg.From, seg.To, snaptype.CaplinIndexes.BlobSidecarSlot.Name)
-			for _, entry := range installed {
-				for _, mask := range []string{segMask, segMask + ".torrent", idx, idx + ".torrent"} {
-					if match, _ := filepath.Match(mask, entry.Name()); match {
-						if err := dir.RemoveFile(filepath.Join(dirs.Snap, entry.Name())); err != nil {
-							return err
-						}
-						break
-					}
+			segMask := snaptype.BlobSidecars.FileMask(segs[i].From, segs[i].To)
+			idx := snaptype.IdxFileMask(segs[i].From, segs[i].To, snaptype.CaplinIndexes.BlobSidecarSlot.Name)
+			masks = append(masks, segMask, segMask+".torrent", idx, idx+".torrent")
+		}
+		for _, entry := range installed {
+			if slices.ContainsFunc(masks, func(mask string) bool {
+				match, _ := filepath.Match(mask, entry.Name())
+				return match
+			}) {
+				if err := dir.RemoveFile(filepath.Join(dirs.Snap, entry.Name())); err != nil {
+					return err
 				}
 			}
 		}
