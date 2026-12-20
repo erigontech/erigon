@@ -20,6 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -28,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/l1/l1test"
 	"github.com/erigontech/erigon/execution/state"
@@ -182,6 +186,41 @@ func TestRPCNoncesInBatches(t *testing.T) {
 	nonces, err := serveRPC(t, counts{}).Nonces(t.Context(), common.Hash{1}, addrs)
 	require.NoError(t, err)
 	require.Len(t, nonces, len(addrs))
+}
+
+// TestRPCNoncesOfTheBatchesRead: a batch that fails as a whole leaves the
+// nonces of those before it, and an error counting the rest.
+func TestRPCNoncesOfTheBatchesRead(t *testing.T) {
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	server.SetBatchLimit(100)
+	require.NoError(t, server.RegisterName("eth", counts{}))
+	t.Cleanup(server.Stop)
+	var posts atomic.Int32
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if posts.Add(1) > 1 {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		server.ServeHTTP(w, r)
+	}))
+	t.Cleanup(httpServer.Close)
+	r, err := l1.DialRPC(t.Context(), httpServer.URL, log.New())
+	require.NoError(t, err)
+	t.Cleanup(r.Close)
+	addrs := make([]common.Address, 250)
+	for i := range addrs {
+		addrs[i] = common.Address{1, byte(i)}
+	}
+	nonces, err := r.Nonces(t.Context(), common.Hash{1}, addrs)
+	require.ErrorContains(t, err, "150 nonces")
+	require.Len(t, nonces, 100)
+	for _, addr := range addrs[:100] {
+		require.Equal(t, uint64(7), nonces[addr])
+	}
+	require.Equal(t, int32(2), posts.Load())
+	nonces, err = r.Nonces(t.Context(), common.Hash{1}, addrs)
+	require.ErrorContains(t, err, "250 nonces")
+	require.Nil(t, nonces)
 }
 
 func describe(a *accounts.Account) string {

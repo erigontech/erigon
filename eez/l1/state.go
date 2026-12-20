@@ -84,14 +84,17 @@ const maxBatch = 100
 func (r *RPC) Nonces(ctx context.Context, hash common.Hash, addrs []common.Address) (map[common.Address]uint64, error) {
 	nonces := make(map[common.Address]uint64, len(addrs))
 	var unread []error
+	left := len(addrs)
 	for part := range slices.Chunk(addrs, maxBatch) {
 		read, batch := make([]hexutil.Uint64, len(part)), make([]rpc.BatchElem, len(part))
 		for i, addr := range part {
 			batch[i] = rpc.BatchElem{Method: "eth_getTransactionCount", Args: []any{addr, canonicalAt(hash)}, Result: &read[i]}
 		}
 		if err := r.client.BatchCallContext(ctx, batch); err != nil {
-			return nil, mapError(err, fmt.Sprintf("%d nonces at block %x", len(part), hash))
+			unread = append(unread, mapError(err, fmt.Sprintf("%d nonces at block %x", left, hash)))
+			break
 		}
+		left -= len(part)
 		for i, addr := range part {
 			if err := batch[i].Error; err != nil {
 				unread = append(unread, mapError(err, fmt.Sprintf("nonce of %x at block %x", addr, hash)))
