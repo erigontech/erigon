@@ -3150,3 +3150,39 @@ func TestStatusLookupsKeepHeadExecutionHash(t *testing.T) {
 
 	require.Equal(t, hash(head), store.GetEth1Hash(root(head)))
 }
+
+type retainedBlockGraph struct {
+	fork_graph.ForkGraph
+	root  common.Hash
+	block *cltypes.SignedBeaconBlock
+}
+
+func (g retainedBlockGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	if root == g.root {
+		return g.block, true
+	}
+	return g.ForkGraph.GetBlock(root)
+}
+
+func TestInvalidatedHashCoversForwardSyncedBlockAfterEth2RootsEviction(t *testing.T) {
+	store := newPreGloasStore(t)
+	hash := common.Hash{0xb3}
+	block := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.DenebVersion)
+	block.Block.Slot = 70
+	block.Block.Body.ExecutionPayload.BlockHash = hash
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	store.forkGraph = retainedBlockGraph{ForkGraph: store.forkGraph, root: root, block: block}
+	// Forward sync records only the execution hash of a block.
+	store.eth2Roots.Add(root, hash)
+	store.MarkPayloadStatus(common.Hash{0xb2}, hash, execution_client.PayloadStatusInvalidated)
+	for i := range checkpointsPerCache {
+		store.MarkPayloadStatus(common.Hash{0xd0, byte(i), byte(i >> 8)}, common.Hash{0xe0, byte(i), byte(i >> 8)}, execution_client.PayloadStatusNotValidated)
+	}
+	_, mapped := store.eth2Roots.Peek(root)
+	require.False(t, mapped)
+
+	status, seen := store.GetRecentExecutionPayloadStatusByRoot(root)
+	require.True(t, seen)
+	require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
+}

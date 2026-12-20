@@ -1332,6 +1332,8 @@ func (f *ForkChoiceStore) payloadExecutionHashInvalidated(blockRoot common.Hash)
 	if !ok && f.forkGraph != nil {
 		if bid := f.executionPayloadBid(blockRoot); bid != nil {
 			executionBlockHash, ok = bid.BlockHash, true
+		} else if block, retained := f.forkGraph.GetBlock(blockRoot); retained && block != nil && block.Block != nil && block.Block.Body != nil && block.Block.Body.ExecutionPayload != nil {
+			executionBlockHash, ok = block.Block.Body.ExecutionPayload.BlockHash, true
 		}
 	}
 	if !ok && f.eth2Roots != nil {
