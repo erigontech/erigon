@@ -139,6 +139,16 @@ type parallelExecutor struct {
 // drainToClose empties both channels until their producers close them.
 // mustDeliver ignores ctx, so after a non-clean exit the exec loop and the
 // calculator stay blocked on full channels and pe.wait() hangs without it.
+// resultChanCap sizes the result channels to the batch, up to a whole 150M-gas block of transfers, so the
+// exec loop does not stall on a consumer that folds each tx as it is published. An unknown batch end gets the cap.
+func resultChanCap(fromTxNum, maxTxNum uint64) int {
+	const maxCap, blockResults = 16_384, 64
+	if maxTxNum < fromTxNum {
+		return maxCap
+	}
+	return int(min(maxTxNum-fromTxNum+1+blockResults, maxCap))
+}
+
 func drainToClose(applyResults <-chan applyResult, rootResults <-chan commitmentResult) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -313,18 +323,6 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	// Do NOT set pe.applyTx to the stageloop's rwTx — the rwTx is thread-bound
 	// and cannot be shared with the execLoop goroutine, which opens its own roTx.
 
-	// applyResults feeds the apply goroutine; commitResults feeds the commitment
-	// calculator. Both are fed by the fan-out in the execLoop's blockExecutor.
-	// Room for a whole 150M-gas block of transfers, so the exec loop does not stall
-	// on a consumer that folds each tx as it is published.
-	applyResults := make(chan applyResult, 16_384)
-	commitResults := make(chan applyResult, 16_384)
-	// Exec-only (DISCARD_COMMITMENT): nil the commit stream so no commitment work
-	// runs — fan-out and batch-commit trigger no-op on a nil channel, and the
-	// calculator exits immediately and closes rootResults.
-	if pe.cfg.discardCommitment {
-		commitResults = nil
-	}
 	// Only wire the BAL fold-ahead pipeline when BAL-driven commitment is on; a nil
 	// channel leaves the per-block send and calculator select arm inert.
 	var blockRequests chan *blockRequest
@@ -349,13 +347,25 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	// restoreTxNum must run before pe.run() so doms.SetTxNum() completes before any
 	// goroutine reads txNum. With an injected block source (ephemeral replay) the
 	// caller owns range resolution, so the passed-in inputTxNum is used as-is.
-	restoredTxNum := inputTxNum
+	restoredTxNum, maxTxNum := inputTxNum, uint64(0)
 	if pe.blockSrc == nil {
 		var err error
-		restoredTxNum, _, _, _, err = restoreTxNum(ctx, &pe.cfg, rwTx, inputTxNum, maxBlockNum)
+		restoredTxNum, maxTxNum, _, _, err = restoreTxNum(ctx, &pe.cfg, rwTx, inputTxNum, maxBlockNum)
 		if err != nil {
 			return nil, rwTx, err
 		}
+	}
+
+	// applyResults feeds the apply goroutine; commitResults feeds the commitment
+	// calculator. Both are fed by the fan-out in the execLoop's blockExecutor.
+	resultsCap := resultChanCap(restoredTxNum, maxTxNum)
+	applyResults := make(chan applyResult, resultsCap)
+	commitResults := make(chan applyResult, resultsCap)
+	// Exec-only (DISCARD_COMMITMENT): nil the commit stream so no commitment work
+	// runs — fan-out and batch-commit trigger no-op on a nil channel, and the
+	// calculator exits immediately and closes rootResults.
+	if pe.cfg.discardCommitment {
+		commitResults = nil
 	}
 
 	// Set accumulator before pe.run() so execLoop sees it without a race.

@@ -2212,3 +2212,10 @@ func TestDispatchLimitBoundsEveryBlock(t *testing.T) {
 		})
 	}
 }
+
+func TestResultChanCap(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, 66, resultChanCap(100, 101))         // one block: begin and end system txs
+	assert.Equal(t, 16_384, resultChanCap(0, 1_000_000)) // a long batch is capped
+	assert.Equal(t, 16_384, resultChanCap(100, 0))       // nothing to exec: maxTxNum is 0
+}
