@@ -25,12 +25,10 @@ L1_FRONT_ADDR=127.0.0.1:18999
 L2_FRONT_ADDR=127.0.0.1:18998
 # The fee recipient of Erigon's blocks, apart from the sequencer's own.
 BENEFICIARY=0x000000000000000000000000000000000000e712
-PORTS=(--authrpc.port 18551 --private.api.addr 127.0.0.1:19090 --port 30399 --torrent.port 42099
-	--ws.port 18546 --mcp.port 18553 --sentinel.port 17777 --beacon.api.port 15555
-	--caplin.discovery.port 14000 --caplin.discovery.tcpport 14001 --caplin.discovery.quicport 14002)
 mkdir -p "$OUT"
 # shellcheck source=eez/tools/devnet/lib.sh
 . "$HERE/lib.sh"
+read -ra PORTS < <(node_ports 0)
 
 NODE_PID=
 cleanup() {

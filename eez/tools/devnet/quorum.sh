@@ -90,15 +90,9 @@ mkdir -p "$OUT"
 
 # devp2p ports, where the block-building nodes gossip pure-L2 transactions.
 P2P_PORT=30399 COMPOSER_P2P_PORT=30499 COMPOSER2_P2P_PORT=30599
-PORTS=(--authrpc.port 18551 --private.api.addr 127.0.0.1:19090 --port "$P2P_PORT" --torrent.port 42099
-	--ws.port 18546 --mcp.port 18553 --sentinel.port 17777 --beacon.api.port 15555
-	--caplin.discovery.port 14000 --caplin.discovery.tcpport 14001 --caplin.discovery.quicport 14002)
-COMPOSER_PORTS=(--authrpc.port 18651 --private.api.addr 127.0.0.1:19190 --port "$COMPOSER_P2P_PORT" --torrent.port 42199
-	--ws.port 18646 --mcp.port 18653 --sentinel.port 17877 --beacon.api.port 15655
-	--caplin.discovery.port 14100 --caplin.discovery.tcpport 14101 --caplin.discovery.quicport 14102)
-COMPOSER2_PORTS=(--authrpc.port 18751 --private.api.addr 127.0.0.1:19290 --port "$COMPOSER2_P2P_PORT" --torrent.port 42299
-	--ws.port 18746 --mcp.port 18753 --sentinel.port 17977 --beacon.api.port 15755
-	--caplin.discovery.port 14200 --caplin.discovery.tcpport 14201 --caplin.discovery.quicport 14202)
+read -ra PORTS < <(node_ports 0)
+read -ra COMPOSER_PORTS < <(node_ports 100)
+read -ra COMPOSER2_PORTS < <(node_ports 200)
 
 ERIGON_PID=
 ATTESTER_PID=
@@ -184,23 +178,12 @@ log "erigon init: registry $registry from L1 block $deploy_block, rollup $rollup
 # node.
 init() {
 	rm -rf "$2"
-	[ "$ALL_IN_ONE" = 0 ] || "$ERIGON" init --datadir "$2" "$OUT/l1-genesis/genesis.json" > "$OUT/init-l1.log" 2>&1 \
-		|| { tail -20 "$OUT/init-l1.log"; fail "$1 init of the L1"; }
+	[ "$ALL_IN_ONE" = 0 ] || init_l1 "$2"
 	init_chain "$1" "$2"
 }
 # How erigon reaches the L1 and serves the EEZ chain's JSON-RPC.
-l1_side=(--eez.l1.rpc "$L1" --http.port 18545 "--http.api=eth,debug,eez")
-if [ "$ALL_IN_ONE" = 1 ]; then
-	rm -rf "$OUT/l1-genesis"
-	kurtosis files download "$ENCLAVE" el_cl_genesis_data "$OUT/l1-genesis" > /dev/null
-	l1_enode=$(rpc "$L1" admin_nodeInfo '[]' | jq -r '.result.enode')
-	cl_peer=$(curl -sf "$(url cl-1-lighthouse-reth http)/eth/v1/node/identity" | jq -r '.data.p2p_addresses[0]')
-	[ -n "$l1_enode" ] && [ "$l1_enode" != null ] && [ -n "$cl_peer" ] && [ "$cl_peer" != null ] \
-		|| fail "no L1 peers: enode '$l1_enode', beacon '$cl_peer'"
-	l1_side=(--networkid "$l1_chain" --staticpeers "$l1_enode" --sentinel.staticpeers "$cl_peer" --caplin.local-discovery
-		--caplin.custom-config "$OUT/l1-genesis/config.yaml" --caplin.custom-genesis "$OUT/l1-genesis/genesis.ssz"
-		--http.port "${OWN_L1##*:}" --http.api=eth --eez.chain=eez-devnet --eez.http.port 18545 "--eez.http.api=eth,debug,eez" --eez.port 30499)
-fi
+L1_SIDE=(--eez.l1.rpc "$L1" --http.port 18545 "--http.api=eth,debug,eez")
+[ "$ALL_IN_ONE" = 0 ] || join_l1
 init erigon "$DATADIR"
 printf '%s' "${poster_key#0x}" > "$OUT/poster.key"
 chmod 600 "$OUT/poster.key"
@@ -226,7 +209,7 @@ if [ "$COMPOSER_SEQUENCER_SPLIT" = 1 ]; then
 fi
 
 start_erigon() {
-	start_node erigon "$ERIGON_RPC" --datadir "$DATADIR" "${l1_side[@]}" "${PORTS[@]}" \
+	start_node erigon "$ERIGON_RPC" --datadir "$DATADIR" "${L1_SIDE[@]}" "${PORTS[@]}" \
 		--eez.sequencer --eez.proof.time="${proof_ms}ms" --eez.submission.slack="${slack_ms}ms" \
 		--eez.composer --eez.poster.keyfile "$OUT/poster.key" --eez.l1.builder "$BUILDER" \
 		"${attesting[@]}" "${composing[@]}"
