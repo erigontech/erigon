@@ -105,12 +105,7 @@ func respondTXT(records map[string]string) dns.HandlerFunc {
 		}
 		resp := new(dns.Msg).SetReply(req)
 		hdr := dns.RR_Header{Name: name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60}
-		rr := &dns.TXT{Hdr: hdr}
-		for len(txt) > 255 {
-			rr.Txt, txt = append(rr.Txt, txt[:255]), txt[255:]
-		}
-		rr.Txt = append(rr.Txt, txt)
-		resp.Answer = []dns.RR{rr}
+		resp.Answer = []dns.RR{&dns.TXT{Hdr: hdr, Txt: []string{txt}}}
 		_ = w.WriteMsg(resp)
 	}
 }
@@ -154,6 +149,21 @@ func TestResolverTriesNextNameserver(t *testing.T) {
 	}
 }
 
+// The system configuration can have a hostname as a nameserver. If that host does not exist, it says nothing about
+// the name that is looked up.
+func TestResolverUnknownNameserverHost(t *testing.T) {
+	t.Parallel()
+	unknown := &testNameserver{addr: "not..a..hostname:53"}
+
+	_, _, err := testResolver(unknown).LookupTXT(t.Context(), "nodes.example.org")
+	require.ErrorContains(t, err, "not..a..hostname")
+	require.False(t, isNXDomain(err))
+
+	txts, _, err := testResolver(unknown, startNameserver(t, respondOK, nil)).LookupTXT(t.Context(), "nodes.example.org")
+	require.NoError(t, err)
+	require.Equal(t, []string{"record"}, txts)
+}
+
 func TestResolverPassesUnusedTimeToNextNameserver(t *testing.T) {
 	t.Parallel()
 	const deadline = 2 * time.Second
@@ -181,7 +191,6 @@ func TestResolverStopsAtDefinitiveAnswer(t *testing.T) {
 		}
 		_ = w.WriteMsg(resp)
 	}
-	noData := func(w dns.ResponseWriter, req *dns.Msg) { _ = w.WriteMsg(new(dns.Msg).SetReply(req)) }
 	for name, tc := range map[string]struct {
 		udp, tcp dns.HandlerFunc
 		notFound bool
@@ -191,7 +200,7 @@ func TestResolverStopsAtDefinitiveAnswer(t *testing.T) {
 		"answer over tcp":     {udp: respondTruncated, tcp: respondOK},
 		"no such name":        {udp: respondCode(dns.RcodeNameError), notFound: true},
 		"no such name on tcp": {udp: respondTruncated, tcp: respondCode(dns.RcodeNameError), notFound: true},
-		"no txt records":      {udp: noData, notFound: true},
+		"no txt records":      {udp: respondCode(dns.RcodeSuccess), notFound: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -267,13 +276,10 @@ func TestClientSyncTreeWithFailingNameserver(t *testing.T) {
 	t.Parallel()
 	nodes := testNodes(testKeys(3))
 	tree, url := makeTestTree("nodes.example.org", nodes, nil)
-	records := make(map[string]string)
-	for name, txt := range tree.ToTXT("nodes.example.org") {
-		records[dns.Fqdn(name)] = txt
-	}
+	records := tree.ToTXT("nodes.example.org.")
 	resolver := testResolver(startNameserver(t, respondCode(dns.RcodeServerFailure), nil), startNameserver(t, respondTXT(records), nil))
 
 	synced, err := NewClient(Config{Resolver: resolver, Logger: log.New()}).SyncTree(url)
 	require.NoError(t, err)
-	require.ElementsMatch(t, sortByID(nodes), sortByID(synced.Nodes()))
+	require.ElementsMatch(t, nodes, synced.Nodes())
 }

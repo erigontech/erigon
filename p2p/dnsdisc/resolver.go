@@ -39,9 +39,9 @@ func newSystemTTLResolver() *systemTTLResolver {
 }
 
 // LookupTXT queries TXT records for the given domain and returns the records
-// together with the minimum TTL found in the DNS answer section.  The TTL
-// allows callers to honour the authoritative caching lifetime instead of using
-// a hard-coded interval.
+// together with the minimum TTL across the TXT records.  The TTL allows callers
+// to honour the authoritative caching lifetime instead of using a hard-coded
+// interval.
 //
 // Nameservers are tried in order until one gives a definitive answer: either
 // the records, or that there are none.
@@ -56,7 +56,6 @@ func (r *systemTTLResolver) LookupTXT(ctx context.Context, domain string) (txts 
 	return txts, ttl, err
 }
 
-// lookupTXT queries a single nameserver.
 func lookupTXT(ctx context.Context, domain, ns string, timeout time.Duration) ([]string, time.Duration, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -69,7 +68,9 @@ func lookupTXT(ctx context.Context, domain, ns string, timeout time.Duration) ([
 		resp, _, err = (&dns.Client{Net: "tcp", Timeout: timeout}).ExchangeContext(ctx, msg, ns)
 	}
 	if err != nil {
-		return nil, 0, err
+		// err can wrap a "not found" error for the host of the nameserver. The outer error keeps isNXDomain from
+		// reading it as a missing domain.
+		return nil, 0, &net.DNSError{UnwrapErr: err, Err: err.Error(), Name: domain, Server: ns}
 	}
 
 	switch resp.Rcode {
