@@ -1763,29 +1763,31 @@ func setBytes32Masked(z *uint256.Int, w *[32]byte, mask *uint256.Int) {
 // make push instruction function
 func makePush(size uint64, pushByteSize int) executionFunc {
 	return func(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+		// Nothing derived from size is used after a call: run's inlined copy takes
+		// size from the opcode, which would then be stored on every op.
 		code := scope.Contract.Code
-		if end := pc + 1 + size; end <= uint64(len(code)) {
+		end := pc + 1 + size
+		if end <= uint64(len(code)) {
 			if end < 32 {
 				scope.Stack.pushRef().SetBytes(code[pc+1 : end])
-				return pc + size, nil, nil
+				return end - 1, nil, nil
 			}
 			setBytes32Masked(scope.Stack.pushRef(), (*[32]byte)(code[end-32:end]), &pushMasks[size])
-			return pc + size, nil, nil
+			return end - 1, nil, nil
 		}
 		codeLen := len(scope.Contract.Code)
 
 		startMin := min(int(pc+1), codeLen)
 		endMin := min(startMin+pushByteSize, codeLen)
+		// Missing bytes: pushByteSize - len(pushData)
+		missing := pushByteSize - (endMin - startMin)
 
 		integer := scope.Stack.pushRef()
 		integer.SetBytes(scope.Contract.Code[startMin:endMin])
-		// Missing bytes: pushByteSize - len(pushData)
-		if missing := pushByteSize - (endMin - startMin); missing > 0 {
+		if missing > 0 {
 			integer.ILsh(uint(8 * missing))
 		}
-
-		pc += size
-		return pc, nil, nil
+		return end - 1, nil, nil
 	}
 }
 
