@@ -2201,3 +2201,48 @@ func (ii *InvertedIndex) beginForTests() *InvertedIndexRoTx {
 	ii.initFilesRo(iit, iv)
 	return iit
 }
+
+type observedIndexStream struct {
+	*iiChunkStream
+	read []uint64
+}
+
+func (s *observedIndexStream) Next() (uint64, error) {
+	n, err := s.iiChunkStream.Next()
+	s.read = append(s.read, n)
+	return n, err
+}
+
+func TestIndexJoinSkipsUnreachablePrefix(t *testing.T) {
+	db, ii := testDbAndInvertedIndex(t, 16)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	m := iiChunkModel{}
+	iiChunkAdd(t, tx, ii.ValuesTable, m, "a", 1, 3, 40000, 70000, 90000, 110000)
+	iiChunkAdd(t, tx, ii.ValuesTable, m, "b", 2, 4, 40000, 70000, 90001, 110001)
+	iiChunkAdd(t, tx, ii.ValuesTable, m, "c", 40000, 70000)
+	for _, asc := range []order.By{order.Asc, order.Desc} {
+		var first *observedIndexStream
+		open := func(_ kv.InvertedIdx, k []byte, from, to int, dir order.By, limit int) (stream.U64, error) {
+			it, err := newIIChunkStream(tx, ii.ValuesTable, k, from, to, dir, limit)
+			if string(k) == "a" && err == nil {
+				first = &observedIndexStream{iiChunkStream: it}
+				return first, nil
+			}
+			return it, err
+		}
+		q := kv.IndexQuery{Clauses: [][]kv.IndexKey{{{Key: []byte("a")}}, {{Key: []byte("b")}}, {{Key: []byte("c")}}}, FromTs: -1, ToTs: -1, Asc: asc}
+		joined, err := kv.JoinIndexRanges(q, open)
+		require.NoError(t, err)
+		got, err := stream.ToArrayU64(joined)
+		joined.Close()
+		require.NoError(t, err)
+		want := []uint64{40000, 70000}
+		if !asc {
+			slices.Reverse(want)
+		}
+		require.Equal(t, want, got)
+		require.Equal(t, want[0], first.read[0])
+	}
+}
