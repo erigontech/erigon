@@ -92,6 +92,11 @@ func TestLocalComposerBuildsTheSequencersBlock(t *testing.T) {
 	require.Equal(t, []common.Hash{b.Hash()}, h.imported)
 	require.NoError(t, p.Stop())
 	require.Empty(t, lines.String(), "neither a head it does not follow nor its stop is remarked")
+	require.Eventually(t, func() bool {
+		h.remote.mu.Lock()
+		defer h.remote.mu.Unlock()
+		return len(h.remote.sessions.connected()) == 0
+	}, 5*time.Second, time.Millisecond)
 	_, err = h.remote.Build(t.Context(), sequencer.Live, parent.Header(), parent.Time()+2, 2*time.Second)
 	require.ErrorContains(t, err, "no composer is connected")
 }

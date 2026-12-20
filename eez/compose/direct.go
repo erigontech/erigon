@@ -18,11 +18,11 @@ package compose
 
 import (
 	"context"
-	"io"
 
 	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/eez/compose/composepb"
+	"github.com/erigontech/erigon/eez/internal/inproc"
 )
 
 // directClient is the client of a server in the same process.
@@ -44,56 +44,7 @@ func (c directClient) Blocks(ctx context.Context, r *composepb.BlocksRequest, _ 
 }
 
 func (c directClient) Subscribe(ctx context.Context, r *composepb.SubscribeRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[composepb.Frame], error) {
-	ctx, cancel := context.WithCancel(ctx)
-	s := &directStream{ctx: ctx, frames: make(chan *composepb.Frame), ended: make(chan struct{})}
-	go func() {
-		// Ends a Send still waiting for its frame to be received.
-		defer cancel()
-		defer close(s.ended)
-		if s.err = c.server.Subscribe(r, directServerStream{directStream: s}); s.err == nil {
-			s.err = io.EOF
-		}
-	}()
-	return directClientStream{directStream: s}, nil
-}
-
-// directStream is a subscription between the two ends below.
-type directStream struct {
-	ctx    context.Context
-	frames chan *composepb.Frame
-	// ended is closed once the server has ended the subscription with err.
-	ended chan struct{}
-	err   error
-}
-
-type directServerStream struct {
-	*directStream
-	grpc.ServerStream
-}
-
-func (s directServerStream) Context() context.Context { return s.ctx }
-
-func (s directServerStream) Send(f *composepb.Frame) error {
-	select {
-	case s.frames <- f:
-		return nil
-	case <-s.ctx.Done():
-		return s.ctx.Err()
-	}
-}
-
-type directClientStream struct {
-	*directStream
-	grpc.ClientStream
-}
-
-func (s directClientStream) Context() context.Context { return s.ctx }
-
-func (s directClientStream) Recv() (*composepb.Frame, error) {
-	select {
-	case f := <-s.frames:
-		return f, nil
-	case <-s.ended:
-		return nil, s.err
-	}
+	return inproc.Stream(ctx, func(s *inproc.Server[composepb.SubscribeRequest, composepb.Frame]) error {
+		return c.server.Subscribe(r, s)
+	}), nil
 }

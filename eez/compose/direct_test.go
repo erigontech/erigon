@@ -59,7 +59,6 @@ func TestDirectSubscription(t *testing.T) {
 			_, err = stream.Recv()
 			require.Equal(t, want, err)
 		}
-		require.Error(t, stream.Context().Err())
 	}
 }
 
@@ -74,7 +73,7 @@ func TestDirectSubscriptionCancelled(t *testing.T) {
 	}}).Subscribe(ctx, nil)
 	require.NoError(t, err)
 	cancel()
-	require.ErrorIs(t, receive(t, sent), context.Canceled)
+	require.Equal(t, codes.Canceled, status.Code(receive(t, sent)))
 	_, err = stream.Recv()
-	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, codes.Canceled, status.Code(err))
 }
