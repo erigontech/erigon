@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # Shared by diff.sh, quorum.sh and reference-sequencer.sh, which set OUT,
 # ROLLUP0, ENCLAVE, ERIGON, EEZ and ERIGON_RPC; the last two also HERE and
-# USER_RPC.
+# USER_RPC. Some of what it sets is for them alone.
+# shellcheck disable=SC2034
 
 # Hardhat development accounts 2, funded on both chains, and 4, which signs the
 # heads composer processes follow.
