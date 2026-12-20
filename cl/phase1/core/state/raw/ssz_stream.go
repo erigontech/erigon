@@ -124,21 +124,18 @@ func marshalSSZTo(w io.Writer, schema ...any) (written int, err error) {
 	}
 
 	var scratch []byte
+	dst, _ := w.(validatorWriter)
 	for i, obj := range dynamic {
 		before := cw.n
-		if validators, ok := obj.(*solid.ValidatorSet); ok {
-			if dst, ok := w.(validatorWriter); ok {
-				err = dst.WriteValidators(validators)
-				if err == nil {
-					cw.n += validators.EncodingSizeSSZ()
-				}
-			} else {
-				err = validators.EncodeSSZTo(cw)
+		validators, ok := obj.(*solid.ValidatorSet)
+		if ok && dst != nil {
+			if err = dst.WriteValidators(validators); err == nil {
+				cw.n += validators.EncodingSizeSSZ()
 			}
-		} else {
-			if scratch, err = encodeSSZ(obj, scratch[:0]); err == nil {
-				_, err = cw.Write(scratch)
-			}
+		} else if ok {
+			err = validators.EncodeSSZTo(cw)
+		} else if scratch, err = encodeSSZ(obj, scratch[:0]); err == nil {
+			_, err = cw.Write(scratch)
 		}
 		if err != nil {
 			return cw.n, fmt.Errorf("dynamic element %d/%T: %w", i, obj, err)

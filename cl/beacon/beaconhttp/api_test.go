@@ -202,9 +202,6 @@ func TestHandleEndpointStateSSZ(t *testing.T) {
 			if version >= clparams.BellatrixVersion {
 				st.SetLatestExecutionPayloadHeader(cltypes.NewEth1Header(version))
 			}
-			if version >= clparams.GloasVersion {
-				st.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{BlobKzgCommitments: *solid.NewStaticListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48)})
-			}
 			v := solid.NewValidator()
 			v.SetEffectiveBalance(32_000_000_000)
 			require.NoError(t, st.BeaconState.AddValidator(v, 32_000_000_000))

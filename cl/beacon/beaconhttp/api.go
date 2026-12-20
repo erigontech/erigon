@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net/http"
 	"reflect"
@@ -239,18 +238,6 @@ func (s *stateSSZ) prepare(st *state.CachingBeaconState) (ok bool) {
 	return s.validators != nil
 }
 
-func (s *stateSSZ) write(w io.Writer) error {
-	data := s.Bytes()
-	if _, err := w.Write(data[:s.split]); err != nil {
-		return err
-	}
-	if err := s.validators.EncodeSSZTo(w); err != nil {
-		return err
-	}
-	_, err := w.Write(data[s.split:])
-	return err
-}
-
 func writeStateSSZ(w http.ResponseWriter, st *state.CachingBeaconState) bool {
 	var s stateSSZ
 	if !s.prepare(st) {
@@ -258,7 +245,14 @@ func writeStateSSZ(w http.ResponseWriter, st *state.CachingBeaconState) bool {
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(s.Len()+s.validators.EncodingSizeSSZ()))
 	bw := bufio.NewWriterSize(w, 256*1024)
-	err := s.write(bw)
+	data := s.Bytes()
+	_, err := bw.Write(data[:s.split])
+	if err == nil {
+		err = s.validators.EncodeSSZTo(bw)
+	}
+	if err == nil {
+		_, err = bw.Write(data[s.split:])
+	}
 	if err == nil {
 		err = bw.Flush()
 	}
