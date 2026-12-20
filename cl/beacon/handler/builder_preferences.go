@@ -43,7 +43,7 @@ const (
 func (a *ApiHandler) PostEthV1ValidatorBuilderPreferences(w http.ResponseWriter, r *http.Request) {
 	version, err := gloasOrLaterVersionHeader(r)
 	if err != nil {
-		writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
+		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
 	if a.builderClient == nil {
@@ -68,7 +68,7 @@ func (a *ApiHandler) PostEthV1ValidatorBuilderPreferences(w http.ResponseWriter,
 		decoder := json.NewDecoder(reader)
 		token, err := decoder.Token()
 		if err != nil {
-			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
+			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
 		opening, ok := token.(json.Delim)
@@ -77,22 +77,22 @@ func (a *ApiHandler) PostEthV1ValidatorBuilderPreferences(w http.ResponseWriter,
 			if token == nil {
 				message = "builder preferences entries cannot be null"
 			}
-			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New(message)))
+			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New(message)).WriteTo(w)
 			return
 		}
 		indexedEntries = make([]indexedEntry, 0, cltypes.MaxBuilderPreferencesEntries)
 		for i := 0; decoder.More(); i++ {
 			if i >= cltypes.MaxBuilderPreferencesEntries {
-				writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("builder preferences entry count %d exceeds %d", i+1, cltypes.MaxBuilderPreferencesEntries)))
+				beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("builder preferences entry count %d exceeds %d", i+1, cltypes.MaxBuilderPreferencesEntries)).WriteTo(w)
 				return
 			}
 			var rawEntry json.RawMessage
 			if err := decoder.Decode(&rawEntry); err != nil {
-				writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
+				beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 				return
 			}
 			if bytes.Equal(bytes.TrimSpace(rawEntry), []byte("null")) {
-				writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, nullElementError(i)))
+				beaconhttp.NewEndpointError(http.StatusBadRequest, nullElementError(i)).WriteTo(w)
 				return
 			}
 			entry := new(cltypes.BuilderPreferencesEntry)
@@ -103,21 +103,21 @@ func (a *ApiHandler) PostEthV1ValidatorBuilderPreferences(w http.ResponseWriter,
 			indexedEntries = append(indexedEntries, indexedEntry{index: i, entry: entry})
 		}
 		if _, err := decoder.Token(); err != nil {
-			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
+			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
 		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("request body contains trailing data")))
+			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("request body contains trailing data")).WriteTo(w)
 			return
 		}
 	case "application/octet-stream":
 		body, err := io.ReadAll(reader)
 		if err != nil {
-			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
+			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
 		if err := entries.DecodeSSZStrictStructural(body, int(version)); err != nil {
-			writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
+			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
 		indexedEntries = make([]indexedEntry, 0, len(entries))

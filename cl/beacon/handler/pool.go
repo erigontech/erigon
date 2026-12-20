@@ -217,7 +217,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolAttestations(w http.ResponseWriter, r *h
 	itemBytes := attestationJSONBytes + hexBitlistJSONBytes(a.beaconChainCfg.MaxValidatorsPerCommittee)
 	req, err := decodePoolJSONList[solid.Attestation](w, r, maxAttestationsPerSlot(a.beaconChainCfg), itemBytes)
 	if err != nil {
-		writeBatchRequestError(w, err)
+		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
 	}
 
@@ -283,12 +283,12 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 	log.Debug("[Beacon REST] posting attestations")
 	v := r.Header.Get("Eth-Consensus-Version")
 	if v == "" {
-		writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("missing version header")))
+		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("missing version header")).WriteTo(w)
 		return
 	}
 	clVersion, err := clparams.StringToClVersion(v)
 	if err != nil {
-		writeBatchRequestError(w, beaconhttp.NewEndpointError(http.StatusBadRequest, err))
+		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
 
@@ -299,7 +299,7 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 
 	req, err := decodePoolJSONList[solid.SingleAttestation](w, r, maxAttestationsPerSlot(a.beaconChainCfg), singleAttestationJSONBytes)
 	if err != nil {
-		writeBatchRequestError(w, err)
+		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
 	}
 	blockDeadline := time.Now().Add(time.Duration(a.beaconChainCfg.SecondsPerSlot) * time.Second)
@@ -559,37 +559,23 @@ type poolingFailure struct {
 type poolingError struct {
 	Code     int              `json:"code"`
 	Message  string           `json:"message"`
-	Failures []poolingFailure `json:"failures"`
+	Failures []poolingFailure `json:"failures,omitempty"`
 }
 
 // writePoolingFailures reports partial failures as 400 with the failure list.
+// logger is nil on handlers built by struct literal, which the package tests do.
 func (a *ApiHandler) writePoolingFailures(w http.ResponseWriter, failures []poolingFailure) {
-	writePoolingError(w, "some failures", failures)
-}
-
-// writeBatchRequestError reports an error of a whole batch request. The Beacon API requires the failure list in every 400
-// of a batch endpoint, so it is empty when no single item failed.
-func writeBatchRequestError(w http.ResponseWriter, err error) {
-	endpointErr := beaconhttp.WrapEndpointError(err)
-	if endpointErr.Code != http.StatusBadRequest {
-		endpointErr.WriteTo(w)
-		return
-	}
-	writePoolingError(w, endpointErr.Message, []poolingFailure{})
-}
-
-func writePoolingError(w http.ResponseWriter, message string, failures []poolingFailure) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusBadRequest)
-	if err := json.NewEncoder(w).Encode(poolingError{Code: http.StatusBadRequest, Message: message, Failures: failures}); err != nil {
-		log.Debug("[Beacon REST] failed to encode pooling error", "err", err)
+	if err := json.NewEncoder(w).Encode(poolingError{Code: http.StatusBadRequest, Message: "some failures", Failures: failures}); err != nil && a.logger != nil {
+		a.logger.Debug("[Beacon REST] failed to encode pooling error", "err", err)
 	}
 }
 
 func (a *ApiHandler) PostEthV1BeaconPoolBlsToExecutionChanges(w http.ResponseWriter, r *http.Request) {
 	req, err := decodePoolJSONList[cltypes.SignedBLSToExecutionChange](w, r, maxBLSToExecutionChangesPerRequest, blsToExecutionChangeJSONBytes)
 	if err != nil {
-		writeBatchRequestError(w, err)
+		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
 	}
 	failures := []poolingFailure{}
@@ -675,7 +661,7 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter, r *http.Request) {
 	req, err := a.decodeSignedAggregatesAndProofs(w, r)
 	if err != nil {
-		writeBatchRequestError(w, err)
+		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
 	}
 
@@ -747,7 +733,7 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 func (a *ApiHandler) PostEthV1BeaconPoolSyncCommittees(w http.ResponseWriter, r *http.Request) {
 	msgs, err := decodePoolJSONList[cltypes.SyncCommitteeMessage](w, r, a.beaconChainCfg.SyncCommitteeSize, syncCommitteeMessageJSONBytes)
 	if err != nil {
-		writeBatchRequestError(w, err)
+		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
 	}
 	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil && len(msgs) > 0 {
@@ -858,7 +844,7 @@ func (a *ApiHandler) PostEthV1ValidatorContributionsAndProofs(w http.ResponseWri
 	contributionBytes := contributionAndProofJSONBytes + 2*uint64(a.beaconChainCfg.SyncCommitteeAggregationBitsSize())
 	msgs, err := decodePoolJSONList[cltypes.SignedContributionAndProof](w, r, a.beaconChainCfg.SyncCommitteeSize, contributionBytes)
 	if err != nil {
-		writeBatchRequestError(w, err)
+		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
 	}
 	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil && len(msgs) > 0 {

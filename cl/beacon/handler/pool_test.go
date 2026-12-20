@@ -29,7 +29,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -38,8 +37,6 @@ import (
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
-	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
-	builder_mock "github.com/erigontech/erigon/cl/beacon/builder/mock_services"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	sync_mock_services "github.com/erigontech/erigon/cl/beacon/synced_data/mock_services"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -918,7 +915,8 @@ func TestPostPoolBatchItemLimits(t *testing.T) {
 			req.Header.Set("Eth-Consensus-Version", tc.version)
 			resp := httptest.NewRecorder()
 			tc.post(resp, req)
-			require.Contains(t, requireIndexedRequestError(t, resp), fmt.Sprintf("request allows at most %d items", tc.maxItems))
+			require.Equal(t, http.StatusBadRequest, resp.Code)
+			require.Contains(t, resp.Body.String(), fmt.Sprintf("request allows at most %d items", tc.maxItems))
 		})
 	}
 }
@@ -3382,179 +3380,6 @@ func TestPostRejectsNullListElement(t *testing.T) {
 			require.Equal(t, http.StatusBadRequest, recorder.Code)
 			require.Contains(t, recorder.Body.String(), "element at index 0 is null")
 		})
-	}
-}
-
-func requireIndexedRequestError(t *testing.T, recorder *httptest.ResponseRecorder) string {
-	t.Helper()
-	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
-	require.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
-	var response struct {
-		Code     int               `json:"code"`
-		Message  string            `json:"message"`
-		Failures *[]poolingFailure `json:"failures"`
-	}
-	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
-	require.Equal(t, http.StatusBadRequest, response.Code)
-	require.NotEmpty(t, response.Message)
-	require.NotNil(t, response.Failures, "failures is required: %s", recorder.Body.String())
-	require.Empty(t, *response.Failures)
-	return response.Message
-}
-
-func TestBatchPostRequestErrorsAreIndexed(t *testing.T) {
-	const (
-		jsonType = "application/json"
-		sszType  = "application/octet-stream"
-	)
-	electra, gloas := clparams.ElectraVersion.String(), clparams.GloasVersion.String()
-	type request struct{ name, version, contentType, body string }
-	malformed := func(version string) []request {
-		return []request{
-			{"malformed JSON", version, jsonType, "["},
-			{"empty body", version, jsonType, ""},
-			{"null element", version, jsonType, "[null]"},
-			{"trailing data", version, jsonType, "[] []"},
-		}
-	}
-	gloasRequests := append(malformed(gloas),
-		request{"missing version", "", jsonType, "[]"},
-		request{"unknown version", "unknown", jsonType, "[]"},
-		request{"version before gloas", electra, jsonType, "[]"},
-		request{"malformed SSZ", gloas, sszType, "x"},
-	)
-	for _, endpoint := range []struct {
-		path     string
-		requests []request
-	}{
-		{"/eth/v1/beacon/pool/attestations", malformed("")},
-		{"/eth/v2/beacon/pool/attestations", append(malformed(electra),
-			request{"missing version", "", jsonType, "[]"},
-			request{"unknown version", "unknown", jsonType, "[]"},
-			request{"malformed JSON before electra", clparams.DenebVersion.String(), jsonType, "["},
-		)},
-		{"/eth/v1/beacon/pool/sync_committees", malformed("")},
-		{"/eth/v1/beacon/pool/bls_to_execution_changes", malformed("")},
-		{"/eth/v1/validator/contribution_and_proofs", malformed("")},
-		{"/eth/v1/validator/aggregate_and_proofs", malformed("")},
-		{"/eth/v2/validator/aggregate_and_proofs", append(malformed(electra),
-			request{"SSZ without version", "", sszType, "x"},
-			request{"malformed SSZ", electra, sszType, "x"},
-		)},
-		{"/eth/v1/beacon/pool/payload_attestations", gloasRequests},
-		{"/eth/v1/beacon/pool/proposer_preferences", append(malformed(""),
-			request{"empty list", "", jsonType, "[]"},
-			request{"malformed SSZ", "", sszType, "x"},
-		)},
-		{"/eth/v1/validator/proposer_preferences", append(slices.Clip(gloasRequests),
-			request{"empty list", gloas, jsonType, "[]"},
-			request{"not a list", gloas, jsonType, "{}"},
-		)},
-		{"/eth/v1/validator/builder_preferences", append(slices.Clip(gloasRequests),
-			request{"null body", gloas, jsonType, "null"},
-			request{"list closed by a brace", gloas, jsonType, "[}"},
-			request{"not a list", gloas, jsonType, "{}"},
-		)},
-	} {
-		_, _, _, s, _, handler, _, sd, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-		require.NoError(t, sd.OnHeadState(s))
-		handler.builderClient = builder_mock.NewMockBuilderClient(gomock.NewController(t))
-		for _, tc := range endpoint.requests {
-			t.Run(endpoint.path+"/"+tc.name, func(t *testing.T) {
-				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, endpoint.path, strings.NewReader(tc.body))
-				req.Header.Set("Content-Type", tc.contentType)
-				req.Header.Set("Eth-Consensus-Version", tc.version)
-				recorder := httptest.NewRecorder()
-				handler.mux.ServeHTTP(recorder, req)
-				requireIndexedRequestError(t, recorder)
-			})
-		}
-	}
-}
-
-func TestBatchPostUnsupportedMediaTypeIsNotIndexed(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	handler.builderClient = builder_mock.NewMockBuilderClient(gomock.NewController(t))
-	for _, path := range []string{
-		"/eth/v1/beacon/pool/payload_attestations",
-		"/eth/v1/beacon/pool/proposer_preferences",
-		"/eth/v1/validator/proposer_preferences",
-		"/eth/v1/validator/builder_preferences",
-	} {
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader("[]"))
-		req.Header.Set("Content-Type", "text/plain")
-		req.Header.Set("Eth-Consensus-Version", clparams.GloasVersion.String())
-		recorder := httptest.NewRecorder()
-		handler.mux.ServeHTTP(recorder, req)
-		require.Equal(t, http.StatusUnsupportedMediaType, recorder.Code, path)
-		require.NotContains(t, recorder.Body.String(), `"failures"`, path)
-	}
-}
-
-func TestBatchPostSSZItemErrorsAreIndexed(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	messageSize := (&cltypes.PayloadAttestationMessage{Data: &cltypes.PayloadAttestationData{}}).EncodingSizeSSZ()
-	badBool := bytes.Repeat([]byte{0xff}, messageSize)
-	for _, tc := range []struct {
-		name, path, message string
-		body                []byte
-	}{
-		{"payload attestation with an invalid bool", "/eth/v1/beacon/pool/payload_attestations", "at index 0", badBool},
-		{"payload attestation body over the limit", "/eth/v1/beacon/pool/payload_attestations", "", make([]byte, messageSize*int(handler.beaconChainCfg.PtcSize+1)*16)},
-		{"builder preferences with an invalid offset", "/eth/v1/validator/builder_preferences", "", []byte{0xff, 0xff, 0xff, 0xff}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			handler.builderClient = builder_mock.NewMockBuilderClient(gomock.NewController(t))
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.path, bytes.NewReader(tc.body))
-			req.Header.Set("Content-Type", "application/octet-stream")
-			req.Header.Set("Eth-Consensus-Version", clparams.GloasVersion.String())
-			recorder := httptest.NewRecorder()
-			handler.mux.ServeHTTP(recorder, req)
-			require.Contains(t, requireIndexedRequestError(t, recorder), tc.message)
-		})
-	}
-}
-
-func TestBatchPostBodyReadErrorsAreIndexed(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	handler.builderClient = builder_mock.NewMockBuilderClient(gomock.NewController(t))
-	for _, path := range []string{
-		"/eth/v1/beacon/pool/payload_attestations",
-		"/eth/v1/beacon/pool/proposer_preferences",
-		"/eth/v1/validator/proposer_preferences",
-		"/eth/v1/validator/builder_preferences",
-	} {
-		for _, contentType := range []string{"application/json", "application/octet-stream"} {
-			t.Run(path+"/"+contentType, func(t *testing.T) {
-				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, iotest.ErrReader(errors.New("read failed")))
-				req.Header.Set("Content-Type", contentType)
-				req.Header.Set("Eth-Consensus-Version", clparams.GloasVersion.String())
-				recorder := httptest.NewRecorder()
-				handler.mux.ServeHTTP(recorder, req)
-				require.Contains(t, requireIndexedRequestError(t, recorder), "read failed")
-			})
-		}
-	}
-}
-
-func TestWriteBatchRequestErrorOnClosedConnection(t *testing.T) {
-	writes := 0
-	writer := failingResponseWriter{discardResponseWriter: discardResponseWriter{header: http.Header{}}, onWrite: func() { writes++ }}
-	writeBatchRequestError(writer, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("invalid")))
-	require.Equal(t, 1, writes, "a failed write must not be repeated")
-}
-
-func TestWriteBatchRequestErrorKeepsOtherStatuses(t *testing.T) {
-	for _, err := range []error{
-		beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, errors.New("unsupported")),
-		beaconhttp.NewEndpointError(http.StatusInternalServerError, errors.New("internal")),
-		synced_data.ErrNotSynced,
-	} {
-		want, got := httptest.NewRecorder(), httptest.NewRecorder()
-		beaconhttp.WrapEndpointError(err).WriteTo(want)
-		writeBatchRequestError(got, err)
-		require.Equal(t, want.Code, got.Code)
-		require.Equal(t, want.Body.String(), got.Body.String())
 	}
 }
 
