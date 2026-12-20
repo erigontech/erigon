@@ -819,6 +819,14 @@ run:
 						pc++
 						continue run
 					}
+				case KECCAK256:
+					if sLen >= 2 && callContext.Memory.allocatedCopy(stack.peek(), stack.peek(), stack.back(1)) && gasLeft >= params.Keccak256Gas+params.Keccak256WordGas*ToWordSize(stack.back(1).Uint64()) {
+						gasLeft -= params.Keccak256Gas + params.Keccak256WordGas*ToWordSize(stack.back(1).Uint64())
+						offset, size := callContext.Stack.pop1Peek1()
+						keccakWord(size, callContext.Memory.GetPtr(offset.Uint64(), size.Uint64()))
+						pc++
+						continue run
+					}
 				case BLOBHASH:
 					if jt[BLOBHASH].constantGas != 0 && sLen >= 1 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
@@ -1046,6 +1054,7 @@ var isColdOp = [256]bool{
 	CALLDATACOPY:   true,
 	CODECOPY:       true,
 	RETURNDATACOPY: true,
+	KECCAK256:      true,
 	BLOBHASH:       true,
 	CLZ:            true,
 	DUPN:           true,
