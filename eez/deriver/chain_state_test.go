@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/deriver/derivertest"
@@ -137,6 +138,29 @@ func TestCanonicalBlock(t *testing.T) {
 	b, err = chain.CanonicalBlock(ctx, common.Hash{0x01})
 	require.NoError(t, err)
 	require.Nil(t, b, "an unknown block")
+}
+
+// TestInsertKeepsAnImportsExecution: the fork choice of the block imported last
+// finds it executed, though inserted again; that of one imported before another
+// executes it.
+func TestInsertKeepsAnImportsExecution(t *testing.T) {
+	ctx := t.Context()
+	noView := func(kv.TemporalTx, kv.TemporalGetter) error { return nil }
+	sibling := func(coinbase common.Address) *types.Block {
+		return derivertest.NewComposer(t).Compose(nil, derivertest.Block{Coinbase: coinbase, Extra: []byte{}, Txs: [][]byte{}}).Blocks[0]
+	}
+	first, last := sibling(common.HexToAddress("0xa11ce")), sibling(common.HexToAddress("0xb0b"))
+	for _, taken := range []*types.Block{first, last} {
+		m, chain := derivertest.NewL2(t)
+		require.NoError(t, chain.Import(ctx, first, noView))
+		require.NoError(t, chain.Import(ctx, last, noView))
+		require.NoError(t, chain.Insert(ctx, []*types.Block{taken}))
+		require.Equal(t, last.Hash(), m.ExecModule.ForkValidator().ExtendingForkHeadHash())
+		require.NoError(t, chain.ForkChoice(ctx, taken.Hash(), common.Hash{}, common.Hash{}))
+		head, err := chain.Head(ctx)
+		require.NoError(t, err)
+		require.Equal(t, taken.Hash(), head.Hash())
+	}
 }
 
 // TestForkChoiceRefused: a fork choice the execution module refuses is

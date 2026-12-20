@@ -526,6 +526,13 @@ func (c *ExecChain) assemble(ctx context.Context, number uint64, params *builder
 }
 
 func (c *ExecChain) Insert(ctx context.Context, blocks []*types.Block) error {
+	// The module keeps the state of a block it validated for the fork choice,
+	// and inserting drops it.
+	if len(blocks) == 1 && c.exec.IsValidated(blocks[0].Hash()) {
+		if h, err := c.HeaderByHash(ctx, blocks[0].Hash()); err != nil || h != nil {
+			return err
+		}
+	}
 	status, err := retryBusy(ctx, func() (execmodule.ExecutionStatus, bool, error) {
 		s, err := c.exec.InsertBlocks(ctx, blocks)
 		return s, s == execmodule.ExecutionStatusBusy, err
