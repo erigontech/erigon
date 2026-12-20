@@ -408,8 +408,8 @@ func text(fset *token.FileSet, n any) string {
 	return b.String()
 }
 
-func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
-	var names, codes []string
+// fastCases returns the cases of a fast-path switch: the op names of each case and its code.
+func fastCases(srcs map[string][]byte, ops []fastOp) (names, codes []string) {
 	for i := range ops {
 		o := &ops[i]
 		var cond []string
@@ -452,6 +452,11 @@ func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 		}
 		names, codes = append(names, o.name), append(codes, code)
 	}
+	return names, codes
+}
+
+func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
+	names, codes := fastCases(srcs, ops)
 	var b strings.Builder
 	b.WriteString("switch op {\n")
 	for i := range names {
@@ -461,10 +466,20 @@ func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 	return b.String()
 }
 
-// coldSwitch is fastSwitch behind a lookup in isColdOp, so a generic op skips
-// its compare tree with one branch.
+// coldSwitch switches on the op's case number in coldOpCase, zero for an op it
+// does not run. The numbers are dense, so Go compiles it to a jump table: a cold
+// op pays one indirect jump instead of a second compare tree, and a generic op
+// one range check. Hot ops never reach it, so their compare tree, where a jump
+// table was slower, stays as it is.
 func coldSwitch(srcs map[string][]byte, ops []fastOp) string {
-	return "if isColdOp[op] {\n" + fastSwitch(srcs, ops) + "}\n"
+	_, codes := fastCases(srcs, ops)
+	var b strings.Builder
+	b.WriteString("switch coldOpCase[op] {\n")
+	for i, code := range codes {
+		fmt.Fprintf(&b, "case %d:\n%s", i+1, code)
+	}
+	b.WriteString("}\n")
+	return b.String()
 }
 
 // fastPathMaskDecl declares fastPathMask, which holds the ops of ops and STOP.
@@ -479,12 +494,18 @@ func fastPathMaskDecl(ops []fastOp) string {
 		"var fastPathMask = tracing.NewOpcodeMask(" + strings.Join(names, ", ") + ")\n"
 }
 
-// coldTable declares isColdOp, which is true for the ops of coldSwitch.
-func coldTable(ops []fastOp) string {
+// coldTable declares coldOpCase, each cold op's case number in coldSwitch.
+func coldTable(srcs map[string][]byte, ops []fastOp) string {
+	names, _ := fastCases(srcs, ops)
+	if len(names) > 255 {
+		log.Fatal("coldOpCase: more than 255 cold cases")
+	}
 	var b strings.Builder
-	b.WriteString("\n// isColdOp marks the ops of run's second fast-path switch.\nvar isColdOp = [256]bool{\n")
-	for i := range ops {
-		b.WriteString(ops[i].name + ": true,\n")
+	b.WriteString("\n// coldOpCase is each op's case number in run's second fast-path switch, zero for\n// an op that switch does not run.\nvar coldOpCase = [256]uint8{\n")
+	for i, n := range names {
+		for _, name := range strings.Split(n, ", ") {
+			fmt.Fprintf(&b, "%s: %d,\n", name, i+1)
+		}
 	}
 	b.WriteString("}\n")
 	return b.String()
@@ -694,7 +715,7 @@ func main() {
 		name string
 		data []byte
 	}{
-		{"vm_run_gen.go", fastLoop(read("interpreter.go"), switches, coldTable(coldOps()), false)},
+		{"vm_run_gen.go", fastLoop(read("interpreter.go"), switches, coldTable(srcs, coldOps()), false)},
 		{"vm_run_hooked_gen.go", fastLoop(read("interpreter.go"), switches, fastPathMaskDecl(ops), true)},
 		{"fast_path_gen_test.go", testTable(ops)},
 	}
