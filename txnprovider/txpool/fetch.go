@@ -1519,7 +1519,7 @@ func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
 				change.sender = addr.Value()
 				change.txn.Txn.SetSender(addr)
 			} else if err := f.threadSafeParseStateChangeTxn(func(parseContext *TxnParseContext) error {
-				return parseContext.recoverSender(change.txn.Txn, change.sender[:])
+				return parseContext.recoverSender(change.txn.Txn, change.txn.IDHash, change.sender[:])
 			}); err != nil {
 				f.logger.Debug("[txpool.fetch] stream.Recv", "dir", change.direction, "txnType", change.txn.Txn.Type(), "hash", common.Hash(change.txn.IDHash), "err", err)
 				continue

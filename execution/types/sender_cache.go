@@ -119,6 +119,12 @@ func (c *SenderCache) Recover(signer *Signer, txn Transaction) (accounts.Address
 	return signer.senderWithCache(secp256k1.DefaultContext, txn, c, true)
 }
 
+// RecoverHashed is Recover for a txn whose hash the caller computed from its encoding.
+func (c *SenderCache) RecoverHashed(signer *Signer, txn Transaction, hash common.Hash) (accounts.Address, error) {
+	txn.setCachedHash(&hash)
+	return c.Recover(signer, txn)
+}
+
 func (c *SenderCache) recoverPlain(context *secp256k1.Context, txn Transaction, chainID, r, s, v *uint256.Int, homestead, fill bool) (accounts.Address, error) {
 	if c == nil {
 		return recoverPlain(context, txn.SigningHash(chainID), r, s, v, homestead)

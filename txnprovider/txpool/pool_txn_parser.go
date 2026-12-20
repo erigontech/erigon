@@ -95,12 +95,12 @@ func (ctx *TxnParseContext) RejectPrefix(f func(common.Hash)) { ctx.rejectPrefix
 // Set the with sender flag
 func (ctx *TxnParseContext) WithSender(v bool) { ctx.withSender = v }
 
-func (ctx *TxnParseContext) recoverSender(txn types.Transaction, sender []byte) error {
+func (ctx *TxnParseContext) recoverSender(txn types.Transaction, hash common.Hash, sender []byte) error {
 	signer := ctx.signer
 	if ctx.allowPreEip2s && txn.Type() == types.LegacyTxType {
 		signer = ctx.malleableSigner
 	}
-	addr, err := ctx.senderCache.Recover(signer, txn)
+	addr, err := ctx.senderCache.RecoverHashed(signer, txn, hash)
 	if err != nil {
 		return fmt.Errorf("%w: %w: recovering sender from signature: %w", ErrRejected, ErrParseTxn, err)
 	}
@@ -515,7 +515,7 @@ func (ctx *TxnParseContext) parseTransaction(
 
 	// Step 8: Recover sender if needed.
 	if ctx.withSender {
-		return p, ctx.recoverSender(slot.Txn, sender)
+		return p, ctx.recoverSender(slot.Txn, slot.IDHash, sender)
 	}
 
 	return p, nil
