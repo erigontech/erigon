@@ -171,7 +171,7 @@ var (
 
 	ComposerFlag = cli.BoolFlag{
 		Name:  "eez.composer",
-		Usage: "Settle the sequencer's blocks on L1 with anchor-only batches; with --eez.composer.sequencer, build a remote sequencer's blocks instead",
+		Usage: "Settle the sequencer's blocks on L1, with the cross-chain transactions its composers take; with --eez.composer.sequencer, build a remote sequencer's blocks instead",
 	}
 	PosterKeyFileFlag = cli.StringFlag{
 		Name:  "eez.poster.keyfile",
@@ -207,7 +207,7 @@ var (
 	}
 	AttesterListenFlag = cli.StringFlag{
 		Name:  "eez.attester.listen",
-		Usage: "host:port where the attester in this node also serves other composers; beyond loopback it requires the --eez.attester.tls flags",
+		Usage: "host:port where the attester in this node also serves other composers, on a second service with sessions of its own beside the node's; beyond loopback it requires the --eez.attester.tls flags",
 	}
 	AttesterTLSCACertFlag = cli.StringFlag{
 		Name:  "eez.attester.tls.cacert",

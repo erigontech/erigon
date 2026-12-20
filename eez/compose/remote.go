@@ -61,10 +61,10 @@ type RemoteConfig struct {
 // Remote is the sequencer's composers: the composer processes subscribed to
 // it, up to MaxComposers, each in a session of its own, asked for blocks with
 // tickets and told what became of their rich Sync blocks. Server hands it
-// every subscription and acknowledgement.
+// every subscription and answer.
 type Remote struct {
-	// instance is chosen at random when the process starts; answers and
-	// acknowledgements naming another are refused.
+	// instance is chosen at random when the process starts; an answer naming
+	// another is refused.
 	instance Instance
 	cfg      RemoteConfig
 	logger   log.Logger

@@ -468,7 +468,8 @@ func newComposers(ctx context.Context, chainConfig *chain.Config, cfg *eez.Seque
 		// A composer that never answers costs every block that long.
 		return nil, nil, fmt.Errorf("%w: --%s %s must be below the L2 block time, %s", eez.ErrConfig, eez.ComposeTicketTimeoutFlag.Name, c.TicketTimeout, timing.L2)
 	}
-	if err := timing.CheckTicketTimeout(c.TicketTimeout); err != nil {
+	// The node's own composer answers a block ticket without a round trip.
+	if err := timing.CheckTicketTimeout(c.TicketTimeout); err != nil && c.ComposeListen != "" {
 		logger.Warn("[eez] the ticket timeout can leave a rich Sync ticket no time", "event", "eez.sequencer.timing.ticket_timeout_over_compose_time",
 			"flags", "--"+eez.ComposeTicketTimeoutFlag.Name+", --"+eez.ComposeTimeFlag.Name, "err", err)
 	}

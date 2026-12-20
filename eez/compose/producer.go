@@ -47,7 +47,7 @@ type RichComposer interface {
 	// Ticket answers t, a rich Sync ticket, within its time left.
 	Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer
 	// Outcome and Dispose charge held transactions as the sequencer's frames
-	// say. They may run while a ticket is answered.
+	// say, never while a ticket is answered.
 	Outcome(o *composepb.Outcome)
 	Dispose(d *composepb.Dispose)
 	// AwaitsL1Parent reports whether a rich Sync ticket on p should wait for
