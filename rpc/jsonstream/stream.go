@@ -50,6 +50,8 @@ type Stream struct {
 	// out is the stream's own writer, kept because jsoniter does not expose it.
 	// Nil means the caller reads the response back out of Buffer instead.
 	out io.Writer
+	// sink is set by GetSink: out never fails, so a latched encoding error does not stop flushes.
+	sink bool
 }
 
 // newStream creates a new Stream writing to out. Building the
@@ -75,6 +77,7 @@ func (s *Stream) Reset(out io.Writer) {
 	// jsoniter latches the error on the stream, so a reused one would fail every
 	// later Flush without draining.
 	s.stream.Error = nil
+	s.sink = false
 	s.stack = s.stack[:0]
 	s.separatorPending = false
 }
@@ -98,7 +101,7 @@ func (s *Stream) RawFields(fields []byte) {
 	s.beforeValue()
 	s.stream.SetBuffer(append(s.stream.Buffer(), fields...))
 	s.separatorPending = true
-	flushIfFull(s.stream)
+	flushIfFull(s)
 }
 
 func (s *Stream) WriteHex(b []byte) {
@@ -184,7 +187,8 @@ func (s *Stream) WriteQuotedText(v encoding.TextAppender) {
 	start := len(s.stream.Buffer())
 	buf, err := v.AppendText(append(s.stream.Buffer(), '"'))
 	if err != nil {
-		// An empty string keeps the JSON well-formed; the latched error stops it reaching the client.
+		// An empty string keeps the JSON well-formed; a stream with a writer that can fail stops at the
+		// latched error, one without a writer or a sink still sends it.
 		buf = append(s.stream.Buffer(), '"')
 		if s.stream.Error == nil {
 			s.stream.Error = err
@@ -225,13 +229,13 @@ func (s *Stream) commit(buf []byte, start int) {
 // empty-buffer check only skips a pointless zero-length Write; content is large
 // by the time we get here, so it is written either way.
 func (s *Stream) writeThrough(content []byte) {
-	if len(s.stream.Buffer()) > 0 && s.stream.Flush() != nil {
+	if len(s.stream.Buffer()) > 0 && s.Flush() != nil {
 		// Same as flushIfFull: jsoniter latches the error, so these bytes can never
 		// reach the client and holding them only pins memory.
 		s.stream.SetBuffer(s.stream.Buffer()[:0])
 		return
 	}
-	if s.stream.Error != nil {
+	if s.stream.Error != nil && !s.sink {
 		return
 	}
 	if _, err := s.out.Write(content); err != nil {
@@ -363,8 +367,13 @@ func (s *Stream) RewindField(mark, depth int) bool {
 	return true
 }
 
-// Flush flushes the underlying stream
+// Flush flushes the underlying stream. A sink takes the buffer even after an encoding error latched.
 func (s *Stream) Flush() error {
+	if s.sink && s.stream.Error != nil {
+		_, _ = s.out.Write(s.stream.Buffer())
+		s.stream.SetBuffer(s.stream.Buffer()[:0])
+		return nil
+	}
 	return s.stream.Flush()
 }
 
@@ -501,5 +510,5 @@ func (s *Stream) consumeField() {
 func (s *Stream) afterValue() {
 	s.consumeField()
 	s.separatorPending = len(s.stack) > 0
-	flushIfFull(s.stream)
+	flushIfFull(s)
 }

@@ -1412,3 +1412,40 @@ func TestMarshalToStreamsWhatMarshalBuffers(t *testing.T) {
 	require.Equal(t, string(want), got.String())
 	require.Less(t, out.largest, 2*FlushThreshold)
 }
+
+// A sink gets the bytes a stream without a writer holds, also those written after an encoding error
+// latched, and its flushes do not fail; the error stays in Err. Reset ends it.
+func TestGetSinkKeepsLatchedBytes(t *testing.T) {
+	write := func(s *Stream) {
+		s.WriteArrayStart()
+		s.WriteString("x")
+		s.WriteFloat64(math.NaN())
+		s.WriteString("y")
+		s.WriteRawBytes(bytes.Repeat([]byte{'1'}, FlushThreshold)) // drains "y" first, then writes through
+		for range 3 {
+			s.WriteString(strings.Repeat("z", FlushThreshold/2)) // flushes when full
+		}
+		require.NoError(t, s.Flush())
+		s.WriteArrayEnd()
+	}
+	mem := Get(nil)
+	defer Put(mem)
+	write(mem)
+
+	var out bytes.Buffer
+	sink := GetSink(&out)
+	defer Put(sink)
+	write(sink)
+	require.NoError(t, sink.Flush())
+	require.Equal(t, string(mem.Buffer()), out.String())
+	require.Error(t, sink.Err())
+
+	sink.Reset(io.Discard)
+	sink.WriteFloat64(math.NaN())
+	require.Error(t, sink.Flush(), "Reset left the stream a sink")
+
+	none := GetSink(nil)
+	defer Put(none)
+	none.WriteFloat64(math.NaN())
+	require.NoError(t, none.Flush())
+}

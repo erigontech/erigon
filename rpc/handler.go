@@ -71,7 +71,8 @@ type handler struct {
 	conn           jsonWriter                     // where responses will be sent
 	baseLogger     log.Logger                     // without the connection context, read it through log()
 	allowSubscribe bool
-	inlineCalls    bool // the caller waits for every answer, as a single HTTP request does
+	inlineCalls    bool         // the caller waits for every answer, as a single HTTP request does
+	spool          *answerSpool // where answers that outgrow the stream's buffer wait; nil keeps them in memory
 
 	allowList AllowList // a list of explicitly allowed methods, if empty -- everything is allowed
 
@@ -95,6 +96,7 @@ type handler struct {
 type callProc struct {
 	ctx       context.Context
 	notifiers []*RemoteNotifier
+	spooled   spooledAnswer // a WS or IPC answer that outgrows the stream's buffer, in the call's own allocation
 }
 
 func HandleError(err error, stream *jsonstream.Stream) {
@@ -300,16 +302,34 @@ func (h *handler) sendBatchAnswers(ctx context.Context, answers [][]byte) {
 
 // answerBuffered serves a call for a transport that has no stream to write
 // through: the whole response is built in a pooled stream and sent in one piece.
+// With h.spool, a response that outgrows the stream's buffer is built there instead.
 // It owns the stream, so the pool gets it back on any exit.
 func (h *handler) answerBuffered(cp *callProc, msg *jsonrpcMessage) {
-	stream := jsonstream.Get(nil)
+	var out io.Writer
+	spooled := &cp.spooled
+	if h.spool != nil {
+		spooled.spool = h.spool
+		defer spooled.close()
+		out = spooled
+	}
+	stream := jsonstream.GetSink(out)
 	defer jsonstream.Put(stream)
 
 	h.answerInto(cp, msg, stream)
 	if msg.isNotification() {
 		return
 	}
-	if err := h.conn.WriteJSON(cp.ctx, rawResponse(stream.Buffer())); err != nil {
+	var answer any = rawResponse(stream.Buffer())
+	if spooled.used() {
+		_ = stream.Flush() // a sink's flush cannot fail, even after an encoding error latched
+		// Without a file the whole answer is in memory and leaves as it does without the spool.
+		answer = rawResponse(spooled.mem)
+		if spooled.f != nil {
+			buf := stream.Buffer()
+			spooled.buf, answer = buf[:cap(buf)], spooled
+		}
+	}
+	if err := h.conn.WriteJSON(cp.ctx, answer); err != nil {
 		h.log().Debug("Failed to write RPC response", "err", err)
 	}
 }

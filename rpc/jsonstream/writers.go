@@ -64,7 +64,7 @@ func HexUint64Field(s *Stream, name string, v uint64) {
 	buf = hexutil.AppendUint64(append(buf, '"'), v)
 	s.commit(append(buf, '"'), start)
 	s.separatorPending = true
-	flushIfFull(s.stream)
+	flushIfFull(s)
 }
 
 // HexField writes a field name and the 0x-prefixed hex of b in one step, as HexUint64Field does.
@@ -76,7 +76,7 @@ func HexField(s *Stream, name string, b []byte) {
 	buf = hexutil.AppendQuoted(slices.Grow(buf, hexutil.QuotedLen(len(b))), b)
 	s.commit(buf, start)
 	s.separatorPending = true
-	flushIfFull(s.stream)
+	flushIfFull(s)
 }
 
 // HexUint256Field writes a field name and v as a 0x-prefixed hex quantity in one step, or null
@@ -94,7 +94,7 @@ func HexUint256Field(s *Stream, name string, v *uint256.Int) {
 	}
 	s.commit(buf, start)
 	s.separatorPending = true
-	flushIfFull(s.stream)
+	flushIfFull(s)
 }
 
 // HexKey writes the 0x-prefixed hex of b as a field name, for an object keyed by hashes or
