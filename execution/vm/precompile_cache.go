@@ -21,15 +21,12 @@ import (
 	"encoding/binary"
 	"hash/maphash"
 	"sync/atomic"
-	"unsafe"
 
-	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
 	libkzg "github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/dbg"
-	"github.com/erigontech/erigon/execution/cache"
 )
 
 const (
@@ -43,17 +40,46 @@ var (
 
 	precompileSeed, precompileCheckSeed = maphash.MakeSeed(), maphash.MakeSeed()
 	precompileMissed                    = new([4096]atomic.Uint64) // the key of the last cheap miss per slot
-	precompileResults                   = cache.NewByteLRU(8*datasize.MB, func(_ uint64, r precompileResult) int64 {
-		return int64(unsafe.Sizeof(r)) + int64(len(r.output)) + cache.ByteLRUEntryOverheadBytes
-	})
+	// Direct-mapped tables: a new result replaces the one in its slot. Splitting by output size keeps
+	// full tables near 8 MB.
+	precompileSmall = make(precompileTable, 1<<15)
+	precompileLarge = make(precompileTable, 1<<10)
 )
+
+const maxSmallPrecompileOutput = 128
 
 // precompileResult identifies its input by a second hash with an independent per-process seed: the
 // 128 bits of key and check cannot be targeted from outside, and the input is not kept, so entries stay small.
+// A result is never changed after it is stored, so a reader sees one whole entry.
 type precompileResult struct {
-	domain [21]byte
-	check  uint64
-	output []byte
+	key, check uint64
+	domain     [21]byte
+	output     []byte
+}
+
+type precompileTable []atomic.Pointer[precompileResult]
+
+func (t precompileTable) get(key, check uint64, domain *[21]byte) ([]byte, bool) {
+	r := t[key&uint64(len(t)-1)].Load()
+	if r == nil || r.key != key || r.check != check || r.domain != *domain {
+		return nil, false
+	}
+	return r.output, true
+}
+
+func lookupPrecompileResult(key, check uint64, domain *[21]byte) ([]byte, bool) {
+	if output, ok := precompileSmall.get(key, check, domain); ok {
+		return output, true
+	}
+	return precompileLarge.get(key, check, domain)
+}
+
+func storePrecompileResult(r *precompileResult) {
+	t := precompileSmall
+	if len(r.output) > maxSmallPrecompileOutput {
+		t = precompileLarge
+	}
+	t[r.key&uint64(len(t)-1)].Store(r)
 }
 
 type cachedPrecompile struct {
@@ -108,15 +134,15 @@ func (c *cachedPrecompile) runCached(dst, input []byte, appendOutput bool) ([]by
 		return c.run(dst, input, appendOutput)
 	}
 	key, check := maphash.Bytes(precompileSeed, in)^c.domainHash, maphash.Bytes(precompileCheckSeed, in)
-	if r, ok := precompileResults.Get(key); ok && r.domain == c.domain && r.check == check {
-		return append(dst, r.output...), nil
+	if output, ok := lookupPrecompileResult(key, check, &c.domain); ok {
+		return append(dst, output...), nil
 	}
 	out, err := c.run(dst, input, appendOutput)
 	if err != nil {
 		return out, err
 	}
 	if output := out[len(dst):]; len(output) <= 1024 && admit(key, gas) {
-		precompileResults.Add(key, precompileResult{domain: c.domain, check: check, output: bytes.Clone(output)})
+		storePrecompileResult(&precompileResult{key: key, check: check, domain: c.domain, output: bytes.Clone(output)})
 	}
 	return out, nil
 }

@@ -1428,6 +1428,11 @@ func (evm *EVM) output(mem *Memory, offset, size uint64) []byte {
 		*buf = append((*buf)[:0], mem.GetPtr(offset, size)...)
 		return slices.Clip(*buf)
 	}
+	if size > maxKeptCallOutput && evm.reusesOutput(evm.depth) {
+		ret := mem.store[offset : offset+size : offset+size]
+		evm.callOutputs().lent, mem.store = mem.store[:0], nil
+		return ret
+	}
 	return mem.GetCopy(offset, size)
 }
 
@@ -1443,13 +1448,24 @@ func (evm *EVM) outputBuffer(depth int, size uint64) *[]byte {
 	if depth == 1 {
 		return evm.txOutput
 	}
-	if depth >= len(evm.outputs) || size > maxKeptCallOutput {
+	if depth >= len(callOutputs{}.byDepth) || size > maxKeptCallOutput {
 		return nil
 	}
+	return &evm.callOutputs().byDepth[depth]
+}
+
+// reusesOutput reports whether the output of a nested frame at depth may live in memory the EVM
+// reuses after the caller's next call. Tracers that see outputs may keep them.
+func (evm *EVM) reusesOutput(depth int) bool {
+	t := evm.config.Tracer
+	return depth > 1 && !t.HasExitHook() && !t.HasOpcodeHook()
+}
+
+func (evm *EVM) callOutputs() *callOutputs {
 	if evm.outputs == nil {
-		evm.outputs = new([16][]byte)
+		evm.outputs = new(callOutputs)
 	}
-	return &evm.outputs[depth]
+	return evm.outputs
 }
 
 func opReturn(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {

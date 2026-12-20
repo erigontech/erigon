@@ -30,11 +30,12 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/program"
 )
 
-// jumpdestCodes returns two codes with a random tail after STOP, which keeps the process-global
-// JUMPDEST analysis cache entries to one test: oldCode jumps over PUSH2 data at bytes 4..5, and
-// newCode jumps to a JUMPDEST at byte 4.
+// jumpdestCodes uses a random suffix to give each test its own cache keys.
+// Both jump targets must precede the suffix in both programs because the
+// bitmap includes unreachable bytes after STOP.
 func jumpdestCodes() (oldCode, newCode accounts.Code) {
 	salt := make([]byte, 16)
 	_, _ = rand.Read(salt)
@@ -42,7 +43,7 @@ func jumpdestCodes() (oldCode, newCode accounts.Code) {
 		byte(vm.PUSH1), 6, byte(vm.JUMP), byte(vm.PUSH2), 0, 0, byte(vm.JUMPDEST), byte(vm.STOP),
 	}, salt...))
 	newCode = accounts.NewCode(append([]byte{
-		byte(vm.PUSH1), 4, byte(vm.JUMP), byte(vm.STOP), byte(vm.JUMPDEST), byte(vm.STOP),
+		byte(vm.PUSH1), 4, byte(vm.JUMP), byte(vm.STOP), byte(vm.JUMPDEST), byte(vm.STOP), byte(vm.STOP),
 	}, salt...))
 	return oldCode, newCode
 }
@@ -55,8 +56,9 @@ func deployVersioned(vmap *state.VersionMap, addr accounts.Address, code account
 	vmap.WriteCodeHash(addr, v, code.Hash, true)
 }
 
-// callWhilePublishing calls addr as the transaction with index 2 and publishes the code written by
-// the transaction with index 1 between the reads of the callee's code and of its code hash.
+// callWhilePublishing calls addr at transaction index 2. The top-level OnEnter
+// hook publishes transaction 1's code after ResolveCode returns and before the
+// frame executes.
 func callWhilePublishing(t *testing.T, cfg *chain.Config, vmap *state.VersionMap, addr accounts.Address, publish func()) {
 	t.Helper()
 	ts := state.NewWithVersionMap(state.NewNoopReader(), vmap)
@@ -125,4 +127,37 @@ func TestJumpDestCacheDelegateRedeployed(t *testing.T) {
 
 	require.NoError(t, callCode(t, cfg, delegate, newCode.Bytes),
 		"the redeployed delegate's code must not use the JUMPDEST analysis of its old code")
+}
+
+func TestJumpDestCacheMismatchedCodeHash(t *testing.T) {
+	t.Parallel()
+	callee := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	for name, call := range map[string]*program.Program{
+		"top-level":    nil,
+		"CALL":         program.New().Call(nil, callee.Value(), 0, 0, 0, 0, 0),
+		"CALLCODE":     program.New().CallCode(nil, callee.Value(), 0, 0, 0, 0, 0),
+		"DELEGATECALL": program.New().DelegateCall(nil, callee.Value(), 0, 0, 0, 0),
+		"STATICCALL":   program.New().StaticCall(nil, callee.Value(), 0, 0, 0, 0),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			owner, running := jumpdestCodes()
+			vmap := state.NewVersionMap(nil)
+			deployVersioned(vmap, callee, accounts.Code{Hash: owner.Hash, Bytes: running.Bytes}, state.Version{TxIndex: 0})
+			ts := state.NewWithVersionMap(state.NewNoopReader(), vmap).WithTxContext(1, 1)
+			defer ts.Close()
+			cfg := &Config{ChainConfig: chain.TestChainOsakaConfig, GasLimit: 100_000, State: ts}
+			if call == nil {
+				_, _, err := Call(callee, nil, cfg)
+				require.NoError(t, err)
+			} else {
+				ret, _, err := Execute(call.Push0().Op(vm.MSTORE).Return(31, 1).Bytes(), nil, cfg)
+				require.NoError(t, err)
+				require.Equal(t, []byte{1}, ret, "the nested call must succeed")
+			}
+
+			require.NoError(t, callCode(t, cfg.ChainConfig, callee, owner.Bytes),
+				"the original code must still use its own jump destinations")
+		})
+	}
 }

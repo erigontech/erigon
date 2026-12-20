@@ -24,6 +24,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/rpc"
 )
 
 // OverrideReader presents a base state with a request's StateOverrides applied, as a
@@ -61,7 +62,7 @@ func NewOverrideReader(base state.StateReader, overrides *StateOverrides) (*Over
 	resolved := make(map[accounts.Address]*accountOverride, len(*overrides))
 	for addr, account := range *overrides {
 		if account.State != nil && account.StateDiff != nil {
-			return nil, fmt.Errorf("account %s has both 'state' and 'stateDiff'", addr)
+			return nil, &rpc.InvalidParamsError{Message: fmt.Sprintf("account %s has both 'state' and 'stateDiff'", addr)}
 		}
 		o := &accountOverride{}
 		if account.Nonce != nil {

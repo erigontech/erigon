@@ -38,6 +38,7 @@ import (
 
 	bls "github.com/consensys/gnark-crypto/ecc/bls12-381"
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
+	"github.com/consensys/gnark-crypto/ecc/bn254"
 	bn254fp "github.com/consensys/gnark-crypto/ecc/bn254/fp"
 	bn254fr "github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	"github.com/stretchr/testify/assert"
@@ -45,6 +46,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	libbn254 "github.com/erigontech/erigon/common/crypto/bn254"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
@@ -272,6 +274,50 @@ func TestPrecompiledBn254ScalarMulFail(t *testing.T) {
 // Tests the sample inputs from the elliptic curve pairing check EIP 197.
 func TestPrecompiledBn254Pairing(t *testing.T) { testJson("bn254Pairing", "08", t) }
 func TestPrecompiledBlake2F(t *testing.T)      { testJson("blake2F", "09", t) }
+
+func TestBn254PairingMatchesPairingCheck(t *testing.T) {
+	_, _, g1, g2 := bn254.Generators()
+	var p, negP bn254.G1Affine
+	var q, q2 bn254.G2Affine
+	p.ScalarMultiplication(&g1, big.NewInt(123456789))
+	negP.Neg(&p)
+	q.ScalarMultiplication(&g2, big.NewInt(987654321))
+	q2.ScalarMultiplication(&g2, big.NewInt(5))
+	var inf1 bn254.G1Affine
+	var inf2 bn254.G2Affine
+	type pair struct {
+		a bn254.G1Affine
+		b bn254.G2Affine
+	}
+	for i, pairs := range [][]pair{
+		{{p, q}},
+		{{g1, g2}},
+		{{inf1, q}},
+		{{p, inf2}},
+		{{inf1, inf2}},
+		{{inf1, q}, {p, q2}},
+		{{p, inf2}, {inf1, q2}, {p, q}},
+		{{p, q}, {negP, q}},
+		{{p, q}, {negP, q2}},
+		{{p, q}, {inf1, q2}, {negP, q}},
+	} {
+		var input []byte
+		as := make([]bn254.G1Affine, 0, len(pairs))
+		bs := make([]bn254.G2Affine, 0, len(pairs))
+		for _, pr := range pairs {
+			xa1, xa0, ya1, ya0 := pr.b.X.A1.Bytes(), pr.b.X.A0.Bytes(), pr.b.Y.A1.Bytes(), pr.b.Y.A0.Bytes()
+			input = slices.Concat(input, libbn254.AppendCurvePointG1(nil, &pr.a), xa1[:], xa0[:], ya1[:], ya0[:])
+			as = append(as, pr.a)
+			bs = append(bs, pr.b)
+		}
+		want, err := bn254.PairingCheck(as, bs)
+		require.NoError(t, err)
+		got, err := runBn254Pairing(input)
+		require.NoError(t, err)
+		require.Equal(t, want, got[31] == 1, "case %d", i)
+	}
+}
+
 func TestPrecompileBlake2FMalformedInput(t *testing.T) {
 	t.Parallel()
 	for _, test := range blake2FMalformedInputTests {
@@ -659,7 +705,7 @@ func TestCachedPrecompileDomainAndErrors(t *testing.T) {
 	p := &countingPrecompile{output: []byte{7}}
 	a := newCachedPrecompile(p, wholeInputKey, [21]byte{202})
 	b := newCachedPrecompile(p, wholeInputKey, [21]byte{203})
-	for _, c := range []*cachedPrecompile{a, b, a, b} {
+	for _, c := range []*cachedPrecompile{a, a, b, b} {
 		if _, err := c.Run(input); err != nil {
 			t.Fatal(err)
 		}
@@ -692,7 +738,7 @@ func TestCachedPrecompileDomainAndErrors(t *testing.T) {
 	}
 	p = &countingPrecompile{output: []byte{7}}
 	c = newCachedPrecompile(p, wholeInputKey, [21]byte{207})
-	precompileResults.Add(maphash.Bytes(precompileSeed, input)^c.domainHash, precompileResult{domain: c.domain, check: maphash.Bytes(precompileCheckSeed, []byte("other")), output: []byte{9}})
+	storePrecompileResult(&precompileResult{key: maphash.Bytes(precompileSeed, input) ^ c.domainHash, check: maphash.Bytes(precompileCheckSeed, []byte("other")), domain: c.domain, output: []byte{9}})
 	if out, err := c.Run(input); err != nil || !bytes.Equal(out, []byte{7}) || p.calls != 1 {
 		t.Fatalf("hash collision returned another input's result: %x", out)
 	}
@@ -824,8 +870,8 @@ func TestCachedPrecompileMatchesNativeVectors(t *testing.T) {
 
 func cachedPrecompileHit(c *cachedPrecompile, input []byte) bool {
 	in, _ := c.normalize(input)
-	r, ok := precompileResults.Get(maphash.Bytes(precompileSeed, in) ^ c.domainHash)
-	return ok && r.domain == c.domain && r.check == maphash.Bytes(precompileCheckSeed, in)
+	_, ok := lookupPrecompileResult(maphash.Bytes(precompileSeed, in)^c.domainHash, maphash.Bytes(precompileCheckSeed, in), &c.domain)
+	return ok
 }
 
 // Every byte a key drops must be one the native precompile ignores. Dropped bytes come in
@@ -983,4 +1029,25 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		}
 		require.True(t, bytes.Equal(want, got), "base %x exp %x mod %x: want %x got %x", base, exp, mod, want, got)
 	})
+}
+
+// Writers whose keys share one slot replace each other's results while they read them back: a hit
+// must return the output stored with its own key, never a mix of two entries.
+func TestPrecompileTableConcurrentSlot(t *testing.T) {
+	domain := [21]byte{222}
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			key := uint64(g+1) << 32 // every key maps to slot 0 of both tables
+			output := bytes.Repeat([]byte{byte(g)}, 32+g*20)
+			for range 100_000 {
+				storePrecompileResult(&precompileResult{key: key, check: key, domain: domain, output: output})
+				if out, ok := lookupPrecompileResult(key, key, &domain); ok && !bytes.Equal(out, output) {
+					t.Errorf("key %x returned another entry's output %x", key, out)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
