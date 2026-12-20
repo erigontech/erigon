@@ -17,6 +17,7 @@
 package v3
 
 import (
+	"bytes"
 	"runtime"
 
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
@@ -127,13 +128,26 @@ func splitDepthV3(data, hashedKey []byte, depth int) int {
 // PathNodeKeys appends the node keys at depths 0..maxDepth on the path of a nibble hashed key: 64 nibbles of an
 // account, or 128 of a storage slot (the account's nibbles, then the slot's), whose path also crosses its account's.
 func PathNodeKeys(dst [][]byte, hashedKey []byte, maxDepth int) [][]byte {
+	return PathNodeKeysAfter(dst, hashedKey, nil, maxDepth)
+}
+
+func PathNodeKeysAfter(dst [][]byte, hashedKey, previous []byte, maxDepth int) [][]byte {
 	plane, path := tagAccountNode, hashedKey
 	var owner []byte
 	if len(hashedKey) == 128 {
-		dst = PathNodeKeys(dst, hashedKey[:64], maxDepth)
+		dst = PathNodeKeysAfter(dst, hashedKey[:64], previous, maxDepth)
+		if len(previous) == 128 && bytes.Equal(previous[:64], hashedKey[:64]) {
+			previous = previous[64:]
+		} else {
+			previous = nil
+		}
 		plane, owner, path = tagStorageNode, PackPath(hashedKey[:64], nil), hashedKey[64:]
 	}
-	for depth := 0; depth <= min(maxDepth, len(path)); depth++ {
+	start := 0
+	if previous != nil {
+		start = nibbles.CommonPrefixLen(previous, path) + 1
+	}
+	for depth := start; depth <= min(maxDepth, len(path)); depth++ {
 		dst = append(dst, NodeKey(plane, owner, path[:depth], nil))
 	}
 	return dst
