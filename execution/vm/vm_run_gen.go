@@ -819,6 +819,14 @@ run:
 					continue run
 				}
 			case 35:
+				if sLen >= 2 && callContext.Memory.allocatedCopy(stack.peek(), stack.peek(), stack.back(1)) && gasLeft >= params.Keccak256Gas+params.Keccak256WordGas*ToWordSize(stack.back(1).Uint64()) {
+					gasLeft -= params.Keccak256Gas + params.Keccak256WordGas*ToWordSize(stack.back(1).Uint64())
+					offset, size := callContext.Stack.pop1Peek1()
+					keccakWord(size, callContext.Memory.GetPtr(offset.Uint64(), size.Uint64()))
+					pc++
+					continue run
+				}
+			case 36:
 				if jt[BLOBHASH].constantGas != 0 && sLen >= 1 && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					idx := callContext.Stack.peek()
@@ -831,7 +839,7 @@ run:
 					pc++
 					continue run
 				}
-			case 36:
+			case 37:
 				if jt[CLZ].constantGas != 0 && sLen >= 1 && gasLeft >= GasFastStep {
 					gasLeft -= GasFastStep
 					x := callContext.Stack.peek()
@@ -840,7 +848,7 @@ run:
 					pc++
 					continue run
 				}
-			case 37:
+			case 38:
 				if jt[DUPN].constantGas != 0 && sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					code := callContext.Contract.Code
@@ -866,7 +874,7 @@ run:
 					pc++
 					continue run
 				}
-			case 38:
+			case 39:
 				if jt[SWAPN].constantGas != 0 && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					code := callContext.Contract.Code
@@ -892,7 +900,7 @@ run:
 					pc++
 					continue run
 				}
-			case 39:
+			case 40:
 				if jt[EXCHANGE].constantGas != 0 && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					code := callContext.Contract.Code
@@ -919,7 +927,7 @@ run:
 					pc++
 					continue run
 				}
-			case 40:
+			case 41:
 				if sLen >= int(op-DUP1)+1 && sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					callContext.Stack.dup(int(op - DUP1))
@@ -1045,17 +1053,18 @@ var coldOpCase = [256]uint8{
 	CALLDATACOPY:   32,
 	CODECOPY:       33,
 	RETURNDATACOPY: 34,
-	BLOBHASH:       35,
-	CLZ:            36,
-	DUPN:           37,
-	SWAPN:          38,
-	EXCHANGE:       39,
-	DUP9:           40,
-	DUP10:          40,
-	DUP11:          40,
-	DUP12:          40,
-	DUP13:          40,
-	DUP14:          40,
-	DUP15:          40,
-	DUP16:          40,
+	KECCAK256:      35,
+	BLOBHASH:       36,
+	CLZ:            37,
+	DUPN:           38,
+	SWAPN:          39,
+	EXCHANGE:       40,
+	DUP9:           41,
+	DUP10:          41,
+	DUP11:          41,
+	DUP12:          41,
+	DUP13:          41,
+	DUP14:          41,
+	DUP15:          41,
+	DUP16:          41,
 }

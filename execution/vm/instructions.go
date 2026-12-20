@@ -32,6 +32,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/misc"
@@ -463,11 +464,21 @@ func opSAR(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 
 func opKeccak256(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	offset, size := scope.Stack.pop1Peek1()
-	data := scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
-
-	hash := crypto.Keccak256Hash(data)
-	size.SetBytes(hash[:])
+	keccakWord(size, scope.Memory.GetPtr(offset.Uint64(), size.Uint64()))
 	return pc, nil, nil
+}
+
+// emptyKeccakWord is the Keccak-256 hash of no data.
+var emptyKeccakWord = new(uint256.Int).SetBytes(empty.CodeHash[:])
+
+// keccakWord sets z to the Keccak-256 hash of data.
+func keccakWord(z *uint256.Int, data []byte) {
+	if len(data) == 0 {
+		z.Set(emptyKeccakWord)
+		return
+	}
+	hash := crypto.Keccak256Hash(data)
+	z.SetBytes32(hash[:])
 }
 
 func (ctx *CallContext) addressWord(index addressWordIndex, address accounts.Address) *uint256.Int {
