@@ -176,7 +176,7 @@
     {
       "name": "eez_attesterStatus",
       "summary": "The attester's profile and what it validated, signed and rejected since it started.",
-      "description": "Served by the attester process with --rpc.",
+      "description": "Served by the attester process with --rpc, and by a node whose composer is attested in process. Other composers the node serves through --eez.attester.listen are not counted.",
       "params": [],
       "result": {
         "name": "status",
