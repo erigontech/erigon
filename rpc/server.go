@@ -54,6 +54,7 @@ type Server struct {
 	logger              log.Logger
 	rpcSlowLogThreshold time.Duration
 	ingress             ingressBudget
+	bodyLimit           int64
 }
 
 // NewServer creates a new server instance with no registered handlers.
@@ -66,6 +67,7 @@ func NewServer(batchConcurrency uint, traceRequests, debugSingleRequest, disable
 		disableStreaming: disableStreaming, traceRequests: traceRequests, debugSingleRequest: debugSingleRequest, logger: logger, rpcSlowLogThreshold: rpcSlowLogThreshold,
 		subscriptionLimit: rpccfg.DefaultSubscriptionLimit,
 		ingress:           ingressBudget{limit: defaultIngressBudget},
+		bodyLimit:         MaxRequestContentLength,
 	}
 	server.run.Store(true)
 	// Register the default service providing meta information about the RPC service such
@@ -85,6 +87,11 @@ func (s *Server) SetAllowList(allowList AllowList) {
 // SetBatchLimit sets limit of number of requests in a batch
 func (s *Server) SetBatchLimit(limit int) {
 	s.batchLimit = limit
+}
+
+// SetBodyLimit sets the largest HTTP request body this server reads.
+func (s *Server) SetBodyLimit(limit int64) {
+	s.bodyLimit = limit
 }
 
 // SetSubscriptionLimit sets how many subscriptions one connection may hold at a time; 0 removes the limit.

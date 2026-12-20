@@ -269,6 +269,25 @@ func TestNestedCallsReuseOneFrameContext(t *testing.T) {
 	require.Nil(t, evm.spareFrame, "the outermost frame returns the spare context to the pool")
 }
 
+func TestOutermostFrameDropsLentOutput(t *testing.T) {
+	t.Parallel()
+
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	callee := accounts.InternAddress(common.HexToAddress("0x2000"))
+	call := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL), byte(POP)}
+	require.NoError(t, ts.SetCode(caller, call, tracing.CodeChangeUnspecified))
+	returnAboveKept := []byte{byte(PUSH3), 0x04, 0xB0, 0x00, byte(PUSH0), byte(RETURN)}
+	require.NoError(t, ts.SetCode(callee, returnAboveKept, tracing.CodeChangeUnspecified))
+
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.NotNil(t, evm.outputs, "the nested output was lent")
+	require.Nil(t, evm.outputs.lent, "a long-lived EVM must not keep the lent memory after the transaction")
+}
+
 func TestCreate2JumpdestCache(t *testing.T) {
 	original := []byte{byte(PUSH1), 3, byte(JUMP), byte(JUMPDEST), byte(STOP)}
 	replacement := []byte{byte(PUSH1), 4, byte(JUMP), byte(STOP), byte(JUMPDEST), byte(PUSH1), 1, byte(PUSH0), byte(RETURN)}
