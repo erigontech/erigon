@@ -316,7 +316,7 @@ func TestFramePoolBudgetDoesNotRestrictMinedTransactions(t *testing.T) {
 	var parsedSender common.Address
 	_, err = fetch.stateChangesParseCtx.ParseTransaction(encoded.Bytes(), 0, &slot, nil, false, false, nil)
 	require.NoError(t, err)
-	require.NoError(t, fetch.stateChangesParseCtx.recoverSender(slot.Txn, parsedSender[:]))
+	require.NoError(t, fetch.stateChangesParseCtx.recoverSender(slot.Txn, slot.IDHash, parsedSender[:]))
 	require.Equal(t, sender, parsedSender)
 
 	var txns TxnSlots

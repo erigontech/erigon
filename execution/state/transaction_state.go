@@ -70,6 +70,7 @@ func (r *revisions) snapshot(journal *journal, logCount int) int {
 	id := r.nextId
 	r.nextId++
 	r.valid = append(r.valid, revision{id, journal.length(), logCount})
+	journal.slotEpoch++
 	return id
 }
 
@@ -1864,7 +1865,7 @@ func (ts *TransactionState) HasTransientSlots(addr accounts.Address) bool {
 }
 
 // GetTransientState gets transient storage for a given account.
-func (ts *TransactionState) GetTransientState(addr accounts.Address, key TransientKey) uint256.Int {
+func (ts *TransactionState) GetTransientState(addr accounts.Address, key *TransientKey) uint256.Int {
 	return ts.transientStorage.Get(addr, key)
 }
 

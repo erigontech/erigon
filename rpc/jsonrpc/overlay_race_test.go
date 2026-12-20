@@ -1458,7 +1458,7 @@ func TestResolveLogsRangeBlockHashDoesNotDecodeBody(t *testing.T) {
 	defer tx.Rollback()
 	hash := chainPack.TopBlock.Hash()
 
-	begin, end, err := base.resolveLogsRange(m.Ctx, tx, filters.FilterCriteria{BlockHash: &hash}, true)
+	begin, end, _, err := base.resolveLogsRange(m.Ctx, tx, filters.FilterCriteria{BlockHash: &hash}, true)
 	require.NoError(t, err)
 	require.Equal(t, chainPack.TopBlock.NumberU64(), begin)
 	require.Equal(t, begin, end)
