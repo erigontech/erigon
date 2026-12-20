@@ -18,6 +18,7 @@ package services
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/erigontech/erigon/cl/fork"
@@ -44,6 +45,7 @@ const (
 var (
 	ErrIgnore                          = errors.New("ignore") // ErrIgnore is used to indicate that the message should be ignored.
 	ErrAggregatorAlreadyKnown          = errors.New("aggregator already known")
+	errAggregateNotInPropagationRange  = fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
 	errCommitteeIndexOutOfRange        = errors.New("invalid committee index in aggregate and proof")
 	ErrAggregateAlreadyCovered         = errors.New("aggregate bits already covered")
 	ErrAggregatorAlreadySeen           = errors.New("aggregator already seen")

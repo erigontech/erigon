@@ -320,6 +320,11 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		}
 		committeeIndex = uint64(indices[0])
 	}
+	inSlotWindow := inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot)
+	// The API reports an already known aggregate as a success, so one that cannot be published must fail first.
+	if aggregateAndProof.ImmediateProcess && !inSlotWindow {
+		return errAggregateNotInPropagationRange
+	}
 	dataRoot, err := aggregate.Data.HashSSZ()
 	if err != nil {
 		return err
@@ -333,17 +338,17 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	}
 
 	blockHeader, blockHeaderOK := a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
+	// [REJECT] The committee index is within the expected range. The spec checks it after the seen block and before the
+	// slot window. The sender chooses the target epoch, so only the limit for every state is checked here; the exact
+	// count is checked once the epoch is known to be in range.
+	if blockHeaderOK && committeeIndex >= a.beaconCfg.MaxCommitteesPerSlot {
+		return errCommitteeIndexOutOfRange
+	}
+	if !inSlotWindow {
+		return errAggregateNotInPropagationRange
+	}
 	currentSlot := a.ethClock.GetCurrentSlot()
 	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
-		// [REJECT] The committee index is within the expected range. The spec checks it after the seen block and before
-		// the slot window. The sender chooses the target epoch, so only the bound for every epoch is checked here; the
-		// exact count is checked once the epoch is known to be in range.
-		if blockHeaderOK && committeeIndex >= headState.MaxCommitteeCount() {
-			return errCommitteeIndexOutOfRange
-		}
-		if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot) {
-			return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
-		}
 		// If our head state is too far from the aggregate's epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
 		// Note: uses epoch (from slot), not target.Epoch, so malformed messages
