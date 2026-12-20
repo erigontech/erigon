@@ -212,17 +212,20 @@ func TestQuorumWarnsOfItsOwnThreshold(t *testing.T) {
 		threshold uint64
 		keyed     []*attester
 		want      int
+		err       error
 	}{
-		{2, []*attester{own, other}, 0},
-		{1, []*attester{other}, 0},
-		{1, []*attester{own, other}, 1},
-		{0, []*attester{own}, 1},
-		{2, []*attester{own, other}, 1},
-		{1, []*attester{own}, 2},
+		{2, []*attester{own, other}, 0, nil},
+		{1, []*attester{other}, 0, nil},
+		{1, []*attester{own, other}, 1, nil},
+		{0, []*attester{own}, 1, nil},
+		{2, []*attester{own, other}, 1, nil},
+		{1, []*attester{own}, 2, nil},
+		{2, []*attester{own}, 2, ErrQuorumUnreachable},
+		{1, []*attester{own}, 3, nil},
 	} {
 		q.Register = registered(c.threshold, c.keyed...)
 		_, err := q.ProveBy(t.Context(), quorumWindow(t, own.ps, other.ps), time.Now().Add(5*time.Second), 0)
-		require.NoError(t, err)
+		require.ErrorIs(t, err, c.err)
 		for len(records) > 0 {
 			if r := <-records; r.Lvl == log.LvlWarn && slices.Contains(r.Ctx, any("eez.composer.attestation.own_quorum")) {
 				warned++

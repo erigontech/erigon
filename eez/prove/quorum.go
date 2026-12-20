@@ -113,10 +113,10 @@ func (q *Quorum) ProveBy(ctx context.Context, w *Window, start time.Time, per ti
 			usable = append(usable, m)
 		}
 	}
+	q.warnOwn(usable, threshold)
 	if uint64(len(usable)) < threshold {
 		return nil, fmt.Errorf("%w: %d usable of %d, threshold %d", ErrQuorumUnreachable, len(usable), len(q.Members), threshold)
 	}
-	q.warnOwn(usable, threshold)
 	type answer struct {
 		m     *Member
 		proof []byte
