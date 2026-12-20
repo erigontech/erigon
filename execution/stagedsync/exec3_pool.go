@@ -370,6 +370,11 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	}
 	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
 	pt.prevWrites = result.TxOut
+	if finalExec {
+		// every lower tx committed before the run, so no read can be stale
+		pt.result = result
+		return pt.publish(p)
+	}
 
 	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
 	if !valid {

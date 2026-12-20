@@ -591,3 +591,18 @@ func TestPoolExecLoopKeepsResultsItCannotSend(t *testing.T) {
 	require.True(t, pe.pool.runLowest())
 	require.Len(t, pe.results, 1)
 }
+
+// A run that starts after every lower tx committed read only committed state, so it is sent at once, with no read-set
+// scan and no settle wait; the exec loop still validates it when it applies the result.
+func TestPoolRunStartedAfterLowerCommitsSendsAtOnce(t *testing.T) {
+	pe, be := newPoolUnit(t, 3)
+	be.committedFrontier.Store(1)
+	pt := newPoolUnitTask(be, 2)
+	pt.tv.Incarnation = 1
+
+	require.False(t, pt.afterRun(pe.pool, &exec.TxResult{TxTask: pt.tv, Dep: -1}, true))
+
+	require.Len(t, pe.results, 1, "a run that read only committed state waited for a recheck")
+	require.True(t, pt.parked)
+	require.Empty(t, be.wakeAt)
+}
