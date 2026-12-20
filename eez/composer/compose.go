@@ -189,7 +189,7 @@ func (c *Composer) compose(ctx context.Context, cursor uint64, parent *types.Hea
 		return c.x.L1.ViewState(ctx, fx.anchor, func(anchor *types.Header, reader state.StateReader) error {
 			blockHash := func(n uint64) (common.Hash, error) { return c.x.L1Hash(ctx, n) }
 			k.src = NewSource(c.x.L1Config, child(c.x.L1Config, anchor, ts), reader, blockHash, c.x.Manager, protocol.MainnetRollupID)
-			if err := k.src.startBlock(); err != nil {
+			if err := k.src.startBlock(anchor, c.logger); err != nil {
 				return err
 			}
 			k.src.Posting(maxGas)
@@ -268,7 +268,7 @@ func (c *Composer) standing(parent *types.Header) func(seqsig.BlockID) bool {
 
 // child returns the context of the block on parent at time as far as it is
 // known before the block is built: its number, time, base fee and excess
-// blob gas; the rest is parent's.
+// blob gas; its parent beacon root, not known, is zero and the rest parent's.
 func child(config *chain.Config, parent *types.Header, time uint64) *types.Header {
 	h := types.CopyHeader(parent)
 	h.ParentHash = parent.Hash()
@@ -279,7 +279,7 @@ func child(config *chain.Config, parent *types.Header, time uint64) *types.Heade
 	}
 	if config.IsCancun(time) {
 		excess := misc.CalcExcessBlobGas(config, parent, time)
-		h.ExcessBlobGas, h.BlobGasUsed = &excess, new(uint64)
+		h.ExcessBlobGas, h.BlobGasUsed, h.ParentBeaconBlockRoot = &excess, new(uint64), new(common.Hash)
 	}
 	return h
 }

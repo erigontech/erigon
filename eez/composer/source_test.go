@@ -29,12 +29,15 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
 )
 
 // memState is a state reader over maps.
@@ -531,13 +534,15 @@ var (
 
 // TestSourceStartsItsBlock: a block starts with its parent's hash in the
 // history contract and a beacon root at its time, zero, in the roots
-// contract, which has none before; a failed read is no write left out.
+// contract, which has none before, and with the rewrites of a fork it opens; a
+// failed read is no write left out.
 func TestSourceStartsItsBlock(t *testing.T) {
 	m := newMemState()
 	roots, history := params.BeaconRootsAddress.Value(), params.HistoryStorageAddress.Value()
 	m.deploy(roots, beaconRootsCode)
 	m.deploy(history, historyStorageCode)
-	header := &types.Header{Number: *uint256.NewInt(101), Time: 1_800_000_012, GasLimit: 30_000_000, BaseFee: uint256.NewInt(1), ParentHash: common.Hash{0xab}}
+	parent := &types.Header{Number: *uint256.NewInt(100), Time: 1_800_000_000, GasLimit: 30_000_000, BaseFee: uint256.NewInt(1)}
+	header := child(chain.TestChainOsakaConfig, parent, 1_800_000_012)
 	source := func(r state.StateReader) *Source {
 		return NewSource(chain.TestChainOsakaConfig, header, r, func(uint64) (common.Hash, error) { return common.Hash{}, nil }, manager, 0)
 	}
@@ -549,12 +554,23 @@ func TestSourceStartsItsBlock(t *testing.T) {
 	_, err := read(source(m), roots, header.Time)
 	require.Error(t, err)
 	s := source(m)
-	require.NoError(t, s.startBlock())
+	require.NoError(t, s.startBlock(parent, log.New()))
 	out, err := read(s, roots, header.Time)
 	require.NoError(t, err)
 	require.Equal(t, num(0), out)
 	out, err = read(s, history, 100)
 	require.NoError(t, err)
 	require.Equal(t, header.ParentHash[:], out)
-	require.ErrorIs(t, source(&failing{StateReader: m, addr: history, armed: true}).startBlock(), ErrStateRead)
+
+	// The first Balancer block rewrites the contracts its fork names.
+	balancer, rewritten := *chain.TestChainOsakaConfig, addr(0x7e)
+	balancer.BalancerTime = &header.Time
+	balancer.BalancerRewriteBytecode = map[common.Address]hexutil.Bytes{rewritten: {byte(vm.STOP)}}
+	s = NewSource(&balancer, header, m, func(uint64) (common.Hash, error) { return common.Hash{}, nil }, manager, 0)
+	require.NoError(t, s.startBlock(parent, log.New()))
+	code, err := s.ibs.GetCode(accounts.InternAddress(rewritten))
+	require.NoError(t, err)
+	require.Equal(t, []byte{byte(vm.STOP)}, code)
+
+	require.ErrorIs(t, source(&failing{StateReader: m, addr: history, armed: true}).startBlock(parent, log.New()), ErrStateRead)
 }
