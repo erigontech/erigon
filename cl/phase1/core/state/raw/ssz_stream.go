@@ -123,7 +123,14 @@ func marshalSSZTo(w io.Writer, schema ...any) (written int, err error) {
 	for i, obj := range dynamic {
 		before := cw.n
 		if validators, ok := obj.(*solid.ValidatorSet); ok {
-			err = validators.EncodeSSZTo(cw)
+			if dst, ok := w.(interface {
+				WriteValidators(*solid.ValidatorSet) error
+			}); ok {
+				err = dst.WriteValidators(validators)
+				cw.n += validators.EncodingSizeSSZ()
+			} else {
+				err = validators.EncodeSSZTo(cw)
+			}
 		} else {
 			if scratch, err = encodeSSZ(obj, scratch[:0]); err == nil {
 				_, err = cw.Write(scratch)
