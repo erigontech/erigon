@@ -2798,7 +2798,7 @@ func storageValueStatus(prev, val uint256.Int) valueStatus {
 // committed origin for the key. prev is the value the tx read for this key; on the
 // first write it is that committed origin and is captured, so a later re-write (an
 // intra-tx oscillation) still classifies against the origin rather than the prior step.
-// It returns the slot's write and whether the tx had already written the slot.
+// It returns the slot's write.
 func (ts *TransactionState) recordWriteStorage(addr accounts.Address, key accounts.StorageKey, val uint256.Int, prev uint256.Int) *VersionedWrite[uint256.Int] {
 	ts.MarkAddressAccess(addr, true)
 	if vw, ok := ts.writes.GetStorage(addr, key); ok {

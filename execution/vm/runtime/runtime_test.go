@@ -111,7 +111,7 @@ func TestExecute(t *testing.T) {
 
 // The second SSTORE to a slot in one snapshot adds no journal entry, so only the epoch tells the
 // frame slot cache that the slot changed.
-func TestCR28086SloadAfterSkippedSstore(t *testing.T) {
+func TestSloadSeesSecondSstoreInOneSnapshot(t *testing.T) {
 	t.Parallel()
 	ret, _, err := Execute([]byte{
 		byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE),

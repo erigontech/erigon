@@ -556,6 +556,31 @@ func TestStorageJournalsSlotOncePerSnapshot(t *testing.T) {
 	require.False(t, written)
 }
 
+// A write after an inner revert is journalled again, so an outer revert restores a slot that has
+// no write between the outer and the inner snapshot.
+func TestStorageOuterRevertAfterInnerRevert(t *testing.T) {
+	t.Parallel()
+	state := NewWithVersionMap(&minimalStateReader{}, NewVersionMap(nil))
+	t.Cleanup(state.Close)
+	state.WithTxContext(1, 0)
+
+	addr := accounts.InternAddress([20]byte{0xe3})
+	key := accounts.InternKey([32]byte{31: 1})
+	set := func(v uint64) { require.NoError(t, state.SetState(addr, key, *uint256.NewInt(v))) }
+
+	set(1)
+	outer := state.PushSnapshot()
+	inner := state.PushSnapshot()
+	set(6000)
+	state.RevertToSnapshot(inner, nil)
+	set(7000)
+	state.RevertToSnapshot(outer, nil)
+
+	v, err := state.GetState(addr, key)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), v.Uint64())
+}
+
 func TestCloseReleasesWrites(t *testing.T) {
 	t.Parallel()
 	state := NewWithVersionMap(&minimalStateReader{}, NewVersionMap(nil))
