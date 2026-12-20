@@ -107,7 +107,10 @@ const (
 	// largest L1 transaction pools take.
 	MaxHeldTxSize = 4 * heldSlotSize
 	// maxHeldSlots bounds the transactions no block has taken: 4,096 of them
-	// at most, 128 MiB of encodings at most.
+	// at most, 128 MiB of encodings at most. With those a block has taken, or
+	// whose nonce has passed, which wait for finality alone, the pool holds
+	// twice that: room for the full Sync blocks L1 takes to finalize one, and
+	// a bound while it finalizes none.
 	maxHeldSlots = 4096
 	// maxHeldPerChain is the most transactions a sender's chain holds that its
 	// network has yet to pass: the per-account slots of the transaction pool.
@@ -165,7 +168,8 @@ type HeldPool struct {
 	mu      sync.Mutex
 	entries []*heldEntry
 	byHash  map[common.Hash]*heldEntry
-	// slots bounds the slots of the transactions no block has taken.
+	// slots bounds the slots of the transactions no block has taken, twice it
+	// those of all.
 	slots int
 }
 
@@ -258,7 +262,7 @@ func (p *HeldPool) push(tx *Held, onChain uint64, balance *uint256.Int) error {
 		if err := p.funds(k, onChain, old, tx, balance); err != nil {
 			return err
 		}
-		if p.used(old)+slotsOf(tx.Raw) > p.slots {
+		if !p.fits(tx, old) {
 			return ErrHeldPoolFull
 		}
 		delete(p.byHash, old.Hash)
@@ -271,7 +275,7 @@ func (p *HeldPool) push(tx *Held, onChain uint64, balance *uint256.Int) error {
 		return refused
 	case p.unpassed(k, onChain) >= maxHeldPerChain:
 		return ErrHeldChainFull
-	case p.used(nil)+slotsOf(tx.Raw) > p.slots:
+	case !p.fits(tx, nil):
 		return ErrHeldPoolFull
 	}
 	if err := p.funds(k, onChain, nil, tx, balance); err != nil {
@@ -303,17 +307,21 @@ func (p *HeldPool) funds(k chainKey, onChain uint64, replaced *heldEntry, tx *He
 	return nil
 }
 
-// used returns the slots of the transactions no block has taken, replaced
-// aside. One built into a block, or whose nonce has passed, paid for its place
-// on its chain and waits only for finality, which may stall.
-func (p *HeldPool) used(replaced *heldEntry) int {
-	n := 0
+// fits reports whether the pool has the slots for tx, replaced aside.
+func (p *HeldPool) fits(tx *Held, replaced *heldEntry) bool {
+	open := slotsOf(tx.Raw)
+	all := open
 	for _, e := range p.entries {
-		if e.block == nil && !e.waiting && e != replaced {
-			n += slotsOf(e.Raw)
+		if e == replaced {
+			continue
+		}
+		n := slotsOf(e.Raw)
+		all += n
+		if e.block == nil && !e.waiting {
+			open += n
 		}
 	}
-	return n
+	return open <= p.slots && all <= 2*p.slots
 }
 
 // unpassed returns how many transactions k's chain holds from onChain on.

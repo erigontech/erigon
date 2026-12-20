@@ -394,7 +394,8 @@ func TestHeldPoolDrainable(t *testing.T) {
 
 // TestHeldPoolLimits: a transaction over MaxHeldTxSize, one past the most a
 // sender's chain holds from its source nonce on, and one past the pool's slots
-// are refused. Built into a block, or its nonce passed, one takes no slot.
+// are refused. Built into a block, or its nonce passed, one takes only the
+// slots the pool keeps for those that wait for finality.
 func TestHeldPoolLimits(t *testing.T) {
 	sized := func(sender common.Address, nonce uint64, h byte, size int) *Held {
 		tx := held(sender, nonce, Inbound, h)
@@ -427,6 +428,7 @@ func TestHeldPoolLimits(t *testing.T) {
 		push(t, p, small, 0)
 		require.ErrorIs(t, p.Push(sized(addr(6), 0, 3, 1), 0), ErrHeldPoolFull)
 		require.ErrorIs(t, p.Push(sized(addr(5), 0, 4, heldSlotSize+1), 0), ErrHeldPoolFull, "a replacement that grows")
+		push(t, p, sized(addr(5), 0, 5, heldSlotSize), 0)
 		p.RecordBlock([]*Held{big}, at(5, 0x55))
 		push(t, p, sized(addr(6), 0, 3, 2*heldSlotSize), 0)
 		require.ErrorIs(t, p.Push(sized(addr(7), 0, 4, 1), 0), ErrHeldPoolFull)
@@ -437,6 +439,18 @@ func TestHeldPoolLimits(t *testing.T) {
 			return 0, nil
 		})
 		push(t, p, sized(addr(7), 0, 4, 1), 0)
+	})
+	t.Run("those waiting for finality", func(t *testing.T) {
+		p := poolOn(at(5, 0x55))
+		p.slots = 2
+		inBlock, passed := sized(addr(1), 0, 1, 2*heldSlotSize), sized(addr(2), 0, 2, 2*heldSlotSize)
+		push(t, p, inBlock, 0)
+		p.RecordBlock([]*Held{inBlock}, at(5, 0x55))
+		push(t, p, passed, 0)
+		p.Drain(on(at(5, 0x55)), nonces(1))
+		require.ErrorIs(t, p.Push(sized(addr(3), 0, 3, 1), 0), ErrHeldPoolFull, "twice the slots are taken")
+		p.DropFinalized(5, func(common.Address, Direction) (uint64, bool) { return 0, true })
+		push(t, p, sized(addr(3), 0, 3, 2*heldSlotSize), 0)
 	})
 }
 
