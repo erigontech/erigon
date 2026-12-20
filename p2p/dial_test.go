@@ -26,6 +26,7 @@ import (
 	"math/rand"
 	"net"
 	"reflect"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -36,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/common/mclock"
 	"github.com/erigontech/erigon/common/testlog"
 	"github.com/erigontech/erigon/p2p/enode"
+	"github.com/erigontech/erigon/p2p/enr"
 	"github.com/erigontech/erigon/p2p/netutil"
 )
 
@@ -422,13 +424,18 @@ func TestDialSchedLookupStaticAfterReAdd(t *testing.T) {
 
 	id := uintID(0x01)
 	known := newNode(id, "127.0.2.1:30303")
+	var mappedRecord enr.Record
+	mappedRecord.Set(enr.IPv6(net.ParseIP("127.0.2.2").To16()))
+	mappedRecord.Set(enr.TCP(30303))
+	mapped := enode.SignNull(&mappedRecord, id)
 	config := dialConfig{netRestrict: new(netutil.Netlist), dialer: newDialTestDialer()}
 	config.netRestrict.Add("127.0.2.0/24")
 	for name, test := range map[string]struct{ added, want *enode.Node }{
-		"moved":      {newNode(id, "127.0.2.2:30303"), newNode(id, "127.0.2.2:30303")},
-		"no address": {newNode(id, ""), known},
-		"no port":    {newNode(id, "127.0.2.2:0"), known},
-		"forbidden":  {newNode(id, "127.0.0.1:30303"), known},
+		"moved":       {newNode(id, "127.0.2.2:30303"), newNode(id, "127.0.2.2:30303")},
+		"mapped IPv4": {mapped, mapped},
+		"no address":  {newNode(id, ""), known},
+		"no port":     {newNode(id, "127.0.2.2:0"), known},
+		"forbidden":   {newNode(id, "127.0.0.1:30303"), known},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -440,6 +447,34 @@ func TestDialSchedLookupStaticAfterReAdd(t *testing.T) {
 			require.Equal(t, test.want.String(), d.lookupStatic(id).String())
 		})
 	}
+}
+
+// This test checks that a record is not visible to inbound connections before the dial
+// loop has it, so that concurrent adds of one node reach both in the same order.
+func TestDialSchedAddStaticUpdatesBothViews(t *testing.T) {
+	t.Parallel()
+
+	node := newNode(uintID(0x01), "127.0.0.1:30303")
+	d := &dialScheduler{ctx: t.Context(), addStaticCh: make(chan *enode.Node)}
+	go d.addStatic(node)
+	found := make(chan *enode.Node)
+	go func() {
+		for {
+			if n := d.lookupStatic(node.ID()); n != nil {
+				found <- n
+				return
+			}
+			runtime.Gosched()
+		}
+	}()
+
+	select {
+	case <-found:
+		t.Fatal("record is visible before the dial loop has it")
+	case <-time.After(100 * time.Millisecond):
+	}
+	require.Equal(t, node, <-d.addStaticCh)
+	require.Equal(t, node, <-found)
 }
 
 // This test checks that past dials are not retried for some time.

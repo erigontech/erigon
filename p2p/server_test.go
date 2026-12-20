@@ -848,14 +848,7 @@ func TestServerStartFailureWaitsForNAT(t *testing.T) {
 	require.True(t, slow.answered.Load(), "Start returned before its NAT goroutine")
 }
 
-type failingDialer struct{ dialed chan *enode.Node }
-
-func (d failingDialer) Dial(_ context.Context, n *enode.Node) (net.Conn, error) {
-	d.dialed <- n
-	return nil, errors.New("dial failed")
-}
-
-// When a node is listed more than once in StaticNodes, the first entry is dialed.
+// When a node is listed more than once in StaticNodes, dials and inbound connections use the first entry.
 func TestServerDuplicateStaticNodes(t *testing.T) {
 	t.Parallel()
 
@@ -863,7 +856,7 @@ func TestServerDuplicateStaticNodes(t *testing.T) {
 	first := enode.NewV4(key, net.IP{127, 0, 0, 1}, 30303, 30303)
 	second := enode.NewV4(key, net.IP{127, 0, 0, 2}, 30303, 30303)
 	clock := new(mclock.Simulated)
-	dialer := failingDialer{dialed: make(chan *enode.Node)}
+	dialer := newDialTestDialer()
 	srv := &Server{Config: Config{
 		PrivateKey:      newkey(),
 		MaxPeers:        10,
@@ -878,8 +871,10 @@ func TestServerDuplicateStaticNodes(t *testing.T) {
 	require.NoError(t, srv.Start(t.Context(), log.New()))
 	defer srv.Stop()
 
-	require.Equal(t, first, <-dialer.dialed)
+	require.Equal(t, first, srv.dialsched.lookupStatic(first.ID()))
+	require.NoError(t, dialer.waitForDials([]*enode.Node{first}))
+	require.NoError(t, dialer.completeDials([]enode.ID{first.ID()}, errors.New("dial failed")))
 	clock.WaitForTimers(1)
 	clock.Run(dialHistoryExpiration + time.Second)
-	require.Equal(t, first, <-dialer.dialed)
+	require.NoError(t, dialer.waitForDials([]*enode.Node{first}))
 }
