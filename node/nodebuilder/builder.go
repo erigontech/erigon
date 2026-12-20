@@ -31,29 +31,64 @@ package nodebuilder
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
+	"github.com/erigontech/erigon/node/app"
+	"github.com/erigontech/erigon/node/app/component"
 	downloadercomp "github.com/erigontech/erigon/node/components/downloader"
 	storagecomp "github.com/erigontech/erigon/node/components/storage"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
+
+// Registered is what the registry can ask of every member whatever its
+// provider type. A member answers these only by being built by
+// node/app/component: registration under a name confers none of them.
+// See spec/lean/Composition/Faculties.lean.
+type Registered interface {
+	Id() app.Id
+	Name() string
+	Context() context.Context
+}
 
 // Builder holds all extracted node component providers.
 // Fields are added here as components graduate from backend.go.
 type Builder struct {
 	Downloader *downloadercomp.Provider
 	Storage    *storagecomp.Provider
+
+	downloader component.Component[downloadercomp.Provider]
+	storage    component.Component[storagecomp.Provider]
 }
 
 // New allocates a Builder with all providers pre-initialized.
-func New() *Builder {
-	return &Builder{
-		Downloader: &downloadercomp.Provider{},
-		Storage:    &storagecomp.Provider{},
+func New(ctx context.Context) (*Builder, error) {
+	downloader, err := component.NewComponent[downloadercomp.Provider](ctx,
+		component.WithProvider(&downloadercomp.Provider{}),
+		component.WithId("downloader"))
+	if err != nil {
+		return nil, fmt.Errorf("downloader component: %w", err)
 	}
+	storage, err := component.NewComponent[storagecomp.Provider](ctx,
+		component.WithProvider(&storagecomp.Provider{}),
+		component.WithId("storage"))
+	if err != nil {
+		return nil, fmt.Errorf("storage component: %w", err)
+	}
+	return &Builder{
+		Downloader: downloader.Provider(),
+		Storage:    storage.Provider(),
+		downloader: downloader,
+		storage:    storage,
+	}, nil
+}
+
+// Registered returns the registry's members in build order.
+func (b *Builder) Registered() []Registered {
+	return []Registered{b.downloader, b.storage}
 }
 
 // BuildDownloader configures and initializes the downloader component.
@@ -66,5 +101,6 @@ func (b *Builder) BuildDownloader(ctx context.Context, dlCfg *downloadercfg.Cfg,
 // Must be called after BuildDownloader (needs DownloaderClient for file-change callbacks)
 // and after SetUpBlockReader (needs ChainDB, BlockReader, etc.).
 func (b *Builder) BuildStorage(deps storagecomp.Deps) error {
+	deps.Ctx = b.storage.Context()
 	return b.Storage.Initialize(deps)
 }

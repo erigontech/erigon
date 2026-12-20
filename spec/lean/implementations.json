@@ -2894,6 +2894,69 @@
     "evidence": "untested"
   },
   {
+    "file": "node/nodebuilder/builder.go",
+    "decl": "Builder.Registered",
+    "rules": [
+      "Faculties.Built",
+      "Faculties.Faculty",
+      "Faculties.Member",
+      "Faculties.a_named_hand_built_member_never_reports",
+      "Faculties.a_shared_id_answers_for_neither",
+      "Faculties.confers",
+      "Faculties.disagrees",
+      "Faculties.distinct_ids_answer_exactly_one",
+      "Faculties.framework_building_every_member_answers_every_name",
+      "Faculties.holders",
+      "Faculties.one_hand_built_member_leaves_the_switch_short",
+      "Faculties.registration_confers_no_faculty",
+      "Faculties.reports"
+    ],
+    "hash": "8ec5811a9d0e5a6b",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/nodebuilder/builder.go",
+    "decl": "New",
+    "rules": [
+      "Faculties.Built",
+      "Faculties.Faculty",
+      "Faculties.Member",
+      "Faculties.a_named_hand_built_member_never_reports",
+      "Faculties.a_shared_id_answers_for_neither",
+      "Faculties.confers",
+      "Faculties.disagrees",
+      "Faculties.distinct_ids_answer_exactly_one",
+      "Faculties.framework_building_every_member_answers_every_name",
+      "Faculties.holders",
+      "Faculties.one_hand_built_member_leaves_the_switch_short",
+      "Faculties.registration_confers_no_faculty",
+      "Faculties.reports"
+    ],
+    "hash": "f4ad4b9abd8743cb",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/nodebuilder/builder.go",
+    "decl": "Registered",
+    "rules": [
+      "Faculties.Built",
+      "Faculties.Faculty",
+      "Faculties.Member",
+      "Faculties.a_named_hand_built_member_never_reports",
+      "Faculties.a_shared_id_answers_for_neither",
+      "Faculties.confers",
+      "Faculties.disagrees",
+      "Faculties.distinct_ids_answer_exactly_one",
+      "Faculties.framework_building_every_member_answers_every_name",
+      "Faculties.holders",
+      "Faculties.one_hand_built_member_leaves_the_switch_short",
+      "Faculties.registration_confers_no_faculty",
+      "Faculties.reports"
+    ],
+    "hash": "695d175383eda71a",
+    "evidence": "unmeasured"
+  },
+  {
     "file": "rpc/jsonrpc/debug_api.go",
     "decl": "leaseAttachment",
     "rules": [

@@ -556,7 +556,10 @@ func New(
 	// Downloader is initialized here; OnFilesChange file-change callbacks
 	// are registered inside storage.Provider.Initialize (see BuildStorage
 	// call further below), not in backend.go.
-	backend.components = nodebuilder.New()
+	backend.components, err = nodebuilder.New(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if err := backend.components.BuildDownloader(ctx, downloaderCfg, config.Snapshot, config.Dirs, logger, stack.Config().DebugMux); err != nil {
 		return nil, err
 	}

@@ -323,6 +323,15 @@ Prose: `docs/plans/20261205-snapshot-distribution-and-manifest.md`.
 | Chain anchor checked against our own chain | §7 | `node/components/manifest_exchange/anchors.go` | **full** |
 | Residency: highest seq wins per issuer | §12 | `db/downloader/residency_view.go` | **full** |
 
+## Composition
+
+| Rules | Doc | Go | Evidence | Coverage |
+|---|---|---|---|---|
+| `Faculties.Faculty`, `Faculties.Built`, `Faculties.Member`, `Faculties.confers`, `Faculties.reports`, `Faculties.disagrees`, `Faculties.holders`, `Faculties.registration_confers_no_faculty`, `Faculties.a_named_hand_built_member_never_reports`, `Faculties.one_hand_built_member_leaves_the_switch_short`, `Faculties.framework_building_every_member_answers_every_name`, `Faculties.a_shared_id_answers_for_neither`, `Faculties.distinct_ids_answer_exactly_one` | `COMPOSITION.md` § Registration confers nothing | `node/nodebuilder/builder.go` `New`, `Builder.Registered`, `Registered` | `nodebuilder.New` ← `backend.New` at node start | **partial** |
+
+`either_side_repairs_the_disagreement` stays unclaimed: the registry implements
+one repair, and the rule is about there being two.
+
 ## Component alignment
 
 A spec module is bounded by a component, so a module's Go column should stay

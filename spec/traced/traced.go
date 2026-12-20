@@ -5871,6 +5871,135 @@ var EthEthereumProduceRefillRange = Translation{
 	},
 }
 
+// NodebuilderBuilderRegistered is the recorded translation of 13 rules into
+// node/nodebuilder/builder.go, Builder.Registered.
+//
+// Rules carried:
+//   - Faculties.Built, in spec/lean/Composition/Faculties.lean
+//   - Faculties.Faculty, in spec/lean/Composition/Faculties.lean
+//   - Faculties.Member, in spec/lean/Composition/Faculties.lean
+//   - Faculties.a_named_hand_built_member_never_reports, in spec/lean/Composition/Faculties.lean
+//   - Faculties.a_shared_id_answers_for_neither, in spec/lean/Composition/Faculties.lean
+//   - Faculties.confers, in spec/lean/Composition/Faculties.lean
+//   - Faculties.disagrees, in spec/lean/Composition/Faculties.lean
+//   - Faculties.distinct_ids_answer_exactly_one, in spec/lean/Composition/Faculties.lean
+//   - Faculties.framework_building_every_member_answers_every_name, in spec/lean/Composition/Faculties.lean
+//   - Faculties.holders, in spec/lean/Composition/Faculties.lean
+//   - Faculties.one_hand_built_member_leaves_the_switch_short, in spec/lean/Composition/Faculties.lean
+//   - Faculties.registration_confers_no_faculty, in spec/lean/Composition/Faculties.lean
+//   - Faculties.reports, in spec/lean/Composition/Faculties.lean
+//
+// The code is [github.com/erigontech/erigon/node/nodebuilder.Builder.Registered].
+//
+// Code hash 8ec5811a9d0e5a6b; a test runs it.
+var NodebuilderBuilderRegistered = Translation{
+	File:     "node/nodebuilder/builder.go",
+	Decl:     "Builder.Registered",
+	Hash:     "8ec5811a9d0e5a6b",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Faculties_Built,
+		Faculties_Faculty,
+		Faculties_Member,
+		Faculties_a_named_hand_built_member_never_reports,
+		Faculties_a_shared_id_answers_for_neither,
+		Faculties_confers,
+		Faculties_disagrees,
+		Faculties_distinct_ids_answer_exactly_one,
+		Faculties_framework_building_every_member_answers_every_name,
+		Faculties_holders,
+		Faculties_one_hand_built_member_leaves_the_switch_short,
+		Faculties_registration_confers_no_faculty,
+		Faculties_reports,
+	},
+}
+
+// NodebuilderNew is the recorded translation of 13 rules into
+// node/nodebuilder/builder.go, New.
+//
+// Rules carried:
+//   - Faculties.Built, in spec/lean/Composition/Faculties.lean
+//   - Faculties.Faculty, in spec/lean/Composition/Faculties.lean
+//   - Faculties.Member, in spec/lean/Composition/Faculties.lean
+//   - Faculties.a_named_hand_built_member_never_reports, in spec/lean/Composition/Faculties.lean
+//   - Faculties.a_shared_id_answers_for_neither, in spec/lean/Composition/Faculties.lean
+//   - Faculties.confers, in spec/lean/Composition/Faculties.lean
+//   - Faculties.disagrees, in spec/lean/Composition/Faculties.lean
+//   - Faculties.distinct_ids_answer_exactly_one, in spec/lean/Composition/Faculties.lean
+//   - Faculties.framework_building_every_member_answers_every_name, in spec/lean/Composition/Faculties.lean
+//   - Faculties.holders, in spec/lean/Composition/Faculties.lean
+//   - Faculties.one_hand_built_member_leaves_the_switch_short, in spec/lean/Composition/Faculties.lean
+//   - Faculties.registration_confers_no_faculty, in spec/lean/Composition/Faculties.lean
+//   - Faculties.reports, in spec/lean/Composition/Faculties.lean
+//
+// The code is [github.com/erigontech/erigon/node/nodebuilder.New].
+//
+// Code hash f4ad4b9abd8743cb; a test runs it.
+var NodebuilderNew = Translation{
+	File:     "node/nodebuilder/builder.go",
+	Decl:     "New",
+	Hash:     "f4ad4b9abd8743cb",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Faculties_Built,
+		Faculties_Faculty,
+		Faculties_Member,
+		Faculties_a_named_hand_built_member_never_reports,
+		Faculties_a_shared_id_answers_for_neither,
+		Faculties_confers,
+		Faculties_disagrees,
+		Faculties_distinct_ids_answer_exactly_one,
+		Faculties_framework_building_every_member_answers_every_name,
+		Faculties_holders,
+		Faculties_one_hand_built_member_leaves_the_switch_short,
+		Faculties_registration_confers_no_faculty,
+		Faculties_reports,
+	},
+}
+
+// NodebuilderRegistered is the recorded translation of 13 rules into
+// node/nodebuilder/builder.go, Registered.
+//
+// Rules carried:
+//   - Faculties.Built, in spec/lean/Composition/Faculties.lean
+//   - Faculties.Faculty, in spec/lean/Composition/Faculties.lean
+//   - Faculties.Member, in spec/lean/Composition/Faculties.lean
+//   - Faculties.a_named_hand_built_member_never_reports, in spec/lean/Composition/Faculties.lean
+//   - Faculties.a_shared_id_answers_for_neither, in spec/lean/Composition/Faculties.lean
+//   - Faculties.confers, in spec/lean/Composition/Faculties.lean
+//   - Faculties.disagrees, in spec/lean/Composition/Faculties.lean
+//   - Faculties.distinct_ids_answer_exactly_one, in spec/lean/Composition/Faculties.lean
+//   - Faculties.framework_building_every_member_answers_every_name, in spec/lean/Composition/Faculties.lean
+//   - Faculties.holders, in spec/lean/Composition/Faculties.lean
+//   - Faculties.one_hand_built_member_leaves_the_switch_short, in spec/lean/Composition/Faculties.lean
+//   - Faculties.registration_confers_no_faculty, in spec/lean/Composition/Faculties.lean
+//   - Faculties.reports, in spec/lean/Composition/Faculties.lean
+//
+// The code is [github.com/erigontech/erigon/node/nodebuilder.Registered].
+//
+// Code hash 695d175383eda71a; the profile that produced this record does not describe it.
+var NodebuilderRegistered = Translation{
+	File:     "node/nodebuilder/builder.go",
+	Decl:     "Registered",
+	Hash:     "695d175383eda71a",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Faculties_Built,
+		Faculties_Faculty,
+		Faculties_Member,
+		Faculties_a_named_hand_built_member_never_reports,
+		Faculties_a_shared_id_answers_for_neither,
+		Faculties_confers,
+		Faculties_disagrees,
+		Faculties_distinct_ids_answer_exactly_one,
+		Faculties_framework_building_every_member_answers_every_name,
+		Faculties_holders,
+		Faculties_one_hand_built_member_leaves_the_switch_short,
+		Faculties_registration_confers_no_faculty,
+		Faculties_reports,
+	},
+}
+
 // JsonrpcLeaseAttachment is the recorded translation of 4 rules into
 // rpc/jsonrpc/debug_api.go, leaseAttachment.
 //

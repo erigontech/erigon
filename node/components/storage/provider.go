@@ -33,7 +33,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -43,7 +42,6 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/downloader"
@@ -393,9 +391,9 @@ func (p *Provider) Initialize(deps Deps) error {
 	config := deps.Config
 	logger := deps.Logger
 	p.logger = logger
-	// Named as the component framework names a provider, so the switch spells
-	// this component the same way whichever built it.
-	p.spec = ruletrace.ForComponent(reflect.TypeFor[Provider]().String(), dbg.SpecTraceComponents)
+	// Conferred by the component, not built here: a provider the framework did
+	// not build gets the disabled tracer. See spec/lean/Composition/Faculties.lean.
+	p.spec = ruletrace.FromContext(deps.Ctx)
 
 	// Store direct references.
 	p.ChainDB = deps.ChainDB

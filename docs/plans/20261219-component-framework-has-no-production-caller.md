@@ -57,3 +57,34 @@ yet — distinct from the archival model and from the file format.
 ## Not in scope
 
 The commitment `empty child record` blocker. It is first and it is unrelated.
+
+## What landed
+
+The identity slice. `nodebuilder.New` builds both registry members through
+`component.NewComponent`, so each carries an id, a context, a labelled logger
+and a rule tracer; `Builder.Registered` is the non-generic view the registry can
+ask of every member. The storage Provider takes its tracer from the context its
+component gave it instead of constructing one.
+
+Two things the sizing changed from the sketch above:
+
+- The framework **probes** each lifecycle interface rather than requiring it, and
+  `NewComponent` stops at `Instantiated`. Identity and the tracer were therefore
+  available without reshaping a single provider signature, so the Red did not
+  have to land with the full migration.
+- `NewComponent` derives an unset id from the type suffix, which is `Provider`
+  for every component in the tree — so the default collides for every member at
+  once, silently. The registry passes an explicit id. The framework default is
+  still wrong for the next caller.
+
+Rules: `spec/lean/Composition/Faculties.lean`, doc `spec/lean/COMPOSITION.md`.
+
+## Still open
+
+- Lifecycle handover: the providers' `Configure`/`Initialize`/`Activate` are
+  still driven by backend.go, and `Close` has not become `Deactivate`.
+- Dependency ordering is not declared. It buys nothing until the framework
+  drives the lifecycle, which is why it is not in this slice.
+- `sentryProvider` and the manifest-exchange Provider are allocated bare in
+  backend.go and are not in the registry at all, so they confer nothing either.
+- `NewComponent`'s colliding default id.

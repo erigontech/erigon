@@ -14,3 +14,6 @@ lean_lib Rpc
 
 @[default_target]
 lean_lib Format
+
+@[default_target]
+lean_lib Composition
