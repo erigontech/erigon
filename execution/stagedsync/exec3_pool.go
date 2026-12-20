@@ -334,6 +334,12 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 		}
 		be.Mutex.Unlock()
 	}
+	return pt.afterRun(p, result, finalExec)
+}
+
+// afterRun decides what follows a run: re-run, publish, or wait for the read target.
+func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool) bool {
+	be, tv := pt.be, pt.tv
 	// A run that recorded a read dependency is void whatever it returned — a run
 	// cancelled mid-flight returns an error — so re-run it once its predecessor writer
 	// validates. The dependency is a scheduler verdict, not an infra failure, so this
@@ -357,6 +363,11 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 		return pt.rerunAfterPredecessor()
 	}
 	be.selfLoopFlush(result)
+	if finalExec {
+		// every lower tx committed before the run, so no read can be stale
+		pt.result = result
+		return pt.publish(p)
+	}
 
 	valid, target, blocker := be.selfLoopEvaluate(tv, result)
 	if !valid {
