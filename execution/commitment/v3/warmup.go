@@ -128,14 +128,27 @@ func splitDepthV3(data, hashedKey []byte, depth int) int {
 // PathNodeKeys appends the node keys at depths 0..maxDepth on the path of a nibble hashed key: 64 nibbles of an
 // account, or 128 of a storage slot (the account's nibbles, then the slot's), whose path also crosses its account's.
 func PathNodeKeys(dst [][]byte, hashedKey []byte, maxDepth int) [][]byte {
-	return PathNodeKeysAfter(dst, hashedKey, nil, maxDepth)
+	return appendPathNodeKeys(dst, hashedKey, nil, maxDepth)
 }
 
-func PathNodeKeysAfter(dst [][]byte, hashedKey, previous []byte, maxDepth int) [][]byte {
+func BatchPathNodeKeys(hashedKeys [][]byte, maxDepth int) [][]byte {
+	if len(hashedKeys) == 0 || maxDepth < 0 {
+		return nil
+	}
+	keys := make([][]byte, 0, len(hashedKeys)*(min(maxDepth, 64)+1))
+	var previous []byte
+	for _, hk := range hashedKeys {
+		keys = appendPathNodeKeys(keys, hk, previous, maxDepth)
+		previous = hk
+	}
+	return keys
+}
+
+func appendPathNodeKeys(dst [][]byte, hashedKey, previous []byte, maxDepth int) [][]byte {
 	plane, path := tagAccountNode, hashedKey
 	var owner []byte
 	if len(hashedKey) == 128 {
-		dst = PathNodeKeysAfter(dst, hashedKey[:64], previous, maxDepth)
+		dst = appendPathNodeKeys(dst, hashedKey[:64], previous, maxDepth)
 		if len(previous) == 128 && bytes.Equal(previous[:64], hashedKey[:64]) {
 			previous = previous[64:]
 		} else {

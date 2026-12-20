@@ -507,12 +507,7 @@ func prefetchBALCommitmentV3(ctx context.Context, db kv.RoDB, hashedKeys [][]byt
 
 // v3TrieKeys returns the distinct v3 node keys of the flat levels of the paths of hashedKeys.
 func v3TrieKeys(hashedKeys [][]byte) [][]byte {
-	keys := make([][]byte, 0, len(hashedKeys)*(prefetchFlatDepth+1))
-	var previous []byte
-	for _, hk := range hashedKeys {
-		keys = commitmentv3.PathNodeKeysAfter(keys, hk, previous, prefetchFlatDepth)
-		previous = hk
-	}
+	keys := commitmentv3.BatchPathNodeKeys(hashedKeys, prefetchFlatDepth)
 	slices.SortFunc(keys, bytes.Compare)
 	return slices.CompactFunc(keys, bytes.Equal)
 }
