@@ -75,7 +75,7 @@ func TestDecodeBlockAccessListSidecarForHeaderRejectsDuplicateItems(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = DecodeBlockAccessListSidecarForHeader(raw, 1_000_000_000)
+			_, err = DecodeBlockAccessListSidecarForHeader(raw, 1_000_000_000, false)
 			if !errors.Is(err, ErrInvalidBlockAccessList) || !strings.Contains(err.Error(), "strictly increasing") {
 				t.Fatalf("decode BAL: got %v, want invalid ordering", err)
 			}
@@ -150,23 +150,38 @@ func TestBlockAccessListSidecarMemoizesValidation(t *testing.T) {
 		Address:      common.Address{1},
 		NonceChanges: []*NonceChange{{Index: 2}},
 	}})
-	if sidecar.validatedGasLimit.Load() != nil || sidecar.validatedTxCount.Load() != nil {
+	if sidecar.validatedMaxItems.Load() != nil || sidecar.validatedTxCount.Load() != nil {
 		t.Fatal("new sidecar is already validated")
 	}
-	if err := sidecar.ValidateForBlock(BalItemCost, 1); err != nil {
+	if err := sidecar.ValidateForBlock(BalItemCost, 1, false); err != nil {
 		t.Fatalf("validate sidecar: %v", err)
 	}
-	if got := sidecar.validatedGasLimit.Load(); got == nil || *got != BalItemCost {
-		t.Fatalf("validated gas limit = %v, want %d", got, BalItemCost)
+	if got := sidecar.validatedMaxItems.Load(); got == nil || *got != 1 {
+		t.Fatalf("validated max items = %v, want 1", got)
 	}
 	if got := sidecar.validatedTxCount.Load(); got == nil || *got != 1 {
 		t.Fatalf("validated tx count = %v, want 1", got)
 	}
-	if err := sidecar.ValidateForBlock(BalItemCost-1, 1); !errors.Is(err, ErrInvalidBlockAccessList) {
+	if err := sidecar.ValidateForBlock(BalItemCost-1, 1, false); !errors.Is(err, ErrInvalidBlockAccessList) {
 		t.Fatalf("validation with a different gas limit returned %v, want ErrInvalidBlockAccessList", err)
 	}
-	if err := sidecar.ValidateForBlock(BalItemCost, 0); !errors.Is(err, ErrInvalidBlockAccessList) {
+	if err := sidecar.ValidateForBlock(BalItemCost, 0, false); !errors.Is(err, ErrInvalidBlockAccessList) {
 		t.Fatalf("validation with a different tx count returned %v, want ErrInvalidBlockAccessList", err)
+	}
+}
+
+func TestBlockAccessListSidecarValidationCacheKeyIncludesFork(t *testing.T) {
+	const gasLimit = 10 * BalItemCost
+	bal := make(BlockAccessList, 11)
+	for i := range bal {
+		binary.BigEndian.PutUint32(bal[i].Address[16:], uint32(i+1))
+	}
+	sidecar := NewBlockAccessListSidecar(bal)
+	if err := sidecar.ValidateForBlock(gasLimit, 0, true); err != nil {
+		t.Fatalf("validate under Bogota: %v", err)
+	}
+	if err := sidecar.ValidateForBlock(gasLimit, 0, false); !errors.Is(err, ErrInvalidBlockAccessList) {
+		t.Fatalf("validation before Bogota returned %v, want ErrInvalidBlockAccessList", err)
 	}
 }
 
@@ -192,14 +207,14 @@ func TestBlockAccessListValidateForBlockBoundsIndices(t *testing.T) {
 	}
 	for name, account := range accountWith {
 		t.Run(name, func(t *testing.T) {
-			if err := NewBlockAccessListSidecar(BlockAccessList{account(txCount + 1)}).ValidateForBlock(gasLimit, txCount); err != nil {
+			if err := NewBlockAccessListSidecar(BlockAccessList{account(txCount + 1)}).ValidateForBlock(gasLimit, txCount, false); err != nil {
 				t.Fatalf("post-execution index rejected: %v", err)
 			}
 			outOfRange := NewBlockAccessListSidecar(BlockAccessList{account(txCount + 2)})
-			if err := outOfRange.ValidateForHeader(gasLimit); err != nil {
+			if err := outOfRange.ValidateForHeader(gasLimit, false); err != nil {
 				t.Fatalf("header-only validation cannot know the transaction count: %v", err)
 			}
-			err := outOfRange.ValidateForBlock(gasLimit, txCount)
+			err := outOfRange.ValidateForBlock(gasLimit, txCount, false)
 			if !errors.Is(err, ErrInvalidBlockAccessList) {
 				t.Fatalf("ValidateForBlock() error = %v, want ErrInvalidBlockAccessList", err)
 			}
@@ -352,7 +367,7 @@ func TestBlockAccessListCodecLeavesSemanticValidationToValidateForBlock(t *testi
 			if !reflect.DeepEqual(decoded, tt.bal) {
 				t.Fatalf("round trip differs: got %v, want %v", decoded, tt.bal)
 			}
-			err = NewBlockAccessListSidecar(decoded).ValidateForBlock(^uint64(0), 1)
+			err = NewBlockAccessListSidecar(decoded).ValidateForBlock(^uint64(0), 1, false)
 			if !errors.Is(err, ErrInvalidBlockAccessList) {
 				t.Fatalf("ValidateForBlock() error = %v, want ErrInvalidBlockAccessList", err)
 			}
@@ -503,11 +518,11 @@ func TestBlockAccessListAbove10MiB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode BAL: %v", err)
 	}
-	sidecar, err := DecodeBlockAccessListSidecarForBlock(raw, 60_000_000, len(bal))
+	sidecar, err := DecodeBlockAccessListSidecarForBlock(raw, 60_000_000, len(bal), false)
 	if err != nil {
 		t.Fatalf("decode BAL: %v", err)
 	}
-	if err := sidecar.ValidateForBlock(60_000_000, len(bal)); err != nil {
+	if err := sidecar.ValidateForBlock(60_000_000, len(bal), false); err != nil {
 		t.Fatalf("validate BAL: %v", err)
 	}
 	if !reflect.DeepEqual(sidecar.BlockAccessList(), bal) {
@@ -602,12 +617,12 @@ func TestBlockAccessListLargeLists(t *testing.T) {
 			if err != nil {
 				t.Fatalf("encode BAL: %v", err)
 			}
-			sidecar, err := DecodeBlockAccessListSidecarForHeader(raw, 10_000_000_000)
+			sidecar, err := DecodeBlockAccessListSidecarForHeader(raw, 10_000_000_000, false)
 			if err != nil {
 				t.Fatalf("decode BAL: %v", err)
 			}
 			decoded := sidecar.BlockAccessList()
-			if err := decoded.ValidateForHeader(10_000_000_000); err != nil {
+			if err := decoded.ValidateForHeader(10_000_000_000, false); err != nil {
 				t.Fatalf("validate BAL: %v", err)
 			}
 			if !slices.EqualFunc(decoded, bal, func(a, b AccountChanges) bool { return a.Equal(&b) }) {
@@ -630,7 +645,7 @@ func TestBlockAccessListValidateForHeaderRejectsOversizedEarly(t *testing.T) {
 	bal := BlockAccessList{{StorageChanges: slots, StorageReads: []common.Hash{{}}}}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	err := bal.ValidateForHeader(BalItemCost)
+	err := bal.ValidateForHeader(BalItemCost, false)
 	runtime.ReadMemStats(&after)
 	if !errors.Is(err, ErrInvalidBlockAccessList) || !strings.Contains(err.Error(), "block access list too large") {
 		t.Fatalf("validate BAL: got %v, want item limit error", err)
@@ -664,18 +679,67 @@ func TestBlockAccessListValidateMaxItems(t *testing.T) {
 
 	// 10 accounts + 5 slots each = 60 items; gasLimit 120000 → max 60 items → exactly at limit
 	bal := makeBAL(10, 5)
-	if err := bal.ValidateMaxItems(120_000); err != nil {
+	if err := bal.ValidateMaxItems(120_000, false); err != nil {
 		t.Fatalf("expected valid at limit, got: %v", err)
 	}
 
 	// Same BAL with lower gas limit → over limit
-	if err := bal.ValidateMaxItems(119_999); err == nil {
+	if err := bal.ValidateMaxItems(119_999, false); err == nil {
 		t.Fatal("expected error for over-limit BAL")
 	}
 
 	// Empty BAL always valid
-	if err := (BlockAccessList{}).ValidateMaxItems(0); err != nil {
+	if err := (BlockAccessList{}).ValidateMaxItems(0, false); err != nil {
 		t.Fatalf("expected empty BAL valid, got: %v", err)
+	}
+}
+
+func TestBlockAccessListItemLimitFromBogota(t *testing.T) {
+	const gasLimit = 10 * BalItemCost
+	addressOnlyBAL := func(items int) BlockAccessList {
+		bal := make(BlockAccessList, items)
+		for i := range bal {
+			binary.BigEndian.PutUint32(bal[i].Address[16:], uint32(i+1))
+		}
+		return bal
+	}
+	for _, tc := range []struct {
+		name   string
+		items  int
+		bogota bool
+		wantOK bool
+	}{
+		{"pre-Bogota at the limit", 10, false, true},
+		{"pre-Bogota over the limit", 11, false, false},
+		{"Bogota over the gas limit rule", 11, true, true},
+		{"Bogota at the limit", 12_010, true, true},
+		{"Bogota over the limit", 12_011, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bal := addressOnlyBAL(tc.items)
+			raw, err := EncodeBlockAccessListBytes(bal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, err := range map[string]error{
+				"ValidateMaxItems":          bal.ValidateMaxItems(gasLimit, tc.bogota),
+				"ValidateForHeader":         bal.ValidateForHeader(gasLimit, tc.bogota),
+				"sidecar ValidateForHeader": NewBlockAccessListSidecar(bal).ValidateForHeader(gasLimit, tc.bogota),
+				"sidecar ValidateForBlock":  NewBlockAccessListSidecar(bal).ValidateForBlock(gasLimit, 0, tc.bogota),
+				"decode for header": func() error {
+					_, err := DecodeBlockAccessListSidecarForHeader(bytes.Clone(raw), gasLimit, tc.bogota)
+					return err
+				}(),
+				"decode for block": func() error {
+					_, err := DecodeBlockAccessListSidecarForBlock(bytes.Clone(raw), gasLimit, 0, tc.bogota)
+					return err
+				}(),
+			} {
+				if (err == nil) != tc.wantOK {
+					t.Errorf("%s: err = %v, want ok = %v", name, err, tc.wantOK)
+				}
+			}
+		})
 	}
 }
 
@@ -999,7 +1063,7 @@ func TestDecodeBlockAccessListReservesNoMoreThanTheBudget(t *testing.T) {
 	enc := bytes.Join([][]byte{prefix, body}, nil)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	_, err := DecodeBlockAccessListSidecarForHeader(enc, 0)
+	_, err := DecodeBlockAccessListSidecarForHeader(enc, 0, false)
 	runtime.ReadMemStats(&after)
 	if err == nil {
 		t.Fatal("decoded a list the budget does not allow")
@@ -1055,7 +1119,7 @@ func TestDecodeBlockAccessListChangeArenaReservesNoMoreThanTheBudget(t *testing.
 	enc := list(entry)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	_, err := DecodeBlockAccessListSidecarForHeader(enc, BalItemCost)
+	_, err := DecodeBlockAccessListSidecarForHeader(enc, BalItemCost, false)
 	runtime.ReadMemStats(&after)
 	if err == nil {
 		t.Fatal("decoded a malformed balance change")
@@ -1080,7 +1144,7 @@ func TestDecodeBlockAccessListArenaSlotsAndReadsShareTheBudget(t *testing.T) {
 	enc := list(entry)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	_, err := DecodeBlockAccessListSidecarForHeader(enc, items*BalItemCost)
+	_, err := DecodeBlockAccessListSidecarForHeader(enc, items*BalItemCost, false)
 	runtime.ReadMemStats(&after)
 	if err == nil {
 		t.Fatal("decoded a malformed slot list")
@@ -1163,7 +1227,7 @@ func decodeBudgetBALKeepingCode(t *testing.T) (map[string]func() bool, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sidecar, err := DecodeBlockAccessListSidecarForBlock(enc, gasLimit, txCount)
+	sidecar, err := DecodeBlockAccessListSidecarForBlock(enc, gasLimit, txCount, false)
 	if err != nil {
 		t.Fatal(err)
 	}

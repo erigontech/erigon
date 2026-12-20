@@ -172,8 +172,8 @@ func TestBackwardBlockDownloader_DiscardsBALWithInvalidBlockAccessIndex(t *testi
 		NonceChanges: []*types.NonceChange{{Index: 2, Value: 1}},
 	}})
 	gasLimit := uint64(types.BalItemCost)
-	require.NoError(t, bal.ValidateForHeader(gasLimit))
-	require.ErrorIs(t, bal.ValidateForBlock(gasLimit, 0), types.ErrInvalidBlockAccessList)
+	require.NoError(t, bal.ValidateForHeader(gasLimit, false))
+	require.ErrorIs(t, bal.ValidateForBlock(gasLimit, 0, false), types.ErrInvalidBlockAccessList)
 	balHash, err := bal.Hash()
 	require.NoError(t, err)
 	withdrawalsHash := empty.RootHash
