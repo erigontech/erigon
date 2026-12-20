@@ -231,15 +231,20 @@ func TestRunLoopHeadStoresNothing(t *testing.T) {
 	require.NoError(t, err, string(out))
 	out, err = exec.CommandContext(t.Context(), "go", "tool", "objdump", "-s", `vm\.\(\*EVM\)\.run$`, pkg).Output()
 	require.NoError(t, err)
-	// The loop head is the first run of instructions from its line; the out-of-line
-	// stop path comes from the same line further down.
-	at := fmt.Sprintf("vm_run_gen.go:%d\t", head)
+	// The loop head runs from the first instruction of its line, through the inlined
+	// opcode and stack height loads, to the first compare of the opcode switch; the
+	// out-of-line stop path comes from the same line further down.
+	sw := slices.IndexFunc(strings.Split(string(src), "\n"), func(l string) bool {
+		return strings.Contains(l, "switch op {")
+	}) + 1
+	require.Greater(t, sw, head)
+	at, end := fmt.Sprintf("vm_run_gen.go:%d\t", head), fmt.Sprintf("vm_run_gen.go:%d\t", sw)
 	lines := strings.Split(string(out), "\n")
 	first := slices.IndexFunc(lines, func(l string) bool { return strings.Contains(l, at) })
 	require.Positive(t, first)
 	spill := regexp.MustCompile(`\tMOV\w*\s+[^,\s]+, -?\w*\(R?SP\)`)
 	for _, l := range lines[first:] {
-		if !strings.Contains(l, at) {
+		if strings.Contains(l, end) {
 			break
 		}
 		require.False(t, spill.MatchString(l), "run spills at the top of its loop: %s", l)

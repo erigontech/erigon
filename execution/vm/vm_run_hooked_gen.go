@@ -324,6 +324,7 @@ run:
 					callContext.gas, callContext.savedPC = gasLeft, pc
 					grown := callContext.Memory.expand32(stack.peek(), &callContext.gas, GasFastestStep)
 					gasLeft, pc = callContext.gas, callContext.savedPC
+					op = contract.GetOp(pc)
 					if grown {
 						gasLeft -= GasFastestStep
 						v := callContext.Stack.peek()
@@ -345,6 +346,7 @@ run:
 					callContext.gas, callContext.savedPC = gasLeft, pc
 					grown := callContext.Memory.expand32(stack.peek(), &callContext.gas, GasFastestStep)
 					gasLeft, pc = callContext.gas, callContext.savedPC
+					op = contract.GetOp(pc)
 					if grown {
 						gasLeft -= GasFastestStep
 						mStart, val := callContext.Stack.pop2()
@@ -374,17 +376,18 @@ run:
 				if sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					code := callContext.Contract.Code
-					if end := pc + 1 + uint64(op-PUSH0); end <= uint64(len(code)) {
+					end := pc + 1 + uint64(op-PUSH0)
+					if end <= uint64(len(code)) {
 						if end < 32 {
 							callContext.gas, callContext.savedPC = gasLeft, pc
 							callContext.Stack.pushRef().SetBytes(code[pc+1 : end])
 							gasLeft, pc = callContext.gas, callContext.savedPC
-							pc = pc + uint64(op-PUSH0)
+							pc = end - 1
 							pc++
 							continue run
 						}
 						setBytes32Masked(callContext.Stack.pushRef(), (*[32]byte)(code[end-32:end]), &pushMasks[uint64(op-PUSH0)])
-						pc = pc + uint64(op-PUSH0)
+						pc = end - 1
 						pc++
 						continue run
 					}
@@ -393,18 +396,18 @@ run:
 					startMin := min(int(pc+1), codeLen)
 					endMin := min(startMin+int(op-PUSH0), codeLen)
 
+					missing := int(op-PUSH0) - (endMin - startMin)
+
 					integer := callContext.Stack.pushRef()
 					callContext.gas, callContext.savedPC = gasLeft, pc
 					integer.SetBytes(callContext.Contract.Code[startMin:endMin])
 					gasLeft, pc = callContext.gas, callContext.savedPC
-
-					if missing := int(op-PUSH0) - (endMin - startMin); missing > 0 {
+					if missing > 0 {
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						integer.ILsh(uint(8 * missing))
 						gasLeft, pc = callContext.gas, callContext.savedPC
 					}
-
-					pc += uint64(op - PUSH0)
+					pc = end - 1
 					pc++
 					continue run
 				}

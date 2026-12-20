@@ -443,7 +443,7 @@ func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 		if o.grow != "" {
 			// The grow call is out of line: gasLeft and pc go through callContext around it, as saveAroundCalls does.
 			stackCond = append(stackCond, "gasLeft >= "+gas)
-			code += fmt.Sprintf("if %s {\ncallContext.gas, callContext.savedPC = gasLeft, pc\ngrown := %s\ngasLeft, pc = callContext.gas, callContext.savedPC\nif grown {\ngasLeft -= %s\n%s\n}\n}\n", strings.Join(stackCond, " && "), o.grow, gas, body)
+			code += fmt.Sprintf("if %s {\ncallContext.gas, callContext.savedPC = gasLeft, pc\ngrown := %s\ngasLeft, pc = callContext.gas, callContext.savedPC\nop = contract.GetOp(pc)\nif grown {\ngasLeft -= %s\n%s\n}\n}\n", strings.Join(stackCond, " && "), o.grow, gas, body)
 		}
 		// Ops with the same code share a case: each case deepens run's compare tree.
 		if n := len(codes); n > 0 && codes[n-1] == code {
