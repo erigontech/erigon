@@ -18,6 +18,7 @@ package dnsdisc
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"time"
@@ -70,7 +71,9 @@ func lookupTXT(ctx context.Context, domain, ns string, timeout time.Duration) ([
 	if err != nil {
 		// err can wrap a "not found" error for the host of the nameserver. The outer error keeps isNXDomain from
 		// reading it as a missing domain.
-		return nil, 0, &net.DNSError{UnwrapErr: err, Err: err.Error(), Name: domain, Server: ns}
+		var netErr net.Error
+		isTimeout := errors.As(err, &netErr) && netErr.Timeout()
+		return nil, 0, &net.DNSError{UnwrapErr: err, Err: err.Error(), Name: domain, Server: ns, IsTimeout: isTimeout}
 	}
 
 	switch resp.Rcode {

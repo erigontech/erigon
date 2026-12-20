@@ -232,6 +232,17 @@ func TestResolverAllNameserversFail(t *testing.T) {
 	require.False(t, isNXDomain(err))
 }
 
+func TestResolverReportsTimeout(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	_, _, err := testResolver(startNameserver(t, silent, nil)).LookupTXT(ctx, "nodes.example.org")
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout())
+}
+
 func TestResolverStopsWhenCanceled(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
