@@ -644,6 +644,55 @@ func TestSharedDomain_MergeFlushesValuesInWriteOrder(t *testing.T) {
 	}
 }
 
+func TestSharedDomain_FlushBufferedThenFlushKeepsWriteOrder(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	ctx := t.Context()
+	db := newTestDb(t, 4)
+	rwTx, err := db.BeginTemporalRw(ctx)
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	sd, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+
+	addr := common.HexToAddress("0xdac17f958d2ee523a2206206994597c13d831ec7")
+	key := addr[:]
+	older, newest := []byte{0x14}, []byte{0x15}
+	require.NoError(t, sd.DomainPut(kv.AccountsDomain, rwTx, key, older, 4, nil))
+	require.NoError(t, sd.FlushBuffered(ctx, rwTx))
+	got, _, err := rwTx.GetLatest(kv.AccountsDomain, key, kv.GetLatestOptions{})
+	require.NoError(t, err)
+	require.Equal(t, older, got, "FlushBuffered writes the buffered value")
+
+	require.NoError(t, sd.DomainPut(kv.AccountsDomain, rwTx, key, newest, 5, older))
+	require.NoError(t, sd.Flush(ctx, rwTx))
+	got, _, err = rwTx.GetLatest(kv.AccountsDomain, key, kv.GetLatestOptions{})
+	require.NoError(t, err)
+	require.Equal(t, newest, got, "a later write to the same step wins")
+	got, ok, err := rwTx.GetAsOf(kv.AccountsDomain, key, 5)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, older, got, "history written by FlushBuffered")
+}
+
+func TestSharedDomain_FlushBufferedRefusesAnUnwoundBatch(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	ctx := t.Context()
+	db := newTestDb(t, 4)
+	rwTx, err := db.BeginTemporalRw(ctx)
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	sd, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+
+	addr := common.HexToAddress("0xdac17f958d2ee523a2206206994597c13d831ec7")
+	key := addr[:]
+	require.NoError(t, sd.DomainPut(kv.AccountsDomain, rwTx, key, []byte{1}, 4, nil))
+	sd.Unwind(6, nil)
+	require.Error(t, sd.FlushBuffered(ctx, rwTx))
+}
+
 func TestSharedDomain_MergeKeepsReceiverRowsWrittenAfterItsUnwind(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 

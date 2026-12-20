@@ -306,39 +306,24 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		_, err := pruner.pruneStages(ctx, tx, initialCycle, 0)
 		return err
 	}
-	// From the second batch on, a batch executes over roTx while pruning prunes and commits in its own write tx. The
-	// batch then commits in a new write tx.
+	// From the second batch on, a batch executes over roTx while writer prunes, then flushes the batch's writes into
+	// the batch's write tx and commits it at the batch end.
 	var roTx kv.TemporalTx
-	var pruning *startupPrune
+	var writer *startupWriter
 	releaseRoTx := func() {
 		if roTx != nil {
 			roTx.Rollback()
 			roTx = nil
 		}
 	}
-	stopPrune := func() {
-		if pruning != nil {
-			pruning.stop()
-			pruning = nil
+	stopWriter := func() {
+		if writer != nil {
+			writer.stop()
+			writer = nil
 		}
 		releaseRoTx()
 	}
-	defer stopPrune()
-	commitInNewTx := func(commit func(kv.TemporalRwTx) error) error {
-		err := pruning.wait()
-		pruning = nil
-		if err != nil {
-			return fmt.Errorf("prune: %w", err)
-		}
-		// While the batch's read tx is open, MDBX can not reuse the pages that prune freed.
-		releaseRoTx()
-		tx, err := pe.db.BeginTemporalRw(ctx) //nolint:gocritic
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		return commit(tx)
-	}
+	defer stopWriter()
 	tx, doms, err = pe.RunLoop(ctx, doms, tx, RunLoopConfig{
 		InitialCycle: initialCycle,
 		PruneFn: func(ctx context.Context, initialCycle bool, rwtx kv.TemporalRwTx, sd *execctx.SharedDomains) error {
@@ -364,7 +349,8 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			if roTx == nil {
 				err = commit(tx)
 			} else {
-				err = commitInNewTx(commit)
+				err = writer.commitBatch(commit)
+				writer = nil
 			}
 			releaseRoTx()
 			if err != nil {
@@ -393,7 +379,9 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 				newSD.Close()
 				return nil, nil, err
 			}
-			pruning = startPrune(ctx, pe.db, prune)
+			writer = startWriter(ctx, pe.db, prune, func(ctx context.Context, tx kv.RwTx) error {
+				return newSD.FlushBuffered(ctx, tx)
+			})
 			tx = newSD.BlockOverlay()
 			hook.NotifySyncState(roTx)
 			return tx, newSD, nil
@@ -410,7 +398,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			return sawZeroBlocksTimes > 2, nil
 		},
 	})
-	stopPrune() // the rejected-tail cleanup needs the write tx
+	stopWriter() // the rejected-tail cleanup needs the write tx
 	if err != nil {
 		bad, ok := errors.AsType[*stagedsync.RejectedBlockError](err)
 		if !ok {

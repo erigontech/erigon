@@ -21,6 +21,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/maphash"
 	"maps"
@@ -75,6 +76,9 @@ type TemporalMemBatch struct {
 
 	domainWriters [kv.DomainLen]*DomainBufferedWriter
 	iiWriters     []*InvertedIndexBufferedWriter
+	// writerMu[d] and iiMu guard domainWriters[d] and iiWriters against FlushBuffered, which runs on another goroutine.
+	writerMu [kv.DomainLen]sync.Mutex
+	iiMu     sync.Mutex
 
 	pastDomainWriters [kv.DomainLen][]*DomainBufferedWriter
 	pastIIWriters     []*InvertedIndexBufferedWriter
@@ -222,6 +226,8 @@ func (sd *TemporalMemBatch) DomainDel(domain kv.Domain, k string, txNum uint64, 
 func (sd *TemporalMemBatch) PutCommitmentBranchDiff(k string, v []byte, txNum uint64, preval []byte, diff *kv.DomainDiff) error {
 	sameTxNumUpdate := sd.putLatest(kv.CommitmentDomain, k, bytes.Clone(v), txNum)
 	kb := common.ToBytesZeroCopy(k)
+	sd.writerMu[kv.CommitmentDomain].Lock()
+	defer sd.writerMu[kv.CommitmentDomain].Unlock()
 	if sameTxNumUpdate {
 		return sd.domainWriters[kv.CommitmentDomain].addValue(kb, v, kv.Step(txNum/sd.stepSize))
 	}
@@ -340,6 +346,7 @@ func (sd *TemporalMemBatch) writeCommitmentOps(flat []*commitment.BranchDelta, s
 	lo := 0
 	var err error
 	for hi := range ready {
+		sd.writerMu[kv.CommitmentDomain].Lock()
 		for i := lo; i < hi && err == nil; i++ {
 			d := flat[i]
 			switch {
@@ -351,6 +358,7 @@ func (sd *TemporalMemBatch) writeCommitmentOps(flat []*commitment.BranchDelta, s
 				err = writer.PutWithPrevDiff(d.Key, d.Data, txNum, d.Prev, diff)
 			}
 		}
+		sd.writerMu[kv.CommitmentDomain].Unlock()
 		lo = hi
 	}
 	return err
@@ -360,6 +368,8 @@ func (sd *TemporalMemBatch) putHistory(domain kv.Domain, k, v []byte, txNum uint
 	// A same-txNum update only rewrites the value: history and the unwind diff
 	// record the value as of BEFORE txNum, which the first write already did —
 	// this write's preval is the intra-txNum intermediate, not a real prev.
+	sd.writerMu[domain].Lock()
+	defer sd.writerMu[domain].Unlock()
 	if sameTxNumUpdate {
 		return sd.domainWriters[domain].addValue(k, v, kv.Step(txNum/sd.stepSize))
 	}
@@ -631,17 +641,21 @@ func (sd *TemporalMemBatch) GetChangesetAccumulator() *changeset.StateChangeSet 
 func (sd *TemporalMemBatch) SetChangesetAccumulator(acc *changeset.StateChangeSet) {
 	sd.currentChangesAccumulator = acc
 	for idx := range sd.domainWriters {
+		sd.writerMu[idx].Lock()
 		if sd.currentChangesAccumulator == nil {
 			sd.domainWriters[idx].SetDiff(nil)
 		} else {
 			sd.domainWriters[idx].SetDiff(&sd.currentChangesAccumulator.Diffs[idx])
 		}
+		sd.writerMu[idx].Unlock()
 	}
 }
 
 // SetCommitmentDiff redirects only the commitment writer's diff, leaving every
 // other domain writer pointed at the live accumulator.
 func (sd *TemporalMemBatch) SetCommitmentDiff(acc *changeset.StateChangeSet) {
+	sd.writerMu[kv.CommitmentDomain].Lock()
+	defer sd.writerMu[kv.CommitmentDomain].Unlock()
 	if acc == nil {
 		sd.domainWriters[kv.CommitmentDomain].SetDiff(nil)
 		return
@@ -650,10 +664,14 @@ func (sd *TemporalMemBatch) SetCommitmentDiff(acc *changeset.StateChangeSet) {
 }
 
 func (sd *TemporalMemBatch) CommitmentDiff() *kv.DomainDiff {
+	sd.writerMu[kv.CommitmentDomain].Lock()
+	defer sd.writerMu[kv.CommitmentDomain].Unlock()
 	return sd.domainWriters[kv.CommitmentDomain].Diff()
 }
 
 func (sd *TemporalMemBatch) SetCommitmentDiffRaw(d *kv.DomainDiff) {
+	sd.writerMu[kv.CommitmentDomain].Lock()
+	defer sd.writerMu[kv.CommitmentDomain].Unlock()
 	sd.domainWriters[kv.CommitmentDomain].SetDiff(d)
 }
 
@@ -833,6 +851,8 @@ func (sd *TemporalMemBatch) detachPreUnwindWriters() {
 }
 
 func (sd *TemporalMemBatch) IndexAdd(table kv.InvertedIdx, key []byte, txNum uint64) (err error) {
+	sd.iiMu.Lock()
+	defer sd.iiMu.Unlock()
 	for _, writer := range sd.iiWriters {
 		if writer.name == table {
 			return writer.Add(key, txNum)
@@ -1068,6 +1088,37 @@ func (sd *TemporalMemBatch) Flush(ctx context.Context, tx kv.RwTx, opts ...kv.Fl
 	return nil
 }
 
+// FlushBuffered writes what the domain and index writers buffered so far to tx, while writes go on into new
+// buffers. Flush writes the rest later. It needs a batch with no merged or unwound writers: Flush writes those
+// first, so they would overwrite newer values written here.
+func (sd *TemporalMemBatch) FlushBuffered(ctx context.Context, tx kv.RwTx) error {
+	sd.rlockAllDomains()
+	merged := sd.unwindToTxNum != 0 || len(sd.pastIIWriters) > 0 || len(sd.preUnwindIIWriters) > 0 ||
+		slices.ContainsFunc(sd.pastDomainWriters[:], func(ws []*DomainBufferedWriter) bool { return len(ws) > 0 }) ||
+		slices.ContainsFunc(sd.preUnwindDomainWriters[:], func(ws []*DomainBufferedWriter) bool { return len(ws) > 0 })
+	sd.runlockAllDomains()
+	if merged {
+		return errors.New("FlushBuffered: batch has merged or unwound writers")
+	}
+	var ds [kv.DomainLen][]*DomainBufferedWriter
+	for d, w := range sd.domainWriters {
+		sd.writerMu[d].Lock()
+		if w != nil {
+			ds[d] = []*DomainBufferedWriter{w.detach()}
+		}
+		sd.writerMu[d].Unlock()
+	}
+	sd.iiMu.Lock()
+	iis := make([]*InvertedIndexBufferedWriter, 0, len(sd.iiWriters))
+	for _, w := range sd.iiWriters {
+		if w != nil {
+			iis = append(iis, w.detach())
+		}
+	}
+	sd.iiMu.Unlock()
+	return flushWriterLists(ctx, tx, &ds, iis, 0)
+}
+
 func (sd *TemporalMemBatch) flushDiffSet(_ context.Context, tx kv.RwTx) error {
 	for key, changeSet := range sd.pastChangesAccumulator {
 		blockNum := binary.BigEndian.Uint64(common.ToBytesZeroCopy(key[:8]))
@@ -1133,6 +1184,8 @@ func (sd *TemporalMemBatch) flushWriters(ctx context.Context, tx kv.RwTx) error 
 }
 
 func (sd *TemporalMemBatch) DiscardWrites(domain kv.Domain) {
+	sd.writerMu[domain].Lock()
+	defer sd.writerMu[domain].Unlock()
 	sd.domainWriters[domain].discard = true
 	sd.domainWriters[domain].h.discard = true
 	for _, w := range slices.Concat(sd.pastDomainWriters[domain], sd.preUnwindDomainWriters[domain]) {

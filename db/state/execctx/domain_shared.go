@@ -1165,6 +1165,16 @@ func (sd *SharedDomains) Close() {
 // commit — and Commit collects its cache updates only from its own flush, so
 // an earlier plain Flush's keys would never be applied. Cache-less callers
 // may Flush and commit themselves.
+type bufferedFlusher interface {
+	FlushBuffered(ctx context.Context, tx kv.RwTx) error
+}
+
+// FlushBuffered writes the domain and index writes buffered so far to tx while execution goes on. tx is not
+// committed: Commit writes the rest and commits once.
+func (sd *SharedDomains) FlushBuffered(ctx context.Context, tx kv.RwTx) error {
+	return sd.mem.(bufferedFlusher).FlushBuffered(ctx, tx)
+}
+
 func (sd *SharedDomains) Flush(ctx context.Context, tx kv.RwTx) error {
 	defer mxFlushTook.ObserveDuration(time.Now())
 	return sd.flushMem(ctx, tx)

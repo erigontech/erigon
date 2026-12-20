@@ -146,6 +146,19 @@ func TestStartupBatchExecutesWhilePruneWaits(t *testing.T) {
 	require.Equal(t, 1+2*(last-1), o.db.writes, "after the first batch, a prune tx and a commit tx per batch")
 }
 
+func TestStartupBatchFlushedWhileItExecutesCommitsItsWrites(t *testing.T) {
+	const last = 4
+	o := newOverlapTest(t, last, func(o *overlapTest, batch uint64) error {
+		if batch == 2 {
+			o.db.gate <- nil
+			time.Sleep(startupFlushEvery + startupFlushEvery/2) // the writer flushes the batch's buffered writes
+		}
+		return nil
+	})
+	require.NoError(t, o.run())
+	require.Equal(t, uint64(last), o.committedBatch(t))
+}
+
 func TestStartupKeepsCommittedBatchesWhenABatchFails(t *testing.T) {
 	stageErr := errors.New("batch failed")
 	o := newOverlapTest(t, 5, func(o *overlapTest, batch uint64) error {
@@ -182,38 +195,66 @@ func stageProgress(t *testing.T, db kv.RoDB, stage stages.SyncStage) (progress u
 	return progress
 }
 
-func TestStartupPruneCommitsInItsOwnTx(t *testing.T) {
+func noFlush(context.Context, kv.RwTx) error { return nil }
+
+func TestStartupWriterCommitsPruneBeforeTheBatch(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
-	p := startPrune(t.Context(), db, func(_ context.Context, tx kv.RwTx) error {
+	w := startWriter(t.Context(), db, func(_ context.Context, tx kv.RwTx) error {
 		return stages.SaveStageProgress(tx, stages.Execution, 1)
-	})
-	require.NoError(t, p.wait())
-	require.Equal(t, uint64(1), stageProgress(t, db, stages.Execution))
+	}, noFlush)
+	require.NoError(t, w.commitBatch(func(tx kv.TemporalRwTx) error {
+		require.Equal(t, uint64(1), stageProgress(t, db, stages.Execution), "prune commits before the batch")
+		return tx.Commit()
+	}))
 }
 
-func TestStartupPruneRollsBackWhenItFails(t *testing.T) {
+func TestStartupWriterFlushesIntoTheBatchTx(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	flushed := make(chan struct{})
+	var flushes int
+	w := startWriter(t.Context(), db, noFlush, func(_ context.Context, tx kv.RwTx) error {
+		if flushes++; flushes == 1 {
+			defer close(flushed)
+		}
+		return stages.SaveStageProgress(tx, stages.Execution, 7)
+	})
+	<-flushed
+	require.Zero(t, stageProgress(t, db, stages.Execution), "flushed writes stay invisible until the batch commits")
+	require.NoError(t, w.commitBatch(func(tx kv.TemporalRwTx) error {
+		progress, err := stages.GetStageProgress(tx, stages.Execution)
+		require.NoError(t, err)
+		require.Equal(t, uint64(7), progress, "the batch commits in the tx the flush wrote to")
+		return tx.Commit()
+	}))
+	require.Equal(t, uint64(7), stageProgress(t, db, stages.Execution))
+}
+
+func TestStartupWriterRollsBackWhenPruneFails(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	pruneErr := errors.New("prune failed")
-	p := startPrune(t.Context(), db, func(_ context.Context, tx kv.RwTx) error {
+	w := startWriter(t.Context(), db, func(_ context.Context, tx kv.RwTx) error {
 		require.NoError(t, stages.SaveStageProgress(tx, stages.Execution, 1))
 		return pruneErr
-	})
-	require.ErrorIs(t, p.wait(), pruneErr)
+	}, noFlush)
+	require.ErrorIs(t, w.commitBatch(func(kv.TemporalRwTx) error {
+		require.FailNow(t, "the batch must not commit after a failed prune")
+		return nil
+	}), pruneErr)
 	require.Zero(t, stageProgress(t, db, stages.Execution), "prune changes must not be durable")
 }
 
-func TestStartupPruneStopCancelsIt(t *testing.T) {
+func TestStartupWriterStopCancelsIt(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	pruning := make(chan struct{})
-	p := startPrune(t.Context(), db, func(ctx context.Context, _ kv.RwTx) error {
+	w := startWriter(t.Context(), db, func(ctx context.Context, _ kv.RwTx) error {
 		close(pruning)
 		<-ctx.Done()
 		return ctx.Err()
-	})
+	}, noFlush)
 	<-pruning
 	stopped := make(chan struct{})
 	go func() {
-		p.stop()
+		w.stop()
 		close(stopped)
 	}()
 	select {
@@ -223,13 +264,13 @@ func TestStartupPruneStopCancelsIt(t *testing.T) {
 	}
 }
 
-func TestStartupPruneWaitKeepsBackgroundWorkRunning(t *testing.T) {
+func TestStartupWriterCommitKeepsBackgroundWorkRunning(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	var pruneCtxErr func() error
-	p := startPrune(t.Context(), db, func(ctx context.Context, _ kv.RwTx) error {
+	w := startWriter(t.Context(), db, func(ctx context.Context, _ kv.RwTx) error {
 		pruneCtxErr = ctx.Err
 		return nil
-	})
-	require.NoError(t, p.wait())
+	}, noFlush)
+	require.NoError(t, w.commitBatch(func(tx kv.TemporalRwTx) error { return tx.Commit() }))
 	require.NoError(t, pruneCtxErr(), "block retirement started by the prune runs on its context")
 }
