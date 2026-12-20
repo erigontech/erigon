@@ -21,19 +21,17 @@ import (
 	"net"
 	"sync"
 	"time"
-
-	"github.com/miekg/dns"
-
-	"github.com/erigontech/erigon/common/dnsutil"
 )
 
-// TTLDNSDialer is a DialContext-compatible resolver that caches A/AAAA record
-// lookups for the duration of their actual DNS TTL.  Entries are refreshed
-// lazily on demand — no background goroutine is needed.
+const dnsCacheTTL = time.Minute
+
+// TTLDNSDialer is a DialContext-compatible resolver that caches address lookups
+// for dnsCacheTTL. Entries are refreshed lazily on demand — no background
+// goroutine is needed.
 type TTLDNSDialer struct {
-	mu    sync.RWMutex
-	ns    *dnsutil.NameserverConfig
-	cache map[string]ttlEntry
+	mu       sync.RWMutex
+	resolver *net.Resolver
+	cache    map[string]ttlEntry
 }
 
 type ttlEntry struct {
@@ -41,16 +39,15 @@ type ttlEntry struct {
 	expiry time.Time
 }
 
-// NewTTLDNSDialer creates a dialer that uses the system nameservers, refreshing
-// them lazily when the underlying OS configuration changes.
+// NewTTLDNSDialer creates a dialer that uses the system resolver.
 func NewTTLDNSDialer() *TTLDNSDialer {
 	return &TTLDNSDialer{
-		ns:    dnsutil.NewNameserverConfig(),
-		cache: make(map[string]ttlEntry),
+		resolver: net.DefaultResolver,
+		cache:    make(map[string]ttlEntry),
 	}
 }
 
-// DialContext resolves host to an IP address (honouring the DNS TTL cache) and
+// DialContext resolves host to an IP address (using the cache) and
 // then dials the resulting address.  It tries each resolved IP in turn and
 // returns the first successful connection.
 func (d *TTLDNSDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -93,105 +90,18 @@ func (d *TTLDNSDialer) lookupCached(ctx context.Context, host string) ([]string,
 	d.mu.RUnlock()
 
 	// Slow path: DNS lookup.
-	addrs, ttl, err := d.resolve(ctx, host)
+	ips, err := d.resolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, err
 	}
+	addrs := make([]string, len(ips))
+	for i, ip := range ips {
+		addrs[i] = ip.String()
+	}
 
 	d.mu.Lock()
-	d.cache[host] = ttlEntry{addrs: addrs, expiry: time.Now().Add(ttl)}
+	d.cache[host] = ttlEntry{addrs: addrs, expiry: time.Now().Add(dnsCacheTTL)}
 	d.mu.Unlock()
 
 	return addrs, nil
-}
-
-// resolve queries A records first; if that yields no addresses it falls back
-// to AAAA.  Returns all found addresses and the minimum TTL across all records.
-func (d *TTLDNSDialer) resolve(ctx context.Context, host string) ([]string, time.Duration, error) {
-	addrs, ttl, err := d.queryRR(ctx, host, dns.TypeA)
-	if err == nil && len(addrs) > 0 {
-		return addrs, ttl, nil
-	}
-	return d.queryRR(ctx, host, dns.TypeAAAA)
-}
-
-const ttlDialMaxTimeout = 5 * time.Second
-
-func (d *TTLDNSDialer) queryRR(ctx context.Context, host string, qtype uint16) ([]string, time.Duration, error) {
-	if !dns.IsFqdn(host) {
-		host += "."
-	}
-	msg := new(dns.Msg)
-	msg.SetQuestion(host, qtype)
-	msg.RecursionDesired = true
-
-	timeout := ttlDialMaxTimeout
-	if dl, ok := ctx.Deadline(); ok {
-		if rem := time.Until(dl); rem < timeout {
-			timeout = rem
-		}
-	}
-
-	client := &dns.Client{Timeout: timeout}
-
-	var (
-		resp *dns.Msg
-		err  error
-	)
-	for _, ns := range d.ns.Get() {
-		resp, _, err = client.ExchangeContext(ctx, msg, ns)
-		if err == nil {
-			break
-		}
-	}
-	if err != nil {
-		return nil, 0, err
-	}
-
-	switch resp.Rcode {
-	case dns.RcodeNameError:
-		return nil, 0, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
-	case dns.RcodeSuccess:
-		// handled below
-	default:
-		return nil, 0, &net.DNSError{Err: dns.RcodeToString[resp.Rcode], Name: host}
-	}
-
-	// TCP fallback when the UDP response was truncated.
-	if resp.Truncated {
-		tcpClient := &dns.Client{Net: "tcp", Timeout: timeout}
-		for _, ns := range d.ns.Get() {
-			resp, _, err = tcpClient.ExchangeContext(ctx, msg, ns)
-			if err == nil {
-				break
-			}
-		}
-		if err != nil {
-			return nil, 0, err
-		}
-	}
-
-	maxInitialTTL := time.Duration(^uint32(0)) * time.Second
-	minTTL := maxInitialTTL
-
-	var addrs []string
-	for _, rr := range resp.Answer {
-		if ttl := time.Duration(rr.Header().Ttl) * time.Second; ttl < minTTL {
-			minTTL = ttl
-		}
-		switch r := rr.(type) {
-		case *dns.A:
-			addrs = append(addrs, r.A.String())
-		case *dns.AAAA:
-			addrs = append(addrs, r.AAAA.String())
-		}
-	}
-	if len(addrs) == 0 {
-		// NOERROR but no address records — caller will try the other record type.
-		return nil, 0, nil
-	}
-	if minTTL == maxInitialTTL {
-		minTTL = 5 * time.Minute // safety fallback if no TTL was present
-	}
-	return addrs, minTTL, nil
 }
