@@ -862,9 +862,9 @@ func (sdc *SharedDomainsCommitmentContext) warmupTrieContextFactory(db kv.Tempor
 	}
 }
 
-// concurrentTrieContextFactory is like warmupTrieContextFactory but blocking, and also creates a per-goroutine
-// etl.Collector on the first PutBranch so that writes are isolated (no shared writer race).
-// Returns the factory and a drain function that collects all created collectors.
+// concurrentTrieContextFactory takes no read-tx slot for readers that share the source.
+// Otherwise it waits for a slot or, in v3 with kv.WithNonBlockingAcquire, returns nil, nil at the limit.
+// The drain function collects the etl.Collector each worker creates on its first PutBranch.
 func (sdc *SharedDomainsCommitmentContext) concurrentTrieContextFactory(foldCtx context.Context, db kv.TemporalRoDB, pin kv.TemporalFilesPin, tx kv.TemporalTx, txNum uint64, main *TrieContext) (commitment.TrieContextFactory, func() []*etl.Collector) {
 	stepSize := sdc.sharedDomains.StepSize()
 	var mu sync.Mutex
