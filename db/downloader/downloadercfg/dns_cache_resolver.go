@@ -18,6 +18,7 @@ package downloadercfg
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"time"
@@ -31,9 +32,9 @@ import (
 // lookups for the duration of their actual DNS TTL.  Entries are refreshed
 // lazily on demand — no background goroutine is needed.
 type TTLDNSDialer struct {
-	mu    sync.RWMutex
-	ns    *dnsutil.NameserverConfig
-	cache map[string]ttlEntry
+	mu          sync.RWMutex
+	nameservers func() []string
+	cache       map[string]ttlEntry
 }
 
 type ttlEntry struct {
@@ -45,8 +46,8 @@ type ttlEntry struct {
 // them lazily when the underlying OS configuration changes.
 func NewTTLDNSDialer() *TTLDNSDialer {
 	return &TTLDNSDialer{
-		ns:    dnsutil.NewNameserverConfig(),
-		cache: make(map[string]ttlEntry),
+		nameservers: dnsutil.NewNameserverConfig().Get,
+		cache:       make(map[string]ttlEntry),
 	}
 }
 
@@ -117,35 +118,39 @@ func (d *TTLDNSDialer) resolve(ctx context.Context, host string) ([]string, time
 
 const ttlDialMaxTimeout = 5 * time.Second
 
-func (d *TTLDNSDialer) queryRR(ctx context.Context, host string, qtype uint16) ([]string, time.Duration, error) {
-	if !dns.IsFqdn(host) {
-		host += "."
-	}
-	msg := new(dns.Msg)
-	msg.SetQuestion(host, qtype)
-	msg.RecursionDesired = true
-
-	timeout := ttlDialMaxTimeout
-	if dl, ok := ctx.Deadline(); ok {
-		if rem := time.Until(dl); rem < timeout {
-			timeout = rem
+// queryRR tries the nameservers in order until one gives a definitive answer. Each one gets an equal share of the time
+// that is left, so that a silent one can't use up all of it.
+func (d *TTLDNSDialer) queryRR(ctx context.Context, host string, qtype uint16) (addrs []string, ttl time.Duration, err error) {
+	servers := d.nameservers()
+	for i, ns := range servers {
+		timeout := ttlDialMaxTimeout
+		if dl, ok := ctx.Deadline(); ok {
+			timeout = min(timeout, time.Until(dl)/time.Duration(len(servers)-i))
 		}
-	}
-
-	client := &dns.Client{Timeout: timeout}
-
-	var (
-		resp *dns.Msg
-		err  error
-	)
-	for _, ns := range d.ns.Get() {
-		resp, _, err = client.ExchangeContext(ctx, msg, ns)
-		if err == nil {
+		addrs, ttl, err = queryNameserver(ctx, dns.Fqdn(host), qtype, ns, timeout)
+		var dnsErr *net.DNSError
+		if err == nil || errors.As(err, &dnsErr) && dnsErr.IsNotFound {
 			break
 		}
 	}
+	return addrs, ttl, err
+}
+
+func queryNameserver(ctx context.Context, host string, qtype uint16, ns string, timeout time.Duration) ([]string, time.Duration, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	msg := new(dns.Msg)
+	msg.SetQuestion(host, qtype)
+
+	resp, _, err := (&dns.Client{Timeout: timeout}).ExchangeContext(ctx, msg, ns)
+	if err == nil && resp.Truncated {
+		resp, _, err = (&dns.Client{Net: "tcp", Timeout: timeout}).ExchangeContext(ctx, msg, ns)
+	}
 	if err != nil {
-		return nil, 0, err
+		// err can wrap a "not found" error for the host of the nameserver. The outer error keeps queryRR from reading
+		// it as a missing host.
+		return nil, 0, &net.DNSError{UnwrapErr: err, Err: err.Error(), Name: host, Server: ns}
 	}
 
 	switch resp.Rcode {
@@ -155,20 +160,6 @@ func (d *TTLDNSDialer) queryRR(ctx context.Context, host string, qtype uint16) (
 		// handled below
 	default:
 		return nil, 0, &net.DNSError{Err: dns.RcodeToString[resp.Rcode], Name: host}
-	}
-
-	// TCP fallback when the UDP response was truncated.
-	if resp.Truncated {
-		tcpClient := &dns.Client{Net: "tcp", Timeout: timeout}
-		for _, ns := range d.ns.Get() {
-			resp, _, err = tcpClient.ExchangeContext(ctx, msg, ns)
-			if err == nil {
-				break
-			}
-		}
-		if err != nil {
-			return nil, 0, err
-		}
 	}
 
 	maxInitialTTL := time.Duration(^uint32(0)) * time.Second
