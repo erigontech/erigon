@@ -69,35 +69,46 @@ func (t *rlpxTransport) ReadMsg() (Msg, error) {
 	code, data, wireSize, err := t.conn.Read()
 	if err == nil {
 		// Protocol messages are dispatched to subprotocol handlers asynchronously,
-		// but package rlpx may reuse the returned 'data' buffer on the next call
-		// to Read. Copy the message data to avoid this being an issue.
-		data = bytes.Clone(data)
+		// but package rlpx may reuse the returned 'data' buffer on the next call to
+		// Read. Copy the message data.
 		msg = Msg{
 			ReceivedAt: time.Now(),
 			Code:       code,
-			Size:       uint32(len(data)),
 			meterSize:  uint32(wireSize),
-			Payload:    bytes.NewReader(data),
 		}
+		msg.copyData(data)
 	}
 	return msg, err
+}
+
+// readMsgPool recycles ReadMsg payload buffers. Msg.Release drops a buffer
+// above maxPooledMsgCap, so one large message does not stay pooled.
+var readMsgPool = sync.Pool{New: func() any { return new([]byte) }}
+
+const maxPooledMsgCap = 256 << 10
+
+// copyData copies data into a pooled buffer that Release returns, or, above
+// maxPooledMsgCap, into a new one, so a large message takes no pooled buffer.
+func (msg *Msg) copyData(data []byte) {
+	if len(data) > maxPooledMsgCap {
+		msg.Data, msg.buf = bytes.Clone(data), nil
+		return
+	}
+	msg.buf = readMsgPool.Get().(*[]byte)
+	*msg.buf = append((*msg.buf)[:0], data...)
+	msg.Data = *msg.buf
 }
 
 func (t *rlpxTransport) WriteMsg(msg Msg) error {
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 
-	// Copy message data to write buffer.
-	t.wbuf.Reset()
-	if _, err := io.CopyN(&t.wbuf, msg.Payload, int64(msg.Size)); err != nil {
-		return err
-	}
-
-	// Write the message.
+	// Write the message. The payload is held by value on the Msg, so it is written
+	// directly without a staging copy.
 	if err := t.conn.SetWriteDeadline(time.Now().Add(frameWriteTimeout)); err != nil {
 		return err
 	}
-	size, err := t.conn.Write(msg.Code, t.wbuf.Bytes())
+	size, err := t.conn.Write(msg.Code, msg.Data)
 	if err != nil {
 		return err
 	}
@@ -161,13 +172,14 @@ func readProtocolHandshake(rw MsgReader) (*protoHandshake, error) {
 	if err != nil {
 		return nil, err
 	}
-	if msg.Size > baseProtocolMaxMsgSize {
+	defer msg.Release()
+	if len(msg.Data) > baseProtocolMaxMsgSize {
 		return nil, errors.New("message too big")
 	}
 	if msg.Code == discMsg {
 		// Disconnect before protocol handshake is valid according to the
 		// spec and we send it ourself if the post-handshake checks fail.
-		reason, _ := DisconnectMessagePayloadDecode(msg.Payload)
+		reason, _ := DisconnectMessagePayloadDecode(msg.Data)
 		return nil, reason
 	}
 	if msg.Code != handshakeMsg {
@@ -183,16 +195,7 @@ func readProtocolHandshake(rw MsgReader) (*protoHandshake, error) {
 	return &hs, nil
 }
 
-// maxDisconnectPayloadSize bounds how much of a disconnect message is read. A
-// well-formed reason is a few bytes; the cap stops a peer from forcing a large
-// allocation with an oversized final message.
-const maxDisconnectPayloadSize = 100
-
-func DisconnectMessagePayloadDecode(reader io.Reader) (DiscReason, error) {
-	data, err := io.ReadAll(io.LimitReader(reader, maxDisconnectPayloadSize))
-	if err != nil {
-		return DiscRequested, err
-	}
+func DisconnectMessagePayloadDecode(data []byte) (DiscReason, error) {
 	if len(data) == 0 {
 		return DiscRequested, nil
 	}

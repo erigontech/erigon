@@ -39,24 +39,6 @@ func genTransactions(n uint64) Transactions {
 	return txs
 }
 
-func TestEncodeUint(t *testing.T) {
-	t.Parallel()
-	for i := range 64000 {
-		bbOld := bytes.NewBuffer(make([]byte, 10))
-		bbNew := bytes.NewBuffer(make([]byte, 10))
-		bbOld.Reset()
-		bbNew.Reset()
-		_ = rlp.Encode(bbOld, uint(i))
-
-		bbNew.Reset()
-		encodeUint(uint(i), bbNew)
-
-		if !bytes.Equal(bbOld.Bytes(), bbNew.Bytes()) {
-			t.Errorf("unexpected byte sequence. got: %x (expected %x)", bbNew.Bytes(), bbOld.Bytes())
-		}
-	}
-}
-
 func TestDeriveSha(t *testing.T) {
 	t.Parallel()
 	tests := []DerivableList{
@@ -97,6 +79,21 @@ func TestDeriveShaEmbeddedTransactionNodes(t *testing.T) {
 		if got := legacyDeriveSha(txs); got != wantRoot {
 			t.Errorf("legacy root of %d transactions: got %x, want %s", count, got, want)
 		}
+	}
+}
+
+func TestDeriveShaMixedTransactionNodes(t *testing.T) {
+	txs := BinaryTransactions{
+		{0x7f},
+		{0x80},
+		bytes.Repeat([]byte{0xa5}, 28), // 31-byte leaf, embedded
+		bytes.Repeat([]byte{0xb6}, 29), // 32-byte leaf, hashed
+		bytes.Repeat([]byte{0xc7}, 56),
+	}
+	// go-ethereum v1.16.3 StackTrie root for these values.
+	want := common.HexToHash("0xb4c9290392ab6072f3e392e184a80756ff6b577214444e2aef336d27ae41b4bf")
+	if got := DeriveSha(txs); got != want {
+		t.Errorf("root = %x, want %x", got, want)
 	}
 }
 

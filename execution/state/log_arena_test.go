@@ -523,7 +523,7 @@ func TestGetLogsOfPastTxPanics(t *testing.T) {
 	ts.AddLog(&types.Log{Address: common.HexToAddress("0x2")})
 
 	require.Len(t, ts.GetRawLogs(5), 1, "the tail")
-	require.Empty(t, ts.GetRawLogs(9), "a later transaction emitted nothing")
+	require.Nil(t, ts.GetRawLogs(9), "a later transaction emitted nothing")
 	require.Panics(t, func() { ts.GetRawLogs(0) }, "the run has moved past tx 0")
 }
 

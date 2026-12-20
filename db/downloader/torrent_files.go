@@ -142,14 +142,9 @@ func (tf *AtomicTorrentFS) createFromMetaInfo(name string, mi *metainfo.MetaInfo
 
 // TODO: Refactor this to not return created? At this point all callers (could) assume the file does
 // not exist.
-func (tf *AtomicTorrentFS) CreateWithMetaInfo(info *metainfo.Info, additionalMetaInfo *metainfo.MetaInfo) (created bool, err error) {
-	name := info.Name
+func (tf *AtomicTorrentFS) Create(name string, mi *metainfo.MetaInfo) (created bool, err error) {
 	if !strings.HasSuffix(name, ".torrent") {
 		name += ".torrent"
-	}
-	mi, err := CreateMetaInfo(info, additionalMetaInfo)
-	if err != nil {
-		return false, err
 	}
 
 	tf.lock.Lock()

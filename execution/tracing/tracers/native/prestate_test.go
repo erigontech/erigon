@@ -44,11 +44,12 @@ var _ tracing.TransactionState = (*postTxIBS)(nil)
 // codeless-but-existent (EmptyCodeHash).
 type postTxIBS struct {
 	deletedAddr accounts.Address
+	err         error // returned by GetCode and GetState
 }
 
 func (m *postTxIBS) GetBalance(accounts.Address) (uint256.Int, error) { return uint256.Int{}, nil }
 func (m *postTxIBS) GetNonce(accounts.Address) (uint64, error)        { return 0, nil }
-func (m *postTxIBS) GetCode(accounts.Address) ([]byte, error)         { return nil, nil }
+func (m *postTxIBS) GetCode(accounts.Address) ([]byte, error)         { return nil, m.err }
 func (m *postTxIBS) GetCodeHash(addr accounts.Address) (accounts.CodeHash, error) {
 	if addr == m.deletedAddr {
 		return accounts.NilCodeHash, nil
@@ -57,7 +58,7 @@ func (m *postTxIBS) GetCodeHash(addr accounts.Address) (accounts.CodeHash, error
 }
 
 func (m *postTxIBS) GetState(accounts.Address, accounts.StorageKey) (uint256.Int, error) {
-	return uint256.Int{}, nil
+	return uint256.Int{}, m.err
 }
 func (m *postTxIBS) Exist(accounts.Address) (bool, error)             { return false, nil }
 func (m *postTxIBS) HasSelfdestructed(accounts.Address) (bool, error) { return false, nil }
@@ -74,11 +75,12 @@ func newTestPrestateTracer(cfg prestateTracerConfig) *prestateTracer {
 // fakeOpContext is a minimal tracing.OpContext carrying only a stack and the
 // executing contract address, as seen by OnOpcode.
 type fakeOpContext struct {
-	stack []uint256.Int
-	addr  accounts.Address
+	stack  []uint256.Int
+	addr   accounts.Address
+	memory []byte
 }
 
-func (c *fakeOpContext) MemoryData() []byte          { return nil }
+func (c *fakeOpContext) MemoryData() []byte          { return c.memory }
 func (c *fakeOpContext) StackData() []uint256.Int    { return c.stack }
 func (c *fakeOpContext) Gas() mdgas.MdGas            { return mdgas.MdGas{} }
 func (c *fakeOpContext) Caller() accounts.Address    { return c.addr }
@@ -87,6 +89,7 @@ func (c *fakeOpContext) CallValue() uint256.Int      { return uint256.Int{} }
 func (c *fakeOpContext) CallInput() []byte           { return nil }
 func (c *fakeOpContext) Code() []byte                { return nil }
 func (c *fakeOpContext) CodeHash() accounts.CodeHash { return accounts.EmptyCodeHash }
+func (c *fakeOpContext) RefundBeforeOpcode() uint64  { return 0 }
 
 // TestPrestateTracerOnOpcodeFaultedSkipsLookup verifies that an opcode invoked
 // with a non-nil err (fault path, e.g. out-of-gas at the opcode itself) does not

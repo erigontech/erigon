@@ -38,7 +38,7 @@ const (
 func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	req := &cltypes.BeaconBlocksByRangeRequest{}
 	if err := ssz_snappy.DecodeAndReadFixedSizeNoForkDigest(s, req, clparams.Phase0Version); err != nil {
-		return err
+		return replyInvalidRequestOnDecodeErr(s, err)
 	}
 
 	if req.StartSlot+req.Count < req.StartSlot {
@@ -59,6 +59,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	// later blocks. Search up to MAX_REQUEST_BLOCKS_DENEB slots and answer with at most
 	// MaxRequestsBlocks blocks; the spec allows a response with fewer blocks than requested.
 	endSlot := req.StartSlot + min(req.Count, c.beaconConfig.MaxRequestBlocksDeneb)
+	encoder := ssz_snappy.NewEncoder(s)
 	written := 0
 	for slot := req.StartSlot; slot < endSlot && written < MaxRequestsBlocks; slot++ {
 		block, err := c.beaconDB.ReadBlockBySlot(c.ctx, tx, slot)
@@ -85,7 +86,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			return err
 		}
 		// obtain block and write
-		if err := ssz_snappy.EncodeAndWrite(s, block); err != nil {
+		if err := encoder.Encode(block); err != nil {
 			return err
 		}
 		written++
@@ -102,10 +103,7 @@ func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
 	}
 	var req solid.HashListSSZ = solid.NewHashList(int(maxRoots))
 	if err := ssz_snappy.DecodeAndReadNoForkDigestMax(s, req, clparams.Phase0Version, maxRoots*length.Hash); err != nil {
-		if errors.Is(err, ssz_snappy.ErrPayloadExceedsLimit) {
-			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
-		}
-		return err
+		return replyInvalidRequestOnDecodeErr(s, err)
 	}
 
 	if req.Length() == 0 {

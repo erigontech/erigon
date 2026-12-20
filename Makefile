@@ -107,7 +107,8 @@ default_test_timeout      := 20m
 default_test_race_timeout := 60m
 
 GOTEST_PACKAGES = ./...
-GOTEST = $(GO_BUILD_ENV) GODEBUG=$(GODEBUG) GOTRACEBACK=1 $(GO) test $(GO_FLAGS) $(GOTEST_PACKAGES)
+GOTEST_CMD = $(GO_BUILD_ENV) GODEBUG=$(GODEBUG) GOTRACEBACK=1 $(GO) test
+GOTEST = $(GOTEST_CMD) $(GO_FLAGS) $(GOTEST_PACKAGES)
 
 GOINSTALL = go install -trimpath
 GOLANGCI = $(GO) tool -modfile=golangci-lint.mod golangci-lint
@@ -254,6 +255,20 @@ test-short: test-filtered
 test-all: override GO_FLAGS := -timeout $(default_test_timeout) $(GO_FLAGS)
 test-all: test-filtered
 
+## test-unwind:                       execution suites affected by commitment batching
+.PHONY: test-unwind
+test-unwind: override GOTEST_PACKAGES = ./execution/engineapi ./execution/execmodule ./execution/execmodule/execmoduletester ./execution/stagedsync ./execution/stagedsync/stageloop
+test-unwind: override GO_FLAGS := -timeout=20m -count=1 $(GO_FLAGS)
+test-unwind:
+	$(GOTEST)
+	$(GOTEST_CMD) -run '^TestRecreatedStorageBranchSurvivesNextBlock$$' $(GO_FLAGS) ./execution/tests
+
+.PHONY: test-reorg-schedules
+test-reorg-schedules: override GOTEST_PACKAGES = ./execution/engineapi
+test-reorg-schedules: override GO_FLAGS := -timeout=25m -count=1 -run '^TestEngineApiReorgSchedules$$' -v $(GO_FLAGS)
+test-reorg-schedules:
+	$(GOTEST)
+
 ## test-fixtures:                      download & verify all pinned test fixture tarballs
 .PHONY: test-fixtures
 test-fixtures: test-fixtures-cl
@@ -365,6 +380,10 @@ check-large-files:
 test-check-large-files:
 	@bash .github/workflows/scripts/check-large-files.test.sh
 
+## test-protected-paths:            test the protected-paths workflow script
+test-protected-paths:
+	@bash .github/workflows/scripts/protected-paths.test.sh
+
 ## test-group TEST_GROUP=<name>			run a named CI test group
 test-group: override GOTEST_PACKAGES = $(shell go list ./... | ./tools/test-groups packages $(TEST_GROUP))
 test-group: test-filtered
@@ -396,7 +415,7 @@ test-hive:
 EEST_DEVNET_URL = $(shell jq -r '."eest_devnet".url' test-fixtures.json)
 EEST_DEVNET_REF = $(shell jq -r '."eest_devnet".ref' test-fixtures.json)
 EEST_STABLE_ERIGON_FLAGS = --fcu.background.prune=false --fcu.timeout=0
-EEST_GLAMSTERDAM_ERIGON_FLAGS = $(EEST_STABLE_ERIGON_FLAGS) --experimental.bal
+EEST_GLAMSTERDAM_ERIGON_FLAGS = $(EEST_STABLE_ERIGON_FLAGS)
 EEST_HIVE_REPOSITORY = $(shell jq -r '.hive_repository' .github/workflows/hive-versions.json)
 EEST_HIVE_REF = $(shell jq -r '.hive_ref' .github/workflows/hive-versions.json)
 HIVE_SIM_PARALLELISM ?= 8
@@ -497,6 +516,22 @@ check-kurtosis:
 ## test-kurtosis-setup:             test the bounded Kurtosis CI setup
 test-kurtosis-setup:
 	@bash .github/actions/setup-kurtosis/setup.test.sh
+
+.PHONY: verify-reorg-proofs test-reorg-devnet-driver test-reorg-devnet
+REORG_PROOF_VERIFIER := $(GOBIN)/verify-reorg-proofs$(GOEXE)
+verify-reorg-proofs:
+	$(GO) build -o "$(REORG_PROOF_VERIFIER)" ./tools/verify-reorg-proofs
+
+test-reorg-devnet-driver test-reorg-devnet: export REORG_PROOF_VERIFIER := $(REORG_PROOF_VERIFIER)
+test-reorg-devnet-driver: verify-reorg-proofs
+	python3 -m unittest tools/test_reorg_devnet_test.py
+
+## test-reorg-devnet:               move the witness from A to B and back, heal the network, then restart its execution client (test/erigon:current)
+test-reorg-devnet: export KURTOSIS ?= kurtosis
+test-reorg-devnet: export REORG_ENCLAVE ?= unwind-reorg
+test-reorg-devnet: verify-reorg-proofs
+	"$$KURTOSIS" run --privileged --enclave="$$REORG_ENCLAVE" tools/kurtosis/reorg --args-file .github/workflows/kurtosis/reorg-bounce.io
+	python3 tools/test-reorg-devnet.py -- "$$REORG_ENCLAVE"
 
 kurtosis-pectra-assertoor:	check-kurtosis
 	@$(call run-kurtosis-assertoor,".github/workflows/kurtosis/pectra.io")

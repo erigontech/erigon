@@ -49,6 +49,63 @@ import (
 	"github.com/erigontech/erigon/common/ssz"
 )
 
+type interruptedRangeStream struct {
+	*envelopeHandlerStream
+	remaining int
+}
+
+func (s *interruptedRangeStream) Write(p []byte) (int, error) {
+	if s.remaining < 0 {
+		panic("write after stream failure")
+	}
+	if len(p) > s.remaining {
+		n := s.remaining
+		s.remaining = -1
+		s.response.Write(p[:n])
+		return n, io.ErrClosedPipe
+	}
+	s.remaining -= len(p)
+	return s.response.Write(p)
+}
+
+func TestBeaconBlocksByRangeResponseBytes(t *testing.T) {
+	_, db := setupStore(t)
+	store := tests.NewMockBlockReader()
+	cfg := clparams.MainnetBeaconConfig
+	c := &ConsensusHandlers{
+		ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
+		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
+	}
+	start := cfg.FuluForkEpoch * cfg.SlotsPerEpoch
+	var want bytes.Buffer
+	var cut int
+	for i, size := range []int{128 << 10, 32, 256 << 10} {
+		slot := start + uint64(i)
+		block := cltypes.NewSignedBeaconBlock(&cfg, clparams.FuluVersion)
+		block.Block.Slot = slot
+		tx := bytes.Repeat([]byte{byte(i + 1)}, size)
+		block.Block.Body.ExecutionPayload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{tx})
+		store.U[slot] = block
+		digest, err := c.ethClock.ComputeForkDigest(slot / cfg.SlotsPerEpoch)
+		require.NoError(t, err)
+		want.WriteByte(0)
+		want.Write(digest[:])
+		if i == 1 {
+			cut = want.Len() + 16
+		}
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&want, block))
+	}
+	req := &cltypes.BeaconBlocksByRangeRequest{StartSlot: start, Count: 3, Step: 1}
+	broken := &interruptedRangeStream{newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2, req), cut}
+	require.ErrorIs(t, c.beaconBlocksByRangeHandler(broken), io.ErrClosedPipe)
+	require.Equal(t, want.Bytes()[:cut], broken.response.Bytes())
+	stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2, req)
+	require.NoError(t, c.beaconBlocksByRangeHandler(stream))
+	require.Equal(t, want.Bytes(), stream.response.Bytes())
+	stream.request = bytes.NewReader(stream.response.Bytes())
+	require.Equal(t, []uint64{start, start + 1, start + 2}, readBlocksByRangeSlots(t, stream, c.ethClock))
+}
+
 func TestBeaconBlocksByRangeRequestCost(t *testing.T) {
 	for _, tc := range []struct {
 		count uint64
@@ -307,6 +364,7 @@ type countingStream struct {
 	network.Stream
 	r    io.Reader
 	read int
+	w    bytes.Buffer
 }
 
 func (s *countingStream) Read(p []byte) (int, error) {
@@ -314,6 +372,8 @@ func (s *countingStream) Read(p []byte) (int, error) {
 	s.read += n
 	return n, err
 }
+
+func (s *countingStream) Write(p []byte) (int, error) { return s.w.Write(p) }
 
 // A fixed-size request whose prefix claims a large payload must be refused before that payload is read.
 func TestBlocksByRangeRefusesOversizedRequest(t *testing.T) {
@@ -326,7 +386,8 @@ func TestBlocksByRangeRefusesOversizedRequest(t *testing.T) {
 	require.NoError(t, sw.Close())
 
 	s := &countingStream{r: &req}
-	require.ErrorIs(t, (&ConsensusHandlers{}).beaconBlocksByRangeHandler(s), ssz_snappy.ErrPayloadExceedsLimit)
+	require.NoError(t, (&ConsensusHandlers{}).beaconBlocksByRangeHandler(s))
+	require.Equal(t, byte(InvalidRequestPrefix), s.w.Bytes()[0])
 	require.Less(t, s.read, 64, "the handler read the claimed payload")
 }
 

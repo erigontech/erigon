@@ -19,6 +19,7 @@ package execution_client
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,19 +34,137 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
+	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
+func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		config                 *chain.Config
+		engine                 rules.Engine
+		parentValidAtRejection bool
+		wantZeroHash           bool
+	}{
+		{
+			name:                   "known proof-of-stake parent",
+			config:                 chain.AllProtocolChanges,
+			engine:                 merge.NewFaker(ethash.NewFaker()),
+			parentValidAtRejection: true,
+		},
+		{
+			name:         "proof-of-work parent validated after cleanup",
+			config:       chain.TestChainBerlinConfig,
+			engine:       ethash.NewFaker(),
+			wantZeroHash: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			resume := make(chan struct{})
+			engine := &execmoduletester.RejectingHeaderEngine{Engine: tc.engine, Resume: resume}
+			m := execmoduletester.New(t, execmoduletester.WithChainConfig(tc.config), execmoduletester.WithEngine(engine))
+			blocks, err := m.GenerateChain(3, nil)
+			require.NoError(t, err)
+			parent, rejected, head := blocks.Blocks[0], blocks.Blocks[1], blocks.Blocks[2]
+			_, err = m.InsertBlocks(ctx, blocks.Blocks)
+			require.NoError(t, err)
+			validateParent := func() {
+				result, err := m.UpdateForkChoice(ctx, parent.Header())
+				require.NoError(t, err)
+				require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+				m.ExecModule.WaitIdle(ctx)
+			}
+			if tc.parentValidAtRejection {
+				validateParent()
+			}
+
+			engine.RejectedHash = rejected.Hash()
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			reader := chainreader.NewChainReaderEth1(m.ChainConfig, m.ExecModule, 0)
+			client, err := NewExecutionClientDirect(reader, nil)
+			require.NoError(t, err)
+			client.EnableFastConfirmation = true
+			update := func(ctx context.Context, hash common.Hash) error {
+				_, err := client.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, hash, nil, clparams.GloasVersion)
+				return err
+			}
+			deadline, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			defer cancel()
+			require.ErrorIs(t, update(deadline, head.Hash()), ErrForkChoiceUpdateTimeout)
+			release()
+			m.ExecModule.WaitIdle(ctx)
+
+			branch := [...]common.Hash{head.Hash(), rejected.Hash()}
+			for _, hash := range branch {
+				header, err := reader.HeaderByHash(ctx, hash)
+				require.NoError(t, err)
+				require.Nil(t, header)
+			}
+			result, err := reader.UpdateForkChoiceResult(ctx, head.Hash(), common.Hash{}, common.Hash{})
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+			require.Equal(t, rules.ErrInvalidBlock.Error(), result.ValidationError)
+			m.ExecModule.WaitIdle(ctx)
+			var invalid *InvalidPayloadError
+			if tc.parentValidAtRejection {
+				require.Equal(t, parent.Hash(), result.LatestValidHash)
+				_, err = client.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, head.Hash(), nil, clparams.FuluVersion)
+				require.Error(t, err)
+				require.NotErrorAs(t, err, &invalid)
+				require.NotErrorIs(t, err, ErrInvalidEnvelope)
+				m.ExecModule.WaitIdle(ctx)
+			} else {
+				require.Zero(t, result.LatestValidHash)
+				require.ErrorIs(t, update(ctx, head.Hash()), ErrInvalidEnvelope)
+				m.ExecModule.WaitIdle(ctx)
+				validateParent()
+			}
+
+			readErr := errors.New("parent header read failed")
+			failingModule := headerErrorExecutionModule{ExecutionModule: m.ExecModule, err: readErr}
+			client.chainRW = chainreader.NewChainReaderEth1(m.ChainConfig, failingModule, 0)
+			err = update(ctx, head.Hash())
+			require.ErrorIs(t, err, readErr)
+			require.NotErrorIs(t, err, ErrInvalidEnvelope)
+			require.NotErrorAs(t, err, &invalid)
+			m.ExecModule.WaitIdle(ctx)
+
+			client.chainRW = reader
+			for _, hash := range branch {
+				require.ErrorAs(t, update(ctx, hash), &invalid)
+				if tc.wantZeroHash {
+					require.Zero(t, invalid.LatestValidHash)
+				} else {
+					require.Equal(t, parent.Hash(), invalid.LatestValidHash)
+				}
+				m.ExecModule.WaitIdle(ctx)
+			}
+		})
+	}
+}
+
 type newPayloadModuleStub struct {
 	execmodule.ExecutionModule
+	scheduled       []common.Hash
 	inserted        []*types.Block
 	validationCalls int
 	recoveries      map[common.Hash]*exec.SendersRecovery
 	validation      execmodule.ValidationResult
+	canonicalHash   common.Hash
+	validatedHash   common.Hash
+	canonicalErr    error
+	parent          *types.Header
 }
+
+func (s *newPayloadModuleStub) SenderCache() *types.SenderCache { return nil }
 
 func (s *newPayloadModuleStub) AddSendersRecovery(blockHash common.Hash, r *exec.SendersRecovery) {
 	if s.recoveries == nil {
@@ -59,8 +178,27 @@ func (s *newPayloadModuleStub) InsertBlocks(_ context.Context, blocks []*types.B
 	return execmodule.ExecutionStatusSuccess, nil
 }
 
+func (s *newPayloadModuleStub) ScheduleBadBlockPurge(hash common.Hash, _ uint64) {
+	s.scheduled = append(s.scheduled, hash)
+}
+
 func (s *newPayloadModuleStub) CurrentHeader(context.Context) (*types.Header, error) {
 	return &types.Header{}, nil
+}
+
+func (s *newPayloadModuleStub) GetHeader(_ context.Context, hash *common.Hash, _ *uint64) (*types.Header, error) {
+	if hash != nil && s.parent != nil && *hash == s.parent.Hash() {
+		return s.parent, nil
+	}
+	return nil, nil
+}
+
+func (s *newPayloadModuleStub) IsCanonicalHash(_ context.Context, hash common.Hash) (bool, error) {
+	return hash != (common.Hash{}) && hash == s.canonicalHash, s.canonicalErr
+}
+
+func (s *newPayloadModuleStub) IsValidated(hash common.Hash) bool {
+	return hash != (common.Hash{}) && hash == s.validatedHash
 }
 
 func (s *newPayloadModuleStub) ValidateChain(context.Context, *types.Block) (execmodule.ValidationResult, error) {
@@ -160,24 +298,31 @@ func TestDirectNewPayloadRegistersSendersRecovery(t *testing.T) {
 }
 
 func TestDirectNewPayloadCarriesLatestValidHash(t *testing.T) {
-	lvh := common.Hash{0x42}
+	posParent := &types.Header{}
+	powParent := &types.Header{}
+	powParent.Difficulty.SetUint64(1)
+	posHash := posParent.Hash()
 	for _, tc := range []struct {
 		name            string
 		version         clparams.StateVersion
 		status          execmodule.ExecutionStatus
-		lvh             common.Hash
-		wantLVH         common.Hash
+		ancestor        *types.Header
+		wantLVH         *common.Hash
 		invalidEnvelope bool
 	}{
-		{name: "Fulu bad block with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusBadBlock, lvh: lvh, wantLVH: lvh},
+		{name: "Fulu bad block with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusBadBlock, ancestor: posParent, wantLVH: &posHash},
 		{name: "Fulu bad block without lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusBadBlock},
-		{name: "Fulu invalid forkchoice with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusInvalidForkchoice, lvh: lvh},
-		{name: "Gloas bad block with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, lvh: lvh, wantLVH: lvh},
+		{name: "Fulu invalid forkchoice with lvh", version: clparams.FuluVersion, status: execmodule.ExecutionStatusInvalidForkchoice, ancestor: posParent},
+		{name: "Gloas bad block with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, ancestor: posParent, wantLVH: &posHash},
+		{name: "Gloas bad block with PoW ancestor", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, ancestor: powParent, wantLVH: new(common.Hash)},
 		{name: "Gloas bad block without lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusBadBlock, invalidEnvelope: true},
-		{name: "Gloas invalid forkchoice with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusInvalidForkchoice, lvh: lvh, invalidEnvelope: true},
+		{name: "Gloas invalid forkchoice with lvh", version: clparams.GloasVersion, status: execmodule.ExecutionStatusInvalidForkchoice, ancestor: posParent, invalidEnvelope: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			module := &newPayloadModuleStub{validation: execmodule.ValidationResult{ValidationStatus: tc.status, LatestValidHash: tc.lvh}}
+			module := &newPayloadModuleStub{parent: tc.ancestor, validation: execmodule.ValidationResult{ValidationStatus: tc.status}}
+			if tc.ancestor != nil {
+				module.validation.LatestValidHash = tc.ancestor.Hash()
+			}
 			client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
 			require.NoError(t, err)
 
@@ -199,12 +344,12 @@ func TestDirectNewPayloadCarriesLatestValidHash(t *testing.T) {
 			require.Error(t, err)
 			require.Equal(t, tc.invalidEnvelope, errors.Is(err, ErrInvalidEnvelope))
 			var invalid *InvalidPayloadError
-			if tc.wantLVH == (common.Hash{}) {
+			if tc.wantLVH == nil {
 				require.NotErrorAs(t, err, &invalid)
 				return
 			}
 			require.ErrorAs(t, err, &invalid)
-			require.Equal(t, tc.wantLVH, invalid.LatestValidHash)
+			require.Equal(t, *tc.wantLVH, invalid.LatestValidHash)
 		})
 	}
 }
@@ -327,6 +472,7 @@ func TestDirectNewPayloadRejectsBlobHashesTheBidDidNotCommitTo(t *testing.T) {
 			require.ErrorIs(t, err, misc.ErrMismatchBlobHashes)
 			require.EqualValues(t, PayloadStatusInvalidated, status)
 			require.Empty(t, module.inserted)
+			require.Empty(t, module.scheduled)
 		})
 	}
 }
@@ -340,6 +486,89 @@ func TestDirectNewPayloadAcceptsMatchingBlobHashes(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, PayloadStatusValidated, status)
 	require.Len(t, module.inserted, 1)
+}
+
+func TestDirectNewPayloadDefersPurgeForInvalidBlobHashVersion(t *testing.T) {
+	client, module := newDirectClientForNewPayload(t)
+	hashes := []common.Hash{{0x02}}
+	payload := gloasPayloadWithBlobTx(t, hashes...)
+
+	status, err := client.NewPayload(t.Context(), payload, &common.Hash{}, hashes, nil)
+	require.EqualValues(t, PayloadStatusInvalidated, status)
+	require.ErrorIs(t, err, misc.ErrInvalidVersionedHash)
+	require.Equal(t, []common.Hash{payload.BlockHash}, module.scheduled)
+}
+
+func TestDirectNewPayloadDefersPurgeOnHashMismatch(t *testing.T) {
+	client, module := newDirectClientForNewPayload(t)
+	payload := gloasPayloadWithBlobTx(t, common.Hash{0x01})
+	payload.BlobGasUsed = 0
+	root := &common.Hash{}
+	hash, err := payload.ComputeBlockHash(root, cltypes.ComputeExecutionRequestHash(nil), nil)
+	require.NoError(t, err)
+	payload.BlockHash = hash
+
+	status, err := client.NewPayload(t.Context(), payload, root, []common.Hash{}, nil)
+	require.Equal(t, []common.Hash{hash}, module.scheduled)
+	require.ErrorIs(t, err, misc.ErrMismatchBlobHashes)
+	require.EqualValues(t, PayloadStatusInvalidated, status)
+}
+
+func TestDirectNewPayloadRejectsIncorrectBlobGasUsed(t *testing.T) {
+	hashes := []common.Hash{{0x01}}
+	posParent := &types.Header{}
+	powParent := &types.Header{}
+	powParent.Difficulty.SetUint64(1)
+	posHash := posParent.Hash()
+
+	for _, tc := range []struct {
+		name          string
+		parent        *types.Header
+		canonicalHash common.Hash
+		validatedHash common.Hash
+		canonicalErr  error
+		wantHash      *common.Hash
+	}{
+		{name: "stored parent awaiting validation", parent: posParent},
+		{name: "canonical parent", parent: posParent, canonicalHash: posHash, wantHash: &posHash},
+		{name: "validated side-chain parent", parent: posParent, validatedHash: posHash, wantHash: &posHash},
+		{name: "proof-of-work parent", parent: powParent, canonicalHash: powParent.Hash(), wantHash: new(common.Hash)},
+		{name: "parent lookup failed", parent: posParent, canonicalErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, module := newDirectClientForNewPayload(t)
+			module.parent = tc.parent
+			module.canonicalHash = tc.canonicalHash
+			module.validatedHash = tc.validatedHash
+			module.canonicalErr = tc.canonicalErr
+			payload := gloasPayloadWithBlobTx(t, hashes...)
+			payload.ParentHash = tc.parent.Hash()
+			payload.BlobGasUsed = 0
+			blockHash, err := payload.ComputeBlockHash(&common.Hash{}, cltypes.ComputeExecutionRequestHash(nil), nil)
+			require.NoError(t, err)
+			payload.BlockHash = blockHash
+
+			status, err := client.NewPayload(t.Context(), payload, &common.Hash{}, hashes, nil)
+			require.Empty(t, module.inserted)
+			require.Equal(t, []common.Hash{blockHash}, module.scheduled)
+			if tc.canonicalErr != nil {
+				require.ErrorIs(t, err, context.Canceled)
+				require.EqualValues(t, PayloadStatusNone, status)
+				return
+			}
+			require.ErrorContains(t, err, "blobGasUsed by execution")
+			require.EqualValues(t, PayloadStatusInvalidated, status)
+			var invalid *InvalidPayloadError
+			if tc.wantHash != nil {
+				require.ErrorAs(t, err, &invalid)
+				require.Equal(t, *tc.wantHash, invalid.LatestValidHash)
+				require.NotErrorIs(t, err, ErrInvalidEnvelope)
+			} else {
+				require.ErrorIs(t, err, ErrInvalidEnvelope)
+				require.NotErrorAs(t, err, &invalid)
+			}
+		})
+	}
 }
 
 func TestDirectNewPayloadTreatsNilBlobHashesAsACallerError(t *testing.T) {

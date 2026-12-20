@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
@@ -37,6 +38,8 @@ import (
 )
 
 var errBlockIndicesPending = errors.New("block indices are not yet available")
+
+var errHeadSuperseded = errors.New("the head pass must rerun: the fork choice head moved or the execution head lock is held")
 
 func selectForkChoiceHead(cfg *Cfg) (head forkchoice.ForkChoiceNode, headSlot uint64, err error) {
 	// Advance the forkchoice store's internal clock so that epoch-boundary
@@ -64,69 +67,50 @@ type forkChoiceUpdate struct {
 	beaconHead, head, safe, finalized common.Hash
 }
 
-func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot uint64) error {
+// notifyServicesOfHead sends the head's FCU and returns the head node it was sent for, which from Gloas is re-read
+// under the execution head lock and may carry a newer payload status than the selected one.
+func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot uint64) (forkchoice.ForkChoiceNode, error) {
 	headRoot := head.Root
 	headVersion := cfg.beaconCfg.GetCurrentStateVersion(headSlot / cfg.beaconCfg.SlotsPerEpoch)
-	executionHead, ready := cfg.forkChoice.GetExecutionHead(head)
-	if !ready {
-		executionHead = cfg.forkChoice.GetEth1Hash(headRoot)
+	engine := cfg.forkChoice.Engine()
+	if engine != nil && cfg.safeUpdatePending && headForkChoiceUpdate(cfg, head) == cfg.lastFailedForkChoice {
+		if delay := time.Until(cfg.forkChoiceRetryAt); delay > 0 {
+			if err := common.Sleep(ctx, delay); err != nil {
+				return head, err
+			}
+		}
 	}
-	recordExecutionHead := true
-
-	// Perform fork choice update if the engine is available
-	if engine := cfg.forkChoice.Engine(); engine != nil {
-		currentUpdate := func() forkChoiceUpdate {
-			finalized, safe := cfg.forkChoice.GetExecutionFinalityHashes(headRoot,
-				cfg.forkChoice.GetFinalizedExecutionHash(cfg.forkChoice.FinalizedCheckpoint().Root),
-				cfg.forkChoice.GetFinalizedExecutionHash(cfg.forkChoice.JustifiedCheckpoint().Root))
-			return forkChoiceUpdate{beaconHead: headRoot, head: executionHead, safe: safe, finalized: finalized}
-		}
-		update := currentUpdate()
-		if cfg.safeUpdatePending && update == cfg.lastFailedForkChoice {
-			if delay := time.Until(cfg.forkChoiceRetryAt); delay > 0 {
-				if err := common.Sleep(ctx, delay); err != nil {
-					return err
-				}
-				update = currentUpdate()
-			}
-		}
-		logger.Debug("Caplin is sending forkchoice")
-		headValid, err := engine.ForkChoiceUpdateHead(ctx, update.finalized, update.safe, executionHead, headVersion)
-		if err != nil {
-			if cfg.safeUpdatePending {
-				cfg.lastFailedForkChoice = update
-				cfg.forkChoiceRetryAt = time.Now().Add(sleepForSlotRewakeInterval)
-			}
-			switch {
-			case errors.Is(err, execution_client.ErrForkChoiceUpdateTimeout):
-				// A forkchoice update that ran out of time is not a rejection, and sync has no payload
-				// to lose by carrying on: the next head will send another one.
-				logger.Debug("[Caplin] forkchoice update timed out", "head", headRoot)
-			case errors.Is(err, execution_client.ErrForkChoiceUpdateBusy):
-				logger.Debug("[Caplin] forkchoice update was not started", "head", headRoot)
-				recordExecutionHead = false
-			case errors.Is(err, execution_client.ErrForkChoiceUpdateSyncing):
-				logger.Debug("[Caplin] forkchoice update deferred", "head", headRoot, "err", err)
-				recordExecutionHead = false
-			default:
-				return fmt.Errorf("failed to run forkchoice: %w", err)
-			}
-		} else {
-			cfg.safeUpdatePending = false
-			cfg.forkChoiceRetryAt = time.Time{}
-		}
-		if headValid {
-			cfg.forkChoice.OnHeadPayloadValidated(headRoot, executionHead)
-		}
-	} else {
+	head, update, fcuErr, err := sendHeadForkChoiceUpdate(ctx, logger, cfg, head, headVersion)
+	if err != nil {
+		return head, err
+	}
+	switch {
+	case engine == nil:
 		cfg.safeUpdatePending = false
-	}
-	if recordExecutionHead {
-		cfg.executionHead = executionHead
+	case fcuErr == nil:
+		cfg.safeUpdatePending = false
+		cfg.forkChoiceRetryAt = time.Time{}
+	default:
+		if cfg.safeUpdatePending {
+			cfg.lastFailedForkChoice = update
+			cfg.forkChoiceRetryAt = time.Now().Add(sleepForSlotRewakeInterval)
+		}
+		switch {
+		case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateTimeout):
+			// A forkchoice update that ran out of time is not a rejection, and sync has no payload
+			// to lose by carrying on: the next head will send another one.
+			logger.Debug("[Caplin] forkchoice update timed out", "head", headRoot)
+		case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateBusy):
+			logger.Debug("[Caplin] forkchoice update was not started", "head", headRoot)
+		case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateSyncing):
+			logger.Debug("[Caplin] forkchoice update deferred", "head", headRoot, "err", fcuErr)
+		default:
+			return head, fmt.Errorf("failed to run forkchoice: %w", fcuErr)
+		}
 	}
 	// The stage's payload decision may differ from the poll that woke it.
 	// Keep the wake's throttle key current without changing its timestamp.
-	cfg.sleepForSlotLastWake.executionHead = executionHead
+	cfg.sleepForSlotLastWake.executionHead = update.head
 
 	// Set the status in the RPC
 	if err2 := cfg.rpc.SetStatus(
@@ -136,7 +120,44 @@ func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head
 	); err2 != nil {
 		logger.Warn("Could not set status", "err", err2)
 	}
-	return nil
+	return head, nil
+}
+
+func headForkChoiceUpdate(cfg *Cfg, head forkchoice.ForkChoiceNode) forkChoiceUpdate {
+	finalized, safe := cfg.forkChoice.GetExecutionFinalityHashes(head.Root,
+		cfg.forkChoice.GetFinalizedExecutionHash(cfg.forkChoice.FinalizedCheckpoint().Root),
+		cfg.forkChoice.GetFinalizedExecutionHash(cfg.forkChoice.JustifiedCheckpoint().Root))
+	return forkChoiceUpdate{beaconHead: head.Root, head: cfg.forkChoice.GetHeadExecutionHash(head), safe: safe, finalized: finalized}
+}
+
+// sendHeadForkChoiceUpdate resolves the head's FCU and sends it, under the execution head lock from Gloas.
+func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headVersion clparams.StateVersion) (sentHead forkchoice.ForkChoiceNode, update forkChoiceUpdate, fcuErr, err error) {
+	if headVersion >= clparams.GloasVersion {
+		unlock, err := cfg.forkChoice.LockExecutionHead(ctx)
+		if err != nil {
+			return head, update, nil, fmt.Errorf("failed to lock the execution head: %w", err)
+		}
+		defer unlock()
+		current, _, err := cfg.forkChoice.GetHeadNode()
+		if err != nil {
+			return head, update, nil, err
+		}
+		if current.Root != head.Root {
+			return head, update, nil, errHeadSuperseded
+		}
+		head = current
+	}
+	update = headForkChoiceUpdate(cfg, head)
+	if engine := cfg.forkChoice.Engine(); engine != nil {
+		logger.Debug("Caplin is sending forkchoice")
+		var headValid bool
+		headValid, fcuErr = engine.ForkChoiceUpdateHead(ctx, update.finalized, update.safe, update.head, headVersion)
+		if headValid {
+			cfg.forkChoice.OnHeadPayloadValidated(head.Root, update.head)
+		}
+	}
+	cfg.forkChoice.RecordExecutionHead(update.head, fcuErr)
+	return head, update, fcuErr, nil
 }
 
 // updateCanonicalChainInTheDatabase marks the chain from headRoot back to a canonical
@@ -370,11 +391,29 @@ func emitHeadEventsIfCurrent(emitter *beaconevents.EventEmitter, headEvent *beac
 }
 
 func emitNextPaylodAttributesEvent(cfg *Cfg, headSlot uint64, headRoot common.Hash, s *state.CachingBeaconState) error {
+	// Without a payload_attributes subscriber the event goes nowhere, so the state copy is skipped.
+	if !cfg.emitter.HasPayloadAttributesSubscribers() {
+		return nil
+	}
 	nextSlot := headSlot + 1
 	epoch := cfg.ethClock.GetEpochAtSlot(nextSlot)
 	version := cfg.beaconCfg.GetCurrentStateVersion(epoch)
 	if version.AfterOrEqual(clparams.GloasVersion) {
 		return nil
+	}
+	// The attributes are those of a block at nextSlot, so they are read from the state at that slot.
+	// Within an epoch, slot processing changes none of the fields read here.
+	// Across an epoch boundary, epoch processing changes the balances, the pending partial
+	// withdrawals and the randao mix of the new epoch, so a copy of the head state is advanced.
+	if state.Epoch(s) != epoch {
+		advanced, err := s.Copy()
+		if err != nil {
+			return err
+		}
+		if err := transition.DefaultMachine.ProcessSlots(advanced, nextSlot); err != nil {
+			return err
+		}
+		s = advanced
 	}
 	headPayloadHeader := s.LatestExecutionPayloadHeader().Copy()
 	randaoMix := s.GetRandaoMixes(epoch)
@@ -493,31 +532,31 @@ func syncDirectory(path string) error {
 
 // saveFinalizedStateOnDiskIfNeeded persists the node's own most-recently-finalized state so a
 // later restart can resume from a locally-provable, reorg-immune anchor. It reuses the head-state
-// save cadence and skips a finalized root that is already saved. Fetching the finalized state is
-// best-effort: a miss or error is non-fatal and leaves savedRoot unchanged, so the next save on the
-// cadence retries.
-func saveFinalizedStateOnDiskIfNeeded(fc forkchoice.ForkChoiceStorageReader, beaconCfg *clparams.BeaconChainConfig, dirs datadir.Dirs, headSlot uint64, savedRoot *common.Hash) error {
+// save cadence and skips a finalized root that is already saved. The file is only a restart aid, so
+// the save is best-effort: a failed lookup or write is logged and leaves savedRoot unchanged, so the
+// next save on the cadence retries, and callers go on either way.
+func saveFinalizedStateOnDiskIfNeeded(fc forkchoice.ForkChoiceStorageReader, beaconCfg *clparams.BeaconChainConfig, dirs datadir.Dirs, headSlot uint64, savedRoot *common.Hash) {
 	epochFrequency := uint64(5)
 	if headSlot%(beaconCfg.SlotsPerEpoch*epochFrequency) != 0 {
-		return nil
+		return
 	}
 	finalizedRoot := fc.FinalizedCheckpoint().Root
 	if finalizedRoot == *savedRoot {
-		return nil
+		return
 	}
 	st, err := fc.GetStateAtBlockRoot(finalizedRoot)
 	if err != nil {
 		log.Debug("[Caplin] could not fetch finalized state to persist (non-fatal)", "err", err)
-		return nil
+		return
 	}
 	if st == nil {
-		return nil
+		return
 	}
 	if err := writeFinalizedStateFile(dirs, st); err != nil {
-		return err
+		log.Warn("[Caplin] failed to save finalized state on disk, continuing", "finalizedRoot", finalizedRoot, "slot", st.Slot(), "err", err)
+		return
 	}
 	*savedRoot = finalizedRoot
-	return nil
 }
 
 // postForkchoiceOperations performs the post fork choice operations such as updating the head state, producing and caching attestation data,
@@ -576,7 +615,7 @@ func postForkchoiceOperations(tx kv.RwTx, logger log.Logger, cfg *Cfg, headSlot 
 	cfg.forkChoice.SetSynced(true) // Now we are synced
 	if headState != nil {
 		// Update the head state with the new head state
-		if err := cfg.syncedData.OnOwnedHeadStateWithBlockRoot(headState, headRoot); err != nil {
+		if err := installHeadState(cfg, headState, headSlot, headRoot); err != nil {
 			return fmt.Errorf("failed to set head state: %w", err)
 		}
 	}
@@ -596,10 +635,30 @@ func postForkchoiceOperations(tx kv.RwTx, logger log.Logger, cfg *Cfg, headSlot 
 	}); err != nil {
 		return err
 	}
-	if err := saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, headSlot, &cfg.savedFinalizedRoot); err != nil {
-		return fmt.Errorf("failed to save finalized state on disk: %w", err)
-	}
+	saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, headSlot, &cfg.savedFinalizedRoot)
 	return nil
+}
+
+// installHeadState publishes the head state. From Gloas it installs under the execution head lock and returns
+// errHeadSuperseded when the lock is held or the fork choice head is no longer headRoot. It does not wait for the
+// lock because the caller holds the indices write transaction; the rerun of a superseded pass installs the head.
+func installHeadState(cfg *Cfg, headState *state.CachingBeaconState, headSlot uint64, headRoot common.Hash) error {
+	if cfg.beaconCfg.GetCurrentStateVersion(headSlot/cfg.beaconCfg.SlotsPerEpoch) < clparams.GloasVersion {
+		return cfg.syncedData.OnOwnedHeadStateWithBlockRoot(headState, headRoot)
+	}
+	unlock, ok := cfg.forkChoice.TryLockExecutionHead()
+	if !ok {
+		return errHeadSuperseded
+	}
+	defer unlock()
+	current, _, err := cfg.forkChoice.GetHeadNode()
+	if err != nil {
+		return err
+	}
+	if current.Root != headRoot {
+		return errHeadSuperseded
+	}
+	return cfg.syncedData.OnOwnedHeadStateWithBlockRoot(headState, headRoot)
 }
 
 // gloasHeadStatePublished reports whether the synced head state is already the state of this Gloas head. A payload
@@ -615,6 +674,7 @@ func gloasHeadStatePublished(cfg *Cfg, headSlot uint64, headRoot common.Hash) bo
 // doForkchoiceRoutine performs the fork choice routine by computing the new fork choice, updating the canonical chain in the database,
 func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
 	cfg.forkChoiceWaitingForIndices = false
+	cfg.forkChoiceSuperseded = false
 	head, headSlot, err := selectForkChoiceHead(cfg)
 	if err != nil {
 		if cfg.safeUpdatePending {
@@ -628,10 +688,17 @@ func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args 
 	waitNotified := func() error { return nil }
 	if publishHeadBeforeExecution(cfg.beaconCfg, cfg.forkChoice, headRoot, headSlot) {
 		done := make(chan error, 1)
-		go func() { done <- notifyServicesOfHead(ctx, logger, cfg, head, headSlot) }()
+		go func() {
+			_, err := notifyServicesOfHead(ctx, logger, cfg, head, headSlot)
+			done <- err
+		}()
 		waitNotified = sync.OnceValue(func() error { return <-done })
 		defer func() { _ = waitNotified() }()
-	} else if err := notifyServicesOfHead(ctx, logger, cfg, head, headSlot); err != nil {
+	} else if head, err = notifyServicesOfHead(ctx, logger, cfg, head, headSlot); err != nil {
+		if errors.Is(err, errHeadSuperseded) {
+			cfg.forkChoiceSuperseded = true
+			return nil
+		}
 		return fmt.Errorf("failed to compute and notify services of new fork choice: %w", err)
 	}
 
@@ -654,8 +721,12 @@ func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args 
 		return fmt.Errorf("failed to update canonical chain in the database: %w", err)
 	}
 
+	// Any reorg event, and possibly the head event, are already out, so a superseded pass still commits and the next pass moves past it.
 	if err := postForkchoiceOperations(tx, logger, cfg, headSlot, headRoot); err != nil {
-		return fmt.Errorf("failed to post forkchoice operations: %w", err)
+		if !errors.Is(err, errHeadSuperseded) {
+			return fmt.Errorf("failed to post forkchoice operations: %w", err)
+		}
+		cfg.forkChoiceSuperseded = true
 	}
 
 	alloc, sys := dbg.MemUsage()
@@ -668,6 +739,8 @@ func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args 
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	cfg.committedRoot = headRoot
+	cfg.committedExecutionHead = cfg.sleepForSlotLastWake.executionHead
 	// The das worker walks the canonical chain, so it must be asked after the commit.
 	if reorged {
 		requestCustodyBackfill(cfg, forkSlot, headSlot)
@@ -693,10 +766,9 @@ func publishHeadBeforeExecution(beaconCfg *clparams.BeaconChainConfig, store for
 var workingPreCacheNextShuffledValidatorSet atomic.Bool
 
 func preCacheNextShuffledValidatorSet(logger log.Logger, cfg *Cfg, b *state.CachingBeaconState) {
-	if workingPreCacheNextShuffledValidatorSet.Load() {
+	if cfg.beaconCfg.MaxSeedLookahead == 0 || !workingPreCacheNextShuffledValidatorSet.CompareAndSwap(false, true) {
 		return
 	}
-	workingPreCacheNextShuffledValidatorSet.Store(true)
 	currentEpoch := state.Epoch(b)
 	beaconConfig := cfg.beaconCfg
 
@@ -716,6 +788,10 @@ func preCacheNextShuffledValidatorSet(logger log.Logger, cfg *Cfg, b *state.Cach
 		if in, ok := shuffleInputForEpoch(logger, beaconConfig, b, epoch); ok {
 			inputs = append(inputs, in)
 		}
+	}
+	if len(inputs) == 0 {
+		workingPreCacheNextShuffledValidatorSet.Store(false)
+		return
 	}
 	go func() {
 		defer workingPreCacheNextShuffledValidatorSet.Store(false)
@@ -739,7 +815,7 @@ func shuffleInputForEpoch(logger log.Logger, beaconConfig *clparams.BeaconChainC
 	if epoch == 0 || refSlot >= b.Slot() {
 		return shuffleInput{}, false
 	}
-	// Get the block root at the beginning of the previous epoch
+	// Get the block root at the last slot before the previous epoch
 	blockRootAtBegginingPrevEpoch, err := b.GetBlockRootAtSlot(refSlot)
 	if err != nil {
 		logger.Warn("failed to get block root at slot for pre-caching shuffled set", "err", err)
@@ -750,6 +826,9 @@ func shuffleInputForEpoch(logger log.Logger, beaconConfig *clparams.BeaconChainC
 
 	// Pre-cache active validators if not already cached
 	preCacheActiveValidatorsForEpoch(b, epoch, blockRootAtBegginingPrevEpoch, stateRoot)
+	if beaconConfig.MinSeedLookahead == 0 {
+		return shuffleInput{}, false
+	}
 
 	// Skip if the shuffled set is already pre-cached
 	if _, ok := caches.ShuffledIndiciesCacheGlobal.Get(epoch, blockRootAtBegginingPrevEpoch); ok {

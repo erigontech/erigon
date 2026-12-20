@@ -87,6 +87,25 @@ func TestForwardHTTPEnvelopeRejectsBidMismatch(t *testing.T) {
 	}
 }
 
+func TestForwardEnvelopesCombineLocalAndDownloaded(t *testing.T) {
+	cfg := gloasFromGenesisConfig()
+	localBlock, localEnvelope, localRoot := makeFullGloasTipAndEnvelope(t, cfg, 10)
+	block, envelope, root := makeFullGloasTipAndEnvelope(t, cfg, 11)
+	encoded, err := envelope.EncodeSSZ(nil)
+	require.NoError(t, err)
+	downloader := NewForwardBeaconDownloader(t.Context(), nil, cfg)
+	downloader.SetHTTPFallbackURL(newEnvelopeServer(t, root, encoded).URL)
+	downloader.SetLocalEnvelopeSource(func(requested common.Hash) *cltypes.SignedExecutionPayloadEnvelope {
+		return map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{localRoot: localEnvelope}[requested]
+	})
+
+	envelopes := downloader.fetchGloasEnvelopes(t.Context(), t.Context(), "http-fallback", []*cltypes.SignedBeaconBlock{localBlock, block}, [][32]byte{localRoot, root})
+
+	require.Len(t, envelopes, 2)
+	require.Same(t, localEnvelope, envelopes[localRoot])
+	require.Contains(t, envelopes, root)
+}
+
 func TestForwardInvalidEnvelopeUsesAvailableFallback(t *testing.T) {
 	previousExpiration := requestEnvelopeBatchExpiration
 	previousRetryInterval := requestEnvelopeRetryInterval

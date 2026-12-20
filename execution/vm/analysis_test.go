@@ -21,10 +21,13 @@ package vm
 
 import (
 	"bytes"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -67,5 +70,170 @@ func TestValidJumpdest(t *testing.T) {
 	overflow := new(uint256.Int).Lsh(uint256.NewInt(1), 64)
 	if contract.validJumpdest(overflow.AddUint64(overflow, 2)) {
 		t.Error("dest 2^64+2: expected false")
+	}
+}
+
+func TestValidJumpdestWithoutPushBeforeSkipsAnalysis(t *testing.T) {
+	t.Parallel()
+	code := make([]byte, 4096)
+	code[len(code)-1] = byte(JUMPDEST)
+	contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+	contract.Code = code
+	if !contract.validJumpdest(uint256.NewInt(uint64(len(code) - 1))) {
+		t.Fatal("last byte: expected a JUMPDEST")
+	}
+	if contract.validJumpdest(uint256.NewInt(uint64(len(code) - 2))) {
+		t.Fatal("STOP byte: expected no JUMPDEST")
+	}
+	if contract.analysis != nil {
+		t.Fatal("analysed code with no PUSH in the 32 bytes before the destinations")
+	}
+}
+
+func TestValidJumpdestKeepsAnalysisForALoopingFrame(t *testing.T) {
+	t.Parallel()
+	contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+	contract.Code = []byte{byte(JUMPDEST), byte(PUSH0), byte(JUMP)}
+	for jump := 1; jump <= 100; jump++ {
+		if !contract.validJumpdest(uint256.NewInt(0)) {
+			t.Fatal("dest 0: expected a JUMPDEST")
+		}
+		if analysed := contract.analysis != nil; analysed != (jump > maxJumpsWithoutAnalysis) {
+			t.Fatalf("jump %d: analysed %v", jump, analysed)
+		}
+	}
+}
+
+func TestValidJumpdestMatchesBitmap(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(1, 2))
+	ops := []byte{byte(JUMPDEST), byte(JUMPDEST), 0, byte(PUSH1), byte(PUSH2), byte(PUSH32), byte(PUSH32) - 1, byte(PUSH1) - 1, byte(PUSH32) + 1}
+	codes := [][]byte{append(append([]byte{byte(PUSH32)}, make([]byte, 31)...), byte(JUMPDEST))}
+	for range 200 {
+		code := make([]byte, 1+rng.IntN(300))
+		zeroOneIn := 1 + rng.IntN(64)
+		for i := range code {
+			code[i] = ops[rng.IntN(len(ops))]
+			if rng.IntN(zeroOneIn) != 0 {
+				code[i] = 0
+			}
+		}
+		codes = append(codes, code)
+	}
+	for _, code := range codes {
+		bits := codeBitmapGeneric(code)
+		// One frame with a jump to every dest crosses the switch to the full analysis.
+		frame := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+		frame.Code = code
+		for _, dest := range rng.Perm(len(code)) {
+			if got, want := frame.validJumpdest(uint256.NewInt(uint64(dest))), bits.isJumpdest(uint64(dest)); got != want {
+				t.Fatalf("one frame, code %x dest %d: got %v, want %v", code, dest, got, want)
+			}
+		}
+		for dest := range code {
+			contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+			contract.Code = code
+			if got, want := contract.validJumpdest(uint256.NewInt(uint64(dest))), bits.isJumpdest(uint64(dest)); got != want {
+				t.Fatalf("code %x dest %d: got %v, want %v", code, dest, got, want)
+			}
+		}
+	}
+}
+
+func TestJumpdestCacheRequiresMatchingCodeHash(t *testing.T) {
+	code := accounts.NewCode([]byte{byte(PUSH1), 42, byte(POP), byte(STOP)})
+	key := code.Hash.Value()
+	jumpDestCache.Delete(key[:])
+	t.Cleanup(func() { jumpDestCache.Delete(key[:]) })
+
+	contract := Contract{Code: []byte{byte(JUMPDEST)}, CodeHash: code.Hash}
+	if !contract.jumpdestAnalysis().isJumpdest(0) {
+		t.Fatal("local analysis missed the jump destination")
+	}
+	if _, ok := jumpDestCache.Get(key[:]); ok {
+		t.Fatal("cached analysis under a mismatched code hash")
+	}
+
+	contract.Code = code.Bytes
+	contract.jumpdestAnalysis()
+	if _, ok := jumpDestCache.Get(key[:]); !ok {
+		t.Fatal("missing cached analysis for the matching code hash")
+	}
+}
+
+type codeChangeOnRead struct {
+	state.NoopReader
+	current, next accounts.Code
+	versions      *state.VersionMap
+}
+
+func (r *codeChangeOnRead) ReadAccountData(accounts.Address) (*accounts.Account, error) {
+	return &accounts.Account{CodeHash: r.current.Hash}, nil
+}
+
+func (r *codeChangeOnRead) ReadAccountCode(addr accounts.Address) ([]byte, error) {
+	r.current = r.next
+	r.versions.WriteCode(addr, state.Version{TxIndex: 0}, r.current, true)
+	return r.current.Bytes, nil
+}
+
+func TestJumpdestCacheAfterSpeculativeCodeRead(t *testing.T) {
+	original := accounts.NewCode([]byte{byte(STOP), byte(JUMPDEST)})
+	const nextDest = 64 // First position in the second bitmap word.
+	nextBytes := make([]byte, nextDest+1)
+	nextBytes[nextDest] = byte(JUMPDEST)
+	next := accounts.NewCode(nextBytes)
+	addr := accounts.InternAddress([20]byte{1})
+
+	for _, tc := range []struct {
+		name string
+		warm bool
+	}{
+		{name: "cold"},
+		{name: "warm", warm: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := original.Hash.Value()
+			jumpDestCache.Delete(key[:])
+			t.Cleanup(func() { jumpDestCache.Delete(key[:]) })
+			if tc.warm {
+				jumpDestCache.Put(key[:], codeBitmap(original.Bytes), 0)
+			}
+
+			versions := state.NewVersionMap(nil)
+			reader := &codeChangeOnRead{current: original, next: next, versions: versions}
+			tx := state.NewWithVersionMap(reader, versions).WithTxContext(1, 1)
+			t.Cleanup(tx.Close)
+			code, err := tx.ResolveCode(addr, false)
+			require.NoError(t, err)
+			require.Equal(t, original.Hash, code.Hash)
+			require.Equal(t, next.Bytes, code.Bytes)
+
+			// A cache hit reuses the shorter bitmap for the original hash.
+			// Only a miss builds a bitmap that includes the new jump destination.
+			speculative := Contract{Code: code.Bytes, CodeHash: code.Hash}
+			require.Equal(t, !tc.warm, speculative.validJumpdest(uint256.NewInt(nextDest)))
+			validity := versions.ValidateReadSet(1, tx.Reads(), func(read, write state.Version) state.VersionValidity {
+				if read == write {
+					return state.VersionValid
+				}
+				return state.VersionInvalid
+			}, false, "")
+			require.Equal(t, state.VersionInvalid, validity)
+
+			fresh := Contract{Code: original.Bytes, CodeHash: original.Hash}
+			require.True(t, fresh.validJumpdest(uint256.NewInt(1)), "the original jump destination must survive the discarded read")
+		})
+	}
+}
+
+func TestJumpdestBitmapBounds(t *testing.T) {
+	t.Parallel()
+	bits := bitvec{1 << 63}
+	if !bits.isJumpdest(63) {
+		t.Fatal("last set bit should be a jump destination")
+	}
+	if bits.isJumpdest(64) {
+		t.Fatal("position past the bitmap should be invalid")
 	}
 }

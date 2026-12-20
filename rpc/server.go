@@ -37,19 +37,6 @@ const MetadataApi = "rpc"
 
 const minBatchConcurrency uint = 1
 
-// CodecOption specifies which type of messages a codec supports.
-//
-// Deprecated: this option is no longer honored by Server.
-type CodecOption int
-
-const (
-	// OptionMethodInvocation is an indication that the codec supports RPC method calls
-	OptionMethodInvocation CodecOption = 1 << iota
-
-	// OptionSubscriptions is an indication that the codec supports RPC notifications
-	OptionSubscriptions = 1 << iota // support pub sub
-)
-
 // Server is an RPC server.
 type Server struct {
 	services        serviceRegistry
@@ -67,6 +54,7 @@ type Server struct {
 	logger              log.Logger
 	rpcSlowLogThreshold time.Duration
 	ingress             ingressBudget
+	bodyLimit           int64
 }
 
 // NewServer creates a new server instance with no registered handlers.
@@ -79,6 +67,7 @@ func NewServer(batchConcurrency uint, traceRequests, debugSingleRequest, disable
 		disableStreaming: disableStreaming, traceRequests: traceRequests, debugSingleRequest: debugSingleRequest, logger: logger, rpcSlowLogThreshold: rpcSlowLogThreshold,
 		subscriptionLimit: rpccfg.DefaultSubscriptionLimit,
 		ingress:           ingressBudget{limit: defaultIngressBudget},
+		bodyLimit:         MaxRequestContentLength,
 	}
 	server.run.Store(true)
 	// Register the default service providing meta information about the RPC service such
@@ -98,6 +87,11 @@ func (s *Server) SetAllowList(allowList AllowList) {
 // SetBatchLimit sets limit of number of requests in a batch
 func (s *Server) SetBatchLimit(limit int) {
 	s.batchLimit = limit
+}
+
+// SetBodyLimit sets the largest HTTP request body this server reads.
+func (s *Server) SetBodyLimit(limit int64) {
+	s.bodyLimit = limit
 }
 
 // SetSubscriptionLimit sets how many subscriptions one connection may hold at a time; 0 removes the limit.
@@ -123,16 +117,14 @@ func (s *Server) RegisterAPI(api API) error {
 // ServeCodec reads incoming requests from codec, calls the appropriate callback and writes
 // the response back using the given codec. It will block until the codec is closed or the
 // server is stopped. In either case the codec is closed.
-//
-// Note that codec options are no longer supported.
-func (s *Server) ServeCodec(codec ServerCodec, options CodecOption) {
-	s.ServeCodecWithContext(context.Background(), codec, options)
+func (s *Server) ServeCodec(codec ServerCodec) {
+	s.ServeCodecWithContext(context.Background(), codec)
 }
 
 // ServeCodecWithContext is like ServeCodec but uses connCtx as the base context for all
 // handler goroutines spawned for this connection. Values set on connCtx (e.g.
 // kv.WithNonBlockingAcquire) propagate to every method call on the connection.
-func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCodec, options CodecOption) {
+func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCodec) {
 	defer codec.Close()
 
 	// Check run only after Add: a Stop that misses the codec in its close pass

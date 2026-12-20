@@ -17,20 +17,20 @@ For API usage refer to the official resource below:
 ### Implementation Details
 
 * The net namespace is implemented in `NetAPIImpl` which uses the `ethBackend` to access network information.
-* `net_listening` determines connectivity by attempting to retrieve peer information from the backend.
+* `net_listening` always returns `true`, as in geth and Nethermind.
 * `net_version` and `net_peerCount` require access to the backend and will return errors in `--datadir` mode when the backend is unavailable.
 
 ### Backend Dependency
 
 * The methods `net_version` and `net_peerCount` require the `ethBackend` to be available.
 * When running in `--datadir` mode or when the backend cannot be accessed, these methods will return a "not available" error.
-* The `net_listening` method gracefully handles backend unavailability by returning `false` .
+* `net_listening` does not need the backend.
 
 ### Network Information Usage
 
 * `net_version` is commonly used by applications to verify they're connected to the correct Ethereum network.
 * `net_peerCount` helps monitor node connectivity and network health.
-* `net_listening` provides a basic connectivity check for the node's network interface.
+* `net_listening` only shows that the RPC endpoint answers; use `net_peerCount` to check the network connectivity.
 
 ### Availability and Configuration
 
@@ -40,5 +40,4 @@ For API usage refer to the official resource below:
 
 ### Documentation References
 
-* The current implementation shows some limitations noted in the documentation, such as hardcoded return values in certain scenarios.
-* `net_peerCount` specifically counts only internal sentries, which may not reflect the total peer count in distributed setups.
+* `net_peerCount` is the sum of the peers of all the sentries the node uses.
