@@ -155,12 +155,15 @@ func TestPeerProtoReadMsg(t *testing.T) {
 	}
 }
 
+func matchedProtoRW(proto Protocol) *protoRW {
+	return matchProtocols([]Protocol{proto}, []Cap{proto.cap()}, nil, log.Root())[proto.Name]
+}
+
 func TestProtoRWMeterIngress(t *testing.T) {
-	bytes := metrics.GetOrCreateCounter("p2p_ingress_metertest_99_0x02")
-	packets := metrics.GetOrCreateCounter("p2p_ingress_metertest_99_0x02_packets")
+	rw := matchedProtoRW(Protocol{Name: "metertest", Version: 99, Length: 4})
+	bytes, packets := rw.meters[2], rw.meterPackets[2]
 	bytesBefore, packetsBefore := bytes.GetValue(), packets.GetValue()
 
-	rw := &protoRW{Protocol: Protocol{Name: "metertest", Version: 99, Length: 4}}
 	rw.meterIngress(2, 1234)
 	rw.meterIngress(2, 100)
 
@@ -170,24 +173,26 @@ func TestProtoRWMeterIngress(t *testing.T) {
 	if got := packets.GetValue() - packetsBefore; got != 2 {
 		t.Errorf("ingress packets grew by %v, want 2", got)
 	}
+	if got := metrics.GetOrCreateCounter("p2p_ingress_metertest_99_0x02").GetValue(); got != bytes.GetValue() {
+		t.Errorf("exported ingress bytes = %v, want %v", got, bytes.GetValue())
+	}
+	if got := metrics.GetOrCreateCounter("p2p_ingress_metertest_99_0x02_packets").GetValue(); got != packets.GetValue() {
+		t.Errorf("exported ingress packets = %v, want %v", got, packets.GetValue())
+	}
 }
 
 // Peers running the same protocol version share its ingress counters.
 func TestPeerHandleMetersIngress(t *testing.T) {
 	proto := Protocol{Name: "handlemetertest", Version: 1, Length: 3}
-	bytes := metrics.GetOrCreateCounter("p2p_ingress_handlemetertest_1_0x01")
-	packets := metrics.GetOrCreateCounter("p2p_ingress_handlemetertest_1_0x01_packets")
+	rw := matchedProtoRW(proto)
+	bytes, packets := rw.meters[1], rw.meterPackets[1]
 	bytesBefore, packetsBefore := bytes.GetValue(), packets.GetValue()
 
 	const peers, messages, size = 4, 50, 10
 	var wg sync.WaitGroup
 	for i := range peers {
 		peer := newPeer(log.Root(), &conn{node: newNode(uintID(uint16(i)), ""), caps: []Cap{proto.cap()}}, []Protocol{proto}, [64]byte{}, true)
-		wg.Go(func() {
-			for range messages {
-				<-peer.running[proto.Name].in
-			}
-		})
+		peer.running[proto.Name].in = make(chan Msg, messages)
 		wg.Go(func() {
 			for range messages {
 				if err := peer.handle(Msg{Code: baseProtocolLength + 1, meterSize: size}); err != nil {
@@ -207,13 +212,12 @@ func TestPeerHandleMetersIngress(t *testing.T) {
 }
 
 func TestProtoRWMeterIngressNoAllocs(t *testing.T) {
-	rw := &protoRW{Protocol: Protocol{Name: "metertestnoalloc", Version: 1, Length: 8}}
-	rw.meterIngress(3, 100) // warm the per-code counter cache
+	rw := matchedProtoRW(Protocol{Name: "metertestnoalloc", Version: 1, Length: 8})
 
 	if allocs := testing.AllocsPerRun(1000, func() {
 		rw.meterIngress(3, 100)
 	}); allocs != 0 {
-		t.Errorf("meterIngress allocates %v objects per call after warmup, want 0", allocs)
+		t.Errorf("meterIngress allocates %v objects per call, want 0", allocs)
 	}
 }
 

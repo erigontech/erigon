@@ -466,18 +466,7 @@ type protoRW struct {
 }
 
 func (rw *protoRW) meterIngress(code uint64, size uint32) {
-	if rw.meters == nil {
-		rw.meters = make([]metrics.Counter, rw.Length)
-		rw.meterPackets = make([]metrics.Counter, rw.Length)
-	}
-	c := rw.meters[code]
-	if c == nil {
-		name := fmt.Sprintf("%s_%s_%d_%#02x", ingressMeterName, rw.Name, rw.Version, code)
-		c = metrics.GetOrCreateCounter(name)
-		rw.meters[code] = c
-		rw.meterPackets[code] = metrics.GetOrCreateCounter(name + "_packets")
-	}
-	c.AddUint64(uint64(size))
+	rw.meters[code].AddUint64(uint64(size))
 	rw.meterPackets[code].Inc()
 }
 
