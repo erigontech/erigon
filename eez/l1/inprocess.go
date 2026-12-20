@@ -32,6 +32,11 @@ type Node interface {
 	ChainReader
 	StateReader
 	States
+	latest
+}
+
+// latest is a node's latest state and its transaction pool.
+type latest interface {
 	// Code, Balance, Nonce and BaseFee read the latest block.
 	Code(ctx context.Context, addr common.Address) ([]byte, error)
 	Balance(ctx context.Context, addr common.Address) (*uint256.Int, error)
@@ -54,47 +59,15 @@ var (
 
 // InProcess is the node of an L1 chain running in the same process: it reads
 // the blocks and their state in place, and has the chain's own eth service
-// answer for its latest state and its pool.
+// answer for its latest state and its pool. Closed, it releases the connection
+// to that service, not the chain.
 type InProcess struct {
 	*Local
-	eth *RPC
+	latest
 }
 
 // NewInProcess returns the node of the chain local reads, whose eth methods
 // server serves.
 func NewInProcess(ctx context.Context, local *Local, server *rpc.Server, logger log.Logger) *InProcess {
-	return &InProcess{Local: local, eth: DialInProc(ctx, server, logger)}
+	return &InProcess{Local: local, latest: DialInProc(ctx, server, logger)}
 }
-
-func (n *InProcess) Code(ctx context.Context, addr common.Address) ([]byte, error) {
-	return n.eth.Code(ctx, addr)
-}
-
-func (n *InProcess) Balance(ctx context.Context, addr common.Address) (*uint256.Int, error) {
-	return n.eth.Balance(ctx, addr)
-}
-
-func (n *InProcess) Nonce(ctx context.Context, addr common.Address) (uint64, error) {
-	return n.eth.Nonce(ctx, addr)
-}
-
-func (n *InProcess) BaseFee(ctx context.Context) (*uint256.Int, error) { return n.eth.BaseFee(ctx) }
-
-func (n *InProcess) PendingNonce(ctx context.Context, addr common.Address) (uint64, error) {
-	return n.eth.PendingNonce(ctx, addr)
-}
-
-func (n *InProcess) SendRawTransaction(ctx context.Context, raw []byte) error {
-	return n.eth.SendRawTransaction(ctx, raw)
-}
-
-func (n *InProcess) HasTransaction(ctx context.Context, hash common.Hash) (bool, error) {
-	return n.eth.HasTransaction(ctx, hash)
-}
-
-func (n *InProcess) Receipt(ctx context.Context, hash common.Hash) (*Receipt, error) {
-	return n.eth.Receipt(ctx, hash)
-}
-
-// Close releases the connection to the eth service, not the chain.
-func (n *InProcess) Close() { n.eth.Close() }
