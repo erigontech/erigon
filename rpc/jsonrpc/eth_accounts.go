@@ -51,7 +51,7 @@ func (api *BaseAPI) stateReaderAt(ctx context.Context, db kv.TemporalRoDB, block
 	ok := false
 	defer kv.RollbackUnless(&ok, tx)
 
-	blockNumber, _, latest, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api._blockReader)
+	blockNumber, _, latest, err := api.resolveExecutedBlock(ctx, tx, blockNrOrHash)
 	if err != nil {
 		return nil, nil, err
 	}

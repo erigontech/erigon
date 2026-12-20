@@ -408,6 +408,8 @@ func (tx *Tx) Rollback() {
 	if tx == nil {
 		return
 	}
+	tx.aggtx.Release()
+	tx.aggtx = nil
 	tx.closeFilesView()
 	if tx.Tx == nil { // invariant: it's safe to call Commit/Rollback multiple times
 		return

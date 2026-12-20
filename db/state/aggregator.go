@@ -32,6 +32,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/execution/commitment/v2/branch"
@@ -2686,11 +2687,26 @@ type aggRoTxArena struct {
 	ii  [kv.StandaloneIdxLen]InvertedIndexRoTx
 }
 
+// aggRoTxArenas holds zeroed arenas returned by AggregatorRoTx.Release.
+var aggRoTxArenas = sync.Pool{New: func() any { return new(aggRoTxArena) }}
+
+// Release closes at and gives its arena back for a later BeginFilesRo.
+// Neither at nor anything obtained from it may be used afterwards, not even Close.
+func (at *AggregatorRoTx) Release() {
+	if at == nil {
+		return
+	}
+	at.Close()
+	arena := (*aggRoTxArena)(unsafe.Pointer(at)) // at is the arena's first field
+	*arena = aggRoTxArena{}
+	aggRoTxArenas.Put(arena)
+}
+
 // beginFilesRoOn builds an AggregatorRoTx with fresh per-domain/per-index cursors
 // over the already-pinned visible generation v (caller owns the refcnt on v,
 // released by AggregatorRoTx.Close).
 func (a *Aggregator) beginFilesRoOn(v *aggregatorVisible) *AggregatorRoTx {
-	arena := &aggRoTxArena{}
+	arena := aggRoTxArenas.Get().(*aggRoTxArena)
 	ac := &arena.at
 	ac.a = a
 	ac.visible = v

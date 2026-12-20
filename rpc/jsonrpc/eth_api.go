@@ -168,6 +168,7 @@ type BaseAPI struct {
 	_genesis                  atomic.Pointer[types.Block]
 	_pruneMode                atomic.Pointer[prune.Mode]
 	_commitmentHistoryEnabled atomic.Pointer[bool]
+	_latestResolution         atomic.Pointer[latestResolution]
 	// _preMergeData is kept for a TTL rather than settled once: it reads live snapshot
 	// availability, which widens as segments arrive.
 	_preMergeData concurrent.CachedValue[preMergeBlockData]
