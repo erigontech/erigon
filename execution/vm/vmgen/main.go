@@ -248,12 +248,20 @@ func inlineBody(srcs map[string][]byte, o fastOp) string {
 			id.Name = rename[id.Name]
 		}
 	}
+	// sLen live across an out-of-line call would be spilled at the top of run's loop.
+	pushAt := o.pop == 0 && o.push == 1 && !callsOutOfLine(body)
 	astutil.Apply(body, nil, func(c *astutil.Cursor) bool {
 		switch n := c.Node().(type) {
 		case *ast.SelectorExpr:
 			// run keeps the gas in gasLeft.
 			if x, ok := n.X.(*ast.Ident); ok && x.Name == "callContext" && n.Sel.Name == "gas" {
 				c.Replace(ast.NewIdent("gasLeft"))
+			}
+		case *ast.CallExpr:
+			// An op that pops nothing pushes at the height its case read into sLen and checked.
+			if sel, ok := n.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "pushRef" && pushAt && text(fset, sel.X) == "callContext.Stack" {
+				n.Fun = &ast.SelectorExpr{X: &ast.Ident{NamePos: sel.Pos(), Name: "stack"}, Sel: &ast.Ident{NamePos: sel.Sel.Pos(), Name: "pushRefAt"}}
+				n.Args = []ast.Expr{&ast.Ident{NamePos: n.Lparen + 1, Name: "sLen"}}
 			}
 		case *ast.BasicLit:
 			// A shared SWAP case swaps by the op's distance from SWAP1, not by its own constant.
@@ -427,7 +435,12 @@ func fastCases(srcs map[string][]byte, ops []fastOp) (names, codes []string) {
 		}
 		switch o.push - o.pop {
 		case 1:
-			cond = append(cond, "sLen < stackLimit")
+			if o.pop == 0 {
+				// Unsigned, so Go knows sLen indexes the stack for pushRefAt.
+				cond = append(cond, "uint(sLen) < stackLimit")
+			} else {
+				cond = append(cond, "sLen < stackLimit")
+			}
 		case 0, -1, -2, -3:
 		default:
 			log.Fatalf("%s: stack growth %d needs its own bound", o.name, o.push-o.pop)
