@@ -299,15 +299,12 @@ func (e *proverFailure) Error() string { return e.err.Error() }
 func (e *proverFailure) Unwrap() error { return e.err }
 
 // failed returns the outcome of a rich Sync block whose batch failed with
-// err: a refusal naming a culprit, or naming none when charged, as for a
-// batch that cannot be built; a block the node refused to import; the
-// provers' failure, charged when owed; else not posted, uncharged.
+// err: a refusal naming a culprit, or naming none when charged; a block the
+// node refused to import; the provers' failure, charged when owed; else, as for
+// a batch that cannot be built, not posted, uncharged.
 func failed(err error) compose.SyncOutcome {
 	if r, ok := errors.AsType[*refusal](err); ok {
 		return compose.SyncOutcome{Kind: compose.Rejected, Culprit: r.culprit}
-	}
-	if _, ok := errors.AsType[*unbuildable](err); ok {
-		return compose.SyncOutcome{Kind: compose.Rejected}
 	}
 	if errors.Is(err, deriver.ErrRejected) {
 		return compose.SyncOutcome{Kind: compose.BlockRefused}
@@ -458,13 +455,6 @@ func (c *Composer) evictFailed(sync *types.Block, fx *effects, culprit *Held) {
 		"sync", block.Number, "held", len(fx.held), "culprit", culprit != nil, "charged", charged, "evicted", evicted)
 }
 
-// unbuildable is a composition the settlement cannot build a batch of,
-// which its transactions answer for: every attempt would fail alike.
-type unbuildable struct{ err error }
-
-func (e *unbuildable) Error() string { return e.err.Error() }
-func (e *unbuildable) Unwrap() error { return e.err }
-
 // failedEffect returns the held transaction whose effect failed in
 // receipts, those of the Sync block of fx's transactions, and whether one
 // failed: nil when the failed transaction carries none of them.
@@ -576,7 +566,7 @@ func (s *Settlement) take(e emission, rich *composepb.RichSyncBlock, ts uint64) 
 	}
 	re, err := readRich(rich, s.cfg.Batcher.RollupID)
 	if err != nil {
-		return nil, &unbuildable{err}
+		return nil, err
 	}
 	if err := s.postersTrigger(re); err != nil {
 		return nil, err
@@ -597,9 +587,6 @@ func (s *Settlement) stageEffects(ctx context.Context, e *emission) error {
 		return fmt.Errorf("block %d is not the imported one", e.sync)
 	}
 	candidates, err := Candidates(s.cfg.L2Config, s.cfg.Engine, block, &stateless.Witness{State: w.State, Codes: w.Codes, Headers: w.Headers}, systemtx.GroupEnds(block.Transactions()))
-	if errors.Is(err, ErrFailedEffect) {
-		return &unbuildable{err}
-	}
 	if err != nil {
 		return err
 	}
@@ -609,14 +596,14 @@ func (s *Settlement) stageEffects(ctx context.Context, e *emission) error {
 	}
 	batch, err := s.cfg.Batcher.Batch(blocks[0].ParentHash(), blocks, re.fx, candidates, true)
 	if err != nil {
-		return &unbuildable{err}
+		return err
 	}
 	gas, err := postingGas(batch, re.targetGas)
 	if err != nil {
-		return &unbuildable{err}
+		return err
 	}
 	if gas > s.cfg.MaxGas {
-		return &unbuildable{fmt.Errorf("%w: %d over %d", errOverBudget, gas, s.cfg.MaxGas)}
+		return fmt.Errorf("%w: %d over %d", errOverBudget, gas, s.cfg.MaxGas)
 	}
 	anchor, err := s.anchor(ctx, blocks[0])
 	if err != nil {
@@ -644,7 +631,7 @@ func (s *Settlement) stageEffects(ctx context.Context, e *emission) error {
 	attach(batch, atts)
 	input, err := protocol.EncodePostAndVerifyBatch(batch)
 	if err != nil {
-		return &unbuildable{err}
+		return err
 	}
 	sctx, cancel := context.WithTimeout(ctx, s.cfg.L1Read)
 	tx, err := s.poster.Sign(sctx, input, s.cfg.MaxGas)

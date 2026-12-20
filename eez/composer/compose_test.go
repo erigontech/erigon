@@ -993,8 +993,8 @@ func TestComposedSyncBlockFailureCharges(t *testing.T) {
 		skipped   bool
 	}{
 		{name: "a refused proof", err: status.Error(codes.InvalidArgument, "window refused")},
-		{name: "a batch the batcher refuses", rollup: 2},
-		{name: "a posting over its gas", maxGas: 900_000},
+		{name: "a batch the batcher refuses", rollup: 2, skipped: true},
+		{name: "a posting over its gas", maxGas: 900_000, skipped: true},
 		{name: "an unreachable prover", err: status.Error(codes.Unavailable, "down"), skipped: true},
 		{name: "a proof past its deadline", err: status.Error(codes.DeadlineExceeded, "too late")},
 		{name: "a proof too late to start", err: prove.ErrTooLate, skipped: true},
@@ -1593,7 +1593,7 @@ func TestComposedWindowCountsTargetGas(t *testing.T) {
 		require.Equal(t, over, len(prover.proven) == 0)
 		for i, tx := range all(f.pool) {
 			require.Equal(t, txs[i].Hash, tx.Hash)
-			require.Equal(t, over, tx.Attempts == 1, "charged: every attempt would be over")
+			require.Zero(t, tx.Attempts)
 		}
 	}
 }
@@ -2348,8 +2348,8 @@ func TestComposeRefusesALateSyncBlock(t *testing.T) {
 }
 
 // TestComposedSyncBlockWithAFailedDelivery: a rich Sync block whose
-// delivery failed cannot be posted: refused unproven, its transactions
-// charged.
+// delivery failed cannot be posted: it is not proven, its transactions
+// uncharged.
 func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {
 	f := newCrossFixture(t)
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
@@ -2378,9 +2378,9 @@ func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {
 	require.ErrorIs(t, err, ErrFailedEffect)
 	require.Empty(t, prover.proven)
 	o := failed(err)
-	require.Equal(t, compose.SyncOutcome{Kind: compose.Rejected}, o)
+	require.Equal(t, compose.SyncOutcome{Kind: compose.NotPosted}, o)
 	c.outcome(e, o)
-	require.Equal(t, []counted{{trigger.Hash, 1, 0}}, counts(f.pool))
+	require.Equal(t, []counted{{trigger.Hash, 0, 0}}, counts(f.pool))
 }
 
 // TestComposeEvictsAFailedEffect: a Sync block assembled with a failed
