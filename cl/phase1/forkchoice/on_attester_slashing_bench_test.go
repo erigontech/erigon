@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
@@ -163,7 +164,8 @@ func signedAttesterSlashingLargeFixture(b testing.TB) (*ForkChoiceStore, *state.
 }
 
 // BenchmarkOnBlockAttesterSlashingJustifiedState measures the block-slashing check under f.mu. In cold-replay the
-// imported block is the head, so the justified state is neither the current state nor the head and is read from disk.
+// imported block is the head, so the justified state is neither the current state nor the head and is read from a file.
+// The file was just written, so the OS page cache can serve the read: the timing is a lower bound for a cold disk.
 func BenchmarkOnBlockAttesterSlashingJustifiedState(b *testing.B) {
 	fixture := blockSlashingFixtures[2]
 	for _, tc := range []struct {
@@ -178,7 +180,7 @@ func BenchmarkOnBlockAttesterSlashingJustifiedState(b *testing.B) {
 				b.StopTimer()
 				blocks, anchor, _ := fixture.load()
 				block := blocks[0]
-				test := newOverlapTestStore(b, anchor, newReturningEngine(b, execution_client.PayloadStatusValidated, nil), true)
+				test := newOverlapTestStoreOnFs(b, anchor, newReturningEngine(b, execution_client.PayloadStatusValidated, nil), true, afero.NewBasePathFs(afero.NewOsFs(), b.TempDir()))
 				tickOverlapStore(test, block)
 				require.NoError(b, test.store.OnBlock(b.Context(), block, fixture.newPayload, false, false))
 				if tc.publishBlockAsHead {

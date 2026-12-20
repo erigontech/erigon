@@ -131,9 +131,14 @@ type overlapTestStore struct {
 
 func newOverlapTestStore(t testing.TB, anchor *state.CachingBeaconState, engine execution_client.ExecutionEngine, serial bool) *overlapTestStore {
 	t.Helper()
+	return newOverlapTestStoreOnFs(t, anchor, engine, serial, afero.NewMemMapFs())
+}
+
+func newOverlapTestStoreOnFs(t testing.TB, anchor *state.CachingBeaconState, engine execution_client.ExecutionEngine, serial bool, fs afero.Fs) *overlapTestStore {
+	t.Helper()
 	cfg := anchor.BeaconConfig()
 	manager := synced_data.NewSyncedDataManager(cfg, true)
-	graph, err := fork_graph.NewForkGraphDisk(anchor, manager, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{Beacon: true})
+	graph, err := fork_graph.NewForkGraphDisk(anchor, manager, fs, beacon_router_configuration.RouterConfiguration{Beacon: true})
 	require.NoError(t, err)
 	storeGraph := graph
 	if serial {

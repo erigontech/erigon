@@ -410,14 +410,15 @@ func TestOnBlockPoolsAttesterSlashingOfEquivocatingUnseenIndices(t *testing.T) {
 	require.ErrorIs(t, test.store.OnAttesterSlashing(swappedAttesterSlashing(slashing), false, false), ErrIgnore)
 }
 
-// After the block is the head, its slashed validators are no longer slashable, so only the seen set keeps a gossip
-// copy from the signature check.
+// The test clears the equivocating marks, because they also ignore a copy whose validators are all slashed on the head.
+// Only the seen set is left to keep the copy from the signature check.
 func TestGossipCopyOfBlockAttesterSlashingIsIgnoredOnSlashedHead(t *testing.T) {
 	for _, fixture := range blockSlashingFixtures {
 		t.Run(fixture.name, func(t *testing.T) {
 			test, block, _ := newBlockSlashingStore(t, fixture, true)
 			root := importBlockSlashingBlock(t, test, fixture, block, true)
 			publishOverlapHead(t, test, root)
+			test.store.equivocatingIndicies = nil
 
 			slashing := block.Block.Body.AttesterSlashings.Get(0)
 			require.ErrorIs(t, test.store.OnAttesterSlashing(swappedAttesterSlashing(slashing), false, false), ErrIgnore)
@@ -460,6 +461,27 @@ func (g *justifiedStateForkGraph) ReplayState(root common.Hash) (*state.CachingB
 	return g.productionTestForkGraph.ReplayState(root)
 }
 
+// importBlockSlashingInvalidOnJustifiedState imports a block whose slashing verifies on the head state, but not on the
+// justified state, which has another fork version.
+func importBlockSlashingInvalidOnJustifiedState(t *testing.T, fixture blockSlashingFixture, serial bool) (*overlapTestStore, *cltypes.SignedBeaconBlock, []uint64, *justifiedStateForkGraph) {
+	t.Helper()
+	test, block, intersection := newBlockSlashingStore(t, fixture, serial)
+	anchorRoot := test.graph.AnchorRoot()
+	require.Equal(t, anchorRoot, test.store.justifiedCheckpoint.Load().(solid.Checkpoint).Root)
+	justified, err := test.store.GetStateAtBlockRoot(anchorRoot)
+	require.NoError(t, err)
+	slashing := block.Block.Body.AttesterSlashings.Get(0)
+	headInputs, err := attesterSlashingInputs(justified, slashing, block.Version())
+	require.NoError(t, err)
+	require.NoError(t, headInputs.verify(slashing))
+	justified.SetFork(&cltypes.Fork{PreviousVersion: common.Bytes4{0xde, 0xad}, CurrentVersion: common.Bytes4{0xbe, 0xef}})
+	graph := &justifiedStateForkGraph{productionTestForkGraph: test.store.forkGraph.(productionTestForkGraph), root: anchorRoot, state: justified}
+	test.store.forkGraph = graph
+
+	importBlockSlashingBlock(t, test, fixture, block, true)
+	return test, block, intersection, graph
+}
+
 // The block transition checks the slashing against the block's pre-state, but on_attester_slashing checks it against
 // the justified state. Here only the justified state has another fork version, so the signatures verify on the head
 // state and not on the justified state: the block is still imported, and the slashing leaves the store unchanged.
@@ -467,29 +489,109 @@ func TestOnBlockSkipsAttesterSlashingInvalidOnJustifiedState(t *testing.T) {
 	for _, fixture := range blockSlashingFixtures {
 		for _, serial := range fixture.serialModes() {
 			t.Run(fmt.Sprintf("%s/serial=%t", fixture.name, serial), func(t *testing.T) {
-				test, block, intersection := newBlockSlashingStore(t, fixture, serial)
-				anchorRoot := test.graph.AnchorRoot()
-				require.Equal(t, anchorRoot, test.store.justifiedCheckpoint.Load().(solid.Checkpoint).Root)
-				justified, err := test.store.GetStateAtBlockRoot(anchorRoot)
-				require.NoError(t, err)
-				slashing := block.Block.Body.AttesterSlashings.Get(0)
-				headInputs, err := attesterSlashingInputs(justified, slashing, block.Version())
-				require.NoError(t, err)
-				require.NoError(t, headInputs.verify(slashing))
-				justified.SetFork(&cltypes.Fork{PreviousVersion: common.Bytes4{0xde, 0xad}, CurrentVersion: common.Bytes4{0xbe, 0xef}})
-				graph := &justifiedStateForkGraph{productionTestForkGraph: test.store.forkGraph.(productionTestForkGraph), root: anchorRoot, state: justified}
-				test.store.forkGraph = graph
-
-				importBlockSlashingBlock(t, test, fixture, block, true)
+				test, _, intersection, graph := importBlockSlashingInvalidOnJustifiedState(t, fixture, serial)
 
 				require.Positive(t, graph.replays)
-				require.Equal(t, anchorRoot, test.manager.HeadRoot())
+				require.Equal(t, test.graph.AnchorRoot(), test.manager.HeadRoot())
 				requireEquivocating(t, test.store, intersection, false)
 				require.False(t, test.store.allAttesterSlashingIndicesSeen(intersection))
 				require.Zero(t, test.store.operationsPool.AttesterSlashingsPool.Len())
 			})
 		}
 	}
+}
+
+func corruptedAttesterSlashing(slashing *cltypes.AttesterSlashing) *cltypes.AttesterSlashing {
+	corrupted := swappedAttesterSlashing(slashing)
+	first := *corrupted.Attestation_1
+	first.Signature = corrupted.Attestation_2.Signature
+	corrupted.Attestation_1 = &first
+	return corrupted
+}
+
+// The head slashes all validators of the intersection but one, which is not active yet, so a late gossip copy slashes
+// nothing. The peer is not at fault, and a copy that can slash after a reorg must still be accepted.
+func TestGossipCopyOfBlockAttesterSlashingInvalidOnJustifiedState(t *testing.T) {
+	for _, fixture := range blockSlashingFixtures {
+		t.Run(fixture.name, func(t *testing.T) {
+			test, block, intersection, _ := importBlockSlashingInvalidOnJustifiedState(t, fixture, true)
+			store, slashing := test.store, block.Block.Body.AttesterSlashings.Get(0)
+			anchor, err := test.graph.ReplayState(test.graph.AnchorRoot())
+			require.NoError(t, err)
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			head, err := store.GetStateAtBlockRoot(root)
+			require.NoError(t, err)
+			require.NoError(t, head.SetValidatorSlashed(int(intersection[0]), false))
+			require.NoError(t, head.SetActivationEpochForValidatorAtIndex(int(intersection[0]), head.BeaconConfig().FarFutureEpoch))
+			require.NoError(t, test.manager.OnOwnedHeadStateWithBlockRoot(head, root))
+
+			for _, copy := range []*cltypes.AttesterSlashing{slashing, swappedAttesterSlashing(slashing), corruptedAttesterSlashing(slashing)} {
+				require.ErrorIs(t, store.OnAttesterSlashing(copy, false, false), ErrIgnore)
+			}
+			requireEquivocating(t, store, intersection, false)
+			require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, true), errAttesterSlashingNotSlashable)
+			require.Zero(t, store.operationsPool.AttesterSlashingsPool.Len())
+
+			require.NoError(t, test.manager.OnHeadStateWithBlockRoot(anchor, test.graph.AnchorRoot()))
+			require.EqualError(t, store.OnAttesterSlashing(corruptedAttesterSlashing(slashing), false, false), "invalid aggregate signature")
+			require.NoError(t, store.OnAttesterSlashing(slashing, false, false))
+			require.Equal(t, 1, store.operationsPool.AttesterSlashingsPool.Len())
+		})
+	}
+}
+
+func unappliedBlockSlashingFixture(t *testing.T) (*ForkChoiceStore, *state.CachingBeaconState, *cltypes.AttesterSlashing) {
+	t.Helper()
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	justified, err := s.Copy()
+	require.NoError(t, err)
+	justified.SetFork(&cltypes.Fork{PreviousVersion: common.Bytes4{0xde, 0xad}, CurrentVersion: common.Bytes4{0xbe, 0xef}})
+	store.forkGraph = slashingStateGraph{current: justified}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.EqualError(t, store.onBlockAttesterSlashingLocked(slashing, clparams.Phase0Version), "invalid aggregate signature")
+	return store, s, slashing
+}
+
+func TestGossipCopyOfUnappliedBlockAttesterSlashingWhileSyncing(t *testing.T) {
+	store, s, slashing := unappliedBlockSlashingFixture(t)
+	require.True(t, store.syncedDataManager.Syncing())
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
+
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+	require.NoError(t, store.OnAttesterSlashing(slashing, false, false))
+}
+
+// The head is on a branch whose registry does not have a signer outside the intersection yet.
+func TestGossipCopyOfUnappliedBlockAttesterSlashingWithUnknownSigner(t *testing.T) {
+	store, s, slashing := unappliedBlockSlashingFixture(t)
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+	first, second := *slashing.Attestation_1, *slashing.Attestation_2
+	first.AttestingIndices = solid.NewRawUint64List(2048, []uint64{1, uint64(s.ValidatorLength())})
+	for _, copy := range []*cltypes.AttesterSlashing{
+		{Attestation_1: &first, Attestation_2: &second},
+		{Attestation_1: &second, Attestation_2: &first},
+	} {
+		require.ErrorIs(t, store.OnAttesterSlashing(copy, false, false), ErrIgnore)
+		require.NotErrorIs(t, store.OnAttesterSlashing(copy, false, true), ErrIgnore)
+	}
+}
+
+// The slashed head is published while the signatures of the gossip copy are verified.
+func TestGossipCopyOfUnappliedBlockAttesterSlashingDuringHeadChange(t *testing.T) {
+	store, s, slashing := unappliedBlockSlashingFixture(t)
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+	intersection, err := attesterSlashingIntersection(slashing)
+	require.NoError(t, err)
+	inputs, done, err := store.prepareAttesterSlashing(slashing, intersection, false, false)
+	require.NoError(t, err)
+	require.False(t, done)
+	require.NoError(t, s.SetActivationEpochForValidatorAtIndex(1, s.BeaconConfig().FarFutureEpoch))
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{2}))
+
+	require.ErrorIs(t, store.finishAttesterSlashing(slashing, intersection, inputs, false), ErrIgnore)
+	require.ErrorIs(t, store.finishAttesterSlashing(slashing, intersection, inputs, true), errAttesterSlashingNotSlashable)
 }
 
 func TestBlockAttesterSlashingNotAppliedLeavesStoreUnchanged(t *testing.T) {
@@ -611,10 +713,7 @@ func TestGossipAttesterSlashingOfSlashedValidatorIsVerifiedOnce(t *testing.T) {
 					require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
 				}
 			}
-			corrupted := swappedAttesterSlashing(slashing)
-			first := *corrupted.Attestation_1
-			first.Signature = corrupted.Attestation_2.Signature
-			corrupted.Attestation_1 = &first
+			corrupted := corruptedAttesterSlashing(slashing)
 
 			publish(true)
 			require.EqualError(t, store.OnAttesterSlashing(corrupted, false, false), "invalid aggregate signature")

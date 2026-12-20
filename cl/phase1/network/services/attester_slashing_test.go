@@ -33,27 +33,33 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
+// newTestAttesterSlashingService returns the service of a synced store with the given head, and the store's pool.
+func newTestAttesterSlashingService(t *testing.T, head *state.CachingBeaconState) (AttesterSlashingService, pool.OperationsPool) {
+	t.Helper()
+	synced := synced_data.NewSyncedDataManager(head.BeaconConfig(), true)
+	opPool := pool.NewOperationsPool(head.BeaconConfig())
+	store, err := forkchoice.NewForkChoiceStore(nil, head, nil, opPool, nil, nil, synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	root, err := head.BlockRoot()
+	require.NoError(t, err)
+	require.NoError(t, synced.OnHeadStateWithBlockRoot(head, root))
+	return NewAttesterSlashingService(store), opPool
+}
+
 func TestAttesterSlashingServiceIgnoresDisjointIndices(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.ElectraVersion} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
 			anchor := state.New(&cfg)
 			anchor.SetVersion(version)
-			synced := synced_data.NewSyncedDataManager(&cfg, true)
-			opPool := pool.NewOperationsPool(&cfg)
-			store, err := forkchoice.NewForkChoiceStore(nil, anchor, nil, opPool, nil, nil, synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
-			require.NoError(t, err)
-			root, err := anchor.BlockRoot()
-			require.NoError(t, err)
-			require.NoError(t, synced.OnHeadStateWithBlockRoot(anchor, root))
+			service, opPool := newTestAttesterSlashingService(t, anchor)
 			slashing := cltypes.NewAttesterSlashing(version)
 			slashing.Attestation_1.AttestingIndices.Append(1)
 			slashing.Attestation_2.AttestingIndices.Append(2)
 			slashing.Attestation_1.Data.BeaconBlockRoot = common.Hash{1}
 			slashing.Attestation_2.Data.BeaconBlockRoot = common.Hash{2}
 
-			service := NewAttesterSlashingService(store)
-			err = service.ProcessMessage(t.Context(), nil, slashing)
+			err := service.ProcessMessage(t.Context(), nil, slashing)
 
 			require.ErrorIs(t, err, ErrIgnore)
 			require.Empty(t, opPool.AttesterSlashingsPool.Raw())
@@ -65,16 +71,10 @@ func TestAttesterSlashingServiceIgnoresDisjointIndices(t *testing.T) {
 // the peer that sends it.
 func TestAttesterSlashingServiceIgnoresSlashingOfSlashedValidators(t *testing.T) {
 	blocks, _, post := tests.GetPhase0Random()
-	synced := synced_data.NewSyncedDataManager(post.BeaconConfig(), true)
-	opPool := pool.NewOperationsPool(post.BeaconConfig())
-	store, err := forkchoice.NewForkChoiceStore(nil, post, nil, opPool, nil, nil, synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
-	require.NoError(t, err)
-	root, err := post.BlockRoot()
-	require.NoError(t, err)
-	require.NoError(t, synced.OnHeadStateWithBlockRoot(post, root))
+	service, opPool := newTestAttesterSlashingService(t, post)
 	slashing := blocks[0].Block.Body.AttesterSlashings.Get(0)
 
-	err = NewAttesterSlashingService(store).ProcessMessage(t.Context(), nil, slashing)
+	err := service.ProcessMessage(t.Context(), nil, slashing)
 
 	require.ErrorIs(t, err, ErrIgnore)
 	require.Empty(t, opPool.AttesterSlashingsPool.Raw())
@@ -88,16 +88,10 @@ func TestAttesterSlashingServiceRejectsSlashingOfWithdrawnValidators(t *testing.
 	for i := range slashing.Attestation_1.AttestingIndices.Length() {
 		require.NoError(t, pre.SetWithdrawableEpochForValidatorAtIndex(int(slashing.Attestation_1.AttestingIndices.Get(i)), 0))
 	}
-	synced := synced_data.NewSyncedDataManager(pre.BeaconConfig(), true)
-	opPool := pool.NewOperationsPool(pre.BeaconConfig())
-	store, err := forkchoice.NewForkChoiceStore(nil, pre, nil, opPool, nil, nil, synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
-	require.NoError(t, err)
-	root, err := pre.BlockRoot()
-	require.NoError(t, err)
-	require.NoError(t, synced.OnHeadStateWithBlockRoot(pre, root))
+	service, opPool := newTestAttesterSlashingService(t, pre)
 
 	for range 2 {
-		err = NewAttesterSlashingService(store).ProcessMessage(t.Context(), nil, slashing)
+		err := service.ProcessMessage(t.Context(), nil, slashing)
 
 		require.EqualError(t, err, "no slashable validators in intersection")
 		require.NotErrorIs(t, err, ErrIgnore)

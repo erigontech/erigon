@@ -185,6 +185,9 @@ type ForkChoiceStore struct {
 	// Bit set of the indices in attester slashings that passed validation. It differs from equivocatingIndicies, which
 	// also gets the indices of a slashing with no slashable validator.
 	seenAttesterSlashingIndices []byte
+	// unappliedSlashingIndices are the indices of block slashings that failed the check against the justified state. They
+	// are neither seen nor equivocating: gossip ignores their slashing only while it cannot slash on the head. Guarded by mu.
+	unappliedSlashingIndices []byte
 
 	forkGraph   fork_graph.ForkGraph
 	blobStorage blob_storage.BlobStorage
