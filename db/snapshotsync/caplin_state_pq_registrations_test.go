@@ -587,3 +587,60 @@ func TestDumpPQRegistrationsRejectsUnreadableSuccessorInFrozenSegment(t *testing
 	require.NoError(t, snapshots.DumpCaplinState(context.Background(), 6_000, 3_000, 0, dirs, 1, log.LvlDebug, log.New()))
 	require.Len(t, pqRegistrationsSegmentFiles(t, dirs), 1, "the frozen successor is a diff at a slot that requires a full row")
 }
+
+func TestDumpPQRegistrationsLooksAheadOnlyToTheFirstRequiredRowAfterRange(t *testing.T) {
+	const rangeEnd = 192_000
+	require.Zero(t, rangeEnd%pqDump)
+	cfg := hezeAtSlot4Config()
+	empty, one := pqListsOf(), pqListsOf(1)
+	rows := map[uint64][]byte{4: pqFullRowOf(t, base_encoding.PQRegistrationsNoPreviousRow, empty)}
+	previous := uint64(4)
+	for slot := uint64(pqDump); slot < rangeEnd; slot += pqDump {
+		rows[slot] = pqFullRowOf(t, previous, empty)
+		previous = slot
+	}
+	rows[rangeEnd+1] = pqDiffRowOf(t, rangeEnd, empty, one)
+	snapshots, dirs := newPQRegistrationsTestSnapshots(t, cfg, rows)
+	require.NoError(t, snapshots.DumpCaplinState(context.Background(), rangeEnd, rangeEnd, 0, dirs, 1, log.LvlDebug, log.New()))
+	require.Len(t, pqRegistrationsSegmentFiles(t, dirs), 1, "rows after the full row at the range end link to that row, not to the range")
+}
+
+func freezeRangeInMiddleGap(t *testing.T, rowsAtRetry func(rows map[uint64][]byte)) int {
+	t.Helper()
+	cfg := hezeAtSlot4Config()
+	empty, one := pqListsOf(), pqListsOf(1)
+	rows := map[uint64][]byte{
+		4:     pqFullRowOf(t, base_encoding.PQRegistrationsNoPreviousRow, empty),
+		1_536: pqFullRowOf(t, 4, empty),
+		3_072: pqFullRowOf(t, 1_536, empty),
+		3_500: pqDiffRowOf(t, 3_072, one, one),
+		4_608: pqFullRowOf(t, 3_500, empty),
+		5_500: pqDiffRowOf(t, 4_608, empty, one),
+		6_144: pqFullRowOf(t, 5_500, one),
+		7_680: pqFullRowOf(t, 6_144, one),
+		9_216: pqFullRowOf(t, 7_680, one),
+	}
+	snapshots, dirs := newPQRegistrationsTestSnapshots(t, cfg, rows)
+	require.NoError(t, snapshots.DumpCaplinState(context.Background(), 9_000, 3_000, 0, dirs, 1, log.LvlDebug, log.New()))
+	require.Len(t, pqRegistrationsSegmentFiles(t, dirs), 2, "the first and the last range are frozen, the middle one is skipped")
+	require.NoError(t, snapshots.OpenFolder())
+
+	rows[3_500] = pqDiffRowOf(t, 3_072, empty, one)
+	rows[4_608] = pqFullRowOf(t, 3_500, one)
+	rows[5_500] = pqDiffRowOf(t, 4_608, one, one)
+	rowsAtRetry(rows)
+	require.NoError(t, snapshots.DumpCaplinState(context.Background(), 9_000, 3_000, 0, dirs, 1, log.LvlDebug, log.New()))
+	return len(pqRegistrationsSegmentFiles(t, dirs))
+}
+
+func TestDumpPQRegistrationsReadsSuccessorFromFrozenSegmentAfterGap(t *testing.T) {
+	files := freezeRangeInMiddleGap(t, func(rows map[uint64][]byte) {
+		rows[6_144] = pqFullRowOf(t, 4_608, pqListsOf(1))
+	})
+	require.Equal(t, 3, files, "the frozen successor names the last row of the range, the table copy does not")
+
+	files = freezeRangeInMiddleGap(t, func(rows map[uint64][]byte) {
+		delete(rows, 5_500)
+	})
+	require.Equal(t, 2, files, "the frozen successor names a row that the range lacks")
+}

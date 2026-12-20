@@ -702,9 +702,7 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job caplinStateDumpJob, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
 	getter := s.snapshotTypes.KeyValueGetters[job.name]
 	if job.name == kv.PQRegistrations && s.snapshotTypes.Config != nil {
-		view := s.View()
-		defer view.Close()
-		rows := segmentFirstPQRegistrationsRows(s.snapshotTypes.Config, view, getter)
+		rows := s.segmentFirstPQRegistrationsRows(getter)
 		replay := NewPQRegistrationsReplay(s.snapshotTypes.Config)
 		if err := replay.Prime(func(slot uint64) ([]byte, error) {
 			_, row, err := rows(slot)
@@ -717,23 +715,39 @@ func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job capli
 	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name])
 }
 
-// segmentFirstPQRegistrationsRows reads a slot from the visible snapshot segment that covers it, and from the table
-// where no segment does. Segment rows get the same checks as table rows.
-func segmentFirstPQRegistrationsRows(cfg *clparams.BeaconChainConfig, view *CaplinStateView, tableRows KeyValueGetter) KeyValueGetter {
+// segmentFirstPQRegistrationsRows reads a slot from the indexed snapshot file that covers it, and from the table
+// where no file does. Files after a missing range are read too: they become visible once the range is filled, so
+// they decide the chain. Snapshot rows get the same checks as table rows.
+func (s *CaplinStateSnapshots) segmentFirstPQRegistrationsRows(tableRows KeyValueGetter) KeyValueGetter {
 	return func(slot uint64) ([]byte, []byte, error) {
-		segment, ok := view.VisibleSegment(slot, kv.PQRegistrations)
-		if !ok {
-			return tableRows(slot)
-		}
-		row, err := segment.Get(slot)
+		row, ok, err := s.indexedSegmentRow(kv.PQRegistrations, slot)
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := checkStoredPQRegistrationsRow(cfg, slot, row); err != nil {
+		if !ok {
+			return tableRows(slot)
+		}
+		if err := checkStoredPQRegistrationsRow(s.snapshotTypes.Config, slot, row); err != nil {
 			return nil, nil, err
 		}
 		return nil, row, nil
 	}
+}
+
+func (s *CaplinStateSnapshots) indexedSegmentRow(tbl string, slot uint64) ([]byte, bool, error) {
+	enum, ok := s.typeEnums[tbl]
+	if !ok {
+		return nil, false, nil
+	}
+	s.dirtyLock.RLock()
+	defer s.dirtyLock.RUnlock()
+	for _, segment := range buildVisibleSegments(s.dirty[enum], s.mergedFilesNotInEveryType()) {
+		if slot >= segment.from && slot < segment.to {
+			row, err := segment.Get(slot)
+			return row, true, err
+		}
+	}
+	return nil, false, nil
 }
 
 func (s *CaplinStateSnapshots) BuildMissingIndices(ctx context.Context, logger log.Logger) error {

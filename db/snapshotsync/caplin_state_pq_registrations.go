@@ -148,7 +148,7 @@ func replayPQRegistrationsRows(replay *PQRegistrationsReplay, getter, lookAhead 
 }
 
 func (r *PQRegistrationsReplay) checkNextRowLink(getter KeyValueGetter, to uint64) error {
-	for slot := to; slot <= to-to%clparams.SlotsPerDump+clparams.SlotsPerDump; slot++ {
+	for slot, last := to, to-1; slot <= last-last%clparams.SlotsPerDump+clparams.SlotsPerDump; slot++ {
 		_, row, err := getter(slot)
 		if errors.Is(err, errMissingPQRegistrationsRow) {
 			continue
