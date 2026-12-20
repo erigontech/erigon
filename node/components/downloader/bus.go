@@ -62,7 +62,10 @@ func (p *Provider) BindBus(ctx context.Context, bus event.EventBus) error {
 
 	p.busCtx = ctx
 	p.bus = bus
-	p.busHandler = p.onDownloadRequested
+	// The handler outlives the binding: a download may still be running when
+	// UnbindBus clears these fields, and a handler reading them then would
+	// drop the very failure the flow layer is waiting for.
+	p.busHandler = func(req flow.DownloadRequested) { p.onDownloadRequested(ctx, bus, req) }
 	if err := bus.SubscribeAsync(p.busHandler); err != nil {
 		p.busHandler = nil
 		p.bus = nil
@@ -356,17 +359,15 @@ func (p *Provider) fetchPeerSidecar(ctx context.Context, peerID string, infoHash
 	return data, nil
 }
 
-// onDownloadRequested is the materialised handler. Must match the exact
-// signature of flow.DownloadRequested consumers for the bus to route to it.
-func (p *Provider) onDownloadRequested(req flow.DownloadRequested) {
+func (p *Provider) onDownloadRequested(ctx context.Context, bus event.EventBus, req flow.DownloadRequested) {
 	if p.logger != nil {
 		p.logger.Debug("[downloader-bus] onDownloadRequested", "file", req.FileName, "rebuilt", req.Rebuilt)
 	}
 	// The torrent client refuses a second info-hash under a name it already
 	// knows, so a file rebuilt in place is unreachable until the old
 	// registration goes.
-	if req.Rebuilt && p.Downloader != nil {
-		p.Downloader.DropRebuiltByName(req.FileName)
+	if d := p.Downloader; req.Rebuilt && d != nil {
+		d.DropRebuiltByName(req.FileName)
 	}
 	protoReq := &downloaderproto.DownloadRequest{
 		Items: []*downloaderproto.DownloadItem{{
@@ -376,11 +377,11 @@ func (p *Provider) onDownloadRequested(req flow.DownloadRequested) {
 		LogTarget: "snapshot-flow",
 	}
 
-	if err := p.downloadUntilStalled(req.FileName, protoReq); err != nil {
+	if err := p.downloadUntilStalled(ctx, req.FileName, protoReq); err != nil {
 		if p.logger != nil {
 			p.logger.Warn("[downloader-bus] Client.Download failed", "file", req.FileName, "err", err)
 		}
-		p.bus.Publish(flow.DownloadFailed{
+		bus.Publish(flow.DownloadFailed{
 			FileName: req.FileName,
 			Reason:   err.Error(),
 		})
@@ -403,7 +404,7 @@ func (p *Provider) onDownloadRequested(req flow.DownloadRequested) {
 			p.logger.Warn("[downloader-bus] Client.Download returned but file not on disk; publishing DownloadFailed",
 				"file", req.FileName, "reason", reason)
 		}
-		p.bus.Publish(flow.DownloadFailed{
+		bus.Publish(flow.DownloadFailed{
 			FileName: req.FileName,
 			Reason:   reason,
 		})
@@ -412,7 +413,7 @@ func (p *Provider) onDownloadRequested(req flow.DownloadRequested) {
 	if p.logger != nil {
 		p.logger.Info("[downloader-bus] publishing DownloadComplete", "file", req.FileName, "size", fi.Size())
 	}
-	p.bus.Publish(flow.DownloadComplete{
+	bus.Publish(flow.DownloadComplete{
 		FileName:  req.FileName,
 		InfoHash:  req.InfoHash,
 		LocalPath: localPath,
@@ -428,13 +429,13 @@ func (p *Provider) onDownloadRequested(req flow.DownloadRequested) {
 // segment may take arbitrarily long as long as bytes keep arriving.
 const defaultDownloadStallTimeout = 20 * time.Minute
 
-func (p *Provider) downloadUntilStalled(fileName string, protoReq *downloaderproto.DownloadRequest) error {
+func (p *Provider) downloadUntilStalled(ctx context.Context, fileName string, protoReq *downloaderproto.DownloadRequest) error {
 	stallTimeout := p.downloadStallTimeout
 	if stallTimeout <= 0 {
 		stallTimeout = defaultDownloadStallTimeout
 	}
 
-	ctx, cancel := context.WithCancel(p.busCtx)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	done := make(chan error, 1)

@@ -54,6 +54,10 @@ type fakeClient struct {
 	growSteps    int
 	growInterval time.Duration
 	downloadArgs []*downloaderproto.DownloadRequest
+	// gate holds Download inside the call until the test closes it, so a
+	// test can tear the bus down while a handler is still running.
+	gate    chan struct{}
+	entered chan struct{}
 }
 
 func (c *fakeClient) writeSubdirOf() string {
@@ -71,7 +75,17 @@ func (c *fakeClient) Download(ctx context.Context, req *downloaderproto.Download
 	block := c.blockForever
 	growSteps := c.growSteps
 	growInterval := c.growInterval
+	gate := c.gate
+	entered := c.entered
 	c.mu.Unlock()
+
+	if gate != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-gate
+	}
 
 	if block {
 		// A torrent whose metainfo never arrives: the call never returns
@@ -416,4 +430,45 @@ func TestBindBusDownloadComplete_StateFileInKindSubdir(t *testing.T) {
 			"download that already succeeded")
 	require.Len(t, completes, 1)
 	require.Equal(t, int64(4096), completes[0].Size)
+}
+
+// A download that fails while the bus is being torn down must still report
+// the failure: the flow layer is waiting on it, and a dropped DownloadFailed
+// leaves that wait with nothing to end it.
+func TestDownloadFailureIsPublishedWhenUnbindRacesTheHandler(t *testing.T) {
+	client := &fakeClient{
+		downloadErr: errors.New("torrent gone"),
+		gate:        make(chan struct{}),
+		entered:     make(chan struct{}, 1),
+	}
+	env := newBusTestEnv(t, client)
+	defer env.close(t)
+
+	var mu sync.Mutex
+	var failures []flow.DownloadFailed
+	require.NoError(t, env.bus.Subscribe(func(e flow.DownloadFailed) {
+		mu.Lock()
+		failures = append(failures, e)
+		mu.Unlock()
+	}))
+
+	require.NoError(t, env.p.BindBus(context.Background(), env.bus))
+	env.bus.Publish(flow.DownloadRequested{
+		FileName: "v2.0-003900-004000-transactions.idx",
+	})
+
+	select {
+	case <-client.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("download never started")
+	}
+
+	require.NoError(t, env.p.UnbindBus())
+	close(client.gate)
+
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(failures) == 1
+	}, 10*time.Second, "DownloadFailed published after the bus was unbound")
 }

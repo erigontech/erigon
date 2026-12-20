@@ -66,9 +66,10 @@ type Provider struct {
 	grpcClient downloaderproto.DownloaderClient // raw gRPC client before wrapping
 
 	// Event-bus wiring. Installed by BindBus, torn down by UnbindBus.
-	// busHandler is stored as a materialised func value so Subscribe and
-	// Unsubscribe see the same reflect.Value.Pointer() — re-referencing
-	// p.onDownloadRequested would allocate a fresh closure each time.
+	// busHandler is stored once so Subscribe and Unsubscribe see the same
+	// reflect.Value.Pointer(); it closes over the bus and context it was
+	// bound with rather than reading the fields below, which UnbindBus may
+	// clear while a download is still in flight.
 	bus        event.EventBus
 	busCtx     context.Context
 	busHandler func(flow.DownloadRequested)
