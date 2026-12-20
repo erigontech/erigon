@@ -116,18 +116,11 @@ func (d *TTLDNSDialer) resolve(ctx context.Context, host string) ([]string, time
 	return d.queryRR(ctx, host, dns.TypeAAAA)
 }
 
-const ttlDialMaxTimeout = 5 * time.Second
-
-// queryRR tries the nameservers in order until one gives a definitive answer. Each one gets an equal share of the time
-// that is left, so that a silent one can't use up all of it.
+// queryRR tries the nameservers in order until one gives a definitive answer.
 func (d *TTLDNSDialer) queryRR(ctx context.Context, host string, qtype uint16) (addrs []string, ttl time.Duration, err error) {
 	servers := d.nameservers()
 	for i, ns := range servers {
-		timeout := ttlDialMaxTimeout
-		if dl, ok := ctx.Deadline(); ok {
-			timeout = min(timeout, time.Until(dl)/time.Duration(len(servers)-i))
-		}
-		addrs, ttl, err = queryNameserver(ctx, dns.Fqdn(host), qtype, ns, timeout)
+		addrs, ttl, err = queryNameserver(ctx, dns.Fqdn(host), qtype, ns, nameserverTimeout(ctx, len(servers)-i))
 		var dnsErr *net.DNSError
 		if err == nil || errors.As(err, &dnsErr) && dnsErr.IsNotFound {
 			break
@@ -150,7 +143,9 @@ func queryNameserver(ctx context.Context, host string, qtype uint16, ns string, 
 	if err != nil {
 		// err can wrap a "not found" error for the host of the nameserver. The outer error keeps queryRR from reading
 		// it as a missing host.
-		return nil, 0, &net.DNSError{UnwrapErr: err, Err: err.Error(), Name: host, Server: ns}
+		var netErr net.Error
+		isTimeout := errors.As(err, &netErr) && netErr.Timeout()
+		return nil, 0, &net.DNSError{UnwrapErr: err, Err: err.Error(), Name: host, Server: ns, IsTimeout: isTimeout}
 	}
 
 	switch resp.Rcode {
@@ -185,4 +180,14 @@ func queryNameserver(ctx context.Context, host string, qtype uint16, ns string, 
 		minTTL = 5 * time.Minute // safety fallback if no TTL was present
 	}
 	return addrs, minTTL, nil
+}
+
+// nameserverTimeout returns the time the next nameserver may take to answer. It leaves an equal share of the time until
+// the deadline of ctx to each of the remaining servers, so that a silent one can't use up all of it.
+func nameserverTimeout(ctx context.Context, remaining int) time.Duration {
+	const maxTimeout = 5 * time.Second
+	if dl, ok := ctx.Deadline(); ok {
+		return min(time.Until(dl)/time.Duration(remaining), maxTimeout)
+	}
+	return maxTimeout
 }

@@ -21,6 +21,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/miekg/dns"
@@ -47,7 +48,7 @@ func TestTTLDNSDialerNoAddresses(t *testing.T) {
 	require.True(t, dnsErr.IsNotFound)
 }
 
-const testHost = "webseed.example.org"
+const testHost = "tracker.example.org"
 
 // startNameserver serves handler on one port over UDP and TCP, and counts the queries.
 func startNameserver(t *testing.T, handler dns.HandlerFunc) (addr string, queries *atomic.Int32) {
@@ -168,8 +169,11 @@ func TestTTLDNSDialerStopsAtDefinitiveAnswer(t *testing.T) {
 			first, _ := startNameserver(t, tc.first)
 			second, secondQueries := startNameserver(t, respondA)
 
-			addrs, _, _ := testDialer(first, second).resolve(t.Context(), testHost)
+			addrs, ttl, _ := testDialer(first, second).resolve(t.Context(), testHost)
 			require.Equal(t, tc.want, addrs)
+			if tc.want != nil {
+				require.Equal(t, time.Minute, ttl)
+			}
 			require.Zero(t, secondQueries.Load())
 		})
 	}
@@ -184,4 +188,72 @@ func TestTTLDNSDialerAllNameserversFail(t *testing.T) {
 	var dnsErr *net.DNSError
 	require.ErrorAs(t, err, &dnsErr)
 	require.False(t, dnsErr.IsNotFound)
+}
+
+func TestTTLDNSDialerPassesUnusedTimeToNextNameserver(t *testing.T) {
+	t.Parallel()
+	const deadline = 2 * time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), deadline)
+	defer cancel()
+	first, _ := startNameserver(t, respondCode(dns.RcodeServerFailure))
+	second, _ := startNameserver(t, func(w dns.ResponseWriter, req *dns.Msg) {
+		time.Sleep(deadline * 7 / 10)
+		respondA(w, req)
+	})
+
+	addrs, _, err := testDialer(first, second).resolve(ctx, testHost)
+	require.NoError(t, err)
+	require.Equal(t, []string{"127.0.0.1"}, addrs)
+}
+
+func TestTTLDNSDialerReportsTimeout(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	addr, _ := startNameserver(t, silent)
+
+	_, err := testDialer(addr).DialContext(ctx, "tcp", net.JoinHostPort(testHost, "80"))
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout())
+}
+
+func TestTTLDNSDialerStopsWhenCanceled(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	first, _ := startNameserver(t, func(w dns.ResponseWriter, req *dns.Msg) {
+		cancel()
+		respondCode(dns.RcodeServerFailure)(w, req)
+	})
+	second, secondQueries := startNameserver(t, respondA)
+
+	_, err := testDialer(first, second).DialContext(ctx, "tcp", net.JoinHostPort(testHost, "80"))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, secondQueries.Load())
+}
+
+func TestNameserverTimeout(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		deadline time.Duration // none if zero
+		servers  int
+		want     time.Duration
+	}{
+		"no deadline":                   {servers: 3, want: 5 * time.Second},
+		"only server gets all the time": {deadline: 4 * time.Second, servers: 1, want: 4 * time.Second},
+		"shared between servers":        {deadline: 3 * time.Second, servers: 3, want: time.Second},
+		"capped":                        {deadline: time.Minute, servers: 2, want: 5 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				if tc.deadline != 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+					defer cancel()
+				}
+				require.Equal(t, tc.want, nameserverTimeout(ctx, tc.servers))
+			})
+		})
+	}
 }
