@@ -202,10 +202,18 @@ func TestStartupWriterCommitsPruneBeforeTheBatch(t *testing.T) {
 	w := startWriter(t.Context(), db, func(_ context.Context, tx kv.RwTx) error {
 		return stages.SaveStageProgress(tx, stages.Execution, 1)
 	}, noFlush)
+	// The callbacks run on the writer goroutine, where a failed require would leave commitBatch waiting.
+	var committed uint64
 	require.NoError(t, w.commitBatch(func(tx kv.TemporalRwTx) error {
-		require.Equal(t, uint64(1), stageProgress(t, db, stages.Execution), "prune commits before the batch")
+		if err := db.View(t.Context(), func(roTx kv.Tx) (err error) {
+			committed, err = stages.GetStageProgress(roTx, stages.Execution)
+			return err
+		}); err != nil {
+			return err
+		}
 		return tx.Commit()
 	}))
+	require.Equal(t, uint64(1), committed, "prune commits before the batch")
 }
 
 func TestStartupWriterFlushesIntoTheBatchTx(t *testing.T) {
@@ -220,12 +228,14 @@ func TestStartupWriterFlushesIntoTheBatchTx(t *testing.T) {
 	})
 	<-flushed
 	require.Zero(t, stageProgress(t, db, stages.Execution), "flushed writes stay invisible until the batch commits")
-	require.NoError(t, w.commitBatch(func(tx kv.TemporalRwTx) error {
-		progress, err := stages.GetStageProgress(tx, stages.Execution)
-		require.NoError(t, err)
-		require.Equal(t, uint64(7), progress, "the batch commits in the tx the flush wrote to")
+	var inBatchTx uint64
+	require.NoError(t, w.commitBatch(func(tx kv.TemporalRwTx) (err error) {
+		if inBatchTx, err = stages.GetStageProgress(tx, stages.Execution); err != nil {
+			return err
+		}
 		return tx.Commit()
 	}))
+	require.Equal(t, uint64(7), inBatchTx, "the batch commits in the tx the flush wrote to")
 	require.Equal(t, uint64(7), stageProgress(t, db, stages.Execution))
 }
 
@@ -233,13 +243,17 @@ func TestStartupWriterRollsBackWhenPruneFails(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	pruneErr := errors.New("prune failed")
 	w := startWriter(t.Context(), db, func(_ context.Context, tx kv.RwTx) error {
-		require.NoError(t, stages.SaveStageProgress(tx, stages.Execution, 1))
+		if err := stages.SaveStageProgress(tx, stages.Execution, 1); err != nil {
+			return err
+		}
 		return pruneErr
 	}, noFlush)
+	var committed bool
 	require.ErrorIs(t, w.commitBatch(func(kv.TemporalRwTx) error {
-		require.FailNow(t, "the batch must not commit after a failed prune")
+		committed = true
 		return nil
 	}), pruneErr)
+	require.False(t, committed, "the batch must not commit after a failed prune")
 	require.Zero(t, stageProgress(t, db, stages.Execution), "prune changes must not be durable")
 }
 

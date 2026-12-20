@@ -1116,6 +1116,16 @@ func (sd *TemporalMemBatch) FlushBuffered(ctx context.Context, tx kv.RwTx) error
 		}
 	}
 	sd.iiMu.Unlock()
+	defer func() { // a failed flush leaves writers open, and sd no longer reaches them
+		for _, ws := range ds {
+			for _, w := range ws {
+				w.Close()
+			}
+		}
+		for _, w := range iis {
+			w.close()
+		}
+	}()
 	return flushWriterLists(ctx, tx, &ds, iis, 0)
 }
 
