@@ -23,7 +23,9 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common/dir"
@@ -68,11 +70,17 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 	}
 
 	dirs := datadir.Open(r.Datadir)
-	backup := filepath.Join(dirs.DataDir, "blob-repair")
+	backups := []string{filepath.Join(dirs.DataDir, "blob-repair"), filepath.Join(dirs.Snap, "blob-repair")}
 	_, lockErr := os.Stat(filepath.Join(dirs.DataDir, "LOCK"))
-	_, backupErr := os.Stat(backup)
-	_, doneErr := os.Stat(backup + ".done")
-	if errors.Is(lockErr, os.ErrNotExist) && errors.Is(backupErr, os.ErrNotExist) && errors.Is(doneErr, os.ErrNotExist) {
+	pending := false
+	for _, backup := range backups {
+		for _, path := range []string{backup, backup + ".done"} {
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				pending = true
+			}
+		}
+	}
+	if errors.Is(lockErr, os.ErrNotExist) && !pending {
 		if _, err := r.checkFrozenRange(dirs, cfg); err != nil {
 			return err
 		}
@@ -88,10 +96,16 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 		return fmt.Errorf("stop the node that uses the datadir first: open the beacon index: %w", err)
 	}
 	defer db.Close()
-	if err := dir.RemoveAll(backup + ".done"); err != nil {
-		return err
+	for _, backup := range backups {
+		if err := dir.RemoveAll(backup + ".done"); err != nil {
+			return err
+		}
+		if err := restoreBlobSegment(dirs, backup); err != nil {
+			return err
+		}
 	}
-	if err := restoreBlobSegment(dirs, backup); err != nil {
+	backup, err := blobRepairDir(dirs)
+	if err != nil {
 		return err
 	}
 	if _, err := r.checkFrozenRange(dirs, cfg); err != nil {
@@ -120,7 +134,7 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 	beacons := sn.SegFileNames(0, frozenBlocks)
 	for _, start := range starts {
 		end := start + snaptype.CaplinMergeLimit
-		err := replaceBlobSegment(ctx, dirs, start, end, func(name, backup string) (err error) {
+		err := replaceBlobSegment(ctx, dirs, backup, start, end, func(name, backup string) (err error) {
 			staging := dirs
 			staging.CaplinBlobs = filepath.Join(backup, "blobs")
 			staging.Snap, staging.Tmp = staging.CaplinBlobs, staging.CaplinBlobs
@@ -245,6 +259,33 @@ func restoreBlobSegment(dirs datadir.Dirs, backup string) error {
 	return dir.RemoveAll(backup)
 }
 
+func blobRepairDir(dirs datadir.Dirs) (string, error) {
+	probe, err := dir.CreateTemp(filepath.Join(dirs.Snap, "blob-repair-probe"))
+	if err != nil {
+		return "", err
+	}
+	if err := probe.Close(); err != nil {
+		return "", errors.Join(err, dir.RemoveFile(probe.Name()))
+	}
+	moved := filepath.Join(dirs.DataDir, filepath.Base(probe.Name()))
+	if err := os.Rename(probe.Name(), moved); err != nil {
+		if !isCrossDevice(err) {
+			return "", errors.Join(err, dir.RemoveFile(probe.Name()))
+		}
+		return filepath.Join(dirs.Snap, "blob-repair"), dir.RemoveFile(probe.Name())
+	}
+	return filepath.Join(dirs.DataDir, "blob-repair"), dir.RemoveFile(moved)
+}
+
+const errorNotSameDevice = syscall.Errno(17)
+
+func isCrossDevice(err error) bool {
+	if runtime.GOOS == "windows" {
+		return errors.Is(err, errorNotSameDevice)
+	}
+	return errors.Is(err, syscall.EXDEV)
+}
+
 func renameOverReadOnly(from, to string) error {
 	if info, err := os.Stat(to); err == nil && info.Mode().Perm()&0o200 == 0 {
 		if err := os.Chmod(to, info.Mode()|0o200); err != nil {
@@ -254,8 +295,7 @@ func renameOverReadOnly(from, to string) error {
 	return os.Rename(from, to)
 }
 
-func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, from, to uint64, rebuild func(name, backup string) error) (err error) {
-	backup := filepath.Join(dirs.DataDir, "blob-repair")
+func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, backup string, from, to uint64, rebuild func(name, backup string) error) (err error) {
 	if err := os.Mkdir(backup, 0o700); err != nil {
 		return err
 	}
@@ -302,7 +342,7 @@ func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, from, to uint64,
 	if err := os.Mkdir(filepath.Join(backup, "blobs"), 0o700); err != nil {
 		return err
 	}
-	if err := errors.Join(dir.FsyncDir(backup), dir.FsyncDir(dirs.Snap), dir.FsyncDir(dirs.DataDir)); err != nil {
+	if err := errors.Join(dir.FsyncDir(backup), dir.FsyncDir(dirs.Snap), dir.FsyncDir(filepath.Dir(backup))); err != nil {
 		return err
 	}
 	if err := rebuild(seg, backup); err != nil {
@@ -317,7 +357,7 @@ func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, from, to uint64,
 	if err := os.Rename(backup, backup+".done"); err != nil {
 		return err
 	}
-	if err := dir.FsyncDir(dirs.DataDir); err != nil {
+	if err := dir.FsyncDir(filepath.Dir(backup)); err != nil {
 		return err
 	}
 	if err := dir.RemoveAll(backup + ".done"); err != nil {

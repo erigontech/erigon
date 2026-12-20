@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -30,10 +31,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/anacrolix/torrent/metainfo"
@@ -759,7 +762,7 @@ func TestBlobSnapshotsRepairRollsBackFailedCommit(t *testing.T) {
 			lock, err := os.Stat(f.dirs.PreverifiedPath())
 			require.NoError(t, err)
 			before := repairTree(t, f.dirs.Snap)
-			err = replaceBlobSegment(t.Context(), f.dirs, f.from, f.to, func(name, backup string) error {
+			err = replaceBlobSegment(t.Context(), f.dirs, filepath.Join(f.dirs.DataDir, "blob-repair"), f.from, f.to, func(name, backup string) error {
 				writeCapcliSnapshotSegment(t, f.dirs, snaptype.BlobSidecars, f.from, f.to, func(uint64) []byte { return nil })
 				return os.MkdirAll(backup+".done/blocked", 0o700)
 			})
@@ -771,6 +774,70 @@ func TestBlobSnapshotsRepairRollsBackFailedCommit(t *testing.T) {
 			require.Equal(t, lock.Mode().Perm(), restored.Mode().Perm())
 		})
 	}
+}
+
+func TestBlobSnapshotsRepairBackupUnderSnapshots(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed=%v", failed), func(t *testing.T) {
+			f := newBloblessRepairFixture(t)
+			names := repairFiles(f.from)
+			require.NoError(t, os.WriteFile(f.dirs.PreverifiedPath(), downloader.BuildTomlFromMap(map[string]string{names[0]: "3fe3c8bedc2c60447ce4080b685f13db2d4b0d53"}), 0o444))
+			before := repairTree(t, f.dirs.Snap)
+			backup := filepath.Join(f.dirs.Snap, "blob-repair")
+			err := replaceBlobSegment(t.Context(), f.dirs, backup, f.from, f.to, func(name, backup string) error {
+				for _, name := range names[:2] {
+					require.FileExists(t, filepath.Join(backup, name))
+				}
+				writeCapcliSnapshotSegment(t, f.dirs, snaptype.BlobSidecars, f.from, f.to, func(uint64) []byte { return nil })
+				if failed {
+					return errors.New("rebuild failed")
+				}
+				return nil
+			})
+			require.NoDirExists(t, backup)
+			if failed {
+				require.ErrorContains(t, err, "rebuild failed")
+				require.Equal(t, before, repairTree(t, f.dirs.Snap))
+				return
+			}
+			require.NoError(t, err)
+			for _, name := range names {
+				require.FileExists(t, filepath.Join(f.dirs.Snap, name))
+			}
+			f.checkPins(map[string]string{}, names[0])
+		})
+	}
+}
+
+func TestBlobSnapshotsRepairRecoversBackupUnderSnapshots(t *testing.T) {
+	f := newBloblessRepairFixture(t)
+	before := repairTree(t, f.dirs.Snap)
+	backup := filepath.Join(f.dirs.Snap, "blob-repair")
+	require.NoError(t, os.Mkdir(backup, 0o700))
+	for _, name := range repairFiles(f.from)[:2] {
+		require.NoError(t, os.Rename(filepath.Join(f.dirs.Snap, name), filepath.Join(backup, name)))
+	}
+	require.Error(t, f.run(t, f.from, f.to+2*repairSpan, "http://beacon.example"))
+	require.NoDirExists(t, backup)
+	require.Equal(t, before, repairTree(t, f.dirs.Snap))
+}
+
+func TestBlobRepairDirOnOneFilesystem(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	before := repairTree(t, dirs.DataDir)
+	backup, err := blobRepairDir(dirs)
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(dirs.DataDir, "blob-repair"), backup)
+	require.Equal(t, before, repairTree(t, dirs.DataDir))
+}
+
+func TestBlobRepairCrossDeviceError(t *testing.T) {
+	crossDevice := error(syscall.EXDEV)
+	if runtime.GOOS == "windows" {
+		crossDevice = errorNotSameDevice
+	}
+	require.True(t, isCrossDevice(&os.LinkError{Op: "rename", Old: "a", New: "b", Err: crossDevice}))
+	require.False(t, isCrossDevice(&os.LinkError{Op: "rename", Old: "a", New: "b", Err: syscall.ENOENT}))
 }
 
 func TestBlobSnapshotsRepairRecoversTwoSegmentVersions(t *testing.T) {
