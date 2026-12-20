@@ -128,13 +128,13 @@ func (c *ExecChain) Refusals() *Refusals { return c.refused }
 
 // dropped returns the cross-chain user transactions of the canonical blocks
 // above h's highest canonical ancestor, which a fork choice of h drops, and
-// the highest of those blocks. A head above the current one extends it.
+// the highest of those blocks.
 func (c *ExecChain) dropped(ctx context.Context, h *types.Header) ([]common.Hash, uint64, error) {
 	if h == nil {
 		return nil, 0, nil
 	}
 	cur, err := c.Head(ctx)
-	if err != nil || cur.Hash() == h.Hash() || h.Number.Uint64() > cur.Number.Uint64() {
+	if err != nil || cur.Hash() == h.Hash() || cur.Hash() == h.ParentHash {
 		return nil, 0, err
 	}
 	for {
@@ -565,23 +565,22 @@ func (c *ExecChain) ForkChoice(ctx context.Context, head, safe, finalized common
 	if err != nil {
 		return fmt.Errorf("fork choice %x: %w", head, err)
 	}
-	// The module tells the pool of the blocks dropped before it answers.
-	withdraw := c.refused.refuse(dropped, last)
+	// The module tells the pool of the blocks dropped before it answers. A
+	// refused fork choice leaves them in the chain, where refusing their
+	// transactions is harmless.
+	c.refused.Refuse(dropped, last)
 	r, err := retryBusy(ctx, func() (execmodule.ForkChoiceResult, bool, error) {
 		r, err := c.exec.UpdateForkChoice(ctx, head, safe, finalized)
 		return r, r.Status == execmodule.ExecutionStatusBusy, err
 	})
 	if err != nil {
-		// The fork choice may still apply: the refusal stands.
 		return fmt.Errorf("fork choice %x: %w", head, err)
 	}
 	switch r.Status {
 	case execmodule.ExecutionStatusSuccess:
 	case execmodule.ExecutionStatusBadBlock:
-		withdraw()
 		return fmt.Errorf("%w: %w: fork choice %x: %s", ErrForkChoiceRefused, ErrBadBlock, head, r.ValidationError)
 	default:
-		withdraw()
 		return fmt.Errorf("%w: fork choice %x: %s %s", ErrForkChoiceRefused, head, r.Status, r.ValidationError)
 	}
 	if h != nil {

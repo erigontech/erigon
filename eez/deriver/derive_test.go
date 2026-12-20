@@ -387,6 +387,33 @@ func TestDroppedCrossChainTxStaysOutOfThePool(t *testing.T) {
 	require.False(t, known(cross[0]))
 }
 
+// TestHigherBranchDropsCrossChainTxs: a fork choice of a block above the
+// head, on another branch, refuses the cross-chain transactions it drops, one
+// block at a time or at once.
+func TestHigherBranchDropsCrossChainTxs(t *testing.T) {
+	empty := derivertest.Block{Coinbase: bob, Extra: []byte{}, Txs: [][]byte{}}
+	for name, first := range map[string]int{"one block at a time": 1, "at once": 3} {
+		t.Run(name, func(t *testing.T) {
+			local, rival := derivertest.NewComposer(t), derivertest.NewComposer(t)
+			tail := local.Compose([]da.Action{outbound(derivertest.UserAddress(), bob)},
+				derivertest.Block{Coinbase: bob, Extra: []byte{}, Txs: [][]byte{local.Transfer(bob, 1)}},
+				derivertest.Block{Coinbase: bob, Extra: []byte{}, Txs: [][]byte{local.Transfer(bob, 2)}},
+			)
+			cross := deriver.CrossChainUserTxs(tail.Blocks[1].Transactions())
+			require.Len(t, cross, 1)
+			branch := rival.Compose(nil, derivertest.Block{Coinbase: bob, Extra: []byte{}, Txs: [][]byte{rival.Transfer(bob, 1)}}, empty, empty, empty).Blocks
+			require.Equal(t, tail.Blocks[0].Hash(), branch[0].Hash())
+
+			ctx := t.Context()
+			require.NoError(t, local.Chain.Insert(ctx, branch[1:]))
+			for _, b := range branch[first:] {
+				require.NoError(t, local.Chain.ForkChoice(ctx, b.Hash(), common.Hash{}, common.Hash{}))
+			}
+			require.True(t, local.Chain.Refusals().Refused(cross[0]))
+		})
+	}
+}
+
 // TestRefusalWindowClosesWithTheHead: the fork choices that move the head
 // past a dropped cross-chain transaction's window end its refusal, though no
 // block was built to ask.
@@ -420,32 +447,6 @@ func TestRefusalWindowClosesWithTheHead(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, end, head.Number.Uint64())
 	require.False(t, refused.Refused(cross[0]), "the head closed the window")
-}
-
-// TestRefusedForkChoiceRefusesNothing: a fork choice the execution module
-// refuses drops no block, so it refuses none of the cross-chain user
-// transactions of the blocks it would have dropped.
-func TestRefusedForkChoiceRefusesNothing(t *testing.T) {
-	local := derivertest.NewComposer(t)
-	tail := local.Compose([]da.Action{outbound(derivertest.UserAddress(), bob)},
-		derivertest.Block{Coinbase: bob, Extra: []byte{}, Txs: [][]byte{local.Transfer(bob, 1)}},
-		derivertest.Block{Coinbase: bob, Extra: []byte{}, Txs: [][]byte{local.Transfer(bob, 2)}},
-	)
-	sync := tail.Blocks[len(tail.Blocks)-1]
-	cross := deriver.CrossChainUserTxs(sync.Transactions())
-	require.Len(t, cross, 1)
-	rival := derivertest.NewComposer(t)
-	b := rival.Compose(nil, derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{rival.Transfer(bob, 1)}}).Blocks[0]
-	h := b.Header()
-	h.Root = common.Hash{0xba, 0xd}
-	bad := types.NewBlockFromStorage(h.Hash(), h, b.Transactions(), nil, b.Withdrawals(), nil)
-	ctx := t.Context()
-	require.NoError(t, local.Chain.Insert(ctx, []*types.Block{bad}))
-	require.Error(t, local.Chain.ForkChoice(ctx, bad.Hash(), common.Hash{}, common.Hash{}))
-	head, err := local.Chain.Head(ctx)
-	require.NoError(t, err)
-	require.Equal(t, sync.Hash(), head.Hash(), "the local tail stays canonical")
-	require.False(t, local.Chain.Refusals().Refuses(cross[0], sync.NumberU64()), "refused though still canonical")
 }
 
 // TestShorterWindowLandsFirst: a follower holding a longer window's blocks

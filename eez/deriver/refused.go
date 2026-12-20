@@ -43,31 +43,11 @@ func NewRefusals() *Refusals { return &Refusals{until: map[common.Hash]uint64{}}
 
 // Refuse refuses hashes until the head passes last, the highest height
 // dropped, by RefusedBlocks; a later refusal never shortens a window.
-func (r *Refusals) Refuse(hashes []common.Hash, last uint64) { r.refuse(hashes, last) }
-
-// refuse is Refuse; withdraw takes the refusal back, leaving the windows
-// other refusals set.
-func (r *Refusals) refuse(hashes []common.Hash, last uint64) (withdraw func()) {
+func (r *Refusals) Refuse(hashes []common.Hash, last uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	until, replaced := last+RefusedBlocks, map[common.Hash]uint64{}
 	for _, h := range hashes {
-		if was := r.until[h]; was < until {
-			r.until[h], replaced[h] = until, was
-		}
-	}
-	return func() {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		for h, was := range replaced {
-			switch {
-			case r.until[h] != until:
-			case was == 0:
-				delete(r.until, h)
-			default:
-				r.until[h] = was
-			}
-		}
+		r.until[h] = max(r.until[h], last+RefusedBlocks)
 	}
 }
 

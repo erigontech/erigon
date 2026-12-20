@@ -69,19 +69,6 @@ func TestRefusals(t *testing.T) {
 	require.True(t, r.Refuses(a, 20))
 }
 
-// TestRefusalWithdrawn: a withdrawn refusal leaves the window an earlier one
-// set and one set since.
-func TestRefusalWithdrawn(t *testing.T) {
-	r := NewRefusals()
-	a, b, c := common.Hash{0xa}, common.Hash{0xb}, common.Hash{0xc}
-	r.Refuse([]common.Hash{a}, 10)
-	withdraw := r.refuse([]common.Hash{a, b, c}, 20)
-	require.True(t, r.Refuses(a, 20+RefusedBlocks-1))
-	r.Refuse([]common.Hash{c}, 30)
-	withdraw()
-	require.Equal(t, map[common.Hash]uint64{a: 10 + RefusedBlocks, c: 30 + RefusedBlocks}, r.until)
-}
-
 // TestRefusalsForThePool: Refused answers on the head of the latest Advance.
 func TestRefusalsForThePool(t *testing.T) {
 	r := NewRefusals()
