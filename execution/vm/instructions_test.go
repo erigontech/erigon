@@ -1487,3 +1487,15 @@ func TestOpExtCodeCopySegmentReadMatchesNormalPath(t *testing.T) {
 		})
 	}
 }
+
+// TestKeccakWord pins keccakWord, whose hash of no data is a constant, against
+// the Keccak-256 library.
+func TestKeccakWord(t *testing.T) {
+	t.Parallel()
+	for _, data := range [][]byte{nil, {}, {0}, bytes.Repeat([]byte{0xab}, 200)} {
+		var z uint256.Int
+		keccakWord(&z, data)
+		want := crypto.Keccak256Hash(data)
+		require.Equal(t, want[:], z.PaddedBytes(32), "len %d", len(data))
+	}
+}
