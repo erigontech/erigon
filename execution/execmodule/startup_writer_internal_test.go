@@ -38,10 +38,32 @@ import (
 )
 
 // gatedWriterDB holds back the second write transaction, which prunes while the second startup batch executes.
+// The third one is the second batch's write tx: flushed signals each time a flush writes account values into it.
 type gatedWriterDB struct {
 	kv.TemporalRwDB
-	gate   chan error
-	writes int
+	gate    chan error
+	flushed chan struct{}
+	writes  int
+}
+
+type batchTx interface {
+	kv.TemporalRwTx
+	freezeblocks.HasBlockFilesRoTx
+}
+
+type flushObservedTx struct {
+	batchTx
+	flushed chan<- struct{}
+}
+
+func (tx *flushObservedTx) RwCursor(table string) (kv.RwCursor, error) {
+	if table == kv.TblAccountVals {
+		select {
+		case tx.flushed <- struct{}{}:
+		default:
+		}
+	}
+	return tx.batchTx.RwCursor(table)
 }
 
 func (db *gatedWriterDB) BeginTemporalRw(ctx context.Context) (kv.TemporalRwTx, error) {
@@ -56,7 +78,11 @@ func (db *gatedWriterDB) BeginTemporalRw(ctx context.Context) (kv.TemporalRwTx, 
 			return nil, ctx.Err()
 		}
 	}
-	return db.TemporalRwDB.BeginTemporalRw(ctx)
+	tx, err := db.TemporalRwDB.BeginTemporalRw(ctx) //nolint:gocritic
+	if err != nil || db.writes != 3 {
+		return tx, err
+	}
+	return &flushObservedTx{batchTx: tx.(batchTx), flushed: db.flushed}, nil
 }
 
 type overlapTest struct {
@@ -108,7 +134,7 @@ func newOverlapTest(t *testing.T, lastBatch uint64, onBatch func(o *overlapTest,
 		return nil
 	})
 	pe.blockReader = startupBlockReader{BlockReader: freezeblocks.NewBlockReader(nil), frozen: lastBatch}
-	o.db = &gatedWriterDB{TemporalRwDB: pe.db, gate: make(chan error, 1)}
+	o.db = &gatedWriterDB{TemporalRwDB: pe.db, gate: make(chan error, 1), flushed: make(chan struct{}, 1)}
 	pe.db = o.db
 	o.pe, o.notifications = pe, notifications
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -151,7 +177,11 @@ func TestStartupBatchFlushedWhileItExecutesCommitsItsWrites(t *testing.T) {
 	o := newOverlapTest(t, last, func(o *overlapTest, batch uint64) error {
 		if batch == 2 {
 			o.db.gate <- nil
-			time.Sleep(startupFlushEvery + startupFlushEvery/2) // the writer flushes the batch's buffered writes
+			select {
+			case <-o.db.flushed:
+			case <-time.After(10 * startupFlushEvery):
+				return errors.New("the batch's writes were not flushed while it executes")
+			}
 		}
 		return nil
 	})
