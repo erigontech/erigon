@@ -478,14 +478,14 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 
 		var txn types.Transaction
 		var txnHash common.Hash
-		if block != nil {
+		if txIndex >= 0 && txIndex < len(txnHashes) {
+			txnHash = txnHashes[txIndex]
+		} else if block != nil {
 			txn, err = api.logTxn(ctx, tx, blockNum, txIndex, block)
 			if err != nil {
 				return nil, err
 			}
 			txnHash = txn.Hash()
-		} else if txIndex >= 0 && txIndex < len(txnHashes) {
-			txnHash = txnHashes[txIndex]
 		}
 		r, ok, err := api.receiptsGenerator.PersistedReceipt(ctx, tx, header, txIndex, txNum, txnHash)
 		if err != nil {
