@@ -4,12 +4,17 @@
 # through its fronts, it stops and the sequencer goes on alone, then it joins
 # again. Its chain must equal the reference follower's up to safe.
 #
+# With JOIN_L1=1 the composer process runs the L1 it composes on in its own
+# node, joining the enclave's L1 as an execution and consensus peer, and its
+# fronts forward to that L1 in process.
+#
 #   ROLLUP0           eez-rollup0 checkout, for its devnet args
 #   ERIGON, EEZ       erigon and eez binaries under test
 #   OUT               directory for the logs
 #   KURTOSIS_ENCLAVE  enclave name, default eez-quorum
 #   KEEP_ENCLAVE      1 leaves the enclave running
 #   REUSE_ENCLAVE     1 uses the enclave a KEEP_ENCLAVE run left
+#   JOIN_L1           1 runs the L1 in the composer's node
 #
 # Requires kurtosis, docker, cast, jq, curl and openssl.
 set -euo pipefail
@@ -17,6 +22,7 @@ set -euo pipefail
 : "${ROLLUP0:?}" "${ERIGON:?}" "${EEZ:?}" "${OUT:?}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENCLAVE="${KURTOSIS_ENCLAVE:-eez-quorum}"
+JOIN_L1="${JOIN_L1:-0}"
 DATADIR="$OUT/erigon"
 ERIGON_RPC=http://127.0.0.1:18545
 # Pure-L2 transactions go to the node that builds the blocks.
@@ -43,6 +49,12 @@ devnet_args "  sequencer_key: \"$sequencer_key\""
 start_enclave
 SEQUENCER=$(url eez-sequencer l2-rpc)
 COMPOSE=$(url eez-sequencer compose)
+# How erigon reaches the L1 and serves the EEZ chain's JSON-RPC.
+L1_SIDE=(--eez.l1.rpc "$L1" --http.port 18545 "--http.api=eth,debug,eez")
+if [ "$JOIN_L1" = 1 ]; then
+	join_l1
+	init_l1 "$DATADIR"
+fi
 init_chain erigon "$DATADIR"
 
 # joined prints how often the sequencer logged the join of Erigon's composer.
@@ -53,7 +65,7 @@ joined() {
 joined_past() { [ "$(joined)" -gt "$1" ]; }
 
 start_composer() {
-	start_node erigon "$ERIGON_RPC" --datadir "$DATADIR" --eez.l1.rpc "$L1" --http.port 18545 "--http.api=eth,debug,eez" "${PORTS[@]}" \
+	start_node erigon "$ERIGON_RPC" --datadir "$DATADIR" "${L1_SIDE[@]}" "${PORTS[@]}" \
 		--eez.composer --eez.composer.sequencer "$COMPOSE" --eez.sequencer.address "$sequencer_address" \
 		--eez.composer.name erigon --eez.composer.feerecipient "$BENEFICIARY" \
 		--eez.composer.l1front "$L1_FRONT_ADDR" --eez.composer.l2front "$L2_FRONT_ADDR"
@@ -65,6 +77,10 @@ start_composer
 [ "$(block "$ERIGON_RPC" 0x0)" = "$(block "$SEQUENCER" 0x0)" ] || fail "genesis differs from the reference sequencer's"
 until_true 300 joined_past 0 || fail "erigon did not join the reference sequencer"
 log "erigon joined the reference sequencer"
+if [ "$JOIN_L1" = 1 ]; then
+	until_true 600 l1_synced 2> /dev/null || fail "erigon's L1 does not reach the enclave's head"
+	log "erigon's L1 is at the enclave's head"
+fi
 
 target=$(head_number)
 until_true 900 settled_past "$target" || fail "blocks up to $target not settled"

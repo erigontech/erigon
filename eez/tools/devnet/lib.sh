@@ -131,6 +131,13 @@ join_l1() {
 		--http.port 18645 --http.api=eth --eez.chain=eez-devnet --eez.http.port 18545 "--eez.http.api=eth,debug,eez" --eez.port 30499)
 }
 
+# l1_synced reports whether the L1 join_l1 configures has reached the
+# enclave's head.
+l1_synced() {
+	local own head
+	own=$(cast block-number --rpc-url http://127.0.0.1:18645) && head=$(cast block-number --rpc-url "$L1") && [ "$own" -ge $((head - 1)) ]
+}
+
 # init_l1 initialises the L1 join_l1 downloaded in datadir $1.
 init_l1() {
 	"$ERIGON" init --datadir "$1" "$OUT/l1-genesis/genesis.json" > "$OUT/init-l1.log" 2>&1 \

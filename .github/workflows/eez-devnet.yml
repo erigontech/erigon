@@ -12,7 +12,8 @@ name: EEZ devnet
 # enclave's L1 joined by the composing node itself, which also attests in place
 # of eez attester (T-ATT-7, ALL_IN_ONE=1), and T-SEQ-10 with the reference's
 # composer beside Erigon's own (REFERENCE_COMPOSER=1). reference-sequencer.sh
-# runs an Erigon composer process on the reference's sequencer.
+# runs an Erigon composer process on the reference's sequencer, reading the
+# enclave's L1 over RPC or running it in its own node (JOIN_L1=1).
 #
 # eez-ci-gate.yml calls it: on pushes to <prefix>/eez and on request on any
 # branch. main carries no copy, so it takes no trigger of its own.
@@ -182,8 +183,9 @@ jobs:
         # all-in-one: in the process that also runs its L1 and an attester;
         # reference-composer: also in the reference's eez-composer;
         # reference-sequencer: in an Erigon process on the reference's
-        # sequencer, under a threshold of 1.
-        composing: [in-process, split, all-in-one, reference-composer, reference-sequencer]
+        # sequencer, under a threshold of 1; reference-sequencer-own-l1: the
+        # same with the L1 in the composer's node.
+        composing: [in-process, split, all-in-one, reference-composer, reference-sequencer, reference-sequencer-own-l1]
     steps:
       - name: Check out Erigon
         uses: actions/checkout@v7
@@ -241,7 +243,8 @@ jobs:
           COMPOSER_SEQUENCER_SPLIT: ${{ matrix.composing == 'split' && '1' || '0' }}
           ALL_IN_ONE: ${{ matrix.composing == 'all-in-one' && '1' || '0' }}
           REFERENCE_COMPOSER: ${{ matrix.composing == 'reference-composer' && '1' || '0' }}
-          SCRIPT: ${{ matrix.composing == 'reference-sequencer' && 'reference-sequencer' || 'quorum' }}
+          JOIN_L1: ${{ matrix.composing == 'reference-sequencer-own-l1' && '1' || '0' }}
+          SCRIPT: ${{ startsWith(matrix.composing, 'reference-sequencer') && 'reference-sequencer' || 'quorum' }}
         run: bash "eez/tools/devnet/$SCRIPT.sh"
 
       # The script dumps the enclave on exit; a job timeout skips that.

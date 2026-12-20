@@ -70,8 +70,6 @@ REFERENCE_COMPOSER="${REFERENCE_COMPOSER:-0}"
 REFERENCE_BENEFICIARY=0x000000000000000000000000000000000000c001
 [ $((COMPOSER_SEQUENCER_SPLIT + ALL_IN_ONE + REFERENCE_COMPOSER)) -le 1 ] \
 	|| { echo "COMPOSER_SEQUENCER_SPLIT, ALL_IN_ONE and REFERENCE_COMPOSER exclude each other" >&2; exit 2; }
-# The L1 of an all-in-one node.
-OWN_L1=http://127.0.0.1:18645
 COMPOSER_DATADIR="$OUT/composer"
 COMPOSER_RPC=http://127.0.0.1:18645
 COMPOSER2_DATADIR="$OUT/composer2"
@@ -248,10 +246,6 @@ start_erigon
 log "erigon up"
 ! grep -q 'event=eez.sequencer.timing.ticket_timeout_over_compose_time' "$OUT/erigon.log" \
 	|| fail "the sequencer warns that its ticket timeout leaves a rich Sync ticket no time"
-l1_synced() {
-	local own head
-	own=$(cast block-number --rpc-url "$OWN_L1") && head=$(cast block-number --rpc-url "$L1") && [ "$own" -ge $((head - 1)) ]
-}
 if [ "$ALL_IN_ONE" = 1 ]; then
 	until_true 600 l1_synced 2> /dev/null || fail "erigon's L1 does not reach the enclave's head"
 	log "erigon's L1 is at the enclave's head"
