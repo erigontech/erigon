@@ -1400,15 +1400,15 @@ func TestAssembleBlockRetriesAfterReplacement(t *testing.T) {
 
 	// The pool deducts only intrinsic gas and cannot predict storage reads.
 	// The first call leaves too little gas for the second call's declared
-	// limit, or too little block access list space when the queues are full.
+	// limit, or the second call's declared cost leaves too little predicted
+	// balance for the successor although its actual cost is low.
 	for _, tc := range []struct {
 		name               string
 		genesis            *types.Genesis
 		replaceFirstInPool bool
 	}{
 		{"gas limit", &types.Genesis{Config: chain.TestChainOsakaConfig, GasLimit: 10_000_000, Alloc: alloc(common.Ether)}, false},
-		{"block access list limit", pqRegistrationGenesis(0, 1024, alloc(common.Ether)), false},
-		{"predicted balance", pqRegistrationGenesis(0, 1024, alloc(0.032*common.Ether)), true},
+		{"predicted balance", &types.Genesis{Config: chain.TestChainOsakaConfig, GasLimit: 20_000_000, Alloc: alloc(0.033 * common.Ether)}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -1445,14 +1445,21 @@ func TestAssembleBlockRetriesAfterReplacement(t *testing.T) {
 				firstInPool = sign(0, common.Address{5}, params.TxGas, 4*common.GWei)
 			}
 			submitBatch(firstInPool, rejectedCall, successor)
-			submitBatch(replacement)
+			wantSecond := replacement
+			if tc.replaceFirstInPool {
+				// The second call executes cheaply, so the deferred successor
+				// is affordable once the pool offers it again.
+				wantSecond = rejectedCall
+			} else {
+				submitBatch(replacement)
+			}
 
 			block, err := m.GetAssembledBlock(ctx, id)
 			require.NoError(t, err)
 			txns := block.Transactions()
 			require.Len(t, txns, 3)
 			require.Equal(t, firstCall.Hash(), txns[0].Hash())
-			require.Equal(t, replacement.Hash(), txns[1].Hash())
+			require.Equal(t, wantSecond.Hash(), txns[1].Hash())
 			require.Equal(t, successor.Hash(), txns[2].Hash())
 			require.NoError(t, m.InsertValidateAndUfc1By1(ctx, []*types.Block{block}))
 		})

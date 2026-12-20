@@ -148,20 +148,14 @@ func TestForkchoiceUpdatedRejectsIncompleteForkchoiceState(t *testing.T) {
 	}
 }
 
-func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
-	reads := make([]uint64, 100_000)
-	for i := range reads {
-		reads[i] = uint64(i)
-	}
-	raw, err := rlp.EncodeToBytes([]any{[]any{
-		common.Address{}, []any{}, reads, []any{}, []any{}, []any{},
-	}})
-	require.NoError(t, err)
-
+func newBALPayload(t *testing.T, raw []byte, gasLimit uint64) (payload *engine_types.ExecutionPayload, beaconRoot *common.Hash, parent *types.Header) {
+	t.Helper()
+	parent = makeParentHeader(0)
 	header := makeParentHeader(1)
+	header.ParentHash = parent.Hash()
 	header.UncleHash = empty.UncleHash
 	header.TxHash = empty.RootHash
-	header.GasLimit = types.BalItemCost
+	header.GasLimit = gasLimit
 	withdrawals := types.Withdrawals{}
 	withdrawalsHash := types.DeriveSha(withdrawals)
 	header.WithdrawalsHash = &withdrawalsHash
@@ -177,11 +171,25 @@ func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
 	require.NoError(t, err)
 	balBytes := hexutil.Bytes(raw)
 	payload.BlockAccessList = &balBytes
+	return payload, header.ParentBeaconBlockRoot, parent
+}
+
+func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
+	reads := make([]uint64, 100_000)
+	for i := range reads {
+		reads[i] = uint64(i)
+	}
+	raw, err := rlp.EncodeToBytes([]any{[]any{
+		common.Address{}, []any{}, reads, []any{}, []any{}, []any{},
+	}})
+	require.NoError(t, err)
+
+	payload, beaconRoot, _ := newBALPayload(t, raw, types.BalItemCost)
 	srv := NewEngineServer(log.New(), allForksChainConfig(), &stubExecutionModule{}, nil, false, false, false, true, nil, nil, 0, 0)
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	status, err := srv.NewPayloadV5(t.Context(), payload, []common.Hash{}, header.ParentBeaconBlockRoot, []hexutil.Bytes{})
+	status, err := srv.NewPayloadV5(t.Context(), payload, []common.Hash{}, beaconRoot, []hexutil.Bytes{})
 	runtime.ReadMemStats(&after)
 	require.NoError(t, err)
 	require.NotNil(t, status)
@@ -189,6 +197,32 @@ func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
 	require.NotNil(t, status.ValidationError)
 	require.ErrorContains(t, status.ValidationError.Error(), "block access list too large")
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
+}
+
+func TestNewPayloadV5AppliesTheBogotaBALAllowance(t *testing.T) {
+	raw, err := types.EncodeBlockAccessListBytes(types.BlockAccessList{{Address: common.Address{1}}, {Address: common.Address{2}}})
+	require.NoError(t, err)
+	payload, beaconRoot, parent := newBALPayload(t, raw, types.BalItemCost)
+
+	for _, bogota := range []bool{false, true} {
+		cfg := allForksChainConfig()
+		if bogota {
+			cfg.BogotaTime = common.NewUint64(0)
+		}
+		srv := newBlobValidationTestServer(t, cfg, &stubExecutionModule{
+			getHeaderFunc:   getHeaderReturning(payload.ParentHash, parent),
+			isValidatedFunc: func(hash common.Hash) bool { return hash == payload.ParentHash },
+		})
+		status, err := srv.NewPayloadV5(t.Context(), payload, []common.Hash{}, beaconRoot, []hexutil.Bytes{})
+		require.NoError(t, err)
+		if !bogota {
+			require.Equal(t, engine_types.InvalidStatus, status.Status)
+			require.ErrorContains(t, status.ValidationError.Error(), "block access list too large")
+			continue
+		}
+		require.NotNil(t, status.ValidationError)
+		require.EqualError(t, status.ValidationError.Error(), "invalid block number")
+	}
 }
 
 func newBlobValidationTestServer(t *testing.T, cfg *chain.Config, module execmodule.ExecutionModule) *EngineServer {

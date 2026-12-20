@@ -52,8 +52,8 @@ func TestBlockAccessListBuilderItemCount(t *testing.T) {
 	require.Equal(t, uint64(4), builder.ItemCount())
 	gasLimit := builder.ItemCount() * types.BalItemCost
 	bal := builder.Build()
-	require.NoError(t, bal.ValidateMaxItems(gasLimit))
-	require.Error(t, bal.ValidateMaxItems(gasLimit-1))
+	require.NoError(t, bal.ValidateMaxItems(gasLimit, false))
+	require.Error(t, bal.ValidateMaxItems(gasLimit-1, false))
 }
 
 func TestBlockAccessListBuilderReservation(t *testing.T) {

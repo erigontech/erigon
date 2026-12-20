@@ -28,7 +28,7 @@ type BlockAccessListSidecar struct {
 	bal               BlockAccessList
 	raw               atomic.Pointer[[]byte]
 	hash              atomic.Pointer[common.Hash]
-	validatedGasLimit atomic.Pointer[uint64]
+	validatedMaxItems atomic.Pointer[uint64]
 	validatedTxCount  atomic.Pointer[int]
 }
 
@@ -52,17 +52,17 @@ func DecodeBlockAccessListSidecarOwned(data []byte) (*BlockAccessListSidecar, er
 }
 
 // DecodeBlockAccessListSidecarForHeader takes ownership of data and bounds decoded items by the block gas limit.
-func DecodeBlockAccessListSidecarForHeader(data []byte, gasLimit uint64) (*BlockAccessListSidecar, error) {
+func DecodeBlockAccessListSidecarForHeader(data []byte, gasLimit uint64, bogota bool) (*BlockAccessListSidecar, error) {
 	return decodeBlockAccessListSidecar(data, &blockAccessListDecodeBudget{
-		remaining: gasLimit / BalItemCost,
+		remaining: BalMaxItems(gasLimit, bogota),
 		maxIndex:  math.MaxUint32,
 	})
 }
 
 // DecodeBlockAccessListSidecarForBlock also bounds change indices by the transaction count and takes ownership of data.
-func DecodeBlockAccessListSidecarForBlock(data []byte, gasLimit uint64, txCount int) (*BlockAccessListSidecar, error) {
+func DecodeBlockAccessListSidecarForBlock(data []byte, gasLimit uint64, txCount int, bogota bool) (*BlockAccessListSidecar, error) {
 	return decodeBlockAccessListSidecar(data, &blockAccessListDecodeBudget{
-		remaining: gasLimit / BalItemCost,
+		remaining: BalMaxItems(gasLimit, bogota),
 		maxIndex:  uint64(txCount) + 1,
 	})
 }
@@ -126,29 +126,30 @@ func (s *BlockAccessListSidecar) cacheHash(raw []byte) common.Hash {
 	return *s.hash.Load()
 }
 
-// ValidateForHeader validates once for each distinct gas limit.
-func (s *BlockAccessListSidecar) ValidateForHeader(gasLimit uint64) error {
+// ValidateForHeader validates once for each distinct item limit.
+func (s *BlockAccessListSidecar) ValidateForHeader(gasLimit uint64, bogota bool) error {
 	if s == nil {
 		return nil
 	}
-	if validated := s.validatedGasLimit.Load(); validated != nil && *validated == gasLimit {
+	maxItems := BalMaxItems(gasLimit, bogota)
+	if validated := s.validatedMaxItems.Load(); validated != nil && *validated == maxItems {
 		return nil
 	}
-	if err := s.bal.ValidateForHeader(gasLimit); err != nil {
+	if err := s.bal.ValidateForHeader(gasLimit, bogota); err != nil {
 		return err
 	}
-	s.validatedGasLimit.Store(&gasLimit)
+	s.validatedMaxItems.Store(&maxItems)
 	return nil
 }
 
 // ValidateForBlock also rejects block access indices beyond len(transactions)+1, the
 // post-execution index, so a spurious change fails before the block executes. The
 // index pass is memoized for each distinct transaction count.
-func (s *BlockAccessListSidecar) ValidateForBlock(gasLimit uint64, txCount int) error {
+func (s *BlockAccessListSidecar) ValidateForBlock(gasLimit uint64, txCount int, bogota bool) error {
 	if s == nil {
 		return nil
 	}
-	if err := s.ValidateForHeader(gasLimit); err != nil {
+	if err := s.ValidateForHeader(gasLimit, bogota); err != nil {
 		return err
 	}
 	if validated := s.validatedTxCount.Load(); validated != nil && *validated == txCount {
@@ -174,9 +175,9 @@ func (s *BlockAccessListSidecar) copy() *BlockAccessListSidecar {
 		hashCopy := *hash
 		cpy.hash.Store(&hashCopy)
 	}
-	if validated := s.validatedGasLimit.Load(); validated != nil {
-		gasLimit := *validated
-		cpy.validatedGasLimit.Store(&gasLimit)
+	if validated := s.validatedMaxItems.Load(); validated != nil {
+		maxItems := *validated
+		cpy.validatedMaxItems.Store(&maxItems)
 	}
 	if validated := s.validatedTxCount.Load(); validated != nil {
 		txCount := *validated
@@ -187,6 +188,18 @@ func (s *BlockAccessListSidecar) copy() *BlockAccessListSidecar {
 
 // EIP-7928: bal_items <= block_gas_limit / BalItemCost
 const BalItemCost = 2000
+
+// EIP-8483: from Bogota the limit also allows this many system items.
+const BalSystemItems = 12000
+
+// BalMaxItems is the EIP-7928 limit on the items of a block access list.
+func BalMaxItems(gasLimit uint64, bogota bool) uint64 {
+	maxItems := gasLimit / BalItemCost
+	if bogota {
+		maxItems += BalSystemItems
+	}
+	return maxItems
+}
 
 type blockAccessListDecodeBudget struct {
 	remaining uint64
@@ -1123,8 +1136,8 @@ func (bal BlockAccessList) Validate() error {
 }
 
 // ValidateForHeader validates a block access list against its block gas limit.
-func (bal BlockAccessList) ValidateForHeader(gasLimit uint64) error {
-	if err := bal.ValidateMaxItems(gasLimit); err != nil {
+func (bal BlockAccessList) ValidateForHeader(gasLimit uint64, bogota bool) error {
+	if err := bal.ValidateMaxItems(gasLimit, bogota); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidBlockAccessList, err)
 	}
 	if err := bal.Validate(); err != nil {
@@ -1170,10 +1183,10 @@ func validateMaxIndex[T indexedChange](changes []T, maxIndex uint64) error {
 	return nil
 }
 
-// ValidateMaxItems checks the EIP-7928 constraint: bal_items <= blockGasLimit / BalItemCost
+// ValidateMaxItems checks the EIP-7928 constraint: bal_items <= BalMaxItems(blockGasLimit)
 // where bal_items = count(addresses) + count(storage keys across all accounts).
-func (bal BlockAccessList) ValidateMaxItems(blockGasLimit uint64) error {
-	maxItems := blockGasLimit / BalItemCost
+func (bal BlockAccessList) ValidateMaxItems(blockGasLimit uint64, bogota bool) error {
+	maxItems := BalMaxItems(blockGasLimit, bogota)
 	var items uint64
 	for i := range bal {
 		items++ // each address counts as 1 item
@@ -1181,7 +1194,7 @@ func (bal BlockAccessList) ValidateMaxItems(blockGasLimit uint64) error {
 		items += uint64(len(bal[i].StorageReads))
 	}
 	if items > maxItems {
-		return fmt.Errorf("block access list too large: %d items > %d max (gas limit %d / %d)", items, maxItems, blockGasLimit, BalItemCost)
+		return fmt.Errorf("block access list too large: %d items > %d max (gas limit %d)", items, maxItems, blockGasLimit)
 	}
 	return nil
 }

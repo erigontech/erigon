@@ -124,3 +124,26 @@ func TestDecodeAndValidateBlockAccessList(t *testing.T) {
 	_, err = DecodeAndValidateBlockAccessList(payload)
 	require.ErrorContains(t, err, "block access index")
 }
+
+func TestDecodeAndValidateBlockAccessListHezeItemAllowance(t *testing.T) {
+	t.Parallel()
+	const gasLimit = 4 * types.BalItemCost
+	accounts := make(types.BlockAccessList, 0, gasLimit/types.BalItemCost+1)
+	for i := range gasLimit/types.BalItemCost + 1 {
+		accounts = append(accounts, types.AccountChanges{Address: common.Address{byte(i + 1)}})
+	}
+	raw, err := types.EncodeBlockAccessListBytes(accounts)
+	require.NoError(t, err)
+
+	heze := cltypes.NewEth1Block(clparams.HezeVersion, &clparams.MainnetBeaconConfig)
+	heze.GasLimit = gasLimit
+	require.NoError(t, heze.BlockAccessList.SetBytes(raw))
+	_, err = DecodeAndValidateBlockAccessList(heze)
+	require.NoError(t, err)
+
+	gloas := cltypes.NewEth1Block(clparams.GloasVersion, &clparams.MainnetBeaconConfig)
+	gloas.GasLimit = gasLimit
+	require.NoError(t, gloas.BlockAccessList.SetBytes(raw))
+	_, err = DecodeAndValidateBlockAccessList(gloas)
+	require.ErrorContains(t, err, "block access list too large")
+}

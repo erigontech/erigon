@@ -169,21 +169,28 @@ func (ba *BlockAssembler) reserveFinalizationBAL(reader state.StateReader) error
 	queues := [...]struct {
 		address                      accounts.Address
 		maxRequests, slotsPerRequest uint64
+		noCountSlot                  bool
 	}{
 		{address: cfg.GetWithdrawalRequestContract(), maxRequests: 16, slotsPerRequest: 3},
 		{address: cfg.GetConsolidationRequestContract(), maxRequests: 2, slotsPerRequest: 4},
 		{address: cfg.GetBuilderDepositContract(), maxRequests: 64, slotsPerRequest: 6},
 		{address: cfg.GetBuilderExitContract(), maxRequests: 16, slotsPerRequest: 3},
-		{address: cfg.GetValidatorPQRegistrationContract(), maxRequests: 1024, slotsPerRequest: 5},
-		{address: cfg.GetBuilderPQRegistrationContract(), maxRequests: 1024, slotsPerRequest: 4},
+		{address: cfg.GetValidatorPQRegistrationContract(), maxRequests: 1024, slotsPerRequest: 5, noCountSlot: true},
+		{address: cfg.GetBuilderPQRegistrationContract(), maxRequests: 1024, slotsPerRequest: 4, noCountSlot: true},
 	}
-	// The first four slots hold excess, count, head and tail. Queue records
-	// follow in order, starting at slot 4 for request index zero.
+	// The first four slots hold excess, count, head and tail; the PQ queues
+	// never touch the count slot. Queue records follow in order, starting at
+	// slot 4 for request index zero.
 	const dataStart = 4
 	headKey := accounts.InternKey(common.Hash{31: 2})
 	tailKey := accounts.InternKey(common.Hash{31: 3})
 	for _, q := range queues {
-		ba.balBuilder.Reserve(q.address, uint256.Int{}, dataStart)
+		if q.noCountSlot {
+			ba.balBuilder.Reserve(q.address, uint256.Int{}, 1)
+			ba.balBuilder.Reserve(q.address, *uint256.NewInt(2), dataStart-2)
+		} else {
+			ba.balBuilder.Reserve(q.address, uint256.Int{}, dataStart)
+		}
 		tail, _, err := reader.ReadAccountStorage(q.address, tailKey)
 		if err != nil {
 			return err
@@ -268,7 +275,7 @@ func (ba *BlockAssembler) AddTransactions(
 		return fmt.Errorf("transaction %d (%s): %w", len(ba.Txns), txn.Hash(), err)
 	}
 	header := ba.AssembledBlock.Header
-	maxItems := header.GasLimit / types.BalItemCost
+	maxItems := types.BalMaxItems(header.GasLimit, ba.cfg.ChainConfig.IsBogota(header.Time))
 	var reservedItems uint64
 	if ba.balBuilder != nil {
 		reservedItems = ba.balBuilder.ReservedItems()
