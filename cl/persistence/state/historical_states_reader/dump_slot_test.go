@@ -94,7 +94,7 @@ func TestUint64ListDumpLength(t *testing.T) {
 		read             func(tx kv.Tx, getter state_accessors.GetValFn, slot uint64) ([]byte, error)
 	}{
 		{"effective balances", kv.EffectiveBalancesDump, kv.ValidatorEffectiveBalance, func(tx kv.Tx, getter state_accessors.GetValFn, slot uint64) ([]byte, error) {
-			return reader.reconstructDiffedUint64List(tx, getter, 2, slot, kv.ValidatorEffectiveBalance, kv.EffectiveBalancesDump)
+			return reader.reconstructEffectiveBalances(tx, getter, 2, slot)
 		}},
 		{"balances", kv.BalancesDump, kv.ValidatorBalance, func(tx kv.Tx, getter state_accessors.GetValFn, slot uint64) ([]byte, error) {
 			return reader.reconstructBalances(tx, getter, 2, slot, kv.ValidatorBalance, kv.BalancesDump)
@@ -203,7 +203,7 @@ func TestForwardGrowthNeedsDiffAndSlotData(t *testing.T) {
 					if r.dump == kv.BalancesDump {
 						values, err = reader.reconstructBalances(tx, getter, 2, 1568, r.diff, r.dump)
 					} else {
-						values, err = reader.reconstructDiffedUint64List(tx, getter, 2, 1568, r.diff, r.dump)
+						values, err = reader.reconstructEffectiveBalances(tx, getter, 2, 1568)
 					}
 					if tc.wantError {
 						require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
@@ -234,7 +234,7 @@ func TestEffectiveBalanceReplayNeedsCrossingDiffs(t *testing.T) {
 		{"forward epoch crossing diff lost", 1568, map[uint64]uint64{1536: 2, 1568: 2}, nil, nil, true, nil},
 		{"forward crossing after empty slots", 1600, map[uint64]uint64{1536: 2, 1600: 2}, nil, nil, true, nil},
 		{"forward blocks inside one epoch", 1539, map[uint64]uint64{1536: 2, 1537: 2, 1539: 2}, nil, make([]byte, 16), false, nil},
-		{"forward missed dump slot crossing diff lost", 1568, map[uint64]uint64{1530: 2, 1568: 2}, nil, nil, true, nil},
+		{"forward missed dump slot crossing diff lost", 1537, map[uint64]uint64{1530: 2, 1537: 2}, nil, nil, true, nil},
 		{"backward epoch crossing", 2560, map[uint64]uint64{2560: 2, 3072: 2}, map[uint64][]byte{3072: listDiff(t, uint64List(0, 0), uint64List(0, 0))}, make([]byte, 16), false, nil},
 		{"backward epoch crossing diff lost", 2560, map[uint64]uint64{2560: 2, 3072: 2}, nil, nil, true, nil},
 		{"forward validator count change in one epoch", 1537, map[uint64]uint64{1536: 2, 1537: 3}, nil, nil, true, nil},
@@ -257,7 +257,7 @@ func TestEffectiveBalanceReplayNeedsCrossingDiffs(t *testing.T) {
 			reader := &HistoricalStatesReader{cfg: &clparams.MainnetBeaconConfig, genesisState: state.New(&clparams.MainnetBeaconConfig)}
 			getter := dumpAndDiffGetter(t, kv.EffectiveBalancesDump, zeros, kv.ValidatorEffectiveBalance, tc.diffs, tc.validatorLengths)
 			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-				values, err := reader.reconstructDiffedUint64List(tx, getter, 2, tc.slot, kv.ValidatorEffectiveBalance, kv.EffectiveBalancesDump)
+				values, err := reader.reconstructEffectiveBalances(tx, getter, 2, tc.slot)
 				if tc.wantError {
 					require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
 				} else {
@@ -283,7 +283,7 @@ func TestEffectiveBalanceReplayIgnoresSlotsBelowGenesis(t *testing.T) {
 	reader := &HistoricalStatesReader{cfg: &clparams.MainnetBeaconConfig, genesisState: genesisState}
 	getter := dumpAndDiffGetter(t, kv.EffectiveBalancesDump, zstdDump(t, 0), kv.ValidatorEffectiveBalance, nil, map[uint64]uint64{64: 0})
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		_, err := reader.reconstructDiffedUint64List(tx, getter, 0, 65, kv.ValidatorEffectiveBalance, kv.EffectiveBalancesDump)
+		_, err := reader.reconstructEffectiveBalances(tx, getter, 0, 65)
 		return err
 	}))
 }

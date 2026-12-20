@@ -522,10 +522,7 @@ func TestAntiquaryWritesPQRegistrationsDiffAfterFreshRestart(t *testing.T) {
 		sd, err := state_accessors.ReadSlotData(state_accessors.GetValFnTxAndSnapshot(tx, nil), markerSlot)
 		require.NoError(t, err)
 		require.Equal(t, markerDepositIndex, sd.Eth1DepositIndex, "the antiquary replayed from genesis instead of resuming")
-		return nil
-	}))
 
-	require.NoError(t, env.db.View(context.Background(), func(tx kv.Tx) error {
 		row, err := tx.GetOne(kv.PQRegistrations, base_encoding.Encode64ToBytes4(changeSlot))
 		require.NoError(t, err)
 		require.NotEmpty(t, row)

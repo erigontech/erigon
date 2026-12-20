@@ -17,6 +17,7 @@
 package snapshotsync
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -62,26 +63,24 @@ func TestDumpRandaoMixes(t *testing.T) {
 			require.ErrorContains(t, err, "expected 32 bytes, got 3")
 		})
 
-		t.Run("rows are required from the genesis epoch on", func(t *testing.T) {
+		t.Run("rows before the genesis epoch are not required", func(t *testing.T) {
 			genesisCfg := cfg
 			genesisCfg.GenesisSlot = slotsPerEpoch
 
 			files, err := dumpEpochRowsTestRange(t, &genesisCfg, kv.RandaoMixes, nil, slotsPerEpoch)
 			require.NoError(t, err)
 			require.Len(t, files, 1)
-
-			files, err = dumpEpochRowsTestRange(t, &genesisCfg, kv.RandaoMixes, map[uint64][]byte{0: mix(0)}, to)
-			require.NoError(t, err)
-			require.Empty(t, files)
 		})
 
-		t.Run("genesis slot inside an epoch requires that epoch's row", func(t *testing.T) {
-			genesisCfg := cfg
-			genesisCfg.GenesisSlot = slotsPerEpoch + 1
+		for _, genesisSlot := range []uint64{slotsPerEpoch, slotsPerEpoch + 1} {
+			t.Run(fmt.Sprintf("rows are required from the epoch of genesis slot %d", genesisSlot), func(t *testing.T) {
+				genesisCfg := cfg
+				genesisCfg.GenesisSlot = genesisSlot
 
-			files, err := dumpEpochRowsTestRange(t, &genesisCfg, kv.RandaoMixes, map[uint64][]byte{0: mix(0)}, to)
-			require.NoError(t, err)
-			require.Empty(t, files)
-		})
+				files, err := dumpEpochRowsTestRange(t, &genesisCfg, kv.RandaoMixes, map[uint64][]byte{0: mix(0)}, to)
+				require.NoError(t, err)
+				require.Empty(t, files)
+			})
+		}
 	}
 }

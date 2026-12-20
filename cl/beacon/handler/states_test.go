@@ -31,6 +31,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -1338,4 +1339,47 @@ func TestGetStateProposerLookaheadFirstFuluEpoch(t *testing.T) {
 	}))
 	code, _ = getProposerLookahead(t, server, postRoot)
 	require.Equal(t, http.StatusNotFound, code)
+}
+
+func TestGetStateProposerLookaheadHistoricalStateReadFailureReturns500(t *testing.T) {
+	db, _, _, _, postState, handler, _, syncedData, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	slot := postState.Slot()
+	epoch := slot / cfg.SlotsPerEpoch
+	require.NotZero(t, slot%cfg.SlotsPerEpoch, "the state must not be the first slot of its epoch")
+	cfg.FuluForkEpoch = epoch
+	postRoot, err := postState.HashSSZ()
+	require.NoError(t, err)
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		getter := state_accessors.GetValFnTxAndSnapshot(tx, nil)
+		slotData, err := state_accessors.ReadSlotData(getter, slot)
+		if err != nil {
+			return err
+		}
+		slotData.Version = clparams.FuluVersion
+		var slotBuf bytes.Buffer
+		if err := slotData.Serialize(&slotBuf); err != nil {
+			return err
+		}
+		if err := tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(slot), slotBuf.Bytes()); err != nil {
+			return err
+		}
+		epochData, err := state_accessors.ReadEpochData(getter, cfg.RoundSlotToEpoch(slot), cfg)
+		if err != nil {
+			return err
+		}
+		epochData.HistoricalRootsLength = 1
+		var epochBuf bytes.Buffer
+		if err := epochData.Serialize(&epochBuf); err != nil {
+			return err
+		}
+		return tx.Put(kv.EpochData, base_encoding.Encode64ToBytes4(cfg.RoundSlotToEpoch(slot)), epochBuf.Bytes())
+	}))
+	syncedData.(*synced_data.SyncedDataManager).UnsetHeadState()
+
+	server := httptest.NewServer(handler.mux)
+	defer server.Close()
+	code, _ := getProposerLookahead(t, server, postRoot)
+	require.Equal(t, http.StatusInternalServerError, code)
 }

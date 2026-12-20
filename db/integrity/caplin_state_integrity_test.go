@@ -492,23 +492,19 @@ func TestCheckCaplinStateRandaoMixesEpochStartRows(t *testing.T) {
 			mixes := sparse()
 			mixes[0] = nil
 			require.NoError(t, checkWith(t, &genesisCfg, mixes))
-
-			mixes = sparse()
-			mixes[slotsPerEpoch] = nil
-			err := checkWith(t, &genesisCfg, mixes)
-			require.ErrorContains(t, err, kv.RandaoMixes)
-			require.ErrorContains(t, err, fmt.Sprintf("slot %d", slotsPerEpoch))
 		})
 
-		t.Run("genesis slot inside an epoch requires that epoch's word", func(t *testing.T) {
-			genesisCfg := cfg
-			genesisCfg.GenesisSlot = slotsPerEpoch + 1
-			mixes := sparse()
-			mixes[slotsPerEpoch] = nil
-			err := checkWith(t, &genesisCfg, mixes)
-			require.ErrorContains(t, err, kv.RandaoMixes)
-			require.ErrorContains(t, err, fmt.Sprintf("slot %d", slotsPerEpoch))
-		})
+		for _, genesisSlot := range []uint64{slotsPerEpoch, slotsPerEpoch + 1} {
+			t.Run(fmt.Sprintf("genesis slot %d requires its epoch's word", genesisSlot), func(t *testing.T) {
+				genesisCfg := cfg
+				genesisCfg.GenesisSlot = genesisSlot
+				mixes := sparse()
+				mixes[slotsPerEpoch] = nil
+				err := checkWith(t, &genesisCfg, mixes)
+				require.ErrorContains(t, err, kv.RandaoMixes)
+				require.ErrorContains(t, err, fmt.Sprintf("slot %d", slotsPerEpoch))
+			})
+		}
 	}
 }
 

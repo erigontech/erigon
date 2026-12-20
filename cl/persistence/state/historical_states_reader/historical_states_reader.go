@@ -706,8 +706,8 @@ func (r *HistoricalStatesReader) requiredEffectiveBalanceDiffs(tx kv.Tx, kvGette
 	return required, nil
 }
 
-func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter state_accessors.GetValFn, validatorSetLength, slot uint64, diffBucket string, dumpBucket string) ([]byte, error) {
-	currentList, forward, freshDumpSlot, err := r.readUint64ListDump(tx, kvGetter, validatorSetLength, slot, dumpBucket)
+func (r *HistoricalStatesReader) reconstructEffectiveBalances(tx kv.Tx, kvGetter state_accessors.GetValFn, validatorSetLength, slot uint64) ([]byte, error) {
+	currentList, forward, freshDumpSlot, err := r.readUint64ListDump(tx, kvGetter, validatorSetLength, slot, kv.EffectiveBalancesDump)
 	if err != nil {
 		return nil, err
 	}
@@ -723,13 +723,13 @@ func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter 
 	if forward {
 		for currSlot := freshDumpSlot + 1; currSlot <= slot; currSlot++ {
 			key := base_encoding.Encode64ToBytes4(currSlot)
-			v, err := kvGetter(diffBucket, key)
+			v, err := kvGetter(kv.ValidatorEffectiveBalance, key)
 			if err != nil {
 				return nil, err
 			}
 			if len(v) == 0 {
 				if required[currSlot] {
-					return nil, fmt.Errorf("%w: %s row missing at slot %d", state_accessors.ErrHistoryRebuildRequired, diffBucket, currSlot)
+					return nil, fmt.Errorf("%w: %s row missing at slot %d", state_accessors.ErrHistoryRebuildRequired, kv.ValidatorEffectiveBalance, currSlot)
 				}
 				continue
 			}
@@ -741,13 +741,13 @@ func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter 
 	} else {
 		for currSlot := freshDumpSlot + clparams.SlotsPerDump; currSlot > slot && currSlot > r.genesisState.Slot(); currSlot-- {
 			key := base_encoding.Encode64ToBytes4(currSlot)
-			v, err := kvGetter(diffBucket, key)
+			v, err := kvGetter(kv.ValidatorEffectiveBalance, key)
 			if err != nil {
 				return nil, err
 			}
 			if len(v) == 0 {
 				if required[currSlot] {
-					return nil, fmt.Errorf("%w: %s row missing at slot %d", state_accessors.ErrHistoryRebuildRequired, diffBucket, currSlot)
+					return nil, fmt.Errorf("%w: %s row missing at slot %d", state_accessors.ErrHistoryRebuildRequired, kv.ValidatorEffectiveBalance, currSlot)
 				}
 				continue
 			}
@@ -897,7 +897,7 @@ func (r *HistoricalStatesReader) ReadValidatorsForHistoricalState(tx kv.Tx, kvGe
 	}
 	// Read the balances
 
-	bytesEffectiveBalances, err := r.reconstructDiffedUint64List(tx, kvGetter, validatorSetLength, slot, kv.ValidatorEffectiveBalance, kv.EffectiveBalancesDump)
+	bytesEffectiveBalances, err := r.reconstructEffectiveBalances(tx, kvGetter, validatorSetLength, slot)
 	if err != nil {
 		return nil, err
 	}

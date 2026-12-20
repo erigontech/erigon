@@ -116,26 +116,29 @@ func TestReadHistoryHashVector_CorruptEntryIsHardError(t *testing.T) {
 }
 
 func TestReconstructUint64ListDump_ScanStopsAtLowestRowSlot(t *testing.T) {
-	const genesisSlot, readSlot, size = 1600, 3000, 8
+	const readSlot, size = 3000, 8
 	for _, tc := range []struct {
 		name         string
 		bucket       string
 		version      clparams.StateVersion
+		genesisSlot  uint64
 		lowestSlot   uint64
 		genesisRowed bool
 	}{
-		{"slashings", kv.ValidatorSlashings, clparams.Phase0Version, 1536, true},
-		{"inactivity with altair genesis", kv.InactivityScores, clparams.AltairVersion, genesisSlot, true},
-		{"inactivity with phase0 genesis", kv.InactivityScores, clparams.Phase0Version, genesisSlot, false},
+		{"slashings", kv.ValidatorSlashings, clparams.Phase0Version, 1600, 1536, true},
+		{"inactivity with altair genesis", kv.InactivityScores, clparams.AltairVersion, 1600, 1600, true},
+		{"inactivity with phase0 genesis", kv.InactivityScores, clparams.Phase0Version, 1600, 1600, false},
+		{"inactivity with phase0 genesis at slot 0", kv.InactivityScores, clparams.Phase0Version, 0, 0, false},
 	} {
 		genesisState := state.New(&clparams.MainnetBeaconConfig)
 		genesisState.SetVersion(tc.version)
-		require.NoError(t, genesisState.SetSlot(genesisSlot))
+		require.NoError(t, genesisState.SetSlot(tc.genesisSlot))
 		r := NewHistoricalStatesReader(&clparams.MainnetBeaconConfig, nil, nil, genesisState, nil, nil)
-		read := func(rows map[uint64][]byte) (keys []uint64, err error) {
+		read := func(t *testing.T, rows map[uint64][]byte) (keys []uint64, err error) {
 			getter := func(bucket string, key []byte) ([]byte, error) {
 				require.Equal(t, tc.bucket, bucket)
 				slot := base_encoding.Decode64FromBytes4(key)
+				require.LessOrEqual(t, slot, uint64(readSlot))
 				keys = append(keys, slot)
 				return rows[slot], nil
 			}
@@ -144,7 +147,7 @@ func TestReconstructUint64ListDump_ScanStopsAtLowestRowSlot(t *testing.T) {
 		}
 
 		t.Run(tc.name+"/no rows", func(t *testing.T) {
-			keys, err := read(nil)
+			keys, err := read(t, nil)
 			require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
 			require.GreaterOrEqual(t, slices.Min(keys), tc.lowestSlot)
 			if tc.genesisRowed {
@@ -153,19 +156,19 @@ func TestReconstructUint64ListDump_ScanStopsAtLowestRowSlot(t *testing.T) {
 		})
 		if tc.genesisRowed {
 			t.Run(tc.name+"/genesis row lost with a later row", func(t *testing.T) {
-				keys, err := read(map[uint64][]byte{tc.lowestSlot + 64: zstdDump(t, size*8)})
+				keys, err := read(t, map[uint64][]byte{tc.lowestSlot + 64: zstdDump(t, size*8)})
 				require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
 				require.LessOrEqual(t, len(keys), 2)
 			})
 		}
 		if !tc.genesisRowed && tc.version == clparams.Phase0Version {
 			t.Run(tc.name+"/first row above the genesis slot", func(t *testing.T) {
-				_, err := read(map[uint64][]byte{genesisSlot + 32: zstdDump(t, size*8)})
+				_, err := read(t, map[uint64][]byte{tc.genesisSlot + 32: zstdDump(t, size*8)})
 				require.NoError(t, err)
 			})
 		}
 		t.Run(tc.name+"/row at the lowest slot", func(t *testing.T) {
-			keys, err := read(map[uint64][]byte{tc.lowestSlot: zstdDump(t, size*8)})
+			keys, err := read(t, map[uint64][]byte{tc.lowestSlot: zstdDump(t, size*8)})
 			require.NoError(t, err)
 			require.Contains(t, keys, uint64(readSlot), "the scan must start at the requested slot")
 			require.GreaterOrEqual(t, slices.Min(keys), tc.lowestSlot)
