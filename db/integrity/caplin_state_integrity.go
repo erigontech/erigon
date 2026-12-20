@@ -738,9 +738,28 @@ func CheckPtcWindowEpoch(ctx context.Context, dirs datadir.Dirs, cfg *clparams.B
 }
 
 // CheckPQRegistrations verifies that snapshots have a readable full row at every slot required by
-// snapshotsync.PQRegistrationsRowRequired and that every other non-empty row can be read.
+// snapshotsync.PQRegistrationsRowRequired and that every other non-empty row can be read. It also replays the rows in
+// slot order across the files: each row must name the row before it, and each diff must apply to its base.
 func CheckPQRegistrations(ctx context.Context, dirs datadir.Dirs, cfg *clparams.BeaconChainConfig) error {
-	return checkSparseTableRows(ctx, dirs, snaptype.PQRegistrations, cfg, checkPQRegistrationsWord)
+	var replay *snapshotsync.PQRegistrationsReplay
+	return checkSparseTableRows(ctx, dirs, snaptype.PQRegistrations, cfg, func(cfg *clparams.BeaconChainConfig, fileName string, slot uint64, word []byte) error {
+		if err := checkPQRegistrationsWord(cfg, fileName, slot, word); err != nil {
+			return err
+		}
+		if cfg == nil {
+			return nil
+		}
+		if replay == nil {
+			replay = snapshotsync.NewPQRegistrationsReplay(cfg)
+		}
+		if len(word) == 0 {
+			return nil
+		}
+		if err := replay.Add(slot, word); err != nil {
+			return fmt.Errorf("caplin %s snapshot %s: %w", kv.PQRegistrations, fileName, err)
+		}
+		return nil
+	})
 }
 
 func checkSparseTableRows(ctx context.Context, dirs datadir.Dirs, typ snaptype.Type, cfg *clparams.BeaconChainConfig, checkWord func(*clparams.BeaconChainConfig, string, uint64, []byte) error) error {

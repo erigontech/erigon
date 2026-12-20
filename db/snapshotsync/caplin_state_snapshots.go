@@ -146,6 +146,9 @@ func requirePQRegistrationsRows(cfg *clparams.BeaconChainConfig, getter KeyValue
 		if err != nil {
 			return nil, nil, err
 		}
+		if len(value) == 0 && cfg != nil && PQRegistrationsRowRequired(cfg, slot) {
+			return nil, nil, fmt.Errorf("%w: %w: %s slot %d", errIncompleteStateRange, errMissingPQRegistrationsRow, kv.PQRegistrations, slot)
+		}
 		if err := CheckPQRegistrationsRow(cfg, slot, value); err != nil {
 			return nil, nil, fmt.Errorf("%w: %s: %w", errIncompleteStateRange, kv.PQRegistrations, err)
 		}
@@ -202,6 +205,7 @@ func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) 
 		Compression:   map[string]bool{},
 		GloasForkSlot: gloasForkSlot,
 		HezeForkSlot:  hezeForkSlot,
+		Config:        cfg,
 	}
 }
 
@@ -223,6 +227,8 @@ type SnapshotTypes struct {
 	Compression     map[string]bool
 	GloasForkSlot   uint64
 	HezeForkSlot    uint64
+	// Config enables the replay of the PQRegistrations rows when a range is dumped. Nil disables it.
+	Config *clparams.BeaconChainConfig
 }
 
 // NewCaplinStateSnapshots - opens all snapshots. But to simplify everything:
@@ -511,6 +517,9 @@ func CaplinStateWordRule(table string, syncCommitteeSize uint64) (fixedLength in
 // not be frozen yet.
 var errIncompleteStateRange = errors.New("state range not fully reconstructed")
 
+// errMissingPQRegistrationsRow marks an empty row at a slot that requires a full row.
+var errMissingPQRegistrationsRow = errors.New("missing full row")
+
 func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot uint64, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool) error {
 	tmpDir, snapDir := dirs.Tmp, dirs.SnapCaplin
 
@@ -671,7 +680,8 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 
 	for _, job := range planStateDump(coverage, toSlot, blocksPerFile) {
 		logger.Log(lvl, "Dumping "+job.name, "from", job.from, "to", job.to)
-		if err := dumpCaplinState(ctx, job.name, s.snapshotTypes.KeyValueGetters[job.name], job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name]); err != nil {
+		err := s.dumpCaplinStateJob(ctx, job, blocksPerFile, salt, dirs, workers, lvl, logger)
+		if err != nil {
 			if errors.Is(err, errIncompleteStateRange) {
 				logger.Warn("[Caplin] skipping incomplete state range, will retry after reconstruction", "type", job.name, "from", job.from, "to", job.to, "err", err)
 				continue
@@ -680,6 +690,36 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 		}
 	}
 	return nil
+}
+
+func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job caplinStateDumpJob, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
+	getter := s.snapshotTypes.KeyValueGetters[job.name]
+	if job.name == kv.PQRegistrations && s.snapshotTypes.Config != nil {
+		view := s.View()
+		defer view.Close()
+		rows := segmentFirstPQRegistrationsRows(view, getter)
+		replay := NewPQRegistrationsReplay(s.snapshotTypes.Config)
+		if err := replay.Prime(func(slot uint64) ([]byte, error) {
+			_, row, err := rows(slot)
+			return row, err
+		}, job.from); err != nil {
+			return err
+		}
+		getter = replayPQRegistrationsRows(replay, getter, rows, job.to)
+	}
+	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name])
+}
+
+// segmentFirstPQRegistrationsRows reads a slot from the visible snapshot segment that covers it, and from the table
+// where no segment does.
+func segmentFirstPQRegistrationsRows(view *CaplinStateView, tableRows KeyValueGetter) KeyValueGetter {
+	return func(slot uint64) ([]byte, []byte, error) {
+		if segment, ok := view.VisibleSegment(slot, kv.PQRegistrations); ok {
+			row, err := segment.Get(slot)
+			return nil, row, err
+		}
+		return tableRows(slot)
+	}
 }
 
 func (s *CaplinStateSnapshots) BuildMissingIndices(ctx context.Context, logger log.Logger) error {
