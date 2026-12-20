@@ -574,6 +574,11 @@ type MdbxKV struct {
 	closed   atomic.Bool
 	path     string
 
+	// commitGen is a seqlock over the read-write commits made through this
+	// handle: odd while a commit is in progress, because the commit becomes
+	// visible to new read txs before Commit returns.
+	commitGen atomic.Uint64
+
 	syncerStop chan struct{}
 	syncerDone chan struct{} // nil when no background sync runs; closed when it has returned
 
@@ -614,6 +619,18 @@ func (db *MdbxKV) Path() string                { return db.opts.path }
 func (db *MdbxKV) PageSize() datasize.ByteSize { return db.opts.pageSize }
 func (db *MdbxKV) ReadOnly() bool              { return db.opts.HasFlag(mdbx.Readonly) }
 func (db *MdbxKV) Accede() bool                { return db.opts.HasFlag(mdbx.Accede) }
+
+// CommitGeneration changes after every read-write commit made through this handle.
+// ok is false while a commit is in progress, for a handle opened read-only or
+// next to another process, whose commits this handle cannot see, and for a
+// closing handle, whose Close waits for the open read txs.
+func (db *MdbxKV) CommitGeneration() (gen uint64, ok bool) {
+	if db.ReadOnly() || db.Accede() || db.closed.Load() {
+		return 0, false
+	}
+	gen = db.commitGen.Load()
+	return gen, gen%2 == 0
+}
 
 func (db *MdbxKV) CHandle() unsafe.Pointer {
 	return db.env.CHandle()
@@ -1405,7 +1422,13 @@ func (tx *MdbxTx) Commit() error {
 
 	tx.CollectMetrics()
 
+	if !tx.readOnly {
+		tx.db.commitGen.Add(1)
+	}
 	latency, err := tx.tx.Commit()
+	if !tx.readOnly {
+		tx.db.commitGen.Add(1)
+	}
 	if err != nil {
 		return fmt.Errorf("label: %s, %w", tx.db.opts.label, err)
 	}

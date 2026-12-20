@@ -1580,3 +1580,109 @@ func TestCommitCollectsMetricsOnlyForWrites(t *testing.T) {
 	require.Positive(t, size.GetValueUint64())
 	require.Positive(t, limit.GetValueUint64())
 }
+
+var errAbort = errors.New("abort")
+
+func TestCommitGenerationCountsWriteCommits(t *testing.T) {
+	path := t.TempDir()
+	db := mdbx.New(dbcfg.TemporaryDB, log.Root()).Path(path).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).MustOpen()
+	writer := db.(*mdbx.MdbxKV)
+	generation := func() uint64 {
+		gen, ok := writer.CommitGeneration()
+		require.True(t, ok, "the handle that writes sees every commit")
+		return gen
+	}
+
+	before := generation()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.Headers, []byte{1}, []byte{1})
+	}))
+	after := generation()
+	require.NotEqual(t, before, after, "a write commit moves the generation")
+
+	require.ErrorIs(t, db.Update(t.Context(), func(kv.RwTx) error { return errAbort }), errAbort)
+	require.NoError(t, db.View(t.Context(), func(kv.Tx) error { return nil }))
+	require.Equal(t, after, generation(), "aborted and read-only txs leave it unchanged")
+
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	closed := make(chan struct{})
+	go func() { db.Close(); close(closed) }()
+	require.Eventually(t, func() bool { _, ok := writer.CommitGeneration(); return !ok }, 5*time.Second, time.Millisecond,
+		"a closing handle reports no generation, so holders of read txs can release them")
+	tx.Rollback()
+	<-closed
+
+	accede := mdbx.New(dbcfg.TemporaryDB, log.Root()).Path(path).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).Accede(true).MustOpen()
+	t.Cleanup(accede.Close)
+	_, ok := accede.(*mdbx.MdbxKV).CommitGeneration()
+	require.False(t, ok, "a handle opened next to another process cannot see that process's commits")
+}
+
+// A read tx opened while the generation stays the same must see the data of
+// that generation: a generation never names two different commits.
+func TestCommitGenerationNamesOneCommit(t *testing.T) {
+	db := mdbx.New(dbcfg.TemporaryDB, log.Root()).Path(t.TempDir()).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).MustOpen()
+	t.Cleanup(db.Close)
+	writer := db.(*mdbx.MdbxKV)
+	key := []byte{1}
+
+	const commits = 20_000
+	done := make(chan struct{})
+	seen := make([]map[uint64][]byte, 4)
+	var wg sync.WaitGroup
+	for r := range seen {
+		seen[r] = map[uint64][]byte{}
+		wg.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				g0, ok := writer.CommitGeneration()
+				if !ok {
+					continue
+				}
+				var v []byte
+				if err := db.View(t.Context(), func(tx kv.Tx) error {
+					got, err := tx.GetOne(kv.Headers, key)
+					v = bytes.Clone(got)
+					return err
+				}); err != nil {
+					t.Error(err)
+					return
+				}
+				if g1, ok := writer.CommitGeneration(); !ok || g1 != g0 {
+					continue
+				}
+				if prev, ok := seen[r][g0]; ok && !bytes.Equal(prev, v) {
+					t.Errorf("generation %d names two commits: %x and %x", g0, prev, v)
+					return
+				}
+				seen[r][g0] = v
+			}
+		})
+	}
+	for i := uint64(1); i <= commits; i++ {
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return tx.Put(kv.Headers, key, binary.BigEndian.AppendUint64(nil, i))
+		}))
+	}
+	close(done)
+	wg.Wait()
+
+	all := map[uint64][]byte{}
+	for _, m := range seen {
+		for g, v := range m {
+			if prev, ok := all[g]; ok && !bytes.Equal(prev, v) {
+				t.Fatalf("generation %d names two commits: %x and %x", g, prev, v)
+			}
+			all[g] = v
+		}
+	}
+}
