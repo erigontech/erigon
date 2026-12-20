@@ -56,6 +56,97 @@ type ExecutionPayload struct {
 	SSZVersion      clparams.StateVersion `json:"-"`
 }
 
+func (p *ExecutionPayload) UnmarshalJSON(input []byte) error {
+	type plain ExecutionPayload
+	type withdrawal struct {
+		Index     *hexutil.Uint64 `json:"index"`
+		Validator *hexutil.Uint64 `json:"validatorIndex"`
+		Address   *common.Address `json:"address"`
+		Amount    *hexutil.Uint64 `json:"amount"`
+	}
+	var dec struct {
+		plain
+		ParentHash   *common.Hash    `json:"parentHash"`
+		FeeRecipient *common.Address `json:"feeRecipient"`
+		StateRoot    *common.Hash    `json:"stateRoot"`
+		ReceiptsRoot *common.Hash    `json:"receiptsRoot"`
+		LogsBloom    *hexutil.Bytes  `json:"logsBloom"`
+		PrevRandao   *common.Hash    `json:"prevRandao"`
+		BlockNumber  *hexutil.Uint64 `json:"blockNumber"`
+		GasLimit     *hexutil.Uint64 `json:"gasLimit"`
+		GasUsed      *hexutil.Uint64 `json:"gasUsed"`
+		Timestamp    *hexutil.Uint64 `json:"timestamp"`
+		ExtraData    *hexutil.Bytes  `json:"extraData"`
+		BlockHash    *common.Hash    `json:"blockHash"`
+		Withdrawals  []*withdrawal   `json:"withdrawals"`
+	}
+	if err := jsonv2.Unmarshal(input, &dec); err != nil {
+		return err
+	}
+	switch {
+	case dec.ParentHash == nil:
+		return errors.New("missing required field 'parentHash' for ExecutionPayload")
+	case dec.FeeRecipient == nil:
+		return errors.New("missing required field 'feeRecipient' for ExecutionPayload")
+	case dec.StateRoot == nil:
+		return errors.New("missing required field 'stateRoot' for ExecutionPayload")
+	case dec.ReceiptsRoot == nil:
+		return errors.New("missing required field 'receiptsRoot' for ExecutionPayload")
+	case dec.LogsBloom == nil:
+		return errors.New("missing required field 'logsBloom' for ExecutionPayload")
+	case dec.PrevRandao == nil:
+		return errors.New("missing required field 'prevRandao' for ExecutionPayload")
+	case dec.BlockNumber == nil:
+		return errors.New("missing required field 'blockNumber' for ExecutionPayload")
+	case dec.GasLimit == nil:
+		return errors.New("missing required field 'gasLimit' for ExecutionPayload")
+	case dec.GasUsed == nil:
+		return errors.New("missing required field 'gasUsed' for ExecutionPayload")
+	case dec.Timestamp == nil:
+		return errors.New("missing required field 'timestamp' for ExecutionPayload")
+	case dec.ExtraData == nil:
+		return errors.New("missing required field 'extraData' for ExecutionPayload")
+	case dec.BaseFeePerGas == nil:
+		return errors.New("missing required field 'baseFeePerGas' for ExecutionPayload")
+	case dec.BlockHash == nil:
+		return errors.New("missing required field 'blockHash' for ExecutionPayload")
+	case dec.Transactions == nil:
+		return errors.New("missing required field 'transactions' for ExecutionPayload")
+	}
+	*p = ExecutionPayload(dec.plain)
+	p.ParentHash = *dec.ParentHash
+	p.FeeRecipient = *dec.FeeRecipient
+	p.StateRoot = *dec.StateRoot
+	p.ReceiptsRoot = *dec.ReceiptsRoot
+	p.LogsBloom = *dec.LogsBloom
+	p.PrevRandao = *dec.PrevRandao
+	p.BlockNumber = *dec.BlockNumber
+	p.GasLimit = *dec.GasLimit
+	p.GasUsed = *dec.GasUsed
+	p.Timestamp = *dec.Timestamp
+	p.ExtraData = *dec.ExtraData
+	p.BlockHash = *dec.BlockHash
+	if dec.Withdrawals != nil {
+		p.Withdrawals = make([]*types.Withdrawal, len(dec.Withdrawals))
+		for i, w := range dec.Withdrawals {
+			switch {
+			case w == nil:
+				continue
+			case w.Index == nil:
+				return fmt.Errorf("missing required field 'withdrawals[%d].index' for ExecutionPayload", i)
+			case w.Validator == nil:
+				return fmt.Errorf("missing required field 'withdrawals[%d].validatorIndex' for ExecutionPayload", i)
+			case w.Address == nil:
+				return fmt.Errorf("missing required field 'withdrawals[%d].address' for ExecutionPayload", i)
+			case w.Amount == nil:
+				return fmt.Errorf("missing required field 'withdrawals[%d].amount' for ExecutionPayload", i)
+			}
+			p.Withdrawals[i] = &types.Withdrawal{Index: *w.Index, Validator: *w.Validator, Address: *w.Address, Amount: *w.Amount}
+		}
+	}
+	return nil
+}
+
 // ForkChoiceState is the head/safe/finalized triple of engine_forkchoiceUpdated.
 type ForkChoiceState struct {
 	HeadHash           common.Hash `json:"headBlockHash"`

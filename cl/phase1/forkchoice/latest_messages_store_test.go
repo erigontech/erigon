@@ -270,8 +270,10 @@ func TestLatestMessagesStoreDifferential(t *testing.T) {
 			for i := range length {
 				got, ok := l.get(i)
 				want := ref[i]
-				require.Equal(t, want, got, "index %d", i)
-				require.Equal(t, want != (LatestMessage{}), ok)
+				if got != want || ok != (want != (LatestMessage{})) {
+					require.Equal(t, want, got, "index %d", i)
+					require.Equal(t, want != (LatestMessage{}), ok)
+				}
 			}
 		}
 	}
@@ -297,7 +299,7 @@ func TestLatestMessagesStoreConcurrentReadWrite(t *testing.T) {
 		assert.LessOrEqual(t, l.latestMessagesCount(), n)
 		runtime.Gosched()
 		for i := 0; i < n; i += 37 {
-			if got, ok := l.get(i); ok {
+			if got, ok := l.get(i); ok && got != msg(i) {
 				assert.Equal(t, msg(i), got)
 			}
 			runtime.Gosched()
@@ -305,7 +307,7 @@ func TestLatestMessagesStoreConcurrentReadWrite(t *testing.T) {
 		l.mu.RLock()
 		defer l.mu.RUnlock()
 		for i := range l.lenRLocked() {
-			if got, ok := l.getRLocked(i); ok {
+			if got, ok := l.getRLocked(i); ok && got != msg(i) {
 				assert.Equal(t, msg(i), got)
 			}
 		}

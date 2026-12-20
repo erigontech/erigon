@@ -849,6 +849,16 @@ func TestRepairLogsEmpty(t *testing.T) {
 	repairLogs([]ethapi.CallResult{}, common.Hash{})
 }
 
+func TestSimulateV1EmptyBlockStateCallsIsInvalidParams(t *testing.T) {
+	api := &APIImpl{}
+	latest := rpc.LatestBlockNumber
+	_, err := api.SimulateV1(context.Background(), SimulationRequest{}, rpc.BlockNumberOrHash{BlockNumber: &latest})
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	assert.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+	assert.Equal(t, "empty input", err.Error())
+}
+
 // ─── newSimulator tests ──────────────────────────────────────────────────────
 
 func TestNewSimulatorGasPool(t *testing.T) {
@@ -1920,6 +1930,7 @@ func TestSimulatedBlockUnmarshalOverrideKeys(t *testing.T) {
 		{input: `{"stateOverrides":{"0xc100000000000000000000000000000000000000":{"balance":"0x1","bogusField":"0x1"}}}`, err: `unknown field "bogusField" in state override for 0xc100000000000000000000000000000000000000`},
 		{input: `{"stateOverrides":{"0xc000000000000000000000000000000000000000":{"Code":"0x00"}}}`},
 		{input: `{"stateOverrides":{"0xc000000000000000000000000000000000000000":{"code":"0x00","Code":"0x01"}}}`, err: `keys "Code" and "code" in state override for 0xC000000000000000000000000000000000000000 name the same field`},
+		{input: `{"stateOverrides":{"0xc000000000000000000000000000000000000000":{"state":{},"stateDiff":{}}}}`, err: `account 0xC000000000000000000000000000000000000000 has both 'state' and 'stateDiff'`},
 	} {
 		var b SimulatedBlock
 		err := json.Unmarshal([]byte(tc.input), &b)

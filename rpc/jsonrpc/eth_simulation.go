@@ -119,6 +119,9 @@ func (b *SimulatedBlock) UnmarshalJSON(input []byte) error {
 			if err := json.Unmarshal(raw, &account); err != nil {
 				return err
 			}
+			if account.State != nil && account.StateDiff != nil {
+				return &rpc.InvalidParamsError{Message: fmt.Sprintf("account %s has both 'state' and 'stateDiff'", addr)}
+			}
 			overrides[accounts.InternAddress(addr)] = account
 		}
 		res.StateOverrides = &overrides
@@ -200,7 +203,7 @@ type SimulationResult = ethapi.RPCBlocks
 // SimulateV1 implements the eth_simulateV1 JSON-RPC method.
 func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, blockParameter rpc.BlockNumberOrHash) (SimulationResult, error) {
 	if len(req.BlockStateCalls) == 0 {
-		return nil, errors.New("empty input")
+		return nil, &rpc.InvalidParamsError{Message: "empty input"}
 	}
 	if err := validateSimulationRequest(req.BlockStateCalls); err != nil {
 		return nil, err

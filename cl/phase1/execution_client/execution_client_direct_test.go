@@ -164,6 +164,8 @@ type newPayloadModuleStub struct {
 	parent          *types.Header
 }
 
+func (s *newPayloadModuleStub) SenderCache() *types.SenderCache { return nil }
+
 func (s *newPayloadModuleStub) AddSendersRecovery(blockHash common.Hash, r *exec.SendersRecovery) {
 	if s.recoveries == nil {
 		s.recoveries = map[common.Hash]*exec.SendersRecovery{}

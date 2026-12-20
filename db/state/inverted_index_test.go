@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -1850,16 +1851,35 @@ func iiChunkDelete(t *testing.T, tx kv.RwTx, table string, m iiChunkModel, key s
 
 func requireIIChunks(t *testing.T, tx kv.Tx, table string, m iiChunkModel) {
 	t.Helper()
-	var want []string
-	for k, txNums := range m {
-		for _, n := range txNums {
-			want = append(want, fmt.Sprintf("%x:%016x", k, n))
+	type pair struct {
+		key   string
+		txNum uint64
+	}
+	var wantPairs, gotPairs []pair
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		for _, n := range m[k] {
+			wantPairs = append(wantPairs, pair{k, n})
 		}
 	}
-	got := iiValuePairs(t, tx, table)
-	slices.Sort(want)
-	slices.Sort(got)
-	require.Equal(t, want, got)
+	require.NoError(t, tx.ForEach(table, nil, func(k, v []byte) error {
+		txNums, err := decodeIIChunk(nil, v)
+		for _, n := range txNums {
+			gotPairs = append(gotPairs, pair{string(k), n})
+		}
+		return err
+	}))
+	if !slices.Equal(wantPairs, gotPairs) {
+		var want []string
+		for k, txNums := range m {
+			for _, n := range txNums {
+				want = append(want, fmt.Sprintf("%x:%016x", k, n))
+			}
+		}
+		got := iiValuePairs(t, tx, table)
+		slices.Sort(want)
+		slices.Sort(got)
+		require.Equal(t, want, got)
+	}
 
 	var prevKey []byte
 	var prevMax uint64
