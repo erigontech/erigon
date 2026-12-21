@@ -1038,3 +1038,27 @@ func TestEarliestStoredSlotRetriesAnEmptyScanThatOverlapsAFailedRemoval(t *testi
 	require.Equal(t, 1, removals)
 	requireEarliest(t, s, 35_123)
 }
+
+func TestEarliestStoredSlotKeepsAScanThatOverlapsAFailedRemovalInAnotherBucket(t *testing.T) {
+	mem := afero.NewMemMapFs()
+	first, other := common.Hash{1}, common.Hash{2}
+	setup := newBatchHarness(t, mem).storage
+	writeLoose(t, setup, first, 35_123)
+	require.NoError(t, setup.WriteColumnSidecarsBatch(t.Context(), other, batchTestSidecars(45_500, 0, 1)))
+	fs := &openHookFs{Fs: newRenameFailingFs(mem, syscall.EIO)}
+	s := newBatchHarness(t, fs).storage
+	scans := 0
+	fs.setOnOpen(func(name string) {
+		if name == "3/"+first.String()+"_0" {
+			scans++
+			require.Error(t, s.RemoveColumnSidecars(t.Context(), 45_500, other, 0))
+		}
+	})
+
+	for range earliestRescanCalls {
+		requireEarliest(t, s, 35_123)
+	}
+	require.Equal(t, 1, scans)
+	requireEarliest(t, s, 35_123)
+	require.Equal(t, 2, scans)
+}

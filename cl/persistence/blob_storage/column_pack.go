@@ -393,12 +393,13 @@ func (c *earliestCache) removed(lo, hi uint64) {
 }
 
 // removalFailed keeps the cached answer, but only for the rescan period, because a removal that failed may have
-// left the column it names on disk or removed part of what it scanned.
-func (c *earliestCache) removalFailed() {
+// left the column it names on disk or removed part of what it scanned. A running scan does not cache an answer in
+// [lo, hi], the slots the removal may have touched.
+func (c *earliestCache) removalFailed(lo, hi uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.scanning {
-		c.scanRemoved = append(c.scanRemoved, slotRange{0, math.MaxUint64})
+		c.scanRemoved = append(c.scanRemoved, slotRange{lo, hi})
 		c.scanIncomplete = true
 	}
 	if c.valid && !c.provisional {
