@@ -40,7 +40,7 @@ func newTestPQState(t *testing.T) *BeaconState {
 	for i := range 3 {
 		v := solid.NewValidatorPQ()
 		v.SetPublicKey(common.Bytes48{47: byte(i + 1)})
-		v.SetVrfRoot(common.Hash{0: byte(i + 1)})
+		v.SetVrfRoot(common.Bytes40{0: byte(i + 1)})
 		v.SetEffectiveBalance(32_000_000_000)
 		s.validators.Append(v)
 		s.balances.Append(32_000_000_000 + uint64(i))
@@ -52,8 +52,8 @@ func newTestPQState(t *testing.T) *BeaconState {
 	builderSSZ := append(bytes.Repeat([]byte{7}, 32), make([]byte, cltypes.BuilderEncodingSize(clparams.PQVersion)-32)...)
 	require.NoError(t, builder.DecodeSSZ(builderSSZ, int(clparams.PQVersion)))
 	s.builders.Append(builder)
-	s.validatorPreregistrations.Append(&solid.ValidatorPreregistration{PubKey: common.Hash{1}, VrfRoot: common.Hash{2}, ExpiryEpoch: 300})
-	s.builderPreregistrations.Append(&solid.BuilderPreregistration{PubKey: common.Hash{3}, ExpiryEpoch: 400})
+	s.validatorPreregistrations.Append(&solid.ValidatorPreregistration{PubKey: common.Bytes40{1}, VrfRoot: common.Bytes40{2}, ExpiryEpoch: 300})
+	s.builderPreregistrations.Append(&solid.BuilderPreregistration{PubKey: common.Bytes40{3}, ExpiryEpoch: 400})
 	s.aggregationCommitteeWindow.Set(5, &solid.AggregationCommittees{Committees: [][]uint64{{1, 2}, {}}})
 	return s
 }
@@ -115,7 +115,7 @@ func TestBeaconStatePQSSZ(t *testing.T) {
 	decoded := New(&cfg)
 	require.NoError(t, decoded.DecodeSSZ(enc, int(clparams.PQVersion)))
 	require.Equal(t, 3, decoded.validators.Length())
-	require.Equal(t, common.Hash{0: 3}, decoded.validators.Get(2).VrfRoot())
+	require.Equal(t, common.Bytes40{0: 3}, decoded.validators.Get(2).VrfRoot())
 	require.Equal(t, uint64(300), decoded.validatorPreregistrations.Get(0).ExpiryEpoch)
 	require.Equal(t, [][]uint64{{1, 2}, {}}, decoded.aggregationCommitteeWindow.Get(5).Committees)
 	decodedRoot, err := decoded.HashSSZ()
@@ -149,10 +149,10 @@ func TestPQPreregistrationSettersUpdateRoot(t *testing.T) {
 	require.NoError(t, err)
 
 	validatorPreregistrations := s.GetValidatorPreregistrations()
-	validatorPreregistrations.Set(0, &solid.ValidatorPreregistration{PubKey: common.Hash{9}, ExpiryEpoch: 301})
+	validatorPreregistrations.Set(0, &solid.ValidatorPreregistration{PubKey: common.Bytes40{9}, ExpiryEpoch: 301})
 	s.SetValidatorPreregistrations(validatorPreregistrations)
 	builderPreregistrations := s.GetBuilderPreregistrations()
-	builderPreregistrations.Append(&solid.BuilderPreregistration{PubKey: common.Hash{8}, ExpiryEpoch: 401})
+	builderPreregistrations.Append(&solid.BuilderPreregistration{PubKey: common.Bytes40{8}, ExpiryEpoch: 401})
 	s.SetBuilderPreregistrations(builderPreregistrations)
 
 	requireStateRootMatchesEncoding(t, s)

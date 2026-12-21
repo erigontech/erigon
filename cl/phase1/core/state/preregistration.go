@@ -17,47 +17,66 @@
 package state
 
 import (
+	"crypto/sha3"
+
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/length"
 )
 
 const (
 	legacyXMSSPubkeyDomain = 0x00
 	legacyVRFRootDomain    = 0x01
+
+	// xmssDepositPrefixSize is the length of the spec XMSS_DEPOSIT_PREFIX, the zero bytes before an XMSS key in a 48-byte pubkey.
+	xmssDepositPrefixSize = length.Bytes48 - length.Bytes40
 )
 
-// IsLegacyPubkey reports whether a request pubkey is a BLS key rather than 16 zero bytes followed by an XMSS key.
+// IsLegacyPubkey reports whether a request pubkey is a BLS key rather than XMSS_DEPOSIT_PREFIX followed by an XMSS key.
 func IsLegacyPubkey(pubkey common.Bytes48) bool {
-	return [16]byte(pubkey[:16]) != [16]byte{}
+	return [xmssDepositPrefixSize]byte(pubkey[:xmssDepositPrefixSize]) != [xmssDepositPrefixSize]byte{}
+}
+
+// RequestXMSSPubkey is the XMSS key of a request pubkey that is not a legacy one.
+func RequestXMSSPubkey(pubkey common.Bytes48) common.Bytes40 {
+	return common.Bytes40(pubkey[xmssDepositPrefixSize:])
 }
 
 // ComputeDepositPubkey returns the XMSS key that a deposit for pubkey is for.
-func ComputeDepositPubkey(pubkey common.Bytes48) common.Hash {
+func ComputeDepositPubkey(pubkey common.Bytes48) common.Bytes40 {
 	if IsLegacyPubkey(pubkey) {
-		return common.Hash(crypto.Keccak256(pubkey[:], []byte{legacyXMSSPubkeyDomain}))
+		return shake256(pubkey[:], legacyXMSSPubkeyDomain)
 	}
-	return common.Hash(pubkey[16:])
+	return RequestXMSSPubkey(pubkey)
 }
 
 // ComputeDepositVrfRoot returns the VRF root of the validator that a deposit creates. PQ deposits carry the
-// root in the first 32 bytes of the signature field.
-func ComputeDepositVrfRoot(deposit *solid.PendingDeposit) common.Hash {
+// root at the start of the signature field.
+func ComputeDepositVrfRoot(deposit *solid.PendingDeposit) common.Bytes40 {
 	if IsLegacyPubkey(deposit.PubKey) {
-		return common.Hash(crypto.Keccak256(deposit.PubKey[:], []byte{legacyVRFRootDomain}))
+		return shake256(deposit.PubKey[:], legacyVRFRootDomain)
 	}
-	return common.Hash(deposit.Signature[:32])
+	return common.Bytes40(deposit.Signature[:length.Bytes40])
+}
+
+// shake256 is the spec shake256 of data followed by the domain byte.
+func shake256(data []byte, domain byte) (out common.Bytes40) {
+	h := sha3.NewSHAKE256()
+	h.Write(data)
+	h.Write([]byte{domain})
+	h.Read(out[:])
+	return out
 }
 
 // PadXMSSPubkey returns the 48-byte form of an XMSS key that validator and builder records use.
-func PadXMSSPubkey(pubkey common.Hash) (padded common.Bytes48) {
-	copy(padded[16:], pubkey[:])
+func PadXMSSPubkey(pubkey common.Bytes40) (padded common.Bytes48) {
+	copy(padded[xmssDepositPrefixSize:], pubkey[:])
 	return padded
 }
 
 // IsPendingValidatorPQ reports whether a pending deposit is for pubkey. PQ deposits carry no signature to check.
-func IsPendingValidatorPQ(pendingDeposits *solid.ListSSZ[*solid.PendingDeposit], pubkey common.Hash) bool {
+func IsPendingValidatorPQ(pendingDeposits *solid.ListSSZ[*solid.PendingDeposit], pubkey common.Bytes40) bool {
 	for i := range pendingDeposits.Len() {
 		if ComputeDepositPubkey(pendingDeposits.Get(i).PubKey) == pubkey {
 			return true
@@ -66,20 +85,20 @@ func IsPendingValidatorPQ(pendingDeposits *solid.ListSSZ[*solid.PendingDeposit],
 	return false
 }
 
-func GetValidatorPreregistration(s abstract.BeaconState, pubkey common.Hash) *solid.ValidatorPreregistration {
+func GetValidatorPreregistration(s abstract.BeaconState, pubkey common.Bytes40) *solid.ValidatorPreregistration {
 	return findPreregistration(s.GetValidatorPreregistrations(), func(p *solid.ValidatorPreregistration) bool { return p.PubKey == pubkey })
 }
 
-func GetBuilderPreregistration(s abstract.BeaconState, pubkey common.Hash) *solid.BuilderPreregistration {
+func GetBuilderPreregistration(s abstract.BeaconState, pubkey common.Bytes40) *solid.BuilderPreregistration {
 	return findPreregistration(s.GetBuilderPreregistrations(), func(p *solid.BuilderPreregistration) bool { return p.PubKey == pubkey })
 }
 
 // RemoveValidatorPreregistration keeps the order of the other records, which the state root commits to.
-func RemoveValidatorPreregistration(s abstract.BeaconState, pubkey common.Hash) {
+func RemoveValidatorPreregistration(s abstract.BeaconState, pubkey common.Bytes40) {
 	s.SetValidatorPreregistrations(withoutPreregistration(s.GetValidatorPreregistrations(), func(p *solid.ValidatorPreregistration) bool { return p.PubKey == pubkey }))
 }
 
-func RemoveBuilderPreregistration(s abstract.BeaconState, pubkey common.Hash) {
+func RemoveBuilderPreregistration(s abstract.BeaconState, pubkey common.Bytes40) {
 	s.SetBuilderPreregistrations(withoutPreregistration(s.GetBuilderPreregistrations(), func(p *solid.BuilderPreregistration) bool { return p.PubKey == pubkey }))
 }
 

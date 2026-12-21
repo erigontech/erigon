@@ -28,19 +28,19 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	state2 "github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/pool"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 )
 
 func TestProposerSlashingServicePQ(t *testing.T) {
 	f := newPQGossipFixture(t)
-	newSlashing := func(proposer, leafSlot uint64) *cltypes.ProposerSlashing {
+	newSlashing := func(proposer uint64) *cltypes.ProposerSlashing {
 		header := func(root byte) *cltypes.SignedBeaconBlockHeader {
 			h := &cltypes.BeaconBlockHeader{Slot: 1, ProposerIndex: proposer, Root: common.Hash{root}}
-			sig := f.sign(t, proposer, f.signingRoot(t, h, f.cfg.DomainBeaconProposer), pqcrypto.SlotLeafIndex(leafSlot, pqcrypto.LeafOffsetBeaconProposer))
+			sig := f.sign(t, proposer, f.signingRoot(t, h, f.cfg.DomainBeaconProposer))
 			return &cltypes.SignedBeaconBlockHeader{Header: h, XMSSSignature: sig[:]}
 		}
 		return &cltypes.ProposerSlashing{Header1: header(1), Header2: header(2)}
@@ -53,15 +53,9 @@ func TestProposerSlashingServicePQ(t *testing.T) {
 
 	t.Run("valid signatures", func(t *testing.T) {
 		service, slashings := newService()
-		require.NoError(t, service.ProcessMessage(t.Context(), nil, newSlashing(f.committee[0], 1)))
-		require.NoError(t, service.ProcessMessage(t.Context(), nil, newSlashing(f.committee[1], 1)))
+		require.NoError(t, service.ProcessMessage(t.Context(), nil, newSlashing(f.committee[0])))
+		require.NoError(t, service.ProcessMessage(t.Context(), nil, newSlashing(f.committee[1])))
 		require.Len(t, slashings.Raw(), 2)
-	})
-	t.Run("signatures at another leaf", func(t *testing.T) {
-		service, slashings := newService()
-		err := service.ProcessMessage(t.Context(), nil, newSlashing(f.committee[0], 2))
-		require.ErrorIs(t, err, pqcrypto.ErrInvalidSignature)
-		require.Empty(t, slashings.Raw())
 	})
 }
 
@@ -71,27 +65,26 @@ func TestVerifyProposerPreferencesSignaturePQ(t *testing.T) {
 	preferences := &cltypes.ProposerPreferences{ProposalSlot: 3, ValidatorIndex: proposer, TargetGasLimit: 60_000_000}
 	message := f.signingRoot(t, preferences, f.cfg.DomainProposerPreferences)
 	pubkey := f.headState.ValidatorSet().Get(int(proposer)).PublicKey()
-	verify := func(leafIndex uint64) error {
-		sig := f.sign(t, proposer, message, leafIndex)
+	verify := func(signed [32]byte) error {
+		sig := f.sign(t, proposer, signed)
 		msg := &cltypes.SignedProposerPreferences{Message: preferences, XMSSSignature: sig[:]}
 		return VerifyProposerPreferencesSignature(f.cfg, msg, pubkey, f.headState.GenesisValidatorsRoot())
 	}
 
-	require.NoError(t, verify(pqcrypto.SlotLeafIndex(3, pqcrypto.LeafOffsetProposerPreferences)))
-	require.ErrorIs(t, verify(pqcrypto.SlotLeafIndex(3, pqcrypto.LeafOffsetBeaconProposer)), pqcrypto.ErrInvalidSignature)
+	require.NoError(t, verify(message))
+	require.ErrorIs(t, verify(common.Hash{1}), pq.ErrInvalidSignature)
 }
 
 func TestExecutionPayloadBidAuthenticationPQ(t *testing.T) {
-	const firstBuilderBidLeaf = 1<<15 + 1<<29
-	key, err := leanpq.XmssSecretKeyFromSeed([32]byte{0xb1})
+	key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{0xb1}, 0, 0)
 	require.NoError(t, err)
 	t.Cleanup(key.Close)
 	xmssPubkey, err := key.PublicKey()
 	require.NoError(t, err)
 	builderAddress := common.Address{2}
 
-	// exitPrefix is nil for no exit request in the parent payload, else the first 16 bytes of the exit request pubkey.
-	authenticate := func(t *testing.T, leafIndex uint64, exitPrefix []byte) error {
+	// exitPrefix is nil for no exit request in the parent payload, else the first 8 bytes of the exit request pubkey.
+	authenticate := func(t *testing.T, exitPrefix []byte) error {
 		service, _, clock, fc, _ := setupExecutionPayloadBidService(t, gomock.NewController(t))
 		clock.EXPECT().GetCurrentSlot().Return(uint64(100)).AnyTimes()
 		msg := newTestSignedExecutionPayloadBid(100, 1, 1000)
@@ -103,8 +96,8 @@ func TestExecutionPayloadBidAuthenticationPQ(t *testing.T) {
 		requests := cltypes.NewExecutionRequests(service.beaconCfg)
 		if exitPrefix != nil {
 			request := &solid.BuilderExitRequest{SourceAddress: builderAddress}
-			copy(request.PubKey[:16], exitPrefix)
-			copy(request.PubKey[16:], xmssPubkey[:])
+			copy(request.PubKey[:8], exitPrefix)
+			copy(request.PubKey[8:], xmssPubkey[:])
 			requests.BuilderExits.Append(request)
 		}
 		fc.Envelopes[msg.Message.ParentBlockRoot] = &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{ExecutionRequests: requests}}
@@ -113,7 +106,7 @@ func TestExecutionPayloadBidAuthenticationPQ(t *testing.T) {
 		require.NoError(t, err)
 		signingRoot, err := fork.ComputeSigningRoot(msg.Message, view.domain[:])
 		require.NoError(t, err)
-		sig, err := key.Sign(signingRoot, uint32(leafIndex))
+		sig, err := key.Sign(pq.SigningMessage(signingRoot), 0)
 		require.NoError(t, err)
 		msg.XMSSSignature = sig[:]
 		entry := &bidValidationStateEntry{view: view, parentSlot: 99, parentVersion: clparams.PQVersion, parentRandao: msg.Message.PrevRandao}
@@ -123,13 +116,10 @@ func TestExecutionPayloadBidAuthenticationPQ(t *testing.T) {
 	}
 
 	t.Run("valid signature", func(t *testing.T) {
-		require.NoError(t, authenticate(t, firstBuilderBidLeaf+5, nil))
+		require.NoError(t, authenticate(t, nil))
 	})
-	t.Run("signature outside the builder bid leaves", func(t *testing.T) {
-		require.ErrorIs(t, authenticate(t, pqcrypto.SlotLeafIndex(100, pqcrypto.LeafOffsetBeaconProposer), nil), pqcrypto.ErrInvalidSignature)
-	})
-	t.Run("exit request ignores the first 16 pubkey bytes", func(t *testing.T) {
-		err := authenticate(t, firstBuilderBidLeaf, []byte{0xff, 0xee})
+	t.Run("exit request ignores the first 8 pubkey bytes", func(t *testing.T) {
+		err := authenticate(t, []byte{0xff, 0xee})
 		require.ErrorIs(t, err, ErrIgnore)
 		require.ErrorContains(t, err, "builder may exit")
 	})

@@ -7,9 +7,9 @@ const (
 	// Keeps the Electra attesting-indices list size in bytes (limit*8+31) within int.
 	MaxSupportedValidatorsPerCommittee = (math.MaxInt - 31) / 8 / MaxSupportedCommitteesPerSlot
 	AttestationSubnetExtraBits         = uint64(0)
-	XMSSSignatureSize                  = 2404
-	VRFProofChunkSize                  = 32
-	VRFProofSize                       = 32 * VRFProofChunkSize // VRF_TREE_DEPTH + 1 chunks
+	XMSSSignatureSize                  = 2264
+	VRFProofChunkSize                  = 40
+	VRFProofSize                       = 33 * VRFProofChunkSize // VRF_TREE_DEPTH + 1 chunks
 	PreregistrationsLimit              = 1 << 19
 	AggregatorsPerCommittee            = 4
 

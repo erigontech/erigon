@@ -28,10 +28,10 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -133,13 +133,13 @@ func TestOnAttestationPQ(t *testing.T) {
 // newXMSSTestKey returns a seeded XMSS key and its public key in the padded 48-byte state form.
 func newXMSSTestKey(t *testing.T) (*leanpq.XmssSecretKey, common.Bytes48) {
 	t.Helper()
-	key, err := leanpq.XmssSecretKeyFromSeed([32]byte{1})
+	key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{1}, 0, 0)
 	require.NoError(t, err)
 	t.Cleanup(key.Close)
 	pubkey, err := key.PublicKey()
 	require.NoError(t, err)
 	var padded common.Bytes48
-	copy(padded[16:], pubkey[:])
+	copy(padded[8:], pubkey[:])
 	return key, padded
 }
 
@@ -151,7 +151,7 @@ func TestVerifyEnvelopeSignaturePQ(t *testing.T) {
 	domain := common.Hash{0xd2}
 	signingRoot, err := fork.ComputeSigningRoot(envelope, domain[:])
 	require.NoError(t, err)
-	sig, err := key.Sign(signingRoot, uint32(pqcrypto.SlotLeafIndex(slot, pqcrypto.LeafOffsetExecutionPayloadEnvelope)))
+	sig, err := key.Sign(pq.SigningMessage(signingRoot), 0)
 	require.NoError(t, err)
 	signed := &cltypes.SignedExecutionPayloadEnvelope{Message: envelope, XMSSSignature: sig[:]}
 
@@ -159,7 +159,7 @@ func TestVerifyEnvelopeSignaturePQ(t *testing.T) {
 
 	signed.XMSSSignature = append([]byte(nil), sig[:]...)
 	signed.XMSSSignature[100] ^= 1
-	require.ErrorIs(t, VerifyEnvelopeSignature(signed, domain[:], pubkey), pqcrypto.ErrInvalidSignature)
+	require.ErrorIs(t, VerifyEnvelopeSignature(signed, domain[:], pubkey), pq.ErrInvalidSignature)
 }
 
 func TestPayloadAttestationPQVerifiesXMSSSignature(t *testing.T) {
@@ -174,7 +174,7 @@ func TestPayloadAttestationPQVerifiesXMSSSignature(t *testing.T) {
 	data := &cltypes.PayloadAttestationData{BeaconBlockRoot: common.Hash{0xb1}, Slot: slot, PayloadPresent: true}
 	signingRoot, err := fork.ComputeSigningRoot(data, validationContext.domain[:])
 	require.NoError(t, err)
-	sig, err := key.Sign(signingRoot, uint32(pqcrypto.SlotLeafIndex(slot, pqcrypto.LeafOffsetPtcAttester)))
+	sig, err := key.Sign(pq.SigningMessage(signingRoot), 0)
 	require.NoError(t, err)
 	blsVerifier := func(context.Context, []byte, []byte, []byte) error { return errors.New("BLS verifier called") }
 
@@ -185,7 +185,7 @@ func TestPayloadAttestationPQVerifiesXMSSSignature(t *testing.T) {
 	flipped := append([]byte(nil), sig[:]...)
 	flipped[100] ^= 1
 	msg.XMSSSignature = flipped
-	require.ErrorIs(t, validationContext.validateSignature(t.Context(), msg, nil), pqcrypto.ErrInvalidSignature)
+	require.ErrorIs(t, validationContext.validateSignature(t.Context(), msg, nil), pq.ErrInvalidSignature)
 }
 
 func TestTargetAggregationCommitteeUsesCheckpointState(t *testing.T) {

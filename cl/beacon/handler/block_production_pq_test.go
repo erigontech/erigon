@@ -34,13 +34,13 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
@@ -70,14 +70,21 @@ func (f *fakeBlockProofs) Pack(s *state.CachingBeaconState, _ common.Hash, deadl
 
 func newXMSSKey(t *testing.T, seed byte) (*leanpq.XmssSecretKey, common.Bytes48) {
 	t.Helper()
-	key, err := leanpq.XmssSecretKeyFromSeed([32]byte{seed})
+	key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{seed}, 0, 0)
 	require.NoError(t, err)
 	t.Cleanup(key.Close)
 	pubkey, err := key.PublicKey()
 	require.NoError(t, err)
 	var padded common.Bytes48
-	copy(padded[16:], pubkey[:])
+	copy(padded[8:], pubkey[:])
 	return key, padded
+}
+
+func signXMSS(t *testing.T, key *leanpq.XmssSecretKey, signingRoot [32]byte) []byte {
+	t.Helper()
+	sig, err := key.Sign(pq.SigningMessage(signingRoot), 0)
+	require.NoError(t, err)
+	return sig[:]
 }
 
 // pqProductionState is a PQ state at slot 0 with 64 validators: one committee of 2 per slot. The members of the
@@ -117,7 +124,7 @@ func pqProductionState(t *testing.T) (*state.CachingBeaconState, map[uint64]*lea
 		s.SetValidatorAtIndex(int(proposer), newValidator(pubkey))
 		keys[proposer] = key
 	}
-	vrfKey, err := leanpq.VrfKeyFromSeed([32]byte{4}, 0, 8)
+	vrfKey, err := leanpq.VrfKeyFromSeedPruned([32]byte{4}, 0, 8)
 	require.NoError(t, err)
 	t.Cleanup(vrfKey.Close)
 	vrfRoot, err := vrfKey.Root()
@@ -143,9 +150,7 @@ func committeeAggregate(t *testing.T, s *state.CachingBeaconState, keys map[uint
 	require.NoError(t, err)
 	var signatures [][]byte
 	for _, index := range committee {
-		sig, err := pqcrypto.Sign(keys[uint64(index)], pqcrypto.AttestationLeafIndex(0), message)
-		require.NoError(t, err)
-		signatures = append(signatures, sig)
+		signatures = append(signatures, signXMSS(t, keys[uint64(index)], message))
 	}
 	committeeBits := solid.NewBitVector(int(cfg.MaxCommitteesPerSlotPQ))
 	require.NoError(t, committeeBits.SetBitAt(0, true))
@@ -157,7 +162,7 @@ func committeeAggregate(t *testing.T, s *state.CachingBeaconState, keys map[uint
 	att.SetVersion(clparams.PQVersion)
 	statements, err := state.GetAttestationStatements(s, att)
 	require.NoError(t, err)
-	proof, err := pqcrypto.ProveAggregates(statements, [][][]byte{signatures})
+	proof, err := pq.ProveAggregates(statements, [][][]byte{signatures})
 	require.NoError(t, err)
 	return att, proof
 }
@@ -283,8 +288,7 @@ func TestProducedPQBlockPassesTheStateTransition(t *testing.T) {
 	require.NoError(t, err)
 	signingRoot, err := fork.ComputeSigningRoot(decoded.Block, domain)
 	require.NoError(t, err)
-	decoded.XMSSSignature, err = pqcrypto.Sign(keys[block.ProposerIndex], pqcrypto.SlotLeafIndex(targetSlot, pqcrypto.LeafOffsetBeaconProposer), signingRoot)
-	require.NoError(t, err)
+	decoded.XMSSSignature = signXMSS(t, keys[block.ProposerIndex], signingRoot)
 
 	require.Equal(t, 1, decoded.Block.Body.Attestations.Len())
 	require.Equal(t, proof, decoded.Block.Body.Proof.Bytes())

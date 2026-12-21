@@ -26,12 +26,12 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/gossip"
 	st "github.com/erigontech/erigon/cl/phase1/core/state"
 	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -136,8 +136,7 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 				return fmt.Errorf("unable to compute signing root: %w", err)
 			}
 			if state.Version() >= clparams.PQVersion {
-				leafIndex := pqcrypto.SlotLeafIndex(signedHeader.Header.Slot, pqcrypto.LeafOffsetBeaconProposer)
-				if err := pqcrypto.VerifyXMSS(proposer.XMSSPublicKey(), leafIndex, signingRoot, signedHeader.XMSSSignature); err != nil {
+				if err := pq.XMSSVerify(proposer.XMSSPublicKey(), pq.SigningMessage(signingRoot), signedHeader.XMSSSignature); err != nil {
 					return fmt.Errorf("proposer slashing: %w", err)
 				}
 				continue

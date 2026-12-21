@@ -64,9 +64,9 @@ func TestSignedBeaconBlockPQJSON(t *testing.T) {
 	requireJSONKeys(t, body, "randao_reveal", "graffiti", "proposer_slashings", "attester_slashings", "attestations",
 		"signed_execution_payload_bid", "parent_execution_requests", "proof")
 	reveal := body["randao_reveal"].([]any)
-	require.Len(t, reveal, clparams.VRFProofSize/32)
+	require.Len(t, reveal, clparams.VRFProofSize/clparams.VRFProofChunkSize)
 	for i, chunk := range reveal {
-		require.Equal(t, hexutil.Encode(block.Block.Body.VRFProof[i*32:(i+1)*32]), chunk)
+		require.Equal(t, hexutil.Encode(block.Block.Body.VRFProof[i*clparams.VRFProofChunkSize:(i+1)*clparams.VRFProofChunkSize]), chunk)
 	}
 	require.Equal(t, hexutil.Encode(block.Block.Body.Proof.Bytes()), body["proof"])
 	requireJSONKeys(t, body["attestations"].([]any)[0], "aggregation_bits", "data", "committee_bits")
@@ -124,9 +124,9 @@ func TestSignedExecutionPayloadEnvelopePQJSONRoundTrip(t *testing.T) {
 	env := NewSignedExecutionPayloadEnvelope(cfg, clparams.PQVersion)
 	env.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 5)
 	requests := env.Message.ExecutionRequests
-	requests.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{PubKey: common.Hash{1}, VrfRoot: common.Hash{2}})
-	requests.BuilderPreregistrations.Append(&solid.BuilderPreregistrationRequest{PubKey: common.Hash{3}})
-	requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{PubKey: common.Hash{4}})
+	requests.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{PubKey: common.Bytes40{1}, VrfRoot: common.Bytes40{2}})
+	requests.BuilderPreregistrations.Append(&solid.BuilderPreregistrationRequest{PubKey: common.Bytes40{3}})
+	requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{PubKey: common.Bytes40{4}})
 	want, err := env.EncodeSSZ(nil)
 	require.NoError(t, err)
 	enc, err := json.Marshal(env)

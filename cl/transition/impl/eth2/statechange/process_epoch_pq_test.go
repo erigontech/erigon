@@ -17,6 +17,7 @@
 package statechange_test
 
 import (
+	"crypto/sha3"
 	"encoding/binary"
 	"slices"
 	"testing"
@@ -29,13 +30,12 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
 )
 
 const pqBalance = 32_000_000_000
 
 func pqKey(i int) (key common.Bytes48) {
-	binary.LittleEndian.PutUint64(key[16:], uint64(i)+1)
+	binary.LittleEndian.PutUint64(key[8:], uint64(i)+1)
 	return key
 }
 
@@ -132,8 +132,8 @@ func TestRemoveExpiredPreregistrationsPQ(t *testing.T) {
 	validators := s.GetValidatorPreregistrations()
 	builders := s.GetBuilderPreregistrations()
 	for _, expiry := range []uint64{20, 10, 11, 5} {
-		validators.Append(&solid.ValidatorPreregistration{PubKey: common.Hash{byte(expiry)}, ExpiryEpoch: expiry})
-		builders.Append(&solid.BuilderPreregistration{PubKey: common.Hash{byte(expiry)}, ExpiryEpoch: expiry})
+		validators.Append(&solid.ValidatorPreregistration{PubKey: common.Bytes40{byte(expiry)}, ExpiryEpoch: expiry})
+		builders.Append(&solid.BuilderPreregistration{PubKey: common.Bytes40{byte(expiry)}, ExpiryEpoch: expiry})
 	}
 	s.SetValidatorPreregistrations(validators)
 	s.SetBuilderPreregistrations(builders)
@@ -160,7 +160,7 @@ func TestProcessPendingDepositsPQ(t *testing.T) {
 
 	newKey := pqKey(1000)
 	var newSignature common.Bytes96
-	newSignature[0], newSignature[31], newSignature[32] = 0x5a, 0x5b, 0xff
+	newSignature[0], newSignature[39], newSignature[40] = 0x5a, 0x5b, 0xff
 	legacyKey := common.Bytes48{0x80, 0x01}
 	churn := state.GetActivationChurnLimit(s)
 
@@ -183,13 +183,13 @@ func TestProcessPendingDepositsPQ(t *testing.T) {
 	created := s.ValidatorSet().Get(64)
 	require.Len(t, created.Clone(), solid.ValidatorSizePQ)
 	require.Equal(t, newKey, common.Bytes48(created.PublicKey()))
-	require.Equal(t, common.Hash(newSignature[:32]), created.VrfRoot())
+	require.Equal(t, common.Bytes40(newSignature[:40]), created.VrfRoot())
 	require.Equal(t, cfg.FarFutureEpoch, created.ExitEpoch())
 	require.Equal(t, uint64(pqBalance), created.EffectiveBalance())
 
 	legacy := s.ValidatorSet().Get(65)
-	require.Equal(t, state.ComputeDepositPubkey(legacyKey), common.Hash(legacy.XMSSPublicKey()))
-	require.Equal(t, common.Hash(crypto.Keccak256(legacyKey[:], []byte{0x01})), legacy.VrfRoot())
+	require.Equal(t, common.Bytes40(sha3.SumSHAKE256(append(legacyKey[:], 0x00), 40)), legacy.XMSSPublicKey())
+	require.Equal(t, common.Bytes40(sha3.SumSHAKE256(append(legacyKey[:], 0x01), 40)), legacy.VrfRoot())
 	require.Equal(t, epoch, legacy.ExitEpoch())
 	require.Equal(t, epoch+cfg.MinValidatorWithdrawabilityDelay, legacy.WithdrawableEpoch())
 

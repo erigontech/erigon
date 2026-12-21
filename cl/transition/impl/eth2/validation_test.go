@@ -29,7 +29,6 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 )
 
 func TestVerifyBlockSignatureRejectsOutOfRangeProposerIndex(t *testing.T) {
@@ -58,7 +57,7 @@ func TestVerifyBlockSignaturePQ(t *testing.T) {
 	require.NoError(t, err)
 	signingRoot, err := fork.ComputeSigningRoot(block.Block, domain)
 	require.NoError(t, err)
-	block.XMSSSignature = signXMSS(t, key, pqcrypto.SlotLeafIndex(slot, pqcrypto.LeafOffsetBeaconProposer), signingRoot)
+	block.XMSSSignature = signXMSS(t, key, signingRoot)
 
 	ok, err := eth2.VerifyBlockSignature(s, block)
 	require.NoError(t, err)

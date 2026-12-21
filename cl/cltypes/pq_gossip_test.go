@@ -30,7 +30,7 @@ import (
 )
 
 // Vectors are computed by an SSZ reference written in Python from the PQ spec containers.
-// The encodings hold a 2,404-byte signature, so the tests build them and pin their sha256.
+// The encodings hold a 2,264-byte signature, so the tests build them and pin their sha256.
 const pqAttestationSSZ = "0x8600000009000000000000000000000000000000101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0100000000000000303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f0200000000000000505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f08008204"
 
 func pqFill(n int, start byte) []byte {
@@ -89,8 +89,8 @@ func TestSignedAggregateAndProofPQSSZ(t *testing.T) {
 	enc = append(append(enc, pqFill(clparams.XMSSSignatureSize, 0x90)...), pqAggregateAndProofSSZ()...)
 	s := &SignedAggregateAndProof{}
 	checkPQSSZ(t, s, enc,
-		"1b9f8ef77baea2ef37654460ff8bf788c059b5d25624781738e43693769f3c6a",
-		"0xcc75db4c8d20fb255f2e4c884de7fef1004afd82272359e99c91c7b0493d0695")
+		"bb0ab7678b4642848f6cb2dc8da11fb96603e8e93575b7b87edd058850820832",
+		"0x79f41402b9c80e30f05489af44eff4cd73060ade46104da8bdf3660dc1d606e3")
 	require.Equal(t, uint64(77), s.Message.AggregatorIndex)
 }
 
@@ -100,8 +100,8 @@ func TestPayloadAttestationMessagePQSSZ(t *testing.T) {
 	enc = append(append(enc, 1, 0), pqFill(clparams.XMSSSignatureSize, 0x90)...)
 	p := &PayloadAttestationMessage{}
 	checkPQSSZ(t, p, enc,
-		"1cd6bcf1a14c5f41bc709e2e9958b0e46d76b7b9409b8b8ac7bd47ec115fc75d",
-		"0x2fbae76c8467a6db67782c76057151ec6d23fd24649fa09f8e73cec817247544")
+		"be088ef33ce411632c80d934e7a8354a47dd233a16b364c19e0b810eea80a512",
+		"0x0c8b215144a956c6c5379a04246bbf93488ac7b6894623950eeff5046dd63ff1")
 	require.Equal(t, uint64(42), p.ValidatorIndex)
 	require.True(t, p.Data.PayloadPresent)
 	require.NoError(t, p.Clone().(*PayloadAttestationMessage).DecodeSSZStrict(enc, int(clparams.PQVersion)))
@@ -114,8 +114,8 @@ func TestSignedProposerPreferencesPQSSZ(t *testing.T) {
 	enc = append(enc, pqFill(clparams.XMSSSignatureSize, 0x90)...)
 	s := &SignedProposerPreferences{}
 	checkPQSSZ(t, s, enc,
-		"3e8baf85c75fec41f5dcf2ef323c34b8354d8325f47c7f637cffa422da66f9a0",
-		"0x05b75d38f2d439c05df43b0ed1b7295fe032f074f7bc6bb7c2af95c2f84fac86")
+		"65792a485aea17ac7b169de43fadaf1a703bc5e5e5f9ccd6f0ee342aaa717d02",
+		"0x6c84272386fb5555ae36613262df9ecdd816d41aa69b9f91bc777cc5f6775eeb")
 	require.Equal(t, uint64(7), s.Message.ValidatorIndex)
 	require.Equal(t, pqFill(clparams.XMSSSignatureSize, 0x90), s.XMSSSignature)
 

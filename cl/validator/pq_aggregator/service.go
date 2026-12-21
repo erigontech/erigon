@@ -30,12 +30,12 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -255,7 +255,7 @@ func (s *Service) build(key dutyKey, d *duty, record *telemetry.CommitteeDuty, p
 	var (
 		att        *solid.Attestation
 		signatures [][]byte
-		statements []pqcrypto.Statement
+		statements []pq.Statement
 	)
 	if err := s.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		committee, err := headState.GetBeaconCommitee(key.slot, key.committeeIndex)
@@ -313,7 +313,7 @@ func (s *Service) build(key dutyKey, d *duty, record *telemetry.CommitteeDuty, p
 	}
 	record.Signers(len(signatures), len(signatures))
 	op := record.Prove(len(signatures))
-	proof, err := pqcrypto.ProveAggregatesObserved(statements, [][][]byte{signatures}, op)
+	proof, err := pq.ProveAggregatesObserved(statements, [][][]byte{signatures}, op)
 	if err != nil {
 		return op, err
 	}

@@ -1,37 +1,56 @@
-package pqcrypto
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package pq
 
 import (
 	"fmt"
-	"math"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	leanpq "leanvm.org/go"
 )
 
-func TestSign(t *testing.T) {
-	const leafIndex = 70_000
-	s := newSigner(t, 1)
-	message := [32]byte{2}
-
-	sig, err := Sign(s.key, leafIndex, message)
-	require.NoError(t, err)
-	require.NoError(t, VerifyXMSS(s.pubkey, leafIndex, message, sig))
-
-	_, err = Sign(s.key, math.MaxUint32+1, message)
-	require.Error(t, err)
+type signer struct {
+	key    *leanpq.XmssSecretKey
+	pubkey [XMSSPublicKeySize]byte
 }
 
-// signStatement signs the statement's message at its leaf with every signer, in the order of its pubkeys.
-func signStatement(t testing.TB, signers []signer, statement *Statement, message [32]byte, leafIndex uint64) [][]byte {
+// newSigner builds a key over leaf 0 only: a key over all leaves takes minutes to build.
+func newSigner(t testing.TB, seed byte) signer {
 	t.Helper()
-	statement.Message, statement.LeafIndex = message, leafIndex
+	key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{seed}, 0, 0)
+	require.NoError(t, err)
+	t.Cleanup(key.Close)
+	pubkey, err := key.PublicKey()
+	require.NoError(t, err)
+	return signer{key: key, pubkey: pubkey}
+}
+
+// signStatement signs message with every signer, in the order of the statement's pubkeys.
+func signStatement(t testing.TB, signers []signer, statement *Statement, message [MessageSize]byte) [][]byte {
+	t.Helper()
+	statement.Message = message
 	signatures := make([][]byte, len(signers))
 	for i, s := range signers {
 		statement.Pubkeys = append(statement.Pubkeys, s.pubkey)
-		sig, err := Sign(s.key, leafIndex, message)
+		sig, err := s.key.Sign(message, 0)
 		require.NoError(t, err)
-		signatures[i] = sig
+		signatures[i] = sig[:]
 	}
 	return signatures
 }
@@ -40,27 +59,22 @@ func TestProveAggregates(t *testing.T) {
 	a, b, c := newSigner(t, 1), newSigner(t, 2), newSigner(t, 3)
 	statements := make([]Statement, 2)
 	signatures := [][][]byte{
-		signStatement(t, []signer{a, b}, &statements[0], [32]byte{0x11}, AttestationLeafIndex(4)),
-		signStatement(t, []signer{c}, &statements[1], [32]byte{0x22}, AttestationLeafIndex(5)),
+		signStatement(t, []signer{a, b}, &statements[0], [MessageSize]byte{0x11}),
+		signStatement(t, []signer{c}, &statements[1], [MessageSize]byte{0x22}),
 	}
 
 	start := time.Now()
 	proof, err := ProveAggregates(statements, signatures)
 	require.NoError(t, err)
 	t.Logf("prove of 3 signatures: %s, %d bytes", time.Since(start), len(proof))
-	require.NoError(t, VerifyAggregates(statements, proof))
+	require.NoError(t, AggregateVerify(Claims(statements), proof))
 
 	wrongClaim := []Statement{statements[0], {Pubkeys: statements[1].Pubkeys, Message: statements[0].Message}}
-	require.ErrorIs(t, VerifyAggregates(wrongClaim, proof), ErrInvalidProof)
+	require.ErrorIs(t, AggregateVerify(Claims(wrongClaim), proof), ErrInvalidProof)
 
 	proof, err = ProveAggregates(nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, proof)
-
-	wrongLeaf := []Statement{statements[0], statements[1]}
-	wrongLeaf[1].LeafIndex++
-	_, err = ProveAggregates(wrongLeaf, signatures)
-	require.ErrorContains(t, err, "leaf")
 
 	_, err = ProveAggregates(wrongClaim, signatures)
 	require.Error(t, err)
@@ -101,7 +115,7 @@ func (o *recordingMergeObserver) CallFinished(returned time.Time, proofBytes int
 func TestProveAggregatesObserved(t *testing.T) {
 	a := newSigner(t, 1)
 	statements := make([]Statement, 1)
-	signatures := [][][]byte{signStatement(t, []signer{a}, &statements[0], [32]byte{0x11}, AttestationLeafIndex(4))}
+	signatures := [][][]byte{signStatement(t, []signer{a}, &statements[0], [MessageSize]byte{0x11})}
 
 	observer := &recordingObserver{}
 	_, err := ProveAggregatesObserved(statements, signatures, observer)
@@ -110,16 +124,14 @@ func TestProveAggregatesObserved(t *testing.T) {
 
 	// A signature of another message fails in leanVM.
 	observer = &recordingObserver{}
-	wrongMessage := []Statement{{Pubkeys: statements[0].Pubkeys, Message: [32]byte{0x22}, LeafIndex: statements[0].LeafIndex}}
+	wrongMessage := []Statement{{Pubkeys: statements[0].Pubkeys, Message: [MessageSize]byte{0x22}}}
 	_, err = ProveAggregatesObserved(wrongMessage, signatures, observer)
 	require.Error(t, err)
 	require.Equal(t, []string{"started", "finished"}, observer.calls)
 
 	// Inputs rejected before leanVM make no backend call.
 	observer = &recordingObserver{}
-	wrongLeaf := []Statement{statements[0]}
-	wrongLeaf[0].LeafIndex++
-	_, err = ProveAggregatesObserved(wrongLeaf, signatures, observer)
+	_, err = ProveAggregatesObserved(statements, [][][]byte{{signatures[0][0][:100]}}, observer)
 	require.Error(t, err)
 	require.Empty(t, observer.calls)
 
@@ -133,17 +145,17 @@ func TestMergeProofs(t *testing.T) {
 	children := make([]Proof, 16)
 	for i := range children {
 		var statement Statement
-		signatures := signStatement(t, []signer{s}, &statement, [32]byte{byte(i)}, AttestationLeafIndex(7))
+		signatures := signStatement(t, []signer{s}, &statement, [MessageSize]byte{byte(i)})
 		proof, err := ProveAggregates([]Statement{statement}, [][][]byte{signatures})
 		require.NoError(t, err)
 		children[i] = Proof{Statements: []Statement{statement}, Bytes: proof}
 	}
-	statementsOf := func(proofs []Proof) []Statement {
+	statementsClaims := func(proofs []Proof) []Claim {
 		var statements []Statement
 		for _, p := range proofs {
 			statements = append(statements, p.Statements...)
 		}
-		return statements
+		return Claims(statements)
 	}
 
 	for _, count := range []int{2, 16} {
@@ -151,15 +163,15 @@ func TestMergeProofs(t *testing.T) {
 		merged, err := MergeProofs(children[:count], nil)
 		require.NoError(t, err)
 		t.Logf("merge of %d proofs: %s, %d bytes", count, time.Since(start), len(merged))
-		require.NoError(t, VerifyAggregates(statementsOf(children[:count]), merged))
-		require.ErrorIs(t, VerifyAggregates(statementsOf(children[:count-1]), merged), ErrInvalidProof)
+		require.NoError(t, AggregateVerify(statementsClaims(children[:count]), merged))
+		require.ErrorIs(t, AggregateVerify(statementsClaims(children[:count-1]), merged), ErrInvalidProof)
 	}
 
 	start := time.Now()
 	merged, err := mergeProofsObserved(children[:5], 2, nil)
 	require.NoError(t, err)
 	t.Logf("merge of 5 proofs, 2 per call: %s", time.Since(start))
-	require.NoError(t, VerifyAggregates(statementsOf(children[:5]), merged))
+	require.NoError(t, AggregateVerify(statementsClaims(children[:5]), merged))
 
 	observer := &recordingMergeObserver{}
 	observed, err := mergeProofsObserved(children[:5], 2, observer)
@@ -195,7 +207,7 @@ func TestSetProverThreads(t *testing.T) {
 	require.Error(t, SetProverThreads(-1))
 	s := newSigner(t, 1)
 	statement := Statement{}
-	signatures := signStatement(t, []signer{s}, &statement, [32]byte{1}, AttestationLeafIndex(0))
+	signatures := signStatement(t, []signer{s}, &statement, [MessageSize]byte{1})
 	_, err := ProveAggregates([]Statement{statement}, [][][]byte{signatures})
 	require.NoError(t, err)
 	// The prover runs with the default count now, and leanVM does not restart with another one.

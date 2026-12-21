@@ -71,6 +71,11 @@ endif
 CGO_LDFLAGS := $(shell $(GO) env CGO_LDFLAGS 2> /dev/null)
 CGO_LDFLAGS += -O3 -g
 
+# leanVM links machine code proved in Lean on Linux; GNU ld relaxation would rewrite it.
+ifeq ($(shell $(GO) env GOOS 2>/dev/null),linux)
+	CGO_LDFLAGS += -Wl,--no-relax
+endif
+
 ifeq ($(shell uname -s), Darwin)
 	ifeq ($(filter-out 13.%,$(shell sw_vers --productVersion)),)
 		CGO_LDFLAGS += -mmacosx-version-min=13.3

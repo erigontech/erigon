@@ -25,15 +25,15 @@ import (
 	"github.com/erigontech/erigon/common/length"
 )
 
-// validatorPubkey is a validator public key as the registry keeps it: a BLS key, or from PQ 16 zero bytes then the
-// XMSS key. The API shows and takes the 32-byte XMSS key.
+// validatorPubkey is a validator public key as the registry keeps it: a BLS key, or from PQ 8 zero bytes then the
+// XMSS key. The API shows and takes the 40-byte XMSS key.
 type validatorPubkey common.Bytes48
 
 func (p validatorPubkey) MarshalText() ([]byte, error) {
 	if state.IsLegacyPubkey(common.Bytes48(p)) {
 		return hexutil.Bytes(p[:]).MarshalText()
 	}
-	return hexutil.Bytes(p[length.Bytes48-length.Hash:]).MarshalText()
+	return hexutil.Bytes(p[length.Bytes48-length.Bytes40:]).MarshalText()
 }
 
 func (p *validatorPubkey) UnmarshalText(text []byte) error {
@@ -44,10 +44,10 @@ func (p *validatorPubkey) UnmarshalText(text []byte) error {
 	switch len(key) {
 	case length.Bytes48:
 		*p = validatorPubkey(key)
-	case length.Hash:
-		*p = validatorPubkey(state.PadXMSSPubkey(common.Hash(key)))
+	case length.Bytes40:
+		*p = validatorPubkey(state.PadXMSSPubkey(common.Bytes40(key)))
 	default:
-		return fmt.Errorf("public key of %d bytes, want %d or %d", len(key), length.Hash, length.Bytes48)
+		return fmt.Errorf("public key of %d bytes, want %d or %d", len(key), length.Bytes40, length.Bytes48)
 	}
 	return nil
 }

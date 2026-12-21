@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 
 	"github.com/prysmaticlabs/gohashtree"
+
+	"github.com/erigontech/erigon/common/length"
 )
 
 const parallelMinChunks = 64
@@ -86,16 +88,13 @@ func validatorLeaf(elem, out []byte) {
 func validatorRoot(validator Validator, out []byte, chunks *[16][32]byte) {
 	leaves := validator.hashLeaves()
 	clear(chunks[:leaves])
-	copy(chunks[0][:], validator[:32])
 	c := 1
 	if len(validator) == ValidatorSizePQ {
-		copy(chunks[1][:], validator[32:64])
+		hashTwoChunks(chunks[0:], validator[:length.Bytes40])
+		hashTwoChunks(chunks[1:], validator[length.Bytes40:2*length.Bytes40])
 		c = 2
 	} else {
-		copy(chunks[1][:16], validator[32:48])
-		if err := gohashtree.Hash(chunks[:1], chunks[:2]); err != nil {
-			panic(err)
-		}
+		hashTwoChunks(chunks[0:], validator[:length.Bytes48])
 	}
 	t := validator.tail()
 	copy(chunks[c][:], validator[t:t+32])
@@ -110,4 +109,14 @@ func validatorRoot(validator Validator, out []byte, chunks *[16][32]byte) {
 		}
 	}
 	copy(out, chunks[0][:])
+}
+
+// hashTwoChunks writes the SSZ root of b, a byte vector of 33 to 64 bytes, to out[0].
+func hashTwoChunks(out [][32]byte, b []byte) {
+	var in [2][32]byte
+	copy(in[0][:], b)
+	copy(in[1][:], b[32:])
+	if err := gohashtree.Hash(out[:1], in[:]); err != nil {
+		panic(err)
+	}
 }

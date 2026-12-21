@@ -25,10 +25,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/pool"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -77,14 +77,14 @@ func (f *fixture) addAggregate(t *testing.T, data *solid.AttestationData, commit
 	var signatures [][]byte
 	for _, position := range positions {
 		bits[position/8] |= 1 << (position % 8)
-		sig, err := f.keys[committee[position]].Sign(message, uint32(pqcrypto.AttestationLeafIndex(data.Target.Epoch)))
+		sig, err := f.keys[committee[position]].Sign(pq.SigningMessage(message), 0)
 		require.NoError(t, err)
 		signatures = append(signatures, sig[:])
 	}
 	att := f.attestation(data, bits)
 	statements, err := state.GetAttestationStatements(f.headState, att)
 	require.NoError(t, err)
-	proof, err := pqcrypto.ProveAggregates(statements, [][][]byte{signatures})
+	proof, err := pq.ProveAggregates(statements, [][][]byte{signatures})
 	require.NoError(t, err)
 	added, err := f.pool.AddAggregate(pool.PQAggregate{Attestation: att, Proof: proof, Topic: testAggregateTopic, GossipID: strconv.Itoa(len(f.pool.Aggregates()))})
 	require.NoError(t, err)
@@ -116,13 +116,13 @@ func (f *fixture) proposalState(t *testing.T, slot uint64) *state.CachingBeaconS
 // requireProcessStark checks the proof as the spec process_stark does.
 func requireProcessStark(t *testing.T, s *state.CachingBeaconState, attestations []*solid.Attestation, proof []byte) {
 	t.Helper()
-	var statements []pqcrypto.Statement
+	var statements []pq.Statement
 	for _, att := range attestations {
 		attestationStatements, err := state.GetAttestationStatements(s, att)
 		require.NoError(t, err)
 		statements = append(statements, attestationStatements...)
 	}
-	require.NoError(t, pqcrypto.VerifyAggregates(statements, proof))
+	require.NoError(t, pq.AggregateVerify(pq.Claims(statements), proof))
 	require.LessOrEqual(t, uint64(len(proof)), s.BeaconConfig().MaxStarkProofSize)
 }
 

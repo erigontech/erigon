@@ -39,8 +39,8 @@ import (
 )
 
 // xmssPubkey is the XMSS key of validator i in pqDutiesState.
-func xmssPubkey(i int) common.Hash {
-	return common.Hash{byte(i + 1), 0xaa}
+func xmssPubkey(i int) common.Bytes40 {
+	return common.Bytes40{byte(i + 1), 0xaa}
 }
 
 // pqDutiesState is a PQ head state at slot 0 with 256 validators (8 per committee, one committee per slot) and the

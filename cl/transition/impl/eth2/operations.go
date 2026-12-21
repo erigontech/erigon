@@ -33,8 +33,8 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
 
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/utils/bls"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
@@ -195,12 +195,12 @@ func (imp *impl) ProcessDeposit(s abstract.BeaconState, deposit *cltypes.Deposit
 		}
 		// Append validator
 		if s.Version() >= clparams.ElectraVersion {
-			if err := statechange.AddValidatorToRegistry(s, publicKey, common.Hash{}, deposit.Data.WithdrawalCredentials, 0); err != nil {
+			if err := statechange.AddValidatorToRegistry(s, publicKey, common.Bytes40{}, deposit.Data.WithdrawalCredentials, 0); err != nil {
 				return err
 			}
 		} else {
 			// Append validator and done
-			return statechange.AddValidatorToRegistry(s, publicKey, common.Hash{}, deposit.Data.WithdrawalCredentials, amount)
+			return statechange.AddValidatorToRegistry(s, publicKey, common.Bytes40{}, deposit.Data.WithdrawalCredentials, amount)
 		}
 	}
 	if s.Version() >= clparams.ElectraVersion {
@@ -1623,7 +1623,7 @@ func (imp *impl) ProcessRandao(s abstract.BeaconState, reveal []byte, proposerIn
 			if err != nil {
 				return err
 			}
-			if err := pqcrypto.VerifyVRF(proposer.VrfRoot(), s.Slot(), reveal); err != nil {
+			if err := pq.VRFVerify(proposer.VrfRoot(), s.Slot(), reveal); err != nil {
 				return fmt.Errorf("ProcessRandao: %w", err)
 			}
 		}
@@ -1752,7 +1752,7 @@ func (imp *impl) ProcessDepositRequest(s abstract.BeaconState, depositRequest *s
 		pubkey := state.ComputeDepositPubkey(depositRequest.PubKey)
 		if preregistration := state.GetValidatorPreregistration(s, pubkey); preregistration != nil {
 			if depositRequest.WithdrawalCredentials != preregistration.WithdrawalCredentials ||
-				common.Hash(depositRequest.Signature[:32]) != preregistration.VrfRoot {
+				common.Bytes40(depositRequest.Signature[:length.Bytes40]) != preregistration.VrfRoot {
 				return nil
 			}
 			state.RemoveValidatorPreregistration(s, pubkey)
@@ -1853,7 +1853,7 @@ func (imp *impl) ProcessBuilderExitRequest(s abstract.BeaconState, req *solid.Bu
 	}
 	pubkey := req.PubKey
 	if s.Version() >= clparams.PQVersion {
-		pubkey = state.PadXMSSPubkey(common.Hash(req.PubKey[16:]))
+		pubkey = state.PadXMSSPubkey(state.RequestXMSSPubkey(req.PubKey))
 	}
 	builderIndex, ok := state.BuilderIndexByPubkey(s, pubkey)
 	if !ok {

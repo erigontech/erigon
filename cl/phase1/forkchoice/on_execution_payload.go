@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/monitor"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
@@ -42,7 +43,6 @@ import (
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils/bls"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -310,8 +310,7 @@ func VerifyEnvelopeSignature(signedEnvelope *cltypes.SignedExecutionPayloadEnvel
 		return fmt.Errorf("failed to compute signing root: %w", err)
 	}
 	if payload := signedEnvelope.Message.Payload; payload.Version() >= clparams.PQVersion {
-		leafIndex := pqcrypto.SlotLeafIndex(payload.SlotNumber, pqcrypto.LeafOffsetExecutionPayloadEnvelope)
-		return pqcrypto.VerifyXMSS([pqcrypto.PubkeyLength]byte(pk[16:]), leafIndex, signingRoot, signedEnvelope.XMSSSignature)
+		return pq.XMSSVerify(state.RequestXMSSPubkey(pk), pq.SigningMessage(signingRoot), signedEnvelope.XMSSSignature)
 	}
 
 	valid, err := blsVerify(signedEnvelope.Signature[:], signingRoot[:], pk[:])

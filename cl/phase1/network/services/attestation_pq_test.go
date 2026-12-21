@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
@@ -40,7 +41,6 @@ import (
 	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/cl/validator/pq_aggregator"
 	"github.com/erigontech/erigon/common"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
@@ -84,13 +84,13 @@ func newPQGossipFixture(t *testing.T) *pqGossipFixture {
 	require.Len(t, committee, 2)
 	f := &pqGossipFixture{cfg: &cfg, headState: s, keys: make(map[uint64]*leanpq.XmssSecretKey)}
 	for i, index := range committee {
-		key, err := leanpq.XmssSecretKeyFromSeed([32]byte{byte(i + 1)})
+		key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{byte(i + 1)}, 0, 0)
 		require.NoError(t, err)
 		t.Cleanup(key.Close)
 		pubkey, err := key.PublicKey()
 		require.NoError(t, err)
 		var padded common.Bytes48
-		copy(padded[16:], pubkey[:])
+		copy(padded[8:], pubkey[:])
 		v := newValidator()
 		v.SetPublicKey(padded)
 		s.SetValidatorAtIndex(int(index), v)
@@ -126,9 +126,9 @@ func (f *pqGossipFixture) signingRoot(t *testing.T, obj interface{ HashSSZ() ([3
 	return root
 }
 
-func (f *pqGossipFixture) sign(t *testing.T, validatorIndex uint64, message [32]byte, leafIndex uint64) leanpq.XmssSignature {
+func (f *pqGossipFixture) sign(t *testing.T, validatorIndex uint64, message [32]byte) leanpq.XmssSignature {
 	t.Helper()
-	sig, err := f.keys[validatorIndex].Sign(message, uint32(leafIndex))
+	sig, err := f.keys[validatorIndex].Sign(pq.SigningMessage(message), 0)
 	require.NoError(t, err)
 	return sig
 }
@@ -157,23 +157,15 @@ func TestAttestationServicePQ(t *testing.T) {
 
 	t.Run("valid signature", func(t *testing.T) {
 		service, pqPool := f.attestationService(t)
-		att := newAttestation(f.sign(t, attester, message, pqcrypto.AttestationLeafIndex(0)))
+		att := newAttestation(f.sign(t, attester, message))
 		require.NoError(t, service.ProcessMessage(t.Context(), &subnet, att))
 		require.Equal(t, []*solid.SingleAttestation{att.SingleAttestation}, pqPool.SingleAttestations(f.data.Slot, 0))
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, att), ErrIgnore)
 	})
-	t.Run("signature at another leaf", func(t *testing.T) {
-		service, pqPool := f.attestationService(t)
-		att := newAttestation(f.sign(t, attester, message, pqcrypto.AttestationLeafIndex(1)))
-		err := service.ProcessMessage(t.Context(), &subnet, att)
-		require.ErrorIs(t, err, pqcrypto.ErrInvalidSignature)
-		require.NotErrorIs(t, err, ErrIgnore)
-		require.Empty(t, pqPool.SingleAttestations(f.data.Slot, 0))
-	})
 	t.Run("signature of another validator", func(t *testing.T) {
 		service, _ := f.attestationService(t)
-		att := newAttestation(f.sign(t, f.committee[0], message, pqcrypto.AttestationLeafIndex(0)))
-		require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, att), pqcrypto.ErrInvalidSignature)
+		att := newAttestation(f.sign(t, f.committee[0], message))
+		require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, att), pq.ErrInvalidSignature)
 	})
 }
 
@@ -192,8 +184,8 @@ func TestAggregateAndProofServicePQ(t *testing.T) {
 	for _, index := range f.committee {
 		pubkey, err := f.keys[index].PublicKey()
 		require.NoError(t, err)
-		sig := f.sign(t, index, attestationMessage, pqcrypto.AttestationLeafIndex(0))
-		signed = append(signed, leanpq.XmssSignedMessage{PublicKey: pubkey, Message: attestationMessage, Signature: sig})
+		sig := f.sign(t, index, attestationMessage)
+		signed = append(signed, leanpq.XmssSignedMessage{PublicKey: pubkey, Message: pq.SigningMessage(attestationMessage), Signature: sig})
 	}
 	require.NoError(t, leanpq.Setup(0))
 	proofAggregate, err := leanpq.AggregateSignatures(nil, signed, nil)
@@ -202,12 +194,11 @@ func TestAggregateAndProofServicePQ(t *testing.T) {
 	proof, err := proofAggregate.Bytes()
 	require.NoError(t, err)
 
-	aggregatorLeaf := pqcrypto.SlotLeafIndex(f.data.Slot, pqcrypto.LeafOffsetAggregateAndProof)
-	newAggregate := func(aggregatorIndex uint64, proof []byte, signer uint64, leafIndex uint64) *SignedAggregateAndProofForGossip {
+	newAggregate := func(aggregatorIndex uint64, proof []byte, signer uint64) *SignedAggregateAndProofForGossip {
 		message := &cltypes.AggregateAndProof{AggregatorIndex: aggregatorIndex, Aggregate: aggregate}
 		message.SetVersion(clparams.PQVersion)
 		require.NoError(t, message.Proof.SetBytes(proof))
-		sig := f.sign(t, signer, f.signingRoot(t, message, f.cfg.DomainAggregateAndProof), leafIndex)
+		sig := f.sign(t, signer, f.signingRoot(t, message, f.cfg.DomainAggregateAndProof))
 		signedAggregate := &cltypes.SignedAggregateAndProof{Message: message, XMSSSignature: sig[:]}
 		signedAggregate.SetVersion(clparams.PQVersion)
 		return &SignedAggregateAndProofForGossip{SignedAggregateAndProof: signedAggregate, ImmediateProcess: true}
@@ -226,7 +217,7 @@ func TestAggregateAndProofServicePQ(t *testing.T) {
 
 	t.Run("valid aggregate", func(t *testing.T) {
 		service, pqPool := newServiceWithPool(t)
-		msg := newAggregate(aggregator, proof, aggregator, aggregatorLeaf)
+		msg := newAggregate(aggregator, proof, aggregator)
 		require.NoError(t, service.ProcessMessage(t.Context(), nil, msg))
 		require.Equal(t, []pool.PQAggregate{{Attestation: aggregate, Proof: proof}}, pqPool.Aggregates())
 		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, msg), ErrIgnore)
@@ -236,34 +227,29 @@ func TestAggregateAndProofServicePQ(t *testing.T) {
 		added, err := pqPool.AddAggregate(pool.PQAggregate{Attestation: aggregate, Proof: []byte{1}})
 		require.NoError(t, err)
 		require.True(t, added)
-		err = service.ProcessMessage(t.Context(), nil, newAggregate(aggregator, proof, aggregator, aggregatorLeaf))
+		err = service.ProcessMessage(t.Context(), nil, newAggregate(aggregator, proof, aggregator))
 		require.ErrorIs(t, err, ErrIgnore)
 		require.ErrorIs(t, err, ErrAggregateCovered)
 	})
 	t.Run("aggregator outside the aggregation committee", func(t *testing.T) {
-		err := newService(t).ProcessMessage(t.Context(), nil, newAggregate(other, proof, other, aggregatorLeaf))
+		err := newService(t).ProcessMessage(t.Context(), nil, newAggregate(other, proof, other))
 		require.ErrorIs(t, err, errNotAggregator)
 	})
-	t.Run("aggregator signature at another leaf", func(t *testing.T) {
-		err := newService(t).ProcessMessage(t.Context(), nil, newAggregate(aggregator, proof, aggregator, aggregatorLeaf+1))
-		require.ErrorIs(t, err, pqcrypto.ErrInvalidSignature)
-		require.NotErrorIs(t, err, ErrIgnore)
-	})
 	t.Run("aggregator signature of another validator", func(t *testing.T) {
-		err := newService(t).ProcessMessage(t.Context(), nil, newAggregate(aggregator, proof, other, aggregatorLeaf))
-		require.ErrorIs(t, err, pqcrypto.ErrInvalidSignature)
+		err := newService(t).ProcessMessage(t.Context(), nil, newAggregate(aggregator, proof, other))
+		require.ErrorIs(t, err, pq.ErrInvalidSignature)
 	})
 	t.Run("invalid proof", func(t *testing.T) {
 		flipped := append([]byte(nil), proof...)
 		flipped[len(flipped)/2] ^= 1
-		err := newService(t).ProcessMessage(t.Context(), nil, newAggregate(aggregator, flipped, aggregator, aggregatorLeaf))
-		require.ErrorIs(t, err, pqcrypto.ErrInvalidProof)
+		err := newService(t).ProcessMessage(t.Context(), nil, newAggregate(aggregator, flipped, aggregator))
+		require.ErrorIs(t, err, pq.ErrInvalidProof)
 		require.NotErrorIs(t, err, ErrIgnore)
 	})
 	t.Run("telemetry of a valid aggregate", func(t *testing.T) {
 		service, pqPool := newServiceWithPool(t)
 		ctx, attempt, processed := receiveAggregate(t)
-		require.NoError(t, service.ProcessMessage(ctx, nil, newAggregate(aggregator, proof, aggregator, aggregatorLeaf)))
+		require.NoError(t, service.ProcessMessage(ctx, nil, newAggregate(aggregator, proof, aggregator)))
 		// A block proof that passes this aggregate on names its gossip message.
 		require.Equal(t, []pool.PQAggregate{{Attestation: aggregate, Proof: proof, Topic: "/eth2/e0770090/beacon_aggregate_and_proof/ssz_snappy", GossipID: "id"}}, pqPool.Aggregates())
 		attempt.End(telemetry.Accepted)
@@ -280,7 +266,7 @@ func TestAggregateAndProofServicePQ(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, added)
 		ctx, attempt, processed := receiveAggregate(t)
-		require.ErrorIs(t, service.ProcessMessage(ctx, nil, newAggregate(aggregator, proof, aggregator, aggregatorLeaf)), ErrIgnore)
+		require.ErrorIs(t, service.ProcessMessage(ctx, nil, newAggregate(aggregator, proof, aggregator)), ErrIgnore)
 		attempt.End(telemetry.Ignored)
 		record := processed()
 		require.Equal(t, "ignored", record["pq.outcome"].AsString())
@@ -289,7 +275,7 @@ func TestAggregateAndProofServicePQ(t *testing.T) {
 	})
 	t.Run("telemetry of an aggregate for an unknown block", func(t *testing.T) {
 		service := newService(t)
-		msg := newAggregate(aggregator, proof, aggregator, aggregatorLeaf)
+		msg := newAggregate(aggregator, proof, aggregator)
 		data := *f.data
 		data.BeaconBlockRoot = common.Hash{0xde, 0xad}
 		msg.SignedAggregateAndProof.Message.Aggregate = &solid.Attestation{Data: &data, CommitteeBits: committeeBits, AggregationBits: aggregate.AggregationBits}
@@ -314,8 +300,8 @@ func TestAggregateAndProofServicePQ(t *testing.T) {
 			return []uint64{other}, nil
 		}
 		service := newService(t)
-		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newAggregate(aggregator, proof, aggregator, aggregatorLeaf)), errNotAggregator)
-		require.NoError(t, service.ProcessMessage(t.Context(), nil, newAggregate(other, proof, other, aggregatorLeaf)))
+		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newAggregate(aggregator, proof, aggregator)), errNotAggregator)
+		require.NoError(t, service.ProcessMessage(t.Context(), nil, newAggregate(other, proof, other)))
 	})
 }
 
@@ -327,7 +313,7 @@ func TestPQAggregatorAggregatePassesGossip(t *testing.T) {
 	opPool := pool.NewOperationsPool(f.cfg)
 	attestationMessage := f.signingRoot(t, f.data, f.cfg.DomainBeaconAttester)
 	for _, index := range f.committee {
-		sig := f.sign(t, index, attestationMessage, pqcrypto.AttestationLeafIndex(0))
+		sig := f.sign(t, index, attestationMessage)
 		require.True(t, opPool.PQAttestations.AddSingle(&solid.SingleAttestation{AttesterIndex: index, Data: f.data, XMSSSignature: sig[:]}))
 	}
 	aggregator := f.committee[0]
@@ -342,7 +328,7 @@ func TestPQAggregatorAggregatePassesGossip(t *testing.T) {
 	message := &cltypes.AggregateAndProof{AggregatorIndex: aggregator, Aggregate: aggregate.Attestation}
 	message.SetVersion(clparams.PQVersion)
 	require.NoError(t, message.Proof.SetBytes(aggregate.Proof))
-	sig := f.sign(t, aggregator, f.signingRoot(t, message, f.cfg.DomainAggregateAndProof), pqcrypto.SlotLeafIndex(f.data.Slot, pqcrypto.LeafOffsetAggregateAndProof))
+	sig := f.sign(t, aggregator, f.signingRoot(t, message, f.cfg.DomainAggregateAndProof))
 	signed := &cltypes.SignedAggregateAndProof{Message: message, XMSSSignature: sig[:]}
 	signed.SetVersion(clparams.PQVersion)
 	service := NewAggregateAndProofService(ctx, f.syncedData, f.fc, f.clock, f.cfg, &clparams.NetworkConfig{}, opPool, false, NewBatchSignatureVerifier(ctx, nil), false)

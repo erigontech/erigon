@@ -17,6 +17,7 @@
 package eth2_test
 
 import (
+	"crypto/sha3"
 	"fmt"
 	"testing"
 
@@ -28,7 +29,6 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
 )
 
 const (
@@ -39,17 +39,17 @@ const (
 )
 
 var (
-	pqKeyA      = common.Hash{0xa1}
-	pqKeyB      = common.Hash{0xb2}
+	pqKeyA      = common.Bytes40{0xa1}
+	pqKeyB      = common.Bytes40{0xb2}
 	pqAddress   = common.Address{0xee}
-	pqVrfRoot   = common.Hash{0x77}
+	pqVrfRoot   = common.Bytes40{0x77}
 	legacyKey   = common.Bytes48{0x80, 0x01, 0x02}
-	legacyXMSS  = common.Hash(crypto.Keccak256(legacyKey[:], []byte{0x00}))
+	legacyXMSS  = common.Bytes40(sha3.SumSHAKE256(append(legacyKey[:], 0x00), 40))
 	farFutureEp = clparams.MainnetBeaconConfig.FarFutureEpoch
 )
 
-func paddedKey(key common.Hash) (out common.Bytes48) {
-	copy(out[16:], key[:])
+func paddedKey(key common.Bytes40) (out common.Bytes48) {
+	copy(out[8:], key[:])
 	return out
 }
 
@@ -67,7 +67,7 @@ func newPQRequestsState(t *testing.T) *state.CachingBeaconState {
 	return s
 }
 
-func addPQValidator(t *testing.T, s *state.CachingBeaconState, key common.Hash) uint64 {
+func addPQValidator(t *testing.T, s *state.CachingBeaconState, key common.Bytes40) uint64 {
 	t.Helper()
 	v := solid.NewValidatorPQ()
 	v.SetPublicKey(paddedKey(key))
@@ -79,7 +79,7 @@ func addPQValidator(t *testing.T, s *state.CachingBeaconState, key common.Hash) 
 	return uint64(s.ValidatorLength() - 1)
 }
 
-func addPQBuilder(s *state.CachingBeaconState, key common.Hash) {
+func addPQBuilder(s *state.CachingBeaconState, key common.Bytes40) {
 	builder := &cltypes.Builder{
 		Pubkey:            paddedKey(key),
 		ExecutionAddress:  pqAddress,
@@ -119,16 +119,16 @@ func TestProcessDepositRequestPQPreregistrationBinding(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		pubkey      common.Bytes48
-		preregKey   common.Hash
+		preregKey   common.Bytes40
 		preregWC    common.Hash
-		preregVrf   common.Hash
+		preregVrf   common.Bytes40
 		expiryEpoch uint64
 		wantDeposit bool
 		wantPrereg  bool
 	}{
 		{"matching binding is consumed", paddedKey(pqKeyA), pqKeyA, wc, pqVrfRoot, pqRequestsEpoch, true, false},
 		{"other withdrawal credentials are ignored", paddedKey(pqKeyA), pqKeyA, executionCredentials(0x02), pqVrfRoot, pqRequestsEpoch, false, true},
-		{"other vrf root is ignored", paddedKey(pqKeyA), pqKeyA, wc, common.Hash{0x78}, pqRequestsEpoch, false, true},
+		{"other vrf root is ignored", paddedKey(pqKeyA), pqKeyA, wc, common.Bytes40{0x78}, pqRequestsEpoch, false, true},
 		{"expired binding applies until the sweep removes it", paddedKey(pqKeyA), pqKeyA, executionCredentials(0x02), pqVrfRoot, pqRequestsEpoch - 1, false, true},
 		{"legacy key binds its derived key", legacyKey, legacyXMSS, wc, pqVrfRoot, pqRequestsEpoch, true, false},
 		{"other key is not bound", paddedKey(pqKeyB), pqKeyA, executionCredentials(0x02), pqVrfRoot, pqRequestsEpoch, true, true},

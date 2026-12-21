@@ -1,4 +1,20 @@
-package pqcrypto
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package pq
 
 import (
 	"fmt"
@@ -80,11 +96,8 @@ func ProveAggregatesObserved(statements []Statement, signatures [][][]byte, obse
 			return nil, fmt.Errorf("statement %d: %d pubkeys, %d signatures", i, len(s.Pubkeys), len(signatures[i]))
 		}
 		for j, sig := range signatures[i] {
-			if len(sig) != SignatureLength {
-				return nil, fmt.Errorf("statement %d, signature %d: length %d, want %d", i, j, len(sig), SignatureLength)
-			}
-			if leaf := signatureLeafIndex(sig); leaf != s.LeafIndex {
-				return nil, fmt.Errorf("statement %d, signature %d: signed at leaf %d, want %d", i, j, leaf, s.LeafIndex)
+			if len(sig) != XMSSSignatureSize {
+				return nil, fmt.Errorf("statement %d, signature %d: length %d, want %d", i, j, len(sig), XMSSSignatureSize)
 			}
 			signed = append(signed, leanpq.XmssSignedMessage{PublicKey: s.Pubkeys[j], Message: s.Message, Signature: leanpq.XmssSignature(sig)})
 		}
@@ -132,24 +145,24 @@ func mergeProofsObserved(proofs []Proof, maxChildren int, observer MergeObserver
 	var (
 		level []*leanpq.Aggregate
 		// The messages of the statements under each aggregate of level, kept only for the observer.
-		messages []map[[32]byte]struct{}
+		messages []map[[MessageSize]byte]struct{}
 	)
 	defer func() { closeAggregates(level) }()
 	for i, proof := range proofs {
-		claims := statementClaims(proof.Statements)
+		claims := Claims(proof.Statements)
 		if (len(claims) == 0) != (len(proof.Bytes) == 0) {
 			return nil, fmt.Errorf("proof %d: %d claims, %d bytes", i, len(claims), len(proof.Bytes))
 		}
 		if len(claims) == 0 {
 			continue
 		}
-		child, err := leanpq.AggregateFromBytes(proof.Bytes, claims, nil)
+		child, err := leanpq.AggregateFromBytes(proof.Bytes, leanClaims(claims), nil)
 		if err != nil {
 			return nil, fmt.Errorf("proof %d: %w: %w", i, ErrInvalidProof, err)
 		}
 		level = append(level, child)
 		if observer != nil {
-			own := make(map[[32]byte]struct{})
+			own := make(map[[MessageSize]byte]struct{})
 			for _, s := range proof.Statements {
 				own[s.Message] = struct{}{}
 			}
@@ -163,13 +176,13 @@ func mergeProofsObserved(proofs []Proof, maxChildren int, observer MergeObserver
 	for len(level) > 1 {
 		var (
 			next         []*leanpq.Aggregate
-			nextMessages []map[[32]byte]struct{}
+			nextMessages []map[[MessageSize]byte]struct{}
 		)
 		for start := 0; start < len(level); start += maxChildren {
 			chunk := level[start:min(start+maxChildren, len(level))]
-			var union map[[32]byte]struct{}
+			var union map[[MessageSize]byte]struct{}
 			if observer != nil {
-				union = make(map[[32]byte]struct{})
+				union = make(map[[MessageSize]byte]struct{})
 				for _, own := range messages[start : start+len(chunk)] {
 					maps.Copy(union, own)
 				}

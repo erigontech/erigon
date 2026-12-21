@@ -704,7 +704,7 @@ func appendValidatorJSON(dst []byte, e validatorEntry, status validatorStatus, c
 	dst = append(dst, `","validator":{"pubkey":"0x`...)
 	pubkey := v.PublicKeyBytes()
 	dst = hex.AppendEncode(dst, pubkey)
-	if len(pubkey) == length.Hash {
+	if len(pubkey) == length.Bytes40 {
 		dst = append(dst, `","vrf_root":"0x`...)
 		vrfRoot := v.VrfRoot()
 		dst = hex.AppendEncode(dst, vrfRoot[:])

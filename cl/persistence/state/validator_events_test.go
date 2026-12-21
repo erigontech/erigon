@@ -26,8 +26,8 @@ import (
 
 func TestStateEventsPQValidator(t *testing.T) {
 	validator := solid.NewValidatorPQ()
-	validator.SetPublicKey([48]byte{16: 1, 47: 2})
-	validator.SetVrfRoot(common.Hash{3})
+	validator.SetPublicKey([48]byte{8: 1, 47: 2})
+	validator.SetVrfRoot(common.Bytes40{3})
 	validator.SetExitEpoch(7)
 	events := NewStateEvents()
 	events.AddValidator(4, validator.View())

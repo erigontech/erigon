@@ -24,12 +24,12 @@ import (
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 )
 
 // ErrInvalidBlockSignature reports a bad proposer signature. The block root does not cover the
@@ -100,8 +100,7 @@ func VerifyBlockSignature(s abstract.BeaconState, block *cltypes.SignedBeaconBlo
 		return false, err
 	}
 	if block.Version() >= clparams.PQVersion {
-		leafIndex := pqcrypto.SlotLeafIndex(block.Block.Slot, pqcrypto.LeafOffsetBeaconProposer)
-		return pqcrypto.VerifyXMSS(proposer.XMSSPublicKey(), leafIndex, sigRoot, block.XMSSSignature) == nil, nil
+		return pq.XMSSVerify(proposer.XMSSPublicKey(), pq.SigningMessage(sigRoot), block.XMSSSignature) == nil, nil
 	}
 	pk := proposer.PublicKey()
 	return bls.Verify(block.Signature[:], sigRoot[:], pk[:])

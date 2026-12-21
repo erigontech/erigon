@@ -61,15 +61,15 @@ func pqSignedHeaderSSZ(bodyByte byte) []byte {
 
 func TestSignedBeaconBlockHeaderPQSSZ(t *testing.T) {
 	checkPQSSZ(t, &SignedBeaconBlockHeader{}, pqSignedHeaderSSZ(0xD0),
-		"89a8719ccd15856c7ea9d998c532a238732358dfb697844e8e73c8ac42827308",
-		"0x94190842a47e39e9dd2b49e24e74069b58df033d77588208453a03ab25124d72")
+		"58a6a6d8080c41975a1df70b559aed4640cf0d6582862f5df4e5d53f6adbae86",
+		"0x2fb195b4ede4aacd638c7ef740507a548a43b93773141a16d201bc89eb7e06a5")
 }
 
 func TestProposerSlashingPQSSZ(t *testing.T) {
 	enc := append(pqSignedHeaderSSZ(0xD0), pqSignedHeaderSSZ(0xE0)...)
 	checkPQSSZ(t, &ProposerSlashing{}, enc,
-		"5597566a30dc69f6cec4f285628e9db44af6b15730599469f477f0c319d46cc9",
-		"0x12dd7494f37e78a7b9a97e2b978b6d67f0e3ebab808408103b58d6e8dfca5d84")
+		"d19aeaf02e8b759dd251d69f3bb21a9941bcecc17af98324aa3553cdac5314fe",
+		"0xb01bf8e191d4da4d85ce9035d6df79e2777325ef553e9b552aedf0ce672010d6")
 	require.Equal(t, len(enc), proposerSlashingSize(clparams.PQVersion))
 }
 
@@ -77,10 +77,10 @@ func TestExecutionRequestsPQSSZ(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	requests := NewExecutionRequestsWithVersion(cfg, clparams.PQVersion)
 	requests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{})
-	requests.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{PubKey: common.Hash{1}, VrfRoot: common.Hash{2}})
-	requests.BuilderPreregistrations.Append(&solid.BuilderPreregistrationRequest{PubKey: common.Hash{3}})
-	requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{PubKey: common.Hash{4}})
-	requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{PubKey: common.Hash{5}})
+	requests.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{PubKey: common.Bytes40{1}, VrfRoot: common.Bytes40{2}})
+	requests.BuilderPreregistrations.Append(&solid.BuilderPreregistrationRequest{PubKey: common.Bytes40{3}})
+	requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{PubKey: common.Bytes40{4}})
+	requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{PubKey: common.Bytes40{5}})
 	enc, err := requests.EncodeSSZ(nil)
 	require.NoError(t, err)
 	require.Equal(t, uint32(10*4), binary.LittleEndian.Uint32(enc), "all ten lists are active at PQ")

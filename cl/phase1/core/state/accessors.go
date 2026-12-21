@@ -22,9 +22,9 @@ import (
 	"fmt"
 	"runtime"
 
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 	"github.com/erigontech/erigon/cl/utils/bls"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -173,7 +173,7 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 	}
 
 	if b.Version() >= clparams.PQVersion {
-		statement := pqcrypto.Statement{LeafIndex: pqcrypto.AttestationLeafIndex(att.Data.Target.Epoch), Message: signingRoot}
+		statement := pq.Statement{Message: pq.SigningMessage(signingRoot)}
 		if err := solid.RangeErr[uint64](inds, func(_ int, v uint64, _ int) error {
 			val, err := b.ValidatorForValidatorIndex(int(v))
 			if err != nil {
@@ -188,7 +188,7 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 		if att.Proof != nil {
 			proof = att.Proof.Bytes()
 		}
-		if err := pqcrypto.VerifyAggregates([]pqcrypto.Statement{statement}, proof); err != nil {
+		if err := pq.AggregateVerify(pq.Claims([]pq.Statement{statement}), proof); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -219,7 +219,7 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 
 // GetAttestationStatements is the spec get_attestation_statements: one statement per committee of the
 // attestation, over the XMSS keys of its attesters in committee order.
-func GetAttestationStatements(s abstract.BeaconState, attestation *solid.Attestation) ([]pqcrypto.Statement, error) {
+func GetAttestationStatements(s abstract.BeaconState, attestation *solid.Attestation) ([]pq.Statement, error) {
 	data := attestation.Data
 	domain, err := s.GetDomain(s.BeaconConfig().DomainBeaconAttester, data.Target.Epoch)
 	if err != nil {
@@ -230,14 +230,14 @@ func GetAttestationStatements(s abstract.BeaconState, attestation *solid.Attesta
 		return nil, fmt.Errorf("unable to get signing root: %w", err)
 	}
 	committeeIndices := attestation.CommitteeBits.GetOnIndices()
-	statements := make([]pqcrypto.Statement, 0, len(committeeIndices))
+	statements := make([]pq.Statement, 0, len(committeeIndices))
 	committeeOffset := 0
 	for _, committeeIndex := range committeeIndices {
 		committee, err := s.GetBeaconCommitee(data.Slot, uint64(committeeIndex))
 		if err != nil {
 			return nil, err
 		}
-		statement := pqcrypto.Statement{LeafIndex: pqcrypto.AttestationLeafIndex(data.Target.Epoch), Message: message}
+		statement := pq.Statement{Message: pq.SigningMessage(message)}
 		for i, validatorIndex := range committee {
 			if !attestation.AggregationBits.GetBitAt(committeeOffset + i) {
 				continue

@@ -34,7 +34,7 @@ import (
 const (
 	validatorTailSize = 32 + 8 + 1 + 8 + 8 + 8 + 8
 	ValidatorSize     = 48 + validatorTailSize
-	ValidatorSizePQ   = 32 + 32 + validatorTailSize
+	ValidatorSizePQ   = length.Bytes40 + length.Bytes40 + validatorTailSize
 )
 
 // The Validator type represents an Ethereum 2.0 validator.
@@ -66,18 +66,18 @@ func (v ValidatorView) PublicKey() [48]byte {
 	return Validator(v.b).PublicKey()
 }
 
-// PublicKeyBytes returns the public key field as stored: 48 bytes before PQ, 32 from PQ.
+// PublicKeyBytes returns the public key field as stored: 48 bytes before PQ, 40 from PQ.
 // It aliases the registry: callers must not write to it, and it is valid only until the state is next written.
 func (v ValidatorView) PublicKeyBytes() []byte {
 	n := pubkeySize(len(v.b))
 	return v.b[:n:n]
 }
 
-func (v ValidatorView) XMSSPublicKey() [32]byte {
+func (v ValidatorView) XMSSPublicKey() common.Bytes40 {
 	return Validator(v.b).XMSSPublicKey()
 }
 
-func (v ValidatorView) VrfRoot() common.Hash {
+func (v ValidatorView) VrfRoot() common.Bytes40 {
 	return Validator(v.b).VrfRoot()
 }
 
@@ -179,21 +179,36 @@ func (v Validator) hashLeaves() int {
 // CopyHashBufferTo writes the hashLeaves() field chunks of v to o.
 func (v Validator) CopyHashBufferTo(o []byte) error {
 	clear(o[:v.hashLeaves()*32])
+	c := 1
 	if len(v) == ValidatorSizePQ {
-		copy(o[:64], v[:64])
-	} else {
-		copy(o[:64], v[:48])
-		if err := merkle_tree.InPlaceRoot(o[:64]); err != nil {
+		if err := bytesVectorRoot(o[:32], v[:length.Bytes40]); err != nil {
 			return err
 		}
+		if err := bytesVectorRoot(o[32:64], v[length.Bytes40:2*length.Bytes40]); err != nil {
+			return err
+		}
+		c = 2
+	} else if err := bytesVectorRoot(o[:32], v[:length.Bytes48]); err != nil {
+		return err
 	}
-	t, c := v.tail(), (len(v)-validatorTailSize)/32*32
-	copy(o[c:c+32], v[t:t+32])
-	copy(o[c+32:c+40], v[t+32:t+40])
-	o[c+64] = v[t+40]
+	t, o := v.tail(), o[c*32:]
+	copy(o[:32], v[t:t+32])
+	copy(o[32:40], v[t+32:t+40])
+	o[64] = v[t+40]
 	for i := range 4 {
-		copy(o[c+96+i*32:c+104+i*32], v[t+41+i*8:t+49+i*8])
+		copy(o[96+i*32:104+i*32], v[t+41+i*8:t+49+i*8])
 	}
+	return nil
+}
+
+// bytesVectorRoot writes the SSZ root of b, a byte vector of 33 to 64 bytes, to out.
+func bytesVectorRoot(out, b []byte) error {
+	var chunks [64]byte
+	copy(chunks[:], b)
+	if err := merkle_tree.InPlaceRoot(chunks[:]); err != nil {
+		return err
+	}
+	copy(out, chunks[:32])
 	return nil
 }
 
@@ -229,7 +244,7 @@ func pubkeySize(recordSize int) int {
 
 func vrfRootSize(recordSize int) int {
 	if recordSize == ValidatorSizePQ {
-		return 32
+		return length.Bytes40
 	}
 	return 0
 }
@@ -239,7 +254,7 @@ func (v Validator) tail() int {
 	return len(v) - validatorTailSize
 }
 
-// PublicKey returns the 48-byte public key. From PQ it is the XMSS key after 16 zero bytes, the form that
+// PublicKey returns the 48-byte public key. From PQ it is the XMSS key after 8 zero bytes, the form that
 // execution requests use.
 func (v Validator) PublicKey() (o [48]byte) {
 	n := pubkeySize(len(v))
@@ -247,13 +262,13 @@ func (v Validator) PublicKey() (o [48]byte) {
 	return
 }
 
-func (v Validator) XMSSPublicKey() (o [32]byte) {
-	copy(o[:], v[:32])
+func (v Validator) XMSSPublicKey() (o common.Bytes40) {
+	copy(o[:], v[:length.Bytes40])
 	return
 }
 
-func (v Validator) VrfRoot() (o common.Hash) {
-	copy(o[:], v[32:32+vrfRootSize(len(v))])
+func (v Validator) VrfRoot() (o common.Bytes40) {
+	copy(o[:], v[length.Bytes40:length.Bytes40+vrfRootSize(len(v))])
 	return
 }
 
@@ -298,8 +313,8 @@ func (v Validator) SetPublicKey(o [48]byte) {
 	copy(v[:n], o[48-n:])
 }
 
-func (v Validator) SetVrfRoot(o common.Hash) {
-	copy(v[32:32+vrfRootSize(len(v))], o[:])
+func (v Validator) SetVrfRoot(o common.Bytes40) {
+	copy(v[length.Bytes40:length.Bytes40+vrfRootSize(len(v))], o[:])
 }
 
 func (v Validator) SetWithdrawalCredentials(o common.Hash) {
@@ -349,21 +364,21 @@ func (v Validator) IsSlashable(epoch uint64) bool {
 }
 
 func (v Validator) MarshalJSON() ([]byte, error) {
-	var vrfRoot *common.Hash
+	var vrfRoot *common.Bytes40
 	if vrfRootSize(len(v)) > 0 {
 		root := v.VrfRoot()
 		vrfRoot = &root
 	}
 	return json.Marshal(struct {
-		PublicKey                  hexutil.Bytes `json:"pubkey"`
-		VrfRoot                    *common.Hash  `json:"vrf_root,omitempty"`
-		WithdrawalCredentials      common.Hash   `json:"withdrawal_credentials"`
-		EffectiveBalance           uint64        `json:"effective_balance,string"`
-		Slashed                    bool          `json:"slashed"`
-		ActivationEligibilityEpoch uint64        `json:"activation_eligibility_epoch,string"`
-		ActivationEpoch            uint64        `json:"activation_epoch,string"`
-		ExitEpoch                  uint64        `json:"exit_epoch,string"`
-		WithdrawableEpoch          uint64        `json:"withdrawable_epoch,string"`
+		PublicKey                  hexutil.Bytes   `json:"pubkey"`
+		VrfRoot                    *common.Bytes40 `json:"vrf_root,omitempty"`
+		WithdrawalCredentials      common.Hash     `json:"withdrawal_credentials"`
+		EffectiveBalance           uint64          `json:"effective_balance,string"`
+		Slashed                    bool            `json:"slashed"`
+		ActivationEligibilityEpoch uint64          `json:"activation_eligibility_epoch,string"`
+		ActivationEpoch            uint64          `json:"activation_epoch,string"`
+		ExitEpoch                  uint64          `json:"exit_epoch,string"`
+		WithdrawableEpoch          uint64          `json:"withdrawable_epoch,string"`
 	}{
 		PublicKey:                  hexutil.Bytes(v[:pubkeySize(len(v))]),
 		VrfRoot:                    vrfRoot,

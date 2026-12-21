@@ -23,11 +23,12 @@ import (
 	"fmt"
 
 	"github.com/erigontech/erigon/cl/abstract"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -288,7 +289,7 @@ func verifyPQSignatures(s abstract.BeaconState, body cltypes.GenericBeaconBody) 
 		if err != nil {
 			return err
 		}
-		if err := pqcrypto.VerifyBuilderBid([pqcrypto.PubkeyLength]byte(pubkey[16:]), [32]byte(signingRoot), signedBid.XMSSSignature); err != nil {
+		if err := pq.XMSSVerify(state.RequestXMSSPubkey(common.Bytes48(pubkey)), pq.SigningMessage([32]byte(signingRoot)), signedBid.XMSSSignature); err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidExecutionPayloadBid, err)
 		}
 	}
@@ -306,8 +307,7 @@ func verifyPQSignatures(s abstract.BeaconState, body cltypes.GenericBeaconBody) 
 			if err != nil {
 				return fmt.Errorf("unable to compute signing root: %w", err)
 			}
-			leafIndex := pqcrypto.SlotLeafIndex(signedHeader.Header.Slot, pqcrypto.LeafOffsetBeaconProposer)
-			if err := pqcrypto.VerifyXMSS(proposer.XMSSPublicKey(), leafIndex, signingRoot, signedHeader.XMSSSignature); err != nil {
+			if err := pq.XMSSVerify(proposer.XMSSPublicKey(), pq.SigningMessage(signingRoot), signedHeader.XMSSSignature); err != nil {
 				return fmt.Errorf("proposer slashing: %w", err)
 			}
 		}
@@ -317,7 +317,7 @@ func verifyPQSignatures(s abstract.BeaconState, body cltypes.GenericBeaconBody) 
 
 // processStark is the PQ process_stark: the block proof covers the signatures of all its attestations.
 func processStark(s abstract.BeaconState, blockBody cltypes.GenericBeaconBody) error {
-	var statements []pqcrypto.Statement
+	var statements []pq.Statement
 	if err := solid.RangeErr[*solid.Attestation](blockBody.GetAttestations(), func(_ int, attestation *solid.Attestation, _ int) error {
 		attestationStatements, err := state.GetAttestationStatements(s, attestation)
 		statements = append(statements, attestationStatements...)
@@ -325,7 +325,7 @@ func processStark(s abstract.BeaconState, blockBody cltypes.GenericBeaconBody) e
 	}); err != nil {
 		return fmt.Errorf("processStark: %w", err)
 	}
-	if err := pqcrypto.VerifyAggregates(statements, blockBody.GetAttestationProof()); err != nil {
+	if err := pq.AggregateVerify(pq.Claims(statements), blockBody.GetAttestationProof()); err != nil {
 		return fmt.Errorf("processStark: %w", err)
 	}
 	return nil

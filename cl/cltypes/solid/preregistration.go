@@ -25,15 +25,15 @@ import (
 )
 
 const (
-	SizeValidatorPreregistrationRequest = 3 * length.Hash
-	SizeBuilderPreregistrationRequest   = 2 * length.Hash
-	SizeVoluntaryExitRequest            = length.Hash
+	SizeValidatorPreregistrationRequest = 2*length.Bytes40 + length.Hash
+	SizeBuilderPreregistrationRequest   = length.Bytes40 + length.Hash
+	SizeVoluntaryExitRequest            = length.Bytes40
 )
 
 type ValidatorPreregistrationRequest struct {
-	PubKey                common.Hash `json:"pubkey"`
-	WithdrawalCredentials common.Hash `json:"withdrawal_credentials"`
-	VrfRoot               common.Hash `json:"vrf_root"`
+	PubKey                common.Bytes40 `json:"pubkey"`
+	WithdrawalCredentials common.Hash    `json:"withdrawal_credentials"`
+	VrfRoot               common.Bytes40 `json:"vrf_root"`
 }
 
 func (r *ValidatorPreregistrationRequest) EncodingSizeSSZ() int {
@@ -59,8 +59,8 @@ func (r *ValidatorPreregistrationRequest) Clone() clonable.Clonable {
 func (r *ValidatorPreregistrationRequest) Static() bool { return true }
 
 type BuilderPreregistrationRequest struct {
-	PubKey                common.Hash `json:"pubkey"`
-	WithdrawalCredentials common.Hash `json:"withdrawal_credentials"`
+	PubKey                common.Bytes40 `json:"pubkey"`
+	WithdrawalCredentials common.Hash    `json:"withdrawal_credentials"`
 }
 
 func (r *BuilderPreregistrationRequest) EncodingSizeSSZ() int {
@@ -86,13 +86,15 @@ func (r *BuilderPreregistrationRequest) Clone() clonable.Clonable {
 func (r *BuilderPreregistrationRequest) Static() bool { return true }
 
 type ValidatorPreregistration struct {
-	PubKey                common.Hash `json:"pubkey"`
-	WithdrawalCredentials common.Hash `json:"withdrawal_credentials"`
-	VrfRoot               common.Hash `json:"vrf_root"`
-	ExpiryEpoch           uint64      `json:"expiry_epoch,string"`
+	PubKey                common.Bytes40 `json:"pubkey"`
+	WithdrawalCredentials common.Hash    `json:"withdrawal_credentials"`
+	VrfRoot               common.Bytes40 `json:"vrf_root"`
+	ExpiryEpoch           uint64         `json:"expiry_epoch,string"`
 }
 
-func (p *ValidatorPreregistration) EncodingSizeSSZ() int { return 3*length.Hash + 8 }
+func (p *ValidatorPreregistration) EncodingSizeSSZ() int {
+	return SizeValidatorPreregistrationRequest + 8
+}
 
 func (p *ValidatorPreregistration) EncodeSSZ(buf []byte) ([]byte, error) {
 	return ssz2.MarshalSSZ(buf, p.PubKey[:], p.WithdrawalCredentials[:], p.VrfRoot[:], &p.ExpiryEpoch)
@@ -113,12 +115,12 @@ func (p *ValidatorPreregistration) Clone() clonable.Clonable {
 func (p *ValidatorPreregistration) Static() bool { return true }
 
 type BuilderPreregistration struct {
-	PubKey                common.Hash `json:"pubkey"`
-	WithdrawalCredentials common.Hash `json:"withdrawal_credentials"`
-	ExpiryEpoch           uint64      `json:"expiry_epoch,string"`
+	PubKey                common.Bytes40 `json:"pubkey"`
+	WithdrawalCredentials common.Hash    `json:"withdrawal_credentials"`
+	ExpiryEpoch           uint64         `json:"expiry_epoch,string"`
 }
 
-func (p *BuilderPreregistration) EncodingSizeSSZ() int { return 2*length.Hash + 8 }
+func (p *BuilderPreregistration) EncodingSizeSSZ() int { return SizeBuilderPreregistrationRequest + 8 }
 
 func (p *BuilderPreregistration) EncodeSSZ(buf []byte) ([]byte, error) {
 	return ssz2.MarshalSSZ(buf, p.PubKey[:], p.WithdrawalCredentials[:], &p.ExpiryEpoch)
@@ -139,7 +141,7 @@ func (p *BuilderPreregistration) Clone() clonable.Clonable {
 func (p *BuilderPreregistration) Static() bool { return true }
 
 type VoluntaryExitRequest struct {
-	PubKey common.Hash `json:"pubkey"`
+	PubKey common.Bytes40 `json:"pubkey"`
 }
 
 func (r *VoluntaryExitRequest) EncodingSizeSSZ() int { return SizeVoluntaryExitRequest }
@@ -153,7 +155,7 @@ func (r *VoluntaryExitRequest) DecodeSSZ(buf []byte, version int) error {
 }
 
 func (r *VoluntaryExitRequest) HashSSZ() ([32]byte, error) {
-	return r.PubKey, nil
+	return merkle_tree.HashTreeRoot(r.PubKey[:])
 }
 
 func (r *VoluntaryExitRequest) Clone() clonable.Clonable {

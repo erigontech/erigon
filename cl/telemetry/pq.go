@@ -456,7 +456,7 @@ const (
 	pqOriginDispatch = "Not exposed: gossipsub pushes the message to its peer queues on its own event loop, before or after Topic.Publish returns, and that push is not tied back to the publish call. An accepted publication, and one that expired after the publish call started, has not_exposed; any other result has not_reached"
 	pqValidation     = "cl/phase1/network/services aggregateAndProofService.ProcessMessage, right before the beacon committee lookup, after SSZ decoding and the cheap gates (fork digest, committee bits, the seen aggregator and superset checks, the epoch range, the target epoch, the block lookup). Validation runs inline in the gossipsub validator callback with no application queue, so submitted and admission are not_applicable. The one queue is the block arrival queue for an aggregate whose block is unknown: that attempt carries submitted at the handoff and admission at the answer; accepted ends the attempt as deferred with reason missing_state, a full queue is a rejected admission. The replay after the block arrives is a new attempt on the same receipt"
 	pqBackendScope   = "One synchronous cgo call of leanpq.AggregateSignatures in leanvm.org/go, with the native conversion and internal waiting it does. Signature and claim conversion in Go and the process-wide prover lock are before started. A merge of more than 16 proofs makes several calls. No prover queue counters are exposed"
-	pqVerifyScope    = "caller: elapsed in pqcrypto.VerifyAggregates inside verifyPQAggregate, which decodes the aggregate proof and verifies it with leanVM. The aggregation committee lookup, the aggregator XMSS signature check and the statement building run before it and are not included; an attempt that ends in them has no value. Not CPU time"
+	pqVerifyScope    = "caller: elapsed in pq.AggregateVerify inside verifyPQAggregate, which decodes the aggregate proof and verifies it with leanVM. The aggregation committee lookup, the aggregator XMSS signature check and the statement building run before it and are not included; an attempt that ends in them has no value. Not CPU time"
 )
 
 func (p *PQ) emitContext(c PQContext) {
@@ -494,13 +494,13 @@ func (p *PQ) emitContext(c PQContext) {
 			attribute.String("validation_start", pqValidation),
 			attribute.String("validation_finish", "The return of aggregateAndProofService.ProcessMessage to the gossipsub validator callback, or to the block arrival queue for a replay"),
 			attribute.String("usable", "pool.PQAttestationPool.AddAggregate return with a new entry, inside ProcessMessage after the proof verification"),
-			attribute.String("backend_start", "cl/utils/pqcrypto aggregate, after the process-wide prover lock and immediately before leanpq.AggregateSignatures, for ProveAggregates and each call of MergeProofs"),
-			attribute.String("backend_finish", "cl/utils/pqcrypto aggregate, when leanpq.AggregateSignatures returns"),
+			attribute.String("backend_start", "cl/crypto/pq aggregate, after the process-wide prover lock and immediately before leanpq.AggregateSignatures, for ProveAggregates and each call of MergeProofs"),
+			attribute.String("backend_finish", "cl/crypto/pq aggregate, when leanpq.AggregateSignatures returns"),
 			attribute.String("backend_scope", pqBackendScope),
 			attribute.String("caller_scope", "Not exposed: proving is synchronous on the calling goroutine and has no async adapter"),
 			attribute.String("proof_verify_scope", pqVerifyScope),
 			attribute.String("validation_batching", "individual"),
-			attribute.String("validation_batch", "Not applicable: every PQ aggregate is verified by its own pqcrypto.VerifyAggregates call"),
+			attribute.String("validation_batch", "Not applicable: every PQ aggregate is verified by its own pq.AggregateVerify call"),
 		),
 	}
 	var unavailable []string

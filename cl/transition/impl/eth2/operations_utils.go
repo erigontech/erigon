@@ -6,10 +6,10 @@ import (
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/utils/bls"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 )
 
 // verifyExecutionPayloadEnvelopeSignature verifies the signature of a signed execution payload envelope.
@@ -45,9 +45,7 @@ func verifyExecutionPayloadEnvelopeSignature(s abstract.BeaconState, signedEnvel
 		return false, fmt.Errorf("verifyExecutionPayloadEnvelopeSignature: failed to compute signing root: %w", err)
 	}
 	if s.Version() >= clparams.PQVersion {
-		// [Modified in PQ] state keys are 16 zero bytes followed by the XMSS key
-		leafIndex := pqcrypto.SlotLeafIndex(s.LatestBlockHeader().Slot, pqcrypto.LeafOffsetExecutionPayloadEnvelope)
-		return pqcrypto.VerifyXMSS([pqcrypto.PubkeyLength]byte(pk[16:]), leafIndex, signingRoot, signedEnvelope.XMSSSignature) == nil, nil
+		return pq.XMSSVerify(state.RequestXMSSPubkey(pk), pq.SigningMessage(signingRoot), signedEnvelope.XMSSSignature) == nil, nil
 	}
 	return bls.Verify(signedEnvelope.Signature[:], signingRoot[:], pk[:])
 }

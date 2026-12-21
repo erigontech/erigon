@@ -61,7 +61,7 @@ func (se *StateEvents) AddValidator(validatorIndex uint64, validator solid.Valid
 	se.mu.Lock()
 	defer se.mu.Unlock()
 	event := addValidator
-	if len(validator.PublicKeyBytes()) == length.Hash {
+	if len(validator.PublicKeyBytes()) == length.Bytes40 {
 		event = addValidatorPQ
 	}
 	se.buf = append(se.buf, byte(event))

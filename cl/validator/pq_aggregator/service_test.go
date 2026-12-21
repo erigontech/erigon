@@ -30,12 +30,12 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -129,13 +129,13 @@ func newFixture(t *testing.T) *fixture {
 	require.Len(t, committee, 2)
 	f := &fixture{cfg: &cfg, headState: s, keys: make(map[uint64]*leanpq.XmssSecretKey)}
 	for i, index := range committee {
-		key, err := leanpq.XmssSecretKeyFromSeed([32]byte{byte(i + 1)})
+		key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{byte(i + 1)}, 0, 0)
 		require.NoError(t, err)
 		t.Cleanup(key.Close)
 		pubkey, err := key.PublicKey()
 		require.NoError(t, err)
 		var padded common.Bytes48
-		copy(padded[16:], pubkey[:])
+		copy(padded[8:], pubkey[:])
 		v := newValidator()
 		v.SetPublicKey(padded)
 		s.SetValidatorAtIndex(int(index), v)
@@ -186,7 +186,7 @@ func (f *fixture) addSingle(t *testing.T, attester uint64) {
 	require.NoError(t, err)
 	message, err := fork.ComputeSigningRoot(f.data, domain)
 	require.NoError(t, err)
-	sig, err := f.keys[attester].Sign(message, uint32(pqcrypto.AttestationLeafIndex(0)))
+	sig, err := f.keys[attester].Sign(pq.SigningMessage(message), 0)
 	require.NoError(t, err)
 	require.True(t, f.pool.AddSingle(&solid.SingleAttestation{AttesterIndex: attester, Data: f.data, XMSSSignature: sig[:]}))
 }
@@ -198,7 +198,7 @@ func (f *fixture) requireValidAggregate(t *testing.T, aggregate *pool.PQAggregat
 	require.Equal(t, []int{0}, aggregate.Attestation.CommitteeBits.GetOnIndices())
 	statements, err := state.GetAttestationStatements(f.headState, aggregate.Attestation)
 	require.NoError(t, err)
-	require.NoError(t, pqcrypto.VerifyAggregates(statements, aggregate.Proof))
+	require.NoError(t, pq.AggregateVerify(pq.Claims(statements), aggregate.Proof))
 }
 
 func TestAggregatorsProveAtTheCutoffOfTheirPosition(t *testing.T) {

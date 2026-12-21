@@ -30,13 +30,13 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -73,7 +73,7 @@ type BlockProofs struct {
 type slotProof struct {
 	slot         uint64
 	attestations []*solid.Attestation
-	statements   []pqcrypto.Statement
+	statements   []pq.Statement
 	proof        []byte
 	validators   uint64
 	// Where the proof comes from: the merge operation that made it, or the one gossip aggregate it is.
@@ -105,8 +105,8 @@ func (b *BlockProofs) SetTelemetry(pq *telemetry.PQ) {
 	b.telemetry = pq
 }
 
-// mergeObserver is the observer of plan, nil for a nil plan, which tells pqcrypto that nobody observes the merge.
-func mergeObserver(plan *telemetry.MergePlan) pqcrypto.MergeObserver {
+// mergeObserver is the observer of plan, nil for a nil plan, which tells pq that nobody observes the merge.
+func mergeObserver(plan *telemetry.MergePlan) pq.MergeObserver {
 	if plan == nil {
 		return nil
 	}
@@ -238,7 +238,7 @@ func justifiedCheckpoint(s *state.CachingBeaconState, targetEpoch uint64) solid.
 func (b *BlockProofs) build(voteSlot uint64) error {
 	var (
 		built    *slotProof
-		children []pqcrypto.Proof
+		children []pq.Proof
 		sources  []pool.PQAggregate
 		previous string
 	)
@@ -270,7 +270,7 @@ func (b *BlockProofs) build(voteSlot uint64) error {
 				return fmt.Errorf("%d statements for %d committees", len(statements), len(v.aggregates))
 			}
 			for i, aggregate := range v.aggregates {
-				children = append(children, pqcrypto.Proof{Statements: statements[i : i+1], Bytes: aggregate.Proof})
+				children = append(children, pq.Proof{Statements: statements[i : i+1], Bytes: aggregate.Proof})
 				sources = append(sources, aggregate)
 			}
 			built.attestations = append(built.attestations, att)
@@ -282,7 +282,7 @@ func (b *BlockProofs) build(voteSlot uint64) error {
 	}
 	plan := b.telemetry.AdmitMerge(telemetry.Merge{VoteSlots: []uint64{voteSlot}, Previous: previous})
 	start := b.now()
-	proof, err := pqcrypto.MergeProofs(children, mergeObserver(plan))
+	proof, err := pq.MergeProofs(children, mergeObserver(plan))
 	if err == nil && uint64(len(proof)) > b.cfg.MaxStarkProofSize {
 		err = fmt.Errorf("slot proof of %d bytes, limit %d", len(proof), b.cfg.MaxStarkProofSize)
 	}
@@ -307,7 +307,7 @@ func (b *BlockProofs) build(voteSlot uint64) error {
 // reward is the proposer reward of the new participation flags of the slot proof, counted in flag weights. A slot proof
 // whose attestations or statements do not fit s is an error.
 func reward(s *state.CachingBeaconState, p *slotProof) (uint64, error) {
-	var statements []pqcrypto.Statement
+	var statements []pq.Statement
 	weights := s.BeaconConfig().ParticipationWeights()
 	total := uint64(0)
 	for _, att := range p.attestations {
@@ -432,13 +432,13 @@ func (b *BlockProofs) Pack(s *state.CachingBeaconState, parentRoot common.Hash, 
 	slices.SortFunc(fitting, func(x, y scored) int { return cmp.Compare(x.proof.slot, y.proof.slot) })
 	var (
 		attestations []*solid.Attestation
-		children     []pqcrypto.Proof
+		children     []pq.Proof
 		voteSlots    []uint64
 		claims       uint64
 	)
 	for _, pick := range fitting {
 		attestations = append(attestations, pick.proof.attestations...)
-		children = append(children, pqcrypto.Proof{Statements: pick.proof.statements, Bytes: pick.proof.proof})
+		children = append(children, pq.Proof{Statements: pick.proof.statements, Bytes: pick.proof.proof})
 		voteSlots = append(voteSlots, pick.proof.slot)
 		claims += pick.proof.validators
 	}
@@ -449,7 +449,7 @@ func (b *BlockProofs) Pack(s *state.CachingBeaconState, parentRoot common.Hash, 
 	plan := b.telemetry.AdmitMerge(telemetry.Merge{Duty: duty, VoteSlots: voteSlots})
 	done := make(chan joined, 1)
 	go func() {
-		proof, err := pqcrypto.MergeProofs(children, mergeObserver(plan))
+		proof, err := pq.MergeProofs(children, mergeObserver(plan))
 		if err == nil && uint64(len(proof)) > b.cfg.MaxStarkProofSize {
 			err = fmt.Errorf("joined proof of %d bytes, limit %d", len(proof), b.cfg.MaxStarkProofSize)
 		}

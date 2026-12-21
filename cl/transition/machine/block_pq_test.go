@@ -28,9 +28,9 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	corestate "github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -118,17 +118,17 @@ func TestProcessOperationsPQProposerSlashingSkipsBLSBatch(t *testing.T) {
 }
 
 func TestVerifyPQSignatures(t *testing.T) {
-	const slot, builderBidLeaf = 40, 32_768 + 536_870_912 + 9
+	const slot = 40
 	cfg := clparams.MainnetBeaconConfig
-	key, err := leanpq.XmssSecretKeyFromSeed([32]byte{1})
+	key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{1}, 0, 0)
 	require.NoError(t, err)
 	defer key.Close()
 	pubkey, err := key.PublicKey()
 	require.NoError(t, err)
 	var statePubkey common.Bytes48
-	copy(statePubkey[16:], pubkey[:])
-	sign := func(leafIndex uint64, message [32]byte) []byte {
-		sig, err := key.Sign(message, uint32(leafIndex))
+	copy(statePubkey[8:], pubkey[:])
+	sign := func(message [32]byte) []byte {
+		sig, err := key.Sign(pq.SigningMessage(message), 0)
 		require.NoError(t, err)
 		return sig[:]
 	}
@@ -152,7 +152,7 @@ func TestVerifyPQSignatures(t *testing.T) {
 	require.NoError(t, err)
 	signingRoot, err := fork.ComputeSigningRoot(signedBid.Message, domain)
 	require.NoError(t, err)
-	signedBid.XMSSSignature = sign(builderBidLeaf, signingRoot)
+	signedBid.XMSSSignature = sign(signingRoot)
 	slashing := &cltypes.ProposerSlashing{}
 	domain, err = s.GetDomain(cfg.DomainBeaconProposer, 1)
 	require.NoError(t, err)
@@ -160,7 +160,7 @@ func TestVerifyPQSignatures(t *testing.T) {
 		message := &cltypes.BeaconBlockHeader{Slot: slot - 1, BodyRoot: common.Hash{byte(i)}}
 		signingRoot, err := fork.ComputeSigningRoot(message, domain)
 		require.NoError(t, err)
-		*header = &cltypes.SignedBeaconBlockHeader{Header: message, XMSSSignature: sign(pqcrypto.SlotLeafIndex(slot-1, pqcrypto.LeafOffsetBeaconProposer), signingRoot)}
+		*header = &cltypes.SignedBeaconBlockHeader{Header: message, XMSSSignature: sign(signingRoot)}
 	}
 	body.ProposerSlashings.Append(slashing)
 
@@ -169,13 +169,13 @@ func TestVerifyPQSignatures(t *testing.T) {
 	signedBid.XMSSSignature[100] ^= 1
 	err = verifyPQSignatures(s, body)
 	require.ErrorIs(t, err, ErrInvalidExecutionPayloadBid)
-	require.ErrorIs(t, err, pqcrypto.ErrInvalidSignature)
+	require.ErrorIs(t, err, pq.ErrInvalidSignature)
 	signedBid.Message.BuilderIndex = clparams.BuilderIndexSelfBuild
 	require.NoError(t, verifyPQSignatures(s, body))
 
 	slashing.Header2.XMSSSignature[100] ^= 1
 	err = verifyPQSignatures(s, body)
-	require.ErrorIs(t, err, pqcrypto.ErrInvalidSignature)
+	require.ErrorIs(t, err, pq.ErrInvalidSignature)
 	require.NotErrorIs(t, err, ErrInvalidExecutionPayloadBid)
 }
 
@@ -196,7 +196,7 @@ func TestProcessBlockPQVerifiesXMSSSignaturesWithSignatureValidation(t *testing.
 		Header2: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{BodyRoot: common.Hash{1}}},
 	})
 
-	require.ErrorIs(t, ProcessBlock(&pqBlockProcessor{}, newState(), block), pqcrypto.ErrInvalidSignature)
+	require.ErrorIs(t, ProcessBlock(&pqBlockProcessor{}, newState(), block), pq.ErrInvalidSignature)
 	require.NoError(t, ProcessBlockWithSignatureValidation(&pqBlockProcessor{}, newState(), block, false))
 }
 
@@ -227,13 +227,13 @@ func newPQAttestationState(t *testing.T) (*corestate.CachingBeaconState, []*lean
 	require.Len(t, committee, 2)
 	keys := make([]*leanpq.XmssSecretKey, len(committee))
 	for i, index := range committee {
-		key, err := leanpq.XmssSecretKeyFromSeed([32]byte{byte(i + 1)})
+		key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{byte(i + 1)}, 0, 0)
 		require.NoError(t, err)
 		t.Cleanup(key.Close)
 		pubkey, err := key.PublicKey()
 		require.NoError(t, err)
 		var padded common.Bytes48
-		copy(padded[16:], pubkey[:])
+		copy(padded[8:], pubkey[:])
 		v := newValidator()
 		v.SetPublicKey(padded)
 		s.SetValidatorAtIndex(int(index), v)
@@ -260,9 +260,9 @@ func TestProcessOperationsPQVerifiesProof(t *testing.T) {
 	for i, key := range keys {
 		pubkey, err := key.PublicKey()
 		require.NoError(t, err)
-		sig, err := key.Sign(message, uint32(pqcrypto.AttestationLeafIndex(0)))
+		sig, err := key.Sign(pq.SigningMessage(message), 0)
 		require.NoError(t, err)
-		signed[i] = leanpq.XmssSignedMessage{PublicKey: pubkey, Message: message, Signature: sig}
+		signed[i] = leanpq.XmssSignedMessage{PublicKey: pubkey, Message: pq.SigningMessage(message), Signature: sig}
 	}
 	require.NoError(t, leanpq.Setup(0))
 	aggregate, err := leanpq.AggregateSignatures(nil, signed, nil)
@@ -280,7 +280,7 @@ func TestProcessOperationsPQVerifiesProof(t *testing.T) {
 	proof[len(proof)/2] ^= 1
 	require.NoError(t, body.Proof.SetBytes(proof))
 	_, _, _, err = ProcessOperations(validatingOperationProcessor{}, s, body, 0)
-	require.ErrorIs(t, err, pqcrypto.ErrInvalidProof)
+	require.ErrorIs(t, err, pq.ErrInvalidProof)
 	_, _, _, err = ProcessOperations(noopBlockOperationProcessor{}, s, body, 0)
 	require.NoError(t, err)
 }

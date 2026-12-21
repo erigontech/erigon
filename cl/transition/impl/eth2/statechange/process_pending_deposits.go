@@ -117,7 +117,7 @@ func applyPendingDeposit(s abstract.BeaconState, d *solid.PendingDeposit) error 
 			Amount:                d.Amount,
 			Signature:             d.Signature,
 		}, s.BeaconConfig()); valid {
-			return AddValidatorToRegistry(s, d.PubKey, common.Hash{}, d.WithdrawalCredentials, d.Amount)
+			return AddValidatorToRegistry(s, d.PubKey, common.Bytes40{}, d.WithdrawalCredentials, d.Amount)
 		}
 		return nil
 	}

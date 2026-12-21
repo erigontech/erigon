@@ -26,20 +26,15 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/telemetry"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 )
 
 var errNotAggregator = errors.New("validator is not in the aggregation committee")
-
-// xmssPublicKey returns the XMSS key of a PQ validator from its 48-byte state form.
-func xmssPublicKey(pubkey common.Bytes48) [pqcrypto.PubkeyLength]byte {
-	return [pqcrypto.PubkeyLength]byte(pubkey[48-pqcrypto.PubkeyLength:])
-}
 
 // verifyAttestationXMSS is the signature check of the PQ beacon_attestation gossip rule.
 func verifyAttestationXMSS(syncedData synced_data.SyncedData, cfg *clparams.BeaconChainConfig, data *solid.AttestationData, validatorIndex uint64, sig []byte) error {
@@ -47,7 +42,7 @@ func verifyAttestationXMSS(syncedData synced_data.SyncedData, cfg *clparams.Beac
 	if err != nil {
 		return err
 	}
-	return pqcrypto.VerifyXMSS(xmssPublicKey(pubkey), pqcrypto.AttestationLeafIndex(data.Target.Epoch), signingRoot, sig)
+	return pq.XMSSVerify(state.RequestXMSSPubkey(pubkey), pq.SigningMessage(signingRoot), sig)
 }
 
 // processPQAttestation verifies the XMSS signature, records the vote and keeps the attestation in the PQ pool.
@@ -96,8 +91,7 @@ func verifyAggregatorXMSS(headState *state.CachingBeaconState, signedAggregate *
 	if err != nil {
 		return err
 	}
-	leafIndex := pqcrypto.SlotLeafIndex(signedAggregate.Message.Aggregate.Data.Slot, pqcrypto.LeafOffsetAggregateAndProof)
-	return pqcrypto.VerifyXMSS(xmssPublicKey(common.Bytes48(pubkey)), leafIndex, [32]byte(signingRoot), signedAggregate.XMSSSignature)
+	return pq.XMSSVerify(state.RequestXMSSPubkey(common.Bytes48(pubkey)), pq.SigningMessage([32]byte(signingRoot)), signedAggregate.XMSSSignature)
 }
 
 // verifyPQAggregate runs the aggregator, signature and STARK checks of the PQ beacon_aggregate_and_proof gossip
@@ -111,10 +105,7 @@ func (a *aggregateAndProofServiceImpl) verifyPQAggregate(attempt *telemetry.Aggr
 	if !slices.Contains(aggregators, signedAggregate.Message.AggregatorIndex) {
 		return errNotAggregator
 	}
-	statement := pqcrypto.Statement{
-		Pubkeys:   make([][pqcrypto.PubkeyLength]byte, 0, len(attestingIndices)),
-		LeafIndex: pqcrypto.AttestationLeafIndex(data.Target.Epoch),
-	}
+	statement := pq.Statement{Pubkeys: make([][pq.XMSSPublicKeySize]byte, 0, len(attestingIndices))}
 	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		if err := verifyAggregatorXMSS(headState, signedAggregate); err != nil {
 			return err
@@ -130,13 +121,14 @@ func (a *aggregateAndProofServiceImpl) verifyPQAggregate(attempt *telemetry.Aggr
 		if err != nil {
 			return err
 		}
-		statement.Message, err = fork.ComputeSigningRoot(data, domain)
+		signingRoot, err := fork.ComputeSigningRoot(data, domain)
+		statement.Message = pq.SigningMessage(signingRoot)
 		return err
 	}); err != nil {
 		return err
 	}
 	start := time.Now()
-	err = pqcrypto.VerifyAggregates([]pqcrypto.Statement{statement}, signedAggregate.Message.Proof.Bytes())
+	err = pq.AggregateVerify(pq.Claims([]pq.Statement{statement}), signedAggregate.Message.Proof.Bytes())
 	attempt.ProofVerified(time.Since(start))
 	return err
 }

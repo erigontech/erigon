@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
@@ -37,7 +38,6 @@ import (
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -495,7 +495,7 @@ func (s *executionPayloadBidService) validateBidAuthentication(ctx context.Conte
 		for _, request := range exits {
 			exitPubkey := request.PubKey
 			if parentVersion >= clparams.PQVersion {
-				exitPubkey = state.PadXMSSPubkey(common.Hash(request.PubKey[16:]))
+				exitPubkey = state.PadXMSSPubkey(state.RequestXMSSPubkey(request.PubKey))
 			}
 			if exitPubkey == builderPubkey && request.SourceAddress == builderAddress {
 				return fmt.Errorf("%w: builder may exit in parent payload", ErrIgnore)
@@ -850,7 +850,7 @@ func validateBuilderBidSignature(msg *cltypes.SignedExecutionPayloadBid, domain 
 		return fmt.Errorf("failed to compute signing root: %w", err)
 	}
 	if version >= clparams.PQVersion {
-		return pqcrypto.VerifyBuilderBid(xmssPublicKey(builderPubkey), signingRoot, msg.XMSSSignature)
+		return pq.XMSSVerify(state.RequestXMSSPubkey(builderPubkey), pq.SigningMessage(signingRoot), msg.XMSSSignature)
 	}
 	valid, err := blsVerify(msg.Signature[:], signingRoot[:], builderPubkey[:])
 	if err != nil {

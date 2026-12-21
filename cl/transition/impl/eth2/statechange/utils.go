@@ -44,7 +44,7 @@ func IsValidDepositSignature(
 func AddValidatorToRegistry(
 	s abstract.BeaconState,
 	pubkey [48]byte,
-	vrfRoot common.Hash,
+	vrfRoot common.Bytes40,
 	withdrawalCredentials common.Hash,
 	amount uint64,
 ) error {

@@ -11,6 +11,7 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -20,7 +21,6 @@ import (
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -377,8 +377,7 @@ func VerifyProposerPreferencesSignature(
 		return fmt.Errorf("failed to compute signing root: %w", err)
 	}
 	if cfg.GetCurrentStateVersion(proposalEpoch) >= clparams.PQVersion {
-		leafIndex := pqcrypto.SlotLeafIndex(msg.Message.ProposalSlot, pqcrypto.LeafOffsetProposerPreferences)
-		return pqcrypto.VerifyXMSS(xmssPublicKey(pubkey), leafIndex, signingRoot, msg.XMSSSignature)
+		return pq.XMSSVerify(state.RequestXMSSPubkey(pubkey), pq.SigningMessage(signingRoot), msg.XMSSSignature)
 	}
 	valid, err := blsVerify(msg.Signature[:], signingRoot[:], pubkey[:])
 	if err != nil {

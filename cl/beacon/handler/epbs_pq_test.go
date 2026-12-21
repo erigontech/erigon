@@ -47,7 +47,7 @@ func pqTestSignedExecutionPayloadEnvelope(cfg *clparams.BeaconChainConfig) *clty
 	payload.Extra = solid.NewExtraData()
 	payload.Transactions = solid.NewProgressiveTransactionsSSZ()
 	payload.Withdrawals = solid.NewStaticProgressiveListSSZWithDecodeLimit[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
-	envelope.Message.ExecutionRequests.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{PubKey: common.Hash{1}})
+	envelope.Message.ExecutionRequests.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{PubKey: common.Bytes40{1}})
 	envelope.XMSSSignature = pqXMSSSignature()
 	return envelope
 }

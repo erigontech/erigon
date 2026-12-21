@@ -25,8 +25,8 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -148,13 +148,13 @@ func TestIsValidIndexedAttestationPQ(t *testing.T) {
 	cfg.PQForkEpoch = 0
 	s := New(&cfg)
 	s.SetVersion(clparams.PQVersion)
-	key, err := leanpq.XmssSecretKeyFromSeed([32]byte{1})
+	key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{1}, 0, 0)
 	require.NoError(t, err)
 	defer key.Close()
 	pubkey, err := key.PublicKey()
 	require.NoError(t, err)
 	var statePubkey common.Bytes48
-	copy(statePubkey[16:], pubkey[:])
+	copy(statePubkey[8:], pubkey[:])
 	validator := solid.NewValidatorPQ()
 	validator.SetPublicKey(statePubkey)
 	require.NoError(t, s.AddValidator(validator, 0))
@@ -166,10 +166,10 @@ func TestIsValidIndexedAttestationPQ(t *testing.T) {
 	require.NoError(t, err)
 	signingRoot, err := fork.ComputeSigningRoot(attestation.Data, domain)
 	require.NoError(t, err)
-	sig, err := key.Sign(signingRoot, uint32(pqcrypto.AttestationLeafIndex(3)))
+	sig, err := key.Sign(pq.SigningMessage(signingRoot), 0)
 	require.NoError(t, err)
 	require.NoError(t, leanpq.Setup(0))
-	aggregate, err := leanpq.AggregateSignatures(nil, []leanpq.XmssSignedMessage{{PublicKey: pubkey, Message: signingRoot, Signature: sig}}, nil)
+	aggregate, err := leanpq.AggregateSignatures(nil, []leanpq.XmssSignedMessage{{PublicKey: pubkey, Message: pq.SigningMessage(signingRoot), Signature: sig}}, nil)
 	require.NoError(t, err)
 	defer aggregate.Close()
 	proof, err := aggregate.Bytes()
@@ -183,7 +183,7 @@ func TestIsValidIndexedAttestationPQ(t *testing.T) {
 	proof[len(proof)/2] ^= 1
 	require.NoError(t, attestation.Proof.SetBytes(proof))
 	valid, err = IsValidIndexedAttestation(s, attestation)
-	require.ErrorIs(t, err, pqcrypto.ErrInvalidProof)
+	require.ErrorIs(t, err, pq.ErrInvalidProof)
 	require.False(t, valid)
 
 	tooMany := make([]uint64, cfg.MaxValidatorsPerCommittee*cfg.MaxCommitteesPerSlotPQ+1)

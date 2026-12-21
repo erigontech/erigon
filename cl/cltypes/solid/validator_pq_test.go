@@ -32,18 +32,18 @@ import (
 )
 
 // Vectors are computed by an SSZ reference written in Python from the PQ spec containers.
-const pqValidator7Root = "0x1fd5e39a4b59b2ec2750519e665b218a129e4b2a37febaeee61fd7185d617724"
+const pqValidator7Root = "0x883a658e825ce1130df6251f5426973aba4f8040a2709492af20eb9760be7ce4"
 
 var pqValidatorSetRoots = map[int]string{
-	1:   "0x69094f157c3f772bbc74b682b04912c924397898c836c4b21c40a50e762742fb",
-	85:  "0xf0c1722a4449523285cad72846325dad1ea1848138fe7cecf61c478f72fc89cd",
-	400: "0x9feda4ea150ea48bfe12e71d49eee97e17491fb882560320bebe22a5e9aff24b",
+	1:   "0xfa09e25b21c7a1dbc96ee475d3de353f62b9b45aff7d2ad86a03b1202c78489b",
+	85:  "0x2d1d2d20c219cf84cc1bf7bf39c36f40de450348a872de8ecc607d4511eab9e0",
+	400: "0x5d48f5e2ed5ac2fbaebe2bddcbef9ec9f9d8ad72e209daeba0a4febc05c62ba2",
 }
 
 var pqValidatorSetSHA256 = map[int]string{
-	1:   "0x0d0848c980412dc8166af4d2e39b117a5a0ecfa6b5bc3f8e6e1671e63fdd0d1d",
-	85:  "0xca1736e7a3bf4dba98eec3129dde642c5d3dce4b8d03d34d79e5dc1aa9a84abe",
-	400: "0x3880181fc34ec15bd48a4966c15c8021c8e8b0a30cf165b7daaf13056806000a",
+	1:   "0xc8b188e1331d79ce27fb13ed2d45742c95ba09f0cc03df4ae7678d47eca8c369",
+	85:  "0xf9c155a1c0d380695d7bc9d26a18cb00a8b1a5d98390196f05dabc290e925f53",
+	400: "0xd0d11a4fe068746e22e31210ab692b8dccc29522343e6d1bfb249a2d4a9a66cb",
 }
 
 func pqBytes32(b int) (o [32]byte) {
@@ -53,8 +53,15 @@ func pqBytes32(b int) (o [32]byte) {
 	return o
 }
 
+func pqBytes40(b int) (o common.Bytes40) {
+	for i := range o {
+		o[i] = byte(b + i)
+	}
+	return o
+}
+
 func pqValidatorSSZ(i int) []byte {
-	pk, vrf, wc := pqBytes32(i), pqBytes32(i+0x40), pqBytes32(i+0x80)
+	pk, vrf, wc := pqBytes40(i), pqBytes40(i+0x40), pqBytes32(i+0x80)
 	enc := append(append(append([]byte{}, pk[:]...), vrf[:]...), wc[:]...)
 	enc = binary.LittleEndian.AppendUint64(enc, 32_000_000_000+uint64(i))
 	enc = append(enc, byte(i%2))
@@ -70,11 +77,11 @@ func TestValidatorPQ(t *testing.T) {
 	require.NoError(t, v.DecodeSSZ(enc, 0))
 	require.Equal(t, ValidatorSizePQ, v.EncodingSizeSSZ())
 
-	require.Equal(t, pqBytes32(7), v.XMSSPublicKey())
+	require.Equal(t, pqBytes40(7), v.XMSSPublicKey())
 	var requestKey [48]byte
-	copy(requestKey[16:], enc[:32])
+	copy(requestKey[8:], enc[:40])
 	require.Equal(t, requestKey, v.PublicKey())
-	require.Equal(t, common.Hash(pqBytes32(7+0x40)), v.VrfRoot())
+	require.Equal(t, pqBytes40(7+0x40), v.VrfRoot())
 	require.Equal(t, common.Hash(pqBytes32(7+0x80)), v.WithdrawalCredentials())
 	require.Equal(t, uint64(32_000_000_007), v.EffectiveBalance())
 	require.True(t, v.Slashed())
@@ -93,7 +100,7 @@ func TestValidatorPQ(t *testing.T) {
 
 	built := NewValidatorPQ()
 	built.SetPublicKey(requestKey)
-	built.SetVrfRoot(pqBytes32(7 + 0x40))
+	built.SetVrfRoot(pqBytes40(7 + 0x40))
 	built.SetWithdrawalCredentials(pqBytes32(7 + 0x80))
 	built.SetEffectiveBalance(32_000_000_007)
 	built.SetSlashed(true)
@@ -110,7 +117,7 @@ func TestValidatorPQJSON(t *testing.T) {
 	require.NoError(t, v.DecodeSSZ(pqValidatorSSZ(7), 0))
 	enc, err := json.Marshal(v)
 	require.NoError(t, err)
-	pk, vrf, wc := pqBytes32(7), pqBytes32(7+0x40), pqBytes32(7+0x80)
+	pk, vrf, wc := pqBytes40(7), pqBytes40(7+0x40), pqBytes32(7+0x80)
 	require.JSONEq(t, `{"pubkey":"`+hexutil.Encode(pk[:])+`","vrf_root":"`+hexutil.Encode(vrf[:])+`","withdrawal_credentials":"`+hexutil.Encode(wc[:])+
 		`","effective_balance":"32000000007","slashed":true,"activation_eligibility_epoch":"7","activation_epoch":"8",`+
 		`"exit_epoch":"18446744073709551615","withdrawable_epoch":"10"}`, string(enc))
@@ -146,8 +153,8 @@ func TestValidatorSetPQ(t *testing.T) {
 				root, err := s.HashSSZProgressive()
 				require.NoError(t, err, name)
 				require.Equal(t, common.HexToHash(wantRoot), common.Hash(root), name)
-				require.Equal(t, pqBytes32(n-1), s.Get(n-1).XMSSPublicKey(), name)
-				require.Equal(t, common.Hash(pqBytes32(n-1+0x40)), s.Get(n-1).VrfRoot(), name)
+				require.Equal(t, pqBytes40(n-1), s.Get(n-1).XMSSPublicKey(), name)
+				require.Equal(t, pqBytes40(n-1+0x40), s.Get(n-1).VrfRoot(), name)
 			}
 
 			copied := newSet()
@@ -174,7 +181,7 @@ func TestValidatorSetPQRejects(t *testing.T) {
 	require.Error(t, s.DecodeSSZ(make([]byte, ValidatorSize), 0))
 
 	enc := pqValidatorSSZ(0)
-	enc[104] = 2
+	enc[120] = 2
 	require.ErrorContains(t, s.DecodeSSZFrom(bytes.NewReader(enc), len(enc)), "slashed byte")
 }
 

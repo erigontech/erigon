@@ -36,8 +36,8 @@ var (
 	_ ssz2.SizedObjectSSZ = (*BuilderPendingPayment)(nil)
 )
 
-// Builder represents a builder in the consensus layer. From PQ the pubkey is a 32-byte XMSS key, held in
-// Pubkey[16:] after 16 zero bytes, the form validator records use.
+// Builder represents a builder in the consensus layer. From PQ the pubkey is a 40-byte XMSS key, held in
+// Pubkey[8:] after 8 zero bytes, the form validator records use.
 type Builder struct {
 	Pubkey            common.Bytes48 `json:"pubkey"`
 	Version           uint8          `json:"version,string"`
@@ -53,7 +53,7 @@ const builderTailSize = 1 + length.Addr + 8 + 8 + 8
 
 func BuilderEncodingSize(version clparams.StateVersion) int {
 	if version >= clparams.PQVersion {
-		return length.Hash + builderTailSize
+		return length.Bytes40 + builderTailSize
 	}
 	return length.Bytes48 + builderTailSize
 }
@@ -65,7 +65,7 @@ func (b *Builder) SetStateVersion(version clparams.StateVersion) {
 
 func (b *Builder) pubkey() []byte {
 	if b.pq {
-		return b.Pubkey[16:]
+		return b.Pubkey[length.Bytes48-length.Bytes40:]
 	}
 	return b.Pubkey[:]
 }

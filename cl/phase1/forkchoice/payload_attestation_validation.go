@@ -24,11 +24,11 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/utils/bls"
-	"github.com/erigontech/erigon/cl/utils/pqcrypto"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -252,8 +252,7 @@ func (c *payloadAttestationValidationContext) validateSignature(ctx context.Cont
 	}
 	publicKey := c.publicKeys[msg.ValidatorIndex]
 	if c.pq {
-		leafIndex := pqcrypto.SlotLeafIndex(msg.Data.Slot, pqcrypto.LeafOffsetPtcAttester)
-		return pqcrypto.VerifyXMSS([pqcrypto.PubkeyLength]byte(publicKey[16:]), leafIndex, signingRoot, msg.XMSSSignature)
+		return pq.XMSSVerify(state.RequestXMSSPubkey(publicKey), pq.SigningMessage(signingRoot), msg.XMSSSignature)
 	}
 	if verifySignature != nil {
 		if err := verifySignature(ctx, msg.Signature[:], signingRoot[:], publicKey[:]); err != nil {
