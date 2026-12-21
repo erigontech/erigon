@@ -313,15 +313,20 @@ var BuilderExitAddress = accounts.InternAddress(
 	common.HexToAddress("0x000064D678505AD48F8CCB093BC65613800E8282"),
 )
 
-// EIP-8483 - The validator and builder PQ registration addresses. They are
-// provisional: the EIP-7997 factory deploys the current init code there, so
-// they change with it.
+// EIP-8483 - The validator and builder PQ registration addresses, deployed
+// through the EIP-7997 CREATE2 factory.
 var ValidatorPQRegistrationAddress = accounts.InternAddress(
-	common.HexToAddress("0x0000A087e18201ADFAb5f03b33Cb571F7E158344"),
+	common.HexToAddress("0x8874C93c00294137fc7f76089058d1cdf40A8483"),
 )
 
 var BuilderPQRegistrationAddress = accounts.InternAddress(
-	common.HexToAddress("0x00001d225e8c1148b8f9C412a514727f9808ee20"),
+	common.HexToAddress("0xB02e5E352e1aBbD14eBB6968110CAc90270b8483"),
+)
+
+// EIP-8483 - The leanXMSS verifier the registration contracts call. Their
+// bytecode hardcodes this address.
+var LeanXMSSVerifierAddress = accounts.InternAddress(
+	common.HexToAddress("0x0435CdB9d078c10dD7bf49838f916C1A260c8483"),
 )
 
 // See EIP-7840: Add blob schedule to EL config files

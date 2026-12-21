@@ -618,7 +618,7 @@ func New(
 		backend.sentryProvider.ExecutionP2PPeerPenalizer,
 		backend.sentryProvider.ExecutionP2PPeerTracker,
 	)
-	bbd := execp2p.NewBackwardBlockDownloader(logger, executionFetcher, backend.sentryProvider.ExecutionP2PPeerTracker, tmpdir, execp2p.WithBALFetcher(balFetcher), execp2p.WithBlockDownloadConfig(config.Sync.BlockDownload))
+	bbd := execp2p.NewBackwardBlockDownloader(logger, executionFetcher, backend.sentryProvider.ExecutionP2PPeerTracker, tmpdir, execp2p.WithBALFetcher(balFetcher, chainConfig), execp2p.WithBlockDownloadConfig(config.Sync.BlockDownload))
 
 	// MultiClient is the late-binding half of the Sentry Provider — it needs
 	// construction above.
@@ -671,6 +671,7 @@ func New(
 			blockBuilderNotifyNewTxns,
 			logger,
 			direct.NewEthBackendClientDirect(backend.ethBackendRPC),
+			txpool.WithSenderCache(backend.readAheader.SenderCache()),
 		)
 		if err != nil {
 			return nil, err

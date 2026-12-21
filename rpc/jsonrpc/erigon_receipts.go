@@ -297,6 +297,7 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 
 	var blockHash common.Hash
 	var header *types.Header
+	var block *types.Block
 	var blockCount, timestamp uint64
 	checkRange := api.checkPruneBlocksRange
 	// Block-count queries must not return a partial block when older
@@ -327,11 +328,8 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 					return nil, err
 				}
 			}
-			if header, err = api._blockReader.HeaderByNumber(ctx, tx, blockNum); err != nil {
+			if header, block, err = api.logHeader(ctx, tx, blockNum); err != nil {
 				return nil, err
-			}
-			if header == nil {
-				return nil, fmt.Errorf("header not found: %d", blockNum)
 			}
 			blockHash = header.Hash()
 			timestamp = header.Time
@@ -339,12 +337,9 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		if isSystemTxn {
 			continue
 		}
-		txn, ok, err := api._txnReader.TxnByIdxInBlock(ctx, tx, blockNum, txIndex)
+		txn, err := api.logTxn(ctx, tx, blockNum, txIndex, block)
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("transaction not found at block %d, index %d", blockNum, txIndex)
 		}
 
 		if rangeErr != nil && logOptions.LogCount != 0 {

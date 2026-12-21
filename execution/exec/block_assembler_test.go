@@ -164,8 +164,57 @@ func TestBlockAssemblerMinTxGasEarlyExit(t *testing.T) {
 }
 
 func leaveBALItems(ba *BlockAssembler, items uint64) {
-	reserve := ba.Header.GasLimit/types.BalItemCost - items
+	reserve := types.BalMaxItems(ba.Header.GasLimit, ba.cfg.ChainConfig.IsBogota(ba.Header.Time)) - items
 	ba.balBuilder.Reserve(ba.cfg.ChainConfig.GetWithdrawalRequestContract(), uint256.Int{}, reserve-1)
+}
+
+func TestBlockAssemblerBALLimitFromBogota(t *testing.T) {
+	const gasLimit = 1_000_000
+	// One address and reservedSlots slots exceed gasLimit/BalItemCost but fit the Bogota allowance.
+	const reservedSlots = gasLimit/types.BalItemCost + 100
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	senderAcc := accounts.InternAddress(sender)
+	engine := merge.NewFaker(ethash.NewFaker())
+	defer engine.Close()
+	for _, tc := range []struct {
+		name     string
+		bogota   bool
+		wantTxns int
+	}{
+		{"pre-Bogota", false, 0},
+		{"Bogota", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := chain.AllProtocolChanges.Copy()
+			cfg.BogotaTime = nil
+			if tc.bogota {
+				cfg.BogotaTime = common.NewUint64(0)
+			}
+			signer := types.LatestSignerForChainID(cfg.ChainID)
+			tx, err := types.SignNewTx(key, *signer, &types.LegacyTx{
+				CommonTx: types.CommonTx{To: &sender, GasLimit: params.TxBaseEIP2780},
+			})
+			require.NoError(t, err)
+			header := &types.Header{Number: *uint256.NewInt(1), Coinbase: sender, GasLimit: gasLimit}
+			ba := NewBlockAssembler(AssemblerCfg{ChainConfig: cfg, Engine: engine}, &AssembledBlock{Header: header})
+			ts := state.New(state.NewNoopReader()).WithTxContext(1, -1)
+			defer ts.Close()
+			require.NoError(t, ts.AddBalance(senderAcc, *uint256.NewInt(common.Ether), tracing.BalanceChangeUnspecified))
+			writes, err := ts.FinalizedWrites(ba.blockRules)
+			require.NoError(t, err)
+			ba.balBuilder = state.NewBlockAccessListBuilder()
+			ba.recordPhase(ts, writes)
+			ba.balBuilder.Reserve(accounts.InternAddress(common.Address{1}), uint256.Int{}, reservedSlots)
+
+			_, stopped, err := ba.AddTransactions(t.Context(), nil, types.Transactions{tx},
+				senderAcc, &vm.Config{NoBaseFee: true}, ts, nil, "test", log.Root())
+			require.NoError(t, err)
+			require.Equal(t, !tc.bogota, stopped)
+			require.Len(t, ba.Txns, tc.wantTxns)
+		})
+	}
 }
 
 func TestBlockAssemblerRestoresGasAfterBALRejection(t *testing.T) {

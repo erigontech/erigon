@@ -50,13 +50,13 @@ func runVouchCode(t *testing.T, store byte) (*state.TransactionState, accounts.A
 // EIP-8565: VOUCH writes the dedicated vouch store, isolated from transient storage.
 func TestVouchWritesVouchStore(t *testing.T) {
 	ts, acct, key := runVouchCode(t, byte(VOUCH))
-	require.Equal(t, *uint256.NewInt(7), ts.GetVouch(acct, key), "VOUCH wrote the vouch store")
-	require.Equal(t, uint256.Int{}, ts.GetTransientState(acct, key), "VOUCH must not touch transient storage")
+	require.Equal(t, *uint256.NewInt(7), ts.GetVouch(acct, &key), "VOUCH wrote the vouch store")
+	require.Equal(t, uint256.Int{}, ts.GetTransientState(acct, &key), "VOUCH must not touch transient storage")
 }
 
 // EIP-8565: TSTORE cannot forge a vouch — only VOUCH writes the vouch store.
 func TestTstoreCannotVouch(t *testing.T) {
 	ts, acct, key := runVouchCode(t, byte(TSTORE))
-	require.Equal(t, uint256.Int{}, ts.GetVouch(acct, key), "TSTORE must not reach the vouch store")
-	require.Equal(t, *uint256.NewInt(7), ts.GetTransientState(acct, key), "TSTORE wrote transient storage")
+	require.Equal(t, uint256.Int{}, ts.GetVouch(acct, &key), "TSTORE must not reach the vouch store")
+	require.Equal(t, *uint256.NewInt(7), ts.GetTransientState(acct, &key), "TSTORE wrote transient storage")
 }

@@ -261,10 +261,10 @@ func TestBogotaPQRegistrationAddressOverrides(t *testing.T) {
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 	blocks, err := m.GenerateChain(1, nil)
 	require.NoError(t, err)
-	// Each record contains the sender address, BLS public key, and PQ data.
+	// Each record contains the sender address, BLS public key, PQ data and, for validators, the sweep threshold.
 	want := types.FlatRequests{
-		{Type: types.ValidatorPQRegistrationRequestType, RequestData: make([]byte, 20+48+72)},
-		{Type: types.BuilderPQRegistrationRequestType, RequestData: make([]byte, 20+48+36)},
+		{Type: types.ValidatorPQRegistrationRequestType, RequestData: make([]byte, 20+48+80+2)},
+		{Type: types.BuilderPQRegistrationRequestType, RequestData: make([]byte, 20+48+40)},
 	}
 	require.Equal(t, want.Hash(), blocks.TopBlock.RequestsHash())
 }

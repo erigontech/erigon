@@ -178,10 +178,10 @@ func TestJournalRevert_TransientStorage(t *testing.T) {
 
 	snap := ts.PushSnapshot()
 	ts.SetTransientState(addr, &key, uint256.NewInt(99))
-	require.Equal(t, *uint256.NewInt(99), ts.GetTransientState(addr, key), "SetTransientState set the slot")
+	require.Equal(t, *uint256.NewInt(99), ts.GetTransientState(addr, &key), "SetTransientState set the slot")
 
 	ts.RevertToSnapshot(snap, nil)
-	require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, key), "revert clears the transient slot")
+	require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, &key), "revert clears the transient slot")
 }
 
 func TestJournalRevert_Selfdestruct(t *testing.T) {
@@ -244,10 +244,10 @@ func TestJournalRevert_FrameTransient(t *testing.T) {
 
 	snap := ts.PushSnapshot()
 	ts.ResetFrameTransientStorage()
-	require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, key), "frame reset cleared transient storage")
+	require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, &key), "frame reset cleared transient storage")
 
 	ts.RevertToSnapshot(snap, nil)
-	require.Equal(t, *uint256.NewInt(55), ts.GetTransientState(addr, key), "revert restores transient storage after a frame reset")
+	require.Equal(t, *uint256.NewInt(55), ts.GetTransientState(addr, &key), "revert restores transient storage after a frame reset")
 }
 
 func TestJournalRevert_VouchStorage(t *testing.T) {
@@ -258,10 +258,10 @@ func TestJournalRevert_VouchStorage(t *testing.T) {
 
 	snap := ts.PushSnapshot()
 	ts.SetVouch(addr, &key, uint256.NewInt(99))
-	require.Equal(t, *uint256.NewInt(99), ts.GetVouch(addr, key), "SetVouch set the slot")
+	require.Equal(t, *uint256.NewInt(99), ts.GetVouch(addr, &key), "SetVouch set the slot")
 
 	ts.RevertToSnapshot(snap, nil)
-	require.Equal(t, uint256.Int{}, ts.GetVouch(addr, key), "revert clears the vouch slot")
+	require.Equal(t, uint256.Int{}, ts.GetVouch(addr, &key), "revert clears the vouch slot")
 }
 
 func TestJournalRevert_FrameVouch(t *testing.T) {
@@ -273,10 +273,10 @@ func TestJournalRevert_FrameVouch(t *testing.T) {
 
 	snap := ts.PushSnapshot()
 	ts.ResetFrameTransientStorage()
-	require.Equal(t, uint256.Int{}, ts.GetVouch(addr, key), "frame reset cleared the vouch store")
+	require.Equal(t, uint256.Int{}, ts.GetVouch(addr, &key), "frame reset cleared the vouch store")
 
 	ts.RevertToSnapshot(snap, nil)
-	require.Equal(t, *uint256.NewInt(55), ts.GetVouch(addr, key), "revert restores the vouch store after a frame reset")
+	require.Equal(t, *uint256.NewInt(55), ts.GetVouch(addr, &key), "revert restores the vouch store after a frame reset")
 }
 
 // A storage charge records the frame that owns the refund. Reverting the owner

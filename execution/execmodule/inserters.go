@@ -136,7 +136,7 @@ func (e *ExecModule) insertBlocks(ctx context.Context, blocks []*types.Block, ch
 			if header.BlockAccessListHash == nil {
 				return 0, fmt.Errorf("ethereumExecutionModule.InsertBlocks: block access list provided without hash for block %d", height)
 			}
-			if err := blockAccessList.ValidateForBlock(header.GasLimit, len(block.Transactions())); err != nil {
+			if err := blockAccessList.ValidateForBlock(header.GasLimit, len(block.Transactions()), e.config.IsBogota(header.Time)); err != nil {
 				return 0, fmt.Errorf("ethereumExecutionModule.InsertBlocks: validateBlockAccessList, block %d: %w", height, err)
 			}
 			blockAccessListBytes, err = blockAccessList.Bytes()

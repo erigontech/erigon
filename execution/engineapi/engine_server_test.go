@@ -113,17 +113,46 @@ func TestEngineRejectsMissingRequiredObjects(t *testing.T) {
 	}
 }
 
-func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
-	reads := make([]uint64, 100_000)
-	for i := range reads {
-		reads[i] = uint64(i)
-	}
-	raw, err := rlp.EncodeToBytes([]any{[]any{
-		common.Address{}, []any{}, reads, []any{}, []any{}, []any{},
-	}})
-	require.NoError(t, err)
+func TestForkchoiceUpdatedRejectsIncompleteForkchoiceState(t *testing.T) {
+	t.Parallel()
 
+	srv := NewEngineServer(log.New(), &chain.Config{}, nil, nil, false, false, false, true, nil, nil, 0, 0)
+	client := newEngineInProcClient(t, srv)
+
+	hash := common.Hash{1}.Hex()
+	call := func(t *testing.T, method string, state map[string]any) rpc.Error {
+		t.Helper()
+		err := client.CallContext(t.Context(), new(any), method, state, nil)
+		var rpcErr rpc.Error
+		require.ErrorAs(t, err, &rpcErr)
+		return rpcErr
+	}
+	for _, method := range []string{"engine_forkchoiceUpdatedV1", "engine_forkchoiceUpdatedV2", "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4"} {
+		t.Run(method, func(t *testing.T) {
+			for _, field := range []string{"headBlockHash", "safeBlockHash", "finalizedBlockHash"} {
+				state := map[string]any{"headBlockHash": hash, "safeBlockHash": hash, "finalizedBlockHash": hash}
+				state[field] = common.Hash{}
+				require.NotEqual(t, -32602, call(t, method, state).ErrorCode(), "zero %s", field)
+
+				delete(state, field)
+				rpcErr := call(t, method, state)
+				require.Equal(t, -32602, rpcErr.ErrorCode(), "omitted %s", field)
+				require.ErrorContains(t, rpcErr, "missing required field '"+field+"'")
+
+				state[field] = nil
+				rpcErr = call(t, method, state)
+				require.Equal(t, -32602, rpcErr.ErrorCode(), "null %s", field)
+				require.ErrorContains(t, rpcErr, "missing required field '"+field+"'")
+			}
+		})
+	}
+}
+
+func newBALPayload(t *testing.T, raw []byte) (payload *engine_types.ExecutionPayload, beaconRoot *common.Hash, parent *types.Header) {
+	t.Helper()
+	parent = makeParentHeader(0)
 	header := makeParentHeader(1)
+	header.ParentHash = parent.Hash()
 	header.UncleHash = empty.UncleHash
 	header.TxHash = empty.RootHash
 	header.GasLimit = types.BalItemCost
@@ -142,11 +171,25 @@ func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
 	require.NoError(t, err)
 	balBytes := hexutil.Bytes(raw)
 	payload.BlockAccessList = &balBytes
+	return payload, header.ParentBeaconBlockRoot, parent
+}
+
+func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
+	reads := make([]uint64, 100_000)
+	for i := range reads {
+		reads[i] = uint64(i)
+	}
+	raw, err := rlp.EncodeToBytes([]any{[]any{
+		common.Address{}, []any{}, reads, []any{}, []any{}, []any{},
+	}})
+	require.NoError(t, err)
+
+	payload, beaconRoot, _ := newBALPayload(t, raw)
 	srv := NewEngineServer(log.New(), allForksChainConfig(), &stubExecutionModule{}, nil, false, false, false, true, nil, nil, 0, 0)
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	status, err := srv.NewPayloadV5(t.Context(), payload, []common.Hash{}, header.ParentBeaconBlockRoot, []hexutil.Bytes{})
+	status, err := srv.NewPayloadV5(t.Context(), payload, []common.Hash{}, beaconRoot, []hexutil.Bytes{})
 	runtime.ReadMemStats(&after)
 	require.NoError(t, err)
 	require.NotNil(t, status)
@@ -154,6 +197,32 @@ func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
 	require.NotNil(t, status.ValidationError)
 	require.ErrorContains(t, status.ValidationError.Error(), "block access list too large")
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
+}
+
+func TestNewPayloadV5AppliesTheBogotaBALAllowance(t *testing.T) {
+	raw, err := types.EncodeBlockAccessListBytes(types.BlockAccessList{{Address: common.Address{1}}, {Address: common.Address{2}}})
+	require.NoError(t, err)
+	payload, beaconRoot, parent := newBALPayload(t, raw)
+
+	for _, bogota := range []bool{false, true} {
+		cfg := allForksChainConfig()
+		if bogota {
+			cfg.BogotaTime = common.NewUint64(0)
+		}
+		srv := newBlobValidationTestServer(t, cfg, &stubExecutionModule{
+			getHeaderFunc:   getHeaderReturning(payload.ParentHash, parent),
+			isValidatedFunc: func(hash common.Hash) bool { return hash == payload.ParentHash },
+		})
+		status, err := srv.NewPayloadV5(t.Context(), payload, []common.Hash{}, beaconRoot, []hexutil.Bytes{})
+		require.NoError(t, err)
+		if !bogota {
+			require.Equal(t, engine_types.InvalidStatus, status.Status)
+			require.ErrorContains(t, status.ValidationError.Error(), "block access list too large")
+			continue
+		}
+		require.NotNil(t, status.ValidationError)
+		require.EqualError(t, status.ValidationError.Error(), "invalid block number")
+	}
 }
 
 func newBlobValidationTestServer(t *testing.T, cfg *chain.Config, module execmodule.ExecutionModule) *EngineServer {
@@ -223,7 +292,9 @@ func TestNewPayloadV2WithdrawalsValidation(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			var decoded engine_types.ExecutionPayload
+			var decoded struct {
+				Withdrawals []*types.Withdrawal `json:"withdrawals"`
+			}
 			require.NoError(t, json.Unmarshal([]byte(`{"withdrawals":`+test.withdrawals+`}`), &decoded))
 			header := makeParentHeader(1001)
 			header.ParentHash = common.Hash{0x1}
@@ -254,6 +325,112 @@ func TestNewPayloadV2WithdrawalsValidation(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, engine_types.SyncingStatus, status.Status)
+		})
+	}
+}
+
+func TestNewPayloadRequiredFields(t *testing.T) {
+	t.Parallel()
+
+	withdrawals := types.Withdrawals{{Index: 0, Validator: 1, Address: common.Address{1}, Amount: 1}}
+	for _, tc := range []struct {
+		method      string
+		cfg         *chain.Config
+		withdrawals types.Withdrawals
+	}{
+		{"engine_newPayloadV1", preShanghaiChainConfig(), nil},
+		{"engine_newPayloadV2", preShanghaiChainConfig(), nil},
+		{"engine_newPayloadV2", preCancunChainConfig(), types.Withdrawals{}},
+		{"engine_newPayloadV2", preCancunChainConfig(), withdrawals},
+		{"engine_newPayloadV3", prePragueChainConfig(), withdrawals},
+		{"engine_newPayloadV4", preAmsterdamChainConfig(), withdrawals},
+		{"engine_newPayloadV5", allForksChainConfig(), withdrawals},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			header := makeParentHeader(1)
+			var bal *types.BlockAccessListSidecar
+			args := []any{nil}
+			if tc.cfg.IsCancun(header.Time) {
+				header.BlobGasUsed = new(uint64)
+				header.ExcessBlobGas = new(uint64)
+				header.ParentBeaconBlockRoot = new(common.Hash)
+				args = append(args, []common.Hash{}, header.ParentBeaconBlockRoot)
+			}
+			if tc.cfg.IsPrague(header.Time) {
+				header.RequestsHash = types.FlatRequests{}.Hash()
+				args = append(args, []hexutil.Bytes{})
+			}
+			if tc.cfg.IsAmsterdam(header.Time) {
+				header.SlotNumber = new(uint64)
+				bal = types.NewBlockAccessListSidecar(types.BlockAccessList{})
+				header.BlockAccessListHash = new(empty.BlockAccessListHash)
+			}
+			block := types.NewBlock(header, nil, nil, nil, tc.withdrawals, bal)
+			payload, err := engine_types.ExecutionPayloadFromBlock(block)
+			require.NoError(t, err)
+			srv := newBlobValidationTestServer(t, tc.cfg, &stubExecutionModule{
+				getHeaderFunc:   getHeaderReturning(block.Hash(), block.Header()),
+				isValidatedFunc: func(hash common.Hash) bool { return hash == block.Hash() },
+			})
+			client := newEngineInProcClient(t, srv)
+			data, err := json.Marshal(payload)
+			require.NoError(t, err)
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal(data, &fields))
+			args[0] = fields
+			var status engine_types.PayloadStatus
+			require.NoError(t, client.CallContext(t.Context(), &status, tc.method, args...))
+			require.Equal(t, engine_types.ValidStatus, status.Status)
+
+			checkFields := func(prefix string, object map[string]any) {
+				for key, value := range object {
+					if value == nil {
+						continue
+					}
+					name := prefix + key
+					requireInvalidParams := func(t *testing.T) {
+						var result engine_types.PayloadStatus
+						err := client.CallContext(t.Context(), &result, tc.method, args...)
+						var rpcErr rpc.Error
+						require.ErrorAs(t, err, &rpcErr, "payload status %s", result.Status)
+						require.Equal(t, -32602, rpcErr.ErrorCode())
+						require.ErrorContains(t, err, name)
+					}
+					delete(object, key)
+					t.Run(name+"/missing", requireInvalidParams)
+					object[key] = nil
+					t.Run(name+"/null", requireInvalidParams)
+					wrongCase := strings.ToLower(key)
+					if wrongCase == key {
+						wrongCase = strings.ToUpper(key[:1]) + key[1:]
+					}
+					object[wrongCase] = value
+					t.Run(name+"/nullWithWrongCase", requireInvalidParams)
+					delete(object, key)
+					t.Run(name+"/wrongCase", requireInvalidParams)
+					delete(object, wrongCase)
+					object[key] = value
+				}
+			}
+			checkFields("", fields)
+			if len(tc.withdrawals) > 0 {
+				checkFields("withdrawals[0].", fields["withdrawals"].([]any)[0].(map[string]any))
+			}
+
+			duplicates := map[string][]byte{"blockHash": append(data[:len(data)-1:len(data)-1], `,"blockHash":"`+block.Hash().Hex()+`"}`...)}
+			if len(tc.withdrawals) > 0 {
+				duplicates["withdrawals[0].amount"] = bytes.Replace(data, []byte(`"amount":"0x1"`), []byte(`"amount":"0x1","amount":"0x1"`), 1)
+			}
+			for name, input := range duplicates {
+				t.Run(name+"/duplicate", func(t *testing.T) {
+					var result engine_types.PayloadStatus
+					err := client.CallContext(t.Context(), &result, tc.method, append([]any{json.RawMessage(input)}, args[1:]...)...)
+					var rpcErr rpc.Error
+					require.ErrorAs(t, err, &rpcErr, "payload status %s", result.Status)
+					require.Equal(t, -32602, rpcErr.ErrorCode())
+					require.ErrorContains(t, err, "duplicate")
+				})
+			}
 		})
 	}
 }
