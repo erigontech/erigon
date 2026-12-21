@@ -18,9 +18,14 @@ package statechange
 
 import (
 	"cmp"
+	"iter"
+	"math/bits"
+	"runtime"
 	"slices"
+	"sync"
 
 	"github.com/erigontech/erigon/cl/abstract"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/monitor"
 
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -40,6 +45,58 @@ type minimizeQueuedValidator struct {
 
 // ProcessRegistryUpdates updates every epoch the activation status of validators. Specs at: https://github.com/ethereum/consensus-specs/blob/dev/specs/phase0/beacon-chain.md#registry-updates.
 func ProcessRegistryUpdates(s abstract.BeaconState) error {
+	return processRegistryUpdates(s, nil)
+}
+
+type validatorBitmap []uint64
+
+func (words validatorBitmap) all(s abstract.BeaconState) iter.Seq2[int, solid.ValidatorView] {
+	validators := s.ValidatorSet()
+	if words == nil {
+		return validators.All(0, validators.Length())
+	}
+	return func(yield func(int, solid.ValidatorView) bool) {
+		for k, word := range words {
+			for ; word != 0; word &= word - 1 {
+				i := 64*k + bits.TrailingZeros64(word)
+				if !yield(i, validators.Get(i)) {
+					return
+				}
+			}
+		}
+	}
+}
+
+func epochCandidates(s abstract.BeaconState) validatorBitmap {
+	b, ok := s.(*state.CachingBeaconState)
+	if !ok || b.HasRegistryHooks() || b.ValidatorLength() < 32_768 {
+		return nil
+	}
+	validators := b.ValidatorSet()
+	n := validators.Length()
+	cfg := b.BeaconConfig()
+	epoch := state.Epoch(b)
+	words := make([]uint64, (n+63)/64)
+	workers := min(runtime.GOMAXPROCS(0), len(words))
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Go(func() {
+			from := int(uint64(w)*uint64(len(words))/uint64(workers)) * 64
+			to := min(int(uint64(w+1)*uint64(len(words))/uint64(workers))*64, n)
+			for i, v := range validators.All(from, to) {
+				if v.ActivationEligibilityEpoch() == cfg.FarFutureEpoch || v.ActivationEpoch() == cfg.FarFutureEpoch ||
+					(v.EffectiveBalance() <= cfg.EjectionBalance && v.Active(epoch)) ||
+					(v.Slashed() && v.WithdrawableEpoch() == epoch+cfg.EpochsPerSlashingsVector/2) {
+					words[i/64] |= 1 << uint(i%64)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return words
+}
+
+func processRegistryUpdates(s abstract.BeaconState, candidates validatorBitmap) error {
 	defer monitor.ObserveElaspedTime(monitor.ProcessRegistryUpdatesTime).End()
 	beaconConfig := s.BeaconConfig()
 	currentEpoch := state.Epoch(s)
@@ -47,7 +104,7 @@ func ProcessRegistryUpdates(s abstract.BeaconState) error {
 	// start also initializing the activation queue.
 	activationQueue := make([]minimizeQueuedValidator, 0)
 	// Process activation eligibility and ejections.
-	for i, validator := range s.ValidatorSet().All(0, s.ValidatorSet().Length()) {
+	for i, validator := range candidates.all(s) {
 		if validator.ActivationEligibilityEpoch() == beaconConfig.FarFutureEpoch && state.IsValidatorEligibleForActivationQueue(s, validator) {
 			if err := s.SetActivationEligibilityEpochForValidatorAtIndex(i, currentEpoch+1); err != nil {
 				return err

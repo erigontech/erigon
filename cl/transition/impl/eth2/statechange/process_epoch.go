@@ -63,11 +63,12 @@ func ProcessEpoch(s abstract.BeaconState) error {
 		return err
 	}
 
-	if err := ProcessRegistryUpdates(s); err != nil {
+	candidates := epochCandidates(s)
+	if err := processRegistryUpdates(s, candidates); err != nil {
 		return err
 	}
 
-	if err := ProcessSlashings(s); err != nil {
+	if err := processSlashings(s, candidates); err != nil {
 		return err
 	}
 
