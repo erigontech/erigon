@@ -79,11 +79,18 @@ func epochCandidates(s abstract.BeaconState) validatorBitmap {
 	if !ok || b.HasRegistryHooks() || b.ValidatorLength() < 32_768 {
 		return nil
 	}
-	validators := b.ValidatorSet()
-	n := validators.Length()
 	cfg := b.BeaconConfig()
 	epoch := state.Epoch(b)
-	words := make([]uint64, (n+63)/64)
+	return scanValidators(b.ValidatorSet(), func(_ int, v solid.ValidatorView) bool {
+		return v.ActivationEligibilityEpoch() == cfg.FarFutureEpoch || v.ActivationEpoch() == cfg.FarFutureEpoch ||
+			(v.EffectiveBalance() <= cfg.EjectionBalance && v.Active(epoch)) ||
+			(v.Slashed() && v.WithdrawableEpoch() == epoch+cfg.EpochsPerSlashingsVector/2)
+	})
+}
+
+func scanValidators(validators *solid.ValidatorSet, match func(int, solid.ValidatorView) bool) validatorBitmap {
+	n := validators.Length()
+	words := make(validatorBitmap, (n+63)/64)
 	workers := min(runtime.GOMAXPROCS(0), len(words))
 	var wg sync.WaitGroup
 	for w := range workers {
@@ -91,9 +98,7 @@ func epochCandidates(s abstract.BeaconState) validatorBitmap {
 			from := int(uint64(w)*uint64(len(words))/uint64(workers)) * 64
 			to := min(int(uint64(w+1)*uint64(len(words))/uint64(workers))*64, n)
 			for i, v := range validators.All(from, to) {
-				if v.ActivationEligibilityEpoch() == cfg.FarFutureEpoch || v.ActivationEpoch() == cfg.FarFutureEpoch ||
-					(v.EffectiveBalance() <= cfg.EjectionBalance && v.Active(epoch)) ||
-					(v.Slashed() && v.WithdrawableEpoch() == epoch+cfg.EpochsPerSlashingsVector/2) {
+				if match(i, v) {
 					words[i/64] |= 1 << uint(i%64)
 				}
 			}

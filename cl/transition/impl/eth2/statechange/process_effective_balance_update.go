@@ -17,9 +17,7 @@
 package statechange
 
 import (
-	"math/bits"
 	"runtime"
-	"sync"
 
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -63,30 +61,15 @@ func ProcessEffectiveBalanceUpdates(s abstract.BeaconState) error {
 		})
 		return err
 	}
-	validators, balances := current.ValidatorSet(), current.Balances()
-	n := validators.Length()
-	words := make([]uint64, (n+63)/64)
-	workers := min(runtime.GOMAXPROCS(0), len(words))
-	var wg sync.WaitGroup
-	for w := range workers {
-		wg.Go(func() {
-			from := w * len(words) / workers * 64
-			to := min((w+1)*len(words)/workers*64, n)
-			for i, v := range validators.All(from, to) {
-				if _, changed := updatedBalance(v, balances.Get(i)); changed {
-					words[i/64] |= 1 << uint(i%64)
-				}
-			}
-		})
-	}
-	wg.Wait()
-	for k, word := range words {
-		for ; word != 0; word &= word - 1 {
-			i := 64*k + bits.TrailingZeros64(word)
-			next, _ := updatedBalance(validators.Get(i), balances.Get(i))
-			if err := s.SetEffectiveBalanceForValidatorAtIndex(i, next); err != nil {
-				return err
-			}
+	balances := current.Balances()
+	words := scanValidators(current.ValidatorSet(), func(i int, v solid.ValidatorView) bool {
+		_, changed := updatedBalance(v, balances.Get(i))
+		return changed
+	})
+	for i, v := range words.all(s) {
+		next, _ := updatedBalance(v, balances.Get(i))
+		if err := s.SetEffectiveBalanceForValidatorAtIndex(i, next); err != nil {
+			return err
 		}
 	}
 	return nil
