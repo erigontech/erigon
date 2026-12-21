@@ -750,10 +750,11 @@ func (h WriteHeader) Deletes() bool { return h.valStatus == ValueDeleted }
 // step of an intra-tx oscillation.
 type VersionedWrite[T any] struct {
 	WriteHeader
-	Val   T
-	orig  T
-	cell  *WriteCell[T]
-	entry *AddressEntry
+	Val       T
+	orig      T
+	cell      *WriteCell[T]
+	entry     *AddressEntry
+	journaled uint64 // storage: journal.slotEpoch of the slot's latest journal entry
 }
 
 // prevFromRecord returns the slot's value before this write, empty if it had none, or nil when

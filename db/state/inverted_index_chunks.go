@@ -343,14 +343,15 @@ func (iit *InvertedIndexRoTx) pruneChunks(ctx context.Context, c kv.RwCursorDupS
 
 // iiChunkStream iterates the txNums of one key: asc [from, to), desc (to, from]; -1 is unbounded.
 type iiChunkStream struct {
-	c     kv.CursorDupSort
-	key   []byte
-	to    int
-	asc   bool
-	limit int
+	c       kv.CursorDupSort
+	key     []byte
+	to      int
+	seekKey [8]byte
+	limit   int
 
 	chunk   iiChunk
 	i       int
+	asc     bool
 	hasNext bool
 	nextN   uint64
 	err     error
@@ -374,9 +375,8 @@ func newIIChunkStream(tx kv.Tx, table string, key []byte, from, to int, asc orde
 
 // seek positions on the first txNum not before t.
 func (s *iiChunkStream) seek(t uint64) {
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], t)
-	v, err := s.c.SeekBothRange(s.key, b[:])
+	binary.BigEndian.PutUint64(s.seekKey[:], t)
+	v, err := s.c.SeekBothRange(s.key, s.seekKey[:])
 	if err != nil {
 		s.err = err
 		return
@@ -503,4 +503,8 @@ func (s *iiChunkStream) Close() {
 		s.c.Close()
 		s.c = nil
 	}
+}
+
+func (s *iiChunkStream) PeekTxNum() (uint64, bool) {
+	return s.nextN, s.err == nil && s.hasNext && s.limit != 0
 }

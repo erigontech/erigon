@@ -391,7 +391,7 @@ func hasEcrecoverVouch(ts *state.TransactionState, signer accounts.Address, inpu
 	copy(preimage[:], ecrecoverVouchPrefix[:])
 	copy(preimage[len(ecrecoverVouchPrefix):], input)
 	key := state.TransientKey(crypto.Keccak256Hash(preimage[:]).U256())
-	vouch := ts.GetTransientState(signer, key)
+	vouch := ts.GetTransientState(signer, &key)
 	return !vouch.IsZero()
 }
 
@@ -903,8 +903,20 @@ func runBn254Pairing(input []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		// A pair with the identity on either side contributes one to the product.
+		if ai.IsInfinity() || bi.IsInfinity() {
+			continue
+		}
 		as = append(as, ai)
 		bs = append(bs, bi)
+	}
+	switch len(as) {
+	case 0:
+		return true32Byte, nil
+	case 1:
+		// The pairing is non-degenerate on the prime-order subgroups the decoding checked,
+		// so one pair of points other than the identity never pairs to one.
+		return false32Byte, nil
 	}
 
 	success, err := bn254.PairingCheck(as, bs)

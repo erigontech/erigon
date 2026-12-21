@@ -14,16 +14,23 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-package state_accessors
+package base_encoding
 
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 )
+
+// ErrHistoryRebuildRequired marks a stored history row that cannot be used and must be rebuilt.
+var ErrHistoryRebuildRequired = errors.New("historical state row needs a rebuild")
+
+func rebuildRequired(reason string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrHistoryRebuildRequired, fmt.Sprintf(reason, args...))
+}
 
 // EncodePQRegistrationsDiff encodes the changes from pre to post. Per list, validators then builders, it holds the
 // new length, the number of entries written and each written entry as its position and bytes, in increasing
@@ -74,7 +81,7 @@ type PQRegistrationsDiff struct {
 // decompressed. The entries stay encoded until the end, so the lists are decoded once, not once per row. out is
 // unchanged on a row error.
 func ApplyPQRegistrationsRows(full []byte, rows []PQRegistrationsDiff, out *solid.PQRegistrations) error {
-	validators, builders, err := base_encoding.SplitPQRegistrations(full, uint64(out.Validators.Cap()), uint64(out.Builders.Cap()))
+	validators, builders, err := SplitPQRegistrations(full, uint64(out.Validators.Cap()), uint64(out.Builders.Cap()))
 	if err != nil {
 		return rebuildRequired("invalid full PQ registrations: %v", err)
 	}
@@ -82,12 +89,8 @@ func ApplyPQRegistrationsRows(full []byte, rows []PQRegistrationsDiff, out *soli
 		validators, builders = bytes.Clone(validators), bytes.Clone(builders)
 	}
 	for _, row := range rows {
-		payload, err := base_encoding.DecompressPQRegistrationsRow(row.Payload)
-		if err != nil {
-			return fmt.Errorf("%w: PQ registrations diff row at slot %d: %w", ErrHistoryRebuildRequired, row.Slot, err)
-		}
-		if validators, builders, err = applyPQDiffPayload(validators, builders, payload, out); err != nil {
-			return fmt.Errorf("PQ registrations diff row at slot %d: %w", row.Slot, err)
+		if validators, builders, err = ApplyPQRegistrationsDiffRow(validators, builders, row, out.Validators.Cap(), out.Builders.Cap()); err != nil {
+			return err
 		}
 	}
 	if err := out.Validators.DecodeSSZStrict(validators, 0); err != nil {
@@ -99,11 +102,24 @@ func ApplyPQRegistrationsRows(full []byte, rows []PQRegistrationsDiff, out *soli
 	return nil
 }
 
-func applyPQDiffPayload(validators, builders, row []byte, out *solid.PQRegistrations) (_, _ []byte, err error) {
-	if validators, row, err = applyPQListDiff(validators, row, solid.SizeValidatorPQRegistration, out.Validators.Cap()); err != nil {
+// ApplyPQRegistrationsDiffRow decompresses a stored diff row and applies it to the encoded validator and builder
+// entries. It may change the entries in place, so the caller must own them.
+func ApplyPQRegistrationsDiffRow(validators, builders []byte, stored PQRegistrationsDiff, validatorLimit, builderLimit int) (_, _ []byte, err error) {
+	row, err := DecompressPQRegistrationsRow(stored.Payload)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: PQ registrations diff row at slot %d: %w", ErrHistoryRebuildRequired, stored.Slot, err)
+	}
+	if validators, builders, err = applyPQDiffPayload(validators, builders, row, validatorLimit, builderLimit); err != nil {
+		return nil, nil, fmt.Errorf("PQ registrations diff row at slot %d: %w", stored.Slot, err)
+	}
+	return validators, builders, nil
+}
+
+func applyPQDiffPayload(validators, builders, row []byte, validatorLimit, builderLimit int) (_, _ []byte, err error) {
+	if validators, row, err = applyPQListDiff(validators, row, solid.SizeValidatorPQRegistration, validatorLimit); err != nil {
 		return nil, nil, err
 	}
-	if builders, row, err = applyPQListDiff(builders, row, solid.SizeBuilderPQRegistration, out.Builders.Cap()); err != nil {
+	if builders, row, err = applyPQListDiff(builders, row, solid.SizeBuilderPQRegistration, builderLimit); err != nil {
 		return nil, nil, err
 	}
 	if len(row) != 0 {
@@ -115,7 +131,7 @@ func applyPQDiffPayload(validators, builders, row []byte, out *solid.PQRegistrat
 // applyPQListDiff applies the list part at the start of row to the encoded entries and returns the new entries and the
 // rest of row.
 func applyPQListDiff(entries, row []byte, size, limit int) ([]byte, []byte, error) {
-	newLen, writes, rest, err := base_encoding.ParsePQListDiff(row, size, limit)
+	newLen, writes, rest, err := ParsePQListDiff(row, size, limit)
 	if err != nil {
 		return nil, nil, rebuildRequired("%v", err)
 	}

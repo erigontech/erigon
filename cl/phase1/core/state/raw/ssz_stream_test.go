@@ -116,6 +116,17 @@ func TestMarshalSSZToReturnsWriterError(t *testing.T) {
 	}
 }
 
+type rejectingValidatorWriter struct{ bytes.Buffer }
+
+func (*rejectingValidatorWriter) WriteValidators(*solid.ValidatorSet) error { return io.ErrClosedPipe }
+
+func TestMarshalSSZToRejectedValidators(t *testing.T) {
+	var w rejectingValidatorWriter
+	n, err := marshalSSZTo(&w, newTestValidators(2))
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Equal(t, w.Len(), n)
+}
+
 type panicEncoder struct{ fakeField }
 
 func (*panicEncoder) EncodeSSZ([]byte) ([]byte, error) { panic("encoder boom") }
