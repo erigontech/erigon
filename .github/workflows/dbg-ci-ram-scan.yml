@@ -8,13 +8,12 @@ defaults:
   run:
     shell: bash
 jobs:
-  scan:
-    timeout-minutes: 90
+  pertest:
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        test-group: [execution-tests, execution-other, consensus, core-rpc, other]
-        commitment_mode: [parallel, v3]
+        pkg: [./cl/persistence/base_encoding, ./cl/phase1/core/state, ./cl/beacon/handler, ./rpc/jsonrpc, ./execution/engineapi/engine_types, ./execution/types]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -24,29 +23,22 @@ jobs:
       - uses: ./.github/actions/setup-erigon
         with:
           cleanup-space: true
-          build-cache-extra-key: ${{ matrix.test-group }}-commitment-${{ matrix.commitment_mode }}
           ramdisk: true
           cache-namespace: test-all-erigon-race
-      - name: Cache ssz_specs tarball
-        if: matrix.test-group == 'consensus'
-        uses: actions/cache@v6
-        with:
-          path: test-fixtures-cache/ssz_specs.tar.gz
-          key: test-fixtures-ssz-${{ runner.os }}-${{ hashFiles('test-fixtures.json') }}
-          restore-keys: |
-            test-fixtures-ssz-${{ runner.os }}-
-      - name: Run tests with RSS probe
+      - name: Peak RSS per test, one process per test
         env:
           SKIP_FLAKY_TESTS: 'true'
           CGO_CFLAGS: -D__BLST_PORTABLE__
-          ERIGON_COMMITMENT_V3: ${{ matrix.commitment_mode == 'v3' && 'true' || 'false' }}
-          TEST_GROUP: ${{ matrix.test-group }}
-          RSS_LOG: ${{ runner.temp }}/rss.log
+          ERIGON_SKIP_CL_SPECTEST: 'true'
+          GOEXPERIMENT: jsonv2
+          GODEBUG: cgocheck=0
+          PKG: ${{ matrix.pkg }}
         run: |
-          (peak=0; while :; do u=$(free -m | awk '/^Mem:/{print $3}'); [ "$u" -gt "$peak" ] && peak=$u && echo "$peak" > "$RUNNER_TEMP/jobpeak"; sleep 2; done) &
-          make test-group TEST_GROUP="$TEST_GROUP" GO_FLAGS="-race -timeout=60m -exec $GITHUB_WORKSPACE/.github/workflows/scripts/rss-exec.py" || echo "TESTS FAILED"
-          echo "JOBPEAK $(cat "$RUNNER_TEMP/jobpeak") MiB used"
-          echo "== top packages (MiB, s)"; grep '^PKG' "$RSS_LOG" | sort -k2 -nr | head -25
-          echo "== top tests (MiB)"; grep '^TEST' "$RSS_LOG" | sort -k2 -nr | head -40
-      - uses: ./.github/actions/cleanup-erigon
-        if: always()
+          go test -race -c -o "$RUNNER_TEMP/pkg.test" "$PKG"
+          cd "$PKG"
+          for t in $("$RUNNER_TEMP/pkg.test" -test.list '.*' | grep -E '^Test'); do
+            /usr/bin/time -f "%M %e" -o "$RUNNER_TEMP/t" "$RUNNER_TEMP/pkg.test" -test.run "^${t}\$" -test.timeout=20m >/dev/null 2>&1 || echo "FAIL $t"
+            read kb s < <(tail -1 "$RUNNER_TEMP/t")
+            echo "TRSS $((kb / 1024)) $s $t" >> "$RUNNER_TEMP/rss"
+          done
+          sort -k2 -nr "$RUNNER_TEMP/rss" | head -30
