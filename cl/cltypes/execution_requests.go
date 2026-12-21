@@ -295,8 +295,7 @@ func (e *ExecutionRequests) HashSSZ() ([32]byte, error) {
 	fields := e.getSchema()
 	var roots [7]any
 	for i, field := range fields {
-		// Gloas and later lists are progressive, so HashSSZ returns their progressive root.
-		root, err := field.(solid.EncodableHashableSSZ).HashSSZ()
+		root, err := field.(interface{ ProgressiveHashSSZ() ([32]byte, error) }).ProgressiveHashSSZ()
 		if err != nil {
 			return [32]byte{}, err
 		}
