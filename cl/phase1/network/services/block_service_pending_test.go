@@ -1695,8 +1695,6 @@ func TestFullGossipQueueKeepsRetryOfValidatedBlock(t *testing.T) {
 	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
 	service, template, signOrphan, expect := newGossipOrphanFixture(t, proposers+1)
 	slot := template.Block.Slot
-	root, err := template.Block.HashSSZ()
-	require.NoError(t, err)
 	// A validated block whose import failed locally is retried without the payload-import claim.
 	service.scheduleBlockForLaterProcessing(template, nil, false, true)
 	expect(slot+1, proposers+1)
@@ -1704,9 +1702,7 @@ func TestFullGossipQueueKeepsRetryOfValidatedBlock(t *testing.T) {
 
 	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, signOrphan(slot+1, proposers+1, 0)))
 
-	value, queued := service.blocksScheduledForLaterExecution.Load([32]byte(root))
-	require.True(t, queued, "the orphan queue must not evict the retry of a validated block")
-	require.NotNil(t, value.(*blockJob).pendingBlockWrite)
+	require.NotNil(t, gossipJob(t, service, template).pendingBlockWrite)
 }
 
 func scheduleOrphan(t *testing.T, service *blockService, block *cltypes.SignedBeaconBlock) *blockJob {
@@ -1715,4 +1711,92 @@ func scheduleOrphan(t *testing.T, service *blockService, block *cltypes.SignedBe
 	require.NoError(t, err)
 	job, _ := service.scheduleBlockRootForLaterProcessing(block, root, nil, false, false, true)
 	return job
+}
+
+func TestGossipRetryReleasesImportClaimItsErrorDoesNotKeep(t *testing.T) {
+	service, child, store, root, job := parkUnknownParentBlockWithBlobsForRetry(t, true, 0)
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	require.NotNil(t, job.finishPayloadImport)
+
+	store.OnBlockErr = errors.New("unrelated retry error")
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+
+	require.EqualError(t, job.lastAttempt.err, "unrelated retry error")
+	require.Nil(t, job.finishPayloadImport)
+	_, finish, ok := store.TryBeginPayloadPreparation(t.Context(), child.Block.Slot, child.Block.Slot+1)
+	require.True(t, ok, "a retry that failed with an error that keeps no claim must not hold the slot")
+	finish()
+
+	store.OnBlockErr = forkchoice.ErrEIP7594ColumnDataNotAvailable
+	service.processScheduledBlock(t.Context(), root, job, time.Now().Add(blockRetryMaxDelay))
+
+	require.NotNil(t, job.finishPayloadImport)
+	require.True(t, store.PayloadImportInProgress(child.Block.Slot))
+}
+
+func TestGossipRetryKeepsImportClaimWhenPublicationAttachesDuringFailingAttempt(t *testing.T) {
+	service, child, store, root, job := parkUnknownParentBlockWithBlobsForRetry(t, true, 0)
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	require.NotNil(t, job.finishPayloadImport)
+	service.forkchoiceStore = &afterOnBlockStore{
+		onBlockErrorStore: &onBlockErrorStore{ForkChoiceStorage: store, err: errors.New("unrelated retry error")},
+		after: func() {
+			service.SchedulePublishedBlockForLaterProcessing(child, func(context.Context) error { return nil })
+		},
+	}
+
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+
+	require.EqualError(t, job.lastAttempt.err, "unrelated retry error")
+	require.NotNil(t, job.finishPayloadImport)
+	require.True(t, store.PayloadImportInProgress(child.Block.Slot))
+}
+
+func TestGossipRetryKeepsImportClaimAttachedDuringAttempt(t *testing.T) {
+	service, child, store, root, job := parkUnknownParentBlockWithBlobsForRetry(t, true, 0)
+	require.Nil(t, job.finishPayloadImport)
+	service.forkchoiceStore = &afterOnBlockStore{
+		onBlockErrorStore: &onBlockErrorStore{ForkChoiceStorage: store, err: errors.New("unrelated retry error")},
+		after: func() {
+			service.scheduleBlockForLaterProcessing(child, nil, true, false)
+		},
+	}
+
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+
+	require.EqualError(t, job.lastAttempt.err, "unrelated retry error")
+	require.NotNil(t, job.finishPayloadImport)
+	require.True(t, store.PayloadImportInProgress(child.Block.Slot))
+}
+
+func TestGossipRetryKeepsImportClaimOfPendingBlockWrite(t *testing.T) {
+	service, child, store, root, job := parkUnknownParentBlockWithBlobsForRetry(t, true, 0)
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	require.NotNil(t, job.finishPayloadImport)
+	job.mu.Lock()
+	job.pendingBlockWrite = child
+	job.mu.Unlock()
+	service.db = &blockDBError{RwDB: service.db, viewErr: context.Canceled}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	service.processScheduledBlock(ctx, root, job, time.Now().Add(blockRetryMaxDelay))
+
+	require.ErrorIs(t, job.lastAttempt.err, context.Canceled)
+	require.NotNil(t, job.pendingBlockWrite)
+	require.NotNil(t, job.finishPayloadImport)
+	require.True(t, store.PayloadImportInProgress(child.Block.Slot))
+}
+
+func TestFailingPublicationAttemptKeepsImportClaim(t *testing.T) {
+	service, child, store, root, job := parkUnknownParentBlockWithBlobsForRetry(t, true, 0)
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	require.NotNil(t, job.finishPayloadImport)
+	service.SchedulePublishedBlockForLaterProcessing(child, func(context.Context) error { return errors.New("publication failed") })
+
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+
+	require.EqualError(t, job.lastAttempt.err, "publication failed")
+	require.NotNil(t, job.finishPayloadImport)
+	require.True(t, store.PayloadImportInProgress(child.Block.Slot))
 }

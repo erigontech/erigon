@@ -76,7 +76,7 @@ const (
 var gossipBlockImportAfterAcceptCounter = metrics.GetOrCreateCounterVec(
 	"caplin_gossip_block_import_after_accept_total",
 	[]string{"result"},
-	"Total outcomes of pre-Gloas gossip block imports that run after the block was accepted, with the final outcome of their retries",
+	"Total outcomes of pre-Gloas gossip block imports that run after the block was accepted; dropped means that the retry job ended without a counted import result",
 )
 
 var gossipBlockImportInlineCounter = metrics.GetOrCreateCounter("caplin_gossip_block_import_inline_total")
@@ -203,6 +203,9 @@ func newFailedBlockJob(block *cltypes.SignedBeaconBlock, store func(context.Cont
 func (job *blockJob) terminateLocked(err error) {
 	if job.terminal {
 		return
+	}
+	if job.afterAccept {
+		gossipBlockImportAfterAcceptCounter.WithLabelValues(string(gossipImportDropped)).Inc()
 	}
 	job.attempt.err = err
 	job.attempt.generation = job.storeGeneration
@@ -490,6 +493,7 @@ const (
 	gossipImportRetry    gossipImportResult = "retry"
 	gossipImportInvalid  gossipImportResult = "invalid"
 	gossipImportPanic    gossipImportResult = "panic"
+	gossipImportDropped  gossipImportResult = "dropped"
 )
 
 // importAfterAccept imports a block the gossip validator has already accepted. It never drops a block: without a free
@@ -2085,6 +2089,10 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 			job.finishPayloadImport = b.forkchoiceStore.BeginPayloadImport(job.block.Block.Slot)
 		}
 	}
+	if gossipImport && latest && !needsImportClaim && job.pendingBlockWrite == nil && !shouldRetainBlockImportClaim(err) {
+		job.finishPayloadImport()
+		job.finishPayloadImport = nil
+	}
 	if terminal {
 		job.completedGeneration = generation
 		job.terminal = true
@@ -2098,14 +2106,19 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 	job.mu.Unlock()
 	failedAsInvalid := gossipImport && errors.Is(blockErr, forkchoice.ErrBlockInvalid) && !shouldBackOffBlockRetry(blockErr) && !isCallerCancellation(ctx, blockErr)
 	if countOutcome {
+		if !gossipImport && !accepted {
+			_, accepted = b.forkchoiceStore.GetHeader(key)
+		}
 		result := gossipImportSkipped
 		switch {
 		case errors.Is(blockErr, errGossipImportPanicked):
 			result = gossipImportPanic
-		case errors.Is(err, forkchoice.ErrBlockInvalid):
+		case gossipImport && errors.Is(err, forkchoice.ErrBlockInvalid):
 			result = gossipImportInvalid
 		case accepted:
 			result = gossipImportImported
+		case err != nil:
+			result = gossipImportDropped
 		}
 		gossipBlockImportAfterAcceptCounter.WithLabelValues(string(result)).Inc()
 	}

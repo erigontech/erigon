@@ -427,15 +427,14 @@ func (s *heldRetriesStore) OnBlock(ctx context.Context, block *cltypes.SignedBea
 	return forkchoice.ErrEIP7594ColumnDataNotAvailable
 }
 
-const heldRetryWaitingID = maxConcurrentGossipBlockImports + 1
-
-// startHeldRetries runs the loop with every retry slot held by a stalled import until finish is sent or closed.
-func startHeldRetries(t *testing.T) (*blockService, *cltypes.SignedBeaconBlock, *heldRetriesStore) {
+// startHeldRetries runs the loop with every retry slot held by a stalled import until finish is sent or closed, then
+// schedules one more block, which waits for a slot.
+func startHeldRetries(t *testing.T) (*blockService, *heldRetriesStore, *cltypes.SignedBeaconBlock, *blockJob) {
 	t.Helper()
 	service, block, store, _ := newAcceptFixture(t)
 	stalling := &heldRetriesStore{
 		onBlockErrorStore: store.onBlockErrorStore,
-		waiting:           common.Hash{heldRetryWaitingID},
+		waiting:           common.Hash{maxConcurrentGossipBlockImports + 1},
 		stalled:           make(chan struct{}, 2*maxConcurrentGossipBlockImports),
 		finish:            make(chan struct{}),
 	}
@@ -452,30 +451,28 @@ func startHeldRetries(t *testing.T) (*blockService, *cltypes.SignedBeaconBlock, 
 	for range maxConcurrentGossipBlockImports {
 		receiveWithin(t, stalling.stalled)
 	}
-	return service, block, stalling
+	queued, job := scheduleBlockCopy(t, service, block, stalling.waiting)
+	return service, stalling, queued, job
 }
 
 func TestLoopExpiresQueuedBlockThatGetsNoRetrySlot(t *testing.T) {
-	service, block, _ := startHeldRetries(t)
-	queued, job := scheduleBlockCopy(t, service, block, common.Hash{heldRetryWaitingID})
-	root, err := queued.Block.HashSSZ()
-	require.NoError(t, err)
+	service, _, queued, job := startHeldRetries(t)
 	job.mu.Lock()
 	job.creationTime = time.Now().Add(-blockJobExpiry - time.Second)
 	job.mu.Unlock()
 
 	require.Eventually(t, func() bool {
-		_, found := service.blocksScheduledForLaterExecution.Load(root)
-		return !found
+		return !isScheduled(t, service, queued)
 	}, 2*time.Second, time.Millisecond, "a queued block without a retry slot must still expire")
 }
 
 func TestLoopAdmitsQueuedBlockBeforeStalledRetriesRunAgain(t *testing.T) {
-	service, block, stalling := startHeldRetries(t)
-	scheduleBlockCopy(t, service, block, common.Hash{heldRetryWaitingID})
+	_, stalling, _, _ := startHeldRetries(t)
 	time.Sleep(3 * blockJobsIntervalTick)
 	for range maxConcurrentGossipBlockImports {
 		stalling.finish <- struct{}{}
+		// A stalled retry may take its slot back within the same scan, so offer one slot at a time across several ticks.
+		time.Sleep(2 * blockJobsIntervalTick)
 	}
 
 	require.Eventually(t, func() bool { return stalling.waitingCalls.Load() > 0 }, 2*time.Second, time.Millisecond, "a block that waited during the stall must run before the stalled retries take the slots again")
@@ -661,14 +658,13 @@ func TestPanicAfterForkChoiceAcceptsBlockKeepsTheWrite(t *testing.T) {
 				waitForGossipImports(t, service)
 			}
 			require.False(t, blockPersisted(t, service, root))
-			value, queued := service.blocksScheduledForLaterExecution.Load([32]byte(root))
-			require.True(t, queued)
-			require.NotNil(t, value.(*blockJob).pendingBlockWrite)
+			job := serviceJob(t, service, root)
+			require.NotNil(t, job.pendingBlockWrite)
 
-			service.processScheduledBlock(t.Context(), root, value.(*blockJob), time.Now().Add(2*blockRetryMaxDelay))
+			service.processScheduledBlock(t.Context(), root, job, time.Now().Add(2*blockRetryMaxDelay))
 
 			require.True(t, blockPersisted(t, service, root))
-			_, queued = service.blocksScheduledForLaterExecution.Load([32]byte(root))
+			_, queued := service.blocksScheduledForLaterExecution.Load([32]byte(root))
 			require.False(t, queued)
 		})
 	}
@@ -688,12 +684,11 @@ func TestRepeatedWritePanicWithPublicationAttachedIsRecovered(t *testing.T) {
 		return nil
 	})
 
+	var attempt *blockJobAttempt
 	require.NotPanics(t, func() {
-		service.processScheduledBlock(t.Context(), root, job, time.Now().Add(2*blockRetryMaxDelay))
+		attempt = service.processScheduledBlock(t.Context(), root, job, time.Now().Add(2*blockRetryMaxDelay))
 	})
-	job.mu.Lock()
-	require.ErrorIs(t, job.lastAttempt.err, errBlockStorage, "a write panic must take the storage backoff")
-	job.mu.Unlock()
+	require.ErrorIs(t, attempt.err, errBlockStorage, "a write panic must take the storage backoff")
 	require.False(t, blockPersisted(t, service, root))
 	service.processScheduledBlock(t.Context(), root, job, time.Now().Add(4*blockRetryMaxDelay))
 
@@ -711,26 +706,20 @@ func TestProcessMessageRetriesBlockAfterPanicInBackgroundImport(t *testing.T) {
 	receiveWithin(t, store.entered)
 	waitForGossipImports(t, service)
 
-	value, queued := service.blocksScheduledForLaterExecution.Load(root)
-	require.True(t, queued)
-	service.processScheduledBlock(t.Context(), root, value.(*blockJob), time.Now())
-	_, queued = service.blocksScheduledForLaterExecution.Load(root)
+	service.processScheduledBlock(t.Context(), root, serviceJob(t, service, root), time.Now())
+	_, queued := service.blocksScheduledForLaterExecution.Load(root)
 	require.False(t, queued, "a block that panics again is dropped")
 }
 
 type panicAfterAcceptStore struct {
 	*onBlockErrorStore
-	panicked atomic.Bool
 }
 
 func (s *panicAfterAcceptStore) OnBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvaiability bool) error {
 	if err := s.onBlockErrorStore.OnBlock(ctx, block, newPayload, fullValidation, checkDataAvaiability); err != nil {
 		return err
 	}
-	if s.panicked.CompareAndSwap(false, true) {
-		panic("panic after fork choice accepted the block")
-	}
-	return nil
+	panic("panic after fork choice accepted the block")
 }
 
 func TestPanicAfterForkChoiceStoresHeaderKeepsTheWrite(t *testing.T) {
@@ -745,11 +734,10 @@ func TestPanicAfterForkChoiceStoresHeaderKeepsTheWrite(t *testing.T) {
 				require.NoError(t, service.ProcessMessage(t.Context(), nil, block))
 				waitForGossipImports(t, service)
 			}
-			value, queued := service.blocksScheduledForLaterExecution.Load([32]byte(root))
-			require.True(t, queued)
-			require.NotNil(t, value.(*blockJob).pendingBlockWrite, "a block that fork choice holds must keep its write")
+			job := serviceJob(t, service, root)
+			require.NotNil(t, job.pendingBlockWrite, "a block that fork choice holds must keep its write")
 
-			service.processScheduledBlock(t.Context(), root, value.(*blockJob), time.Now().Add(2*blockRetryMaxDelay))
+			service.processScheduledBlock(t.Context(), root, job, time.Now().Add(2*blockRetryMaxDelay))
 
 			require.True(t, blockPersisted(t, service, root))
 		})
@@ -772,12 +760,11 @@ func TestAcceptedImportRetryCountsItsOutcome(t *testing.T) {
 			} else {
 				service.scheduleBlockForLaterProcessing(block, nil, true, false)
 			}
-			value, queued := service.blocksScheduledForLaterExecution.Load([32]byte(root))
-			require.True(t, queued)
+			job := serviceJob(t, service, root)
 			store.onBlockErrorStore.err = fmt.Errorf("%w: bad block", forkchoice.ErrBlockInvalid)
 			before := invalid.GetValue()
 
-			service.processScheduledBlock(t.Context(), root, value.(*blockJob), time.Now().Add(2*blockRetryMaxDelay))
+			service.processScheduledBlock(t.Context(), root, job, time.Now().Add(2*blockRetryMaxDelay))
 
 			want := before
 			if tc.accepted {
@@ -786,4 +773,102 @@ func TestAcceptedImportRetryCountsItsOutcome(t *testing.T) {
 			require.Equal(t, want, invalid.GetValue())
 		})
 	}
+}
+
+var afterAcceptResults = []gossipImportResult{gossipImportImported, gossipImportSkipped, gossipImportWaiting, gossipImportRetry, gossipImportInvalid, gossipImportPanic, gossipImportDropped}
+
+func afterAcceptCounts() map[gossipImportResult]float64 {
+	counts := make(map[gossipImportResult]float64, len(afterAcceptResults))
+	for _, result := range afterAcceptResults {
+		counts[result] = gossipBlockImportAfterAcceptCounter.WithLabelValues(string(result)).GetValue()
+	}
+	return counts
+}
+
+func requireCountedOnce(t *testing.T, before map[gossipImportResult]float64, want gossipImportResult) {
+	t.Helper()
+	after := afterAcceptCounts()
+	for _, result := range afterAcceptResults {
+		wantDelta := 0.0
+		if result == want {
+			wantDelta = 1
+		}
+		require.Equal(t, wantDelta, after[result]-before[result], "counter %q", result)
+	}
+}
+
+func parkAfterAcceptJob(t *testing.T) (*blockService, *cltypes.SignedBeaconBlock, *blockingOnBlockStore, common.Hash, *blockJob) {
+	t.Helper()
+	service, block, store, root := newAcceptFixture(t)
+	service.forkchoiceStore = store.onBlockErrorStore
+	store.onBlockErrorStore.err = forkchoice.ErrMissingSegment
+	require.NoError(t, service.ProcessMessage(t.Context(), nil, block))
+	waitForGossipImports(t, service)
+	job := serviceJob(t, service, root)
+	job.mu.Lock()
+	require.True(t, job.afterAccept)
+	job.mu.Unlock()
+	return service, block, store, root, job
+}
+
+func TestPublicationEndingAfterAcceptJobCountsItsOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		storeErr     error
+		inForkChoice bool
+		want         gossipImportResult
+	}{
+		{name: "store imports the block", inForkChoice: true, want: gossipImportImported},
+		{name: "invalid but already in fork choice", storeErr: forkchoice.ErrBlockInvalid, inForkChoice: true, want: gossipImportImported},
+		{name: "invalid and not in fork choice", storeErr: forkchoice.ErrBlockInvalid, want: gossipImportDropped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, block, store, root, job := parkAfterAcceptJob(t)
+			service.SchedulePublishedBlockForLaterProcessing(block, func(context.Context) error {
+				if tc.inForkChoice {
+					store.headers.Store(root, block.SignedBeaconBlockHeader().Header)
+				}
+				if tc.storeErr != nil {
+					return fmt.Errorf("%w: store failed", tc.storeErr)
+				}
+				return nil
+			})
+			before := afterAcceptCounts()
+
+			service.processScheduledBlock(t.Context(), root, job, time.Now().Add(2*blockRetryMaxDelay))
+
+			requireCountedOnce(t, before, tc.want)
+		})
+	}
+}
+
+func TestAfterAcceptJobEndedWithoutAttemptCountsDropped(t *testing.T) {
+	t.Run("expired", func(t *testing.T) {
+		service, _, _, root, job := parkAfterAcceptJob(t)
+		before := afterAcceptCounts()
+		expired := job.creationTime.Add(blockJobExpiry + time.Second)
+
+		service.processScheduledBlock(t.Context(), root, job, expired)
+		service.processScheduledBlock(t.Context(), root, job, expired)
+
+		requireCountedOnce(t, before, gossipImportDropped)
+	})
+	t.Run("expired without afterAccept", func(t *testing.T) {
+		service, block, _, root := newAcceptFixture(t)
+		job, _ := service.scheduleBlockForLaterProcessing(block, nil, true, false)
+		before := afterAcceptCounts()
+
+		service.processScheduledBlock(t.Context(), root, job, job.creationTime.Add(blockJobExpiry+time.Second))
+
+		requireCountedOnce(t, before, "")
+	})
+	t.Run("stopped", func(t *testing.T) {
+		service, _, _, _, _ := parkAfterAcceptJob(t)
+		before := afterAcceptCounts()
+
+		service.stopPublishedBlockJobs()
+		service.stopPublishedBlockJobs()
+
+		requireCountedOnce(t, before, gossipImportDropped)
+	})
 }
