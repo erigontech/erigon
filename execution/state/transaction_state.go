@@ -2406,9 +2406,6 @@ func (ts *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 		if _, ok := replaced[addr]; ok {
 			continue // withholdCreatedEmptyAccounts settled an absent one, and one that existed keeps a balance
 		}
-		if credit := ts.deferredCredits[addr]; !credit.IsZero() {
-			continue
-		}
 		if empty, known := createdSelfDestructEmpty(writes, realSelfDestruct, addr); known {
 			if empty {
 				writes.SetContractRemoval(addr, ts.Version())

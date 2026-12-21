@@ -167,8 +167,7 @@ func checkParallelHubCredit(t *testing.T, tc hubCreditCase) {
 
 func TestParallelDeferredCreditSelfdestructMatchesSerial(t *testing.T) {
 	beneficiary := common.HexToAddress("0x000000000000000000000000000000000000f001")
-	code := append([]byte{0x73}, beneficiary[:]...)
-	code = append(code, 0xff)
+	code := program.New().Selfdestruct(beneficiary).Bytes()
 	checkParallelHubCredit(t, hubCreditCase{code: code, beneficiary: &beneficiary})
 }
 
@@ -194,8 +193,7 @@ func TestParallelRepeatedHubCreditMatchesSerial(t *testing.T) {
 
 func TestParallelDeferredCreditsThenPreCancunDestructMatchesSerial(t *testing.T) {
 	beneficiary := common.HexToAddress("0x000000000000000000000000000000000000f002")
-	hubCode := append([]byte{0x34, 0x15, 0x60, 0x06, 0x57, 0x00, 0x5b, 0x73}, beneficiary[:]...)
-	hubCode = append(hubCode, 0xff)
+	hubCode := program.New().Op(vm.CALLVALUE, vm.ISZERO).Push(6).Op(vm.JUMPI, vm.STOP, vm.JUMPDEST).Selfdestruct(beneficiary).Bytes()
 	const n, destructAt = 20, 10
 	alloc := types.GenesisAlloc{
 		parallelHub: {Balance: big.NewInt(100), Code: hubCode},

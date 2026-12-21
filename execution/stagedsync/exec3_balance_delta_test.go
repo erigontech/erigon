@@ -443,7 +443,7 @@ func TestParallelBalanceDeltaTopLevelCredit(t *testing.T) {
 	fx := balanceCreditFixture(t, txs)
 	block, err := fx.Block()
 	require.NoError(t, err)
-	code := []byte{0x60, 0x00, 0x50, 0x00}
+	code := program.New().Push(0).Op(vm.POP, vm.STOP).Bytes()
 	account := fx.Accounts[counterAddr]
 	account.CodeHash = crypto.Keccak256Hash(code)
 	fx.Accounts[counterAddr] = account
