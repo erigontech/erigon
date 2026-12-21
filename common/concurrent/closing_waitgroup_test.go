@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 func TestClosingWaitGroup_BeginCloseIdempotent(t *testing.T) {
@@ -164,4 +165,45 @@ func TestClosingWaitGroup_WaitWithoutClose(t *testing.T) {
 			t.Fatal("Wait did not return after Done")
 		}
 	})
+}
+
+// Callers refused after BeginClose must not keep the count above 0, or Wait never returns.
+func TestClosingWaitGroup_RefusedTryAddsDoNotBlockWait(t *testing.T) {
+	var g ClosingWaitGroup
+	if !g.TryAdd() {
+		t.Fatal("TryAdd should succeed")
+	}
+	g.BeginClose()
+	stop := make(chan struct{})
+	var spinners sync.WaitGroup
+	for range 64 {
+		spinners.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if g.TryAdd() {
+					t.Error("TryAdd succeeded after BeginClose")
+					g.Done()
+				}
+			}
+		})
+	}
+	defer func() {
+		close(stop)
+		spinners.Wait()
+	}()
+	g.Done()
+	waited := make(chan struct{})
+	go func() {
+		g.Wait()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait is blocked by refused TryAdds")
+	}
 }

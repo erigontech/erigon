@@ -17,6 +17,7 @@
 package concurrent
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -57,6 +58,31 @@ func TestPoolParallelLosesNothing(t *testing.T) {
 	for range 16 {
 		wg.Go(func() {
 			for range 10_000 {
+				if v, ok := p.Get(); ok && !p.Put(v) {
+					refused.Add(1)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	require.Equal(t, size, p.Len()+int(refused.Load()))
+}
+
+// GOMAXPROCS can grow after NewNonDroppingPool, so currentP can exceed the shard count.
+func TestNonDroppingPoolGOMAXPROCSGrows(t *testing.T) {
+	prev := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(prev)
+	const size = 8
+	p := NewNonDroppingPool[*int](size)
+	runtime.GOMAXPROCS(16)
+	for range size {
+		require.True(t, p.Put(new(int)))
+	}
+	var refused atomic.Int64
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			for range 5_000 {
 				if v, ok := p.Get(); ok && !p.Put(v) {
 					refused.Add(1)
 				}
