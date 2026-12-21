@@ -323,6 +323,8 @@ func TestPruneStateBuildersReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 	defer compressor.Close()
 
 	expected := make(map[uint64][]byte, len(targets))
+	var slotDataRow bytes.Buffer
+	require.NoError(t, (&state_accessors.SlotData{Version: clparams.BellatrixVersion, Eth1Data: &cltypes.Eth1Data{}, Fork: &cltypes.Fork{}}).Serialize(&slotDataRow))
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 		previous := newBuildersList()
 		current := []cltypes.Builder{{Balance: 1}, {Balance: 2}}
@@ -344,8 +346,13 @@ func TestPruneStateBuildersReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 			if err := tx.Put(kv.Builders, key, row.Bytes()); err != nil {
 				return err
 			}
-			if err := tx.Put(kv.SlotData, key, []byte{1}); err != nil {
+			if err := tx.Put(kv.SlotData, key, slotDataRow.Bytes()); err != nil {
 				return err
+			}
+			if slot%clparams.MainnetBeaconConfig.SlotsPerEpoch == 0 {
+				if err := tx.Put(kv.ValidatorEffectiveBalance, key, []byte{1}); err != nil {
+					return err
+				}
 			}
 			if slices.Contains(targets, slot) {
 				encoded, err := post.EncodeSSZ(nil)
