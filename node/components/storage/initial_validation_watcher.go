@@ -40,6 +40,12 @@ var initialValidationPollInterval = 2 * time.Second
 // have to be greppable without turning on Debug.
 var initialValidationStallReport = 5 * time.Minute
 
+// stuckPauseSweeps is how many of the lifecycle driver's sweeps a file may
+// stay paused on one reason before the first-publish gate stops waiting for
+// it. A legitimate pause clears within a sweep or two; one that survives this
+// many is waiting on state that is not coming.
+const stuckPauseSweeps = 10
+
 // fileSettleState tracks one file's progress through the watcher.
 type fileSettleState int
 
@@ -148,6 +154,22 @@ func (p *Provider) watchInitialValidation(ctx context.Context, downloadsComplete
 				continue
 			}
 			if !p.LifecycleDriver.IsQuarantined(name) {
+				if sweeps, paused := p.LifecycleDriver.PausedSweeps(name); paused && sweeps >= stuckPauseSweeps {
+					// A pause never ticks the quarantine counter, so nothing
+					// else ends this wait. Re-fetching cannot help either: the
+					// validator wants state, not bytes.
+					if policy == snapshotsync.RevalidationStop {
+						p.logger.Error("[storage] halting first manifest publish: validator pause is not clearing",
+							"file", name, "sweeps", sweeps, "policy", policy.String())
+						return
+					}
+					if status[name] != settleFailed {
+						p.logger.Warn("[storage] validator pause is not clearing; excluding file from first manifest",
+							"file", name, "sweeps", sweeps)
+					}
+					status[name] = settleFailed
+					continue
+				}
 				// Still indexing / validating — keep waiting. Carry the
 				// state: which files are stuck and how far each one got is
 				// the whole question when this gate does not clear.

@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/node/components/storage/lifecycle"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
+	"github.com/erigontech/erigon/node/components/storage/validation"
 )
 
 // TestWatchInitialValidation pins the settle-watcher's gate: it holds
@@ -268,4 +269,52 @@ func TestWatchInitialValidation_DoesNotWaitForABlockRangeWithNoBinding(t *testin
 	require.Eventually(t, func() bool { return done.Load() == 1 },
 		2*time.Second, 10*time.Millisecond,
 		"the gate must not wait on a block range whose binding needs a step that has not closed")
+}
+
+// A validator that keeps pausing leaves a file neither Advertisable nor
+// quarantined — the one state the gate has no exit for, because a pause
+// deliberately never ticks the quarantine counter. The node must still come
+// up: a pause that stops making progress excludes its file from the first
+// manifest instead of holding the publish forever.
+func TestWatchInitialValidation_APauseThatNeverClearsDoesNotHoldTheGate(t *testing.T) {
+	old := initialValidationPollInterval
+	initialValidationPollInterval = 10 * time.Millisecond
+	t.Cleanup(func() { initialValidationPollInterval = old })
+
+	bus := event.NewEventBus(nil)
+	inv := snapshot.NewInventory()
+	stuck := "v1-000000-000500-headers.seg"
+	e := &snapshot.FileEntry{Name: stuck, Local: true}
+	snapshot.PopulateFromName(e)
+	require.NoError(t, inv.AddFile(e))
+
+	driver := &lifecycle.Driver{
+		Inv:           inv,
+		SweepInterval: 10 * time.Millisecond,
+		OnValidation: func(context.Context, *snapshot.FileEntry) error {
+			return fmt.Errorf("header 500 not imported: %w", validation.ErrPause)
+		},
+	}
+	require.NoError(t, driver.Start(context.Background()))
+	t.Cleanup(driver.Stop)
+
+	p := &Provider{
+		eventBus:        bus,
+		Inventory:       inv,
+		LifecycleDriver: driver,
+		logger:          log.Root(),
+	}
+
+	var done atomic.Int32
+	require.NoError(t, bus.Subscribe(func(flow.InitialValidationComplete) { done.Add(1) }))
+
+	inv.AdvanceTo(stuck, snapshot.LifecycleIndexed)
+
+	downloadsComplete := make(chan struct{})
+	close(downloadsComplete)
+	startWatcher(t, p, downloadsComplete, map[string]struct{}{stuck: {}})
+
+	require.Eventually(t, func() bool { return done.Load() == 1 }, 10*time.Second, 20*time.Millisecond,
+		"the gate must clear: a pause that never clears cannot hold the first publish forever")
+	require.False(t, driver.IsQuarantined(stuck), "a pause is not a validation failure")
 }

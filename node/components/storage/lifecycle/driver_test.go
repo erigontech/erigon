@@ -295,3 +295,49 @@ func TestDriver_V4StateFileNeverValidated(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, snapshot.LifecycleIndexed, state, "a v4 file stays at Indexed")
 }
+
+// A pause is recorded whichever stage gives it. OnValidation was the only
+// stage that left any trace, so a file paused in OnIndexing was indistinguish-
+// able from one making progress.
+func TestDriver_PausedSweepsCountsAPauseFromAnyStage(t *testing.T) {
+	for _, tc := range []struct {
+		stage string
+		wire  func(d *Driver, pause func() error)
+		from  snapshot.LifecycleState
+		name  string
+	}{
+		{"OnIndexing", func(d *Driver, pause func() error) {
+			d.OnIndexing = func(context.Context, *snapshot.FileEntry) error { return pause() }
+		}, snapshot.LifecycleDownloaded, "v1-000000-000500-headers.seg"},
+		{"OnValidation", func(d *Driver, pause func() error) {
+			d.OnValidation = func(context.Context, *snapshot.FileEntry) error { return pause() }
+		}, snapshot.LifecycleIndexed, "v1-000000-000500-headers.seg"},
+		{"OnMetaReady", func(d *Driver, pause func() error) {
+			d.OnMetaReady = func(context.Context, *snapshot.FileEntry) error { return pause() }
+		}, snapshot.LifecycleDownloaded, "erigondb.toml"},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			inv := snapshot.NewInventory()
+			name := tc.name
+			e := &snapshot.FileEntry{Name: name, Local: true}
+			snapshot.PopulateFromName(e)
+			require.NoError(t, inv.AddFile(e))
+
+			d := &Driver{Inv: inv, SweepInterval: 10 * time.Millisecond}
+			tc.wire(d, func() error {
+				return fmt.Errorf("waiting on state: %w", validation.ErrPause)
+			})
+			require.NoError(t, d.Start(context.Background()))
+			t.Cleanup(d.Stop)
+
+			inv.AdvanceTo(name, tc.from)
+
+			require.Eventually(t, func() bool {
+				sweeps, paused := d.PausedSweeps(name)
+				return paused && sweeps >= 3
+			}, 5*time.Second, 10*time.Millisecond,
+				"a pause at %s must be recorded and counted", tc.stage)
+			require.False(t, d.IsQuarantined(name), "a pause is not a failure")
+		})
+	}
+}

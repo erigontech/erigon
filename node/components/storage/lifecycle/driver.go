@@ -155,13 +155,11 @@ type Driver struct {
 	// file is often a sibling of the entry whose transition was dispatched,
 	// and remediation applied to the entry cannot heal it.
 	quarantineBlame map[string]string
-	// pauseLogged records (file, pause-reason) tuples we've already
-	// Info-logged, so a validator that keeps pausing for the same
-	// reason across sweeps only surfaces once — enough for an operator
-	// to see the missing dependency, without the per-sweep spam a
-	// blanket Info-level pause log produces (thousands per second on
-	// cold boot with many paused files).
-	pauseLogged map[string]bool
+	// paused records, per file, the reason a validator last paused on and the
+	// sweep it was first given. A pause is neither progress nor failure, so
+	// nothing else bounds it; the reason is part of the record because a
+	// reason that changes is progress.
+	paused map[string]pauseRecord
 
 	// orphanedMembers records, from the most recent sweep, members still on
 	// disk whose primary has left it. An accessor without the bytes it
@@ -207,25 +205,45 @@ func (d *Driver) Start(ctx context.Context) error {
 	return nil
 }
 
-// logFirstPauseSeen surfaces at Info the first time a given (file,
-// pause-reason) is observed, and stays at Debug for subsequent sweeps
-// of the same tuple. Under lock — pauseLogged is not otherwise
-// guarded.
-func (d *Driver) logFirstPauseSeen(name string, err error, logger log.Logger) {
+type pauseRecord struct {
+	reason string
+	since  uint64
+}
+
+// notePause records a validator's pause and surfaces the first sight of a
+// given (file, reason) at Info. Later sweeps of the same tuple stay at Debug:
+// a blocked validator would otherwise emit hundreds of Info lines per second
+// on cold boot.
+func (d *Driver) notePause(name, stage string, err error, logger log.Logger) {
 	reason := err.Error()
-	key := name + "\x00" + reason
 	d.mu.Lock()
-	if d.pauseLogged == nil {
-		d.pauseLogged = make(map[string]bool)
+	if d.paused == nil {
+		d.paused = make(map[string]pauseRecord)
 	}
-	seen := d.pauseLogged[key]
-	if !seen {
-		d.pauseLogged[key] = true
+	prev, had := d.paused[name]
+	fresh := !had || prev.reason != reason
+	if fresh {
+		d.paused[name] = pauseRecord{reason: reason, since: d.sweepEpoch}
 	}
 	d.mu.Unlock()
-	if !seen {
-		logger.Info("[storage-lifecycle] OnValidation paused (first-seen)", "name", name, "err", err)
+	if fresh {
+		logger.Info("[storage-lifecycle] paused (first-seen)", "name", name, "stage", stage, "err", err)
+		return
 	}
+	logger.Debug("[storage-lifecycle] paused", "name", name, "stage", stage, "err", err)
+}
+
+// PausedSweeps reports how many sweeps a file has been paused on one reason.
+// A caller with nothing else left to wait on reads a growing count as a pause
+// that is not going to clear.
+func (d *Driver) PausedSweeps(name string) (uint64, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	rec, ok := d.paused[name]
+	if !ok {
+		return 0, false
+	}
+	return d.sweepEpoch - rec.since, true
 }
 
 // Stop signals the driver to shut down and waits for the sweep loop to
@@ -595,7 +613,7 @@ func (d *Driver) dispatch(ctx context.Context, e *snapshot.FileEntry, logger log
 				logger.Debug("[storage-lifecycle] dispatch OnMetaReady", "name", e.Name, "kind", e.Kind)
 				if err := d.OnMetaReady(ctx, e); err != nil {
 					if errors.Is(err, validation.ErrPause) {
-						logger.Debug("[storage-lifecycle] OnMetaReady paused (transient)", "name", e.Name, "err", err)
+						d.notePause(e.Name, "OnMetaReady", err, logger)
 						return
 					}
 					logger.Debug("[storage-lifecycle] OnMetaReady failed", "name", e.Name, "err", err)
@@ -617,7 +635,7 @@ func (d *Driver) dispatch(ctx context.Context, e *snapshot.FileEntry, logger log
 		logger.Debug("[storage-lifecycle] dispatch OnIndexing", "name", e.Name)
 		if err := d.OnIndexing(ctx, e); err != nil {
 			if errors.Is(err, validation.ErrPause) {
-				logger.Debug("[storage-lifecycle] OnIndexing paused (transient)", "name", e.Name, "err", err)
+				d.notePause(e.Name, "OnIndexing", err, logger)
 				return
 			}
 			logger.Debug("[storage-lifecycle] OnIndexing failed", "name", e.Name, "err", err)
@@ -642,13 +660,7 @@ func (d *Driver) dispatch(ctx context.Context, e *snapshot.FileEntry, logger log
 				// progress nor failure. Don't tick the per-file
 				// quarantine counter, and don't clear prior real
 				// failures either. Next sweep retries.
-				logger.Debug("[storage-lifecycle] OnValidation paused (transient)", "name", e.Name, "err", err)
-				// First-time-seen (file, pause-reason) surfaces at Info
-				// so an operator sees which dependency the validator is
-				// blocked on. Subsequent sweeps for the same tuple stay
-				// at Debug — a blocked validator would otherwise emit
-				// hundreds of Info lines per second on cold boot.
-				d.logFirstPauseSeen(e.Name, err, logger)
+				d.notePause(e.Name, "OnValidation", err, logger)
 				return
 			}
 			logger.Debug("[storage-lifecycle] OnValidation failed", "name", e.Name, "err", err)
@@ -669,6 +681,7 @@ func (d *Driver) recordFailure(name, phase string, cause error, logger log.Logge
 		threshold = defaultQuarantineThreshold
 	}
 	d.mu.Lock()
+	delete(d.paused, name)
 	if d.failures == nil {
 		d.failures = make(map[string]int)
 	}
@@ -704,6 +717,7 @@ func (d *Driver) clearFailure(name string) {
 	delete(d.failures, name)
 	delete(d.quarantined, name)
 	delete(d.quarantineBlame, name)
+	delete(d.paused, name)
 }
 
 // clearFailures bulk-clears under one lock acquisition. Short-circuits
@@ -715,13 +729,14 @@ func (d *Driver) clearFailures(names []string) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if len(d.failures) == 0 && len(d.quarantined) == 0 {
+	if len(d.failures) == 0 && len(d.quarantined) == 0 && len(d.paused) == 0 {
 		return
 	}
 	for _, name := range names {
 		delete(d.failures, name)
 		delete(d.quarantined, name)
 		delete(d.quarantineBlame, name)
+		delete(d.paused, name)
 	}
 }
 
