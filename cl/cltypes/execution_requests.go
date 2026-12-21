@@ -120,61 +120,73 @@ func progressiveRequestDecodeLimit(bytesPerElement int) int {
 	return int(clparams.MaxChunkSize) / bytesPerElement
 }
 
+// requestList is a request list of the container with its progressive root, which Gloas and later forks hash.
+type requestList struct {
+	list            solid.EncodableHashableSSZ
+	progressiveRoot func() ([32]byte, error)
+}
+
+func newRequestList[T solid.EncodableHashableSSZ](list *solid.ListSSZ[T]) requestList {
+	return requestList{list: list, progressiveRoot: func() ([32]byte, error) { return list.HashSSZProgressive(nil) }}
+}
+
+// fields returns the request lists in container position order. A fork has the first width() of them.
+func (e *ExecutionRequests) fields() []requestList {
+	return []requestList{
+		newRequestList(e.Deposits),
+		newRequestList(e.Withdrawals),
+		newRequestList(e.Consolidations),
+		newRequestList(e.BuilderDeposits),
+		newRequestList(e.BuilderExits),
+		newRequestList(e.ValidatorPQRegistrations),
+		newRequestList(e.BuilderPQRegistrations),
+	}[:e.width()]
+}
+
+func (e *ExecutionRequests) width() int {
+	if e.effectiveVersion() < clparams.GloasVersion {
+		return 3
+	}
+	if !e.isHeze() {
+		return 5
+	}
+	return 7
+}
+
+func (e *ExecutionRequests) getSchema() []any {
+	fields := e.fields()
+	schema := make([]any, len(fields))
+	for i, field := range fields {
+		schema[i] = field.list
+	}
+	return schema
+}
+
 func (e *ExecutionRequests) EncodingSizeSSZ() int {
 	e.ensureLists()
 	// Every field is a dynamic list, so each contributes a 4-byte offset.
 	const dynamicOffsetSize = 4
-	size := 3*dynamicOffsetSize +
-		e.Deposits.EncodingSizeSSZ() +
-		e.Withdrawals.EncodingSizeSSZ() +
-		e.Consolidations.EncodingSizeSSZ()
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return size
+	size := 0
+	for _, field := range e.fields() {
+		size += dynamicOffsetSize + field.list.EncodingSizeSSZ()
 	}
-	size += 2*dynamicOffsetSize +
-		e.BuilderDeposits.EncodingSizeSSZ() +
-		e.BuilderExits.EncodingSizeSSZ()
-	if !e.isHeze() {
-		return size
-	}
-	return size +
-		2*dynamicOffsetSize +
-		e.ValidatorPQRegistrations.EncodingSizeSSZ() +
-		e.BuilderPQRegistrations.EncodingSizeSSZ()
+	return size
 }
 
 func (e *ExecutionRequests) EncodeSSZ(buf []byte) ([]byte, error) {
 	e.ensureLists()
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return ssz2.MarshalSSZ(buf, e.Deposits, e.Withdrawals, e.Consolidations)
-	}
-	if !e.isHeze() {
-		return ssz2.MarshalSSZ(buf, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits)
-	}
-	return ssz2.MarshalSSZ(buf, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits, e.ValidatorPQRegistrations, e.BuilderPQRegistrations)
+	return ssz2.MarshalSSZ(buf, e.getSchema()...)
 }
 
 func (e *ExecutionRequests) DecodeSSZ(buf []byte, version int) error {
 	e.initializeDecodeLists(version)
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return ssz2.UnmarshalSSZ(buf, version, e.Deposits, e.Withdrawals, e.Consolidations)
-	}
-	if !e.isHeze() {
-		return ssz2.UnmarshalSSZ(buf, version, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits)
-	}
-	return ssz2.UnmarshalSSZ(buf, version, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits, e.ValidatorPQRegistrations, e.BuilderPQRegistrations)
+	return ssz2.UnmarshalSSZ(buf, version, e.getSchema()...)
 }
 
 // DecodeSSZStrict decodes execution requests using canonical SSZ rules.
 func (e *ExecutionRequests) DecodeSSZStrict(buf []byte, version int) error {
 	e.initializeDecodeLists(version)
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return ssz2.UnmarshalSSZStrict(buf, version, e.Deposits, e.Withdrawals, e.Consolidations)
-	}
-	if !e.isHeze() {
-		return ssz2.UnmarshalSSZStrict(buf, version, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits)
-	}
-	return ssz2.UnmarshalSSZStrict(buf, version, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits, e.ValidatorPQRegistrations, e.BuilderPQRegistrations)
+	return ssz2.UnmarshalSSZStrict(buf, version, e.getSchema()...)
 }
 
 func (e *ExecutionRequests) initializeDecodeLists(version int) {
@@ -297,40 +309,18 @@ func (e *ExecutionRequests) Clone() clonable.Clonable {
 func (e *ExecutionRequests) HashSSZ() ([32]byte, error) {
 	e.ensureLists()
 	if e.effectiveVersion() < clparams.GloasVersion {
-		return merkle_tree.HashTreeRoot(e.Deposits, e.Withdrawals, e.Consolidations)
+		return merkle_tree.HashTreeRoot(e.getSchema()...)
 	}
-	deposits, err := e.Deposits.HashSSZProgressive(nil)
-	if err != nil {
-		return [32]byte{}, err
+	fields := e.fields()
+	roots := make([]any, len(fields))
+	for i, field := range fields {
+		root, err := field.progressiveRoot()
+		if err != nil {
+			return [32]byte{}, err
+		}
+		roots[i] = root[:]
 	}
-	withdrawals, err := e.Withdrawals.HashSSZProgressive(nil)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	consolidations, err := e.Consolidations.HashSSZProgressive(nil)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	builderDeposits, err := e.BuilderDeposits.HashSSZProgressive(nil)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	builderExits, err := e.BuilderExits.HashSSZProgressive(nil)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	if !e.isHeze() {
-		return merkle_tree.ProgressiveContainerRootAll(deposits[:], withdrawals[:], consolidations[:], builderDeposits[:], builderExits[:])
-	}
-	validatorPQRegistrations, err := e.ValidatorPQRegistrations.HashSSZProgressive(nil)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	builderPQRegistrations, err := e.BuilderPQRegistrations.HashSSZProgressive(nil)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return merkle_tree.ProgressiveContainerRootAll(deposits[:], withdrawals[:], consolidations[:], builderDeposits[:], builderExits[:], validatorPQRegistrations[:], builderPQRegistrations[:])
+	return merkle_tree.ProgressiveContainerRootAll(roots...)
 }
 
 func (e *ExecutionRequests) Static() bool {

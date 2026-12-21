@@ -23,6 +23,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/merkle_tree"
 )
 
 func TestExecutionRequestsEncodingSizeSSZ(t *testing.T) {
@@ -42,4 +43,41 @@ func TestExecutionRequestsEncodingSizeSSZ(t *testing.T) {
 			require.Len(t, encoded, requests.EncodingSizeSSZ())
 		})
 	}
+}
+
+func TestExecutionRequestsRoundTrip(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for _, version := range []clparams.StateVersion{clparams.ElectraVersion, clparams.GloasVersion, clparams.HezeVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			requests := newFilledRequests(t, version)
+			encoded, err := requests.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.Len(t, encoded, requests.EncodingSizeSSZ())
+			root, err := requests.HashSSZ()
+			require.NoError(t, err)
+
+			for _, decode := range []func(*cltypes.ExecutionRequests, []byte, int) error{
+				(*cltypes.ExecutionRequests).DecodeSSZ,
+				(*cltypes.ExecutionRequests).DecodeSSZStrict,
+			} {
+				decoded := cltypes.NewExecutionRequestsWithVersion(cfg, version)
+				require.NoError(t, decode(decoded, encoded, int(version)))
+				reencoded, err := decoded.EncodeSSZ(nil)
+				require.NoError(t, err)
+				require.Equal(t, encoded, reencoded)
+				decodedRoot, err := decoded.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, root, decodedRoot)
+			}
+		})
+	}
+}
+
+func TestElectraExecutionRequestsRoot(t *testing.T) {
+	requests := newFilledRequests(t, clparams.ElectraVersion)
+	root, err := requests.HashSSZ()
+	require.NoError(t, err)
+	want, err := merkle_tree.HashTreeRoot(requests.Deposits, requests.Withdrawals, requests.Consolidations)
+	require.NoError(t, err)
+	require.Equal(t, want, root)
 }
