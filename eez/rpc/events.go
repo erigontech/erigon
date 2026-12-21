@@ -48,6 +48,10 @@ const (
 // ErrNoEvents reports a node that keeps no event stream.
 var ErrNoEvents = errors.New("no EEZ event stream in this node")
 
+// errNoStream refuses to resume after an event of an unnamed stream: a
+// restarted node numbers its events anew.
+var errNoStream = errors.New("after.seq needs after.stream, the stream it was received on")
+
 // Events numbers the eez.* events a logger writes, whatever its verbosity,
 // and keeps the latest for eez_subscribe("events").
 type Events struct {
@@ -226,14 +230,10 @@ func (e *Events) open(after *EventsAfter) (uint64, bool) {
 	if low == 0 {
 		low = e.next
 	}
-	switch want := after.Seq + 1; {
-	case after.Stream != "" && after.Stream != e.stream, want < low:
+	if after.Stream != "" && after.Stream != e.stream || after.Seq < low-1 || after.Seq >= e.next {
 		return low, false
-	case want > e.next:
-		return e.next, false
-	default:
-		return want, true
 	}
+	return after.Seq + 1, true
 }
 
 // opened is the eez.stream.opened notification of a subscription delivering
@@ -333,6 +333,9 @@ func (e *Events) subscribe(ctx context.Context, o *EventsOptions) (*erigonrpc.Su
 	var after *EventsAfter
 	if o != nil {
 		after = o.After
+	}
+	if after != nil && after.Seq > 0 && after.Stream == "" {
+		return nil, errNoStream
 	}
 	cursor, resumed := e.open(after)
 	sub := notifier.CreateSubscription()

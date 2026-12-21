@@ -102,7 +102,7 @@ func TestEventsSubscription(t *testing.T) {
 	require.Equal(t, "eez.composer.one", one.Event)
 	require.Equal(t, 1.0, one.Fields["n"])
 
-	quiet := subscribe(t, client, &eezrpc.EventsOptions{After: &eezrpc.EventsAfter{Seq: 1}, Level: "info"})
+	quiet := subscribe(t, client, &eezrpc.EventsOptions{After: &eezrpc.EventsAfter{Stream: stream, Seq: 1}, Level: "info"})
 	opened = next(t, quiet)
 	require.Equal(t, uint64(1), opened.Seq)
 	require.Equal(t, true, opened.Fields["resumed"])
@@ -116,4 +116,6 @@ func TestEventsSubscription(t *testing.T) {
 
 	_, err = client.Subscribe(t.Context(), "eez", make(chan json.RawMessage), "events", &eezrpc.EventsOptions{Level: "loud"})
 	require.ErrorContains(t, err, "unknown level")
+	_, err = client.Subscribe(t.Context(), "eez", make(chan json.RawMessage), "events", &eezrpc.EventsOptions{After: &eezrpc.EventsAfter{Seq: 1}})
+	require.ErrorContains(t, err, "after.stream")
 }

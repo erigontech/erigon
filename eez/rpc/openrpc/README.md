@@ -15,7 +15,7 @@
 - **Sequence.** `seq` grows by one per event across the node's whole sequence; a filtered subscription sees gaps. `stream` names the sequence: a restarted node starts a new one at 1.
 - **Buffer.** The node keeps its latest events. The size is the implementation's choice and should cover at least 10 minutes at the node's usual rate.
 - **Opening.** The first notification of every subscription is `eez.stream.opened`, whatever the filter. Its `seq` is that of the event before the next one delivered.
-- **Resuming.** With `options.after`, delivery starts with the event after it and continues live; `after.seq` 0 replays every event held. `resumed` false with `after` set means events were lost: the stream changed or the buffer dropped them. Delivery then starts at the oldest event held.
+- **Resuming.** With `options.after`, the `stream` and `seq` of an event, delivery starts with the event after it and continues live. `after.seq` 0 replays every event held and needs no `stream`; any other needs one, as a restarted node numbers its events anew. `resumed` false with `after` set means events were lost: the stream changed or the buffer dropped them. Delivery then starts at the oldest event held.
 - **Live only.** Without `options.after`, delivery starts with the next event.
 - **Falling behind.** A subscriber that falls behind the events the node keeps gets `eez.stream.opened` again, `resumed` false, and continues from the oldest event held.
 - **Stability.** The events typed in `Event` keep their names and fields within a major version. Any other `eez.*` event carries untyped fields that may change.

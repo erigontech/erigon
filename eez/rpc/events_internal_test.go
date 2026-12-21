@@ -18,6 +18,7 @@ package rpc
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 	"time"
 
@@ -68,13 +69,14 @@ func TestEventsOpen(t *testing.T) {
 		resumed bool
 	}{
 		{nil, 7, false},
-		{&EventsAfter{Seq: 4}, 5, true},
+		{&EventsAfter{Stream: e.stream, Seq: 4}, 5, true},
 		{&EventsAfter{Stream: e.stream, Seq: 6}, 7, true},
-		{&EventsAfter{Seq: 2}, 3, true},
-		{&EventsAfter{Seq: 1}, 3, false},
+		{&EventsAfter{Stream: e.stream, Seq: 2}, 3, true},
+		{&EventsAfter{Stream: e.stream, Seq: 1}, 3, false},
 		{&EventsAfter{Seq: 0}, 3, false},
 		{&EventsAfter{Stream: "0x01", Seq: 4}, 3, false},
-		{&EventsAfter{Seq: 9}, 7, false},
+		{&EventsAfter{Stream: e.stream, Seq: 9}, 3, false},
+		{&EventsAfter{Stream: e.stream, Seq: math.MaxUint64}, 3, false},
 	} {
 		cursor, resumed := e.open(c.after)
 		require.Equal(t, c.cursor, cursor, "%+v", c.after)

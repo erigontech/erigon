@@ -1393,7 +1393,7 @@
             "properties": {
               "stream": {
                 "type": "string",
-                "description": "The stream of the last event received; omitted, the node's current stream."
+                "description": "The stream of the last event received; required but with seq 0."
               },
               "seq": {
                 "allOf": [
