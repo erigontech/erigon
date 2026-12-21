@@ -1211,7 +1211,7 @@ func TestValidationCommitAppliesDeferredBranchUnwind(t *testing.T) {
 	require.False(t, ok, "commit must apply the deferred unwind to the shared branch cache")
 }
 
-func TestReadFill_ExecGetterSkipsFillWhenDomainsSkipExecFills(t *testing.T) {
+func TestReadFill_DomainsWithoutFillsDoNotFill(t *testing.T) {
 	t.Parallel()
 	db := newTestDb(t, 16)
 	sc := newSmallStateCache()
@@ -1219,20 +1219,26 @@ func TestReadFill_ExecGetterSkipsFillWhenDomainsSkipExecFills(t *testing.T) {
 	tx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	noFills, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
 	require.NoError(t, err)
-	defer sd.Close()
-	sd.BindStateCache(sc)
-	sd.SkipExecFills()
+	defer noFills.Close()
+	noFills.BindStateCache(sc)
+	noFills.WithoutFills()
+	other, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	defer other.Close()
+	other.BindStateCache(sc)
 
-	byExec, byOther := make([]byte, 52), make([]byte, 52)
-	byExec[0], byOther[0] = 1, 2
-	_, _, err = sd.AsExecGetter(tx).GetLatest(kv.StorageDomain, byExec, kv.GetLatestOptions{})
+	byNoFills, byOther := make([]byte, 52), make([]byte, 52)
+	byNoFills[0], byOther[0] = 1, 2
+	_, _, err = noFills.AsGetter(tx).GetLatest(kv.StorageDomain, byNoFills, kv.GetLatestOptions{})
 	require.NoError(t, err)
-	_, _, err = sd.AsGetter(tx).GetLatest(kv.StorageDomain, byOther, kv.GetLatestOptions{})
+	_, _, err = noFills.GetLatest(kv.StorageDomain, tx, byNoFills)
 	require.NoError(t, err)
-	_, ok := sc.View(nil).Get(kv.StorageDomain, byExec)
-	require.False(t, ok, "an execution read must not fill the cache when the domains skip execution fills")
+	_, _, err = other.AsGetter(tx).GetLatest(kv.StorageDomain, byOther, kv.GetLatestOptions{})
+	require.NoError(t, err)
+	_, ok := sc.View(nil).Get(kv.StorageDomain, byNoFills)
+	require.False(t, ok, "reads through domains without fills must not fill the cache")
 	_, ok = sc.View(nil).Get(kv.StorageDomain, byOther)
-	require.True(t, ok, "other readers still fill the cache")
+	require.True(t, ok, "other domains on the same cache still fill it")
 }

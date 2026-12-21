@@ -207,12 +207,24 @@ func (sd *SharedDomains) cacheViewFor(tx kv.TemporalTx) cache.ReadView {
 	if sd.stateCache == nil {
 		return cache.ReadView{}
 	}
-	return sd.stateCache.View(sd.cacheFrontierFor(tx))
+	return sd.withFillsSwitch(sd.stateCache.View(sd.cacheFrontierFor(tx)))
 }
 
 // cacheReader is a frontier-less view: admission-gated fills are disabled,
 // content-addressed fills still work. Safe on a nil cache.
-func (sd *SharedDomains) cacheReader() cache.ReadView { return sd.stateCache.View(nil) }
+func (sd *SharedDomains) cacheReader() cache.ReadView {
+	return sd.withFillsSwitch(sd.stateCache.View(nil))
+}
+
+func (sd *SharedDomains) withFillsSwitch(v cache.ReadView) cache.ReadView {
+	if sd.noFills {
+		return v.WithoutFills()
+	}
+	return v
+}
+
+// WithoutFills turns off state cache fills from every read through sd.
+func (sd *SharedDomains) WithoutFills() { sd.noFills = true }
 
 func IsDomainAheadOfBlocks(ctx context.Context, tx kv.TemporalRwTx, logger log.Logger) bool {
 	doms, err := NewSharedDomains(ctx, tx, logger)
@@ -278,9 +290,9 @@ type SharedDomains struct {
 	cacheUnwind      cacheUnwindState
 	localCacheUnwind bool
 	commitmentV3     bool
-	// skipExecFills keeps execution reads from filling stateCache: warmup fills it
-	// ahead of payload validation, and execution only reads it.
-	skipExecFills bool
+	// noFills keeps reads through sd from filling stateCache: in payload
+	// validation warmup fills it ahead, and execution only reads it.
+	noFills bool
 
 	// Backing frontiers stay fixed while writes and staged unwinds remain in
 	// mem; both reach the transaction during flush, which resets the memo.
@@ -606,9 +618,6 @@ func (sd *SharedDomains) AsStateGetter(tx kv.TemporalTx, opts execctxapi.StateGe
 		metrics = nil
 	}
 	g := &stateGetter{sd: sd, tx: tx, m: metrics, view: sd.cacheViewFor(tx), codeBuf: opts.CodeBuf()}
-	if opts.Exec() && sd.skipExecFills {
-		g.view = g.view.WithoutFills()
-	}
 	if g.codeBuf == nil {
 		g.codeBuf = &g.ownCodeBuf
 	}
@@ -2230,7 +2239,6 @@ func (sd *SharedDomains) touchChangedKeys(tx kv.TemporalTx, d kv.Domain, fromTxN
 type DomainReader interface {
 	membatchwithdb.DomainReader
 	AsGetter(tx kv.TemporalTx) execctxapi.StateGetter
-	AsExecGetter(tx kv.TemporalTx) execctxapi.StateGetter
 	AsOfGetter(tx kv.TemporalTx) *AsOfGetter
 	IteratePrefix(domain kv.Domain, prefix []byte, roTx kv.Tx, it func(k []byte, v []byte) (cont bool, err error)) error
 }
@@ -2238,14 +2246,6 @@ type DomainReader interface {
 // AsGetter returns a metrics-free execution getter.
 func (sd *SharedDomains) AsGetter(tx kv.TemporalTx) execctxapi.StateGetter {
 	return sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})
-}
-
-// SkipExecFills turns off state cache fills from the getters of AsExecGetter.
-func (sd *SharedDomains) SkipExecFills() { sd.skipExecFills = true }
-
-// AsExecGetter returns a metrics-free getter for block execution reads.
-func (sd *SharedDomains) AsExecGetter(tx kv.TemporalTx) execctxapi.StateGetter {
-	return sd.AsStateGetter(tx, execctxapi.StateGetterOptions{}.ForExec())
 }
 
 // AsGetterMetered returns a getter that records reads into the caller's single-owner metrics instance m.
