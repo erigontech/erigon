@@ -102,7 +102,11 @@ func cutHexFields(input []byte) (rest []byte, f payloadHexFields, ok bool) {
 	if f.txs == nil && f.bal == nil {
 		return input, f, true
 	}
-	rest = append(make([]byte, 0, len(input)/16+64), '{')
+	size := len(kept) + 1
+	for _, member := range kept {
+		size += len(member)
+	}
+	rest = append(make([]byte, 0, size), '{')
 	for i, member := range kept {
 		if i > 0 {
 			rest = append(rest, ',')

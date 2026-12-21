@@ -139,7 +139,7 @@ func BenchmarkNewPayloadV5JSON(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"engine_newPayloadV5","params":[%s,[],"%s",[]]}`, enc, common.Hash{0x42})
+		body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"engine_newPayloadV5","params":[%s,[],%q,[]]}`, enc, common.Hash{0x42})
 		b.Run(fmt.Sprintf("%s/mb=%d", c.name, len(body)>>20), func(b *testing.B) {
 			stub := &npV5Stub{}
 			srv := rpc.NewServer(50, false, false, false, log.New(), 0)
