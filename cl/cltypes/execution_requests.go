@@ -120,26 +120,16 @@ func progressiveRequestDecodeLimit(bytesPerElement int) int {
 	return int(clparams.MaxChunkSize) / bytesPerElement
 }
 
-// requestList is a request list of the container with its progressive root, which Gloas and later forks hash.
-type requestList struct {
-	list            solid.EncodableHashableSSZ
-	progressiveRoot func() ([32]byte, error)
-}
-
-func newRequestList[T solid.EncodableHashableSSZ](list *solid.ListSSZ[T]) requestList {
-	return requestList{list: list, progressiveRoot: func() ([32]byte, error) { return list.HashSSZProgressive(nil) }}
-}
-
-// fields returns the request lists in container position order. A fork has the first width() of them.
-func (e *ExecutionRequests) fields() []requestList {
-	return []requestList{
-		newRequestList(e.Deposits),
-		newRequestList(e.Withdrawals),
-		newRequestList(e.Consolidations),
-		newRequestList(e.BuilderDeposits),
-		newRequestList(e.BuilderExits),
-		newRequestList(e.ValidatorPQRegistrations),
-		newRequestList(e.BuilderPQRegistrations),
+// getSchema returns the request lists in container position order. A fork has the first width() of them.
+func (e *ExecutionRequests) getSchema() []any {
+	return []any{
+		e.Deposits,
+		e.Withdrawals,
+		e.Consolidations,
+		e.BuilderDeposits,
+		e.BuilderExits,
+		e.ValidatorPQRegistrations,
+		e.BuilderPQRegistrations,
 	}[:e.width()]
 }
 
@@ -153,22 +143,13 @@ func (e *ExecutionRequests) width() int {
 	return 7
 }
 
-func (e *ExecutionRequests) getSchema() []any {
-	fields := e.fields()
-	schema := make([]any, len(fields))
-	for i, field := range fields {
-		schema[i] = field.list
-	}
-	return schema
-}
-
 func (e *ExecutionRequests) EncodingSizeSSZ() int {
 	e.ensureLists()
 	// Every field is a dynamic list, so each contributes a 4-byte offset.
 	const dynamicOffsetSize = 4
 	size := 0
-	for _, field := range e.fields() {
-		size += dynamicOffsetSize + field.list.EncodingSizeSSZ()
+	for _, field := range e.getSchema() {
+		size += dynamicOffsetSize + field.(solid.EncodableHashableSSZ).EncodingSizeSSZ()
 	}
 	return size
 }
@@ -311,16 +292,17 @@ func (e *ExecutionRequests) HashSSZ() ([32]byte, error) {
 	if e.effectiveVersion() < clparams.GloasVersion {
 		return merkle_tree.HashTreeRoot(e.getSchema()...)
 	}
-	fields := e.fields()
-	roots := make([]any, len(fields))
+	fields := e.getSchema()
+	var roots [7]any
 	for i, field := range fields {
-		root, err := field.progressiveRoot()
+		// Gloas and later lists are progressive, so HashSSZ returns their progressive root.
+		root, err := field.(solid.EncodableHashableSSZ).HashSSZ()
 		if err != nil {
 			return [32]byte{}, err
 		}
 		roots[i] = root[:]
 	}
-	return merkle_tree.ProgressiveContainerRootAll(roots...)
+	return merkle_tree.ProgressiveContainerRootAll(roots[:len(fields)]...)
 }
 
 func (e *ExecutionRequests) Static() bool {
