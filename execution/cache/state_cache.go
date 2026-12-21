@@ -70,9 +70,6 @@ type StateCache struct {
 	// (including the content-addressed ones), leaving canonical publication as
 	// the only writer — an A/B lever and an operational kill switch.
 	disableFills bool
-	// noExecFills keeps execution reads from filling the cache: warmup fills it
-	// ahead of execution, and execution only reads it.
-	noExecFills bool
 }
 
 // NewStateCache creates a new StateCache with the specified byte capacities.
@@ -194,11 +191,6 @@ func (c *StateCache) putCodeSizeByHash(codeHash []byte, size int, txNum uint64) 
 // decreasing, and apply-only caches have nothing for a lowered frontier to
 // poison.
 func (c *StateCache) FillsEnabled() bool { return !c.disableFills }
-
-// SkipExecFills turns off fills from execution reads. Call it before the cache is shared.
-func (c *StateCache) SkipExecFills() { c.noExecFills = true }
-
-func (c *StateCache) ExecFills() bool { return !c.noExecFills }
 
 // getAddrCodeHash returns the Ethereum codeHash for addr without an
 // account-domain round-trip. The hash is zero when ok is false.

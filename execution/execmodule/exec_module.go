@@ -308,9 +308,6 @@ func NewExecModule(
 	opts ...ExecModuleOption,
 ) *ExecModule {
 	domainCache := newDomainStateCache(stateCacheBudget)
-	if domainCache != nil {
-		domainCache.SkipExecFills()
-	}
 	execctx.GuardAggregatorForCache(db, domainCache)
 	forkValidator := newForkValidator(ctx, currentBlockNumber, pipelineExecutor, blockReader, syncCfg.MaxReorgDepth, syncCfg.SlowBlockThreshold)
 
@@ -724,6 +721,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	}
 	// Set state cache in SharedDomains for use during state reading
 	doms.SetStateCache(e.stateCache)
+	doms.SkipExecFills()
 	// Either unwind path may run, and both can run in one validation. Share one
 	// lazy suspension so it spans every staged-state read without penalising the
 	// common case where validation needs no unwind.

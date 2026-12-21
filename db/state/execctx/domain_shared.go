@@ -278,6 +278,9 @@ type SharedDomains struct {
 	cacheUnwind      cacheUnwindState
 	localCacheUnwind bool
 	commitmentV3     bool
+	// skipExecFills keeps execution reads from filling stateCache: warmup fills it
+	// ahead of payload validation, and execution only reads it.
+	skipExecFills bool
 
 	// Backing frontiers stay fixed while writes and staged unwinds remain in
 	// mem; both reach the transaction during flush, which resets the memo.
@@ -603,7 +606,7 @@ func (sd *SharedDomains) AsStateGetter(tx kv.TemporalTx, opts execctxapi.StateGe
 		metrics = nil
 	}
 	g := &stateGetter{sd: sd, tx: tx, m: metrics, view: sd.cacheViewFor(tx), codeBuf: opts.CodeBuf()}
-	if opts.Exec() && sd.stateCache != nil && !sd.stateCache.ExecFills() {
+	if opts.Exec() && sd.skipExecFills {
 		g.view = g.view.WithoutFills()
 	}
 	if g.codeBuf == nil {
@@ -2236,6 +2239,9 @@ type DomainReader interface {
 func (sd *SharedDomains) AsGetter(tx kv.TemporalTx) execctxapi.StateGetter {
 	return sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})
 }
+
+// SkipExecFills turns off state cache fills from the getters of AsExecGetter.
+func (sd *SharedDomains) SkipExecFills() { sd.skipExecFills = true }
 
 // AsExecGetter returns a metrics-free getter for block execution reads.
 func (sd *SharedDomains) AsExecGetter(tx kv.TemporalTx) execctxapi.StateGetter {
