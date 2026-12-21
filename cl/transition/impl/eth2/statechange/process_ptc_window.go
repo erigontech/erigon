@@ -17,8 +17,11 @@
 package statechange
 
 import (
+	"math"
+
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 )
 
 // ProcessPtcWindow shifts the PTC window forward by one epoch and fills the
@@ -48,10 +51,24 @@ func ProcessPtcWindow(s abstract.BeaconState) error {
 	nextEpoch := currentEpoch + cfg.MinSeedLookahead + 1
 	nextEpochStartSlot := nextEpoch * slotsPerEpoch
 
-	for i := range slotsPerEpoch {
-		ptc, err := s.ComputePTC(nextEpochStartSlot + i)
+	var epochPTCs [][]uint64
+	if b, ok := s.(*state.CachingBeaconState); ok && nextEpoch < math.MaxUint64/slotsPerEpoch {
+		var err error
+		epochPTCs, err = b.ComputeEpochPTCs(nextEpoch)
 		if err != nil {
 			return err
+		}
+	}
+	for i := range slotsPerEpoch {
+		var ptc []uint64
+		if epochPTCs != nil {
+			ptc = epochPTCs[i]
+		} else {
+			var err error
+			ptc, err = s.ComputePTC(nextEpochStartSlot + i)
+			if err != nil {
+				return err
+			}
 		}
 		vec := solid.NewUint64VectorSSZ(int(cfg.PtcSize))
 		for j, idx := range ptc {

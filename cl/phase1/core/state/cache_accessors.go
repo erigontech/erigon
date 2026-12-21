@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -638,19 +639,6 @@ func (b *CachingBeaconState) GetPTCFromWindow(slot uint64) ([]uint64, error) {
 // This is used internally by ProcessPtcWindow and InitializePtcWindow to populate the window.
 func (b *CachingBeaconState) ComputePTC(slot uint64) ([]uint64, error) {
 	epoch := GetEpochAtSlot(b.BeaconConfig(), slot)
-	beaconConfig := b.BeaconConfig()
-	mixPosition := (epoch + beaconConfig.EpochsPerHistoricalVector - beaconConfig.MinSeedLookahead - 1) %
-		beaconConfig.EpochsPerHistoricalVector
-	mix := b.GetRandaoMix(int(mixPosition))
-	baseSeed := shuffling.GetSeed(mix, epoch, b.BeaconConfig().DomainPtcAttester)
-
-	// seed = hash(get_seed(state, epoch, DOMAIN_PTC_ATTESTER) + uint_to_bytes(slot))
-	slotBytes := make([]byte, 8)
-	binary.LittleEndian.PutUint64(slotBytes, slot)
-	seedInput := make([]byte, 0, len(baseSeed)+len(slotBytes))
-	seedInput = append(seedInput, baseSeed[:]...)
-	seedInput = append(seedInput, slotBytes...)
-	seed := crypto.Sha256(seedInput)
 
 	// Concatenate all committees for this slot in order
 	indices := []uint32{}
@@ -667,19 +655,59 @@ func (b *CachingBeaconState) ComputePTC(slot uint64) ([]uint64, error) {
 		return nil, fmt.Errorf("ComputePTC: %w at epoch %d", ErrNoActiveValidators, epoch)
 	}
 
+	return b.selectPTC(slot, indices, b.ptcSeed(epoch))
+}
+
+func (b *CachingBeaconState) ptcSeed(epoch uint64) [32]byte {
+	cfg := b.BeaconConfig()
+	mixPos := (epoch + cfg.EpochsPerHistoricalVector - cfg.MinSeedLookahead - 1) % cfg.EpochsPerHistoricalVector
+	return shuffling.GetSeed(b.GetRandaoMix(int(mixPos)), epoch, cfg.DomainPtcAttester)
+}
+
+func (b *CachingBeaconState) ComputeEpochPTCs(epoch uint64) ([][]uint64, error) {
+	slots := b.BeaconConfig().SlotsPerEpoch
+	active := b.GetActiveValidatorsIndices(epoch)
+	if len(active) == 0 {
+		return nil, fmt.Errorf("ComputePTC: %w at epoch %d", ErrNoActiveValidators, epoch)
+	}
+	shuffled, err := b.ComputeCommittee(active, epoch*slots, 0, 1)
+	if err != nil {
+		return nil, err
+	}
+	baseSeed := b.ptcSeed(epoch)
+	out := make([][]uint64, slots)
+	errs := make([]error, slots)
+	var wg sync.WaitGroup
+	n := uint64(len(shuffled))
+	for i := range slots {
+		wg.Go(func() {
+			out[i], errs[i] = b.selectPTC(epoch*slots+i, shuffled[n*i/slots:n*(i+1)/slots], baseSeed)
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (b *CachingBeaconState) selectPTC(slot uint64, indices []uint32, baseSeed [32]byte) ([]uint64, error) {
+	// seed = hash(get_seed(state, epoch, DOMAIN_PTC_ATTESTER) + uint_to_bytes(slot))
+	var seedInput [40]byte
+	copy(seedInput[:], baseSeed[:])
+	binary.LittleEndian.PutUint64(seedInput[32:], slot)
+	seed := crypto.Sha256(seedInput[:])
+
 	// compute_balance_weighted_selection with shuffle_indices=false
-	ptcIndices, err := shuffling.ComputeBalanceWeightedSelection(
+	return shuffling.ComputeBalanceWeightedSelection(
 		b.BeaconState,
 		indices,
 		seed,
 		b.BeaconConfig().PtcSize,
 		false,
 	)
-	if err != nil {
-		return nil, err
-	}
-
-	return ptcIndices, nil
 }
 
 // InitializePtcWindow populates the ptc_window for a fork upgrade to Gloas.

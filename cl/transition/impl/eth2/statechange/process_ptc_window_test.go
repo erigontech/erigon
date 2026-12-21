@@ -2,6 +2,8 @@ package statechange_test
 
 import (
 	"encoding/binary"
+	"fmt"
+	"math"
 	"testing"
 	"unsafe"
 
@@ -268,4 +270,28 @@ func TestProcessPtcWindow(t *testing.T) {
 		require.Equal(t, s*1000+uint64(ptcSize-1), got.Get(ptcSize-1),
 			"new epoch slot %d last element mismatch", s)
 	}
+}
+
+func TestProcessPtcWindowMatchesSlotSelection(t *testing.T) {
+	reset := useFreshValidatorCaches(t)
+	s := ptcWindowTestState(t, 65_539)
+	first := nextPtcEpochFirstSlot(s)
+	slots := s.BeaconConfig().SlotsPerEpoch
+	want := make([][]uint64, slots)
+	for i := range slots {
+		ptc, err := s.ComputePTC(first + i)
+		require.NoError(t, err)
+		want[i] = ptc
+	}
+	reset()
+	got := ptcWindowValues(processPtcWindowCopy(t, s))
+	require.Equal(t, want, got[len(got)-len(want):])
+}
+
+func TestProcessPtcWindowWrappedSlot(t *testing.T) {
+	useFreshValidatorCaches(t)
+	s := ptcWindowTestState(t, 0)
+	cfg := s.BeaconConfig()
+	require.NoError(t, s.SetSlot(math.MaxUint64-(cfg.MinSeedLookahead+1)*cfg.SlotsPerEpoch+1))
+	require.EqualError(t, statechange.ProcessPtcWindow(s), fmt.Sprintf("ComputePTC: %s at epoch 0", state.ErrNoActiveValidators))
 }
