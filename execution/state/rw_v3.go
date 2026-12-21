@@ -236,7 +236,8 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 			}
 
 			// Contract creation: clear stale storage before writing new account.
-			// The account record it reads is also the prev of the account write below.
+			// The account record it reads is also the prev of the account write below. An absent account
+			// becomes an empty non-nil record, so the write does not read it a second time.
 			var committed []byte
 			if d.createContract && !d.selfDestruct {
 				var err error
