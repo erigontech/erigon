@@ -4075,10 +4075,11 @@ func TestPostProposerPreferencesRequestErrorMessages(t *testing.T) {
 		"/eth/v1/validator/proposer_preferences",
 	} {
 		for _, tc := range []struct {
-			name, contentType, body, message, notMessage string
+			name, contentType, body, message string
 		}{
-			{"empty SSZ body", "application/octet-stream", "", "empty proposer preferences request", "not a multiple"},
-			{"bad array element", "application/json", " [1]", "cannot unmarshal number", "must be a JSON array"},
+			{"empty SSZ body", "application/octet-stream", "", "empty proposer preferences request"},
+			{"misaligned SSZ body", "application/octet-stream", "x", "not a multiple"},
+			{"bad array element", "application/json", " [1]", "cannot unmarshal number"},
 		} {
 			t.Run(path+"/"+tc.name, func(t *testing.T) {
 				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(tc.body))
@@ -4088,7 +4089,6 @@ func TestPostProposerPreferencesRequestErrorMessages(t *testing.T) {
 				handler.mux.ServeHTTP(recorder, request)
 				require.Equal(t, http.StatusBadRequest, recorder.Code)
 				require.Contains(t, recorder.Body.String(), tc.message)
-				require.NotContains(t, recorder.Body.String(), tc.notMessage)
 				require.NotContains(t, recorder.Body.String(), `"failures"`)
 			})
 		}
@@ -4655,16 +4655,25 @@ func TestPostValidatorProposerPreferencesRequiresJSONArrayButPoolRetainsSingleto
 	body, err := json.Marshal(preference)
 	require.NoError(t, err)
 
-	validatorRequest := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/proposer_preferences", bytes.NewReader(body))
-	validatorRequest.Header.Set("Content-Type", "application/json")
-	validatorRequest.Header.Set("Eth-Consensus-Version", "gloas")
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, validatorRequest)
-	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+	for _, tc := range []struct{ name, body string }{
+		{"valid object", string(body)},
+		{"empty object", "{}"},
+		{"empty body", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/proposer_preferences", strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Eth-Consensus-Version", "gloas")
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			require.JSONEq(t, `{"code":400,"message":"proposer preferences request must be a JSON array"}`, recorder.Body.String())
+		})
+	}
 
 	poolRequest := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/proposer_preferences", bytes.NewReader(body))
 	poolRequest.Header.Set("Content-Type", "application/json")
-	recorder = httptest.NewRecorder()
+	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, poolRequest)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 }

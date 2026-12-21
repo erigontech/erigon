@@ -788,8 +788,12 @@ func decodeProposerPreferencesRequest(w http.ResponseWriter, r *http.Request, ca
 			}
 			return reqs, true
 		}
-		if canonical || bytes.HasPrefix(bytes.TrimSpace(body), []byte("[")) {
+		if bytes.HasPrefix(bytes.TrimSpace(body), []byte("[")) {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+			return nil, false
+		}
+		if canonical {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("proposer preferences request must be a JSON array")).WriteTo(w)
 			return nil, false
 		}
 		req := &cltypes.SignedProposerPreferences{}
