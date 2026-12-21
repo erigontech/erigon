@@ -217,7 +217,12 @@ func (d *dialScheduler) addStatic(n *enode.Node) {
 	// dial loop in the same order.
 	d.staticByIDMu.Lock()
 	defer d.staticByIDMu.Unlock()
-	if d.staticByID[n.ID()] != nil && !d.hasAllowedEndpoint(n) {
+	known := d.staticByID[n.ID()]
+	if known != nil && !d.hasAllowedEndpoint(n) {
+		return
+	}
+	// String prints the hostname instead of the IP when a node has both.
+	if known != nil && n.String() == known.String() && n.IPAddr() == known.IPAddr() {
 		return
 	}
 	if d.staticByID == nil {
@@ -358,13 +363,8 @@ loop:
 
 		case node := <-d.addStaticCh:
 			id := node.ID()
-			known, exists := d.static[id]
+			_, exists := d.static[id]
 			d.log.Trace("[p2p] Adding static node", "id", id, "ip", node.IP(), "added", !exists)
-			// Compare with the added record, not with dest, so that repeating the same
-			// request does not discard an endpoint found by discovery.
-			if exists && node.String() == known.added.String() {
-				continue loop
-			}
 			task := newDialTask(node, staticDialedConn)
 			d.static[id] = task
 			if d.checkDial(node) == nil {
@@ -555,7 +555,6 @@ func (d *dialScheduler) startDial(task *dialTask) {
 type dialTask struct {
 	staticPoolIndex int
 	flags           connFlag
-	added           *enode.Node // destination the task was created with
 	// These fields are private to the task and should not be
 	// accessed by dialScheduler while the task is running.
 	destPtr      atomic.Pointer[enode.Node]
@@ -564,7 +563,7 @@ type dialTask struct {
 }
 
 func newDialTask(dest *enode.Node, flags connFlag) *dialTask {
-	t := &dialTask{flags: flags, staticPoolIndex: -1, added: dest}
+	t := &dialTask{flags: flags, staticPoolIndex: -1}
 	t.destPtr.Store(dest)
 	return t
 }
