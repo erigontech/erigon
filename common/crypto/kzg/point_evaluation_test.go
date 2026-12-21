@@ -152,6 +152,32 @@ func TestVerifyKZGProofCustomSetup(t *testing.T) {
 	}
 }
 
+// An opening of p(X) = a + bX is valid only under the [tau]G2 it was made for, so both verifiers
+// must read that point from the configured setup.
+func TestVerifyKZGProofUsesTheSetupTauG2(t *testing.T) {
+	var tau, a, b, z, y, cScalar fr.Element
+	tau.MustSetRandom()
+	a.MustSetRandom()
+	b.MustSetRandom()
+	z.MustSetRandom()
+	y.Mul(&b, &z).Add(&y, &a)
+	cScalar.Mul(&b, &tau).Add(&cScalar, &a)
+	_, _, g1, g2 := bls12381.Generators()
+	var c, proof bls12381.G1Affine
+	c.ScalarMultiplication(&g1, cScalar.BigInt(new(big.Int)))
+	proof.ScalarMultiplication(&g1, b.BigInt(new(big.Int))) // (p(tau) - p(z)) / (tau - z) = b
+	commitment, zS, yS, proofS := goethkzg.KZGCommitment(c.Bytes()), goethkzg.SerializeScalar(z), goethkzg.SerializeScalar(y), goethkzg.KZGProof(proof.Bytes())
+
+	require.Error(t, requireSameVerdict(t, commitment, zS, yS, proofS), "valid under the mainnet setup")
+	useCustomSetup(t, func(s *goethkzg.JSONTrustedSetup) {
+		var tauG2 bls12381.G2Affine
+		tauG2.ScalarMultiplication(&g2, tau.BigInt(new(big.Int)))
+		enc := tauG2.Bytes()
+		s.SetupG2[1] = "0x" + hex.EncodeToString(enc[:])
+	})
+	require.NoError(t, requireSameVerdict(t, commitment, zS, yS, proofS))
+}
+
 // requireSameVerdict checks verifyKZGProof against go-eth-kzg's VerifyKZGProof, including the error text.
 func requireSameVerdict(t testing.TB, commitment goethkzg.KZGCommitment, z, y goethkzg.Scalar, proof goethkzg.KZGProof) error {
 	want := Ctx().VerifyKZGProof(commitment, z, y, proof)
