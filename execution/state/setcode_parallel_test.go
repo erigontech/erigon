@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -304,7 +305,7 @@ func TestGetDelegatedDesignationParallel_NoMaterialize_OwnWrite(t *testing.T) {
 // TestGetDelegatedDesignation_TracksSplitCodePublish reproduces a narrow
 // optimistic concurrency control (OCC) window where a prior transaction's
 // CodeHashPath is visible before its CodePath. The speculative read must record
-// the missing CodePath so validation rejects it once the delegation bytecode is
+// the missing code size so validation rejects it once the delegation bytecode is
 // published.
 func TestGetDelegatedDesignation_TracksSplitCodePublish(t *testing.T) {
 	t.Parallel()
@@ -329,11 +330,12 @@ func TestGetDelegatedDesignation_TracksSplitCodePublish(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, delegated)
 	reads := ts.Reads()
-	_, tracked := reads.GetCode(authority)
+	_, tracked := reads.GetCodeSize(authority)
 	require.True(t, tracked)
 	io := NewVersionedIO(1)
 	io.RecordReads(Version{TxIndex: 1, Incarnation: 0}, reads)
 	vm.WriteCode(authority, priorVersion, delegation, true)
+	vm.WriteCodeSize(authority, priorVersion, delegation.Len(), true)
 	validity := vm.ValidateVersion(1, io, func(readVersion, writeVersion Version) VersionValidity {
 		if readVersion == writeVersion {
 			return VersionValid
@@ -425,4 +427,47 @@ func TestPendingDelegationRevertsAndResets(t *testing.T) {
 	got, err = ts.GetCode(authority)
 	require.NoError(t, err)
 	require.Empty(t, got)
+}
+
+func TestGetDelegatedDesignationReadsCodeOnlyAtDelegationSize(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xaa})
+	target := accounts.InternAddress([20]byte{0xbb})
+	ecdsaDisabled := types.AddressToECDSADisabledDelegation(target)
+	for _, tc := range []struct {
+		name               string
+		code               []byte
+		allowECDSADisabled bool
+		delegated          bool
+	}{
+		{name: "empty code"},
+		{name: "max-size code", code: make([]byte, params.MaxCodeSize)},
+		{name: "delegation-size code", code: make([]byte, types.DelegateDesignationCodeSize)},
+		{name: "delegation", code: types.AddressToDelegation(target), delegated: true},
+		{name: "ECDSA-disabled delegation", code: ecdsaDisabled},
+		{name: "ECDSA-disabled delegation allowed", code: ecdsaDisabled, allowECDSADisabled: true, delegated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			account := accounts.NewAccount()
+			account.Nonce = 1
+			account.CodeHash = accounts.NewCode(tc.code).Hash
+			ts := NewWithVersionMap(&codeReader{addr: addr, account: &account, code: tc.code}, NewVersionMap(nil))
+			defer ts.Close()
+			ts.WithTxContext(1, 0)
+			ts.SetVersion(0)
+
+			got, delegated, err := ts.GetDelegatedDesignation(addr, tc.allowECDSADisabled)
+			require.NoError(t, err)
+			require.Equal(t, tc.delegated, delegated)
+			if tc.delegated {
+				require.Equal(t, target, got)
+			}
+			reads := ts.Reads()
+			_, sizeRead := reads.GetCodeSize(addr)
+			_, codeRead := reads.GetCode(addr)
+			require.True(t, sizeRead, "the code-size read is not in the read set")
+			require.Equal(t, len(tc.code) == types.DelegateDesignationCodeSize, codeRead, "code read")
+		})
+	}
 }
