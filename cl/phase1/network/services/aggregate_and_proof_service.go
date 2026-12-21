@@ -367,6 +367,10 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	if aggregateData.Target.Epoch != epoch {
 		return errors.New("invalid target epoch in aggregate and proof")
 	}
+	// The block can be imported while this waits for the head state.
+	if !blockHeaderOK {
+		blockHeader, blockHeaderOK = a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
+	}
 	// [IGNORE] The block being voted for (aggregate.data.beacon_block_root) has been seen (via both gossip and non-gossip sources) (a client MAY queue aggregates for processing once block is retrieved).
 	// Checked before the finalized ancestor, which an unknown block always fails.
 	if !blockHeaderOK {
