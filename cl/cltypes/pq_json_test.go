@@ -35,7 +35,7 @@ import (
 
 var pqExecutionRequestsJSONKeys = []string{
 	"deposits", "withdrawals", "consolidations", "builder_deposits", "builder_exits",
-	"validator_preregistrations", "builder_preregistrations", "voluntary_exits",
+	"validator_pq_registrations", "builder_pq_registrations", "validator_preregistrations", "builder_preregistrations", "voluntary_exits",
 }
 
 func toJSONMap(t *testing.T, v any) map[string]any {
@@ -55,7 +55,7 @@ func requireJSONKeys(t *testing.T, obj any, keys ...string) {
 }
 
 func TestSignedBeaconBlockPQJSON(t *testing.T) {
-	block := decodePQBlock(t, pqBlock52, "0x5fe555fe5f6e39e47b391ae969415b58ff649bc499f4598acd6e866ac9464454", "0xa413ab51a60df40a287e9c889b57201fa77028450b784512e8bca7595232cad1")
+	block := newPQTestBlock(t)
 	got := toJSONMap(t, block)
 	requireJSONKeys(t, got, "message", "signature")
 	require.Equal(t, hexutil.Encode(block.XMSSSignature), got["signature"])
@@ -80,8 +80,8 @@ func TestSignedBeaconBlockPQJSON(t *testing.T) {
 }
 
 func TestSignedExecutionPayloadEnvelopePQJSON(t *testing.T) {
-	env := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelopeWithVersion(&clparams.MainnetBeaconConfig, clparams.PQVersion)}
-	require.NoError(t, env.DecodeSSZ(pqEnvelope1, int(clparams.PQVersion)))
+	env := NewSignedExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig, clparams.PQVersion)
+	env.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 5)
 	got := toJSONMap(t, env)
 	require.Len(t, env.XMSSSignature, clparams.XMSSSignatureSize)
 	require.Equal(t, hexutil.Encode(env.XMSSSignature), got["signature"])
@@ -92,7 +92,7 @@ func TestSignedExecutionPayloadEnvelopePQJSON(t *testing.T) {
 func TestSignedExecutionPayloadEnvelopePQJSONRoundTrip(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	env := NewSignedExecutionPayloadEnvelope(cfg, clparams.PQVersion)
-	require.NoError(t, env.DecodeSSZ(pqEnvelope1, int(clparams.PQVersion)))
+	env.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 5)
 	requests := env.Message.ExecutionRequests
 	requests.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{PubKey: common.Hash{1}, VrfRoot: common.Hash{2}})
 	requests.BuilderPreregistrations.Append(&solid.BuilderPreregistrationRequest{PubKey: common.Hash{3}})
@@ -113,9 +113,8 @@ func TestSignedExecutionPayloadEnvelopePQJSONRoundTrip(t *testing.T) {
 
 func TestBlockContentsPQJSON(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
-	block := decodePQBlock(t, pqBlock52, "0x5fe555fe5f6e39e47b391ae969415b58ff649bc499f4598acd6e866ac9464454", "0xa413ab51a60df40a287e9c889b57201fa77028450b784512e8bca7595232cad1")
+	block := newPQTestBlock(t)
 	env := NewSignedExecutionPayloadEnvelope(cfg, clparams.PQVersion)
-	require.NoError(t, env.DecodeSSZ(pqEnvelope1, int(clparams.PQVersion)))
 	contents := NewGloasBlockContents(cfg, 0)
 	contents.Block, contents.ExecutionPayloadEnvelope = block.Block, env.Message
 

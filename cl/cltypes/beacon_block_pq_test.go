@@ -17,7 +17,6 @@
 package cltypes
 
 import (
-	_ "embed"
 	"encoding/binary"
 	"testing"
 
@@ -25,67 +24,29 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 )
 
-// Blocks and an envelope from a PQ network; the expected roots come from its beacon API.
-var (
-	//go:embed testdata/pq/block_1.ssz
-	pqBlock1 []byte
-	//go:embed testdata/pq/block_52.ssz
-	pqBlock52 []byte
-	//go:embed testdata/pq/envelope_1.ssz
-	pqEnvelope1 []byte
-)
-
-func decodePQBlock(t *testing.T, enc []byte, root, bodyRoot string) *SignedBeaconBlock {
+// newPQTestBlock returns a PQ block with the PQ-only fields set: the XMSS signatures, the VRF proof, the block proof
+// and one attestation.
+func newPQTestBlock(t *testing.T) *SignedBeaconBlock {
 	t.Helper()
-	block := NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.PQVersion)
-	require.NoError(t, block.DecodeSSZ(enc, int(clparams.PQVersion)))
-	got, err := block.Block.HashSSZ()
-	require.NoError(t, err)
-	require.Equal(t, common.HexToHash(root), common.Hash(got))
-	got, err = block.Block.Body.HashSSZ()
-	require.NoError(t, err)
-	require.Equal(t, common.HexToHash(bodyRoot), common.Hash(got))
-	out, err := block.EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.Equal(t, enc, out)
+	cfg := &clparams.MainnetBeaconConfig
+	block := NewSignedBeaconBlock(cfg, clparams.PQVersion)
+	block.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 1)
+	block.Block.Body.VRFProof = pqFill(clparams.VRFProofSize, 2)
+	block.Block.Body.SignedExecutionPayloadBid.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 3)
+	require.NoError(t, block.Block.Body.Proof.SetBytes(pqFill(64, 4)))
+	attestation := &solid.Attestation{
+		AggregationBits: solid.BitlistFromBytes([]byte{1}, int(cfg.MaxCommitteesPerSlotPQ*cfg.MaxValidatorsPerCommittee)),
+		Data:            &solid.AttestationData{},
+		CommitteeBits:   solid.NewBitVector(int(cfg.MaxCommitteesPerSlotPQ)),
+	}
+	attestation.SetVersion(clparams.PQVersion)
+	block.Block.Body.Attestations.Append(attestation)
 	return block
-}
-
-func TestSignedBeaconBlockPQ(t *testing.T) {
-	block := decodePQBlock(t, pqBlock1, "0xd488013568c30473721c5de50ce43bf0ed7aed035b5ddc2708ade196ec6bef87", "0x22cebdf863e96170954ea2b7303556158ff0a8e1dc2ba5e435854b4cc4fdece6")
-	require.Equal(t, 0, block.Block.Body.Proof.Len())
-
-	block = decodePQBlock(t, pqBlock52, "0x5fe555fe5f6e39e47b391ae969415b58ff649bc499f4598acd6e866ac9464454", "0xa413ab51a60df40a287e9c889b57201fa77028450b784512e8bca7595232cad1")
-	require.Positive(t, block.Block.Body.Attestations.Len())
-	require.Positive(t, block.Block.Body.Proof.Len())
-	require.Len(t, block.XMSSSignature, clparams.XMSSSignatureSize)
-
-	header := block.SignedBeaconBlockHeader()
-	enc, err := header.EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.Len(t, enc, 112+clparams.XMSSSignatureSize)
-}
-
-func TestSignedExecutionPayloadEnvelopePQ(t *testing.T) {
-	block := NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.PQVersion)
-	require.NoError(t, block.DecodeSSZ(pqBlock1, int(clparams.PQVersion)))
-	blockRoot, err := block.Block.HashSSZ()
-	require.NoError(t, err)
-
-	env := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelopeWithVersion(&clparams.MainnetBeaconConfig, clparams.PQVersion)}
-	require.NoError(t, env.DecodeSSZ(pqEnvelope1, int(clparams.PQVersion)))
-	require.Equal(t, common.Hash(blockRoot), env.Message.BeaconBlockRoot)
-	requestsRoot, err := env.Message.ExecutionRequests.HashSSZ()
-	require.NoError(t, err)
-	require.Equal(t, block.Block.Body.SignedExecutionPayloadBid.Message.ExecutionRequestsRoot, common.Hash(requestsRoot))
-	require.Equal(t, len(pqEnvelope1), env.EncodingSizeSSZ())
-	out, err := env.EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.Equal(t, pqEnvelope1, out)
 }
 
 func pqSignedHeaderSSZ(bodyByte byte) []byte {
@@ -111,20 +72,40 @@ func TestProposerSlashingPQSSZ(t *testing.T) {
 	require.Equal(t, len(enc), proposerSlashingSize(clparams.PQVersion))
 }
 
-const pqExecutionRequestsSSZ = "0x20000000200000006c0000006c0000006c0000006c000000cc0000000c01000002030405060708090a0b0c0d0e0f10111213141512131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041ea030000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6005060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041424344090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8"
-
 func TestExecutionRequestsPQSSZ(t *testing.T) {
-	enc := hexutil.MustDecode(pqExecutionRequestsSSZ)
-	const root = "0x7a4afdb8ced1df043af8f23230ef52281201efc943446de5151acf5211af4ecb"
-	requests := NewExecutionRequestsWithVersion(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
-	require.NoError(t, requests.DecodeSSZ(enc, int(clparams.PQVersion)))
+	cfg := &clparams.MainnetBeaconConfig
+	requests := NewExecutionRequestsWithVersion(cfg, clparams.PQVersion)
+	requests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{})
+	requests.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{PubKey: common.Hash{1}, VrfRoot: common.Hash{2}})
+	requests.BuilderPreregistrations.Append(&solid.BuilderPreregistrationRequest{PubKey: common.Hash{3}})
+	requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{PubKey: common.Hash{4}})
+	requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{PubKey: common.Hash{5}})
+	enc, err := requests.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, uint32(10*4), binary.LittleEndian.Uint32(enc), "all ten lists are active at PQ")
 	require.Equal(t, len(enc), requests.EncodingSizeSSZ())
+
+	requests = NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion)
+	require.NoError(t, requests.DecodeSSZ(enc, int(clparams.PQVersion)))
 	out, err := requests.EncodeSSZ(nil)
 	require.NoError(t, err)
 	require.Equal(t, enc, out)
+	var listRoots []any
+	for _, list := range []interface{ HashSSZ() ([32]byte, error) }{
+		requests.Deposits, requests.Withdrawals, requests.Consolidations, requests.BuilderDeposits, requests.BuilderExits,
+		requests.ValidatorPQRegistrations, requests.BuilderPQRegistrations,
+		requests.ValidatorPreregistrations, requests.BuilderPreregistrations, requests.VoluntaryExits,
+	} {
+		root, err := list.HashSSZ()
+		require.NoError(t, err)
+		listRoots = append(listRoots, root[:])
+	}
+	root, err := merkle_tree.ProgressiveContainerRootAll(listRoots...)
+	require.NoError(t, err)
 	got, err := requests.HashSSZ()
 	require.NoError(t, err)
-	require.Equal(t, common.HexToHash(root), common.Hash(got))
+	require.Equal(t, root, got)
+	require.Equal(t, 1, requests.ValidatorPQRegistrations.Len())
 	require.Equal(t, 1, requests.ValidatorPreregistrations.Len())
 	require.Equal(t, 1, requests.BuilderPreregistrations.Len())
 	require.Equal(t, 2, requests.VoluntaryExits.Len())
@@ -133,7 +114,7 @@ func TestExecutionRequestsPQSSZ(t *testing.T) {
 	clone := requests.Clone().(*ExecutionRequests)
 	got, err = clone.HashSSZ()
 	require.NoError(t, err)
-	require.Equal(t, common.HexToHash(root), common.Hash(got))
+	require.Equal(t, root, got)
 
 	require.NoError(t, requests.DecodeSSZ(hexutil.MustDecode("0x1400000014000000140000001400000014000000"), int(clparams.GloasVersion)))
 	require.Nil(t, requests.VoluntaryExits)
@@ -170,6 +151,9 @@ func TestBuiltSignedBeaconBlockPQRoundTrip(t *testing.T) {
 	got, err := decoded.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+	header, err := block.SignedBeaconBlockHeader().EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Len(t, header, 112+clparams.XMSSSignatureSize)
 
 	block.Block.Body.VRFProof = block.Block.Body.VRFProof[1:]
 	_, err = block.EncodeSSZ(nil)
