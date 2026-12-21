@@ -77,19 +77,17 @@ func TestVerifyKZGProofMatchesGoEthKZG(t *testing.T) {
 	y.MustSetRandom()
 	z.MustSetRandom()
 	k.MustSetRandom()
+	_, _, g1, _ := bls12381.Generators()
 	var proof, yG, zProof, c bls12381.G1Affine
-	proof.ScalarMultiplication(&setupG1, k.BigInt(new(big.Int)))
-	yG.ScalarMultiplication(&setupG1, y.BigInt(new(big.Int)))
+	proof.ScalarMultiplication(&g1, k.BigInt(new(big.Int)))
+	yG.ScalarMultiplication(&g1, y.BigInt(new(big.Int)))
 	zProof.ScalarMultiplication(&proof, z.BigInt(new(big.Int)))
 	c.Sub(&yG, &zProof)
 	cases = append(cases, opening{c.Bytes(), goethkzg.SerializeScalar(z), goethkzg.SerializeScalar(y), proof.Bytes()})
 
 	accepted := 0
-	for i, c := range cases {
-		want := ctx.VerifyKZGProof(c.commitment, c.z, c.y, c.proof)
-		got := verifyKZGProof(c.commitment, c.z, c.y, c.proof)
-		require.Equal(t, want == nil, got == nil, "case %d: go-eth-kzg %v, fixed G2 %v", i, want, got)
-		if got == nil {
+	for _, c := range cases {
+		if requireSameVerdict(t, c.commitment, c.z, c.y, c.proof) == nil {
 			accepted++
 		}
 	}
@@ -166,7 +164,7 @@ func requireSameVerdict(t testing.TB, commitment goethkzg.KZGCommitment, z, y go
 	return got
 }
 
-// The verify_kzg_proof vectors of the consensus specs, as go-eth-kzg v1.5.0 ships them.
+// The verify_kzg_proof vectors of the consensus specs, from go-eth-kzg v1.5.0.
 func TestVerifyKZGProofVectors(t *testing.T) {
 	data, err := os.ReadFile("testdata/verify_kzg_proof.json")
 	require.NoError(t, err)

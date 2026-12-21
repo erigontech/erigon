@@ -61,8 +61,7 @@ var (
 	gokzgCtx      *goethkzg.Context
 	initCryptoCtx sync.Once
 
-	// setupG1 is the G1 generator; setupG2Lines are the Miller loop lines of the setup's -G2 and [tau]G2.
-	setupG1      bls12381.G1Affine
+	// setupG2Lines are the Miller loop lines of the setup's -G2 and [tau]G2.
 	setupG2Lines [2][2][len(bls12381.LoopCounter) - 1]bls12381.LineEvaluationAff
 )
 
@@ -107,9 +106,8 @@ func InitKZGCtx() {
 	})
 }
 
-// initSetupPoints reads the setup like goethkzg.NewContext4096: the canonical G1 generator, G2 points without subgroup checks.
+// initSetupPoints reads the setup's G2 points like goethkzg.NewContext4096: without subgroup checks.
 func initSetupPoints(setup *goethkzg.JSONTrustedSetup) error {
-	_, _, setupG1, _ = bls12381.Generators()
 	var g2 [2]bls12381.G2Affine
 	for i := range g2 {
 		b, err := hex.DecodeString(strings.TrimPrefix(setup.SetupG2[i], "0x"))
@@ -149,7 +147,7 @@ func verifyKZGProof(commitment goethkzg.KZGCommitment, z, y goethkzg.Scalar, pro
 	var negY fr.Element
 	negY.Neg(&yFr)
 	var lhs bls12381.G1Jac
-	lhs.JointScalarMultiplication(&setupG1, &pi, negY.BigInt(new(big.Int)), zFr.BigInt(new(big.Int)))
+	lhs.JointScalarMultiplicationBase(&pi, negY.BigInt(new(big.Int)), zFr.BigInt(new(big.Int)))
 	lhs.AddMixed(&c)
 	var lhsAff bls12381.G1Affine
 	lhsAff.FromJacobian(&lhs)
