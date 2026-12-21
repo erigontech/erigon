@@ -132,9 +132,9 @@ func jsonKeyIs(raw []byte, name string) bool {
 	return len(name) == 0
 }
 
-// forEachJSONField calls fn with the key and raw value of every member of the
+// ForEachJSONField calls fn with the key and raw value of every member of the
 // JSON object in data. Nothing is called if data does not hold an object.
-func forEachJSONField(data []byte, fn func(key, value []byte)) {
+func ForEachJSONField(data []byte, fn func(key, value []byte)) {
 	i := skipJSONSpace(data, 0)
 	if i >= len(data) || data[i] != '{' {
 		return
@@ -168,10 +168,10 @@ func forEachJSONField(data []byte, fn func(key, value []byte)) {
 	}
 }
 
-// forEachJSONElement calls fn with the raw value of every element of the JSON
+// ForEachJSONElement calls fn with the raw value of every element of the JSON
 // array in data, until fn returns false. Nothing is called if data does not
 // hold an array.
-func forEachJSONElement(data []byte, fn func(value []byte) bool) {
+func ForEachJSONElement(data []byte, fn func(value []byte) bool) {
 	i := skipJSONSpace(data, 0)
 	if i >= len(data) || data[i] != '[' {
 		return

@@ -471,7 +471,7 @@ func parseMessage(raw json.RawMessage, batchLimit int) ([]*jsonrpcMessage, bool,
 	}
 	if batchLimit > 0 {
 		size := 0
-		forEachJSONElement(raw, func([]byte) bool {
+		ForEachJSONElement(raw, func([]byte) bool {
 			size++
 			return true
 		})
@@ -480,7 +480,7 @@ func parseMessage(raw json.RawMessage, batchLimit int) ([]*jsonrpcMessage, bool,
 		}
 	}
 	var msgs []*jsonrpcMessage
-	forEachJSONElement(raw, func(elem []byte) bool {
+	ForEachJSONElement(raw, func(elem []byte) bool {
 		if isJSONNull(elem) {
 			msgs = append(msgs, nil)
 			return true
@@ -509,10 +509,10 @@ func (e *batchTooLargeError) Error() string {
 // allocates nothing.
 func firstCallID(raw []byte) json.RawMessage {
 	var id json.RawMessage
-	forEachJSONElement(raw, func(elem []byte) bool {
+	ForEachJSONElement(raw, func(elem []byte) bool {
 		var msg jsonrpcMessage
 		hasMethod := false
-		forEachJSONField(elem, func(key, value []byte) {
+		ForEachJSONField(elem, func(key, value []byte) {
 			switch {
 			case jsonKeyIs(key, "id"):
 				msg.ID = value
@@ -535,7 +535,7 @@ func firstCallID(raw []byte) json.RawMessage {
 func fillMessage(input []byte, msg *jsonrpcMessage) {
 	// The raw fields point into input rather than being copied out of it, which
 	// matters because params is nearly all of a large request.
-	forEachJSONField(input, func(key, value []byte) {
+	ForEachJSONField(input, func(key, value []byte) {
 		if bytes.IndexByte(key, '\\') >= 0 {
 			// encoding/json unescapes object keys, so an escaped spelling of a
 			// known field has to match too.
@@ -633,7 +633,7 @@ func parseArgumentArray(rawArgs json.RawMessage, types []reflect.Type) ([]reflec
 	// A json.Decoder would walk every argument twice, once to find where it ends.
 	args := make([]reflect.Value, 0, len(types))
 	var scanErr error
-	forEachJSONElement(rawArgs, func(elem []byte) bool {
+	ForEachJSONElement(rawArgs, func(elem []byte) bool {
 		i := len(args)
 		if i >= len(types) {
 			scanErr = fmt.Errorf("too many arguments, want at most %d", len(types))

@@ -395,7 +395,7 @@ func FuzzJSONScanFields(f *testing.F) {
 			return // not an object
 		}
 		got := make(map[string]json.RawMessage)
-		forEachJSONField(data, func(key, value []byte) {
+		ForEachJSONField(data, func(key, value []byte) {
 			// The scan hands back the key still escaped, so unescape it the same
 			// way the map decode did before comparing.
 			var k string
@@ -427,9 +427,9 @@ func TestJSONScanMalformedTerminates(t *testing.T) {
 				t.Fatalf("no progress on %q", input)
 			}
 		}
-		forEachJSONElement([]byte(input), func([]byte) bool { count(); return true })
+		ForEachJSONElement([]byte(input), func([]byte) bool { count(); return true })
 		calls = 0
-		forEachJSONField([]byte(input), func(_, _ []byte) { count() })
+		ForEachJSONField([]byte(input), func(_, _ []byte) { count() })
 	}
 }
 
@@ -448,7 +448,7 @@ func FuzzJSONScanElements(f *testing.F) {
 			return // not an array
 		}
 		var got []json.RawMessage
-		forEachJSONElement(data, func(value []byte) bool {
+		ForEachJSONElement(data, func(value []byte) bool {
 			got = append(got, value)
 			return true
 		})
