@@ -164,3 +164,30 @@ func TestSemaphoreGOMAXPROCSGrows(t *testing.T) {
 	}
 	require.False(t, s.TryAcquire())
 }
+
+func TestSemaphoreTryAcquireLeavesAFreePermitToAWaiter(t *testing.T) {
+	s := NewSemaphore(1)
+	s.waiters.Add(1)
+	require.False(t, s.TryAcquire())
+	s.waiters.Add(-1)
+	require.True(t, s.TryAcquire())
+}
+
+// A wake-up is not a grant: a waiter whose ctx is done when it runs again takes no permit.
+func TestSemaphoreCancelledWaiterGetsNoPermit(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1)) // the woken waiter runs only once the test blocks
+	synctest.Test(t, func(t *testing.T) {
+		for range 64 {
+			s := NewSemaphore(1)
+			require.True(t, s.TryAcquire())
+			ctx, cancel := context.WithCancel(t.Context())
+			res := make(chan error, 1)
+			go func() { res <- s.Acquire(ctx) }()
+			synctest.Wait()
+			s.Release()
+			cancel()
+			require.ErrorIs(t, <-res, context.Canceled)
+			require.True(t, s.TryAcquire(), "the cancelled waiter kept the permit")
+		}
+	})
+}
