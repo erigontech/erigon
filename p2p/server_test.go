@@ -846,3 +846,30 @@ func TestServerStartFailureWaitsForNAT(t *testing.T) {
 	require.ErrorContains(t, srv.TestStart(log.New()), "bad bootstrap node")
 	require.True(t, slow.answered.Load(), "Start returned before its NAT goroutine")
 }
+
+func TestServerWithoutProtocolsKeepsRunningAfterStatsLog(t *testing.T) {
+	srv := &Server{
+		Config: Config{
+			PrivateKey:      newkey(),
+			MaxPeers:        1,
+			MaxPendingPeers: 1,
+			NoDiscovery:     true,
+			NoDial:          true,
+			ListenAddr:      "127.0.0.1:0",
+			TmpDir:          t.TempDir(),
+		},
+		statsLogInterval: time.Millisecond,
+	}
+	require.NoError(t, srv.TestStart(log.New()))
+	t.Cleanup(srv.Stop)
+	time.Sleep(50 * time.Millisecond)
+
+	count := make(chan int, 1)
+	go func() { count <- srv.PeerCount() }()
+	select {
+	case n := <-count:
+		require.Zero(t, n)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server loop stopped")
+	}
+}
