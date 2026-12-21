@@ -416,6 +416,14 @@ func TestHeldPoolDropFinalized(t *testing.T) {
 	p.RecordBlock([]*Held{final}, at(5, 0x55))
 	p.RecordBlock([]*Held{above}, at(6, 0x66))
 	p.RecordBlock([]*Held{off}, at(5, 0xee))
+	logged := map[any]any{}
+	p.logger = log.New()
+	p.logger.SetHandler(onLog(func(r *log.Record) {
+		require.True(t, p.mu.TryLock(), "logged under the pool's lock")
+		p.mu.Unlock()
+		ctx := recordContext(r)
+		logged[ctx["hash"]] = ctx["inFinalBlock"]
+	}))
 	swept := dropFinalized(p, 5, func(k HeldChain) (uint64, bool) {
 		switch k.Sender {
 		case passed.Sender:
@@ -426,6 +434,7 @@ func TestHeldPoolDropFinalized(t *testing.T) {
 		return 0, true
 	})
 	require.Equal(t, Swept{Inbound: 1, Outbound: 1, InFinalBlock: 1, Unbuilt: 1}, swept)
+	require.Equal(t, map[any]any{final.Hash: true, passed.Hash: false}, logged)
 	require.Equal(t, []common.Hash{above.Hash, off.Hash, unread.Hash}, hashesOf(all(p)))
 	require.True(t, p.Holds(above.Hash))
 	require.False(t, p.Holds(passed.Hash))

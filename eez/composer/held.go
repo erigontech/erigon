@@ -663,17 +663,16 @@ func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonces func([]HeldChain) ma
 	for b := range blocks {
 		blocks[b] = p.stands(b)
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	var s Swept
+	var dropped []*heldEntry
+	p.mu.Lock()
 	p.entries = slices.DeleteFunc(p.entries, func(e *heldEntry) bool {
 		// A finalized nonce stays past e's, whenever e was admitted.
 		final := e.block != nil && blocks[*e.block]
 		if !final && next[e.chain()] <= e.Nonce {
 			return false
 		}
-		p.logger.Debug("[eez] held transaction dropped: its nonce or its block is final", "event", "eez.composer.held.dropped",
-			"hash", e.Hash, "sender", e.Sender, "direction", e.Direction, "nonce", e.Nonce, "inFinalBlock", final)
+		dropped = append(dropped, e)
 		delete(p.byHash, e.Hash)
 		if e.Direction == Inbound {
 			s.Inbound++
@@ -688,8 +687,14 @@ func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonces func([]HeldChain) ma
 		}
 		return true
 	})
-	if s.Inbound+s.Outbound > 0 {
+	if len(dropped) > 0 {
 		p.publish()
+	}
+	p.mu.Unlock()
+	// Without the lock, which a sweep of a full pool would hold for long.
+	for _, e := range dropped {
+		p.logger.Debug("[eez] held transaction dropped: its nonce or its block is final", "event", "eez.composer.held.dropped",
+			"hash", e.Hash, "sender", e.Sender, "direction", e.Direction, "nonce", e.Nonce, "inFinalBlock", e.block != nil && blocks[*e.block])
 	}
 	return s
 }
