@@ -31,7 +31,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -1341,7 +1340,7 @@ func TestGetStateProposerLookaheadFirstFuluEpoch(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, code)
 }
 
-func TestGetStateProposerLookaheadHistoricalStateReadFailureReturns500(t *testing.T) {
+func TestGetStateProposerLookaheadHistoricalStateNotSyncedReturns503(t *testing.T) {
 	db, _, _, _, postState, handler, _, syncedData, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
 	cfg := handler.beaconChainCfg
 	slot := postState.Slot()
@@ -1376,10 +1375,10 @@ func TestGetStateProposerLookaheadHistoricalStateReadFailureReturns500(t *testin
 		}
 		return tx.Put(kv.EpochData, base_encoding.Encode64ToBytes4(cfg.RoundSlotToEpoch(slot)), epochBuf.Bytes())
 	}))
-	syncedData.(*synced_data.SyncedDataManager).UnsetHeadState()
+	syncedData.UnsetHeadState()
 
 	server := httptest.NewServer(handler.mux)
 	defer server.Close()
 	code, _ := getProposerLookahead(t, server, postRoot)
-	require.Equal(t, http.StatusInternalServerError, code)
+	require.Equal(t, http.StatusServiceUnavailable, code)
 }

@@ -235,7 +235,7 @@ func TestEffectiveBalanceReplayNeedsCrossingDiffs(t *testing.T) {
 		{"forward crossing after empty slots", 1600, map[uint64]uint64{1536: 2, 1600: 2}, nil, nil, true, nil},
 		{"forward blocks inside one epoch", 1539, map[uint64]uint64{1536: 2, 1537: 2, 1539: 2}, nil, make([]byte, 16), false, nil},
 		{"forward missed dump slot crossing diff lost", 1537, map[uint64]uint64{1530: 2, 1537: 2}, nil, nil, true, nil},
-		{"backward epoch crossing", 2560, map[uint64]uint64{2560: 2, 3072: 2}, map[uint64][]byte{3072: listDiff(t, uint64List(0, 0), uint64List(0, 0))}, make([]byte, 16), false, nil},
+		{"backward epoch crossing", 2560, map[uint64]uint64{2560: 2, 3072: 2}, map[uint64][]byte{3072: listDiff(t, uint64List(1, 0), uint64List(0, 0))}, uint64List(1, 0), false, nil},
 		{"backward epoch crossing diff lost", 2560, map[uint64]uint64{2560: 2, 3072: 2}, nil, nil, true, nil},
 		{"forward validator count change in one epoch", 1537, map[uint64]uint64{1536: 2, 1537: 3}, nil, nil, true, nil},
 		{"backward validator count change in one epoch", 2560, map[uint64]uint64{2560: 2, 2561: 3, 3072: 2}, map[uint64][]byte{3072: listDiff(t, uint64List(0, 0), uint64List(0, 0))}, nil, true, nil},
